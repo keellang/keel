@@ -1,8 +1,17 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <img src="assets/logo.svg" alt="Keel Enso Mon Logo" height="88" />
+  </picture>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/mascot.png" alt="Keel Albatross Mascot" height="88" />
+</p>
+
 # Keel v1.0.0
 
 **Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM) and WebAssembly, a bundled standard library (`std` 1.0.0), and **58 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
 
-- **Live Browser Playground:** [keel.kgy-production.xyz](https://keel.kgy-production.xyz) (compiled locally in-browser via self-hosted `wasm32-wasip1`)
+- **Website & Live Playground:** [keellang.github.io](https://keellang.github.io) · [keel.kgy-production.xyz](https://keel.kgy-production.xyz) (compiled locally in-browser via self-hosted `wasm32-wasip1`)
 - **Benchmarks (7 workloads × 3 OSes):** [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks)
 - **License:** MIT — see [LICENSE](LICENSE) and [CHANGELOG.md](CHANGELOG.md)
 
@@ -24,6 +33,7 @@ This repository ships the **Keel Core language, self-hosted compiler, runtime, f
 
 - [keellang/keel-web](https://github.com/keellang/keel-web) — Pure-Keel web framework (JSON, router, middleware, `scope`/`resources`, in-memory & live server, `examples/web_api`)
 - [keellang/keel-contract](https://github.com/keellang/keel-contract) — Pure-Keel interface contract & Z3-backed `opaque` invariant verifier (`keel.api.v1` / `keel.ir.v1`)
+- [keellang/keel-ssg](https://github.com/keellang/keel-ssg) — Pure-Keel static page generator powering [keellang.github.io](https://keellang.github.io)
 - [keellang/keel-vscode](https://github.com/keellang/keel-vscode) — VS Code & Cursor TextMate grammar and `keel lsp` extension
 - [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks) — Cross-language 7-benchmark × 3-OS benchmark suite & interactive dashboard
 
