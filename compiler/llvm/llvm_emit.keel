@@ -563,6 +563,10 @@ fn emit_scalar_inline(e: Emitter, ins: ir.Instr, pre_span: Option[String]) -> Un
   let args = ins.args
   match ins.op {
     .Lit(value) => literal(e, dst, value),
+    // Two-side `plan.local_cells` invariant: both `@keel_fn_<id>` (including post-suspension
+    // `resume_<pc>` blocks and slow-path entries) and `@keel_unbox_<id>` (`suspend_spill`)
+    // represent every non-escaping scalar cell `c in plan.local_cells` directly as a boxed
+    // scalar `KeelVal` in `frame->slots[c]` (never allocating or expecting `KEEL_OBJ_CELL`).
     .CellNew => copy_slot_val(e, dst, args[0]),
     .CellGet => copy_slot_val(e, dst, args[0]),
     .CellSet => {
@@ -1172,7 +1176,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
           i = i + 1
         }
       }
-      e.body.push("  %ufc.res.${k} = call fastcc { i32, ${cret} } @${info.symbol}(${arg_strs.join(", ")})\n  %ufc.st.${k} = extractvalue { i32, ${cret} } %ufc.res.${k}, 0\n  %ufc.ok.${k} = icmp eq i32 %ufc.st.${k}, 0\n  br i1 %ufc.ok.${k}, label %ufc.fast.${k}, label %ufc.deopt.${k}\nufc.deopt.${k}:\n")
+      e.body.push("  %ufc.res.${k} = call fastcc { i32, ${cret} } @${info.symbol}(${arg_strs.join(", ")})\n  %ufc.st.${k} = extractvalue { i32, ${cret} } %ufc.res.${k}, 0\n  %ufc.ok.${k} = icmp eq i32 %ufc.st.${k}, 0\n  br i1 %ufc.ok.${k}, label %ufc.fast.${k}, label %ufc.deopt.${k}\nufc.fast.${k}:\n  %ufc.fval.${k} = extractvalue { i32, ${cret} } %ufc.res.${k}, 1\n  br label %ufc.join.${k}\nufc.deopt.${k}:\n")
       let seen_a = MutSet[Int].new()
       let mut i = 0
       while i < a.len {
@@ -1183,8 +1187,13 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
         i = i + 1
       }
       let sp = tick(e, ins.at)
-      unbox_panic_call(e, "call_direct", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}, i32 ${sp}, i32 -1")
-      e.body.push("ufc.fast.${k}:\n  %ufc.val.${k} = extractvalue { i32, ${cret} } %ufc.res.${k}, 1\n")
+      let pc = match e.resume_pcs.get((bi, ii)) {
+        .Some(p) => p, .None => panic("missing resume_pc for fastcc deopt CallDirect")
+      }
+      e.body.push("  %ufc.rc.${k} = call i32 @keel_rt_call_direct(ptr %rt, ptr %frame, i32 ${dst}, i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}, i32 ${sp}, i32 ${pc})\n  %ufc.dok.${k} = icmp eq i32 %ufc.rc.${k}, 0\n  br i1 %ufc.dok.${k}, label %ufc.dcont.${k}, label %ufc.dbail.${k}\nufc.dbail.${k}:\n  br label %suspend_bail\nufc.dcont.${k}:\n")
+      bail_edges.push(("%ufc.rc.${k}", "ufc.dbail.${k}"))
+      let dval = unbox_from_slot(e, dst, info.ret_ty)
+      e.body.push("  br label %ufc.join.${k}\nufc.join.${k}:\n  %ufc.val.${k} = phi ${cret} [ %ufc.fval.${k}, %ufc.fast.${k} ], [ ${dval}, %ufc.dcont.${k} ]\n")
       unbox_bind(e, plan, regs, dst, info.ret_ty, "%ufc.val.${k}")
       return unit
     },
@@ -1369,6 +1378,10 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
       e.body.push("  %sp.s.${k} = load ${unbox.llvm_ty(p.1)}, ptr %us.${p.0}, align ${unbox.llvm_align(p.1)}\n")
       box_scalar_to_slot(e, p.0, p.1, "%sp.s.${k}")
     })
+    // Spill promoted local scalar cells (`plan.local_cell_list`) as boxed scalar `KeelVal`s
+    // into `frame->slots[p.0]`. This matches `@keel_fn_<id>`'s `emit_scalar_inline` 1-for-1
+    // (which also lowers `plan.local_cells` via `copy_slot_val` in `frame->slots[p.0]`, never
+    // `KEEL_OBJ_CELL`) while keeping suspension zero-alloc and GC-safepoint-free.
     plan.local_cell_list.for_each(p => {
       let k = fresh(e)
       e.body.push("  %sp.c.${k} = load ${unbox.llvm_ty(p.1)}, ptr %uc.${p.0}, align ${unbox.llvm_align(p.1)}\n")

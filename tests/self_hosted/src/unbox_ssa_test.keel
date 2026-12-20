@@ -107,6 +107,53 @@ fn unbox_deep_suspend(depth: Int, seed: Int) -> Int / {} {
   local_acc + local_f.to_int() + pre_ssa + (if local_b { 2 } else { 0 })
 }
 
+// 5b. CompanionUnbox loop + branch suspending mid-loop across sync_call_depth >= 32,
+// mixing promoted non-escaping scalar cells (`acc`, `f`, `flag`, `ch`, `i`) with an
+// escaping `KEEL_OBJ_CELL` (`esc`) and cross-branch SSA values (`pre_ssa`), then
+// continuing remaining loop iterations in the resumed boxed `@keel_fn_<id>` slow path.
+fn unbox_loop_deep_suspend(depth: Int, iters: Int, xs: List[Int]) -> Int / {} {
+  if depth <= 0 { return 1 }
+  let mut esc = 0
+  xs.for_each(v => { esc = esc + v })
+  let mut acc = 0
+  let mut f = 0.5
+  let mut flag = false
+  let mut ch = 'a'
+  let mut i = 0
+  while i < iters {
+    let pre_ssa = (i + 1) * 5
+    let step = if (i & 1) == 1 {
+      unbox_loop_deep_suspend(depth - 1, iters, xs) + pre_ssa
+    } else {
+      depth + pre_ssa
+    }
+    acc = acc + step + esc
+    f = f + 0.5
+    flag = !flag
+    ch = if ch == 'a' { 'z' } else { 'a' }
+    esc = esc + 1
+    i = i + 1
+  }
+  let bonus = if flag && ch == 'z' { 7 } else { 3 }
+  acc + f.to_int() + bonus
+}
+
+// 5c. CompanionUnbox loop calling a `fastcc` helper that deopts on division-by-zero
+// past sync_call_depth >= 32 (`ufc.deopt` with real `resume_pc` + `suspend_bail`).
+fn unbox_fast_deopt_deep(depth: Int, bad_denom: Int) -> Int / {} {
+  let mut acc = 0
+  let mut i = 0
+  while i < 2 {
+    let d = if depth == 0 && i == 1 { bad_denom } else { 5 }
+    acc = acc + unbox_div(100, d)
+    if i == 0 && depth > 0 {
+      acc = acc + unbox_fast_deopt_deep(depth - 1, bad_denom)
+    }
+    i = i + 1
+  }
+  acc
+}
+
 // 6. Panic & boundary helpers
 fn unbox_unary_neg(x: Int) -> Int / {} = -x
 fn unbox_rem(x: Int, y: Int) -> Int / {} = x % y
@@ -148,7 +195,18 @@ pub fn test_unboxed_ssa_llvm_ir_structure() -> Result[Unit, String] / {IO, Async
       }
       h + f_float(2.0, 4).to_int()
     }
-    fn main() -> Int / {} = mix_bytes(b"keel")
+    fn rec_loop_spill(depth: Int) -> Int / {} {
+      if depth <= 0 { return 1 }
+      let mut acc = 0
+      let mut i = 0
+      while i < 3 {
+        let step = if i == 1 { rec_loop_spill(depth - 1) } else { depth }
+        acc = acc + step
+        i = i + 1
+      }
+      acc
+    }
+    fn main() -> Int / {} = mix_bytes(b"keel") + rec_loop_spill(2) - 7
     """
   let unopt = match ir_source.lower("unbox_struct.keel", src) {
     .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
@@ -165,9 +223,9 @@ pub fn test_unboxed_ssa_llvm_ir_structure() -> Result[Unit, String] / {IO, Async
   if !has_sub(ll, "call i32 @keel_fast_call_ok(ptr %rt, ptr %frame, i32 6)") {
     return .Err("expected depth-6 fastcc entry gate on mix_bytes")
   }
-  // Pure mixed function mix_bytes must receive @keel_unbox_ companion with zero @keel_rt_cell_new anywhere in program
-  if !has_sub(ll, "define internal fastcc i32 @keel_unbox_") {
-    return .Err("expected @keel_unbox_ companion for pure mixed function mix_bytes")
+  // Pure mixed function mix_bytes / rec_loop_spill must receive @keel_unbox_ companion + suspend_spill
+  if !has_sub(ll, "define internal fastcc i32 @keel_unbox_") || !has_sub(ll, "suspend_spill:") {
+    return .Err("expected @keel_unbox_ companion with suspend_spill handoff")
   }
   let user_ll = slice_before(ll, "; fn trampoline")
   if has_sub(user_ll, "call i32 @keel_rt_cell_new(") || has_sub(user_ll, "call i32 @keel_rt_cell_get(") || has_sub(user_ll, "call i32 @keel_rt_cell_set(") {
@@ -185,8 +243,8 @@ pub fn test_unboxed_ssa_llvm_ir_structure() -> Result[Unit, String] / {IO, Async
   let lp = match lreloc.plan_lazy(false, .None, linked) {
     .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
   }
-  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "unbox-ssa-v1") {
-    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry unbox-ssa-v1 cache tag")
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "unbox-ssa-v2") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry unbox-ssa-v2 cache tag")
   }
   let unit_ll = lreloc.emit_lazy_unit(lp, lp.lsp_units[0])
   if !has_sub(unit_ll, "define internal fastcc { i32, double } @keel_fast_") || !has_sub(unit_ll, "define internal fastcc i32 @keel_unbox_") {
@@ -227,6 +285,18 @@ pub fn test_unboxed_ssa_runtime_semantics_and_panics() -> Result[Unit, String] /
   let deep5 = unbox_deep_suspend(5, 2)
   if deep5 != 150 || deep45 != 6210 {
     return .Err("unbox_deep_suspend mismatch: deep5=${deep5}, deep45=${deep45}")
+  }
+  let loop_d4 = unbox_loop_deep_suspend(4, 3, [2, 3])
+  let loop_d40 = unbox_loop_deep_suspend(40, 3, [2, 3])
+  if loop_d4 != 249 || loop_d40 != 3921 {
+    return .Err("unbox_loop_deep_suspend mismatch: d4=${loop_d4}, d40=${loop_d40}")
+  }
+  if unbox_fast_deopt_deep(38, 4) != 1565 {
+    return .Err("unbox_fast_deopt_deep(38, 4) expected 1565")
+  }
+  match recover { unbox_fast_deopt_deep(38, 0) } {
+    .Ok(_) => return .Err("expected fastcc deopt div-by-zero panic at depth 38"),
+    .Err(f) => if !has_sub(f.primary, "division by zero") { return .Err("bad deep deopt msg: ${f.primary}") }
   }
 
   // 6. Never-typed branch/cell assignments
