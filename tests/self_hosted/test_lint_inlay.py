@@ -355,6 +355,24 @@ def suite_lint(keel):
         assert res.returncode not in (0, 1) or b"E_" in res.stderr + res.stdout
         assert b"E_" in res.stderr + res.stdout and open(broken_main, "rb").read() == broken_src
         checks += 2
+
+        # --fix never follows a symlink out of the project: nothing is written anywhere
+        link = os.path.join(root, "link")
+        outside = os.path.join(root, "outside_extra.keel")
+        outside_src = b"fn helper() = 1\npub fn get() -> Int / {} = helper()\n"
+        main_src = b"import module extra\nfn local() = 2\npub fn main() -> Int / {} = extra.get() + local()\n"
+        link_main = lint_project(link, main_src)
+        write_bytes(outside, outside_src)
+        try:
+            os.symlink(outside, os.path.join(link, "src", "extra.keel"))
+        except (OSError, NotImplementedError):
+            pass  # symlinks unavailable (unprivileged Windows): covered by unit tests
+        else:
+            res = keel_lint(keel, link, "--strict-sigs", "--fix")
+            msg = (res.stdout + res.stderr).decode("utf-8", "replace")
+            assert res.returncode not in (0,) and "refusing to edit" in msg, msg
+            assert open(outside, "rb").read() == outside_src and open(link_main, "rb").read() == main_src
+            checks += 2
     return checks
 
 

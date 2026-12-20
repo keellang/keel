@@ -13,6 +13,7 @@ import module cli.cli_pkg as pkg
 import module pkg.mod_graph as graph
 import module pkg.resolved_graph as rg
 import module pkg.text
+import module support.blake256
 import module pkg_host.pkg_cache as cache
 import module pkg_host.pkg_manager as pm
 import module syntax.lexer
@@ -34,7 +35,9 @@ record Finding(
   f_name: String,
   f_kind: String,
   f_inferred: Option[String],
-  f_fix: Option[(Int, String)]
+  f_fix: Option[(Int, String)],
+  f_src_len: Int,
+  f_src_hash: String
 )
 
 fn open_project(f: Map[String, String]) -> Result[Proj, String] / {IO, Mut} {
@@ -83,6 +86,8 @@ fn scan_module(p: Proj, mu: graph.ModUnit, cm: checker.CheckedModule, out: MutLi
     .Err(_) => []
   }
   let shown = display_path(p.ws, mu.mu_file)
+  let src_raw = mu.mu_source.bytes()
+  let src_hash = blake256.hash_bytes(src_raw)
   sites.rets.for_each(r => {
     if !is_local(r.rs_kind) {
       let inferred: Option[String] = match r.rs_ty {
@@ -99,7 +104,7 @@ fn scan_module(p: Proj, mu: graph.ModUnit, cm: checker.CheckedModule, out: MutLi
         },
         .None => .None
       }
-      out.push(Finding(mu.mu_file, shown, r.rs_name_at.line, r.rs_name_at.col, r.rs_name, kind_name(r.rs_kind), inferred, fix))
+      out.push(Finding(mu.mu_file, shown, r.rs_name_at.line, r.rs_name_at.col, r.rs_name, kind_name(r.rs_kind), inferred, fix, src_raw.len, src_hash))
     }
   })
 }
@@ -207,28 +212,77 @@ fn apply_inserts(raw: Bytes, edits: List[(Int, String)]) -> String / {} {
   parts.join("")
 }
 
-fn write_atomic(file: String, content: String) -> Result[Unit, String] / IO {
-  let tmp = file.concat(".keel-lint.tmp")
-  io.write_file(tmp, content)?
-  match io.rename(tmp, file) {
-    .Ok(_) => .Ok(unit),
-    .Err(_) => {
-      ignore(io.remove_file(tmp))
-      io.write_file(file, content)
-    }
-  }
+fn norm(p: String) -> String / {} = text.split(p, 92).join("/")
+
+// True when `child` is strictly inside `root` (both canonical real paths).
+pub fn path_within(root: String, child: String) -> Bool / {} {
+  let mut rb = norm(root).bytes()
+  let cb = norm(child).bytes()
+  if rb.len > 0 && rb[rb.len - 1] == 47 { rb = rb[0..<(rb.len - 1)] }
+  cb.len > rb.len && cb[0..<rb.len] == rb && cb[rb.len] == 47
 }
 
-fn restore(originals: List[(String, String)]) -> Unit / IO {
-  originals.for_each(o => ignore(write_atomic(o.0, o.1)))
+// The bytes on disk must be exactly the bytes the checker saw.
+pub fn source_matches(raw: Bytes, len: Int, hash: String) -> Bool / {} =
+  raw.len == len && blake256.hash_bytes(raw) == hash
+
+// Regular file (never a symlink) whose real path stays inside the project root.
+fn guard_target(ws_real: String, file: String) -> Result[Unit, String] / IO {
+  match io.metadata(file) {
+    .Ok(("file", _)) => unit,
+    .Ok((kind, _)) => return .Err("--fix: refusing to edit ${file}: not a regular file (${kind}); nothing was written"),
+    .Err(e) => return .Err("--fix: cannot stat ${file}: ${e}; nothing was written")
+  }
+  let real = match io.realpath(file) {
+    .Ok(r) => r,
+    .Err(e) => return .Err("--fix: cannot resolve ${file}: ${e}; nothing was written")
+  }
+  if !path_within(ws_real, real) {
+    return .Err("--fix: refusing to edit ${file}: it resolves outside the project (${real}); nothing was written")
+  }
+  .Ok(unit)
+}
+
+// Unpredictable O_EXCL temp file + rename (pkg_cache.atomic_write_file); never a
+// truncating in-place write, and a symlinked parent directory is rejected.
+fn write_safely(file: String, content: String) -> Result[Unit, String] / IO =
+  a.report(cache.atomic_write_file(norm(file), content))
+
+// Put originals back; returns one message per file that could not be restored.
+fn restore(originals: List[(String, String)]) -> List[String] / {IO, Mut} {
+  let failed = MutList[String].new()
+  originals.for_each(o => match write_safely(o.0, o.1) {
+    .Ok(_) => unit,
+    .Err(e) => failed.push("${o.0}: ${e}")
+  })
+  failed.snapshot()
+}
+
+fn rolled_back(primary: String, failures: List[String]) -> String / {} =
+  if failures.len == 0 { "${primary}; all edits reverted" }
+  else { "${primary}; ROLLBACK FAILED for ${failures.len} file(s), restore them from version control: ${failures.join("; ")}" }
+
+fn finding_for(fs: List[Finding], file: String) -> Option[Finding] / {} {
+  let mut i = 0
+  while i < fs.len {
+    if fs[i].f_file == file && is_fixable(fs[i]) { return .Some(fs[i]) }
+    i = i + 1
+  }
+  .None
 }
 
 // Rewrite every fixable file in one pass per file, then re-check the whole
-// project. Any failure (stale anchor, write error, project no longer checks)
-// restores every touched file byte-for-byte.
+// project. Every target is validated (regular file, inside the project, bytes
+// identical to what was checked) before anything is written. Any later failure
+// (write error, project no longer checks) restores every touched file, and a
+// failed restore is reported together with the original error.
 fn apply_fixes(p: Proj, first: List[Finding]) -> Result[(Int, List[Finding]), String] / {IO, Mut} {
   let files = distinct_files(first)
   if files.len == 0 { return .Ok((0, first)) }
+  let ws_real = match io.realpath(p.ws) {
+    .Ok(r) => r,
+    .Err(e) => return .Err("--fix: cannot resolve project root ${p.ws}: ${e}")
+  }
   let originals = MutList[(String, String)].new()
   let rewritten = MutList[(String, String)].new()
   let mut applied = 0
@@ -236,24 +290,31 @@ fn apply_fixes(p: Proj, first: List[Finding]) -> Result[(Int, List[Finding]), St
   while i < files.len {
     let file = files[i]
     i = i + 1
-    let original = io.read_file(file)?
-    let raw = original.bytes()
+    guard_target(ws_real, file)?
+    let fin = match finding_for(first, file) {
+      .Some(x) => x,
+      .None => return .Err("--fix: internal error: no finding for ${file}")
+    }
+    let raw = io.read_file_bytes(file)?
+    if !source_matches(raw, fin.f_src_len, fin.f_src_hash) {
+      return .Err("--fix: refusing to edit ${file}: it changed on disk since it was checked; re-run keel lint --fix (nothing was written)")
+    }
     let edits = edits_for(first, file)
     if !strictly_ascending(edits) || !anchors_valid(raw, edits) {
       return .Err("--fix: refusing to edit ${file}: signature anchors are stale or ambiguous; nothing was written")
     }
-    originals.push((file, original))
+    originals.push((file, text.decode(raw)))
     rewritten.push((file, apply_inserts(raw, edits)))
     applied = applied + edits.len
   }
   let mut w = 0
   while w < rewritten.len {
     let (file, content) = rewritten.snapshot()[w]
-    match write_atomic(file, content) {
+    match write_safely(file, content) {
       .Ok(_) => unit,
       .Err(e) => {
-        restore(originals.snapshot())
-        return .Err("--fix: failed to write ${file}: ${e}; reverted")
+        let failures = restore(originals.snapshot()[0..<(w + 1)])
+        return .Err(rolled_back("--fix: failed to write ${file}: ${e}", failures))
       }
     }
     w = w + 1
@@ -261,8 +322,8 @@ fn apply_fixes(p: Proj, first: List[Finding]) -> Result[(Int, List[Finding]), St
   match scan(p) {
     .Ok(after) => .Ok((applied, after)),
     .Err(e) => {
-      restore(originals.snapshot())
-      .Err("--fix: the rewritten project no longer checks; all edits reverted\n${e}")
+      let failures = restore(originals.snapshot())
+      .Err(rolled_back("--fix: the rewritten project no longer checks:\n${e}\n--fix aborted", failures))
     }
   }
 }
