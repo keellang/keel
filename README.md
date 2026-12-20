@@ -105,7 +105,7 @@ keel run -- --arg1
 keel lsp
 ```
 
-`keel` provides Cargo-style subcommands: `new`/`init`, `pkg set/info`, `add`/`remove`/`lock`/`fetch`/`update`/`deps`, `override add/remove/list/clear`, `cache gc`, `check`/`build`/`run`/`test`, `release-check`, and `lsp`. Native builds cache per-module `.kmi`, `KSIG1`, and `.o` artifacts (`--build-cache PATH`, `KEEL_BUILD_CACHE`, read-only under `--frozen`). Library targets export monomorphic root `pub fn` declarations through the frozen `keel_cabi_v1` C11/C++17 ABI (`--emit-shared`, `--emit-static`, `--emit-header`, `--c-prefix`) or typed WebAssembly ABI v3 ES modules (`--emit-wasm-esm`).
+`keel` provides Cargo-style subcommands: `new`/`init`, `pkg set/info`, `add`/`remove`/`lock`/`fetch`/`update`/`deps`, `override add/remove/list/clear`, `cache gc`, `check`/`build`/`run`/`test`, opt-in `lint --strict-sigs [--fix] [--json]`, `release-check`, and `lsp`. Native builds cache per-module `.kmi`, `KSIG1`, and `.o` artifacts (`--build-cache PATH`, `KEEL_BUILD_CACHE`, read-only under `--frozen`). Library targets export monomorphic root `pub fn` declarations through the frozen `keel_cabi_v1` C11/C++17 ABI (`--emit-shared`, `--emit-static`, `--emit-header`, `--c-prefix`) or typed WebAssembly ABI v3 ES modules (`--emit-wasm-esm`).
 
 ### Browser Playground
 
