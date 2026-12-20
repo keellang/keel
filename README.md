@@ -1,3 +1,12 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <img src="assets/logo.svg" alt="Keel Enso Mon Logo" height="88" />
+  </picture>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/mascot.png" alt="Keel Albatross Mascot" height="88" />
+</p>
+
 # Keel v1.0.0
 
 **Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM) and WebAssembly, a bundled standard library (`std` 1.0.0), and **58 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
