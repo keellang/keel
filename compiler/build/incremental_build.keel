@@ -614,7 +614,7 @@ fn check_and_lower_graph_cached(
 
 fn build_cached_objs(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
-  debug: Bool, mode_tag: String, pre_dig: String, unit_keys: Map[String, (String, String)],
+  hints_digest: String, debug: Bool, mode_tag: String, pre_dig: String, unit_keys: Map[String, (String, String)],
   extra_flags: List[String], clang_fp: String, headers_digest: String,
   runtime_dir: String, c_files: List[String], plan: reloc.LazySplitPlan,
   temps: MutList[String]
@@ -646,7 +646,8 @@ fn build_cached_objs(
         }
       }
       if source_key != "" {
-        blake.hash_string("keel-obj-v5\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${dbg_s}\u{0000}${mode_tag}\u{0000}${source_key}\u{0000}${u.lu_reloc_sym}\u{0000}${u.lu_fn_count}\u{0000}${u.lu_span_count}\u{0000}${u.lu_ctfe_sig}")
+        let hints_part = if hints_digest == "" { "" } else { "\u{0000}hints:${hints_digest}" }
+        blake.hash_string("keel-obj-v5\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${dbg_s}\u{0000}${mode_tag}\u{0000}${source_key}\u{0000}${u.lu_reloc_sym}\u{0000}${u.lu_fn_count}\u{0000}${u.lu_span_count}\u{0000}${u.lu_ctfe_sig}${hints_part}")
       } else {
         let ll = reloc.emit_lazy_unit(plan, u)
         cached_ll = .Some(ll)
@@ -785,7 +786,7 @@ fn arch_tag(arch: lc.native.ArchSpec) -> String / {} = match arch {
 
 fn build_checked_project_slice(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
-  debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
+  hints_digest: String, debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
   arch: lc.native.ArchSpec, headers_digest: String, runtime_dir: String,
   c_files: List[String], plan: reloc.LazySplitPlan, output: String, temps: MutList[String],
   kmi_hits: Int, kmi_misses: Int, verify_retries: Int, sig_hits: Int, sig_misses: Int
@@ -798,7 +799,7 @@ fn build_checked_project_slice(
     (clang_fingerprint(clang_bin, opt, debug, extra_flags)?, 1)
   }
   let (unit_objs, rt_objs, unit_obj_keys, rt_obj_keys, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses, ci) =
-    build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, debug, "exe", pre_dig, unit_keys,
+    build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, "exe", pre_dig, unit_keys,
                       extra_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, temps)?
   let glue_key = if disabled { "" } else {
     blake.hash_string("keel-glue-v1\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${dbg_s}\u{0000}exe\u{0000}${plan.lsp_glue_ll}")
@@ -853,13 +854,24 @@ fn build_checked_project_slice(
             ci + glue_ci + 1, probes, verify_retries, sig_hits, sig_misses, glue_hit, false))
 }
 
-fn apply_ir_opt(opt_ir: Bool, verify_opt: Bool, linked: link.Linked) -> Result[link.Linked, String] / {IO, Mut} {
-  if !opt_ir { return .Ok(linked) }
-  let src = linked.lk_verified
-  let linked2 = link.optimize(linked)?
-  if !verify_opt { return .Ok(linked2) }
+fn apply_ir_opt(opt_ir: Bool, verify_opt: Bool, opt_hints: Option[String],
+    opt_hints_strict: Bool, linked: link.Linked) -> Result[(link.Linked, String), String] / {IO, Mut} {
+  let mut cur = linked
+  let mut hints_digest = ""
+  match opt_hints {
+    .Some(path) => {
+      let (hinted_v, hst) = ov.apply_opt_hints_file(cur.lk_verified, path, opt_hints_strict, 15)?
+      cur = cur.copy(lk_verified = hinted_v)
+      hints_digest = hst.has_accepted_digest
+    },
+    .None => ()
+  }
+  if !opt_ir { return .Ok((cur, hints_digest)) }
+  let src = cur.lk_verified
+  let linked2 = link.optimize(cur)?
+  if !verify_opt { return .Ok((linked2, hints_digest)) }
   ignore(ov.verify_strict(src, linked2.lk_verified, 10, 8)?)
-  .Ok(linked2)
+  .Ok((linked2, hints_digest))
 }
 
 fn cleanup_temps(temps: MutList[String]) -> Unit / {IO, Mut} {
@@ -872,12 +884,13 @@ fn cleanup_temps(temps: MutList[String]) -> Unit / {IO, Mut} {
 
 fn finish_project_build(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
-  verify_opt: Bool, debug: Bool, arch: lc.native.ArchSpec, headers_digest: String, runtime_dir: String,
+  verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool, debug: Bool,
+  arch: lc.native.ArchSpec, headers_digest: String, runtime_dir: String,
   c_files: List[String], output: String,
   raw_linked: link.Linked, kmi_hits: Int, kmi_misses: Int, verify_retries: Int,
   sig_hits: Int, sig_misses: Int, pre_dig: String, unit_keys: Map[String, (String, String)]
 ) -> Result[Stats, String] / {IO, Mut} {
-  let linked = apply_ir_opt(opt_ir, verify_opt, raw_linked)?
+  let (linked, hints_digest) = apply_ir_opt(opt_ir, verify_opt, opt_hints, opt_hints_strict, raw_linked)?
   let plan = reloc.plan_lazy(debug, .None, linked)?
   let temps = MutList[String].new()
   defer { cleanup_temps(temps) }
@@ -888,11 +901,11 @@ fn finish_project_build(
       temps.push(s_arm)
       temps.push(s_x86)
       let st1 = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, .ArchArm64, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchArm64, headers_digest, runtime_dir,
         c_files, plan, s_arm, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       let st2 = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, .ArchX86_64, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchX86_64, headers_digest, runtime_dir,
         c_files, plan, s_x86, temps, 0, 0, 0, 0, 0
       )?
       lc.combine_universal_lipo([s_arm, s_x86], output)?
@@ -903,7 +916,7 @@ fn finish_project_build(
     },
     _ => {
       let stats = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, arch, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, arch, headers_digest, runtime_dir,
         c_files, plan, output, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       if debug { lc.ensure_darwin_dsym(output)? }
@@ -913,10 +926,10 @@ fn finish_project_build(
   }
 }
 
-pub fn build_checked_project(
+pub fn build_checked_project_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
-  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
-  arch: lc.native.ArchSpec, runtime_dir: String, output: String,
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
   cp: checker.CheckedProject
 ) -> Result[Stats, String] / {IO, Mut} {
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
@@ -929,16 +942,26 @@ pub fn build_checked_project(
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_cached(policy, false, cp)?
   finish_project_build(
-    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, debug, arch,
+    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, arch,
     headers_digest, runtime_dir, c_files, output, raw_linked,
     kmi_hits, kmi_misses, verify_retries, 0, cp.cp_modules.len, pre_dig, unit_keys
   )
 }
 
-pub fn build_project_graph(
+pub fn build_checked_project(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
   arch: lc.native.ArchSpec, runtime_dir: String, output: String,
+  cp: checker.CheckedProject
+) -> Result[Stats, String] / {IO, Mut} =
+  build_checked_project_with_hints(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, arch, runtime_dir, output, cp
+  )
+
+pub fn build_project_graph_with_hints(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
   g: graph.Graph
 ) -> Result[Stats, String] / {IO, Mut} {
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
@@ -952,15 +975,25 @@ pub fn build_project_graph(
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys) =
     check_and_lower_graph_cached(policy, false, g)?
   finish_project_build(
-    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, debug, arch,
+    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, arch,
     headers_digest, runtime_dir, c_files, output, raw_linked,
     kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys
   )
 }
 
+pub fn build_project_graph(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
+  arch: lc.native.ArchSpec, runtime_dir: String, output: String,
+  g: graph.Graph
+) -> Result[Stats, String] / {IO, Mut} =
+  build_project_graph_with_hints(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, arch, runtime_dir, output, g
+  )
+
 fn build_checked_library_slice(
   policy: bc.Policy, verify_cache: Bool, stamp: String, target_os: lc.native.TargetOs, lib_kind: lc.native.LibKind,
-  clang_bin: String, opt: String, opt_ir: Bool, debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
+  clang_bin: String, opt: String, opt_ir: Bool, hints_digest: String, debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
   arch: lc.native.ArchSpec,
   headers_digest: String, runtime_dir: String, c_files: List[String],
   plan: reloc.LazySplitPlan, manifest: exports.ExportManifest, hdr_dir: String,
@@ -973,7 +1006,7 @@ fn build_checked_library_slice(
     (clang_fingerprint(clang_bin, opt, debug, cf_flags)?, 1)
   }
   let (unit_objs, rt_objs, _, _, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses, ci) =
-    build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, debug, "lib:${manifest.em_prefix}", pre_dig, unit_keys,
+    build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, "lib:${manifest.em_prefix}", pre_dig, unit_keys,
                       cf_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, temps)?
   let glue_ll = bc.create_staging_path(policy, "keel-glue", ".ll")?
   let glue_obj = bc.create_staging_path(policy, "keel-glue", bc.obj_ext())?
@@ -1019,10 +1052,10 @@ fn file_extension(p: String) -> String / {} {
   ""
 }
 
-pub fn build_checked_library(
+pub fn build_checked_library_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
-  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
-  arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
   runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} {
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
@@ -1034,7 +1067,7 @@ pub fn build_checked_library(
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_cached(policy, true, cp)?
-  let linked = apply_ir_opt(opt_ir, verify_opt, raw_linked)?
+  let (linked, hints_digest) = apply_ir_opt(opt_ir, verify_opt, opt_hints, opt_hints_strict, raw_linked)?
   let manifest = match exports.collect(.TargetC, c_prefix, cp, linked.lk_verified) {
     .Ok(m) => m,
     .Err(d) => return .Err("${d.code}: ${d.message}")
@@ -1063,12 +1096,12 @@ pub fn build_checked_library(
       temps.push(s_arm)
       temps.push(s_x86)
       let st1 = build_checked_library_slice(
-        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, .ArchArm64,
+        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchArm64,
         headers_digest, runtime_dir, c_files, plan, manifest, hdr_dir, shim_path,
         path.basename(output), s_arm, temps, kmi_hits, kmi_misses, verify_retries
       )?
       let st2 = build_checked_library_slice(
-        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, .ArchX86_64,
+        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchX86_64,
         headers_digest, runtime_dir, c_files, plan, manifest, hdr_dir, shim_path,
         path.basename(output), s_x86, temps, 0, 0, 0
       )?
@@ -1080,7 +1113,7 @@ pub fn build_checked_library(
     },
     _ => {
       let stats = build_checked_library_slice(
-        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, debug, pre_dig, unit_keys, arch,
+        policy, verify_cache, stamp, target_os, lib_kind, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, arch,
         headers_digest, runtime_dir, c_files, plan, manifest, hdr_dir, shim_path,
         path.basename(output), output, temps, kmi_hits, kmi_misses, verify_retries
       )?
@@ -1090,6 +1123,17 @@ pub fn build_checked_library(
     }
   }
 }
+
+pub fn build_checked_library(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
+  arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
+  runtime_dir: String, output: String, cp: checker.CheckedProject
+) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} =
+  build_checked_library_with_hints(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug,
+    arch, lib_kind, c_prefix, runtime_dir, output, cp
+  )
 
 pub fn run_checked_project_live(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -1146,20 +1190,29 @@ pub fn run_checked_project_json(
   else { .Err("native binary exited with code ${code}: ${trim("${stderr_s}\n${stdout_s}")}") }
 }
 
-pub fn run_project_graph_live(
+pub fn run_project_graph_live_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
-  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
-  args: List[String], runtime_dir: String, g: graph.Graph
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} {
   let exe_suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
   let exe_path = bc.create_staging_path(policy, "keel-inc", exe_suffix)?
   defer { bc.remove_exe_with_sidecars(exe_path) }
-  let stats = build_project_graph(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, debug, .ArchHost, runtime_dir, exe_path, g
+  let stats = build_project_graph_with_hints(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict, debug, .ArchHost, runtime_dir, exe_path, g
   )?
   let code = lc.run_executable_live(exe_path, args)?
   .Ok((code, stats))
 }
+
+pub fn run_project_graph_live(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
+  args: List[String], runtime_dir: String, g: graph.Graph
+) -> Result[(Int, Stats), String] / {IO, Mut} =
+  run_project_graph_live_with_hints(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, args, runtime_dir, g
+  )
 
 fn build_cached_runtime_only(
   policy: bc.Policy, verify_cache: Bool, clang_bin: String, opt: String,
