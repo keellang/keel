@@ -11,7 +11,7 @@
 
 **Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM) and WebAssembly, a bundled standard library (`std` 1.0.0), and **58 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
 
-- **Website & Live Playground:** [keellang.github.io](https://keellang.github.io) · [keel.kgy-production.xyz](https://keel.kgy-production.xyz) (compiled locally in-browser via self-hosted `wasm32-wasip1`)
+- **Website & Live Playground:** [keellang.github.io](https://keellang.github.io) (compiled locally in-browser via self-hosted `wasm32-wasip1`)
 - **Benchmarks (7 workloads × 3 OSes):** [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks)
 - **License:** MIT — see [LICENSE](LICENSE) and [CHANGELOG.md](CHANGELOG.md)
 
