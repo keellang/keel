@@ -34,8 +34,8 @@ enum Kind { Total, Partial, Opaque }
 record Ctx(schemas: List[(String, ir.Schema)], blocks: MutMap[Int, ir.Block],
   children: MutMap[Int, List[Int]], barrier: MutSet[Int], types: MutMap[Int, ir.IrTy],
   lits: MutMap[Int, ir.Literal], uf: MutMap[Int, Int], forms: MutMap[Int, List[ENode]],
-  cost: MutMap[Int, Int], scope: MutList[MutMap[String, Int]], fresh: MutList[Int],
-  count: MutList[Int], max_nodes: Int)
+  cost: MutMap[Int, Int], scope: MutList[MutMap[String, Int]], blits: MutList[MutMap[String, Int]],
+  fresh: MutList[Int], count: MutList[Int], max_nodes: Int)
 
 fn need[T](x: Option[T]) -> T / {} = match x {
   .Some(v) => v, .None => panic("missing definition in verified IR")
@@ -524,11 +524,13 @@ fn register(c: Ctx, keys: MutList[String], k: String, id: Int) -> Unit / Mut {
   }
 }
 
-fn define_lit(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr) -> Unit / Mut {
+// Literal instructions are deduplicated and rematerialized per block (as in
+// Cranelift's elaborator) so constants never gain cross-block live ranges.
+fn define_lit(c: Ctx, out: MutList[ir.Instr], i: ir.Instr) -> Unit / Mut {
   match i.op {
     .Lit(v) => {
       ignore(c.lits.insert(i.dst, v))
-      register(c, keys, lit_key(v), i.dst)
+      ignore(c.blits[0].insert(lit_key(v), i.dst))
     },
     _ => unit
   }
@@ -536,11 +538,11 @@ fn define_lit(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr
   out.push(i)
 }
 
-fn lit_id(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], v: ir.Literal, at: diag.Span) -> Int / Mut {
-  match top(c).get(lit_key(v)) { .Some(x) => return x, .None => unit }
+fn lit_id(c: Ctx, out: MutList[ir.Instr], v: ir.Literal, at: diag.Span) -> Int / Mut {
+  match c.blits[0].get(lit_key(v)) { .Some(x) => return x, .None => unit }
   let x = c.fresh[0]
   c.fresh.set(0, x + 1)
-  define_lit(c, out, keys, ir.Instr(x, lit_ty(v), .Lit(v), [], at))
+  define_lit(c, out, ir.Instr(x, lit_ty(v), .Lit(v), [], at))
   x
 }
 
@@ -583,10 +585,10 @@ fn saturate(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr, 
       return unit
     },
     .Some(.K(v)) => {
-      match top(c).get(lit_key(v)) {
+      match c.blits[0].get(lit_key(v)) {
         .Some(x) => alias(c, i.dst, x),
         .None => {
-          define_lit(c, out, keys, ir.Instr(i.dst, lit_ty(v), .Lit(v), [], i.at))
+          define_lit(c, out, ir.Instr(i.dst, lit_ty(v), .Lit(v), [], i.at))
           bump(c)
         }
       }
@@ -613,7 +615,7 @@ fn saturate(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr, 
     let ids = MutList[Int].new()
     let mut j = 0
     while j < n.args.len {
-      match n.args[j] { .V(x) => ids.push(x), .K(v) => ids.push(lit_id(c, out, keys, v, i.at)) }
+      match n.args[j] { .V(x) => ids.push(x), .K(v) => ids.push(lit_id(c, out, v, i.at)) }
       j = j + 1
     }
     out.push(ir.Instr(i.dst, i.ty, n.op, ids.snapshot(), i.at))
@@ -628,9 +630,9 @@ fn step(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], raw: ir.Instr) ->
   let i = raw.copy(args = raw.args.map(x => resolve(c, x)))
   match i.op {
     .Lit(v) if r.same_ty(i.ty, lit_ty(v)) => {
-      match top(c).get(lit_key(v)) {
+      match c.blits[0].get(lit_key(v)) {
         .Some(x) => alias(c, i.dst, x),
-        .None => define_lit(c, out, keys, i)
+        .None => define_lit(c, out, i)
       }
       return unit
     },
@@ -670,6 +672,7 @@ fn visit(c: Ctx, id: Int) -> Unit / Mut {
   if handler { c.scope.push(MutMap[String, Int].new()) }
   let keys = MutList[String].new()
   let out = MutList[ir.Instr].new()
+  c.blits.set(0, MutMap[String, Int].new())
   b.code.for_each(i => step(c, out, keys, i))
   ignore(c.blocks.insert(id, b.copy(code = out.snapshot(), term = subst_term(c, b.term))))
   match c.children.get(id) {
@@ -704,8 +707,10 @@ pub fn run(schemas: List[(String, ir.Schema)], f: ir.Func, order: List[Int],
   scope.push(MutMap[String, Int].new())
   let count = MutList[Int].new()
   count.push(0)
+  let blits = MutList[MutMap[String, Int]].new()
+  blits.push(MutMap[String, Int].new())
   let c = Ctx(schemas, blocks, children, barrier, types, MutMap[Int, ir.Literal].new(),
-    MutMap[Int, Int].new(), MutMap[Int, List[ENode]].new(), MutMap[Int, Int].new(), scope, fresh,
+    MutMap[Int, Int].new(), MutMap[Int, List[ENode]].new(), MutMap[Int, Int].new(), scope, blits, fresh,
     count, if max_nodes < 1 { 1 } else { max_nodes })
   visit(c, f.entry)
   if count[0] == 0 { return (f, 0) }
