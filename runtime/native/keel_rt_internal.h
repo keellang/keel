@@ -51,8 +51,16 @@ typedef enum KeelObjKind {
     KEEL_OBJ_CHANNEL      = 25,
     KEEL_OBJ_SCOPE        = 26,
     KEEL_OBJ_TASK         = 27,
-    KEEL_OBJ_HASH_STATE   = 28
+    KEEL_OBJ_HASH_STATE   = 28,
+    KEEL_OBJ_SIMD         = 29
 } KeelObjKind;
+
+typedef enum KeelSimdKind {
+    KEEL_SIMD_U8X16 = 0,
+    KEEL_SIMD_I32X4 = 1,
+    KEEL_SIMD_I64X2 = 2,
+    KEEL_SIMD_F64X2 = 3
+} KeelSimdKind;
 
 enum {
     KEEL_GC_OLD        = KEEL_GC_CORE_OLD,
@@ -225,6 +233,15 @@ typedef struct KeelObjRange {
     int64_t stop;
     uint8_t inclusive;
 } KeelObjRange;
+
+typedef struct KeelObjSimd {
+    KeelObjHdr hdr;
+    uint8_t simd_kind;
+    uint64_t lo;
+    uint64_t hi;
+} KeelObjSimd;
+
+_Static_assert(_Alignof(KeelObjSimd) <= 8, "KeelObjSimd alignment must be at most 8 bytes");
 
 typedef struct KeelObjRawBuf {
     KeelObjHdr hdr;
@@ -763,6 +780,7 @@ bool keel_int_checked_sub(int64_t a, int64_t b, int64_t *out);
 bool keel_int_checked_mul(int64_t a, int64_t b, int64_t *out);
 KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out);
 KeelVal keel_unwrap_contents(KeelVal v, bool *frozen_err);
+bool keel_get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_start, size_t *out_len);
 
 /* String builder for show_value and JSON */
 typedef struct KeelStrBuf {
@@ -877,5 +895,15 @@ bool keel_sched_call_fn_vals(KeelRt *rt, int32_t fn_id, size_t arg_root_base, in
                              KeelVal *out_val, KeelObjFailure **out_fail);
 void keel_sched_reset_call_state(KeelRt *rt);
 void keel_sched_format_failure(const KeelRt *rt, const KeelObjFailure *fail, KeelStrBuf *out);
+
+/* keel_simd.c — Portable 128-bit SIMD objects, unboxing/boxing, and fallback ops */
+KeelObjSimd *keel_simd_alloc(KeelRt *rt, uint8_t kind, uint64_t lo, uint64_t hi);
+void keel_simd_box_slot(KeelRt *rt, KeelFrame *frame, int32_t slot, int32_t kind, uint64_t lo, uint64_t hi);
+void keel_simd_unbox(const KeelFrame *frame, int32_t slot, uint64_t *out_words);
+const uint8_t *keel_simd_bytes_ptr(const KeelFrame *frame, int32_t bytes_slot, int64_t offset);
+void keel_simd_append_show(KeelStrBuf *sb, const KeelObjSimd *s);
+KeelVal keel_simd_show_val(KeelRt *rt, const KeelObjSimd *s);
+int32_t keel_simd_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
+                     const int32_t *args, int32_t argc, int32_t span_id);
 
 #endif /* KEEL_RT_INTERNAL_H */

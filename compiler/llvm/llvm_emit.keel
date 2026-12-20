@@ -8,6 +8,7 @@ import module llvm.llvm_abi as abi
 import module llvm.llvm_meta as meta
 import module llvm.llvm_debug as dwarf
 import module llvm.llvm_unbox as unbox
+import module llvm.llvm_simd as simd
 
 fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
   let mut n = initial
@@ -122,6 +123,7 @@ fn needs_scalar_intrinsics(p: ir.Program, ctfe: Set[String]) -> Bool / {} {
   p.functions.for_each(f => {
     f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
       .Unary(_) => used = true, .Binary(_) => used = true, .IntOp(_) => used = true,
+      .SimdOp(_) => used = true,
       _ => unit
     }))
   })
@@ -336,16 +338,19 @@ fn tick(e: Emitter, at: diag.Span) -> String / Mut {
   span
 }
 
-fn call(e: Emitter, op: String, slot: Int, operands: String, resume: Option[Int]) -> Unit / Mut {
+fn call_sym(e: Emitter, sym: String, slot: Int, operands: String, resume: Option[Int]) -> Unit / Mut {
   let k = fresh(e)
   let rc = "%rc.${k}"
-  e.body.push("  ${rc} = call i32 @keel_rt_${op}(ptr %rt, ptr %frame, i32 ${slot}${operands})${e.loc}\n")
+  e.body.push("  ${rc} = call i32 @${sym}(ptr %rt, ptr %frame, i32 ${slot}${operands})${e.loc}\n")
   let next = match resume {
     .Some(pc) => "resume_${pc}",
     .None => "cont.${k}"
   }
   checked(e, rc, next)
 }
+
+fn call(e: Emitter, op: String, slot: Int, operands: String, resume: Option[Int]) -> Unit / Mut =
+  call_sym(e, "keel_rt_${op}", slot, operands, resume)
 
 fn sync(e: Emitter, op: String, slot: Int, operands: String) -> Unit / Mut =
   call(e, op, slot, operands, .None)
@@ -388,6 +393,13 @@ fn scalar_word(e: Emitter, dst: Int, tag: Int, bits: String) -> Unit / Mut {
 fn unbox_from_slot(e: Emitter, slot: Int, ty: ir.IrTy) -> String / Mut {
   if unbox.slot_is_in(e.slot_types, slot, ir.IrTy.TNever) {
     return unbox.zero_lit(ty)
+  }
+  if simd.is_simd_ty(ty) {
+    let k = fresh(e)
+    e.body.push("  %ub.sbuf.${k} = alloca <2 x i64>, align 16${e.loc}\n  call void @keel_simd_unbox(ptr %frame, i32 ${slot}, ptr %ub.sbuf.${k})${e.loc}\n  %ub.sw.${k} = load <2 x i64>, ptr %ub.sbuf.${k}, align 16${e.loc}\n")
+    if ty == ir.IrTy.TI64x2 { return "%ub.sw.${k}" }
+    e.body.push("  %ub.sv.${k} = bitcast <2 x i64> %ub.sw.${k} to ${simd.llvm_vec_ty(ty)}${e.loc}\n")
+    return "%ub.sv.${k}"
   }
   let raw = load_word(e, slot, 1)
   match ty {
@@ -432,6 +444,15 @@ fn payload_bits_of_unboxed(e: Emitter, val: String, ty: ir.IrTy) -> String / Mut
 }
 
 fn box_scalar_to_slot(e: Emitter, dst: Int, ty: ir.IrTy, val: String) -> Unit / Mut {
+  if simd.is_simd_ty(ty) {
+    let k = fresh(e)
+    let w = if ty == ir.IrTy.TI64x2 { val } else {
+      e.body.push("  %bx.sw.${k} = bitcast ${simd.llvm_vec_ty(ty)} ${val} to <2 x i64>${e.loc}\n")
+      "%bx.sw.${k}"
+    }
+    e.body.push("  %bx.slo.${k} = extractelement <2 x i64> ${w}, i32 0${e.loc}\n  %bx.shi.${k} = extractelement <2 x i64> ${w}, i32 1${e.loc}\n  call void @keel_simd_box_slot(ptr %rt, ptr %frame, i32 ${dst}, i32 ${simd.simd_kind(ty)}, i64 %bx.slo.${k}, i64 %bx.shi.${k})${e.loc}\n")
+    return unit
+  }
   let bits = payload_bits_of_unboxed(e, val, ty)
   scalar_word(e, dst, unbox.scalar_tag(ty), bits)
 }
@@ -446,13 +467,20 @@ fn literal(e: Emitter, dst: Int, value: ir.Literal) -> Unit / Mut = match value 
   .LBytes(b) => sync(e, "lit_bytes", dst, ", ptr ${meta.intern_bytes(e.m, b)}, i32 ${b.len}")
 }
 
+fn is_simd_binary_eq(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Binary(op) => (op == "==" || op == "!=") && ins.args.len == 2 && match st.get(ins.args[0]) {
+    .Some(t) => simd.is_simd_ty(t), _ => false
+  },
+  _ => false
+}
+
 fn inline_instr(e: Emitter, ins: ir.Instr) -> Bool / {} = match ins.op {
   .Lit(value) => match value {
     .LUnit => true, .LBool(_) => true, .LInt(_) => true, .LFloat(_) => true, .LRune(_) => true,
     _ => false
   },
   .Unary(_) => unbox.unbox_unary_ok(e.slot_types, ins),
-  .Binary(_) => unbox.unbox_binary_ok(e.slot_types, ins),
+  .Binary(_) => unbox.unbox_binary_ok(e.slot_types, ins) && !is_simd_binary_eq(e.slot_types, ins),
   .IntOp(_) => unbox.unbox_int_op_ok(e.slot_types, ins),
   .CellNew => e.local_cells.contains(ins.dst),
   .CellGet => ins.args.len == 1 && e.local_cells.contains(ins.args[0]),
@@ -722,6 +750,7 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .Unary(op) => sync(e, "unary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${span}"),
     .Binary(op) => call_resumable(e, bi, ii, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${a[1]}", span),
     .IntOp(op) => sync_op(e, "int_op", dst, op, a, span),
+    .SimdOp(op) => call_sym(e, "keel_simd_op", dst, "${named_args(e, op, a)}, i32 ${span}", .None),
     .StringOp(op) => sync_op(e, "str_op", dst, op, a, span),
     .TupleMake => sync(e, "tuple_make", dst, slots(e, a)),
     .TupleGet(i) => sync(e, "tuple_get", dst, ", i32 ${a[0]}, i32 ${i}"),
@@ -886,13 +915,13 @@ fn box_args_for_rt(e: Emitter, regs: MutMap[Int, String], args: List[Int]) -> Un
   }
 }
 
-fn unbox_rt_call(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
-                 bail_edges: MutList[(String, String)],
-                 op: String, dst: Int, dst_ty: ir.IrTy, operands: String,
-                 resume_pc: Option[Int]) -> Unit / Mut {
+fn unbox_sym_call(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
+                  bail_edges: MutList[(String, String)],
+                  sym: String, dst: Int, dst_ty: ir.IrTy, operands: String,
+                  resume_pc: Option[Int]) -> Unit / Mut {
   let k = fresh(e)
   let rc = "%rc.${k}"
-  e.body.push("  ${rc} = call i32 @keel_rt_${op}(ptr %rt, ptr %frame, i32 ${dst}${operands})\n")
+  e.body.push("  ${rc} = call i32 @${sym}(ptr %rt, ptr %frame, i32 ${dst}${operands})\n")
   let ok = "%ok.${k}"
   match resume_pc {
     .Some(_) => {
@@ -910,6 +939,12 @@ fn unbox_rt_call(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
     unbox_bind(e, plan, regs, dst, dst_ty, uv)
   }
 }
+
+fn unbox_rt_call(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
+                 bail_edges: MutList[(String, String)],
+                 op: String, dst: Int, dst_ty: ir.IrTy, operands: String,
+                 resume_pc: Option[Int]) -> Unit / Mut =
+  unbox_sym_call(e, plan, regs, bail_edges, "keel_rt_${op}", dst, dst_ty, operands, resume_pc)
 
 fn unbox_rt_resumable(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
                       bail_edges: MutList[(String, String)],
@@ -998,6 +1033,14 @@ fn emit_unbox_scalar_op(e: Emitter, plan: unbox.UnboxPlan,
     },
     .Binary(op) => {
       let k = fresh(e)
+      if is_simd_binary_eq(e.slot_types, ins) {
+        let sty = match e.slot_types.get(a[0]) { .Some(t) => t, _ => ir.IrTy.TU8x16 }
+        let x = unbox_read(e, regs, a[0], sty)
+        let y = unbox_read(e, regs, a[1], sty)
+        let res = simd.emit_simd_eq(e.body, () => fresh(e), sty, x, y, op == "!=")
+        unbox_bind(e, plan, regs, dst, .TBool, res)
+        return unit
+      }
       if unbox.two_slots_in(e.slot_types, a, ir.IrTy.TUnit) {
         unbox_bind(e, plan, regs, dst, .TBool, if op == "==" { "true" } else { "false" })
         return unit
@@ -1144,6 +1187,27 @@ fn emit_unbox_scalar_op(e: Emitter, plan: unbox.UnboxPlan,
         }
       }
     },
+    .SimdOp(op) => {
+      if op == "u8x16.load_bytes" || op == "i32x4.load_bytes" || op == "i64x2.load_bytes" || op == "f64x2.load_bytes" ||
+         op == "u8x16.load_slice" || op == "i32x4.load_slice" || op == "i64x2.load_slice" || op == "f64x2.load_slice" {
+        let k = fresh(e)
+        let off = unbox_read(e, regs, a[1], .TInt)
+        e.body.push("  %slp.${k} = call ptr @keel_simd_bytes_ptr(ptr %frame, i32 ${a[0]}, i64 ${off})\n  %slok.${k} = icmp ne ptr %slp.${k}, null\n  br i1 %slok.${k}, label %slfast.${k}, label %slcold.${k}\nslcold.${k}:\n")
+        box_scalar_to_slot(e, a[1], .TInt, off)
+        let sp = tick(e, ins.at)
+        e.body.push("  %slprc.${k} = call i32 @keel_simd_op(ptr %rt, ptr %frame, i32 ${dst}${named_args(e, op, a)}, i32 ${sp})\n  ret i32 %slprc.${k}\nslfast.${k}:\n  %slraw.${k} = load <16 x i8>, ptr %slp.${k}, align 1\n")
+        let res = if ins.ty == ir.IrTy.TU8x16 {
+          "%slraw.${k}"
+        } else {
+          e.body.push("  %slcast.${k} = bitcast <16 x i8> %slraw.${k} to ${simd.llvm_vec_ty(ins.ty)}\n")
+          "%slcast.${k}"
+        }
+        unbox_bind(e, plan, regs, dst, ins.ty, res)
+      } else {
+        simd.emit_simd_op(e.body, () => fresh(e), (s, ty) => unbox_read(e, regs, s, ty),
+                          (s, ty, v) => unbox_bind(e, plan, regs, s, ty, v), ins)
+      }
+    },
     _ => panic("unexpected unbox scalar op")
   }
 }
@@ -1152,7 +1216,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
                     regs: MutMap[Int, String], cell_regs: MutMap[Int, String],
                     bail_edges: MutList[(String, String)],
                     bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
-  if inline_instr(e, ins) {
+  if inline_instr(e, ins) || is_simd_binary_eq(e.slot_types, ins) || simd.unbox_simd_op_ok(e.slot_types, ins, true) {
     emit_unbox_scalar_op(e, plan, regs, cell_regs, ins)
     return unit
   }
@@ -1215,6 +1279,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .Unary(op) => unbox_rt_call(e, plan, regs, bail_edges, "unary", dst, dty, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${span}", .None),
     .Binary(op) => unbox_rt_resumable(e, plan, regs, bail_edges, bi, ii, "binary", dst, dty, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${a[1]}", span),
     .IntOp(op) => unbox_rt_call(e, plan, regs, bail_edges, "int_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
+    .SimdOp(op) => unbox_sym_call(e, plan, regs, bail_edges, "keel_simd_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
     .StringOp(op) => unbox_rt_call(e, plan, regs, bail_edges, "str_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
     .TupleMake => unbox_rt_call(e, plan, regs, bail_edges, "tuple_make", dst, dty, slots(e, a), .None),
     .TupleGet(i) => unbox_rt_call(e, plan, regs, bail_edges, "tuple_get", dst, dty, ", i32 ${a[0]}, i32 ${i}", .None),
@@ -1322,8 +1387,13 @@ fn emit_unbox_term(e: Emitter, f: ir.Func, regs: MutMap[Int, String], term: ir.T
     let k = fresh(e)
     if unbox.is_fast_scalar(f.ret) {
       let rv = unbox_read(e, regs, v, f.ret)
-      let bits = payload_bits_of_unboxed(e, rv, f.ret)
-      e.body.push("  %urt.${k} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(f.ret)}, 0\n  %urv.${k} = insertvalue %KeelVal %urt.${k}, i64 ${bits}, 1\n  %urd.${k} = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3\n  store %KeelVal %urv.${k}, ptr %urd.${k}, align 8\n  ret i32 ${abi.step_done}\n")
+      if simd.is_simd_ty(f.ret) {
+        box_scalar_to_slot(e, -1, f.ret, rv)
+        e.body.push("  ret i32 ${abi.step_done}\n")
+      } else {
+        let bits = payload_bits_of_unboxed(e, rv, f.ret)
+        e.body.push("  %urt.${k} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(f.ret)}, 0\n  %urv.${k} = insertvalue %KeelVal %urt.${k}, i64 ${bits}, 1\n  %urd.${k} = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3\n  store %KeelVal %urv.${k}, ptr %urd.${k}, align 8\n  ret i32 ${abi.step_done}\n")
+      }
     } else if f.ret == ir.IrTy.TUnit || unbox.slot_is_in(e.slot_types, v, ir.IrTy.TNever) {
       e.body.push("  %urd.${k} = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3\n  store %KeelVal { i64 ${abi.val_unit}, i64 0 }, ptr %urd.${k}, align 8\n  ret i32 ${abi.step_done}\n")
     } else {

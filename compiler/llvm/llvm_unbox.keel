@@ -3,6 +3,7 @@ module llvm.llvm_unbox
 
 import module ir.ir
 import module llvm.llvm_abi as abi
+import module llvm.llvm_simd as simd
 
 pub record FastFnInfo(symbol: String, param_tys: List[ir.IrTy], ret_ty: ir.IrTy, max_depth: Int)
 
@@ -29,7 +30,9 @@ pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
     match f.declared { .None => true, .Some(es) => es.len == 0 }
 
 pub fn is_fast_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
-  .TInt => true, .TFloat => true, .TBool => true, .TRune => true, _ => false
+  .TInt => true, .TFloat => true, .TBool => true, .TRune => true,
+  .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
+  _ => false
 }
 
 pub fn llvm_ty(ty: ir.IrTy) -> String / {} = match ty {
@@ -37,6 +40,7 @@ pub fn llvm_ty(ty: ir.IrTy) -> String / {} = match ty {
   .TFloat => "double",
   .TBool => "i1",
   .TRune => "i32",
+  _ if simd.is_simd_ty(ty) => simd.llvm_vec_ty(ty),
   _ => panic("not an unboxed scalar type")
 }
 
@@ -45,6 +49,7 @@ pub fn llvm_align(ty: ir.IrTy) -> Int / {} = match ty {
   .TFloat => 8,
   .TBool => 1,
   .TRune => 4,
+  _ if simd.is_simd_ty(ty) => 16,
   _ => panic("not an unboxed scalar type")
 }
 
@@ -53,6 +58,7 @@ pub fn zero_lit(ty: ir.IrTy) -> String / {} = match ty {
   .TFloat => "0.0",
   .TBool => "false",
   .TRune => "0",
+  _ if simd.is_simd_ty(ty) => "zeroinitializer",
   _ => panic("not an unboxed scalar type")
 }
 
@@ -109,6 +115,10 @@ pub fn unbox_binary_ok(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = matc
     let floats = two_slots_in(st, ins.args, ir.IrTy.TFloat)
     let runes = two_slots_in(st, ins.args, ir.IrTy.TRune)
     let units = two_slots_in(st, ins.args, ir.IrTy.TUnit)
+    let simds = ins.args.len == 2 && match (st.get(ins.args[0]), st.get(ins.args[1])) {
+      (.Some(a), .Some(b)) => a == b && simd.is_simd_ty(a),
+      _ => false
+    }
     (ints && ins.ty == ir.IrTy.TBool &&
       (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) ||
     (ints && ins.ty == ir.IrTy.TInt &&
@@ -120,7 +130,8 @@ pub fn unbox_binary_ok(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = matc
     (bools && ins.ty == ir.IrTy.TBool && (op == "==" || op == "!=" || op == "&&" || op == "||")) ||
     (runes && ins.ty == ir.IrTy.TBool &&
       (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) ||
-    (units && ins.ty == ir.IrTy.TBool && (op == "==" || op == "!="))
+    (units && ins.ty == ir.IrTy.TBool && (op == "==" || op == "!=")) ||
+    (simds && ins.ty == ir.IrTy.TBool && (op == "==" || op == "!="))
   },
   _ => false
 }
@@ -210,6 +221,10 @@ fn is_sync_eq_ty(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(s
   .Some(.TRune) => true,
   .Some(.TUnit) => true,
   .Some(.TString) => true,
+  .Some(.TU8x16) => true,
+  .Some(.TI32x4) => true,
+  .Some(.TI64x2) => true,
+  .Some(.TF64x2) => true,
   _ => false
 }
 
@@ -221,6 +236,7 @@ pub fn instr_may_suspend(st: Map[Int, ir.IrTy], ctfe_reachable: Bool, ins: ir.In
   .Unary(_) => false,
   .Binary(op) => (op == "==" || op == "!=") && !(ins.args.len == 2 && is_sync_eq_ty(st, ins.args[0])),
   .IntOp(_) => false,
+  .SimdOp(_) => false,
   .StringOp(_) => false,
   .TupleMake => false,
   .TupleGet(_) => false,
@@ -325,6 +341,7 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
   .Unary(_) => unbox_unary_ok(st, ins),
   .Binary(_) => unbox_binary_ok(st, ins),
   .IntOp(_) => unbox_int_op_ok(st, ins),
+  .SimdOp(_) => simd.unbox_simd_op_ok(st, ins, true),
   .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len",
   .SliceOp(op) => op == "byte_at" || op == "len",
   .FieldGet(_) => true,
@@ -350,6 +367,10 @@ pub fn cold_span_for(st: Map[Int, ir.IrTy], fast_fns: Map[String, FastFnInfo], i
      op == "<<" || op == ">>" || op == ">>>"),
   .IntOp(op) => unbox_int_op_ok(st, ins) &&
     (op == "shl" || op == "shr" || op == "shr_unsigned" || op == "to_int"),
+  .SimdOp(op) => op == "u8x16.load_bytes" || op == "i32x4.load_bytes" ||
+    op == "i64x2.load_bytes" || op == "f64x2.load_bytes" ||
+    op == "u8x16.load_slice" || op == "i32x4.load_slice" ||
+    op == "i64x2.load_slice" || op == "f64x2.load_slice",
   .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len",
   .SliceOp(op) => op == "byte_at" || op == "len",
   .FieldGet(_) => true,
@@ -382,6 +403,7 @@ fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.Ir
       .Unary(_) => if !unbox_unary_ok(st, ins) { ok = false },
       .Binary(_) => if !unbox_binary_ok(st, ins) { ok = false },
       .IntOp(_) => if !unbox_int_op_ok(st, ins) { ok = false },
+      .SimdOp(_) => if !simd.unbox_simd_op_ok(st, ins, false) { ok = false },
       .CellNew => if !local_cells.contains(ins.dst) { ok = false },
       .CellGet => if !(ins.args.len == 1 && local_cells.contains(ins.args[0])) { ok = false },
       .CellSet => if !(ins.args.len == 2 && local_cells.contains(ins.args[0])) { ok = false },
@@ -657,6 +679,7 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
             .Unary(_) => unbox_unary_ok(st, ins),
             .Binary(_) => unbox_binary_ok(st, ins),
             .IntOp(_) => unbox_int_op_ok(st, ins),
+            .SimdOp(_) => simd.unbox_simd_op_ok(st, ins, true),
             .CellNew => local_cells.contains(ins.dst),
             .CellGet => ins.args.len == 1 && local_cells.contains(ins.args[0]),
             .CellSet => ins.args.len == 2 && local_cells.contains(ins.args[0]),
@@ -903,6 +926,12 @@ pub fn emit_fast_companion(out: MutList[String], f: ir.Func, info: FastFnInfo,
             fast_bind(c, regs, dst, .TBool, "%frc.${k}")
           } else if two_slots_in(st, a, ir.IrTy.TUnit) {
             fast_bind(c, regs, dst, .TBool, if op == "==" { "true" } else { "false" })
+          } else if a.len == 2 && match st.get(a[0]) { .Some(t) => simd.is_simd_ty(t), _ => false } {
+            let sty = match st.get(a[0]) { .Some(t) => t, _ => ir.IrTy.TU8x16 }
+            let x = fast_read(c, regs, a[0], sty)
+            let y = fast_read(c, regs, a[1], sty)
+            let res = simd.emit_simd_eq(body, () => fast_fresh(c), sty, x, y, op == "!=")
+            fast_bind(c, regs, dst, .TBool, res)
           } else {
             let x = fast_read(c, regs, a[0], .TInt)
             let y = fast_read(c, regs, a[1], .TInt)
@@ -983,6 +1012,8 @@ pub fn emit_fast_companion(out: MutList[String], f: ir.Func, info: FastFnInfo,
             }
           }
         },
+        .SimdOp(_) => simd.emit_simd_op(body, () => fast_fresh(c), (s, ty) => fast_read(c, regs, s, ty),
+                                        (s, ty, v) => fast_bind(c, regs, s, ty, v), ins),
         .CallDirect(callee) => {
           let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee ${callee}") }
           let cargs = List[String].build { ca =>

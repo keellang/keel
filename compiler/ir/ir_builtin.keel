@@ -211,6 +211,89 @@ fn collection(c: v.Env, op: String, a: List[ir.IrTy], recv: ir.IrTy, mutable: Bo
   .Err("invalid collection operation ${op}")
 }
 
+fn simd_info(prefix: String) -> Option[(ir.IrTy, ir.IrTy, Int, Bool, Bool)] / {} = match prefix {
+  "u8x16" => .Some((.TU8x16, .TInt, 16, true, true)),
+  "i32x4" => .Some((.TI32x4, .TInt, 4, true, true)),
+  "i64x2" => .Some((.TI64x2, .TInt, 2, true, false)),
+  "f64x2" => .Some((.TF64x2, .TFloat, 2, false, false)),
+  _ => .None
+}
+
+fn simd_split(op: String) -> Option[(String, String)] / {} {
+  let bs = op.bytes()
+  let mut i = 0
+  while i < bs.len {
+    if bs[i] == 46 {
+      match (bs[0..<i].to_string(), bs[(i + 1)..<bs.len].to_string()) {
+        (.Ok(p), .Ok(m)) => return .Some((p, m)),
+        _ => return .None
+      }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn all_ty(args: List[ir.IrTy], expected: ir.IrTy) -> Bool / {} {
+  let mut i = 0
+  while i < args.len {
+    if args[i] != expected { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn simd(op: String, args: List[ir.IrTy]) -> Result[ir.IrTy, String] / {} {
+  let (prefix, method) = match simd_split(op) {
+    .Some(p) => p, .None => return .Err("invalid SIMD operation ${op}")
+  }
+  let (vty, lane, lanes, is_int, has_sat) = match simd_info(prefix) {
+    .Some(info) => info, .None => return .Err("invalid SIMD operation ${op}")
+  }
+  let n = args.len
+  match method {
+    "splat" if n == 1 && args[0] == lane => return .Ok(vty),
+    "from_lanes" if n == lanes && all_ty(args, lane) => return .Ok(vty),
+    "load_bytes" if n == 2 && args[0] == ir.IrTy.TBytes && args[1] == ir.IrTy.TInt => return .Ok(vty),
+    "load_slice" if n == 2 && args[0] == ir.IrTy.TScopedView("ByteSlice", []) && args[1] == ir.IrTy.TInt => return .Ok(vty),
+    "from_bits" if !is_int && n == 1 && args[0] == ir.IrTy.TI64x2 => return .Ok(.TF64x2),
+    "extract" if n == 2 && args[0] == vty && args[1] == ir.IrTy.TInt => return .Ok(lane),
+    "replace" if n == 3 && args[0] == vty && args[1] == ir.IrTy.TInt && args[2] == lane => return .Ok(vty),
+    "to_bytes" if n == 1 && args[0] == vty => return .Ok(.TBytes),
+    "to_u8x16" if n == 1 && args[0] == vty => return .Ok(.TU8x16),
+    "to_i32x4" if n == 1 && args[0] == vty => return .Ok(.TI32x4),
+    "to_i64x2" if n == 1 && args[0] == vty => return .Ok(.TI64x2),
+    "to_f64x2" if n == 1 && args[0] == vty => return .Ok(.TF64x2),
+    "to_bits" if !is_int && n == 1 && args[0] == vty => return .Ok(.TI64x2),
+    "not" if n == 1 && args[0] == vty => return .Ok(vty),
+    "bitselect" if n == 3 && args[0] == vty && args[1] == vty && args[2] == vty => return .Ok(vty),
+    "neg" if prefix != "u8x16" && n == 1 && args[0] == vty => return .Ok(vty),
+    "wrapping_sum" if is_int && n == 1 && args[0] == vty => return .Ok(.TInt),
+    "sum_u64" if prefix == "u8x16" && n == 1 && args[0] == vty => return .Ok(.TInt),
+    "sum_i64" if prefix == "i32x4" && n == 1 && args[0] == vty => return .Ok(.TInt),
+    "div" if !is_int && n == 2 && args[0] == vty && args[1] == vty => return .Ok(vty),
+    "abs" if !is_int && n == 1 && args[0] == vty => return .Ok(vty),
+    "sqrt" if !is_int && n == 1 && args[0] == vty => return .Ok(vty),
+    "sum" if !is_int && n == 1 && args[0] == vty => return .Ok(.TFloat),
+    _ => {
+      if n == 2 && args[0] == vty && args[1] == vty {
+        if r.has(["and", "or", "xor", "add", "sub", "mul"], method) { return .Ok(vty) }
+        if has_sat && (method == "sat_add" || method == "sat_sub") { return .Ok(vty) }
+        if (has_sat || !is_int) && (method == "min" || method == "max") { return .Ok(vty) }
+        if r.has(["eq_mask", "lt_mask", "le_mask", "gt_mask", "ge_mask"], method) {
+          return .Ok(if is_int { vty } else { .TI64x2 })
+        }
+      }
+      if is_int && n == 2 && args[0] == vty && args[1] == ir.IrTy.TInt {
+        if method == "shl" || method == "shr" || (method == "ushr" && prefix != "u8x16") {
+          return .Ok(vty)
+        }
+      }
+      .Err("invalid SIMD operation ${op}")
+    }
+  }
+}
+
 pub fn result(c: v.Env, i: ir.Instr, a: List[ir.IrTy]) -> Result[ir.IrTy, String] / Mut {
   let n = a.len
   match i.op {
@@ -222,6 +305,7 @@ pub fn result(c: v.Env, i: ir.Instr, a: List[ir.IrTy]) -> Result[ir.IrTy, String
     .Unary("~") if n == 1 && a[0] == ir.IrTy.TInt => return .Ok(.TInt),
     .IntOp(op) => return numeric(op, a),
     .StringOp(op) => return text(op, a),
+    .SimdOp(op) => return simd(op, a),
     .CollectionOp(op) if n > 0 => match a[0] {
       .TMutList(t) => return collection(c, op, a, .TList(t), true, false),
       .TMutSet(k) => return collection(c, op, a, .TSet(k), true, false),

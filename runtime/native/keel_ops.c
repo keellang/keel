@@ -629,6 +629,13 @@ bool keel_try_hash_sync(int64_t h, KeelVal v, int64_t *out_h, int depth) {
             *out_h = keel_fnv_word(acc, (int64_t)sum);
             return true;
         }
+        case KEEL_OBJ_SIMD: {
+            KeelObjSimd *s = (KeelObjSimd *)o;
+            if (s->simd_kind == KEEL_SIMD_F64X2) return false;
+            int64_t acc = keel_fnv_word(keel_fnv_byte(h, (uint8_t)(0x30U + s->simd_kind)), (int64_t)s->lo);
+            *out_h = keel_fnv_word(acc, (int64_t)s->hi);
+            return true;
+        }
         default:
             return false;
         }
@@ -675,6 +682,20 @@ int keel_try_equal_sync(const KeelRt *rt, bool key_mode, KeelVal a, KeelVal b, i
             KeelObjRange *ra = (KeelObjRange *)oa;
             KeelObjRange *rb = (KeelObjRange *)ob;
             return (ra->start == rb->start && ra->stop == rb->stop && ra->inclusive == rb->inclusive) ? 1 : 0;
+        }
+        case KEEL_OBJ_SIMD: {
+            KeelObjSimd *sa = (KeelObjSimd *)oa;
+            KeelObjSimd *sb = (KeelObjSimd *)ob;
+            if (sa->simd_kind != sb->simd_kind) return 0;
+            if (sa->simd_kind == KEEL_SIMD_F64X2) {
+                double a0 = 0.0, a1 = 0.0, b0 = 0.0, b1 = 0.0;
+                memcpy(&a0, &sa->lo, sizeof(double));
+                memcpy(&a1, &sa->hi, sizeof(double));
+                memcpy(&b0, &sb->lo, sizeof(double));
+                memcpy(&b1, &sb->hi, sizeof(double));
+                return (a0 == b0 && a1 == b1) ? 1 : 0;
+            }
+            return (sa->lo == sb->lo && sa->hi == sb->hi) ? 1 : 0;
         }
         case KEEL_OBJ_FAILURE: {
             KeelObjFailure *fa = (KeelObjFailure *)oa;
@@ -1072,6 +1093,9 @@ void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v) {
             keel_sb_append_mem(sb, buf, (size_t)n);
             return;
         }
+        case KEEL_OBJ_SIMD:
+            keel_simd_append_show(sb, (const KeelObjSimd *)o);
+            return;
         case KEEL_OBJ_FAILURE: {
             KeelObjFailure *f = (KeelObjFailure *)o;
             keel_sb_append_str(sb, "Failure(");
@@ -1241,6 +1265,7 @@ KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out) {
     case KEEL_VAL_OBJ: {
         KeelObjHdr *o = keel_val_as_obj(v);
         if (o && o->kind == KEEL_OBJ_STRING) return v;
+        if (o && o->kind == KEEL_OBJ_SIMD) return keel_simd_show_val(rt, (const KeelObjSimd *)o);
         break;
     }
     }
@@ -1267,7 +1292,7 @@ KeelVal keel_unwrap_contents(KeelVal v, bool *frozen_err) {
     return v;
 }
 
-static bool get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_start, size_t *out_len) {
+bool keel_get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_start, size_t *out_len) {
     bool frozen = false;
     KeelVal v = keel_unwrap_contents(raw, &frozen);
     if (frozen) return false;
@@ -1295,6 +1320,10 @@ static bool get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_sta
         return true;
     }
     return false;
+}
+
+static bool get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_start, size_t *out_len) {
+    return keel_get_byte_view(raw, out_buf, out_start, out_len);
 }
 
 static bool get_obj_length(KeelVal unwrapped, size_t *out_len) {
