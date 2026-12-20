@@ -2009,6 +2009,21 @@ def suite_differential_corpus(keel):
     return passed
 
 
+# ---- 6b. LSP inlay hints, `keel lint --strict-sigs`, release manifest sync ----
+
+def suite_lint_and_inlay(keel):
+    sys.path.insert(0, os.path.join(REPO, "tests", "self_hosted"))
+    import test_lint_inlay
+    return test_lint_inlay.run(keel)
+
+
+def suite_manifest_sync():
+    res = run_cmd([sys.executable, os.path.join(REPO, "scripts", "test_sync_package_manifests.py")], check=True)
+    tail = (res.stderr + res.stdout).decode("utf-8", "replace")
+    m = re.search(r"Ran (\d+) tests", tail)
+    assert m and "OK" in tail, tail
+    return int(m.group(1))
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
@@ -2032,6 +2047,8 @@ def main():
         ("five_way_differential_parity", lambda: suite_five_way_parity(keel)),
         ("cli_pkg_opt_interop_host", lambda: suite_cli_pkg_opt_interop(keel)),
         ("workspace_lsp_and_gc_soak", lambda: suite_lsp_and_gc_soak(keel)),
+        ("lint_and_inlay_hints", lambda: suite_lint_and_inlay(keel)),
+        ("package_manifest_sync", lambda: suite_manifest_sync()),
         ("playground_wasm32_wasip1", lambda: suite_playground_wasi()),
         ("differential_corpus", lambda: suite_differential_corpus(keel)),
     ]
