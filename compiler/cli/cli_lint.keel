@@ -1,0 +1,331 @@
+package keel_compiler version "1.0.0"
+module cli.cli_lint
+
+// `keel lint [--strict-sigs] [--fix] [--json] [--locked | --offline | --frozen] [-p PATH]`
+//
+// Opt-in, read-only unless `--fix`. Reuses the frontend checker (`check_project`)
+// and the same signature facts as LSP inlay hints (`lsp_sigs`); nothing is
+// inferred here. Unused, it changes no existing command.
+
+import package std module path
+import module cli.cli_args as a
+import module cli.cli_pkg as pkg
+import module pkg.mod_graph as graph
+import module pkg.resolved_graph as rg
+import module pkg.text
+import module pkg_host.pkg_cache as cache
+import module pkg_host.pkg_manager as pm
+import module syntax.lexer
+import module check.checker
+import module lsp.lsp_json as j
+import module lsp.lsp_sigs as sigs
+
+const help_text: String = "usage: keel lint [--strict-sigs] [--fix] [--json] [--locked | --offline | --frozen] [-p PATH]\nrules:\n  --strict-sigs  every top-level or method `fn` must declare `-> T` (reports the inferred type)\nflags:\n  --fix          insert the inferred `-> T` where it is unambiguous (scalars, std containers, same-module types); re-checks and reverts on failure\n  --json         machine-readable report on stdout\nexit status: 0 clean, 1 findings remain, 2 error"
+
+const rule_code: String = "W_STRICT_SIG"
+
+record Proj(ws: String, resolved: Option[rg.ResolvedGraph], targets: graph.Targets)
+
+record Finding(
+  f_file: String,
+  f_path: String,
+  f_line: Int,
+  f_col: Int,
+  f_name: String,
+  f_kind: String,
+  f_inferred: Option[String],
+  f_fix: Option[(Int, String)]
+)
+
+fn open_project(f: Map[String, String]) -> Result[Proj, String] / {IO, Mut} {
+  let ws = pkg.resolve_project(f.get("--project"))?
+  let mode = a.mode(f)
+  let auto_sync = mode != pm.LoadMode.Locked && mode != pm.LoadMode.Frozen
+  let resolved = a.report(pm.ensure_synced_graph(false, mode, a.allow_local_git(), auto_sync, cache.resolve_cache_root, ws))?
+  let m = a.load(ws)?
+  .Ok(Proj(ws, resolved, a.report(graph.detect_targets(ws, m))?))
+}
+
+fn display_path(ws: String, file: String) -> String / {} {
+  let w = ws.bytes()
+  let b = file.bytes()
+  let rel = if b.len > w.len + 1 && b[0..<w.len] == w && (b[w.len] == 47 || b[w.len] == 92) {
+    text.decode(b[(w.len + 1)..<b.len])
+  } else { file }
+  text.split(rel, 92).join("/")
+}
+
+fn kind_name(k: sigs.SiteKind) -> String / {} = match k {
+  .SiteFn => "fn",
+  .SiteMethod => "method",
+  .SiteLocalFn => "local fn"
+}
+
+fn is_local(k: sigs.SiteKind) -> Bool / {} = match k {
+  .SiteLocalFn => true,
+  _ => false
+}
+
+fn find_module(mods: List[checker.CheckedModule], id: graph.ModId) -> Option[checker.CheckedModule] / {} {
+  let mut i = 0
+  while i < mods.len {
+    if mods[i].cm_id == id { return .Some(mods[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn scan_module(p: Proj, mu: graph.ModUnit, cm: checker.CheckedModule, out: MutList[Finding]) -> Unit / Mut {
+  let sites = sigs.collect(mu.mu_ast, cm.cm_checked)
+  let cat = cm.cm_checked.chk_catalog
+  let tokens: List[lexer.Token] = match lexer.lex(mu.mu_file, mu.mu_source) {
+    .Ok(ts) => ts,
+    .Err(_) => []
+  }
+  let shown = display_path(p.ws, mu.mu_file)
+  sites.rets.for_each(r => {
+    if !is_local(r.rs_kind) {
+      let inferred: Option[String] = match r.rs_ty {
+        .Some(ty) => sigs.hint_type_text(ty),
+        .None => .None
+      }
+      let fix: Option[(Int, String)] = match r.rs_ty {
+        .Some(ty) => match sigs.fix_type_text(ty, cat) {
+          .Some(s) => match sigs.ret_insert_offset(tokens, r.rs_name_at) {
+            .Some(off) => .Some((off, " -> ${s}")),
+            .None => .None
+          },
+          .None => .None
+        },
+        .None => .None
+      }
+      out.push(Finding(mu.mu_file, shown, r.rs_name_at.line, r.rs_name_at.col, r.rs_name, kind_name(r.rs_kind), inferred, fix))
+    }
+  })
+}
+
+fn scan_graph(p: Proj, lib: Bool, seen: MutSet[String], out: MutList[Finding]) -> Result[Unit, String] / {IO, Mut} {
+  let g = a.report(graph.load_project_with(p.ws, if lib { .RootLib } else { .RootEntry }, .None, p.resolved))?
+  let cp = a.report(checker.check_project(g, if lib { .EvalMode } else { .CliMode }, "main"))?
+  let mut i = 0
+  while i < g.mg_order.len {
+    let mu = g.mg_order[i]
+    i = i + 1
+    if mu.mu_id.md_pkg != g.mg_root_pkg || seen.contains(mu.mu_file) { continue }
+    match find_module(cp.cp_modules, mu.mu_id) {
+      .None => unit,
+      .Some(cm) => {
+        ignore(seen.insert(mu.mu_file))
+        scan_module(p, mu, cm, out)
+      }
+    }
+  }
+  .Ok(unit)
+}
+
+// Check the project (library and executable targets) and collect findings.
+// A project that does not check is reported as an error, never linted.
+fn scan(p: Proj) -> Result[List[Finding], String] / {IO, Mut} {
+  let out = MutList[Finding].new()
+  let seen = MutSet[String].new()
+  if p.targets.has_lib { scan_graph(p, true, seen, out)? }
+  if p.targets.has_bin { scan_graph(p, false, seen, out)? }
+  if !p.targets.has_lib && !p.targets.has_bin {
+    return .Err("E_NO_ENTRY: no library or executable entry found (add src/lib.keel or src/main.keel)")
+  }
+  .Ok(out.snapshot())
+}
+
+// ---- --fix ------------------------------------------------------------------
+
+fn is_fixable(f: Finding) -> Bool / {} = match f.f_fix {
+  .Some(_) => true,
+  .None => false
+}
+
+fn fixable_count(fs: List[Finding]) -> Int / {} {
+  let mut n = 0
+  let mut i = 0
+  while i < fs.len {
+    if is_fixable(fs[i]) { n = n + 1 }
+    i = i + 1
+  }
+  n
+}
+
+fn distinct_files(fs: List[Finding]) -> List[String] / Mut {
+  let seen = MutList[String].new()
+  let mut i = 0
+  while i < fs.len {
+    let f = fs[i]
+    if is_fixable(f) && !a.member(seen.snapshot(), f.f_file) { seen.push(f.f_file) }
+    i = i + 1
+  }
+  seen.snapshot()
+}
+
+fn edits_for(fs: List[Finding], file: String) -> List[(Int, String)] / {} = List[(Int, String)].build { out =>
+  fs.for_each(f => match f.f_fix {
+    .Some(e) => if f.f_file == file { out.push(e) },
+    .None => unit
+  })
+}
+
+fn strictly_ascending(edits: List[(Int, String)]) -> Bool / {} {
+  let mut i = 1
+  while i < edits.len {
+    if edits[i].0 <= edits[i - 1].0 { return false }
+    i = i + 1
+  }
+  true
+}
+
+// Every insertion must directly follow the `)` that closes a parameter list.
+fn anchors_valid(raw: Bytes, edits: List[(Int, String)]) -> Bool / {} {
+  let mut i = 0
+  while i < edits.len {
+    let off = edits[i].0
+    if off < 1 || off > raw.len || raw[off - 1] != 41 { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn apply_inserts(raw: Bytes, edits: List[(Int, String)]) -> String / {} {
+  let mut prev = 0
+  let parts = List[String].build { out =>
+    let mut i = 0
+    while i < edits.len {
+      let (off, ins) = edits[i]
+      out.push(text.decode(raw[prev..<off]))
+      out.push(ins)
+      prev = off
+      i = i + 1
+    }
+    out.push(text.decode(raw[prev..<raw.len]))
+  }
+  parts.join("")
+}
+
+fn write_atomic(file: String, content: String) -> Result[Unit, String] / IO {
+  let tmp = file.concat(".keel-lint.tmp")
+  io.write_file(tmp, content)?
+  match io.rename(tmp, file) {
+    .Ok(_) => .Ok(unit),
+    .Err(_) => {
+      ignore(io.remove_file(tmp))
+      io.write_file(file, content)
+    }
+  }
+}
+
+fn restore(originals: List[(String, String)]) -> Unit / IO {
+  originals.for_each(o => ignore(write_atomic(o.0, o.1)))
+}
+
+// Rewrite every fixable file in one pass per file, then re-check the whole
+// project. Any failure (stale anchor, write error, project no longer checks)
+// restores every touched file byte-for-byte.
+fn apply_fixes(p: Proj, first: List[Finding]) -> Result[(Int, List[Finding]), String] / {IO, Mut} {
+  let files = distinct_files(first)
+  if files.len == 0 { return .Ok((0, first)) }
+  let originals = MutList[(String, String)].new()
+  let rewritten = MutList[(String, String)].new()
+  let mut applied = 0
+  let mut i = 0
+  while i < files.len {
+    let file = files[i]
+    i = i + 1
+    let original = io.read_file(file)?
+    let raw = original.bytes()
+    let edits = edits_for(first, file)
+    if !strictly_ascending(edits) || !anchors_valid(raw, edits) {
+      return .Err("--fix: refusing to edit ${file}: signature anchors are stale or ambiguous; nothing was written")
+    }
+    originals.push((file, original))
+    rewritten.push((file, apply_inserts(raw, edits)))
+    applied = applied + edits.len
+  }
+  let mut w = 0
+  while w < rewritten.len {
+    let (file, content) = rewritten.snapshot()[w]
+    match write_atomic(file, content) {
+      .Ok(_) => unit,
+      .Err(e) => {
+        restore(originals.snapshot())
+        return .Err("--fix: failed to write ${file}: ${e}; reverted")
+      }
+    }
+    w = w + 1
+  }
+  match scan(p) {
+    .Ok(after) => .Ok((applied, after)),
+    .Err(e) => {
+      restore(originals.snapshot())
+      .Err("--fix: the rewritten project no longer checks; all edits reverted\n${e}")
+    }
+  }
+}
+
+// ---- Reporting --------------------------------------------------------------
+
+fn message_for(f: Finding) -> String / {} {
+  let detail = match (f.f_inferred, f.f_fix) {
+    (.Some(s), .Some(_)) => " (inferred: ${s}; fixable with --fix)",
+    (.Some(s), .None) => " (inferred: ${s})",
+    (.None, _) => ""
+  }
+  "${f.f_kind} '${f.f_name}' has no explicit return type${detail}"
+}
+
+fn finding_json(f: Finding) -> j.Json / {} =
+  j.object([
+    ("file", .Str(f.f_path)),
+    ("line", .Int(f.f_line)),
+    ("column", .Int(f.f_col)),
+    ("code", .Str(rule_code)),
+    ("severity", .Str("warning")),
+    ("kind", .Str(f.f_kind)),
+    ("name", .Str(f.f_name)),
+    ("message", .Str(message_for(f))),
+    ("inferred", match f.f_inferred { .Some(s) => .Str(s), .None => .Null }),
+    ("fixable", .Bool(is_fixable(f)))
+  ])
+
+fn report_json(strict: Bool, fixed: Int, remaining: List[Finding]) -> Result[Unit, String] / IO =
+  io.println(j.stringify(j.object([
+    ("version", .Int(1)),
+    ("rules", .Arr(if strict { [.Str("strict-sigs")] } else { [] })),
+    ("fixed", .Int(fixed)),
+    ("fixable", .Int(fixable_count(remaining))),
+    ("diagnostics", .Arr(remaining.map(finding_json)))
+  ])))
+
+fn report_text(strict: Bool, fixed: Int, remaining: List[Finding]) -> Result[Unit, String] / IO {
+  if !strict { return io.println("[OK] lint: no rules enabled (pass --strict-sigs)") }
+  if fixed > 0 { io.println("fixed ${fixed} signature(s)")? }
+  let mut i = 0
+  while i < remaining.len {
+    let f = remaining[i]
+    io.println("${f.f_path}:${f.f_line}:${f.f_col}: warning[${rule_code}]: ${message_for(f)}")?
+    i = i + 1
+  }
+  if remaining.len == 0 { return io.println("[OK] lint: strict-sigs clean") }
+  io.println("lint: ${remaining.len} finding(s), ${fixable_count(remaining)} fixable with --fix")
+}
+
+pub fn cmd_lint(args: List[String]) -> Result[Int, String] / {IO, Mut} {
+  let f = a.parse(args, ["--strict-sigs", "--fix", "--json", "--help", "--locked", "--offline", "--frozen"], ["--project"], 0)?.flags
+  if f.contains("--help") {
+    io.println(help_text)?
+    return .Ok(0)
+  }
+  let strict = f.contains("--strict-sigs")
+  let json = f.contains("--json")
+  if f.contains("--fix") && !strict { return .Err("--fix requires a lint rule (pass --strict-sigs)") }
+  let p = open_project(f)?
+  let first: List[Finding] = if strict { scan(p)? } else { [] }
+  let (fixed, remaining) = if f.contains("--fix") { apply_fixes(p, first)? } else { (0, first) }
+  if json { report_json(strict, fixed, remaining)? } else { report_text(strict, fixed, remaining)? }
+  .Ok(if remaining.len > 0 { 1 } else { 0 })
+}
