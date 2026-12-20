@@ -1,0 +1,353 @@
+package keel_compiler version "1.0.0"
+module ir.ir_validate_types
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_instantiate as inst
+import module ir.ir_text
+
+// A key constraint does not itself execute either method. Keep the two
+// execution edges separate for Eq and Hashable witnesses.
+pub enum Cap { Send, DataReq, Key, EqOnly, HashOnly, KeyExec, Show }
+pub enum Token { Site(key: (String, Int)), Param(owner: String, index: Int), Call(key: (String, Int)), Unknown }
+pub record Evidence(owner: String, deps: List[ir.IrTy], origins: List[List[Token]])
+pub enum Kind { Direct, Witness, Nominal, Capability }
+pub record Call(caller: String, target: String, binding: inst.Binding, origins: List[List[Token]], kind: Kind)
+pub record Request(origin: (String, Int), iface: String, method: String, args: List[ir.IrTy],
+  origins: List[List[Token]], result: ir.IrTy, allowed: List[String])
+pub record Env(p: ir.Program, functions: Map[String, ir.Func],
+  schemas_map: Map[String, ir.Schema], consts_map: Map[String, String], owner: Option[String],
+  caps: MutMap[String, List[(String, Cap)]], calls: MutList[Call],
+  sites: MutMap[(String, Int), Evidence], returns: MutMap[String, List[Token]],
+  results: MutMap[(String, Int), (String, List[List[Token]])],
+  witnesses: MutList[(Request, Token)], suspends: MutSet[(String, Int)],
+  recorded: MutSet[(String, Int)], methods: MutMap[(String, String, Bool), List[inst.Binding]])
+
+pub fn create(p: ir.Program) -> Env / Mut {
+  let functions = Map[String, ir.Func].build { out => p.functions.for_each(f => ignore(out.insert(f.name, f))) }
+  let schemas_map = Map[String, ir.Schema].build { out => p.schemas.for_each(s => ignore(out.insert(s.0, s.1))) }
+  let consts_map = Map[String, String].build { out => p.consts.for_each(c => ignore(out.insert(c.0, c.1))) }
+  Env(p, functions, schemas_map, consts_map, .None, MutMap[String, List[(String, Cap)]].new(), MutList[Call].new(),
+    MutMap[(String, Int), Evidence].new(), MutMap[String, List[Token]].new(),
+    MutMap[(String, Int), (String, List[List[Token]])].new(), MutList[(Request, Token)].new(),
+    MutSet[(String, Int)].new(), MutSet[(String, Int)].new(),
+    MutMap[(String, String, Bool), List[inst.Binding]].new())
+}
+
+pub fn target(c: Env, name: String) -> Result[ir.Func, String] / {} = match c.functions.get(name) {
+  .Some(f) => .Ok(f), .None => .Err("unknown function ${name}")
+}
+
+pub fn add[T: Data](xs: MutList[T], x: T) -> Bool / Mut {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == x { return false }
+    i = i + 1
+  }
+  xs.push(x)
+  true
+}
+
+pub fn requirements(c: Env, name: String) -> List[(String, Cap)] / {} =
+  match c.caps.get(name) { .Some(xs) => xs, .None => [] }
+
+fn need(c: Env, name: String, cap: Cap) -> Unit / Mut {
+  match c.owner {
+    .None => unit,
+    .Some(owner) => {
+      let prev = requirements(c, owner)
+      if !r.has(prev, (name, cap)) { ignore(c.caps.insert(owner, r.append(prev, (name, cap)))) }
+    }
+  }
+}
+
+fn key_method(c: Env, name: String, args: List[ir.IrTy], result: ir.IrTy, execute: Bool) -> Result[Unit, String] / Mut {
+  let f = target(c, name)?
+  if !inst.pure(f) { return .Err("key method ${name} must be pure") }
+  let binding = inst.signature(f, args, result)?
+  match c.owner {
+    .None => unit,
+    .Some(owner) => {
+      let kind: Kind = if execute { .Nominal } else { .Capability }
+      let key = (owner, name, execute)
+      let prev: List[inst.Binding] = match c.methods.get(key) { .Some(xs) => xs, .None => [] }
+      if !r.has(prev, binding) {
+        ignore(c.methods.insert(key, r.append(prev, binding)))
+        c.calls.push(Call(owner, name, binding, [], kind))
+      }
+    }
+  }
+  .Ok(unit)
+}
+
+fn structural(c: Env, cap: Cap, t: ir.IrTy, seen: List[ir.IrTy]) -> Bool / Mut {
+  let send = cap == Cap.Send
+  match t {
+    .TVar(v) => {
+      need(c, v, cap)
+      return true
+    },
+    .TAtomic(x) => return send && (x == ir.IrTy.TInt || x == ir.IrTy.TBool),
+    .TMutex(x) => return send && structural(c, cap, x, seen),
+    .TChannel(x) => return send && structural(c, cap, x, seen),
+    .TTask(x) => return send && structural(c, cap, x, seen),
+    .TFn(s, _, _, _) => return send && s,
+    .TMutList(_) => return false, .TMutSet(_) => return false, .TMutMap(_, _) => return false,
+    .TScopedMut(_) => return false, .TScopedView(_, _) => return false,
+    .TScopedFn(_, _, _) => return false, .TCell(_) => return false,
+    .TTuple(ts) => { if ts.len < 2 { return false } },
+    .TNominal(n, ts) => {
+      if r.has(seen, t) { return true }
+      let shape = match inst.schema_map(c.schemas_map, n, ts) {
+        .Err(_) => return false, .Ok(.Class(_)) => return false, .Ok(s) => s
+      }
+      let fs = r.fields(shape)
+      let next = r.append(seen, t)
+      let mut i = 0
+      while i < fs.len {
+        if fs[i].mutable_field || !structural(c, cap, fs[i].field_ty, next) { return false }
+        i = i + 1
+      }
+      return true
+    },
+    _ => unit
+  }
+  let ts = r.children(t)
+  let mut i = 0
+  while i < ts.len {
+    if !structural(c, cap, ts[i], seen) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn showable(t: ir.IrTy) -> Bool / {} = match t {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true, .TString => true,
+  _ => false
+}
+
+pub fn require(c: Env, cap: Cap, t: ir.IrTy) -> Result[Unit, String] / Mut {
+  match t {
+    .TVar(v) => {
+      need(c, v, cap)
+      return .Ok(unit)
+    },
+    _ => unit
+  }
+  if cap == Cap.Show {
+    if showable(t) { return .Ok(unit) }
+    return .Err("invalid Show operand ${ir_text.ty(t)}")
+  }
+  if cap == Cap.DataReq || cap == Cap.Send {
+    if structural(c, cap, t, []) { return .Ok(unit) }
+    let label = if cap == Cap.Send { "Sendable" } else { "Data" }
+    return .Err("type ${ir_text.ty(t)} does not satisfy ${label}")
+  }
+  match t {
+    .TUnit => unit, .TBool => unit, .TInt => unit, .TRune => unit, .TString => unit, .TBytes => unit,
+    .TOption(x) => require(c, cap, x)?,
+    .TList(x) => require(c, cap, x)?,
+    .TSet(x) => require(c, cap, x)?,
+    .TMap(k, v) => {
+      require(c, cap, k)?
+      require(c, cap, v)?
+    },
+    .TTuple(xs) => {
+      if xs.len < 2 { return .Err("tuple requires at least two elements") }
+      let mut i = 0
+      while i < xs.len {
+        require(c, cap, xs[i])?
+        i = i + 1
+      }
+    },
+    .TNominal(n, _) => {
+      require(c, .DataReq, t)?
+      key_method(c, "${n}.eq", [t, t], .TBool, cap == Cap.KeyExec || cap == Cap.EqOnly)?
+      key_method(c, "${n}.hash", [t, .TScopedView("HashState", [])], .TUnit, cap == Cap.KeyExec || cap == Cap.HashOnly)?
+    },
+    _ => return .Err("invalid collection key type ${ir_text.ty(t)} (lacks Eq+Hashable)")
+  }
+  .Ok(unit)
+}
+
+fn wf_many(c: Env, ts: List[ir.IrTy], seen: List[ir.IrTy], param: Bool) -> Result[Unit, String] / Mut {
+  let mut i = 0
+  while i < ts.len {
+    wf(c, ts[i], seen, param)?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn wf(c: Env, t: ir.IrTy, seen: List[ir.IrTy], param: Bool) -> Result[Unit, String] / Mut {
+  if !param && r.scoped_ty(t) { return .Err("scoped value in aggregate") }
+  match t {
+    .TCell(x) => {
+      if !param { return .Err("scoped value in aggregate") }
+      return wf(c, x, seen, false)
+    },
+    .TScopedMut(x) => {
+      wf(c, x, seen, false)?
+      if !r.buildable_map(c.schemas_map, x) { return .Err("scoped mut requires a buildable type") }
+      return .Ok(unit)
+    },
+    .TScopedView(n, xs) => {
+      if xs.len == 0 && (n == "AsyncScope" || n == "ByteSlice" || n == "HashState") { return .Ok(unit) }
+      if n != "MutexGuard" || xs.len != 1 { return .Err("invalid scoped view ${n}") }
+      wf(c, xs[0], seen, false)?
+      return require(c, .Send, xs[0])
+    },
+    .TScopedFn(ps, ret, _) => {
+      wf_many(c, ps, seen, true)?
+      return wf(c, ret, seen, false)
+    },
+    .TFn(_, ps, ret, _) => {
+      wf_many(c, ps, seen, true)?
+      return wf(c, ret, seen, false)
+    },
+    .TNominal(n, ts) => {
+      let shape = inst.schema_map(c.schemas_map, n, ts)?
+      wf_many(c, ts, seen, false)?
+      if !r.has(seen, t) && ts.len > 0 {
+        wf_many(c, r.fields(shape).map(f => f.field_ty), r.append(seen, t), false)?
+      }
+      return .Ok(unit)
+    },
+    .TTuple(ts) => { if ts.len < 2 { return .Err("tuple requires at least two elements") } },
+    .TAtomic(x) => {
+      if x != ir.IrTy.TInt && x != ir.IrTy.TBool { return .Err("Atomic only supports Int or Bool") }
+      return .Ok(unit)
+    },
+    _ => unit
+  }
+  wf_many(c, r.children(t), seen, false)?
+  match t {
+    .TMutex(x) => require(c, .Send, x), .TTask(x) => require(c, .Send, x),
+    .TChannel(x) => require(c, .Send, x),
+    .TSet(k) => wf_key(c, k), .TMutSet(k) => wf_key(c, k),
+    .TMap(k, _) => wf_key(c, k), .TMutMap(k, _) => wf_key(c, k),
+    _ => .Ok(unit)
+  }
+}
+
+fn wf_key(c: Env, key: ir.IrTy) -> Result[Unit, String] / Mut {
+  require(c, .DataReq, key)?
+  require(c, .Key, key)
+}
+
+// Only edges that wrap a parameter can start an expanding cycle. The middle
+// component of a vertex identifies the witness context (zero for schemas).
+pub record Flow(adj: MutMap[(String, Int, String), List[(String, Int, String)]],
+  growing: MutList[((String, Int, String), (String, Int, String))])
+
+pub fn flow() -> Flow / Mut = Flow(MutMap[(String, Int, String), List[(String, Int, String)]].new(),
+  MutList[((String, Int, String), (String, Int, String))].new())
+
+pub fn transition(g: Flow, src: (String, Int), dst: (String, Int), param: String, arg: ir.IrTy) -> Unit / Mut {
+  let end = (dst.0, dst.1, param)
+  let wraps = match arg { .TVar(_) => false, _ => true }
+  r.vars(arg).for_each(v => {
+    let start = (src.0, src.1, v)
+    let prev: List[(String, Int, String)] = match g.adj.get(start) { .Some(xs) => xs, .None => [] }
+    if !r.has(prev, end) { ignore(g.adj.insert(start, r.append(prev, end))) }
+    if wraps { ignore(add(g.growing, (start, end))) }
+  })
+}
+
+fn reaches(g: Flow, start: (String, Int, String), cur: (String, Int, String),
+    seen: MutSet[(String, Int, String)]) -> Bool / Mut {
+  if cur == start { return true }
+  if !seen.insert(cur) { return false }
+  let next = match g.adj.get(cur) { .None => return false, .Some(xs) => xs }
+  let mut i = 0
+  while i < next.len {
+    if reaches(g, start, next[i], seen) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn finite(g: Flow, prefix: String) -> Result[Unit, String] / Mut {
+  let mut i = 0
+  while i < g.growing.len {
+    let edge = g.growing[i]
+    if reaches(g, edge.0, edge.1, MutSet[(String, Int, String)].new()) {
+      return .Err("${prefix}${edge.0.0}")
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn params(s: ir.Schema) -> List[String] / {} = match s { .Poly(ps, _) => ps, _ => [] }
+
+fn references(c: Env, g: Flow, src: String, t: ir.IrTy) -> Unit / Mut {
+  let owner: Option[String] = match t {
+    .TNominal(n, _) => .Some(n), .TScopedView(n, _) => .Some(n), _ => .None
+  }
+  let ts = r.children(t)
+  match owner {
+    .Some(n) => match c.schemas_map.get(n) {
+      .Some(s) => {
+        let ps = params(s)
+        let mut i = 0
+        while i < ts.len && i < ps.len {
+          transition(g, (src, 0), (n, 0), ps[i], ts[i])
+          i = i + 1
+        }
+      },
+      .None => unit
+    },
+    .None => unit
+  }
+  ts.for_each(x => references(c, g, src, x))
+}
+
+fn check_fields(fs: List[ir.Field]) -> Result[Unit, String] / {} =
+  r.unique("field", fs.map(f => f.field))
+
+pub fn schemas(c: Env) -> Result[Unit, String] / Mut {
+  let g = flow()
+  let mut i = 0
+  while i < c.p.schemas.len {
+    let pair = c.p.schemas[i]
+    let ps = params(pair.1)
+    r.unique("schema type parameter", ps)?
+    match pair.1 {
+      .Poly(_, .Poly(_, _)) => return .Err("nested schema binder"),
+      _ => unit
+    }
+    match ir.schema_body(pair.1) {
+      .Record(fs) => check_fields(fs)?,
+      .Class(fs) => check_fields(fs)?,
+      .Enum(cs) => {
+        r.unique("variant", cs.map(x => x.0))?
+        let mut j = 0
+        while j < cs.len {
+          check_fields(cs[j].1)?
+          j = j + 1
+        }
+      },
+      .Poly(_, _) => return .Err("nested schema binder")
+    }
+    let fs = r.fields(pair.1)
+    let mut j = 0
+    while j < fs.len {
+      let t = fs[j].field_ty
+      if !r.storable(t) { return .Err("scoped field ${fs[j].field}") }
+      if !r.eff_sub(r.vars(t), ps) { return .Err("unbound type variable in schema ${pair.0}") }
+      references(c, g, pair.0, t)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  finite(g, "expanding generic recursion in schema ")?
+  i = 0
+  while i < c.p.schemas.len {
+    let pair = c.p.schemas[i]
+    let self = ir.IrTy.TNominal(pair.0, params(pair.1).map(v => ir.IrTy.TVar(v)))
+    wf_many(c, r.fields(pair.1).map(f => f.field_ty), [self], false)?
+    i = i + 1
+  }
+  .Ok(unit)
+}

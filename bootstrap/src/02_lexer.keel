@@ -1,0 +1,1140 @@
+// Stage 1 Self-Hosting Lexer (Keel Core v0.3)
+// Exports: lex_source(source: String, text: String) -> List[S1Tok] / Mut
+
+class LxCursor(
+  source: String,
+  data: Bytes,
+  mut pos: Int,
+  mut line: Int,
+  mut bol: Int,
+  out: MutList[S1Tok]
+)
+
+enum LxRawPiece {
+  RpText(bytes: List[Int]),
+  RpPrefix(ws_start: Int, ws_end: Int),
+  RpExpr(toks: List[S1Tok])
+}
+
+fn lx_byte(data: Bytes, i: Int) -> Int =
+  if i >= 0 && i < data.len { data.byte_at(i) } else { -1 }
+
+fn lx_here(c: LxCursor) -> S1Span =
+  S1Span(c.source, c.pos, c.pos, c.line, c.pos - c.bol + 1)
+
+fn lx_err_msg(sp: S1Span, msg: String) -> String =
+  sp.source
+    .concat(":")
+    .concat(sp.line.to_string())
+    .concat(":")
+    .concat(sp.col.to_string())
+    .concat(": lex error: ")
+    .concat(msg)
+
+fn lx_emit(c: LxCursor, sp: S1Span, kind: S1TokKind) -> Unit / Mut =
+  c.out.push(S1Tok(kind, sp.copy(stop = c.pos)))
+
+fn lx_bytes_from_list(bs: List[Int]) -> Bytes = Bytes.build { out =>
+  let mut i = 0
+  while i < bs.len {
+    out.push_byte(bs[i])
+    i = i + 1
+  }
+}
+
+fn lx_str_from_bytes(b: Bytes) -> String = match b.to_string() {
+  .Ok(s) => s,
+  .Err(m) => panic("lex error: invalid UTF-8: ".concat(m))
+}
+
+fn lx_str_from_list(bs: List[Int]) -> String =
+  lx_str_from_bytes(lx_bytes_from_list(bs))
+
+fn lx_slice_str(data: Bytes, start: Int, stop: Int) -> String {
+  if start >= stop { return "" }
+  let b = Bytes.build { out =>
+    use part <- data.with_slice(start..<stop)
+    out.push_slice(part)
+  }
+  lx_str_from_bytes(b)
+}
+
+fn lx_is_digit(b: Int) -> Bool = b >= 48 && b <= 57
+
+fn lx_is_ascii_alpha(b: Int) -> Bool =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn lx_is_ident_start(b: Int) -> Bool =
+  lx_is_ascii_alpha(b) || b == 95 || b >= 128
+
+fn lx_is_ident_cont(b: Int) -> Bool =
+  lx_is_ident_start(b) || lx_is_digit(b)
+
+fn lx_is_horiz_ws(b: Int) -> Bool = b == 32 || b == 9
+
+fn lx_hex_val(b: Int) -> Int =
+  if b >= 48 && b <= 57 { b - 48 }
+  else if b >= 65 && b <= 70 { b - 55 }
+  else if b >= 97 && b <= 102 { b - 87 }
+  else { -1 }
+
+fn lx_is_valid_scalar(cp: Int) -> Bool =
+  cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+
+fn lx_push_utf8(buf: MutList[Int], cp: Int) -> Unit / Mut {
+  if cp < 0x80 {
+    buf.push(cp)
+  } else if cp < 0x800 {
+    buf.push(0xC0 | (cp >> 6))
+    buf.push(0x80 | (cp & 0x3F))
+  } else if cp < 0x10000 {
+    buf.push(0xE0 | (cp >> 12))
+    buf.push(0x80 | ((cp >> 6) & 0x3F))
+    buf.push(0x80 | (cp & 0x3F))
+  } else {
+    buf.push(0xF0 | (cp >> 18))
+    buf.push(0x80 | ((cp >> 12) & 0x3F))
+    buf.push(0x80 | ((cp >> 6) & 0x3F))
+    buf.push(0x80 | (cp & 0x3F))
+  }
+}
+
+fn lx_is_cont_byte(b: Int) -> Bool = b >= 0x80 && b <= 0xBF
+
+fn lx_decode_utf8(data: Bytes, pos: Int, sp: S1Span) -> (Int, Int) {
+  let b0 = lx_byte(data, pos)
+  if b0 < 0 { panic(lx_err_msg(sp, "unexpected end of input")) }
+  if b0 < 0x80 { return (b0, pos + 1) }
+  if b0 >= 0xC2 && b0 <= 0xDF {
+    let b1 = lx_byte(data, pos + 1)
+    if !lx_is_cont_byte(b1) { panic(lx_err_msg(sp, "invalid UTF-8 2-byte sequence")) }
+    let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    return (cp, pos + 2)
+  }
+  if b0 >= 0xE0 && b0 <= 0xEF {
+    let b1 = lx_byte(data, pos + 1)
+    let b2 = lx_byte(data, pos + 2)
+    if !lx_is_cont_byte(b1) || !lx_is_cont_byte(b2) {
+      panic(lx_err_msg(sp, "invalid UTF-8 3-byte sequence"))
+    }
+    let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
+      panic(lx_err_msg(sp, "invalid UTF-8 scalar"))
+    }
+    return (cp, pos + 3)
+  }
+  if b0 >= 0xF0 && b0 <= 0xF4 {
+    let b1 = lx_byte(data, pos + 1)
+    let b2 = lx_byte(data, pos + 2)
+    let b3 = lx_byte(data, pos + 3)
+    if !lx_is_cont_byte(b1) || !lx_is_cont_byte(b2) || !lx_is_cont_byte(b3) {
+      panic(lx_err_msg(sp, "invalid UTF-8 4-byte sequence"))
+    }
+    let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+    if cp < 0x10000 || cp > 0x10FFFF {
+      panic(lx_err_msg(sp, "invalid UTF-8 scalar"))
+    }
+    return (cp, pos + 4)
+  }
+  panic(lx_err_msg(sp, "invalid UTF-8 lead byte"))
+}
+
+fn lx_advance_newline(c: LxCursor) -> Unit / Mut {
+  if lx_byte(c.data, c.pos) == 13 && lx_byte(c.data, c.pos + 1) == 10 {
+    c.pos = c.pos + 2
+  } else {
+    c.pos = c.pos + 1
+  }
+  c.line = c.line + 1
+  c.bol = c.pos
+}
+
+fn lx_is_triple(data: Bytes, pos: Int) -> Bool =
+  lx_byte(data, pos) == 34 && lx_byte(data, pos + 1) == 34 && lx_byte(data, pos + 2) == 34
+
+fn lx_parse_unicode_escape(c: LxCursor, sp: S1Span) -> Int / Mut {
+  if lx_byte(c.data, c.pos) != 123 {
+    panic(lx_err_msg(sp, "expected '{' after \\u"))
+  }
+  c.pos = c.pos + 1
+  let mut cp = 0
+  let mut count = 0
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if b == 125 {
+      c.pos = c.pos + 1
+      if count == 0 { panic(lx_err_msg(sp, "empty \\u{} escape")) }
+      if !lx_is_valid_scalar(cp) { panic(lx_err_msg(sp, "invalid Unicode scalar value")) }
+      return cp
+    }
+    let d = lx_hex_val(b)
+    if d < 0 { panic(lx_err_msg(sp, "invalid hex digit in \\u{...} escape")) }
+    if count >= 6 { panic(lx_err_msg(sp, "Unicode escape too long")) }
+    cp = (cp << 4) | d
+    count = count + 1
+    c.pos = c.pos + 1
+  }
+  panic(lx_err_msg(sp, "unterminated \\u{...} escape"))
+}
+
+fn lx_decode_str_escape(c: LxCursor, sp: S1Span, buf: MutList[Int]) -> Unit / Mut {
+  c.pos = c.pos + 1
+  let esc = lx_byte(c.data, c.pos)
+  if esc < 0 { panic(lx_err_msg(sp, "unterminated string escape")) }
+  if esc == 117 {
+    c.pos = c.pos + 1
+    let cp = lx_parse_unicode_escape(c, sp)
+    lx_push_utf8(buf, cp)
+    return unit
+  }
+  let decoded = match esc {
+    110 => 10,
+    116 => 9,
+    114 => 13,
+    48 => 0,
+    34 => 34,
+    92 => 92,
+    36 => 36,
+    _ => -1
+  }
+  if decoded < 0 { panic(lx_err_msg(sp, "unknown string escape")) }
+  buf.push(decoded)
+  c.pos = c.pos + 1
+}
+
+fn lx_block_comment(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  c.pos = c.pos + 2
+  let mut depth = 1
+  while depth > 0 && c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    let next = lx_byte(c.data, c.pos + 1)
+    if b == 47 && next == 42 {
+      depth = depth + 1
+      c.pos = c.pos + 2
+    } else if b == 42 && next == 47 {
+      depth = depth - 1
+      c.pos = c.pos + 2
+    } else if b == 10 || b == 13 {
+      lx_advance_newline(c)
+    } else {
+      c.pos = c.pos + 1
+    }
+  }
+  if depth > 0 { panic(lx_err_msg(sp, "unterminated block comment")) }
+}
+
+fn lx_raw_string_quote_pos(data: Bytes, start: Int) -> Int {
+  let mut j = start + 1
+  while lx_byte(data, j) == 35 {
+    j = j + 1
+  }
+  if lx_byte(data, j) == 34 { j } else { -1 }
+}
+
+fn lx_raw_string(c: LxCursor, sp: S1Span, quote_pos: Int) -> Unit / Mut {
+  let hashes = quote_pos - c.pos - 1
+  let content_start = quote_pos + 1
+  c.pos = content_start
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if b == 34 {
+      let mut h = 0
+      while lx_byte(c.data, c.pos + 1 + h) == 35 {
+        h = h + 1
+      }
+      if h == hashes {
+        let content_end = c.pos
+        c.pos = c.pos + 1 + hashes
+        let val = lx_slice_str(c.data, content_start, content_end)
+        lx_emit(c, sp, .TkStr(val))
+        return unit
+      }
+      c.pos = c.pos + 1
+    } else if b == 10 || b == 13 {
+      lx_advance_newline(c)
+    } else {
+      c.pos = c.pos + 1
+    }
+  }
+  panic(lx_err_msg(sp, "unterminated raw string"))
+}
+
+fn lx_byte_literal(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  c.pos = c.pos + 2
+  let buf = MutList[Int].new()
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if b == 34 {
+      c.pos = c.pos + 1
+      lx_emit(c, sp, .TkBytes(lx_bytes_from_list(buf.snapshot())))
+      return unit
+    }
+    if b == 92 {
+      c.pos = c.pos + 1
+      let esc = lx_byte(c.data, c.pos)
+      if esc == 120 {
+        let hi = lx_hex_val(lx_byte(c.data, c.pos + 1))
+        let lo = lx_hex_val(lx_byte(c.data, c.pos + 2))
+        if hi < 0 || lo < 0 { panic(lx_err_msg(sp, "invalid hex byte escape")) }
+        buf.push(hi * 16 + lo)
+        c.pos = c.pos + 3
+      } else {
+        let decoded = match esc {
+          110 => 10,
+          116 => 9,
+          114 => 13,
+          48 => 0,
+          34 => 34,
+          92 => 92,
+          _ => -1
+        }
+        if decoded < 0 { panic(lx_err_msg(sp, "invalid byte escape")) }
+        buf.push(decoded)
+        c.pos = c.pos + 1
+      }
+    } else if b >= 32 && b <= 126 {
+      buf.push(b)
+      c.pos = c.pos + 1
+    } else {
+      panic(lx_err_msg(sp, "expected printable ASCII in byte literal"))
+    }
+  }
+  panic(lx_err_msg(sp, "unterminated byte literal"))
+}
+
+fn lx_flush_bytes(buf: MutList[Int], pieces: MutList[LxRawPiece]) -> Unit / Mut {
+  if buf.len > 0 {
+    pieces.push(.RpText(buf.snapshot()))
+    while buf.len > 0 { ignore(buf.pop()) }
+  }
+}
+
+fn lx_finish_string_pieces(
+  c: LxCursor,
+  sp: S1Span,
+  pieces: List[LxRawPiece],
+  indent_start: Int,
+  indent_len: Int
+) -> Unit / Mut {
+  let parts = MutList[S1StrPart].new()
+  let text_buf = MutList[Int].new()
+  let mut i = 0
+  while i < pieces.len {
+    match pieces[i] {
+      .RpText(bs) => {
+        let mut bi = 0
+        while bi < bs.len {
+          text_buf.push(bs[bi])
+          bi = bi + 1
+        }
+      },
+      .RpPrefix(ws_start, ws_end) => {
+        if ws_end - ws_start < indent_len {
+          panic(lx_err_msg(sp, "multiline indentation mismatch"))
+        }
+        let mut k = 0
+        while k < indent_len {
+          if c.data.byte_at(ws_start + k) != c.data.byte_at(indent_start + k) {
+            panic(lx_err_msg(sp, "multiline indentation mismatch"))
+          }
+          k = k + 1
+        }
+        let mut p = ws_start + indent_len
+        while p < ws_end {
+          text_buf.push(c.data.byte_at(p))
+          p = p + 1
+        }
+      },
+      .RpExpr(toks) => {
+        if text_buf.len > 0 {
+          parts.push(.SpText(lx_str_from_list(text_buf.snapshot())))
+          while text_buf.len > 0 { ignore(text_buf.pop()) }
+        }
+        parts.push(.SpExpr(toks))
+      }
+    }
+    i = i + 1
+  }
+  if text_buf.len > 0 {
+    parts.push(.SpText(lx_str_from_list(text_buf.snapshot())))
+  }
+  let final_parts = parts.snapshot()
+  if final_parts.len == 0 {
+    lx_emit(c, sp, .TkStr(""))
+  } else if final_parts.len == 1 {
+    match final_parts[0] {
+      .SpText(s) => lx_emit(c, sp, .TkStr(s)),
+      .SpExpr(_) => lx_emit(c, sp, .TkTemplate(final_parts))
+    }
+  } else {
+    lx_emit(c, sp, .TkTemplate(final_parts))
+  }
+}
+
+fn lx_scan_embedded(c: LxCursor, sp: S1Span) -> List[S1Tok] / Mut {
+  let sub = LxCursor(c.source, c.data, c.pos, c.line, c.bol, MutList[S1Tok].new())
+  let mut depth = 0
+  while sub.pos < sub.data.len {
+    let b = sub.data.byte_at(sub.pos)
+    if b == 125 && depth == 0 {
+      let eof_sp = lx_here(sub)
+      lx_emit(sub, eof_sp, .TkEof)
+      sub.pos = sub.pos + 1
+      c.pos = sub.pos
+      c.line = sub.line
+      c.bol = sub.bol
+      return lx_fold_layout(sub.out.snapshot())
+    }
+    if b == 123 { depth = depth + 1 }
+    else if b == 125 { depth = depth - 1 }
+    lx_step(sub)
+  }
+  panic(lx_err_msg(sp, "unterminated interpolation"))
+}
+
+fn lx_string(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  c.pos = c.pos + 1
+  let buf = MutList[Int].new()
+  let pieces = MutList[LxRawPiece].new()
+  let mut has_interp = false
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if b == 34 {
+      c.pos = c.pos + 1
+      if !has_interp {
+        lx_emit(c, sp, .TkStr(lx_str_from_list(buf.snapshot())))
+      } else {
+        lx_flush_bytes(buf, pieces)
+        lx_finish_string_pieces(c, sp, pieces.snapshot(), 0, 0)
+      }
+      return unit
+    }
+    if b == 10 || b == 13 {
+      panic(lx_err_msg(sp, "unterminated string literal"))
+    }
+    if b == 36 && lx_byte(c.data, c.pos + 1) == 123 {
+      has_interp = true
+      lx_flush_bytes(buf, pieces)
+      c.pos = c.pos + 2
+      let inner_toks = lx_scan_embedded(c, sp)
+      pieces.push(.RpExpr(inner_toks))
+    } else if b == 92 {
+      lx_decode_str_escape(c, sp, buf)
+    } else {
+      buf.push(b)
+      c.pos = c.pos + 1
+    }
+  }
+  panic(lx_err_msg(sp, "unterminated string literal"))
+}
+
+fn lx_triple_string(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  c.pos = c.pos + 3
+  let after_open = lx_byte(c.data, c.pos)
+  if after_open != 10 && after_open != 13 {
+    panic(lx_err_msg(sp, "expected newline after opening triple quote"))
+  }
+  lx_advance_newline(c)
+  let pieces = MutList[LxRawPiece].new()
+  let buf = MutList[Int].new()
+  let mut line_idx = 0
+  let mut indent_start = 0
+  let mut indent_len = 0
+  let mut closed = false
+  while c.pos < c.data.len {
+    let ws_start = c.pos
+    while lx_is_horiz_ws(lx_byte(c.data, c.pos)) {
+      c.pos = c.pos + 1
+    }
+    let ws_end = c.pos
+    if lx_is_triple(c.data, c.pos) {
+      indent_start = ws_start
+      indent_len = ws_end - ws_start
+      c.pos = c.pos + 3
+      let mut tail = c.pos
+      while lx_is_horiz_ws(lx_byte(c.data, tail)) {
+        tail = tail + 1
+      }
+      let tail_b = lx_byte(c.data, tail)
+      if tail_b >= 0 && tail_b != 10 && tail_b != 13 {
+        panic(lx_err_msg(sp, "expected closing delimiter on its own line"))
+      }
+      closed = true
+      break
+    }
+    let b0 = lx_byte(c.data, c.pos)
+    if b0 < 0 {
+      break
+    }
+    if line_idx > 0 {
+      buf.push(10)
+    }
+    line_idx = line_idx + 1
+    if b0 == 10 || b0 == 13 {
+      lx_flush_bytes(buf, pieces)
+      lx_advance_newline(c)
+    } else {
+      lx_flush_bytes(buf, pieces)
+      pieces.push(.RpPrefix(ws_start, ws_end))
+      while c.pos < c.data.len {
+        let b = c.data.byte_at(c.pos)
+        if b == 10 || b == 13 {
+          lx_flush_bytes(buf, pieces)
+          lx_advance_newline(c)
+          break
+        }
+        if lx_is_triple(c.data, c.pos) {
+          panic(lx_err_msg(sp, "misplaced closing triple quote"))
+        }
+        if b == 36 && lx_byte(c.data, c.pos + 1) == 123 {
+          lx_flush_bytes(buf, pieces)
+          c.pos = c.pos + 2
+          let inner_toks = lx_scan_embedded(c, sp)
+          pieces.push(.RpExpr(inner_toks))
+        } else if b == 92 {
+          lx_decode_str_escape(c, sp, buf)
+        } else {
+          buf.push(b)
+          c.pos = c.pos + 1
+        }
+      }
+    }
+  }
+  if !closed { panic(lx_err_msg(sp, "unterminated triple-quoted string")) }
+  lx_flush_bytes(buf, pieces)
+  lx_finish_string_pieces(c, sp, pieces.snapshot(), indent_start, indent_len)
+}
+
+fn lx_rune(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  c.pos = c.pos + 1
+  let b = lx_byte(c.data, c.pos)
+  if b < 0 || b == 10 || b == 13 { panic(lx_err_msg(sp, "unterminated rune literal")) }
+  if b == 39 { panic(lx_err_msg(sp, "empty rune literal")) }
+  let cp = if b == 92 {
+    c.pos = c.pos + 1
+    let esc = lx_byte(c.data, c.pos)
+    if esc < 0 { panic(lx_err_msg(sp, "unterminated rune escape")) }
+    if esc == 117 {
+      c.pos = c.pos + 1
+      lx_parse_unicode_escape(c, sp)
+    } else {
+      let decoded = match esc {
+        110 => 10,
+        116 => 9,
+        114 => 13,
+        48 => 0,
+        39 => 39,
+        92 => 92,
+        _ => -1
+      }
+      if decoded < 0 { panic(lx_err_msg(sp, "unknown rune escape")) }
+      c.pos = c.pos + 1
+      decoded
+    }
+  } else {
+    let (decoded_cp, next_pos) = lx_decode_utf8(c.data, c.pos, sp)
+    c.pos = next_pos
+    decoded_cp
+  }
+  if lx_byte(c.data, c.pos) != 39 {
+    panic(lx_err_msg(sp, "expected closing '\\'' in rune literal"))
+  }
+  c.pos = c.pos + 1
+  lx_emit(c, sp, .TkRune(cp))
+}
+
+fn lx_prev_is_dot(c: LxCursor) -> Bool {
+  if c.out.len == 0 { return false }
+  match c.out[c.out.len - 1].kind {
+    .TkSym(s) => s == ".",
+    _ => false
+  }
+}
+
+fn lx_scan_dec_group(c: LxCursor, sp: S1Span) -> (Int, Int) / Mut {
+  let start = c.pos
+  let mut need_digit = true
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if b == 95 {
+      if need_digit { panic(lx_err_msg(sp, "invalid digit separator")) }
+      need_digit = true
+      c.pos = c.pos + 1
+    } else if lx_is_digit(b) {
+      need_digit = false
+      c.pos = c.pos + 1
+    } else {
+      break
+    }
+  }
+  if need_digit { panic(lx_err_msg(sp, "invalid digit separator or missing decimal digits")) }
+  (start, c.pos)
+}
+
+// Exact base-2^30 big-integer decimal-to-IEEE-754 binary64 conversion
+// (round-half-to-even, exact for all normals, subnormals, overflow, underflow)
+
+fn lx_bi_trim(a: MutList[Int]) -> Unit / Mut {
+  while a.len > 0 && a[a.len - 1] == 0 {
+    ignore(a.pop())
+  }
+}
+
+fn lx_bi_mul_add(a: MutList[Int], mul: Int, add: Int) -> Unit / Mut {
+  let mut carry = add
+  let mut i = 0
+  while i < a.len {
+    let v = a[i] * mul + carry
+    a.set(i, v & 1073741823)
+    carry = v >> 30
+    i = i + 1
+  }
+  while carry > 0 {
+    a.push(carry & 1073741823)
+    carry = carry >> 30
+  }
+  lx_bi_trim(a)
+}
+
+fn lx_bi_mul_pow10(a: MutList[Int], n: Int) -> Unit / Mut {
+  let mut rem = n
+  while rem >= 9 {
+    lx_bi_mul_add(a, 1000000000, 0)
+    rem = rem - 9
+  }
+  if rem > 0 {
+    let mut p = 1
+    let mut k = 0
+    while k < rem {
+      p = p * 10
+      k = k + 1
+    }
+    lx_bi_mul_add(a, p, 0)
+  }
+}
+
+fn lx_bi_shl(src: MutList[Int], bits: Int) -> MutList[Int] / Mut {
+  let out = MutList[Int].new()
+  if src.len == 0 { return out }
+  let word_shift = bits / 30
+  let bit_shift = bits % 30
+  let mut z = 0
+  while z < word_shift {
+    out.push(0)
+    z = z + 1
+  }
+  let mut carry = 0
+  let mut i = 0
+  while i < src.len {
+    let w = src[i]
+    let lo = ((w << bit_shift) & 1073741823) | carry
+    out.push(lo)
+    carry = if bit_shift == 0 { 0 } else { w >> (30 - bit_shift) }
+    i = i + 1
+  }
+  if carry > 0 { out.push(carry) }
+  out
+}
+
+fn lx_bi_shr1(a: MutList[Int]) -> Unit / Mut {
+  let mut carry = 0
+  let mut i = a.len
+  while i > 0 {
+    i = i - 1
+    let w = a[i]
+    a.set(i, (w >> 1) | (carry << 29))
+    carry = w & 1
+  }
+  lx_bi_trim(a)
+}
+
+fn lx_bi_bit_len(a: MutList[Int]) -> Int {
+  if a.len == 0 { return 0 }
+  let mut top = a[a.len - 1]
+  let mut bits = (a.len - 1) * 30
+  while top > 0 {
+    bits = bits + 1
+    top = top >> 1
+  }
+  bits
+}
+
+fn lx_bi_cmp(a: MutList[Int], b: MutList[Int]) -> Int {
+  if a.len != b.len {
+    return if a.len < b.len { -1 } else { 1 }
+  }
+  let mut i = a.len
+  while i > 0 {
+    i = i - 1
+    let av = a[i]
+    let bv = b[i]
+    if av != bv {
+      return if av < bv { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+fn lx_bi_sub_in_place(a: MutList[Int], b: MutList[Int]) -> Unit / Mut {
+  let mut borrow = 0
+  let mut i = 0
+  while i < a.len {
+    let bv = if i < b.len { b[i] } else { 0 }
+    let mut d = a[i] - bv - borrow
+    if d < 0 {
+      d = d + 1073741824
+      borrow = 1
+    } else {
+      borrow = 0
+    }
+    a.set(i, d)
+    i = i + 1
+  }
+  lx_bi_trim(a)
+}
+
+fn lx_parse_float_bits(
+  data: Bytes,
+  int_start: Int,
+  int_end: Int,
+  has_frac: Bool,
+  frac_start: Int,
+  frac_end: Int,
+  has_exp: Bool,
+  exp_neg: Bool,
+  exp_start: Int,
+  exp_end: Int
+) -> Int / Mut {
+  let sig_buf = MutList[Int].new()
+  let mut extra_exp = 0
+  let mut sticky = false
+  let mut i = int_start
+  while i < int_end {
+    let b = data.byte_at(i)
+    if b != 95 {
+      let d = b - 48
+      if sig_buf.len == 0 && d == 0 {
+        unit
+      } else if sig_buf.len < 770 {
+        sig_buf.push(d)
+      } else {
+        extra_exp = extra_exp + 1
+        if d != 0 { sticky = true }
+      }
+    }
+    i = i + 1
+  }
+  if has_frac {
+    let mut j = frac_start
+    while j < frac_end {
+      let b = data.byte_at(j)
+      if b != 95 {
+        let d = b - 48
+        if sig_buf.len == 0 && d == 0 {
+          extra_exp = extra_exp - 1
+        } else if sig_buf.len < 770 {
+          sig_buf.push(d)
+          extra_exp = extra_exp - 1
+        } else {
+          if d != 0 { sticky = true }
+        }
+      }
+      j = j + 1
+    }
+  }
+  if sig_buf.len == 0 {
+    return 0
+  }
+  if sticky {
+    sig_buf.push(1)
+    extra_exp = extra_exp - 1
+  } else {
+    while sig_buf.len > 1 && sig_buf[sig_buf.len - 1] == 0 {
+      ignore(sig_buf.pop())
+      extra_exp = extra_exp + 1
+    }
+  }
+  let mut exp_val = 0
+  if has_exp {
+    let mut k = exp_start
+    while k < exp_end {
+      let b = data.byte_at(k)
+      if b != 95 {
+        if exp_val < 100000000 {
+          exp_val = exp_val * 10 + (b - 48)
+        }
+      }
+      k = k + 1
+    }
+    if exp_neg { exp_val = 0 - exp_val }
+  }
+  let dec_exp = exp_val + extra_exp
+  let sci_exp = dec_exp + sig_buf.len - 1
+  if sci_exp > 309 { return 0x7FF0000000000000 }
+  if sci_exp < -325 { return 0 }
+
+  let num_base = MutList[Int].new()
+  let mut si = 0
+  while si < sig_buf.len {
+    let mut chunk = 0
+    let mut mult = 1
+    let mut c = 0
+    while c < 9 && si < sig_buf.len {
+      chunk = chunk * 10 + sig_buf[si]
+      mult = mult * 10
+      c = c + 1
+      si = si + 1
+    }
+    lx_bi_mul_add(num_base, mult, chunk)
+  }
+  let den_base = MutList[Int].new()
+  den_base.push(1)
+  if dec_exp > 0 {
+    lx_bi_mul_pow10(num_base, dec_exp)
+  } else if dec_exp < 0 {
+    lx_bi_mul_pow10(den_base, 0 - dec_exp)
+  }
+
+  let k_est = lx_bi_bit_len(num_base) - lx_bi_bit_len(den_base)
+  let k_cmp = if k_est >= 0 {
+    lx_bi_cmp(num_base, lx_bi_shl(den_base, k_est))
+  } else {
+    lx_bi_cmp(lx_bi_shl(num_base, 0 - k_est), den_base)
+  }
+  let k = if k_cmp >= 0 { k_est } else { k_est - 1 }
+  if k > 1023 { return 0x7FF0000000000000 }
+  if k < -1075 { return 0 }
+
+  let is_subnormal = k < -1022
+  let mut raw_exp = if is_subnormal { 0 } else { k + 1023 }
+  let e2 = if is_subnormal { -1074 } else { k - 52 }
+
+  let rem = if e2 < 0 { lx_bi_shl(num_base, 0 - e2) } else { lx_bi_shl(num_base, 0) }
+  let den = if e2 > 0 { lx_bi_shl(den_base, e2) } else { lx_bi_shl(den_base, 0) }
+
+  let d = lx_bi_shl(den, 52)
+  let mut q = 0
+  let mut bit = 52
+  while bit >= 0 {
+    if lx_bi_cmp(rem, d) >= 0 {
+      lx_bi_sub_in_place(rem, d)
+      q = q | (1 << bit)
+    }
+    if bit > 0 { lx_bi_shr1(d) }
+    bit = bit - 1
+  }
+
+  let twice_rem = lx_bi_shl(rem, 1)
+  let rc = lx_bi_cmp(twice_rem, den)
+  if rc > 0 || (rc == 0 && (q & 1) == 1) {
+    q = q + 1
+  }
+
+  if is_subnormal {
+    return q
+  }
+  let two53 = 1 << 53
+  let two52 = 1 << 52
+  if q == two53 {
+    q = two52
+    raw_exp = raw_exp + 1
+  }
+  if raw_exp >= 2047 { return 0x7FF0000000000000 }
+  (raw_exp << 52) | (q & (two52 - 1))
+}
+
+fn lx_radix_int(c: LxCursor, sp: S1Span, base: Int) -> Unit / Mut {
+  c.pos = c.pos + 2
+  let mut n = 0
+  let mut need_digit = true
+  let mut invalid = false
+  let mut overflow = false
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if !lx_is_ident_cont(b) { break }
+    c.pos = c.pos + 1
+    if b == 95 {
+      if need_digit { invalid = true }
+      need_digit = true
+    } else {
+      need_digit = false
+      let d = lx_hex_val(b)
+      if d < 0 || d >= base {
+        invalid = true
+      } else if base == 16 {
+        if (n >>> 60) != 0 { overflow = true }
+        else { n = (n << 4) | d }
+      } else if base == 8 {
+        if (n >>> 61) != 0 { overflow = true }
+        else { n = (n << 3) | d }
+      } else {
+        if (n >>> 63) != 0 { overflow = true }
+        else { n = (n << 1) | d }
+      }
+    }
+  }
+  if invalid || need_digit { panic(lx_err_msg(sp, "invalid integer literal")) }
+  if overflow { panic(lx_err_msg(sp, "integer is too large")) }
+  lx_emit(c, sp, .TkInt(n))
+}
+
+fn lx_number(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  let b0 = c.data.byte_at(c.pos)
+  let b1 = lx_byte(c.data, c.pos + 1)
+  if b0 == 48 {
+    if b1 == 120 || b1 == 88 { lx_radix_int(c, sp, 16); return unit }
+    if b1 == 98 || b1 == 66 { lx_radix_int(c, sp, 2); return unit }
+    if b1 == 111 || b1 == 79 { lx_radix_int(c, sp, 8); return unit }
+  }
+  let after_dot = lx_prev_is_dot(c)
+  let (int_start, int_end) = lx_scan_dec_group(c, sp)
+  let mut has_frac = false
+  let mut frac_start = int_end
+  let mut frac_end = int_end
+  if !after_dot && lx_byte(c.data, c.pos) == 46 && lx_is_digit(lx_byte(c.data, c.pos + 1)) {
+    has_frac = true
+    c.pos = c.pos + 1
+    let (fs, fe) = lx_scan_dec_group(c, sp)
+    frac_start = fs
+    frac_end = fe
+  }
+  let mut has_exp = false
+  let mut exp_neg = false
+  let mut exp_start = c.pos
+  let mut exp_end = c.pos
+  let eb = lx_byte(c.data, c.pos)
+  if !after_dot && (eb == 101 || eb == 69) {
+    has_exp = true
+    c.pos = c.pos + 1
+    let sb = lx_byte(c.data, c.pos)
+    if sb == 43 {
+      c.pos = c.pos + 1
+    } else if sb == 45 {
+      exp_neg = true
+      c.pos = c.pos + 1
+    }
+    let (es, ee) = lx_scan_dec_group(c, sp)
+    exp_start = es
+    exp_end = ee
+  }
+  if has_frac || has_exp {
+    let bits = lx_parse_float_bits(
+      c.data, int_start, int_end, has_frac, frac_start, frac_end, has_exp, exp_neg, exp_start, exp_end
+    )
+    lx_emit(c, sp, .TkFloat(bits))
+  } else {
+    let mut n = 0
+    let mut i = int_start
+    while i < int_end {
+      let b = c.data.byte_at(i)
+      if b != 95 {
+        let d = b - 48
+        if n > (9223372036854775807 - d) / 10 {
+          panic(lx_err_msg(sp, "integer is too large"))
+        }
+        n = n * 10 + d
+      }
+      i = i + 1
+    }
+    lx_emit(c, sp, .TkInt(n))
+  }
+}
+
+fn lx_symbol(c: LxCursor, sp: S1Span) -> Unit / Mut {
+  let b0 = c.data.byte_at(c.pos)
+  let b1 = lx_byte(c.data, c.pos + 1)
+  let b2 = lx_byte(c.data, c.pos + 2)
+  if b0 == 46 && b1 == 46 && b2 == 60 {
+    c.pos = c.pos + 3
+    lx_emit(c, sp, .TkSym("..<"))
+    return unit
+  }
+  if b0 == 62 && b1 == 62 && b2 == 62 {
+    c.pos = c.pos + 3
+    lx_emit(c, sp, .TkSym(">>>"))
+    return unit
+  }
+  let two = if b0 == 46 && b1 == 46 { ".." }
+    else if b0 == 60 && b1 == 60 { "<<" }
+    else if b0 == 62 && b1 == 62 { ">>" }
+    else if b0 == 60 && b1 == 45 { "<-" }
+    else if b0 == 45 && b1 == 62 { "->" }
+    else if b0 == 61 && b1 == 62 { "=>" }
+    else if b0 == 61 && b1 == 61 { "==" }
+    else if b0 == 33 && b1 == 61 { "!=" }
+    else if b0 == 60 && b1 == 61 { "<=" }
+    else if b0 == 62 && b1 == 61 { ">=" }
+    else if b0 == 124 && b1 == 62 { "|>" }
+    else if b0 == 124 && b1 == 124 { "||" }
+    else if b0 == 38 && b1 == 38 { "&&" }
+    else { "" }
+  if two != "" {
+    c.pos = c.pos + 2
+    lx_emit(c, sp, .TkSym(two))
+    return unit
+  }
+  let one = match b0 {
+    61 => "=",
+    43 => "+",
+    45 => "-",
+    42 => "*",
+    47 => "/",
+    37 => "%",
+    60 => "<",
+    62 => ">",
+    124 => "|",
+    94 => "^",
+    38 => "&",
+    126 => "~",
+    33 => "!",
+    63 => "?",
+    46 => ".",
+    44 => ",",
+    59 => ";",
+    58 => ":",
+    40 => "(",
+    41 => ")",
+    91 => "[",
+    93 => "]",
+    123 => "{",
+    125 => "}",
+    _ => ""
+  }
+  if one != "" {
+    c.pos = c.pos + 1
+    lx_emit(c, sp, .TkSym(one))
+    return unit
+  }
+  panic(lx_err_msg(sp, "unexpected character byte ".concat(b0.to_string())))
+}
+
+fn lx_is_cont_after(kind: S1TokKind) -> Bool = match kind {
+  .TkSym(s) =>
+    s == "," || s == "=" || s == "<-" || s == "=>" || s == "|>" ||
+    s == "||" || s == "&&" || s == "==" || s == "!=" ||
+    s == ".." || s == "..<" || s == "<" || s == "<=" || s == ">" || s == ">=" ||
+    s == "|" || s == "^" || s == "&" || s == "+" || s == "-" ||
+    s == "*" || s == "/" || s == "%" || s == "<<" || s == ">>" || s == ">>>",
+  _ => false
+}
+
+fn lx_is_lowercase_id(kind: S1TokKind) -> Bool = match kind {
+  .TkId(s) => if s.byte_len() > 0 {
+    let b = s.bytes().byte_at(0)
+    b >= 97 && b <= 122
+  } else { false },
+  _ => false
+}
+
+fn lx_next_non_nl(raw: List[S1Tok], start: Int) -> Int {
+  let mut j = start
+  while j < raw.len {
+    let is_nl = match raw[j].kind { .TkNewline => true, _ => false }
+    if !is_nl { return j }
+    j = j + 1
+  }
+  -1
+}
+
+fn lx_fold_layout(raw: List[S1Tok]) -> List[S1Tok] / Mut {
+  let out = MutList[S1Tok].new()
+  let delims = MutList[Int].new()
+  let mut i = 0
+  while i < raw.len {
+    let tok = raw[i]
+    match tok.kind {
+      .TkNewline => {
+        let inside_pb = if delims.len > 0 {
+          let top = delims[delims.len - 1]
+          top == 40 || top == 91
+        } else { false }
+        let after_cont = if out.len == 0 { true } else { lx_is_cont_after(out[out.len - 1].kind) }
+        let dup_nl = if out.len == 0 { false } else {
+          match out[out.len - 1].kind { .TkNewline => true, _ => false }
+        }
+        let next_i = lx_next_non_nl(raw, i + 1)
+        let before_cont = if next_i < 0 { false } else {
+          match raw[next_i].kind {
+            .TkSym(s) => if s == "|>" { true }
+              else if s == "." {
+                let id_i = lx_next_non_nl(raw, next_i + 1)
+                if id_i >= 0 {
+                  lx_is_lowercase_id(raw[id_i].kind) && raw[next_i].at.stop == raw[id_i].at.start
+                } else { false }
+              } else { false },
+            _ => false
+          }
+        }
+        if !(inside_pb || after_cont || before_cont || dup_nl) {
+          out.push(tok)
+        }
+      },
+      .TkSym(s) => {
+        if s == "(" { delims.push(40) }
+        else if s == "[" { delims.push(91) }
+        else if s == "{" { delims.push(123) }
+        else if s == ")" || s == "]" || s == "}" {
+          ignore(delims.pop())
+        }
+        out.push(tok)
+      },
+      _ => out.push(tok)
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn lx_step(c: LxCursor) -> Unit / Mut {
+  let sp = lx_here(c)
+  let b = c.data.byte_at(c.pos)
+  if b == 32 || b == 9 {
+    c.pos = c.pos + 1
+  } else if b == 10 || b == 13 {
+    lx_advance_newline(c)
+    lx_emit(c, sp, .TkNewline)
+  } else if b == 47 && lx_byte(c.data, c.pos + 1) == 47 {
+    c.pos = c.pos + 2
+    while c.pos < c.data.len {
+      let cb = c.data.byte_at(c.pos)
+      if cb == 10 || cb == 13 { break }
+      c.pos = c.pos + 1
+    }
+  } else if b == 47 && lx_byte(c.data, c.pos + 1) == 42 {
+    lx_block_comment(c, sp)
+  } else if b == 114 && lx_raw_string_quote_pos(c.data, c.pos) >= 0 {
+    let qpos = lx_raw_string_quote_pos(c.data, c.pos)
+    lx_raw_string(c, sp, qpos)
+  } else if b == 98 && lx_byte(c.data, c.pos + 1) == 34 {
+    lx_byte_literal(c, sp)
+  } else if lx_is_ident_start(b) {
+    let start = c.pos
+    c.pos = c.pos + 1
+    while lx_is_ident_cont(lx_byte(c.data, c.pos)) {
+      c.pos = c.pos + 1
+    }
+    let name = lx_slice_str(c.data, start, c.pos)
+    lx_emit(c, sp, .TkId(name))
+  } else if lx_is_digit(b) {
+    lx_number(c, sp)
+  } else if b == 34 {
+    if lx_is_triple(c.data, c.pos) {
+      lx_triple_string(c, sp)
+    } else {
+      lx_string(c, sp)
+    }
+  } else if b == 39 {
+    lx_rune(c, sp)
+  } else {
+    lx_symbol(c, sp)
+  }
+}
+
+fn lex_source(source: String, text: String) -> List[S1Tok] / Mut {
+  let c = LxCursor(source, text.bytes(), 0, 1, 0, MutList[S1Tok].new())
+  while c.pos < c.data.len {
+    lx_step(c)
+  }
+  lx_emit(c, lx_here(c), .TkEof)
+  lx_fold_layout(c.out.snapshot())
+}

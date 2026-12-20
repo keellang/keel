@@ -1,0 +1,1072 @@
+package keel_compiler version "1.0.0"
+module check.resolve
+
+import module support.diag
+import module support.ordered_map
+import module support.symbol
+import module syntax.ast
+import module syntax.desugar
+import module syntax.parser
+import module check.cap
+import module check.namespace
+import module check.types as t
+
+fn error(code: String, message: String, label: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag(code, message, [(label, at)])
+
+fn empty[V]() -> Map[String, V] / {} = Map[String, V].build { _ => unit }
+
+fn singleton[V](name: String, value: V) -> Map[String, V] / {} =
+  Map[String, V].build { out => ignore(out.insert(name, value)) }
+
+fn extend[V](base: Map[String, V], more: Map[String, V]) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    base.entries().for_each(item => ignore(out.insert(item.0, item.1)))
+    more.entries().for_each(item => ignore(out.insert(item.0, item.1)))
+  }
+
+fn concat[T](xs: List[T], ys: List[T]) -> List[T] / {} = List[T].build { out =>
+  xs.for_each(x => out.push(x))
+  ys.for_each(y => out.push(y))
+}
+
+fn traverse[A, B](xs: List[A], f: scoped fn(A) -> Result[B, diag.Diag] / {}) -> Result[List[B], diag.Diag] / {} {
+  let mut failure: Option[diag.Diag] = .None
+  let values = List[B].build { out =>
+    let mut i = 0
+    while i < xs.len {
+      match f(xs[i]) {
+        .Err(d) => { failure = .Some(d); break },
+        .Ok(v) => out.push(v)
+      }
+      i = i + 1
+    }
+  }
+  match failure { .None => .Ok(values), .Some(d) => .Err(d) }
+}
+
+fn each[A](xs: List[A], f: scoped fn(A) -> Result[Unit, diag.Diag] / {}) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < xs.len {
+    ignore(f(xs[i])?)
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn reserved_type_names() -> List[String] / {} =
+  ["Unit", "Bool", "Int", "Float", "Rune", "String", "Bytes", "Range",
+   "Failure", "Never", "Option", "Result", "List", "Set", "Map", "MutList",
+   "MutSet", "MutMap", "Atomic", "Mutex", "Channel", "Task", "ByteSlice", "MutexGuard", "HashState"]
+
+fn includes(names: List[String], name: String) -> Bool / {} {
+  let mut i = 0
+  while i < names.len {
+    if names[i] == name { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn bound_of_ast(b: ast.CapBound) -> t.CapBound / {} = match b {
+  .BoundAny => .CapAny,
+  .BoundSendable => .CapSendable,
+  .BoundData => .CapData,
+  .BoundEffect => .CapEffect
+}
+
+pub fn lower_tparams(allow_effect: Bool, tps: List[ast.TypeParam]) -> Result[List[t.TParam], diag.Diag] / {} {
+  let mut seen = empty[Unit]()
+  traverse(tps, tp => {
+    let name = tp.tp_name
+    if name == "Self" {
+      return .Err(error("E_TYPE", "cannot declare type parameter named 'Self'", "type_param", tp.tp_at))
+    }
+    if seen.contains(name) {
+      return .Err(error("E_DUPLICATE", "duplicate type parameter ${name}", "type_param", tp.tp_at))
+    }
+    seen = extend(seen, singleton(name, unit))
+    let bound = bound_of_ast(tp.tp_bound)
+    if bound == t.CapBound.CapEffect && !allow_effect {
+      return .Err(error("E_TYPE", "Effect type parameter is only allowed on functions and methods", "type_param", tp.tp_at))
+    }
+    .Ok(t.TParam(name, bound, tp.tp_at))
+  })
+}
+
+pub fn tparam_bound_map(tps: List[t.TParam]) -> Map[String, t.CapBound] / {} =
+  Map[String, t.CapBound].build { out =>
+    tps.for_each(tp => ignore(out.insert(tp.tp_name, tp.tp_bound)))
+  }
+
+pub fn lower_effs(tparams: Map[String, t.CapBound], at: diag.Span, spans: List[(String, diag.Span)],
+                  is_main: Bool, es: List[ast.EffectTag]) -> Result[t.EffRow, diag.Diag] / {} {
+  let items = es.map(t.eff_of_ast)
+  let mut i = 0
+  while i < items.len {
+    match items[i] {
+      .EffVar(name) if tparams.get(name) != .Some(t.CapBound.CapEffect) => {
+        let mut sp = at
+        let mut j = 0
+        while j < spans.len {
+          if spans[j].0 == name { sp = spans[j].1; break }
+          j = j + 1
+        }
+        if is_main {
+          return .Err(error("E_MAIN_SIG", "entry function 'main' cannot have unresolved effect variable ${name}", "main", sp))
+        }
+        return .Err(error("E_EFFECT", "unbound effect variable '${name}'", "effect", sp))
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  .Ok(t.normalize_effs(items))
+}
+
+// The module checker can supply qualified resolvers. Single-file declarations
+// use their own nominal headers and defer interface checks to catalog validation.
+pub record LowerCtx(
+  tparams: Map[String, t.CapBound], self_ty: Option[t.Ty], known_nominals: Map[String, Unit],
+  resolve_nominal: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
+  resolve_iface: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
+  check_iface_arity: Option[fn(String, Int, diag.Span) -> Result[Unit, diag.Diag] / {}],
+  expand_constraint: Option[fn(List[String], t.Ty, diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {}]
+)
+
+pub fn local_ctx(known_nominals: Map[String, Unit]) -> LowerCtx / {} =
+  LowerCtx(empty[t.CapBound](), .None, known_nominals, .None, .None, .None, .None)
+
+fn nested_effs(ctx: LowerCtx, at: diag.Span, spans: List[(String, diag.Span)],
+               tags: Option[List[ast.EffectTag]]) -> Result[t.EffRow, diag.Diag] / {} = match tags {
+  .None => .Ok(t.EffRow([])),
+  .Some(es) => lower_effs(ctx.tparams, at, spans, false, es)
+}
+
+fn lower_named(ctx: LowerCtx, path: List[String], args: List[ast.Typ], at: diag.Span) -> Result[t.Ty, diag.Diag] / {} {
+  if path.len == 1 {
+    let name = path[0]
+    if name == "Self" && args.len == 0 {
+      return match ctx.self_ty {
+        .Some(ty) => .Ok(ty),
+        .None => .Err(error("E_TYPE", "Self is only valid inside interfaces and conformances", "type", at))
+      }
+    }
+    match ctx.tparams.get(name) {
+      .Some(.CapEffect) => return .Err(error("E_TYPE", "effect variable ${name} cannot be used as a value type", "type", at)),
+      .Some(_) => {
+        if args.len != 0 {
+          return .Err(error("E_ARITY", "type parameter ${name} takes no type arguments", "type", at))
+        }
+        return .Ok(.TVar(name))
+      },
+      .None => unit
+    }
+    if args.len == 0 {
+      match name {
+        "Unit" => return .Ok(.TUnit),
+        "Bool" => return .Ok(.TBool),
+        "Int" => return .Ok(.TInt),
+        "Float" => return .Ok(.TFloat),
+        "Rune" => return .Ok(.TRune),
+        "String" => return .Ok(.TString),
+        "Bytes" => return .Ok(.TBytes),
+        "Range" => return .Ok(.TRange),
+        "Failure" => return .Ok(.TFailure),
+        "Never" => return .Ok(.TNever),
+        _ => unit
+      }
+    }
+    if args.len == 1 {
+      match name {
+        "Option" => return .Ok(.TOption(lower_ty(ctx, args[0])?)),
+        "Result" => return .Ok(.TResult(lower_ty(ctx, args[0])?, .TString)),
+        "List" => return .Ok(.TList(lower_ty(ctx, args[0])?)),
+        "Set" => return .Ok(.TSet(lower_ty(ctx, args[0])?)),
+        "MutList" => return .Ok(.TMutList(lower_ty(ctx, args[0])?)),
+        "MutSet" => return .Ok(.TMutSet(lower_ty(ctx, args[0])?)),
+        "Atomic" => return .Ok(.TAtomic(lower_ty(ctx, args[0])?)),
+        "Mutex" => return .Ok(.TMutex(lower_ty(ctx, args[0])?)),
+        "Channel" => return .Ok(.TChannel(lower_ty(ctx, args[0])?)),
+        "Task" => return .Ok(.TTask(lower_ty(ctx, args[0])?)),
+        _ => unit
+      }
+    }
+    // Stage 0 evaluates constructor arguments right-to-left.
+    if args.len == 2 && (name == "Result" || name == "Map" || name == "MutMap") {
+      let b = lower_ty(ctx, args[1])?
+      let a = lower_ty(ctx, args[0])?
+      if name == "Result" { return .Ok(.TResult(a, b)) }
+      if name == "Map" { return .Ok(.TMap(a, b)) }
+      return .Ok(.TMutMap(a, b))
+    }
+    if name == "ByteSlice" || name == "MutexGuard" || name == "HashState" {
+      return .Err(error("E_SCOPED",
+        "${name} is a second-class scoped view and requires 'scoped ${name}' in parameter position", "type", at))
+    }
+    if includes(reserved_type_names(), name) {
+      return .Err(error("E_ARITY", "wrong number of type arguments for built-in type ${name}", "type", at))
+    }
+  }
+  let key = match ctx.resolve_nominal {
+    .Some(resolve) => {
+      let lowered = traverse(args, a => lower_ty(ctx, a))?
+      return .Ok(.TNominal(resolve(path, at)?, lowered))
+    },
+    .None => {
+      if path.len != 1 { return .Err(error("E_TYPE", "unknown qualified type ${path.join(".")}", "type", at)) }
+      if !ctx.known_nominals.contains(path[0]) { return .Err(error("E_TYPE", "unknown type ${path[0]}", "type", at)) }
+      path[0]
+    }
+  }
+  .Ok(.TNominal(key, traverse(args, a => lower_ty(ctx, a))?))
+}
+
+pub fn lower_ty(ctx: LowerCtx, typ: ast.Typ) -> Result[t.Ty, diag.Diag] / {} = match typ {
+  .TTuple(items, _) => .Ok(.TTuple(traverse(items, a => lower_ty(ctx, a))?)),
+  .TNamed(path, args, at) => lower_named(ctx, path, args, at),
+  .TFn(send, params, ret, tags, spans, at) => {
+    let effs = nested_effs(ctx, at, spans, tags)?
+    let result = lower_ty(ctx, ret)?
+    .Ok(.TFn(send, traverse(params, p => lower_param_ty(ctx, p))?, result, effs))
+  }
+}
+
+pub fn lower_param_ty(ctx: LowerCtx, pt: ast.ParamTyp) -> Result[t.ParamTy, diag.Diag] / {} = match pt {
+  .PTValue(typ) => .Ok(.PVal(lower_ty(ctx, typ)?)),
+  .PTScoped(true, typ, _) => .Ok(.PScopedMut(lower_ty(ctx, typ)?)),
+  .PTScoped(false, typ, at) => {
+    match typ {
+      .TNamed(path, args, _) if path.len == 1 => {
+        if path[0] == "ByteSlice" && args.len == 0 { return .Ok(.PScopedView(.SVByteSlice)) }
+        if path[0] == "HashState" && args.len == 0 { return .Ok(.PScopedView(.SVHashState)) }
+        if path[0] == "MutexGuard" && args.len == 1 { return .Ok(.PScopedView(.SVMutexGuard(lower_ty(ctx, args[0])?))) }
+      },
+      _ => unit
+    }
+    .Err(error("E_SCOPED",
+      "read-only 'scoped' accepts ByteSlice, MutexGuard[S], or HashState (use 'scoped mut T' for builders)", "scoped", at))
+  },
+  .PTScopedFn(params, ret, tags, spans, at) => {
+    let effs = nested_effs(ctx, at, spans, tags)?
+    let result = lower_ty(ctx, ret)?
+    .Ok(.PScopedFn(traverse(params, p => lower_param_ty(ctx, p))?, result, effs))
+  }
+}
+
+pub fn lower_target(ctx: LowerCtx, target: ast.Typ) -> Result[t.Ty, diag.Diag] / {} {
+  let ty = lower_ty(ctx.copy(self_ty = .None), target)?
+  if !t.can_target_witness_or_extension(ty) {
+    return .Err(error("E_TYPE", "tuples cannot be witness or extension targets", "target", ast.typ_span(target)))
+  }
+  .Ok(ty)
+}
+
+pub fn lower_iface_ref(ctx: LowerCtx, ir: ast.IfaceRef) -> Result[t.IfaceRef, diag.Diag] / {} {
+  let name = match ctx.resolve_iface {
+    .Some(resolve) => resolve(ir.ir_path, ir.ir_at)?,
+    .None => ir.ir_path.join(".")
+  }
+  match ctx.check_iface_arity {
+    .None => unit,
+    .Some(check) => ignore(check(name, ir.ir_args.len, ir.ir_at)?)
+  }
+  .Ok(t.IfaceRef(name, traverse(ir.ir_args, arg => lower_ty(ctx, arg))?))
+}
+
+pub fn lower_req(ctx: LowerCtx, req: ast.Requirement) -> Result[t.Req, diag.Diag] / {} {
+  let subj = lower_ty(ctx, req.req_subject)?
+  .Ok(t.Req(lower_iface_ref(ctx, req.req_iface)?, subj))
+}
+
+
+// Preserve the subject and the alias's own span even when expansion yields
+// no requirements. Bounds on these arguments are checked after all headers.
+pub record LoweredReqs(reqs: List[t.Req], alias_args: List[(t.Ty, diag.Span)])
+
+pub fn lower_req_list(ctx: LowerCtx, req: ast.Requirement) -> Result[LoweredReqs, diag.Diag] / {} {
+  let ir = req.req_iface
+  let subj = lower_ty(ctx, req.req_subject)?
+  match ctx.expand_constraint {
+    .Some(expand) if ir.ir_args.len == 0 => match expand(ir.ir_path, subj, ir.ir_at)? {
+      .Some(rs) => return .Ok(LoweredReqs(rs, [(subj, ir.ir_at)])),
+      .None => unit
+    },
+    _ => unit
+  }
+  .Ok(LoweredReqs([t.Req(lower_iface_ref(ctx, ir)?, subj)], []))
+}
+
+fn named_reqs(name: String, reqs: List[t.Req], at: diag.Span) -> List[(String, t.Req, diag.Span)] / {} =
+  List[(String, t.Req, diag.Span)].build { out =>
+    let mut i = 0
+    while i < reqs.len {
+      let n = if reqs.len == 1 { name } else { "${name}#${i}" }
+      out.push((n, reqs[i], at))
+      i = i + 1
+    }
+  }
+
+fn lower_where(ctx: LowerCtx, items: List[ast.WhereItem]) -> Result[(List[(String, t.Req, diag.Span)], List[(t.Ty, diag.Span)]), diag.Diag] / {} {
+  let mut wh: List[(String, t.Req, diag.Span)] = []
+  let mut aliases: List[(t.Ty, diag.Span)] = []
+  let mut i = 0
+  while i < items.len {
+    let w = items[i]
+    let lowered = lower_req_list(ctx, w.w_req)?
+    wh = concat(wh, named_reqs(w.w_name, lowered.reqs, w.w_at))
+    aliases = concat(aliases, lowered.alias_args)
+    i = i + 1
+  }
+  .Ok((wh, aliases))
+}
+
+fn lower_opt_ty(ctx: LowerCtx, ty: Option[ast.Typ]) -> Result[Option[t.Ty], diag.Diag] / {} = match ty {
+  .None => .Ok(.None),
+  .Some(typ) => .Ok(.Some(lower_ty(ctx, typ)?))
+}
+
+fn key_params(ctx: LowerCtx, params: List[t.FnParam], ret: Option[t.Ty]) -> Map[String, Unit] / {} {
+  let keys = cap.collect_sig_key_vars(params, ret)
+  Map[String, Unit].build { out =>
+    ctx.tparams.entries().for_each(pair => {
+      if pair.1 != t.CapBound.CapEffect && keys.contains(pair.0) { ignore(out.insert(pair.0, unit)) }
+    })
+    match ctx.self_ty {
+      .Some(.TVar("Self")) if keys.contains("Self") => ignore(out.insert("Self", unit)),
+      _ => unit
+    }
+  }
+}
+
+pub fn lower_fn_sig(outer: LowerCtx, is_witness: Bool, require_effs: Bool, s: ast.FnSig) -> Result[t.FnSig, diag.Diag] / {} {
+  let own = lower_tparams(true, s.sig_tparams)?
+  let mut i = 0
+  while i < own.len {
+    let tp = own[i]
+    if outer.tparams.contains(tp.tp_name) {
+      return .Err(error("E_DUPLICATE", "type parameter '${tp.tp_name}' shadows enclosing type parameter",
+                        "type_param", tp.tp_at))
+    }
+    i = i + 1
+  }
+  let ctx = outer.copy(tparams = extend(outer.tparams, tparam_bound_map(own)))
+  let mut params: List[t.FnParam] = []
+  let mut aliases: List[(t.Ty, diag.Span)] = []
+  i = 0
+  while i < s.sig_params.len {
+    match s.sig_params[i] {
+      .PVal(name, typ, at) => {
+        let pt = lower_param_ty(ctx, typ)?
+        params = concat(params, [t.FnParam.FPVal(name, pt, at)])
+      },
+      .PUsing(name, req, at) => {
+        let lowered = lower_req_list(ctx, req)?
+        let names = named_reqs(name, lowered.reqs, at)
+        params = concat(params, names.map(item => t.FnParam.FPUsing(item.0, item.1, item.2)))
+        aliases = concat(aliases, lowered.alias_args)
+      }
+    }
+    i = i + 1
+  }
+  let ret = lower_opt_ty(ctx, s.sig_ret)?
+  match ret {
+    .Some(_) => unit,
+    .None => {
+      let kind = if is_witness { "witness method" } else if require_effs { "interface method" }
+        else if s.sig_vis == ast.Vis.Public { "public function" } else if own.len > 0 { "generic function" } else { "" }
+      if kind != "" {
+        return .Err(error("E_TYPE", "${kind} '${s.sig_name}' requires an explicit return type", "signature", s.sig_at))
+      }
+    }
+  }
+  let (wh, wh_aliases) = lower_where(ctx, s.sig_where)?
+  let effs: Option[t.EffRow] = match s.sig_effects {
+    .Some(es) => {
+      let is_main = s.sig_name == "main" && !is_witness && (match ctx.self_ty { .None => true, .Some(_) => false })
+      .Some(lower_effs(ctx.tparams, s.sig_at, s.sig_effect_spans, is_main, es)?)
+    },
+    .None => {
+      if require_effs || s.sig_vis == ast.Vis.Public {
+        return .Err(error("E_PUB_EFFECT",
+          "public or interface declaration '${s.sig_name}' requires an explicit effect row (use '/ {}' for pure)",
+          "signature", s.sig_at))
+      }
+      .None
+    }
+  }
+  .Ok(t.FnSig(s.sig_vis, s.sig_unsafe, s.sig_name, own, s.sig_has_self, params, ret, wh,
+              concat(aliases, wh_aliases), key_params(ctx, params, ret), effs, s.sig_at))
+}
+
+pub fn prelude_ifaces() -> Map[String, t.IfaceDecl] / {} {
+  let at = diag.no_span()
+  let eq = t.FnSig(.Public, false, "eq", [], true, [.FPVal("other", .PVal(.TVar("Self")), at)],
+                   .Some(.TBool), [], [], empty[Unit](), .Some(t.EffRow([])), at)
+  let hash = t.FnSig(.Public, false, "hash", [], true, [.FPVal("state", .PScopedView(.SVHashState), at)],
+                     .Some(.TUnit), [], [], empty[Unit](), .Some(t.EffRow([])), at)
+  Map[String, t.IfaceDecl].build { out =>
+    ignore(out.insert("Eq", t.IfaceDecl(.Public, "Eq", [], singleton("eq", eq), at)))
+    ignore(out.insert("Hashable", t.IfaceDecl(.Public, "Hashable", [], singleton("hash", hash), at)))
+  }
+}
+
+pub fn prelude_source() -> String / {} = "<prelude>"
+
+pub fn prelude() -> Result[List[ast.Decl], diag.Diag] / {} {
+  let text = r"
+    interface Show { fn show(self) -> String / {} }
+    enum Bounce[T] { Done(value: T), More(step: fn() -> Bounce[T] / {}) }
+    fn trampoline[T](initial: Bounce[T]) -> T / {} {
+      let mut current = initial
+      loop {
+        match current {
+          .Done(value) => break value,
+          .More(step) => current = step()
+        }
+      }
+    }
+  "
+  let parsed = parser.parse_file(prelude_source(), text)?
+  .Ok(desugar.desugar_file(parsed)?.f_decls)
+}
+
+pub fn check_unique_fields(owner: String, fields: List[ast.FieldDecl]) -> Result[Unit, diag.Diag] / {} {
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  ignore(Map[String, Unit].build { seen =>
+    let mut i = 0
+    while i < fields.len {
+      let f = fields[i]
+      if f.f_name != "" && seen.contains(f.f_name) {
+        result = .Err(error("E_DUPLICATE", "duplicate field '${f.f_name}' on ${owner}", "field", f.f_at))
+        break
+      }
+      if f.f_name != "" { ignore(seen.insert(f.f_name, unit)) }
+      i = i + 1
+    }
+  })
+  result
+}
+
+pub fn check_unique_cases(owner: String, cases: List[ast.EnumCase]) -> Result[Unit, diag.Diag] / {} {
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  ignore(Map[String, Unit].build { seen =>
+    let mut i = 0
+    while i < cases.len {
+      let c = cases[i]
+      if seen.contains(c.ec_name) {
+        result = .Err(error("E_DUPLICATE", "duplicate variant '${c.ec_name}' on ${owner}", "variant", c.ec_at))
+        break
+      }
+      ignore(seen.insert(c.ec_name, unit))
+      i = i + 1
+    }
+  })
+  result
+}
+
+
+// A failed builder cannot return a partially populated table.
+fn table[V](fill: scoped fn(scoped mut Map[String, V]) -> Result[Unit, diag.Diag] / {}) -> Result[Map[String, V], diag.Diag] / {} {
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  let values = Map[String, V].build { out => result = fill(out) }
+  ignore(result?)
+  .Ok(values)
+}
+
+fn nominal_header(out: scoped mut Map[String, Unit], name: String, at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  if includes(reserved_type_names(), name) {
+    return .Err(error("E_RESERVED_PRIMITIVE", "cannot declare reserved primitive type ${name}", "decl", at))
+  }
+  if out.contains(name) {
+    return .Err(error("E_DUPLICATE", "duplicate type declaration ${name}", "decl", at))
+  }
+  ignore(out.insert(name, unit))
+  .Ok(unit)
+}
+
+fn known_nominals(decls: List[ast.Decl], base: Option[t.Catalog]) -> Result[Map[String, Unit], diag.Diag] / {} =
+  table[Unit](out => {
+    match base {
+      .Some(cat) => add_names(out, cat.cat_nominals),
+      .None => unit
+    }
+    each(decls, d => match d {
+      .DRecord(_, _, name, _, _, _, _, _, at) => nominal_header(out, name, at),
+      .DClass(_, _, name, _, _, _, _, _, at) => nominal_header(out, name, at),
+      .DEnum(_, _, name, _, _, _, _, _, at) => nominal_header(out, name, at),
+      _ => .Ok(unit)
+    })
+  })
+
+record RawConstraint(vis: ast.Vis, name: String, param: String, reqs: List[ast.Requirement], at: diag.Span)
+
+fn raw_constraints(decls: List[ast.Decl]) -> Result[Map[String, RawConstraint], diag.Diag] / {} =
+  table[RawConstraint](out => each(decls, d => match d {
+    .DConstraint(vis, name, _, param, _, reqs, at) => {
+      if out.contains(name) {
+        return .Err(error("E_DUPLICATE", "duplicate constraint alias ${name}", "constraint", at))
+      }
+      ignore(out.insert(name, RawConstraint(vis, name, param, reqs, at)))
+      .Ok(unit)
+    },
+    _ => .Ok(unit)
+  }))
+
+// Resolve forward references by depth-first search. A visiting path detects
+// back-edges while the completed table memoizes shared alias dependencies.
+fn resolve_constraint(base: LowerCtx, raw: Map[String, RawConstraint],
+                      done: scoped mut Map[String, t.ConstraintDecl], visiting: List[String],
+                      c: RawConstraint, at: diag.Span) -> Result[t.ConstraintDecl, diag.Diag] / {} {
+  match done.get(c.name) {
+    .Some(cd) => return .Ok(cd),
+    .None => unit
+  }
+  if includes(visiting, c.name) {
+    return .Err(error("E_RECURSION", "cyclic constraint alias '${c.name}'", "constraint", at))
+  }
+  let ctx = base.copy(tparams = singleton(c.param, t.CapBound.CapAny))
+  let active = concat(visiting, [c.name])
+  let mut reqs: List[t.Req] = []
+  let mut aliases: List[(t.Ty, diag.Span)] = []
+  let mut i = 0
+  while i < c.reqs.len {
+    let r = c.reqs[i]
+    let ir = r.req_iface
+    i = i + 1
+    if ir.ir_path.len == 1 && ir.ir_args.len == 0 {
+      match raw.get(ir.ir_path[0]) {
+        .Some(next) => {
+          let subj = lower_ty(ctx, r.req_subject)?
+          let cd = resolve_constraint(base, raw, done, active, next, ir.ir_at)?
+          reqs = concat(reqs, namespace.subst_constraint(cd, subj))
+          aliases = concat(aliases, [(subj, ir.ir_at)])
+          continue
+        },
+        .None => unit
+      }
+    }
+    reqs = concat(reqs, [lower_req(ctx, r)?])
+  }
+  let cd = t.ConstraintDecl(c.vis, c.name, c.param, reqs, aliases, c.at)
+  ignore(done.insert(c.name, cd))
+  .Ok(cd)
+}
+
+fn constraints(base: LowerCtx, decls: List[ast.Decl]) -> Result[Map[String, t.ConstraintDecl], diag.Diag] / {} {
+  let raw = raw_constraints(decls)?
+  table[t.ConstraintDecl](out => each(ordered_map.sorted_map_entries(raw), pair => {
+    ignore(resolve_constraint(base, raw, out, [], pair.1, pair.1.at)?)
+    .Ok(unit)
+  }))
+}
+
+fn expand_local(cds: Map[String, t.ConstraintDecl], path: List[String],
+                subj: t.Ty, at: diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {} {
+  if path.len != 1 { return .Ok(.None) }
+  match cds.get(path[0]) {
+    .None => .Ok(.None),
+    .Some(cd) => .Ok(.Some(namespace.subst_constraint(cd, subj)))
+  }
+}
+
+fn lower_methods(ctx: LowerCtx, self_ty: t.Ty, is_witness: Bool,
+                 methods: List[ast.FnDecl]) -> Result[Map[String, (t.FnSig, ast.Expr)], diag.Diag] / {} {
+  let scope = ctx.copy(self_ty = .Some(self_ty))
+  table[(t.FnSig, ast.Expr)](out => each(methods, m => {
+    let sig = lower_fn_sig(scope, is_witness, false, m.fn_sig)?
+    if out.contains(sig.fs_name) {
+      return .Err(error("E_DUPLICATE", "duplicate method ${sig.fs_name}", "method", m.fn_at))
+    }
+    ignore(out.insert(sig.fs_name, (sig, m.fn_body)))
+    .Ok(unit)
+  }))
+}
+
+fn lower_fields(ctx: LowerCtx, is_class: Bool, fields: List[ast.FieldDecl]) -> Result[List[t.FieldInfo], diag.Diag] / {} =
+  traverse(fields, f => .Ok(t.FieldInfo(f.f_name, is_class && f.f_mut, lower_ty(ctx, f.f_typ)?, f.f_at)))
+
+enum Body {
+  Fields(is_class: Bool, fields: List[ast.FieldDecl]),
+  Cases(cases: List[ast.EnumCase])
+}
+
+fn lower_nominal(base: LowerCtx, vis: ast.Vis, is_opaque: Bool, name: String, params: List[ast.TypeParam], body: Body,
+                 conforms: List[ast.IfaceRef], methods: List[ast.FnDecl], at: diag.Span) -> Result[t.NominalDecl, diag.Diag] / {} {
+  match body {
+    .Fields(_, fields) => ignore(check_unique_fields(name, fields)?),
+    .Cases(cases) => ignore(check_unique_cases(name, cases)?)
+  }
+  let tps = lower_tparams(false, params)?
+  let ctx = base.copy(tparams = tparam_bound_map(tps))
+  let kind: t.NominalKind = match body {
+    .Fields(is_class, fields) => {
+      let fs = lower_fields(ctx, is_class, fields)?
+      if is_class { .NKClass(fs) } else { .NKRecord(fs) }
+    },
+    .Cases(cases) => .NKEnum(traverse(cases, c => {
+      ignore(check_unique_fields("${name}.${c.ec_name}", c.ec_fields)?)
+      .Ok(t.EnumCaseInfo(c.ec_name, lower_fields(ctx, false, c.ec_fields)?, c.ec_at))
+    })?)
+  }
+  let refs = traverse(conforms, ir => lower_iface_ref(ctx, ir))?
+  let self_ty = t.Ty.TNominal(name, tps.map(tp => t.Ty.TVar(tp.tp_name)))
+  let ms = lower_methods(ctx, self_ty, false, methods)?
+  .Ok(t.NominalDecl(vis, is_opaque, name, tps, kind, refs, ms, at))
+}
+
+fn lower_interface(base: LowerCtx, vis: ast.Vis, name: String, params: List[ast.TypeParam],
+                   methods: List[ast.FnSig], at: diag.Span) -> Result[t.IfaceDecl, diag.Diag] / {} {
+  let tps = lower_tparams(false, params)?
+  let ctx = base.copy(tparams = tparam_bound_map(tps), self_ty = .Some(.TVar("Self")))
+  let ms = table[t.FnSig](out => each(methods, m => {
+    let sig = lower_fn_sig(ctx, false, true, m)?
+    if out.contains(sig.fs_name) {
+      return .Err(error("E_DUPLICATE", "duplicate interface method ${sig.fs_name}", "method", m.sig_at))
+    }
+    ignore(out.insert(sig.fs_name, sig))
+    .Ok(unit)
+  }))?
+  .Ok(t.IfaceDecl(vis, name, tps, ms, at))
+}
+
+fn collect_decls(ctx: LowerCtx, decls: List[ast.Decl], base: Option[t.Catalog],
+                 nominals: scoped mut Map[String, t.NominalDecl], ifaces: scoped mut Map[String, t.IfaceDecl],
+                 witnesses: scoped mut Map[String, t.WitnessDecl], extensions: scoped mut Map[String, t.ExtDecl],
+                 fns: scoped mut Map[String, (t.FnSig, ast.Expr)], consts: scoped mut Map[String, t.ConstDecl]) -> Result[Unit, diag.Diag] / {} {
+  match base {
+    .None => prelude_ifaces().entries().for_each(pair => ignore(ifaces.insert(pair.0, pair.1))),
+    .Some(cat) => {
+      cat.cat_ifaces.entries().for_each(p => ignore(ifaces.insert(p.0, p.1)))
+      cat.cat_nominals.entries().for_each(p => ignore(nominals.insert(p.0, p.1)))
+      cat.cat_fns.entries().for_each(p => ignore(fns.insert(p.0, p.1)))
+    }
+  }
+  let mut i = 0
+  while i < decls.len {
+    match decls[i] {
+      .DFn(f) => {
+        let sig = lower_fn_sig(ctx, false, false, f.fn_sig)?
+        if fns.contains(sig.fs_name) {
+          return .Err(error("E_DUPLICATE", "duplicate function ${sig.fs_name}", "fn", f.fn_at))
+        }
+        ignore(fns.insert(sig.fs_name, (sig, f.fn_body)))
+      },
+      .DConst(vis, name, _, typ, init, at) => {
+        if consts.contains(name) { return .Err(error("E_DUPLICATE", "duplicate const ${name}", "const", at)) }
+        let ty = lower_opt_ty(ctx, typ)?
+        ignore(consts.insert(name, t.ConstDecl(vis, name, ty, init, at)))
+      },
+      .DRecord(vis, is_opaque, name, _, tps, fields, refs, ms, at) => {
+        let nd = lower_nominal(ctx, vis, is_opaque, name, tps, .Fields(false, fields), refs, ms, at)?
+        ignore(nominals.insert(name, nd))
+      },
+      .DClass(vis, is_opaque, name, _, tps, fields, refs, ms, at) => {
+        let nd = lower_nominal(ctx, vis, is_opaque, name, tps, .Fields(true, fields), refs, ms, at)?
+        ignore(nominals.insert(name, nd))
+      },
+      .DEnum(vis, is_opaque, name, _, tps, refs, cases, ms, at) => {
+        let nd = lower_nominal(ctx, vis, is_opaque, name, tps, .Cases(cases), refs, ms, at)?
+        ignore(nominals.insert(name, nd))
+      },
+      .DInterface(vis, name, _, params, methods, at) => {
+        if ifaces.contains(name) { return .Err(error("E_DUPLICATE", "duplicate interface ${name}", "interface", at)) }
+        let id = lower_interface(ctx, vis, name, params, methods, at)?
+        ignore(ifaces.insert(name, id))
+      },
+      .DWitness(vis, name, _, params, ir, target, wh, methods, at) => {
+        if witnesses.contains(name) { return .Err(error("E_DUPLICATE", "duplicate witness ${name}", "witness", at)) }
+        let tps = lower_tparams(false, params)?
+        let scope = ctx.copy(tparams = tparam_bound_map(tps))
+        let ty = lower_target(scope, target)?
+        let iface = lower_iface_ref(scope, ir)?
+        let (reqs, aliases) = lower_where(scope, wh)?
+        let ms = lower_methods(scope, ty, true, methods)?
+        ignore(witnesses.insert(name, t.WitnessDecl(vis, name, tps, iface, ty, reqs, aliases, ms, at)))
+      },
+      .DExtension(vis, name, _, params, target, methods, at) => {
+        if extensions.contains(name) { return .Err(error("E_DUPLICATE", "duplicate extension ${name}", "extension", at)) }
+        let tps = lower_tparams(false, params)?
+        let scope = ctx.copy(tparams = tparam_bound_map(tps))
+        let ty = lower_target(scope, target)?
+        let ms = lower_methods(scope, ty, false, methods)?
+        ignore(extensions.insert(name, t.ExtDecl(vis, name, tps, ty, ms, at)))
+      },
+      .DConstraint(_, _, _, _, _, _, _) => unit
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn identity[V](m: Map[String, V]) -> Map[String, String] / {} =
+  Map[String, String].build { out => m.entries().for_each(pair => ignore(out.insert(pair.0, pair.0))) }
+
+fn add_names[V](out: scoped mut Map[String, Unit], m: Map[String, V]) -> Unit / {} =
+  m.entries().for_each(pair => ignore(out.insert(pair.0, unit)))
+
+fn ext_imports(imports: List[ast.ImportDecl]) -> List[(String, Option[String], Map[String, Unit])] / {} =
+  List[(String, Option[String], Map[String, Unit])].build { out =>
+    imports.for_each(imp => match imp.imp_kind {
+      .ImpExtension(bundle, member) => out.push((bundle.join("."), member, empty[Unit]())),
+      _ => unit
+    })
+  }
+
+pub fn build_catalog(lowered: ast.File) -> Result[t.Catalog, diag.Diag] / {} =
+  build_with_prelude(lowered, .None)
+
+// Batch requests share only the immutable prelude. Seed declarations before
+// the source-order pass so redeclarations still fail at the user's location.
+pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Result[t.Catalog, diag.Diag] / {} {
+  let decls = match shared { .Some(_) => lowered.f_decls, .None => concat(prelude()?, lowered.f_decls) }
+  let base = local_ctx(known_nominals(decls, shared)?)
+  let cds = constraints(base, decls)?
+  let ctx = base.copy(expand_constraint = .Some((path, subj, at) => expand_local(cds, path, subj, at)))
+  // All namespaces share one source-order pass, so duplicate diagnostics
+  // follow the order of declarations even when their categories differ.
+  let mut ifaces = empty[t.IfaceDecl]()
+  let mut witnesses = empty[t.WitnessDecl]()
+  let mut extensions = empty[t.ExtDecl]()
+  let mut fns = empty[(t.FnSig, ast.Expr)]()
+  let mut consts = empty[t.ConstDecl]()
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  let nominals = Map[String, t.NominalDecl].build { ns =>
+    ifaces = Map[String, t.IfaceDecl].build { ids =>
+      witnesses = Map[String, t.WitnessDecl].build { ws =>
+        extensions = Map[String, t.ExtDecl].build { es =>
+          fns = Map[String, (t.FnSig, ast.Expr)].build { fs =>
+            consts = Map[String, t.ConstDecl].build { cs =>
+              result = collect_decls(ctx, decls, shared, ns, ids, ws, es, fs, cs)
+            }
+          }
+        }
+      }
+    }
+  }
+  ignore(result?)
+  let locals = Map[String, Unit].build { out =>
+    add_names(out, nominals)
+    add_names(out, ifaces)
+    add_names(out, witnesses)
+    add_names(out, extensions)
+    add_names(out, cds)
+    match shared {
+      .None => add_names(out, fns),
+      .Some(cat) => fns.entries().for_each(p => {
+        if !cat.cat_fns.contains(p.0) { ignore(out.insert(p.0, unit)) }
+      })
+    }
+    add_names(out, consts)
+  }
+  let cat = t.Catalog(lowered, nominals, ifaces, witnesses, extensions, cds, fns, consts,
+                      ext_imports(lowered.f_imports), locals, identity(nominals), identity(ifaces),
+                      identity(fns), identity(consts), identity(witnesses), identity(extensions),
+                      identity(cds), empty[Map[String, Unit]](), empty[String]())
+  ignore(validate_catalog(cat)?)
+  .Ok(cat)
+}
+
+
+// Validation traverses maps in Symbol.Names order. Check arities before
+// inspecting structural capabilities, including across forward references.
+fn values[V](m: Map[String, V]) -> List[V] / {} =
+  ordered_map.sorted_map_entries(m).map(item => item.1)
+
+fn fields_of(kind: t.NominalKind) -> List[t.FieldInfo] / {} = match kind {
+  .NKRecord(fields) => fields,
+  .NKClass(fields) => fields,
+  .NKEnum(cases) => List[t.FieldInfo].build { out =>
+    cases.for_each(c => c.eci_fields.for_each(f => out.push(f)))
+  }
+}
+
+fn validate_arities(cat: t.Catalog, nd: t.NominalDecl) -> Result[Unit, diag.Diag] / {} {
+  ignore(table[Unit](seen => each(nd.nd_conforms, ir => {
+    if seen.contains(ir.ir_name) {
+      return .Err(error("E_DUPLICATE",
+        "duplicate inherent conformance to interface ${symbol.display_name(ir.ir_name)} on ${symbol.display_name(nd.nd_name)}",
+        "conformance", nd.nd_at))
+    }
+    ignore(seen.insert(ir.ir_name, unit))
+    cap.validate_iface_ref_arities(cat, nd.nd_at, ir)
+  }))?)
+  each(fields_of(nd.nd_kind), f => cap.validate_ty_arities(cat, f.fi_at, f.fi_ty))
+}
+
+fn validate_alias_args(cat: t.Catalog, tp: Map[String, t.CapBound], keys: Map[String, Unit],
+                       args: List[(t.Ty, diag.Span)]) -> Result[Unit, diag.Diag] / {} =
+  each(args, arg => cap.validate_ty(cat, tp, keys, arg.1, arg.0))
+
+fn validate_where(cat: t.Catalog, tp: Map[String, t.CapBound], keys: Map[String, Unit],
+                  items: List[(String, t.Req, diag.Span)]) -> Result[Unit, diag.Diag] / {} =
+  each(items, item => cap.validate_req(cat, tp, keys, item.2, item.1))
+
+fn validate_signature(cat: t.Catalog, outer: Map[String, t.CapBound], validate_values: Bool,
+                      fs: t.FnSig) -> Result[Unit, diag.Diag] / {} {
+  let tp = extend(outer, tparam_bound_map(fs.fs_tparams))
+  let keys = extend(fs.fs_key_params, cap.collect_sig_key_vars(fs.fs_params, fs.fs_ret))
+  ignore(validate_alias_args(cat, tp, keys, fs.fs_alias_args)?)
+  ignore(each(fs.fs_params, p => match p {
+    .FPUsing(_, r, at) => cap.validate_req(cat, tp, keys, at, r),
+    .FPVal(_, pt, at) => if validate_values { cap.validate_param_ty(cat, tp, keys, at, pt) } else { .Ok(unit) }
+  })?)
+  match fs.fs_ret {
+    .Some(ret) if validate_values => ignore(cap.validate_ty(cat, tp, keys, fs.fs_at, ret)?),
+    _ => unit
+  }
+  validate_where(cat, tp, keys, fs.fs_where)
+}
+
+fn validate_methods(cat: t.Catalog, tp: Map[String, t.CapBound], all: Bool,
+                    fns: Map[String, (t.FnSig, ast.Expr)]) -> Result[Unit, diag.Diag] / {} =
+  each(values(fns), pair => if all || pair.0.fs_vis == ast.Vis.Public {
+    validate_signature(cat, tp, false, pair.0)
+  } else { .Ok(unit) })
+
+fn validate_catalog(cat: t.Catalog) -> Result[Unit, diag.Diag] / {} {
+  let keys = empty[Unit]()
+  let ns = values(cat.cat_nominals)
+  ignore(cap.check_expanding_type_recursion(cat)?)
+  ignore(each(ns, nd => validate_arities(cat, nd))?)
+  ignore(each(ns, nd => {
+    let tp = tparam_bound_map(nd.nd_tparams)
+    ignore(each(nd.nd_conforms, ir => cap.validate_iface_ref(cat, tp, keys, nd.nd_at, ir))?)
+    validate_methods(cat, tp, false, nd.nd_methods)
+  })?)
+  ignore(each(values(cat.cat_ifaces), id => {
+    let tp = tparam_bound_map(id.id_tparams)
+    each(values(id.id_methods), fs => validate_signature(cat, tp, true, fs))
+  })?)
+  ignore(each(values(cat.cat_witnesses), wd => {
+    let tp = tparam_bound_map(wd.wd_tparams)
+    ignore(cap.validate_ty(cat, tp, keys, wd.wd_at, wd.wd_target)?)
+    ignore(cap.validate_iface_ref(cat, tp, keys, wd.wd_at, wd.wd_iface)?)
+    ignore(validate_alias_args(cat, tp, keys, wd.wd_alias_args)?)
+    ignore(validate_where(cat, tp, keys, wd.wd_where)?)
+    validate_methods(cat, tp, true, wd.wd_methods)
+  })?)
+  ignore(each(values(cat.cat_constraints), cd => {
+    let tp = singleton(cd.cd_param, t.CapBound.CapAny)
+    ignore(validate_alias_args(cat, tp, keys, cd.cd_alias_args)?)
+    each(cd.cd_reqs, r => cap.validate_req(cat, tp, keys, cd.cd_at, r))
+  })?)
+  ignore(validate_methods(cat, empty[t.CapBound](), false, cat.cat_fns)?)
+  ignore(each(values(cat.cat_extensions), ed => {
+    let tp = tparam_bound_map(ed.ed_tparams)
+    ignore(cap.validate_ty(cat, tp, keys, ed.ed_at, ed.ed_target)?)
+    validate_methods(cat, tp, false, ed.ed_methods)
+  })?)
+  // Interface existence, uniqueness and arity are invariant after the first pass.
+  each(ns, nd => {
+    let tp = tparam_bound_map(nd.nd_tparams)
+    each(fields_of(nd.nd_kind), f => cap.validate_ty(cat, tp, keys, f.fi_at, f.fi_ty))
+  })
+}
+
+
+// Built-in contracts are attached to a parameter type, including scoped
+// views. Only shared mutable collection writes contribute the Mut effect.
+pub enum BuiltinMember {
+  BMField(ty: t.Ty, is_mut: Bool),
+  BMMethod(bm_params: List[t.ParamTy], bm_ret: t.Ty, bm_effs: t.EffRow, bm_unsafe: Bool)
+}
+
+fn meth(params: List[t.ParamTy], ret: t.Ty, effs: List[t.Eff]) -> Option[BuiltinMember] / {} =
+  .Some(.BMMethod(params, ret, t.EffRow(effs), false))
+
+fn pure(params: List[t.ParamTy], ret: t.Ty) -> Option[BuiltinMember] / {} =
+  meth(params, ret, [])
+
+fn int_member(member: String) -> Option[BuiltinMember] / {} {
+  if includes(["checked_add", "checked_sub", "checked_mul", "checked_div",
+               "checked_rem", "checked_shl", "checked_shr", "checked_ushr"], member) {
+    return pure([.PVal(.TInt)], .TOption(.TInt))
+  }
+  if includes(["wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_div", "wrapping_rem",
+               "wrapping_shl", "wrapping_shr", "wrapping_ushr", "saturating_add", "saturating_sub",
+               "saturating_mul", "saturating_div"], member) {
+    return pure([.PVal(.TInt)], .TInt)
+  }
+  match member {
+    "show" => pure([], .TString),
+    "to_string" => pure([], .TString),
+    "to_float" => pure([], .TFloat),
+    "checked_neg" => pure([], .TOption(.TInt)),
+    "wrapping_neg" => pure([], .TInt),
+    "saturating_neg" => pure([], .TInt),
+    _ => .None
+  }
+}
+
+fn bytes_member(builder: Bool, member: String) -> Option[BuiltinMember] / {} = match member {
+  "len" => .Some(.BMField(.TInt, false)),
+  "byte_at" if !builder => pure([.PVal(.TInt)], .TInt),
+  "to_string" if !builder => pure([], .TResult(.TString, .TString)),
+  "push_byte" if builder => pure([.PVal(.TInt)], .TUnit),
+  "set_byte" if builder => pure([.PVal(.TInt), .PVal(.TInt)], .TUnit),
+  "push_string" if builder => pure([.PVal(.TString)], .TUnit),
+  "push_slice" if builder => pure([.PScopedView(.SVByteSlice)], .TUnit),
+  "with_slice" => {
+    let r = t.Ty.TVar("$R")
+    let es = [t.Eff.EffVar("$E")]
+    meth([.PVal(.TRange), .PScopedFn([.PScopedView(.SVByteSlice)], r, t.EffRow(es))], r, es)
+  },
+  _ => .None
+}
+
+enum Access { Immutable, Shared, Builder }
+
+fn writes(access: Access) -> List[t.Eff] / {} =
+  if access == Access.Shared { [.EffMut] } else { [] }
+
+fn list_member(item: t.Ty, access: Access, member: String) -> Option[BuiltinMember] / {} {
+  let read_only = access == Access.Immutable
+  match member {
+    "len" => .Some(.BMField(.TInt, false)),
+    "get" => pure([.PVal(.TInt)], .TOption(item)),
+    "for_each" if read_only => {
+      let es = [t.Eff.EffVar("$E")]
+      meth([.PScopedFn([.PVal(item)], .TUnit, t.EffRow(es))], .TUnit, es)
+    },
+    "map" if read_only => {
+      let r = t.Ty.TVar("$R")
+      let es = [t.Eff.EffVar("$E")]
+      meth([.PScopedFn([.PVal(item)], r, t.EffRow(es))], .TList(r), es)
+    },
+    "join" if read_only && item == t.Ty.TString => pure([.PVal(.TString)], .TString),
+    "push" if !read_only => meth([.PVal(item)], .TUnit, writes(access)),
+    "pop" if !read_only => meth([], .TOption(item), writes(access)),
+    "set" if !read_only => meth([.PVal(.TInt), .PVal(item)], .TUnit, writes(access)),
+    "snapshot" if access == Access.Shared => pure([], .TList(item)),
+    _ => .None
+  }
+}
+
+fn set_member(key: t.Ty, access: Access, member: String) -> Option[BuiltinMember] / {} = match member {
+  "len" if access != Access.Builder => .Some(.BMField(.TInt, false)),
+  "contains" => pure([.PVal(key)], .TBool),
+  "insert" if access != Access.Immutable => meth([.PVal(key)], .TBool, writes(access)),
+  "remove" if access != Access.Immutable => meth([.PVal(key)], .TBool, writes(access)),
+  "snapshot" if access == Access.Shared => pure([], .TSet(key)),
+  _ => .None
+}
+
+fn map_member(key: t.Ty, value: t.Ty, access: Access, member: String) -> Option[BuiltinMember] / {} = match member {
+  "len" if access != Access.Builder => .Some(.BMField(.TInt, false)),
+  "entries" => pure([], .TList(.TTuple([key, value]))),
+  "get" => pure([.PVal(key)], .TOption(value)),
+  "contains" => pure([.PVal(key)], .TBool),
+  "insert" if access != Access.Immutable => meth([.PVal(key), .PVal(value)], .TOption(value), writes(access)),
+  "remove" if access != Access.Immutable => meth([.PVal(key)], .TOption(value), writes(access)),
+  "snapshot" if access == Access.Shared => pure([], .TMap(key, value)),
+  _ => .None
+}
+
+fn record_member(cat: t.Catalog, name: String, args: List[t.Ty], member: String) -> Option[BuiltinMember] / {} {
+  if !t.can_access_representation(cat, name) { return .None }
+  let nd = match cat.cat_nominals.get(name) {
+    .None => return .None,
+    .Some(decl) => decl
+  }
+  let fields = match nd.nd_kind {
+    .NKRecord(fs) => fs,
+    _ => return .None
+  }
+  let mut i = 0
+  while i < fields.len {
+    let field = fields[i]
+    if field.fi_name == member {
+      let sub = Map[String, t.Ty].build { out =>
+        let mut j = 0
+        while j < nd.nd_tparams.len {
+          ignore(out.insert(nd.nd_tparams[j].tp_name, args[j]))
+          j = j + 1
+        }
+      }
+      return .Some(.BMField(t.subst_ty(sub, empty[t.EffRow](), field.fi_ty), true))
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn value_member(ty: t.Ty, member: String) -> Option[BuiltinMember] / {} = match ty {
+  .TUnit if member == "show" => pure([], .TString),
+  .TBool if member == "show" || member == "to_string" => pure([], .TString),
+  .TRune if member == "show" || member == "to_string" => pure([], .TString),
+  .TInt => int_member(member),
+  .TFloat => match member {
+    "show" => pure([], .TString),
+    "to_string" => pure([], .TString),
+    "to_int" => pure([], .TInt),
+    "to_bits" => pure([], .TInt),
+    _ => .None
+  },
+  .TString => match member {
+    "show" => pure([], .TString),
+    "byte_len" => pure([], .TInt),
+    "concat" => pure([.PVal(.TString)], .TString),
+    "bytes" => pure([], .TBytes),
+    "runes" => pure([], .TList(.TRune)),
+    "rune_spans" => pure([], .TList(.TTuple([.TRune, .TInt, .TInt]))),
+    _ => .None
+  },
+  .TBytes => bytes_member(false, member),
+  .TRange if member == "start" || member == "stop" || member == "len" => .Some(.BMField(.TInt, false)),
+  .TRange if member == "inclusive" => .Some(.BMField(.TBool, false)),
+  .TFailure if member == "primary" => .Some(.BMField(.TString, false)),
+  .TFailure if member == "suppressed" => .Some(.BMField(.TList(.TString), false)),
+  .TList(item) => list_member(item, .Immutable, member),
+  .TSet(key) => set_member(key, .Immutable, member),
+  .TMap(key, value) => map_member(key, value, .Immutable, member),
+  .TMutList(item) => list_member(item, .Shared, member),
+  .TMutSet(key) => set_member(key, .Shared, member),
+  .TMutMap(key, value) => map_member(key, value, .Shared, member),
+  .TAtomic(item) => match member {
+    "load" => pure([], item),
+    "store" => meth([.PVal(item)], .TUnit, [.EffMut]),
+    "compare_exchange" => meth([.PVal(item), .PVal(item)], .TResult(item, item), [.EffMut]),
+    "fetch_add" if item == t.Ty.TInt => meth([.PVal(.TInt)], .TInt, [.EffMut]),
+    _ => .None
+  },
+  .TMutex(state) if member == "with_lock" => {
+    let r = t.Ty.TVar("$R")
+    let es = [t.Eff.EffVar("$E")]
+    meth([.PScopedFn([.PScopedView(.SVMutexGuard(state))], r, t.EffRow(es))], r, es)
+  },
+  .TChannel(item) => match member {
+    "send" => meth([.PVal(item)], .TUnit, [.EffAsync]),
+    "recv" => meth([], .TOption(item), [.EffAsync]),
+    "close" => meth([], .TUnit, [.EffMut]),
+    _ => .None
+  },
+  .TTask(item) => match member {
+    "join" => meth([], .TResult(item, .TFailure), [.EffAsync]),
+    "cancel" => meth([], .TUnit, [.EffMut]),
+    _ => .None
+  },
+  _ => .None
+}
+
+pub fn builtin_member(cat: t.Catalog, recv: t.ParamTy, member: String) -> Option[BuiltinMember] / {} = match recv {
+  .PVal(ty) => value_member(ty, member),
+  .PScopedMut(ty) => match ty {
+    .TBytes => bytes_member(true, member),
+    .TList(item) => list_member(item, .Builder, member),
+    .TSet(key) => set_member(key, .Builder, member),
+    .TMap(key, value) => map_member(key, value, .Builder, member),
+    .TNominal(name, args) => record_member(cat, name, args, member),
+    _ => .None
+  },
+  .PScopedView(view) => match view {
+    .SVByteSlice if member == "len" => .Some(.BMField(.TInt, false)),
+    .SVByteSlice if member == "byte_at" => pure([.PVal(.TInt)], .TInt),
+    .SVHashState if member == "write_int" => pure([.PVal(.TInt)], .TUnit),
+    .SVHashState if member == "write_bytes" => pure([.PVal(.TBytes)], .TUnit),
+    .SVMutexGuard(state) if member == "get" => pure([], state),
+    .SVMutexGuard(state) if member == "set" => meth([.PVal(state)], .TUnit, [.EffMut]),
+    _ => .None
+  },
+  .PScopedFn(_, _, _) => .None
+}

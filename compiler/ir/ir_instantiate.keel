@@ -1,0 +1,364 @@
+package keel_compiler version "1.0.0"
+module ir.ir_instantiate
+
+import module ir.ir
+import module ir.ir_rules as r
+
+pub record Binding(types: Map[String, ir.IrTy], effects: Map[String, List[String]])
+
+pub fn empty_types() -> Map[String, ir.IrTy] / {} = Map[String, ir.IrTy].build { _ => unit }
+pub fn empty_effects() -> Map[String, List[String]] / {} = Map[String, List[String]].build { _ => unit }
+
+pub fn is_eff_var(s: String) -> Bool / {} = s != "IO" && s != "Mut" && s != "Async"
+pub fn row(f: ir.Func) -> List[String] / {} = match f.declared {
+  .None => f.effects, .Some(es) => es
+}
+pub fn pure(f: ir.Func) -> Bool / {} = f.effects.len == 0 && row(f).len == 0
+
+pub fn subst_effs(eenv: Map[String, List[String]], es: List[String]) -> List[String] / {} =
+  r.norm_effs(List[String].build { out =>
+    es.for_each(e => {
+      if is_eff_var(e) {
+        match eenv.get(e) { .Some(xs) => xs.for_each(x => out.push(x)), .None => out.push(e) }
+      } else { out.push(e) }
+    })
+  })
+
+pub fn subst(env: Map[String, ir.IrTy], es: Map[String, List[String]], t: ir.IrTy) -> ir.IrTy / {} =
+  match t {
+    .TVar(n) => match env.get(n) { .Some(x) => x, .None => t },
+    .TOption(x) => .TOption(subst(env, es, x)),
+    .TList(x) => .TList(subst(env, es, x)),
+    .TSet(x) => .TSet(subst(env, es, x)),
+    .TMutList(x) => .TMutList(subst(env, es, x)),
+    .TMutSet(x) => .TMutSet(subst(env, es, x)),
+    .TAtomic(x) => .TAtomic(subst(env, es, x)),
+    .TMutex(x) => .TMutex(subst(env, es, x)),
+    .TChannel(x) => .TChannel(subst(env, es, x)),
+    .TTask(x) => .TTask(subst(env, es, x)),
+    .TCell(x) => .TCell(subst(env, es, x)),
+    .TScopedMut(x) => .TScopedMut(subst(env, es, x)),
+    .TMap(x, y) => .TMap(subst(env, es, x), subst(env, es, y)),
+    .TMutMap(x, y) => .TMutMap(subst(env, es, x), subst(env, es, y)),
+    .TResult(x, y) => .TResult(subst(env, es, x), subst(env, es, y)),
+    .TTuple(xs) => .TTuple(xs.map(x => subst(env, es, x))),
+    .TNominal(n, xs) => .TNominal(n, xs.map(x => subst(env, es, x))),
+    .TScopedView(n, xs) => .TScopedView(n, xs.map(x => subst(env, es, x))),
+    .TFn(s, ps, ret, effs) => .TFn(s, ps.map(x => subst(env, es, x)), subst(env, es, ret), subst_effs(es, effs)),
+    .TScopedFn(ps, ret, effs) => .TScopedFn(ps.map(x => subst(env, es, x)), subst(env, es, ret), subst_effs(es, effs)),
+    .TUnit => t, .TBool => t, .TInt => t, .TRune => t, .TFloat => t, .TString => t, .TBytes => t,
+    .TRange => t, .TFailure => t, .TNever => t, .TEvidence(_) => t
+  }
+
+fn fields(ts: Map[String, ir.IrTy], fs: List[ir.Field]) -> List[ir.Field] / {} =
+  fs.map(f => f.copy(field_ty = subst(ts, empty_effects(), f.field_ty)))
+
+pub fn schema_map(schemas: Map[String, ir.Schema], n: String, ts: List[ir.IrTy]) -> Result[ir.Schema, String] / {} {
+  match schemas.get(n) {
+    .None => return .Err("unknown schema ${n}"),
+    .Some(.Poly(ps, body)) => {
+      if ps.len == ts.len {
+        let env = Map[String, ir.IrTy].build { out =>
+          let mut i = 0
+          while i < ps.len {
+            ignore(out.insert(ps[i], ts[i]))
+            i = i + 1
+          }
+        }
+        return match body {
+          .Record(fs) => .Ok(.Record(fields(env, fs))),
+          .Class(fs) => .Ok(.Class(fields(env, fs))),
+          .Enum(cs) => .Ok(.Enum(cs.map(c => (c.0, fields(env, c.1))))),
+          .Poly(_, _) => .Err("nested schema binder")
+        }
+      }
+    },
+    .Some(s) => { if ts.len == 0 { return .Ok(s) } }
+  }
+  .Err("invalid type arguments for ${n}")
+}
+
+pub fn schema(schemas: List[(String, ir.Schema)], n: String, ts: List[ir.IrTy]) -> Result[ir.Schema, String] / {} {
+  match r.assoc(schemas, n) {
+    .None => return .Err("unknown schema ${n}"),
+    .Some(.Poly(ps, body)) => {
+      if ps.len == ts.len {
+        let env = Map[String, ir.IrTy].build { out =>
+          let mut i = 0
+          while i < ps.len {
+            ignore(out.insert(ps[i], ts[i]))
+            i = i + 1
+          }
+        }
+        return match body {
+          .Record(fs) => .Ok(.Record(fields(env, fs))),
+          .Class(fs) => .Ok(.Class(fields(env, fs))),
+          .Enum(cs) => .Ok(.Enum(cs.map(c => (c.0, fields(env, c.1))))),
+          .Poly(_, _) => .Err("nested schema binder")
+        }
+      }
+    },
+    .Some(s) => { if ts.len == 0 { return .Ok(s) } }
+  }
+  .Err("invalid type arguments for ${n}")
+}
+
+pub fn join_ty(a: ir.IrTy, b: ir.IrTy) -> Option[ir.IrTy] / {} {
+  if a == ir.IrTy.TNever { return .Some(b) }
+  if b == ir.IrTy.TNever || a == b { return .Some(a) }
+  match (a, b) {
+    (.TTuple(xs), .TTuple(ys)) => {
+      if xs.len != ys.len { return .None }
+      let items = List[ir.IrTy].build { out =>
+        let mut i = 0
+        while i < xs.len {
+          match join_ty(xs[i], ys[i]) {
+            .Some(t) => out.push(t),
+            .None => break
+          }
+          i = i + 1
+        }
+      }
+      if items.len == xs.len { .Some(.TTuple(items)) } else { .None }
+    },
+    (.TOption(x), .TOption(y)) => match join_ty(x, y) {
+      .Some(t) => .Some(.TOption(t)), .None => .None
+    },
+    (.TResult(x, u), .TResult(y, v)) => match (join_ty(x, y), join_ty(u, v)) {
+      (.Some(ok), .Some(err)) => .Some(.TResult(ok, err)), _ => .None
+    },
+    (.TFn(s, ps, x, es), .TFn(t, qs, y, fs)) => {
+      if !r.same_types(ps, qs) { return .None }
+      match join_ty(x, y) {
+        .Some(ret) => .Some(.TFn(s && t, ps, ret, r.norm_effs(r.concat(es, fs)))),
+        .None => .None
+      }
+
+    },
+    _ => .None
+  }
+}
+
+// Rename every callee row variable before collecting constraints. An effect
+// parameter of the caller stays rigid even when it has the same spelling.
+record Constraint(names: List[String], needed: List[String], upper: Option[List[String]])
+record Solve(types: Map[String, ir.IrTy], invariant: List[String], effects: Map[String, List[String]],
+  rigid: List[String], unions: List[Constraint], fresh: List[String])
+
+fn add_vars(out: scoped mut List[String], t: ir.IrTy) -> Unit / {} {
+  r.children(t).for_each(x => add_vars(out, x))
+  match t {
+    .TFn(_, _, _, es) => es.for_each(e => out.push(e)),
+    .TScopedFn(_, _, es) => es.for_each(e => out.push(e)),
+    _ => unit
+  }
+}
+
+fn variables(f: ir.Func) -> List[String] / {} {
+  let all = List[String].build { out =>
+    f.eff_params.for_each(e => out.push(e))
+    f.params.for_each(t => add_vars(out, t))
+    add_vars(out, f.ret)
+    row(f).for_each(e => out.push(e))
+  }
+  let mut names: List[String] = []
+  all.for_each(e => {
+    if is_eff_var(e) && !r.has(names, e) { names = r.append(names, e) }
+  })
+  names
+}
+
+fn put[V](env: Map[String, V], k: String, v: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    env.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    ignore(out.insert(k, v))
+  }
+
+fn add_row(env: Map[String, List[String]], k: String, es: List[String]) -> Map[String, List[String]] / {} {
+  let old: List[String] = match env.get(k) { .Some(xs) => xs, .None => [] }
+  put(env, k, r.norm_effs(r.concat(old, es)))
+}
+
+fn collect_row(s: scoped mut Solve, output: Bool, cov: Bool, formal: List[String], actual: List[String]) -> Unit / {} {
+  // Iterate in fresh-number order ($ie2 precedes $ie10).
+  let fresh = s.fresh
+  let names = List[String].build { out => fresh.for_each(e => { if r.has(formal, e) { out.push(e) } }) }
+  if names.len == 0 { return unit }
+  if output && cov {
+    s.unions = r.append(s.unions, Constraint(names, [], .Some(actual)))
+    return unit
+  }
+  let rem = List[String].build { out =>
+    actual.for_each(e => { if !r.has(formal, e) || r.has(fresh, e) { out.push(e) } })
+  }
+  if !cov && names.len == formal.len && (names.len == 1 || rem.len == 0) {
+    s.rigid = r.concat(s.rigid, names)
+  }
+  if names.len == 1 {
+    s.effects = add_row(s.effects, names[0], rem)
+    if !cov { s.unions = r.append(s.unions, Constraint(names, [], .Some(actual))) }
+  } else {
+    let upper: Option[List[String]] = if cov { .None } else { .Some(actual) }
+    s.unions = r.append(s.unions, Constraint(names, rem, upper))
+  }
+}
+
+fn collect(s: scoped mut Solve, output: Bool, cov: Bool, formal: ir.IrTy, actual: ir.IrTy) -> Unit / {} {
+  match formal {
+    .TVar(n) => {
+      if !r.storable(actual) { return unit }
+      let fixed = r.has(s.invariant, n)
+      if !cov && !fixed { s.invariant = r.append(s.invariant, n) }
+      match s.types.get(n) {
+        .None => s.types = put(s.types, n, actual),
+        .Some(prev) => {
+          if cov && !fixed {
+            match join_ty(prev, actual) {
+              .Some(j) => s.types = put(s.types, n, j),
+              .None => unit
+            }
+          } else if !cov && !fixed && r.fits(prev, actual) && !r.fits(actual, prev) {
+            s.types = put(s.types, n, actual)
+          }
+        }
+      }
+      return unit
+    },
+    _ => unit
+  }
+  let mut vary = false
+  match (formal, actual) {
+    (.TFn(_, ps, x, es), .TFn(_, qs, y, fs)) => {
+      collect_fn(s, output, cov, ps, qs, x, y, es, fs)
+      return unit
+    },
+    (.TScopedFn(ps, x, es), .TFn(_, qs, y, fs)) => {
+      collect_fn(s, output, cov, ps, qs, x, y, es, fs)
+      return unit
+    },
+    (.TFn(_, ps, x, es), .TScopedFn(qs, y, fs)) => {
+      collect_fn(s, output, cov, ps, qs, x, y, es, fs)
+      return unit
+    },
+    (.TScopedFn(ps, x, es), .TScopedFn(qs, y, fs)) => {
+      collect_fn(s, output, cov, ps, qs, x, y, es, fs)
+      return unit
+    },
+    (.TOption(_), .TOption(_)) => vary = cov,
+    (.TResult(_, _), .TResult(_, _)) => vary = cov,
+    (.TTuple(_), .TTuple(_)) => vary = cov,
+    _ => { if !r.same_head(formal, actual) { return unit } }
+  }
+  collect_many(s, output, vary, r.children(formal), r.children(actual))
+}
+
+fn collect_many(s: scoped mut Solve, output: Bool, cov: Bool, ps: List[ir.IrTy], qs: List[ir.IrTy]) -> Unit / {} {
+  if ps.len != qs.len { return unit }
+  let mut i = 0
+  while i < ps.len {
+    collect(s, output, cov, ps[i], qs[i])
+    i = i + 1
+  }
+}
+
+fn collect_fn(s: scoped mut Solve, output: Bool, cov: Bool, ps: List[ir.IrTy], qs: List[ir.IrTy],
+    x: ir.IrTy, y: ir.IrTy, es: List[String], fs: List[String]) -> Unit / {} {
+  collect_row(s, output, cov, es, fs)
+  collect_many(s, output, false, ps, qs)
+  collect(s, output, cov, x, y)
+}
+
+fn allows(cs: List[Constraint], name: String, eff: String) -> Bool / {} {
+  let mut i = 0
+  while i < cs.len {
+    match cs[i].upper {
+      .Some(ub) => { if r.has(cs[i].names, name) && !r.has(ub, eff) { return false } },
+      .None => unit
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn choose(s: Solve, names: List[String], e: String) -> String / {} {
+  if r.has(names, e) && allows(s.unions, e, e) { return e }
+  let mut target = names[0]
+  let mut best = 0
+  let mut i = 0
+  while i < names.len {
+    let v = names[i]
+    let score = (if r.has(s.rigid, v) { 0 } else { 2 }) + (if allows(s.unions, v, e) { 1 } else { 0 })
+    if score > best {
+      target = v
+      best = score
+    }
+    i = i + 1
+  }
+  target
+}
+
+fn resolve(s: Solve, original: List[String]) -> Map[String, List[String]] / {} {
+  let mut env = s.effects
+  s.unions.for_each(c => {
+    let covered = subst_effs(env, c.names)
+    c.needed.for_each(e => {
+      if !r.has(covered, e) { env = add_row(env, choose(s, c.names, e), [e]) }
+    })
+  })
+  s.fresh.for_each(v => { if !env.contains(v) { env = put[List[String]](env, v, []) } })
+  let mut k = s.fresh.len
+  while k > 0 {
+    let prev = env
+    env = Map[String, List[String]].build { out =>
+      prev.entries().for_each(pair => {
+        let expanded = subst_effs(prev, pair.1)
+        ignore(out.insert(pair.0, r.norm_effs(r.concat(pair.1, expanded))))
+      })
+    }
+    if env == prev { break }
+    k = k - 1
+  }
+  Map[String, List[String]].build { out =>
+    let mut i = 0
+    while i < original.len {
+      let v = s.fresh[i]
+      let es: List[String] = match env.get(v) { .Some(xs) => xs, .None => [] }
+      let fixed = List[String].build { values =>
+        es.for_each(e => { if e == v || !env.contains(e) { values.push(e) } })
+      }
+      ignore(out.insert(original[i], fixed))
+      i = i + 1
+    }
+  }
+}
+
+pub fn signature(f: ir.Func, args: List[ir.IrTy], output: ir.IrTy) -> Result[Binding, String] / {} {
+  if f.params.len != args.len { return .Err("invalid arity for ${f.name}") }
+  let original = variables(f)
+  let fresh = List[String].build { out =>
+    let mut i = 0
+    while i < original.len {
+      out.push("$ie${i}")
+      i = i + 1
+    }
+  }
+  let rename = Map[String, List[String]].build { out =>
+    let mut i = 0
+    while i < original.len {
+      ignore(out.insert(original[i], [fresh[i]]))
+      i = i + 1
+    }
+  }
+  let types = empty_types()
+  let init = Solve(types, [], empty_effects(), [], [], fresh)
+  let solve = Solve.build(init) { s =>
+    collect_many(s, false, true, f.params.map(t => subst(types, rename, t)), args)
+    collect(s, true, true, subst(types, rename, f.ret), output)
+  }
+  let es = resolve(solve, original)
+  let ps = f.params.map(t => subst(solve.types, es, t))
+  if !r.fits_all(args, ps) || !r.fits(subst(solve.types, es, f.ret), output) {
+    return .Err("invalid signature for ${f.name}")
+  }
+  .Ok(Binding(solve.types, es))
+}

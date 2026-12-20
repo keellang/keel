@@ -1,0 +1,407 @@
+package keel_compiler version "1.0.0"
+module check.checker_call
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.cap
+import module check.conformance as c
+import module check.conformance_call as cc
+import module check.checker_ctx as x
+import module check.checker_arg as ar
+import module check.resolve
+
+pub record Site(at: diag.Span, expected: Option[t.Ty], type_args: List[ast.Typ], args: List[ast.Arg])
+pub record Options(key: Option[String], local: Bool, witness_call: Option[(a.Key, String, t.Req)],
+  init: Map[String, t.Ty], extra: List[t.ParamTy], active: List[a.Key],
+  recv: Option[(Int, diag.Span)], sync: Option[(String, diag.Span)],
+  repeated: Option[(String, diag.Span)])
+pub fn defaults() -> Options / {} =
+  Options(.None, false, .None, x.empty[t.Ty](), [], [], .None, .None, .None)
+
+record Argument(ctx: x.Ctx, arg: ast.Expr, outers: List[ast.Expr], active: List[a.Key], epoch: Int, formal: t.ParamTy)
+record CheckedArg(item: Argument, before: t.ParamTy, provisional: Bool)
+record Pass(state: ar.State, checked: MutList[CheckedArg], nested: MutList[x.Nested])
+
+fn sync_blocks(item: Argument) -> Unit / Mut {
+  if item.outers.len == 0 { return unit }
+  match item.ctx.notes.types.get(a.expr_key(item.arg)) {
+    .Some(pt) => item.outers.for_each(e => x.note(item.ctx, e, pt)),
+    .None => unit
+  }
+}
+fn resolve_sub(s: ar.State) -> Unit / Mut {
+  let u = s.subst
+  s.subst = u.copy(tsub = t.resolve_tsub(u.tparams, x.get(u.lower_bounds), u.tsub))
+}
+
+fn check_one(pass: Pass, item: Argument) -> Result[Unit, diag.Diag] / Mut {
+  let s = pass.state
+  let u = s.subst
+  let before = t.subst_param_ty(u.tsub, x.get(u.esub), item.formal)
+  let unresolved = cc.param_has_var(u.tparams, item.formal)
+  let provisional = match item.arg.node { .ELambda(_, _) => unresolved, _ => false }
+  let base = item.ctx.copy(active = item.active)
+  let ctx = if provisional { x.provisional(base).copy(epoch = x.Cell(item.epoch)) }
+    else if unresolved { base.copy(pending = .Some(x.Provisional(u.tparams, pass.nested))) }
+    else { base }
+  ar.check(ctx, item.arg, item.formal, s)?
+  sync_blocks(item)
+  resolve_sub(s)
+  pass.checked.push(CheckedArg(item, before, provisional))
+  .Ok(unit)
+}
+
+fn visit_tail(on_lam: fn(Argument) -> Result[Unit, diag.Diag] / Mut, item: Argument) -> Result[Unit, diag.Diag] / Mut {
+  match item.arg.node {
+    .ELambda(_, _) => on_lam(item.copy(epoch = item.ctx.epoch.value)),
+    .EBlock(stmts) => {
+      let block = item.ctx.block
+      let outers = x.concat([item.arg], item.outers)
+      ignore(block(item.ctx, stmts, .None, .Some((ctx, e) =>
+        visit_tail(on_lam, item.copy(ctx = ctx, arg = e, outers = outers))))?)
+      .Ok(unit)
+    },
+    _ => .Ok(unit)
+  }
+}
+
+fn check_args(ctx: x.Ctx, site: Site, opt: Options, pass: Pass, args: List[ast.Expr],
+    ps: List[t.ParamTy], ret: t.Ty, vals: List[t.TParam], effs: List[t.TParam]) -> Result[List[(x.Nested, Option[t.Ty])], diag.Diag] / Mut {
+  let s = pass.state
+  let names = s.subst.tparams
+  let deferred = MutList[Argument].new()
+  let base = x.concat(opt.active, ctx.active)
+  let mut pending: List[(Int, diag.Span)] = match opt.recv { .None => [], .Some(p) => [p] }
+  let mut i = 0
+  while i < args.len {
+    let arg = args[i]
+    let active = cc.other_active_scoped_mut(base, name => match x.env_get(ctx.env, name) {
+      .Some(b) => .Some(b.at), .None => .None
+    }, args, ps, i)
+    let item = Argument(ctx, arg, [], active, ctx.epoch.value, ps[i])
+    let has_var = match arg.node { .EBlock(_) => cc.param_has_var(names, ps[i]), _ => false }
+    if cc.ends_with_lambda(arg) && cc.lambda_params_unresolved(names, ar.widened(s), ps[i]) {
+      visit_tail(a => { deferred.push(a); .Ok(unit) }, item.copy(ctx = ctx.copy(active = active)))?
+    } else if cc.ends_with_lambda(arg) && has_var {
+      visit_tail(a => check_one(pass, a), item.copy(ctx = ctx.copy(active = active)))?
+    } else { check_one(pass, item)? }
+    c.check_pending_scoped(site.at, ctx.epoch.value, pending)?
+    match ps[i] {
+      .PVal(_) => unit,
+      _ => pending = x.concat([(ctx.epoch.value, arg.at)], pending)
+    }
+    i = i + 1
+  }
+  s.subst = cc.unify_expected(site.expected, ret, vals, effs, s.subst)
+  cc.drain_calls[Argument](names, () => ar.widened(s), item => item.formal,
+    item => check_one(pass, item), deferred.snapshot())?
+  let nested = pass.nested.snapshot()
+  let late = List[x.Nested].build { out => nested.for_each(n => { if n.deferred { out.push(n) } }) }
+  let checked = MutList[(x.Nested, Option[t.Ty])].new()
+  cc.drain_calls[x.Nested](names, () => ar.widened(s), n => .PVal(n.typ), n => {
+    let before = t.subst_ty(s.subst.tsub, x.get(s.subst.esub), n.typ)
+    ar.check(n.ctx, n.expr, .PVal(n.typ), s)?
+    resolve_sub(s)
+    checked.push((n, .Some(before)))
+    .Ok(unit)
+  }, late)?
+  nested.for_each(n => { if !n.deferred { checked.push((n, .None)) } })
+  s.subst = s.subst.copy(tsub = t.resolve_tsub(names, x.empty[Unit](), s.subst.tsub))
+  s.subst = cc.unify_expected(site.expected, ret, vals, effs, s.subst)
+  .Ok(checked.snapshot())
+}
+
+fn solve(u: t.Unification, effs: List[t.TParam]) -> (Map[String, t.Ty], Map[String, t.EffRow]) / {} {
+  let solved = cc.solve_eff_unions(x.get(u.inv_eff_vars), x.get(u.esub), x.get(u.eff_unions))
+  let rows = Map[String, t.EffRow].build { out =>
+    solved.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    effs.for_each(tp => { if !solved.contains(tp.tp_name) { ignore(out.insert(tp.tp_name, t.EffRow([]))) } })
+  }
+  let es = t.resolve_esub(u.tparams, rows)
+  let ts = Map[String, t.Ty].build { out =>
+    u.tsub.entries().for_each(p => ignore(out.insert(p.0, t.subst_ty(x.empty[t.Ty](), es, p.1))))
+  }
+  (ts, es)
+}
+
+fn recheck(pass: Pass, ts: Map[String, t.Ty], es: Map[String, t.EffRow],
+    nested: List[(x.Nested, Option[t.Ty])]) -> Result[Unit, diag.Diag] / Mut {
+  let names = pass.state.subst.tparams
+  let mut i = 0
+  while i < nested.len {
+    let (n, before) = nested[i]
+    let final_ty = t.subst_ty(ts, es, n.typ)
+    if before != Option.Some(final_ty) { ignore(x.expr(n.ctx, n.expr, .Some(final_ty))?) }
+    i = i + 1
+  }
+  let ft = Map[String, t.Ty].build { out =>
+    ts.entries().for_each(p => { if names.contains(p.0) { ignore(out.insert(p.0, p.1)) } })
+  }
+  let fe = Map[String, t.EffRow].build { out =>
+    es.entries().for_each(p => { if p.0 == "$E" || names.contains(p.0) { ignore(out.insert(p.0, p.1)) } })
+  }
+  i = 0
+  while i < pass.checked.len {
+    let checked = x.get(pass.checked.get(i))
+    let item = checked.item
+    let final_pt = t.subst_param_ty(ts, es, item.formal)
+    match item.arg.node {
+      .ELambda(_, _) => {
+        if checked.provisional || final_pt != checked.before {
+          let ctx = item.ctx.copy(active = item.active, epoch = x.Cell(item.epoch), pending = .None)
+          ar.check(ctx, item.arg, final_pt, ar.simple([]))?
+        }
+        sync_blocks(item)
+      },
+      _ => {
+        if final_pt != checked.before || cc.param_has_eff_var(names, item.formal) {
+          let notes = item.ctx.notes
+          cc.subst_expr_notes(notes, ft, fe, item.arg)
+          match notes.types.get(a.expr_key(item.arg)) {
+            .Some(actual) => c.check_param_fits(item.arg.at, actual, final_pt)?,
+            .None => unit
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn record_edges(ctx: x.Ctx, opt: Options, at: diag.Span, vals: List[t.TParam],
+    orig: Map[String, String], ts: Map[String, t.Ty], ev: List[a.Evidence]) -> Unit / Mut {
+  let src = match ctx.current { .Some(k) if !ctx.discovery => k, _ => return unit }
+  let edge = Map[String, t.Ty].build { out =>
+    opt.init.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    vals.for_each(tp => match ts.get(tp.tp_name) {
+      .Some(ty) => ignore(out.insert(x.fallback(orig.get(tp.tp_name), tp.tp_name), ty)),
+      .None => unit
+    })
+  }
+  match opt.key {
+    .Some(dst) if opt.local || edge.len > 0 || ev.len > 0 =>
+      cap.record_call_edge(ctx.graph, src, dst, edge, ev, opt.local, at),
+    _ => unit
+  }
+  match opt.witness_call {
+    .Some((key, meth, req)) => cap.record_witness_call(ctx.graph, src, key, meth, req, edge, ev, at),
+    .None => unit
+  }
+}
+
+enum BlockBind { BlockShadowed, BlockLocal(at: diag.Span) }
+
+fn unwrap_block_tail(binds: Map[String, BlockBind], e: ast.Expr) -> (ast.Expr, Map[String, BlockBind]) / {} =
+  match e.node {
+    .EBlock(stmts) if stmts.len > 0 => match stmts[stmts.len - 1] {
+      .SExpr(tail) => {
+        let next = Map[String, BlockBind].build { out =>
+          binds.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+          let mut j = 0
+          while j < stmts.len - 1 {
+            match stmts[j] {
+              .SLocalFn(f) => ignore(out.insert(f.fn_sig.sig_name, .BlockLocal(f.fn_at))),
+              _ => unit
+            }
+            j = j + 1
+          }
+          j = 0
+          while j < stmts.len - 1 {
+            match stmts[j] {
+              .SLet(_, pat, _, _, _) => {
+                c.collect_pat_vars(pat).for_each(v => ignore(out.insert(v.0, .BlockShadowed)))
+              },
+              _ => unit
+            }
+            j = j + 1
+          }
+        }
+        unwrap_block_tail(next, tail)
+      },
+      _ => (e, binds)
+    },
+    _ => (e, binds)
+  }
+
+fn is_scoped_or_mut_capture(notes: a.Annotations, key: a.Key) -> Bool / Mut =
+  match notes.bindings.get(a.binding_key(key)) {
+    .Some(.Mutable(_)) => true,
+    .Some(.Immutable(.PScopedMut(_))) => true,
+    .Some(.Immutable(.PScopedView(_))) => true,
+    .Some(.Immutable(.PScopedFn(_, _, _))) => true,
+    _ => false
+  }
+
+fn check_repeated_body(ctx: x.Ctx, why: String, site: diag.Span, arg_at: diag.Span, body: ast.Expr) -> Result[Unit, diag.Diag] / Mut {
+  let keys = c.transitive_captures(ctx.notes, body)
+  let mut i = 0
+  while i < keys.len {
+    let key = keys[i]
+    if is_scoped_or_mut_capture(ctx.notes, key) {
+      return .Err(diag.Diag("E_SCOPED_ASYNC",
+        "scoped capture '${key.name}' cannot cross suspension in '${why}' callback",
+        [("callback", arg_at), ("bound here", key.at), (why, site)]))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_repeated_scoped(ctx: x.Ctx, why: String, site: diag.Span, solved: t.EffRow, args: List[ast.Expr]) -> Result[Unit, diag.Diag] / Mut {
+  if !t.eff_may_suspend(solved) || (ctx.provisional && !t.eff_has_concrete_async(solved)) { return .Ok(unit) }
+  let empty_binds = x.empty[BlockBind]()
+  let mut i = 0
+  while i < args.len {
+    let (arg, binds) = unwrap_block_tail(empty_binds, args[i])
+    match arg.node {
+      .ELambda(_, body) => check_repeated_body(ctx, why, site, arg.at, body)?,
+      .EVar(name) => match binds.get(name) {
+        .Some(.BlockLocal(fn_at)) => match ctx.notes.locals.get(a.binding_key(a.Key(name, fn_at))) {
+          .Some(pair) => check_repeated_body(ctx, why, site, arg.at, pair.1)?,
+          .None => unit
+        },
+        .Some(.BlockShadowed) => match ctx.notes.types.get(a.expr_key(arg)) {
+          .Some(.PScopedMut(_)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+            "scoped handle '${name}' cannot cross suspension in '${why}' callback",
+            [("callback", arg.at), (why, site)])),
+          .Some(.PScopedView(_)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+            "scoped handle '${name}' cannot cross suspension in '${why}' callback",
+            [("callback", arg.at), (why, site)])),
+          .Some(.PScopedFn(_, _, _)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+            "scoped handle '${name}' cannot cross suspension in '${why}' callback",
+            [("callback", arg.at), (why, site)])),
+          _ => unit
+        },
+        .None => match x.env_get(ctx.env, name) {
+          .Some(b) => match b.kind {
+            .Scoped(_, _) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+              "scoped handle '${name}' cannot cross suspension in '${why}' callback",
+              [("callback", arg.at), ("bound here", b.at), (why, site)])),
+            .Local(_) => match ctx.notes.locals.get(a.binding_key(a.Key(name, b.at))) {
+              .Some(pair) => check_repeated_body(ctx, why, site, arg.at, pair.1)?,
+              .None => unit
+            },
+            _ => unit
+          },
+          .None => unit
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn signature(ctx: x.Ctx, site: Site, opt: Options, tps: List[t.TParam], sig_keys: Map[String, Unit],
+    params: List[t.ParamTy], reqs: List[t.Req], result: t.Ty, row: t.EffRow, is_unsafe: Bool) -> Result[t.Ty, diag.Diag] / Mut {
+  let at = site.at
+  if is_unsafe && !ctx.in_unsafe {
+    return .Err(x.error("E_UNSAFE", "calling an unsafe function requires an 'unsafe { ... }' block", "call", at))
+  }
+  let fresh = cc.freshen_call_sig(tps, sig_keys, params, reqs, result, row, ctx.counter.value)
+  ctx.counter.value = ctx.counter.value + tps.len
+  let none = x.empty[t.EffRow]()
+  let ps = x.concat(opt.extra, fresh.val_params.map(p => t.subst_param_ty(opt.init, none, p)))
+  let using_reqs = fresh.using_reqs.map(r => t.subst_req(opt.init, none, r))
+  let ret = t.subst_ty(opt.init, none, fresh.ret_ty)
+  let vals = List[t.TParam].build { out =>
+    fresh.sig_tparams.for_each(tp => { if tp.tp_bound != t.CapBound.CapEffect { out.push(tp) } })
+  }
+  let effs = List[t.TParam].build { out =>
+    fresh.sig_tparams.for_each(tp => { if tp.tp_bound == t.CapBound.CapEffect { out.push(tp) } })
+  }
+  let infer = if site.type_args.len == 0 { fresh.sig_tparams } else { effs }
+  let names = x.put(x.keys(infer.map(tp => tp.tp_name)), "$R", unit)
+  let mut ts = x.empty[t.Ty]()
+  if site.type_args.len > 0 {
+    if site.type_args.len != vals.len {
+      return .Err(x.error("E_ARITY", "expected ${vals.len} type argument(s), got ${site.type_args.len}", "call", at))
+    }
+    let mut i = 0
+    while i < vals.len {
+      let ty = resolve.lower_ty(x.lower(ctx), site.type_args[i])?
+      x.validate(ctx, at, ty)?
+      ts = x.put(ts, vals[i].tp_name, ty)
+      i = i + 1
+    }
+  }
+  let args = MutList[ast.Expr].new()
+  let supplied = MutList[(String, List[t.Ty], diag.Span)].new()
+  let mut i = 0
+  while i < site.args.len {
+    match site.args[i] {
+      .ArgExpr(e) => args.push(e),
+      .ArgUsing(name, tys, sp) => {
+        let actual = MutList[t.Ty].new()
+        let mut j = 0
+        while j < tys.len {
+          actual.push(resolve.lower_ty(x.lower(ctx), tys[j])?)
+          j = j + 1
+        }
+        supplied.push((name, actual.snapshot(), sp))
+      }
+    }
+    i = i + 1
+  }
+  if args.len != ps.len {
+    return .Err(x.error("E_ARITY", "expected ${ps.len} argument(s), got ${args.len}", "call", at))
+  }
+  let send = Map[String, Unit].build { out =>
+    vals.for_each(tp => {
+      if tp.tp_bound == t.CapBound.CapData || tp.tp_bound == t.CapBound.CapSendable {
+        ignore(out.insert(tp.tp_name, unit))
+      }
+    })
+  }
+  let mut invariant = x.empty[Unit]()
+  ps.for_each(p => invariant = x.union(invariant, cc.collect_inv_tparams(names, p)))
+  let u = t.Unification(names, true, false, ts, .Some(none), .Some(x.empty[Unit]()), .Some(x.empty[Unit]()), .Some([]))
+  let state = ar.State(u, invariant, send)
+  let pass = Pass(state, MutList[CheckedArg].new(), MutList[x.Nested].new())
+  let nested = check_args(ctx, site, opt, pass, args.snapshot(), ps, ret, vals, effs)?
+  let (sub, es) = solve(state.subst, effs)
+  cap.validate_call_bounds(x.caps(ctx), n => x.infer(ctx, n), ty => cc.contains_tparam(names, ty),
+    name => x.fallback(fresh.orig_map.get(name), name), opt.init, sub, at, vals, fresh.sig_key_params)?
+  let ev = c.match_using_reqs((req, arg) => x.resolve_witness(ctx, at, t.subst_req(sub, es, req), arg),
+    using_reqs, supplied.snapshot())?
+  match ctx.call { .Some(e) => ignore(ctx.notes.arguments.insert(a.expr_key(e), ev)), .None => unit }
+  recheck(pass, sub, es, nested)?
+  let eff_ctx = match opt.sync { .Some(_) => ctx.copy(sync = opt.sync), .None => ctx }
+  let solved_effs = t.subst_eff_row(es, fresh.effs)
+  match opt.repeated {
+    .Some((why, sp)) => check_repeated_scoped(ctx, why, sp, solved_effs, args.snapshot())?,
+    .None => unit
+  }
+  x.add(eff_ctx, at, solved_effs)?
+  record_edges(ctx, opt, at, vals, fresh.orig_map, sub, ev)
+  let ty = t.subst_ty(sub, es, ret)
+  if sub.len > 0 || opt.init.len > 0 { x.validate(ctx, at, ty)? }
+  .Ok(ty)
+}
+
+pub fn check(ctx: x.Ctx, site: Site, opt: Options, tps: List[t.TParam], ps: List[t.ParamTy],
+    ret: t.Ty, row: t.EffRow, is_unsafe: Bool) -> Result[t.Ty, diag.Diag] / Mut =
+  signature(ctx, site, opt, tps, x.empty[Unit](), ps, [], ret, row, is_unsafe)
+
+pub fn named(ctx: x.Ctx, site: Site, opt: Options, fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut {
+  let (tps, keys) = match opt.witness_call {
+    .Some(_) => (fs.fs_tparams, fs.fs_key_params),
+    .None => (c.effective_tparams(ctx.inferred, fs), c.effective_key_params(ctx.inferred_keys, fs))
+  }
+  signature(ctx, site, opt, tps, keys, c.val_params(fs), c.evidence_params(fs), x.result(ctx, fs)?,
+    x.effects(ctx, fs), fs.fs_unsafe)
+}
+
+pub fn build_target(ctx: x.Ctx, at: diag.Span, ty: t.Ty, has_base: Bool, cb: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  x.validate(ctx, at, ty)?
+  c.validate_build_target(ctx.cat, at, has_base, ty)?
+  let s = ar.simple(["$E"])
+  ar.check(ctx, cb, .PScopedFn([.PScopedMut(ty)], .TUnit, t.EffRow([.EffVar("$E")])), s)?
+  let row = x.fallback(x.get(s.subst.esub).get("$E"), t.EffRow([]))
+  x.add(ctx.copy(sync = .Some(("build", at))), at, row)?
+  .Ok(ty)
+}

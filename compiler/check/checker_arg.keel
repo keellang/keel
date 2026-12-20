@@ -1,0 +1,247 @@
+package keel_compiler version "1.0.0"
+module check.checker_arg
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.conformance as c
+import module check.conformance_call as cc
+import module check.checker_ctx as x
+
+// A candidate unification is committed only when it succeeds. Failed
+// candidates must leave effect unions and lower bounds unchanged as well.
+pub class State(mut subst: t.Unification, invariant: Map[String, Unit], send: Map[String, Unit])
+pub fn simple(names: List[String]) -> State / {} =
+  State(t.Unification(x.keys(names), true, false, x.empty[t.Ty](), .Some(x.empty[t.EffRow]()),
+    .None, .None, .None), x.empty[Unit](), x.empty[Unit]())
+
+pub fn widened(s: State) -> Map[String, t.Ty] / {} = match s.subst.lower_bounds {
+  .None => s.subst.tsub,
+  .Some(lb) => t.widen_lb_tsub(x.union(s.send, s.invariant), lb, s.subst.tsub)
+}
+
+fn unify(s: State, covariant: Bool, pat: t.Ty, actual: t.Ty) -> Bool / Mut {
+  let mut success = false
+  let next = t.Unification.build(s.subst) { u => success = t.unify_into(u, covariant, pat, actual) }
+  if success { s.subst = next }
+  success
+}
+fn unify_param(s: State, pat: t.ParamTy, actual: t.ParamTy) -> Bool / Mut {
+  let mut success = false
+  let next = t.Unification.build(s.subst) { u => success = t.unify_param_ty(u, false, pat, actual) }
+  if success { s.subst = next }
+  success
+}
+fn fit(s: State, at: diag.Span, pat: t.Ty, actual: t.Ty) -> Result[Unit, diag.Diag] / Mut {
+  if unify(s, true, pat, actual) { return .Ok(unit) }
+  c.check_type_fits(at, actual, t.subst_ty(s.subst.tsub, x.get(s.subst.esub), pat))
+}
+fn apply(s: State, pt: t.ParamTy) -> t.ParamTy / {} =
+  t.subst_param_ty(s.subst.tsub, x.get(s.subst.esub), pt)
+
+pub fn target(hint: Option[t.Ty]) -> x.Target / {} =
+  .Inferring(x.Cell[t.Ty](.TNever), x.Cell[List[(t.Ty, diag.Span)]]([]), hint)
+
+fn lambda_body(ctx: x.Ctx, at: diag.Span, scoped_cb: Bool, send: Bool,
+    names: List[(String, diag.Span)], params: List[t.ParamTy], ret: t.Ty,
+    row: t.EffRow, s: State, body: ast.Expr) -> Result[(t.Ty, t.EffRow), diag.Diag] / Mut {
+  if names.len != params.len {
+    return .Err(x.error("E_ARITY", "closure expects ${params.len} parameter(s), got ${names.len}", "closure", at))
+  }
+  let depth = ctx.depth + 1
+  let mut env = ctx.env
+  let mut i = 0
+  while i < names.len {
+    env = x.env_put(env, names[i].0, x.param(params[i], depth, names[i].1, ctx.epoch.value))
+    i = i + 1
+  }
+  let tps = s.subst.tparams
+  let hint = cc.partial_hint(tps, ret, false)
+  let dest: x.Target = if cc.ty_has_var(tps, ret) || cc.has_hint_hole(ret) { target(hint) } else { .Declared(ret) }
+  let escape = if scoped_cb { ctx.escape } else { x.concat([(depth, send)], ctx.escape) }
+  let bounds: List[(Int, Int)] = if scoped_cb { x.concat([(depth, ctx.epoch.value)], ctx.scoped_bounds) } else { [] }
+  let eff = x.Cell(t.EffRow([]))
+  let sub = ctx.copy(env = env, depth = depth, escape = escape, scoped_bounds = bounds, in_unsafe = false,
+    in_loop = false, breaks = .None, track = .None, recovered = .None, sync = .None,
+    defers = x.Cell[List[diag.Span]]([]), saw = .None, epoch = x.Cell(ctx.epoch.value),
+    target = dest, eff = eff, pending = .None)
+  let normal = x.with_captures(ctx, body, tracked => x.value(sub.copy(logs = tracked.logs), body, hint))?
+  let actual = match dest {
+    .Inferring(paths, propagation, _) => c.finalize_inferred_return(body.at, normal, paths.value, propagation.value)?,
+    .Declared(_) => normal, .Outside => panic("missing closure target")
+  }
+  if send { c.check_sendable_captures(x.caps(ctx), n => x.infer(ctx, n), ctx.notes, at, body)? }
+  ignore(ctx.notes.effects.insert(a.expr_key(body), eff.value))
+  if !cc.has_hint_hole(ret) { fit(s, body.at, ret, actual)? }
+  let actual_row = t.normalize_effs(eff.value.items)
+  s.subst = cc.infer_callback_effects(at, row, actual_row, s.subst)?
+  .Ok((actual, actual_row))
+}
+
+pub fn lambda(ctx: x.Ctx, e: ast.Expr, names: List[(String, diag.Span)], body: ast.Expr,
+    expected: Option[t.Ty]) -> Result[t.Ty, diag.Diag] / Mut {
+  let (send, ps, ret, row) = match expected {
+    .Some(.TFn(s, params, r, es)) => (s, params, r, es),
+    _ => return .Err(x.error("E_TYPE", "cannot infer lambda parameter types without expected function type", "lambda", e.at))
+  }
+  let fty = x.get(expected)
+  let nested: Option[MutList[x.Nested]] = match ctx.pending {
+    .Some(p) => {
+      let mut i = 0
+      while i < ps.len {
+        if cc.param_has_tparam(p.tps, ps[i]) {
+          if names.len != ps.len {
+            return .Err(x.error("E_ARITY", "closure expects ${ps.len} parameter(s), got ${names.len}", "closure", e.at))
+          }
+          let saved = ctx.copy(pending = .None, epoch = x.Cell(ctx.epoch.value))
+          p.nested.push(x.Nested(e, saved, fty, true))
+          return .Ok(fty)
+        }
+        i = i + 1
+      }
+      if cc.ty_has_var(p.tps, fty) || cc.has_hint_hole(fty) { .Some(p.nested) } else { .None }
+    },
+    .None => .None
+  }
+  let s = simple(if cc.has_hint_hole(fty) { ["$_e"] } else { [] })
+  let sub = match nested { .Some(_) => x.provisional(ctx), .None => ctx }
+  let actual = lambda_body(sub, e.at, false, send, names, ps, ret, row, s, body)?
+  let result = if cc.has_hint_hole(ret) { actual.0 } else { ret }
+  let eff = if t.eff_has(row, .EffVar("$_e")) { t.subst_eff_row(x.get(s.subst.esub), row) } else { row }
+  let final_ty = t.Ty.TFn(send, ps, result, eff)
+  match nested {
+    .Some(out) => out.push(x.Nested(e, ctx.copy(pending = .None, epoch = x.Cell(ctx.epoch.value)), final_ty, false)),
+    .None => unit
+  }
+  .Ok(final_ty)
+}
+
+fn signature(pt: t.ParamTy, at: diag.Span) -> Result[(Bool, List[t.ParamTy], t.Ty, t.EffRow), diag.Diag] / {} =
+  match pt {
+    .PVal(.TFn(send, ps, ret, row)) => .Ok((send, ps, ret, row)),
+    .PScopedFn(ps, ret, row) => .Ok((false, ps, ret, row)),
+    _ => .Err(x.error("E_TYPE", "expected callback, got ${t.show_param_ty(pt)}", "arg", at))
+  }
+
+fn callback(ctx: x.Ctx, arg: ast.Expr, s: State, expected: t.ParamTy, sub: t.ParamTy,
+    raw: t.ParamTy) -> Result[Unit, diag.Diag] / Mut {
+  let hint: Option[t.Ty] = match raw { .PVal(ty) => cc.partial_hint(s.subst.tparams, ty, false), _ => .None }
+  let act = x.expr(ctx, arg, hint)?
+  if act == t.ParamTy.PVal(.TNever) { return .Ok(unit) }
+  let send = signature(sub, arg.at)?.0
+  let (_, ps, ret, row) = signature(raw, arg.at)?
+  let (actual_send, actual_ps, actual_ret, actual_row) = signature(act, arg.at)?
+  match (expected, act) {
+    (.PVal(_), .PScopedFn(_, _, _)) => return .Err(x.error("E_SCOPED_ESCAPE", "scoped callback cannot escape", "arg", arg.at)),
+    _ => unit
+  }
+  if (send && !actual_send) || ps.len != actual_ps.len {
+    return .Err(x.error("E_TYPE", "incompatible callback signature", "arg", arg.at))
+  }
+  let mut i = 0
+  while i < ps.len {
+    if !unify_param(s, ps[i], actual_ps[i]) {
+      let exp = apply(s, ps[i])
+      if actual_ps[i] != exp {
+        return .Err(x.error("E_TYPE",
+          "incompatible callback parameter: expected ${t.show_param_ty(exp)}, got ${t.show_param_ty(actual_ps[i])}", "arg", arg.at))
+      }
+    }
+    i = i + 1
+  }
+  fit(s, arg.at, ret, actual_ret)?
+  s.subst = cc.infer_callback_effects(arg.at, row, actual_row, s.subst)?
+  .Ok(unit)
+}
+
+pub fn check(ctx: x.Ctx, arg: ast.Expr, expected: t.ParamTy, s: State) -> Result[Unit, diag.Diag] / Mut {
+  let u = s.subst
+  let es = x.get(u.esub)
+  let fixed = match u.lower_bounds {
+    .None => u.tsub,
+    .Some(lb) => Map[String, t.Ty].build { out =>
+      u.tsub.entries().for_each(p => { if !lb.contains(p.0) { ignore(out.insert(p.0, p.1)) } })
+    }
+  }
+  let wide = widened(s)
+  let sub = t.subst_param_ty(fixed, es, expected)
+  let raw = t.subst_param_ty(fixed, x.empty[t.EffRow](), expected)
+  let hint = t.subst_param_ty(wide, es, expected)
+  let raw_hint = t.subst_param_ty(wide, x.empty[t.EffRow](), expected)
+  let bare: Option[String] = match expected {
+    .PVal(.TVar(v)) if u.tparams.contains(v) => Option.Some(v), _ => .None
+  }
+  match (arg.node, bare, hint) {
+    (.ELambda(names, body), .Some(v), .PVal(.TFn(send, ps, ret, _))) => {
+      let orig = match u.tsub.get(v) { .Some(.TFn(flag, _, _, _)) => flag, _ => send }
+      let need = s.send.contains(v) || (orig && s.invariant.contains(v))
+      let nested = State(u.copy(tparams = x.put(u.tparams, "$_e", unit), esub = .Some(x.empty[t.EffRow]())), s.invariant, s.send)
+      let (r, row) = lambda_body(ctx, arg.at, false, need, names, ps,
+        t.widen_never_to_hole(ret, false), t.EffRow([.EffVar("$_e")]), nested, body)?
+      s.subst = nested.subst.copy(tparams = u.tparams, esub = u.esub)
+      fit(s, arg.at, .TVar(v), .TFn(need, ps, r, row))?
+      ignore(ctx.notes.types.insert(a.expr_key(arg), apply(s, expected)))
+      return .Ok(unit)
+    },
+    _ => unit
+  }
+  match (arg.node, sub, raw) {
+    (.ELambda(names, body), .PScopedFn(_, _, _), .PScopedFn(_, ret, row)) => {
+      let ps = signature(apply(s, expected), arg.at)?.1
+      ignore(lambda_body(ctx, arg.at, true, false, names, ps, ret, row, s, body)?)
+    },
+    (.EBlock(stmts), .PScopedFn(_, _, _), _) if cc.ends_with_lambda(arg) => {
+      let block = ctx.block
+      ignore(block(ctx, stmts, .None, .Some((tc, tail) => check(tc, tail, expected, s)))?)
+    },
+    (.ELambda(names, body), .PVal(.TFn(_, _, _, _)), .PVal(.TFn(_, _, ret, row))) => {
+      let (send, ps, _, _) = signature(apply(s, expected), arg.at)?
+      ignore(lambda_body(ctx, arg.at, false, send, names, ps, ret, row, s, body)?)
+    },
+    (_, .PScopedMut(exp), _) => {
+      let actual = x.expr(ctx, arg, .None)?
+      let pat = match raw { .PScopedMut(ty) => ty, _ => exp }
+      match actual {
+        .PScopedMut(ty) => {
+          if !unify(s, false, pat, ty) {
+            return .Err(x.error("E_TYPE", "expected ${t.show_param_ty(apply(s, raw))}, got scoped mut ${t.show_ty(ty)}", "arg", arg.at))
+          }
+        },
+        _ => return .Err(x.error("E_SCOPED", "expected scoped mut ${t.show_ty(exp)}, got ${t.show_param_ty(actual)}", "arg", arg.at))
+      }
+      return .Ok(unit)
+    },
+    (_, .PScopedView(_), _) => {
+      let actual = x.expr(ctx, arg, .None)?
+      let exp = match actual {
+        .PScopedView(_) => { if unify_param(s, raw, actual) { return .Ok(unit) }; apply(s, raw) },
+        _ => sub
+      }
+      return .Err(x.error("E_SCOPED", "expected ${t.show_param_ty(exp)}, got ${t.show_param_ty(actual)}", "arg", arg.at))
+    },
+    (_, .PVal(exp), _) => {
+      let hint_ty = match raw_hint { .PVal(ty) => ty, _ => exp }
+      match bare {
+        .Some(v) => {
+          let act = x.expr(ctx, arg, cc.partial_hint(u.tparams, hint_ty, false))?
+          return fit(s, arg.at, .TVar(v), c.expect_val(arg.at, act)?)
+        },
+        .None => unit
+      }
+      match exp {
+        .TFn(_, _, _, _) => return callback(ctx, arg, s, expected, sub, raw), _ => unit
+      }
+      let pat = match raw { .PVal(ty) => ty, _ => exp }
+      let allow = match ctx.pending { .Some(_) => true, .None => false }
+      let act = c.expect_val(arg.at, x.expr(ctx, arg, cc.partial_hint(u.tparams, hint_ty, allow))?)?
+      if !unify(s, true, pat, act) {
+        c.check_type_fits(arg.at, act, t.subst_ty(u.tsub, es, exp))?
+      }
+      return .Ok(unit)
+    },
+    (_, .PScopedFn(_, _, _), _) => return callback(ctx, arg, s, expected, sub, raw)
+  }
+  ignore(ctx.notes.types.insert(a.expr_key(arg), apply(s, expected)))
+  .Ok(unit)
+}

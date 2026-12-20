@@ -1,0 +1,174 @@
+package keel_compiler version "1.0.0"
+module cli_json
+
+import module pkg.text
+
+// The batch protocol is a flat JSON object. Keep the driver independent of
+// the packages under test, including keel_web.
+pub record Request(op: String, source_name: String, source: Option[String],
+                   file_path: Option[String], dir: Option[String],
+                   cli: Bool, entry: String, lib: Bool, std_dir: Option[String])
+
+pub fn defaults(op: String) -> Request / {} =
+  Request(op, "<batch>", .None, .None, .None, false, "main", false, .None)
+
+pub fn quote(s: String) -> String / {} {
+  let raw = s.bytes()
+  let hex = b"0123456789abcdef"
+  text.decode(Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      match c {
+        34 => out.push_string("\\\""),
+        92 => out.push_string("\\\\"),
+        8 => out.push_string("\\b"),
+        9 => out.push_string("\\t"),
+        10 => out.push_string("\\n"),
+        12 => out.push_string("\\f"),
+        13 => out.push_string("\\r"),
+        _ if c < 32 => {
+          out.push_string("\\u00")
+          out.push_byte(hex[c >> 4])
+          out.push_byte(hex[c & 15])
+        },
+        _ => out.push_byte(c)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  })
+}
+
+fn skip(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && (raw[i] == 32 || raw[i] == 9 || raw[i] == 13) { i = i + 1 }
+  i
+}
+
+fn code_unit(raw: Bytes, start: Int) -> Result[Int, String] / {} {
+  if start + 4 > raw.len { return .Err("truncated Unicode escape") }
+  let mut cp = 0
+  let mut i = start
+  while i < start + 4 {
+    let c = raw[i]
+    let digit = match c {
+      _ if c >= 48 && c <= 57 => c - 48,
+      _ if c >= 65 && c <= 70 => c - 55,
+      _ if c >= 97 && c <= 102 => c - 87,
+      _ => return .Err("invalid Unicode escape")
+    }
+    cp = cp * 16 + digit
+    i = i + 1
+  }
+  .Ok(cp)
+}
+
+fn unicode_escape(raw: Bytes, start: Int, out: scoped mut Bytes) -> Result[Int, String] / {} {
+  let mut cp = code_unit(raw, start)?
+  let mut end = start + 4
+  if cp >= 0xd800 && cp <= 0xdfff {
+    if cp > 0xdbff || end + 6 > raw.len || raw[end] != 92 || raw[end + 1] != 117 {
+      return .Err("unpaired surrogate")
+    }
+    let low = code_unit(raw, end + 2)?
+    if low < 0xdc00 || low > 0xdfff { return .Err("unpaired surrogate") }
+    cp = 0x10000 + (cp - 0xd800) * 1024 + low - 0xdc00
+    end = end + 6
+  }
+  if cp < 0x80 {
+    out.push_byte(cp)
+  } else {
+    if cp < 0x800 {
+      out.push_byte(0xc0 | (cp >> 6))
+    } else {
+      if cp < 0x10000 {
+        out.push_byte(0xe0 | (cp >> 12))
+      } else {
+        out.push_byte(0xf0 | (cp >> 18))
+        out.push_byte(0x80 | ((cp >> 12) & 63))
+      }
+      out.push_byte(0x80 | ((cp >> 6) & 63))
+    }
+    out.push_byte(0x80 | (cp & 63))
+  }
+  .Ok(end)
+}
+
+fn read_string(raw: Bytes, start: Int, out: scoped mut Bytes) -> Result[Int, String] / {} {
+  if start >= raw.len || raw[start] != 34 { return .Err("expected JSON string") }
+  let mut i = start + 1
+  while i < raw.len {
+    let c = raw[i]
+    i = i + 1
+    if c == 34 { return .Ok(i) }
+    if c < 32 { return .Err("unescaped control character") }
+    if c != 92 {
+      out.push_byte(c)
+    } else {
+      if i == raw.len { return .Err("truncated JSON escape") }
+      let e = raw[i]
+      i = i + 1
+      match e {
+        34 => out.push_byte(e),
+        47 => out.push_byte(e),
+        92 => out.push_byte(e),
+        98 => out.push_byte(8),
+        102 => out.push_byte(12),
+        110 => out.push_byte(10),
+        114 => out.push_byte(13),
+        116 => out.push_byte(9),
+        117 => i = unicode_escape(raw, i, out)?,
+        _ => return .Err("invalid JSON escape")
+      }
+    }
+  }
+  .Err("unterminated JSON string")
+}
+
+fn string_field(raw: Bytes, start: Int) -> Result[(String, Int), String] / {} {
+  let mut next: Result[Int, String] = .Err("missing field")
+  let bytes = Bytes.build { out => next = read_string(raw, start, out) }
+  .Ok((text.decode(bytes), next?))
+}
+
+pub fn parse(line: String) -> Result[Request, String] / {} {
+  let raw = line.bytes()
+  let mut i = skip(raw, 0)
+  if i == raw.len || raw[i] != 123 { return .Err("expected JSON object") }
+  let mut req = defaults("")
+  while i < raw.len {
+    let (key, end) = string_field(raw, skip(raw, i + 1))?
+    i = skip(raw, end)
+    if i == raw.len || raw[i] != 58 { return .Err("expected ':'") }
+    i = skip(raw, i + 1)
+    if key == "cli" || key == "lib" {
+      let enabled = i + 4 <= raw.len && raw[i..<i+4] == b"true"
+      if !enabled && (i + 5 > raw.len || raw[i..<i+5] != b"false") {
+        return .Err("expected boolean")
+      }
+      req = if key == "cli" { req.copy(cli = enabled) } else { req.copy(lib = enabled) }
+      i = i + (if enabled { 4 } else { 5 })
+    } else {
+      let (value, pos) = string_field(raw, i)?
+      req = match key {
+        "op" => req.copy(op = value),
+        "source_name" => req.copy(source_name = value),
+        "source" => req.copy(source = .Some(value)),
+        "file_path" => req.copy(file_path = .Some(value)),
+        "dir" => req.copy(dir = .Some(value)),
+        "entry" => req.copy(entry = value),
+        "std_dir" => req.copy(std_dir = .Some(value)),
+        _ => return .Err("unknown field: ".concat(key))
+      }
+      i = pos
+    }
+    i = skip(raw, i)
+    if i == raw.len || raw[i] != 44 { break }
+  }
+  if i == raw.len || raw[i] != 125 || skip(raw, i + 1) != raw.len {
+    return .Err("expected end of JSON object")
+  }
+  .Ok(req)
+}

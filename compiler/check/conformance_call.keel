@@ -1,0 +1,433 @@
+package keel_compiler version "1.0.0"
+module check.conformance_call
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as ann
+import module check.types as t
+
+pub record FreshSig(
+  sig_tparams: List[t.TParam], sig_key_params: Map[String, Unit],
+  val_params: List[t.ParamTy], using_reqs: List[t.Req], ret_ty: t.Ty,
+  effs: t.EffRow, orig_map: Map[String, String]
+)
+
+fn empty[V]() -> Map[String, V] / {} = Map[String, V].build { _ => unit }
+
+fn put[V](m: Map[String, V], key: String, value: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    m.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    ignore(out.insert(key, value))
+  }
+
+fn prepend[A](head: A, tail: List[A]) -> List[A] / {} = List[A].build { out =>
+  out.push(head)
+  tail.for_each(item => out.push(item))
+}
+
+fn any[A](items: List[A], pred: scoped fn(A) -> Bool / {}) -> Bool / {} {
+  let mut i = 0
+  while i < items.len {
+    if pred(items[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn freshen_call_sig(sig_tparams: List[t.TParam], sig_key_params: Map[String, Unit],
+    val_params: List[t.ParamTy], using_reqs: List[t.Req], ret_ty: t.Ty, effs: t.EffRow,
+    start: Int) -> FreshSig / {} {
+  let mut ts = empty[t.Ty]()
+  let mut es = empty[t.EffRow]()
+  let mut orig = empty[String]()
+  let tps = List[t.TParam].build { out =>
+    let mut counter = start
+    sig_tparams.for_each(tp => {
+      let effect = tp.tp_bound == t.CapBound.CapEffect
+      let name = if effect { "$ce${counter}" } else { "$ct${counter}" }
+      counter = counter + 1
+      if effect { es = put(es, tp.tp_name, t.EffRow([.EffVar(name)])) }
+      else { ts = put(ts, tp.tp_name, t.Ty.TVar(name)) }
+      orig = put(orig, name, tp.tp_name)
+      out.push(tp.copy(tp_name = name))
+    })
+  }
+  let keys = Map[String, Unit].build { out =>
+    sig_key_params.entries().for_each(pair => {
+      let key = match ts.get(pair.0) { .Some(.TVar(v)) => v, _ => pair.0 }
+      ignore(out.insert(key, unit))
+    })
+  }
+  FreshSig(tps, keys, val_params.map(p => t.subst_param_ty(ts, es, p)),
+    using_reqs.map(r => t.subst_req(ts, es, r)), t.subst_ty(ts, es, ret_ty), t.subst_eff_row(es, effs), orig)
+}
+
+pub fn other_active_scoped_mut(base_active: List[ann.Key], resolve_binding: fn(String) -> Option[diag.Span] / {},
+    val_args: List[ast.Expr], val_params: List[t.ParamTy], idx: Int) -> List[ann.Key] / {} {
+  let mut active = base_active
+  let mut i = 0
+  while i < val_args.len && i < val_params.len {
+    match (val_params[i], val_args[i].node) {
+      (.PScopedMut(_), .EVar(name)) if i != idx => match resolve_binding(name) {
+        .Some(at) => active = prepend(ann.Key(name, at), active), .None => unit
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  active
+}
+
+fn row_of(esub: Map[String, t.EffRow], name: String) -> t.EffRow / {} =
+  match esub.get(name) { .Some(row) => row, .None => t.EffRow([]) }
+
+fn filter_effects(row: t.EffRow, keep: scoped fn(t.Eff) -> Bool / {}) -> t.EffRow / {} =
+  t.EffRow(List[t.Eff].build { out => row.items.for_each(e => { if keep(e) { out.push(e) } }) })
+
+fn sorted_vars(row: t.EffRow) -> List[String] / {} = List[String].build { out =>
+  t.normalize_effs(row.items).items.for_each(e => match e { .EffVar(v) => out.push(v), _ => unit })
+}
+
+pub fn infer_callback_effects(at: diag.Span, expected_effs: t.EffRow, actual_effs: t.EffRow,
+    u: t.Unification) -> Result[t.Unification, diag.Diag] / {} {
+  let fresh = filter_effects(expected_effs, e => match e {
+    .EffVar(v) => v == "$E" || v == "$_e" || u.tparams.contains(v), _ => false
+  })
+  let vars = sorted_vars(fresh)
+  let esub = match u.esub { .Some(m) => m, .None => empty[t.EffRow]() }
+  if vars.len == 0 {
+    let allowed = t.subst_eff_row(esub, expected_effs)
+    if !t.eff_fits(actual_effs, allowed) {
+      return .Err(diag.Diag("E_EFFECT",
+        "closure effects ${t.show_effs(actual_effs)} exceed allowed ${t.show_effs(allowed)}", [("closure", at)]))
+    }
+    return .Ok(u)
+  }
+  let rem = filter_effects(actual_effs, e => !t.eff_has(expected_effs, e))
+  match u.eff_unions {
+    .Some(unions) if vars.len > 1 =>
+      .Ok(u.copy(eff_unions = .Some(prepend(t.EffUnion(vars, rem, .None), unions)))),
+    _ => {
+      let next = t.eff_union(row_of(esub, vars[0]), rem)
+      .Ok(u.copy(esub = .Some(put(esub, vars[0], next))))
+    }
+  }
+}
+
+// A concrete effect must go to one variable. Prefer a non-invariant variable
+// first, then a compatible upper bound, then the earliest fresh name.
+fn target_var(vars: List[String], inv: Map[String, Unit], bounds: Map[String, t.EffRow], e: t.Eff) -> String / {} {
+  let mut best = vars[0]
+  let mut score = 4
+  let mut i = 0
+  while i < vars.len {
+    let v = vars[i]
+    let allowed = match bounds.get(v) { .None => true, .Some(row) => t.eff_has(row, e) }
+    let rank = (if inv.contains(v) { 2 } else { 0 }) + (if allowed { 0 } else { 1 })
+    if rank < score { best = v; score = rank }
+    i = i + 1
+  }
+  best
+}
+
+pub fn solve_eff_unions(inv_eff_vars: Map[String, Unit], esub: Map[String, t.EffRow],
+    unions: List[t.EffUnion]) -> Map[String, t.EffRow] / {} {
+  let mut bounds = empty[t.EffRow]()
+  unions.for_each(u => match u.upper {
+    .None => unit,
+    .Some(upper) => u.vars.for_each(v => {
+      let next = match bounds.get(v) {
+        .None => upper, .Some(prev) => filter_effects(prev, e => t.eff_has(upper, e))
+      }
+      bounds = put(bounds, v, next)
+    })
+  })
+  let mut result = esub
+  let mut i = unions.len
+  while i > 0 {
+    i = i - 1
+    let u = unions[i]
+    let vars = sorted_vars(t.EffRow(u.vars.map(v => t.Eff.EffVar(v))))
+    let mut already = t.EffRow([])
+    vars.for_each(v => already = t.eff_union(already, row_of(result, v)))
+    u.remainder.items.for_each(e => {
+      if !t.eff_has(already, e) {
+        let v = target_var(vars, inv_eff_vars, bounds, e)
+        result = put(result, v, t.eff_union(row_of(result, v), t.EffRow([e])))
+      }
+    })
+  }
+  result
+}
+
+pub fn ends_with_lambda(e: ast.Expr) -> Bool / {} = match e.node {
+  .ELambda(_, _) => true,
+  .EBlock(stmts) if stmts.len > 0 => match stmts[stmts.len - 1] { .SExpr(last) => ends_with_lambda(last), _ => false },
+  _ => false
+}
+
+// The same traversal handles occurrence tests and invariant-parameter
+// collection. Tuple, Option and Result elements preserve variance. Container
+// arguments and function inputs are always invariant.
+fn visit_ty(ty: t.Ty, inv: Bool, on_type: scoped fn(String, Bool) -> Unit / {},
+            on_effect: scoped fn(t.EffRow) -> Unit / {}) -> Unit / {} = match ty {
+  .TVar(v) => on_type(v, inv),
+  .TOption(x) => visit_ty(x, inv, on_type, on_effect),
+  .TResult(x, y) => { visit_ty(x, inv, on_type, on_effect); visit_ty(y, inv, on_type, on_effect) },
+  .TTuple(ts) => ts.for_each(x => visit_ty(x, inv, on_type, on_effect)),
+  .TList(x) => visit_ty(x, true, on_type, on_effect),
+  .TSet(x) => visit_ty(x, true, on_type, on_effect),
+  .TMap(x, y) => { visit_ty(x, true, on_type, on_effect); visit_ty(y, true, on_type, on_effect) },
+  .TMutList(x) => visit_ty(x, true, on_type, on_effect),
+  .TMutSet(x) => visit_ty(x, true, on_type, on_effect),
+  .TMutMap(x, y) => { visit_ty(x, true, on_type, on_effect); visit_ty(y, true, on_type, on_effect) },
+  .TAtomic(x) => visit_ty(x, true, on_type, on_effect),
+  .TMutex(x) => visit_ty(x, true, on_type, on_effect),
+  .TChannel(x) => visit_ty(x, true, on_type, on_effect),
+  .TTask(x) => visit_ty(x, true, on_type, on_effect),
+  .TNominal(_, ts) => ts.for_each(x => visit_ty(x, true, on_type, on_effect)),
+  .TFn(_, ps, ret, effs) => {
+    on_effect(effs)
+    ps.for_each(p => visit_param(p, true, on_type, on_effect))
+    visit_ty(ret, inv, on_type, on_effect)
+  },
+  .TUnit => unit, .TBool => unit, .TInt => unit, .TFloat => unit, .TRune => unit,
+  .TString => unit, .TBytes => unit, .TRange => unit, .TFailure => unit, .TNever => unit
+}
+
+fn visit_param(p: t.ParamTy, inv: Bool, on_type: scoped fn(String, Bool) -> Unit / {},
+               on_effect: scoped fn(t.EffRow) -> Unit / {}) -> Unit / {} = match p {
+  .PVal(ty) => visit_ty(ty, inv, on_type, on_effect),
+  .PScopedMut(ty) => visit_ty(ty, true, on_type, on_effect),
+  .PScopedView(view) => match view {
+    .SVMutexGuard(ty) => visit_ty(ty, true, on_type, on_effect),
+    .SVAsyncScope => unit, .SVByteSlice => unit, .SVHashState => unit
+  },
+  .PScopedFn(ps, ret, effs) => {
+    on_effect(effs)
+    ps.for_each(x => visit_param(x, true, on_type, on_effect))
+    visit_ty(ret, inv, on_type, on_effect)
+  }
+}
+
+pub fn collect_inv_tparams(tparams: Map[String, Unit], p: t.ParamTy) -> Map[String, Unit] / {} =
+  Map[String, Unit].build { out =>
+    if tparams.len > 0 {
+      visit_param(p, false, (v, inv) => {
+        if inv && tparams.contains(v) { ignore(out.insert(v, unit)) }
+      }, _ => unit)
+    }
+  }
+
+pub fn param_has_tparam(tparams: Map[String, Unit], p: t.ParamTy) -> Bool / {} {
+  if tparams.len == 0 { return false }
+  let mut found = false
+  visit_param(p, false, (v, _) => { if tparams.contains(v) { found = true } }, _ => unit)
+  found
+}
+
+pub fn contains_tparam(tparams: Map[String, Unit], ty: t.Ty) -> Bool / {} =
+  param_has_tparam(tparams, .PVal(ty))
+
+pub fn param_has_eff_var(tparams: Map[String, Unit], p: t.ParamTy) -> Bool / {} {
+  if tparams.len == 0 { return false }
+  let mut found = false
+  visit_param(p, false, (_, _) => unit, row => row.items.for_each(e => match e {
+    .EffVar(v) if v == "$E" || tparams.contains(v) => found = true,
+    _ => unit
+  }))
+  found
+}
+
+pub fn param_has_var(tparams: Map[String, Unit], p: t.ParamTy) -> Bool / {} =
+  param_has_tparam(tparams, p) || param_has_eff_var(tparams, p)
+
+pub fn ty_has_var(tparams: Map[String, Unit], ty: t.Ty) -> Bool / {} =
+  param_has_var(tparams, .PVal(ty))
+
+pub fn lambda_params_unresolved(tparams: Map[String, Unit], tsub: Map[String, t.Ty], expected: t.ParamTy) -> Bool / {} =
+  match t.subst_param_ty(tsub, empty[t.EffRow](), expected) {
+    .PVal(.TVar(v)) => tparams.contains(v),
+    .PVal(.TFn(_, ps, _, _)) => any(ps, p => param_has_tparam(tparams, p)),
+    .PScopedFn(ps, _, _) => any(ps, p => param_has_tparam(tparams, p)),
+    _ => false
+  }
+
+pub fn has_hint_hole(ty: t.Ty) -> Bool / {} {
+  let holes = Map[String, Unit].build { out =>
+    ignore(out.insert("$_", unit))
+    ignore(out.insert("$item", unit))
+    ignore(out.insert("$_e", unit))
+  }
+  ty_has_var(holes, ty)
+}
+
+fn with_hole(hint: Option[t.Ty]) -> t.Ty / {} = match hint { .None => .TVar("$_"), .Some(ty) => ty }
+
+pub fn partial_hint(tparams: Map[String, Unit], ty: t.Ty, allow_defer_fn: Bool) -> Option[t.Ty] / {} {
+  if !ty_has_var(tparams, ty) { return .Some(ty) }
+  match ty {
+    .TNominal("Bounce", args) if args.len == 1 => match args[0] {
+      .TVar(v) if tparams.contains(v) => .Some(.TNominal("Bounce", [.TVar("$item")])),
+      _ => .None
+    },
+    .TTuple(ts) => {
+      let mapped = ts.map(x => with_hole(partial_hint(tparams, x, allow_defer_fn)))
+      if any(mapped, x => x != t.Ty.TVar("$_")) { .Some(.TTuple(mapped)) } else { .None }
+    },
+    .TOption(x) => match partial_hint(tparams, x, allow_defer_fn) {
+      .Some(h) => .Some(.TOption(h)), .None => .None
+    },
+    .TList(x) => match partial_hint(tparams, x, allow_defer_fn) {
+      .Some(h) => .Some(.TList(h)), .None => .None
+    },
+    .TResult(x, y) => {
+      let a = partial_hint(tparams, x, allow_defer_fn)
+      let b = partial_hint(tparams, y, allow_defer_fn)
+      match (a, b) { (.None, .None) => .None, _ => .Some(.TResult(with_hole(a), with_hole(b))) }
+    },
+    .TFn(send, ps, ret, effs) => {
+      if any(ps, p => param_has_tparam(tparams, p)) {
+        if allow_defer_fn { return .Some(ty) }
+        return .None
+      }
+      let result = with_hole(partial_hint(tparams, ret, allow_defer_fn))
+      let row = t.EffRow(effs.items.map(e => match e {
+        .EffVar(v) if v == "$E" || tparams.contains(v) => t.Eff.EffVar("$_e"),
+        _ => e
+      }))
+      .Some(.TFn(send, ps, result, row))
+    },
+    _ => .None
+  }
+}
+
+pub fn drain_calls[A](tparams: Map[String, Unit], cur_tsub: fn() -> Map[String, t.Ty] / Mut,
+    exp_of: fn(A) -> t.ParamTy / {}, run: fn(A) -> Result[Unit, diag.Diag] / Mut, items: List[A]) -> Result[Unit, diag.Diag] / Mut {
+  let mut remaining = items
+  while remaining.len > 0 {
+    let sub = cur_tsub()
+    let waiting = MutList[A].new()
+    let ready = MutList[A].new()
+    remaining.for_each(item => {
+      if lambda_params_unresolved(tparams, sub, exp_of(item)) { waiting.push(item) }
+      else { ready.push(item) }
+    })
+    let batch = if ready.len == 0 { remaining } else { ready.snapshot() }
+    let mut i = 0
+    while i < batch.len { run(batch[i])?; i = i + 1 }
+    if ready.len == 0 { break }
+    remaining = waiting.snapshot()
+  }
+  .Ok(unit)
+}
+
+pub fn unify_expected(expected: Option[t.Ty], ret_ty: t.Ty, val_tparams: List[t.TParam],
+                      eff_tparams: List[t.TParam], u: t.Unification) -> t.Unification / {} {
+  let exp = match expected { .Some(ty) if !has_hint_hole(ty) => ty, _ => return u }
+  let unresolved = any(val_tparams, tp => !u.tsub.contains(tp.tp_name) &&
+    contains_tparam(put(empty[Unit](), tp.tp_name, unit), ret_ty))
+  let effs = Map[String, Unit].build { out => eff_tparams.for_each(tp => ignore(out.insert(tp.tp_name, unit))) }
+  if !unresolved && !param_has_eff_var(effs, .PVal(ret_ty)) { return u }
+  // Unification may change more than the type substitution. Discard the
+  // entire trial on failure, including all bounds and deferred row unions.
+  let mut success = false
+  let trial = t.Unification.build(u.copy(skip_self = true, from_expected = true)) { state =>
+    success = t.unify_into(state, true, ret_ty, exp)
+  }
+  if !success { return u }
+  trial.copy(skip_self = u.skip_self, from_expected = u.from_expected, tsub = t.resolve_tsub(u.tparams, empty[Unit](), trial.tsub))
+}
+
+record Substitution(notes: ann.Annotations, ts: Map[String, t.Ty], es: Map[String, t.EffRow])
+
+fn subst_pattern(s: Substitution, p: ast.Pattern) -> Unit / Mut {
+  let key = ann.span_key(p.pat_at)
+  match s.notes.patterns.get(key) {
+    .Some(ty) => {
+      let next = t.subst_ty(s.ts, s.es, ty)
+      if next != ty { ignore(s.notes.patterns.insert(key, next)) }
+    },
+    .None => unit
+  }
+  match p.pat_node {
+    .PatWild => unit, .PatVar(_) => unit, .PatLit(_) => unit,
+    .PatTuple(ps) => ps.for_each(child => subst_pattern(s, child)),
+    .PatCtor(_, _, ps) => ps.for_each(child => subst_pattern(s, child))
+  }
+}
+
+fn subst_stmt(s: Substitution, stmt: ast.Stmt) -> Unit / Mut = match stmt {
+  .SLet(_, p, _, init, _) => { subst_pattern(s, p); subst_expr(s, init) },
+  .SLocalFn(f) => subst_expr(s, f.fn_body),
+  .SImport(_) => unit,
+  .SDefer(e, _) => subst_expr(s, e),
+  .SUse(_, e, _) => subst_expr(s, e),
+  .SExpr(e) => subst_expr(s, e)
+}
+
+fn subst_optional(s: Substitution, opt: Option[ast.Expr]) -> Unit / Mut =
+  match opt { .None => unit, .Some(e) => subst_expr(s, e) }
+
+fn subst_expr(s: Substitution, e: ast.Expr) -> Unit / Mut {
+  let k = ann.expr_key(e)
+  match s.notes.types.get(k) {
+    .Some(pt) => {
+      let next = t.subst_param_ty(s.ts, s.es, pt)
+      if next != pt { ignore(s.notes.types.insert(k, next)) }
+    },
+    .None => unit
+  }
+  match s.notes.effects.get(k) {
+    .Some(row) => {
+      let next = t.subst_eff_row(s.es, row)
+      if next != row { ignore(s.notes.effects.insert(k, next)) }
+    },
+    .None => unit
+  }
+  match e.node {
+    .ELit(_) => unit, .EVar(_) => unit, .EContinue => unit,
+    .ETuple(xs) => xs.for_each(x => subst_expr(s, x)),
+    .ETemplate(xs) => xs.for_each(x => subst_expr(s, x)),
+    .EList(xs) => xs.for_each(x => subst_expr(s, x)),
+    .EShow(x) => subst_expr(s, x),
+    .ETupleProj(x, _) => subst_expr(s, x),
+    .EUnary(_, x) => subst_expr(s, x),
+    .EAwait(x) => subst_expr(s, x),
+    .ETry(x) => subst_expr(s, x),
+    .EUnsafe(x) => subst_expr(s, x),
+    .ERecover(x) => subst_expr(s, x),
+    .ELoop(x) => subst_expr(s, x),
+    .EVariant(_, _, args) => match args {
+      .Some(xs) => xs.for_each(x => subst_expr(s, x)), .None => unit
+    },
+    .EBinary(_, a, b) => { subst_expr(s, a); subst_expr(s, b) },
+    .EAssign(a, b) => { subst_expr(s, a); subst_expr(s, b) },
+    .EIndex(a, b) => { subst_expr(s, a); subst_expr(s, b) },
+    .ECall(callee, _, args) => {
+      subst_expr(s, callee)
+      args.for_each(a => match a { .ArgExpr(arg) => subst_expr(s, arg), .ArgUsing(_, _, _) => unit })
+    },
+    .EField(r, _) => subst_expr(s, r),
+    .ECopy(base, upds) => { subst_expr(s, base); upds.for_each(item => subst_expr(s, item.1)) },
+    .ETrailing(target, _, body) => { subst_expr(s, target); body.for_each(stmt => subst_stmt(s, stmt)) },
+    .ELambda(_, body) => subst_expr(s, body),
+    .EBlock(stmts) => stmts.for_each(stmt => subst_stmt(s, stmt)),
+    .EIf(cond, yes, no) => { subst_expr(s, cond); subst_expr(s, yes); subst_optional(s, no) },
+    .EWhile(cond, body) => { subst_expr(s, cond); subst_expr(s, body) },
+    .EBreak(opt) => subst_optional(s, opt),
+    .EReturn(opt) => subst_optional(s, opt),
+    .EMatch(scrut, arms) => {
+      subst_expr(s, scrut)
+      arms.for_each(arm => {
+        subst_pattern(s, arm.arm_pat)
+        subst_optional(s, arm.arm_guard)
+        subst_expr(s, arm.arm_body)
+      })
+    }
+  }
+}
+
+pub fn subst_expr_notes(notes: ann.Annotations, tsub: Map[String, t.Ty], esub: Map[String, t.EffRow], root: ast.Expr) -> Unit / Mut {
+  if tsub.len != 0 || esub.len != 0 { subst_expr(Substitution(notes, tsub, esub), root) }
+}

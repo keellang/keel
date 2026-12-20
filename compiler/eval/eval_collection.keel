@@ -1,0 +1,274 @@
+package keel_compiler version "1.0.0"
+module eval.eval_collection
+
+import module support.diag
+import module ir.ir
+import module ir.ir_rules as rules
+import module eval.eval_value as v
+import module eval.eval_scalar as scalar
+import module eval.eval_key as key
+
+fn builder_value(cell: v.Cell[Option[v.Value]]) -> v.Value / Mut = match cell.value {
+  .Some(x) => x, .None => v.invalid("frozen builder")
+}
+
+pub fn contents(recv: v.Value) -> v.Value / Mut = match recv {
+  .VBuilder(cell) => builder_value(cell), .VMutable(m) => m.content, _ => recv
+}
+
+fn new_collection(ty: ir.IrTy) -> v.Value / Mut = match ty {
+  .TList(_) => .VList(MutList[v.Value].new()),
+  .TMutList(_) => .VList(MutList[v.Value].new()),
+  .TSet(_) => .VSet(key.create()), .TMutSet(_) => .VSet(key.create()),
+  .TMap(_, _) => .VMap(key.create()), .TMutMap(_, _) => .VMap(key.create()),
+  _ => v.invalid("collection type")
+}
+
+pub fn create(ty: ir.IrTy) -> v.Value / Mut = match ty {
+  .TMutList(_) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TMutSet(_) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TMutMap(_, _) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TBytes => .VBytes(b""),
+  _ => new_collection(ty)
+}
+
+pub fn builder(ty: ir.IrTy, args: List[v.Value]) -> v.Value / Mut {
+  let content: v.Value = match ty {
+    .TScopedMut(.TBytes) => .VByteBuilder(v.ByteBuilder(MutList[Int].new())),
+    .TScopedMut(.TNominal(_, _)) => args[0],
+    .TScopedMut(t) => new_collection(t),
+    _ => v.invalid("Builder_new")
+  }
+  let item: Option[v.Value] = .Some(content)
+  .VBuilder(v.Cell(item))
+}
+
+fn builder_bytes(b: v.ByteBuilder) -> Bytes / Mut = Bytes.build { out =>
+  let mut i = 0
+  while i < b.data.len {
+    out.push_byte(b.data[i])
+    i = i + 1
+  }
+}
+
+pub fn freeze(recv: v.Value) -> v.Value / Mut = match recv {
+  .VBuilder(cell) => {
+    let x = builder_value(cell)
+    cell.value = .None
+    match x { .VByteBuilder(b) => .VBytes(builder_bytes(b)), _ => x }
+  },
+  _ => v.invalid("Builder_freeze")
+}
+
+pub fn as_view(recv: v.Value) -> Bytes / Mut = match contents(recv) {
+  .VBytes(b) => b, .VSlice(b) => b, .VByteBuilder(b) => builder_bytes(b),
+  _ => v.invalid("byte view")
+}
+
+fn length(x: v.Value) -> Int / Mut = match x {
+  .VList(xs) => xs.len, .VSet(t) => t.ordered.len, .VMap(t) => t.ordered.len,
+  .VBytes(b) => b.len, .VSlice(b) => b.len, .VByteBuilder(b) => b.data.len,
+  _ => v.invalid("len")
+}
+
+fn record_field(fields: List[(String, v.Value)], name: String) -> v.Value / {} =
+  match rules.assoc(fields, name) { .Some(x) => x, .None => v.invalid(name) }
+
+pub fn field(at: diag.Span, name: String, recv: v.Value) -> Result[v.Value, v.EvalFailure] / Mut =
+  match (contents(recv), name) {
+    (.VClass(_, cell), _) => .Ok(record_field(cell.value, name)),
+    (.VRecord(_, fields), _) => .Ok(record_field(fields, name)),
+    (.VFailure(f), "primary") => .Ok(.VString(f.primary)),
+    (.VFailure(f), "suppressed") => .Ok(v.list(f.suppressed.map(p => v.Value.VString(p.0)))),
+    (.VRange(a, _, _), "start") => .Ok(.VInt(a)),
+    (.VRange(_, b, _), "stop") => .Ok(.VInt(b)),
+    (.VRange(_, _, incl), "inclusive") => .Ok(.VBool(incl)),
+    (.VRange(a, b, incl), "len") => {
+      let msg = "range length overflow"
+      if b < a { return .Err(v.failure(at, msg)) }
+      match b.checked_sub(a) {
+        .None => .Err(v.failure(at, msg)),
+        .Some(n) => if incl { scalar.checked(at, msg, n.checked_add(1)) } else { .Ok(.VInt(n)) }
+      }
+    },
+    (x, "len") => .Ok(.VInt(length(x))),
+    _ => v.invalid(name)
+  }
+
+pub fn replace_field(fs: List[(String, v.Value)], name: String, value: v.Value) -> List[(String, v.Value)] / {} =
+  fs.map(p => if p.0 == name { (p.0, value) } else { p })
+
+pub fn set_field(name: String, recv: v.Value, value: v.Value) -> v.Value / Mut {
+  match recv {
+    .VBuilder(cell) => match builder_value(cell) {
+      .VRecord(n, fs) => cell.value = .Some(.VRecord(n, replace_field(fs, name, value))),
+      _ => v.invalid(name)
+    },
+    .VClass(_, cell) => cell.value = replace_field(cell.value, name, value),
+    _ => v.invalid(name)
+  }
+  .VUnit
+}
+
+fn index(at: diag.Span, n: Int, i: Int) -> Result[Int, v.EvalFailure] / {} {
+  if i < 0 || i >= n { return .Err(v.failure(at, "index out of bounds")) }
+  .Ok(i)
+}
+
+// Validate before computing the exclusive stop to avoid overflow on max_int.
+fn stop(at: diag.Span, n: Int, a: Int, b: Int, incl: Bool) -> Result[Int, v.EvalFailure] / {} {
+  if a < 0 || a > b || b > n || (incl && b == n) {
+    return .Err(v.failure(at, "slice range out of bounds"))
+  }
+  .Ok(if incl { b + 1 } else { b })
+}
+
+pub fn slice(at: diag.Span, view: Bytes, a: Int, b: Int, incl: Bool) -> Result[Bytes, v.EvalFailure] / {} {
+  let end_pos = stop(at, view.len, a, b, incl)?
+  .Ok(view[a..<end_pos])
+}
+
+fn byte_at(at: diag.Span, data: Bytes, i: Int) -> Result[v.Value, v.EvalFailure] / {} =
+  .Ok(.VInt(data[index(at, data.len, i)?]))
+
+pub fn subscript(at: diag.Span, recv: v.Value, sub: v.Value) -> Result[v.Value, v.EvalFailure] / Mut =
+  match (contents(recv), sub) {
+    (.VList(xs), .VInt(i)) => .Ok(xs[index(at, xs.len, i)?]),
+    (.VList(xs), .VRange(a, b, incl)) => {
+      let end_pos = stop(at, xs.len, a, b, incl)?
+      let result = MutList[v.Value].new()
+      let mut i = a
+      while i < end_pos {
+        result.push(xs[i])
+        i = i + 1
+      }
+      .Ok(.VList(result))
+    },
+    (.VBytes(data), .VInt(i)) => byte_at(at, data, i),
+    (.VBytes(data), .VRange(a, b, incl)) => .Ok(.VBytes(slice(at, data, a, b, incl)?)),
+    _ => v.invalid("Index")
+  }
+
+// Keel strings are already valid UTF-8. Decode directly to the integer code
+// points used by IR literals and preserve byte offsets for rune_spans.
+fn runes(s: String, spans: Bool) -> v.Value / Mut {
+  let data = s.bytes()
+  let result = MutList[v.Value].new()
+  let mut i = 0
+  while i < data.len {
+    let b = data[i]
+    let width = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    let end_pos = i + width
+    let mut cp = if width == 1 { b } else { b & (0x7f >> width) }
+    let mut j = i + 1
+    while j < end_pos {
+      cp = (cp << 6) | (data[j] & 63)
+      j = j + 1
+    }
+    let rune = v.Value.VRune(cp)
+    if spans {
+      result.push(.VTuple([rune, .VInt(i), .VInt(end_pos)]))
+    } else {
+      result.push(rune)
+    }
+    i = end_pos
+  }
+  .VList(result)
+}
+
+fn append_bytes(b: v.ByteBuilder, data: Bytes) -> Unit / Mut {
+  let mut i = 0
+  while i < data.len {
+    b.data.push(data[i])
+    i = i + 1
+  }
+}
+
+fn valid_byte(at: diag.Span, x: v.Value) -> Result[Int, v.EvalFailure] / {} {
+  let n = v.int_arg(x)
+  if n < 0 || n > 255 { return .Err(v.failure(at, "byte out of range")) }
+  .Ok(n)
+}
+
+pub fn string_op(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut {
+  if op == "empty" { return .Ok(.VBytes(b"")) }
+  let recv = contents(args[0])
+  match (op, recv) {
+    ("from_string", .VString(s)) => .Ok(.VBytes(s.bytes())),
+    ("bytes", .VString(s)) => .Ok(.VBytes(s.bytes())),
+    ("byte_len", .VString(s)) => .Ok(.VInt(s.byte_len())),
+    ("concat", .VString(s)) => .Ok(.VString(s.concat(v.string_arg(args[1])))),
+    ("runes", .VString(s)) => .Ok(runes(s, false)),
+    ("rune_spans", .VString(s)) => .Ok(runes(s, true)),
+    ("to_string", .VBytes(b)) => match b.to_string() {
+      .Ok(s) => .Ok(v.ok(.VString(s))),
+      .Err(_) => .Ok(v.err(.VString("invalid UTF-8")))
+    },
+    ("len", x) => .Ok(.VInt(length(x))),
+    ("byte_at", x) => byte_at(at, as_view(x), v.int_arg(args[1])),
+    ("push_byte", .VByteBuilder(b)) => {
+      b.data.push(valid_byte(at, args[1])?)
+      .Ok(.VUnit)
+    },
+    ("set_byte", .VByteBuilder(b)) => {
+      let n = valid_byte(at, args[2])?
+      b.data.set(index(at, b.data.len, v.int_arg(args[1]))?, n)
+      .Ok(.VUnit)
+    },
+    ("push_string", .VByteBuilder(b)) => {
+      append_bytes(b, v.string_arg(args[1]).bytes())
+      .Ok(.VUnit)
+    },
+    ("push_slice", .VByteBuilder(b)) => {
+      append_bytes(b, as_view(args[1]))
+      .Ok(.VUnit)
+    },
+    _ => v.invalid(op)
+  }
+}
+
+fn changed(recv: v.Value) -> Unit / Mut = match recv {
+  .VMutable(m) => m.version = m.version + 1, _ => unit
+}
+
+fn table_op(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  table: v.Table, is_map: Bool, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut {
+  let result = key.member(apply, table, is_map, op, args[1..<args.len])?
+  if result.1 { changed(args[0]) }
+  .Ok(result.0)
+}
+
+// Callback-bearing map and for_each are resumed by the machine after each
+// callback. The remaining operations return directly to the current frame.
+pub fn member(at: diag.Span, apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut {
+  if args.len == 0 { return string_op(at, op, args) }
+  let recv = args[0]
+  match (contents(recv), op) {
+    (x, "len") => .Ok(.VInt(length(x))),
+    (.VList(xs), "get") => .Ok(v.option(xs.get(v.int_arg(args[1])))),
+    (.VList(xs), "join") => .Ok(.VString(xs.snapshot().map(v.string_arg).join(v.string_arg(args[1])))),
+    (.VList(xs), "push") => {
+      xs.push(args[1])
+      changed(recv)
+      .Ok(.VUnit)
+    },
+    (.VList(xs), "pop") => {
+      let old = xs.pop()
+      match old { .Some(_) => changed(recv), .None => unit }
+      .Ok(v.option(old))
+    },
+    (.VList(xs), "set") => {
+      xs.set(index(at, xs.len, v.int_arg(args[1]))?, args[2])
+      changed(recv)
+      .Ok(.VUnit)
+    },
+    (.VMap(t), "entries") => .Ok(v.list(t.ordered.snapshot().map(e => v.Value.VTuple([e.key, e.item])))),
+    (.VList(xs), "snapshot") => .Ok(v.list(xs.snapshot())),
+    (.VSet(t), "snapshot") => .Ok(.VSet(key.copy(t))),
+    (.VMap(t), "snapshot") => .Ok(.VMap(key.copy(t))),
+    (.VSet(t), _) => table_op(apply, t, false, op, args),
+    (.VMap(t), _) => table_op(apply, t, true, op, args),
+    _ => string_op(at, op, args)
+  }
+}

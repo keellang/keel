@@ -1,0 +1,155 @@
+package keel_compiler version "1.0.0"
+module cli.cli_scaffold
+
+import package std module path
+import module cli.cli_args as a
+import module pkg.manifest_edit as edit
+import module pkg.manifest
+import module pkg.lockfile
+import module pkg.mod_graph as graph
+import module pkg.paths
+import module pkg.text
+import module pkg_host.pkg_cache as cache
+import module pkg_host.git_transport as git
+import module pkg_host.pkg_manager as pm
+
+fn absolute(p: String) -> Result[String, String] / IO =
+  .Ok(paths.resolve(a.report(paths.working_dir())?, p))
+
+fn scaffold(dir: String, init: Bool, args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--lib", "--bin", "--no-std"], ["--name"], 0)?.flags
+  let library = f.contains("--lib")
+  if library && f.contains("--bin") { return .Err("--lib and --bin cannot be used together") }
+  let use_std = !f.contains("--no-std")
+  let toml = path.join(dir, "keel.toml")
+  if a.file(toml) {
+    if init { return .Err("refusing to overwrite existing keel.toml: ${toml}") }
+    return .Err("existing keel.toml: ${toml}")
+  }
+  if !init {
+    if git.is_dir(dir) {
+      if io.read_dir(dir)?.len > 0 { return .Err("target directory is not empty: ${dir}") }
+    } else {
+      match io.metadata(dir) {
+        .Ok(_) => return .Err("target path exists and is not a directory: ${dir}"),
+        .Err(_) => a.report(cache.mkdir_p(dir))?
+      }
+    }
+  }
+  let name = graph.sanitize_pkg_ident(a.value(f.get("--name"), path.basename(dir)))
+  io.write_file(toml, edit.render_starter_manifest(name, "0.1.0", library, use_std))?
+  let src = path.join(dir, "src")
+  a.report(cache.mkdir_p(src))?
+  let entry = path.join(src, if library { "lib.keel" } else { "main.keel" })
+  if !init || !a.file(entry) {
+    let body = if library {
+      "module lib\n\npub fn add(a: Int, b: Int) -> Int / {} = a + b\n\nfn internal_zero() -> Int / {} = 0\n"
+    } else if use_std {
+      "import package std\n\npub fn main() -> Unit / IO {\n  let _ = std.io.println(\"hello from ${name}\")\n}\n"
+    } else { "pub fn main() -> Int / {} = 0\n" }
+    io.write_file(entry, body)?
+  }
+  let ig = path.join(dir, ".gitignore")
+  if init {
+    let old = if a.file(ig) { io.read_file(ig)? } else { "" }
+    let b = old.bytes()
+    let sep = if b.len == 0 || b[b.len - 1] == 10 { "" } else { "\n" }
+    let missing = List[String].build { out =>
+      [".keel/", "target/"].for_each(s => if !a.contains(old, s) { out.push(s) })
+    }
+    if missing.len > 0 { io.write_file(ig, "${old}${sep}${missing.join("\n")}\n")? }
+    return io.println("initialized package ${name} at ${dir}")
+  }
+  let tests = path.join(dir, "tests")
+  a.report(cache.mkdir_p(tests))?
+  let mut integration = "pub fn test_smoke() -> Unit / {} {}\n"
+  if library {
+    let imports = if use_std { "import package std\n" } else { "" }
+    let local = if use_std { "std.test.assert_eq(lib.internal_zero(), 0)" } else { "let _ = lib.internal_zero()" }
+    let public_test = if use_std { "std.test.assert_eq(${name}.add(1, 2), 3)" } else { "let _ = ${name}.add(1, 2)" }
+    io.write_file(path.join(src, "math_test.keel"),
+      "module math_test\n\nimport module lib\n${imports}\npub fn test_internal_zero() -> Unit / {} {\n  ${local}\n}\n")?
+    integration = "import package ${name}\n${imports}\npub fn test_add() -> Unit / {} {\n  ${public_test}\n}\n"
+  }
+  io.write_file(path.join(tests, "${name}_test.keel"), integration)?
+  io.write_file(ig, ".keel/\ntarget/\n")?
+  let kind = if library { "library" } else { "binary" }
+  io.println("created ${kind} package ${name} at ${dir}")
+}
+
+pub fn cmd_new(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  if args.len == 0 { return .Err("missing directory argument") }
+  scaffold(absolute(args[0])?, false, args[1..<args.len])
+}
+
+pub fn cmd_init(args: List[String]) -> Result[Unit, String] / {IO, Mut} =
+  scaffold(a.report(paths.working_dir())?, true, args)
+
+fn print_deps(label: String, deps: Map[String, manifest.Dependency]) -> Result[Unit, String] / IO {
+  io.println("[${label}]")?
+  let entries = deps.entries()
+  let mut i = 0
+  while i < entries.len {
+    let (name, dep) = entries[i]
+    if dep.dev && label == "dependencies" { i = i + 1; continue }
+    let spec = match dep.source {
+      .Local(p) => "path = \"${p}\"",
+      .Builtin(b) => "builtin = \"${b}\"",
+      .Git(g) => "git = \"${g.url}\", selector = \"${lockfile.selector_to_string(g.selector)}\""
+    }
+    io.println("${name} = { ${spec} }")?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn cmd_pkg(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  if args.len == 0 { return .Err("missing pkg subcommand (expected 'set' or 'info')") }
+  let sub = args[0]
+  if sub != "set" && sub != "info" { return .Err("unknown pkg subcommand: ${sub}") }
+  let o = a.parse(args[1..<args.len], [], ["--project"], if sub == "set" { args.len } else { 0 })?
+  let project = o.flags.get("--project")
+  if sub == "set" {
+    if o.pos.len == 0 { return .Err("pkg set requires at least one key=value pair") }
+    let ws = match project { .Some(p) => absolute(p)?, .None => a.report(paths.working_dir())? }
+    let toml = path.join(ws, "keel.toml")
+    if !a.file(toml) { return .Err("no keel.toml found at ${toml}") }
+    let mut contents = io.read_file(toml)?
+    let mut i = 0
+    while i < o.pos.len {
+      let kv = o.pos[i]
+      let b = kv.bytes()
+      let mut j = 0
+      while j < b.len && b[j] != 61 { j = j + 1 }
+      if j == b.len { return .Err("unexpected argument: ${kv}") }
+      if j == 0 { return .Err("invalid pkg set key=value: ${kv}") }
+      contents = edit.set_package_field(contents, text.decode(b[0..<j]), text.decode(b[j + 1..<b.len]))?
+      i = i + 1
+    }
+    a.report(cache.atomic_write_file(toml, contents))?
+    if a.file(path.join(ws, "keel.lock")) {
+      ignore(a.report(pm.cmd_lock(git.default_policy(false, false), a.report(cache.resolve_cache_root())?, ws, false))?)
+    }
+    return io.println("updated ${toml}")
+  }
+  let ws = match project {
+    .Some(p) => a.report(pm.resolve_workspace_root(p))?,
+    .None => match a.report(graph.discover_workspace(io.current_dir()?))? {
+      .Some(p) => p, .None => return .Err("no keel.toml found")
+    }
+  }
+  let m = a.load(ws)?
+  let t = a.report(graph.detect_targets(ws, m))?
+  io.println("package: ${m.name}\nversion: ${m.version}\nroot: ${ws}\ntargets: lib = ${t.has_lib}, bin = ${t.has_bin}")?
+  print_deps("dependencies", m.deps)?
+  print_deps("dev-dependencies", m.dev_deps)?
+  let entries = a.report(pm.load_overrides(ws))?
+  if entries.len == 0 { return io.println("[overrides] (none)") }
+  io.println("[overrides]")?
+  let mut i = 0
+  while i < entries.len {
+    io.println("${entries[i].ov_name} -> ${entries[i].ov_path}")?
+    i = i + 1
+  }
+  .Ok(unit)
+}

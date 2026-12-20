@@ -1,0 +1,383 @@
+package keel_compiler version "1.0.0"
+module check.sig_fingerprint
+
+import module check.sig_types as s
+import module check.types as t
+import module pkg.mod_graph as graph
+import module support.blake256
+import module support.diag
+import module support.ordered_map
+import module support.symbol
+import module syntax.ast
+
+// Byte tags and little-endian lengths are part of the cross-stage KMI format.
+fn u32(buf: scoped mut Bytes, n: Int) -> Unit / {} {
+  buf.push_byte(n & 255)
+  buf.push_byte((n >> 8) & 255)
+  buf.push_byte((n >> 16) & 255)
+  buf.push_byte((n >> 24) & 255)
+}
+
+fn boolean(buf: scoped mut Bytes, b: Bool) -> Unit / {} =
+  buf.push_byte(if b { 1 } else { 0 })
+
+fn str(buf: scoped mut Bytes, value: String) -> Unit / {} {
+  u32(buf, value.byte_len())
+  buf.push_string(value)
+}
+
+fn items[T](buf: scoped mut Bytes, xs: List[T],
+            write: scoped fn(scoped mut Bytes, T) -> Unit / {}) -> Unit / {} {
+  u32(buf, xs.len)
+  let mut i = 0
+  while i < xs.len {
+    write(buf, xs[i])
+    i = i + 1
+  }
+}
+
+fn owner(buf: scoped mut Bytes, key: String) -> Unit / {} {
+  let parts = symbol.symbol_components(key)
+  str(buf, if parts.len >= 2 { parts[0] } else { "<prelude>" })
+  str(buf, if parts.len >= 2 { parts[1] } else { "" })
+}
+
+fn vis(buf: scoped mut Bytes, v: ast.Vis) -> Unit / {} =
+  buf.push_byte(match v { .Public => 0, .Internal => 1 })
+
+fn eff(buf: scoped mut Bytes, e: t.Eff) -> Unit / {} = match e {
+  .EffIo => buf.push_byte(0),
+  .EffAsync => buf.push_byte(1),
+  .EffMut => buf.push_byte(2),
+  .EffVar(v) => { buf.push_byte(3); str(buf, v) }
+}
+
+fn ty(buf: scoped mut Bytes, value: t.Ty) -> Unit / {} = match value {
+  .TUnit => buf.push_byte(0),
+  .TBool => buf.push_byte(1),
+  .TInt => buf.push_byte(2),
+  .TFloat => buf.push_byte(3),
+  .TRune => buf.push_byte(4),
+  .TString => buf.push_byte(5),
+  .TBytes => buf.push_byte(6),
+  .TRange => buf.push_byte(7),
+  .TFailure => buf.push_byte(8),
+  .TNever => buf.push_byte(9),
+  .TVar(v) => { buf.push_byte(10); str(buf, v) },
+  .TOption(x) => { buf.push_byte(11); ty(buf, x) },
+  .TResult(x, y) => { buf.push_byte(12); ty(buf, x); ty(buf, y) },
+  .TTuple(xs) => { buf.push_byte(13); items(buf, xs, ty) },
+  .TList(x) => { buf.push_byte(14); ty(buf, x) },
+  .TSet(x) => { buf.push_byte(15); ty(buf, x) },
+  .TMap(k, v) => { buf.push_byte(16); ty(buf, k); ty(buf, v) },
+  .TMutList(x) => { buf.push_byte(17); ty(buf, x) },
+  .TMutSet(x) => { buf.push_byte(18); ty(buf, x) },
+  .TMutMap(k, v) => { buf.push_byte(19); ty(buf, k); ty(buf, v) },
+  .TAtomic(x) => { buf.push_byte(20); ty(buf, x) },
+  .TMutex(x) => { buf.push_byte(21); ty(buf, x) },
+  .TChannel(x) => { buf.push_byte(22); ty(buf, x) },
+  .TTask(x) => { buf.push_byte(23); ty(buf, x) },
+  .TNominal(name, args) => { buf.push_byte(24); str(buf, name); items(buf, args, ty) },
+  .TFn(send, ps, ret, es) => {
+    buf.push_byte(25)
+    boolean(buf, send)
+    items(buf, ps, param_ty)
+    ty(buf, ret)
+    items(buf, es.items, eff)
+  }
+}
+
+fn param_ty(buf: scoped mut Bytes, p: t.ParamTy) -> Unit / {} = match p {
+  .PVal(x) => { buf.push_byte(0); ty(buf, x) },
+  .PScopedMut(x) => { buf.push_byte(1); ty(buf, x) },
+  .PScopedView(view) => {
+    buf.push_byte(2)
+    match view {
+      .SVAsyncScope => buf.push_byte(0),
+      .SVByteSlice => buf.push_byte(1),
+      .SVMutexGuard(x) => { buf.push_byte(2); ty(buf, x) },
+      .SVHashState => buf.push_byte(3)
+    }
+  },
+  .PScopedFn(ps, ret, es) => {
+    buf.push_byte(3)
+    items(buf, ps, param_ty)
+    ty(buf, ret)
+    items(buf, es.items, eff)
+  }
+}
+
+fn iface_ref(buf: scoped mut Bytes, ir: t.IfaceRef) -> Unit / {} {
+  str(buf, ir.ir_name)
+  items(buf, ir.ir_args, ty)
+}
+
+fn req(buf: scoped mut Bytes, r: t.Req) -> Unit / {} {
+  iface_ref(buf, r.req_iface)
+  ty(buf, r.req_subject)
+}
+
+fn tparam(buf: scoped mut Bytes, tp: (String, t.CapBound)) -> Unit / {} {
+  str(buf, tp.0)
+  buf.push_byte(match tp.1 {
+    .CapAny => 0, .CapSendable => 1, .CapData => 2, .CapEffect => 3
+  })
+}
+
+fn param(buf: scoped mut Bytes, p: s.SigParam) -> Unit / {} = match p {
+  .SPVal(name, pt) => { buf.push_byte(0); str(buf, name); param_ty(buf, pt) },
+  .SPUsing(name, r) => { buf.push_byte(1); str(buf, name); req(buf, r) }
+}
+
+fn where_item(buf: scoped mut Bytes, pair: (String, t.Req)) -> Unit / {} {
+  str(buf, pair.0)
+  req(buf, pair.1)
+}
+
+fn named_fn(buf: scoped mut Bytes, pair: (String, s.SigFn)) -> Unit / {} {
+  str(buf, pair.0)
+  let sf = pair.1
+  vis(buf, sf.sf_vis)
+  boolean(buf, sf.sf_unsafe)
+  str(buf, sf.sf_name)
+  items(buf, sf.sf_tparams, tparam)
+  boolean(buf, sf.sf_has_self)
+  items(buf, sf.sf_params, param)
+  ty(buf, sf.sf_ret)
+  items(buf, sf.sf_where, where_item)
+  items(buf, sf.sf_effs.items, eff)
+  items(buf, sf.sf_key_params, str)
+}
+
+fn field(buf: scoped mut Bytes, f: s.SigField) -> Unit / {} {
+  str(buf, f.name)
+  boolean(buf, f.is_mut)
+  ty(buf, f.typ)
+}
+
+fn enum_case(buf: scoped mut Bytes, c: s.SigEnumCase) -> Unit / {} {
+  str(buf, c.name)
+  items(buf, c.fields, field)
+}
+
+fn nominal(buf: scoped mut Bytes, n: s.SigNominal) -> Unit / {} {
+  str(buf, n.sn_key)
+  owner(buf, n.sn_key)
+  str(buf, n.sn_name)
+  vis(buf, n.sn_vis)
+  boolean(buf, n.sn_opaque)
+  items(buf, n.sn_tparams, tparam)
+  match n.sn_kind {
+    .SKRecord(fs) => { buf.push_byte(0); items(buf, fs, field) },
+    .SKClass(fs) => { buf.push_byte(1); items(buf, fs, field) },
+    .SKEnum(cs) => { buf.push_byte(2); items(buf, cs, enum_case) }
+  }
+  items(buf, n.sn_conforms, iface_ref)
+  items(buf, n.sn_methods, named_fn)
+  items(buf, n.sn_private_methods, str)
+}
+
+fn iface(buf: scoped mut Bytes, decl: s.SigIface) -> Unit / {} {
+  str(buf, decl.si_key)
+  owner(buf, decl.si_key)
+  str(buf, decl.si_name)
+  vis(buf, decl.si_vis)
+  items(buf, decl.si_tparams, tparam)
+  items(buf, decl.si_methods, named_fn)
+}
+
+fn sig_witness(buf: scoped mut Bytes, w: s.SigWitness) -> Unit / {} {
+  str(buf, w.sw_key)
+  str(buf, w.sw_name)
+  vis(buf, w.sw_vis)
+  items(buf, w.sw_tparams, tparam)
+  iface_ref(buf, w.sw_iface)
+  ty(buf, w.sw_target)
+  items(buf, w.sw_where, where_item)
+  items(buf, w.sw_methods, named_fn)
+}
+
+fn ext(buf: scoped mut Bytes, x: s.SigExt) -> Unit / {} {
+  str(buf, x.sx_key)
+  owner(buf, x.sx_key)
+  str(buf, x.sx_name)
+  vis(buf, x.sx_vis)
+  items(buf, x.sx_tparams, tparam)
+  ty(buf, x.sx_target)
+  items(buf, x.sx_methods, named_fn)
+  items(buf, x.sx_private_methods, str)
+}
+
+fn sig_constraint(buf: scoped mut Bytes, c: s.SigConstraint) -> Unit / {} {
+  str(buf, c.sc_key)
+  str(buf, c.sc_name)
+  vis(buf, c.sc_vis)
+  str(buf, c.sc_param)
+  items(buf, c.sc_reqs, req)
+}
+
+fn sig_const(buf: scoped mut Bytes, c: s.SigConst) -> Unit / {} {
+  str(buf, c.sk_key)
+  str(buf, c.sk_name)
+  vis(buf, c.sk_vis)
+  ty(buf, c.sk_ty)
+}
+
+fn mod_id(buf: scoped mut Bytes, pkg: String, version: String, path: List[String]) -> Unit / {} {
+  str(buf, pkg)
+  str(buf, version)
+  items(buf, path, str)
+}
+
+fn add_id(buf: scoped mut Bytes, id: graph.ModId) -> Unit / {} =
+  mod_id(buf, id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path)
+
+pub fn logical_module_id(id: graph.ModId) -> Bytes / {} =
+  Bytes.build { buf => add_id(buf, id) }
+
+fn pub_id(buf: scoped mut Bytes, ps: s.PubSig) -> Unit / {} =
+  mod_id(buf, ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path)
+
+fn submodule(buf: scoped mut Bytes, pair: (String, s.PubSig)) -> Unit / {} {
+  str(buf, pair.0)
+  pub_id(buf, pair.1)
+}
+
+pub fn pub_sig_node_digest(ps: s.PubSig) -> String / {} =
+  blake256.hash_bytes(Bytes.build { buf =>
+    str(buf, "keel-pub-sig-node-v2")
+    pub_id(buf, ps)
+    items(buf, ps.ps_nominals, nominal)
+    items(buf, ps.ps_ifaces, iface)
+    items(buf, ps.ps_witnesses, sig_witness)
+    items(buf, ps.ps_extensions, ext)
+    items(buf, ps.ps_constraints, sig_constraint)
+    items(buf, ps.ps_fns, named_fn)
+    items(buf, ps.ps_consts, sig_const)
+    items(buf, ps.ps_private_names, str)
+    items(buf, ps.ps_trans_nominals, nominal)
+    items(buf, ps.ps_trans_ifaces, iface)
+    items(buf, ps.ps_submodules, submodule)
+  })
+
+// Encode OCaml's lexicographic (package, version, segment list) order for
+// ordered_map. A terminator sorts before every byte, including an escaped NUL.
+fn component(buf: scoped mut Bytes, name: String) -> Unit / {} {
+  let raw = name.bytes()
+  let mut i = 0
+  while i < raw.len {
+    buf.push_byte(raw[i])
+    if raw[i] == 0 { buf.push_byte(1) }
+    i = i + 1
+  }
+  buf.push_byte(0)
+  buf.push_byte(0)
+}
+
+fn sort_key(ps: s.PubSig) -> String / {} {
+  let raw = Bytes.build { buf =>
+    component(buf, ps.ps_pkg_name)
+    component(buf, ps.ps_pkg_version)
+    ps.ps_mod_path.for_each(name => component(buf, name))
+  }
+  match raw.to_string() { .Ok(key) => key, .Err(msg) => panic(msg) }
+}
+
+fn visit(nodes: scoped mut Map[String, s.PubSig], ps: s.PubSig) -> Unit / {} {
+  let key = sort_key(ps)
+  if nodes.contains(key) { return unit }
+  ignore(nodes.insert(key, ps))
+  ps.ps_submodules.for_each(sub => visit(nodes, sub.1))
+}
+
+pub fn pub_sig_digest(root: s.PubSig) -> String / {} {
+  let nodes = Map[String, s.PubSig].build { out => visit(out, root) }
+  let sorted = ordered_map.sorted_map_entries(nodes)
+  blake256.hash_bytes(Bytes.build { buf =>
+    str(buf, "keel-pub-sig-v2")
+    pub_id(buf, root)
+    u32(buf, sorted.len)
+    sorted.for_each(pair => {
+      pub_id(buf, pair.1)
+      str(buf, pub_sig_node_digest(pair.1))
+    })
+  })
+}
+
+fn internal_methods(buf: scoped mut Bytes, entry: (String, List[(String, s.SigFn)])) -> Unit / {} {
+  str(buf, entry.0)
+  items(buf, entry.1, named_fn)
+}
+
+pub fn internal_sig_digest(pkg_name: String, pkg_version: String, sig: s.InternalSig) -> String / {} =
+  blake256.hash_bytes(Bytes.build { buf =>
+    str(buf, "keel-internal-sig-v2")
+    mod_id(buf, pkg_name, pkg_version, sig.is_mod_path)
+    items(buf, sig.is_nominals, nominal)
+    items(buf, sig.is_ifaces, iface)
+    items(buf, sig.is_witnesses, sig_witness)
+    items(buf, sig.is_extensions, ext)
+    items(buf, sig.is_constraints, sig_constraint)
+    items(buf, sig.is_fns, named_fn)
+    items(buf, sig.is_consts, sig_const)
+    items(buf, sig.is_nominal_internal_methods, internal_methods)
+    items(buf, sig.is_ext_internal_methods, internal_methods)
+    items(buf, sig.is_trans_nominals, nominal)
+    items(buf, sig.is_trans_ifaces, iface)
+  })
+
+fn import_alias(kind: ast.ImportKind) -> String / {} = match kind {
+  .ImpModule(path, alias) => match alias {
+    .Some(a) => a, .None => path[path.len - 1]
+  },
+  .ImpPackage(name, _, path, alias) => match (alias, path) {
+    (.Some(a), _) => a,
+    (.None, .Some(p)) => if p.len > 0 { p[p.len - 1] } else { name },
+    (.None, .None) => name
+  },
+  .ImpExtension(_, _) => panic("extension imports have no dependency edge")
+}
+
+pub fn module_kmi_key_with_digests(
+  compiler_stamp: String, prelude_digest: String, mu: graph.ModUnit,
+  dep_digests: fn(graph.ModId) -> (String, String) / {}
+) -> Result[String, diag.Diag] / {} {
+  let imports = graph.collect_imports(mu.mu_ast)
+  if imports.len != mu.mu_deps.len {
+    let at = if imports.len > 0 { imports[0].imp_at } else { diag.no_span() }
+    return .Err(diag.make_diag("E_IMPORT", "unresolved module or package import (requires a keel.toml workspace)",
+                              [("import", at)]))
+  }
+  let bytes = Bytes.build { buf =>
+    str(buf, "keel-kmi-v1")
+    str(buf, compiler_stamp)
+    str(buf, prelude_digest)
+    add_id(buf, mu.mu_id)
+    str(buf, blake256.hash_string(mu.mu_source))
+    u32(buf, imports.len)
+    let mut i = 0
+    while i < imports.len {
+      let dep = mu.mu_deps[i]
+      let (pub_dig, priv_dig) = dep_digests(dep)
+      let same = dep.md_pkg == mu.mu_id.md_pkg
+      u32(buf, i)
+      str(buf, import_alias(imports[i].imp_kind))
+      add_id(buf, dep)
+      boolean(buf, same)
+      str(buf, pub_dig)
+      boolean(buf, same)
+      if same {
+        str(buf, priv_dig)
+      }
+      i = i + 1
+    }
+  }
+  .Ok(blake256.hash_bytes(bytes))
+}
+
+pub fn module_kmi_key(compiler_stamp: String, prelude_digest: String, mu: graph.ModUnit,
+                      dep_sigs: fn(graph.ModId) -> (s.PubSig, s.InternalSig) / {}) -> Result[String, diag.Diag] / {} =
+  module_kmi_key_with_digests(compiler_stamp, prelude_digest, mu, dep => {
+    let (public, private_sig) = dep_sigs(dep)
+    (pub_sig_digest(public), internal_sig_digest(dep.md_pkg.pk_name, dep.md_pkg.pk_version, private_sig))
+  })

@@ -1,0 +1,1766 @@
+package std version "1.0.0"
+module http
+
+import module net as snet
+
+pub record ServerConfig(
+  max_header_bytes: Int,
+  max_headers: Int,
+  max_body_bytes: Int,
+  worker_count: Int,
+  read_timeout_ms: Int,
+  shutdown_grace_ms: Int
+)
+
+pub fn default_config() -> ServerConfig / {} {
+  ServerConfig(65536, 100, 4194304, 32, 30000, 5000)
+}
+
+pub record Request(
+  method: String,
+  target: String,
+  path: String,
+  query_string: String,
+  query: Map[String, String],
+  params: Map[String, String],
+  headers: Map[String, String],
+  body: Bytes
+) {
+  pub fn header(self, name: String) -> Option[String] / {} {
+    self.headers.get(ascii_lower(name))
+  }
+
+  pub fn param(self, name: String) -> Option[String] / {} {
+    self.params.get(name)
+  }
+
+  pub fn query_param(self, name: String) -> Option[String] / {} {
+    self.query.get(name)
+  }
+
+  pub fn body_text(self) -> Result[String, String] / {} {
+    self.body.to_string()
+  }
+}
+
+pub record Response(
+  status: Int,
+  reason: String,
+  headers: Map[String, String],
+  body: Bytes
+) {
+  pub fn header(self, name: String) -> Option[String] / {} {
+    self.headers.get(ascii_lower(name))
+  }
+
+  pub fn body_text(self) -> Result[String, String] / {} {
+    self.body.to_string()
+  }
+
+  pub fn with_header(self, name: String, value: String) -> Response / {} {
+    let key = ascii_lower(name)
+    let next = Map[String, String].build { m =>
+      let entries = self.headers.entries()
+      let mut i = 0
+      while i < entries.len {
+        match entries.get(i) {
+          .Some((k, v)) => { let _ = m.insert(k, v) },
+          .None => unit
+        }
+        i = i + 1
+      }
+      let _ = m.insert(key, value)
+    }
+    self.copy(headers = next)
+  }
+
+  pub fn with_status(self, code: Int) -> Response / {} {
+    self.copy(status = code, reason = reason_phrase(code))
+  }
+}
+
+pub fn reason_phrase(status: Int) -> String / {} {
+  match status {
+    100 => "Continue",
+    101 => "Switching Protocols",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    204 => "No Content",
+    301 => "Moved Permanently",
+    302 => "Found",
+    304 => "Not Modified",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    413 => "Payload Too Large",
+    415 => "Unsupported Media Type",
+    422 => "Unprocessable Entity",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    500 => "Internal Server Error",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    _ => "Status"
+  }
+}
+
+pub fn response(status: Int, headers: Map[String, String], body: Bytes) -> Response / {} {
+  let norm = Map[String, String].build { m =>
+    let entries = headers.entries()
+    let mut i = 0
+    while i < entries.len {
+      match entries.get(i) {
+        .Some((k, v)) => { let _ = m.insert(ascii_lower(k), v) },
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+  Response(status, reason_phrase(status), norm, body)
+}
+
+pub fn ok(body: String) -> Response / {} {
+  text(200, body)
+}
+
+pub fn text(status: Int, body: String) -> Response / {} {
+  let headers = Map[String, String].build { m =>
+    let _ = m.insert("content-type", "text/plain; charset=utf-8")
+  }
+  Response(status, reason_phrase(status), headers, body.bytes())
+}
+
+pub fn json(status: Int, body: String) -> Response / {} {
+  let headers = Map[String, String].build { m =>
+    let _ = m.insert("content-type", "application/json; charset=utf-8")
+  }
+  Response(status, reason_phrase(status), headers, body.bytes())
+}
+
+pub fn html(status: Int, body: String) -> Response / {} {
+  let headers = Map[String, String].build { m =>
+    let _ = m.insert("content-type", "text/html; charset=utf-8")
+  }
+  Response(status, reason_phrase(status), headers, body.bytes())
+}
+
+pub fn no_content() -> Response / {} {
+  Response(204, reason_phrase(204), Map[String, String].build { _ => unit }, Bytes.empty())
+}
+
+pub fn bad_request(msg: String) -> Response / {} = text(400, msg)
+pub fn unauthorized(msg: String) -> Response / {} = text(401, msg)
+pub fn not_found(msg: String) -> Response / {} = text(404, msg)
+
+pub fn method_not_allowed(allow: String) -> Response / {} {
+  text(405, "Method Not Allowed").with_header("allow", allow)
+}
+
+pub fn payload_too_large(msg: String) -> Response / {} = text(413, msg)
+pub fn internal_error(msg: String) -> Response / {} = text(500, msg)
+
+/* ============================================================================
+ * Pure ASCII / Bytes Helpers
+ * ============================================================================ */
+
+pub fn ascii_lower(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if c >= 65 && c <= 90 {
+        b.push_byte(c + 32)
+      } else {
+        b.push_byte(c)
+      }
+      i = i + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => s
+  }
+}
+
+fn bytes_slice(raw: Bytes, start: Int, stop: Int) -> Bytes / {} {
+  if start >= stop || start < 0 || stop > raw.len {
+    return Bytes.empty()
+  }
+  raw[start..<stop]
+}
+
+fn bytes_concat(a: Bytes, b: Bytes) -> Bytes / {} {
+  if a.len == 0 { return b }
+  if b.len == 0 { return a }
+  Bytes.build { out =>
+    a.with_slice(0..<a.len) { sl => out.push_slice(sl) }
+    b.with_slice(0..<b.len) { sl => out.push_slice(sl) }
+  }
+}
+
+/* Pure amortized O(1) growable byte accumulator (binary-carry chunk stack).
+   Invariant: stack holds strictly decreasing chunk sizes (stack.len <= log2(total) + 1),
+   bounding total byte copies to <= 2 * total without requiring / Mut. */
+record GrowBuf(chunks: List[Bytes], total: Int)
+
+fn growbuf_new() -> GrowBuf / {} = GrowBuf([], 0)
+
+fn growbuf_push(gb: GrowBuf, chunk: Bytes) -> GrowBuf / {} {
+  if chunk.len == 0 { return gb }
+  let mut cur = chunk
+  let mut keep = gb.chunks.len
+  while keep > 0 {
+    let prev = gb.chunks[keep - 1]
+    if prev.len > cur.len {
+      break
+    }
+    cur = bytes_concat(prev, cur)
+    keep = keep - 1
+  }
+  let next = List[Bytes].build { out =>
+    let mut i = 0
+    while i < keep {
+      out.push(gb.chunks[i])
+      i = i + 1
+    }
+    out.push(cur)
+  }
+  GrowBuf(next, gb.total + chunk.len)
+}
+
+fn growbuf_to_bytes(gb: GrowBuf) -> Bytes / {} {
+  if gb.total == 0 { return Bytes.empty() }
+  if gb.chunks.len == 1 { return gb.chunks[0] }
+  Bytes.build { out =>
+    let mut i = 0
+    while i < gb.chunks.len {
+      let c = gb.chunks[i]
+      if c.len > 0 {
+        c.with_slice(0..<c.len) { sl => out.push_slice(sl) }
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn bytes_to_str_slice(raw: Bytes, start: Int, stop: Int) -> Result[String, String] / {} {
+  bytes_slice(raw, start, stop).to_string()
+}
+
+fn trim_ows(raw: Bytes, start: Int, stop: Int) -> (Int, Int) / {} {
+  let mut a = start
+  let mut b = stop
+  while a < b && (raw.byte_at(a) == 32 || raw.byte_at(a) == 9) {
+    a = a + 1
+  }
+  while b > a && (raw.byte_at(b - 1) == 32 || raw.byte_at(b - 1) == 9) {
+    b = b - 1
+  }
+  (a, b)
+}
+
+fn find_byte(raw: Bytes, from: Int, stop: Int, needle: Int) -> Int / {} {
+  let mut i = from
+  while i < stop {
+    if raw.byte_at(i) == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn find_crlf(raw: Bytes, from: Int, stop: Int) -> Int / {} {
+  let mut i = from
+  while i + 1 < stop {
+    if raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn find_header_end_from(raw: Bytes, from: Int) -> Int / {} {
+  let n = raw.len
+  let mut i = if from < 0 { 0 } else { from }
+  while i + 3 < n {
+    if raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10 &&
+       raw.byte_at(i + 2) == 13 && raw.byte_at(i + 3) == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn find_header_end(raw: Bytes) -> Int / {} = find_header_end_from(raw, 0)
+
+fn parse_nonneg_int(s: String) -> Option[Int] / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    if c < 48 || c > 57 { return .None }
+    let d = c - 48
+    if acc > 900000000000000000 { return .None }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+fn hex_val(b: Int) -> Int / {} {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  -1
+}
+
+fn parse_hex_int(raw: Bytes, start: Int, stop: Int) -> Option[Int] / {} {
+  let mut i = start
+  let mut end = stop
+  let semi = find_byte(raw, start, stop, 59)
+  if semi >= 0 { end = semi }
+  let (a, b) = trim_ows(raw, i, end)
+  if a >= b { return .None }
+  let mut acc = 0
+  i = a
+  while i < b {
+    let hv = hex_val(raw.byte_at(i))
+    if hv < 0 { return .None }
+    if acc > 500000000000000000 { return .None }
+    acc = acc * 16 + hv
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+fn has_ctl_or_crlf(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    /* RFC 9110 field-content forbids CTLs (0x00..0x1F except HTAB 0x09) and DEL (0x7F). */
+    if (c < 32 && c != 9) || c == 127 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn is_tchar(c: Int) -> Bool / {} {
+  if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    return true
+  }
+  c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
+  c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fn is_valid_token(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return false }
+  let mut i = 0
+  while i < raw.len {
+    if !is_tchar(raw.byte_at(i)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_header_name(s: String) -> Bool / {} = is_valid_token(s)
+
+fn is_valid_target(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return false }
+  let mut i = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    /* Printable non-SP visible ASCII (0x21..0x7E) only: rejects spaces, CR/LF, NUL, CTLs. */
+    if c <= 32 || c >= 127 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/* Strict RFC 9110 Transfer-Encoding token parser: accepts ONLY exact single token "chunked"
+   (case-insensitive ASCII, OWS-trimmed). Rejects empty lists, empty elements, unknown codings,
+   smuggled substrings ("xchunked"), or duplicate tokens ("chunked, chunked"). */
+fn parse_transfer_encoding_chunked(val: String) -> Result[Bool, String] / {} {
+  let raw = val.bytes()
+  let mut pos = 0
+  let mut count = 0
+  let mut chunked_seen = false
+  loop {
+    let comma = find_byte(raw, pos, raw.len, 44)
+    let end = if comma < 0 { raw.len } else { comma }
+    let (a, b) = trim_ows(raw, pos, end)
+    if a >= b {
+      return .Err("invalid Transfer-Encoding token")
+    }
+    let tok = match bytes_to_str_slice(raw, a, b) {
+      .Ok(s) => ascii_lower(s),
+      .Err(_) => return .Err("invalid Transfer-Encoding")
+    }
+    if !is_valid_token(tok) {
+      return .Err("invalid Transfer-Encoding token")
+    }
+    count = count + 1
+    if tok != "chunked" || chunked_seen || count > 1 {
+      return .Err("unsupported Transfer-Encoding")
+    }
+    chunked_seen = true
+    if comma < 0 { break }
+    pos = comma + 1
+  }
+  if !chunked_seen {
+    return .Err("empty Transfer-Encoding")
+  }
+  .Ok(true)
+}
+
+/* Strict RFC 9110 comma-separated token list membership check (for Connection header). */
+fn has_header_token(val: String, needle_lower: String) -> Bool / {} {
+  let raw = val.bytes()
+  let mut pos = 0
+  while pos < raw.len {
+    let comma = find_byte(raw, pos, raw.len, 44)
+    let end = if comma < 0 { raw.len } else { comma }
+    let (a, b) = trim_ows(raw, pos, end)
+    if a < b {
+      match bytes_to_str_slice(raw, a, b) {
+        .Ok(s) => {
+          if ascii_lower(s) == needle_lower { return true }
+        },
+        .Err(_) => unit
+      }
+    }
+    if comma < 0 { break }
+    pos = comma + 1
+  }
+  false
+}
+
+fn str_contains(hay: String, needle: String) -> Bool / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  if nb.len > hb.len { return false }
+  let mut i = 0
+  while i <= hb.len - nb.len {
+    let mut j = 0
+    let mut ok_match = true
+    while j < nb.len {
+      if hb.byte_at(i + j) != nb.byte_at(j) {
+        ok_match = false
+        break
+      }
+      j = j + 1
+    }
+    if ok_match { return true }
+    i = i + 1
+  }
+  false
+}
+
+/* ============================================================================
+ * URL Percent-Decoding & Query Parsing
+ * ============================================================================ */
+
+pub fn percent_decode(s: String, plus_as_space: Bool) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if plus_as_space && c == 43 {
+        b.push_byte(32)
+        i = i + 1
+      } else if c == 37 && i + 2 < raw.len {
+        let hi = hex_val(raw.byte_at(i + 1))
+        let lo = hex_val(raw.byte_at(i + 2))
+        if hi >= 0 && lo >= 0 {
+          b.push_byte(hi * 16 + lo)
+          i = i + 3
+        } else {
+          b.push_byte(c)
+          i = i + 1
+        }
+      } else {
+        b.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => s
+  }
+}
+
+pub fn parse_query(qs: String) -> Map[String, String] / {} {
+  let raw = qs.bytes()
+  Map[String, String].build { m =>
+    let mut pos = 0
+    while pos < raw.len {
+      let amp = find_byte(raw, pos, raw.len, 38)
+      let seg_end = if amp < 0 { raw.len } else { amp }
+      if seg_end > pos {
+        let eq = find_byte(raw, pos, seg_end, 61)
+        if eq < 0 {
+          match bytes_to_str_slice(raw, pos, seg_end) {
+            .Ok(k) => { let _ = m.insert(percent_decode(k, true), "") },
+            .Err(_) => unit
+          }
+        } else {
+          match (bytes_to_str_slice(raw, pos, eq), bytes_to_str_slice(raw, eq + 1, seg_end)) {
+            (.Ok(k), .Ok(v)) => {
+              let _ = m.insert(percent_decode(k, true), percent_decode(v, true))
+            },
+            _ => unit
+          }
+        }
+      }
+      if amp < 0 { break }
+      pos = amp + 1
+    }
+  }
+}
+
+fn split_target(target: String) -> (String, String) / {} {
+  let raw = target.bytes()
+  let q = find_byte(raw, 0, raw.len, 63)
+  if q < 0 {
+    return (percent_decode(target, false), "")
+  }
+  let p = match bytes_to_str_slice(raw, 0, q) {
+    .Ok(s) => percent_decode(s, false),
+    .Err(_) => "/"
+  }
+  let qs = match bytes_to_str_slice(raw, q + 1, raw.len) {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+  (p, qs)
+}
+
+/* ============================================================================
+ * HTTP/1.1 Header & Chunked Parsing (Pure)
+ * ============================================================================ */
+
+record ParsedHead(
+  method: String,
+  target: String,
+  version: String,
+  headers: Map[String, String],
+  content_length: Option[Int],
+  is_chunked: Bool,
+  keep_alive: Bool
+)
+
+fn parse_request_head(head: Bytes, cfg: ServerConfig) -> Result[ParsedHead, (Int, String)] / {} {
+  let line_end = find_crlf(head, 0, head.len)
+  if line_end < 0 {
+    return .Err((400, "malformed request line"))
+  }
+  let sp1 = find_byte(head, 0, line_end, 32)
+  if sp1 <= 0 {
+    return .Err((400, "malformed request line"))
+  }
+  let sp2 = find_byte(head, sp1 + 1, line_end, 32)
+  if sp2 <= sp1 + 1 || sp2 + 1 >= line_end {
+    return .Err((400, "malformed request line"))
+  }
+  let method = match bytes_to_str_slice(head, 0, sp1) {
+    .Ok(s) => s,
+    .Err(_) => return .Err((400, "invalid method"))
+  }
+  if !is_valid_token(method) {
+    return .Err((400, "invalid method"))
+  }
+  let target = match bytes_to_str_slice(head, sp1 + 1, sp2) {
+    .Ok(s) => s,
+    .Err(_) => return .Err((400, "invalid target"))
+  }
+  if !is_valid_target(target) {
+    return .Err((400, "invalid target"))
+  }
+  let version = match bytes_to_str_slice(head, sp2 + 1, line_end) {
+    .Ok(s) => s,
+    .Err(_) => return .Err((400, "invalid version"))
+  }
+  if version != "HTTP/1.1" && version != "HTTP/1.0" {
+    return .Err((400, "unsupported HTTP version"))
+  }
+
+  let mut cl_opt: Option[Int] = .None
+  let mut saw_te = false
+  let mut is_chunked = false
+  let mut hdr_count = 0
+  let mut err_opt: Option[(Int, String)] = .None
+
+  let headers = Map[String, String].build { m =>
+    let mut pos = line_end + 2
+    while pos < head.len {
+      let next_eol = find_crlf(head, pos, head.len)
+      let eol = if next_eol < 0 { head.len } else { next_eol }
+      if eol == pos {
+        break
+      }
+      hdr_count = hdr_count + 1
+      if hdr_count > cfg.max_headers {
+        err_opt = .Some((431, "too many headers"))
+        break
+      }
+      let colon = find_byte(head, pos, eol, 58)
+      if colon <= pos {
+        err_opt = .Some((400, "malformed header"))
+        break
+      }
+      let raw_name = match bytes_to_str_slice(head, pos, colon) {
+        .Ok(s) => s,
+        .Err(_) => {
+          err_opt = .Some((400, "invalid header name"))
+          break
+        }
+      }
+      if !is_valid_header_name(raw_name) {
+        err_opt = .Some((400, "invalid header name"))
+        break
+      }
+      let name = ascii_lower(raw_name)
+      let (vs, ve) = trim_ows(head, colon + 1, eol)
+      let val_s = match bytes_to_str_slice(head, vs, ve) {
+        .Ok(s) => s,
+        .Err(_) => {
+          err_opt = .Some((400, "invalid header value"))
+          break
+        }
+      }
+      if has_ctl_or_crlf(val_s) {
+        err_opt = .Some((400, "invalid header value"))
+        break
+      }
+      if name == "content-length" {
+        match parse_nonneg_int(val_s) {
+          .None => {
+            err_opt = .Some((400, "invalid Content-Length"))
+            break
+          },
+          .Some(n) => {
+            match cl_opt {
+              .Some(prev) => {
+                if prev != n {
+                  err_opt = .Some((400, "conflicting Content-Length"))
+                  break
+                }
+              },
+              .None => { cl_opt = .Some(n) }
+            }
+          }
+        }
+      } else if name == "transfer-encoding" {
+        if saw_te {
+          err_opt = .Some((400, "duplicate Transfer-Encoding"))
+          break
+        }
+        saw_te = true
+        match parse_transfer_encoding_chunked(val_s) {
+          .Ok(_) => { is_chunked = true },
+          .Err(msg) => {
+            err_opt = .Some((400, msg))
+            break
+          }
+        }
+      }
+      let _ = m.insert(name, val_s)
+      if next_eol < 0 { break }
+      pos = next_eol + 2
+    }
+  }
+
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if saw_te {
+    match cl_opt {
+      .Some(_) => return .Err((400, "conflicting Transfer-Encoding and Content-Length")),
+      .None => unit
+    }
+  }
+  match cl_opt {
+    .Some(n) => {
+      if n > cfg.max_body_bytes {
+        return .Err((413, "payload too large"))
+      }
+    },
+    .None => unit
+  }
+  let conn_val = match headers.get("connection") {
+    .Some(v) => v,
+    .None => ""
+  }
+  let keep_alive = if version == "HTTP/1.1" {
+    !has_header_token(conn_val, "close")
+  } else {
+    has_header_token(conn_val, "keep-alive")
+  }
+  .Ok(ParsedHead(method, target, version, headers, cl_opt, is_chunked, keep_alive))
+}
+
+/* Incremental O(n) RFC 9112 chunked transfer decoder (pure / {}, zero O(n^2) re-parsing).
+   Stages: 0=size_line, 1=chunk_data, 2=chunk_crlf, 3=trailers, 4=done. */
+record ChunkedState(
+  stage: Int,
+  rem: Int,
+  decoded: GrowBuf,
+  line_buf: Bytes,
+  trailer_bytes: Int,
+  max_body: Int,
+  max_trailers: Int
+)
+
+fn chunked_init(max_body: Int, max_trailers: Int) -> ChunkedState / {} =
+  ChunkedState(0, 0, growbuf_new(), Bytes.empty(), 0, max_body, max_trailers)
+
+/* Feed [incoming] bytes; returns:
+   - .Ok((next_state, .Some((body, leftover)))) when complete
+   - .Ok((next_state, .None)) when more bytes are needed
+   - .Err((http_status, msg)) on malformed or oversized input */
+fn chunked_feed(
+  st: ChunkedState,
+  incoming: Bytes
+) -> Result[(ChunkedState, Option[(Bytes, Bytes)]), (Int, String)] / {} {
+  let mut stage = st.stage
+  let mut rem = st.rem
+  let mut decoded = st.decoded
+  let mut line_buf = st.line_buf
+  let mut trailer_bytes = st.trailer_bytes
+  let max_body = st.max_body
+  let max_trailers = st.max_trailers
+  let mut pos = 0
+  let n = incoming.len
+
+  while stage < 4 {
+    if stage == 0 {
+      /* Accumulate chunk-size line up to CRLF (max 1024 bytes). */
+      let mut found_lf = -1
+      let mut scan = pos
+      while scan < n {
+        if incoming.byte_at(scan) == 10 {
+          found_lf = scan
+          break
+        }
+        scan = scan + 1
+      }
+      if found_lf < 0 {
+        let piece = incoming[pos..<n]
+        if line_buf.len + piece.len > 1024 {
+          return .Err((400, "chunk size line too long"))
+        }
+        line_buf = bytes_concat(line_buf, piece)
+        pos = n
+        break
+      }
+      let seg = incoming[pos..<(found_lf + 1)]
+      if line_buf.len + seg.len > 1024 {
+        return .Err((400, "chunk size line too long"))
+      }
+      let full_line = if line_buf.len == 0 { seg } else { bytes_concat(line_buf, seg) }
+      line_buf = Bytes.empty()
+      pos = found_lf + 1
+      if full_line.len < 2 || full_line.byte_at(full_line.len - 2) != 13 {
+        return .Err((400, "malformed chunk size line"))
+      }
+      let sz = match parse_hex_int(full_line, 0, full_line.len - 2) {
+        .Some(v) => v,
+        .None => return .Err((400, "invalid chunk size"))
+      }
+      if sz == 0 {
+        stage = 3
+      } else {
+        if decoded.total + sz > max_body {
+          return .Err((413, "payload too large"))
+        }
+        rem = sz
+        stage = 1
+      }
+    } else if stage == 1 {
+      let avail = n - pos
+      if avail <= 0 { break }
+      let take = if avail < rem { avail } else { rem }
+      decoded = growbuf_push(decoded, incoming[pos..<(pos + take)])
+      pos = pos + take
+      rem = rem - take
+      if rem == 0 {
+        stage = 2
+      }
+    } else if stage == 2 {
+      /* Consume exactly 2 bytes "\r\n" after chunk payload, even if split across reads. */
+      let avail = n - pos
+      if avail <= 0 { break }
+      let need = 2 - line_buf.len
+      let take = if avail < need { avail } else { need }
+      line_buf = bytes_concat(line_buf, incoming[pos..<(pos + take)])
+      pos = pos + take
+      if line_buf.len < 2 { break }
+      if line_buf.byte_at(0) != 13 || line_buf.byte_at(1) != 10 {
+        return .Err((400, "missing chunk CRLF"))
+      }
+      line_buf = Bytes.empty()
+      stage = 0
+    } else if stage == 3 {
+      /* Consume optional trailers until empty CRLF line, bounded by max_trailers. */
+      let mut found_lf = -1
+      let mut scan = pos
+      while scan < n {
+        if incoming.byte_at(scan) == 10 {
+          found_lf = scan
+          break
+        }
+        scan = scan + 1
+      }
+      if found_lf < 0 {
+        let piece = incoming[pos..<n]
+        if trailer_bytes + line_buf.len + piece.len > max_trailers {
+          return .Err((431, "chunk trailers too large"))
+        }
+        line_buf = bytes_concat(line_buf, piece)
+        pos = n
+        break
+      }
+      let seg = incoming[pos..<(found_lf + 1)]
+      let full_line = if line_buf.len == 0 { seg } else { bytes_concat(line_buf, seg) }
+      line_buf = Bytes.empty()
+      pos = found_lf + 1
+      trailer_bytes = trailer_bytes + full_line.len
+      if trailer_bytes > max_trailers {
+        return .Err((431, "chunk trailers too large"))
+      }
+      if full_line.len < 2 || full_line.byte_at(full_line.len - 2) != 13 {
+        return .Err((400, "malformed chunk trailer"))
+      }
+      if full_line.len == 2 {
+        stage = 4
+      }
+    }
+  }
+
+  let next_st = ChunkedState(stage, rem, decoded, line_buf, trailer_bytes, max_body, max_trailers)
+  if stage == 4 {
+    let leftover = if pos < n { incoming[pos..<n] } else { Bytes.empty() }
+    .Ok((next_st, .Some((growbuf_to_bytes(decoded), leftover))))
+  } else {
+    .Ok((next_st, .None))
+  }
+}
+
+fn try_decode_chunked(buf: Bytes, max_body: Int) -> Result[Option[(Bytes, Int)], (Int, String)] / {} {
+  let st0 = chunked_init(max_body, 65536)
+  let (_, done_opt) = chunked_feed(st0, buf)?
+  match done_opt {
+    .None => .Ok(.None),
+    .Some((body, leftover)) => .Ok(.Some((body, buf.len - leftover.len)))
+  }
+}
+
+pub fn parse_request(raw: Bytes, cfg: ServerConfig) -> Result[Request, (Int, String)] / {} {
+  let hend = find_header_end(raw)
+  if hend < 0 {
+    if raw.len > cfg.max_header_bytes {
+      return .Err((431, "headers too large"))
+    }
+    return .Err((400, "incomplete HTTP headers"))
+  }
+  if hend > cfg.max_header_bytes {
+    return .Err((431, "headers too large"))
+  }
+  let head_bytes = bytes_slice(raw, 0, hend + 2)
+  let ph = parse_request_head(head_bytes, cfg)?
+  let rest = bytes_slice(raw, hend + 4, raw.len)
+  let body = if ph.is_chunked {
+    match try_decode_chunked(rest, cfg.max_body_bytes)? {
+      .Some((b, _)) => b,
+      .None => return .Err((400, "incomplete chunked body"))
+    }
+  } else {
+    match ph.content_length {
+      .None => Bytes.empty(),
+      .Some(n) => {
+        if rest.len < n {
+          return .Err((400, "incomplete request body"))
+        }
+        bytes_slice(rest, 0, n)
+      }
+    }
+  }
+  let (path, qs) = split_target(ph.target)
+  let query = parse_query(qs)
+  let empty_params = Map[String, String].build { _ => unit }
+  .Ok(Request(ph.method, ph.target, path, qs, query, empty_params, ph.headers, body))
+}
+
+fn is_bodyless_status(status: Int) -> Bool / {} {
+  (status >= 100 && status < 200) || status == 204 || status == 304
+}
+
+pub fn serialize_response(method: String, resp: Response, keep_alive: Bool) -> Bytes / {} {
+  let safe_status = if resp.status >= 100 && resp.status <= 599 { resp.status } else { 500 }
+  let safe_reason = if resp.status != safe_status || has_ctl_or_crlf(resp.reason) {
+    reason_phrase(safe_status)
+  } else {
+    resp.reason
+  }
+  let no_body_status = is_bodyless_status(safe_status)
+  let is_head = method == "HEAD"
+  let omit_cl = (safe_status >= 100 && safe_status < 200) || safe_status == 204
+  Bytes.build { b =>
+    b.push_string("HTTP/1.1 ${safe_status} ${safe_reason}\r\n")
+    let entries = resp.headers.entries()
+    let mut i = 0
+    while i < entries.len {
+      match entries.get(i) {
+        .Some((k, v)) => {
+          let lk = ascii_lower(k)
+          if lk != "content-length" && lk != "connection" && lk != "transfer-encoding" &&
+             is_valid_header_name(lk) && !has_ctl_or_crlf(v) {
+            b.push_string("${lk}: ${v}\r\n")
+          }
+        },
+        .None => unit
+      }
+      i = i + 1
+    }
+    if !omit_cl {
+      b.push_string("content-length: ${resp.body.len}\r\n")
+    }
+    if keep_alive {
+      b.push_string("connection: keep-alive\r\n")
+    } else {
+      b.push_string("connection: close\r\n")
+    }
+    b.push_string("\r\n")
+    if !no_body_status && !is_head && resp.body.len > 0 {
+      resp.body.with_slice(0..<resp.body.len) { sl => b.push_slice(sl) }
+    }
+  }
+}
+
+/* ============================================================================
+ * Cancellable Deadline-Bounded Socket Connect, Read & Write
+ * ============================================================================ */
+
+fn now_ms() -> Int / IO = io.monotonic_ns() / 1000000
+
+fn remaining_ms(deadline_ms: Int) -> Int / IO {
+  if deadline_ms <= 0 { return 0 }
+  let rem = deadline_ms - now_ms()
+  if rem <= 0 { -1 } else { rem }
+}
+
+fn connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result[Int, String] / {IO, Async, Mut} {
+  if timeout_ms <= 0 {
+    return await net.tcp_connect(host, port)
+  }
+  let res_ch = Channel[Result[Int, String]].new()
+  await async.scope { _ =>
+    let connector = await async.spawn {
+      let r = await net.tcp_connect(host, port)
+      await res_ch.send(r)
+      unit
+    }
+    let timer = await async.spawn {
+      let _ = await net.sleep_ms(timeout_ms)
+      await res_ch.send(.Err("timeout"))
+      unit
+    }
+    let first = match await res_ch.recv() {
+      .Some(r) => r,
+      .None => .Err("closed")
+    }
+    connector.cancel()
+    timer.cancel()
+    let _ = recover { await connector.join() }
+    res_ch.close()
+    loop {
+      match await res_ch.recv() {
+        .None => break,
+        .Some(.Ok(extra_fd)) => { let _ = snet.TcpStream(extra_fd).close() },
+        .Some(.Err(_)) => unit
+      }
+    }
+    first
+  }
+}
+
+fn read_chunk_timeout(stream_id: Int, max_bytes: Int, timeout_ms: Int) -> Result[Bytes, String] / {IO, Async, Mut} {
+  if timeout_ms <= 0 {
+    return await net.tcp_read(stream_id, max_bytes)
+  }
+  let res_ch = Channel[Result[Bytes, String]].new()
+  await async.scope { _ =>
+    let reader = await async.spawn {
+      let r = await net.tcp_read(stream_id, max_bytes)
+      await res_ch.send(r)
+      unit
+    }
+    let timer = await async.spawn {
+      let _ = await net.sleep_ms(timeout_ms)
+      await res_ch.send(.Err("timeout"))
+      unit
+    }
+    let first = match await res_ch.recv() {
+      .Some(r) => r,
+      .None => .Err("closed")
+    }
+    reader.cancel()
+    timer.cancel()
+    first
+  }
+}
+
+fn write_all_timeout(stream: snet.TcpStream, data: Bytes, timeout_ms: Int) -> Result[Unit, String] / {IO, Async, Mut} {
+  if timeout_ms <= 0 {
+    return await stream.write_all(data)
+  }
+  let res_ch = Channel[Result[Unit, String]].new()
+  await async.scope { _ =>
+    let writer = await async.spawn {
+      let r = await stream.write_all(data)
+      await res_ch.send(r)
+      unit
+    }
+    let timer = await async.spawn {
+      let _ = await net.sleep_ms(timeout_ms)
+      await res_ch.send(.Err("timeout"))
+      unit
+    }
+    let first = match await res_ch.recv() {
+      .Some(r) => r,
+      .None => .Err("closed")
+    }
+    writer.cancel()
+    timer.cancel()
+    first
+  }
+}
+
+/* ============================================================================
+ * Fixed Worker-Pool Keep-Alive HTTP/1.1 Server
+ * ============================================================================ */
+
+fn send_http_error(stream: snet.TcpStream, status: Int, msg: String, timeout_ms: Int) -> Unit / {IO, Async, Mut} {
+  let wire = serialize_response("GET", text(status, msg), false)
+  let _ = await write_all_timeout(stream, wire, timeout_ms)
+  unit
+}
+
+fn handle_connection(
+  stream: snet.TcpStream,
+  cfg: ServerConfig,
+  handler: Sendable fn(Request) -> Response / {IO, Async, Mut}
+) -> Unit / {IO, Async, Mut} {
+  defer { let _ = stream.close() }
+  let _ = stream.set_nodelay(true)
+  let mut buf = Bytes.empty()
+  let mut req_count = 0
+
+  loop {
+    /* 1. Idle keep-alive wait for first byte of request (when buffer is empty),
+          then enforce a total per-request deadline across headers + full body. */
+    let has_timeout = cfg.read_timeout_ms > 0
+    if buf.len == 0 {
+      let first_chunk = match await read_chunk_timeout(stream.handle, 8192, cfg.read_timeout_ms) {
+        .Ok(b) => b,
+        .Err(_) => return unit
+      }
+      if first_chunk.len == 0 {
+        return unit
+      }
+      buf = first_chunk
+    }
+    req_count = req_count + 1
+    let req_deadline = if has_timeout { now_ms() + cfg.read_timeout_ms } else { 0 }
+
+    /* Read until CRLFCRLF using incremental scan cursor and GrowBuf. */
+    let mut head_gb = growbuf_push(growbuf_new(), buf)
+    let mut hend = find_header_end(buf)
+    let mut scan_from = if buf.len > 3 { buf.len - 3 } else { 0 }
+    let mut head_flat = buf
+    while hend < 0 {
+      if head_gb.total > cfg.max_header_bytes {
+        await send_http_error(stream, 431, "Request Header Fields Too Large", cfg.read_timeout_ms)
+        return unit
+      }
+      let rem_t = remaining_ms(req_deadline)
+      if rem_t < 0 {
+        await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+        return unit
+      }
+      let chunk = match await read_chunk_timeout(stream.handle, 8192, rem_t) {
+        .Ok(b) => b,
+        .Err(e) => {
+          if e == "timeout" {
+            await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+          }
+          return unit
+        }
+      }
+      if chunk.len == 0 {
+        return unit
+      }
+      let prev_len = head_gb.total
+      head_gb = growbuf_push(head_gb, chunk)
+      head_flat = growbuf_to_bytes(head_gb)
+      scan_from = if prev_len > 3 { prev_len - 3 } else { 0 }
+      hend = find_header_end_from(head_flat, scan_from)
+    }
+    if hend > cfg.max_header_bytes {
+      await send_http_error(stream, 431, "Request Header Fields Too Large", cfg.read_timeout_ms)
+      return unit
+    }
+
+    let head_bytes = bytes_slice(head_flat, 0, hend + 2)
+    let ph = match parse_request_head(head_bytes, cfg) {
+      .Ok(h) => h,
+      .Err((code, msg)) => {
+        await send_http_error(stream, code, msg, cfg.read_timeout_ms)
+        return unit
+      }
+    }
+    buf = bytes_slice(head_flat, hend + 4, head_flat.len)
+
+    /* 2. Read request body (incremental chunked or amortized O(1) Content-Length) */
+    let mut body = Bytes.empty()
+    if ph.is_chunked {
+      let mut cst = chunked_init(cfg.max_body_bytes, cfg.max_header_bytes)
+      let mut feed_in = buf
+      buf = Bytes.empty()
+      loop {
+        match chunked_feed(cst, feed_in) {
+          .Ok((nst, .Some((decoded, leftover)))) => {
+            let _ = nst
+            body = decoded
+            buf = leftover
+            break
+          },
+          .Ok((nst, .None)) => {
+            cst = nst
+            let rem_t = remaining_ms(req_deadline)
+            if rem_t < 0 {
+              await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+              return unit
+            }
+            let chunk = match await read_chunk_timeout(stream.handle, 16384, rem_t) {
+              .Ok(b) => b,
+              .Err(e) => {
+                if e == "timeout" {
+                  await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+                }
+                return unit
+              }
+            }
+            if chunk.len == 0 {
+              await send_http_error(stream, 400, "Incomplete Chunked Body", cfg.read_timeout_ms)
+              return unit
+            }
+            feed_in = chunk
+          },
+          .Err((code, msg)) => {
+            await send_http_error(stream, code, msg, cfg.read_timeout_ms)
+            return unit
+          }
+        }
+      }
+    } else {
+      match ph.content_length {
+        .None => unit,
+        .Some(need) => {
+          if buf.len >= need {
+            body = bytes_slice(buf, 0, need)
+            buf = bytes_slice(buf, need, buf.len)
+          } else {
+            let mut body_gb = growbuf_push(growbuf_new(), buf)
+            buf = Bytes.empty()
+            while body_gb.total < need {
+              let rem_t = remaining_ms(req_deadline)
+              if rem_t < 0 {
+                await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+                return unit
+              }
+              let rem_b = need - body_gb.total
+              let ask = if rem_b > 65536 { 65536 } else { rem_b }
+              let chunk = match await read_chunk_timeout(stream.handle, ask, rem_t) {
+                .Ok(b) => b,
+                .Err(e) => {
+                  if e == "timeout" {
+                    await send_http_error(stream, 408, "Request Timeout", cfg.read_timeout_ms)
+                  }
+                  return unit
+                }
+              }
+              if chunk.len == 0 {
+                return unit
+              }
+              if chunk.len > rem_b {
+                body_gb = growbuf_push(body_gb, bytes_slice(chunk, 0, rem_b))
+                buf = bytes_slice(chunk, rem_b, chunk.len)
+              } else {
+                body_gb = growbuf_push(body_gb, chunk)
+              }
+            }
+            body = growbuf_to_bytes(body_gb)
+          }
+        }
+      }
+    }
+
+    let (path, qs) = split_target(ph.target)
+    let req = Request(
+      ph.method,
+      ph.target,
+      path,
+      qs,
+      parse_query(qs),
+      Map[String, String].build { _ => unit },
+      ph.headers,
+      body
+    )
+
+    /* 3. Invoke user handler inside its own structured scope under cancellation-preserving recover */
+    let resp = match recover { await async.scope { _ => await handler(req) } } {
+      .Ok(r) => r,
+      .Err(f) => {
+        if f.primary == "cancelled" {
+          panic("cancelled")
+        }
+        internal_error("Internal Server Error")
+      }
+    }
+
+    let wire = serialize_response(ph.method, resp, ph.keep_alive)
+    match await write_all_timeout(stream, wire, cfg.read_timeout_ms) {
+      .Ok(_) => unit,
+      .Err(_) => return unit
+    }
+    if !ph.keep_alive {
+      return unit
+    }
+  }
+}
+
+pub fn serve_until(
+  listener: snet.TcpListener,
+  shutdown: Channel[Unit],
+  cfg: ServerConfig,
+  handler: Sendable fn(Request) -> Response / {IO, Async, Mut}
+) -> Result[Unit, String] / {IO, Async, Mut} {
+  let workers = if cfg.worker_count <= 0 { 1 } else if cfg.worker_count > 256 { 256 } else { cfg.worker_count }
+  let max_queued = if workers * 4 < 16 { 16 } else if workers * 4 > 1024 { 1024 } else { workers * 4 }
+  let conn_ch = Channel[snet.TcpStream].new()
+  let queued_conns = Atomic[Int].new(0)
+  let stopping = Atomic[Bool].new(false)
+  let active_workers = Atomic[Int].new(workers)
+  let workers_done = Channel[Unit].new()
+
+  await async.scope { _ =>
+    let mut w = 0
+    while w < workers {
+      let _ = await async.spawn {
+        defer {
+          if active_workers.fetch_add(-1) == 1 {
+            workers_done.close()
+          }
+        }
+        loop {
+          match await conn_ch.recv() {
+            .None => break,
+            .Some(stream) => {
+              let _ = queued_conns.fetch_add(-1)
+              await handle_connection(stream, cfg, handler)
+            }
+          }
+        }
+        unit
+      }
+      w = w + 1
+    }
+
+    let _watcher = await async.spawn {
+      let _ = await shutdown.recv()
+      stopping.store(true)
+      let _ = listener.close()
+      conn_ch.close()
+      unit
+    }
+
+    let mut accept_err: Option[String] = .None
+    loop {
+      match await net.tcp_accept(listener.handle) {
+        .Ok((fd, _, _)) => {
+          let stream = snet.TcpStream(fd)
+          if stopping.load() {
+            let _ = stream.close()
+            break
+          }
+          /* Bounded accept queue: drop excess connections immediately instead of growing unboundedly. */
+          let cur_q = queued_conns.fetch_add(1)
+          if cur_q >= max_queued {
+            let _ = queued_conns.fetch_add(-1)
+            let _ = stream.close()
+            continue
+          }
+          let handed_off = Atomic[Bool].new(false)
+          defer {
+            if !handed_off.load() {
+              let _ = queued_conns.fetch_add(-1)
+              let _ = stream.close()
+            }
+          }
+          match recover { await conn_ch.send(stream) } {
+            .Ok(_) => { handed_off.store(true) },
+            .Err(f) => {
+              if f.primary == "cancelled" {
+                panic("cancelled")
+              }
+              break
+            }
+          }
+        },
+        .Err(e) => {
+          if stopping.load() {
+            break
+          }
+          if e == "reset" {
+            continue
+          }
+          accept_err = .Some(e)
+          break
+        }
+      }
+    }
+
+    conn_ch.close()
+    /* Drain any unconsumed queued streams on shutdown */
+    loop {
+      match await conn_ch.recv() {
+        .Some(leftover) => {
+          let _ = queued_conns.fetch_add(-1)
+          let _ = leftover.close()
+        },
+        .None => break
+      }
+    }
+
+    /* Wait up to cfg.shutdown_grace_ms for in-flight workers to finish cleanly */
+    if active_workers.load() > 0 && cfg.shutdown_grace_ms > 0 {
+      let grace_ch = Channel[Unit].new()
+      await async.scope { _ =>
+        let t_join = await async.spawn {
+          let _ = await workers_done.recv()
+          await grace_ch.send(unit)
+        }
+        let t_timer = await async.spawn {
+          let _ = await net.sleep_ms(cfg.shutdown_grace_ms)
+          await grace_ch.send(unit)
+        }
+        let _ = await grace_ch.recv()
+        t_join.cancel()
+        t_timer.cancel()
+        unit
+      }
+    }
+    match accept_err {
+      .Some(e) => .Err(e),
+      .None => .Ok(unit)
+    }
+  }
+}
+
+pub fn serve(
+  host: String,
+  port: Int,
+  handler: Sendable fn(Request) -> Response / {IO, Async, Mut}
+) -> Result[Unit, String] / {IO, Async, Mut} {
+  let lfd = await net.tcp_listen(host, port)?
+  let listener = snet.TcpListener(lfd)
+  defer { let _ = listener.close() }
+  let shutdown = Channel[Unit].new()
+  await serve_until(listener, shutdown, default_config(), handler)
+}
+
+/* ============================================================================
+ * Async HTTP/1.1 Client
+ * ============================================================================ */
+
+fn parse_response_head(head: Bytes) -> Result[(Int, String, Map[String, String], Option[Int], Bool), String] / {} {
+  let eol = find_crlf(head, 0, head.len)
+  if eol < 0 { return .Err("malformed status line") }
+  let sp1 = find_byte(head, 0, eol, 32)
+  if sp1 <= 0 { return .Err("malformed status line") }
+  let ver = bytes_to_str_slice(head, 0, sp1)?
+  if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+    return .Err("unsupported HTTP response version")
+  }
+  let sp2 = find_byte(head, sp1 + 1, eol, 32)
+  let code_end = if sp2 < 0 { eol } else { sp2 }
+  let code_str = bytes_to_str_slice(head, sp1 + 1, code_end)?
+  if code_str.bytes().len != 3 {
+    return .Err("invalid status code")
+  }
+  let status = match parse_nonneg_int(code_str) {
+    .Some(n) if n >= 100 && n <= 599 => n,
+    _ => return .Err("invalid status code")
+  }
+  let reason = if sp2 < 0 {
+    reason_phrase(status)
+  } else {
+    match bytes_to_str_slice(head, sp2 + 1, eol) {
+      .Ok(r) => {
+        if has_ctl_or_crlf(r) { return .Err("invalid status reason phrase") }
+        r
+      },
+      .Err(_) => return .Err("invalid status reason phrase")
+    }
+  }
+  let mut cl_opt: Option[Int] = .None
+  let mut saw_te = false
+  let mut is_chunked = false
+  let mut hdr_count = 0
+  let mut err_opt: Option[String] = .None
+  let headers = Map[String, String].build { m =>
+    let mut pos = eol + 2
+    while pos < head.len {
+      let next_eol = find_crlf(head, pos, head.len)
+      let line_stop = if next_eol < 0 { head.len } else { next_eol }
+      if line_stop == pos { break }
+      hdr_count = hdr_count + 1
+      if hdr_count > 200 {
+        err_opt = .Some("too many response headers")
+        break
+      }
+      let colon = find_byte(head, pos, line_stop, 58)
+      if colon <= pos {
+        err_opt = .Some("malformed response header")
+        break
+      }
+      let rn = match bytes_to_str_slice(head, pos, colon) {
+        .Ok(s) => s,
+        .Err(_) => {
+          err_opt = .Some("invalid response header name")
+          break
+        }
+      }
+      if !is_valid_header_name(rn) {
+        err_opt = .Some("invalid response header name")
+        break
+      }
+      let name = ascii_lower(rn)
+      let (vs, ve) = trim_ows(head, colon + 1, line_stop)
+      let v = match bytes_to_str_slice(head, vs, ve) {
+        .Ok(s) => s,
+        .Err(_) => {
+          err_opt = .Some("invalid response header value")
+          break
+        }
+      }
+      if has_ctl_or_crlf(v) {
+        err_opt = .Some("invalid response header value")
+        break
+      }
+      if name == "content-length" {
+        match parse_nonneg_int(v) {
+          .None => {
+            err_opt = .Some("invalid response Content-Length")
+            break
+          },
+          .Some(n) => {
+            match cl_opt {
+              .Some(prev) => {
+                if prev != n {
+                  err_opt = .Some("conflicting response Content-Length")
+                  break
+                }
+              },
+              .None => { cl_opt = .Some(n) }
+            }
+          }
+        }
+      } else if name == "transfer-encoding" {
+        if saw_te {
+          err_opt = .Some("duplicate response Transfer-Encoding")
+          break
+        }
+        saw_te = true
+        match parse_transfer_encoding_chunked(v) {
+          .Ok(_) => { is_chunked = true },
+          .Err(msg) => {
+            err_opt = .Some(msg)
+            break
+          }
+        }
+      }
+      let _ = m.insert(name, v)
+      if next_eol < 0 { break }
+      pos = next_eol + 2
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if saw_te {
+    match cl_opt {
+      .Some(_) => return .Err("conflicting Transfer-Encoding and Content-Length in response"),
+      .None => unit
+    }
+  }
+  .Ok((status, reason, headers, cl_opt, is_chunked))
+}
+
+pub fn request_with_timeout(
+  host: String,
+  port: Int,
+  method: String,
+  target: String,
+  headers: Map[String, String],
+  body: Bytes,
+  timeout_ms: Int
+) -> Result[Response, String] / {IO, Async, Mut} {
+  if !is_valid_token(method) {
+    return .Err("invalid HTTP method")
+  }
+  if !is_valid_target(target) {
+    return .Err("invalid request target")
+  }
+  if host == "" || has_ctl_or_crlf(host) {
+    return .Err("invalid host")
+  }
+  let req_entries = headers.entries()
+  let mut hi = 0
+  while hi < req_entries.len {
+    match req_entries.get(hi) {
+      .Some((k, v)) => {
+        let lk = ascii_lower(k)
+        if lk == "transfer-encoding" {
+          return .Err("caller-supplied transfer-encoding not supported")
+        }
+        if !is_valid_header_name(lk) || has_ctl_or_crlf(v) {
+          return .Err("invalid request header")
+        }
+      },
+      .None => unit
+    }
+    hi = hi + 1
+  }
+
+  let deadline_ms = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  let conn_t = remaining_ms(deadline_ms)
+  if conn_t < 0 { return .Err("timeout") }
+  let sfd = await connect_timeout(host, port, conn_t)?
+  let stream = snet.TcpStream(sfd)
+  defer { let _ = stream.close() }
+  let _ = stream.set_nodelay(true)
+
+  let req_wire = Bytes.build { b =>
+    b.push_string("${method} ${target} HTTP/1.1\r\n")
+    let mut has_host = false
+    let mut i = 0
+    while i < req_entries.len {
+      match req_entries.get(i) {
+        .Some((k, v)) => {
+          let lk = ascii_lower(k)
+          if lk == "host" { has_host = true }
+          if lk != "content-length" && lk != "connection" && lk != "transfer-encoding" {
+            b.push_string("${lk}: ${v}\r\n")
+          }
+        },
+        .None => unit
+      }
+      i = i + 1
+    }
+    if !has_host {
+      if str_contains(host, ":") {
+        b.push_string("host: [${host}]:${port}\r\n")
+      } else {
+        b.push_string("host: ${host}:${port}\r\n")
+      }
+    }
+    if body.len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+      b.push_string("content-length: ${body.len}\r\n")
+    }
+    b.push_string("connection: close\r\n\r\n")
+    if body.len > 0 {
+      body.with_slice(0..<body.len) { sl => b.push_slice(sl) }
+    }
+  }
+
+  let write_t = remaining_ms(deadline_ms)
+  if write_t < 0 { return .Err("timeout") }
+  await write_all_timeout(stream, req_wire, write_t)?
+
+  let max_resp = 16777216
+  let mut buf = Bytes.empty()
+  let mut status = 0
+  let mut reason = ""
+  let mut resp_headers = Map[String, String].build { _ => unit }
+  let mut cl_opt: Option[Int] = .None
+  let mut is_chunked = false
+
+  /* Consume any 1xx informational responses (e.g., 100 Continue) before the final response */
+  let mut interim_count = 0
+  loop {
+    let mut head_gb = growbuf_push(growbuf_new(), buf)
+    let mut head_flat = buf
+    let mut hend = find_header_end(buf)
+    while hend < 0 {
+      let rt = remaining_ms(deadline_ms)
+      if rt < 0 { return .Err("timeout") }
+      let chunk = await read_chunk_timeout(stream.handle, 8192, rt)?
+      if chunk.len == 0 {
+        return .Err("unexpected EOF reading response headers")
+      }
+      let prev_len = head_gb.total
+      head_gb = growbuf_push(head_gb, chunk)
+      if head_gb.total > 131072 {
+        return .Err("response headers too large")
+      }
+      head_flat = growbuf_to_bytes(head_gb)
+      let scan_from = if prev_len > 3 { prev_len - 3 } else { 0 }
+      hend = find_header_end_from(head_flat, scan_from)
+    }
+
+    let (st, rsn, hdrs, cl, chk) =
+      parse_response_head(bytes_slice(head_flat, 0, hend + 2))?
+    buf = bytes_slice(head_flat, hend + 4, head_flat.len)
+    status = st
+    reason = rsn
+    resp_headers = hdrs
+    cl_opt = cl
+    is_chunked = chk
+    if status >= 100 && status < 200 && status != 101 {
+      interim_count = interim_count + 1
+      if interim_count > 8 {
+        return .Err("too many informational responses")
+      }
+      continue
+    }
+    break
+  }
+
+  if method == "HEAD" || is_bodyless_status(status) {
+    return .Ok(Response(status, reason, resp_headers, Bytes.empty()))
+  }
+
+  if is_chunked {
+    let mut cst = chunked_init(max_resp, 131072)
+    let mut feed_in = buf
+    loop {
+      match chunked_feed(cst, feed_in) {
+        .Ok((nst, .Some((decoded, _)))) => {
+          let _ = nst
+          return .Ok(Response(status, reason, resp_headers, decoded))
+        },
+        .Ok((nst, .None)) => {
+          cst = nst
+          let rt = remaining_ms(deadline_ms)
+          if rt < 0 { return .Err("timeout") }
+          let chunk = await read_chunk_timeout(stream.handle, 16384, rt)?
+          if chunk.len == 0 {
+            return .Err("unexpected EOF reading chunked response")
+          }
+          feed_in = chunk
+        },
+        .Err((_, msg)) => return .Err(msg)
+      }
+    }
+  }
+
+  match cl_opt {
+    .Some(need) => {
+      if need > max_resp {
+        return .Err("response body too large")
+      }
+      if buf.len >= need {
+        return .Ok(Response(status, reason, resp_headers, bytes_slice(buf, 0, need)))
+      }
+      let mut body_gb = growbuf_push(growbuf_new(), buf)
+      while body_gb.total < need {
+        let rt = remaining_ms(deadline_ms)
+        if rt < 0 { return .Err("timeout") }
+        let rem_b = need - body_gb.total
+        let ask = if rem_b > 65536 { 65536 } else { rem_b }
+        let chunk = await read_chunk_timeout(stream.handle, ask, rt)?
+        if chunk.len == 0 {
+          return .Err("unexpected EOF reading response body")
+        }
+        if chunk.len > rem_b {
+          body_gb = growbuf_push(body_gb, bytes_slice(chunk, 0, rem_b))
+        } else {
+          body_gb = growbuf_push(body_gb, chunk)
+        }
+      }
+      .Ok(Response(status, reason, resp_headers, growbuf_to_bytes(body_gb)))
+    },
+    .None => {
+      let mut body_gb = growbuf_push(growbuf_new(), buf)
+      if body_gb.total > max_resp {
+        return .Err("response body too large")
+      }
+      loop {
+        let rt = remaining_ms(deadline_ms)
+        if rt < 0 { return .Err("timeout") }
+        let chunk = await read_chunk_timeout(stream.handle, 16384, rt)?
+        if chunk.len == 0 { break }
+        if body_gb.total + chunk.len > max_resp {
+          return .Err("response body too large")
+        }
+        body_gb = growbuf_push(body_gb, chunk)
+      }
+      .Ok(Response(status, reason, resp_headers, growbuf_to_bytes(body_gb)))
+    }
+  }
+}
+
+pub fn request(
+  host: String,
+  port: Int,
+  method: String,
+  target: String,
+  headers: Map[String, String],
+  body: Bytes
+) -> Result[Response, String] / {IO, Async, Mut} {
+  await request_with_timeout(host, port, method, target, headers, body, 30000)
+}
+
+pub fn get(host: String, port: Int, target: String) -> Result[Response, String] / {IO, Async, Mut} {
+  let empty_h = Map[String, String].build { _ => unit }
+  await request(host, port, "GET", target, empty_h, Bytes.empty())
+}
+
+pub fn post(
+  host: String,
+  port: Int,
+  target: String,
+  content_type: String,
+  body: Bytes
+) -> Result[Response, String] / {IO, Async, Mut} {
+  let hdrs = Map[String, String].build { m =>
+    let _ = m.insert("content-type", content_type)
+  }
+  await request(host, port, "POST", target, hdrs, body)
+}

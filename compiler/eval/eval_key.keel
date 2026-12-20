@@ -1,0 +1,249 @@
+package keel_compiler version "1.0.0"
+module eval.eval_key
+
+import module eval.eval_value as v
+import module ir.ir_rules as rules
+
+// Lookup and insertion order share Entry objects. A snapshot gets fresh
+// entries so replacing an item on the original map cannot change it.
+pub fn create() -> v.Table / Mut =
+  v.Table(MutList[v.Entry].new(), MutMap[Int, List[v.Entry]].new())
+
+fn bucket(t: v.Table, h: Int) -> List[v.Entry] / Mut = match t.buckets.get(h) {
+  .Some(xs) => xs, .None => []
+}
+
+fn add_entry(t: v.Table, h: Int, key: v.Value, item: v.Value) -> Unit / Mut {
+  let e = v.Entry(h, key, item)
+  ignore(t.buckets.insert(h, rules.concat([e], bucket(t, h))))
+  t.ordered.push(e)
+}
+
+pub fn copy(t: v.Table) -> v.Table / Mut {
+  let result = create()
+  let mut i = 0
+  while i < t.ordered.len {
+    let e = t.ordered[i]
+    add_entry(result, e.hash, e.key, e.item)
+    i = i + 1
+  }
+  result
+}
+
+fn remove_entry(t: v.Table, e: v.Entry) -> Unit / Mut {
+  let entries = bucket(t, e.hash)
+  let rest = List[v.Entry].build { out =>
+    entries.for_each(x => if !ref_eq(x, e) { out.push(x) })
+  }
+  if rest.len == 0 {
+    ignore(t.buckets.remove(e.hash))
+  } else {
+    ignore(t.buckets.insert(e.hash, rest))
+  }
+  let mut i = 0
+  while !ref_eq(t.ordered[i], e) { i = i + 1 }
+  while i + 1 < t.ordered.len {
+    t.ordered.set(i, t.ordered[i + 1])
+    i = i + 1
+  }
+  ignore(t.ordered.pop())
+}
+
+fn offset() -> Int / {} = 0xcbf29ce484222325
+
+fn byte(h: Int, b: Int) -> Int / {} = (h ^ (b & 255)).wrapping_mul(0x100000001b3)
+
+fn word(h: Int, n: Int) -> Int / {} {
+  let mut state = h
+  let mut shift = 0
+  while shift < 64 {
+    state = byte(state, n >>> shift)
+    shift = shift + 8
+  }
+  state
+}
+
+pub fn write_int(h: Int, n: Int) -> Int / {} = word(byte(h, 3), n)
+
+fn write_bytes(h: Int, tag: Int, data: Bytes) -> Int / {} {
+  let mut state = word(byte(h, tag), data.len)
+  let mut i = 0
+  while i < data.len {
+    state = byte(state, data[i])
+    i = i + 1
+  }
+  state
+}
+
+pub fn write_view(h: Int, data: Bytes) -> Int / {} = write_bytes(h, 0x42, data)
+
+fn sequence_hash(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  h: Int, tag: Int, xs: List[v.Value]) -> Result[Int, v.EvalFailure] / Mut {
+  let mut state = word(byte(h, tag), xs.len)
+  let mut i = 0
+  while i < xs.len {
+    state = hash(apply, state, xs[i])?
+    i = i + 1
+  }
+  .Ok(state)
+}
+
+// Addition modulo 2^64 makes equality and hash independent of insertion order.
+fn table_hash(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  h: Int, t: v.Table, is_map: Bool) -> Result[Int, v.EvalFailure] / Mut {
+  let mut sum = 0
+  let mut i = 0
+  while i < t.ordered.len {
+    let e = t.ordered[i]
+    let entry = if is_map { hash(apply, word(offset(), e.hash), e.item)? } else { e.hash }
+    sum = sum.wrapping_add(entry)
+    i = i + 1
+  }
+  let tag = if is_map { 0x16 } else { 0x15 }
+  .Ok(word(word(byte(h, tag), t.ordered.len), sum))
+}
+
+fn nominal_hash(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  h: Int, owner: String, key: v.Value) -> Result[Int, v.EvalFailure] / Mut {
+  let state = v.Cell(h)
+  ignore(apply(.VClosure(owner.concat(".hash"), []), [key, .VHashState(state)])?)
+  .Ok(state.value)
+}
+
+pub fn hash(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  h: Int, key: v.Value) -> Result[Int, v.EvalFailure] / Mut = match key {
+  .VUnit => .Ok(byte(h, 1)),
+  .VBool(b) => .Ok(byte(byte(h, 2), if b { 1 } else { 0 })),
+  .VInt(n) => .Ok(write_int(h, n)),
+  .VRune(r) => .Ok(word(byte(h, 5), r)),
+  .VString(s) => .Ok(write_bytes(h, 0x53, s.bytes())),
+  .VBytes(b) => .Ok(write_view(h, b)),
+  .VTuple(xs) => sequence_hash(apply, h, 0x18, xs),
+  .VList(xs) => sequence_hash(apply, h, 0x14, xs.snapshot()),
+  .VVariant("Option", "None", _) => .Ok(byte(h, 0x10)),
+  .VVariant("Option", "Some", xs) => hash(apply, byte(h, 0x11), xs[0]),
+  .VVariant("Result", "Ok", xs) => hash(apply, byte(h, 0x12), xs[0]),
+  .VVariant("Result", "Err", xs) => hash(apply, byte(h, 0x13), xs[0]),
+  .VRecord(owner, _) => nominal_hash(apply, h, owner, key),
+  .VVariant(owner, _, _) => nominal_hash(apply, h, owner, key),
+  .VMap(t) => table_hash(apply, h, t, true),
+  .VSet(t) => table_hash(apply, h, t, false),
+  _ => v.invalid("value has no inherent Hashable")
+}
+
+fn sequence_eq(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  key: Bool, xs: List[v.Value], ys: List[v.Value]) -> Result[Bool, v.EvalFailure] / Mut {
+  if xs.len != ys.len { return .Ok(false) }
+  let mut i = 0
+  while i < xs.len {
+    if !compare_value(apply, key, xs[i], ys[i])? { return .Ok(false) }
+    i = i + 1
+  }
+  .Ok(true)
+}
+
+fn tables_eq(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  key: Bool, values: Bool, x: v.Table, y: v.Table) -> Result[Bool, v.EvalFailure] / Mut {
+  if x.ordered.len != y.ordered.len { return .Ok(false) }
+  let mut i = 0
+  while i < x.ordered.len {
+    let e = x.ordered[i]
+    match lookup(apply, y, e.hash, e.key)? {
+      .None => return .Ok(false),
+      .Some(other) => if values && !compare_value(apply, key, e.item, other.item)? {
+        return .Ok(false)
+      }
+    }
+    i = i + 1
+  }
+  .Ok(true)
+}
+
+fn nominal_eq(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  owner: String, a: v.Value, b: v.Value) -> Result[Bool, v.EvalFailure] / Mut =
+  match apply(.VClosure(owner.concat(".eq"), []), [a, b])? {
+    .VBool(r) => .Ok(r), _ => v.invalid("Eq result")
+  }
+
+// The equality operator is structural. Keys use inherent Eq on nominal values,
+// including those nested inside composite keys and table lookups.
+pub fn compare_value(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  key: Bool, a: v.Value, b: v.Value) -> Result[Bool, v.EvalFailure] / Mut = match (a, b) {
+  (.VUnit, .VUnit) => .Ok(true),
+  (.VBool(x), .VBool(y)) => .Ok(x == y),
+  (.VInt(x), .VInt(y)) => .Ok(x == y),
+  (.VFloat(x), .VFloat(y)) => .Ok(x == y),
+  (.VNaN(_), _) => .Ok(false),
+  (_, .VNaN(_)) => .Ok(false),
+  (.VRune(x), .VRune(y)) => .Ok(x == y),
+  (.VString(x), .VString(y)) => .Ok(x == y),
+  (.VBytes(x), .VBytes(y)) => .Ok(x == y),
+  (.VRange(i, j, incl), .VRange(x, y, z)) => .Ok(i == x && j == y && incl == z),
+  (.VFailure(x), .VFailure(y)) =>
+    .Ok(x.primary == y.primary && x.suppressed.map(p => p.0) == y.suppressed.map(p => p.0)),
+  (.VTuple(xs), .VTuple(ys)) => sequence_eq(apply, key, xs, ys),
+  (.VList(xs), .VList(ys)) => sequence_eq(apply, key, xs.snapshot(), ys.snapshot()),
+  (.VSet(x), .VSet(y)) => tables_eq(apply, key, false, x, y),
+  (.VMap(x), .VMap(y)) => tables_eq(apply, key, true, x, y),
+  (.VVariant(n, t, xs), .VVariant(m, u, ys)) => {
+    if n != m { return .Ok(false) }
+    if key && n != "Option" && n != "Result" { return nominal_eq(apply, n, a, b) }
+    if t != u { return .Ok(false) }
+    sequence_eq(apply, key, xs, ys)
+  },
+  (.VRecord(n, xs), .VRecord(m, ys)) => {
+    if n != m { return .Ok(false) }
+    if key && n != "Option" && n != "Result" { return nominal_eq(apply, n, a, b) }
+    if xs.len != ys.len { return .Ok(false) }
+    let mut i = 0
+    while i < xs.len {
+      if xs[i].0 != ys[i].0 || !compare_value(apply, key, xs[i].1, ys[i].1)? { return .Ok(false) }
+      i = i + 1
+    }
+    .Ok(true)
+  },
+  _ => .Ok(false)
+}
+
+fn lookup(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  table: v.Table, h: Int, key: v.Value) -> Result[Option[v.Entry], v.EvalFailure] / Mut {
+  let entries = bucket(table, h)
+  let mut i = 0
+  while i < entries.len {
+    let e = entries[i]
+    if compare_value(apply, true, e.key, key)? { return .Ok(.Some(e)) }
+    i = i + 1
+  }
+  .Ok(.None)
+}
+
+// Return the public result and whether the mutable receiver's version changes.
+pub fn member(apply: fn(v.Value, List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut,
+  table: v.Table, is_map: Bool, op: String, args: List[v.Value]) -> Result[(v.Value, Bool), v.EvalFailure] / Mut {
+  let key = args[0]
+  let h = hash(apply, offset(), key)?
+  let found = lookup(apply, table, h, key)?
+  let present = match found { .Some(_) => true, .None => false }
+  let previous = match found { .Some(e) => v.some(e.item), .None => v.none() }
+  match op {
+    "get" => .Ok((previous, false)),
+    "contains" => .Ok((.VBool(present), false)),
+    "insert" if is_map => {
+      match found {
+        .None => add_entry(table, h, key, args[1]),
+        .Some(e) => e.item = args[1]
+      }
+      .Ok((previous, true))
+    },
+    "insert" => {
+      if !present { add_entry(table, h, key, .VUnit) }
+      .Ok((.VBool(!present), !present))
+    },
+    "remove" => {
+      match found { .Some(e) => remove_entry(table, e), .None => unit }
+      let result: v.Value = if is_map { previous } else { .VBool(present) }
+      .Ok((result, present))
+    },
+    _ => v.invalid(op)
+  }
+}

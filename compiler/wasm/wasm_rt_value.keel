@@ -1,0 +1,216 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_rt_value
+
+import module support.diag
+import module support.float_fmt
+
+pub record WasmFailure(
+  primary: String,
+  at: diag.Span,
+  suppressed: List[(String, diag.Span)]
+)
+
+pub fn failure(at: diag.Span, primary: String) -> WasmFailure / {} {
+  let empty: List[(String, diag.Span)] = []
+  WasmFailure(primary, at, empty)
+}
+
+pub fn causes(f: WasmFailure) -> List[(String, diag.Span)] / {} =
+  List[(String, diag.Span)].build { out =>
+    out.push((f.primary, f.at))
+    f.suppressed.for_each(p => out.push(p))
+  }
+
+pub fn suppressed_messages(f: WasmFailure) -> List[String] / {} = f.suppressed.map(p => p.0)
+
+pub fn invalid(op: String) -> Never / {} = panic("invalid Wasm runtime operand: ${op}")
+
+pub class Cell[T](mut value: T)
+pub class ByteBuilder(data: MutList[Int])
+pub class MutableCollection(content: Value, mut version: Int)
+pub class Entry(hash: Int, key: Value, mut item: Value)
+pub class Table(ordered: MutList[Entry], buckets: MutMap[Int, MutList[Entry]])
+pub class WasmMutex(mut contents: Value, mut locked: Bool, mut poisoned: Bool)
+pub class WasmChannel(
+  msg_front: MutList[Value],
+  msg_back: MutList[Value],
+  rdr_front: MutList[Int],
+  rdr_back: MutList[Int],
+  mut closed: Bool
+)
+pub class WasmTask(id: Int, mut result: Option[Result[Value, WasmFailure]], mut joined: Bool)
+
+pub enum Value {
+  VUnit,
+  VBool(value: Bool),
+  VInt(value: Int),
+  VFloat(value: Float),
+  VNaN(bits: Int),
+  VRune(value: Int),
+  VString(value: String),
+  VBytes(value: Bytes),
+  VRange(start: Int, stop: Int, inclusive: Bool),
+  VFailure(value: WasmFailure),
+  VTuple(items: List[Value]),
+  VVariant(owner: String, tag: String, args: List[Value]),
+  VRecord(owner: String, fields: List[(String, Value)]),
+  VClass(owner: String, fields: Cell[List[(String, Value)]]),
+  VList(items: MutList[Value]),
+  VSet(table: Table),
+  VMap(table: Table),
+  VMutable(col: MutableCollection),
+  VBuilder(cell: Cell[Option[Value]]),
+  VByteBuilder(buf: ByteBuilder),
+  VSlice(value: Bytes),
+  VCell(cell: Cell[Value]),
+  VClosure(name: String, captures: List[Value]),
+  VEvidence(owner: String, deps: List[Value]),
+  VAtomic(cell: Cell[Value]),
+  VMutex(mutex: WasmMutex),
+  VGuard(mutex: WasmMutex),
+  VChannel(channel: WasmChannel),
+  VTask(task: WasmTask),
+  VScope(group_id: Int),
+  VHashState(cell: Cell[Int])
+}
+
+pub fn none() -> Value / {} {
+  let empty: List[Value] = []
+  .VVariant("Option", "None", empty)
+}
+pub fn some(x: Value) -> Value / {} = .VVariant("Option", "Some", [x])
+pub fn ok(x: Value) -> Value / {} = .VVariant("Result", "Ok", [x])
+pub fn err(x: Value) -> Value / {} = .VVariant("Result", "Err", [x])
+pub fn option(x: Option[Value]) -> Value / {} = match x { .None => none(), .Some(v) => some(v) }
+pub fn size(n: Int) -> Value / {} = .VInt(n)
+
+pub fn vlist(xs: List[Value]) -> Value / Mut {
+  let out = MutList[Value].new()
+  xs.for_each(x => out.push(x))
+  .VList(out)
+}
+
+pub fn int_arg(x: Value) -> Int / {} = match x { .VInt(n) => n, _ => invalid("expected Int") }
+pub fn string_arg(x: Value) -> String / {} = match x { .VString(s) => s, _ => invalid("expected String") }
+pub fn bytes_arg(x: Value) -> Bytes / {} = match x { .VBytes(b) => b, _ => invalid("expected Bytes") }
+
+pub fn float_literal(bits: Int) -> Value / {} {
+  let exponent = (bits >>> 52) & 2047
+  let fraction = bits & 0x000f_ffff_ffff_ffff
+  if exponent == 2047 {
+    if fraction != 0 { return .VNaN(bits) }
+    return .VFloat(if bits < 0 { -1.0 / 0.0 } else { 1.0 / 0.0 })
+  }
+  let n = if exponent == 0 { fraction } else { fraction | (1 << 52) }
+  let power = if exponent == 0 { -1074 } else { exponent - 1075 }
+  let mut left = if power < 0 { -power } else { power }
+  let mut factor = if power < 0 { 0.5 } else { 2.0 }
+  let mut x = n.to_float()
+  while left > 0 {
+    if (left & 1) == 1 { x = x * factor }
+    left = left >> 1
+    if left > 0 { factor = factor * factor }
+  }
+  .VFloat(if bits < 0 { -x } else { x })
+}
+
+pub fn index_checked(at: diag.Span, length: Int, i: Int) -> Result[Int, WasmFailure] / {} {
+  if i < 0 || i >= length { return .Err(failure(at, "index out of bounds")) }
+  .Ok(i)
+}
+
+pub fn bounds_checked(at: diag.Span, length: Int, first: Int, last: Int, inclusive: Bool) -> Result[(Int, Int), WasmFailure] / {} {
+  if first < 0 || first > last || last > length || (inclusive && last == length) {
+    return .Err(failure(at, "slice range out of bounds"))
+  }
+  .Ok((first, last - first + (if inclusive { 1 } else { 0 })))
+}
+
+fn finish_utf8(raw: Bytes) -> String / {} = match raw.to_string() { .Ok(s) => s, .Err(msg) => invalid(msg) }
+
+pub fn rune_string(cp: Int) -> String / {} {
+  let raw = Bytes.build { out =>
+    if cp < 0x80 {
+      out.push_byte(cp)
+    } else if cp < 0x800 {
+      out.push_byte(0xc0 | (cp >> 6))
+      out.push_byte(0x80 | (cp & 63))
+    } else if cp < 0x10000 {
+      out.push_byte(0xe0 | (cp >> 12))
+      out.push_byte(0x80 | ((cp >> 6) & 63))
+      out.push_byte(0x80 | (cp & 63))
+    } else {
+      out.push_byte(0xf0 | (cp >> 18))
+      out.push_byte(0x80 | ((cp >> 12) & 63))
+      out.push_byte(0x80 | ((cp >> 6) & 63))
+      out.push_byte(0x80 | (cp & 63))
+    }
+  }
+  finish_utf8(raw)
+}
+
+fn ocaml_escape(raw: Bytes) -> String / {} {
+  let out = Bytes.build { b =>
+    b.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      if c == 34 { b.push_string("\\\"") }
+      else if c == 92 { b.push_string("\\\\") }
+      else if c == 10 { b.push_string("\\n") }
+      else if c == 13 { b.push_string("\\r") }
+      else if c == 9 { b.push_string("\\t") }
+      else if c == 8 { b.push_string("\\b") }
+      else if c >= 32 && c <= 126 { b.push_byte(c) }
+      else {
+        b.push_byte(92)
+        b.push_byte(48 + (c / 100))
+        b.push_byte(48 + ((c / 10) % 10))
+        b.push_byte(48 + (c % 10))
+      }
+      i = i + 1
+    }
+    b.push_byte(34)
+  }
+  finish_utf8(out)
+}
+
+pub fn show_value(value: Value) -> String / Mut = match value {
+  .VUnit => "unit",
+  .VBool(b) => if b { "true" } else { "false" },
+  .VInt(i) => i.to_string(),
+  .VFloat(f) => float_fmt.format_float(f),
+  .VNaN(_) => "NaN",
+  .VRune(r) => "'${rune_string(r)}'",
+  .VString(s) => ocaml_escape(s.bytes()),
+  .VBytes(data) => "Bytes(${ocaml_escape(data)})",
+  .VRange(a, b, incl) => "${a}${if incl { ".." } else { "..<" }}${b}",
+  .VFailure(f) => {
+    let sups = suppressed_messages(f).map(s => ocaml_escape(s.bytes())).join(", ")
+    "Failure(${ocaml_escape(f.primary.bytes())}, [${sups}])"
+  },
+  .VTuple(vs) => "(${vs.map(show_value).join(", ")})",
+  .VVariant(_, tag, vs) => {
+    if vs.len == 0 { ".${tag}" }
+    else { ".${tag}(${vs.map(show_value).join(", ")})" }
+  },
+  .VRecord(_, fs) => "{${fs.map(p => "${p.0} = ${show_value(p.1)}").join(", ")}}",
+  .VList(xs) => "[${xs.snapshot().map(show_value).join(", ")}]",
+  .VSet(t) => "Set[${t.ordered.snapshot().map(e => show_value(e.key)).join(", ")}]",
+  .VMap(t) => "Map[${t.ordered.snapshot().map(e => show_value(.VTuple([e.key, e.item]))).join(", ")}]",
+  .VClass(n, _) => "<${n}>",
+  .VMutable(_) => "<mutable collection>",
+  .VBuilder(_) => "<builder>",
+  .VByteBuilder(_) => "<builder>",
+  .VSlice(_) => "<ByteSlice>",
+  .VClosure(name, _) => "<fn ${name}>",
+  .VEvidence(n, _) => "<witness ${n}>",
+  .VCell(_) => "<cell>",
+  .VAtomic(_) => "<Atomic>",
+  .VMutex(_) => "<Mutex>",
+  .VGuard(_) => "<MutexGuard>",
+  .VChannel(_) => "<Channel>",
+  .VTask(_) => "<Task>",
+  .VScope(_) => "<scope>",
+  .VHashState(_) => "<HashState>"
+}

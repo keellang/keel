@@ -1,0 +1,149 @@
+package keel_compiler version "1.0.0"
+module eval.eval_scalar
+
+import module support.diag
+import module support.float_fmt
+import module eval.eval_value as v
+
+fn int_option(n: Option[Int]) -> v.Value / {} = match n {
+  .Some(i) => v.some(.VInt(i)), .None => v.none()
+}
+
+pub fn checked(at: diag.Span, msg: String, n: Option[Int]) -> Result[v.Value, v.EvalFailure] / {} =
+  match n {
+    .Some(i) => .Ok(.VInt(i)), .None => .Err(v.failure(at, msg))
+  }
+
+pub fn unary(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / {} =
+  match (op, args[0]) {
+    ("-", .VInt(n)) => checked(at, "integer overflow", n.checked_neg()),
+    ("-", .VFloat(f)) => .Ok(.VFloat(-f)),
+    ("-", .VNaN(bits)) => .Ok(.VNaN(bits ^ 0x8000_0000_0000_0000)),
+    ("~", .VInt(n)) => .Ok(.VInt(~n)),
+    ("!", .VBool(b)) => .Ok(.VBool(!b)),
+    _ => v.invalid(op)
+  }
+
+// Only checked_rem reports None for min_int % -1. The ordinary and wrapping
+// operators return zero. All three division policies reject a zero divisor.
+fn divide(at: diag.Span, op: String, x: Int, y: Int) -> Result[v.Value, v.EvalFailure] / {} {
+  if y == 0 { return .Err(v.failure(at, "division by zero")) }
+  match op {
+    "/" => checked(at, "integer overflow", x.checked_div(y)),
+    "%" => .Ok(.VInt(x.wrapping_rem(y))),
+    "wrapping_rem" => .Ok(.VInt(x.wrapping_rem(y))),
+    "wrapping_div" => .Ok(.VInt(x.wrapping_div(y))),
+    "saturating_div" => .Ok(.VInt(x.saturating_div(y))),
+    _ => v.invalid(op)
+  }
+}
+
+fn ordered(op: String, lt: Bool, eq: Bool, gt: Bool) -> v.Value / {} = .VBool(match op {
+  "<" => lt, "<=" => lt || eq, ">" => gt, ">=" => gt || eq, _ => v.invalid(op)
+})
+
+fn int_binary(at: diag.Span, op: String, a: Int, b: Int) -> Result[v.Value, v.EvalFailure] / {} =
+  match op {
+    "+" => checked(at, "integer overflow", a.checked_add(b)),
+    "-" => checked(at, "integer overflow", a.checked_sub(b)),
+    "*" => checked(at, "integer overflow", a.checked_mul(b)),
+    "/" => divide(at, op, a, b),
+    "%" => divide(at, op, a, b),
+    "|" => .Ok(.VInt(a | b)), "&" => .Ok(.VInt(a & b)), "^" => .Ok(.VInt(a ^ b)),
+    "<<" => checked(at, "shift count out of range", a.checked_shl(b)),
+    ">>" => checked(at, "shift count out of range", a.checked_shr(b)),
+    ">>>" => checked(at, "shift count out of range", a.checked_ushr(b)),
+    ".." => .Ok(.VRange(a, b, true)), "..<" => .Ok(.VRange(a, b, false)),
+    _ => .Ok(ordered(op, a < b, a == b, a > b))
+  }
+
+// Arithmetic quiets a signaling NaN. Ordered comparisons with either kind
+// are false, even when both encodings are identical.
+fn nan_binary(op: String, bits: Int) -> Result[v.Value, v.EvalFailure] / {} {
+  if op == "+" || op == "-" || op == "*" || op == "/" {
+    return .Ok(.VNaN(bits | 0x0008_0000_0000_0000))
+  }
+  .Ok(ordered(op, false, false, false))
+}
+
+pub fn binary(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / {} =
+  match (args[0], args[1]) {
+    (.VBool(a), .VBool(b)) if op == "&&" => .Ok(.VBool(a && b)),
+    (.VBool(a), .VBool(b)) if op == "||" => .Ok(.VBool(a || b)),
+    (.VInt(a), .VInt(b)) => int_binary(at, op, a, b),
+    (.VNaN(bits), .VFloat(_)) => nan_binary(op, bits),
+    (.VNaN(bits), .VNaN(_)) => nan_binary(op, bits),
+    // Left operand wins when arithmetic has already produced a host NaN.
+    (.VFloat(a), .VNaN(bits)) => nan_binary(op, if a != a { a.to_bits() } else { bits }),
+    (.VFloat(a), .VFloat(b)) => match op {
+      "+" => .Ok(.VFloat(a + b)), "-" => .Ok(.VFloat(a - b)),
+      "*" => .Ok(.VFloat(a * b)), "/" => .Ok(.VFloat(a / b)),
+      _ => .Ok(ordered(op, a < b, a == b, a > b))
+    },
+    (.VRune(a), .VRune(b)) => .Ok(ordered(op, a < b, a == b, a > b)),
+    (.VString(a), .VString(b)) => .Ok(ordered(op, a < b, a == b, a > b)),
+    _ => v.invalid(op)
+  }
+
+pub fn scalar_string(value: v.Value) -> v.Value / {} = match value {
+  .VUnit => .VString("unit"),
+  .VBool(b) => .VString(if b { "true" } else { "false" }),
+  .VInt(n) => .VString(n.to_string()),
+  .VFloat(f) => .VString(float_fmt.format_float(f)),
+  .VNaN(_) => .VString("NaN"),
+  .VRune(cp) => .VString(v.rune_string(cp)),
+  .VString(_) => value,
+  _ => v.invalid("Show")
+}
+
+fn int_member(at: diag.Span, op: String, x: Int, y: Int) -> Result[v.Value, v.EvalFailure] / {} =
+  match op {
+    "checked_add" => .Ok(int_option(x.checked_add(y))),
+    "checked_sub" => .Ok(int_option(x.checked_sub(y))),
+    "checked_mul" => .Ok(int_option(x.checked_mul(y))),
+    "checked_div" => .Ok(int_option(x.checked_div(y))),
+    "checked_rem" => .Ok(int_option(x.checked_rem(y))),
+    "checked_shl" => .Ok(int_option(x.checked_shl(y))),
+    "checked_shr" => .Ok(int_option(x.checked_shr(y))),
+    "checked_ushr" => .Ok(int_option(x.checked_ushr(y))),
+    "wrapping_add" => .Ok(.VInt(x.wrapping_add(y))),
+    "wrapping_sub" => .Ok(.VInt(x.wrapping_sub(y))),
+    "wrapping_mul" => .Ok(.VInt(x.wrapping_mul(y))),
+    "wrapping_div" => divide(at, op, x, y),
+    "wrapping_rem" => divide(at, op, x, y),
+    "wrapping_shl" => .Ok(.VInt(x.wrapping_shl(y))),
+    "wrapping_shr" => .Ok(.VInt(x.wrapping_shr(y))),
+    "wrapping_ushr" => .Ok(.VInt(x.wrapping_ushr(y))),
+    "saturating_add" => .Ok(.VInt(x.saturating_add(y))),
+    "saturating_sub" => .Ok(.VInt(x.saturating_sub(y))),
+    "saturating_mul" => .Ok(.VInt(x.saturating_mul(y))),
+    "saturating_div" => divide(at, op, x, y),
+    _ => v.invalid(op)
+  }
+
+pub fn member(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / {} {
+  if args.len == 2 {
+    return match (args[0], args[1]) {
+      (.VInt(x), .VInt(y)) => int_member(at, op, x, y),
+      _ => v.invalid(op)
+    }
+  }
+  match (op, args[0]) {
+    ("to_int", .VFloat(f)) => {
+      let limit = 9223372036854775808.0
+      if f != f || f < -limit || f >= limit {
+        return .Err(v.failure(at, "float to int out of range"))
+      }
+      .Ok(.VInt(f.to_int()))
+    },
+    ("to_bits", .VFloat(f)) => .Ok(.VInt(f.to_bits())),
+    ("to_bits", .VNaN(bits)) => .Ok(.VInt(bits)),
+    ("to_int", .VNaN(_)) => .Err(v.failure(at, "float to int out of range")),
+    ("to_string", x) => .Ok(scalar_string(x)),
+    ("to_float", .VInt(n)) => .Ok(.VFloat(n.to_float())),
+    ("checked_neg", .VInt(n)) => .Ok(int_option(n.checked_neg())),
+    ("wrapping_neg", .VInt(n)) => .Ok(.VInt(n.wrapping_neg())),
+    ("saturating_neg", .VInt(n)) => .Ok(.VInt(n.saturating_neg())),
+    _ => v.invalid(op)
+  }
+}

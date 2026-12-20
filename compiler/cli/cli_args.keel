@@ -1,0 +1,127 @@
+package keel_compiler version "1.0.0"
+module cli.cli_args
+
+import module support.diag
+import module pkg.manifest
+import module pkg_host.git_transport as git
+import module pkg_host.pkg_cache as cache
+import module pkg_host.pkg_manager as pm
+
+pub fn report[T](r: Result[T, diag.Diag]) -> Result[T, String] / {} = match r {
+  .Ok(v) => .Ok(v),
+  .Err(d) => .Err(diag.format_diag(d))
+}
+
+pub fn value(s: Option[String], fallback: String) -> String / {} = match s {
+  .Some(v) => v, .None => fallback
+}
+
+pub fn allow_local_git() -> Bool / IO = git.env_value("KEEL_TEST_ALLOW_LOCAL_GIT") == "1"
+
+pub fn file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(target) => match io.metadata(target) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn load(ws: String) -> Result[manifest.Manifest, String] / IO {
+  let p = cache.join(ws, "keel.toml")
+  report(manifest.parse(p, io.read_file(p)?))
+}
+
+pub fn contains(s: String, sub: String) -> Bool / {} {
+  let b = s.bytes()
+  let part = sub.bytes()
+  let mut i = 0
+  while i + part.len <= b.len {
+    if b[i..<i + part.len] == part { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn split(args: List[String]) -> (List[String], List[String]) / {} {
+  let mut i = 0
+  while i < args.len {
+    if args[i] == "--" { return (args[0..<i], args[i + 1..<args.len]) }
+    i = i + 1
+  }
+  (args, [])
+}
+
+pub record Options(flags: Map[String, String], pos: List[String], engine: String)
+
+pub fn member(xs: List[String], s: String) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == s { return true }
+    i = i + 1
+  }
+  false
+}
+
+// Alias before duplicate checking. Each command specifies its own option vocabulary.
+pub fn parse(args: List[String], switches: List[String], keys: List[String],
+             limit: Int) -> Result[Options, String] / Mut {
+  let opts = MutMap[String, String].new()
+  let pos = MutList[String].new()
+  let mut engine = "--native"
+  let mut i = 0
+  while i < args.len {
+    let raw = args[i]
+    let k = match raw { "-p" => "--project", "-g" => "--debug", "--output" => "-o", _ => raw }
+    i = i + 1
+    if member(switches, k) {
+      let other = match k {
+        "--opt" => "--no-opt", "--no-opt" => "--opt",
+        "--integration" => "--unit", "--unit" => "--integration", _ => ""
+      }
+      if other != "" && opts.contains(other) { return .Err("${k} cannot be combined with ${other}") }
+      if k == "--native" || k == "--eval" || k == "--wasm" { engine = k }
+      ignore(opts.insert(k, ""))
+    } else if member(keys, k) && i < args.len {
+      if member(keys, "--builtin") {
+        let conflict = match k {
+          "--git" if opts.contains("--path") || opts.contains("--builtin") => "--path/--builtin",
+          "--path" if opts.contains("--git") || opts.contains("--builtin") => "--git/--builtin",
+          "--builtin" if opts.contains("--path") || opts.contains("--git") => "--git/--path",
+          _ => ""
+        }
+        if conflict != "" { return .Err("${k} cannot be combined with ${conflict}") }
+        let selectors = ["--tag", "--rev", "--branch", "--version"]
+        if member(selectors, k) && (opts.contains("--tag") || opts.contains("--rev") ||
+            opts.contains("--branch") || opts.contains("--version")) {
+          return .Err("only one git selector (--version/--tag/--branch/--rev) is allowed")
+        }
+      }
+      if opts.contains(k) {
+        let label = if k == "-o" { k } else { raw }
+        return .Err("duplicate ${label} option")
+      }
+      ignore(opts.insert(k, args[i]))
+      i = i + 1
+    } else if member(keys, "--filter") && !opts.contains("--filter") &&
+              (raw.bytes().len == 0 || raw.bytes()[0] != 45) {
+      ignore(opts.insert("--filter", raw))
+    } else if pos.len < limit {
+      pos.push(raw)
+    } else { return .Err("unexpected argument: ${raw}") }
+  }
+  if opts.contains("--verify-opt") && opts.contains("--no-opt") {
+    return .Err("--verify-opt cannot be combined with --no-opt")
+  }
+  let flags = Map[String, String].build { out =>
+    opts.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+  }
+  .Ok(Options(flags, git.snapshot(pos), engine))
+}
+
+pub fn mode(flags: Map[String, String]) -> pm.LoadMode / {} {
+  if flags.contains("--frozen") { return .Frozen }
+  if flags.contains("--locked") { return .Locked }
+  if flags.contains("--offline") { return .Offline }
+  .Auto
+}

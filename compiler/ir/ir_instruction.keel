@@ -1,0 +1,286 @@
+package keel_compiler version "1.0.0"
+module ir.ir_instruction
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_instantiate as inst
+import module ir.ir_validate_types as v
+import module ir.ir_text
+import module ir.ir_builtin as b
+import module ir.ir_tags
+
+fn field(shape: ir.Schema, k: String) -> Result[ir.Field, String] / {} {
+  let fs = match shape {
+    .Record(xs) => xs, .Class(xs) => xs, _ => return .Err("expected a record or class")
+  }
+  let mut i = 0
+  while i < fs.len {
+    if fs[i].field == k { return .Ok(fs[i]) }
+    i = i + 1
+  }
+  .Err("unknown field ${k}")
+}
+
+fn shape(c: v.Env, t: ir.IrTy) -> Result[ir.Schema, String] / {} = match t {
+  .TNominal(n, ts) => inst.schema_map(c.schemas_map, n, ts),
+  .TScopedMut(.TNominal(n, ts)) => inst.schema_map(c.schemas_map, n, ts),
+  _ => .Err("expected nominal receiver")
+}
+
+fn has_evidence(ts: List[ir.IrTy]) -> Bool / {} {
+  let mut i = 0
+  while i < ts.len {
+    if r.evidence(ts[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn literal(x: ir.Literal) -> Result[ir.IrTy, String] / {} = match x {
+  .LUnit => .Ok(.TUnit), .LBool(_) => .Ok(.TBool), .LInt(_) => .Ok(.TInt),
+  .LFloat(_) => .Ok(.TFloat), .LBytes(_) => .Ok(.TBytes), .LString(_) => .Ok(.TString),
+  .LRune(cp) => {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) { return .Err("invalid Rune") }
+    .Ok(.TRune)
+  }
+}
+
+fn witness_type(iface: String, method: String, a: List[ir.IrTy], result: ir.IrTy) -> Result[ir.IrTy, String] / {} {
+  if !r.storable(result) { return .Err("scoped witness result") }
+  match iface {
+    "Show" => { if method == "show" && a.len == 2 && r.storable(a[1]) { return .Ok(.TString) } },
+    "Eq" => {
+      if method == "eq" && a.len == 3 && r.same_ty(a[1], a[2]) && r.storable(a[1]) { return .Ok(.TBool) }
+    },
+    "Hashable" => {
+      if method == "hash" && a.len == 3 && r.storable(a[1]) && a[2] == ir.IrTy.TScopedView("HashState", []) {
+        return .Ok(.TUnit)
+      }
+    },
+    _ => return .Ok(result)
+  }
+  .Err("invalid witness call ${iface}.${method}")
+}
+
+fn result(c: v.Env, i: ir.Instr, a: List[ir.IrTy]) -> Result[ir.IrTy, String] / Mut {
+  let n = a.len
+  match i.op {
+    .Lit(x) if n == 0 => return literal(x),
+    .ConstGet(name) if n == 0 => match c.consts_map.get(name) {
+      .Some(key) => {
+        let init = v.target(c, key)?
+        return .Ok(init.ret)
+      },
+      .None => return .Err("unknown constant ${name}")
+    },
+    .TupleMake if n >= 2 && r.first_class(a) => return .Ok(.TTuple(a)),
+    .TupleGet(k) if n == 1 => match a[0] {
+      .TTuple(ts) if k >= 0 && k < ts.len => return .Ok(ts[k]),
+      _ => unit
+    },
+    .Construct(name) if r.first_class(a) => match i.ty {
+      .TNominal(m, ts) if name == m => {
+        let s = inst.schema_map(c.schemas_map, name, ts)?
+        match s {
+          .Enum(_) => return .Err("cannot construct enum as a record"),
+          _ => unit
+        }
+        if r.fits_all(a, r.fields(s).map(f => f.field_ty)) { return .Ok(i.ty) }
+      },
+      _ => unit
+    },
+    .FieldGet(k) if n == 1 => {
+      match a[0] {
+        .TNominal(_, _) => return .Ok(field(shape(c, a[0])?, k)?.field_ty),
+        .TScopedMut(.TNominal(_, _)) => return .Ok(field(shape(c, a[0])?, k)?.field_ty),
+        .TRange if r.has(["start", "stop", "len"], k) => return .Ok(.TInt),
+        .TRange if k == "inclusive" => return .Ok(.TBool),
+        .TFailure if k == "primary" => return .Ok(.TString),
+        .TFailure if k == "suppressed" => return .Ok(.TList(.TString)),
+        _ => unit
+      }
+      if k == "len" {
+        let op: ir.Opcode = match a[0] {
+          .TScopedView(_, _) => .SliceOp("len"), .TScopedMut(_) => .BuilderOp("len"),
+          .TBytes => .StringOp("len"), _ => .CollectionOp("len")
+        }
+        return b.result(c, i.copy(op = op), a)
+      }
+    },
+    .FieldSet(k) if n == 2 && r.storable(a[1]) => {
+      let s = shape(c, a[0])?
+      let f = field(s, k)?
+      let writable = match (a[0], s) {
+        (.TScopedMut(_), .Record(_)) => true,
+        (.TNominal(_, _), .Class(_)) => f.mutable_field,
+        _ => false
+      }
+      if writable && r.fits(a[1], f.field_ty) { return .Ok(.TUnit) }
+    },
+    .Copy(keys) if n == keys.len + 1 && r.first_class(a) => {
+      let s = shape(c, a[0])?
+      match s { .Record(_) => unit, _ => return .Err("expected record for copy") }
+      r.unique("copy field", keys)?
+      let mut j = 0
+      while j < keys.len {
+        let f = field(s, keys[j])?
+        if !r.fits(a[j + 1], f.field_ty) { return .Err("invalid copy field ${keys[j]}") }
+        j = j + 1
+      }
+      return .Ok(a[0])
+    },
+    .Variant(name, tag) if r.first_class(a) => {
+      let owner = match i.ty {
+        .TOption(_) => "Option", .TResult(_, _) => "Result", .TNominal(m, _) => m,
+        _ => return .Err("invalid variant type")
+      }
+      if owner == name {
+        match r.assoc(ir_tags.variants(c.schemas_map, i.ty)?, tag) {
+          .Some(ts) if r.fits_all(a, ts) => return .Ok(i.ty),
+          _ => unit
+        }
+      }
+    },
+    .TagIs(tag) if n == 1 => {
+      if r.has(ir_tags.cases(c.schemas_map, a[0])?, tag) { return .Ok(.TBool) }
+    },
+    .Payload(_) if n == 1 => return .Ok(i.ty),
+    .ListMake if r.first_class(a) => match i.ty {
+      .TList(t) => { if r.fits_all(a, a.map(x => t)) { return .Ok(i.ty) } },
+      _ => unit
+    },
+    .Index if n == 2 => match (a[0], a[1]) {
+      (.TList(x), .TInt) => return .Ok(x), (.TMutList(x), .TInt) => return .Ok(x),
+      (.TList(_), .TRange) => return .Ok(a[0]), (.TBytes, .TInt) => return .Ok(.TInt),
+      (.TBytes, .TRange) => return .Ok(.TBytes), _ => unit
+    },
+    .CollectionNew if n == 0 => {
+      match i.ty {
+        .TBytes => unit, .TList(_) => unit, .TMutList(_) => unit,
+        .TSet(k) => v.require(c, .Key, k)?, .TMutSet(k) => v.require(c, .Key, k)?,
+        .TMap(k, _) => v.require(c, .Key, k)?, .TMutMap(k, _) => v.require(c, .Key, k)?,
+        _ => return .Err("invalid collection type")
+      }
+      return .Ok(i.ty)
+    },
+    .BuilderNew => {
+      match i.ty {
+        .TScopedMut(.TBytes) if n == 0 => unit,
+        .TScopedMut(.TList(_)) if n == 0 => unit,
+        .TScopedMut(.TSet(k)) if n == 0 => v.require(c, .Key, k)?,
+        .TScopedMut(.TMap(k, _)) if n == 0 => v.require(c, .Key, k)?,
+        .TScopedMut(t) if n == 1 && r.fits(a[0], t) => match shape(c, t)? {
+          .Record(_) => unit, _ => return .Err("expected record builder")
+        },
+        _ => return .Err("invalid builder")
+      }
+      return .Ok(i.ty)
+    },
+    .BuilderFreeze if n == 1 => match a[0] { .TScopedMut(t) => return .Ok(t), _ => unit },
+    .SliceBorrow if n == 2 && a[1] == ir.IrTy.TRange &&
+        (a[0] == ir.IrTy.TBytes || a[0] == ir.IrTy.TScopedMut(.TBytes)) => return .Ok(.TScopedView("ByteSlice", [])),
+    .CellNew if n == 1 && r.storable(a[0]) => match i.ty {
+      .TCell(t) if r.storable(t) && r.fits(a[0], t) => return .Ok(i.ty),
+      _ => unit
+    },
+    .CellGet if n == 1 => match a[0] { .TCell(t) => return .Ok(t), _ => unit },
+    .CellSet if n == 2 && r.storable(a[1]) => match a[0] {
+      .TCell(t) if r.fits(a[1], t) => return .Ok(.TUnit), _ => unit
+    },
+    .CallIndirect if n > 0 => {
+      let cb = b.callback(a[0])?
+      let rest = a[1..<n]
+      if has_evidence(rest) { return .Err("indirect call cannot pass Evidence argument") }
+      if r.fits_all(rest, cb.ps) { return .Ok(cb.ret) }
+    },
+    .EvidenceMake(_) if r.evidence(i.ty) => {
+      let mut j = 0
+      while j < n {
+        if !r.evidence(a[j]) { return .Err("invalid evidence dependency") }
+        j = j + 1
+      }
+      return .Ok(i.ty)
+    },
+    .CallWitness(method) if n > 0 => match a[0] {
+      .TEvidence(iface) => return witness_type(iface, method, a, i.ty), _ => unit
+    },
+    .DeferPush if n == 1 => {
+      let cb = b.callback(a[0])?
+      if cb.ps.len == 0 && r.fits(cb.ret, .TUnit) && !b.may_suspend(cb.effects) { return .Ok(.TUnit) }
+    },
+    .DeferRun if n == 0 => return .Ok(.TUnit),
+    .RecoverEnter(_) if n == 0 => return .Ok(.TUnit),
+    .RecoverExit if n == 0 => return .Ok(.TUnit),
+    .Panic if n == 1 && r.fits(a[0], .TString) => return .Ok(.TNever),
+    .Trace if n == 1 && r.fits(a[0], .TString) => return .Ok(.TUnit),
+    .RefEq if n == 2 && r.fits(a[0], a[1]) => match a[0] {
+      .TMutList(_) => return .Ok(.TBool), .TMutSet(_) => return .Ok(.TBool), .TMutMap(_, _) => return .Ok(.TBool),
+      .TNominal(_, _) => match shape(c, a[0])? { .Class(_) => return .Ok(.TBool), _ => unit },
+      _ => unit
+    },
+    .AsyncSpawn if n == 1 => match a[0] {
+      .TFn(true, ps, ret, _) if ps.len == 0 => {
+        v.require(c, .Send, ret)?
+        return .Ok(.TTask(ret))
+      },
+      _ => unit
+    },
+    .AsyncAwait if n == 1 && r.storable(a[0]) => return .Ok(a[0]),
+    .AsyncScope if n == 1 => {
+      let cb = b.callback(a[0])?
+      if cb.ps.len == 0 || (cb.ps.len == 1 && cb.ps[0] == ir.IrTy.TScopedView("AsyncScope", [])) {
+        return .Ok(cb.ret)
+      }
+    },
+    .ParMap if n == 2 => match (a[0], a[1]) {
+      (.TList(t), .TFn(true, ps, ret, es)) if ps.len == 1 && es.len == 0 && r.fits(t, ps[0]) => {
+        v.require(c, .DataReq, t)?
+        v.require(c, .DataReq, ret)?
+        return .Ok(.TList(ret))
+      },
+      _ => unit
+    },
+    .ParReduce if n == 2 => match (a[0], a[1]) {
+      (.TList(t), .TFn(true, ps, ret, es)) if ps.len == 2 && es.len == 0 && r.fits(t, ps[0]) &&
+          r.fits(t, ps[1]) && r.fits(ret, t) => {
+        v.require(c, .DataReq, t)?
+        return .Ok(.TOption(t))
+      },
+      _ => unit
+    },
+    _ => return b.result(c, i, a)
+  }
+  .Err("invalid ${ir_text.opcode(i.op)} operands")
+}
+
+pub fn check(c: v.Env, i: ir.Instr, args: List[ir.IrTy]) -> Result[Option[(String, inst.Binding)], String] / Mut {
+  match i.op {
+    .CallDirect(name) => {
+      let f = v.target(c, name)?
+      return .Ok(.Some((name, inst.signature(f, args, i.ty)?)))
+    },
+    .ClosureMake(name) => {
+      let f = v.target(c, name)?
+      let cb = b.callback(i.ty)?
+      if has_evidence(cb.ps) { return .Err("closure cannot accept Evidence parameter") }
+      match i.ty {
+        .TFn(send, _, _, _) => {
+          if !r.first_class(args) { return .Err("scoped closure capture") }
+          if send {
+            let mut j = 0
+            while j < args.len {
+              v.require(c, .Send, args[j])?
+              j = j + 1
+            }
+          }
+        },
+        _ => unit
+      }
+      return .Ok(.Some((name, inst.signature(f, r.concat(args, cb.ps), cb.ret)?)))
+    },
+    _ => unit
+  }
+  let actual = result(c, i, args)?
+  if !r.fits(actual, i.ty) { return .Err("invalid result type for ${ir_text.opcode(i.op)}") }
+  .Ok(.None)
+}

@@ -1,0 +1,112 @@
+package keel_compiler version "1.0.0"
+module ir.ir_link
+
+import module support.blake256
+import module support.symbol
+import module support.diag
+import module syntax.ast
+import module check.checker
+import module ir.ir
+import module ir.ir_lower
+import module ir.ir_codec as codec
+import module ir.ir_opt as opt
+import module ir.ir_validate as validate
+
+pub enum Owner { OwnerPrelude, OwnerModule(id: String) }
+pub record Linked(lk_verified: validate.Verified, lk_fn_owners: Map[String, Owner], lk_owners: List[Owner])
+
+fn fragment(prefix: String, local: Bool, checked: checker.Checked) -> Result[codec.Fragment, String] / Mut =
+  match ir_lower.lower_fragment(prefix, local, checked) {
+    .Ok(frag) => .Ok(codec.canonicalize_fragment(frag)),
+    .Err(ds) => .Err(diagnostics(ds))
+  }
+
+pub fn diagnostics(ds: List[diag.Diag]) -> String / {} =
+  ds.map(d => "${d.code}: ${d.message}").join("\n")
+
+pub fn prelude_fragment() -> Result[codec.Fragment, String] / Mut {
+  let checked = match checker.check_desugared(ast.File(.None, .None, [], [])) {
+    .Ok(c) => c, .Err(d) => return .Err(diagnostics([d]))
+  }
+  fragment("", false, checked)
+}
+
+pub fn prelude_digest() -> Result[String, String] / Mut =
+  .Ok(blake256.hash_bytes(codec.encode("prelude", "<prelude>", prelude_fragment()?)?))
+
+pub fn module_id(cm: checker.CheckedModule) -> String / {} {
+  let id = cm.cm_id
+  symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path, "")
+}
+
+pub fn lower_module(cm: checker.CheckedModule) -> Result[codec.Fragment, String] / Mut =
+  fragment(module_id(cm).concat("."), true, cm.cm_checked)
+
+// Prelude definitions are shadowed by local definitions. Other duplicate
+// definitions remain visible to the verifier. Keep const initializers in order.
+pub fn link_modules(entry_name: String, mode: ir.EntryMode, ret: Option[ir.CliRet],
+    mods: List[(String, codec.Fragment)]) -> Result[Linked, String] / Mut {
+  let ids = MutSet[String].new()
+  let mut i = 0
+  while i < mods.len {
+    let id = mods[i].0
+    if ids.contains(id) { return .Err("duplicate module owner id in link_modules: ${id}") }
+    ignore(ids.insert(id))
+    i = i + 1
+  }
+  let pre = prelude_fragment()?
+  let schema_keys = Set[String].build { out =>
+    mods.for_each(m => m.1.frag_schemas.for_each(p => ignore(out.insert(p.0))))
+  }
+  let const_keys = Set[String].build { out =>
+    mods.for_each(m => m.1.frag_consts.for_each(p => ignore(out.insert(p.0))))
+  }
+  let fn_keys = Set[String].build { out =>
+    mods.for_each(m => m.1.frag_functions.for_each(f => ignore(out.insert(f.name))))
+  }
+  let schemas = List[(String, ir.Schema)].build { out =>
+    pre.frag_schemas.for_each(p => if !schema_keys.contains(p.0) { out.push(p) })
+    mods.for_each(m => m.1.frag_schemas.for_each(p => out.push(p)))
+  }
+  let consts = List[(String, String)].build { out =>
+    pre.frag_consts.for_each(p => if !const_keys.contains(p.0) { out.push(p) })
+    mods.for_each(m => m.1.frag_consts.for_each(p => out.push(p)))
+  }
+  let functions = List[ir.Func].build { out =>
+    pre.frag_functions.for_each(f => if !fn_keys.contains(f.name) { out.push(f) })
+    mods.for_each(m => m.1.frag_functions.for_each(f => out.push(f)))
+  }
+  let owners = Map[String, Owner].build { out =>
+    pre.frag_functions.for_each(f => if !fn_keys.contains(f.name) { ignore(out.insert(f.name, .OwnerPrelude)) })
+    mods.for_each(m => m.1.frag_functions.for_each(f => ignore(out.insert(f.name, .OwnerModule(m.0)))))
+  }
+  let order = List[Owner].build { out =>
+    if owners.len > fn_keys.len { out.push(.OwnerPrelude) }
+    mods.for_each(m => if m.1.frag_functions.len > 0 { out.push(.OwnerModule(m.0)) })
+  }
+  let v = validate.validate_program(ir.Program(schemas, consts, functions, entry_name, mode, ret))?
+  .Ok(Linked(v, owners, order))
+}
+
+pub fn link_fragments(entry_name: String, mode: ir.EntryMode, ret: Option[ir.CliRet],
+    fragments: List[codec.Fragment]) -> Result[ir.Program, String] / Mut {
+  let mods = List[(String, codec.Fragment)].build { out =>
+    let mut i = 0
+    while i < fragments.len {
+      out.push(("mod_${i}", fragments[i]))
+      i = i + 1
+    }
+  }
+  let linked = link_modules(entry_name, mode, ret, mods)?
+  .Ok(validate.program(linked.lk_verified))
+}
+
+pub fn fn_owner(linked: Linked, name: String) -> Result[Owner, String] / {} =
+  match linked.lk_fn_owners.get(name) {
+    .Some(owner) => .Ok(owner), .None => .Err("unknown linked IR function owner: ${name}")
+  }
+
+pub fn optimize(linked: Linked) -> Result[Linked, String] / Mut {
+  let v = opt.optimize(opt.default_config(), linked.lk_verified)?
+  .Ok(linked.copy(lk_verified = v))
+}

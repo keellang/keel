@@ -1,0 +1,1002 @@
+package keel_compiler version "1.0.0"
+module syntax.dump
+
+import module support.diag
+import module support.float_fmt
+import module syntax.ast
+import module syntax.lexer
+import module syntax.parser
+
+fn finish(buf: Bytes) -> String / {} = match buf.to_string() {
+  .Ok(text) => text,
+  .Err(msg) => panic(msg)
+}
+
+fn fmt_span(sp: diag.Span) -> String / {} =
+  "${sp.line}:${sp.col}[${sp.start},${sp.stop})"
+
+fn pad(text: String, width: Int) -> String / {} {
+  let mut s = text
+  while s.byte_len() < width { s = "0".concat(s) }
+  s
+}
+
+// OCaml %S quotes each byte of a UTF-8 string just as it quotes raw bytes.
+pub fn quoted(raw: Bytes) -> String / {} {
+  let buf = Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let b = raw[i]
+      match b {
+        34 => out.push_string("\\\""),
+        92 => out.push_string("\\\\"),
+        8 => out.push_string("\\b"),
+        9 => out.push_string("\\t"),
+        10 => out.push_string("\\n"),
+        13 => out.push_string("\\r"),
+        _ => if b >= 32 && b <= 126 {
+          out.push_byte(b)
+        } else {
+          out.push_byte(92)
+          out.push_string(pad(b.to_string(), 3))
+        }
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  }
+  finish(buf)
+}
+
+pub fn fmt_rune(cp: Int) -> String / {} {
+  let raw = Bytes.build { out =>
+    out.push_string("U+")
+    let mut shift = 12
+    while (cp >> (shift + 4)) > 0 { shift = shift + 4 }
+    while shift >= 0 {
+      out.push_byte(b"0123456789ABCDEF"[(cp >> shift) & 15])
+      shift = shift - 4
+    }
+  }
+  finish(raw)
+}
+
+fn fmt_token_kind(kind: lexer.TokKind) -> String / {} = match kind {
+  .Id(s) => "Id(${quoted(s.bytes())})",
+  .IntLit(n) => "Int(${n})",
+  .FloatLit(f) => "Float(${float_fmt.format_float(f)})",
+  .BytesLit(b) => "Bytes(${quoted(b)})",
+  .Template(parts) => "Template(${parts.len} parts)",
+  .Str(s) => "Str(${quoted(s.bytes())})",
+  .RuneLit(cp) => "Rune(${fmt_rune(cp)})",
+  .Sym(s) => "Sym(${quoted(s.bytes())})",
+  .Newline => "Newline",
+  .Eof => "Eof"
+}
+
+pub fn dump_tokens(tokens: List[lexer.Token]) -> String / {} {
+  let buf = Bytes.build { out =>
+    let mut i = 0
+    while i < tokens.len {
+      let t = tokens[i]
+      out.push_string("${pad(i.to_string(), 4)} ${fmt_span(t.at)} ${fmt_token_kind(t.kind)}\n")
+      i = i + 1
+    }
+  }
+  finish(buf)
+}
+
+fn fmt_vis(vis: ast.Vis) -> String / {} = match vis {
+  .Public => "pub ",
+  .Internal => ""
+}
+
+fn fmt_bound(bound: ast.CapBound) -> String / {} = match bound {
+  .BoundAny => "",
+  .BoundSendable => ": Sendable",
+  .BoundData => ": Data",
+  .BoundEffect => ": Effect"
+}
+
+fn fmt_effects(row: Option[List[ast.EffectTag]]) -> String / {} = match row {
+  .None => "",
+  .Some(es) => if es.len == 1 {
+    " / ${ast.effect_name(es[0])}"
+  } else {
+    " / {${es.map(e => ast.effect_name(e)).join(", ")}}"
+  }
+}
+
+fn fmt_type_args(args: List[ast.Typ]) -> String / {} {
+  if args.len == 0 { "" } else { "[${args.map(fmt_typ).join(", ")}]" }
+}
+
+fn fmt_typ(typ: ast.Typ) -> String / {} = match typ {
+  .TTuple(ts, _) => "(${ts.map(fmt_typ).join(", ")})",
+  .TNamed(path, args, _) => path.join(".").concat(fmt_type_args(args)),
+  .TFn(sendable, params, ret, effects, _, _) => {
+    let prefix = if sendable { "Sendable " } else { "" }
+    "${prefix}fn(${params.map(fmt_param_typ).join(", ")}) -> ${fmt_typ(ret)}${fmt_effects(effects)}"
+  }
+}
+
+fn fmt_param_typ(typ: ast.ParamTyp) -> String / {} = match typ {
+  .PTValue(t) => fmt_typ(t),
+  .PTScoped(mutable, t, _) => {
+    let prefix = if mutable { "scoped mut " } else { "scoped " }
+    prefix.concat(fmt_typ(t))
+  },
+  .PTScopedFn(params, ret, effects, _, _) =>
+    "scoped fn(${params.map(fmt_param_typ).join(", ")}) -> ${fmt_typ(ret)}${fmt_effects(effects)}"
+}
+
+fn fmt_iface_ref(ref: ast.IfaceRef) -> String / {} =
+  ref.ir_path.join(".").concat(fmt_type_args(ref.ir_args))
+
+fn fmt_req(req: ast.Requirement) -> String / {} =
+  "${fmt_iface_ref(req.req_iface)} for ${fmt_typ(req.req_subject)}"
+
+fn fmt_tparams(params: List[ast.TypeParam]) -> String / {} {
+  if params.len == 0 { return "" }
+  let names = params.map(tp => tp.tp_name.concat(fmt_bound(tp.tp_bound)))
+  "[${names.join(", ")}]"
+}
+
+fn fmt_param(param: ast.Param) -> String / {} = match param {
+  .PVal(name, typ, _) => "${name}: ${fmt_param_typ(typ)}",
+  .PUsing(name, req, _) => "using ${name}: ${fmt_req(req)}"
+}
+
+fn fmt_opt_typ(prefix: String, typ: Option[ast.Typ]) -> String / {} = match typ {
+  .None => "",
+  .Some(t) => prefix.concat(fmt_typ(t))
+}
+
+fn fmt_fn_sig(sig: ast.FnSig) -> String / {} {
+  let receiver = if !sig.sig_has_self { "" } else if sig.sig_params.len == 0 { "self" } else { "self, " }
+  let params = receiver.concat(sig.sig_params.map(fmt_param).join(", "))
+  let wh = if sig.sig_where.len == 0 { "" } else {
+    let reqs = sig.sig_where.map(w => "${w.w_name}: ${fmt_req(w.w_req)}")
+    " where ".concat(reqs.join(", "))
+  }
+  let prefix = if sig.sig_unsafe { "unsafe " } else { "" }
+  let name = "${fmt_vis(sig.sig_vis)}${prefix}fn ${sig.sig_name}${fmt_tparams(sig.sig_tparams)}"
+  "${name}(${params})${fmt_opt_typ(" -> ", sig.sig_ret)}${wh}${fmt_effects(sig.sig_effects)}"
+}
+
+fn fmt_lit(lit: ast.Literal) -> String / {} = match lit {
+  .LUnit => "unit",
+  .LBool(b) => b.to_string(),
+  .LInt(n) => n.to_string(),
+  .LFloat(f) => float_fmt.format_float(f),
+  .LBytes(b) => "b".concat(quoted(b)),
+  .LString(s) => quoted(s.bytes()),
+  .LRune(cp) => "'${fmt_rune(cp)}'"
+}
+
+fn fmt_pat(pat: ast.Pattern) -> String / {} = match pat.pat_node {
+  .PatWild => "_",
+  .PatVar(v) => v,
+  .PatTuple(ps) => "(${ps.map(fmt_pat).join(", ")})",
+  .PatLit(lit) => fmt_lit(lit),
+  .PatCtor(prefix, tag, args) => {
+    let head = "${prefix.join(".")}.${tag}"
+    if args.len == 0 { head } else { "${head}(${args.map(fmt_pat).join(", ")})" }
+  }
+}
+
+fn indent(out: scoped mut Bytes, depth: Int) -> Unit / {} {
+  let mut i = 0
+  while i < depth {
+    out.push_string("  ")
+    i = i + 1
+  }
+}
+
+fn line(out: scoped mut Bytes, depth: Int, label: String, at: diag.Span) -> Unit / {} {
+  indent(out, depth)
+  out.push_string("${label} @${fmt_span(at)}\n")
+}
+
+fn dump_opt(out: scoped mut Bytes, depth: Int, value: Option[ast.Expr]) -> Unit / {} = match value {
+  .Some(e) => dump_expr(out, depth, e),
+  .None => unit
+}
+
+fn dump_expr(out: scoped mut Bytes, depth: Int, e: ast.Expr) -> Unit / {} {
+  let next = depth + 1
+  match e.node {
+    .ELit(lit) => line(out, depth, "Lit(${fmt_lit(lit)})", e.at),
+    .EVar(v) => line(out, depth, "Var(${v})", e.at),
+    .ETemplate(xs) => {
+      line(out, depth, "Template", e.at)
+      xs.for_each(x => dump_expr(out, next, x))
+    },
+    .EShow(x) => {
+      line(out, depth, "Show", e.at)
+      dump_expr(out, next, x)
+    },
+    .ETuple(xs) => {
+      line(out, depth, "Tuple", e.at)
+      xs.for_each(x => dump_expr(out, next, x))
+    },
+    .ETupleProj(x, i) => {
+      line(out, depth, "TupleProj(.${i})", e.at)
+      dump_expr(out, next, x)
+    },
+    .EList(xs) => {
+      line(out, depth, "List", e.at)
+      xs.for_each(x => dump_expr(out, next, x))
+    },
+    .EVariant(prefix, tag, args) => {
+      line(out, depth, "Variant(${prefix.join(".")}.${tag})", e.at)
+      match args {
+        .None => unit,
+        .Some(xs) => xs.for_each(x => dump_expr(out, next, x))
+      }
+    },
+    .EUnary(op, x) => {
+      line(out, depth, "Unary(${op})", e.at)
+      dump_expr(out, next, x)
+    },
+    .EBinary(op, a, b) => {
+      line(out, depth, "Binary(${op})", e.at)
+      dump_expr(out, next, a)
+      dump_expr(out, next, b)
+    },
+    .EAwait(x) => {
+      line(out, depth, "Await", e.at)
+      dump_expr(out, next, x)
+    },
+    .ETry(x) => {
+      line(out, depth, "Try(?)", e.at)
+      dump_expr(out, next, x)
+    },
+    .EAssign(a, b) => {
+      line(out, depth, "Assign", e.at)
+      dump_expr(out, next, a)
+      dump_expr(out, next, b)
+    },
+    .ECall(callee, types, args) => {
+      line(out, depth, "Call".concat(fmt_type_args(types)), e.at)
+      dump_expr(out, next, callee)
+      args.for_each { arg =>
+        match arg {
+          .ArgExpr(x) => dump_expr(out, next, x),
+          .ArgUsing(name, _, at) => line(out, next, "Using(${name})", at)
+        }
+      }
+    },
+    .EIndex(a, b) => {
+      line(out, depth, "Index", e.at)
+      dump_expr(out, next, a)
+      dump_expr(out, next, b)
+    },
+    .EField(x, name) => {
+      line(out, depth, "Field(.${name})", e.at)
+      dump_expr(out, next, x)
+    },
+    .ECopy(base, updates) => {
+      line(out, depth, "Copy", e.at)
+      dump_expr(out, next, base)
+      updates.for_each { update =>
+        indent(out, next)
+        out.push_string("${update.0} =\n")
+        dump_expr(out, next + 1, update.1)
+      }
+    },
+    .ETrailing(target, params, body) => {
+      line(out, depth, "Trailing(${params.map(p => p.0).join(", ")})", e.at)
+      dump_expr(out, next, target)
+      body.for_each(s => dump_stmt(out, next, s))
+    },
+    .ELambda(params, body) => {
+      line(out, depth, "Lambda(${params.map(p => p.0).join(", ")})", e.at)
+      dump_expr(out, next, body)
+    },
+    .EBlock(stmts) => {
+      line(out, depth, "Block", e.at)
+      stmts.for_each(s => dump_stmt(out, next, s))
+    },
+    .EUnsafe(x) => {
+      line(out, depth, "Unsafe", e.at)
+      dump_expr(out, next, x)
+    },
+    .ERecover(x) => {
+      line(out, depth, "Recover", e.at)
+      dump_expr(out, next, x)
+    },
+    .EIf(cond, yes, no) => {
+      line(out, depth, "If", e.at)
+      dump_expr(out, next, cond)
+      dump_expr(out, next, yes)
+      dump_opt(out, next, no)
+    },
+    .EWhile(cond, body) => {
+      line(out, depth, "While", e.at)
+      dump_expr(out, next, cond)
+      dump_expr(out, next, body)
+    },
+    .ELoop(x) => {
+      line(out, depth, "Loop", e.at)
+      dump_expr(out, next, x)
+    },
+    .EBreak(x) => {
+      line(out, depth, "Break", e.at)
+      dump_opt(out, next, x)
+    },
+    .EContinue => line(out, depth, "Continue", e.at),
+    .EReturn(x) => {
+      line(out, depth, "Return", e.at)
+      dump_opt(out, next, x)
+    },
+    .EMatch(scrut, arms) => {
+      line(out, depth, "Match", e.at)
+      dump_expr(out, next, scrut)
+      arms.for_each { arm =>
+        indent(out, next)
+        out.push_string("Arm(${fmt_pat(arm.arm_pat)})\n")
+        match arm.arm_guard {
+          .None => unit,
+          .Some(g) => {
+            indent(out, next + 1)
+            out.push_string("Guard:\n")
+            dump_expr(out, next + 2, g)
+          }
+        }
+        dump_expr(out, next + 1, arm.arm_body)
+      }
+    }
+  }
+}
+
+fn dump_stmt(out: scoped mut Bytes, depth: Int, stmt: ast.Stmt) -> Unit / {} = match stmt {
+  .SLet(mutable, pat, typ, init, at) => {
+    let prefix = if mutable { "mut " } else { "" }
+    line(out, depth, "Let(${prefix}${fmt_pat(pat)}${fmt_opt_typ(": ", typ)})", at)
+    dump_expr(out, depth + 1, init)
+  },
+  .SLocalFn(decl) => {
+    indent(out, depth)
+    out.push_string("LocalFn(${fmt_fn_sig(decl.fn_sig)})\n")
+    dump_expr(out, depth + 1, decl.fn_body)
+  },
+  .SImport(imp) => line(out, depth, "Import", imp.imp_at),
+  .SDefer(body, at) => {
+    line(out, depth, "Defer", at)
+    dump_expr(out, depth + 1, body)
+  },
+  .SUse(name, rhs, at) => {
+    line(out, depth, "Use(${name} <-)", at)
+    dump_expr(out, depth + 1, rhs)
+  },
+  .SExpr(e) => dump_expr(out, depth, e)
+}
+
+fn dump_fn(out: scoped mut Bytes, depth: Int, decl: ast.FnDecl) -> Unit / {} {
+  indent(out, depth)
+  out.push_string("${fmt_fn_sig(decl.fn_sig)}\n")
+  dump_expr(out, depth + 1, decl.fn_body)
+}
+
+fn fmt_fields(fields: List[ast.FieldDecl], allow_mut: Bool) -> String / {} {
+  let items = fields.map { f =>
+    let prefix = if allow_mut && f.f_mut { "mut " } else { "" }
+    "${prefix}${f.f_name}: ${fmt_typ(f.f_typ)}"
+  }
+  "(${items.join(", ")})"
+}
+
+fn dump_decl(out: scoped mut Bytes, decl: ast.Decl) -> Unit / {} = match decl {
+  .DFn(f) => dump_fn(out, 0, f),
+  .DConst(vis, name, _, typ, init, _) => {
+    out.push_string("${fmt_vis(vis)}const ${name}${fmt_opt_typ(": ", typ)}\n")
+    dump_expr(out, 1, init)
+  },
+  .DRecord(vis, is_opaque, name, _, tp, fields, _, methods, _) => {
+    let op = if is_opaque { "opaque " } else { "" }
+    out.push_string("${fmt_vis(vis)}${op}record ${name}${fmt_tparams(tp)}${fmt_fields(fields, false)}\n")
+    methods.for_each(f => dump_fn(out, 1, f))
+  },
+  .DClass(vis, is_opaque, name, _, tp, fields, _, methods, _) => {
+    let op = if is_opaque { "opaque " } else { "" }
+    out.push_string("${fmt_vis(vis)}${op}class ${name}${fmt_tparams(tp)}${fmt_fields(fields, true)}\n")
+    methods.for_each(f => dump_fn(out, 1, f))
+  },
+  .DEnum(vis, is_opaque, name, _, tp, _, cases, methods, _) => {
+    let op = if is_opaque { "opaque " } else { "" }
+    out.push_string("${fmt_vis(vis)}${op}enum ${name}${fmt_tparams(tp)}\n")
+    cases.for_each { c =>
+      let fields = if c.ec_fields.len == 0 { "" } else { fmt_fields(c.ec_fields, false) }
+      out.push_string("  case ${c.ec_name}${fields}\n")
+    }
+    methods.for_each(f => dump_fn(out, 1, f))
+  },
+  .DInterface(vis, name, _, tp, methods, _) => {
+    out.push_string("${fmt_vis(vis)}interface ${name}${fmt_tparams(tp)}\n")
+    methods.for_each(m => out.push_string("  ${fmt_fn_sig(m)}\n"))
+  },
+  .DWitness(vis, name, _, tp, iface, target, _, methods, _) => {
+    out.push_string("${fmt_vis(vis)}witness ${name}${fmt_tparams(tp)} : ${fmt_iface_ref(iface)} for ${fmt_typ(target)}\n")
+    methods.for_each(f => dump_fn(out, 1, f))
+  },
+  .DExtension(vis, name, _, tp, target, methods, _) => {
+    out.push_string("${fmt_vis(vis)}extension ${name}${fmt_tparams(tp)} for ${fmt_typ(target)}\n")
+    methods.for_each(f => dump_fn(out, 1, f))
+  },
+  .DConstraint(vis, name, _, param, _, reqs, _) =>
+    out.push_string("${fmt_vis(vis)}constraint ${name}[${param}] = ${reqs.map(fmt_req).join(" + ")}\n")
+}
+
+fn fmt_version(version: Option[String]) -> String / {} = match version {
+  .Some(v) => " version \"${v}\"",
+  .None => ""
+}
+
+fn fmt_alias(alias: Option[String]) -> String / {} = match alias {
+  .Some(a) => " as ${a}",
+  .None => ""
+}
+
+fn dump_import(out: scoped mut Bytes, imp: ast.ImportDecl) -> Unit / {} {
+  if imp.imp_pub { out.push_string("pub ") }
+  match imp.imp_kind {
+    .ImpModule(path, alias) => out.push_string("import module ${path.join(".")}${fmt_alias(alias)}\n"),
+    .ImpPackage(name, version, path, alias) => {
+      let suffix = match path {
+        .Some(p) => " module ".concat(p.join(".")),
+        .None => ""
+      }
+      out.push_string("import package ${name}${fmt_version(version)}${suffix}${fmt_alias(alias)}\n")
+    },
+    .ImpExtension(bundle, member) => {
+      let item = match member { .Some(m) => m, .None => "*" }
+      out.push_string("import extension ${bundle.join(".")}.${item}\n")
+    }
+  }
+}
+
+pub fn dump_file(file: ast.File) -> String / {} {
+  let buf = Bytes.build { out =>
+    match file.f_package {
+      .Some(pkg) => out.push_string("package ${pkg.pkg_name}${fmt_version(pkg.pkg_version)}\n"),
+      .None => unit
+    }
+    match file.f_module {
+      .Some(path) => out.push_string("module ${path.join(".")}\n"),
+      .None => unit
+    }
+    file.f_imports.for_each(imp => dump_import(out, imp))
+    file.f_decls.for_each(decl => dump_decl(out, decl))
+  }
+  finish(buf)
+}
+
+fn fp_span(out: scoped mut Bytes, sp: diag.Span) -> Unit / {} {
+  out.push_string("@${quoted(sp.source.bytes())}:${sp.start}:${sp.stop}:${sp.line}:${sp.col};")
+}
+
+fn fp_str(out: scoped mut Bytes, s: String) -> Unit / {} {
+  out.push_string("${s.byte_len()}:${s};")
+}
+
+fn fp_opt_str(out: scoped mut Bytes, s: Option[String]) -> Unit / {} = match s {
+  .None => out.push_string("N;"),
+  .Some(v) => { out.push_string("S"); fp_str(out, v) }
+}
+
+fn fp_lit(out: scoped mut Bytes, lit: ast.Literal) -> Unit / {} = match lit {
+  .LUnit => out.push_string("u;"),
+  .LBool(b) => out.push_string(if b { "b1;" } else { "b0;" }),
+  .LInt(n) => out.push_string("i${n};"),
+  .LFloat(f) => out.push_string("f${float_fmt.format_float(f)};"),
+  .LString(s) => { out.push_string("s"); fp_str(out, s) },
+  .LBytes(b) => { out.push_string("y${b.len}:${quoted(b)};") },
+  .LRune(cp) => out.push_string("r${cp};")
+}
+
+fn fp_effs(out: scoped mut Bytes, effs: Option[List[ast.EffectTag]], spans: List[(String, diag.Span)]) -> Unit / {} {
+  match effs {
+    .None => out.push_string("eN;"),
+    .Some(xs) => {
+      out.push_string("eS${xs.len}[")
+      xs.for_each(tag => fp_str(out, ast.effect_name(tag)))
+      out.push_string("]")
+    }
+  }
+  out.push_string("es${spans.len}[")
+  spans.for_each(p => { fp_str(out, p.0); fp_span(out, p.1) })
+  out.push_string("]")
+}
+
+fn fp_typ(out: scoped mut Bytes, t: ast.Typ) -> Unit / {} = match t {
+  .TTuple(items, at) => {
+    out.push_string("TT${items.len}[")
+    items.for_each(x => fp_typ(out, x))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .TNamed(path, args, at) => {
+    out.push_string("TN${path.len}[")
+    path.for_each(s => fp_str(out, s))
+    out.push_string("]${args.len}[")
+    args.for_each(a => fp_typ(out, a))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .TFn(sendable, params, ret, effs, eff_spans, at) => {
+    out.push_string(if sendable { "TF1" } else { "TF0" })
+    out.push_string("${params.len}[")
+    params.for_each(p => fp_param_typ(out, p))
+    out.push_string("]")
+    fp_typ(out, ret)
+    fp_effs(out, effs, eff_spans)
+    fp_span(out, at)
+  }
+}
+
+fn fp_param_typ(out: scoped mut Bytes, pt: ast.ParamTyp) -> Unit / {} = match pt {
+  .PTValue(t) => { out.push_string("PV"); fp_typ(out, t) },
+  .PTScoped(m, t, at) => {
+    out.push_string(if m { "PS1" } else { "PS0" })
+    fp_typ(out, t)
+    fp_span(out, at)
+  },
+  .PTScopedFn(params, ret, effs, eff_spans, at) => {
+    out.push_string("PF${params.len}[")
+    params.for_each(p => fp_param_typ(out, p))
+    out.push_string("]")
+    fp_typ(out, ret)
+    fp_effs(out, effs, eff_spans)
+    fp_span(out, at)
+  }
+}
+
+fn fp_iface_ref(out: scoped mut Bytes, r: ast.IfaceRef) -> Unit / {} {
+  out.push_string("IR${r.ir_path.len}[")
+  r.ir_path.for_each(s => fp_str(out, s))
+  out.push_string("]${r.ir_args.len}[")
+  r.ir_args.for_each(a => fp_typ(out, a))
+  out.push_string("]")
+  fp_span(out, r.ir_at)
+}
+
+fn fp_req(out: scoped mut Bytes, r: ast.Requirement) -> Unit / {} {
+  out.push_string("RQ")
+  fp_iface_ref(out, r.req_iface)
+  fp_typ(out, r.req_subject)
+  fp_span(out, r.req_at)
+}
+
+fn fp_where(out: scoped mut Bytes, ws: List[ast.WhereItem]) -> Unit / {} {
+  out.push_string("WH${ws.len}[")
+  ws.for_each(w => { fp_str(out, w.w_name); fp_req(out, w.w_req); fp_span(out, w.w_at) })
+  out.push_string("]")
+}
+
+fn fp_tparams(out: scoped mut Bytes, tps: List[ast.TypeParam]) -> Unit / {} {
+  out.push_string("TP${tps.len}[")
+  tps.for_each(tp => {
+    fp_str(out, tp.tp_name)
+    fp_str(out, fmt_bound(tp.tp_bound))
+    fp_span(out, tp.tp_at)
+  })
+  out.push_string("]")
+}
+
+fn fp_fields(out: scoped mut Bytes, fs: List[ast.FieldDecl]) -> Unit / {} {
+  out.push_string("FL${fs.len}[")
+  fs.for_each(f => {
+    fp_str(out, f.f_name)
+    out.push_string(if f.f_mut { "1" } else { "0" })
+    fp_typ(out, f.f_typ)
+    fp_span(out, f.f_at)
+  })
+  out.push_string("]")
+}
+
+fn fp_conforms(out: scoped mut Bytes, cs: List[ast.IfaceRef]) -> Unit / {} {
+  out.push_string("CF${cs.len}[")
+  cs.for_each(c => fp_iface_ref(out, c))
+  out.push_string("]")
+}
+
+fn fp_import(out: scoped mut Bytes, imp: ast.ImportDecl) -> Unit / {} {
+  out.push_string(if imp.imp_pub { "IM1" } else { "IM0" })
+  match imp.imp_kind {
+    .ImpModule(p, alias) => {
+      out.push_string("M${p.len}[")
+      p.for_each(s => fp_str(out, s))
+      out.push_string("]")
+      fp_opt_str(out, alias)
+    },
+    .ImpPackage(name, ver, mod_opt, alias) => {
+      out.push_string("P")
+      fp_str(out, name)
+      fp_opt_str(out, ver)
+      match mod_opt {
+        .None => out.push_string("N;"),
+        .Some(p) => { out.push_string("S${p.len}["); p.for_each(s => fp_str(out, s)); out.push_string("]") }
+      }
+      fp_opt_str(out, alias)
+    },
+    .ImpExtension(bundle, mem) => {
+      out.push_string("X${bundle.len}[")
+      bundle.for_each(s => fp_str(out, s))
+      out.push_string("]")
+      fp_opt_str(out, mem)
+    }
+  }
+  fp_span(out, imp.imp_at)
+}
+
+fn fp_pat(out: scoped mut Bytes, p: ast.Pattern) -> Unit / {} {
+  match p.pat_node {
+    .PatWild => out.push_string("PW"),
+    .PatVar(name) => { out.push_string("PV"); fp_str(out, name) },
+    .PatTuple(items) => { out.push_string("PT${items.len}["); items.for_each(x => fp_pat(out, x)); out.push_string("]") },
+    .PatLit(l) => { out.push_string("PL"); fp_lit(out, l) },
+    .PatCtor(pfx, tag, args) => {
+      out.push_string("PC${pfx.len}[")
+      pfx.for_each(s => fp_str(out, s))
+      out.push_string("]")
+      fp_str(out, tag)
+      out.push_string("${args.len}[")
+      args.for_each(a => fp_pat(out, a))
+      out.push_string("]")
+    }
+  }
+  fp_span(out, p.pat_at)
+}
+
+fn fp_fn_sig(out: scoped mut Bytes, s: ast.FnSig) -> Unit / {} {
+  out.push_string(match s.sig_vis { .Public => "P", .Internal => "I" })
+  out.push_string(if s.sig_unsafe { "U" } else { "S" })
+  fp_str(out, s.sig_name)
+  fp_span(out, s.sig_name_at)
+  fp_tparams(out, s.sig_tparams)
+  out.push_string(if s.sig_has_self { "1" } else { "0" })
+  out.push_string("PA${s.sig_params.len}[")
+  s.sig_params.for_each(p => match p {
+    .PVal(n, pt, at) => { out.push_string("V"); fp_str(out, n); fp_param_typ(out, pt); fp_span(out, at) },
+    .PUsing(n, r, at) => { out.push_string("U"); fp_str(out, n); fp_req(out, r); fp_span(out, at) }
+  })
+  out.push_string("]")
+  match s.sig_ret { .None => out.push_string("RN;"), .Some(r) => { out.push_string("RS"); fp_typ(out, r) } }
+  fp_where(out, s.sig_where)
+  fp_effs(out, s.sig_effects, s.sig_effect_spans)
+  fp_span(out, s.sig_at)
+}
+
+fn fp_stmt(out: scoped mut Bytes, st: ast.Stmt) -> Unit / {} = match st {
+  .SLet(m, pat, typ, init, at) => {
+    out.push_string(if m { "SL1" } else { "SL0" })
+    fp_pat(out, pat)
+    match typ { .None => out.push_string("N;"), .Some(t) => { out.push_string("S"); fp_typ(out, t) } }
+    fp_expr(out, init)
+    fp_span(out, at)
+  },
+  .SLocalFn(f) => { out.push_string("SF"); fp_fn_decl(out, f) },
+  .SImport(imp) => { out.push_string("SI"); fp_import(out, imp) },
+  .SDefer(body, at) => { out.push_string("SD"); fp_expr(out, body); fp_span(out, at) },
+  .SUse(name, rhs, at) => { out.push_string("SU"); fp_str(out, name); fp_expr(out, rhs); fp_span(out, at) },
+  .SExpr(e) => { out.push_string("SE"); fp_expr(out, e) }
+}
+
+fn fp_expr(out: scoped mut Bytes, e: ast.Expr) -> Unit / {} {
+  match e.node {
+    .ELit(l) => { out.push_string("L"); fp_lit(out, l) },
+    .EVar(n) => { out.push_string("V"); fp_str(out, n) },
+    .ETuple(xs) => { out.push_string("T${xs.len}["); xs.for_each(x => fp_expr(out, x)); out.push_string("]") },
+    .ETemplate(xs) => { out.push_string("TP${xs.len}["); xs.for_each(x => fp_expr(out, x)); out.push_string("]") },
+    .EShow(x) => { out.push_string("SH"); fp_expr(out, x) },
+    .ETupleProj(b, i) => { out.push_string("PJ${i}:"); fp_expr(out, b) },
+    .EList(xs) => { out.push_string("LS${xs.len}["); xs.for_each(x => fp_expr(out, x)); out.push_string("]") },
+    .EVariant(pfx, tag, args) => {
+      out.push_string("VR${pfx.len}[")
+      pfx.for_each(s => fp_str(out, s))
+      out.push_string("]")
+      fp_str(out, tag)
+      match args {
+        .None => out.push_string("N;"),
+        .Some(xs) => { out.push_string("S${xs.len}["); xs.for_each(x => fp_expr(out, x)); out.push_string("]") }
+      }
+    },
+    .EUnary(op, x) => { out.push_string("UN"); fp_str(out, op); fp_expr(out, x) },
+    .EBinary(op, a, b) => { out.push_string("BN"); fp_str(out, op); fp_expr(out, a); fp_expr(out, b) },
+    .EAwait(x) => { out.push_string("AW"); fp_expr(out, x) },
+    .ETry(x) => { out.push_string("TR"); fp_expr(out, x) },
+    .EAssign(a, b) => { out.push_string("AS"); fp_expr(out, a); fp_expr(out, b) },
+    .ECall(c, targs, args) => {
+      out.push_string("CA")
+      fp_expr(out, c)
+      out.push_string("${targs.len}[")
+      targs.for_each(t => fp_typ(out, t))
+      out.push_string("]${args.len}[")
+      args.for_each(a => match a {
+        .ArgExpr(x) => { out.push_string("E"); fp_expr(out, x) },
+        .ArgUsing(n, ts, at) => {
+          out.push_string("U")
+          fp_str(out, n)
+          out.push_string("${ts.len}[")
+          ts.for_each(t => fp_typ(out, t))
+          out.push_string("]")
+          fp_span(out, at)
+        }
+      })
+      out.push_string("]")
+    },
+    .EIndex(a, b) => { out.push_string("IX"); fp_expr(out, a); fp_expr(out, b) },
+    .EField(b, n) => { out.push_string("FD"); fp_expr(out, b); fp_str(out, n) },
+    .ECopy(b, upds) => {
+      out.push_string("CP")
+      fp_expr(out, b)
+      out.push_string("${upds.len}[")
+      upds.for_each(u => { fp_str(out, u.0); fp_expr(out, u.1); fp_span(out, u.2) })
+      out.push_string("]")
+    },
+    .ETrailing(t, ps, stmts) => {
+      out.push_string("TL")
+      fp_expr(out, t)
+      out.push_string("${ps.len}[")
+      ps.for_each(p => { fp_str(out, p.0); fp_span(out, p.1) })
+      out.push_string("]${stmts.len}[")
+      stmts.for_each(s => fp_stmt(out, s))
+      out.push_string("]")
+    },
+    .ELambda(ps, body) => {
+      out.push_string("LM${ps.len}[")
+      ps.for_each(p => { fp_str(out, p.0); fp_span(out, p.1) })
+      out.push_string("]")
+      fp_expr(out, body)
+    },
+    .EBlock(stmts) => { out.push_string("BK${stmts.len}["); stmts.for_each(s => fp_stmt(out, s)); out.push_string("]") },
+    .EUnsafe(b) => { out.push_string("US"); fp_expr(out, b) },
+    .ERecover(b) => { out.push_string("RC"); fp_expr(out, b) },
+    .EIf(c, t, el) => {
+      out.push_string("IF")
+      fp_expr(out, c)
+      fp_expr(out, t)
+      match el { .None => out.push_string("N;"), .Some(x) => { out.push_string("S"); fp_expr(out, x) } }
+    },
+    .EWhile(c, b) => { out.push_string("WL"); fp_expr(out, c); fp_expr(out, b) },
+    .ELoop(b) => { out.push_string("LP"); fp_expr(out, b) },
+    .EBreak(p) => {
+      out.push_string("BR")
+      match p { .None => out.push_string("N;"), .Some(x) => { out.push_string("S"); fp_expr(out, x) } }
+    },
+    .EContinue => out.push_string("CT"),
+    .EReturn(p) => {
+      out.push_string("RT")
+      match p { .None => out.push_string("N;"), .Some(x) => { out.push_string("S"); fp_expr(out, x) } }
+    },
+    .EMatch(sc, arms) => {
+      out.push_string("MT")
+      fp_expr(out, sc)
+      out.push_string("${arms.len}[")
+      arms.for_each(a => {
+        fp_pat(out, a.arm_pat)
+        match a.arm_guard { .None => out.push_string("N;"), .Some(g) => { out.push_string("S"); fp_expr(out, g) } }
+        fp_expr(out, a.arm_body)
+        fp_span(out, a.arm_at)
+      })
+      out.push_string("]")
+    }
+  }
+  fp_span(out, e.at)
+}
+
+fn fp_fn_decl(out: scoped mut Bytes, f: ast.FnDecl) -> Unit / {} {
+  fp_fn_sig(out, f.fn_sig)
+  fp_expr(out, f.fn_body)
+  fp_span(out, f.fn_at)
+}
+
+fn fp_decl(out: scoped mut Bytes, d: ast.Decl) -> Unit / {} = match d {
+  .DFn(f) => { out.push_string("DF"); fp_fn_decl(out, f) },
+  .DConst(vis, name, nat, typ, init, at) => {
+    out.push_string("DC")
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    match typ { .None => out.push_string("N;"), .Some(t) => { out.push_string("S"); fp_typ(out, t) } }
+    fp_expr(out, init)
+    fp_span(out, at)
+  },
+  .DRecord(vis, is_opaque, name, nat, tps, fields, conforms, methods, at) => {
+    out.push_string(if is_opaque { "DRO" } else { "DR" })
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    fp_fields(out, fields)
+    fp_conforms(out, conforms)
+    out.push_string("M${methods.len}[")
+    methods.for_each(m => fp_fn_decl(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DClass(vis, is_opaque, name, nat, tps, fields, conforms, methods, at) => {
+    out.push_string(if is_opaque { "DLO" } else { "DL" })
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    fp_fields(out, fields)
+    fp_conforms(out, conforms)
+    out.push_string("M${methods.len}[")
+    methods.for_each(m => fp_fn_decl(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DEnum(vis, is_opaque, name, nat, tps, conforms, cases, methods, at) => {
+    out.push_string(if is_opaque { "DEO" } else { "DE" })
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    fp_conforms(out, conforms)
+    out.push_string("C${cases.len}[")
+    cases.for_each(c => { fp_str(out, c.ec_name); fp_fields(out, c.ec_fields); fp_span(out, c.ec_at) })
+    out.push_string("]M${methods.len}[")
+    methods.for_each(m => fp_fn_decl(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DInterface(vis, name, nat, tps, methods, at) => {
+    out.push_string("DI")
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    out.push_string("M${methods.len}[")
+    methods.for_each(m => fp_fn_sig(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DWitness(vis, name, nat, tps, iface, target, wh, methods, at) => {
+    out.push_string("DW")
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    fp_iface_ref(out, iface)
+    fp_typ(out, target)
+    fp_where(out, wh)
+    out.push_string("M${methods.len}[")
+    methods.for_each(m => fp_fn_decl(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DExtension(vis, name, nat, tps, target, methods, at) => {
+    out.push_string("DX")
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_tparams(out, tps)
+    fp_typ(out, target)
+    out.push_string("M${methods.len}[")
+    methods.for_each(m => fp_fn_decl(out, m))
+    out.push_string("]")
+    fp_span(out, at)
+  },
+  .DConstraint(vis, name, nat, param, pat, reqs, at) => {
+    out.push_string("DK")
+    out.push_string(match vis { .Public => "P", .Internal => "I" })
+    fp_str(out, name)
+    fp_span(out, nat)
+    fp_str(out, param)
+    fp_span(out, pat)
+    out.push_string("R${reqs.len}[")
+    reqs.for_each(r => fp_req(out, r))
+    out.push_string("]")
+    fp_span(out, at)
+  }
+}
+
+// Lossless structural AST serialization (including conformances, where-clauses,
+// imports, and source spans) for Query_db early-cutoff digests.
+pub fn fingerprint_file(file: ast.File) -> String / {} {
+  let buf = Bytes.build { out =>
+    match file.f_package {
+      .None => out.push_string("PN;"),
+      .Some(pkg) => {
+        out.push_string("PS")
+        fp_str(out, pkg.pkg_name)
+        fp_opt_str(out, pkg.pkg_version)
+        fp_span(out, pkg.pkg_at)
+      }
+    }
+    match file.f_module {
+      .None => out.push_string("MN;"),
+      .Some(p) => { out.push_string("MS${p.len}["); p.for_each(s => fp_str(out, s)); out.push_string("]") }
+    }
+    out.push_string("I${file.f_imports.len}[")
+    file.f_imports.for_each(imp => fp_import(out, imp))
+    out.push_string("]D${file.f_decls.len}[")
+    file.f_decls.for_each(d => fp_decl(out, d))
+    out.push_string("]")
+  }
+  finish(buf)
+}
+
+fn hex_nibble(n: Int) -> Int / {} = b"0123456789abcdef"[n & 15]
+
+pub fn json_escape(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { buf =>
+    buf.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      if c == 34 { buf.push_string("\\\"") }
+      else if c == 92 { buf.push_string("\\\\") }
+      else if c == 10 { buf.push_string("\\n") }
+      else if c == 13 { buf.push_string("\\r") }
+      else if c == 9 { buf.push_string("\\t") }
+      else if c < 32 {
+        buf.push_string("\\u00")
+        buf.push_byte(hex_nibble(c >> 4))
+        buf.push_byte(hex_nibble(c))
+      } else {
+        buf.push_byte(c)
+      }
+      i = i + 1
+    }
+    buf.push_byte(34)
+  }
+  finish(out)
+}
+
+pub fn span_json(s: diag.Span) -> String / {} =
+  "{\"source\":${json_escape(s.source)},\"start\":${s.start},\"stop\":${s.stop},\"line\":${s.line},\"col\":${s.col}}"
+
+pub fn diagnostic_json(source_text: String, d: diag.Diag) -> String / {} {
+  let formatted = diag.format_with_sources(_ => .Some(source_text), d)
+  let locs = d.locations.map(p => {
+    let (label, sp) = p
+    "{\"label\":${json_escape(label)},\"source\":${json_escape(sp.source)},\"start\":${sp.start},\"stop\":${sp.stop},\"line\":${sp.line},\"col\":${sp.col}}"
+  }).join(",")
+  "{\"code\":${json_escape(d.code)},\"message\":${json_escape(d.message)},\"formatted\":${json_escape(formatted)},\"locations\":[${locs}]}"
+}
+
+fn symbol_json(kind: String, name: String, detail: String, sp: diag.Span, children: List[String]) -> String / {} =
+  "{\"name\":${json_escape(name)},\"kind\":${json_escape(kind)},\"detail\":${json_escape(detail)},\"span\":${span_json(sp)},\"selectionSpan\":${span_json(sp)},\"children\":[${children.join(",")}]}"
+
+fn method_symbol_json(m: ast.FnDecl) -> String / {} =
+  symbol_json("method", m.fn_sig.sig_name, fmt_fn_sig(m.fn_sig), m.fn_at, [])
+
+fn decl_symbol_json(decl: ast.Decl) -> String / {} = match decl {
+  .DFn(f) => symbol_json("fn", f.fn_sig.sig_name, fmt_fn_sig(f.fn_sig), f.fn_at, []),
+  .DConst(_, name, _, _, _, at) => symbol_json("const", name, "const", at, []),
+  .DRecord(_, _, name, _, tps, _, _, ms, at) => symbol_json("record", name, fmt_tparams(tps), at, ms.map(method_symbol_json)),
+  .DClass(_, _, name, _, tps, _, _, ms, at) => symbol_json("class", name, fmt_tparams(tps), at, ms.map(method_symbol_json)),
+  .DEnum(_, _, name, _, tps, _, cs, _, at) =>
+    symbol_json("enum", name, fmt_tparams(tps), at, cs.map(c => symbol_json("case", c.ec_name, "variant", c.ec_at, []))),
+  .DInterface(_, name, _, tps, ms, at) =>
+    symbol_json("interface", name, fmt_tparams(tps), at, ms.map(m => symbol_json("method", m.sig_name, fmt_fn_sig(m), m.sig_at, []))),
+  .DWitness(_, name, _, _, iface, target, _, _, at) =>
+    symbol_json("witness", name, "${fmt_iface_ref(iface)} for ${fmt_typ(target)}", at, []),
+  .DExtension(_, name, _, _, target, _, at) =>
+    symbol_json("extension", name, "for ${fmt_typ(target)}", at, []),
+  .DConstraint(_, name, _, param, _, _, at) =>
+    symbol_json("constraint", name, "[${param}]", at, [])
+}
+
+pub fn syntax_export_json(source: String, input: String) -> String / {} =
+  match lexer.lex_bytes(source, input.bytes()) {
+    .Err(d) =>
+      "{\"schema\":\"keel.syntax.v3\",\"ok\":false,\"tokens\":[],\"symbols\":[],\"diagnostics\":[${diagnostic_json(input, d)}]}",
+    .Ok(toks) => {
+      let tok_json = toks.map(t => "{\"kind\":${json_escape(fmt_token_kind(t.kind))},\"span\":${span_json(t.at)}}").join(",")
+      match parser.parse_tokens(toks) {
+        .Err(d) =>
+          "{\"schema\":\"keel.syntax.v3\",\"ok\":false,\"tokens\":[${tok_json}],\"symbols\":[],\"diagnostics\":[${diagnostic_json(input, d)}]}",
+        .Ok(parsed) => {
+          let syms = parsed.f_decls.map(decl_symbol_json).join(",")
+          "{\"schema\":\"keel.syntax.v3\",\"ok\":true,\"tokens\":[${tok_json}],\"symbols\":[${syms}],\"diagnostics\":[]}"
+        }
+      }
+    }
+  }

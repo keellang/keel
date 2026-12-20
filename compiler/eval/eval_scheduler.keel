@@ -1,0 +1,489 @@
+package keel_compiler version "1.0.0"
+module eval.eval_scheduler
+
+import module support.diag
+import module eval.eval_value as v
+import module eval.eval_scalar as scalar
+import module eval.eval_host as host
+
+// The machine owns interpreter stacks. The scheduler owns the continuation
+// at each suspension point, including a scope's in-progress child drain.
+pub enum Action {
+  ReturnVal(value: v.Value), RaiseFailure(reason: v.EvalFailure), Parked,
+  WithLock(callback: v.Value, guard: v.Value)
+}
+
+pub enum Event {
+  Launch(id: Int, at: diag.Span, callback: v.Value),
+  Resume(id: Int, result: Result[v.Value, v.EvalFailure]),
+  Poll(blocking: Bool), Complete(result: Result[v.Value, v.EvalFailure])
+}
+
+pub record Queue[T](front: MutList[T], back: MutList[T])
+
+fn queue[T]() -> Queue[T] / Mut = Queue(MutList[T].new(), MutList[T].new())
+
+fn take[T](q: Queue[T]) -> Option[T] / Mut {
+  if q.front.len == 0 {
+    while q.back.len > 0 {
+      match q.back.pop() {
+        .Some(item) => q.front.push(item),
+        .None => v.invalid("queue")
+      }
+    }
+  }
+  q.front.pop()
+}
+
+fn unregister(q: Queue[Int], id: Int) -> Unit / Mut {
+  let mut n = q.front.len + q.back.len
+  while n > 0 {
+    match take(q) {
+      .Some(other) => { if other != id { q.back.push(other) } },
+      .None => v.invalid("wait queue")
+    }
+    n = n - 1
+  }
+}
+
+pub class Group(previous: Int, at: diag.Span, mut children: MutList[Int])
+pub class Drain(mut result: Result[v.Value, v.EvalFailure], mut batch: MutList[Int])
+
+pub enum Status {
+  Fresh(at: diag.Span, callback: v.Value), Running,
+  Receiving(channel: v.EvalChannel), Networking, NetworkReply(result: Result[v.Value, v.EvalFailure]),
+  Woken(value: v.Value),
+  Joining(target: v.EvalTask), Draining(drain: Drain, child: Int),
+  Interrupted(reason: v.EvalFailure, drain: Option[Drain]),
+  Finished(result: Result[v.Value, v.EvalFailure])
+}
+
+pub class Fiber(
+  task: v.EvalTask, mut status: Status, mut group: Int, waiters: Queue[Int],
+  mut pending: Option[v.EvalFailure], mut generation: Int
+)
+
+pub class Scheduler(
+  reactor: host.Reactor, mut current: Int,
+  fibers: MutMap[Int, Fiber], mut next_fiber: Int,
+  groups: MutMap[Int, Group], mut next_group: Int,
+  ready: Queue[(Int, Int)],
+  mut ticks: Int, mut polled: Bool
+)
+
+fn fiber(sc: Scheduler, id: Int) -> Fiber / Mut = match sc.fibers.get(id) {
+  .Some(t) => t,
+  .None => v.invalid("fiber ${id}")
+}
+
+fn group(sc: Scheduler, id: Int) -> Group / Mut = match sc.groups.get(id) {
+  .Some(g) => g,
+  .None => v.invalid("group ${id}")
+}
+
+pub fn new_scheduler(at: diag.Span) -> Scheduler / Mut {
+  let fibers = MutMap[Int, Fiber].new()
+  let groups = MutMap[Int, Group].new()
+  // The machine enters task zero directly, inside its implicit scope.
+  ignore(groups.insert(0, Group(0, at, MutList[Int].new())))
+  ignore(fibers.insert(0, Fiber(v.EvalTask(0, .None, false), .Running, 0, queue[Int](), .None, 0)))
+  Scheduler(host.create_reactor(), 0, fibers, 1, groups, 1,
+    queue[(Int, Int)](), 1, false)
+}
+
+fn enqueue(sc: Scheduler, id: Int) -> Unit / Mut {
+  let t = fiber(sc, id)
+  t.generation = t.generation + 1
+  sc.ready.back.push((id, t.generation))
+}
+
+pub fn spawn(sc: Scheduler, at: diag.Span, callback: v.Value) -> v.Value / Mut {
+  match callback { .VClosure(_, _) => unit, _ => v.invalid("Async_spawn") }
+  let id = sc.next_fiber
+  sc.next_fiber = id + 1
+  let gid = fiber(sc, sc.current).group
+  let handle = v.EvalTask(id, .None, false)
+  ignore(sc.fibers.insert(id, Fiber(handle, .Fresh(at, callback), gid, queue[Int](), .None, 0)))
+  group(sc, gid).children.push(id)
+  enqueue(sc, id)
+  .VTask(handle)
+}
+
+fn finish_task(sc: Scheduler, id: Int, result: Result[v.Value, v.EvalFailure]) -> Unit / Mut {
+  let t = fiber(sc, id)
+  t.task.result = .Some(result)
+  t.status = .Finished(result)
+  while true {
+    match take(t.waiters) {
+      .Some(waiter) => enqueue(sc, waiter),
+      .None => break
+    }
+  }
+}
+
+pub fn finish(sc: Scheduler, result: Result[v.Value, v.EvalFailure]) -> Unit / Mut =
+  finish_task(sc, sc.current, result)
+
+// An interrupted continuation is requeued at the tail. Its earlier wake,
+// if any, remains in FIFO order but can no longer run that continuation.
+fn interrupt(sc: Scheduler, id: Int, reason: v.EvalFailure) -> Unit / Mut {
+  let t = match sc.fibers.get(id) { .Some(f) => f, .None => return unit }
+  let mut drain: Option[Drain] = .None
+  match t.status {
+    .Finished(_) => return unit,
+    .Fresh(_, _) => return finish_task(sc, id, .Err(reason)),
+    .Running => {
+      t.pending = .Some(reason)
+      return unit
+    },
+    .Interrupted(_, _) => {
+      t.pending = .Some(reason)
+      return unit
+    },
+    .Receiving(channel) => unregister(Queue(channel.rdr_front, channel.rdr_back), id),
+    .Networking => host.cancel(sc.reactor, id),
+    .NetworkReply(_) => host.cancel(sc.reactor, id),
+    .Joining(target) => match sc.fibers.get(target.id) {
+      .Some(tf) => unregister(tf.waiters, id),
+      .None => unit
+    },
+    .Draining(d, child) => {
+      match sc.fibers.get(child) {
+        .Some(cf) => unregister(cf.waiters, id),
+        .None => unit
+      }
+      drain = .Some(d)
+    },
+    .Woken(_) => unit
+  }
+  t.status = .Interrupted(reason, drain)
+  enqueue(sc, id)
+}
+
+pub fn take_cancel(sc: Scheduler) -> Option[v.EvalFailure] / Mut {
+  let t = fiber(sc, sc.current)
+  let pending = t.pending
+  t.pending = .None
+  pending
+}
+
+fn suspend(sc: Scheduler, status: Status) -> Action / Mut {
+  let t = fiber(sc, sc.current)
+  t.status = status
+  match status { .Woken(_) => enqueue(sc, sc.current), _ => unit }
+  match take_cancel(sc) {
+    .Some(reason) => interrupt(sc, sc.current, reason),
+    .None => unit
+  }
+  .Parked
+}
+
+pub fn yield_task(sc: Scheduler, value: v.Value) -> Action / Mut =
+  suspend(sc, .Woken(value))
+
+pub fn park_net(sc: Scheduler) -> Action / Mut = suspend(sc, .Networking)
+
+fn wake_reader(sc: Scheduler, id: Int, value: v.Value) -> Unit / Mut {
+  let t = fiber(sc, id)
+  t.status = .Woken(value)
+  enqueue(sc, id)
+}
+
+pub fn net_ready(sc: Scheduler, id: Int, result: Result[v.Value, v.EvalFailure]) -> Unit / Mut {
+  let t = fiber(sc, id)
+  match t.status {
+    .Networking => {
+      // An accepted socket belongs to the reactor until this task actually
+      // resumes. A cancellation while queued must still release it.
+      t.status = .NetworkReply(result)
+      enqueue(sc, id)
+    },
+    _ => v.invalid("network wake")
+  }
+}
+
+fn joined(handle: v.EvalTask, result: Result[v.Value, v.EvalFailure]) -> v.Value / Mut {
+  handle.joined = true
+  match result {
+    .Ok(value) => v.ok(value),
+    .Err(reason) => v.err(.VFailure(reason))
+  }
+}
+
+pub fn task_op(sc: Scheduler, at: diag.Span, op: String, args: List[v.Value]) -> Action / Mut {
+  let handle = match args[0] { .VTask(h) => h, _ => v.invalid(op) }
+  match op {
+    "join" => match handle.result {
+      .Some(result) => .ReturnVal(joined(handle, result)),
+      .None => {
+        let t = fiber(sc, handle.id)
+        t.waiters.back.push(sc.current)
+        suspend(sc, .Joining(handle))
+      }
+    },
+    "cancel" => {
+      match handle.result {
+        .Some(_) => unit,
+        .None => interrupt(sc, handle.id, v.failure(at, "cancelled"))
+      }
+      .ReturnVal(.VUnit)
+    },
+    _ => v.invalid(op)
+  }
+}
+
+pub fn enter_scope(sc: Scheduler, at: diag.Span) -> v.Value / Mut {
+  let owner = fiber(sc, sc.current)
+  let id = sc.next_group
+  sc.next_group = id + 1
+  ignore(sc.groups.insert(id, Group(owner.group, at, MutList[Int].new())))
+  owner.group = id
+  .VScope(id)
+}
+
+// Cancellation itself is expected during scope exit. A failure from a
+// cancelled task's deferred cleanup is still observable by the owner.
+fn add_failure(d: Drain, reason: v.EvalFailure) -> Unit / Mut {
+  let extra = List[(String, diag.Span)].build { out =>
+    if reason.primary != "cancelled" { out.push((reason.primary, reason.at)) }
+    reason.suppressed.for_each(pair => out.push(pair))
+  }
+  if extra.len == 0 { return unit }
+  match d.result {
+    .Ok(_) => {
+      let (primary, at) = extra[0]
+      d.result = .Err(v.EvalFailure(primary, extra[1..<extra.len], at))
+    },
+    .Err(first) => {
+      let all = List[(String, diag.Span)].build { out =>
+        first.suppressed.for_each(pair => out.push(pair))
+        extra.for_each(pair => out.push(pair))
+      }
+      d.result = .Err(first.copy(suppressed = all))
+    }
+  }
+}
+
+fn result_action(result: Result[v.Value, v.EvalFailure]) -> Action / {} = match result {
+  .Ok(value) => .ReturnVal(value), .Err(reason) => .RaiseFailure(reason)
+}
+
+fn drain_scope(sc: Scheduler, d: Drain) -> Action / Mut {
+  let owner = fiber(sc, sc.current)
+  let gid = owner.group
+  let g = group(sc, gid)
+  while d.batch.len > 0 || g.children.len > 0 {
+    if d.batch.len == 0 {
+      // A child can spawn during cleanup. Cancel the whole current batch in
+      // reverse creation order, then drain any new children in a fresh batch.
+      d.batch = g.children
+      g.children = MutList[Int].new()
+      let mut i = d.batch.len
+      while i > 0 {
+        i = i - 1
+        interrupt(sc, d.batch[i], v.failure(g.at, "cancelled"))
+      }
+    }
+    let id = d.batch[d.batch.len - 1]
+    match sc.fibers.get(id) {
+      .None => ignore(d.batch.pop()),
+      .Some(child) => match child.status {
+        .Finished(result) => {
+          match result {
+            .Err(reason) if !child.task.joined => add_failure(d, reason),
+            _ => unit
+          }
+          ignore(sc.fibers.remove(id))
+          ignore(d.batch.pop())
+        },
+        _ => {
+          child.waiters.back.push(sc.current)
+          return suspend(sc, .Draining(d, id))
+        }
+      }
+    }
+  }
+  owner.group = g.previous
+  if gid != 0 { ignore(sc.groups.remove(gid)) }
+  result_action(d.result)
+}
+
+pub fn leave_scope(sc: Scheduler, result: Result[v.Value, v.EvalFailure]) -> Action / Mut =
+  drain_scope(sc, Drain(result, MutList[Int].new()))
+
+fn resume_drain(sc: Scheduler, id: Int, d: Drain) -> Option[Event] / Mut =
+  match drain_scope(sc, d) {
+    .ReturnVal(value) => .Some(.Resume(id, .Ok(value))),
+    .RaiseFailure(reason) => .Some(.Resume(id, .Err(reason))),
+    .Parked => .None,
+    .WithLock(_, _) => v.invalid("scope drain")
+  }
+
+fn dispatch(sc: Scheduler, id: Int, generation: Int) -> Option[Event] / Mut {
+  let t = match sc.fibers.get(id) { .Some(f) => f, .None => return .None }
+  if generation != t.generation { return .None }
+  let status = t.status
+  match status { .Finished(_) => return .None, _ => unit }
+  sc.current = id
+  t.status = .Running
+  match status {
+    .Fresh(at, cb) => .Some(.Launch(id, at, cb)),
+    .Woken(value) => .Some(.Resume(id, .Ok(value))),
+    .NetworkReply(result) => {
+      host.deliver(sc.reactor, id)
+      .Some(.Resume(id, result))
+    },
+    .Joining(target) => {
+      // Mark joined on actual resumption, since cancellation can supersede
+      // a join that has already been queued.
+      match target.result {
+        .Some(result) => .Some(.Resume(id, .Ok(joined(target, result)))),
+        .None => v.invalid("join wake")
+      }
+    },
+    .Draining(d, _) => resume_drain(sc, id, d),
+    .Interrupted(reason, .None) => .Some(.Resume(id, .Err(reason))),
+    .Interrupted(reason, .Some(d)) => {
+      add_failure(d, reason)
+      let child = d.batch[d.batch.len - 1]
+      interrupt(sc, child, v.failure(group(sc, t.group).at, "cancelled"))
+      resume_drain(sc, id, d)
+    },
+    .Finished(_) => v.invalid("task wake"),
+    .Running => v.invalid("task wake"),
+    .Receiving(_) => v.invalid("task wake"),
+    .Networking => v.invalid("task wake")
+  }
+}
+
+pub fn next_task(sc: Scheduler) -> Event / Mut {
+  let root = fiber(sc, 0)
+  loop {
+    match root.status {
+      .Finished(result) => return .Complete(result),
+      _ => unit
+    }
+    let empty = sc.ready.front.len == 0 && sc.ready.back.len == 0
+    if empty {
+      if host.has_waiters(sc.reactor) {
+        sc.polled = true
+        return .Poll(true)
+      }
+      let reason = v.failure(group(sc, 0).at, "async deadlock: no runnable tasks")
+      match root.status {
+        .Running => return .Complete(.Err(reason)),
+        .Interrupted(_, _) => return .Complete(.Err(reason)),
+        _ => interrupt(sc, 0, reason)
+      }
+    } else if !sc.polled {
+      sc.ticks = sc.ticks + 1
+      if (sc.ticks & 63) == 0 && host.has_waiters(sc.reactor) {
+        sc.polled = true
+        return .Poll(false)
+      }
+    }
+    sc.polled = false
+    match take(sc.ready) {
+      .Some((id, generation)) => match dispatch(sc, id, generation) {
+        .Some(event) => return event,
+        .None => unit
+      },
+      .None => v.invalid("empty run queue")
+    }
+  }
+}
+
+pub fn channel_op(sc: Scheduler, at: diag.Span, op: String, args: List[v.Value]) -> Action / Mut {
+  if op == "new" {
+    let ch = v.EvalChannel(MutList[v.Value].new(), MutList[v.Value].new(),
+                           MutList[Int].new(), MutList[Int].new(), false)
+    return .ReturnVal(.VChannel(ch))
+  }
+  let ch = match args[0] { .VChannel(c) => c, _ => v.invalid(op) }
+  let messages = Queue(ch.msg_front, ch.msg_back)
+  let readers = Queue(ch.rdr_front, ch.rdr_back)
+  match op {
+    "send" => {
+      if ch.closed { return .RaiseFailure(v.failure(at, "send on closed channel")) }
+      match take(readers) {
+        .Some(reader) => wake_reader(sc, reader, v.some(args[1])),
+        .None => messages.back.push(args[1])
+      }
+      .ReturnVal(.VUnit)
+    },
+    "recv" => match take(messages) {
+      .Some(message) => .ReturnVal(v.some(message)),
+      .None if ch.closed => .ReturnVal(v.none()),
+      .None => {
+        readers.back.push(sc.current)
+        suspend(sc, .Receiving(ch))
+      }
+    },
+    "close" => {
+      ch.closed = true
+      while true {
+        match take(readers) {
+          .Some(reader) => wake_reader(sc, reader, v.none()),
+          .None => break
+        }
+      }
+      .ReturnVal(.VUnit)
+    },
+    _ => v.invalid(op)
+  }
+}
+
+fn atomic_equal(a: v.Value, b: v.Value) -> Bool / {} = match (a, b) {
+  (.VInt(x), .VInt(y)) => x == y,
+  (.VBool(x), .VBool(y)) => x == y,
+  _ => v.invalid("compare_exchange")
+}
+
+pub fn atomic_op(at: diag.Span, op: String, args: List[v.Value]) -> Action / Mut {
+  if op == "new" { return .ReturnVal(.VAtomic(v.Cell(args[0]))) }
+  let cell = match args[0] { .VAtomic(c) => c, _ => v.invalid(op) }
+  let old = cell.value
+  match op {
+    "load" => .ReturnVal(old),
+    "store" => {
+      cell.value = args[1]
+      .ReturnVal(.VUnit)
+    },
+    "compare_exchange" => {
+      if !atomic_equal(old, args[1]) { return .ReturnVal(v.err(old)) }
+      cell.value = args[2]
+      .ReturnVal(v.ok(old))
+    },
+    "fetch_add" => match scalar.binary(at, "+", [old, args[1]]) {
+      .Err(reason) => .RaiseFailure(reason),
+      .Ok(value) => {
+        cell.value = value
+        .ReturnVal(old)
+      }
+    },
+    _ => v.invalid(op)
+  }
+}
+
+pub fn mutex_op(at: diag.Span, op: String, args: List[v.Value]) -> Action / Mut =
+  match (op, args[0]) {
+    ("new", initial) => .ReturnVal(.VMutex(v.EvalMutex(initial, false, false))),
+    ("get", .VGuard(m)) => .ReturnVal(m.contents),
+    ("set", .VGuard(m)) => {
+      m.contents = args[1]
+      .ReturnVal(.VUnit)
+    },
+    ("with_lock", .VMutex(m)) => {
+      if m.poisoned { return .RaiseFailure(v.failure(at, "mutex poisoned")) }
+      if m.locked { return .RaiseFailure(v.failure(at, "mutex already locked")) }
+      m.locked = true
+      .WithLock(args[1], .VGuard(m))
+    },
+    _ => v.invalid(op)
+  }
+
+pub fn unlock(guard: v.Value, failed: Bool) -> Unit / Mut {
+  let m = match guard { .VGuard(mutex) => mutex, _ => v.invalid("unlock") }
+  m.locked = false
+  if failed { m.poisoned = true }
+}

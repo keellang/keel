@@ -1,0 +1,257 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_meta
+
+import module support.diag
+import module ir.ir
+import module wasm.wasm_abi as abi
+import module wasm.wasm_json as j
+import module wasm.wasm_wire as wire
+
+pub record Site(
+  op: ir.Opcode,
+  ty: ir.IrTy,
+  dst: Int,
+  args: List[Int],
+  at: diag.Span,
+  next: Int,
+  handler_slot: Int
+)
+
+pub record Fn(
+  name: String,
+  entry: Int,
+  params: List[Int],
+  accepts_cli_args: Bool,
+  sites: List[Option[Site]],
+  edges: List[(List[Int], List[Int])],
+  tags: List[String]
+)
+
+pub record Image(
+  schemas: List[(String, String, List[String])],
+  consts: List[(String, String)],
+  functions: List[Fn],
+  entry: String,
+  entry_mode: ir.EntryMode,
+  cli_ret: Option[ir.CliRet]
+)
+
+class InternState(
+  source_ids: MutMap[String, Int],
+  sources: MutList[String],
+  span_ids: MutMap[String, Int],
+  spans: MutList[diag.Span]
+)
+
+fn source_id(st: InternState, s: String) -> Int / Mut = match st.source_ids.get(s) {
+  .Some(id) => id,
+  .None => {
+    let id = st.sources.len
+    ignore(st.source_ids.insert(s, id))
+    st.sources.push(s)
+    id
+  }
+}
+
+fn span_key(sp: diag.Span) -> String / {} = "${sp.source}\u{0}${sp.start}:${sp.stop}:${sp.line}:${sp.col}"
+
+fn span_id(st: InternState, sp: diag.Span) -> Int / Mut {
+  let k = span_key(sp)
+  match st.span_ids.get(k) {
+    .Some(id) => id,
+    .None => {
+      let id = st.spans.len
+      ignore(st.span_ids.insert(k, id))
+      st.spans.push(sp)
+      id
+    }
+  }
+}
+
+fn site_json(st: InternState, opt: Option[Site]) -> j.Json / Mut = match opt {
+  .None => .Null,
+  .Some(s) => {
+    let (name, imm) = wire.opcode(s.handler_slot, s.op)
+    .Arr([.Str(name), imm, .Str(wire.layout(s.ty)), .Int(s.dst), j.ints(s.args), .Int(span_id(st, s.at))])
+  }
+}
+
+fn read_site(spans: List[diag.Span], site_count: Int, pc: Int, v: j.Json) -> Result[Option[Site], String] / {} = match v {
+  .Null => .Ok(.None),
+  .Arr(xs) if xs.len == 6 => match (xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]) {
+    (.Str(name), imm, .Str(layout), .Int(dst), args_j, .Int(at)) => {
+      if dst < 0 || at < 0 || at >= spans.len { return .Err(j.invalid()) }
+      let handler_slot = match (name, imm) {
+        ("Recover_enter", .Arr(ps)) if ps.len == 2 => match ps[1] { .Int(s) if s >= 0 => s, _ => return .Err(j.invalid()) },
+        _ => -1
+      }
+      let op = wire.read_opcode(name, imm)?
+      match op {
+        .RecoverEnter(hpc) => {
+          if hpc < 0 || hpc >= site_count { return .Err(j.invalid()) }
+        },
+        _ => unit
+      }
+      let ty = wire.of_layout(layout)?
+      let args = j.as_list[Int](args_j, j.as_int)?
+      let mut ai = 0
+      while ai < args.len {
+        if args[ai] < 0 { return .Err(j.invalid()) }
+        ai = ai + 1
+      }
+      .Ok(.Some(Site(op, ty, dst, args, spans[at], pc + 1, handler_slot)))
+    },
+    _ => .Err(j.invalid())
+  },
+  _ => .Err(j.invalid())
+}
+
+fn func_json(st: InternState, f: Fn) -> j.Json / Mut {
+  let fields = MutList[(String, j.Json)].new()
+  fields.push(("name", .Str(f.name)))
+  fields.push(("entry", .Int(f.entry)))
+  fields.push(("params", j.ints(f.params)))
+  if f.accepts_cli_args { fields.push(("accepts_cli_args", .Bool(true))) }
+  let sites_j = MutList[j.Json].new()
+  let mut i = 0
+  while i < f.sites.len { sites_j.push(site_json(st, f.sites[i])); i = i + 1 }
+  fields.push(("sites", .Arr(sites_j.snapshot())))
+  let edges_j = f.edges.map(e => j.Json.Arr([j.ints(e.0), j.ints(e.1)]))
+  fields.push(("edges", .Arr(edges_j)))
+  fields.push(("tags", j.strings(f.tags)))
+  .Obj(fields.snapshot())
+}
+
+fn read_func(spans: List[diag.Span], data: j.Json) -> Result[Fn, String] / Mut {
+  let name = j.as_str(j.field("name", data)?)?
+  let entry = j.as_int(j.field("entry", data)?)?
+  let params = j.as_list[Int](j.field("params", data)?, j.as_int)?
+  let accepts_cli_args = match j.field_opt("accepts_cli_args", data) {
+    .Some(.Bool(b)) => b,
+    .None => false,
+    .Some(_) => return .Err(j.invalid())
+  }
+  let sites_raw = match j.field("sites", data)? { .Arr(xs) => xs, _ => return .Err(j.invalid()) }
+  if entry < 0 || entry >= sites_raw.len { return .Err(j.invalid()) }
+  let mut pi = 0
+  while pi < params.len {
+    if params[pi] < 0 { return .Err(j.invalid()) }
+    pi = pi + 1
+  }
+  let sites = MutList[Option[Site]].new()
+  let mut pc = 0
+  while pc < sites_raw.len {
+    sites.push(read_site(spans, sites_raw.len, pc, sites_raw[pc])?)
+    pc = pc + 1
+  }
+  let edges = j.as_list[(List[Int], List[Int])](j.field("edges", data)?, item => match item {
+    .Arr(xs) if xs.len == 2 => {
+      let dst = j.as_list[Int](xs[0], j.as_int)?
+      let src = j.as_list[Int](xs[1], j.as_int)?
+      if dst.len != src.len { return .Err(j.invalid()) }
+      let mut ei = 0
+      while ei < dst.len {
+        if dst[ei] < 0 || src[ei] < 0 { return .Err(j.invalid()) }
+        ei = ei + 1
+      }
+      .Ok((dst, src))
+    },
+    _ => .Err(j.invalid())
+  })?
+  let tags = j.as_list[String](j.field("tags", data)?, j.as_str)?
+  .Ok(Fn(name, entry, params, accepts_cli_args, sites.snapshot(), edges, tags))
+}
+
+pub fn write(image: Image) -> String / Mut {
+  let st = InternState(MutMap[String, Int].new(), MutList[String].new(), MutMap[String, Int].new(), MutList[diag.Span].new())
+  let fns_j = MutList[j.Json].new()
+  let mut i = 0
+  while i < image.functions.len {
+    fns_j.push(func_json(st, image.functions[i]))
+    i = i + 1
+  }
+  let spans_j = MutList[j.Json].new()
+  i = 0
+  while i < st.spans.len {
+    let sp = st.spans[i]
+    spans_j.push(j.ints([source_id(st, sp.source), sp.start, sp.stop, sp.line, sp.col]))
+    i = i + 1
+  }
+  let entry_mode_s = match image.entry_mode { .EvalMode => "eval", .CliMode => "cli" }
+  let cli_ret_j: j.Json = match image.cli_ret {
+    .None => .Null,
+    .Some(.CliUnit) => .Str("unit"),
+    .Some(.CliInt) => .Str("int"),
+    .Some(.CliResultUnitString) => .Str("result_unit_string")
+  }
+  let schemas_j = image.schemas.map(sc => j.Json.Arr([.Str(sc.0), .Str(sc.1), j.strings(sc.2)]))
+  let consts_j = image.consts.map(c => j.strings([c.0, c.1]))
+  j.encode(.Obj([
+    ("version", .Int(abi.version)),
+    ("entry", .Str(image.entry)),
+    ("entry_mode", .Str(entry_mode_s)),
+    ("cli_ret", cli_ret_j),
+    ("sources", j.strings(st.sources.snapshot())),
+    ("spans", .Arr(spans_j.snapshot())),
+    ("schemas", .Arr(schemas_j)),
+    ("consts", .Arr(consts_j)),
+    ("functions", .Arr(fns_j.snapshot()))
+  ]))
+}
+
+pub fn read(text: String) -> Result[Image, String] / Mut {
+  let obj = j.decode(text)?
+  if j.as_int(j.field("version", obj)?)? != abi.version {
+    return .Err("unsupported Keel WASM ABI version")
+  }
+  let entry = match j.field_opt("entry", obj) {
+    .Some(v) => j.as_str(v)?, .None => "main"
+  }
+  let entry_mode: ir.EntryMode = match j.field_opt("entry_mode", obj) {
+    .Some(.Str("cli")) => .CliMode,
+    .Some(.Str("eval")) => .EvalMode,
+    .None => .EvalMode,
+    .Some(_) => return .Err(j.invalid())
+  }
+  let cli_ret: Option[ir.CliRet] = match j.field_opt("cli_ret", obj) {
+    .None => .None,
+    .Some(.Null) => .None,
+    .Some(.Str("unit")) => .Some(.CliUnit),
+    .Some(.Str("int")) => .Some(.CliInt),
+    .Some(.Str("result_unit_string")) => .Some(.CliResultUnitString),
+    .Some(_) => return .Err(j.invalid())
+  }
+  let sources = j.as_list[String](j.field("sources", obj)?, j.as_str)?
+  let spans = j.as_list[diag.Span](j.field("spans", obj)?, item => match item {
+    .Arr(xs) if xs.len == 5 => match (xs[0], xs[1], xs[2], xs[3], xs[4]) {
+      (.Int(src), .Int(start), .Int(stop), .Int(line), .Int(col)) => {
+        if src < 0 || src >= sources.len { return .Err(j.invalid()) }
+        .Ok(diag.Span(sources[src], start, stop, line, col))
+      },
+      _ => .Err(j.invalid())
+    },
+    _ => .Err(j.invalid())
+  })?
+  let schemas = j.as_list[(String, String, List[String])](j.field("schemas", obj)?, item => match item {
+    .Arr(xs) if xs.len == 3 => match (xs[0], xs[1], xs[2]) {
+      (.Str(n), .Str(k), fs) if k == "record" || k == "class" || k == "enum" => .Ok((n, k, j.as_list[String](fs, j.as_str)?)),
+      _ => .Err(j.invalid())
+    },
+    _ => .Err(j.invalid())
+  })?
+  let consts = j.as_list[(String, String)](j.field("consts", obj)?, item => match item {
+    .Arr(xs) if xs.len == 2 => match (xs[0], xs[1]) {
+      (.Str(n), .Str(f)) => .Ok((n, f)),
+      _ => .Err(j.invalid())
+    },
+    _ => .Err(j.invalid())
+  })?
+  let fns_raw = match j.field("functions", obj)? { .Arr(xs) => xs, _ => return .Err(j.invalid()) }
+  let functions = MutList[Fn].new()
+  let mut i = 0
+  while i < fns_raw.len {
+    functions.push(read_func(spans, fns_raw[i])?)
+    i = i + 1
+  }
+  .Ok(Image(schemas, consts, functions.snapshot(), entry, entry_mode, cli_ret))
+}

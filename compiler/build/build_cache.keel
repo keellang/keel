@@ -1,0 +1,776 @@
+package keel_compiler version "1.0.0"
+module build.build_cache
+
+import package std module path
+import module support.blake256 as blake
+import module pkg.paths
+import module pkg.text
+
+pub enum Policy {
+  CacheReadWrite(root: String),
+  CacheReadOnly(root: String),
+  CacheDisabled
+}
+
+pub enum ObjBucket { Objects, Runtime, Glue }
+
+pub const OBJ_META_HEADER: String = "KEEL_OBJ_META_V1"
+
+pub fn obj_ext() -> String / IO =
+  if io.platform().0 == "windows" { ".obj" } else { ".o" }
+
+pub fn env_verify_cache() -> Bool / IO = match io.get_env("KEEL_VERIFY_CACHE") {
+  .Ok(.Some(v)) => {
+    let low = paths.lower(trim(v))
+    low == "1" || low == "true" || low == "yes" || low == "on"
+  },
+  _ => false
+}
+
+pub fn should_verify_cache(cli_flag: Bool) -> Bool / IO =
+  cli_flag || env_verify_cache()
+
+pub fn compiler_stamp() -> String / IO {
+  match io.executable_path() {
+    .Ok(exe) => match io.metadata(exe) {
+      .Ok((_, size)) => blake.hash_string("keel-stamp-v2:${exe.byte_len()}:${exe}:${size}"),
+      .Err(_) => blake.hash_string("keel-stamp-v2:${exe.byte_len()}:${exe}:unknown")
+    },
+    .Err(_) => blake.hash_string("keel-stamp-v2:unknown")
+  }
+}
+
+fn trim(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut lo = 0
+  let mut hi = b.len
+  while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+  while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+  text.decode(b[lo..<hi])
+}
+
+fn is_dir(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("dir", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("dir", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+fn is_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => !is_dir(p),
+  _ => false
+}
+
+fn exists(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(_) => true,
+  .Err(_) => false
+}
+
+pub fn mkdir_p(dir: String) -> Result[Unit, String] / IO {
+  if dir == "" || dir == "." || dir == "/" { return .Ok(unit) }
+  if exists(dir) {
+    return if is_dir(dir) { .Ok(unit) } else { .Err("build cache path is not a directory: ${dir}") }
+  }
+  let p = paths.parent(dir)
+  if p != dir && p != "" { mkdir_p(p)? }
+  match io.create_dir(dir) {
+    .Ok(_) => .Ok(unit),
+    .Err(msg) => {
+      if is_dir(dir) { .Ok(unit) }
+      else { .Err("cannot create build cache directory ${dir}: ${msg}") }
+    }
+  }
+}
+
+fn create_exclusive_bytes(dir: String, prefix: String, suffix: String, data: Bytes) -> Result[String, String] / IO {
+  let pid = io.pid()
+  let mut attempt = 0
+  while attempt < 32 {
+    let ns = io.monotonic_ns()
+    let candidate = path.join(dir, "${prefix}-${pid}-${attempt}-${ns}${suffix}")
+    match io.create_file_excl(candidate, data) {
+      .Ok(_) => return .Ok(candidate),
+      .Err(_) => { attempt = attempt + 1 }
+    }
+  }
+  .Err("failed to allocate unique temp file in ${dir}")
+}
+
+fn env_non_empty(name: String) -> Option[String] / IO = match io.get_env(name) {
+  .Ok(.Some(v)) => {
+    let t = trim(v)
+    if t == "" { .None } else { .Some(t) }
+  },
+  _ => .None
+}
+
+pub fn default_cache_dir_opt() -> Option[String] / IO {
+  match env_non_empty("KEEL_HOME") {
+    .Some(p) => return .Some(path.join(path.join(path.join(p, "cache"), "build"), "v1")),
+    .None => ()
+  }
+  let home: Option[String] = match env_non_empty("HOME") {
+    .Some(h) => .Some(h),
+    .None => if io.platform().0 == "windows" { env_non_empty("USERPROFILE") } else { .None }
+  }
+  match home {
+    .Some(h) => .Some(path.join(path.join(path.join(path.join(h, ".keel"), "cache"), "build"), "v1")),
+    .None => .None
+  }
+}
+
+fn check_writable_root(root: String) -> Result[Unit, String] / IO {
+  let tmp_dir = path.join(root, "tmp")
+  mkdir_p(tmp_dir)?
+  let probe = create_exclusive_bytes(tmp_dir, "probe", ".tmp", b"")?
+  ignore(io.remove_file(probe))
+  .Ok(unit)
+}
+
+pub fn resolve_policy(cli_dir: Option[String], no_cache: Bool, frozen: Bool) -> Result[Policy, String] / IO {
+  if no_cache { return .Ok(.CacheDisabled) }
+  let explicit: Option[String] = match cli_dir {
+    .Some(p) if trim(p) != "" => .Some(trim(p)),
+    _ => match io.get_env("KEEL_BUILD_CACHE") {
+      .Ok(.Some(v)) => {
+        let low = paths.lower(trim(v))
+        if low == "" { .None }
+        else if low == "0" || low == "false" || low == "off" || low == "none" { .Some("") }
+        else { .Some(trim(v)) }
+      },
+      _ => .None
+    }
+  }
+  match explicit {
+    .Some("") => .Ok(.CacheDisabled),
+    .Some(dir) => {
+      if frozen {
+        if exists(dir) && !is_dir(dir) { .Err("build cache path is not a directory: ${dir}") }
+        else { .Ok(.CacheReadOnly(dir)) }
+      } else {
+        check_writable_root(dir)?
+        .Ok(.CacheReadWrite(dir))
+      }
+    },
+    .None => match default_cache_dir_opt() {
+      .None => .Ok(.CacheDisabled),
+      .Some(dir) => {
+        if frozen { .Ok(.CacheReadOnly(dir)) }
+        else {
+          match check_writable_root(dir) {
+            .Ok(_) => .Ok(.CacheReadWrite(dir)),
+            .Err(_) => .Ok(.CacheDisabled)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn valid_hex_key(key: String) -> Bool / {} {
+  let b = key.bytes()
+  if b.len < 4 { return false }
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn bucket_dir(root: String, bucket: ObjBucket) -> String / {} = match bucket {
+  .Objects => path.join(root, "objects"),
+  .Runtime => path.join(root, "runtime"),
+  .Glue => path.join(root, "glue")
+}
+
+fn shard_dir(base: String, key: String) -> String / {} {
+  let prefix = text.decode(key.bytes()[0..<2])
+  path.join(base, prefix)
+}
+
+fn kmi_path(root: String, key: String) -> String / {} =
+  path.join(shard_dir(path.join(root, "kmi"), key), "${key}.kmi")
+
+fn ksig_path(root: String, key: String) -> String / {} =
+  path.join(shard_dir(path.join(root, "sigs"), key), "${key}.ksig")
+
+fn exe_ext() -> String / IO =
+  if io.platform().0 == "windows" { ".exe" } else { "" }
+
+fn bin_paths(root: String, key: String) -> (String, String) / IO {
+  let dir = shard_dir(path.join(root, "bins"), key)
+  (path.join(dir, "${key}${exe_ext()}"), path.join(dir, "${key}.meta"))
+}
+
+fn obj_paths(root: String, bucket: ObjBucket, key: String) -> (String, String) / IO {
+  let dir = shard_dir(bucket_dir(root, bucket), key)
+  (path.join(dir, "${key}${obj_ext()}"), path.join(dir, "${key}.meta"))
+}
+
+fn read_bytes_opt(p: String) -> Option[Bytes] / IO {
+  if !is_file(p) { return .None }
+  match io.read_file_bytes(p) {
+    .Ok(b) => .Some(b),
+    .Err(_) => .None
+  }
+}
+
+fn atomic_rename(src: String, dst: String, expected: Bytes) -> Bool / IO {
+  match io.rename(src, dst) {
+    .Ok(_) => true,
+    .Err(_) => {
+      ignore(io.remove_file(src))
+      if io.platform().0 == "windows" {
+        match read_bytes_opt(dst) {
+          .Some(actual) => actual == expected,
+          .None => false
+        }
+      } else { false }
+    }
+  }
+}
+
+fn write_atomic(root: String, dst: String, data: Bytes) -> Bool / IO {
+  match mkdir_p(paths.parent(dst)) {
+    .Err(_) => return false,
+    .Ok(_) => ()
+  }
+  let tmp_dir = path.join(root, "tmp")
+  match mkdir_p(tmp_dir) {
+    .Err(_) => return false,
+    .Ok(_) => ()
+  }
+  let tmp_path = match create_exclusive_bytes(tmp_dir, "stage", ".tmp", data) {
+    .Ok(p) => p,
+    .Err(_) => return false
+  }
+  atomic_rename(tmp_path, dst, data)
+}
+
+pub fn get_kmi(policy: Policy, key: String) -> Option[Bytes] / IO {
+  if !valid_hex_key(key) { return .None }
+  match policy {
+    .CacheDisabled => .None,
+    .CacheReadWrite(root) => read_bytes_opt(kmi_path(root, key)),
+    .CacheReadOnly(root) => read_bytes_opt(kmi_path(root, key))
+  }
+}
+
+pub fn put_kmi(policy: Policy, key: String, raw: Bytes) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  match policy {
+    .CacheReadWrite(root) => ignore(write_atomic(root, kmi_path(root, key), raw)),
+    .CacheReadOnly(_) => (),
+    .CacheDisabled => ()
+  }
+}
+
+pub fn get_ksig(policy: Policy, key: String) -> Option[Bytes] / IO {
+  if !valid_hex_key(key) { return .None }
+  match policy {
+    .CacheDisabled => .None,
+    .CacheReadWrite(root) => read_bytes_opt(ksig_path(root, key)),
+    .CacheReadOnly(root) => read_bytes_opt(ksig_path(root, key))
+  }
+}
+
+pub fn put_ksig(policy: Policy, key: String, raw: Bytes) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  match policy {
+    .CacheReadWrite(root) => ignore(write_atomic(root, ksig_path(root, key), raw)),
+    .CacheReadOnly(_) => (),
+    .CacheDisabled => ()
+  }
+}
+
+fn parse_nonneg_int(s: String) -> Option[Int] / {} {
+  let b = s.bytes()
+  if b.len == 0 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+fn parse_obj_meta(expected_key: String, raw_text: String) -> Option[(Int, String)] / {} {
+  let lines = text.split(trim(raw_text), 10)
+  if lines.len != 4 { return .None }
+  if lines[0] != OBJ_META_HEADER || lines[1] != expected_key { return .None }
+  let digest_hex = lines[3]
+  if !valid_hex_key(digest_hex) { return .None }
+  match parse_nonneg_int(lines[2]) {
+    .Some(sz) => .Some((sz, digest_hex)),
+    .None => .None
+  }
+}
+
+fn verify_obj_file(obj_path: String, expected_size: Int, expected_digest: String, verify_full: Bool) -> Bool / IO {
+  if !verify_full {
+    return match io.metadata(obj_path) {
+      .Ok(("file", sz)) => sz == expected_size,
+      .Ok(("symlink", _)) => match io.realpath(obj_path) {
+        .Ok(real) => match io.metadata(real) { .Ok(("file", sz)) => sz == expected_size, _ => false },
+        .Err(_) => false
+      },
+      _ => false
+    }
+  }
+  match read_bytes_opt(obj_path) {
+    .None => false,
+    .Some(raw) => raw.len == expected_size && blake.hash_bytes(raw) == expected_digest
+  }
+}
+
+fn remove_or_quarantine(root: String, target: String) -> Unit / IO {
+  match io.remove_file(target) {
+    .Ok(_) => (),
+    .Err(_) => {
+      if !exists(target) { return () }
+      let tmp_dir = path.join(root, "tmp")
+      match mkdir_p(tmp_dir) {
+        .Ok(_) => {
+          let quarantined = path.join(tmp_dir, "corrupt-${io.pid()}-${io.monotonic_ns()}.old")
+          ignore(io.rename(target, quarantined))
+        },
+        .Err(_) => ()
+      }
+    }
+  }
+}
+
+pub fn get_verified_obj(policy: Policy, bucket: ObjBucket, key: String, verify_full: Bool) -> Option[String] / IO {
+  if !valid_hex_key(key) { return .None }
+  let (root, writable) = match policy {
+    .CacheDisabled => return .None,
+    .CacheReadWrite(r) => (r, true),
+    .CacheReadOnly(r) => (r, false)
+  }
+  let (obj_path, meta_path) = obj_paths(root, bucket, key)
+  let meta_raw = match read_bytes_opt(meta_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let meta_text = match meta_raw.to_string() {
+    .Ok(s) => s,
+    .Err(_) => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, obj_path)
+      }
+      return .None
+    }
+  }
+  match parse_obj_meta(key, meta_text) {
+    .None => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, obj_path)
+      }
+      .None
+    },
+    .Some((sz, dig)) => {
+      if verify_obj_file(obj_path, sz, dig, verify_full) { .Some(obj_path) }
+      else {
+        if writable {
+          remove_or_quarantine(root, meta_path)
+          remove_or_quarantine(root, obj_path)
+        }
+        .None
+      }
+    }
+  }
+}
+
+pub fn put_obj(policy: Policy, bucket: ObjBucket, key: String, staged_path: String) -> Option[String] / IO {
+  if !valid_hex_key(key) { return .None }
+  let root = match policy {
+    .CacheReadWrite(r) => r,
+    _ => return .None
+  }
+  let raw = match read_bytes_opt(staged_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let size = raw.len
+  let digest_hex = blake.hash_bytes(raw)
+  let (obj_path, meta_path) = obj_paths(root, bucket, key)
+  if !write_atomic(root, obj_path, raw) { return .None }
+  let meta = "${OBJ_META_HEADER}\n${key}\n${size}\n${digest_hex}\n"
+  if write_atomic(root, meta_path, meta.bytes()) { .Some(obj_path) } else { .None }
+}
+
+pub fn get_verified_bin(policy: Policy, key: String, verify_full: Bool) -> Option[String] / IO {
+  if !valid_hex_key(key) { return .None }
+  let (root, writable) = match policy {
+    .CacheDisabled => return .None,
+    .CacheReadWrite(r) => (r, true),
+    .CacheReadOnly(r) => (r, false)
+  }
+  let (bin_path, meta_path) = bin_paths(root, key)
+  let meta_raw = match read_bytes_opt(meta_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let meta_text = match meta_raw.to_string() {
+    .Ok(s) => s,
+    .Err(_) => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, bin_path)
+      }
+      return .None
+    }
+  }
+  match parse_obj_meta(key, meta_text) {
+    .None => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, bin_path)
+      }
+      .None
+    },
+    .Some((sz, dig)) => {
+      if verify_obj_file(bin_path, sz, dig, verify_full) { .Some(bin_path) }
+      else {
+        if writable {
+          remove_or_quarantine(root, meta_path)
+          remove_or_quarantine(root, bin_path)
+        }
+        .None
+      }
+    }
+  }
+}
+
+pub fn put_bin(policy: Policy, key: String, exe_path: String) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  let root = match policy {
+    .CacheReadWrite(r) => r,
+    _ => return ()
+  }
+  let raw = match read_bytes_opt(exe_path) {
+    .Some(b) => b,
+    .None => return ()
+  }
+  let size = raw.len
+  let digest_hex = blake.hash_bytes(raw)
+  let (bin_path, meta_path) = bin_paths(root, key)
+  if !write_atomic(root, bin_path, raw) { return () }
+  let meta = "${OBJ_META_HEADER}\n${key}\n${size}\n${digest_hex}\n"
+  ignore(write_atomic(root, meta_path, meta.bytes()))
+}
+
+pub fn install_cached_bin(cached_bin: String, output: String) -> Bool / IO {
+  let raw = match read_bytes_opt(cached_bin) {
+    .Some(b) => b,
+    .None => return false
+  }
+  let parent_dir = paths.parent(output)
+  if parent_dir != "" && parent_dir != "." {
+    match mkdir_p(parent_dir) { .Ok(_) => (), .Err(_) => return false }
+  }
+  let staged = "${output}.keel-bin-${io.pid()}-${io.monotonic_ns()}.tmp"
+  match io.write_file_bytes(staged, raw) {
+    .Ok(_) => (),
+    .Err(_) => return false
+  }
+  if io.platform().0 != "windows" {
+    match io.run("chmod", ["+x", staged]) {
+      .Ok((0, _, _)) => (),
+      _ => {
+        ignore(io.remove_file(staged))
+        return false
+      }
+    }
+  }
+  match io.rename(staged, output) {
+    .Ok(_) => true,
+    .Err(_) => {
+      if io.platform().0 == "windows" {
+        ignore(io.remove_file(output))
+        match io.rename(staged, output) {
+          .Ok(_) => return true,
+          .Err(_) => ()
+        }
+      }
+      ignore(io.remove_file(staged))
+      false
+    }
+  }
+}
+
+fn fallback_temp_dir() -> String / IO {
+  match env_non_empty("TMPDIR") {
+    .Some(d) => d,
+    .None => match env_non_empty("TEMP") {
+      .Some(d) => d,
+      .None => "/tmp"
+    }
+  }
+}
+
+pub fn create_staging_path(policy: Policy, prefix: String, suffix: String) -> Result[String, String] / IO {
+  let dir = match policy {
+    .CacheReadWrite(root) => {
+      let td = path.join(root, "tmp")
+      match mkdir_p(td) {
+        .Ok(_) => td,
+        .Err(_) => fallback_temp_dir()
+      }
+    },
+    _ => fallback_temp_dir()
+  }
+  create_exclusive_bytes(dir, prefix, suffix, b"")
+}
+
+pub fn remove_tree(p: String) -> Unit / IO {
+  match io.metadata(p) {
+    .Err(_) => (),
+    .Ok(("dir", _)) => {
+      match io.read_dir(p) {
+        .Ok(es) => {
+          let mut i = 0
+          while i < es.len {
+            remove_tree(path.join(p, es[i]))
+            i = i + 1
+          }
+        },
+        .Err(_) => ()
+      }
+      ignore(io.remove_dir(p))
+    },
+    .Ok(_) => ignore(io.remove_file(p))
+  }
+}
+
+pub fn remove_exe_with_sidecars(exe_path: String) -> Unit / IO {
+  remove_tree(exe_path)
+  remove_tree("${exe_path}.dSYM")
+  remove_tree("${exe_path}.pdb")
+  remove_tree("${exe_path}.ilk")
+  let eb = exe_path.bytes()
+  if eb.len > 4 && eb[(eb.len - 4)..<eb.len] == b".exe" {
+    let stem = text.decode(eb[0..<(eb.len - 4)])
+    remove_tree("${stem}.pdb")
+    remove_tree("${stem}.ilk")
+  }
+}
+
+pub record GcReport(
+  gc_tmp_removed: Int,
+  gc_entries_removed: Int,
+  gc_bytes_freed: Int,
+  gc_bytes_remaining: Int
+)
+
+record GcEntry(paths: List[String], size: Int, is_dir: Bool)
+
+fn dir_size(p: String) -> Int / IO {
+  match io.metadata(p) {
+    .Err(_) => 0,
+    .Ok(("dir", _)) => {
+      let mut total = 0
+      match io.read_dir(p) {
+        .Ok(es) => {
+          let mut i = 0
+          while i < es.len {
+            total = total + dir_size(path.join(p, es[i]))
+            i = i + 1
+          }
+        },
+        .Err(_) => ()
+      }
+      total
+    },
+    .Ok((_, sz)) => sz
+  }
+}
+
+fn collect_obj_bucket(dir: String, out: MutList[GcEntry]) -> Unit / {IO, Mut} {
+  if !is_dir(dir) { return () }
+  let shards = match io.read_dir(dir) { .Ok(es) => es, .Err(_) => return () }
+  let mut si = 0
+  while si < shards.len {
+    let sd = path.join(dir, shards[si])
+    if is_dir(sd) {
+      let files: List[String] = match io.read_dir(sd) { .Ok(es) => es, .Err(_) => [] }
+      let seen = MutSet[String].new()
+      let mut fi = 0
+      while fi < files.len {
+        let name = files[fi]
+        let fb = name.bytes()
+        let stem: Option[String] = if fb.len > 5 && fb[(fb.len - 5)..<fb.len] == b".meta" {
+          .Some(text.decode(fb[0..<(fb.len - 5)]))
+        } else if fb.len > 4 && fb[(fb.len - 4)..<fb.len] == b".obj" {
+          .Some(text.decode(fb[0..<(fb.len - 4)]))
+        } else if fb.len > 2 && fb[(fb.len - 2)..<fb.len] == b".o" {
+          .Some(text.decode(fb[0..<(fb.len - 2)]))
+        } else {
+          .None
+        }
+        match stem {
+          .Some(k) => {
+            if seen.insert(k) {
+              let group = MutList[String].new()
+              let mut total = 0
+              let cands = ["${k}.obj", "${k}.o", "${k}.meta"]
+              let mut ci = 0
+              while ci < cands.len {
+                let cp = path.join(sd, cands[ci])
+                match io.metadata(cp) {
+                  .Ok(("file", sz)) => {
+                    group.push(cp)
+                    total = total + sz
+                  },
+                  _ => ()
+                }
+                ci = ci + 1
+              }
+              if group.len > 0 { out.push(GcEntry(group.snapshot(), total, false)) }
+            }
+          },
+          .None => {
+            let cp = path.join(sd, name)
+            match io.metadata(cp) {
+              .Ok(("file", sz)) => out.push(GcEntry([cp], sz, false)),
+              _ => ()
+            }
+          }
+        }
+        fi = fi + 1
+      }
+    }
+    si = si + 1
+  }
+}
+
+fn collect_flat_files(dir: String, out: MutList[GcEntry]) -> Unit / {IO, Mut} {
+  if !is_dir(dir) { return () }
+  let es = match io.read_dir(dir) { .Ok(xs) => xs, .Err(_) => return () }
+  let mut i = 0
+  while i < es.len {
+    let p = path.join(dir, es[i])
+    match io.metadata(p) {
+      .Ok(("dir", _)) => collect_flat_files(p, out),
+      .Ok((_, sz)) => out.push(GcEntry([p], sz, false)),
+      .Err(_) => ()
+    }
+    i = i + 1
+  }
+}
+
+fn collect_git_entries(dir: String, out: MutList[GcEntry]) -> Unit / {IO, Mut} {
+  if !is_dir(dir) { return () }
+  let es = match io.read_dir(dir) { .Ok(xs) => xs, .Err(_) => return () }
+  let mut i = 0
+  while i < es.len {
+    let name = es[i]
+    // Preserve lock files while removing stale checkouts/objects only under cap.
+    if name != "lock" && name != "locks" {
+      let p = path.join(dir, name)
+      let sz = dir_size(p)
+      let dir_flag = is_dir(p)
+      out.push(GcEntry([p], sz, dir_flag))
+    }
+    i = i + 1
+  }
+}
+
+pub fn gc_cache(build_root: Option[String], git_root: Option[String],
+    max_bytes: Int, dry_run: Bool) -> GcReport / {IO, Mut} {
+  let mut tmp_removed = 0
+  let mut entries_removed = 0
+  let mut bytes_freed = 0
+  let mut total_bytes = 0
+  let entries = MutList[GcEntry].new()
+  match build_root {
+    .Some(root) if is_dir(root) => {
+      let tmp_dir = path.join(root, "tmp")
+      if is_dir(tmp_dir) {
+        match io.read_dir(tmp_dir) {
+          .Ok(xs) => {
+            let mut i = 0
+            while i < xs.len {
+              let p = path.join(tmp_dir, xs[i])
+              let sz = dir_size(p)
+              bytes_freed = bytes_freed + sz
+              tmp_removed = tmp_removed + 1
+              if !dry_run { remove_tree(p) }
+              i = i + 1
+            }
+          },
+          .Err(_) => ()
+        }
+      }
+      collect_obj_bucket(path.join(root, "objects"), entries)
+      collect_obj_bucket(path.join(root, "runtime"), entries)
+      collect_obj_bucket(path.join(root, "glue"), entries)
+      collect_flat_files(path.join(root, "bins"), entries)
+      collect_flat_files(path.join(root, "sigs"), entries)
+      collect_flat_files(path.join(root, "kmi"), entries)
+    },
+    _ => ()
+  }
+  match git_root {
+    .Some(gr) if is_dir(gr) => collect_git_entries(gr, entries),
+    _ => ()
+  }
+  let mut i = 0
+  while i < entries.len {
+    total_bytes = total_bytes + entries[i].size
+    i = i + 1
+  }
+  let mut remaining = total_bytes
+  // Evict in deterministic order until within max_bytes (largest-first drops bloat fast;
+  // full OS mtime LRU/TTL awaits a future host-op bump to keep P0 zero-ABI-churn).
+  let used = MutList[Bool].new()
+  i = 0
+  while i < entries.len {
+    used.push(false)
+    i = i + 1
+  }
+  while remaining > max_bytes {
+    let mut best = -1
+    let mut best_sz = -1
+    let mut best_key = ""
+    let mut j = 0
+    while j < entries.len {
+      if !used[j] {
+        let e = entries[j]
+        let k = if e.paths.len > 0 { e.paths[0] } else { "" }
+        if best < 0 || e.size > best_sz || (e.size == best_sz && k < best_key) {
+          best = j
+          best_sz = e.size
+          best_key = k
+        }
+      }
+      j = j + 1
+    }
+    if best < 0 { break }
+    used.set(best, true)
+    let e = entries[best]
+    let mut pi = 0
+    while pi < e.paths.len {
+      if !dry_run {
+        if e.is_dir { remove_tree(e.paths[pi]) }
+        else { ignore(io.remove_file(e.paths[pi])) }
+      }
+      pi = pi + 1
+    }
+    entries_removed = entries_removed + 1
+    bytes_freed = bytes_freed + e.size
+    remaining = remaining - e.size
+  }
+  GcReport(tmp_removed, entries_removed, bytes_freed, remaining)
+}

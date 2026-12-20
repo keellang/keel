@@ -1,0 +1,1231 @@
+package keel_compiler version "1.0.0"
+module check.conformance
+
+import module support.diag
+import module support.ordered_map as om
+import module support.symbol
+import module syntax.ast
+import module pkg.mod_graph as mg
+import module check.annotations as ann
+import module check.cap
+import module check.namespace
+import module check.resolve
+import module check.types as t
+
+pub enum EntryMode { EvalMode, CliMode }
+pub enum CliRet { CliUnit, CliInt, CliResultUnitString }
+pub enum Coverage { Any, Lit(lit: ast.Literal), Case(tag: String, count: Int, args: List[Coverage]) }
+pub record SuspGuard(sg_shape: Coverage, sg_epoch: Int, sg_covered: List[Coverage])
+pub enum Member {
+  Field(typ: t.Ty, is_mut: Bool, is_class: Bool),
+  Method(owner: String, tsub: Map[String, t.Ty], fs: t.FnSig)
+}
+
+fn err(code: String, message: String, label: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag(code, message, [(label, at)])
+
+fn empty[V]() -> Map[String, V] / {} = Map[String, V].build { _ => unit }
+
+fn get[V](m: Map[String, V], name: String, fallback: V) -> V / {} =
+  match m.get(name) { .Some(v) => v, .None => fallback }
+
+fn merge[V](a: Map[String, V], b: Map[String, V]) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    a.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    b.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+  }
+
+fn put[V](m: Map[String, V], key: String, value: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    m.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    ignore(out.insert(key, value))
+  }
+
+fn concat[T](xs: List[T], ys: List[T]) -> List[T] / {} = List[T].build { out =>
+  xs.for_each(x => out.push(x))
+  ys.for_each(y => out.push(y))
+}
+
+fn each[A](xs: List[A], f: scoped fn(A) -> Result[Unit, diag.Diag] / {}) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < xs.len {
+    f(xs[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn any[A](xs: List[A], f: scoped fn(A) -> Bool / {}) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if f(xs[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn bindings(params: List[t.TParam], args: List[t.Ty]) -> Map[String, t.Ty] / {} =
+  Map[String, t.Ty].build { out =>
+    let mut i = 0
+    while i < params.len {
+      ignore(out.insert(params[i].tp_name, args[i]))
+      i = i + 1
+    }
+  }
+
+fn names(tps: List[t.TParam]) -> Map[String, Unit] / {} =
+  Map[String, Unit].build { out => tps.for_each(tp => ignore(out.insert(tp.tp_name, unit))) }
+
+pub fn val_params(fs: t.FnSig) -> List[t.ParamTy] / {} =
+  List[t.ParamTy].build { out =>
+    fs.fs_params.for_each(p => match p { .FPVal(_, pt, _) => out.push(pt), .FPUsing(_, _, _) => unit })
+  }
+
+pub fn evidence_params(fs: t.FnSig) -> List[t.Req] / {} =
+  List[t.Req].build { out =>
+    fs.fs_params.for_each(p => match p { .FPVal(_, _, _) => unit, .FPUsing(_, req, _) => out.push(req) })
+    fs.fs_where.for_each(w => out.push(w.1))
+  }
+
+// Run arity checks on the entire local catalog before checking any capability.
+// The two passes differ in declaration order and which private signatures they inspect.
+record Validation(cat: t.Catalog, arities: Bool, pub_values: Bool, spans: Map[String, diag.Span])
+
+fn check_ty(v: Validation, tp: Map[String, t.CapBound], keys: Map[String, Unit],
+            at: diag.Span, ty: t.Ty) -> Result[Unit, diag.Diag] / {} {
+  if v.arities { return cap.validate_ty_arities(v.cat, at, ty) }
+  cap.validate_ty(v.cat, tp, keys, at, ty)
+}
+
+fn check_iface(v: Validation, tp: Map[String, t.CapBound], at: diag.Span, ir: t.IfaceRef) -> Result[Unit, diag.Diag] / {} {
+  if v.arities { return cap.validate_iface_ref_arities(v.cat, at, ir) }
+  cap.validate_iface_ref(v.cat, tp, empty[Unit](), at, ir)
+}
+
+fn check_req(v: Validation, tp: Map[String, t.CapBound], keys: Map[String, Unit],
+             at: diag.Span, r: t.Req) -> Result[Unit, diag.Diag] / {} {
+  if !v.arities { return cap.validate_req(v.cat, tp, keys, at, r) }
+  cap.validate_iface_ref_arities(v.cat, at, r.req_iface)?
+  cap.validate_ty_arities(v.cat, at, r.req_subject)
+}
+
+fn located(sp: diag.Span, fallback: diag.Span) -> diag.Span / {} =
+  if sp == diag.no_span() { fallback } else { sp }
+
+fn check_sig(v: Validation, outer: Map[String, t.CapBound], full: Bool,
+             at: diag.Span, fs: t.FnSig) -> Result[Unit, diag.Diag] / {} {
+  let tp = merge(outer, resolve.tparam_bound_map(fs.fs_tparams))
+  let keys = if v.arities { fs.fs_key_params }
+             else { merge(fs.fs_key_params, cap.collect_sig_key_vars(fs.fs_params, fs.fs_ret)) }
+  each(fs.fs_alias_args, a => check_ty(v, tp, keys, a.1, a.0))?
+  each(fs.fs_params, p => match p {
+    .FPUsing(_, r, sp) => check_req(v, tp, keys, located(sp, at), r),
+    .FPVal(_, pt, sp) => {
+      if v.arities { cap.validate_param_ty_arities(v.cat, located(sp, at), pt) }
+      else if full { cap.validate_param_ty(v.cat, tp, keys, located(sp, at), pt) }
+      else { .Ok(unit) }
+    }
+  })?
+  if full || v.arities {
+    match fs.fs_ret { .Some(ty) => check_ty(v, tp, keys, at, ty)?, .None => unit }
+  }
+  each(fs.fs_where, w => check_req(v, tp, keys, located(w.2, at), w.1))
+}
+
+pub fn validate_fn_sig_arities(cat: t.Catalog, at: diag.Span, fs: t.FnSig) -> Result[Unit, diag.Diag] / {} =
+  check_sig(Validation(cat, true, false, empty[diag.Span]()), empty[t.CapBound](), true, at, fs)
+
+fn check_methods(v: Validation, tp: Map[String, t.CapBound], at: diag.Span,
+                 methods: Map[String, (t.FnSig, ast.Expr)]) -> Result[Unit, diag.Diag] / {} =
+  each(om.sorted_map_entries(methods), pair => {
+    let fs = pair.1.0
+    if v.arities || v.pub_values || fs.fs_vis == ast.Vis.Public {
+      check_sig(v, tp, v.pub_values, at, fs)
+    } else { .Ok(unit) }
+  })
+
+fn local_decls[A](local: Map[String, String], all: Map[String, A]) -> List[A] / {} =
+  List[A].build { out =>
+    om.sorted_map_entries(local).for_each(pair => match all.get(pair.1) {
+      .Some(x) => out.push(x), .None => unit
+    })
+  }
+
+fn check_extensions(v: Validation) -> Result[Unit, diag.Diag] / {} =
+  each(local_decls(v.cat.cat_local_extensions, v.cat.cat_extensions), ed => {
+    let at = get(v.spans, ed.ed_name, ed.ed_at)
+    let tp = resolve.tparam_bound_map(ed.ed_tparams)
+    check_ty(v, tp, empty[Unit](), at, ed.ed_target)?
+    check_methods(v, tp, at, ed.ed_methods)
+  })
+
+fn check_catalog(v: Validation) -> Result[Unit, diag.Diag] / {} {
+  let cat = v.cat
+  let keys = empty[Unit]()
+  each(local_decls(cat.cat_local_nominals, cat.cat_nominals), nd => {
+    let at = get(v.spans, nd.nd_name, nd.nd_at)
+    let tp = resolve.tparam_bound_map(nd.nd_tparams)
+    let mut seen = keys
+    each(nd.nd_conforms, ir => {
+      if v.arities {
+        if seen.contains(ir.ir_name) {
+          return .Err(err("E_DUPLICATE",
+            "duplicate inherent conformance to interface ${symbol.display_name(ir.ir_name)} on ${nd.nd_name}", "conformance", at))
+        }
+        seen = put(seen, ir.ir_name, unit)
+      }
+      check_iface(v, tp, at, ir)
+    })?
+    let fields = match nd.nd_kind {
+      .NKClass(fs) => fs, .NKRecord(fs) => fs,
+      .NKEnum(cs) => List[t.FieldInfo].build { out => cs.for_each(c => c.eci_fields.for_each(f => out.push(f))) }
+    }
+    each(fields, f => check_ty(v, tp, keys, get(v.spans, nd.nd_name, f.fi_at), f.fi_ty))?
+    check_methods(v, tp, at, nd.nd_methods)
+  })?
+  each(local_decls(cat.cat_local_ifaces, cat.cat_ifaces), id => {
+    let at = get(v.spans, id.id_name, id.id_at)
+    let tp = resolve.tparam_bound_map(id.id_tparams)
+    each(om.sorted_map_entries(id.id_methods), pair => check_sig(v, tp, true, at, pair.1))
+  })?
+  each(local_decls(cat.cat_local_witnesses, cat.cat_witnesses), wd => {
+    let at = get(v.spans, wd.wd_name, wd.wd_at)
+    let tp = resolve.tparam_bound_map(wd.wd_tparams)
+    check_ty(v, tp, keys, at, wd.wd_target)?
+    check_iface(v, tp, at, wd.wd_iface)?
+    each(wd.wd_alias_args, a => check_ty(v, tp, keys, a.1, a.0))?
+    each(wd.wd_where, w => check_req(v, tp, keys, located(w.2, at), w.1))?
+    check_methods(v, tp, at, wd.wd_methods)
+  })?
+  if v.arities { check_extensions(v)? }
+  each(local_decls(cat.cat_local_constraints, cat.cat_constraints), cd => {
+    let at = get(v.spans, cd.cd_name, cd.cd_at)
+    let tp = put(empty[t.CapBound](), cd.cd_param, t.CapBound.CapAny)
+    each(cd.cd_alias_args, a => check_ty(v, tp, keys, a.1, a.0))?
+    each(cd.cd_reqs, r => check_req(v, tp, keys, at, r))
+  })?
+  each(local_decls(cat.cat_local_fns, cat.cat_fns), pair => {
+    let fs = pair.0
+    if v.arities || fs.fs_vis == ast.Vis.Public {
+      check_sig(v, empty[t.CapBound](), v.pub_values, get(v.spans, fs.fs_name, fs.fs_at), fs)
+    } else { .Ok(unit) }
+  })?
+  if !v.arities { check_extensions(v)? }
+  if v.arities || v.pub_values {
+    each(local_decls(cat.cat_local_consts, cat.cat_consts), ct => match ct.ct_ty {
+      .Some(ty) => check_ty(v, empty[t.CapBound](), keys, get(v.spans, ct.ct_name, ct.ct_at), ty),
+      .None => .Ok(unit)
+    })?
+  }
+  .Ok(unit)
+}
+
+pub fn validate_catalog_arities(cat: t.Catalog, spans: Map[String, diag.Span]) -> Result[Unit, diag.Diag] / {} =
+  check_catalog(Validation(cat, true, false, spans))
+
+pub fn validate_catalog_sigs(cat: t.Catalog, validate_pub_values: Bool,
+                             spans: Map[String, diag.Span]) -> Result[Unit, diag.Diag] / {} {
+  cap.check_expanding_type_recursion(cat)?
+  validate_catalog_arities(cat, spans)?
+  check_catalog(Validation(cat, false, validate_pub_values, spans))
+}
+
+pub fn fn_return_type(cat: t.Catalog, notes: ann.Annotations, name: String) -> Option[t.Ty] / Mut {
+  let key = if cat.cat_fns.contains(name) { name } else { get(cat.cat_local_fns, name, name) }
+  match cat.cat_fns.get(key) {
+    .None => .None,
+    .Some((fs, _)) => match fs.fs_ret {
+      .Some(ty) => .Some(ty), .None => notes.returns.get(ann.span_key(fs.fs_at))
+    }
+  }
+}
+
+pub fn validate_entry_sig(root_kind: mg.RootKind, entry_mode: EntryMode, entry_fn: String,
+    cat: t.Catalog, notes: ann.Annotations, fn_effects: Map[String, t.EffRow],
+    root_id: mg.ModId) -> Result[(String, Option[CliRet]), diag.Diag] / Mut {
+  let pkg = root_id.md_pkg
+  let key = symbol.symbol_key(pkg.pk_name, pkg.pk_version, root_id.md_path, entry_fn)
+  if root_kind == mg.RootKind.RootLib && entry_mode == EntryMode.EvalMode { return .Ok((key, .None)) }
+  let fs = match cat.cat_fns.get(key) {
+    .Some((sig, _)) => sig,
+    .None if entry_mode == EntryMode.EvalMode => return .Ok((key, .None)),
+    .None => return .Err(diag.Diag("E_NO_ENTRY", "missing entry function '${entry_fn}' in ${symbol.display_name(key)}", []))
+  }
+  if entry_mode == EntryMode.EvalMode && entry_fn != "main" { return .Ok((key, .None)) }
+  let loc = [("main", fs.fs_at)]
+  if fs.fs_unsafe { return .Err(diag.Diag("E_MAIN_SIG", "entry function 'main' cannot be unsafe", loc)) }
+  if fs.fs_tparams.len > 0 { return .Err(diag.Diag("E_MAIN_SIG", "entry function 'main' cannot declare type parameters", loc)) }
+  if fs.fs_where.len > 0 { return .Err(diag.Diag("E_MAIN_SIG", "entry function 'main' cannot declare where clauses", loc)) }
+  let args_ok = fs.fs_params.len == 0 || (fs.fs_params.len == 1 && match fs.fs_params[0] {
+    .FPVal(_, .PVal(.TList(.TString)), _) => true, _ => false
+  })
+  if !args_ok {
+    return .Err(diag.Diag("E_MAIN_SIG", "entry function 'main' must have parameter list () or (args: List[String])", loc))
+  }
+  let effs = get(fn_effects, key, t.EffRow([]))
+  let mut i = 0
+  while i < effs.items.len {
+    match effs.items[i] {
+      .EffVar(v) => return .Err(diag.Diag("E_MAIN_SIG", "entry function 'main' cannot have unresolved effect variable ${v}", loc)),
+      _ => unit
+    }
+    i = i + 1
+  }
+  if entry_mode == EntryMode.EvalMode { return .Ok((key, .None)) }
+  let ret = match fn_return_type(cat, notes, key) {
+    .Some(.TUnit) => CliRet.CliUnit,
+    .Some(.TInt) => CliRet.CliInt,
+    .Some(.TResult(.TUnit, .TString)) => CliRet.CliResultUnitString,
+    .Some(other) => return .Err(diag.Diag("E_MAIN_SIG",
+      "entry function 'main' in CLI/native mode must return Unit, Int, or Result[Unit, String], got ${t.show_ty(other)}", loc)),
+    .None => panic("missing inferred return for entry function")
+  }
+  .Ok((key, .Some(ret)))
+}
+
+pub fn record_inferred_var_bound(inferred_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+    infer_bound_owners: List[(diag.Span, Map[String, Unit])], effects_changed: fn() -> Unit / Mut,
+    v: String, need: t.CapBound) -> Bool / Mut {
+  let mut i = 0
+  while i < infer_bound_owners.len {
+    let (at, own) = infer_bound_owners[i]
+    if own.contains(v) {
+      let k = ann.span_key(at)
+      let cur = match inferred_bounds.get(k) { .Some(m) => m, .None => empty[t.CapBound]() }
+      let prev = get(cur, v, t.CapBound.CapAny)
+      let next = cap.bound_join(prev, need)
+      if next != prev {
+        ignore(inferred_bounds.insert(k, put(cur, v, next)))
+        effects_changed()
+      }
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn effective_tparams(inferred_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+                         fs: t.FnSig) -> List[t.TParam] / Mut =
+  match inferred_bounds.get(ann.span_key(fs.fs_at)) {
+    .None => fs.fs_tparams,
+    .Some(m) => fs.fs_tparams.map(tp => match m.get(tp.tp_name) {
+      .None => tp,
+      .Some(b) => tp.copy(tp_bound = cap.bound_join(tp.tp_bound, b))
+    })
+  }
+
+pub fn record_inferred_key_var(sig_key_vars: Map[String, Unit],
+    inferred_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]], infer_bound_owners: List[(diag.Span, Map[String, Unit])],
+    effects_changed: fn() -> Unit / Mut, v: String) -> Bool / Mut {
+  if sig_key_vars.contains(v) { return true }
+  let mut i = 0
+  while i < infer_bound_owners.len {
+    let (at, own) = infer_bound_owners[i]
+    if own.contains(v) {
+      let k = ann.span_key(at)
+      let cur = match inferred_key_vars.get(k) { .Some(m) => m, .None => empty[Unit]() }
+      if !cur.contains(v) {
+        ignore(inferred_key_vars.insert(k, put(cur, v, unit)))
+        effects_changed()
+      }
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn effective_key_params(inferred_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]],
+                            fs: t.FnSig) -> Map[String, Unit] / Mut =
+  match inferred_key_vars.get(ann.span_key(fs.fs_at)) {
+    .None => fs.fs_key_params,
+    .Some(extra) => merge(fs.fs_key_params, extra)
+  }
+
+// Rename method binders first. Substituting Self or interface arguments before
+// this step can accidentally bind caller type variables in the method scope.
+fn alpha_maps(tps: List[t.TParam]) -> (Map[String, t.Ty], Map[String, t.EffRow]) / {} {
+  let mut ts = empty[t.Ty]()
+  let mut es = empty[t.EffRow]()
+  let mut i = 0
+  while i < tps.len {
+    let tp = tps[i]
+    let name = "$m${i}"
+    if tp.tp_bound == t.CapBound.CapEffect { es = put(es, tp.tp_name, t.EffRow([.EffVar(name)])) }
+    else { ts = put(ts, tp.tp_name, t.Ty.TVar(name)) }
+    i = i + 1
+  }
+  (ts, es)
+}
+
+pub fn check_conformance(cat: t.Catalog, tp_bounds: Map[String, t.CapBound],
+    inferred_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+    inferred_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]],
+    function_result: fn(t.FnSig) -> t.Ty / Mut, function_effects: fn(t.FnSig) -> t.EffRow / Mut,
+    target_ty: t.Ty, iface_ref: t.IfaceRef, impl_methods: Map[String, (t.FnSig, ast.Expr)],
+    at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  let id = match cat.cat_ifaces.get(iface_ref.ir_name) {
+    .None => return .Err(err("E_TYPE", "unknown interface ${iface_ref.ir_name}", "conformance", at)),
+    .Some(decl) => decl
+  }
+  cap.validate_iface_ref(cat, tp_bounds, empty[Unit](), at, iface_ref)?
+  let sub = put(bindings(id.id_tparams, iface_ref.ir_args), "Self", target_ty)
+  let es = empty[t.EffRow]()
+  let methods = om.sorted_map_entries(id.id_methods)
+  let mut i = 0
+  while i < methods.len {
+    let (name, req) = methods[i]
+    let impl = match impl_methods.get(name) {
+      .None => return .Err(err("E_WITNESS_MISMATCH",
+        "missing required method '${name}' for interface ${id.id_name}", "conformance", at)),
+      .Some((fs, _)) => fs
+    }
+    let loc = [("method", impl.fs_at)]
+    let mismatch = "method '${name}' does not match the receiver or parameters of ${id.id_name}"
+    if impl.fs_unsafe && !req.fs_unsafe {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH", "unsafe method '${name}' cannot implement safe interface requirement", loc))
+    }
+    if impl.fs_has_self != req.fs_has_self || impl.fs_tparams.len != req.fs_tparams.len {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH", mismatch, loc))
+    }
+    let tps = effective_tparams(inferred_bounds, impl)
+    let keys = effective_key_params(inferred_key_vars, impl)
+    let mut j = 0
+    while j < tps.len {
+      let tp = req.fs_tparams[j]
+      if !cap.bound_allows(tp.tp_bound, tps[j].tp_bound) ||
+         (keys.contains(tps[j].tp_name) && !req.fs_key_params.contains(tp.tp_name)) {
+        return .Err(diag.Diag("E_WITNESS_MISMATCH",
+          "method '${name}' strengthens generic parameter bounds required by ${id.id_name}", loc))
+      }
+      j = j + 1
+    }
+    let (rt, re) = alpha_maps(req.fs_tparams)
+    let (it, ie) = alpha_maps(impl.fs_tparams)
+    let req_evidence = evidence_params(req).map(r => t.subst_req(sub, es, t.subst_req(rt, re, r)))
+    if req_evidence != evidence_params(impl).map(r => t.subst_req(it, ie, r)) {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH", mismatch, loc))
+    }
+    let ps = val_params(req).map(pt => t.subst_param_ty(sub, es, t.subst_param_ty(rt, re, pt)))
+    if ps != val_params(impl).map(pt => t.subst_param_ty(it, ie, pt)) {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH", "method '${name}' parameter types do not match interface ${id.id_name}", loc))
+    }
+    let r = t.subst_ty(sub, es, t.subst_ty(rt, re, function_result(req)))
+    let actual = t.subst_ty(it, ie, function_result(impl))
+    if r != actual {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH",
+        "method '${name}' return type ${t.show_ty(actual)} does not match interface requirement ${t.show_ty(r)}", loc))
+    }
+    let allowed = t.subst_eff_row(re, match req.fs_effs { .Some(row) => row, .None => t.EffRow([]) })
+    let effs = t.subst_eff_row(ie, function_effects(impl))
+    if !t.eff_fits(effs, allowed) {
+      return .Err(diag.Diag("E_WITNESS_MISMATCH",
+        "method '${name}' effects ${t.show_effs(effs)} exceed interface requirement ${t.show_effs(allowed)}", loc))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_evidence(req: t.Req, actual: t.Req, at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  if actual == req { return .Ok(unit) }
+  .Err(err("E_WITNESS_MISMATCH", "expected witness for ${t.show_req(req)}, got ${t.show_req(actual)}", "witness", at))
+}
+
+fn infer_witness_args(wd: t.WitnessDecl, req: t.Req) -> Map[String, t.Ty] / {} {
+  let tps = names(wd.wd_tparams)
+  let init = match t.unify_ty(tps, empty[t.Ty](), wd.wd_target, req.req_subject) {
+    .Some(s) => s, .None => empty[t.Ty]()
+  }
+  let xs = wd.wd_iface.ir_args
+  let ys = req.req_iface.ir_args
+  if wd.wd_iface.ir_name != req.req_iface.ir_name || xs.len != ys.len { return init }
+  let mut sub = init
+  let mut i = 0
+  while i < xs.len {
+    sub = match t.unify_ty(tps, sub, xs[i], ys[i]) { .Some(s) => s, .None => return init }
+    i = i + 1
+  }
+  sub
+}
+
+fn implicit(ctx: cap.Context, infer: fn(cap.Need) -> Bool / Mut, lexical_hits_for: fn(t.Req) -> List[ann.Key] / {},
+            note_lexical_use: fn(String) -> Unit / Mut, at: diag.Span, req: t.Req) -> Result[ann.Evidence, diag.Diag] / Mut {
+  let hits = lexical_hits_for(req)
+  let ir = req.req_iface
+  let subj = req.req_subject
+  let show = ir == t.IfaceRef("Show", [])
+  let inherent = match subj {
+    .TNominal(n, xs) => match ctx.cat.cat_nominals.get(n) {
+      .None => false,
+      .Some(nd) => {
+        let sub = bindings(nd.nd_tparams, xs)
+        any(nd.nd_conforms, r => t.subst_iface_ref(sub, empty[t.EffRow](), r) == ir)
+      }
+    },
+    .TFloat => show,
+    _ => {
+      let primitive = match subj { .TUnit => true, .TBool => true, .TInt => true, .TRune => true, .TString => true, _ => false }
+      let key = primitive || match subj {
+        .TTuple(_) => true, .TList(_) => true, .TSet(_) => true, .TOption(_) => true,
+        .TMap(_, _) => true, .TBytes => true, _ => false
+      }
+      // Implicit evidence never creates a key obligation for a type variable.
+      (primitive && show) || (key && cap.has_inherent_key_hash(ctx.copy(key_vars = empty[Unit]()), subj,
+        need => match need { .KeyVar(_) => false, .VarBound(_, _) => infer(need) }) &&
+        (ir.ir_name == "Eq" || ir.ir_name == "Hashable") && ir.ir_args.len == 0)
+    }
+  }
+  if hits.len == 0 && !inherent {
+    return .Err(err("E_WITNESS", "no matching witness or inherent conformance for ${t.show_req(req)}", "call", at))
+  }
+  if hits.len > 1 || (hits.len == 1 && inherent) {
+    return .Err(err("E_AMBIGUOUS", "ambiguous implicit evidence for ${t.show_req(req)}; pass explicit 'using:'", "call", at))
+  }
+  if hits.len == 1 {
+    note_lexical_use(hits[0].name)
+    return .Ok(.Lexical(hits[0]))
+  }
+  match subj {
+    .TNominal(n, xs) => {
+      let nd = match ctx.cat.cat_nominals.get(n) { .Some(d) => d, .None => panic("missing inherent witness owner") }
+      let args = List[(String, t.Ty)].build { out =>
+        let mut i = 0
+        while i < xs.len { out.push((nd.nd_tparams[i].tp_name, xs[i])); i = i + 1 }
+      }
+      .Ok(.Instance(ir.ir_name, n, args, []))
+    },
+    _ => .Ok(.Instance(ir.ir_name, if show { "$Show" } else { t.show_ty(subj) }, [], []))
+  }
+}
+
+pub fn resolve_witness(ctx: cap.Context, infer: fn(cap.Need) -> Bool / Mut, qual_env: Map[String, namespace.ImportedView],
+    lookup_lexical: fn(String) -> Option[(t.Req, diag.Span)] / {}, lexical_hits_for: fn(t.Req) -> List[ann.Key] / {},
+    note_lexical_use: fn(String) -> Unit / Mut, at: diag.Span, req: t.Req,
+    explicit_opt: Option[(String, List[t.Ty], diag.Span)]) -> Result[ann.Evidence, diag.Diag] / Mut {
+  let (name, args, wat) = match explicit_opt {
+    .None => return implicit(ctx, infer, lexical_hits_for, note_lexical_use, at, req),
+    .Some(w) => w
+  }
+  match lookup_lexical(name) {
+    .Some((actual, sp)) => {
+      if args.len != 0 { return .Err(err("E_ARITY", "lexical witness '${name}' does not accept type arguments", "witness", wat)) }
+      note_lexical_use(name)
+      check_evidence(req, actual, wat)?
+      return .Ok(.Lexical(ann.Key(name, sp)))
+    },
+    .None => unit
+  }
+  let key = namespace.resolve_witness_key(ctx.cat, qual_env, name, wat)?
+  let wd = match ctx.cat.cat_witnesses.get(key) { .Some(w) => w, .None => panic("missing resolved witness") }
+  let tps = wd.wd_tparams
+  let mut i = 0
+  let sub = if args.len == 0 { infer_witness_args(wd, req) } else {
+    if args.len != tps.len { return .Err(err("E_ARITY", "wrong number of type arguments for witness ${name}", "witness", wat)) }
+    while i < tps.len {
+      cap.check_ty(ctx, wat, args[i], infer)?
+      cap.check_bound(ctx, wat, tps[i].tp_bound, args[i], infer)?
+      i = i + 1
+    }
+    bindings(tps, args)
+  }
+  if !t.can_target_witness_or_extension(req.req_subject) {
+    return .Err(err("E_WITNESS_MISMATCH", "tuples cannot use standalone witnesses", "witness", wat))
+  }
+  let es = empty[t.EffRow]()
+  check_evidence(req, t.subst_req(sub, es, t.Req(wd.wd_iface, wd.wd_target)), wat)?
+  if args.len == 0 {
+    while i < tps.len {
+      let tp = tps[i]
+      match sub.get(tp.tp_name) {
+        .Some(arg) => cap.check_bound(ctx, wat, tp.tp_bound, arg, infer)?,
+        .None => return .Err(err("E_WITNESS_MISMATCH",
+          "could not infer witness type argument '${tp.tp_name}' for ${name}", "witness", wat))
+      }
+      i = i + 1
+    }
+  }
+  // Where clauses only admit lexical or inherent evidence. They cannot select
+  // another standalone witness without an explicit using argument.
+  let deps = MutList[ann.Evidence].new()
+  i = 0
+  while i < wd.wd_where.len {
+    let child = t.subst_req(sub, es, wd.wd_where[i].1)
+    deps.push(implicit(ctx, infer, lexical_hits_for, note_lexical_use, at, child)?)
+    i = i + 1
+  }
+  .Ok(.Instance(req.req_iface.ir_name, key, om.sorted_map_entries(sub), deps.snapshot()))
+}
+
+pub fn match_using_reqs(resolve_one: fn(t.Req, Option[(String, List[t.Ty], diag.Span)]) -> Result[ann.Evidence, diag.Diag] / Mut,
+    reqs: List[t.Req], supplied: List[(String, List[t.Ty], diag.Span)]) -> Result[List[ann.Evidence], diag.Diag] / Mut {
+  if supplied.len > reqs.len {
+    return .Err(err("E_ARITY", "too many 'using:' witness arguments", "using", supplied[reqs.len].2))
+  }
+  let mut result: List[ann.Evidence] = []
+  let mut i = reqs.len
+  while i > 0 {
+    i = i - 1
+    let item = resolve_one(reqs[i], if i < supplied.len { .Some(supplied[i]) } else { .None })?
+    result = concat([item], result)
+  }
+  .Ok(result)
+}
+
+pub fn resolve_witness_method(cat: t.Catalog, at: diag.Span, req: t.Req, mname: String) -> Result[(Map[String, t.Ty], t.FnSig), diag.Diag] / {} {
+  let ir = req.req_iface
+  let id = match cat.cat_ifaces.get(ir.ir_name) {
+    .None => return .Err(err("E_TYPE", "unknown interface ${ir.ir_name}", "call", at)),
+    .Some(d) => d
+  }
+  let fs = match id.id_methods.get(mname) {
+    .None => return .Err(err("E_FIELD", "interface ${id.id_name} has no method '${mname}'", "call", at)),
+    .Some(sig) => sig
+  }
+  if id.id_tparams.len != ir.ir_args.len {
+    return .Err(err("E_ARITY", "interface ${id.id_name} type argument count mismatch", "call", at))
+  }
+  .Ok((put(bindings(id.id_tparams, ir.ir_args), "Self", req.req_subject), fs))
+}
+
+pub fn resolve_nominal_member(ctx: cap.Context, infer_bound_owners: List[(diag.Span, Map[String, Unit])],
+    is_ext_imported: fn(String, String) -> Bool / {}, infer: fn(cap.Need) -> Bool / Mut,
+    check_ext_tparams_bounds: fn(fn(cap.Need) -> Bool / {}, List[t.TParam], Map[String, t.Ty]) -> Bool / {},
+    check_private_member: fn(fn(cap.Need) -> Bool / {}, t.Ty, String, diag.Span) -> Result[Unit, diag.Diag] / {},
+    recv_ty: t.Ty, member: String, at: diag.Span) -> Result[Option[Member], diag.Diag] / Mut {
+  // Test every candidate without changing inferred bounds. Commit the bounds
+  // only after selecting a unique extension, even during discovery.
+  let probe: fn(cap.Need) -> Bool / {} = need => match need {
+    .VarBound(v, _) => any(infer_bound_owners, pair => pair.1.contains(v)),
+    .KeyVar(_) => false
+  }
+  let mut chosen: Option[Member] = .None
+  let mut opaque_field_owner: Option[String] = .None
+  let mut ext_params: List[t.TParam] = []
+  let ambiguous: fn() -> diag.Diag / {} = () =>
+    err("E_AMBIGUOUS", "ambiguous member '${member}' on ${t.show_ty(recv_ty)}", "member", at)
+  match recv_ty {
+    .TNominal(n, args) => match ctx.cat.cat_nominals.get(n) {
+      .None => unit,
+      .Some(nd) => {
+        let sub = bindings(nd.nd_tparams, args)
+        let is_class = match nd.nd_kind { .NKClass(_) => true, _ => false }
+        let fields: List[t.FieldInfo] = match nd.nd_kind { .NKRecord(fs) => fs, .NKClass(fs) => fs, .NKEnum(_) => [] }
+        let can_repr = t.can_access_representation(ctx.cat, n)
+        fields.for_each(f => {
+          if f.fi_name == member {
+            if can_repr {
+              chosen = .Some(.Field(t.subst_ty(sub, empty[t.EffRow](), f.fi_ty), f.fi_mut, is_class))
+            } else {
+              opaque_field_owner = .Some(n)
+            }
+          }
+        })
+        match nd.nd_methods.get(member) {
+          .Some((fs, _)) => {
+            match chosen { .Some(_) => return .Err(ambiguous()), .None => unit }
+            chosen = .Some(.Method(n, sub, fs))
+          },
+          .None => unit
+        }
+      }
+    },
+    _ => unit
+  }
+  if t.can_target_witness_or_extension(recv_ty) {
+    let exts = om.sorted_map_entries(ctx.cat.cat_extensions)
+    let mut i = 0
+    while i < exts.len {
+      let (name, ed) = exts[i]
+      if is_ext_imported(name, member) {
+        match ed.ed_methods.get(member) {
+          .Some((fs, _)) => match t.unify_ty(names(ed.ed_tparams), empty[t.Ty](), ed.ed_target, recv_ty) {
+            .Some(sub) if check_ext_tparams_bounds(probe, ed.ed_tparams, sub) => {
+              match chosen { .Some(_) => return .Err(ambiguous()), .None => unit }
+              chosen = .Some(.Method(name, sub, fs))
+              ext_params = ed.ed_tparams
+            },
+            _ => unit
+          },
+          .None => unit
+        }
+      }
+      i = i + 1
+    }
+  }
+  match chosen {
+    .None => {
+      match opaque_field_owner {
+        .Some(owner) => return .Err(t.opaque_error(owner, "access field '${member}' of", at)),
+        .None => unit
+      }
+      check_private_member(probe, recv_ty, member, at)?
+    },
+    .Some(.Field(_, _, _)) => unit,
+    .Some(.Method(_, sub, _)) => {
+      let mut i = 0
+      while i < ext_params.len {
+        let tp = ext_params[i]
+        match sub.get(tp.tp_name) {
+          .Some(ty) => cap.check_bound(ctx, at, tp.tp_bound, ty, infer)?,
+          .None => unit
+        }
+        i = i + 1
+      }
+    }
+  }
+  .Ok(chosen)
+}
+
+pub fn check_literal(lit: ast.Literal) -> t.Ty / {} = match lit {
+  .LUnit => .TUnit, .LBool(_) => .TBool, .LInt(_) => .TInt, .LFloat(_) => .TFloat,
+  .LBytes(_) => .TBytes, .LString(_) => .TString, .LRune(_) => .TRune
+}
+
+pub fn collect_pat_vars(pat: ast.Pattern) -> List[(String, diag.Span)] / {} =
+  List[(String, diag.Span)].build { out =>
+    let children: List[ast.Pattern] = match pat.pat_node {
+      .PatWild => [], .PatLit(_) => [],
+      .PatVar(n) => { out.push((n, pat.pat_at)); [] },
+      .PatTuple(ps) => ps, .PatCtor(_, _, ps) => ps
+    }
+    children.for_each(p => collect_pat_vars(p).for_each(binding => out.push(binding)))
+  }
+
+record PatternCtx(cat: t.Catalog, is_unshadowed: fn(String) -> Bool / {},
+  prefix_matches: fn(String, String, Bool, List[String], String, diag.Span) -> Result[Bool, diag.Diag] / {},
+  notes: ann.Annotations, vars: MutMap[String, (t.Ty, diag.Span)])
+
+fn product(ctx: PatternCtx, at: diag.Span, ty: t.Ty, tag: String, count: Int, tys: List[t.Ty],
+           ps: List[ast.Pattern]) -> Result[Coverage, diag.Diag] / Mut {
+  if tys.len != ps.len { return .Err(err("E_ARITY", "pattern arity mismatch on ${t.show_ty(ty)}", "pattern", at)) }
+  let parts = MutList[Coverage].new()
+  let mut i = 0
+  while i < tys.len {
+    parts.push(walk_pattern(ctx, tys[i], ps[i])?)
+    i = i + 1
+  }
+  .Ok(.Case(tag, count, parts.snapshot()))
+}
+
+fn ctor_types(ctx: PatternCtx, at: diag.Span, ty: t.Ty, prefix: List[String], tag: String) -> Result[(Int, List[t.Ty]), diag.Diag] / {} {
+  let unshadowed = ctx.is_unshadowed
+  let matches = ctx.prefix_matches
+  let mismatch = err("E_TYPE", "constructor pattern .${tag} does not match ${t.show_ty(ty)}", "pattern", at)
+  match ty {
+    .TOption(elem) if prefix.len == 0 || (prefix == ["Option"] && unshadowed("Option")) => match tag {
+      "Some" => .Ok((2, [elem])), "None" => .Ok((2, [])), _ => .Err(mismatch)
+    },
+    .TResult(ok, error) if prefix.len == 0 || (prefix == ["Result"] && unshadowed("Result")) => match tag {
+      "Ok" => .Ok((2, [ok])), "Err" => .Ok((2, [error])), _ => .Err(mismatch)
+    },
+    .TNominal(name, args) => {
+      let nd = match ctx.cat.cat_nominals.get(name) { .Some(d) => d, .None => panic("missing pattern type") }
+      if !t.can_access_representation(ctx.cat, name) {
+        return .Err(t.opaque_error(name, "destructure", at))
+      }
+      let sub = bindings(nd.nd_tparams, args)
+      let no_fields = err("E_TYPE", "cannot destructure ${t.show_ty(ty)}", "pattern", at)
+      match nd.nd_kind {
+        .NKClass(_) => .Err(no_fields),
+        .NKRecord(fs) => {
+          if !matches(name, nd.nd_name, true, prefix, tag, at)? { return .Err(no_fields) }
+          .Ok((1, fs.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))))
+        },
+        .NKEnum(cs) => {
+          if !matches(name, nd.nd_name, false, prefix, tag, at)? { return .Err(mismatch) }
+          let mut i = 0
+          while i < cs.len {
+            if cs[i].eci_name == tag {
+              return .Ok((cs.len, cs[i].eci_fields.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))))
+            }
+            i = i + 1
+          }
+          .Err(err("E_TYPE", "unknown variant .${tag} on ${symbol.display_name(name)}", "pattern", at))
+        }
+      }
+    },
+    _ => .Err(mismatch)
+  }
+}
+
+fn walk_pattern(ctx: PatternCtx, ty: t.Ty, p: ast.Pattern) -> Result[Coverage, diag.Diag] / Mut {
+  let at = p.pat_at
+  ignore(ctx.notes.patterns.insert(ann.span_key(at), ty))
+  match p.pat_node {
+    .PatWild => .Ok(.Any),
+    .PatVar(name) => {
+      if ctx.vars.contains(name) { return .Err(err("E_DUPLICATE", "duplicate pattern binding '${name}'", "pattern", at)) }
+      ignore(ctx.vars.insert(name, (ty, at)))
+      .Ok(.Any)
+    },
+    .PatLit(l) => {
+      let actual = check_literal(l)
+      if !t.ty_fits(actual, ty) { return .Err(err("E_TYPE", "expected ${t.show_ty(ty)}, got ${t.show_ty(actual)}", "pattern", at)) }
+      match l {
+        .LUnit => .Ok(.Case("unit", 1, [])),
+        .LBool(b) => .Ok(.Case(if b { "true" } else { "false" }, 2, [])),
+        _ => .Ok(.Lit(l))
+      }
+    },
+    .PatTuple(ps) => match ty {
+      .TTuple(ts) => product(ctx, at, ty, "tuple", 1, ts, ps),
+      _ => .Err(err("E_TYPE", "tuple pattern requires a tuple, got ${t.show_ty(ty)}", "pattern", at))
+    },
+    .PatCtor(prefix, tag, ps) => {
+      let (count, tys) = ctor_types(ctx, at, ty, prefix, tag)?
+      product(ctx, at, ty, tag, count, tys, ps)
+    }
+  }
+}
+
+pub fn check_pattern(cat: t.Catalog, is_unshadowed: fn(String) -> Bool / {},
+    pattern_prefix_matches: fn(String, String, Bool, List[String], String, diag.Span) -> Result[Bool, diag.Diag] / {},
+    notes: ann.Annotations, scrut_ty: t.Ty, pat: ast.Pattern) -> Result[(Map[String, (t.Ty, diag.Span)], Coverage), diag.Diag] / Mut {
+  let vars = MutMap[String, (t.Ty, diag.Span)].new()
+  let shape = walk_pattern(PatternCtx(cat, is_unshadowed, pattern_prefix_matches, notes, vars), scrut_ty, pat)?
+  .Ok((vars.snapshot(), shape))
+}
+
+fn intersect_shape(a: Coverage, b: Coverage) -> Option[Coverage] / {} = match (a, b) {
+  (.Any, _) => .Some(b), (_, .Any) => .Some(a),
+  (.Lit(x), .Lit(y)) if x == y => .Some(a),
+  (.Case(n, c, xs), .Case(m, d, ys)) if n == m && c == d && xs.len == ys.len => {
+    let mut args: List[Coverage] = []
+    let mut i = 0
+    while i < xs.len {
+      match intersect_shape(xs[i], ys[i]) {
+        .Some(arg) => args = concat(args, [arg]), .None => return .None
+      }
+      i = i + 1
+    }
+    .Some(.Case(n, c, args))
+  },
+  _ => .None
+}
+
+fn wildcards(n: Int) -> List[Coverage] / {} = List[Coverage].build { out =>
+  let mut i = 0
+  while i < n { out.push(.Any); i = i + 1 }
+}
+
+fn specialize(rows: List[List[Coverage]], head: Coverage) -> List[List[Coverage]] / {} =
+  List[List[Coverage]].build { out =>
+    let fill: List[Coverage] = match head { .Case(_, _, args) => wildcards(args.len), _ => [] }
+    rows.for_each(row => {
+      let rest = row[1..<row.len]
+      match (row[0], head) {
+        (.Any, _) => out.push(concat(fill, rest)),
+        (.Lit(x), .Lit(y)) if x == y => out.push(rest),
+        (.Case(n, _, xs), .Case(m, _, _)) if n == m => out.push(concat(xs, rest)),
+        _ => unit
+      }
+    })
+  }
+
+// A wildcard column can only be split when all constructors are present.
+// Otherwise the default rows alone must cover the remainder.
+pub fn covered_by(rows: List[List[Coverage]], target: List[Coverage]) -> Bool / {} {
+  if rows.len == 0 { return false }
+  if target.len == 0 || any(rows, row => !any(row, item => item != Coverage.Any)) { return true }
+  let head = target[0]
+  let rest = target[1..<target.len]
+  match head {
+    .Lit(_) => covered_by(specialize(rows, head), rest),
+    .Case(_, _, args) => covered_by(specialize(rows, head), concat(args, rest)),
+    .Any => {
+      let cases = Map[String, (Int, Int)].build { out =>
+        rows.for_each(row => match row[0] {
+          .Case(tag, count, args) => ignore(out.insert(tag, (count, args.len))),
+          _ => unit
+        })
+      }
+      let tags = om.sorted_map_entries(cases)
+      if tags.len == 0 || tags.len != tags[0].1.0 { return covered_by(specialize(rows, head), rest) }
+      let mut i = 0
+      while i < tags.len {
+        let (tag, (count, arity)) = tags[i]
+        let args = wildcards(arity)
+        if !covered_by(specialize(rows, .Case(tag, count, args)), concat(args, rest)) { return false }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+pub fn covers_all(rows: List[List[Coverage]]) -> Bool / {} =
+  rows.len > 0 && covered_by(rows, wildcards(rows[0].len))
+
+pub fn guard_entry_epoch(after_scrut: Int, shape: Coverage, guards: List[SuspGuard]) -> Int / {} {
+  let mut epoch = after_scrut
+  guards.for_each(g => match intersect_shape(g.sg_shape, shape) {
+    .Some(common) => {
+      if epoch < g.sg_epoch && !covered_by(g.sg_covered.map(x => [x]), [common]) { epoch = g.sg_epoch }
+    },
+    .None => unit
+  })
+  epoch
+}
+
+pub fn record_unguarded_arm(shape: Coverage, guards: List[SuspGuard]) -> List[SuspGuard] / {} =
+  List[SuspGuard].build { out =>
+    guards.for_each(g => {
+      let covered = concat([shape], g.sg_covered)
+      if !covered_by(covered.map(x => [x]), [g.sg_shape]) { out.push(g.copy(sg_covered = covered)) }
+    })
+  }
+
+pub fn is_uninhabited(cat: t.Catalog, ty: t.Ty) -> Bool / {} = match ty {
+  .TNever => true,
+  .TTuple(ts) => any(ts, item => is_uninhabited(cat, item)),
+  .TNominal(n, _) => if !t.can_access_representation(cat, n) { false } else {
+    match cat.cat_nominals.get(n) {
+      .Some(nd) => match nd.nd_kind { .NKEnum(cs) => cs.len == 0, _ => false },
+      .None => panic("missing nominal type")
+    }
+  },
+  _ => false
+}
+
+pub fn check_unary(at: diag.Span, op: String, xt: t.Ty) -> Result[t.Ty, diag.Diag] / {} {
+  if (op == "-" && (xt == t.Ty.TInt || xt == t.Ty.TFloat)) || (op == "!" && xt == t.Ty.TBool) ||
+     (op == "~" && xt == t.Ty.TInt) { return .Ok(xt) }
+  .Err(err("E_TYPE", "invalid unary operator '${op}' for ${t.show_ty(xt)}", "unary", at))
+}
+
+pub fn check_binary(ctx: cap.Context, infer: fn(cap.Need) -> Bool / Mut,
+                    at: diag.Span, op: String, a: t.Ty, b: t.Ty) -> Result[t.Ty, diag.Diag] / Mut {
+  let ints = a == t.Ty.TInt && b == t.Ty.TInt
+  let numeric = a == t.Ty.TInt || a == t.Ty.TFloat
+  if op == "+" || op == "-" || op == "*" || op == "/" {
+    if numeric && a == b { return .Ok(a) }
+    return .Err(err("E_TYPE",
+      "operator '${op}' requires matching Int or Float operands, got ${t.show_ty(a)} and ${t.show_ty(b)}", "binary", at))
+  }
+  if op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
+    if ints { return .Ok(.TInt) }
+    return .Err(err("E_TYPE", "operator '${op}' requires Int operands", "binary", at))
+  }
+  if op == ".." || op == "..<" {
+    if ints { return .Ok(.TRange) }
+    return .Err(err("E_TYPE", "range bounds must be Int", "range", at))
+  }
+  if op == "&&" || op == "||" {
+    if a == t.Ty.TBool && b == t.Ty.TBool { return .Ok(.TBool) }
+    return .Err(err("E_TYPE", "operator '${op}' requires Bool operands", "binary", at))
+  }
+  if op == "<" || op == "<=" || op == ">" || op == ">=" {
+    if a == b && (numeric || a == t.Ty.TRune || a == t.Ty.TString) { return .Ok(.TBool) }
+    return .Err(err("E_TYPE", "cannot order ${t.show_ty(a)} and ${t.show_ty(b)}", "cmp", at))
+  }
+  if op == "==" || op == "!=" {
+    if a != b { return .Err(err("E_TYPE", "cannot compare ${t.show_ty(a)} and ${t.show_ty(b)}", "eq", at)) }
+    return match cap.check_bound(ctx, at, .CapData, a, infer) {
+      .Ok(_) => .Ok(.TBool),
+      .Err(_) => .Err(err("E_TYPE", "type ${t.show_ty(a)} does not support structural '==' (use ref_eq for class)", "eq", at))
+    }
+  }
+  .Err(err("E_TYPE", "unsupported binary operator '${op}'", "op", at))
+}
+
+pub fn expect_val(at: diag.Span, p: t.ParamTy) -> Result[t.Ty, diag.Diag] / {} = match p {
+  .PVal(ty) => .Ok(ty),
+  _ => .Err(err("E_SCOPED_ESCAPE", "scoped handle (${t.show_param_ty(p)}) cannot escape into a first-class value position", "scoped", at))
+}
+
+pub fn join_return(at: diag.Span, paths: t.Ty, ty: t.Ty) -> Result[t.Ty, diag.Diag] / {} =
+  match t.join_ty(paths, ty) {
+    .Some(j) => .Ok(j),
+    .None => .Err(err("E_TYPE", "conflicting return types: ${t.show_ty(paths)} and ${t.show_ty(ty)}", "return", at))
+  }
+
+pub fn check_type_fits(at: diag.Span, actual: t.Ty, expected: t.Ty) -> Result[Unit, diag.Diag] / {} {
+  if t.ty_fits(actual, expected) { return .Ok(unit) }
+  .Err(err("E_TYPE", "expected ${t.show_ty(expected)}, got ${t.show_ty(actual)}", "expr", at))
+}
+
+pub fn finalize_inferred_return(at: diag.Span, normal: t.Ty, paths: t.Ty,
+                                propagation: List[(t.Ty, diag.Span)]) -> Result[t.Ty, diag.Diag] / {} {
+  let mut result = join_return(at, paths, normal)?
+  let mut i = 0
+  while i < propagation.len {
+    let (operand, sp) = propagation[i]
+    match (operand, result) {
+      (.TOption(_), .TNever) => result = .TOption(.TNever),
+      (.TResult(_, e), .TNever) => result = .TResult(.TNever, e),
+      (.TOption(_), .TOption(_)) => unit,
+      (.TResult(_, e), .TResult(_, target)) => check_type_fits(sp, e, target)?,
+      _ => return .Err(err("E_TYPE", "'?' requires a compatible Option/Result return type", "try", sp))
+    }
+    i = i + 1
+  }
+  .Ok(result)
+}
+
+pub fn check_param_fits(at: diag.Span, actual: t.ParamTy, expected: t.ParamTy) -> Result[Unit, diag.Diag] / {} {
+  let mut code = "E_TYPE"
+  let fits = match (actual, expected) {
+    (.PVal(a), .PVal(e)) => return check_type_fits(at, a, e),
+    (.PScopedFn(ps, r, es), .PScopedFn(qs, s, fs)) => ps == qs && t.ty_fits(r, s) && t.eff_fits(es, fs),
+    (.PVal(.TFn(_, ps, r, es)), .PScopedFn(qs, s, fs)) => ps == qs && t.ty_fits(r, s) && t.eff_fits(es, fs),
+    (.PVal(.TNever), .PScopedFn(_, _, _)) => true,
+    (.PScopedMut(a), .PScopedMut(e)) => a == e,
+    (.PScopedView(a), .PScopedView(e)) => { code = "E_SCOPED"; a == e },
+    _ => false
+  }
+  if fits { return .Ok(unit) }
+  .Err(err(code, "expected ${t.show_param_ty(expected)}, got ${t.show_param_ty(actual)}", "arg", at))
+}
+
+pub fn check_index_ty(at: diag.Span, bt: t.Ty, it: t.Ty) -> Result[t.Ty, diag.Diag] / {} = match (bt, it) {
+  (.TList(elem), .TInt) => .Ok(elem),
+  (.TList(_), .TRange) => .Ok(bt),
+  (.TMutList(elem), .TInt) => .Ok(elem),
+  (.TBytes, .TInt) => .Ok(.TInt),
+  (.TBytes, .TRange) => .Ok(.TBytes),
+  _ => .Err(err("E_TYPE", "cannot index ${t.show_ty(bt)} with ${t.show_ty(it)}", "index", at))
+}
+
+pub fn check_ref_eq(cat: t.Catalog, at: diag.Span, a: t.Ty, b: t.Ty) -> Result[t.Ty, diag.Diag] / {} {
+  let is_ref = match a {
+    .TMutList(_) => true, .TMutSet(_) => true, .TMutMap(_, _) => true,
+    .TNominal(n, _) => match cat.cat_nominals.get(n) {
+      .Some(nd) => match nd.nd_kind { .NKClass(_) => true, _ => false },
+      .None => false
+    },
+    _ => false
+  }
+  if is_ref && a == b { return .Ok(.TBool) }
+  .Err(err("E_TYPE", "ref_eq requires two values of the same class or Mut* type", "call", at))
+}
+
+fn index_path(x: ast.Expr) -> Option[List[String]] / {} = match x.node {
+  .EVar(n) => .Some([n]),
+  .EField(r, f) => match index_path(r) { .Some(p) => .Some(concat(p, [f])), .None => .None },
+  _ => .None
+}
+
+pub fn typ_of_index_expr(x: ast.Expr) -> Option[ast.Typ] / {} = match x.node {
+  .ELit(.LUnit) => .Some(.TNamed(["Unit"], [], x.at)),
+  .EIndex(b, i) => match (typ_of_index_expr(b), typ_of_index_expr(i)) {
+    (.Some(.TNamed(path, args, _)), .Some(a)) if args.len == 0 => .Some(.TNamed(path, [a], x.at)),
+    _ => .None
+  },
+  .ECall(callee, ts, args) if args.len == 0 && ts.len > 0 => match typ_of_index_expr(callee) {
+    .Some(.TNamed(path, prev, _)) if prev.len == 0 => .Some(.TNamed(path, ts, x.at)),
+    _ => .None
+  },
+  .ETuple(xs) => {
+    let mut ts: List[ast.Typ] = []
+    let mut i = 0
+    while i < xs.len {
+      match typ_of_index_expr(xs[i]) {
+        .Some(ty) => ts = concat(ts, [ty]),
+        .None => return .None
+      }
+      i = i + 1
+    }
+    .Some(.TTuple(ts, x.at))
+  },
+  _ => match index_path(x) { .Some(path) => .Some(.TNamed(path, [], x.at)), .None => .None }
+}
+
+pub fn builtin_container_targs(is_unshadowed: fn(String) -> Bool / {}, target: ast.Expr,
+    meth: String) -> Result[Option[(String, List[ast.Typ])], diag.Diag] / {} {
+  let valid: List[String] = match meth {
+    "build" => ["List", "Set", "Map"],
+    "new" => ["MutList", "MutSet", "MutMap", "Atomic", "Mutex", "Channel"],
+    _ => []
+  }
+  let base = match target.node {
+    .ECall(c, _, args) if args.len == 0 => c,
+    .EIndex(b, _) => b,
+    _ => return .Ok(.None)
+  }
+  let name = match base.node { .EVar(n) => n, _ => return .Ok(.None) }
+  if !any(valid, n => n == name) || !is_unshadowed(name) { return .Ok(.None) }
+  match target.node {
+    .ECall(_, ts, _) => .Ok(.Some((name, ts))),
+    .EIndex(_, i) => match typ_of_index_expr(i) {
+      .Some(ty) => .Ok(.Some((name, [ty]))),
+      .None => .Err(err("E_TYPE", "expected type argument for ${name}", "call", target.at))
+    },
+    _ => panic("invalid container call")
+  }
+}
+
+pub fn builtin_container_ty(at: diag.Span, meth: String, name: String,
+                            args: List[t.Ty]) -> Result[t.Ty, diag.Diag] / {} = match (meth, name, args.len) {
+  ("build", "List", 1) => .Ok(.TList(args[0])),
+  ("build", "Set", 1) => .Ok(.TSet(args[0])),
+  ("build", "Map", 2) => .Ok(.TMap(args[0], args[1])),
+  ("new", "MutList", 1) => .Ok(.TMutList(args[0])),
+  ("new", "MutSet", 1) => .Ok(.TMutSet(args[0])),
+  ("new", "MutMap", 2) => .Ok(.TMutMap(args[0], args[1])),
+  ("new", "Atomic", 1) => .Ok(.TAtomic(args[0])),
+  ("new", "Mutex", 1) => .Ok(.TMutex(args[0])),
+  ("new", "Channel", 1) => .Ok(.TChannel(args[0])),
+  _ => .Err(err("E_ARITY", "wrong type arguments for ${name}.${meth}", "call", at))
+}
+
+pub fn validate_build_target(cat: t.Catalog, at: diag.Span, has_base: Bool, ty: t.Ty) -> Result[Unit, diag.Diag] / {} {
+  match ty {
+    .TNominal(n, _) if !t.can_access_representation(cat, n) =>
+      return .Err(t.opaque_error(n, "use .build on", at)),
+    _ => unit
+  }
+  if !t.is_buildable_ty(cat, ty) { return .Err(err("E_SCOPED", "type ${t.show_ty(ty)} does not support .build", "build", at)) }
+  let nominal = match ty { .TNominal(_, _) => true, _ => false }
+  if has_base == nominal { return .Ok(unit) }
+  .Err(err("E_ARITY", "wrong number of arguments to ${t.show_ty(ty)}.build", "build", at))
+}
+
+pub fn resolve_copy_fields(cat: t.Catalog, at: diag.Span, bt: t.Ty,
+    upds: List[(String, ast.Expr, diag.Span)]) -> Result[List[(t.Ty, ast.Expr)], diag.Diag] / {} {
+  let invalid = err("E_TYPE", ".copy is only supported on nominal records, got ${t.show_ty(bt)}", "copy", at)
+  let (n, args) = match bt { .TNominal(name, ts) => (name, ts), _ => return .Err(invalid) }
+  let nd = match cat.cat_nominals.get(n) { .Some(d) => d, .None => return .Err(invalid) }
+  if !t.can_access_representation(cat, n) {
+    return .Err(t.opaque_error(n, "use .copy on", at))
+  }
+  let fields = match nd.nd_kind { .NKRecord(fs) => fs, _ => return .Err(invalid) }
+  let sub = bindings(nd.nd_tparams, args)
+  let mut seen = empty[Unit]()
+  let mut result: List[(t.Ty, ast.Expr)] = []
+  let mut i = 0
+  while i < upds.len {
+    let (name, expr, sp) = upds[i]
+    if seen.contains(name) { return .Err(err("E_DUPLICATE", "duplicate field '${name}' in .copy", "field", sp)) }
+    seen = put(seen, name, unit)
+    let mut j = 0
+    while j < fields.len && fields[j].fi_name != name { j = j + 1 }
+    if j == fields.len { return .Err(err("E_FIELD", "unknown record field '${name}' on ${symbol.display_name(n)}", "field", sp)) }
+    result = concat(result, [(t.subst_ty(sub, empty[t.EffRow](), fields[j].fi_ty), expr)])
+    i = i + 1
+  }
+  .Ok(result)
+}
+
+pub fn check_enum_ctor_fields(at: diag.Span, expected_enum: Option[t.Ty], tag: String,
+    nd_key: String, nd: t.NominalDecl, c: t.EnumCaseInfo) -> Result[(List[t.Ty], t.Ty), diag.Diag] / {} {
+  let args: List[t.Ty] = match expected_enum {
+    .Some(.TNominal(name, ts)) if name == nd_key => ts,
+    _ if nd.nd_tparams.len == 0 => [],
+    _ => return .Err(err("E_TYPE", "cannot infer type arguments for generic enum variant .${tag}", "variant", at))
+  }
+  let sub = bindings(nd.nd_tparams, args)
+  .Ok((c.eci_fields.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty)), .TNominal(nd_key, args)))
+}
+
+pub fn fn_sig_as_value(sendable: Bool, name: String, at: diag.Span, ret: t.Ty,
+    effs: t.EffRow, fs: t.FnSig) -> Result[t.ParamTy, diag.Diag] / {} {
+  if fs.fs_unsafe {
+    return .Err(err("E_UNSAFE",
+      "unsafe function '${name}' cannot be used as a first-class value; wrap it in an explicit closure with 'unsafe { ... }'", "unsafe_fn", at))
+  }
+  if fs.fs_tparams.len > 0 {
+    return .Err(err("E_TYPE", "generic function '${name}' cannot be used as an unspecialized first-class value", "fn", at))
+  }
+  .Ok(.PVal(.TFn(sendable, val_params(fs), ret, effs)))
+}
+
+pub fn check_pending_scoped(at: diag.Span, now_epoch: Int, pending: List[(Int, diag.Span)]) -> Result[Unit, diag.Diag] / {} =
+  each(pending, item => {
+    if item.0 == now_epoch { .Ok(unit) }
+    else { .Err(diag.Diag("E_SCOPED_ASYNC", "scoped operand cannot survive an Async suspension in a call argument",
+                          [("scoped", item.1), ("call", at)])) }
+  })
+
+pub fn check_outer_mut_epoch(scoped_cb_bounds: List[(Int, Int)], now_epoch: Int,
+    name: String, b_depth: Int, b_at: diag.Span, at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  if any(scoped_cb_bounds, pair => b_depth < pair.0 && pair.1 != now_epoch) {
+    return .Err(diag.Diag("E_SCOPED_ASYNC",
+      "captured 'let mut' binding '${name}' inside scoped callback cannot be accessed after an Async suspension point",
+      [("used here", at), ("bound here", b_at)]))
+  }
+  .Ok(unit)
+}
+
+fn visit_captures(notes: ann.Annotations, body: ast.Expr, seen: MutSet[String], out: MutList[ann.Key]) -> Unit / Mut {
+  match notes.captures.get(ann.expr_key(body)) {
+    .None => unit,
+    .Some(keys) => keys.for_each(key => {
+      let k = ann.binding_key(key)
+      if !seen.contains(k) {
+        ignore(seen.insert(k))
+        match notes.locals.get(k) {
+          .Some((_, child)) => visit_captures(notes, child, seen, out),
+          .None => out.push(key)
+        }
+      }
+    })
+  }
+}
+
+pub fn transitive_captures(notes: ann.Annotations, body: ast.Expr) -> List[ann.Key] / Mut {
+  let out = MutList[ann.Key].new()
+  visit_captures(notes, body, MutSet[String].new(), out)
+  out.snapshot()
+}
+
+pub fn check_sendable_captures(ctx: cap.Context, infer: fn(cap.Need) -> Bool / Mut, notes: ann.Annotations,
+                               at: diag.Span, body: ast.Expr) -> Result[Unit, diag.Diag] / Mut {
+  let keys = transitive_captures(notes, body)
+  let mut i = 0
+  while i < keys.len {
+    let key = keys[i]
+    let loc = [("closure", at), ("bound here", key.at)]
+    match notes.bindings.get(ann.binding_key(key)) {
+      .Some(.Immutable(.PVal(ty))) => match cap.check_bound(ctx, at, .CapSendable, ty, infer) {
+        .Ok(_) => unit,
+        .Err(_) => return .Err(diag.Diag("E_CAPABILITY",
+          "Sendable closure cannot capture non-Sendable binding '${key.name}' of type ${t.show_ty(ty)}", loc))
+      },
+      .Some(.Mutable(_)) => return .Err(diag.Diag("E_CAPTURE",
+        "escaping callable cannot capture mutable 'let mut' binding '${key.name}'", loc)),
+      .Some(.Immutable(p)) => return .Err(diag.Diag("E_CAPTURE",
+        "escaping callable cannot capture scoped handle '${key.name}' (${t.show_param_ty(p)})", loc)),
+      .Some(.Witness(_)) => unit,
+      .None => unit
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn captures_scoped_or_outer_mut(notes: ann.Annotations, classify: fn(String, diag.Span) -> List[Int] / Mut,
+                                    body: ast.Expr) -> Bool / Mut {
+  let keys = transitive_captures(notes, body)
+  let mut i = 0
+  while i < keys.len {
+    if classify(keys[i].name, keys[i].at).len > 0 { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn check_captured_scoped_epochs(notes: ann.Annotations, classify: fn(String, diag.Span) -> List[Int] / Mut,
+    now_epoch: Int, at: diag.Span, msg: String, body: ast.Expr) -> Result[Unit, diag.Diag] / Mut {
+  let keys = transitive_captures(notes, body)
+  let mut i = 0
+  while i < keys.len {
+    let key = keys[i]
+    if any(classify(key.name, key.at), ep => ep != now_epoch) {
+      return .Err(diag.Diag("E_SCOPED_ASYNC", msg, [("used here", at), ("bound here", key.at)]))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn check_local_fn_scoped_captures(notes: ann.Annotations, discovery: Bool, classify: fn(String, diag.Span) -> List[Int] / Mut,
+    now_epoch: Int, fn_name: String, b_at: diag.Span, at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  if discovery { return .Ok(unit) }
+  match notes.locals.get(ann.binding_key(ann.Key(fn_name, b_at))) {
+    .Some((_, body)) => check_captured_scoped_epochs(notes, classify, now_epoch, at,
+      "scoped capture of local function cannot be used after an Async suspension point", body),
+    .None => .Ok(unit)
+  }
+}

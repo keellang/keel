@@ -1,0 +1,340 @@
+package keel_compiler version "1.0.0"
+module pkg_host.pkg_cache
+
+import module support.blake256
+import module support.diag
+import module pkg.paths
+import module pkg.text
+import module pkg_host.git_transport as git
+
+fn integrity(msg: String) -> diag.Diag / {} = diag.Diag("E_CACHE_INTEGRITY", msg, [])
+
+fn is_real_dir(path: String) -> Bool / IO = match io.metadata(path) {
+  .Ok(("dir", _)) => true,
+  _ => false
+}
+
+fn reject_symlink(path: String) -> Result[Unit, diag.Diag] / IO = match io.metadata(path) {
+  .Ok(("symlink", _)) => .Err(integrity("disallowed symlink in cache path: ${path}")),
+  _ => .Ok(())
+}
+
+fn path_within(root: String, child: String) -> Bool / {} {
+  let rb = root.bytes()
+  let cb = child.bytes()
+  if cb.len < rb.len || cb[0..<rb.len] != rb { return false }
+  if cb.len == rb.len { return true }
+  let sep = cb[rb.len]
+  sep == 47 || sep == 92 || (rb.len > 0 && (rb[rb.len - 1] == 47 || rb[rb.len - 1] == 92))
+}
+
+fn check_no_symlink_components(base: String, rel: String) -> Result[Unit, diag.Diag] / IO {
+  reject_symlink(base)?
+  if rel == "" || rel == "." { return .Ok(()) }
+  let parts = text.split(rel, 47)
+  let mut cur = base
+  let mut i = 0
+  while i < parts.len {
+    let seg = parts[i]
+    if seg == "" || seg == "." || seg == ".." {
+      return .Err(integrity("unsafe relative cache path: ${rel}"))
+    }
+    cur = join(cur, seg)
+    reject_symlink(cur)?
+    i = i + 1
+  }
+  .Ok(())
+}
+
+pub fn join(base: String, name: String) -> String / {} {
+  let b = base.bytes()
+  if b.len == 0 || b[b.len - 1] == 47 || b[b.len - 1] == 92 { base.concat(name) }
+  else { "${base}/${name}" }
+}
+
+pub fn mkdir_p(dir: String) -> Result[Unit, diag.Diag] / IO {
+  if dir == "" || dir == "." || dir == "/" { return .Ok(()) }
+  match io.metadata(dir) {
+    .Ok(("dir", _)) => return .Ok(()),
+    .Ok(("symlink", _)) => return .Err(integrity("disallowed symlink in cache path: ${dir}")),
+    .Ok(_) => return .Err(integrity("cache path is not a directory: ${dir}")),
+    .Err(_) => ()
+  }
+  let parent = paths.parent(dir)
+  if parent != dir { mkdir_p(parent)? }
+  match io.create_dir(dir) {
+    .Ok(_) => .Ok(()),
+    .Err("exists") => if is_real_dir(dir) { .Ok(()) }
+      else { .Err(integrity("cache path is not a directory: ${dir}")) },
+    .Err(msg) => .Err(integrity("failed to create cache dir ${dir}: ${msg}"))
+  }
+}
+
+fn rm_rf(path: String) -> Unit / IO = match io.metadata(path) {
+  .Ok(("dir", _)) => {
+    match io.read_dir(path) {
+      .Ok(names) => names.for_each(name => rm_rf(join(path, name))),
+      .Err(_) => ()
+    }
+    ignore(io.remove_dir(path))
+  },
+  .Ok(_) => ignore(io.remove_file(path)),
+  .Err(_) => ()
+}
+
+pub fn resolve_cache_root() -> Result[String, diag.Diag] / IO {
+  let keel_home = git.env_value("KEEL_HOME")
+  if git.trim(keel_home) != "" { return .Ok(join(keel_home, "cache/git")) }
+  let home = git.env_value("HOME")
+  if git.trim(home) != "" { return .Ok(join(home, ".keel/cache/git")) }
+  if io.platform().0 == "windows" {
+    let profile = git.env_value("USERPROFILE")
+    if git.trim(profile) != "" { return .Ok(join(profile, ".keel/cache/git")) }
+    return .Err(diag.Diag("E_CACHE_MISS", "cannot determine Keel cache directory (set KEEL_HOME or HOME or USERPROFILE)", []))
+  }
+  .Err(diag.Diag("E_CACHE_MISS", "cannot determine Keel cache directory (set KEEL_HOME or HOME)", []))
+}
+
+pub fn bare_repo_dir(root: String, url: String) -> String / {} = join(root, "repos/${git.url_digest(url)}")
+
+pub fn commit_tree_dir(root: String, url: String, commit: String) -> String / {} =
+  join(root, "trees/${git.url_digest(url)}/${commit}")
+
+pub fn isolated_home_dir(root: String) -> Result[String, diag.Diag] / IO {
+  let home = join(root, "empty_home")
+  mkdir_p(home)?
+  .Ok(home)
+}
+
+pub fn with_source_lock[T](root: String, url: String,
+    body: scoped fn() -> Result[T, diag.Diag] / {IO, Mut}) -> Result[T, diag.Diag] / {IO, Mut} {
+  let dir = join(root, "locks")
+  mkdir_p(dir)?
+  let file = join(dir, "${git.url_digest(url)}.lock")
+  match io.with_file_lock(file, body) {
+    .Ok(result) => result,
+    .Err(msg) => .Err(integrity("failed to lock ${file}: ${msg}"))
+  }
+}
+
+fn unique_tmp_name(prefix: String, attempt: Int) -> String / IO {
+  let t1 = io.monotonic_ns()
+  let pid = io.pid()
+  let t2 = io.monotonic_ns()
+  let digest = blake256.hash_string("keel-tmp-v1:${prefix}:${pid}:${t1}:${attempt}:${t2}")
+  let db = digest.bytes()
+  let suffix = if db.len >= 32 { text.decode(db[0..<32]) } else { digest }
+  "${prefix}.${suffix}"
+}
+
+fn create_unique_staging_dir(tmp: String, prefix: String) -> Result[String, diag.Diag] / IO {
+  let mut attempt = 0
+  while attempt < 16 {
+    let candidate = join(tmp, unique_tmp_name(prefix, attempt))
+    match io.create_dir(candidate) {
+      .Ok(_) => return .Ok(candidate),
+      .Err("exists") => { attempt = attempt + 1 },
+      .Err(msg) => return .Err(integrity("failed to create staging dir ${candidate}: ${msg}"))
+    }
+  }
+  .Err(integrity("failed to allocate unique staging dir under ${tmp}"))
+}
+
+fn stage_tree(policy: git.Policy, home: String, bare: String, commit: String, entries: List[git.TreeEntry],
+              staging: String, target: String) -> Result[Unit, diag.Diag] / IO {
+  let staging_real = match io.realpath(staging) {
+    .Ok(abs) => abs,
+    .Err(msg) => return .Err(integrity("failed to resolve staging dir ${staging}: ${msg}"))
+  }
+  let mut total = 0
+  let mut i = 0
+  while i < entries.len {
+    let entry = entries[i]
+    let data = git.read_blob(policy, home, bare, entry.te_oid)?
+    total = total + data.len
+    if total > git.max_total_tree_bytes {
+      return .Err(integrity("materialized tree ${commit} exceeds 64 MiB limit"))
+    }
+    let dst = join(staging, entry.te_path)
+    mkdir_p(paths.parent(dst))?
+    check_no_symlink_components(staging, entry.te_path)?
+    match io.create_file_excl(dst, data) {
+      .Ok(_) => (),
+      .Err(msg) => return .Err(integrity("failed to create cached file ${dst}: ${msg}"))
+    }
+    // Exclusive creation uses 0666 & ~umask. Apply the Git execute bits before publication.
+    if entry.te_exec && io.platform().0 != "windows" {
+      match io.metadata(dst) {
+        .Ok(("file", _)) => (),
+        _ => return .Err(integrity("cached file is not a regular file: ${dst}"))
+      }
+      let file = match io.realpath(dst) {
+        .Ok(abs) => abs, .Err(msg) => return .Err(integrity("failed to resolve ${dst}: ${msg}"))
+      }
+      if !path_within(staging_real, file) {
+        return .Err(integrity("cached file escaped staging directory: ${dst}"))
+      }
+      match io.run("/bin/chmod", ["+x", file]) {
+        .Ok((0, _, _)) => (),
+        _ => return .Err(integrity("failed to make cached file executable: ${dst}"))
+      }
+    }
+    i = i + 1
+  }
+  mkdir_p(paths.parent(target))?
+  reject_symlink(target)?
+  match io.rename(staging, target) {
+    .Ok(_) => .Ok(()),
+    .Err(msg) => if (msg == "exists" || msg == "not empty") && is_real_dir(target) { .Ok(()) }
+      else { .Err(integrity("failed to publish ${target}: ${msg}")) }
+  }
+}
+
+pub fn materialize_commit(policy: git.Policy, root: String, url: String, commit: String) -> Result[String, diag.Diag] / {IO, Mut} {
+  let target = commit_tree_dir(root, url, commit)
+  reject_symlink(root)?
+  reject_symlink(target)?
+  if is_real_dir(target) { return .Ok(target) }
+  with_source_lock(root, url, () => {
+    reject_symlink(target)?
+    if is_real_dir(target) { return .Ok(target) }
+    let home = isolated_home_dir(root)?
+    let bare = bare_repo_dir(root, url)
+    reject_symlink(bare)?
+    git.ensure_bare_repo(policy, home, bare, url)?
+    git.fetch_commit(policy, home, bare, url, commit)?
+    let entries = git.read_tree_entries(policy, home, bare, commit)?
+    let tmp = join(root, "tmp")
+    mkdir_p(tmp)?
+    let staging = create_unique_staging_dir(tmp, git.url_digest(url))?
+    defer { rm_rf(staging) }
+    stage_tree(policy, home, bare, commit, entries, staging, target)?
+    .Ok(target)
+  })
+}
+
+fn walk(root_real: String, dir: String, prefix: String, files: MutList[(String, Bytes)], total: Int) -> Result[Int, diag.Diag] / {IO, Mut} {
+  let names = match io.read_dir(dir) {
+    .Ok(xs) => xs,
+    .Err(msg) => return .Err(integrity("failed to read cache dir: ${dir}: ${msg}"))
+  }
+  let mut size = total
+  let mut i = 0
+  while i < names.len {
+    let abs = join(dir, names[i])
+    let rel = join(prefix, names[i])
+    match io.metadata(abs) {
+      .Err(msg) => return .Err(integrity("lstat failed in cache at ${rel}: ${msg}")),
+      .Ok(("dir", _)) => {
+        let dir_real = match io.realpath(abs) {
+          .Ok(p) => p,
+          .Err(msg) => return .Err(integrity("realpath failed in cache at ${rel}: ${msg}"))
+        }
+        if !path_within(root_real, dir_real) {
+          return .Err(integrity("cached directory escaped tree root: ${rel}"))
+        }
+        size = walk(root_real, abs, rel, files, size)?
+      },
+      .Ok(("file", byte_size)) => {
+        if files.len >= git.max_tree_files { return .Err(integrity("cached tree exceeds max file count")) }
+        if byte_size < 0 || byte_size > git.max_file_bytes || size + byte_size > git.max_total_tree_bytes {
+          return .Err(integrity("cached tree exceeds max byte size"))
+        }
+        let file_real = match io.realpath(abs) {
+          .Ok(p) => p,
+          .Err(msg) => return .Err(integrity("realpath failed in cache at ${rel}: ${msg}"))
+        }
+        if !path_within(root_real, file_real) {
+          return .Err(integrity("cached file escaped tree root: ${rel}"))
+        }
+        let data = match io.read_file_bytes(abs) {
+          .Ok(bytes) => bytes,
+          .Err(msg) => return .Err(integrity("failed to read cached file: ${abs}: ${msg}"))
+        }
+        if data.len > git.max_file_bytes || size + data.len > git.max_total_tree_bytes {
+          return .Err(integrity("cached tree exceeds max byte size"))
+        }
+        size = size + data.len
+        files.push((rel, data))
+      },
+      .Ok(("symlink", _)) => return .Err(integrity("disallowed symlink in cached tree: ${rel}")),
+      .Ok(_) => return .Err(integrity("disallowed non-regular file in cached tree: ${rel}"))
+    }
+    i = i + 1
+  }
+  .Ok(size)
+}
+
+pub fn verify_subdir_digest(tree: String, subdir: String, expected: String) -> Result[String, diag.Diag] / {IO, Mut} {
+  reject_symlink(tree)?
+  if !is_real_dir(tree) {
+    return .Err(diag.Diag("E_CACHE_MISS", "cached git tree missing at ${tree}; run keel --project <path> --fetch", []))
+  }
+  check_no_symlink_components(tree, subdir)?
+  let dir = if subdir == "." { tree } else { join(tree, subdir) }
+  reject_symlink(dir)?
+  if !is_real_dir(dir) {
+    return .Err(diag.Diag("E_CACHE_MISS", "cached git subdir missing at ${dir}; run keel --project <path> --fetch", []))
+  }
+  let tree_real = match io.realpath(tree) {
+    .Ok(p) => p,
+    .Err(msg) => return .Err(integrity("failed to resolve cached tree ${tree}: ${msg}"))
+  }
+  let dir_real = match io.realpath(dir) {
+    .Ok(p) => p,
+    .Err(msg) => return .Err(integrity("failed to resolve cached subdir ${dir}: ${msg}"))
+  }
+  if !path_within(tree_real, dir_real) {
+    return .Err(integrity("cached subdir escaped tree root: ${dir}"))
+  }
+  let files = MutList[(String, Bytes)].new()
+  ignore(walk(dir_real, dir, "", files, 0)?)
+  let actual = git.compute_tree_digest(git.snapshot(files))
+  if actual != expected {
+    return .Err(integrity("cached package digest mismatch at ${dir} (expected ${expected}, got ${actual})"))
+  }
+  .Ok(dir)
+}
+
+pub fn atomic_write_file(path: String, contents: String) -> Result[Unit, diag.Diag] / IO {
+  let parts = text.split(path, 47)
+  let base = ".keel_tmp_${parts[parts.len - 1]}"
+  let parent = paths.parent(path)
+  reject_symlink(parent)?
+  let data = contents.bytes()
+  let mut tmp = ""
+  let mut created = false
+  let mut attempt = 0
+  while attempt < 16 {
+    let candidate = join(parent, unique_tmp_name(base, attempt))
+    match io.create_file_excl(candidate, data) {
+      .Ok(_) => { tmp = candidate; created = true; break },
+      .Err("exists") => { attempt = attempt + 1 },
+      .Err(msg) => {
+        ignore(io.remove_file(candidate))
+        return .Err(integrity("failed to write ${candidate}: ${msg}"))
+      }
+    }
+  }
+  if !created {
+    return .Err(integrity("failed to allocate unique temp file for ${path}"))
+  }
+  defer { ignore(io.remove_file(tmp)) }
+  match io.rename(tmp, path) {
+    .Ok(_) => return .Ok(()),
+    .Err(msg) => {
+      if io.platform().0 != "windows" || (msg != "exists" && msg != "denied") {
+        return .Err(integrity("failed to replace ${path}: ${msg}"))
+      }
+    }
+  }
+  match io.remove_file(path) {
+    .Ok(_) => (),
+    .Err("missing") => (),
+    .Err(msg) => return .Err(integrity("failed to remove ${path}: ${msg}"))
+  }
+  match io.rename(tmp, path) {
+    .Ok(_) => .Ok(()),
+    .Err(msg) => .Err(integrity("failed to replace ${path}: ${msg}"))
+  }
+}

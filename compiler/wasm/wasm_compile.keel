@@ -1,0 +1,96 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_compile
+
+import module support.wasm_bin as w
+import module support.wasm_bin_decode as dec
+import module support.wasm_bin_validate as val
+import module support.wasm_bin_wat as wat
+import module ir.ir
+import module ir.ir_validate as validate
+import module wasm.wasm_abi as abi
+import module wasm.wasm_emit as emit
+import module wasm.wasm_meta as meta
+
+fn schema_info(name: String, s: ir.Schema) -> (String, String, List[String]) / {} = match ir.schema_body(s) {
+  .Record(fs) => (name, "record", fs.map(f => f.field)),
+  .Class(fs) => (name, "class", fs.map(f => f.field)),
+  .Enum(_) => { let empty: List[String] = []; (name, "enum", empty) },
+  .Poly(_, _) => { let empty: List[String] = []; (name, "enum", empty) }
+}
+
+pub fn compile_module(verified: validate.Verified) -> w.Module / Mut {
+  let program = validate.program(verified)
+  let functions = MutList[meta.Fn].new()
+  let codes = MutList[List[w.Instr]].new()
+  let mut i = 0
+  while i < program.functions.len {
+    let (fm, body) = emit.emit_func(program.functions[i])
+    functions.push(fm)
+    codes.push(body)
+    i = i + 1
+  }
+  let schemas = program.schemas.map(p => schema_info(p.0, p.1))
+  let img = meta.Image(schemas, program.consts, functions.snapshot(), program.entry_name, program.entry_mode, program.cli_ret)
+  let meta_bytes = meta.write(img).bytes()
+  let sigs = MutList[w.FuncType].new()
+  let imports = MutList[w.Import].new()
+  i = 0
+  while i < abi.imports.len {
+    let item = abi.imports[i]
+    sigs.push(abi.signature(item))
+    imports.push(w.Import("keel_rt", abi.name(item), .ImpFunc(i)))
+    i = i + 1
+  }
+  let empty_vt: List[w.ValType] = []
+  sigs.push(w.FuncType(empty_vt, [.I32]))
+  let first = imports.len
+  let count = codes.len
+  let step = abi.index(.Pc)
+  let getter = first
+  let funcs = MutList[w.FuncBody].new()
+  i = 0
+  while i < count {
+    funcs.push(w.FuncBody(step, [.I32, .I32], codes[i]))
+    i = i + 1
+  }
+  funcs.push(w.FuncBody(getter, empty_vt, [emit.i32_c(abi.meta_ptr)]))
+  funcs.push(w.FuncBody(getter, empty_vt, [emit.i32_c(meta_bytes.len)]))
+  let length = meta_bytes.len
+  let pages = (abi.meta_ptr + length + 65535) / 65536
+  let elem_funcs = List[Int].build { out =>
+    let mut ix = 0
+    while ix < count { out.push(first + ix); ix = ix + 1 }
+  }
+  let empty_globals: List[w.Global] = []
+  w.Module(
+    sigs.snapshot(),
+    imports.snapshot(),
+    funcs.snapshot(),
+    .Some(w.Limits(count, .Some(count))),
+    .Some(w.Limits(pages, .Some(pages))),
+    empty_globals,
+    [
+      w.Export("memory", .ExpMemory, 0),
+      w.Export("__keel_table", .ExpTable, 0),
+      w.Export("__keel_meta_ptr", .ExpFunc, first + count),
+      w.Export("__keel_meta_len", .ExpFunc, first + count + 1)
+    ],
+    .None,
+    [w.Elem(0, elem_funcs)],
+    [w.DataSeg(abi.meta_ptr, meta_bytes)]
+  )
+}
+
+pub fn compile(verified: validate.Verified) -> Result[Bytes, String] / Mut {
+  let bytes = w.encode(compile_module(verified))
+  let decoded = match dec.decode(bytes) {
+    .Ok(m) => m, .Err(msg) => return .Err("invalid compiled WASM: ${msg}")
+  }
+  match val.validate(decoded) {
+    .Ok(_) => .Ok(bytes),
+    .Err(msg) => .Err("invalid compiled WASM: ${msg}")
+  }
+}
+
+pub fn dump_wat(verified: validate.Verified) -> String / Mut =
+  wat.to_wat(compile_module(verified))

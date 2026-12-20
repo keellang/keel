@@ -1,0 +1,280 @@
+package fv4_kmi_producer version "0.7.0"
+module main
+
+import package std module path
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_lower
+import package keel_compiler module ir.ir_codec as codec
+
+fn sp() -> diag.Span / {} = diag.Span("<fv4-mut>", 0, 1, 1, 1)
+
+fn ins(dst: Int, ty: ir.IrTy, op: ir.Opcode, args: List[Int]) -> ir.Instr / {} =
+  ir.Instr(dst, ty, op, args, sp())
+
+fn mk_fn(name: String, params: List[ir.IrTy], ret: ir.IrTy, effects: List[String],
+         blocks: List[ir.Block]) -> ir.Func / {} =
+  ir.Func(name, [], params, ret, .Some(effects), effects, 0, blocks, false)
+
+fn emit_file(src_path: String, out_path: String) -> Result[Unit, String] / {IO, Mut} {
+  let src = io.read_file(src_path)?
+  let checked = match ir_source.check(src_path, src) {
+    .Ok(c) => c,
+    .Err(d) => return .Err("${d.code}: ${d.message}")
+  }
+  let frag = match ir_lower.lower_fragment("", false, checked) {
+    .Ok(f) => f,
+    .Err(ds) => {
+      if ds.len > 0 { return .Err("${ds[0].code}: ${ds[0].message}") }
+      return .Err("lowering failed")
+    }
+  }
+  let encoded = codec.encode_fragment(frag)?
+  io.write_file_bytes(out_path, encoded)
+}
+
+fn write_mut(out_dir: String, manifest: scoped mut List[String], name: String,
+             expected_ok: Bool, frag: codec.Fragment) -> Result[Unit, String] / IO {
+  let fname = "${name}.kmi"
+  let encoded = codec.encode_fragment(frag)?
+  io.write_file_bytes(path.join(out_dir, fname), encoded)?
+  let ok_str = if expected_ok { "true" } else { "false" }
+  manifest.push("${name}\t${ok_str}\t${fname}")
+  .Ok(unit)
+}
+
+fn emit_mutations(out_dir: String) -> Result[Unit, String] / IO {
+  let pt_schema: (String, ir.Schema) = ("Pt", .Record([ir.Field("x", false, .TInt)]))
+  let box_schema: (String, ir.Schema) = ("Box", .Class([ir.Field("x", false, .TInt)]))
+  let color_schema: (String, ir.Schema) = ("Color", .Enum([
+    ("Red", []),
+    ("Rgb", [ir.Field("v", false, .TInt)])
+  ]))
+  let mut err: Option[String] = .None
+  let lines = List[String].build { manifest =>
+    let mut step = 0
+    while step < 21 && match err { .None => true, .Some(_) => false } {
+      let r: Result[Unit, String] = match step {
+        // 0: Valid fragment with Int64.min_int, Int64.max_int, -0.0, NaN (tests lossless Z extraction)
+        0 => {
+          let f = mk_fn("bounds", [], .TInt, [], [
+            ir.Block(0, [], [
+              ins(0, .TInt, .Lit(.LInt(-9223372036854775807 - 1)), []),
+              ins(1, .TInt, .Lit(.LInt(9223372036854775807)), []),
+              ins(2, .TFloat, .Lit(.LFloat(-9223372036854775807 - 1)), []),
+              ins(3, .TFloat, .Lit(.LFloat(9221120237041090561)), [])
+            ], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_valid_int64_bounds", true, codec.Fragment([], [], [f], .None))
+        },
+        // 1: SSA use-before-def
+        1 => {
+          let f = mk_fn("f", [], .TInt, [], [ir.Block(0, [], [], .Return(99))])
+          write_mut(out_dir, manifest, "mut_use_before_def", false, codec.Fragment([], [], [f], .None))
+        },
+        // 2: Duplicate SSA dst
+        2 => {
+          let f = mk_fn("f", [], .TInt, [], [
+            ir.Block(0, [], [
+              ins(0, .TInt, .Lit(.LInt(1)), []),
+              ins(0, .TInt, .Lit(.LInt(2)), [])
+            ], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_dup_ssa_def", false, codec.Fragment([], [], [f], .None))
+        },
+        // 3: Block edge arity mismatch
+        3 => {
+          let f = mk_fn("f", [], .TInt, [], [
+            ir.Block(0, [], [], .Goto(ir.Edge(1, []))),
+            ir.Block(1, [(0, .TInt)], [], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_edge_arity", false, codec.Fragment([], [], [f], .None))
+        },
+        // 4: Law 1 scoped return
+        4 => {
+          let f = mk_fn("f", [.TScopedMut(.TBytes)], .TScopedMut(.TBytes), [], [
+            ir.Block(0, [(0, .TScopedMut(.TBytes))], [], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_law1_scoped_return", false, codec.Fragment([], [], [f], .None))
+        },
+        // 5: INV-019 pure / {} executing IO op
+        5 => {
+          let f = mk_fn("f", [], .TInt, [], [
+            ir.Block(0, [], [ins(0, .TInt, .IoOp("pid"), [])], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_inv019_pure_io", false, codec.Fragment([], [], [f], .None))
+        },
+        // 6: Law 3 scoped value used after suspension
+        6 => {
+          let f = mk_fn("f", [.TScopedMut(.TBytes), .TInt], .TInt, ["Async"], [
+            ir.Block(0, [(0, .TScopedMut(.TBytes)), (1, .TInt)], [
+              ins(2, .TInt, .AsyncAwait, [1]),
+              ins(3, .TBytes, .BuilderFreeze, [0])
+            ], .Return(2))
+          ])
+          write_mut(out_dir, manifest, "mut_law3_scoped_await", false, codec.Fragment([], [], [f], .None))
+        },
+        // 7: D2 OpConstruct targeting Enum
+        7 => {
+          let f = mk_fn("f", [], .TNominal("Color", []), [], [
+            ir.Block(0, [], [ins(0, .TNominal("Color", []), .Construct("Color"), [])], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_construct_enum", false, codec.Fragment([color_schema], [], [f], .None))
+        },
+        // 8: D2 OpConstruct wrong field type
+        8 => {
+          let f = mk_fn("f", [], .TNominal("Pt", []), [], [
+            ir.Block(0, [], [
+              ins(0, .TBool, .Lit(.LBool(true)), []),
+              ins(1, .TNominal("Pt", []), .Construct("Pt"), [0])
+            ], .Return(1))
+          ])
+          write_mut(out_dir, manifest, "mut_construct_bad_field", false, codec.Fragment([pt_schema], [], [f], .None))
+        },
+        // 9: D2 OpFieldGet unknown field
+        9 => {
+          let f = mk_fn("f", [.TNominal("Pt", [])], .TInt, [], [
+            ir.Block(0, [(0, .TNominal("Pt", []))], [
+              ins(1, .TInt, .FieldGet("y"), [0])
+            ], .Return(1))
+          ])
+          write_mut(out_dir, manifest, "mut_field_get_unknown", false, codec.Fragment([pt_schema], [], [f], .None))
+        },
+        // 10: D2 OpFieldSet immutable class field
+        10 => {
+          let f = mk_fn("f", [.TNominal("Box", [])], .TUnit, ["Mut"], [
+            ir.Block(0, [(0, .TNominal("Box", []))], [
+              ins(1, .TInt, .Lit(.LInt(5)), []),
+              ins(2, .TUnit, .FieldSet("x"), [0, 1])
+            ], .Return(2))
+          ])
+          write_mut(out_dir, manifest, "mut_field_set_immut", false, codec.Fragment([box_schema], [], [f], .None))
+        },
+        // 11: D2 OpFieldSet on non-scoped record
+        11 => {
+          let f = mk_fn("f", [.TNominal("Pt", [])], .TUnit, ["Mut"], [
+            ir.Block(0, [(0, .TNominal("Pt", []))], [
+              ins(1, .TInt, .Lit(.LInt(5)), []),
+              ins(2, .TUnit, .FieldSet("x"), [0, 1])
+            ], .Return(2))
+          ])
+          write_mut(out_dir, manifest, "mut_field_set_record", false, codec.Fragment([pt_schema], [], [f], .None))
+        },
+        // 12: D2 OpCopy on class receiver
+        12 => {
+          let f = mk_fn("f", [.TNominal("Box", [])], .TNominal("Box", []), [], [
+            ir.Block(0, [(0, .TNominal("Box", []))], [
+              ins(1, .TInt, .Lit(.LInt(2)), []),
+              ins(2, .TNominal("Box", []), .Copy(["x"]), [0, 1])
+            ], .Return(2))
+          ])
+          write_mut(out_dir, manifest, "mut_copy_class", false, codec.Fragment([box_schema], [], [f], .None))
+        },
+        // 13: D2 OpCopy duplicate field
+        13 => {
+          let f = mk_fn("f", [.TNominal("Pt", [])], .TNominal("Pt", []), [], [
+            ir.Block(0, [(0, .TNominal("Pt", []))], [
+              ins(1, .TInt, .Lit(.LInt(2)), []),
+              ins(2, .TNominal("Pt", []), .Copy(["x", "x"]), [0, 1, 1])
+            ], .Return(2))
+          ])
+          write_mut(out_dir, manifest, "mut_copy_dup_field", false, codec.Fragment([pt_schema], [], [f], .None))
+        },
+        // 14: D2 OpVariant owner mismatch
+        14 => {
+          let f = mk_fn("f", [], .TNominal("Color", []), [], [
+            ir.Block(0, [], [ins(0, .TNominal("Color", []), .Variant("Other", "Red"), [])], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_variant_wrong_owner", false, codec.Fragment([color_schema], [], [f], .None))
+        },
+        // 15: D2 OpVariant unknown tag
+        15 => {
+          let f = mk_fn("f", [], .TNominal("Color", []), [], [
+            ir.Block(0, [], [ins(0, .TNominal("Color", []), .Variant("Color", "Blue"), [])], .Return(0))
+          ])
+          write_mut(out_dir, manifest, "mut_variant_bad_tag", false, codec.Fragment([color_schema], [], [f], .None))
+        },
+        // 16: D2 OpTagIs unknown tag
+        16 => {
+          let f = mk_fn("f", [.TNominal("Color", [])], .TBool, [], [
+            ir.Block(0, [(0, .TNominal("Color", []))], [
+              ins(1, .TBool, .TagIs("Blue"), [0])
+            ], .Return(1))
+          ])
+          write_mut(out_dir, manifest, "mut_tag_is_bad_tag", false, codec.Fragment([color_schema], [], [f], .None))
+        },
+        // 17: D2 OpBuilderNew record missing seed arg
+        17 => {
+          let f = mk_fn("f", [], .TInt, [], [
+            ir.Block(0, [], [
+              ins(0, .TScopedMut(.TNominal("Pt", [])), .BuilderNew, []),
+              ins(1, .TInt, .Lit(.LInt(0)), [])
+            ], .Return(1))
+          ])
+          write_mut(out_dir, manifest, "mut_builder_new_no_seed", false, codec.Fragment([pt_schema], [], [f], .None))
+        },
+        // 18: D2 OpBuilderFreeze on non-builder
+        18 => {
+          let f = mk_fn("f", [], .TBytes, [], [
+            ir.Block(0, [], [
+              ins(0, .TBytes, .Lit(.LBytes(b"")), []),
+              ins(1, .TBytes, .BuilderFreeze, [0])
+            ], .Return(1))
+          ])
+          write_mut(out_dir, manifest, "mut_builder_freeze_non_mut", false, codec.Fragment([], [], [f], .None))
+        },
+        // 19: v0.9a forged raw OpIo "file_lock" crossing AsyncAwait unguarded
+        19 => {
+          let f = mk_fn("f", [.TString, .TInt], .TInt, ["IO", "Async"], [
+            ir.Block(0, [(0, .TString), (1, .TInt)], [
+              ins(2, .TResult(.TInt, .TString), .IoOp("file_lock"), [0]),
+              ins(3, .TInt, .AsyncAwait, [1])
+            ], .Return(3))
+          ])
+          write_mut(out_dir, manifest, "mut_raw_file_lock_suspend", false, codec.Fragment([], [], [f], .None))
+        },
+        // 20: v0.9a valid file_lock guarded by Ok/Err branch + DeferPush(unlock_closure) across AsyncAwait
+        _ => {
+          let unlock_fn = mk_fn("unlock_cb", [.TInt], .TUnit, ["IO"], [
+            ir.Block(0, [(0, .TInt)], [
+              ins(1, .TResult(.TUnit, .TString), .IoOp("file_unlock"), [0]),
+              ins(2, .TUnit, .Lit(.LUnit), [])
+            ], .Return(2))
+          ])
+          let f = mk_fn("f", [.TString, .TInt], .TInt, ["IO", "Async"], [
+            ir.Block(0, [(0, .TString), (1, .TInt)], [
+              ins(2, .TResult(.TInt, .TString), .IoOp("file_lock"), [0]),
+              ins(3, .TBool, .TagIs("Ok"), [2])
+            ], .Branch(3, ir.Edge(1, []), ir.Edge(2, []))),
+            ir.Block(1, [], [
+              ins(4, .TInt, .Payload(0), [2]),
+              ins(5, .TScopedFn([], .TUnit, ["IO"]), .ClosureMake("unlock_cb"), [4]),
+              ins(6, .TUnit, .DeferPush, [5]),
+              ins(7, .TInt, .AsyncAwait, [1]),
+              ins(8, .TUnit, .DeferRun, [])
+            ], .Return(7)),
+            ir.Block(2, [], [
+              ins(9, .TInt, .AsyncAwait, [1])
+            ], .Return(9))
+          ])
+          write_mut(out_dir, manifest, "mut_valid_file_lock_defer", true, codec.Fragment([], [], [unlock_fn, f], .None))
+        }
+      }
+      match r { .Ok(_) => unit, .Err(e) => err = .Some(e) }
+      step = step + 1
+    }
+  }
+  match err { .Some(e) => return .Err(e), .None => unit }
+  io.write_file(path.join(out_dir, "mutations.tsv"), lines.join("\n").concat("\n"))
+}
+
+pub fn main(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  if args.len == 3 && args[0] == "emit-file" {
+    return emit_file(args[1], args[2])
+  }
+  if args.len == 2 && args[0] == "emit-mutations" {
+    return emit_mutations(args[1])
+  }
+  .Err("usage: fv4_kmi_producer (emit-file SRC.keel OUT.kmi | emit-mutations OUT_DIR)")
+}

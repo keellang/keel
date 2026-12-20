@@ -1,0 +1,788 @@
+package keel_compiler version "1.0.0"
+module check.checker_dispatch
+
+import module support.diag
+import module support.symbol
+import module syntax.ast
+import module pkg.text
+import module check.types as t
+import module check.annotations as a
+import module check.cap
+import module check.resolve
+import module check.namespace as ns
+import module check.builtin_io
+import module check.builtin_net
+import module check.conformance as c
+import module check.conformance_call as cc
+import module check.checker_ctx as x
+import module check.checker_arg as ar
+import module check.checker_call as call
+
+fn reference(ctx: x.Ctx, node: ast.Expr, target: a.CallTarget) -> Unit / Mut =
+  ignore(ctx.notes.refs.insert(a.expr_key(node), target))
+
+fn note_type_arg(ctx: x.Ctx, at: diag.Span) -> Unit / Mut {
+  if !ctx.last { return unit }
+  let mut i = 0
+  while i < ctx.spans.len {
+    if x.get(ctx.spans.get(i)) == at { return unit }
+    i = i + 1
+  }
+  ctx.spans.push(at)
+}
+
+fn check_values(ctx: x.Ctx, args: List[ast.Expr], types: List[t.Ty]) -> Result[Unit, diag.Diag] / Mut {
+  let mut i = 0
+  while i < args.len {
+    ignore(x.value(ctx, args[i], .Some(types[i]))?)
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn payload(ctx: x.Ctx, at: diag.Span, tag: String, args: Option[List[ast.Expr]],
+           types: List[t.Ty]) -> Result[Unit, diag.Diag] / Mut = match args {
+  .None if types.len != 0 => .Err(x.error("E_ARITY", "variant '${tag}' requires payload arguments", "variant", at)),
+  .None => .Ok(unit),
+  .Some(xs) if xs.len != types.len => .Err(x.error("E_ARITY", "variant '${tag}' argument count mismatch", "variant", at)),
+  .Some(xs) => check_values(ctx, xs, types)
+}
+
+fn constructor(ret: t.Ty, fields: List[t.Ty]) -> t.Ty / {} =
+  .TFn(true, fields.map(ty => t.ParamTy.PVal(ty)), ret, t.EffRow([]))
+
+fn hint(ty: t.Ty) -> Option[t.Ty] / {} =
+  if ty == t.Ty.TVar("$_") { .None } else { .Some(ty) }
+
+fn builtin_variant(ctx: x.Ctx, at: diag.Span, tag: String, expected: Option[t.Ty],
+                   target: Option[t.Ty], args: Option[List[ast.Expr]]) -> Result[t.Ty, diag.Diag] / Mut {
+  if tag == "None" {
+    payload(ctx, at, tag, args, [])?
+    return match expected {
+      .Some(.TOption(ty)) if !cc.has_hint_hole(ty) => .Ok(.TOption(ty)),
+      _ => .Err(x.error("E_TYPE", "cannot infer type of .None", "variant", at))
+    }
+  }
+  let xs = match args {
+    .Some(xs) => xs,
+    .None => {
+      match target {
+        .Some(.TOption(ty)) if tag == "Some" && !cc.has_hint_hole(ty) =>
+          return .Ok(constructor(.TOption(ty), [ty])),
+        .Some(.TResult(ok, err)) if tag != "Some" && !cc.has_hint_hole(ok) && !cc.has_hint_hole(err) =>
+          return .Ok(constructor(.TResult(ok, err), [if tag == "Ok" { ok } else { err }])),
+        _ => return .Err(x.error("E_TYPE", "cannot infer .${tag} constructor type", "variant", at))
+      }
+    }
+  }
+  if xs.len != 1 { return .Err(x.error("E_ARITY", ".${tag} takes exactly 1 argument", "variant", at)) }
+  if tag == "Some" {
+    let h: Option[t.Ty] = match expected { .Some(.TOption(ty)) => hint(ty), _ => .None }
+    return .Ok(.TOption(x.value(ctx, xs[0], h)?))
+  }
+  if tag == "Ok" {
+    let h: Option[t.Ty] = match expected { .Some(.TResult(ty, _)) => hint(ty), _ => .None }
+    let other: t.Ty = match expected { .Some(.TResult(_, er)) if !cc.has_hint_hole(er) => er, _ => .TString }
+    return .Ok(.TResult(x.value(ctx, xs[0], h)?, other))
+  }
+  let h: Option[t.Ty] = match expected { .Some(.TResult(_, ty)) => hint(ty), _ => .None }
+  let other: t.Ty = match expected { .Some(.TResult(ok, _)) if !cc.has_hint_hole(ok) => ok, _ => .TNever }
+  .Ok(.TResult(other, x.value(ctx, xs[0], h)?))
+}
+
+fn infer_bounce(target: Option[t.Ty]) -> Bool / {} = match target {
+  .Some(.TNominal("Bounce", ts)) => ts == [t.Ty.TVar("$item")],
+  .Some(.TVar(_)) => true, .None => true, _ => false
+}
+
+fn bounce(ctx: x.Ctx, tag: String, arg: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  if tag == "Done" { return .Ok(.TNominal("Bounce", [x.value(ctx, arg, .None)?])) }
+  let s = ar.simple(["$Bounce"])
+  ar.check(ctx, arg, .PVal(.TFn(false, [], .TVar("$Bounce"), t.EffRow([]))), s)?
+  match s.subst.tsub.get("$Bounce") {
+    .Some(.TNominal("Bounce", ts)) if ts.len == 1 => .Ok(.TNominal("Bounce", ts)),
+    _ => .Err(x.error("E_TYPE", "More expects a thunk returning Bounce[T]", "step", arg.at))
+  }
+}
+
+pub fn variant(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span, prefix: List[String],
+               tag: String, args: Option[List[ast.Expr]]) -> Result[t.Ty, diag.Diag] / Mut {
+  let target: Option[t.Ty] = match (expected, args) {
+    (.Some(.TFn(_, _, ret, _)), .None) => .Some(ret), _ => expected
+  }
+  let builtin = if prefix.len == 0 {
+    match target { .Some(.TNominal(_, _)) => false, _ => true }
+  } else { prefix.len == 1 && x.unshadowed(ctx, prefix[0]) }
+  if builtin && (((prefix.len == 0 || prefix[0] == "Option") && (tag == "Some" || tag == "None")) ||
+                 ((prefix.len == 0 || prefix[0] == "Result") && (tag == "Ok" || tag == "Err"))) {
+    return builtin_variant(ctx, at, tag, expected, target, args)
+  }
+  let keys = ns.variant_candidate_keys(ctx.cat, ctx.qual, target, at, prefix)?
+  let matches = List[(String, t.NominalDecl, t.EnumCaseInfo)].build { out =>
+    keys.for_each(key => match ctx.cat.cat_nominals.get(key) {
+      .Some(nd) => match nd.nd_kind {
+        .NKEnum(cases) => {
+          let mut i = 0
+          while i < cases.len {
+            if cases[i].eci_name == tag { out.push((key, nd, cases[i])); break }
+            i = i + 1
+          }
+        },
+        _ => unit
+      },
+      .None => unit
+    })
+  }
+  if matches.len == 0 { return .Err(x.error("E_UNBOUND", "unknown enum variant .${tag}", "variant", at)) }
+  let explicit_owner = prefix.len > 0 || match target { .Some(.TNominal(_, _)) => true, _ => false }
+  let chosen_list = if explicit_owner {
+    matches
+  } else {
+    let accessible = List[(String, t.NominalDecl, t.EnumCaseInfo)].build { out =>
+      matches.for_each(m => { if t.can_access_representation(ctx.cat, m.0) { out.push(m) } })
+    }
+    if accessible.len > 0 { accessible } else { matches }
+  }
+  if chosen_list.len > 1 { return .Err(x.error("E_AMBIGUOUS", "ambiguous enum variant .${tag}", "variant", at)) }
+  let (key, nd, case_info) = chosen_list[0]
+  if !t.can_access_representation(ctx.cat, key) {
+    return .Err(t.opaque_error(key, "access variant .${tag} of", at))
+  }
+  reference(ctx, node, .RefVariant(key, tag))
+  match args {
+    .Some(xs) if key == "Bounce" && xs.len == 1 && infer_bounce(target) => return bounce(ctx, tag, xs[0]),
+    _ => unit
+  }
+  let (fields, ret) = c.check_enum_ctor_fields(at, target, tag, key, nd, case_info)?
+  match args {
+    .None if fields.len != 0 => return .Ok(constructor(ret, fields)), _ => unit
+  }
+  payload(ctx, at, tag, args, fields)?
+  .Ok(ret)
+}
+
+fn local_nominal(ctx: x.Ctx, name: String) -> Option[String] / {} {
+  if x.env_contains(ctx.env, name) || ctx.qual.contains(name) || ctx.cat.cat_local_consts.contains(name) {
+    return .None
+  }
+  ctx.cat.cat_local_nominals.get(name)
+}
+
+fn is_enum(ctx: x.Ctx, key: String) -> Bool / {} = match ctx.cat.cat_nominals.get(key) {
+  .Some(nd) => match nd.nd_kind { .NKEnum(_) => true, _ => false },
+  .None => false
+}
+
+fn builtin_enum(ctx: x.Ctx, name: String) -> Bool / {} =
+  (name == "Option" || name == "Result") && x.unshadowed(ctx, name)
+
+fn enum_owner(ctx: x.Ctx, name: String) -> Bool / {} =
+  builtin_enum(ctx, name) || match local_nominal(ctx, name) {
+    .Some(key) => is_enum(ctx, key), .None => false
+  }
+
+fn chain(ctx: x.Ctx, e: ast.Expr) -> Option[ns.QualChainResolution] / {} =
+  ns.qual_chain_for_expr(k => x.env_contains(ctx.env, k), ctx.qual, e)
+
+fn field_on(ctx: x.Ctx, at: diag.Span, pt: t.ParamTy, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  match pt {
+    .PScopedMut(.TNominal(n, _)) if !t.can_access_representation(ctx.cat, n) =>
+      return .Err(t.opaque_error(n, "access field '${name}' of", at)),
+    _ => unit
+  }
+  match resolve.builtin_member(ctx.cat, pt, name) {
+    .Some(.BMField(ty, _)) => return .Ok(.PVal(ty)),
+    .Some(.BMMethod(_, _, _, _)) => return .Err(x.error("E_TYPE", "method '${name}' must be called", "field", at)),
+    .None => unit
+  }
+  match pt {
+    .PVal(ty) => match x.member(ctx, ty, name, at)? {
+      .Some(.Field(ft, _, _)) => return .Ok(.PVal(ft)), _ => unit
+    },
+    _ => unit
+  }
+  .Err(x.error("E_FIELD", "unknown field '${name}' on ${t.show_param_ty(pt)}", "field", at))
+}
+
+fn enum_field(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty], prefix: List[String],
+              tag: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let ty = variant(ctx, e, expected, e.at, prefix, tag, .None)?
+  ignore(ctx.notes.variants.insert(a.expr_key(e), tag))
+  .Ok(.PVal(ty))
+}
+
+pub fn field(ctx: x.Ctx, e: ast.Expr, recv: ast.Expr, name: String,
+             expected: Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut {
+  match recv.node {
+    .EVar(owner) if enum_owner(ctx, owner) => return enum_field(ctx, e, expected, [owner], name),
+    _ => unit
+  }
+  match chain(ctx, e) {
+    .Some(.QPathAfter(path, view, owner, rest)) if rest.len == 1 => {
+      let candidate = match view.iv_nominals.get(owner) {
+        .Some(key) => is_enum(ctx, key), .None => view.iv_private.contains(owner)
+      }
+      if candidate { return enum_field(ctx, e, expected, x.concat(text.split(path, 46), [owner]), rest[0]) }
+    },
+    .Some(.QNamespace(path, _)) =>
+      return .Err(x.error("E_UNBOUND", "module namespace '${path}' cannot be used as a value", "ident", e.at)),
+    .Some(.QMember(path, view, member)) => {
+      let label = "${path}.${member}"
+      match view.iv_consts.get(member) {
+        .Some(key) => return x.constant(ctx, e, key), .None => unit
+      }
+      match view.iv_fns.get(member) {
+        .Some(key) => return x.function_value(ctx, e, label, key, false, x.get(ctx.cat.cat_fns.get(key)).0),
+        .None => unit
+      }
+      if view.iv_private.contains(member) {
+        return .Err(x.error("E_PRIVATE", "'${label}' is internal", "ident", e.at))
+      }
+      return .Err(x.error("E_UNBOUND", "unknown module member '${label}'", "ident", e.at))
+    },
+    _ => unit
+  }
+  field_on(ctx, e.at, x.expr(ctx, recv, .None)?, name)
+}
+
+fn generic_name(ctx: x.Ctx, fn_key: Option[String], nominal: Option[String]) -> Bool / {} {
+  match fn_key {
+    .Some(key) => match ctx.cat.cat_fns.get(key) {
+      .Some((fs, _)) if fs.fs_tparams.len > 0 => return true, _ => unit
+    },
+    .None => unit
+  }
+  let key = match nominal { .Some(k) => k, .None => return false }
+  match ctx.cat.cat_nominals.get(key) {
+    .Some(nd) if nd.nd_tparams.len > 0 => match nd.nd_kind {
+      .NKRecord(_) => true, .NKClass(_) => true, .NKEnum(_) => false
+    },
+    _ => false
+  }
+}
+
+fn witness_binding(ctx: x.Ctx, name: String) -> Option[(x.Binding, t.Req)] / {} =
+  match x.env_get(ctx.env, name) {
+    .Some(b) => match b.kind { .Witness(req) => .Some((b, req)), _ => .None },
+    .None => .None
+  }
+
+fn nominal_method(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String, owner: String,
+                  init: Map[String, t.Ty], fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut {
+  let key = "${owner}.${name}"
+  ignore(ctx.notes.methods.insert(a.expr_key(callee), key))
+  call.named(ctx, site, call.defaults().copy(key = .Some(key), init = init), fs)
+}
+
+// A single bracketed argument can be an index or a type argument. A method
+// lookup may already have checked the receiver, whose effects must run once.
+enum IndexResult { Generic(ty: t.Ty), Indexed(ty: t.Ty), Ordinary }
+
+fn generic_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr) -> Result[IndexResult, diag.Diag] / Mut {
+  let ty = match c.typ_of_index_expr(idx) {
+    .Some(ty) => ty, .None => return .Ok(.Ordinary)
+  }
+  note_type_arg(ctx, idx.at)
+  .Ok(.Generic(check_call(ctx.copy(call = .Some(base)), site.expected, site.at, base, [ty], site.args)?))
+}
+
+fn field_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr,
+               recv: ast.Expr, name: String) -> Result[IndexResult, diag.Diag] / Mut {
+  match recv.node {
+    .EVar(owner) => {
+      if owner == "io" && name == "with_file_lock" && x.unshadowed(ctx, owner) {
+        return generic_index(ctx, site, base, idx)
+      }
+      match witness_binding(ctx, owner) {
+        .Some((_, req)) => {
+          match ctx.cat.cat_ifaces.get(req.req_iface.ir_name) {
+            .Some(iface) => match iface.id_methods.get(name) {
+              .Some(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
+              _ => unit
+            },
+            .None => unit
+          }
+          return .Ok(.Ordinary)
+        },
+        .None => unit
+      }
+    },
+    _ => unit
+  }
+  match chain(ctx, base) {
+    .Some(.QMember(_, view, member)) => {
+      if generic_name(ctx, view.iv_fns.get(member), view.iv_nominals.get(member)) {
+        return generic_index(ctx, site, base, idx)
+      }
+      return .Ok(.Ordinary)
+    },
+    _ => unit
+  }
+  match recv.node {
+    .EVar(owner) if enum_owner(ctx, owner) => return .Ok(.Ordinary), _ => unit
+  }
+  let pt = x.expr(ctx, recv, .None)?
+  match (resolve.builtin_member(ctx.cat, pt, name), pt) {
+    (.None, .PVal(ty)) => match (x.member(ctx, ty, name, base.at)?, c.typ_of_index_expr(idx)) {
+      (.Some(.Method(owner, init, fs)), .Some(arg)) if fs.fs_tparams.len > 0 => {
+        note_type_arg(ctx, idx.at)
+        let nested = ctx.copy(call = .Some(base))
+        return .Ok(.Generic(nominal_method(nested, site.copy(type_args = [arg]), base, name, owner, init, fs)?))
+      },
+      _ => unit
+    },
+    _ => unit
+  }
+  let result = field_on(ctx, base.at, pt, name)?
+  x.note(ctx, base, result)
+  let bt = c.expect_val(base.at, result)?
+  let it = x.value(ctx, idx, .None)?
+  .Ok(.Indexed(c.check_index_ty(site.at, bt, it)?))
+}
+
+fn try_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr) -> Result[IndexResult, diag.Diag] / Mut =
+  match base.node {
+    .EVar(name) => {
+      match x.env_get(ctx.env, name) {
+        .Some(b) => match b.kind {
+          .Local(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
+          _ => return .Ok(.Ordinary)
+        },
+        .None => unit
+      }
+      if !ctx.cat.cat_local_consts.contains(name) &&
+         generic_name(ctx, ctx.cat.cat_local_fns.get(name), ctx.cat.cat_local_nominals.get(name)) {
+        return generic_index(ctx, site, base, idx)
+      }
+      .Ok(.Ordinary)
+    },
+    .EField(recv, name) => field_index(ctx, site, base, idx, recv, name),
+    _ => .Ok(.Ordinary)
+  }
+
+pub fn index(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+             base: ast.Expr, idx: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut =
+  match try_index(ctx, call.Site(at, expected, [], []), base, idx)? {
+    .Generic(ty) => .Ok(ty),
+    .Indexed(ty) => .Ok(ty),
+    .Ordinary => {
+      let bt = x.value(ctx, base, .None)?
+      let it = x.value(ctx, idx, .None)?
+      c.check_index_ty(at, bt, it)
+    }
+  }
+
+fn expr_args(site: call.Site) -> Result[List[ast.Expr], diag.Diag] / Mut {
+  if site.type_args.len != 0 {
+    return .Err(x.error("E_ARITY", "unexpected type arguments", "call", site.at))
+  }
+  let values = MutList[ast.Expr].new()
+  let mut i = 0
+  while i < site.args.len {
+    match site.args[i] {
+      .ArgExpr(e) => values.push(e),
+      .ArgUsing(_, _, sp) => return .Err(x.error("E_ARITY", "unexpected 'using:' argument", "using", sp))
+    }
+    i = i + 1
+  }
+  .Ok(values.snapshot())
+}
+
+fn arity(site: call.Site, msg: String) -> diag.Diag / {} = x.error("E_ARITY", msg, "call", site.at)
+
+fn builder(ctx: x.Ctx, site: call.Site, callee: ast.Expr, key: String, label: String) -> Result[t.Ty, diag.Diag] / Mut {
+  if !t.can_access_representation(ctx.cat, key) {
+    return .Err(t.opaque_error(key, "use .build on", site.at))
+  }
+  let xs = expr_args(site)?
+  if xs.len != 2 { return .Err(arity(site, "${label}.build expects (base, builder_block)")) }
+  reference(ctx, callee, .RefBuild(key))
+  let target = x.value(ctx, xs[0], .None)?
+  match target {
+    .TNominal(owner, _) if owner == key => call.build_target(ctx, site.at, target, true, xs[1]),
+    _ => .Err(x.error("E_TYPE",
+      "expected ${symbol.display_name(key)} as .build base, got ${t.show_ty(target)}", "base", xs[0].at))
+  }
+}
+
+fn container(ctx: x.Ctx, site: call.Site, recv: ast.Expr, name: String,
+             owner: String, types: List[ast.Typ]) -> Result[t.Ty, diag.Diag] / Mut {
+  match recv.node { .EIndex(_, idx) => note_type_arg(ctx, idx.at), _ => unit }
+  let lowered = MutList[t.Ty].new()
+  let lower = x.lower(ctx)
+  let mut i = 0
+  while i < types.len {
+    lowered.push(resolve.lower_ty(lower, types[i])?)
+    i = i + 1
+  }
+  let target = c.builtin_container_ty(site.at, name, owner, lowered.snapshot())?
+  if name == "build" {
+    let xs = expr_args(site)?
+    if xs.len != 1 { return .Err(arity(site, "${owner}.build expects 1 builder block")) }
+    return call.build_target(ctx, site.at, target, false, xs[0])
+  }
+  x.validate(ctx, site.at, target)?
+  let xs = expr_args(site)?
+  match target {
+    .TMutList(_) if xs.len == 0 => unit,
+    .TMutSet(_) if xs.len == 0 => unit,
+    .TMutMap(_, _) if xs.len == 0 => unit,
+    .TChannel(_) if xs.len == 0 => unit,
+    .TAtomic(ty) if xs.len == 1 => ignore(x.value(ctx, xs[0], .Some(ty))?),
+    .TMutex(ty) if xs.len == 1 => ignore(x.value(ctx, xs[0], .Some(ty))?),
+    _ => return .Err(arity(site, "wrong arguments for ${owner}.new"))
+  }
+  .Ok(target)
+}
+
+fn global(ctx: x.Ctx, site: call.Site, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let xs = expr_args(site)?
+  if name == "ignore" {
+    if xs.len != 1 { return .Err(arity(site, "ignore expects 1 argument")) }
+    ignore(x.value(ctx, xs[0], .None)?)
+    return .Ok(.TUnit)
+  }
+  if name == "ref_eq" {
+    if xs.len != 2 { return .Err(arity(site, "ref_eq expects 2 arguments")) }
+    let left = x.value(ctx, xs[0], .None)?
+    let right = x.value(ctx, xs[1], .Some(left))?
+    return c.check_ref_eq(ctx.cat, site.at, left, right)
+  }
+  if xs.len != 1 { return .Err(arity(site, "${name} expects 1 String argument")) }
+  ignore(x.value(ctx, xs[0], .Some(.TString))?)
+  if name == "panic" { return .Ok(.TNever) }
+  x.add(ctx, site.at, t.EffRow([.EffIo]))?
+  .Ok(.TUnit)
+}
+
+fn bytes_call(ctx: x.Ctx, site: call.Site, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let xs = expr_args(site)?
+  if name == "build" {
+    if xs.len != 1 { return .Err(arity(site, "Bytes.build expects 1 builder block")) }
+    return call.build_target(ctx, site.at, .TBytes, false, xs[0])
+  }
+  if name == "empty" {
+    if xs.len != 0 { return .Err(arity(site, "Bytes.empty takes 0 arguments")) }
+  } else {
+    if xs.len != 1 { return .Err(arity(site, "Bytes.from_string takes 1 String argument")) }
+    ignore(x.value(ctx, xs[0], .Some(.TString))?)
+  }
+  .Ok(.TBytes)
+}
+
+fn async_scope(ctx: x.Ctx, site: call.Site) -> Result[t.Ty, diag.Diag] / Mut {
+  let xs = expr_args(site)?
+  let bad = x.error("E_TYPE", "async.scope expects a scope callback", "scope", site.at)
+  if xs.len != 1 { return .Err(bad) }
+  let (names, body) = match xs[0].node {
+    .ELambda(ns, body) => (ns, body), _ => return .Err(bad)
+  }
+  if names.len > 1 {
+    return .Err(x.error("E_ARITY", "async.scope accepts at most one scope parameter", "scope", site.at))
+  }
+  let ps: List[t.ParamTy] = if names.len == 0 { [] } else { [.PScopedView(.SVAsyncScope)] }
+  let ret = x.fallback(site.expected, t.Ty.TVar("$R"))
+  let s = ar.simple(["$E", "$R"])
+  ar.check(ctx, xs[0], .PScopedFn(ps, ret, t.EffRow([.EffVar("$E")])), s)?
+  let row = x.get(ctx.notes.effects.get(a.expr_key(body)))
+  if !ctx.discovery && t.eff_may_suspend(row) {
+    let captured = c.transitive_captures(ctx.notes, body)
+    let mut i = 0
+    while i < captured.len {
+      let key = captured[i]
+      if x.classify(ctx, key.name, key.at, false).len > 0 {
+        return .Err(diag.Diag("E_SCOPED_ASYNC", "scoped capture crosses async.scope suspension",
+          [("capture", key.at), ("scope", site.at)]))
+      }
+      i = i + 1
+    }
+  }
+  x.add(ctx, site.at, t.eff_union(t.EffRow([.EffAsync]), row))?
+  .Ok(t.subst_ty(s.subst.tsub, x.get(s.subst.esub), ret))
+}
+
+fn spawn(ctx: x.Ctx, site: call.Site) -> Result[t.Ty, diag.Diag] / Mut {
+  let xs = expr_args(site)?
+  if xs.len != 1 { return .Err(arity(site, "async.spawn expects 1 Sendable closure")) }
+  let s = ar.simple(["$R"])
+  let row = t.EffRow([.EffIo, .EffAsync, .EffMut])
+  ar.check(ctx, xs[0], .PVal(.TFn(true, [], .TVar("$R"), row)), s)?
+  let result = match s.subst.tsub.get("$R") {
+    .Some(ty) => ty,
+    .None => return .Err(x.error("E_TYPE", "could not infer async.spawn return type", "spawn", site.at))
+  }
+  x.bound(ctx, site.at, .CapSendable, result)?
+  x.add(ctx, site.at, t.EffRow([.EffAsync]))?
+  .Ok(.TTask(result))
+}
+
+fn parallel(ctx: x.Ctx, site: call.Site, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let xs = expr_args(site)?
+  if xs.len != 2 {
+    return .Err(arity(site, if name == "map" { "par.map expects (xs, f)" } else { "par.reduce expects (xs, op)" }))
+  }
+  let elem = match x.value(ctx, xs[0], .None)? {
+    .TList(ty) => ty,
+    other => return .Err(x.error("E_TYPE", "par.${name} expects List[T: Data], got ${t.show_ty(other)}", "arg", xs[0].at))
+  }
+  x.bound(ctx, site.at, .CapData, elem)?
+  if name == "reduce" {
+    ar.check(ctx, xs[1], .PVal(.TFn(true, [.PVal(elem), .PVal(elem)], elem, t.EffRow([]))), ar.simple([]))?
+    return .Ok(.TOption(elem))
+  }
+  let s = ar.simple(["$R"])
+  ar.check(ctx, xs[1], .PVal(.TFn(true, [.PVal(elem)], .TVar("$R"), t.EffRow([]))), s)?
+  let result = match s.subst.tsub.get("$R") {
+    .Some(ty) => ty,
+    .None => return .Err(x.error("E_TYPE", "could not infer par.map result type", "par", site.at))
+  }
+  x.bound(ctx, site.at, .CapData, result)?
+  .Ok(.TList(result))
+}
+
+fn unknown(site: call.Site, label: String) -> diag.Diag / {} =
+  x.error("E_UNBOUND", "unknown callable '${label}'", "call", site.at)
+
+fn construct(ctx: x.Ctx, site: call.Site, callee: ast.Expr, key: String, label: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let nd = match ctx.cat.cat_nominals.get(key) {
+    .Some(nd) => nd, .None => return .Err(unknown(site, label))
+  }
+  if !t.can_access_representation(ctx.cat, key) {
+    return .Err(t.opaque_error(key, "construct", site.at))
+  }
+  let fields = match nd.nd_kind {
+    .NKRecord(fields) => fields, .NKClass(fields) => fields,
+    .NKEnum(_) => return .Err(unknown(site, label))
+  }
+  reference(ctx, callee, .RefConstruct(key))
+  let params = fields.map(f => t.ParamTy.PVal(f.fi_ty))
+  let ret = t.Ty.TNominal(key, nd.nd_tparams.map(tp => t.Ty.TVar(tp.tp_name)))
+  call.check(ctx, site, call.defaults(), nd.nd_tparams, params, ret, t.EffRow([]), false)
+}
+
+fn named(ctx: x.Ctx, site: call.Site, callee: ast.Expr, key: String) -> Result[t.Ty, diag.Diag] / Mut {
+  reference(ctx, callee, .RefFn(key))
+  let fs = x.get(ctx.cat.cat_fns.get(key)).0
+  call.named(ctx, site, call.defaults().copy(key = .Some(key)), fs)
+}
+
+fn callback(ctx: x.Ctx, site: call.Site, callee: ast.Expr, pt: t.ParamTy) -> Result[t.Ty, diag.Diag] / Mut {
+  let cb_site = site.copy(expected = .None)
+  match pt {
+    .PVal(.TFn(_, ps, ret, row)) => call.check(ctx, cb_site, call.defaults(), [], ps, ret, row, false),
+    .PScopedFn(ps, ret, row) => {
+      let opt = call.defaults().copy(recv = .Some((ctx.epoch.value, callee.at)))
+      call.check(ctx, cb_site, opt, [], ps, ret, row, false)
+    },
+    _ => .Err(x.error("E_TYPE", "value of type ${t.show_param_ty(pt)} is not callable", "callee", callee.at))
+  }
+}
+
+fn qualified(ctx: x.Ctx, site: call.Site, callee: ast.Expr, target: ns.QualChainResolution) -> Result[t.Ty, diag.Diag] / Mut =
+  match target {
+    .QNamespace(path, _) => .Err(x.error("E_UNBOUND", "module namespace '${path}' is not callable", "call", site.at)),
+    .QPathAfter(path, view, owner, rest) => {
+      if rest[0] == "build" {
+        let label = "${path}.${owner}"
+        return match view.iv_nominals.get(owner) {
+          .Some(key) => builder(ctx, site, callee, key, label),
+          .None => .Err(x.error("E_PRIVATE", "type '${label}' is internal", "call", site.at))
+        }
+      }
+      let prefix = x.concat(text.split(path, 46), [owner])
+      variant(ctx, callee, site.expected, site.at, prefix, rest[0], .Some(expr_args(site)?))
+    },
+    .QMember(path, view, name) => {
+      let label = "${path}.${name}"
+      match view.iv_fns.get(name) { .Some(key) => return named(ctx, site, callee, key), .None => unit }
+      match view.iv_nominals.get(name) {
+        .Some(key) => return construct(ctx, site, callee, key, label), .None => unit
+      }
+      if view.iv_private.contains(name) {
+        return .Err(x.error("E_PRIVATE", "'${label}' is internal", "call", site.at))
+      }
+      if view.iv_consts.contains(name) { return callback(ctx, site, callee, x.expr(ctx, callee, .None)?) }
+      .Err(unknown(site, label))
+    }
+  }
+
+fn hash_key(pt: t.ParamTy) -> Option[t.Ty] / {} = match pt {
+  .PVal(.TSet(key)) => .Some(key),
+  .PVal(.TMutSet(key)) => .Some(key),
+  .PVal(.TMap(key, _)) => .Some(key),
+  .PVal(.TMutMap(key, _)) => .Some(key),
+  .PScopedMut(.TSet(key)) => .Some(key),
+  .PScopedMut(.TMap(key, _)) => .Some(key),
+  _ => .None
+}
+
+fn method_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, recv: ast.Expr,
+               name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let pt = x.expr(ctx, recv, .None)?
+  match resolve.builtin_member(ctx.cat, pt, name) {
+    .Some(.BMMethod(params, ret, row, dangerous)) => {
+      let epoch: Option[(Int, diag.Span)] = match pt {
+        .PScopedMut(_) => .Some((ctx.epoch.value, recv.at)),
+        .PScopedView(_) => .Some((ctx.epoch.value, recv.at)),
+        _ => .None
+      }
+      let active: List[a.Key] = match (pt, recv.node) {
+        (.PScopedMut(_), .EVar(n)) => match x.env_get(ctx.env, n) {
+          .Some(b) => [a.Key(n, b.at)], .None => []
+        },
+        _ => []
+      }
+      let sync: Option[(String, diag.Span)] =
+        if name == "with_slice" || name == "with_lock" { .Some((name, site.at)) } else { .None }
+      let repeated: Option[(String, diag.Span)] =
+        if name == "for_each" || name == "map" { .Some((name, site.at)) } else { .None }
+      if !ctx.discovery && (name == "insert" || name == "remove" || name == "contains" || name == "get") {
+        match (ctx.current, hash_key(pt)) {
+          (.Some(src), .Some(key)) => cap.record_key_hash_exec(ctx.graph, src, key, site.at), _ => unit
+        }
+      }
+      let tps: List[t.TParam] = if t.eff_has(row, .EffVar("$E")) {
+        [t.TParam("$E", .CapEffect, site.at)]
+      } else { [] }
+      let opt = call.defaults().copy(active = active, recv = epoch, sync = sync, repeated = repeated)
+      return call.check(ctx, site.copy(expected = .None), opt, tps, params, ret, row, dangerous)
+    },
+    .Some(.BMField(ty, _)) => {
+      match pt {
+        .PScopedMut(.TNominal(n, _)) if !t.can_access_representation(ctx.cat, n) =>
+          return .Err(t.opaque_error(n, "access field '${name}' of", callee.at)),
+        _ => unit
+      }
+      match ty {
+        .TFn(_, _, _, _) => {
+          x.note(ctx, callee, .PVal(ty))
+          return callback(ctx, site, callee, .PVal(ty))
+        },
+        _ => return .Err(x.error("E_TYPE", "field '${name}' is not callable", "call", site.at))
+      }
+    },
+    .None => unit
+  }
+  match pt {
+    .PVal(ty) => match x.member(ctx, ty, name, site.at)? {
+      .Some(.Method(owner, sub, fs)) => return nominal_method(ctx, site, callee, name, owner, sub, fs),
+      .Some(.Field(ft, _, _)) => {
+        x.note(ctx, callee, .PVal(ft))
+        return callback(ctx, site, callee, .PVal(ft))
+      },
+      _ => unit
+    },
+    _ => unit
+  }
+  .Err(x.error("E_FIELD", "unknown method '${name}' on ${t.show_param_ty(pt)}", "call", site.at))
+}
+
+fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
+              recv: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  if name == "build" || name == "new" {
+    match c.builtin_container_targs(n => x.unshadowed(ctx, n), recv, name)? {
+      .Some((owner, types)) => return container(ctx, site, recv, name, owner, types),
+      .None => unit
+    }
+  }
+  match recv.node {
+    .EVar(owner) => {
+      match local_nominal(ctx, owner) {
+        .Some(key) if name == "build" => return builder(ctx, site, callee, key, owner),
+        .Some(_) => return variant(ctx, callee, site.expected, site.at, [owner], name, .Some(expr_args(site)?)),
+        .None => unit
+      }
+      if x.unshadowed(ctx, owner) {
+        if owner == "Option" || owner == "Result" {
+          return variant(ctx, callee, site.expected, site.at, [owner], name, .Some(expr_args(site)?))
+        }
+        if owner == "Bytes" && (name == "build" || name == "empty" || name == "from_string") {
+          return bytes_call(ctx, site, name)
+        }
+        if owner == "io" && name == "with_file_lock" {
+          let (tps, ps, ret, row) = builtin_io.with_file_lock_sig(site.at)
+          return call.check(ctx, site, call.defaults().copy(sync = .Some((name, site.at))), tps, ps, ret, row, false)
+        }
+        if owner == "io" || owner == "net" {
+          match builtin_net.lookup_ns(owner, name) {
+            .Some((ps, ret, row)) => {
+              let xs = expr_args(site)?
+              if xs.len != ps.len { return .Err(arity(site, "${owner}.${name} expects ${ps.len} argument(s)")) }
+              check_values(ctx, xs, ps)?
+              x.add(ctx, site.at, row)?
+              return .Ok(ret)
+            },
+            .None => unit
+          }
+        }
+        if owner == "async" && name == "scope" { return async_scope(ctx, site) }
+        if owner == "async" && name == "spawn" { return spawn(ctx, site) }
+        if owner == "par" && (name == "map" || name == "reduce") { return parallel(ctx, site, name) }
+      }
+    },
+    _ => unit
+  }
+  if ns.is_qual_call_target(k => x.env_contains(ctx.env, k), ctx.qual, callee) {
+    return qualified(ctx, site, callee, x.get(chain(ctx, callee)))
+  }
+  match recv.node {
+    .EVar(owner) => match witness_binding(ctx, owner) {
+      .Some((b, req)) => {
+        x.note_use(ctx, owner, b)
+        let (sub, fs) = c.resolve_witness_method(ctx.cat, site.at, req, name)?
+        let opt = call.defaults().copy(witness_call = .Some((a.Key(owner, b.at), name, req)),
+          init = sub, extra = [.PVal(req.req_subject)])
+        return call.named(ctx, site, opt, fs)
+      },
+      .None => unit
+    },
+    _ => unit
+  }
+  method_call(ctx, site, callee, recv, name)
+}
+
+fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  if (name == "trace" || name == "panic" || name == "ignore" || name == "ref_eq") && x.unshadowed(ctx, name) {
+    return global(ctx, site, name)
+  }
+  match x.env_get(ctx.env, name) {
+    .Some(b) => match b.kind {
+      .Local(fs) => {
+        x.note_use(ctx, name, b)
+        x.check_local(ctx, fs, b.at, site.at)?
+        let opt = call.defaults().copy(key = .Some(x.local_key(ctx, fs)), local = true,
+                                        init = cap.outer_id_tsub(ctx.bounds, fs.fs_tparams))
+        return call.named(ctx, site, opt, fs)
+      },
+      _ => return callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
+    },
+    .None => unit
+  }
+  match ctx.cat.cat_local_fns.get(name) {
+    .Some(key) => return named(ctx, site, callee, key), .None => unit
+  }
+  match ctx.cat.cat_local_nominals.get(name) {
+    .Some(key) => construct(ctx, site, callee, key, name),
+    .None => .Err(unknown(site, name))
+  }
+}
+
+pub fn check_call(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span, callee: ast.Expr,
+                  type_args: List[ast.Typ], args: List[ast.Arg]) -> Result[t.Ty, diag.Diag] / Mut {
+  let site = call.Site(at, expected, type_args, args)
+  match callee.node {
+    .EField(recv, name) => return field_call(ctx, site, callee, recv, name),
+    .EVar(name) => return direct_call(ctx, site, callee, name),
+    .EIndex(base, idx) if type_args.len == 0 => match try_index(ctx, site, base, idx)? {
+      .Generic(ty) => return .Ok(ty),
+      .Indexed(ty) => {
+        ignore(ctx.notes.types.insert(a.expr_key(callee), .PVal(ty)))
+        match ty { .TFn(_, _, _, _) => x.hover(ctx, callee.at, ty), _ => unit }
+        return callback(ctx, site, callee, .PVal(ty))
+      },
+      .Ordinary => unit
+    },
+    _ => unit
+  }
+  callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
+}

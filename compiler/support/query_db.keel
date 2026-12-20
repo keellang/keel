@@ -1,0 +1,204 @@
+package keel_compiler version "1.0.0"
+module support.query_db
+
+import module support.blake256 as blake
+
+pub enum QueryStatus {
+  Computed,
+  VerifiedClean,
+  EarlyCutoff
+}
+
+pub record QueryStats(
+  revision: Int,
+  computed: Int,
+  verified_clean: Int,
+  early_cutoff: Int,
+  events: List[(String, QueryStatus)]
+)
+
+pub enum QueryDependency {
+  Input(key: String),
+  Memo(key: String)
+}
+
+pub record QueryInput(value: String, digest: String, changed_at: Int)
+
+// Verification can advance without changing the value observed by dependents.
+pub class QueryMemo(
+  value: String,
+  digest: String,
+  changed_at: Int,
+  mut verified_at: Int,
+  deps: List[QueryDependency],
+  mut compute: fn() -> String / Mut
+)
+
+pub record QueryFrame(
+  key: String,
+  inputs: MutSet[String],
+  memos: MutSet[String],
+  deps: MutList[QueryDependency]
+)
+
+pub class QueryDb(
+  mut rev: Int,
+  inputs: MutMap[String, QueryInput],
+  memos: MutMap[String, QueryMemo],
+  frames: MutList[QueryFrame],
+  mut computed: Int,
+  mut verified_clean: Int,
+  mut early_cutoff: Int,
+  mut events: MutList[(String, QueryStatus)],
+  mut statuses: MutMap[String, QueryStatus]
+)
+
+pub fn create() -> QueryDb / Mut {
+  QueryDb(1, MutMap[String, QueryInput].new(), MutMap[String, QueryMemo].new(),
+          MutList[QueryFrame].new(), 0, 0, 0, MutList[(String, QueryStatus)].new(),
+          MutMap[String, QueryStatus].new())
+}
+
+pub fn revision(db: QueryDb) -> Int / {} = db.rev
+
+pub fn stats(db: QueryDb) -> QueryStats / {} {
+  QueryStats(db.rev, db.computed, db.verified_clean, db.early_cutoff, db.events.snapshot())
+}
+
+pub fn query_status(db: QueryDb, key: String) -> Option[QueryStatus] / {} = db.statuses.get(key)
+
+pub fn reset_stats(db: QueryDb) -> Unit / Mut {
+  db.computed = 0
+  db.verified_clean = 0
+  db.early_cutoff = 0
+  db.events = MutList[(String, QueryStatus)].new()
+  db.statuses = MutMap[String, QueryStatus].new()
+}
+
+fn record_event(db: QueryDb, key: String, status: QueryStatus) -> Unit / Mut {
+  match status {
+    .Computed => { db.computed = db.computed + 1 },
+    .VerifiedClean => { db.verified_clean = db.verified_clean + 1 },
+    .EarlyCutoff => { db.early_cutoff = db.early_cutoff + 1 }
+  }
+  db.events.push((key, status))
+  ignore(db.statuses.insert(key, status))
+}
+
+fn record_dep(db: QueryDb, dep: QueryDependency) -> Unit / Mut {
+  if db.frames.len > 0 {
+    let frame = db.frames[db.frames.len - 1]
+    let first = match dep {
+      .Input(key) => frame.inputs.insert(key),
+      .Memo(key) => frame.memos.insert(key)
+    }
+    if first { frame.deps.push(dep) }
+  }
+}
+
+pub fn set_input(db: QueryDb, key: String, value: String) -> Unit / Mut {
+  if db.frames.len > 0 { panic("cannot edit query inputs during evaluation") }
+  let digest = blake.hash_string(value)
+  match db.inputs.get(key) {
+    .Some(old) => { if old.digest == digest { return unit } },
+    .None => unit
+  }
+  db.rev = db.rev + 1
+  ignore(db.inputs.insert(key, QueryInput(value, digest, db.rev)))
+}
+
+pub fn remove_input(db: QueryDb, key: String) -> Unit / Mut {
+  if db.frames.len > 0 { panic("cannot edit query inputs during evaluation") }
+  if db.inputs.contains(key) {
+    db.rev = db.rev + 1
+    ignore(db.inputs.remove(key))
+  }
+}
+
+pub fn get_input_opt(db: QueryDb, key: String) -> Option[String] / Mut {
+  record_dep(db, .Input(key))
+  match db.inputs.get(key) {
+    .Some(slot) => .Some(slot.value),
+    .None => .None
+  }
+}
+
+pub fn get_input(db: QueryDb, key: String) -> String / Mut {
+  match get_input_opt(db, key) {
+    .Some(value) => value,
+    .None => panic("E_PACKAGE: missing query input ${key}")
+  }
+}
+
+// Revalidate transitively, in original read order. Only reads made by the
+// compute callback become dependencies of a recomputed query.
+fn dirty(db: QueryDb, slot: QueryMemo) -> Bool / Mut {
+  let mut i = 0
+  while i < slot.deps.len {
+    let changed = match slot.deps[i] {
+      .Input(key) => match db.inputs.get(key) {
+        .Some(input) => input.changed_at > slot.verified_at,
+        .None => true
+      },
+      .Memo(key) => match db.memos.get(key) {
+        .Some(child) => evaluate(db, key, child.compute).changed_at > slot.verified_at,
+        .None => true
+      }
+    }
+    if changed { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn evaluate(db: QueryDb, key: String, compute: fn() -> String / Mut) -> QueryMemo / Mut {
+  let mut i = 0
+  while i < db.frames.len {
+    if db.frames[i].key == key { panic("E_QUERY_CYCLE: cyclic query dependency involving ${key}") }
+    i = i + 1
+  }
+  let previous = db.memos.get(key)
+  match previous {
+    .Some(slot) => {
+      slot.compute = compute
+      if slot.verified_at == db.rev { return slot }
+    },
+    .None => unit
+  }
+  let frame = QueryFrame(key, MutSet[String].new(), MutSet[String].new(),
+                         MutList[QueryDependency].new())
+  db.frames.push(frame)
+  defer { ignore(db.frames.pop()) }
+  match previous {
+    .Some(slot) => {
+      if !dirty(db, slot) {
+        slot.verified_at = db.rev
+        record_event(db, key, .VerifiedClean)
+        return slot
+      }
+    },
+    .None => unit
+  }
+  let value = compute()
+  let digest = blake.hash_string(value)
+  let changed_at = match previous {
+    .Some(slot) => if digest == slot.digest { slot.changed_at } else { db.rev },
+    .None => db.rev
+  }
+  let next = QueryMemo(value, digest, changed_at, db.rev, frame.deps.snapshot(), compute)
+  ignore(db.memos.insert(key, next))
+  if changed_at == db.rev {
+    record_event(db, key, .Computed)
+  } else {
+    record_event(db, key, .EarlyCutoff)
+  }
+  next
+}
+
+// A key identifies one computation. Read all variable inputs through this
+// database so that a cached callback can be rerun when a parent is verified.
+pub fn memo_string(db: QueryDb, key: String, compute: fn() -> String / Mut) -> String / Mut {
+  let slot = evaluate(db, key, compute)
+  record_dep(db, .Memo(key))
+  slot.value
+}

@@ -1,0 +1,881 @@
+#ifndef KEEL_RT_INTERNAL_H
+#define KEEL_RT_INTERNAL_H
+
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+#include "keel_rt.h"
+#include "keel_gc_core.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * GC Object Header & Flags
+ * ============================================================================ */
+
+typedef enum KeelObjKind {
+    KEEL_OBJ_STRING       = 1,
+    KEEL_OBJ_BYTE_BUF     = 2,
+    KEEL_OBJ_BYTES        = 3,
+    KEEL_OBJ_SLICE        = 4,
+    KEEL_OBJ_BYTE_BUILDER = 5,
+    KEEL_OBJ_RANGE        = 6,
+    KEEL_OBJ_RAW_BUF      = 7,
+    KEEL_OBJ_VAL_ARRAY    = 8,
+    KEEL_OBJ_FAILURE      = 9,
+    KEEL_OBJ_TUPLE        = 10,
+    KEEL_OBJ_VARIANT      = 11,
+    KEEL_OBJ_RECORD       = 12,
+    KEEL_OBJ_CLASS        = 13,
+    KEEL_OBJ_LIST         = 14,
+    KEEL_OBJ_TABLE_ENTRY  = 15,
+    KEEL_OBJ_TABLE        = 16,
+    KEEL_OBJ_MUTABLE      = 17,
+    KEEL_OBJ_BUILDER      = 18,
+    KEEL_OBJ_CELL         = 19,
+    KEEL_OBJ_CLOSURE      = 20,
+    KEEL_OBJ_EVIDENCE     = 21,
+    KEEL_OBJ_ATOMIC       = 22,
+    KEEL_OBJ_MUTEX        = 23,
+    KEEL_OBJ_GUARD        = 24,
+    KEEL_OBJ_CHANNEL      = 25,
+    KEEL_OBJ_SCOPE        = 26,
+    KEEL_OBJ_TASK         = 27,
+    KEEL_OBJ_HASH_STATE   = 28
+} KeelObjKind;
+
+enum {
+    KEEL_GC_OLD        = KEEL_GC_CORE_OLD,
+    KEEL_GC_MARKED     = KEEL_GC_CORE_MARKED,
+    KEEL_GC_REMEMBERED = KEEL_GC_CORE_REMEMBERED,
+    KEEL_GC_FORWARDED  = KEEL_GC_CORE_FORWARDED
+};
+
+/* Share the actual C type so the collector can update header links in place. */
+typedef KeelGcCoreHdr KeelObjHdr;
+
+_Static_assert(sizeof(KeelObjHdr) == sizeof(KeelGcCoreHdr), "GC core header size");
+#define KEEL_HDR_OFFSET(field, offset) \
+    _Static_assert(offsetof(KeelObjHdr, field) == offsetof(KeelGcCoreHdr, field) && \
+                   offsetof(KeelObjHdr, field) == (offset), "GC header offset: " #field)
+KEEL_HDR_OFFSET(kind, 0);
+KEEL_HDR_OFFSET(flags, 1);
+KEEL_HDR_OFFSET(reserved, 2);
+KEEL_HDR_OFFSET(reserved2, 4);
+KEEL_HDR_OFFSET(obj_size, 8);
+#if UINTPTR_MAX == UINT64_MAX
+KEEL_HDR_OFFSET(gc_next, 16);
+_Static_assert(sizeof(KeelObjHdr) == 24, "KeelObjHdr must be 24 bytes on 64-bit targets");
+#elif UINTPTR_MAX == UINT32_MAX
+KEEL_HDR_OFFSET(gc_next, 12);
+_Static_assert(sizeof(KeelObjHdr) == 16, "KeelObjHdr must be 16 bytes on 32-bit targets");
+#else
+#error "Unsupported pointer width for KeelObjHdr"
+#endif
+#undef KEEL_HDR_OFFSET
+_Static_assert(sizeof(KeelObjHdr) % 8 == 0, "KeelObjHdr size must be 8-byte aligned");
+_Static_assert(sizeof(KeelVal) == 16, "KeelVal must be 16 bytes");
+_Static_assert(offsetof(KeelFrameHeader, pc) == 0 &&
+               offsetof(KeelFrameHeader, slot_count) == 4 &&
+               offsetof(KeelFrameHeader, slots) == 8 &&
+               offsetof(KeelFrameHeader, result) == 16,
+               "KeelFrameHeader layout must match %KeelFrame across 32-bit and 64-bit targets");
+_Static_assert(_Alignof(KeelObjHdr) <= 8 && _Alignof(KeelVal) <= 8 && _Alignof(KeelSpan) <= 8,
+               "GC objects must be at most 8-byte aligned for align8 nursery bump");
+
+static inline bool keel_gc_checked_align8(size_t size, size_t *out) {
+    return keel_gc_core_checked_align8(size, out) != 0;
+}
+
+static inline bool keel_flex_checked_size(size_t min_struct_size, size_t field_offset,
+                                          size_t count, size_t elem_size, size_t extra_bytes,
+                                          size_t *out) {
+    if (elem_size != 0 && count > (SIZE_MAX - field_offset) / elem_size) return false;
+    size_t body = count * elem_size;
+    if (field_offset > SIZE_MAX - body) return false;
+    size_t sz = field_offset + body;
+    if (extra_bytes > SIZE_MAX - sz) return false;
+    sz += extra_bytes;
+    *out = sz < min_struct_size ? min_struct_size : sz;
+    return true;
+}
+
+static inline size_t keel_flex_alloc_size(size_t min_struct_size, size_t field_offset,
+                                          size_t count, size_t elem_size, size_t extra_bytes) {
+    size_t sz = 0;
+    if (!keel_flex_checked_size(min_struct_size, field_offset, count, elem_size, extra_bytes, &sz)) {
+        abort();
+    }
+    return sz;
+}
+
+/* ============================================================================
+ * Value Constructors & Predicates
+ * ============================================================================ */
+
+static inline KeelVal keel_val_unit(void) {
+    KeelVal v;
+    v.tag = KEEL_VAL_UNIT;
+    v.payload = 0;
+    return v;
+}
+
+static inline KeelVal keel_val_bool(bool b) {
+    KeelVal v;
+    v.tag = KEEL_VAL_BOOL;
+    v.payload = b ? 1 : 0;
+    return v;
+}
+
+static inline KeelVal keel_val_int(int64_t n) {
+    KeelVal v;
+    v.tag = KEEL_VAL_INT;
+    v.payload = n;
+    return v;
+}
+
+static inline KeelVal keel_val_float(double d) {
+    KeelVal v;
+    v.tag = KEEL_VAL_FLOAT;
+    v.payload = 0;
+    memcpy(&v.payload, &d, sizeof(double));
+    return v;
+}
+
+static inline double keel_val_as_float(KeelVal v) {
+    double d = 0.0;
+    memcpy(&d, &v.payload, sizeof(double));
+    return d;
+}
+
+static inline KeelVal keel_val_rune(int64_t r) {
+    KeelVal v;
+    v.tag = KEEL_VAL_RUNE;
+    v.payload = r;
+    return v;
+}
+
+static inline KeelVal keel_val_obj(KeelObjHdr *obj) {
+    KeelVal v;
+    v.tag = KEEL_VAL_OBJ;
+    v.payload = (int64_t)(uintptr_t)obj;
+    return v;
+}
+
+static inline KeelObjHdr *keel_val_as_obj(KeelVal v) {
+    if (v.tag != KEEL_VAL_OBJ || v.payload == 0) return NULL;
+    return (KeelObjHdr *)(uintptr_t)v.payload;
+}
+
+/* ============================================================================
+ * GC Heap Object Structs
+ * ============================================================================ */
+
+typedef struct KeelObjString {
+    KeelObjHdr hdr;
+    size_t len;
+    char data[]; /* flexible: len + 1 bytes, null-terminated */
+} KeelObjString;
+
+typedef struct KeelObjByteBuf {
+    KeelObjHdr hdr;
+    size_t cap;
+    uint8_t data[]; /* flexible: cap bytes */
+} KeelObjByteBuf;
+
+typedef struct KeelObjBytes {
+    KeelObjHdr hdr;
+    KeelObjByteBuf *buf;
+    size_t start;
+    size_t len;
+} KeelObjBytes;
+
+typedef struct KeelObjSlice {
+    KeelObjHdr hdr;
+    KeelObjByteBuf *buf;
+    size_t start;
+    size_t len;
+} KeelObjSlice;
+
+_Static_assert(offsetof(KeelObjSlice, buf) == sizeof(KeelObjHdr) + offsetof(KeelGcCoreFatHandle, base_obj) &&
+               offsetof(KeelObjSlice, start) == sizeof(KeelObjHdr) + offsetof(KeelGcCoreFatHandle, offset) &&
+               offsetof(KeelObjSlice, len) == sizeof(KeelObjHdr) + offsetof(KeelGcCoreFatHandle, len) &&
+               sizeof(KeelObjSlice) == sizeof(KeelObjHdr) + sizeof(KeelGcCoreFatHandle),
+               "Slice payload must match GC core fat handle");
+
+typedef struct KeelObjByteBuilder {
+    KeelObjHdr hdr;
+    KeelObjByteBuf *buf;
+    size_t used;
+} KeelObjByteBuilder;
+
+typedef struct KeelObjRange {
+    KeelObjHdr hdr;
+    int64_t start;
+    int64_t stop;
+    uint8_t inclusive;
+} KeelObjRange;
+
+typedef struct KeelObjRawBuf {
+    KeelObjHdr hdr;
+    size_t byte_len;
+    uint8_t data[]; /* flexible: byte_len bytes */
+} KeelObjRawBuf;
+
+_Static_assert(offsetof(KeelObjRawBuf, data) % _Alignof(KeelSpan) == 0,
+               "KeelObjRawBuf.data must be aligned for KeelSpan");
+
+typedef struct KeelObjValArray {
+    KeelObjHdr hdr;
+    size_t cap;
+    KeelVal items[]; /* flexible: cap elements */
+} KeelObjValArray;
+
+typedef struct KeelBtFrame {
+    const char *fn_name; /* Static pointer into KeelModule->fns[i].name (non-GC) */
+    KeelSpan at;         /* Call site or panic site span (at.source is static, non-GC) */
+} KeelBtFrame;
+
+_Static_assert(offsetof(KeelObjRawBuf, data) % _Alignof(KeelBtFrame) == 0,
+               "KeelObjRawBuf.data must be aligned for KeelBtFrame");
+
+typedef struct KeelObjFailure {
+    KeelObjHdr hdr;
+    KeelObjString *primary;
+    KeelSpan at;
+    size_t sup_len;
+    KeelObjValArray *sup_msgs;  /* elements are KEEL_OBJ_STRING */
+    KeelObjRawBuf *sup_spans;   /* array of KeelSpan */
+    KeelObjRawBuf *bt_frames;   /* array of KeelBtFrame (or NULL if empty) */
+    uint32_t bt_len;            /* number of KeelBtFrame entries stored in bt_frames */
+    uint32_t bt_omitted;        /* > 0 if middle frames were omitted */
+} KeelObjFailure;
+
+typedef struct KeelObjTuple {
+    KeelObjHdr hdr;
+    size_t len;
+    KeelVal items[];
+} KeelObjTuple;
+
+typedef struct KeelObjVariant {
+    KeelObjHdr hdr;
+    const char *owner;
+    const char *tag;
+    size_t len;
+    KeelVal items[];
+} KeelObjVariant;
+
+typedef struct KeelObjRecord {
+    KeelObjHdr hdr;
+    int32_t schema_id;
+    size_t len;
+    KeelVal fields[];
+} KeelObjRecord;
+
+typedef struct KeelObjClass {
+    KeelObjHdr hdr;
+    int32_t schema_id;
+    size_t len;
+    KeelVal fields[];
+} KeelObjClass;
+
+typedef struct KeelObjList {
+    KeelObjHdr hdr;
+    size_t len;
+    KeelObjValArray *arr;
+} KeelObjList;
+
+typedef struct KeelObjTableEntry {
+    KeelObjHdr hdr;
+    int64_t hash;
+    KeelVal key;
+    KeelVal item;
+    struct KeelObjTableEntry *ord_prev;
+    struct KeelObjTableEntry *ord_next;
+    struct KeelObjTableEntry *bkt_next;
+} KeelObjTableEntry;
+
+typedef struct KeelObjTable {
+    KeelObjHdr hdr;
+    uint8_t is_map;
+    size_t len;
+    size_t bucket_cap;
+    KeelObjTableEntry *ord_head;
+    KeelObjTableEntry *ord_tail;
+    KeelObjValArray *buckets; /* elements are KEEL_VAL_OBJ(KeelObjTableEntry*) or KEEL_VAL_UNIT */
+} KeelObjTable;
+
+typedef struct KeelObjMutable {
+    KeelObjHdr hdr;
+    KeelVal inner;
+    int64_t version;
+} KeelObjMutable;
+
+typedef struct KeelObjBuilder {
+    KeelObjHdr hdr;
+    uint8_t frozen;
+    KeelVal inner;
+} KeelObjBuilder;
+
+typedef struct KeelObjCell {
+    KeelObjHdr hdr;
+    KeelVal val;
+} KeelObjCell;
+
+typedef struct KeelObjClosure {
+    KeelObjHdr hdr;
+    int32_t fn_id;
+    size_t len;
+    KeelVal captures[];
+} KeelObjClosure;
+
+typedef struct KeelObjEvidence {
+    KeelObjHdr hdr;
+    const char *owner;
+    size_t len;
+    KeelVal deps[];
+} KeelObjEvidence;
+
+typedef struct KeelObjAtomic {
+    KeelObjHdr hdr;
+    KeelVal val;
+} KeelObjAtomic;
+
+typedef struct KeelObjMutex {
+    KeelObjHdr hdr;
+    KeelVal val;
+    uint8_t locked;
+    uint8_t poisoned;
+} KeelObjMutex;
+
+typedef struct KeelObjGuard {
+    KeelObjHdr hdr;
+    KeelObjMutex *mutex;
+} KeelObjGuard;
+
+typedef struct KeelObjHashState {
+    KeelObjHdr hdr;
+    int64_t state;
+} KeelObjHashState;
+
+typedef struct KeelObjScope {
+    KeelObjHdr hdr;
+    size_t len;
+    KeelObjValArray *tasks;
+} KeelObjScope;
+
+/* Forward declarations for scheduler waiters, tasks & profiler */
+typedef struct KeelObjChannel KeelObjChannel;
+typedef struct KeelObjTask KeelObjTask;
+typedef struct KeelWaitToken KeelWaitToken;
+typedef struct KeelWaitNode KeelWaitNode;
+typedef struct KeelProfiler KeelProfiler;
+typedef struct KeelProfDepthMap KeelProfDepthMap;
+typedef struct KeelReactor KeelReactor;
+
+typedef enum KeelWaitKind {
+    KEEL_WAIT_NONE      = 0,
+    KEEL_WAIT_LAUNCH    = 1,
+    KEEL_WAIT_YIELD     = 2,
+    KEEL_WAIT_CHANNEL   = 3,
+    KEEL_WAIT_TASK      = 4,
+    KEEL_WAIT_NET_READ  = 5,
+    KEEL_WAIT_NET_WRITE = 6,
+    KEEL_WAIT_TIMER     = 7
+} KeelWaitKind;
+
+struct KeelWaitNode {
+    KeelWaitToken *token;
+    struct KeelWaitNode *prev;
+    struct KeelWaitNode *next;
+};
+
+struct KeelWaitToken {
+    KeelWaitKind kind;
+    int refs;
+    bool waiting;
+    bool runnable;
+    bool linked;
+    KeelObjTask *task;
+    KeelObjChannel *channel;  /* when kind == KEEL_WAIT_CHANNEL */
+    KeelObjTask *target_task; /* when kind == KEEL_WAIT_TASK */
+    KeelReactor *reactor;     /* when kind == KEEL_WAIT_NET_* or KEEL_WAIT_TIMER */
+    uint32_t reactor_slot;
+    uint64_t timer_deadline_ms;
+    uint64_t timer_seq;
+    size_t timer_heap_idx;
+    KeelWaitNode *node;       /* intrusive node in channel/task/reactor waiter list */
+    void *reactor_op;         /* backend-owned async op (Windows IOCP OVERLAPPED op) */
+};
+
+static inline void keel_token_retain(KeelWaitToken *tok) {
+    if (tok) tok->refs++;
+}
+
+static inline void keel_token_release(KeelWaitToken *tok) {
+    if (tok && --tok->refs == 0) {
+        free(tok);
+    }
+}
+
+struct KeelObjChannel {
+    KeelObjHdr hdr;
+    uint8_t closed;
+    size_t msg_head;
+    size_t msg_len;
+    KeelObjValArray *msg_buf;
+    KeelWaitNode *readers_head;
+    KeelWaitNode *readers_tail;
+};
+
+struct KeelObjTask {
+    KeelObjHdr hdr;
+    uint8_t done;
+    uint8_t has_failure;
+    uint8_t joined;
+    uint8_t launched;
+    uint8_t in_active_list;
+    uint32_t task_id;
+    KeelObjScope *scope;
+    KeelVal outcome_val;
+    KeelObjFailure *outcome_failure;
+    KeelObjFailure *pending_cancel;
+    KeelVal resume_val;
+    KeelObjFailure *pending_panic;
+    KeelFrame *top_frame;
+    KeelWaitToken *active_wait;
+    KeelWaitNode *waiters_head;
+    KeelWaitNode *waiters_tail;
+    struct KeelObjTask *active_prev;
+    struct KeelObjTask *active_next;
+    KeelProfDepthMap *prof_depths;
+};
+
+/* ============================================================================
+ * Frame, Guard, and Continuation Definitions
+ * ============================================================================ */
+
+typedef enum KeelFrameKind {
+    KEEL_FRAME_LLVM            = 0,
+    KEEL_FRAME_CONT_HASH       = 1,
+    KEEL_FRAME_CONT_EQUAL      = 2,
+    KEEL_FRAME_CONT_TABLE_OP   = 3,
+    KEEL_FRAME_CONT_LIST_ITER  = 4,
+    KEEL_FRAME_CONT_PAR_REDUCE = 5,
+    KEEL_FRAME_CONT_MUTEX_LOCK = 6,
+    KEEL_FRAME_CONT_CONST_INIT = 7,
+    KEEL_FRAME_CONT_ASYNC_SCOPE = 8,
+    KEEL_FRAME_CONT_TASK_JOIN  = 9,
+    KEEL_FRAME_CONT_NET_IO     = 10
+} KeelFrameKind;
+
+typedef enum KeelGuardKind {
+    KEEL_GUARD_CLEANUP = 0,
+    KEEL_GUARD_HANDLER = 1
+} KeelGuardKind;
+
+typedef struct KeelGuard {
+    KeelGuardKind kind;
+    int32_t handler_pc;
+    int32_t handler_slot;
+    KeelVal cleanup;
+} KeelGuard;
+
+struct KeelFrame {
+    KeelFrameHeader hdr; /* MUST BE OFFSET 0 (ABI contract with LLVM IR) */
+    KeelFrameKind kind;
+    int32_t fn_id;
+    int32_t depth;
+    int32_t last_span;
+    int32_t resume_dst;
+    int32_t cont_state;
+    int32_t cont_aux0;
+    int32_t cont_aux1;
+    int64_t cont_i64;
+    const char *cont_op;
+    KeelStepFn step_fn;
+    struct KeelFrame *parent;
+    KeelGuard *guards;
+    int32_t guard_count;
+    int32_t guard_cap;
+    KeelObjFailure *unwinding_failure;
+    uint8_t prof_started;
+    uint8_t prof_finalized;
+    uint32_t prof_stack_depth;
+    uint64_t prof_enter_ns;
+    uint64_t prof_active_start;
+    uint64_t prof_self_ns;
+    uint64_t prof_alloc_objs;
+    uint64_t prof_alloc_bytes;
+    int32_t pool_bucket;
+};
+
+_Static_assert(offsetof(KeelFrame, hdr) == 0, "KeelFrame.hdr must be at offset 0");
+_Static_assert(offsetof(KeelFrameHeader, pc) == 0, "KeelFrameHeader.pc must be at offset 0");
+_Static_assert(offsetof(KeelFrameHeader, slot_count) == 4, "KeelFrameHeader.slot_count must be at offset 4");
+_Static_assert(offsetof(KeelFrameHeader, slots) == 8, "KeelFrameHeader.slots must be at offset 8");
+_Static_assert(offsetof(KeelFrameHeader, result) == 16, "KeelFrameHeader.result must be at offset 16");
+
+/* ============================================================================
+ * Ready Queue Actions
+ * ============================================================================ */
+
+typedef enum KeelActionKind {
+    KEEL_ACT_LAUNCH    = 0,
+    KEEL_ACT_RESUME    = 1,
+    KEEL_ACT_INTERRUPT = 2
+} KeelActionKind;
+
+typedef struct KeelReadyAction {
+    KeelActionKind kind;
+    KeelObjTask *task;
+    KeelWaitToken *token;      /* for ACT_LAUNCH / ACT_RESUME: checks token->runnable */
+    KeelVal resume_val;        /* for ACT_RESUME */
+    KeelObjFailure *cancel_err; /* for ACT_INTERRUPT */
+} KeelReadyAction;
+
+/* ============================================================================
+ * GC Statistics & Runtime Struct
+ * ============================================================================ */
+
+typedef struct KeelGcStats {
+    uint64_t minor_gcs;
+    uint64_t major_gcs;
+    uint64_t young_allocs;
+    uint64_t young_bytes;
+    uint64_t old_direct_allocs;
+    uint64_t promoted_objs;
+    uint64_t promoted_bytes;
+    uint64_t major_swept_objs;
+    uint64_t major_swept_bytes;
+    uint64_t write_barriers;
+    uint64_t peak_old_bytes;
+    uint64_t peak_nursery_bytes;
+} KeelGcStats;
+
+typedef enum KeelConstState {
+    KEEL_CONST_UNINIT = 0,
+    KEEL_CONST_ACTIVE = 1,
+    KEEL_CONST_DONE   = 2
+} KeelConstState;
+
+typedef struct KeelFnHashEntry {
+    const char *name;
+    int32_t fn_id;
+} KeelFnHashEntry;
+
+typedef struct KeelOutputEvent {
+    bool is_stderr;
+    bool is_binary;
+    char *data;
+    size_t len;
+} KeelOutputEvent;
+
+struct KeelRt {
+    const KeelModule *mod;
+    int32_t max_call_depth;
+    int32_t *ctfe_budget; /* NULL outside CTFE */
+    bool gc_stats_enabled;
+    bool gc_stress_enabled;
+#ifdef KEEL_DEBUG_GC
+    bool gc_shadow_check_enabled;
+    uint64_t gc_shadow_checks;
+#endif
+    bool backtrace_enabled;
+    bool json_backtrace;
+    bool capture_output;
+    bool embedded_mode;
+    /* Host resources live outside the moving heap. */
+    bool stdin_eof;
+    char *stdin_buf;
+    size_t stdin_pos;
+    size_t stdin_len;
+    struct KeelFileLock *file_locks;
+    int64_t next_lock_token;
+    uint32_t next_task_id;
+    KeelProfiler *prof;
+    KeelReactor *reactor;
+
+    /* Function name -> fn_id hash table */
+    KeelFnHashEntry *fn_table;
+    size_t fn_table_cap;
+
+    /* Constants */
+    KeelVal *consts;
+    uint8_t *const_states;
+    int32_t const_count;
+
+    /* Trace messages (each is KEEL_VAL_OBJ -> KeelObjString*) */
+    KeelVal *traces;
+    size_t trace_count;
+    size_t trace_cap;
+
+    /* Captured stdout/stderr output events (non-GC heap, freed on keel_rt_destroy) */
+    KeelOutputEvent *outputs;
+    size_t output_count;
+    size_t output_cap;
+    size_t output_bytes;
+
+    /* Temporary GC root stack (indices remain stable across realloc) */
+    KeelVal *temp_roots;
+    size_t temp_root_count;
+    size_t temp_root_cap;
+
+    /* Generational GC state */
+    uint8_t *nursery_base;
+    size_t nursery_used;
+    size_t nursery_cap;
+
+    KeelObjHdr *old_head;
+    size_t old_bytes;
+    size_t old_count;
+    size_t major_threshold;
+    size_t major_min_threshold;
+
+    KeelObjHdr **remset;
+    size_t remset_count;
+    size_t remset_cap;
+
+    KeelObjHdr **worklist;
+    size_t worklist_cap;
+
+    KeelGcStats gc_stats;
+
+    /* Scheduler state */
+    KeelObjTask *root_task;
+    KeelObjTask *current_task;
+    KeelObjTask *active_tasks_head;
+    KeelObjTask *active_tasks_tail;
+
+    KeelReadyAction *ready_buf;
+    size_t ready_head;
+    size_t ready_len;
+    size_t ready_cap;
+
+    /* Fatal diagnostic (E_CTFE / E_RUNTIME: bypasses recover & defer) */
+    bool has_fatal;
+    KeelObjFailure *fatal_failure;
+
+    /* Frame slab pool & bounded synchronous direct-call fast-path (zero ABI change) */
+    KeelFrame *frame_pool[6];
+    uint32_t frame_pool_count[6];
+    uint32_t sync_call_depth;
+    uintptr_t sync_stack_base;
+    bool step_yielded;
+};
+
+/* ============================================================================
+ * Internal Cross-Module Prototypes
+ * ============================================================================ */
+
+/* keel_host_os.c */
+void keel_host_release_locks(KeelRt *rt);
+int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
+                        const int32_t *args, int32_t argc, int32_t span_id, bool *handled);
+
+/* keel_float.c */
+void keel_format_float(double f, char *buf, size_t buf_cap);
+
+/* keel_gc.c */
+KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_stats);
+void keel_rt_destroy(KeelRt *rt);
+void keel_gc_print_stats(const KeelRt *rt, FILE *out);
+
+KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size);
+KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size);
+void keel_gc_minor(KeelRt *rt);
+void keel_gc_major(KeelRt *rt);
+void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child);
+void keel_gc_free_task_aux(KeelObjTask *task);
+void keel_gc_free_channel_aux(KeelObjChannel *ch);
+
+static inline size_t keel_gc_root_push(KeelRt *rt, KeelVal v) {
+    if (rt->temp_root_count == rt->temp_root_cap) {
+        size_t new_cap = rt->temp_root_cap ? rt->temp_root_cap * 2 : 64;
+        KeelVal *nb = (KeelVal *)realloc(rt->temp_roots, new_cap * sizeof(KeelVal));
+        if (!nb) abort();
+        rt->temp_roots = nb;
+        rt->temp_root_cap = new_cap;
+    }
+    size_t idx = rt->temp_root_count++;
+    rt->temp_roots[idx] = v;
+    return idx;
+}
+
+static inline void keel_gc_root_pop(KeelRt *rt, size_t mark) {
+    rt->temp_root_count = mark;
+}
+
+static inline void keel_gc_write_barrier(KeelRt *rt, KeelObjHdr *owner, KeelVal child_val) {
+    if (child_val.tag == KEEL_VAL_OBJ && child_val.payload != 0) {
+        keel_gc_write_barrier_obj(rt, owner, (KeelObjHdr *)(uintptr_t)child_val.payload);
+    }
+}
+
+/* keel_ops.c — Allocators, helpers, hashing, equality, formatting */
+bool keel_utf8_is_valid(const uint8_t *data, size_t len);
+KeelSpan keel_get_span(const KeelRt *rt, int32_t span_id);
+KeelSpan keel_no_span(void);
+
+KeelObjString *keel_alloc_string(KeelRt *rt, const char *data, size_t len);
+KeelObjByteBuf *keel_alloc_byte_buf(KeelRt *rt, size_t cap);
+KeelObjBytes *keel_alloc_bytes_copy(KeelRt *rt, const uint8_t *data, size_t len);
+KeelObjBytes *keel_alloc_bytes_view(KeelRt *rt, size_t buf_root, size_t start, size_t len);
+KeelObjSlice *keel_alloc_slice_view(KeelRt *rt, size_t buf_root, size_t start, size_t len);
+KeelObjByteBuilder *keel_alloc_byte_builder(KeelRt *rt);
+KeelObjRawBuf *keel_alloc_raw_buf(KeelRt *rt, size_t byte_len);
+KeelObjValArray *keel_alloc_val_array(KeelRt *rt, size_t cap);
+KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap);
+KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map);
+KeelObjVariant *keel_alloc_variant0(KeelRt *rt, const char *owner, const char *tag);
+KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root);
+KeelObjFailure *keel_alloc_failure(KeelRt *rt, const char *primary, size_t primary_len, KeelSpan at);
+KeelObjFailure *keel_failure_append(KeelRt *rt, size_t base_root, size_t extra_root);
+KeelObjFailure *keel_failure_from_messages(KeelRt *rt, size_t base_root, bool has_base, size_t child_fail_root);
+
+void keel_list_push_rooted(KeelRt *rt, size_t list_root, size_t val_root);
+void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, size_t key_root, size_t item_root);
+void keel_table_remove_entry(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry *e);
+KeelObjTableEntry *keel_table_bucket_head(const KeelObjTable *t, int64_t hash);
+
+#define KEEL_FNV_OFFSET ((int64_t)0xcbf29ce484222325ULL)
+#define KEEL_FNV_PRIME  ((int64_t)0x100000001b3ULL)
+
+int64_t keel_fnv_byte(int64_t h, uint8_t b);
+int64_t keel_fnv_word(int64_t h, int64_t n);
+int64_t keel_fnv_write_int(int64_t h, int64_t n);
+int64_t keel_fnv_write_bytes(int64_t h, uint8_t tag, const uint8_t *data, size_t len);
+bool keel_try_hash_sync(int64_t h, KeelVal v, int64_t *out_h, int depth);
+int keel_try_equal_sync(const KeelRt *rt, bool key_mode, KeelVal a, KeelVal b, int depth);
+
+bool keel_int_checked_add(int64_t a, int64_t b, int64_t *out);
+bool keel_int_checked_sub(int64_t a, int64_t b, int64_t *out);
+bool keel_int_checked_mul(int64_t a, int64_t b, int64_t *out);
+KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out);
+KeelVal keel_unwrap_contents(KeelVal v, bool *frozen_err);
+
+/* String builder for show_value and JSON */
+typedef struct KeelStrBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} KeelStrBuf;
+
+void keel_sb_init(KeelStrBuf *sb);
+void keel_sb_free(KeelStrBuf *sb);
+void keel_sb_append_mem(KeelStrBuf *sb, const char *s, size_t n);
+void keel_sb_append_str(KeelStrBuf *sb, const char *s);
+void keel_sb_append_char(KeelStrBuf *sb, char c);
+void keel_sb_append_ocaml_escaped(KeelStrBuf *sb, const uint8_t *bytes, size_t len);
+void keel_sb_append_json_str(KeelStrBuf *sb, const char *s, size_t len);
+void keel_sb_append_json_latin1(KeelStrBuf *sb, const char *s, size_t len);
+void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v);
+
+/* keel_sched.c — Scheduler, panics, frame management, continuations */
+void keel_token_unlink_waiter(KeelWaitToken *tok);
+int32_t keel_find_fn_by_name(const KeelRt *rt, const char *name);
+void keel_capture_backtrace_from(KeelRt *rt, size_t fail_root, const KeelFrame *top_frame, KeelSpan top_span);
+int32_t keel_raise_panic(KeelRt *rt, KeelFrame *frame, const char *msg, int32_t span_id);
+int32_t keel_raise_panic_span(KeelRt *rt, const char *msg, KeelSpan at);
+int32_t keel_raise_fatal(KeelRt *rt, const char *msg, KeelSpan at);
+int32_t keel_raise_fatal_span_id(KeelRt *rt, const char *msg, int32_t span_id);
+
+/* keel_prof.c — Symbol display & low-overhead runtime profiler */
+typedef enum KeelProfFormat {
+    KEEL_PROF_FMT_CHROME  = 0,
+    KEEL_PROF_FMT_FOLDED  = 1,
+    KEEL_PROF_FMT_SUMMARY = 2
+} KeelProfFormat;
+
+typedef enum KeelProfMetric {
+    KEEL_PROF_METRIC_TIME        = 0,
+    KEEL_PROF_METRIC_ALLOC_BYTES = 1,
+    KEEL_PROF_METRIC_ALLOC_OBJS  = 2
+} KeelProfMetric;
+
+void keel_format_symbol_name(const char *raw, KeelStrBuf *out);
+KeelProfiler *keel_prof_create(const KeelModule *mod, const char *out_path,
+                               KeelProfFormat fmt, KeelProfMetric metric,
+                               uint64_t max_events, char *err_buf, size_t err_cap);
+void keel_prof_destroy(KeelProfiler *p);
+void keel_prof_stop(KeelRt *rt);
+bool keel_prof_finish(KeelRt *rt, char *err_buf, size_t err_cap);
+void keel_prof_finalize_all(KeelRt *rt);
+void keel_prof_task_resume(KeelRt *rt, KeelObjTask *task);
+void keel_prof_task_pause(KeelRt *rt);
+void keel_prof_frame_enter(KeelRt *rt, KeelObjTask *task, KeelFrame *callee);
+void keel_prof_frame_exit(KeelRt *rt, KeelObjTask *task, KeelFrame *frame);
+void keel_prof_detach_frame(KeelRt *rt, KeelFrame *frame);
+void keel_prof_free_task_depths(KeelProfDepthMap *m);
+uint64_t keel_prof_gc_begin(KeelRt *rt, KeelFrame **saved_active);
+void keel_prof_gc_end(KeelRt *rt, KeelFrame *saved_active, bool is_major, uint64_t start_ns,
+                      uint64_t metric_objs, uint64_t metric_bytes);
+void keel_prof_record_alloc(KeelRt *rt, size_t bytes);
+
+KeelFrame *keel_frame_alloc(KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
+void keel_frame_free(KeelFrame *f);
+KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
+void keel_frame_free_rt(KeelRt *rt, KeelFrame *f);
+void keel_frame_pool_destroy(KeelRt *rt);
+int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth);
+void keel_task_push_frame(KeelObjTask *task, KeelFrame *f);
+int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
+                            const KeelVal *arg_vals, int32_t argc,
+                            int32_t call_depth, int32_t span_id,
+                            int32_t resume_dst, int32_t next_pc);
+
+int32_t keel_start_cont_equal(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
+                              int32_t span_id, bool key_mode, bool negate,
+                              size_t a_root, size_t b_root);
+int32_t keel_start_cont_hash(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
+                             int32_t span_id, size_t val_root, int64_t init_h,
+                             size_t out_hs_root, bool has_out_hs);
+int32_t keel_start_cont_table_op(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
+                                 int32_t span_id, const char *op,
+                                 size_t recv_root, size_t key_root, size_t val_root, bool has_val);
+int32_t keel_start_cont_list_iter(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
+                                  int32_t span_id, bool collect_map,
+                                  size_t recv_root, size_t cb_root);
+int32_t keel_start_cont_par_reduce(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
+                                   int32_t span_id, size_t list_root, size_t cb_root);
+
+/* Public test hooks for test_gc_smoke.c */
+bool keel_rt_run_entry(KeelRt *rt, const char *entry_name, KeelVal *out_val, KeelObjFailure **out_fail);
+bool keel_rt_run_entry_args(KeelRt *rt, const char *entry_name, int user_argc, char **user_argv,
+                            KeelVal *out_val, KeelObjFailure **out_fail);
+void keel_emit_text_output(const KeelRt *rt, bool ok, KeelVal val, const KeelObjFailure *fail, FILE *out, FILE *err);
+
+/* keel_reactor.c — Cross-platform OS reactor (kqueue / epoll / Windows IOCP) */
+void keel_reactor_destroy(KeelRt *rt);
+void keel_reactor_reset_call_state(KeelRt *rt);
+bool keel_reactor_has_waiters(const KeelRt *rt);
+void keel_reactor_poll(KeelRt *rt, int timeout_ms);
+void keel_reactor_unlink_waiter(KeelWaitToken *tok);
+int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f);
+void keel_reactor_cont_on_panic(KeelRt *rt, KeelFrame *f);
+int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
+                             const int32_t *args, int32_t argc, int32_t span_id, bool *handled);
+
+/* Internal scheduler hooks for keel_reactor.c */
+bool keel_sched_token_wake(KeelRt *rt, KeelWaitToken *tok, KeelVal resume_val);
+void keel_sched_park_token(KeelRt *rt, KeelObjTask *task, KeelWaitToken *tok);
+void keel_sched_park_yield(KeelRt *rt, KeelObjTask *task, KeelVal resume_val);
+
+/* Internal C ABI scheduler helpers (keel_sched_ prefix keeps keel_rt_* allowlist untouched) */
+bool keel_sched_init_consts(KeelRt *rt, KeelObjFailure **out_fail);
+bool keel_sched_call_fn_vals(KeelRt *rt, int32_t fn_id, size_t arg_root_base, int32_t argc,
+                             KeelVal *out_val, KeelObjFailure **out_fail);
+void keel_sched_reset_call_state(KeelRt *rt);
+void keel_sched_format_failure(const KeelRt *rt, const KeelObjFailure *fail, KeelStrBuf *out);
+
+#endif /* KEEL_RT_INTERNAL_H */

@@ -1,0 +1,366 @@
+package keel_compiler version "1.0.0"
+module check.checker_scope
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.cap
+import module check.conformance as c
+import module check.checker_ctx as x
+import module check.checker_arg as ar
+import module check.resolve
+import module check.namespace as ns
+
+// A declared return cuts a dependency chain. Undeclared results are forced
+// in their declaration environment, including forward sibling references.
+pub class Pending(mut busy: Bool, mut result: Option[t.Ty], run: fn() -> Result[t.Ty, diag.Diag] / Mut)
+pub fn force(p: Pending, fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut {
+  match p.result { .Some(ty) => return .Ok(ty), .None => unit }
+  if p.busy {
+    return .Err(x.error("E_TYPE", "recursive function '${fs.fs_name}' requires an explicit return type", "signature", fs.fs_at))
+  }
+  p.busy = true
+  let run = p.run
+  let ty = run()?
+  p.result = .Some(ty)
+  p.busy = false
+  .Ok(ty)
+}
+
+pub fn function_body(ctx: x.Ctx, local: Bool, fs: t.FnSig, body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let tps = c.effective_tparams(ctx.inferred, fs)
+  let bounds = x.union(ctx.bounds, resolve.tparam_bound_map(tps))
+  let own = Map[String, Unit].build { out =>
+    if fs.fs_vis == ast.Vis.Internal {
+      fs.fs_tparams.for_each(tp => {
+        if tp.tp_bound != t.CapBound.CapEffect { ignore(out.insert(tp.tp_name, unit)) }
+      })
+    }
+  }
+  let owners = if own.len == 0 { ctx.owners } else { x.concat([(fs.fs_at, own)], ctx.owners) }
+  let depth = if local { ctx.depth + 1 } else { 0 }
+  let epoch = if local { ctx.epoch.value } else { 0 }
+  let mut env = ctx.env
+  let mut pi = 0
+  while pi < fs.fs_params.len {
+    match fs.fs_params[pi] {
+      .FPVal(n, pt, sp) => env = x.env_put(env, n, x.param(pt, depth, sp, epoch)),
+      .FPUsing(n, req, sp) => env = x.env_put(env, n, x.Binding(.Witness(req), depth, sp))
+    }
+    pi = pi + 1
+  }
+  let mut wi = 0
+  while wi < fs.fs_where.len {
+    let w = fs.fs_where[wi]
+    env = x.env_put(env, w.0, x.Binding(.Witness(w.1), depth, w.2))
+    wi = wi + 1
+  }
+  let sig_keys = x.union(ctx.sig_keys, x.union(fs.fs_key_params, cap.collect_sig_key_vars(fs.fs_params, fs.fs_ret)))
+  let dest: x.Target = match fs.fs_ret { .Some(ty) => .Declared(ty), .None => ar.target(.None) }
+  let eff = x.Cell(t.EffRow([]))
+  let sub = ctx.copy(bounds = bounds, sig_keys = sig_keys, owners = owners, env = env, depth = depth,
+    escape = if local { x.concat([(depth, false)], ctx.escape) } else { [] },
+    scoped_bounds = if local { ctx.scoped_bounds } else { [] }, in_unsafe = false,
+    in_loop = false, breaks = .None, track = .None, recovered = .None, sync = .None,
+    defers = x.Cell[List[diag.Span]]([]), saw = .None, epoch = x.Cell(epoch),
+    active = [], target = dest, eff = eff)
+  if !ctx.discovery { cap.record_fn_wkeys(ctx.graph, ctx.current, fs) }
+  cap.validate_fn_sig(x.caps(sub), fs, n => x.infer(sub, n))?
+  let normal = x.value(sub, body, fs.fs_ret)?
+  let result = match dest {
+    .Declared(ty) => ty,
+    .Inferring(paths, prop, _) => c.finalize_inferred_return(body.at, normal, paths.value, prop.value)?,
+    .Outside => panic("missing return target")
+  }
+  let key = a.span_key(fs.fs_at)
+  ignore(ctx.notes.returns.insert(key, result))
+  match fs.fs_ret { .None => x.hover(ctx, fs.fs_at, result), .Some(_) => unit }
+  let inferred = t.normalize_effs(eff.value.items)
+  ignore(ctx.notes.effects.insert(a.expr_key(body), inferred))
+  match fs.fs_effs {
+    .None => {
+      if inferred != x.effects(ctx, fs) {
+        ignore(ctx.rows.insert(key, inferred))
+        ctx.changed.value = true
+      }
+    },
+    .Some(row) => {
+      if !t.eff_fits(inferred, row) {
+        return .Err(x.error("E_EFFECT",
+          "function '${fs.fs_name}' has body effects ${t.show_effs(inferred)} exceeding declared ${t.show_effs(row)}", "fn", fs.fs_at))
+      }
+    }
+  }
+  .Ok(result)
+}
+
+fn pattern(ctx: x.Ctx, ty: t.Ty, pat: ast.Pattern, mutable: Bool) -> Result[(Map[String, x.Binding], c.Coverage), diag.Diag] / Mut {
+  let (raw, shape) = c.check_pattern(ctx.cat, name => x.unshadowed(ctx, name),
+    (name, nd, rec_flag, prefix, tag, at) => ns.pattern_prefix_matches(ctx.cat, ctx.qual, name, nd, rec_flag, prefix, tag, at),
+    ctx.notes, ty, pat)?
+  let env = Map[String, x.Binding].build { out =>
+    raw.entries().for_each(p => ignore(out.insert(p.0, x.Binding(.Val(p.1.0, mutable), ctx.depth, p.1.1))))
+  }
+  .Ok((env, shape))
+}
+
+record Arm(arm: ast.MatchArm, bindings: Map[String, x.Binding], shape: c.Coverage)
+pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+    scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut {
+  let ty = x.value(ctx, scrut, .None)?
+  let checked = MutList[Arm].new()
+  let rows = MutList[List[c.Coverage]].new()
+  let mut i = 0
+  while i < arms.len {
+    let arm = arms[i]
+    let (env, shape) = pattern(ctx, ty, arm.arm_pat, false)?
+    checked.push(Arm(arm, env, shape))
+    match arm.arm_guard { .None => rows.push([shape]), .Some(_) => unit }
+    i = i + 1
+  }
+  if !c.is_uninhabited(ctx.cat, ty) && !c.covers_all(rows.snapshot()) {
+    return .Err(x.error("E_EXHAUSTIVE", "non-exhaustive match on ${t.show_ty(ty)}", "match", at))
+  }
+  let start = ctx.epoch.value
+  let mut post = start
+  let mut guards: List[c.SuspGuard] = []
+  let mut prior: List[c.Coverage] = []
+  let mut all = t.Ty.TNever
+  let mut joined = t.Ty.TNever
+  i = 0
+  while i < checked.len {
+    let item = x.get(checked.get(i))
+    let arm = item.arm
+    let shape = item.shape
+    let covered = c.covered_by(prior.map(p => [p]), [shape])
+    if covered { ignore(ctx.notes.covered_arms.insert(a.span_key(arm.arm_at))) }
+    let base = if covered { x.isolated(ctx) } else { ctx }
+    let entry = c.guard_entry_epoch(start, shape, guards)
+    let sub = base.copy(env = x.env_extend_map(ctx.env, item.bindings), epoch = x.Cell(entry))
+    match arm.arm_guard {
+      .Some(g) => {
+        ignore(x.value(sub, g, .Some(.TBool))?)
+        if sub.epoch.value != entry && !covered {
+          guards = x.concat([c.SuspGuard(shape, sub.epoch.value, prior)], guards)
+        }
+      },
+      .None => {
+        prior = x.concat([shape], prior)
+        guards = c.record_unguarded_arm(shape, guards)
+      }
+    }
+    let branch = sub.copy(epoch = x.Cell(sub.epoch.value))
+    let bt = x.value(branch, arm.arm_body, expected)?
+    all = match t.join_ty(all, bt) {
+      .Some(j) => j,
+      .None => return .Err(x.error("E_TYPE", "incompatible match arm types: ${t.show_ty(all)} vs ${t.show_ty(bt)}", "arm", arm.arm_at))
+    }
+    if !covered {
+      if bt != t.Ty.TNever && branch.epoch.value > post { post = branch.epoch.value }
+      joined = x.fallback(t.join_ty(joined, bt), joined)
+    }
+    i = i + 1
+  }
+  ctx.epoch.value = post
+  .Ok(joined)
+}
+
+fn module_import(ctx: x.Ctx, imp: ast.ImportDecl) -> x.Ctx / {} {
+  let mut i = 0
+  while i < ctx.imports.len {
+    let (d, pair) = ctx.imports[i]
+    if d.imp_at == imp.imp_at && d.imp_kind == imp.imp_kind {
+      return ctx.copy(qual = x.put(ctx.qual, pair.0, pair.1))
+    }
+    i = i + 1
+  }
+  ctx
+}
+
+fn headers(ctx: x.Ctx, stmts: List[ast.Stmt]) -> Result[x.Ctx, diag.Diag] / Mut {
+  let mut head = ctx
+  let mut seen = x.empty[Unit]()
+  let mut env = ctx.env
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLocalFn(f) => {
+        let name = f.fn_sig.sig_name
+        if f.fn_sig.sig_vis == ast.Vis.Public {
+          return .Err(x.error("E_PARSE", "local functions cannot be declared 'pub'", "fn", f.fn_at))
+        }
+        if seen.contains(name) {
+          return .Err(x.error("E_DUPLICATE", "duplicate local function '${name}'", "fn", f.fn_at))
+        }
+        seen = x.put(seen, name, unit)
+        let fs = resolve.lower_fn_sig(x.lower(head), false, false, f.fn_sig)?
+        c.validate_fn_sig_arities(ctx.cat, f.fn_at, fs)?
+        ignore(ctx.notes.locals.insert(a.binding_key(a.Key(name, f.fn_at)), (fs, f.fn_body)))
+        env = x.env_put(env, name, x.Binding(.Local(fs), ctx.depth, f.fn_at))
+      },
+      .SImport(imp) => head = module_import(head, imp),
+      _ => unit
+    }
+    i = i + 1
+  }
+  .Ok(ctx.copy(env = env))
+}
+
+record LetInfo(mutable: Bool, pat: ast.Pattern, ann: Option[ast.Typ], init: ast.Expr, at: diag.Span)
+class LetScope(ctx: x.Ctx, info: LetInfo, mut resolved: Option[Map[String, x.Binding]])
+
+fn check_let(scope: LetScope, dead: Bool, discovery: Bool) -> Result[t.Ty, diag.Diag] / Mut {
+  let base = scope.ctx
+  let ctx = if discovery {
+    base.copy(discovery = true, track = .None, last = false, eff = x.Cell(t.EffRow([])), epoch = x.Cell(base.epoch.value))
+  } else if dead { x.isolated(base) } else { base }
+  let info = scope.info
+  let hint: Option[t.Ty] = match info.ann {
+    .Some(typ) => {
+      let ty = resolve.lower_ty(x.lower(ctx), typ)?
+      x.validate(ctx, info.at, ty)?
+      Option.Some(ty)
+    },
+    .None => .None
+  }
+  let actual = x.value(ctx, info.init, hint)?
+  let (env, shape) = pattern(ctx, x.fallback(hint, actual), info.pat, info.mutable)?
+  if !c.covers_all([[shape]]) {
+    return .Err(x.error("E_EXHAUSTIVE", "let requires an irrefutable pattern", "pattern", info.pat.pat_at))
+  }
+  scope.resolved = .Some(env)
+  if actual == t.Ty.TNever { .Ok(.TNever) } else { .Ok(.TUnit) }
+}
+
+fn let_type(scope: LetScope, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  match scope.resolved {
+    .None => ignore(check_let(scope, false, true)?), .Some(_) => unit
+  }
+  match x.get(x.get(scope.resolved).get(name)).kind {
+    .Val(ty, _) => .Ok(ty), _ => panic("invalid let binding")
+  }
+}
+
+fn bind_let(scope: LetScope) -> x.Ctx / {} {
+  let ctx = scope.ctx
+  let vars = c.collect_pat_vars(scope.info.pat)
+  let mut env = ctx.env
+  let mut i = 0
+  while i < vars.len {
+    let p = vars[i]
+    let kind = x.Kind.LazyVal(() => let_type(scope, p.0), scope.info.mutable)
+    env = x.env_put(env, p.0, x.Binding(kind, ctx.depth, p.1))
+    i = i + 1
+  }
+  ctx.copy(env = env)
+}
+
+fn local_body(ctx: x.Ctx, fs: t.FnSig, body: ast.Expr, discovery: Bool) -> Result[t.Ty, diag.Diag] / Mut {
+  let base = ctx.copy(current = .Some(x.local_key(ctx, fs)))
+  let sub = if discovery { base.copy(discovery = true, last = false) } else { base }
+  x.with_captures(sub, body, tracked => function_body(tracked, true, fs, body))
+}
+
+fn cleanup(ctx: x.Ctx, body: ast.Expr, sp: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  let eff = x.Cell(t.EffRow([]))
+  let sub = ctx.copy(in_unsafe = false, in_loop = false, breaks = .None, track = .None,
+    sync = .Some(("defer", sp)), saw = .None, recovered = .None, target = .Outside)
+  ignore(x.with_captures(sub, body, tracked => x.value(tracked.copy(depth = ctx.depth + 1,
+    defers = x.Cell[List[diag.Span]]([]), eff = eff), body, .Some(.TUnit)))?)
+  ignore(ctx.notes.effects.insert(a.expr_key(body), eff.value))
+  ctx.eff.value = t.eff_union(ctx.eff.value, eff.value)
+  if !ctx.discovery && c.captures_scoped_or_outer_mut(ctx.notes, (n, at) => x.classify(ctx, n, at, true), body) {
+    ctx.defers.value = x.concat([sp], ctx.defers.value)
+  }
+  .Ok(unit)
+}
+
+// Predeclare siblings before preparing the lexical environment of each
+// statement. A forward reference forces only the lets its body actually uses.
+enum Step {
+  Expr(ctx: x.Ctx, e: ast.Expr), Let(scope: LetScope),
+  Local(ctx: x.Ctx, fs: t.FnSig, body: ast.Expr), Import(status: Result[Unit, diag.Diag]),
+  Defer(ctx: x.Ctx, body: ast.Expr, at: diag.Span)
+}
+pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
+    tail: Option[fn(x.Ctx, ast.Expr) -> Result[Unit, diag.Diag] / Mut]) -> Result[t.Ty, diag.Diag] / Mut {
+  let locals = MutMap[(String, Int, Int, Int, Int), Pending].new()
+  let outer = ctx.infer_result
+  let base = headers(ctx, stmts)?
+  let mut scope = base.copy(defers = x.Cell(ctx.defers.value),
+    infer_result = fs => match locals.get(a.span_key(fs.fs_at)) {
+      .Some(p) => force(p, fs), .None => outer(fs)
+    })
+  let steps = MutList[Step].new()
+  // Preparing a later scope must not mask an earlier expression error.
+  // A forward call can force that scope before execution reaches the import.
+  let mut imports: Result[Unit, diag.Diag] = .Ok(unit)
+  let mut i = 0
+  while i < stmts.len {
+    let here = scope
+    match stmts[i] {
+      .SExpr(e) => steps.push(.Expr(here, e)),
+      .SLet(mutable, pat, ann, init, at) => {
+        let binding = LetScope(here, LetInfo(mutable, pat, ann, init, at), .None)
+        scope = bind_let(binding)
+        steps.push(.Let(binding))
+      },
+      .SLocalFn(f) => {
+        let (fs, body) = x.get(ctx.notes.locals.get(a.binding_key(a.Key(f.fn_sig.sig_name, f.fn_at))))
+        let visible = imports
+        match fs.fs_ret {
+          .None => ignore(locals.insert(a.span_key(fs.fs_at), Pending(false, .None,
+            () => { visible?; local_body(here, fs, body, true) }))),
+          .Some(_) => unit
+        }
+        steps.push(.Local(here, fs, body))
+      },
+      .SImport(imp) => {
+        match (imports, imp.imp_kind) {
+          (.Ok(_), .ImpExtension(bundle, member)) => match ns.resolve_ext_import(ctx.cat, here.qual, bundle, member, imp.imp_at) {
+            .Ok(resolved) => scope = here.copy(exts = x.concat([resolved], here.exts)),
+            .Err(d) => imports = .Err(d)
+          },
+          (.Ok(_), _) => scope = module_import(here, imp),
+          (.Err(_), _) => unit
+        }
+        steps.push(.Import(imports))
+      },
+      .SDefer(body, at) => steps.push(.Defer(here, body, at)),
+      .SUse(_, _, at) => return .Err(x.error("E_INTERNAL", "S_use must be eliminated by Desugar", "use", at))
+    }
+    i = i + 1
+  }
+  let mut previous = t.Ty.TUnit
+  i = 0
+  while i < steps.len {
+    let dead = previous == t.Ty.TNever
+    let last = i + 1 == steps.len
+    let ty = match x.get(steps.get(i)) {
+      .Expr(here, e) => {
+        let sub = if dead { x.isolated(here) } else { here }
+        match tail {
+          .Some(f) if last => { f(sub, e)?; t.Ty.TUnit },
+          _ => x.value(sub, e, if last && !dead { expected } else { .None })?
+        }
+      },
+      .Let(binding) => check_let(binding, dead, false)?,
+      .Local(here, fs, body) => {
+        if !ctx.discovery {
+          ignore(x.result(here, fs)?)
+          ignore(local_body(here, fs, body, false)?)
+        }
+        t.Ty.TUnit
+      },
+      .Import(status) => { status?; t.Ty.TUnit },
+      .Defer(here, body, at) => {
+        cleanup(if dead { x.isolated(here) } else { here }, body, at)?
+        t.Ty.TUnit
+      }
+    }
+    if !dead { previous = ty }
+    i = i + 1
+  }
+  .Ok(previous)
+}

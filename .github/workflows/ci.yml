@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cross_os_cloud:
+        description: "Also run clean-machine macOS arm64 and Windows x64 bootstrap jobs on GitHub-hosted runners"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bootstrap-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and enforce zero OCaml
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang python3 z3 git binutils ca-certificates
+          for forbidden in ocaml ocamlc ocamlopt dune opam; do
+            if command -v "$forbidden" >/dev/null 2>&1; then
+              echo "ERROR: forbidden OCaml toolchain binary found on PATH: $forbidden" >&2
+              exit 1
+            fi
+          done
+          python3 -c 'import re, subprocess, sys; out = subprocess.check_output(["git", "ls-files", "-z"]); pat = re.compile(r"(?:^|/)(?:dune|dune-project|dune-workspace)$|\.(?:ml|mli|opam)$"); bad = [p for p in (x.decode("utf-8", "surrogateescape") for x in out.split(b"\0") if x) if pat.search(p) and not p.startswith(("proofs/", "bootstrap/archive/"))]; bad and (sys.stderr.write("ERROR: forbidden OCaml/Dune files tracked:\n" + "\n".join(bad) + "\n"), sys.exit(1))'
+          clang --version | head -n 2
+          node --version
+          python3 --version
+          z3 --version
+      - name: Clean-machine zero-OCaml bootstrap and full self-hosted suite
+        env:
+          KEEL_REQUIRE_NODE: "1"
+          KEEL_REQUIRE_CLANG: "1"
+          KEEL_REQUIRE_Z3: "1"
+        run: |
+          set -euo pipefail
+          python3 bootstrap/generate_seeds.py --verify-only --archive-commit 6cacea43c8a1540c23953649393c8b39f8ee4959
+          python3 bootstrap/bootstrap.py --require-no-ocaml --out /tmp/keel-bootstrap/keel
+          python3 scripts/test_self_hosted.py --keel /tmp/keel-bootstrap/keel --no-bootstrap
+
+  bootstrap-macos-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3 and verify zero OCaml
+        run: |
+          set -euo pipefail
+          brew install z3
+          for forbidden in ocaml ocamlc ocamlopt dune opam; do
+            if command -v "$forbidden" >/dev/null 2>&1; then
+              echo "ERROR: forbidden OCaml toolchain binary found on PATH: $forbidden" >&2
+              exit 1
+            fi
+          done
+      - name: Clean-machine macOS arm64 bootstrap and self-hosted suite
+        env:
+          KEEL_REQUIRE_NODE: "1"
+          KEEL_REQUIRE_CLANG: "1"
+          KEEL_REQUIRE_Z3: "1"
+        run: |
+          set -euo pipefail
+          python3 bootstrap/generate_seeds.py --verify-only --archive-commit 6cacea43c8a1540c23953649393c8b39f8ee4959
+          python3 bootstrap/bootstrap.py --require-no-ocaml --out target/bootstrap/keel
+          python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap
+
+  bootstrap-windows-x64:
+    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify clean Windows x64 bootstrap (Stage 1 -> Stage 2 -> Stage 3)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($tool in @("ocaml", "ocamlc", "ocamlopt", "dune", "opam")) {
+            if (Get-Command $tool -ErrorAction SilentlyContinue) {
+              throw "Forbidden OCaml tool found on PATH: $tool"
+            }
+          }
+          python bootstrap/generate_seeds.py --verify-only --archive-commit 6cacea43c8a1540c23953649393c8b39f8ee4959
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python bootstrap/bootstrap.py --require-no-ocaml --out target/bootstrap/keel.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/differential/export_corpus.py --verify --keel target/bootstrap/keel.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

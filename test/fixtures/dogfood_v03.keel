@@ -1,0 +1,1316 @@
+import extension SourceRanges.*
+
+record Span(source: String, start: Int, stop: Int, line: Int, col: Int)
+extension SourceRanges for Span {
+  fn through(self, other: Span) -> Span = self.copy(stop = if other.stop > self.stop { other.stop } else { self.stop })
+}
+enum Severity { Error, Warning }
+record Diagnostic(code: String, severity: Severity, message: String, span: Span, note: Option[(String, Span)])
+record Token(kind: String, text: String, number: Int, span: Span)
+
+// Byte offsets are half-open. Lines and byte columns start at one.
+class LxCursor(name: String, data: Bytes, mut pos: Int, mut line: Int, mut bol: Int,
+               errors: MutList[Diagnostic])
+fn lx_byte(data: Bytes, i: Int) -> Int = if i < data.len { data.byte_at(i) } else { -1 }
+fn lx_text(b: Bytes) -> String = match b.to_string() { .Ok(s) => s, .Err(m) => panic(m) }
+fn lx_slice(data: Bytes, a: Int, z: Int) -> String = lx_text(Bytes.build { b =>
+  use part <- data.with_slice(a..<z)
+  b.push_slice(part)
+})
+fn lx_size(b: Int) -> Int = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+fn lx_here(c: LxCursor) -> Span = Span(c.name, c.pos, c.pos, c.line, c.pos - c.bol + 1)
+fn lx_emit(out: scoped mut List[Token], c: LxCursor, sp: Span, k: String, s: String, n: Int) -> Unit / Mut =
+  out.push(Token(k, s, n, sp.copy(stop = c.pos)))
+fn lx_error(c: LxCursor, sp: Span, m: String) -> Unit / Mut =
+  c.errors.push(Diagnostic("E_LEX", Severity.Error, m, sp.copy(stop = c.pos), .None))
+fn lx_digit(b: Int) -> Bool = b >= 48 && b <= 57
+fn lx_alpha(b: Int) -> Bool = b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+// Mini accepts non-ASCII scalars in names. Source strings already guarantee valid UTF-8.
+fn lx_name_start(b: Int) -> Bool = lx_alpha(b) || b >= 128
+const KEYWORDS: Set[String] = Set[String].build { out =>
+  ["let", "fn", "if", "else", "while", "return", "true", "false", "record", "match", "_"]
+    .for_each { word => ignore(out.insert(word)) }
+}
+fn lx_word(s: String) -> String = if KEYWORDS.contains(s) { s } else { "id" }
+fn lx_newline(c: LxCursor) -> Unit / Mut {
+  if c.data.byte_at(c.pos) == 13 && lx_byte(c.data, c.pos + 1) == 10 { c.pos = c.pos + 1 }
+  c.pos = c.pos + 1
+  c.line = c.line + 1
+  c.bol = c.pos
+}
+fn lx_comment(c: LxCursor, sp: Span) -> Unit / Mut {
+  c.pos = c.pos + 2
+  let mut depth = 1
+  while depth > 0 && c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    let next = lx_byte(c.data, c.pos + 1)
+    if b == 47 && next == 42 { depth = depth + 1; c.pos = c.pos + 2 }
+    else if b == 42 && next == 47 { depth = depth - 1; c.pos = c.pos + 2 }
+    else if b == 10 || b == 13 { lx_newline(c) }
+    else { c.pos = c.pos + 1 }
+  }
+  if depth > 0 { lx_error(c, sp, "unterminated block comment") }
+}
+fn lx_unicode_escape(c: LxCursor, escape: Span, out: scoped mut Bytes) -> Unit / Mut {
+  if lx_byte(c.data, c.pos) != 123 { lx_error(c, escape, "expected { after Unicode escape"); return unit }
+  c.pos = c.pos + 1
+  let digits = c.pos
+  let mut cp = 0
+  while lx_hex(lx_byte(c.data, c.pos)) >= 0 {
+    if c.pos - digits < 6 { cp = cp * 16 + lx_hex(c.data.byte_at(c.pos)) }
+    c.pos = c.pos + 1
+  }
+  let count = c.pos - digits
+  if lx_byte(c.data, c.pos) != 125 { lx_error(c, escape, "expected } after Unicode digits"); return unit }
+  c.pos = c.pos + 1
+  if count == 0 || count > 6 || cp > 0x10ffff || lx_between(cp, 0xd800, 0xdfff) {
+    lx_error(c, escape, "invalid Unicode scalar")
+    return unit
+  }
+  if cp < 128 { out.push_byte(cp); return unit }
+  if cp < 2048 { out.push_byte(192 + cp / 64) }
+  else {
+    if cp < 65536 { out.push_byte(224 + cp / 4096) }
+    else { out.push_byte(240 + cp / 262144); out.push_byte(128 + cp / 4096 % 64) }
+    out.push_byte(128 + cp / 64 % 64)
+  }
+  out.push_byte(128 + cp % 64)
+}
+fn lx_string(tokens: scoped mut List[Token], c: LxCursor, sp: Span) -> Unit / Mut {
+  c.pos = c.pos + 1
+  let value = Bytes.build { out =>
+    while c.pos < c.data.len {
+      let b = c.data.byte_at(c.pos)
+      if b == 34 || b == 10 || b == 13 { break }
+      if b == 92 {
+        let escape = lx_here(c)
+        c.pos = c.pos + 1
+        let next = lx_byte(c.data, c.pos)
+        if next < 0 || next == 10 || next == 13 { break }
+        c.pos = c.pos + lx_size(next)
+        let decoded = match next { 34 => 34, 92 => 92, 110 => 10, 114 => 13, 116 => 9, 48 => 0, _ => -1 }
+        if next == 117 { lx_unicode_escape(c, escape, out) }
+        else if decoded < 0 { lx_error(c, escape, "unknown string escape") } else { out.push_byte(decoded) }
+      } else { out.push_byte(b); c.pos = c.pos + 1 }
+    }
+  }
+  if lx_byte(c.data, c.pos) == 34 {
+    c.pos = c.pos + 1
+    lx_emit(tokens, c, sp, "str", lx_text(value), 0)
+  } else { lx_error(c, sp, "unterminated string") }
+}
+fn lx_hex(b: Int) -> Int {
+  if lx_digit(b) { b - 48 } else if lx_between(b, 65, 70) { b - 55 }
+  else if lx_between(b, 97, 102) { b - 87 } else { -1 }
+}
+fn lx_integer(tokens: scoped mut List[Token], c: LxCursor, sp: Span) -> Unit / Mut {
+  let base = if c.data.byte_at(c.pos) == 48 {
+    match lx_byte(c.data, c.pos + 1) { 120 => 16, 88 => 16, 98 => 2, 66 => 2, 111 => 8, 79 => 8, _ => 10 }
+  } else { 10 }
+  if base != 10 { c.pos = c.pos + 2 }
+  let mut n = 0
+  let mut overflow = false
+  let mut invalid = false
+  let mut need_digit = true
+  while c.pos < c.data.len {
+    let b = c.data.byte_at(c.pos)
+    if !(lx_digit(b) || b == 95 || (base != 10 && lx_alpha(b))) { break }
+    c.pos = c.pos + 1
+    if b == 95 { invalid = invalid || need_digit; need_digit = true }
+    else {
+      need_digit = false
+      let digit = lx_hex(b)
+      if digit < 0 || digit >= base { invalid = true }
+      else if n > (9223372036854775807 - digit) / base { overflow = true }
+      else { n = n * base + digit }
+    }
+  }
+  if invalid || need_digit { lx_error(c, sp, "invalid integer literal") }
+  else if overflow { lx_error(c, sp, "integer is too large") }
+  else { lx_emit(tokens, c, sp, "int", lx_slice(c.data, sp.start, c.pos), n) }
+}
+fn lx_symbol(tokens: scoped mut List[Token], c: LxCursor, sp: Span) -> Unit / Mut {
+  let b = c.data.byte_at(c.pos)
+  let next = lx_byte(c.data, c.pos + 1)
+  let pair = (next == 61 && (b == 61 || b == 33 || b == 60 || b == 62)) ||
+             (next == 62 && (b == 61 || b == 45)) || ((b == 38 || b == 124) && b == next)
+  c.pos = c.pos + if pair { 2 } else { lx_size(b) }
+  let s = lx_slice(c.data, sp.start, c.pos)
+  if pair || s == "(" || s == ")" || s == "{" || s == "}" || s == ":" || s == ";" ||
+     s == "," || s == "." || s == "+" || s == "-" || s == "*" || s == "/" || s == "%" ||
+     s == "=" || s == "!" || s == "<" || s == ">" { lx_emit(tokens, c, sp, s, s, 0) }
+  else { lx_error(c, sp, "unexpected character") }
+}
+fn lex(name: String, source: String) -> (List[Token], List[Diagnostic]) / Mut {
+  let c = LxCursor(name, source.bytes(), 0, 1, 0, MutList[Diagnostic].new())
+  let found = List[Token].build { tokens =>
+    while c.pos < c.data.len {
+      let sp = lx_here(c)
+      let b = c.data.byte_at(c.pos)
+      if b == 32 || b == 9 { c.pos = c.pos + 1 }
+      else if b == 10 || b == 13 { lx_newline(c) }
+      else if b == 47 && lx_byte(c.data, c.pos + 1) == 47 {
+        while c.pos < c.data.len && c.data.byte_at(c.pos) != 10 && c.data.byte_at(c.pos) != 13 { c.pos = c.pos + 1 }
+      } else if b == 47 && lx_byte(c.data, c.pos + 1) == 42 { lx_comment(c, sp) }
+      else if lx_name_start(b) {
+        c.pos = c.pos + 1
+        while lx_name_start(lx_byte(c.data, c.pos)) || lx_digit(lx_byte(c.data, c.pos)) { c.pos = c.pos + 1 }
+        let s = lx_slice(c.data, sp.start, c.pos)
+        lx_emit(tokens, c, sp, lx_word(s), s, 0)
+      } else if lx_digit(b) { lx_integer(tokens, c, sp) }
+      else if b == 34 { lx_string(tokens, c, sp) }
+      else { lx_symbol(tokens, c, sp) }
+    }
+    lx_emit(tokens, c, lx_here(c), "eof", "", 0)
+  }
+  (found, c.errors.snapshot())
+}
+
+// Terminal cell widths follow the Keel diagnostic renderer, with four-column tab stops.
+fn lx_between(n: Int, a: Int, z: Int) -> Bool = n >= a && n <= z
+fn rune_between(r: Rune, low: Rune, high: Rune) -> Bool = r >= low && r <= high
+fn lx_width(cp: Rune) -> Int {
+  if cp < '\u{20}' || rune_between(cp, '\u{7f}', '\u{9f}') { return 0 }
+  if cp < '\u{300}' { return 1 }
+  if rune_between(cp, '\u{300}', '\u{36f}') || rune_between(cp, '\u{1160}', '\u{11ff}') ||
+     rune_between(cp, '\u{1ab0}', '\u{1aff}') || rune_between(cp, '\u{1dc0}', '\u{1dff}') ||
+     rune_between(cp, '\u{200b}', '\u{200f}') || rune_between(cp, '\u{202a}', '\u{202e}') ||
+     rune_between(cp, '\u{2060}', '\u{206f}') || rune_between(cp, '\u{20d0}', '\u{20ff}') ||
+     rune_between(cp, '\u{fe00}', '\u{fe0f}') || rune_between(cp, '\u{fe20}', '\u{fe2f}') ||
+     cp == '\u{feff}' || rune_between(cp, '\u{e0100}', '\u{e01ef}') { return 0 }
+  if rune_between(cp, '\u{1100}', '\u{115f}') || cp == '\u{2329}' || cp == '\u{232a}' ||
+     rune_between(cp, '\u{2e80}', '\u{303e}') || rune_between(cp, '\u{3040}', '\u{a4cf}') ||
+     rune_between(cp, '\u{ac00}', '\u{d7a3}') || rune_between(cp, '\u{f900}', '\u{faff}') ||
+     rune_between(cp, '\u{fe10}', '\u{fe19}') || rune_between(cp, '\u{fe30}', '\u{fe6f}') ||
+     rune_between(cp, '\u{ff01}', '\u{ff60}') || rune_between(cp, '\u{ffe0}', '\u{ffe6}') ||
+     cp == '\u{1f004}' || cp == '\u{1f0cf}' || cp == '\u{1f18e}' || rune_between(cp, '\u{1f191}', '\u{1f19a}') ||
+     rune_between(cp, '\u{1f200}', '\u{1faff}') || rune_between(cp, '\u{20000}', '\u{2fffd}') ||
+     rune_between(cp, '\u{30000}', '\u{3fffd}') { return 2 }
+  1
+}
+fn lx_flag(r: Rune) -> Bool = rune_between(r, '\u{1f1e6}', '\u{1f1ff}')
+fn lx_cell(rs: List[(Rune, Int, Int)], start: Int, column: Int) -> (Int, Int) {
+  let r = rs[start].0
+  let mut i = start + 1
+  if r == '\t' { return (i, 4 - column % 4) }
+  if lx_flag(r) && i < rs.len && lx_flag(rs[i].0) { return (i + 1, 2) }
+  let mut width = lx_width(r)
+  while i < rs.len {
+    let tail = rs[i].0
+    if tail == '\u{200d}' && i + 1 < rs.len && r >= '\u{1f000}' && rs[i + 1].0 >= '\u{1f000}' {
+      width = 2
+      i = i + 2
+    } else if tail == '\u{fe0f}' || tail == '\u{20e3}' { width = 2; i = i + 1 }
+    else if (tail >= '\u{300}' && lx_width(tail) == 0) || rune_between(tail, '\u{1f3fb}', '\u{1f3ff}') { i = i + 1 }
+    else { break }
+  }
+  (i, width)
+}
+fn lx_fill(b: scoped mut Bytes, byte: Int, count: Int) -> Unit {
+  let mut i = 0
+  while i < count { b.push_byte(byte); i = i + 1 }
+}
+fn lx_location(data: Bytes, sp: Span, label: String, gutter: Int, available: Bool) -> String {
+  let row = sp.line.to_string()
+  let mut a = sp.start
+  let mut z = sp.start
+  if available {
+    while a > 0 && data.byte_at(a - 1) != 10 && data.byte_at(a - 1) != 13 { a = a - 1 }
+    while z < data.len && data.byte_at(z) != 10 && data.byte_at(z) != 13 { z = z + 1 }
+  }
+  let runes: List[(Rune, Int, Int)] = if available { lx_slice(data, a, z).rune_spans() } else { [] }
+  let mut indent = 0
+  let mut marked = 0
+  let rendered = Bytes.build { out =>
+    let mut i = 0
+    let mut col = 0
+    while i < runes.len {
+      let (end, width) = lx_cell(runes, i, col)
+      let start = a + runes[i].1
+      let stop = a + runes[end - 1].2
+      if stop <= sp.start { indent = indent + width }
+      else if start < sp.stop { marked = marked + width }
+      if runes[i].0 == '\t' { lx_fill(out, 32, width) }
+      else {
+        use part <- data.with_slice(start..<stop)
+        out.push_slice(part)
+      }
+      col = col + width
+      i = end
+    }
+  }
+  let column = if available { indent + 1 } else { sp.col }
+  let header = sp.source.concat(":").concat(row).concat(":").concat(column.to_string())
+  lx_text(Bytes.build { out =>
+    lx_fill(out, 32, gutter)
+    out.push_string("--> ".concat(header))
+    if available {
+      out.push_byte(10)
+      lx_fill(out, 32, gutter - row.byte_len())
+      out.push_string(row.concat(" | ").concat(lx_text(rendered)))
+      out.push_byte(10)
+      lx_fill(out, 32, gutter)
+      out.push_string(" | ")
+      lx_fill(out, 32, indent)
+      lx_fill(out, 94, if marked > 0 { marked } else { 1 })
+    }
+    if label != "" { out.push_string(" ".concat(label)) }
+  })
+}
+fn format_diag(d: Diagnostic, source: String) -> String {
+  let sev = match d.severity { .Error => "error", .Warning => "warning" }
+  let data = source.bytes()
+  let last = match d.note {
+    .Some((_, n)) => if n.line > d.span.line { n.line } else { d.span.line },
+    .None => d.span.line
+  }
+  let digits = last.to_string().byte_len()
+  let gutter = if digits < 2 { 2 } else { digits }
+  let title = sev.concat("[").concat(d.code).concat("]: ").concat(d.message)
+  let s = d.span
+  let lines = List[String].build { out =>
+    out.push(title)
+    out.push(lx_location(data, s, "", gutter, s.start >= 0 && s.start <= data.len))
+    match d.note {
+      .None => unit,
+      .Some((msg, n)) => out.push(lx_location(data, n, "note: ".concat(msg), gutter,
+        n.source == s.source && n.start >= 0 && n.start <= data.len))
+    }
+  }
+  lines.join("\n")
+}
+
+enum Ty { Num, Flag, Text, Named(name: String), Func(params: List[Ty], result: Ty), Bad }
+record Expr(form: ExprForm, span: Span)
+enum ExprForm {
+  Num(n: Int), Flag(b: Bool), Text(s: String), Name(id: String),
+  Binary(op: String, lhs: Expr, rhs: Expr), Call(callee: Expr, args: List[Expr]),
+  Make(name: String, fields: List[(String, Expr)]), Field(base: Expr, name: String),
+  Choose(subject: Expr, arms: List[(Pattern, Expr)])
+}
+enum Pattern { Number(n: Int), Truth(b: Bool), Wild }
+record Stmt(form: StmtForm, span: Span)
+enum StmtForm {
+  Let(name: String, ty: Ty, value: Expr), Assign(name: String, value: Expr),
+  Return(value: Expr), Eval(value: Expr), Branch(test: Expr, yes: List[Stmt], no: List[Stmt]),
+  While(test: Expr, body: List[Stmt])
+}
+record Param(name: String, ty: Ty, span: Span)
+record FnDecl(name: String, params: List[Param], result: Ty, body: List[Stmt], span: Span)
+record Structure(name: String, fields: List[Param], span: Span)
+record Program(funcs: List[FnDecl], structs: List[Structure])
+
+fn parser_rank(k: String) -> Int = match k {
+  "||" => 1, "&&" => 2, "==" => 3, "!=" => 3,
+  "<" => 4, "<=" => 4, ">" => 4, ">=" => 4,
+  "+" => 5, "-" => 5, "*" => 6, "/" => 6, "%" => 6, _ => 0
+}
+fn parser_decl(k: String) -> Bool = k == "fn" || k == "record"
+fn parser_stmt_start(k: String) -> Bool =
+  k == "let" || k == "return" || k == "if" || k == "while" ||
+  k == "int" || k == "str" || k == "true" || k == "false" || k == "id" ||
+  k == "(" || k == "match" || k == "-"
+
+class Parser(tokens: List[Token], mut pos: Int, diags: MutList[Diagnostic], mut last_error: Int) {
+  fn peek(self, ahead: Int) -> Token {
+    let i = self.pos + ahead
+    if i >= 0 && i < self.tokens.len { return self.tokens[i] }
+    let at = if self.tokens.len == 0 { Span("", 0, 0, 1, 1) }
+      else { self.tokens[self.tokens.len - 1].span }
+    Token("eof", "", 0, at)
+  }
+  fn kind(self) -> String = self.peek(0).kind
+  fn bump(self) -> Token / Mut {
+    let token = self.peek(0)
+    if token.kind != "eof" { self.pos = self.pos + 1 }
+    token
+  }
+  fn eat(self, k: String) -> Bool / Mut {
+    if self.kind() != k { return false }
+    ignore(self.bump())
+    true
+  }
+  fn error(self, msg: String) -> Unit / Mut {
+    if self.last_error != self.pos {
+      self.diags.push(Diagnostic("E_PARSE", Severity.Error, msg, self.peek(0).span, .None))
+      self.last_error = self.pos
+    }
+  }
+  fn need(self, k: String) -> Unit / Mut {
+    if !self.eat(k) { self.error("expected ".concat(k)) }
+  }
+  fn identifier(self) -> String / Mut {
+    if self.kind() == "id" { return self.bump().text }
+    self.error("expected identifier")
+    ""
+  }
+  fn extent(self, first: Span) -> Span {
+    first.through(self.peek(-1).span)
+  }
+  fn more(self, endmark: String) -> Bool = self.kind() != endmark && self.kind() != "eof"
+  fn separator(self, endmark: String) -> Bool / Mut {
+    if self.eat(",") { return self.more(endmark) }
+    if self.more(endmark) { self.error("expected comma or ".concat(endmark)) }
+    false
+  }
+  fn ty(self) -> Ty / Mut {
+    if self.kind() == "fn" && self.peek(1).kind == "(" {
+      ignore(self.bump())
+      self.need("(")
+      let items = MutList[Ty].new()
+      while self.more(")") {
+        items.push(self.ty())
+        if !self.separator(")") { break }
+      }
+      self.need(")")
+      self.need("->")
+      return Ty.Func(items.snapshot(), self.ty())
+    }
+    let t = self.peek(0)
+    if t.kind == "id" {
+      ignore(self.bump())
+      return match t.text { "Int" => Ty.Num, "Bool" => Ty.Flag, "String" => Ty.Text, _ => Ty.Named(t.text) }
+    }
+    self.error("expected type")
+    Ty.Bad
+  }
+  fn params(self, endmark: String) -> List[Param] / Mut {
+    let items = MutList[Param].new()
+    while self.more(endmark) && !parser_decl(self.kind()) {
+      let start = self.peek(0).span
+      let name = self.identifier()
+      self.need(":")
+      let t = self.ty()
+      items.push(Param(name, t, self.extent(start)))
+      if !self.separator(endmark) { break }
+    }
+    self.need(endmark)
+    items.snapshot()
+  }
+  fn pattern(self) -> Pattern / Mut {
+    let t = self.peek(0)
+    if self.eat("int") { return Pattern.Number(t.number) }
+    if self.eat("-") {
+      if self.kind() == "int" { return Pattern.Number(0 - self.bump().number) }
+      self.error("expected integer after -")
+      return Pattern.Wild
+    }
+    if self.eat("true") { return Pattern.Truth(true) }
+    if self.eat("false") { return Pattern.Truth(false) }
+    if self.eat("_") { return Pattern.Wild }
+    self.error("expected literal or _ pattern")
+    if self.kind() != "=>" && self.more("}") { ignore(self.bump()) }
+    Pattern.Wild
+  }
+  fn condition(self) -> Expr / Mut {
+    self.need("(")
+    let e = self.expr(1)
+    self.need(")")
+    e
+  }
+  fn primary(self) -> Expr / Mut {
+    let t = self.peek(0)
+    if self.eat("int") { return Expr(ExprForm.Num(t.number), t.span) }
+    if self.eat("str") { return Expr(ExprForm.Text(t.text), t.span) }
+    if self.eat("true") || self.eat("false") { return Expr(ExprForm.Flag(t.kind == "true"), t.span) }
+    if self.eat("-") {
+      if self.kind() == "int" {
+        let n = self.bump().number
+        return Expr(ExprForm.Num(0 - n), self.extent(t.span))
+      }
+      self.error("expected integer after -")
+      return Expr(ExprForm.Num(0), t.span)
+    }
+    if self.eat("(") {
+      let e = self.expr(1)
+      self.need(")")
+      return Expr(e.form, self.extent(t.span))
+    }
+    if self.eat("match") {
+      let subject = self.condition()
+      self.need("{")
+      let arms = MutList[(Pattern, Expr)].new()
+      while self.more("}") && !parser_decl(self.kind()) {
+        let pat = self.pattern()
+        self.need("=>")
+        arms.push((pat, self.expr(1)))
+        if !self.separator("}") { break }
+      }
+      self.need("}")
+      return Expr(ExprForm.Choose(subject, arms.snapshot()), self.extent(t.span))
+    }
+    if self.eat("id") {
+      if !self.eat("{") { return Expr(ExprForm.Name(t.text), t.span) }
+      let fields = MutList[(String, Expr)].new()
+      while self.more("}") && !parser_decl(self.kind()) {
+        let name = self.identifier()
+        self.need(":")
+        fields.push((name, self.expr(1)))
+        if !self.separator("}") { break }
+      }
+      self.need("}")
+      return Expr(ExprForm.Make(t.text, fields.snapshot()), self.extent(t.span))
+    }
+    self.error("expected expression")
+    Expr(ExprForm.Num(0), t.span)
+  }
+  fn expr(self, min_rank: Int) -> Expr / Mut {
+    let mut lhs = self.primary()
+    while true {
+      if self.eat("(") {
+        let args = MutList[Expr].new()
+        while self.more(")") {
+          args.push(self.expr(1))
+          if !self.separator(")") { break }
+        }
+        self.need(")")
+        lhs = Expr(ExprForm.Call(lhs, args.snapshot()), self.extent(lhs.span))
+      } else if self.eat(".") {
+        let field = self.identifier()
+        lhs = Expr(ExprForm.Field(lhs, field), self.extent(lhs.span))
+      } else {
+        let rank = parser_rank(self.kind())
+        if rank < min_rank { break }
+        let op = self.bump().kind
+        let rhs = self.expr(rank + 1)
+        lhs = Expr(ExprForm.Binary(op, lhs, rhs), self.extent(lhs.span))
+      }
+    }
+    lhs
+  }
+  fn statement(self) -> Stmt / Mut {
+    let start = self.peek(0).span
+    if self.eat("if") {
+      let test = self.condition()
+      let yes = self.block()
+      let no: List[Stmt] = if self.eat("else") { self.block() } else { [] }
+      return Stmt(StmtForm.Branch(test, yes, no), self.extent(start))
+    }
+    if self.eat("while") {
+      let test = self.condition()
+      let body = self.block()
+      return Stmt(StmtForm.While(test, body), self.extent(start))
+    }
+    let form = if self.eat("let") {
+      let name = self.identifier()
+      self.need(":")
+      let t = self.ty()
+      self.need("=")
+      StmtForm.Let(name, t, self.expr(1))
+    } else if self.eat("return") { StmtForm.Return(self.expr(1)) }
+    else if self.kind() == "id" && self.peek(1).kind == "=" {
+      let name = self.bump().text
+      ignore(self.bump())
+      StmtForm.Assign(name, self.expr(1))
+    } else { StmtForm.Eval(self.expr(1)) }
+    self.need(";")
+    Stmt(form, self.extent(start))
+  }
+  fn block(self) -> List[Stmt] / Mut {
+    let stmts = MutList[Stmt].new()
+    self.need("{")
+    while self.more("}") && !parser_decl(self.kind()) && self.kind() != "else" {
+      let k = self.kind()
+      if parser_stmt_start(k) {
+        stmts.push(self.statement())
+      } else {
+        self.error("expected statement")
+        ignore(self.bump())
+        while self.more("}") && !parser_decl(self.kind()) && self.kind() != "else" {
+          if self.eat(";") { break }
+          if parser_stmt_start(self.kind()) { break }
+          ignore(self.bump())
+        }
+      }
+    }
+    self.need("}")
+    stmts.snapshot()
+  }
+  fn program(self) -> Program / Mut {
+    let funcs = MutList[FnDecl].new()
+    let structs = MutList[Structure].new()
+    while self.kind() != "eof" {
+      let start = self.peek(0).span
+      if self.eat("fn") {
+        let name = self.identifier()
+        self.need("(")
+        let params = self.params(")")
+        self.need("->")
+        let result = self.ty()
+        let body = self.block()
+        funcs.push(FnDecl(name, params, result, body, self.extent(start)))
+      } else if self.eat("record") {
+        let name = self.identifier()
+        self.need("{")
+        let fields = self.params("}")
+        structs.push(Structure(name, fields, self.extent(start)))
+      } else {
+        self.error("expected fn or record")
+        while self.kind() != "eof" && !parser_decl(self.kind()) { ignore(self.bump()) }
+      }
+    }
+    Program(funcs.snapshot(), structs.snapshot())
+  }
+}
+fn parse(tokens: List[Token]) -> (Program, List[Diagnostic]) / Mut {
+  let diags = MutList[Diagnostic].new()
+  let parser = Parser(tokens, 0, diags, -1)
+  let p = parser.program()
+  (p, diags.snapshot())
+}
+
+record Binding(ty: Ty, span: Span, params: List[Param])
+record AnScope(names: MutMap[String, Binding], reads: MutSet[String])
+record AnContext(program: Program, globals: Map[String, Binding], diagnostics: MutList[Diagnostic], scopes: MutList[AnScope], refs: MutMap[Int, Binding])
+fn an_error(c: AnContext, code: String, msg: String, at: Span) -> Unit / Mut =
+  c.diagnostics.push(Diagnostic(code, Severity.Error, msg, at, .None))
+fn an_related(c: AnContext, code: String, msg: String, at: Span, why: String, origin: Span) -> Unit / Mut =
+  c.diagnostics.push(Diagnostic(code, Severity.Error, msg, at, .Some((why, origin))))
+fn an_dup(c: AnContext, name: String, at: Span, prev: Span) -> Unit / Mut =
+  an_related(c, "E_DUPLICATE", "duplicate declaration of ".concat(name), at, "first declared here", prev)
+fn an_expect(c: AnContext, want: Ty, got: Ty, at: Span, origin: Span) -> Unit / Mut {
+  if want != Ty.Bad && got != Ty.Bad && want != got {
+    an_related(c, "E_TYPE", "expected ".concat(pretty_ty(want)).concat(", got ").concat(pretty_ty(got)),
+      at, "expected type comes from here", origin)
+  }
+}
+fn an_struct(p: Program, name: String) -> Option[Structure] {
+  let mut i = 0
+  while i < p.structs.len { if p.structs[i].name == name { return .Some(p.structs[i]) }; i = i + 1 }
+  .None
+}
+fn an_param(ps: List[Param], name: String) -> Option[Param] {
+  let mut i = 0
+  while i < ps.len { if ps[i].name == name { return .Some(ps[i]) }; i = i + 1 }
+  .None
+}
+fn an_valid(c: AnContext, ty: Ty, at: Span) -> Unit / Mut = match ty {
+  .Named(n) => match an_struct(c.program, n) {
+    .None => an_error(c, "E_TYPE_NAME", "unknown record ".concat(n), at), .Some(_) => unit },
+  .Func(ps, r) => { ps.for_each { t => an_valid(c, t, at) }; an_valid(c, r, at) },
+  _ => unit
+}
+fn an_lookup(c: AnContext, name: String, read: Bool) -> Option[Binding] / Mut {
+  let mut i = c.scopes.len
+  while i > 0 {
+    i = i - 1
+    let scope = c.scopes[i]
+    match scope.names.get(name) {
+      .Some(b) => { if read { ignore(scope.reads.insert(name)) }; return .Some(b) },
+      .None => unit
+    }
+  }
+  .None
+}
+fn an_enter(c: AnContext) -> Unit / Mut =
+  c.scopes.push(AnScope(MutMap[String, Binding].new(), MutSet[String].new()))
+fn an_bind(c: AnContext, p: Param) -> Unit / Mut {
+  let scope = c.scopes[c.scopes.len - 1]
+  match scope.names.get(p.name) {
+    .Some(b) => an_dup(c, p.name, p.span, b.span),
+    .None => ignore(scope.names.insert(p.name, Binding(p.ty, p.span, [])))
+  }
+}
+fn an_leave(c: AnContext) -> Unit / Mut = match c.scopes.pop() {
+  .Some(scope) => {
+    scope.names.entries().for_each { pair => if !scope.reads.contains(pair.0) {
+      c.diagnostics.push(Diagnostic("W_UNUSED", Severity.Warning, "unused binding ".concat(pair.0), pair.1.span, .None))
+    } }
+  }, .None => unit
+}
+fn an_name(c: AnContext, n: String) -> Option[Binding] / Mut = match an_lookup(c, n, true) {
+  .Some(b) => .Some(b), .None => c.globals.get(n)
+}
+// Within a module, each identifier occurrence has a distinct starting byte.
+// Save its declaration before discarding the lexical scope stack.
+fn resolve_use(c: AnContext, n: String, sp: Span, read: Bool) -> Unit / Mut {
+  let decl = if read { an_name(c, n) } else { an_lookup(c, n, false) }
+  match decl {
+    .Some(b) => ignore(c.refs.insert(sp.start, b)),
+    .None => an_error(c, "E_UNBOUND", "unknown name ".concat(n), sp)
+  }
+}
+fn resolve_expr(c: AnContext, e: Expr) -> Unit / Mut = match e.form {
+  .Name(n) => resolve_use(c, n, e.span, true),
+  .Call(f, args) => { resolve_expr(c, f); args.for_each { x => resolve_expr(c, x) } },
+  .Binary(_, l, r) => { resolve_expr(c, l); resolve_expr(c, r) },
+  .Field(base, _) => resolve_expr(c, base),
+  .Make(_, fs) => fs.for_each { field => resolve_expr(c, field.1) },
+  .Choose(test, arms) => { resolve_expr(c, test); arms.for_each { arm => resolve_expr(c, arm.1) } },
+  .Num(_) => unit, .Flag(_) => unit, .Text(_) => unit
+}
+fn resolve_child(c: AnContext, stmts: List[Stmt]) -> Unit / Mut {
+  an_enter(c)
+  resolve_body(c, stmts)
+  an_leave(c)
+}
+fn resolve_body(c: AnContext, stmts: List[Stmt]) -> Unit / Mut {
+  stmts.for_each { s => match s.form {
+    .Let(n, t, e) => { resolve_expr(c, e); an_bind(c, Param(n, t, s.span)) },
+    .Assign(n, e) => { resolve_use(c, n, s.span, false); resolve_expr(c, e) },
+    .Return(e) => resolve_expr(c, e), .Eval(e) => resolve_expr(c, e),
+    .Branch(t, a, b) => { resolve_expr(c, t); resolve_child(c, a); resolve_child(c, b) },
+    .While(t, b) => { resolve_expr(c, t); resolve_child(c, b) }
+  } }
+}
+fn an_binary(c: AnContext, op: String, l: Expr, r: Expr) -> Ty / Mut {
+  let a = an_expr(c, l)
+  let b = an_expr(c, r)
+  if op == "==" || op == "!=" { an_expect(c, a, b, r.span, l.span); return Ty.Flag }
+  if op == "+" && a == Ty.Text { an_expect(c, Ty.Text, b, r.span, l.span); return Ty.Text }
+  let logical = op == "&&" || op == "||"
+  let compare = op == "<" || op == "<=" || op == ">" || op == ">="
+  let arith = op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+  if !logical && !compare && !arith { an_error(c, "E_OPERATOR", "unknown operator ".concat(op), l.span); return Ty.Bad }
+  let operand = if logical { Ty.Flag } else { Ty.Num }
+  an_expect(c, operand, a, l.span, l.span)
+  an_expect(c, operand, b, r.span, l.span)
+  if compare || logical { Ty.Flag } else { Ty.Num }
+}
+fn an_call(c: AnContext, target: Expr, args: List[Expr]) -> Ty / Mut {
+  let binding: Option[Binding] = match target.form { .Name(_) => c.refs.get(target.span.start), _ => .None }
+  let info = match binding { .Some(b) => b, .None => Binding(an_expr(c, target), target.span, []) }
+  let t = info.ty
+  match t {
+    .Func(ps, result) => {
+      if args.len != ps.len { an_related(c, "E_ARITY", "wrong number of arguments", target.span, "callable declared here", info.span) }
+      let mut i = 0
+      args.for_each { arg =>
+        let got = an_expr(c, arg)
+        if i < ps.len {
+          let origin = if i < info.params.len { info.params[i].span } else { info.span }
+          an_expect(c, ps[i], got, arg.span, origin)
+        }
+        i = i + 1
+      }
+      result
+    },
+    _ => {
+      if t != Ty.Bad { an_error(c, "E_CALL", "value is not callable", target.span) }
+      args.for_each { arg => ignore(an_expr(c, arg)) }
+      Ty.Bad
+    }
+  }
+}
+fn an_make(c: AnContext, n: String, fs: List[(String, Expr)], at: Span) -> Ty / Mut {
+  match an_struct(c.program, n) {
+    .None => {
+      an_error(c, "E_TYPE_NAME", "unknown record ".concat(n), at)
+      fs.for_each { pair => ignore(an_expr(c, pair.1)) }
+      Ty.Bad
+    },
+    .Some(recdef) => {
+      let seen = MutMap[String, Span].new()
+      fs.for_each { pair =>
+        let (key, value) = pair
+        let got = an_expr(c, value)
+        match seen.get(key) {
+          .Some(prev) => an_dup(c, key, value.span, prev),
+          .None => ignore(seen.insert(key, value.span))
+        }
+        match an_param(recdef.fields, key) {
+          .Some(f) => an_expect(c, f.ty, got, value.span, f.span),
+          .None => an_related(c, "E_FIELD", "unknown field ".concat(key), value.span, "record declared here", recdef.span)
+        }
+      }
+      recdef.fields.for_each { f => if !seen.contains(f.name) {
+        an_related(c, "E_FIELD", "missing field ".concat(f.name), at, "field declared here", f.span)
+      } }
+      Ty.Named(n)
+    }
+  }
+}
+fn an_choose(c: AnContext, subject: Expr, arms: List[(Pattern, Expr)]) -> Ty / Mut {
+  let t = an_expr(c, subject)
+  let mut result = Ty.Bad
+  let mut origin = subject.span
+  let mut wild = false
+  let mut yes = false
+  let mut no = false
+  arms.for_each { pair =>
+    let (pat, arm) = pair
+    match pat {
+      .Number(_) => an_expect(c, t, Ty.Num, arm.span, subject.span),
+      .Truth(b) => { an_expect(c, t, Ty.Flag, arm.span, subject.span); if b { yes = true } else { no = true } },
+      .Wild => { wild = true }
+    }
+    let got = an_expr(c, arm)
+    if result == Ty.Bad { result = got; origin = arm.span } else { an_expect(c, result, got, arm.span, origin) }
+  }
+  if t != Ty.Bad && !wild && !(t == Ty.Flag && yes && no) {
+    an_error(c, "E_MATCH", "match does not cover every value", subject.span)
+  }
+  result
+}
+fn an_expr(c: AnContext, e: Expr) -> Ty / Mut = match e.form {
+  .Num(_) => Ty.Num, .Flag(_) => Ty.Flag, .Text(_) => Ty.Text,
+  .Name(_) => match c.refs.get(e.span.start) { .Some(b) => b.ty, .None => Ty.Bad },
+  .Binary(op, l, r) => an_binary(c, op, l, r),
+  .Call(f, args) => an_call(c, f, args),
+  .Make(n, fs) => an_make(c, n, fs, e.span),
+  .Field(base, n) => match an_expr(c, base) {
+    .Named(id) => match an_struct(c.program, id) {
+      .Some(s) => match an_param(s.fields, n) {
+        .Some(f) => f.ty,
+        .None => { an_related(c, "E_FIELD", "unknown field ".concat(n), e.span, "record declared here", s.span); Ty.Bad }
+      }, .None => Ty.Bad
+    },
+    .Bad => Ty.Bad,
+    _ => { an_error(c, "E_FIELD", "field access requires a record", base.span); Ty.Bad }
+  },
+  .Choose(subject, arms) => an_choose(c, subject, arms)
+}
+fn an_body(c: AnContext, body: List[Stmt], f: FnDecl) -> Bool / Mut {
+  let mut exits = false
+  body.for_each { s => match s.form {
+    .Let(_, ty, e) => {
+      an_valid(c, ty, s.span)
+      an_expect(c, ty, an_expr(c, e), e.span, s.span)
+    },
+    .Assign(_, e) => {
+      let got = an_expr(c, e)
+      match c.refs.get(s.span.start) {
+        .Some(b) => an_expect(c, b.ty, got, e.span, b.span),
+        .None => unit
+      }
+    },
+    .Return(e) => { an_expect(c, f.result, an_expr(c, e), e.span, f.span); exits = true },
+    .Eval(e) => ignore(an_expr(c, e)),
+    .Branch(t, yes, no) => {
+      an_expect(c, Ty.Flag, an_expr(c, t), t.span, s.span)
+      let a = an_body(c, yes, f)
+      let b = an_body(c, no, f)
+      let returns = match t.form { .Flag(v) => if v { a } else { b }, _ => a && b }
+      exits = exits || returns
+    },
+    .While(t, loop_body) => {
+      an_expect(c, Ty.Flag, an_expr(c, t), t.span, s.span)
+      ignore(an_body(c, loop_body, f))
+      match t.form { .Flag(true) => { exits = true }, _ => unit }
+    }
+  } }
+  exits
+}
+fn analyze(p: Program) -> List[Diagnostic] / Mut {
+  let ds = MutList[Diagnostic].new()
+  let globals = MutMap[String, Binding].new()
+  let c = AnContext(p, globals.snapshot(), ds, MutList[AnScope].new(), MutMap[Int, Binding].new())
+  p.funcs.for_each { f => match globals.get(f.name) {
+    .Some(prev) => an_dup(c, f.name, f.span, prev.span),
+    .None => ignore(globals.insert(f.name, Binding(Ty.Func(f.params.map(x => x.ty), f.result), f.span, f.params)))
+  } }
+  let ctx = c.copy(globals = globals.snapshot())
+  let types = MutMap[String, Span].new()
+  p.structs.for_each { s =>
+    match types.get(s.name) {
+      .Some(at) => an_dup(ctx, s.name, s.span, at), .None => ignore(types.insert(s.name, s.span))
+    }
+    let fields = MutMap[String, Span].new()
+    s.fields.for_each { field =>
+      an_valid(ctx, field.ty, field.span)
+      match fields.get(field.name) {
+        .Some(at) => an_dup(ctx, field.name, field.span, at), .None => ignore(fields.insert(field.name, field.span))
+      }
+    }
+  }
+  p.funcs.for_each { f =>
+    an_enter(ctx)
+    f.params.for_each { x => an_bind(ctx, x) }
+    resolve_body(ctx, f.body)
+    an_leave(ctx)
+  }
+  p.funcs.for_each { f =>
+    an_valid(ctx, f.result, f.span)
+    f.params.for_each { x => an_valid(ctx, x.ty, x.span) }
+    if !an_body(ctx, f.body, f) { an_error(ctx, "E_RETURN", "function may finish without returning a value", f.span) }
+  }
+  ds.snapshot()
+}
+
+fn an_fold_binary(op: String, a: Expr, b: Expr) -> ExprForm {
+  let fallback = ExprForm.Binary(op, a, b)
+  match (a.form, b.form) {
+    (.Num(x), .Num(y)) => {
+      let n: Option[Int] = match op {
+        "+" => x.checked_add(y), "-" => x.checked_sub(y), "*" => x.checked_mul(y),
+        "/" => x.checked_div(y), "%" => x.checked_rem(y), _ => .None
+      }
+      match n {
+        .Some(v) => ExprForm.Num(v),
+        .None => match op {
+          "<" => ExprForm.Flag(x < y), "<=" => ExprForm.Flag(x <= y),
+          ">" => ExprForm.Flag(x > y), ">=" => ExprForm.Flag(x >= y),
+          "==" => ExprForm.Flag(x == y), "!=" => ExprForm.Flag(x != y), _ => fallback
+        }
+      }
+    },
+    (.Flag(x), .Flag(y)) => match op {
+      "==" => ExprForm.Flag(x == y), "!=" => ExprForm.Flag(x != y),
+      "&&" => ExprForm.Flag(x && y), "||" => ExprForm.Flag(x || y), _ => fallback
+    },
+    (.Text(x), .Text(y)) => match op {
+      "+" => ExprForm.Text(x.concat(y)), "==" => ExprForm.Flag(x == y), "!=" => ExprForm.Flag(x != y), _ => fallback
+    },
+    _ => fallback
+  }
+}
+fn an_fold_choose(subject: Expr, arms: List[(Pattern, Expr)]) -> ExprForm {
+  let literal = match subject.form { .Num(_) => true, .Flag(_) => true, .Text(_) => true, _ => false }
+  if literal {
+    let mut i = 0
+    while i < arms.len {
+      let (pat, arm) = arms[i]
+      let hit = match (pat, subject.form) {
+        (.Number(a), .Num(b)) => a == b, (.Truth(a), .Flag(b)) => a == b, (.Wild, _) => true, _ => false
+      }
+      if hit { return an_fold_expr(arm).form }
+      i = i + 1
+    }
+  }
+  ExprForm.Choose(subject, arms.map(pair => (pair.0, an_fold_expr(pair.1))))
+}
+fn an_fold_expr(e: Expr) -> Expr {
+  let form = match e.form {
+    .Binary(op, lhs, rhs) => {
+      let a = an_fold_expr(lhs)
+      match a.form {
+        .Flag(false) if op == "&&" => ExprForm.Flag(false),
+        .Flag(true) if op == "||" => ExprForm.Flag(true),
+        _ => an_fold_binary(op, a, an_fold_expr(rhs))
+      }
+    },
+    .Call(target, args) => ExprForm.Call(an_fold_expr(target), args.map(x => an_fold_expr(x))),
+    .Make(n, fs) => ExprForm.Make(n, fs.map(pair => (pair.0, an_fold_expr(pair.1)))),
+    .Field(base, n) => ExprForm.Field(an_fold_expr(base), n),
+    .Choose(subject, arms) => an_fold_choose(an_fold_expr(subject), arms),
+    _ => e.form
+  }
+  e.copy(form = form)
+}
+fn an_declares(body: List[Stmt]) -> Bool {
+  let mut i = 0
+  while i < body.len {
+    match body[i].form { .Let(_, _, _) => return true, _ => unit }
+    i = i + 1
+  }
+  false
+}
+fn an_fold_body(body: List[Stmt]) -> List[Stmt] = List[Stmt].build { out =>
+  body.for_each { s => match s.form {
+    .Let(n, t, e) => out.push(s.copy(form = StmtForm.Let(n, t, an_fold_expr(e)))),
+    .Assign(n, e) => out.push(s.copy(form = StmtForm.Assign(n, an_fold_expr(e)))),
+    .Return(e) => out.push(s.copy(form = StmtForm.Return(an_fold_expr(e)))),
+    .Eval(e) => out.push(s.copy(form = StmtForm.Eval(an_fold_expr(e)))),
+    .While(t, b) => {
+      let cond = an_fold_expr(t)
+      match cond.form {
+        .Flag(false) => unit, _ => out.push(s.copy(form = StmtForm.While(cond, an_fold_body(b))))
+      }
+    },
+    .Branch(t, a, b) => {
+      let cond = an_fold_expr(t)
+      match cond.form {
+        .Flag(v) => {
+          let selected = an_fold_body(if v { a } else { b })
+          if an_declares(selected) {
+            out.push(s.copy(form = StmtForm.Branch(cond.copy(form = ExprForm.Flag(true)), selected, [])))
+          } else { selected.for_each { stmt => out.push(stmt) } }
+        },
+        _ => out.push(s.copy(form = StmtForm.Branch(cond, an_fold_body(a), an_fold_body(b))))
+      }
+    }
+  } }
+}
+fn fold_program(p: Program) -> Program =
+  p.copy(funcs = p.funcs.map(f => f.copy(body = an_fold_body(f.body))))
+
+interface Pretty { fn display(self) -> String / {} }
+witness TypeText : Pretty for Ty { fn display(self) -> String = pretty_ty(self) }
+witness ExprText : Pretty for Expr { fn display(self) -> String = pretty_expr(self) }
+witness StmtText : Pretty for Stmt { fn display(self) -> String = pretty_stmt(self) }
+
+fn render[T](x: T, using w: Pretty[T]) -> String = w.display(x)
+fn pretty_ty(t: Ty) -> String = match t {
+  .Num => "Int", .Flag => "Bool", .Text => "String", .Named(n) => n, .Bad => "?",
+  .Func(args, ret) => "fn(".concat(args.map(x => pretty_ty(x)).join(", ")).concat(") -> ").concat(pretty_ty(ret))
+}
+fn bool_text(b: Bool) -> String = if b { "true" } else { "false" }
+fn pattern_text(p: Pattern) -> String = match p {
+  .Number(n) => n.to_string(), .Truth(b) => bool_text(b), .Wild => "_"
+}
+fn pretty_expr(e: Expr) -> String = match e.form {
+  .Num(n) => n.to_string(), .Flag(b) => bool_text(b), .Text(s) => quoted(s), .Name(n) => n,
+  .Binary(op, a, b) => "(".concat(pretty_expr(a)).concat(" ").concat(op).concat(" ").concat(pretty_expr(b)).concat(")"),
+  .Field(base, n) => pretty_expr(base).concat(".").concat(n),
+  .Call(f, args) => pretty_expr(f).concat("(").concat(args.map(a => render(a, using: ExprText)).join(", ")).concat(")"),
+  .Make(name, fields) => {
+    let items = fields.map(pair => pair.0.concat(": ").concat(pretty_expr(pair.1)))
+    name.concat(" { ").concat(items.join(", ")).concat(" }")
+  },
+  .Choose(subject, arms) => {
+    let items = arms.map(pair => pattern_text(pair.0).concat(" => ").concat(pretty_expr(pair.1)))
+    "match (".concat(pretty_expr(subject)).concat(") { ").concat(items.join(", ")).concat(" }")
+  }
+}
+fn quoted(s: String) -> String {
+  let bytes = s.bytes()
+  let result = Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < bytes.len {
+      match bytes.byte_at(i) {
+        34 => out.push_string("\\\""), 92 => out.push_string("\\\\"),
+        10 => out.push_string("\\n"), 9 => out.push_string("\\t"), 13 => out.push_string("\\r"),
+        n => out.push_byte(n)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  }
+  match result.to_string() { .Ok(text) => text, .Err(msg) => panic(msg) }
+}
+fn pretty_body(body: List[Stmt]) -> String =
+  "{ ".concat(body.map(s => render(s, using: StmtText)).join(" ")).concat(" }")
+fn pretty_stmt(s: Stmt) -> String = match s.form {
+  .Return(e) => "return ".concat(pretty_expr(e)).concat(";"),
+  .Eval(e) => pretty_expr(e).concat(";"),
+  .Let(n, t, e) => "let ".concat(n).concat(": ").concat(pretty_ty(t)).concat(" = ").concat(pretty_expr(e)).concat(";"),
+  .Assign(n, e) => n.concat(" = ").concat(pretty_expr(e)).concat(";"),
+  .Branch(c, a, b) => "if (".concat(pretty_expr(c)).concat(") ").concat(pretty_body(a)).concat(" else ").concat(pretty_body(b)),
+  .While(c, body) => "while (".concat(pretty_expr(c)).concat(") ").concat(pretty_body(body))
+}
+
+// Structured control instructions retain expression trees as operands. Every block
+// entry creates a child environment; return propagates through nested instructions.
+enum Op {
+  Define(name: String, value: Expr), Store(name: String, value: Expr),
+  Yield(value: Expr), Discard(value: Expr),
+  Select(test: Expr, yes: List[Op], no: List[Op]), Repeat(test: Expr, body: List[Op])
+}
+record Routine(params: List[Param], code: List[Op])
+record ModuleCode(funcs: Map[String, Routine])
+fn emit_body(stmts: List[Stmt]) -> List[Op] = List[Op].build { out =>
+  stmts.for_each { s =>
+    let op: Op = match s.form {
+      .Let(n, _, v) => .Define(n, v), .Assign(n, v) => .Store(n, v),
+      .Return(v) => .Yield(v), .Eval(v) => .Discard(v),
+      .Branch(t, a, b) => .Select(t, emit_body(a), emit_body(b)),
+      .While(t, body) => .Repeat(t, emit_body(body))
+    }
+    out.push(op)
+  }
+}
+fn emit_module(p: Program) -> ModuleCode {
+  let funcs = Map[String, Routine].build { table =>
+    p.funcs.for_each { f => ignore(table.insert(f.name, Routine(f.params, emit_body(f.body)))) }
+  }
+  ModuleCode(funcs)
+}
+enum Value {
+  Num(n: Int), Truth(b: Bool), Text(s: String), Callable(name: String),
+  Object(name: String, fields: Map[String, Value])
+}
+class Frame(parent: Option[Frame], locals: MutMap[String, Value])
+class Machine(code: ModuleCode, mut fuel: Int)
+fn tick(vm: Machine) -> Unit / Mut {
+  if vm.fuel == 0 { panic("step limit") }
+  vm.fuel = vm.fuel - 1
+}
+fn frame_for(f: Frame, name: String) -> Option[Frame] {
+  if f.locals.contains(name) { return .Some(f) }
+  match f.parent { .Some(p) => frame_for(p, name), .None => .None }
+}
+fn truth(v: Value) -> Bool = match v {
+  .Truth(b) => b, _ => panic("expected Bool")
+}
+fn binary_value(op: String, a: Value, b: Value) -> Value {
+  if op == "==" { return .Truth(a == b) }
+  if op == "!=" { return .Truth(a != b) }
+  match (a, b) {
+    (.Num(x), .Num(y)) => match op {
+      "+" => .Num(x + y), "-" => .Num(x - y), "*" => .Num(x * y),
+      "/" => .Num(x / y), "%" => .Num(x % y), "<" => .Truth(x < y),
+      "<=" => .Truth(x <= y), ">" => .Truth(x > y), ">=" => .Truth(x >= y),
+      _ => panic("unknown integer operation")
+    },
+    (.Text(x), .Text(y)) if op == "+" => .Text(x.concat(y)),
+    _ => panic("invalid operands")
+  }
+}
+fn accepts(p: Pattern, v: Value) -> Bool = match (p, v) {
+  (.Number(a), .Num(b)) => a == b, (.Truth(a), .Truth(b)) => a == b,
+  (.Wild, _) => true, _ => false
+}
+fn evaluate(vm: Machine, env: Frame, e: Expr) -> Value / Mut {
+  tick(vm)
+  match e.form {
+    .Num(n) => .Num(n), .Flag(b) => .Truth(b), .Text(s) => .Text(s),
+    .Name(n) => match frame_for(env, n) {
+      .Some(f) => match f.locals.get(n) { .Some(v) => v, .None => panic("missing binding") },
+      .None => .Callable(n)
+    },
+    .Binary(op, lhs, rhs) => {
+      let a = evaluate(vm, env, lhs)
+      if op == "&&" { Value.Truth(truth(a) && truth(evaluate(vm, env, rhs))) }
+      else if op == "||" { Value.Truth(truth(a) || truth(evaluate(vm, env, rhs))) }
+      else { binary_value(op, a, evaluate(vm, env, rhs)) }
+    },
+    .Call(callee, args) => match evaluate(vm, env, callee) {
+      .Callable(n) => invoke(vm, n, args.map(arg => evaluate(vm, env, arg))),
+      _ => panic("expected callable")
+    },
+    .Make(n, fields) => {
+      let entries = Map[String, Value].build { table =>
+        fields.for_each { pair => ignore(table.insert(pair.0, evaluate(vm, env, pair.1))) }
+      }
+      Value.Object(n, entries)
+    },
+    .Field(base, n) => match evaluate(vm, env, base) {
+      .Object(_, fields) => match fields.get(n) { .Some(v) => v, .None => panic("missing field") },
+      _ => panic("expected record")
+    },
+    .Choose(subject, arms) => {
+      let v = evaluate(vm, env, subject)
+      let mut i = 0
+      while i < arms.len {
+        let (pat, body) = arms[i]
+        if accepts(pat, v) { return evaluate(vm, env, body) }
+        i = i + 1
+      }
+      panic("non-exhaustive match")
+    }
+  }
+}
+fn child(env: Frame) -> Frame = Frame(.Some(env), MutMap[String, Value].new())
+fn execute_block(vm: Machine, env: Frame, code: List[Op]) -> Option[Value] / Mut {
+  let mut pc = 0
+  while pc < code.len {
+    tick(vm)
+    match code[pc] {
+      .Define(n, e) => ignore(env.locals.insert(n, evaluate(vm, env, e))),
+      .Store(n, e) => match frame_for(env, n) {
+        .Some(f) => ignore(f.locals.insert(n, evaluate(vm, env, e))),
+        .None => panic("unknown assignment")
+      },
+      .Yield(e) => return Option.Some(evaluate(vm, env, e)),
+      .Discard(e) => ignore(evaluate(vm, env, e)),
+      .Select(t, a, b) => {
+        let branch = if truth(evaluate(vm, env, t)) { a } else { b }
+        match execute_block(vm, child(env), branch) { .Some(v) => return Option.Some(v), .None => unit }
+      },
+      .Repeat(t, body) => {
+        while truth(evaluate(vm, env, t)) {
+          match execute_block(vm, child(env), body) { .Some(v) => return Option.Some(v), .None => unit }
+        }
+      }
+    }
+    pc = pc + 1
+  }
+  .None
+}
+fn invoke(vm: Machine, name: String, args: List[Value]) -> Value / Mut {
+  let routine = match vm.code.funcs.get(name) { .Some(f) => f, .None => panic("unknown function") }
+  if routine.params.len != args.len { panic("wrong argument count") }
+  let env = Frame(.None, MutMap[String, Value].new())
+  let mut i = 0
+  while i < args.len {
+    ignore(env.locals.insert(routine.params[i].name, args[i]))
+    i = i + 1
+  }
+  match execute_block(vm, env, routine.code) { .Some(v) => v, .None => panic("missing return") }
+}
+
+fn tree_size(e: Expr) -> Int = match e.form {
+  .Binary(_, a, b) => 1 + tree_size(a) + tree_size(b),
+  .Field(base, _) => 1 + tree_size(base),
+  .Call(callee, args) => {
+    let mut total = tree_size(callee) + 1
+    args.for_each { arg => total = total + tree_size(arg) }
+    total
+  },
+  .Make(_, fields) => {
+    let mut total = 1
+    fields.for_each { f => total = total + tree_size(f.1) }
+    total
+  },
+  .Choose(subject, arms) => {
+    let mut total = 1 + tree_size(subject)
+    arms.for_each { a => total = total + tree_size(a.1) }
+    total
+  },
+  _ => 1
+}
+fn deep_tree(depth: Int) -> Expr {
+  let at = Span("<generated>", 0, 1, 1, 1)
+  let one = Expr(.Num(1), at)
+  let mut root = one
+  let mut i = 0
+  while i < depth {
+    root = Expr(.Binary("+", root, one), at)
+    i = i + 1
+  }
+  root
+}
+
+// Only immutable compilations cross the data-parallel boundary.
+record CheckedModule(name: String, ast: Program, diagnostics: List[Diagnostic])
+record Artifact(name: String, ast: Program, diagnostics: List[Diagnostic], code: Option[ModuleCode])
+fn front_end(name: String, source: String) -> CheckedModule / Mut {
+  let (tokens, lexical) = lex(name, source)
+  let (p, syntax) = parse(tokens)
+  let ds = List[Diagnostic].build { out =>
+    lexical.for_each { d => out.push(d) }
+    syntax.for_each { d => out.push(d) }
+    if lexical.len == 0 && syntax.len == 0 { analyze(p).for_each { d => out.push(d) } }
+  }
+  CheckedModule(name, p, ds)
+}
+fn compile_checked(m: CheckedModule) -> Artifact {
+  let mut i = 0
+  while i < m.diagnostics.len {
+    if m.diagnostics[i].severity == Severity.Error { return Artifact(m.name, m.ast, m.diagnostics, .None) }
+    i = i + 1
+  }
+  let p = fold_program(m.ast)
+  Artifact(m.name, p, m.diagnostics, .Some(emit_module(p)))
+}
+fn code_for(a: Artifact) -> ModuleCode = match a.code {
+  .Some(c) => c, .None => panic(a.name.concat(": ").concat(a.diagnostics[0].message))
+}
+fn has_code(ds: List[Diagnostic], code: String) -> Bool {
+  let mut i = 0
+  while i < ds.len {
+    if ds[i].code == code { return true }
+    i = i + 1
+  }
+  false
+}
+class Checks(mut passed: Int) {
+  fn expect(self, ok: Bool, label: String) -> Unit / Mut {
+    if !ok { panic("failed: ".concat(label)) }
+    self.passed = self.passed + 1
+  }
+}
+fn exercise_batch(c: Checks) -> Unit / {IO, Async, Mut} {
+  let logic = "record Pair { x: Int, tag: String }\n".concat(
+    "fn fact(n: Int) -> Int { if (n <= 1) { return 1; } else { return n * fact(n - 1); } }\n").concat(
+    "fn main() -> Int { /* skip /* nested */ this */ let 雪: Pair = Pair { x: 0x10 + 3 * 2, tag: \"a\\n\" };\n").concat(
+    "let i: Int = 0; while (i < 2) { i = i + 1; } // counted\n").concat(
+    "return match (i) { 2 => 雪.x + fact(4), _ => 0 }; }")
+  let simple = "fn main() -> Int { if (2 < 3 && true) { return 2 + 3 * 4; } else { return 99; } }"
+  let invalid = "fn inc(n: Int) -> Int { return n + 1; }\n".concat(
+    "fn main() -> Int { let idle: Bool = false; inc(雨); inc(1, 2); return inc(true); }")
+  let inputs = [front_end("numbers", logic), front_end("fold", simple), front_end("errors", invalid)]
+  let batch = par.map(inputs, m => compile_checked(m))
+  let first = batch[0]
+  c.expect(first.diagnostics.len == 0, "clean compilation")
+  c.expect(invoke(Machine(code_for(first), 250), "main", []) == Value.Num(46), "recursive execution")
+  trace("lexer, parser and execution")
+  let folded = batch[1]
+  c.expect(invoke(Machine(code_for(folded), 20), "main", []) == Value.Num(14), "constant branch")
+  let returned = folded.ast.funcs[0].body
+  c.expect(pretty_body(returned) == "{ return 14; }", pretty_body(returned))
+  c.expect(render(Ty.Func([Ty.Num], Ty.Flag), using: TypeText) == "fn(Int) -> Bool", "type witness")
+  trace("constant folding")
+  let bad = batch[2]
+  c.expect(has_code(bad.diagnostics, "E_UNBOUND"), "undefined UTF-8 name")
+  c.expect(has_code(bad.diagnostics, "E_ARITY"), "call arity")
+  c.expect(has_code(bad.diagnostics, "E_TYPE"), "wrong argument type")
+  c.expect(has_code(bad.diagnostics, "W_UNUSED"), "unused binding")
+  c.expect(match bad.code { .None => true, .Some(_) => false }, "decline invalid program")
+  let mut call_note = false
+  let mut arg_note = false
+  bad.diagnostics.for_each { d =>
+    match (d.code, d.note) {
+      ("E_ARITY", .Some((_, at))) => { call_note = at == bad.ast.funcs[0].span },
+      ("E_TYPE", .Some((_, at))) => { arg_note = at == bad.ast.funcs[0].params[0].span },
+      _ => unit
+    }
+  }
+  c.expect(call_note && arg_note, "secondary spans point to the function and parameter")
+  let channel = Channel[String].new()
+  let totals = Mutex[Int].new(0)
+  let sender = await async.spawn {
+    let mut i = 0
+    while i < batch.len {
+      let a = batch[i]
+      match a.code { .Some(_) => totals.with_lock { g => g.set(g.get() + 1) }, .None => unit }
+      await channel.send(a.name)
+      i = i + 1
+    }
+    channel.close()
+  }
+  let mut order = ""
+  loop {
+    match await channel.recv() {
+      .Some(name) => { order = order.concat(name) },
+      .None => break
+    }
+  }
+  c.expect(match await sender.join() { .Ok(_) => true, .Err(_) => false }, "sender joined")
+  c.expect(order == "numbersfolderrors" && totals.with_lock { g => g.get() } == 2, "module summary")
+  trace("resolution, diagnostics and batch")
+}
+fn exercise_recovery(c: Checks) -> Unit / {IO, Mut} {
+  let malformed = "fn bad() -> Int { let x: Int = ; return ; } fn good() -> Int { return 4; }"
+  let broken = front_end("recover", malformed)
+  c.expect(broken.diagnostics.len >= 2 && broken.ast.funcs.len == 2, "parser synchronization")
+  let (ignored, comments) = lex("comment", "/* open /* close */")
+  c.expect(comments.len == 1 && ignored[ignored.len - 1].kind == "eof", "unterminated nested comment")
+  let (tokens, strings) = lex("string", "\"unterminated")
+  c.expect(strings.len == 1 && tokens[tokens.len - 1].kind == "eof", "unterminated string")
+  let (literals, ds) = lex("literals", "0x2A 23 \"雪\\n\\u{706b}\"")
+  c.expect(ds.len == 0 && literals[0].number == 42 && literals[1].number == 23, "integer bases")
+  c.expect(literals[2].text == "雪\n火", "decoded escapes")
+  let (ops, op_errors) = lex("ops", "+ - * / % == != < <= > >= && || = -> =>")
+  c.expect(op_errors.len == 0 && ops.map(t => t.kind).join(" ") ==
+    "+ - * / % == != < <= > >= && || = -> => eof", "maximal munch")
+  let infinite = compile_checked(front_end("limit", "fn main() -> Int { while (true) {} return 0; }"))
+  let result = recover {
+    defer { trace("vm cleanup") }
+    invoke(Machine(code_for(infinite), 12), "main", [])
+  }
+  c.expect(match result { .Err(f) => f.primary == "step limit", .Ok(_) => false }, "fuel exhaustion")
+}
+fn exercise_display(c: Checks) -> Unit / {IO, Mut} {
+  let source = "雪\n雪 雨x @"
+  let (tokens, errors) = lex("names.ml", source)
+  c.expect(errors.len == 1 && errors[0].span == Span("names.ml", 13, 14, 2, 10), "invalid byte span")
+  let d = Diagnostic("E_NAME", Severity.Error, "unknown name", tokens[2].span, .Some(("declared here", tokens[0].span)))
+  let expected = "error[E_NAME]: unknown name\n  --> names.ml:2:4\n 2 | 雪 雨x @\n   |    ^^^".concat(
+    "\n  --> names.ml:1:1\n 1 | 雪\n   | ^^ note: declared here")
+  c.expect(format_diag(d, source) == expected, format_diag(d, source))
+  let tabs = "\t雪e\u{301} @"
+  let (_, tab_errors) = lex("tab", tabs)
+  let rendered = "error[E_LEX]: unexpected character\n  --> tab:1:9\n 1 |     雪e\u{301} @\n   |         ^"
+  c.expect(format_diag(tab_errors[0], tabs) == rendered, "tab and combining accent")
+  trace("CJK spans and carets")
+}
+
+fn exercise_scopes(c: Checks) -> Unit / Mut {
+  let source = "fn inc(x: Int) -> Int { return x + 1; } ".concat(
+    "fn main() -> Int { let x: Int = 4; let f: fn(Int) -> Int = inc; ").concat(
+    "if (true) { let x: Int = f(x); x = x * 7; } return f(x); }")
+  let m = front_end("scopes", source)
+  c.expect(m.diagnostics.len == 0, "initializer reads the outer binding")
+  let plain = invoke(Machine(emit_module(m.ast), 100), "main", [])
+  let folded = invoke(Machine(code_for(compile_checked(m)), 100), "main", [])
+  c.expect(plain == Value.Num(5) && plain == folded, "fold preserves shadowed scope")
+  let escape = front_end("scope-error",
+    "fn main() -> Int { if (false) { let hidden: Int = 3; } return hidden; }")
+  c.expect(has_code(escape.diagnostics, "E_UNBOUND") && has_code(escape.diagnostics, "W_UNUSED"), "block lifetime")
+  let guarded = front_end("short-circuit",
+    "fn ok(x: Int) -> Bool { return x == 0 || 10 / x > 1; } fn main() -> Bool { return ok(0); }")
+  c.expect(invoke(Machine(code_for(compile_checked(guarded)), 45), "main", []) == Value.Truth(true), "short circuit")
+}
+fn main() -> Int / {IO, Async, Mut} {
+  let checks = Checks(0)
+  await exercise_batch(checks)
+  exercise_scopes(checks)
+  exercise_recovery(checks)
+  exercise_display(checks)
+  let root = deep_tree(320)
+  checks.expect(tree_size(root) == 641, "320 nested additions")
+  trace("320-level traversal")
+  checks.passed
+}

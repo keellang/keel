@@ -1,0 +1,88 @@
+package keel_compiler version "1.0.0"
+module check.test_check
+
+import module support.diag
+import module support.symbol
+import module syntax.ast
+import module pkg.mod_graph
+import module check.sig_types
+import module check.types
+
+pub enum TestRet { TestUnit, TestResultUnitString }
+
+pub record TestCase(tc_local_name: String, tc_symbol: String, tc_ret: TestRet, tc_at: diag.Span)
+
+pub fn allowed_effect(e: types.Eff) -> Bool / {} = match e {
+  .EffIo => true,
+  .EffAsync => true,
+  .EffMut => true,
+  .EffVar(_) => false
+}
+
+fn find_fn(fns: List[(String, sig_types.SigFn)], name: String) -> Option[sig_types.SigFn] / {} {
+  let mut i = 0
+  while i < fns.len {
+    if fns[i].0 == name { return .Some(fns[i].1) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn find_sig_fn(pub_sig: sig_types.PubSig, internal_sig: sig_types.InternalSig, name: String) -> Option[sig_types.SigFn] / {} =
+  match find_fn(pub_sig.ps_fns, name) {
+    .Some(sf) => .Some(sf),
+    .None => find_fn(internal_sig.is_fns, name)
+  }
+
+fn invalid(f: ast.FnDecl, reason: String) -> diag.Diag / {} =
+  diag.Diag("E_TEST_SIGNATURE", "test function '${f.fn_sig.sig_name}' ${reason}", [("test", f.fn_at)])
+
+fn validate(id: mod_graph.ModId, f: ast.FnDecl, pub_sig: sig_types.PubSig,
+            internal_sig: sig_types.InternalSig) -> Result[TestCase, diag.Diag] / {} {
+  let sig = f.fn_sig
+  if sig.sig_unsafe { return .Err(invalid(f, "must not be unsafe")) }
+  if sig.sig_tparams.len != 0 || sig.sig_where.len != 0 { return .Err(invalid(f, "must not be generic")) }
+  if sig.sig_params.len != 0 { return .Err(invalid(f, "must take no parameters")) }
+  let sf = match find_sig_fn(pub_sig, internal_sig, sig.sig_name) {
+    .Some(found) => found,
+    .None => return .Err(invalid(f, "has no resolved signature"))
+  }
+  let mut i = 0
+  while i < sf.sf_effs.items.len {
+    if !allowed_effect(sf.sf_effs.items[i]) {
+      return .Err(invalid(f, "may only use concrete effects IO, Async and Mut"))
+    }
+    i = i + 1
+  }
+  let ret: TestRet = match sf.sf_ret {
+    .TUnit => .TestUnit,
+    .TResult(.TUnit, .TString) => .TestResultUnitString,
+    other => return .Err(invalid(f, "must return Unit or Result[Unit, String], got ${types.show_ty(other)}"))
+  }
+  let key = symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path, sig.sig_name)
+  .Ok(TestCase(sig.sig_name, key, ret, f.fn_at))
+}
+
+fn test_name(name: String) -> Bool / {} =
+  name.byte_len() >= 5 && name.bytes()[0..<5] == b"test_"
+
+// Take the checked module's components directly to keep this pass independent
+// of the checker and preserve the public-before-internal signature lookup.
+pub fn collect_and_validate(id: mod_graph.ModId, file: ast.File, pub_sig: sig_types.PubSig,
+                            internal_sig: sig_types.InternalSig) -> Result[List[TestCase], diag.Diag] / {} {
+  let mut failure: Option[diag.Diag] = .None
+  let tests = List[TestCase].build { out =>
+    let mut i = 0
+    while i < file.f_decls.len {
+      match file.f_decls[i] {
+        .DFn(f) if test_name(f.fn_sig.sig_name) => match validate(id, f, pub_sig, internal_sig) {
+          .Ok(test) => out.push(test),
+          .Err(d) => { failure = .Some(d); break }
+        },
+        _ => unit
+      }
+      i = i + 1
+    }
+  }
+  match failure { .None => .Ok(tests), .Some(d) => .Err(d) }
+}

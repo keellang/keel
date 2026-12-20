@@ -1,0 +1,498 @@
+package keel_compiler version "1.0.0"
+module cli.cli_api_json
+
+import module support.blake256
+import module support.diag
+import module support.symbol
+import module check.api_snapshot as snap
+import module check.cap
+import module check.checker
+import module check.conformance as conf
+import module check.sig_fingerprint as fp
+import module check.sig_types as sig
+import module check.types as t
+import module ir.ir
+import module ir.ir_dump
+import module ir.ir_json as j
+import module ir.ir_smt as smt
+import module ir.ir_validate as validate
+import module build.opt_verify as ov
+
+pub const API_JSON_SCHEMA: String = "keel.api.v1"
+
+fn obj(fields: List[(String, String)]) -> String / {} {
+  let entries = fields.map(pair => "${j.quote(pair.0)}:${pair.1}")
+  "{${entries.join(",")}}"
+}
+
+fn arr[T](xs: List[T], render: fn(T) -> String / {}) -> String / {} =
+  "[${xs.map(render).join(",")}]"
+
+fn opt_str(v: Option[String]) -> String / {} = match v {
+  .Some(s) => j.quote(s),
+  .None => "null"
+}
+
+fn cap_bound_str(b: t.CapBound) -> String / {} = match b {
+  .CapAny => "Any",
+  .CapSendable => "Sendable",
+  .CapData => "Data",
+  .CapEffect => "Effect"
+}
+
+fn tparam_json(tp: (String, t.CapBound)) -> String / {} =
+  obj([("name", j.quote(tp.0)), ("bound", j.quote(cap_bound_str(tp.1)))])
+
+fn eff_name(e: t.Eff) -> String / {} = match e {
+  .EffIo => "IO",
+  .EffAsync => "Async",
+  .EffMut => "Mut",
+  .EffVar(v) => v
+}
+
+fn symbol_identity_json(key: String) -> String / {} {
+  let parts = symbol.symbol_components(key)
+  if parts.len >= 3 {
+    let pkg = parts[0]
+    let ver = parts[1]
+    let mod_segs = parts[2..<(parts.len - 1)]
+    let name = parts[parts.len - 1]
+    obj([
+      ("key", j.quote(key)),
+      ("package", j.quote(pkg)),
+      ("version", j.quote(ver)),
+      ("module", j.quote(mod_segs.join("."))),
+      ("name", j.quote(name))
+    ])
+  } else {
+    obj([
+      ("key", j.quote(key)),
+      ("package", "null"),
+      ("version", "null"),
+      ("module", "null"),
+      ("name", j.quote(key))
+    ])
+  }
+}
+
+fn scoped_view_ast_json(v: t.ScopedView) -> String / {} = match v {
+  .SVAsyncScope => obj([("kind", j.quote("scoped_view")), ("view", j.quote("AsyncScope")), ("args", "[]")]),
+  .SVByteSlice => obj([("kind", j.quote("scoped_view")), ("view", j.quote("ByteSlice")), ("args", "[]")]),
+  .SVHashState => obj([("kind", j.quote("scoped_view")), ("view", j.quote("HashState")), ("args", "[]")]),
+  .SVMutexGuard(s) => obj([("kind", j.quote("scoped_view")), ("view", j.quote("MutexGuard")),
+    ("args", "[${ty_ast_json(s)}]")])
+}
+
+fn param_ty_ast_json(pt: t.ParamTy) -> String / {} = match pt {
+  .PVal(ty) => obj([("mode", j.quote("val")), ("type", ty_ast_json(ty))]),
+  .PScopedMut(ty) => obj([("mode", j.quote("scoped_mut")), ("type", ty_ast_json(ty))]),
+  .PScopedView(v) => obj([("mode", j.quote("scoped_view")), ("type", scoped_view_ast_json(v))]),
+  .PScopedFn(ps, ret, effs) => obj([
+    ("mode", j.quote("scoped_fn")),
+    ("params", arr(ps, param_ty_ast_json)),
+    ("ret", ty_ast_json(ret)),
+    ("effects", arr(effs.items, e => j.quote(eff_name(e))))
+  ])
+}
+
+fn prim_ast(name: String) -> String / {} =
+  obj([("kind", j.quote("prim")), ("name", j.quote(name))])
+
+fn app_ast(ctor: String, args: List[t.Ty]) -> String / {} =
+  obj([("kind", j.quote("builtin")), ("name", j.quote(ctor)), ("args", arr(args, ty_ast_json))])
+
+fn ty_ast_json(ty: t.Ty) -> String / {} = match ty {
+  .TUnit => prim_ast("Unit"),
+  .TBool => prim_ast("Bool"),
+  .TInt => prim_ast("Int"),
+  .TFloat => prim_ast("Float"),
+  .TRune => prim_ast("Rune"),
+  .TString => prim_ast("String"),
+  .TBytes => prim_ast("Bytes"),
+  .TRange => prim_ast("Range"),
+  .TFailure => prim_ast("Failure"),
+  .TNever => prim_ast("Never"),
+  .TVar(name) => obj([("kind", j.quote("var")), ("name", j.quote(name))]),
+  .TOption(x) => app_ast("Option", [x]),
+  .TResult(ok, err) => app_ast("Result", [ok, err]),
+  .TTuple(items) => obj([("kind", j.quote("tuple")), ("items", arr(items, ty_ast_json))]),
+  .TList(x) => app_ast("List", [x]),
+  .TSet(x) => app_ast("Set", [x]),
+  .TMap(k, v) => app_ast("Map", [k, v]),
+  .TMutList(x) => app_ast("MutList", [x]),
+  .TMutSet(x) => app_ast("MutSet", [x]),
+  .TMutMap(k, v) => app_ast("MutMap", [k, v]),
+  .TAtomic(x) => app_ast("Atomic", [x]),
+  .TMutex(x) => app_ast("Mutex", [x]),
+  .TChannel(x) => app_ast("Channel", [x]),
+  .TTask(x) => app_ast("Task", [x]),
+  .TNominal(key, args) => {
+    let parts = symbol.symbol_components(key)
+    let (pkg, ver, mod_name, local) = if parts.len >= 3 {
+      (j.quote(parts[0]), j.quote(parts[1]), j.quote(parts[2..<(parts.len - 1)].join(".")), j.quote(parts[parts.len - 1]))
+    } else {
+      ("null", "null", "null", j.quote(key))
+    }
+    obj([
+      ("kind", j.quote("nominal")),
+      ("key", j.quote(key)),
+      ("package", pkg),
+      ("version", ver),
+      ("module", mod_name),
+      ("name", local),
+      ("args", arr(args, ty_ast_json))
+    ])
+  },
+  .TFn(sendable, ps, ret, effs) => obj([
+    ("kind", j.quote("fn")),
+    ("sendable", sendable.to_string()),
+    ("params", arr(ps, param_ty_ast_json)),
+    ("ret", ty_ast_json(ret)),
+    ("effects", arr(effs.items, e => j.quote(eff_name(e))))
+  ])
+}
+
+fn iface_ref_json(r: t.IfaceRef) -> String / {} =
+  obj([
+    ("iface", j.quote(r.ir_name)),
+    ("identity", symbol_identity_json(r.ir_name)),
+    ("args", arr(r.ir_args, ty => j.quote(t.show_ty(ty)))),
+    ("args_ast", arr(r.ir_args, ty_ast_json))
+  ])
+
+fn req_json(r: t.Req) -> String / {} =
+  obj([
+    ("iface", iface_ref_json(r.req_iface)),
+    ("subject", j.quote(t.show_ty(r.req_subject))),
+    ("subject_ast", ty_ast_json(r.req_subject))
+  ])
+
+fn sig_param_json(p: sig.SigParam) -> String / {} = match p {
+  .SPVal(name, pt) => obj([
+    ("kind", j.quote("val")),
+    ("name", j.quote(name)),
+    ("type", j.quote(t.show_param_ty(pt))),
+    ("type_ast", param_ty_ast_json(pt))
+  ]),
+  .SPUsing(name, req) => obj([
+    ("kind", j.quote("using")),
+    ("name", j.quote(name)),
+    ("req", req_json(req))
+  ])
+}
+
+fn sig_fn_json(key: String, f: sig.SigFn) -> String / {} {
+  let wh = arr(f.sf_where, w => obj([("name", j.quote(w.0)), ("req", req_json(w.1))]))
+  let effs = arr(f.sf_effs.items, e => j.quote(eff_name(e)))
+  obj([
+    ("key", j.quote(key)),
+    ("name", j.quote(f.sf_name)),
+    ("unsafe", f.sf_unsafe.to_string()),
+    ("has_self", f.sf_has_self.to_string()),
+    ("tparams", arr(f.sf_tparams, tparam_json)),
+    ("params", arr(f.sf_params, sig_param_json)),
+    ("ret", j.quote(t.show_ty(f.sf_ret))),
+    ("ret_ast", ty_ast_json(f.sf_ret)),
+    ("where", wh),
+    ("effects", effs),
+    ("key_params", arr(f.sf_key_params, j.quote))
+  ])
+}
+
+fn sig_field_json(f: sig.SigField) -> String / {} =
+  obj([
+    ("name", j.quote(f.name)),
+    ("mutable", f.is_mut.to_string()),
+    ("type", j.quote(t.show_ty(f.typ))),
+    ("type_ast", ty_ast_json(f.typ))
+  ])
+
+fn sig_case_json(c: sig.SigEnumCase) -> String / {} =
+  obj([("name", j.quote(c.name)), ("fields", arr(c.fields, sig_field_json))])
+
+fn tparam_bounds(tps: List[(String, t.CapBound)]) -> Map[String, t.CapBound] / {} =
+  Map[String, t.CapBound].build { out =>
+    tps.for_each(p => ignore(out.insert(p.0, p.1)))
+  }
+
+fn sig_nominal_json(cat: t.Catalog, n: sig.SigNominal) -> String / {} {
+  let (kind, fields_json, cases_json) = match n.sn_kind {
+    .SKRecord(fs) => ("record", if n.sn_opaque { "null" } else { arr(fs, sig_field_json) }, "null"),
+    .SKClass(fs) => ("class", if n.sn_opaque { "null" } else { arr(fs, sig_field_json) }, "null"),
+    .SKEnum(cs) => ("enum", "null", if n.sn_opaque { "null" } else { arr(cs, sig_case_json) })
+  }
+  let bounds = tparam_bounds(n.sn_tparams)
+  let self_ty = t.Ty.TNominal(n.sn_key, n.sn_tparams.map(p => t.Ty.TVar(p.0)))
+  let is_data = cap.is_data(cat, bounds, self_ty)
+  let is_sendable = cap.is_sendable(cat, bounds, self_ty)
+  let structural_eq = cap.is_equatable(cat, bounds, self_ty)
+  let methods = arr(n.sn_methods, pair => sig_fn_json("${n.sn_key}.${pair.0}", pair.1))
+  obj([
+    ("key", j.quote(n.sn_key)),
+    ("identity", symbol_identity_json(n.sn_key)),
+    ("name", j.quote(n.sn_name)),
+    ("kind", j.quote(kind)),
+    ("opaque", n.sn_opaque.to_string()),
+    ("is_data", is_data.to_string()),
+    ("is_sendable", is_sendable.to_string()),
+    ("structural_eq", structural_eq.to_string()),
+    ("tparams", arr(n.sn_tparams, tparam_json)),
+    ("conforms", arr(n.sn_conforms, iface_ref_json)),
+    ("fields", fields_json),
+    ("cases", cases_json),
+    ("methods", methods)
+  ])
+}
+
+fn sig_iface_json(i: sig.SigIface) -> String / {} =
+  obj([
+    ("key", j.quote(i.si_key)),
+    ("identity", symbol_identity_json(i.si_key)),
+    ("name", j.quote(i.si_name)),
+    ("tparams", arr(i.si_tparams, tparam_json)),
+    ("methods", arr(i.si_methods, pair => sig_fn_json("${i.si_key}.${pair.0}", pair.1)))
+  ])
+
+fn sig_witness_json(w: sig.SigWitness) -> String / {} {
+  let wh = arr(w.sw_where, item => obj([("name", j.quote(item.0)), ("req", req_json(item.1))]))
+  obj([
+    ("key", j.quote(w.sw_key)),
+    ("name", j.quote(w.sw_name)),
+    ("tparams", arr(w.sw_tparams, tparam_json)),
+    ("iface", iface_ref_json(w.sw_iface)),
+    ("target", j.quote(t.show_ty(w.sw_target))),
+    ("target_ast", ty_ast_json(w.sw_target)),
+    ("where", wh),
+    ("methods", arr(w.sw_methods, pair => sig_fn_json("${w.sw_key}.${pair.0}", pair.1)))
+  ])
+}
+
+fn sig_ext_json(e: sig.SigExt) -> String / {} =
+  obj([
+    ("key", j.quote(e.sx_key)),
+    ("name", j.quote(e.sx_name)),
+    ("tparams", arr(e.sx_tparams, tparam_json)),
+    ("target", j.quote(t.show_ty(e.sx_target))),
+    ("target_ast", ty_ast_json(e.sx_target)),
+    ("methods", arr(e.sx_methods, pair => sig_fn_json("${e.sx_key}.${pair.0}", pair.1)))
+  ])
+
+fn sig_constraint_json(c: sig.SigConstraint) -> String / {} =
+  obj([
+    ("key", j.quote(c.sc_key)),
+    ("name", j.quote(c.sc_name)),
+    ("param", j.quote(c.sc_param)),
+    ("reqs", arr(c.sc_reqs, req_json))
+  ])
+
+fn sig_const_json(c: sig.SigConst) -> String / {} =
+  obj([
+    ("key", j.quote(c.sk_key)),
+    ("name", j.quote(c.sk_name)),
+    ("type", j.quote(t.show_ty(c.sk_ty))),
+    ("type_ast", ty_ast_json(c.sk_ty))
+  ])
+
+fn pub_sig_json(cat: t.Catalog, ps: sig.PubSig) -> String / {} {
+  let subs = arr(ps.ps_submodules, pair => obj([
+    ("alias", j.quote(pair.0)),
+    ("module", j.quote(pair.1.ps_mod_path.join("."))),
+    ("pub_sig_digest", j.quote(fp.pub_sig_digest(pair.1)))
+  ]))
+  obj([
+    ("nominals", arr(ps.ps_nominals, n => sig_nominal_json(cat, n))),
+    ("interfaces", arr(ps.ps_ifaces, sig_iface_json)),
+    ("witnesses", arr(ps.ps_witnesses, sig_witness_json)),
+    ("extensions", arr(ps.ps_extensions, sig_ext_json)),
+    ("constraints", arr(ps.ps_constraints, sig_constraint_json)),
+    ("functions", arr(ps.ps_fns, pair => sig_fn_json(pair.0, pair.1))),
+    ("consts", arr(ps.ps_consts, sig_const_json)),
+    ("submodules", subs)
+  ])
+}
+
+fn unsafe_site_json(u: snap.UnsafeSite) -> String / {} =
+  obj([
+    ("kind", j.quote(u.us_kind)),
+    ("owner", j.quote(u.us_owner)),
+    ("target", opt_str(u.us_target)),
+    ("at", j.span(u.us_at))
+  ])
+
+fn call_edge_json(e: snap.CallGraphEdge) -> String / {} =
+  obj([
+    ("src", j.quote(e.cge_src)),
+    ("dst", opt_str(e.cge_dst)),
+    ("kind", j.quote(e.cge_kind)),
+    ("unknown_reachability", e.cge_unknown_reachability.to_string()),
+    ("at", j.span(e.cge_at))
+  ])
+
+fn module_json(cm: checker.CheckedModule) -> String / {} {
+  let ps = cm.cm_pub_sig
+  obj([
+    ("package", j.quote(ps.ps_pkg_name)),
+    ("version", j.quote(ps.ps_pkg_version)),
+    ("module", j.quote(ps.ps_mod_path.join("."))),
+    ("pub_sig_digest", j.quote(fp.pub_sig_digest(ps))),
+    ("internal_sig_digest", j.quote(fp.internal_sig_digest(ps.ps_pkg_name, ps.ps_pkg_version, cm.cm_internal_sig))),
+    ("public_api", pub_sig_json(cm.cm_checked.chk_catalog, ps)),
+    ("unsafe_inventory", arr(cm.cm_unsafe_inventory, unsafe_site_json)),
+    ("call_graph", arr(cm.cm_call_graph, call_edge_json))
+  ])
+}
+
+fn ty_owner_name(t: ir.IrTy) -> String / {} = match t {
+  .TNominal(name, _) => name,
+  .TScopedMut(inner) => ty_owner_name(inner),
+  .TBytes => "Bytes",
+  .TList(_) => "List",
+  .TSet(_) => "Set",
+  .TMap(_, _) => "Map",
+  .TMutList(_) => "MutList",
+  .TMutSet(_) => "MutSet",
+  .TMutMap(_, _) => "MutMap",
+  _ => "<other>"
+}
+
+fn owner_sites_json(p: ir.Program) -> String / Mut {
+  let sites = MutList[String].new()
+  let mut fi = 0
+  while fi < p.functions.len {
+    let f = p.functions[fi]
+    let slot_tys = MutMap[Int, ir.IrTy].new()
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut pi = 0
+      while pi < b.params.len {
+        ignore(slot_tys.insert(b.params[pi].0, b.params[pi].1))
+        pi = pi + 1
+      }
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        ignore(slot_tys.insert(ins.dst, ins.ty))
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let site: Option[(String, String, Option[String])] = match ins.op {
+          .Construct(owner) => .Some((owner, "Construct", .None)),
+          .Variant(owner, tag) => .Some((owner, "Variant", .Some(tag))),
+          .Copy(fields) => .Some((ty_owner_name(ins.ty), "Copy", .Some(fields.join(",")))),
+          .BuilderFreeze => .Some((ty_owner_name(ins.ty), "BuilderFreeze", .None)),
+          .FieldSet(field) => {
+            let owner = if ins.args.len > 0 {
+              match slot_tys.get(ins.args[0]) {
+                .Some(rt) => ty_owner_name(rt),
+                .None => "<unknown>"
+              }
+            } else { "<unknown>" }
+            .Some((owner, "FieldSet", .Some(field)))
+          },
+          _ => .None
+        }
+        match site {
+          .Some((owner, op_name, detail)) => {
+            sites.push(obj([
+              ("owner", j.quote(owner)),
+              ("op", j.quote(op_name)),
+              ("detail", opt_str(detail)),
+              ("func", j.quote(f.name)),
+              ("block", b.label.to_string()),
+              ("dst", ins.dst.to_string()),
+              ("at", j.span(ins.at))
+            ]))
+          },
+          .None => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    fi = fi + 1
+  }
+  "[${sites.snapshot().join(",")}]"
+}
+
+fn impl_digests_json(pre: ir.Program, post: ir.Program) -> String / Mut {
+  let post_map = MutMap[String, String].new()
+  let mut i = 0
+  while i < post.functions.len {
+    let f = post.functions[i]
+    ignore(post_map.insert(f.name, blake256.hash_string(ir_dump.dump_func(f))))
+    i = i + 1
+  }
+  let items = MutList[String].new()
+  i = 0
+  while i < pre.functions.len {
+    let f = pre.functions[i]
+    let pre_d = blake256.hash_string(ir_dump.dump_func(f))
+    let (post_json, changed) = match post_map.get(f.name) {
+      .Some(pd) => (j.quote(pd), pd != pre_d),
+      .None => ("null", true)
+    }
+    items.push(obj([
+      ("name", j.quote(f.name)),
+      ("pre_opt_digest", j.quote(pre_d)),
+      ("post_opt_digest", post_json),
+      ("changed", changed.to_string())
+    ]))
+    i = i + 1
+  }
+  "[${items.snapshot().join(",")}]"
+}
+
+fn opt_result_json(r: ov.FnResult) -> String / {} {
+  let (kind, bound, kind_detail): (String, String, Option[String]) = match r.fr_kind {
+    .DagExact => ("dag_exact", "null", .None),
+    .BoundedLoop(k) => ("bounded_loop", k.to_string(), .None),
+    .Skipped(reason) => ("skipped", "null", .Some(reason))
+  }
+  let (status, status_detail): (String, Option[String]) = match r.fr_status {
+    .Unsat => ("unsat", kind_detail),
+    .Sat(model) => ("sat", .Some(model)),
+    .Unknown(reason) => ("unknown", .Some(reason)),
+    .Skipped(reason) => ("skipped", .Some(reason))
+  }
+  obj([
+    ("func", j.quote(r.fr_func)),
+    ("kind", j.quote(kind)),
+    ("status", j.quote(status)),
+    ("bound", bound),
+    ("detail", opt_str(status_detail))
+  ])
+}
+
+pub fn render(cp: checker.CheckedProject, pre_opt: validate.Verified, post_opt: validate.Verified,
+    opt_enabled: Bool, verify_ran: Bool, loop_bound: Int,
+    verify_results: List[ov.FnResult]) -> String / Mut {
+  let pre_p = validate.program(pre_opt)
+  let post_p = validate.program(post_opt)
+  let mode = match cp.cp_entry_mode {
+    .EvalMode => "eval",
+    .CliMode => "cli"
+  }
+  let verify_json = obj([
+    ("enabled", opt_enabled.to_string()),
+    ("verified", verify_ran.to_string()),
+    ("loop_bound", if verify_ran { loop_bound.to_string() } else { "null" }),
+    ("results", arr(verify_results, opt_result_json))
+  ])
+  obj([
+    ("schema", j.quote(API_JSON_SCHEMA)),
+    ("entry_mode", j.quote(mode)),
+    ("entry_name", j.quote(pre_p.entry_name)),
+    ("modules", arr(cp.cp_modules, module_json)),
+    ("owner_sites", owner_sites_json(pre_p)),
+    ("impl_digests", impl_digests_json(pre_p, post_p)),
+    ("opt_verification", verify_json)
+  ])
+}

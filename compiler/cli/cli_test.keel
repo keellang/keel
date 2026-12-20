@@ -1,0 +1,256 @@
+package keel_compiler version "1.0.0"
+module cli.cli_test
+
+import package std module path
+import module cli.cli_args as a
+import module cli.runtime_json as json
+import module support.ordered_map as order
+import module pkg.mod_graph as graph
+import module pkg.resolved_graph as rg
+import module pkg.text
+import module pkg_host.git_transport as git
+import module check.checker
+import module check.test_check as tc
+import module ir.ir_source
+import module eval.ir_eval
+import module eval.eval_value as ev
+import module wasm.wasm_compile as wc
+import module wasm.wasm_runtime as wr
+import module llvm.llvm_compile as lc
+import module build.build_cache as bc
+import module build.incremental_build as build
+
+pub const wasm_error: String = "WASM engine lands in M5. Use native or --eval."
+
+fn collect(dir: String, files: MutList[String], active: MutSet[String]) -> Result[Unit, String] / {IO, Mut} {
+  if !git.is_dir(dir) { return .Ok(unit) }
+  let key = io.realpath(dir)?
+  if active.contains(key) { return .Err("recursive test directory: ${dir}") }
+  ignore(active.insert(key))
+  let names = io.read_dir(dir)?
+  let mut i = 0
+  while i < names.len {
+    let p = path.join(dir, names[i])
+    let b = names[i].bytes()
+    if git.is_dir(p) { collect(p, files, active)? }
+    else if b.len >= 10 && b[b.len - 10..<b.len] == b"_test.keel" && a.file(p) { files.push(p) }
+    i = i + 1
+  }
+  ignore(active.remove(key))
+  .Ok(unit)
+}
+
+fn normalized(p: String) -> String / {} {
+  let s = text.split(p, 92).join("/").bytes()
+  let mut i = 0
+  while i + 2 < s.len && s[i..<i + 2] == b"./" { i = i + 2 }
+  text.decode(s[i..<s.len])
+}
+
+fn relative(ws: String, p: String) -> String / {} {
+  let prefix = normalized(ws).concat("/").bytes()
+  let b = normalized(p).bytes()
+  if b.len >= prefix.len && b[0..<prefix.len] == prefix { return text.decode(b[prefix.len..<b.len]) }
+  path.basename(p)
+}
+
+pub fn discover_test_files(ws: String, src: String) -> Result[List[(String, Bool)], String] / {IO, Mut} {
+  let local = MutList[String].new()
+  let integration = MutList[String].new()
+  let active = MutSet[String].new()
+  collect(src, local, active)?
+  collect(path.join(ws, "tests"), integration, active)?
+  .Ok(List[(String, Bool)].build { out =>
+    order.sort_pairs(git.snapshot(local).map(p => (relative(ws, p), p))).for_each(pair => out.push((pair.1, false)))
+    order.sort_pairs(git.snapshot(integration).map(p => (relative(ws, p), p))).for_each(pair => out.push((pair.1, true)))
+  })
+}
+
+pub fn root_module(cp: checker.CheckedProject) -> Result[checker.CheckedModule, String] / {} {
+  let mut i = 0
+  while i < cp.cp_modules.len {
+    if cp.cp_modules[i].cm_id == cp.cp_graph.mg_root_mod { return .Ok(cp.cp_modules[i]) }
+    i = i + 1
+  }
+  .Err("missing root module in project graph")
+}
+
+pub fn load_and_validate(ws: String, resolved: Option[rg.ResolvedGraph], p: String, integration: Bool) -> Result[(checker.CheckedProject, List[tc.TestCase]), String] / {IO, Mut} {
+  let g = if integration { graph.load_test_integration(ws, p, .None, resolved) }
+          else { graph.load_test_unit(ws, p, .None, resolved) }
+  let cp = a.report(checker.check_project(a.report(g)?, .EvalMode, "main"))?
+  let root = root_module(cp)?
+  let cases = a.report(tc.collect_and_validate(root.cm_id, root.cm_desugared, root.cm_pub_sig, root.cm_internal_sig))?
+  .Ok((cp, cases))
+}
+
+fn passed(test: tc.TestCase, shown: String) -> Bool / {} {
+  let s = git.trim(shown)
+  test.tc_ret == tc.TestRet.TestUnit || s == "Result.Ok(())" || s == ".Ok(unit)" || s == ".Ok(())"
+}
+
+fn number(frame: json.Json, name: String) -> String / {} = match json.obj_int(frame, name) {
+  .Some(n) => "${n}", .None => "?"
+}
+
+fn details(obj: json.Json, status: String, shown: String) -> String / {} {
+  let lines = List[String].build { out =>
+    match status {
+      "ok" if match json.obj_str(obj, "value") { .Some(_) => true, .None => false } => out.push("result error: ${shown}"),
+      "panic" => match json.obj_get(obj, "failure") {
+        .Some(.Obj(fields)) => {
+          let failure = json.Json.Obj(fields)
+          out.push("panic: ${a.value(json.obj_str(failure, "primary"), "panic")}")
+          match fields.get("backtrace") {
+            .Some(.Arr(frames)) if frames.len > 0 => {
+              out.push("stack backtrace:")
+              let mut i = 0
+              while i < frames.len {
+                let frame = frames[i]
+                let name = match frame { .Obj(_) => a.value(json.obj_str(frame, "fn"), ""), _ => "<frame>" }
+                let src = a.value(json.obj_str(frame, "source"), "")
+                let where_at = if src == "" { "" } else { " (${src}:${number(frame, "line")}:${number(frame, "col")})" }
+                out.push("  #${i} ${name}${where_at}")
+                i = i + 1
+              }
+            },
+            _ => unit
+          }
+        },
+        _ => out.push("panic")
+      },
+      "" => out.push("missing status"),
+      _ => out.push("unexpected status: ${status}")
+    }
+    match json.obj_get(obj, "output") {
+      .Some(.Arr(events)) => events.for_each(event => match event {
+        .Arr(pair) if pair.len == 2 => match (pair[0], pair[1]) {
+          (.Str(stream), .Str(data)) => out.push("${stream}: ${git.trim(data)}"), _ => unit
+        },
+        _ => unit
+      }),
+      _ => unit
+    }
+  }
+  lines.join("\n  ")
+}
+
+fn native_failure(exe: String, test: tc.TestCase) -> Option[String] / IO {
+  let (_, stdout, stderr) = match lc.run_executable_json(exe, true, .Some(test.tc_symbol), [], .None) {
+    .Ok(v) => v, .Err(e) => return .Some(e)
+  }
+  let raw = match stdout.to_string() { .Ok(s) => s, .Err(_) => return .Some("invalid native runner JSON: invalid UTF-8") }
+  let obj = match json.parse(raw) {
+    .Ok(.Obj(fields)) => json.Json.Obj(fields),
+    result => {
+      let msg = match result {
+        .Err(e) => "invalid native runner JSON: ${e}", .Ok(_) => "native runner returned non-object JSON"
+      }
+      let err = match stderr.to_string() { .Ok(s) => git.trim(s), .Err(_) => "invalid UTF-8" }
+      return .Some("${msg}\n  stderr: ${err}")
+    }
+  }
+  let status = a.value(json.obj_str(obj, "status"), "")
+  let shown = a.value(json.obj_str(obj, "value"), "")
+  if status == "ok" && passed(test, shown) { return .None }
+  .Some(details(obj, status, shown))
+}
+
+fn show_case(rel: String, test: tc.TestCase, failure: Option[String]) -> Result[Int, String] / IO {
+  let label = "${rel}::${test.tc_local_name}"
+  match failure {
+    .None => { io.println("PASS ${label}")?; .Ok(1) },
+    .Some(detail) => { io.println("FAIL ${label}\n  ${detail}")?; .Ok(0) }
+  }
+}
+
+fn run_native_suite(rel: String, cp: checker.CheckedProject, cases: List[tc.TestCase],
+    debug: Bool, policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut} {
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = bc.create_staging_path(policy, "keel-test", suffix)?
+  defer { bc.remove_exe_with_sidecars(exe) }
+  match build.build_checked_project(policy, verify_cache, .None, .None, .None, false, debug, .ArchHost, runtime, exe, cp) {
+    .Err(e) => { io.println("FAIL ${rel}\n  compilation failed\n  ${e}")?; return .Ok(0) },
+    .Ok(_) => unit
+  }
+  let mut count = 0
+  let mut i = 0
+  while i < cases.len {
+    count = count + show_case(rel, cases[i], native_failure(exe, cases[i]))?
+    i = i + 1
+  }
+  .Ok(count)
+}
+
+fn run_eval_suite(rel: String, cp: checker.CheckedProject, cases: List[tc.TestCase]) -> Result[Int, String] / {IO, Mut, Async} {
+  let v = ir_source.lower_project(cp)?
+  let mut count = 0
+  let mut i = 0
+  while i < cases.len {
+    let test = cases[i]
+    // observe evaluates the program's constants before entering the selected test.
+    let outcome = await ir_eval.observe(v, test.tc_symbol, [], 4096, false)
+    match outcome.ctfe_error { .Some(msg) => return .Err(msg), .None => unit }
+    let failure: Option[String] = match outcome.result {
+      .Err(e) => .Some("panic: ${e.primary}"),
+      .Ok(x) => {
+        let shown = ev.show_value(x)
+        if passed(test, shown) { .None } else { .Some("result: ${shown}") }
+      }
+    }
+    count = count + show_case(rel, test, failure)?
+    i = i + 1
+  }
+  .Ok(count)
+}
+
+fn run_wasm_suite(rel: String, cp: checker.CheckedProject, cases: List[tc.TestCase]) -> Result[Int, String] / {IO, Mut} {
+  let v = ir_source.lower_project(cp)?
+  let bytes = wc.compile(v)?
+  let mut count = 0
+  let mut i = 0
+  while i < cases.len {
+    let test = cases[i]
+    let failure: Option[String] = match wr.run_bytes(bytes, .Some(test.tc_symbol), [], true) {
+      .RunPanic(f, _, _) => .Some("panic: ${f.primary}"),
+      .RunOk(shown, _, _) => if passed(test, shown) { .None } else { .Some("result: ${shown}") }
+    }
+    count = count + show_case(rel, test, failure)?
+    i = i + 1
+  }
+  .Ok(count)
+}
+
+pub fn run_tests(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
+    filter: Option[String], only_unit: Bool, only_integration: Bool, debug: Bool,
+    policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut, Async} {
+  let files = discover_test_files(ws, path.join(ws, a.load(ws)?.src_dir))?
+  let mut success = 0
+  let mut failed = 0
+  let mut filtered = 0
+  let mut i = 0
+  while i < files.len {
+    let (p, integration) = files[i]
+    i = i + 1
+    if (integration && only_unit) || (!integration && only_integration) { continue }
+    let rel = relative(ws, p)
+    let (checked, cases) = match load_and_validate(ws, resolved, p, integration) {
+      .Ok(v) => v,
+      .Err(e) => { io.println("FAIL ${rel}\n  ${text.split(e, 10)[0]}")?; failed = failed + 1; continue }
+    }
+    let selected = List[tc.TestCase].build { out => cases.for_each(test => if a.contains("${rel}::${test.tc_local_name}", a.value(filter, "")) { out.push(test) }) }
+    filtered = filtered + cases.len - selected.len
+    if selected.len == 0 { continue }
+    let cp = checked.copy(cp_entry_symbol = selected[0].tc_symbol)
+    let result = if engine == "--eval" { await run_eval_suite(rel, cp, selected) }
+                 else if engine == "--wasm" { run_wasm_suite(rel, cp, selected) }
+                 else { run_native_suite(rel, cp, selected, debug, policy, verify_cache, runtime) }
+    match result {
+      .Ok(n) => { success = success + n; failed = failed + selected.len - n },
+      .Err(e) => { io.println("FAIL ${rel}\n  ${e}")?; failed = failed + 1 }
+    }
+  }
+  let status = if failed == 0 { "ok" } else { "FAILED" }
+  io.println("test result: ${status}. ${success} passed; ${failed} failed; ${filtered} filtered out")?
+  .Ok(if failed == 0 { 0 } else { 1 })
+}

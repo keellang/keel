@@ -1,0 +1,169 @@
+package keel_compiler version "1.0.0"
+module ir.lower_context
+
+import module check.annotations as a
+import module check.checker_ctx as x
+import module check.types as t
+import module ir.ir
+import module ir.lower_cfg as cfg
+import module ir.lower_types as lt
+import module support.diag
+import module support.ordered_map as order
+import module syntax.ast
+
+pub record LocalDef(key: String, sig: t.FnSig, body: ast.Expr)
+pub record Program(
+  prefix: String, local_names: Map[String, String], locals: List[LocalDef],
+  cat: t.Catalog, notes: a.Annotations, functions: MutList[ir.Func], serial: x.Cell[Int]
+)
+
+// Numeric source offsets must retain numeric order when sorted as UTF-8.
+// All keys in one program refer to the same source file.
+fn offset(i: Int) -> String / {} {
+  let mut s = i.show()
+  while s.byte_len() < 19 { s = "0".concat(s) }
+  s
+}
+
+fn binding_order(name: String, at: diag.Span) -> String / {} =
+  "${name}#${offset(at.start)}#${offset(at.stop)}"
+
+pub fn create(prefix: String, cat: t.Catalog, notes: a.Annotations) -> Program / Mut {
+  // Name locals in source order. Emit their bodies in binding order, using
+  // the full declaration key from the checker, not its shorter signature span.
+  let defs = notes.locals.snapshot().entries().map(p => LocalDef(p.0, p.1.0, p.1.1))
+  let source = order.sort_pairs(defs.map(d => ("${offset(d.sig.fs_at.start)}#${d.sig.fs_name}", d)))
+  let names = Map[String, String].build { out =>
+    let mut i = 0
+    while i < source.len {
+      let d = source[i].1
+      ignore(out.insert(d.key, "$local.${prefix}${i}.${d.sig.fs_name}"))
+      i = i + 1
+    }
+  }
+  let locals = order.sort_pairs(defs.map(d => (binding_order(d.sig.fs_name, d.sig.fs_at), d)))
+  Program(prefix, names, locals.map(p => p.1), cat, notes, MutList[ir.Func].new(), x.Cell(0))
+}
+
+pub fn fresh_name(p: Program, stem: String) -> String / Mut {
+  let i = p.serial.value
+  p.serial.value = i + 1
+  "$${stem}.${p.prefix}${i}"
+}
+
+pub enum Binding { Value(id: Int, ty: ir.IrTy), Local(key: a.Key) }
+pub record Env(names: Map[String, Binding], slots: Map[String, (Int, ir.IrTy)])
+pub record Loop(head: cfg.Target, exit: cfg.Target, saved: Int)
+pub record Ctx(
+  p: Program, b: cfg.Builder, env: Env, name: String, ret: ir.IrTy,
+  param_tys: List[ir.IrTy], guards: List[ir.Opcode], enclosing: Option[Loop], is_scoped: Bool
+)
+
+pub fn bind(env: Env, key: a.Key, value: (Int, ir.IrTy)) -> Env / {} =
+  Env(x.put(env.names, key.name, Binding.Value(value.0, value.1)),
+      x.put(env.slots, a.binding_key(key), value))
+
+pub fn local(env: Env, key: a.Key) -> Env / {} =
+  env.copy(names = x.put(env.names, key.name, Binding.Local(key)))
+
+pub fn slot(env: Env, key: a.Key) -> Result[(Int, ir.IrTy), cfg.Flow] / {} =
+  match env.slots.get(a.binding_key(key)) {
+    .Some(v) => .Ok(v),
+    .None => .Err(.Rejected(x.error("E_CAPTURE",
+      "call before captured binding '${key.name}' is initialized", "binding", key.at)))
+  }
+
+pub fn expr_ty(c: Ctx, e: ast.Expr) -> ir.IrTy / Mut =
+  lt.param(x.get(c.p.notes.types.get(a.expr_key(e))))
+
+pub fn pat_ty(c: Ctx, p: ast.Pattern) -> ir.IrTy / Mut =
+  lt.ty(x.get(c.p.notes.patterns.get(a.span_key(p.pat_at))))
+
+pub fn emit(c: Ctx, at: diag.Span, ty: ir.IrTy, op: ir.Opcode, args: List[Int]) -> Int / Mut =
+  cfg.emit(c.b, at, ty, op, args)
+
+pub fn unit_value(c: Ctx, at: diag.Span) -> Int / Mut = emit(c, at, .TUnit, .Lit(.LUnit), [])
+
+pub fn unwind(c: Ctx, at: diag.Span, saved: Int) -> Unit / Mut {
+  let mut i = c.guards.len
+  while i > saved {
+    i = i - 1
+    ignore(emit(c, at, .TUnit, c.guards[i], []))
+  }
+}
+
+fn captures(p: Program, body: ast.Expr) -> List[a.Key] / Mut =
+  x.fallback(p.notes.captures.get(a.expr_key(body)), [])
+
+// Recursive local functions share the transitive set of captured values.
+// A local function itself never occupies a slot.
+fn visit(p: Program, body: ast.Expr, seen: MutSet[String], out: MutList[(String, a.Key)]) -> Unit / Mut {
+  let keys = captures(p, body)
+  let mut i = 0
+  while i < keys.len {
+    let key = keys[i]
+    let id = a.binding_key(key)
+    if !seen.contains(id) {
+      ignore(seen.insert(id))
+      match p.notes.locals.get(id) {
+        .Some((_, child)) => visit(p, child, seen, out),
+        .None => out.push((binding_order(key.name, key.at), key))
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn capture_keys(p: Program, body: ast.Expr) -> List[a.Key] / Mut {
+  let out = MutList[(String, a.Key)].new()
+  visit(p, body, MutSet[String].new(), out)
+  order.sort_pairs(out.snapshot()).map(pair => pair.1)
+}
+
+pub fn capture_type(p: Program, key: a.Key) -> ir.IrTy / Mut =
+  match x.get(p.notes.bindings.get(a.binding_key(key))) {
+    .Immutable(pt) => lt.param(pt),
+    .Mutable(ty) => .TCell(lt.ty(ty)),
+    .Witness(req) => lt.evidence(req)
+  }
+
+pub fn captured_env(p: Program, body: ast.Expr, keys: List[a.Key], params: List[(Int, ir.IrTy)]) -> Env / Mut {
+  let slots = Map[String, (Int, ir.IrTy)].build { out =>
+    let mut i = 0
+    while i < keys.len {
+      ignore(out.insert(a.binding_key(keys[i]), params[i]))
+      i = i + 1
+    }
+  }
+  let mut env = Env(x.empty[Binding](), slots)
+  let direct = captures(p, body)
+  let mut i = 0
+  while i < direct.len {
+    let key = direct[i]
+    let id = a.binding_key(key)
+    if p.local_names.contains(id) {
+      env = local(env, key)
+    } else {
+      let v = x.get(slots.get(id))
+      env = env.copy(names = x.put(env.names, key.name, Binding.Value(v.0, v.1)))
+    }
+    i = i + 1
+  }
+  env
+}
+
+pub fn effects(p: Program, body: ast.Expr) -> List[String] / Mut =
+  lt.effects(x.get(p.notes.effects.get(a.expr_key(body))))
+
+pub fn evidence(c: Ctx, at: diag.Span, ev: a.Evidence) -> Result[Int, cfg.Flow] / Mut = match ev {
+  .Lexical(key) => .Ok(slot(c.env, key)?.0),
+  .Instance(iface, owner, _, deps) => {
+    let args = MutList[Int].new()
+    let mut i = 0
+    while i < deps.len {
+      args.push(evidence(c, at, deps[i])?)
+      i = i + 1
+    }
+    .Ok(emit(c, at, .TEvidence(iface), .EvidenceMake(owner), args.snapshot()))
+  }
+}

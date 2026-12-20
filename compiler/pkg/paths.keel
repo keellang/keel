@@ -1,0 +1,226 @@
+package keel_compiler version "1.0.0"
+module pkg.paths
+
+import package std module path
+import module support.diag
+import module pkg.text
+
+fn slashes(value: String) -> String / {} {
+  let raw = value.bytes()
+  text.decode(Bytes.build { out =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      out.push_byte(if c == 92 { 47 } else { c })
+      i = i + 1
+    }
+  })
+}
+
+pub fn lower(value: String) -> String / {} {
+  let raw = value.bytes()
+  text.decode(Bytes.build { out =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+      i = i + 1
+    }
+  })
+}
+
+fn drive(s: String) -> Bool / {} = s.byte_len() >= 2 && s.bytes()[1] == 58
+
+fn unc(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  raw.len >= 3 && raw[0] == 47 && raw[1] == 47 && raw[2] != 47
+}
+
+pub fn canonical(s: String) -> String / {} =
+  if drive(s) || unc(s) { lower(s) } else { s }
+
+pub fn parent(s: String) -> String / {} {
+  if drive(s) && s.byte_len() == 3 && s.bytes()[2] == 47 { return s }
+  let dir = path.dirname(s)
+  if drive(dir) && dir.byte_len() == 2 { return dir.concat("/") }
+  if unc(s) && text.split(s, 47).len <= 4 { return s }
+  dir
+}
+
+fn start_dir(base: String, rel: String, parts: List[String]) -> (String, Int) / {} {
+  if unc(rel) && parts.len >= 4 {
+    return ("//${parts[2]}/${parts[3]}", 4)
+  }
+  if drive(rel) && rel.byte_len() > 2 && rel.bytes()[2] == 47 {
+    return (parts[0].concat("/"), 1)
+  }
+  if parts[0] == "" && rel != "" { return ("/", 1) }
+  (base, 0)
+}
+
+// A pure single-file parse has no working directory. Fold components
+// lexically, keeping a relative source relative to the caller.
+pub fn single(source: String) -> (String, String) / {} {
+  let file = slashes(source)
+  let name = path.basename(file).bytes()
+  let stop = name.len - 5
+  let stem = if stop > 0 && name[stop..<name.len] == b".keel" {
+    text.decode(name[0..<stop])
+  } else { "<single>" }
+  let dir = parent(file)
+  let parts = text.split(dir, 47)
+  let (base, first) = start_dir(".", dir, parts)
+  let mut result = base
+  let mut i = first
+  while i < parts.len {
+    let part = parts[i]
+    if part == ".." && result != "." && path.basename(result) != ".." {
+      result = parent(result)
+    } else if part != "" && part != "." {
+      result = if result == "." { part } else { path.join(result, part) }
+    }
+    i = i + 1
+  }
+  (canonical(result), stem)
+}
+
+fn is_dir(file: String) -> Bool / IO = match io.metadata(file) {
+  .Ok(("dir", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(file) {
+    .Ok(target) => match io.metadata(target) { .Ok(("dir", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+fn physical(dir: String) -> String / IO = match io.realpath(dir) {
+  .Ok(resolved) => if io.platform().0 == "windows" { slashes(resolved) } else { resolved },
+  .Err(_) => dir
+}
+
+// Resolve each directory before '..' so a link to a directory outside
+// this package follows the physical parent, even on Windows.
+pub fn resolve(base: String, raw: String) -> String / IO {
+  let rel = if io.platform().0 == "windows" { slashes(raw) } else { raw }
+  let parts = text.split(rel, 47)
+  let (root, first) = start_dir(base, rel, parts)
+  let mut dir = root
+  let mut i = first
+  while i < parts.len {
+    let part = parts[i]
+    if part == ".." {
+      dir = parent(physical(dir))
+    } else if part != "" && part != "." {
+      dir = path.join(dir, part)
+    }
+    i = i + 1
+  }
+  if is_dir(dir) { return physical(dir) }
+  path.join(physical(parent(dir)), path.basename(dir))
+}
+
+pub fn working_dir() -> Result[String, diag.Diag] / IO = match io.current_dir() {
+  .Ok(dir) => .Ok(physical(dir)),
+  .Err(e) => .Err(diag.Diag("E_MANIFEST", "cannot get working directory: ${e}", []))
+}
+
+pub fn manifest_file(dir: String, dependency: Bool) -> String / IO {
+  if is_dir(dir) || (dependency && path.basename(dir) != "keel.toml") {
+    return path.join(dir, "keel.toml")
+  }
+  dir
+}
+
+fn has_manifest(dir: String) -> Bool / IO = match io.metadata(path.join(dir, "keel.toml")) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => !is_dir(path.join(dir, "keel.toml")),
+  _ => false
+}
+
+pub fn builtin_std(cwd: String, std_dir: Option[String]) -> Result[String, diag.Diag] / IO {
+  let configured: Option[String] = match std_dir {
+    .Some(_) => std_dir,
+    .None => match io.get_env("KEEL_STD_DIR") { .Ok(v) => v, .Err(_) => .None }
+  }
+  match configured {
+    .Some(dir) if dir != "" => {
+      let base = resolve(cwd, dir)
+      if has_manifest(base) { return .Ok(path.join(base, "keel.toml")) }
+      return .Err(diag.Diag("E_MANIFEST", "missing builtin std manifest in KEEL_STD_DIR: ${dir}", []))
+    },
+    _ => ()
+  }
+  match io.executable_path() {
+    .Ok(exe) => {
+      let mut dir = parent(resolve(cwd, exe))
+      let mut depth = 0
+      while depth < 8 {
+        let local = path.join(dir, "std")
+        let share = path.join(dir, "share/keel/std")
+        if has_manifest(local) { return .Ok(path.join(physical(local), "keel.toml")) }
+        if has_manifest(share) { return .Ok(path.join(physical(share), "keel.toml")) }
+        let next = parent(dir)
+        if next == dir { break }
+        dir = next
+        depth = depth + 1
+      }
+    },
+    .Err(_) => ()
+  }
+  .Err(diag.Diag("E_MANIFEST",
+    "builtin std package not found (expected toolchain std/keel.toml or KEEL_STD_DIR)", []))
+}
+
+// Retain the manifest's src_dir spelling in diagnostics, even for ".".
+pub fn display(root: String, src: String, parts: List[String], win: Bool) -> String / {} {
+  let sep = if win { "\\" } else { "/" }
+  let prefix = if root.bytes()[root.byte_len() - 1] == 47 {
+    root
+  } else { root.concat(sep) }
+  let last = src.bytes()[src.byte_len() - 1]
+  let middle = if last == 47 || (win && last == 92) { src } else { src.concat(sep) }
+  "${prefix}${middle}${parts.join(sep)}.keel"
+}
+
+// Case-insensitive filesystems can open a differently cased name. Check
+// both the leaf and its directories against the actual directory entries.
+fn verify_casing(root: String, parts: List[String]) -> Result[Unit, diag.Diag] / IO {
+  let mut dir = root
+  let mut i = 0
+  while i < parts.len {
+    let leaf = i + 1 == parts.len
+    let name = if leaf { parts[i].concat(".keel") } else { parts[i] }
+    match io.read_dir(dir) {
+      .Ok(entries) => {
+        let mut j = 0
+        let mut mismatch = false
+        let folded = lower(name)
+        while j < entries.len {
+          if entries[j] == name { mismatch = false; break }
+          if lower(entries[j]) == folded { mismatch = true }
+          j = j + 1
+        }
+        if mismatch {
+          let kind = if leaf { "file" } else { "directory" }
+          return .Err(diag.Diag("E_MODULE_PATH", "module ${kind} casing mismatch for ${parts.join(".")}", []))
+        }
+      },
+      .Err(_) => ()
+    }
+    dir = path.join(dir, name)
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn read_module(src: String, parts: List[String], file: String, win: Bool) -> Result[Bytes, diag.Diag] / IO {
+  if win { verify_casing(src, parts)? }
+  let target = path.join(src, parts.join("/").concat(".keel"))
+  match io.read_file_bytes(target) {
+    .Ok(source) => {
+      if !win { verify_casing(src, parts)? }
+      .Ok(source)
+    },
+    .Err(_) => .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
+  }
+}

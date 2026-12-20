@@ -1,0 +1,153 @@
+package keel_compiler version "1.0.0"
+module build.opt_verify
+
+import module ir.ir_validate
+import module ir.ir_smt as smt
+import module pkg.text
+
+pub enum Z3Status { Unsat, Sat(model: String), Unknown(reason: String), Skipped(reason: String) }
+pub record FnResult(fr_func: String, fr_kind: smt.ObligationKind, fr_status: Z3Status)
+
+fn space(x: Int) -> Bool / {} = x == 32 || x == 9 || x == 10 || x == 12 || x == 13
+
+fn trim(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut start = 0
+  let mut stop = b.len
+  while start < stop && space(b[start]) { start = start + 1 }
+  while stop > start && space(b[stop - 1]) { stop = stop - 1 }
+  text.decode(b[start..<stop])
+}
+
+fn env(key: String) -> String / IO = match io.get_env(key) {
+  .Ok(.Some(value)) => trim(value), _ => ""
+}
+
+fn executable(path: String, win: Bool) -> Bool / IO {
+  let p = match io.realpath(path) { .Ok(file) => file, .Err(_) => return false }
+  match io.metadata(p) { .Ok(("file", _)) => unit, _ => return false }
+  if win { return true }
+  // Metadata exposes the file kind and size only. Check execute access
+  // without invoking a solver during PATH discovery.
+  let probe = match io.metadata("/bin/test") { .Ok(_) => "/bin/test", _ => "/usr/bin/test" }
+  match io.run_with(probe, ["-x", p], b"", [], .None, 0) {
+    .Ok((0, _, _)) => true, _ => false
+  }
+}
+
+pub fn find_z3() -> Result[String, String] / IO {
+  let win = io.platform().0 == "windows"
+  let primary = env("KEEL_Z3")
+  let key = if primary != "" { "KEEL_Z3" } else { "KEEL_Z3_BIN" }
+  let configured = if primary != "" { primary } else { env(key) }
+  if configured != "" {
+    if executable(configured, win) { return .Ok(configured) }
+    return .Err("${key} is not an executable file: ${configured}")
+  }
+  let dirs = text.split(env("PATH"), if win { 59 } else { 58 })
+  let exts = if win { ["", ".exe", ".cmd", ".bat"] } else { [""] }
+  let mut j = 0
+  while j < dirs.len {
+    let dir = trim(dirs[j])
+    if dir != "" {
+      let mut k = 0
+      while k < exts.len {
+        let path = "${dir}/z3${exts[k]}"
+        if executable(path, win) { return .Ok(path) }
+        k = k + 1
+      }
+    }
+    j = j + 1
+  }
+  .Err("z3 executable not found in PATH (install z3 or set KEEL_Z3)")
+}
+
+fn run_z3(z3: String, query: String, timeout_sec: Int) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let seconds = if timeout_sec < 1 { 1 } else { timeout_sec }
+  io.run_with(z3, ["-smt2", "-in"], query.bytes(), [], .None, seconds.saturating_mul(1000))
+}
+
+pub fn check_smt2(z3: String, smt2: String, timeout_sec: Int) -> Result[Z3Status, String] / IO {
+  let (code, raw, err) = match run_z3(z3, smt2, timeout_sec) {
+    .Err("timeout") => return .Ok(.Unknown("timeout")),
+    .Err(e) => return .Err("could not run ${z3}: ${e}"),
+    .Ok(result) => result
+  }
+  let stdout = trim(raw.to_string()?)
+  let stderr = trim(err.to_string()?)
+  let lines = List[String].build { out =>
+    text.split(stdout, 10).for_each(line => {
+      let s = trim(line)
+      if s != "" { out.push(s) }
+    })
+  }
+  if lines.len > 0 && code == 0 {
+    match lines[0] {
+      "unsat" => return .Ok(.Unsat),
+      "sat" => {
+        let (_, model, _) = run_z3(z3, smt2.concat("\n(get-model)\n"), timeout_sec)?
+        return .Ok(.Sat(trim(model.to_string()?)))
+      },
+      "unknown" => return .Ok(.Unknown(lines.join(" "))),
+      "timeout" => return .Ok(.Unknown("timeout")),
+      _ => unit
+    }
+  }
+  .Err("z3 exited ${code} with unexpected output:\nstdout: ${stdout}\nstderr: ${stderr}")
+}
+
+pub fn verify_obligation(z3: String, ob: smt.Obligation, timeout_sec: Int) -> Result[FnResult, String] / IO {
+  let name = ob.ob_func_name
+  let kind = ob.ob_kind
+  match kind {
+    .Skipped(reason) => return .Ok(FnResult(name, kind, .Skipped(reason))), _ => unit
+  }
+  let exact = match ob.ob_smt2 {
+    .Some(s) => s, .None => return .Ok(FnResult(name, kind, .Skipped("no smt2 emitted")))
+  }
+  match ob.ob_smt2_euf {
+    .Some(fast) => {
+      let limit = if timeout_sec < 5 { timeout_sec } else { 5 }
+      match check_smt2(z3, fast, limit) {
+        .Ok(.Unsat) => return .Ok(FnResult(name, kind, .Unsat)),
+        _ => unit
+      }
+    },
+    .None => unit
+  }
+  .Ok(FnResult(name, kind, check_smt2(z3, exact, timeout_sec)?))
+}
+
+pub fn verify_program(z3: String, src: ir_validate.Verified, dst: ir_validate.Verified,
+    timeout_sec: Int, loop_bound: Int, only_changed: Bool) -> Result[List[FnResult], String] / {IO, Mut} {
+  let obs = smt.emit_program_obligations(src, dst, loop_bound, only_changed)
+  let out = MutList[FnResult].new()
+  let mut j = 0
+  while j < obs.len {
+    out.push(verify_obligation(z3, obs[j], timeout_sec)?)
+    j = j + 1
+  }
+  .Ok(out.snapshot())
+}
+
+pub fn verify_strict(src: ir_validate.Verified, dst: ir_validate.Verified,
+    timeout_sec: Int, loop_bound: Int) -> Result[List[FnResult], String] / {IO, Mut} {
+  let z3 = match find_z3() {
+    .Err(e) => return .Err("E_OPT_VERIFY: ${e}"), .Ok(path) => path
+  }
+  let results = match verify_program(z3, src, dst, timeout_sec, loop_bound, true) {
+    .Err(e) => return .Err("E_OPT_VERIFY: ${e}"), .Ok(xs) => xs
+  }
+  let bad = List[String].build { out =>
+    results.for_each(item => {
+      let label = "${item.fr_func} (${smt.kind_to_string(item.fr_kind)})"
+      match item.fr_status {
+        .Sat(model) => out.push("SAT counterexample in ${label}:\n${model}"),
+        .Unknown(msg) => out.push("UNKNOWN in ${label}: ${msg}"),
+        .Unsat => unit, .Skipped(_) => unit
+      }
+    })
+  }
+  if bad.len == 0 { return .Ok(results) }
+  .Err("E_OPT_VERIFY: Z3 translation validation failed:\n".concat(bad.join("\n")))
+}

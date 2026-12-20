@@ -1,0 +1,276 @@
+package keel_compiler version "1.0.0"
+module pkg.overrides
+
+import module support.diag
+import module support.ordered_map
+import module pkg.manifest_edit as me
+import module pkg.text
+
+pub record Entry(ov_name: String, ov_path: String, ov_at: diag.Span)
+
+fn make_span(source: String, input_len: Int, line: Int, col: Int, start: Int, stop: Int) -> diag.Span / {} {
+  let s = if start < 0 { 0 } else if start > input_len { input_len } else { start }
+  let e = if s >= input_len { input_len }
+          else {
+            let m = if stop > s + 1 { stop } else { s + 1 }
+            if m > input_len { input_len } else { m }
+          }
+  diag.Span(source, s, e, line, col)
+}
+
+fn reject_at(source: String, input_len: Int, line: Int, col: Int, start: Int, stop: Int,
+             message: String) -> diag.Diag / {} =
+  diag.Diag("E_OVERRIDE", message, [("here", make_span(source, input_len, line, col, start, stop))])
+
+fn skip_space(b: Bytes, start: Int) -> Int / {} {
+  let mut k = start
+  while k < b.len && (b[k] == 32 || b[k] == 9 || b[k] == 13) { k = k + 1 }
+  k
+}
+
+fn trim_ws(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut a = 0
+  let mut z = b.len
+  while a < z && (b[a] == 32 || b[a] == 9 || b[a] == 13 || b[a] == 10 || b[a] == 12) { a = a + 1 }
+  while z > a && (b[z - 1] == 32 || b[z - 1] == 9 || b[z - 1] == 13 || b[z - 1] == 10 || b[z - 1] == 12) { z = z - 1 }
+  text.decode(b[a..<z])
+}
+
+fn uncomment(raw: Bytes) -> Bytes / {} {
+  let mut i = 0
+  let mut quoted = false
+  while i < raw.len {
+    if raw[i] == 34 { quoted = !quoted }
+    else if quoted && raw[i] == 92 { i = i + 1 }
+    else if !quoted && raw[i] == 35 { return raw[0..<i] }
+    i = i + 1
+  }
+  raw
+}
+
+fn is_bare(c: Int) -> Bool / {} =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+
+fn scan_bare_key(b: Bytes, start: Int) -> (String, Int) / {} {
+  let mut i = start
+  while i < b.len && is_bare(b[i]) { i = i + 1 }
+  (text.decode(b[start..<i]), i)
+}
+
+fn scan_string(source: String, input_len: Int, line: Int, line_offset: Int, base_col: Int,
+               b: Bytes, start: Int) -> Result[(String, Int), diag.Diag] / {} {
+  if start >= b.len || b[start] != 34 {
+    return .Err(reject_at(source, input_len, line, base_col + start, line_offset + start,
+                          line_offset + start + 1, "expected a quoted string"))
+  }
+  let mut err: Option[diag.Diag] = .None
+  let mut end_idx = start + 1
+  let out_bytes = Bytes.build { out =>
+    let mut i = start + 1
+    let mut done = false
+    while i < b.len && !done {
+      let c = b[i]
+      if c == 34 {
+        end_idx = i + 1
+        done = true
+      } else if c == 92 {
+        if i + 1 >= b.len {
+          err = .Some(reject_at(source, input_len, line, base_col + i, line_offset + i,
+                                line_offset + b.len, "unfinished escape"))
+          done = true
+        } else {
+          let next = b[i + 1]
+          match next {
+            34 => out.push_byte(34),
+            92 => out.push_byte(92),
+            110 => out.push_byte(10),
+            114 => out.push_byte(13),
+            116 => out.push_byte(9),
+            _ => {
+              let ch = text.decode(b[(i + 1)..<(i + 2)])
+              err = .Some(reject_at(source, input_len, line, base_col + i, line_offset + i,
+                                    line_offset + i + 2, "unsupported escape: \\${ch}"))
+              done = true
+            }
+          }
+          i = i + 2
+        }
+      } else if c < 32 || c == 127 {
+        err = .Some(reject_at(source, input_len, line, base_col + i, line_offset + i,
+                              line_offset + i + 1, "unescaped control character in string"))
+        done = true
+      } else {
+        out.push_byte(c)
+        i = i + 1
+      }
+    }
+    if !done {
+      err = .Some(reject_at(source, input_len, line, base_col + start, line_offset + start,
+                            line_offset + b.len, "unterminated string"))
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok((text.decode(out_bytes), end_idx))
+  }
+}
+
+pub fn parse(source: String, input: String) -> Result[List[Entry], diag.Diag] / {} {
+  let raw_all = input.bytes()
+  let input_len = raw_all.len
+  let raw_lines = text.split(input, 10)
+  let mut seen_table = false
+  let mut current_table = ""
+  let mut line_offset = 0
+  let mut err: Option[diag.Diag] = .None
+  let entries = List[Entry].build { out =>
+    ignore(Set[String].build { seen =>
+      let mut idx = 0
+      while idx < raw_lines.len {
+        match err { .Some(_) => break, .None => () }
+        let raw = raw_lines[idx].bytes()
+        let line_no = idx + 1
+        let unc = uncomment(raw)
+        let lead = skip_space(unc, 0)
+        let body = trim_ws(text.decode(unc))
+        if body != "" {
+          let line_start = line_offset
+          let line_stop = line_start + unc.len
+          if body.bytes()[0] == 91 {
+            if body != "[overrides]" {
+              err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                    line_stop, "unsupported table in overrides: ${body}"))
+            } else if seen_table {
+              err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                    line_stop, "reopened [overrides] table"))
+            } else {
+              seen_table = true
+              current_table = "overrides"
+            }
+          } else {
+            let mut eq = 0
+            while eq < unc.len && unc[eq] != 61 { eq = eq + 1 }
+            if eq == unc.len {
+              err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                    line_stop, "expected key = value"))
+            } else if !seen_table || current_table != "overrides" {
+              err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                    line_stop, "key outside [overrides] table"))
+            } else {
+              let key = trim_ws(text.decode(unc[0..<eq]))
+              let (name, key_stop) = scan_bare_key(key.bytes(), 0)
+              if name == "" || key_stop != key.byte_len() {
+                err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                      line_start + eq, "invalid override key"))
+              } else {
+                let rhs_off = eq + 1
+                let rhs = unc[rhs_off..<unc.len]
+                let rs = skip_space(rhs, 0)
+                if rs >= rhs.len || rhs[rs] != 123 {
+                  err = .Some(reject_at(source, input_len, line_no, rhs_off + rs + 1,
+                                        line_start + rhs_off + rs, line_stop,
+                                        "override requires { path = \"...\" }"))
+                } else {
+                  let ps = skip_space(rhs, rs + 1)
+                  let (pkey, after_key) = scan_bare_key(rhs, ps)
+                  if pkey != "path" {
+                    err = .Some(reject_at(source, input_len, line_no, rhs_off + ps + 1,
+                                          line_start + rhs_off + ps, line_start + rhs_off + after_key,
+                                          "unknown override field ${pkey}"))
+                  } else {
+                    let eqi = skip_space(rhs, after_key)
+                    if eqi >= rhs.len || rhs[eqi] != 61 {
+                      err = .Some(reject_at(source, input_len, line_no, rhs_off + eqi + 1,
+                                            line_start + rhs_off + eqi, line_stop,
+                                            "expected '=' after path field"))
+                    } else {
+                      let vs = skip_space(rhs, eqi + 1)
+                      match scan_string(source, input_len, line_no, line_start + rhs_off, rhs_off + 1, rhs, vs) {
+                        .Err(d) => { err = .Some(d) },
+                        .Ok((path, after_val)) => {
+                          let ci = skip_space(rhs, after_val)
+                          if ci >= rhs.len || rhs[ci] != 125 {
+                            err = .Some(reject_at(source, input_len, line_no, rhs_off + ci + 1,
+                                                  line_start + rhs_off + ci, line_stop,
+                                                  "expected closing }"))
+                          } else if skip_space(rhs, ci + 1) != rhs.len {
+                            err = .Some(reject_at(source, input_len, line_no, rhs_off + ci + 2,
+                                                  line_start + rhs_off + ci + 1, line_stop,
+                                                  "unexpected tokens after override table"))
+                          } else if path == "" {
+                            err = .Some(reject_at(source, input_len, line_no, rhs_off + vs + 1,
+                                                  line_start + rhs_off + vs, line_start + rhs_off + after_val,
+                                                  "empty override path"))
+                          } else if !seen.insert(name) {
+                            err = .Some(reject_at(source, input_len, line_no, lead + 1, line_start + lead,
+                                                  line_start + eq, "duplicate override ${name}"))
+                          } else {
+                            out.push(Entry(name, path, make_span(source, input_len, line_no, lead + 1,
+                                                                 line_start + lead, line_stop)))
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        line_offset = line_offset + raw.len + 1
+        idx = idx + 1
+      }
+    })
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(entries)
+  }
+}
+
+fn sort_entries(entries: List[Entry]) -> List[Entry] / {} {
+  let by_name = Map[String, Entry].build { out =>
+    entries.for_each(e => ignore(out.insert(e.ov_name, e)))
+  }
+  let keys = ordered_map.sort_strings(entries.map(e => e.ov_name))
+  List[Entry].build { out =>
+    let mut i = 0
+    while i < keys.len {
+      if i == 0 || keys[i] != keys[i - 1] {
+        match by_name.get(keys[i]) { .Some(e) => out.push(e), .None => () }
+      }
+      i = i + 1
+    }
+  }
+}
+
+pub fn serialize(entries: List[Entry]) -> String / {} {
+  let sorted = sort_entries(entries)
+  if sorted.len == 0 { return "" }
+  let lines = List[String].build { out =>
+    out.push("[overrides]")
+    sorted.for_each(e => out.push("${e.ov_name} = { path = ${me.toml_string(e.ov_path)} }"))
+  }
+  lines.join("\n").concat("\n")
+}
+
+pub fn upsert(entries: List[Entry], name: String, path: String) -> Result[List[Entry], diag.Diag] / {} {
+  if name == "" { return .Err(diag.Diag("E_OVERRIDE", "empty override name", [])) }
+  if path == "" { return .Err(diag.Diag("E_OVERRIDE", "empty override path", [])) }
+  let mut at = diag.Span("<overrides.upsert>", 0, 0, 1, 1)
+  entries.for_each(e => if e.ov_name == name { at = e.ov_at })
+  let next = List[Entry].build { out =>
+    entries.for_each(e => if e.ov_name != name { out.push(e) })
+    out.push(Entry(name, path, at))
+  }
+  .Ok(sort_entries(next))
+}
+
+pub fn remove(entries: List[Entry], name: String) -> Result[List[Entry], String] / {} {
+  let mut found = false
+  let rest = List[Entry].build { out =>
+    entries.for_each(e => if e.ov_name == name { found = true } else { out.push(e) })
+  }
+  if !found { .Err("override not found: ${name}") } else { .Ok(sort_entries(rest)) }
+}

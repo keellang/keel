@@ -1,0 +1,1029 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_native
+
+import module ir.ir_export as exports
+import module ir.ir_validate as validator
+import module llvm.llvm_cabi as cabi
+import module llvm.llvm_emit as emit
+import module llvm.llvm_meta as meta
+import module llvm.llvm_abi as abi
+import module support.ordered_map
+
+pub enum TargetOs { OsDarwin, OsLinux, OsWindowsMsvc, OsWindowsGnu }
+pub enum LibKind { LibShared, LibStatic }
+pub enum ArchSpec { ArchHost, ArchArm64, ArchX86_64, ArchUniversal }
+pub record RuntimeObjs(clang: String, runtime_dir: String, obj_files: List[String])
+
+pub fn emit_ll_bytes(path: String, data: Bytes) -> Result[Unit, String] / IO =
+  match io.write_file_bytes(path, data) {
+    .Ok(_) => .Ok(unit),
+    .Err(e) => .Err("cannot write LLVM IR to ${path}: ${e}")
+  }
+
+pub fn emit_ll_file(path: String, text: String) -> Result[Unit, String] / IO =
+  emit_ll_bytes(path, text.bytes())
+
+fn env(name: String) -> String / IO = match io.get_env(name) {
+  .Ok(.Some(value)) => value,
+  .Ok(.None) => "",
+  .Err(_) => ""
+}
+
+// Only split UTF-8 paths at ASCII separators.
+fn path_text(raw: Bytes) -> String / {} = match raw.to_string() {
+  .Ok(s) => s,
+  .Err(e) => panic(e)
+}
+
+fn is_file(path: String) -> Bool / IO = match io.realpath(path) {
+  .Ok(file) => match io.metadata(file) { .Ok(("file", _)) => true, _ => false },
+  .Err(_) => false
+}
+
+fn windows() -> Bool / IO = io.platform().0 == "windows"
+
+fn find_in_path(name: String) -> Option[String] / IO {
+  let win = windows()
+  let raw = env("PATH").bytes()
+  let sep = if win { 59 } else { 58 }
+  let mut start = 0
+  let mut i = 0
+  while i <= raw.len {
+    if i == raw.len || raw[i] == sep {
+      if start < i {
+        let base = path_text(raw[start..<i]).concat("/").concat(name)
+        if win && is_file(base.concat(".exe")) { return .Some(base.concat(".exe")) }
+        if is_file(base) { return .Some(base) }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn find_clang(clang: Option[String]) -> Result[String, String] / IO {
+  match clang { .Some(path) if path != "" => return .Ok(path), _ => unit }
+  let configured = env("KEEL_CLANG")
+  if configured != "" { return .Ok(configured) }
+  match find_in_path("clang") { .Some(path) => return .Ok(path), .None => unit }
+  let fallback = "C:\\Program Files\\LLVM\\bin\\clang.exe"
+  if windows() && is_file(fallback) { return .Ok(fallback) }
+  .Err("clang not found in PATH (set KEEL_CLANG or pass ~clang)")
+}
+
+fn parent(path: String, win: Bool) -> String / {} {
+  let raw = path.bytes()
+  let mut i = raw.len - 1
+  while i >= 0 {
+    if raw[i] == 47 || (win && raw[i] == 92) {
+      if i == 0 || (win && i == 2 && raw[1] == 58) { return path_text(raw[0..<(i + 1)]) }
+      return path_text(raw[0..<i])
+    }
+    i = i - 1
+  }
+  path
+}
+
+fn runtime_upwards(start: String, win: Bool) -> Option[String] / IO {
+  let mut dir = start
+  let mut depth = 0
+  while depth < 8 {
+    let candidate = dir.concat("/runtime/native")
+    if is_file(candidate.concat("/keel_rt.h")) { return .Some(candidate) }
+    let next = parent(dir, win)
+    if next == dir { break }
+    dir = next
+    depth = depth + 1
+  }
+  .None
+}
+
+pub fn default_runtime_dir() -> Result[String, String] / IO {
+  let win = windows()
+  let configured = env("KEEL_RUNTIME_DIR")
+  if configured != "" && is_file(configured.concat("/keel_rt.h")) { return .Ok(configured) }
+  if is_file("runtime/native/keel_rt.h") { return .Ok("runtime/native") }
+  match io.current_dir() {
+    .Ok(cwd) => match runtime_upwards(cwd, win) {
+      .Some(dir) => return .Ok(dir),
+      .None => unit
+    },
+    .Err(_) => unit
+  }
+  match io.executable_path() {
+    .Ok(exe) => match runtime_upwards(parent(exe, win), win) {
+      .Some(dir) => return .Ok(dir),
+      .None => unit
+    },
+    .Err(_) => unit
+  }
+  .Err("native runtime directory not found (expected runtime/native/keel_rt.h or KEEL_RUNTIME_DIR)")
+}
+
+pub fn collect_runtime_c_files(runtime_dir: String) -> Result[List[String], String] / IO =
+  runtime_sources(runtime_dir, false)
+
+fn runtime_sources(dir: String, wasi: Bool) -> Result[List[String], String] / IO {
+  match io.realpath(dir) {
+    .Ok(path) => match io.metadata(path) {
+      .Ok(("dir", _)) => unit, _ => return .Err("runtime directory not found: ${dir}")
+    },
+    .Err(_) => return .Err("runtime directory not found: ${dir}")
+  }
+  let names = match io.read_dir(dir) {
+    .Ok(files) => files,
+    .Err(e) => return .Err("cannot read runtime directory ${dir}: ${e}")
+  }
+  let files = List[String].build { out =>
+    ordered_map.sort_strings(names).for_each(name => {
+      let raw = name.bytes()
+      let c_file = raw.len >= 2 && raw[(raw.len - 2)..<raw.len] == ".c".bytes()
+      let test_file = raw.len >= 5 && raw[0..<5] == "test_".bytes()
+      if c_file && !test_file && !(wasi && name == "keel_cabi.c") {
+        out.push("${dir}/${name}")
+      }
+    })
+  }
+  if files.len == 0 { return .Err("no native runtime C sources found in ${dir}") }
+  .Ok(files)
+}
+
+// Clang interprets leading @ as a response file even in an argv vector.
+fn file_arg(path: String) -> String / {} {
+  let raw = path.bytes()
+  if raw.len > 0 && (raw[0] == 64 || raw[0] == 45) { "./".concat(path) } else { path }
+}
+
+fn diagnostic(raw: Bytes) -> String / {} = match raw.to_string() {
+  .Ok(text) => text,
+  .Err(_) => "<non-UTF-8 clang output>"
+}
+
+pub fn compile_native_bytes(
+  cfg: abi.TargetConfig, ir_bytes: Bytes, out_path: String, runtime_dir: Option[String]
+) -> Result[Unit, String] / IO {
+  let win = io.platform().0 == "windows"
+  let clang = find_clang(.None)?
+  let runtime = match runtime_dir {
+    .Some(dir) => dir,
+    .None => default_runtime_dir()?
+  }
+  let dir = file_arg(runtime)
+  let wasi = match cfg.target { .Native64 => false, .Wasm32Wasi => true }
+  let files = runtime_sources(dir, wasi)?
+  let sysroot = if wasi { env("WASI_SYSROOT") } else { "" }
+  let args = List[String].build { out =>
+    match cfg.triple {
+      .Some(triple) => out.push("--target=".concat(triple)),
+      .None => unit
+    }
+    if sysroot != "" { out.push("--sysroot=".concat(sysroot)) }
+    out.push("-std=c11")
+    out.push("-O2")
+    out.push("-Wno-override-module")
+    out.push("-Wno-unused-command-line-argument")
+    out.push("-I")
+    out.push(dir)
+    // Stream the IR without a temporary file. Restore suffix detection for C.
+    out.push("-x")
+    out.push("ir")
+    out.push("-")
+    out.push("-x")
+    out.push("none")
+    files.for_each(file => out.push(file))
+    out.push("-o")
+    out.push(file_arg(out_path))
+    out.push(if win && !wasi { "-lws2_32" } else { "-lm" })
+  }
+  match io.run_with(clang, args, ir_bytes, [], .None, 0) {
+    .Err(e) => .Err("could not run ${clang}: ${e}"),
+    .Ok((0, _, _)) => .Ok(unit),
+    .Ok((code, stdout, stderr)) =>
+      .Err("clang exited with code ${code}: ${diagnostic(stderr)}\n${diagnostic(stdout)}")
+  }
+}
+
+pub fn compile_native(
+  cfg: abi.TargetConfig, ir_text: String, out_path: String, runtime_dir: Option[String]
+) -> Result[Unit, String] / IO =
+  compile_native_bytes(cfg, ir_text.bytes(), out_path, runtime_dir)
+
+fn join(parts: List[List[String]]) -> List[String] / {} =
+  List[String].build { out => parts.for_each(xs => xs.for_each(x => out.push(x))) }
+
+fn ascii(s: String, upper: Bool) -> String / {} {
+  let b = s.bytes()
+  path_text(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      if upper && c >= 97 && c <= 122 { out.push_byte(c - 32) }
+      else if !upper && c >= 65 && c <= 90 { out.push_byte(c + 32) }
+      else { out.push_byte(c) }
+      i = i + 1
+    }
+  })
+}
+
+fn space(c: Int) -> Bool / {} = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+
+fn trim(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut i = 0
+  let mut j = b.len
+  while i < j && space(b[i]) { i = i + 1 }
+  while j > i && space(b[j - 1]) { j = j - 1 }
+  path_text(b[i..<j])
+}
+
+fn contains(s: String, sub: Bytes) -> Bool / {} {
+  let b = s.bytes()
+  let mut i = 0
+  while i + sub.len <= b.len {
+    if b[i..<(i + sub.len)] == sub { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn basename(path: String) -> String / {} {
+  let b = path.bytes()
+  let mut i = b.len
+  while i > 0 && b[i - 1] != 47 && b[i - 1] != 92 { i = i - 1 }
+  path_text(b[i..<b.len])
+}
+
+pub fn parse_arch(s: String) -> Result[ArchSpec, String] / {} = match ascii(trim(s), false) {
+  "arm64" => .Ok(.ArchArm64), "aarch64" => .Ok(.ArchArm64),
+  "x86_64" => .Ok(.ArchX86_64), "amd64" => .Ok(.ArchX86_64),
+  "universal" => .Ok(.ArchUniversal),
+  other => .Err("unsupported --arch \"${other}\" (expected arm64, x86_64, or universal)")
+}
+
+pub fn run_captured(prog: String, args: List[String]) -> Result[(Int, Bytes, Bytes), String] / IO =
+  io.run_with(prog, args, b"", [], .None, 0)
+
+pub fn detect_target_os(clang: String) -> TargetOs / IO {
+  if windows() {
+    match run_captured(clang, ["-dumpmachine"]) {
+      .Ok((0, data, _)) => {
+        let triple = ascii(trim(diagnostic(data)), false)
+        if contains(triple, b"gnu") || contains(triple, b"mingw") { return .OsWindowsGnu }
+      },
+      _ => unit
+    }
+    return .OsWindowsMsvc
+  }
+  if io.platform().0 == "macos" { .OsDarwin } else { .OsLinux }
+}
+
+fn implib_path(output: String) -> String / {} {
+  let b = output.bytes()
+  if b.len >= 4 && ascii(output, false).bytes()[(b.len - 4)..<b.len] == b".dll" {
+    return path_text(b[0..<(b.len - 4)]).concat(".lib")
+  }
+  output.concat(".lib")
+}
+
+pub fn shared_link_flags(target_os: TargetOs, output: String, install_name_base: Option[String]) -> List[String] / {} {
+  let base = match install_name_base { .Some(s) => s, .None => basename(output) }
+  match target_os {
+    .OsDarwin => ["-dynamiclib", "-Xlinker", "-install_name", "-Xlinker", "@rpath/${base}", "-lm"],
+    .OsLinux => ["-shared", "-Xlinker", "-soname", "-Xlinker", base, "-lm"],
+    .OsWindowsMsvc => ["-shared", "-Xlinker", "/IMPLIB:${implib_path(output)}", "-lws2_32"],
+    .OsWindowsGnu => ["-shared", "-Xlinker", "--out-implib", "-Xlinker", implib_path(output), "-lws2_32"]
+  }
+}
+
+pub fn lib_compile_flags(target_os: TargetOs, kind: LibKind) -> List[String] / {} {
+  if target_os == TargetOs.OsWindowsGnu || target_os == TargetOs.OsWindowsMsvc { return [] }
+  match kind { .LibShared => ["-fPIC", "-fvisibility=hidden"], .LibStatic => ["-fPIC"] }
+}
+
+pub fn shim_define_flag(prefix: String, kind: LibKind) -> String / {} {
+  let suffix = match kind { .LibShared => "_BUILD_SHARED", .LibStatic => "_STATIC" }
+  "-D${ascii(prefix, true)}${suffix}"
+}
+
+pub fn arch_clang_flags(arch: ArchSpec) -> List[String] / {} = match arch {
+  .ArchHost => [], .ArchArm64 => ["-arch", "arm64"], .ArchX86_64 => ["-arch", "x86_64"],
+  .ArchUniversal => panic("arch_clang_flags called on Arch_universal")
+}
+
+pub fn validate_host_arch(target_os: TargetOs, arch: ArchSpec) -> Result[Unit, String] / {} {
+  if arch == ArchSpec.ArchHost || target_os == TargetOs.OsDarwin { return .Ok(unit) }
+  if arch == ArchSpec.ArchUniversal {
+    return .Err("--arch universal is only supported on macOS (Darwin) with lipo")
+  }
+  .Err("--arch arm64/x86_64 slice selection is only supported on macOS (Darwin)")
+}
+
+pub fn archive_plan(target_os: TargetOs, ar_tool: String, output: String,
+                    obj_files: List[String]) -> (String, List[String]) / {} {
+  ignore(target_os)
+  let base = ascii(basename(ar_tool), false)
+  let flags = if base == "lib" || base == "lib.exe" { ["/NOLOGO", "/OUT:${output}"] }
+              else { ["rcs", output] }
+  (ar_tool, join([flags, obj_files]))
+}
+
+fn find_tool(names: List[String], error: String) -> Result[String, String] / IO {
+  let mut i = 0
+  while i < names.len {
+    match find_in_path(names[i]) { .Some(path) => return .Ok(path), .None => unit }
+    i = i + 1
+  }
+  .Err(error)
+}
+
+fn temp_root() -> String / IO {
+  if windows() {
+    let tmp = env("TEMP")
+    if tmp != "" { return tmp }
+    let alt = env("TMP")
+    if alt != "" { return alt }
+    return "."
+  }
+  let tmp = env("TMPDIR")
+  if tmp == "" { "/tmp" } else { tmp }
+}
+
+fn temp_dir(root: String, prefix: String) -> Result[String, String] / IO {
+  let path = "${root}/${prefix}${io.pid()}-${io.monotonic_ns()}"
+  match io.create_dir(path) {
+    .Ok(_) => .Ok(path),
+    .Err(e) => .Err("cannot create temporary directory ${path}: ${e}")
+  }
+}
+
+fn remove_tree(path: String) -> Unit / IO {
+  match io.metadata(path) {
+    .Ok(("dir", _)) => {
+      match io.read_dir(path) {
+        .Ok(names) => names.for_each(name => remove_tree("${path}/${name}")),
+        .Err(_) => unit
+      }
+      ignore(io.remove_dir(path))
+    },
+    .Ok(_) => ignore(io.remove_file(path)),
+    .Err(_) => unit
+  }
+}
+
+fn detail(stdout: Bytes, stderr: Bytes) -> String / {} =
+  trim("${diagnostic(stderr)}\n${diagnostic(stdout)}")
+
+fn checked_tool(tool: String, args: List[String], action: String) -> Result[Unit, String] / IO {
+  let (code, stdout, stderr) = run_captured(tool, args)?
+  if code == 0 { return .Ok(unit) }
+  .Err("${action} (exit ${code}): ${detail(stdout, stderr)}")
+}
+
+pub fn ensure_darwin_dsym(output: String) -> Result[Unit, String] / IO {
+  if io.platform().0 != "macos" { return .Ok(unit) }
+  let dsym = find_tool(["dsymutil"], "dsymutil not found in PATH (required for macOS -g debug symbols)")?
+  checked_tool(dsym, [file_arg(output)], "dsymutil failed for ${output}")
+}
+
+// The staging directory is on the destination filesystem. The archiver
+// receives a new path and rename is the only operation on the old output.
+fn staging_dir(output: String, prefix: String) -> Result[String, String] / IO {
+  let dir = parent(output, windows())
+  temp_dir(if dir == output { "." } else { dir }, prefix)
+}
+
+pub fn create_static_archive_atomic(target_os: TargetOs, output: String,
+                                    obj_files: List[String]) -> Result[Unit, String] / IO {
+  let win = target_os == TargetOs.OsWindowsMsvc || target_os == TargetOs.OsWindowsGnu
+  let names = if win { ["llvm-ar", "ar", "lib"] } else { ["ar", "llvm-ar"] }
+  let ar = find_tool(names, "archiver not found in PATH (expected ar or llvm-ar)")?
+  let dir = staging_dir(output, ".keel-ar-")?
+  defer { remove_tree(dir) }
+  let tmp = "${dir}/archive.tmp"
+  let (tool, args) = archive_plan(target_os, ar, file_arg(tmp), obj_files.map(file_arg))
+  checked_tool(tool, args, "${tool} failed creating static archive")?
+  match io.rename(tmp, output) {
+    .Ok(_) => .Ok(unit), .Err(e) => .Err("failed replacing static archive ${output}: ${e}")
+  }
+}
+
+pub fn combine_universal_lipo(slices: List[String], output: String) -> Result[Unit, String] / IO {
+  let lipo = find_tool(["lipo"], "lipo not found in PATH (required for macOS --arch universal)")?
+  let dir = staging_dir(output, ".keel-fat-")?
+  defer { remove_tree(dir) }
+  let tmp = "${dir}/fat.tmp"
+  let args = join([["-create", "-output", file_arg(tmp)], slices.map(file_arg)])
+  checked_tool(lipo, args, "lipo failed creating universal binary")?
+  match io.rename(tmp, output) {
+    .Ok(_) => .Ok(unit), .Err(e) => .Err("failed installing universal binary ${output}: ${e}")
+  }
+}
+
+fn debug_flags(debug: Bool) -> List[String] / {} = if debug { ["-g"] } else { [] }
+fn opt_flag(debug: Bool) -> String / {} = if debug { "-O0" } else { "-O2" }
+fn obj_ext() -> String / IO = if windows() { ".obj" } else { ".o" }
+fn link_flags() -> List[String] / IO = if windows() { ["-lws2_32"] } else { ["-lm"] }
+
+fn ll_flags(opt: String, debug: Bool, extra: List[String]) -> List[String] / {} =
+  join([[opt, "-Wno-override-module", "-Wno-unused-command-line-argument"], debug_flags(debug), extra])
+
+pub fn ll_compile_args(ll_path: String, obj_path: String, opt: String,
+                       debug: Bool, extra_flags: List[String]) -> List[String] / {} =
+  join([ll_flags(opt, debug, extra_flags), ["-c", file_arg(ll_path), "-o", file_arg(obj_path)]])
+
+pub fn c_compile_args(runtime_dir: String, c_file: String, obj_path: String,
+                      opt: String, debug: Bool, extra_flags: List[String]) -> List[String] / {} =
+  join([["-std=c11", opt], debug_flags(debug), extra_flags,
+        ["-I", file_arg(runtime_dir), "-c", file_arg(c_file), "-o", file_arg(obj_path)]])
+
+pub fn compile_ll_to_obj(clang: String, ll_path: String, obj_path: String, opt: String,
+                         debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO =
+  checked_tool(clang, ll_compile_args(ll_path, obj_path, opt, debug, extra_flags), "clang failed compiling ${ll_path}")
+
+pub fn compile_c_to_obj(clang: String, runtime_dir: String, c_file: String, obj_path: String,
+                        opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO =
+  checked_tool(clang, c_compile_args(runtime_dir, c_file, obj_path, opt, debug, extra_flags), "clang failed compiling ${c_file}")
+
+fn parse_pos_int(raw: String) -> Option[Int] / {} {
+  let s = trim(raw)
+  let b = s.bytes()
+  if b.len == 0 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .None }
+    if acc > 1000000 { return .None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  if acc <= 0 { .None } else { .Some(acc) }
+}
+
+pub fn default_jobs() -> Int / IO {
+  match parse_pos_int(env("KEEL_JOBS")) {
+    .Some(n) => return if n > 32 { 32 } else { n },
+    .None => unit
+  }
+  match parse_pos_int(env("NUMBER_OF_PROCESSORS")) {
+    .Some(n) => if n > 8 { 8 } else { n },
+    .None => 4
+  }
+}
+
+fn read_bytes_or_empty(path: String) -> Bytes / IO = match io.read_file_bytes(path) {
+  .Ok(b) => b,
+  .Err(_) => b""
+}
+
+fn read_rc_or_fail(path: String) -> Int / IO {
+  match io.read_file(path) {
+    .Ok(raw) => {
+      let s = trim(raw)
+      if s == "0" { 0 } else {
+        match parse_pos_int(s) { .Some(n) => n, .None => 1 }
+      }
+    },
+    .Err(_) => 1
+  }
+}
+
+// Bounded parallel worker pool executing independent clang response-file jobs.
+// All paths and flags stay inside @job_<i>.rsp; only fixed launcher scripts run.
+pub fn compile_batch_rsp(clang: String, jobs: List[(String, List[String])],
+                         max_jobs: Int) -> Result[Unit, String] / IO {
+  if jobs.len == 0 { return .Ok(unit) }
+  let workers = if max_jobs < 1 { 1 } else if max_jobs > jobs.len { jobs.len } else { max_jobs }
+  if workers <= 1 || jobs.len <= 1 {
+    let mut i = 0
+    while i < jobs.len {
+      let (label, args) = jobs[i]
+      checked_tool(clang, args, label)?
+      i = i + 1
+    }
+    return .Ok(unit)
+  }
+  let dir = temp_dir(temp_root(), "keel-par-")?
+  defer { remove_tree(dir) }
+  let mut i = 0
+  while i < jobs.len {
+    let rsp = "${dir}/job_${i}.rsp"
+    io.write_file(rsp, jobs[i].1.map(quote_rsp_arg).join(""))?
+    i = i + 1
+  }
+  let overrides = [
+    ("KEEL_PAR_CLANG", .Some(clang)),
+    ("KEEL_PAR_DIR", .Some(dir)),
+    ("KEEL_PAR_COUNT", .Some("${jobs.len}")),
+    ("KEEL_PAR_JOBS", .Some("${workers}"))
+  ]
+  if windows() {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$clang = $env:KEEL_PAR_CLANG
+$dir = $env:KEEL_PAR_DIR
+$count = [int]$env:KEEL_PAR_COUNT
+$max = [int]$env:KEEL_PAR_JOBS
+$active = New-Object System.Collections.ArrayList
+$next = 0
+while ($next -lt $count -or $active.Count -gt 0) {
+  while ($next -lt $count -and $active.Count -lt $max) {
+    $idx = $next
+    $next = $next + 1
+    $rsp = '@' + (Join-Path $dir ('job_' + $idx + '.rsp'))
+    $out = Join-Path $dir ('job_' + $idx + '.out')
+    $err = Join-Path $dir ('job_' + $idx + '.err')
+    $p = Start-Process -FilePath $clang -ArgumentList @($rsp) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $null = $p.Handle
+    $null = $active.Add(@{ idx = $idx; proc = $p })
+  }
+  if ($active.Count -gt 0) {
+    $done = $false
+    for ($k = $active.Count - 1; $k -ge 0; $k--) {
+      $item = $active[$k]
+      if ($item.proc.HasExited) {
+        $rc = $item.proc.ExitCode
+        [System.IO.File]::WriteAllText((Join-Path $dir ('job_' + $item.idx + '.rc')), $rc.ToString())
+        $active.RemoveAt($k)
+        $done = $true
+      }
+    }
+    if (-not $done) { Start-Sleep -Milliseconds 10 }
+  }
+}
+exit 0
+"#
+    let (code, stdout, stderr) = io.run_with(
+      "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], b"", overrides, .None, 0
+    )?
+    if code != 0 {
+      return .Err("parallel clang worker pool failed (exit ${code}): ${detail(stdout, stderr)}")
+    }
+  } else {
+    let script = r#"
+w=0
+while [ "$w" -lt "$KEEL_PAR_JOBS" ]; do
+  (
+    i="$w"
+    while [ "$i" -lt "$KEEL_PAR_COUNT" ]; do
+      "$KEEL_PAR_CLANG" "@$KEEL_PAR_DIR/job_$i.rsp" >"$KEEL_PAR_DIR/job_$i.out" 2>"$KEEL_PAR_DIR/job_$i.err"
+      printf '%s\n' "$?" >"$KEEL_PAR_DIR/job_$i.rc"
+      i=$((i + KEEL_PAR_JOBS))
+    done
+  ) &
+  w=$((w + 1))
+done
+wait
+"#
+    let (code, stdout, stderr) = io.run_with(
+      "/bin/sh", ["-c", script], b"", overrides, .None, 0
+    )?
+    if code != 0 {
+      return .Err("parallel clang worker pool failed (exit ${code}): ${detail(stdout, stderr)}")
+    }
+  }
+  i = 0
+  while i < jobs.len {
+    let rc = read_rc_or_fail("${dir}/job_${i}.rc")
+    if rc != 0 {
+      let stdout = read_bytes_or_empty("${dir}/job_${i}.out")
+      let stderr = read_bytes_or_empty("${dir}/job_${i}.err")
+      return .Err("${jobs[i].0} (exit ${rc}): ${detail(stdout, stderr)}")
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn quote_rsp_arg(arg: String) -> String / {} {
+  let b = arg.bytes()
+  path_text(Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < b.len {
+      match b[i] {
+        92 => out.push_string("\\\\"), 34 => out.push_string("\\\""),
+        10 => out.push_string("\\n"), 13 => out.push_string("\\r"),
+        c => out.push_byte(c)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+    out.push_byte(10)
+  })
+}
+
+fn run_clang_rsp(clang: String, args: List[String]) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let mut size = 0
+  args.for_each(a => { size = size + a.byte_len() + 3 })
+  if !windows() && size <= 2048 { return run_captured(clang, args) }
+  let dir = temp_dir(temp_root(), "keel-link-")?
+  defer { remove_tree(dir) }
+  let rsp = "${dir}/args.rsp"
+  io.write_file(rsp, args.map(quote_rsp_arg).join(""))?
+  run_captured(clang, ["@${rsp}"])
+}
+
+fn link(clang: String, args: List[String], action: String) -> Result[Unit, String] / IO {
+  let (code, stdout, stderr) = run_clang_rsp(clang, args)?
+  if code == 0 { return .Ok(unit) }
+  .Err("${action} exited with code ${code}: ${detail(stdout, stderr)}")
+}
+
+pub fn link_ll_and_objs(clang: String, ll_path: String, obj_files: List[String], output: String,
+                        opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
+  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], obj_files.map(file_arg),
+                   ["-o", file_arg(output)], link_flags()])
+  link(clang, args, "clang")
+}
+
+pub fn link_objs(clang: String, obj_files: List[String], output: String,
+                 opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
+  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
+                   obj_files.map(file_arg), ["-o", file_arg(output)], link_flags()])
+  link(clang, args, "clang")
+}
+
+pub fn link_shared_objs(target_os: TargetOs, clang: String, obj_files: List[String], output: String,
+                        opt: String, debug: Bool, extra_flags: List[String],
+                        install_name_base: Option[String]) -> Result[Unit, String] / IO {
+  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
+                   obj_files.map(file_arg), ["-o", file_arg(output)],
+                   shared_link_flags(target_os, output, install_name_base)])
+  link(clang, args, "clang shared library link")
+}
+
+fn compile_runtime(clang: String, runtime_dir: String, files: List[String], stem: String,
+                   debug: Bool, extra: List[String]) -> Result[List[String], String] / IO {
+  let ext = obj_ext()
+  let mut i = 0
+  while i < files.len {
+    compile_c_to_obj(clang, runtime_dir, files[i], "${stem}_rt_${i}${ext}", opt_flag(debug), debug, extra)?
+    i = i + 1
+  }
+  .Ok(List[String].build { out =>
+    let mut j = 0
+    while j < files.len {
+      out.push("${stem}_rt_${j}${ext}")
+      j = j + 1
+    }
+  })
+}
+
+pub fn compile_runtime_objs(clang: Option[String], runtime_dir: String) -> Result[RuntimeObjs, String] / IO {
+  let tool = find_clang(clang)?
+  let files = collect_runtime_c_files(runtime_dir)?
+  let dir = temp_dir(temp_root(), "keel-rt-")?
+  match compile_runtime(tool, runtime_dir, files, "${dir}/keel", false, []) {
+    .Ok(objs) => .Ok(RuntimeObjs(tool, runtime_dir, objs)),
+    .Err(e) => { remove_tree(dir); .Err(e) }
+  }
+}
+
+pub fn cleanup_runtime_objs(bundle: RuntimeObjs) -> Unit / IO {
+  bundle.obj_files.for_each(path => ignore(io.remove_file(path)))
+  if bundle.obj_files.len > 0 {
+    ignore(io.remove_dir(parent(bundle.obj_files[0], windows())))
+  }
+}
+
+pub fn link_ll_with_objs(bundle: RuntimeObjs, ll_path: String, output: String,
+                         opt: String) -> Result[Unit, String] / IO =
+  link_ll_and_objs(bundle.clang, ll_path, bundle.obj_files, output, opt, false, [])
+
+pub fn emit_verified_ll_file(path: String, v: validator.Verified, debug: Bool,
+                             mode: meta.Mode) -> Result[Unit, String] / {IO, Mut} =
+  emit_ll_file(path, emit.emit_program_with_options(abi.native64(), v, debug, mode))
+
+pub fn emit_executable_with_objs(bundle: RuntimeObjs, output: String, v: validator.Verified,
+                                 opt: String) -> Result[Unit, String] / {IO, Mut} {
+  let dir = temp_dir(temp_root(), "keel-aot-")?
+  defer { remove_tree(dir) }
+  let ll = "${dir}/prog.ll"
+  emit_verified_ll_file(ll, v, false, .ModeExe)?
+  link_ll_with_objs(bundle, ll, output, opt)
+}
+
+record Build(clang: String, target_os: TargetOs, runtime_dir: String, c_files: List[String],
+             dir: String, ll: String, output: String, debug: Bool)
+
+record Library(kind: LibKind, prefix: String, shim: String)
+
+fn compile_slice(b: Build, arch: ArchSpec, tag: String, output: String,
+                 library: Option[Library]) -> Result[Unit, String] / IO {
+  let af = arch_clang_flags(arch)
+  let opt = opt_flag(b.debug)
+  let flags = match library {
+    .None => af,
+    .Some(lib) => join([lib_compile_flags(b.target_os, lib.kind), af])
+  }
+  let stem = "${b.dir}/${tag}"
+  let ext = obj_ext()
+  let ll_obj = "${stem}_mod${ext}"
+  compile_ll_to_obj(b.clang, b.ll, ll_obj, opt, b.debug, flags)?
+  let first = match library {
+    .None => [ll_obj],
+    .Some(lib) => {
+      let shim_obj = "${stem}_shim${ext}"
+      let extra = join([["-Wall", "-Wextra", "-Werror", shim_define_flag(lib.prefix, lib.kind),
+                         "-I", b.dir], flags])
+      compile_c_to_obj(b.clang, b.runtime_dir, lib.shim, shim_obj, opt, b.debug, extra)?
+      [ll_obj, shim_obj]
+    }
+  }
+  let rt = compile_runtime(b.clang, b.runtime_dir, b.c_files, stem, b.debug, flags)?
+  let objs = join([first, rt])
+  match library {
+    .None => link(b.clang, join([[opt], debug_flags(b.debug), af, objs, ["-o", file_arg(output), "-lm"]]), "clang (${tag})"),
+    .Some(lib) => match lib.kind {
+      .LibShared => link_shared_objs(b.target_os, b.clang, objs, output, opt, b.debug, af, .Some(basename(b.output))),
+      .LibStatic => create_static_archive_atomic(b.target_os, output, objs)
+    }
+  }
+}
+
+fn build_slices(b: Build, arch: ArchSpec, library: Option[Library]) -> Result[Unit, String] / IO {
+  if arch == ArchSpec.ArchUniversal {
+    let base = basename(b.output)
+    let arm = "${b.dir}/arm64_${base}"
+    let intel = "${b.dir}/x86_64_${base}"
+    compile_slice(b, .ArchArm64, "arm64", arm, library)?
+    compile_slice(b, .ArchX86_64, "x86_64", intel, library)?
+    combine_universal_lipo([arm, intel], b.output)?
+  } else {
+    compile_slice(b, arch, "single", b.output, library)?
+  }
+  let symbols = match library { .None => true, .Some(lib) => lib.kind == LibKind.LibShared }
+  if b.debug && symbols { return ensure_darwin_dsym(b.output) }
+  .Ok(unit)
+}
+
+pub fn emit_executable(clang: Option[String], debug: Bool, arch: ArchSpec, runtime_dir: String,
+                       output: String, v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+  let tool = find_clang(clang)?
+  let os = detect_target_os(tool)
+  validate_host_arch(os, arch)?
+  let files = collect_runtime_c_files(runtime_dir)?
+  let dir = temp_dir(temp_root(), "keel-aot-")?
+  defer { remove_tree(dir) }
+  let ll = "${dir}/prog.ll"
+  emit_verified_ll_file(ll, v, debug, .ModeExe)?
+  if arch == ArchSpec.ArchUniversal {
+    return build_slices(Build(tool, os, runtime_dir, files, dir, ll, output, debug), arch, .None)
+  }
+  let args = join([["-std=c11"], ll_flags(opt_flag(debug), debug, arch_clang_flags(arch)),
+                   ["-I", file_arg(runtime_dir), ll], files.map(file_arg), ["-o", file_arg(output)], link_flags()])
+  link(tool, args, "clang")
+}
+
+pub fn emit_library(clang: Option[String], debug: Bool, arch: ArchSpec, kind: LibKind,
+                    runtime_dir: String, output: String, manifest: exports.ExportManifest,
+                    v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+  let tool = find_clang(clang)?
+  let os = detect_target_os(tool)
+  validate_host_arch(os, arch)?
+  let files = collect_runtime_c_files(runtime_dir)?
+  let dir = temp_dir(temp_root(), "keel-lib-")?
+  defer { remove_tree(dir) }
+  let prefix = manifest.em_prefix
+  let header = "${prefix}.h"
+  let ll = "${dir}/${prefix}.ll"
+  let shim = "${dir}/${prefix}_shim.c"
+  emit_verified_ll_file(ll, v, debug, .ModeLib(prefix))?
+  io.write_file("${dir}/${header}", cabi.emit_header(manifest))?
+  io.write_file(shim, cabi.emit_shim_c(header, manifest))?
+  let b = Build(tool, os, runtime_dir, files, dir, ll, output, debug)
+  build_slices(b, arch, .Some(Library(kind, prefix, shim)))
+}
+
+// io.run_with filters the runtime namespace, even for explicit overrides.
+// Pass runtime options to the child launcher as data, never as CLI flags.
+fn windows_arg(s: String) -> String / {} {
+  let b = s.bytes()
+  path_text(Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < b.len {
+      let start = i
+      while i < b.len && b[i] == 92 { i = i + 1 }
+      let mut n = i - start
+      if i == b.len || b[i] == 34 { n = n * 2 }
+      while n > 0 { out.push_byte(92); n = n - 1 }
+      if i < b.len {
+        if b[i] == 34 { out.push_byte(92) }
+        out.push_byte(b[i])
+        i = i + 1
+      }
+    }
+    out.push_byte(34)
+  })
+}
+
+// ProcessStartInfo keeps the child's binary streams intact. Only the fixed
+// script is interpreted. Paths, arguments and values travel in the environment.
+fn run_windows(exe: String, args: List[String], input: Bytes,
+               vars: List[(String, String)]) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let script = r#"
+$ErrorActionPreference = 'Stop'
+$p = New-Object System.Diagnostics.ProcessStartInfo
+$p.UseShellExecute = $false
+$p.FileName = $env:KEEL_CHILD_EXE
+$p.Arguments = $env:KEEL_CHILD_ARGS
+$p.EnvironmentVariables.Remove('KEEL_CHILD_EXE')
+$p.EnvironmentVariables.Remove('KEEL_CHILD_ARGS')
+$p.EnvironmentVariables.Remove('KEEL_CHILD_COUNT')
+for ($i = 0; $i -lt [int]$env:KEEL_CHILD_COUNT; $i++) {
+  $k = 'KEEL_CHILD_KEY_' + $i
+  $v = 'KEEL_CHILD_VALUE_' + $i
+  $p.EnvironmentVariables[[Environment]::GetEnvironmentVariable($k)] = [Environment]::GetEnvironmentVariable($v)
+  $p.EnvironmentVariables.Remove($k)
+  $p.EnvironmentVariables.Remove($v)
+}
+$child = [System.Diagnostics.Process]::Start($p)
+$child.WaitForExit()
+exit $child.ExitCode
+"#
+  let overrides = List[(String, Option[String])].build { out =>
+    out.push(("KEEL_CHILD_EXE", .Some(exe)))
+    out.push(("KEEL_CHILD_ARGS", .Some(args.map(windows_arg).join(" "))))
+    out.push(("KEEL_CHILD_COUNT", .Some("${vars.len}")))
+    let mut i = 0
+    while i < vars.len {
+      out.push(("KEEL_CHILD_KEY_${i}", .Some(vars[i].0)))
+      out.push(("KEEL_CHILD_VALUE_${i}", .Some(vars[i].1)))
+      i = i + 1
+    }
+  }
+  io.run_with("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], input, overrides, .None, 0)
+}
+
+pub fn run_executable_args(exe_path: String, args: List[String], stdin: Option[Bytes],
+                           vars: List[(String, String)]) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let input = match stdin { .Some(data) => data, .None => b"" }
+  if vars.len == 0 { return io.run_with(exe_path, args, input, [], .None, 0) }
+  let mut i = 0
+  while i < vars.len {
+    let key = vars[i].0
+    if key == "" || contains(key, b"=") || key.bytes()[0] == 45 {
+      return .Err("invalid environment variable name")
+    }
+    i = i + 1
+  }
+  if windows() { return run_windows(exe_path, args, input, vars) }
+  let assignments = vars.map(pair => "${pair.0}=${pair.1}")
+  io.run_with("/usr/bin/env", join([assignments, [file_arg(exe_path)], args]), input, [], .None, 0)
+}
+
+fn json_env(entry: Option[String], depth: Option[Int], stats: Bool, backtrace: Bool) -> List[(String, String)] / {} =
+  List[(String, String)].build { out =>
+    out.push(("KEEL_RT_JSON", "1"))
+    if stats { out.push(("KEEL_RT_GC_STATS", "1")) }
+    if backtrace { out.push(("KEEL_RT_JSON_BACKTRACE", "1")) }
+    match entry { .Some(name) => out.push(("KEEL_RT_ENTRY", name)), .None => unit }
+    match depth { .Some(d) => out.push(("KEEL_RT_MAX_CALL_DEPTH", "${d}")), .None => unit }
+  }
+
+pub fn run_executable_json(exe_path: String, json_backtrace: Bool, entry: Option[String],
+                           args: List[String], stdin: Option[Bytes]) -> Result[(Int, Bytes, Bytes), String] / IO =
+  run_executable_args(exe_path, args, stdin, json_env(entry, .None, false, json_backtrace))
+
+fn run_json(exe: String, args: List[String], stdin: Option[Bytes],
+            vars: List[(String, String)]) -> Result[(String, String), String] / IO {
+  let (code, stdout, stderr) = run_executable_args(exe, args, stdin, vars)?
+  if code != 0 { return .Err("native binary exited with code ${code}: ${detail(stdout, stderr)}") }
+  .Ok((stdout.to_string()?, stderr.to_string()?))
+}
+
+fn temp_exe(dir: String) -> String / IO =
+  if windows() { "${dir}/prog.exe" } else { "${dir}/prog" }
+
+pub fn run_native_with_objs(bundle: RuntimeObjs, v: validator.Verified, opt: String,
+                            max_call_depth: Option[Int], entry: Option[String], gc_stats: Bool,
+                            args: List[String], stdin: Option[Bytes]) -> Result[(String, String), String] / {IO, Mut} {
+  let dir = temp_dir(temp_root(), "keel-native-")?
+  defer { remove_tree(dir) }
+  let exe = temp_exe(dir)
+  emit_executable_with_objs(bundle, exe, v, opt)?
+  run_json(exe, args, stdin, json_env(entry, max_call_depth, gc_stats, false))
+}
+
+pub fn run_native_json(clang: Option[String], max_call_depth: Option[Int], entry: Option[String],
+                       args: List[String], stdin: Option[Bytes], runtime_dir: String,
+                       v: validator.Verified) -> Result[String, String] / {IO, Mut} {
+  let dir = temp_dir(temp_root(), "keel-native-")?
+  defer { remove_tree(dir) }
+  let exe = temp_exe(dir)
+  emit_executable(clang, false, .ArchHost, runtime_dir, exe, v)?
+  let (stdout, _) = run_json(exe, args, stdin, json_env(entry, max_call_depth, false, false))?
+  .Ok(stdout)
+}
+
+pub fn run_native_cli(clang: Option[String], args: List[String], stdin: Option[Bytes],
+                      runtime_dir: String, v: validator.Verified) -> Result[(Int, Bytes, Bytes), String] / {IO, Mut} {
+  let dir = temp_dir(temp_root(), "keel-run-")?
+  defer { remove_tree(dir) }
+  let exe = temp_exe(dir)
+  emit_executable(clang, false, .ArchHost, runtime_dir, exe, v)?
+  run_executable_args(exe, args, stdin, [])
+}
+
+// The host process API always captures descriptors 0..2. For console runs
+// give the child the controlling terminal and restore the foreground group
+// after it exits. Redirected hosts without a console use the byte APIs.
+const console_launcher: String = r#"
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#include <stdio.h>
+int wmain(int argc, wchar_t **argv) {
+    if (argc < 2 || !freopen("CONIN$", "r", stdin) ||
+        !freopen("CONOUT$", "w", stdout) || !freopen("CONOUT$", "w", stderr)) return 1;
+    return (int)_wspawnvp(_P_WAIT, argv[1], (const wchar_t *const *)(argv + 2));
+}
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+    int fd = open("/dev/tty", O_RDWR);
+    if (argc < 2 || fd < 0) return 1;
+    pid_t old = tcgetpgrp(fd);
+    if (old < 0 || old != getpgid(getppid())) return 1;
+    signal(SIGTTOU, SIG_IGN);
+    if (tcsetpgrp(fd, getpgrp()) < 0) return 1;
+    int status = 0, code = 1;
+    pid_t pid = fork();
+    if (!pid) {
+        for (int i = 0; i < 3; ++i) if (dup2(fd, i) < 0) _exit(1);
+        close(fd);
+        signal(SIGTTOU, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        execvp(argv[1], argv + 1);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    signal(SIGINT, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    if (pid > 0) {
+        pid_t result;
+        do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+        if (result > 0 && WIFEXITED(status)) code = WEXITSTATUS(status);
+        if (result > 0 && WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+    }
+    tcsetpgrp(fd, old);
+    close(fd);
+    return code;
+}
+#endif
+"#
+
+fn has_console() -> Bool / IO {
+  let test = if windows() {
+    run_captured("cmd.exe", ["/d", "/c", "ver >CONOUT$ 2>NUL"])
+  } else {
+    run_captured("/bin/sh", ["-c", ": </dev/tty >/dev/tty"])
+  }
+  match test { .Ok((0, _, _)) => true, _ => false }
+}
+
+fn run_console(clang: Option[String], exe: String, args: List[String]) -> Result[Int, String] / IO {
+  let tool = find_clang(clang)?
+  let dir = temp_dir(temp_root(), "keel-console-")?
+  defer { remove_tree(dir) }
+  let launcher = temp_exe(dir)
+  let source = "${dir}/console.c"
+  io.write_file(source, console_launcher)?
+  let flags: List[String] = if detect_target_os(tool) == TargetOs.OsWindowsGnu { ["-municode"] } else { [] }
+  checked_tool(tool, join([flags, [source, "-o", launcher]]), "clang failed compiling console launcher")?
+  let argv = if windows() { join([[windows_arg(exe)], args.map(windows_arg)]) } else { args }
+  let (code, _, _) = run_captured(launcher, join([[exe], argv]))?
+  .Ok(code)
+}
+
+fn run_live(clang: Option[String], exe: String, args: List[String]) -> Result[Int, String] / IO {
+  let _ = clang
+  let input = io.read_stdin_bytes(0x7fffffffffffffff)?
+  let (code, stdout, stderr) = run_executable_args(exe, args, .Some(input), [])?
+  io.write_stdout_bytes(stdout)?
+  if stderr.len > 0 {
+    let n = if stderr[stderr.len - 1] == 10 { stderr.len - 1 } else { stderr.len }
+    io.eprintln(stderr[0..<n].to_string()?)?
+  }
+  .Ok(code)
+}
+
+pub fn run_executable_live(exe_path: String, args: List[String]) -> Result[Int, String] / IO =
+  run_live(.None, exe_path, args)
+
+pub fn run_native_cli_live(clang: Option[String], debug: Bool, args: List[String],
+                           runtime_dir: String, v: validator.Verified) -> Result[Int, String] / {IO, Mut} {
+  let dir = temp_dir(temp_root(), "keel-run-")?
+  defer { remove_tree(dir) }
+  let exe = temp_exe(dir)
+  emit_executable(clang, debug, .ArchHost, runtime_dir, exe, v)?
+  run_live(clang, exe, args)
+}

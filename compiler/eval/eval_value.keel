@@ -1,0 +1,184 @@
+package keel_compiler version "1.0.0"
+module eval.eval_value
+
+import module support.diag
+import module support.float_fmt
+
+pub record EvalFailure(primary: String, suppressed: List[(String, diag.Span)], at: diag.Span)
+
+pub fn failure(at: diag.Span, msg: String) -> EvalFailure / {} = EvalFailure(msg, [], at)
+
+// Guest panics travel as EvalFailure. Reaching this path means the evaluator and
+// verifier disagree about the shape of a verified instruction.
+pub fn invalid(op: String) -> Never / {} = panic("invalid verified IR: ".concat(op))
+
+pub class Cell[T](mut value: T)
+pub class EvalMutex(mut contents: Value, mut locked: Bool, mut poisoned: Bool)
+pub class EvalChannel(msg_front: MutList[Value], msg_back: MutList[Value],
+                      rdr_front: MutList[Int], rdr_back: MutList[Int], mut closed: Bool)
+pub class EvalTask(id: Int, mut result: Option[Result[Value, EvalFailure]], mut joined: Bool)
+pub class MutableCollection(content: Value, mut version: Int)
+pub class ByteBuilder(data: MutList[Int])
+pub class Entry(hash: Int, key: Value, mut item: Value)
+pub record Table(ordered: MutList[Entry], buckets: MutMap[Int, List[Entry]])
+
+// The scheduler owns channel, task and scope state. Handles remain stable when
+// the scheduler queues a suspended frame that contains one of these values.
+pub enum Value {
+  VUnit, VBool(value: Bool), VInt(value: Int), VFloat(value: Float), VNaN(bits: Int), VRune(code: Int),
+  VString(value: String), VBytes(value: Bytes), VRange(first: Int, last: Int, inclusive: Bool),
+  VFailure(value: EvalFailure), VTuple(items: List[Value]),
+  VVariant(owner: String, tag: String, args: List[Value]),
+  VRecord(owner: String, fields: List[(String, Value)]),
+  VClass(owner: String, fields: Cell[List[(String, Value)]]),
+  VList(items: MutList[Value]), VSet(table: Table), VMap(table: Table),
+  VMutable(collection: MutableCollection), VBuilder(cell: Cell[Option[Value]]),
+  VByteBuilder(builder: ByteBuilder), VSlice(view: Bytes), VCell(cell: Cell[Value]),
+  VClosure(name: String, captures: List[Value]), VEvidence(name: String, args: List[Value]),
+  VAtomic(cell: Cell[Value]), VMutex(mutex: EvalMutex), VGuard(mutex: EvalMutex),
+  VChannel(channel: EvalChannel), VTask(task: EvalTask), VScope(id: Int), VHashState(state: Cell[Int])
+}
+
+pub fn none() -> Value / {} = .VVariant("Option", "None", [])
+pub fn some(x: Value) -> Value / {} = .VVariant("Option", "Some", [x])
+pub fn ok(x: Value) -> Value / {} = .VVariant("Result", "Ok", [x])
+pub fn err(x: Value) -> Value / {} = .VVariant("Result", "Err", [x])
+pub fn option(x: Option[Value]) -> Value / {} = match x {
+  .None => none(), .Some(y) => some(y)
+}
+
+pub fn list(xs: List[Value]) -> Value / Mut {
+  let out = MutList[Value].new()
+  xs.for_each(x => out.push(x))
+  .VList(out)
+}
+
+pub fn int_arg(x: Value) -> Int / {} = match x {
+  .VInt(n) => n, _ => invalid("expected Int")
+}
+
+pub fn string_arg(x: Value) -> String / {} = match x {
+  .VString(s) => s, _ => invalid("expected String")
+}
+
+// Keel has no Float.from_bits. Keep KMI1 NaN literals in their original
+// encoding so to_bits can observe the sign, quiet bit and payload.
+pub fn float_literal(bits: Int) -> Value / {} {
+  let exponent = (bits >>> 52) & 2047
+  let fraction = bits & 0x000f_ffff_ffff_ffff
+  if exponent == 2047 {
+    if fraction != 0 { return .VNaN(bits) }
+    return .VFloat(if bits < 0 { -1.0 / 0.0 } else { 1.0 / 0.0 })
+  }
+  // Every significand fits in 53 bits. Scale by exact powers of two, with
+  // the smallest factor last so subnormals are rounded only at their true size.
+  let n = if exponent == 0 { fraction } else { fraction | (1 << 52) }
+  let power = if exponent == 0 { -1074 } else { exponent - 1075 }
+  let mut left = if power < 0 { -power } else { power }
+  let mut factor = if power < 0 { 0.5 } else { 2.0 }
+  let mut x = n.to_float()
+  while left > 0 {
+    if (left & 1) == 1 { x = x * factor }
+    left = left >> 1
+    if left > 0 { factor = factor * factor }
+  }
+  .VFloat(if bits < 0 { -x } else { x })
+}
+
+fn finish(raw: Bytes) -> String / {} = match raw.to_string() {
+  .Ok(s) => s, .Err(msg) => invalid(msg)
+}
+
+// IR rune literals carry scalar code points. The Show witness emits the
+// character itself, whereas diagnostic rendering adds single quotes.
+pub fn rune_string(cp: Int) -> String / {} {
+  let raw = Bytes.build { out =>
+    if cp < 0x80 {
+      out.push_byte(cp)
+    } else {
+      if cp < 0x800 {
+        out.push_byte(0xc0 | (cp >> 6))
+      } else {
+        if cp < 0x10000 {
+          out.push_byte(0xe0 | (cp >> 12))
+        } else {
+          out.push_byte(0xf0 | (cp >> 18))
+          out.push_byte(0x80 | ((cp >> 12) & 63))
+        }
+        out.push_byte(0x80 | ((cp >> 6) & 63))
+      }
+      out.push_byte(0x80 | (cp & 63))
+    }
+  }
+  finish(raw)
+}
+
+// OCaml %S escapes non-ASCII bytes individually, including valid UTF-8.
+fn quote(raw: Bytes) -> String / {} {
+  let buf = Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let b = raw[i]
+      match b {
+        34 => out.push_string("\\\""), 92 => out.push_string("\\\\"),
+        8 => out.push_string("\\b"), 9 => out.push_string("\\t"),
+        10 => out.push_string("\\n"), 13 => out.push_string("\\r"),
+        _ => if b >= 32 && b <= 126 {
+          out.push_byte(b)
+        } else {
+          out.push_byte(92)
+          out.push_byte(48 + b / 100)
+          out.push_byte(48 + (b / 10) % 10)
+          out.push_byte(48 + b % 10)
+        }
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  }
+  finish(buf)
+}
+
+fn items(xs: List[Value]) -> String / Mut = xs.map(show_value).join(", ")
+
+pub fn show_value(value: Value) -> String / Mut = match value {
+  .VUnit => "unit",
+  .VBool(b) => if b { "true" } else { "false" },
+  .VInt(i) => i.to_string(),
+  .VFloat(f) => float_fmt.format_float(f),
+  .VNaN(_) => "NaN",
+  .VRune(r) => "'".concat(rune_string(r)).concat("'"),
+  .VString(s) => quote(s.bytes()),
+  .VBytes(b) => "Bytes(".concat(quote(b)).concat(")"),
+  .VRange(a, b, incl) => a.to_string().concat(if incl { ".." } else { "..<" }).concat(b.to_string()),
+  .VFailure(f) => {
+    let reasons = f.suppressed.map(p => quote(p.0.bytes())).join(", ")
+    "Failure(".concat(quote(f.primary.bytes())).concat(", [").concat(reasons).concat("])")
+  },
+  .VTuple(xs) => "(".concat(items(xs)).concat(")"),
+  .VVariant(_, tag, xs) => {
+    let name = ".".concat(tag)
+    if xs.len == 0 { name } else { name.concat("(").concat(items(xs)).concat(")") }
+  },
+  .VRecord(_, fields) => {
+    let fs = fields.map(p => p.0.concat(" = ").concat(show_value(p.1)))
+    "{".concat(fs.join(", ")).concat("}")
+  },
+  .VList(xs) => "[".concat(items(xs.snapshot())).concat("]"),
+  .VSet(t) => "Set[".concat(items(t.ordered.snapshot().map(e => e.key))).concat("]"),
+  .VMap(t) => {
+    let entries = t.ordered.snapshot().map(e => Value.VTuple([e.key, e.item]))
+    "Map[".concat(items(entries)).concat("]")
+  },
+  .VClass(n, _) => "<".concat(n).concat(">"),
+  .VMutable(_) => "<mutable collection>",
+  .VBuilder(_) => "<builder>", .VByteBuilder(_) => "<builder>",
+  .VSlice(_) => "<ByteSlice>",
+  .VClosure(n, _) => "<fn ".concat(n).concat(">"),
+  .VEvidence(n, _) => "<witness ".concat(n).concat(">"),
+  .VCell(_) => "<cell>", .VAtomic(_) => "<Atomic>",
+  .VMutex(_) => "<Mutex>", .VGuard(_) => "<MutexGuard>",
+  .VChannel(_) => "<Channel>", .VTask(_) => "<Task>", .VScope(_) => "<scope>",
+  .VHashState(_) => "<HashState>"
+}

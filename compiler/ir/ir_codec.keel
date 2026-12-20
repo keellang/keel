@@ -1,0 +1,744 @@
+package keel_compiler version "1.0.0"
+module ir.ir_codec
+
+import module ir.ir
+import module support.blake256
+import module support.diag
+import module support.ordered_map
+
+pub record Fragment(
+  frag_schemas: List[(String, ir.Schema)],
+  frag_consts: List[(String, String)],
+  frag_functions: List[ir.Func],
+  // Only anonymous inspection needs to retain the embedded cache key and
+  // the binding used for relative spans. Neither belongs to the linked IR.
+  wire: Option[(String, String)]
+)
+
+const VERSION: Int = 1
+const DIGEST_LEN: Int = 32
+const MAX_STRING_LEN: Int = 16_777_216
+const MAX_LIST_LEN: Int = 262_144
+const MAX_DEPTH: Int = 256
+const MAX_VALID_ID: Int = 1_000_000_000
+
+// Only these three lists are sorted. Constant initialization order, parameter
+// order, and the order of alternatives in an enum are significant.
+pub fn canonicalize_fragment(frag: Fragment) -> Fragment / {} {
+  let named = frag.frag_functions.map(f => (f.name, f))
+  let funcs = ordered_map.sort_pairs(named).map(pair => {
+    let f = pair.1
+    f.copy(blocks = sort_blocks(f.blocks))
+  })
+  frag.copy(frag_schemas = ordered_map.sort_pairs(frag.frag_schemas), frag_functions = funcs)
+}
+
+// Stable numeric ordering also covers non-dense and negative signed labels.
+pub fn sort_blocks(blocks: List[ir.Block]) -> List[ir.Block] / {} {
+  if blocks.len < 2 { return blocks }
+  let mid = blocks.len / 2
+  let left = sort_blocks(blocks[0..<mid])
+  let right = sort_blocks(blocks[mid..<blocks.len])
+  List[ir.Block].build { out =>
+    let mut i = 0
+    let mut j = 0
+    while i < left.len || j < right.len {
+      if j == right.len || (i < left.len && left[i].label <= right[j].label) {
+        out.push(left[i])
+        i = i + 1
+      } else {
+        out.push(right[j])
+        j = j + 1
+      }
+    }
+  }
+}
+
+// The support hash is lowercase hexadecimal. The wire trailer is its 32 raw bytes.
+fn nibble(b: Int) -> Int / {} = if b <= 57 { b - 48 } else { b - 87 }
+
+fn digest(data: Bytes) -> Bytes / {} {
+  let hex = blake256.hash_bytes(data).bytes()
+  Bytes.build { out =>
+    let mut i = 0
+    while i < hex.len {
+      out.push_byte((nibble(hex[i]) << 4) | nibble(hex[i + 1]))
+      i = i + 2
+    }
+  }
+}
+
+// KMI1 integers are little-endian. Move the 64-bit literal payload unchanged,
+// including the sign of zero and every NaN payload bit.
+fn put_i32(out: scoped mut Bytes, n: Int) -> Result[Unit, String] / {} {
+  if n < -2_147_483_648 || n > 2_147_483_647 {
+    return .Err("integer out of signed 32-bit range: ${n}")
+  }
+  out.push_byte(n & 255)
+  out.push_byte((n >>> 8) & 255)
+  out.push_byte((n >>> 16) & 255)
+  out.push_byte((n >>> 24) & 255)
+  .Ok(unit)
+}
+
+fn put_i64(out: scoped mut Bytes, n: Int) -> Unit / {} {
+  let mut shift = 0
+  while shift < 64 {
+    out.push_byte((n >>> shift) & 255)
+    shift = shift + 8
+  }
+}
+
+fn put_bool(out: scoped mut Bytes, value: Bool) -> Unit / {} =
+  out.push_byte(if value { 1 } else { 0 })
+
+fn put_length(out: scoped mut Bytes, len: Int) -> Result[Unit, String] / {} {
+  if len > MAX_STRING_LEN { return .Err("string length out of bounds: ${len}") }
+  put_i32(out, len)
+}
+
+fn put_str(out: scoped mut Bytes, s: String) -> Result[Unit, String] / {} {
+  put_length(out, s.byte_len())?
+  out.push_string(s)
+  .Ok(unit)
+}
+
+fn put_bytes(out: scoped mut Bytes, data: Bytes) -> Result[Unit, String] / {} {
+  put_length(out, data.len)?
+  data.with_slice(0..<data.len) { view => out.push_slice(view) }
+  .Ok(unit)
+}
+
+fn put_list[T](out: scoped mut Bytes, xs: List[T],
+               put: scoped fn(scoped mut Bytes, T) -> Result[Unit, String] / {}) -> Result[Unit, String] / {} {
+  if xs.len > MAX_LIST_LEN { return .Err("list length out of bounds: ${xs.len}") }
+  put_i32(out, xs.len)?
+  let mut i = 0
+  while i < xs.len {
+    put(out, xs[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn put_types(out: scoped mut Bytes, xs: List[ir.IrTy], depth: Int) -> Result[Unit, String] / {} =
+  put_list(out, xs, (buf, t) => put_ty(buf, t, depth))
+
+fn put_ty(out: scoped mut Bytes, ty: ir.IrTy, depth: Int) -> Result[Unit, String] / {} {
+  if depth > MAX_DEPTH { return .Err("type nesting depth exceeded") }
+  let d = depth + 1
+  match ty {
+    .TUnit => { out.push_byte(0); .Ok(unit) },
+    .TBool => { out.push_byte(1); .Ok(unit) },
+    .TInt => { out.push_byte(2); .Ok(unit) },
+    .TFloat => { out.push_byte(3); .Ok(unit) },
+    .TRune => { out.push_byte(4); .Ok(unit) },
+    .TString => { out.push_byte(5); .Ok(unit) },
+    .TBytes => { out.push_byte(6); .Ok(unit) },
+    .TRange => { out.push_byte(7); .Ok(unit) },
+    .TFailure => { out.push_byte(8); .Ok(unit) },
+    .TNever => { out.push_byte(9); .Ok(unit) },
+    .TVar(name) => { out.push_byte(10); put_str(out, name) },
+    .TOption(x) => { out.push_byte(11); put_ty(out, x, d) },
+    .TResult(x, y) => { out.push_byte(12); put_ty(out, x, d)?; put_ty(out, y, d) },
+    .TTuple(ts) => { out.push_byte(13); put_types(out, ts, d) },
+    .TList(x) => { out.push_byte(14); put_ty(out, x, d) },
+    .TSet(x) => { out.push_byte(15); put_ty(out, x, d) },
+    .TMap(k, v) => { out.push_byte(16); put_ty(out, k, d)?; put_ty(out, v, d) },
+    .TMutList(x) => { out.push_byte(17); put_ty(out, x, d) },
+    .TMutSet(x) => { out.push_byte(18); put_ty(out, x, d) },
+    .TMutMap(k, v) => { out.push_byte(19); put_ty(out, k, d)?; put_ty(out, v, d) },
+    .TAtomic(x) => { out.push_byte(20); put_ty(out, x, d) },
+    .TMutex(x) => { out.push_byte(21); put_ty(out, x, d) },
+    .TChannel(x) => { out.push_byte(22); put_ty(out, x, d) },
+    .TTask(x) => { out.push_byte(23); put_ty(out, x, d) },
+    .TNominal(name, ts) => { out.push_byte(24); put_str(out, name)?; put_types(out, ts, d) },
+    .TFn(send, ts, ret, effects) => {
+      out.push_byte(25)
+      put_bool(out, send)
+      put_types(out, ts, d)?
+      put_ty(out, ret, d)?
+      put_list(out, effects, put_str)
+    },
+    .TScopedMut(x) => { out.push_byte(26); put_ty(out, x, d) },
+    .TScopedView(name, ts) => { out.push_byte(27); put_str(out, name)?; put_types(out, ts, d) },
+    .TScopedFn(ts, ret, effects) => {
+      out.push_byte(28)
+      put_types(out, ts, d)?
+      put_ty(out, ret, d)?
+      put_list(out, effects, put_str)
+    },
+    .TCell(x) => { out.push_byte(29); put_ty(out, x, d) },
+    .TEvidence(name) => { out.push_byte(30); put_str(out, name) }
+  }
+}
+
+fn put_lit(out: scoped mut Bytes, lit: ir.Literal) -> Result[Unit, String] / {} = match lit {
+  .LUnit => { out.push_byte(0); .Ok(unit) },
+  .LBool(b) => { out.push_byte(1); put_bool(out, b); .Ok(unit) },
+  .LInt(n) => { out.push_byte(2); put_i64(out, n); .Ok(unit) },
+  .LFloat(bits) => { out.push_byte(3); put_i64(out, bits); .Ok(unit) },
+  .LRune(r) => { out.push_byte(4); put_i32(out, r) },
+  .LString(s) => { out.push_byte(5); put_str(out, s) },
+  .LBytes(data) => { out.push_byte(6); put_bytes(out, data) }
+}
+
+fn put_field(out: scoped mut Bytes, f: ir.Field) -> Result[Unit, String] / {} {
+  put_str(out, f.field)?
+  put_bool(out, f.mutable_field)
+  put_ty(out, f.field_ty, 0)
+}
+
+fn put_schema(out: scoped mut Bytes, schema: ir.Schema, depth: Int) -> Result[Unit, String] / {} {
+  if depth > MAX_DEPTH { return .Err("schema nesting depth exceeded") }
+  match schema {
+    .Record(fields) => { out.push_byte(0); put_list(out, fields, put_field) },
+    .Class(fields) => { out.push_byte(1); put_list(out, fields, put_field) },
+    .Enum(cases) => {
+      out.push_byte(2)
+      put_list(out, cases, (buf, item) => {
+        put_str(buf, item.0)?
+        put_list(buf, item.1, put_field)
+      })
+    },
+    .Poly(params, body) => {
+      out.push_byte(3)
+      put_list(out, params, put_str)?
+      put_schema(out, body, depth + 1)
+    }
+  }
+}
+
+fn put_opcode(out: scoped mut Bytes, op: ir.Opcode) -> Result[Unit, String] / {} = match op {
+  .Lit(lit) => { out.push_byte(0); put_lit(out, lit) },
+  .ConstGet(s) => { out.push_byte(1); put_str(out, s) },
+  .Unary(s) => { out.push_byte(2); put_str(out, s) },
+  .Binary(s) => { out.push_byte(3); put_str(out, s) },
+  .IoOp(s) => { out.push_byte(4); put_str(out, s) },
+  .IntOp(s) => { out.push_byte(5); put_str(out, s) },
+  .StringOp(s) => { out.push_byte(6); put_str(out, s) },
+  .TupleMake => { out.push_byte(7); .Ok(unit) },
+  .TupleGet(i) => { out.push_byte(8); put_i32(out, i) },
+  .Construct(s) => { out.push_byte(9); put_str(out, s) },
+  .FieldGet(s) => { out.push_byte(10); put_str(out, s) },
+  .FieldSet(s) => { out.push_byte(11); put_str(out, s) },
+  .Copy(fields) => { out.push_byte(12); put_list(out, fields, put_str) },
+  .Variant(name, tag) => { out.push_byte(13); put_str(out, name)?; put_str(out, tag) },
+  .TagIs(s) => { out.push_byte(14); put_str(out, s) },
+  .Payload(i) => { out.push_byte(15); put_i32(out, i) },
+  .ListMake => { out.push_byte(16); .Ok(unit) },
+  .Index => { out.push_byte(17); .Ok(unit) },
+  .CollectionNew => { out.push_byte(18); .Ok(unit) },
+  .CollectionOp(s) => { out.push_byte(19); put_str(out, s) },
+  .BuilderNew => { out.push_byte(20); .Ok(unit) },
+  .BuilderOp(s) => { out.push_byte(21); put_str(out, s) },
+  .BuilderFreeze => { out.push_byte(22); .Ok(unit) },
+  .SliceBorrow => { out.push_byte(23); .Ok(unit) },
+  .SliceOp(s) => { out.push_byte(24); put_str(out, s) },
+  .CellNew => { out.push_byte(25); .Ok(unit) },
+  .CellGet => { out.push_byte(26); .Ok(unit) },
+  .CellSet => { out.push_byte(27); .Ok(unit) },
+  .ClosureMake(s) => { out.push_byte(28); put_str(out, s) },
+  .CallDirect(s) => { out.push_byte(29); put_str(out, s) },
+  .CallIndirect => { out.push_byte(30); .Ok(unit) },
+  .EvidenceMake(s) => { out.push_byte(31); put_str(out, s) },
+  .CallWitness(s) => { out.push_byte(32); put_str(out, s) },
+  .DeferPush => { out.push_byte(33); .Ok(unit) },
+  .DeferRun => { out.push_byte(34); .Ok(unit) },
+  .RecoverEnter(i) => { out.push_byte(35); put_i32(out, i) },
+  .RecoverExit => { out.push_byte(36); .Ok(unit) },
+  .Panic => { out.push_byte(37); .Ok(unit) },
+  .Trace => { out.push_byte(38); .Ok(unit) },
+  .RefEq => { out.push_byte(39); .Ok(unit) },
+  .AtomicOp(s) => { out.push_byte(40); put_str(out, s) },
+  .MutexOp(s) => { out.push_byte(41); put_str(out, s) },
+  .ChannelOp(s) => { out.push_byte(42); put_str(out, s) },
+  .TaskOp(s) => { out.push_byte(43); put_str(out, s) },
+  .AsyncSpawn => { out.push_byte(44); .Ok(unit) },
+  .AsyncAwait => { out.push_byte(45); .Ok(unit) },
+  .AsyncScope => { out.push_byte(46); .Ok(unit) },
+  .ParMap => { out.push_byte(47); .Ok(unit) },
+  .ParReduce => { out.push_byte(48); .Ok(unit) },
+  .AsyncIoOp(s) => { out.push_byte(49); put_str(out, s) }
+}
+
+fn put_span(out: scoped mut Bytes, sp: diag.Span, source_path: String) -> Result[Unit, String] / {} {
+  if sp == diag.no_span() { out.push_byte(0); return .Ok(unit) }
+  if sp.source == source_path {
+    out.push_byte(1)
+  } else if sp.source == "<prelude>" {
+    out.push_byte(2)
+  } else {
+    out.push_byte(3)
+    put_str(out, sp.source)?
+  }
+  put_i32(out, sp.start)?
+  put_i32(out, sp.stop)?
+  put_i32(out, sp.line)?
+  put_i32(out, sp.col)
+}
+
+fn put_edge(out: scoped mut Bytes, edge: ir.Edge) -> Result[Unit, String] / {} {
+  put_i32(out, edge.label)?
+  put_list(out, edge.args, put_i32)
+}
+
+fn put_term(out: scoped mut Bytes, term: ir.Terminator) -> Result[Unit, String] / {} = match term {
+  .Goto(edge) => { out.push_byte(0); put_edge(out, edge) },
+  .Branch(cond, yes, no) => {
+    out.push_byte(1)
+    put_i32(out, cond)?
+    put_edge(out, yes)?
+    put_edge(out, no)
+  },
+  .SwitchTag(value, cases, fallback) => {
+    out.push_byte(2)
+    put_i32(out, value)?
+    put_list(out, cases, (buf, item) => {
+      put_str(buf, item.0)?
+      put_edge(buf, item.1)
+    })?
+    put_edge(out, fallback)
+  },
+  .Return(value) => { out.push_byte(3); put_i32(out, value) },
+  .TailSelf(args) => { out.push_byte(4); put_list(out, args, put_i32) },
+  .Unreachable => { out.push_byte(5); .Ok(unit) }
+}
+
+fn put_instr(out: scoped mut Bytes, ins: ir.Instr, path: String) -> Result[Unit, String] / {} {
+  put_i32(out, ins.dst)?
+  put_ty(out, ins.ty, 0)?
+  put_opcode(out, ins.op)?
+  put_list(out, ins.args, put_i32)?
+  put_span(out, ins.at, path)
+}
+
+fn put_block(out: scoped mut Bytes, block: ir.Block, path: String) -> Result[Unit, String] / {} {
+  put_i32(out, block.label)?
+  put_list(out, block.params, (buf, param) => {
+    put_i32(buf, param.0)?
+    put_ty(buf, param.1, 0)
+  })?
+  put_list(out, block.code, (buf, ins) => put_instr(buf, ins, path))?
+  put_term(out, block.term)
+}
+
+fn put_func(out: scoped mut Bytes, f: ir.Func, path: String) -> Result[Unit, String] / {} {
+  put_str(out, f.name)?
+  put_list(out, f.eff_params, put_str)?
+  put_types(out, f.params, 0)?
+  put_ty(out, f.ret, 0)?
+  match f.declared {
+    .None => out.push_byte(0),
+    .Some(effs) => { out.push_byte(1); put_list(out, effs, put_str)? }
+  }
+  put_list(out, f.effects, put_str)?
+  put_i32(out, f.entry)?
+  put_list(out, f.blocks, (buf, block) => put_block(buf, block, path))?
+  put_bool(out, f.self_tail)
+  .Ok(unit)
+}
+
+fn put_body(out: scoped mut Bytes, key: String, path: String, frag: Fragment) -> Result[Unit, String] / {} {
+  out.push_string("KMI1")
+  put_i32(out, VERSION)?
+  put_str(out, key)?
+  put_list(out, frag.frag_schemas, (buf, pair) => {
+    put_str(buf, pair.0)?
+    put_schema(buf, pair.1, 0)
+  })?
+  put_list(out, frag.frag_consts, (buf, pair) => {
+    put_str(buf, pair.0)?
+    put_str(buf, pair.1)
+  })?
+  put_list(out, frag.frag_functions, (buf, f) => put_func(buf, f, path))
+}
+
+pub fn encode(key: String, source_path: String, frag: Fragment) -> Result[Bytes, String] / {} {
+  let mut status: Result[Unit, String] = .Ok(unit)
+  let body = Bytes.build { out =>
+    status = put_body(out, key, source_path, canonicalize_fragment(frag))
+  }
+  status?
+  let hash = digest(body)
+  .Ok(Bytes.build { out =>
+    body.with_slice(0..<body.len) { view => out.push_slice(view) }
+    hash.with_slice(0..<hash.len) { view => out.push_slice(view) }
+  })
+}
+
+// Reader.data contains exactly the checked body. Each read verifies its own
+// bounds before moving the cursor, so a short payload cannot consume the digest.
+record Reader(data: Bytes, pos: Int, source_path: String, longest_source: String, path_collision: Bool)
+record Payload(key: String, fragment: Fragment, alternate_source: Option[String])
+
+fn get_u8(r: scoped mut Reader) -> Result[Int, String] / {} {
+  if r.pos >= r.data.len { return .Err("unexpected EOF in .kmi artifact") }
+  let byte = r.data[r.pos]
+  r.pos = r.pos + 1
+  .Ok(byte)
+}
+
+fn get_i32(r: scoped mut Reader) -> Result[Int, String] / {} {
+  let i = r.pos
+  if i + 4 > r.data.len { return .Err("unexpected EOF in .kmi artifact") }
+  let n = r.data[i] | (r.data[i + 1] << 8) | (r.data[i + 2] << 16) | (r.data[i + 3] << 24)
+  r.pos = i + 4
+  .Ok(if n >= 0x8000_0000 { n - 0x1_0000_0000 } else { n })
+}
+
+fn get_i64(r: scoped mut Reader) -> Result[Int, String] / {} {
+  if r.pos + 8 > r.data.len { return .Err("unexpected EOF in .kmi artifact") }
+  let mut n = 0
+  let mut i = 0
+  while i < 8 {
+    n = n | (r.data[r.pos + i] << (8 * i))
+    i = i + 1
+  }
+  r.pos = r.pos + 8
+  .Ok(n)
+}
+
+fn get_id(r: scoped mut Reader, kind: String) -> Result[Int, String] / {} {
+  let n = get_i32(r)?
+  if n < 0 || n >= MAX_VALID_ID { return .Err("${kind} out of range: ${n}") }
+  .Ok(n)
+}
+
+fn get_value(r: scoped mut Reader) -> Result[Int, String] / {} = get_id(r, "SSA value id")
+
+fn get_bool(r: scoped mut Reader) -> Result[Bool, String] / {} {
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(false),
+    1 => .Ok(true),
+    _ => .Err("invalid bool tag ${tag}")
+  }
+}
+
+fn get_bytes(r: scoped mut Reader) -> Result[Bytes, String] / {} {
+  let len = get_i32(r)?
+  if len < 0 || len > MAX_STRING_LEN { return .Err("string length out of bounds: ${len}") }
+  let start = r.pos
+  if start + len > r.data.len { return .Err("unexpected EOF in .kmi artifact") }
+  r.pos = start + len
+  .Ok(r.data[start..<r.pos])
+}
+
+fn get_str(r: scoped mut Reader) -> Result[String, String] / {} = get_bytes(r)?.to_string()
+
+fn get_list[T](r: scoped mut Reader,
+               get: scoped fn(scoped mut Reader) -> Result[T, String] / {}) -> Result[List[T], String] / {} {
+  let len = get_i32(r)?
+  if len < 0 || len > MAX_LIST_LEN { return .Err("list length out of bounds: ${len}") }
+  let mut status: Result[Unit, String] = .Ok(unit)
+  let items = List[T].build { out =>
+    while out.len < len {
+      match get(r) {
+        .Ok(item) => out.push(item),
+        .Err(msg) => { status = .Err(msg); break }
+      }
+    }
+  }
+  status?
+  .Ok(items)
+}
+
+fn get_types(r: scoped mut Reader, depth: Int) -> Result[List[ir.IrTy], String] / {} =
+  get_list[ir.IrTy](r, cur => get_ty(cur, depth))
+
+fn get_ty(r: scoped mut Reader, depth: Int) -> Result[ir.IrTy, String] / {} {
+  if depth > MAX_DEPTH { return .Err("type nesting depth exceeded") }
+  let d = depth + 1
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(.TUnit),
+    1 => .Ok(.TBool),
+    2 => .Ok(.TInt),
+    3 => .Ok(.TFloat),
+    4 => .Ok(.TRune),
+    5 => .Ok(.TString),
+    6 => .Ok(.TBytes),
+    7 => .Ok(.TRange),
+    8 => .Ok(.TFailure),
+    9 => .Ok(.TNever),
+    10 => .Ok(.TVar(get_str(r)?)),
+    11 => .Ok(.TOption(get_ty(r, d)?)),
+    12 => .Ok(.TResult(get_ty(r, d)?, get_ty(r, d)?)),
+    13 => .Ok(.TTuple(get_types(r, d)?)),
+    14 => .Ok(.TList(get_ty(r, d)?)),
+    15 => .Ok(.TSet(get_ty(r, d)?)),
+    16 => .Ok(.TMap(get_ty(r, d)?, get_ty(r, d)?)),
+    17 => .Ok(.TMutList(get_ty(r, d)?)),
+    18 => .Ok(.TMutSet(get_ty(r, d)?)),
+    19 => .Ok(.TMutMap(get_ty(r, d)?, get_ty(r, d)?)),
+    20 => .Ok(.TAtomic(get_ty(r, d)?)),
+    21 => .Ok(.TMutex(get_ty(r, d)?)),
+    22 => .Ok(.TChannel(get_ty(r, d)?)),
+    23 => .Ok(.TTask(get_ty(r, d)?)),
+    24 => .Ok(.TNominal(get_str(r)?, get_types(r, d)?)),
+    25 => .Ok(.TFn(get_bool(r)?, get_types(r, d)?, get_ty(r, d)?, get_list(r, get_str)?)),
+    26 => .Ok(.TScopedMut(get_ty(r, d)?)),
+    27 => .Ok(.TScopedView(get_str(r)?, get_types(r, d)?)),
+    28 => .Ok(.TScopedFn(get_types(r, d)?, get_ty(r, d)?, get_list(r, get_str)?)),
+    29 => .Ok(.TCell(get_ty(r, d)?)),
+    30 => .Ok(.TEvidence(get_str(r)?)),
+    _ => .Err("unknown ir_ty tag ${tag}")
+  }
+}
+
+fn get_lit(r: scoped mut Reader) -> Result[ir.Literal, String] / {} {
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(.LUnit),
+    1 => .Ok(.LBool(get_bool(r)?)),
+    2 => .Ok(.LInt(get_i64(r)?)),
+    3 => .Ok(.LFloat(get_i64(r)?)),
+    4 => .Ok(.LRune(get_i32(r)?)),
+    5 => .Ok(.LString(get_str(r)?)),
+    6 => .Ok(.LBytes(get_bytes(r)?)),
+    _ => .Err("unknown literal tag ${tag}")
+  }
+}
+
+fn get_field(r: scoped mut Reader) -> Result[ir.Field, String] / {} {
+  let name = get_str(r)?
+  let mutable = get_bool(r)?
+  .Ok(ir.Field(name, mutable, get_ty(r, 0)?))
+}
+
+fn get_case(r: scoped mut Reader) -> Result[(String, List[ir.Field]), String] / {} {
+  let tag = get_str(r)?
+  .Ok((tag, get_list(r, get_field)?))
+}
+
+fn get_schema(r: scoped mut Reader, depth: Int) -> Result[ir.Schema, String] / {} {
+  if depth > MAX_DEPTH { return .Err("schema nesting depth exceeded") }
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(.Record(get_list(r, get_field)?)),
+    1 => .Ok(.Class(get_list(r, get_field)?)),
+    2 => .Ok(.Enum(get_list(r, get_case)?)),
+    3 => {
+      let params = get_list(r, get_str)?
+      .Ok(.Poly(params, get_schema(r, depth + 1)?))
+    },
+    _ => .Err("unknown schema tag ${tag}")
+  }
+}
+
+fn get_opcode(r: scoped mut Reader) -> Result[ir.Opcode, String] / {} {
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(.Lit(get_lit(r)?)),
+    1 => .Ok(.ConstGet(get_str(r)?)),
+    2 => .Ok(.Unary(get_str(r)?)),
+    3 => .Ok(.Binary(get_str(r)?)),
+    4 => .Ok(.IoOp(get_str(r)?)),
+    5 => .Ok(.IntOp(get_str(r)?)),
+    6 => .Ok(.StringOp(get_str(r)?)),
+    7 => .Ok(.TupleMake),
+    8 => .Ok(.TupleGet(get_i32(r)?)),
+    9 => .Ok(.Construct(get_str(r)?)),
+    10 => .Ok(.FieldGet(get_str(r)?)),
+    11 => .Ok(.FieldSet(get_str(r)?)),
+    12 => .Ok(.Copy(get_list(r, get_str)?)),
+    13 => .Ok(.Variant(get_str(r)?, get_str(r)?)),
+    14 => .Ok(.TagIs(get_str(r)?)),
+    15 => .Ok(.Payload(get_i32(r)?)),
+    16 => .Ok(.ListMake),
+    17 => .Ok(.Index),
+    18 => .Ok(.CollectionNew),
+    19 => .Ok(.CollectionOp(get_str(r)?)),
+    20 => .Ok(.BuilderNew),
+    21 => .Ok(.BuilderOp(get_str(r)?)),
+    22 => .Ok(.BuilderFreeze),
+    23 => .Ok(.SliceBorrow),
+    24 => .Ok(.SliceOp(get_str(r)?)),
+    25 => .Ok(.CellNew),
+    26 => .Ok(.CellGet),
+    27 => .Ok(.CellSet),
+    28 => .Ok(.ClosureMake(get_str(r)?)),
+    29 => .Ok(.CallDirect(get_str(r)?)),
+    30 => .Ok(.CallIndirect),
+    31 => .Ok(.EvidenceMake(get_str(r)?)),
+    32 => .Ok(.CallWitness(get_str(r)?)),
+    33 => .Ok(.DeferPush),
+    34 => .Ok(.DeferRun),
+    35 => .Ok(.RecoverEnter(get_i32(r)?)),
+    36 => .Ok(.RecoverExit),
+    37 => .Ok(.Panic),
+    38 => .Ok(.Trace),
+    39 => .Ok(.RefEq),
+    40 => .Ok(.AtomicOp(get_str(r)?)),
+    41 => .Ok(.MutexOp(get_str(r)?)),
+    42 => .Ok(.ChannelOp(get_str(r)?)),
+    43 => .Ok(.TaskOp(get_str(r)?)),
+    44 => .Ok(.AsyncSpawn),
+    45 => .Ok(.AsyncAwait),
+    46 => .Ok(.AsyncScope),
+    47 => .Ok(.ParMap),
+    48 => .Ok(.ParReduce),
+    49 => .Ok(.AsyncIoOp(get_str(r)?)),
+    _ => .Err("unknown opcode tag ${tag}")
+  }
+}
+
+fn get_span(r: scoped mut Reader) -> Result[diag.Span, String] / {} {
+  let tag = get_u8(r)?
+  let source = match tag {
+    0 => return .Ok(diag.no_span()),
+    1 => r.source_path,
+    2 => "<prelude>",
+    3 => {
+      let path = get_str(r)?
+      if path == r.source_path { r.path_collision = true }
+      if path.byte_len() > r.longest_source.byte_len() { r.longest_source = path }
+      path
+    },
+    _ => return .Err("unknown span tag ${tag}")
+  }
+  let start = get_i32(r)?
+  let stop = get_i32(r)?
+  let line = get_i32(r)?
+  .Ok(diag.Span(source, start, stop, line, get_i32(r)?))
+}
+
+fn get_edge(r: scoped mut Reader) -> Result[ir.Edge, String] / {} {
+  let label = get_id(r, "block label")?
+  .Ok(ir.Edge(label, get_list(r, get_value)?))
+}
+
+fn get_switch_case(r: scoped mut Reader) -> Result[(String, ir.Edge), String] / {} {
+  let tag = get_str(r)?
+  .Ok((tag, get_edge(r)?))
+}
+
+fn get_term(r: scoped mut Reader) -> Result[ir.Terminator, String] / {} {
+  let tag = get_u8(r)?
+  match tag {
+    0 => .Ok(.Goto(get_edge(r)?)),
+    1 => {
+      let cond = get_value(r)?
+      let yes = get_edge(r)?
+      .Ok(.Branch(cond, yes, get_edge(r)?))
+    },
+    2 => {
+      let value = get_value(r)?
+      let cases = get_list(r, get_switch_case)?
+      .Ok(.SwitchTag(value, cases, get_edge(r)?))
+    },
+    3 => .Ok(.Return(get_value(r)?)),
+    4 => .Ok(.TailSelf(get_list(r, get_value)?)),
+    5 => .Ok(.Unreachable),
+    _ => .Err("unknown terminator tag ${tag}")
+  }
+}
+
+fn get_instr(r: scoped mut Reader) -> Result[ir.Instr, String] / {} {
+  let dst = get_value(r)?
+  let ty = get_ty(r, 0)?
+  let op = get_opcode(r)?
+  let args = get_list(r, get_value)?
+  .Ok(ir.Instr(dst, ty, op, args, get_span(r)?))
+}
+
+fn get_param(r: scoped mut Reader) -> Result[(Int, ir.IrTy), String] / {} {
+  let value = get_value(r)?
+  .Ok((value, get_ty(r, 0)?))
+}
+
+fn get_block(r: scoped mut Reader) -> Result[ir.Block, String] / {} {
+  let label = get_id(r, "block label")?
+  let params = get_list(r, get_param)?
+  let code = get_list(r, get_instr)?
+  .Ok(ir.Block(label, params, code, get_term(r)?))
+}
+
+fn get_func(r: scoped mut Reader) -> Result[ir.Func, String] / {} {
+  let name = get_str(r)?
+  let eff_params = get_list(r, get_str)?
+  let params = get_types(r, 0)?
+  let ret = get_ty(r, 0)?
+  let tag = get_u8(r)?
+  let declared: Option[List[String]] = match tag {
+    0 => .None,
+    1 => .Some(get_list(r, get_str)?),
+    _ => return .Err("invalid option tag ${tag}")
+  }
+  let effects = get_list(r, get_str)?
+  let entry = get_id(r, "entry block label")?
+  let blocks = get_list(r, get_block)?
+  .Ok(ir.Func(name, eff_params, params, ret, declared, effects, entry, blocks, get_bool(r)?))
+}
+
+fn get_named_schema(r: scoped mut Reader) -> Result[(String, ir.Schema), String] / {} {
+  let name = get_str(r)?
+  .Ok((name, get_schema(r, 0)?))
+}
+
+fn get_const(r: scoped mut Reader) -> Result[(String, String), String] / {} {
+  let name = get_str(r)?
+  .Ok((name, get_str(r)?))
+}
+
+fn get_body(r: scoped mut Reader, expected: Option[String]) -> Result[Payload, String] / {} {
+  let version = get_i32(r)?
+  if version != VERSION { return .Err("unsupported .kmi format version ${version}") }
+  let key = get_str(r)?
+  match expected {
+    .Some(wanted) if wanted != key => return .Err(".kmi key mismatch"),
+    _ => unit
+  }
+  let schemas = get_list(r, get_named_schema)?
+  let consts = get_list(r, get_const)?
+  let funcs = get_list(r, get_func)?
+  if r.pos != r.data.len { return .Err("trailing bytes in .kmi payload") }
+  let alternate: Option[String] = if r.path_collision { .Some(r.longest_source.concat("#")) } else { .None }
+  .Ok(Payload(key, canonicalize_fragment(Fragment(schemas, consts, funcs, .None)), alternate))
+}
+
+fn unpack(expected: Option[String], source_path: String, data: Bytes) -> Result[Payload, String] / {} {
+  if data.len < 8 + DIGEST_LEN { return .Err("truncated .kmi artifact") }
+  let end = data.len - DIGEST_LEN
+  let body = data[0..<end]
+  if data[end..<data.len] != digest(body) { return .Err("corrupt .kmi checksum") }
+  if body[0..<4] != b"KMI1" { return .Err("invalid .kmi magic") }
+  let mut result: Option[Result[Payload, String]] = .None
+  ignore(Reader.build(Reader(body, 4, source_path, "", false)) { r =>
+    result = .Some(get_body(r, expected))
+  })
+  match result {
+    .Some(value) => value,
+    .None => panic("reader builder did not run")
+  }
+}
+
+// Cache reads must verify the expected key. Inspection has no external key or
+// path, so use a synthetic source for tag 1 and retain the key for round trips.
+pub fn decode(expected_key: String, source_path: String, data: Bytes) -> Result[Fragment, String] / {} =
+  .Ok(unpack(.Some(expected_key), source_path, data)?.fragment)
+
+const INSPECT_SOURCE: String = "<kmi-source>"
+
+pub fn encode_fragment(frag: Fragment) -> Result[Bytes, String] / {} =
+  match frag.wire {
+    .None => encode("", INSPECT_SOURCE, frag),
+    .Some((key, path)) => encode(key, path, frag)
+  }
+
+pub fn decode_fragment(data: Bytes) -> Result[Fragment, String] / {} {
+  let payload = unpack(.None, INSPECT_SOURCE, data)?
+  // If an explicit tag 3 path also names the synthetic tag 1 source, rebind
+  // tag 1 to a path longer than every explicit name before encoding.
+  match payload.alternate_source {
+    .None => .Ok(payload.fragment.copy(wire = .Some((payload.key, INSPECT_SOURCE)))),
+    .Some(path) => {
+      let rebound = decode(payload.key, path, data)?
+      .Ok(rebound.copy(wire = .Some((payload.key, path))))
+    }
+  }
+}
+
+pub fn roundtrip(data: Bytes) -> Result[Bytes, String] / {} =
+  encode_fragment(decode_fragment(data)?)

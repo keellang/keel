@@ -1,0 +1,390 @@
+package keel_compiler version "1.0.0"
+module pkg_host.git_transport
+
+import module support.blake256
+import module support.diag
+import module support.ordered_map
+import module pkg.git_validate as gv
+import module pkg.manifest
+import module pkg.paths
+import module pkg.resolver
+import module pkg.semver
+import module pkg.text
+
+pub record Policy(allow_local_git: Bool, offline: Bool, timeout_ms: Int, max_output_bytes: Int)
+pub record TreeEntry(te_path: String, te_oid: String, te_exec: Bool)
+pub const max_tree_files: Int = 4096
+pub const max_file_bytes: Int = 16777216
+pub const max_total_tree_bytes: Int = 67108864
+
+pub fn default_policy(allow_local_git: Bool, offline: Bool) -> Policy / {} =
+  Policy(allow_local_git, offline, 60000, 33554432)
+
+fn space(c: Int) -> Bool / {} = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+
+pub fn trim(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut i = 0
+  let mut j = b.len
+  while i < j && space(b[i]) { i = i + 1 }
+  while j > i && space(b[j - 1]) { j = j - 1 }
+  text.decode(b[i..<j])
+}
+
+fn starts(s: String, prefix: String) -> Bool / {} =
+  s.byte_len() >= prefix.byte_len() && s.bytes()[0..<prefix.byte_len()] == prefix.bytes()
+
+pub fn check_url_policy(policy: Policy, url: String) -> Result[String, diag.Diag] / {} {
+  let canonical = match gv.normalize_git_url(url) {
+    .Ok(u) => u,
+    .Err(msg) => return .Err(diag.Diag("E_MANIFEST", msg, []))
+  }
+  // The cache identity drops one .git suffix. The transport must retain it.
+  let raw = url.bytes()
+  let mut n = raw.len
+  while n > 0 && raw[n - 1] == 47 { n = n - 1 }
+  let fetch = if n >= 4 && raw[(n - 4)..<n] == ".git".bytes() {
+    canonical.concat(".git")
+  } else { canonical }
+  if starts(fetch, "file://") && !policy.allow_local_git {
+    return .Err(diag.Diag("E_GIT_POLICY", "local file:// git URLs are disabled (HTTPS only): ${fetch}", []))
+  }
+  .Ok(fetch)
+}
+
+pub fn url_digest(url: String) -> String / {} =
+  blake256.hash_string(match gv.normalize_git_url(url) { .Ok(u) => u, .Err(_) => url })
+
+pub fn env_value(name: String) -> String / IO = match io.get_env(name) {
+  .Ok(.Some(value)) => value,
+  _ => ""
+}
+
+pub fn is_dir(path: String) -> Bool / IO = match io.metadata(path) {
+  .Ok(("dir", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(path) {
+    .Ok(target) => match io.metadata(target) { .Ok(("dir", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+fn devnull() -> String / IO = if io.platform().0 == "windows" { "NUL" } else { "/dev/null" }
+
+fn keep_key(k: String, ssh: Bool) -> Bool / {} =
+  k == "PATH" || k == "TMPDIR" || k == "TEMP" || k == "TMP" || k == "LANG" ||
+  k == "LC_ALL" || k == "SSL_CERT_FILE" || k == "SSL_CERT_DIR" || k == "CURL_CA_BUNDLE" ||
+  k == "HTTPS_PROXY" || k == "https_proxy" || k == "HTTP_PROXY" || k == "http_proxy" ||
+  k == "NO_PROXY" || k == "no_proxy" ||
+  (ssh && (k == "HOME" || k == "USERPROFILE" || k == "HOMEDRIVE" || k == "HOMEPATH" ||
+           k == "SYSTEMROOT" || k == "WINDIR" || k == "USERNAME" || k == "SSH_AUTH_SOCK" ||
+           k == "SSH_AGENT_PID" || k == "XDG_RUNTIME_DIR"))
+
+fn build_git_env(policy: Policy, home: String, ssh: Bool) -> Result[List[(String, Option[String])], String] / IO {
+  let inherited = io.all_env()?
+  let proto = if policy.allow_local_git { "https:ssh:file" } else { "https:ssh" }
+  let null_path = devnull()
+  let win = io.platform().0 == "windows"
+  let profile = trim(env_value("USERPROFILE"))
+  let need_home = ssh && win && trim(env_value("HOME")) == "" && profile != ""
+  let cmd = env_value("GIT_SSH_COMMAND")
+  let fallback = !win && env_value("PATH") == ""
+  .Ok(List[(String, Option[String])].build { out =>
+    inherited.for_each(pair => {
+      if !keep_key(pair.0, ssh) { out.push((pair.0, .None)) }
+    })
+    if fallback { out.push(("PATH", .Some("/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"))) }
+    out.push(("GIT_TERMINAL_PROMPT", .Some("0")))
+    out.push(("GIT_CONFIG_NOSYSTEM", .Some("1")))
+    out.push(("GIT_CONFIG_GLOBAL", .Some(null_path)))
+    out.push(("XDG_CONFIG_HOME", .Some(home)))
+    out.push(("GIT_ALLOW_PROTOCOL", .Some(proto)))
+    out.push(("GIT_LFS_SKIP_SMUDGE", .Some("1")))
+    if !ssh { out.push(("HOME", .Some(home))) }
+    if need_home { out.push(("HOME", .Some(profile))) }
+    if ssh {
+      let command = if trim(cmd) == "" { "ssh -o BatchMode=yes -o ConnectTimeout=30" } else { cmd }
+      out.push(("GIT_SSH_COMMAND", .Some(command)))
+    }
+  })
+}
+
+pub fn run_git(policy: Policy, home: String, ssh: Bool, args: List[String]) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let null_path = devnull()
+  let argv = List[String].build { out =>
+    out.push("-c"); out.push("core.hooksPath=${null_path}")
+    out.push("-c"); out.push("protocol.ext.allow=never")
+    out.push("-c"); out.push("core.symlinks=false")
+    out.push("-c"); out.push("submodule.recurse=false")
+    out.push("-c"); out.push("credential.helper=")
+    args.for_each(arg => out.push(arg))
+  }
+  let env = build_git_env(policy, home, ssh)?
+  match io.run_with("git", argv, "".bytes(), env, .None, policy.timeout_ms) {
+    .Err("timeout") => .Err("git command timed out"),
+    .Err("missing") => .Err("git executable not found in PATH"),
+    .Err(msg) => .Err("git spawn failed: ${msg}"),
+    .Ok((code, stdout, stderr)) => {
+      if stdout.len > policy.max_output_bytes || stderr.len > policy.max_output_bytes {
+        return .Err("git output exceeded size limit")
+      }
+      .Ok((code, stdout, stderr))
+    }
+  }
+}
+
+fn output(raw: Bytes) -> String / {} = match raw.to_string() {
+  .Ok(s) => trim(s), .Err(_) => "invalid UTF-8"
+}
+
+fn run_git_ok(policy: Policy, home: String, ssh: Bool, context: String, args: List[String]) -> Result[Bytes, diag.Diag] / IO =
+  match run_git(policy, home, ssh, args) {
+    .Ok((0, stdout, _)) => .Ok(stdout),
+    .Ok((code, _, stderr)) => .Err(diag.Diag("E_GIT_FETCH", "${context} (git exit ${code}): ${output(stderr)}", [])),
+    .Err(msg) => .Err(diag.Diag("E_GIT_FETCH", "${context}: ${msg}", []))
+  }
+
+pub fn ensure_bare_repo(policy: Policy, home: String, bare: String, url: String) -> Result[Unit, diag.Diag] / IO {
+  let fetch = check_url_policy(policy, url)?
+  let ssh = starts(fetch, "ssh://")
+  let exists = is_dir(bare)
+  if policy.offline {
+    if !exists { return .Err(diag.Diag("E_OFFLINE", "offline mode: git repository not cached: ${fetch}", [])) }
+  } else {
+    if !exists {
+      ignore(run_git_ok(policy, home, ssh, "init bare repo for ${fetch}",
+        ["init", "--bare", "--quiet", "--template=", "--", bare])?)
+    }
+    ignore(run_git_ok(policy, home, ssh, "fetch ${fetch}",
+      ["--git-dir", bare, "fetch", "--quiet", "--no-tags", "--prune", "--", fetch,
+       "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"])?)
+  }
+  .Ok(())
+}
+
+pub fn fetch_commit(policy: Policy, home: String, bare: String, url: String, commit: String) -> Result[Unit, diag.Diag] / IO {
+  let fetch = check_url_policy(policy, url)?
+  let ssh = starts(fetch, "ssh://")
+  match run_git(policy, home, ssh, ["--git-dir", bare, "rev-parse", "--verify", "--quiet", commit.concat("^{commit}")]) {
+    .Ok((0, _, _)) => return .Ok(()),
+    _ => ()
+  }
+  if policy.offline {
+    return .Err(diag.Diag("E_OFFLINE", "offline mode: commit ${commit} not cached for ${fetch}", []))
+  }
+  ignore(run_git_ok(policy, home, ssh, "fetch commit ${commit} from ${fetch}",
+    ["--git-dir", bare, "fetch", "--quiet", "--no-tags", "--", fetch, commit])?)
+  .Ok(())
+}
+
+fn lines(raw: Bytes) -> Result[List[String], diag.Diag] / {} = match raw.to_string() {
+  .Err(msg) => .Err(diag.Diag("E_GIT_FETCH", msg, [])),
+  .Ok(s) => .Ok(text.split(s, 10).map(line => {
+    let b = line.bytes()
+    if b.len > 0 && b[b.len - 1] == 13 { text.decode(b[0..<(b.len - 1)]) } else { line }
+  }))
+}
+
+pub fn list_semver_tags(policy: Policy, home: String, bare: String) -> Result[List[resolver.GitReleaseTag], diag.Diag] / IO {
+  let raw = run_git_ok(policy, home, false, "list git tags", ["--git-dir", bare, "for-each-ref",
+    "--format=%(refname:short)\t%(objecttype)\t%(objectname)\t%(*objectname)", "refs/tags"])?
+  let rows = lines(raw)?
+  .Ok(List[resolver.GitReleaseTag].build { out =>
+    rows.for_each(line => {
+      let cols = text.split(line, 9)
+      if cols.len == 4 {
+        let sha = if cols[1] == "commit" { cols[2] } else if cols[1] == "tag" { cols[3] } else { "" }
+        match (semver.parse_git_tag(cols[0]), gv.validate_git_rev(sha)) {
+          (.Some(v), .Ok(hex)) => out.push(resolver.GitReleaseTag(cols[0], v, hex)),
+          _ => ()
+        }
+      }
+    })
+  })
+}
+
+pub fn resolve_ref(policy: Policy, home: String, bare: String, url: String, kind: resolver.RefKind,
+                   name: String) -> Result[String, diag.Diag] / IO {
+  ignore(check_url_policy(policy, url)?)
+  let (label, prefix) = match kind {
+    .RefRev => { fetch_commit(policy, home, bare, url, name)?; ("rev", "") },
+    .RefTag => ("tag", "refs/tags/"),
+    .RefBranch => ("branch", "refs/remotes/origin/")
+  }
+  let target = prefix.concat(name).concat("^{commit}")
+  match run_git(policy, home, false, ["--git-dir", bare, "rev-parse", "--verify", "--quiet", target]) {
+    .Ok((0, stdout, _)) => match gv.validate_git_rev(output(stdout)) {
+      .Ok(hex) => .Ok(hex),
+      .Err(msg) => .Err(diag.Diag("E_GIT_FETCH", "invalid resolved commit: ${msg}", []))
+    },
+    .Ok((_, _, stderr)) => {
+      let msg = output(stderr)
+      let extra = if msg == "" { "" } else { ": ${msg}" }
+      .Err(diag.Diag("E_GIT_REF", "unable to resolve git ${label} \"${name}\" in ${url}${extra}", []))
+    },
+    .Err(msg) => .Err(diag.Diag("E_GIT_FETCH", msg, []))
+  }
+}
+
+pub fn ls_remote_default_branch(policy: Policy, home: String, url: String) -> Result[Option[String], diag.Diag] / IO {
+  let fetch = check_url_policy(policy, url)?
+  let args = if home != devnull() && is_dir(home) {
+    ["-C", home, "ls-remote", "--symref", "--", fetch, "HEAD"]
+  } else { ["ls-remote", "--symref", "--", fetch, "HEAD"] }
+  let rows = match run_git(policy, home, starts(fetch, "ssh://"), args) {
+    .Ok((0, stdout, _)) => lines(stdout)?,
+    _ => return .Ok(.None)
+  }
+  let prefix = "ref: refs/heads/"
+  let mut i = 0
+  while i < rows.len {
+    let pair = text.split(rows[i], 9)
+    if pair.len == 2 && pair[1] == "HEAD" && starts(pair[0], prefix) {
+      let b = pair[0].bytes()
+      let branch = text.decode(b[prefix.byte_len()..<b.len])
+      match gv.validate_git_ref(branch) {
+        .Ok(_) => return .Ok(.Some(branch)), .Err(_) => ()
+      }
+    }
+    i = i + 1
+  }
+  .Ok(.None)
+}
+
+pub fn git_repo_root(policy: Policy, dir: String) -> Option[String] / IO =
+  match run_git(policy, devnull(), false, ["-C", dir, "rev-parse", "--show-toplevel"]) {
+    .Ok((0, stdout, _)) => .Some(paths.canonical(paths.resolve(dir, output(stdout)))),
+    _ => .None
+  }
+
+pub fn git_working_tree_dirty(policy: Policy, dir: String) -> Option[Bool] / IO =
+  match run_git(policy, devnull(), false, ["-C", dir, "status", "--porcelain"]) {
+    .Ok((0, stdout, _)) => .Some(output(stdout) != ""),
+    _ => .None
+  }
+
+fn integrity(msg: String) -> diag.Diag / {} = diag.Diag("E_CACHE_INTEGRITY", msg, [])
+
+fn validate_safe_rel_path(path: String) -> Result[Unit, diag.Diag] / {} {
+  let b = path.bytes()
+  if b.len == 0 { return .Err(integrity("empty path in git tree")) }
+  let mut i = 0
+  let mut control = false
+  while i < b.len {
+    if b[0] == 47 || b[i] == 92 { return .Err(integrity("unsafe path in git tree: ${path}")) }
+    if b[i] < 32 || b[i] == 127 { control = true }
+    i = i + 1
+  }
+  if b.len >= 2 && b[1] == 58 { return .Err(integrity("drive-prefixed path in git tree: ${path}")) }
+  if control { return .Err(integrity("control character in git tree path: ${path}")) }
+  let parts = text.split(path, 47)
+  i = 0
+  while i < parts.len {
+    if parts[i] == "" || parts[i] == "." || parts[i] == ".." {
+      return .Err(integrity("escaping or non-canonical path in git tree: ${path}"))
+    }
+    i = i + 1
+  }
+  .Ok(())
+}
+
+pub fn snapshot[T](items: MutList[T]) -> List[T] / Mut = List[T].build { out =>
+  let mut i = 0
+  while i < items.len { out.push(items[i]); i = i + 1 }
+}
+
+pub fn read_tree_entries(policy: Policy, home: String, bare: String, commit: String) -> Result[List[TreeEntry], diag.Diag] / {IO, Mut} {
+  let data = run_git_ok(policy, home, false, "ls-tree ${commit}",
+    ["--git-dir", bare, "ls-tree", "-r", "-z", "--full-tree", commit])?
+  let rows = match data.to_string() {
+    .Ok(raw) => List[String].build { out => text.split(raw, 0).for_each(s => { if s != "" { out.push(s) } }) },
+    .Err(msg) => return .Err(integrity("malformed ls-tree output: ${msg}"))
+  }
+  if rows.len > max_tree_files {
+    return .Err(integrity("git tree ${commit} exceeds max file count (${max_tree_files})"))
+  }
+  let seen = MutMap[String, Unit].new()
+  let entries = MutList[(String, TreeEntry)].new()
+  let mut i = 0
+  while i < rows.len {
+    let raw = rows[i]
+    let b = raw.bytes()
+    let mut tab = 0
+    while tab < b.len && b[tab] != 9 { tab = tab + 1 }
+    if tab == b.len { return .Err(integrity("malformed ls-tree line: ${raw}")) }
+    let meta = text.decode(b[0..<tab])
+    let path = text.decode(b[(tab + 1)..<b.len])
+    validate_safe_rel_path(path)?
+    match seen.insert(paths.lower(path), ()) {
+      .Some(_) => return .Err(integrity("case-colliding path in remote git tree: ${path}")),
+      .None => ()
+    }
+    let fields = text.split(meta, 32)
+    if fields.len != 3 { return .Err(integrity("malformed ls-tree metadata: ${meta}")) }
+    let mode = fields[0]
+    let typ = fields[1]
+    if mode == "120000" { return .Err(integrity("disallowed symlink in remote git tree: ${path}")) }
+    if mode == "160000" || typ == "commit" { return .Err(integrity("disallowed submodule in remote git tree: ${path}")) }
+    if typ != "blob" || (mode != "100644" && mode != "100755") {
+      return .Err(integrity("unsupported git object ${mode} ${typ} at ${path}"))
+    }
+    entries.push((path, TreeEntry(path, fields[2], mode == "100755")))
+    i = i + 1
+  }
+  .Ok(ordered_map.sort_pairs(snapshot(entries)).map(p => p.1))
+}
+
+pub fn read_blob(policy: Policy, home: String, bare: String, oid: String) -> Result[Bytes, diag.Diag] / IO {
+  let limit = if policy.max_output_bytes < max_file_bytes { policy.max_output_bytes } else { max_file_bytes }
+  run_git_ok(policy.copy(max_output_bytes = limit), home, false, "cat-file blob ${oid}",
+    ["--git-dir", bare, "cat-file", "blob", oid])
+}
+
+pub fn compute_tree_digest(files: List[(String, Bytes)]) -> String / {} {
+  let sorted = ordered_map.sort_pairs(files)
+  let data = Bytes.build { out =>
+    out.push_string("keel-tree-v1\n")
+    sorted.for_each(pair => {
+      let (path, content) = pair
+      out.push_string("${path.byte_len()}:${path}\n${content.len}:")
+      content.with_slice(0..<content.len) { view => out.push_slice(view) }
+      out.push_byte(10)
+    })
+  }
+  "blake256:".concat(blake256.hash_bytes(data))
+}
+
+pub fn read_subdir_manifest_and_digest(policy: Policy, home: String, bare: String, url: String,
+    subdir: String, commit: String) -> Result[resolver.GitCandidate, diag.Diag] / {IO, Mut} {
+  let entries = read_tree_entries(policy, home, bare, commit)?
+  let prefix = if subdir == "." { "" } else { subdir.concat("/") }
+  let files = MutList[(String, Bytes)].new()
+  let mut src: Option[Bytes] = .None
+  let mut total = 0
+  let mut i = 0
+  while i < entries.len {
+    let e = entries[i]
+    if starts(e.te_path, prefix) {
+      let b = e.te_path.bytes()
+      let rel = text.decode(b[prefix.byte_len()..<b.len])
+      let content = read_blob(policy, home, bare, e.te_oid)?
+      total = total + content.len
+      if total > max_total_tree_bytes {
+        return .Err(integrity("git package ${url} at ${commit} exceeds max size (${max_total_tree_bytes} bytes)"))
+      }
+      if rel == "keel.toml" { src = .Some(content) }
+      files.push((rel, content))
+    }
+    i = i + 1
+  }
+  let label = "${url}@${commit}:${prefix}keel.toml"
+  let contents = match src {
+    .None => return .Err(diag.Diag("E_MANIFEST", "missing keel.toml in ${url} (subdir=${subdir}, commit=${commit})", [])),
+    .Some(raw) => match raw.to_string() {
+      .Ok(s) => s,
+      .Err(msg) => return .Err(diag.Diag("E_MANIFEST", "${label}: ${msg}", []))
+    }
+  }
+  let m = manifest.parse(label, contents)?
+  .Ok(resolver.GitCandidate(url, subdir, commit, m, compute_tree_digest(snapshot(files))))
+}

@@ -1,0 +1,901 @@
+package keel_compiler version "1.0.0"
+module ir.ir_opt
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_text
+import module ir.ir_validate
+import module support.float_fmt
+
+pub record Config(enabled: Bool, max_rounds: Int, enable_const_fold: Bool,
+  enable_algebraic: Bool, enable_projection: Bool, enable_gvn: Bool,
+  enable_cfg_simplify: Bool, enable_dce: Bool)
+
+pub fn default_config() -> Config / {} = Config(true, 4, true, true, true, true, true, true)
+pub fn disabled_config() -> Config / {} = default_config().copy(enabled = false)
+
+pub record Stats(st_funcs_considered: Int, st_funcs_optimized: Int, st_const_folds: Int,
+  st_algebraic_rewrites: Int, st_projection_forwards: Int, st_gvn_eliminations: Int,
+  st_cfg_simplifications: Int, st_dce_eliminations: Int, st_rounds: Int)
+
+pub fn empty_stats() -> Stats / {} = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+pub fn is_pure_func(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v, .None => panic("missing definition in verified IR")
+}
+
+pub fn record_fields_opt(schemas: List[(String, ir.Schema)], name: String) -> Option[List[ir.Field]] / {} =
+  match r.assoc(schemas, name) {
+    .Some(s) => match ir.schema_body(s) { .Record(fs) => .Some(fs), _ => .None },
+    .None => .None
+  }
+
+fn scalar(t: ir.IrTy) -> Bool / {} = ordered(t) || t == ir.IrTy.TUnit || t == ir.IrTy.TFloat || t == ir.IrTy.TBytes
+fn ordered(t: ir.IrTy) -> Bool / {} = t == ir.IrTy.TBool || t == ir.IrTy.TInt || t == ir.IrTy.TRune || t == ir.IrTy.TString
+
+fn comparison(op: String) -> Bool / {} = r.has(["==", "!=", "<", ">", "<=", ">="], op)
+
+record Facts(schemas: List[(String, ir.Schema)], types: MutMap[Int, ir.IrTy],
+  defs: MutMap[Int, ir.Instr])
+
+fn facts(schemas: List[(String, ir.Schema)], blocks: List[ir.Block]) -> Facts / Mut {
+  let d = Facts(schemas, MutMap[Int, ir.IrTy].new(), MutMap[Int, ir.Instr].new())
+  blocks.for_each(b => {
+    b.params.for_each(p => ignore(d.types.insert(p.0, p.1)))
+    b.code.for_each(i => {
+      ignore(d.types.insert(i.dst, i.ty))
+      ignore(d.defs.insert(i.dst, i))
+    })
+  })
+  d
+}
+
+fn arg_ty(d: Facts, i: ir.Instr) -> ir.IrTy / {} = need(d.types.get(i.args[0]))
+
+fn immutable_record(d: Facts, name: String) -> Bool / {} =
+  match record_fields_opt(d.schemas, name) { .Some(_) => true, .None => false }
+
+fn total(d: Facts, i: ir.Instr) -> Bool / {} = match i.op {
+  .Lit(_) => true,
+  .Unary(op) => op == "~" || op == "!" || (op == "-" && arg_ty(d, i) == ir.IrTy.TFloat),
+  .Binary(op) => r.has(["&", "|", "^", "&&", "||", "..", "..<"], op) ||
+    (r.has(["+", "-", "*", "/"], op) && arg_ty(d, i) == ir.IrTy.TFloat && need(d.types.get(i.args[1])) == ir.IrTy.TFloat) ||
+    (comparison(op) && scalar(arg_ty(d, i))),
+  .IntOp(op) => r.has(["checked_neg", "checked_add", "checked_sub", "checked_mul",
+    "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_ushr",
+    "wrapping_neg", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_shl",
+    "wrapping_shr", "wrapping_ushr", "saturating_neg", "saturating_add", "saturating_sub",
+    "saturating_mul", "to_float", "to_bits", "to_string"], op),
+  .StringOp(op) => r.has(["empty", "from_string", "bytes", "byte_len", "concat", "len", "show", "to_string"], op),
+  .TupleMake => true, .TupleGet(_) => true, .Copy(_) => true, .Variant(_, _) => true,
+  .TagIs(_) => true, .Payload(_) => true, .ListMake => true, .ClosureMake(_) => true,
+  .Construct(n) => immutable_record(d, n),
+  .FieldGet(_) => match arg_ty(d, i) {
+    .TNominal(n, _) => immutable_record(d, n), .TRange => true, .TFailure => true, _ => false
+  },
+  _ => false
+}
+
+// The key includes the complete opcode (including field names and indices).
+// A dominating partial operation has already succeeded on any path to a hit.
+fn key(op: ir.Opcode, ty: ir.IrTy, args: List[Int]) -> String / {} {
+  let name = ir_text.opcode(op)
+  let ids = args.map(x => x.to_string()).join(",")
+  "${name.bytes().len}:${name}:${ir_text.ty(ty)}:${ids}"
+}
+
+fn gvn_key(d: Facts, i: ir.Instr) -> Option[String] / {} {
+  let mut comm = false
+  let mut ty = i.ty
+  match i.op {
+    .Unary(_) => unit,
+    .Binary(op) => {
+      ty = arg_ty(d, i)
+      let eq = op == "==" || op == "!="
+      if eq && !scalar(ty) { return .None }
+      comm = (ty == ir.IrTy.TInt && r.has(["+", "*", "&", "|", "^"], op)) ||
+        (ty == ir.IrTy.TBool && (op == "&&" || op == "||")) ||
+        (eq && scalar(ty) && ty != ir.IrTy.TUnit && ty != ir.IrTy.TFloat)
+    },
+    .IntOp(op) => { comm = r.has(["checked_add", "checked_mul", "wrapping_add",
+      "wrapping_mul", "saturating_add", "saturating_mul"], op) },
+    .Lit(_) => return .None,
+    .ListMake => return .None,
+    .ClosureMake(_) => return .None,
+    _ => { if !total(d, i) { return .None } }
+  }
+  let args = i.args
+  if comm && args.len == 2 && args[0] > args[1] { return .Some(key(i.op, ty, [args[1], args[0]])) }
+  .Some(key(i.op, ty, args))
+}
+
+fn lit(d: Facts, id: Int) -> Option[ir.Literal] / {} = match d.defs.get(id) {
+  .None => .None, .Some(i) => match i.op { .Lit(v) => .Some(v), _ => .None }
+}
+
+enum Rewrite { Keep, Alias(id: Int), Replace(op: ir.Opcode, args: List[Int]), Checked(n: Option[Int]) }
+
+fn literal(v: ir.Literal) -> Rewrite / {} = .Replace(.Lit(v), [])
+fn checked(n: Option[Int]) -> Rewrite / {} = match n {
+  .None => .Keep, .Some(x) => literal(.LInt(x))
+}
+
+fn nan_bits(bits: Int) -> Bool / {} =
+  ((bits >>> 52) & 2047) == 2047 && (bits & 0x000f_ffff_ffff_ffff) != 0
+
+fn unpack(bits: Int) -> Float / {} {
+  let exponent = (bits >>> 52) & 2047
+  let fraction = bits & 0x000f_ffff_ffff_ffff
+  if exponent == 2047 {
+    if fraction != 0 { return 0.0 / 0.0 }
+    return (if bits < 0 { -1.0 / 0.0 } else { 1.0 / 0.0 })
+  }
+  // Every significand fits in 53 bits. Scale by exact powers of two, with
+  // the smallest factor last so subnormals are rounded only at their true size.
+  let n = if exponent == 0 { fraction } else { fraction | (1 << 52) }
+  let power = if exponent == 0 { -1074 } else { exponent - 1075 }
+  let mut left = if power < 0 { -power } else { power }
+  let mut factor = if power < 0 { 0.5 } else { 2.0 }
+  let mut x = n.to_float()
+  while left > 0 {
+    if (left & 1) == 1 { x = x * factor }
+    left = left >> 1
+    if left > 0 { factor = factor * factor }
+  }
+  (if bits < 0 { -x } else { x })
+}
+
+fn finish(raw: Bytes) -> String / {} = match raw.to_string() {
+  .Ok(s) => s, .Err(msg) => panic(msg)
+}
+
+// IR rune literals carry scalar code points. The Show witness emits the
+// character itself, whereas diagnostic rendering adds single quotes.
+fn rune_string(cp: Int) -> String / {} {
+  let raw = Bytes.build { out =>
+    if cp < 0x80 {
+      out.push_byte(cp)
+    } else {
+      if cp < 0x800 {
+        out.push_byte(0xc0 | (cp >> 6))
+      } else {
+        if cp < 0x10000 {
+          out.push_byte(0xe0 | (cp >> 12))
+        } else {
+          out.push_byte(0xf0 | (cp >> 18))
+          out.push_byte(0x80 | ((cp >> 12) & 63))
+        }
+        out.push_byte(0x80 | ((cp >> 6) & 63))
+      }
+      out.push_byte(0x80 | (cp & 63))
+    }
+  }
+  finish(raw)
+}
+
+pub fn literal_text(v: ir.Literal) -> Option[String] / {} = match v {
+  .LUnit => .Some("unit"),
+  .LBool(b) => .Some(if b { "true" } else { "false" }),
+  .LInt(n) => .Some(n.to_string()),
+  .LFloat(f) => .Some(float_fmt.format_float(unpack(f))),
+  .LRune(cp) => .Some(rune_string(cp)),
+  .LString(s) => .Some(s), .LBytes(_) => .None
+}
+
+fn show_literal(v: ir.Literal) -> Rewrite / {} = match literal_text(v) {
+  .Some(s) => literal(.LString(s)), .None => .Keep
+}
+
+fn compare(op: String, lt: Bool, eq: Bool, gt: Bool) -> Rewrite / {} = match op {
+  "==" => literal(.LBool(eq)), "!=" => literal(.LBool(!eq)),
+  "<" => literal(.LBool(lt)), ">" => literal(.LBool(gt)),
+  "<=" => literal(.LBool(lt || eq)), ">=" => literal(.LBool(gt || eq)),
+  _ => .Keep
+}
+
+fn float_binary(op: String, x: Int, y: Int) -> Rewrite / {} {
+  let a = unpack(x)
+  let b = unpack(y)
+  if comparison(op) { return compare(op, a < b, a == b, a > b) }
+  if nan_bits(x) || nan_bits(y) {
+    let bits = if nan_bits(x) { x } else { y }
+    return literal(.LFloat(bits | 0x0008_0000_0000_0000))
+  }
+  match op {
+    "+" => literal(.LFloat((a + b).to_bits())), "-" => literal(.LFloat((a - b).to_bits())),
+    "*" => literal(.LFloat((a * b).to_bits())), "/" => literal(.LFloat((a / b).to_bits())),
+    _ => .Keep
+  }
+}
+
+fn int_binary(op: String, x: Int, y: Int) -> Rewrite / {} = match op {
+  "+" => checked(x.checked_add(y)), "-" => checked(x.checked_sub(y)),
+  "*" => checked(x.checked_mul(y)), "/" => checked(x.checked_div(y)),
+  "%" if y != 0 => literal(.LInt(x.wrapping_rem(y))),
+  "&" => literal(.LInt(x & y)), "|" => literal(.LInt(x | y)), "^" => literal(.LInt(x ^ y)),
+  "<<" => checked(x.checked_shl(y)), ">>" => checked(x.checked_shr(y)),
+  ">>>" => checked(x.checked_ushr(y)),
+  _ => compare(op, x < y, x == y, x > y)
+}
+
+fn int_member(op: String, x: Int, y: Int) -> Rewrite / {} = match op {
+  "checked_add" => .Checked(x.checked_add(y)),
+  "checked_sub" => .Checked(x.checked_sub(y)),
+  "checked_mul" => .Checked(x.checked_mul(y)),
+  "checked_div" => .Checked(x.checked_div(y)),
+  "checked_rem" => .Checked(x.checked_rem(y)),
+  "checked_shl" => .Checked(x.checked_shl(y)),
+  "checked_shr" => .Checked(x.checked_shr(y)),
+  "checked_ushr" => .Checked(x.checked_ushr(y)),
+  "wrapping_add" => literal(.LInt(x.wrapping_add(y))),
+  "wrapping_sub" => literal(.LInt(x.wrapping_sub(y))),
+  "wrapping_mul" => literal(.LInt(x.wrapping_mul(y))),
+  "wrapping_div" if y != 0 => literal(.LInt(x.wrapping_div(y))),
+  "wrapping_rem" if y != 0 => literal(.LInt(x.wrapping_rem(y))),
+  "wrapping_shl" => literal(.LInt(x.wrapping_shl(y))),
+  "wrapping_shr" => literal(.LInt(x.wrapping_shr(y))),
+  "wrapping_ushr" => literal(.LInt(x.wrapping_ushr(y))),
+  "saturating_add" => literal(.LInt(x.saturating_add(y))),
+  "saturating_sub" => literal(.LInt(x.saturating_sub(y))),
+  "saturating_mul" => literal(.LInt(x.saturating_mul(y))),
+  "saturating_div" if y != 0 => literal(.LInt(x.saturating_div(y))),
+  _ => .Keep
+}
+
+fn fold_one(op: ir.Opcode, v: ir.Literal) -> Rewrite / {} = match (op, v) {
+  (.Unary("-"), .LInt(n)) => checked(n.checked_neg()),
+  (.Unary("-"), .LFloat(bits)) => literal(.LFloat(bits ^ 0x8000_0000_0000_0000)),
+  (.Unary("~"), .LInt(n)) => literal(.LInt(~n)),
+  (.Unary("!"), .LBool(b)) => literal(.LBool(!b)),
+  (.IntOp("checked_neg"), .LInt(n)) => .Checked(n.checked_neg()),
+  (.IntOp("wrapping_neg"), .LInt(n)) => literal(.LInt(n.wrapping_neg())),
+  (.IntOp("saturating_neg"), .LInt(n)) => literal(.LInt(n.saturating_neg())),
+  (.IntOp("to_float"), .LInt(n)) => literal(.LFloat(n.to_float().to_bits())),
+  (.IntOp("to_bits"), .LFloat(bits)) => literal(.LInt(bits)),
+  (.IntOp("to_int"), .LFloat(bits)) => {
+    let f = unpack(bits)
+    let limit = 9223372036854775808.0
+    if f >= -limit && f < limit { literal(.LInt(f.to_int())) } else { .Keep }
+  },
+  (.IntOp("to_string"), _) => show_literal(v),
+  (.StringOp("show"), _) => show_literal(v),
+  (.StringOp("byte_len"), .LString(s)) => literal(.LInt(s.bytes().len)),
+  (.StringOp("len"), .LBytes(b)) => literal(.LInt(b.len)),
+  (.StringOp("bytes"), .LString(s)) => literal(.LBytes(s.bytes())),
+  (.StringOp("from_string"), .LString(s)) => literal(.LBytes(s.bytes())),
+  _ => .Keep
+}
+
+fn fold_two(op: ir.Opcode, a: ir.Literal, b: ir.Literal) -> Rewrite / {} = match (op, a, b) {
+  (.IntOp(n), .LInt(x), .LInt(y)) => int_member(n, x, y),
+  (.StringOp("concat"), .LString(x), .LString(y)) => literal(.LString(x.concat(y))),
+  (.Binary(n), .LInt(x), .LInt(y)) => int_binary(n, x, y),
+  (.Binary(n), .LFloat(x), .LFloat(y)) => float_binary(n, x, y),
+  (.Binary(n), .LString(x), .LString(y)) => compare(n, x < y, x == y, x > y),
+  (.Binary(n), .LRune(x), .LRune(y)) => compare(n, x < y, x == y, x > y),
+  (.Binary("&&"), .LBool(x), .LBool(y)) => literal(.LBool(x && y)),
+  (.Binary("||"), .LBool(x), .LBool(y)) => literal(.LBool(x || y)),
+  (.Binary("=="), _, _) => literal(.LBool(a == b)),
+  (.Binary("!="), _, _) => literal(.LBool(a != b)),
+  _ => .Keep
+}
+
+fn try_const_fold(d: Facts, i: ir.Instr) -> Rewrite / {} = match i.args.len {
+  0 if i.op == ir.Opcode.StringOp("empty") => literal(.LBytes(b"")),
+  1 => match lit(d, i.args[0]) { .Some(a) => fold_one(i.op, a), .None => .Keep },
+  2 => match (lit(d, i.args[0]), lit(d, i.args[1])) {
+    (.Some(a), .Some(b)) => fold_two(i.op, a, b), _ => .Keep
+  },
+  _ => .Keep
+}
+
+
+fn inverse(op: String) -> Option[String] / {} = match op {
+  "==" => .Some("!="), "!=" => .Some("=="), "<" => .Some(">="),
+  "<=" => .Some(">"), ">" => .Some("<="), ">=" => .Some("<"), _ => .None
+}
+
+fn known(x: Option[ir.Literal], value: ir.Literal) -> Bool / {} =
+  match x { .Some(v) => v == value, .None => false }
+
+fn int_identity(op: String, a: Int, b: Int, x: Option[ir.Literal], y: Option[ir.Literal]) -> Rewrite / {} {
+  let zx = known(x, .LInt(0))
+  let zy = known(y, .LInt(0))
+  if a == b {
+    if op == "&" || op == "|" { return .Alias(a) }
+    if r.has(["-", "^", "wrapping_sub", "saturating_sub"], op) { return literal(.LInt(0)) }
+  }
+  if r.has(["+", "|", "^", "wrapping_add", "saturating_add"], op) {
+    if op == "|" && (known(x, .LInt(-1)) || known(y, .LInt(-1))) { return literal(.LInt(-1)) }
+    if zx { return .Alias(b) }
+    if zy { return .Alias(a) }
+  }
+  if r.has(["-", "wrapping_sub", "saturating_sub", "<<", ">>", ">>>"], op) && zy {
+    return .Alias(a)
+  }
+  if r.has(["*", "&", "wrapping_mul", "saturating_mul"], op) {
+    if zx || zy { return literal(.LInt(0)) }
+    let id = if op == "&" { -1 } else { 1 }
+    if known(x, .LInt(id)) { return .Alias(b) }
+    if known(y, .LInt(id)) { return .Alias(a) }
+  }
+  if op == "/" && known(y, .LInt(1)) { return .Alias(a) }
+  if op == "%" && known(y, .LInt(1)) { return literal(.LInt(0)) }
+  if r.has(["wrapping_shl", "wrapping_shr", "wrapping_ushr"], op) {
+    match y { .Some(.LInt(n)) if (n & 63) == 0 => return .Alias(a), _ => unit }
+  }
+  .Keep
+}
+
+fn try_algebraic(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  if i.args.len == 1 {
+    match d.defs.get(i.args[0]) {
+      .Some(j) => {
+        if j.op == i.op && (i.op == ir.Opcode.Unary("!") || i.op == ir.Opcode.Unary("~") ||
+          i.op == ir.Opcode.IntOp("wrapping_neg")) { return .Alias(j.args[0]) }
+        match (i.op, j.op) {
+          (.Unary("!"), .Binary(cmp)) if ordered(arg_ty(d, j)) => match inverse(cmp) {
+            .Some(inv) => return .Replace(.Binary(inv), j.args), .None => unit
+          },
+          _ => unit
+        }
+      },
+      .None => unit
+    }
+  }
+  if i.args.len != 2 { return .Keep }
+  let a = i.args[0]
+  let b = i.args[1]
+  let x = lit(d, a)
+  let y = lit(d, b)
+  match i.op {
+    .StringOp("concat") => {
+      if known(x, .LString("")) { return .Alias(b) }
+      if known(y, .LString("")) { return .Alias(a) }
+    },
+    .IntOp(op) => return int_identity(op, a, b, x, y),
+    .Binary(op) => {
+      let t = arg_ty(d, i)
+      if a == b && scalar(t) && t != ir.IrTy.TFloat && comparison(op) {
+        return compare(op, false, true, false)
+      }
+      if t == ir.IrTy.TInt { return int_identity(op, a, b, x, y) }
+      if t == ir.IrTy.TBool && r.has(["&&", "||", "==", "!="], op) {
+        if a == b { return .Alias(a) }
+        let id = op == "&&" || op == "=="
+        if known(x, .LBool(id)) { return .Alias(b) }
+        if known(y, .LBool(id)) { return .Alias(a) }
+        if known(x, .LBool(!id)) || known(y, .LBool(!id)) {
+          if op == "&&" || op == "||" { return literal(.LBool(!id)) }
+          return .Replace(.Unary("!"), [if known(x, .LBool(!id)) { b } else { a }])
+        }
+      }
+    },
+    _ => unit
+  }
+  .Keep
+}
+
+fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  match i.op {
+    .CallIndirect if i.args.len >= 1 => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) => match src.op {
+          .ClosureMake(callee) => {
+            let (ps, ret) = match src.ty {
+              .TFn(_, ps, ret, _) => (ps, ret),
+              .TScopedFn(ps, ret, _) => (ps, ret),
+              _ => return .Keep
+            }
+            let call_tys = List[ir.IrTy].build { out =>
+              let mut k = 1
+              while k < i.args.len { out.push(need(d.types.get(i.args[k]))); k = k + 1 }
+            }
+            if !r.same_types(call_tys, ps) || !r.same_ty(i.ty, ret) { return .Keep }
+            let combined = List[Int].build { out =>
+              src.args.for_each(c => out.push(c))
+              let mut k = 1
+              while k < i.args.len { out.push(i.args[k]); k = k + 1 }
+            }
+            return .Replace(.CallDirect(callee), combined)
+          },
+          _ => return .Keep
+        },
+        .None => return .Keep
+      }
+    },
+    _ => unit
+  }
+  if i.args.len != 1 { return .Keep }
+  let src = match d.defs.get(i.args[0]) { .Some(j) => j, .None => return .Keep }
+  match (i.op, src.op) {
+    (.TupleGet(k), .TupleMake) => return .Alias(src.args[k]),
+    (.TagIs(t), .Variant(_, v)) => return literal(.LBool(t == v)),
+    (.Payload(k), .Variant(_, _)) if k >= 0 && k < src.args.len => return .Alias(src.args[k]),
+    (.FieldGet(field), _) => {
+      let name = match src.ty { .TNominal(n, _) => n, _ => return .Keep }
+      let fs = match record_fields_opt(d.schemas, name) { .Some(xs) => xs, .None => return .Keep }
+      let mut k = 0
+      match src.op {
+        .Construct(n) if n == name => {
+          while k < fs.len {
+            if fs[k].field == field { return .Alias(src.args[k]) }
+            k = k + 1
+          }
+        },
+        .Copy(keys) => {
+          while k < keys.len {
+            if keys[k] == field { return .Alias(src.args[k + 1]) }
+            k = k + 1
+          }
+          return .Replace(i.op, [src.args[0]])
+        },
+        _ => unit
+      }
+    },
+    _ => unit
+  }
+  .Keep
+}
+
+pub fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e], .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => r.append(cs.map(c => c.1), e),
+  .Return(_) => [], .TailSelf(_) => [], .Unreachable => []
+}
+
+fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
+  edges(b.term).for_each(e => out.push(e.label))
+  b.code.for_each(i => match i.op { .RecoverEnter(h) => out.push(h), _ => unit })
+}
+
+record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], handlers: MutSet[Int],
+  idom: MutMap[Int, Int], children: MutMap[Int, List[Int]])
+
+fn add[T](m: MutMap[Int, List[T]], key: Int, v: T) -> Unit / Mut {
+  let vs: List[T] = match m.get(key) { .Some(xs) => xs, .None => [] }
+  ignore(m.insert(key, r.append(vs, v)))
+}
+
+fn intersect(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need(rank.get(a)) > need(rank.get(b)) { a = need(dom.get(a)) }
+    else { b = need(dom.get(b)) }
+  }
+  a
+}
+
+fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(blocks.insert(b.label, b)))
+  let seen = MutSet[Int].new()
+  let post = MutList[Int].new()
+  dfs(blocks, seen, post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let preds = MutMap[Int, List[Int]].new()
+  let handlers = MutSet[Int].new()
+  let order = MutList[Int].new()
+  let mut k = post.len
+  while k > 0 {
+    k = k - 1
+    let id = post[k]
+    ignore(rank.insert(id, order.len))
+    order.push(id)
+    let b = need(blocks.get(id))
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit })
+    targets(b).for_each(t => add(preds, t, id))
+  }
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(f.entry, f.entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps = need(preds.get(id))
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect(rank, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if !dom.contains(id) || need(dom.get(id)) != parent {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  let children = MutMap[Int, List[Int]].new()
+  let ids = order.snapshot()
+  ids.for_each(id => if id != f.entry { add(children, need(dom.get(id)), id) })
+  Cfg(blocks, ids, handlers, dom, children)
+}
+
+fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t))
+    post.push(id)
+  }
+}
+
+fn dominates(g: Cfg, a: Int, b: Int) -> Bool / {} {
+  let mut id = b
+  while id != a {
+    let p = need(g.idom.get(id))
+    if id == p { return false }
+    id = p
+  }
+  true
+}
+
+
+record Subst(ids: MutMap[Int, Int], masks: MutMap[Int, List[Bool]])
+
+fn substitution() -> Subst / Mut = Subst(MutMap[Int, Int].new(), MutMap[Int, List[Bool]].new())
+
+fn resolve(s: Subst, id: Int) -> Int / {} {
+  let mut x = id
+  while s.ids.contains(x) { x = need(s.ids.get(x)) }
+  x
+}
+
+fn masked[T](s: Subst, label: Int, xs: List[T]) -> List[T] / {} = match s.masks.get(label) {
+  .None => xs,
+  .Some(mask) => List[T].build { out =>
+    let mut j = 0
+    while j < xs.len {
+      if mask[j] { out.push(xs[j]) }
+      j = j + 1
+    }
+  }
+}
+
+fn edge(s: Subst, e: ir.Edge) -> ir.Edge / {} =
+  ir.Edge(e.label, masked(s, e.label, e.args).map(x => resolve(s, x)))
+
+fn subst_term(s: Subst, t: ir.Terminator) -> ir.Terminator / {} = match t {
+  .Goto(e) => .Goto(edge(s, e)),
+  .Branch(c, a, b) => .Branch(resolve(s, c), edge(s, a), edge(s, b)),
+  .SwitchTag(v, cs, e) => .SwitchTag(resolve(s, v), cs.map(p => (p.0, edge(s, p.1))), edge(s, e)),
+  .Return(x) => .Return(resolve(s, x)), .TailSelf(xs) => .TailSelf(xs.map(x => resolve(s, x))),
+  .Unreachable => .Unreachable
+}
+
+fn apply(s: Subst, bs: List[ir.Block]) -> List[ir.Block] / {} =
+  if s.ids.len == 0 && s.masks.len == 0 { bs } else {
+    bs.map(b => b.copy(params = masked(s, b.label, b.params), term = subst_term(s, b.term),
+      code = b.code.map(i => i.copy(args = i.args.map(x => resolve(s, x))))))
+  }
+
+enum Pass { Fold, Algebra, Projection, Gvn, CfgChange, Dead }
+
+fn bump(st: MutList[Stats], pass: Pass) -> Unit / Mut {
+  let s = st[0]
+  st.set(0, match pass {
+    .Fold => s.copy(st_const_folds = s.st_const_folds + 1),
+    .Algebra => s.copy(st_algebraic_rewrites = s.st_algebraic_rewrites + 1),
+    .Projection => s.copy(st_projection_forwards = s.st_projection_forwards + 1),
+    .Gvn => s.copy(st_gvn_eliminations = s.st_gvn_eliminations + 1),
+    .CfgChange => s.copy(st_cfg_simplifications = s.st_cfg_simplifications + 1),
+    .Dead => s.copy(st_dce_eliminations = s.st_dce_eliminations + 1)
+  })
+}
+
+record Forward(c: Config, st: MutList[Stats], d: Facts, g: Cfg, s: Subst,
+  gvn: MutMap[String, Int], fresh: MutList[Int])
+
+fn rewrite(p: Forward, i: ir.Instr) -> (Rewrite, Pass) / {} {
+  if p.c.enable_const_fold {
+    let a = try_const_fold(p.d, i)
+    match a { .Keep => unit, _ => return (a, .Fold) }
+  }
+  if p.c.enable_algebraic {
+    let a = try_algebraic(p.d, i)
+    match a { .Keep => unit, _ => return (a, .Algebra) }
+  }
+  if p.c.enable_projection { return (try_projection(p.d, i), .Projection) }
+  (.Keep, .Fold)
+}
+
+fn fold_term(p: Forward, t: ir.Terminator) -> ir.Terminator / Mut {
+  match t {
+    .Branch(c, a, b) => {
+      match lit(p.d, c) {
+        .Some(.LBool(v)) if p.c.enable_const_fold => {
+          bump(p.st, .Fold)
+          return .Goto(if v { a } else { b })
+        },
+        _ => unit
+      }
+      if p.c.enable_cfg_simplify && a == b {
+        bump(p.st, .CfgChange)
+        return .Goto(a)
+      }
+      match p.d.defs.get(c) {
+        .Some(i) if p.c.enable_algebraic && i.op == ir.Opcode.Unary("!") => {
+          bump(p.st, .Algebra)
+          return .Branch(resolve(p.s, i.args[0]), b, a)
+        },
+        _ => unit
+      }
+    },
+    .SwitchTag(v, cs, fallback) => {
+      match p.d.defs.get(v) {
+        .Some(i) if p.c.enable_const_fold => match i.op {
+          .Variant(_, tag) => {
+            bump(p.st, .Fold)
+            return .Goto(match r.assoc(cs, tag) { .Some(e) => e, .None => fallback })
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+      if p.c.enable_cfg_simplify {
+        let mut j = 0
+        while j < cs.len {
+          if cs[j].1 != fallback { return t }
+          j = j + 1
+        }
+        bump(p.st, .CfgChange)
+        return .Goto(fallback)
+      }
+    },
+    _ => unit
+  }
+  t
+}
+
+fn emit(p: Forward, out: MutList[ir.Instr], keys: MutList[String], raw: ir.Instr) -> Unit / Mut {
+  let i = raw.copy(args = raw.args.map(x => resolve(p.s, x)))
+  let (rw, pass) = rewrite(p, i)
+  match rw { .Keep => unit, _ => bump(p.st, pass) }
+  let cur = match rw {
+    .Keep => i,
+    .Alias(x) => {
+      ignore(p.s.ids.insert(i.dst, resolve(p.s, x)))
+      ignore(p.d.defs.remove(i.dst))
+      return unit
+    },
+    .Replace(op, xs) => i.copy(op = op, args = xs.map(x => resolve(p.s, x))),
+    .Checked(.None) => i.copy(op = .Variant("Option", "None"), args = []),
+    .Checked(.Some(n)) => {
+      let x = p.fresh[0]
+      p.fresh.set(0, x + 1)
+      let v = ir.Instr(x, .TInt, .Lit(.LInt(n)), [], i.at)
+      ignore(p.d.types.insert(x, v.ty))
+      ignore(p.d.defs.insert(x, v))
+      out.push(v)
+      i.copy(op = .Variant("Option", "Some"), args = [x])
+    }
+  }
+  if p.c.enable_gvn {
+    match gvn_key(p.d, cur) {
+      .None => unit,
+      .Some(k) => match p.gvn.get(k) {
+        .Some(x) => {
+          ignore(p.s.ids.insert(i.dst, x))
+          ignore(p.d.defs.remove(i.dst))
+          bump(p.st, .Gvn)
+          return unit
+        },
+        .None => {
+          ignore(p.gvn.insert(k, i.dst))
+          keys.push(k)
+        }
+      }
+    }
+  }
+  ignore(p.d.defs.insert(cur.dst, cur))
+  out.push(cur)
+}
+
+// Roll back precisely the keys introduced by this block before visiting a sibling.
+fn visit_dom(p: Forward, id: Int) -> Unit / Mut {
+  let b = need(p.g.blocks.get(id))
+  let keys = MutList[String].new()
+  let out = MutList[ir.Instr].new()
+  b.code.for_each(i => emit(p, out, keys, i))
+  let t = fold_term(p, subst_term(p.s, b.term))
+  ignore(p.g.blocks.insert(id, b.copy(code = out.snapshot(), term = t)))
+  match p.g.children.get(id) {
+    .Some(xs) => xs.for_each(x => visit_dom(p, x)), .None => unit
+  }
+  keys.snapshot().for_each(k => ignore(p.gvn.remove(k)))
+}
+
+fn forward(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
+  let g = analyze_cfg(f)
+  let fresh = MutList[Int].new()
+  fresh.push(0)
+  f.blocks.for_each(b => {
+    b.params.for_each(x => if x.0 >= fresh[0] { fresh.set(0, x.0 + 1) })
+    b.code.for_each(i => if i.dst >= fresh[0] { fresh.set(0, i.dst + 1) })
+  })
+  let p = Forward(c, st, facts(schemas, f.blocks), g, substitution(), MutMap[String, Int].new(), fresh)
+  visit_dom(p, f.entry)
+  f.copy(blocks = apply(p.s, g.order.map(id => need(g.blocks.get(id)))))
+}
+
+fn used(bs: List[ir.Block]) -> MutSet[Int] / Mut {
+  let ids = MutSet[Int].new()
+  bs.for_each(b => {
+    b.code.for_each(i => i.args.for_each(x => ignore(ids.insert(x))))
+    edges(b.term).for_each(e => e.args.for_each(x => ignore(ids.insert(x))))
+    match b.term {
+      .Branch(c, _, _) => ignore(ids.insert(c)), .SwitchTag(x, _, _) => ignore(ids.insert(x)),
+      .Return(x) => ignore(ids.insert(x)), .TailSelf(xs) => xs.for_each(x => ignore(ids.insert(x))),
+      .Goto(_) => unit, .Unreachable => unit
+    }
+  })
+  ids
+}
+
+fn merge_chain(g: Cfg, entry: Int, incoming: MutMap[Int, Int], gone: MutSet[Int],
+    s: Subst, st: MutList[Stats], b: ir.Block) -> ir.Block / Mut {
+  let mut cur = b
+  while true {
+    let e = match cur.term { .Goto(dest) => dest, _ => return cur }
+    let t = e.label
+    if t == b.label || t == entry || g.handlers.contains(t) || gone.contains(t) ||
+      need(incoming.get(t)) != 1 { return cur }
+    let next = need(g.blocks.get(t))
+    let mut j = 0
+    while j < next.params.len {
+      ignore(s.ids.insert(next.params[j].0, resolve(s, e.args[j])))
+      j = j + 1
+    }
+    ignore(gone.insert(t))
+    bump(st, .CfgChange)
+    cur = cur.copy(code = r.concat(cur.code, next.code), term = next.term)
+  }
+  cur
+}
+
+fn simplify_params(f: ir.Func, st: MutList[Stats]) -> ir.Func / Mut {
+  let g = analyze_cfg(f)
+  let defs = MutMap[Int, Int].new()
+  let incoming = MutMap[Int, List[List[Int]]].new()
+  let uses = used(f.blocks)
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(defs.insert(p.0, b.label)))
+    b.code.for_each(i => ignore(defs.insert(i.dst, b.label)))
+    edges(b.term).for_each(e => add(incoming, e.label, e.args))
+  })
+  let s = substitution()
+  let bs = g.order.map(x => need(g.blocks.get(x)))
+  bs.for_each(b => {
+    if b.label != f.entry && !g.handlers.contains(b.label) && b.params.len > 0 {
+      let es = need(incoming.get(b.label))
+      let mask = MutList[Bool].new()
+      let mut j = 0
+      let mut dropped = false
+      while j < b.params.len {
+        let id = b.params[j].0
+        let mut keep = uses.contains(id)
+        let mut common = -1
+        let mut k = 0
+        while keep && k < es.len {
+          let x = es[k][j]
+          if x != id {
+            if common < 0 { common = x }
+            else if common != x {
+              common = -1
+              break
+            }
+          }
+          k = k + 1
+        }
+        if common >= 0 {
+          let owner = need(defs.get(common))
+          if owner != b.label && dominates(g, owner, b.label) {
+            keep = false
+            ignore(s.ids.insert(id, common))
+          }
+        }
+        if !keep {
+          dropped = true
+          bump(st, .CfgChange)
+        }
+        mask.push(keep)
+        j = j + 1
+      }
+      if dropped { ignore(s.masks.insert(b.label, mask.snapshot())) }
+    }
+  })
+  if s.masks.len == 0 { f } else { f.copy(blocks = apply(s, bs)) }
+}
+
+fn simplify_cfg(f: ir.Func, st: MutList[Stats]) -> ir.Func / Mut {
+  let g = analyze_cfg(f)
+  let n = f.blocks.len - g.order.len
+  st.set(0, st[0].copy(st_cfg_simplifications = st[0].st_cfg_simplifications + n))
+  let incoming = MutMap[Int, Int].new()
+  g.order.for_each(id => targets(need(g.blocks.get(id))).for_each(t => {
+    let old = match incoming.get(t) { .Some(x) => x, .None => 0 }
+    ignore(incoming.insert(t, old + 1))
+  }))
+  let gone = MutSet[Int].new()
+  let s = substitution()
+  let bs = MutList[ir.Block].new()
+  g.order.for_each(id => if !gone.contains(id) {
+    bs.push(merge_chain(g, f.entry, incoming, gone, s, st, need(g.blocks.get(id))))
+  })
+  simplify_params(f.copy(blocks = apply(s, bs.snapshot())), st)
+}
+
+fn dce(f: ir.Func, schemas: List[(String, ir.Schema)], st: MutList[Stats]) -> ir.Func / Mut {
+  let d = facts(schemas, f.blocks)
+  let mut bs = f.blocks
+  let mut changed = true
+  while changed {
+    let before = st[0]
+    let uses = used(bs)
+    let out = MutList[ir.Block].new()
+    bs.for_each(b => {
+      let code = MutList[ir.Instr].new()
+      b.code.for_each(i => {
+        if !uses.contains(i.dst) && total(d, i) { bump(st, .Dead) } else { code.push(i) }
+      })
+      out.push(b.copy(code = code.snapshot()))
+    })
+    bs = out.snapshot()
+    changed = before != st[0]
+  }
+  f.copy(blocks = bs)
+}
+
+fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
+  let mut cur = f
+  let mut rounds = 0
+  let mut changed = true
+  let start = st[0]
+  while changed && (rounds == 0 || rounds < c.max_rounds) {
+    let before = st[0]
+    if c.enable_const_fold || c.enable_algebraic || c.enable_projection || c.enable_gvn {
+      cur = forward(c, st, schemas, cur)
+    }
+    if c.enable_cfg_simplify { cur = simplify_cfg(cur, st) }
+    if c.enable_dce { cur = dce(cur, schemas, st) }
+    changed = before != st[0]
+    rounds = rounds + 1
+  }
+  let end_stats = st[0]
+  let delta = if end_stats == start { 0 } else { 1 }
+  st.set(0, end_stats.copy(st_funcs_considered = start.st_funcs_considered + 1,
+    st_funcs_optimized = start.st_funcs_optimized + delta, st_rounds = start.st_rounds + rounds))
+  let mut j = 0
+  while j < cur.blocks.len {
+    match cur.blocks[j].term { .TailSelf(_) => return cur.copy(self_tail = true), _ => unit }
+    j = j + 1
+  }
+  cur.copy(self_tail = false)
+}
+
+pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[(ir_validate.Verified, Stats), String] / Mut {
+  let p = ir_validate.program(verified)
+  let st = MutList[Stats].new()
+  st.push(empty_stats())
+  let out = MutList[ir.Func].new()
+  p.functions.for_each(f => {
+    if c.enabled && is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
+    else { out.push(f) }
+  })
+  let result = ir_validate.validate_program(p.copy(functions = out.snapshot()))?
+  .Ok((result, st[0]))
+}
+
+pub fn optimize(c: Config, verified: ir_validate.Verified) -> Result[ir_validate.Verified, String] / Mut {
+  let (result, _) = optimize_with_stats(c, verified)?
+  .Ok(result)
+}

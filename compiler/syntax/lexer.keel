@@ -1,0 +1,753 @@
+package keel_compiler version "1.0.0"
+module syntax.lexer
+
+import module support.diag
+import module syntax.lexer_float
+
+pub record Token(kind: TokKind, at: diag.Span)
+pub enum TokKind {
+  Id(value: String),
+  IntLit(value: Int),
+  FloatLit(value: Float),
+  Str(value: String),
+  BytesLit(value: Bytes),
+  Template(parts: List[StringPart]),
+  RuneLit(value: Int),
+  Sym(value: String),
+  Newline,
+  Eof
+}
+pub enum StringPart {
+  Text(value: String),
+  Embedded(tokens: List[Token])
+}
+
+const PRECEDENCE: Map[String, Int] = Map[String, Int].build { out =>
+  ignore(out.insert("|>", 1))
+  ignore(out.insert("||", 2))
+  ignore(out.insert("&&", 3))
+  ignore(out.insert("==", 4))
+  ignore(out.insert("!=", 4))
+  ignore(out.insert("..", 5))
+  ignore(out.insert("..<", 5))
+  ignore(out.insert("<", 6))
+  ignore(out.insert("<=", 6))
+  ignore(out.insert(">", 6))
+  ignore(out.insert(">=", 6))
+  ignore(out.insert("|", 7))
+  ignore(out.insert("^", 8))
+  ignore(out.insert("&", 9))
+  ignore(out.insert("+", 10))
+  ignore(out.insert("-", 10))
+  ignore(out.insert("*", 11))
+  ignore(out.insert("/", 11))
+  ignore(out.insert("%", 11))
+  ignore(out.insert("<<", 12))
+  ignore(out.insert(">>", 12))
+  ignore(out.insert(">>>", 12))
+}
+
+const SINGLE_SYMS: Map[Int, String] = Map[Int, String].build { out =>
+  ignore(out.insert(61, "="))
+  ignore(out.insert(43, "+"))
+  ignore(out.insert(45, "-"))
+  ignore(out.insert(42, "*"))
+  ignore(out.insert(47, "/"))
+  ignore(out.insert(37, "%"))
+  ignore(out.insert(60, "<"))
+  ignore(out.insert(62, ">"))
+  ignore(out.insert(124, "|"))
+  ignore(out.insert(94, "^"))
+  ignore(out.insert(38, "&"))
+  ignore(out.insert(126, "~"))
+  ignore(out.insert(33, "!"))
+  ignore(out.insert(63, "?"))
+  ignore(out.insert(46, "."))
+  ignore(out.insert(44, ","))
+  ignore(out.insert(59, ";"))
+  ignore(out.insert(58, ":"))
+  ignore(out.insert(40, "("))
+  ignore(out.insert(41, ")"))
+  ignore(out.insert(91, "["))
+  ignore(out.insert(93, "]"))
+  ignore(out.insert(123, "{"))
+  ignore(out.insert(125, "}"))
+}
+
+pub fn precedence(op: String) -> Int / {} = match PRECEDENCE.get(op) {
+  .Some(p) => p,
+  .None => 0
+}
+
+// Positions and columns in the source are byte-based. Keep the start
+// cursor unchanged inside each scanner, including when reporting errors.
+record Cursor(raw: Bytes, source: String, pos: Int, line: Int, bol: Int)
+
+fn span(c: Cursor, stop: Int) -> diag.Span / {} =
+  diag.Span(c.source, c.pos, stop, c.line, c.pos - c.bol + 1)
+
+fn error(c: Cursor, stop: Int, message: String) -> diag.Diag / {} =
+  diag.make_diag("E_LEX", message, [("token", span(c, stop))])
+
+fn emit(c: Cursor, kind: TokKind, stop: Int) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} =
+  .Ok((.Some(kind), c.copy(pos = stop)))
+
+fn as_string(data: Bytes) -> String / {} = match data.to_string() {
+  .Ok(s) => s,
+  .Err(msg) => panic(msg)
+}
+
+fn is_digit(b: Int) -> Bool / {} = b >= 48 && b <= 57
+fn is_lower(b: Int) -> Bool / {} = b >= 97 && b <= 122
+fn ident_start(b: Int) -> Bool / {} = is_lower(b | 32) || b == 95
+
+fn ident_end(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && (ident_start(raw[i]) || is_digit(raw[i])) {
+    i = i + 1
+  }
+  i
+}
+
+fn hex_value(b: Int) -> Int / {} {
+  if is_digit(b) { return b - 48 }
+  let lower = b | 32
+  if lower >= 97 && lower <= 102 { lower - 87 } else { -1 }
+}
+
+fn valid_separators(raw: Bytes, start: Int, stop: Int) -> Bool / {} {
+  if start == stop || raw[start] == 95 || raw[stop - 1] == 95 { return false }
+  let mut i = start + 1
+  while i < stop {
+    if raw[i] == 95 && raw[i - 1] == 95 { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn radix(c: Cursor, width: Int) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let raw = c.raw
+  let start = c.pos + 2
+  let stop = ident_end(raw, start)
+  if !valid_separators(raw, start, stop) {
+    return .Err(error(c, stop, "invalid integer literal"))
+  }
+  // Radix literals may set all 64 bits. Check the high bits before
+  // shifting, then keep the resulting signed two's-complement value.
+  let mut n = 0
+  let mut i = start
+  while i < stop {
+    if raw[i] != 95 {
+      let d = hex_value(raw[i])
+      if d < 0 || d >= (1 << width) {
+        return .Err(error(c, stop, "invalid integer literal"))
+      }
+      if (n >>> (64 - width)) != 0 {
+        return .Err(error(c, stop, "integer is too large"))
+      }
+      n = (n << width) | d
+    }
+    i = i + 1
+  }
+  emit(c, .IntLit(n), stop)
+}
+
+fn decimal_end(c: Cursor, start: Int) -> Result[Int, diag.Diag] / {} {
+  let mut i = start
+  while i < c.raw.len && (is_digit(c.raw[i]) || c.raw[i] == 95) {
+    i = i + 1
+  }
+  if !valid_separators(c.raw, start, i) {
+    return .Err(error(c, i, "invalid digit separator or missing decimal digits"))
+  }
+  .Ok(i)
+}
+
+fn number(c: Cursor, after_dot: Bool) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let raw = c.raw
+  let i = c.pos
+  if raw[i] == 48 && i + 1 < raw.len {
+    let prefix = raw[i + 1] | 32
+    if prefix == 120 { return radix(c, 4) }
+    if prefix == 98 { return radix(c, 1) }
+    if prefix == 111 { return radix(c, 3) }
+  }
+  let mut stop = decimal_end(c, i)?
+  // A projection such as t.0.1 must not absorb the next suffix.
+  let fraction = !after_dot && stop + 1 < raw.len && raw[stop] == 46 && is_digit(raw[stop + 1])
+  if fraction { stop = decimal_end(c, stop + 1)? }
+  let exponent = !after_dot && stop < raw.len && (raw[stop] | 32) == 101
+  if exponent {
+    let mut j = stop + 1
+    if j < raw.len && (raw[j] == 43 || raw[j] == 45) { j = j + 1 }
+    stop = decimal_end(c, j)?
+  }
+  if fraction || exponent {
+    return emit(c, .FloatLit(lexer_float.parse(raw, i, stop)), stop)
+  }
+  let mut j = i
+  let mut n = 0
+  while j < stop {
+    if raw[j] != 95 {
+      let d = raw[j] - 48
+      if n > (0x7fff_ffff_ffff_ffff - d) / 10 {
+        return .Err(error(c, stop, "integer is too large"))
+      }
+      n = n * 10 + d
+    }
+    j = j + 1
+  }
+  emit(c, .IntLit(n), stop)
+}
+
+fn valid_scalar(cp: Int) -> Bool / {} =
+  cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+
+fn unicode_escape(c: Cursor, start: Int) -> Result[(Int, Int), diag.Diag] / {} {
+  let raw = c.raw
+  if start >= raw.len || raw[start] != 123 {
+    let stop = if start < raw.len { start + 1 } else { start }
+    return .Err(error(c, stop, "expected '{' after \\u"))
+  }
+  let mut i = start + 1
+  let mut cp = 0
+  while i < raw.len {
+    if raw[i] == 125 {
+      if i == start + 1 { return .Err(error(c, i + 1, "empty \\u{} escape")) }
+      if !valid_scalar(cp) { return .Err(error(c, i + 1, "invalid Unicode scalar value")) }
+      return .Ok((cp, i + 1))
+    }
+    let d = hex_value(raw[i])
+    if d < 0 { return .Err(error(c, i + 1, "invalid hex digit in \\u{...} escape")) }
+    if i - start > 6 { return .Err(error(c, i + 1, "Unicode escape too long")) }
+    cp = (cp << 4) | d
+    i = i + 1
+  }
+  .Err(error(c, i, "unterminated \\u{...} escape"))
+}
+
+fn decode_utf8(c: Cursor, i: Int) -> Result[(Int, Int), diag.Diag] / {} {
+  let b = c.raw[i]
+  if b < 0x80 { return .Ok((b, i + 1)) }
+  let n = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+  if b < 0xc2 || b > 0xf4 || i + n > c.raw.len {
+    return .Err(error(c, i + 1, "invalid UTF-8 byte sequence"))
+  }
+  let mut cp = b & (0x7f >> n)
+  let mut j = i + 1
+  while j < i + n {
+    let next = c.raw[j]
+    if (next & 0xc0) != 0x80 {
+      return .Err(error(c, i + 1, "invalid UTF-8 byte sequence"))
+    }
+    cp = (cp << 6) | (next & 0x3f)
+    j = j + 1
+  }
+  if (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) || !valid_scalar(cp) {
+    return .Err(error(c, i + 1, "invalid UTF-8 byte sequence"))
+  }
+  .Ok((cp, j))
+}
+
+fn push_scalar(out: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp < 0x80 {
+    out.push_byte(cp)
+  } else {
+    if cp < 0x800 {
+      out.push_byte(0xc0 | (cp >> 6))
+    } else {
+      if cp < 0x10000 {
+        out.push_byte(0xe0 | (cp >> 12))
+      } else {
+        out.push_byte(0xf0 | (cp >> 18))
+        out.push_byte(0x80 | ((cp >> 12) & 0x3f))
+      }
+      out.push_byte(0x80 | ((cp >> 6) & 0x3f))
+    }
+    out.push_byte(0x80 | (cp & 0x3f))
+  }
+}
+
+enum EscapeMode { StringMode, RuneMode, ByteMode }
+
+fn escape(c: Cursor, i: Int, mode: EscapeMode) -> Result[(Int, Int), diag.Diag] / {} {
+  let b = c.raw[i + 1]
+  let stop = i + 2
+  if b == 110 { return .Ok((10, stop)) }
+  if b == 116 { return .Ok((9, stop)) }
+  if b == 114 { return .Ok((13, stop)) }
+  if b == 48 { return .Ok((0, stop)) }
+  if b == 92 || (b == 34 && mode != .RuneMode) || (b == 39 && mode == .RuneMode) ||
+     (b == 36 && mode == .StringMode) {
+    return .Ok((b, stop))
+  }
+  if mode == .ByteMode {
+    if b == 120 && i + 3 < c.raw.len {
+      let hi = hex_value(c.raw[i + 2])
+      let lo = hex_value(c.raw[i + 3])
+      if hi < 0 || lo < 0 { return .Err(error(c, i + 4, "invalid hex byte escape")) }
+      return .Ok((hi * 16 + lo, i + 4))
+    }
+    return .Err(error(c, stop, "invalid byte escape"))
+  }
+  if b == 117 { return unicode_escape(c, stop) }
+  let msg = if mode == .RuneMode { "unknown rune escape" } else { "unknown string escape" }
+  .Err(error(c, stop, msg))
+}
+
+fn rune_literal(c: Cursor) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let i = c.pos + 1
+  if i >= c.raw.len || c.raw[i] == 10 { return .Err(error(c, i, "unterminated rune literal")) }
+  if c.raw[i] == 39 { return .Err(error(c, i + 1, "empty rune literal")) }
+  let (cp, next) = if c.raw[i] == 92 {
+    if i + 1 == c.raw.len { return .Err(error(c, i + 1, "unterminated rune escape")) }
+    escape(c, i, .RuneMode)?
+  } else {
+    decode_utf8(c, i)?
+  }
+  if next >= c.raw.len || c.raw[next] != 39 {
+    let stop = if next < c.raw.len { next + 1 } else { next }
+    return .Err(error(c, stop, "expected closing ''' in rune literal"))
+  }
+  emit(c, .RuneLit(cp), next + 1)
+}
+
+fn byte_literal(c: Cursor) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let mut i = c.pos + 2
+  let mut problem: Option[diag.Diag] = .None
+  let data = Bytes.build { out =>
+    while i < c.raw.len && c.raw[i] != 34 {
+      let b = c.raw[i]
+      if b == 92 && i + 1 < c.raw.len {
+        match escape(c, i, .ByteMode) {
+          .Ok((value, next)) => {
+            out.push_byte(value)
+            i = next
+          },
+          .Err(d) => {
+            problem = .Some(d)
+            break
+          }
+        }
+      } else if b >= 32 && b <= 126 {
+        out.push_byte(b)
+        i = i + 1
+      } else {
+        problem = .Some(error(c, i + 1, "expected printable ASCII in byte literal"))
+        break
+      }
+    }
+  }
+  match problem {
+    .Some(d) => return .Err(d),
+    .None => unit
+  }
+  if i == c.raw.len { return .Err(error(c, i, "unterminated byte literal")) }
+  emit(c, .BytesLit(data), i + 1)
+}
+
+
+fn after_hashes(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && raw[i] == 35 { i = i + 1 }
+  i
+}
+
+fn raw_string(c: Cursor, quote: Int) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let hashes = quote - c.pos - 1
+  let mut line = c.line
+  let mut bol = c.bol
+  let mut i = quote + 1
+  while i < c.raw.len {
+    if c.raw[i] == 34 && after_hashes(c.raw, i + 1) == i + 1 + hashes {
+      let next = c.copy(pos = i + 1 + hashes, line = line, bol = bol)
+      return match c.raw[quote + 1..<i].to_string() {
+        .Ok(s) => .Ok((.Some(.Str(s)), next)),
+        .Err(_) => .Err(error(c, next.pos, "invalid UTF-8 in raw string"))
+      }
+    }
+    if c.raw[i] == 10 {
+      line = line + 1
+      bol = i + 1
+    }
+    i = i + 1
+  }
+  .Err(error(c, i, "unterminated raw string"))
+}
+
+fn triple(raw: Bytes, i: Int) -> Bool / {} =
+  i + 2 < raw.len && raw[i] == 34 && raw[i + 1] == 34 && raw[i + 2] == 34
+
+fn newline(raw: Bytes, i: Int) -> Int / {} {
+  if i < raw.len && raw[i] == 10 { return 1 }
+  if i + 1 < raw.len && raw[i] == 13 && raw[i + 1] == 10 { return 2 }
+  0
+}
+
+fn after_spaces(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && (raw[i] == 32 || raw[i] == 9) { i = i + 1 }
+  i
+}
+
+// Validate every physical line against the exact closing prefix, including
+// lines crossed by an embedded expression. Blank lines are exempt.
+fn closing_indent(c: Cursor, start: Int, last: Int, quote: Int) -> Result[Int, diag.Diag] / {} {
+  let raw = c.raw
+  let tail = after_spaces(raw, quote + 3)
+  if tail < raw.len && newline(raw, tail) == 0 {
+    return .Err(error(c, tail, "expected closing delimiter on its own line"))
+  }
+  let indent = raw[last..<quote]
+  let mut i = start
+  while i < last {
+    let first = after_spaces(raw, i)
+    if newline(raw, first) == 0 &&
+       (first - i < indent.len || raw[i..<i + indent.len] != indent) {
+      return .Err(error(c, first, "multiline indentation mismatch"))
+    }
+    i = first
+    while raw[i] != 10 { i = i + 1 }
+    i = i + 1
+  }
+  .Ok(indent.len)
+}
+
+// Dedentation depends on the closing line. Preserve source prefixes
+// separately so spaces or newlines produced by escapes remain untouched.
+enum Piece {
+  Prefix(start: Int, stop: Int),
+  Chunk(start: Int, stop: Int),
+  Scalar(cp: Int),
+  Expr(tokens: List[Token])
+}
+
+fn scan_pieces(c: Cursor, start: Int, multi: Bool,
+               pieces: scoped mut List[Piece]) -> Result[(Cursor, Int), diag.Diag] / {} {
+  let raw = c.raw
+  let mut i = start
+  let mut line = if multi { c.line + 1 } else { c.line }
+  let mut bol = if multi { start } else { c.bol }
+  let mut line_start = multi
+  while i < raw.len {
+    if line_start {
+      let first = after_spaces(raw, i)
+      if triple(raw, first) {
+        let indent = closing_indent(c, start, i, first)?
+        return .Ok((c.copy(pos = first + 3, line = line, bol = bol), indent))
+      }
+      if i != start { pieces.push(.Scalar(10)) }
+      if newline(raw, first) == 0 { pieces.push(.Prefix(i, first)) }
+      line_start = false
+      i = first
+      continue
+    }
+    let nl = newline(raw, i)
+    if nl > 0 {
+      if !multi { return .Err(error(c, i, "unterminated string literal")) }
+      i = i + nl
+      line = line + 1
+      bol = i
+      line_start = true
+    } else if raw[i] == 34 && !multi {
+      return .Ok((c.copy(pos = i + 1, line = line, bol = bol), 0))
+    } else if triple(raw, i) {
+      return .Err(error(c, i + 3, "misplaced closing triple quote"))
+    } else if raw[i] == 36 && i + 1 < raw.len && raw[i + 1] == 123 {
+      let inner = c.copy(pos = i + 2, line = line, bol = bol)
+      let (tokens, next) = scan_tokens(inner, .Some(c))?
+      pieces.push(.Expr(tokens))
+      i = next.pos
+      line = next.line
+      bol = next.bol
+    } else if raw[i] == 92 && i + 1 < raw.len {
+      let (cp, next) = escape(c, i, .StringMode)?
+      pieces.push(.Scalar(cp))
+      i = next
+    } else {
+      let begin = i
+      // The first byte can be a lone dollar, backslash or double quote.
+      // Subsequent special bytes return to the dispatch above.
+      while i < raw.len {
+        let b = raw[i]
+        if i != begin && (b == 34 || b == 36 || b == 92 || b == 10 || b == 13) { break }
+        if b < 0x80 {
+          i = i + 1
+        } else {
+          let (_, next) = decode_utf8(c, i)?
+          i = next
+        }
+      }
+      pieces.push(.Chunk(begin, i))
+    }
+  }
+  .Err(error(c, i, "unterminated string literal"))
+}
+
+fn string_kind(raw: Bytes, pieces: List[Piece], indent: Int) -> TokKind / {} {
+  let parts = List[StringPart].build { out =>
+    let mut i = 0
+    while i < pieces.len {
+      let text = Bytes.build { buf =>
+        while i < pieces.len {
+          match pieces[i] {
+            .Prefix(start, stop) => raw.with_slice(start + indent..<stop) { s => buf.push_slice(s) },
+            .Chunk(start, stop) => raw.with_slice(start..<stop) { s => buf.push_slice(s) },
+            .Scalar(cp) => push_scalar(buf, cp),
+            .Expr(_) => break
+          }
+          i = i + 1
+        }
+      }
+      if text.len > 0 { out.push(.Text(as_string(text))) }
+      if i < pieces.len {
+        match pieces[i] {
+          .Expr(tokens) => out.push(.Embedded(tokens)),
+          _ => panic("expected interpolation")
+        }
+        i = i + 1
+      }
+    }
+  }
+  if parts.len == 0 { return .Str("") }
+  if parts.len == 1 {
+    match parts[0] {
+      .Text(s) => return .Str(s),
+      .Embedded(_) => unit
+    }
+  }
+  .Template(parts)
+}
+
+fn string_literal(c: Cursor) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let multi = triple(c.raw, c.pos)
+  let mut start = c.pos + 1
+  if multi {
+    let nl = newline(c.raw, c.pos + 3)
+    if nl == 0 { return .Err(error(c, c.pos + 3, "expected newline after opening triple quote")) }
+    start = c.pos + 3 + nl
+  }
+  let mut result: Result[(Cursor, Int), diag.Diag] = .Ok((c, 0))
+  let pieces = List[Piece].build { out =>
+    result = scan_pieces(c, start, multi, out)
+  }
+  let (next, indent) = result?
+  .Ok((.Some(string_kind(c.raw, pieces, indent)), next))
+}
+
+
+fn block_comment(c: Cursor) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let raw = c.raw
+  let mut i = c.pos + 2
+  let mut line = c.line
+  let mut bol = c.bol
+  let mut depth = 1
+  while i < raw.len {
+    if i + 1 < raw.len && raw[i] == 47 && raw[i + 1] == 42 {
+      depth = depth + 1
+      i = i + 2
+    } else if i + 1 < raw.len && raw[i] == 42 && raw[i + 1] == 47 {
+      depth = depth - 1
+      i = i + 2
+      if depth == 0 { return .Ok((.None, c.copy(pos = i, line = line, bol = bol))) }
+    } else {
+      if raw[i] == 10 {
+        line = line + 1
+        bol = i + 1
+      }
+      i = i + 1
+    }
+  }
+  .Err(error(c, raw.len, "unterminated block comment"))
+}
+
+// OCaml %C prints an escaped byte in single quotes, with three decimal
+// digits for non-printable bytes that have no named escape.
+fn quoted_char(b: Int) -> String / {} {
+  if b == 8 { return "'\\b'" }
+  if b == 92 { return "'\\\\'" }
+  if b >= 32 && b <= 126 {
+    let data = Bytes.build { out => out.push_byte(b) }
+    return "'".concat(as_string(data)).concat("'")
+  }
+  let prefix = if b < 10 { "'\\00" } else if b < 100 { "'\\0" } else { "'\\" }
+  prefix.concat(b.to_string()).concat("'")
+}
+
+fn symbol(c: Cursor) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let i = c.pos
+  let raw = c.raw
+  let b0 = raw[i]
+  if i + 2 < raw.len {
+    if b0 == 46 && raw[i + 1] == 46 && raw[i + 2] == 60 { return emit(c, .Sym("..<"), i + 3) }
+    if b0 == 62 && raw[i + 1] == 62 && raw[i + 2] == 62 { return emit(c, .Sym(">>>"), i + 3) }
+  }
+  if i + 1 < raw.len {
+    let b1 = raw[i + 1]
+    if b0 == 46 && b1 == 46 { return emit(c, .Sym(".."), i + 2) }
+    if b0 == 60 && b1 == 60 { return emit(c, .Sym("<<"), i + 2) }
+    if b0 == 62 && b1 == 62 { return emit(c, .Sym(">>"), i + 2) }
+    if b0 == 60 && b1 == 45 { return emit(c, .Sym("<-"), i + 2) }
+    if b0 == 45 && b1 == 62 { return emit(c, .Sym("->"), i + 2) }
+    if b0 == 61 && b1 == 62 { return emit(c, .Sym("=>"), i + 2) }
+    if b0 == 61 && b1 == 61 { return emit(c, .Sym("=="), i + 2) }
+    if b0 == 33 && b1 == 61 { return emit(c, .Sym("!="), i + 2) }
+    if b0 == 60 && b1 == 61 { return emit(c, .Sym("<="), i + 2) }
+    if b0 == 62 && b1 == 61 { return emit(c, .Sym(">="), i + 2) }
+    if b0 == 124 && b1 == 62 { return emit(c, .Sym("|>"), i + 2) }
+    if b0 == 124 && b1 == 124 { return emit(c, .Sym("||"), i + 2) }
+    if b0 == 38 && b1 == 38 { return emit(c, .Sym("&&"), i + 2) }
+  }
+  match SINGLE_SYMS.get(b0) {
+    .Some(sym_s) => return emit(c, .Sym(sym_s), i + 1),
+    .None => unit
+  }
+  .Err(error(c, i + 1, "unexpected character ".concat(quoted_char(raw[i]))))
+}
+
+fn step(c: Cursor, after_dot: Bool) -> Result[(Option[TokKind], Cursor), diag.Diag] / {} {
+  let raw = c.raw
+  let i = c.pos
+  let b = raw[i]
+  if b == 32 || b == 9 || b == 13 {
+    let mut j = i + 1
+    while j < raw.len && (raw[j] == 32 || raw[j] == 9 || raw[j] == 13) { j = j + 1 }
+    return .Ok((.None, c.copy(pos = j)))
+  }
+  if b == 10 {
+    return .Ok((.Some(.Newline), c.copy(pos = i + 1, line = c.line + 1, bol = i + 1)))
+  }
+  if b == 47 && i + 1 < raw.len {
+    if raw[i + 1] == 47 {
+      let mut j = i + 2
+      while j < raw.len && raw[j] != 10 { j = j + 1 }
+      return .Ok((.None, c.copy(pos = j)))
+    }
+    if raw[i + 1] == 42 { return block_comment(c) }
+  }
+  if b == 114 {
+    let quote = after_hashes(raw, i + 1)
+    if quote < raw.len && raw[quote] == 34 { return raw_string(c, quote) }
+  }
+  if b == 98 && i + 1 < raw.len && raw[i + 1] == 34 { return byte_literal(c) }
+  if ident_start(b) {
+    let stop = ident_end(raw, i + 1)
+    return emit(c, .Id(as_string(raw[i..<stop])), stop)
+  }
+  if is_digit(b) { return number(c, after_dot) }
+  if b == 34 { return string_literal(c) }
+  if b == 39 { return rune_literal(c) }
+  symbol(c)
+}
+
+// Only embedded expressions recurse. Their final Eof points at the closing
+// brace and their raw newlines are folded later by the nested parser.
+fn scan_tokens(start: Cursor, outer: Option[Cursor]) -> Result[(List[Token], Cursor), diag.Diag] / {} {
+  let mut c = start
+  let mut problem: Option[diag.Diag] = .None
+  let embedded = match outer { .Some(_) => true, .None => false }
+  let tokens = List[Token].build { out =>
+    let mut depth = 0
+    let mut after_dot = false
+    while c.pos < c.raw.len {
+      if embedded {
+        let b = c.raw[c.pos]
+        if b == 125 && depth == 0 { break }
+        if b == 123 { depth = depth + 1 }
+        if b == 125 { depth = depth - 1 }
+      }
+      match step(c, after_dot) {
+        .Err(d) => {
+          problem = .Some(d)
+          break
+        },
+        .Ok((kind, next)) => {
+          match kind {
+            .Some(k) => {
+              out.push(Token(k, span(c, next.pos)))
+              after_dot = match k { .Sym(op) => op == ".", _ => false }
+            },
+            .None => unit
+          }
+          c = next
+        }
+      }
+    }
+    out.push(Token(.Eof, span(c, c.pos)))
+  }
+  match problem {
+    .Some(d) => return .Err(d),
+    .None => unit
+  }
+  match outer {
+    .Some(parent) => {
+      if c.pos == c.raw.len { return .Err(error(parent, c.pos, "unterminated interpolation")) }
+      c = c.copy(pos = c.pos + 1)
+    },
+    .None => unit
+  }
+  .Ok((tokens, c))
+}
+
+fn before_continuation(raw: List[Token], i: Int) -> Bool / {} {
+  if i >= raw.len { return false }
+  match raw[i].kind {
+    .Sym(op) => {
+      if op == "|>" { return true }
+      // Only an adjacent, lowercase identifier can continue after a dot.
+      if op != "." || i + 1 >= raw.len || raw[i].at.stop != raw[i + 1].at.start { return false }
+      match raw[i + 1].kind {
+        .Id(name) => name.byte_len() > 0 && is_lower(name.bytes()[0]),
+        _ => false
+      }
+    },
+    _ => false
+  }
+}
+
+pub fn fold_layout(raw: List[Token]) -> List[Token] / {} {
+  List[Token].build { out =>
+    // Only the innermost delimiter matters. Braces restore layout even
+    // inside an argument list. Visit each run of newlines only once.
+    let _ = List[Bool].build { stack =>
+      let mut i = 0
+      let mut after_cont = true
+      while i < raw.len {
+        let t = raw[i]
+        i = i + 1
+        match t.kind {
+          .Newline => {
+            while i < raw.len && raw[i].kind == .Newline { i = i + 1 }
+            let top = stack.len - 1
+            let suppress = match stack.get(top) {
+              .Some(inside) => inside,
+              .None => false
+            }
+            if !suppress && !after_cont && !before_continuation(raw, i) { out.push(t) }
+          },
+          .Sym(op) => {
+            if op == "(" || op == "[" || op == "{" {
+              stack.push(op != "{")
+            } else if op == ")" || op == "]" || op == "}" {
+              let _ = stack.pop()
+            }
+            after_cont = op == "," || op == "=" || op == "<-" || op == "=>" || precedence(op) != 0
+            out.push(t)
+          },
+          _ => {
+            after_cont = false
+            out.push(t)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn lex_bytes(source: String, raw: Bytes) -> Result[List[Token], diag.Diag] / {} {
+  let (tokens, _) = scan_tokens(Cursor(raw, source, 0, 1, 0), .None)?
+  .Ok(fold_layout(tokens))
+}
+
+pub fn lex(source: String, text: String) -> Result[List[Token], diag.Diag] / {} =
+  lex_bytes(source, text.bytes())

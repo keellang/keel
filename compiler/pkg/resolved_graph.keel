@@ -1,0 +1,208 @@
+package keel_compiler version "1.0.0"
+module pkg.resolved_graph
+
+import module support.diag
+import module pkg.lockfile as lf
+import module pkg.manifest
+
+pub enum PkgProvenance {
+  ProvRoot,
+  ProvBuiltin(name: String),
+  ProvPath(path: String),
+  ProvOverride(path: String),
+  ProvGit(pv_url: String, pv_subdir: String, pv_commit: String, pv_content_digest: String)
+}
+
+pub record ResolvedPkg(
+  rp_id: String, rp_name: String, rp_version: String, rp_root: String,
+  rp_provenance: PkgProvenance,
+  rp_deps: List[(String, String)], rp_dev_deps: List[(String, String)]
+)
+
+pub record ResolvedGraph(
+  rg_workspace_root: String, rg_root_id: String, rg_packages: List[ResolvedPkg]
+)
+
+pub fn find_pkg(rg: ResolvedGraph, id: String) -> Option[ResolvedPkg] / {} {
+  let mut i = 0
+  while i < rg.rg_packages.len {
+    if rg.rg_packages[i].rp_id == id { return .Some(rg.rg_packages[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn find_by_root(rg: ResolvedGraph, canonicalize: fn(String) -> String / {}, root: String) -> Option[ResolvedPkg] / {} {
+  let target = canonicalize(root)
+  let mut i = 0
+  while i < rg.rg_packages.len {
+    let rp = rg.rg_packages[i]
+    if rp.rp_root != "" && canonicalize(rp.rp_root) == target { return .Some(rp) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn find_dep(rg: ResolvedGraph, include_dev: Bool, parent_id: String, alias: String) -> Option[ResolvedPkg] / {} =
+  match find_pkg(rg, parent_id) {
+    .None => .None,
+    .Some(parent) => {
+      let mut i = 0
+      while i < parent.rp_deps.len {
+        if parent.rp_deps[i].0 == alias { return find_pkg(rg, parent.rp_deps[i].1) }
+        i = i + 1
+      }
+      if include_dev {
+        let mut j = 0
+        while j < parent.rp_dev_deps.len {
+          if parent.rp_dev_deps[j].0 == alias { return find_pkg(rg, parent.rp_dev_deps[j].1) }
+          j = j + 1
+        }
+      }
+      .None
+    }
+  }
+
+pub fn manifest_has_git_deps(m: manifest.Manifest) -> Bool / {} {
+  let entries = m.deps.entries()
+  let mut i = 0
+  while i < entries.len {
+    let d = entries[i].1
+    if !d.dev {
+      match d.source { .Git(_) => return true, _ => () }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn manifest_has_dev_git_deps(m: manifest.Manifest) -> Bool / {} {
+  let entries = m.dev_deps.entries()
+  let mut i = 0
+  while i < entries.len {
+    match entries[i].1.source { .Git(_) => return true, _ => () }
+    i = i + 1
+  }
+  false
+}
+
+pub fn provenance_key(p: PkgProvenance) -> String / {} = match p {
+  .ProvRoot => "root",
+  .ProvBuiltin(b) => "builtin:${b}",
+  .ProvPath(path) => "path:${path}",
+  .ProvOverride(path) => "override:${path}",
+  .ProvGit(url, subdir, commit, digest) => "git:${url}|${subdir}@${commit}#${digest}"
+}
+
+fn find_override(overrides: List[(String, String)], name: String) -> Option[String] / {} {
+  let mut i = 0
+  while i < overrides.len {
+    if overrides[i].0 == name { return .Some(overrides[i].1) }
+    i = i + 1
+  }
+  .None
+}
+
+fn visit_reach(by_id: Map[String, lf.LockedPkg], root_id: String, include_dev: Bool,
+               id: String, reachable: scoped mut Set[String]) -> Unit / {} {
+  if !reachable.insert(id) { return () }
+  match by_id.get(id) {
+    .Some(lp) => {
+      lp.lp_deps.for_each(pair => visit_reach(by_id, root_id, include_dev, pair.1, reachable))
+      if include_dev && lp.lp_id == root_id {
+        lp.lp_dev_deps.for_each(pair => visit_reach(by_id, root_id, include_dev, pair.1, reachable))
+      }
+    },
+    .None => ()
+  }
+}
+
+pub fn from_lockfile[e: Effect](
+  include_dev: Bool,
+  override_pkgs: List[(String, String)],
+  workspace_root: String,
+  resolve_path: fn(String) -> Result[String, diag.Diag] / e,
+  resolve_builtin: fn(String) -> Result[String, diag.Diag] / e,
+  resolve_git: fn(String, String, String, String) -> Result[String, diag.Diag] / e,
+  lock: lf.Lockfile
+) -> Result[ResolvedGraph, diag.Diag] / {Mut, e} {
+  lf.validate(lock)?
+  let mut oi = 0
+  while oi < override_pkgs.len {
+    let ov_name = override_pkgs[oi].0
+    let versions = Set[String].build { vs =>
+      lock.lk_packages.for_each(lp => match lp.lp_source {
+        .LockRoot => (),
+        _ => if lp.lp_name == ov_name { ignore(vs.insert(lp.lp_version)) }
+      })
+    }
+    if versions.len > 1 {
+      return .Err(diag.Diag("E_OVERRIDE",
+                            "ambiguous override for ${ov_name}: multiple versions present in graph", []))
+    }
+    oi = oi + 1
+  }
+  let by_id = Map[String, lf.LockedPkg].build { out =>
+    lock.lk_packages.for_each(lp => ignore(out.insert(lp.lp_id, lp)))
+  }
+  let mut root_id_opt: Option[String] = .None
+  lock.lk_packages.for_each(lp => match lp.lp_source {
+    .LockRoot => { root_id_opt = .Some(lp.lp_id) },
+    _ => ()
+  })
+  let root_id = match root_id_opt {
+    .Some(id) => id,
+    .None => return .Err(diag.Diag("E_LOCKFILE", "keel.lock missing root package", []))
+  }
+  let reachable = Set[String].build { r => visit_reach(by_id, root_id, include_dev, root_id, r) }
+  let mut err: Option[diag.Diag] = .None
+  let pkgs_mut = MutList[ResolvedPkg].new()
+  let mut i = 0
+  while i < lock.lk_packages.len {
+    match err { .Some(_) => break, .None => () }
+    let lp = lock.lk_packages[i]
+    let resolved_pair: Result[(String, PkgProvenance), diag.Diag] = match lp.lp_source {
+      .LockRoot => .Ok((workspace_root, .ProvRoot)),
+      _ => match find_override(override_pkgs, lp.lp_name) {
+        .Some(dir) => .Ok((dir, .ProvOverride(dir))),
+        .None => match lp.lp_source {
+          .LockRoot => .Ok((workspace_root, .ProvRoot)),
+          .LockBuiltin(b) => match resolve_builtin(b) {
+            .Ok(dir) => .Ok((dir, .ProvBuiltin(b))),
+            .Err(d) => .Err(d)
+          },
+          .LockPath(p) => match resolve_path(p) {
+            .Ok(dir) => .Ok((dir, .ProvPath(p))),
+            .Err(d) => .Err(d)
+          },
+          .LockGit(url, subdir, commit, digest, _) => {
+            let prov = PkgProvenance.ProvGit(url, subdir, commit, digest)
+            if !reachable.contains(lp.lp_id) { .Ok(("", prov)) }
+            else {
+              match resolve_git(url, subdir, commit, digest) {
+                .Ok(dir) => .Ok((dir, prov)),
+                .Err(d) => .Err(d)
+              }
+            }
+          }
+        }
+      }
+    }
+    match resolved_pair {
+      .Ok((rp_root, rp_prov)) =>
+        pkgs_mut.push(ResolvedPkg(lp.lp_id, lp.lp_name, lp.lp_version, rp_root, rp_prov,
+                                  lp.lp_deps, lp.lp_dev_deps)),
+      .Err(d) => { err = .Some(d) }
+    }
+    i = i + 1
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => {
+      let pkgs = List[ResolvedPkg].build { out =>
+        let mut k = 0; while k < pkgs_mut.len { out.push(pkgs_mut[k]); k = k + 1 }
+      }
+      .Ok(ResolvedGraph(workspace_root, root_id, pkgs))
+    }
+  }
+}

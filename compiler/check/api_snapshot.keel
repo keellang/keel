@@ -1,0 +1,324 @@
+package keel_compiler version "1.0.0"
+module check.api_snapshot
+
+import module support.diag
+import module support.ordered_map as order
+import module syntax.ast
+import module check.annotations as a
+import module check.cap
+import module check.types as t
+
+pub record UnsafeSite(
+  us_kind: String,
+  us_owner: String,
+  us_target: Option[String],
+  us_at: diag.Span
+)
+
+pub record CallGraphEdge(
+  cge_src: String,
+  cge_dst: Option[String],
+  cge_kind: String,
+  cge_unknown_reachability: Bool,
+  cge_at: diag.Span
+)
+
+fn ev_has_lexical(ev: a.Evidence) -> Bool / {} = match ev {
+  .Lexical(_) => true,
+  .Instance(_, _, _, children) => {
+    let mut i = 0
+    while i < children.len {
+      if ev_has_lexical(children[i]) { return true }
+      i = i + 1
+    }
+    false
+  }
+}
+
+fn collect_unsafe_fns(cat: t.Catalog, notes: a.Annotations) -> Set[String] / {} =
+  Set[String].build { out =>
+    cat.cat_fns.entries().for_each(p => {
+      if p.1.0.fs_unsafe { ignore(out.insert(p.0)) }
+    })
+    cat.cat_nominals.entries().for_each(p => {
+      let (owner, nd) = p
+      nd.nd_methods.entries().for_each(mp => {
+        if mp.1.0.fs_unsafe { ignore(out.insert("${owner}.${mp.0}")) }
+      })
+    })
+    cat.cat_witnesses.entries().for_each(p => {
+      let (owner, wd) = p
+      wd.wd_methods.entries().for_each(mp => {
+        if mp.1.0.fs_unsafe { ignore(out.insert("${owner}.${mp.0}")) }
+      })
+    })
+    cat.cat_extensions.entries().for_each(p => {
+      let (owner, ed) = p
+      ed.ed_methods.entries().for_each(mp => {
+        if mp.1.0.fs_unsafe { ignore(out.insert("${owner}.${mp.0}")) }
+      })
+    })
+    cat.cat_ifaces.entries().for_each(p => {
+      let (owner, id) = p
+      id.id_methods.entries().for_each(mp => {
+        if mp.1.fs_unsafe { ignore(out.insert("${owner}.${mp.0}")) }
+      })
+    })
+    notes.locals.entries().for_each(p => {
+      if p.1.0.fs_unsafe { ignore(out.insert(p.0)) }
+    })
+  }
+
+fn is_fn_value(notes: a.Annotations, callee: ast.Expr) -> Bool / Mut =
+  match notes.types.get(a.expr_key(callee)) {
+    .Some(.PVal(.TFn(_, _, _, _))) => true,
+    .Some(.PScopedFn(_, _, _)) => true,
+    _ => false
+  }
+
+fn check_call_site(notes: a.Annotations, unsafe_fns: Set[String], owner: String,
+    call_expr: ast.Expr, callee: ast.Expr,
+    unsafes: MutList[UnsafeSite], edges: MutList[CallGraphEdge]) -> Unit / Mut {
+  let ckey = a.expr_key(call_expr)
+  let tkey = a.expr_key(callee)
+  match notes.methods.get(ckey) {
+    .Some(sym) => {
+      if unsafe_fns.contains(sym) {
+        unsafes.push(UnsafeSite("unsafe_call", owner, .Some(sym), call_expr.at))
+      }
+      return unit
+    },
+    .None => unit
+  }
+  match notes.refs.get(tkey) {
+    .Some(.RefFn(sym)) => {
+      if unsafe_fns.contains(sym) {
+        unsafes.push(UnsafeSite("unsafe_call", owner, .Some(sym), call_expr.at))
+      }
+      return unit
+    },
+    .Some(_) => return unit,
+    .None => unit
+  }
+  if is_fn_value(notes, callee) {
+    edges.push(CallGraphEdge(owner, .None, "indirect", true, call_expr.at))
+  }
+}
+
+fn walk_stmt(notes: a.Annotations, unsafe_fns: Set[String], owner: String, stmt: ast.Stmt,
+    unsafes: MutList[UnsafeSite], edges: MutList[CallGraphEdge]) -> Unit / Mut {
+  match stmt {
+    .SLet(_, _, _, init, _) => walk_expr(notes, unsafe_fns, owner, init, unsafes, edges),
+    .SLocalFn(decl) => walk_expr(notes, unsafe_fns, owner, decl.fn_body, unsafes, edges),
+    .SImport(_) => unit,
+    .SDefer(body, _) => walk_expr(notes, unsafe_fns, owner, body, unsafes, edges),
+    .SUse(_, rhs, _) => walk_expr(notes, unsafe_fns, owner, rhs, unsafes, edges),
+    .SExpr(e) => walk_expr(notes, unsafe_fns, owner, e, unsafes, edges)
+  }
+}
+
+fn walk_exprs(notes: a.Annotations, unsafe_fns: Set[String], owner: String, xs: List[ast.Expr],
+    unsafes: MutList[UnsafeSite], edges: MutList[CallGraphEdge]) -> Unit / Mut {
+  let mut i = 0
+  while i < xs.len {
+    walk_expr(notes, unsafe_fns, owner, xs[i], unsafes, edges)
+    i = i + 1
+  }
+}
+
+fn walk_stmts(notes: a.Annotations, unsafe_fns: Set[String], owner: String, xs: List[ast.Stmt],
+    unsafes: MutList[UnsafeSite], edges: MutList[CallGraphEdge]) -> Unit / Mut {
+  let mut i = 0
+  while i < xs.len {
+    walk_stmt(notes, unsafe_fns, owner, xs[i], unsafes, edges)
+    i = i + 1
+  }
+}
+
+fn walk_expr(notes: a.Annotations, unsafe_fns: Set[String], owner: String, e: ast.Expr,
+    unsafes: MutList[UnsafeSite], edges: MutList[CallGraphEdge]) -> Unit / Mut {
+  match e.node {
+    .ELit(_) => unit,
+    .EVar(_) => unit,
+    .ETuple(xs) => walk_exprs(notes, unsafe_fns, owner, xs, unsafes, edges),
+    .ETemplate(xs) => walk_exprs(notes, unsafe_fns, owner, xs, unsafes, edges),
+    .EShow(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+    .ETupleProj(b, _) => walk_expr(notes, unsafe_fns, owner, b, unsafes, edges),
+    .EList(xs) => walk_exprs(notes, unsafe_fns, owner, xs, unsafes, edges),
+    .EVariant(_, _, args) => match args {
+      .Some(xs) => walk_exprs(notes, unsafe_fns, owner, xs, unsafes, edges),
+      .None => unit
+    },
+    .EUnary(_, v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+    .EBinary(_, l, r) => {
+      walk_expr(notes, unsafe_fns, owner, l, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, r, unsafes, edges)
+    },
+    .EAwait(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+    .ETry(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+    .EAssign(tgt, v) => {
+      walk_expr(notes, unsafe_fns, owner, tgt, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, v, unsafes, edges)
+    },
+    .ECall(callee, _, args) => {
+      check_call_site(notes, unsafe_fns, owner, e, callee, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, callee, unsafes, edges)
+      let mut i = 0
+      while i < args.len {
+        match args[i] {
+          .ArgExpr(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+          .ArgUsing(_, _, _) => unit
+        }
+        i = i + 1
+      }
+    },
+    .EIndex(b, idx) => {
+      walk_expr(notes, unsafe_fns, owner, b, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, idx, unsafes, edges)
+    },
+    .EField(b, _) => walk_expr(notes, unsafe_fns, owner, b, unsafes, edges),
+    .ECopy(b, updates) => {
+      walk_expr(notes, unsafe_fns, owner, b, unsafes, edges)
+      let mut i = 0
+      while i < updates.len {
+        walk_expr(notes, unsafe_fns, owner, updates[i].1, unsafes, edges)
+        i = i + 1
+      }
+    },
+    .ETrailing(tgt, _, body) => {
+      check_call_site(notes, unsafe_fns, owner, e, tgt, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, tgt, unsafes, edges)
+      walk_stmts(notes, unsafe_fns, owner, body, unsafes, edges)
+    },
+    .ELambda(_, body) => walk_expr(notes, unsafe_fns, owner, body, unsafes, edges),
+    .EBlock(stmts) => walk_stmts(notes, unsafe_fns, owner, stmts, unsafes, edges),
+    .EUnsafe(body) => {
+      unsafes.push(UnsafeSite("unsafe_block", owner, .None, e.at))
+      walk_expr(notes, unsafe_fns, owner, body, unsafes, edges)
+    },
+    .ERecover(body) => walk_expr(notes, unsafe_fns, owner, body, unsafes, edges),
+    .EIf(c, th, el) => {
+      walk_expr(notes, unsafe_fns, owner, c, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, th, unsafes, edges)
+      match el {
+        .Some(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges),
+        .None => unit
+      }
+    },
+    .EWhile(c, b) => {
+      walk_expr(notes, unsafe_fns, owner, c, unsafes, edges)
+      walk_expr(notes, unsafe_fns, owner, b, unsafes, edges)
+    },
+    .ELoop(b) => walk_expr(notes, unsafe_fns, owner, b, unsafes, edges),
+    .EBreak(p) => match p { .Some(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges), .None => unit },
+    .EContinue => unit,
+    .EReturn(p) => match p { .Some(v) => walk_expr(notes, unsafe_fns, owner, v, unsafes, edges), .None => unit },
+    .EMatch(sc, arms) => {
+      walk_expr(notes, unsafe_fns, owner, sc, unsafes, edges)
+      let mut i = 0
+      while i < arms.len {
+        let arm = arms[i]
+        match arm.arm_guard {
+          .Some(g) => walk_expr(notes, unsafe_fns, owner, g, unsafes, edges),
+          .None => unit
+        }
+        walk_expr(notes, unsafe_fns, owner, arm.arm_body, unsafes, edges)
+        i = i + 1
+      }
+    }
+  }
+}
+
+pub fn snapshot_module(cat: t.Catalog, notes: a.Annotations,
+    cg: cap.CallGraph) -> (List[UnsafeSite], List[CallGraphEdge]) / Mut {
+  let unsafe_fns = collect_unsafe_fns(cat, notes)
+  let unsafes = MutList[UnsafeSite].new()
+  let edges = MutList[CallGraphEdge].new()
+
+  order.sorted_map_entries(cat.cat_fns).for_each(p => {
+    let (k, (fs, body)) = p
+    if cat.cat_local_decls.contains(k) {
+      if fs.fs_unsafe { unsafes.push(UnsafeSite("unsafe_fn_decl", k, .None, fs.fs_at)) }
+      walk_expr(notes, unsafe_fns, k, body, unsafes, edges)
+    }
+  })
+  order.sorted_map_entries(cat.cat_consts).for_each(p => {
+    let (k, decl) = p
+    if cat.cat_local_decls.contains(k) {
+      walk_expr(notes, unsafe_fns, k, decl.ct_init, unsafes, edges)
+    }
+  })
+  order.sorted_map_entries(cat.cat_nominals).for_each(p => {
+    let (owner, nd) = p
+    if cat.cat_local_decls.contains(owner) {
+      order.sorted_map_entries(nd.nd_methods).for_each(mp => {
+        let sym = "${owner}.${mp.0}"
+        if mp.1.0.fs_unsafe { unsafes.push(UnsafeSite("unsafe_fn_decl", sym, .None, mp.1.0.fs_at)) }
+        walk_expr(notes, unsafe_fns, sym, mp.1.1, unsafes, edges)
+      })
+    }
+  })
+  order.sorted_map_entries(cat.cat_witnesses).for_each(p => {
+    let (owner, wd) = p
+    if cat.cat_local_decls.contains(owner) {
+      order.sorted_map_entries(wd.wd_methods).for_each(mp => {
+        let sym = "${owner}.${mp.0}"
+        if mp.1.0.fs_unsafe { unsafes.push(UnsafeSite("unsafe_fn_decl", sym, .None, mp.1.0.fs_at)) }
+        walk_expr(notes, unsafe_fns, sym, mp.1.1, unsafes, edges)
+      })
+    }
+  })
+  order.sorted_map_entries(cat.cat_extensions).for_each(p => {
+    let (owner, ed) = p
+    if cat.cat_local_decls.contains(owner) {
+      order.sorted_map_entries(ed.ed_methods).for_each(mp => {
+        let sym = "${owner}.${mp.0}"
+        if mp.1.0.fs_unsafe { unsafes.push(UnsafeSite("unsafe_fn_decl", sym, .None, mp.1.0.fs_at)) }
+        walk_expr(notes, unsafe_fns, sym, mp.1.1, unsafes, edges)
+      })
+    }
+  })
+  order.sorted_map_entries(cat.cat_ifaces).for_each(p => {
+    let (owner, id) = p
+    if cat.cat_local_decls.contains(owner) {
+      order.sorted_map_entries(id.id_methods).for_each(mp => {
+        if mp.1.fs_unsafe {
+          unsafes.push(UnsafeSite("unsafe_fn_decl", "${owner}.${mp.0}", .None, mp.1.fs_at))
+        }
+      })
+    }
+  })
+  order.sorted_map_entries(notes.locals.snapshot()).for_each(p => {
+    if p.1.0.fs_unsafe {
+      unsafes.push(UnsafeSite("unsafe_fn_decl", p.0, .None, p.1.0.fs_at))
+    }
+  })
+
+  let cg_edges = cg.cg_edges.snapshot()
+  let mut i = 0
+  while i < cg_edges.len {
+    let ce = cg_edges[i]
+    let kind = if ce.ce_is_local { "local" } else { "direct" }
+    edges.push(CallGraphEdge(ce.ce_src, .Some(ce.ce_dst), kind, false, ce.ce_at))
+    i = i + 1
+  }
+  let cg_wcalls = cg.cg_wcalls.snapshot()
+  i = 0
+  while i < cg_wcalls.len {
+    let wc = cg_wcalls[i]
+    match wc.wc_target {
+      .WCParam(_) => edges.push(CallGraphEdge(wc.wc_src, .Some("${wc.wc_req.req_iface.ir_name}.${wc.wc_meth}"),
+        "witness", true, wc.wc_at)),
+      .WCInstance(ev) => {
+        let target = match ev {
+          .Instance(_, owner, _, _) => "${owner}.${wc.wc_meth}",
+          .Lexical(_) => "${wc.wc_req.req_iface.ir_name}.${wc.wc_meth}"
+        }
+        edges.push(CallGraphEdge(wc.wc_src, .Some(target), "witness", ev_has_lexical(ev), wc.wc_at))
+      }
+    }
+    i = i + 1
+  }
+
+  (unsafes.snapshot(), edges.snapshot())
+}

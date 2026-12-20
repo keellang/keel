@@ -1,0 +1,299 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_rt_key
+
+import module wasm.wasm_rt_value as v
+
+pub const OFFSET: Int = -3750763034362895579
+const PRIME: Int = 1099511628211
+
+pub fn create() -> v.Table / Mut = v.Table(MutList[v.Entry].new(), MutMap[Int, MutList[v.Entry]].new())
+
+fn bucket(t: v.Table, h: Int) -> Option[MutList[v.Entry]] / Mut = t.buckets.get(h)
+
+pub fn add_entry(t: v.Table, hash: Int, key: v.Value, item: v.Value) -> Unit / Mut {
+  let e = v.Entry(hash, key, item)
+  match t.buckets.get(hash) {
+    .Some(b) => b.push(e),
+    .None => {
+      let b = MutList[v.Entry].new()
+      b.push(e)
+      ignore(t.buckets.insert(hash, b))
+    }
+  }
+  t.ordered.push(e)
+}
+
+pub fn copy(t: v.Table) -> v.Table / Mut {
+  let result = create()
+  let mut i = 0
+  while i < t.ordered.len {
+    let e = t.ordered[i]
+    add_entry(result, e.hash, e.key, e.item)
+    i = i + 1
+  }
+  result
+}
+
+pub fn remove_entry(t: v.Table, target: v.Entry) -> Unit / Mut {
+  match t.buckets.get(target.hash) {
+    .Some(b) => {
+      let keep = MutList[v.Entry].new()
+      let mut i = 0
+      while i < b.len {
+        if !ref_eq(b[i], target) { keep.push(b[i]) }
+        i = i + 1
+      }
+      if keep.len == 0 { ignore(t.buckets.remove(target.hash)) }
+      else { ignore(t.buckets.insert(target.hash, keep)) }
+    },
+    .None => unit
+  }
+  let mut idx = -1
+  let mut i = 0
+  while i < t.ordered.len {
+    if ref_eq(t.ordered[i], target) { idx = i; break }
+    i = i + 1
+  }
+  if idx >= 0 {
+    let mut j = idx
+    while j + 1 < t.ordered.len {
+      t.ordered.set(j, t.ordered[j + 1])
+      j = j + 1
+    }
+    ignore(t.ordered.pop())
+  }
+}
+
+fn hash_byte(h: Int, b: Int) -> Int / {} = (h ^ (b & 0xff)).wrapping_mul(PRIME)
+
+fn hash_word(h: Int, n: Int) -> Int / {} {
+  let mut cur = h
+  let mut i = 0
+  while i < 8 {
+    cur = hash_byte(cur, (n >>> (8 * i)) & 0xff)
+    i = i + 1
+  }
+  cur
+}
+
+pub fn write_int(h: Int, n: Int) -> Int / {} = hash_word(hash_byte(h, 3), n)
+
+pub fn write_bytes(h: Int, tag: Int, data: Bytes) -> Int / {} {
+  let mut cur = hash_word(hash_byte(h, tag), data.len)
+  let mut i = 0
+  while i < data.len {
+    cur = hash_byte(cur, data[i])
+    i = i + 1
+  }
+  cur
+}
+
+pub fn write_view(h: Int, data: Bytes) -> Int / {} = write_bytes(h, 0x42, data)
+
+pub fn hash_value(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  h: Int,
+  key: v.Value
+) -> Result[Int, v.WasmFailure] / {IO, Mut} = match key {
+  .VUnit => .Ok(hash_byte(h, 1)),
+  .VBool(b) => .Ok(hash_byte(hash_byte(h, 2), if b { 1 } else { 0 })),
+  .VInt(n) => .Ok(write_int(h, n)),
+  .VRune(r) => .Ok(hash_word(hash_byte(h, 5), r)),
+  .VString(s) => .Ok(write_bytes(h, 0x53, s.bytes())),
+  .VBytes(data) => .Ok(write_view(h, data)),
+  .VTuple(vs) => {
+    let mut cur = hash_word(hash_byte(h, 0x18), vs.len)
+    let mut i = 0
+    while i < vs.len { cur = hash_value(apply, cur, vs[i])?; i = i + 1 }
+    .Ok(cur)
+  },
+  .VList(xs) => {
+    let mut cur = hash_word(hash_byte(h, 0x14), xs.len)
+    let mut i = 0
+    while i < xs.len { cur = hash_value(apply, cur, xs[i])?; i = i + 1 }
+    .Ok(cur)
+  },
+  .VVariant("Option", "None", _) => .Ok(hash_byte(h, 0x10)),
+  .VVariant("Option", "Some", args) => hash_value(apply, hash_byte(h, 0x11), args[0]),
+  .VVariant("Result", "Ok", args) => hash_value(apply, hash_byte(h, 0x12), args[0]),
+  .VVariant("Result", "Err", args) => hash_value(apply, hash_byte(h, 0x13), args[0]),
+  .VRecord(owner, _) => {
+    let state = v.Cell(h)
+    ignore(apply("${owner}.hash", [key, .VHashState(state)])?)
+    .Ok(state.value)
+  },
+  .VVariant(owner, _, _) => {
+    let state = v.Cell(h)
+    ignore(apply("${owner}.hash", [key, .VHashState(state)])?)
+    .Ok(state.value)
+  },
+  .VMap(t) => {
+    let mut sum = 0
+    let mut i = 0
+    while i < t.ordered.len {
+      let e = t.ordered[i]
+      let entry_h = hash_value(apply, hash_word(OFFSET, e.hash), e.item)?
+      sum = sum.wrapping_add(entry_h)
+      i = i + 1
+    }
+    .Ok(hash_word(hash_word(hash_byte(h, 0x16), t.ordered.len), sum))
+  },
+  .VSet(t) => {
+    let mut sum = 0
+    let mut i = 0
+    while i < t.ordered.len {
+      sum = sum.wrapping_add(t.ordered[i].hash)
+      i = i + 1
+    }
+    .Ok(hash_word(hash_word(hash_byte(h, 0x15), t.ordered.len), sum))
+  },
+  _ => v.invalid("value has no inherent Hashable")
+}
+
+fn compare_list(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  key_mode: Bool,
+  xs: List[v.Value],
+  ys: List[v.Value]
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} {
+  if xs.len != ys.len { return .Ok(false) }
+  let mut i = 0
+  while i < xs.len {
+    if !compare_value(apply, key_mode, xs[i], ys[i])? { return .Ok(false) }
+    i = i + 1
+  }
+  .Ok(true)
+}
+
+fn compare_tables(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  key_mode: Bool,
+  check_values: Bool,
+  x: v.Table,
+  y: v.Table
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} {
+  if x.ordered.len != y.ordered.len { return .Ok(false) }
+  let mut i = 0
+  while i < x.ordered.len {
+    let e = x.ordered[i]
+    match lookup(apply, y, e.hash, e.key)? {
+      .None => return .Ok(false),
+      .Some(other) => {
+        if check_values && !compare_value(apply, key_mode, e.item, other.item)? {
+          return .Ok(false)
+        }
+      }
+    }
+    i = i + 1
+  }
+  .Ok(true)
+}
+
+pub fn compare_value(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  key_mode: Bool,
+  a: v.Value,
+  b: v.Value
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} = match (a, b) {
+  (.VUnit, .VUnit) => .Ok(true),
+  (.VBool(x), .VBool(y)) => .Ok(x == y),
+  (.VInt(x), .VInt(y)) => .Ok(x == y),
+  (.VFloat(x), .VFloat(y)) => .Ok(x == y),
+  (.VNaN(_), .VFloat(_)) => .Ok(false),
+  (.VFloat(_), .VNaN(_)) => .Ok(false),
+  (.VNaN(_), .VNaN(_)) => .Ok(false),
+  (.VRune(x), .VRune(y)) => .Ok(x == y),
+  (.VString(x), .VString(y)) => .Ok(x == y),
+  (.VBytes(x), .VBytes(y)) => .Ok(x == y),
+  (.VRange(a1, b1, c1), .VRange(a2, b2, c2)) => .Ok(a1 == a2 && b1 == b2 && c1 == c2),
+  (.VFailure(x), .VFailure(y)) => .Ok(x.primary == y.primary && v.suppressed_messages(x) == v.suppressed_messages(y)),
+  (.VTuple(xs), .VTuple(ys)) => compare_list(apply, key_mode, xs, ys),
+  (.VList(xs), .VList(ys)) => compare_list(apply, key_mode, xs.snapshot(), ys.snapshot()),
+  (.VSet(x), .VSet(y)) => compare_tables(apply, key_mode, false, x, y),
+  (.VMap(x), .VMap(y)) => compare_tables(apply, key_mode, true, x, y),
+  (.VRecord(n, _), .VRecord(m, _)) if key_mode && n == m && n != "Option" && n != "Result" =>
+    match apply("${n}.eq", [a, b])? { .VBool(r) => .Ok(r), _ => v.invalid("Eq result") },
+  (.VVariant(n, _, _), .VVariant(m, _, _)) if key_mode && n == m && n != "Option" && n != "Result" =>
+    match apply("${n}.eq", [a, b])? { .VBool(r) => .Ok(r), _ => v.invalid("Eq result") },
+  (.VVariant(n, t, xs), .VVariant(m, u, ys)) =>
+    if n == m && t == u { compare_list(apply, key_mode, xs, ys) } else { .Ok(false) },
+  (.VRecord(n, xs), .VRecord(m, ys)) => {
+    if n != m || xs.len != ys.len { return .Ok(false) }
+    let mut i = 0
+    while i < xs.len {
+      if xs[i].0 != ys[i].0 || !compare_value(apply, key_mode, xs[i].1, ys[i].1)? {
+        return .Ok(false)
+      }
+      i = i + 1
+    }
+    .Ok(true)
+  },
+  _ => .Ok(false)
+}
+
+pub fn lookup(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  table: v.Table,
+  h: Int,
+  key: v.Value
+) -> Result[Option[v.Entry], v.WasmFailure] / {IO, Mut} {
+  match bucket(table, h) {
+    .None => .Ok(.None),
+    .Some(b) => {
+      let mut i = 0
+      while i < b.len {
+        if compare_value(apply, true, b[i].key, key)? { return .Ok(.Some(b[i])) }
+        i = i + 1
+      }
+      .Ok(.None)
+    }
+  }
+}
+
+pub fn member(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  table: v.Table,
+  op: String,
+  args: List[v.Value]
+) -> Result[(v.Value, Bool), v.WasmFailure] / {IO, Mut} {
+  if args.len == 0 { return v.invalid(op) }
+  let key = args[0]
+  let h = hash_value(apply, OFFSET, key)?
+  let found = lookup(apply, table, h, key)?
+  let prev = match found { .None => v.none(), .Some(e) => v.some(e.item) }
+  match op {
+    "get" if args.len == 1 => .Ok((prev, false)),
+    "contains" if args.len == 1 => .Ok((.VBool(match found { .Some(_) => true, .None => false }), false)),
+    "insert" if args.len == 1 => {
+      let fresh = match found { .None => true, .Some(_) => false }
+      if fresh { add_entry(table, h, key, .VUnit) }
+      .Ok((.VBool(fresh), fresh))
+    },
+    "insert" if args.len == 2 => {
+      let value = args[1]
+      match found {
+        .None => add_entry(table, h, key, value),
+        .Some(e) => { e.item = value }
+      }
+      .Ok((prev, true))
+    },
+    _ => v.invalid(op)
+  }
+}
+
+pub fn remove(
+  apply: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  is_map: Bool,
+  table: v.Table,
+  key: v.Value
+) -> Result[(v.Value, Bool), v.WasmFailure] / {IO, Mut} {
+  let h = hash_value(apply, OFFSET, key)?
+  let found = lookup(apply, table, h, key)?
+  match found {
+    .Some(e) => {
+      remove_entry(table, e)
+      .Ok((if is_map { v.some(e.item) } else { .VBool(true) }, true))
+    },
+    .None => .Ok((if is_map { v.none() } else { .VBool(false) }, false))
+  }
+}

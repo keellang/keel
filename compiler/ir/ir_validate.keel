@@ -1,0 +1,74 @@
+package keel_compiler version "1.0.0"
+module ir.ir_validate
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_instantiate as inst
+import module ir.ir_validate_types as v
+import module ir.ir_validate_cfg as cfg
+import module ir.ir_validate_calls as calls
+import module ir.ir_codec
+import module ir.ir_text
+import module support.blake256
+
+pub opaque enum Verified { Sealed(ir: ir.Program) }
+pub fn program(value: Verified) -> ir.Program / {} = match value { .Sealed(p) => p }
+pub fn digest(value: Verified) -> String / {} =
+  blake256.hash_string(ir_text.dump_program(program(value)))
+
+fn entry(c: v.Env) -> Result[Unit, String] / {} {
+  let p = c.p
+  if p.entry_mode == ir.EntryMode.EvalMode {
+    match p.cli_ret { .Some(_) => return .Err("Eval_mode program cannot specify cli_ret"), .None => unit }
+    if p.entry_name != "" && p.entry_name != "main" && !c.functions.contains(p.entry_name) {
+      return .Err("unknown entry function ${p.entry_name}")
+    }
+    return .Ok(unit)
+  }
+  let ret: ir.IrTy = match p.cli_ret {
+    .Some(.CliUnit) => .TUnit, .Some(.CliInt) => .TInt,
+    .Some(.CliResultUnitString) => .TResult(.TUnit, .TString),
+    .None => return .Err("Cli_mode program requires cli_ret")
+  }
+  let f = v.target(c, p.entry_name)?
+  if f.eff_params.len != 0 { return .Err("CLI entry function cannot declare effect parameters") }
+  if f.params.len > 1 || (f.params.len == 1 && f.params[0] != ir.IrTy.TList(.TString)) {
+    return .Err("CLI entry function must take () or (List[String])")
+  }
+  if !r.eff_sub(r.concat(inst.row(f), f.effects), ["IO", "Async", "Mut"]) {
+    return .Err("invalid CLI effect row")
+  }
+  if !r.same_ty(ret, f.ret) { return .Err("CLI entry function return type does not match cli_ret") }
+  .Ok(unit)
+}
+
+pub fn validate_program(p: ir.Program) -> Result[Verified, String] / Mut {
+  r.unique("schema name", p.schemas.map(pair => pair.0))?
+  r.unique("constant name", p.consts.map(pair => pair.0))?
+  r.unique("function name", p.functions.map(f => f.name))?
+  let c = v.create(p)
+  v.schemas(c)?
+  let mut i = 0
+  while i < p.consts.len {
+    let (name, init) = p.consts[i]
+    match c.functions.get(init) {
+      .Some(f) if f.params.len == 0 && f.effects.len == 0 => unit,
+      _ => return .Err("constant ${name} requires a pure initializer with zero arguments")
+    }
+    i = i + 1
+  }
+  entry(c)?
+  i = 0
+  while i < p.functions.len {
+    let f = p.functions[i]
+    match cfg.verify_function(c, f) {
+      .Err(e) => return .Err("${f.name}: ${e}"),
+      .Ok(_) => unit
+    }
+    i = i + 1
+  }
+  calls.verify(c)?
+  let canonical = ir_codec.canonicalize_fragment(ir_codec.Fragment(p.schemas, p.consts, p.functions, .None))
+  let sorted = p.copy(schemas = canonical.frag_schemas, functions = canonical.frag_functions)
+  .Ok(.Sealed(sorted))
+}

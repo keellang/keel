@@ -1,0 +1,1483 @@
+// Stage 1 Self-Hosting LL(2) + Pratt Parser & Desugarer (Keel Core v0.3)
+// Exports: parse_file(source: String, toks: List[S1Tok]) -> S1File / Mut
+
+class PsCursor(
+  source: String,
+  toks: List[S1Tok],
+  mut pos: Int,
+  mut allow_trailing: Bool,
+  mut allow_lambda: Bool
+)
+
+enum PsRawStmt {
+  RsStmt(stmt: S1Stmt),
+  RsUse(name: String, rhs: S1Expr, at: S1Span)
+}
+
+fn ps_tok_desc(kind: S1TokKind) -> String = match kind {
+  .TkId(s) => "id(".concat(s).concat(")"),
+  .TkInt(v) => "int(".concat(v.to_string()).concat(")"),
+  .TkFloat(_) => "float",
+  .TkStr(_) => "str",
+  .TkTemplate(_) => "template",
+  .TkBytes(_) => "bytes",
+  .TkRune(_) => "rune",
+  .TkSym(s) => "sym(".concat(s).concat(")"),
+  .TkNewline => "newline",
+  .TkEof => "eof"
+}
+
+fn ps_peek(st: PsCursor, offset: Int) -> S1Tok {
+  if st.toks.len == 0 {
+    return S1Tok(.TkEof, S1Span(st.source, 0, 0, 1, 1))
+  }
+  let i = st.pos + offset
+  if i < 0 { return st.toks[0] }
+  if i >= st.toks.len { return st.toks[st.toks.len - 1] }
+  st.toks[i]
+}
+
+fn ps_advance(st: PsCursor) -> S1Tok / Mut {
+  let t = ps_peek(st, 0)
+  if st.pos < st.toks.len - 1 {
+    st.pos = st.pos + 1
+  }
+  t
+}
+
+fn ps_err_msg(st: PsCursor, msg: String) -> String {
+  let t = ps_peek(st, 0)
+  t.at.source
+    .concat(":")
+    .concat(t.at.line.to_string())
+    .concat(":")
+    .concat(t.at.col.to_string())
+    .concat(": parse error: ")
+    .concat(msg)
+    .concat(" (got ")
+    .concat(ps_tok_desc(t.kind))
+    .concat(")")
+}
+
+fn ps_tok_is_kw(t: S1Tok, w: String) -> Bool = match t.kind {
+  .TkId(s) => s == w,
+  _ => false
+}
+
+fn ps_tok_is_sym(t: S1Tok, s: String) -> Bool = match t.kind {
+  .TkSym(k) => k == s,
+  _ => false
+}
+
+fn ps_tok_is_eof(t: S1Tok) -> Bool = match t.kind {
+  .TkEof => true,
+  _ => false
+}
+
+fn ps_tok_is_nl(t: S1Tok) -> Bool = match t.kind {
+  .TkNewline => true,
+  _ => false
+}
+
+fn ps_is_kw(st: PsCursor, w: String) -> Bool = ps_tok_is_kw(ps_peek(st, 0), w)
+
+fn ps_is_sym(st: PsCursor, s: String) -> Bool = ps_tok_is_sym(ps_peek(st, 0), s)
+
+fn ps_is_eof(st: PsCursor) -> Bool = ps_tok_is_eof(ps_peek(st, 0))
+
+fn ps_is_nl(st: PsCursor) -> Bool = ps_tok_is_nl(ps_peek(st, 0))
+
+fn ps_eat_kw(st: PsCursor, w: String) -> Bool / Mut {
+  if ps_is_kw(st, w) {
+    ignore(ps_advance(st))
+    return true
+  }
+  false
+}
+
+fn ps_eat_sym(st: PsCursor, s: String) -> Bool / Mut {
+  if ps_is_sym(st, s) {
+    ignore(ps_advance(st))
+    return true
+  }
+  false
+}
+
+fn ps_expect_kw(st: PsCursor, w: String) -> S1Tok / Mut {
+  if ps_is_kw(st, w) { return ps_advance(st) }
+  panic(ps_err_msg(st, "expected keyword '".concat(w).concat("'")))
+}
+
+fn ps_expect_sym(st: PsCursor, s: String) -> S1Tok / Mut {
+  if ps_is_sym(st, s) { return ps_advance(st) }
+  panic(ps_err_msg(st, "expected '".concat(s).concat("'")))
+}
+
+fn ps_skip_gap(st: PsCursor) -> Unit / Mut {
+  while ps_is_nl(st) || ps_is_sym(st, ";") {
+    ignore(ps_advance(st))
+  }
+}
+
+fn ps_is_reserved(name: String) -> Bool =
+  name == "pub" || name == "internal" || name == "fn" || name == "const" ||
+  name == "record" || name == "class" || name == "enum" || name == "interface" ||
+  name == "witness" || name == "extension" || name == "constraint" || name == "import" ||
+  name == "let" || name == "defer" || name == "use" || name == "if" || name == "else" ||
+  name == "while" || name == "loop" || name == "break" || name == "continue" ||
+  name == "return" || name == "match" || name == "unsafe" || name == "recover" ||
+  name == "await" || name == "true" || name == "false" || name == "unit"
+
+fn ps_tok_is_ident(t: S1Tok) -> Bool = match t.kind {
+  .TkId(name) => !ps_is_reserved(name),
+  _ => false
+}
+
+fn ps_expect_ident(st: PsCursor) -> (String, S1Span) / Mut {
+  let t = ps_peek(st, 0)
+  match t.kind {
+    .TkId(name) => {
+      if ps_is_reserved(name) {
+        panic(ps_err_msg(st, "unexpected reserved keyword '".concat(name).concat("'")))
+      }
+      ignore(ps_advance(st))
+      (name, t.at)
+    },
+    _ => panic(ps_err_msg(st, "expected identifier"))
+  }
+}
+
+fn ps_expect_field_name(st: PsCursor) -> (String, S1Span) / Mut {
+  let t = ps_peek(st, 0)
+  match t.kind {
+    .TkId(name) => {
+      ignore(ps_advance(st))
+      (name, t.at)
+    },
+    _ => panic(ps_err_msg(st, "expected field or member name"))
+  }
+}
+
+fn ps_expect_str(st: PsCursor) -> (String, S1Span) / Mut {
+  let t = ps_peek(st, 0)
+  match t.kind {
+    .TkStr(s) => {
+      ignore(ps_advance(st))
+      (s, t.at)
+    },
+    _ => panic(ps_err_msg(st, "expected string literal"))
+  }
+}
+
+fn ps_is_pascal(s: String) -> Bool {
+  if s.byte_len() == 0 { return false }
+  let b = s.bytes().byte_at(0)
+  b >= 65 && b <= 90
+}
+
+fn ps_expr_span(e: S1Expr) -> S1Span = match e {
+  .ELit(_, at) => at,
+  .EVar(_, at) => at,
+  .ETuple(_, at) => at,
+  .ETupleProj(_, _, at) => at,
+  .EList(_, at) => at,
+  .EVariant(_, _, _, _, at) => at,
+  .EUnary(_, _, at) => at,
+  .EBinary(_, _, _, at) => at,
+  .EAwait(_, at) => at,
+  .EAssign(_, _, at) => at,
+  .EField(_, _, at) => at,
+  .ECopy(_, _, at) => at,
+  .EIndex(_, _, at) => at,
+  .ETypeApp(_, _, at) => at,
+  .ECall(_, _, _, at) => at,
+  .ETemplate(_, at) => at,
+  .EBlock(_, at) => at,
+  .ELambda(_, _, at) => at,
+  .EIf(_, _, _, at) => at,
+  .EWhile(_, _, at) => at,
+  .ELoop(_, at) => at,
+  .EBreak(_, at) => at,
+  .EContinue(at) => at,
+  .EReturn(_, at) => at,
+  .EMatch(_, _, at) => at,
+  .ERecover(_, at) => at,
+  .EUnsafe(_, at) => at,
+  .EQuestion(_, at) => at
+}
+
+fn ps_pat_span(p: S1Pat) -> S1Span = match p {
+  .PatWild(at) => at,
+  .PatVar(_, at) => at,
+  .PatLit(_, at) => at,
+  .PatTuple(_, at) => at,
+  .PatCtor(_, _, _, at) => at
+}
+
+fn ps_parse_qualified(st: PsCursor) -> (String, S1Span) / Mut {
+  let (first, first_at) = ps_expect_ident(st)
+  let parts = MutList[String].new()
+  parts.push(first)
+  let mut last_at = first_at
+  while ps_eat_sym(st, ".") {
+    let (seg, seg_at) = ps_expect_ident(st)
+    parts.push(seg)
+    last_at = seg_at
+  }
+  (parts.snapshot().join("."), s1_span_through(first_at, last_at))
+}
+
+fn ps_typ_target_name(t: S1Typ) -> String = match t {
+  .TyNamed(name, _) => name,
+  _ => ""
+}
+
+// ============================================================================
+// Types & Signatures
+// ============================================================================
+
+fn ps_parse_effect_row_opt(st: PsCursor) -> (Bool, List[String]) / Mut {
+  if !ps_eat_sym(st, "/") { return (false, []) }
+  if ps_eat_sym(st, "{") {
+    let effs = MutList[String].new()
+    while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+      let (eff, _) = ps_expect_ident(st)
+      effs.push(eff)
+      if !ps_eat_sym(st, ",") { break }
+    }
+    ignore(ps_expect_sym(st, "}"))
+    return (true, effs.snapshot())
+  }
+  let (eff, _) = ps_expect_ident(st)
+  (true, [eff])
+}
+
+fn ps_parse_fn_typ(st: PsCursor, sendable: Bool, scoped_fn: Bool) -> S1Typ / Mut {
+  ignore(ps_expect_kw(st, "fn"))
+  ignore(ps_expect_sym(st, "("))
+  let params = MutList[S1Typ].new()
+  while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+    params.push(ps_parse_param_typ(st))
+    if !ps_eat_sym(st, ",") { break }
+  }
+  ignore(ps_expect_sym(st, ")"))
+  ignore(ps_expect_sym(st, "->"))
+  let ret = ps_parse_typ(st)
+  ignore(ps_parse_effect_row_opt(st))
+  .TyFn(sendable, scoped_fn, params.snapshot(), ret)
+}
+
+fn ps_parse_param_typ(st: PsCursor) -> S1Typ / Mut {
+  if ps_eat_kw(st, "scoped") {
+    if ps_is_kw(st, "fn") {
+      return ps_parse_fn_typ(st, false, true)
+    }
+    let is_mut = ps_eat_kw(st, "mut")
+    let inner = ps_parse_typ(st)
+    return .TyScoped(is_mut, inner)
+  }
+  ps_parse_typ(st)
+}
+
+fn ps_parse_typ(st: PsCursor) -> S1Typ / Mut {
+  if ps_is_kw(st, "Sendable") && ps_tok_is_kw(ps_peek(st, 1), "fn") {
+    ignore(ps_advance(st))
+    return ps_parse_fn_typ(st, true, false)
+  }
+  if ps_is_kw(st, "fn") {
+    return ps_parse_fn_typ(st, false, false)
+  }
+  if ps_eat_sym(st, "(") {
+    if ps_eat_sym(st, ")") {
+      return .TyNamed("Unit", [])
+    }
+    let first = ps_parse_typ(st)
+    if ps_eat_sym(st, ",") {
+      let items = MutList[S1Typ].new()
+      items.push(first)
+      while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+        items.push(ps_parse_typ(st))
+        if !ps_eat_sym(st, ",") { break }
+      }
+      ignore(ps_expect_sym(st, ")"))
+      return .TyTuple(items.snapshot())
+    }
+    ignore(ps_expect_sym(st, ")"))
+    return first
+  }
+  let (name, _) = ps_parse_qualified(st)
+  if ps_eat_sym(st, "[") {
+    let args = MutList[S1Typ].new()
+    while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+      args.push(ps_parse_typ(st))
+      if !ps_eat_sym(st, ",") { break }
+    }
+    ignore(ps_expect_sym(st, "]"))
+    return .TyNamed(name, args.snapshot())
+  }
+  .TyNamed(name, [])
+}
+
+fn ps_parse_iface_ref(st: PsCursor) -> (String, List[S1Typ], S1Span) / Mut {
+  let (name, path_at) = ps_parse_qualified(st)
+  if ps_eat_sym(st, "[") {
+    let args = MutList[S1Typ].new()
+    while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+      args.push(ps_parse_typ(st))
+      if !ps_eat_sym(st, ",") { break }
+    }
+    let rb = ps_expect_sym(st, "]")
+    return (name, args.snapshot(), s1_span_through(path_at, rb.at))
+  }
+  (name, [], path_at)
+}
+
+fn ps_parse_requirement(st: PsCursor) -> (String, S1Typ, S1Span) / Mut {
+  let (iface_name, iface_args, iface_at) = ps_parse_iface_ref(st)
+  if ps_eat_kw(st, "for") {
+    let subj = ps_parse_typ(st)
+    return (iface_name, subj, s1_span_through(iface_at, ps_peek(st, -1).at))
+  }
+  if iface_args.len == 1 {
+    return (iface_name, iface_args[0], iface_at)
+  }
+  panic(ps_err_msg(st, "expected 'for <SubjectType>' in interface requirement"))
+}
+
+fn ps_parse_where_clause(st: PsCursor) -> Unit / Mut {
+  if !ps_eat_kw(st, "where") { return unit }
+  while true {
+    ignore(ps_expect_ident(st))
+    ignore(ps_expect_sym(st, ":"))
+    ignore(ps_parse_requirement(st))
+    if !ps_eat_sym(st, ",") { break }
+  }
+}
+
+fn ps_parse_type_params_opt(st: PsCursor) -> List[String] / Mut {
+  if !ps_eat_sym(st, "[") { return [] }
+  let tps = MutList[String].new()
+  while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+    let (tp_name, _) = ps_expect_ident(st)
+    if ps_eat_sym(st, ":") {
+      let (b_name, _) = ps_expect_ident(st)
+      if b_name != "Data" && b_name != "Sendable" && b_name != "Effect" {
+        panic(ps_err_msg(st, "unknown capability bound '".concat(b_name).concat("'")))
+      }
+    }
+    tps.push(tp_name)
+    if !ps_eat_sym(st, ",") { break }
+  }
+  ignore(ps_expect_sym(st, "]"))
+  tps.snapshot()
+}
+
+fn ps_parse_param(st: PsCursor) -> S1Param / Mut {
+  if ps_is_kw(st, "using") {
+    let u_tok = ps_advance(st)
+    let (u_name, _) = ps_expect_ident(st)
+    ignore(ps_expect_sym(st, ":"))
+    let (iface_name, subj_typ, req_at) = ps_parse_requirement(st)
+    return S1Param(u_name, subj_typ, true, iface_name, s1_span_through(u_tok.at, req_at))
+  }
+  let (p_name, name_at) = ps_expect_ident(st)
+  ignore(ps_expect_sym(st, ":"))
+  let p_typ = ps_parse_param_typ(st)
+  S1Param(p_name, p_typ, false, "", s1_span_through(name_at, ps_peek(st, -1).at))
+}
+
+fn ps_parse_field_decl(st: PsCursor, allow_mut: Bool) -> S1FieldDecl / Mut {
+  let start_at = ps_peek(st, 0).at
+  let is_mut = if allow_mut { ps_eat_kw(st, "mut") } else { false }
+  let (f_name, _) = ps_expect_ident(st)
+  ignore(ps_expect_sym(st, ":"))
+  let f_typ = ps_parse_typ(st)
+  S1FieldDecl(f_name, is_mut, f_typ, s1_span_through(start_at, ps_peek(st, -1).at))
+}
+
+// ============================================================================
+// Imports
+// ============================================================================
+
+fn ps_parse_import_decl(st: PsCursor, is_pub: Bool) -> Option[S1ImportExt] / Mut {
+  let start_tok = ps_expect_kw(st, "import")
+  if ps_eat_kw(st, "module") {
+    ignore(ps_parse_qualified(st))
+    if ps_eat_kw(st, "as") { ignore(ps_expect_ident(st)) }
+    return .None
+  }
+  if ps_eat_kw(st, "package") {
+    ignore(ps_expect_ident(st))
+    if ps_eat_kw(st, "version") { ignore(ps_expect_str(st)) }
+    if ps_eat_kw(st, "module") { ignore(ps_parse_qualified(st)) }
+    if ps_eat_kw(st, "as") { ignore(ps_expect_ident(st)) }
+    return .None
+  }
+  if ps_eat_kw(st, "extension") {
+    if is_pub {
+      panic(ps_err_msg(st, "pub import extension is not allowed"))
+    }
+    let (first, first_at) = ps_expect_ident(st)
+    let segs = MutList[String].new()
+    segs.push(first)
+    let mut last_at = first_at
+    let mut is_wild = false
+    while ps_eat_sym(st, ".") {
+      if ps_is_sym(st, "*") {
+        let star = ps_advance(st)
+        last_at = star.at
+        is_wild = true
+        break
+      }
+      let (seg, seg_at) = ps_expect_ident(st)
+      segs.push(seg)
+      last_at = seg_at
+    }
+    let all = segs.snapshot()
+    if is_wild {
+      let bundle = all.join(".")
+      return .Some(S1ImportExt(bundle, .None, s1_span_through(start_tok.at, last_at)))
+    }
+    if all.len < 2 {
+      panic(ps_err_msg(st, "expected Bundle.* or Bundle.member in import extension"))
+    }
+    let b_parts = MutList[String].new()
+    let mut i = 0
+    while i < all.len - 1 {
+      b_parts.push(all[i])
+      i = i + 1
+    }
+    let bundle = b_parts.snapshot().join(".")
+    let member = all[all.len - 1]
+    return .Some(S1ImportExt(bundle, .Some(member), s1_span_through(start_tok.at, last_at)))
+  }
+  panic(ps_err_msg(st, "expected 'module', 'package', or 'extension' after 'import'"))
+}
+
+// ============================================================================
+// Patterns
+// ============================================================================
+
+fn ps_parse_ctor_args(st: PsCursor, start_at: S1Span, prefix: String, tag: String, tag_at: S1Span) -> S1Pat / Mut {
+  if ps_eat_sym(st, "(") {
+    let args = MutList[S1Pat].new()
+    while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+      args.push(ps_parse_pattern(st))
+      if !ps_eat_sym(st, ",") { break }
+    }
+    let rp = ps_expect_sym(st, ")")
+    return .PatCtor(prefix, tag, args.snapshot(), s1_span_through(start_at, rp.at))
+  }
+  .PatCtor(prefix, tag, [], s1_span_through(start_at, tag_at))
+}
+
+fn ps_parse_pattern(st: PsCursor) -> S1Pat / Mut {
+  let tok = ps_peek(st, 0)
+  match tok.kind {
+    .TkSym(sym) => {
+      if sym == "(" {
+        ignore(ps_advance(st))
+        let first = ps_parse_pattern(st)
+        if ps_eat_sym(st, ",") {
+          let items = MutList[S1Pat].new()
+          items.push(first)
+          while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+            items.push(ps_parse_pattern(st))
+            if !ps_eat_sym(st, ",") { break }
+          }
+          let rp = ps_expect_sym(st, ")")
+          return .PatTuple(items.snapshot(), s1_span_through(tok.at, rp.at))
+        }
+        ignore(ps_expect_sym(st, ")"))
+        return first
+      }
+      if sym == "-" {
+        ignore(ps_advance(st))
+        let t2 = ps_peek(st, 0)
+        match t2.kind {
+          .TkInt(n) => {
+            ignore(ps_advance(st))
+            return .PatLit(.LInt(0 - n), s1_span_through(tok.at, t2.at))
+          },
+          .TkFloat(bits) => {
+            ignore(ps_advance(st))
+            return .PatLit(.LFloat(bits ^ (1 << 63)), s1_span_through(tok.at, t2.at))
+          },
+          _ => panic(ps_err_msg(st, "expected number after '-' in pattern"))
+        }
+      }
+      if sym == "." {
+        ignore(ps_advance(st))
+        let (tag, tag_at) = ps_expect_ident(st)
+        return ps_parse_ctor_args(st, tok.at, "", tag, tag_at)
+      }
+      panic(ps_err_msg(st, "expected pattern"))
+    },
+    .TkInt(n) => { ignore(ps_advance(st)); .PatLit(.LInt(n), tok.at) },
+    .TkFloat(bits) => { ignore(ps_advance(st)); .PatLit(.LFloat(bits), tok.at) },
+    .TkStr(s) => { ignore(ps_advance(st)); .PatLit(.LStr(s), tok.at) },
+    .TkBytes(bs) => { ignore(ps_advance(st)); .PatLit(.LBytes(bs), tok.at) },
+    .TkRune(cp) => { ignore(ps_advance(st)); .PatLit(.LRune(cp), tok.at) },
+    .TkId(name) => {
+      if name == "_" { ignore(ps_advance(st)); return .PatWild(tok.at) }
+      if name == "true" { ignore(ps_advance(st)); return .PatLit(.LBool(true), tok.at) }
+      if name == "false" { ignore(ps_advance(st)); return .PatLit(.LBool(false), tok.at) }
+      if name == "unit" { ignore(ps_advance(st)); return .PatLit(.LUnit, tok.at) }
+      if ps_is_reserved(name) {
+        panic(ps_err_msg(st, "unexpected keyword '".concat(name).concat("' in pattern")))
+      }
+      ignore(ps_advance(st))
+      if ps_eat_sym(st, ".") {
+        let segs = MutList[String].new()
+        segs.push(name)
+        let mut last_tag = ""
+        let mut last_at = tok.at
+        while true {
+          let (seg, seg_at) = ps_expect_ident(st)
+          last_tag = seg
+          last_at = seg_at
+          if ps_eat_sym(st, ".") {
+            segs.push(seg)
+          } else {
+            break
+          }
+        }
+        let prefix = segs.snapshot().join(".")
+        return ps_parse_ctor_args(st, tok.at, prefix, last_tag, last_at)
+      }
+      if ps_is_sym(st, "(") {
+        return ps_parse_ctor_args(st, tok.at, "", name, tok.at)
+      }
+      .PatVar(name, tok.at)
+    },
+    _ => panic(ps_err_msg(st, "expected pattern"))
+  }
+}
+
+// ============================================================================
+// Lookahead Helpers
+// ============================================================================
+
+fn ps_is_lambda_start(st: PsCursor) -> Bool {
+  let t0 = ps_peek(st, 0)
+  if ps_tok_is_ident(t0) {
+    return ps_tok_is_sym(ps_peek(st, 1), "=>")
+  }
+  if ps_tok_is_sym(t0, "(") {
+    let mut off = 1
+    while true {
+      let tk = ps_peek(st, off)
+      if ps_tok_is_sym(tk, ")") {
+        return ps_tok_is_sym(ps_peek(st, off + 1), "=>")
+      }
+      if ps_tok_is_ident(tk) {
+        let next = ps_peek(st, off + 1)
+        if ps_tok_is_sym(next, ",") {
+          off = off + 2
+        } else if ps_tok_is_sym(next, ")") {
+          return ps_tok_is_sym(ps_peek(st, off + 2), "=>")
+        } else {
+          return false
+        }
+      } else {
+        return false
+      }
+    }
+  }
+  false
+}
+
+fn ps_is_block_params_start(st: PsCursor) -> Bool {
+  let mut off = 0
+  while true {
+    let tk = ps_peek(st, off)
+    if !ps_tok_is_ident(tk) { return false }
+    let next = ps_peek(st, off + 1)
+    if ps_tok_is_sym(next, ",") {
+      off = off + 2
+    } else if ps_tok_is_sym(next, "=>") {
+      return true
+    } else {
+      return false
+    }
+  }
+  false
+}
+
+fn ps_is_type_starter(t: S1Tok) -> Bool = match t.kind {
+  .TkId(name) => name == "fn" || name == "Sendable" || ps_is_pascal(name),
+  .TkSym(s) => s == "(",
+  _ => false
+}
+
+fn ps_is_expr_only_op(s: String) -> Bool =
+  s == "+" || s == "-" || s == "*" || s == "/" || s == "%" ||
+  s == "==" || s == "!=" || s == "<" || s == "<=" || s == ">" || s == ">=" ||
+  s == "&&" || s == "||" || s == ".." || s == "..<" || s == "|>" ||
+  s == "=" || s == "=>" || s == "<-" || s == "&" || s == "|" || s == "^" ||
+  s == "<<" || s == ">>" || s == ">>>" || s == "!" || s == "~"
+
+fn ps_looks_like_tuple_or_unit_typ(st: PsCursor, start_off: Int, close_off: Int) -> Bool {
+  // start_off points to '('; close_off points to matching ']'
+  if ps_tok_is_sym(ps_peek(st, start_off + 1), ")") {
+    return start_off + 2 == close_off
+  }
+  let mut off = start_off + 1
+  let mut pdepth = 1
+  let mut has_top_comma = false
+  let mut expect_start = true
+  while off < close_off {
+    let tk = ps_peek(st, off)
+    if expect_start {
+      if !ps_is_type_starter(tk) { return false }
+      expect_start = false
+    }
+    match tk.kind {
+      .TkSym(s) => {
+        if s == "(" || s == "[" {
+          pdepth = pdepth + 1
+        } else if s == ")" || s == "]" {
+          pdepth = pdepth - 1
+          if pdepth == 0 {
+            return off == close_off - 1 && has_top_comma
+          }
+        } else if s == "," && pdepth == 1 {
+          has_top_comma = true
+          expect_start = true
+        } else if ps_is_expr_only_op(s) {
+          return false
+        }
+      },
+      .TkInt(_) => return false,
+      .TkFloat(_) => return false,
+      .TkStr(_) => return false,
+      .TkTemplate(_) => return false,
+      .TkBytes(_) => return false,
+      .TkRune(_) => return false,
+      .TkEof => return false,
+      _ => unit
+    }
+    off = off + 1
+  }
+  false
+}
+
+fn ps_is_explicit_type_args(st: PsCursor) -> Bool {
+  // Called when peek(0) is '[' in postfix position.
+  let mut off = 1
+  let mut depth = 1
+  let mut has_comma = false
+  let mut close_off = -1
+  while true {
+    let tk = ps_peek(st, off)
+    match tk.kind {
+      .TkEof => return false,
+      .TkSym(s) => {
+        if s == "[" || s == "(" || s == "{" {
+          depth = depth + 1
+        } else if s == "]" && depth == 1 {
+          close_off = off
+          break
+        } else if (s == "]" || s == ")" || s == "}") && depth > 1 {
+          depth = depth - 1
+        } else if s == "," && depth == 1 {
+          has_comma = true
+        }
+      },
+      _ => unit
+    }
+    off = off + 1
+  }
+  if close_off < 0 { return false }
+  if has_comma { return true }
+  let after = ps_peek(st, close_off + 1)
+  let followed_by_call = ps_tok_is_sym(after, "(") || ps_tok_is_sym(after, ".") || ps_tok_is_sym(after, "{")
+  let first = ps_peek(st, 1)
+  match first.kind {
+    .TkId(name) => {
+      if name == "fn" || name == "Sendable" { return true }
+      let ok_tail = close_off == 2 || ps_tok_is_sym(ps_peek(st, 2), "[") || ps_tok_is_sym(ps_peek(st, 2), ".")
+      ps_is_pascal(name) && followed_by_call && ok_tail
+    },
+    .TkSym(s) => {
+      if s == "(" && followed_by_call {
+        return ps_looks_like_tuple_or_unit_typ(st, 1, close_off)
+      }
+      false
+    },
+    _ => false
+  }
+}
+
+// ============================================================================
+// Expressions & Desugaring
+// ============================================================================
+
+fn ps_prec(op: String) -> Int = match op {
+  "|>" => 1,
+  "||" => 2,
+  "&&" => 3,
+  "==" => 4,
+  "!=" => 4,
+  ".." => 5,
+  "..<" => 5,
+  "<" => 6,
+  "<=" => 6,
+  ">" => 6,
+  ">=" => 6,
+  "|" => 7,
+  "^" => 8,
+  "&" => 9,
+  "+" => 10,
+  "-" => 10,
+  "*" => 11,
+  "/" => 11,
+  "%" => 11,
+  "<<" => 12,
+  ">>" => 12,
+  ">>>" => 12,
+  _ => 0
+}
+
+fn ps_prepend_arg(arg: S1Arg, args: List[S1Arg]) -> List[S1Arg] / Mut {
+  let out = MutList[S1Arg].new()
+  out.push(arg)
+  let mut i = 0
+  while i < args.len {
+    out.push(args[i])
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn ps_append_arg(args: List[S1Arg], arg: S1Arg) -> List[S1Arg] / Mut {
+  let out = MutList[S1Arg].new()
+  let mut i = 0
+  while i < args.len {
+    out.push(args[i])
+    i = i + 1
+  }
+  out.push(arg)
+  out.snapshot()
+}
+
+fn ps_append_callback(target: S1Expr, cb: S1Expr, at: S1Span) -> S1Expr / Mut = match target {
+  .ECall(callee, targs, args, _) => .ECall(callee, targs, ps_append_arg(args, .ArgExpr(cb)), at),
+  .ETypeApp(inner, targs, _) => .ECall(inner, targs, [.ArgExpr(cb)], at),
+  _ => .ECall(target, [], [.ArgExpr(cb)], at)
+}
+
+fn ps_parse_expr_trailing(st: PsCursor, flag: Bool) -> S1Expr / Mut {
+  let prev = st.allow_trailing
+  st.allow_trailing = flag
+  let e = ps_parse_expr(st)
+  st.allow_trailing = prev
+  e
+}
+
+fn ps_parse_expr(st: PsCursor) -> S1Expr / Mut {
+  let lhs = ps_parse_binary(st, 1)
+  if ps_eat_sym(st, "=") {
+    let rhs = ps_parse_expr(st)
+    return .EAssign(lhs, rhs, s1_span_through(ps_expr_span(lhs), ps_expr_span(rhs)))
+  }
+  lhs
+}
+
+fn ps_parse_binary(st: PsCursor, min_prec: Int) -> S1Expr / Mut {
+  let mut lhs = ps_parse_prefix(st)
+  while true {
+    let op = match ps_peek(st, 0).kind {
+      .TkSym(s) => s,
+      _ => ""
+    }
+    let prec = ps_prec(op)
+    if prec < min_prec || prec == 0 { break }
+    ignore(ps_advance(st))
+    let rhs = ps_parse_binary(st, prec + 1)
+    let sp = s1_span_through(ps_expr_span(lhs), ps_expr_span(rhs))
+    if op == "|>" {
+      lhs = match rhs {
+        .ECall(callee, targs, args, _) => .ECall(callee, targs, ps_prepend_arg(.ArgExpr(lhs), args), sp),
+        .ETypeApp(inner, targs, _) => .ECall(inner, targs, [.ArgExpr(lhs)], sp),
+        _ => .ECall(rhs, [], [.ArgExpr(lhs)], sp)
+      }
+    } else {
+      lhs = .EBinary(op, lhs, rhs, sp)
+    }
+  }
+  lhs
+}
+
+fn ps_parse_prefix(st: PsCursor) -> S1Expr / Mut {
+  let tok = ps_peek(st, 0)
+  match tok.kind {
+    .TkSym(s) => {
+      if s == "-" || s == "!" || s == "~" {
+        ignore(ps_advance(st))
+        let rhs = ps_parse_prefix(st)
+        return .EUnary(s, rhs, s1_span_through(tok.at, ps_expr_span(rhs)))
+      }
+    },
+    .TkId(w) => {
+      if w == "await" {
+        ignore(ps_advance(st))
+        let rhs = ps_parse_prefix(st)
+        return .EAwait(rhs, s1_span_through(tok.at, ps_expr_span(rhs)))
+      }
+    },
+    _ => unit
+  }
+  ps_parse_postfix(st, ps_parse_atom(st))
+}
+
+fn ps_parse_call_arg(st: PsCursor) -> S1Arg / Mut {
+  if ps_is_kw(st, "using") && ps_tok_is_sym(ps_peek(st, 1), ":") {
+    let u_tok = ps_advance(st)
+    ignore(ps_advance(st))
+    let (au_name, name_at) = ps_expect_ident(st)
+    let mut end_at = name_at
+    if ps_eat_sym(st, "[") {
+      while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+        ignore(ps_parse_typ(st))
+        if !ps_eat_sym(st, ",") { break }
+      }
+      let rb = ps_expect_sym(st, "]")
+      end_at = rb.at
+    }
+    return .ArgUsing(au_name, s1_span_through(u_tok.at, end_at))
+  }
+  .ArgExpr(ps_parse_expr_trailing(st, true))
+}
+
+fn ps_parse_call_args_list(st: PsCursor) -> (List[S1Arg], S1Span) / Mut {
+  let args = MutList[S1Arg].new()
+  while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+    args.push(ps_parse_call_arg(st))
+    if !ps_eat_sym(st, ",") { break }
+  }
+  let rp = ps_expect_sym(st, ")")
+  (args.snapshot(), rp.at)
+}
+
+fn ps_parse_trailing_block(st: PsCursor) -> (List[String], List[S1Stmt], S1Span) / Mut {
+  let open_tok = ps_expect_sym(st, "{")
+  ps_skip_gap(st)
+  let params = MutList[String].new()
+  if ps_is_block_params_start(st) {
+    while true {
+      let (p, _) = ps_expect_ident(st)
+      params.push(p)
+      if !ps_eat_sym(st, ",") { break }
+    }
+    ignore(ps_expect_sym(st, "=>"))
+  }
+  let body = ps_parse_statements(st)
+  let close_tok = ps_expect_sym(st, "}")
+  (params.snapshot(), body, s1_span_through(open_tok.at, close_tok.at))
+}
+
+fn ps_parse_postfix(st: PsCursor, init_base: S1Expr) -> S1Expr / Mut {
+  let mut base = init_base
+  while true {
+    let base_at = ps_expr_span(base)
+    if ps_eat_sym(st, "(") {
+      let (args, end_at) = ps_parse_call_args_list(st)
+      base = .ECall(base, [], args, s1_span_through(base_at, end_at))
+    } else if ps_is_sym(st, "[") && ps_is_explicit_type_args(st) {
+      ignore(ps_advance(st))
+      let targs = MutList[S1Typ].new()
+      while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+        targs.push(ps_parse_typ(st))
+        if !ps_eat_sym(st, ",") { break }
+      }
+      let rb = ps_expect_sym(st, "]")
+      let ts = targs.snapshot()
+      if ps_eat_sym(st, "(") {
+        let (args, end_at) = ps_parse_call_args_list(st)
+        base = .ECall(base, ts, args, s1_span_through(base_at, end_at))
+      } else {
+        base = .ETypeApp(base, ts, s1_span_through(base_at, rb.at))
+      }
+    } else if ps_eat_sym(st, "[") {
+      let idx = ps_parse_expr_trailing(st, true)
+      let rb = ps_expect_sym(st, "]")
+      base = .EIndex(base, idx, s1_span_through(base_at, rb.at))
+    } else if ps_is_sym(st, "?") {
+      let q = ps_advance(st)
+      base = .EQuestion(base, s1_span_through(base_at, q.at))
+    } else if ps_eat_sym(st, ".") {
+      let next = ps_peek(st, 0)
+      match next.kind {
+        .TkInt(n) => {
+          ignore(ps_advance(st))
+          base = .ETupleProj(base, n, s1_span_through(base_at, next.at))
+        },
+        _ => {
+          let (name, name_at) = ps_expect_field_name(st)
+          if name == "copy" && ps_is_sym(st, "(") && !ps_tok_is_sym(ps_peek(st, 1), ")") && ps_tok_is_sym(ps_peek(st, 2), "=") {
+            ignore(ps_advance(st))
+            let upds = MutList[(String, S1Expr)].new()
+            while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+              let (fname, _) = ps_expect_field_name(st)
+              ignore(ps_expect_sym(st, "="))
+              let val = ps_parse_expr_trailing(st, true)
+              upds.push((fname, val))
+              if !ps_eat_sym(st, ",") { break }
+            }
+            let rp = ps_expect_sym(st, ")")
+            base = .ECopy(base, upds.snapshot(), s1_span_through(base_at, rp.at))
+          } else {
+            base = .EField(base, name, s1_span_through(base_at, name_at))
+          }
+        }
+      }
+    } else if st.allow_trailing && ps_is_sym(st, "{") {
+      let (params, stmts, blk_at) = ps_parse_trailing_block(st)
+      let cb = .ELambda(params, .EBlock(stmts, blk_at), blk_at)
+      base = ps_append_callback(base, cb, s1_span_through(base_at, blk_at))
+    } else {
+      break
+    }
+  }
+  base
+}
+
+fn ps_is_jump_stop(st: PsCursor) -> Bool {
+  let tk = ps_peek(st, 0)
+  match tk.kind {
+    .TkNewline => true,
+    .TkEof => true,
+    .TkSym(s) => s == ";" || s == "}" || s == ")" || s == "]" || s == ",",
+    _ => false
+  }
+}
+
+fn ps_parse_block(st: PsCursor) -> S1Expr / Mut {
+  let open_tok = ps_expect_sym(st, "{")
+  let stmts = ps_parse_statements(st)
+  let close_tok = ps_expect_sym(st, "}")
+  .EBlock(stmts, s1_span_through(open_tok.at, close_tok.at))
+}
+
+fn ps_prepend_stmt(s: S1Stmt, rest: List[S1Stmt]) -> List[S1Stmt] / Mut {
+  let out = MutList[S1Stmt].new()
+  out.push(s)
+  let mut i = 0
+  while i < rest.len {
+    out.push(rest[i])
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn ps_parse_statements(st: PsCursor) -> List[S1Stmt] / Mut {
+  ps_skip_gap(st)
+  let raw = MutList[PsRawStmt].new()
+  let mut has_use = false
+  while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+    if ps_is_kw(st, "import") {
+      ignore(ps_parse_import_decl(st, false))
+    } else if ps_is_kw(st, "use") {
+      let u_tok = ps_advance(st)
+      let (u_name, _) = ps_expect_ident(st)
+      ignore(ps_expect_sym(st, "<-"))
+      let rhs = ps_parse_expr_trailing(st, true)
+      raw.push(.RsUse(u_name, rhs, s1_span_through(u_tok.at, ps_expr_span(rhs))))
+      has_use = true
+    } else if ps_is_kw(st, "let") {
+      let start_tok = ps_advance(st)
+      let is_mut = ps_eat_kw(st, "mut")
+      let pat = if !is_mut && ps_is_sym(st, "(") {
+        ps_parse_pattern(st)
+      } else {
+        let (nm, pat_at) = ps_expect_ident(st)
+        if nm == "_" { .PatWild(pat_at) } else { .PatVar(nm, pat_at) }
+      }
+      let typ: Option[S1Typ] = if ps_eat_sym(st, ":") { .Some(ps_parse_typ(st)) } else { .None }
+      ignore(ps_expect_sym(st, "="))
+      let init = ps_parse_expr_trailing(st, true)
+      raw.push(.RsStmt(.StLet(is_mut, pat, typ, init, s1_span_through(start_tok.at, ps_expr_span(init)))))
+    } else if ps_is_kw(st, "fn") || (ps_is_kw(st, "unsafe") && ps_tok_is_kw(ps_peek(st, 1), "fn")) {
+      let fn_decl = ps_parse_fn_decl(st, false)
+      raw.push(.RsStmt(.StFn(fn_decl)))
+    } else if ps_is_kw(st, "defer") {
+      let d_tok = ps_advance(st)
+      let blk = ps_parse_block(st)
+      raw.push(.RsStmt(.StDefer(blk, s1_span_through(d_tok.at, ps_expr_span(blk)))))
+    } else {
+      let e = ps_parse_expr_trailing(st, true)
+      raw.push(.RsStmt(.StExpr(e, ps_expr_span(e))))
+    }
+    if ps_is_sym(st, ";") || ps_is_nl(st) {
+      ps_skip_gap(st)
+    } else {
+      break
+    }
+  }
+  let items = raw.snapshot()
+  if !has_use {
+    let out = MutList[S1Stmt].new()
+    let mut i = 0
+    while i < items.len {
+      match items[i] {
+        .RsStmt(s) => out.push(s),
+        .RsUse(_, _, _) => unit
+      }
+      i = i + 1
+    }
+    return out.snapshot()
+  }
+  let mut tail: List[S1Stmt] = []
+  let mut i = items.len
+  while i > 0 {
+    i = i - 1
+    match items[i] {
+      .RsStmt(s) => {
+        tail = ps_prepend_stmt(s, tail)
+      },
+      .RsUse(u_name, rhs, u_at) => {
+        let tail_at = if tail.len > 0 {
+          match tail[tail.len - 1] {
+            .StExpr(e, _) => s1_span_through(u_at, ps_expr_span(e)),
+            _ => u_at
+          }
+        } else { u_at }
+        let body_blk = .EBlock(tail, tail_at)
+        let cb = .ELambda([u_name], body_blk, tail_at)
+        let call = ps_append_callback(rhs, cb, tail_at)
+        tail = [.StExpr(call, tail_at)]
+      }
+    }
+  }
+  tail
+}
+
+fn ps_parse_if(st: PsCursor) -> S1Expr / Mut {
+  let tok = ps_expect_kw(st, "if")
+  let cond = ps_parse_expr_trailing(st, false)
+  let yes = ps_parse_block(st)
+  let saved = st.pos
+  ps_skip_gap(st)
+  if ps_eat_kw(st, "else") {
+    let no_expr = if ps_is_kw(st, "if") { ps_parse_if(st) } else { ps_parse_block(st) }
+    return .EIf(cond, yes, .Some(no_expr), s1_span_through(tok.at, ps_expr_span(no_expr)))
+  }
+  st.pos = saved
+  .EIf(cond, yes, .None, s1_span_through(tok.at, ps_expr_span(yes)))
+}
+
+fn ps_parse_match(st: PsCursor) -> S1Expr / Mut {
+  let tok = ps_expect_kw(st, "match")
+  let scrut = ps_parse_expr_trailing(st, false)
+  ignore(ps_expect_sym(st, "{"))
+  ps_skip_gap(st)
+  let arms = MutList[S1Arm].new()
+  while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+    let pat = ps_parse_pattern(st)
+    let guard: Option[S1Expr] = if ps_eat_kw(st, "if") {
+      let prev_tr = st.allow_trailing
+      let prev_lam = st.allow_lambda
+      st.allow_trailing = false
+      st.allow_lambda = false
+      let g = ps_parse_binary(st, 1)
+      st.allow_trailing = prev_tr
+      st.allow_lambda = prev_lam
+      .Some(g)
+    } else { .None }
+    ignore(ps_expect_sym(st, "=>"))
+    let body = ps_parse_expr_trailing(st, true)
+    arms.push(S1Arm(pat, guard, body, s1_span_through(ps_pat_span(pat), ps_expr_span(body))))
+    ignore(ps_eat_sym(st, ","))
+    ps_skip_gap(st)
+  }
+  let close_tok = ps_expect_sym(st, "}")
+  .EMatch(scrut, arms.snapshot(), s1_span_through(tok.at, close_tok.at))
+}
+
+fn ps_parse_atom(st: PsCursor) -> S1Expr / Mut {
+  let tok = ps_peek(st, 0)
+  if st.allow_lambda && ps_is_lambda_start(st) {
+    let params = MutList[String].new()
+    if ps_eat_sym(st, "(") {
+      while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+        let (p, _) = ps_expect_ident(st)
+        params.push(p)
+        if !ps_eat_sym(st, ",") { break }
+      }
+      ignore(ps_expect_sym(st, ")"))
+    } else {
+      let (p, _) = ps_expect_ident(st)
+      params.push(p)
+    }
+    ignore(ps_expect_sym(st, "=>"))
+    let body = ps_parse_expr(st)
+    return .ELambda(params.snapshot(), body, s1_span_through(tok.at, ps_expr_span(body)))
+  }
+  match tok.kind {
+    .TkInt(n) => { ignore(ps_advance(st)); .ELit(.LInt(n), tok.at) },
+    .TkFloat(bits) => { ignore(ps_advance(st)); .ELit(.LFloat(bits), tok.at) },
+    .TkStr(s) => { ignore(ps_advance(st)); .ELit(.LStr(s), tok.at) },
+    .TkTemplate(parts) => {
+      ignore(ps_advance(st))
+      let exprs = MutList[S1Expr].new()
+      let mut i = 0
+      while i < parts.len {
+        match parts[i] {
+          .SpText(s) => exprs.push(.ELit(.LStr(s), tok.at)),
+          .SpExpr(inner_toks) => {
+            let nested = PsCursor(st.source, inner_toks, 0, true, true)
+            let e = ps_parse_expr(nested)
+            while ps_is_nl(nested) { ignore(ps_advance(nested)) }
+            if !ps_is_eof(nested) {
+              panic(ps_err_msg(nested, "expected end of interpolation"))
+            }
+            exprs.push(e)
+          }
+        }
+        i = i + 1
+      }
+      .ETemplate(exprs.snapshot(), tok.at)
+    },
+    .TkBytes(bs) => { ignore(ps_advance(st)); .ELit(.LBytes(bs), tok.at) },
+    .TkRune(cp) => { ignore(ps_advance(st)); .ELit(.LRune(cp), tok.at) },
+    .TkSym(sym) => {
+      if sym == "(" {
+        ignore(ps_advance(st))
+        if ps_is_sym(st, ")") {
+          let rp = ps_advance(st)
+          return .ELit(.LUnit, s1_span_through(tok.at, rp.at))
+        }
+        let first = ps_parse_expr_trailing(st, true)
+        if ps_eat_sym(st, ",") {
+          let items = MutList[S1Expr].new()
+          items.push(first)
+          while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+            items.push(ps_parse_expr_trailing(st, true))
+            if !ps_eat_sym(st, ",") { break }
+          }
+          let rp = ps_expect_sym(st, ")")
+          return .ETuple(items.snapshot(), s1_span_through(tok.at, rp.at))
+        }
+        ignore(ps_expect_sym(st, ")"))
+        return first
+      }
+      if sym == "[" {
+        ignore(ps_advance(st))
+        let items = MutList[S1Expr].new()
+        while !ps_is_sym(st, "]") && !ps_is_eof(st) {
+          items.push(ps_parse_expr_trailing(st, true))
+          if !ps_eat_sym(st, ",") { break }
+        }
+        let rb = ps_expect_sym(st, "]")
+        return .EList(items.snapshot(), s1_span_through(tok.at, rb.at))
+      }
+      if sym == "{" {
+        return ps_parse_block(st)
+      }
+      if sym == "." {
+        ignore(ps_advance(st))
+        let (tag, tag_at) = ps_expect_ident(st)
+        if ps_eat_sym(st, "(") {
+          let args = MutList[S1Expr].new()
+          while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+            args.push(ps_parse_expr_trailing(st, true))
+            if !ps_eat_sym(st, ",") { break }
+          }
+          let rp = ps_expect_sym(st, ")")
+          return .EVariant("", tag, args.snapshot(), true, s1_span_through(tok.at, rp.at))
+        }
+        return .EVariant("", tag, [], false, s1_span_through(tok.at, tag_at))
+      }
+      panic(ps_err_msg(st, "expected expression"))
+    },
+    .TkId(name) => {
+      if name == "true" { ignore(ps_advance(st)); return .ELit(.LBool(true), tok.at) }
+      if name == "false" { ignore(ps_advance(st)); return .ELit(.LBool(false), tok.at) }
+      if name == "unit" { ignore(ps_advance(st)); return .ELit(.LUnit, tok.at) }
+      if name == "unsafe" {
+        ignore(ps_advance(st))
+        let blk = ps_parse_block(st)
+        return .EUnsafe(blk, s1_span_through(tok.at, ps_expr_span(blk)))
+      }
+      if name == "recover" {
+        ignore(ps_advance(st))
+        let blk = ps_parse_block(st)
+        return .ERecover(blk, s1_span_through(tok.at, ps_expr_span(blk)))
+      }
+      if name == "if" { return ps_parse_if(st) }
+      if name == "while" {
+        ignore(ps_advance(st))
+        let cond = ps_parse_expr_trailing(st, false)
+        let body = ps_parse_block(st)
+        return .EWhile(cond, body, s1_span_through(tok.at, ps_expr_span(body)))
+      }
+      if name == "loop" {
+        ignore(ps_advance(st))
+        let body = ps_parse_block(st)
+        return .ELoop(body, s1_span_through(tok.at, ps_expr_span(body)))
+      }
+      if name == "break" {
+        ignore(ps_advance(st))
+        if ps_is_jump_stop(st) {
+          return .EBreak(.None, tok.at)
+        }
+        let payload = ps_parse_expr(st)
+        return .EBreak(.Some(payload), s1_span_through(tok.at, ps_expr_span(payload)))
+      }
+      if name == "continue" {
+        ignore(ps_advance(st))
+        return .EContinue(tok.at)
+      }
+      if name == "return" {
+        ignore(ps_advance(st))
+        if ps_is_jump_stop(st) {
+          return .EReturn(.None, tok.at)
+        }
+        let payload = ps_parse_expr(st)
+        return .EReturn(.Some(payload), s1_span_through(tok.at, ps_expr_span(payload)))
+      }
+      if name == "match" { return ps_parse_match(st) }
+      if ps_is_reserved(name) {
+        panic(ps_err_msg(st, "unexpected reserved keyword '".concat(name).concat("' in expression")))
+      }
+      ignore(ps_advance(st))
+      .EVar(name, tok.at)
+    },
+    _ => panic(ps_err_msg(st, "expected expression"))
+  }
+}
+
+// ============================================================================
+// Declarations
+// ============================================================================
+
+fn ps_skip_vis_opt(st: PsCursor) -> Unit / Mut {
+  if ps_eat_kw(st, "pub") { return unit }
+  ignore(ps_eat_kw(st, "internal"))
+}
+
+fn ps_parse_conforms_opt(st: PsCursor) -> Unit / Mut {
+  if !ps_eat_sym(st, ":") { return unit }
+  while true {
+    ignore(ps_parse_iface_ref(st))
+    if !ps_eat_sym(st, ",") { break }
+  }
+}
+
+fn ps_parse_fn_sig_core(st: PsCursor, allow_self: Bool) -> (String, Bool, List[String], List[S1Param], Option[S1Typ], Bool, List[String], S1Span) / Mut {
+  let start_at = ps_peek(st, 0).at
+  ignore(ps_eat_kw(st, "unsafe"))
+  ignore(ps_expect_kw(st, "fn"))
+  let (name, _) = ps_expect_ident(st)
+  let tparams = ps_parse_type_params_opt(st)
+  ignore(ps_expect_sym(st, "("))
+  let mut has_self = false
+  let params = MutList[S1Param].new()
+  if allow_self && ps_is_kw(st, "self") {
+    ignore(ps_advance(st))
+    has_self = true
+    if ps_eat_sym(st, ",") {
+      while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+        params.push(ps_parse_param(st))
+        if !ps_eat_sym(st, ",") { break }
+      }
+    }
+  } else {
+    while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+      params.push(ps_parse_param(st))
+      if !ps_eat_sym(st, ",") { break }
+    }
+  }
+  ignore(ps_expect_sym(st, ")"))
+  let ret: Option[S1Typ] = if ps_eat_sym(st, "->") { .Some(ps_parse_typ(st)) } else { .None }
+  ps_parse_where_clause(st)
+  let (has_effs, effects) = ps_parse_effect_row_opt(st)
+  (name, has_self, tparams, params.snapshot(), ret, has_effs, effects, s1_span_through(start_at, ps_peek(st, -1).at))
+}
+
+fn ps_parse_fn_decl(st: PsCursor, allow_self: Bool) -> S1FnDecl / Mut {
+  let (name, has_self, tparams, params, ret, has_effs, effects, sig_at) = ps_parse_fn_sig_core(st, allow_self)
+  let body = if ps_eat_sym(st, "=") {
+    ps_parse_expr_trailing(st, true)
+  } else {
+    ps_parse_block(st)
+  }
+  S1FnDecl(name, has_self, tparams, params, ret, has_effs, effects, body, s1_span_through(sig_at, ps_expr_span(body)))
+}
+
+fn ps_parse_methods_block(st: PsCursor) -> List[S1FnDecl] / Mut {
+  ignore(ps_expect_sym(st, "{"))
+  ps_skip_gap(st)
+  let methods = MutList[S1FnDecl].new()
+  while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+    ps_skip_vis_opt(st)
+    methods.push(ps_parse_fn_decl(st, true))
+    ps_skip_gap(st)
+  }
+  ignore(ps_expect_sym(st, "}"))
+  methods.snapshot()
+}
+
+fn ps_is_enum_method_start(st: PsCursor) -> Bool {
+  if ps_is_kw(st, "pub") || ps_is_kw(st, "internal") || ps_is_kw(st, "fn") {
+    return true
+  }
+  ps_is_kw(st, "unsafe") && ps_tok_is_kw(ps_peek(st, 1), "fn")
+}
+
+fn ps_parse_decl(st: PsCursor) -> Option[S1Decl] / Mut {
+  let start_at = ps_peek(st, 0).at
+  ps_skip_vis_opt(st)
+  if ps_is_kw(st, "fn") || ps_is_kw(st, "unsafe") {
+    return .Some(.DFn(ps_parse_fn_decl(st, false)))
+  }
+  if ps_eat_kw(st, "const") {
+    let (c_name, _) = ps_expect_ident(st)
+    let c_typ: Option[S1Typ] = if ps_eat_sym(st, ":") { .Some(ps_parse_typ(st)) } else { .None }
+    ignore(ps_expect_sym(st, "="))
+    let c_init = ps_parse_expr_trailing(st, true)
+    return .Some(.DConst(c_name, c_typ, c_init, s1_span_through(start_at, ps_expr_span(c_init))))
+  }
+  if ps_eat_kw(st, "record") {
+    let (r_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ignore(ps_expect_sym(st, "("))
+    let fields = MutList[S1FieldDecl].new()
+    while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+      fields.push(ps_parse_field_decl(st, false))
+      if !ps_eat_sym(st, ",") { break }
+    }
+    let rp = ps_expect_sym(st, ")")
+    ps_parse_conforms_opt(st)
+    let methods: List[S1FnDecl] = if ps_is_sym(st, "{") { ps_parse_methods_block(st) } else { [] }
+    return .Some(.DRecord(r_name, fields.snapshot(), methods, s1_span_through(start_at, rp.at)))
+  }
+  if ps_eat_kw(st, "class") {
+    let (cl_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ignore(ps_expect_sym(st, "("))
+    let fields = MutList[S1FieldDecl].new()
+    while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+      fields.push(ps_parse_field_decl(st, true))
+      if !ps_eat_sym(st, ",") { break }
+    }
+    let rp = ps_expect_sym(st, ")")
+    ps_parse_conforms_opt(st)
+    let methods: List[S1FnDecl] = if ps_is_sym(st, "{") { ps_parse_methods_block(st) } else { [] }
+    return .Some(.DClass(cl_name, fields.snapshot(), methods, s1_span_through(start_at, rp.at)))
+  }
+  if ps_eat_kw(st, "enum") {
+    let (en_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ps_parse_conforms_opt(st)
+    ignore(ps_expect_sym(st, "{"))
+    ps_skip_gap(st)
+    let cases = MutList[S1EnumCase].new()
+    while !ps_is_sym(st, "}") && !ps_is_eof(st) && !ps_is_enum_method_start(st) {
+      let (ec_name, name_at) = ps_expect_ident(st)
+      let ec_fields = MutList[S1FieldDecl].new()
+      let mut end_at = name_at
+      if ps_eat_sym(st, "(") {
+        while !ps_is_sym(st, ")") && !ps_is_eof(st) {
+          ec_fields.push(ps_parse_field_decl(st, false))
+          if !ps_eat_sym(st, ",") { break }
+        }
+        let rp = ps_expect_sym(st, ")")
+        end_at = rp.at
+      }
+      cases.push(S1EnumCase(ec_name, ec_fields.snapshot(), s1_span_through(name_at, end_at)))
+      ignore(ps_eat_sym(st, ","))
+      ps_skip_gap(st)
+    }
+    let methods = MutList[S1FnDecl].new()
+    while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+      ps_skip_vis_opt(st)
+      methods.push(ps_parse_fn_decl(st, true))
+      ps_skip_gap(st)
+    }
+    let rb = ps_expect_sym(st, "}")
+    return .Some(.DEnum(en_name, cases.snapshot(), methods.snapshot(), s1_span_through(start_at, rb.at)))
+  }
+  if ps_eat_kw(st, "interface") {
+    let (if_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ignore(ps_expect_sym(st, "{"))
+    ps_skip_gap(st)
+    let mnames = MutList[String].new()
+    while !ps_is_sym(st, "}") && !ps_is_eof(st) {
+      ps_skip_vis_opt(st)
+      let (mname, _, _, _, _, _, _, _) = ps_parse_fn_sig_core(st, true)
+      mnames.push(mname)
+      ps_skip_gap(st)
+    }
+    let rb = ps_expect_sym(st, "}")
+    return .Some(.DInterface(if_name, mnames.snapshot(), s1_span_through(start_at, rb.at)))
+  }
+  if ps_eat_kw(st, "witness") {
+    let (wi_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ignore(ps_expect_sym(st, ":"))
+    let (iface_name, _, _) = ps_parse_iface_ref(st)
+    ignore(ps_expect_kw(st, "for"))
+    let target_typ = ps_parse_typ(st)
+    let target_end = ps_peek(st, -1).at
+    ps_parse_where_clause(st)
+    let methods = ps_parse_methods_block(st)
+    return .Some(.DWitness(wi_name, iface_name, ps_typ_target_name(target_typ), methods, s1_span_through(start_at, target_end)))
+  }
+  if ps_eat_kw(st, "extension") {
+    let (ex_name, _) = ps_expect_ident(st)
+    ignore(ps_parse_type_params_opt(st))
+    ignore(ps_expect_kw(st, "for"))
+    let target_typ = ps_parse_typ(st)
+    let target_end = ps_peek(st, -1).at
+    let methods = ps_parse_methods_block(st)
+    return .Some(.DExtension(ex_name, ps_typ_target_name(target_typ), methods, s1_span_through(start_at, target_end)))
+  }
+  if ps_eat_kw(st, "constraint") {
+    ignore(ps_expect_ident(st))
+    ignore(ps_expect_sym(st, "["))
+    ignore(ps_expect_ident(st))
+    ignore(ps_expect_sym(st, "]"))
+    ignore(ps_expect_sym(st, "="))
+    while true {
+      ignore(ps_parse_requirement(st))
+      if !ps_eat_sym(st, "+") { break }
+    }
+    return .None
+  }
+  panic(ps_err_msg(st, "expected top-level declaration"))
+}
+
+fn parse_file(source: String, toks: List[S1Tok]) -> S1File / Mut {
+  let st = PsCursor(source, toks, 0, true, true)
+  ps_skip_gap(st)
+  if ps_eat_kw(st, "package") {
+    ignore(ps_expect_ident(st))
+    if ps_eat_kw(st, "version") { ignore(ps_expect_str(st)) }
+    ps_skip_gap(st)
+  }
+  if ps_eat_kw(st, "module") {
+    ignore(ps_parse_qualified(st))
+    ps_skip_gap(st)
+  }
+  let ext_imports = MutList[S1ImportExt].new()
+  while ps_is_kw(st, "import") || (ps_is_kw(st, "pub") && ps_peek(st, 1).kind == S1TokKind.TkId("import")) {
+    let is_pub = ps_eat_kw(st, "pub")
+    match ps_parse_import_decl(st, is_pub) {
+      .Some(imp) => ext_imports.push(imp),
+      .None => unit
+    }
+    ps_skip_gap(st)
+  }
+  let decls = MutList[S1Decl].new()
+  while !ps_is_eof(st) {
+    match ps_parse_decl(st) {
+      .Some(d) => decls.push(d),
+      .None => unit
+    }
+    ps_skip_gap(st)
+  }
+  S1File(source, ext_imports.snapshot(), decls.snapshot())
+}

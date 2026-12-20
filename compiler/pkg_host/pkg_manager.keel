@@ -1,0 +1,658 @@
+package keel_compiler version "1.0.0"
+module pkg_host.pkg_manager
+
+import module support.diag
+import module pkg.lockfile as lf
+import module pkg.manifest
+import module pkg.manifest_edit as edit
+import module pkg.overrides as ov
+import module pkg.paths
+import module pkg.resolved_graph as rg
+import module pkg.resolver
+import module pkg.semver
+import module pkg.text
+import module pkg_host.git_transport as git
+import module pkg_host.pkg_cache as cache
+
+pub enum LoadMode { Auto, Locked, Offline, Frozen }
+
+fn is_file(path: String) -> Bool / IO = match io.metadata(path) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(path) {
+    .Ok(target) => match io.metadata(target) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+fn load_manifest(dir: String) -> Result[manifest.Manifest, diag.Diag] / IO {
+  let path = cache.join(dir, "keel.toml")
+  match io.read_file(path) {
+    .Ok(s) => manifest.parse(path, s),
+    .Err(_) => .Err(diag.Diag("E_MANIFEST", "missing manifest ${path}", []))
+  }
+}
+
+fn load_lock(path: String) -> Result[lf.Lockfile, diag.Diag] / {IO, Mut} = match io.read_file(path) {
+  .Ok(s) => lf.parse(path, s),
+  .Err(_) => .Err(diag.Diag("E_LOCK_MISSING", "missing lockfile ${path}", []))
+}
+
+pub fn resolve_workspace_root(path: String) -> Result[String, diag.Diag] / IO {
+  let file = paths.manifest_file(path, false)
+  if !is_file(file) { return .Err(diag.Diag("E_MANIFEST", "missing manifest ${file}", [])) }
+  .Ok(paths.resolve(paths.working_dir()?, paths.parent(file)))
+}
+
+pub fn resolve_builtin_dir(name: String) -> Result[String, diag.Diag] / IO {
+  if name != "std" { return .Err(diag.Diag("E_IMPORT", "unknown builtin package ${name}", [])) }
+  .Ok(paths.parent(paths.builtin_std(paths.working_dir()?, .None)?))
+}
+
+fn segments(path: String) -> List[String] / {} = List[String].build { out =>
+  text.split(path, 47).for_each(s => if s != "" { out.push(s) })
+}
+
+fn same_root(a: String, b: String) -> Bool / {} {
+  let x = a.bytes()
+  let y = b.bytes()
+  if x.len > 0 && y.len > 0 && x[0] == 47 && y[0] == 47 { return true }
+  x.len >= 2 && y.len >= 2 && x[1] == 58 && y[1] == 58 &&
+    paths.lower(a).bytes()[0] == paths.lower(b).bytes()[0]
+}
+
+fn is_manifest(path: String) -> Bool / {} {
+  let parts = text.split(path, 47)
+  parts[parts.len - 1] == "keel.toml"
+}
+
+pub fn resolve_local_dep_fs(workspace: String, base: String, raw: String) -> (String, String) / IO {
+  let resolved = paths.resolve(base, raw)
+  let dir = if !git.is_dir(resolved) && is_manifest(resolved) { paths.parent(resolved) } else { resolved }
+  let ws = paths.resolve(workspace, ".")
+  if !same_root(ws, dir) { return (dir, dir) }
+  let win = io.platform().0 == "windows"
+  let a = segments(ws)
+  let b = segments(dir)
+  let mut i = 0
+  while i < a.len && i < b.len && (a[i] == b[i] || (win && paths.lower(a[i]) == paths.lower(b[i]))) {
+    i = i + 1
+  }
+  if i == a.len && i == b.len { return (".", dir) }
+  let rel = List[String].build { out =>
+    let mut k = i
+    while k < a.len { out.push(".."); k = k + 1 }
+    k = i
+    while k < b.len { out.push(b[k]); k = k + 1 }
+  }
+  (rel.join("/"), dir)
+}
+
+fn local_dir(workspace: String, rel: String) -> String / IO =
+  if rel == "." { workspace } else { paths.resolve(workspace, rel) }
+
+// Manifest.deps includes dev dependencies. Only the workspace root activates them.
+fn dependencies(m: manifest.Manifest, include_dev: Bool) -> List[(String, manifest.Dependency)] / {} =
+  List[(String, manifest.Dependency)].build { out =>
+    m.deps.entries().for_each(pair => if !pair.1.dev { out.push(pair) })
+    if include_dev { m.dev_deps.entries().for_each(pair => out.push(pair)) }
+  }
+
+pub fn compute_workspace_manifest_digest(workspace: String) -> Result[(manifest.Manifest, String, Bool, Bool), diag.Diag] / {IO, Mut} {
+  let root = load_manifest(workspace)?
+  let seen = MutMap[String, manifest.Manifest].new()
+  ignore(seen.insert(".", root))
+  fn walk(dir: String, deps: List[(String, manifest.Dependency)], visited: MutSet[String]) -> Result[Bool, diag.Diag] / {IO, Mut} {
+    let mut has_git = false
+    let mut i = 0
+    while i < deps.len {
+      match deps[i].1.source {
+        .Git(_) => has_git = true,
+        .Builtin(_) => (),
+        .Local(raw) => {
+          let (rel, child) = resolve_local_dep_fs(workspace, dir, raw)
+          let m = load_manifest(child)?
+          if !seen.contains(rel) { ignore(seen.insert(rel, m)) }
+          if !visited.contains(rel) {
+            ignore(visited.insert(rel))
+            if walk(child, dependencies(m, false), visited)? { has_git = true }
+          }
+        }
+      }
+      i = i + 1
+    }
+    .Ok(has_git)
+  }
+  let runtime = walk(workspace, dependencies(root, false), MutSet[String].new())?
+  let dev = walk(workspace, root.dev_deps.entries(), MutSet[String].new())?
+  .Ok((root, lf.compute_manifest_digest(seen.entries()), runtime, dev))
+}
+
+fn all_local_git_covered(workspace: String, include_dev: Bool, covered: Set[String],
+                         root: manifest.Manifest) -> Result[Bool, diag.Diag] / {IO, Mut} {
+  let seen = MutSet[String].new()
+  fn check_local(dir: String, dev: Bool, m: manifest.Manifest) -> Result[Bool, diag.Diag] / {IO, Mut} {
+    if seen.contains(dir) { return .Ok(true) }
+    ignore(seen.insert(dir))
+    let deps = dependencies(m, dev)
+    let mut i = 0
+    while i < deps.len {
+      let (name, dep) = deps[i]
+      if !covered.contains(name) {
+        match dep.source {
+          .Git(_) => return .Ok(false),
+          .Builtin(_) => (),
+          .Local(raw) => {
+            let child = resolve_local_dep_fs(workspace, dir, raw).1
+            if !check_local(child, false, load_manifest(child)?)? { return .Ok(false) }
+          }
+        }
+      }
+      i = i + 1
+    }
+    .Ok(true)
+  }
+  check_local(workspace, include_dev, root)
+}
+
+fn materialize_lock(policy: git.Policy, root: String, lock: lf.Lockfile) -> Result[Unit, diag.Diag] / {IO, Mut} {
+  let mut i = 0
+  while i < lock.lk_packages.len {
+    match lock.lk_packages[i].lp_source {
+      .LockGit(url, subdir, commit, digest, _) => {
+        let fetch = git.check_url_policy(policy, url)?
+        let tree = cache.materialize_commit(policy, root, fetch, commit)?
+        ignore(cache.verify_subdir_digest(tree, subdir, digest)?)
+      },
+      .LockRoot => (), .LockPath(_) => (), .LockBuiltin(_) => ()
+    }
+    i = i + 1
+  }
+  .Ok(())
+}
+
+pub fn cmd_lock_selective(unlock_pkgs: List[String], policy: git.Policy, root: String,
+                          workspace: String, update: Bool) -> Result[lf.Lockfile, diag.Diag] / {IO, Mut} {
+  let m = load_manifest(workspace)?
+  let path = cache.join(workspace, "keel.lock")
+  let prefer: Option[lf.Lockfile] = if (!update || unlock_pkgs.len > 0) && is_file(path) {
+    match load_lock(path) { .Ok(lock) => .Some(lock), .Err(_) => .None }
+  } else { .None }
+  let home = cache.isolated_home_dir(root)?
+  let synced = MutSet[String].new()
+  fn ensure_synced(url: String) -> Result[(String, String), diag.Diag] / {IO, Mut} {
+    let fetch = git.check_url_policy(policy, url)?
+    let key = git.url_digest(fetch)
+    let bare = cache.bare_repo_dir(root, fetch)
+    if !synced.contains(key) {
+      cache.with_source_lock(root, fetch, () => git.ensure_bare_repo(policy, home, bare, fetch))?
+      ignore(synced.insert(key))
+    }
+    .Ok((fetch, bare))
+  }
+  fn resolve_local(base: String, raw: String) -> Result[String, diag.Diag] / {IO, Mut} =
+    .Ok(resolve_local_dep_fs(workspace, local_dir(workspace, base), raw).0)
+  fn load_local(rel: String) -> Result[manifest.Manifest, diag.Diag] / {IO, Mut} =
+    load_manifest(local_dir(workspace, rel))
+  fn load_builtin(name: String) -> Result[manifest.Manifest, diag.Diag] / {IO, Mut} =
+    load_manifest(resolve_builtin_dir(name)?)
+  fn tags(url: String) -> Result[List[resolver.GitReleaseTag], diag.Diag] / {IO, Mut} {
+    let (_, bare) = ensure_synced(url)?
+    git.list_semver_tags(policy, home, bare)
+  }
+  fn resolve_git(url: String, kind: resolver.RefKind, name: String) -> Result[String, diag.Diag] / {IO, Mut} {
+    let (fetch, bare) = ensure_synced(url)?
+    git.resolve_ref(policy, home, bare, fetch, kind, name)
+  }
+  fn candidate(url: String, subdir: String, commit: String) -> Result[resolver.GitCandidate, diag.Diag] / {IO, Mut} {
+    let (fetch, bare) = ensure_synced(url)?
+    git.fetch_commit(policy, home, bare, fetch, commit)?
+    git.read_subdir_manifest_and_digest(policy, home, bare, fetch, subdir, commit)
+  }
+  let lock = resolver.solve(prefer, unlock_pkgs, 500, 64, resolve_local, load_local, load_builtin,
+                            tags, resolve_git, candidate, m)?
+  materialize_lock(policy, root, lock)?
+  cache.atomic_write_file(path, lf.serialize(lock)?)?
+  .Ok(lock)
+}
+
+pub fn cmd_lock(policy: git.Policy, root: String, workspace: String, update: Bool) -> Result[lf.Lockfile, diag.Diag] / {IO, Mut} =
+  cmd_lock_selective([], policy, root, workspace, update)
+
+fn current_lock(workspace: String, expected: String) -> Result[lf.Lockfile, diag.Diag] / {IO, Mut} {
+  let lock = load_lock(cache.join(workspace, "keel.lock"))?
+  if lock.lk_manifest_digest != expected {
+    return .Err(diag.Diag("E_LOCK_STALE", "keel.lock is out of date with keel.toml; run keel --project ${workspace} --lock", []))
+  }
+  .Ok(lock)
+}
+
+pub fn cmd_fetch(policy: git.Policy, root: String, workspace: String) -> Result[lf.Lockfile, diag.Diag] / {IO, Mut} {
+  let (_, expected, _, _) = compute_workspace_manifest_digest(workspace)?
+  let lock = current_lock(workspace, expected)?
+  materialize_lock(policy, root, lock)?
+  .Ok(lock)
+}
+
+pub fn overrides_path(workspace: String) -> String / {} = cache.join(workspace, ".keel/overrides.toml")
+
+fn override_error(msg: String) -> diag.Diag / {} = diag.Diag("E_OVERRIDE", msg, [])
+
+pub fn load_overrides(workspace: String) -> Result[List[ov.Entry], diag.Diag] / IO {
+  let path = overrides_path(workspace)
+  if !is_file(path) { return .Ok([]) }
+  match io.read_file(path) {
+    .Ok(s) => ov.parse(path, s),
+    .Err(msg) => .Err(override_error("failed to read ${path}: ${msg}"))
+  }
+}
+
+pub fn override_clear(workspace: String) -> Result[Unit, diag.Diag] / IO {
+  let path = overrides_path(workspace)
+  match io.remove_file(path) {
+    .Ok(_) => .Ok(()),
+    .Err("missing") => .Ok(()),
+    .Err(msg) => .Err(override_error("failed to remove ${path}: ${msg}"))
+  }
+}
+
+pub fn override_remove(workspace: String, name: String) -> Result[List[ov.Entry], diag.Diag] / IO {
+  let next = match ov.remove(load_overrides(workspace)?, name) {
+    .Ok(entries) => entries,
+    .Err(msg) => return .Err(override_error(msg))
+  }
+  if next.len == 0 { override_clear(workspace)? }
+  else { cache.atomic_write_file(overrides_path(workspace), ov.serialize(next))? }
+  .Ok(next)
+}
+
+pub fn override_add(workspace: String, name: String, path: String, allow_local_git: Bool,
+    cache_root: fn() -> Result[String, diag.Diag] / IO) -> Result[List[ov.Entry], diag.Diag] / {IO, Mut} {
+  let ws = resolve_workspace_root(workspace)?
+  let resolved = paths.resolve(ws, path)
+  let dir = if git.is_dir(resolved) { resolved }
+    else if is_manifest(resolved) { paths.parent(resolved) }
+    else { return .Err(override_error("override path is not a directory: ${resolved}")) }
+  let target = load_manifest(dir)?
+  let m = load_manifest(ws)?
+  let mut valid = m.deps.contains(name) || m.deps.contains(target.name)
+  let lock_path = cache.join(ws, "keel.lock")
+  if is_file(lock_path) {
+    let lock = load_lock(lock_path)?
+    lock.lk_packages.for_each(p => if p.lp_name == name || p.lp_name == target.name { valid = true })
+  }
+  if !valid {
+    return .Err(override_error("override ${name} does not match workspace dependency or package ${target.name}"))
+  }
+  let next = ov.upsert(load_overrides(ws)?, name, dir)?
+  cache.mkdir_p(cache.join(ws, ".keel"))?
+  cache.atomic_write_file(overrides_path(ws), ov.serialize(next))?
+  .Ok(next)
+}
+
+record Override(name: String, m: manifest.Manifest, dir: String)
+
+fn load_info(workspace: String, entries: List[ov.Entry]) -> Result[List[Override], diag.Diag] / {IO, Mut} {
+  let info = MutList[Override].new()
+  let mut i = 0
+  while i < entries.len {
+    let dir = paths.resolve(workspace, entries[i].ov_path)
+    info.push(Override(entries[i].ov_name, load_manifest(dir)?, dir))
+    i = i + 1
+  }
+  .Ok(git.snapshot(info))
+}
+
+fn override_names(info: List[Override]) -> Set[String] / {} = Set[String].build { names =>
+  info.for_each(o => { ignore(names.insert(o.name)); ignore(names.insert(o.m.name)) })
+}
+
+fn find_override(info: List[Override], alias: String) -> Option[Override] / {} {
+  let mut i = 0
+  while i < info.len {
+    if info[i].name == alias || info[i].m.name == alias { return .Some(info[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn find_named(graph: rg.ResolvedGraph, name: String, alt: String) -> Option[String] / {} {
+  let mut i = 0
+  while i < graph.rg_packages.len {
+    let p = graph.rg_packages[i]
+    if p.rp_name == name || p.rp_name == alt { return .Some(p.rp_id) }
+    i = i + 1
+  }
+  .None
+}
+
+fn override_target(lock: lf.Lockfile, graph: rg.ResolvedGraph, info: List[Override],
+    parent: String, alias: String, source: manifest.Source) -> Result[Option[String], diag.Diag] / IO {
+  match source {
+    .Builtin(name) => .Ok(find_named(graph, name, name)),
+    .Local(raw) => {
+      let dir = paths.resolve(parent, raw)
+      let cwd = paths.working_dir()?
+      let mut i = 0
+      while i < graph.rg_packages.len {
+        let p = graph.rg_packages[i]
+        if paths.resolve(cwd, p.rp_root) == dir { return .Ok(.Some(p.rp_id)) }
+        i = i + 1
+      }
+      .Ok(.None)
+    },
+    .Git(dep) => {
+      match find_override(info, alias) {
+        .Some(o) => return .Ok(find_named(graph, o.m.name, o.name)),
+        .None => ()
+      }
+      let url = git.check_url_policy(git.default_policy(true, true), dep.url)?
+      let mut fallback: Option[String] = .None
+      let mut i = 0
+      while i < lock.lk_packages.len {
+        let p = lock.lk_packages[i]
+        match p.lp_source {
+          .LockGit(u, _, _, _, _) if u == url => return .Ok(.Some(p.lp_id)),
+          _ => ()
+        }
+        match fallback { .None if p.lp_name == alias => fallback = .Some(p.lp_id), _ => () }
+        i = i + 1
+      }
+      match fallback {
+        .Some(_) => .Ok(fallback),
+        .None => .Err(override_error("overridden package requires git dependency ${alias} not satisfied by keel.lock"))
+      }
+    }
+  }
+}
+
+fn apply_override_live_metadata(lock: lf.Lockfile, graph: rg.ResolvedGraph,
+                               info: List[Override]) -> Result[rg.ResolvedGraph, diag.Diag] / {IO, Mut} {
+  if info.len == 0 { return .Ok(graph) }
+  let pkgs = MutList[rg.ResolvedPkg].new()
+  let mut i = 0
+  while i < graph.rg_packages.len {
+    let p = graph.rg_packages[i]
+    match p.rp_provenance {
+      .ProvOverride(dir) => {
+        let m = load_manifest(dir)?
+        let deps = dependencies(m, false)
+        let edges = MutList[(String, String)].new()
+        let mut k = 0
+        while k < deps.len {
+          let (alias, dep) = deps[k]
+          match override_target(lock, graph, info, dir, alias, dep.source)? {
+            .Some(target) => edges.push((alias, target)),
+            .None => ()
+          }
+          k = k + 1
+        }
+        pkgs.push(p.copy(rp_version = m.version, rp_deps = git.snapshot(edges), rp_dev_deps = []))
+      },
+      _ => pkgs.push(p)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < info.len {
+    let o = info[i]
+    match find_named(graph, o.m.name, o.name) {
+      .Some(_) => (),
+      .None => return .Err(override_error("override target missing from resolved graph: ${o.name}"))
+    }
+    i = i + 1
+  }
+  .Ok(graph.copy(rg_packages = git.snapshot(pkgs)))
+}
+
+fn override_pairs(lock: lf.Lockfile, info: List[Override]) -> Result[List[(String, String)], diag.Diag] / {Mut} {
+  let pairs = MutList[(String, String)].new()
+  let mut i = 0
+  while i < info.len {
+    let o = info[i]
+    let versions = Set[String].build { out =>
+      lock.lk_packages.for_each(p => match p.lp_source {
+        .LockRoot => (),
+        _ => if p.lp_name == o.name || p.lp_name == o.m.name { ignore(out.insert(p.lp_version)) }
+      })
+    }
+    if versions.len > 1 {
+      return .Err(override_error("ambiguous override for ${o.name}: multiple versions present in graph"))
+    }
+    pairs.push((o.name, o.dir))
+    if o.name != o.m.name { pairs.push((o.m.name, o.dir)) }
+    i = i + 1
+  }
+  .Ok(git.snapshot(pairs))
+}
+
+record LocalPackage(m: manifest.Manifest, dir: String, prov: rg.PkgProvenance)
+
+// Before a lock exists, overrides identify packages by manifest name. For a
+// plain local dependency tree, directory identities distinguish equal names.
+fn local_graph(workspace: String, root: manifest.Manifest, include_dev: Bool,
+               info: List[Override]) -> Result[rg.ResolvedGraph, diag.Diag] / {IO, Mut} {
+  let by_name = info.len > 0
+  let pending = MutList[LocalPackage].new()
+  pending.push(LocalPackage(root, workspace, .ProvRoot))
+  info.for_each(o => pending.push(LocalPackage(o.m, o.dir, .ProvOverride(o.dir))))
+  let seen = MutSet[String].new()
+  let pkgs = MutList[rg.ResolvedPkg].new()
+  while pending.len > 0 {
+    let item = pending[pending.len - 1]
+    ignore(pending.pop())
+    let m = item.m
+    let id = if by_name { m.name } else { item.dir }
+    if !seen.contains(id) {
+      ignore(seen.insert(id))
+      let deps = dependencies(m, include_dev && item.prov == rg.PkgProvenance.ProvRoot)
+      let runtime = MutList[(String, String)].new()
+      let dev = MutList[(String, String)].new()
+      let mut i = 0
+      while i < deps.len {
+        let (alias, dep) = deps[i]
+        let target = match dep.source {
+          .Builtin(name) => {
+            let dir = resolve_builtin_dir(name)?
+            pending.push(LocalPackage(load_manifest(dir)?, dir, .ProvBuiltin(name)))
+            if by_name { name } else { dir }
+          },
+          .Local(raw) => {
+            let (rel, dir) = resolve_local_dep_fs(workspace, item.dir, raw)
+            let child = load_manifest(dir)?
+            pending.push(LocalPackage(child, dir, .ProvPath(rel)))
+            if by_name { child.name } else { dir }
+          },
+          .Git(_) => match find_override(info, alias) {
+            .Some(o) => o.m.name,
+            .None => {
+              if by_name { return .Err(override_error("pre-lock override graph has an unsatisfied git dependency: ${alias}")) }
+              alias
+            }
+          }
+        }
+        if dep.dev { dev.push((alias, target)) } else { runtime.push((alias, target)) }
+        i = i + 1
+      }
+      pkgs.push(rg.ResolvedPkg(id, m.name, m.version, item.dir, item.prov, git.snapshot(runtime), git.snapshot(dev)))
+    }
+  }
+  let packages = List[rg.ResolvedPkg].build { out =>
+    let mut i = pkgs.len
+    while i > 0 { i = i - 1; out.push(pkgs[i]) }
+  }
+  .Ok(rg.ResolvedGraph(workspace, if by_name { root.name } else { workspace }, packages))
+}
+
+fn strict(mode: LoadMode) -> Bool / {} = match mode {
+  .Locked => true, .Frozen => true, .Auto => false, .Offline => false
+}
+
+pub fn load_resolved_graph_ex(include_dev: Bool, mode: LoadMode, allow_local_git: Bool,
+    cache_root: fn() -> Result[String, diag.Diag] / IO,
+    workspace: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
+  let entries = load_overrides(workspace)?
+  if entries.len > 0 && strict(mode) {
+    return .Err(diag.Diag("E_OVERRIDE_FORBIDDEN", "local .keel/overrides.toml is disallowed under --locked/--frozen", []))
+  }
+  let (m, digest, runtime, dev) = compute_workspace_manifest_digest(workspace)?
+  let info = load_info(workspace, entries)?
+  let covered = all_local_git_covered(workspace, include_dev, override_names(info), m)?
+  if !is_file(cache.join(workspace, "keel.lock")) {
+    if info.len > 0 && covered { return .Ok(.Some(local_graph(workspace, m, include_dev, info)?)) }
+    if !runtime && !(include_dev && dev) && !strict(mode) { return .Ok(.None) }
+    return .Err(diag.Diag("E_LOCK_MISSING", "missing keel.lock for ${workspace}; run keel --project ${workspace} --lock", []))
+  }
+  let lock = current_lock(workspace, digest)?
+  let pairs = override_pairs(lock, info)?
+  let policy = git.default_policy(allow_local_git, true)
+  // A path-only graph needs no HOME, even in locked mode.
+  let lazy_cache = MutList[String].new()
+  fn resolve_git(url: String, subdir: String, commit: String, expected: String) -> Result[String, diag.Diag] / {IO, Mut} {
+    if lazy_cache.len == 0 { lazy_cache.push(cache_root()?) }
+    let fetch = git.check_url_policy(policy, url)?
+    let tree = cache.commit_tree_dir(lazy_cache[0], fetch, commit)
+    cache.verify_subdir_digest(tree, subdir, expected)
+  }
+  fn resolve_path(rel: String) -> Result[String, diag.Diag] / {IO, Mut} = .Ok(local_dir(workspace, rel))
+  fn resolve_builtin(name: String) -> Result[String, diag.Diag] / {IO, Mut} = resolve_builtin_dir(name)
+  let graph = rg.from_lockfile(include_dev, pairs, workspace, resolve_path, resolve_builtin, resolve_git, lock)?
+  .Ok(.Some(apply_override_live_metadata(lock, graph, info)?))
+}
+
+pub fn load_resolved_graph(mode: LoadMode, allow_local_git: Bool, cache_root: fn() -> Result[String, diag.Diag] / IO,
+    workspace: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} =
+  load_resolved_graph_ex(false, mode, allow_local_git, cache_root, workspace)
+
+pub fn ensure_synced_graph(include_dev: Bool, mode: LoadMode, allow_local_git: Bool, auto_sync: Bool,
+    cache_root: fn() -> Result[String, diag.Diag] / IO,
+    workspace: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
+  let entries = load_overrides(workspace)?
+  let (m, digest, runtime, dev) = compute_workspace_manifest_digest(workspace)?
+  let path = cache.join(workspace, "keel.lock")
+  let has_lock = is_file(path)
+  let covered = if !has_lock && entries.len > 0 {
+    let info = load_info(workspace, entries)?
+    all_local_git_covered(workspace, include_dev, override_names(info), m)?
+  } else { false }
+  if auto_sync && !covered && !strict(mode) && (runtime || (include_dev && dev) || has_lock) {
+    let policy = git.default_policy(allow_local_git, mode == LoadMode.Offline)
+    let root = cache_root()?
+    let stale = !has_lock || match load_lock(path) {
+      .Ok(lock) => lock.lk_manifest_digest != digest,
+      .Err(_) => true
+    }
+    if stale { ignore(cmd_lock(policy, root, workspace, false)?) }
+    match load_resolved_graph_ex(include_dev, mode, allow_local_git, cache_root, workspace) {
+      .Err(d) if d.code == "E_CACHE_MISS" => ignore(cmd_fetch(policy, root, workspace)?),
+      .Err(d) => return .Err(d),
+      .Ok(_) => ()
+    }
+  }
+  load_resolved_graph_ex(include_dev, mode, allow_local_git, cache_root, workspace)
+}
+
+pub fn detect_git_dep_selector(policy: git.Policy, root: String, url: String,
+    subdir: String) -> Result[(String, edit.DepEdit), diag.Diag] / {IO, Mut} {
+  let fetch = git.check_url_policy(policy, url)?
+  let home = cache.isolated_home_dir(root)?
+  let bare = cache.bare_repo_dir(root, fetch)
+  git.ensure_bare_repo(policy, home, bare, fetch)?
+  let sub: Option[String] = if subdir == "." { .None } else { .Some(subdir) }
+  let tags = git.list_semver_tags(policy, home, bare)?
+  let mut best: Option[resolver.GitReleaseTag] = .None
+  tags.for_each(tag => {
+    if tag.gt_version.pre.len == 0 {
+      match best {
+        .None => best = .Some(tag),
+        .Some(prev) => if semver.compare_version(tag.gt_version, prev.gt_version) > 0 { best = .Some(tag) }
+      }
+    }
+  })
+  let (commit, selector) = match best {
+    .Some(tag) => {
+      let req = "^".concat(semver.version_to_string(tag.gt_version))
+      (tag.gt_commit, edit.DepEdit.EditGit(url, .None, .None, .None, .Some(req), sub))
+    },
+    .None => {
+      let branch = match git.ls_remote_default_branch(policy, home, fetch)? {
+        .Some(name) => name, .None => "main"
+      }
+      let sha = git.resolve_ref(policy, home, bare, fetch, .RefBranch, branch)?
+      (sha, edit.DepEdit.EditGit(url, .None, .None, .Some(branch), .None, sub))
+    }
+  }
+  git.fetch_commit(policy, home, bare, fetch, commit)?
+  let candidate = git.read_subdir_manifest_and_digest(policy, home, bare, fetch, subdir, commit)?
+  .Ok((candidate.gc_manifest.name, selector))
+}
+
+fn provenance_label(prov: rg.PkgProvenance) -> String / {} = match prov {
+  .ProvRoot => "",
+  .ProvBuiltin(name) => " (builtin ${name})",
+  .ProvPath(path) => " (path ${path})",
+  .ProvOverride(dir) => " (override -> ${dir})",
+  .ProvGit(_, _, commit, _) => " (git ${text.decode(commit.bytes()[0..<7])})"
+}
+
+pub fn render_deps_tree(allow_local_git: Bool, cache_root: fn() -> Result[String, diag.Diag] / IO,
+                       workspace: String) -> Result[String, diag.Diag] / {IO, Mut} {
+  let m = load_manifest(workspace)?
+  let entries = load_overrides(workspace)?
+  let graph = match load_resolved_graph_ex(true, .Auto, allow_local_git, cache_root, workspace)? {
+    .Some(g) => g,
+    .None => local_graph(workspace, m, true, [])?
+  }
+  let root = match rg.find_pkg(graph, graph.rg_root_id) {
+    .Some(p) => p,
+    .None => graph.rg_packages[0]
+  }
+  let visited = MutSet[String].new()
+  ignore(visited.insert(root.rp_id))
+  let lines = MutList[String].new()
+  lines.push("${m.name} v${m.version}")
+  fn render(prefix: String, deps: List[(String, String)]) -> Unit / Mut {
+    let mut i = 0
+    while i < deps.len {
+      let (alias, id) = deps[i]
+      let last = i + 1 == deps.len
+      let connector = if last { "`- " } else { "|- " }
+      let next = prefix.concat(if last { "   " } else { "|  " })
+      let line = "${prefix}${connector}${alias}"
+      match rg.find_pkg(graph, id) {
+        .Some(p) => {
+          if visited.contains(p.rp_id) { lines.push("${line} (cycle)") }
+          else {
+            ignore(visited.insert(p.rp_id))
+            lines.push("${line} v${p.rp_version}${provenance_label(p.rp_provenance)}")
+            render(next, p.rp_deps)
+            render(next.concat("[dev] "), p.rp_dev_deps)
+          }
+        },
+        .None => {
+          let mut label = " (unresolved)"
+          let mut k = 0
+          while k < entries.len {
+            if entries[k].ov_name == alias { label = " (override -> ${entries[k].ov_path})"; break }
+            k = k + 1
+          }
+          lines.push(line.concat(label))
+        }
+      }
+      i = i + 1
+    }
+  }
+  render("  ", root.rp_deps)
+  render("  [dev] ", root.rp_dev_deps)
+  .Ok(git.snapshot(lines).join("\n").concat("\n"))
+}
+
+// Keel passes the loader registry explicitly instead of using a global mutable reference.
+pub fn install_frozen_loader(allow_local_git: Bool, cache_root: fn() -> Result[String, diag.Diag] / IO,
+    register: fn(fn(String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut}) -> Unit / Mut) -> Unit / Mut {
+  fn loader(path: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
+    let workspace = resolve_workspace_root(path)?
+    load_resolved_graph_ex(true, .Auto, allow_local_git, cache_root, workspace)
+  }
+  register(loader)
+}

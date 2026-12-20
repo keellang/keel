@@ -1,0 +1,331 @@
+package keel_compiler version "1.0.0"
+module check.namespace
+
+import module support.diag
+import module support.ordered_map
+import module support.symbol
+import module syntax.ast
+import module check.types
+
+pub record ImportedView(
+  iv_pkg_name: String, iv_pkg_version: String, iv_mod_path: List[String], iv_same_pkg: Bool,
+  iv_nominals: Map[String, String], iv_ifaces: Map[String, String], iv_witnesses: Map[String, String],
+  iv_extensions: Map[String, String], iv_constraints: Map[String, String], iv_fns: Map[String, String],
+  iv_consts: Map[String, String], iv_private: Map[String, Unit],
+  iv_ext_private_methods: Map[String, Map[String, Unit]], iv_submodules: Map[String, ImportedView]
+)
+
+pub fn split_last[T](xs: List[T]) -> Option[(List[T], T)] / {} {
+  if xs.len == 0 { return .None }
+  .Some((xs[0..<xs.len - 1], xs[xs.len - 1]))
+}
+
+pub fn extract_field_chain(e: ast.Expr) -> Option[List[String]] / {} {
+  let mut current = e
+  let mut valid = true
+  let rev = List[String].build { out =>
+    loop {
+      match current.node {
+        .EVar(name) => {
+          out.push(name)
+          break
+        },
+        .EField(base, field) => {
+          out.push(field)
+          current = base
+        },
+        _ => {
+          valid = false
+          break
+        }
+      }
+    }
+  }
+  if !valid { return .None }
+  .Some(List[String].build { out =>
+    let mut i = rev.len
+    while i > 0 {
+      i = i - 1
+      out.push(rev[i])
+    }
+  })
+}
+
+pub fn walk_view(view: ImportedView, path: List[String]) -> Option[ImportedView] / {} {
+  let mut current = view
+  let mut i = 0
+  while i < path.len {
+    match current.iv_submodules.get(path[i]) {
+      .None => return .None,
+      .Some(sub) => current = sub
+    }
+    i = i + 1
+  }
+  .Some(current)
+}
+
+pub fn resolve_view(qual_env: Map[String, ImportedView], path: List[String]) -> Option[ImportedView] / {} {
+  if path.len == 0 { return .None }
+  match qual_env.get(path[0]) {
+    .None => .None,
+    .Some(view) => walk_view(view, path[1..<path.len])
+  }
+}
+
+pub enum QualChainResolution {
+  QNamespace(prefix: String, view: ImportedView),
+  QMember(prefix: String, view: ImportedView, leaf: String),
+  QPathAfter(prefix: String, view: ImportedView, name: String, rest: List[String])
+}
+
+pub fn walk_qual_chain(qual_env: Map[String, ImportedView], chain: List[String]) -> Option[QualChainResolution] / {} {
+  if chain.len == 0 { return .None }
+  let mut view = match qual_env.get(chain[0]) {
+    .None => return .None,
+    .Some(root) => root
+  }
+  let mut i = 1
+  while i < chain.len {
+    match view.iv_submodules.get(chain[i]) {
+      .Some(sub) => view = sub,
+      .None => {
+        let prefix = chain[0..<i].join(".")
+        if i + 1 == chain.len { return .Some(.QMember(prefix, view, chain[i])) }
+        return .Some(.QPathAfter(prefix, view, chain[i], chain[i + 1..<chain.len]))
+      }
+    }
+    i = i + 1
+  }
+  .Some(.QNamespace(chain.join("."), view))
+}
+
+pub fn qual_chain_for_expr(env_has: scoped fn(String) -> Bool / {}, qual_env: Map[String, ImportedView],
+                           e: ast.Expr) -> Option[QualChainResolution] / {} = match extract_field_chain(e) {
+  .Some(chain) => if env_has(chain[0]) { .None } else { walk_qual_chain(qual_env, chain) },
+  .None => .None
+}
+
+pub fn is_qual_call_target(env_has: scoped fn(String) -> Bool / {}, qual_env: Map[String, ImportedView],
+                           e: ast.Expr) -> Bool / {} = match qual_chain_for_expr(env_has, qual_env, e) {
+  .None => false,
+  .Some(.QNamespace(_, _)) => true,
+  .Some(.QMember(_, _, _)) => true,
+  .Some(.QPathAfter(_, view, name, rest)) =>
+    rest.len == 1 && (view.iv_nominals.contains(name) || view.iv_private.contains(name))
+}
+
+fn extension_key(cat: types.Catalog, qual_env: Map[String, ImportedView], bundle: List[String], at: diag.Span) -> Result[(String, Map[String, Unit]), diag.Diag] / {} {
+  let empty = Map[String, Unit].build { out => unit }
+  let whole = bundle.join(".")
+  let unknown = diag.Diag("E_UNBOUND", "unknown extension bundle '${whole}'", [("import", at)])
+  let (prefix, name) = match split_last(bundle) {
+    .None => return .Err(unknown),
+    .Some(pair) => pair
+  }
+  if prefix.len == 0 {
+    return match cat.cat_local_extensions.get(name) {
+      .Some(key) => .Ok((key, empty)),
+      .None => .Err(unknown)
+    }
+  }
+  let view = match resolve_view(qual_env, prefix) {
+    .None => return .Err(diag.Diag("E_UNBOUND", "unknown module qualifier '${prefix.join(".")}'", [("import", at)])),
+    .Some(v) => v
+  }
+  match view.iv_extensions.get(name) {
+    .Some(key) => {
+      let hidden = if view.iv_same_pkg { empty } else {
+        match view.iv_ext_private_methods.get(key) { .None => empty, .Some(names) => names }
+      }
+      .Ok((key, hidden))
+    },
+    .None => if view.iv_private.contains(name) {
+      .Err(diag.Diag("E_PRIVATE", "extension bundle '${whole}' is internal", [("import", at)]))
+    } else { .Err(unknown) }
+  }
+}
+
+pub fn resolve_ext_import(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                          bundle: List[String], member: Option[String], at: diag.Span) -> Result[(String, Option[String], Map[String, Unit]), diag.Diag] / {} {
+  let (key, hidden) = extension_key(cat, qual_env, bundle, at)?
+  match member {
+    .None => unit,
+    .Some(m) => {
+      let private_method = diag.Diag("E_PRIVATE", "extension method '${m}' is internal", [("import", at)])
+      if hidden.contains(m) { return .Err(private_method) }
+      match cat.cat_extensions.get(key) {
+        .None => return .Err(diag.Diag("E_UNBOUND", "unknown extension member '${m}'", [("import", at)])),
+        .Some(ed) => if !ed.ed_methods.contains(m) {
+          match cat.cat_private_methods.get(key) {
+            .Some(names) => if names.contains(m) { return .Err(private_method) },
+            .None => unit
+          }
+          return .Err(diag.Diag("E_UNBOUND", "extension bundle '${symbol.display_name(key)}' has no method '${m}'",
+                               [("import", at)]))
+        }
+      }
+    }
+  }
+  .Ok((key, member, hidden))
+}
+
+// Module qualifiers are resolved before selecting the type or interface namespace.
+fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView], path: List[String],
+                 at: diag.Span, kind: String, members: scoped fn(ImportedView) -> Map[String, String] / {}) -> Result[String, diag.Diag] / {} {
+  let whole = path.join(".")
+  let unknown = diag.Diag("E_TYPE", "unknown qualified ${kind} ${whole}", [(kind, at)])
+  let (prefix, name) = match split_last(path) {
+    .None => return .Err(unknown),
+    .Some(pair) => pair
+  }
+  if prefix.len == 0 {
+    return match locals.get(name) {
+      .Some(key) => .Ok(key),
+      .None => .Err(diag.Diag("E_TYPE", "unknown ${kind} ${name}", [(kind, at)]))
+    }
+  }
+  match resolve_view(qual_env, prefix) {
+    .None => .Err(unknown),
+    .Some(view) => match members(view).get(name) {
+      .Some(key) => .Ok(key),
+      .None => if view.iv_private.contains(name) {
+        .Err(diag.Diag("E_PRIVATE", "${kind} '${name}' is internal", [(kind, at)]))
+      } else {
+        .Err(diag.Diag("E_TYPE", "unknown ${kind} '${whole}'", [(kind, at)]))
+      }
+    }
+  }
+}
+
+pub fn resolve_nominal_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                                path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
+  resolve_named(cat.cat_local_nominals, qual_env, path, at, "type", view => view.iv_nominals)
+
+pub fn resolve_iface_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
+  resolve_named(cat.cat_local_ifaces, qual_env, path, at, "interface", view => view.iv_ifaces)
+
+pub fn subst_constraint(cd: types.ConstraintDecl, subj: types.Ty) -> List[types.Req] / {} {
+  let tsub = Map[String, types.Ty].build { out => ignore(out.insert(cd.cd_param, subj)) }
+  let esub = Map[String, types.EffRow].build { out => unit }
+  cd.cd_reqs.map(r => types.subst_req(tsub, esub, r))
+}
+
+pub fn expand_constraint_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                                  path: List[String], subj: types.Ty, at: diag.Span) -> Result[Option[List[types.Req]], diag.Diag] / {} {
+  let (prefix, name) = match split_last(path) {
+    .None => return .Ok(.None),
+    .Some(pair) => pair
+  }
+  let key = if prefix.len == 0 { cat.cat_local_constraints.get(name) } else {
+    match resolve_view(qual_env, prefix) {
+      .None => return .Ok(.None),
+      .Some(view) => {
+        let found = view.iv_constraints.get(name)
+        if !view.iv_constraints.contains(name) && view.iv_private.contains(name) && !view.iv_ifaces.contains(name) {
+          return .Err(diag.Diag("E_PRIVATE", "constraint '${path.join(".")}' is internal", [("constraint", at)]))
+        }
+        found
+      }
+    }
+  }
+  match key {
+    .None => .Ok(.None),
+    .Some(k) => match cat.cat_constraints.get(k) {
+      .None => .Ok(.None),
+      .Some(cd) => .Ok(.Some(subst_constraint(cd, subj)))
+    }
+  }
+}
+
+fn witness_path(name: String) -> List[String] / {} {
+  let bytes = name.bytes()
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= bytes.len {
+      if i == bytes.len || bytes[i] == 46 {
+        match bytes[start..<i].to_string() {
+          .Ok(part) => out.push(part),
+          .Err(msg) => panic(msg)
+        }
+        start = i + 1
+      }
+      i = i + 1
+    }
+  }
+}
+
+pub fn resolve_witness_key(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                           wname: String, at: diag.Span) -> Result[String, diag.Diag] / {} {
+  let unknown = diag.Diag("E_UNBOUND", "unknown witness '${wname}'", [("witness", at)])
+  let (prefix, name) = match split_last(witness_path(wname)) {
+    .None => return .Err(unknown),
+    .Some(pair) => pair
+  }
+  if prefix.len == 0 {
+    return match cat.cat_local_witnesses.get(name) {
+      .Some(key) => .Ok(key),
+      .None => .Err(unknown)
+    }
+  }
+  match resolve_view(qual_env, prefix) {
+    .None => .Err(unknown),
+    .Some(view) => match view.iv_witnesses.get(name) {
+      .Some(key) => .Ok(key),
+      .None => if view.iv_private.contains(name) {
+        .Err(diag.Diag("E_PRIVATE", "witness '${wname}' is internal", [("witness", at)]))
+      } else { .Err(unknown) }
+    }
+  }
+}
+
+pub fn pattern_prefix_matches(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              name: String, nd_name: String, is_record: Bool,
+                              pc_prefix: List[String], pc_tag: String, at: diag.Span) -> Result[Bool, diag.Diag] / {} {
+  let (prefix, ename) = if is_record {
+    if pc_tag != nd_name { return .Ok(false) }
+    (pc_prefix, pc_tag)
+  } else {
+    match split_last(pc_prefix) {
+      .None => return .Ok(true),
+      .Some(pair) => pair
+    }
+  }
+  if prefix.len == 0 { return .Ok(cat.cat_local_nominals.get(ename) == .Some(name)) }
+  match resolve_view(qual_env, prefix) {
+    .None => .Ok(false),
+    .Some(view) => match view.iv_nominals.get(ename) {
+      .Some(key) => .Ok(key == name),
+      .None => if view.iv_private.contains(ename) {
+        .Err(diag.Diag("E_PRIVATE", "type '${ename}' is internal", [("pattern", at)]))
+      } else { .Ok(false) }
+    }
+  }
+}
+
+pub fn variant_candidate_keys(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              expected_enum: Option[types.Ty], at: diag.Span, prefix: List[String]) -> Result[List[String], diag.Diag] / {} = match split_last(prefix) {
+  .None => match expected_enum {
+    .Some(.TNominal(name, _)) => .Ok([name]),
+    _ => {
+      let names = Map[String, Unit].build { out =>
+        cat.cat_local_nominals.entries().for_each(pair => ignore(out.insert(pair.1, unit)))
+      }
+      .Ok(ordered_map.sorted_set_items(names))
+    }
+  },
+  .Some((qual, name)) => if qual.len == 0 {
+    match cat.cat_local_nominals.get(name) { .None => .Ok([]), .Some(key) => .Ok([key]) }
+  } else {
+    match resolve_view(qual_env, qual) {
+      .None => .Ok([]),
+      .Some(view) => match view.iv_nominals.get(name) {
+        .Some(key) => .Ok([key]),
+        .None => if view.iv_private.contains(name) {
+          .Err(diag.Diag("E_PRIVATE", "enum '${prefix.join(".")}' is internal", [("variant", at)]))
+        } else { .Ok([]) }
+      }
+    }
+  }
+}

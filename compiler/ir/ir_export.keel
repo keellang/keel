@@ -1,0 +1,279 @@
+package keel_compiler version "1.0.0"
+module ir.ir_export
+
+import module support.diag
+import module support.symbol
+import module syntax.dump
+import module check.checker
+import module check.sig_types as sig
+import module ir.ir
+import module ir.ir_codec as codec
+import module ir.ir_link
+import module ir.ir_rules as r
+import module ir.ir_text
+import module ir.ir_validate as validate
+
+pub fn export_module(cm: checker.CheckedModule) -> Result[codec.Fragment, String] / Mut =
+  ir_link.lower_module(cm)
+
+pub enum AbiScalar { AbiBool, AbiInt, AbiFloat, AbiRune, AbiString, AbiBytes }
+pub enum AbiRet { RetUnit, RetVal(value: AbiScalar), RetResultStr(value: Option[AbiScalar]) }
+pub enum TargetKind { TargetC, TargetWasmEsm }
+pub record ExportParam(ep_name: String, ep_c_name: String, ep_c_len_name: Option[String], ep_ty: AbiScalar)
+pub record ExportFn(ef_export_name: String, ef_ir_name: String, ef_params: List[ExportParam],
+                    ef_ret: AbiRet, ef_effects: List[String])
+pub record SkippedFn(sf_name: String, sf_reason: String)
+pub record ExportManifest(em_prefix: String, em_exports: List[ExportFn], em_skipped: List[SkippedFn])
+
+const C_RESERVED_KEYWORDS: List[String] = [
+  "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+  "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
+  "class", "compl", "concept", "const", "consteval", "constexpr", "constinit", "const_cast",
+  "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete", "do",
+  "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false",
+  "float", "for", "friend", "goto", "if", "inline", "int", "long",
+  "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
+  "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires",
+  "restrict", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+  "struct", "switch", "template", "this", "thread_local", "throw", "true", "try",
+  "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void",
+  "volatile", "wchar_t", "while", "xor", "xor_eq", "int8_t", "int16_t", "int32_t",
+  "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t", "uintptr_t", "intptr_t",
+  "NULL", "inst", "out_result", "args", "keel_cabi_args_", "KeelCabiBytes", "KeelInstance", "KeelCabiStatus"
+]
+
+const JS_RESERVED_KEYWORDS: List[String] = [
+  "arguments", "await", "break", "case", "catch", "class", "const", "continue",
+  "debugger", "default", "delete", "do", "else", "enum", "eval", "export",
+  "extends", "false", "finally", "for", "function", "if", "implements", "import",
+  "in", "instanceof", "interface", "let", "new", "null", "package", "private",
+  "protected", "public", "return", "static", "super", "switch", "this", "throw",
+  "true", "try", "typeof", "var", "void", "while", "with", "yield"
+]
+
+const C_RESERVED_EXPORT_NAMES: List[String] = [
+  "abi_version", "create", "destroy", "last_error", "last_error_clear", "bytes_free", "instance", "_keel_cabi_module"
+]
+
+const WASM_RESERVED_EXPORT_NAMES: List[String] = [
+  "then", "catch", "finally", "dispose", "lastTrace", "lastOutput", "constructor", "__proto__",
+  "prototype", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"
+]
+
+fn alpha(c: Int) -> Bool / {} = c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+fn alnum(c: Int) -> Bool / {} = alpha(c) || (c >= 48 && c <= 57)
+fn starts(s: String, b: Bytes) -> Bool / {} = s.byte_len() >= b.len && s.bytes()[0..<b.len] == b
+fn decode(b: Bytes) -> String / {} = match b.to_string() { .Ok(s) => s, .Err(msg) => panic(msg) }
+
+fn sanitize(raw: String) -> String / {} {
+  let b = raw.bytes()
+  decode(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      if c >= 65 && c <= 90 { out.push_byte(c + 32) }
+      else if alnum(c) { out.push_byte(c) }
+      else { out.push_byte(95) }
+      i = i + 1
+    }
+  })
+}
+
+fn reserved(s: String) -> Bool / {} = s == "keel" || starts(s, b"keel_")
+fn invalid(raw: String, why: String) -> diag.Diag / {} =
+  diag.Diag("E_INVALID_PREFIX", "invalid --c-prefix ${dump.quoted(raw.bytes())}: ${why}", [])
+
+pub fn validate_c_prefix(raw: String) -> Result[String, diag.Diag] / {} {
+  let b = raw.bytes()
+  if b.len == 0 || b.len > 48 {
+    return .Err(invalid(raw, "must be 1..48 ASCII identifier characters"))
+  }
+  if !alpha(b[0]) { return .Err(invalid(raw, "must start with an ASCII letter or '_'")) }
+  let mut i = 1
+  while i < b.len {
+    if !alnum(b[i]) {
+      return .Err(invalid(raw, "contains non-ASCII-identifier character ${dump.quoted(b[i..<i + 1])}"))
+    }
+    i = i + 1
+  }
+  if starts(raw, b"__") { return .Err(invalid(raw, "'__' prefix is reserved by C11/C++17")) }
+  if reserved(sanitize(raw)) {
+    return .Err(invalid(raw, "'keel' and 'keel_*' are reserved for the Keel native runtime"))
+  }
+  .Ok(raw)
+}
+
+pub fn default_c_prefix(pkg: Option[String], stem: Option[String]) -> Result[String, diag.Diag] / {} {
+  let (base, filename) = match pkg {
+    .Some(p) if p != "" && p != "<single>" => (p, false),
+    _ => match stem { .Some(s) if s != "" => (s, true), _ => ("klib", false) }
+  }
+  let clean = sanitize(base)
+  let b = clean.bytes()
+  let mut i = if filename && b.len > 3 && starts(clean, b"lib") { 3 } else { 0 }
+  while i < b.len && b[i] == 95 { i = i + 1 }
+  let mut name = if i == b.len { "klib" } else { decode(b[i..<b.len]) }
+  if !alpha(name.bytes()[0]) || reserved(name) { name = "klib_${name}" }
+  if name.byte_len() > 48 { name = decode(name.bytes()[0..<48]) }
+  validate_c_prefix(name)
+}
+
+fn scalar(t: ir.IrTy) -> Option[AbiScalar] / {} = match t {
+  .TBool => .Some(.AbiBool), .TInt => .Some(.AbiInt), .TFloat => .Some(.AbiFloat),
+  .TRune => .Some(.AbiRune), .TString => .Some(.AbiString), .TBytes => .Some(.AbiBytes),
+  _ => .None
+}
+
+fn ret_type(t: ir.IrTy) -> Option[AbiRet] / {} = match t {
+  .TUnit => .Some(.RetUnit),
+  .TResult(.TUnit, .TString) => .Some(.RetResultStr(.None)),
+  .TResult(ok, .TString) => match scalar(ok) {
+    .Some(k) => .Some(.RetResultStr(.Some(k))), .None => .None
+  },
+  _ => match scalar(t) { .Some(k) => .Some(.RetVal(k)), .None => .None }
+}
+
+fn clean_base(raw: String, fallback: String) -> String / {} {
+  let s = sanitize(raw)
+  if s == "" || s == "_" || !alpha(s.bytes()[0]) || starts(s, b"__") { fallback } else { s }
+}
+
+fn unique(used: MutSet[String], reserved_names: List[String], base: String) -> String / Mut {
+  let mut cand = base
+  if used.contains(cand) || r.has(reserved_names, cand) { cand = "p_${base}" }
+  let mut suffix = 2
+  while used.contains(cand) || r.has(reserved_names, cand) {
+    cand = "${base}_${suffix}"
+    suffix = suffix + 1
+  }
+  ignore(used.insert(cand))
+  cand
+}
+
+// Allocate after pointer/length expansion so a later data_len cannot collide.
+fn allocate(prefix: String, params: List[(String, AbiScalar)]) -> List[ExportParam] / Mut {
+  let c = MutSet[String].new()
+  let js = MutSet[String].new()
+  let keywords = r.append(C_RESERVED_KEYWORDS, "${prefix}_instance")
+  let out = MutList[ExportParam].new()
+  let mut i = 0
+  while i < params.len {
+    let (raw, t) = params[i]
+    let base = clean_base(raw, "arg_${i}")
+    let name = unique(js, JS_RESERVED_KEYWORDS, base)
+    if t == AbiScalar.AbiString || t == AbiScalar.AbiBytes {
+      let ptr = unique(c, keywords, "${base}_ptr")
+      let len = unique(c, keywords, "${base}_len")
+      out.push(ExportParam(name, ptr, .Some(len), t))
+    } else {
+      out.push(ExportParam(name, unique(c, keywords, base), .None, t))
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn candidate(prefix: String, name: String, key: String, sf: sig.SigFn,
+    functions: Map[String, ir.Func]) -> Result[ExportFn, String] / Mut {
+  if sf.sf_unsafe { return .Err("unsafe function cannot be exported directly across FFI") }
+  if sf.sf_tparams.len > 0 || sf.sf_where.len > 0 {
+    return .Err("generic function requires a concrete monomorphic wrapper")
+  }
+  let names = MutList[String].new()
+  let mut i = 0
+  while i < sf.sf_params.len {
+    match sf.sf_params[i] {
+      .SPUsing(_, _) => return .Err("implicit using witness parameter is not FFI-exportable"),
+      .SPVal(n, _) => names.push(n)
+    }
+    i = i + 1
+  }
+  let f = match functions.get(key) {
+    .Some(value) => value, .None => return .Err("function not present in lowered IR")
+  }
+  let es = match f.declared { .None => f.effects, .Some(ds) => r.concat(ds, f.effects) }
+  if f.eff_params.len > 0 || !r.eff_sub(es, ["IO", "Async", "Mut"]) {
+    return .Err("polymorphic or unsupported effect row is not FFI-exportable")
+  }
+  if names.len != f.params.len { return .Err("parameter arity mismatch between signature and lowered IR") }
+  let params = MutList[(String, AbiScalar)].new()
+  i = 0
+  while i < names.len {
+    match scalar(f.params[i]) {
+      .None => return .Err("parameter '${names[i]}' has non-FFI type ${ir_text.ty(f.params[i])}"),
+      .Some(k) => params.push((names[i], k))
+    }
+    i = i + 1
+  }
+  match ret_type(f.ret) {
+    .None => .Err("return type ${ir_text.ty(f.ret)} is not FFI-exportable"),
+    .Some(ret) => .Ok(ExportFn(name, key, allocate(prefix, params.snapshot()), ret, r.norm_effs(es)))
+  }
+}
+
+fn collision(msg: String) -> diag.Diag / {} = diag.Diag("E_EXPORT_COLLISION", msg, [])
+
+pub fn collect(target: TargetKind, prefix: String, cp: checker.CheckedProject,
+    verified: validate.Verified) -> Result[ExportManifest, diag.Diag] / Mut {
+  if target == TargetKind.TargetC { ignore(validate_c_prefix(prefix)?) }
+  let mut idx = 0
+  while idx < cp.cp_modules.len && cp.cp_modules[idx].cm_id != cp.cp_graph.mg_root_mod { idx = idx + 1 }
+  if idx == cp.cp_modules.len { return .Err(diag.Diag("E_NO_EXPORTS", "missing root module", [])) }
+  let root = cp.cp_modules[idx]
+  let ps = root.cm_pub_sig
+  let functions = Map[String, ir.Func].build { out =>
+    validate.program(verified).functions.for_each(f => ignore(out.insert(f.name, f)))
+  }
+  let pubs = Map[String, sig.SigFn].build { out =>
+    ps.ps_fns.for_each(pair => ignore(out.insert(pair.0, pair.1)))
+  }
+  let names = MutList[String].new()
+  let seen = MutSet[String].new()
+  root.cm_desugared.f_decls.for_each(d => match d {
+    .DFn(decl) => {
+      let n = decl.fn_sig.sig_name
+      if pubs.contains(n) && !seen.contains(n) {
+        ignore(seen.insert(n))
+        names.push(n)
+      }
+    },
+    _ => unit
+  })
+  ps.ps_fns.for_each(pair => {
+    if !seen.contains(pair.0) {
+      ignore(seen.insert(pair.0))
+      names.push(pair.0)
+    }
+  })
+  let exports = MutList[ExportFn].new()
+  let skipped = MutList[SkippedFn].new()
+  let mut i = 0
+  while i < names.len {
+    let n = names[i]
+    let key = symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, n)
+    let sf = match pubs.get(n) { .Some(v) => v, .None => panic("missing public signature") }
+    match candidate(prefix, n, key, sf, functions) {
+      .Err(msg) => skipped.push(SkippedFn(n, msg)),
+      .Ok(item) => {
+        match target {
+          .TargetC => if r.has(C_RESERVED_EXPORT_NAMES, n) || starts(n, b"__") || starts(n, b"_keel_") {
+            return .Err(collision("exported pub fn '${n}' collides with reserved C ABI lifecycle symbol '${prefix}_${n}'"))
+          },
+          .TargetWasmEsm => if r.has(WASM_RESERVED_EXPORT_NAMES, n) {
+            return .Err(collision("exported pub fn '${n}' collides with reserved JS/ESM instance property '${n}'"))
+          }
+        }
+        exports.push(item)
+      }
+    }
+    i = i + 1
+  }
+  if exports.len == 0 {
+    let detail = if skipped.len == 0 { " (no root pub fn declarations found)" } else {
+      let why = skipped.snapshot().map(s => "${s.sf_name}: ${s.sf_reason}").join("; ")
+      " (skipped: ${why})"
+    }
+    return .Err(diag.Diag("E_NO_EXPORTS", "library root has no FFI-exportable pub fn declarations${detail}", []))
+  }
+  .Ok(ExportManifest(prefix, exports.snapshot(), skipped.snapshot()))
+}

@@ -1,0 +1,1218 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_emit
+
+import module support.diag
+import module ir.ir
+import module ir.ir_validate as validator
+import module llvm.llvm_abi as abi
+import module llvm.llvm_meta as meta
+import module llvm.llvm_debug as dwarf
+
+fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
+  let mut n = initial
+  slots.for_each(v => { if v >= n { n = v + 1 } })
+  n
+}
+
+const max_emit_slot_count: Int = 1048576
+
+pub fn compute_slot_count(f: ir.Func) -> Int / {} {
+  let mut count = 0
+  f.blocks.for_each(b => {
+    b.params.for_each(p => { if p.0 >= count { count = p.0 + 1 } })
+    b.code.for_each(ins => {
+      if ins.dst >= count { count = ins.dst + 1 }
+      count = slot_bound(count, ins.args)
+    })
+    match b.term {
+      .Goto(edge) => count = slot_bound(count, edge.args),
+      .Branch(v, yes, no) => {
+        if v >= count { count = v + 1 }
+        count = slot_bound(count, yes.args)
+        count = slot_bound(count, no.args)
+      },
+      .SwitchTag(v, cases, fallback) => {
+        if v >= count { count = v + 1 }
+        cases.for_each(c => { count = slot_bound(count, c.1.args) })
+        count = slot_bound(count, fallback.args)
+      },
+      .Return(v) => { if v >= count { count = v + 1 } },
+      .TailSelf(args) => count = slot_bound(count, args),
+      .Unreachable => unit
+    }
+  })
+  if count > max_emit_slot_count {
+    panic("SSA slot_count ${count} exceeds limit ${max_emit_slot_count} in ${f.name}")
+  }
+  count
+}
+
+fn slot_types(f: ir.Func) -> Map[Int, ir.IrTy] / {} =
+  Map[Int, ir.IrTy].build { out =>
+    f.blocks.for_each(b => {
+      b.params.for_each(p => ignore(out.insert(p.0, p.1)))
+      b.code.for_each(ins => ignore(out.insert(ins.dst, ins.ty)))
+    })
+  }
+
+fn enqueue_ctfe(name: String, seen: MutSet[String], work: MutList[String]) -> Unit / Mut {
+  if !seen.contains(name) {
+    ignore(seen.insert(name))
+    work.push(name)
+  }
+}
+
+// Constants are name-to-function pairs. Walk the direct and closure edges from
+// every initializer. Local ClosureMake -> CallIndirect (used by Map/Set/List/Bytes.build)
+// is tracked precisely; only escaping dynamic dispatch falls back to pure functions.
+pub fn const_reachable(p: ir.Program) -> Set[String] / Mut {
+  let funcs = Map[String, ir.Func].build { out =>
+    p.functions.for_each(f => ignore(out.insert(f.name, f)))
+  }
+  let consts = Map[String, String].build { out =>
+    p.consts.for_each(c => ignore(out.insert(c.0, c.1)))
+  }
+  let seen = MutSet[String].new()
+  let work = MutList[String].new()
+  p.consts.for_each(c => enqueue_ctfe(c.1, seen, work))
+  let mut i = 0
+  let mut all = false
+  while i < work.len {
+    let name = work[i]
+    i = i + 1
+    match funcs.get(name) {
+      .None => all = true,
+      .Some(f) => {
+        let local_closures = MutSet[Int].new()
+        f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+          .ClosureMake(callee) => {
+            ignore(local_closures.insert(ins.dst))
+            enqueue_ctfe(callee, seen, work)
+          },
+          _ => unit
+        }))
+        f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+          .CallDirect(callee) => enqueue_ctfe(callee, seen, work),
+          .ClosureMake(_) => unit,
+          .ConstGet(cname) => match consts.get(cname) {
+            .Some(callee) => enqueue_ctfe(callee, seen, work),
+            .None => all = true
+          },
+          .CallIndirect => {
+            if ins.args.len == 0 || !local_closures.contains(ins.args[0]) {
+              all = true
+            }
+          },
+          .CallWitness(_) => all = true,
+          .ParMap => all = true,
+          .ParReduce => all = true,
+          _ => unit
+        }))
+      }
+    }
+    if all { i = work.len }
+  }
+  Set[String].build { out =>
+    if all {
+      p.functions.for_each(f => {
+        if f.effects.len == 0 && f.eff_params.len == 0 { ignore(out.insert(f.name)) }
+      })
+    } else {
+      p.functions.for_each(f => if seen.contains(f.name) { ignore(out.insert(f.name)) })
+    }
+  }
+}
+
+fn needs_scalar_intrinsics(p: ir.Program, ctfe: Set[String]) -> Bool / {} {
+  ignore(ctfe)
+  let mut used = false
+  p.functions.for_each(f => {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .Unary(_) => used = true, .Binary(_) => used = true, .IntOp(_) => used = true,
+      _ => unit
+    }))
+  })
+  used
+}
+
+pub fn compute_fn_meta(id: Int, f: ir.Func) -> meta.FnMeta / {} {
+  let mut pc = 0
+  while pc < f.blocks.len {
+    let b = f.blocks[pc]
+    if b.label == f.entry {
+      return meta.FnMeta(id, f.name, b.params.map(p => p.0), compute_slot_count(f), pc)
+    }
+    pc = pc + 1
+  }
+  panic("missing entry block in function ${f.name}")
+}
+
+pub enum RelocRef { RelocFn(name: String), RelocSchema(name: String), RelocConst(name: String) }
+
+pub record UnitResolver(linkage: String, symbol: String, reloc_sym: String,
+                        slots: MutMap[(String, String), Int], spans: MutMap[(String, Int, Int, Int, Int), Int])
+
+pub fn reloc_key(ref: RelocRef) -> (String, String) / {} = match ref {
+  .RelocFn(name) => ("F", name),
+  .RelocSchema(name) => ("S", name),
+  .RelocConst(name) => ("C", name)
+}
+
+pub fn resolve_id(m: meta.Meta, ref: RelocRef) -> Int / Mut = match ref {
+  .RelocFn(name) => meta.fn_id(m, name),
+  .RelocConst(name) => meta.const_id(m, name),
+  .RelocSchema(name) => meta.schema_id(m, name)
+}
+
+record BlockInfo(pc: Int, params: List[Int])
+
+fn index_blocks(f: ir.Func) -> Map[Int, BlockInfo] / {} =
+  Map[Int, BlockInfo].build { out =>
+    let mut i = 0
+    while i < f.blocks.len {
+      let b = f.blocks[i]
+      ignore(out.insert(b.label, BlockInfo(i, b.params.map(p => p.0))))
+      i = i + 1
+    }
+  }
+
+// Propagate the last instruction's location through empty blocks in BFS
+// order. Seed the queue in block order so ties never depend on map iteration.
+fn term_spans(f: ir.Func) -> MutMap[Int, diag.Span] / Mut {
+  let spans = MutMap[Int, diag.Span].new()
+  let work = MutList[ir.Block].new()
+  f.blocks.for_each(b => {
+    if b.code.len > 0 {
+      ignore(spans.insert(b.label, b.code[b.code.len - 1].at))
+      work.push(b)
+    }
+  })
+  if work.len == f.blocks.len { return spans }
+  let blocks = Map[Int, ir.Block].build { out =>
+    f.blocks.for_each(b => ignore(out.insert(b.label, b)))
+  }
+  let mut i = 0
+  while i < work.len {
+    let b = work[i]
+    let at = match spans.get(b.label) {
+      .Some(at) => at, .None => panic("missing queued span")
+    }
+    let targets: List[Int] = match b.term {
+      .Goto(edge) => [edge.label],
+      .Branch(_, yes, no) => [yes.label, no.label],
+      .SwitchTag(_, cases, fallback) => List[Int].build { out =>
+        out.push(fallback.label)
+        cases.for_each(c => out.push(c.1.label))
+      },
+      .Return(_) => [], .TailSelf(_) => [], .Unreachable => []
+    }
+    targets.for_each(label => {
+      if !spans.contains(label) {
+        ignore(spans.insert(label, at))
+        match blocks.get(label) {
+          .Some(dest) => work.push(dest), .None => panic("unknown block ${label}")
+        }
+      }
+    })
+    i = i + 1
+  }
+  spans
+}
+
+fn intern_local_span(spans: MutMap[(String, Int, Int, Int, Int), Int], at: diag.Span) -> Unit / Mut {
+  if at == diag.no_span() { return unit }
+  let key = (at.source, at.start, at.stop, at.line, at.col)
+  if !spans.contains(key) {
+    let i = spans.len
+    ignore(spans.insert(key, i))
+  }
+}
+
+pub fn collect_func_spans(f: ir.Func, ctfe_reachable: Bool, spans: MutMap[(String, Int, Int, Int, Int), Int]) -> Unit / Mut {
+  let st = slot_types(f)
+  let tspans = term_spans(f)
+  f.blocks.for_each(b => {
+    b.code.for_each(ins => {
+      if ctfe_reachable || !elide_tick_in(st, ins) || cold_tick_in(st, ins) {
+        intern_local_span(spans, ins.at)
+      }
+    })
+    if ctfe_reachable {
+      let at = match tspans.get(b.label) {
+        .Some(sp) => sp, .None => diag.no_span()
+      }
+      intern_local_span(spans, at)
+    }
+  })
+}
+
+// PCs [0, block count) address blocks. Each suspending instruction owns a
+// subsequent PC pointing just past its status check, so resumption cannot
+// re-execute the instruction or charge its tick twice.
+pub record FastFnInfo(symbol: String, param_tys: List[ir.IrTy], ret_ty: ir.IrTy, max_depth: Int)
+
+class Emitter(m: meta.Meta, blocks: Map[Int, BlockInfo], slot_types: Map[Int, ir.IrTy],
+              body: MutList[String], mut next_pc: Int, mut tmp: Int,
+              resolver: Option[UnitResolver], scope: Option[(dwarf.Debug, dwarf.FnScope)],
+              mut loc: String, ctfe_reachable: Bool, fast_fns: Map[String, FastFnInfo])
+
+fn block(e: Emitter, label: Int) -> BlockInfo / {} = match e.blocks.get(label) {
+  .Some(b) => b, .None => panic("unknown block ${label}")
+}
+
+fn fresh(e: Emitter) -> Int / Mut {
+  let n = e.tmp
+  e.tmp = n + 1
+  n
+}
+
+fn checked(e: Emitter, rc: String, next: String) -> Unit / Mut {
+  let k = fresh(e)
+  e.body.push("  %ok.${k} = icmp eq i32 ${rc}, 0${e.loc}\n  br i1 %ok.${k}, label %${next}, label %bail.${k}${e.loc}\nbail.${k}:\n  ret i32 ${rc}${e.loc}\n${next}:\n")
+}
+
+fn id_operand(e: Emitter, ref: RelocRef) -> String / Mut = match e.resolver {
+  .None => "${resolve_id(e.m, ref)}",
+  .Some(r) => {
+    let slot = match r.slots.get(reloc_key(ref)) {
+      .Some(i) => i, .None => panic("missing planned relocation slot")
+    }
+    let k = fresh(e)
+    e.body.push("  %rp.${k} = getelementptr inbounds [${r.slots.len + 1} x i32], ptr @${r.reloc_sym}, i64 0, i64 ${slot}${e.loc}\n")
+    e.body.push("  %rv.${k} = load i32, ptr %rp.${k}, align 4${e.loc}\n")
+    "%rv.${k}"
+  }
+}
+
+fn span_operand(e: Emitter, at: diag.Span) -> String / Mut = match e.resolver {
+  .None => "${meta.intern_span(e.m, at)}",
+  .Some(r) => {
+    if at == diag.no_span() { return "0" }
+    let key = (at.source, at.start, at.stop, at.line, at.col)
+    let index = match r.spans.get(key) {
+      .Some(i) => i,
+      .None => {
+        let i = r.spans.len
+        ignore(r.spans.insert(key, i))
+        i
+      }
+    }
+    if index == 0 { return "%keel.span_base" }
+    let k = fresh(e)
+    e.body.push("  %sp.${k} = add i32 %keel.span_base, ${index}${e.loc}\n")
+    "%sp.${k}"
+  }
+}
+
+fn locate(e: Emitter, at: diag.Span) -> Unit / Mut {
+  e.loc = match e.scope {
+    .Some((d, scope)) => dwarf.loc_dbg(d, scope, at), .None => ""
+  }
+}
+
+fn tick(e: Emitter, at: diag.Span) -> String / Mut {
+  locate(e, at)
+  let span = span_operand(e, at)
+  let k = fresh(e)
+  let rc = "%tick.${k}"
+  e.body.push("  ${rc} = call i32 @keel_rt_tick(ptr %rt, ptr %frame, i32 ${span})${e.loc}\n")
+  checked(e, rc, "after_tick.${k}")
+  span
+}
+
+// All instruction helpers start with (rt, frame, slot). Panic passes the
+// message slot in place of the destination because it never returns a value.
+fn call(e: Emitter, op: String, slot: Int, operands: String, resume: Option[Int]) -> Unit / Mut {
+  let k = fresh(e)
+  let rc = "%rc.${k}"
+  e.body.push("  ${rc} = call i32 @keel_rt_${op}(ptr %rt, ptr %frame, i32 ${slot}${operands})${e.loc}\n")
+  let next = match resume {
+    .Some(pc) => "resume_${pc}",
+    .None => "cont.${k}"
+  }
+  checked(e, rc, next)
+}
+
+fn sync(e: Emitter, op: String, slot: Int, operands: String) -> Unit / Mut =
+  call(e, op, slot, operands, .None)
+
+fn suspend(e: Emitter, op: String, dst: Int, operands: String, span: String) -> Unit / Mut {
+  let pc = e.next_pc
+  e.next_pc = pc + 1
+  call(e, op, dst, "${operands}, i32 ${span}, i32 ${pc}", .Some(pc))
+}
+
+fn scalar(e: Emitter, dst: Int, tag: Int, bits: Int) -> Unit / Mut {
+  let k = fresh(e)
+  e.body.push("  %dst.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst}${e.loc}\n  store %KeelVal { i64 ${tag}, i64 ${bits} }, ptr %dst.${k}, align 8${e.loc}\n")
+}
+
+fn load_word(e: Emitter, slot: Int, field: Int) -> String / Mut {
+  let k = fresh(e)
+  let ptr = "%word.ptr.${k}"
+  let raw = "%word.raw.${k}"
+  e.body.push("  ${ptr} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${slot}, i32 ${field}${e.loc}\n")
+  e.body.push("  ${raw} = load i64, ptr ${ptr}, align 8${e.loc}\n")
+  raw
+}
+
+fn scalar_word(e: Emitter, dst: Int, tag: Int, bits: String) -> Unit / Mut {
+  let k = fresh(e)
+  e.body.push("  %inline.tag.${k} = insertvalue %KeelVal poison, i64 ${tag}, 0${e.loc}\n  %inline.val.${k} = insertvalue %KeelVal %inline.tag.${k}, i64 ${bits}, 1${e.loc}\n  %dst.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst}${e.loc}\n  store %KeelVal %inline.val.${k}, ptr %dst.${k}, align 8${e.loc}\n")
+}
+
+fn literal(e: Emitter, dst: Int, value: ir.Literal) -> Unit / Mut = match value {
+  .LUnit => scalar(e, dst, abi.val_unit, 0),
+  .LBool(b) => scalar(e, dst, abi.val_bool, if b { 1 } else { 0 }),
+  .LInt(n) => scalar(e, dst, abi.val_int, n),
+  .LFloat(bits) => scalar(e, dst, abi.val_float, bits),
+  .LRune(r) => scalar(e, dst, abi.val_rune, r),
+  .LString(s) => sync(e, "lit_str", dst, ", ptr ${meta.intern_string(e.m, s)}, i32 ${s.bytes().len}"),
+  .LBytes(b) => sync(e, "lit_bytes", dst, ", ptr ${meta.intern_bytes(e.m, b)}, i32 ${b.len}")
+}
+
+fn slot_is_in(st: Map[Int, ir.IrTy], slot: Int, ty: ir.IrTy) -> Bool / {} = match st.get(slot) {
+  .Some(t) => t == ty, .None => false
+}
+
+fn two_slots_in(st: Map[Int, ir.IrTy], args: List[Int], ty: ir.IrTy) -> Bool / {} =
+  args.len == 2 && slot_is_in(st, args[0], ty) && slot_is_in(st, args[1], ty)
+
+fn inline_unary_in(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Unary(op) => ins.args.len == 1 &&
+    ((op == "!" && ins.ty == ir.IrTy.TBool && slot_is_in(st, ins.args[0], ir.IrTy.TBool)) ||
+     (op == "~" && ins.ty == ir.IrTy.TInt && slot_is_in(st, ins.args[0], ir.IrTy.TInt)) ||
+     (op == "-" && ins.ty == ir.IrTy.TFloat && slot_is_in(st, ins.args[0], ir.IrTy.TFloat))),
+  _ => false
+}
+
+fn inline_binary_in(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Binary(op) => {
+    let ints = two_slots_in(st, ins.args, ir.IrTy.TInt)
+    let bools = two_slots_in(st, ins.args, ir.IrTy.TBool)
+    let floats = two_slots_in(st, ins.args, ir.IrTy.TFloat)
+    (ints && ins.ty == ir.IrTy.TBool &&
+      (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) ||
+    (ints && ins.ty == ir.IrTy.TInt &&
+      (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" ||
+       op == "+" || op == "-" || op == "*" || op == "/" || op == "%")) ||
+    (floats && ins.ty == ir.IrTy.TFloat && (op == "+" || op == "-" || op == "*" || op == "/")) ||
+    (floats && ins.ty == ir.IrTy.TBool &&
+      (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) ||
+    (bools && ins.ty == ir.IrTy.TBool && (op == "==" || op == "!=" || op == "&&" || op == "||"))
+  },
+  _ => false
+}
+
+fn inline_int_op_in(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .IntOp(op) => {
+    let ints = ins.args.len > 0 && slot_is_in(st, ins.args[0], ir.IrTy.TInt)
+    let pair = ins.args.len == 2 && two_slots_in(st, ins.args, ir.IrTy.TInt)
+    (ins.ty == ir.IrTy.TInt && ints &&
+      ((pair && (op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" ||
+                 op == "bit_and" || op == "bit_or" || op == "bit_xor" ||
+                 op == "rotl" || op == "rotr" || op == "shl" || op == "shr" ||
+                 op == "shr_unsigned" || op == "wrapping_shl" || op == "wrapping_shr" ||
+                 op == "wrapping_ushr")) || op == "wrapping_neg")) ||
+    (ins.args.len == 1 && ints && ins.ty == ir.IrTy.TFloat && op == "to_float")
+  },
+  _ => false
+}
+
+fn inline_instr(e: Emitter, ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Lit(value) => match value {
+    .LUnit => true, .LBool(_) => true, .LInt(_) => true, .LFloat(_) => true, .LRune(_) => true,
+    _ => false
+  },
+  .Unary(_) => inline_unary_in(e.slot_types, ins),
+  .Binary(_) => inline_binary_in(e.slot_types, ins),
+  .IntOp(_) => inline_int_op_in(e.slot_types, ins),
+  _ => false
+}
+
+fn elide_tick_in(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Lit(value) => match value {
+    .LUnit => true, .LBool(_) => true, .LInt(_) => true, .LFloat(_) => true, .LRune(_) => true,
+    _ => false
+  },
+  .Unary(_) => inline_unary_in(st, ins),
+  .Binary(_) => inline_binary_in(st, ins),
+  .IntOp(_) => inline_int_op_in(st, ins),
+  .TupleGet(_) => true, .Payload(_) => true, .TagIs(_) => true, .RefEq => true,
+  .CellGet => true, .CellSet => true,
+  _ => false
+}
+
+fn cold_tick_in(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Binary(op) => inline_binary_in(st, ins) && two_slots_in(st, ins.args, ir.IrTy.TInt) &&
+    (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+     op == "<<" || op == ">>" || op == ">>>"),
+  .IntOp(op) => inline_int_op_in(st, ins) &&
+    (op == "shl" || op == "shr" || op == "shr_unsigned"),
+  _ => false
+}
+
+fn elide_tick(e: Emitter, ins: ir.Instr) -> Bool / {} = elide_tick_in(e.slot_types, ins)
+
+fn inline_int_value(e: Emitter, dst: Int, op: String, args: List[Int]) -> Unit / Mut {
+  let x = load_word(e, args[0], 1)
+  if op == "wrapping_neg" {
+    let k = fresh(e)
+    e.body.push("  %inline.${k} = sub i64 0, ${x}${e.loc}\n")
+    scalar_word(e, dst, abi.val_int, "%inline.${k}")
+    return unit
+  }
+  let y = load_word(e, args[1], 1)
+  let rhs = if op == "wrapping_shl" || op == "wrapping_shr" || op == "wrapping_ushr" {
+    let k = fresh(e)
+    e.body.push("  %inline.shift.${k} = and i64 ${y}, 63${e.loc}\n")
+    "%inline.shift.${k}"
+  } else { y }
+  let k = fresh(e)
+  let inst = match op {
+    "wrapping_add" => "add", "wrapping_sub" => "sub", "wrapping_mul" => "mul",
+    "bit_and" => "and", "bit_or" => "or", "bit_xor" => "xor",
+    "wrapping_shl" => "shl", "wrapping_shr" => "ashr", "wrapping_ushr" => "lshr",
+    _ => panic("invalid inline Int operation ${op}")
+  }
+  e.body.push("  %inline.${k} = ${inst} i64 ${x}, ${rhs}${e.loc}\n")
+  scalar_word(e, dst, abi.val_int, "%inline.${k}")
+}
+
+fn inline_checked_shift(e: Emitter, dst: Int, op: String, args: List[Int], at: diag.Span,
+                        pre_span: Option[String], binary: Bool) -> Unit / Mut {
+  let x = load_word(e, args[0], 1)
+  let y = load_word(e, args[1], 1)
+  let k = fresh(e)
+  e.body.push("  %shift.ok.${k} = icmp ult i64 ${y}, 64${e.loc}\n  br i1 %shift.ok.${k}, label %shift.fast.${k}, label %shift.cold.${k}${e.loc}\nshift.fast.${k}:\n")
+  let inst = if op == "shl" { "shl" } else if op == "shr" { "ashr" } else { "lshr" }
+  e.body.push("  %shift.value.${k} = ${inst} i64 ${x}, ${y}${e.loc}\n")
+  scalar_word(e, dst, abi.val_int, "%shift.value.${k}")
+  e.body.push("  br label %shift.join.${k}${e.loc}\nshift.cold.${k}:\n")
+  let span = match pre_span { .Some(s) => s, .None => tick(e, at) }
+  if binary {
+    let runtime_op = if op == "shl" { "<<" } else if op == "shr" { ">>" } else { ">>>" }
+    suspend(e, "binary", dst, ", ptr ${meta.intern_string(e.m, runtime_op)}, i32 ${args[0]}, i32 ${args[1]}", span)
+  } else {
+    sync_op(e, "int_op", dst, op, args, span)
+  }
+  e.body.push("  br label %shift.join.${k}${e.loc}\nshift.join.${k}:\n")
+}
+
+fn inline_checked_binary(e: Emitter, dst: Int, op: String, args: List[Int], at: diag.Span,
+                         pre_span: Option[String]) -> Unit / Mut {
+  let x = load_word(e, args[0], 1)
+  let y = load_word(e, args[1], 1)
+  let k = fresh(e)
+  let intrinsic = if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }
+  e.body.push("  %overflow.pair.${k} = call { i64, i1 } @llvm.${intrinsic}.with.overflow.i64(i64 ${x}, i64 ${y})${e.loc}\n  %overflow.value.${k} = extractvalue { i64, i1 } %overflow.pair.${k}, 0${e.loc}\n  %overflow.flag.${k} = extractvalue { i64, i1 } %overflow.pair.${k}, 1${e.loc}\n  br i1 %overflow.flag.${k}, label %overflow.cold.${k}, label %overflow.fast.${k}${e.loc}\noverflow.fast.${k}:\n")
+  scalar_word(e, dst, abi.val_int, "%overflow.value.${k}")
+  e.body.push("  br label %overflow.join.${k}${e.loc}\noverflow.cold.${k}:\n")
+  let span = match pre_span { .Some(s) => s, .None => tick(e, at) }
+  suspend(e, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${args[0]}, i32 ${args[1]}", span)
+  e.body.push("  br label %overflow.join.${k}${e.loc}\noverflow.join.${k}:\n")
+}
+
+fn inline_checked_divrem(e: Emitter, dst: Int, op: String, args: List[Int], at: diag.Span,
+                         pre_span: Option[String]) -> Unit / Mut {
+  let x = load_word(e, args[0], 1)
+  let y = load_word(e, args[1], 1)
+  let k = fresh(e)
+  let inst = if op == "/" { "sdiv" } else { "srem" }
+  e.body.push("  %div.nz.${k} = icmp ne i64 ${y}, 0${e.loc}\n  %div.min.${k} = icmp eq i64 ${x}, -9223372036854775808${e.loc}\n  %div.neg1.${k} = icmp eq i64 ${y}, -1${e.loc}\n  %div.ovf.${k} = and i1 %div.min.${k}, %div.neg1.${k}${e.loc}\n  %div.novf.${k} = xor i1 %div.ovf.${k}, true${e.loc}\n  %div.ok.${k} = and i1 %div.nz.${k}, %div.novf.${k}${e.loc}\n  br i1 %div.ok.${k}, label %div.fast.${k}, label %div.cold.${k}${e.loc}\ndiv.fast.${k}:\n")
+  e.body.push("  %div.val.${k} = ${inst} i64 ${x}, ${y}${e.loc}\n")
+  scalar_word(e, dst, abi.val_int, "%div.val.${k}")
+  e.body.push("  br label %div.join.${k}${e.loc}\ndiv.cold.${k}:\n")
+  let span = match pre_span { .Some(s) => s, .None => tick(e, at) }
+  suspend(e, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${args[0]}, i32 ${args[1]}", span)
+  e.body.push("  br label %div.join.${k}${e.loc}\ndiv.join.${k}:\n")
+}
+
+fn emit_scalar_inline(e: Emitter, ins: ir.Instr, pre_span: Option[String]) -> Unit / Mut {
+  let dst = ins.dst
+  let args = ins.args
+  match ins.op {
+    .Lit(value) => literal(e, dst, value),
+    .Unary(op) => {
+      let x = load_word(e, args[0], 1)
+      let k = fresh(e)
+      if op == "-" && ins.ty == ir.IrTy.TFloat {
+        e.body.push("  %farg.${k} = bitcast i64 ${x} to double${e.loc}\n  %fneg.${k} = fneg double %farg.${k}${e.loc}\n  %fbits.${k} = bitcast double %fneg.${k} to i64${e.loc}\n")
+        scalar_word(e, dst, abi.val_float, "%fbits.${k}")
+      } else {
+        e.body.push("  %inline.${k} = xor i64 ${x}, ${if op == "!" { "1" } else { "-1" }}${e.loc}\n")
+        scalar_word(e, dst, if op == "!" { abi.val_bool } else { abi.val_int }, "%inline.${k}")
+      }
+    },
+    .Binary(op) => {
+      if two_slots_in(e.slot_types, args, ir.IrTy.TFloat) {
+        let x = load_word(e, args[0], 1)
+        let y = load_word(e, args[1], 1)
+        let k = fresh(e)
+        e.body.push("  %fx.${k} = bitcast i64 ${x} to double${e.loc}\n  %fy.${k} = bitcast i64 ${y} to double${e.loc}\n")
+        if ins.ty == ir.IrTy.TFloat {
+          let finst = match op { "+" => "fadd", "-" => "fsub", "*" => "fmul", _ => "fdiv" }
+          e.body.push("  %fr.${k} = ${finst} double %fx.${k}, %fy.${k}${e.loc}\n  %fb.${k} = bitcast double %fr.${k} to i64${e.loc}\n")
+          scalar_word(e, dst, abi.val_float, "%fb.${k}")
+        } else {
+          let fpred = match op {
+            "==" => "oeq", "!=" => "une", "<" => "olt", "<=" => "ole", ">" => "ogt", _ => "oge"
+          }
+          e.body.push("  %fc.${k} = fcmp ${fpred} double %fx.${k}, %fy.${k}${e.loc}\n  %fcb.${k} = zext i1 %fc.${k} to i64${e.loc}\n")
+          scalar_word(e, dst, abi.val_bool, "%fcb.${k}")
+        }
+        return unit
+      }
+      if op == "+" || op == "-" || op == "*" { inline_checked_binary(e, dst, op, args, ins.at, pre_span); return unit }
+      if op == "/" || op == "%" { inline_checked_divrem(e, dst, op, args, ins.at, pre_span); return unit }
+      if op == "<<" || op == ">>" || op == ">>>" { inline_checked_shift(e, dst, if op == "<<" { "shl" } else if op == ">>" { "shr" } else { "shr_unsigned" }, args, ins.at, pre_span, true); return unit }
+      let x = load_word(e, args[0], 1)
+      let y = load_word(e, args[1], 1)
+      if op == "&" || op == "|" || op == "^" {
+        let k = fresh(e)
+        let inst = if op == "&" { "and" } else if op == "|" { "or" } else { "xor" }
+        e.body.push("  %inline.${k} = ${inst} i64 ${x}, ${y}${e.loc}\n")
+        scalar_word(e, dst, abi.val_int, "%inline.${k}")
+      } else if op == "&&" || op == "||" {
+        let k = fresh(e)
+        let pred = if op == "&&" { "and" } else { "or" }
+        e.body.push("  %inline.bool.x.${k} = icmp ne i64 ${x}, 0${e.loc}\n  %inline.bool.y.${k} = icmp ne i64 ${y}, 0${e.loc}\n  %inline.bool.${k} = ${pred} i1 %inline.bool.x.${k}, %inline.bool.y.${k}${e.loc}\n  %inline.bool.bits.${k} = zext i1 %inline.bool.${k} to i64${e.loc}\n")
+        scalar_word(e, dst, abi.val_bool, "%inline.bool.bits.${k}")
+      } else {
+        let k = fresh(e)
+        let pred = match op {
+          "==" => "eq", "!=" => "ne", "<" => "slt", "<=" => "sle", ">" => "sgt", ">=" => "sge",
+          _ => panic("invalid inline Int comparison ${op}")
+        }
+        e.body.push("  %inline.cmp.${k} = icmp ${pred} i64 ${x}, ${y}${e.loc}\n  %inline.cmp.bits.${k} = zext i1 %inline.cmp.${k} to i64${e.loc}\n")
+        scalar_word(e, dst, abi.val_bool, "%inline.cmp.bits.${k}")
+      }
+    },
+    .IntOp(op) => {
+      if op == "to_float" {
+        let x = load_word(e, args[0], 1)
+        let k = fresh(e)
+        e.body.push("  %itf.${k} = sitofp i64 ${x} to double${e.loc}\n  %itfb.${k} = bitcast double %itf.${k} to i64${e.loc}\n")
+        scalar_word(e, dst, abi.val_float, "%itfb.${k}")
+      } else if op == "shl" || op == "shr" || op == "shr_unsigned" {
+        inline_checked_shift(e, dst, op, args, ins.at, pre_span, false)
+      } else if op == "rotl" || op == "rotr" {
+        let x = load_word(e, args[0], 1)
+        let y = load_word(e, args[1], 1)
+        let k = fresh(e)
+        let intrinsic = if op == "rotl" { "fshl" } else { "fshr" }
+        e.body.push("  %inline.rotate.${k} = call i64 @llvm.${intrinsic}.i64(i64 ${x}, i64 ${x}, i64 ${y})${e.loc}\n")
+        scalar_word(e, dst, abi.val_int, "%inline.rotate.${k}")
+      } else { inline_int_value(e, dst, op, args) }
+    },
+    _ => panic("invalid scalar inline opcode")
+  }
+}
+
+fn slots(e: Emitter, args: List[Int]) -> String / Mut =
+  ", ptr ${meta.intern_slots(e.m, args)}, i32 ${args.len}"
+
+fn named_args(e: Emitter, name: String, args: List[Int]) -> String / Mut {
+  let sym = meta.intern_string(e.m, name)
+  ", ptr ${sym}${slots(e, args)}"
+}
+
+fn sync_op(e: Emitter, op: String, dst: Int, name: String, args: List[Int], span: String) -> Unit / Mut =
+  sync(e, op, dst, "${named_args(e, name, args)}, i32 ${span}")
+
+fn emit_instr(e: Emitter, ins: ir.Instr) -> Unit / Mut {
+  locate(e, ins.at)
+  let inline = inline_instr(e, ins)
+  let skip_tick = !e.ctfe_reachable && elide_tick(e, ins)
+  let pre_span: Option[String] = if skip_tick { .None } else { .Some(tick(e, ins.at)) }
+  if inline {
+    emit_scalar_inline(e, ins, pre_span)
+    return unit
+  }
+  let span = match pre_span { .Some(s) => s, .None => "0" }
+  let dst = ins.dst
+  let a = ins.args
+  match ins.op {
+    .Lit(value) => literal(e, dst, value),
+    .ConstGet(name) => suspend(e, "const_get", dst, ", i32 ${id_operand(e, .RelocConst(name))}", span),
+    .Unary(op) => sync(e, "unary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${span}"),
+    .Binary(op) => suspend(e, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${a[1]}", span),
+    .IntOp(op) => sync_op(e, "int_op", dst, op, a, span),
+    .StringOp(op) => sync_op(e, "str_op", dst, op, a, span),
+    .TupleMake => sync(e, "tuple_make", dst, slots(e, a)),
+    .TupleGet(i) => sync(e, "tuple_get", dst, ", i32 ${a[0]}, i32 ${i}"),
+    .Construct(name) => sync(e, "construct", dst, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}"),
+    .FieldGet(field) => sync(e, "field_get", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
+    .FieldSet(field) => sync(e, "field_set", dst, ", i32 ${a[0]}, i32 ${a[1]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
+    .Copy(names) => {
+      let fields = meta.intern_str_array(e.m, names)
+      sync(e, "copy", dst, ", i32 ${a[0]}, ptr ${fields}${slots(e, a[1..<a.len])}")
+    },
+    .Variant(owner, tag) => {
+      let owner_sym = meta.intern_string(e.m, owner)
+      sync(e, "variant", dst, ", ptr ${owner_sym}${named_args(e, tag, a)}")
+    },
+    .TagIs(tag) => sync(e, "tag_is", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, tag)}"),
+    .Payload(i) => sync(e, "payload", dst, ", i32 ${a[0]}, i32 ${i}"),
+    .ListMake => sync(e, "list_make", dst, slots(e, a)),
+    .Index => sync(e, "index", dst, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}"),
+    .CollectionNew => sync(e, "collection_new", dst, ", i32 ${abi.layout_of_ty(ins.ty)}"),
+    .CollectionOp(op) => suspend(e, "collection_op", dst, named_args(e, op, a), span),
+    .BuilderOp(op) => suspend(e, "collection_op", dst, named_args(e, op, a), span),
+    .BuilderNew => {
+      let base = if a.len == 0 { 0 } else { a[0] }
+      sync(e, "builder_new", dst, ", i32 ${abi.builder_layout_of_ty(ins.ty)}, i32 ${a.len}, i32 ${base}")
+    },
+    .BuilderFreeze => sync(e, "builder_freeze", dst, ", i32 ${a[0]}"),
+    .SliceBorrow => sync(e, "slice_borrow", dst, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}"),
+    .SliceOp(op) => sync_op(e, "slice_op", dst, op, a, span),
+    .CellNew => sync(e, "cell_new", dst, ", i32 ${a[0]}"),
+    .CellGet => sync(e, "cell_get", dst, ", i32 ${a[0]}"),
+    .CellSet => sync(e, "cell_set", dst, ", i32 ${a[0]}, i32 ${a[1]}"),
+    .ClosureMake(name) => sync(e, "closure_make", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}"),
+    .CallDirect(name) => {
+      match e.fast_fns.get(name) {
+        .Some(info) if !e.ctfe_reachable && ins.ty == info.ret_ty && fast_args_match(e.slot_types, a, info.param_tys) => {
+          let k = fresh(e)
+          e.body.push("  %fc.allow.${k} = call i32 @keel_fast_call_ok(ptr %rt, ptr %frame, i32 ${info.max_depth})${e.loc}\n  %fc.go.${k} = icmp ne i32 %fc.allow.${k}, 0${e.loc}\n  br i1 %fc.go.${k}, label %fc.try.${k}, label %fc.slow.${k}${e.loc}\nfc.try.${k}:\n")
+          let arg_strs = List[String].build { out =>
+            let mut i = 0
+            while i < a.len {
+              let w = load_word(e, a[i], 1)
+              out.push("i64 ${w}")
+              i = i + 1
+            }
+          }
+          e.body.push("  %fc.res.${k} = call fastcc { i32, i64 } @${info.symbol}(${arg_strs.join(", ")})${e.loc}\n")
+          e.body.push("  %fc.st.${k} = extractvalue { i32, i64 } %fc.res.${k}, 0${e.loc}\n  %fc.ok.${k} = icmp eq i32 %fc.st.${k}, 0${e.loc}\n  br i1 %fc.ok.${k}, label %fc.fast.${k}, label %fc.slow.${k}${e.loc}\nfc.fast.${k}:\n")
+          e.body.push("  %fc.val.${k} = extractvalue { i32, i64 } %fc.res.${k}, 1${e.loc}\n")
+          scalar_word(e, dst, scalar_tag(info.ret_ty), "%fc.val.${k}")
+          e.body.push("  br label %fc.join.${k}${e.loc}\nfc.slow.${k}:\n")
+          suspend(e, "call_direct", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", span)
+          e.body.push("  br label %fc.join.${k}${e.loc}\nfc.join.${k}:\n")
+        },
+        _ => suspend(e, "call_direct", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", span)
+      }
+    },
+    .CallIndirect => suspend(e, "call_indirect", dst, slots(e, a), span),
+    .EvidenceMake(owner) => sync(e, "evidence_make", dst, named_args(e, owner, a)),
+    .CallWitness(name) => suspend(e, "call_witness", dst, named_args(e, name, a), span),
+    .DeferPush => sync(e, "defer_push", dst, ", i32 ${a[0]}"),
+    .DeferRun => suspend(e, "defer_run", dst, "", span),
+    .RecoverEnter(label) => {
+      let handler = block(e, label)
+      sync(e, "recover_enter", dst, ", i32 ${handler.pc}, i32 ${handler.params[0]}")
+    },
+    .RecoverExit => sync(e, "recover_exit", dst, ""),
+    .Panic => sync(e, "panic", a[0], ", i32 ${span}"),
+    .Trace => sync(e, "trace", dst, ", i32 ${a[0]}"),
+    .RefEq => sync(e, "ref_eq", dst, ", i32 ${a[0]}, i32 ${a[1]}"),
+    .IoOp(op) => sync_op(e, "io_op", dst, op, a, span),
+    .AsyncIoOp(op) => suspend(e, "async_io_op", dst, named_args(e, op, a), span),
+    .AtomicOp(op) => sync_op(e, "atomic_op", dst, op, a, span),
+    .MutexOp(op) => suspend(e, "mutex_op", dst, named_args(e, op, a), span),
+    .ChannelOp(op) => suspend(e, "channel_op", dst, named_args(e, op, a), span),
+    .TaskOp(op) => suspend(e, "task_op", dst, named_args(e, op, a), span),
+    .AsyncSpawn => sync(e, "async_spawn", dst, ", i32 ${a[0]}, i32 ${span}"),
+    .AsyncAwait => suspend(e, "async_await", dst, ", i32 ${a[0]}", span),
+    .AsyncScope => suspend(e, "async_scope", dst, ", i32 ${a[0]}", span),
+    .ParMap => suspend(e, "par_map", dst, ", i32 ${a[0]}, i32 ${a[1]}", span),
+    .ParReduce => suspend(e, "par_reduce", dst, ", i32 ${a[0]}, i32 ${a[1]}", span)
+  }
+}
+
+// Parallel edge move inlined directly in LLVM IR so Clang -O2 mem2reg/LICM can
+// keep scalar loop induction variables in registers while preserving permutations.
+fn jump(e: Emitter, edge: ir.Edge) -> Unit / Mut {
+  let dst = block(e, edge.label).params
+  if dst.len != edge.args.len { panic("mismatched edge arity") }
+  if dst.len > 0 {
+    let k = fresh(e)
+    let mut i = 0
+    while i < dst.len {
+      if edge.args[i] != dst[i] {
+        e.body.push("  %ep.s.${k}.${i} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${edge.args[i]}${e.loc}\n")
+        e.body.push("  %ev.${k}.${i} = load %KeelVal, ptr %ep.s.${k}.${i}, align 8${e.loc}\n")
+      }
+      i = i + 1
+    }
+    let mut j = 0
+    while j < dst.len {
+      if edge.args[j] != dst[j] {
+        e.body.push("  %ep.d.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst[j]}${e.loc}\n")
+        e.body.push("  store %KeelVal %ev.${k}.${j}, ptr %ep.d.${k}.${j}, align 8${e.loc}\n")
+      }
+      j = j + 1
+    }
+  }
+  e.body.push("  br label %bb_${edge.label}${e.loc}\n")
+}
+
+fn emit_term(e: Emitter, entry: Int, term: ir.Terminator) -> Unit / Mut = match term {
+  .Goto(edge) => jump(e, edge),
+  .Branch(v, yes, no) => {
+    let k = fresh(e)
+    e.body.push("  %bptr.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${v}, i32 1${e.loc}\n")
+    e.body.push("  %braw.${k} = load i64, ptr %bptr.${k}, align 8${e.loc}\n  %bcond.${k} = icmp ne i64 %braw.${k}, 0${e.loc}\n")
+    e.body.push("  br i1 %bcond.${k}, label %br_yes.${k}, label %br_no.${k}${e.loc}\nbr_yes.${k}:\n")
+    jump(e, yes)
+    e.body.push("br_no.${k}:\n")
+    jump(e, no)
+  },
+  .SwitchTag(v, cases, fallback) => {
+    cases.for_each(c => {
+      let k = fresh(e)
+      let sym = meta.intern_string(e.m, c.0)
+      e.body.push("  %teq.${k} = call i32 @keel_rt_tag_eq(ptr %frame, i32 ${v}, ptr ${sym})${e.loc}\n")
+      e.body.push("  %tok.${k} = icmp ne i32 %teq.${k}, 0${e.loc}\n  br i1 %tok.${k}, label %sw_arm.${k}, label %sw_next.${k}${e.loc}\nsw_arm.${k}:\n")
+      jump(e, c.1)
+      e.body.push("sw_next.${k}:\n")
+    })
+    jump(e, fallback)
+  },
+  .Return(v) => {
+    let k = fresh(e)
+    e.body.push("  %rsrc.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${v}${e.loc}\n")
+    e.body.push("  %rval.${k} = load %KeelVal, ptr %rsrc.${k}, align 8${e.loc}\n")
+    e.body.push("  %rdst.${k} = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3${e.loc}\n")
+    e.body.push("  store %KeelVal %rval.${k}, ptr %rdst.${k}, align 8${e.loc}\n  ret i32 ${abi.step_done}${e.loc}\n")
+  },
+  .TailSelf(args) => jump(e, ir.Edge(entry, args)),
+  .Unreachable => e.body.push("  unreachable${e.loc}\n")
+}
+
+fn is_fast_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TInt => true, .TFloat => true, .TBool => true, .TRune => true, _ => false
+}
+
+fn fast_args_match(st: Map[Int, ir.IrTy], args: List[Int], param_tys: List[ir.IrTy]) -> Bool / {} {
+  if args.len != param_tys.len { return false }
+  let mut i = 0
+  while i < args.len {
+    if !slot_is_in(st, args[i], param_tys[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn scalar_tag(ty: ir.IrTy) -> Int / {} = match ty {
+  .TInt => abi.val_int, .TFloat => abi.val_float, .TBool => abi.val_bool, .TRune => abi.val_rune,
+  _ => panic("not a fast scalar type")
+}
+
+fn fast_candidate(f: ir.Func, ctfe: Set[String], unit_names: Set[String]) -> Bool / {} {
+  if ctfe.contains(f.name) || f.effects.len > 0 || f.eff_params.len > 0 { return false }
+  if !is_fast_scalar(f.ret) { return false }
+  let mut p_ok = true
+  f.params.for_each(p => if !is_fast_scalar(p) { p_ok = false })
+  if !p_ok { return false }
+  let st = slot_types(f)
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if !is_fast_scalar(p.1) { ok = false })
+    b.code.for_each(ins => match ins.op {
+      .Lit(v) => match v {
+        .LInt(_) => unit, .LFloat(_) => unit, .LBool(_) => unit, .LRune(_) => unit,
+        _ => ok = false
+      },
+      .Unary(_) => if !inline_unary_in(st, ins) { ok = false },
+      .Binary(_) => if !inline_binary_in(st, ins) { ok = false },
+      .IntOp(_) => if !inline_int_op_in(st, ins) { ok = false },
+      .CallDirect(callee) => if !unit_names.contains(callee) || !is_fast_scalar(ins.ty) { ok = false },
+      _ => ok = false
+    })
+    match b.term {
+      .Goto(_) => unit, .Branch(_, _, _) => unit, .Return(_) => unit,
+      .TailSelf(_) => unit, .Unreachable => unit,
+      _ => ok = false
+    }
+  })
+  ok
+}
+
+// Compute strictly acyclic, bounded-depth (<= 4) DAG of pure scalar functions in this unit
+// eligible for unboxed internal fastcc companion emission (zero recursion -> zero stack overflow).
+pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String]) -> Map[String, FastFnInfo] / Mut {
+  let unit_names = Set[String].build { out => funcs.for_each(f => ignore(out.insert(f.name))) }
+  let cand = MutSet[String].new()
+  let st_by_name = MutMap[String, Map[Int, ir.IrTy]].new()
+  let mut idx = 0
+  while idx < funcs.len {
+    let f = funcs[idx]
+    if fast_candidate(f, ctfe, unit_names) {
+      ignore(cand.insert(f.name))
+      ignore(st_by_name.insert(f.name, slot_types(f)))
+    }
+    idx = idx + 1
+  }
+  // Iteratively verify candidates whose callees are already verified with matching
+  // parameter/return types and bounded DAG depth <= 4.
+  let verified_depth = MutMap[String, Int].new()
+  let verified_info = MutMap[String, FastFnInfo].new()
+  let mut progress = true
+  while progress {
+    progress = false
+    let mut i = 0
+    while i < funcs.len {
+      let f = funcs[i]
+      if cand.contains(f.name) && !verified_depth.contains(f.name) {
+        let st = match st_by_name.get(f.name) { .Some(m) => m, .None => slot_types(f) }
+        let mut all_callees_ok = true
+        let mut max_child = 0
+        f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+          .CallDirect(callee) => match (verified_depth.get(callee), verified_info.get(callee)) {
+            (.Some(cd), .Some(cinfo)) => {
+              if ins.ty != cinfo.ret_ty || !fast_args_match(st, ins.args, cinfo.param_tys) {
+                all_callees_ok = false
+              } else if cd > max_child {
+                max_child = cd
+              }
+            },
+            _ => all_callees_ok = false
+          },
+          _ => unit
+        }))
+        if all_callees_ok && max_child + 1 <= 4 {
+          let depth = max_child + 1
+          ignore(verified_depth.insert(f.name, depth))
+          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, depth)))
+          progress = true
+        }
+      }
+      i = i + 1
+    }
+  }
+  Map[String, FastFnInfo].build { out =>
+    let mut i = 0
+    while i < funcs.len {
+      let f = funcs[i]
+      match verified_info.get(f.name) {
+        .Some(info) => ignore(out.insert(f.name, info)),
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+}
+
+class FastCtx(body: MutList[String], blks: Map[Int, BlockInfo], mut tmp: Int)
+
+fn fast_fresh(c: FastCtx) -> Int / Mut {
+  let n = c.tmp
+  c.tmp = n + 1
+  n
+}
+
+fn fast_load(c: FastCtx, slot: Int) -> String / Mut {
+  let r = "%fl.${fast_fresh(c)}"
+  c.body.push("  ${r} = load i64, ptr %fs.${slot}, align 8\n")
+  r
+}
+
+fn fast_store(c: FastCtx, slot: Int, val: String) -> Unit / Mut {
+  c.body.push("  store i64 ${val}, ptr %fs.${slot}, align 8\n")
+}
+
+fn emit_fast_edge(c: FastCtx, edge: ir.Edge) -> Unit / Mut {
+  let edst = match c.blks.get(edge.label) { .Some(bi) => bi.params, .None => panic("missing block") }
+  let k = fast_fresh(c)
+  let mut i = 0
+  while i < edst.len {
+    if edge.args[i] != edst[i] {
+      c.body.push("  %fe.${k}.${i} = load i64, ptr %fs.${edge.args[i]}, align 8\n")
+    }
+    i = i + 1
+  }
+  let mut j = 0
+  while j < edst.len {
+    if edge.args[j] != edst[j] {
+      fast_store(c, edst[j], "%fe.${k}.${j}")
+    }
+    j = j + 1
+  }
+  c.body.push("  br label %fbb_${edge.label}\n")
+}
+
+pub fn emit_fast_companion(out: MutList[String], f: ir.Func, info: FastFnInfo,
+                           fast_fns: Map[String, FastFnInfo]) -> Unit / Mut {
+  let blks = index_blocks(f)
+  let st = slot_types(f)
+  let entry = match blks.get(f.entry) { .Some(b) => b, .None => panic("missing entry") }
+  let sc = compute_slot_count(f)
+  let c = FastCtx(MutList[String].new(), blks, 0)
+  let body = c.body
+  let p_decls = List[String].build { ps =>
+    let mut i = 0
+    while i < entry.params.len {
+      ps.push("i64 %fp.${i}")
+      i = i + 1
+    }
+  }
+  body.push("define internal fastcc { i32, i64 } @${info.symbol}(${p_decls.join(", ")}) nounwind {\nentry:\n")
+  let mut s = 0
+  while s < sc {
+    body.push("  %fs.${s} = alloca i64, align 8\n")
+    s = s + 1
+  }
+  let mut pi = 0
+  while pi < entry.params.len {
+    fast_store(c, entry.params[pi], "%fp.${pi}")
+    pi = pi + 1
+  }
+  body.push("  br label %fbb_${f.entry}\n")
+  f.blocks.for_each(b => {
+    body.push("fbb_${b.label}:\n")
+    b.code.for_each(ins => {
+      let dst = ins.dst
+      let a = ins.args
+      match ins.op {
+        .Lit(v) => {
+          let bits = match v {
+            .LInt(n) => n, .LFloat(fb) => fb, .LBool(bv) => if bv { 1 } else { 0 }, .LRune(r) => r,
+            _ => 0
+          }
+          fast_store(c, dst, "${bits}")
+        },
+        .Unary(op) => {
+          let x = fast_load(c, a[0])
+          let k = fast_fresh(c)
+          if op == "-" && ins.ty == ir.IrTy.TFloat {
+            body.push("  %fa.${k} = bitcast i64 ${x} to double\n  %fn.${k} = fneg double %fa.${k}\n  %fb.${k} = bitcast double %fn.${k} to i64\n")
+            fast_store(c, dst, "%fb.${k}")
+          } else {
+            body.push("  %fu.${k} = xor i64 ${x}, ${if op == "!" { "1" } else { "-1" }}\n")
+            fast_store(c, dst, "%fu.${k}")
+          }
+        },
+        .Binary(op) => {
+          let x = fast_load(c, a[0])
+          let y = fast_load(c, a[1])
+          let k = fast_fresh(c)
+          if two_slots_in(st, a, ir.IrTy.TFloat) {
+            body.push("  %fx.${k} = bitcast i64 ${x} to double\n  %fy.${k} = bitcast i64 ${y} to double\n")
+            if ins.ty == ir.IrTy.TFloat {
+              let fi = match op { "+" => "fadd", "-" => "fsub", "*" => "fmul", _ => "fdiv" }
+              body.push("  %fr.${k} = ${fi} double %fx.${k}, %fy.${k}\n  %fb.${k} = bitcast double %fr.${k} to i64\n")
+              fast_store(c, dst, "%fb.${k}")
+            } else {
+              let fp = match op { "==" => "oeq", "!=" => "une", "<" => "olt", "<=" => "ole", ">" => "ogt", _ => "oge" }
+              body.push("  %fc.${k} = fcmp ${fp} double %fx.${k}, %fy.${k}\n  %fcb.${k} = zext i1 %fc.${k} to i64\n")
+              fast_store(c, dst, "%fcb.${k}")
+            }
+          } else if op == "+" || op == "-" || op == "*" {
+            let intr = if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }
+            body.push("  %fo.${k} = call { i64, i1 } @llvm.${intr}.with.overflow.i64(i64 ${x}, i64 ${y})\n  %fov.${k} = extractvalue { i64, i1 } %fo.${k}, 0\n  %fof.${k} = extractvalue { i64, i1 } %fo.${k}, 1\n  br i1 %fof.${k}, label %fdeopt.${k}, label %fok.${k}\nfdeopt.${k}:\n  ret { i32, i64 } { i32 1, i64 0 }\nfok.${k}:\n")
+            fast_store(c, dst, "%fov.${k}")
+          } else if op == "/" || op == "%" {
+            let inst = if op == "/" { "sdiv" } else { "srem" }
+            body.push("  %fnz.${k} = icmp ne i64 ${y}, 0\n  %fmn.${k} = icmp eq i64 ${x}, -9223372036854775808\n  %fn1.${k} = icmp eq i64 ${y}, -1\n  %fdv.${k} = and i1 %fmn.${k}, %fn1.${k}\n  %fdn.${k} = xor i1 %fdv.${k}, true\n  %fdo.${k} = and i1 %fnz.${k}, %fdn.${k}\n  br i1 %fdo.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n  ret { i32, i64 } { i32 1, i64 0 }\nfok.${k}:\n  %fq.${k} = ${inst} i64 ${x}, ${y}\n")
+            fast_store(c, dst, "%fq.${k}")
+          } else if op == "<<" || op == ">>" || op == ">>>" {
+            let inst = if op == "<<" { "shl" } else if op == ">>" { "ashr" } else { "lshr" }
+            body.push("  %fsh.${k} = icmp ult i64 ${y}, 64\n  br i1 %fsh.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n  ret { i32, i64 } { i32 1, i64 0 }\nfok.${k}:\n  %fsv.${k} = ${inst} i64 ${x}, ${y}\n")
+            fast_store(c, dst, "%fsv.${k}")
+          } else if op == "&" || op == "|" || op == "^" {
+            let inst = if op == "&" { "and" } else if op == "|" { "or" } else { "xor" }
+            body.push("  %fb.${k} = ${inst} i64 ${x}, ${y}\n")
+            fast_store(c, dst, "%fb.${k}")
+          } else if op == "&&" || op == "||" {
+            let pred = if op == "&&" { "and" } else { "or" }
+            body.push("  %fbx.${k} = icmp ne i64 ${x}, 0\n  %fby.${k} = icmp ne i64 ${y}, 0\n  %fbb.${k} = ${pred} i1 %fbx.${k}, %fby.${k}\n  %fbr.${k} = zext i1 %fbb.${k} to i64\n")
+            fast_store(c, dst, "%fbr.${k}")
+          } else {
+            let pred = match op { "==" => "eq", "!=" => "ne", "<" => "slt", "<=" => "sle", ">" => "sgt", _ => "sge" }
+            body.push("  %fc.${k} = icmp ${pred} i64 ${x}, ${y}\n  %fcr.${k} = zext i1 %fc.${k} to i64\n")
+            fast_store(c, dst, "%fcr.${k}")
+          }
+        },
+        .IntOp(op) => {
+          let x = fast_load(c, a[0])
+          let k = fast_fresh(c)
+          if op == "to_float" {
+            body.push("  %fi.${k} = sitofp i64 ${x} to double\n  %fb.${k} = bitcast double %fi.${k} to i64\n")
+            fast_store(c, dst, "%fb.${k}")
+          } else if op == "wrapping_neg" {
+            body.push("  %fn.${k} = sub i64 0, ${x}\n")
+            fast_store(c, dst, "%fn.${k}")
+          } else {
+            let y = fast_load(c, a[1])
+            if op == "shl" || op == "shr" || op == "shr_unsigned" {
+              let inst = if op == "shl" { "shl" } else if op == "shr" { "ashr" } else { "lshr" }
+              body.push("  %fsh.${k} = icmp ult i64 ${y}, 64\n  br i1 %fsh.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n  ret { i32, i64 } { i32 1, i64 0 }\nfok.${k}:\n  %fsv.${k} = ${inst} i64 ${x}, ${y}\n")
+              fast_store(c, dst, "%fsv.${k}")
+            } else if op == "rotl" || op == "rotr" {
+              let intr = if op == "rotl" { "fshl" } else { "fshr" }
+              body.push("  %fr.${k} = call i64 @llvm.${intr}.i64(i64 ${x}, i64 ${x}, i64 ${y})\n")
+              fast_store(c, dst, "%fr.${k}")
+            } else {
+              let rhs = if op == "wrapping_shl" || op == "wrapping_shr" || op == "wrapping_ushr" {
+                body.push("  %fm.${k} = and i64 ${y}, 63\n")
+                "%fm.${k}"
+              } else { y }
+              let inst = match op {
+                "wrapping_add" => "add", "wrapping_sub" => "sub", "wrapping_mul" => "mul",
+                "bit_and" => "and", "bit_or" => "or", "bit_xor" => "xor",
+                "wrapping_shl" => "shl", "wrapping_shr" => "ashr", _ => "lshr"
+              }
+              body.push("  %fw.${k} = ${inst} i64 ${x}, ${rhs}\n")
+              fast_store(c, dst, "%fw.${k}")
+            }
+          }
+        },
+        .CallDirect(callee) => {
+          let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee ${callee}") }
+          let cargs = List[String].build { ca =>
+            let mut i = 0
+            while i < a.len {
+              ca.push("i64 ${fast_load(c, a[i])}")
+              i = i + 1
+            }
+          }
+          let k = fast_fresh(c)
+          body.push("  %fc.${k} = call fastcc { i32, i64 } @${cinfo.symbol}(${cargs.join(", ")})\n  %fcs.${k} = extractvalue { i32, i64 } %fc.${k}, 0\n  %fco.${k} = icmp eq i32 %fcs.${k}, 0\n  br i1 %fco.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n  ret { i32, i64 } { i32 1, i64 0 }\nfok.${k}:\n  %fcv.${k} = extractvalue { i32, i64 } %fc.${k}, 1\n")
+          fast_store(c, dst, "%fcv.${k}")
+        },
+        _ => panic("unexpected op in fast companion")
+      }
+    })
+    match b.term {
+      .Goto(edge) => emit_fast_edge(c, edge),
+      .Branch(v, yes, no) => {
+        let bv = fast_load(c, v)
+        let k = fast_fresh(c)
+        body.push("  %fbr.${k} = icmp ne i64 ${bv}, 0\n  br i1 %fbr.${k}, label %fyes.${k}, label %fno.${k}\nfyes.${k}:\n")
+        emit_fast_edge(c, yes)
+        body.push("fno.${k}:\n")
+        emit_fast_edge(c, no)
+      },
+      .Return(v) => {
+        let rv = fast_load(c, v)
+        let k = fast_fresh(c)
+        body.push("  %fret.${k} = insertvalue { i32, i64 } { i32 0, i64 0 }, i64 ${rv}, 1\n  ret { i32, i64 } %fret.${k}\n")
+      },
+      .TailSelf(args) => emit_fast_edge(c, ir.Edge(f.entry, args)),
+      .Unreachable => body.push("  unreachable\n"),
+      _ => panic("unexpected term in fast companion")
+    }
+  })
+  body.push("}\n\n")
+  out.push(body.snapshot().join(""))
+}
+
+pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+             id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
+             resolver: Option[UnitResolver], ctfe_reachable: Bool,
+             fast_fns: Map[String, FastFnInfo]) -> meta.FnMeta / Mut {
+  let (linkage, symbol) = match resolver {
+    .None => ("internal", "keel_fn_${id}"),
+    .Some(r) => (r.linkage, r.symbol)
+  }
+  let scope: Option[(dwarf.Debug, dwarf.FnScope)] = match dbg {
+    .None => .None,
+    .Some(d) => .Some((d, dwarf.declare_subprogram(d, f.name, linkage == "internal", dwarf.first_real_span(f))))
+  }
+  let (attr, zero) = match scope {
+    .None => ("", ""),
+    .Some((_, sc)) => (dwarf.sp_attr(sc), dwarf.zero_dbg(sc))
+  }
+  let e = Emitter(m, index_blocks(f), slot_types(f), MutList[String].new(), f.blocks.len, 0,
+                  resolver, scope, "", ctfe_reachable, fast_fns)
+  let entry = block(e, f.entry)
+  let spans = term_spans(f)
+  f.blocks.for_each(b => {
+    e.body.push("bb_${b.label}:\n")
+    b.code.for_each(ins => emit_instr(e, ins))
+    let at = match spans.get(b.label) {
+      .Some(sp) => sp, .None => diag.no_span()
+    }
+    locate(e, at)
+    if e.ctfe_reachable { ignore(tick(e, at)) }
+    emit_term(e, f.entry, b.term)
+  })
+
+  let fn_out = MutList[String].new()
+  fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame)${attr} {\nentry:\n")
+  match resolver {
+    .Some(r) => fn_out.push("  %keel.span_base = load i32, ptr @${r.reloc_sym}, align 4${zero}\n"),
+    .None => unit
+  }
+  fn_out.push("  %pc.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 0${zero}\n")
+  fn_out.push("  %pc = load i32, ptr %pc.ptr, align 4${zero}\n")
+  fn_out.push("  %slots.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 2${zero}\n")
+  fn_out.push("  %slots = load ptr, ptr %slots.ptr, align ${cfg.ptr_bits / 8}${zero}\n")
+  fn_out.push("  switch i32 %pc, label %invalid_pc [\n")
+  let mut pc = 0
+  while pc < f.blocks.len {
+    fn_out.push("    i32 ${pc}, label %bb_${f.blocks[pc].label}\n")
+    pc = pc + 1
+  }
+  while pc < e.next_pc {
+    fn_out.push("    i32 ${pc}, label %resume_${pc}\n")
+    pc = pc + 1
+  }
+  fn_out.push("  ]${zero}\ninvalid_pc:\n  ret i32 ${abi.step_panicked}${zero}\n")
+  fn_out.push(e.body.snapshot().join(""))
+  fn_out.push("}\n\n")
+  out.push(fn_out.snapshot().join(""))
+  meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc)
+}
+
+pub fn emit_func_with(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+             id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
+             resolver: Option[UnitResolver], ctfe_reachable: Bool) -> meta.FnMeta / Mut =
+  emit_func_with_fast(out, cfg, m, id, f, dbg, resolver, ctfe_reachable, Map[String, FastFnInfo].build { _ => unit })
+
+// Intern while lowering, then place the complete constant pools before the
+// functions. Emit in program order throughout, independent of lookup tables.
+// INV-007/INV-014: LLVM emission accepts only sealed `ir_validate.Verified`.
+pub fn emit_program_bytes_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> Bytes / Mut {
+  let p = validator.program(v)
+  emit_bytes(cfg, p, meta.create_with_root(p, root), .ModeExe, .None)
+}
+
+pub fn debug_context(debug: Bool, funcs: List[ir.Func]) -> Option[dwarf.Debug] / {IO, Mut} =
+  if debug { .Some(dwarf.create(dwarf.first_real_source(funcs))) } else { .None }
+
+pub fn emit_program_with_options(cfg: abi.TargetConfig, v: validator.Verified,
+                                 debug: Bool, mode: meta.Mode) -> String / {IO, Mut} {
+  let p = validator.program(v)
+  let dbg = debug_context(debug, p.functions)
+  match emit_bytes(cfg, p, meta.create_exact(p), mode, dbg).to_string() {
+    .Ok(s) => s, .Err(e) => panic(e)
+  }
+}
+
+fn emit_bytes(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mode: meta.Mode,
+              dbg: Option[dwarf.Debug]) -> Bytes / Mut {
+  let code = MutList[String].new()
+  let fns = MutList[meta.FnMeta].new()
+  let ctfe = const_reachable(p)
+  let fast_fns = match dbg {
+    .None => plan_fast_fns(p.functions, ctfe),
+    .Some(_) => Map[String, FastFnInfo].build { _ => unit }
+  }
+  p.functions.for_each(f => match fast_fns.get(f.name) {
+    .Some(info) => emit_fast_companion(code, f, info, fast_fns),
+    .None => unit
+  })
+  p.functions.for_each(f => fns.push(emit_func_with_fast(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns)))
+  let header = MutList[String].new()
+  abi.emit_header_with_intrinsics(header, cfg, needs_scalar_intrinsics(p, ctfe))
+  meta.emit_globals_with(header, m, p, fns.snapshot(), cfg, mode, .None)
+  match dbg { .Some(d) => dwarf.emit_metadata(code, d), .None => unit }
+  let hdr_parts = header.snapshot()
+  let code_parts = code.snapshot()
+  Bytes.build { buf =>
+    hdr_parts.for_each(part => buf.push_string(part))
+    code_parts.for_each(part => buf.push_string(part))
+  }
+}
+
+pub fn emit_program_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> String / Mut =
+  match emit_program_bytes_with_root(cfg, v, root).to_string() {
+    .Ok(s) => s,
+    .Err(e) => panic(e)
+  }
+
+pub fn emit_program(cfg: abi.TargetConfig, v: validator.Verified) -> String / Mut =
+  emit_program_with_root(cfg, v, "")

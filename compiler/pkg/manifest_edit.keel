@@ -1,0 +1,331 @@
+package keel_compiler version "1.0.0"
+module pkg.manifest_edit
+
+import module pkg.manifest
+import module pkg.semver
+import module pkg.text
+
+pub enum DepEdit {
+  EditPath(path: String),
+  EditBuiltin(name: String),
+  EditGit(url: String, rev: Option[String], tag: Option[String],
+          branch: Option[String], version: Option[String], subdir: Option[String])
+}
+
+pub fn toml_string(s: String) -> String / {} {
+  let raw = s.bytes()
+  let bytes = Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      match c {
+        34 => { out.push_byte(92); out.push_byte(34) },
+        92 => { out.push_byte(92); out.push_byte(92) },
+        10 => { out.push_byte(92); out.push_byte(110) },
+        13 => { out.push_byte(92); out.push_byte(114) },
+        9 => { out.push_byte(92); out.push_byte(116) },
+        _ => out.push_byte(c)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  }
+  text.decode(bytes)
+}
+
+fn dep_value(spec: DepEdit) -> String / {} = match spec {
+  .EditPath(path) => "{ path = ${toml_string(path)} }",
+  .EditBuiltin(name) => "{ builtin = ${toml_string(name)} }",
+  .EditGit(url, rev, tag, branch, version, subdir) => {
+    let fields = List[String].build { out =>
+      out.push("git = ${toml_string(url)}")
+      match rev { .Some(v) => out.push("rev = ${toml_string(v)}"), .None => () }
+      match tag { .Some(v) => out.push("tag = ${toml_string(v)}"), .None => () }
+      match branch { .Some(v) => out.push("branch = ${toml_string(v)}"), .None => () }
+      match version { .Some(v) => out.push("version = ${toml_string(v)}"), .None => () }
+      match subdir { .Some(v) => out.push("subdir = ${toml_string(v)}"), .None => () }
+    }
+    "{ ${fields.join(", ")} }"
+  }
+}
+
+fn has_crlf(src: String) -> Bool / {} {
+  let b = src.bytes()
+  let mut i = 0
+  while i + 1 < b.len {
+    if b[i] == 13 && b[i + 1] == 10 { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn strip_comment(line: String) -> String / {} {
+  let raw = line.bytes()
+  let mut i = 0
+  let mut quoted = false
+  while i < raw.len {
+    if raw[i] == 34 { quoted = !quoted }
+    else if quoted && raw[i] == 92 { i = i + 1 }
+    else if !quoted && raw[i] == 35 { return text.decode(raw[0..<i]) }
+    i = i + 1
+  }
+  line
+}
+
+fn trim_ws(s: String) -> String / {} {
+  let raw = s.bytes()
+  let mut a = 0
+  let mut z = raw.len
+  while a < z && (raw[a] == 32 || raw[a] == 9 || raw[a] == 13 || raw[a] == 10 || raw[a] == 12) { a = a + 1 }
+  while z > a && (raw[z - 1] == 32 || raw[z - 1] == 9 || raw[z - 1] == 13 || raw[z - 1] == 10 || raw[z - 1] == 12) { z = z - 1 }
+  text.decode(raw[a..<z])
+}
+
+fn split_lines(src: String) -> (List[String], Bool) / {} {
+  let crlf = has_crlf(src)
+  let b = src.bytes()
+  let trailing_nl = b.len > 0 && b[b.len - 1] == 10
+  let mut end = b.len
+  if trailing_nl {
+    end = end - 1
+    if crlf && end > 0 && b[end - 1] == 13 { end = end - 1 }
+  }
+  if end == 0 && !trailing_nl { return ([], false) }
+  let raw_lines = text.split(text.decode(b[0..<end]), 10)
+  let lines = raw_lines.map(raw => {
+    let rb = raw.bytes()
+    if crlf && rb.len > 0 && rb[rb.len - 1] == 13 { text.decode(rb[0..<(rb.len - 1)]) }
+    else { raw }
+  })
+  (lines, trailing_nl)
+}
+
+fn join_lines(eol: String, trailing_nl: Bool, lines: List[String]) -> String / {} {
+  let body = lines.join(eol)
+  if trailing_nl && body != "" { body.concat(eol) } else { body }
+}
+
+fn section_of(line: String) -> Option[String] / {} {
+  let stripped = trim_ws(strip_comment(line))
+  let b = stripped.bytes()
+  if b.len >= 2 && b[0] == 91 && b[b.len - 1] == 93 {
+    .Some(text.decode(b[1..<(b.len - 1)]))
+  } else { .None }
+}
+
+fn key_of(line: String) -> Option[String] / {} {
+  let stripped = strip_comment(line)
+  let b = stripped.bytes()
+  let mut i = 0
+  while i < b.len && b[i] != 61 { i = i + 1 }
+  if i == b.len { return .None }
+  let k = trim_ws(text.decode(b[0..<i]))
+  if k == "" { .None } else { .Some(k) }
+}
+
+fn round_trip(src: String) -> Result[String, String] / {} =
+  match manifest.parse("<manifest_edit>", src) {
+    .Ok(_) => .Ok(src),
+    .Err(d) => .Err("edited manifest is invalid (${d.message})")
+  }
+
+fn is_alpha(c: Int) -> Bool / {} = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+fn is_alnum(c: Int) -> Bool / {} = is_alpha(c) || (c >= 48 && c <= 57)
+
+fn valid_segment(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 || !is_alpha(b[0]) { return false }
+  let mut i = 1
+  while i < b.len { if !is_alnum(b[i]) { return false }; i = i + 1 }
+  true
+}
+
+fn validate_value(key: String, value: String) -> Result[Unit, String] / {} = match key {
+  "name" => if value == "" { .Err("package.name must not be empty") } else { .Ok(unit) },
+  "src_dir" => if value == "" { .Err("package.src_dir must not be empty") } else { .Ok(unit) },
+  "version" => match semver.parse_version(value) {
+    .Ok(_) => .Ok(unit),
+    .Err(msg) => .Err("invalid version \"${value}\": ${msg}")
+  },
+  "entry" => {
+    let segs = text.split(value, 46)
+    let mut i = 0
+    while i < segs.len {
+      if !valid_segment(segs[i]) { return .Err("invalid dotted module name for package.entry: ${value}") }
+      i = i + 1
+    }
+    .Ok(unit)
+  },
+  "lib" => {
+    let segs = text.split(value, 46)
+    let mut i = 0
+    while i < segs.len {
+      if !valid_segment(segs[i]) { return .Err("invalid dotted module name for package.lib: ${value}") }
+      i = i + 1
+    }
+    .Ok(unit)
+  },
+  _ => .Err("unsupported package field ${key}")
+}
+
+fn has_key(lines: List[String], section_name: String, name: String) -> Bool / {} {
+  let mut in_section = false
+  let mut i = 0
+  while i < lines.len {
+    match section_of(lines[i]) {
+      .Some(sec) => { in_section = sec == section_name },
+      .None => if in_section && key_of(lines[i]) == .Some(name) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn has_section(lines: List[String], section_name: String) -> Bool / {} {
+  let mut i = 0
+  while i < lines.len {
+    if section_of(lines[i]) == .Some(section_name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn upsert_in_section(lines: List[String], target_section: String, key: String,
+                     assignment: String) -> Result[List[String], String] / {} {
+  if has_key(lines, target_section, key) {
+    let updated = List[String].build { out =>
+      let mut in_sec = false
+      let mut replaced = false
+      let mut i = 0
+      while i < lines.len {
+        let line = lines[i]
+        match section_of(line) {
+          .Some(sec) => { in_sec = sec == target_section; out.push(line) },
+          .None => if !replaced && in_sec && key_of(line) == .Some(key) {
+            out.push(assignment)
+            replaced = true
+          } else { out.push(line) }
+        }
+        i = i + 1
+      }
+    }
+    return .Ok(updated)
+  }
+  if !has_section(lines, target_section) { return .Err("missing [${target_section}] table") }
+  let updated = List[String].build { out =>
+    let mut i = 0
+    let mut in_sec = false
+    let mut inserted = false
+    let mut sec_start = 0
+    let mut sec_end = 0
+    while i < lines.len {
+      let line = lines[i]
+      match section_of(line) {
+        .Some(sec) => {
+          if in_sec {
+            let mut trim_end = sec_end
+            while trim_end > sec_start && trim_ws(lines[trim_end - 1]) == "" { trim_end = trim_end - 1 }
+            let mut k = sec_start
+            while k < trim_end { out.push(lines[k]); k = k + 1 }
+            out.push(assignment)
+            while k < sec_end { out.push(lines[k]); k = k + 1 }
+            in_sec = false
+            inserted = true
+          }
+          out.push(line)
+          if !inserted && sec == target_section {
+            in_sec = true
+            sec_start = i + 1
+            sec_end = i + 1
+          }
+        },
+        .None => if in_sec { sec_end = i + 1 } else { out.push(line) }
+      }
+      i = i + 1
+    }
+    if in_sec {
+      let mut trim_end = sec_end
+      while trim_end > sec_start && trim_ws(lines[trim_end - 1]) == "" { trim_end = trim_end - 1 }
+      let mut k = sec_start
+      while k < trim_end { out.push(lines[k]); k = k + 1 }
+      out.push(assignment)
+      while k < sec_end { out.push(lines[k]); k = k + 1 }
+    }
+  }
+  .Ok(updated)
+}
+
+pub fn set_package_field(src: String, key: String, value: String) -> Result[String, String] / {} {
+  validate_value(key, value)?
+  let eol = if has_crlf(src) { "\r\n" } else { "\n" }
+  let (lines, trailing_nl) = split_lines(src)
+  let assignment = "${key} = ${toml_string(value)}"
+  let updated = upsert_in_section(lines, "package", key, assignment)?
+  round_trip(join_lines(eol, trailing_nl, updated))
+}
+
+pub fn upsert_dep(src: String, dev: Bool, name: String, spec: DepEdit) -> Result[String, String] / {} {
+  if name == "" { return .Err("empty dependency name") }
+  let eol = if has_crlf(src) { "\r\n" } else { "\n" }
+  let (lines, trailing_nl) = split_lines(src)
+  let target = if dev { "dev-dependencies" } else { "dependencies" }
+  let other = if dev { "dependencies" } else { "dev-dependencies" }
+  if has_key(lines, other, name) {
+    return .Err("dependency ${name} already exists in [${other}]; remove it first (or omit/pass --dev)")
+  }
+  let assignment = "${name} = ${dep_value(spec)}"
+  let updated: List[String] = if has_section(lines, target) {
+    match upsert_in_section(lines, target, name, assignment) {
+      .Ok(l) => l,
+      .Err(_) => lines
+    }
+  } else {
+    List[String].build { out =>
+      lines.for_each(l => out.push(l))
+      if lines.len > 0 && trim_ws(lines[lines.len - 1]) != "" { out.push("") }
+      out.push("[${target}]")
+      out.push(assignment)
+    }
+  }
+  round_trip(join_lines(eol, trailing_nl || src == "", updated))
+}
+
+pub fn remove_dep(src: String, dev: Bool, name: String) -> Result[String, String] / {} {
+  let eol = if has_crlf(src) { "\r\n" } else { "\n" }
+  let (lines, trailing_nl) = split_lines(src)
+  let target = if dev { "dev-dependencies" } else { "dependencies" }
+  if !has_section(lines, target) { return .Err("dependency table not found: [${target}]") }
+  let mut found = false
+  let updated = List[String].build { out =>
+    let mut in_target = false
+    let mut i = 0
+    while i < lines.len {
+      let line = lines[i]
+      match section_of(line) {
+        .Some(sec) => { in_target = sec == target; out.push(line) },
+        .None => if !found && in_target && key_of(line) == .Some(name) {
+          found = true
+        } else { out.push(line) }
+      }
+      i = i + 1
+    }
+  }
+  if !found { return .Err("dependency not found: ${name}") }
+  round_trip(join_lines(eol, trailing_nl, updated))
+}
+
+pub fn render_starter_manifest(name: String, version: String, is_lib: Bool, include_std: Bool) -> String / {} {
+  let parts = List[String].build { out =>
+    out.push("[package]")
+    out.push("name = ${toml_string(name)}")
+    out.push("version = ${toml_string(version)}")
+    if is_lib { out.push("lib = \"lib\"") }
+    if include_std {
+      out.push("")
+      out.push("[dependencies]")
+      out.push("std = { builtin = \"std\" }")
+    }
+  }
+  parts.join("\n").concat("\n")
+}

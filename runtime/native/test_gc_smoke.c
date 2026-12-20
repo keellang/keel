@@ -1,0 +1,2017 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "keel_rt_internal.h"
+#include "keel_cabi.h"
+
+static int g_checks = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        exit(1); \
+    } \
+    g_checks++; \
+} while (0)
+
+/* ============================================================================
+ * 1. Float Formatting Exact Parity Tests
+ * ============================================================================ */
+
+static void check_float_eq(double f, const char *expected) {
+    char buf[64];
+    keel_format_float(f, buf, sizeof(buf));
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "FAIL float_fmt: expected '%s', got '%s'\n", expected, buf);
+        exit(1);
+    }
+    g_checks++;
+}
+
+static void test_float_formatting(void) {
+    double pos_zero = 0.0;
+    double neg_zero = -0.0;
+    double nan_val = pos_zero / pos_zero;
+    double pos_inf = 1.0 / pos_zero;
+    double neg_inf = -1.0 / pos_zero;
+
+    check_float_eq(pos_zero, "0.");
+    check_float_eq(neg_zero, "-0.");
+    check_float_eq(nan_val, "NaN");
+    check_float_eq(pos_inf, "+inf");
+    check_float_eq(neg_inf, "-inf");
+    check_float_eq(1e-6, "1e-06");
+    check_float_eq(1e-5, "1e-05");
+    check_float_eq(1e-4, "0.0001");
+    check_float_eq(0.125, "0.125");
+    check_float_eq(0.1, "0.1");
+    check_float_eq(3.141592653589793, "3.14159265359");
+    check_float_eq(1e20, "1e+20");
+    check_float_eq(123456789012.0, "123456789012.");
+    check_float_eq(1e12, "1e+12");
+    check_float_eq(1e11, "100000000000.");
+    check_float_eq(-42.5, "-42.5");
+    check_float_eq(5e-324, "4.94065645841e-324");
+    check_float_eq(1.7976931348623157e+308, "1.79769313486e+308");
+}
+
+/* ============================================================================
+ * 2. Generational GC Tests: Minor GC, Write Barrier, Major Mark-Sweep
+ * ============================================================================ */
+
+static const char *const k_box_fields[] = { "val" };
+static const KeelSchema k_gc_schemas[] = {
+    { "Box", KEEL_SCHEMA_CLASS, 1, k_box_fields }
+};
+
+static int32_t fn_gc_stress(KeelRt *rt, KeelFrame *f) {
+    /* slots:
+     * 0: Class Box (will become OLD)
+     * 1: Cell (will become OLD)
+     * 2: MutList (will become OLD)
+     * 3: MutMap (will become OLD)
+     * 4: tmp / key
+     * 5: tmp / val
+     * 6: alias of Box (for ref_eq across minor GC)
+     * 7: result
+     */
+    f->hdr.slots[4] = keel_val_int(1);
+    int32_t c_args[1] = { 4 };
+    CHECK(keel_rt_construct(rt, f, 0, 0, c_args, 1) == KEEL_OK, "construct Box");
+    f->hdr.slots[6] = f->hdr.slots[0]; /* alias */
+    CHECK(keel_rt_cell_new(rt, f, 1, 4) == KEEL_OK, "cell_new");
+    CHECK(keel_rt_collection_new(rt, f, 2, KEEL_LAYOUT_MUT_LIST) == KEEL_OK, "mut_list");
+    CHECK(keel_rt_collection_new(rt, f, 3, KEEL_LAYOUT_MUT_MAP) == KEEL_OK, "mut_map");
+
+    /* Allocate garbage strings to trigger minor GC and promote slots 0..3 to OLD gen */
+    for (int i = 0; i < 400; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "garbage-before-barrier-%d", i);
+        CHECK(keel_rt_lit_str(rt, f, 5, buf, (int32_t)strlen(buf)) == KEEL_OK, "garbage str");
+    }
+    CHECK(rt->gc_stats.minor_gcs > 0, "minor GC should have triggered");
+    CHECK(rt->gc_stats.promoted_objs > 0, "live objects should have been promoted");
+
+    /* Verify Box, Cell, MutList, MutMap are now in OLD gen */
+    CHECK((keel_val_as_obj(f->hdr.slots[0])->flags & KEEL_GC_OLD) != 0, "Box promoted to old gen");
+    CHECK((keel_val_as_obj(f->hdr.slots[1])->flags & KEEL_GC_OLD) != 0, "Cell promoted to old gen");
+    CHECK((keel_val_as_obj(f->hdr.slots[2])->flags & KEEL_GC_OLD) != 0, "MutList promoted to old gen");
+    CHECK((keel_val_as_obj(f->hdr.slots[3])->flags & KEEL_GC_OLD) != 0, "MutMap promoted to old gen");
+
+    /* Verify Ref_eq preserved across minor GC forwarding */
+    CHECK(keel_rt_ref_eq(rt, f, 7, 0, 6) == KEEL_OK, "ref_eq");
+    CHECK(f->hdr.slots[7].tag == KEEL_VAL_BOOL && f->hdr.slots[7].payload == 1, "Box alias identity preserved");
+
+    /* Allocate fresh YOUNG strings and store them ONLY into OLD containers (triggers write barriers!) */
+    uint64_t wb_before = rt->gc_stats.write_barriers;
+    CHECK(keel_rt_lit_str(rt, f, 5, "young-in-class", 14) == KEEL_OK, "young class str");
+    CHECK((keel_val_as_obj(f->hdr.slots[5])->flags & KEEL_GC_OLD) == 0, "str is young");
+    CHECK(keel_rt_field_set(rt, f, 7, 0, 5, "val", -1) == KEEL_OK, "class field_set");
+
+    CHECK(keel_rt_lit_str(rt, f, 5, "young-in-cell", 13) == KEEL_OK, "young cell str");
+    CHECK(keel_rt_cell_set(rt, f, 7, 1, 5) == KEEL_OK, "cell_set");
+
+    CHECK(keel_rt_lit_str(rt, f, 5, "young-in-list", 13) == KEEL_OK, "young list str");
+    int32_t push_args[2] = { 2, 5 };
+    CHECK(keel_rt_collection_op(rt, f, 7, "push", push_args, 2, -1, 0) == KEEL_OK, "mutlist push");
+
+    CHECK(keel_rt_lit_str(rt, f, 4, "k1", 2) == KEEL_OK, "young map key");
+    CHECK(keel_rt_lit_str(rt, f, 5, "young-in-map", 12) == KEEL_OK, "young map val");
+    int32_t ins_args[3] = { 3, 4, 5 };
+    CHECK(keel_rt_collection_op(rt, f, 7, "insert", ins_args, 3, -1, 0) == KEEL_OK, "mutmap insert");
+
+    /* Clear temporary slots 4 & 5 so the ONLY references to those young strings are from OLD objects! */
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    CHECK(rt->gc_stats.write_barriers > wb_before, "write barrier recorded old->young pointers");
+
+    /* Force another minor GC + overwrite nursery with fresh garbage */
+    keel_gc_minor(rt);
+    for (int i = 0; i < 100; i++) {
+        CHECK(keel_rt_lit_str(rt, f, 5, "overwrite-nursery-zzzzzzzzzzzz", 30) == KEEL_OK, "overwrite");
+    }
+    f->hdr.slots[5] = keel_val_unit();
+
+    /* Verify every single young object stored into OLD containers survived intact! */
+    CHECK(keel_rt_field_get(rt, f, 7, 0, "val", -1) == KEEL_OK, "read Box.val");
+    KeelObjString *s0 = (KeelObjString *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(s0 && s0->hdr.kind == KEEL_OBJ_STRING && strcmp(s0->data, "young-in-class") == 0, "class write barrier survived");
+
+    CHECK(keel_rt_cell_get(rt, f, 7, 1) == KEEL_OK, "read Cell");
+    KeelObjString *s1 = (KeelObjString *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(s1 && s1->hdr.kind == KEEL_OBJ_STRING && strcmp(s1->data, "young-in-cell") == 0, "cell write barrier survived");
+
+    f->hdr.slots[4] = keel_val_int(0);
+    CHECK(keel_rt_index(rt, f, 7, 2, 4, -1) == KEEL_OK, "read MutList[0]");
+    KeelObjString *s2 = (KeelObjString *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(s2 && s2->hdr.kind == KEEL_OBJ_STRING && strcmp(s2->data, "young-in-list") == 0, "list write barrier survived");
+
+    CHECK(keel_rt_lit_str(rt, f, 4, "k1", 2) == KEEL_OK, "lookup key");
+    int32_t get_args[2] = { 3, 4 };
+    CHECK(keel_rt_collection_op(rt, f, 7, "get", get_args, 2, -1, 0) == KEEL_OK, "mutmap get");
+    CHECK(keel_rt_tag_eq(f, 7, "Some") == 1, "map found Some");
+    CHECK(keel_rt_payload(rt, f, 7, 7, 0) == KEEL_OK, "map payload");
+    KeelObjString *s3 = (KeelObjString *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(s3 && s3->hdr.kind == KEEL_OBJ_STRING && strcmp(s3->data, "young-in-map") == 0, "map write barrier survived");
+
+    /* Major mark-sweep GC test: promote a batch of objects to old gen, drop them, sweep! */
+    for (int i = 0; i < 200; i++) {
+        CHECK(keel_rt_lit_str(rt, f, 5, "to-be-promoted-and-swept-0123456789", 35) == KEEL_OK, "alloc old garbage");
+        keel_gc_minor(rt); /* promotes slot 5 to old gen */
+    }
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    f->hdr.slots[7] = keel_val_unit();
+    size_t old_before_major = rt->old_count;
+    keel_gc_major(rt);
+    CHECK(rt->gc_stats.major_gcs > 0, "major GC ran");
+    CHECK(rt->gc_stats.major_swept_objs >= 190, "major GC swept dead old objects");
+    CHECK(rt->old_count < old_before_major, "old live count decreased");
+
+    /* Confirm live objects STILL intact after major mark-sweep */
+    CHECK(keel_rt_field_get(rt, f, 7, 0, "val", -1) == KEEL_OK, "read Box.val post-major");
+    s0 = (KeelObjString *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(s0 && strcmp(s0->data, "young-in-class") == 0, "live object survived major GC");
+
+    f->hdr.result = keel_val_int(42);
+    return KEEL_STEP_DONE;
+}
+
+static void test_gc_generations(void) {
+    static const KeelFnDesc fns[] = {
+        { "main", fn_gc_stress, 0, NULL, 8, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 1, k_gc_schemas, 0, NULL, 1, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, true);
+    /* Force small nursery so minor GCs happen frequently even without env var */
+    if (rt->nursery_cap > 4096) {
+        free(rt->nursery_base);
+        rt->nursery_cap = 4096;
+        rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
+    }
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    CHECK(ok && val.tag == KEEL_VAL_INT && val.payload == 42, "gc stress returned 42");
+    keel_gc_print_stats(rt, stderr);
+    keel_rt_destroy(rt);
+}
+
+/* ============================================================================
+ * 3. Cooperative Scheduler: Channels + Async_scope LIFO Cancel + Defer/Recover
+ *    + Mutex Poisoning + Par_reduce + CTFE + Nominal Eq/Hashable + UTF-8
+ * ============================================================================ */
+
+static const KeelSpan k_sched_spans[] = {
+    { "smoke.keel", 0, 10, 1, 1 },
+    { "smoke.keel", 11, 20, 2, 1 }
+};
+
+/* --- Helper closures for scheduler test ---
+ * fn 0: main
+ * fn 1: producer(ch, v1, v2)
+ * fn 2: consumer(ch) -> sum
+ * fn 3: scope_child(ready, block, label)  [defers trace(label), sends ready, blocks on block.recv]
+ * fn 4: scope_child_defer(label)          [traces label]
+ * fn 5: scope_body(scope)                 [spawns older & younger, waits 2 ready, returns 99]
+ * fn 6: defer_panic_one()                 [trace("first"); panic("cleanup one")]
+ * fn 7: defer_panic_two()                 [trace("second"); panic("cleanup two")]
+ * fn 8: explode()                         [defer 1, defer 2, panic("original")]
+ * fn 9: mutex_ok_cb(guard)                [set(42), return get()]
+ * fn 10: mutex_fail_cb(guard)             [set(5), panic("broken")]
+ * fn 11: sub_cb(a, b)                     [return a - b]
+ * fn 12: const_A_init()                   [Const_get B + 1]
+ * fn 13: const_B_init()                   [return 41]
+ * fn 14: Key.eq(a, b)                     [a.n % 2 == b.n % 2]
+ * fn 15: Key.hash(self, state)            [state.write_int(self.n % 2)]
+ */
+
+static const int32_t k_p1[] = { 0 };
+static const int32_t k_p2[] = { 0, 1 };
+static const int32_t k_p3[] = { 0, 1, 2 };
+
+static const char *const k_key_fields[] = { "n", "name" };
+static const KeelSchema k_sched_schemas[] = {
+    { "Key", KEEL_SCHEMA_RECORD, 2, k_key_fields }
+};
+
+static const KeelConstInit k_sched_consts[] = {
+    { "A", 12 },
+    { "B", 13 }
+};
+
+/* fn 1: producer(ch=0, v1=1, v2=2) */
+static int32_t fn_producer(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t args[2] = { 0, 1 };
+        st = keel_rt_channel_op(rt, f, 3, "send", args, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        st = keel_rt_async_await(rt, f, 3, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    case 2: {
+        int32_t args[2] = { 0, 2 };
+        st = keel_rt_channel_op(rt, f, 3, "send", args, 2, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        int32_t args[1] = { 0 };
+        st = keel_rt_channel_op(rt, f, 3, "close", args, 1, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 2: consumer(ch=0) -> Int (sum until None) */
+static int32_t fn_consumer(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        f->hdr.slots[1] = keel_val_int(0); /* acc */
+        /* fallthrough */
+    case 1: {
+        int32_t args[1] = { 0 };
+        st = keel_rt_channel_op(rt, f, 2, "recv", args, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        if (keel_rt_tag_eq(f, 2, "None")) {
+            f->hdr.result = f->hdr.slots[1];
+            return KEEL_STEP_DONE;
+        }
+        st = keel_rt_payload(rt, f, 3, 2, 0);
+        if (st != KEEL_OK) return st;
+        st = keel_rt_binary(rt, f, 1, "+", 1, 3, 0, 3);
+        if (st != KEEL_OK) return st;
+        f->hdr.pc = 1;
+        return fn_consumer(rt, f);
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 4: scope_child_defer(label=0) */
+static int32_t fn_scope_child_defer(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_trace(rt, f, 1, 0);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+/* fn 3: scope_child(ready=0, block=1, label=2) */
+static int32_t fn_scope_child(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t cap[1] = { 2 };
+        st = keel_rt_closure_make(rt, f, 3, 4, cap, 1);
+        if (st != KEEL_OK) return st;
+        st = keel_rt_defer_push(rt, f, 4, 3);
+        if (st != KEEL_OK) return st;
+        f->hdr.slots[4] = keel_val_int(1);
+        int32_t sargs[2] = { 0, 4 };
+        st = keel_rt_channel_op(rt, f, 5, "send", sargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 1 };
+        st = keel_rt_channel_op(rt, f, 5, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        st = keel_rt_defer_run(rt, f, 5, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    case 3:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 5: scope_body(scope=0) */
+static int32_t fn_scope_body(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        st = keel_rt_channel_op(rt, f, 1, "new", NULL, 0, 0, 1); /* ready */
+        if (st != KEEL_OK) return st;
+        st = keel_rt_channel_op(rt, f, 2, "new", NULL, 0, 0, 1); /* block */
+        if (st != KEEL_OK) return st;
+        st = keel_rt_lit_str(rt, f, 3, "older", 5);
+        if (st != KEEL_OK) return st;
+        int32_t caps1[3] = { 1, 2, 3 };
+        st = keel_rt_closure_make(rt, f, 4, 3, caps1, 3);
+        if (st != KEEL_OK) return st;
+        st = keel_rt_async_spawn(rt, f, 5, 4, 0);
+        if (st != KEEL_OK) return st;
+
+        st = keel_rt_lit_str(rt, f, 3, "younger", 7);
+        if (st != KEEL_OK) return st;
+        int32_t caps2[3] = { 1, 2, 3 };
+        st = keel_rt_closure_make(rt, f, 4, 3, caps2, 3);
+        if (st != KEEL_OK) return st;
+        st = keel_rt_async_spawn(rt, f, 6, 4, 0);
+        if (st != KEEL_OK) return st;
+
+        int32_t rargs[1] = { 1 };
+        st = keel_rt_channel_op(rt, f, 7, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 1 };
+        st = keel_rt_channel_op(rt, f, 7, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        f->hdr.result = keel_val_int(99);
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 6: defer_panic_one() */
+static int32_t fn_defer_one(KeelRt *rt, KeelFrame *f) {
+    keel_rt_lit_str(rt, f, 0, "first", 5);
+    keel_rt_trace(rt, f, 1, 0);
+    keel_rt_lit_str(rt, f, 0, "cleanup one", 11);
+    return keel_rt_panic(rt, f, 0, 0);
+}
+
+/* fn 7: defer_panic_two() */
+static int32_t fn_defer_two(KeelRt *rt, KeelFrame *f) {
+    keel_rt_lit_str(rt, f, 0, "second", 6);
+    keel_rt_trace(rt, f, 1, 0);
+    keel_rt_lit_str(rt, f, 0, "cleanup two", 11);
+    return keel_rt_panic(rt, f, 0, 1);
+}
+
+/* fn 8: explode() */
+static int32_t fn_explode(KeelRt *rt, KeelFrame *f) {
+    keel_rt_closure_make(rt, f, 0, 6, NULL, 0);
+    keel_rt_defer_push(rt, f, 1, 0);
+    keel_rt_closure_make(rt, f, 0, 7, NULL, 0);
+    keel_rt_defer_push(rt, f, 1, 0);
+    keel_rt_lit_str(rt, f, 0, "original", 8);
+    return keel_rt_panic(rt, f, 0, 0);
+}
+
+/* fn 9: mutex_ok_cb(guard=0) */
+static int32_t fn_mutex_ok(KeelRt *rt, KeelFrame *f) {
+    f->hdr.slots[1] = keel_val_int(42);
+    int32_t sargs[2] = { 0, 1 };
+    keel_rt_mutex_op(rt, f, 2, "set", sargs, 2, 0, 1);
+    int32_t gargs[1] = { 0 };
+    keel_rt_mutex_op(rt, f, 2, "get", gargs, 1, 0, 1);
+    f->hdr.result = f->hdr.slots[2];
+    return KEEL_STEP_DONE;
+}
+
+/* fn 10: mutex_fail_cb(guard=0) */
+static int32_t fn_mutex_fail(KeelRt *rt, KeelFrame *f) {
+    f->hdr.slots[1] = keel_val_int(5);
+    int32_t sargs[2] = { 0, 1 };
+    keel_rt_mutex_op(rt, f, 2, "set", sargs, 2, 0, 1);
+    keel_rt_lit_str(rt, f, 2, "broken", 6);
+    return keel_rt_panic(rt, f, 2, 1);
+}
+
+/* fn 11: sub_cb(a=0, b=1) */
+static int32_t fn_sub_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_binary(rt, f, 2, "-", 0, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = f->hdr.slots[2];
+    return KEEL_STEP_DONE;
+}
+
+/* fn 12: const A = B + 1 */
+static int32_t fn_const_a(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        st = keel_rt_tick(rt, f, 0);
+        if (st != KEEL_OK) return st;
+        st = keel_rt_const_get(rt, f, 0, 1, 0, 1); /* B */
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    case 1:
+        f->hdr.slots[1] = keel_val_int(1);
+        st = keel_rt_binary(rt, f, 2, "+", 0, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        f->hdr.result = f->hdr.slots[2];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 13: const B = 41 */
+static int32_t fn_const_b(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_tick(rt, f, 0);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_int(41);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 14: Key.eq(a=0, b=1) -> a.n % 2 == b.n % 2 */
+static int32_t fn_key_eq(KeelRt *rt, KeelFrame *f) {
+    keel_rt_field_get(rt, f, 2, 0, "n", 0);
+    keel_rt_field_get(rt, f, 3, 1, "n", 0);
+    f->hdr.slots[4] = keel_val_int(2);
+    keel_rt_binary(rt, f, 2, "%", 2, 4, 0, 1);
+    keel_rt_binary(rt, f, 3, "%", 3, 4, 0, 1);
+    keel_rt_binary(rt, f, 5, "==", 2, 3, 0, 1);
+    f->hdr.result = f->hdr.slots[5];
+    return KEEL_STEP_DONE;
+}
+
+/* fn 15: Key.hash(self=0, state=1) -> state.write_int(self.n % 2) */
+static int32_t fn_key_hash(KeelRt *rt, KeelFrame *f) {
+    keel_rt_field_get(rt, f, 2, 0, "n", 0);
+    f->hdr.slots[3] = keel_val_int(2);
+    keel_rt_binary(rt, f, 2, "%", 2, 3, 0, 1);
+    int32_t wargs[2] = { 1, 2 };
+    keel_rt_slice_op(rt, f, 4, "write_int", wargs, 2, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+/* fn 0: main orchestrating all runtime checks */
+static int32_t fn_sched_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        /* A. CTFE Const_get A == 42 */
+        st = keel_rt_const_get(rt, f, 0, 0, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(f->hdr.slots[0].tag == KEEL_VAL_INT && f->hdr.slots[0].payload == 42, "CTFE forward const A == 42");
+
+        /* B. 2 async tasks communicating over Channel + Task.join */
+        keel_rt_channel_op(rt, f, 1, "new", NULL, 0, 0, 2);
+        f->hdr.slots[2] = keel_val_int(17);
+        f->hdr.slots[3] = keel_val_int(25);
+        int32_t pcaps[3] = { 1, 2, 3 };
+        keel_rt_closure_make(rt, f, 4, 1, pcaps, 3);
+        keel_rt_async_spawn(rt, f, 5, 4, 0); /* producer task */
+
+        int32_t ccaps[1] = { 1 };
+        keel_rt_closure_make(rt, f, 4, 2, ccaps, 1);
+        keel_rt_async_spawn(rt, f, 6, 4, 0); /* consumer task */
+
+        int32_t jargs[1] = { 6 };
+        st = keel_rt_task_op(rt, f, 7, "join", jargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        CHECK(keel_rt_tag_eq(f, 7, "Ok") == 1, "consumer join Ok");
+        keel_rt_payload(rt, f, 8, 7, 0);
+        CHECK(f->hdr.slots[8].tag == KEEL_VAL_INT && f->hdr.slots[8].payload == 42, "channel sum == 42");
+
+        int32_t jargs[1] = { 5 };
+        st = keel_rt_task_op(rt, f, 7, "join", jargs, 1, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        /* C. Async_scope LIFO cancellation */
+        keel_rt_closure_make(rt, f, 4, 5, NULL, 0);
+        st = keel_rt_async_scope(rt, f, 7, 4, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4: {
+        CHECK(f->hdr.slots[7].tag == KEEL_VAL_INT && f->hdr.slots[7].payload == 99, "async_scope returned 99");
+        CHECK(rt->trace_count == 2, "scope cancelled 2 children");
+        KeelObjString *t0 = (KeelObjString *)keel_val_as_obj(rt->traces[0]);
+        KeelObjString *t1 = (KeelObjString *)keel_val_as_obj(rt->traces[1]);
+        CHECK(strcmp(t0->data, "younger") == 0 && strcmp(t1->data, "older") == 0, "LIFO cancel order");
+
+        /* D. defer LIFO unwind + suppressed failures + recover */
+        keel_rt_recover_enter(rt, f, 9, 6, 10);
+        st = keel_rt_call_direct(rt, f, 7, 8, NULL, 0, 0, 5);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 5:
+        CHECK(false, "explode should not return normally");
+        return KEEL_STEP_DONE;
+    case 6: {
+        /* Recover handler: slot 10 holds Failure("original", ["cleanup two", "cleanup one"]) */
+        keel_rt_field_get(rt, f, 11, 10, "primary", 0);
+        KeelObjString *prim = (KeelObjString *)keel_val_as_obj(f->hdr.slots[11]);
+        CHECK(prim && strcmp(prim->data, "original") == 0, "recovered primary == original");
+        keel_rt_field_get(rt, f, 12, 10, "suppressed", 0);
+        KeelObjList *sup = (KeelObjList *)keel_val_as_obj(f->hdr.slots[12]);
+        CHECK(sup && sup->len == 2, "2 suppressed failures");
+        KeelObjString *sm0 = (KeelObjString *)keel_val_as_obj(sup->arr->items[0]);
+        KeelObjString *sm1 = (KeelObjString *)keel_val_as_obj(sup->arr->items[1]);
+        CHECK(strcmp(sm0->data, "cleanup two") == 0 && strcmp(sm1->data, "cleanup one") == 0, "LIFO suppressed");
+
+        /* E. Mutex lock, panic poisoning, and poisoned rejection */
+        f->hdr.slots[11] = keel_val_int(1);
+        int32_t mnew[1] = { 11 };
+        keel_rt_mutex_op(rt, f, 13, "new", mnew, 1, 0, 7);
+        keel_rt_closure_make(rt, f, 14, 9, NULL, 0);
+        int32_t wargs[2] = { 13, 14 };
+        st = keel_rt_mutex_op(rt, f, 15, "with_lock", wargs, 2, 0, 7);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 7: {
+        CHECK(f->hdr.slots[15].tag == KEEL_VAL_INT && f->hdr.slots[15].payload == 42, "mutex with_lock == 42");
+        keel_rt_recover_enter(rt, f, 9, 9, 10);
+        keel_rt_closure_make(rt, f, 14, 10, NULL, 0);
+        int32_t wargs[2] = { 13, 14 };
+        st = keel_rt_mutex_op(rt, f, 15, "with_lock", wargs, 2, 0, 8);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 8:
+        CHECK(false, "mutex_fail should have panicked");
+        return KEEL_STEP_DONE;
+    case 9: {
+        keel_rt_field_get(rt, f, 11, 10, "primary", 0);
+        CHECK(strcmp(((KeelObjString *)keel_val_as_obj(f->hdr.slots[11]))->data, "broken") == 0, "mutex panic broken");
+
+        /* Now try locking poisoned mutex -> must panic with "mutex poisoned" */
+        keel_rt_recover_enter(rt, f, 9, 11, 10);
+        keel_rt_closure_make(rt, f, 14, 9, NULL, 0);
+        int32_t wargs[2] = { 13, 14 };
+        st = keel_rt_mutex_op(rt, f, 15, "with_lock", wargs, 2, 0, 10);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 10:
+        CHECK(false, "poisoned mutex should have panicked");
+        return KEEL_STEP_DONE;
+    case 11: {
+        keel_rt_field_get(rt, f, 11, 10, "primary", 0);
+        CHECK(strcmp(((KeelObjString *)keel_val_as_obj(f->hdr.slots[11]))->data, "mutex poisoned") == 0, "mutex poisoned");
+
+        /* F. Par_reduce canonical split_at(len/2): [2, 4, 6, 8, 10] with (a,b)=>a-b == Some(-10) */
+        f->hdr.slots[0] = keel_val_int(2);
+        f->hdr.slots[1] = keel_val_int(4);
+        f->hdr.slots[2] = keel_val_int(6);
+        f->hdr.slots[3] = keel_val_int(8);
+        f->hdr.slots[4] = keel_val_int(10);
+        int32_t largs[5] = { 0, 1, 2, 3, 4 };
+        keel_rt_list_make(rt, f, 16, largs, 5);
+        keel_rt_closure_make(rt, f, 17, 11, NULL, 0);
+        st = keel_rt_par_reduce(rt, f, 18, 16, 17, 0, 12);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 12: {
+        CHECK(keel_rt_tag_eq(f, 18, "Some") == 1, "par_reduce Some");
+        keel_rt_payload(rt, f, 19, 18, 0);
+        CHECK(f->hdr.slots[19].tag == KEEL_VAL_INT && f->hdr.slots[19].payload == -10, "par_reduce == -10");
+
+        /* G. Nominal Eq/Hashable inside MutMap: Key(1,"a")->42, Key(3,"b")->13, get(Key(5,"c"))==Some(13) */
+        keel_rt_collection_new(rt, f, 16, KEEL_LAYOUT_MUT_MAP);
+        f->hdr.slots[0] = keel_val_int(1);
+        keel_rt_lit_str(rt, f, 1, "a", 1);
+        int32_t k1[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, k1, 2);
+        f->hdr.slots[3] = keel_val_int(42);
+        int32_t iargs1[3] = { 16, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", iargs1, 3, 0, 13);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 13: {
+        f->hdr.slots[0] = keel_val_int(3);
+        keel_rt_lit_str(rt, f, 1, "b", 1);
+        int32_t k2[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, k2, 2);
+        f->hdr.slots[3] = keel_val_int(13);
+        int32_t iargs2[3] = { 16, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", iargs2, 3, 0, 14);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 14: {
+        f->hdr.slots[0] = keel_val_int(5);
+        keel_rt_lit_str(rt, f, 1, "c", 1);
+        int32_t k3[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, k3, 2);
+        int32_t gargs[2] = { 16, 2 };
+        st = keel_rt_collection_op(rt, f, 17, "get", gargs, 2, 0, 15);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 15: {
+        CHECK(keel_rt_tag_eq(f, 17, "Some") == 1, "nominal map get Some");
+        keel_rt_payload(rt, f, 18, 17, 0);
+        CHECK(f->hdr.slots[18].tag == KEEL_VAL_INT && f->hdr.slots[18].payload == 13, "nominal map == 13");
+
+        /* H. UTF-8 show_value & OCaml escaping parity: ("\233\155\170", '雪', Bytes("\255")) */
+        static const char utf8_snow[] = "\xE9\x9B\xAA";
+        static const uint8_t raw_ff[] = { 0xFF };
+        keel_rt_lit_str(rt, f, 0, utf8_snow, 3);
+        f->hdr.slots[1] = keel_val_rune(0x96EA);
+        keel_rt_lit_bytes(rt, f, 2, raw_ff, 1);
+        int32_t targs[3] = { 0, 1, 2 };
+        keel_rt_tuple_make(rt, f, 3, targs, 3);
+
+        KeelStrBuf sb;
+        keel_sb_init(&sb);
+        keel_sb_show_value(rt, &sb, f->hdr.slots[3]);
+        const char *want = "(\"\\233\\155\\170\", '\xE9\x9B\xAA', Bytes(\"\\255\"))";
+        CHECK(strcmp(sb.data, want) == 0, "utf8 & OCaml escape show_value parity");
+        keel_sb_free(&sb);
+
+        /* Invalid UTF-8 Bytes.to_string -> Err("invalid UTF-8") */
+        int32_t sargs[1] = { 2 };
+        keel_rt_str_op(rt, f, 4, "to_string", sargs, 1, 0);
+        CHECK(keel_rt_tag_eq(f, 4, "Err") == 1, "invalid utf8 Err");
+
+        /* I. Map == Map with nominal Eq/Hashable keys in opposite insertion order */
+        keel_rt_collection_new(rt, f, 15, KEEL_LAYOUT_MAP);
+        keel_rt_collection_new(rt, f, 16, KEEL_LAYOUT_MAP);
+        f->hdr.slots[0] = keel_val_int(0);
+        keel_rt_lit_str(rt, f, 1, "even0", 5);
+        int32_t km1[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, km1, 2);
+        f->hdr.slots[3] = keel_val_int(100);
+        int32_t ia1[3] = { 15, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", ia1, 3, 0, 16);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 16: {
+        f->hdr.slots[0] = keel_val_int(1);
+        keel_rt_lit_str(rt, f, 1, "odd1", 4);
+        int32_t km2[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, km2, 2);
+        f->hdr.slots[3] = keel_val_int(200);
+        int32_t ia2[3] = { 15, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", ia2, 3, 0, 17);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 17: {
+        /* Second map inserts odd first, then even with different Key.n/name but same n % 2 */
+        f->hdr.slots[0] = keel_val_int(3);
+        keel_rt_lit_str(rt, f, 1, "odd3", 4);
+        int32_t km3[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, km3, 2);
+        f->hdr.slots[3] = keel_val_int(200);
+        int32_t ia3[3] = { 16, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", ia3, 3, 0, 18);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 18: {
+        f->hdr.slots[0] = keel_val_int(4);
+        keel_rt_lit_str(rt, f, 1, "even4", 5);
+        int32_t km4[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, km4, 2);
+        f->hdr.slots[3] = keel_val_int(100);
+        int32_t ia4[3] = { 16, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 17, "insert", ia4, 3, 0, 19);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 19: {
+        st = keel_rt_binary(rt, f, 17, "==", 15, 16, 0, 20);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 20: {
+        CHECK(f->hdr.slots[17].tag == KEEL_VAL_BOOL && f->hdr.slots[17].payload == 1,
+              "nominal Map == Map independent of insertion order");
+        f->hdr.result = keel_val_bool(true);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_scheduler_and_runtime(void) {
+    static const KeelFnDesc fns[] = {
+        { "main",        fn_sched_main,        0, NULL, 20, 0 },
+        { "producer",    fn_producer,          3, k_p3,  4, 0 },
+        { "consumer",    fn_consumer,          1, k_p1,  4, 0 },
+        { "scope_child", fn_scope_child,       3, k_p3,  6, 0 },
+        { "child_defer", fn_scope_child_defer, 1, k_p1,  2, 0 },
+        { "scope_body",  fn_scope_body,        1, k_p1,  8, 0 },
+        { "defer_one",   fn_defer_one,         0, NULL,  2, 0 },
+        { "defer_two",   fn_defer_two,         0, NULL,  2, 0 },
+        { "explode",     fn_explode,           0, NULL,  2, 0 },
+        { "mutex_ok",    fn_mutex_ok,          1, k_p1,  3, 0 },
+        { "mutex_fail",  fn_mutex_fail,        1, k_p1,  3, 0 },
+        { "sub_cb",      fn_sub_cb,            2, k_p2,  3, 0 },
+        { "const_a",     fn_const_a,           0, NULL,  3, 0 },
+        { "const_b",     fn_const_b,           0, NULL,  1, 0 },
+        { "Key.eq",      fn_key_eq,            2, k_p2,  6, 0 },
+        { "Key.hash",    fn_key_hash,          2, k_p2,  5, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION,
+        2, k_sched_spans,
+        1, k_sched_schemas,
+        2, k_sched_consts,
+        16, fns
+    };
+
+    KeelRt *rt = keel_rt_create(&mod, 512, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    if (!ok) {
+        fprintf(stderr, "FAIL scheduler test panicked: %s\n",
+                (fail && fail->primary) ? fail->primary->data : "unknown");
+        exit(1);
+    }
+    CHECK(val.tag == KEEL_VAL_BOOL && val.payload == 1, "scheduler suite returned true");
+    keel_rt_destroy(rt);
+}
+
+/* ============================================================================
+ * 4. CTFE Budget & Cycle & Panic Error Tests
+ * ============================================================================ */
+
+static int32_t fn_ctfe_inf_loop(KeelRt *rt, KeelFrame *f) {
+    for (;;) {
+        int32_t st = keel_rt_tick(rt, f, 0);
+        if (st != KEEL_OK) return st;
+    }
+}
+
+static int32_t fn_ctfe_cyc_a(KeelRt *rt, KeelFrame *f) {
+    return keel_rt_const_get(rt, f, 0, 1, 0, 1);
+}
+
+static int32_t fn_ctfe_cyc_b(KeelRt *rt, KeelFrame *f) {
+    return keel_rt_const_get(rt, f, 0, 0, 0, 1);
+}
+
+static int32_t fn_ctfe_div0(KeelRt *rt, KeelFrame *f) {
+    f->hdr.slots[0] = keel_val_int(1);
+    f->hdr.slots[1] = keel_val_int(0);
+    return keel_rt_binary(rt, f, 2, "/", 0, 1, 0, 1);
+}
+
+static int32_t fn_noop_main(KeelRt *rt, KeelFrame *f) {
+    (void)rt;
+    f->hdr.result = keel_val_int(0);
+    return KEEL_STEP_DONE;
+}
+
+static void test_ctfe_errors(void) {
+    /* 1. Step budget exceeded */
+    {
+        static const KeelConstInit cs[] = { { "BAD", 1 } };
+        static const KeelFnDesc fns[] = {
+            { "main", fn_noop_main, 0, NULL, 1, 0 },
+            { "bad",  fn_ctfe_inf_loop, 0, NULL, 1, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 1, cs, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "constant evaluation step budget exceeded") == 0,
+              "CTFE step budget error");
+        keel_rt_destroy(rt);
+    }
+    /* 2. Cyclic constant */
+    {
+        static const KeelConstInit cs[] = { { "A", 1 }, { "B", 2 } };
+        static const KeelFnDesc fns[] = {
+            { "main", fn_noop_main, 0, NULL, 1, 0 },
+            { "ca",   fn_ctfe_cyc_a, 0, NULL, 1, 0 },
+            { "cb",   fn_ctfe_cyc_b, 0, NULL, 1, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 2, cs, 3, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "cyclic constant A") == 0, "CTFE cycle error");
+        keel_rt_destroy(rt);
+    }
+    /* 3. CTFE panic wrapping */
+    {
+        static const KeelConstInit cs[] = { { "BAD", 1 } };
+        static const KeelFnDesc fns[] = {
+            { "main", fn_noop_main, 0, NULL, 1, 0 },
+            { "bad",  fn_ctfe_div0, 0, NULL, 3, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 1, cs, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "constant BAD panicked: division by zero") == 0,
+              "CTFE panic wrapping");
+        keel_rt_destroy(rt);
+    }
+}
+
+static int32_t fn_deadlock_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 1);
+        {
+            int32_t rargs[1] = { 0 };
+            st = keel_rt_channel_op(rt, f, 1, "recv", rargs, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    case 1:
+        f->hdr.result = f->hdr.slots[1];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_mut_iter_cb(KeelRt *rt, KeelFrame *f) {
+    /* captures: slot 0 = mut_list; param: slot 1 = elem */
+    int32_t pargs[2] = { 0, 1 };
+    keel_rt_collection_op(rt, f, 2, "push", pargs, 2, 0, 1);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_mut_iter_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_collection_new(rt, f, 0, KEEL_LAYOUT_MUT_LIST);
+        f->hdr.slots[1] = keel_val_int(10);
+        int32_t pa[2] = { 0, 1 };
+        keel_rt_collection_op(rt, f, 2, "push", pa, 2, 0, 1);
+        int32_t caps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 3, 1, caps, 1);
+        int32_t fa[2] = { 0, 3 };
+        st = keel_rt_collection_op(rt, f, 4, "for_each", fa, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_deep_rec(KeelRt *rt, KeelFrame *f) {
+    /* param: slot 0 = n */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        if (f->hdr.slots[0].payload == 0) {
+            f->hdr.result = keel_val_int(0);
+            return KEEL_STEP_DONE;
+        }
+        f->hdr.slots[1] = keel_val_int(f->hdr.slots[0].payload - 1);
+        {
+            int32_t args[1] = { 1 };
+            st = keel_rt_call_direct(rt, f, 2, 0, args, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    case 1:
+        f->hdr.result = keel_val_int(f->hdr.slots[2].payload + 1);
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_deep_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        f->hdr.slots[0] = keel_val_int(20);
+        {
+            int32_t args[1] = { 0 };
+            st = keel_rt_call_direct(rt, f, 1, 0, args, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    case 1:
+        f->hdr.result = f->hdr.slots[1];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_extra_edge_cases(void) {
+    /* 1. Async deadlock */
+    {
+        static const KeelFnDesc fns[] = { { "main", fn_deadlock_main, 0, NULL, 2, 0 } };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 1, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "async deadlock: no runnable tasks") == 0,
+              "async deadlock detected");
+        keel_rt_destroy(rt);
+    }
+    /* 2. Fail-fast collection modified during iteration */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main", fn_mut_iter_main, 0, NULL, 5, 0 },
+            { "cb",   fn_mut_iter_cb,   2, k_p2, 3, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "collection modified during iteration") == 0,
+              "fail-fast mutation during iteration");
+        keel_rt_destroy(rt);
+    }
+    /* 3. Stack overflow with --max-call-depth 8 */
+    {
+        static const KeelFnDesc fns[] = {
+            { "deep", fn_deep_rec,  1, k_p1, 3, 0 },
+            { "main", fn_deep_main, 0, NULL, 2, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 8, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && fail && strcmp(fail->primary->data, "stack overflow") == 0, "stack overflow at depth 8");
+        keel_rt_destroy(rt);
+
+        /* Same program succeeds with max_call_depth = 64 */
+        rt = keel_rt_create(&mod, 64, false);
+        fail = NULL;
+        ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(ok && v.tag == KEEL_VAL_INT && v.payload == 20, "depth 20 succeeds under limit 64");
+        keel_rt_destroy(rt);
+    }
+}
+
+/* ============================================================================
+ * 5. Regression Tests for Stage 5 Audit Findings (P0-P2)
+ * ============================================================================ */
+
+/* --- 5.1. Wait-token teardown UAF (older channel / older task / newer channel) --- */
+
+static int32_t fn_park_on_ch(KeelRt *rt, KeelFrame *f) {
+    /* param 0: channel */
+    int32_t rargs[1] = { 0 };
+    int32_t st = keel_rt_channel_op(rt, f, 1, "recv", rargs, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = f->hdr.slots[1];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_teardown_ch_older_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 1);
+        int32_t caps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 1, 1, caps, 1);
+        keel_rt_async_spawn(rt, f, 2, 1, 0);
+        f->hdr.slots[3] = keel_val_unit();
+        st = keel_rt_async_await(rt, f, 3, 3, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        return keel_raise_fatal(rt, "forced fatal teardown (ch older)", keel_no_span());
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_join_target_task(KeelRt *rt, KeelFrame *f) {
+    /* param 0: target task */
+    int32_t jargs[1] = { 0 };
+    int32_t st = keel_rt_task_op(rt, f, 1, "join", jargs, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = f->hdr.slots[1];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_teardown_task_older_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 1);
+        int32_t caps_a[1] = { 0 };
+        keel_rt_closure_make(rt, f, 1, 1, caps_a, 1);
+        keel_rt_async_spawn(rt, f, 2, 1, 0); /* task A (older), will park on ch */
+
+        int32_t caps_b[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 2, caps_b, 1);
+        keel_rt_async_spawn(rt, f, 4, 3, 0); /* task B (newer), will park on task A.join */
+
+        f->hdr.slots[5] = keel_val_unit();
+        st = keel_rt_async_await(rt, f, 5, 5, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.slots[5] = keel_val_unit();
+        st = keel_rt_async_await(rt, f, 5, 5, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    case 2:
+        return keel_raise_fatal(rt, "forced fatal teardown (task older)", keel_no_span());
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_park_on_cell_ch(KeelRt *rt, KeelFrame *f) {
+    /* param 0: cell holding channel (populated by parent after spawn) */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_cell_get(rt, f, 1, 0);
+        int32_t rargs[1] = { 1 };
+        st = keel_rt_channel_op(rt, f, 2, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = f->hdr.slots[2];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_teardown_ch_newer_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[0] = keel_val_unit();
+        keel_rt_cell_new(rt, f, 1, 0);
+        int32_t caps[1] = { 1 };
+        keel_rt_closure_make(rt, f, 2, 1, caps, 1);
+        keel_rt_async_spawn(rt, f, 3, 2, 0); /* child task allocated BEFORE channel */
+        keel_rt_channel_op(rt, f, 4, "new", NULL, 0, 0, 1); /* channel allocated AFTER task */
+        keel_rt_cell_set(rt, f, 5, 1, 4);
+        f->hdr.slots[5] = keel_val_unit();
+        st = keel_rt_async_await(rt, f, 5, 5, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        return keel_raise_fatal(rt, "forced fatal teardown (ch newer)", keel_no_span());
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_wait_token_teardown(void) {
+    /* 1a. Channel older, parked child task newer -> task freed BEFORE channel */
+    for (int mode = 0; mode < 2; mode++) {
+        static const KeelFnDesc fns[] = {
+            { "main",       fn_teardown_ch_older_main, 0, NULL, 4, 0 },
+            { "park_on_ch", fn_park_on_ch,             1, k_p1, 2, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && rt->has_fatal, "teardown 1a hit fatal");
+
+        /* Find parked task & channel in old_head and confirm task precedes channel */
+        KeelObjTask *parked_task = NULL;
+        KeelObjChannel *ch = NULL;
+        int task_pos = -1, ch_pos = -1, pos = 0;
+        for (KeelObjHdr *h = rt->old_head; h != NULL; h = h->gc_next, pos++) {
+            if (h->kind == KEEL_OBJ_TASK) {
+                KeelObjTask *t = (KeelObjTask *)h;
+                if (t->active_wait && t->active_wait->kind == KEEL_WAIT_CHANNEL) {
+                    parked_task = t;
+                    task_pos = pos;
+                }
+            } else if (h->kind == KEEL_OBJ_CHANNEL && !ch) {
+                ch = (KeelObjChannel *)h;
+                ch_pos = pos;
+            }
+        }
+        CHECK(parked_task != NULL && ch != NULL, "found parked task and channel");
+        CHECK(task_pos < ch_pos, "newer parked task precedes older channel in old_head");
+        CHECK(ch->readers_head != NULL, "channel has parked reader before teardown");
+
+        if (mode == 0) {
+            /* Deterministically prove freeing task first unlinks node from older channel */
+            keel_gc_free_task_aux(parked_task);
+            CHECK(parked_task->active_wait == NULL, "task active_wait cleared");
+            CHECK(ch->readers_head == NULL && ch->readers_tail == NULL,
+                  "channel reader list unlinked before wait token release");
+        }
+        /* mode == 1 exercises direct keel_rt_destroy teardown without manual helper calls */
+        keel_rt_destroy(rt);
+    }
+
+    /* 1b. Target task older, waiter task newer joining it -> waiter freed BEFORE target */
+    for (int mode = 0; mode < 2; mode++) {
+        static const KeelFnDesc fns[] = {
+            { "main",        fn_teardown_task_older_main, 0, NULL, 6, 0 },
+            { "park_on_ch",  fn_park_on_ch,               1, k_p1, 2, 0 },
+            { "join_target", fn_join_target_task,         1, k_p1, 2, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 3, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && rt->has_fatal, "teardown 1b hit fatal");
+
+        KeelObjTask *waiter_task = NULL;
+        KeelObjTask *target_task = NULL;
+        int waiter_pos = -1, target_pos = -1, pos = 0;
+        for (KeelObjHdr *h = rt->old_head; h != NULL; h = h->gc_next, pos++) {
+            if (h->kind == KEEL_OBJ_TASK) {
+                KeelObjTask *t = (KeelObjTask *)h;
+                if (t->active_wait && t->active_wait->kind == KEEL_WAIT_TASK) {
+                    waiter_task = t;
+                    waiter_pos = pos;
+                    target_task = t->active_wait->target_task;
+                }
+            }
+        }
+        pos = 0;
+        for (KeelObjHdr *h = rt->old_head; h != NULL; h = h->gc_next, pos++) {
+            if ((KeelObjTask *)h == target_task) target_pos = pos;
+        }
+        CHECK(waiter_task != NULL && target_task != NULL, "found waiter and target tasks");
+        CHECK(waiter_pos < target_pos, "newer waiter task precedes older target task in old_head");
+        CHECK(target_task->waiters_head != NULL, "target task has waiter before teardown");
+
+        if (mode == 0) {
+            keel_gc_free_task_aux(waiter_task);
+            CHECK(target_task->waiters_head == NULL && target_task->waiters_tail == NULL,
+                  "target task waiter list unlinked before wait token release");
+        }
+        keel_rt_destroy(rt);
+    }
+
+    /* 1c. Channel newer, parked task older -> channel freed BEFORE task */
+    for (int mode = 0; mode < 2; mode++) {
+        static const KeelFnDesc fns[] = {
+            { "main",            fn_teardown_ch_newer_main, 0, NULL, 6, 0 },
+            { "park_on_cell_ch", fn_park_on_cell_ch,        1, k_p1, 3, 0 }
+        };
+        static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        KeelVal v; KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
+        CHECK(!ok && rt->has_fatal, "teardown 1c hit fatal");
+
+        KeelObjTask *parked_task = NULL;
+        KeelObjChannel *ch = NULL;
+        int task_pos = -1, ch_pos = -1, pos = 0;
+        for (KeelObjHdr *h = rt->old_head; h != NULL; h = h->gc_next, pos++) {
+            if (h->kind == KEEL_OBJ_TASK) {
+                KeelObjTask *t = (KeelObjTask *)h;
+                if (t->active_wait && t->active_wait->kind == KEEL_WAIT_CHANNEL) {
+                    parked_task = t;
+                    task_pos = pos;
+                }
+            } else if (h->kind == KEEL_OBJ_CHANNEL && !ch) {
+                ch = (KeelObjChannel *)h;
+                ch_pos = pos;
+            }
+        }
+        CHECK(parked_task != NULL && ch != NULL, "found older task and newer channel");
+        CHECK(ch_pos < task_pos, "newer channel precedes older parked task in old_head");
+
+        if (mode == 0) {
+            keel_gc_free_channel_aux(ch);
+            CHECK(parked_task->active_wait->node == NULL && parked_task->active_wait->channel == NULL,
+                  "channel destructor nulls token node and channel pointer");
+        }
+        keel_rt_destroy(rt);
+    }
+}
+
+/* --- 5.2. GC obj_size width & alignment/flex overflow checks --- */
+
+static void test_gc_core(void) {
+    size_t size;
+    CHECK(!keel_gc_core_checked_align8(SIZE_MAX, &size), "core rejects alignment overflow");
+    CHECK(keel_gc_core_checked_align8(sizeof(KeelGcCoreHdr) + 1, &size) &&
+          size == sizeof(KeelGcCoreHdr) + 8, "core rounds up");
+    KeelGcCoreArena arena = { malloc(size), size, 0 };
+    CHECK(arena.base != NULL, "allocate test nursery");
+    memset(arena.base, 0xff, size);
+    KeelGcCoreHdr *src = keel_gc_core_nursery_alloc(&arena, KEEL_OBJ_BYTE_BUF, size);
+    CHECK(src && src->kind == KEEL_OBJ_BYTE_BUF && src->flags == 0 &&
+          src->obj_size == size && src->gc_next == NULL && arena.used == size &&
+          arena.base[size - 1] == 0, "exact-fit zeroed bump allocation");
+    CHECK(!keel_gc_core_nursery_alloc(&arena, 1, size) && arena.used == size, "no overrun");
+    arena.base[size - 1] = 42;
+    KeelGcCoreHdr owner = { .flags = KEEL_GC_CORE_OLD, .obj_size = sizeof(owner) };
+    KeelGcCoreHdr *entries[1];
+    KeelGcCoreRemset rem = { entries, 0, 0 };
+    CHECK(keel_gc_core_write_barrier(&rem, &owner, src) == -1 &&
+          owner.flags == KEEL_GC_CORE_OLD && !rem.count, "full remset leaves owner unchanged");
+    rem.cap = 1;
+    CHECK(keel_gc_core_write_barrier(&rem, &owner, src) == 1 &&
+          rem.count == 1 && entries[0] == &owner &&
+          (owner.flags & KEEL_GC_CORE_REMEMBERED), "remember old to young edge");
+    CHECK(!keel_gc_core_write_barrier(&rem, &owner, src) &&
+          !keel_gc_core_write_barrier(&rem, src, &owner), "barrier filters duplicates and young owners");
+
+    KeelGcCoreOldList old = { &owner, 1, sizeof(owner) };
+    KeelGcCoreHdr *items[1], *copy = malloc(size);
+    KeelGcCoreWorklist wl = { items, 0, 0, 0 };
+    KeelGcCoreFatHandle handle = { src, 3, 5 };
+    CHECK(copy && keel_gc_core_rewrite_fat_handle(&handle, copy, &old, &wl) == -1 &&
+          !src->flags && old.count == 1 && !wl.free_idx, "promotion can retry with a larger worklist");
+    wl.cap = 1;
+    CHECK(keel_gc_core_rewrite_fat_handle(&handle, NULL, &old, &wl) == -1 &&
+          handle.base_obj == src && !src->flags, "promotion requests caller storage");
+    CHECK(keel_gc_core_rewrite_fat_handle(&handle, copy, &old, &wl) == 1 &&
+          handle.base_obj == copy && handle.offset == 3 && handle.len == 5 &&
+          copy->flags == KEEL_GC_CORE_OLD && ((uint8_t *)copy)[size - 1] == 42 &&
+          old.head == copy && copy->gc_next == &owner && old.count == 2 &&
+          old.bytes == size + sizeof(owner), "promote fat handle and link copy");
+    KeelGcCoreHdr *alias = src;
+    CHECK(!keel_gc_core_forward_slot(&alias, NULL, &old, &wl) && alias == copy &&
+          !keel_gc_core_forward_slot(&alias, NULL, &old, &wl), "forward once even when worklist full");
+    CHECK(keel_gc_core_cheney_next(&wl) == copy && !keel_gc_core_cheney_next(&wl), "Cheney bounds");
+    CHECK(keel_gc_core_mark_slot(copy, &wl) == -1 && copy->flags == KEEL_GC_CORE_OLD,
+          "failed mark leaves flags unchanged");
+    wl.scan = wl.free_idx = 0;
+    CHECK(keel_gc_core_mark_slot(copy, &wl) == 1 && keel_gc_core_mark_slot(copy, &wl) == 0 &&
+          keel_gc_core_cheney_next(&wl) == copy, "mark exactly once");
+    int advance;
+    CHECK(!keel_gc_core_sweep_step(&old.head, &old, &advance) && advance &&
+          copy->flags == KEEL_GC_CORE_OLD, "retain live object and clear mark");
+    CHECK(keel_gc_core_sweep_step(&copy->gc_next, &old, &advance) == &owner && !advance &&
+          !copy->gc_next && !owner.gc_next && old.count == 1 && old.bytes == size, "unlink dead object");
+    CHECK(!keel_gc_core_sweep_step(&copy->gc_next, &old, &advance) && !advance, "end of list");
+    keel_gc_core_poison_nursery(&arena, 0xDEu);
+    size_t i = 0;
+    while (i < arena.cap && arena.base[i] == 0xDEu) i++;
+    CHECK(i == arena.cap && !arena.used, "poison and reset arena");
+    free(copy);
+    free(arena.base);
+}
+
+static void test_gc_safepoints(void) {
+    KeelRt *rt = keel_rt_create(NULL, 512, false);
+    const char *stress = getenv("KEEL_GC_STRESS");
+    CHECK(rt->gc_stress_enabled == (stress && strcmp(stress, "1") == 0), "stress env opt-in");
+#ifdef KEEL_DEBUG_GC
+    const char *shadow = getenv("KEEL_GC_SHADOW_CHECK");
+    CHECK(rt->gc_shadow_check_enabled == (shadow && strcmp(shadow, "1") == 0), "shadow env opt-in");
+    rt->gc_shadow_check_enabled = true;
+#endif
+    /* First evacuate a young slice and its young buffer in the same collection. */
+    rt->gc_stress_enabled = false;
+    KeelObjByteBuf *buf = keel_alloc_byte_buf(rt, 5);
+    memcpy(buf->data, "abcde", 5);
+    size_t r = keel_gc_root_push(rt, keel_val_obj(&buf->hdr));
+    KeelObjSlice *slice = keel_alloc_slice_view(rt, r, 1, 3);
+    rt->temp_roots[r] = keel_val_obj(&slice->hdr);
+    rt->gc_stress_enabled = true;
+    KeelFrame frame = {0};
+    CHECK(keel_rt_tick(rt, &frame, -1) == KEEL_OK && rt->gc_stats.minor_gcs == 1,
+          "tick collects a nonempty nursery");
+    CHECK(keel_rt_tick(rt, &frame, -1) == KEEL_OK && rt->gc_stats.minor_gcs == 1,
+          "tick skips an empty nursery");
+    size_t i = 0;
+    while (i < rt->nursery_cap && rt->nursery_base[i] == 0xDEu) i++;
+    CHECK(i == rt->nursery_cap && !rt->nursery_used, "tick poisons the entire nursery");
+    slice = (KeelObjSlice *)keel_val_as_obj(rt->temp_roots[r]);
+    CHECK((slice->hdr.flags & KEEL_GC_OLD) && (slice->buf->hdr.flags & KEEL_GC_OLD) &&
+          slice->start == 1 && slice->len == 3 &&
+          memcmp(slice->buf->data + slice->start, "bcd", slice->len) == 0, "slice buffer rewritten");
+    keel_alloc_string(rt, "one", 3);
+    keel_alloc_string(rt, "two", 3);
+    CHECK(rt->gc_stats.minor_gcs == 2, "allocation collects only a nonempty nursery");
+    keel_gc_major(rt);
+    CHECK(rt->old_count == 2 && rt->gc_stats.major_gcs == 1, "major retains slice and buffer");
+#ifdef KEEL_DEBUG_GC
+    CHECK(rt->gc_shadow_checks == 4 && rt->gc_stats.minor_gcs == 3,
+          "shadow checked both safepoints, the nested minor and the major");
+#endif
+    keel_rt_destroy(rt);
+}
+
+static void test_gc_size_and_overflow(void) {
+    CHECK(sizeof(((KeelObjHdr *)0)->obj_size) == sizeof(size_t), "KeelObjHdr.obj_size is size_t");
+    CHECK(sizeof(KeelObjHdr) % 8 == 0, "KeelObjHdr is 8-byte aligned");
+
+    size_t aligned = 0;
+    CHECK(keel_gc_checked_align8(0, &aligned) && aligned == sizeof(KeelObjHdr), "align8(0) >= hdr");
+    CHECK(keel_gc_checked_align8(1, &aligned) && aligned == sizeof(KeelObjHdr), "align8(1) >= hdr");
+    CHECK(keel_gc_checked_align8(sizeof(KeelObjHdr) + 1, &aligned) && aligned == sizeof(KeelObjHdr) + 8,
+          "align8 rounds up to multiple of 8");
+    CHECK(!keel_gc_checked_align8(SIZE_MAX, &aligned), "align8 rejects SIZE_MAX overflow");
+    CHECK(!keel_gc_checked_align8(SIZE_MAX - 1, &aligned), "align8 rejects SIZE_MAX-1 overflow");
+    CHECK(!keel_gc_checked_align8(SIZE_MAX - 6, &aligned), "align8 rejects SIZE_MAX-6 overflow");
+    CHECK(keel_gc_checked_align8(SIZE_MAX - 7, &aligned) && aligned == (SIZE_MAX - 7),
+          "align8 accepts exact max aligned size");
+    if (sizeof(size_t) > 4) {
+        size_t big = ((size_t)1u << 33) + 5u;
+        CHECK(keel_gc_checked_align8(big, &aligned) && aligned == (((size_t)1u << 33) + 8u),
+              "align8 preserves >4GiB sizes without uint32_t truncation");
+    }
+
+    size_t fsz = 0;
+    CHECK(!keel_flex_checked_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                  SIZE_MAX / sizeof(KeelVal) + 1, sizeof(KeelVal), 0, &fsz),
+          "flex size rejects count * sizeof(KeelVal) overflow");
+    CHECK(!keel_flex_checked_size(sizeof(KeelObjString), offsetof(KeelObjString, data),
+                                  SIZE_MAX - offsetof(KeelObjString, data), 1, 1, &fsz),
+          "flex size rejects string +1 NUL overflow");
+    CHECK(keel_flex_checked_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                 0, sizeof(KeelVal), 0, &fsz) && fsz >= sizeof(KeelObjTuple),
+          "flex size handles 0-element struct safely");
+    CHECK(keel_flex_checked_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                 3, sizeof(KeelVal), 0, &fsz) &&
+          fsz == offsetof(KeelObjTuple, items) + 3 * sizeof(KeelVal),
+          "flex size computes exact 3-element tuple size");
+}
+
+/* --- 5.3. C11 flexible array members zero-UB multi-element stress --- */
+
+static const char *const k_flex_fields3[] = { "a", "b", "c" };
+static const KeelSchema k_flex_schemas[] = {
+    { "Rec3", KEEL_SCHEMA_RECORD, 3, k_flex_fields3 },
+    { "Cls3", KEEL_SCHEMA_CLASS,  3, k_flex_fields3 }
+};
+static const int32_t k_p4[] = { 0, 1, 2, 3 };
+
+static int32_t fn_flex_closure(KeelRt *rt, KeelFrame *f) {
+    /* captures: 0, 1, 2; arg: 3 -> return s0 + s1 + s2 + s3 */
+    keel_rt_binary(rt, f, 4, "+", 0, 1, 0, 1);
+    keel_rt_binary(rt, f, 4, "+", 4, 2, 0, 1);
+    keel_rt_binary(rt, f, 4, "+", 4, 3, 0, 1);
+    f->hdr.result = f->hdr.slots[4];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_flex_witness_sum(KeelRt *rt, KeelFrame *f) {
+    /* evidence deps: 0, 1; arg: 2 -> return s0 + s1 + s2 */
+    keel_rt_binary(rt, f, 3, "+", 0, 1, 0, 1);
+    keel_rt_binary(rt, f, 3, "+", 3, 2, 0, 1);
+    f->hdr.result = f->hdr.slots[3];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_flex_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[0] = keel_val_int(10);
+        f->hdr.slots[1] = keel_val_int(20);
+        f->hdr.slots[2] = keel_val_int(30);
+        f->hdr.slots[3] = keel_val_int(40);
+
+        /* 4-element Tuple */
+        int32_t targs[4] = { 0, 1, 2, 3 };
+        CHECK(keel_rt_tuple_make(rt, f, 4, targs, 4) == KEEL_OK, "tuple4 make");
+
+        /* 3-field Record + Copy + Builder Field_set */
+        int32_t rargs[3] = { 0, 1, 2 };
+        CHECK(keel_rt_construct(rt, f, 5, 0, rargs, 3) == KEEL_OK, "record3 make");
+        const char *cp_names[1] = { "c" };
+        int32_t cp_vals[1] = { 3 };
+        CHECK(keel_rt_copy(rt, f, 5, 5, cp_names, cp_vals, 1) == KEEL_OK, "record3 copy");
+
+        /* 3-field Class + Field_set on all 3 fields */
+        CHECK(keel_rt_construct(rt, f, 6, 1, rargs, 3) == KEEL_OK, "class3 make");
+        CHECK(keel_rt_field_set(rt, f, 12, 6, 3, "c", 0) == KEEL_OK, "class3 set c");
+
+        /* 3-payload Variant */
+        CHECK(keel_rt_variant(rt, f, 7, "Tri", "Mk", rargs, 3) == KEEL_OK, "variant3 make");
+
+        /* 4-element ValArray via List + String concat + rune_spans (3-tuples) */
+        CHECK(keel_rt_list_make(rt, f, 8, targs, 4) == KEEL_OK, "list4 make");
+        CHECK(keel_rt_lit_str(rt, f, 9, "ab", 2) == KEEL_OK, "str1");
+        CHECK(keel_rt_lit_str(rt, f, 10, "cd", 2) == KEEL_OK, "str2");
+        int32_t cargs[2] = { 9, 10 };
+        CHECK(keel_rt_str_op(rt, f, 9, "concat", cargs, 2, 0) == KEEL_OK, "str concat");
+        int32_t rsargs[1] = { 9 };
+        CHECK(keel_rt_str_op(rt, f, 10, "rune_spans", rsargs, 1, 0) == KEEL_OK, "rune_spans");
+
+        /* 3-capture Closure + 2-dep Evidence */
+        CHECK(keel_rt_closure_make(rt, f, 11, 1, rargs, 3) == KEEL_OK, "closure3 make");
+        int32_t eargs[2] = { 0, 1 };
+        CHECK(keel_rt_evidence_make(rt, f, 12, "FlexEv", eargs, 2) == KEEL_OK, "evidence2 make");
+
+        /* Force minor + major GC to promote and scan every flexible-array struct */
+        keel_gc_minor(rt);
+        keel_gc_major(rt);
+
+        /* Read back indices 0..3 from Tuple */
+        for (int32_t i = 0; i < 4; i++) {
+            CHECK(keel_rt_tuple_get(rt, f, 13, 4, i) == KEEL_OK, "tuple get");
+            CHECK(f->hdr.slots[13].payload == (i + 1) * 10, "tuple elem intact");
+        }
+        /* Read back fields from Record and Class */
+        CHECK(keel_rt_field_get(rt, f, 13, 5, "a", 0) == KEEL_OK && f->hdr.slots[13].payload == 10, "rec.a");
+        CHECK(keel_rt_field_get(rt, f, 13, 5, "b", 0) == KEEL_OK && f->hdr.slots[13].payload == 20, "rec.b");
+        CHECK(keel_rt_field_get(rt, f, 13, 5, "c", 0) == KEEL_OK && f->hdr.slots[13].payload == 40, "rec.c");
+        CHECK(keel_rt_field_get(rt, f, 13, 6, "c", 0) == KEEL_OK && f->hdr.slots[13].payload == 40, "cls.c");
+        /* Read back payloads from Variant */
+        CHECK(keel_rt_payload(rt, f, 13, 7, 2) == KEEL_OK && f->hdr.slots[13].payload == 30, "var[2]");
+        /* Read back ValArray item 3 */
+        f->hdr.slots[14] = keel_val_int(3);
+        CHECK(keel_rt_index(rt, f, 13, 8, 14, 0) == KEEL_OK && f->hdr.slots[13].payload == 40, "list[3]");
+        /* Read back String */
+        KeelObjString *cat = (KeelObjString *)keel_val_as_obj(f->hdr.slots[9]);
+        CHECK(cat && cat->len == 4 && memcmp(cat->data, "abcd", 5) == 0, "concat string");
+
+        /* Call 3-capture closure */
+        int32_t call_cl[2] = { 11, 3 };
+        st = keel_rt_call_indirect(rt, f, 13, call_cl, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(f->hdr.slots[13].tag == KEEL_VAL_INT && f->hdr.slots[13].payload == 100, "closure3 sum == 100");
+        /* Call 2-dep evidence witness */
+        int32_t call_ev[2] = { 12, 2 };
+        st = keel_rt_call_witness(rt, f, 14, "sum", call_ev, 2, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        CHECK(f->hdr.slots[14].tag == KEEL_VAL_INT && f->hdr.slots[14].payload == 60, "evidence2 sum == 60");
+        f->hdr.result = keel_val_int(160);
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_flex_arrays_ubsan(void) {
+    static const KeelFnDesc fns[] = {
+        { "main",       fn_flex_main,        0, NULL, 16, 0 },
+        { "cl3",        fn_flex_closure,     4, k_p4,  5, 0 },
+        { "FlexEv.sum", fn_flex_witness_sum, 3, k_p3,  4, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 2, k_flex_schemas, 0, NULL, 3, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    CHECK(ok && val.tag == KEEL_VAL_INT && val.payload == 160, "flex arrays UBSan stress passed");
+    keel_rt_destroy(rt);
+}
+
+/* --- 5.4. Long (>260-char) nominal key names in Map/Set --- */
+
+#define LONG_NOMINAL_KEY_NAME \
+    "LongNominalKeyTypeName_" \
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_" \
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_" \
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_" \
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+_Static_assert(sizeof(LONG_NOMINAL_KEY_NAME) - 1 > 260, "Long nominal key name must exceed 260 chars");
+
+static const KeelSchema k_long_key_schemas[] = {
+    { LONG_NOMINAL_KEY_NAME, KEEL_SCHEMA_RECORD, 2, k_key_fields }
+};
+
+static int32_t fn_long_key_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_collection_new(rt, f, 10, KEEL_LAYOUT_MUT_MAP);
+        keel_rt_collection_new(rt, f, 11, KEEL_LAYOUT_MUT_SET);
+
+        /* MutMap insert Key(1, "a") -> 100 */
+        f->hdr.slots[0] = keel_val_int(1);
+        keel_rt_lit_str(rt, f, 1, "a", 1);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        f->hdr.slots[3] = keel_val_int(100);
+        int32_t iargs[3] = { 10, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 4, "insert", iargs, 3, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(keel_rt_tag_eq(f, 4, "None") == 1, "long key map first insert None");
+        /* MutMap overwrite with equal parity Key(3, "b") -> 200 (triggers .hash and .eq!) */
+        f->hdr.slots[0] = keel_val_int(3);
+        keel_rt_lit_str(rt, f, 1, "b", 1);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        f->hdr.slots[3] = keel_val_int(200);
+        int32_t iargs[3] = { 10, 2, 3 };
+        st = keel_rt_collection_op(rt, f, 4, "insert", iargs, 3, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        CHECK(keel_rt_tag_eq(f, 4, "Some") == 1, "long key map overwrite returned Some");
+        keel_rt_payload(rt, f, 5, 4, 0);
+        CHECK(f->hdr.slots[5].payload == 100, "long key map previous value == 100");
+        /* MutMap lookup with Key(5, "c") */
+        f->hdr.slots[0] = keel_val_int(5);
+        keel_rt_lit_str(rt, f, 1, "c", 1);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        int32_t gargs[2] = { 10, 2 };
+        st = keel_rt_collection_op(rt, f, 4, "get", gargs, 2, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        CHECK(keel_rt_tag_eq(f, 4, "Some") == 1, "long key map get Some");
+        keel_rt_payload(rt, f, 5, 4, 0);
+        CHECK(f->hdr.slots[5].payload == 200, "long key map get == 200");
+
+        /* MutSet insert Key(1, "s1") -> true */
+        f->hdr.slots[0] = keel_val_int(1);
+        keel_rt_lit_str(rt, f, 1, "s1", 2);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        int32_t sargs[2] = { 11, 2 };
+        st = keel_rt_collection_op(rt, f, 4, "insert", sargs, 2, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4: {
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_BOOL && f->hdr.slots[4].payload == 1, "long key set insert true");
+        /* MutSet insert Key(7, "s2") -> false (same parity -> equal!) */
+        f->hdr.slots[0] = keel_val_int(7);
+        keel_rt_lit_str(rt, f, 1, "s2", 2);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        int32_t sargs[2] = { 11, 2 };
+        st = keel_rt_collection_op(rt, f, 4, "insert", sargs, 2, 0, 5);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 5: {
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_BOOL && f->hdr.slots[4].payload == 0, "long key set duplicate false");
+        /* MutSet contains Key(9, "s3") -> true */
+        f->hdr.slots[0] = keel_val_int(9);
+        keel_rt_lit_str(rt, f, 1, "s3", 2);
+        int32_t kargs[2] = { 0, 1 };
+        keel_rt_construct(rt, f, 2, 0, kargs, 2);
+        int32_t sargs[2] = { 11, 2 };
+        st = keel_rt_collection_op(rt, f, 4, "contains", sargs, 2, 0, 6);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 6:
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_BOOL && f->hdr.slots[4].payload == 1, "long key set contains true");
+        f->hdr.result = keel_val_bool(true);
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_long_nominal_keys(void) {
+    static const KeelFnDesc fns[] = {
+        { "main",                          fn_long_key_main, 0, NULL, 12, 0 },
+        { LONG_NOMINAL_KEY_NAME ".eq",     fn_key_eq,        2, k_p2,  6, 0 },
+        { LONG_NOMINAL_KEY_NAME ".hash",   fn_key_hash,      2, k_p2,  5, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 1, k_long_key_schemas, 0, NULL, 3, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    if (!ok) {
+        fprintf(stderr, "FAIL long nominal key test: %s\n",
+                (fail && fail->primary) ? fail->primary->data : "unknown");
+        exit(1);
+    }
+    CHECK(val.tag == KEEL_VAL_BOOL && val.payload == 1, "long nominal key Map/Set passed");
+    keel_rt_destroy(rt);
+}
+
+/* --- 5.5. Embedded NUL preservation in text panic diagnostics --- */
+
+static void test_embedded_nul_panic_text(void) {
+    static const KeelFnDesc fns[] = {
+        { "main", fn_noop_main, 0, NULL, 1, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, false);
+
+    static const char prim_bytes[] = "head\0tail";
+    static const char sup_bytes[] = "sup\0after";
+    size_t mark = rt->temp_root_count;
+    KeelObjFailure *f1 = keel_alloc_failure(rt, prim_bytes, sizeof(prim_bytes) - 1, keel_no_span());
+    size_t r1 = keel_gc_root_push(rt, keel_val_obj(&f1->hdr));
+    KeelObjFailure *f2 = keel_alloc_failure(rt, sup_bytes, sizeof(sup_bytes) - 1, keel_no_span());
+    size_t r2 = keel_gc_root_push(rt, keel_val_obj(&f2->hdr));
+    KeelObjFailure *merged = keel_failure_append(rt, r1, r2);
+    size_t rm = keel_gc_root_push(rt, keel_val_obj(&merged->hdr));
+
+    const char *tmp_dir = getenv("TEMP");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TMP");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = ".";
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/keel_smoke_nul_diag.tmp", tmp_dir);
+    FILE *fp = fopen(tmp_path, "wb+");
+    CHECK(fp != NULL, "open binary temp file for NUL panic output test");
+
+    merged = (KeelObjFailure *)keel_val_as_obj(rt->temp_roots[rm]);
+    keel_emit_text_output(rt, false, keel_val_unit(), merged, fp, fp);
+
+    CHECK(fseek(fp, 0, SEEK_END) == 0, "seek end");
+    long nbytes = ftell(fp);
+    CHECK(fseek(fp, 0, SEEK_SET) == 0, "seek start");
+
+    static const char expected[] = "E_PANIC: head\0tail\nsuppressed: sup\0after\n";
+    size_t expected_len = sizeof(expected) - 1;
+    CHECK(nbytes == (long)expected_len, "embedded NUL panic output preserves exact byte length");
+
+    char got[128];
+    memset(got, 0x5A, sizeof(got));
+    size_t nread = fread(got, 1, expected_len, fp);
+    fclose(fp);
+    remove(tmp_path);
+
+    CHECK(nread == expected_len && memcmp(got, expected, expected_len) == 0,
+          "embedded NUL panic output preserves bytes after NUL in primary and suppressed");
+
+    keel_gc_root_pop(rt, mark);
+    keel_rt_destroy(rt);
+}
+
+/* --- 5.6. Native CLI KEEL_RT_* env isolation, UTF-8 argv, and CLI exit codes --- */
+
+#ifdef _WIN32
+static void smoke_setenv(const char *k, const char *v) { _putenv_s(k, v ? v : ""); }
+#else
+static void smoke_setenv(const char *k, const char *v) {
+    if (v) setenv(k, v, 1); else unsetenv(k);
+}
+#endif
+
+static int32_t fn_ret_256(KeelRt *rt, KeelFrame *frame) {
+    (void)rt;
+    frame->hdr.result = keel_val_int(256);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ret_neg256(KeelRt *rt, KeelFrame *frame) {
+    (void)rt;
+    frame->hdr.result = keel_val_int(-256);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ret_err_boom(KeelRt *rt, KeelFrame *frame) {
+    size_t mark = rt->temp_root_count;
+    KeelObjString *s = keel_alloc_string(rt, "boom", 4);
+    size_t r_s = keel_gc_root_push(rt, keel_val_obj(&s->hdr));
+    KeelObjVariant *v = keel_alloc_variant1(rt, "Result", "Err", r_s);
+    keel_gc_root_pop(rt, mark);
+    frame->hdr.result = keel_val_obj(&v->hdr);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ret_ok_unit(KeelRt *rt, KeelFrame *frame) {
+    size_t mark = rt->temp_root_count;
+    size_t r_u = keel_gc_root_push(rt, keel_val_unit());
+    KeelObjVariant *v = keel_alloc_variant1(rt, "Result", "Ok", r_u);
+    keel_gc_root_pop(rt, mark);
+    frame->hdr.result = keel_val_obj(&v->hdr);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_check_user_args(KeelRt *rt, KeelFrame *frame) {
+    (void)rt;
+    KeelVal lv = frame->hdr.slots[0];
+    if (lv.tag != KEEL_VAL_OBJ || lv.payload == 0) {
+        frame->hdr.result = keel_val_int(99);
+        return KEEL_STEP_DONE;
+    }
+    KeelObjList *lst = (KeelObjList *)keel_val_as_obj(lv);
+    int64_t ok = (lst->len == 3) ? 1 : 0;
+    if (ok) {
+        KeelObjString *s0 = (KeelObjString *)keel_val_as_obj(lst->arr->items[0]);
+        KeelObjString *s1 = (KeelObjString *)keel_val_as_obj(lst->arr->items[1]);
+        KeelObjString *s2 = (KeelObjString *)keel_val_as_obj(lst->arr->items[2]);
+        ok = (s0->len == 6 && memcmp(s0->data, "--json", 6) == 0 &&
+              s1->len == 7 && memcmp(s1->data, "--entry", 7) == 0 &&
+              s2->len == 3 && memcmp(s2->data, "foo", 3) == 0) ? 1 : 0;
+    }
+    frame->hdr.result = keel_val_int(ok ? 0 : 77);
+    return KEEL_STEP_DONE;
+}
+
+static void test_cli_max_call_depth_validation(void) {
+    static const int32_t p0[1] = { 0 };
+    static const KeelFnDesc fns[] = {
+        { "main", fn_noop_main, 0, NULL, 1, 0 },
+        { "ret256", fn_ret_256, 0, NULL, 1, 0 },
+        { "retneg256", fn_ret_neg256, 0, NULL, 1, 0 },
+        { "reterr", fn_ret_err_boom, 0, NULL, 1, 0 },
+        { "retok", fn_ret_ok_unit, 0, NULL, 1, 0 },
+        { "with_args", fn_check_user_args, 1, p0, 1, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 6, fns
+    };
+
+    const char *bad_vals[] = {
+        "2junk",
+        "99999999999999999999",
+        "2147483648",
+        " 10",
+        "0",
+        "-5",
+        "+8"
+    };
+    char prog[] = "keel_test";
+    char *argv0[1] = { prog };
+    for (size_t i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
+        smoke_setenv("KEEL_RT_MAX_CALL_DEPTH", bad_vals[i]);
+        int rc = keel_rt_main(&mod, 1, argv0);
+        CHECK(rc == 2, "invalid KEEL_RT_MAX_CALL_DEPTH must exit with code 2");
+    }
+    smoke_setenv("KEEL_RT_MAX_CALL_DEPTH", "");
+
+    /* Invalid UTF-8 in argv[1] for main(args) exits 2 */
+    {
+        char bad_utf8[3] = { (char)0xFF, (char)0xFE, '\0' };
+        char *argv_bad[2] = { prog, bad_utf8 };
+        int rc = keel_rt_main_cli(&mod, "with_args", KEEL_CLI_RET_INT | KEEL_CLI_FLAG_ACCEPTS_ARGS, 2, argv_bad);
+        CHECK(rc == 2, "invalid UTF-8 argv[1] must exit with code 2");
+    }
+
+    /* Flag-like user args (--json, --entry, foo) pass through untouched to main(args) */
+    {
+        char a1[] = "--json";
+        char a2[] = "--entry";
+        char a3[] = "foo";
+        char *argv_flags[4] = { prog, a1, a2, a3 };
+        int rc = keel_rt_main_cli(&mod, "with_args", KEEL_CLI_RET_INT | KEEL_CLI_FLAG_ACCEPTS_ARGS, 4, argv_flags);
+        CHECK(rc == 0, "flag-like user args reach main(args) verbatim");
+    }
+
+    /* CLI entry override without JSON mode is rejected with exit 2 */
+    {
+        smoke_setenv("KEEL_RT_ENTRY", "ret256");
+        int rc = keel_rt_main_cli(&mod, "retok", KEEL_CLI_RET_RESULT, 1, argv0);
+        smoke_setenv("KEEL_RT_ENTRY", "");
+        CHECK(rc == 2, "overriding CLI entry function in CLI mode must exit 2");
+    }
+
+    /* CLI Int exit mapping: 256 and -256 must map to 1 (never 0) */
+    CHECK(keel_rt_main_cli(&mod, "ret256", KEEL_CLI_RET_INT, 1, argv0) == 1,
+          "CLI Int 256 maps to exit 1");
+    CHECK(keel_rt_main_cli(&mod, "retneg256", KEEL_CLI_RET_INT, 1, argv0) == 1,
+          "CLI Int -256 maps to exit 1");
+
+    /* CLI Result[Unit, String] exit mapping: Ok -> 0, Err("boom") -> 1 */
+    CHECK(keel_rt_main_cli(&mod, "retok", KEEL_CLI_RET_RESULT, 1, argv0) == 0,
+          "CLI Result Ok(()) maps to exit 0");
+    CHECK(keel_rt_main_cli(&mod, "reterr", KEEL_CLI_RET_RESULT, 1, argv0) == 1,
+          "CLI Result Err(\"boom\") maps to exit 1");
+}
+
+/* Compile-and-link check ensuring ALL 52 symbols in keel_rt.h are defined */
+static void test_abi_symbol_completeness(void) {
+    CHECK((uintptr_t)(void (*)(void))keel_rt_main != 0, "keel_rt_main");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_main_cli != 0, "keel_rt_main_cli");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_tick != 0, "keel_rt_tick");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_edge != 0, "keel_rt_edge");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_tag_eq != 0, "keel_rt_tag_eq");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_lit_str != 0, "keel_rt_lit_str");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_lit_bytes != 0, "keel_rt_lit_bytes");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_const_get != 0, "keel_rt_const_get");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_unary != 0, "keel_rt_unary");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_binary != 0, "keel_rt_binary");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_int_op != 0, "keel_rt_int_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_str_op != 0, "keel_rt_str_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_tuple_make != 0, "keel_rt_tuple_make");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_tuple_get != 0, "keel_rt_tuple_get");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_construct != 0, "keel_rt_construct");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_field_get != 0, "keel_rt_field_get");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_field_set != 0, "keel_rt_field_set");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_copy != 0, "keel_rt_copy");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_variant != 0, "keel_rt_variant");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_tag_is != 0, "keel_rt_tag_is");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_payload != 0, "keel_rt_payload");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_list_make != 0, "keel_rt_list_make");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_index != 0, "keel_rt_index");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_collection_new != 0, "keel_rt_collection_new");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_collection_op != 0, "keel_rt_collection_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_builder_new != 0, "keel_rt_builder_new");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_builder_freeze != 0, "keel_rt_builder_freeze");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_slice_borrow != 0, "keel_rt_slice_borrow");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_slice_op != 0, "keel_rt_slice_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_cell_new != 0, "keel_rt_cell_new");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_cell_get != 0, "keel_rt_cell_get");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_cell_set != 0, "keel_rt_cell_set");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_closure_make != 0, "keel_rt_closure_make");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_call_direct != 0, "keel_rt_call_direct");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_call_indirect != 0, "keel_rt_call_indirect");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_evidence_make != 0, "keel_rt_evidence_make");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_call_witness != 0, "keel_rt_call_witness");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_defer_push != 0, "keel_rt_defer_push");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_defer_run != 0, "keel_rt_defer_run");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_recover_enter != 0, "keel_rt_recover_enter");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_recover_exit != 0, "keel_rt_recover_exit");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_panic != 0, "keel_rt_panic");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_trace != 0, "keel_rt_trace");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_ref_eq != 0, "keel_rt_ref_eq");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_io_op != 0, "keel_rt_io_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_atomic_op != 0, "keel_rt_atomic_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_mutex_op != 0, "keel_rt_mutex_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_channel_op != 0, "keel_rt_channel_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_task_op != 0, "keel_rt_task_op");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_async_spawn != 0, "keel_rt_async_spawn");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_async_await != 0, "keel_rt_async_await");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_async_scope != 0, "keel_rt_async_scope");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_par_map != 0, "keel_rt_par_map");
+    CHECK((uintptr_t)(void (*)(void))keel_rt_par_reduce != 0, "keel_rt_par_reduce");
+}
+
+static void test_cabi_module_validation(void) {
+    static const int32_t p0[1] = { 0 };
+    static const int32_t p_bad[1] = { 5 };
+    static const KeelFnDesc good_fns[] = {
+        { "main", fn_noop_main, 0, NULL, 1, 0 }
+    };
+    static const KeelFnDesc bad_step_fns[] = {
+        { "main", NULL, 0, NULL, 1, 0 }
+    };
+    static const KeelFnDesc bad_param_slot_fns[] = {
+        { "f", fn_noop_main, 1, p_bad, 2, 0 }
+    };
+    static const KeelFnDesc one_param_fns[] = {
+        { "f", fn_noop_main, 1, p0, 2, 0 }
+    };
+    static const KeelSchema bad_schema_kind[] = {
+        { "S", 99, 0, NULL }
+    };
+    static const KeelConstInit bad_const_fn[] = {
+        { "C", 5 }
+    };
+    static const KeelConstInit bad_const_params[] = {
+        { "C", 0 }
+    };
+    KeelInstance *inst = NULL;
+    KeelCabiBytes err = { NULL, 0 };
+
+    /* 1. NULL module */
+    CHECK(keel_cabi_instance_create(NULL, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+          "cabi rejects NULL module");
+    keel_cabi_bytes_free(&err);
+
+    /* 2. Negative span_count / NULL spans with positive count */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 2, NULL, 0, NULL, 0, NULL, 1, good_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects NULL spans with span_count > 0");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 3. Invalid schema kind */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 1, bad_schema_kind, 0, NULL, 1, good_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects invalid schema kind");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 4. NULL fn step */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, bad_step_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects NULL fn step");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 5. Out-of-bounds param slot */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, bad_param_slot_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects out-of-range param_slots");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 6. Const fn_id out of range */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 1, bad_const_fn, 1, good_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects const fn_id out of range");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 7. Const pointing to non-zero-param function */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 1, bad_const_params, 1, one_param_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_ERR_INVALID_ARG && inst == NULL,
+              "cabi rejects const initializer with params");
+        keel_cabi_bytes_free(&err);
+    }
+
+    /* 8. Valid minimal module succeeds and destroys cleanly */
+    {
+        KeelModule m = { KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, good_fns };
+        CHECK(keel_cabi_instance_create(&m, &inst, &err) == KEEL_CABI_OK && inst != NULL,
+              "cabi accepts valid minimal module");
+        keel_cabi_instance_destroy(&m, inst);
+        keel_cabi_bytes_free(&err);
+    }
+}
+
+static int32_t fn_cli_panic(KeelRt *rt, KeelFrame *f) {
+    keel_rt_closure_make(rt, f, 0, 2, NULL, 0);
+    keel_rt_defer_push(rt, f, 1, 0);
+    keel_rt_lit_str(rt, f, 0, "root boom", 9);
+    return keel_rt_panic(rt, f, 0, 0);
+}
+
+int main(int argc, char **argv) {
+    /* If invoked with --cli-test, exercise keel_rt_main directly with remaining flags */
+    if (argc >= 2 && strcmp(argv[1], "--cli-test") == 0) {
+        static const KeelFnDesc fns[] = {
+            { "main",      fn_gc_stress, 0, NULL, 8, 0 },
+            { "explode",   fn_cli_panic, 0, NULL, 2, 0 },
+            { "defer_two", fn_defer_two, 0, NULL, 2, 0 }
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 1, k_gc_schemas, 0, NULL, 3, fns
+        };
+        return keel_rt_main(&mod, argc - 1, argv + 1);
+    }
+
+    test_abi_symbol_completeness();
+    test_float_formatting();
+    test_gc_core();
+    test_gc_safepoints();
+    test_gc_generations();
+    test_scheduler_and_runtime();
+    test_ctfe_errors();
+    test_extra_edge_cases();
+    test_wait_token_teardown();
+    test_gc_size_and_overflow();
+    test_flex_arrays_ubsan();
+    test_long_nominal_keys();
+    test_embedded_nul_panic_text();
+    test_cli_max_call_depth_validation();
+    test_cabi_module_validation();
+
+    printf("test_gc_smoke: %d checks passed\n", g_checks);
+    return 0;
+}

@@ -1,0 +1,748 @@
+package keel_compiler version "1.0.0"
+module check.types
+
+import module support.diag
+import module support.ordered_map
+import module support.symbol
+import module syntax.ast
+
+pub enum Eff { EffIo, EffAsync, EffMut, EffVar(name: String) }
+pub record EffRow(items: List[Eff])
+pub enum CapBound { CapAny, CapSendable, CapData, CapEffect }
+
+pub enum Ty {
+  TUnit, TBool, TInt, TFloat, TRune, TString, TBytes, TRange, TFailure, TNever,
+  TVar(name: String),
+  TOption(value: Ty), TResult(ok: Ty, err: Ty), TTuple(items: List[Ty]),
+  TList(item: Ty), TSet(key: Ty), TMap(key: Ty, value: Ty),
+  TMutList(item: Ty), TMutSet(key: Ty), TMutMap(key: Ty, value: Ty),
+  TAtomic(item: Ty), TMutex(item: Ty), TChannel(item: Ty), TTask(item: Ty),
+  TNominal(name: String, args: List[Ty]),
+  TFn(fn_sendable: Bool, fn_params: List[ParamTy], fn_ret: Ty, fn_effs: EffRow)
+}
+
+pub enum ParamTy {
+  PVal(value: Ty), PScopedMut(value: Ty), PScopedView(view: ScopedView),
+  PScopedFn(sfn_params: List[ParamTy], sfn_ret: Ty, sfn_effs: EffRow)
+}
+
+pub enum ScopedView { SVAsyncScope, SVByteSlice, SVMutexGuard(state: Ty), SVHashState }
+pub record IfaceRef(ir_name: String, ir_args: List[Ty])
+pub record Req(req_iface: IfaceRef, req_subject: Ty)
+pub record TParam(tp_name: String, tp_bound: CapBound, tp_at: diag.Span)
+pub enum FnParam {
+  FPVal(name: String, typ: ParamTy, at: diag.Span),
+  FPUsing(name: String, req: Req, at: diag.Span)
+}
+
+pub record FnSig(
+  fs_vis: ast.Vis, fs_unsafe: Bool, fs_name: String, fs_tparams: List[TParam],
+  fs_has_self: Bool, fs_params: List[FnParam], fs_ret: Option[Ty],
+  fs_where: List[(String, Req, diag.Span)], fs_alias_args: List[(Ty, diag.Span)],
+  fs_key_params: Map[String, Unit], fs_effs: Option[EffRow], fs_at: diag.Span
+)
+
+pub record FieldInfo(fi_name: String, fi_mut: Bool, fi_ty: Ty, fi_at: diag.Span)
+pub record EnumCaseInfo(eci_name: String, eci_fields: List[FieldInfo], eci_at: diag.Span)
+pub enum NominalKind {
+  NKRecord(fields: List[FieldInfo]),
+  NKClass(fields: List[FieldInfo]),
+  NKEnum(cases: List[EnumCaseInfo])
+}
+
+pub record NominalDecl(
+  nd_vis: ast.Vis, nd_opaque: Bool, nd_name: String, nd_tparams: List[TParam], nd_kind: NominalKind,
+  nd_conforms: List[IfaceRef], nd_methods: Map[String, (FnSig, ast.Expr)], nd_at: diag.Span
+)
+pub record IfaceDecl(
+  id_vis: ast.Vis, id_name: String, id_tparams: List[TParam],
+  id_methods: Map[String, FnSig], id_at: diag.Span
+)
+pub record WitnessDecl(
+  wd_vis: ast.Vis, wd_name: String, wd_tparams: List[TParam], wd_iface: IfaceRef,
+  wd_target: Ty, wd_where: List[(String, Req, diag.Span)], wd_alias_args: List[(Ty, diag.Span)],
+  wd_methods: Map[String, (FnSig, ast.Expr)], wd_at: diag.Span
+)
+pub record ExtDecl(
+  ed_vis: ast.Vis, ed_name: String, ed_tparams: List[TParam], ed_target: Ty,
+  ed_methods: Map[String, (FnSig, ast.Expr)], ed_at: diag.Span
+)
+pub record ConstraintDecl(
+  cd_vis: ast.Vis, cd_name: String, cd_param: String, cd_reqs: List[Req],
+  cd_alias_args: List[(Ty, diag.Span)], cd_at: diag.Span
+)
+pub record ConstDecl(
+  ct_vis: ast.Vis, ct_name: String, ct_ty: Option[Ty], ct_init: ast.Expr, ct_at: diag.Span
+)
+
+// Name sets use unit-valued maps, allowing ordered iteration in subsequent passes.
+pub record Catalog(
+  cat_file: ast.File,
+  cat_nominals: Map[String, NominalDecl],
+  cat_ifaces: Map[String, IfaceDecl],
+  cat_witnesses: Map[String, WitnessDecl],
+  cat_extensions: Map[String, ExtDecl],
+  cat_constraints: Map[String, ConstraintDecl],
+  cat_fns: Map[String, (FnSig, ast.Expr)],
+  cat_consts: Map[String, ConstDecl],
+  cat_header_ext_imports: List[(String, Option[String], Map[String, Unit])],
+  cat_local_decls: Map[String, Unit],
+  cat_local_nominals: Map[String, String],
+  cat_local_ifaces: Map[String, String],
+  cat_local_fns: Map[String, String],
+  cat_local_consts: Map[String, String],
+  cat_local_witnesses: Map[String, String],
+  cat_local_extensions: Map[String, String],
+  cat_local_constraints: Map[String, String],
+  cat_private_methods: Map[String, Map[String, Unit]],
+  cat_nominal_roots: Map[String, String]
+)
+
+// Structural equality includes function sendability, parameter modes and row order.
+pub fn ty_eq(a: Ty, b: Ty) -> Bool / {} = a == b
+pub fn param_ty_eq(a: ParamTy, b: ParamTy) -> Bool / {} = a == b
+
+// Centralized Axis 4 opaque nominal representation gate (defining module only).
+pub fn can_access_representation(cat: Catalog, key: String) -> Bool / {} = match cat.cat_nominals.get(key) {
+  .Some(nd) => !nd.nd_opaque || cat.cat_local_decls.contains(key),
+  .None => false
+}
+
+pub fn opaque_error(key: String, action: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag("E_OPAQUE",
+    "cannot ${action} opaque type '${symbol.display_name(key)}' outside its defining module",
+    [("opaque", at)])
+
+// Fresh effect names use a decimal counter, so $ce10 follows $ce9.
+pub fn fresh_eff_num(name: String) -> Option[Int] / {} {
+  let raw = name.bytes()
+  if raw.len <= 3 || raw[0..<3] != b"$ce" { return .None }
+  let mut i = 3
+  let neg = raw[i] == 45
+  if neg || raw[i] == 43 { i = i + 1 }
+  let mut base = 10
+  let mut unsigned = false
+  if i + 1 < raw.len && raw[i] == 48 {
+    let prefix = raw[i + 1] | 32
+    if prefix == 120 || prefix == 111 || prefix == 98 || prefix == 117 {
+      base = if prefix == 120 { 16 } else if prefix == 111 { 8 } else if prefix == 98 { 2 } else { 10 }
+      unsigned = true
+      i = i + 2
+    }
+  }
+  if i == raw.len || raw[i] == 95 { return .None }
+  let max = if unsigned { 9223372036854775807 } else if neg { 4611686018427387904 } else { 4611686018427387903 }
+  let mut n = 0
+  while i < raw.len {
+    let b = raw[i]
+    if b != 95 {
+      let d = if b >= 48 && b <= 57 { b - 48 }
+        else if (b | 32) >= 97 && (b | 32) <= 102 { (b | 32) - 87 }
+        else { return .None }
+      if d >= base || n > (max - d) / base { return .None }
+      n = n * base + d
+    }
+    i = i + 1
+  }
+  let value = if neg { -n } else { n }
+  .Some((value << 1) >> 1)
+}
+
+pub fn compare_eff_var_name(a: String, b: String) -> Int / {} =
+  match (fresh_eff_num(a), fresh_eff_num(b)) {
+    (.Some(x), .Some(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+    _ => ordered_map.cmp_str(a, b)
+  }
+
+fn rank(e: Eff) -> Int / {} = match e {
+  .EffIo => 0, .EffAsync => 1, .EffMut => 2, .EffVar(_) => 3
+}
+
+pub fn compare_eff(a: Eff, b: Eff) -> Int / {} = match (a, b) {
+  (.EffVar(x), .EffVar(y)) => compare_eff_var_name(x, y),
+  _ => rank(a) - rank(b)
+}
+
+fn eff_at(out: scoped mut List[Eff], i: Int) -> Eff / {} =
+  match out.get(i) { .Some(e) => e, .None => panic("effect index out of range") }
+
+fn insert_eff(out: scoped mut List[Eff], e: Eff) -> Unit / {} {
+  let mut pos = out.len
+  while pos > 0 && compare_eff(e, eff_at(out, pos - 1)) < 0 { pos = pos - 1 }
+  if pos > 0 && compare_eff(e, eff_at(out, pos - 1)) == 0 { return unit }
+  out.push(e)
+  let mut i = out.len - 1
+  while i > pos {
+    let prev = eff_at(out, i - 1)
+    out.set(i, prev)
+    i = i - 1
+  }
+  out.set(pos, e)
+}
+
+fn add_effs(out: scoped mut List[Eff], row: List[Eff]) -> Unit / {} {
+  let mut i = 0
+  while i < row.len {
+    insert_eff(out, row[i])
+    i = i + 1
+  }
+}
+
+pub fn normalize_effs(items: List[Eff]) -> EffRow / {} =
+  EffRow(List[Eff].build { out => add_effs(out, items) })
+
+pub fn eff_of_ast(tag: ast.EffectTag) -> Eff / {} = match tag {
+  .EffIo => .EffIo, .EffAsync => .EffAsync, .EffMut => .EffMut, .EffVar(v) => .EffVar(v)
+}
+
+pub fn eff_name(e: Eff) -> String / {} = match e {
+  .EffIo => "IO", .EffAsync => "Async", .EffMut => "Mut", .EffVar(v) => v
+}
+
+pub fn eff_has(row: EffRow, e: Eff) -> Bool / {} {
+  let mut i = 0
+  while i < row.items.len {
+    if row.items[i] == e { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn eff_has_concrete_async(row: EffRow) -> Bool / {} = eff_has(row, .EffAsync)
+
+pub fn eff_may_suspend(row: EffRow) -> Bool / {} {
+  let mut i = 0
+  while i < row.items.len {
+    match row.items[i] {
+      .EffAsync => return true, .EffVar(_) => return true, .EffIo => unit, .EffMut => unit
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn eff_union(a: EffRow, b: EffRow) -> EffRow / {} =
+  EffRow(List[Eff].build { out =>
+    add_effs(out, a.items)
+    add_effs(out, b.items)
+  })
+
+pub fn eff_subset(sub: EffRow, sup: EffRow) -> Bool / {} {
+  let mut i = 0
+  while i < sub.items.len {
+    if !eff_has(sup, sub.items[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn eff_fits(sub: EffRow, sup: EffRow) -> Bool / {} = eff_subset(sub, sup)
+
+pub fn show_effs(row: EffRow) -> String / {} {
+  if row.items.len == 0 { return "/ {}" }
+  if row.items.len == 1 { return "/ ".concat(eff_name(row.items[0])) }
+  "/ {".concat(row.items.map(e => eff_name(e)).join(", ")).concat("}")
+}
+
+fn show_named(name: String, args: List[Ty]) -> String / {} {
+  let display = symbol.display_name(name)
+  if args.len == 0 { return display }
+  "${display}[${args.map(a => show_ty(a)).join(", ")}]"
+}
+
+fn show_fn(ps: List[ParamTy], result: Ty, effs: EffRow) -> String / {} {
+  let params = ps.map(p => show_param_ty(p)).join(", ")
+  "fn(${params}) -> ${show_ty(result)} ${show_effs(effs)}"
+}
+
+pub fn show_ty(t: Ty) -> String / {} = match t {
+  .TUnit => "Unit",
+  .TBool => "Bool",
+  .TInt => "Int",
+  .TFloat => "Float",
+  .TRune => "Rune",
+  .TString => "String",
+  .TBytes => "Bytes",
+  .TRange => "Range",
+  .TFailure => "Failure",
+  .TNever => "Never",
+  .TVar(v) => v,
+  .TOption(a) => "Option[${show_ty(a)}]",
+  .TList(a) => "List[${show_ty(a)}]",
+  .TSet(a) => "Set[${show_ty(a)}]",
+  .TMutList(a) => "MutList[${show_ty(a)}]",
+  .TMutSet(a) => "MutSet[${show_ty(a)}]",
+  .TAtomic(a) => "Atomic[${show_ty(a)}]",
+  .TMutex(a) => "Mutex[${show_ty(a)}]",
+  .TChannel(a) => "Channel[${show_ty(a)}]",
+  .TTask(a) => "Task[${show_ty(a)}]",
+  .TResult(a, b) => "Result[${show_ty(a)}, ${show_ty(b)}]",
+  .TMap(a, b) => "Map[${show_ty(a)}, ${show_ty(b)}]",
+  .TMutMap(a, b) => "MutMap[${show_ty(a)}, ${show_ty(b)}]",
+  .TTuple(items) => "(".concat(items.map(a => show_ty(a)).join(", ")).concat(")"),
+  .TNominal(n, args) => show_named(n, args),
+  .TFn(send, ps, result, es) => (if send { "Sendable " } else { "" }).concat(show_fn(ps, result, es))
+}
+
+pub fn format_ty(t: Ty) -> String / {} = show_ty(t)
+
+pub fn show_param_ty(p: ParamTy) -> String / {} = match p {
+  .PVal(t) => show_ty(t),
+  .PScopedMut(t) => "scoped mut ".concat(show_ty(t)),
+  .PScopedView(view) => match view {
+    .SVAsyncScope => "scoped AsyncScope",
+    .SVByteSlice => "scoped ByteSlice",
+    .SVMutexGuard(t) => "scoped MutexGuard[${show_ty(t)}]",
+    .SVHashState => "scoped HashState"
+  },
+  .PScopedFn(ps, result, es) => "scoped ".concat(show_fn(ps, result, es))
+}
+
+pub fn show_iface_ref(ir: IfaceRef) -> String / {} = show_named(ir.ir_name, ir.ir_args)
+pub fn show_req(r: Req) -> String / {} = "${show_iface_ref(r.req_iface)} for ${show_ty(r.req_subject)}"
+
+pub fn subst_eff_row(esub: Map[String, EffRow], row: EffRow) -> EffRow / {} =
+  EffRow(List[Eff].build { out =>
+    let mut i = 0
+    while i < row.items.len {
+      let e = row.items[i]
+      match e {
+        .EffVar(v) => match esub.get(v) {
+          .Some(es) => add_effs(out, es.items),
+          .None => insert_eff(out, e)
+        },
+        _ => insert_eff(out, e)
+      }
+      i = i + 1
+    }
+  })
+
+pub fn subst_ty(tsub: Map[String, Ty], esub: Map[String, EffRow], t: Ty) -> Ty / {} {
+  if tsub.len == 0 && esub.len == 0 { return t }
+  match t {
+  .TVar(v) => match tsub.get(v) { .Some(a) => a, .None => t },
+  .TOption(a) => .TOption(subst_ty(tsub, esub, a)),
+  .TList(a) => .TList(subst_ty(tsub, esub, a)),
+  .TSet(a) => .TSet(subst_ty(tsub, esub, a)),
+  .TMutList(a) => .TMutList(subst_ty(tsub, esub, a)),
+  .TMutSet(a) => .TMutSet(subst_ty(tsub, esub, a)),
+  .TAtomic(a) => .TAtomic(subst_ty(tsub, esub, a)),
+  .TMutex(a) => .TMutex(subst_ty(tsub, esub, a)),
+  .TChannel(a) => .TChannel(subst_ty(tsub, esub, a)),
+  .TTask(a) => .TTask(subst_ty(tsub, esub, a)),
+  .TResult(a, b) => .TResult(subst_ty(tsub, esub, a), subst_ty(tsub, esub, b)),
+  .TMap(a, b) => .TMap(subst_ty(tsub, esub, a), subst_ty(tsub, esub, b)),
+  .TMutMap(a, b) => .TMutMap(subst_ty(tsub, esub, a), subst_ty(tsub, esub, b)),
+  .TTuple(xs) => .TTuple(xs.map(x => subst_ty(tsub, esub, x))),
+  .TNominal(n, xs) => .TNominal(n, xs.map(x => subst_ty(tsub, esub, x))),
+  .TFn(send, ps, ret, es) => .TFn(send, ps.map(p => subst_param_ty(tsub, esub, p)),
+                                   subst_ty(tsub, esub, ret), subst_eff_row(esub, es)),
+  .TUnit => t,
+  .TBool => t,
+  .TInt => t,
+  .TFloat => t,
+  .TRune => t,
+  .TString => t,
+  .TBytes => t,
+  .TRange => t,
+  .TFailure => t,
+  .TNever => t
+  }
+}
+
+pub fn ty_subst(tsub: Map[String, Ty], esub: Map[String, EffRow], t: Ty) -> Ty / {} =
+  subst_ty(tsub, esub, t)
+
+pub fn subst_param_ty(tsub: Map[String, Ty], esub: Map[String, EffRow], p: ParamTy) -> ParamTy / {} =
+  match p {
+    .PVal(t) => .PVal(subst_ty(tsub, esub, t)),
+    .PScopedMut(t) => .PScopedMut(subst_ty(tsub, esub, t)),
+    .PScopedView(.SVMutexGuard(t)) => .PScopedView(.SVMutexGuard(subst_ty(tsub, esub, t))),
+    .PScopedView(_) => p,
+    .PScopedFn(ps, ret, es) => .PScopedFn(ps.map(x => subst_param_ty(tsub, esub, x)),
+                                          subst_ty(tsub, esub, ret), subst_eff_row(esub, es))
+  }
+
+pub fn subst_iface_ref(tsub: Map[String, Ty], esub: Map[String, EffRow], ir: IfaceRef) -> IfaceRef / {} =
+  IfaceRef(ir.ir_name, ir.ir_args.map(t => subst_ty(tsub, esub, t)))
+
+pub fn subst_req(tsub: Map[String, Ty], esub: Map[String, EffRow], r: Req) -> Req / {} =
+  Req(subst_iface_ref(tsub, esub, r.req_iface), subst_ty(tsub, esub, r.req_subject))
+
+pub fn can_target_witness_or_extension(t: Ty) -> Bool / {} = match t {
+  .TTuple(_) => false, _ => true
+}
+
+pub fn is_buildable_ty(cat: Catalog, t: Ty) -> Bool / {} = match t {
+  .TBytes => true, .TList(_) => true, .TSet(_) => true, .TMap(_, _) => true,
+  .TNominal(n, _) => match cat.cat_nominals.get(n) {
+    .Some(nd) => match nd.nd_kind { .NKRecord(_) => true, _ => false },
+    .None => false
+  },
+  _ => false
+}
+
+fn covariant_hole(t: Ty, include_fns: Bool) -> Bool / {} = match t {
+  .TNever => true,
+  .TOption(x) => covariant_hole(x, include_fns),
+  .TResult(x, y) => covariant_hole(x, include_fns) || covariant_hole(y, include_fns),
+  .TTuple(xs) => {
+    let mut i = 0
+    while i < xs.len {
+      if covariant_hole(xs[i], include_fns) { return true }
+      i = i + 1
+    }
+    false
+  },
+  .TFn(_, _, ret, _) => include_fns || covariant_hole(ret, include_fns),
+  _ => false
+}
+
+pub fn has_never(t: Ty) -> Bool / {} = covariant_hole(t, false)
+pub fn can_widen_covariant(t: Ty) -> Bool / {} = covariant_hole(t, true)
+
+pub fn resolve_tsub(tparams: Map[String, Unit], exclude: Map[String, Unit],
+                    tsub: Map[String, Ty]) -> Map[String, Ty] / {} {
+  let fresh = Map[String, Ty].build { out =>
+    tsub.entries().for_each(pair => {
+      if tparams.contains(pair.0) && !exclude.contains(pair.0) {
+        ignore(out.insert(pair.0, pair.1))
+      }
+    })
+  }
+  let empty = Map[String, EffRow].build { out => unit }
+  let mut current = tsub
+  let mut k = fresh.len
+  while k > 0 {
+    let next = Map[String, Ty].build { out =>
+      current.entries().for_each(pair => {
+        ignore(out.insert(pair.0, subst_ty(fresh, empty, pair.1)))
+      })
+    }
+    if next == current { return current }
+    current = next
+    k = k - 1
+  }
+  current
+}
+
+fn is_fresh(tparams: Map[String, Unit], name: String) -> Bool / {} =
+  name == "$E" || tparams.contains(name)
+
+fn fixed_effs(tparams: Map[String, Unit], row: EffRow) -> EffRow / {} =
+  EffRow(List[Eff].build { out =>
+    row.items.for_each(e => match e {
+      .EffVar(v) => { if !is_fresh(tparams, v) { out.push(e) } },
+      _ => out.push(e)
+    })
+  })
+
+pub fn resolve_esub(tparams: Map[String, Unit], esub: Map[String, EffRow]) -> Map[String, EffRow] / {} {
+  let mut current = esub
+  let mut step = 0
+  while step < esub.len {
+    let fresh = Map[String, EffRow].build { out =>
+      current.entries().for_each(pair => {
+        if is_fresh(tparams, pair.0) { ignore(out.insert(pair.0, pair.1)) }
+      })
+    }
+    if step >= fresh.len { break }
+    let next = Map[String, EffRow].build { out =>
+      current.entries().for_each(pair => {
+        ignore(out.insert(pair.0, eff_union(pair.1, subst_eff_row(fresh, pair.1))))
+      })
+    }
+    if current == next { break }
+    current = next
+    step = step + 1
+  }
+  Map[String, EffRow].build { out =>
+    current.entries().for_each(pair => {
+      ignore(out.insert(pair.0, fixed_effs(tparams, pair.1)))
+    })
+  }
+}
+
+pub fn widen_never_to_hole(t: Ty, keep_sendable: Bool) -> Ty / {} = match t {
+  .TNever => .TVar("$_"),
+  .TOption(x) => .TOption(widen_never_to_hole(x, keep_sendable)),
+  .TResult(x, y) => .TResult(widen_never_to_hole(x, keep_sendable), widen_never_to_hole(y, keep_sendable)),
+  .TTuple(xs) => .TTuple(xs.map(x => widen_never_to_hole(x, keep_sendable))),
+  .TFn(s, ps, ret, _) => .TFn(keep_sendable && s, ps, widen_never_to_hole(ret, keep_sendable),
+                              EffRow([.EffVar("$_e")])),
+  _ => t
+}
+
+pub fn widen_lb_tsub(keep_sendable: Map[String, Unit], lower_bounds: Map[String, Unit],
+                     tsub: Map[String, Ty]) -> Map[String, Ty] / {} =
+  Map[String, Ty].build { out =>
+    tsub.entries().for_each(pair => {
+      let (k, t) = pair
+      if !lower_bounds.contains(k) {
+        ignore(out.insert(k, t))
+      } else {
+        let widened = widen_never_to_hole(t, keep_sendable.contains(k))
+        if widened != Ty.TVar("$_") { ignore(out.insert(k, widened)) }
+      }
+    })
+  }
+
+pub fn ty_fits(actual: Ty, expected: Ty) -> Bool / {} {
+  if actual == Ty.TNever || actual == expected { return true }
+  match (actual, expected) {
+    (.TOption(x), .TOption(y)) => ty_fits(x, y),
+    (.TResult(x, a), .TResult(y, b)) => ty_fits(x, y) && ty_fits(a, b),
+    (.TTuple(xs), .TTuple(ys)) => {
+      if xs.len != ys.len { return false }
+      let mut i = 0
+      while i < xs.len {
+        if !ty_fits(xs[i], ys[i]) { return false }
+        i = i + 1
+      }
+      true
+    },
+    (.TFn(s, ps, a, es), .TFn(t, qs, b, fs)) =>
+      (!t || s) && ps == qs && ty_fits(a, b) && eff_subset(es, fs),
+    _ => false
+  }
+}
+
+pub fn join_ty(a: Ty, b: Ty) -> Option[Ty] / {} {
+  if a == Ty.TNever { return .Some(b) }
+  if b == Ty.TNever || a == b { return .Some(a) }
+  match (a, b) {
+    (.TTuple(xs), .TTuple(ys)) => {
+      if xs.len != ys.len { return .None }
+      let items = List[Ty].build { out =>
+        let mut i = 0
+        while i < xs.len {
+          match join_ty(xs[i], ys[i]) {
+            .Some(t) => out.push(t),
+            .None => break
+          }
+          i = i + 1
+        }
+      }
+      if items.len == xs.len { .Some(.TTuple(items)) } else { .None }
+    },
+    (.TOption(x), .TOption(y)) => match join_ty(x, y) {
+      .Some(t) => .Some(.TOption(t)), .None => .None
+    },
+    (.TResult(x, u), .TResult(y, v)) => match (join_ty(x, y), join_ty(u, v)) {
+      (.Some(ok), .Some(err)) => .Some(.TResult(ok, err)), _ => .None
+    },
+    (.TFn(s, ps, x, es), .TFn(t, qs, y, fs)) => {
+      if ps != qs { return .None }
+      match join_ty(x, y) {
+        .Some(ret) => .Some(.TFn(s && t, ps, ret, eff_union(es, fs))),
+        .None => .None
+      }
+    },
+    _ => .None
+  }
+}
+
+// Each optional accumulator corresponds to an independently enabled inference
+// pass. Simple invariant matching only needs tsub.
+pub record EffUnion(vars: List[String], remainder: EffRow, upper: Option[EffRow])
+pub record Unification(
+  tparams: Map[String, Unit],
+  skip_self: Bool,
+  from_expected: Bool,
+  tsub: Map[String, Ty],
+  esub: Option[Map[String, EffRow]],
+  lower_bounds: Option[Map[String, Unit]],
+  inv_eff_vars: Option[Map[String, Unit]],
+  eff_unions: Option[List[EffUnion]]
+)
+
+fn put[V](m: Map[String, V], key: String, value: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    m.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    ignore(out.insert(key, value))
+  }
+
+fn set_lower(u: scoped mut Unification, name: String, enabled: Bool) -> Unit / {} =
+  match u.lower_bounds {
+    .None => unit,
+    .Some(bounds) => {
+      if enabled {
+        u.lower_bounds = .Some(put(bounds, name, unit))
+      } else if bounds.contains(name) {
+        let reduced = Map[String, Unit].build { out =>
+          bounds.entries().for_each(pair => {
+            if pair.0 != name { ignore(out.insert(pair.0, unit)) }
+          })
+        }
+        u.lower_bounds = .Some(reduced)
+      }
+    }
+  }
+
+fn mark_invariant(u: scoped mut Unification, names: List[String]) -> Unit / {} =
+  match u.inv_eff_vars {
+    .None => unit,
+    .Some(inv) => {
+      let next = Map[String, Unit].build { out =>
+        inv.entries().for_each(pair => ignore(out.insert(pair.0, unit)))
+        names.for_each(name => ignore(out.insert(name, unit)))
+      }
+      u.inv_eff_vars = .Some(next)
+    }
+  }
+
+fn constrain(u: scoped mut Unification, vars: List[String], rem: EffRow, upper: Option[EffRow]) -> Unit / {} =
+  match u.eff_unions {
+    .None => unit,
+    .Some(prev) => {
+      let next = List[EffUnion].build { out =>
+        out.push(EffUnion(vars, rem, upper))
+        prev.for_each(x => out.push(x))
+      }
+      u.eff_unions = .Some(next)
+    }
+  }
+
+fn fresh_vars(tparams: Map[String, Unit], row: EffRow) -> List[String] / {} =
+  List[String].build { out =>
+    normalize_effs(row.items).items.for_each(e => match e {
+      .EffVar(v) => { if is_fresh(tparams, v) { out.push(v) } },
+      _ => unit
+    })
+  }
+
+pub fn unify_effs(u: scoped mut Unification, covariant: Bool, pat: EffRow, actual: EffRow) -> Bool / {} {
+  let vars = fresh_vars(u.tparams, pat)
+  if u.from_expected && covariant {
+    if vars.len > 0 { constrain(u, vars, EffRow([]), .Some(actual)) }
+    return true
+  }
+  let fits = if covariant { eff_subset(actual, pat) }
+             else { normalize_effs(pat.items) == normalize_effs(actual.items) }
+  if fits {
+    if !covariant { mark_invariant(u, vars) }
+    return true
+  }
+  if vars.len == 0 { return false }
+  let subs = match u.esub { .Some(m) => m, .None => return false }
+  let fixed = fixed_effs(u.tparams, pat)
+  if !covariant && !eff_subset(fixed, actual) { return false }
+  let bound = EffRow(vars.map(v => Eff.EffVar(v)))
+  let rem = EffRow(List[Eff].build { out =>
+    actual.items.for_each(e => {
+      if !eff_has(bound, e) && !eff_has(fixed, e) { out.push(e) }
+    })
+  })
+  let track = match u.eff_unions { .Some(_) => true, .None => false }
+  if vars.len > 1 && track {
+    if !covariant && fixed.items.len == 0 && rem.items.len == 0 { mark_invariant(u, vars) }
+    constrain(u, vars, rem, if covariant { .None } else { .Some(actual) })
+  } else {
+    if !covariant && fixed.items.len == 0 { mark_invariant(u, vars) }
+    if !covariant { constrain(u, vars, EffRow([]), .Some(actual)) }
+    let prev = match subs.get(vars[0]) { .Some(es) => es, .None => EffRow([]) }
+    u.esub = .Some(put(subs, vars[0], eff_union(prev, rem)))
+  }
+  true
+}
+
+fn bind_ty(u: scoped mut Unification, covariant: Bool, name: String, actual: Ty) -> Bool / {} {
+  if u.skip_self && actual == Ty.TVar(name) { return true }
+  let lower = match u.lower_bounds { .Some(m) => m.contains(name), .None => false }
+  let next = match u.tsub.get(name) {
+    .None => {
+      if covariant && can_widen_covariant(actual) { set_lower(u, name, true) }
+      actual
+    },
+    .Some(prev) => {
+      if prev == actual {
+        if !covariant { set_lower(u, name, false) }
+        return true
+      }
+      if covariant {
+        match join_ty(prev, actual) {
+          .None => return false,
+          .Some(j) => {
+            if lower && !can_widen_covariant(j) { set_lower(u, name, false) }
+            j
+          }
+        }
+      } else if lower && ty_fits(prev, actual) {
+        set_lower(u, name, false)
+        actual
+      } else { return false }
+    }
+  }
+  u.tsub = put(u.tsub, name, next)
+  true
+}
+
+fn unify_elements(u: scoped mut Unification, covariant: Bool, xs: List[Ty], ys: List[Ty]) -> Bool / {} {
+  if xs.len != ys.len { return false }
+  let mut i = 0
+  while i < xs.len {
+    if !unify_into(u, covariant, xs[i], ys[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn unify_fn(u: scoped mut Unification, covariant: Bool,
+            ps: List[ParamTy], r: Ty, es: EffRow, qs: List[ParamTy], s: Ty, fs: EffRow) -> Bool / {} {
+  if ps.len != qs.len || !unify_effs(u, covariant, es, fs) { return false }
+  let mut i = 0
+  while i < ps.len {
+    if !unify_param_ty(u, false, ps[i], qs[i]) { return false }
+    i = i + 1
+  }
+  unify_into(u, covariant, r, s)
+}
+
+pub fn unify_param_ty(u: scoped mut Unification, covariant: Bool, pat: ParamTy, actual: ParamTy) -> Bool / {} =
+  match (pat, actual) {
+    (.PVal(a), .PVal(b)) => unify_into(u, covariant, a, b),
+    (.PScopedMut(a), .PScopedMut(b)) => unify_into(u, false, a, b),
+    (.PScopedView(.SVMutexGuard(a)), .PScopedView(.SVMutexGuard(b))) => unify_into(u, false, a, b),
+    (.PScopedView(a), .PScopedView(b)) => a == b,
+    (.PScopedFn(ps, r, es), .PScopedFn(qs, s, fs)) => unify_fn(u, covariant, ps, r, es, qs, s, fs),
+    _ => false
+  }
+
+pub fn unify_into(u: scoped mut Unification, covariant: Bool, pat: Ty, actual: Ty) -> Bool / {} {
+  match pat {
+    .TVar(v) => { if u.tparams.contains(v) { return bind_ty(u, covariant, v, actual) } },
+    _ => unit
+  }
+  if covariant && (if u.from_expected { pat == Ty.TNever } else { actual == Ty.TNever }) {
+    return true
+  }
+  match (pat, actual) {
+    (.TOption(a), .TOption(b)) => unify_into(u, covariant, a, b),
+    (.TList(a), .TList(b)) => unify_into(u, false, a, b),
+    (.TSet(a), .TSet(b)) => unify_into(u, false, a, b),
+    (.TMutList(a), .TMutList(b)) => unify_into(u, false, a, b),
+    (.TMutSet(a), .TMutSet(b)) => unify_into(u, false, a, b),
+    (.TAtomic(a), .TAtomic(b)) => unify_into(u, false, a, b),
+    (.TMutex(a), .TMutex(b)) => unify_into(u, false, a, b),
+    (.TChannel(a), .TChannel(b)) => unify_into(u, false, a, b),
+    (.TTask(a), .TTask(b)) => unify_into(u, false, a, b),
+    (.TMap(k, x), .TMap(l, y)) => unify_into(u, false, k, l) && unify_into(u, false, x, y),
+    (.TMutMap(k, x), .TMutMap(l, y)) => unify_into(u, false, k, l) && unify_into(u, false, x, y),
+    (.TResult(a, x), .TResult(b, y)) => unify_into(u, covariant, a, b) && unify_into(u, covariant, x, y),
+    (.TTuple(xs), .TTuple(ys)) => unify_elements(u, covariant, xs, ys),
+    (.TNominal(n, xs), .TNominal(m, ys)) => n == m && unify_elements(u, false, xs, ys),
+    (.TFn(a, ps, r, es), .TFn(b, qs, s, fs)) => {
+      let allowed = if !covariant { a == b } else if u.from_expected { a || !b } else { !a || b }
+      allowed && unify_fn(u, covariant, ps, r, es, qs, s, fs)
+    },
+    _ => pat == actual
+  }
+}
+
+pub fn unify_ty(tparams: Map[String, Unit], subst: Map[String, Ty],
+                pat: Ty, actual: Ty) -> Option[Map[String, Ty]] / {} {
+  let start = Unification(tparams, false, false, subst, .None, .None, .None, .None)
+  let mut success = false
+  let result = Unification.build(start) { u => success = unify_into(u, false, pat, actual) }
+  if success { .Some(result.tsub) } else { .None }
+}

@@ -1,0 +1,1311 @@
+package keel_compiler version "1.0.0"
+module check.cap
+
+import module check.annotations
+import module check.types
+import module support.diag
+import module support.ordered_map
+import module support.symbol
+
+pub fn bound_join(a: types.CapBound, b: types.CapBound) -> types.CapBound / {} {
+  if a == types.CapBound.CapEffect || b == types.CapBound.CapEffect { return .CapEffect }
+  if a == types.CapBound.CapData || b == types.CapBound.CapData { return .CapData }
+  if a == types.CapBound.CapSendable || b == types.CapBound.CapSendable { return .CapSendable }
+  .CapAny
+}
+
+pub fn bound_allows(req: types.CapBound, impl: types.CapBound) -> Bool / {} {
+  if req == types.CapBound.CapEffect || impl == types.CapBound.CapEffect { return req == impl }
+  bound_join(req, impl) == req
+}
+
+fn append[T](xs: List[T], value: T) -> List[T] / {} = List[T].build { out =>
+  xs.for_each(x => out.push(x))
+  out.push(value)
+}
+
+// Stage 0 prepends new graph facts. Read append-only lists in the same
+// order so that multiple possible cycles report the same first call site.
+fn newest_first[T](xs: List[T]) -> List[T] / {} = List[T].build { out =>
+  let mut i = xs.len
+  while i > 0 {
+    i = i - 1
+    out.push(xs[i])
+  }
+}
+
+fn empty_keys() -> Map[String, Unit] / {} = Map[String, Unit].build { _ => unit }
+fn empty_bounds() -> Map[String, types.CapBound] / {} = Map[String, types.CapBound].build { _ => unit }
+fn no_effects() -> Map[String, types.EffRow] / {} = Map[String, types.EffRow].build { _ => unit }
+fn empty_sub() -> Map[String, types.Ty] / {} = Map[String, types.Ty].build { _ => unit }
+
+fn bind_args(params: List[types.TParam], args: List[types.Ty]) -> Map[String, types.Ty] / {} =
+  Map[String, types.Ty].build { out =>
+    let mut i = 0
+    while i < params.len {
+      ignore(out.insert(params[i].tp_name, args[i]))
+      i = i + 1
+    }
+  }
+
+fn fields_of(kind: types.NominalKind) -> List[types.FieldInfo] / {} = match kind {
+  .NKRecord(fields) => fields,
+  .NKClass(fields) => fields,
+  .NKEnum(cases) => List[types.FieldInfo].build { out =>
+    cases.for_each(c => c.eci_fields.for_each(f => out.push(f)))
+  }
+}
+
+// Discovery can infer missing bounds and key parameters. The other passes
+// only consult the declared bounds, without adding effects to the checker.
+pub record Context(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], key_vars: Map[String, Unit])
+pub enum Need { VarBound(name: String, bound: types.CapBound), KeyVar(name: String) }
+
+fn no_inference(need: Need) -> Bool / {} = false
+
+fn atomic_ok(t: types.Ty) -> Bool / {} = match t {
+  .TInt => true,
+  .TBool => true,
+  _ => false
+}
+
+fn structural[e: Effect](ctx: Context, need: types.CapBound, t: types.Ty,
+    seen: List[types.Ty], infer: fn(Need) -> Bool / e) -> Bool / e {
+  let send = need == types.CapBound.CapSendable
+  match t {
+    .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true,
+    .TString => true, .TBytes => true, .TRange => true, .TFailure => true, .TNever => true,
+    .TVar(v) => {
+      let declared = match ctx.tp_bounds.get(v) {
+        .Some(b) => bound_allows(b, need),
+        .None => false
+      }
+      declared || infer(.VarBound(v, need))
+    },
+    .TTuple(ts) => {
+      if ts.len < 2 { return false }
+      let mut i = 0
+      while i < ts.len {
+        if !structural(ctx, need, ts[i], seen, infer) { return false }
+        i = i + 1
+      }
+      true
+    },
+    .TOption(x) => structural(ctx, need, x, seen, infer),
+    .TList(x) => structural(ctx, need, x, seen, infer),
+    .TSet(x) => structural(ctx, need, x, seen, infer),
+    .TResult(a, b) => structural(ctx, need, a, seen, infer) && structural(ctx, need, b, seen, infer),
+    .TMap(a, b) => structural(ctx, need, a, seen, infer) && structural(ctx, need, b, seen, infer),
+    .TMutList(_) => false, .TMutSet(_) => false, .TMutMap(_, _) => false,
+    .TAtomic(x) => send && atomic_ok(x),
+    .TMutex(x) => send && structural(ctx, need, x, seen, infer),
+    .TChannel(x) => send && structural(ctx, need, x, seen, infer),
+    .TTask(x) => send && structural(ctx, need, x, seen, infer),
+    .TFn(sendable, _, _, _) => send && sendable,
+    .TNominal(name, args) => {
+      // The finite recursion check runs before structural descent. A cycle
+      // closes only at the same instantiation, including its type arguments.
+      let mut i = 0
+      while i < seen.len {
+        if seen[i] == t { return true }
+        i = i + 1
+      }
+      let nd = match ctx.cat.cat_nominals.get(name) {
+        .None => return false,
+        .Some(d) => d
+      }
+      match nd.nd_kind { .NKClass(_) => return false, _ => unit }
+      if nd.nd_tparams.len != args.len { return false }
+      let sub = bind_args(nd.nd_tparams, args)
+      let next = append(seen, t)
+      let fields = fields_of(nd.nd_kind)
+      i = 0
+      while i < fields.len {
+        let field = types.subst_ty(sub, no_effects(), fields[i].fi_ty)
+        if !structural(ctx, need, field, next, infer) { return false }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+pub fn is_data(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], t: types.Ty) -> Bool / {} =
+  structural(Context(cat, tp_bounds, empty_keys()), .CapData, t, [], no_inference)
+
+pub fn is_sendable(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], t: types.Ty) -> Bool / {} =
+  structural(Context(cat, tp_bounds, empty_keys()), .CapSendable, t, [], no_inference)
+
+pub fn is_equatable(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], t: types.Ty) -> Bool / {} =
+  is_data(cat, tp_bounds, t)
+
+pub fn has_inherent_key_hash[e: Effect](ctx: Context, t: types.Ty, infer: fn(Need) -> Bool / e) -> Bool / e =
+  match t {
+    .TUnit => true, .TBool => true, .TInt => true, .TRune => true, .TString => true, .TBytes => true,
+    .TVar(v) => ctx.key_vars.contains(v) || infer(.KeyVar(v)),
+    .TTuple(ts) => {
+      if ts.len < 2 { return false }
+      let mut i = 0
+      while i < ts.len {
+        if !has_inherent_key_hash(ctx, ts[i], infer) { return false }
+        i = i + 1
+      }
+      true
+    },
+    .TList(x) => has_inherent_key_hash(ctx, x, infer),
+    .TSet(x) => has_inherent_key_hash(ctx, x, infer),
+    .TOption(x) => has_inherent_key_hash(ctx, x, infer),
+    .TMap(a, b) => has_inherent_key_hash(ctx, a, infer) && has_inherent_key_hash(ctx, b, infer),
+    .TNominal(name, args) => {
+      let nd = match ctx.cat.cat_nominals.get(name) {
+        .Some(d) => d,
+        .None => return false
+      }
+      if nd.nd_tparams.len != args.len { return false }
+      let mut eq = false
+      let mut hashable = false
+      nd.nd_conforms.for_each(ir => {
+        if ir.ir_args.len == 0 && ir.ir_name == "Eq" { eq = true }
+        if ir.ir_args.len == 0 && ir.ir_name == "Hashable" { hashable = true }
+      })
+      eq && hashable && structural(ctx, .CapData, t, [], infer)
+    },
+    _ => false
+  }
+
+pub fn is_key_type(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], t: types.Ty) -> Bool / {} =
+  has_inherent_key_hash(Context(cat, tp_bounds, empty_keys()), t, no_inference)
+
+// Shared preorder traversal for signature keys, arities and recursion edges.
+// In particular, the payload of a scoped MutexGuard is a real nested type.
+fn walk_param(p: types.ParamTy, visit: scoped fn(types.Ty) -> Unit / {}) -> Unit / {} = match p {
+  .PVal(t) => walk_ty(t, visit),
+  .PScopedMut(t) => walk_ty(t, visit),
+  .PScopedView(.SVMutexGuard(t)) => walk_ty(t, visit),
+  .PScopedView(_) => unit,
+  .PScopedFn(ps, ret, _) => {
+    ps.for_each(x => walk_param(x, visit))
+    walk_ty(ret, visit)
+  }
+}
+
+fn walk_ty(t: types.Ty, visit: scoped fn(types.Ty) -> Unit / {}) -> Unit / {} {
+  visit(t)
+  match t {
+    .TTuple(ts) => ts.for_each(x => walk_ty(x, visit)),
+    .TNominal(_, args) => args.for_each(x => walk_ty(x, visit)),
+    .TList(x) => walk_ty(x, visit), .TMutList(x) => walk_ty(x, visit),
+    .TSet(x) => walk_ty(x, visit), .TMutSet(x) => walk_ty(x, visit),
+    .TOption(x) => walk_ty(x, visit), .TAtomic(x) => walk_ty(x, visit),
+    .TMutex(x) => walk_ty(x, visit), .TChannel(x) => walk_ty(x, visit), .TTask(x) => walk_ty(x, visit),
+    .TResult(a, b) => { walk_ty(a, visit); walk_ty(b, visit) },
+    .TMap(a, b) => { walk_ty(a, visit); walk_ty(b, visit) },
+    .TMutMap(a, b) => { walk_ty(a, visit); walk_ty(b, visit) },
+    .TFn(_, ps, ret, _) => {
+      ps.for_each(p => walk_param(p, visit))
+      walk_ty(ret, visit)
+    },
+    .TUnit => unit, .TBool => unit, .TInt => unit, .TFloat => unit, .TRune => unit, .TString => unit,
+    .TBytes => unit, .TRange => unit, .TFailure => unit, .TNever => unit, .TVar(_) => unit
+  }
+}
+
+fn key_vars_of(out: scoped mut Map[String, Unit], t: types.Ty) -> Unit / {} = match t {
+  .TVar(v) => ignore(out.insert(v, unit)),
+  .TTuple(ts) => ts.for_each(x => key_vars_of(out, x)),
+  .TList(x) => key_vars_of(out, x),
+  .TSet(x) => key_vars_of(out, x),
+  .TOption(x) => key_vars_of(out, x),
+  .TMap(a, b) => { key_vars_of(out, a); key_vars_of(out, b) },
+  _ => unit
+}
+
+fn collect_key(out: scoped mut Map[String, Unit], t: types.Ty) -> Unit / {} = match t {
+  .TSet(k) => key_vars_of(out, k), .TMutSet(k) => key_vars_of(out, k),
+  .TMap(k, _) => key_vars_of(out, k), .TMutMap(k, _) => key_vars_of(out, k),
+  _ => unit
+}
+
+pub fn collect_sig_key_vars(params: List[types.FnParam], ret: Option[types.Ty]) -> Map[String, Unit] / {} =
+  Map[String, Unit].build { out =>
+    params.for_each(p => match p {
+      .FPVal(_, pt, _) => walk_param(pt, t => collect_key(out, t)),
+      .FPUsing(_, _, _) => unit
+    })
+    match ret {
+      .Some(r) => walk_ty(r, t => collect_key(out, t)),
+      .None => unit
+    }
+  }
+
+fn nominal_params(cat: types.Catalog, at: diag.Span,
+    name: String, count: Int) -> Result[List[types.TParam], diag.Diag] / {} {
+  let nd = match cat.cat_nominals.get(name) {
+    .None => return .Err(diag.make_diag("E_TYPE", "unknown nominal type ${symbol.display_name(name)}", [("type", at)])),
+    .Some(d) => d
+  }
+  if nd.nd_tparams.len != count {
+    return .Err(diag.make_diag("E_ARITY",
+      "type ${symbol.display_name(name)} expects ${nd.nd_tparams.len} type arguments, got ${count}", [("type", at)]))
+  }
+  .Ok(nd.nd_tparams)
+}
+
+fn iface_params(cat: types.Catalog, at: diag.Span,
+    ir: types.IfaceRef) -> Result[List[types.TParam], diag.Diag] / {} {
+  let name = symbol.display_name(ir.ir_name)
+  let decl = match cat.cat_ifaces.get(ir.ir_name) {
+    .None => return .Err(diag.make_diag("E_TYPE", "unknown interface ${name}", [("interface", at)])),
+    .Some(d) => d
+  }
+  if decl.id_tparams.len != ir.ir_args.len {
+    return .Err(diag.make_diag("E_ARITY", "interface ${name} type argument count mismatch", [("interface", at)]))
+  }
+  .Ok(decl.id_tparams)
+}
+
+// The arity pass runs on incomplete declarations. Delay capability checks
+// until the full catalog and its non-expanding recursion invariant are ready.
+pub fn validate_param_ty_arities(cat: types.Catalog, at: diag.Span, pt: types.ParamTy) -> Result[Unit, diag.Diag] / {} {
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  walk_param(pt, t => match (result, t) {
+    (.Ok(_), .TNominal(n, args)) => match nominal_params(cat, at, n, args.len) {
+      .Ok(_) => unit,
+      .Err(d) => { result = .Err(d) }
+    },
+    _ => unit
+  })
+  result
+}
+
+pub fn validate_ty_arities(cat: types.Catalog, at: diag.Span, t: types.Ty) -> Result[Unit, diag.Diag] / {} =
+  validate_param_ty_arities(cat, at, .PVal(t))
+
+pub fn validate_iface_ref_arities(cat: types.Catalog, at: diag.Span, ir: types.IfaceRef) -> Result[Unit, diag.Diag] / {} {
+  ignore(iface_params(cat, at, ir)?)
+  let mut i = 0
+  while i < ir.ir_args.len {
+    validate_ty_arities(cat, at, ir.ir_args[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn check_bound[e: Effect](ctx: Context, at: diag.Span, bound: types.CapBound, t: types.Ty,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  let label = match bound {
+    .CapAny => return .Ok(unit),
+    .CapEffect => return .Ok(unit),
+    .CapSendable => "Sendable",
+    .CapData => "Data"
+  }
+  if structural(ctx, bound, t, [], infer) { return .Ok(unit) }
+  .Err(diag.make_diag("E_CAPABILITY", "type ${types.show_ty(t)} does not satisfy ${label}", [("type", at)]))
+}
+
+fn check_key[e: Effect](ctx: Context, at: diag.Span, k: types.Ty, value: Option[types.Ty],
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  check_ty(ctx, at, k, infer)?
+  let label = match value {
+    .Some(v) => { check_ty(ctx, at, v, infer)?; "map" },
+    .None => "collection"
+  }
+  check_bound(ctx, at, .CapData, k, infer)?
+  if has_inherent_key_hash(ctx, k, infer) { return .Ok(unit) }
+  .Err(diag.make_diag("E_KEY_TYPE", "${label} key type ${types.show_ty(k)} lacks inherent Eq + Hashable", [("key", at)]))
+}
+
+fn check_args[e: Effect](ctx: Context, at: diag.Span, ps: List[types.TParam], args: List[types.Ty],
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  let mut i = 0
+  while i < args.len {
+    check_ty(ctx, at, args[i], infer)?
+    check_bound(ctx, at, ps[i].tp_bound, args[i], infer)?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_function[e: Effect](ctx: Context, at: diag.Span, ps: List[types.ParamTy], ret: types.Ty,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  let mut i = 0
+  while i < ps.len {
+    check_param(ctx, at, ps[i], infer)?
+    i = i + 1
+  }
+  check_ty(ctx, at, ret, infer)
+}
+
+fn check_state[e: Effect](ctx: Context, at: diag.Span, state: types.Ty,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  check_ty(ctx, at, state, infer)?
+  check_bound(ctx, at, .CapSendable, state, infer)
+}
+
+pub fn check_ty[e: Effect](ctx: Context, at: diag.Span, t: types.Ty,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e = match t {
+  .TTuple(ts) => {
+    if ts.len < 2 { return .Err(diag.make_diag("E_TYPE", "tuple requires at least two elements", [("type", at)])) }
+    let mut i = 0
+    while i < ts.len {
+      check_ty(ctx, at, ts[i], infer)?
+      i = i + 1
+    }
+    .Ok(unit)
+  },
+  .TOption(x) => check_ty(ctx, at, x, infer),
+  .TList(x) => check_ty(ctx, at, x, infer),
+  .TMutList(x) => check_ty(ctx, at, x, infer),
+  .TResult(a, b) => { check_ty(ctx, at, a, infer)?; check_ty(ctx, at, b, infer) },
+  .TSet(k) => check_key(ctx, at, k, .None, infer),
+  .TMutSet(k) => check_key(ctx, at, k, .None, infer),
+  .TMap(k, v) => check_key(ctx, at, k, .Some(v), infer),
+  .TMutMap(k, v) => check_key(ctx, at, k, .Some(v), infer),
+  .TAtomic(x) => {
+    if atomic_ok(x) { return .Ok(unit) }
+    .Err(diag.make_diag("E_CAPABILITY", "Atomic only supports Int or Bool, got ${types.show_ty(x)}", [("atomic", at)]))
+  },
+  .TMutex(x) => check_state(ctx, at, x, infer),
+  .TChannel(x) => check_state(ctx, at, x, infer),
+  .TTask(x) => check_state(ctx, at, x, infer),
+  .TNominal(n, args) => check_args(ctx, at, nominal_params(ctx.cat, at, n, args.len)?, args, infer),
+  .TFn(_, ps, ret, _) => check_function(ctx, at, ps, ret, infer),
+  .TUnit => .Ok(unit), .TBool => .Ok(unit), .TInt => .Ok(unit), .TFloat => .Ok(unit),
+  .TRune => .Ok(unit), .TString => .Ok(unit), .TBytes => .Ok(unit), .TRange => .Ok(unit),
+  .TFailure => .Ok(unit), .TNever => .Ok(unit), .TVar(_) => .Ok(unit)
+}
+
+pub fn check_param[e: Effect](ctx: Context, at: diag.Span, pt: types.ParamTy,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e = match pt {
+  .PVal(t) => check_ty(ctx, at, t, infer),
+  .PScopedMut(t) => {
+    check_ty(ctx, at, t, infer)?
+    if types.is_buildable_ty(ctx.cat, t) { return .Ok(unit) }
+    .Err(diag.make_diag("E_SCOPED",
+      "scoped mut only applies to buildable value types (record, List, Set, Map, Bytes), got ${types.show_ty(t)}",
+      [("scoped", at)]))
+  },
+  .PScopedView(.SVMutexGuard(t)) => check_state(ctx, at, t, infer),
+  .PScopedView(.SVAsyncScope) => .Ok(unit),
+  .PScopedView(.SVByteSlice) => .Ok(unit),
+  .PScopedView(.SVHashState) => .Ok(unit),
+  .PScopedFn(ps, ret, _) => check_function(ctx, at, ps, ret, infer)
+}
+
+fn check_iface[e: Effect](ctx: Context, at: diag.Span, ir: types.IfaceRef,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e =
+  check_args(ctx, at, iface_params(ctx.cat, at, ir)?, ir.ir_args, infer)
+
+fn check_req[e: Effect](ctx: Context, at: diag.Span, r: types.Req,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  check_ty(ctx, at, r.req_subject, infer)?
+  check_iface(ctx, at, r.req_iface, infer)
+}
+
+pub fn validate_ty(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], key_vars: Map[String, Unit],
+    at: diag.Span, t: types.Ty) -> Result[Unit, diag.Diag] / {} =
+  check_ty(Context(cat, tp_bounds, key_vars), at, t, no_inference)
+
+pub fn check_type_well_formed(cat: types.Catalog, tp_bounds: Map[String, types.CapBound],
+    at: diag.Span, t: types.Ty) -> Result[Unit, diag.Diag] / {} =
+  validate_ty(cat, tp_bounds, empty_keys(), at, t)
+
+pub fn validate_param_ty(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], key_vars: Map[String, Unit],
+    at: diag.Span, pt: types.ParamTy) -> Result[Unit, diag.Diag] / {} =
+  check_param(Context(cat, tp_bounds, key_vars), at, pt, no_inference)
+
+pub fn validate_iface_ref(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], key_vars: Map[String, Unit],
+    at: diag.Span, ir: types.IfaceRef) -> Result[Unit, diag.Diag] / {} =
+  check_iface(Context(cat, tp_bounds, key_vars), at, ir, no_inference)
+
+pub fn validate_req(cat: types.Catalog, tp_bounds: Map[String, types.CapBound], key_vars: Map[String, Unit],
+    at: diag.Span, r: types.Req) -> Result[Unit, diag.Diag] / {} =
+  check_req(Context(cat, tp_bounds, key_vars), at, r, no_inference)
+
+pub fn validate_fn_sig[e: Effect](ctx: Context, fs: types.FnSig,
+    infer: fn(Need) -> Bool / e) -> Result[Unit, diag.Diag] / e {
+  let mut i = 0
+  while i < fs.fs_alias_args.len {
+    let pair = fs.fs_alias_args[i]
+    check_ty(ctx, pair.1, pair.0, infer)?
+    i = i + 1
+  }
+  i = 0
+  while i < fs.fs_params.len {
+    match fs.fs_params[i] {
+      .FPVal(_, pt, at) => check_param(ctx, at, pt, infer)?,
+      .FPUsing(_, req, at) => check_req(ctx, at, req, infer)?
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < fs.fs_where.len {
+    let triple = fs.fs_where[i]
+    check_req(ctx, triple.2, triple.1, infer)?
+    i = i + 1
+  }
+  match fs.fs_ret {
+    .Some(t) => check_ty(ctx, fs.fs_at, t, infer),
+    .None => .Ok(unit)
+  }
+}
+
+pub fn validate_call_bounds[e: Effect](ctx: Context, infer: fn(Need) -> Bool / e,
+    has_unresolved: fn(types.Ty) -> Bool / {}, orig_name_of: fn(String) -> String / {},
+    init_tsub: Map[String, types.Ty], tsub: Map[String, types.Ty], at: diag.Span,
+    val_tparams: List[types.TParam], sig_key_params: Map[String, Unit]) -> Result[Unit, diag.Diag] / e {
+  let mut i = 0
+  while i < val_tparams.len {
+    let tp = val_tparams[i]
+    match tsub.get(tp.tp_name) {
+      .Some(t) if !has_unresolved(t) => check_bound(ctx, at, tp.tp_bound, t, infer)?,
+      _ => return .Err(diag.make_diag("E_TYPE",
+        "could not infer type argument for '${orig_name_of(tp.tp_name)}'", [("call", at)]))
+    }
+    i = i + 1
+  }
+  let keys = ordered_map.sorted_set_items(sig_key_params)
+  // At call sites only key variables can be inferred in this second pass.
+  // An explicit nominal key must itself have inherent Data evidence.
+  let key_ctx = Context(ctx.cat, empty_bounds(), ctx.key_vars)
+  let key_only: fn(Need) -> Bool / e = need => match need {
+    .VarBound(_, _) => false,
+    .KeyVar(_) => infer(need)
+  }
+  i = 0
+  while i < keys.len {
+    let resolved: Option[types.Ty] = match tsub.get(keys[i]) {
+      .Some(t) => .Some(t),
+      .None => init_tsub.get(keys[i])
+    }
+    match resolved {
+      .Some(t) if !has_inherent_key_hash(key_ctx, t, key_only) => return .Err(diag.make_diag("E_KEY_TYPE",
+        "collection key type ${types.show_ty(t)} lacks inherent Eq + Hashable", [("key", at)])),
+      _ => unit
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+// A variable copied to another parameter is a plain edge. Wrapping that
+// variable in a type constructor makes the edge expanding. Both nominal and
+// function recursion are invalid exactly when a cycle uses such an edge.
+record Transition(dst: (String, String), expands: Bool, at: diag.Span)
+
+fn add_transition(adj: scoped mut Map[(String, String), List[Transition]], src: (String, String),
+    dst: (String, String), expands: Bool, at: diag.Span) -> Unit / {} {
+  let prev: List[Transition] = match adj.get(src) {
+    .None => [],
+    .Some(es) => es
+  }
+  let mut i = 0
+  while i < prev.len {
+    if prev[i].dst == dst && prev[i].expands == expands { return unit }
+    i = i + 1
+  }
+  ignore(adj.insert(src, append(prev, Transition(dst, expands, at))))
+}
+
+fn variables(t: types.Ty) -> Map[String, Unit] / {} = Map[String, Unit].build { out =>
+  walk_ty(t, x => match x {
+    .TVar(v) => ignore(out.insert(v, unit)),
+    _ => unit
+  })
+}
+
+fn wraps_vars(t: types.Ty) -> Bool / {} = match t { .TVar(_) => false, _ => true }
+
+fn dfs(adj: Map[(String, String), List[Transition]], start: (String, String), cur: (String, String),
+    expanded: Bool, seen: scoped mut Set[((String, String), Bool)]) -> Option[diag.Span] / {} {
+  let edges = match adj.get(cur) {
+    .None => return .None,
+    .Some(xs) => xs
+  }
+  let mut i = edges.len
+  while i > 0 {
+    i = i - 1
+    let edge = edges[i]
+    let grows = expanded || edge.expands
+    if grows && edge.dst == start { return .Some(edge.at) }
+    if seen.insert((edge.dst, grows)) {
+      match dfs(adj, start, edge.dst, grows, seen) {
+        .Some(at) => return .Some(at),
+        .None => unit
+      }
+    }
+  }
+  .None
+}
+
+fn expanding_cycle(adj: Map[(String, String), List[Transition]], start: (String, String)) -> Option[diag.Span] / {} {
+  let mut result: Option[diag.Span] = .None
+  ignore(Set[((String, String), Bool)].build { seen => result = dfs(adj, start, start, false, seen) })
+  result
+}
+
+fn nominal_edges(adj: scoped mut Map[(String, String), List[Transition]], src: String,
+    nd: types.NominalDecl, dst: String, args: List[types.Ty]) -> Unit / {} {
+  let mut j = 0
+  while j < args.len {
+    let vars = variables(args[j])
+    let mut i = 0
+    while i < nd.nd_tparams.len {
+      if vars.contains(nd.nd_tparams[i].tp_name) {
+        add_transition(adj, (src, i.to_string()), (dst, j.to_string()), wraps_vars(args[j]), nd.nd_at)
+      }
+      i = i + 1
+    }
+    j = j + 1
+  }
+}
+
+pub fn check_expanding_type_recursion(cat: types.Catalog) -> Result[Unit, diag.Diag] / {} {
+  let decls = ordered_map.sorted_map_entries(cat.cat_nominals)
+  let adj = Map[(String, String), List[Transition]].build { out =>
+    decls.for_each(pair => {
+      if pair.1.nd_tparams.len > 0 {
+        fields_of(pair.1.nd_kind).for_each(f => walk_ty(f.fi_ty, t => match t {
+          .TNominal(dst, args) => nominal_edges(out, pair.0, pair.1, dst, args),
+          _ => unit
+        }))
+      }
+    })
+  }
+  let mut i = 0
+  while i < decls.len {
+    let name = decls[i].0
+    let nd = decls[i].1
+    let mut j = 0
+    while j < nd.nd_tparams.len {
+      match expanding_cycle(adj, (name, j.to_string())) {
+        .Some(_) => return .Err(diag.make_diag("E_RECURSION",
+          "expanding generic recursion detected in nominal type ${symbol.display_name(name)}", [("declaration", nd.nd_at)])),
+        .None => unit
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn outer_id_tsub(tp_bounds: Map[String, types.CapBound], own_tparams: List[types.TParam]) -> Map[String, types.Ty] / {} {
+  let own = Set[String].build { out => own_tparams.for_each(tp => ignore(out.insert(tp.tp_name))) }
+  Map[String, types.Ty].build { out =>
+    ordered_map.sorted_map_entries(tp_bounds).for_each(pair => {
+      if pair.1 != types.CapBound.CapEffect && !own.contains(pair.0) {
+        ignore(out.insert(pair.0, .TVar(pair.0)))
+      }
+    })
+  }
+}
+
+// Match only corresponding constructors, retaining the first binding of a
+// repeated parameter. This is evidence reconstruction, not unification.
+fn bind_many(out: scoped mut Map[String, types.Ty], fs: List[types.Ty], args: List[types.Ty]) -> Unit / {} {
+  if fs.len != args.len { return unit }
+  let mut i = 0
+  while i < fs.len {
+    collect_ty_bindings(out, fs[i], args[i])
+    i = i + 1
+  }
+}
+
+fn bind_function(out: scoped mut Map[String, types.Ty], fs: List[types.ParamTy], fr: types.Ty,
+    args: List[types.ParamTy], ar: types.Ty) -> Unit / {} {
+  if fs.len != args.len { return unit }
+  let mut i = 0
+  while i < fs.len {
+    match (fs[i], args[i]) {
+      (.PVal(f), .PVal(a)) => collect_ty_bindings(out, f, a),
+      (.PScopedMut(f), .PScopedMut(a)) => collect_ty_bindings(out, f, a),
+      (.PScopedView(.SVMutexGuard(f)), .PScopedView(.SVMutexGuard(a))) => collect_ty_bindings(out, f, a),
+      (.PScopedFn(fp, fret, _), .PScopedFn(ap, aret, _)) => bind_function(out, fp, fret, ap, aret),
+      _ => unit
+    }
+    i = i + 1
+  }
+  collect_ty_bindings(out, fr, ar)
+}
+
+pub fn collect_ty_bindings(out: scoped mut Map[String, types.Ty], formal: types.Ty, actual: types.Ty) -> Unit / {} =
+  match (formal, actual) {
+    (.TVar(v), t) => { if !out.contains(v) { ignore(out.insert(v, t)) } },
+    (.TOption(f), .TOption(a)) => collect_ty_bindings(out, f, a),
+    (.TList(f), .TList(a)) => collect_ty_bindings(out, f, a),
+    (.TSet(f), .TSet(a)) => collect_ty_bindings(out, f, a),
+    (.TMutList(f), .TMutList(a)) => collect_ty_bindings(out, f, a),
+    (.TMutSet(f), .TMutSet(a)) => collect_ty_bindings(out, f, a),
+    (.TAtomic(f), .TAtomic(a)) => collect_ty_bindings(out, f, a),
+    (.TMutex(f), .TMutex(a)) => collect_ty_bindings(out, f, a),
+    (.TChannel(f), .TChannel(a)) => collect_ty_bindings(out, f, a),
+    (.TTask(f), .TTask(a)) => collect_ty_bindings(out, f, a),
+    (.TResult(f, g), .TResult(a, b)) => { collect_ty_bindings(out, f, a); collect_ty_bindings(out, g, b) },
+    (.TMap(f, g), .TMap(a, b)) => { collect_ty_bindings(out, f, a); collect_ty_bindings(out, g, b) },
+    (.TMutMap(f, g), .TMutMap(a, b)) => { collect_ty_bindings(out, f, a); collect_ty_bindings(out, g, b) },
+    (.TTuple(fs), .TTuple(args)) => bind_many(out, fs, args),
+    (.TNominal(f, fs), .TNominal(a, args)) if f == a => bind_many(out, fs, args),
+    (.TFn(_, fs, fr, _), .TFn(_, args, ar, _)) => bind_function(out, fs, fr, args, ar),
+    _ => unit
+  }
+
+pub record CallEdge(ce_src: String, ce_dst: String, ce_tsub: Map[String, types.Ty],
+  ce_ev: List[annotations.Evidence], ce_is_local: Bool, ce_at: diag.Span)
+pub enum WCTarget { WCParam(key: annotations.Key), WCInstance(ev: annotations.Evidence) }
+pub record WitnessCall(wc_src: String, wc_target: WCTarget, wc_meth: String, wc_req: types.Req,
+  wc_tsub: Map[String, types.Ty], wc_ev: List[annotations.Evidence], wc_at: diag.Span)
+pub enum KeyExecMode { KEEq, KEHash }
+pub record KeyExec(src: String, mode: KeyExecMode, ty: types.Ty, at: diag.Span)
+
+pub class CallGraph(
+  mut cg_edges: MutList[CallEdge],
+  mut cg_wcalls: MutList[WitnessCall],
+  mut cg_key_exec: MutList[KeyExec],
+  mut cg_fn_wkeys: MutMap[String, List[(annotations.Key, types.Req)]]
+)
+
+pub fn create_call_graph() -> CallGraph / Mut =
+  CallGraph(MutList[CallEdge].new(), MutList[WitnessCall].new(), MutList[KeyExec].new(),
+    MutMap[String, List[(annotations.Key, types.Req)]].new())
+
+pub fn reset_call_graph(cg: CallGraph) -> Unit / Mut {
+  cg.cg_edges = MutList[CallEdge].new()
+  cg.cg_wcalls = MutList[WitnessCall].new()
+  cg.cg_key_exec = MutList[KeyExec].new()
+  cg.cg_fn_wkeys = MutMap[String, List[(annotations.Key, types.Req)]].new()
+}
+
+pub fn record_fn_wkeys(cg: CallGraph, fn_key: Option[String], fs: types.FnSig) -> Unit / Mut {
+  let name = match fn_key { .Some(k) => k, .None => return unit }
+  let keys = List[(annotations.Key, types.Req)].build { out =>
+    fs.fs_params.for_each(p => match p {
+      .FPVal(_, _, _) => unit,
+      .FPUsing(n, r, at) => out.push((annotations.Key(n, at), r))
+    })
+    fs.fs_where.for_each(w => out.push((annotations.Key(w.0, w.2), w.1)))
+  }
+  ignore(cg.cg_fn_wkeys.insert(name, keys))
+}
+
+pub fn record_call_edge(cg: CallGraph, src: String, dst: String, tsub: Map[String, types.Ty],
+    ev: List[annotations.Evidence], is_local: Bool, at: diag.Span) -> Unit / Mut =
+  cg.cg_edges.push(CallEdge(src, dst, tsub, ev, is_local, at))
+
+pub fn record_witness_call(cg: CallGraph, src: String, wkey: annotations.Key, meth: String,
+    req: types.Req, tsub: Map[String, types.Ty], ev: List[annotations.Evidence], at: diag.Span) -> Unit / Mut =
+  cg.cg_wcalls.push(WitnessCall(src, .WCParam(wkey), meth, req, tsub, ev, at))
+
+pub fn record_show_call(cg: CallGraph, src: String, ev: annotations.Evidence,
+    req: types.Req, at: diag.Span) -> Unit / Mut {
+  let target: WCTarget = match ev { .Lexical(k) => .WCParam(k), .Instance(_, _, _, _) => .WCInstance(ev) }
+  cg.cg_wcalls.push(WitnessCall(src, target, "show", req, empty_sub(), [], at))
+}
+
+pub fn record_key_hash_exec(cg: CallGraph, src: String, ty: types.Ty, at: diag.Span) -> Unit / Mut {
+  cg.cg_key_exec.push(KeyExec(src, .KEEq, ty, at))
+  cg.cg_key_exec.push(KeyExec(src, .KEHash, ty, at))
+}
+
+fn eq_keys(cat: types.Catalog, cg: CallGraph, src: String, ty: types.Ty,
+    at: diag.Span, seen: List[String]) -> Unit / Mut = match ty {
+  .TSet(k) => cg.cg_key_exec.push(KeyExec(src, .KEEq, k, at)),
+  .TMutSet(k) => cg.cg_key_exec.push(KeyExec(src, .KEEq, k, at)),
+  .TMap(k, v) => {
+    cg.cg_key_exec.push(KeyExec(src, .KEEq, k, at))
+    eq_keys(cat, cg, src, v, at, seen)
+  },
+  .TMutMap(k, v) => {
+    cg.cg_key_exec.push(KeyExec(src, .KEEq, k, at))
+    eq_keys(cat, cg, src, v, at, seen)
+  },
+  .TOption(x) => eq_keys(cat, cg, src, x, at, seen),
+  .TList(x) => eq_keys(cat, cg, src, x, at, seen),
+  .TMutList(x) => eq_keys(cat, cg, src, x, at, seen),
+  .TResult(a, b) => { eq_keys(cat, cg, src, a, at, seen); eq_keys(cat, cg, src, b, at, seen) },
+  .TTuple(ts) => ts.for_each(x => eq_keys(cat, cg, src, x, at, seen)),
+  .TNominal(name, args) => {
+    let mut i = 0
+    while i < seen.len {
+      if seen[i] == name { return unit }
+      i = i + 1
+    }
+    match cat.cat_nominals.get(name) {
+      .Some(nd) if nd.nd_tparams.len == args.len => {
+        match nd.nd_kind { .NKClass(_) => return unit, _ => unit }
+        let next = append(seen, name)
+        let sub = bind_args(nd.nd_tparams, args)
+        fields_of(nd.nd_kind).for_each(f => eq_keys(cat, cg, src, types.subst_ty(sub, no_effects(), f.fi_ty), at, next))
+      },
+      _ => unit
+    }
+  },
+  _ => unit
+}
+
+pub fn record_eq_key_exec(cat: types.Catalog, cg: CallGraph, src: String, ty: types.Ty, at: diag.Span) -> Unit / Mut =
+  eq_keys(cat, cg, src, ty, at, [])
+
+// An invocation is identified by the callee and its witness shapes. Keep
+// substitutions on facts and edges, outside the finite node identity. A
+// repeated owner at the same evidence site closes the dependency tree.
+record WSite(src: String, at: diag.Span, depth: Int)
+record WShape(owner: String, site: WSite, deps: List[(annotations.Key, WShape)])
+record Node(name: String, ctx: List[(annotations.Key, WShape)], facts: MutList[(annotations.Key, Int)])
+record WFact(origin: Int, shape: WShape, tsub: Map[String, types.Ty],
+  deps: MutMap[String, MutList[Int]], users: MutList[Int])
+record GraphEdge(src: Int, dst: Int, tsub: Map[String, types.Ty], at: diag.Span)
+record State(
+  ifaces: MutMap[String, types.IfaceDecl], nominals: MutMap[String, types.NominalDecl],
+  witnesses: MutMap[String, types.WitnessDecl], fn_wkeys: MutMap[String, List[(annotations.Key, types.Req)]],
+  calls: MutMap[String, MutList[CallEdge]], wcalls: MutMap[String, MutList[WitnessCall]],
+  keys: MutList[KeyExec], nodes: MutList[Node], by_fn: MutMap[String, MutList[Int]],
+  queue: MutList[Int], active: MutSet[Int], facts: MutList[WFact], by_origin: MutMap[Int, MutList[Int]],
+  edges: MutList[GraphEdge], edge_ids: MutMap[(Int, Int), MutList[Int]],
+  key_vars: MutMap[String, MutList[(KeyExecMode, String)]]
+)
+
+fn new_state() -> State / Mut =
+  State(MutMap[String, types.IfaceDecl].new(), MutMap[String, types.NominalDecl].new(),
+    MutMap[String, types.WitnessDecl].new(), MutMap[String, List[(annotations.Key, types.Req)]].new(),
+    MutMap[String, MutList[CallEdge]].new(), MutMap[String, MutList[WitnessCall]].new(),
+    MutList[KeyExec].new(), MutList[Node].new(), MutMap[String, MutList[Int]].new(),
+    MutList[Int].new(), MutSet[Int].new(), MutList[WFact].new(), MutMap[Int, MutList[Int]].new(),
+    MutList[GraphEdge].new(), MutMap[(Int, Int), MutList[Int]].new(),
+    MutMap[String, MutList[(KeyExecMode, String)]].new())
+
+fn bucket[K: Data, V](table: MutMap[K, MutList[V]], k: K) -> MutList[V] / Mut =
+  match table.get(k) {
+    .Some(xs) => xs,
+    .None => {
+      let xs = MutList[V].new()
+      ignore(table.insert(k, xs))
+      xs
+    }
+  }
+
+fn values[K: Data, V](table: MutMap[K, MutList[V]], k: K) -> List[V] / {} =
+  match table.get(k) { .Some(xs) => xs.snapshot(), .None => [] }
+
+fn add_unique[T: Data](xs: MutList[T], value: T) -> Bool / Mut {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == value { return false }
+    i = i + 1
+  }
+  xs.push(value)
+  true
+}
+
+fn requeue(s: State, id: Int) -> Unit / Mut {
+  if s.active.insert(id) { s.queue.push(id) }
+}
+
+fn node_id(s: State, name: String, ctx: List[(annotations.Key, WShape)]) -> Int / Mut {
+  let ids = bucket(s.by_fn, name)
+  let mut i = 0
+  while i < ids.len {
+    let id = ids[i]
+    if s.nodes[id].ctx == ctx { return id }
+    i = i + 1
+  }
+  let id = s.nodes.len
+  ids.push(id)
+  s.nodes.push(Node(name, ctx, MutList[(annotations.Key, Int)].new()))
+  requeue(s, id)
+  id
+}
+
+fn intern_fact(s: State, origin: Int, shape: WShape, sub: Map[String, types.Ty]) -> Int / Mut {
+  let ids = bucket(s.by_origin, origin)
+  let mut i = 0
+  while i < ids.len {
+    let f = s.facts[ids[i]]
+    if f.shape == shape && f.tsub == sub { return ids[i] }
+    i = i + 1
+  }
+  let id = s.facts.len
+  ids.push(id)
+  s.facts.push(WFact(origin, shape, sub, MutMap[String, MutList[Int]].new(), MutList[Int].new()))
+  id
+}
+
+fn add_edge(s: State, src: Int, dst: Int, sub: Map[String, types.Ty], at: diag.Span) -> Bool / Mut {
+  if sub.len == 0 { return false }
+  let ids = bucket(s.edge_ids, (src, dst))
+  let mut i = 0
+  while i < ids.len {
+    if s.edges[ids[i]].tsub == sub { return false }
+    i = i + 1
+  }
+  ids.push(s.edges.len)
+  s.edges.push(GraphEdge(src, dst, sub, at))
+  true
+}
+
+fn owner_match(s: State, owner: String, req: types.Req,
+    explicit: List[(String, types.Ty)]) -> Map[String, types.Ty] / {} =
+  Map[String, types.Ty].build { out =>
+    explicit.for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    match s.witnesses.get(owner) {
+      .Some(wd) => {
+        collect_ty_bindings(out, wd.wd_target, req.req_subject)
+        bind_many(out, wd.wd_iface.ir_args, req.req_iface.ir_args)
+      },
+      .None => match s.nominals.get(owner) {
+        .Some(nd) => {
+          let args = nd.nd_tparams.map(tp => types.Ty.TVar(tp.tp_name))
+          collect_ty_bindings(out, .TNominal(owner, args), req.req_subject)
+        },
+        .None => unit
+      }
+    }
+  }
+
+fn value_params(fs: types.FnSig) -> List[types.TParam] / {} = List[types.TParam].build { out =>
+  fs.fs_tparams.for_each(tp => { if tp.tp_bound != types.CapBound.CapEffect { out.push(tp) } })
+}
+
+fn method_sub(s: State, owner: String, call: WitnessCall) -> Map[String, types.Ty] / {} {
+  let meth = call.wc_meth
+  let formal: List[types.TParam] = match s.ifaces.get(call.wc_req.req_iface.ir_name) {
+    .Some(d) => match d.id_methods.get(meth) { .Some(fs) => value_params(fs), .None => [] },
+    .None => []
+  }
+  let actual: List[types.TParam] = match s.witnesses.get(owner) {
+    .Some(wd) => match wd.wd_methods.get(meth) { .Some(p) => value_params(p.0), .None => [] },
+    .None => match s.nominals.get(owner) {
+      .Some(nd) => match nd.nd_methods.get(meth) { .Some(p) => value_params(p.0), .None => [] },
+      .None => []
+    }
+  }
+  let remapped = List[(String, types.Ty)].build { out =>
+    if formal.len == actual.len {
+      let mut i = 0
+      while i < formal.len {
+        match call.wc_tsub.get(formal[i].tp_name) {
+          .Some(t) => out.push((actual[i].tp_name, t)),
+          .None => unit
+        }
+        i = i + 1
+      }
+    }
+  }
+  owner_match(s, owner, call.wc_req, remapped)
+}
+
+// Canonicalize a witness environment by binding identity, keeping the first
+// occurrence. The order is used only for equality of finite graph nodes.
+fn canonical(pairs: List[(annotations.Key, WShape)]) -> List[(annotations.Key, WShape)] / {} {
+  let unique = Map[String, (annotations.Key, WShape)].build { out =>
+    pairs.for_each(pair => {
+      let k = annotations.binding_key(pair.0)
+      if !out.contains(k) { ignore(out.insert(k, pair)) }
+    })
+  }
+  ordered_map.sorted_map_entries(unique).map(pair => pair.1)
+}
+
+fn prune(shape: WShape, ancestors: List[(String, WSite)]) -> WShape / {} {
+  let key = (shape.owner, shape.site)
+  let mut i = 0
+  while i < ancestors.len {
+    if ancestors[i] == key { return WShape(shape.owner, shape.site, []) }
+    i = i + 1
+  }
+  let next = append(ancestors, key)
+  WShape(shape.owner, shape.site, shape.deps.map(p => (p.0, prune(p.1, next))))
+}
+
+// Take the product of independent witness choices. An unresolved lexical
+// parameter contributes no pair, but leaves the other parameters in scope.
+fn choices(prev: List[List[(annotations.Key, Int)]], key: annotations.Key,
+    ids: List[Int]) -> List[List[(annotations.Key, Int)]] / {} {
+  if ids.len == 0 { return prev }
+  List[List[(annotations.Key, Int)]].build { out =>
+    prev.for_each(xs => ids.for_each(id => out.push(append(xs, (key, id)))))
+  }
+}
+
+fn resolve_ev(s: State, src: Int, at: diag.Span, depth: Int,
+    req: types.Req, ev: annotations.Evidence) -> List[Int] / Mut = match ev {
+  .Lexical(key) => {
+    let node = s.nodes[src]
+    let raw = List[Int].build { out =>
+      let mut i = node.facts.len
+      while i > 0 {
+        i = i - 1
+        let pair = node.facts[i]
+        if pair.0 == key { out.push(pair.1) }
+      }
+    }
+    if raw.len > 0 { return raw }
+    let mut i = 0
+    while i < node.ctx.len {
+      let pair = node.ctx[i]
+      if pair.0 == key { return [intern_fact(s, src, pair.1, empty_sub())] }
+      i = i + 1
+    }
+    []
+  },
+  .Instance(_, owner, args, children) => {
+    let sub = owner_match(s, owner, req, args)
+    let mut combos: List[List[(annotations.Key, Int)]] = [[]]
+    match s.witnesses.get(owner) {
+      .Some(wd) => {
+        let mut i = 0
+        while i < wd.wd_where.len && i < children.len {
+          let w = wd.wd_where[i]
+          let child_req = types.subst_req(sub, no_effects(), w.1)
+          let ids = resolve_ev(s, src, at, depth * 17 + i + 1, child_req, children[i])
+          combos = choices(combos, annotations.Key(w.0, w.2), ids)
+          i = i + 1
+        }
+      },
+      .None => unit
+    }
+    let site = WSite(s.nodes[src].name, at, depth)
+    combos.map(deps => {
+      let shapes = canonical(deps.map(d => (d.0, s.facts[d.1].shape)))
+      let id = intern_fact(s, src, prune(WShape(owner, site, shapes), []), sub)
+      let fact = s.facts[id]
+      deps.for_each(d => {
+        if add_unique(bucket(fact.deps, annotations.binding_key(d.0)), d.1) {
+          newest_first(fact.users.snapshot()).for_each(n => requeue(s, n))
+        }
+      })
+      id
+    })
+  }
+}
+
+fn inherited_facts(s: State, src: Int) -> List[(annotations.Key, Int)] / Mut {
+  let node = s.nodes[src]
+  let known = Set[String].build { out =>
+    node.facts.snapshot().for_each(pair => ignore(out.insert(annotations.binding_key(pair.0))))
+  }
+  List[(annotations.Key, Int)].build { out =>
+    let mut i = node.facts.len
+    while i > 0 {
+      i = i - 1
+      out.push(node.facts[i])
+    }
+    node.ctx.for_each(pair => {
+      if !known.contains(annotations.binding_key(pair.0)) {
+        out.push((pair.0, intern_fact(s, src, pair.1, empty_sub())))
+      }
+    })
+  }
+}
+
+fn destination(s: State, name: String, pairs: List[(annotations.Key, Int)],
+    base: List[(annotations.Key, WShape)]) -> Int / Mut {
+  let shapes = List[(annotations.Key, WShape)].build { out =>
+    pairs.for_each(p => out.push((p.0, s.facts[p.1].shape)))
+    base.for_each(p => out.push(p))
+  }
+  let id = node_id(s, name, canonical(shapes))
+  pairs.for_each(p => {
+    if add_unique(s.nodes[id].facts, p) { requeue(s, id) }
+  })
+  id
+}
+
+fn propagate(s: State, src: Int, dst: String, at: diag.Span, local: Bool,
+    sub: Map[String, types.Ty], ev: List[annotations.Evidence]) -> List[Int] / Mut {
+  let mut combos: List[List[(annotations.Key, Int)]] = [[]]
+  match s.fn_wkeys.get(dst) {
+    .Some(keys) => {
+      let mut i = 0
+      while i < keys.len && i < ev.len {
+        let req = types.subst_req(sub, no_effects(), keys[i].1)
+        combos = choices(combos, keys[i].0, resolve_ev(s, src, at, i + 1, req, ev[i]))
+        i = i + 1
+      }
+    },
+    .None => unit
+  }
+  let inherited: List[(annotations.Key, Int)] = if local { inherited_facts(s, src) } else { [] }
+  combos.map(chosen => {
+    let pairs = List[(annotations.Key, Int)].build { out =>
+      inherited.for_each(x => out.push(x))
+      chosen.for_each(x => out.push(x))
+    }
+    destination(s, dst, pairs, [])
+  })
+}
+
+fn dispatch(s: State, src: Int, call: WitnessCall) -> Unit / Mut {
+  let ev: annotations.Evidence = match call.wc_target {
+    .WCParam(k) => .Lexical(k),
+    .WCInstance(e) => e
+  }
+  let at = call.wc_at
+  resolve_ev(s, src, at, 0, call.wc_req, ev).for_each(id => {
+    let fact = s.facts[id]
+    ignore(add_unique(fact.users, src))
+    let owner = fact.shape.owner
+    let target = owner.concat(".").concat(call.wc_meth)
+    if !s.witnesses.contains(owner) && !s.nominals.contains(owner) {
+      let name = s.nodes[src].name
+      let subject = call.wc_req.req_subject
+      if call.wc_meth == "eq" { s.keys.push(KeyExec(name, .KEEq, subject, at)) }
+      if call.wc_meth == "hash" { s.keys.push(KeyExec(name, .KEHash, subject, at)) }
+    }
+    let merged = method_sub(s, owner, call)
+    let bases = propagate(s, src, target, at, false, merged, call.wc_ev)
+    let mut combos: List[List[(annotations.Key, Int)]] = [[]]
+    match s.witnesses.get(owner) {
+      .Some(wd) => wd.wd_where.for_each(w => {
+        let key = annotations.Key(w.0, w.2)
+        combos = choices(combos, key, newest_first(values(fact.deps, annotations.binding_key(key))))
+      }),
+      .None => unit
+    }
+    bases.for_each(base => combos.for_each(deps => {
+      let dst = destination(s, target, deps, s.nodes[base].ctx)
+      ignore(add_edge(s, src, dst, merged, at))
+      ignore(add_edge(s, fact.origin, dst, fact.tsub, at))
+    }))
+  })
+}
+
+fn merge_entries(s: State, entries: List[(types.Catalog, CallGraph)]) -> Unit / Mut {
+  // A placeholder imported from another module never shadows a real definition.
+  entries.for_each(entry => {
+    let cat = entry.0
+    cat.cat_ifaces.entries().for_each(p => {
+      if !s.ifaces.contains(p.0) || p.1.id_at != diag.no_span() { ignore(s.ifaces.insert(p.0, p.1)) }
+    })
+    cat.cat_nominals.entries().for_each(p => {
+      if !s.nominals.contains(p.0) || p.1.nd_at != diag.no_span() { ignore(s.nominals.insert(p.0, p.1)) }
+    })
+    cat.cat_witnesses.entries().for_each(p => {
+      if !s.witnesses.contains(p.0) || p.1.wd_at != diag.no_span() { ignore(s.witnesses.insert(p.0, p.1)) }
+    })
+    entry.1.cg_fn_wkeys.entries().for_each(p => ignore(s.fn_wkeys.insert(p.0, p.1)))
+    let mut k = entry.1.cg_key_exec.len
+    while k > 0 {
+      k = k - 1
+      s.keys.push(entry.1.cg_key_exec[k])
+    }
+  })
+  let mut i = entries.len
+  while i > 0 {
+    i = i - 1
+    entries[i].1.cg_edges.snapshot().for_each(edge => {
+      bucket(s.calls, edge.ce_src).push(edge)
+      ignore(node_id(s, edge.ce_src, []))
+      ignore(node_id(s, edge.ce_dst, []))
+    })
+  }
+  i = entries.len
+  while i > 0 {
+    i = i - 1
+    entries[i].1.cg_wcalls.snapshot().for_each(call => {
+      bucket(s.wcalls, call.wc_src).push(call)
+      ignore(node_id(s, call.wc_src, []))
+    })
+  }
+  i = s.keys.len
+  while i > 0 {
+    i = i - 1
+    ignore(node_id(s, s.keys[i].src, []))
+  }
+  s.fn_wkeys.entries().for_each(p => ignore(node_id(s, p.0, [])))
+}
+
+fn propagate_witnesses(s: State) -> Unit / Mut {
+  let mut index = 0
+  while index < s.queue.len {
+    let src = s.queue[index]
+    index = index + 1
+    ignore(s.active.remove(src))
+    let name = s.nodes[src].name
+    newest_first(values(s.calls, name)).for_each(c => {
+      let targets = propagate(s, src, c.ce_dst, c.ce_at, c.ce_is_local, c.ce_tsub, c.ce_ev)
+      targets.for_each(dst => ignore(add_edge(s, src, dst, c.ce_tsub, c.ce_at)))
+    })
+    newest_first(values(s.wcalls, name)).for_each(call => dispatch(s, src, call))
+  }
+}
+
+// Collection operations execute equality and hashing implicitly. When the
+// key type is generic, propagate the operation back to each caller's actual
+// arguments, including new calls discovered by this same fixed point.
+fn emit_key(s: State, src: Int, mode: KeyExecMode, ty: types.Ty, at: diag.Span) -> Bool / Mut {
+  let eq = mode == KeyExecMode.KEEq
+  match ty {
+    .TVar(v) => add_unique(bucket(s.key_vars, s.nodes[src].name), (mode, v)),
+    .TNominal(owner, args) => match s.nominals.get(owner) {
+      .Some(nd) if args.len == nd.nd_tparams.len => {
+        let target = owner.concat(if eq { ".eq" } else { ".hash" })
+        add_edge(s, src, node_id(s, target, []), bind_args(nd.nd_tparams, args), at)
+      },
+      _ => false
+    },
+    .TTuple(ts) => {
+      let mut grew = false
+      ts.for_each(t => { if emit_key(s, src, mode, t, at) { grew = true } })
+      grew
+    },
+    .TList(t) => emit_key(s, src, mode, t, at),
+    .TOption(t) => emit_key(s, src, mode, t, at),
+    .TSet(t) => eq && emit_key(s, src, mode, t, at),
+    .TResult(a, b) => {
+      let left = emit_key(s, src, mode, a, at)
+      emit_key(s, src, mode, b, at) || left
+    },
+    .TMap(k, v) => {
+      let left = eq && emit_key(s, src, mode, k, at)
+      emit_key(s, src, mode, v, at) || left
+    },
+    _ => false
+  }
+}
+
+fn propagate_keys(s: State) -> Unit / Mut {
+  let mut i = s.keys.len
+  while i > 0 {
+    i = i - 1
+    let key = s.keys[i]
+    let sources = values(s.by_fn, key.src)
+    let mut j = sources.len
+    while j > 0 {
+      j = j - 1
+      ignore(emit_key(s, sources[j], key.mode, key.ty, key.at))
+    }
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    i = s.edges.len
+    while i > 0 {
+      i = i - 1
+      let edge = s.edges[i]
+      let vars = values(s.key_vars, s.nodes[edge.dst].name)
+      let mut j = vars.len
+      while j > 0 {
+        j = j - 1
+        let pair = vars[j]
+        match edge.tsub.get(pair.1) {
+          .Some(arg) => { if emit_key(s, edge.src, pair.0, arg, edge.at) { changed = true } },
+          .None => unit
+        }
+      }
+    }
+  }
+}
+
+fn call_cycles(s: State) -> Result[Unit, diag.Diag] / {} {
+  let adj = Map[(String, String), List[Transition]].build { out =>
+    let mut i = s.edges.len
+    while i > 0 {
+      i = i - 1
+      let edge = s.edges[i]
+      let src = s.nodes[edge.src].name
+      let dst = s.nodes[edge.dst].name
+      ordered_map.sorted_map_entries(edge.tsub).for_each(pair => {
+        let vars = variables(pair.1).entries()
+        let mut j = vars.len
+        while j > 0 {
+          j = j - 1
+          // Distinguish two contexts of the same function by their node IDs.
+          add_transition(out, (src, "${edge.src}:${vars[j].0}"), (dst, "${edge.dst}:${pair.0}"),
+            wraps_vars(pair.1), edge.at)
+        }
+      })
+    }
+  }
+  let starts = adj.entries()
+  let mut i = starts.len
+  while i > 0 {
+    i = i - 1
+    let start = starts[i].0
+    match expanding_cycle(adj, start) {
+      .Some(at) => return .Err(diag.make_diag("E_RECURSION",
+        "expanding polymorphic recursion detected in function ${symbol.display_name(start.0)}", [("call", at)])),
+      .None => unit
+    }
+  }
+  .Ok(unit)
+}
+
+pub record RecursionAcc(
+  add: fn(types.Catalog, CallGraph) -> Unit / Mut,
+  finish: fn() -> Result[Unit, diag.Diag] / Mut
+)
+
+pub fn create_recursion_acc() -> RecursionAcc / Mut {
+  let s = new_state()
+  let graphs = MutList[CallGraph].new()
+  RecursionAcc(
+    (cat, cg) => {
+      cat.cat_ifaces.entries().for_each(p => {
+        if !s.ifaces.contains(p.0) || p.1.id_at != diag.no_span() { ignore(s.ifaces.insert(p.0, p.1)) }
+      })
+      cat.cat_nominals.entries().for_each(p => {
+        if !s.nominals.contains(p.0) || p.1.nd_at != diag.no_span() { ignore(s.nominals.insert(p.0, p.1)) }
+      })
+      cat.cat_witnesses.entries().for_each(p => {
+        if !s.witnesses.contains(p.0) || p.1.wd_at != diag.no_span() { ignore(s.witnesses.insert(p.0, p.1)) }
+      })
+      cg.cg_fn_wkeys.entries().for_each(p => ignore(s.fn_wkeys.insert(p.0, p.1)))
+      let mut k = cg.cg_key_exec.len
+      while k > 0 {
+        k = k - 1
+        s.keys.push(cg.cg_key_exec[k])
+      }
+      graphs.push(cg)
+    },
+    () => {
+      let mut i = graphs.len
+      while i > 0 {
+        i = i - 1
+        graphs[i].cg_edges.snapshot().for_each(edge => {
+          bucket(s.calls, edge.ce_src).push(edge)
+          ignore(node_id(s, edge.ce_src, []))
+          ignore(node_id(s, edge.ce_dst, []))
+        })
+      }
+      i = graphs.len
+      while i > 0 {
+        i = i - 1
+        graphs[i].cg_wcalls.snapshot().for_each(call => {
+          bucket(s.wcalls, call.wc_src).push(call)
+          ignore(node_id(s, call.wc_src, []))
+        })
+      }
+      i = s.keys.len
+      while i > 0 {
+        i = i - 1
+        ignore(node_id(s, s.keys[i].src, []))
+      }
+      s.fn_wkeys.entries().for_each(p => ignore(node_id(s, p.0, [])))
+      propagate_witnesses(s)
+      propagate_keys(s)
+      call_cycles(s)
+    }
+  )
+}
+
+pub fn add_recursion_entry(acc: RecursionAcc, cat: types.Catalog, cg: CallGraph) -> Unit / Mut {
+  let f = acc.add
+  f(cat, cg)
+}
+
+pub fn finish_recursion_acc(acc: RecursionAcc) -> Result[Unit, diag.Diag] / Mut {
+  let f = acc.finish
+  f()
+}
+
+pub fn check_expanding_call_recursion_all(entries: List[(types.Catalog, CallGraph)]) -> Result[Unit, diag.Diag] / Mut {
+  let s = new_state()
+  merge_entries(s, entries)
+  propagate_witnesses(s)
+  propagate_keys(s)
+  call_cycles(s)
+}
+
+pub fn check_expanding_call_recursion(cat: types.Catalog, cg: CallGraph) -> Result[Unit, diag.Diag] / Mut =
+  check_expanding_call_recursion_all([(cat, cg)])

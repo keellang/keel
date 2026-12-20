@@ -1,0 +1,1550 @@
+// Stage 1 Self-Hosting LLVM IR (.ll) Emitter (Keel Core v0.3, ABI v1)
+// Mirrors lib/llvm/llvm_abi.ml, lib/llvm/llvm_meta.ml, and lib/llvm/llvm_emit.ml.
+// Exports:
+//   fn emit_llvm(prog: S1IrProgram) -> String / Mut
+
+record EmFnMeta(
+  fn_id: Int,
+  name: String,
+  param_slots: List[Int],
+  slot_count: Int,
+  entry_pc: Int
+)
+
+record EmSchemaEntry(name_sym: String, kind: Int, field_count: Int, fields_sym: String)
+record EmConstEntry(name_sym: String, init_fn_id: Int)
+record EmFnEntry(
+  name_sym: String,
+  fn_id: Int,
+  param_count: Int,
+  params_sym: String,
+  slot_count: Int,
+  entry_pc: Int
+)
+
+class EmMeta(
+  strings: MutMap[String, String],
+  string_list: MutList[(String, String)],
+  bytes_map: MutMap[Bytes, String],
+  bytes_list: MutList[(String, Bytes)],
+  spans: MutMap[String, Int],
+  span_list: MutList[S1Span],
+  slot_arrays: MutMap[String, String],
+  slot_array_list: MutList[(String, List[Int])],
+  str_arrays: MutMap[String, String],
+  str_array_list: MutList[(String, List[String])],
+  schema_ids: MutMap[String, Int],
+  const_ids: MutMap[String, Int],
+  fn_ids: MutMap[String, Int]
+)
+
+class EmFnCtx(
+  meta: EmMeta,
+  fn_name: String,
+  entry_label: Int,
+  block_pc: MutMap[Int, Int],
+  block_params: MutMap[Int, List[Int]],
+  switch_targets: MutList[(Int, String)],
+  body: MutList[String],
+  mut tmp: Int
+)
+
+fn em_make_escape_table() -> List[String] / Mut {
+  let hex = [
+    "0", "1", "2", "3", "4", "5", "6", "7",
+    "8", "9", "A", "B", "C", "D", "E", "F"
+  ]
+  let printable = [
+    " ", "!", "\\22", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+    "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\5C", "]", "^", "_",
+    "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+    "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~"
+  ]
+  let tbl = MutList[String].new()
+  let mut i = 0
+  while i < 256 {
+    if i >= 32 && i <= 126 {
+      tbl.push(printable[i - 32])
+    } else {
+      let hi = i / 16
+      let lo = i % 16
+      tbl.push(["\\", hex[hi], hex[lo]].join(""))
+    }
+    i = i + 1
+  }
+  tbl.snapshot()
+}
+
+fn em_push_escaped_bytes(out: MutList[String], esc: List[String], bs: Bytes) -> Unit / Mut {
+  let mut i = 0
+  while i < bs.len {
+    out.push(esc[bs.byte_at(i)])
+    i = i + 1
+  }
+  out.push("\\00")
+}
+
+fn em_intern_string(m: EmMeta, s: String) -> String / Mut {
+  match m.strings.get(s) {
+    .Some(sym) => sym,
+    .None => {
+      let id = m.string_list.len
+      let sym = "@.str.".concat(id.to_string())
+      let _ = m.strings.insert(s, sym)
+      m.string_list.push((sym, s))
+      sym
+    }
+  }
+}
+
+fn em_intern_bytes(m: EmMeta, bs: Bytes) -> String / Mut {
+  match m.bytes_map.get(bs) {
+    .Some(sym) => sym,
+    .None => {
+      let id = m.bytes_list.len
+      let sym = "@.bytes.".concat(id.to_string())
+      let _ = m.bytes_map.insert(bs, sym)
+      m.bytes_list.push((sym, bs))
+      sym
+    }
+  }
+}
+
+fn em_span_key(sp: S1Span) -> String / {} {
+  [
+    sp.source,
+    ":",
+    sp.start.to_string(),
+    ":",
+    sp.stop.to_string(),
+    ":",
+    sp.line.to_string(),
+    ":",
+    sp.col.to_string()
+  ].join("")
+}
+
+fn em_intern_span(m: EmMeta, sp: S1Span) -> Int / Mut {
+  let key = em_span_key(sp)
+  match m.spans.get(key) {
+    .Some(id) => id,
+    .None => {
+      let _ = em_intern_string(m, sp.source)
+      let id = m.span_list.len
+      let _ = m.spans.insert(key, id)
+      m.span_list.push(sp)
+      id
+    }
+  }
+}
+
+fn em_intern_slots(m: EmMeta, slots: List[Int]) -> String / Mut {
+  if slots.len == 0 {
+    "null"
+  } else {
+    let parts = MutList[String].new()
+    let mut i = 0
+    while i < slots.len {
+      parts.push(slots[i].to_string())
+      i = i + 1
+    }
+    let key = parts.snapshot().join(",")
+    match m.slot_arrays.get(key) {
+      .Some(sym) => sym,
+      .None => {
+        let id = m.slot_array_list.len
+        let sym = "@.slots.".concat(id.to_string())
+        let _ = m.slot_arrays.insert(key, sym)
+        m.slot_array_list.push((sym, slots))
+        sym
+      }
+    }
+  }
+}
+
+fn em_intern_str_array(m: EmMeta, items: List[String]) -> String / Mut {
+  if items.len == 0 {
+    "null"
+  } else {
+    let syms_buf = MutList[String].new()
+    let mut i = 0
+    while i < items.len {
+      syms_buf.push(em_intern_string(m, items[i]))
+      i = i + 1
+    }
+    let syms = syms_buf.snapshot()
+    let key = syms.join(",")
+    match m.str_arrays.get(key) {
+      .Some(sym) => sym,
+      .None => {
+        let id = m.str_array_list.len
+        let sym = "@.sarr.".concat(id.to_string())
+        let _ = m.str_arrays.insert(key, sym)
+        m.str_array_list.push((sym, syms))
+        sym
+      }
+    }
+  }
+}
+
+fn em_meta_new(prog: S1IrProgram) -> EmMeta / Mut {
+  let schema_ids = MutMap[String, Int].new()
+  let mut si = 0
+  while si < prog.schemas.len {
+    let _ = schema_ids.insert(prog.schemas[si].name, si)
+    si = si + 1
+  }
+  let const_ids = MutMap[String, Int].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let _ = const_ids.insert(prog.consts[ci].name, ci)
+    ci = ci + 1
+  }
+  let fn_ids = MutMap[String, Int].new()
+  let mut fi = 0
+  while fi < prog.functions.len {
+    let _ = fn_ids.insert(prog.functions[fi].name, fi)
+    fi = fi + 1
+  }
+  let m = EmMeta(
+    MutMap[String, String].new(),
+    MutList[(String, String)].new(),
+    MutMap[Bytes, String].new(),
+    MutList[(String, Bytes)].new(),
+    MutMap[String, Int].new(),
+    MutList[S1Span].new(),
+    MutMap[String, String].new(),
+    MutList[(String, List[Int])].new(),
+    MutMap[String, String].new(),
+    MutList[(String, List[String])].new(),
+    schema_ids,
+    const_ids,
+    fn_ids
+  )
+  // Always reserve span 0 for s1_no_span() so @keel_spans is non-empty.
+  let _ = em_intern_span(m, s1_no_span())
+  m
+}
+
+fn em_schema_id(m: EmMeta, name: String) -> Int / {} {
+  match m.schema_ids.get(name) {
+    .Some(id) => id,
+    .None => panic("unknown verified IR schema: ".concat(name))
+  }
+}
+
+fn em_const_id(m: EmMeta, name: String) -> Int / {} {
+  match m.const_ids.get(name) {
+    .Some(id) => id,
+    .None => panic("unknown verified IR constant: ".concat(name))
+  }
+}
+
+fn em_fn_id(m: EmMeta, name: String) -> Int / {} {
+  match m.fn_ids.get(name) {
+    .Some(id) => id,
+    .None => panic("unknown verified IR function: ".concat(name))
+  }
+}
+
+fn em_emit_header(out: MutList[String]) -> Unit / Mut {
+  out.push("; Keel Core v0.3 LLVM IR (ABI v1)\n")
+  out.push("%KeelVal = type { i64, i64 }\n")
+  out.push("%KeelFrame = type { i32, i32, ptr, %KeelVal }\n")
+  out.push("%KeelSpan = type { ptr, i32, i32, i32, i32 }\n")
+  out.push("%KeelSchema = type { ptr, i32, i32, ptr }\n")
+  out.push("%KeelConstInit = type { ptr, i32 }\n")
+  out.push("%KeelFnDesc = type { ptr, ptr, i32, ptr, i32, i32 }\n")
+  out.push("%KeelModule = type { i32, i32, ptr, i32, ptr, i32, ptr, i32, ptr }\n\n")
+  out.push("declare i32 @keel_rt_main(ptr, i32, ptr)\n\n")
+  out.push("declare i32 @keel_rt_tick(ptr, ptr, i32)\n")
+  out.push("declare void @keel_rt_edge(ptr, ptr, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_tag_eq(ptr, i32, ptr)\n\n")
+  out.push("declare i32 @keel_rt_lit_str(ptr, ptr, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_lit_bytes(ptr, ptr, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_const_get(ptr, ptr, i32, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_unary(ptr, ptr, i32, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_binary(ptr, ptr, i32, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_int_op(ptr, ptr, i32, ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_str_op(ptr, ptr, i32, ptr, ptr, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_tuple_make(ptr, ptr, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_tuple_get(ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_construct(ptr, ptr, i32, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_field_get(ptr, ptr, i32, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_field_set(ptr, ptr, i32, i32, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_copy(ptr, ptr, i32, i32, ptr, ptr, i32)\n\n")
+  out.push("declare i32 @keel_rt_variant(ptr, ptr, i32, ptr, ptr, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_tag_is(ptr, ptr, i32, i32, ptr)\n")
+  out.push("declare i32 @keel_rt_payload(ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_list_make(ptr, ptr, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_index(ptr, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_collection_new(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_collection_op(ptr, ptr, i32, ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_builder_new(ptr, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_builder_freeze(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_slice_borrow(ptr, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_slice_op(ptr, ptr, i32, ptr, ptr, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_cell_new(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_cell_get(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_cell_set(ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_closure_make(ptr, ptr, i32, i32, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_call_direct(ptr, ptr, i32, i32, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_call_indirect(ptr, ptr, i32, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_evidence_make(ptr, ptr, i32, ptr, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_call_witness(ptr, ptr, i32, ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_defer_push(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_defer_run(ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_recover_enter(ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_recover_exit(ptr, ptr, i32)\n")
+  out.push("declare i32 @keel_rt_panic(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_trace(ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_ref_eq(ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_io_op(ptr, ptr, i32, ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_atomic_op(ptr, ptr, i32, ptr, ptr, i32, i32)\n")
+  out.push("declare i32 @keel_rt_mutex_op(ptr, ptr, i32, ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_channel_op(ptr, ptr, i32, ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_task_op(ptr, ptr, i32, ptr, ptr, i32, i32, i32)\n\n")
+  out.push("declare i32 @keel_rt_async_spawn(ptr, ptr, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_async_await(ptr, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_async_scope(ptr, ptr, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_par_map(ptr, ptr, i32, i32, i32, i32, i32)\n")
+  out.push("declare i32 @keel_rt_par_reduce(ptr, ptr, i32, i32, i32, i32, i32)\n\n")
+}
+
+fn em_max_list(cur: Int, xs: List[Int]) -> Int / {} {
+  let mut best = cur
+  let mut i = 0
+  while i < xs.len {
+    let v = xs[i]
+    if v > best {
+      best = v
+    }
+    i = i + 1
+  }
+  best
+}
+
+fn em_compute_slot_count(f: S1IrFunc) -> Int / {} {
+  let mut max_id = 0 - 1
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    max_id = em_max_list(max_id, b.params)
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ins.dst > max_id {
+        max_id = ins.dst
+      }
+      max_id = em_max_list(max_id, ins.args)
+      ii = ii + 1
+    }
+    match b.term {
+      .TGoto(edge) => {
+        max_id = em_max_list(max_id, edge.args)
+      },
+      .TBranch(cond, yes, no) => {
+        if cond > max_id {
+          max_id = cond
+        }
+        max_id = em_max_list(max_id, yes.args)
+        max_id = em_max_list(max_id, no.args)
+      },
+      .TSwitchTag(scrut, cases, other) => {
+        if scrut > max_id {
+          max_id = scrut
+        }
+        let mut ci = 0
+        while ci < cases.len {
+          let pair = cases[ci]
+          max_id = em_max_list(max_id, pair.1.args)
+          ci = ci + 1
+        }
+        max_id = em_max_list(max_id, other.args)
+      },
+      .TReturn(val_slot) => {
+        if val_slot > max_id {
+          max_id = val_slot
+        }
+      },
+      .TTailSelf(args) => {
+        max_id = em_max_list(max_id, args)
+      },
+      .TUnreachable => {}
+    }
+    bi = bi + 1
+  }
+  let count = max_id + 1
+  if count < 1 { 1 } else { count }
+}
+
+fn em_compute_term_spans(f: S1IrFunc) -> MutMap[Int, S1Span] / Mut {
+  let spans = MutMap[Int, S1Span].new()
+  let succs = MutMap[Int, List[Int]].new()
+  let work = MutList[Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    if b.code.len > 0 {
+      let last_ins = b.code[b.code.len - 1]
+      let _ = spans.insert(b.label, last_ins.at)
+      work.push(b.label)
+    }
+    let targets = MutList[Int].new()
+    match b.term {
+      .TGoto(edge) => {
+        targets.push(edge.label)
+      },
+      .TBranch(_, yes, no) => {
+        targets.push(yes.label)
+        targets.push(no.label)
+      },
+      .TSwitchTag(_, cases, other) => {
+        targets.push(other.label)
+        let mut ci = 0
+        while ci < cases.len {
+          let pair = cases[ci]
+          targets.push(pair.1.label)
+          ci = ci + 1
+        }
+      },
+      .TReturn(_) => {},
+      .TTailSelf(_) => {},
+      .TUnreachable => {}
+    }
+    let _ = succs.insert(b.label, targets.snapshot())
+    bi = bi + 1
+  }
+  let mut head = 0
+  while head < work.len {
+    let cur = work[head]
+    head = head + 1
+    match spans.get(cur) {
+      .None => {},
+      .Some(sp) => {
+        match succs.get(cur) {
+          .None => {},
+          .Some(dsts) => {
+            let mut di = 0
+            while di < dsts.len {
+              let dst = dsts[di]
+              if !spans.contains(dst) {
+                let _ = spans.insert(dst, sp)
+                work.push(dst)
+              }
+              di = di + 1
+            }
+          }
+        }
+      }
+    }
+  }
+  spans
+}
+
+fn em_one_arg(op: String, args: List[Int]) -> Int / {} {
+  if args.len != 1 {
+    panic("expected 1 arg for ".concat(op))
+  }
+  args[0]
+}
+
+fn em_two_args(op: String, args: List[Int]) -> (Int, Int) / {} {
+  if args.len != 2 {
+    panic("expected 2 args for ".concat(op))
+  }
+  (args[0], args[1])
+}
+
+fn em_tail_ints(xs: List[Int]) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  let mut i = 1
+  while i < xs.len {
+    out.push(xs[i])
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn em_fresh(ctx: EmFnCtx) -> Int / Mut {
+  let k = ctx.tmp
+  ctx.tmp = k + 1
+  k
+}
+
+fn em_alloc_resume_pc(ctx: EmFnCtx) -> (Int, String) / Mut {
+  let pc = ctx.switch_targets.len
+  let lbl = "resume_".concat(pc.to_string())
+  ctx.switch_targets.push((pc, lbl))
+  (pc, lbl)
+}
+
+fn em_emit_status_check(ctx: EmFnCtx, rc_var: String, next_label: String) -> Unit / Mut {
+  let k = em_fresh(ctx).to_string()
+  ctx.body.push("  %ok.")
+  ctx.body.push(k)
+  ctx.body.push(" = icmp eq i32 ")
+  ctx.body.push(rc_var)
+  ctx.body.push(", 0\n  br i1 %ok.")
+  ctx.body.push(k)
+  ctx.body.push(", label %")
+  ctx.body.push(next_label)
+  ctx.body.push(", label %bail.")
+  ctx.body.push(k)
+  ctx.body.push("\nbail.")
+  ctx.body.push(k)
+  ctx.body.push(":\n  ret i32 ")
+  ctx.body.push(rc_var)
+  ctx.body.push("\n")
+  ctx.body.push(next_label)
+  ctx.body.push(":\n")
+}
+
+fn em_emit_tick(ctx: EmFnCtx, span_id: Int) -> Unit / Mut {
+  let k = em_fresh(ctx).to_string()
+  let rc_var = "%tick.".concat(k)
+  ctx.body.push("  ")
+  ctx.body.push(rc_var)
+  ctx.body.push(" = call i32 @keel_rt_tick(ptr %rt, ptr %frame, i32 ")
+  ctx.body.push(span_id.to_string())
+  ctx.body.push(")\n")
+  em_emit_status_check(ctx, rc_var, "after_tick.".concat(k))
+}
+
+fn em_emit_call_sync(ctx: EmFnCtx, call_expr: String) -> Unit / Mut {
+  let k = em_fresh(ctx).to_string()
+  let rc_var = "%rc.".concat(k)
+  ctx.body.push("  ")
+  ctx.body.push(rc_var)
+  ctx.body.push(" = call i32 ")
+  ctx.body.push(call_expr)
+  ctx.body.push("\n")
+  em_emit_status_check(ctx, rc_var, "cont.".concat(k))
+}
+
+fn em_emit_call_resume(ctx: EmFnCtx, resume_lbl: String, call_expr: String) -> Unit / Mut {
+  let k = em_fresh(ctx).to_string()
+  let rc_var = "%rc.".concat(k)
+  ctx.body.push("  ")
+  ctx.body.push(rc_var)
+  ctx.body.push(" = call i32 ")
+  ctx.body.push(call_expr)
+  ctx.body.push("\n")
+  em_emit_status_check(ctx, rc_var, resume_lbl)
+}
+
+fn em_emit_inline_val(ctx: EmFnCtx, dst: Int, tag: Int, payload: Int) -> Unit / Mut {
+  let k = em_fresh(ctx).to_string()
+  ctx.body.push("  %dst.")
+  ctx.body.push(k)
+  ctx.body.push(" = getelementptr inbounds %KeelVal, ptr %slots, i64 ")
+  ctx.body.push(dst.to_string())
+  ctx.body.push("\n  store %KeelVal { i64 ")
+  ctx.body.push(tag.to_string())
+  ctx.body.push(", i64 ")
+  ctx.body.push(payload.to_string())
+  ctx.body.push(" }, ptr %dst.")
+  ctx.body.push(k)
+  ctx.body.push(", align 8\n")
+}
+
+fn em_emit_jump(ctx: EmFnCtx, label: Int, src_slots: List[Int]) -> Unit / Mut {
+  let dst_slots = match ctx.block_params.get(label) {
+    .Some(ps) => ps,
+    .None => panic(["unknown target block ", label.to_string(), " in ", ctx.fn_name].join(""))
+  }
+  if dst_slots.len != src_slots.len {
+    panic(["mismatched edge arity to bb", label.to_string(), " in ", ctx.fn_name].join(""))
+  }
+  if dst_slots.len > 0 {
+    let dst_sym = em_intern_slots(ctx.meta, dst_slots)
+    let src_sym = em_intern_slots(ctx.meta, src_slots)
+    ctx.body.push("  call void @keel_rt_edge(ptr %frame, ptr ")
+    ctx.body.push(dst_sym)
+    ctx.body.push(", ptr ")
+    ctx.body.push(src_sym)
+    ctx.body.push(", i32 ")
+    ctx.body.push(dst_slots.len.to_string())
+    ctx.body.push(")\n")
+  }
+  ctx.body.push("  br label %bb_")
+  ctx.body.push(label.to_string())
+  ctx.body.push("\n")
+}
+
+fn em_emit_named_op_sync(
+  ctx: EmFnCtx,
+  callee: String,
+  dst: Int,
+  op: String,
+  args: List[Int],
+  span_id: Int
+) -> Unit / Mut {
+  let op_sym = em_intern_string(ctx.meta, op)
+  let aptr = em_intern_slots(ctx.meta, args)
+  let call_expr = [
+    callee,
+    "(ptr %rt, ptr %frame, i32 ",
+    dst.to_string(),
+    ", ptr ",
+    op_sym,
+    ", ptr ",
+    aptr,
+    ", i32 ",
+    args.len.to_string(),
+    ", i32 ",
+    span_id.to_string(),
+    ")"
+  ].join("")
+  em_emit_call_sync(ctx, call_expr)
+}
+
+fn em_emit_named_op_suspend(
+  ctx: EmFnCtx,
+  callee: String,
+  dst: Int,
+  op: String,
+  args: List[Int],
+  span_id: Int
+) -> Unit / Mut {
+  let op_sym = em_intern_string(ctx.meta, op)
+  let aptr = em_intern_slots(ctx.meta, args)
+  let res = em_alloc_resume_pc(ctx)
+  let next_pc = res.0
+  let resume_lbl = res.1
+  let call_expr = [
+    callee,
+    "(ptr %rt, ptr %frame, i32 ",
+    dst.to_string(),
+    ", ptr ",
+    op_sym,
+    ", ptr ",
+    aptr,
+    ", i32 ",
+    args.len.to_string(),
+    ", i32 ",
+    span_id.to_string(),
+    ", i32 ",
+    next_pc.to_string(),
+    ")"
+  ].join("")
+  em_emit_call_resume(ctx, resume_lbl, call_expr)
+}
+
+fn em_emit_instr(ctx: EmFnCtx, ins: S1IrInstr) -> Unit / Mut {
+  let span_id = em_intern_span(ctx.meta, ins.at)
+  em_emit_tick(ctx, span_id)
+  let dst = ins.dst
+  let args = ins.args
+  let dst_s = dst.to_string()
+  let span_s = span_id.to_string()
+  match ins.op {
+    .OpLit(lit) => {
+      match lit {
+        .LUnit => em_emit_inline_val(ctx, dst, 0, 0),
+        .LBool(v) => em_emit_inline_val(ctx, dst, 1, if v { 1 } else { 0 }),
+        .LInt(v) => em_emit_inline_val(ctx, dst, 2, v),
+        .LFloat(bits) => em_emit_inline_val(ctx, dst, 3, bits),
+        .LRune(cp) => em_emit_inline_val(ctx, dst, 4, cp),
+        .LStr(v) => {
+          let sym = em_intern_string(ctx.meta, v)
+          em_emit_call_sync(
+            ctx,
+            ["@keel_rt_lit_str(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", sym, ", i32 ", v.byte_len().to_string(), ")"].join("")
+          )
+        },
+        .LBytes(v) => {
+          let sym = em_intern_bytes(ctx.meta, v)
+          em_emit_call_sync(
+            ctx,
+            ["@keel_rt_lit_bytes(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", sym, ", i32 ", v.len.to_string(), ")"].join("")
+          )
+        }
+      }
+    },
+    .OpConstGet(name) => {
+      let cid = em_const_id(ctx.meta, name)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        ["@keel_rt_const_get(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", cid.to_string(), ", i32 ", span_s, ", i32 ", res.0.to_string(), ")"].join("")
+      )
+    },
+    .OpUnary(op) => {
+      let a0 = em_one_arg("OpUnary", args)
+      let op_sym = em_intern_string(ctx.meta, op)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_unary(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", op_sym, ", i32 ", a0.to_string(), ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpBinary(op) => {
+      let pair = em_two_args("OpBinary", args)
+      let op_sym = em_intern_string(ctx.meta, op)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        [
+          "@keel_rt_binary(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", ptr ",
+          op_sym,
+          ", i32 ",
+          pair.0.to_string(),
+          ", i32 ",
+          pair.1.to_string(),
+          ", i32 ",
+          span_s,
+          ", i32 ",
+          res.0.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpIntOp(op) => em_emit_named_op_sync(ctx, "@keel_rt_int_op", dst, op, args, span_id),
+    .OpStrOp(op) => em_emit_named_op_sync(ctx, "@keel_rt_str_op", dst, op, args, span_id),
+    .OpTupleMake => {
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_tuple_make(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", aptr, ", i32 ", args.len.to_string(), ")"].join("")
+      )
+    },
+    .OpTupleGet(idx) => {
+      let a0 = em_one_arg("OpTupleGet", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_tuple_get(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", a0.to_string(), ", i32 ", idx.to_string(), ")"].join("")
+      )
+    },
+    .OpConstruct(schema) => {
+      let sid = em_schema_id(ctx.meta, schema)
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_construct(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", sid.to_string(), ", ptr ", aptr, ", i32 ", args.len.to_string(), ")"].join("")
+      )
+    },
+    .OpFieldGet(field) => {
+      let a0 = em_one_arg("OpFieldGet", args)
+      let fsym = em_intern_string(ctx.meta, field)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_field_get(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", a0.to_string(), ", ptr ", fsym, ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpFieldSet(field) => {
+      let pair = em_two_args("OpFieldSet", args)
+      let fsym = em_intern_string(ctx.meta, field)
+      em_emit_call_sync(
+        ctx,
+        [
+          "@keel_rt_field_set(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          pair.0.to_string(),
+          ", i32 ",
+          pair.1.to_string(),
+          ", ptr ",
+          fsym,
+          ", i32 ",
+          span_s,
+          ")"
+        ].join("")
+      )
+    },
+    .OpCopy(fields) => {
+      if args.len != fields.len + 1 {
+        panic("invalid OpCopy operands")
+      }
+      let recv = args[0]
+      let vals = em_tail_ints(args)
+      let fptr = em_intern_str_array(ctx.meta, fields)
+      let vptr = em_intern_slots(ctx.meta, vals)
+      em_emit_call_sync(
+        ctx,
+        [
+          "@keel_rt_copy(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          recv.to_string(),
+          ", ptr ",
+          fptr,
+          ", ptr ",
+          vptr,
+          ", i32 ",
+          fields.len.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpVariant(owner, tag) => {
+      let osym = em_intern_string(ctx.meta, owner)
+      let tsym = em_intern_string(ctx.meta, tag)
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        [
+          "@keel_rt_variant(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", ptr ",
+          osym,
+          ", ptr ",
+          tsym,
+          ", ptr ",
+          aptr,
+          ", i32 ",
+          args.len.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpTagIs(tag) => {
+      let a0 = em_one_arg("OpTagIs", args)
+      let tsym = em_intern_string(ctx.meta, tag)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_tag_is(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", a0.to_string(), ", ptr ", tsym, ")"].join("")
+      )
+    },
+    .OpPayload(idx) => {
+      let a0 = em_one_arg("OpPayload", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_payload(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", a0.to_string(), ", i32 ", idx.to_string(), ")"].join("")
+      )
+    },
+    .OpListMake => {
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_list_make(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", aptr, ", i32 ", args.len.to_string(), ")"].join("")
+      )
+    },
+    .OpIndex => {
+      let pair = em_two_args("OpIndex", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_index(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", pair.0.to_string(), ", i32 ", pair.1.to_string(), ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpCollectionNew(layout) => {
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_collection_new(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", layout.to_string(), ")"].join("")
+      )
+    },
+    .OpCollectionOp(op) => em_emit_named_op_suspend(ctx, "@keel_rt_collection_op", dst, op, args, span_id),
+    .OpBuilderNew(layout, has_base) => {
+      let hb = if has_base { 1 } else { 0 }
+      let base_slot = if has_base {
+        em_one_arg("OpBuilderNew", args)
+      } else {
+        if args.len != 0 {
+          panic("invalid OpBuilderNew operands")
+        }
+        0
+      }
+      em_emit_call_sync(
+        ctx,
+        [
+          "@keel_rt_builder_new(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          layout.to_string(),
+          ", i32 ",
+          hb.to_string(),
+          ", i32 ",
+          base_slot.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpBuilderFreeze => {
+      let b = em_one_arg("OpBuilderFreeze", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_builder_freeze(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", b.to_string(), ")"].join("")
+      )
+    },
+    .OpSliceBorrow => {
+      let pair = em_two_args("OpSliceBorrow", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_slice_borrow(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", pair.0.to_string(), ", i32 ", pair.1.to_string(), ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpSliceOp(op) => em_emit_named_op_sync(ctx, "@keel_rt_slice_op", dst, op, args, span_id),
+    .OpCellNew => {
+      let v = em_one_arg("OpCellNew", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_cell_new(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", v.to_string(), ")"].join("")
+      )
+    },
+    .OpCellGet => {
+      let c = em_one_arg("OpCellGet", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_cell_get(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", c.to_string(), ")"].join("")
+      )
+    },
+    .OpCellSet => {
+      let pair = em_two_args("OpCellSet", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_cell_set(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", pair.0.to_string(), ", i32 ", pair.1.to_string(), ")"].join("")
+      )
+    },
+    .OpClosureMake(fn_name) => {
+      let tid = em_fn_id(ctx.meta, fn_name)
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_closure_make(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", tid.to_string(), ", ptr ", aptr, ", i32 ", args.len.to_string(), ")"].join("")
+      )
+    },
+    .OpCallDirect(fn_name) => {
+      let tid = em_fn_id(ctx.meta, fn_name)
+      let aptr = em_intern_slots(ctx.meta, args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        [
+          "@keel_rt_call_direct(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          tid.to_string(),
+          ", ptr ",
+          aptr,
+          ", i32 ",
+          args.len.to_string(),
+          ", i32 ",
+          span_s,
+          ", i32 ",
+          res.0.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpCallIndirect => {
+      let aptr = em_intern_slots(ctx.meta, args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        [
+          "@keel_rt_call_indirect(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", ptr ",
+          aptr,
+          ", i32 ",
+          args.len.to_string(),
+          ", i32 ",
+          span_s,
+          ", i32 ",
+          res.0.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpEvidenceMake(owner) => {
+      let osym = em_intern_string(ctx.meta, owner)
+      let aptr = em_intern_slots(ctx.meta, args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_evidence_make(ptr %rt, ptr %frame, i32 ", dst_s, ", ptr ", osym, ", ptr ", aptr, ", i32 ", args.len.to_string(), ")"].join("")
+      )
+    },
+    .OpCallWitness(method_name) => em_emit_named_op_suspend(ctx, "@keel_rt_call_witness", dst, method_name, args, span_id),
+    .OpDeferPush => {
+      let cb = em_one_arg("OpDeferPush", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_defer_push(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", cb.to_string(), ")"].join("")
+      )
+    },
+    .OpDeferRun => {
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        ["@keel_rt_defer_run(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", span_s, ", i32 ", res.0.to_string(), ")"].join("")
+      )
+    },
+    .OpRecoverEnter(handler_label) => {
+      let handler_pc = match ctx.block_pc.get(handler_label) {
+        .Some(pc) => pc,
+        .None => panic("invalid OpRecoverEnter handler block")
+      }
+      let handler_params = match ctx.block_params.get(handler_label) {
+        .Some(ps) => ps,
+        .None => panic("invalid OpRecoverEnter handler params")
+      }
+      if handler_params.len != 1 {
+        panic("invalid OpRecoverEnter handler param arity")
+      }
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_recover_enter(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", handler_pc.to_string(), ", i32 ", handler_params[0].to_string(), ")"].join("")
+      )
+    },
+    .OpRecoverExit => {
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_recover_exit(ptr %rt, ptr %frame, i32 ", dst_s, ")"].join("")
+      )
+    },
+    .OpPanic => {
+      let msg = em_one_arg("OpPanic", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_panic(ptr %rt, ptr %frame, i32 ", msg.to_string(), ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpTrace => {
+      let msg = em_one_arg("OpTrace", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_trace(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", msg.to_string(), ")"].join("")
+      )
+    },
+    .OpRefEq => {
+      let pair = em_two_args("OpRefEq", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_ref_eq(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", pair.0.to_string(), ", i32 ", pair.1.to_string(), ")"].join("")
+      )
+    },
+    .OpAtomicOp(op) => em_emit_named_op_sync(ctx, "@keel_rt_atomic_op", dst, op, args, span_id),
+    .OpMutexOp(op) => em_emit_named_op_suspend(ctx, "@keel_rt_mutex_op", dst, op, args, span_id),
+    .OpChannelOp(op) => em_emit_named_op_suspend(ctx, "@keel_rt_channel_op", dst, op, args, span_id),
+    .OpTaskOp(op) => em_emit_named_op_suspend(ctx, "@keel_rt_task_op", dst, op, args, span_id),
+    .OpAsyncSpawn => {
+      let cb = em_one_arg("OpAsyncSpawn", args)
+      em_emit_call_sync(
+        ctx,
+        ["@keel_rt_async_spawn(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", cb.to_string(), ", i32 ", span_s, ")"].join("")
+      )
+    },
+    .OpAsyncAwait => {
+      let v = em_one_arg("OpAsyncAwait", args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        ["@keel_rt_async_await(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", v.to_string(), ", i32 ", span_s, ", i32 ", res.0.to_string(), ")"].join("")
+      )
+    },
+    .OpAsyncScope => {
+      let cb = em_one_arg("OpAsyncScope", args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        ["@keel_rt_async_scope(ptr %rt, ptr %frame, i32 ", dst_s, ", i32 ", cb.to_string(), ", i32 ", span_s, ", i32 ", res.0.to_string(), ")"].join("")
+      )
+    },
+    .OpParMap => {
+      let pair = em_two_args("OpParMap", args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        [
+          "@keel_rt_par_map(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          pair.0.to_string(),
+          ", i32 ",
+          pair.1.to_string(),
+          ", i32 ",
+          span_s,
+          ", i32 ",
+          res.0.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpParReduce => {
+      let pair = em_two_args("OpParReduce", args)
+      let res = em_alloc_resume_pc(ctx)
+      em_emit_call_resume(
+        ctx,
+        res.1,
+        [
+          "@keel_rt_par_reduce(ptr %rt, ptr %frame, i32 ",
+          dst_s,
+          ", i32 ",
+          pair.0.to_string(),
+          ", i32 ",
+          pair.1.to_string(),
+          ", i32 ",
+          span_s,
+          ", i32 ",
+          res.0.to_string(),
+          ")"
+        ].join("")
+      )
+    },
+    .OpIoOp(op) => em_emit_named_op_sync(ctx, "@keel_rt_io_op", dst, op, args, span_id)
+  }
+}
+
+fn em_emit_term(ctx: EmFnCtx, b: S1IrBlock, term_spans: MutMap[Int, S1Span]) -> Unit / Mut {
+  let sp = match term_spans.get(b.label) {
+    .Some(s) => s,
+    .None => s1_no_span()
+  }
+  let term_span_id = em_intern_span(ctx.meta, sp)
+  em_emit_tick(ctx, term_span_id)
+  match b.term {
+    .TGoto(edge) => em_emit_jump(ctx, edge.label, edge.args),
+    .TBranch(cond, yes, no) => {
+      let k = em_fresh(ctx).to_string()
+      let yes_lbl = "br_yes.".concat(k)
+      let no_lbl = "br_no.".concat(k)
+      ctx.body.push("  %bptr.")
+      ctx.body.push(k)
+      ctx.body.push(" = getelementptr inbounds %KeelVal, ptr %slots, i64 ")
+      ctx.body.push(cond.to_string())
+      ctx.body.push(", i32 1\n  %braw.")
+      ctx.body.push(k)
+      ctx.body.push(" = load i64, ptr %bptr.")
+      ctx.body.push(k)
+      ctx.body.push(", align 8\n  %bcond.")
+      ctx.body.push(k)
+      ctx.body.push(" = icmp ne i64 %braw.")
+      ctx.body.push(k)
+      ctx.body.push(", 0\n  br i1 %bcond.")
+      ctx.body.push(k)
+      ctx.body.push(", label %")
+      ctx.body.push(yes_lbl)
+      ctx.body.push(", label %")
+      ctx.body.push(no_lbl)
+      ctx.body.push("\n")
+      ctx.body.push(yes_lbl)
+      ctx.body.push(":\n")
+      em_emit_jump(ctx, yes.label, yes.args)
+      ctx.body.push(no_lbl)
+      ctx.body.push(":\n")
+      em_emit_jump(ctx, no.label, no.args)
+    },
+    .TSwitchTag(scrut, cases, other) => {
+      let scrut_s = scrut.to_string()
+      let mut ci = 0
+      while ci < cases.len {
+        let pair = cases[ci]
+        let tag = pair.0
+        let edge = pair.1
+        let k = em_fresh(ctx).to_string()
+        let tsym = em_intern_string(ctx.meta, tag)
+        let arm_lbl = "sw_arm.".concat(k)
+        let next_lbl = "sw_next.".concat(k)
+        ctx.body.push("  %teq.")
+        ctx.body.push(k)
+        ctx.body.push(" = call i32 @keel_rt_tag_eq(ptr %frame, i32 ")
+        ctx.body.push(scrut_s)
+        ctx.body.push(", ptr ")
+        ctx.body.push(tsym)
+        ctx.body.push(")\n  %tok.")
+        ctx.body.push(k)
+        ctx.body.push(" = icmp ne i32 %teq.")
+        ctx.body.push(k)
+        ctx.body.push(", 0\n  br i1 %tok.")
+        ctx.body.push(k)
+        ctx.body.push(", label %")
+        ctx.body.push(arm_lbl)
+        ctx.body.push(", label %")
+        ctx.body.push(next_lbl)
+        ctx.body.push("\n")
+        ctx.body.push(arm_lbl)
+        ctx.body.push(":\n")
+        em_emit_jump(ctx, edge.label, edge.args)
+        ctx.body.push(next_lbl)
+        ctx.body.push(":\n")
+        ci = ci + 1
+      }
+      em_emit_jump(ctx, other.label, other.args)
+    },
+    .TReturn(val_slot) => {
+      let k = em_fresh(ctx).to_string()
+      ctx.body.push("  %rsrc.")
+      ctx.body.push(k)
+      ctx.body.push(" = getelementptr inbounds %KeelVal, ptr %slots, i64 ")
+      ctx.body.push(val_slot.to_string())
+      ctx.body.push("\n  %rval.")
+      ctx.body.push(k)
+      ctx.body.push(" = load %KeelVal, ptr %rsrc.")
+      ctx.body.push(k)
+      ctx.body.push(", align 8\n  %rdst.")
+      ctx.body.push(k)
+      ctx.body.push(" = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3\n  store %KeelVal %rval.")
+      ctx.body.push(k)
+      ctx.body.push(", ptr %rdst.")
+      ctx.body.push(k)
+      ctx.body.push(", align 8\n  ret i32 0\n")
+    },
+    .TTailSelf(args) => em_emit_jump(ctx, ctx.entry_label, args),
+    .TUnreachable => {
+      ctx.body.push("  unreachable\n")
+    }
+  }
+}
+
+fn em_emit_func(code_out: MutList[String], meta: EmMeta, id: Int, f: S1IrFunc) -> EmFnMeta / Mut {
+  let block_pc = MutMap[Int, Int].new()
+  let block_params = MutMap[Int, List[Int]].new()
+  let switch_targets = MutList[(Int, String)].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let pc = switch_targets.len
+    switch_targets.push((pc, "bb_".concat(b.label.to_string())))
+    let _ = block_pc.insert(b.label, pc)
+    let _ = block_params.insert(b.label, b.params)
+    bi = bi + 1
+  }
+  let entry_pc = match block_pc.get(f.entry) {
+    .Some(pc) => pc,
+    .None => panic("missing entry block in function ".concat(f.name))
+  }
+  let entry_params = match block_params.get(f.entry) {
+    .Some(ps) => ps,
+    .None => panic("missing entry params in function ".concat(f.name))
+  }
+  let term_spans = em_compute_term_spans(f)
+  let ctx = EmFnCtx(
+    meta,
+    f.name,
+    f.entry,
+    block_pc,
+    block_params,
+    switch_targets,
+    MutList[String].new(),
+    0
+  )
+  let mut k = 0
+  while k < f.blocks.len {
+    let b = f.blocks[k]
+    ctx.body.push("bb_")
+    ctx.body.push(b.label.to_string())
+    ctx.body.push(":\n")
+    let mut ii = 0
+    while ii < b.code.len {
+      em_emit_instr(ctx, b.code[ii])
+      ii = ii + 1
+    }
+    em_emit_term(ctx, b, term_spans)
+    k = k + 1
+  }
+  code_out.push("; fn ")
+  code_out.push(f.name)
+  code_out.push("\ndefine internal i32 @keel_fn_")
+  code_out.push(id.to_string())
+  code_out.push("(ptr %rt, ptr %frame) {\nentry:\n")
+  code_out.push("  %pc.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 0\n")
+  code_out.push("  %pc = load i32, ptr %pc.ptr, align 4\n")
+  code_out.push("  %slots.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 2\n")
+  code_out.push("  %slots = load ptr, ptr %slots.ptr, align 8\n")
+  code_out.push("  switch i32 %pc, label %invalid_pc [\n")
+  let mut si = 0
+  while si < ctx.switch_targets.len {
+    let entry = ctx.switch_targets[si]
+    code_out.push("    i32 ")
+    code_out.push(entry.0.to_string())
+    code_out.push(", label %")
+    code_out.push(entry.1)
+    code_out.push("\n")
+    si = si + 1
+  }
+  code_out.push("  ]\ninvalid_pc:\n  ret i32 2\n")
+  let mut ci = 0
+  while ci < ctx.body.len {
+    code_out.push(ctx.body[ci])
+    ci = ci + 1
+  }
+  code_out.push("}\n\n")
+  EmFnMeta(id, f.name, entry_params, em_compute_slot_count(f), entry_pc)
+}
+
+fn em_emit_globals(
+  out: MutList[String],
+  m: EmMeta,
+  prog: S1IrProgram,
+  fns: List[EmFnMeta]
+) -> Unit / Mut {
+  // Intern all metadata strings and arrays before emitting constant pools.
+  let schema_entries = MutList[EmSchemaEntry].new()
+  let mut si = 0
+  while si < prog.schemas.len {
+    let sc = prog.schemas[si]
+    let name_sym = em_intern_string(m, sc.name)
+    let fields_sym = em_intern_str_array(m, sc.fields)
+    schema_entries.push(EmSchemaEntry(name_sym, sc.kind, sc.fields.len, fields_sym))
+    si = si + 1
+  }
+  let const_entries = MutList[EmConstEntry].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let c = prog.consts[ci]
+    let name_sym = em_intern_string(m, c.name)
+    let init_fn_id = em_fn_id(m, c.fn_name)
+    const_entries.push(EmConstEntry(name_sym, init_fn_id))
+    ci = ci + 1
+  }
+  let fn_entries = MutList[EmFnEntry].new()
+  let mut fi = 0
+  while fi < fns.len {
+    let fm = fns[fi]
+    let name_sym = em_intern_string(m, fm.name)
+    let params_sym = em_intern_slots(m, fm.param_slots)
+    fn_entries.push(EmFnEntry(name_sym, fm.fn_id, fm.param_slots.len, params_sym, fm.slot_count, fm.entry_pc))
+    fi = fi + 1
+  }
+
+  let esc = em_make_escape_table()
+
+  // 1a. String constant pool
+  let mut stri = 0
+  while stri < m.string_list.len {
+    let pair = m.string_list[stri]
+    let sym = pair.0
+    let text = pair.1
+    let bs = text.bytes()
+    out.push(sym)
+    out.push(" = private unnamed_addr constant [")
+    out.push((bs.len + 1).to_string())
+    out.push(" x i8] c\"")
+    em_push_escaped_bytes(out, esc, bs)
+    out.push("\", align 1\n")
+    stri = stri + 1
+  }
+
+  // 1b. Bytes constant pool
+  let mut byi = 0
+  while byi < m.bytes_list.len {
+    let pair = m.bytes_list[byi]
+    let sym = pair.0
+    let bs = pair.1
+    out.push(sym)
+    out.push(" = private unnamed_addr constant [")
+    out.push((bs.len + 1).to_string())
+    out.push(" x i8] c\"")
+    em_push_escaped_bytes(out, esc, bs)
+    out.push("\", align 1\n")
+    byi = byi + 1
+  }
+
+  // 2. Static i32 slot arrays
+  let mut sli = 0
+  while sli < m.slot_array_list.len {
+    let pair = m.slot_array_list[sli]
+    let sym = pair.0
+    let slots = pair.1
+    out.push(sym)
+    out.push(" = private unnamed_addr constant [")
+    out.push(slots.len.to_string())
+    out.push(" x i32] [")
+    let mut j = 0
+    while j < slots.len {
+      if j > 0 {
+        out.push(", ")
+      }
+      out.push("i32 ")
+      out.push(slots[j].to_string())
+      j = j + 1
+    }
+    out.push("], align 4\n")
+    sli = sli + 1
+  }
+
+  // 3. Static ptr string arrays
+  let mut sai = 0
+  while sai < m.str_array_list.len {
+    let pair = m.str_array_list[sai]
+    let sym = pair.0
+    let syms = pair.1
+    out.push(sym)
+    out.push(" = private unnamed_addr constant [")
+    out.push(syms.len.to_string())
+    out.push(" x ptr] [")
+    let mut j = 0
+    while j < syms.len {
+      if j > 0 {
+        out.push(", ")
+      }
+      out.push("ptr ")
+      out.push(syms[j])
+      j = j + 1
+    }
+    out.push("], align 8\n")
+    sai = sai + 1
+  }
+
+  out.push("\n")
+
+  // 4. KeelSpan[]
+  let span_count = m.span_list.len
+  out.push("@keel_spans = private unnamed_addr constant [")
+  out.push(span_count.to_string())
+  out.push(" x %KeelSpan] [\n")
+  let mut spi = 0
+  while spi < span_count {
+    let sp = m.span_list[spi]
+    let src_sym = em_intern_string(m, sp.source)
+    out.push("  %KeelSpan { ptr ")
+    out.push(src_sym)
+    out.push(", i32 ")
+    out.push(sp.start.to_string())
+    out.push(", i32 ")
+    out.push(sp.stop.to_string())
+    out.push(", i32 ")
+    out.push(sp.line.to_string())
+    out.push(", i32 ")
+    out.push(sp.col.to_string())
+    if spi + 1 < span_count {
+      out.push(" },\n")
+    } else {
+      out.push(" }\n")
+    }
+    spi = spi + 1
+  }
+  out.push("], align 8\n")
+
+  // 5. KeelSchema[]
+  let schema_count = schema_entries.len
+  let schemas_ptr = if schema_count == 0 {
+    "null"
+  } else {
+    out.push("@keel_schemas = private unnamed_addr constant [")
+    out.push(schema_count.to_string())
+    out.push(" x %KeelSchema] [\n")
+    let mut i = 0
+    while i < schema_count {
+      let e = schema_entries[i]
+      out.push("  %KeelSchema { ptr ")
+      out.push(e.name_sym)
+      out.push(", i32 ")
+      out.push(e.kind.to_string())
+      out.push(", i32 ")
+      out.push(e.field_count.to_string())
+      out.push(", ptr ")
+      out.push(e.fields_sym)
+      if i + 1 < schema_count {
+        out.push(" },\n")
+      } else {
+        out.push(" }\n")
+      }
+      i = i + 1
+    }
+    out.push("], align 8\n")
+    "@keel_schemas"
+  }
+
+  // 6. KeelConstInit[]
+  let const_count = const_entries.len
+  let consts_ptr = if const_count == 0 {
+    "null"
+  } else {
+    out.push("@keel_consts = private unnamed_addr constant [")
+    out.push(const_count.to_string())
+    out.push(" x %KeelConstInit] [\n")
+    let mut i = 0
+    while i < const_count {
+      let e = const_entries[i]
+      out.push("  %KeelConstInit { ptr ")
+      out.push(e.name_sym)
+      out.push(", i32 ")
+      out.push(e.init_fn_id.to_string())
+      if i + 1 < const_count {
+        out.push(" },\n")
+      } else {
+        out.push(" }\n")
+      }
+      i = i + 1
+    }
+    out.push("], align 8\n")
+    "@keel_consts"
+  }
+
+  // 7. KeelFnDesc[]
+  let fn_count = fn_entries.len
+  let fns_ptr = if fn_count == 0 {
+    "null"
+  } else {
+    out.push("@keel_fns = private unnamed_addr constant [")
+    out.push(fn_count.to_string())
+    out.push(" x %KeelFnDesc] [\n")
+    let mut i = 0
+    while i < fn_count {
+      let e = fn_entries[i]
+      out.push("  %KeelFnDesc { ptr ")
+      out.push(e.name_sym)
+      out.push(", ptr @keel_fn_")
+      out.push(e.fn_id.to_string())
+      out.push(", i32 ")
+      out.push(e.param_count.to_string())
+      out.push(", ptr ")
+      out.push(e.params_sym)
+      out.push(", i32 ")
+      out.push(e.slot_count.to_string())
+      out.push(", i32 ")
+      out.push(e.entry_pc.to_string())
+      if i + 1 < fn_count {
+        out.push(" },\n")
+      } else {
+        out.push(" }\n")
+      }
+      i = i + 1
+    }
+    out.push("], align 8\n")
+    "@keel_fns"
+  }
+
+  // 8. @keel_module & @main
+  out.push("@keel_module = internal constant %KeelModule {\n  i32 1,\n  i32 ")
+  out.push(span_count.to_string())
+  out.push(", ptr @keel_spans,\n  i32 ")
+  out.push(schema_count.to_string())
+  out.push(", ptr ")
+  out.push(schemas_ptr)
+  out.push(",\n  i32 ")
+  out.push(const_count.to_string())
+  out.push(", ptr ")
+  out.push(consts_ptr)
+  out.push(",\n  i32 ")
+  out.push(fn_count.to_string())
+  out.push(", ptr ")
+  out.push(fns_ptr)
+  out.push("\n}, align 8\n\n")
+  out.push("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+  out.push("  %rc = call i32 @keel_rt_main(ptr @keel_module, i32 %argc, ptr %argv)\n")
+  out.push("  ret i32 %rc\n}\n\n")
+}
+
+fn emit_llvm(prog: S1IrProgram) -> String / Mut {
+  let meta = em_meta_new(prog)
+  let code_out = MutList[String].new()
+  let fn_metas = MutList[EmFnMeta].new()
+  let mut fi = 0
+  while fi < prog.functions.len {
+    let fm = em_emit_func(code_out, meta, fi, prog.functions[fi])
+    fn_metas.push(fm)
+    fi = fi + 1
+  }
+  let out = MutList[String].new()
+  em_emit_header(out)
+  em_emit_globals(out, meta, prog, fn_metas.snapshot())
+  let mut ci = 0
+  while ci < code_out.len {
+    out.push(code_out[ci])
+    ci = ci + 1
+  }
+  out.snapshot().join("")
+}

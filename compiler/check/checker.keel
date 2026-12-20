@@ -1,0 +1,420 @@
+package keel_compiler version "1.0.0"
+module check.checker
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.api_snapshot as api_snap
+import module check.types as t
+import module check.cap
+import module check.conformance as c
+import module check.checker_ctx as x
+import module check.resolve
+import module check.namespace as ns
+import module check.module_env as m
+import module check.module_env_types as views
+import module check.sig_types as s
+import module check.checker_scope as scope
+import module check.checker_expr
+import module check.test_check
+import module pkg.mod_graph as g
+import module support.ordered_map as order
+import module syntax.desugar
+
+pub record Checked(
+  chk_annotations: a.Annotations, chk_catalog: t.Catalog, chk_fn_effects: Map[String, t.EffRow],
+  chk_fn_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+  chk_fn_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]],
+  chk_const_types: Map[String, t.Ty], chk_hovers: List[(diag.Span, String)], chk_type_arg_spans: List[diag.Span]
+)
+pub record CheckedModule(cm_id: g.ModId, cm_desugared: ast.File, cm_checked: Checked,
+  cm_pub_sig: s.PubSig, cm_internal_sig: s.InternalSig,
+  cm_unsafe_inventory: List[api_snap.UnsafeSite], cm_call_graph: List[api_snap.CallGraphEdge])
+pub record CheckedProject(cp_graph: g.Graph, cp_modules: List[CheckedModule],
+  cp_entry_symbol: String, cp_entry_mode: c.EntryMode, cp_cli_ret: Option[c.CliRet])
+
+record Body(key: String, bounds: Map[String, t.CapBound], env: x.Env, fs: t.FnSig, expr: ast.Expr)
+record Inference(base: x.Cell[Option[x.Ctx]], results: MutMap[(String, Int, Int, Int, Int), scope.Pending],
+  constants: x.Cell[Map[String, t.Ty]], resolving: MutSet[String])
+
+fn infer_const(state: Inference, decl: t.ConstDecl) -> Result[t.Ty, diag.Diag] / Mut {
+  let ctx = x.get(state.base.value)
+  let name = decl.ct_name
+  let key = x.fallback(ctx.cat.cat_local_consts.get(name), name)
+  match state.constants.value.get(name) { .Some(ty) => return .Ok(ty), .None => unit }
+  match state.constants.value.get(key) { .Some(ty) => return .Ok(ty), .None => unit }
+  let at = decl.ct_at
+  if state.resolving.contains(key) {
+    return .Err(x.error("E_CTFE", "cyclic type inference for constant ${name}", "const", at))
+  }
+  ignore(state.resolving.insert(key))
+  match decl.ct_ty {
+    .Some(ty) => cap.validate_ty(ctx.cat, x.empty[t.CapBound](), x.empty[Unit](), at, ty)?,
+    .None => unit
+  }
+  // Only typing, purity and Data are checked here. Evaluation belongs to IR.
+  let sub = ctx.copy(eff = x.Cell(t.EffRow([])), epoch = x.Cell(0), sync = .Some(("const", at)))
+  let actual = x.value(sub, decl.ct_init, decl.ct_ty)?
+  if sub.eff.value.items.len > 0 {
+    return .Err(x.error("E_CTFE", "const '${name}' initializer must be pure, got ${t.show_effs(sub.eff.value)}", "const", at))
+  }
+  let ty = x.fallback(decl.ct_ty, actual)
+  if !cap.is_data(ctx.cat, x.empty[t.CapBound](), ty) {
+    return .Err(x.error("E_CTFE", "const '${name}' must have a Data type, got ${t.show_ty(ty)}", "const", at))
+  }
+  state.constants.value = x.put(state.constants.value, key, ty)
+  ignore(state.resolving.remove(key))
+  .Ok(ty)
+}
+
+fn nominal_self(key: String, nd: t.NominalDecl) -> t.Ty / {} =
+  .TNominal(key, nd.nd_tparams.map(tp => t.Ty.TVar(tp.tp_name)))
+
+fn methods(out: scoped mut List[Body], owner: String, tps: List[t.TParam], receiver: t.Ty,
+    evidence: List[(String, t.Req, diag.Span)], fns: Map[String, (t.FnSig, ast.Expr)]) -> Unit / {} {
+  let bounds = resolve.tparam_bound_map(tps)
+  let mut env = x.env_empty()
+  let mut wi = 0
+  while wi < evidence.len {
+    let w = evidence[wi]
+    env = x.env_put(env, w.0, x.Binding(.Witness(w.1), 0, w.2))
+    wi = wi + 1
+  }
+  order.sorted_map_entries(fns).for_each(pair => {
+    let (name, (fs, expr)) = pair
+    let binding = x.Binding(.Val(receiver, false), 0, fs.fs_at)
+    out.push(Body("${owner}.${name}", bounds, x.env_put(env, "self", binding), fs, expr))
+  })
+}
+
+fn register(cat: t.Catalog) -> List[Body] / {} = List[Body].build { out =>
+  order.sorted_map_entries(cat.cat_fns).for_each(p => {
+    if cat.cat_local_decls.contains(p.0) {
+      out.push(Body(p.0, x.empty[t.CapBound](), x.env_empty(), p.1.0, p.1.1))
+    }
+  })
+  order.sorted_map_entries(cat.cat_nominals).for_each(p => {
+    let (k, nd) = p
+    if cat.cat_local_decls.contains(k) { methods(out, k, nd.nd_tparams, nominal_self(k, nd), [], nd.nd_methods) }
+  })
+  order.sorted_map_entries(cat.cat_witnesses).for_each(p => {
+    let (k, wd) = p
+    if cat.cat_local_decls.contains(k) { methods(out, k, wd.wd_tparams, wd.wd_target, wd.wd_where, wd.wd_methods) }
+  })
+  order.sorted_map_entries(cat.cat_extensions).for_each(p => {
+    let (k, ed) = p
+    if cat.cat_local_decls.contains(k) { methods(out, k, ed.ed_tparams, ed.ed_target, [], ed.ed_methods) }
+  })
+}
+
+fn implementation(ctx: x.Ctx, tps: List[t.TParam], target: t.Ty, iface: t.IfaceRef,
+    fns: Map[String, (t.FnSig, ast.Expr)], at: diag.Span) -> Result[Unit, diag.Diag] / Mut =
+  c.check_conformance(ctx.cat, resolve.tparam_bound_map(tps), ctx.inferred, ctx.inferred_keys,
+    fs => match fs.fs_ret { .Some(ty) => ty, .None => x.get(ctx.notes.returns.get(a.span_key(fs.fs_at))) },
+    fs => x.effects(ctx, fs), target, iface, fns, at)
+
+fn check_bodies(ctx: x.Ctx, state: Inference, bodies: List[Body]) -> Result[Unit, diag.Diag] / Mut {
+  let cat = ctx.cat
+  state.base.value = .Some(ctx)
+  state.constants.value = Map[String, t.Ty].build { out =>
+    cat.cat_consts.entries().for_each(p => {
+      if !cat.cat_local_decls.contains(p.0) {
+        match p.1.ct_ty { .Some(ty) => ignore(out.insert(p.0, ty)), .None => unit }
+      }
+    })
+  }
+  bodies.for_each(b => match b.fs.fs_ret {
+    .Some(_) => unit,
+    .None => {
+      let sub = ctx.copy(env = b.env, bounds = b.bounds, current = .Some(b.key), discovery = true, last = false)
+      ignore(state.results.insert(a.span_key(b.fs.fs_at), scope.Pending(false, .None,
+        () => scope.function_body(sub, false, b.fs, b.expr))))
+    }
+  })
+  let mut i = 0
+  while i < bodies.len {
+    ignore(x.result(ctx, bodies[i].fs)?)
+    i = i + 1
+  }
+  let constants = order.sorted_map_entries(cat.cat_consts)
+  i = 0
+  while i < constants.len {
+    let (k, decl) = constants[i]
+    if cat.cat_local_decls.contains(k) { ignore(infer_const(state, decl)?) }
+    i = i + 1
+  }
+  i = 0
+  while i < bodies.len {
+    let b = bodies[i]
+    let sub = ctx.copy(env = b.env, bounds = b.bounds, current = .Some(b.key))
+    ignore(scope.function_body(sub, false, b.fs, b.expr)?)
+    i = i + 1
+  }
+  let nominals = order.sorted_map_entries(cat.cat_nominals)
+  i = 0
+  while i < nominals.len {
+    let (k, nd) = nominals[i]
+    if cat.cat_local_decls.contains(k) {
+      let mut j = 0
+      while j < nd.nd_conforms.len {
+        implementation(ctx, nd.nd_tparams, nominal_self(k, nd), nd.nd_conforms[j], nd.nd_methods, nd.nd_at)?
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  let witnesses = order.sorted_map_entries(cat.cat_witnesses)
+  i = 0
+  while i < witnesses.len {
+    let (k, wd) = witnesses[i]
+    if cat.cat_local_decls.contains(k) {
+      implementation(ctx, wd.wd_tparams, wd.wd_target, wd.wd_iface, wd.wd_methods, wd.wd_at)?
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn check_catalog_with_graph(prefix: String, qual: Map[String, ns.ImportedView],
+    imports: List[(ast.ImportDecl, (String, ns.ImportedView))], cat: t.Catalog) -> Result[(Checked, cap.CallGraph), diag.Diag] / Mut {
+  c.validate_catalog_arities(cat, x.empty[diag.Span]())?
+  let constants = order.sorted_map_entries(cat.cat_consts)
+  let mut i = 0
+  while i < constants.len {
+    let (k, decl) = constants[i]
+    match decl.ct_ty {
+      .Some(ty) if cat.cat_local_decls.contains(k) =>
+        cap.validate_ty(cat, x.empty[t.CapBound](), x.empty[Unit](), decl.ct_at, ty)?,
+      _ => unit
+    }
+    i = i + 1
+  }
+  let state = Inference(x.Cell[Option[x.Ctx]](.None), MutMap[(String, Int, Int, Int, Int), scope.Pending].new(),
+    x.Cell(x.empty[t.Ty]()), MutSet[String].new())
+  let known = x.keys(cat.cat_nominals.entries().map(p => p.0))
+  let ctx = x.Ctx(checker_expr.check_expr, scope.block, a.create(), [], .None, cat, known,
+    x.empty[t.CapBound](), x.env_empty(), qual, imports, cat.cat_header_ext_imports,
+    0, [], [], false, false, .None, .None, .None, .None, x.Cell[List[diag.Span]]([]),
+    .None, x.Cell(0), [], .Outside,
+    fs => scope.force(x.get(state.results.get(a.span_key(fs.fs_at))), fs),
+    decl => infer_const(state, decl), false, x.Cell(t.EffRow([])), MutList[(diag.Span, String)].new(),
+    MutList[diag.Span].new(), MutMap[(String, Int, Int, Int, Int), t.EffRow].new(),
+    MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]].new(),
+    MutMap[(String, Int, Int, Int, Int), Map[String, Unit]].new(), x.empty[Unit](), [], .None, cap.create_call_graph(), prefix,
+    x.Cell(false), false, false, .None, x.Cell(0))
+  let bodies = register(cat)
+  // Rows, bounds and capture sets share a fixed point across methods,
+  // local functions and top-level mutual recursion.
+  loop {
+    ctx.changed.value = false
+    check_bodies(ctx, state, bodies)?
+    if !ctx.changed.value { break }
+  }
+  cap.reset_call_graph(ctx.graph)
+  check_bodies(ctx.copy(last = true), state, bodies)?
+  cap.check_expanding_call_recursion(cat, ctx.graph)?
+  let effects = Map[String, t.EffRow].build { out =>
+    cat.cat_fns.entries().for_each(p => ignore(out.insert(p.0, x.effects(ctx, p.1.0))))
+  }
+  let spans = List[diag.Span].build { out =>
+    let mut j = ctx.spans.len
+    while j > 0 { j = j - 1; out.push(x.get(ctx.spans.get(j))) }
+  }
+  .Ok((Checked(ctx.notes, cat, effects, ctx.inferred, ctx.inferred_keys, state.constants.value,
+    ctx.hovers.snapshot(), spans), ctx.graph))
+}
+
+pub fn check_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Result[Checked, diag.Diag] / Mut {
+  let cat = resolve.build_with_prelude(lowered, shared)?
+  let (checked, _) = check_catalog_with_graph("", x.empty[ns.ImportedView](), [], cat)?
+  .Ok(checked)
+}
+
+pub fn check_desugared(lowered: ast.File) -> Result[Checked, diag.Diag] / Mut =
+  check_with_prelude(lowered, .None)
+
+pub fn fn_return_type(checked: Checked, name: String) -> Option[t.Ty] / Mut =
+  c.fn_return_type(checked.chk_catalog, checked.chk_annotations, name)
+
+fn mod_key(id: g.ModId) -> String / {} = "${id.md_pkg.pk_root}::${id.md_path.join(".")}"
+
+pub fn check_module_with_graph(pubs: List[(String, s.PubSig)], internals: List[(String, s.InternalSig)],
+    mu: g.ModUnit, lowered: ast.File) -> Result[(CheckedModule, cap.CallGraph), diag.Diag] / Mut =
+  check_loaded_module(mu, lowered, m.build_module_catalog(mu.mu_deps, pubs, internals, mu.mu_id, mu.mu_ast, lowered)?)
+
+fn check_loaded_module(mu: g.ModUnit, lowered: ast.File,
+    mc: m.ModuleCatalog) -> Result[(CheckedModule, cap.CallGraph), diag.Diag] / Mut {
+  let (checked, graph) = check_catalog_with_graph("${mod_key(mu.mu_id)}::", mc.mc_qual_env, mc.mc_block_imports, mc.mc_catalog)?
+  let internal_sig = m.extract_internal_sig(checked.chk_annotations, checked.chk_fn_effects, checked.chk_fn_bounds,
+    checked.chk_fn_key_vars, checked.chk_const_types, checked.chk_catalog, mu.mu_id)?
+  let (unsafe_inv, call_graph) = api_snap.snapshot_module(checked.chk_catalog, checked.chk_annotations, graph)
+  .Ok((CheckedModule(mu.mu_id, lowered, checked, mc.mc_pub_sig, internal_sig, unsafe_inv, call_graph), graph))
+}
+
+pub fn check_module(pubs: List[(String, s.PubSig)], internals: List[(String, s.InternalSig)],
+    mu: g.ModUnit, lowered: ast.File) -> Result[CheckedModule, diag.Diag] / Mut {
+  let (cm, _) = check_module_with_graph(pubs, internals, mu, lowered)?
+  .Ok(cm)
+}
+
+pub fn prelude_catalog() -> Result[t.Catalog, diag.Diag] / Mut = views.prelude()
+
+pub fn check_single_module_with_prelude(base: t.Catalog,
+    sig_lookup: fn(g.ModId) -> (s.PubSig, s.InternalSig),
+    mu: g.ModUnit) -> Result[(CheckedModule, cap.CallGraph, Bool), diag.Diag] / Mut {
+  let lowered = desugar.desugar_file(mu.mu_ast)?
+  let deps = m.resolve_dep_sigs(mu, sig_lookup)?
+  let pubs = deps.map(dep => (dep.1, dep.2.0))
+  let internals = List[(String, s.InternalSig)].build { out =>
+    deps.for_each(dep => {
+      if dep.0.md_pkg.pk_root == mu.mu_id.md_pkg.pk_root { out.push((dep.1, dep.2.1)) }
+    })
+  }
+  let mc = m.build_with_prelude(base, mu.mu_deps, pubs, internals, mu.mu_id, mu.mu_ast, lowered)?
+  let (cm, cg) = check_loaded_module(mu, lowered, mc)?
+  let mut has_wit = false
+  cg.cg_fn_wkeys.entries().for_each(pair => {
+    if pair.1.len > 0 { has_wit = true }
+  })
+  .Ok((cm, cg, has_wit))
+}
+
+pub fn validate_root_module(graph: g.Graph, mode: c.EntryMode, entry: String,
+    root: CheckedModule) -> Result[(String, Option[c.CliRet]), diag.Diag] / Mut {
+  let checked = root.cm_checked
+  let pair = c.validate_entry_sig(graph.mg_root_kind, mode, entry, checked.chk_catalog,
+    checked.chk_annotations, checked.chk_fn_effects, graph.mg_root_mod)?
+  if graph.mg_root_kind == g.RootKind.RootTestUnit || graph.mg_root_kind == g.RootKind.RootTestIntegration {
+    ignore(test_check.collect_and_validate(root.cm_id, root.cm_desugared, root.cm_pub_sig, root.cm_internal_sig)?)
+  }
+  .Ok(pair)
+}
+
+pub fn check_project_shared(graph: g.Graph, mode: c.EntryMode, entry: String,
+    shared: MutMap[String, (CheckedModule, cap.CallGraph)]) -> Result[CheckedProject, diag.Diag] / Mut {
+  let base = views.prelude()?
+  let mods = MutMap[String, CheckedModule].new()
+  let modules = MutList[CheckedModule].new()
+  let graphs = MutList[(t.Catalog, cap.CallGraph)].new()
+  let mut i = 0
+  while i < graph.mg_order.len {
+    let mu = graph.mg_order[i]
+    let mk = mod_key(mu.mu_id)
+    let (cm, cg) = match shared.get(mk) {
+      .Some(hit) => hit,
+      .None => {
+        let (cmod, cgraph, _) = check_single_module_with_prelude(
+          base,
+          id => {
+            let d = x.get(mods.get(mod_key(id)))
+            (d.cm_pub_sig, d.cm_internal_sig)
+          },
+          mu
+        )?
+        ignore(shared.insert(mk, (cmod, cgraph)))
+        (cmod, cgraph)
+      }
+    }
+    graphs.push((cm.cm_checked.chk_catalog, cg))
+    ignore(mods.insert(mk, cm))
+    modules.push(cm)
+    i = i + 1
+  }
+  cap.check_expanding_call_recursion_all(graphs.snapshot())?
+  let root = x.get(mods.get(mod_key(graph.mg_root_mod)))
+  let (key, cli_ret) = validate_root_module(graph, mode, entry, root)?
+  .Ok(CheckedProject(graph, modules.snapshot(), key, mode, cli_ret))
+}
+
+pub fn check_project(graph: g.Graph, mode: c.EntryMode, entry: String) -> Result[CheckedProject, diag.Diag] / Mut =
+  check_project_with_prelude(graph, mode, entry, views.prelude()?)
+
+pub fn check_project_with_prelude(graph: g.Graph, mode: c.EntryMode, entry: String,
+    base: t.Catalog) -> Result[CheckedProject, diag.Diag] / Mut {
+  let mods = MutMap[String, CheckedModule].new()
+  let modules = MutList[CheckedModule].new()
+  let graphs = MutList[(t.Catalog, cap.CallGraph)].new()
+  let mut i = 0
+  while i < graph.mg_order.len {
+    let mu = graph.mg_order[i]
+    let lowered = desugar.desugar_file(mu.mu_ast)?
+    let deps = m.resolve_dep_sigs(mu, id => x.get(mods.get(mod_key(id))))?
+    let pubs = deps.map(dep => (dep.1, dep.2.cm_pub_sig))
+    let internals = List[(String, s.InternalSig)].build { out =>
+      deps.for_each(dep => {
+        if dep.0.md_pkg.pk_root == mu.mu_id.md_pkg.pk_root { out.push((dep.1, dep.2.cm_internal_sig)) }
+      })
+    }
+    let mc = m.build_with_prelude(base, mu.mu_deps, pubs, internals, mu.mu_id, mu.mu_ast, lowered)?
+    let (cm, cg) = check_loaded_module(mu, lowered, mc)?
+    graphs.push((cm.cm_checked.chk_catalog, cg))
+    ignore(mods.insert(mod_key(mu.mu_id), cm))
+    modules.push(cm)
+    i = i + 1
+  }
+  cap.check_expanding_call_recursion_all(graphs.snapshot())?
+  let root = x.get(mods.get(mod_key(graph.mg_root_mod)))
+  let checked = root.cm_checked
+  let (key, cli_ret) = c.validate_entry_sig(graph.mg_root_kind, mode, entry, checked.chk_catalog,
+    checked.chk_annotations, checked.chk_fn_effects, graph.mg_root_mod)?
+  if graph.mg_root_kind == g.RootKind.RootTestUnit || graph.mg_root_kind == g.RootKind.RootTestIntegration {
+    ignore(test_check.collect_and_validate(root.cm_id, root.cm_desugared, root.cm_pub_sig, root.cm_internal_sig)?)
+  }
+  .Ok(CheckedProject(graph, modules.snapshot(), key, mode, cli_ret))
+}
+
+pub fn check_project_stream(graph: g.Graph, mode: c.EntryMode, entry: String,
+    on_module: fn(CheckedModule) -> Result[Unit, String] / Mut) -> Result[(String, Option[c.CliRet]), String] / Mut {
+  let base = match views.prelude() { .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}") }
+  let sigs = MutMap[String, (s.PubSig, s.InternalSig)].new()
+  let rec_acc = cap.create_recursion_acc()
+  let root_key = mod_key(graph.mg_root_mod)
+  let mut root_entry: Option[(String, Option[c.CliRet])] = .None
+  let mut i = 0
+  while i < graph.mg_order.len {
+    let mu = graph.mg_order[i]
+    let lowered = match desugar.desugar_file(mu.mu_ast) {
+      .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}")
+    }
+    let deps = match m.resolve_dep_sigs(mu, id => x.get(sigs.get(mod_key(id)))) {
+      .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}")
+    }
+    let pubs = deps.map(dep => (dep.1, dep.2.0))
+    let internals = List[(String, s.InternalSig)].build { out =>
+      deps.for_each(dep => {
+        if dep.0.md_pkg.pk_root == mu.mu_id.md_pkg.pk_root { out.push((dep.1, dep.2.1)) }
+      })
+    }
+    let mc = match m.build_with_prelude(base, mu.mu_deps, pubs, internals, mu.mu_id, mu.mu_ast, lowered) {
+      .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}")
+    }
+    let (cm, cg) = match check_loaded_module(mu, lowered, mc) {
+      .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}")
+    }
+    cap.add_recursion_entry(rec_acc, cm.cm_checked.chk_catalog, cg)
+    let mk = mod_key(mu.mu_id)
+    ignore(sigs.insert(mk, (cm.cm_pub_sig, cm.cm_internal_sig)))
+    if mk == root_key {
+      let checked = cm.cm_checked
+      let validated = match c.validate_entry_sig(graph.mg_root_kind, mode, entry, checked.chk_catalog,
+          checked.chk_annotations, checked.chk_fn_effects, graph.mg_root_mod) {
+        .Ok(v) => v, .Err(d) => return .Err("${d.code}: ${d.message}")
+      }
+      if graph.mg_root_kind == g.RootKind.RootTestUnit || graph.mg_root_kind == g.RootKind.RootTestIntegration {
+        match test_check.collect_and_validate(cm.cm_id, cm.cm_desugared, cm.cm_pub_sig, cm.cm_internal_sig) {
+          .Ok(_) => unit, .Err(d) => return .Err("${d.code}: ${d.message}")
+        }
+      }
+      root_entry = .Some(validated)
+    }
+    on_module(cm)?
+    i = i + 1
+  }
+  match cap.finish_recursion_acc(rec_acc) {
+    .Ok(_) => unit, .Err(d) => return .Err("${d.code}: ${d.message}")
+  }
+  match root_entry {
+    .Some(pair) => .Ok(pair),
+    .None => .Err("missing root module in project graph")
+  }
+}

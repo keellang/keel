@@ -1,0 +1,1303 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_runtime
+
+import module support.diag
+import module support.wasm_vm as vm
+import module ir.ir
+import module wasm.wasm_abi as abi
+import module wasm.wasm_meta as meta
+import module wasm.wasm_rt_value as v
+import module wasm.wasm_rt_scalar as scalar
+import module wasm.wasm_rt_key as key
+import module wasm.wasm_rt_collection as col
+import module wasm.wasm_rt_sched as sched
+
+pub enum RunResult {
+  RunOk(value: String, trace: List[String], output: List[(String, Bytes)]),
+  RunPanic(failure: v.WasmFailure, trace: List[String], output: List[(String, Bytes)])
+}
+
+pub enum CliRunResult {
+  CliOk(exit_code: Int, stderr: Option[String], value: String, trace: List[String]),
+  CliPanic(failure: v.WasmFailure, trace: List[String])
+}
+
+enum Guard { Cleanup(cb: v.Value), Handler(pc: Int, slot: Int) }
+
+record Iteration(
+  recv: v.Value,
+  version: Int,
+  items: MutList[v.Value],
+  cb: v.Value,
+  mapped: Option[MutList[v.Value]]
+)
+
+enum ReduceStep { Right(lo: Int, len: Int), Combine(left: v.Value) }
+record ReduceCtx(items: MutList[v.Value], cb: v.Value, pending: MutList[ReduceStep])
+
+enum Continuation {
+  Store(dst: Int),
+  Init(name: String, dst: Int),
+  Discard,
+  Unwind(primary: v.WasmFailure),
+  Unlock(guard: v.Value, dst: Int),
+  ScopeExit(dst: Int),
+  NextItem(it: Iteration, index: Int, dst: Int),
+  ReduceResume(ctx: ReduceCtx, dst: Int)
+}
+
+enum FrameState {
+  Running,
+  Pending(site: meta.Site, args: List[v.Value]),
+  Finished(value: v.Value),
+  Raised(failure: v.WasmFailure)
+}
+
+class WasmFrame(
+  id: Int,
+  fn_idx: Int,
+  fn_meta: meta.Fn,
+  depth: Int,
+  after: Continuation,
+  slots: MutMap[Int, v.Value],
+  guards: MutList[Guard],
+  mut at: diag.Span,
+  mut pc: Int,
+  mut state: FrameState
+)
+
+record HostIo(capture: Bool, output: MutList[(String, Bytes)])
+
+class Driver(
+  image: meta.Image,
+  functions: Map[String, (Int, meta.Fn)],
+  schemas: Map[String, (String, List[String])],
+  consts_decl: Map[String, String],
+  consts_val: MutMap[String, v.Value],
+  consts_active: MutSet[String],
+  frames: MutMap[Int, WasmFrame],
+  mut next_frame_id: Int,
+  trace_log: MutList[String],
+  io_host: HostIo,
+  mut bounded: Bool,
+  mut fuel: Int,
+  mut max_depth: Int,
+  mut fatal: Option[v.WasmFailure],
+  mut inst: Option[vm.Instance]
+)
+
+enum FiberStep { StepParked, StepUnlocked }
+
+fn need_inst(d: Driver) -> vm.Instance / Mut = match d.inst {
+  .Some(i) => i, .None => v.invalid("uninitialized WASM instance")
+}
+
+fn vm_i32(n: Int) -> vm.Value / {} = .VI32(n)
+
+fn as_i32(x: vm.Value) -> Result[Int, String] / {} = match x {
+  .VI32(n) => .Ok(n), _ => .Err("Keel ABI: expected i32")
+}
+
+fn one_i32(xs: List[vm.Value]) -> Result[Int, String] / {} =
+  if xs.len == 1 { as_i32(xs[0]) } else { .Err("Keel ABI: expected one i32 result") }
+
+fn tick_budget(d: Driver, at: diag.Span) -> Result[Unit, v.WasmFailure] / Mut {
+  if !d.bounded { return .Ok(unit) }
+  if d.fuel <= 0 {
+    let f = v.failure(at, "constant evaluation step budget exceeded")
+    d.fatal = .Some(f)
+    return .Err(f)
+  }
+  d.fuel = d.fuel - 1
+  .Ok(unit)
+}
+
+fn construct_val(d: Driver, name: String, values: List[v.Value]) -> v.Value / Mut {
+  let (kind, names) = match d.schemas.get(name) {
+    .Some(s) => s, .None => return v.invalid("Construct ${name}")
+  }
+  let pairs = List[(String, v.Value)].build { out =>
+    let mut i = 0
+    while i < names.len { out.push((names[i], values[i])); i = i + 1 }
+  }
+  match kind {
+    "record" => .VRecord(name, pairs),
+    "class" => .VClass(name, v.Cell(pairs)),
+    _ => v.invalid("Construct ${name}")
+  }
+}
+
+fn copied_val(names: List[String], args: List[v.Value]) -> v.Value / {} = match args[0] {
+  .VRecord(owner, fs) => {
+    let mut cur = fs
+    let mut i = 0
+    while i < names.len {
+      cur = col.replace_field(cur, names[i], args[i + 1])
+      i = i + 1
+    }
+    .VRecord(owner, cur)
+  },
+  _ => v.invalid("Copy")
+}
+
+fn tag_of(x: v.Value) -> String / {} = match x {
+  .VVariant(_, name, _) => name, _ => v.invalid("tag")
+}
+
+fn io_result[T](raw: Result[T, String], enc: scoped fn(T) -> v.Value / Mut) -> v.Value / Mut = match raw {
+  .Ok(x) => v.ok(enc(x)), .Err(code) => v.err(.VString(code))
+}
+
+fn io_unit(raw: Result[Unit, String]) -> v.Value / Mut = io_result[Unit](raw, _ => .VUnit)
+fn io_str(s: String) -> v.Value / Mut = .VString(s)
+fn io_bytes(b: Bytes) -> v.Value / Mut = .VBytes(b)
+fn io_opt_str(o: Option[String]) -> v.Value / Mut = match o { .None => v.none(), .Some(s) => v.some(.VString(s)) }
+fn io_pair_ss(p: (String, String)) -> v.Value / Mut = .VTuple([.VString(p.0), .VString(p.1)])
+fn io_pair_si(p: (String, Int)) -> v.Value / Mut = .VTuple([.VString(p.0), .VInt(p.1)])
+fn io_proc(p: (Int, Bytes, Bytes)) -> v.Value / Mut = .VTuple([.VInt(p.0), .VBytes(p.1), .VBytes(p.2)])
+
+fn io_list_str(x: v.Value) -> List[String] / Mut = match x {
+  .VList(xs) => xs.snapshot().map(v.string_arg), _ => v.invalid("expected List[String]")
+}
+
+fn io_opt_str_arg(x: v.Value) -> Option[String] / {} = match x {
+  .VVariant("Option", "None", _) => .None,
+  .VVariant("Option", "Some", xs) => .Some(v.string_arg(xs[0])),
+  _ => v.invalid("io.run_with")
+}
+
+fn io_overrides_arg(x: v.Value) -> List[(String, Option[String])] / Mut = match x {
+  .VList(xs) => xs.snapshot().map(item => match item {
+    .VTuple(ps) => (v.string_arg(ps[0]), io_opt_str_arg(ps[1])),
+    _ => v.invalid("io.run_with")
+  }),
+  _ => v.invalid("io.run_with")
+}
+
+fn write_stream_io(d: Driver, stream: String, data: Bytes) -> v.Value / {IO, Mut} {
+  if d.io_host.capture {
+    d.io_host.output.push((stream, data))
+    return v.ok(.VUnit)
+  }
+  if stream == "stderr" {
+    match data.to_string() {
+      .Ok(s) => io_unit(io.eprintln(if s.byte_len() > 0 && s.bytes()[s.byte_len() - 1] == 10 {
+        match s.bytes()[0..<s.byte_len() - 1].to_string() { .Ok(t) => t, .Err(_) => s }
+      } else { s })),
+      .Err(_) => v.err(.VString("invalid UTF-8"))
+    }
+  } else {
+    io_unit(io.write_stdout_bytes(data))
+  }
+}
+
+fn exec_io_op(d: Driver, at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  if d.bounded {
+    let f = v.failure(at, "IO operation io.${op} is not allowed in constant evaluation")
+    d.fatal = .Some(f)
+    return .Err(f)
+  }
+  let val: v.Value = match op {
+    "read_file" => io_result[String](io.read_file(v.string_arg(args[0])), io_str),
+    "write_file" => io_unit(io.write_file(v.string_arg(args[0]), v.string_arg(args[1]))),
+    "read_file_bytes" => io_result[Bytes](io.read_file_bytes(v.string_arg(args[0])), io_bytes),
+    "write_file_bytes" => io_unit(io.write_file_bytes(v.string_arg(args[0]), v.bytes_arg(args[1]))),
+    "create_file_excl" => io_unit(io.create_file_excl(v.string_arg(args[0]), v.bytes_arg(args[1]))),
+    "realpath" => io_result[String](io.realpath(v.string_arg(args[0])), io_str),
+    "println" => write_stream_io(d, "stdout", v.string_arg(args[0]).concat("\n").bytes()),
+    "eprintln" => write_stream_io(d, "stderr", v.string_arg(args[0]).concat("\n").bytes()),
+    "write_stdout_bytes" => write_stream_io(d, "stdout", v.bytes_arg(args[0])),
+    "read_stdin" => io_result[String](io.read_stdin(), io_str),
+    "read_stdin_line" => io_result[Option[String]](io.read_stdin_line(), io_opt_str),
+    "read_stdin_bytes" => io_result[Bytes](io.read_stdin_bytes(v.int_arg(args[0])), io_bytes),
+    "get_env" => io_result[Option[String]](io.get_env(v.string_arg(args[0])), io_opt_str),
+    "all_env" => io_result[List[(String, String)]](io.all_env(), xs => v.vlist(xs.map(p => v.Value.VTuple([.VString(p.0), .VString(p.1)])))),
+    "executable_path" => io_result[String](io.executable_path(), io_str),
+    "platform" => io_pair_ss(io.platform()),
+    "pid" => .VInt(io.pid()),
+    "monotonic_ns" => .VInt(io.monotonic_ns()),
+    "current_dir" => io_result[String](io.current_dir(), io_str),
+    "read_dir" => io_result[List[String]](io.read_dir(v.string_arg(args[0])), xs => v.vlist(xs.map(s => v.Value.VString(s)))),
+    "create_dir" => io_unit(io.create_dir(v.string_arg(args[0]))),
+    "remove_dir" => io_unit(io.remove_dir(v.string_arg(args[0]))),
+    "remove_file" => io_unit(io.remove_file(v.string_arg(args[0]))),
+    "rename" => io_unit(io.rename(v.string_arg(args[0]), v.string_arg(args[1]))),
+    "metadata" => io_result[(String, Int)](io.metadata(v.string_arg(args[0])), io_pair_si),
+    "run" => io_result[(Int, Bytes, Bytes)](io.run(v.string_arg(args[0]), io_list_str(args[1])), io_proc),
+    "run_with" => io_result[(Int, Bytes, Bytes)](
+      io.run_with(v.string_arg(args[0]), io_list_str(args[1]), v.bytes_arg(args[2]),
+        io_overrides_arg(args[3]), io_opt_str_arg(args[4]), v.int_arg(args[5])), io_proc),
+    "file_lock" => v.err(.VString("unsupported")),
+    "file_unlock" => v.ok(.VUnit),
+    "net_close" => v.err(.VString("unsupported")),
+    "net_shutdown_write" => v.err(.VString("unsupported")),
+    "net_local_addr" => v.err(.VString("unsupported")),
+    "net_peer_addr" => v.err(.VString("unsupported")),
+    "net_tcp_set_nodelay" => v.err(.VString("unsupported")),
+    _ => v.invalid("io.${op}")
+  }
+  .Ok(val)
+}
+
+fn is_sync_op(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true,
+  .Unary(_) => true,
+  .Binary(s) => s != "==" && s != "!=",
+  .IoOp(op) => op != "file_lock" && op != "file_unlock",
+  .AsyncIoOp(_) => true,
+  .IntOp(_) => true,
+  .StringOp(_) => true,
+  .TupleMake => true,
+  .TupleGet(_) => true,
+  .Construct(_) => true,
+  .FieldGet(_) => true,
+  .FieldSet(_) => true,
+  .Copy(_) => true,
+  .Variant(_, _) => true,
+  .TagIs(_) => true,
+  .Payload(_) => true,
+  .ListMake => true,
+  .Index => true,
+  .CollectionNew => true,
+  .BuilderNew => true,
+  .BuilderFreeze => true,
+  .SliceBorrow => true,
+  .SliceOp(_) => true,
+  .CellNew => true,
+  .CellGet => true,
+  .CellSet => true,
+  .ClosureMake(_) => true,
+  .EvidenceMake(_) => true,
+  .DeferPush => true,
+  .RecoverEnter(_) => true,
+  .RecoverExit => true,
+  .Panic => true,
+  .Trace => true,
+  .RefEq => true,
+  .AtomicOp(_) => true,
+  _ => false
+}
+
+fn exec_sync_op(d: Driver, frame: WasmFrame, site: meta.Site, args: List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  let at = site.at
+  match site.op {
+    .Lit(l) => .Ok(match l {
+      .LUnit => .VUnit,
+      .LBool(b) => .VBool(b),
+      .LInt(n) => .VInt(n),
+      .LFloat(bits) => v.float_literal(bits),
+      .LRune(r) => .VRune(r),
+      .LBytes(b) => .VBytes(b),
+      .LString(s) => .VString(s)
+    }),
+    .Unary(op) => scalar.unary(at, op, args),
+    .Binary(op) => scalar.binary(at, op, args),
+    .IoOp(op) => exec_io_op(d, at, op, args),
+    .AsyncIoOp(op) => {
+      if d.bounded {
+        let f = v.failure(at, "async IO operation net.${op} is not allowed in constant evaluation")
+        d.fatal = .Some(f)
+        return .Err(f)
+      }
+      .Ok(v.err(.VString("unsupported")))
+    },
+    .IntOp(op) => scalar.member(at, op, args),
+    .StringOp("show") => .Ok(scalar.scalar_string(args[0])),
+    .StringOp(op) => col.string_op(at, op, args),
+    .TupleMake => .Ok(.VTuple(args)),
+    .TupleGet(i) => match args[0] { .VTuple(xs) => .Ok(xs[i]), _ => v.invalid("Tuple_get") },
+    .Construct(n) => .Ok(construct_val(d, n, args)),
+    .FieldGet(n) => col.field(at, n, args[0]),
+    .FieldSet(n) => .Ok(col.set_field(n, args[0], args[1])),
+    .Copy(names) => .Ok(copied_val(names, args)),
+    .Variant(owner, name) => .Ok(.VVariant(owner, name, args)),
+    .TagIs(t) => .Ok(.VBool(tag_of(args[0]) == t)),
+    .Payload(i) => match args[0] { .VVariant(_, _, xs) => .Ok(xs[i]), _ => v.invalid("Payload") },
+    .ListMake => .Ok(v.vlist(args)),
+    .Index => col.subscript(at, args[0], args[1]),
+    .CollectionNew => .Ok(col.create(site.ty)),
+    .BuilderNew => .Ok(col.builder(site.ty, args)),
+    .BuilderFreeze => .Ok(col.freeze(args[0])),
+    .SliceBorrow => match args[1] {
+      .VRange(a, b, incl) => .Ok(.VSlice(col.slice_bytes(at, col.as_bytes(args[0]), a, b, incl)?)),
+      _ => v.invalid("Slice_borrow")
+    },
+    .SliceOp(op) => match (op, args[0]) {
+      ("write_int", .VHashState(st)) => { st.value = key.write_int(st.value, v.int_arg(args[1])); .Ok(.VUnit) },
+      ("write_bytes", .VHashState(st)) => { st.value = key.write_view(st.value, v.bytes_arg(args[1])); .Ok(.VUnit) },
+      _ => col.string_op(at, op, args)
+    },
+    .CellNew => .Ok(.VCell(v.Cell(args[0]))),
+    .CellGet => match args[0] { .VCell(c) => .Ok(c.value), _ => v.invalid("Cell_get") },
+    .CellSet => match args[0] { .VCell(c) => { c.value = args[1]; .Ok(.VUnit) }, _ => v.invalid("Cell_set") },
+    .ClosureMake(n) => .Ok(.VClosure(n, args)),
+    .EvidenceMake(n) => .Ok(.VEvidence(n, args)),
+    .DeferPush => { frame.guards.push(.Cleanup(args[0])); .Ok(.VUnit) },
+    .RecoverEnter(pc) => { frame.guards.push(.Handler(pc, site.handler_slot)); .Ok(.VUnit) },
+    .RecoverExit => match frame.guards.pop() {
+      .Some(.Handler(_, _)) => .Ok(.VUnit),
+      _ => v.invalid("Recover_exit")
+    },
+    .Panic => .Err(v.failure(at, v.string_arg(args[0]))),
+    .Trace => { d.trace_log.push(v.string_arg(args[0])); .Ok(.VUnit) },
+    .RefEq => match (args[0], args[1]) {
+      (.VClass(_, x), .VClass(_, y)) => .Ok(.VBool(ref_eq(x, y))),
+      (.VMutable(x), .VMutable(y)) => .Ok(.VBool(ref_eq(x, y))),
+      _ => v.invalid("Ref_eq")
+    },
+    .AtomicOp(op) => sched.atomic_op(at, op, args),
+    _ => v.invalid("sync op")
+  }
+}
+
+fn handle_op_import(d: Driver, inst: vm.Instance, frame: WasmFrame, pc: Int) -> Result[Int, String] / {IO, Mut} {
+  if pc < 0 || pc >= frame.fn_meta.sites.len {
+    return .Err("Keel ABI: op pc out of bounds")
+  }
+  let site = match frame.fn_meta.sites[pc] {
+    .Some(s) => s, .None => return .Err("Keel ABI: op at terminator")
+  }
+  frame.at = site.at
+  match tick_budget(d, site.at) {
+    .Err(f) => { frame.state = .Raised(f); return .Ok(abi.status_panicked) },
+    .Ok(_) => unit
+  }
+  let args_mut = MutList[v.Value].new()
+  let mut i = 0
+  while i < site.args.len {
+    let slot = if i < abi.scratch_slots { vm.mem_read_i32(inst, 4 * i)? } else { site.args[i] }
+    match frame.slots.get(slot) {
+      .Some(val) => args_mut.push(val),
+      .None => return .Err("Keel ABI: missing slot ${slot}")
+    }
+    i = i + 1
+  }
+  let args = args_mut.snapshot()
+  frame.pc = site.next
+  if is_sync_op(site.op) {
+    match exec_sync_op(d, frame, site, args) {
+      .Ok(val) => { ignore(frame.slots.insert(site.dst, val)); .Ok(abi.continue_code) },
+      .Err(f) => {
+        frame.state = .Raised(f)
+        .Ok(if frame.guards.len == 0 { abi.status_panicked } else { abi.status_suspended })
+      }
+    }
+  } else {
+    frame.state = .Pending(site, args)
+    .Ok(abi.status_suspended)
+  }
+}
+
+fn dispatch_import(d: Driver, kind: abi.Import, inst: vm.Instance, args: List[vm.Value]) -> Result[List[vm.Value], String] / {IO, Mut} {
+  if args.len == 0 { return .Err("Keel ABI: missing frame argument") }
+  let fid = as_i32(args[0])?
+  let frame = match d.frames.get(fid) {
+    .Some(f) => f, .None => return .Err("Keel ABI: unknown frame")
+  }
+  let empty_vals: List[vm.Value] = []
+  match kind {
+    .Pc if args.len == 1 => .Ok([vm_i32(frame.pc)]),
+    .Op if args.len == 2 => .Ok([vm_i32(handle_op_import(d, inst, frame, as_i32(args[1])?)?)]),
+    .Truth if args.len == 2 => {
+      let slot = as_i32(args[1])?
+      match frame.slots.get(slot) {
+        .Some(.VBool(b)) => .Ok([vm_i32(if b { 1 } else { 0 })]),
+        .Some(_) => .Err("Keel ABI: expected Bool"),
+        .None => .Err("Keel ABI: missing slot ${slot}")
+      }
+    },
+    .Tag if args.len == 3 => {
+      let slot = as_i32(args[1])?
+      let v_slot = match frame.slots.get(slot) {
+        .Some(val) => val, .None => return .Err("Keel ABI: missing slot ${slot}")
+      }
+      let idx = as_i32(args[2])?
+      if idx < 0 || idx >= frame.fn_meta.tags.len {
+        return .Err("Keel ABI: tag index out of bounds")
+      }
+      .Ok([vm_i32(if tag_of(v_slot) == frame.fn_meta.tags[idx] { 1 } else { 0 })])
+    },
+    .Edge if args.len == 2 => {
+      let eidx = as_i32(args[1])?
+      if eidx < 0 || eidx >= frame.fn_meta.edges.len {
+        return .Err("Keel ABI: edge index out of bounds")
+      }
+      let (dst, src) = frame.fn_meta.edges[eidx]
+      if dst.len != src.len {
+        return .Err("Keel ABI: edge arity mismatch")
+      }
+      let vals = MutList[v.Value].new()
+      let mut i = 0
+      while i < src.len {
+        match frame.slots.get(src[i]) {
+          .Some(val) => vals.push(val),
+          .None => return .Err("Keel ABI: missing edge slot")
+        }
+        i = i + 1
+      }
+      i = 0
+      while i < dst.len {
+        ignore(frame.slots.insert(dst[i], vals[i]))
+        i = i + 1
+      }
+      .Ok(empty_vals)
+    },
+    .Finish if args.len == 2 => {
+      let slot = as_i32(args[1])?
+      let v_slot = match frame.slots.get(slot) {
+        .Some(val) => val, .None => return .Err("Keel ABI: missing slot ${slot}")
+      }
+      frame.state = .Finished(v_slot)
+      .Ok(empty_vals)
+    },
+    .Tick if args.len == 1 => {
+      match tick_budget(d, frame.at) {
+        .Err(f) => { frame.state = .Raised(f); return .Err("Keel ABI: CTFE budget") },
+        .Ok(_) => .Ok(empty_vals)
+      }
+    },
+    _ => .Err("Keel ABI: invalid arguments for ${abi.name(kind)}")
+  }
+}
+
+fn make_imports(d: Driver) -> List[vm.ImportFunc] / Mut =
+  abi.imports.map(kind => vm.ImportFunc("keel_rt", abi.name(kind), (inst, args) => dispatch_import(d, kind, inst, args)))
+
+fn push_frame(
+  d: Driver,
+  stack: MutList[WasmFrame],
+  at: diag.Span,
+  depth: Int,
+  name: String,
+  args: List[v.Value],
+  after: Continuation
+) -> Result[Unit, v.WasmFailure] / Mut {
+  if depth > d.max_depth {
+    let msg = if d.bounded { "constant evaluation call depth budget exceeded" } else { "stack overflow" }
+    let f = v.failure(at, msg)
+    if d.bounded { d.fatal = .Some(f) }
+    return .Err(f)
+  }
+  let (fn_idx, fn_meta) = match d.functions.get(name) {
+    .Some(pair) => pair,
+    .None => {
+      let f = v.failure(at, "unknown function ${name}")
+      d.fatal = .Some(f)
+      return .Err(f)
+    }
+  }
+  if fn_meta.params.len != args.len {
+    let f = v.failure(at, "wrong number of arguments for ${name}")
+    d.fatal = .Some(f)
+    return .Err(f)
+  }
+  let slots = MutMap[Int, v.Value].new()
+  let mut i = 0
+  while i < fn_meta.params.len {
+    ignore(slots.insert(fn_meta.params[i], args[i]))
+    i = i + 1
+  }
+  let id = d.next_frame_id
+  d.next_frame_id = id + 1
+  let frame = WasmFrame(id, fn_idx, fn_meta, depth, after, slots, MutList[Guard].new(), at, fn_meta.entry, .Running)
+  ignore(d.frames.insert(id, frame))
+  stack.push(frame)
+  .Ok(unit)
+}
+
+fn pop_frame(d: Driver, stack: MutList[WasmFrame]) -> Option[WasmFrame] / Mut = match stack.pop() {
+  .Some(f) => { ignore(d.frames.remove(f.id)); .Some(f) },
+  .None => .None
+}
+
+fn concat_vals(a: List[v.Value], b: List[v.Value]) -> List[v.Value] / {} = List[v.Value].build { out =>
+  a.for_each(x => out.push(x))
+  b.for_each(x => out.push(x))
+}
+
+fn call_pure_sync(d: Driver, at: diag.Span, depth: Int, name: String, args: List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  let stack = MutList[WasmFrame].new()
+  push_frame(d, stack, at, depth, name, args, .Discard)?
+  let sc = sched.new_scheduler(at)
+  let stacks = MutMap[Int, MutList[WasmFrame]].new()
+  ignore(stacks.insert(0, stack))
+  drive_scheduler(d, sc, stacks)
+}
+
+fn start_iteration(
+  d: Driver,
+  stack: MutList[WasmFrame],
+  frame: WasmFrame,
+  at: diag.Span,
+  dst: Int,
+  recv: v.Value,
+  cb: v.Value,
+  is_map: Bool
+) -> Result[Bool, v.WasmFailure] / Mut {
+  let items = match col.contents(recv) { .VList(xs) => xs, _ => return v.invalid("iteration") }
+  let version = match recv { .VMutable(m) => m.version, _ => 0 }
+  let mapped: Option[MutList[v.Value]] = if is_map { .Some(MutList[v.Value].new()) } else { .None }
+  if items.len == 0 {
+    let out = match mapped { .Some(m) => v.Value.VList(m), .None => v.Value.VUnit }
+    ignore(frame.slots.insert(dst, out))
+    return .Ok(false)
+  }
+  let it = Iteration(recv, version, items, cb, mapped)
+  let (cname, caps) = match cb { .VClosure(n, c) => (n, c), _ => return v.invalid("closure") }
+  push_frame(d, stack, at, frame.depth + 1, cname, concat_vals(caps, [items[0]]), .NextItem(it, 0, dst))?
+  .Ok(false)
+}
+
+fn start_reduce(
+  d: Driver,
+  stack: MutList[WasmFrame],
+  frame: WasmFrame,
+  at: diag.Span,
+  dst: Int,
+  items: MutList[v.Value],
+  cb: v.Value
+) -> Result[Bool, v.WasmFailure] / Mut {
+  if items.len == 0 {
+    ignore(frame.slots.insert(dst, v.none()))
+    return .Ok(false)
+  }
+  if items.len == 1 {
+    ignore(frame.slots.insert(dst, v.some(items[0])))
+    return .Ok(false)
+  }
+  let pending = MutList[ReduceStep].new()
+  let mut lo = 0
+  let mut len = items.len
+  while len > 1 {
+    let mid = len / 2
+    pending.push(.Right(lo + mid, len - mid))
+    len = mid
+  }
+  let ctx = ReduceCtx(items, cb, pending)
+  advance_reduce(d, stack, frame, at, dst, ctx, items[lo])
+}
+
+fn advance_reduce(
+  d: Driver,
+  stack: MutList[WasmFrame],
+  frame: WasmFrame,
+  at: diag.Span,
+  dst: Int,
+  ctx: ReduceCtx,
+  value: v.Value
+) -> Result[Bool, v.WasmFailure] / Mut {
+  match ctx.pending.pop() {
+    .None => {
+      ignore(frame.slots.insert(dst, v.some(value)))
+      .Ok(false)
+    },
+    .Some(.Right(lo, len)) => {
+      ctx.pending.push(.Combine(value))
+      let mut cur_lo = lo
+      let mut cur_len = len
+      while cur_len > 1 {
+        let mid = cur_len / 2
+        ctx.pending.push(.Right(cur_lo + mid, cur_len - mid))
+        cur_len = mid
+      }
+      advance_reduce(d, stack, frame, at, dst, ctx, ctx.items[cur_lo])
+    },
+    .Some(.Combine(left)) => {
+      let (cname, caps) = match ctx.cb { .VClosure(n, c) => (n, c), _ => return v.invalid("closure") }
+      push_frame(d, stack, at, frame.depth + 1, cname, concat_vals(caps, [left, value]), .ReduceResume(ctx, dst))?
+      .Ok(false)
+    }
+  }
+}
+
+fn deliver_result(
+  d: Driver,
+  sc: sched.Scheduler,
+  stack: MutList[WasmFrame],
+  res_init: Result[v.Value, v.WasmFailure]
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} {
+  let mut res = res_init
+  loop {
+    if stack.len == 0 {
+      sched.finish(sc, res)
+      return .Ok(true)
+    }
+    let top = stack[stack.len - 1]
+    match res {
+      .Ok(val) => {
+        ignore(pop_frame(d, stack))
+        match top.after {
+          .Store(dst) => {
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            ignore(stack[stack.len - 1].slots.insert(dst, val))
+            return .Ok(false)
+          },
+          .Init(name, dst) => {
+            ignore(d.consts_active.remove(name))
+            ignore(d.consts_val.insert(name, val))
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            ignore(stack[stack.len - 1].slots.insert(dst, val))
+            return .Ok(false)
+          },
+          .Discard => {
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            return .Ok(false)
+          },
+          .Unwind(primary) => {
+            res = .Err(primary)
+          },
+          .Unlock(guard, dst) => {
+            sched.unlock(guard, false)
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            ignore(stack[stack.len - 1].slots.insert(dst, val))
+            return .Ok(false)
+          },
+          .ScopeExit(dst) => {
+            match sched.leave_scope(sc, .Ok(val)) {
+              .ReturnVal(out) => {
+                if stack.len == 0 { sched.finish(sc, .Ok(out)); return .Ok(true) }
+                ignore(stack[stack.len - 1].slots.insert(dst, out))
+                return .Ok(false)
+              },
+              .RaiseFailure(err_f) => { res = .Err(err_f) },
+              .Parked => {
+                let no_ints: List[Int] = []
+                let no_vals: List[v.Value] = []
+                if stack.len > 0 { stack[stack.len - 1].state = .Pending(meta.Site(.AsyncAwait, .TUnit, dst, no_ints, top.at, stack[stack.len - 1].pc, -1), no_vals) }
+                return .Ok(true)
+              },
+              .WithLock(_, _) => return v.invalid("ScopeExit")
+            }
+          },
+          .NextItem(it, idx, dst) => {
+            match it.recv {
+              .VMutable(m) if m.version != it.version => {
+                res = .Err(v.failure(top.at, "collection modified during iteration"))
+              },
+              _ => {
+                match it.mapped { .Some(m) => m.push(val), .None => unit }
+                let next_idx = idx + 1
+                if next_idx < it.items.len {
+                  let (cname, caps) = match it.cb { .VClosure(n, c) => (n, c), _ => return v.invalid("closure") }
+                  match push_frame(d, stack, top.at, top.depth, cname, concat_vals(caps, [it.items[next_idx]]), .NextItem(it, next_idx, dst)) {
+                    .Ok(_) => return .Ok(false),
+                    .Err(f) => { res = .Err(f) }
+                  }
+                } else {
+                  let out = match it.mapped { .Some(m) => v.Value.VList(m), .None => v.Value.VUnit }
+                  if stack.len == 0 { sched.finish(sc, .Ok(out)); return .Ok(true) }
+                  ignore(stack[stack.len - 1].slots.insert(dst, out))
+                  return .Ok(false)
+                }
+              }
+            }
+          },
+          .ReduceResume(ctx, dst) => {
+            if stack.len == 0 { sched.finish(sc, .Ok(v.some(val))); return .Ok(true) }
+            match advance_reduce(d, stack, stack[stack.len - 1], top.at, dst, ctx, val) {
+              .Ok(_) => return .Ok(false),
+              .Err(f) => { res = .Err(f) }
+            }
+          }
+        }
+      },
+      .Err(f) => {
+        match d.fatal {
+          .Some(fat) => {
+            while stack.len > 0 { ignore(pop_frame(d, stack)) }
+            sched.finish(sc, .Err(fat))
+            return .Ok(true)
+          },
+          .None => unit
+        }
+        // Unwind guards on the top frame first before popping it.
+        match top.guards.pop() {
+          .Some(.Handler(pc, slot)) => {
+            top.pc = pc
+            top.state = .Running
+            ignore(top.slots.insert(slot, .VFailure(f)))
+            return .Ok(false)
+          },
+          .Some(.Cleanup(cb)) => {
+            let (cname, caps) = match cb { .VClosure(n, c) => (n, c), _ => return v.invalid("cleanup closure") }
+            match push_frame(d, stack, f.at, top.depth, cname, caps, .Unwind(f)) {
+              .Ok(_) => return .Ok(false),
+              .Err(secondary) => {
+                let merged = f.copy(suppressed = List[(String, diag.Span)].build { out =>
+                  f.suppressed.for_each(p => out.push(p))
+                  v.causes(secondary).for_each(p => out.push(p))
+                })
+                res = .Err(merged)
+              }
+            }
+          },
+          .None => {
+            ignore(pop_frame(d, stack))
+            match top.after {
+              .Init(name, _) => { ignore(d.consts_active.remove(name)); res = .Err(f) },
+              .Unwind(primary) => {
+                let merged = primary.copy(suppressed = List[(String, diag.Span)].build { out =>
+                  primary.suppressed.for_each(p => out.push(p))
+                  v.causes(f).for_each(p => out.push(p))
+                })
+                res = .Err(merged)
+              },
+              .Unlock(guard, _) => { sched.unlock(guard, true); res = .Err(f) },
+              .ScopeExit(dst) => {
+                match sched.leave_scope(sc, .Err(f)) {
+                  .ReturnVal(out) => {
+                    if stack.len == 0 { sched.finish(sc, .Ok(out)); return .Ok(true) }
+                    ignore(stack[stack.len - 1].slots.insert(dst, out))
+                    return .Ok(false)
+                  },
+                  .RaiseFailure(err_f) => { res = .Err(err_f) },
+                  .Parked => {
+                    let no_ints: List[Int] = []
+                    let no_vals: List[v.Value] = []
+                    if stack.len > 0 { stack[stack.len - 1].state = .Pending(meta.Site(.AsyncAwait, .TUnit, dst, no_ints, top.at, stack[stack.len - 1].pc, -1), no_vals) }
+                    return .Ok(true)
+                  },
+                  .WithLock(_, _) => return v.invalid("ScopeExit")
+                }
+              },
+              _ => { res = .Err(f) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn handle_pending(
+  d: Driver,
+  sc: sched.Scheduler,
+  stack: MutList[WasmFrame],
+  frame: WasmFrame,
+  site: meta.Site,
+  args: List[v.Value]
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} {
+  let at = site.at
+  let dst = site.dst
+  let apply_pure: fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut} =
+    (name, call_args) => call_pure_sync(d, at, frame.depth + 1, name, call_args)
+  match site.op {
+    .ConstGet(name) => match d.consts_val.get(name) {
+      .Some(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .None => {
+        if d.consts_active.contains(name) {
+          let f = v.failure(at, "cyclic constant ${name}")
+          d.fatal = .Some(f)
+          return deliver_result(d, sc, stack, .Err(f))
+        }
+        match d.consts_decl.get(name) {
+          .Some(target) => {
+            ignore(d.consts_active.insert(name))
+            let no_args: List[v.Value] = []
+            match push_frame(d, stack, at, frame.depth + 1, target, no_args, .Init(name, dst)) {
+              .Ok(_) => .Ok(false),
+              .Err(f) => deliver_result(d, sc, stack, .Err(f))
+            }
+          },
+          .None => {
+            let f = v.failure(at, "missing constant ${name}")
+            d.fatal = .Some(f)
+            deliver_result(d, sc, stack, .Err(f))
+          }
+        }
+      }
+    },
+    .Binary(op) => match key.compare_value(apply_pure, false, args[0], args[1]) {
+      .Ok(eq) => { ignore(frame.slots.insert(dst, .VBool(if op == "==" { eq } else { !eq }))); .Ok(false) },
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .CollectionOp("map") => match start_iteration(d, stack, frame, at, dst, args[0], args[1], true) {
+      .Ok(parked) => .Ok(parked),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .BuilderOp("map") => match start_iteration(d, stack, frame, at, dst, args[0], args[1], true) {
+      .Ok(parked) => .Ok(parked),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .CollectionOp("for_each") => match start_iteration(d, stack, frame, at, dst, args[0], args[1], false) {
+      .Ok(parked) => .Ok(parked),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .BuilderOp("for_each") => match start_iteration(d, stack, frame, at, dst, args[0], args[1], false) {
+      .Ok(parked) => .Ok(parked),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .CollectionOp(op) => match col.member_sync(at, apply_pure, op, args) {
+      .Ok(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .BuilderOp(op) => match col.member_sync(at, apply_pure, op, args) {
+      .Ok(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .CallDirect(name) => match push_frame(d, stack, at, frame.depth + 1, name, args, .Store(dst)) {
+      .Ok(_) => .Ok(false),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .CallIndirect => match args[0] {
+      .VClosure(name, caps) => match push_frame(d, stack, at, frame.depth + 1, name, concat_vals(caps, args[1..<args.len]), .Store(dst)) {
+        .Ok(_) => .Ok(false),
+        .Err(f) => deliver_result(d, sc, stack, .Err(f))
+      },
+      _ => v.invalid("Call_indirect")
+    },
+    .CallWitness(method_name) => match args[0] {
+      .VEvidence(owner, deps) => {
+        let rest = args[1..<args.len]
+        let target = "${owner}.${method_name}"
+        match d.functions.get(target) {
+          .Some(_) => match push_frame(d, stack, at, frame.depth + 1, target, concat_vals(deps, rest), .Store(dst)) {
+            .Ok(_) => .Ok(false),
+            .Err(f) => deliver_result(d, sc, stack, .Err(f))
+          },
+          .None => match method_name {
+            "show" => { ignore(frame.slots.insert(dst, scalar.scalar_string(rest[0]))); .Ok(false) },
+            "eq" => match key.compare_value(apply_pure, true, rest[0], rest[1]) {
+              .Ok(eq) => { ignore(frame.slots.insert(dst, .VBool(eq))); .Ok(false) },
+              .Err(f) => deliver_result(d, sc, stack, .Err(f))
+            },
+            "hash" => match rest[1] {
+              .VHashState(st) => match key.hash_value(apply_pure, st.value, rest[0]) {
+                .Ok(h) => { st.value = h; ignore(frame.slots.insert(dst, .VUnit)); .Ok(false) },
+                .Err(f) => deliver_result(d, sc, stack, .Err(f))
+              },
+              _ => v.invalid(target)
+            },
+            _ => v.invalid(target)
+          }
+        }
+      },
+      _ => v.invalid(method_name)
+    },
+    .DeferRun => match frame.guards.pop() {
+      .Some(.Cleanup(cb)) => match cb {
+        .VClosure(name, caps) => match push_frame(d, stack, at, frame.depth, name, caps, .Discard) {
+          .Ok(_) => .Ok(false),
+          .Err(f) => deliver_result(d, sc, stack, .Err(f))
+        },
+        _ => v.invalid("Defer_run")
+      },
+      _ => v.invalid("Defer_run")
+    },
+    .MutexOp(op) => match sched.mutex_op(at, op, args) {
+      .ReturnVal(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .RaiseFailure(f) => deliver_result(d, sc, stack, .Err(f)),
+      .WithLock(cb, guard) => match cb {
+        .VClosure(name, caps) => match push_frame(d, stack, at, frame.depth + 1, name, concat_vals(caps, [guard]), .Unlock(guard, dst)) {
+          .Ok(_) => .Ok(false),
+          .Err(f) => { sched.unlock(guard, true); deliver_result(d, sc, stack, .Err(f)) }
+        },
+        _ => v.invalid("Mutex.with_lock")
+      },
+      .Parked => .Ok(true)
+    },
+    .ChannelOp(op) => match sched.channel_op(sc, at, op, args) {
+      .ReturnVal(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .RaiseFailure(f) => deliver_result(d, sc, stack, .Err(f)),
+      .Parked => { let no_vals: List[v.Value] = []; frame.state = .Pending(site, no_vals); .Ok(true) },
+      .WithLock(_, _) => v.invalid("ChannelOp")
+    },
+    .TaskOp(op) => match sched.task_op(sc, at, op, args) {
+      .ReturnVal(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .RaiseFailure(f) => deliver_result(d, sc, stack, .Err(f)),
+      .Parked => { let no_vals: List[v.Value] = []; frame.state = .Pending(site, no_vals); .Ok(true) },
+      .WithLock(_, _) => v.invalid("TaskOp")
+    },
+    .AsyncSpawn => {
+      ignore(frame.slots.insert(dst, sched.spawn(sc, at, args[0])))
+      .Ok(false)
+    },
+    .AsyncAwait => match sched.yield_task(sc, args[0]) {
+      .ReturnVal(val) => { ignore(frame.slots.insert(dst, val)); .Ok(false) },
+      .RaiseFailure(f) => deliver_result(d, sc, stack, .Err(f)),
+      .Parked => { let no_vals: List[v.Value] = []; frame.state = .Pending(site, no_vals); .Ok(true) },
+      .WithLock(_, _) => v.invalid("AsyncAwait")
+    },
+    .AsyncScope => match args[0] {
+      .VClosure(name, caps) => {
+        let (_, fn_m) = match d.functions.get(name) {
+          .Some(p) => p,
+          .None => {
+            let f = v.failure(at, "unknown function ${name}")
+            d.fatal = .Some(f)
+            return deliver_result(d, sc, stack, .Err(f))
+          }
+        }
+        let scope_val = sched.enter_scope(sc, at)
+        let call_args = if fn_m.params.len == caps.len { caps } else { concat_vals(caps, [scope_val]) }
+        match push_frame(d, stack, at, frame.depth + 1, name, call_args, .ScopeExit(dst)) {
+          .Ok(_) => .Ok(false),
+          .Err(f) => deliver_result(d, sc, stack, .Err(f))
+        }
+      },
+      _ => v.invalid("Async_scope")
+    },
+    .ParMap => match start_iteration(d, stack, frame, at, dst, args[0], args[1], true) {
+      .Ok(parked) => .Ok(parked),
+      .Err(f) => deliver_result(d, sc, stack, .Err(f))
+    },
+    .ParReduce => match args[0] {
+      .VList(xs) => match start_reduce(d, stack, frame, at, dst, xs, args[1]) {
+        .Ok(parked) => .Ok(parked),
+        .Err(f) => deliver_result(d, sc, stack, .Err(f))
+      },
+      _ => v.invalid("Par_reduce")
+    },
+    _ => v.invalid("pending op")
+  }
+}
+
+fn run_fiber_until_park(
+  d: Driver,
+  sc: sched.Scheduler,
+  stack: MutList[WasmFrame],
+  lock_level: Int
+) -> Result[FiberStep, v.WasmFailure] / {IO, Mut} {
+  let inst = need_inst(d)
+  loop {
+    if stack.len == 0 {
+      sched.finish(sc, .Ok(.VUnit))
+      return .Ok(.StepParked)
+    }
+    let top = stack[stack.len - 1]
+    let status = match vm.call_table(inst, top.fn_idx, [vm_i32(top.id)]) {
+      .Ok(xs) => match one_i32(xs) {
+        .Ok(n) => n,
+        .Err(msg) => return .Err(v.failure(top.at, msg))
+      },
+      .Err(msg) => {
+        match d.fatal {
+          .Some(f) => return .Err(f),
+          .None => return .Err(v.failure(top.at, msg))
+        }
+      }
+    }
+    let st = top.state
+    match st {
+      .Finished(val) if status == abi.status_done => {
+        if deliver_result(d, sc, stack, .Ok(val))? { return .Ok(.StepParked) }
+      },
+      .Pending(site, args) if status == abi.status_suspended => {
+        top.state = .Running
+        match site.op {
+          .IoOp("file_unlock") => {
+            if d.bounded {
+              let f = v.failure(site.at, "IO operation io.file_unlock is not allowed in constant evaluation")
+              d.fatal = .Some(f)
+              if deliver_result(d, sc, stack, .Err(f))? { return .Ok(.StepParked) }
+            } else {
+              let token = v.int_arg(args[0])
+              if lock_level > 0 && token == lock_level {
+                ignore(top.slots.insert(site.dst, v.ok(.VUnit)))
+                return .Ok(.StepUnlocked)
+              }
+              v.invalid("file_unlock")
+            }
+          },
+          .IoOp("file_lock") => {
+            if d.bounded {
+              let f = v.failure(site.at, "IO operation io.file_lock is not allowed in constant evaluation")
+              d.fatal = .Some(f)
+              if deliver_result(d, sc, stack, .Err(f))? { return .Ok(.StepParked) }
+            } else {
+              let lock_path = v.string_arg(args[0])
+              let token = lock_level + 1
+              let mut inner_err: Option[v.WasmFailure] = .None
+              let mut inner_step: FiberStep = .StepUnlocked
+              let locked = io.with_file_lock(lock_path, () => {
+                ignore(top.slots.insert(site.dst, v.ok(.VInt(token))))
+                match run_fiber_until_park(d, sc, stack, token) {
+                  .Ok(step) => { inner_step = step },
+                  .Err(f) => { inner_err = .Some(f) }
+                }
+              })
+              match locked {
+                .Err(msg) => {
+                  ignore(top.slots.insert(site.dst, v.err(.VString(msg))))
+                },
+                .Ok(_) => match inner_err {
+                  .Some(f) => return .Err(f),
+                  .None => match inner_step {
+                    .StepParked => return .Ok(.StepParked),
+                    .StepUnlocked => unit
+                  }
+                }
+              }
+            }
+          },
+          _ => {
+            if handle_pending(d, sc, stack, top, site, args)? { return .Ok(.StepParked) }
+          }
+        }
+      },
+      .Raised(f) if status == abi.status_panicked || status == abi.status_suspended => {
+        top.state = .Running
+        if deliver_result(d, sc, stack, .Err(f))? { return .Ok(.StepParked) }
+      },
+      _ => return .Err(v.failure(top.at, "Keel ABI: step status does not match frame state"))
+    }
+  }
+}
+
+fn drive_scheduler(
+  d: Driver,
+  sc: sched.Scheduler,
+  stacks: MutMap[Int, MutList[WasmFrame]]
+) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  let mut run_current = true
+  loop {
+    if run_current {
+      let cur_id = sc.current
+      let cur_stack = match stacks.get(cur_id) {
+        .Some(s) => s, .None => v.invalid("missing fiber stack")
+      }
+      ignore(run_fiber_until_park(d, sc, cur_stack, 0)?)
+      if cur_id != 0 && cur_stack.len == 0 { ignore(stacks.remove(cur_id)) }
+    }
+    run_current = true
+    match sched.next_task(sc) {
+      .Complete(res) => return res,
+      .Launch(id, at, cb) => {
+        let new_stack = MutList[WasmFrame].new()
+        ignore(stacks.insert(id, new_stack))
+        let (cname, caps) = match cb { .VClosure(n, c) => (n, c), _ => return v.invalid("launch") }
+        match push_frame(d, new_stack, at, 1, cname, caps, .Discard) {
+          .Ok(_) => unit,
+          .Err(f) => {
+            sched.finish(sc, .Err(f))
+            if id != 0 { ignore(stacks.remove(id)) }
+            run_current = false
+          }
+        }
+      },
+      .Resume(id, res) => {
+        let s = match stacks.get(id) { .Some(st) => st, .None => v.invalid("resume stack") }
+        if s.len == 0 {
+          sched.finish(sc, res)
+          if id != 0 { ignore(stacks.remove(id)) }
+          run_current = false
+        } else {
+          let top = s[s.len - 1]
+          let dst = match top.state { .Pending(site, _) => site.dst, _ => -1 }
+          top.state = .Running
+          match res {
+            .Ok(val) => {
+              if dst >= 0 { ignore(top.slots.insert(dst, val)) }
+            },
+            .Err(f) => {
+              if deliver_result(d, sc, s, .Err(f))? {
+                if id != 0 && s.len == 0 { ignore(stacks.remove(id)) }
+                run_current = false
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn load_driver(bytes: Bytes, capture: Bool, max_depth: Int) -> Result[Driver, v.WasmFailure] / {IO, Mut} {
+  let empty_schemas: List[(String, String, List[String])] = []
+  let empty_consts: List[(String, String)] = []
+  let empty_fns: List[meta.Fn] = []
+  let placeholder = meta.Image(empty_schemas, empty_consts, empty_fns, "main", .EvalMode, .None)
+  let d = Driver(
+    placeholder,
+    Map[String, (Int, meta.Fn)].build { _ => unit },
+    Map[String, (String, List[String])].build { _ => unit },
+    Map[String, String].build { _ => unit },
+    MutMap[String, v.Value].new(),
+    MutSet[String].new(),
+    MutMap[Int, WasmFrame].new(),
+    0,
+    MutList[String].new(),
+    HostIo(capture, MutList[(String, Bytes)].new()),
+    false,
+    10_000,
+    max_depth,
+    .None,
+    .None
+  )
+  let inst = match vm.instantiate(make_imports(d), bytes) {
+    .Ok(i) => i, .Err(msg) => return .Err(v.failure(diag.no_span(), msg))
+  }
+  let no_args: List[vm.Value] = []
+  let offset = match vm.call_export(inst, "__keel_meta_ptr", no_args) {
+    .Ok(xs) => match one_i32(xs) { .Ok(n) => n, .Err(e) => return .Err(v.failure(diag.no_span(), e)) },
+    .Err(e) => return .Err(v.failure(diag.no_span(), e))
+  }
+  let len = match vm.call_export(inst, "__keel_meta_len", no_args) {
+    .Ok(xs) => match one_i32(xs) { .Ok(n) => n, .Err(e) => return .Err(v.failure(diag.no_span(), e)) },
+    .Err(e) => return .Err(v.failure(diag.no_span(), e))
+  }
+  let meta_str = match vm.mem_read_string(inst, offset, len) {
+    .Ok(s) => s, .Err(e) => return .Err(v.failure(diag.no_span(), e))
+  }
+  let image = match meta.read(meta_str) {
+    .Ok(img) => img, .Err(e) => return .Err(v.failure(diag.no_span(), e))
+  }
+  let funcs = Map[String, (Int, meta.Fn)].build { out =>
+    let mut i = 0
+    while i < image.functions.len {
+      let fn_m = image.functions[i]
+      ignore(out.insert(fn_m.name, (i, fn_m)))
+      i = i + 1
+    }
+  }
+  let schemas = Map[String, (String, List[String])].build { out =>
+    image.schemas.for_each(sc => ignore(out.insert(sc.0, (sc.1, sc.2))))
+  }
+  let consts_decl = Map[String, String].build { out =>
+    image.consts.for_each(c => ignore(out.insert(c.0, c.1)))
+  }
+  let real_d = Driver(
+    image, funcs, schemas, consts_decl,
+    MutMap[String, v.Value].new(),
+    MutSet[String].new(),
+    MutMap[Int, WasmFrame].new(),
+    0,
+    MutList[String].new(),
+    HostIo(capture, MutList[(String, Bytes)].new()),
+    false,
+    10_000,
+    max_depth,
+    .None,
+    .None
+  )
+  let real_inst = match vm.instantiate(make_imports(real_d), bytes) {
+    .Ok(i) => i, .Err(msg) => return .Err(v.failure(diag.no_span(), msg))
+  }
+  real_d.inst = .Some(real_inst)
+  .Ok(real_d)
+}
+
+fn execute_driver(
+  d: Driver,
+  entry: Option[String],
+  args: List[String]
+) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  let run_max_depth = d.max_depth
+  // Evaluate top-level constants under bounded CTFE first.
+  let mut ci = 0
+  while ci < d.image.consts.len {
+    let (cname, target) = d.image.consts[ci]
+    match d.consts_val.get(cname) {
+      .Some(_) => unit,
+      .None => {
+        d.bounded = true
+        d.fuel = 10_000
+        d.max_depth = 64
+        d.fatal = .None
+        ignore(d.consts_active.insert(cname))
+        let no_args: List[v.Value] = []
+        let res = call_pure_sync(d, diag.no_span(), 1, target, no_args)
+        ignore(d.consts_active.remove(cname))
+        match res {
+          .Ok(val) => ignore(d.consts_val.insert(cname, val)),
+          .Err(f) => return .Err(match d.fatal {
+            .Some(fat) => fat,
+            .None => v.failure(f.at, "constant ${cname} panicked: ${f.primary}")
+          })
+        }
+      }
+    }
+    ci = ci + 1
+  }
+  d.bounded = false
+  d.max_depth = run_max_depth
+  d.fatal = .None
+  let target_entry = match entry { .Some(e) => e, .None => d.image.entry }
+  let init_args: List[v.Value] = match d.functions.get(target_entry) {
+    .Some((_, fn_m)) if fn_m.accepts_cli_args && fn_m.params.len == 1 =>
+      [v.vlist(args.map(s => v.Value.VString(s)))],
+    _ => { let empty: List[v.Value] = []; empty }
+  }
+  let sc = sched.new_scheduler(diag.no_span())
+  let root_stack = MutList[WasmFrame].new()
+  push_frame(d, root_stack, diag.no_span(), 1, target_entry, init_args, .ScopeExit(-1))?
+  let stacks = MutMap[Int, MutList[WasmFrame]].new()
+  ignore(stacks.insert(0, root_stack))
+  drive_scheduler(d, sc, stacks)
+}
+
+pub fn run_bytes_with_depth(
+  bytes: Bytes,
+  entry: Option[String],
+  args: List[String],
+  capture: Bool,
+  max_depth: Int
+) -> RunResult / {IO, Mut} {
+  let d = match load_driver(bytes, capture, max_depth) {
+    .Ok(drv) => drv,
+    .Err(f) => {
+      let empty_s: List[String] = []
+      let empty_o: List[(String, Bytes)] = []
+      return .RunPanic(f, empty_s, empty_o)
+    }
+  }
+  match execute_driver(d, entry, args) {
+    .Ok(val) => .RunOk(v.show_value(val), d.trace_log.snapshot(), d.io_host.output.snapshot()),
+    .Err(f) => .RunPanic(f, d.trace_log.snapshot(), d.io_host.output.snapshot())
+  }
+}
+
+pub fn run_bytes(
+  bytes: Bytes,
+  entry: Option[String],
+  args: List[String],
+  capture: Bool
+) -> RunResult / {IO, Mut} = run_bytes_with_depth(bytes, entry, args, capture, 4096)
+
+fn cli_exit_of(cli_ret: Option[ir.CliRet], val: v.Value) -> Result[(Int, Option[String]), v.WasmFailure] / {} =
+  match (cli_ret, val) {
+    (.None, _) => .Ok((0, .None)),
+    (.Some(.CliUnit), .VUnit) => .Ok((0, .None)),
+    (.Some(.CliInt), .VInt(code)) => {
+      if code == 0 { .Ok((0, .None)) }
+      else {
+        let b = code & 0xff
+        .Ok((if b == 0 { 1 } else { b }, .None))
+      }
+    },
+    (.Some(.CliResultUnitString), .VVariant("Result", "Ok", xs)) if xs.len == 1 => match xs[0] {
+      .VUnit => .Ok((0, .None)),
+      _ => .Err(v.failure(diag.no_span(), "CLI entry return value does not match declared CLI return type"))
+    },
+    (.Some(.CliResultUnitString), .VVariant("Result", "Err", xs)) if xs.len == 1 => match xs[0] {
+      .VString(msg) => .Ok((1, .Some(msg))),
+      _ => .Err(v.failure(diag.no_span(), "CLI entry return value does not match declared CLI return type"))
+    },
+    _ => .Err(v.failure(diag.no_span(), "CLI entry return value does not match declared CLI return type"))
+  }
+
+pub fn run_bytes_cli(
+  bytes: Bytes,
+  entry: Option[String],
+  args: List[String],
+  capture: Bool
+) -> CliRunResult / {IO, Mut} {
+  let d = match load_driver(bytes, capture, 4096) {
+    .Ok(drv) => drv,
+    .Err(f) => { let empty: List[String] = []; return .CliPanic(f, empty) }
+  }
+  match (d.image.cli_ret, entry) {
+    (.Some(_), .Some(e)) if e != d.image.entry => {
+      let empty: List[String] = []
+      return .CliPanic(v.failure(diag.no_span(), "cannot override CLI entry function '${d.image.entry}' with '${e}'"), empty)
+    },
+    _ => unit
+  }
+  match execute_driver(d, entry, args) {
+    .Err(f) => .CliPanic(f, d.trace_log.snapshot()),
+    .Ok(val) => match cli_exit_of(d.image.cli_ret, val) {
+      .Ok((code, stderr_opt)) => .CliOk(code, stderr_opt, v.show_value(val), d.trace_log.snapshot()),
+      .Err(f) => .CliPanic(f, d.trace_log.snapshot())
+    }
+  }
+}

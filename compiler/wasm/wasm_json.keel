@@ -1,0 +1,323 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_json
+
+pub enum Json {
+  Null,
+  Bool(val: Bool),
+  Int(val: Int),
+  Str(val: String),
+  Arr(items: List[Json]),
+  Obj(fields: List[(String, Json)])
+}
+
+pub fn invalid() -> String / {} = "invalid Keel WASM metadata"
+
+pub fn as_int(v: Json) -> Result[Int, String] / {} = match v {
+  .Int(n) => .Ok(n), _ => .Err(invalid())
+}
+
+pub fn as_str(v: Json) -> Result[String, String] / {} = match v {
+  .Str(s) => .Ok(s), _ => .Err(invalid())
+}
+
+pub fn as_list[T](v: Json, f: scoped fn(Json) -> Result[T, String] / {}) -> Result[List[T], String] / {} = match v {
+  .Arr(xs) => {
+    let mut err: Option[String] = .None
+    let out = List[T].build { b =>
+      let mut i = 0
+      while i < xs.len {
+        match f(xs[i]) {
+          .Ok(item) => b.push(item),
+          .Err(e) => { err = .Some(e); break }
+        }
+        i = i + 1
+      }
+    }
+    match err { .Some(e) => .Err(e), .None => .Ok(out) }
+  },
+  _ => .Err(invalid())
+}
+
+pub fn field(key: String, v: Json) -> Result[Json, String] / {} = match v {
+  .Obj(fs) => {
+    let mut i = 0
+    while i < fs.len {
+      if fs[i].0 == key { return .Ok(fs[i].1) }
+      i = i + 1
+    }
+    .Err(invalid())
+  },
+  _ => .Err(invalid())
+}
+
+pub fn field_opt(key: String, v: Json) -> Option[Json] / {} = match v {
+  .Obj(fs) => {
+    let mut i = 0
+    while i < fs.len {
+      if fs[i].0 == key { return .Some(fs[i].1) }
+      i = i + 1
+    }
+    .None
+  },
+  _ => .None
+}
+
+pub fn strings(xs: List[String]) -> Json / {} = .Arr(xs.map(s => Json.Str(s)))
+pub fn ints(xs: List[Int]) -> Json / {} = .Arr(xs.map(n => Json.Int(n)))
+
+fn hex_digit(n: Int) -> Int / {} = if n < 10 { 48 + n } else { 87 + n }
+
+fn push_json_str(out: scoped mut Bytes, s: String) -> Unit / {} {
+  out.push_byte(34)
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    let b = raw[i]
+    if b == 34 || b == 92 {
+      out.push_byte(92)
+      out.push_byte(b)
+    } else if b < 32 {
+      out.push_string("\\u00")
+      out.push_byte(hex_digit((b >>> 4) & 15))
+      out.push_byte(hex_digit(b & 15))
+    } else {
+      out.push_byte(b)
+    }
+    i = i + 1
+  }
+  out.push_byte(34)
+}
+
+fn push_json(out: scoped mut Bytes, v: Json) -> Unit / {} = match v {
+  .Null => out.push_string("null"),
+  .Bool(b) => out.push_string(if b { "true" } else { "false" }),
+  .Int(n) => out.push_string(n.to_string()),
+  .Str(s) => push_json_str(out, s),
+  .Arr(xs) => {
+    out.push_byte(91)
+    let mut i = 0
+    while i < xs.len {
+      if i > 0 { out.push_byte(44) }
+      push_json(out, xs[i])
+      i = i + 1
+    }
+    out.push_byte(93)
+  },
+  .Obj(fs) => {
+    out.push_byte(123)
+    let mut i = 0
+    while i < fs.len {
+      if i > 0 { out.push_byte(44) }
+      push_json_str(out, fs[i].0)
+      out.push_byte(58)
+      push_json(out, fs[i].1)
+      i = i + 1
+    }
+    out.push_byte(125)
+  }
+}
+
+pub fn encode(data: Json) -> String / {} {
+  let raw = Bytes.build { out => push_json(out, data) }
+  match raw.to_string() { .Ok(s) => s, .Err(_) => "" }
+}
+
+class Parser(raw: Bytes, mut pos: Int)
+
+fn peek(p: Parser) -> Int / Mut = if p.pos >= p.raw.len { -1 } else { p.raw[p.pos] }
+
+fn take(p: Parser) -> Result[Int, String] / Mut {
+  if p.pos >= p.raw.len { return .Err(invalid()) }
+  let b = p.raw[p.pos]
+  p.pos = p.pos + 1
+  .Ok(b)
+}
+
+fn expect_byte(p: Parser, c: Int) -> Result[Unit, String] / Mut {
+  if take(p)? != c { return .Err(invalid()) }
+  .Ok(unit)
+}
+
+fn skip_blank(p: Parser) -> Unit / Mut {
+  loop {
+    let c = peek(p)
+    if c == 32 || c == 9 || c == 10 || c == 13 { p.pos = p.pos + 1 } else { break }
+  }
+}
+
+fn expect_word(p: Parser, word: String, v: Json) -> Result[Json, String] / Mut {
+  let wb = word.bytes()
+  let mut i = 0
+  while i < wb.len { expect_byte(p, wb[i])?; i = i + 1 }
+  .Ok(v)
+}
+
+fn read_hex4(p: Parser) -> Result[Int, String] / Mut {
+  let mut n = 0
+  let mut i = 0
+  while i < 4 {
+    let b = take(p)?
+    let d = if b >= 48 && b <= 57 { b - 48 }
+      else if b >= 97 && b <= 102 { b - 87 }
+      else if b >= 65 && b <= 70 { b - 55 }
+      else { return .Err(invalid()) }
+    n = (n << 4) | d
+    i = i + 1
+  }
+  .Ok(n)
+}
+
+fn push_utf8(out: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp < 0x80 {
+    out.push_byte(cp)
+  } else if cp < 0x800 {
+    out.push_byte(0xc0 | (cp >>> 6))
+    out.push_byte(0x80 | (cp & 0x3f))
+  } else if cp < 0x10000 {
+    out.push_byte(0xe0 | (cp >>> 12))
+    out.push_byte(0x80 | ((cp >>> 6) & 0x3f))
+    out.push_byte(0x80 | (cp & 0x3f))
+  } else {
+    out.push_byte(0xf0 | (cp >>> 18))
+    out.push_byte(0x80 | ((cp >>> 12) & 0x3f))
+    out.push_byte(0x80 | ((cp >>> 6) & 0x3f))
+    out.push_byte(0x80 | (cp & 0x3f))
+  }
+}
+
+fn read_string(p: Parser) -> Result[String, String] / Mut {
+  expect_byte(p, 34)?
+  let mut err: Option[String] = .None
+  let raw = Bytes.build { out =>
+    while peek(p) != 34 {
+      let c = match take(p) { .Ok(b) => b, .Err(e) => { err = .Some(e); break } }
+      if c == 92 {
+        let esc = match take(p) { .Ok(b) => b, .Err(e) => { err = .Some(e); break } }
+        match esc {
+          34 => out.push_byte(34),
+          92 => out.push_byte(92),
+          47 => out.push_byte(47),
+          98 => out.push_byte(8),
+          102 => out.push_byte(12),
+          110 => out.push_byte(10),
+          114 => out.push_byte(13),
+          116 => out.push_byte(9),
+          117 => {
+            let h = match read_hex4(p) { .Ok(v) => v, .Err(e) => { err = .Some(e); break } }
+            let cp = if h >= 0xd800 && h <= 0xdbff {
+              match expect_byte(p, 92) { .Ok(_) => unit, .Err(e) => { err = .Some(e); break } }
+              match expect_byte(p, 117) { .Ok(_) => unit, .Err(e) => { err = .Some(e); break } }
+              let l = match read_hex4(p) { .Ok(v) => v, .Err(e) => { err = .Some(e); break } }
+              if l < 0xdc00 || l > 0xdfff { err = .Some(invalid()); break }
+              0x10000 + ((h - 0xd800) * 1024) + l - 0xdc00
+            } else {
+              h
+            }
+            if (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff { err = .Some(invalid()); break }
+            push_utf8(out, cp)
+          },
+          _ => { err = .Some(invalid()); break }
+        }
+      } else if c < 32 {
+        err = .Some(invalid())
+        break
+      } else {
+        out.push_byte(c)
+      }
+    }
+  }
+  match err { .Some(e) => return .Err(e), .None => unit }
+  expect_byte(p, 34)?
+  match raw.to_string() { .Ok(s) => .Ok(s), .Err(_) => .Err(invalid()) }
+}
+
+pub fn parse_i64(s: String) -> Result[Int, String] / {} {
+  let b = s.bytes()
+  if b.len == 0 { return .Err(invalid()) }
+  let neg = b[0] == 45
+  let mut i = if neg { 1 } else { 0 }
+  if i >= b.len { return .Err(invalid()) }
+  let mut acc = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .Err(invalid()) }
+    let d = c - 48
+    // Accumulate negatively to safely support Int64.min_int (-9223372036854775808).
+    acc = match acc.checked_mul(10) {
+      .Some(v) => match v.checked_sub(d) {
+        .Some(v2) => v2, .None => return .Err(invalid())
+      },
+      .None => return .Err(invalid())
+    }
+    i = i + 1
+  }
+  if neg { return .Ok(acc) }
+  match acc.checked_neg() { .Some(v) => .Ok(v), .None => .Err(invalid()) }
+}
+
+fn read_val(p: Parser, depth: Int) -> Result[Json, String] / Mut {
+  if depth > 64 { return .Err(invalid()) }
+  skip_blank(p)
+  match peek(p) {
+    34 => .Ok(.Str(read_string(p)?)),
+    91 => {
+      p.pos = p.pos + 1
+      skip_blank(p)
+      let items = MutList[Json].new()
+      if peek(p) == 93 {
+        p.pos = p.pos + 1
+        return .Ok(.Arr(items.snapshot()))
+      }
+      loop {
+        items.push(read_val(p, depth + 1)?)
+        skip_blank(p)
+        match take(p)? {
+          93 => return .Ok(.Arr(items.snapshot())),
+          44 => skip_blank(p),
+          _ => return .Err(invalid())
+        }
+      }
+    },
+    123 => {
+      p.pos = p.pos + 1
+      skip_blank(p)
+      let fields = MutList[(String, Json)].new()
+      if peek(p) == 125 {
+        p.pos = p.pos + 1
+        return .Ok(.Obj(fields.snapshot()))
+      }
+      loop {
+        let k = read_string(p)?
+        skip_blank(p)
+        expect_byte(p, 58)?
+        let v = read_val(p, depth + 1)?
+        fields.push((k, v))
+        skip_blank(p)
+        match take(p)? {
+          125 => return .Ok(.Obj(fields.snapshot())),
+          44 => skip_blank(p),
+          _ => return .Err(invalid())
+        }
+      }
+    },
+    110 => expect_word(p, "null", .Null),
+    116 => expect_word(p, "true", .Bool(true)),
+    102 => expect_word(p, "false", .Bool(false)),
+    c if c == 45 || (c >= 48 && c <= 57) => {
+      let start = p.pos
+      if c == 45 { p.pos = p.pos + 1 }
+      while peek(p) >= 48 && peek(p) <= 57 { p.pos = p.pos + 1 }
+      let s = match p.raw[start..<p.pos].to_string() { .Ok(v) => v, .Err(_) => return .Err(invalid()) }
+      .Ok(.Int(parse_i64(s)?))
+    },
+    _ => .Err(invalid())
+  }
+}
+
+pub fn decode(text: String) -> Result[Json, String] / Mut {
+  let p = Parser(text.bytes(), 0)
+  let data = read_val(p, 0)?
+  skip_blank(p)
+  if p.pos != p.raw.len { return .Err(invalid()) }
+  .Ok(data)
+}

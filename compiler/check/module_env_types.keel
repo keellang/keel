@@ -1,0 +1,238 @@
+package keel_compiler version "1.0.0"
+module check.module_env_types
+
+import module check.module_env_sig as sig
+import module check.namespace as ns
+import module check.resolve
+import module check.sig_types as s
+import module check.types as t
+import module pkg.mod_graph as graph
+import module support.diag
+import module support.symbol
+import module syntax.ast
+
+fn pub_symbol(ps: s.PubSig, name: String) -> String / {} =
+  symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, name)
+
+fn walk(out: scoped mut List[s.PubSig], seen: scoped mut Map[String, Unit], ps: s.PubSig) -> Unit / {} {
+  let id = pub_symbol(ps, "")
+  if seen.contains(id) { return unit }
+  ignore(seen.insert(id, unit))
+  out.push(ps)
+  ps.ps_submodules.for_each(sub => walk(out, seen, sub.1))
+}
+
+// Each re-exported node is visited once, including diamonds in the import graph.
+pub fn tree(roots: List[(String, s.PubSig)]) -> List[s.PubSig] / {} =
+  List[s.PubSig].build { out =>
+    ignore(Map[String, Unit].build { seen => roots.for_each(p => walk(out, seen, p.1)) })
+  }
+
+fn index[A](xs: List[A], key: scoped fn(A) -> (String, String) / {}) -> Map[String, String] / {} =
+  Map[String, String].build { out =>
+    xs.for_each(x => { let pair = key(x); ignore(out.insert(pair.0, pair.1)) })
+  }
+
+fn view(cache: scoped mut Map[String, ns.ImportedView], same_pkg: Bool,
+        ps: s.PubSig, siblings: Option[s.InternalSig]) -> ns.ImportedView / {} {
+  let id = pub_symbol(ps, "")
+  if !same_pkg {
+    match cache.get(id) { .Some(v) => return v, .None => unit }
+  }
+  let subs = Map[String, ns.ImportedView].build { out =>
+    // A public edge always strips package privileges, even if a separate
+    // direct import grants access to the same module in another block.
+    ps.ps_submodules.for_each(p => ignore(out.insert(p.0, view(cache, false, p.1, .None))))
+  }
+  let mut noms = index(ps.ps_nominals, n => (n.sn_name, n.sn_key))
+  let mut ifaces = index(ps.ps_ifaces, i => (i.si_name, i.si_key))
+  let mut wits = index(ps.ps_witnesses, w => (w.sw_name, w.sw_key))
+  let mut exts = index(ps.ps_extensions, x => (x.sx_name, x.sx_key))
+  let mut cons = index(ps.ps_constraints, c => (c.sc_name, c.sc_key))
+  let mut fns = index(ps.ps_fns, f => (f.0, pub_symbol(ps, f.0)))
+  let mut consts = index(ps.ps_consts, c => (c.sk_name, c.sk_key))
+  if same_pkg {
+    match siblings {
+      .None => unit,
+      .Some(i) => {
+        noms = sig.merge(noms, index(i.is_nominals, n => (n.sn_name, n.sn_key)))
+        ifaces = sig.merge(ifaces, index(i.is_ifaces, d => (d.si_name, d.si_key)))
+        wits = sig.merge(wits, index(i.is_witnesses, w => (w.sw_name, w.sw_key)))
+        exts = sig.merge(exts, index(i.is_extensions, x => (x.sx_name, x.sx_key)))
+        cons = sig.merge(cons, index(i.is_constraints, c => (c.sc_name, c.sc_key)))
+        fns = sig.merge(fns, index(i.is_fns, f => (f.0, pub_symbol(ps, f.0))))
+        consts = sig.merge(consts, index(i.is_consts, c => (c.sk_name, c.sk_key)))
+      }
+    }
+  }
+  let hidden = if same_pkg { sig.empty[Unit]() } else { sig.names(ps.ps_private_names) }
+  let hidden_methods = Map[String, Map[String, Unit]].build { out =>
+    if !same_pkg {
+      ps.ps_extensions.for_each(x => {
+        if x.sx_private_methods.len > 0 { ignore(out.insert(x.sx_key, sig.names(x.sx_private_methods))) }
+      })
+    }
+  }
+  let result = ns.ImportedView(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, same_pkg,
+    noms, ifaces, wits, exts, cons, fns, consts, hidden, hidden_methods, subs)
+  if !same_pkg { ignore(cache.insert(id, result)) }
+  result
+}
+
+pub fn make_view(same_pkg: Bool, ps: s.PubSig, siblings: Option[s.InternalSig]) -> ns.ImportedView / {} {
+  let mut result: Option[ns.ImportedView] = .None
+  ignore(Map[String, ns.ImportedView].build { cache => result = .Some(view(cache, same_pkg, ps, siblings)) })
+  match result { .Some(v) => v, .None => panic("module view missing") }
+}
+
+pub fn public_metadata(all: List[s.PubSig]) -> sig.External / {} {
+  let noms = Map[String, s.SigNominal].build { out =>
+    all.for_each(ps => {
+      ps.ps_trans_nominals.for_each(n => ignore(out.insert(n.sn_key, n)))
+      ps.ps_nominals.for_each(n => ignore(out.insert(n.sn_key, n)))
+    })
+  }
+  let ifaces = Map[String, s.SigIface].build { out =>
+    all.for_each(ps => {
+      ps.ps_trans_ifaces.for_each(i => ignore(out.insert(i.si_key, i)))
+      ps.ps_ifaces.for_each(i => ignore(out.insert(i.si_key, i)))
+    })
+  }
+  sig.External(noms, ifaces)
+}
+
+pub fn prelude() -> Result[t.Catalog, diag.Diag] / {} {
+  let base = resolve.build_catalog(ast.File(.None, .None, [], []))?
+  let fns = Map[String, (t.FnSig, ast.Expr)].build { out =>
+    base.cat_fns.entries().for_each(p => {
+      let fs = if p.0 == "trampoline" {
+        p.1.0.copy(fs_ret = .Some(.TVar("T")), fs_effs = .Some(t.EffRow([])))
+      } else { p.1.0 }
+      ignore(out.insert(p.0, (fs, p.1.1)))
+    })
+  }
+  .Ok(base.copy(cat_fns = fns, cat_local_decls = sig.empty[Unit]()))
+}
+
+fn add_private(out: scoped mut Map[String, Map[String, Unit]], root: String, key: String,
+               owner: String, names: List[String]) -> Unit / {} {
+  if owner != root && names.len > 0 {
+    let extra = sig.names(names)
+    let combined = match out.get(key) { .None => extra, .Some(prev) => sig.merge(prev, extra) }
+    ignore(out.insert(key, combined))
+  }
+}
+
+fn private_methods(root: String, all: List[s.PubSig], siblings: List[s.InternalSig]) -> Map[String, Map[String, Unit]] / {} =
+  Map[String, Map[String, Unit]].build { out =>
+    all.for_each(ps => {
+      ps.ps_trans_nominals.for_each(n => add_private(out, root, n.sn_key, n.sn_pkg_root, n.sn_private_methods))
+      ps.ps_nominals.for_each(n => add_private(out, root, n.sn_key, n.sn_pkg_root, n.sn_private_methods))
+      ps.ps_extensions.for_each(x => add_private(out, root, x.sx_key, x.sx_pkg_root, x.sx_private_methods))
+    })
+    siblings.for_each(i => {
+      i.is_trans_nominals.for_each(n => add_private(out, root, n.sn_key, n.sn_pkg_root, n.sn_private_methods))
+      i.is_nominals.for_each(n => add_private(out, root, n.sn_key, n.sn_pkg_root, n.sn_private_methods))
+    })
+  }
+
+fn nominal_roots(all: List[s.PubSig], siblings: List[s.InternalSig]) -> Map[String, String] / {} =
+  Map[String, String].build { out =>
+    all.for_each(ps => ps.ps_trans_nominals.for_each(n => {
+      if !out.contains(n.sn_key) { ignore(out.insert(n.sn_key, n.sn_pkg_root)) }
+    }))
+    all.for_each(ps => ps.ps_nominals.for_each(n => ignore(out.insert(n.sn_key, n.sn_pkg_root))))
+    siblings.for_each(i => {
+      i.is_trans_nominals.for_each(n => {
+        if !out.contains(n.sn_key) { ignore(out.insert(n.sn_key, n.sn_pkg_root)) }
+      })
+      i.is_nominals.for_each(n => ignore(out.insert(n.sn_key, n.sn_pkg_root)))
+    })
+  }
+
+// Direct declarations take precedence over transitively carried copies.
+// A same-package transitive copy may supply missing internal methods. Only
+// the owning module's internal table can replace a direct method.
+fn imported_nominals(all: List[s.PubSig], siblings: List[s.InternalSig]) -> Map[String, t.NominalDecl] / {} =
+  Map[String, t.NominalDecl].build { out =>
+    all.for_each(ps => ps.ps_trans_nominals.for_each(n => ignore(out.insert(n.sn_key, sig.restore_nominal(n)))))
+    all.for_each(ps => ps.ps_nominals.for_each(n => ignore(out.insert(n.sn_key, sig.restore_nominal(n)))))
+    siblings.for_each(i => {
+      i.is_trans_nominals.for_each(n => {
+        let nd = match out.get(n.sn_key) {
+          .None => sig.restore_nominal(n),
+          .Some(prev) => prev.copy(nd_methods = sig.merge(sig.restore_methods(n.sn_methods), prev.nd_methods))
+        }
+        ignore(out.insert(n.sn_key, nd))
+      })
+      i.is_nominals.for_each(n => ignore(out.insert(n.sn_key, sig.restore_nominal(n))))
+      i.is_nominal_internal_methods.for_each(p => match out.get(p.0) {
+        .None => unit,
+        .Some(nd) => {
+          let ms = sig.merge(nd.nd_methods, sig.restore_methods(p.1))
+          ignore(out.insert(p.0, nd.copy(nd_methods = ms)))
+        }
+      })
+    })
+  }
+
+fn imported_ifaces(all: List[s.PubSig], siblings: List[s.InternalSig]) -> Map[String, t.IfaceDecl] / {} =
+  Map[String, t.IfaceDecl].build { out =>
+    all.for_each(ps => ps.ps_trans_ifaces.for_each(i => ignore(out.insert(i.si_key, sig.restore_iface(i)))))
+    all.for_each(ps => ps.ps_ifaces.for_each(i => ignore(out.insert(i.si_key, sig.restore_iface(i)))))
+    siblings.for_each(i => {
+      i.is_trans_ifaces.for_each(si => {
+        if !out.contains(si.si_key) { ignore(out.insert(si.si_key, sig.restore_iface(si))) }
+      })
+      i.is_ifaces.for_each(si => ignore(out.insert(si.si_key, sig.restore_iface(si))))
+    })
+  }
+
+fn imported_extensions(all: List[s.PubSig], siblings: List[s.InternalSig]) -> Map[String, t.ExtDecl] / {} =
+  Map[String, t.ExtDecl].build { out =>
+    all.for_each(ps => ps.ps_extensions.for_each(x => ignore(out.insert(x.sx_key, sig.restore_ext(x)))))
+    siblings.for_each(i => {
+      i.is_extensions.for_each(x => ignore(out.insert(x.sx_key, sig.restore_ext(x))))
+      i.is_ext_internal_methods.for_each(p => match out.get(p.0) {
+        .None => unit,
+        .Some(ed) => {
+          let ms = sig.merge(ed.ed_methods, sig.restore_methods(p.1))
+          ignore(out.insert(p.0, ed.copy(ed_methods = ms)))
+        }
+      })
+    })
+  }
+
+pub fn imports(base: t.Catalog, pkg: graph.PkgId, all: List[s.PubSig], siblings: List[s.InternalSig]) -> t.Catalog / {} {
+  let wits = Map[String, t.WitnessDecl].build { out =>
+    all.for_each(ps => ps.ps_witnesses.for_each(w => ignore(out.insert(w.sw_key, sig.restore_witness(w)))))
+    siblings.for_each(i => i.is_witnesses.for_each(w => ignore(out.insert(w.sw_key, sig.restore_witness(w)))))
+  }
+  let cons = Map[String, t.ConstraintDecl].build { out =>
+    all.for_each(ps => ps.ps_constraints.for_each(c => ignore(out.insert(c.sc_key, sig.restore_constraint(c)))))
+    siblings.for_each(i => i.is_constraints.for_each(c => ignore(out.insert(c.sc_key, sig.restore_constraint(c)))))
+  }
+  let fns = Map[String, (t.FnSig, ast.Expr)].build { out =>
+    all.for_each(ps => ps.ps_fns.for_each(p => {
+      ignore(out.insert(pub_symbol(ps, p.0), (sig.restore_fn(p.1), sig.dummy_expr())))
+    }))
+    siblings.for_each(i => i.is_fns.for_each(p => {
+      let key = symbol.symbol_key(pkg.pk_name, pkg.pk_version, i.is_mod_path, p.0)
+      ignore(out.insert(key, (sig.restore_fn(p.1), sig.dummy_expr())))
+    }))
+  }
+  let consts = Map[String, t.ConstDecl].build { out =>
+    all.for_each(ps => ps.ps_consts.for_each(c => ignore(out.insert(c.sk_key, sig.restore_const(c)))))
+    siblings.for_each(i => i.is_consts.for_each(c => ignore(out.insert(c.sk_key, sig.restore_const(c)))))
+  }
+  base.copy(
+    cat_nominals = sig.merge(base.cat_nominals, imported_nominals(all, siblings)),
+    cat_ifaces = sig.merge(base.cat_ifaces, imported_ifaces(all, siblings)),
+    cat_witnesses = sig.merge(base.cat_witnesses, wits),
+    cat_extensions = sig.merge(base.cat_extensions, imported_extensions(all, siblings)),
+    cat_constraints = sig.merge(base.cat_constraints, cons),
+    cat_fns = sig.merge(base.cat_fns, fns),
+    cat_consts = sig.merge(base.cat_consts, consts),
+    cat_private_methods = private_methods(pkg.pk_root, all, siblings),
+    cat_nominal_roots = nominal_roots(all, siblings))
+}

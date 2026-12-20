@@ -1,0 +1,150 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_emit
+
+import module support.wasm_bin as w
+import module ir.ir
+import module wasm.wasm_abi as abi
+import module wasm.wasm_meta as meta
+
+pub fn i32_c(n: Int) -> w.Instr / {} = .I32Const(n)
+
+fn call_imp(item: abi.Import) -> w.Instr / {} = .Call(abi.index(item))
+
+fn push_all(out: MutList[w.Instr], xs: List[w.Instr]) -> Unit / Mut {
+  let mut i = 0
+  while i < xs.len { out.push(xs[i]); i = i + 1 }
+}
+
+fn dispatch(blocks: List[(Int, List[w.Instr])], first: Int, limit: Int) -> List[w.Instr] / {} {
+  if limit == first + 1 { return blocks[first].1 }
+  let mid = first + ((limit - first) / 2)
+  [
+    .LocalGet(1),
+    i32_c(blocks[mid].0),
+    .I32LtU,
+    .If(.BtEmpty, dispatch(blocks, first, mid), dispatch(blocks, mid, limit))
+  ]
+}
+
+fn emit_jump(
+  block_info: MutMap[Int, (Int, List[Int])],
+  edges: MutList[(List[Int], List[Int])],
+  edge: ir.Edge
+) -> List[w.Instr] / Mut {
+  let (start, dst) = match block_info.get(edge.label) {
+    .Some(p) => p, .None => panic("missing target block")
+  }
+  let out = MutList[w.Instr].new()
+  if dst.len > 0 {
+    let edge_idx = edges.len
+    edges.push((dst, edge.args))
+    out.push(.LocalGet(0))
+    out.push(i32_c(edge_idx))
+    out.push(call_imp(.Edge))
+  }
+  out.push(i32_c(start))
+  out.push(.LocalSet(1))
+  out.snapshot()
+}
+
+pub fn emit_func(f: ir.Func) -> (meta.Fn, List[w.Instr]) / Mut {
+  let block_info = MutMap[Int, (Int, List[Int])].new()
+  let mut size = 0
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let pslots = b.params.map(p => p.0)
+    ignore(block_info.insert(b.label, (size, pslots)))
+    size = size + b.code.len + 1
+    bi = bi + 1
+  }
+  let (entry, params) = match block_info.get(f.entry) {
+    .Some(p) => p, .None => panic("missing entry block")
+  }
+  let sites = MutList[Option[meta.Site]].new()
+  let mut si = 0
+  while si < size { sites.push(.None); si = si + 1 }
+  let edges = MutList[(List[Int], List[Int])].new()
+  let tags = MutList[String].new()
+  let empty_instrs: List[w.Instr] = []
+
+  let block_code = MutList[(Int, List[w.Instr])].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let start = match block_info.get(b.label) { .Some(p) => p.0, .None => 0 }
+    let ins_out = MutList[w.Instr].new()
+    let mut ix = 0
+    while ix < b.code.len {
+      let addr = start + ix
+      let ins = b.code[ix]
+      let (op, handler_slot) = match ins.op {
+        .RecoverEnter(label) => match block_info.get(label) {
+          .Some((dest, slots)) if slots.len == 1 => (ir.Opcode.RecoverEnter(dest), slots[0]),
+          _ => panic("invalid verified recovery edge")
+        },
+        other => (other, -1)
+      }
+      sites.set(addr, .Some(meta.Site(op, ins.ty, ins.dst, ins.args, ins.at, addr + 1, handler_slot)))
+      let body = MutList[w.Instr].new()
+      let limit = if ins.args.len < abi.scratch_slots { ins.args.len } else { abi.scratch_slots }
+      let mut ai = 0
+      while ai < limit {
+        body.push(i32_c(ai * 4))
+        body.push(i32_c(ins.args[ai]))
+        body.push(.I32Store(w.MemArg(2, 0)))
+        ai = ai + 1
+      }
+      body.push(.LocalGet(0))
+      body.push(i32_c(addr))
+      body.push(call_imp(.Op))
+      body.push(.LocalTee(2))
+      body.push(i32_c(abi.continue_code))
+      body.push(.I32Ne)
+      body.push(.If(.BtEmpty, [.LocalGet(2), .Return], empty_instrs))
+      ins_out.push(.LocalGet(1))
+      ins_out.push(i32_c(addr))
+      ins_out.push(.I32LeU)
+      ins_out.push(.If(.BtEmpty, body.snapshot(), empty_instrs))
+      ix = ix + 1
+    }
+    ins_out.push(.LocalGet(0))
+    ins_out.push(call_imp(.Tick))
+    let term_instrs: List[w.Instr] = match b.term {
+      .Goto(edge) => emit_jump(block_info, edges, edge),
+      .Branch(v, yes, no) => [.LocalGet(0), i32_c(v), call_imp(.Truth), .If(.BtEmpty, emit_jump(block_info, edges, yes), emit_jump(block_info, edges, no))],
+      .SwitchTag(v, cases, other) => {
+        let mut cur = emit_jump(block_info, edges, other)
+        let mut ci = cases.len
+        while ci > 0 {
+          ci = ci - 1
+          let (tag, edge) = cases[ci]
+          let tix = tags.len
+          tags.push(tag)
+          cur = [.LocalGet(0), i32_c(v), i32_c(tix), call_imp(.Tag), .If(.BtEmpty, emit_jump(block_info, edges, edge), cur)]
+        }
+        cur
+      },
+      .TailSelf(src) => emit_jump(block_info, edges, ir.Edge(f.entry, src)),
+      .Return(v) => [.LocalGet(0), i32_c(v), call_imp(.Finish), i32_c(abi.status_done), .Return],
+      .Unreachable => [.Unreachable]
+    }
+    push_all(ins_out, term_instrs)
+    block_code.push((start, ins_out.snapshot()))
+    bi = bi + 1
+  }
+
+  let loop_body = MutList[w.Instr].new()
+  push_all(loop_body, dispatch(block_code.snapshot(), 0, f.blocks.len))
+  loop_body.push(.Br(0))
+  let body: List[w.Instr] = [
+    .LocalGet(0),
+    call_imp(.Pc),
+    .LocalSet(1),
+    .Loop(.BtEmpty, loop_body.snapshot()),
+    .Unreachable
+  ]
+  let accepts_cli_args = f.params.len == 1 && f.params[0] == ir.IrTy.TList(.TString)
+  let fn_meta = meta.Fn(f.name, entry, params, accepts_cli_args, sites.snapshot(), edges.snapshot(), tags.snapshot())
+  (fn_meta, body)
+}

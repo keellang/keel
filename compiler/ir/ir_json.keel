@@ -1,0 +1,242 @@
+package keel_compiler version "1.0.0"
+module ir.ir_json
+
+import module ir.ir
+import module support.diag
+
+pub const IR_JSON_SCHEMA: String = "keel.ir.v1"
+
+fn decode(data: Bytes) -> String / {} = match data.to_string() { .Ok(s) => s, .Err(e) => panic(e) }
+
+pub fn quote(s: String) -> String / {} {
+  let raw = s.bytes()
+  let digits = b"0123456789abcdef"
+  decode(Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      if c == 34 { out.push_string("\\\"") }
+      else if c == 92 { out.push_string("\\\\") }
+      else if c == 8 { out.push_string("\\b") }
+      else if c == 12 { out.push_string("\\f") }
+      else if c == 10 { out.push_string("\\n") }
+      else if c == 13 { out.push_string("\\r") }
+      else if c == 9 { out.push_string("\\t") }
+      else if c < 32 {
+        out.push_string("\\u00")
+        out.push_byte(digits[c >>> 4])
+        out.push_byte(digits[c & 15])
+      } else {
+        out.push_byte(c)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  })
+}
+
+pub fn hex(data: Bytes) -> String / {} {
+  let digits = b"0123456789abcdef"
+  decode(Bytes.build { out =>
+    let mut i = 0
+    while i < data.len {
+      let byte = data[i]
+      out.push_byte(digits[byte >>> 4])
+      out.push_byte(digits[byte & 15])
+      i = i + 1
+    }
+  })
+}
+
+fn obj(fields: List[(String, String)]) -> String / {} {
+  let entries = fields.map(pair => "${quote(pair.0)}:${pair.1}")
+  "{${entries.join(",")}}"
+}
+
+fn array[T](xs: List[T], render: fn(T) -> String / {}) -> String / {} =
+  "[${xs.map(render).join(",")}]"
+
+fn strings(xs: List[String]) -> String / {} = array(xs, quote)
+fn ids(xs: List[Int]) -> String / {} = array(xs, id => id.to_string())
+
+fn variant(name: String, fields: List[String]) -> String / {} =
+  "{\"tag\":${quote(name)},\"fields\":[${fields.join(",")}]}"
+
+fn ty(t: ir.IrTy) -> String / {} = match t {
+  .TUnit => variant("TUnit", []),
+  .TBool => variant("TBool", []),
+  .TInt => variant("TInt", []),
+  .TFloat => variant("TFloat", []),
+  .TRune => variant("TRune", []),
+  .TString => variant("TString", []),
+  .TBytes => variant("TBytes", []),
+  .TRange => variant("TRange", []),
+  .TFailure => variant("TFailure", []),
+  .TNever => variant("TNever", []),
+  .TVar(name) => variant("TVar", [quote(name)]),
+  .TOption(x) => variant("TOption", [ty(x)]),
+  .TResult(x, y) => variant("TResult", [ty(x), ty(y)]),
+  .TTuple(ts) => variant("TTuple", [array(ts, ty)]),
+  .TList(x) => variant("TList", [ty(x)]),
+  .TSet(x) => variant("TSet", [ty(x)]),
+  .TMap(k, v) => variant("TMap", [ty(k), ty(v)]),
+  .TMutList(x) => variant("TMutList", [ty(x)]),
+  .TMutSet(x) => variant("TMutSet", [ty(x)]),
+  .TMutMap(k, v) => variant("TMutMap", [ty(k), ty(v)]),
+  .TAtomic(x) => variant("TAtomic", [ty(x)]),
+  .TMutex(x) => variant("TMutex", [ty(x)]),
+  .TChannel(x) => variant("TChannel", [ty(x)]),
+  .TTask(x) => variant("TTask", [ty(x)]),
+  .TNominal(name, ts) => variant("TNominal", [quote(name), array(ts, ty)]),
+  .TFn(send, ts, ret, effects) => variant("TFn", [send.to_string(), array(ts, ty), ty(ret), strings(effects)]),
+  .TScopedMut(x) => variant("TScopedMut", [ty(x)]),
+  .TScopedView(name, ts) => variant("TScopedView", [quote(name), array(ts, ty)]),
+  .TScopedFn(ts, ret, effects) => variant("TScopedFn", [array(ts, ty), ty(ret), strings(effects)]),
+  .TCell(x) => variant("TCell", [ty(x)]),
+  .TEvidence(name) => variant("TEvidence", [quote(name)])
+}
+
+fn float_bits(bits: Int) -> String / {} =
+  hex(Bytes.build { out =>
+    let mut shift = 56
+    while shift >= 0 {
+      out.push_byte((bits >>> shift) & 255)
+      shift = shift - 8
+    }
+  })
+
+fn literal(value: ir.Literal) -> String / {} = match value {
+  .LUnit => variant("LUnit", []),
+  .LBool(b) => variant("LBool", [b.to_string()]),
+  .LInt(n) => variant("LInt", [quote(n.to_string())]),
+  .LFloat(bits) => variant("LFloat", [quote(float_bits(bits))]),
+  .LRune(r) => variant("LRune", [r.to_string()]),
+  .LString(s) => variant("LString", [quote(s)]),
+  .LBytes(data) => variant("LBytes", [quote(hex(data))])
+}
+
+fn field(f: ir.Field) -> String / {} =
+  obj([("field", quote(f.field)), ("mutable_field", f.mutable_field.to_string()),
+       ("field_ty", ty(f.field_ty))])
+
+fn schema(s: ir.Schema) -> String / {} = match s {
+  .Record(fields) => variant("Record", [array(fields, field)]),
+  .Class(fields) => variant("Class", [array(fields, field)]),
+  .Enum(cases) => variant("Enum", [array(cases, c => "[${quote(c.0)},${array(c.1, field)}]")]),
+  .Poly(params, body) => variant("Poly", [strings(params), schema(body)])
+}
+
+fn opcode(op: ir.Opcode) -> String / {} = match op {
+  .Lit(lit) => variant("Lit", [literal(lit)]),
+  .ConstGet(s) => variant("ConstGet", [quote(s)]),
+  .Unary(s) => variant("Unary", [quote(s)]),
+  .Binary(s) => variant("Binary", [quote(s)]),
+  .IoOp(s) => variant("IoOp", [quote(s)]),
+  .IntOp(s) => variant("IntOp", [quote(s)]),
+  .StringOp(s) => variant("StringOp", [quote(s)]),
+  .TupleMake => variant("TupleMake", []),
+  .TupleGet(i) => variant("TupleGet", [i.to_string()]),
+  .Construct(s) => variant("Construct", [quote(s)]),
+  .FieldGet(s) => variant("FieldGet", [quote(s)]),
+  .FieldSet(s) => variant("FieldSet", [quote(s)]),
+  .Copy(fields) => variant("Copy", [strings(fields)]),
+  .Variant(name, tag) => variant("Variant", [quote(name), quote(tag)]),
+  .TagIs(s) => variant("TagIs", [quote(s)]),
+  .Payload(i) => variant("Payload", [i.to_string()]),
+  .ListMake => variant("ListMake", []),
+  .Index => variant("Index", []),
+  .CollectionNew => variant("CollectionNew", []),
+  .CollectionOp(s) => variant("CollectionOp", [quote(s)]),
+  .BuilderNew => variant("BuilderNew", []),
+  .BuilderOp(s) => variant("BuilderOp", [quote(s)]),
+  .BuilderFreeze => variant("BuilderFreeze", []),
+  .SliceBorrow => variant("SliceBorrow", []),
+  .SliceOp(s) => variant("SliceOp", [quote(s)]),
+  .CellNew => variant("CellNew", []),
+  .CellGet => variant("CellGet", []),
+  .CellSet => variant("CellSet", []),
+  .ClosureMake(s) => variant("ClosureMake", [quote(s)]),
+  .CallDirect(s) => variant("CallDirect", [quote(s)]),
+  .CallIndirect => variant("CallIndirect", []),
+  .EvidenceMake(s) => variant("EvidenceMake", [quote(s)]),
+  .CallWitness(s) => variant("CallWitness", [quote(s)]),
+  .DeferPush => variant("DeferPush", []),
+  .DeferRun => variant("DeferRun", []),
+  .RecoverEnter(i) => variant("RecoverEnter", [i.to_string()]),
+  .RecoverExit => variant("RecoverExit", []),
+  .Panic => variant("Panic", []),
+  .Trace => variant("Trace", []),
+  .RefEq => variant("RefEq", []),
+  .AtomicOp(s) => variant("AtomicOp", [quote(s)]),
+  .MutexOp(s) => variant("MutexOp", [quote(s)]),
+  .ChannelOp(s) => variant("ChannelOp", [quote(s)]),
+  .TaskOp(s) => variant("TaskOp", [quote(s)]),
+  .AsyncSpawn => variant("AsyncSpawn", []),
+  .AsyncAwait => variant("AsyncAwait", []),
+  .AsyncScope => variant("AsyncScope", []),
+  .ParMap => variant("ParMap", []),
+  .ParReduce => variant("ParReduce", []),
+  .AsyncIoOp(s) => variant("AsyncIoOp", [quote(s)])
+}
+
+pub fn span(sp: diag.Span) -> String / {} =
+  obj([("source", quote(sp.source)), ("start", sp.start.to_string()),
+       ("stop", sp.stop.to_string()), ("line", sp.line.to_string()), ("col", sp.col.to_string())])
+
+fn instruction(ins: ir.Instr) -> String / {} =
+  obj([("dst", ins.dst.to_string()), ("ty", ty(ins.ty)), ("op", opcode(ins.op)),
+       ("args", ids(ins.args)), ("at", span(ins.at))])
+
+fn edge(e: ir.Edge) -> String / {} =
+  obj([("label", e.label.to_string()), ("args", ids(e.args))])
+
+fn term(t: ir.Terminator) -> String / {} = match t {
+  .Goto(e) => variant("Goto", [edge(e)]),
+  .Branch(cond, yes, no) => variant("Branch", [cond.to_string(), edge(yes), edge(no)]),
+  .SwitchTag(value, cases, fallback) => {
+    let entries = array(cases, c => "[${quote(c.0)},${edge(c.1)}]")
+    variant("SwitchTag", [value.to_string(), entries, edge(fallback)])
+  },
+  .Return(value) => variant("Return", [value.to_string()]),
+  .TailSelf(args) => variant("TailSelf", [ids(args)]),
+  .Unreachable => variant("Unreachable", [])
+}
+
+fn block(b: ir.Block) -> String / {} {
+  let params = array(b.params, p => "[${p.0},${ty(p.1)}]")
+  obj([("label", b.label.to_string()), ("params", params), ("code", array(b.code, instruction)),
+       ("term", term(b.term))])
+}
+
+fn func(f: ir.Func) -> String / {} {
+  let declared = match f.declared {
+    .None => "null",
+    .Some(effs) => strings(effs)
+  }
+  obj([("name", quote(f.name)), ("eff_params", strings(f.eff_params)),
+       ("params", array(f.params, ty)), ("ret", ty(f.ret)), ("declared", declared),
+       ("effects", strings(f.effects)), ("entry", f.entry.to_string()),
+       ("blocks", array(f.blocks, block)), ("self_tail", f.self_tail.to_string())])
+}
+
+pub fn program_with_status(p: ir.Program, verified: Bool) -> String / {} {
+  let status = if verified { "verified" } else { "unchecked" }
+  let schemas = array(p.schemas, pair => "[${quote(pair.0)},${schema(pair.1)}]")
+  let consts = array(p.consts, pair => "[${quote(pair.0)},${quote(pair.1)}]")
+  let mode = match p.entry_mode {
+    .EvalMode => variant("EvalMode", []),
+    .CliMode => variant("CliMode", [])
+  }
+  let ret = match p.cli_ret {
+    .None => "null",
+    .Some(.CliUnit) => variant("CliUnit", []),
+    .Some(.CliInt) => variant("CliInt", []),
+    .Some(.CliResultUnitString) => variant("CliResultUnitString", [])
+  }
+  obj([("schema", quote(IR_JSON_SCHEMA)), ("ir_status", quote(status)),
+       ("schemas", schemas), ("consts", consts), ("functions", array(p.functions, func)),
+       ("entry_name", quote(p.entry_name)), ("entry_mode", mode), ("cli_ret", ret)])
+}
+
+pub fn program(p: ir.Program) -> String / {} = program_with_status(p, false)

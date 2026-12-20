@@ -1,0 +1,1241 @@
+package keel_compiler version "1.0.0"
+module main
+
+import module lib
+import module cli.cli_main
+import module eval.eval_value as ev
+import module eval.ir_eval as evaluator
+import module eval.ctfe
+import module cli_json as json
+import module cli_ir_json as ir_json
+import module ir.ir
+import module ir.ir_source
+import module ir.ir_validate as validator
+import module ir.ir_dump
+import module ir.ir_codec as codec
+import module ir.ir_link
+import module ir.ir_export
+import module ir.ir_rules
+import module llvm.llvm_abi
+import module llvm.llvm_emit
+import module llvm.llvm_native
+import module pkg.text
+import module check.checker
+import module check.conformance
+import module pkg.mod_graph as graph
+import module check.annotations
+import module check.test_check
+import module check.cap
+import module check.resolve
+import module check.builtin_io
+import module check.builtin_net
+import module check.types as t
+import module check.sig_types as sig
+import module check.sig_fingerprint as fp
+import module support.diag
+import module support.float_fmt
+import module support.ordered_map
+import module support.query_db as q
+import module support.symbol
+import module syntax.ast
+import module syntax.desugar
+import module syntax.dump
+import module syntax.lexer
+import module syntax.parser
+
+fn check(ok: Bool, label: String) -> Unit / {} {
+  if !ok { panic(label) }
+}
+
+// Produced by Digest.BLAKE256.to_hex (Digest.BLAKE256.string s) on OCaml 5.5.2.
+fn check_hashes() -> Unit / {} {
+  check(lib.blake256.hash_string("") ==
+    "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8", "empty")
+  check(lib.blake256.hash_string("abc") ==
+    "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319", "abc")
+  check(lib.blake256.hash_string("keel") ==
+    "bd58ef266f52ef2cfe97a370c7da48a9ea0fbbd7c27ead897dfd16a25a2d9e77", "keel")
+  check(lib.blake256.hash_string("The quick brown fox jumps over the lazy dog") ==
+    "01718cec35cd3d796dd00020e0bfecb473ad23457d063b75eff29c0ffa2e58a9", "quick fox")
+  let data = Bytes.build { out =>
+    let mut i = 0
+    while i < 129 {
+      out.push_byte(97)
+      i = i + 1
+    }
+  }
+  check(lib.blake256.hash_bytes(data[0..<65]) ==
+    "03613697396dfc5f9dd33064ee3bb913c89491192ac0f8fd07efd4659d6ba011", "65 bytes")
+  check(lib.blake256.hash_bytes(data[0..<128]) ==
+    "ae2aa48507885c4c950fb809b2076f959cde9f8ea6da260d9a3587df33dac450", "full block")
+  check(lib.blake256.hash_bytes(data) ==
+    "2f64744a6de0d2c0b56e64cf6e29a5aaa255010d415d51c75ccc82f73dccd865", "129 bytes")
+  let binary = Bytes.build { out =>
+    let mut i = 0
+    while i < 256 {
+      out.push_byte(i)
+      i = i + 1
+    }
+  }
+  check(lib.blake256.hash_bytes(binary) ==
+    "39a7eb9fedc19aabc83425c6755dd90e6f9d0c804964a1f4aaeea3b9fb599835", "two full blocks")
+}
+
+fn check_floats() -> Unit / {} {
+  let z = 0.0
+  check(float_fmt.format_float(z) == "0.", "positive zero")
+  check(float_fmt.format_float(-0.0) == "-0.", "negative zero")
+  check(float_fmt.format_float(z / z) == "NaN", "NaN")
+  check(float_fmt.format_float(1.0 / z) == "+inf", "infinity")
+  check(float_fmt.format_float(-1.0 / z) == "-inf", "negative infinity")
+  check(float_fmt.format_float(1.5) == "1.5", "fraction")
+  check(float_fmt.format_float(1e-6) == "1e-06", "exponent")
+  check(float_fmt.format_float(3.141592653589793) == "3.14159265359", "rounding")
+}
+
+fn check_symbols() -> Unit / {} {
+  let key = symbol.symbol_key("net", "1.0.0", ["http", "雪"], "Packet")
+  check(key == "#symbol:3:net5:1.0.04:http3:雪6:Packet", "byte-counted key")
+  check(symbol.symbol_components(key) == ["net", "1.0.0", "http", "雪", "Packet"], "key parts")
+  check(symbol.display_name(key) == "net@1.0.0::http.雪.Packet", "display name")
+  check(symbol.local_name(key.concat(".field")) == "field", "member")
+  check(symbol.local_name("literal") == "literal", "unqualified name")
+  check(symbol.symbol_components("#symbol:1:a9:b") == ["a"], "truncated key")
+}
+
+fn check_diagnostics() -> Unit / {} {
+  let first = diag.Span("main.keel", 4, 7, 2, 2)
+  let sp = diag.span_through(first, diag.Span("main.keel", 10, 14, 2, 8))
+  let d = diag.make_diag("E_TEST", "bad token", [("here", sp), ("unknown", diag.no_span())])
+  check(diag.format_diag(d) == "E_TEST: bad token\n  main.keel:2:2 [4,14) here\n  :0:0 [0,0) unknown", "plain diagnostic")
+  let text = "x\r\n\t雪a\u{301}🙂\r\n"
+  let rich = diag.format_with_sources(name => if name == "main.keel" { .Some(text) } else { .None }, d)
+  check(rich == "E_TEST: bad token\n  --> main.keel:2:2\n 2 | \t雪a\u{301}🙂\n   | \t^^^^^ here\n  :0:0 [0,0) unknown", "UTF-8 underline")
+}
+
+fn check_order() -> Unit / {} {
+  let keys = ["雪", "a", "aa", "", "é", "a"]
+  check(ordered_map.sort_strings(keys) == ["", "a", "a", "aa", "é", "雪"], "UTF-8 order")
+  let pairs = [("b", 2), ("a", 3), ("a", 1)]
+  check(ordered_map.sort_pairs(pairs) == [("a", 3), ("a", 1), ("b", 2)], "stable key order")
+  let m = Map[String, Int].build { out =>
+    ignore(out.insert("雪", 1))
+    ignore(out.insert("a", 2))
+  }
+  check(ordered_map.sorted_map_entries(m) == [("a", 2), ("雪", 1)], "map order")
+  let keys_only = Map[String, Unit].build { out =>
+    ignore(out.insert("雪", unit))
+    ignore(out.insert("a", unit))
+    ignore(out.insert("雪", unit))
+  }
+  check(ordered_map.sorted_set_items(keys_only) == ["a", "雪"], "unique key order")
+}
+
+fn parity(db: q.QueryDb) -> String / Mut {
+  q.memo_string(db, "even:a", () => {
+    let n = q.memo_string(db, "len:a", () => q.get_input(db, "src:a").byte_len().to_string())
+    if n.bytes()[n.byte_len() - 1] % 2 == 0 { "even" } else { "odd" }
+  })
+}
+
+fn check_queries() -> Unit / Mut {
+  let db = q.create()
+  q.set_input(db, "src:a", "abcd")
+  check(parity(db) == "even" && q.stats(db).computed == 2, "initial compute")
+  q.reset_stats(db)
+  let rev = q.revision(db)
+  q.set_input(db, "src:a", "abcd")
+  check(q.revision(db) == rev && parity(db) == "even" && q.stats(db).events.len == 0, "cache hit")
+  q.set_input(db, "src:a", "wxyz")
+  check(q.revision(db) == rev + 1 && parity(db) == "even", "same length")
+  let stats = q.stats(db)
+  check(stats.early_cutoff == 1 && stats.verified_clean == 1 && stats.computed == 0, "cutoff")
+  check(q.query_status(db, "len:a") == .Some(q.QueryStatus.EarlyCutoff), "unchanged child")
+  check(q.query_status(db, "even:a") == .Some(q.QueryStatus.VerifiedClean), "clean parent")
+  q.reset_stats(db)
+  q.set_input(db, "src:a", "abc")
+  check(parity(db) == "odd" && q.stats(db).computed == 2, "changed result")
+  let cycle = recover {
+    q.memo_string(db, "loop", () => q.memo_string(db, "loop", () => "unreachable"))
+  }
+  check(match cycle {
+    .Err(err) => err.primary == "E_QUERY_CYCLE: cyclic query dependency involving loop",
+    .Ok(_) => false
+  }, "query cycle")
+  check(q.memo_string(db, "loop", () => "ok") == "ok", "cycle cleanup")
+}
+
+fn check_syntax() -> Unit / {} {
+  // Canonical dumps round floats for display and omit signature spans.
+  let nums = match lexer.lex("float.keel", "1.0000000000000002 5e-324") {
+    .Ok(ts) => ts,
+    .Err(d) => panic(diag.format_diag(d))
+  }
+  check(match (nums[0].kind, nums[1].kind) {
+    (.FloatLit(a), .FloatLit(b)) => a.to_bits() == 0x3ff0_0000_0000_0001 && b.to_bits() == 1,
+    _ => false
+  }, "binary64 rounding")
+  let signature = "fn f[e: Effect](x: Int) / {e, IO, e}"
+  let decls = match parser.parse_file("sig.keel", signature.concat(" = x")) {
+    .Ok(parsed) => parsed.f_decls,
+    .Err(d) => panic(diag.format_diag(d))
+  }
+  check(match decls[0] {
+    .DFn(f) => {
+      let sig = f.fn_sig
+      let implicit = match sig.sig_ret { .None => true, .Some(_) => false }
+      implicit && sig.sig_at.stop == signature.byte_len() &&
+        sig.sig_effect_spans.len == 2 && sig.sig_effect_spans[0].1.start == 27 &&
+        sig.sig_effect_spans[1].1.start == 34
+    },
+    _ => false
+  }, "implicit return and effect spans")
+  let imports = "pub import module a.b as local\nimport extension Show.*\n"
+  match parser.parse_file("imports.keel", imports) {
+    .Ok(file) => check(dump.dump_file(file) == imports, "import roundtrip"),
+    .Err(d) => panic(diag.format_diag(d))
+  }
+  let program = r##"fn pair(x: Int) -> (Int, String) {
+  use y <- read(x)
+  let (a, b) = (y |> inc, f { n => n + 1 })
+  (a, "b = ${b}")
+}"##
+  let file = match parser.parse_file("pair.keel", program) {
+    .Ok(parsed) => parsed,
+    .Err(d) => panic(diag.format_diag(d))
+  }
+  let lowered = match desugar.desugar_file(file) {
+    .Ok(result) => result,
+    .Err(d) => panic(diag.format_diag(d))
+  }
+  check(match lowered.f_decls[0] {
+    .DFn(f) => match f.fn_body.node {
+      .EBlock(stmts) => stmts.len == 1 && match stmts[0] {
+        .SExpr(call) => match call.node {
+          .ECall(_, _, args) => args.len == 2,
+          _ => false
+        },
+        _ => false
+      },
+      _ => false
+    },
+    _ => false
+  }, "use callback")
+  check(match parser.parse_file("bad.keel", "fn f() = 1e+") {
+    .Err(d) => d.code == "E_LEX" && d.locations[0].1.start == 9,
+    .Ok(_) => false
+  }, "missing exponent")
+  check(match parser.parse_file("bad.keel", "pub import extension X.*") {
+    .Err(d) => d.code == "E_PARSE",
+    .Ok(_) => false
+  }, "public extension import")
+  check(match parser.parse_file("bad.keel", "fn f() { use x <- 1 }") {
+    .Ok(parsed) => match desugar.desugar_file(parsed) {
+      .Err(d) => d.code == "E_DESUGAR",
+      .Ok(_) => false
+    },
+    .Err(_) => false
+  }, "non-call use")
+}
+
+fn check_project(root: String, kind: graph.RootKind, name: String) -> Result[Unit, String] / IO {
+  let g = match graph.load_project(root, kind, .Some("std")) {
+    .Ok(value) => value,
+    .Err(d) => return .Err("${root}: ${d.code} ${d.message}")
+  }
+  check(g.mg_root_pkg.pk_name == name && g.mg_root_kind == kind, root)
+  let order = g.mg_order
+  check(order.len > 1 && order[order.len - 1].mu_id == g.mg_root_mod, "root module last")
+  let mut has_std = false
+  let seen = Set[(String, List[String])].build { done =>
+    order.for_each(m => {
+      if m.mu_id.md_pkg.pk_name == "std" { has_std = true }
+      m.mu_deps.for_each(dep => {
+        check(done.contains((dep.md_pkg.pk_root, dep.md_path)), "dependencies must precede importers")
+      })
+      check(done.insert((m.mu_id.md_pkg.pk_root, m.mu_id.md_path)), "module loaded twice")
+    })
+  }
+  check(seen.len == order.len && has_std, "expected std in project closure")
+  .Ok(unit)
+}
+
+fn check_graphs() -> Result[Unit, String] / IO {
+  let single = match graph.single_file("demo.keel", "fn f() { import module a.b; unit }", .RootTestUnit) {
+    .Ok(g) => g,
+    .Err(d) => return .Err(d.message)
+  }
+  check(single.mg_root_mod.md_path == ["demo"] && single.mg_order[0].mu_deps.len == 0 &&
+        graph.collect_imports(single.mg_order[0].mu_ast).len == 1, "block import in single file")
+  let drive = success(graph.single_file("C:/Main.keel", "", .RootEntry))
+  check(drive.mg_root_pkg.pk_root == "c:/", "drive root")
+  rejects(graph.parse_module("bad.keel", Bytes.build { out => out.push_byte(255) }), "E_LEX")
+  check_project("std", .RootLib, "std")?
+  check_project("compiler", .RootEntry, "keel_compiler")
+}
+
+fn success[T](r: Result[T, diag.Diag]) -> T / {} = match r {
+  .Ok(value) => value,
+  .Err(d) => panic("${d.code} ${d.message}")
+}
+
+fn rejects[T](r: Result[T, diag.Diag], expected: String) -> Unit / {} = match r {
+  .Ok(_) => panic("expected ${expected}"),
+  .Err(d) => check(d.code == expected, "expected ${expected}, got ${d.code} ${d.message}")
+}
+
+// Cross-stage vectors from Keel_check.Sig_fingerprint. A shared submodule
+// contributes two edges but only one node. Physical roots are deliberately different.
+fn check_signatures() -> Unit / {} {
+  let callback: t.ParamTy = .PScopedFn([.PScopedView(.SVMutexGuard(.TVar("T")))],
+                                      .TBool, t.EffRow([.EffVar("e")]))
+  let sf = sig.SigFn(.Public, false, "f", [("T", .CapData), ("e", .CapEffect)], false,
+                     [.SPVal("a", callback)], .TResult(.TList(.TVar("T")), .TString),
+                     [], t.EffRow([.EffIo, .EffVar("e")]), ["T"])
+  let sub = sig.PubSig("p", "1", "/p", ["a", "b"], [], [], [], [], [], [], [], [], [], [], [])
+  let root = sub.copy(ps_mod_path = ["lib"], ps_fns = [("f", sf)],
+                      ps_submodules = [("one", sub), ("two", sub)])
+  let isig = sig.InternalSig("/p", ["lib"], [], [], [], [], [], [], [], [("Foo", [("f", sf)])], [], [], [])
+  check(fp.pub_sig_digest(root) == "2e45003fcb8b5a00646073d1d9c1bf7be3a6478e219b1c7296b89d29e3d63259",
+        "public signature digest")
+  check(fp.internal_sig_digest("p", "1", isig) == "95a4bb0d56ac439a7019a32007a26c14b816f25316b3fce2191e4f651fe3cb81",
+        "internal signature digest")
+  let nom_open = sig.SigNominal("k", "/p", "Tok", .Public, false, [], .SKRecord([sig.SigField("x", false, .TInt)]), [], [], [])
+  let nom_opaque = nom_open.copy(sn_opaque = true)
+  check(fp.pub_sig_digest(sub.copy(ps_nominals = [nom_open])) !=
+        fp.pub_sig_digest(sub.copy(ps_nominals = [nom_opaque])),
+        "opaque nominal toggles pub_sig_digest")
+  let g = success(graph.single_file("f.keel", "import module lib as l\nfn f() { import package other; unit }", .RootEntry))
+  let pkg = graph.PkgId("p", "1", "/p")
+  let id = graph.ModId(pkg, ["f"])
+  let deps = [graph.ModId(pkg, ["lib"]), graph.ModId(graph.PkgId("other", "1", "/other"), ["lib"])]
+  let mu = g.mg_order[0].copy(mu_id = id, mu_deps = deps)
+  let digest = success(fp.module_kmi_key("v", "d", mu, dep => (root, isig)))
+  check(digest == "fc45f913ddce646b8ce6738f1ac2068dc51d863fb6b9c12342b4c053f895109e", "module KMI key")
+  let file = success(parser.parse_file("test.keel", "fn test_ok() = unit"))
+  let test_fn = sig.SigFn(.Internal, false, "test_ok", [], false, [], .TUnit, [], t.EffRow([.EffMut]), [])
+  let tests = success(test_check.collect_and_validate(id, file, root, isig.copy(is_fns = [("test_ok", test_fn)])))
+  check(tests.len == 1 && tests[0].tc_symbol == symbol.symbol_key("p", "1", ["f"], "test_ok"), "test symbol")
+  rejects(test_check.collect_and_validate(id, file, root.copy(ps_fns = [("test_ok", sf)]), isig), "E_TEST_SIGNATURE")
+  rejects(test_check.collect_and_validate(id, file, root, isig), "E_TEST_SIGNATURE")
+}
+
+fn check_types() -> Unit / {} {
+  let es = t.normalize_effs([.EffMut, .EffVar("$ce10"), .EffIo, .EffVar("$ce2"), .EffMut])
+  check(t.show_effs(es) == "/ {IO, Mut, $ce2, $ce10}" && t.eff_may_suspend(es) &&
+        !t.eff_has_concrete_async(es), "numeric effect order")
+  let ps: List[t.ParamTy] = [.PVal(.TInt)]
+  let pure: t.Ty = .TFn(true, ps, .TOption(.TNever), t.EffRow([]))
+  let impure: t.Ty = .TFn(false, ps, .TOption(.TString), t.EffRow([.EffIo]))
+  check(t.ty_fits(pure, impure) && !t.ty_fits(impure, pure) && t.join_ty(pure, impure) == .Some(impure),
+        "function covariance")
+  check(!t.ty_fits(.TList(.TNever), .TList(.TInt)), "list invariance")
+  let vars = Map[String, Unit].build { out => ignore(out.insert("T", unit)) }
+  let empty = Map[String, t.Ty].build { out => unit }
+  let formal: t.Ty = .TResult(.TVar("T"), .TVar("T"))
+  check(match t.unify_ty(vars, empty, formal, .TResult(.TInt, .TString)) {
+    .None => true, .Some(_) => false
+  }, "invariant mismatch")
+  let sub = match t.unify_ty(vars, empty, formal, .TResult(.TInt, .TInt)) {
+    .Some(m) => m, .None => panic("generic substitution")
+  }
+  let effects = Map[String, t.EffRow].build { out =>
+    ignore(out.insert("e", t.EffRow([.EffIo, .EffAsync])))
+  }
+  let lock = builtin_io.with_file_lock_sig(diag.no_span())
+  check(t.show_param_ty(t.subst_param_ty(sub, effects, lock.1[1])) == "scoped fn() -> Int / {IO, Async}",
+        "scoped callback substitution")
+  check(t.subst_eff_row(effects, lock.3) == t.EffRow([.EffIo, .EffAsync]), "effect substitution")
+  check_inference()
+  check(match builtin_net.lookup_ns("io", "run_with") {
+    .Some((args, .TResult(.TTuple(items), .TString), row)) => args.len == 6 && items.len == 3 && row == t.EffRow([.EffIo]),
+    _ => false
+  }, "run_with signature")
+  check(match builtin_net.lookup_ns("net", "tcp_read") {
+    .Some((_, .TResult(.TBytes, .TString), row)) => t.eff_has_concrete_async(row),
+    _ => false
+  }, "async read")
+  check(match builtin_net.lookup_ns("net", "tcp_set_nodelay") {
+    .Some((_, .TResult(.TUnit, .TString), row)) => !t.eff_may_suspend(row),
+    _ => false
+  }, "sync nodelay")
+}
+
+fn check_inference() -> Unit / {} {
+  let vars = Map[String, Unit].build { out =>
+    ignore(out.insert("T", unit))
+    ignore(out.insert("e", unit))
+  }
+  let keys = Map[String, Unit].build { _ => unit }
+  let empty = Map[String, t.Ty].build { _ => unit }
+  let rows = Map[String, t.EffRow].build { _ => unit }
+  let start = t.Unification(vars, true, false, empty, .Some(rows), .Some(keys), .Some(keys), .Some([]))
+  let inferred = t.Unification.build(start) { u =>
+    check(t.unify_into(u, true, .TVar("T"), .TOption(.TNever)), "initial lower bound")
+    check(t.unify_into(u, false, .TVar("T"), .TOption(.TInt)), "refine lower bound")
+    check(t.unify_into(u, true, .TFn(false, [], .TVar("T"), t.EffRow([.EffIo, .EffVar("e")])),
+                       .TFn(true, [], .TOption(.TInt), t.EffRow([.EffAsync]))), "infer callback effects")
+  }
+  check(match (inferred.tsub.get("T"), inferred.lower_bounds, inferred.esub) {
+    (.Some(.TOption(.TInt)), .Some(bounds), .Some(es)) =>
+      bounds.len == 0 && es.get("e") == .Some(t.EffRow([.EffAsync])),
+    _ => false
+  }, "inferred type and effect substitutions")
+  let cycle = Map[String, t.EffRow].build { out =>
+    ignore(out.insert("e", t.EffRow([.EffVar("$E"), .EffIo])))
+    ignore(out.insert("$E", t.EffRow([.EffVar("e"), .EffMut])))
+  }
+  let closed = t.resolve_esub(vars, cycle)
+  check(closed.get("e") == .Some(t.EffRow([.EffIo, .EffMut])) && closed.get("e") == closed.get("$E"),
+        "effect cycle reaches a fixed point")
+}
+
+fn check_annotations() -> Unit / Mut {
+  let a = annotations.create()
+  let sp = diag.no_span()
+  ignore(a.types.insert(annotations.node_key(sp, 0), .PVal(.TBool)))
+  ignore(a.types.insert(annotations.node_key(sp, 1), .PVal(.TInt)))
+  check(a.types.len == 2, "distinct desugared nodes sharing a span")
+}
+
+fn catalog(text: String) -> Result[t.Catalog, diag.Diag] / {} {
+  let g = graph.single_file("catalog.keel", text, .RootLib)?
+  resolve.build_catalog(desugar.desugar_file(g.mg_order[0].mu_ast)?)
+}
+
+fn check_capabilities() -> Unit / {} {
+  let cat = success(catalog(r"
+    class Counter(mut n: Int)
+    record DataCycle(next: Option[DataCycle])
+    enum Tree[T] { Leaf(v: T), Branch(l: Tree[T], r: Tree[T]) }
+    record Alt[A, B](next: Option[Alt[B, A]])
+    record Closed[T](next: Option[Closed[Int]])
+    record Good(state: Mutex[(Int, Atomic[Bool])], map: Map[(String, Int), Bool])
+    fn unwrap(s: Option[String]) -> Result[Int] / {} = .Ok(1)
+  "))
+  check(cat.cat_nominals.contains("Bounce") && cat.cat_fns.contains("trampoline") &&
+        cat.cat_ifaces.contains("Eq") && cat.cat_ifaces.contains("Hashable") &&
+        cat.cat_ifaces.contains("Show"), "prelude")
+  check(match cat.cat_fns.get("unwrap") {
+    .Some((fs, _)) => match (fs.fs_params[0], fs.fs_ret) {
+      (.FPVal(_, .PVal(.TOption(.TString)), _), .Some(.TResult(.TInt, .TString))) => true,
+      _ => false
+    },
+    .None => false
+  }, "Option and default Result error type")
+  let bounds = resolve.tparam_bound_map([t.TParam("A", .CapData, diag.no_span()),
+                                        t.TParam("B", .CapSendable, diag.no_span())])
+  let data: List[t.Ty] = [.TNominal("DataCycle", []), .TNominal("Tree", [.TVar("A")]),
+                          .TTuple([.TString, .TFloat]), .TOption(.TList(.TInt))]
+  data.for_each(ty => {
+    check(cap.is_data(cat, bounds, ty) && cap.is_sendable(cat, bounds, ty), t.show_ty(ty))
+  })
+  let send: List[t.Ty] = [.TAtomic(.TInt), .TAtomic(.TBool), .TMutex(.TInt), .TTask(.TVar("B")),
+                          .TChannel(.TNominal("Tree", [.TVar("B")])), .TFn(true, [], .TUnit, t.EffRow([]))]
+  send.for_each(ty => {
+    check(!cap.is_data(cat, bounds, ty) && cap.is_sendable(cat, bounds, ty), t.show_ty(ty))
+    success(cap.check_type_well_formed(cat, bounds, diag.no_span(), ty))
+  })
+  let counter: t.Ty = .TNominal("Counter", [])
+  check(!cap.is_sendable(cat, bounds, counter) && !cap.is_sendable(cat, bounds, .TMutList(.TInt)),
+        "class and mutable collections")
+  check(cap.is_key_type(cat, bounds, .TTuple([.TInt, .TString])) &&
+        !cap.is_key_type(cat, bounds, .TTuple([.TInt, .TFloat])), "tuple keys")
+  let invalid: List[t.Ty] = [.TAtomic(.TString), .TMutex(counter), .TTask(counter),
+                             .TChannel(.TNominal("Bounce", [.TInt]))]
+  invalid.for_each(ty => rejects(cap.check_type_well_formed(cat, bounds, diag.no_span(), ty), "E_CAPABILITY"))
+  rejects(cap.check_type_well_formed(cat, bounds, diag.no_span(), .TTuple([.TInt])), "E_TYPE")
+  rejects(cap.check_type_well_formed(cat, bounds, diag.no_span(), .TSet(.TFloat)), "E_KEY_TYPE")
+  rejects(cap.check_type_well_formed(cat, bounds, diag.no_span(), .TMap(.TTuple([.TInt, .TFloat]), .TInt)), "E_KEY_TYPE")
+  let keys = Map[String, Unit].build { out => unit }
+  rejects(cap.validate_param_ty(cat, bounds, keys, diag.no_span(), .PScopedMut(.TInt)), "E_SCOPED")
+  rejects(cap.validate_param_ty(cat, bounds, keys, diag.no_span(), .PScopedView(.SVMutexGuard(counter))), "E_CAPABILITY")
+  success(cap.check_expanding_type_recursion(cat))
+  rejects(catalog("enum Nest[T] { Wrap(next: Nest[List[T]]), Done }"), "E_RECURSION")
+  rejects(catalog("record MutA[T](b: MutB[Option[T]])\nrecord MutB[U](a: MutA[U])"), "E_RECURSION")
+  rejects(catalog("record PairGrow[T](next: Option[PairGrow[(T, Int)]])"), "E_RECURSION")
+  rejects(catalog("record Bad(s: Set[Float])"), "E_KEY_TYPE")
+  rejects(catalog("class C(mut n: Int)\nrecord Bad(m: Mutex[C])"), "E_CAPABILITY")
+  rejects(catalog("record Bad(a: Atomic[String])"), "E_CAPABILITY")
+  rejects(catalog("record Dup(a: Int, a: Int)"), "E_DUPLICATE")
+  rejects(catalog("record Int(x: Int)"), "E_RESERVED_PRIMITIVE")
+}
+
+fn check_call_recursion() -> Unit / Mut {
+  let cat = success(catalog("fn f[T](x: T) -> T / {} = x\nfn g[T](x: T) -> T / {} = x"))
+  let same = Map[String, t.Ty].build { out => ignore(out.insert("T", .TVar("T"))) }
+  let grow = Map[String, t.Ty].build { out => ignore(out.insert("T", .TList(.TVar("T")))) }
+  let f = cap.create_call_graph()
+  let g = cap.create_call_graph()
+  cap.record_call_edge(f, "f", "f", same, [], false, diag.no_span())
+  cap.record_call_edge(f, "f", "g", grow, [], false, diag.no_span())
+  cap.record_call_edge(g, "g", "f", same, [], false, diag.no_span())
+  success(cap.check_expanding_call_recursion(cat, f))
+  success(cap.check_expanding_call_recursion(cat, g))
+  rejects(cap.check_expanding_call_recursion_all([(cat, f), (cat, g)]), "E_RECURSION")
+  let nested = success(catalog(r"
+    record N[A](a: A)
+    witness W[X] : Show for X where child: Show for X {}
+  "))
+  success(witness_cycle(nested, .TVar("A")))
+  rejects(witness_cycle(nested, .TList(.TVar("A"))), "E_RECURSION")
+}
+
+// N.show delegates to W.show, which dispatches through its where clause.
+fn witness_cycle(cat: t.Catalog, arg: t.Ty) -> Result[Unit, diag.Diag] / Mut {
+  let w = match cat.cat_witnesses.get("W") { .Some(wd) => wd, .None => panic("missing witness") }
+  let child = w.wd_where[0]
+  let cg = cap.create_call_graph()
+  let show = t.Req(t.IfaceRef("Show", []), .TNominal("N", [arg]))
+  let ev: annotations.Evidence = .Instance("Show", "W", [], [.Instance("Show", "N", [], [])])
+  cap.record_show_call(cg, "N.show", ev, show, w.wd_at)
+  cap.record_witness_call(cg, "W.show", annotations.Key(child.0, child.2), "show", child.1,
+                          Map[String, t.Ty].build { _ => unit }, [], child.2)
+  cap.check_expanding_call_recursion(cat, cg)
+}
+
+fn check_block_imports() -> Unit / Mut {
+  let programs = [
+    ("fn main() { ignore(nope); import extension Missing.*; unit }", "unbound identifier 'nope'"),
+    ("fn main() { f(); import extension Missing.*; fn f() = 1; unit }", "unknown extension bundle 'Missing'")
+  ]
+  programs.for_each(p => {
+    let file = success(parser.parse_file("imports.keel", p.0))
+    let lowered = success(desugar.desugar_file(file))
+    check(match checker.check_desugared(lowered) {
+      .Err(d) => d.code == "E_UNBOUND" && d.message == p.1,
+      .Ok(_) => false
+    }, "block import diagnostic order")
+  })
+}
+
+fn write_diag(d: diag.Diag) -> Result[Unit, String] / IO {
+  let at = d.locations[0].1
+  io.write_stdout_bytes("${d.code} ${at.line}:${at.col}[${at.start},${at.stop})\n".bytes())
+}
+
+// One stream per input, ending at the first failed stage. Read bytes so the
+// lexer sees invalid UTF-8 before any conversion to String.
+fn syntax_dump(path: String) -> Result[Unit, String] / IO {
+  let raw = io.read_file_bytes(path)?
+  let tokens = match lexer.lex_bytes(path, raw) {
+    .Ok(ts) => ts,
+    .Err(d) => return write_diag(d)
+  }
+  io.write_stdout_bytes(dump.dump_tokens(tokens).bytes())?
+  let file = match parser.parse_tokens(tokens) {
+    .Ok(parsed) => parsed,
+    .Err(d) => return write_diag(d)
+  }
+  io.write_stdout_bytes(dump.dump_file(file).bytes())?
+  match desugar.desugar_file(file) {
+    .Ok(lowered) => io.write_stdout_bytes(dump.dump_file(lowered).bytes()),
+    .Err(d) => write_diag(d)
+  }
+}
+
+fn member(name: String, value: String) -> String / {} =
+  "${json.quote(name)}:${json.quote(value)}"
+
+fn syntax_json(dump_text: String) -> String / {} =
+  "{\"ok\":true,\"dump\":${json.quote(dump_text)}}"
+
+fn single_json(req: json.Request, shared: Option[t.Catalog]) -> Result[String, diag.Diag] / {IO, Mut} {
+  let raw = match (req.source, req.file_path) {
+    (.Some(source), .None) => source.bytes(),
+    (.None, .Some(file)) => match io.read_file_bytes(file) {
+      .Ok(bytes) => bytes,
+      .Err(msg) => return .Err(diag.Diag("E_IO", msg, []))
+    },
+    _ => return .Err(diag.Diag("E_REQUEST", "expected either source or file_path", []))
+  }
+  let tokens = lexer.lex_bytes(req.source_name, raw)?
+  if req.op == "lex" { return .Ok(syntax_json(dump.dump_tokens(tokens))) }
+  let file = parser.parse_tokens(tokens)?
+  if req.op == "parse" { return .Ok(syntax_json(dump.dump_file(file))) }
+  let lowered = desugar.desugar_file(file)?
+  if req.op == "desugar" { return .Ok(syntax_json(dump.dump_file(lowered))) }
+  let checked = match shared {
+    .Some(_) => checker.check_with_prelude(lowered, shared)?,
+    .None => checker.check_desugared(lowered)?
+  }
+  let fns = ordered_map.sorted_map_entries(checked.chk_fn_effects)
+  let effects = fns.map(pair => member(pair.0, t.show_effs(pair.1))).join(",")
+  let returns = List[String].build { out =>
+    fns.for_each(pair => {
+      let ty = match checker.fn_return_type(checked, pair.0) {
+        .Some(value) => value,
+        .None => panic("missing checked return type for ${pair.0}")
+      }
+      out.push(member(pair.0, t.show_ty(ty)))
+    })
+  }
+  let hovers = ordered_map.sort_strings(
+    checked.chk_hovers.map(h => "${h.0.start}:${h.0.stop}:${h.1}")
+  ).map(s => json.quote(s)).join(",")
+  .Ok("{\"ok\":true,\"hovers\":[${hovers}],\"fn_effects\":{${effects}},\"fn_returns\":{${returns.join(",")}}}")
+}
+
+fn request_graph(req: json.Request) -> Result[graph.Graph, diag.Diag] / IO {
+  let kind: graph.RootKind = if req.lib { .RootLib } else { .RootEntry }
+  match (req.op, req.source, req.dir) {
+    ("check-test", .Some(source), .None) => return graph.single_file(req.source_name, source, .RootTestUnit),
+    ("check-test", _, _) => return .Err(diag.Diag("E_REQUEST", "expected test source", [])),
+    ("check-project", .Some(source), .None) => return graph.single_file(req.source_name, source, kind),
+    _ => ()
+  }
+  let dir = match req.dir {
+    .Some(value) => value,
+    .None if req.op == "check-self" => "compiler",
+    .None => return .Err(diag.Diag("E_REQUEST", "expected project dir", []))
+  }
+  graph.load_project(dir, kind, req.std_dir)
+}
+
+fn project_json(req: json.Request, shared: Option[t.Catalog]) -> Result[String, diag.Diag] / {IO, Mut} {
+  let mode: conformance.EntryMode = if req.cli { .CliMode } else { .EvalMode }
+  let g = request_graph(req)?
+  let project = match shared {
+    .Some(base) => checker.check_project_with_prelude(g, mode, req.entry, base)?,
+    .None => checker.check_project(g, mode, req.entry)?
+  }
+  let modules = ordered_map.sort_pairs(project.cp_modules.map(cm => {
+    let id = cm.cm_id
+    ("${id.md_pkg.pk_name}@${id.md_pkg.pk_version}::${id.md_path.join(".")}", cm)
+  }))
+  let pubs = modules.map(pair => member(pair.0, fp.pub_sig_digest(pair.1.cm_pub_sig))).join(",")
+  let internals = modules.map(pair => {
+    let pkg = pair.1.cm_id.md_pkg
+    member(pair.0, fp.internal_sig_digest(pkg.pk_name, pkg.pk_version, pair.1.cm_internal_sig))
+  }).join(",")
+  let entry = json.quote(project.cp_entry_symbol)
+  .Ok("{\"ok\":true,\"modules\":${modules.len},\"entry\":${entry},\"pub_sigs\":{${pubs}},\"internal_sigs\":{${internals}}}")
+}
+
+fn respond(shared: Option[t.Catalog], input: Result[json.Request, String]) -> Result[Unit, String] / {IO, Mut} {
+  let verdict: Result[String, diag.Diag] = match input {
+    .Err(msg) => .Err(diag.Diag("E_REQUEST", msg, [])),
+    .Ok(req) => match req.op {
+      "lex" => single_json(req, shared),
+      "parse" => single_json(req, shared),
+      "desugar" => single_json(req, shared),
+      "check-single" => single_json(req, shared),
+      "check-test" => project_json(req, shared),
+      "check-project" => project_json(req, shared),
+      "check-self" => project_json(req, shared),
+      "check-early-cutoff" => project_json(req, shared),
+      _ => .Err(diag.Diag("E_REQUEST", "unknown operation: ${req.op}", []))
+    }
+  }
+  let line = match verdict {
+    .Ok(value) => value,
+    .Err(d) => "{\"ok\":false,\"code\":${json.quote(d.code)},\"message\":${json.quote(d.message)}}"
+  }
+  io.write_stdout_bytes(line.concat("\n").bytes())
+}
+
+// One reply per request, including malformed JSON and failed checks. A file
+// can end with or without a newline, just like read_stdin_line.
+fn batch(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let shared: Option[t.Catalog] = match checker.check_desugared(ast.File(.None, .None, [], [])) {
+    .Ok(checked) => .Some(checked.chk_catalog.copy(cat_local_decls = Map[String, Unit].build { _ => unit })),
+    .Err(d) => return .Err(d.message)
+  }
+  if args.len == 2 {
+    let lines = text.split(io.read_file(args[1])?, 10)
+    let mut i = 0
+    while i < lines.len {
+      if i + 1 != lines.len || lines[i] != "" { respond(shared, json.parse(lines[i]))? }
+      i = i + 1
+    }
+    return .Ok(unit)
+  }
+  if args.len != 1 { return .Err("usage: --batch [FILE]") }
+  loop {
+    match io.read_stdin_line()? {
+      .Some(line) => respond(shared, json.parse(line))?,
+      .None => return .Ok(unit)
+    }
+  }
+}
+
+fn project_args(args: List[String]) -> Result[json.Request, String] / {} {
+  if args.len < 2 { return .Err("expected project directory") }
+  let mut req = json.defaults("check-project").copy(dir = .Some(args[1]))
+  let mut i = 2
+  while i < args.len {
+    let flag = args[i]
+    i = i + 1
+    match flag {
+      "--cli" => req = req.copy(cli = true),
+      "--lib" => req = req.copy(lib = true),
+      "--entry" if i < args.len => {
+        req = req.copy(entry = args[i])
+        i = i + 1
+      },
+      "--std-dir" if i < args.len => {
+        req = req.copy(std_dir = .Some(args[i]))
+        i = i + 1
+      },
+      _ => return .Err("invalid or incomplete project option: ${flag}")
+    }
+  }
+  .Ok(req)
+}
+
+fn nibble(c: Int) -> Int / {} {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  -1
+}
+
+fn parse_hex(raw: Bytes) -> Result[Bytes, String] / {} {
+  let mut hi = -1
+  let mut bad = false
+  let bytes = Bytes.build { out =>
+    let mut i = 0
+    while i < raw.len && !bad {
+      let c = raw[i]
+      if c != 32 && c != 9 && c != 10 && c != 13 {
+        let n = nibble(c)
+        if n < 0 { bad = true }
+        else if hi < 0 { hi = n }
+        else {
+          out.push_byte(hi * 16 + n)
+          hi = -1
+        }
+      }
+      i = i + 1
+    }
+  }
+  if bad || hi >= 0 { return .Err("invalid hexadecimal KMI1 input") }
+  .Ok(bytes)
+}
+
+fn read_kmi(arg: String, inline_hex: Bool) -> Result[Bytes, String] / IO {
+  if inline_hex {
+    match parse_hex(arg.bytes()) { .Ok(b) => return .Ok(b), .Err(_) => unit }
+  }
+  let raw = io.read_file_bytes(arg)?
+  if raw.len >= 4 && raw[0..<4] == b"KMI1" { return .Ok(raw) }
+  parse_hex(raw)
+}
+
+// KMI fragments carry neither an entry point nor a mode. Check the fragment
+// as a library without injecting any prelude definitions into the oracle input.
+fn kmi_program(arg: String) -> Result[ir.Program, String] / IO {
+  let frag = codec.decode_fragment(read_kmi(arg, true)?)?
+  .Ok(ir.Program(frag.frag_schemas, frag.frag_consts, frag.frag_functions, "", .EvalMode, .None))
+}
+
+fn lower_cli(g: graph.Graph, entry: String) -> Result[validator.Verified, String] / Mut {
+  let mods = MutList[(String, codec.Fragment)].new()
+  let (entry_sym, cli_ret) = checker.check_project_stream(g, .CliMode, entry, cm => {
+    mods.push((ir_link.module_id(cm), ir_link.lower_module(cm)?))
+    .Ok(unit)
+  })?
+  let ir_ret: Option[ir.CliRet] = match cli_ret {
+    .None => .None, .Some(.CliInt) => .Some(.CliInt), .Some(.CliUnit) => .Some(.CliUnit),
+    .Some(.CliResultUnitString) => .Some(.CliResultUnitString)
+  }
+  let linked = ir_link.link_modules(entry_sym, .CliMode, ir_ret, mods.snapshot())?
+  .Ok(linked.lk_verified)
+}
+
+fn validate_input(args: List[String]) -> Result[validator.Verified, String] / {IO, Mut} {
+  if args.len == 2 && args[0] == "--kmi-validate-bytes" {
+    return validator.validate_program(kmi_program(args[1])?)
+  }
+  if args.len != 3 { return .Err("expected --file PATH or --project DIR") }
+  if args[1] == "--file" { return ir_source.lower(args[2], io.read_file(args[2])?) }
+  if args[1] != "--project" { return .Err("expected --file PATH or --project DIR") }
+  let g = match graph.load_project(args[2], .RootEntry, .None) {
+    .Ok(v) => v, .Err(d) => return .Err(ir_link.diagnostics([d]))
+  }
+  lower_cli(g, "main")
+}
+
+fn ir_command(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  if args[0] == "--kmi-roundtrip" {
+    if args.len != 2 { return .Err("expected KMI1 path") }
+    let encoded = codec.roundtrip(read_kmi(args[1], false)?)?
+    return io.write_stdout_bytes(ir_json.hex(encoded).concat("\n").bytes())
+  }
+  if args[0] == "--dump-ir-json" && args.len == 3 && args[1] == "--kmi" {
+    // Preserve malformed SSA for differential testing of rejection cases.
+    return io.write_stdout_bytes(ir_json.program(kmi_program(args[2])?).concat("\n").bytes())
+  }
+  let result = validate_input(args)
+  if args[0] == "--dump-ir" {
+    return io.write_stdout_bytes(ir_dump.dump_program(validator.program(result?)).bytes())
+  }
+  if args[0] == "--dump-ir-json" {
+    return io.write_stdout_bytes(ir_json.program_verified(validator.program(result?)).concat("\n").bytes())
+  }
+  let line = match result {
+    .Ok(v) => "{\"ok\":true,\"digest\":${json.quote(validator.digest(v))}}",
+    .Err(msg) => "{\"ok\":false,\"error\":${json.quote(msg)}}"
+  }
+  io.write_stdout_bytes(line.concat("\n").bytes())
+}
+
+// As in the Stage 0 driver, a plain --emit-llvm file keeps its unqualified
+// symbols and Eval mode. Native executables and projects use the CLI ABI.
+fn emit_input(kind: String, path: String, cli: Bool, entry: String,
+              std_dir: Option[String]) -> Result[(validator.Verified, String), String] / {IO, Mut} {
+  if kind == "--file" && !cli {
+    let v = ir_source.lower(path, io.read_file(path)?)?
+    let p = validator.program(v)
+    if entry == p.entry_name { return .Ok((v, "")) }
+    let verified = validator.validate_program(p.copy(entry_name = entry))?
+    return .Ok((verified, ""))
+  }
+  // RootEntry selects the module declared in keel.toml. The entry option
+  // names a function within that module.
+  let input = if kind == "--project" {
+    graph.load_project(path, .RootEntry, std_dir)
+  } else {
+    graph.single_file(path, io.read_file(path)?, .RootEntry)
+  }
+  let g = match input {
+    .Ok(value) => value, .Err(d) => return .Err(ir_link.diagnostics([d]))
+  }
+  let root = if kind == "--project" { g.mg_root_pkg.pk_root } else { "" }
+  .Ok((lower_cli(g, entry)?, root))
+}
+
+fn emit_command(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let native = args[0] == "--emit-native"
+  let usage = "usage: (--emit-llvm OUT.ll | --emit-native OUT [--runtime-dir DIR]) (--file PATH | --project DIR) [--target native|wasm32-wasip1] [--cli] [--entry NAME] [--std-dir DIR]"
+  if args.len < 4 || args[1] == "" { return .Err(usage) }
+  let mut kind = ""
+  let mut path = ""
+  let mut entry = "main"
+  let mut cli = native
+  let mut cfg = llvm_abi.native64()
+  let mut std_dir: Option[String] = .None
+  let mut runtime_dir: Option[String] = .None
+  let mut i = 2
+  while i < args.len {
+    let flag = args[i]
+    i = i + 1
+    if flag == "--cli" {
+      cli = true
+    } else {
+      if i == args.len || args[i] == "" { return .Err(usage) }
+      let value = args[i]
+      i = i + 1
+      match flag {
+        "--file" if kind == "" => { kind = flag; path = value },
+        "--project" if kind == "" => { kind = flag; path = value },
+        "--entry" => entry = value,
+        "--std-dir" => std_dir = .Some(value),
+        "--runtime-dir" if native => runtime_dir = .Some(value),
+        "--target" => cfg = match value {
+          "native" => llvm_abi.native64(),
+          "wasm32-wasip1" => llvm_abi.wasm32_wasi(),
+          _ => return .Err("unsupported LLVM target: ${value} (expected native or wasm32-wasip1)")
+        },
+        _ => return .Err(usage)
+      }
+    }
+  }
+  if kind == "" { return .Err(usage) }
+  let (program, root) = emit_input(kind, path, cli, entry, std_dir)?
+  let ll = llvm_emit.emit_program_bytes_with_root(cfg, program, root)
+  if native { return llvm_native.compile_native_bytes(cfg, ll, args[1], runtime_dir) }
+  llvm_native.emit_ll_bytes(args[1], ll)
+}
+
+fn reject_ir(p: ir.Program, label: String) -> Unit / Mut {
+  match validator.validate_program(p) {
+    .Ok(_) => panic("validator accepted ${label}"), .Err(_) => unit
+  }
+}
+
+// Pin both directions. Changing the order of the freeze and suspension,
+// or wrapping T once on the witness back edge, must flip the verdict.
+fn scoped_program(suspend_first: Bool) -> ir.Program / {} {
+  let at = diag.no_span()
+  let make = ir.Instr(0, .TScopedMut(.TBytes), .BuilderNew, [], at)
+  let channel = ir.Instr(1, .TChannel(.TInt), .ChannelOp("new"), [], at)
+  let recv = ir.Instr(2, .TOption(.TInt), .ChannelOp("recv"), [1], at)
+  let freeze = ir.Instr(3, .TBytes, .BuilderFreeze, [0], at)
+  let code = if suspend_first { [make, channel, recv, freeze] } else { [make, channel, freeze, recv] }
+  let block = ir.Block(0, [], code, .Return(3))
+  let f = ir.Func("main", [], [], .TBytes, .Some(["Async"]), ["Async"], 0, [block], false)
+  ir.Program([], [], [f], "main", .EvalMode, .None)
+}
+
+fn witness_program(expands: Bool) -> ir.Program / {} {
+  let at = diag.no_span()
+  let ev = ir.IrTy.TEvidence("K")
+  let tvar = ir.IrTy.TVar("T")
+  let next = if expands { 3 } else { 1 }
+  let start = ir.Block(0, [(0, ev), (1, tvar), (2, ir.IrTy.TBool)],
+    [ir.Instr(3, .TList(tvar), .ListMake, [1], at)], .Branch(2, ir.Edge(1, []), ir.Edge(2, [])))
+  let recur = ir.Block(1, [], [
+    ir.Instr(4, .TBool, .Lit(.LBool(false)), [], at),
+    ir.Instr(5, .TUnit, .CallWitness("m"), [0, 0, next, 4], at)
+  ], .Return(5))
+  let done = ir.Block(2, [], [ir.Instr(6, .TUnit, .Lit(.LUnit), [], at)], .Return(6))
+  let method = ir.Func("KImpl.m", [], [ev, tvar, ir.IrTy.TBool], .TUnit, .Some([]), [], 0,
+    [start, recur, done], false)
+  let caller = ir.Block(0, [], [
+    ir.Instr(0, ev, .EvidenceMake("KImpl"), [], at),
+    ir.Instr(1, .TInt, .Lit(.LInt(1)), [], at),
+    ir.Instr(2, .TBool, .Lit(.LBool(true)), [], at),
+    ir.Instr(3, .TUnit, .CallWitness("m"), [0, 0, 1, 2], at)
+  ], .Return(3))
+  let f = ir.Func("main", [], [], .TUnit, .Some([]), [], 0, [caller], false)
+  ir.Program([], [], [f, method], "main", .EvalMode, .None)
+}
+
+fn check_ir() -> Result[Unit, String] / {IO, Mut} {
+  let v = ir_source.lower("smoke.keel", "fn main() -> Int / {} = 42")?
+  let p = validator.program(v)
+  check_llvm(v)
+  let canonical = ir_dump.dump_program(p)
+  // BLAKE2b-256 of the Stage 0 dump including the prelude and final LF.
+  check(validator.digest(v) == "a58852d7b85391502ba2f4f6ce86b34d21cfeb0aa45f45c0f806e2dab2bffa7b" &&
+    validator.digest(v) == lib.blake256.hash_string(canonical), "canonical IR digest")
+  let frag = codec.Fragment(p.schemas, p.consts, p.functions, .None)
+  let data = codec.encode("smoke", "smoke.keel", frag)?
+  check(codec.decode("smoke", "smoke.keel", data)? == frag, "KMI1 decode")
+  let golden = read_kmi("test/fixtures/golden_kmi_v1.hex", false)?
+  check(codec.encode_fragment(codec.decode_fragment(golden)?)? == golden, "KMI1 golden wire format")
+  match codec.decode_fragment(golden[0..<golden.len - 1]) {
+    .Ok(_) => panic("KMI1 accepted truncated checksum"), .Err(_) => unit
+  }
+  let main_fn = p.functions[0]
+  let b = main_fn.blocks[0]
+  let ins = b.code[0]
+  let bad_use = b.copy(term = .Return(99))
+  reject_ir(p.copy(functions = [main_fn.copy(blocks = [bad_use])]), "undefined SSA value")
+  let bad_type = b.copy(code = [ins.copy(ty = .TBool)])
+  reject_ir(p.copy(functions = [main_fn.copy(blocks = [bad_type])]), "wrong literal type")
+  let msg = ir.Instr(1, .TString, .Lit(.LString("test")), [], diag.no_span())
+  let trace = ir.Instr(2, .TUnit, .Trace, [msg.dst], diag.no_span())
+  let impure = b.copy(code = [ins, msg, trace])
+  reject_ir(p.copy(functions = [main_fn.copy(blocks = [impure])]), "unreported IO effect")
+  let traced = main_fn.copy(effects = ["IO"], declared = .Some(["IO"]), blocks = [impure])
+  ignore(validator.validate_program(p.copy(functions = [traced]))?)
+  let before_def = b.copy(code = [ins, trace, msg])
+  reject_ir(p.copy(functions = [traced.copy(blocks = [before_def])]), "use before definition")
+  ignore(validator.validate_program(scoped_program(false))?)
+  reject_ir(scoped_program(true), "scoped use across suspension")
+  ignore(validator.validate_program(witness_program(false))?)
+  reject_ir(witness_program(true), "expanding witness recursion")
+  let locked = ir_source.lower("lock.keel",
+    "fn main() -> Result[Int, String] / IO = io.with_file_lock(\"p\", () => 1)")?
+  let mut defers = 0
+  let mut unlocks = 0
+  validator.program(locked).functions.for_each(f => f.blocks.for_each(block => {
+    block.code.for_each(i => match i.op {
+      .IoOp("file_unlock") => unlocks = unlocks + 1,
+      .DeferPush => defers = defers + 1,
+      _ => unit
+    })
+  }))
+  check(defers == 1 && unlocks == 1, "file lock cleanup")
+  check(success(ir_export.default_c_prefix(.None, .Some("lib_Keel_test"))) == "klib_keel_test", "ABI prefix")
+  let library = success(graph.single_file("library.keel",
+    "pub fn size(data: Bytes, data_len: Int) -> Int / {} = data.len + data_len\npub fn id[T](x: T) -> T / {} = x",
+    .RootLib))
+  let cp = success(checker.check_project(library, .EvalMode, "main"))
+  let verified = ir_source.lower_lib_project(cp)?
+  let manifest = success(ir_export.collect(.TargetC, "demo", cp, verified))
+  check(manifest.em_exports.len == 1 && manifest.em_skipped.len == 1 &&
+    manifest.em_exports[0].ef_params[1].ep_c_name == "p_data_len", "export buffer name collision")
+  let fragment = ir_export.export_module(cp.cp_modules[0])?
+  let linked = ir_link.link_fragments("", .EvalMode, .None, [fragment])?
+  check(ir_dump.dump_program(linked) == ir_dump.dump_program(validator.program(verified)), "library linking")
+  match ir_link.link_modules("", .EvalMode, .None, [("lib", fragment), ("lib", fragment)]) {
+    .Ok(_) => panic("duplicate module id"), .Err(_) => unit
+  }
+  .Ok(unit)
+}
+
+fn check_llvm(v: validator.Verified) -> Unit / Mut {
+  let native = llvm_emit.emit_program(llvm_abi.native64(), v)
+  let wasm = llvm_emit.emit_program(llvm_abi.wasm32_wasi(), v)
+  let host_lines = text.split(native, 10)
+  let wasm_lines = text.split(wasm, 10)
+  let triple = "target triple = \"wasm32-wasip1\""
+  check(!ir_rules.has(host_lines, triple) &&
+    ir_rules.has(host_lines, "define i32 @main(i32 %argc, ptr %argv) {"), "native LLVM entry")
+  check(ir_rules.has(wasm_lines, triple) &&
+    ir_rules.has(wasm_lines, "define i32 @__main_argc_argv(i32 %argc, ptr %argv) {"), "WASI LLVM entry")
+  check(native == llvm_emit.emit_program(llvm_abi.native64(), v), "deterministic LLVM output")
+}
+
+// KEEL_RT_JSON preserves each stream write separately. For an invalid UTF-8
+// event the native runtime escapes every non-ASCII byte as a JSON code unit.
+fn event_json(raw: Bytes) -> String / {} {
+  let valid = match raw.to_string() { .Ok(_) => true, .Err(_) => false }
+  let digits = b"0123456789abcdef"
+  text.decode(Bytes.build { out =>
+    out.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      if c < 32 || (!valid && c >= 128) {
+        out.push_string("\\u00")
+        out.push_byte(digits[c >>> 4])
+        out.push_byte(digits[c & 15])
+      } else {
+        if c == 34 || c == 92 { out.push_byte(92) }
+        out.push_byte(c)
+      }
+      i = i + 1
+    }
+    out.push_byte(34)
+  })
+}
+
+fn location(at: diag.Span) -> String / {} =
+  "{\"source\":${json.quote(at.source)},\"start\":${at.start},\"stop\":${at.stop},\"line\":${at.line},\"col\":${at.col}}"
+
+fn eval_json(outcome: evaluator.EvalOutcome) -> String / Mut {
+  let prefix = match outcome.result {
+    .Ok(x) => "{\"status\":\"ok\",\"value\":${json.quote(ev.show_value(x))}",
+    .Err(e) => {
+      let rest = e.suppressed.map(p => "[${json.quote(p.0)},${location(p.1)}]").join(",")
+      let detail = "{\"primary\":${json.quote(e.primary)},\"at\":${location(e.at)},\"suppressed\":[${rest}]}"
+      "{\"status\":\"panic\",\"failure\":${detail}"
+    }
+  }
+  let events = outcome.output.map(p => "[${json.quote(p.0)},${event_json(p.1)}]").join(",")
+  let log = outcome.trace_log.map(json.quote).join(",")
+  "${prefix},\"trace\":[${log}],\"output\":[${events}],\"dbg\":[]}\n"
+}
+
+fn eval_input(kind: String, path: String, entry: String) -> Result[(validator.Verified, String), String] / {IO, Mut} {
+  if kind == "--file" {
+    let v = ir_source.lower(path, io.read_file(path)?)?
+    return .Ok((v, entry))
+  }
+  let g = match graph.load_project(path, .RootEntry, .None) {
+    .Ok(x) => x, .Err(d) => return .Err(ir_link.diagnostics([d]))
+  }
+  let cp = match checker.check_project(g, .EvalMode, entry) {
+    .Ok(x) => x, .Err(d) => return .Err(ir_link.diagnostics([d]))
+  }
+  .Ok((ir_source.lower_project(cp)?, cp.cp_entry_symbol))
+}
+
+fn call_depth(s: String) -> Result[Int, String] / {} {
+  let raw = s.bytes()
+  let mut n = 0
+  let mut i = 0
+  while i < raw.len {
+    let c = raw[i]
+    if c < 48 || c > 57 || n > 922337203685477580 ||
+        (n == 922337203685477580 && c > 55) { return .Err("invalid call depth") }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n == 0 { return .Err("invalid call depth") }
+  .Ok(n)
+}
+
+fn run_eval(args: List[String]) -> Result[Unit, String] / {IO, Async, Mut} {
+  let usage = "usage: --run-eval [--json] (--file PATH | --project DIR) [--entry NAME] [--max-call-depth N]"
+  let mut entry = "main"
+  let mut depth = 4096
+  let mut capture = false
+  let mut kind = ""
+  let mut path = ""
+  let mut i = 1
+  while i < args.len {
+    let flag = args[i]
+    i = i + 1
+    if flag == "--json" {
+      capture = true
+    } else {
+      if i == args.len { return .Err(usage) }
+      if (flag == "--file" || flag == "--project") && kind == "" {
+        kind = flag
+        path = args[i]
+      } else if flag == "--entry" {
+        entry = args[i]
+      } else if flag == "--max-call-depth" {
+        depth = call_depth(args[i])?
+      } else { return .Err(usage) }
+      i = i + 1
+    }
+  }
+  if kind == "" || entry == "" { return .Err(usage) }
+  let (verified, target) = eval_input(kind, path, entry)?
+  let outcome = await evaluator.observe(verified, target, [], depth, capture)
+  match outcome.ctfe_error { .Some(msg) => return .Err(msg), .None => unit }
+  if capture { return io.write_stdout_bytes(eval_json(outcome).bytes()) }
+  match outcome.result {
+    .Err(e) => {
+      let rest = e.suppressed.map(p => "\nsuppressed: ".concat(p.0)).join("")
+      .Err(e.primary.concat(rest))
+    },
+    .Ok(x) => {
+      let log = outcome.trace_log.map(s => ev.show_value(ev.Value.VString(s))).join(", ")
+      io.write_stdout_bytes("value: ${ev.show_value(x)}\ntrace: [${log}]\n".bytes())
+    }
+  }
+}
+
+// Four entry steps, 3331 iterations of three steps, then two literals and
+// the return. Adding one literal makes the terminator cross the fuel limit.
+fn fuel_fixture(extra: Bool) -> Result[validator.Verified, String] / Mut {
+  let at = diag.Span("budget.keel", 0, 1, 1, 1)
+  let start = ir.Block(0, [], [
+    ir.Instr(0, .TInt, .Lit(.LInt(3331)), [], at),
+    ir.Instr(1, .TInt, .Lit(.LInt(1)), [], at),
+    ir.Instr(2, .TInt, .Lit(.LInt(0)), [], at)
+  ], .Goto(ir.Edge(1, [0])))
+  let count = ir.Block(1, [(3, .TInt)], [
+    ir.Instr(4, .TInt, .Binary("-"), [3, 1], at),
+    ir.Instr(5, .TBool, .Binary(">"), [4, 2], at)
+  ], .Branch(5, ir.Edge(1, [4]), ir.Edge(2, [])))
+  let code = List[ir.Instr].build { out =>
+    out.push(ir.Instr(6, .TInt, .Lit(.LInt(0)), [], at))
+    out.push(ir.Instr(7, .TInt, .Lit(.LInt(42)), [], at))
+    if extra { out.push(ir.Instr(8, .TUnit, .Lit(.LUnit), [], at)) }
+  }
+  let finish = ir.Block(2, [], code, .Return(7))
+  let f = ir.Func("main", [], [], .TInt, .Some([]), [], 0, [start, count, finish], false)
+  validator.validate_program(ir.Program([], [], [f], "main", .EvalMode, .None))
+}
+
+fn check_eval() -> Result[Unit, String] / {IO, Async, Mut} {
+  let amount = ctfe.eval_const(fuel_fixture(false)?, "main")?
+  check(ev.show_value(amount) == "42", "CTFE 10000 steps")
+  match ctfe.eval_const(fuel_fixture(true)?, "main") {
+    .Err("constant evaluation step budget exceeded") => unit, _ => panic("CTFE step bound")
+  }
+  let rec_src = "fn deep(n: Int) -> Int = if n == 0 { 1 } else { 1 + deep(n - 1) }\n"
+  let depth = ir_source.lower("depth.keel", rec_src.concat(
+    "fn main() -> Int = deep(62)\nfn deeper() -> Int = deep(63)"))?
+  check(ev.show_value(ctfe.eval_const(depth, "main")?) == "63", "CTFE 64 frames")
+  match ctfe.eval_const(depth, "deeper") {
+    .Err("constant evaluation call depth budget exceeded") => unit, _ => panic("CTFE depth bound")
+  }
+  let src = "const A: Int = B + 2\nconst B: Int = 40\nfn main() -> Int / IO { defer { trace(\"end\") }; trace(\"start\"); A }"
+  let verified = ir_source.lower("eval.keel", src)?
+  let outcome = await evaluator.eval_program(verified)
+  check(outcome.trace_log == ["start", "end"], "evaluation trace order")
+  match outcome.result { .Ok(.VInt(42)) => unit, _ => panic("constant resolution") }
+  // A payload read back by Float.to_bits must not be canonicalized to the
+  // host's default NaN during decoding.
+  let at = diag.no_span()
+  let bits = 0x7ff8000000000123
+  let readback = ir.Block(0, [], [
+    ir.Instr(0, .TFloat, .Lit(.LFloat(bits)), [], at),
+    ir.Instr(1, .TInt, .IntOp("to_bits"), [0], at)
+  ], .Return(1))
+  let f = ir.Func("main", [], [], .TInt, .Some([]), [], 0, [readback], false)
+  let nan = validator.validate_program(ir.Program([], [], [f], "main", .EvalMode, .None))?
+  check(ev.int_arg(ctfe.eval_const(nan, "main")?) == bits, "CTFE NaN payload")
+  let tasks = ir_source.lower("tasks.keel", r#"fn main() -> Bool / {Async, IO, Mut} {
+    let block = Channel[Int].new()
+    let child = await async.spawn {
+      defer { trace("cleanup"); panic("secondary") }
+      ignore(await block.recv())
+    }
+    child.cancel()
+    match await child.join() {
+      .Err(f) => f.primary == "cancelled" && f.suppressed == ["secondary"],
+      .Ok(_) => false
+    }
+  }"#)?
+  let joined = await evaluator.eval_program(tasks)
+  check(joined.trace_log == ["cleanup"], "cancelled task cleanup")
+  match joined.result { .Ok(.VBool(true)) => unit, _ => panic("cancelled task failure") }
+  .Ok(unit)
+}
+
+// Keep the bootstrap driver on its streaming, root-relative lowering path.
+// Consume flag values here so an output or input named like a flag is harmless.
+fn bootstrap_emit(args: List[String]) -> Bool / {} {
+  let mut i = 2
+  while i < args.len {
+    match args[i] {
+      "--cli" => i = i + 1,
+      "--file" => i = i + 2,
+      "--project" => i = i + 2,
+      "--entry" => i = i + 2,
+      "--std-dir" => i = i + 2,
+      "--runtime-dir" if args[0] == "--emit-native" => i = i + 2,
+      "--target" => i = i + 2,
+      _ => return false
+    }
+  }
+  true
+}
+
+fn bootstrap(args: List[String]) -> Result[Unit, String] / {IO, Mut, Async} {
+  if args.len > 0 {
+    if args[0] == "--emit-llvm" || args[0] == "--emit-native" { return emit_command(args) }
+    if args[0] == "--run-eval" { return await run_eval(args) }
+    if args[0] == "--dump-ir" || args[0] == "--validate-ir" || args[0] == "--dump-ir-json" ||
+       args[0] == "--kmi-roundtrip" || args[0] == "--kmi-validate-bytes" { return ir_command(args) }
+    if args[0] == "--batch" { return batch(args) }
+    if args[0] == "--check-project" { return respond(.None, project_args(args)) }
+    if args[0] == "--check-single" {
+      if args.len != 3 { return respond(.None, .Err("expected source name and file path")) }
+      let req = json.defaults("check-single").copy(source_name = args[1], file_path = .Some(args[2]))
+      return respond(.None, .Ok(req))
+    }
+    if args[0] != "--syntax-dump" || args.len < 2 {
+      return .Err("usage: (--emit-llvm OUT.ll | --emit-native OUT) (--file PATH|--project DIR) [--target native|wasm32-wasip1] | --run-eval [--json] (--file PATH|--project DIR) [--entry NAME] [--max-call-depth N] | --syntax-dump FILE... | --check-single NAME FILE | --check-project DIR [--cli] [--entry NAME] [--lib] [--std-dir DIR] | --batch [FILE] | (--dump-ir|--validate-ir|--dump-ir-json) (--file PATH|--project DIR) | --dump-ir-json --kmi PATH | --kmi-roundtrip PATH | --kmi-validate-bytes HEX_OR_FILE")
+    }
+    let mut i = 1
+    while i < args.len {
+      syntax_dump(args[i])?
+      io.write_stdout_bytes(b"===\n")?
+      i = i + 1
+    }
+    return .Ok(unit)
+  }
+  check_hashes()
+  check_floats()
+  check_symbols()
+  check_diagnostics()
+  check_order()
+  check_queries()
+  check_syntax()
+  check_types()
+  check_annotations()
+  check_signatures()
+  check_capabilities()
+  check_call_recursion()
+  check_block_imports()
+  check_ir()?
+  let eval_checks = await check_eval()
+  eval_checks?
+  check_graphs()
+}
+
+// CliInt propagates the child process exit status, including usage errors.
+fn main(args: List[String]) -> Int / {IO, Mut, Async} {
+  let harness = args.len == 0 || match args[0] {
+    "--emit-llvm" => bootstrap_emit(args),
+    "--emit-native" => bootstrap_emit(args),
+    "--dump-ir" => args.len == 3 && (args[1] == "--file" || args[1] == "--project"),
+    "--batch" => true,
+    "--syntax-dump" => true,
+    "--check-single" => true,
+    "--check-project" => true,
+    "--run-eval" => true,
+    "--validate-ir" => true,
+    "--dump-ir-json" => args.len == 3 && (args[1] == "--kmi" || args[1] == "--file" || args[1] == "--project"),
+    "--kmi-roundtrip" => true,
+    "--kmi-validate-bytes" => true,
+    _ => false
+  }
+  if harness {
+    let result = await bootstrap(args)
+    return match result { .Ok(_) => 0, .Err(e) => { ignore(io.eprintln(e)); 1 } }
+  }
+  let status = await cli_main.dispatch(args)
+  match status { .Ok(code) => code, .Err(e) => { ignore(io.eprintln(e)); 1 } }
+}

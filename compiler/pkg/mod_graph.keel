@@ -1,0 +1,709 @@
+package keel_compiler version "1.0.0"
+module pkg.mod_graph
+
+import package std module path
+import module support.diag
+import module syntax.ast
+import module syntax.lexer
+import module syntax.parser
+import module pkg.manifest
+import module pkg.git_validate as gv
+import module pkg.paths
+import module pkg.resolved_graph as rg
+import module pkg.text
+
+pub record PkgId(pk_name: String, pk_version: String, pk_root: String)
+pub record ModId(md_pkg: PkgId, md_path: List[String])
+pub record ModUnit(mu_id: ModId, mu_file: String, mu_source: String,
+                   mu_ast: ast.File, mu_deps: List[ModId])
+pub enum RootKind { RootEntry, RootLib, RootTestUnit, RootTestIntegration }
+pub record Graph(mg_root_pkg: PkgId, mg_root_mod: ModId,
+                 mg_root_kind: RootKind, mg_order: List[ModUnit])
+pub record Targets(has_lib: Bool, has_bin: Bool, lib_file: String, entry_file: String)
+
+pub fn canonical_path(p: String) -> Result[String, diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  .Ok(paths.canonical(paths.resolve(cwd, p)))
+}
+
+fn is_regular_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn discover_workspace(start: String) -> Result[Option[String], diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  let resolved = paths.resolve(cwd, start)
+  let mut dir = if is_regular_file(resolved) { paths.parent(resolved) } else { resolved }
+  let mut steps = 0
+  while steps < 256 {
+    let cand = path.join(dir, "keel.toml")
+    if is_regular_file(cand) { return .Ok(.Some(cand)) }
+    let next = paths.parent(dir)
+    if next == dir { return .Ok(.None) }
+    dir = next
+    steps = steps + 1
+  }
+  .Ok(.None)
+}
+
+pub fn sanitize_pkg_ident(raw: String) -> String / {} {
+  let b = raw.bytes()
+  if b.len == 0 { return "_" }
+  let out = Bytes.build { buf =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+      buf.push_byte(if ok { c } else { 95 })
+      i = i + 1
+    }
+  }
+  let s = text.decode(out)
+  let sb = s.bytes()
+  if sb.len > 0 && sb[0] >= 48 && sb[0] <= 57 { "_".concat(s) } else { s }
+}
+
+pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, diag.Diag] / IO {
+  let src = paths.resolve(root, info.src_dir)
+  let lib_file = path.join(src, info.lib.join("/").concat(".keel"))
+  let entry_file = path.join(src, info.entry.join("/").concat(".keel"))
+  let has_lib = is_regular_file(lib_file)
+  let has_bin = is_regular_file(entry_file)
+  if info.has_explicit_lib && !has_lib {
+    return .Err(diag.Diag("E_NO_ENTRY", "explicit lib module is missing: ${lib_file}", []))
+  }
+  if info.has_explicit_entry && !has_bin {
+    return .Err(diag.Diag("E_NO_ENTRY", "explicit entry module is missing: ${entry_file}", []))
+  }
+  .Ok(Targets(has_lib, has_bin, lib_file, entry_file))
+}
+
+pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} {
+  let (dir, stem) = paths.single(source)
+  let pkg = PkgId("<single>", "0.0.0", dir)
+  let id = ModId(pkg, [stem])
+  let file = parser.parse_file(source, text)?
+  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [])]))
+}
+
+fn add_import(out: scoped mut List[ast.ImportDecl], imp: ast.ImportDecl) -> Unit / {} =
+  match imp.imp_kind {
+    .ImpExtension(_, _) => (),
+    .ImpModule(_, _) => out.push(imp),
+    .ImpPackage(_, _, _, _) => out.push(imp)
+  }
+
+fn statements(out: scoped mut List[ast.ImportDecl], body: List[ast.Stmt]) -> Unit / {} =
+  body.for_each(stmt => match stmt {
+    .SImport(imp) => add_import(out, imp),
+    .SLet(_, _, _, value, _) => expression(out, value),
+    .SLocalFn(f) => expression(out, f.fn_body),
+    .SDefer(body, _) => expression(out, body),
+    .SUse(_, rhs, _) => expression(out, rhs),
+    .SExpr(e) => expression(out, e)
+  })
+
+fn optional(out: scoped mut List[ast.ImportDecl], e: Option[ast.Expr]) -> Unit / {} =
+  match e { .None => (), .Some(x) => expression(out, x) }
+
+fn expression(out: scoped mut List[ast.ImportDecl], e: ast.Expr) -> Unit / {} =
+  match e.node {
+    .ELit(_) => (),
+    .EVar(_) => (),
+    .EContinue => (),
+    .ETuple(xs) => xs.for_each(x => expression(out, x)),
+    .ETemplate(xs) => xs.for_each(x => expression(out, x)),
+    .EList(xs) => xs.for_each(x => expression(out, x)),
+    .EShow(x) => expression(out, x),
+    .ETupleProj(x, _) => expression(out, x),
+    .EUnary(_, x) => expression(out, x),
+    .EAwait(x) => expression(out, x),
+    .ETry(x) => expression(out, x),
+    .EField(x, _) => expression(out, x),
+    .EUnsafe(x) => expression(out, x),
+    .ERecover(x) => expression(out, x),
+    .ELoop(x) => expression(out, x),
+    .EVariant(_, _, args) => match args {
+      .Some(xs) => xs.for_each(x => expression(out, x)),
+      .None => ()
+    },
+    .EBinary(_, a, b) => { expression(out, a); expression(out, b) },
+    .EAssign(a, b) => { expression(out, a); expression(out, b) },
+    .EIndex(a, b) => { expression(out, a); expression(out, b) },
+    .ECall(callee, _, args) => {
+      expression(out, callee)
+      args.for_each(arg => match arg {
+        .ArgExpr(x) => expression(out, x),
+        .ArgUsing(_, _, _) => ()
+      })
+    },
+    .ECopy(base, updates) => {
+      expression(out, base)
+      updates.for_each(field => expression(out, field.1))
+    },
+    .ETrailing(target, _, body) => { expression(out, target); statements(out, body) },
+    .ELambda(_, body) => expression(out, body),
+    .EBlock(body) => statements(out, body),
+    .EIf(cond, yes, no) => { expression(out, cond); expression(out, yes); optional(out, no) },
+    .EWhile(cond, body) => { expression(out, cond); expression(out, body) },
+    .EBreak(value) => optional(out, value),
+    .EReturn(value) => optional(out, value),
+    .EMatch(value, arms) => {
+      expression(out, value)
+      arms.for_each(arm => {
+        optional(out, arm.arm_guard)
+        expression(out, arm.arm_body)
+      })
+    }
+  }
+
+fn methods(out: scoped mut List[ast.ImportDecl], fns: List[ast.FnDecl]) -> Unit / {} =
+  fns.for_each(f => expression(out, f.fn_body))
+
+// Every occurrence contributes a dependency, even repeated imports in
+// distinct blocks. Extension imports introduce no module edge.
+pub fn collect_imports(file: ast.File) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out =>
+    file.f_imports.for_each(imp => add_import(out, imp))
+    file.f_decls.for_each(decl => match decl {
+      .DFn(f) => expression(out, f.fn_body),
+      .DConst(_, _, _, _, value, _) => expression(out, value),
+      .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+      .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+      .DEnum(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+      .DWitness(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+      .DExtension(_, _, _, _, _, fs, _) => methods(out, fs),
+      .DInterface(_, _, _, _, _, _) => (),
+      .DConstraint(_, _, _, _, _, _, _) => ()
+    })
+  }
+
+record Package(id: PkgId, root: String, src: String, info: manifest.Manifest,
+               children: Map[String, PkgId])
+record Catalog(packages: Map[String, Package], win: Bool, overlays: Map[String, String])
+
+fn label(pkg: PkgId) -> String / {} = "${pkg.pk_name}@${pkg.pk_version}"
+
+fn frame(active: scoped mut List[(String, String)], i: Int) -> (String, String) / {} =
+  match active.get(i) {
+    .Some(item) => item,
+    .None => panic("invalid dependency stack index")
+  }
+
+// Each traversal keeps the current path separate from the finished nodes.
+// Include the full route to the repeated node in the diagnostic.
+fn check_cycle(active: scoped mut List[(String, String)], key: String,
+               name: String, kind: String) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < active.len {
+    if frame(active, i).0 == key {
+      let route = List[String].build { labels =>
+        let mut j = 0
+        while j < active.len {
+          labels.push(frame(active, j).1)
+          j = j + 1
+        }
+        labels.push(name)
+      }
+      return .Err(diag.Diag("E_IMPORT_CYCLE", "${kind} cycle: ${route.join(" -> ")}", []))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn dependency_file(cwd: String, root: String, pkg_key: String, std_dir: Option[String],
+                   resolved: Option[rg.ResolvedGraph], include_dev: Bool,
+                   orig_key: Option[String], is_integration: Bool,
+                   name: String, dep: manifest.Dependency) -> Result[(String, Option[(String, String)]), diag.Diag] / IO {
+  let resolved_target: Option[rg.ResolvedPkg] = match resolved {
+    .None => .None,
+    .Some(g) => {
+      let lookup_root = match orig_key {
+        .Some(ok) if is_integration => ok,
+        _ => pkg_key
+      }
+      match rg.find_by_root(g, paths.canonical, lookup_root) {
+        .None => .None,
+        .Some(parent_rp) => rg.find_dep(g, include_dev || is_integration, parent_rp.rp_id, name)
+      }
+    }
+  }
+  match resolved_target {
+    .Some(rp) => .Ok((path.join(rp.rp_root, "keel.toml"), .Some((rp.rp_name, rp.rp_version)))),
+    .None => match dep.source {
+      .Local(raw) => .Ok((paths.manifest_file(paths.resolve(root, raw), true), .None)),
+      .Builtin("std") => {
+        let f = paths.builtin_std(cwd, std_dir)?
+        .Ok((f, .None))
+      },
+      .Builtin(other) => .Err(diag.Diag("E_IMPORT", "unknown builtin package ${other}", [])),
+      .Git(git) => .Err(diag.Diag("E_LOCK_MISSING",
+        "git dependency ${name} (${gv.redact_url(git.canonical_url)}) requires a resolved keel.lock; run keel --project <path> --lock",
+        [("dependency", dep.at)]))
+    }
+  }
+}
+
+// Validate every regular manifest dependency before opening any module,
+// including dependencies which no source file happens to import.
+fn visit_package(cwd: String, file: String, std_dir: Option[String],
+                 resolved: Option[rg.ResolvedGraph],
+                 allow_dev_key: Option[String], orig_key: Option[String], is_integration: Bool,
+                 override_root: Option[(PkgId, String, manifest.Manifest)],
+                 expected_lock: Option[(String, String)], dep_alias: String, dep_at: Option[diag.Span],
+                 packages: scoped mut Map[String, Package],
+                 identities: scoped mut Map[(String, String), String],
+                 active: scoped mut List[(String, String)]) -> Result[PkgId, diag.Diag] / IO {
+  let (id, root, info) = match override_root {
+    .Some((oid, oroot, oinfo)) => (oid, oroot, oinfo),
+    .None => {
+      let r = paths.parent(file)
+      let k = paths.canonical(r)
+      match packages.get(k) {
+        .Some(pkg) => {
+          match expected_lock {
+            .Some((en, ev)) if pkg.id.pk_name != en || pkg.id.pk_version != ev => {
+              let labels: List[(String, diag.Span)] = match dep_at { .Some(s) => [("dependency", s)], .None => [] }
+              return .Err(diag.Diag("E_LOCK_STALE",
+                "locked dependency ${dep_alias} (${en}@${ev}) does not match manifest on disk (${pkg.id.pk_name}@${pkg.id.pk_version})",
+                labels))
+            },
+            _ => ()
+          }
+          return .Ok(pkg.id)
+        },
+        .None => ()
+      }
+      let raw = match io.read_file(file) {
+        .Ok(content) => content,
+        .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${file}", []))
+      }
+      let parsed = manifest.parse(file, raw)?
+      let pid = PkgId(parsed.name, parsed.version, k)
+      match expected_lock {
+        .Some((en, ev)) if pid.pk_name != en || pid.pk_version != ev => {
+          let labels: List[(String, diag.Span)] = match dep_at { .Some(s) => [("dependency", s)], .None => [] }
+          return .Err(diag.Diag("E_LOCK_STALE",
+            "locked dependency ${dep_alias} (${en}@${ev}) does not match manifest on disk (${pid.pk_name}@${pid.pk_version})",
+            labels))
+        },
+        _ => ()
+      }
+      (pid, r, parsed)
+    }
+  }
+  let key = id.pk_root
+  match packages.get(key) {
+    .Some(pkg) => return .Ok(pkg.id),
+    .None => ()
+  }
+  let name = label(id)
+  check_cycle(active, key, name, "package dependency")?
+  match identities.insert((info.name, info.version), key) {
+    .Some(old) if old != key =>
+      return .Err(diag.Diag("E_DUP_PACKAGE", "package identity resolves to distinct paths", [])),
+    _ => ()
+  }
+  active.push((key, name))
+  let include_dev = match allow_dev_key {
+    .Some(ak) => ak == key,
+    .None => false
+  }
+  let is_this_integ = is_integration && match allow_dev_key { .Some(ak) => ak == key, .None => false }
+  let deps = info.deps.entries()
+  let mut failure: Option[diag.Diag] = .None
+  let children = Map[String, PkgId].build { out =>
+    let mut i = 0
+    while i < deps.len {
+      let (alias, dep) = deps[i]
+      if !dep.dev || include_dev {
+        match dependency_file(cwd, root, key, std_dir, resolved, include_dev, orig_key, is_this_integ, alias, dep) {
+          .Err(d) => { failure = .Some(d); break },
+          .Ok((child, lock_exp)) => match visit_package(
+            cwd, child, std_dir, resolved, allow_dev_key, orig_key, is_integration,
+            .None, lock_exp, alias, .Some(dep.at), packages, identities, active
+          ) {
+            .Err(d) => { failure = .Some(d); break },
+            .Ok(target) => ignore(out.insert(alias, target))
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  ignore(active.pop())
+  match failure {
+    .Some(d) => .Err(d),
+    .None => {
+      let src = paths.resolve(root, info.src_dir)
+      ignore(packages.insert(key, Package(id, root, src, info, children)))
+      .Ok(id)
+    }
+  }
+}
+
+fn lookup(packages: Map[String, Package], id: PkgId) -> Package / {} =
+  match packages.get(id.pk_root) {
+    .Some(pkg) => pkg,
+    .None => panic("package missing after dependency validation")
+  }
+
+fn validate_headers(file: ast.File, id: ModId, alt_pkg_name: Option[String]) -> Result[Unit, diag.Diag] / {} {
+  match file.f_module {
+    .Some(parts) if parts != id.md_path =>
+      return .Err(diag.Diag("E_MODULE_PATH", "module header does not match file path", [])),
+    _ => ()
+  }
+  match file.f_package {
+    .Some(header) => {
+      let wrong_version = match header.pkg_version {
+        .Some(v) => v != id.md_pkg.pk_version,
+        .None => false
+      }
+      let alt_ok = match alt_pkg_name {
+        .Some(an) => header.pkg_name == an,
+        .None => false
+      }
+      if (header.pkg_name != id.md_pkg.pk_name && !alt_ok) || wrong_version {
+        return .Err(diag.Diag("E_PACKAGE_MISMATCH", "package header does not match keel.toml", []))
+      }
+    },
+    .None => ()
+  }
+  .Ok(unit)
+}
+
+fn imported_id(catalog: Catalog, pkg: Package, imp: ast.ImportDecl) -> Result[ModId, diag.Diag] / {} =
+  match imp.imp_kind {
+    .ImpModule(parts, _) => .Ok(ModId(pkg.id, parts)),
+    .ImpPackage(name, version, parts, _) => {
+      let child = match pkg.children.get(name) {
+        .Some(target) => target,
+        .None => return .Err(diag.Diag("E_IMPORT", "unknown package dependency ${name}", []))
+      }
+      match version {
+        .Some(v) if v != child.pk_version =>
+          return .Err(diag.Diag("E_VERSION_MISMATCH", "dependency version mismatch: ${name}", [])),
+        _ => ()
+      }
+      let target = match parts {
+        .Some(path) => path,
+        .None => lookup(catalog.packages, child).info.lib
+      }
+      .Ok(ModId(child, target))
+    },
+    .ImpExtension(_, _) => panic("extension cannot create a module dependency")
+  }
+
+// Avoid decoding before lexing. Otherwise an invalid source byte turns
+// into a file error and loses its token location.
+pub fn parse_module(file: String, raw: Bytes) -> Result[(String, ast.File), diag.Diag] / {} {
+  let tree = parser.parse_tokens(lexer.lex_bytes(file, raw)?)?
+  match raw.to_string() {
+    .Ok(text) => .Ok((text, tree)),
+    .Err(msg) => .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
+  }
+}
+
+// Map iteration is insertion-ordered. Finishing a node after its imports
+// gives the same depth-first postorder as Stage 0's reversed accumulator.
+fn visit(catalog: Catalog, id: ModId, display_override: Option[String],
+         disk_override: Option[String], alt_pkg_name: Option[String],
+         done: scoped mut Map[String, ModUnit],
+         active: scoped mut List[(String, String)]) -> Result[Unit, diag.Diag] / IO {
+  let dotted = id.md_path.join(".")
+  let key = "${id.md_pkg.pk_root}/${dotted}"
+  let name = "${label(id.md_pkg)}::${dotted}"
+  check_cycle(active, key, name, "import")?
+  let index = if catalog.win { paths.lower(key) } else { key }
+  // Windows registers the spelling on entry, before any dependency can
+  // refer back to the active module under a different spelling.
+  if catalog.win {
+    let mut i = 0
+    while i < active.len {
+      if paths.lower(frame(active, i).0) == index {
+        return .Err(diag.Diag("E_MODULE_PATH", "module path case conflict on Windows: ${dotted}", []))
+      }
+      i = i + 1
+    }
+  }
+  match done.get(index) {
+    .Some(old) if old.mu_id.md_path != id.md_path =>
+      return .Err(diag.Diag("E_MODULE_PATH", "module path case conflict on Windows: ${dotted}", [])),
+    .Some(_) => return .Ok(unit),
+    .None => ()
+  }
+  let pkg = lookup(catalog.packages, id.md_pkg)
+  let file = match display_override {
+    .Some(f) => f,
+    .None => paths.display(pkg.root, pkg.info.src_dir, id.md_path, catalog.win)
+  }
+  let disk_file = match disk_override {
+    .Some(df) => df,
+    .None => path.join(pkg.src, id.md_path.join("/").concat(".keel"))
+  }
+  let canon_disk = paths.canonical(paths.resolve(pkg.root, disk_file))
+  let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
+  let raw = match catalog.overlays.get(ov_key) {
+    .Some(text_ov) => text_ov.bytes(),
+    .None => match disk_override {
+      .Some(df) => match io.read_file_bytes(df) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
+      },
+      .None => paths.read_module(pkg.src, id.md_path, file, catalog.win)?
+    }
+  }
+  let (source, tree) = parse_module(file, raw)?
+  validate_headers(tree, id, alt_pkg_name)?
+  active.push((key, name))
+  let imports = collect_imports(tree)
+  let mut failure: Option[diag.Diag] = .None
+  let edges = List[ModId].build { out =>
+    let mut i = 0
+    while i < imports.len {
+      match imported_id(catalog, pkg, imports[i]) {
+        .Err(d) => { failure = .Some(d); break },
+        .Ok(child) => match visit(catalog, child, .None, .None, .None, done, active) {
+          .Err(d) => { failure = .Some(d); break },
+          .Ok(_) => out.push(child)
+        }
+      }
+      i = i + 1
+    }
+  }
+  ignore(active.pop())
+  match failure {
+    .Some(d) => .Err(d),
+    .None => {
+      ignore(done.insert(index, ModUnit(id, file, source, tree, edges)))
+      .Ok(unit)
+    }
+  }
+}
+
+fn valid_ident_seg(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 { return false }
+  let c0 = b[0]
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) { return false }
+  let mut i = 1
+  while i < b.len {
+    let c = b[i]
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn split_mod_rel(rel: String) -> Result[List[String], diag.Diag] / {} {
+  let b = rel.bytes()
+  let stripped = if b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel" {
+    text.decode(b[0..<(b.len - 5)])
+  } else { rel }
+  let parts = text.split(stripped, 47)
+  if parts.len == 0 { return .Err(diag.Diag("E_MODULE_PATH", "invalid module path ${rel}", [])) }
+  let mut i = 0
+  while i < parts.len {
+    if !valid_ident_seg(parts[i]) {
+      return .Err(diag.Diag("E_MODULE_PATH", "invalid module path ${rel}", []))
+    }
+    i = i + 1
+  }
+  .Ok(parts)
+}
+
+fn ends_with_keel(s: String) -> Bool / {} {
+  let b = s.bytes()
+  b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel"
+}
+
+fn ends_with_test_keel(s: String) -> Bool / {} {
+  let b = s.bytes()
+  b.len >= 10 && b[(b.len - 10)..<b.len] == b"_test.keel"
+}
+
+fn starts_with_prefix(s: String, prefix: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = prefix.bytes()
+  sb.len >= pb.len && sb[0..<pb.len] == pb
+}
+
+fn load_project_internal(
+  project_root: String, root_kind: RootKind, std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph], allow_dev_deps: Bool,
+  root_file: Option[String], root_override: Option[(PkgId, String, manifest.Manifest)],
+  orig_pkg_name: Option[String], orig_pkg_root_key: Option[String],
+  overlays: Map[String, String]
+) -> Result[Graph, diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  let file = paths.manifest_file(paths.resolve(cwd, project_root), false)
+  let root_key_for_dev: Option[String] = if allow_dev_deps {
+    match root_override {
+      .Some((oid, _, _)) => .Some(oid.pk_root),
+      .None => .Some(paths.canonical(paths.parent(file)))
+    }
+  } else { .None }
+  let is_integ = match root_kind { .RootTestIntegration => true, _ => false }
+  let mut result: Option[Result[PkgId, diag.Diag]] = .None
+  let packages = Map[String, Package].build { out =>
+    ignore(Map[(String, String), String].build { identities =>
+      ignore(List[(String, String)].build { active =>
+        result = .Some(visit_package(
+          cwd, file, std_dir, resolved, root_key_for_dev, orig_pkg_root_key, is_integ,
+          root_override, .None, "", .None, out, identities, active
+        ))
+      })
+    })
+  }
+  let root = match result {
+    .Some(value) => value?,
+    .None => panic("package builder did not run")
+  }
+  let pkg_root_rec = lookup(packages, root)
+  let info = pkg_root_rec.info
+  let (parts, disp_ov, disk_ov): (List[String], Option[String], Option[String]) = match root_file {
+    .Some(rf) => {
+      let phys_file = paths.resolve(cwd, rf)
+      let phys_src = pkg_root_rec.src
+      let canon_file = paths.canonical(phys_file)
+      let canon_src = paths.canonical(phys_src)
+      let prefix = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
+      if !starts_with_prefix(canon_file, prefix) {
+        let msg = if is_integ { "file is outside tests directory" } else { "file is outside src_dir" }
+        return .Err(diag.Diag("E_MODULE_PATH", msg, []))
+      }
+      if !ends_with_keel(canon_file) {
+        return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel module", []))
+      }
+      let pfb = phys_file.bytes()
+      let rel = text.decode(pfb[prefix.byte_len()..<pfb.len])
+      let mp = split_mod_rel(rel)?
+      (mp, .Some(rf), .Some(phys_file))
+    },
+    .None => {
+      let mp = match root_kind {
+        .RootEntry => info.entry,
+        .RootLib => info.lib,
+        .RootTestUnit => ["test_root"],
+        .RootTestIntegration => ["test_root"]
+      }
+      (mp, .None, .None)
+    }
+  }
+  let id = ModId(root, parts)
+  let catalog = Catalog(packages, io.platform().0 == "windows", overlays)
+  let mut status: Result[Unit, diag.Diag] = .Ok(unit)
+  let alt_name: Option[String] = if is_integ { orig_pkg_name } else { .None }
+  let modules = Map[String, ModUnit].build { done =>
+    ignore(List[(String, String)].build { active =>
+      status = visit(catalog, id, disp_ov, disk_ov, alt_name, done, active)
+    })
+  }
+  status?
+  .Ok(Graph(root, id, root_kind, modules.entries().map(pair => pair.1)))
+}
+
+pub fn load_project(project_root: String, root_kind: RootKind,
+                    std_dir: Option[String]) -> Result[Graph, diag.Diag] / IO =
+  load_project_internal(project_root, root_kind, std_dir, .None, false, .None, .None, .None, .None, Map[String, String].build { _ => unit })
+
+pub fn load_project_with(project_root: String, root_kind: RootKind,
+                         std_dir: Option[String],
+                         resolved: Option[rg.ResolvedGraph]) -> Result[Graph, diag.Diag] / IO =
+  load_project_internal(project_root, root_kind, std_dir, resolved, false, .None, .None, .None, .None, Map[String, String].build { _ => unit })
+
+fn synthetic_test_manifest(base_root: String, base: manifest.Manifest) -> (PkgId, String, manifest.Manifest) / IO {
+  let tests_root = paths.resolve(base_root, "tests")
+  let no_span = diag.Span("", 0, 0, 1, 1)
+  let new_deps = Map[String, manifest.Dependency].build { out =>
+    base.deps.entries().for_each(pair => {
+      let (k, d) = pair
+      let new_src: manifest.Source = match d.source {
+        .Local(p) => manifest.Source.Local(paths.resolve(base_root, p)),
+        other => other
+      }
+      ignore(out.insert(k, manifest.Dependency(new_src, d.at, false)))
+    })
+    let self_alias = sanitize_pkg_ident(base.name)
+    ignore(out.insert(self_alias, manifest.Dependency(.Local(base_root), no_span, false)))
+  }
+  let synth_name = "${base.name}__test"
+  let empty_dev = Map[String, manifest.Dependency].build { _ => () }
+  let synth_m = manifest.Manifest(
+    synth_name, base.version, base.entry, base.lib,
+    false, false, ".", new_deps, empty_dev
+  )
+  let pid = PkgId(synth_name, base.version, paths.canonical(tests_root))
+  (pid, tests_root, synth_m)
+}
+
+pub fn load_test_unit(project_root: String, file: String, std_dir: Option[String],
+                      resolved: Option[rg.ResolvedGraph]) -> Result[Graph, diag.Diag] / IO {
+  let manifest_path = match discover_workspace(project_root)? {
+    .Some(p) => p,
+    .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
+  }
+  load_project_internal(manifest_path, .RootTestUnit, std_dir, resolved, true, .Some(file), .None, .None, .None, Map[String, String].build { _ => unit })
+}
+
+pub fn load_test_integration(project_root: String, file: String, std_dir: Option[String],
+                             resolved: Option[rg.ResolvedGraph]) -> Result[Graph, diag.Diag] / IO =
+  load_test_integration_with_overlays(project_root, file, std_dir, resolved, Map[String, String].build { _ => unit })
+
+fn load_test_integration_with_overlays(project_root: String, file: String, std_dir: Option[String],
+                                       resolved: Option[rg.ResolvedGraph],
+                                       overlays: Map[String, String]) -> Result[Graph, diag.Diag] / IO {
+  let manifest_path = match discover_workspace(project_root)? {
+    .Some(p) => p,
+    .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
+  }
+  let raw = match io.read_file(manifest_path) {
+    .Ok(s) => s,
+    .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${manifest_path}", []))
+  }
+  let base_m = manifest.parse(manifest_path, raw)?
+  let base_root = paths.parent(manifest_path)
+  let synth = synthetic_test_manifest(base_root, base_m)
+  load_project_internal(
+    manifest_path, .RootTestIntegration, std_dir, resolved, true,
+    .Some(file), .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays
+  )
+}
+
+pub fn load_closure_for_file(project_root: String, file: String, std_dir: Option[String],
+                             resolved: Option[rg.ResolvedGraph]) -> Result[Graph, diag.Diag] / IO =
+  load_closure_for_file_with_overlays(project_root, file, std_dir, resolved, Map[String, String].build { _ => unit })
+
+pub fn load_closure_for_file_with_overlays(project_root: String, file: String, std_dir: Option[String],
+                                           resolved: Option[rg.ResolvedGraph],
+                                           overlays: Map[String, String]) -> Result[Graph, diag.Diag] / IO {
+  let manifest_path = match discover_workspace(project_root)? {
+    .Some(p) => p,
+    .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
+  }
+  let raw = match io.read_file(manifest_path) {
+    .Ok(s) => s,
+    .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${manifest_path}", []))
+  }
+  let base_m = manifest.parse(manifest_path, raw)?
+  let base_root = paths.parent(manifest_path)
+  let cwd = paths.working_dir()?
+  let canon_file = paths.canonical(paths.resolve(cwd, file))
+  let canon_src = paths.canonical(paths.resolve(base_root, base_m.src_dir))
+  let canon_tests = paths.canonical(paths.resolve(base_root, "tests"))
+  let src_pfx = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
+  let tests_pfx = if canon_tests.bytes()[canon_tests.byte_len() - 1] == 47 { canon_tests } else { canon_tests.concat("/") }
+  if starts_with_prefix(canon_file, tests_pfx) && ends_with_keel(canon_file) {
+    return load_test_integration_with_overlays(project_root, file, std_dir, resolved, overlays)
+  }
+  let is_unit = starts_with_prefix(canon_file, src_pfx) && ends_with_test_keel(path.basename(canon_file))
+  let kind = if is_unit { RootKind.RootTestUnit } else { RootKind.RootLib }
+  load_project_internal(manifest_path, kind, std_dir, resolved, is_unit, .Some(file), .None, .None, .None, overlays)
+}

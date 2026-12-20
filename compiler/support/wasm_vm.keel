@@ -1,0 +1,744 @@
+package keel_compiler version "1.0.0"
+module support.wasm_vm
+
+import module support.wasm_bin as w
+import module support.wasm_bin_decode as dec
+import module support.wasm_bin_validate as val
+
+pub enum Value {
+  VI32(val: Int),
+  VI64(val: Int),
+  VF32(bits: Int),
+  VF64(bits: Int)
+}
+
+pub const PAGE_SIZE: Int = 65536
+const MAX_CALL_DEPTH: Int = 2048
+const MAX_MEM_PAGES: Int = 4096
+const MAX_TABLE_ELEMS: Int = 100_000
+const MIN_I32: Int = -2_147_483_648
+const MIN_I64: Int = -9_223_372_036_854_775_807 - 1
+
+pub record ExportEntry(kind: w.ExportKind, idx: Int)
+
+pub enum FuncEntry {
+  HostFn(ft: w.FuncType, cb: fn(Instance, List[Value]) -> Result[List[Value], String] / {IO, Mut}),
+  WasmFn(ft: w.FuncType, body: w.FuncBody)
+}
+
+pub class Instance(
+  types: List[w.FuncType],
+  funcs: List[FuncEntry],
+  table: List[Option[Int]],
+  mut mem: MutList[Int],
+  mem_max_pages: Option[Int],
+  globals: MutList[Value],
+  exports: Map[String, ExportEntry],
+  mut call_depth: Int,
+  mut fuel: Option[Int],
+  mut deadline_ns: Option[Int],
+  mut step_counter: Int
+)
+
+pub fn set_fuel(inst: Instance, fuel: Option[Int]) -> Unit / Mut {
+  inst.fuel = fuel
+}
+
+pub fn set_timeout_ms(inst: Instance, timeout_ms: Option[Int]) -> Unit / {IO, Mut} {
+  inst.deadline_ns = match timeout_ms {
+    .Some(ms) if ms > 0 => .Some(io.monotonic_ns() + ms * 1_000_000),
+    .Some(_) => .Some(io.monotonic_ns()),
+    .None => .None
+  }
+}
+
+pub record ImportFunc(
+  mod_name: String,
+  field_name: String,
+  callback: fn(Instance, List[Value]) -> Result[List[Value], String] / {IO, Mut}
+)
+
+fn default_val(vt: w.ValType) -> Value / {} = match vt {
+  .I32 => .VI32(0), .I64 => .VI64(0), .F32 => .VF32(0), .F64 => .VF64(0)
+}
+
+fn check_valtype(vt: w.ValType, v: Value) -> Result[Unit, String] / {} = match (vt, v) {
+  (.I32, .VI32(_)) => .Ok(unit),
+  (.I64, .VI64(_)) => .Ok(unit),
+  (.F32, .VF32(_)) => .Ok(unit),
+  (.F64, .VF64(_)) => .Ok(unit),
+  _ => .Err("value type mismatch")
+}
+
+fn norm_val(v: Value) -> Value / {} = match v {
+  .VI32(x) => .VI32(w.i32_sext(x)),
+  .VF32(bits) => .VF32(w.i32_u32(bits)),
+  _ => v
+}
+
+pub fn mem_size_bytes(inst: Instance) -> Int / Mut = inst.mem.len
+
+fn check_bounds(inst: Instance, offset: Int, len: Int) -> Result[Unit, String] / Mut {
+  if offset < 0 || len < 0 || offset > inst.mem.len - len {
+    return .Err("out of bounds memory access (offset=${offset} len=${len} size=${inst.mem.len})")
+  }
+  .Ok(unit)
+}
+
+fn eff_addr(base: Int, offset: Int) -> Result[Int, String] / {} {
+  let b = w.i32_u32(base)
+  let sum = b + offset
+  if sum < 0 { return .Err("out of bounds memory access") }
+  .Ok(sum)
+}
+
+pub fn mem_read_bytes(inst: Instance, offset: Int, len: Int) -> Result[Bytes, String] / Mut {
+  check_bounds(inst, offset, len)?
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < len { b.push_byte(inst.mem[offset + i]); i = i + 1 }
+  }
+  .Ok(out)
+}
+
+pub fn mem_write_bytes(inst: Instance, offset: Int, src: Bytes) -> Result[Unit, String] / Mut {
+  check_bounds(inst, offset, src.len)?
+  let mut i = 0
+  while i < src.len {
+    inst.mem.set(offset + i, src[i])
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn mem_read_string(inst: Instance, offset: Int, len: Int) -> Result[String, String] / Mut {
+  let raw = mem_read_bytes(inst, offset, len)?
+  raw.to_string()
+}
+
+pub fn mem_read_i32(inst: Instance, offset: Int) -> Result[Int, String] / Mut {
+  check_bounds(inst, offset, 4)?
+  let v = inst.mem[offset] |
+    (inst.mem[offset + 1] << 8) |
+    (inst.mem[offset + 2] << 16) |
+    (inst.mem[offset + 3] << 24)
+  .Ok(w.i32_sext(v))
+}
+
+pub fn mem_write_i32(inst: Instance, offset: Int, v: Int) -> Result[Unit, String] / Mut {
+  check_bounds(inst, offset, 4)?
+  inst.mem.set(offset, v & 0xff)
+  inst.mem.set(offset + 1, (v >>> 8) & 0xff)
+  inst.mem.set(offset + 2, (v >>> 16) & 0xff)
+  inst.mem.set(offset + 3, (v >>> 24) & 0xff)
+  .Ok(unit)
+}
+
+pub fn mem_read_i64(inst: Instance, offset: Int) -> Result[Int, String] / Mut {
+  check_bounds(inst, offset, 8)?
+  let mut v = 0
+  let mut i = 0
+  while i < 8 {
+    v = v | (inst.mem[offset + i] << (i * 8))
+    i = i + 1
+  }
+  .Ok(v)
+}
+
+pub fn mem_write_i64(inst: Instance, offset: Int, v: Int) -> Result[Unit, String] / Mut {
+  check_bounds(inst, offset, 8)?
+  let mut i = 0
+  while i < 8 {
+    inst.mem.set(offset + i, (v >>> (i * 8)) & 0xff)
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn mem_grow(inst: Instance, delta_pages: Int) -> Int / Mut {
+  let cur_pages = inst.mem.len / PAGE_SIZE
+  if delta_pages < 0 || delta_pages > MAX_MEM_PAGES { return -1 }
+  let next_pages = cur_pages + delta_pages
+  let limit = match inst.mem_max_pages {
+    .Some(mx) => if mx < MAX_MEM_PAGES { mx } else { MAX_MEM_PAGES },
+    .None => MAX_MEM_PAGES
+  }
+  if next_pages > limit { return -1 }
+  let add = delta_pages * PAGE_SIZE
+  let mut i = 0
+  while i < add { inst.mem.push(0); i = i + 1 }
+  cur_pages
+}
+
+fn u64_lt(a: Int, b: Int) -> Bool / {} = (a ^ MIN_I64) < (b ^ MIN_I64)
+fn u64_le(a: Int, b: Int) -> Bool / {} = (a ^ MIN_I64) <= (b ^ MIN_I64)
+fn u64_gt(a: Int, b: Int) -> Bool / {} = (a ^ MIN_I64) > (b ^ MIN_I64)
+fn u64_ge(a: Int, b: Int) -> Bool / {} = (a ^ MIN_I64) >= (b ^ MIN_I64)
+
+fn u64_div_rem(a: Int, b: Int) -> (Int, Int) / {} {
+  if b < 0 {
+    return if u64_ge(a, b) { (1, a.wrapping_sub(b)) } else { (0, a) }
+  }
+  if a >= 0 { return (a / b, a % b) }
+  let half_q = (a >>> 1) / b
+  let mut q = half_q << 1
+  let mut r = a.wrapping_sub(q.wrapping_mul(b))
+  if u64_ge(r, b) {
+    q = q + 1
+    r = r.wrapping_sub(b)
+  }
+  (q, r)
+}
+
+fn func_type_of(fe: FuncEntry) -> w.FuncType / {} = match fe {
+  .HostFn(ft, _) => ft, .WasmFn(ft, _) => ft
+}
+
+enum Flow {
+  Normal,
+  Branch(depth: Int, vals: List[Value]),
+  ReturnVal(vals: List[Value])
+}
+
+class FrameState(
+  inst: Instance,
+  locals: MutList[Value],
+  res_arity: Int,
+  stack: MutList[Value],
+  label_arities: MutList[Int]
+)
+
+fn fpop(f: FrameState) -> Result[Value, String] / Mut = match f.stack.pop() {
+  .Some(v) => .Ok(v), .None => .Err("operand stack underflow")
+}
+
+fn fpop_n(f: FrameState, n: Int) -> Result[List[Value], String] / Mut {
+  if f.stack.len < n { return .Err("operand stack underflow") }
+  let start = f.stack.len - n
+  let out = List[Value].build { b =>
+    let mut i = start
+    while i < f.stack.len { b.push(f.stack[i]); i = i + 1 }
+  }
+  let mut k = 0
+  while k < n { ignore(f.stack.pop()); k = k + 1 }
+  .Ok(out)
+}
+
+fn fpush_list(f: FrameState, vs: List[Value]) -> Unit / Mut {
+  let mut i = 0
+  while i < vs.len { f.stack.push(vs[i]); i = i + 1 }
+}
+
+fn fpop_i32(f: FrameState) -> Result[Int, String] / Mut = match fpop(f)? {
+  .VI32(x) => .Ok(w.i32_sext(x)), _ => .Err("expected i32")
+}
+
+fn fpop_i64(f: FrameState) -> Result[Int, String] / Mut = match fpop(f)? {
+  .VI64(x) => .Ok(x), _ => .Err("expected i64")
+}
+
+fn fpop_f32(f: FrameState) -> Result[Int, String] / Mut = match fpop(f)? {
+  .VF32(x) => .Ok(w.i32_u32(x)), _ => .Err("expected f32")
+}
+
+fn fpop_f64(f: FrameState) -> Result[Int, String] / Mut = match fpop(f)? {
+  .VF64(x) => .Ok(x), _ => .Err("expected f64")
+}
+
+fn fpush_bool(f: FrameState, b: Bool) -> Unit / Mut = f.stack.push(.VI32(if b { 1 } else { 0 }))
+
+fn ftrim_stack(f: FrameState, base_len: Int) -> Unit / Mut {
+  while f.stack.len > base_len { ignore(f.stack.pop()) }
+}
+
+fn resolve_bt(inst: Instance, bt: w.BlockType) -> (Int, Int) / {} = match bt {
+  .BtEmpty => (0, 0),
+  .BtVal(_) => (0, 1),
+  .BtTypeIdx(ti) => {
+    let ft = inst.types[ti]
+    (ft.params.len, ft.results.len)
+  }
+}
+
+fn do_branch(f: FrameState, depth: Int) -> Result[Flow, String] / Mut {
+  if depth < 0 || depth >= f.label_arities.len { return .Err("invalid branch depth") }
+  let arity = f.label_arities[f.label_arities.len - 1 - depth]
+  let vals = fpop_n(f, arity)?
+  .Ok(.Branch(depth, vals))
+}
+
+fn exec_block(f: FrameState, is_loop: Bool, pa: Int, ra: Int, body: List[w.Instr]) -> Result[Flow, String] / {IO, Mut} {
+  let entry_args = fpop_n(f, pa)?
+  let base_len = f.stack.len
+  let lbl_arity = if is_loop { pa } else { ra }
+  f.label_arities.push(lbl_arity)
+  let mut current_args = entry_args
+  let mut result: Result[Flow, String] = .Ok(.Normal)
+  loop {
+    ftrim_stack(f, base_len)
+    fpush_list(f, current_args)
+    match exec_seq(f, body) {
+      .Err(e) => { result = .Err(e); break },
+      .Ok(.Normal) => {
+        match fpop_n(f, ra) {
+          .Err(e) => { result = .Err(e); break },
+          .Ok(out) => {
+            ftrim_stack(f, base_len)
+            fpush_list(f, out)
+            result = .Ok(.Normal)
+            break
+          }
+        }
+      },
+      .Ok(.Branch(0, vals)) => {
+        if is_loop {
+          current_args = vals
+        } else {
+          ftrim_stack(f, base_len)
+          fpush_list(f, vals)
+          result = .Ok(.Normal)
+          break
+        }
+      },
+      .Ok(.Branch(d, vals)) => {
+        result = .Ok(.Branch(d - 1, vals))
+        break
+      },
+      .Ok(.ReturnVal(vals)) => {
+        result = .Ok(.ReturnVal(vals))
+        break
+      }
+    }
+  }
+  ignore(f.label_arities.pop())
+  result
+}
+
+fn exec_seq(f: FrameState, body: List[w.Instr]) -> Result[Flow, String] / {IO, Mut} {
+  let mut i = 0
+  while i < body.len {
+    match exec_instr(f, body[i])? {
+      .Normal => unit,
+      other => return .Ok(other)
+    }
+    i = i + 1
+  }
+  .Ok(.Normal)
+}
+
+fn check_exec_budget(inst: Instance) -> Result[Unit, String] / {IO, Mut} {
+  match inst.fuel {
+    .Some(rem) => {
+      if rem <= 0 { return .Err("wasm execution fuel exhausted") }
+      inst.fuel = .Some(rem - 1)
+    },
+    .None => unit
+  }
+  match inst.deadline_ns {
+    .Some(dl) => {
+      inst.step_counter = inst.step_counter + 1
+      if (inst.step_counter & 4095) == 0 && io.monotonic_ns() >= dl {
+        return .Err("wasm execution timeout exceeded")
+      }
+    },
+    .None => unit
+  }
+  .Ok(unit)
+}
+
+fn exec_instr(f: FrameState, ins: w.Instr) -> Result[Flow, String] / {IO, Mut} {
+  check_exec_budget(f.inst)?
+  match ins {
+    .Unreachable => return .Err("unreachable"),
+    .Nop => unit,
+    .Block(bt, body) => {
+      let (pa, ra) = resolve_bt(f.inst, bt)
+      return exec_block(f, false, pa, ra, body)
+    },
+    .Loop(bt, body) => {
+      let (pa, ra) = resolve_bt(f.inst, bt)
+      return exec_block(f, true, pa, ra, body)
+    },
+    .If(bt, then_b, else_b) => {
+      let c = fpop_i32(f)?
+      let (pa, ra) = resolve_bt(f.inst, bt)
+      return exec_block(f, false, pa, ra, if c != 0 { then_b } else { else_b })
+    },
+    .Br(d) => return do_branch(f, d),
+    .BrIf(d) => {
+      let c = fpop_i32(f)?
+      if c != 0 { return do_branch(f, d) }
+    },
+    .BrTable(ls, d) => {
+      let idx = fpop_i32(f)?
+      let target = if idx < 0 || idx >= ls.len { d } else { ls[idx] }
+      return do_branch(f, target)
+    },
+    .Return => return .Ok(.ReturnVal(fpop_n(f, f.res_arity)?)),
+    .Call(idx) => {
+      let cft = func_type_of(f.inst.funcs[idx])
+      let cargs = fpop_n(f, cft.params.len)?
+      let res = call_func_idx(f.inst, idx, cargs)?
+      fpush_list(f, res)
+    },
+    .CallIndirect(tidx) => {
+      let expected_ft = f.inst.types[tidx]
+      let elem_idx = fpop_i32(f)?
+      if elem_idx < 0 || elem_idx >= f.inst.table.len { return .Err("undefined element") }
+      let fidx = match f.inst.table[elem_idx] {
+        .Some(fi) => fi, .None => return .Err("uninitialized element")
+      }
+      if func_type_of(f.inst.funcs[fidx]) != expected_ft { return .Err("indirect call type mismatch") }
+      let cargs = fpop_n(f, expected_ft.params.len)?
+      let res = call_func_idx(f.inst, fidx, cargs)?
+      fpush_list(f, res)
+    },
+    .Drop => ignore(fpop(f)?),
+    .Select => {
+      let c = fpop_i32(f)?
+      let v2 = fpop(f)?
+      let v1 = fpop(f)?
+      f.stack.push(if c != 0 { v1 } else { v2 })
+    },
+    .LocalGet(i) => f.stack.push(f.locals[i]),
+    .LocalSet(i) => f.locals.set(i, fpop(f)?),
+    .LocalTee(i) => { let v = fpop(f)?; f.locals.set(i, v); f.stack.push(v) },
+    .GlobalGet(i) => f.stack.push(f.inst.globals[i]),
+    .GlobalSet(i) => f.inst.globals.set(i, fpop(f)?),
+    .I32Load(ma) => {
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      f.stack.push(.VI32(mem_read_i32(f.inst, ea)?))
+    },
+    .I64Load(ma) => {
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      f.stack.push(.VI64(mem_read_i64(f.inst, ea)?))
+    },
+    .F64Load(ma) => {
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      f.stack.push(.VF64(mem_read_i64(f.inst, ea)?))
+    },
+    .I32Load8U(ma) => {
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      check_bounds(f.inst, ea, 1)?
+      f.stack.push(.VI32(f.inst.mem[ea]))
+    },
+    .I32Load8S(ma) => {
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      check_bounds(f.inst, ea, 1)?
+      let b = f.inst.mem[ea]
+      f.stack.push(.VI32(if b >= 128 { b - 256 } else { b }))
+    },
+    .I32Store(ma) => {
+      let v = fpop_i32(f)?
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      mem_write_i32(f.inst, ea, v)?
+    },
+    .I64Store(ma) => {
+      let v = fpop_i64(f)?
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      mem_write_i64(f.inst, ea, v)?
+    },
+    .F64Store(ma) => {
+      let v = fpop_f64(f)?
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      mem_write_i64(f.inst, ea, v)?
+    },
+    .I32Store8(ma) => {
+      let v = fpop_i32(f)?
+      let ea = eff_addr(fpop_i32(f)?, ma.offset)?
+      check_bounds(f.inst, ea, 1)?
+      f.inst.mem.set(ea, v & 0xff)
+    },
+    .MemorySize => f.stack.push(.VI32(f.inst.mem.len / PAGE_SIZE)),
+    .MemoryGrow => {
+      let delta = fpop_i32(f)?
+      f.stack.push(.VI32(mem_grow(f.inst, delta)))
+    },
+    .I32Const(v) => f.stack.push(.VI32(w.i32_sext(v))),
+    .I64Const(v) => f.stack.push(.VI64(v)),
+    .F32Const(v) => f.stack.push(.VF32(w.i32_u32(v))),
+    .F64Const(v) => f.stack.push(.VF64(v)),
+    .I32Eqz => fpush_bool(f, fpop_i32(f)? == 0),
+    .I32Eq => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a == b) },
+    .I32Ne => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a != b) },
+    .I32LtS => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a < b) },
+    .I32LtU => { let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?); fpush_bool(f, a < b) },
+    .I32GtS => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a > b) },
+    .I32GtU => { let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?); fpush_bool(f, a > b) },
+    .I32LeS => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a <= b) },
+    .I32LeU => { let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?); fpush_bool(f, a <= b) },
+    .I32GeS => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; fpush_bool(f, a >= b) },
+    .I32GeU => { let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?); fpush_bool(f, a >= b) },
+    .I64Eqz => fpush_bool(f, fpop_i64(f)? == 0),
+    .I64Eq => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a == b) },
+    .I64Ne => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a != b) },
+    .I64LtS => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a < b) },
+    .I64LtU => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, u64_lt(a, b)) },
+    .I64GtS => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a > b) },
+    .I64GtU => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, u64_gt(a, b)) },
+    .I64LeS => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a <= b) },
+    .I64LeU => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, u64_le(a, b)) },
+    .I64GeS => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, a >= b) },
+    .I64GeU => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; fpush_bool(f, u64_ge(a, b)) },
+    .F32Eq => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a == b) },
+    .F32Ne => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a != b) },
+    .F32Lt => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a < b) },
+    .F32Gt => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a > b) },
+    .F32Le => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a <= b) },
+    .F32Ge => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); fpush_bool(f, a >= b) },
+    .F64Eq => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a == b) },
+    .F64Ne => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a != b) },
+    .F64Lt => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a < b) },
+    .F64Gt => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a > b) },
+    .F64Le => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a <= b) },
+    .F64Ge => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); fpush_bool(f, a >= b) },
+    .I32Add => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a.wrapping_add(b)))) },
+    .I32Sub => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a.wrapping_sub(b)))) },
+    .I32Mul => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a.wrapping_mul(b)))) },
+    .I32DivS => {
+      let b = fpop_i32(f)?; let a = fpop_i32(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      if a == MIN_I32 && b == -1 { return .Err("integer overflow") }
+      f.stack.push(.VI32(w.i32_sext(a / b)))
+    },
+    .I32DivU => {
+      let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?)
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI32(w.i32_sext(a / b)))
+    },
+    .I32RemS => {
+      let b = fpop_i32(f)?; let a = fpop_i32(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI32(if a == MIN_I32 && b == -1 { 0 } else { w.i32_sext(a % b) }))
+    },
+    .I32RemU => {
+      let b = w.i32_u32(fpop_i32(f)?); let a = w.i32_u32(fpop_i32(f)?)
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI32(w.i32_sext(a % b)))
+    },
+    .I32And => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a & b))) },
+    .I32Or => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a | b))) },
+    .I32Xor => { let b = fpop_i32(f)?; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a ^ b))) },
+    .I32Shl => { let b = fpop_i32(f)? & 31; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a << b))) },
+    .I32ShrS => { let b = fpop_i32(f)? & 31; let a = fpop_i32(f)?; f.stack.push(.VI32(w.i32_sext(a >> b))) },
+    .I32ShrU => { let b = fpop_i32(f)? & 31; let a = w.i32_u32(fpop_i32(f)?); f.stack.push(.VI32(w.i32_sext(a >>> b))) },
+    .I64Add => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a.wrapping_add(b))) },
+    .I64Sub => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a.wrapping_sub(b))) },
+    .I64Mul => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a.wrapping_mul(b))) },
+    .I64DivS => {
+      let b = fpop_i64(f)?; let a = fpop_i64(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      if a == MIN_I64 && b == -1 { return .Err("integer overflow") }
+      f.stack.push(.VI64(a / b))
+    },
+    .I64DivU => {
+      let b = fpop_i64(f)?; let a = fpop_i64(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI64(u64_div_rem(a, b).0))
+    },
+    .I64RemS => {
+      let b = fpop_i64(f)?; let a = fpop_i64(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI64(if a == MIN_I64 && b == -1 { 0 } else { a % b }))
+    },
+    .I64RemU => {
+      let b = fpop_i64(f)?; let a = fpop_i64(f)?
+      if b == 0 { return .Err("integer divide by zero") }
+      f.stack.push(.VI64(u64_div_rem(a, b).1))
+    },
+    .I64And => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a & b)) },
+    .I64Or => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a | b)) },
+    .I64Xor => { let b = fpop_i64(f)?; let a = fpop_i64(f)?; f.stack.push(.VI64(a ^ b)) },
+    .I64Shl => { let b = fpop_i64(f)? & 63; let a = fpop_i64(f)?; f.stack.push(.VI64(a << b)) },
+    .I64ShrS => { let b = fpop_i64(f)? & 63; let a = fpop_i64(f)?; f.stack.push(.VI64(a >> b)) },
+    .I64ShrU => { let b = fpop_i64(f)? & 63; let a = fpop_i64(f)?; f.stack.push(.VI64(a >>> b)) },
+    .F32Abs => { let a = fpop_f32(f)?; f.stack.push(.VF32(a & 0x7fff_ffff)) },
+    .F32Neg => { let a = fpop_f32(f)?; f.stack.push(.VF32(w.i32_u32(a ^ 0x8000_0000))) },
+    .F32Add => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); f.stack.push(.VF32(w.f64_bits_to_f32_bits((a + b).to_bits()))) },
+    .F32Sub => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); f.stack.push(.VF32(w.f64_bits_to_f32_bits((a - b).to_bits()))) },
+    .F32Mul => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); f.stack.push(.VF32(w.f64_bits_to_f32_bits((a * b).to_bits()))) },
+    .F32Div => { let b = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); let a = w.f64_from_bits(w.f32_bits_to_f64_bits(fpop_f32(f)?)); f.stack.push(.VF32(w.f64_bits_to_f32_bits((a / b).to_bits()))) },
+    .F64Abs => { let a = fpop_f64(f)?; f.stack.push(.VF64(a & 0x7fff_ffff_ffff_ffff)) },
+    .F64Neg => { let a = fpop_f64(f)?; f.stack.push(.VF64(a ^ MIN_I64)) },
+    .F64Add => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); f.stack.push(.VF64((a + b).to_bits())) },
+    .F64Sub => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); f.stack.push(.VF64((a - b).to_bits())) },
+    .F64Mul => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); f.stack.push(.VF64((a * b).to_bits())) },
+    .F64Div => { let b = w.f64_from_bits(fpop_f64(f)?); let a = w.f64_from_bits(fpop_f64(f)?); f.stack.push(.VF64((a / b).to_bits())) },
+    .I32WrapI64 => { let a = fpop_i64(f)?; f.stack.push(.VI32(w.i32_sext(a))) },
+    .I64ExtendI32S => { let a = fpop_i32(f)?; f.stack.push(.VI64(w.i32_sext(a))) },
+    .I64ExtendI32U => { let a = fpop_i32(f)?; f.stack.push(.VI64(w.i32_u32(a))) },
+    .F32DemoteF64 => { let a = fpop_f64(f)?; f.stack.push(.VF32(w.f64_bits_to_f32_bits(a))) },
+    .F64PromoteF32 => { let a = fpop_f32(f)?; f.stack.push(.VF64(w.f32_bits_to_f64_bits(a))) },
+    .F64ConvertI64S => { let a = fpop_i64(f)?; f.stack.push(.VF64(a.to_float().to_bits())) },
+    .I32ReinterpretF32 => { let a = fpop_f32(f)?; f.stack.push(.VI32(w.i32_sext(a))) },
+    .F32ReinterpretI32 => { let a = fpop_i32(f)?; f.stack.push(.VF32(w.i32_u32(a))) },
+    .I64ReinterpretF64 => { let a = fpop_f64(f)?; f.stack.push(.VI64(a)) },
+    .F64ReinterpretI64 => { let a = fpop_i64(f)?; f.stack.push(.VF64(a)) }
+  }
+  .Ok(.Normal)
+}
+
+fn call_func_idx(inst: Instance, fidx: Int, args: List[Value]) -> Result[List[Value], String] / {IO, Mut} {
+  if fidx < 0 || fidx >= inst.funcs.len { return .Err("invalid function index") }
+  if inst.call_depth >= MAX_CALL_DEPTH { return .Err("call stack exhausted") }
+  inst.call_depth = inst.call_depth + 1
+  defer { inst.call_depth = inst.call_depth - 1 }
+  match inst.funcs[fidx] {
+    .HostFn(ft, hf) => {
+      if args.len != ft.params.len { return .Err("host call arity mismatch") }
+      let mut i = 0
+      while i < args.len { check_valtype(ft.params[i], args[i])?; i = i + 1 }
+      let res = hf(inst, args.map(norm_val))?
+      if res.len != ft.results.len { return .Err("host return arity mismatch") }
+      i = 0
+      while i < res.len { check_valtype(ft.results[i], res[i])?; i = i + 1 }
+      .Ok(res.map(norm_val))
+    },
+    .WasmFn(ft, fb) => {
+      if args.len != ft.params.len { return .Err("wasm call arity mismatch") }
+      let mut i = 0
+      while i < args.len { check_valtype(ft.params[i], args[i])?; i = i + 1 }
+      let locals = MutList[Value].new()
+      i = 0
+      while i < args.len { locals.push(norm_val(args[i])); i = i + 1 }
+      i = 0
+      while i < fb.fb_locals.len { locals.push(default_val(fb.fb_locals[i])); i = i + 1 }
+      let res_arity = ft.results.len
+      let lbls = MutList[Int].new()
+      lbls.push(res_arity)
+      let f = FrameState(inst, locals, res_arity, MutList[Value].new(), lbls)
+      match exec_seq(f, fb.fb_body)? {
+        .Normal => fpop_n(f, res_arity),
+        .Branch(0, vals) => .Ok(vals),
+        .ReturnVal(vals) => .Ok(vals),
+        .Branch(_, _) => .Err("unhandled branch escape")
+      }
+    }
+  }
+}
+
+pub fn instantiate(imports: List[ImportFunc], bytes: Bytes) -> Result[Instance, String] / {IO, Mut} {
+  let m = match dec.decode(bytes) {
+    .Ok(md) => md, .Err(e) => return .Err("WASM decode error: ${e}")
+  }
+  match val.validate(m) {
+    .Ok(_) => unit, .Err(e) => return .Err("WASM validation error: ${e}")
+  }
+  let imp_map = Map[String, fn(Instance, List[Value]) -> Result[List[Value], String] / {IO, Mut}].build { out =>
+    let mut i = 0
+    while i < imports.len {
+      let im = imports[i]
+      ignore(out.insert("${im.mod_name}\u{0}${im.field_name}", im.callback))
+      i = i + 1
+    }
+  }
+  let funcs = MutList[FuncEntry].new()
+  let mut i = 0
+  while i < m.m_imports.len {
+    let imp = m.m_imports[i]
+    match imp.imp_desc {
+      .ImpFunc(ti) => {
+        let key = "${imp.imp_module}\u{0}${imp.imp_name}"
+        match imp_map.get(key) {
+          .Some(hf) => funcs.push(.HostFn(m.m_types[ti], hf)),
+          .None => return .Err("missing WASM import ${imp.imp_module}.${imp.imp_name}")
+        }
+      },
+      .ImpMemory(_) => return .Err("unsupported memory import ${imp.imp_module}.${imp.imp_name}")
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < m.m_funcs.len {
+    let fb = m.m_funcs[i]
+    funcs.push(.WasmFn(m.m_types[fb.fb_type_idx], fb))
+    i = i + 1
+  }
+  let table_mut = MutList[Option[Int]].new()
+  match m.m_table {
+    .None => unit,
+    .Some(lim) => {
+      if lim.min < 0 || lim.min > MAX_TABLE_ELEMS { return .Err("table minimum exceeds limit") }
+      let mut k = 0
+      while k < lim.min { table_mut.push(.None); k = k + 1 }
+    }
+  }
+  i = 0
+  while i < m.m_elems.len {
+    let el = m.m_elems[i]
+    if el.elem_offset < 0 || el.elem_offset + el.elem_funcs.len > table_mut.len {
+      return .Err("element segment out of table bounds")
+    }
+    let mut j = 0
+    while j < el.elem_funcs.len {
+      table_mut.set(el.elem_offset + j, .Some(el.elem_funcs[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let mem = MutList[Int].new()
+  let mem_max_pages: Option[Int] = match m.m_memory {
+    .None => .None,
+    .Some(lim) => {
+      if lim.min < 0 || lim.min > MAX_MEM_PAGES { return .Err("memory minimum exceeds limit") }
+      let total = lim.min * PAGE_SIZE
+      let mut k = 0
+      while k < total { mem.push(0); k = k + 1 }
+      lim.max
+    }
+  }
+  i = 0
+  while i < m.m_data.len {
+    let d = m.m_data[i]
+    if d.data_offset < 0 || d.data_offset > mem.len - d.data_bytes.len {
+      return .Err("data segment out of memory bounds")
+    }
+    let mut j = 0
+    while j < d.data_bytes.len {
+      mem.set(d.data_offset + j, d.data_bytes[j])
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let globals = MutList[Value].new()
+  i = 0
+  while i < m.m_globals.len {
+    let g = m.m_globals[i]
+    if g.glob_init.len != 1 { return .Err("unsupported global init expression") }
+    match g.glob_init[0] {
+      .I32Const(v) => globals.push(.VI32(w.i32_sext(v))),
+      .I64Const(v) => globals.push(.VI64(v)),
+      .F32Const(v) => globals.push(.VF32(w.i32_u32(v))),
+      .F64Const(v) => globals.push(.VF64(v)),
+      _ => return .Err("unsupported global init expression")
+    }
+    i = i + 1
+  }
+  let exports = Map[String, ExportEntry].build { out =>
+    let mut k = 0
+    while k < m.m_exports.len {
+      let e = m.m_exports[k]
+      ignore(out.insert(e.exp_name, ExportEntry(e.exp_kind, e.exp_idx)))
+      k = k + 1
+    }
+  }
+  let inst = Instance(m.m_types, funcs.snapshot(), table_mut.snapshot(), mem, mem_max_pages, globals, exports, 0, .None, .None, 0)
+  match m.m_start {
+    .Some(fi) => { let no_args: List[Value] = []; ignore(call_func_idx(inst, fi, no_args)?); .Ok(inst) },
+    .None => .Ok(inst)
+  }
+}
+
+pub fn call_export(inst: Instance, name: String, args: List[Value]) -> Result[List[Value], String] / {IO, Mut} =
+  match inst.exports.get(name) {
+    .Some(ExportEntry(.ExpFunc, fidx)) => call_func_idx(inst, fidx, args),
+    _ => .Err("missing exported function ${name}")
+  }
+
+pub fn call_table(inst: Instance, tidx: Int, args: List[Value]) -> Result[List[Value], String] / {IO, Mut} {
+  if tidx < 0 || tidx >= inst.table.len { return .Err("table index out of bounds") }
+  match inst.table[tidx] {
+    .Some(fidx) => call_func_idx(inst, fidx, args),
+    .None => .Err("uninitialized table entry")
+  }
+}

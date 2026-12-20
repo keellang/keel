@@ -1,0 +1,1024 @@
+package keel_compiler version "1.0.0"
+module syntax.parser
+
+import module support.diag
+import module syntax.ast
+import module syntax.lexer
+
+// Only the cursor is mutable. Every token stream, including the contents of
+// an interpolation, is terminated by an EOF token with its own source span.
+record Cursor(tokens: List[lexer.Token], pos: Int, trailing: Bool, lambdas: Bool)
+
+fn peek(s: scoped mut Cursor, offset: Int) -> lexer.Token / {} {
+  let i = s.pos + offset
+  if i < s.tokens.len { s.tokens[i] } else { s.tokens[s.tokens.len - 1] }
+}
+
+fn advance(s: scoped mut Cursor) -> lexer.Token / {} {
+  let token = peek(s, 0)
+  if s.pos + 1 < s.tokens.len { s.pos = s.pos + 1 }
+  token
+}
+
+fn error(s: scoped mut Cursor, msg: String) -> diag.Diag / {} =
+  diag.make_diag("E_PARSE", msg, [("here", peek(s, 0).at)])
+
+fn through(first: diag.Span, last: diag.Span) -> diag.Span / {} = diag.span_through(first, last)
+
+fn kw(s: scoped mut Cursor, word: String) -> Bool / {} = peek(s, 0).kind == lexer.TokKind.Id(word)
+fn sym(s: scoped mut Cursor, op: String) -> Bool / {} = peek(s, 0).kind == lexer.TokKind.Sym(op)
+
+fn eat_kw(s: scoped mut Cursor, word: String) -> Bool / {} {
+  if !kw(s, word) { return false }
+  ignore(advance(s))
+  true
+}
+
+fn eat(s: scoped mut Cursor, op: String) -> Bool / {} {
+  if !sym(s, op) { return false }
+  ignore(advance(s))
+  true
+}
+
+fn expect(s: scoped mut Cursor, op: String) -> Result[diag.Span, diag.Diag] / {} {
+  if sym(s, op) { return .Ok(advance(s).at) }
+  .Err(error(s, "expected '${op}'"))
+}
+
+fn expect_kw(s: scoped mut Cursor, word: String) -> Result[diag.Span, diag.Diag] / {} {
+  if kw(s, word) { return .Ok(advance(s).at) }
+  .Err(error(s, "expected keyword '${word}'"))
+}
+
+fn gap(s: scoped mut Cursor) -> Bool / {} {
+  let start = s.pos
+  while peek(s, 0).kind == lexer.TokKind.Newline || sym(s, ";") { ignore(advance(s)) }
+  s.pos != start
+}
+
+const RESERVED_WORDS: Set[String] = Set[String].build { out =>
+  ignore(out.insert("pub"))
+  ignore(out.insert("internal"))
+  ignore(out.insert("fn"))
+  ignore(out.insert("const"))
+  ignore(out.insert("record"))
+  ignore(out.insert("class"))
+  ignore(out.insert("enum"))
+  ignore(out.insert("interface"))
+  ignore(out.insert("witness"))
+  ignore(out.insert("extension"))
+  ignore(out.insert("constraint"))
+  ignore(out.insert("import"))
+  ignore(out.insert("let"))
+  ignore(out.insert("defer"))
+  ignore(out.insert("use"))
+  ignore(out.insert("if"))
+  ignore(out.insert("else"))
+  ignore(out.insert("while"))
+  ignore(out.insert("loop"))
+  ignore(out.insert("break"))
+  ignore(out.insert("continue"))
+  ignore(out.insert("return"))
+  ignore(out.insert("match"))
+  ignore(out.insert("unsafe"))
+  ignore(out.insert("recover"))
+  ignore(out.insert("await"))
+  ignore(out.insert("true"))
+  ignore(out.insert("false"))
+  ignore(out.insert("unit"))
+}
+
+fn reserved(name: String) -> Bool / {} = RESERVED_WORDS.contains(name)
+
+fn ident(s: scoped mut Cursor) -> Result[(String, diag.Span), diag.Diag] / {} =
+  match peek(s, 0).kind {
+    .Id(name) if reserved(name) => .Err(error(s, "unexpected reserved keyword '${name}'")),
+    .Id(name) => .Ok((name, advance(s).at)),
+    _ => .Err(error(s, "expected identifier"))
+  }
+
+fn member(s: scoped mut Cursor) -> Result[(String, diag.Span), diag.Diag] / {} =
+  match peek(s, 0).kind {
+    .Id(name) => .Ok((name, advance(s).at)),
+    _ => .Err(error(s, "expected field or member name"))
+  }
+
+// The builder cannot return a Result directly. Stop at the first error,
+// preserving its location even when the failing item consumed tokens.
+fn collect[T](item: scoped fn() -> Result[Option[T], diag.Diag] / {}) -> Result[List[T], diag.Diag] / {} {
+  let mut failure: Option[diag.Diag] = .None
+  let items = List[T].build { out =>
+    loop {
+      match item() {
+        .Ok(.Some(x)) => out.push(x),
+        .Ok(.None) => break,
+        .Err(d) => { failure = .Some(d); break }
+      }
+    }
+  }
+  match failure {
+    .None => .Ok(items),
+    .Some(d) => .Err(d)
+  }
+}
+
+// Delimited lists admit a trailing comma. An empty stop symbol denotes
+// an undelimited, nonempty sequence (where clauses, paths, constraints).
+fn separated[T](s: scoped mut Cursor, sep: String, stop: String, required: Bool,
+                item: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[List[T], diag.Diag] / {} {
+  let mut first = true
+  collect[T](() => {
+    if !first && !eat(s, sep) { return .Ok(.None) }
+    if (!first || !required) && stop != "" && sym(s, stop) { return .Ok(.None) }
+    first = false
+    .Ok(.Some(item(s)?))
+  })
+}
+
+fn comma[T](s: scoped mut Cursor, stop: String, required: Bool,
+            item: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[List[T], diag.Diag] / {} =
+  separated(s, ",", stop, required, item)
+
+fn prepend[T](first: T, rest: List[T]) -> List[T] / {} =
+  List[T].build { out =>
+    out.push(first)
+    let mut i = 0
+    while i < rest.len {
+      out.push(rest[i])
+      i = i + 1
+    }
+  }
+
+fn qualified(s: scoped mut Cursor) -> Result[List[String], diag.Diag] / {} =
+  separated[String](s, ".", "", true, cur => .Ok(ident(cur)?.0))
+
+// Types, requirements and effects
+
+fn effects(s: scoped mut Cursor) -> Result[(Option[List[ast.EffectTag]], List[(String, diag.Span)]), diag.Diag] / {} {
+  if !eat(s, "/") { return .Ok((.None, [])) }
+  let items = if eat(s, "{") {
+    let names = comma(s, "}", false, ident)?
+    ignore(expect(s, "}")?)
+    names
+  } else { [ident(s)?] }
+  let tags = List[ast.EffectTag].build { out =>
+    let mut i = 0
+    while i < items.len {
+      let name = items[i].0
+      match name {
+        "IO" => out.push(.EffIo),
+        "Async" => out.push(.EffAsync),
+        "Mut" => out.push(.EffMut),
+        _ => out.push(.EffVar(name))
+      }
+      i = i + 1
+    }
+  }
+  let spans = List[(String, diag.Span)].build { out =>
+    let mut i = 0
+    while i < tags.len {
+      match tags[i] {
+        .EffVar(_) => out.push(items[i]),
+        _ => unit
+      }
+      i = i + 1
+    }
+  }
+  .Ok((.Some(ast.normalize_effects(tags)), spans))
+}
+
+fn type_args(s: scoped mut Cursor) -> Result[List[ast.Typ], diag.Diag] / {} {
+  if !eat(s, "[") { return .Ok([]) }
+  let args = comma(s, "]", true, typ)?
+  ignore(expect(s, "]")?)
+  .Ok(args)
+}
+
+fn iface_ref(s: scoped mut Cursor) -> Result[ast.IfaceRef, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  let path = qualified(s)?
+  let args = type_args(s)?
+  .Ok(ast.IfaceRef(path, args, through(start, peek(s, -1).at)))
+}
+
+fn typ(s: scoped mut Cursor) -> Result[ast.Typ, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  let sendable = kw(s, "Sendable") && peek(s, 1).kind == lexer.TokKind.Id("fn")
+  if sendable { ignore(advance(s)) }
+  if eat_kw(s, "fn") {
+    let params = fn_types(s)?
+    let ret = typ(s)?
+    let (row, spans) = effects(s)?
+    return .Ok(.TFn(sendable, params, ret, row, spans, through(start, ast.typ_span(ret))))
+  }
+  if eat(s, "(") {
+    if sym(s, ")") { return .Ok(.TNamed(["Unit"], [], through(start, advance(s).at))) }
+    let first = typ(s)?
+    if eat(s, ",") {
+      let rest = comma(s, ")", true, typ)?
+      let close = expect(s, ")")?
+      return .Ok(.TTuple(prepend(first, rest), through(start, close)))
+    }
+    ignore(expect(s, ")")?)
+    return .Ok(first)
+  }
+  let named = iface_ref(s)?
+  .Ok(.TNamed(named.ir_path, named.ir_args, named.ir_at))
+}
+
+fn fn_types(s: scoped mut Cursor) -> Result[List[ast.ParamTyp], diag.Diag] / {} {
+  ignore(expect(s, "(")?)
+  let params = comma(s, ")", false, param_typ)?
+  ignore(expect(s, ")")?)
+  ignore(expect(s, "->")?)
+  .Ok(params)
+}
+
+fn param_typ(s: scoped mut Cursor) -> Result[ast.ParamTyp, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  if !eat_kw(s, "scoped") { return .Ok(.PTValue(typ(s)?)) }
+  if eat_kw(s, "fn") {
+    let params = fn_types(s)?
+    let ret = typ(s)?
+    let (row, spans) = effects(s)?
+    return .Ok(.PTScopedFn(params, ret, row, spans, through(start, ast.typ_span(ret))))
+  }
+  let mutable = eat_kw(s, "mut")
+  let value = typ(s)?
+  .Ok(.PTScoped(mutable, value, through(start, ast.typ_span(value))))
+}
+
+fn requirement(s: scoped mut Cursor) -> Result[ast.Requirement, diag.Diag] / {} {
+  let iface = iface_ref(s)?
+  if eat_kw(s, "for") {
+    let subject = typ(s)?
+    return .Ok(ast.Requirement(iface, subject, through(iface.ir_at, ast.typ_span(subject))))
+  }
+  if iface.ir_args.len == 1 {
+    return .Ok(ast.Requirement(iface.copy(ir_args = []), iface.ir_args[0], iface.ir_at))
+  }
+  .Err(error(s, "expected 'for <SubjectType>' in interface requirement"))
+}
+
+fn where_clause(s: scoped mut Cursor) -> Result[List[ast.WhereItem], diag.Diag] / {} {
+  if !eat_kw(s, "where") { return .Ok([]) }
+  comma[ast.WhereItem](s, "", true, cur => {
+    let (name, at) = ident(cur)?
+    ignore(expect(cur, ":")?)
+    let req = requirement(cur)?
+    .Ok(ast.WhereItem(name, req, through(at, req.req_at)))
+  })
+}
+
+fn type_param(s: scoped mut Cursor) -> Result[ast.TypeParam, diag.Diag] / {} {
+  let (name, at) = ident(s)?
+  if !eat(s, ":") { return .Ok(ast.TypeParam(name, .BoundAny, at)) }
+  let (cap, end_at) = ident(s)?
+  let bound: ast.CapBound = match cap {
+    "Data" => .BoundData,
+    "Sendable" => .BoundSendable,
+    "Effect" => .BoundEffect,
+    _ => return .Err(error(s, "unknown capability bound '${cap}' (expected Data, Sendable, or Effect)"))
+  }
+  .Ok(ast.TypeParam(name, bound, through(at, end_at)))
+}
+
+fn type_params(s: scoped mut Cursor) -> Result[List[ast.TypeParam], diag.Diag] / {} {
+  if !eat(s, "[") { return .Ok([]) }
+  let params = comma(s, "]", true, type_param)?
+  ignore(expect(s, "]")?)
+  .Ok(params)
+}
+
+fn param(s: scoped mut Cursor) -> Result[ast.Param, diag.Diag] / {} {
+  let is_using = eat_kw(s, "using")
+  let (name, at) = ident(s)?
+  ignore(expect(s, ":")?)
+  if is_using {
+    let req = requirement(s)?
+    return .Ok(.PUsing(name, req, through(at, req.req_at)))
+  }
+  let t = param_typ(s)?
+  .Ok(.PVal(name, t, through(at, ast.param_typ_span(t))))
+}
+
+fn fields(s: scoped mut Cursor, allow_mut: Bool) -> Result[List[ast.FieldDecl], diag.Diag] / {} {
+  ignore(expect(s, "(")?)
+  let items = comma[ast.FieldDecl](s, ")", false, cur => {
+    let start = peek(cur, 0).at
+    let mutable = allow_mut && eat_kw(cur, "mut")
+    let (name, _) = ident(cur)?
+    ignore(expect(cur, ":")?)
+    let t = typ(cur)?
+    .Ok(ast.FieldDecl(name, mutable, t, through(start, ast.typ_span(t))))
+  })?
+  ignore(expect(s, ")")?)
+  .Ok(items)
+}
+
+// Imports
+
+fn version(s: scoped mut Cursor) -> Result[Option[String], diag.Diag] / {} {
+  if !eat_kw(s, "version") { return .Ok(.None) }
+  match peek(s, 0).kind {
+    .Str(value) => { ignore(advance(s)); .Ok(.Some(value)) },
+    _ => .Err(error(s, "expected string literal"))
+  }
+}
+
+fn alias(s: scoped mut Cursor) -> Result[Option[String], diag.Diag] / {} {
+  if !eat_kw(s, "as") { return .Ok(.None) }
+  .Ok(.Some(ident(s)?.0))
+}
+
+fn extension_import(s: scoped mut Cursor) -> Result[ast.ImportKind, diag.Diag] / {} {
+  let mut first = true
+  let mut star = false
+  let segments = collect[String](() => {
+    if !first {
+      if !eat(s, ".") { return .Ok(.None) }
+      if eat(s, "*") { star = true; return .Ok(.None) }
+    }
+    first = false
+    .Ok(.Some(ident(s)?.0))
+  })?
+  if star { return .Ok(.ImpExtension(segments, .None)) }
+  let last = segments.len - 1
+  if last == 0 { return .Err(error(s, "expected Bundle.* or Bundle.member in import extension")) }
+  .Ok(.ImpExtension(segments[0..<last], .Some(segments[last])))
+}
+
+fn import_decl(s: scoped mut Cursor, public: Bool) -> Result[ast.ImportDecl, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  if public { ignore(advance(s)) }
+  ignore(expect_kw(s, "import")?)
+  let kind: ast.ImportKind = if eat_kw(s, "module") {
+    let path = qualified(s)?
+    .ImpModule(path, alias(s)?)
+  } else if eat_kw(s, "package") {
+    let (name, _) = ident(s)?
+    let ver = version(s)?
+    let path: Option[List[String]] = if eat_kw(s, "module") { .Some(qualified(s)?) } else { .None }
+    .ImpPackage(name, ver, path, alias(s)?)
+  } else if eat_kw(s, "extension") {
+    if public { return .Err(error(s, "pub import extension is not allowed")) }
+    extension_import(s)?
+  } else {
+    return .Err(error(s, "expected 'module', 'package', or 'extension' after 'import'"))
+  }
+  .Ok(ast.ImportDecl(public, kind, through(start, peek(s, -1).at)))
+}
+
+// Patterns
+
+fn literal(kind: lexer.TokKind) -> Option[ast.Literal] / {} = match kind {
+  .Id("true") => .Some(.LBool(true)),
+  .Id("false") => .Some(.LBool(false)),
+  .Id("unit") => .Some(.LUnit),
+  .IntLit(n) => .Some(.LInt(n)),
+  .FloatLit(f) => .Some(.LFloat(f)),
+  .Str(text) => .Some(.LString(text)),
+  .BytesLit(data) => .Some(.LBytes(data)),
+  .RuneLit(cp) => .Some(.LRune(cp)),
+  _ => .None
+}
+
+fn valid_id(kind: lexer.TokKind) -> Bool / {} = match kind {
+  .Id(name) => !reserved(name),
+  _ => false
+}
+
+fn pattern(s: scoped mut Cursor) -> Result[ast.Pattern, diag.Diag] / {} {
+  let token = peek(s, 0)
+  let start = token.at
+  match literal(token.kind) {
+    .Some(value) => { ignore(advance(s)); return .Ok(ast.Pattern(.PatLit(value), start)) },
+    .None => unit
+  }
+  if eat_kw(s, "_") { return .Ok(ast.Pattern(.PatWild, start)) }
+  if eat(s, "(") {
+    let first = pattern(s)?
+    ignore(expect(s, ",")?)
+    let rest = comma(s, ")", true, pattern)?
+    let close = expect(s, ")")?
+    return .Ok(ast.Pattern(.PatTuple(prepend(first, rest)), through(start, close)))
+  }
+  if eat(s, "-") {
+    let lit: ast.Literal = match peek(s, 0).kind {
+      .IntLit(n) => .LInt(n.wrapping_neg()),
+      .FloatLit(f) => .LFloat(-f),
+      _ => return .Err(error(s, "expected number after '-' in pattern"))
+    }
+    return .Ok(ast.Pattern(.PatLit(lit), through(start, advance(s).at)))
+  }
+  let dot = eat(s, ".")
+  if !dot && !valid_id(token.kind) { return .Err(error(s, "expected pattern")) }
+  let path = if dot { [ident(s)?.0] } else { qualified(s)? }
+  let last = path.len - 1
+  if !dot && last == 0 && !sym(s, "(") { return .Ok(ast.Pattern(.PatVar(path[0]), start)) }
+  let args: List[ast.Pattern] = if eat(s, "(") {
+    let items = comma(s, ")", false, pattern)?
+    ignore(expect(s, ")")?)
+    items
+  } else { [] }
+  let node: ast.PatternNode = .PatCtor(path[0..<last], path[last], args)
+  .Ok(ast.Pattern(node, through(start, peek(s, -1).at)))
+}
+
+// A lambda head may be empty or have a trailing comma inside parentheses.
+// Trailing-block parameters have neither parentheses nor a trailing comma.
+fn params_start(s: scoped mut Cursor, parens: Bool) -> Bool / {} {
+  let mut i = if parens { 1 } else { 0 }
+  loop {
+    if parens && peek(s, i).kind == lexer.TokKind.Sym(")") {
+      return peek(s, i + 1).kind == lexer.TokKind.Sym("=>")
+    }
+    if !valid_id(peek(s, i).kind) { return false }
+    let next = peek(s, i + 1).kind
+    if next != lexer.TokKind.Sym(",") {
+      if !parens { return next == lexer.TokKind.Sym("=>") }
+      return next == lexer.TokKind.Sym(")") && peek(s, i + 2).kind == lexer.TokKind.Sym("=>")
+    }
+    i = i + 2
+  }
+}
+
+fn lambda_start(s: scoped mut Cursor) -> Bool / {} {
+  if sym(s, "(") { return params_start(s, true) }
+  valid_id(peek(s, 0).kind) && peek(s, 1).kind == lexer.TokKind.Sym("=>")
+}
+
+// A single bracket argument normally remains an index for the checker.
+// Probe parenthesized types on an independent cursor so a failed probe
+// cannot consume tokens in an index expression.
+fn tuple_type_arg(s: scoped mut Cursor, end_pos: Int) -> Bool / {} {
+  let start = s.pos + 1
+  let probe = Cursor(s.tokens, start, s.trailing, s.lambdas)
+  let mut matched = false
+  ignore(Cursor.build(probe) { p =>
+    match typ(p) {
+      .Ok(.TTuple(_, _)) => matched = p.pos == end_pos,
+      .Ok(.TNamed(path, args, _)) => {
+        matched = path == ["Unit"] && args.len == 0 &&
+          p.tokens[start + 1].kind == lexer.TokKind.Sym(")") && p.pos == end_pos
+      },
+      _ => unit
+    }
+  })
+  matched
+}
+
+fn explicit_type_args(s: scoped mut Cursor) -> Bool / {} {
+  let mut depth = 1
+  let mut has_comma = false
+  let mut i = 1
+  loop {
+    match peek(s, i).kind {
+      .Eof => return false,
+      .Sym(op) => {
+        if op == "[" || op == "(" || op == "{" {
+          depth = depth + 1
+        } else if op == "]" && depth == 1 {
+          if has_comma { return true }
+          let first = peek(s, 1).kind
+          if first == lexer.TokKind.Id("fn") { return true }
+          if first == lexer.TokKind.Id("Sendable") { return peek(s, 2).kind == lexer.TokKind.Id("fn") }
+          let end_pos = s.pos + i
+          return first == lexer.TokKind.Sym("(") && tuple_type_arg(s, end_pos)
+        } else if depth > 1 && (op == "]" || op == ")" || op == "}") {
+          depth = depth - 1
+        } else if op == "," && depth == 1 {
+          has_comma = true
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+}
+
+// Expressions. Restore the enclosing flags before propagating an error.
+fn expr_with(s: scoped mut Cursor, trailing: Bool) -> Result[ast.Expr, diag.Diag] / {} {
+  let old = s.trailing
+  s.trailing = trailing
+  let result = expr(s)
+  s.trailing = old
+  result
+}
+
+fn item_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} = expr_with(s, true)
+
+fn guard_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let old_trailing = s.trailing
+  let old_lambdas = s.lambdas
+  s.trailing = false
+  s.lambdas = false
+  let result = binary(s, 1)
+  s.lambdas = old_lambdas
+  s.trailing = old_trailing
+  result
+}
+
+fn expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let left = binary(s, 1)?
+  if !eat(s, "=") { return .Ok(left) }
+  let right = expr(s)?
+  .Ok(ast.Expr(.EAssign(left, right), through(left.at, right.at)))
+}
+
+fn binary(s: scoped mut Cursor, min_prec: Int) -> Result[ast.Expr, diag.Diag] / {} {
+  let mut left = prefix(s)?
+  loop {
+    match peek(s, 0).kind {
+      .Sym(op) => {
+        let prec = lexer.precedence(op)
+        if prec < min_prec { break }
+        ignore(advance(s))
+        let right = binary(s, prec + 1)?
+        left = ast.Expr(.EBinary(op, left, right), through(left.at, right.at))
+      },
+      _ => break
+    }
+  }
+  .Ok(left)
+}
+
+fn prefix(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let t = peek(s, 0)
+  match t.kind {
+    .Sym(op) if op == "-" || op == "!" || op == "~" => {
+      ignore(advance(s))
+      let x = prefix(s)?
+      .Ok(ast.Expr(.EUnary(op, x), through(t.at, x.at)))
+    },
+    .Id("await") => {
+      ignore(advance(s))
+      let x = prefix(s)?
+      .Ok(ast.Expr(.EAwait(x), through(t.at, x.at)))
+    },
+    _ => postfix(s)
+  }
+}
+
+fn call_arg(s: scoped mut Cursor) -> Result[ast.Arg, diag.Diag] / {} {
+  if kw(s, "using") && peek(s, 1).kind == lexer.TokKind.Sym(":") {
+    let start = advance(s).at
+    ignore(advance(s))
+    let path = qualified(s)?
+    let args = type_args(s)?
+    return .Ok(.ArgUsing(path.join("."), args, through(start, peek(s, -1).at)))
+  }
+  .Ok(.ArgExpr(item_expr(s)?))
+}
+
+fn update(s: scoped mut Cursor) -> Result[(String, ast.Expr, diag.Span), diag.Diag] / {} {
+  let (name, start) = member(s)?
+  ignore(expect(s, "=")?)
+  let value = item_expr(s)?
+  .Ok((name, value, through(start, value.at)))
+}
+
+fn dot_suffix(s: scoped mut Cursor, base: ast.Expr) -> Result[ast.ExprNode, diag.Diag] / {} {
+  match peek(s, 0).kind {
+    .IntLit(n) => { ignore(advance(s)); return .Ok(.ETupleProj(base, n)) },
+    _ => unit
+  }
+  let (name, _) = member(s)?
+  if name == "copy" && sym(s, "(") && peek(s, 1).kind != lexer.TokKind.Sym(")") &&
+     peek(s, 2).kind == lexer.TokKind.Sym("=") {
+    ignore(advance(s))
+    let updates = comma(s, ")", true, update)?
+    ignore(expect(s, ")")?)
+    return .Ok(.ECopy(base, updates))
+  }
+  .Ok(.EField(base, name))
+}
+
+fn postfix(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let mut base = atom(s)?
+  loop {
+    let node: ast.ExprNode = if sym(s, "(") || (sym(s, "[") && explicit_type_args(s)) {
+      let types = type_args(s)?
+      let args: List[ast.Arg] = if eat(s, "(") {
+        let items = comma(s, ")", false, call_arg)?
+        ignore(expect(s, ")")?)
+        items
+      } else { [] }
+      .ECall(base, types, args)
+    } else if eat(s, "[") {
+      let index = item_expr(s)?
+      ignore(expect(s, "]")?)
+      .EIndex(base, index)
+    } else if eat(s, "?") {
+      .ETry(base)
+    } else if eat(s, ".") {
+      dot_suffix(s, base)?
+    } else if s.trailing && eat(s, "{") {
+      ignore(gap(s))
+      let params: List[(String, diag.Span)] = if params_start(s, false) {
+        let names = comma(s, "", true, ident)?
+        ignore(expect(s, "=>")?)
+        names
+      } else { [] }
+      let body = statements(s)?
+      ignore(expect(s, "}")?)
+      .ETrailing(base, params, body)
+    } else {
+      break
+    }
+    base = ast.Expr(node, through(base.at, peek(s, -1).at))
+  }
+  .Ok(base)
+}
+
+fn block(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let start = expect(s, "{")?
+  let body = statements(s)?
+  let end_at = expect(s, "}")?
+  .Ok(ast.Expr(.EBlock(body), through(start, end_at)))
+}
+
+fn statements(s: scoped mut Cursor) -> Result[List[ast.Stmt], diag.Diag] / {} {
+  ignore(gap(s))
+  let mut more = true
+  collect[ast.Stmt](() => {
+    if !more || sym(s, "}") || peek(s, 0).kind == lexer.TokKind.Eof { return .Ok(.None) }
+    let stmt = statement(s)?
+    more = gap(s)
+    .Ok(.Some(stmt))
+  })
+}
+
+fn opt_type(s: scoped mut Cursor, separator: String) -> Result[Option[ast.Typ], diag.Diag] / {} {
+  if eat(s, separator) { return .Ok(.Some(typ(s)?)) }
+  .Ok(.None)
+}
+
+fn starts_fn(s: scoped mut Cursor) -> Bool / {} =
+  kw(s, "fn") || (kw(s, "unsafe") && peek(s, 1).kind == lexer.TokKind.Id("fn"))
+
+fn statement(s: scoped mut Cursor) -> Result[ast.Stmt, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  if eat_kw(s, "let") {
+    let mutable = eat_kw(s, "mut")
+    let pat = if !mutable && sym(s, "(") {
+      pattern(s)?
+    } else {
+      let (name, at) = ident(s)?
+      ast.Pattern(.PatVar(name), at)
+    }
+    let annotation = opt_type(s, ":")?
+    ignore(expect(s, "=")?)
+    let value = item_expr(s)?
+    return .Ok(.SLet(mutable, pat, annotation, value, through(start, value.at)))
+  }
+  if starts_fn(s) { return .Ok(.SLocalFn(fn_decl(s, start, .Internal, false)?)) }
+  if kw(s, "import") { return .Ok(.SImport(import_decl(s, false)?)) }
+  if eat_kw(s, "defer") {
+    let body = block(s)?
+    return .Ok(.SDefer(body, through(start, body.at)))
+  }
+  if eat_kw(s, "use") {
+    let (name, _) = ident(s)?
+    ignore(expect(s, "<-")?)
+    let rhs = item_expr(s)?
+    return .Ok(.SUse(name, rhs, through(start, rhs.at)))
+  }
+  .Ok(.SExpr(item_expr(s)?))
+}
+
+fn embedded(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let value = expr(s)?
+  while peek(s, 0).kind == lexer.TokKind.Newline { ignore(advance(s)) }
+  if peek(s, 0).kind != lexer.TokKind.Eof { return .Err(error(s, "expected end of interpolation")) }
+  .Ok(ast.Expr(.EShow(value), value.at))
+}
+
+fn template(parts: List[lexer.StringPart], at: diag.Span) -> Result[ast.Expr, diag.Diag] / {} {
+  let mut i = 0
+  let values = collect[ast.Expr](() => {
+    if i == parts.len { return .Ok(.None) }
+    let part = parts[i]
+    i = i + 1
+    match part {
+      .Text(text) => .Ok(.Some(ast.Expr(.ELit(.LString(text)), at))),
+      .Embedded(tokens) => .Ok(.Some(parse_stream(lexer.fold_layout(tokens), embedded)?))
+    }
+  })?
+  .Ok(ast.Expr(.ETemplate(values), at))
+}
+
+fn jump(s: scoped mut Cursor, start: diag.Span, is_break: Bool) -> Result[ast.Expr, diag.Diag] / {} {
+  let empty = match peek(s, 0).kind {
+    .Newline => true,
+    .Eof => true,
+    .Sym(op) => op == ";" || op == "}" || op == ")" || op == "]" || op == ",",
+    _ => false
+  }
+  let mut end_at = start
+  let payload: Option[ast.Expr] = if empty { .None } else {
+    let value = expr(s)?
+    end_at = value.at
+    .Some(value)
+  }
+  let node: ast.ExprNode = if is_break { .EBreak(payload) } else { .EReturn(payload) }
+  .Ok(ast.Expr(node, through(start, end_at)))
+}
+
+fn if_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let start = advance(s).at
+  let cond = expr_with(s, false)?
+  let yes = block(s)?
+  let saved = s.pos
+  ignore(gap(s))
+  if !eat_kw(s, "else") {
+    s.pos = saved
+    return .Ok(ast.Expr(.EIf(cond, yes, .None), through(start, yes.at)))
+  }
+  let no = if kw(s, "if") { if_expr(s)? } else { block(s)? }
+  .Ok(ast.Expr(.EIf(cond, yes, .Some(no)), through(start, no.at)))
+}
+
+fn match_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let start = advance(s).at
+  let scrut = expr_with(s, false)?
+  ignore(expect(s, "{")?)
+  ignore(gap(s))
+  let arms = collect[ast.MatchArm](() => {
+    if sym(s, "}") { return .Ok(.None) }
+    let pat = pattern(s)?
+    let guard: Option[ast.Expr] = if eat_kw(s, "if") { .Some(guard_expr(s)?) } else { .None }
+    ignore(expect(s, "=>")?)
+    let body = item_expr(s)?
+    ignore(eat(s, ","))
+    ignore(gap(s))
+    .Ok(.Some(ast.MatchArm(pat, guard, body, through(pat.pat_at, body.at))))
+  })?
+  let end_at = expect(s, "}")?
+  .Ok(ast.Expr(.EMatch(scrut, arms), through(start, end_at)))
+}
+
+fn atom(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let token = peek(s, 0)
+  let start = token.at
+  if s.lambdas && lambda_start(s) {
+    let params = if eat(s, "(") {
+      let names = comma(s, ")", false, ident)?
+      ignore(expect(s, ")")?)
+      names
+    } else { [ident(s)?] }
+    ignore(expect(s, "=>")?)
+    let body = expr(s)?
+    return .Ok(ast.Expr(.ELambda(params, body), through(start, body.at)))
+  }
+  match literal(token.kind) {
+    .Some(value) => { ignore(advance(s)); return .Ok(ast.Expr(.ELit(value), start)) },
+    .None => unit
+  }
+  if sym(s, "{") { return block(s) }
+  if kw(s, "if") { return if_expr(s) }
+  if kw(s, "match") { return match_expr(s) }
+  if eat(s, "(") {
+    if sym(s, ")") { return .Ok(ast.Expr(.ELit(.LUnit), through(start, advance(s).at))) }
+    let first = item_expr(s)?
+    let node: ast.ExprNode = if eat(s, ",") {
+      let rest = comma(s, ")", true, item_expr)?
+      .ETuple(prepend(first, rest))
+    } else { first.node }
+    let end_at = expect(s, ")")?
+    return .Ok(ast.Expr(node, through(start, end_at)))
+  }
+  if eat(s, "[") {
+    let items = comma(s, "]", false, item_expr)?
+    let end_at = expect(s, "]")?
+    return .Ok(ast.Expr(.EList(items), through(start, end_at)))
+  }
+  if eat(s, ".") {
+    let (tag, _) = ident(s)?
+    let args: Option[List[ast.Expr]] = if eat(s, "(") {
+      let items = comma(s, ")", false, item_expr)?
+      ignore(expect(s, ")")?)
+      .Some(items)
+    } else { .None }
+    return .Ok(ast.Expr(.EVariant([], tag, args), through(start, peek(s, -1).at)))
+  }
+  if eat_kw(s, "while") {
+    let cond = expr_with(s, false)?
+    let body = block(s)?
+    return .Ok(ast.Expr(.EWhile(cond, body), through(start, body.at)))
+  }
+  if kw(s, "unsafe") || kw(s, "recover") || kw(s, "loop") {
+    ignore(advance(s))
+    let body = block(s)?
+    let node: ast.ExprNode = match token.kind {
+      .Id("unsafe") => .EUnsafe(body),
+      .Id("recover") => .ERecover(body),
+      _ => .ELoop(body)
+    }
+    return .Ok(ast.Expr(node, through(start, body.at)))
+  }
+  if eat_kw(s, "break") { return jump(s, start, true) }
+  if eat_kw(s, "return") { return jump(s, start, false) }
+  if eat_kw(s, "continue") { return .Ok(ast.Expr(.EContinue, start)) }
+  match token.kind {
+    .Template(parts) => { ignore(advance(s)); template(parts, start) },
+    .Id(name) if !reserved(name) => { ignore(advance(s)); .Ok(ast.Expr(.EVar(name), start)) },
+    _ => .Err(error(s, "expected expression"))
+  }
+}
+
+// Functions and top-level declarations
+
+fn visibility(s: scoped mut Cursor) -> ast.Vis / {} {
+  if eat_kw(s, "pub") { return .Public }
+  ignore(eat_kw(s, "internal"))
+  .Internal
+}
+
+fn fn_sig(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, allow_self: Bool) -> Result[ast.FnSig, diag.Diag] / {} {
+  let is_unsafe = eat_kw(s, "unsafe")
+  ignore(expect_kw(s, "fn")?)
+  let (name, name_at) = ident(s)?
+  let tparams = type_params(s)?
+  ignore(expect(s, "(")?)
+  let has_self = allow_self && eat_kw(s, "self")
+  let params: List[ast.Param] = if !has_self || eat(s, ",") {
+    comma(s, ")", has_self, param)?
+  } else { [] }
+  ignore(expect(s, ")")?)
+  let ret = opt_type(s, "->")?
+  let constraints = where_clause(s)?
+  let (row, spans) = effects(s)?
+  .Ok(ast.FnSig(vis, is_unsafe, name, name_at, tparams, has_self, params, ret,
+                constraints, row, spans, through(start, peek(s, -1).at)))
+}
+
+fn fn_decl(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, allow_self: Bool) -> Result[ast.FnDecl, diag.Diag] / {} {
+  let signature = fn_sig(s, start, vis, allow_self)?
+  let body = if eat(s, "=") { item_expr(s)? } else { block(s)? }
+  .Ok(ast.FnDecl(signature, body, through(start, body.at)))
+}
+
+fn conforms(s: scoped mut Cursor) -> Result[List[ast.IfaceRef], diag.Diag] / {} {
+  if !eat(s, ":") { return .Ok([]) }
+  comma(s, "", true, iface_ref)
+}
+
+fn methods(s: scoped mut Cursor, opened: Bool) -> Result[List[ast.FnDecl], diag.Diag] / {} {
+  if !opened { ignore(expect(s, "{")?) }
+  collect[ast.FnDecl](() => {
+    ignore(gap(s))
+    if eat(s, "}") { return .Ok(.None) }
+    let start = peek(s, 0).at
+    let vis = visibility(s)
+    .Ok(.Some(fn_decl(s, start, vis, true)?))
+  })
+}
+
+fn signatures(s: scoped mut Cursor) -> Result[List[ast.FnSig], diag.Diag] / {} {
+  ignore(expect(s, "{")?)
+  collect[ast.FnSig](() => {
+    ignore(gap(s))
+    if eat(s, "}") { return .Ok(.None) }
+    let start = peek(s, 0).at
+    let vis = visibility(s)
+    .Ok(.Some(fn_sig(s, start, vis, true)?))
+  })
+}
+
+fn enum_cases(s: scoped mut Cursor) -> Result[List[ast.EnumCase], diag.Diag] / {} {
+  ignore(expect(s, "{")?)
+  collect[ast.EnumCase](() => {
+    ignore(gap(s))
+    if sym(s, "}") || kw(s, "pub") || kw(s, "internal") || starts_fn(s) { return .Ok(.None) }
+    let (name, start) = ident(s)?
+    let items: List[ast.FieldDecl] = if sym(s, "(") { fields(s, false)? } else { [] }
+    let at = through(start, peek(s, -1).at)
+    ignore(eat(s, ","))
+    .Ok(.Some(ast.EnumCase(name, items, at)))
+  })
+}
+
+fn decl(s: scoped mut Cursor) -> Result[ast.Decl, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  let vis = visibility(s)
+  let is_opaque = if kw(s, "opaque") {
+    ignore(advance(s))
+    if !kw(s, "record") && !kw(s, "class") && !kw(s, "enum") {
+      return .Err(error(s, "'opaque' modifier is only valid on record, class, or enum declarations"))
+    }
+    true
+  } else { false }
+  if !is_opaque && (kw(s, "fn") || kw(s, "unsafe")) { return .Ok(.DFn(fn_decl(s, start, vis, false)?)) }
+  if eat_kw(s, "const") {
+    let (name, at) = ident(s)?
+    let annotation = opt_type(s, ":")?
+    ignore(expect(s, "=")?)
+    let value = item_expr(s)?
+    return .Ok(.DConst(vis, name, at, annotation, value, through(start, value.at)))
+  }
+  if eat_kw(s, "constraint") {
+    let (name, at) = ident(s)?
+    ignore(expect(s, "[")?)
+    let (subject, subject_at) = ident(s)?
+    ignore(expect(s, "]")?)
+    ignore(expect(s, "=")?)
+    let reqs = separated(s, "+", "", true, requirement)?
+    let end_at = reqs[reqs.len - 1].req_at
+    return .Ok(.DConstraint(vis, name, at, subject, subject_at, reqs, through(start, end_at)))
+  }
+  if !kw(s, "record") && !kw(s, "class") && !kw(s, "enum") &&
+     !kw(s, "interface") && !kw(s, "witness") && !kw(s, "extension") {
+    return .Err(error(s, "expected top-level declaration"))
+  }
+  let kind = advance(s).kind
+  let (name, at) = ident(s)?
+  let tparams = type_params(s)?
+  match kind {
+    .Id("interface") => {
+      let sigs = signatures(s)?
+      .Ok(.DInterface(vis, name, at, tparams, sigs, through(start, peek(s, -1).at)))
+    },
+    .Id("extension") => {
+      ignore(expect_kw(s, "for")?)
+      let target = typ(s)?
+      let fns = methods(s, false)?
+      .Ok(.DExtension(vis, name, at, tparams, target, fns, through(start, peek(s, -1).at)))
+    },
+    .Id("witness") => {
+      ignore(expect(s, ":")?)
+      let iface = iface_ref(s)?
+      ignore(expect_kw(s, "for")?)
+      let target = typ(s)?
+      let constraints = where_clause(s)?
+      let fns = methods(s, false)?
+      .Ok(.DWitness(vis, name, at, tparams, iface, target, constraints, fns, through(start, peek(s, -1).at)))
+    },
+    .Id("enum") => {
+      let interfaces = conforms(s)?
+      let cases = enum_cases(s)?
+      let fns = methods(s, true)?
+      .Ok(.DEnum(vis, is_opaque, name, at, tparams, interfaces, cases, fns, through(start, peek(s, -1).at)))
+    },
+    _ => {
+      let is_class = kind == lexer.TokKind.Id("class")
+      let items = fields(s, is_class)?
+      let interfaces = conforms(s)?
+      let fns: List[ast.FnDecl] = if sym(s, "{") { methods(s, false)? } else { [] }
+      let span = through(start, peek(s, -1).at)
+      if is_class {
+        .Ok(.DClass(vis, is_opaque, name, at, tparams, items, interfaces, fns, span))
+      } else {
+        .Ok(.DRecord(vis, is_opaque, name, at, tparams, items, interfaces, fns, span))
+      }
+    }
+  }
+}
+
+fn file_body(s: scoped mut Cursor) -> Result[ast.File, diag.Diag] / {} {
+  ignore(gap(s))
+  let package_header: Option[ast.PackageHeader] = if kw(s, "package") {
+    let start = advance(s).at
+    let (name, _) = ident(s)?
+    let ver = version(s)?
+    let span = through(start, peek(s, -1).at)
+    ignore(gap(s))
+    .Some(ast.PackageHeader(name, ver, span))
+  } else { .None }
+  let module_path: Option[List[String]] = if eat_kw(s, "module") {
+    let path = qualified(s)?
+    ignore(gap(s))
+    .Some(path)
+  } else { .None }
+  let imports = collect[ast.ImportDecl](() => {
+    let public = kw(s, "pub") && peek(s, 1).kind == lexer.TokKind.Id("import")
+    if !public && !kw(s, "import") { return .Ok(.None) }
+    let imp = import_decl(s, public)?
+    ignore(gap(s))
+    .Ok(.Some(imp))
+  })?
+  let decls = collect[ast.Decl](() => {
+    ignore(gap(s))
+    if peek(s, 0).kind == lexer.TokKind.Eof { return .Ok(.None) }
+    .Ok(.Some(decl(s)?))
+  })?
+  .Ok(ast.File(package_header, module_path, imports, decls))
+}
+
+fn parse_stream[T](tokens: List[lexer.Token], parse: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[T, diag.Diag] / {} {
+  let mut result: Option[Result[T, diag.Diag]] = .None
+  ignore(Cursor.build(Cursor(tokens, 0, true, true)) { s =>
+    result = .Some(parse(s))
+  })
+  match result {
+    .Some(value) => value,
+    .None => panic("cursor builder did not run")
+  }
+}
+
+// Accept the folded, EOF-terminated token stream from syntax.lexer.
+pub fn parse_tokens(tokens: List[lexer.Token]) -> Result[ast.File, diag.Diag] / {} =
+  parse_stream(tokens, file_body)
+
+pub fn parse_file(source: String, text: String) -> Result[ast.File, diag.Diag] / {} =
+  parse_tokens(lexer.lex(source, text)?)

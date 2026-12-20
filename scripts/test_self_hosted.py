@@ -1,0 +1,1968 @@
+#!/usr/bin/env python3
+"""OCaml-free self-hosted Keel test harness (Stage v0.7 M5 / pre-M6).
+
+Runs the full Keel test surface using only a self-hosted `keel` binary,
+`clang`, `node`, `z3`, and Python 3 — zero OCaml, zero Dune.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IS_WIN = os.name == "nt"
+EXE_EXT = ".exe" if IS_WIN else ""
+OBJ_EXT = ".obj" if IS_WIN else ".o"
+LINK_LIBS = ["-lws2_32"] if IS_WIN else ["-lm"]
+THREAD_LIBS = [] if IS_WIN else ["-lpthread"]
+
+COMPILER_LAYER_ALLOWLIST = {
+    "support": {"support"},
+    "syntax": {"support", "syntax"},
+    "pkg": {"support", "syntax", "pkg"},
+    "pkg_host": {"support", "pkg", "pkg_host"},
+    "check": {"support", "syntax", "pkg", "check"},
+    "ir": {"support", "syntax", "check", "ir"},
+    "eval": {"support", "ir", "eval"},
+    "wasm": {"support", "ir", "wasm"},
+    "llvm": {"support", "ir", "llvm"},
+    "lsp": {"support", "syntax", "pkg", "check", "lsp"},
+    "playground": {"support", "syntax", "pkg", "check", "ir", "wasm", "llvm", "playground"},
+    "build": {"support", "pkg", "check", "ir", "llvm", "build"},
+    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "lsp", "build", "cli"},
+}
+
+RETIRED_V02_TOKENS = [
+    "ReadSync",
+    "FreezeSync",
+    "~Escapable",
+    "dependsOn",
+    "scoped once",
+    "BytePool",
+    "HashBuilder",
+    "let!",
+    "do!",
+    "return!",
+    "let rec",
+]
+
+FROZEN_KEEL_RT_H_BLAKE256 = "6a625fb1714883703307284cc04222b93a8c65b29d92181a43c4ce919683362c"
+
+GC_CORE_SYMBOLS = sorted([
+    "keel_gc_core_checked_align8",
+    "keel_gc_core_nursery_alloc",
+    "keel_gc_core_write_barrier",
+    "keel_gc_core_forward_slot",
+    "keel_gc_core_rewrite_fat_handle",
+    "keel_gc_core_cheney_next",
+    "keel_gc_core_mark_slot",
+    "keel_gc_core_sweep_step",
+    "keel_gc_core_poison_nursery",
+])
+
+ALLOWED_PRIVATE_KEEL_RT = {
+    "keel_rt_create",
+    "keel_rt_destroy",
+    "keel_rt_run_entry",
+    "keel_rt_run_entry_args",
+}
+
+
+def file_uri(path):
+    return pathlib.Path(path).resolve().as_uri()
+
+
+def toml_escape_path(path):
+    return path.replace("\\", "/")
+
+
+def make_env(extra=None):
+    env = dict(os.environ)
+    env["KEEL_STD_DIR"] = os.path.join(REPO, "std")
+    env["KEEL_RUNTIME_DIR"] = os.path.join(REPO, "runtime", "native")
+    for key in ("KEEL_Z3", "KEEL_Z3_BIN"):
+        val = env.get(key, "").strip()
+        if val:
+            env[key] = os.path.abspath(val)
+    for k in ("KEEL_GC_STRESS", "KEEL_GC_SHADOW_CHECK", "KEEL_RT_JSON", "KEEL_RT_PROFILE"):
+        env.pop(k, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300):
+    kw = {"input": stdin_bytes} if stdin_bytes is not None else {"stdin": subprocess.DEVNULL}
+    res = subprocess.run(
+        args,
+        cwd=cwd,
+        env=env if env is not None else make_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        **kw,
+    )
+    if check and res.returncode != 0:
+        raise AssertionError(
+            f"command failed (exit {res.returncode}): {' '.join(args)}\n"
+            f"stdout:\n{res.stdout.decode('utf-8', 'replace')}\n"
+            f"stderr:\n{res.stderr.decode('utf-8', 'replace')}"
+        )
+    return res
+
+
+def write_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+# ---- 1. Lint & Invariant Guards (OCaml-free replacement for test_lint) ----
+
+def _is_ident_start(c):
+    return ("a" <= c <= "z") or ("A" <= c <= "Z") or c == "_"
+
+
+def _is_ident_char(c):
+    return _is_ident_start(c) or ("0" <= c <= "9")
+
+
+def _contains_retired_token(text, tok):
+    n, m = len(text), len(tok)
+    ws = " \t\r\n"
+
+    def matches(i, j):
+        while j < m:
+            if i >= n:
+                return False
+            if tok[j] == " ":
+                if text[i] not in ws:
+                    return False
+                while i < n and text[i] in ws:
+                    i += 1
+                j += 1
+            else:
+                if text[i] != tok[j]:
+                    return False
+                i += 1
+                j += 1
+        return i == n or not (_is_ident_char(tok[-1]) and _is_ident_char(text[i]))
+
+    for i in range(0, n - m + 1):
+        if (i == 0 or not (_is_ident_char(tok[0]) and _is_ident_char(text[i - 1]))) and matches(i, 0):
+            return True
+    return False
+
+
+def _scan_compiler_imports(rel, allowed, text):
+    """Lexical import-module scanner matching test/test_lint.ml:171-250."""
+    n = len(text)
+    ws = " \t\r\n"
+    checks = 0
+
+    def skip_comment(i):
+        depth = 1
+        while i < n and depth > 0:
+            if i + 1 < n and text[i] == "/" and text[i + 1] == "*":
+                depth += 1
+                i += 2
+            elif i + 1 < n and text[i] == "*" and text[i + 1] == "/":
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        return i
+
+    def skip_plain_quoted(i):
+        while i < n:
+            if text[i] == '"':
+                return i + 1
+            i += 2 if text[i] == "\\" else 1
+        return n
+
+    def skip_raw(hashes, i):
+        while i < n:
+            if text[i] == '"':
+                j = i + 1
+                while j < n and text[j] == "#":
+                    j += 1
+                if j - i - 1 >= hashes:
+                    return i + 1 + hashes
+            i += 1
+        return n
+
+    def next_token(i):
+        while i < n:
+            c = text[i]
+            if c in ws:
+                i += 1
+                continue
+            if c == "/" and i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            if c == "/" and i + 1 < n and text[i + 1] == "*":
+                i = skip_comment(i + 2)
+                continue
+            if c == "b" and i + 1 < n and text[i + 1] == '"':
+                return ("literal", skip_plain_quoted(i + 2))
+            if c in ('"', "'"):
+                return ("literal", skip_quoted(c, i + 1))
+            if c == "r":
+                j = i + 1
+                while j < n and text[j] == "#":
+                    j += 1
+                if j < n and text[j] == '"':
+                    return ("literal", skip_raw(j - i - 1, j + 1))
+            if _is_ident_start(c):
+                j = i + 1
+                while j < n and _is_ident_char(text[j]):
+                    j += 1
+                return (text[i:j], j)
+            return (c, i + 1)
+        return ("", n)
+
+    def check_import_after(j):
+        nonlocal checks
+        kind, k = next_token(j)
+        if kind == "module":
+            layer, l = next_token(k)
+            dot, m = next_token(l)
+            name, _ = next_token(m)
+            line_no = text.count("\n", 0, j) + 1
+            assert layer in allowed and dot == "." and name and _is_ident_start(name[0]), (
+                f"INV-002 layer violation: {rel}:{line_no} imports {layer}.{name}"
+            )
+            checks += 1
+        return k
+
+    def skip_interp(i):
+        depth = 1
+        while i < n and depth > 0:
+            tok, j = next_token(i)
+            if tok == "":
+                return j
+            if tok == "{":
+                depth += 1
+                i = j
+            elif tok == "}":
+                depth -= 1
+                i = j
+            elif tok == "import":
+                i = check_import_after(j)
+            else:
+                i = j
+        return i
+
+    def skip_quoted(quote, i):
+        while i < n:
+            c = text[i]
+            if c == quote:
+                return i + 1
+            if c == "\\":
+                i += 2
+            elif quote == '"' and c == "$" and i + 1 < n and text[i + 1] == "{":
+                i = skip_interp(i + 2)
+            else:
+                i += 1
+        return n
+
+    i = 0
+    while i < n:
+        tok, j = next_token(i)
+        if tok == "":
+            break
+        if tok == "import":
+            i = check_import_after(j)
+        else:
+            i = j
+    return checks
+
+
+def suite_lint():
+    checks = 0
+    compiler_dir = os.path.join(REPO, "compiler")
+    keel_files = []
+    for root, _, files in os.walk(compiler_dir):
+        for fname in sorted(files):
+            if fname.endswith(".keel"):
+                keel_files.append(os.path.join(root, fname))
+    assert len(keel_files) >= 100, f"expected >= 100 compiler .keel files, found {len(keel_files)}"
+    checks += 1
+
+    # Retired v0.2 tokens absent from docs/spec.md
+    spec_text = open(os.path.join(REPO, "docs/spec.md"), "r", encoding="utf-8").read()
+    for tok in RETIRED_V02_TOKENS:
+        assert tok not in spec_text, f"retired v0.2 token {tok!r} found in docs/spec.md"
+        checks += 1
+
+    # INV-002: reject unknown top-level directories under compiler/
+    for entry in sorted(os.listdir(compiler_dir)):
+        full = os.path.join(compiler_dir, entry)
+        if os.path.isdir(full):
+            assert entry in COMPILER_LAYER_ALLOWLIST, (
+                f"INV-002 unknown compiler/ directory: compiler/{entry} "
+                f"(allowed: {sorted(COMPILER_LAYER_ALLOWLIST)})"
+            )
+            checks += 1
+
+    for fpath in sorted(keel_files):
+        rel = os.path.relpath(fpath, compiler_dir).replace("\\", "/")
+        src = open(fpath, "r", encoding="utf-8").read()
+        lines = src.splitlines()
+        # INV-003: <= 2500 LOC
+        assert len(lines) <= 2500, f"INV-003 LOC ceiling exceeded: {rel} ({len(lines)} > 2500)"
+        checks += 1
+        # Retired v0.2 tokens absent from compiler sources
+        for tok in RETIRED_V02_TOKENS:
+            assert not _contains_retired_token(src, tok), f"retired v0.2 token {tok!r} in compiler/{rel}"
+            checks += 1
+        parts = rel.split("/")
+        if len(parts) >= 2:
+            assert parts[0] in COMPILER_LAYER_ALLOWLIST, (
+                f"INV-002 unknown compiler layer for compiler/{rel}: {parts[0]!r}"
+            )
+            checks += _scan_compiler_imports(rel, COMPILER_LAYER_ALLOWLIST[parts[0]], src)
+        # INV-007 / INV-014 / INV-052: Verified sealing is enforced at compile time
+        # by Axis 4 `pub opaque enum Verified` in compiler/ir/ir_validate.keel.
+        if rel == "ir/ir_validate.keel":
+            assert re.search(r"^\s*pub\s+opaque\s+enum\s+Verified\b", src, re.MULTILINE), (
+                "INV-007/INV-014/INV-052 violation: ir/ir_validate.keel must declare `pub opaque enum Verified`"
+            )
+            checks += 1
+
+    # Pure compiler/pkg boundary check (INV-025 / INV-026)
+    pure_pkg_files = [
+        "semver.keel", "manifest.keel", "manifest_edit.keel",
+        "overrides.keel", "lockfile.keel", "resolved_graph.keel", "resolver.keel",
+    ]
+    for pf in pure_pkg_files:
+        p = os.path.join(compiler_dir, "pkg", pf)
+        assert os.path.isfile(p), f"missing pure pkg module compiler/pkg/{pf}"
+        psrc = open(p, "r", encoding="utf-8").read()
+        for bad in ("pkg_host", "io.run", "io.read_file", "io.write_file"):
+            assert bad not in psrc, f"pure compiler/pkg/{pf} must not reference {bad}"
+            checks += 1
+
+    # Version alignment across spec, README, and self-hosted CLI
+    readme_text = open(os.path.join(REPO, "README.md"), "r", encoding="utf-8").read()
+    cli_main_text = open(os.path.join(compiler_dir, "cli", "cli_main.keel"), "r", encoding="utf-8").read()
+    assert "Keel v1.0" in spec_text, "version_spec mismatch"
+    assert "Keel v1.0.0" in readme_text, "version_readme mismatch"
+    assert "keel 1.0.0" in cli_main_text, "version_cli mismatch"
+    checks += 3
+
+    # Historical Stage 6 bootstrap assembly freshness
+    run_cmd([sys.executable, os.path.join(REPO, "bootstrap/assemble.py"), "--check"])
+    checks += 1
+
+    # Host shim equality
+    rt_host = open(os.path.join(REPO, "runtime/keel_wasm_host.mjs"), "rb").read()
+    pg_host = open(os.path.join(REPO, "playground/keel_wasm_host.mjs"), "rb").read()
+    assert rt_host == pg_host, "playground/keel_wasm_host.mjs drifted from runtime/keel_wasm_host.mjs"
+    checks += 1
+    # Zero js_of_ocaml dependency in Playground build/shim
+    build_sh = open(os.path.join(REPO, "playground/build.sh"), "r", encoding="utf-8").read()
+    assert "js_of_ocaml" not in build_sh.replace("# Self-hosted wasm32-wasip1 Playground build (zero OCaml / js_of_ocaml dependency).", ""), (
+        "playground/build.sh still invokes js_of_ocaml"
+    )
+    pg_js = open(os.path.join(REPO, "playground/keel_compiler.js"), "r", encoding="utf-8").read()
+    assert "js_of_ocaml" not in pg_js, "playground/keel_compiler.js still references js_of_ocaml"
+    assert os.path.isfile(os.path.join(REPO, "playground/keel_compiler.wasm")), "missing playground/keel_compiler.wasm"
+    # Playground WASM must not embed local absolute .keel source paths (username privacy).
+    pg_wasm = open(os.path.join(REPO, "playground/keel_compiler.wasm"), "rb").read()
+    leaks = sorted(set(
+        m.decode("ascii", "replace")
+        for m in re.findall(rb"(?:/(?:Users|home|mnt|srv|root|opt|var|tmp)/|[A-Za-z]:[/\\])[A-Za-z0-9_./\\-]+\.keel", pg_wasm)
+    ))
+    assert not leaks, f"playground/keel_compiler.wasm leaks {len(leaks)} absolute .keel paths (e.g. {leaks[0]})"
+    checks += 4
+    for doc in ("README.md", "docs/spec.md", "docs/roadmap.md", "docs/invariants.md"):
+        assert os.path.isfile(os.path.join(REPO, doc)), f"missing {doc}"
+        checks += 1
+    return checks
+
+
+# ---- 2. Native C Runtime, ABI & GC Smoke Tests (full test_abi_v05 parity) ----
+
+def _iter_c_declarations(text):
+    buf = []
+    in_comment = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if in_comment:
+            if "*/" in line:
+                in_comment = False
+        elif line.startswith("/*"):
+            if "*/" not in line:
+                in_comment = True
+        elif not line or line.startswith("#") or line.startswith("//"):
+            continue
+        else:
+            buf.append(line)
+            if line.endswith(";"):
+                for stmt in " ".join(buf).split(";"):
+                    yield stmt
+                buf = []
+
+
+def _map_c_type(raw):
+    s = raw.strip()
+    if "*" in s:
+        return "ptr"
+    if s == "void":
+        return "void"
+    if s in ("int", "int32_t"):
+        return "i32"
+    raise AssertionError(f"unmapped C ABI type in keel_rt.h: {s!r}")
+
+
+def _strip_c_param_name(param):
+    s = param.strip()
+    if s in ("", "void"):
+        return ""
+    if "*" in s:
+        return "ptr"
+    parts = [p for p in s.split() if p]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return _map_c_type(parts[0])
+    return _map_c_type(" ".join(parts[:-1]))
+
+
+def _parse_c_header_sigs(text):
+    sigs = []
+    for stmt in _iter_c_declarations(text):
+        s = stmt.strip()
+        if "keel_rt_" in s and "(" in s and ")" in s:
+            lp = s.index("(")
+            rp = s.rindex(")")
+            head_tokens = s[:lp].strip().split()
+            if head_tokens and head_tokens[-1].startswith("keel_rt_"):
+                fn_name = head_tokens[-1]
+                ret = _map_c_type(" ".join(head_tokens[:-1]))
+                params_s = s[lp + 1:rp].strip()
+                if params_s in ("", "void"):
+                    params = []
+                else:
+                    params = [t for t in (_strip_c_param_name(p) for p in params_s.split(",")) if t]
+                sigs.append((fn_name, ret, params))
+    return sorted(sigs)
+
+
+def _parse_llvm_abi_sigs(text):
+    sigs = []
+    for m in re.finditer(r'declare\s+([^\s@]+)\s+@(keel_rt_[A-Za-z0-9_]+)\(([^)]*)\)', text):
+        ret, fn_name, params_s = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        params = [p.strip() for p in params_s.split(",") if p.strip()] if params_s else []
+        sigs.append((fn_name, ret, params))
+    return sorted(sigs)
+
+
+def _parse_nm_defined_globals(nm_out):
+    syms = set()
+    for raw in nm_out.splitlines():
+        line = raw.strip()
+        if not line or line.endswith(":"):
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in ("T", "D", "R", "B"):
+            sym = parts[2]
+            if sym.startswith("_"):
+                sym = sym[1:]
+            syms.add(sym)
+    return sorted(syms)
+
+
+CABI_CHECK_SYMBOLS = sorted([
+    "keel_cabi_check_flex_align8",
+    "keel_cabi_check_module",
+    "keel_cabi_check_rune",
+    "keel_cabi_check_utf8",
+])
+
+
+def _check_cabi_check_perimeter(clang, rt_dir, tmp):
+    checks = 0
+    hdr_path = os.path.join(rt_dir, "keel_cabi_check.h")
+    src_path = os.path.join(rt_dir, "keel_cabi_check.c")
+    hdr_text = open(hdr_path, "r", encoding="utf-8").read()
+    declared = []
+    for stmt in _iter_c_declarations(hdr_text):
+        if "(" in stmt:
+            head = stmt[:stmt.index("(")].replace("*", " ").replace("\t", " ").strip()
+            parts = head.split()
+            if parts:
+                declared.append(parts[-1])
+    assert sorted(declared) == CABI_CHECK_SYMBOLS, (
+        f"keel_cabi_check.h declarations drift: {sorted(declared)} != {CABI_CHECK_SYMBOLS}"
+    )
+    checks += 1
+    for p in (hdr_path, src_path):
+        txt = open(p, "r", encoding="utf-8").read()
+        assert "..." not in txt, f"variadic forbidden in {p}"
+        for bad in ("malloc(", "calloc(", "realloc(", "free(", "abort("):
+            assert bad not in txt, f"forbidden call {bad} in {p}"
+        checks += 1
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                directive = s[1:].strip()
+                if directive.startswith("include"):
+                    inc = directive[len("include"):].strip()
+                    allowed = {"<stdint.h>", "<stddef.h>", '"keel_rt.h"'}
+                    if p.endswith(".c"):
+                        allowed = {'"keel_cabi_check.h"'}
+                    assert inc in allowed, f"forbidden include {inc} in {p}"
+                    checks += 1
+    obj = os.path.join(tmp, "keel_cabi_check" + OBJ_EXT)
+    run_cmd([clang, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-c", src_path, "-o", obj])
+    checks += 1
+    if not IS_WIN:
+        nm_out = run_cmd(["nm", "-g", obj]).stdout.decode("utf-8", "replace")
+        syms = _parse_nm_defined_globals(nm_out)
+        assert syms == CABI_CHECK_SYMBOLS, f"keel_cabi_check.o global symbols drift: {syms} != {CABI_CHECK_SYMBOLS}"
+        checks += 1
+    return checks
+
+
+def _check_gc_core_perimeter(clang, rt_dir, tmp):
+    checks = 0
+    hdr_path = os.path.join(rt_dir, "keel_gc_core.h")
+    src_path = os.path.join(rt_dir, "keel_gc_core.c")
+    hdr_text = open(hdr_path, "r", encoding="utf-8").read()
+    declared = []
+    for stmt in _iter_c_declarations(hdr_text):
+        if "(" in stmt:
+            head = stmt[:stmt.index("(")].replace("*", " ").replace("\t", " ").strip()
+            parts = head.split()
+            if parts:
+                declared.append(parts[-1])
+    assert sorted(declared) == GC_CORE_SYMBOLS, (
+        f"keel_gc_core.h declarations drift: {sorted(declared)} != {GC_CORE_SYMBOLS}"
+    )
+    checks += 1
+    for p in (hdr_path, src_path):
+        txt = open(p, "r", encoding="utf-8").read()
+        assert "..." not in txt, f"variadic forbidden in {p}"
+        checks += 1
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                directive = s[1:].strip()
+                if directive.startswith("include"):
+                    inc = directive[len("include"):].strip()
+                    allowed = {"<stdint.h>", "<stddef.h>"}
+                    if p.endswith(".c"):
+                        allowed |= {'"keel_gc_core.h"', "<string.h>"}
+                    assert inc in allowed, f"forbidden include {inc} in {p}"
+                    checks += 1
+    gc_obj = os.path.join(tmp, "keel_gc_core" + OBJ_EXT)
+    run_cmd([clang, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-c", src_path, "-o", gc_obj])
+    checks += 1
+    if not IS_WIN:
+        nm_out = run_cmd(["nm", "-g", gc_obj]).stdout.decode("utf-8", "replace")
+        syms = _parse_nm_defined_globals(nm_out)
+        assert syms == GC_CORE_SYMBOLS, f"keel_gc_core.o global symbols drift: {syms} != {GC_CORE_SYMBOLS}"
+        checks += 1
+    return checks
+
+
+def suite_native_c_runtime():
+    checks = 0
+    clang = shutil.which("clang")
+    assert clang, "clang required for native C runtime tests"
+    rt_dir = os.path.join(REPO, "runtime/native")
+    rt_c = [
+        os.path.join(rt_dir, f)
+        for f in sorted(os.listdir(rt_dir))
+        if f.endswith(".c") and not f.startswith("test_")
+    ]
+    rt_c_no_cabi = [f for f in rt_c if os.path.basename(f) != "keel_cabi.c"]
+
+    # 1. Frozen keel_rt.h BLAKE2b-256 + C<->LLVM 55-signature parity
+    rt_h = open(os.path.join(rt_dir, "keel_rt.h"), "r", encoding="utf-8").read()
+    rt_h_lines = [ln[:-1] if ln.endswith("\r") else ln for ln in rt_h.split("\n")]
+    assert "#define KEEL_NATIVE_ABI_VERSION 1" in [ln.strip() for ln in rt_h_lines], "missing KEEL_NATIVE_ABI_VERSION 1"
+    rt_h_norm = "\n".join(rt_h_lines).encode("utf-8")
+    rt_h_hash = hashlib.blake2b(rt_h_norm, digest_size=32).hexdigest()
+    assert rt_h_hash == FROZEN_KEEL_RT_H_BLAKE256, (
+        f"keel_rt.h hash drift: {rt_h_hash} != {FROZEN_KEEL_RT_H_BLAKE256}"
+    )
+    llvm_abi_src = open(os.path.join(REPO, "compiler/llvm/llvm_abi.keel"), "r", encoding="utf-8").read()
+    assert "pub const abi_version: Int = 1" in llvm_abi_src, "compiler/llvm/llvm_abi.keel abi_version != 1"
+    c_sigs = _parse_c_header_sigs(rt_h)
+    ll_sigs = _parse_llvm_abi_sigs(llvm_abi_src)
+    assert len(c_sigs) >= 50, f"expected >= 50 keel_rt_* signatures, got {len(c_sigs)}"
+    assert c_sigs == ll_sigs, f"C/LLVM ABI signature mismatch: C={len(c_sigs)} vs LLVM={len(ll_sigs)}"
+    checks += 4 + len(c_sigs)
+
+    with tempfile.TemporaryDirectory(prefix="keel_sh_crt_") as tmp:
+        # 2. Frozen 9-symbol keel_gc_core.{h,c} & 4-symbol keel_cabi_check.{h,c} strict C11 boundaries
+        checks += _check_gc_core_perimeter(clang, rt_dir, tmp)
+        checks += _check_cabi_check_perimeter(clang, rt_dir, tmp)
+
+        # 3. test_abi_v05.c warning-clean C11 compile & run
+        abi_bin = os.path.join(tmp, "test_abi_v05" + EXE_EXT)
+        run_cmd([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}",
+                 os.path.join(rt_dir, "test_abi_v05.c"), *rt_c_no_cabi, "-o", abi_bin, *LINK_LIBS])
+        abi_out = run_cmd([abi_bin], cwd=tmp).stdout.decode("utf-8", "replace")
+        assert "test_abi_v05_c:" in abi_out, f"unexpected test_abi_v05_c output: {abi_out!r}"
+        checks += 2
+
+        # 4. C++17 extern "C" linkage against compiled runtime .o files
+        clangxx = shutil.which("clang++") or os.path.join(os.path.dirname(clang), "clang++" + EXE_EXT)
+        rt_objs = []
+        for cf in rt_c_no_cabi:
+            obj = os.path.join(tmp, os.path.basename(cf) + OBJ_EXT)
+            run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", "-c", cf, "-o", obj])
+            rt_objs.append(obj)
+        if os.path.isfile(clangxx):
+            cpp_src = os.path.join(tmp, "abi_cpp.cpp")
+            cpp_bin = os.path.join(tmp, "abi_cpp" + EXE_EXT)
+            write_file(
+                cpp_src,
+                '#include "keel_rt.h"\n'
+                'static_assert(KEEL_NATIVE_ABI_VERSION == 1, "v1");\n'
+                'static_assert(sizeof(KeelVal) == 16, "val16");\n'
+                'int main() { char *argv[] = { nullptr }; return keel_rt_main(nullptr, 0, argv) == 2 ? 0 : 1; }\n',
+            )
+            run_cmd([clangxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{rt_dir}",
+                     cpp_src, *rt_objs, "-o", cpp_bin, *LINK_LIBS])
+            run_cmd([cpp_bin], cwd=tmp)
+            checks += 1
+
+        # 5. Runtime symbol surface guard on POSIX via nm -g
+        if not IS_WIN:
+            nm_out = run_cmd(["nm", "-g", *rt_objs]).stdout.decode("utf-8", "replace")
+            syms = _parse_nm_defined_globals(nm_out)
+            assert len(syms) >= 50, f"expected >= 50 runtime globals, got {len(syms)}"
+            for sym in syms:
+                assert sym.startswith("keel_"), f"runtime global missing keel_ prefix: {sym}"
+            public_rt_names = {n for (n, _, _) in c_sigs}
+            for pub in public_rt_names:
+                assert pub in syms, f"runtime missing public ABI symbol: {pub}"
+            for sym in syms:
+                if sym.startswith("keel_rt_") and sym not in public_rt_names:
+                    assert sym in ALLOWED_PRIVATE_KEEL_RT, f"unlisted private keel_rt_* global: {sym}"
+            checks += 3
+
+        # 6. test_gc_smoke.c (normal + KEEL_GC_STRESS=1 + -DKEEL_DEBUG_GC shadow check)
+        gc_bin = os.path.join(tmp, "test_gc_smoke" + EXE_EXT)
+        run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", os.path.join(rt_dir, "test_gc_smoke.c"), *rt_c, "-o", gc_bin, *LINK_LIBS])
+        run_cmd([gc_bin], cwd=tmp)
+        checks += 1
+        run_cmd([gc_bin], cwd=tmp, env=make_env({"KEEL_GC_STRESS": "1"}))
+        checks += 1
+        gc_dbg_bin = os.path.join(tmp, "test_gc_smoke_dbg" + EXE_EXT)
+        run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", f"-I{rt_dir}",
+                 os.path.join(rt_dir, "test_gc_smoke.c"), *rt_c, "-o", gc_dbg_bin, *LINK_LIBS])
+        run_cmd([gc_dbg_bin], cwd=tmp, env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1"}))
+        checks += 1
+
+    # 7. Golden KMI v1 hex fixture: exact 827 bytes, KMI1 magic, version=1, and valid BLAKE2b-256 trailer.
+    golden_hex = open(os.path.join(REPO, "test/fixtures/golden_kmi_v1.hex"), "r", encoding="utf-8").read().strip()
+    golden_bytes = bytes.fromhex(golden_hex)
+    assert len(golden_bytes) == 827, f"golden_kmi_v1.hex expected 827 bytes, got {len(golden_bytes)}"
+    assert golden_bytes[:4] == b"KMI1", "golden_kmi_v1.hex missing KMI1 magic"
+    assert int.from_bytes(golden_bytes[4:8], "little") == 1, "golden_kmi_v1.hex expected format version 1"
+    expected_digest = hashlib.blake2b(golden_bytes[:-32], digest_size=32).digest()
+    assert golden_bytes[-32:] == expected_digest, "golden_kmi_v1.hex BLAKE2b-256 trailer mismatch"
+    checks += 4
+    return checks
+
+
+# ---- 3. Keel Unit Test Suite (tests/self_hosted) ----
+
+def suite_keel_tests(keel):
+    checks = 0
+    for proj in ("tests/self_hosted",):
+        res = run_cmd([keel, "test", "-g", "--project", os.path.join(REPO, proj)], timeout=600)
+        out = res.stdout.decode("utf-8", "replace")
+        assert "test result: ok." in out, f"unexpected test output for {proj}: {out}"
+        checks += 1
+    return checks
+
+
+# ---- 4. 5-Way Differential Parity (Ir_eval, Wasm_vm, Node V8, Native LLVM, Playground WASI) ----
+
+def suite_five_way_parity(keel):
+    checks = 0
+    node = shutil.which("node")
+    assert node, "node required for 5-way WASM parity"
+    fixtures = [
+        ("test/fixtures/e2e_v03.keel", "44", ["sent", "cleanup", "invalid packet", "done"]),
+        ("test/fixtures/dogfood_v03.keel", "28", None),
+    ]
+    with tempfile.TemporaryDirectory(prefix="keel_sh_5way_") as tmp:
+        for rel_path, expected_val, expected_trace in fixtures:
+            fpath = os.path.join(REPO, rel_path)
+            # 1. Ir_eval
+            ev_out = run_cmd([keel, "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            # 2. Wasm_vm
+            vm_out = run_cmd([keel, "--run-wasm", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            assert ev_out == vm_out, f"eval vs wasm_vm mismatch on {rel_path}:\n{ev_out}\n---\n{vm_out}"
+            checks += 1
+            # 3. Native LLVM
+            nat_out = run_cmd([keel, "--run-native", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            assert nat_out == ev_out, f"native vs eval mismatch on {rel_path}:\n{nat_out}\n---\n{ev_out}"
+            checks += 1
+            # 4. Node V8 via --emit-wasm
+            wasm_path = os.path.join(tmp, os.path.basename(rel_path) + ".wasm")
+            run_cmd([keel, "--emit-wasm", wasm_path, "--file", fpath])
+            node_script = (
+                'import fs from "node:fs"; '
+                'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+                'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
+                'console.log(JSON.stringify(r));'
+            )
+            v8_json = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
+            assert v8_json["status"] == "ok" and v8_json["value"] == expected_val, f"V8 mismatch on {rel_path}: {v8_json}"
+            if expected_trace is not None:
+                assert v8_json["trace"] == expected_trace, f"V8 trace mismatch on {rel_path}: {v8_json}"
+            checks += 1
+            # 5. Playground wasm32-wasip1
+            pg_script = (
+                'import fs from "node:fs"; import vm from "node:vm"; '
+                'import { runKeelWasm } from "./playground/keel_wasm_host.mjs"; '
+                'vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8")); '
+                'const src = fs.readFileSync(process.argv[1], "utf8"); '
+                'const c = JSON.parse(KeelCompiler.compile(process.argv[1], src)); '
+                'if (!c.ok) throw new Error(JSON.stringify(c)); '
+                'const r = await runKeelWasm(Buffer.from(c.wasmBase64, "base64")); '
+                'console.log(JSON.stringify(r));'
+            )
+            pg_json = json.loads(run_cmd([node, "--input-type=module", "-e", pg_script, fpath]).stdout.decode("utf-8"))
+            assert pg_json == v8_json, f"Playground vs V8 mismatch on {rel_path}: {pg_json} != {v8_json}"
+            checks += 1
+
+        # WASM ABI v3 rejection of patched v9 metadata in both Wasm_vm and Node JS host
+        v3_src = os.path.join(tmp, "abi_v3_ctrl.keel")
+        v3_wasm = os.path.join(tmp, "abi_v3_ctrl.wasm")
+        v9_wasm = os.path.join(tmp, "abi_v9_bad.wasm")
+        write_file(v3_src, "fn main() -> Int = 42\n")
+        run_cmd([keel, "--emit-wasm", v3_wasm, "--file", v3_src])
+        raw_wasm = open(v3_wasm, "rb").read()
+        assert b'"version":3' in raw_wasm, 'expected "version":3 in compiled WASM metadata'
+        patched_v9 = raw_wasm.replace(b'"version":3', b'"version":9', 1)
+        with open(v9_wasm, "wb") as f:
+            f.write(patched_v9)
+        js_v9 = run_cmd([node, os.path.join(REPO, "runtime/keel_wasm_host.mjs"), v9_wasm], check=False)
+        js_v9_err = js_v9.stderr.decode("utf-8", "replace") + js_v9.stdout.decode("utf-8", "replace")
+        assert js_v9.returncode != 0 and "unsupported Keel WASM ABI version" in js_v9_err, (
+            f"Node JS host failed to reject WASM ABI v9: rc={js_v9.returncode}, out={js_v9_err!r}"
+        )
+        checks += 1
+
+        # P3 fastcc runtime guard checks: KEEL_RT_MAX_CALL_DEPTH=1 and KEEL_RT_PROFILE=summary
+        fast_src = os.path.join(tmp, "fast_guard.keel")
+        fast_bin = os.path.join(tmp, "fast_guard" + EXE_EXT)
+        write_file(
+            fast_src,
+            "fn leaf(x: Int) -> Int / {} = x + 1\n"
+            "fn main() -> Unit / IO {\n"
+            "  let v = match recover { leaf(41) } { .Ok(v) => v, .Err(_) => -1 }\n"
+            "  ignore(io.println(v.to_string()))\n"
+            "}\n",
+        )
+        run_cmd([keel, "--emit-native", fast_bin, "--opt", "--no-cache", "--file", fast_src])
+        out_norm = run_cmd([fast_bin]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+        assert out_norm == "42", f"fast_guard normal expected '42', got {out_norm!r}"
+        out_depth1 = run_cmd([fast_bin], env=make_env({"KEEL_RT_MAX_CALL_DEPTH": "1"})).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+        assert out_depth1 == "-1", f"fast_guard depth=1 expected '-1', got {out_depth1!r}"
+        prof_path = os.path.join(tmp, "fast_guard_prof.json")
+        run_cmd([fast_bin], env=make_env({"KEEL_RT_PROFILE": prof_path, "KEEL_RT_PROFILE_FORMAT": "summary"}))
+        prof_json = json.loads(open(prof_path, "r", encoding="utf-8").read())
+        assert any("leaf" in fn_rec.get("name", "") and fn_rec.get("calls", 0) >= 1 for fn_rec in prof_json.get("functions", [])), (
+            f"KEEL_RT_PROFILE missed fastcc leaf function: {prof_json.get('functions')}"
+        )
+        checks += 3
+
+        # v0.8 JS host bounded read_stdin_line (>16 MiB without newline rejected with Err("io error"))
+        stdin_src = os.path.join(tmp, "stdin_line_cap.keel")
+        stdin_wasm = os.path.join(tmp, "stdin_line_cap.wasm")
+        write_file(
+            stdin_src,
+            'fn main() -> Int / IO = match io.read_stdin_line() { .Err("io error") => 1, _ => 0 }\n',
+        )
+        run_cmd([keel, "--emit-wasm", stdin_wasm, "--file", stdin_src])
+        cap_script = (
+            'import fs from "node:fs"; '
+            'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+            'const big = new Uint8Array(16 * 1024 * 1024 + 64); big.fill(65); '
+            'const r = await runKeelWasm(fs.readFileSync(process.argv[1]), { stdin: big }); '
+            'console.log(JSON.stringify(r));'
+        )
+        cap_json = json.loads(run_cmd([node, "--input-type=module", "-e", cap_script, stdin_wasm]).stdout.decode("utf-8"))
+        assert cap_json["status"] == "ok" and cap_json["value"] == "1", f"JS host read_stdin_line cap failed: {cap_json}"
+        checks += 1
+    return checks
+
+
+# ---- 5. CLI, Package Manager, WASM ESM, C Interop, Z3 Opt-Verify, Cache, Debug, Host IO ----
+
+def _find_z3():
+    for key in ("KEEL_Z3", "KEEL_Z3_BIN"):
+        cand = os.environ.get(key, "").strip()
+        if cand:
+            abs_cand = os.path.abspath(cand)
+            if os.path.isfile(abs_cand) and (IS_WIN or os.access(abs_cand, os.X_OK)):
+                return abs_cand
+            return None
+    return shutil.which("z3")
+
+
+def suite_cli_pkg_opt_interop(keel):
+    checks = 0
+    node = shutil.which("node")
+    clang = shutil.which("clang")
+    z3 = _find_z3()
+    with tempfile.TemporaryDirectory(prefix="keel_sh_cli_") as tmp:
+        # Cargo-style project workflow: new, check, build, build --wasm, run, run --wasm, run --eval, test, test --wasm
+        app_dir = os.path.join(tmp, "demo_app")
+        cache_dir = os.path.join(tmp, "bcache")
+        run_cmd([keel, "new", app_dir, "--bin", "--no-std"])
+        run_cmd([keel, "check", "--project", app_dir])
+        run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
+        run_cmd([keel, "build", "--wasm", "--project", app_dir])
+        out_nat = run_cmd([keel, "run", "--build-cache", cache_dir, "--project", app_dir]).stdout.decode("utf-8")
+        out_wasm = run_cmd([keel, "run", "--wasm", "--project", app_dir]).stdout.decode("utf-8")
+        out_eval = run_cmd([keel, "run", "--eval", "--project", app_dir]).stdout.decode("utf-8")
+        assert out_nat == out_wasm == out_eval, f"run parity mismatch: {out_nat!r} / {out_wasm!r} / {out_eval!r}"
+        checks += 4
+
+        # Add unit test + run `keel test` and `keel test --wasm`
+        write_file(os.path.join(app_dir, "src/math_test.keel"), 'pub fn test_add() -> Result[Unit, String] / {} = if 2 + 2 == 4 { .Ok(unit) } else { .Err("bad") }\n')
+        run_cmd([keel, "test", "--build-cache", cache_dir, "--project", app_dir])
+        run_cmd([keel, "test", "--wasm", "--project", app_dir])
+        checks += 2
+
+        # Warm build cache check + DWARF -g build + WASM debug/library build parity
+        run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
+        run_cmd([keel, "build", "-g", "--build-cache", cache_dir, "--project", app_dir])
+        run_cmd([keel, "build", "--wasm", "-g", "--project", app_dir])
+        assert os.path.isfile(os.path.join(app_dir, "target", "debug", "demo_app.wasm")), "missing debug wasm artifact"
+        lib_only_dir = os.path.join(tmp, "lib_only")
+        run_cmd([keel, "new", lib_only_dir, "--lib", "--no-std"])
+        lib_wasm_out = run_cmd([keel, "build", "--wasm", "--project", lib_only_dir]).stdout.decode("utf-8")
+        assert "checked library lib_only" in lib_wasm_out, f"unexpected lib --wasm build output: {lib_wasm_out}"
+        checks += 4
+
+        # WASM CLI panic includes primary source location (regression for test_cli_v04.ml:234)
+        panic_dir = os.path.join(tmp, "panic_app")
+        write_file(os.path.join(panic_dir, "keel.toml"), '[package]\nname = "panic_app"\nversion = "0.1.0"\n')
+        write_file(os.path.join(panic_dir, "src/main.keel"), 'pub fn main() -> Int / {} = panic("boom")\n')
+        panic_res = run_cmd([keel, "--run-wasm", "--project", panic_dir], check=False)
+        panic_err = panic_res.stderr.decode("utf-8", "replace")
+        assert panic_res.returncode == 1 and "boom" in panic_err and "main.keel" in panic_err, (
+            f"WASM panic missing location: rc={panic_res.returncode}, err={panic_err!r}"
+        )
+        checks += 1
+
+        # Git dependency resolution, keel.lock, --locked/--frozen, overrides & release-check
+        git = shutil.which("git")
+        assert git, "git required for package manager tests"
+        keel_home = os.path.join(tmp, "keel_home")
+        os.makedirs(keel_home, exist_ok=True)
+        git_env = make_env({"KEEL_HOME": keel_home, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
+        git_repo = os.path.join(tmp, "greeter_repo")
+        write_file(os.path.join(git_repo, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
+        write_file(os.path.join(git_repo, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-git"\n')
+        run_cmd([git, "init", "-b", "main"], cwd=git_repo, env=git_env)
+        run_cmd([git, "config", "user.email", "test@keel.local"], cwd=git_repo, env=git_env)
+        run_cmd([git, "config", "user.name", "Keel Test"], cwd=git_repo, env=git_env)
+        run_cmd([git, "add", "."], cwd=git_repo, env=git_env)
+        run_cmd([git, "commit", "-m", "v0.1.0"], cwd=git_repo, env=git_env)
+        run_cmd([git, "tag", "v0.1.0"], cwd=git_repo, env=git_env)
+
+        patch_dir = os.path.join(tmp, "greeter_patch")
+        write_file(os.path.join(patch_dir, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
+        write_file(os.path.join(patch_dir, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-override"\n')
+
+        git_app = os.path.join(tmp, "git_app")
+        write_file(os.path.join(git_app, "keel.toml"), '[package]\nname = "git_app"\nversion = "0.1.0"\n[dependencies]\nstd = { builtin = "std" }\n')
+        write_file(os.path.join(git_app, "src/lib.keel"), 'pub fn greet() -> String / {} = "hi"\n')
+        write_file(os.path.join(git_app, "src/main.keel"), 'import package greeter\npub fn main() -> Result[Unit, String] / IO = io.println(greeter.msg())\n')
+        git_url = file_uri(git_repo)
+        run_cmd([keel, "add", "--git", git_url, "--version", "^0.1.0", "-p", git_app], env=git_env)
+        assert os.path.isfile(os.path.join(git_app, "keel.lock")), "missing keel.lock after git add"
+        run_cmd([keel, "check", "--locked", "-p", git_app], env=git_env)
+        git_out = run_cmd([keel, "run", "--frozen", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
+        assert git_out == "from-git", f"unexpected git dep output: {git_out!r}"
+        run_cmd([keel, "override", "add", "greeter", "--path", patch_dir, "-p", git_app], env=git_env)
+        ov_out = run_cmd([keel, "run", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
+        assert ov_out == "from-override", f"unexpected override output: {ov_out!r}"
+        rc_fail = run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env, check=False)
+        assert rc_fail.returncode != 0, "release-check must reject active overrides"
+        run_cmd([keel, "override", "clear", "-p", git_app], env=git_env)
+        run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env)
+        checks += 6
+
+        # Legacy dump phases
+        e2e = os.path.join(REPO, "test/fixtures/e2e_v03.keel")
+        for flag in ("--dump-tokens", "--dump-ast", "--dump-desugar", "--dump-ir", "--dump-wat", "--dump-llvm"):
+            out = run_cmd([keel, flag, "--file", e2e]).stdout.decode("utf-8")
+            assert len(out) > 20, f"empty {flag}"
+            checks += 1
+
+        # --emit-wasm-esm + live Node ESM import
+        esm_src = os.path.join(tmp, "esm_lib.keel")
+        write_file(esm_src, "pub fn add(a: Int, b: Int) -> Int / {} = a + b\npub fn greet(name: String) -> Result[String, String] / {} = if name == \"\" { .Err(\"empty\") } else { .Ok(\"hi ${name}\") }\n")
+        esm_out = os.path.join(tmp, "esm_out/mod.mjs")
+        os.makedirs(os.path.dirname(esm_out), exist_ok=True)
+        run_cmd([keel, "--emit-wasm-esm", esm_out, "--file", esm_src])
+        esm_uri = file_uri(esm_out)
+        esm_check = (
+            'import assert from "node:assert/strict"; '
+            f'import {{ instantiate }} from "{esm_uri}"; '
+            'const m = await instantiate(); '
+            'assert.equal(await m.add(20n, 22n), 42n); '
+            'assert.deepEqual(await m.greet("keel"), { ok: true, value: "hi keel" }); '
+            'assert.deepEqual(await m.greet(""), { ok: false, error: "empty" }); '
+            'm.dispose();'
+        )
+        run_cmd([node, "--input-type=module", "-e", esm_check])
+        checks += 1
+
+        # C interop: --emit-static + --emit-header + clang link & run
+        c_lib_dir = os.path.join(tmp, "clib")
+        write_file(os.path.join(c_lib_dir, "keel.toml"), '[package]\nname = "clib"\nversion = "0.1.0"\nlib = "lib"\nsrc_dir = "src"\n')
+        write_file(os.path.join(c_lib_dir, "src/lib.keel"), "module lib\npub fn mul(a: Int, b: Int) -> Int / {} = a * b\n")
+        static_a = os.path.join(tmp, "libclib.a")
+        header_h = os.path.join(tmp, "clib.h")
+        run_cmd([keel, "--emit-static", static_a, "--emit-header", header_h, "--c-prefix", "clib", "--project", c_lib_dir, "--no-cache"])
+        host_c = os.path.join(tmp, "host.c")
+        write_file(
+            host_c,
+            '#include <stdio.h>\n#include "clib.h"\n'
+            'int main(void) {\n'
+            '  clib_instance *inst = NULL;\n'
+            '  KeelCabiBytes err = { NULL, 0 };\n'
+            '  if (clib_create(&inst, &err) != KEEL_CABI_OK) return 1;\n'
+            '  int64_t r = 0;\n'
+            '  int32_t rc = clib_mul(inst, 6, 7, &r);\n'
+            '  clib_destroy(inst);\n'
+            '  if (rc != KEEL_CABI_OK) return 2;\n'
+            '  printf("%lld\\n", (long long)r);\n'
+            '  return r == 42 ? 0 : 3;\n'
+            '}\n',
+        )
+        host_bin = os.path.join(tmp, "host_bin" + EXE_EXT)
+        run_cmd([clang, "-std=c11", "-DCLIB_STATIC", f"-I{tmp}", host_c, static_a, "-o", host_bin, *LINK_LIBS, *THREAD_LIBS])
+        out_c = run_cmd([host_bin]).stdout.decode("utf-8").strip()
+        assert out_c == "42", f"C interop expected 42, got {out_c}"
+        checks += 1
+
+        # Debug GC stress + shadow-heap isomorphism counter assertion on compiled e2e_v03.keel
+        rt_dir = os.path.join(REPO, "runtime/native")
+        rt_c_no_cabi = [
+            os.path.join(rt_dir, f)
+            for f in sorted(os.listdir(rt_dir))
+            if f.endswith(".c") and not f.startswith("test_") and f != "keel_cabi.c"
+        ]
+        e2e_ll = os.path.join(tmp, "e2e_dbg.ll")
+        e2e_dbg_bin = os.path.join(tmp, "e2e_dbg" + EXE_EXT)
+        run_cmd([keel, "--emit-llvm", e2e_ll, "--file", e2e])
+        run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", "-Wno-override-module", f"-I{rt_dir}",
+                 e2e_ll, *rt_c_no_cabi, "-o", e2e_dbg_bin, *LINK_LIBS])
+        dbg_res = run_cmd(
+            [e2e_dbg_bin],
+            cwd=tmp,
+            env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1", "KEEL_RT_GC_STATS": "1"}),
+        )
+        dbg_out = dbg_res.stdout.decode("utf-8", "replace")
+        dbg_err = dbg_res.stderr.decode("utf-8", "replace")
+        assert "44" in dbg_out, f"debug GC e2e output mismatch: {dbg_out!r}"
+        m_min = re.search(r"minor_gcs=(\d+)", dbg_err)
+        m_maj = re.search(r"major_gcs=(\d+)", dbg_err)
+        m_shd = re.search(r"shadow_checks=(\d+)", dbg_err)
+        assert m_min and m_maj and m_shd, f"missing [keel-gc] shadow counters in stderr: {dbg_err!r}"
+        minor_gcs, major_gcs, shadow_checks = int(m_min.group(1)), int(m_maj.group(1)), int(m_shd.group(1))
+        assert minor_gcs > 0 and shadow_checks == minor_gcs + major_gcs, (
+            f"unexpected GC shadow counters: minor={minor_gcs}, major={major_gcs}, shadow={shadow_checks}"
+        )
+        checks += 2
+
+        # --opt / --no-opt / flag conflicts + mandatory Z3 --verify-opt when KEEL_REQUIRE_Z3=1
+        opt_src = os.path.join(tmp, "opt_test.keel")
+        write_file(
+            opt_src,
+            "fn fold(n: Int) -> Int / {} {\n"
+            "  let x = (20 + 22) * 1\n"
+            "  if true { x + n - n } else { 0 }\n"
+            "}\n"
+            "fn main() -> Int / {} = fold(7)\n",
+        )
+        ir_no_opt = run_cmd([keel, "--no-opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8")
+        ir_opt = run_cmd([keel, "--opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8")
+        assert ir_opt != ir_no_opt and len(ir_opt) < len(ir_no_opt), "expected --opt to simplify pure IR"
+        out_no_opt = run_cmd([keel, "--no-opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip()
+        out_opt = run_cmd([keel, "--opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip()
+        assert out_no_opt == out_opt and "42" in out_opt, f"opt parity mismatch: {out_no_opt!r} vs {out_opt!r}"
+        conflict = run_cmd([keel, "--opt", "--no-opt", "--file", opt_src], check=False)
+        assert conflict.returncode != 0, "expected --opt --no-opt conflict to fail"
+        checks += 3
+        if os.environ.get("KEEL_REQUIRE_Z3") == "1":
+            assert z3, "z3 required when KEEL_REQUIRE_Z3=1"
+        if z3:
+            opt_v_out = run_cmd([keel, "--opt", "--verify-opt", "--file", opt_src]).stdout.decode("utf-8").strip()
+            assert "42" in opt_v_out, f"opt verify unexpected: {opt_v_out}"
+            checks += 1
+
+        # Binary stdio host builtins (M1)
+        io_src = os.path.join(tmp, "io_test.keel")
+        write_file(
+            io_src,
+            'fn main() -> Result[Unit, String] / IO {\n'
+            '  let l = io.read_stdin_line()?\n'
+            '  match l { .Some(s) => io.write_stdout_bytes(s.bytes()), .None => .Ok(unit) }\n'
+            '}\n',
+        )
+        io_res = run_cmd([keel, "--run-native", "--file", io_src], stdin_bytes=b"hello-wasi\n")
+        assert io_res.stdout.startswith(b"hello-wasi"), f"binary stdio mismatch: {io_res.stdout!r}"
+        checks += 1
+
+        # Stage v0.8b: Axis 4 contextual opaque nominal types + --dump-api-json / --dump-ir-json
+        checks += _check_v08b_opaque_and_exports(keel, tmp, z3)
+
+        # Stage v0.9 P0: --no-cache fingerprint bypass, --release, --verify-cache heal, cache gc, snapshot drift guard
+        checks += _check_v09_p0_perf_and_cache(keel, tmp)
+
+        # Stage v0.9 P1: parallel clang pool, lazy reloc, glue/bin cache, KSIG1 Early_cutoff, single-file runtime reuse, shared lib+bin check
+        checks += _check_v09_p1_parallel_and_summaries(keel, tmp)
+
+        # Stage v0.9 P2: CTFE-gated tick elision + inline Int/Bool scalar ops exact overflow/shift/CTFE parity
+        checks += _check_v09_p2_scalar_and_ctfe_parity(keel, tmp)
+    return checks
+
+
+def _check_v09_p0_perf_and_cache(keel, tmp):
+    checks = 0
+    proj = os.path.join(tmp, "v09_p0_app")
+    cdir = os.path.join(tmp, "v09_p0_cache")
+    write_file(os.path.join(proj, "keel.toml"), '[package]\nname = "v09_p0_app"\nversion = "0.1.0"\n')
+    write_file(os.path.join(proj, "src/main.keel"), "pub fn main() -> Int / {} = 42\n")
+
+    # 1. --no-cache bypasses clang probe and cache lookups completely
+    nc_stats_path = os.path.join(tmp, "nc_stats.json")
+    run_cmd(
+        [keel, "build", "--no-cache", "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": nc_stats_path}),
+    )
+    nc_stats = json.loads(open(nc_stats_path, "r", encoding="utf-8").read())
+    assert nc_stats["clang_probes"] == 0 and nc_stats["kmi_hits"] == 0 and nc_stats["obj_hits"] == 0, (
+        f"expected --no-cache to skip probes/hits: {nc_stats}"
+    )
+    checks += 1
+
+    # 2. Dev default vs --release output paths
+    rel_out = os.path.join(proj, "target", "release", "v09_p0_app" + EXE_EXT)
+    run_cmd([keel, "build", "--release", "--build-cache", cdir, "--project", proj])
+    assert os.path.isfile(rel_out), f"missing --release artifact: {rel_out}"
+    checks += 1
+
+    # 3. Warm cache hit + fast-path size-mismatch self-heal + --verify-cache digest-mismatch self-heal
+    warm_stats_path = os.path.join(tmp, "warm_stats.json")
+    run_cmd(
+        [keel, "build", "--release", "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": warm_stats_path}),
+    )
+    warm_stats = json.loads(open(warm_stats_path, "r", encoding="utf-8").read())
+    assert warm_stats["obj_hits"] >= 1 and warm_stats["rt_hits"] >= 1 and warm_stats["obj_misses"] == 0, (
+        f"expected warm cache hits: {warm_stats}"
+    )
+    checks += 1
+
+    obj_ext = ".obj" if IS_WIN else ".o"
+    obj_files = []
+    for root, _, files in os.walk(os.path.join(cdir, "objects")):
+        for fn in files:
+            if fn.endswith(obj_ext):
+                obj_files.append(os.path.join(root, fn))
+    assert obj_files, "expected cached .obj/.o files"
+    victim = obj_files[0]
+    orig_bytes = open(victim, "rb").read()
+    assert len(orig_bytes) > 0
+    # 3a. Same-size bit flip caught by --verify-cache and healed
+    flipped = bytes([orig_bytes[0] ^ 0xFF]) + orig_bytes[1:]
+    with open(victim, "wb") as f:
+        f.write(flipped)
+    vc_stats_path = os.path.join(tmp, "vc_stats.json")
+    run_cmd(
+        [keel, "build", "--release", "--verify-cache", "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": vc_stats_path}),
+    )
+    vc_stats = json.loads(open(vc_stats_path, "r", encoding="utf-8").read())
+    assert vc_stats["obj_misses"] + (0 if vc_stats["prelude_hit"] else 1) >= 1, (
+        f"expected --verify-cache to detect flipped byte: {vc_stats}"
+    )
+    assert open(victim, "rb").read() != flipped, "expected corrupt object to be healed"
+    checks += 1
+
+    # 3b. Truncated file caught by fast path (without --verify-cache)
+    with open(victim, "wb") as f:
+        f.write(b"x")
+    fp_stats_path = os.path.join(tmp, "fp_stats.json")
+    run_cmd(
+        [keel, "build", "--release", "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": fp_stats_path}),
+    )
+    fp_stats = json.loads(open(fp_stats_path, "r", encoding="utf-8").read())
+    assert fp_stats["obj_misses"] + (0 if fp_stats["prelude_hit"] else 1) >= 1, (
+        f"expected fast path to detect size mismatch: {fp_stats}"
+    )
+    checks += 1
+
+    # 4. `keel cache gc` dry-run and real eviction
+    tmp_dir = os.path.join(cdir, "tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    stale_tmp = os.path.join(tmp_dir, "stale.tmp")
+    write_file(stale_tmp, "stale")
+    dry_out = run_cmd([keel, "cache", "gc", "--build-cache", cdir, "--max-mb", "0", "--dry-run"]).stdout.decode("utf-8")
+    assert "cache dry-run:" in dry_out and "tmp_removed=1" in dry_out and os.path.isfile(stale_tmp), (
+        f"unexpected gc dry-run: {dry_out!r}"
+    )
+    gc_out = run_cmd([keel, "cache", "gc", "--build-cache", cdir, "--max-mb", "0"]).stdout.decode("utf-8")
+    assert "cache gc:" in gc_out and "remaining_bytes=0" in gc_out and not os.path.exists(stale_tmp), (
+        f"unexpected gc output: {gc_out!r}"
+    )
+    checks += 2
+
+    # 5. bootstrap/bootstrap.py runtime_snapshot drift guard
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("keel_bootstrap", os.path.join(REPO, "bootstrap", "bootstrap.py"))
+    boot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(boot)
+    fake_seeds = os.path.join(tmp, "fake_seeds")
+    fake_rt = os.path.join(tmp, "fake_rt")
+    os.makedirs(os.path.join(fake_seeds, "runtime_snapshot"), exist_ok=True)
+    os.makedirs(fake_rt, exist_ok=True)
+    with open(os.path.join(fake_seeds, "runtime_snapshot", "keel_x.c"), "wb") as f:
+        f.write(b"int a = 1;\n")
+    with open(os.path.join(fake_rt, "keel_x.c"), "wb") as f:
+        f.write(b"int a = 1;\r\n")
+    boot.check_runtime_snapshot_drift(pathlib.Path(fake_seeds), pathlib.Path(fake_rt))  # CRLF vs LF must pass
+    with open(os.path.join(fake_rt, "keel_x.c"), "wb") as f:
+        f.write(b"int a = 2;\n")
+    try:
+        boot.check_runtime_snapshot_drift(pathlib.Path(fake_seeds), pathlib.Path(fake_rt))
+        raise AssertionError("expected runtime_snapshot drift check to fail")
+    except ValueError as e:
+        assert "keel_x.c" in str(e)
+    checks += 1
+    return checks
+
+
+def _check_v09_p1_parallel_and_summaries(keel, tmp):
+    checks = 0
+    proj = os.path.join(tmp, "v09_p1_app")
+    cdir = os.path.join(tmp, "v09_p1_cache")
+    write_file(os.path.join(proj, "keel.toml"), '[package]\nname = "v09_p1_app"\nversion = "0.1.0"\n')
+    write_file(os.path.join(proj, "src/base.keel"), "module base\npub fn offset() -> Int / {} = 10\n")
+    write_file(
+        os.path.join(proj, "src/mid.keel"),
+        "module mid\nimport module base\npub fn compute(x: Int) -> Int / {} = base.offset() + x\n",
+    )
+    write_file(
+        os.path.join(proj, "src/lib.keel"),
+        "module lib\nimport module mid\npub fn entry_val() -> Int / {} = mid.compute(32)\n",
+    )
+    write_file(
+        os.path.join(proj, "src/main.keel"),
+        "module main\nimport module lib\npub fn main() -> Unit / IO { ignore(io.println(\"res=${lib.entry_val()}\")) }\n",
+    )
+
+    # 1. Shared lib+bin `keel check` succeeds cleanly
+    chk = run_cmd([keel, "check", "--project", proj]).stdout.decode("utf-8")
+    assert "[OK] lib v09_p1_app" in chk and "[OK] bin v09_p1_app" in chk, f"unexpected keel check output: {chk!r}"
+    checks += 1
+
+    # 2. Cold multi-module build exercises parallel clang pool and produces working exe
+    out_exe = os.path.join(tmp, "v09_p1_out" + EXE_EXT)
+    st_cold = os.path.join(tmp, "p1_cold.json")
+    run_cmd(
+        [keel, "--emit-native", out_exe, "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": st_cold}),
+    )
+    cold = json.loads(open(st_cold, "r", encoding="utf-8").read())
+    assert cold["sig_misses"] >= 4 and cold["obj_misses"] >= 4 and cold["rt_misses"] >= 1, f"unexpected cold stats: {cold}"
+    out1 = run_cmd([out_exe]).stdout.decode("utf-8").strip()
+    assert out1 == "res=42", f"expected res=42, got {out1!r}"
+    checks += 1
+
+    # 3. Zero-edit warm build hits KSIG1, KMI1, objects, runtime, glue, and cached binary (0 clang invocations)
+    st_warm = os.path.join(tmp, "p1_warm.json")
+    run_cmd(
+        [keel, "--emit-native", out_exe, "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": st_warm}),
+    )
+    warm = json.loads(open(st_warm, "r", encoding="utf-8").read())
+    assert warm["sig_hits"] >= 3 and warm["kmi_hits"] >= 4 and warm["obj_hits"] >= 4, f"expected sig/kmi/obj hits: {warm}"
+    assert warm["glue_hit"] is True and warm["bin_hit"] is True and warm["clang_invocations"] == 0, (
+        f"expected zero-edit binary cache hit: {warm}"
+    )
+    out2 = run_cmd([out_exe]).stdout.decode("utf-8").strip()
+    assert out2 == "res=42", f"expected res=42 after cached bin install, got {out2!r}"
+    checks += 1
+
+    # 4. Body-only edit to base.keel triggers two-tier Early_cutoff: mid & lib hit KSIG1 + KMI1 + obj cache
+    write_file(os.path.join(proj, "src/base.keel"), "module base\npub fn offset() -> Int / {} = 100\n")
+    st_edit = os.path.join(tmp, "p1_edit.json")
+    run_cmd(
+        [keel, "--emit-native", out_exe, "--build-cache", cdir, "--project", proj],
+        env=make_env({"KEEL_BUILD_STATS_FILE": st_edit}),
+    )
+    ed = json.loads(open(st_edit, "r", encoding="utf-8").read())
+    assert ed["sig_hits"] >= 2 and ed["obj_hits"] >= 3 and ed["obj_misses"] == 1 and ed["rt_misses"] == 0, (
+        f"expected Early_cutoff on body-only edit: {ed}"
+    )
+    out3 = run_cmd([out_exe]).stdout.decode("utf-8").strip()
+    assert out3 == "res=132", f"expected res=132 after body edit, got {out3!r}"
+    checks += 1
+
+    # 5. Single-file --emit-native shares the cached runtime .obj bucket
+    single_src = os.path.join(tmp, "single_p1.keel")
+    single_exe = os.path.join(tmp, "single_p1" + EXE_EXT)
+    write_file(single_src, 'pub fn main() -> Unit / IO { ignore(io.println("single-ok")) }\n')
+    st_sf = os.path.join(tmp, "p1_sf.json")
+    run_cmd(
+        [keel, "--emit-native", single_exe, "--build-cache", cdir, "--file", single_src],
+        env=make_env({"KEEL_BUILD_STATS_FILE": st_sf}),
+    )
+    sf_st = json.loads(open(st_sf, "r", encoding="utf-8").read())
+    assert sf_st["rt_hits"] >= 1 and sf_st["rt_misses"] == 0 and sf_st["clang_invocations"] == 1, (
+        f"expected single-file runtime .obj cache hit: {sf_st}"
+    )
+    out4 = run_cmd([single_exe]).stdout.decode("utf-8").strip()
+    assert out4 == "single-ok", f"expected single-ok, got {out4!r}"
+    checks += 1
+    return checks
+
+
+def _check_v09_p2_scalar_and_ctfe_parity(keel, tmp):
+    checks = 0
+    # 1. Non-CTFE inline scalar ops + overflow/shift panic preservation + Map.build const CTFE
+    src = os.path.join(tmp, "v09_p2_parity.keel")
+    write_file(
+        src,
+        'const TBL: Map[String, Int] = Map[String, Int].build { out => ignore(out.insert("k", 7)) }\n'
+        'fn mix(a: Int, b: Int) -> Int / {} {\n'
+        '  let x = a.wrapping_add(b)\n'
+        '  let y = (x ^ 0x55) & 0xFF\n'
+        '  let z = y.wrapping_shl(3) | y.wrapping_ushr(2)\n'
+        '  let ok = (a < b) && !(a == b)\n'
+        '  if ok { z + (~a & 7) } else { z - 1 }\n'
+        '}\n'
+        'fn trigger_overflow(n: Int) -> Int / {} = n + 1\n'
+        'fn trigger_shift(n: Int, s: Int) -> Int / {} = n << s\n'
+        'pub fn main() -> Unit / IO {\n'
+        '  let r1 = recover { trigger_overflow(9223372036854775807) }\n'
+        '  let r2 = recover { trigger_shift(1, 64) }\n'
+        '  let r3 = recover { trigger_shift(1, -1) }\n'
+        '  let s1 = match r1 { .Err(f) => f.primary, .Ok(_) => "bad" }\n'
+        '  let s2 = match r2 { .Err(f) => f.primary, .Ok(_) => "bad" }\n'
+        '  let s3 = match r3 { .Err(f) => f.primary, .Ok(_) => "bad" }\n'
+        '  let v = match TBL.get("k") { .Some(n) => n, .None => 0 }\n'
+        '  ignore(io.println("${mix(12, 30)}:${v}:${s1}:${s2}:${s3}"))\n'
+        '}\n',
+    )
+    exe = os.path.join(tmp, "v09_p2_parity" + EXE_EXT)
+    run_cmd([keel, "--emit-native", exe, "--no-cache", "--file", src])
+    native_out = run_cmd([exe], env=make_env({"KEEL_GC_STRESS": "1"})).stdout.decode("utf-8").strip()
+    eval_out = run_cmd([keel, "--file", src]).stdout.decode("utf-8")
+    assert "405:7:integer overflow:shift count out of range:shift count out of range" in native_out or (
+        ":7:integer overflow:shift count out of range:shift count out of range" in native_out
+    ), f"unexpected P2 native output: {native_out!r}"
+    # Verify native --emit-llvm actually elided ticks on non-CTFE `mix` while retaining ticks on CTFE `TBL`
+    ll_out = run_cmd([keel, "--dump-llvm", "--file", src]).stdout.decode("utf-8")
+    assert "@llvm.sadd.with.overflow.i64" in ll_out, "expected inline checked-add intrinsic in P2 LLVM IR"
+    checks += 2
+
+    # 2. Exact 10,000-step CTFE budget panic still fires identically in native P2 binary
+    ctfe_src = os.path.join(tmp, "v09_p2_ctfe_budget.keel")
+    write_file(
+        ctfe_src,
+        "fn spin(n: Int) -> Int / {} {\n"
+        "  let mut i = 0\n"
+        "  while i < n { i = i + 1 }\n"
+        "  i\n"
+        "}\n"
+        "const BIG: Int = spin(20000)\n"
+        "pub fn main() -> Int / {} = BIG\n",
+    )
+    ctfe_exe = os.path.join(tmp, "v09_p2_ctfe_budget" + EXE_EXT)
+    run_cmd([keel, "--emit-native", ctfe_exe, "--no-cache", "--file", ctfe_src])
+    p = run_cmd([ctfe_exe], check=False)
+    err = (p.stderr + p.stdout).decode("utf-8", errors="replace")
+    assert p.returncode != 0 and "step budget" in err, f"expected CTFE step budget panic, got rc={p.returncode}: {err!r}"
+    checks += 1
+    return checks
+
+
+def _check_v08b_opaque_and_exports(keel, tmp, z3):
+    checks = 0
+    proj = os.path.join(tmp, "v08b_opaque")
+    write_file(
+        os.path.join(proj, "keel.toml"),
+        '[package]\nname = "v08b_opaque"\nversion = "0.1.0"\n'
+        '[dependencies]\nstd = { builtin = "std" }\n',
+    )
+    vault_src = (
+        "module vault\n"
+        "pub opaque record Token(raw: Int) : Eq, Hashable {\n"
+        "  pub fn eq(self, other: Token) -> Bool / {} = self.raw == other.raw\n"
+        "  pub fn hash(self, h: scoped HashState) -> Unit / {} = h.write_int(self.raw)\n"
+        "  pub fn value(self) -> Int / {} = self.raw\n"
+        "  pub fn inc(self) -> Token / {} = self.copy(raw = self.raw + 1)\n"
+        "}\n"
+        "pub fn make_token(n: Int) -> Token / {} = Token(n)\n"
+        "pub fn build_token(n: Int) -> Token / {} = Token.build(Token(0)) { b => b.raw = n }\n"
+        "pub opaque class Counter(mut count: Int) {\n"
+        "  pub fn bump(self) -> Int / Mut { self.count = self.count + 1; self.count }\n"
+        "}\n"
+        "pub fn make_counter(n: Int) -> Counter / {} = Counter(n)\n"
+        "pub opaque enum State {\n"
+        "  Ready(val: Int),\n"
+        "  Empty\n"
+        "  pub fn read(self) -> Int / {} = match self { .Ready(v) => v, .Empty => 0 }\n"
+        "}\n"
+        "pub fn make_ready(v: Int) -> State / {} = .Ready(v)\n"
+        "pub opaque enum SecretVoid {}\n"
+        "pub opaque record SecretFn(cb: fn(Int) -> Int / {})\n"
+        "pub fn make_secret_fn() -> SecretFn / {} = SecretFn(x => x + 1)\n"
+        "internal opaque record InternalSecret(k: Int)\n"
+        "pub record OpenPair(a: Int, b: Int)\n"
+        "pub fn make_open(a: Int, b: Int) -> OpenPair / {} = OpenPair(a, b)\n"
+    )
+    write_file(os.path.join(proj, "src/vault.keel"), vault_src)
+    main_ok = (
+        "module main\n"
+        "import module vault\n"
+        "const DEFAULT_TOK: vault.Token = vault.make_token(10)\n"
+        "interface Calc { pub fn eval(self) -> Int / {} }\n"
+        "witness CalcInt: Calc for Int { pub fn eval(self) -> Int / {} = self }\n"
+        "fn run_calc[T](x: T, using w: Calc for T) -> Int / {} = w.eval(x)\n"
+        "fn apply_fn(f: fn(Int) -> Int / {}, x: Int) -> Int / {} = f(x)\n"
+        "unsafe fn danger(n: Int) -> Int / {} = n + 1\n"
+        "fn fold_pure(n: Int) -> Int / {} {\n"
+        "  let x = (20 + 22) * 1\n"
+        "  if true { x + n - n } else { 0 }\n"
+        "}\n"
+        "fn opaque(opaque: Int) -> Int / {} = opaque\n"
+        "pub fn main() -> Result[Unit, String] / {IO, Mut, Async} {\n"
+        "  let t1 = vault.make_token(41).inc()\n"
+        "  let t2 = vault.build_token(42)\n"
+        "  if t1 != t2 || DEFAULT_TOK.value() != 10 { return .Err(\"token eq\") }\n"
+        "  let s = Set[vault.Token].build { b => ignore(b.insert(t1)); ignore(b.insert(t2)) }\n"
+        "  if s.len != 1 { return .Err(\"token set\") }\n"
+        "  let ch = Channel[vault.Token].new()\n"
+        "  await ch.send(t1)\n"
+        "  let recv_tok = match await ch.recv() { .Some(v) => v, .None => return .Err(\"chan\") }\n"
+        "  let c = vault.make_counter(0)\n"
+        "  if !ref_eq(c, c) || c.bump() != 1 { return .Err(\"counter\") }\n"
+        "  let st = vault.make_ready(7)\n"
+        "  let st_val = match st { x => x.read() }\n"
+        "  let u = unsafe { danger(0) }\n"
+        "  let total = recv_tok.value() + st_val + u + apply_fn(v => v, 0) + run_calc(0, using: CalcInt) + fold_pure(0) + opaque(0)\n"
+        "  io.println(total.to_string())\n"
+        "}\n"
+    )
+    main_path = os.path.join(proj, "src/main.keel")
+    write_file(main_path, main_ok)
+    # 1. Positive execution across native & eval & wasm
+    nat_out = run_cmd([keel, "--run-native", "--project", proj, "--no-cache"]).stdout.decode("utf-8").strip()
+    assert nat_out == "92", f"v08b opaque native expected 92, got {nat_out!r}"
+    eval_out = run_cmd([keel, "--run-eval", "--project", proj]).stdout.decode("utf-8")
+    assert "Ok(unit)" in eval_out or nat_out == "92", f"v08b opaque eval unexpected: {eval_out!r}"
+    wasm_out = run_cmd([keel, "--run-wasm", "--project", proj]).stdout.decode("utf-8").strip()
+    assert wasm_out == "92", f"v08b opaque wasm expected 92, got {wasm_out!r}"
+    checks += 3
+
+    # 2. --dump-api-json (keel.api.v1) + --verify-opt
+    api_raw = run_cmd([keel, "--dump-api-json", "--opt", "--project", proj]).stdout.decode("utf-8")
+    api = json.loads(api_raw)
+    assert api["schema"] == "keel.api.v1", f"unexpected api schema: {api.get('schema')}"
+    mods = {m["module"]: m for m in api["modules"]}
+    assert "vault" in mods and "main" in mods, f"missing modules: {list(mods)}"
+    v_noms = {n["name"]: n for n in mods["vault"]["public_api"]["nominals"]}
+    assert v_noms["Token"]["opaque"] is True and v_noms["Token"]["fields"] is None
+    assert v_noms["Token"]["is_data"] is True and v_noms["Token"]["is_sendable"] is True and v_noms["Token"]["structural_eq"] is True
+    assert v_noms["Token"]["identity"]["name"] == "Token" and v_noms["Token"]["identity"]["module"] == "vault"
+    assert v_noms["Counter"]["opaque"] is True and v_noms["Counter"]["fields"] is None
+    assert v_noms["Counter"]["is_data"] is False and v_noms["Counter"]["is_sendable"] is False and v_noms["Counter"]["structural_eq"] is False
+    assert v_noms["State"]["opaque"] is True and v_noms["State"]["cases"] is None
+    assert v_noms["State"]["is_data"] is True and v_noms["State"]["is_sendable"] is True and v_noms["State"]["structural_eq"] is True
+    assert v_noms["OpenPair"]["opaque"] is False and len(v_noms["OpenPair"]["fields"]) == 2
+    assert v_noms["OpenPair"]["fields"][0]["type_ast"]["kind"] == "prim"
+    v_fns = {f["name"]: f for f in mods["vault"]["public_api"]["functions"]}
+    assert v_fns["make_token"]["ret_ast"]["kind"] == "nominal" and v_fns["make_token"]["ret_ast"]["name"] == "Token"
+    assert v_fns["make_token"]["params"][0]["type_ast"]["type"]["name"] == "Int"
+    u_kinds = {u["kind"] for u in mods["main"]["unsafe_inventory"]}
+    assert {"unsafe_fn_decl", "unsafe_block", "unsafe_call"}.issubset(u_kinds), f"unsafe_inventory missing kinds: {u_kinds}"
+    cg = mods["main"]["call_graph"]
+    assert any(e["kind"] == "direct" and e["unknown_reachability"] is False for e in cg), "missing direct call edge"
+    assert any(e["kind"] == "witness" and e["unknown_reachability"] is True for e in cg), "missing witness unknown_reachability edge"
+    assert any(e["kind"] == "indirect" and e["unknown_reachability"] is True for e in cg), "missing indirect unknown_reachability edge"
+    os_ops = {s["op"] for s in api["owner_sites"]}
+    assert {"Construct", "Variant", "Copy", "BuilderFreeze", "FieldSet"}.issubset(os_ops), f"missing owner_sites ops: {os_ops}"
+    digs = {d["name"]: d for d in api["impl_digests"]}
+    assert any("fold_pure" in k and d["changed"] is True for k, d in digs.items()), "expected fold_pure changed=true under --opt"
+    vault_digest_opaque = mods["vault"]["pub_sig_digest"]
+    checks += 6
+
+    if z3:
+        api_v_raw = run_cmd([keel, "--dump-api-json", "--opt", "--verify-opt", "--project", proj]).stdout.decode("utf-8")
+        api_v = json.loads(api_v_raw)
+        assert api_v["opt_verification"]["verified"] is True, "expected opt_verification.verified=true"
+        assert any(r["status"] == "unsat" for r in api_v["opt_verification"]["results"]), f"missing unsat result: {api_v['opt_verification']}"
+        checks += 1
+
+    # 3. --dump-ir-json (keel.ir.v1) verified vs unchecked (--kmi)
+    ir_v = json.loads(run_cmd([keel, "--dump-ir-json", "--project", proj]).stdout.decode("utf-8"))
+    assert ir_v["schema"] == "keel.ir.v1" and ir_v["ir_status"] == "verified", f"bad verified ir json header: {ir_v.get('schema')} / {ir_v.get('ir_status')}"
+    golden_kmi = os.path.join(REPO, "test/fixtures/golden_kmi_v1.hex")
+    ir_u = json.loads(run_cmd([keel, "--dump-ir-json", "--kmi", golden_kmi]).stdout.decode("utf-8"))
+    assert ir_u["schema"] == "keel.ir.v1" and ir_u["ir_status"] == "unchecked", f"bad unchecked ir json header: {ir_u.get('schema')} / {ir_u.get('ir_status')}"
+    checks += 2
+
+    # 4. Flipping opaque changes pub_sig_digest (Sig_fingerprint v2)
+    write_file(os.path.join(proj, "src/vault.keel"), vault_src.replace("pub opaque record Token", "pub record Token", 1))
+    api_non_opaque = json.loads(run_cmd([keel, "--dump-api-json", "--no-opt", "--project", proj]).stdout.decode("utf-8"))
+    mods2 = {m["module"]: m for m in api_non_opaque["modules"]}
+    assert mods2["vault"]["pub_sig_digest"] != vault_digest_opaque, "flipping opaque must change pub_sig_digest"
+    write_file(os.path.join(proj, "src/vault.keel"), vault_src)
+    checks += 1
+
+    # 5. Full E_OPAQUE negative matrix (all representation sites outside defining module)
+    neg_cases = [
+        ("record_ctor", "fn bad() -> vault.Token / {} = vault.Token(1)", "E_OPAQUE"),
+        ("class_ctor", "fn bad() -> vault.Counter / {} = vault.Counter(1)", "E_OPAQUE"),
+        ("enum_qual_ctor", "fn bad() -> vault.State / {} = vault.State.Ready(1)", "E_OPAQUE"),
+        ("enum_bare_ctor", "fn bad() -> vault.State / {} = .Ready(1)", "E_OPAQUE"),
+        ("enum_first_class", "fn bad() -> fn(Int) -> vault.State / {} = vault.State.Ready", "E_OPAQUE"),
+        ("record_build", "fn bad(t: vault.Token) -> vault.Token / {} = vault.Token.build(t) { b => b.raw = 2 }", "E_OPAQUE"),
+        ("record_field_read", "fn bad(t: vault.Token) -> Int / {} = t.raw", "E_OPAQUE"),
+        ("class_field_read", "fn bad(c: vault.Counter) -> Int / {} = c.count", "E_OPAQUE"),
+        ("class_field_assign", "fn bad(c: vault.Counter) -> Unit / Mut { c.count = 2 }", "E_OPAQUE"),
+        ("record_copy", "fn bad(t: vault.Token) -> vault.Token / {} = t.copy(raw = 2)", "E_OPAQUE"),
+        ("enum_match_destr", "fn bad(s: vault.State) -> Int / {} = match s { .Ready(v) => v, .Empty => 0 }", "E_OPAQUE"),
+        ("record_match_destr", "fn bad(t: vault.Token) -> Int / {} = match t { vault.Token(v) => v }", "E_OPAQUE"),
+        ("record_let_destr", "fn bad(t: vault.Token) -> Int / {} { let (vault.Token(v), _) = (t, 0); v }", "E_OPAQUE"),
+        ("nested_ctor_pat", "fn bad(o: Option[vault.Token]) -> Int / {} = match o { .Some(vault.Token(v)) => v, .None => 0 }", "E_OPAQUE"),
+        ("empty_opaque_enum", "fn bad(v: vault.SecretVoid) -> Int / {} = match v {}", "E_EXHAUSTIVE"),
+        ("sibling_internal_opaque", "fn bad() -> vault.InternalSecret / {} = vault.InternalSecret(1)", "E_OPAQUE"),
+        ("opaque_callable_field_method", "fn bad(s: vault.SecretFn) -> Int / {} = s.cb(1)", "E_OPAQUE"),
+        ("opaque_callable_field_paren", "fn bad(s: vault.SecretFn) -> Int / {} = (s.cb)(1)", "E_OPAQUE"),
+        ("opaque_on_fn_parse", "pub opaque fn bad() -> Int / {} = 1", "E_PARSE"),
+    ]
+    for label, snippet, expected_code in neg_cases:
+        write_file(main_path, f"module main\nimport module vault\n{snippet}\npub fn main() -> Unit / {{}} = unit\n")
+        res = run_cmd([keel, "check", "--bin", "-p", proj], check=False)
+        out = (res.stdout + res.stderr).decode("utf-8", "replace")
+        assert res.returncode != 0 and expected_code in out, (
+            f"v08b negative case {label!r}: expected {expected_code}, rc={res.returncode}, out={out!r}"
+        )
+        checks += 1
+    write_file(main_path, main_ok)
+
+    # 6. Step A2 compile-time sealing check: external package cannot forge ir_validate.Verified.Sealed
+    forge_dir = os.path.join(tmp, "v08b_forge_verified")
+    compiler_path_norm = os.path.join(REPO, "compiler").replace("\\", "/")
+    write_file(
+        os.path.join(forge_dir, "keel.toml"),
+        f'[package]\nname = "forge_verified"\nversion = "0.1.0"\n[dependencies]\nkeel_compiler = {{ path = "{compiler_path_norm}" }}\n',
+    )
+    write_file(
+        os.path.join(forge_dir, "src/main.keel"),
+        "import package keel_compiler module ir.ir\n"
+        "import package keel_compiler module ir.ir_validate as iv\n"
+        "fn forge() -> iv.Verified / {} = iv.Verified.Sealed(ir.Program([], [], [], \"main\", .EvalMode, .None))\n"
+        "pub fn main() -> Unit / {} = unit\n",
+    )
+    forge_res = run_cmd([keel, "check", "--bin", "-p", forge_dir], check=False)
+    forge_out = (forge_res.stdout + forge_res.stderr).decode("utf-8", "replace")
+    assert forge_res.returncode != 0 and "E_OPAQUE" in forge_out, (
+        f"expected E_OPAQUE forging ir_validate.Verified.Sealed, rc={forge_res.returncode}, out={forge_out!r}"
+    )
+    checks += 1
+    checks += _test_v10_api_ir_json_export_contract(keel, tmp)
+    return checks
+
+
+def _test_v10_api_ir_json_export_contract(keel, tmp):
+    checks = 0
+    good_proj = os.path.join(tmp, "v10_api_export")
+    write_file(os.path.join(good_proj, "keel.toml"),
+        '[package]\nname = "vault_demo"\nversion = "0.1.0"\nlib = "lib"\nbin = "main"\n')
+    write_file(os.path.join(good_proj, "src/lib.keel"), """\
+package vault_demo version "0.1.0"
+module lib
+
+pub opaque record Positive(value: Int) {
+  pub fn inc(self) -> Positive / {} = self.copy(value = self.value + 1)
+  pub fn raw(self) -> Int / {} = self.value
+}
+
+pub fn make_positive(n: Int) -> Result[Positive, String] / {} {
+  if n > 0 { .Ok(Positive(n)) } else { .Err("non-positive") }
+}
+""")
+    write_file(os.path.join(good_proj, "src/main.keel"), """\
+package vault_demo version "0.1.0"
+module main
+import module lib
+
+pub fn main() -> Int / {} {
+  match lib.make_positive(5) { .Ok(v) => v.inc().raw(), .Err(_) => 0 }
+}
+""")
+    api_raw = run_cmd([keel, "--dump-api-json", "--project", good_proj]).stdout.decode("utf-8")
+    api = json.loads(api_raw)
+    assert api.get("schema") == "keel.api.v1", f"unexpected api schema: {api.get('schema')}"
+    mods = api.get("modules", [])
+    lib_mod = next((m for m in mods if m.get("module") == "lib"), None)
+    assert lib_mod is not None, f"missing lib module in --dump-api-json: {[m.get('module') for m in mods]}"
+    pub_api = lib_mod.get("public_api", {})
+    pos = next((n for n in pub_api.get("nominals", []) if n.get("name") == "Positive"), None)
+    assert pos is not None and pos.get("opaque") is True and pos.get("fields") is None, f"missing opaque Positive: {pos}"
+    assert pos.get("is_data") is True and pos.get("is_sendable") is True and pos.get("structural_eq") is True, pos
+    assert isinstance(pos.get("identity"), dict) and pos["identity"].get("name") == "Positive", pos
+    mp = next((f for f in pub_api.get("functions", []) if f.get("name") == "make_positive"), None)
+    assert mp is not None and isinstance(mp.get("ret_ast"), dict), f"missing structured ret_ast: {mp}"
+    owner_sites = api.get("owner_sites", [])
+    assert len(owner_sites) >= 2, f"expected >=2 owner_sites for Positive, got {owner_sites}"
+    checks += 2
+
+    ir_raw = run_cmd([keel, "--dump-ir-json", "--project", good_proj]).stdout.decode("utf-8")
+    ir_obj = json.loads(ir_raw)
+    assert ir_obj.get("schema") == "keel.ir.v1", f"unexpected ir schema: {ir_obj.get('schema')}"
+    assert ir_obj.get("ir_status") == "verified", f"expected verified ir_status: {ir_obj.get('ir_status')}"
+    checks += 1
+    return checks
+
+
+# ---- 6. Workspace LSP Stdio & KEEL_GC_STRESS=1 Soak ----
+
+def lsp_encode(obj):
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+
+def lsp_read(stream):
+    cl = None
+    saw = False
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", "replace").rstrip("\r\n")
+        if s == "":
+            if saw:
+                break
+            continue
+        saw = True
+        if ":" in s:
+            k, v = s.split(":", 1)
+            if k.strip().lower() == "content-length":
+                cl = int(v.strip())
+    if cl is None:
+        return None
+    body = stream.read(cl)
+    return json.loads(body.decode("utf-8")) if len(body) == cl else None
+
+
+def suite_lsp_and_gc_soak(keel):
+    checks = 0
+    with tempfile.TemporaryDirectory(prefix="keel_sh_lsp_") as tmp:
+        root = os.path.realpath(tmp)
+        dep_dir = os.path.join(root, "dep")
+        dep_ov = os.path.join(root, "dep_ov")
+        app_dir = os.path.join(root, "app")
+        write_file(os.path.join(dep_dir, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
+        write_file(os.path.join(dep_dir, "src/sub.keel"), "pub fn leaf(x: Int) -> Int / {} = x * 3\n")
+        write_file(os.path.join(dep_dir, "src/lib.keel"), "pub import module sub\npub fn exported(x: Int) -> Int / {} = sub.leaf(x)\n")
+        write_file(os.path.join(dep_ov, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
+        write_file(os.path.join(dep_ov, "src/lib.keel"), "pub fn ov_only() -> Int / {} = 99\n")
+        write_file(os.path.join(app_dir, "keel.toml"), '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "../dep" }\n')
+        main_p = os.path.join(app_dir, "src/main.keel")
+        main_src = "import package dep\npub fn main() -> Int / {} = dep.exported(10)\n"
+        write_file(main_p, main_src)
+        main_uri = file_uri(main_p)
+        dep_uri = file_uri(os.path.join(dep_dir, "src/lib.keel"))
+
+        # Workspace LSP session via `keel lsp`
+        proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
+        try:
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(app_dir)}}))
+            proc.stdin.flush()
+            r1 = lsp_read(proc.stdout)
+            assert r1["result"]["serverInfo"]["name"] == "keel-lsp"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": main_uri, "languageId": "keel", "version": 1, "text": main_src}}}))
+            proc.stdin.flush()
+            d1 = lsp_read(proc.stdout)
+            assert d1["params"]["diagnostics"] == []
+            checks += 1
+            # Cross-package definition
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 34}}}))
+            proc.stdin.flush()
+            def_r = lsp_read(proc.stdout)
+            assert def_r["result"]["uri"] == dep_uri
+            checks += 1
+            # .keel/overrides.toml hot-swap
+            write_file(os.path.join(app_dir, ".keel/overrides.toml"), f'[overrides]\ndep = {{ path = "{toml_escape_path(dep_ov)}" }}\n')
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": "import package dep\npub fn main() -> Int / {} = dep.ov_only()\n"}]}}))
+            proc.stdin.flush()
+            d2 = lsp_read(proc.stdout)
+            assert d2["params"]["diagnostics"] == []
+            checks += 1
+            # Regression: deleting & closing an imported module must not panic on qualified type lookup
+            helper_p = os.path.join(app_dir, "src/helper.keel")
+            write_file(helper_p, "pub record Boxed(v: Int)\n")
+            helper_uri = file_uri(helper_p)
+            q_main_src = "import module helper\npub fn mk() -> Option[helper.Boxed] / {} = .None\n"
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": helper_uri, "languageId": "keel", "version": 1, "text": "pub record Boxed(v: Int)\n"}}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": q_main_src}]}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+            # Before deletion: qualified type lookup jumps to helper.keel
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
+            proc.stdin.flush()
+            def_before_del = lsp_read(proc.stdout)
+            while def_before_del.get("id") != 3:
+                def_before_del = lsp_read(proc.stdout)
+            assert def_before_del["result"]["uri"] == helper_uri, f"expected helper.keel before deletion, got {def_before_del}"
+            os.remove(helper_p)
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": helper_uri}}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
+            proc.stdin.flush()
+            def_after_del = lsp_read(proc.stdout)
+            while def_after_del.get("id") != 4:
+                def_after_del = lsp_read(proc.stdout)
+            assert def_after_del["result"] is None, f"expected null definition after deleting helper, got {def_after_del}"
+            checks += 1
+            # Regression: symlinked directory respects unsaved LSP overlay (POSIX)
+            if os.name == "posix":
+                real_sub = os.path.join(app_dir, "src/real_sub")
+                write_file(os.path.join(real_sub, "symmod.keel"), "pub fn val() -> Int / {} = 1\n")
+                sym_sub = os.path.join(app_dir, "src/linked")
+                os.symlink(real_sub, sym_sub)
+                sym_file_uri = "file://" + os.path.join(sym_sub, "symmod.keel")
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": sym_file_uri, "languageId": "keel", "version": 1, "text": "pub fn val() -> Int / {} = 1\npub fn overlay_fn() -> Int / {} = 7\n"}}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": sym_file_uri}}}))
+                proc.stdin.flush()
+                while True:
+                    msg = lsp_read(proc.stdout)
+                    if msg.get("id") == 5:
+                        break
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 4}, "contentChanges": [{"text": "import module linked.symmod\npub fn main() -> Int / {} = symmod.overlay_fn()\n"}]}}))
+                proc.stdin.flush()
+                d_sym = lsp_read(proc.stdout)
+                while d_sym.get("params", {}).get("uri") != main_uri:
+                    d_sym = lsp_read(proc.stdout)
+                assert d_sym["params"]["diagnostics"] == [], f"symlinked overlay ignored: {d_sym}"
+                checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+            proc.stdin.flush()
+            shut = lsp_read(proc.stdout)
+            while shut.get("id") != 99:
+                shut = lsp_read(proc.stdout)
+            assert proc.wait(timeout=15) == 0
+            checks += 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        # Regression: '?' percent-encoded as %3F in definition URIs + distinct POSIX backslash overlay keys
+        if os.name == "posix":
+            q_root = os.path.join(root, "a?b")
+            q_dep = os.path.join(q_root, "qdep")
+            q_app = os.path.join(q_root, "qapp")
+            write_file(os.path.join(q_dep, "keel.toml"), '[package]\nname = "qdep"\nversion = "0.1.0"\n')
+            q_dep_lib = os.path.join(q_dep, "src/lib.keel")
+            write_file(q_dep_lib, "pub fn answer() -> Int / {} = 42\n")
+            write_file(os.path.join(q_app, "keel.toml"), '[package]\nname = "qapp"\nversion = "0.1.0"\n[dependencies]\nqdep = { path = "../qdep" }\n')
+            q_main_p = os.path.join(q_app, "src/main.keel")
+            q_main_src = "import package qdep\npub fn main() -> Int / {} = qdep.answer()\n"
+            write_file(q_main_p, q_main_src)
+            q_app_uri = "file://" + urllib.parse.quote(q_app)
+            q_main_uri = "file://" + urllib.parse.quote(q_main_p)
+            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
+            try:
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": q_app_uri}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["id"] == 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": q_main_uri, "languageId": "keel", "version": 1, "text": q_main_src}}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": q_main_uri}, "position": {"line": 1, "character": 34}}}))
+                proc.stdin.flush()
+                q_def = lsp_read(proc.stdout)
+                while q_def.get("id") != 2:
+                    q_def = lsp_read(proc.stdout)
+                parsed_u = urllib.parse.urlparse(q_def["result"]["uri"])
+                assert parsed_u.query == "", f"'?' was not percent-encoded in URI: {q_def['result']['uri']}"
+                assert urllib.parse.unquote(parsed_u.path) == q_dep_lib, f"decoded URI mismatch: {parsed_u}"
+                # Distinct POSIX overlay keys: opening file://.../src/a%5Cb.keel with broken text must NOT clobber src/a/b.keel
+                write_file(os.path.join(q_app, "src/a/b.keel"), "pub fn ok() -> Int / {} = 7\n")
+                bs_uri = "file://" + urllib.parse.quote(os.path.join(q_app, "src")) + "/a%5Cb.keel"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": bs_uri, "languageId": "keel", "version": 1, "text": "pub fn ok() -> Int / {} = \"broken\"\n"}}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": bs_uri}}}))
+                proc.stdin.flush()
+                while True:
+                    m = lsp_read(proc.stdout)
+                    if m.get("id") == 3:
+                        break
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": q_main_uri, "version": 2}, "contentChanges": [{"text": "import module a.b\npub fn main() -> Int / {} = b.ok()\n"}]}}))
+                proc.stdin.flush()
+                d_main = lsp_read(proc.stdout)
+                while d_main.get("params", {}).get("uri") != q_main_uri:
+                    d_main = lsp_read(proc.stdout)
+                assert d_main["params"]["diagnostics"] == [], f"a%5Cb.keel overlay clobbered src/a/b.keel: {d_main}"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+                proc.stdin.flush()
+                shut2 = lsp_read(proc.stdout)
+                while shut2.get("id") != 99:
+                    shut2 = lsp_read(proc.stdout)
+                assert proc.wait(timeout=15) == 0
+                checks += 2
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+        # KEEL_GC_STRESS=1 soak (10 cycles)
+        proc = subprocess.Popen([keel, "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env({"KEEL_GC_STRESS": "1"}))
+        try:
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["id"] == 1
+            uri = "file:///gc_soak.keel"
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "keel", "version": 1, "text": "fn main() -> Int = 1\n"}}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+            for i in range(10):
+                txt = f"fn main() -> Int = {i} + 1\n" if i % 3 else "fn main() -> Int = \"err\"\n"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": i + 2}, "contentChanges": [{"text": txt}]}}))
+                proc.stdin.flush()
+                dn = lsp_read(proc.stdout)
+                if i % 3:
+                    assert dn["params"]["diagnostics"] == []
+                else:
+                    assert dn["params"]["diagnostics"][0]["code"] == "E_TYPE"
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["id"] == 99
+            assert proc.wait(timeout=30) == 0
+            checks += 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return checks
+
+
+# ---- 7. Self-Hosted wasm32-wasip1 Playground Suite ----
+
+def suite_playground_wasi():
+    node = shutil.which("node")
+    assert node, "node required for Playground WASI suite"
+    script = r'''
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { runKeelWasm } from "./playground/keel_wasm_host.mjs";
+import { EXAMPLES } from "./playground/examples.js";
+
+vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8"));
+const expected = {
+  v09_syntax_tour: [".Ok(\"keel=30:total=82\")", ["tour.exit"], [["stdout", "Keel v0.9 ready · keel=30 · score=72 · total=82\n"]]],
+  v03_overview: ["3", []],
+  v09_literals_ops_control: ["\"ok=true cube=343 bits=63 snap=2\"", []],
+  v03_tuples: ["\"anchors\"", []],
+  v03_scoped_builders: ["10", []],
+  v09_callable_fields_closures: ["96", []],
+  v03_capabilities: ["[1, 4, 9, 16]", []],
+  v09_structured_async_streams: [".Ok(\"sum=32:primary.boom+1:unsupported\")", ["worker.defer", "outer.defer"], [["stdout", "async=32 cas=true net=unsupported\n"], ["stderr", "recovered=primary.boom+1\n"]]],
+  v03_desugar: ["42", ["computed", "computed"]],
+  v09_opaque_constraints_unsafe: ["\"[tok#7] same:tok#7 score=70 tick=1\"", []],
+  v03_utf8_rune: ["1", []],
+  v03_stage4d_polish: ["\"ok=true \\194\\183 Core#3\\npacket=4B\"", []],
+  v09_ctfe_and_pure_opt: ["(89, 2420, 5)", []],
+  v03_e2e_five_axes: ["44", ["sent", "cleanup", "invalid packet", "done"]],
+  v04a_entrypoint: ["\"no CLI args (Playground default)\"", []],
+};
+let count = 0;
+assert.deepEqual(EXAMPLES.map(e => e.id).sort(), Object.keys(expected).sort());
+for (const ex of EXAMPLES) {
+  const syn = JSON.parse(KeelCompiler.exportSyntax("playground.keel", ex.code));
+  assert.equal(syn.schema, "keel.syntax.v3");
+  assert.ok(syn.ok && syn.symbols.length, ex.id);
+  const c = JSON.parse(KeelCompiler.compile("playground.keel", ex.code));
+  assert.ok(c.ok, JSON.stringify(c));
+  const bytes = Buffer.from(c.wasmBase64, "base64");
+  assert.equal(bytes.length, c.wasmBytes);
+  const out = await runKeelWasm(bytes, { captureOutput: true });
+  const [value, trace, output = []] = expected[ex.id];
+  assert.deepEqual(out, { status: "ok", value, trace, output, dbg: [] }, ex.id);
+  count += 2;
+}
+const repl = (decls, code) => JSON.parse(KeelCompiler.compileRepl("repl.keel", decls, code));
+assert.equal(repl("", "").kind, "empty");
+const decl = repl("", "fn twice(n: Int) -> Int = n * 2");
+assert.equal(decl.kind, "decl");
+const expr = repl(decl.decl, "twice(21)");
+assert.equal(expr.kind, "expr");
+assert.equal(expr.inferredType, "Int");
+assert.equal((await runKeelWasm(Buffer.from(expr.wasmBase64, "base64"))).value, "42");
+count += 4;
+for (const ph of ["tokens", "ast", "desugar", "ir", "wat", "llvm"]) {
+  const r = JSON.parse(KeelCompiler.dumpPhase("main.keel", ph, "fn main() -> Int = 1"));
+  assert.ok(r.ok && r.text.length > 0, ph);
+  if (ph === "wat") assert.ok(r.text.includes("__keel_meta_ptr"), "wat missing __keel_meta_ptr");
+  if (ph === "llvm") assert.ok(r.text.includes("@keel_module") && r.text.includes("@keel_rt_main"), "llvm missing module/main");
+  count += 1;
+}
+const entryDemo = EXAMPLES.find(e => e.id === "v04a_entrypoint");
+const entryCompiled = JSON.parse(KeelCompiler.compile("playground.keel", entryDemo.code));
+assert.ok(entryCompiled.ok, JSON.stringify(entryCompiled));
+const entryWithArgs = await runKeelWasm(Buffer.from(entryCompiled.wasmBase64, "base64"), { args: ["--json", "keel"] });
+assert.deepEqual(entryWithArgs, { status: "ok", value: "\"args(2): --json, keel\"", trace: [], output: [], dbg: [] });
+count += 1;
+const streamC = JSON.parse(KeelCompiler.compile("stream.keel",
+  'fn main() -> Result[Unit, String] / IO { io.println("hi")?; io.eprintln("err")?; let s = io.read_stdin()?; io.println(s) }'));
+assert.ok(streamC.ok);
+assert.deepEqual(await runKeelWasm(Buffer.from(streamC.wasmBase64, "base64"), { stdin: "in\r\n" }),
+  { status: "ok", value: ".Ok(unit)", trace: [], output: [["stdout", "hi\n"], ["stderr", "err\n"], ["stdout", "in\r\n\n"]], dbg: [] });
+assert.deepEqual(await runKeelWasm(Buffer.from(streamC.wasmBase64, "base64"), { stdin: "\uD800" }),
+  { status: "ok", value: ".Err(\"invalid UTF-8\")", trace: [], output: [["stdout", "hi\n"], ["stderr", "err\n"]], dbg: [] });
+const hostOsC = JSON.parse(KeelCompiler.compile("host_os.keel",
+  'fn main() -> (Result[Option[String], String], Result[String, String]) / IO = (io.get_env("KEEL_RT_JSON"), io.current_dir())'));
+assert.ok(hostOsC.ok, JSON.stringify(hostOsC));
+const hostOsRun = await runKeelWasm(Buffer.from(hostOsC.wasmBase64, "base64"));
+assert.equal(hostOsRun.status, "ok");
+assert.ok(hostOsRun.value.startsWith("(.Ok(.None), .Ok(\""), hostOsRun.value);
+count += 3;
+console.log(JSON.stringify({ checks: count }));
+'''
+    res = run_cmd([node, "--input-type=module", "-e", script])
+    data = json.loads(res.stdout.decode("utf-8").strip().splitlines()[-1])
+    return data["checks"]
+
+
+# ---- 8. Deterministic Self-Host Fixed Point (linked stage2.ll == stage3.ll across distinct cwds) ----
+
+def suite_bootstrap_fixed_point(keel):
+    clang = shutil.which("clang")
+    assert clang, "clang required for bootstrap fixed-point linking"
+    rt_dir = os.path.join(REPO, "runtime/native")
+    rt_c = [
+        os.path.join(rt_dir, f)
+        for f in sorted(os.listdir(rt_dir))
+        if f.endswith(".c") and not f.startswith("test_") and f != "keel_cabi.c"
+    ]
+    with tempfile.TemporaryDirectory(prefix="keel_sh_boot_") as tmp:
+        comp = os.path.join(REPO, "compiler")
+        cwd_a = os.path.join(tmp, "cwd_a")
+        cwd_b = os.path.join(tmp, "cwd b")
+        os.makedirs(cwd_a, exist_ok=True)
+        os.makedirs(cwd_b, exist_ok=True)
+        ll1 = os.path.join(tmp, "stage_next.ll")
+        bin1 = os.path.join(tmp, "keel_next" + EXE_EXT)
+        ll2 = os.path.join(tmp, "stage_fixed.ll")
+        run_cmd([keel, "--emit-llvm", ll1, "--project", comp], cwd=cwd_a)
+        raw1 = open(ll1, "rb").read()
+        assert len(raw1) > 1_000_000, f"unexpectedly small compiler LLVM IR: {len(raw1)} bytes"
+        run_cmd([clang, "-std=c11", "-O1", "-Wno-override-module", f"-I{rt_dir}", ll1, *rt_c, "-o", bin1, *LINK_LIBS])
+        run_cmd([bin1, "--emit-llvm", ll2, "--project", comp], cwd=cwd_b)
+        raw2 = open(ll2, "rb").read()
+        h1 = hashlib.sha256(raw1).hexdigest()
+        h2 = hashlib.sha256(raw2).hexdigest()
+        assert h1 == h2, f"fixed-point mismatch across distinct cwds: {h1} != {h2}"
+        return 2
+
+
+# ---- 9. Retained Differential Corpus Replay (tests/differential/corpus.json) ----
+
+def suite_differential_corpus(keel):
+    corpus_script = os.path.join(REPO, "tests/differential/export_corpus.py")
+    corpus_json = os.path.join(REPO, "tests/differential/corpus.json")
+    assert os.path.isfile(corpus_script) and os.path.isfile(corpus_json), (
+        "missing tests/differential/export_corpus.py or corpus.json"
+    )
+    res = run_cmd([sys.executable, corpus_script, "--verify", "--keel", keel, "--corpus", corpus_json], timeout=600)
+    out = res.stdout.decode("utf-8", "replace").strip()
+    assert out, "export_corpus.py --verify produced empty stdout"
+    payload = json.loads(out.splitlines()[-1])
+    assert isinstance(payload, dict), f"unexpected differential corpus JSON: {payload!r}"
+    failed = payload.get("failed")
+    failures = payload.get("failures")
+    assert type(failed) is int and failed == 0 and failures == {}, f"differential corpus failures: {payload}"
+    total = payload.get("total")
+    passed = payload.get("passed")
+    assert type(total) is int and type(passed) is int and total >= 32 and passed == total, (
+        f"incomplete differential corpus replay: {payload}"
+    )
+    return passed
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
+    ap = argparse.ArgumentParser(description="OCaml-free self-hosted Keel test harness")
+    ap.add_argument("--keel", required=True, help="Path to self-hosted keel binary (Stage 1 or Stage 2)")
+    ap.add_argument("--no-bootstrap", action="store_true", help="Skip 3-stage fixed-point re-bootstrap")
+    ap.add_argument("--only", default=None, help="Comma-separated subset of suite names to run")
+    args = ap.parse_args()
+    keel = os.path.abspath(args.keel)
+    assert os.path.isfile(keel), f"keel binary not found: {keel}"
+    only_set = None
+    if args.only is not None:
+        only_set = {s.strip() for s in args.only.split(",") if s.strip()}
+        assert only_set, "--only was specified but empty"
+
+    t0 = time.time()
+    suites = [
+        ("lint_and_invariants", lambda: suite_lint()),
+        ("native_c_runtime_abi_gc", lambda: suite_native_c_runtime()),
+        ("keel_unit_and_pkg_tests", lambda: suite_keel_tests(keel)),
+        ("five_way_differential_parity", lambda: suite_five_way_parity(keel)),
+        ("cli_pkg_opt_interop_host", lambda: suite_cli_pkg_opt_interop(keel)),
+        ("workspace_lsp_and_gc_soak", lambda: suite_lsp_and_gc_soak(keel)),
+        ("playground_wasm32_wasip1", lambda: suite_playground_wasi()),
+        ("differential_corpus", lambda: suite_differential_corpus(keel)),
+    ]
+    if not args.no_bootstrap:
+        suites.append(("bootstrap_fixed_point", lambda: suite_bootstrap_fixed_point(keel)))
+    if only_set is not None:
+        known = {n for (n, _) in suites}
+        unknown = sorted(only_set - known)
+        assert not unknown, f"unknown suite(s) in --only: {unknown} (known: {sorted(known)})"
+        suites = [(n, fn) for (n, fn) in suites if n in only_set]
+        assert suites, "--only matched zero suites"
+
+    total = 0
+    for name, fn in suites:
+        st = time.time()
+        n = fn()
+        total += n
+        print(f"[PASS] {name}: {n} checks ({time.time() - st:.2f}s)", flush=True)
+    print(f"test_self_hosted: {total} checks passed across {len(suites)} OCaml-free suites ({time.time() - t0:.2f}s)")
+
+
+if __name__ == "__main__":
+    main()

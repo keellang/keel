@@ -1,0 +1,793 @@
+package keel_compiler version "1.0.0"
+module check.module_env
+
+import module check.annotations
+import module check.cap
+import module check.conformance
+import module check.module_env_sig as sig
+import module check.module_env_types as views
+import module check.namespace as ns
+import module check.resolve
+import module check.sig_fingerprint
+import module check.sig_types as s
+import module check.types as t
+import module pkg.mod_graph as graph
+import module support.diag
+import module support.ordered_map as order
+import module support.symbol
+import module syntax.ast
+
+pub record ModuleCatalog(
+  mc_catalog: t.Catalog, mc_qual_env: Map[String, ns.ImportedView],
+  mc_block_imports: List[(ast.ImportDecl, (String, ns.ImportedView))], mc_pub_sig: s.PubSig
+)
+
+pub fn mod_symbol(id: graph.ModId, local: String) -> String / {} =
+  symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path, local)
+
+pub fn digest_pub_sig(ps: s.PubSig) -> String / {} = sig_fingerprint.pub_sig_digest(ps)
+
+fn error(code: String, msg: String, label: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag(code, msg, [(label, at)])
+
+fn check_arity(key: String, expected: Int, got: Int, at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  if expected != got {
+    return .Err(error("E_ARITY", "interface ${symbol.display_name(key)} type argument count mismatch", "interface", at))
+  }
+  .Ok(unit)
+}
+
+pub fn check_iface_arity(cat: t.Catalog, key: String, got: Int, at: diag.Span) -> Result[Unit, diag.Diag] / {} =
+  match cat.cat_ifaces.get(key) {
+    .Some(i) => check_arity(key, i.id_tparams.len, got, at),
+    .None => .Ok(unit)
+  }
+
+pub fn check_ext_tparams_bounds[e: Effect](cat: t.Catalog, tp_bounds: Map[String, t.CapBound],
+    infer: fn(cap.Need) -> Bool / e, tparams: List[t.TParam], tsub: Map[String, t.Ty]) -> Bool / e {
+  let ctx = cap.Context(cat, tp_bounds, sig.empty[Unit]())
+  let mut i = 0
+  while i < tparams.len {
+    let tp = tparams[i]
+    match tsub.get(tp.tp_name) {
+      .None => return false,
+      .Some(arg) => match cap.check_bound(ctx, tp.tp_at, tp.tp_bound, arg, infer) {
+        .Err(_) => return false,
+        .Ok(_) => unit
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn hidden(cat: t.Catalog, owner: String, member: String) -> Bool / {} =
+  match cat.cat_private_methods.get(owner) { .Some(names) => names.contains(member), .None => false }
+
+pub fn check_private_member[e: Effect](cat: t.Catalog, tp_bounds: Map[String, t.CapBound],
+    infer: fn(cap.Need) -> Bool / e, is_ext_imported: fn(String, String) -> Bool / e,
+    is_ext_private: fn(String, String) -> Bool / e, recv_ty: t.Ty, member: String,
+    at: diag.Span) -> Result[Unit, diag.Diag] / e {
+  match recv_ty {
+    .TNominal(n, _) if hidden(cat, n, member) =>
+      return .Err(error("E_PRIVATE", "method '${member}' on ${symbol.display_name(n)} is internal", "member", at)),
+    _ => unit
+  }
+  if !t.can_target_witness_or_extension(recv_ty) { return .Ok(unit) }
+  let exts = order.sorted_map_entries(cat.cat_extensions)
+  let mut i = 0
+  while i < exts.len {
+    let (key, ed) = exts[i]
+    if is_ext_private(key, member) || (is_ext_imported(key, member) && hidden(cat, key, member)) {
+      let params = sig.names(ed.ed_tparams.map(tp => tp.tp_name))
+      match t.unify_ty(params, sig.empty[t.Ty](), ed.ed_target, recv_ty) {
+        .Some(sub) if check_ext_tparams_bounds(cat, tp_bounds, infer, ed.ed_tparams, sub) =>
+          return .Err(error("E_PRIVATE",
+            "extension method '${member}' on ${symbol.display_name(key)} is internal", "member", at)),
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn extract_internal_sig(notes: annotations.Annotations, fn_effects: Map[String, t.EffRow],
+    fn_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+    fn_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]],
+    const_types: Map[String, t.Ty], cat: t.Catalog, mod_id: graph.ModId) -> Result[s.InternalSig, diag.Diag] / Mut {
+  let info = sig.Inferred(notes.returns.snapshot(), notes.effects.snapshot(), fn_effects,
+                          fn_bounds.snapshot(), fn_key_vars.snapshot(), const_types)
+  .Ok(sig.internal_sig(cat, mod_id, info))
+}
+
+pub fn import_alias(kind: ast.ImportKind) -> Option[String] / {} = match kind {
+  .ImpModule(path, alias) => match alias {
+    .Some(a) => .Some(a),
+    .None => if path.len == 0 { .None } else { .Some(path[path.len - 1]) }
+  },
+  .ImpPackage(pkg, _, path, alias) => match (alias, path) {
+    (.Some(a), _) => .Some(a),
+    (.None, .Some(parts)) if parts.len > 0 => .Some(parts[parts.len - 1]),
+    _ => .Some(pkg)
+  },
+  .ImpExtension(_, _) => .None
+}
+
+pub fn resolve_dep_sigs[T, e: Effect](mu: graph.ModUnit,
+    get_dep: fn(graph.ModId) -> T / e) -> Result[List[(graph.ModId, String, T)], diag.Diag] / e {
+  let imports = graph.collect_imports(mu.mu_ast)
+  if imports.len != mu.mu_deps.len && imports.len > 0 {
+    return .Err(error("E_IMPORT", "unresolved module or package import (requires a keel.toml workspace)",
+                      "import", imports[0].imp_at))
+  }
+  let dependencies = List[(graph.ModId, String)].build { out =>
+    let mut i = 0
+    while i < imports.len {
+      let id = mu.mu_deps[i]
+      match import_alias(imports[i].imp_kind) {
+        .None => panic("dependency has no module alias"),
+        .Some(alias) => out.push((id, alias))
+      }
+      i = i + 1
+    }
+  }
+  .Ok(dependencies.map(p => (p.0, p.1, get_dep(p.0))))
+}
+
+fn traverse[A, B](xs: List[A], f: scoped fn(A) -> Result[B, diag.Diag] / {}) -> Result[List[B], diag.Diag] / {} {
+  let mut failure: Option[diag.Diag] = .None
+  let result = List[B].build { out =>
+    let mut i = 0
+    while i < xs.len {
+      match f(xs[i]) {
+        .Ok(value) => out.push(value),
+        .Err(d) => { failure = .Some(d); break }
+      }
+      i = i + 1
+    }
+  }
+  match failure { .Some(d) => .Err(d), .None => .Ok(result) }
+}
+
+fn table[V](fill: scoped fn(scoped mut Map[String, V]) -> Result[Unit, diag.Diag] / {}) -> Result[Map[String, V], diag.Diag] / {} {
+  let mut result: Result[Unit, diag.Diag] = .Ok(unit)
+  let items = Map[String, V].build { out => result = fill(out) }
+  result?
+  .Ok(items)
+}
+
+fn each[A](xs: List[A], visit: scoped fn(A) -> Result[Unit, diag.Diag] / {}) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < xs.len {
+    visit(xs[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn concat[A](xs: List[A], ys: List[A]) -> List[A] / {} = List[A].build { out =>
+  xs.for_each(x => out.push(x))
+  ys.for_each(y => out.push(y))
+}
+
+fn header_aliases(file: ast.File) -> Result[Map[String, Unit], diag.Diag] / {} =
+  table[Unit](out => each(file.f_imports, imp => {
+    match import_alias(imp.imp_kind) {
+      .None => unit,
+      .Some(alias) => {
+        if out.contains(alias) {
+          return .Err(error("E_DUPLICATE", "duplicate import alias '${alias}'", "import", imp.imp_at))
+        }
+        ignore(out.insert(alias, unit))
+      }
+    }
+    .Ok(unit)
+  }))
+
+record Import(imp: ast.ImportDecl, alias: String, dep: Option[graph.ModId])
+record Paired(imp: ast.ImportDecl, alias: String, ps: s.PubSig)
+
+fn matches(item: Import, pair: (String, s.PubSig), root: String) -> Bool / {} {
+  if item.alias != pair.0 { return false }
+  let ps = pair.1
+  match item.dep {
+    .Some(id) if ps.ps_pkg_root != id.md_pkg.pk_root || ps.ps_mod_path != id.md_path => return false,
+    _ => unit
+  }
+  match item.imp.imp_kind {
+    .ImpModule(path, _) => ps.ps_pkg_root == root && ps.ps_mod_path == path,
+    .ImpPackage(name, _, path, _) => {
+      match item.dep { .None if ps.ps_pkg_name != name => return false, _ => unit }
+      match path { .None => true, .Some(parts) => ps.ps_mod_path == parts }
+    },
+    .ImpExtension(_, _) => false
+  }
+}
+
+fn same_order(items: List[Import], pubs: List[(String, s.PubSig)], root: String) -> Bool / {} {
+  if items.len != pubs.len { return false }
+  let mut i = 0
+  while i < items.len {
+    if !matches(items[i], pubs[i], root) { return false }
+    i = i + 1
+  }
+  true
+}
+
+// Dependency order is defined by the original AST. Desugaring a pipeline
+// may reorder its operands, including block imports with identical aliases.
+fn pair_imports(file: ast.File, deps: List[graph.ModId], pubs: List[(String, s.PubSig)],
+                root: String) -> Result[List[Paired], diag.Diag] / {} {
+  let imports = graph.collect_imports(file)
+  let items = List[Import].build { out =>
+    let mut i = 0
+    while i < imports.len {
+      let dep: Option[graph.ModId] = if deps.len == imports.len { .Some(deps[i]) } else { .None }
+      match import_alias(imports[i].imp_kind) {
+        .Some(alias) => out.push(Import(imports[i], alias, dep)),
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+  if same_order(items, pubs, root) {
+    return .Ok(List[Paired].build { out =>
+      let mut i = 0
+      while i < items.len {
+        out.push(Paired(items[i].imp, items[i].alias, pubs[i].1))
+        i = i + 1
+      }
+    })
+  }
+  traverse(items, item => {
+    let mut i = 0
+    while i < pubs.len {
+      if matches(item, pubs[i], root) { return .Ok(Paired(item.imp, item.alias, pubs[i].1)) }
+      i = i + 1
+    }
+    .Err(error("E_IMPORT", "unresolved import '${item.alias}'", "import", item.imp.imp_at))
+  })
+}
+
+fn header_pubs(file: ast.File, pairs: List[Paired], pubs: List[(String, s.PubSig)]) -> Map[String, s.PubSig] / {} =
+  Map[String, s.PubSig].build { out =>
+    file.f_imports.for_each(imp => match import_alias(imp.imp_kind) {
+      .None => unit,
+      .Some(alias) => {
+        let mut i = 0
+        while i < pairs.len {
+          if pairs[i].imp == imp { ignore(out.insert(alias, pairs[i].ps)); break }
+          i = i + 1
+        }
+        if !out.contains(alias) {
+          i = 0
+          while i < pubs.len {
+            if pubs[i].0 == alias { ignore(out.insert(alias, pubs[i].1)); break }
+            i = i + 1
+          }
+        }
+      }
+    })
+  }
+
+fn direct_view(root: String, ps: s.PubSig, siblings: List[s.InternalSig]) -> ns.ImportedView / {} {
+  if ps.ps_pkg_root != root { return views.make_view(false, ps, .None) }
+  let mut i = 0
+  while i < siblings.len {
+    if ps.ps_mod_path == siblings[i].is_mod_path { return views.make_view(true, ps, .Some(siblings[i])) }
+    i = i + 1
+  }
+  views.make_view(true, ps, .None)
+}
+
+enum Kind { Nominal, Iface, Witness, Extension, Constraint, Function, Constant }
+record Header(name: String, vis: ast.Vis, kind: Kind, at: diag.Span)
+
+fn header(decl: ast.Decl) -> Header / {} = match decl {
+  .DFn(f) => Header(f.fn_sig.sig_name, f.fn_sig.sig_vis, .Function, f.fn_at),
+  .DConst(v, n, _, _, _, at) => Header(n, v, .Constant, at),
+  .DRecord(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
+  .DClass(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
+  .DEnum(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
+  .DInterface(v, n, _, _, _, at) => Header(n, v, .Iface, at),
+  .DWitness(v, n, _, _, _, _, _, _, at) => Header(n, v, .Witness, at),
+  .DExtension(v, n, _, _, _, _, at) => Header(n, v, .Extension, at),
+  .DConstraint(v, n, _, _, _, _, at) => Header(n, v, .Constraint, at)
+}
+
+fn headers(aliases: Map[String, Unit], decls: List[ast.Decl]) -> Result[Map[String, Header], diag.Diag] / {} {
+  let reserved = sig.names(resolve.reserved_type_names())
+  let prelude = sig.names(["Bounce", "Eq", "Hashable", "Show", "trampoline"])
+  table[Header](out => each(decls, d => {
+    let h = header(d)
+    if aliases.contains(h.name) {
+      return .Err(error("E_DUPLICATE", "declaration '${h.name}' collides with imported module alias", "decl", h.at))
+    }
+    if h.kind == Kind.Nominal && reserved.contains(h.name) {
+      return .Err(error("E_RESERVED_PRIMITIVE", "cannot declare reserved primitive type ${h.name}", "decl", h.at))
+    }
+    if out.contains(h.name) || prelude.contains(h.name) {
+      return .Err(error("E_DUPLICATE", "duplicate top-level declaration ${h.name}", "decl", h.at))
+    }
+    ignore(out.insert(h.name, h))
+    .Ok(unit)
+  }))
+}
+
+record Scope(
+  id: graph.ModId, public_only: Bool, headers: Map[String, Header],
+  qual: Map[String, ns.ImportedView], cat: t.Catalog
+)
+
+fn local_keys(scope: Scope, kind: Kind, builtins: List[String]) -> Map[String, String] / {} =
+  Map[String, String].build { out =>
+    if !scope.public_only { builtins.for_each(n => ignore(out.insert(n, n))) }
+    scope.headers.entries().for_each(p => {
+      let h = p.1
+      if h.kind == kind && (!scope.public_only || h.vis == ast.Vis.Public) {
+        ignore(out.insert(h.name, mod_symbol(scope.id, h.name)))
+      }
+    })
+  }
+
+fn leak(kind: String, name: String, at: diag.Span) -> diag.Diag / {} =
+  error("E_PRIVATE", "public declaration cannot expose internal ${kind} '${name}'", kind, at)
+
+fn resolve_name(scope: Scope, path: List[String], at: diag.Span, iface: Bool) -> Result[String, diag.Diag] / {} {
+  let kind = if iface { "interface" } else { "type" }
+  let qualified = path.join(".")
+  let unknown = error("E_TYPE", "unknown qualified ${kind} ${qualified}", kind, at)
+  let (prefix, name) = match ns.split_last(path) { .Some(pair) => pair, .None => return .Err(unknown) }
+  if prefix.len == 0 {
+    let builtin = if iface { name == "Eq" || name == "Hashable" || name == "Show" } else { name == "Bounce" }
+    if builtin { return .Ok(name) }
+    let expected = if iface { Kind.Iface } else { Kind.Nominal }
+    return match scope.headers.get(name) {
+      .Some(h) if h.kind == expected => {
+        if scope.public_only && h.vis == ast.Vis.Internal { return .Err(leak(kind, name, at)) }
+        .Ok(mod_symbol(scope.id, name))
+      },
+      _ => .Err(error("E_TYPE", "unknown ${kind} ${name}", kind, at))
+    }
+  }
+  let view = match ns.resolve_view(scope.qual, prefix) { .None => return .Err(unknown), .Some(v) => v }
+  let keys = if iface { view.iv_ifaces } else { view.iv_nominals }
+  match keys.get(name) {
+    .Some(key) => .Ok(key),
+    .None => {
+      if view.iv_private.contains(name) {
+        if scope.public_only { return .Err(leak(kind, qualified, at)) }
+        return .Err(error("E_PRIVATE", "${kind} '${name}' is internal", kind, at))
+      }
+      let label = if scope.public_only { qualified } else { name }
+      .Err(error("E_TYPE", "unknown ${kind} '${label}'", kind, at))
+    }
+  }
+}
+
+record RawConstraint(vis: ast.Vis, name: String, param: String, reqs: List[ast.Requirement], at: diag.Span)
+record AliasCheck(bounds: Map[String, t.CapBound], keys: Map[String, Unit], args: List[(t.Ty, diag.Span)])
+
+fn expand(scope: Scope, cds: Map[String, t.ConstraintDecl], path: List[String],
+          subj: t.Ty, at: diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {} {
+  let (prefix, name) = match ns.split_last(path) { .Some(pair) => pair, .None => return .Ok(.None) }
+  if prefix.len == 0 {
+    match cds.get(name) {
+      .Some(cd) => return .Ok(.Some(ns.subst_constraint(cd, subj))),
+      .None => unit
+    }
+    match scope.headers.get(name) {
+      .Some(h) if scope.public_only && h.kind == Kind.Constraint && h.vis == ast.Vis.Internal =>
+        return .Err(leak("constraint", name, at)),
+      _ => return .Ok(.None)
+    }
+  }
+  match ns.expand_constraint_in_scope(scope.cat, scope.qual, path, subj, at) {
+    .Err(d) if scope.public_only && d.code == "E_PRIVATE" => .Err(leak("constraint", path.join("."), at)),
+    other => other
+  }
+}
+
+fn context(scope: Scope, decls: List[ast.Decl]) -> resolve.LowerCtx / {} {
+  let arities = Map[String, Int].build { out =>
+    scope.cat.cat_ifaces.entries().for_each(p => ignore(out.insert(p.0, p.1.id_tparams.len)))
+    decls.for_each(d => match d {
+      .DInterface(vis, name, _, tps, _, _) if !scope.public_only || vis == ast.Vis.Public =>
+        ignore(out.insert(mod_symbol(scope.id, name), tps.len)),
+      _ => unit
+    })
+  }
+  resolve.LowerCtx(sig.empty[t.CapBound](), .None, sig.empty[Unit](),
+    .Some((p, at) => resolve_name(scope, p, at, false)),
+    .Some((p, at) => resolve_name(scope, p, at, true)),
+    .Some((key, got, at) => match arities.get(key) {
+      .Some(n) => check_arity(key, n, got, at),
+      .None => .Ok(unit)
+    }),
+    .Some((path, subj, at) => expand(scope, sig.empty[t.ConstraintDecl](), path, subj, at)))
+}
+
+// The active path detects a back edge. The completed map shares the result
+// of a forward reference between all aliases that expand it.
+fn resolve_constraint(scope: Scope, base: resolve.LowerCtx, raw: Map[String, RawConstraint],
+    done: scoped mut Map[String, t.ConstraintDecl], visiting: List[String], c: RawConstraint,
+    at: diag.Span, checks: scoped mut List[AliasCheck]) -> Result[t.ConstraintDecl, diag.Diag] / {} {
+  match done.get(c.name) { .Some(cd) => return .Ok(cd), .None => unit }
+  let mut i = 0
+  while i < visiting.len {
+    if visiting[i] == c.name {
+      return .Err(error("E_RECURSION", "cyclic constraint alias '${c.name}'", "constraint", at))
+    }
+    i = i + 1
+  }
+  if scope.public_only && c.vis == ast.Vis.Internal { return .Err(leak("constraint", c.name, at)) }
+  let active = concat(visiting, [c.name])
+  let bounds = Map[String, t.CapBound].build { out => ignore(out.insert(c.param, .CapAny)) }
+  let ctx = base.copy(tparams = bounds)
+  let mut reqs: List[t.Req] = []
+  let mut args: List[(t.Ty, diag.Span)] = []
+  i = 0
+  while i < c.reqs.len {
+    let req = c.reqs[i]
+    let ir = req.req_iface
+    i = i + 1
+    if ir.ir_path.len == 1 && ir.ir_args.len == 0 {
+      match raw.get(ir.ir_path[0]) {
+        .Some(next) => {
+          let subj = resolve.lower_ty(ctx, req.req_subject)?
+          let cd = resolve_constraint(scope, base, raw, done, active, next, ir.ir_at, checks)?
+          reqs = concat(reqs, ns.subst_constraint(cd, subj))
+          // Constraint and witness diagnostics visit the newest alias first.
+          // Function signatures restore source order in resolve.lower_fn_sig.
+          args = concat([(subj, ir.ir_at)], args)
+          continue
+        },
+        .None => unit
+      }
+    }
+    let lowered = resolve.lower_req_list(ctx, req)?
+    reqs = concat(reqs, lowered.reqs)
+    args = concat(lowered.alias_args, args)
+  }
+  if scope.public_only && args.len > 0 { checks.push(AliasCheck(bounds, sig.empty[Unit](), args)) }
+  let cd = t.ConstraintDecl(c.vis, c.name, c.param, reqs, args, c.at)
+  ignore(done.insert(c.name, cd))
+  .Ok(cd)
+}
+
+fn constraints(scope: Scope, base: resolve.LowerCtx, decls: List[ast.Decl],
+                checks: scoped mut List[AliasCheck]) -> Result[Map[String, t.ConstraintDecl], diag.Diag] / {} {
+  let raw = Map[String, RawConstraint].build { out =>
+    decls.for_each(d => match d {
+      .DConstraint(v, n, _, param, _, rs, at) => ignore(out.insert(n, RawConstraint(v, n, param, rs, at))),
+      _ => unit
+    })
+  }
+  table[t.ConstraintDecl](out => each(sig.values(raw), c => {
+    if !scope.public_only || c.vis == ast.Vis.Public {
+      ignore(resolve_constraint(scope, base, raw, out, [], c, c.at, checks)?)
+    }
+    .Ok(unit)
+  }))
+}
+
+fn lower_fn(ctx: resolve.LowerCtx, public_only: Bool, is_witness: Bool, is_iface: Bool,
+            f: ast.FnSig, checks: scoped mut List[AliasCheck]) -> Result[t.FnSig, diag.Diag] / {} {
+  let fs = resolve.lower_fn_sig(ctx, is_witness, is_iface || (public_only && is_witness), f)?
+  if public_only && fs.fs_alias_args.len > 0 {
+    let bounds = sig.merge(ctx.tparams, resolve.tparam_bound_map(fs.fs_tparams))
+    let keys = sig.merge(fs.fs_key_params, cap.collect_sig_key_vars(fs.fs_params, fs.fs_ret))
+    checks.push(AliasCheck(bounds, keys, fs.fs_alias_args))
+  }
+  .Ok(fs)
+}
+
+fn lower_methods(ctx: resolve.LowerCtx, public_only: Bool, is_witness: Bool, methods: List[ast.FnDecl],
+                 checks: scoped mut List[AliasCheck]) -> Result[Map[String, (t.FnSig, ast.Expr)], diag.Diag] / {} {
+  let mut seen = sig.empty[Unit]()
+  table[(t.FnSig, ast.Expr)](out => each(methods, m => {
+    let name = m.fn_sig.sig_name
+    let duplicate = error("E_DUPLICATE", "duplicate method ${name}", "method", m.fn_at)
+    if public_only {
+      if seen.contains(name) { return .Err(duplicate) }
+      seen = sig.merge(seen, sig.names([name]))
+      if !is_witness && m.fn_sig.sig_vis == ast.Vis.Internal { return .Ok(unit) }
+    }
+    let fs = lower_fn(ctx, public_only, is_witness, false, m.fn_sig, checks)?
+    if out.contains(name) { return .Err(duplicate) }
+    ignore(out.insert(name, (fs, m.fn_body)))
+    .Ok(unit)
+  }))
+}
+
+enum Body { Fields(is_class: Bool, fields: List[ast.FieldDecl]), Cases(cases: List[ast.EnumCase]) }
+
+fn unique(name: String, body: Body) -> Result[Unit, diag.Diag] / {} = match body {
+  .Fields(_, fs) => resolve.check_unique_fields(name, fs),
+  .Cases(cs) => resolve.check_unique_cases(name, cs)
+}
+
+fn lower_fields(ctx: resolve.LowerCtx, is_class: Bool, fields: List[ast.FieldDecl]) -> Result[List[t.FieldInfo], diag.Diag] / {} =
+  traverse(fields, f => .Ok(t.FieldInfo(f.f_name, is_class && f.f_mut, resolve.lower_ty(ctx, f.f_typ)?, f.f_at)))
+
+fn lower_nominal(ctx: resolve.LowerCtx, public_only: Bool, key: String, h: Header, is_opaque: Bool,
+    params: List[ast.TypeParam], body: Body, refs: List[ast.IfaceRef], methods: List[ast.FnDecl],
+    checks: scoped mut List[AliasCheck]) -> Result[t.NominalDecl, diag.Diag] / {} {
+  if !public_only { unique(h.name, body)? }
+  let tps = resolve.lower_tparams(false, params)?
+  if public_only { unique(h.name, body)? }
+  let inner = ctx.copy(tparams = resolve.tparam_bound_map(tps))
+  let kind: t.NominalKind = match body {
+    .Fields(is_class, fields) => {
+      let fs = lower_fields(inner, is_class, fields)?
+      if is_class { .NKClass(fs) } else { .NKRecord(fs) }
+    },
+    .Cases(cs) => .NKEnum(traverse(cs, c => {
+      resolve.check_unique_fields("${h.name}.${c.ec_name}", c.ec_fields)?
+      .Ok(t.EnumCaseInfo(c.ec_name, lower_fields(inner, false, c.ec_fields)?, c.ec_at))
+    })?)
+  }
+  let conforms = traverse(refs, ir => resolve.lower_iface_ref(inner, ir))?
+  let self_ty = t.Ty.TNominal(key, tps.map(tp => t.Ty.TVar(tp.tp_name)))
+  let ms = lower_methods(inner.copy(self_ty = .Some(self_ty)), public_only, false, methods, checks)?
+  .Ok(t.NominalDecl(h.vis, is_opaque, h.name, tps, kind, conforms, ms, h.at))
+}
+
+fn lower_interface(ctx: resolve.LowerCtx, public_only: Bool, h: Header, params: List[ast.TypeParam],
+    methods: List[ast.FnSig], checks: scoped mut List[AliasCheck]) -> Result[t.IfaceDecl, diag.Diag] / {} {
+  let tps = resolve.lower_tparams(false, params)?
+  let inner = ctx.copy(tparams = resolve.tparam_bound_map(tps), self_ty = .Some(.TVar("Self")))
+  let ms = table[t.FnSig](out => each(methods, m => {
+    let duplicate = error("E_DUPLICATE", "duplicate interface method ${m.sig_name}", "method", m.sig_at)
+    if public_only && out.contains(m.sig_name) { return .Err(duplicate) }
+    let fs = lower_fn(inner, public_only, false, true, m, checks)?
+    if out.contains(m.sig_name) { return .Err(duplicate) }
+    ignore(out.insert(m.sig_name, fs))
+    .Ok(unit)
+  }))?
+  .Ok(t.IfaceDecl(h.vis, h.name, tps, ms, h.at))
+}
+
+fn lower_witness(ctx: resolve.LowerCtx, public_only: Bool, h: Header, params: List[ast.TypeParam],
+    ir: ast.IfaceRef, target: ast.Typ, wh: List[ast.WhereItem], methods: List[ast.FnDecl],
+    checks: scoped mut List[AliasCheck]) -> Result[t.WitnessDecl, diag.Diag] / {} {
+  let tps = resolve.lower_tparams(false, params)?
+  let inner = ctx.copy(tparams = resolve.tparam_bound_map(tps))
+  let ty = resolve.lower_target(inner, target)?
+  let iface = resolve.lower_iface_ref(inner, ir)?
+  let mut reqs: List[(String, t.Req, diag.Span)] = []
+  let mut args: List[(t.Ty, diag.Span)] = []
+  let mut i = 0
+  while i < wh.len {
+    let w = wh[i]
+    let lowered = resolve.lower_req_list(inner, w.w_req)?
+    let mut j = 0
+    while j < lowered.reqs.len {
+      let name = if lowered.reqs.len == 1 { w.w_name } else { "${w.w_name}#${j}" }
+      reqs = concat(reqs, [(name, lowered.reqs[j], w.w_at)])
+      j = j + 1
+    }
+    args = concat(lowered.alias_args, args)
+    i = i + 1
+  }
+  if public_only && args.len > 0 { checks.push(AliasCheck(inner.tparams, sig.empty[Unit](), args)) }
+  let ms = lower_methods(inner.copy(self_ty = .Some(ty)), public_only, true, methods, checks)?
+  .Ok(t.WitnessDecl(h.vis, h.name, tps, iface, ty, reqs, args, ms, h.at))
+}
+
+enum Local {
+  Nominal(nd: t.NominalDecl), Iface(id: t.IfaceDecl), Witness(wd: t.WitnessDecl), Extension(ed: t.ExtDecl),
+  Function(fs: t.FnSig, body: ast.Expr), Constant(ct: t.ConstDecl)
+}
+record Row(key: String, item: Local)
+
+fn lower_decls(scope: Scope, ctx: resolve.LowerCtx, decls: List[ast.Decl],
+               checks: scoped mut List[AliasCheck]) -> Result[List[Row], diag.Diag] / {} {
+  let selected = List[ast.Decl].build { out =>
+    decls.for_each(d => {
+      let h = header(d)
+      if h.kind != Kind.Constraint && (!scope.public_only || h.vis == ast.Vis.Public) { out.push(d) }
+    })
+  }
+  let public_only = scope.public_only
+  traverse(selected, d => {
+    let h = header(d)
+    let key = mod_symbol(scope.id, h.name)
+    let value: Local = match d {
+      .DFn(f) => .Function(lower_fn(ctx, public_only, false, false, f.fn_sig, checks)?, f.fn_body),
+      .DConst(vis, name, _, typ, init, at) => {
+        let ty: Option[t.Ty] = match typ {
+          .Some(raw) => .Some(resolve.lower_ty(ctx, raw)?),
+          .None if public_only =>
+            return .Err(error("E_TYPE", "public constant '${name}' requires an explicit type annotation", "const", at)),
+          .None => .None
+        }
+        .Constant(t.ConstDecl(vis, name, ty, init, at))
+      },
+      .DRecord(_, is_opaque, _, _, tps, fs, refs, ms, _) =>
+        .Nominal(lower_nominal(ctx, public_only, key, h, is_opaque, tps, .Fields(false, fs), refs, ms, checks)?),
+      .DClass(_, is_opaque, _, _, tps, fs, refs, ms, _) =>
+        .Nominal(lower_nominal(ctx, public_only, key, h, is_opaque, tps, .Fields(true, fs), refs, ms, checks)?),
+      .DEnum(_, is_opaque, _, _, tps, refs, cs, ms, _) =>
+        .Nominal(lower_nominal(ctx, public_only, key, h, is_opaque, tps, .Cases(cs), refs, ms, checks)?),
+      .DInterface(_, _, _, tps, ms, _) => .Iface(lower_interface(ctx, public_only, h, tps, ms, checks)?),
+      .DWitness(_, _, _, tps, ir, target, wh, ms, _) =>
+        .Witness(lower_witness(ctx, public_only, h, tps, ir, target, wh, ms, checks)?),
+      .DExtension(_, _, _, params, target, methods, _) => {
+        let tps = resolve.lower_tparams(false, params)?
+        let inner = ctx.copy(tparams = resolve.tparam_bound_map(tps))
+        let ty = resolve.lower_target(inner, target)?
+        let ms = lower_methods(inner.copy(self_ty = .Some(ty)), public_only, false, methods, checks)?
+        .Extension(t.ExtDecl(h.vis, h.name, tps, ty, ms, h.at))
+      },
+      .DConstraint(_, _, _, _, _, _, _) => panic("constraint already resolved")
+    }
+    .Ok(Row(key, value))
+  })
+}
+
+fn column[V](base: Map[String, V], rows: List[Row], select: scoped fn(Local) -> Option[V] / {}) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    base.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    rows.for_each(r => match select(r.item) {
+      .Some(value) => ignore(out.insert(r.key, value)),
+      .None => unit
+    })
+  }
+
+fn private_methods(id: graph.ModId, decls: List[ast.Decl]) -> Map[String, Map[String, Unit]] / {} =
+  Map[String, Map[String, Unit]].build { out =>
+    decls.for_each(d => {
+      let methods: List[ast.FnDecl] = match d {
+        .DRecord(.Public, _, _, _, _, _, _, ms, _) => ms,
+        .DClass(.Public, _, _, _, _, _, _, ms, _) => ms,
+        .DEnum(.Public, _, _, _, _, _, _, ms, _) => ms,
+        .DExtension(.Public, _, _, _, _, ms, _) => ms,
+        _ => []
+      }
+      if methods.len > 0 {
+        let names = Map[String, Unit].build { hidden =>
+          methods.for_each(m => {
+            if m.fn_sig.sig_vis == ast.Vis.Internal { ignore(hidden.insert(m.fn_sig.sig_name, unit)) }
+          })
+        }
+        if names.len > 0 { ignore(out.insert(mod_symbol(id, header(d).name), names)) }
+      }
+    })
+  }
+
+// Both passes lower the same source declarations in source order. The public
+// pass has a restricted scope and skips internal bodies and signatures.
+fn lower_catalog(scope: Scope, file: ast.File, checks: scoped mut List[AliasCheck]) -> Result[t.Catalog, diag.Diag] / {} {
+  let base = context(scope, file.f_decls)
+  let cds = constraints(scope, base, file.f_decls, checks)?
+  let ctx = base.copy(expand_constraint = .Some((path, subj, at) => expand(scope, cds, path, subj, at)))
+  let rows = lower_decls(scope, ctx, file.f_decls, checks)?
+  let cat = scope.cat
+  let cons = Map[String, t.ConstraintDecl].build { out =>
+    cat.cat_constraints.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    cds.entries().for_each(p => ignore(out.insert(mod_symbol(scope.id, p.0), p.1)))
+  }
+  let local = Map[String, Unit].build { out =>
+    rows.for_each(row => ignore(out.insert(row.key, unit)))
+    cds.entries().for_each(p => ignore(out.insert(mod_symbol(scope.id, p.0), unit)))
+  }
+  let noms = local_keys(scope, .Nominal, ["Bounce"])
+  let roots = Map[String, String].build { out =>
+    cat.cat_nominal_roots.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    noms.entries().for_each(p => ignore(out.insert(p.1, scope.id.md_pkg.pk_root)))
+  }
+  let priv = if scope.public_only { private_methods(scope.id, file.f_decls) } else { cat.cat_private_methods }
+  .Ok(t.Catalog(file,
+    column(cat.cat_nominals, rows, x => match x { .Nominal(nd) => .Some(nd), _ => .None }),
+    column(cat.cat_ifaces, rows, x => match x { .Iface(id) => .Some(id), _ => .None }),
+    column(cat.cat_witnesses, rows, x => match x { .Witness(wd) => .Some(wd), _ => .None }),
+    column(cat.cat_extensions, rows, x => match x { .Extension(ed) => .Some(ed), _ => .None }),
+    cons,
+    column(cat.cat_fns, rows, x => match x { .Function(fs, body) => .Some((fs, body)), _ => .None }),
+    column(cat.cat_consts, rows, x => match x { .Constant(ct) => .Some(ct), _ => .None }),
+    [], local, noms, local_keys(scope, .Iface, ["Eq", "Hashable", "Show"]),
+    local_keys(scope, .Function, ["trampoline"]), local_keys(scope, .Constant, []),
+    local_keys(scope, .Witness, []), local_keys(scope, .Extension, []), local_keys(scope, .Constraint, []),
+    priv, roots))
+}
+
+fn lower(scope: Scope, file: ast.File) -> Result[(t.Catalog, List[AliasCheck]), diag.Diag] / {} {
+  let mut result: Result[t.Catalog, diag.Diag] = .Ok(scope.cat)
+  let checks = List[AliasCheck].build { out => result = lower_catalog(scope, file, out) }
+  .Ok((result?, checks))
+}
+
+fn reexports(file: ast.File, pubs: Map[String, s.PubSig]) -> List[(String, s.PubSig)] / {} =
+  order.sort_pairs(List[(String, s.PubSig)].build { out =>
+    file.f_imports.for_each(imp => {
+      if imp.imp_pub {
+        match import_alias(imp.imp_kind) {
+          .Some(alias) => match pubs.get(alias) { .Some(ps) => out.push((alias, ps)), .None => unit },
+          .None => unit
+        }
+      }
+    })
+  })
+
+fn validate_aliases(cat: t.Catalog, checks: List[AliasCheck]) -> Result[Unit, diag.Diag] / {} {
+  let mut i = checks.len
+  while i > 0 {
+    i = i - 1
+    let check = checks[i]
+    each(check.args, arg => cap.validate_ty(cat, check.bounds, check.keys, arg.1, arg.0))?
+  }
+  .Ok(unit)
+}
+
+fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, file: ast.File, base: t.Catalog,
+              hdrs: Map[String, Header]) -> Result[s.PubSig, diag.Diag] / {} {
+  let imports = views.tree(order.sorted_map_entries(pubs))
+  let ext = views.public_metadata(imports)
+  let qual = Map[String, ns.ImportedView].build { out =>
+    pubs.entries().for_each(p => ignore(out.insert(p.0, views.make_view(false, p.1, .None))))
+  }
+  let imported = views.imports(base, id.md_pkg, imports, [])
+  let (cat, checks) = lower(Scope(id, true, hdrs, qual, imported), file)?
+  let local = sig.local_sigs(cat, id, .None)
+  let spans = Map[String, diag.Span].build { out =>
+    hdrs.entries().for_each(p => ignore(out.insert(p.0, p.1.at)))
+  }
+  // Validate the same stripped representation importers will see. Alias
+  // arguments erased by expansion still carry their own bound obligations.
+  let restored = views.imports(imported, id.md_pkg, [local], [])
+  let validation = restored.copy(cat_local_nominals = cat.cat_local_nominals, cat_local_ifaces = cat.cat_local_ifaces,
+    cat_local_witnesses = cat.cat_local_witnesses, cat_local_extensions = cat.cat_local_extensions,
+    cat_local_constraints = cat.cat_local_constraints, cat_local_fns = cat.cat_local_fns,
+    cat_local_consts = cat.cat_local_consts)
+  conformance.validate_catalog_sigs(validation, true, spans)?
+  validate_aliases(validation, checks)?
+  let (noms, ifaces) = sig.close_transitive_sigs(ext, local)
+  let hidden = List[String].build { out =>
+    order.sorted_map_entries(hdrs).for_each(p => { if p.1.vis == ast.Vis.Internal { out.push(p.0) } })
+  }
+  .Ok(local.copy(ps_private_names = hidden, ps_trans_nominals = noms,
+                 ps_trans_ifaces = ifaces, ps_submodules = reexports(file, pubs)))
+}
+
+pub fn extract_pub_sig(imported_pubs: Map[String, s.PubSig], mod_id: graph.ModId,
+                       lowered: ast.File) -> Result[s.PubSig, diag.Diag] / {} {
+  let hdrs = headers(header_aliases(lowered)?, lowered.f_decls)?
+  public_sig(imported_pubs, mod_id, lowered, views.prelude()?, hdrs)
+}
+
+pub fn build_module_catalog(dep_ids: List[graph.ModId], imported_pubs: List[(String, s.PubSig)],
+    imported_internals: List[(String, s.InternalSig)], mod_id: graph.ModId,
+    raw_ast: ast.File, lowered: ast.File) -> Result[ModuleCatalog, diag.Diag] / {} =
+  build_with_prelude(views.prelude()?, dep_ids, imported_pubs, imported_internals, mod_id, raw_ast, lowered)
+
+pub fn build_with_prelude(base: t.Catalog, dep_ids: List[graph.ModId], imported_pubs: List[(String, s.PubSig)],
+    imported_internals: List[(String, s.InternalSig)], mod_id: graph.ModId,
+    raw_ast: ast.File, lowered: ast.File) -> Result[ModuleCatalog, diag.Diag] / {} {
+  let aliases = header_aliases(lowered)?
+  let root = mod_id.md_pkg.pk_root
+  let pairs = pair_imports(raw_ast, dep_ids, imported_pubs, root)?
+  let pubs = header_pubs(lowered, pairs, imported_pubs)
+  let hdrs = headers(aliases, lowered.f_decls)?
+  let ps = public_sig(pubs, mod_id, lowered, base, hdrs)?
+  let siblings = List[s.InternalSig].build { out =>
+    imported_internals.for_each(p => { if p.1.is_pkg_root == root { out.push(p.1) } })
+  }
+  let qual = Map[String, ns.ImportedView].build { out =>
+    pubs.entries().for_each(p => ignore(out.insert(p.0, direct_view(root, p.1, siblings))))
+  }
+  let blocks = pairs.map(p => (p.imp, (p.alias, direct_view(root, p.ps, siblings))))
+  let imported = views.imports(base, mod_id.md_pkg, views.tree(imported_pubs), siblings)
+  let (pre, _) = lower(Scope(mod_id, false, hdrs, qual, imported), lowered)?
+  let exts = List[ast.ImportDecl].build { out =>
+    lowered.f_imports.for_each(imp => match imp.imp_kind { .ImpExtension(_, _) => out.push(imp), _ => unit })
+  }
+  let resolved = traverse(exts, imp => match imp.imp_kind {
+    .ImpExtension(bundle, member) => ns.resolve_ext_import(pre, qual, bundle, member, imp.imp_at),
+    _ => panic("expected an extension import")
+  })?
+  let cat = pre.copy(cat_header_ext_imports = resolved)
+  conformance.validate_catalog_sigs(cat, false, sig.empty[diag.Span]())?
+  .Ok(ModuleCatalog(cat, qual, blocks, ps))
+}

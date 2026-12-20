@@ -1,0 +1,459 @@
+package keel_compiler version "1.0.0"
+module cli.cli_legacy
+
+import package std module path
+import module cli.cli_args as a
+import module cli.cli_api_json as api_json
+import module cli.cli_pkg as pkg
+import module cli.cli_test as tests
+import module support.diag
+import module pkg.mod_graph as graph
+import module pkg.paths
+import module pkg.text
+import module pkg_host.git_transport as git
+import module pkg_host.pkg_manager as pm
+import module pkg_host.pkg_cache as cache
+import module check.checker
+import module ir.ir_source as source
+import module ir.ir_validate as validate
+import module ir.ir_dump
+import module ir.ir_json
+import module ir.ir_opt
+import module ir.ir_export as exports
+import module eval.ir_eval
+import module eval.eval_value as ev
+import module wasm.wasm_compile as wc
+import module wasm.wasm_esm as wesm
+import module wasm.wasm_runtime as wr
+import module wasm.wasm_rt_value as wv
+import module lsp.lsp_db as lsp_db
+import module lsp.lsp_server as lsp
+import module llvm.llvm_compile as lc
+import module llvm.llvm_abi as abi
+import module llvm.llvm_cabi as cabi
+import module build.incremental_build as build
+import module build.build_cache as bc
+import module build.opt_verify
+
+pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-llvm PATH|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-native] [--release] [--opt|--no-opt] [--verify-opt] [--verify-cache] [--c-prefix PREFIX] [--arch arm64|x86_64|universal] [-g|--debug] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
+
+record Request(flags: Map[String, String], input: String, arg: String, action: String,
+               output: String, arch: lc.native.ArchSpec, args: List[String])
+
+pub fn arch(f: Map[String, String]) -> Result[lc.native.ArchSpec, String] / {} = match f.get("--arch") {
+  .Some(s) => lc.parse_arch(s), .None => .Ok(.ArchHost)
+}
+
+pub fn policy(f: Map[String, String]) -> Result[bc.Policy, String] / IO =
+  bc.resolve_policy(f.get("--build-cache"), f.contains("--no-cache"), f.contains("--frozen"))
+
+pub fn verify_cache(f: Map[String, String]) -> Bool / IO =
+  bc.should_verify_cache(f.contains("--verify-cache"))
+
+pub fn opt_level(f: Map[String, String]) -> Option[String] / {} =
+  if f.contains("--release") || (f.contains("--opt") && !f.contains("--debug")) { .Some("-O2") }
+  else { .Some("-O0") }
+
+pub fn enabled(f: Map[String, String]) -> Bool / {} =
+  !f.contains("--no-opt") &&
+    (f.contains("--verify-opt") || f.contains("--opt") ||
+      (f.contains("--release") && !f.contains("--dump-ir") && !f.contains("--dump-ir-json")))
+
+pub fn optimize(f: Map[String, String], v: validate.Verified) -> Result[validate.Verified, String] / {IO, Mut} {
+  if !enabled(f) { return .Ok(v) }
+  let opt = ir_opt.optimize(ir_opt.default_config(), v)?
+  if f.contains("--verify-opt") { ignore(opt_verify.verify_strict(v, opt, 10, 8)?) }
+  .Ok(opt)
+}
+
+fn runtime(f: Map[String, String]) -> Result[String, String] / IO = match f.get("--runtime-dir") {
+  .Some(dir) => .Ok(dir), .None => lc.default_runtime_dir()
+}
+
+fn package_action(act: String) -> Bool / {} = act == "--lock" || act == "--update" || act == "--fetch"
+
+fn library_action(act: String) -> Bool / {} = act == "--emit-static" || act == "--emit-shared"
+
+fn alias(p: String, q: String) -> Result[Bool, String] / IO {
+  if p == q || a.report(graph.canonical_path(p))? == a.report(graph.canonical_path(q))? { return .Ok(true) }
+  if a.file(p) && a.file(q) && io.platform().0 != "windows" {
+    let (code, _, _) = io.run("/usr/bin/test", [p, "-ef", q])?
+    return .Ok(code == 0)
+  }
+  .Ok(false)
+}
+
+fn ascii_lower(s: String) -> String / {} = text.decode(Bytes.build { out =>
+  let b = s.bytes()
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    i = i + 1
+  }
+})
+
+fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
+  let (args, user) = a.split(argv)
+  let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-native", "--emit-static",
+    "--emit-shared", "--emit-header", "--c-prefix", "--arch", "--runtime-dir", "--target",
+    "--build-cache", "--emit-wasm", "--emit-wasm-esm"]
+  let switches = ["--lock", "--fetch", "--update", "--locked", "--offline", "--frozen", "--no-cache", "--verify-cache",
+    "--release", "--debug", "--opt", "--no-opt", "--verify-opt", "--dump-tokens", "--dump-ast", "--dump-desugar",
+    "--dump-ir", "--dump-ir-json", "--dump-api-json", "--dump-llvm", "--run-native", "--run-wasm", "--dump-wat", "--lsp"]
+  let f = a.parse(args, switches, keys, 0)?.flags
+  let mut input = ""
+  let mut act = ""
+  let entries = f.entries()
+  let mut i = 0
+  while i < entries.len {
+    let (k, v) = entries[i]
+    i = i + 1
+    match k {
+      "--lsp" => return .Err("--lsp must be passed alone"),
+      _ if k == "--file" || k == "-e" || k == "--project" => {
+        if input != "" { return .Err("conflicting options") }
+        input = k
+      },
+      _ if k == "--emit-header" || k == "--build-cache" => {
+        if git.trim(v) == "" { return .Err("${k} requires a non-empty path") }
+      },
+      _ if a.member(["--locked", "--offline", "--frozen", "--no-cache", "--verify-cache", "--release", "--debug", "--opt", "--no-opt",
+      "--verify-opt", "--arch", "--c-prefix", "--runtime-dir", "--target"], k) => unit,
+      _ => {
+        if act != "" { return .Err("conflicting options") }
+        act = k
+      }
+    }
+  }
+  let spec = arch(f)?
+  match f.get("--emit-header") {
+    .Some(h) => {
+      if act == "" { act = "--emit-header" }
+      else if library_action(act) {
+        if alias(h, a.value(f.get(act), ""))? { return .Err("--emit-header path must differ from library output path") }
+      } else { return .Err("--emit-header can only be used standalone or with --emit-shared/--emit-static") }
+    },
+    .None => unit
+  }
+  if f.contains("--no-cache") && f.contains("--build-cache") { return .Err("--no-cache cannot be combined with --build-cache") }
+  let native = act == "--emit-native"
+  let lib = library_action(act)
+  let pkg_act = package_action(act)
+  let llvm = act == "--emit-llvm" || act == "--dump-llvm"
+  if f.contains("--debug") && !lib && !native && !llvm && act != "--run-native" {
+    return .Err("-g/--debug requires --dump-llvm, --emit-llvm, --emit-native, --emit-shared, --emit-static, or --run-native")
+  }
+  if f.contains("--c-prefix") && !lib && act != "--emit-header" {
+    return .Err("--c-prefix requires --emit-shared, --emit-static, or --emit-header")
+  }
+  if f.contains("--arch") && !native && !lib { return .Err("--arch requires --emit-native, --emit-shared, or --emit-static") }
+  if act == "--emit-wasm-esm" {
+    let out_p = a.value(f.get(act), "")
+    let b = out_p.bytes()
+    let is_mjs = b.len >= 4 && b[b.len - 4..<b.len] == b".mjs"
+    let is_js = b.len >= 3 && b[b.len - 3..<b.len] == b".js"
+    if !is_mjs && !is_js { return .Err("--emit-wasm-esm output path must end with .mjs or .js") }
+    if ascii_lower(path.basename(out_p)) == "keel_wasm_host.mjs" {
+      return .Err("--emit-wasm-esm output filename cannot be reserved 'keel_wasm_host.mjs'")
+    }
+  }
+  if input == "" { return .Err(usage) }
+  if pkg_act && input != "--project" { return .Err("--lock/--fetch/--update require --project PATH") }
+  if (pkg_act || lib || act == "--emit-header" || act == "--emit-wasm-esm" || act == "--dump-api-json" || act == "--dump-ir-json") && user.len > 0 {
+    return .Err("this mode does not accept application arguments after --")
+  }
+  if pkg_act && (f.contains("--no-cache") || f.contains("--build-cache")) {
+    return .Err("--no-cache/--build-cache cannot be combined with --lock/--fetch/--update")
+  }
+  if input != "--project" && (f.contains("--locked") || f.contains("--offline") || f.contains("--frozen")) {
+    return .Err("--locked/--offline/--frozen require --project PATH")
+  }
+  if pkg_act && act != "--fetch" && f.contains("--locked") { return .Err("--locked cannot be combined with --lock or --update") }
+  if pkg_act && f.contains("--frozen") { return .Err("--frozen cannot be combined with --lock, --fetch, or --update") }
+  if act == "--update" && f.contains("--offline") { return .Err("--update cannot be combined with --offline") }
+  match f.get("--target") {
+    .Some(t) => {
+      if t != "native" && t != "wasm32-wasip1" { return .Err("unsupported LLVM target: ${t} (expected native or wasm32-wasip1)") }
+      if !native && !llvm { return .Err("--target requires --emit-native, --emit-llvm, or --dump-llvm") }
+      if t != "native" && f.contains("--arch") { return .Err("--arch requires a native target") }
+    },
+    .None => unit
+  }
+  .Ok(Request(f, input, a.value(f.get(input), ""), act, a.value(f.get(act), ""), spec, user))
+}
+
+fn single(r: Request) -> Result[(String, String), String] / IO {
+  if r.input == "-e" { return .Ok(("<command-line>", r.arg)) }
+  .Ok((r.arg, io.read_file(r.arg)?))
+}
+
+fn load_graph(r: Request, lib: Bool) -> Result[graph.Graph, String] / {IO, Mut} {
+  let kind = if lib { graph.RootKind.RootLib } else { graph.RootKind.RootEntry }
+  if r.input != "--project" {
+    let (p, s) = single(r)?
+    return a.report(graph.single_file(p, s, kind))
+  }
+  let ws = a.report(pm.resolve_workspace_root(r.arg))?
+  let resolved = a.report(pm.load_resolved_graph(a.mode(r.flags), a.allow_local_git(), cache.resolve_cache_root, ws))?
+  a.report(graph.load_project_with(r.arg, kind, .None, resolved))
+}
+
+fn checked(r: Request, lib: Bool) -> Result[checker.CheckedProject, String] / {IO, Mut} {
+  let g = load_graph(r, lib)?
+  match checker.check_project(g, if lib { .EvalMode } else { .CliMode }, "main") {
+    .Ok(cp) => .Ok(cp),
+    .Err(d) => {
+      let files = Map[String, String].build { out =>
+        g.mg_order.for_each(mu => ignore(out.insert(mu.mu_file, mu.mu_source)))
+      }
+      .Err(diag.format_with_sources(p => files.get(p), d))
+    }
+  }
+}
+
+fn root_source(r: Request) -> Result[(String, String), String] / {IO, Mut} {
+  if r.input != "--project" { return single(r) }
+  let g = load_graph(r, false)?
+  let mut i = 0
+  while i < g.mg_order.len {
+    let m = g.mg_order[i]
+    if m.mu_id == g.mg_root_mod { return .Ok((m.mu_file, m.mu_source)) }
+    i = i + 1
+  }
+  .Err("missing root module in project graph")
+}
+
+fn lower(r: Request) -> Result[validate.Verified, String] / {IO, Mut} {
+  let raw = if r.input == "--project" || r.action == "--emit-native" {
+    source.lower_project(checked(r, false)?)?
+  } else {
+    let (p, s) = single(r)?
+    source.lower(p, s)?
+  }
+  optimize(r.flags, raw)
+}
+
+fn prefix(r: Request, cp: checker.CheckedProject) -> Result[String, String] / {} {
+  match r.flags.get("--c-prefix") {
+    .Some(p) => return a.report(exports.validate_c_prefix(p)), .None => unit
+  }
+  let b = path.basename(r.output).bytes()
+  let mut i = b.len
+  while i > 0 && b[i - 1] != 46 { i = i - 1 }
+  let stem = if i > 1 { text.decode(b[0..<i - 1]) } else { path.basename(r.output) }
+  a.report(exports.default_c_prefix(.Some(cp.cp_graph.mg_root_pkg.pk_name), .Some(stem)))
+}
+
+fn emit_library(r: Request) -> Result[Unit, String] / {IO, Mut} {
+  let cp = checked(r, true)?
+  let name = prefix(r, cp)?
+  let f = r.flags
+  let debug = f.contains("--debug")
+  let kind: lc.native.LibKind = if r.action == "--emit-static" { .LibStatic } else { .LibShared }
+  let manifest = if r.action == "--emit-header" {
+    a.report(exports.collect(.TargetC, name, cp, source.lower_lib_project(cp)?))?
+  } else if r.input == "--project" {
+    build.build_checked_library(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--verify-opt"),
+      debug, r.arch, kind, name, runtime(f)?, r.output, cp)?.0
+  } else {
+    let v = optimize(f, source.lower_lib_project(cp)?)?
+    let m = a.report(exports.collect(.TargetC, name, cp, v))?
+    lc.emit_library(.None, debug, r.arch, kind, runtime(f)?, r.output, m, v)?
+    m
+  }
+  match f.get("--emit-header") {
+    .Some(p) => io.write_file(p, cabi.emit_header(manifest)),
+    .None => .Ok(unit)
+  }
+}
+
+pub fn evaluate(v: validate.Verified, args: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  let p = validate.program(v)
+  let outcome = await ir_eval.observe(v, p.entry_name, args, 4096, false)
+  match outcome.ctfe_error { .Some(msg) => return .Err(msg), .None => unit }
+  let x = match outcome.result {
+    .Ok(value) => value,
+    .Err(e) => {
+      let rest = e.suppressed.map(pair => "\nsuppressed: ".concat(pair.0)).join("")
+      return .Err("E_RUNTIME: ${e.primary}${rest}")
+    }
+  }
+  match (p.entry_mode, p.cli_ret) {
+    (.CliMode, .Some(ret)) => match (ret, x) {
+      (.CliUnit, .VUnit) => .Ok(0),
+      (.CliInt, .VInt(n)) => .Ok(n),
+      (.CliResultUnitString, .VVariant("Result", "Ok", _)) => .Ok(0),
+      (.CliResultUnitString, .VVariant("Result", "Err", xs)) if xs.len == 1 => .Err(ev.string_arg(xs[0])),
+      _ => .Err("E_RUNTIME: CLI entry return value does not match declared CLI return type")
+    },
+    _ => {
+      let log = outcome.trace_log.map(s => ev.show_value(ev.Value.VString(s))).join(", ")
+      io.println("value: ${ev.show_value(x)}\ntrace: [${log}]")?
+      .Ok(0)
+    }
+  }
+}
+
+fn wasm_host_js_path(f: Map[String, String]) -> Result[String, String] / {IO, Mut} {
+  let cands = MutList[String].new()
+  match runtime(f) {
+    .Ok(rt_dir) => cands.push(path.join(path.dirname(rt_dir), "keel_wasm_host.mjs")),
+    .Err(_) => unit
+  }
+  cands.push(path.join("runtime", "keel_wasm_host.mjs"))
+  let mut i = 0
+  while i < cands.len {
+    if a.file(cands[i]) { return .Ok(cands[i]) }
+    i = i + 1
+  }
+  .Err("WASM host runtime not found (expected runtime/keel_wasm_host.mjs)")
+}
+
+fn emit_wasm_esm(r: Request) -> Result[Unit, String] / {IO, Mut} {
+  let cp = checked(r, true)?
+  let v = optimize(r.flags, source.lower_lib_project(cp)?)?
+  let base = path.basename(r.output)
+  let bb = base.bytes()
+  let mut dot = bb.len
+  while dot > 0 && bb[dot - 1] != 46 { dot = dot - 1 }
+  let stem_base = if dot > 1 { text.decode(bb[0..<dot - 1]) } else { base }
+  let dir = path.dirname(r.output)
+  let is_mjs = bb.len >= 4 && bb[bb.len - 4..<bb.len] == b".mjs"
+  let wasm_filename = stem_base.concat(".wasm")
+  let wasm_path = path.join(dir, wasm_filename)
+  let dts_path = path.join(dir, stem_base.concat(if is_mjs { ".d.mts" } else { ".d.ts" }))
+  let host_dst = path.join(dir, "keel_wasm_host.mjs")
+  let host_src = wasm_host_js_path(r.flags)?
+  let manifest = a.report(exports.collect(.TargetWasmEsm, stem_base, cp, v))?
+  let wasm_bytes = wc.compile(v)?
+  let mjs_text = wesm.emit_mjs(wasm_filename, manifest)
+  let dts_text = wesm.emit_dts(manifest)
+  let host_text = io.read_file(host_src)?
+  io.write_file_bytes(wasm_path, wasm_bytes)?
+  io.write_file(host_dst, host_text)?
+  io.write_file(r.output, mjs_text)?
+  io.write_file(dts_path, dts_text)
+}
+
+fn format_wasm_panic(f: wv.WasmFailure) -> String / {} {
+  let sups = f.suppressed.map(p => "\nsuppressed: ".concat(p.0)).join("")
+  diag.format_diag(diag.Diag("E_PANIC", "${f.primary}${sups}", [("panic", f.at)]))
+}
+
+pub fn run_wasm_verified(v: validate.Verified, args: List[String], cli_mode: Bool) -> Result[Int, String] / {IO, Mut} {
+  let bytes = wc.compile(v)?
+  if cli_mode {
+    return match wr.run_bytes_cli(bytes, .None, args, false) {
+      .CliOk(code, stderr_opt, _, _) => {
+        match stderr_opt { .Some(msg) => io.eprintln(msg)?, .None => unit }
+        .Ok(code)
+      },
+      .CliPanic(f, _) => .Err(format_wasm_panic(f))
+    }
+  }
+  match wr.run_bytes(bytes, .None, args, false) {
+    .RunOk(val, trace, _) => {
+      let log = trace.map(s => ev.show_value(ev.Value.VString(s))).join(", ")
+      io.println("value: ${val}\ntrace: [${log}]")?
+      .Ok(0)
+    },
+    .RunPanic(f, _, _) => .Err(format_wasm_panic(f))
+  }
+}
+
+fn dump(s: String) -> Result[Unit, String] / IO {
+  let b = s.bytes()
+  if b.len == 0 || b[b.len - 1] == 10 { return io.write_stdout_bytes(b) }
+  io.println(s)
+}
+
+fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
+  let act = r.action
+  let f = r.flags
+  let debug = f.contains("--debug")
+  let verify = f.contains("--verify-opt")
+  let cross = a.value(f.get("--target"), "native") == "wasm32-wasip1"
+  if package_action(act) {
+    pkg.lock_action(a.report(pm.resolve_workspace_root(r.arg))?, f.contains("--offline"), act == "--fetch", act == "--update", [])?
+  } else if library_action(act) || act == "--emit-header" {
+    emit_library(r)?
+  } else if act == "--dump-tokens" || act == "--dump-ast" || act == "--dump-desugar" {
+    let (p, s) = root_source(r)?
+    let phase: source.Phase = match act { "--dump-tokens" => .Tokens, "--dump-ast" => .Ast, _ => .Desugar }
+    dump(source.dump(p, phase, s)?)?
+  } else if act == "--dump-api-json" {
+    let is_lib = if r.input == "--project" {
+      let m = a.load(r.arg)?
+      let targets = a.report(graph.detect_targets(r.arg, m))?
+      !targets.has_bin && targets.has_lib
+    } else { true }
+    let cp = checked(r, is_lib)?
+    let pre_opt = if is_lib { source.lower_lib_project(cp)? } else { source.lower_project(cp)? }
+    let opt_on = enabled(f)
+    let post_opt = if opt_on { ir_opt.optimize(ir_opt.default_config(), pre_opt)? } else { pre_opt }
+    let v_results: List[opt_verify.FnResult] = if verify { opt_verify.verify_strict(pre_opt, post_opt, 10, 8)? } else { [] }
+    dump(api_json.render(cp, pre_opt, post_opt, opt_on, verify, 8, v_results))?
+  } else if act == "--emit-wasm-esm" {
+    emit_wasm_esm(r)?
+  } else if act == "--dump-wat" || act == "--emit-wasm" || act == "--run-wasm" {
+    let v = lower(r)?
+    match act {
+      "--dump-wat" => dump(wc.dump_wat(v))?,
+      "--emit-wasm" => io.write_file_bytes(r.output, wc.compile(v)?)?,
+      "--run-wasm" => return run_wasm_verified(v, r.args, r.input == "--project"),
+      _ => unit
+    }
+  } else if !cross && r.input == "--project" && (act == "--emit-native" || act == "--run-native") {
+    let g = load_graph(r, false)?
+    if act == "--run-native" {
+      return .Ok(build.run_project_graph_live(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
+        debug, r.args, runtime(f)?, g)?.0)
+    }
+    ignore(build.build_project_graph(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify, debug,
+      r.arch, runtime(f)?, r.output, g)?)
+  } else {
+    let v = lower(r)?
+    let cfg = if cross { abi.wasm32_wasi() } else { abi.native64() }
+    fn emit_ll() -> String / {IO, Mut} {
+      if cross && !debug {
+        let root = match io.current_dir() { .Ok(d) => d, .Err(_) => "" }
+        lc.emit.emit_program_with_root(cfg, v, root)
+      } else {
+        lc.emit.emit_program_with_options(cfg, v, debug, .ModeExe)
+      }
+    }
+    match act {
+      "" => return await evaluate(v, r.args),
+      "--dump-ir" => dump(ir_dump.dump_program(validate.program(v)))?,
+      "--dump-ir-json" => dump(ir_json.program_with_status(validate.program(v), true))?,
+      "--dump-llvm" => dump(emit_ll())?,
+      "--emit-llvm" => io.write_file(r.output, emit_ll())?,
+      "--emit-native" if cross => {
+        let ll = emit_ll()
+        lc.native.compile_native_bytes(cfg, ll.bytes(), r.output, f.get("--runtime-dir"))?
+      },
+      "--emit-native" => ignore(build.build_single_file_native(
+        policy(f)?, verify_cache(f), .None, opt_level(f), debug, r.arch, runtime(f)?, r.output, v
+      )?),
+      "--run-native" => return build.run_single_file_native_live(
+        policy(f)?, verify_cache(f), .None, opt_level(f), debug, r.args, runtime(f)?, v
+      ),
+      _ => return .Err("unexpected action: ${act}")
+    }
+  }
+  .Ok(0)
+}
+
+pub fn run(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  if argv.len == 1 && argv[0] == "--lsp" {
+    let srv = lsp.create()
+    pm.install_frozen_loader(a.allow_local_git(), cache.resolve_cache_root, loader => lsp_db.set_frozen_loader(lsp.get_db(srv), loader))
+    return .Ok(lsp.run_stdio_with(srv))
+  }
+  let req = match options(argv) {
+    .Ok(r) => r,
+    .Err(e) => { io.eprintln(e)?; return .Ok(2) }
+  }
+  await execute(req)
+}

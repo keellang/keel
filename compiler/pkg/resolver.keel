@@ -1,0 +1,909 @@
+package keel_compiler version "1.0.0"
+module pkg.resolver
+
+import module support.diag
+import module support.ordered_map
+import module pkg.git_validate as gv
+import module pkg.lockfile as lf
+import module pkg.manifest
+import module pkg.semver
+import module pkg.text
+
+pub enum RefKind { RefTag, RefBranch, RefRev }
+
+pub record GitReleaseTag(gt_tag: String, gt_version: semver.Version, gt_commit: String)
+
+pub record GitCandidate(
+  gc_url: String, gc_subdir: String, gc_commit: String,
+  gc_manifest: manifest.Manifest, gc_content_digest: String
+)
+
+fn replace_backslash(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      b.push_byte(if raw[i] == 92 { 47 } else { raw[i] })
+      i = i + 1
+    }
+  }
+  text.decode(out)
+}
+
+fn ends_with(s: String, suffix: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = suffix.bytes()
+  sb.len >= pb.len && sb[(sb.len - pb.len)..<sb.len] == pb
+}
+
+fn strip_manifest_suffix(raw: String) -> String / {} {
+  let slash = replace_backslash(raw)
+  if slash == "keel.toml" { "." }
+  else if ends_with(slash, "/keel.toml") {
+    let b = slash.bytes()
+    text.decode(b[0..<(b.len - 10)])
+  } else { slash }
+}
+
+fn normalize_rel_segments(rooted: Bool, segs: List[String]) -> List[String] / Mut {
+  let acc = MutList[String].new()
+  let mut i = 0
+  while i < segs.len {
+    let seg = segs[i]
+    if seg == "" || seg == "." { () }
+    else if seg == ".." {
+      if acc.len == 0 {
+        if !rooted { acc.push("..") }
+      } else if acc[acc.len - 1] == ".." {
+        acc.push("..")
+      } else {
+        ignore(acc.pop())
+      }
+    } else {
+      acc.push(seg)
+    }
+    i = i + 1
+  }
+  List[String].build { out =>
+    let mut k = 0; while k < acc.len { out.push(acc[k]); k = k + 1 }
+  }
+}
+
+fn is_abs_path(s: String) -> Bool / {} {
+  let b = s.bytes()
+  (b.len > 0 && b[0] == 47) || (b.len >= 3 && b[1] == 58 && b[2] == 47)
+}
+
+pub fn normalize_local_rel_path(base: String, raw_path: String) -> String / Mut {
+  let cleaned = strip_manifest_suffix(raw_path)
+  let combined = if is_abs_path(cleaned) { cleaned }
+                 else if base == "." { cleaned }
+                 else if ends_with(base, "/") { base.concat(cleaned) }
+                 else { "${base}/${cleaned}" }
+  let b = combined.bytes()
+  if b.len >= 3 && b[1] == 58 && b[2] == 47 {
+    let prefix = text.decode(b[0..<3])
+    let rest = text.decode(b[3..<b.len])
+    let parts = normalize_rel_segments(true, text.split(rest, 47))
+    prefix.concat(parts.join("/"))
+  } else if b.len > 0 && b[0] == 47 {
+    let rest = text.decode(b[1..<b.len])
+    let parts = normalize_rel_segments(true, text.split(rest, 47))
+    "/".concat(parts.join("/"))
+  } else {
+    let parts = normalize_rel_segments(false, text.split(combined, 47))
+    if parts.len == 0 { "." } else { parts.join("/") }
+  }
+}
+
+pub fn resolve_contained_subdir(base: String, raw_path: String) -> Result[String, String] / Mut {
+  let cleaned = strip_manifest_suffix(raw_path)
+  let cb = cleaned.bytes()
+  if cb.len == 0 { return .Err("empty remote path dependency") }
+  if cb[0] == 47 { return .Err("remote path dependency must be relative") }
+  if cb.len >= 2 && cb[1] == 58 { return .Err("remote path dependency must not contain drive prefix") }
+  let base_segs: List[String] = if base == "." { [] } else { text.split(base, 47) }
+  let rel_segs = text.split(cleaned, 47)
+  let acc = MutList[String].new()
+  let mut i = 0
+  while i < base_segs.len {
+    let s = base_segs[i]
+    if s != "" && s != "." { acc.push(s) }
+    i = i + 1
+  }
+  i = 0
+  while i < rel_segs.len {
+    let s = rel_segs[i]
+    if s == "" || s == "." { () }
+    else if s == ".." {
+      if acc.len == 0 { return .Err("remote path dependency escapes git repository root") }
+      ignore(acc.pop())
+    } else {
+      acc.push(s)
+    }
+    i = i + 1
+  }
+  if acc.len == 0 { .Ok(".") }
+  else {
+    let parts = List[String].build { out =>
+      let mut k = 0; while k < acc.len { out.push(acc[k]); k = k + 1 }
+    }
+    .Ok(parts.join("/"))
+  }
+}
+
+enum NodeId { NRoot, NBuiltin(name: String), NPath(rel: String), NGit(canon: String, subdir: String) }
+
+fn node_key(n: NodeId) -> String / {} = match n {
+  .NRoot => "R",
+  .NBuiltin(b) => "B:${b}",
+  .NPath(p) => "P:${p}",
+  .NGit(u, s) => "G:${u}\u{0000}${s}"
+}
+
+record GitConstraint(
+  gc_selector: manifest.GitSelector, gc_fetch_url: String,
+  gc_dep_name: String, gc_dep_at: diag.Span, gc_chain: List[String]
+)
+
+enum FailKind {
+  FailConflict(cf_source_url: String, cf_subdir: String, cf_reason: String,
+               cf_constraints: List[GitConstraint]),
+  FailCycle(msg: String),
+  FailDupPackage(msg: String),
+  FailFatal(d: diag.Diag)
+}
+
+fn format_chain(chain: List[String], dep_name: String, sel: manifest.GitSelector) -> String / {} =
+  "${chain.join(" -> ")} -> ${dep_name} (${lf.selector_to_string(sel)})"
+
+fn fail_to_diag(hit_truncation: Bool, fk: FailKind) -> diag.Diag / {} = match fk {
+  .FailFatal(d) => d,
+  .FailCycle(msg) => diag.Diag("E_IMPORT_CYCLE", msg, []),
+  .FailDupPackage(msg) => diag.Diag("E_DUP_PACKAGE", msg, []),
+  .FailConflict(url, subdir, reason, cs) => {
+    if hit_truncation {
+      diag.Diag("E_DEP_SOLVER_LIMIT", "dependency resolution exceeded candidate limit for ${url}", [])
+    } else {
+      let lines = cs.map(c => "  ${format_chain(c.gc_chain, c.gc_dep_name, c.gc_selector)}")
+      let src = if subdir == "." { url } else { "${url} [subdir=${subdir}]" }
+      let msg = "${reason}\n${lines.join("\n")}\n  source: ${src}"
+      let labels = List[(String, diag.Span)].build { out =>
+        let mut i = 0
+        while i < cs.len {
+          out.push(("req${i + 1}", cs[i].gc_dep_at))
+          i = i + 1
+        }
+      }
+      diag.Diag("E_DEP_CONFLICT", msg, labels)
+    }
+  }
+}
+
+fn is_pinned(sel: manifest.GitSelector) -> Bool / {} = match sel {
+  .GitVersion(_) => false,
+  _ => true
+}
+
+fn choose_fetch_url(canon_url: String, cs: List[GitConstraint]) -> String / {} {
+  let urls = ordered_map.sort_strings(cs.map(c => c.gc_fetch_url))
+  let mut i = 0
+  while i < urls.len {
+    if ends_with(urls[i], ".git") { return urls[i] }
+    i = i + 1
+  }
+  if urls.len > 0 { urls[0] } else { canon_url }
+}
+
+fn canonical_of_url(url: String) -> String / {} = match gv.normalize_git_url(url) {
+  .Ok(u) => u,
+  .Err(_) => url
+}
+
+fn ref_kind_key(k: RefKind) -> String / {} = match k {
+  .RefTag => "tag", .RefBranch => "branch", .RefRev => "rev"
+}
+
+fn str_list_contains(xs: List[String], target: String) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len { if xs[i] == target { return true }; i = i + 1 }
+  false
+}
+
+fn git_key(canon: String, subdir: String) -> String / {} = "${canon}\u{0000}${subdir}"
+
+fn list_deps_sorted(m: manifest.Manifest, include_dev: Bool) -> List[(String, manifest.Dependency)] / {} {
+  let names = ordered_map.sort_strings(
+    List[String].build { out =>
+      m.deps.entries().for_each(pair => if include_dev || !pair.1.dev { out.push(pair.0) })
+    }
+  )
+  List[(String, manifest.Dependency)].build { out =>
+    names.for_each(name => match m.deps.get(name) {
+      .Some(d) => out.push((name, d)),
+      .None => ()
+    })
+  }
+}
+
+fn sort_tags(tags: List[GitReleaseTag]) -> List[GitReleaseTag] / Mut {
+  let arr = MutList[GitReleaseTag].new()
+  tags.for_each(t => arr.push(t))
+  let mut i = 1
+  while i < arr.len {
+    let cur = arr[i]
+    let mut j = i
+    while j > 0 {
+      let prev = arr[j - 1]
+      let cmp = semver.compare_version(cur.gt_version, prev.gt_version)
+      let before = cmp > 0 || (cmp == 0 && cur.gt_tag < prev.gt_tag)
+      if !before { break }
+      arr.set(j, prev)
+      j = j - 1
+    }
+    arr.set(j, cur)
+    i = i + 1
+  }
+  List[GitReleaseTag].build { out =>
+    let mut k = 0; while k < arr.len { out.push(arr[k]); k = k + 1 }
+  }
+}
+
+class SolverCaches(
+  local_cache: MutMap[String, manifest.Manifest],
+  builtin_cache: MutMap[String, manifest.Manifest],
+  tags_cache: MutMap[String, List[GitReleaseTag]],
+  ref_cache: MutMap[String, String],
+  cand_cache: MutMap[String, GitCandidate],
+  locked_git: Map[String, (String, Option[String])],
+  mut steps: Int,
+  mut hit_truncation: Bool
+)
+
+fn validate_tag_agreement(fetch_url: String, tag_name: String, cand: GitCandidate) -> Result[Unit, diag.Diag] / {} {
+  match semver.parse_git_tag(tag_name) {
+    .None => .Ok(unit),
+    .Some(tag_ver) => match semver.parse_version(cand.gc_manifest.version) {
+      .Err(msg) => .Err(diag.Diag("E_DEP_VERSION",
+        "git package ${cand.gc_manifest.name} at tag ${tag_name} has non-SemVer version \"${cand.gc_manifest.version}\": ${msg}", [])),
+      .Ok(mver) => if !semver.equal_precedence(mver, tag_ver) {
+        .Err(diag.Diag("E_DEP_VERSION",
+          "git tag ${tag_name} (${semver.version_to_string(tag_ver)}) does not match manifest package.version ${cand.gc_manifest.version} in ${fetch_url}", []))
+      } else { .Ok(unit) }
+    }
+  }
+}
+
+fn find_selected(selected: List[(String, (GitCandidate, String))], key: String) -> Option[(GitCandidate, String)] / {} {
+  let mut i = 0
+  while i < selected.len {
+    if selected[i].0 == key { return .Some(selected[i].1) }
+    i = i + 1
+  }
+  .None
+}
+
+record NodeData(nd_node: NodeId, nd_manifest: manifest.Manifest,
+                nd_source: lf.PkgSource, nd_edges: List[(String, NodeId)])
+
+pub fn solve[e: Effect](
+  prefer_lock: Option[lf.Lockfile],
+  unlock_pkgs: List[String],
+  max_steps: Int,
+  max_candidates: Int,
+  resolve_local_dep: fn(String, String) -> Result[String, diag.Diag] / e,
+  load_local_manifest: fn(String) -> Result[manifest.Manifest, diag.Diag] / e,
+  load_builtin_manifest: fn(String) -> Result[manifest.Manifest, diag.Diag] / e,
+  list_git_tags: fn(String) -> Result[List[GitReleaseTag], diag.Diag] / e,
+  resolve_git_ref: fn(String, RefKind, String) -> Result[String, diag.Diag] / e,
+  load_git_manifest: fn(String, String, String) -> Result[GitCandidate, diag.Diag] / e,
+  root_manifest: manifest.Manifest
+) -> Result[lf.Lockfile, diag.Diag] / {Mut, e} {
+  let locked_git = Map[String, (String, Option[String])].build { out =>
+    match prefer_lock {
+      .None => (),
+      .Some(lk) => lk.lk_packages.for_each(lp => match lp.lp_source {
+        .LockGit(url, subdir, commit, _, branch) =>
+          if !str_list_contains(unlock_pkgs, lp.lp_name) {
+            ignore(out.insert(git_key(canonical_of_url(url), subdir), (commit, branch)))
+          },
+        _ => ()
+      })
+    }
+  }
+  let st = SolverCaches(
+    MutMap[String, manifest.Manifest].new(),
+    MutMap[String, manifest.Manifest].new(),
+    MutMap[String, List[GitReleaseTag]].new(),
+    MutMap[String, String].new(),
+    MutMap[String, GitCandidate].new(),
+    locked_git, 0, false
+  )
+
+  fn get_local(rel: String) -> Result[manifest.Manifest, diag.Diag] / {Mut, e} =
+    match st.local_cache.get(rel) {
+      .Some(m) => .Ok(m),
+      .None => {
+        let m = load_local_manifest(rel)?
+        ignore(st.local_cache.insert(rel, m))
+        .Ok(m)
+      }
+    }
+
+  fn get_builtin(b: String) -> Result[manifest.Manifest, diag.Diag] / {Mut, e} =
+    match st.builtin_cache.get(b) {
+      .Some(m) => .Ok(m),
+      .None => {
+        let m = load_builtin_manifest(b)?
+        ignore(st.builtin_cache.insert(b, m))
+        .Ok(m)
+      }
+    }
+
+  fn get_tags(canon_url: String, fetch_url: String) -> Result[List[GitReleaseTag], diag.Diag] / {Mut, e} {
+    match st.tags_cache.get(canon_url) {
+      .Some(ts) => .Ok(ts),
+      .None => {
+        let ts = list_git_tags(fetch_url)?
+        let by_prec = MutMap[String, GitReleaseTag].new()
+        let mut i = 0
+        while i < ts.len {
+          let t = ts[i]
+          let key = semver.version_to_string(t.gt_version.copy(build = []))
+          match by_prec.get(key) {
+            .Some(prev) if prev.gt_commit != t.gt_commit =>
+              return .Err(diag.Diag("E_DEP_AMBIGUOUS_TAG",
+                "ambiguous release tags ${prev.gt_tag} and ${t.gt_tag} in ${fetch_url} point to different commits (${prev.gt_commit} vs ${t.gt_commit})", [])),
+            _ => ignore(by_prec.insert(key, t))
+          }
+          i = i + 1
+        }
+        ignore(st.tags_cache.insert(canon_url, ts))
+        .Ok(ts)
+      }
+    }
+  }
+
+  fn get_ref(canon_url: String, fetch_url: String, kind: RefKind, ref_name: String) -> Result[String, diag.Diag] / {Mut, e} {
+    let key = "${canon_url}\u{0000}${ref_kind_key(kind)}\u{0000}${ref_name}"
+    match st.ref_cache.get(key) {
+      .Some(sha) => .Ok(sha),
+      .None => {
+        let sha = resolve_git_ref(fetch_url, kind, ref_name)?
+        ignore(st.ref_cache.insert(key, sha))
+        .Ok(sha)
+      }
+    }
+  }
+
+  fn get_git_cand(canon_url: String, fetch_url: String, subdir: String, commit: String) -> Result[GitCandidate, diag.Diag] / {Mut, e} {
+    let key = "${canon_url}\u{0000}${subdir}\u{0000}${commit}"
+    match st.cand_cache.get(key) {
+      .Some(c) => .Ok(c),
+      .None => {
+        let c = load_git_manifest(fetch_url, subdir, commit)?
+        ignore(st.cand_cache.insert(key, c))
+        .Ok(c)
+      }
+    }
+  }
+
+  fn allowed_branch_commits(canon_url: String, fetch_url: String, subdir: String, br: String) -> Result[List[String], diag.Diag] / {Mut, e} {
+    let live = get_ref(canon_url, fetch_url, .RefBranch, br)?
+    match st.locked_git.get(git_key(canon_url, subdir)) {
+      .Some((locked_sha, .Some(locked_br))) if locked_br == br && locked_sha != live => .Ok([locked_sha, live]),
+      _ => .Ok([live])
+    }
+  }
+
+  fn cand_satisfies(canon_url: String, subdir: String, fetch_url: String,
+                    cand: GitCandidate, c: GitConstraint) -> Result[Bool, diag.Diag] / {Mut, e} =
+    match c.gc_selector {
+      .GitRev(sha) => .Ok(cand.gc_commit == sha),
+      .GitTag(t) => {
+        let target = get_ref(canon_url, fetch_url, .RefTag, t)?
+        if cand.gc_commit != target { return .Ok(false) }
+        validate_tag_agreement(fetch_url, t, cand)?
+        .Ok(true)
+      },
+      .GitBranch(b) => {
+        let commits = allowed_branch_commits(canon_url, fetch_url, subdir, b)?
+        .Ok(str_list_contains(commits, cand.gc_commit))
+      },
+      .GitVersion(req) => match semver.parse_version(cand.gc_manifest.version) {
+        .Ok(v) => .Ok(semver.matches(req, v)),
+        .Err(_) => .Ok(false)
+      }
+    }
+
+  fn walk_collect(
+    selected: List[(String, (GitCandidate, String))],
+    constraints: MutMap[String, MutList[GitConstraint]],
+    key_meta: MutMap[String, (String, String)],
+    visited: MutSet[String],
+    local_seen: MutMap[String, manifest.Manifest],
+    node: NodeId,
+    chain: List[String]
+  ) -> Result[Unit, diag.Diag] / {Mut, e} {
+    let nk = node_key(node)
+    if visited.contains(nk) { return .Ok(unit) }
+    ignore(visited.insert(nk))
+    let (m, label): (manifest.Manifest, String) = match node {
+      .NRoot => {
+        ignore(local_seen.insert(".", root_manifest))
+        (root_manifest, "${root_manifest.name}@${root_manifest.version}")
+      },
+      .NBuiltin(b) => {
+        let bm = get_builtin(b)?
+        (bm, "${bm.name}@${bm.version}")
+      },
+      .NPath(rel) => {
+        let lm = get_local(rel)?
+        ignore(local_seen.insert(rel, lm))
+        (lm, "${lm.name}@${lm.version}")
+      },
+      .NGit(cu, sub) => match find_selected(selected, git_key(cu, sub)) {
+        .Some((cand, _)) => (cand.gc_manifest, "${cand.gc_manifest.name}@${cand.gc_manifest.version}"),
+        .None => return .Err(diag.Diag("E_LOCKFILE", "internal resolver missing selected git node ${cu}", []))
+      }
+    }
+    let chain_next = List[String].build { out => chain.for_each(s => out.push(s)); out.push(label) }
+    let include_dev = match node { .NRoot => true, _ => false }
+    let deps = list_deps_sorted(m, include_dev)
+    let mut di = 0
+    while di < deps.len {
+      let (dep_name, dep) = deps[di]
+      match dep.source {
+        .Builtin(b) => walk_collect(selected, constraints, key_meta, visited, local_seen, .NBuiltin(b), chain_next)?,
+        .Local(p) => match node {
+          .NRoot => {
+            let rel = resolve_local_dep(".", p)?
+            walk_collect(selected, constraints, key_meta, visited, local_seen, .NPath(rel), chain_next)?
+          },
+          .NPath(base) => {
+            let rel = resolve_local_dep(base, p)?
+            walk_collect(selected, constraints, key_meta, visited, local_seen, .NPath(rel), chain_next)?
+          },
+          .NBuiltin(_) => return .Err(diag.Diag("E_MANIFEST", "builtin package cannot have path dependency: ${p}", [("dependency", dep.at)])),
+          .NGit(cu, sub) => match find_selected(selected, git_key(cu, sub)) {
+            .None => return .Err(diag.Diag("E_LOCKFILE", "internal resolver missing parent git node", [])),
+            .Some((cand, parent_fetch)) => match resolve_contained_subdir(sub, p) {
+              .Err(msg) => return .Err(diag.Diag("E_MANIFEST", msg, [("dependency", dep.at)])),
+              .Ok(target_sub) => {
+                let gk = git_key(cu, target_sub)
+                ignore(key_meta.insert(gk, (cu, target_sub)))
+                let lst = match constraints.get(gk) {
+                  .Some(existing) => existing,
+                  .None => { let fresh = MutList[GitConstraint].new(); ignore(constraints.insert(gk, fresh)); fresh }
+                }
+                lst.push(GitConstraint(.GitRev(cand.gc_commit), parent_fetch, dep_name, dep.at, chain_next))
+                match find_selected(selected, gk) {
+                  .Some(_) => walk_collect(selected, constraints, key_meta, visited, local_seen, .NGit(cu, target_sub), chain_next)?,
+                  .None => ()
+                }
+              }
+            }
+          }
+        },
+        .Git(gd) => {
+          let gk = git_key(gd.canonical_url, gd.subdir)
+          ignore(key_meta.insert(gk, (gd.canonical_url, gd.subdir)))
+          let lst = match constraints.get(gk) {
+            .Some(existing) => existing,
+            .None => { let fresh = MutList[GitConstraint].new(); ignore(constraints.insert(gk, fresh)); fresh }
+          }
+          lst.push(GitConstraint(gd.selector, gd.url, dep_name, dep.at, chain_next))
+          match find_selected(selected, gk) {
+            .Some(_) => walk_collect(selected, constraints, key_meta, visited, local_seen, .NGit(gd.canonical_url, gd.subdir), chain_next)?,
+            .None => ()
+          }
+        }
+      }
+      di = di + 1
+    }
+    .Ok(unit)
+  }
+
+  fn build_graph_node(
+    selected: List[(String, (GitCandidate, String))],
+    constraints: MutMap[String, MutList[GitConstraint]],
+    nodes: MutMap[String, NodeData],
+    node: NodeId
+  ) -> Result[Unit, diag.Diag] / {Mut, e} {
+    let nk = node_key(node)
+    if nodes.contains(nk) { return .Ok(unit) }
+    let (m, lock_src): (manifest.Manifest, lf.PkgSource) = match node {
+      .NRoot => (root_manifest, .LockRoot),
+      .NBuiltin(b) => (get_builtin(b)?, .LockBuiltin(b)),
+      .NPath(rel) => (get_local(rel)?, .LockPath(rel)),
+      .NGit(cu, sub) => match find_selected(selected, git_key(cu, sub)) {
+        .None => return .Err(diag.Diag("E_LOCKFILE", "internal resolver missing selected git node", [])),
+        .Some((cand, fetch_url)) => {
+          let mut br_opt: Option[String] = .None
+          match constraints.get(git_key(cu, sub)) {
+            .Some(cs) => {
+              let mut ci = 0
+              while ci < cs.len {
+                match cs[ci].gc_selector {
+                  .GitBranch(b) => { br_opt = .Some(b); break },
+                  _ => ()
+                }
+                ci = ci + 1
+              }
+            },
+            .None => ()
+          }
+          (cand.gc_manifest, .LockGit(fetch_url, sub, cand.gc_commit, cand.gc_content_digest, br_opt))
+        }
+      }
+    }
+    let include_dev = match node { .NRoot => true, _ => false }
+    let deps = list_deps_sorted(m, include_dev)
+    let edges = MutList[(String, NodeId)].new()
+    let mut di = 0
+    while di < deps.len {
+      let (dep_name, dep) = deps[di]
+      let target: NodeId = match dep.source {
+        .Builtin(b) => .NBuiltin(b),
+        .Local(p) => match node {
+          .NRoot => .NPath(resolve_local_dep(".", p)?),
+          .NPath(base) => .NPath(resolve_local_dep(base, p)?),
+          .NBuiltin(_) => return .Err(diag.Diag("E_MANIFEST", "builtin package cannot have path dependency", [("dependency", dep.at)])),
+          .NGit(cu, sub) => match resolve_contained_subdir(sub, p) {
+            .Ok(tsub) => .NGit(cu, tsub),
+            .Err(msg) => return .Err(diag.Diag("E_MANIFEST", msg, [("dependency", dep.at)]))
+          }
+        },
+        .Git(gd) => .NGit(gd.canonical_url, gd.subdir)
+      }
+      edges.push((dep_name, target))
+      di = di + 1
+    }
+    let edge_list = List[(String, NodeId)].build { out =>
+      let mut k = 0; while k < edges.len { out.push(edges[k]); k = k + 1 }
+    }
+    ignore(nodes.insert(nk, NodeData(node, m, lock_src, edge_list)))
+    let mut ei = 0
+    while ei < edge_list.len {
+      build_graph_node(selected, constraints, nodes, edge_list[ei].1)?
+      ei = ei + 1
+    }
+    .Ok(unit)
+  }
+
+  fn check_cycle(
+    nodes: MutMap[String, NodeData],
+    nk: String,
+    visiting: List[(String, String)],
+    visited: MutSet[String]
+  ) -> Result[Unit, FailKind] / Mut {
+    let mut vi = 0
+    while vi < visiting.len {
+      if visiting[vi].0 == nk {
+        let lbl = match nodes.get(nk) {
+          .Some(nd) => "${nd.nd_manifest.name}@${nd.nd_manifest.version}",
+          .None => nk
+        }
+        let trail = List[String].build { out =>
+          let mut r = visiting.len - 1
+          while r >= 0 { out.push(visiting[r].1); r = r - 1 }
+          out.push(lbl)
+        }
+        return .Err(.FailCycle("package dependency cycle: ${trail.join(" -> ")}"))
+      }
+      vi = vi + 1
+    }
+    if visited.contains(nk) { return .Ok(unit) }
+    match nodes.get(nk) {
+      .None => .Ok(unit),
+      .Some(nd) => {
+        let lbl = "${nd.nd_manifest.name}@${nd.nd_manifest.version}"
+        let next_v = List[(String, String)].build { out =>
+          out.push((nk, lbl))
+          visiting.for_each(p => out.push(p))
+        }
+        let mut i = 0
+        while i < nd.nd_edges.len {
+          check_cycle(nodes, node_key(nd.nd_edges[i].1), next_v, visited)?
+          i = i + 1
+        }
+        ignore(visited.insert(nk))
+        .Ok(unit)
+      }
+    }
+  }
+
+  fn finalize(
+    selected: List[(String, (GitCandidate, String))],
+    constraints: MutMap[String, MutList[GitConstraint]],
+    local_seen: MutMap[String, manifest.Manifest]
+  ) -> Result[lf.Lockfile, FailKind] / {Mut, e} {
+    let nodes = MutMap[String, NodeData].new()
+    match build_graph_node(selected, constraints, nodes, .NRoot) {
+      .Err(d) => return .Err(.FailFatal(d)),
+      .Ok(_) => ()
+    }
+    check_cycle(nodes, node_key(.NRoot), [], MutSet[String].new())?
+    let seen_nv = MutMap[String, String].new()
+    let all_entries = nodes.entries()
+    let mut i = 0
+    while i < all_entries.len {
+      let (nk, nd) = all_entries[i]
+      let nv = "${nd.nd_manifest.name}\u{0000}${nd.nd_manifest.version}"
+      match seen_nv.get(nv) {
+        .Some(prev) if prev != nk =>
+          return .Err(.FailDupPackage("package ${nd.nd_manifest.name}@${nd.nd_manifest.version} resolves to distinct sources")),
+        _ => ignore(seen_nv.insert(nv, nk))
+      }
+      i = i + 1
+    }
+    let node_ids = Map[String, String].build { out =>
+      let mut idx = 0
+      while idx < all_entries.len {
+        ignore(out.insert(all_entries[idx].0, "tmp_${idx}"))
+        idx = idx + 1
+      }
+    }
+    let pkgs = List[lf.LockedPkg].build { out =>
+      let mut idx = 0
+      while idx < all_entries.len {
+        let (nk, nd) = all_entries[idx]
+        let lp_id = match node_ids.get(nk) { .Some(id) => id, .None => "tmp_${idx}" }
+        let all_edges = nd.nd_edges.map(pair => {
+          let tid = match node_ids.get(node_key(pair.1)) { .Some(id) => id, .None => "" }
+          (pair.0, tid)
+        })
+        let is_root = match nd.nd_node { .NRoot => true, _ => false }
+        let lp_deps = if is_root {
+          List[(String, String)].build { dout =>
+            all_edges.for_each(pair => match root_manifest.deps.get(pair.0) {
+              .Some(d) if !d.dev => dout.push(pair),
+              _ => ()
+            })
+          }
+        } else { all_edges }
+        let lp_dev_deps: List[(String, String)] = if is_root {
+          List[(String, String)].build { dout =>
+            all_edges.for_each(pair => if root_manifest.dev_deps.contains(pair.0) { dout.push(pair) })
+          }
+        } else { [] }
+        out.push(lf.LockedPkg(lp_id, nd.nd_manifest.name, nd.nd_manifest.version,
+                              nd.nd_source, lp_deps, lp_dev_deps))
+        idx = idx + 1
+      }
+    }
+    let digest = lf.compute_manifest_digest(local_seen.entries())
+    let lock = lf.canonicalize(lf.Lockfile(lf.current_format, digest, pkgs))
+    match lf.validate(lock) {
+      .Ok(_) => .Ok(lock),
+      .Err(d) => .Err(.FailFatal(d))
+    }
+  }
+
+  fn search(selected: List[(String, (GitCandidate, String))]) -> Result[lf.Lockfile, FailKind] / {Mut, e} {
+    st.steps = st.steps + 1
+    if st.steps > max_steps {
+      return .Err(.FailFatal(diag.Diag("E_DEP_SOLVER_LIMIT",
+        "dependency resolution exceeded search budget (${max_steps} states)", [])))
+    }
+    let constraints = MutMap[String, MutList[GitConstraint]].new()
+    let key_meta = MutMap[String, (String, String)].new()
+    let local_seen = MutMap[String, manifest.Manifest].new()
+    match walk_collect(selected, constraints, key_meta, MutSet[String].new(), local_seen, .NRoot, []) {
+      .Err(d) => return .Err(.FailFatal(d)),
+      .Ok(_) => ()
+    }
+    // Verify already-selected Git packages still satisfy all active constraints
+    let mut si = 0
+    while si < selected.len {
+      let (gk, (cand, fetch_url)) = selected[si]
+      let (cu, sub) = match key_meta.get(gk) { .Some(p) => p, .None => (cand.gc_url, cand.gc_subdir) }
+      match constraints.get(gk) {
+        .Some(cs) => {
+          let cs_list = List[GitConstraint].build { out =>
+            let mut ci = 0; while ci < cs.len { out.push(cs[ci]); ci = ci + 1 }
+          }
+          let mut ci = 0
+          while ci < cs_list.len {
+            let ok = match cand_satisfies(cu, sub, fetch_url, cand, cs_list[ci]) {
+              .Ok(b) => b,
+              .Err(d) => return .Err(.FailFatal(d))
+            }
+            if !ok {
+              return .Err(.FailConflict(cu, sub, "incompatible requirements for ${cand.gc_manifest.name}", cs_list))
+            }
+            ci = ci + 1
+          }
+        },
+        .None => ()
+      }
+      si = si + 1
+    }
+    // Choose next unassigned Git key (pinned first, then lexicographical)
+    let all_keys = ordered_map.sort_strings(constraints.entries().map(p => p.0))
+    let mut chosen_key: Option[String] = .None
+    let mut chosen_pinned = false
+    let mut ki = 0
+    while ki < all_keys.len {
+      let gk = all_keys[ki]
+      let already = match find_selected(selected, gk) { .Some(_) => true, .None => false }
+      if !already {
+        let mut pin = false
+        match constraints.get(gk) {
+          .Some(cs) => {
+            let mut ci = 0
+            while ci < cs.len { if is_pinned(cs[ci].gc_selector) { pin = true }; ci = ci + 1 }
+          },
+          .None => ()
+        }
+        let better = match chosen_key {
+          .None => true,
+          .Some(_) => pin && !chosen_pinned
+        }
+        if better {
+          chosen_key = .Some(gk)
+          chosen_pinned = pin
+        }
+      }
+      ki = ki + 1
+    }
+    let gk = match chosen_key {
+      .None => return finalize(selected, constraints, local_seen),
+      .Some(k) => k
+    }
+    let (canon_url, subdir) = match key_meta.get(gk) {
+      .Some(p) => p,
+      .None => return .Err(.FailFatal(diag.Diag("E_LOCKFILE", "internal resolver missing git metadata", [])))
+    }
+    let cs: List[GitConstraint] = match constraints.get(gk) {
+      .Some(lst) => List[GitConstraint].build { out =>
+        let mut ci = 0; while ci < lst.len { out.push(lst[ci]); ci = ci + 1 }
+      },
+      .None => []
+    }
+    let fetch_url = choose_fetch_url(canon_url, cs)
+    if chosen_pinned {
+      let commit_sets = MutList[List[String]].new()
+      let mut ci = 0
+      while ci < cs.len {
+        match cs[ci].gc_selector {
+          .GitRev(sha) => commit_sets.push([sha]),
+          .GitTag(t) => match get_ref(canon_url, fetch_url, .RefTag, t) {
+            .Ok(sha) => commit_sets.push([sha]),
+            .Err(d) => return .Err(.FailFatal(d))
+          },
+          .GitBranch(b) => match allowed_branch_commits(canon_url, fetch_url, subdir, b) {
+            .Ok(shas) => commit_sets.push(shas),
+            .Err(d) => return .Err(.FailFatal(d))
+          },
+          .GitVersion(_) => ()
+        }
+        ci = ci + 1
+      }
+      let cand_commits: List[String] = if commit_sets.len == 0 { [] } else {
+        let first = commit_sets[0]
+        List[String].build { out =>
+          first.for_each(sha => {
+            let mut in_all = true
+            let mut j = 1
+            while j < commit_sets.len {
+              if !str_list_contains(commit_sets[j], sha) { in_all = false }
+              j = j + 1
+            }
+            if in_all { out.push(sha) }
+          })
+        }
+      }
+      let mut last_err: Option[FailKind] = .None
+      let mut idx = 0
+      while idx < cand_commits.len {
+        let commit = cand_commits[idx]
+        let cand = match get_git_cand(canon_url, fetch_url, subdir, commit) {
+          .Ok(c) => c,
+          .Err(d) => return .Err(.FailFatal(d))
+        }
+        match semver.parse_version(cand.gc_manifest.version) {
+          .Ok(_) => (),
+          .Err(msg) => return .Err(.FailFatal(diag.Diag("E_DEP_VERSION",
+            "git package ${cand.gc_manifest.name} at ${commit} has non-SemVer version \"${cand.gc_manifest.version}\": ${msg}", [])))
+        }
+        let mut all_ok = true
+        let mut j = 0
+        while j < cs.len {
+          match cand_satisfies(canon_url, subdir, fetch_url, cand, cs[j]) {
+            .Ok(b) => if !b { all_ok = false; break },
+            .Err(d) => return .Err(.FailFatal(d))
+          }
+          j = j + 1
+        }
+        if all_ok {
+          let next_sel = List[(String, (GitCandidate, String))].build { out =>
+            out.push((gk, (cand, fetch_url)))
+            selected.for_each(p => out.push(p))
+          }
+          match search(next_sel) {
+            .Ok(lk) => return .Ok(lk),
+            .Err(.FailFatal(d)) => return .Err(.FailFatal(d)),
+            .Err(fk) => { last_err = .Some(fk) }
+          }
+        } else {
+          last_err = .Some(.FailConflict(canon_url, subdir,
+            "pinned commit ${commit} (${cand.gc_manifest.name}@${cand.gc_manifest.version}) does not satisfy version constraints", cs))
+        }
+        idx = idx + 1
+      }
+      match last_err {
+        .Some(fk) => .Err(fk),
+        .None => .Err(.FailConflict(canon_url, subdir,
+          "conflicting pinned git selectors resolve to different commits", cs))
+      }
+    } else {
+      let reqs = List[List[semver.Comparator]].build { out =>
+        cs.for_each(c => match c.gc_selector { .GitVersion(r) => out.push(r), _ => () })
+      }
+      let raw_tags = match get_tags(canon_url, fetch_url) {
+        .Ok(ts) => ts,
+        .Err(d) => return .Err(.FailFatal(d))
+      }
+      let dedup = MutMap[String, GitReleaseTag].new()
+      raw_tags.for_each(t => {
+        let k = semver.version_to_string(t.gt_version.copy(build = []))
+        if !dedup.contains(k) { ignore(dedup.insert(k, t)) }
+      })
+      let matching_unsorted = List[GitReleaseTag].build { out =>
+        dedup.entries().for_each(pair => {
+          let t = pair.1
+          let mut ok = true
+          let mut ri = 0
+          while ri < reqs.len {
+            if !semver.matches(reqs[ri], t.gt_version) { ok = false; break }
+            ri = ri + 1
+          }
+          if ok { out.push(t) }
+        })
+      }
+      let matching = sort_tags(matching_unsorted)
+      let ordered = match st.locked_git.get(gk) {
+        .Some((locked_sha, _)) => List[GitReleaseTag].build { out =>
+          matching.for_each(t => if t.gt_commit == locked_sha { out.push(t) })
+          matching.for_each(t => if t.gt_commit != locked_sha { out.push(t) })
+        },
+        .None => matching
+      }
+      if ordered.len > max_candidates { st.hit_truncation = true }
+      let limit = if ordered.len > max_candidates { max_candidates } else { ordered.len }
+      let mut last_err: Option[FailKind] = .None
+      let mut idx = 0
+      while idx < limit {
+        let t = ordered[idx]
+        let cand = match get_git_cand(canon_url, fetch_url, subdir, t.gt_commit) {
+          .Ok(c) => c,
+          .Err(d) => return .Err(.FailFatal(d))
+        }
+        match validate_tag_agreement(fetch_url, t.gt_tag, cand) {
+          .Ok(_) => (),
+          .Err(d) => return .Err(.FailFatal(d))
+        }
+        let next_sel = List[(String, (GitCandidate, String))].build { out =>
+          out.push((gk, (cand, fetch_url)))
+          selected.for_each(p => out.push(p))
+        }
+        match search(next_sel) {
+          .Ok(lk) => return .Ok(lk),
+          .Err(.FailFatal(d)) => return .Err(.FailFatal(d)),
+          .Err(fk) => { last_err = .Some(fk) }
+        }
+        idx = idx + 1
+      }
+      match last_err {
+        .Some(fk) => .Err(fk),
+        .None => .Err(.FailConflict(canon_url, subdir, "no compatible release found", cs))
+      }
+    }
+  }
+
+  match search([]) {
+    .Ok(lk) => .Ok(lk),
+    .Err(fk) => .Err(fail_to_diag(st.hit_truncation, fk))
+  }
+}

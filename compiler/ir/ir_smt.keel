@@ -1,0 +1,936 @@
+package keel_compiler version "1.0.0"
+module ir.ir_smt
+
+import module ir.ir
+import module ir.ir_opt as opt
+import module ir.ir_rules as r
+import module ir.ir_validate
+import module ir.ir_text
+
+pub enum ObligationKind { DagExact, BoundedLoop(bound: Int), Skipped(reason: String) }
+pub record Obligation(ob_func_name: String, ob_kind: ObligationKind,
+  ob_smt2: Option[String], ob_smt2_euf: Option[String])
+
+pub fn kind_to_string(kind: ObligationKind) -> String / {} = match kind {
+  .DagExact => "dag_exact", .BoundedLoop(k) => "bounded_loop(${k})",
+  .Skipped(reason) => "skipped(${reason})"
+}
+
+enum Sort { Bv64, Bv32, Boolean, Fp64, Handle }
+
+fn sort(t: ir.IrTy) -> Sort / {} = match t {
+  .TInt => .Bv64, .TRune => .Bv32, .TBool => .Boolean, .TFloat => .Fp64, _ => .Handle
+}
+
+fn tag(s: Sort) -> String / {} = match s {
+  .Bv64 => "bv64", .Bv32 => "bv32", .Boolean => "bool", .Fp64 => "fp64", .Handle => "int"
+}
+
+fn suffix(ss: List[Sort]) -> String / {} = ss.map(s => tag(s)).join("_")
+
+fn sort_name(euf: Bool, s: Sort) -> String / {} = match s {
+  .Boolean => "Bool", .Handle => "Int", _ if euf => "Int",
+  .Bv64 => "(_ BitVec 64)", .Bv32 => "(_ BitVec 32)", .Fp64 => "(_ FloatingPoint 11 53)"
+}
+
+fn default_val(euf: Bool, s: Sort) -> String / {} = match s {
+  .Boolean => "false", .Handle => "0", _ if euf => "0",
+  .Bv64 => "#x0000000000000000", .Bv32 => "#x00000000",
+  .Fp64 => "((_ to_fp 11 53) #x0000000000000000)"
+}
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v, .None => panic("missing SSA value in SMT encoding")
+}
+
+fn decode(b: Bytes) -> String / {} = match b.to_string() { .Ok(s) => s, .Err(e) => panic(e) }
+
+fn hex(n: Int, digits: Int) -> String / {} = decode(Bytes.build { out =>
+  let mut j = digits
+  while j > 0 {
+    j = j - 1
+    out.push_byte(b"0123456789abcdef"[(n >>> (4 * j)) & 15])
+  }
+})
+
+fn ident(s: String) -> String / {} {
+  let b = s.bytes()
+  decode(Bytes.build { out =>
+    let mut j = 0
+    while j < b.len {
+      let x = b[j]
+      if (x >= 97 && x <= 122) || (x >= 65 && x <= 90) || (x >= 48 && x <= 57) || x == 95 {
+        out.push_byte(x)
+      } else { out.push_string("_${hex(x, 2)}_") }
+      j = j + 1
+    }
+  })
+}
+
+fn bv(euf: Bool, n: Int) -> String / {} {
+  if !euf { return "#x${hex(n, 16)}" }
+  if n == 0x8000_0000_0000_0000 { return "(- 9223372036854775808)" }
+  if n < 0 { "(- ${-n})" } else { n.to_string() }
+}
+
+fn truth(b: Bool) -> String / {} = if b { "true" } else { "false" }
+
+fn unsupported(op: ir.Opcode) -> Option[String] / {} = match op {
+  .CellNew => .Some("uses local Cell mutation"),
+  .CellGet => .Some("uses local Cell mutation"),
+  .CellSet => .Some("uses local Cell mutation"),
+  .BuilderNew => .Some("uses Scoped_mut builder"),
+  .BuilderOp(_) => .Some("uses Scoped_mut builder"),
+  .BuilderFreeze => .Some("uses Scoped_mut builder"),
+  .FieldSet(_) => .Some("uses Field_set mutation"),
+  .SliceBorrow => .Some("uses ByteSlice borrow"),
+  .SliceOp(_) => .Some("uses ByteSlice borrow"),
+  .DeferPush => .Some("uses defer/recover control"),
+  .DeferRun => .Some("uses defer/recover control"),
+  .RecoverEnter(_) => .Some("uses defer/recover control"),
+  .RecoverExit => .Some("uses defer/recover control"),
+  .CallWitness(_) => .Some("uses indirect/witness dispatch"),
+  .CollectionNew => .Some("uses collection ops"),
+  .CollectionOp(_) => .Some("uses collection ops"),
+  .IoOp(_) => .Some("uses effectful/concurrent op"),
+  .AsyncIoOp(_) => .Some("uses effectful/concurrent op"),
+  .Trace => .Some("uses effectful/concurrent op"),
+  .RefEq => .Some("uses effectful/concurrent op"),
+  .AtomicOp(_) => .Some("uses effectful/concurrent op"),
+  .MutexOp(_) => .Some("uses effectful/concurrent op"),
+  .ChannelOp(_) => .Some("uses effectful/concurrent op"),
+  .TaskOp(_) => .Some("uses effectful/concurrent op"),
+  .AsyncSpawn => .Some("uses effectful/concurrent op"),
+  .AsyncAwait => .Some("uses effectful/concurrent op"),
+  .AsyncScope => .Some("uses effectful/concurrent op"),
+  .ParMap => .Some("uses effectful/concurrent op"),
+  .ParReduce => .Some("uses effectful/concurrent op"),
+  _ => .None
+}
+
+fn unsupported_reason(f: ir.Func) -> Option[String] / {} {
+  let mut j = 0
+  while j < f.blocks.len {
+    let code = f.blocks[j].code
+    let mut k = 0
+    while k < code.len {
+      match unsupported(code[k].op) { .Some(s) => return .Some(s), .None => unit }
+      k = k + 1
+    }
+    j = j + 1
+  }
+  .None
+}
+
+// Both sides of one query share declarations, input symbols, literal handles,
+// expression cache and the numbering of tags and source spans.
+record Ctx(euf: Bool, schemas: List[(String, ir.Schema)], decls: MutList[String],
+  declared: MutSet[String], defs: MutList[String], axioms: MutList[String],
+  seen: MutSet[String], cache: MutMap[(String, String), String],
+  spans: MutMap[String, Int], tags: MutMap[String, Int], all_tags: MutList[String],
+  strings: MutMap[Bytes, String], blobs: MutMap[Bytes, String], counter: MutList[Int])
+
+fn context(euf: Bool, schemas: List[(String, ir.Schema)]) -> Ctx / Mut {
+  let counter = MutList[Int].new()
+  counter.push(0)
+  Ctx(euf, schemas, MutList[String].new(), MutSet[String].new(), MutList[String].new(),
+    MutList[String].new(), MutSet[String].new(), MutMap[(String, String), String].new(),
+    MutMap[String, Int].new(), MutMap[String, Int].new(), MutList[String].new(),
+    MutMap[Bytes, String].new(), MutMap[Bytes, String].new(), counter)
+}
+
+fn number(ids: MutMap[String, Int], key: String) -> Int / Mut {
+  match ids.get(key) {
+    .Some(n) => n,
+    .None => {
+      let n = ids.len + 1
+      ignore(ids.insert(key, n))
+      n
+    }
+  }
+}
+
+fn collect_tag(c: Ctx, t: String) -> Unit / Mut {
+  if !c.tags.contains(t) {
+    c.all_tags.push(t)
+    ignore(number(c.tags, t))
+  }
+}
+
+fn collect(c: Ctx, f: ir.Func) -> Unit / Mut {
+  f.blocks.for_each(b => {
+    b.code.for_each(i => match i.op {
+      .Variant(_, t) => collect_tag(c, t), .TagIs(t) => collect_tag(c, t),
+      .IntOp(op) if r.has(["checked_neg", "checked_add", "checked_sub", "checked_mul",
+        "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_ushr"], op) => {
+        collect_tag(c, "Some")
+        collect_tag(c, "None")
+      },
+      _ => unit
+    })
+    match b.term {
+      .SwitchTag(_, cs, _) => cs.for_each(p => collect_tag(c, p.0)), _ => unit
+    }
+  })
+}
+
+fn axiom(c: Ctx, expr: String) -> Unit / Mut {
+  if c.seen.insert(expr) { c.axioms.push("(assert ${expr})") }
+}
+
+fn equal(c: Ctx, a: String, b: String) -> Unit / Mut = axiom(c, "(= ${a} ${b})")
+
+fn declare(c: Ctx, name: String, s: Sort) -> String / Mut {
+  if c.declared.insert(name) { c.decls.push("(declare-const ${name} ${sort_name(c.euf, s)})") }
+  name
+}
+
+fn define(c: Ctx, name: String, s: Sort, expr: String) -> String / Mut {
+  let key = (tag(s), expr)
+  match c.cache.get(key) { .Some(sym) => return sym, .None => unit }
+  ignore(declare(c, name, s))
+  c.defs.push("(assert (= ${name} ${expr}))")
+  ignore(c.cache.insert(key, name))
+  name
+}
+
+fn bind(c: Ctx, prefix: String, s: Sort, expr: String) -> String / Mut {
+  let n = c.counter[0]
+  c.counter.set(0, n + 1)
+  define(c, "${prefix}_${n}", s, expr)
+}
+
+fn uf(c: Ctx, name: String, xs: List[String], ss: List[Sort], ret: Sort) -> String / Mut {
+  if c.declared.insert(name) {
+    let args = ss.map(s => sort_name(c.euf, s)).join(" ")
+    c.decls.push("(declare-fun ${name} (${args}) ${sort_name(c.euf, ret)})")
+  }
+  let body = xs.join(" ")
+  if xs.len == 0 { name } else { "(${name} ${body})" }
+}
+
+fn string_lit(c: Ctx, b: Bytes, blob: Bool) -> String / Mut {
+  let table = if blob { c.blobs } else { c.strings }
+  match table.get(b) { .Some(sym) => return sym, .None => unit }
+  let prefix = if blob { "bytes_lit" } else { "str_lit" }
+  let name = declare(c, "${prefix}_${table.len}", .Handle)
+  ignore(table.insert(b, name))
+  let op = if blob { "k_bytes_len" } else { "k_str_byte_len" }
+  equal(c, uf(c, op, [name], [.Handle], .Bv64), bv(c.euf, b.len))
+  name
+}
+
+fn literal(c: Ctx, v: ir.Literal) -> String / Mut = match v {
+  .LUnit => "0", .LBool(b) => truth(b), .LInt(n) => bv(c.euf, n),
+  .LRune(n) => if c.euf { (n & 0xffff_ffff).to_string() } else { "#x${hex(n, 8)}" },
+  .LString(s) => string_lit(c, s.bytes(), false), .LBytes(b) => string_lit(c, b, true),
+  .LFloat(bits) => {
+    let n = bv(c.euf, bits)
+    let fp = if c.euf { n } else { "((_ to_fp 11 53) ${n})" }
+    equal(c, uf(c, "k_fp_to_bits", [fp], [.Fp64], .Bv64), n)
+    fp
+  }
+}
+
+fn euf_prelude() -> List[String] / {} = [
+  "(declare-fun k_bvadd (Int Int) Int)",
+  "(declare-fun k_bvsub (Int Int) Int)",
+  "(declare-fun k_bvmul (Int Int) Int)",
+  "(declare-fun k_bvsdiv (Int Int) Int)",
+  "(declare-fun k_bvsrem (Int Int) Int)",
+  "(declare-fun k_bvneg (Int) Int)",
+  "(declare-fun k_bvnot (Int) Int)",
+  "(declare-fun k_bvand (Int Int) Int)",
+  "(declare-fun k_bvor (Int Int) Int)",
+  "(declare-fun k_bvxor (Int Int) Int)",
+  "(declare-fun k_bvshl (Int Int) Int)",
+  "(declare-fun k_bvashr (Int Int) Int)",
+  "(declare-fun k_bvlshr (Int Int) Int)",
+  "(declare-fun k_wshl (Int Int) Int)",
+  "(declare-fun k_wshr (Int Int) Int)",
+  "(declare-fun k_wushr (Int Int) Int)",
+  "(declare-fun k_bvslt (Int Int) Bool)",
+  "(declare-fun k_bvsle (Int Int) Bool)",
+  "(declare-fun k_bvsgt (Int Int) Bool)",
+  "(declare-fun k_bvsge (Int Int) Bool)",
+  "(declare-fun k_bvult32 (Int Int) Bool)",
+  "(declare-fun k_bvule32 (Int Int) Bool)",
+  "(declare-fun k_bvugt32 (Int Int) Bool)",
+  "(declare-fun k_bvuge32 (Int Int) Bool)",
+  "(declare-fun k_add_ok (Int Int) Bool)",
+  "(declare-fun k_sub_ok (Int Int) Bool)",
+  "(declare-fun k_mul_ok (Int Int) Bool)",
+  "(declare-fun k_neg_ok (Int) Bool)",
+  "(declare-fun k_div_ok (Int Int) Bool)",
+  "(declare-fun k_rem_ok (Int) Bool)",
+  "(declare-fun k_rem_val (Int Int) Int)",
+  "(declare-fun k_shift_ok (Int) Bool)",
+  "(declare-fun k_sat_add (Int Int) Int)",
+  "(declare-fun k_sat_sub (Int Int) Int)",
+  "(declare-fun k_sat_mul (Int Int) Int)",
+  "(declare-fun k_sat_neg (Int) Int)",
+  "(declare-fun k_sat_div (Int Int) Int)",
+  "(declare-fun k_fp_add (Int Int) Int)",
+  "(declare-fun k_fp_sub (Int Int) Int)",
+  "(declare-fun k_fp_mul (Int Int) Int)",
+  "(declare-fun k_fp_div (Int Int) Int)",
+  "(declare-fun k_fp_neg (Int) Int)",
+  "(declare-fun k_fp_eq (Int Int) Bool)",
+  "(declare-fun k_fp_lt (Int Int) Bool)",
+  "(declare-fun k_fp_leq (Int Int) Bool)",
+  "(declare-fun k_fp_gt (Int Int) Bool)",
+  "(declare-fun k_fp_geq (Int Int) Bool)",
+  "(declare-fun k_int_to_fp (Int) Int)",
+  "(declare-fun k_fp_to_int (Int) Int)",
+  "(declare-fun k_fp_to_int_ok (Int) Bool)"
+]
+
+fn bv_prelude() -> List[String] / {} = [
+  "(define-fun k_bvadd ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvadd x y))",
+  "(define-fun k_bvsub ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvsub x y))",
+  "(define-fun k_bvmul ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvmul x y))",
+  "(define-fun k_bvsdiv ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvsdiv x y))",
+  "(define-fun k_bvsrem ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvsrem x y))",
+  "(define-fun k_bvneg ((x (_ BitVec 64))) (_ BitVec 64) (bvneg x))",
+  "(define-fun k_bvnot ((x (_ BitVec 64))) (_ BitVec 64) (bvnot x))",
+  "(define-fun k_bvand ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvand x y))",
+  "(define-fun k_bvor ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvor x y))",
+  "(define-fun k_bvxor ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvxor x y))",
+  "(define-fun k_bvshl ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvshl x y))",
+  "(define-fun k_bvashr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvashr x y))",
+  "(define-fun k_bvlshr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvlshr x y))",
+  "(define-fun k_wshl ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvshl x (bvand y #x000000000000003f)))",
+  "(define-fun k_wshr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvashr x (bvand y #x000000000000003f)))",
+  "(define-fun k_wushr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvlshr x (bvand y #x000000000000003f)))",
+  "(define-fun k_bvslt ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvslt x y))",
+  "(define-fun k_bvsle ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsle x y))",
+  "(define-fun k_bvsgt ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsgt x y))",
+  "(define-fun k_bvsge ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsge x y))",
+  "(define-fun k_bvult32 ((x (_ BitVec 32)) (y (_ BitVec 32))) Bool (bvult x y))",
+  "(define-fun k_bvule32 ((x (_ BitVec 32)) (y (_ BitVec 32))) Bool (bvule x y))",
+  "(define-fun k_bvugt32 ((x (_ BitVec 32)) (y (_ BitVec 32))) Bool (bvugt x y))",
+  "(define-fun k_bvuge32 ((x (_ BitVec 32)) (y (_ BitVec 32))) Bool (bvuge x y))",
+  "(define-fun k_add_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsge (bvand (bvxor x (bvadd x y)) (bvxor y (bvadd x y))) #x0000000000000000))",
+  "(define-fun k_sub_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsge (bvand (bvxor x y) (bvxor x (bvsub x y))) #x0000000000000000))",
+  "(define-fun k_mul_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (= ((_ sign_extend 64) (bvmul x y)) (bvmul ((_ sign_extend 64) x) ((_ sign_extend 64) y))))",
+  "(define-fun k_neg_ok ((x (_ BitVec 64))) Bool (distinct x #x8000000000000000))",
+  "(define-fun k_div_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (and (distinct y #x0000000000000000) (not (and (= x #x8000000000000000) (= y #xffffffffffffffff)))))",
+  "(define-fun k_rem_ok ((y (_ BitVec 64))) Bool (distinct y #x0000000000000000))",
+  "(define-fun k_rem_val ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (and (= x #x8000000000000000) (= y #xffffffffffffffff)) #x0000000000000000 (bvsrem x y)))",
+  "(define-fun k_shift_ok ((n (_ BitVec 64))) Bool (bvult n #x0000000000000040))",
+  "(define-fun k_sat_add ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_add_ok x y) (bvadd x y) (ite (bvsge x #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_sub ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_sub_ok x y) (bvsub x y) (ite (bvsge x #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_mul ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_mul_ok x y) (bvmul x y) (ite (bvsge (bvxor x y) #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_neg ((x (_ BitVec 64))) (_ BitVec 64) (ite (= x #x8000000000000000) #x7fffffffffffffff (bvneg x)))",
+  "(define-fun k_sat_div ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (and (= x #x8000000000000000) (= y #xffffffffffffffff)) #x7fffffffffffffff (bvsdiv x y)))"
+]
+
+fn fp_prelude() -> List[String] / {} = [
+  "(define-fun k_fp_add ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) (_ FloatingPoint 11 53) (fp.add RNE x y))",
+  "(define-fun k_fp_sub ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) (_ FloatingPoint 11 53) (fp.sub RNE x y))",
+  "(define-fun k_fp_mul ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) (_ FloatingPoint 11 53) (fp.mul RNE x y))",
+  "(define-fun k_fp_div ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) (_ FloatingPoint 11 53) (fp.div RNE x y))",
+  "(define-fun k_fp_neg ((x (_ FloatingPoint 11 53))) (_ FloatingPoint 11 53) (fp.neg x))",
+  "(define-fun k_fp_eq ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) Bool (fp.eq x y))",
+  "(define-fun k_fp_lt ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) Bool (fp.lt x y))",
+  "(define-fun k_fp_leq ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) Bool (fp.leq x y))",
+  "(define-fun k_fp_gt ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) Bool (fp.gt x y))",
+  "(define-fun k_fp_geq ((x (_ FloatingPoint 11 53)) (y (_ FloatingPoint 11 53))) Bool (fp.geq x y))",
+  "(define-fun k_int_to_fp ((x (_ BitVec 64))) (_ FloatingPoint 11 53) ((_ to_fp 11 53) RNE x))",
+  "(define-fun k_fp_to_int ((x (_ FloatingPoint 11 53))) (_ BitVec 64) ((_ fp.to_sbv 64) RTZ x))",
+  "(define-fun k_fp_to_int_ok ((f (_ FloatingPoint 11 53))) Bool (and (not (fp.isNaN f)) (fp.geq f ((_ to_fp 11 53) #xc3e0000000000000)) (fp.lt f ((_ to_fp 11 53) #x43e0000000000000))))"
+]
+
+fn project(c: Ctx, name: String, obj: String, s: Sort) -> String / Mut =
+  uf(c, name, [obj], [.Handle], s)
+
+fn variant(c: Ctx, prefix: String, owner: String, t: String, xs: List[String], ss: List[Sort]) -> String / Mut {
+  let extra = if ss.len == 0 { "" } else { "_${suffix(ss)}" }
+  let name = "k_mk_var_${ident(owner)}_${ident(t)}${extra}"
+  let obj = bind(c, prefix, .Handle, uf(c, name, xs, ss, .Handle))
+  equal(c, project(c, "k_vtag", obj, .Handle), number(c.tags, t).to_string())
+  c.all_tags.snapshot().for_each(k => {
+    equal(c, project(c, "k_tag_is_${ident(k)}", obj, .Boolean), truth(k == t))
+  })
+  let mut j = 0
+  while j < xs.len {
+    equal(c, project(c, "k_payload_${j}_${tag(ss[j])}", obj, ss[j]), xs[j])
+    j = j + 1
+  }
+  obj
+}
+
+record Expr(value: String, failure: Option[(String, String)])
+fn pure_expr(v: String) -> Expr / {} = Expr(v, .None)
+fn partial(v: String, cond: String, ptag: String) -> Expr / {} = Expr(v, .Some((cond, ptag)))
+
+fn checked(c: Ctx, ok: String, v: String) -> Expr / Mut {
+  let some = variant(c, "opt_some", "Option", "Some", [v], [.Bv64])
+  let none = variant(c, "opt_none", "Option", "None", [], [])
+  pure_expr(bind(c, "opt_res", .Handle, "(ite ${ok} ${some} ${none})"))
+}
+
+record Env(types: MutMap[Int, ir.IrTy], values: MutMap[Int, String],
+  lits: MutMap[Int, ir.Literal], closures: MutMap[Int, (String, List[String], List[Sort])])
+
+fn binary(c: Ctx, env: Env, i: ir.Instr, op: String, a: String, b: String) -> Expr / Mut {
+  let t = need(env.types.get(i.args[0]))
+  match (op, t) {
+    ("&&", .TBool) => pure_expr("(and ${a} ${b})"),
+    ("||", .TBool) => pure_expr("(or ${a} ${b})"),
+    ("+", .TInt) => partial("(k_bvadd ${a} ${b})", "(not (k_add_ok ${a} ${b}))", "1"),
+    ("-", .TInt) => partial("(k_bvsub ${a} ${b})", "(not (k_sub_ok ${a} ${b}))", "1"),
+    ("*", .TInt) => partial("(k_bvmul ${a} ${b})", "(not (k_mul_ok ${a} ${b}))", "1"),
+    ("/", .TInt) => partial("(k_bvsdiv ${a} ${b})", "(not (k_div_ok ${a} ${b}))",
+      "(ite (= ${b} ${bv(c.euf, 0)}) 2 1)"),
+    ("%", .TInt) => partial("(k_rem_val ${a} ${b})", "(not (k_rem_ok ${b}))", "2"),
+    ("<<", .TInt) => partial("(k_bvshl ${a} ${b})", "(not (k_shift_ok ${b}))", "3"),
+    (">>", .TInt) => partial("(k_bvashr ${a} ${b})", "(not (k_shift_ok ${b}))", "3"),
+    (">>>", .TInt) => partial("(k_bvlshr ${a} ${b})", "(not (k_shift_ok ${b}))", "3"),
+    ("&", .TInt) => pure_expr("(k_bvand ${a} ${b})"),
+    ("|", .TInt) => pure_expr("(k_bvor ${a} ${b})"),
+    ("^", .TInt) => pure_expr("(k_bvxor ${a} ${b})"),
+    ("<", .TInt) => pure_expr("(k_bvslt ${a} ${b})"),
+    ("<=", .TInt) => pure_expr("(k_bvsle ${a} ${b})"),
+    (">", .TInt) => pure_expr("(k_bvsgt ${a} ${b})"),
+    (">=", .TInt) => pure_expr("(k_bvsge ${a} ${b})"),
+    ("<", .TRune) => pure_expr("(k_bvult32 ${a} ${b})"),
+    ("<=", .TRune) => pure_expr("(k_bvule32 ${a} ${b})"),
+    (">", .TRune) => pure_expr("(k_bvugt32 ${a} ${b})"),
+    (">=", .TRune) => pure_expr("(k_bvuge32 ${a} ${b})"),
+    ("+", .TFloat) => pure_expr("(k_fp_add ${a} ${b})"),
+    ("-", .TFloat) => pure_expr("(k_fp_sub ${a} ${b})"),
+    ("*", .TFloat) => pure_expr("(k_fp_mul ${a} ${b})"),
+    ("/", .TFloat) => pure_expr("(k_fp_div ${a} ${b})"),
+    ("==", .TFloat) => pure_expr("(k_fp_eq ${a} ${b})"),
+    ("<", .TFloat) => pure_expr("(k_fp_lt ${a} ${b})"),
+    ("<=", .TFloat) => pure_expr("(k_fp_leq ${a} ${b})"),
+    (">", .TFloat) => pure_expr("(k_fp_gt ${a} ${b})"),
+    (">=", .TFloat) => pure_expr("(k_fp_geq ${a} ${b})"),
+    ("!=", .TFloat) => pure_expr("(not (k_fp_eq ${a} ${b}))"),
+    (_, .TString) if r.has(["<", "<=", ">", ">="], op) => {
+      let cmp = uf(c, "k_str_cmp", [a, b], [.Handle, .Handle], .Handle)
+      equal(c, "(k_str_cmp ${a} ${a})", "0")
+      equal(c, "(k_str_cmp ${b} ${b})", "0")
+      match (env.lits.get(i.args[0]), env.lits.get(i.args[1])) {
+        (.Some(.LString(x)), .Some(.LString(y))) =>
+          equal(c, cmp, if x < y { "(- 1)" } else if x > y { "1" } else { "0" }),
+        _ => unit
+      }
+      pure_expr("(${op} ${cmp} 0)")
+    },
+    (_, .TInt) if op == ".." || op == "..<" => {
+      let name = if op == ".." { "k_range_incl" } else { "k_range_excl" }
+      pure_expr(uf(c, name, [a, b], [.Bv64, .Bv64], .Handle))
+    },
+    _ => {
+      let scalar = match t {
+        .TUnit => true, .TBool => true, .TInt => true, .TRune => true,
+        .TString => true, .TBytes => true, _ => false
+      }
+      if scalar && op == "==" { return pure_expr("(= ${a} ${b})") }
+      if scalar && op == "!=" { return pure_expr("(distinct ${a} ${b})") }
+      let s = sort(t)
+      pure_expr(uf(c, "k_bin_${ident(op)}_${tag(s)}", [a, b], [s, s], sort(i.ty)))
+    }
+  }
+}
+
+fn show_value(c: Ctx, name: String, x: String, s: Sort, lit: Option[ir.Literal]) -> Expr / Mut {
+  let res = uf(c, "${name}_${tag(s)}", [x], [s], .Handle)
+  match lit {
+    .Some(l) => match opt.literal_text(l) {
+      .Some(v) => equal(c, res, string_lit(c, v.bytes(), false)), .None => unit
+    },
+    .None => unit
+  }
+  pure_expr(res)
+}
+
+fn int_op(c: Ctx, op: String, xs: List[String], s: Sort, lit: Option[ir.Literal]) -> Expr / Mut {
+  let a = xs[0]
+  let b = if xs.len > 1 { xs[1] } else { "" }
+  match op {
+    "wrapping_neg" => pure_expr("(k_bvneg ${a})"),
+    "saturating_neg" => pure_expr("(k_sat_neg ${a})"),
+    "checked_neg" => checked(c, "(k_neg_ok ${a})", "(k_bvneg ${a})"),
+    "wrapping_add" => pure_expr("(k_bvadd ${a} ${b})"),
+    "wrapping_sub" => pure_expr("(k_bvsub ${a} ${b})"),
+    "wrapping_mul" => pure_expr("(k_bvmul ${a} ${b})"),
+    "wrapping_shl" => pure_expr("(k_wshl ${a} ${b})"),
+    "wrapping_shr" => pure_expr("(k_wshr ${a} ${b})"),
+    "wrapping_ushr" => pure_expr("(k_wushr ${a} ${b})"),
+    "saturating_add" => pure_expr("(k_sat_add ${a} ${b})"),
+    "saturating_sub" => pure_expr("(k_sat_sub ${a} ${b})"),
+    "saturating_mul" => pure_expr("(k_sat_mul ${a} ${b})"),
+    "wrapping_div" => partial("(k_bvsdiv ${a} ${b})", "(= ${b} ${bv(c.euf, 0)})", "2"),
+    "wrapping_rem" => partial("(k_rem_val ${a} ${b})", "(not (k_rem_ok ${b}))", "2"),
+    "saturating_div" => partial("(k_sat_div ${a} ${b})", "(= ${b} ${bv(c.euf, 0)})", "2"),
+    "checked_add" => checked(c, "(k_add_ok ${a} ${b})", "(k_bvadd ${a} ${b})"),
+    "checked_sub" => checked(c, "(k_sub_ok ${a} ${b})", "(k_bvsub ${a} ${b})"),
+    "checked_mul" => checked(c, "(k_mul_ok ${a} ${b})", "(k_bvmul ${a} ${b})"),
+    "checked_div" => checked(c, "(k_div_ok ${a} ${b})", "(k_bvsdiv ${a} ${b})"),
+    "checked_rem" => checked(c, "(k_div_ok ${a} ${b})", "(k_bvsrem ${a} ${b})"),
+    "checked_shl" => checked(c, "(k_shift_ok ${b})", "(k_bvshl ${a} ${b})"),
+    "checked_shr" => checked(c, "(k_shift_ok ${b})", "(k_bvashr ${a} ${b})"),
+    "checked_ushr" => checked(c, "(k_shift_ok ${b})", "(k_bvlshr ${a} ${b})"),
+    "to_float" => pure_expr("(k_int_to_fp ${a})"),
+    "to_bits" => pure_expr(uf(c, "k_fp_to_bits", [a], [.Fp64], .Bv64)),
+    "to_int" => partial("(k_fp_to_int ${a})", "(not (k_fp_to_int_ok ${a}))", "4"),
+    "to_string" => show_value(c, "k_to_string", a, s, lit),
+    _ => panic("invalid Int operation ${op}")
+  }
+}
+
+fn string_op(c: Ctx, env: Env, i: ir.Instr, op: String, xs: List[String], ss: List[Sort]) -> Expr / Mut =
+  match op {
+    "empty" => pure_expr(string_lit(c, b"", true)),
+    "byte_len" => pure_expr(project(c, "k_str_byte_len", xs[0], .Bv64)),
+    "len" => pure_expr(project(c, "k_bytes_len", xs[0], .Bv64)),
+    "show" => show_value(c, "k_str_show", xs[0], ss[0], env.lits.get(i.args[0])),
+    "concat" => {
+      let a = xs[0]
+      let b = xs[1]
+      let empty = string_lit(c, b"", false)
+      let res = uf(c, "k_str_concat", xs, ss, .Handle)
+      equal(c, "(k_str_concat ${empty} ${b})", b)
+      equal(c, "(k_str_concat ${a} ${empty})", a)
+      match (env.lits.get(i.args[0]), env.lits.get(i.args[1])) {
+        (.Some(.LString(x)), .Some(.LString(y))) => equal(c, res, string_lit(c, x.concat(y).bytes(), false)),
+        _ => unit
+      }
+      pure_expr(res)
+    },
+    _ if op == "bytes" || op == "from_string" => {
+      let res = project(c, "k_str_${op}_int", xs[0], .Handle)
+      match env.lits.get(i.args[0]) {
+        .Some(.LString(x)) => equal(c, res, string_lit(c, x.bytes(), true)), _ => unit
+      }
+      pure_expr(res)
+    },
+    _ => {
+      let name = "k_str_${ident(op)}_${suffix(ss)}"
+      let res = uf(c, name, xs, ss, sort(i.ty))
+      if op == "byte_at" {
+        let ok = uf(c, "${name}_ok", xs, ss, .Boolean)
+        return partial(res, "(not ${ok})", "6")
+      }
+      pure_expr(res)
+    }
+  }
+
+
+fn field(c: Ctx, owner: String, key: String, obj: String, s: Sort) -> String / Mut =
+  project(c, "k_field_${ident(owner)}_${ident(key)}_${tag(s)}", obj, s)
+
+fn owner(env: Env, id: Int, fallback: String) -> String / {} =
+  match need(env.types.get(id)) { .TNominal(n, _) => n, _ => fallback }
+
+fn construct(c: Ctx, name: String, xs: List[String], ss: List[Sort]) -> Expr / Mut {
+  let ctor = "k_mk_rec_${ident(name)}_${suffix(ss)}"
+  let obj = bind(c, "rec", .Handle, uf(c, ctor, xs, ss, .Handle))
+  match opt.record_fields_opt(c.schemas, name) {
+    .Some(fs) if fs.len == xs.len => {
+      let mut j = 0
+      while j < fs.len {
+        equal(c, field(c, name, fs[j].field, obj, ss[j]), xs[j])
+        j = j + 1
+      }
+    },
+    _ => unit
+  }
+  pure_expr(obj)
+}
+
+fn copy_record(c: Ctx, name: String, keys: List[String], xs: List[String], ss: List[Sort]) -> Expr / Mut {
+  let names = keys.map(k => ident(k)).join("_")
+  let sorts = List[Sort].build { out =>
+    let mut j = 1
+    while j < ss.len {
+      out.push(ss[j])
+      j = j + 1
+    }
+  }
+  let ctor = "k_copy_${ident(name)}_${names}_${suffix(sorts)}"
+  let obj = bind(c, "cp", .Handle, uf(c, ctor, xs, ss, .Handle))
+  match opt.record_fields_opt(c.schemas, name) {
+    .Some(fs) => fs.for_each(f => {
+      let s = sort(f.field_ty)
+      let mut j = 0
+      while j < keys.len && keys[j] != f.field { j = j + 1 }
+      let v = if j < keys.len && ss[j + 1] == s { xs[j + 1] }
+        else { field(c, name, f.field, xs[0], s) }
+      equal(c, field(c, name, f.field, obj, s), v)
+    }),
+    .None => unit
+  }
+  pure_expr(obj)
+}
+
+fn opaque(c: Ctx, name: String, xs: List[String], ss: List[Sort], s: Sort, call: Bool) -> Expr / Mut {
+  let base = "${name}_${suffix(ss)}_${tag(s)}"
+  let ok = uf(c, "${base}_ok", xs, ss, .Boolean)
+  let pt = if call { uf(c, "${base}_ptag", xs, ss, .Handle) } else { "6" }
+  partial(uf(c, "${base}_ret", xs, ss, s), "(not ${ok})", pt)
+}
+
+fn encode_instr(c: Ctx, env: Env, i: ir.Instr) -> Expr / Mut {
+  let xs = i.args.map(id => need(env.values.get(id)))
+  let ss = i.args.map(id => sort(need(env.types.get(id))))
+  let s = sort(i.ty)
+  match i.op {
+    .Lit(v) => {
+      ignore(env.lits.insert(i.dst, v))
+      pure_expr(literal(c, v))
+    },
+    .ConstGet(n) => pure_expr(declare(c, "k_const_${ident(n)}_${tag(s)}", s)),
+    .Unary("-") => match ss[0] {
+      .Bv64 => partial("(k_bvneg ${xs[0]})", "(not (k_neg_ok ${xs[0]}))", "1"),
+      .Fp64 => pure_expr("(k_fp_neg ${xs[0]})"),
+      _ => panic("invalid negation")
+    },
+    .Unary("~") => pure_expr("(k_bvnot ${xs[0]})"),
+    .Unary("!") => pure_expr("(not ${xs[0]})"),
+    .Binary(op) => binary(c, env, i, op, xs[0], xs[1]),
+    .IntOp(op) => int_op(c, op, xs, ss[0], env.lits.get(i.args[0])),
+    .StringOp(op) => string_op(c, env, i, op, xs, ss),
+    .TupleMake => {
+      let ctor = "k_mk_tuple_${xs.len}_${suffix(ss)}"
+      let obj = bind(c, "tup", .Handle, uf(c, ctor, xs, ss, .Handle))
+      let mut j = 0
+      while j < xs.len {
+        equal(c, project(c, "k_tuple_get_${j}_${tag(ss[j])}", obj, ss[j]), xs[j])
+        j = j + 1
+      }
+      pure_expr(obj)
+    },
+    .TupleGet(k) => pure_expr(project(c, "k_tuple_get_${k}_${tag(s)}", xs[0], s)),
+    .Construct(n) => construct(c, n, xs, ss),
+    .Copy(ks) => copy_record(c, owner(env, i.args[0], "anon"), ks, xs, ss),
+    .FieldGet(k) => pure_expr(field(c, owner(env, i.args[0], "builtin"), k, xs[0], s)),
+    .Variant(n, t) => pure_expr(variant(c, "var", n, t, xs, ss)),
+    .TagIs(t) => pure_expr(project(c, "k_tag_is_${ident(t)}", xs[0], .Boolean)),
+    .Payload(k) => pure_expr(project(c, "k_payload_${k}_${tag(s)}", xs[0], s)),
+    .Panic => partial(default_val(c.euf, s), "true", "5"),
+    .CallDirect(n) => opaque(c, "k_call_${ident(n)}", xs, ss, s, true),
+    .CallIndirect => {
+      if i.args.len >= 1 {
+        match env.closures.get(i.args[0]) {
+          .Some((callee, cxs, css)) => {
+            let all_xs = List[String].build { out =>
+              cxs.for_each(v => out.push(v))
+              let mut k = 1
+              while k < xs.len { out.push(xs[k]); k = k + 1 }
+            }
+            let all_ss = List[Sort].build { out =>
+              css.for_each(v => out.push(v))
+              let mut k = 1
+              while k < ss.len { out.push(ss[k]); k = k + 1 }
+            }
+            opaque(c, "k_call_${ident(callee)}", all_xs, all_ss, s, true)
+          },
+          .None => opaque(c, "k_call_indirect", xs, ss, s, true)
+        }
+      } else {
+        opaque(c, "k_call_indirect", xs, ss, s, true)
+      }
+    },
+    .Index => opaque(c, "k_index", xs, ss, s, false),
+    .ListMake => pure_expr(uf(c, "k_list_${xs.len}_${suffix(ss)}", xs, ss, .Handle)),
+    .ClosureMake(n) => {
+      ignore(env.closures.insert(i.dst, (n, xs, ss)))
+      pure_expr(uf(c, "k_clos_${ident(n)}_${suffix(ss)}", xs, ss, .Handle))
+    },
+    .EvidenceMake(n) => pure_expr(uf(c, "k_ev_${ident(n)}_${suffix(ss)}", xs, ss, .Handle)),
+    _ => opaque(c, "k_op_${ident(ir_text.opcode(i.op))}", xs, ss, s, false)
+  }
+}
+
+record Graph(blocks: MutMap[Int, ir.Block], rank: MutMap[Int, Int], order: List[Int], cyclic: Bool)
+
+fn walk(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    opt.edges(need(blocks.get(id)).term).for_each(e => walk(blocks, seen, post, e.label))
+    post.push(id)
+  }
+}
+
+fn graph(f: ir.Func) -> Graph / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(blocks.insert(b.label, b)))
+  let post = MutList[Int].new()
+  walk(blocks, MutSet[Int].new(), post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let order = MutList[Int].new()
+  let mut cyclic = false
+  let mut j = post.len
+  while j > 0 {
+    j = j - 1
+    let id = post[j]
+    ignore(rank.insert(id, order.len))
+    order.push(id)
+    let t = need(blocks.get(id)).term
+    match t { .TailSelf(_) => { cyclic = true }, _ => unit }
+    let es = opt.edges(t)
+    let mut k = 0
+    while k < es.len {
+      if rank.contains(es[k].label) { cyclic = true }
+      k = k + 1
+    }
+  }
+  Graph(blocks, rank, order.snapshot(), cyclic)
+}
+
+record State(ok: String, ptag: String, pspan: String)
+record Incoming(guard: String, state: State, args: List[String])
+record Flow(c: Ctx, prefix: String, g: Graph, env: Env, entry: Int, limit: Int,
+  incoming: MutMap[(Int, Int), List[Incoming]], fuel: MutList[String],
+  panics: MutList[(String, String, String)], returns: MutList[(String, String)])
+record Outcome(fuel: String, ok: String, ptag: String, pspan: String, ret: String, cyclic: Bool)
+
+fn any_of(xs: List[String]) -> String / {} {
+  let body = xs.join(" ")
+  match xs.len { 0 => "false", 1 => xs[0], _ => "(or ${body})" }
+}
+
+// Incoming edges and exits are appended in traversal order. The last one
+// becomes the outermost conditional, as in the reverse lists of Stage 0.
+fn choose(fallback: String, xs: List[(String, String)]) -> String / {} {
+  let mut acc = fallback
+  let mut j = 0
+  while j < xs.len {
+    let (cond, value) = xs[j]
+    acc = "(ite ${cond} ${value} ${acc})"
+    j = j + 1
+  }
+  acc
+}
+
+fn temp(p: Flow, name: String, s: Sort, expr: String) -> String / Mut =
+  bind(p.c, p.prefix.concat(name), s, expr)
+
+fn arrive(p: Flow, b: ir.Block, initial: Bool, inputs: List[String], es: List[Incoming]) -> (String, State) / Mut {
+  let mut j = 0
+  if initial {
+    while j < b.params.len {
+      ignore(p.env.values.insert(b.params[j].0, inputs[j]))
+      j = j + 1
+    }
+    return ("true", State("true", "0", "0"))
+  }
+  let reach = temp(p, "_reach", .Boolean, any_of(es.map(e => e.guard)))
+  let ok = temp(p, "_ok", .Boolean, choose("true", es.map(e => (e.guard, e.state.ok))))
+  let pt = temp(p, "_pt", .Handle, choose("0", es.map(e => (e.guard, e.state.ptag))))
+  let ps = temp(p, "_ps", .Handle, choose("0", es.map(e => (e.guard, e.state.pspan))))
+  while j < b.params.len {
+    let (id, t) = b.params[j]
+    let s = sort(t)
+    let k = j
+    let expr = choose(default_val(p.c.euf, s), es.map(e => (e.guard, e.args[k])))
+    ignore(p.env.values.insert(id, temp(p, "_p", s, expr)))
+    ignore(p.env.lits.remove(id))
+    ignore(p.env.closures.remove(id))
+    j = j + 1
+  }
+  (reach, State(ok, pt, ps))
+}
+
+fn send_edge(p: Flow, iter: Int, id: Int, state: State, guard: String, e: ir.Edge) -> Unit / Mut {
+  let back = need(p.g.rank.get(e.label)) <= need(p.g.rank.get(id))
+  let next = if back { iter + 1 } else { iter }
+  if next > p.limit {
+    p.fuel.push(guard)
+  } else {
+    let key = (next, e.label)
+    let args = e.args.map(x => need(p.env.values.get(x)))
+    let es: List[Incoming] = match p.incoming.get(key) { .Some(xs) => xs, .None => [] }
+    ignore(p.incoming.insert(key, r.append(es, Incoming(guard, state, args))))
+  }
+}
+
+
+fn encode_block(p: Flow, b: ir.Block, iter: Int, inputs: List[String]) -> Unit / Mut {
+  let id = b.label
+  let initial = iter == 0 && id == p.entry
+  let es: List[Incoming] = match p.incoming.get((iter, id)) { .Some(xs) => xs, .None => [] }
+  if !initial && es.len == 0 { return unit }
+  let (reach, start) = arrive(p, b, initial, inputs, es)
+  let mut cur = start
+  let mut may_panic = false
+  let mut j = 0
+  while j < b.code.len {
+    let i = b.code[j]
+    ignore(p.env.lits.remove(i.dst))
+    ignore(p.env.closures.remove(i.dst))
+    let span = number(p.c.spans, "${i.at.source}:${i.at.start}:${i.at.stop}")
+    let expr = encode_instr(p.c, p.env, i)
+    let sym = bind(p.c, "v", sort(i.ty), expr.value)
+    ignore(p.env.values.insert(i.dst, sym))
+    match expr.failure {
+      .None => unit,
+      .Some((cond, pt)) => {
+        may_panic = true
+        let fired = temp(p, "_pf", .Boolean, "(and ${cur.ok} ${cond})")
+        let ok = temp(p, "_ok", .Boolean, "(and ${cur.ok} (not ${fired}))")
+        let t = temp(p, "_pt", .Handle, "(ite ${fired} ${pt} ${cur.ptag})")
+        let s = temp(p, "_ps", .Handle, "(ite ${fired} ${span} ${cur.pspan})")
+        cur = State(ok, t, s)
+      }
+    }
+    j = j + 1
+  }
+  let state = cur
+  if may_panic {
+    let exit_guard = temp(p, "_pexit", .Boolean, "(and ${reach} (not ${state.ok}))")
+    p.panics.push((exit_guard, state.ptag, state.pspan))
+  }
+  let live = if reach == "true" && state.ok == "true" { "true" }
+    else { temp(p, "_live", .Boolean, "(and ${reach} ${state.ok})") }
+  match b.term {
+    .Goto(e) => send_edge(p, iter, id, state, live, e),
+    .Branch(x, a, b2) => {
+      let v = need(p.env.values.get(x))
+      let yes = temp(p, "_bt", .Boolean, "(and ${live} ${v})")
+      let no = temp(p, "_bf", .Boolean, "(and ${live} (not ${v}))")
+      send_edge(p, iter, id, state, yes, a)
+      send_edge(p, iter, id, state, no, b2)
+    },
+    .SwitchTag(x, cases, fallback) => {
+      let v = project(p.c, "k_vtag", need(p.env.values.get(x)), .Handle)
+      let conds = MutList[String].new()
+      cases.for_each(pair => {
+        let n = number(p.c.tags, pair.0)
+        let eq = "(= ${v} ${n})"
+        conds.push(eq)
+        let g = temp(p, "_sc", .Boolean, "(and ${live} ${eq})")
+        send_edge(p, iter, id, state, g, pair.1)
+      })
+      let g = if conds.len == 0 { live }
+        else { temp(p, "_sd", .Boolean, "(and ${live} (not ${any_of(conds.snapshot())}))") }
+      send_edge(p, iter, id, state, g, fallback)
+    },
+    .Return(x) => p.returns.push((live, need(p.env.values.get(x)))),
+    .TailSelf(args) => send_edge(p, iter, id, state, live, ir.Edge(p.entry, args)),
+    .Unreachable => if !may_panic { p.panics.push((live, "6", "0")) }
+  }
+}
+
+fn encode_func(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.Func) -> Outcome / Mut {
+  let g = graph(f)
+  let env = Env(MutMap[Int, ir.IrTy].new(), MutMap[Int, String].new(),
+    MutMap[Int, ir.Literal].new(), MutMap[Int, (String, List[String], List[Sort])].new())
+  f.blocks.for_each(b => {
+    b.params.for_each(x => ignore(env.types.insert(x.0, x.1)))
+    b.code.for_each(i => ignore(env.types.insert(i.dst, i.ty)))
+  })
+  let limit = if g.cyclic && bound > 0 { bound } else { 0 }
+  let p = Flow(c, prefix, g, env, f.entry, limit, MutMap[(Int, Int), List[Incoming]].new(),
+    MutList[String].new(), MutList[(String, String, String)].new(), MutList[(String, String)].new())
+  let mut j = 0
+  while j <= limit {
+    let iter = j
+    g.order.for_each(id => encode_block(p, need(g.blocks.get(id)), iter, inputs))
+    j = j + 1
+  }
+  let exits = p.panics.snapshot()
+  let s = sort(f.ret)
+  let fuel = define(c, "${prefix}_fuel_out", .Boolean, any_of(p.fuel.snapshot()))
+  let failed = define(c, "${prefix}_panicked", .Boolean, any_of(exits.map(e => e.0)))
+  let ok = define(c, "${prefix}_final_ok", .Boolean, "(not ${failed})")
+  let pt = define(c, "${prefix}_final_ptag", .Handle, choose("0", exits.map(e => (e.0, e.1))))
+  let ps = define(c, "${prefix}_final_pspan", .Handle, choose("0", exits.map(e => (e.0, e.2))))
+  let ret = define(c, "${prefix}_final_ret", s, choose(default_val(c.euf, s), p.returns.snapshot()))
+  Outcome(fuel, ok, pt, ps, ret, g.cyclic)
+}
+
+fn distinct_lits(c: Ctx, prefix: String, count: Int) -> Unit / Mut {
+  if count > 1 {
+    let syms = List[String].build { out =>
+      let mut j = 0
+      while j < count {
+        out.push("${prefix}_${j}")
+        j = j + 1
+      }
+    }
+    let args = syms.join(" ")
+    axiom(c, "(distinct ${args})")
+  }
+}
+
+fn uses_fp(f: ir.Func) -> Bool / {} {
+  if f.ret == ir.IrTy.TFloat || r.has(f.params, ir.IrTy.TFloat) { return true }
+  let mut j = 0
+  while j < f.blocks.len {
+    let b = f.blocks[j]
+    if r.has(b.params.map(p => p.1), ir.IrTy.TFloat) || r.has(b.code.map(i => i.ty), ir.IrTy.TFloat) {
+      return true
+    }
+    j = j + 1
+  }
+  false
+}
+
+fn build_mode(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func, bound: Int) -> (String, Bool) / Mut {
+  let c = context(euf, schemas)
+  collect(c, src)
+  collect(c, dst)
+  let inputs = MutList[String].new()
+  src.params.for_each(t => inputs.push(declare(c, "in_arg_${inputs.len}", sort(t))))
+  let a = encode_func(c, "src", bound, inputs.snapshot(), src)
+  let b = encode_func(c, "dst", bound, inputs.snapshot(), dst)
+  distinct_lits(c, "str_lit", c.strings.len)
+  distinct_lits(c, "bytes_lit", c.blobs.len)
+  let mode = if euf { "QF_UFLIA-EUF" } else { "Exact-BV-FP" }
+  let logic = if euf { "QF_UFLIA" } else { "ALL" }
+  let helpers = if euf { euf_prelude() } else if uses_fp(src) || uses_fp(dst) {
+    r.concat(bv_prelude(), fp_prelude())
+  } else { bv_prelude() }
+  let same_panic = "(and (= ${a.ptag} ${b.ptag}) (= ${a.pspan} ${b.pspan}))"
+  let same_result = "(and (= ${a.ok} ${b.ok}) (=> (not ${a.ok}) ${same_panic}) (=> ${a.ok} (= ${a.ret} ${b.ret})))"
+  let equiv = "(and (= ${a.fuel} ${b.fuel}) (=> (not ${a.fuel}) ${same_result}))"
+  let lines = List[String].build { out =>
+    out.push("; Keel v0.6b translation validation (${mode}) for ${src.name}")
+    out.push("(set-logic ${logic})")
+    helpers.for_each(h => out.push(h))
+    c.decls.snapshot().for_each(d => out.push(d))
+    c.defs.snapshot().for_each(d => out.push(d))
+    c.axioms.snapshot().for_each(d => out.push(d))
+    out.push("(assert (not ${equiv}))")
+    out.push("(check-sat)")
+    out.push("")
+  }
+  (lines.join("\n"), a.cyclic || b.cyclic)
+}
+
+pub fn emit_func_obligation(schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func, loop_bound: Int) -> Obligation / Mut {
+  match unsupported_reason(src) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None), .None => unit
+  }
+  match unsupported_reason(dst) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None), .None => unit
+  }
+  let bound = if loop_bound < 0 { 0 } else { loop_bound }
+  let (exact, cyclic) = build_mode(false, schemas, src, dst, bound)
+  let (fast, _) = build_mode(true, schemas, src, dst, bound)
+  let kind: ObligationKind = if cyclic { .BoundedLoop(bound) } else { .DagExact }
+  Obligation(src.name, kind, .Some(exact), .Some(fast))
+}
+
+pub fn emit_program_obligations(src: ir_validate.Verified, dst: ir_validate.Verified,
+    loop_bound: Int, only_changed: Bool) -> List[Obligation] / Mut {
+  let a = ir_validate.program(src)
+  let b = ir_validate.program(dst)
+  let by_name = MutMap[String, ir.Func].new()
+  b.functions.for_each(f => ignore(by_name.insert(f.name, f)))
+  let out = MutList[Obligation].new()
+  a.functions.for_each(f => {
+    if opt.is_pure_func(f) {
+      match by_name.get(f.name) {
+        .Some(g) if !only_changed || f != g =>
+          out.push(emit_func_obligation(a.schemas, f, g, loop_bound)),
+        _ => unit
+      }
+    }
+  })
+  out.snapshot()
+}

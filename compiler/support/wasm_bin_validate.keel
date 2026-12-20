@@ -1,0 +1,489 @@
+package keel_compiler version "1.0.0"
+module support.wasm_bin_validate
+
+import module support.wasm_bin as w
+
+enum Operand { Known(vt: w.ValType), Unknown }
+
+class CtrlFrame(
+  label_types: List[w.ValType],
+  end_types: List[w.ValType],
+  height: Int,
+  mut unreachable_flag: Bool
+)
+
+class ValState(
+  types: List[w.FuncType],
+  func_types: List[w.FuncType],
+  globals: List[w.Global],
+  has_mem: Bool,
+  has_table: Bool,
+  locals: List[w.ValType],
+  results: List[w.ValType],
+  vstack: MutList[Operand],
+  cstack: MutList[CtrlFrame]
+)
+
+fn push_op(st: ValState, op: Operand) -> Unit / Mut = st.vstack.push(op)
+fn push_vt(st: ValState, vt: w.ValType) -> Unit / Mut = push_op(st, .Known(vt))
+
+fn push_vts(st: ValState, vts: List[w.ValType]) -> Unit / Mut {
+  let mut i = 0
+  while i < vts.len {
+    push_vt(st, vts[i])
+    i = i + 1
+  }
+}
+
+fn top_ctrl(st: ValState) -> Result[CtrlFrame, String] / Mut {
+  if st.cstack.len == 0 { return .Err("control stack underflow") }
+  .Ok(st.cstack[st.cstack.len - 1])
+}
+
+fn pop_any(st: ValState) -> Result[Operand, String] / Mut {
+  let cf = top_ctrl(st)?
+  if st.vstack.len == cf.height {
+    if cf.unreachable_flag { return .Ok(.Unknown) }
+    return .Err("type mismatch: stack underflow")
+  }
+  match st.vstack.pop() {
+    .Some(op) => .Ok(op),
+    .None => .Err("internal stack error")
+  }
+}
+
+fn pop_vt(st: ValState, expected: w.ValType) -> Result[w.ValType, String] / Mut = match pop_any(st)? {
+  .Unknown => .Ok(expected),
+  .Known(actual) => {
+    if actual != expected { return .Err("type mismatch on operand stack") }
+    .Ok(actual)
+  }
+}
+
+fn pop_vts(st: ValState, expected: List[w.ValType]) -> Result[Unit, String] / Mut {
+  let mut i = expected.len
+  while i > 0 {
+    i = i - 1
+    ignore(pop_vt(st, expected[i])?)
+  }
+  .Ok(unit)
+}
+
+fn mark_unreachable(st: ValState) -> Result[Unit, String] / Mut {
+  let cf = top_ctrl(st)?
+  while st.vstack.len > cf.height { ignore(st.vstack.pop()) }
+  cf.unreachable_flag = true
+  .Ok(unit)
+}
+
+fn push_ctrl(st: ValState, label_types: List[w.ValType], end_types: List[w.ValType]) -> Unit / Mut =
+  st.cstack.push(CtrlFrame(label_types, end_types, st.vstack.len, false))
+
+fn pop_ctrl(st: ValState) -> Result[Unit, String] / Mut {
+  let cf = top_ctrl(st)?
+  pop_vts(st, cf.end_types)?
+  if st.vstack.len != cf.height { return .Err("extra values left on stack at block end") }
+  ignore(st.cstack.pop())
+  push_vts(st, cf.end_types)
+  .Ok(unit)
+}
+
+fn get_label(st: ValState, depth: Int) -> Result[CtrlFrame, String] / Mut {
+  if depth < 0 || depth >= st.cstack.len { return .Err("invalid branch depth ${depth}") }
+  .Ok(st.cstack[st.cstack.len - 1 - depth])
+}
+
+fn check_mem(st: ValState, max_align: Int, ma: w.MemArg) -> Result[Unit, String] / Mut {
+  if !st.has_mem { return .Err("memory instruction without memory") }
+  if ma.align < 0 || ma.align > max_align { return .Err("alignment exceeds natural alignment") }
+  .Ok(unit)
+}
+
+fn resolve_bt(bt: w.BlockType) -> Result[(List[w.ValType], List[w.ValType]), String] / {} {
+  let empty: List[w.ValType] = []
+  match bt {
+    .BtEmpty => .Ok((empty, empty)),
+    .BtVal(vt) => .Ok((empty, [vt])),
+    .BtTypeIdx(_) => .Err("WASM 1.0 MVP does not support indexed block types")
+  }
+}
+
+fn check_instrs(st: ValState, xs: List[w.Instr]) -> Result[Unit, String] / Mut {
+  let mut i = 0
+  while i < xs.len {
+    check_instr(st, xs[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_binop(st: ValState, a: w.ValType, b: w.ValType, r: w.ValType) -> Result[Unit, String] / Mut {
+  ignore(pop_vt(st, b)?)
+  ignore(pop_vt(st, a)?)
+  push_vt(st, r)
+  .Ok(unit)
+}
+
+fn check_unop(st: ValState, a: w.ValType, r: w.ValType) -> Result[Unit, String] / Mut {
+  ignore(pop_vt(st, a)?)
+  push_vt(st, r)
+  .Ok(unit)
+}
+
+fn check_instr(st: ValState, ins: w.Instr) -> Result[Unit, String] / Mut = match ins {
+  .Unreachable => mark_unreachable(st),
+  .Nop => .Ok(unit),
+  .Block(bt, body) => {
+    let (ps, rs) = resolve_bt(bt)?
+    pop_vts(st, ps)?
+    push_ctrl(st, rs, rs)
+    push_vts(st, ps)
+    check_instrs(st, body)?
+    pop_ctrl(st)
+  },
+  .Loop(bt, body) => {
+    let (ps, rs) = resolve_bt(bt)?
+    pop_vts(st, ps)?
+    push_ctrl(st, ps, rs)
+    push_vts(st, ps)
+    check_instrs(st, body)?
+    pop_ctrl(st)
+  },
+  .If(bt, then_b, else_b) => {
+    ignore(pop_vt(st, .I32)?)
+    let (ps, rs) = resolve_bt(bt)?
+    pop_vts(st, ps)?
+    push_ctrl(st, rs, rs)
+    push_vts(st, ps)
+    check_instrs(st, then_b)?
+    pop_ctrl(st)?
+    pop_vts(st, rs)?
+    push_ctrl(st, rs, rs)
+    push_vts(st, ps)
+    check_instrs(st, else_b)?
+    pop_ctrl(st)
+  },
+  .Br(d) => {
+    let cf = get_label(st, d)?
+    pop_vts(st, cf.label_types)?
+    mark_unreachable(st)
+  },
+  .BrIf(d) => {
+    ignore(pop_vt(st, .I32)?)
+    let cf = get_label(st, d)?
+    pop_vts(st, cf.label_types)?
+    push_vts(st, cf.label_types)
+    .Ok(unit)
+  },
+  .BrTable(ds, d) => {
+    ignore(pop_vt(st, .I32)?)
+    let def_cf = get_label(st, d)?
+    let arity = def_cf.label_types.len
+    let mut i = 0
+    while i < ds.len {
+      let cf = get_label(st, ds[i])?
+      if cf.label_types.len != arity { return .Err("br_table targets have inconsistent arities") }
+      pop_vts(st, cf.label_types)?
+      push_vts(st, cf.label_types)
+      i = i + 1
+    }
+    pop_vts(st, def_cf.label_types)?
+    mark_unreachable(st)
+  },
+  .Return => { pop_vts(st, st.results)?; mark_unreachable(st) },
+  .Call(idx) => {
+    if idx < 0 || idx >= st.func_types.len { return .Err("invalid call func index") }
+    let callee = st.func_types[idx]
+    pop_vts(st, callee.params)?
+    push_vts(st, callee.results)
+    .Ok(unit)
+  },
+  .CallIndirect(tidx) => {
+    if !st.has_table { return .Err("call_indirect without table") }
+    if tidx < 0 || tidx >= st.types.len { return .Err("invalid type index ${tidx}") }
+    let callee = st.types[tidx]
+    ignore(pop_vt(st, .I32)?)
+    pop_vts(st, callee.params)?
+    push_vts(st, callee.results)
+    .Ok(unit)
+  },
+  .Drop => { ignore(pop_any(st)?); .Ok(unit) },
+  .Select => {
+    ignore(pop_vt(st, .I32)?)
+    let t1 = pop_any(st)?
+    let t2 = pop_any(st)?
+    match (t1, t2) {
+      (.Known(a), .Known(b)) => {
+        if a != b { return .Err("select operand type mismatch") }
+        push_vt(st, a)
+      },
+      (.Known(a), .Unknown) => push_vt(st, a),
+      (.Unknown, .Known(a)) => push_vt(st, a),
+      (.Unknown, .Unknown) => push_op(st, .Unknown)
+    }
+    .Ok(unit)
+  },
+  .LocalGet(i) => {
+    if i < 0 || i >= st.locals.len { return .Err("invalid local.get index") }
+    push_vt(st, st.locals[i])
+    .Ok(unit)
+  },
+  .LocalSet(i) => {
+    if i < 0 || i >= st.locals.len { return .Err("invalid local.set index") }
+    ignore(pop_vt(st, st.locals[i])?)
+    .Ok(unit)
+  },
+  .LocalTee(i) => {
+    if i < 0 || i >= st.locals.len { return .Err("invalid local.tee index") }
+    let vt = pop_vt(st, st.locals[i])?
+    push_vt(st, vt)
+    .Ok(unit)
+  },
+  .GlobalGet(i) => {
+    if i < 0 || i >= st.globals.len { return .Err("invalid global.get index") }
+    push_vt(st, st.globals[i].glob_type.valtype)
+    .Ok(unit)
+  },
+  .GlobalSet(i) => {
+    if i < 0 || i >= st.globals.len { return .Err("invalid global.set index") }
+    if !st.globals[i].glob_type.mutable_flag { return .Err("global.set on immutable global") }
+    ignore(pop_vt(st, st.globals[i].glob_type.valtype)?)
+    .Ok(unit)
+  },
+  .I32Load(ma) => { check_mem(st, 2, ma)?; check_unop(st, .I32, .I32) },
+  .I64Load(ma) => { check_mem(st, 3, ma)?; check_unop(st, .I32, .I64) },
+  .F64Load(ma) => { check_mem(st, 3, ma)?; check_unop(st, .I32, .F64) },
+  .I32Load8S(ma) => { check_mem(st, 0, ma)?; check_unop(st, .I32, .I32) },
+  .I32Load8U(ma) => { check_mem(st, 0, ma)?; check_unop(st, .I32, .I32) },
+  .I32Store(ma) => { check_mem(st, 2, ma)?; ignore(pop_vt(st, .I32)?); ignore(pop_vt(st, .I32)?); .Ok(unit) },
+  .I64Store(ma) => { check_mem(st, 3, ma)?; ignore(pop_vt(st, .I64)?); ignore(pop_vt(st, .I32)?); .Ok(unit) },
+  .F64Store(ma) => { check_mem(st, 3, ma)?; ignore(pop_vt(st, .F64)?); ignore(pop_vt(st, .I32)?); .Ok(unit) },
+  .I32Store8(ma) => { check_mem(st, 0, ma)?; ignore(pop_vt(st, .I32)?); ignore(pop_vt(st, .I32)?); .Ok(unit) },
+  .MemorySize => {
+    if !st.has_mem { return .Err("memory.size without memory") }
+    push_vt(st, .I32)
+    .Ok(unit)
+  },
+  .MemoryGrow => {
+    if !st.has_mem { return .Err("memory.grow without memory") }
+    check_unop(st, .I32, .I32)
+  },
+  .I32Const(_) => { push_vt(st, .I32); .Ok(unit) },
+  .I64Const(_) => { push_vt(st, .I64); .Ok(unit) },
+  .F32Const(_) => { push_vt(st, .F32); .Ok(unit) },
+  .F64Const(_) => { push_vt(st, .F64); .Ok(unit) },
+  .I32Eqz => check_unop(st, .I32, .I32),
+  .I32Eq => check_binop(st, .I32, .I32, .I32),
+  .I32Ne => check_binop(st, .I32, .I32, .I32),
+  .I32LtS => check_binop(st, .I32, .I32, .I32),
+  .I32LtU => check_binop(st, .I32, .I32, .I32),
+  .I32GtS => check_binop(st, .I32, .I32, .I32),
+  .I32GtU => check_binop(st, .I32, .I32, .I32),
+  .I32LeS => check_binop(st, .I32, .I32, .I32),
+  .I32LeU => check_binop(st, .I32, .I32, .I32),
+  .I32GeS => check_binop(st, .I32, .I32, .I32),
+  .I32GeU => check_binop(st, .I32, .I32, .I32),
+  .I32Add => check_binop(st, .I32, .I32, .I32),
+  .I32Sub => check_binop(st, .I32, .I32, .I32),
+  .I32Mul => check_binop(st, .I32, .I32, .I32),
+  .I32DivS => check_binop(st, .I32, .I32, .I32),
+  .I32DivU => check_binop(st, .I32, .I32, .I32),
+  .I32RemS => check_binop(st, .I32, .I32, .I32),
+  .I32RemU => check_binop(st, .I32, .I32, .I32),
+  .I32And => check_binop(st, .I32, .I32, .I32),
+  .I32Or => check_binop(st, .I32, .I32, .I32),
+  .I32Xor => check_binop(st, .I32, .I32, .I32),
+  .I32Shl => check_binop(st, .I32, .I32, .I32),
+  .I32ShrS => check_binop(st, .I32, .I32, .I32),
+  .I32ShrU => check_binop(st, .I32, .I32, .I32),
+  .I64Eqz => check_unop(st, .I64, .I32),
+  .I64Eq => check_binop(st, .I64, .I64, .I32),
+  .I64Ne => check_binop(st, .I64, .I64, .I32),
+  .I64LtS => check_binop(st, .I64, .I64, .I32),
+  .I64LtU => check_binop(st, .I64, .I64, .I32),
+  .I64GtS => check_binop(st, .I64, .I64, .I32),
+  .I64GtU => check_binop(st, .I64, .I64, .I32),
+  .I64LeS => check_binop(st, .I64, .I64, .I32),
+  .I64LeU => check_binop(st, .I64, .I64, .I32),
+  .I64GeS => check_binop(st, .I64, .I64, .I32),
+  .I64GeU => check_binop(st, .I64, .I64, .I32),
+  .I64Add => check_binop(st, .I64, .I64, .I64),
+  .I64Sub => check_binop(st, .I64, .I64, .I64),
+  .I64Mul => check_binop(st, .I64, .I64, .I64),
+  .I64DivS => check_binop(st, .I64, .I64, .I64),
+  .I64DivU => check_binop(st, .I64, .I64, .I64),
+  .I64RemS => check_binop(st, .I64, .I64, .I64),
+  .I64RemU => check_binop(st, .I64, .I64, .I64),
+  .I64And => check_binop(st, .I64, .I64, .I64),
+  .I64Or => check_binop(st, .I64, .I64, .I64),
+  .I64Xor => check_binop(st, .I64, .I64, .I64),
+  .I64Shl => check_binop(st, .I64, .I64, .I64),
+  .I64ShrS => check_binop(st, .I64, .I64, .I64),
+  .I64ShrU => check_binop(st, .I64, .I64, .I64),
+  .F32Eq => check_binop(st, .F32, .F32, .I32),
+  .F32Ne => check_binop(st, .F32, .F32, .I32),
+  .F32Lt => check_binop(st, .F32, .F32, .I32),
+  .F32Gt => check_binop(st, .F32, .F32, .I32),
+  .F32Le => check_binop(st, .F32, .F32, .I32),
+  .F32Ge => check_binop(st, .F32, .F32, .I32),
+  .F32Abs => check_unop(st, .F32, .F32),
+  .F32Neg => check_unop(st, .F32, .F32),
+  .F32Add => check_binop(st, .F32, .F32, .F32),
+  .F32Sub => check_binop(st, .F32, .F32, .F32),
+  .F32Mul => check_binop(st, .F32, .F32, .F32),
+  .F32Div => check_binop(st, .F32, .F32, .F32),
+  .F64Eq => check_binop(st, .F64, .F64, .I32),
+  .F64Ne => check_binop(st, .F64, .F64, .I32),
+  .F64Lt => check_binop(st, .F64, .F64, .I32),
+  .F64Gt => check_binop(st, .F64, .F64, .I32),
+  .F64Le => check_binop(st, .F64, .F64, .I32),
+  .F64Ge => check_binop(st, .F64, .F64, .I32),
+  .F64Abs => check_unop(st, .F64, .F64),
+  .F64Neg => check_unop(st, .F64, .F64),
+  .F64Add => check_binop(st, .F64, .F64, .F64),
+  .F64Sub => check_binop(st, .F64, .F64, .F64),
+  .F64Mul => check_binop(st, .F64, .F64, .F64),
+  .F64Div => check_binop(st, .F64, .F64, .F64),
+  .I32WrapI64 => check_unop(st, .I64, .I32),
+  .I64ExtendI32S => check_unop(st, .I32, .I64),
+  .I64ExtendI32U => check_unop(st, .I32, .I64),
+  .F32DemoteF64 => check_unop(st, .F64, .F32),
+  .F64PromoteF32 => check_unop(st, .F32, .F64),
+  .F64ConvertI64S => check_unop(st, .I64, .F64),
+  .I32ReinterpretF32 => check_unop(st, .F32, .I32),
+  .F32ReinterpretI32 => check_unop(st, .I32, .F32),
+  .I64ReinterpretF64 => check_unop(st, .F64, .I64),
+  .F64ReinterpretI64 => check_unop(st, .I64, .F64)
+}
+
+const MAX_MEM_MIN_PAGES: Int = 4096
+const MAX_TABLE_MIN_ELEMS: Int = 100_000
+
+fn check_limits_bounded(max_min: Int, max_lim: Int, l: w.Limits) -> Result[Unit, String] / {} {
+  if l.min < 0 || l.min > max_min { return .Err("limits min out of range") }
+  match l.max {
+    .Some(mx) => {
+      if mx < l.min || mx > max_lim { return .Err("limits max out of range") }
+      .Ok(unit)
+    },
+    .None => .Ok(unit)
+  }
+}
+
+pub fn validate(m: w.Module) -> Result[Unit, String] / Mut {
+  let mut i = 0
+  while i < m.m_types.len {
+    if m.m_types[i].results.len > 1 {
+      return .Err("WASM 1.0 MVP allows at most 1 function result")
+    }
+    i = i + 1
+  }
+  let imp_funcs = MutList[w.FuncType].new()
+  let mut imp_mems = 0
+  i = 0
+  while i < m.m_imports.len {
+    let imp = m.m_imports[i]
+    match imp.imp_desc {
+      .ImpFunc(ti) => {
+        if ti < 0 || ti >= m.m_types.len { return .Err("invalid type index ${ti}") }
+        imp_funcs.push(m.m_types[ti])
+      },
+      .ImpMemory(lim) => {
+        check_limits_bounded(MAX_MEM_MIN_PAGES, 65536, lim)?
+        imp_mems = imp_mems + 1
+      }
+    }
+    i = i + 1
+  }
+  let has_mem_def = match m.m_memory { .Some(_) => true, .None => false }
+  let has_table = match m.m_table { .Some(_) => true, .None => false }
+  let has_mem = imp_mems > 0 || has_mem_def
+  if imp_mems + (if has_mem_def { 1 } else { 0 }) > 1 {
+    return .Err("at most 1 linear memory allowed in WASM 1.0")
+  }
+  let func_types_mut = MutList[w.FuncType].new()
+  i = 0
+  while i < imp_funcs.len { func_types_mut.push(imp_funcs[i]); i = i + 1 }
+  i = 0
+  while i < m.m_funcs.len {
+    let ti = m.m_funcs[i].fb_type_idx
+    if ti < 0 || ti >= m.m_types.len { return .Err("invalid type index ${ti}") }
+    func_types_mut.push(m.m_types[ti])
+    i = i + 1
+  }
+  let func_types = func_types_mut.snapshot()
+  let n_funcs = func_types.len
+  let n_globals = m.m_globals.len
+  match m.m_memory { .Some(lim) => check_limits_bounded(MAX_MEM_MIN_PAGES, 65536, lim)?, .None => unit }
+  match m.m_table { .Some(lim) => check_limits_bounded(MAX_TABLE_MIN_ELEMS, 0xffff_ffff, lim)?, .None => unit }
+  i = 0
+  while i < m.m_globals.len {
+    let g = m.m_globals[i]
+    let ok = if g.glob_init.len == 1 {
+      match (g.glob_type.valtype, g.glob_init[0]) {
+        (.I32, .I32Const(_)) => true,
+        (.I64, .I64Const(_)) => true,
+        (.F32, .F32Const(_)) => true,
+        (.F64, .F64Const(_)) => true,
+        _ => false
+      }
+    } else {
+      false
+    }
+    if !ok { return .Err("invalid global initializer") }
+    i = i + 1
+  }
+  match m.m_start {
+    .None => unit,
+    .Some(fi) => {
+      if fi < 0 || fi >= n_funcs { return .Err("invalid start function index") }
+      let ft = func_types[fi]
+      if ft.params.len != 0 || ft.results.len != 0 {
+        return .Err("start function must have type () -> ()")
+      }
+    }
+  }
+  let seen_exports = MutSet[String].new()
+  i = 0
+  while i < m.m_exports.len {
+    let e = m.m_exports[i]
+    if seen_exports.contains(e.exp_name) { return .Err("duplicate export name ${e.exp_name}") }
+    ignore(seen_exports.insert(e.exp_name))
+    match e.exp_kind {
+      .ExpFunc => { if e.exp_idx < 0 || e.exp_idx >= n_funcs { return .Err("invalid exported func index") } },
+      .ExpTable => { if !has_table || e.exp_idx != 0 { return .Err("invalid exported table index") } },
+      .ExpMemory => { if !has_mem || e.exp_idx != 0 { return .Err("invalid exported memory index") } },
+      .ExpGlobal => { if e.exp_idx < 0 || e.exp_idx >= n_globals { return .Err("invalid exported global index") } }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < m.m_elems.len {
+    if !has_table { return .Err("element segment without table") }
+    let el = m.m_elems[i]
+    let mut j = 0
+    while j < el.elem_funcs.len {
+      let fi = el.elem_funcs[j]
+      if fi < 0 || fi >= n_funcs { return .Err("invalid func index in element segment") }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if m.m_data.len > 0 && !has_mem { return .Err("data segment without memory") }
+  i = 0
+  while i < m.m_funcs.len {
+    let f = m.m_funcs[i]
+    let ft = m.m_types[f.fb_type_idx]
+    let locals = List[w.ValType].build { out =>
+      ft.params.for_each(vt => out.push(vt))
+      f.fb_locals.for_each(vt => out.push(vt))
+    }
+    let st = ValState(m.m_types, func_types, m.m_globals, has_mem, has_table, locals, ft.results,
+      MutList[Operand].new(), MutList[CtrlFrame].new())
+    push_ctrl(st, ft.results, ft.results)
+    check_instrs(st, f.fb_body)?
+    pop_ctrl(st)?
+    i = i + 1
+  }
+  .Ok(unit)
+}

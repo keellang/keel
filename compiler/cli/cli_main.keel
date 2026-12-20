@@ -1,0 +1,233 @@
+package keel_compiler version "1.0.0"
+module cli.cli_main
+
+import package std module path
+import module cli.cli_args as a
+import module cli.cli_pkg as pkg
+import module cli.cli_scaffold as scaffold
+import module cli.cli_legacy as legacy
+import module cli.cli_test as tests
+import module pkg.mod_graph as graph
+import module pkg.manifest
+import module pkg.resolved_graph as rg
+import module pkg_host.pkg_cache as cache
+import module pkg_host.pkg_manager as pm
+import module check.cap
+import module check.checker
+import module ir.ir
+import module ir.ir_codec as codec
+import module ir.ir_link as link
+import module ir.ir_source
+import module wasm.wasm_compile as wc
+import module lsp.lsp_server as lsp
+import module lsp.lsp_db as lsp_db
+import module build.incremental_build as build
+import module llvm.llvm_compile as lc
+
+const version: String = "keel 1.0.0"
+
+const help_text: String = "keel subcommands:\nnew <dir> [--lib | --bin] [--name PKG] [--no-std]\ninit [--lib | --bin] [--name PKG] [--no-std]\npkg set KEY=VALUE... [--project PATH]\npkg info [--project PATH]\nadd [<name>] (--git URL [--version REQ | --tag T | --branch B | --rev SHA] [--subdir P] | --path P | --builtin NAME) [--as ALIAS] [--dev] [--no-lock] [--offline] [-p PATH]\nremove <name> [--dev] [--no-lock] [--offline] [-p PATH]\nlock [--offline] [-p PATH]\nfetch [--offline] [-p PATH]\nupdate [<pkg>] [-p PATH]\ndeps [-p PATH]  (alias: tree)\noverride add <name> --path DIR | remove <name> | list | clear [-p PATH]\ncache gc [--max-mb N] [--dry-run] [--include-git] [--build-cache PATH]\ncheck [--lib | --bin | --tests | --all] [--locked | --offline | --frozen] [-p PATH]\nbuild [-o PATH] [--wasm] [--release] [--opt | --no-opt] [--verify-opt] [--verify-cache] [-g | --debug] [--arch arm64|x86_64|universal] [--no-cache | --build-cache PATH] [--locked | --offline | --frozen] [-p PATH]\nrun [--wasm | --eval] [--release] [--opt | --no-opt] [--verify-opt] [--verify-cache] [-g | --debug] [--no-cache | --build-cache PATH] [--locked | --offline | --frozen] [-p PATH] [-- ARGS...]\ntest [<filter>] [--unit | --integration] [--native | --wasm | --eval] [--verify-cache] [-g | --debug] [--no-cache | --build-cache PATH] [--locked | --offline | --frozen] [-p PATH]\nrelease-check [--tag TAG] [--no-test] [--allow-dirty] [--offline] [-p PATH]\nlsp\nLegacy flag mode: keel --project PATH [--lock|--fetch|--update|--emit-*|--run-*] ... (unchanged)"
+
+record Project(ws: String, resolved: Option[rg.ResolvedGraph], info: manifest.Manifest, targets: graph.Targets)
+
+fn synced(ws: String, f: Map[String, String], dev: Bool) -> Result[Option[rg.ResolvedGraph], String] / {IO, Mut} {
+  let mode = a.mode(f)
+  let auto_sync = mode != pm.LoadMode.Locked && mode != pm.LoadMode.Frozen
+  a.report(pm.ensure_synced_graph(dev, mode, a.allow_local_git(), auto_sync, cache.resolve_cache_root, ws))
+}
+
+fn project(f: Map[String, String], dev: Bool) -> Result[Project, String] / {IO, Mut} {
+  let ws = pkg.resolve_project(f.get("--project"))?
+  let resolved = synced(ws, f, dev)?
+  let m = a.load(ws)?
+  .Ok(Project(ws, resolved, m, a.report(graph.detect_targets(ws, m))?))
+}
+
+fn load_project_graph(p: Project, lib: Bool) -> Result[graph.Graph, String] / {IO, Mut} =
+  a.report(graph.load_project_with(p.ws, if lib { .RootLib } else { .RootEntry }, .None, p.resolved))
+
+fn checked(p: Project, lib: Bool) -> Result[checker.CheckedProject, String] / {IO, Mut} {
+  let g = load_project_graph(p, lib)?
+  a.report(checker.check_project(g, if lib { .EvalMode } else { .CliMode }, "main"))
+}
+
+fn lower_shared(cp: checker.CheckedProject, lib_mode: Bool,
+                frags: MutMap[String, codec.Fragment]) -> Result[Unit, String] / Mut {
+  let mods = MutList[(String, codec.Fragment)].new()
+  let mut i = 0
+  while i < cp.cp_modules.len {
+    let cm = cp.cp_modules[i]
+    let id = link.module_id(cm)
+    let frag = match frags.get(id) {
+      .Some(hit) => hit,
+      .None => {
+        let f = link.lower_module(cm)?
+        ignore(frags.insert(id, f))
+        f
+      }
+    }
+    mods.push((id, frag))
+    i = i + 1
+  }
+  let entry_name = if lib_mode { "" } else { cp.cp_entry_symbol }
+  let entry_mode: ir.EntryMode = if lib_mode { .EvalMode } else {
+    match cp.cp_entry_mode { .EvalMode => .EvalMode, .CliMode => .CliMode }
+  }
+  let cli_ret: Option[ir.CliRet] = if lib_mode { .None } else {
+    match cp.cp_cli_ret {
+      .None => .None,
+      .Some(.CliUnit) => .Some(.CliUnit),
+      .Some(.CliInt) => .Some(.CliInt),
+      .Some(.CliResultUnitString) => .Some(.CliResultUnitString)
+    }
+  }
+  ignore(link.link_modules(entry_name, entry_mode, cli_ret, mods.snapshot())?)
+  .Ok(unit)
+}
+
+pub fn cmd_check(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--lib", "--bin", "--tests", "--all", "--locked", "--offline", "--frozen"], ["--project"], 0)?.flags
+  let dev = f.contains("--tests") || f.contains("--all")
+  let p = project(f, dev)?
+  let all = f.contains("--all") || (!dev && !f.contains("--lib") && !f.contains("--bin"))
+  let lib = (all || f.contains("--lib")) && p.targets.has_lib
+  let bin = (all || f.contains("--bin")) && p.targets.has_bin
+  if f.contains("--lib") && !lib { return .Err("E_NO_ENTRY: library module not found: ${p.targets.lib_file}") }
+  if f.contains("--bin") && !bin { return .Err("E_NO_ENTRY: executable module not found: ${p.targets.entry_file}") }
+  if !lib && !bin && !dev { return .Err("E_NO_ENTRY: no library or executable entry found (add src/lib.keel or src/main.keel)") }
+  let shared_mods = MutMap[String, (checker.CheckedModule, cap.CallGraph)].new()
+  let shared_frags = MutMap[String, codec.Fragment].new()
+  if lib {
+    let g = load_project_graph(p, true)?
+    let cp = a.report(checker.check_project_shared(g, .EvalMode, "main", shared_mods))?
+    lower_shared(cp, true, shared_frags)?
+    io.println("[OK] lib ${p.info.name} checks cleanly")?
+  }
+  if bin {
+    let g = load_project_graph(p, false)?
+    let cp = a.report(checker.check_project_shared(g, .CliMode, "main", shared_mods))?
+    lower_shared(cp, false, shared_frags)?
+    io.println("[OK] bin ${p.info.name} checks cleanly")?
+  }
+  if dev {
+    let files = tests.discover_test_files(p.ws, path.join(p.ws, p.info.src_dir))?
+    let mut i = 0
+    while i < files.len {
+      let (file, integration) = files[i]
+      ignore(tests.load_and_validate(p.ws, p.resolved, file, integration)?)
+      io.println("[OK] tests ${file}")?
+      i = i + 1
+    }
+  }
+  .Ok(unit)
+}
+
+pub fn cmd_build(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--wasm", "--release", "--debug", "--opt", "--no-opt", "--verify-opt", "--verify-cache", "--no-cache",
+    "--locked", "--offline", "--frozen"], ["-o", "--project", "--arch", "--build-cache"], 0)?.flags
+  let arch = legacy.arch(f)?
+  let p = project(f, false)?
+  let policy = legacy.policy(f)?
+  if p.targets.has_bin {
+    let debug = f.contains("--debug")
+    let wasm = f.contains("--wasm")
+    let dir = path.join(p.ws, if debug { "target/debug" } else if f.contains("--release") { "target/release" } else { "target" })
+    let ext = if wasm { ".wasm" } else if io.platform().0 == "windows" { ".exe" } else { "" }
+    let output = a.value(f.get("-o"), path.join(dir, p.info.name.concat(ext)))
+    a.report(cache.mkdir_p(path.dirname(output)))?
+    if wasm {
+      let cp = checked(p, false)?
+      let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+      io.write_file_bytes(output, wc.compile(v)?)?
+    } else {
+      let g = load_project_graph(p, false)?
+      ignore(build.build_project_graph(policy, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)), f.contains("--verify-opt"),
+        debug, arch, lc.default_runtime_dir()?, output, g)?)
+    }
+    return io.println("built ${p.info.name} -> ${output}")
+  }
+  if p.targets.has_lib {
+    if f.contains("--wasm") {
+      ignore(ir_source.lower_lib_project(checked(p, true)?)?)
+    } else {
+      ignore(build.lower_and_link_cached(policy, true, checked(p, true)?)?)
+    }
+    return io.println("checked library ${p.info.name} v${p.info.version}")
+  }
+  .Err("E_NO_ENTRY: nothing to build (add src/main.keel or src/lib.keel)")
+}
+
+pub fn cmd_run(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  let (args, user) = a.split(argv)
+  let o = a.parse(args, ["--wasm", "--eval", "--release", "--debug", "--opt", "--no-opt", "--verify-opt", "--verify-cache", "--no-cache",
+    "--locked", "--offline", "--frozen"], ["--project", "--build-cache"], 0)?
+  let f = o.flags
+  let p = project(f, false)?
+  if !p.targets.has_bin {
+    return .Err("package ${p.info.name} is a library without an executable entry; run 'keel test' or add src/main.keel")
+  }
+  if o.engine == "--eval" {
+    let cp = checked(p, false)?
+    let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+    return await legacy.evaluate(v, user)
+  }
+  if o.engine == "--wasm" {
+    let cp = checked(p, false)?
+    let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+    return legacy.run_wasm_verified(v, user, true)
+  }
+  let g = load_project_graph(p, false)?
+  .Ok(build.run_project_graph_live(legacy.policy(f)?, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)),
+    f.contains("--verify-opt"), f.contains("--debug"), user, lc.default_runtime_dir()?, g)?.0)
+}
+
+pub fn cmd_test(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  let (args, _) = a.split(argv)
+  let o = a.parse(args, ["--unit", "--integration", "--native", "--wasm", "--eval", "--debug", "--verify-cache",
+    "--no-cache", "--locked", "--offline", "--frozen"], ["--project", "--filter", "--build-cache"], 0)?
+  let f = o.flags
+  let ws = pkg.resolve_project(f.get("--project"))?
+  let resolved = synced(ws, f, true)?
+  let policy = legacy.policy(f)?
+  let runtime = if o.engine == "--eval" || o.engine == "--wasm" { "" } else { lc.default_runtime_dir()? }
+  await tests.run_tests(ws, resolved, o.engine, f.get("--filter"), f.contains("--unit"),
+    f.contains("--integration"), f.contains("--debug"), policy, legacy.verify_cache(f), runtime)
+}
+
+pub fn dispatch(args: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  if args.len == 0 { io.println(legacy.usage)?; return .Ok(0) }
+  let rest = args[1..<args.len]
+  match args[0] {
+    "new" => scaffold.cmd_new(rest)?,
+    "init" => scaffold.cmd_init(rest)?,
+    "pkg" => scaffold.cmd_pkg(rest)?,
+    "add" => pkg.cmd_add(rest)?,
+    "remove" => pkg.cmd_remove(rest)?,
+    "lock" => pkg.cmd_lock(rest)?,
+    "fetch" => pkg.cmd_fetch(rest)?,
+    "update" => pkg.cmd_update(rest)?,
+    "deps" => pkg.cmd_deps(rest)?,
+    "tree" => pkg.cmd_deps(rest)?,
+    "override" => pkg.cmd_override(rest)?,
+    "cache" => pkg.cmd_cache(rest)?,
+    "release-check" => { let result = await pkg.cmd_release_check(rest); result? },
+    "check" => cmd_check(rest)?,
+    "build" => cmd_build(rest)?,
+    "run" => return await cmd_run(rest),
+    "test" => return await cmd_test(rest),
+    "lsp" => {
+      if rest.len != 0 { return .Err("keel lsp does not accept extra arguments") }
+      let srv = lsp.create()
+      pm.install_frozen_loader(a.allow_local_git(), cache.resolve_cache_root, loader => lsp_db.set_frozen_loader(lsp.get_db(srv), loader))
+      return .Ok(lsp.run_stdio_with(srv))
+    },
+    "help" => io.println(help_text)?,
+    "version" => io.println(version)?,
+    "-v" if rest.len == 0 => io.println(version)?,
+    "--version" if rest.len == 0 => io.println(version)?,
+    "-h" if rest.len == 0 => io.println(legacy.usage)?,
+    "--help" if rest.len == 0 => io.println(legacy.usage)?,
+    _ => return await legacy.run(args)
+  }
+  .Ok(0)
+}

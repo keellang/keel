@@ -1,0 +1,679 @@
+package keel_compiler version "1.0.0"
+module eval.eval_machine
+
+import module support.diag
+import module ir.ir
+import module ir.ir_rules as rules
+import module ir.ir_validate as validator
+import module eval.eval_value as v
+import module eval.eval_scalar as scalar
+import module eval.eval_collection as col
+import module eval.eval_key as key
+import module eval.eval_scheduler as sched
+import module eval.eval_host as host
+
+// Only validated programs enter the machine. Resolve block labels once, before
+// either initializer evaluation or execution of the entry point.
+record Code(entry: Int, effects: List[String], params: List[ir.IrTy], blocks: Map[Int, ir.Block])
+record Image(functions: Map[String, Code], schemas: Map[String, ir.Schema],
+             initializers: List[(String, String)])
+
+fn load(verified: validator.Verified) -> Image / Mut {
+  let p = validator.program(verified)
+  let funcs = Map[String, Code].build { out =>
+    p.functions.for_each(f => {
+      let blocks = Map[Int, ir.Block].build { table =>
+        f.blocks.for_each(b => ignore(table.insert(b.label, b)))
+      }
+      ignore(out.insert(f.name, Code(f.entry, f.effects, f.params, blocks)))
+    })
+  }
+  let schemas = Map[String, ir.Schema].build { out =>
+    p.schemas.for_each(pair => ignore(out.insert(pair.0, ir.schema_body(pair.1))))
+  }
+  Image(funcs, schemas, p.consts)
+}
+
+fn need[T](o: Option[T]) -> T / {} = match o {
+  .Some(x) => x, .None => v.invalid("missing binding")
+}
+
+fn literal(x: ir.Literal) -> v.Value / {} = match x {
+  .LUnit => .VUnit, .LBool(b) => .VBool(b), .LInt(n) => .VInt(n),
+  .LFloat(bits) => v.float_literal(bits), .LRune(n) => .VRune(n),
+  .LString(s) => .VString(s), .LBytes(b) => .VBytes(b)
+}
+
+fn construct(image: Image, name: String, xs: List[v.Value]) -> v.Value / Mut {
+  let schema = need(image.schemas.get(name))
+  let fields = rules.fields(schema)
+  let pairs = List[(String, v.Value)].build { out =>
+    let mut j = 0
+    while j < fields.len {
+      out.push((fields[j].field, xs[j]))
+      j = j + 1
+    }
+  }
+  match schema {
+    .Class(_) => .VClass(name, v.Cell(pairs)), .Record(_) => .VRecord(name, pairs),
+    _ => v.invalid("Construct")
+  }
+}
+
+fn copied(names: List[String], xs: List[v.Value]) -> v.Value / Mut = match xs[0] {
+  .VRecord(owner, fields) => {
+    let mut result = fields
+    let mut j = 0
+    while j < names.len {
+      result = col.replace_field(result, names[j], xs[j + 1])
+      j = j + 1
+    }
+    .VRecord(owner, result)
+  },
+  _ => v.invalid("Copy")
+}
+
+fn tag(x: v.Value) -> String / {} = match x {
+  .VVariant(_, t, _) => t, _ => v.invalid("variant tag")
+}
+
+enum Guard { Cleanup(cb: v.Value), Handler(label: Int) }
+record Iteration(recv: v.Value, version: Int, items: MutList[v.Value], cb: v.Value,
+                 mapped: Option[MutList[v.Value]])
+enum ReduceStep { Right(lo: Int, len: Int), Combine(left: v.Value) }
+record ReduceCtx(items: MutList[v.Value], cb: v.Value, pending: MutList[ReduceStep])
+enum Continuation {
+  Store, Init(name: String), Discard, Unwind(primary: v.EvalFailure),
+  Unlock(guard: v.Value), ScopeExit, NextItem(it: Iteration, index: Int),
+  ReduceResume(ctx: ReduceCtx)
+}
+
+// The PC already points past a suspended instruction. Only its successful
+// continuation binds dst. Failure unwinds this same frame, even after a yield.
+class Frame(code: Code, depth: Int, after: Continuation,
+            mut block: ir.Block, mut pc: Int, mut at: diag.Span,
+            mut env: MutMap[Int, v.Value], guards: MutList[Guard])
+
+enum Control {
+  Step, Accept(result: Result[v.Value, v.EvalFailure]),
+  Exit(result: Result[v.Value, v.EvalFailure]),
+  Invoke(name: String, args: List[v.Value], at: diag.Span, depth: Int, after: Continuation),
+  HostCall(at: diag.Span, op: String, args: List[v.Value]),
+  NetCall(at: diag.Span, op: String, args: List[v.Value]),
+  Parked
+}
+
+record Constants(cache: MutMap[String, v.Value], active: MutSet[String])
+class Machine(image: Image, consts: Constants, trace_log: MutList[String],
+              scheduler: sched.Scheduler, max_depth: Int, bounded: Bool,
+              mut fuel: Int, mut fatal: Option[v.EvalFailure])
+
+fn machine(image: Image, consts: Constants, bounded: Bool, depth: Int) -> Machine / Mut =
+  Machine(image, consts, MutList[String].new(), sched.new_scheduler(diag.no_span()),
+          depth, bounded, 10000, .None)
+
+// Budget exhaustion, a cycle or a bad entry is a diagnostic outside the guest
+// exception system. A recover handler cannot consume it or obtain extra fuel.
+fn reject(m: Machine, at: diag.Span, msg: String) -> Control / Mut {
+  let failure = v.failure(at, msg)
+  m.fatal = .Some(failure)
+  .Exit(.Err(failure))
+}
+
+fn read_args(f: Frame, ids: List[Int]) -> List[v.Value] / Mut =
+  ids.map(id => need(f.env.get(id)))
+
+fn enter(f: Frame, label: Int, args: List[v.Value]) -> Unit / Mut {
+  let b = need(f.code.blocks.get(label))
+  f.block = b
+  f.pc = 0
+  let mut j = 0
+  while j < b.params.len {
+    ignore(f.env.insert(b.params[j].0, args[j]))
+    j = j + 1
+  }
+}
+
+fn jump(f: Frame, edge: ir.Edge) -> Control / Mut {
+  // Evaluate all sources before rebinding any block parameter.
+  enter(f, edge.label, read_args(f, edge.args))
+  .Step
+}
+
+fn terminate(f: Frame) -> Control / Mut = match f.block.term {
+  .Goto(edge) => jump(f, edge),
+  .Branch(id, yes, no) => match need(f.env.get(id)) {
+    .VBool(b) => jump(f, if b { yes } else { no }), _ => v.invalid("Branch")
+  },
+  .SwitchTag(id, cases, fallback) => {
+    let t = tag(need(f.env.get(id)))
+    jump(f, match rules.assoc(cases, t) { .Some(e) => e, .None => fallback })
+  },
+  .Return(id) => .Exit(.Ok(need(f.env.get(id)))),
+  .TailSelf(ids) => {
+    let inputs = read_args(f, ids)
+    f.env = MutMap[Int, v.Value].new()
+    enter(f, f.code.entry, inputs)
+    .Step
+  },
+  .Unreachable => v.invalid("unreachable terminator")
+}
+
+fn value(x: v.Value) -> Control / {} = .Accept(.Ok(x))
+
+fn invoke(cb: v.Value, xs: List[v.Value], at: diag.Span, depth: Int, after: Continuation) -> Control / {} =
+  match cb {
+    .VClosure(name, captures) => .Invoke(name, rules.concat(captures, xs), at, depth, after),
+    _ => v.invalid("expected closure")
+  }
+
+fn action(a: sched.Action, f: Frame) -> Control / Mut = match a {
+  .ReturnVal(x) => value(x), .RaiseFailure(e) => .Accept(.Err(e)),
+  .Parked => .Parked,
+  .WithLock(cb, guard) => invoke(cb, [guard], f.at, f.depth + 1, .Unlock(guard))
+}
+
+fn version(x: v.Value) -> Int / Mut = match x {
+  .VMutable(obj) => obj.version, _ => 0
+}
+
+fn advance(f: Frame, it: Iteration, index: Int) -> Control / Mut {
+  if index == it.items.len {
+    return match it.mapped { .None => value(.VUnit), .Some(items) => value(.VList(items)) }
+  }
+  invoke(it.cb, [it.items[index]], f.at, f.depth + 1, .NextItem(it, index))
+}
+
+fn iterate(f: Frame, recv: v.Value, cb: v.Value, mapping: Bool) -> Control / Mut =
+  match col.contents(recv) {
+    .VList(xs) => {
+      let out: Option[MutList[v.Value]] = if mapping { .Some(MutList[v.Value].new()) } else { .None }
+      advance(f, Iteration(recv, version(recv), xs, cb, out), 0)
+    },
+    _ => v.invalid("list iteration")
+  }
+
+fn reduce_step(f: Frame, ctx: ReduceCtx, start: Int, count: Int) -> Control / Mut {
+  let mut i = start
+  let mut len = count
+  while len > 1 {
+    let n = len / 2
+    ctx.pending.push(.Right(i + n, len - n))
+    len = n
+  }
+  reduce_deliver(f, ctx, ctx.items[i])
+}
+
+fn reduce_deliver(f: Frame, ctx: ReduceCtx, val: v.Value) -> Control / Mut =
+  match ctx.pending.pop() {
+    .None => value(v.some(val)),
+    .Some(.Right(lo, len)) => {
+      ctx.pending.push(.Combine(val))
+      reduce_step(f, ctx, lo, len)
+    },
+    .Some(.Combine(left)) => invoke(ctx.cb, [left, val], f.at, f.depth + 1, .ReduceResume(ctx))
+  }
+
+fn reduce_start(f: Frame, items: MutList[v.Value], cb: v.Value) -> Control / Mut {
+  if items.len == 0 { return value(v.none()) }
+  let ctx = ReduceCtx(items, cb, MutList[ReduceStep].new())
+  reduce_step(f, ctx, 0, items.len)
+}
+
+fn unwind(f: Frame, failure: v.EvalFailure) -> Control / Mut = match f.guards.pop() {
+  .None => .Exit(.Err(failure)),
+  .Some(.Handler(label)) => {
+    enter(f, label, [.VFailure(failure)])
+    .Step
+  },
+  .Some(.Cleanup(cb)) => invoke(cb, [], failure.at, f.depth, .Unwind(failure))
+}
+
+fn resume(m: Machine, f: Frame, after: Continuation, result: Result[v.Value, v.EvalFailure]) -> Control / Mut =
+  match after {
+    .Store => .Accept(result),
+    .Init(name) => {
+      ignore(m.consts.active.remove(name))
+      match result {
+        .Ok(x) => ignore(m.consts.cache.insert(name, x)), .Err(_) => unit
+      }
+      .Accept(result)
+    },
+    .Discard => match result { .Ok(_) => value(.VUnit), .Err(e) => .Accept(.Err(e)) },
+    .Unwind(primary) => {
+      let combined = match result {
+        .Ok(_) => primary,
+        .Err(secondary) => {
+          let extra = rules.concat([(secondary.primary, secondary.at)], secondary.suppressed)
+          primary.copy(suppressed = rules.concat(primary.suppressed, extra))
+        }
+      }
+      unwind(f, combined)
+    },
+    .Unlock(guard) => {
+      sched.unlock(guard, match result { .Ok(_) => false, .Err(_) => true })
+      .Accept(result)
+    },
+    .ScopeExit => action(sched.leave_scope(m.scheduler, result), f),
+    .NextItem(it, j) => match result {
+      .Err(e) => .Accept(.Err(e)),
+      .Ok(x) => {
+        if version(it.recv) != it.version {
+          return .Accept(.Err(v.failure(f.at, "collection modified during iteration")))
+        }
+        match it.mapped { .Some(out) => out.push(x), .None => unit }
+        advance(f, it, j + 1)
+      }
+    },
+    .ReduceResume(ctx) => match result {
+      .Err(e) => .Accept(.Err(e)),
+      .Ok(acc) => reduce_deliver(f, ctx, acc)
+    }
+  }
+
+fn const_get(m: Machine, f: Frame, name: String) -> Control / Mut =
+  match m.consts.cache.get(name) {
+    .Some(x) => value(x),
+    .None => {
+      if !m.bounded { return reject(m, f.at, "missing constant ".concat(name)) }
+      if !m.consts.active.insert(name) { return reject(m, f.at, "cyclic constant ".concat(name)) }
+      let init = need(rules.assoc(m.image.initializers, name))
+      .Invoke(init, [], f.at, f.depth + 1, .Init(name))
+    }
+  }
+
+// Hashable and Eq have pure callbacks. Re-enter this same
+// machine with a local stack, sharing the constant cache, depth and step budget.
+fn apply_pure(m: Machine, f: Frame, cb: v.Value, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / Mut {
+  let stack = MutList[Frame].new()
+  match drive(m, stack, invoke(cb, args, f.at, f.depth + 1, .Store)) {
+    .Exit(result) => result, _ => v.invalid("suspended pure callback")
+  }
+}
+
+fn equal(m: Machine, f: Frame, as_key: Bool, a: v.Value, b: v.Value, positive: Bool) -> Control / Mut =
+  match key.compare_value((cb, args) => apply_pure(m, f, cb, args), as_key, a, b) {
+    .Ok(same) => value(.VBool(same == positive)), .Err(e) => .Accept(.Err(e))
+  }
+
+fn call_witness(m: Machine, f: Frame, method_name: String, xs: List[v.Value]) -> Control / Mut =
+  match xs[0] {
+    .VEvidence(owner, deps) => {
+      let target = "${owner}.${method_name}"
+      if m.image.functions.contains(target) {
+        return .Invoke(target, rules.concat(deps, xs[1..<xs.len]), f.at, f.depth + 1, .Store)
+      }
+      match method_name {
+        "show" => value(scalar.scalar_string(xs[1])),
+        "eq" => equal(m, f, true, xs[1], xs[2], true),
+        "hash" => match xs[2] {
+          .VHashState(state) =>
+            match key.hash((cb, args) => apply_pure(m, f, cb, args), state.value, xs[1]) {
+              .Ok(h) => { state.value = h; value(.VUnit) },
+              .Err(e) => .Accept(.Err(e))
+            },
+          _ => v.invalid(target)
+        },
+        _ => v.invalid(target)
+      }
+    },
+    _ => v.invalid(method_name)
+  }
+
+fn slice_op(at: diag.Span, op: String, xs: List[v.Value]) -> Control / Mut {
+  if op == "write_int" || op == "write_bytes" {
+    match xs[0] {
+      .VHashState(state) => {
+        state.value = match xs[1] {
+          .VInt(n) => key.write_int(state.value, n), .VBytes(b) => key.write_view(state.value, b),
+          _ => v.invalid(op)
+        }
+      },
+      _ => v.invalid(op)
+    }
+    return value(.VUnit)
+  }
+  .Accept(col.string_op(at, op, xs))
+}
+
+fn instruction(m: Machine, f: Frame, i: ir.Instr, xs: List[v.Value]) -> Control / Mut {
+  let at = i.at
+  let sc = m.scheduler
+  match i.op {
+    .Lit(x) => value(literal(x)),
+    .ConstGet(name) => const_get(m, f, name),
+    .Unary(op) => .Accept(scalar.unary(at, op, xs)),
+    .Binary(op) if op == "==" || op == "!=" => equal(m, f, false, xs[0], xs[1], op == "=="),
+    .Binary(op) => .Accept(scalar.binary(at, op, xs)),
+    .IoOp(op) => {
+      if m.bounded { return reject(m, at, "IO operation io.${op} is not allowed in constant evaluation") }
+      .HostCall(at, op, xs)
+    },
+    .AsyncIoOp(op) => {
+      if m.bounded { return reject(m, at, "async IO operation net.${op} is not allowed in constant evaluation") }
+      match sched.take_cancel(sc) {
+        .Some(e) => .Accept(.Err(e)),
+        .None =>
+          if op == "sleep_ms" && v.int_arg(xs[0]) == 0 {
+            action(sched.yield_task(sc, v.ok(.VUnit)), f)
+          } else {
+            .NetCall(at, op, xs)
+          }
+      }
+    },
+    .IntOp(op) => .Accept(scalar.member(at, op, xs)),
+    .StringOp("show") => value(scalar.scalar_string(xs[0])),
+    .StringOp(op) => .Accept(col.string_op(at, op, xs)),
+    .TupleMake => value(.VTuple(xs)),
+    .TupleGet(j) => match xs[0] {
+      .VTuple(items) => value(items[j]), _ => v.invalid("TupleGet")
+    },
+    .Construct(name) => value(construct(m.image, name, xs)),
+    .FieldGet(name) => .Accept(col.field(at, name, xs[0])),
+    .FieldSet(name) => value(col.set_field(name, xs[0], xs[1])),
+    .Copy(names) => value(copied(names, xs)),
+    .Variant(owner, t) => value(.VVariant(owner, t, xs)),
+    .TagIs(t) => value(.VBool(tag(xs[0]) == t)),
+    .Payload(j) => match xs[0] {
+      .VVariant(_, _, items) => value(items[j]), _ => v.invalid("Payload")
+    },
+    .ListMake => value(v.list(xs)),
+    .Index => .Accept(col.subscript(at, xs[0], xs[1])),
+    .CollectionNew => value(col.create(i.ty)),
+    .CollectionOp(op) if op == "map" || op == "for_each" => iterate(f, xs[0], xs[1], op == "map"),
+    .CollectionOp(op) => .Accept(col.member(at, (cb, args) => apply_pure(m, f, cb, args), op, xs)),
+    .BuilderNew => value(col.builder(i.ty, xs)),
+    .BuilderOp(op) => .Accept(col.member(at, (cb, args) => apply_pure(m, f, cb, args), op, xs)),
+    .BuilderFreeze => value(col.freeze(xs[0])),
+    .SliceBorrow => match xs[1] {
+      .VRange(a, b, incl) => match col.slice(at, col.as_view(xs[0]), a, b, incl) {
+        .Ok(bytes) => value(.VSlice(bytes)), .Err(e) => .Accept(.Err(e))
+      },
+      _ => v.invalid("SliceBorrow")
+    },
+    .SliceOp(op) => slice_op(at, op, xs),
+    .CellNew => value(.VCell(v.Cell(xs[0]))),
+    .CellGet => match xs[0] { .VCell(cell) => value(cell.value), _ => v.invalid("CellGet") },
+    .CellSet => match xs[0] {
+      .VCell(cell) => { cell.value = xs[1]; value(.VUnit) }, _ => v.invalid("CellSet")
+    },
+    .ClosureMake(name) => value(.VClosure(name, xs)),
+    .CallDirect(name) => .Invoke(name, xs, at, f.depth + 1, .Store),
+    .CallIndirect => invoke(xs[0], xs[1..<xs.len], at, f.depth + 1, .Store),
+    .EvidenceMake(name) => value(.VEvidence(name, xs)),
+    .CallWitness(method_name) => call_witness(m, f, method_name, xs),
+    .DeferPush => { f.guards.push(.Cleanup(xs[0])); value(.VUnit) },
+    .DeferRun => match f.guards.pop() {
+      .Some(.Cleanup(cb)) => invoke(cb, [], at, f.depth, .Discard),
+      _ => v.invalid("DeferRun")
+    },
+    .RecoverEnter(label) => { f.guards.push(.Handler(label)); value(.VUnit) },
+    .RecoverExit => match f.guards.pop() {
+      .Some(.Handler(_)) => value(.VUnit), _ => v.invalid("RecoverExit")
+    },
+    .Panic => match xs[0] {
+      .VString(msg) => .Accept(.Err(v.failure(at, msg))), _ => v.invalid("Panic")
+    },
+    .Trace => match xs[0] {
+      .VString(msg) => { m.trace_log.push(msg); value(.VUnit) }, _ => v.invalid("Trace")
+    },
+    .RefEq => match (xs[0], xs[1]) {
+      (.VClass(_, a), .VClass(_, b)) => value(.VBool(ref_eq(a, b))),
+      (.VMutable(a), .VMutable(b)) => value(.VBool(ref_eq(a, b))),
+      _ => v.invalid("RefEq")
+    },
+    .AtomicOp(op) => action(sched.atomic_op(at, op, xs), f),
+    .MutexOp(op) => action(sched.mutex_op(at, op, xs), f),
+    .ChannelOp(op) => action(sched.channel_op(sc, at, op, xs), f),
+    .TaskOp(op) => action(sched.task_op(sc, at, op, xs), f),
+    .AsyncSpawn => value(sched.spawn(sc, at, xs[0])),
+    .AsyncAwait => action(sched.yield_task(sc, xs[0]), f),
+    .AsyncScope => match xs[0] {
+      .VClosure(name, captures) => {
+        let scope = sched.enter_scope(sc, at)
+        let args = if need(m.image.functions.get(name)).params.len == captures.len {
+          captures
+        } else { rules.append(captures, scope) }
+        .Invoke(name, args, at, f.depth + 1, .ScopeExit)
+      },
+      _ => v.invalid("AsyncScope")
+    },
+    .ParMap => iterate(f, xs[0], xs[1], true),
+    .ParReduce => match xs[0] {
+      .VList(items) => reduce_start(f, items, xs[1]),
+      _ => v.invalid("ParReduce")
+    }
+  }
+}
+
+fn top(stack: MutList[Frame]) -> Frame / Mut = stack[stack.len - 1]
+
+fn drive(m: Machine, stack: MutList[Frame], initial: Control) -> Control / Mut {
+  let mut next = initial
+  loop {
+    match m.fatal { .Some(e) => return .Exit(.Err(e)), .None => unit }
+    match next {
+      .Invoke(name, args, at, depth, after) => {
+        if depth > m.max_depth {
+          if m.bounded { return reject(m, at, "constant evaluation call depth budget exceeded") }
+          let err = v.failure(at, "stack overflow")
+          if stack.len == 0 { return .Exit(.Err(err)) }
+          next = resume(m, top(stack), after, .Err(err))
+        } else {
+          let code = match m.image.functions.get(name) {
+            .Some(c) => c, .None => return reject(m, at, "unknown function ".concat(name))
+          }
+          if args.len != code.params.len {
+            return reject(m, at, "wrong number of arguments for ".concat(name))
+          }
+          let f = Frame(code, depth, after, need(code.blocks.get(code.entry)), 0, at,
+                        MutMap[Int, v.Value].new(), MutList[Guard].new())
+          stack.push(f)
+          enter(f, code.entry, args)
+          next = .Step
+        }
+      },
+      .Step => {
+        let f = top(stack)
+        let code = f.block.code
+        if f.pc < code.len { f.at = code[f.pc].at }
+        if m.bounded {
+          if m.fuel == 0 { return reject(m, f.at, "constant evaluation step budget exceeded") }
+          m.fuel = m.fuel - 1
+        }
+        if f.pc == code.len {
+          next = terminate(f)
+        } else {
+          let i = code[f.pc]
+          f.pc = f.pc + 1
+          next = instruction(m, f, i, read_args(f, i.args))
+        }
+      },
+      .Accept(result) => {
+        if stack.len == 0 { return .Exit(result) }
+        let f = top(stack)
+        match result {
+          .Ok(x) => {
+            ignore(f.env.insert(f.block.code[f.pc - 1].dst, x))
+            next = .Step
+          },
+          .Err(e) => next = unwind(f, e)
+        }
+      },
+      .Exit(result) => {
+        let f = need(stack.pop())
+        if stack.len == 0 { return next }
+        next = resume(m, top(stack), f.after, result)
+      },
+      .HostCall(_, _, _) => return next,
+      .NetCall(_, _, _) => return next,
+      .Parked => return next
+    }
+  }
+}
+
+fn constants() -> Constants / Mut =
+  Constants(MutMap[String, v.Value].new(), MutSet[String].new())
+
+fn initializer(image: Image, consts: Constants, target: String,
+               name: Option[String]) -> Result[v.Value, v.EvalFailure] / Mut {
+  let m = machine(image, consts, true, 64)
+  match name { .Some(n) => ignore(consts.active.insert(n)), .None => unit }
+  let initial = Control.Invoke(target, [], diag.no_span(), 1, .Store)
+  let result = match drive(m, MutList[Frame].new(), initial) {
+    .Exit(r) => r, _ => v.invalid("suspended initializer")
+  }
+  match name {
+    .None => result,
+    .Some(n) => {
+      ignore(consts.active.remove(n))
+      match result {
+        .Ok(x) => { ignore(consts.cache.insert(n, x)); .Ok(x) },
+        .Err(e) => match m.fatal {
+          .Some(_) => .Err(e),
+          .None => .Err(v.failure(e.at, "constant ${n} panicked: ${e.primary}"))
+        }
+      }
+    }
+  }
+}
+
+pub fn eval_const(verified: validator.Verified, target: String) -> Result[v.Value, String] / Mut {
+  let image = load(verified)
+  let code = match image.functions.get(target) {
+    .Some(fn_code) => fn_code, .None => return .Err("unknown function ".concat(target))
+  }
+  if code.params.len != 0 || code.effects.len != 0 {
+    return .Err("constant evaluation requires a pure initializer with zero arguments")
+  }
+  let mut name: Option[String] = .None
+  image.initializers.for_each(pair => { if pair.1 == target { name = .Some(pair.0) } })
+  match initializer(image, constants(), target, name) {
+    .Ok(x) => .Ok(x), .Err(e) => .Err(e.primary)
+  }
+}
+
+fn eval_consts(image: Image) -> Result[Constants, v.EvalFailure] / Mut {
+  let consts = constants()
+  let mut i = 0
+  while i < image.initializers.len {
+    let (name, target) = image.initializers[i]
+    if !consts.cache.contains(name) {
+      ignore(initializer(image, consts, target, .Some(name))?)
+    }
+    i = i + 1
+  }
+  .Ok(consts)
+}
+
+// IR exposes a lock token only to the generated defer. Keep the host callback
+// alive until that cleanup executes, on both normal and exceptional paths.
+// The checker disallows suspension in a file lock body.
+fn sync_io(m: Machine, h: host.Host, stack: MutList[Frame], request: Control, level: Int) -> Control / {IO, Mut} {
+  match request {
+    .HostCall(_, "file_lock", args) => {
+      let path = match args[0] { .VString(s) => s, _ => v.invalid("file_lock") }
+      let token = level + 1
+      let locked = io.with_file_lock(path, () => {
+        let mut next = value(v.ok(.VInt(token)))
+        loop {
+          let event = drive(m, stack, next)
+          match event {
+            .HostCall(_, "file_unlock", xs) => match xs[0] {
+              .VInt(n) if n == token => break value(v.ok(.VUnit)),
+              _ => v.invalid("file_unlock")
+            },
+            .HostCall(_, _, _) => next = sync_io(m, h, stack, event, token),
+            .Exit(_) => break event,
+            _ => v.invalid("suspension inside file lock")
+          }
+        }
+      })
+      match locked { .Ok(event) => event, .Err(msg) => value(v.err(.VString(msg))) }
+    },
+    .HostCall(at, op, args) => .Accept(host.io_op(m.scheduler.reactor, h, at, op, args)),
+    _ => v.invalid("expected IO request")
+  }
+}
+
+fn run(m: Machine, h: host.Host, entry: String, args: List[String]) -> Result[v.Value, v.EvalFailure] / {Async, IO, Mut} {
+  let sc = m.scheduler
+  let stacks = MutMap[Int, MutList[Frame]].new()
+  let mut stack = MutList[Frame].new()
+  ignore(stacks.insert(0, stack))
+  let mut draining = false
+  let mut inputs: List[v.Value] = []
+  match m.image.functions.get(entry) {
+    .Some(code) if code.params == [ir.IrTy.TList(.TString)] => {
+      inputs = [v.list(args.map(s => v.Value.VString(s)))]
+    },
+    _ => unit
+  }
+  let mut next = Control.Invoke(entry, inputs, diag.no_span(), 1, .Store)
+  loop {
+    let event = drive(m, stack, next)
+    let mut switch_task = false
+    match event {
+      .HostCall(_, _, _) => next = sync_io(m, h, stack, event, 0),
+      .NetCall(at, op, xs) => {
+        let ready = await host.start_async(sc.reactor, sc.current, at, op, xs)
+        match ready {
+          .Some(r) => next = .Accept(r),
+          .None => { ignore(sched.park_net(sc)); switch_task = true }
+        }
+      },
+      .Parked => switch_task = true,
+      .Exit(result) => {
+        if sc.current == 0 && !draining {
+          draining = true
+          match sched.leave_scope(sc, result) {
+            .ReturnVal(x) => sched.finish(sc, .Ok(x)),
+            .RaiseFailure(e) => sched.finish(sc, .Err(e)),
+            .Parked => unit,
+            .WithLock(_, _) => v.invalid("root drain")
+          }
+        } else {
+          ignore(stacks.remove(sc.current))
+          sched.finish(sc, result)
+        }
+        switch_task = true
+      },
+      _ => v.invalid("internal control escaped machine")
+    }
+    while switch_task {
+      match sched.next_task(sc) {
+        .Launch(id, at, cb) => {
+          stack = MutList[Frame].new()
+          ignore(stacks.insert(id, stack))
+          next = invoke(cb, [], at, 1, .Store)
+          switch_task = false
+        },
+        .Resume(id, result) => {
+          stack = need(stacks.get(id))
+          next = .Accept(result)
+          switch_task = false
+        },
+        .Poll(blocking) => {
+          let completed = await host.poll(sc.reactor, blocking)
+          completed.for_each(pair => sched.net_ready(sc, pair.0, pair.1))
+        },
+        .Complete(result) => { await host.destroy(sc.reactor); return result }
+      }
+    }
+  }
+}
+
+pub fn execute(verified: validator.Verified, entry: String, args: List[String], h: host.Host,
+               depth: Int) -> (Result[v.Value, v.EvalFailure], List[String], Option[String]) / {IO, Async, Mut} {
+  let image = load(verified)
+  let consts = match eval_consts(image) {
+    .Ok(cache) => cache, .Err(e) => return (.Err(e), [], .Some("E_CTFE: ${e.primary}"))
+  }
+  let m = machine(image, consts, false, depth)
+  let result = await run(m, h, entry, args)
+  let fatal: Option[String] = match m.fatal {
+    .Some(f) => .Some("E_RUNTIME: ${f.primary}"),
+    .None => .None
+  }
+  (result, m.trace_log.snapshot(), fatal)
+}

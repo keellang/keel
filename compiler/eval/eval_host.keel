@@ -1,0 +1,284 @@
+package keel_compiler version "1.0.0"
+module eval.eval_host
+
+import module support.diag
+import module eval.eval_value as v
+
+// Capturing output must preserve interleaving, byte boundaries and invalid
+// UTF-8. Stdin still belongs to the program being evaluated.
+pub record Host(capture: Bool, output: MutList[(String, Bytes)])
+
+pub fn create(capture: Bool) -> Host / Mut = Host(capture, MutList[(String, Bytes)].new())
+
+fn bytes_arg(x: v.Value) -> Bytes / {} = match x {
+  .VBytes(data) => data, _ => v.invalid("expected Bytes")
+}
+
+fn list_arg(x: v.Value) -> List[v.Value] / {} = match x {
+  .VList(xs) => xs.snapshot(), _ => v.invalid("expected List")
+}
+
+fn opt_string_arg(x: v.Value) -> Option[String] / {} = match x {
+  .VVariant("Option", "None", _) => .None,
+  .VVariant("Option", "Some", args) => .Some(v.string_arg(args[0])),
+  _ => v.invalid("io.run_with")
+}
+
+fn override_arg(x: v.Value) -> (String, Option[String]) / {} = match x {
+  .VTuple(pair) => (v.string_arg(pair[0]), opt_string_arg(pair[1])),
+  _ => v.invalid("io.run_with")
+}
+
+// An OS error is a guest Result.Err, not an evaluator failure.
+fn result[T, e: Effect](raw: Result[T, String], encode: scoped fn(T) -> v.Value / e) -> v.Value / e =
+  match raw {
+    .Ok(x) => v.ok(encode(x)),
+    .Err(code) => v.err(.VString(code))
+  }
+
+fn unit_result(raw: Result[Unit, String]) -> v.Value / {} = result(raw, _ => .VUnit)
+
+fn string_value(s: String) -> v.Value / {} = .VString(s)
+fn bytes_value(data: Bytes) -> v.Value / {} = .VBytes(data)
+fn opt_string(s: Option[String]) -> v.Value / {} = match s {
+  .None => v.none(), .Some(x) => v.some(.VString(x))
+}
+fn string_pair(p: (String, String)) -> v.Value / {} = .VTuple([.VString(p.0), .VString(p.1)])
+fn string_int_pair(p: (String, Int)) -> v.Value / {} = .VTuple([.VString(p.0), .VInt(p.1)])
+fn process(p: (Int, Bytes, Bytes)) -> v.Value / {} = .VTuple([.VInt(p.0), .VBytes(p.1), .VBytes(p.2)])
+
+fn write(h: Host, op: String, x: v.Value) -> v.Value / {IO, Mut} {
+  if h.capture {
+    let data = if op == "write_stdout_bytes" { bytes_arg(x) } else { v.string_arg(x).concat("\n").bytes() }
+    let stream = if op == "eprintln" { "stderr" } else { "stdout" }
+    h.output.push((stream, data))
+    return v.ok(.VUnit)
+  }
+  unit_result(match op {
+    "println" => io.println(v.string_arg(x)),
+    "eprintln" => io.eprintln(v.string_arg(x)),
+    "write_stdout_bytes" => io.write_stdout_bytes(bytes_arg(x)),
+    _ => v.invalid(op)
+  })
+}
+
+// The machine handles the paired IR-only file_lock/file_unlock operations
+// around the callback, so the actual lock stays scoped to io.with_file_lock.
+pub fn io_op(r: Reactor, h: Host, at: diag.Span, op: String,
+    vs: List[v.Value]) -> Result[v.Value, v.EvalFailure] / {IO, Mut} {
+  let value: v.Value = match op {
+    "read_file" => result(io.read_file(v.string_arg(vs[0])), string_value),
+    "write_file" => unit_result(io.write_file(v.string_arg(vs[0]), v.string_arg(vs[1]))),
+    "read_file_bytes" => result(io.read_file_bytes(v.string_arg(vs[0])), bytes_value),
+    "write_file_bytes" => unit_result(io.write_file_bytes(v.string_arg(vs[0]), bytes_arg(vs[1]))),
+    "create_file_excl" => unit_result(io.create_file_excl(v.string_arg(vs[0]), bytes_arg(vs[1]))),
+    "realpath" => result(io.realpath(v.string_arg(vs[0])), string_value),
+    "println" => write(h, op, vs[0]),
+    "eprintln" => write(h, op, vs[0]),
+    "write_stdout_bytes" => write(h, op, vs[0]),
+    "read_stdin" => result(io.read_stdin(), string_value),
+    "read_stdin_line" => result(io.read_stdin_line(), opt_string),
+    "read_stdin_bytes" => result(io.read_stdin_bytes(v.int_arg(vs[0])), bytes_value),
+    "get_env" => result(io.get_env(v.string_arg(vs[0])), opt_string),
+    "all_env" => result(io.all_env(), xs => v.list(xs.map(string_pair))),
+    "executable_path" => result(io.executable_path(), string_value),
+    "platform" => string_pair(io.platform()),
+    "pid" => .VInt(io.pid()),
+    "monotonic_ns" => .VInt(io.monotonic_ns()),
+    "current_dir" => result(io.current_dir(), string_value),
+    "read_dir" => result(io.read_dir(v.string_arg(vs[0])), xs => v.list(xs.map(string_value))),
+    "create_dir" => unit_result(io.create_dir(v.string_arg(vs[0]))),
+    "remove_dir" => unit_result(io.remove_dir(v.string_arg(vs[0]))),
+    "remove_file" => unit_result(io.remove_file(v.string_arg(vs[0]))),
+    "rename" => unit_result(io.rename(v.string_arg(vs[0]), v.string_arg(vs[1]))),
+    "metadata" => result(io.metadata(v.string_arg(vs[0])), string_int_pair),
+    "run" => result(io.run(v.string_arg(vs[0]), list_arg(vs[1]).map(v.string_arg)), process),
+    "run_with" => result(io.run_with(v.string_arg(vs[0]), list_arg(vs[1]).map(v.string_arg),
+      bytes_arg(vs[2]), list_arg(vs[3]).map(override_arg), opt_string_arg(vs[4]), v.int_arg(vs[5])), process),
+    "net_close" => unit_result(release(r, v.int_arg(vs[0]))),
+    "net_shutdown_write" => unit_result(net.shutdown_write(v.int_arg(vs[0]))),
+    "net_local_addr" => result(net.local_addr(v.int_arg(vs[0])), string_int_pair),
+    "net_peer_addr" => result(net.peer_addr(v.int_arg(vs[0])), string_int_pair),
+    "net_tcp_set_nodelay" => match vs[1] {
+      .VBool(b) => unit_result(net.tcp_set_nodelay(v.int_arg(vs[0]), b)),
+      _ => v.invalid(op)
+    },
+    _ => v.invalid("io.".concat(op))
+  }
+  .Ok(value)
+}
+
+// Only plain host arguments cross the spawn boundary. Guest values include
+// aliased cells and closures, so decoding and reconstruction stay on the
+// evaluator task. Host address resolution follows net.* (IP or localhost).
+enum Request {
+  Accept(listener: Int), Connect(host: String, port: Int), Read(stream: Int, count: Int),
+  Write(stream: Int, data: Bytes), Sleep(ms: Int)
+}
+
+pub enum Reply {
+  Accepted(stream: Int, ip: String, port: Int), Connected(stream: Int),
+  Read(data: Bytes), Written(count: Int), Elapsed, Error(code: String)
+}
+
+pub record Waiter(worker: Task[Unit], cancelled: Atomic[Bool])
+pub record Completion(id: Int, reply: Reply, cancelled: Atomic[Bool])
+pub record Reactor(waiting: MutMap[Int, Waiter], events: Channel[Completion], queued: Atomic[Int],
+                   sockets: MutMap[Int, Unit], staged: MutMap[Int, Int], abandoned: MutList[Int])
+
+pub fn create_reactor() -> Reactor / Mut =
+  Reactor(MutMap[Int, Waiter].new(), Channel[Completion].new(), Atomic[Int].new(0),
+          MutMap[Int, Unit].new(), MutMap[Int, Int].new(), MutList[Int].new())
+
+pub fn has_waiters(r: Reactor) -> Bool / Mut = r.waiting.len > 0
+
+fn opened(r: Reactor, owner: Option[Int], h: Int) -> v.Value / Mut {
+  ignore(r.sockets.insert(h, unit))
+  match owner {
+    .Some(id) => ignore(r.staged.insert(id, h)),
+    .None => unit
+  }
+  .VInt(h)
+}
+
+fn release(r: Reactor, h: Int) -> Result[Unit, String] / {IO, Mut} {
+  ignore(r.sockets.remove(h))
+  net.close(h)
+}
+
+// Between a reactor wake and guest dispatch a task can still be cancelled.
+// Only dispatch transfers ownership of a new handle to the guest.
+pub fn deliver(r: Reactor, id: Int) -> Unit / Mut = ignore(r.staged.remove(id))
+
+pub fn cancel(r: Reactor, id: Int) -> Unit / Mut {
+  match r.waiting.remove(id) {
+    .None => match r.staged.remove(id) {
+      .Some(h) => r.abandoned.push(h),
+      .None => unit
+    },
+    .Some(w) => {
+      // An already queued completion must not resume a later wait by this
+      // same guest task. Each registration owns a fresh cancellation flag.
+      w.cancelled.store(true)
+      w.worker.cancel()
+    }
+  }
+}
+
+fn resume(r: Reactor, owner: Option[Int], reply: Reply) -> v.Value / Mut = match reply {
+  .Accepted(h, ip, port) => v.ok(.VTuple([opened(r, owner, h), .VString(ip), .VInt(port)])),
+  .Connected(h) => v.ok(opened(r, owner, h)),
+  .Read(data) => v.ok(.VBytes(data)),
+  .Written(n) => v.ok(.VInt(n)),
+  .Elapsed => v.ok(.VUnit),
+  .Error(code) => v.err(.VString(code))
+}
+
+fn discard(reply: Reply) -> Unit / IO {
+  match reply {
+    .Accepted(h, _, _) => ignore(net.close(h)),
+    .Connected(h) => ignore(net.close(h)),
+    .Read(_) => unit,
+    .Written(_) => unit,
+    .Elapsed => unit,
+    .Error(_) => unit
+  }
+}
+
+pub fn start_async(r: Reactor, id: Int, at: diag.Span, op: String,
+    vs: List[v.Value]) -> Option[Result[v.Value, v.EvalFailure]] / {IO, Async, Mut} {
+  // Creating a listener always completes immediately, even on failure.
+  if op == "tcp_listen" {
+    let raw = await net.tcp_listen(v.string_arg(vs[0]), v.int_arg(vs[1]))
+    return .Some(.Ok(result(raw, h => opened(r, .None, h))))
+  }
+  let request: Request = match op {
+    "tcp_accept" => .Accept(v.int_arg(vs[0])),
+    "tcp_connect" => .Connect(v.string_arg(vs[0]), v.int_arg(vs[1])),
+    "tcp_read" => .Read(v.int_arg(vs[0]), v.int_arg(vs[1])),
+    "tcp_write" => .Write(v.int_arg(vs[0]), bytes_arg(vs[1])),
+    "sleep_ms" => .Sleep(v.int_arg(vs[0])),
+    _ => v.invalid("net.".concat(op))
+  }
+  let immediate = Channel[Reply].new()
+  let claimed = Atomic[Bool].new(false)
+  let cancelled = Atomic[Bool].new(false)
+  let events = r.events
+  let queued = r.queued
+  let worker = await async.spawn {
+    // Await the builtins directly. An extra yield after an accept/connect
+    // would leave a newly acquired handle unowned during cancellation.
+    let reply: Reply = match request {
+      .Accept(h) => match await net.tcp_accept(h) {
+        .Ok(p) => .Accepted(p.0, p.1, p.2), .Err(e) => .Error(e)
+      },
+      .Connect(host, port) => match await net.tcp_connect(host, port) {
+        .Ok(h) => .Connected(h), .Err(e) => .Error(e)
+      },
+      .Read(h, n) => match await net.tcp_read(h, n) {
+        .Ok(data) => .Read(data), .Err(e) => .Error(e)
+      },
+      .Write(h, data) => match await net.tcp_write(h, data) {
+        .Ok(n) => .Written(n), .Err(e) => .Error(e)
+      },
+      .Sleep(ms) => match await net.sleep_ms(ms) {
+        .Ok(_) => .Elapsed, .Err(e) => .Error(e)
+      }
+    }
+    match claimed.compare_exchange(false, true) {
+      .Ok(_) => await immediate.send(reply),
+      .Err(_) => {
+        ignore(queued.fetch_add(1))
+        await events.send(Completion(id, reply, cancelled))
+      }
+    }
+  }
+  // The spawned task gets the first turn. If the OS operation was ready it
+  // claimed the direct reply path. Otherwise park this guest until poll.
+  match claimed.compare_exchange(false, true) {
+    .Ok(_) => {
+      ignore(r.waiting.insert(id, Waiter(worker, cancelled)))
+      .None
+    },
+    .Err(_) => match await immediate.recv() {
+      .Some(reply) => .Some(.Ok(resume(r, .None, reply))),
+      .None => v.invalid("closed network reply channel")
+    }
+  }
+}
+
+pub fn poll(r: Reactor, blocking: Bool) -> List[(Int, Result[v.Value, v.EvalFailure])] / {IO, Async, Mut} {
+  let ready = MutList[(Int, Result[v.Value, v.EvalFailure])].new()
+  while r.abandoned.len > 0 {
+    match r.abandoned.pop() {
+      .Some(h) => ignore(release(r, h)),
+      .None => v.invalid("abandoned socket")
+    }
+  }
+  if !blocking && r.queued.load() == 0 {
+    // Yield to the host reactor even when guest tasks stay runnable.
+    ignore(await net.sleep_ms(0))
+  }
+  while r.queued.load() > 0 || (blocking && ready.len == 0 && has_waiters(r)) {
+    let event = match await r.events.recv() {
+      .Some(x) => x,
+      .None => v.invalid("closed network completion channel")
+    }
+    ignore(r.queued.fetch_add(-1))
+    if event.cancelled.load() {
+      discard(event.reply)
+    } else {
+      ignore(r.waiting.remove(event.id))
+      ready.push((event.id, .Ok(resume(r, .Some(event.id), event.reply))))
+    }
+  }
+  ready.snapshot()
+}
+
+// The outer process may evaluate another program. Match Host_net.destroy
+// even if the guest exited without closing its sockets.
+pub fn destroy(r: Reactor) -> Unit / {IO, Async, Mut} {
+  r.waiting.entries().for_each(p => cancel(r, p.0))
+  if r.queued.load() > 0 { ignore(await poll(r, false)) }
+  r.sockets.entries().for_each(p => ignore(release(r, p.0)))
+}

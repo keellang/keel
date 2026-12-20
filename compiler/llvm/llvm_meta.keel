@@ -1,0 +1,326 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_meta
+
+import module ir.ir
+import module llvm.llvm_abi as abi
+import module support.diag
+
+pub enum Mode { ModeExe, ModeLib(prefix: String) }
+
+pub fn visibility(mode: Mode) -> String / {} = match mode {
+  .ModeExe => "dso_local", .ModeLib(_) => "hidden"
+}
+
+pub record Glue(spans: List[diag.Span], step_syms: List[String], relocs: List[(String, List[Int])])
+
+pub record FnMeta(fn_id: Int, name: String, param_slots: List[Int], slot_count: Int, entry_pc: Int)
+
+// MutMap.entries() follows insertion order. The first encounter determines
+// both the symbol number and its position in the emitted constant pool.
+pub record Meta(
+  root: Option[List[String]], sources: MutMap[String, String],
+  strings: MutMap[Bytes, String],
+  spans: MutMap[(String, Int, Int, Int, Int), Int],
+  slots: MutMap[List[Int], String], arrays: MutMap[List[String], String],
+  schema_ids: MutMap[String, Int], const_ids: MutMap[String, Int], fn_ids: MutMap[String, Int]
+)
+
+fn decode(b: Bytes) -> String / {} = match b.to_string() {
+  .Ok(s) => s, .Err(msg) => panic(msg)
+}
+
+// The manifest display path retains src_dir (often ".") and can mix
+// separators. Preserve an initial empty component for an absolute path.
+fn components(s: String) -> List[String] / {} {
+  let b = s.bytes()
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= b.len {
+      if i == b.len || b[i] == 47 || b[i] == 92 {
+        if i > start || (i == 0 && b.len > 0) {
+          let part = decode(b[start..<i])
+          if part != "." { out.push(part) }
+        }
+        start = i + 1
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn absolute(parts: List[String]) -> Bool / {} =
+  parts.len > 0 && (parts[0] == "" || (parts[0].byte_len() == 2 && parts[0].bytes()[1] == 58))
+
+fn folded(c: Int) -> Int / {} = if c >= 65 && c <= 90 { c + 32 } else { c }
+
+fn same_part(a: String, b: String, win: Bool) -> Bool / {} {
+  if a == b { return true }
+  if !win || a.byte_len() != b.byte_len() { return false }
+  let x = a.bytes()
+  let y = b.bytes()
+  let mut i = 0
+  while i < x.len {
+    if folded(x[i]) != folded(y[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn source_name(root: List[String], source: String) -> String / {} {
+  let path = components(source)
+  if path.len == 0 { return "" }
+  let raw = source.bytes()
+  let win = (path[0] != "" && absolute(path)) ||
+    (raw.len > 1 && (raw[0] == 47 || raw[0] == 92) && raw[1] == raw[0])
+  let mut prefix = 0
+  while prefix < root.len && prefix < path.len && same_part(root[prefix], path[prefix], win) {
+    prefix = prefix + 1
+  }
+  if root.len > 0 && prefix == root.len && prefix < path.len {
+    return path[prefix..<path.len].join("/")
+  }
+  if !absolute(path) { return path.join("/") }
+  // A dependency can be outside the project. Retain std module names,
+  // dropping the installation directory and any other absolute prefix.
+  let mut i = path.len - 2
+  while i >= 0 {
+    if path[i] == "std" { return path[i..<path.len].join("/") }
+    i = i - 1
+  }
+  path[path.len - 1]
+}
+
+fn intern[K: Data](pool: MutMap[K, String], key: K, prefix: String) -> String / Mut =
+  match pool.get(key) {
+    .Some(sym) => sym,
+    .None => {
+      let sym = "${prefix}${pool.len}"
+      ignore(pool.insert(key, sym))
+      sym
+    }
+  }
+
+pub fn intern_bytes(m: Meta, b: Bytes) -> String / Mut = intern(m.strings, b, "@.str.")
+
+pub fn intern_string(m: Meta, s: String) -> String / Mut = intern_bytes(m, s.bytes())
+
+pub fn intern_slots(m: Meta, slots: List[Int]) -> String / Mut =
+  if slots.len == 0 { "null" } else { intern(m.slots, slots, "@.slots.") }
+
+pub fn intern_str_array(m: Meta, items: List[String]) -> String / Mut {
+  if items.len == 0 { return "null" }
+  let syms = items.map(item => intern_string(m, item))
+  intern(m.arrays, syms, "@.sarr.")
+}
+
+pub fn intern_span(m: Meta, at: diag.Span) -> Int / Mut {
+  let source = match m.sources.get(at.source) {
+    .Some(sym) => sym,
+    .None => {
+      let sym = intern_string(m, match m.root {
+        .Some(root) => source_name(root, at.source), .None => at.source
+      })
+      ignore(m.sources.insert(at.source, sym))
+      sym
+    }
+  }
+  let key = (source, at.start, at.stop, at.line, at.col)
+  match m.spans.get(key) {
+    .Some(id) => id,
+    .None => {
+      let id = m.spans.len
+      ignore(m.spans.insert(key, id))
+      id
+    }
+  }
+}
+
+pub fn create_empty() -> Meta / Mut =
+  Meta(.None, MutMap[String, String].new(),
+    MutMap[Bytes, String].new(), MutMap[(String, Int, Int, Int, Int), Int].new(),
+    MutMap[List[Int], String].new(), MutMap[List[String], String].new(),
+    MutMap[String, Int].new(), MutMap[String, Int].new(), MutMap[String, Int].new())
+
+fn initialize(m: Meta, p: ir.Program) -> Meta / Mut {
+  p.schemas.for_each(pair => ignore(m.schema_ids.insert(pair.0, m.schema_ids.len)))
+  p.consts.for_each(pair => ignore(m.const_ids.insert(pair.0, m.const_ids.len)))
+  p.functions.for_each(f => ignore(m.fn_ids.insert(f.name, m.fn_ids.len)))
+  // Reserve span 0 even when the executable contains no instructions.
+  ignore(intern_span(m, diag.no_span()))
+  m
+}
+
+pub fn create_with_root(p: ir.Program, root: String) -> Meta / Mut =
+  initialize(create_empty().copy(root = .Some(components(root))), p)
+
+pub fn create_exact(p: ir.Program) -> Meta / Mut = initialize(create_empty(), p)
+
+pub fn create(p: ir.Program) -> Meta / Mut = create_with_root(p, "")
+
+pub fn schema_id(m: Meta, name: String) -> Int / Mut = match m.schema_ids.get(name) {
+  .Some(id) => id, .None => panic("unknown verified IR schema: ${name}")
+}
+
+pub fn const_id(m: Meta, name: String) -> Int / Mut = match m.const_ids.get(name) {
+  .Some(id) => id, .None => panic("unknown verified IR constant: ${name}")
+}
+
+pub fn fn_id(m: Meta, name: String) -> Int / Mut = match m.fn_ids.get(name) {
+  .Some(id) => id, .None => panic("unknown verified IR function: ${name}")
+}
+
+// Escape before decoding, since an LBytes literal may contain arbitrary bytes.
+fn escape(b: Bytes) -> String / {} {
+  let hex = b"0123456789ABCDEF"
+  decode(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      if c >= 32 && c <= 126 && c != 34 && c != 92 {
+        out.push_byte(c)
+      } else {
+        out.push_byte(92)
+        out.push_byte(hex[c >> 4])
+        out.push_byte(hex[c & 15])
+      }
+      i = i + 1
+    }
+    out.push_byte(92)
+    out.push_byte(48)
+    out.push_byte(48)
+  })
+}
+
+pub fn emit_pools(out: MutList[String], m: Meta) -> Unit / Mut {
+  m.strings.entries().for_each(pair => {
+    let (b, sym) = pair
+    out.push("${sym} = private unnamed_addr constant [${b.len + 1} x i8] c\"${escape(b)}\", align 1\n")
+  })
+  m.slots.entries().for_each(pair => {
+    let (slots, sym) = pair
+    let items = slots.map(s => "i32 ${s}").join(", ")
+    out.push("${sym} = private unnamed_addr constant [${slots.len} x i32] [${items}], align 4\n")
+  })
+  m.arrays.entries().for_each(pair => {
+    let (syms, sym) = pair
+    let items = syms.map(s => "ptr ${s}").join(", ")
+    out.push("${sym} = private unnamed_addr constant [${syms.len} x ptr] [${items}], align 8\n")
+  })
+  out.push("\n")
+}
+
+fn emit_table(out: MutList[String], name: String, ty: String, count: Int,
+              fields: fn(Int) -> String / {}) -> String / Mut {
+  if count == 0 { return "null" }
+  out.push("${name} = private unnamed_addr constant [${count} x ${ty}] [\n")
+  let mut i = 0
+  while i < count {
+    let comma = if i + 1 < count { "," } else { "" }
+    out.push("  ${ty} { ${fields(i)} }${comma}\n")
+    i = i + 1
+  }
+  out.push("], align 8\n")
+  name
+}
+
+fn accepts_args(p: ir.Program) -> Bool / {} {
+  let mut i = 0
+  while i < p.functions.len {
+    let f = p.functions[i]
+    if f.name == p.entry_name {
+      return f.params.len == 1 && f.params[0] == ir.IrTy.TList(.TString)
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn cli_kind(p: ir.Program, args: Bool) -> Int / {} {
+  let base = match p.entry_mode {
+    .EvalMode => abi.cli_ret_eval,
+    .CliMode => match p.cli_ret {
+      .Some(.CliUnit) => abi.cli_ret_unit,
+      .Some(.CliInt) => abi.cli_ret_int,
+      .Some(.CliResultUnitString) => abi.cli_ret_result,
+      .None => abi.cli_ret_eval
+    }
+  }
+  if args { base | abi.cli_flag_accepts_args } else { base }
+}
+
+pub fn emit_globals(out: MutList[String], m: Meta, p: ir.Program,
+                    fns: List[FnMeta], cfg: abi.TargetConfig) -> Unit / Mut =
+  emit_globals_with(out, m, p, fns, cfg, .ModeExe, .None)
+
+pub fn emit_globals_with(out: MutList[String], m: Meta, p: ir.Program,
+                         fns: List[FnMeta], cfg: abi.TargetConfig,
+                         mode: Mode, glue: Option[Glue]) -> Unit / Mut {
+  // Equal spans in distinct units keep separate indices in contiguous ranges.
+  let spans = match glue {
+    .None => m.spans.entries().map(pair => pair.0),
+    .Some(g) => {
+      let vis = visibility(mode)
+      g.step_syms.for_each(sym => out.push("declare ${vis} i32 @${sym}(ptr, ptr)\n"))
+      out.push("\n")
+      g.relocs.for_each(pair => {
+        let (sym, values) = pair
+        let body = values.map(n => "i32 ${n}").join(", ")
+        out.push("@${sym} = ${vis} constant [${values.len} x i32] [${body}], align 4\n")
+      })
+      out.push("\n")
+      g.spans.map(sp => (intern_string(m, sp.source), sp.start, sp.stop, sp.line, sp.col))
+    }
+  }
+  let schemas = p.schemas.map(pair => {
+    let (kind, fields) = abi.schema_info(pair.1)
+    let name = intern_string(m, pair.0)
+    let arr = intern_str_array(m, fields)
+    "ptr ${name}, i32 ${kind}, i32 ${fields.len}, ptr ${arr}"
+  })
+  let consts = p.consts.map(pair => {
+    let name = intern_string(m, pair.0)
+    "ptr ${name}, i32 ${fn_id(m, pair.1)}"
+  })
+  let functions = fns.map(f => {
+    let name = intern_string(m, f.name)
+    let slots = intern_slots(m, f.param_slots)
+    let step = match glue {
+      .Some(g) => g.step_syms[f.fn_id], .None => "keel_fn_${f.fn_id}"
+    }
+    "ptr ${name}, ptr @${step}, i32 ${f.param_slots.len}, ptr ${slots}, i32 ${f.slot_count}, i32 ${f.entry_pc}"
+  })
+  let args = accepts_args(p)
+  let has_ret = match p.cli_ret { .None => false, .Some(_) => true }
+  let cli = args || p.entry_mode != ir.EntryMode.EvalMode || p.entry_name != "main" || has_ret
+  let entry = if mode == Mode.ModeExe && cli { intern_string(m, p.entry_name) } else { "" }
+  emit_pools(out, m)
+  ignore(emit_table(out, "@keel_spans", "%KeelSpan", spans.len, i => {
+    let (source, start, stop, line, col) = spans[i]
+    "ptr ${source}, i32 ${start}, i32 ${stop}, i32 ${line}, i32 ${col}"
+  }))
+  let sp = emit_table(out, "@keel_schemas", "%KeelSchema", schemas.len, i => schemas[i])
+  let cp = emit_table(out, "@keel_consts", "%KeelConstInit", consts.len, i => consts[i])
+  let fp = emit_table(out, "@keel_fns", "%KeelFnDesc", functions.len, i => functions[i])
+  out.push("@keel_module = internal constant %KeelModule {\n")
+  out.push("  i32 ${abi.abi_version},\n")
+  out.push("  i32 ${spans.len}, ptr @keel_spans,\n")
+  out.push("  i32 ${schemas.len}, ptr ${sp},\n")
+  out.push("  i32 ${consts.len}, ptr ${cp},\n")
+  out.push("  i32 ${functions.len}, ptr ${fp}\n}, align 8\n\n")
+  match mode {
+    .ModeLib(prefix) => {
+      out.push("define hidden ptr @${prefix}__keel_cabi_module() {\nentry:\n  ret ptr @keel_module\n}\n\n")
+      return unit
+    },
+    .ModeExe => unit
+  }
+  out.push("define i32 ${cfg.entrypoint}(i32 %argc, ptr %argv) {\nentry:\n")
+  if cli {
+    let kind = cli_kind(p, args)
+    out.push("  %rc = call i32 @keel_rt_main_cli(ptr @keel_module, ptr ${entry}, i32 ${kind}, i32 %argc, ptr %argv)\n")
+  } else {
+    out.push("  %rc = call i32 @keel_rt_main(ptr @keel_module, i32 %argc, ptr %argv)\n")
+  }
+  out.push("  ret i32 %rc\n}\n\n")
+}

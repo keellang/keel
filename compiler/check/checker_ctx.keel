@@ -1,0 +1,479 @@
+package keel_compiler version "1.0.0"
+module check.checker_ctx
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.cap
+import module check.conformance as c
+import module check.conformance_call as cc
+import module check.resolve
+import module check.namespace as ns
+import module check.module_env as m
+import module support.ordered_map
+
+pub fn empty[V]() -> Map[String, V] / {} = Map[String, V].build { _ => unit }
+pub fn get[V](v: Option[V]) -> V / {} = match v {
+  .Some(item) => item, .None => panic("missing checker binding")
+}
+pub fn fallback[V](v: Option[V], d: V) -> V / {} = match v { .Some(item) => item, .None => d }
+pub fn put[V](base: Map[String, V], name: String, v: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    base.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    ignore(out.insert(name, v))
+  }
+pub fn union[V](base: Map[String, V], more: Map[String, V]) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    base.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    more.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+  }
+pub fn concat[V](left: List[V], right: List[V]) -> List[V] / {} = List[V].build { out =>
+  left.for_each(v => out.push(v))
+  right.for_each(v => out.push(v))
+}
+pub fn keys(names: List[String]) -> Map[String, Unit] / {} =
+  Map[String, Unit].build { out => names.for_each(n => ignore(out.insert(n, unit))) }
+pub fn error(code: String, msg: String, label: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag(code, msg, [(label, at)])
+
+pub class Cell[V](mut value: V)
+pub class LoopTrack(entry: Int, mut continues: Bool, mut cont_susp: Bool, mut break_susp: Bool)
+pub enum Target {
+  Outside, Declared(typ: t.Ty),
+  Inferring(paths: Cell[t.Ty], propagation: Cell[List[(t.Ty, diag.Span)]], hint: Option[t.Ty])
+}
+pub enum Kind {
+  Val(typ: t.Ty, is_mut: Bool),
+  LazyVal(force: fn() -> Result[t.Ty, diag.Diag] / Mut, is_mut: Bool),
+  Scoped(pt: t.ParamTy, born: Int), Witness(req: t.Req), Local(fs: t.FnSig)
+}
+pub record Binding(kind: Kind, depth: Int, at: diag.Span)
+
+// Persistent AVL map for lexical environments: O(log n) lookup and insertion
+// with structural sharing so flat blocks of N lets stay O(N log N) instead of O(N^2).
+pub enum Env {
+  Empty,
+  Node(key: String, value: Binding, height: Int, left: Env, right: Env)
+}
+
+pub fn env_empty() -> Env / {} = .Empty
+
+fn env_height(e: Env) -> Int / {} = match e {
+  .Empty => 0,
+  .Node(_, _, h, _, _) => h
+}
+
+fn env_node(k: String, v: Binding, l: Env, r: Env) -> Env / {} {
+  let hl = env_height(l)
+  let hr = env_height(r)
+  .Node(k, v, (if hl > hr { hl } else { hr }) + 1, l, r)
+}
+
+fn env_balance(k: String, v: Binding, l: Env, r: Env) -> Env / {} {
+  let hl = env_height(l)
+  let hr = env_height(r)
+  if hl > hr + 1 {
+    match l {
+      .Node(lk, lv, _, ll, lr) =>
+        if env_height(ll) >= env_height(lr) {
+          env_node(lk, lv, ll, env_node(k, v, lr, r))
+        } else {
+          match lr {
+            .Node(lrk, lrv, _, lrl, lrr) =>
+              env_node(lrk, lrv, env_node(lk, lv, ll, lrl), env_node(k, v, lrr, r)),
+            .Empty => env_node(k, v, l, r)
+          }
+        },
+      .Empty => env_node(k, v, l, r)
+    }
+  } else if hr > hl + 1 {
+    match r {
+      .Node(rk, rv, _, rl, rr) =>
+        if env_height(rr) >= env_height(rl) {
+          env_node(rk, rv, env_node(k, v, l, rl), rr)
+        } else {
+          match rl {
+            .Node(rlk, rlv, _, rll, rlr) =>
+              env_node(rlk, rlv, env_node(k, v, l, rll), env_node(rk, rv, rlr, rr)),
+            .Empty => env_node(k, v, l, r)
+          }
+        },
+      .Empty => env_node(k, v, l, r)
+    }
+  } else {
+    env_node(k, v, l, r)
+  }
+}
+
+pub fn env_get(e: Env, key: String) -> Option[Binding] / {} {
+  let mut cur = e
+  loop {
+    match cur {
+      .Empty => return .None,
+      .Node(k, v, _, l, r) =>
+        if key < k { cur = l }
+        else if key > k { cur = r }
+        else { return .Some(v) }
+    }
+  }
+}
+
+pub fn env_contains(e: Env, key: String) -> Bool / {} =
+  match env_get(e, key) { .Some(_) => true, .None => false }
+
+pub fn env_put(e: Env, key: String, value: Binding) -> Env / {} = match e {
+  .Empty => .Node(key, value, 1, .Empty, .Empty),
+  .Node(k, v, _, l, r) =>
+    if key < k { env_balance(k, v, env_put(l, key, value), r) }
+    else if key > k { env_balance(k, v, l, env_put(r, key, value)) }
+    else { env_node(key, value, l, r) }
+}
+
+pub fn env_extend_map(base: Env, more: Map[String, Binding]) -> Env / {} {
+  let mut cur = base
+  let pairs = more.entries()
+  let mut i = 0
+  while i < pairs.len {
+    let (k, v) = pairs[i]
+    cur = env_put(cur, k, v)
+    i = i + 1
+  }
+  cur
+}
+
+fn env_collect(e: Env, out: scoped mut List[(String, Binding)]) -> Unit / {} {
+  match e {
+    .Empty => unit,
+    .Node(k, v, _, l, r) => {
+      env_collect(l, out)
+      out.push((k, v))
+      env_collect(r, out)
+    }
+  }
+}
+
+pub fn env_sorted_entries(e: Env) -> List[(String, Binding)] / {} =
+  List[(String, Binding)].build { out => env_collect(e, out) }
+
+pub record Nested(expr: ast.Expr, ctx: Ctx, typ: t.Ty, deferred: Bool)
+pub record Provisional(tps: Map[String, Unit], nested: MutList[Nested])
+
+// Lexical scopes are immutable snapshots. Only accumulators that must survive
+// a scope boundary are shared by reference. The two callbacks close the
+// expression/block recursion without a reverse import of checker_expr.
+pub record Ctx(
+  expr: fn(Ctx, ast.Expr, Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut,
+  block: fn(Ctx, List[ast.Stmt], Option[t.Ty], Option[fn(Ctx, ast.Expr) -> Result[Unit, diag.Diag] / Mut]) -> Result[t.Ty, diag.Diag] / Mut,
+  notes: a.Annotations, logs: List[(Int, MutList[a.Key])], call: Option[ast.Expr],
+  cat: t.Catalog, known: Map[String, Unit], bounds: Map[String, t.CapBound],
+  env: Env, qual: Map[String, ns.ImportedView],
+  imports: List[(ast.ImportDecl, (String, ns.ImportedView))],
+  exts: List[(String, Option[String], Map[String, Unit])],
+  depth: Int, escape: List[(Int, Bool)], scoped_bounds: List[(Int, Int)],
+  in_unsafe: Bool, in_loop: Bool, breaks: Option[Cell[Option[t.Ty]]], track: Option[LoopTrack],
+  recovered: Option[Cell[Bool]], sync: Option[(String, diag.Span)], defers: Cell[List[diag.Span]],
+  saw: Option[Cell[Bool]], epoch: Cell[Int], active: List[a.Key], target: Target,
+  infer_result: fn(t.FnSig) -> Result[t.Ty, diag.Diag] / Mut,
+  const_type: fn(t.ConstDecl) -> Result[t.Ty, diag.Diag] / Mut,
+  discovery: Bool, eff: Cell[t.EffRow], hovers: MutList[(diag.Span, String)], spans: MutList[diag.Span],
+  rows: MutMap[(String, Int, Int, Int, Int), t.EffRow],
+  inferred: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+  inferred_keys: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]], sig_keys: Map[String, Unit],
+  owners: List[(diag.Span, Map[String, Unit])], current: Option[String], graph: cap.CallGraph,
+  prefix: String, changed: Cell[Bool], last: Bool, provisional: Bool,
+  pending: Option[Provisional], counter: Cell[Int]
+)
+
+pub fn isolated(ctx: Ctx) -> Ctx / {} {
+  let breaks: Option[Cell[Option[t.Ty]]] = match ctx.breaks {
+    .None => .None, .Some(_) => .Some(Cell[Option[t.Ty]](.None))
+  }
+  ctx.copy(track = .None, recovered = .None, epoch = Cell(ctx.epoch.value), breaks = breaks)
+}
+
+pub fn provisional(ctx: Ctx) -> Ctx / Mut {
+  let rows = MutMap[(String, Int, Int, Int, Int), t.EffRow].new()
+  ctx.rows.entries().for_each(p => ignore(rows.insert(p.0, p.1)))
+  ctx.copy(provisional = true, pending = .None, rows = rows, changed = Cell(false),
+    hovers = MutList[(diag.Span, String)].new(), last = false)
+}
+
+pub fn local_key(ctx: Ctx, fs: t.FnSig) -> String / {} =
+  "${ctx.prefix}${fs.fs_name}#${fs.fs_at.start}"
+
+pub fn caps(ctx: Ctx) -> cap.Context / {} = cap.Context(ctx.cat, ctx.bounds, ctx.sig_keys)
+pub fn infer(ctx: Ctx, need: cap.Need) -> Bool / Mut = match need {
+  .VarBound(name, bound) => c.record_inferred_var_bound(ctx.inferred, ctx.owners,
+    () => ctx.changed.value = true, name, bound),
+  .KeyVar(name) => c.record_inferred_key_var(ctx.sig_keys, ctx.inferred_keys, ctx.owners,
+    () => ctx.changed.value = true, name)
+}
+pub fn validate(ctx: Ctx, at: diag.Span, ty: t.Ty) -> Result[Unit, diag.Diag] / Mut =
+  cap.check_ty(caps(ctx), at, ty, n => infer(ctx, n))
+pub fn bound(ctx: Ctx, at: diag.Span, b: t.CapBound, ty: t.Ty) -> Result[Unit, diag.Diag] / Mut =
+  cap.check_bound(caps(ctx), at, b, ty, n => infer(ctx, n))
+pub fn lower(ctx: Ctx) -> resolve.LowerCtx / {} =
+  resolve.LowerCtx(ctx.bounds, .None, ctx.known,
+    .Some((p, at) => ns.resolve_nominal_in_scope(ctx.cat, ctx.qual, p, at)),
+    .Some((p, at) => ns.resolve_iface_in_scope(ctx.cat, ctx.qual, p, at)),
+    .Some((k, count, at) => m.check_iface_arity(ctx.cat, k, count, at)),
+    .Some((p, ty, at) => ns.expand_constraint_in_scope(ctx.cat, ctx.qual, p, ty, at)))
+
+pub fn unshadowed(ctx: Ctx, name: String) -> Bool / {} =
+  !env_contains(ctx.env, name) && !ctx.qual.contains(name) && !ctx.cat.cat_local_consts.contains(name) &&
+    !ctx.cat.cat_local_nominals.contains(name) && !ctx.cat.cat_local_fns.contains(name)
+
+pub fn result(ctx: Ctx, fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut = match fs.fs_ret {
+  .Some(ty) => .Ok(ty), .None => { let force = ctx.infer_result; force(fs) }
+}
+pub fn effects(ctx: Ctx, fs: t.FnSig) -> t.EffRow / {} = match fs.fs_effs {
+  .Some(row) => row, .None => fallback(ctx.rows.get(a.span_key(fs.fs_at)), t.EffRow([]))
+}
+
+pub fn add(ctx: Ctx, at: diag.Span, row: t.EffRow) -> Result[Unit, diag.Diag] / Mut {
+  let concrete = t.eff_has_concrete_async(row)
+  if t.eff_may_suspend(row) && (!ctx.provisional || concrete) {
+    match ctx.sync {
+      .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+        "cannot suspend inside synchronous ${why} scope", [("suspend", at), (why, sp)])),
+      .None => unit
+    }
+    if ctx.defers.value.len > 0 {
+      return .Err(diag.Diag("E_SCOPED_ASYNC", "cannot suspend while a defer cleanup holds a scoped handle",
+        [("suspend", at), ("defer", ctx.defers.value[0])]))
+    }
+    match ctx.recovered { .Some(flag) => flag.value = true, .None => unit }
+    ctx.epoch.value = ctx.epoch.value + 1
+  }
+  if concrete {
+    match ctx.saw {
+      .Some(flag) => flag.value = true,
+      .None => return .Err(error("E_MISSING_AWAIT", "calling an Async operation requires explicit 'await'", "call", at))
+    }
+  }
+  if row.items.len > 0 { ctx.eff.value = t.eff_union(ctx.eff.value, row) }
+  .Ok(unit)
+}
+
+pub fn hover(ctx: Ctx, at: diag.Span, ty: t.Ty) -> Unit / Mut {
+  if ctx.last && at.source != resolve.prelude_source() { ctx.hovers.push((at, t.show_ty(ty))) }
+}
+pub fn note(ctx: Ctx, e: ast.Expr, pt: t.ParamTy) -> Unit / Mut {
+  ignore(ctx.notes.types.insert(a.expr_key(e), pt))
+  match pt { .PVal(ty) => hover(ctx, e.at, ty), _ => unit }
+}
+pub fn expr(ctx: Ctx, e: ast.Expr, hint: Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let check = ctx.expr
+  check(ctx, e, hint)
+}
+pub fn value(ctx: Ctx, e: ast.Expr, hint: Option[t.Ty]) -> Result[t.Ty, diag.Diag] / Mut {
+  let ty = c.expect_val(e.at, expr(ctx, e, hint)?)?
+  match hint {
+    .Some(exp) => {
+      let skip = match ctx.pending { .Some(p) => cc.ty_has_var(p.tps, exp), .None => false }
+      if !skip && !cc.has_hint_hole(exp) { c.check_type_fits(e.at, ty, exp)? }
+    },
+    .None => unit
+  }
+  .Ok(ty)
+}
+
+pub fn with_captures(ctx: Ctx, body: ast.Expr, check: fn(Ctx) -> Result[t.Ty, diag.Diag] / Mut) -> Result[t.Ty, diag.Diag] / Mut {
+  let seen = MutList[a.Key].new()
+  let tracked = ctx.copy(logs = concat([(ctx.depth + 1, seen)], ctx.logs))
+  let ty = check(tracked)?
+  if !ctx.discovery {
+    let captured = seen.snapshot()
+    let key = a.expr_key(body)
+    if ctx.notes.captures.get(key) != Option.Some(captured) {
+      ignore(ctx.notes.captures.insert(key, captured))
+      ctx.changed.value = true
+    }
+  }
+  .Ok(ty)
+}
+
+pub fn note_use(ctx: Ctx, name: String, b: Binding) -> Unit / Mut {
+  let key = a.Key(name, b.at)
+  ctx.logs.for_each(log => {
+    if b.depth < log.0 {
+      let mut i = 0
+      while i < log.1.len {
+        if get(log.1.get(i)) == key { return unit }
+        i = i + 1
+      }
+      log.1.push(key)
+      let captured: a.Captured = match b.kind {
+        .Val(ty, true) => .Mutable(ty), .Val(ty, false) => .Immutable(.PVal(ty)),
+        .Scoped(pt, _) => .Immutable(pt), .Witness(req) => .Witness(req),
+        .Local(_) => return unit,
+        .LazyVal(_, _) => panic("unforced captured binding")
+      }
+      ignore(ctx.notes.bindings.insert(a.binding_key(key), captured))
+    }
+  })
+}
+
+pub fn force(b: Binding) -> Result[Binding, diag.Diag] / Mut = match b.kind {
+  .LazyVal(f, mutable) => .Ok(b.copy(kind = .Val(f()?, mutable))),
+  _ => .Ok(b)
+}
+
+pub fn param(pt: t.ParamTy, depth: Int, at: diag.Span, born: Int) -> Binding / {} =
+  match pt {
+    .PVal(ty) => Binding(.Val(ty, false), depth, at),
+    _ => Binding(.Scoped(pt, born), depth, at)
+  }
+
+pub fn classify(ctx: Ctx, name: String, at: diag.Span, cleanup: Bool) -> List[Int] / {} {
+  let b = match env_get(ctx.env, name) { .Some(v) if v.at == at => v, _ => return [] }
+  let mutable = match b.kind {
+    .Scoped(_, ep) => return [ep], .Val(_, flag) => flag, .LazyVal(_, flag) => flag, _ => false
+  }
+  if !mutable { return [] }
+  if cleanup { return [0] }
+  List[Int].build { out =>
+    ctx.scoped_bounds.for_each(p => { if b.depth < p.0 { out.push(p.1) } })
+  }
+}
+
+pub fn check_local(ctx: Ctx, fs: t.FnSig, bound_at: diag.Span, at: diag.Span) -> Result[Unit, diag.Diag] / Mut =
+  c.check_local_fn_scoped_captures(ctx.notes, ctx.discovery,
+    (n, sp) => classify(ctx, n, sp, false), ctx.epoch.value, fs.fs_name, bound_at, at)
+
+fn imported(ctx: Ctx, bundle: String, name: String, hidden: Bool) -> Bool / {} {
+  let mut i = 0
+  while i < ctx.exts.len {
+    let (key, member, excluded) = ctx.exts[i]
+    if key == bundle {
+      match member {
+        .None => { if excluded.contains(name) == hidden { return true } },
+        .Some(meth) => { if !hidden && meth == name { return true } }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn member(ctx: Ctx, recv: t.Ty, name: String, at: diag.Span) -> Result[Option[c.Member], diag.Diag] / Mut =
+  c.resolve_nominal_member(caps(ctx), ctx.owners, (b, n) => imported(ctx, b, n, false),
+    need => infer(ctx, need),
+    (f, tps, sub) => m.check_ext_tparams_bounds(ctx.cat, ctx.bounds, f, tps, sub),
+    (f, ty, meth, sp) => m.check_private_member(ctx.cat, ctx.bounds, f,
+      (b, n) => imported(ctx, b, n, false), (b, n) => imported(ctx, b, n, true), ty, meth, sp),
+    recv, name, at)
+
+fn lexical(ctx: Ctx, name: String) -> Option[(t.Req, diag.Span)] / {} = match env_get(ctx.env, name) {
+  .Some(b) => match b.kind { .Witness(req) => .Some((req, b.at)), _ => .None },
+  .None => .None
+}
+
+pub fn resolve_witness(ctx: Ctx, at: diag.Span, req: t.Req, supplied: Option[(String, List[t.Ty], diag.Span)]) -> Result[a.Evidence, diag.Diag] / Mut =
+  c.resolve_witness(caps(ctx), need => infer(ctx, need), ctx.qual, name => lexical(ctx, name),
+    wanted => List[a.Key].build { out =>
+      let entries = env_sorted_entries(ctx.env)
+      let mut i = entries.len
+      while i > 0 {
+        i = i - 1
+        let (name, b) = entries[i]
+        match b.kind {
+          .Witness(r) if r == wanted => out.push(a.Key(name, b.at)),
+          _ => unit
+        }
+      }
+    }, name => note_use(ctx, name, get(env_get(ctx.env, name))), at, req, supplied)
+
+pub fn constant(ctx: Ctx, e: ast.Expr, key: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  ignore(ctx.notes.refs.insert(a.expr_key(e), .RefConst(key)))
+  let decl = get(ctx.cat.cat_consts.get(key))
+  let infer_const = ctx.const_type
+  match decl.ct_ty { .Some(ty) => .Ok(.PVal(ty)), .None => .Ok(.PVal(infer_const(decl)?)) }
+}
+
+pub fn function_value(ctx: Ctx, e: ast.Expr, name: String, key: String, local: Bool, fs: t.FnSig) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let id = a.expr_key(e)
+  if !local { ignore(ctx.notes.refs.insert(id, .RefFn(key))) }
+  let pt = c.fn_sig_as_value(!local, name, e.at, result(ctx, fs)?, effects(ctx, fs), fs)?
+  let reqs = c.evidence_params(fs)
+  let evidence = MutList[a.Evidence].new()
+  let mut i = 0
+  while i < reqs.len {
+    evidence.push(resolve_witness(ctx, e.at, reqs[i], .None)?)
+    i = i + 1
+  }
+  let ev = evidence.snapshot()
+  if ev.len > 0 { ignore(ctx.notes.arguments.insert(id, ev)) }
+  match ctx.current {
+    .Some(src) if !ctx.discovery && (local || ev.len > 0) => {
+      let sub = if local { cap.outer_id_tsub(ctx.bounds, fs.fs_tparams) } else { empty[t.Ty]() }
+      cap.record_call_edge(ctx.graph, src, key, sub, ev, local, e.at)
+    },
+    _ => unit
+  }
+  .Ok(pt)
+}
+
+pub fn lookup(ctx: Ctx, e: ast.Expr, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let b = match env_get(ctx.env, name) {
+    .Some(raw) => force(raw)?,
+    .None => {
+      match ctx.cat.cat_local_consts.get(name) {
+        .Some(k) => return constant(ctx, e, k), .None => unit
+      }
+      match ctx.cat.cat_local_fns.get(name) {
+        .Some(k) => return function_value(ctx, e, name, k, false, get(ctx.cat.cat_fns.get(k)).0),
+        .None => return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+      }
+    }
+  }
+  note_use(ctx, name, b)
+  let mut i = 0
+  while i < ctx.escape.len {
+    let (depth, send) = ctx.escape[i]
+    if b.depth < depth {
+      let locs = [("captured here", e.at), ("bound here", b.at)]
+      match b.kind {
+        .Val(_, true) => return .Err(diag.Diag("E_CAPTURE",
+          "escaping callable cannot capture mutable 'let mut' binding '${name}'", locs)),
+        .Scoped(_, _) => return .Err(diag.Diag("E_CAPTURE",
+          "escaping callable cannot capture scoped handle '${name}'", locs)),
+        .Val(ty, false) if send => match bound(ctx, e.at, .CapSendable, ty) {
+          .Err(_) => return .Err(diag.Diag("E_CAPABILITY",
+            "Sendable closure cannot capture non-Sendable binding '${name}' of type ${t.show_ty(ty)}", locs)),
+          .Ok(_) => unit
+        },
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  match b.kind {
+    .Val(ty, mutable) => {
+      if mutable { c.check_outer_mut_epoch(ctx.scoped_bounds, ctx.epoch.value, name, b.depth, b.at, e.at)? }
+      .Ok(.PVal(ty))
+    },
+    .Scoped(pt, born) => {
+      if born != ctx.epoch.value {
+        return .Err(diag.Diag("E_SCOPED_ASYNC", "scoped handle '${name}' cannot be used after an Async suspension point",
+          [("used here", e.at), ("bound here", b.at)]))
+      }
+      let mut j = 0
+      while j < ctx.active.len {
+        if ctx.active[j] == a.Key(name, b.at) {
+          return .Err(diag.Diag("E_EXCLUSIVITY", "scoped mut handle '${name}' is already exclusively active in an enclosing call",
+            [("conflict", e.at), ("bound here", b.at)]))
+        }
+        j = j + 1
+      }
+      .Ok(pt)
+    },
+    .Witness(_) => .Err(error("E_TYPE", "witness '${name}' is not a value", "witness", e.at)),
+    .Local(fs) => {
+      check_local(ctx, fs, b.at, e.at)?
+      function_value(ctx, e, name, local_key(ctx, fs), true, fs)
+    },
+    .LazyVal(_, _) => panic("unforced binding")
+  }
+}

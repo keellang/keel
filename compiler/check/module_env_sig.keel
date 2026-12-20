@@ -1,0 +1,403 @@
+package keel_compiler version "1.0.0"
+module check.module_env_sig
+
+import module check.annotations
+import module check.cap
+import module check.sig_types as s
+import module check.types as t
+import module pkg.mod_graph as graph
+import module support.diag
+import module support.ordered_map as order
+import module syntax.ast
+
+pub fn empty[V]() -> Map[String, V] / {} = Map[String, V].build { _ => unit }
+
+pub fn merge[V](base: Map[String, V], more: Map[String, V]) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    base.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    more.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+  }
+
+pub fn names(items: List[String]) -> Map[String, Unit] / {} =
+  Map[String, Unit].build { out => items.for_each(name => ignore(out.insert(name, unit))) }
+
+pub fn values[V](table: Map[String, V]) -> List[V] / {} =
+  order.sorted_map_entries(table).map(p => p.1)
+
+pub fn dummy_expr() -> ast.Expr / {} = ast.Expr(.ELit(.LUnit), diag.no_span())
+
+fn restore_tparams(params: List[(String, t.CapBound)]) -> List[t.TParam] / {} =
+  params.map(p => t.TParam(p.0, p.1, diag.no_span()))
+
+fn restore_where(reqs: List[(String, t.Req)]) -> List[(String, t.Req, diag.Span)] / {} =
+  reqs.map(p => (p.0, p.1, diag.no_span()))
+
+pub fn restore_fn(sf: s.SigFn) -> t.FnSig / {} {
+  let params = sf.sf_params.map(p => match p {
+    .SPVal(name, typ) => t.FnParam.FPVal(name, typ, diag.no_span()),
+    .SPUsing(name, req) => t.FnParam.FPUsing(name, req, diag.no_span())
+  })
+  t.FnSig(sf.sf_vis, sf.sf_unsafe, sf.sf_name, restore_tparams(sf.sf_tparams), sf.sf_has_self,
+          params, .Some(sf.sf_ret), restore_where(sf.sf_where), [], names(sf.sf_key_params),
+          .Some(sf.sf_effs), diag.no_span())
+}
+
+fn restore_fields(fs: List[s.SigField]) -> List[t.FieldInfo] / {} =
+  fs.map(f => t.FieldInfo(f.name, f.is_mut, f.typ, diag.no_span()))
+
+pub fn restore_methods(ms: List[(String, s.SigFn)]) -> Map[String, (t.FnSig, ast.Expr)] / {} =
+  Map[String, (t.FnSig, ast.Expr)].build { out =>
+    ms.for_each(p => ignore(out.insert(p.1.sf_name, (restore_fn(p.1), dummy_expr()))))
+  }
+
+pub fn restore_nominal(sn: s.SigNominal) -> t.NominalDecl / {} {
+  let kind: t.NominalKind = match sn.sn_kind {
+    .SKRecord(fs) => .NKRecord(restore_fields(fs)),
+    .SKClass(fs) => .NKClass(restore_fields(fs)),
+    .SKEnum(cs) => .NKEnum(cs.map(c => t.EnumCaseInfo(c.name, restore_fields(c.fields), diag.no_span())))
+  }
+  t.NominalDecl(sn.sn_vis, sn.sn_opaque, sn.sn_name, restore_tparams(sn.sn_tparams), kind,
+                sn.sn_conforms, restore_methods(sn.sn_methods), diag.no_span())
+}
+
+pub fn restore_iface(si: s.SigIface) -> t.IfaceDecl / {} {
+  let methods = Map[String, t.FnSig].build { out =>
+    si.si_methods.for_each(p => ignore(out.insert(p.1.sf_name, restore_fn(p.1))))
+  }
+  t.IfaceDecl(si.si_vis, si.si_name, restore_tparams(si.si_tparams), methods, diag.no_span())
+}
+
+pub fn restore_witness(sw: s.SigWitness) -> t.WitnessDecl / {} =
+  t.WitnessDecl(sw.sw_vis, sw.sw_name, restore_tparams(sw.sw_tparams), sw.sw_iface, sw.sw_target,
+                restore_where(sw.sw_where), [], restore_methods(sw.sw_methods), diag.no_span())
+
+pub fn restore_ext(sx: s.SigExt) -> t.ExtDecl / {} =
+  t.ExtDecl(sx.sx_vis, sx.sx_name, restore_tparams(sx.sx_tparams), sx.sx_target,
+            restore_methods(sx.sx_methods), diag.no_span())
+
+pub fn restore_constraint(sc: s.SigConstraint) -> t.ConstraintDecl / {} =
+  t.ConstraintDecl(sc.sc_vis, sc.sc_name, sc.sc_param, sc.sc_reqs, [], diag.no_span())
+
+pub fn restore_const(sk: s.SigConst) -> t.ConstDecl / {} =
+  t.ConstDecl(sk.sk_vis, sk.sk_name, .Some(sk.sk_ty), dummy_expr(), diag.no_span())
+
+// Public headers are complete before body checking. The internal pass also
+// carries inferred bounds and key obligations across same-package imports.
+pub record Inferred(
+  returns: Map[(String, Int, Int, Int, Int), t.Ty],
+  effects: Map[(String, Int, Int, Int, Int, Int), t.EffRow],
+  fn_effects: Map[String, t.EffRow],
+  fn_bounds: Map[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+  fn_key_vars: Map[(String, Int, Int, Int, Int), Map[String, Unit]],
+  const_types: Map[String, t.Ty]
+)
+
+fn strip_tparams(tps: List[t.TParam]) -> List[(String, t.CapBound)] / {} =
+  tps.map(tp => (tp.tp_name, tp.tp_bound))
+
+fn strip_fn(fs: t.FnSig, body: Option[ast.Expr], key: Option[String], inferred: Option[Inferred]) -> s.SigFn / {} {
+  let mut tps = strip_tparams(fs.fs_tparams)
+  let mut keys = fs.fs_key_params
+  let mut ret = fs.fs_ret
+  let mut effs = fs.fs_effs
+  match inferred {
+    .None => unit,
+    .Some(info) => {
+      let id = annotations.span_key(fs.fs_at)
+      match fs.fs_ret {
+        .Some(_) => unit,
+        .None => ret = match info.returns.get(id) {
+          .Some(ty) => .Some(ty),
+          .None => panic("missing inferred return type for ${fs.fs_name}")
+        }
+      }
+      match body {
+        .None => unit,
+        .Some(expr) => {
+          match key {
+            .Some(k) => effs = info.fn_effects.get(k),
+            .None => match fs.fs_effs {
+              .Some(_) => unit,
+              .None => effs = match info.effects.get(annotations.expr_key(expr)) {
+                .Some(row) => .Some(row),
+                .None => panic("missing inferred effects for ${fs.fs_name}")
+              }
+            }
+          }
+          match info.fn_bounds.get(id) {
+            .None => unit,
+            .Some(bs) => tps = fs.fs_tparams.map(tp => {
+              let bound = match bs.get(tp.tp_name) {
+                .None => tp.tp_bound,
+                .Some(b) => cap.bound_join(tp.tp_bound, b)
+              }
+              (tp.tp_name, bound)
+            })
+          }
+          match info.fn_key_vars.get(id) {
+            .None => unit,
+            .Some(more) => keys = merge(keys, more)
+          }
+        }
+      }
+    }
+  }
+  let params = fs.fs_params.map(p => match p {
+    .FPVal(n, pt, _) => s.SigParam.SPVal(n, pt),
+    .FPUsing(n, r, _) => s.SigParam.SPUsing(n, r)
+  })
+  let result = match ret { .Some(ty) => ty, .None => t.Ty.TUnit }
+  let row = match effs { .Some(es) => t.normalize_effs(es.items), .None => t.EffRow([]) }
+  s.SigFn(fs.fs_vis, fs.fs_unsafe, fs.fs_name, tps, fs.fs_has_self, params, result,
+          fs.fs_where.map(p => (p.0, p.1)), row, order.sorted_set_items(keys))
+}
+
+fn strip_methods(ms: Map[String, (t.FnSig, ast.Expr)], inferred: Option[Inferred]) -> List[(String, s.SigFn)] / {} =
+  order.sorted_map_entries(ms).map(p => (p.0, strip_fn(p.1.0, .Some(p.1.1), .None, inferred)))
+
+fn strip_fields(fs: List[t.FieldInfo]) -> List[s.SigField] / {} =
+  fs.map(f => s.SigField(f.fi_name, f.fi_mut, f.fi_ty))
+
+fn hidden(cat: t.Catalog, key: String) -> List[String] / {} =
+  match cat.cat_private_methods.get(key) { .None => [], .Some(ms) => order.sorted_set_items(ms) }
+
+fn strip_nominal(cat: t.Catalog, key: String, root: String, nd: t.NominalDecl,
+                 info: Option[Inferred]) -> s.SigNominal / {} {
+  let kind: s.SigNominalKind = match nd.nd_kind {
+    .NKRecord(fs) => .SKRecord(strip_fields(fs)),
+    .NKClass(fs) => .SKClass(strip_fields(fs)),
+    .NKEnum(cs) => .SKEnum(cs.map(c => s.SigEnumCase(c.eci_name, strip_fields(c.eci_fields))))
+  }
+  s.SigNominal(key, root, nd.nd_name, nd.nd_vis, nd.nd_opaque, strip_tparams(nd.nd_tparams), kind,
+               nd.nd_conforms, strip_methods(nd.nd_methods, info), hidden(cat, key))
+}
+
+fn strip_iface(key: String, root: String, id: t.IfaceDecl, info: Option[Inferred]) -> s.SigIface / {} =
+  s.SigIface(key, root, id.id_name, id.id_vis, strip_tparams(id.id_tparams),
+             order.sorted_map_entries(id.id_methods).map(p => (p.0, strip_fn(p.1, .None, .None, info))))
+
+fn strip_const(key: String, c: t.ConstDecl, info: Option[Inferred]) -> s.SigConst / {} {
+  let inferred: Option[t.Ty] = match info { .Some(i) => i.const_types.get(key), .None => .None }
+  let typ = match (c.ct_vis, c.ct_ty, inferred) {
+    (.Internal, .Some(ty), _) => ty,
+    (_, _, .Some(ty)) => ty,
+    (_, .Some(ty), _) => ty,
+    (_, .None, .None) => t.Ty.TUnit
+  }
+  s.SigConst(key, c.ct_name, c.ct_vis, typ)
+}
+
+// Local tables are keyed by canonical symbol, whose byte-length prefixes
+// do not preserve source name ordering. Sort all exported lists by name.
+fn locals[V](cat: t.Catalog, table: Map[String, V], name: scoped fn(V) -> String / {}) -> List[(String, V)] / {} {
+  let entries = List[(String, (String, V))].build { out =>
+    table.entries().for_each(p => {
+      if cat.cat_local_decls.contains(p.0) { out.push((name(p.1), p)) }
+    })
+  }
+  order.sort_pairs(entries).map(p => p.1)
+}
+
+pub fn local_sigs(cat: t.Catalog, id: graph.ModId, info: Option[Inferred]) -> s.PubSig / {} {
+  let root = id.md_pkg.pk_root
+  let noms = locals(cat, cat.cat_nominals, nd => nd.nd_name).map(p => strip_nominal(cat, p.0, root, p.1, info))
+  let ifaces = locals(cat, cat.cat_ifaces, d => d.id_name).map(p => strip_iface(p.0, root, p.1, info))
+  let wits = locals(cat, cat.cat_witnesses, w => w.wd_name).map(p => {
+    let w = p.1
+    s.SigWitness(p.0, w.wd_name, w.wd_vis, strip_tparams(w.wd_tparams), w.wd_iface, w.wd_target,
+                 w.wd_where.map(r => (r.0, r.1)), strip_methods(w.wd_methods, info))
+  })
+  let exts = locals(cat, cat.cat_extensions, x => x.ed_name).map(p => {
+    let x = p.1
+    s.SigExt(p.0, root, x.ed_name, x.ed_vis, strip_tparams(x.ed_tparams), x.ed_target,
+             strip_methods(x.ed_methods, info), hidden(cat, p.0))
+  })
+  let cons = locals(cat, cat.cat_constraints, c => c.cd_name).map(p =>
+    s.SigConstraint(p.0, p.1.cd_name, p.1.cd_vis, p.1.cd_param, p.1.cd_reqs))
+  let fns = locals(cat, cat.cat_fns, f => f.0.fs_name).map(p =>
+    (p.1.0.fs_name, strip_fn(p.1.0, .Some(p.1.1), .Some(p.0), info)))
+  let consts = locals(cat, cat.cat_consts, c => c.ct_name).map(p => strip_const(p.0, p.1, info))
+  s.PubSig(id.md_pkg.pk_name, id.md_pkg.pk_version, root, id.md_path, noms, ifaces, wits, exts,
+           cons, fns, consts, [], [], [], [])
+}
+
+// Walk signatures only. Hidden declarations supply metadata for referenced
+// types, without introducing names into the importing module's namespace.
+enum Ref { Nominal(key: String), Iface(key: String) }
+
+fn param_refs(out: scoped mut List[Ref], p: t.ParamTy) -> Unit / {} = match p {
+  .PVal(ty) => ty_refs(out, ty),
+  .PScopedMut(ty) => ty_refs(out, ty),
+  .PScopedView(view) => match view {
+    .SVMutexGuard(ty) => ty_refs(out, ty),
+    .SVAsyncScope => unit, .SVByteSlice => unit, .SVHashState => unit
+  },
+  .PScopedFn(ps, ret, _) => {
+    ps.for_each(item => param_refs(out, item))
+    ty_refs(out, ret)
+  }
+}
+
+fn ty_refs(out: scoped mut List[Ref], ty: t.Ty) -> Unit / {} = match ty {
+  .TUnit => unit, .TBool => unit, .TInt => unit, .TFloat => unit, .TRune => unit,
+  .TString => unit, .TBytes => unit, .TRange => unit, .TFailure => unit, .TNever => unit,
+  .TVar(_) => unit,
+  .TOption(x) => ty_refs(out, x),
+  .TResult(x, y) => { ty_refs(out, x); ty_refs(out, y) },
+  .TTuple(xs) => xs.for_each(x => ty_refs(out, x)),
+  .TList(x) => ty_refs(out, x),
+  .TSet(x) => ty_refs(out, x),
+  .TMap(x, y) => { ty_refs(out, x); ty_refs(out, y) },
+  .TMutList(x) => ty_refs(out, x),
+  .TMutSet(x) => ty_refs(out, x),
+  .TMutMap(x, y) => { ty_refs(out, x); ty_refs(out, y) },
+  .TAtomic(x) => ty_refs(out, x),
+  .TMutex(x) => ty_refs(out, x),
+  .TChannel(x) => ty_refs(out, x),
+  .TTask(x) => ty_refs(out, x),
+  .TNominal(key, args) => {
+    out.push(.Nominal(key))
+    args.for_each(x => ty_refs(out, x))
+  },
+  .TFn(_, ps, ret, _) => {
+    ps.for_each(p => param_refs(out, p))
+    ty_refs(out, ret)
+  }
+}
+
+fn iface_refs(out: scoped mut List[Ref], ir: t.IfaceRef) -> Unit / {} {
+  out.push(.Iface(ir.ir_name))
+  ir.ir_args.for_each(x => ty_refs(out, x))
+}
+
+fn req_refs(out: scoped mut List[Ref], r: t.Req) -> Unit / {} {
+  iface_refs(out, r.req_iface)
+  ty_refs(out, r.req_subject)
+}
+
+fn fn_refs(out: scoped mut List[Ref], f: s.SigFn) -> Unit / {} {
+  f.sf_params.for_each(p => match p {
+    .SPVal(_, pt) => param_refs(out, pt),
+    .SPUsing(_, r) => req_refs(out, r)
+  })
+  ty_refs(out, f.sf_ret)
+  f.sf_where.for_each(w => req_refs(out, w.1))
+}
+
+fn nominal_refs(out: scoped mut List[Ref], sn: s.SigNominal) -> Unit / {} {
+  match sn.sn_kind {
+    .SKRecord(fs) => fs.for_each(f => ty_refs(out, f.typ)),
+    .SKClass(fs) => fs.for_each(f => ty_refs(out, f.typ)),
+    .SKEnum(cs) => cs.for_each(c => c.fields.for_each(f => ty_refs(out, f.typ)))
+  }
+  sn.sn_conforms.for_each(ir => iface_refs(out, ir))
+  sn.sn_methods.for_each(p => fn_refs(out, p.1))
+}
+
+fn seeds(local: s.PubSig) -> List[Ref] / {} = List[Ref].build { out =>
+  local.ps_nominals.for_each(sn => nominal_refs(out, sn))
+  local.ps_ifaces.for_each(si => si.si_methods.for_each(p => fn_refs(out, p.1)))
+  local.ps_witnesses.for_each(sw => {
+    iface_refs(out, sw.sw_iface)
+    ty_refs(out, sw.sw_target)
+    sw.sw_where.for_each(w => req_refs(out, w.1))
+    sw.sw_methods.for_each(p => fn_refs(out, p.1))
+  })
+  local.ps_extensions.for_each(sx => {
+    ty_refs(out, sx.sx_target)
+    sx.sx_methods.for_each(p => fn_refs(out, p.1))
+  })
+  local.ps_constraints.for_each(sc => sc.sc_reqs.for_each(r => req_refs(out, r)))
+  local.ps_fns.for_each(p => fn_refs(out, p.1))
+  local.ps_consts.for_each(c => ty_refs(out, c.sk_ty))
+}
+
+pub record External(nominals: Map[String, s.SigNominal], ifaces: Map[String, s.SigIface])
+
+fn visit(ext: External, noms: scoped mut Map[String, s.SigNominal],
+         ifaces: scoped mut Map[String, s.SigIface], ref: Ref) -> Unit / {} {
+  let next = List[Ref].build { out =>
+    match ref {
+      .Nominal(k) => if !noms.contains(k) {
+        match ext.nominals.get(k) {
+          .Some(sn) => { ignore(noms.insert(k, sn)); nominal_refs(out, sn) },
+          .None => unit
+        }
+      },
+      .Iface(k) => if !ifaces.contains(k) {
+        match ext.ifaces.get(k) {
+          .Some(si) => {
+            ignore(ifaces.insert(k, si))
+            si.si_methods.for_each(p => fn_refs(out, p.1))
+          },
+          .None => unit
+        }
+      }
+    }
+  }
+  next.for_each(x => visit(ext, noms, ifaces, x))
+}
+
+// Only external symbols are in the lookup tables. Local declarations and
+// prelude names therefore terminate the walk, even for recursive types.
+pub fn close_transitive_sigs(ext: External, local: s.PubSig) -> (List[s.SigNominal], List[s.SigIface]) / {} {
+  let mut ifaces = empty[s.SigIface]()
+  let noms = Map[String, s.SigNominal].build { ns =>
+    ifaces = Map[String, s.SigIface].build { ids =>
+      seeds(local).for_each(x => visit(ext, ns, ids, x))
+    }
+  }
+  (values(noms), values(ifaces))
+}
+
+fn external_sigs(cat: t.Catalog, root: String) -> External / {} {
+  let noms = Map[String, s.SigNominal].build { out =>
+    cat.cat_nominals.entries().for_each(p => {
+      if !cat.cat_local_decls.contains(p.0) && p.0 != "Bounce" {
+        let owner = match cat.cat_nominal_roots.get(p.0) { .Some(r) => r, .None => root }
+        ignore(out.insert(p.0, strip_nominal(cat, p.0, owner, p.1, .None)))
+      }
+    })
+  }
+  let ifaces = Map[String, s.SigIface].build { out =>
+    cat.cat_ifaces.entries().for_each(p => {
+      if !cat.cat_local_decls.contains(p.0) && p.0 != "Eq" && p.0 != "Hashable" && p.0 != "Show" {
+        ignore(out.insert(p.0, strip_iface(p.0, root, p.1, .None)))
+      }
+    })
+  }
+  External(noms, ifaces)
+}
+
+fn select[A](xs: List[A], keep: scoped fn(A) -> Bool / {}) -> List[A] / {} =
+  List[A].build { out => xs.for_each(x => { if keep(x) { out.push(x) } }) }
+
+fn private_methods(out: scoped mut List[(String, List[(String, s.SigFn)])], key: String,
+                   vis: ast.Vis, methods: List[(String, s.SigFn)]) -> Unit / {} {
+  if vis == ast.Vis.Public {
+    let ms = select(methods, p => p.1.sf_vis == ast.Vis.Internal)
+    if ms.len > 0 { out.push((key, ms)) }
+  }
+}
+
+pub fn internal_sig(cat: t.Catalog, id: graph.ModId, info: Inferred) -> s.InternalSig / {} {
+  // The closure must include references from both public and internal
+  // declarations, including internal methods of public owners.
+  let local = local_sigs(cat, id, .Some(info))
+  let (noms, ifaces) = close_transitive_sigs(external_sigs(cat, id.md_pkg.pk_root), local)
+  let nom_methods = List[(String, List[(String, s.SigFn)])].build { out =>
+    local.ps_nominals.for_each(n => private_methods(out, n.sn_key, n.sn_vis, n.sn_methods))
+  }
+  let ext_methods = List[(String, List[(String, s.SigFn)])].build { out =>
+    local.ps_extensions.for_each(x => private_methods(out, x.sx_key, x.sx_vis, x.sx_methods))
+  }
+  s.InternalSig(id.md_pkg.pk_root, id.md_path,
+    select(local.ps_nominals, n => n.sn_vis == ast.Vis.Internal),
+    select(local.ps_ifaces, i => i.si_vis == ast.Vis.Internal),
+    select(local.ps_witnesses, w => w.sw_vis == ast.Vis.Internal),
+    select(local.ps_extensions, x => x.sx_vis == ast.Vis.Internal),
+    select(local.ps_constraints, c => c.sc_vis == ast.Vis.Internal),
+    select(local.ps_fns, p => p.1.sf_vis == ast.Vis.Internal),
+    select(local.ps_consts, c => c.sk_vis == ast.Vis.Internal),
+    order.sort_pairs(nom_methods), order.sort_pairs(ext_methods), noms, ifaces)
+}

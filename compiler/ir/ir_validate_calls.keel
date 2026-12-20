@@ -1,0 +1,180 @@
+package keel_compiler version "1.0.0"
+module ir.ir_validate_calls
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_instantiate as inst
+import module ir.ir_builtin as builtin
+import module ir.ir_validate_types as v
+import module ir.ir_validate_graph as graph
+import module ir.ir_validate_cfg as cfg
+
+record Pending(index: Int, request: v.Request)
+record Work(c: v.Env, pending: MutMap[String, List[Pending]], checked: MutList[(String, (String, Int), v.Request)])
+
+fn sources(c: v.Env, ts: List[ir.IrTy], raw: List[List[v.Token]]) -> Result[List[List[v.Token]], String] / Mut {
+  let out = MutList[List[v.Token]].new()
+  let mut i = 0
+  while i < ts.len {
+    let values = graph.expand(c, raw[i], [])?
+    if values.len == 0 && r.evidence(ts[i]) { return .Err("missing evidence argument") }
+    out.push(values)
+    i = i + 1
+  }
+  .Ok(out.snapshot())
+}
+
+fn site(c: v.Env, req: v.Request, key: (String, Int)) -> Result[Unit, String] / Mut {
+  let s = match c.sites.get(key) { .Some(x) => x, .None => return .Err("unknown evidence site") }
+  let deps = sources(c, s.deps, s.origins)?
+  let args = sources(c, req.args, req.origins)?
+  let target = "${s.owner}.${req.method}"
+  let caller = match c.owner { .Some(n) => n, .None => return .Err("missing witness caller") }
+  let show = req.iface == "Show" && req.method == "show"
+  let eq = req.iface == "Eq" && req.method == "eq"
+  let hash = req.iface == "Hashable" && req.method == "hash"
+  match c.functions.get(target) {
+    .Some(f) => {
+      let binding = inst.signature(f, r.concat(s.deps, req.args), req.result)?
+      let row = inst.subst_effs(binding.effects, inst.row(f))
+      if (eq || hash || show) && row.len > 0 { return .Err("prelude witness method ${target} must be pure") }
+      if !r.eff_sub(row, req.allowed) { return .Err("${caller} is missing effect for call.witness ${target}") }
+      if builtin.may_suspend(row) { ignore(c.suspends.insert(req.origin)) }
+      c.calls.push(v.Call(caller, target, binding, r.concat(deps, args), .Witness))
+      .Ok(unit)
+    },
+    .None => {
+      if show && req.args.len == 1 && r.fits(.TString, req.result) { return v.require(c, .Show, req.args[0]) }
+      if eq && req.args.len == 2 && r.same_ty(req.args[0], req.args[1]) && r.fits(.TBool, req.result) {
+        return v.require(c, .EqOnly, req.args[0])
+      }
+      if hash && req.args.len == 2 && req.args[1] == ir.IrTy.TScopedView("HashState", []) && r.fits(.TUnit, req.result) {
+        return v.require(c, .HashOnly, req.args[0])
+      }
+      .Err("unknown witness method ${target}")
+    }
+  }
+}
+
+fn requests(w: Work, name: String) -> List[Pending] / {} =
+  match w.pending.get(name) { .Some(xs) => xs, .None => [] }
+
+fn dispatch(w: Work, caller: String, req: v.Request, raw: List[v.Token]) -> Result[Bool, String] / Mut {
+  let ts = graph.expand(w.c, raw, [])?
+  if ts.len == 0 { return .Err("missing evidence provenance in call.witness ${req.method}") }
+  let mut changed = false
+  let mut i = 0
+  while i < ts.len {
+    match ts[i] {
+      .Param(name, idx) => {
+        let prev = requests(w, name)
+        let next = Pending(idx, req)
+        if !r.has(prev, next) {
+          ignore(w.pending.insert(name, r.append(prev, next)))
+          changed = true
+        }
+      },
+      .Site(key) => {
+        if v.add(w.checked, (caller, key, req)) {
+          site(w.c.copy(owner = .Some(caller)), req, key)?
+          changed = true
+        }
+      },
+      _ => return .Err("unknown evidence provenance in call.witness ${req.method}")
+    }
+    i = i + 1
+  }
+  .Ok(changed)
+}
+
+fn specialize(w: Work, call: v.Call, req: v.Request) -> Result[v.Request, String] / Mut {
+  let ts = call.binding.types
+  let es = call.binding.effects
+  let origins = MutList[List[v.Token]].new()
+  let mut i = 0
+  while i < req.origins.len {
+    let raw = req.origins[i]
+    let mut j = 0
+    let mut merged: List[v.Token] = []
+    while j < raw.len {
+      match raw[j] {
+        .Param(name, idx) if name == call.target && idx < call.origins.len => {
+          let resolved = graph.expand(w.c, call.origins[idx], [])?
+          merged = cfg.union(merged, resolved)
+        },
+        t => merged = cfg.union(merged, [t])
+      }
+      j = j + 1
+    }
+    origins.push(merged)
+    i = i + 1
+  }
+  .Ok(req.copy(args = req.args.map(t => inst.subst(ts, es, t)), result = inst.subst(ts, es, req.result),
+    allowed = inst.subst_effs(es, req.allowed), origins = origins.snapshot()))
+}
+
+fn propagate(w: Work, call: v.Call) -> Result[Bool, String] / Mut {
+  let c = w.c.copy(owner = .Some(call.caller))
+  let before = v.requirements(c, call.caller).len
+  let mut changed = false
+  let pending = requests(w, call.target)
+  let mut i = 0
+  while i < pending.len {
+    let p = pending[i]
+    if p.index < call.origins.len {
+      let req = specialize(w, call, p.request)?
+      if dispatch(w, call.caller, req, call.origins[p.index])? { changed = true }
+    }
+    i = i + 1
+  }
+  let caps = v.requirements(c, call.target)
+  i = 0
+  while i < caps.len {
+    let (name, cap) = caps[i]
+    match call.binding.types.get(name) {
+      .Some(t) => v.require(c, cap, t)?,
+      .None => unit
+    }
+    i = i + 1
+  }
+  .Ok(changed || before != v.requirements(c, call.caller).len)
+}
+
+pub fn verify(c: v.Env) -> Result[Unit, String] / Mut {
+  let w = Work(c, MutMap[String, List[Pending]].new(), MutList[(String, (String, Int), v.Request)].new())
+  let mut i = 0
+  while i < c.witnesses.len {
+    let (req, tok) = c.witnesses[i]
+    ignore(dispatch(w, req.origin.0, req, [tok])?)
+    i = i + 1
+  }
+  graph.finite(c)?
+  let mut changed = true
+  while changed {
+    changed = false
+    let n = c.calls.len
+    i = n
+    while i > 0 {
+      i = i - 1
+      if propagate(w, c.calls[i])? { changed = true }
+    }
+    if c.calls.len != n {
+      changed = true
+      graph.finite(c)?
+    }
+  }
+  // A witness can introduce a suspension point after the CFG was checked.
+  // Replay only affected functions with the resolved suspension sites.
+  if c.suspends.len > 0 {
+    let replayed = MutSet[String].new()
+    i = 0
+    while i < c.witnesses.len {
+      let key = c.witnesses[i].0.origin
+      if c.suspends.contains(key) && replayed.insert(key.0) {
+        cfg.verify_function(c, v.target(c, key.0)?)?
+      }
+      i = i + 1
+    }
+  }
+  .Ok(unit)
+}

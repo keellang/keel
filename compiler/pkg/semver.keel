@@ -1,0 +1,183 @@
+package keel_compiler version "1.0.0"
+module pkg.semver
+
+import module pkg.text
+
+pub enum PreId { PreNum(value: Int), PreIdent(value: String) }
+pub record Version(major: Int, minor: Int, patch: Int, pre: List[PreId], build: List[String])
+pub enum Op { Eq, Gt, Ge, Lt, Le, Caret, Tilde }
+pub record Comparator(op: Op, major: Int, minor: Option[Int], patch: Option[Int], pre: List[PreId])
+
+fn digit(c: Int) -> Bool / {} = c >= 48 && c <= 57
+fn ident(c: Int) -> Bool / {} = digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+fn index(raw: Bytes, start: Int, ch: Int) -> Option[Int] / {} {
+  let mut i = start
+  while i < raw.len { if raw[i] == ch { return .Some(i) }; i = i + 1 }
+  .None
+}
+fn parse_int(s: String, leading: Bool) -> Result[Int, String] / {} {
+  let b = s.bytes()
+  if b.len == 0 { return .Err("empty numeric component") }
+  let mut k = 0
+  while k < b.len {
+    if !digit(b[k]) { return .Err("invalid numeric component: ${s}") }
+    k = k + 1
+  }
+  if !leading && b.len > 1 && b[0] == 48 { return .Err("leading zero not allowed in numeric component: ${s}") }
+  let mut n = 0
+  let mut i = 0
+  while i < b.len {
+    let d = b[i] - 48
+    if n > 99999999 { return .Err("numeric component out of range: ${s}") }
+    n = n * 10 + d
+    i = i + 1
+  }
+  if n > 999999999 { .Err("numeric component out of range: ${s}") } else { .Ok(n) }
+}
+fn ids(s: String, prerelease: Bool) -> Result[List[PreId], String] / {} {
+  if s == "" { return .Err(if prerelease { "empty prerelease identifier" } else { "empty build metadata" }) }
+  let parts = text.split(s, 46)
+  let mut failure: Option[String] = .None
+  let out = List[PreId].build { values =>
+    let mut i = 0
+    while i < parts.len {
+      let p = parts[i].bytes()
+      if p.len == 0 { failure = .Some(if prerelease { "empty prerelease identifier" } else { "empty build metadata identifier" }); break }
+      let mut numeric = true
+      let mut j = 0
+      while j < p.len {
+        if !ident(p[j]) { failure = .Some(if prerelease { "invalid prerelease identifier: ${parts[i]}" } else { "invalid build metadata identifier: ${parts[i]}" }); break }
+        if !digit(p[j]) { numeric = false }
+        j = j + 1
+      }
+      match failure { .Some(_) => break, .None => () }
+      if prerelease && numeric {
+        match parse_int(parts[i], false) {
+          .Ok(n) => values.push(.PreNum(n)),
+          .Err(message) => { failure = .Some(message); break }
+        }
+      } else { values.push(.PreIdent(parts[i])) }
+      i = i + 1
+    }
+  }
+  match failure { .Some(message) => .Err(message), .None => .Ok(out) }
+}
+fn build_ids(s: String) -> Result[List[String], String] / {} {
+  let parsed = ids(s, false)?
+  .Ok(parsed.map(x => match x { .PreIdent(value) => value, .PreNum(value) => "${value}" }))
+}
+fn parse_core(s: String, pre: List[PreId], build: List[String]) -> Result[Version, String] / {} {
+  let p = text.split(s, 46)
+  if p.len != 3 { return .Err("invalid SemVer version: ${s}") }
+  .Ok(Version(parse_int(p[0], false)?, parse_int(p[1], false)?, parse_int(p[2], false)?, pre, build))
+}
+pub fn parse_version(raw: String) -> Result[Version, String] / {} {
+  let b = raw.bytes()
+  let plus = index(b, 0, 43)
+  let corepre = match plus { .Some(i) => text.decode(b[0..<i]), .None => raw }
+  let build: List[String] = match plus { .Some(i) => build_ids(text.decode(b[i + 1..<b.len]))?, .None => [] }
+  let cp = corepre.bytes()
+  let dash = index(cp, 0, 45)
+  let core = match dash { .Some(i) => text.decode(cp[0..<i]), .None => corepre }
+  let pre: List[PreId] = match dash { .Some(i) => ids(text.decode(cp[i + 1..<cp.len]), true)?, .None => [] }
+  parse_core(core, pre, build)
+}
+pub fn parse_git_tag(tag: String) -> Option[Version] / {} {
+  let b = tag.bytes()
+  let raw = if b.len > 1 && b[0] == 118 && digit(b[1]) { text.decode(b[1..<b.len]) } else { tag }
+  match parse_version(raw) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+fn cmp_int(a: Int, b: Int) -> Int / {} = if a < b { -1 } else if a > b { 1 } else { 0 }
+fn cmp_pre(a: List[PreId], b: List[PreId]) -> Int / {} {
+  let mut i = 0
+  while i < a.len && i < b.len {
+    let c = match (a[i], b[i]) {
+      (.PreNum(x), .PreNum(y)) => cmp_int(x, y),
+      (.PreNum(_), .PreIdent(_)) => -1,
+      (.PreIdent(_), .PreNum(_)) => 1,
+      (.PreIdent(x), .PreIdent(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if c != 0 { return c }
+    i = i + 1
+  }
+  cmp_int(a.len, b.len)
+}
+pub fn compare_version(a: Version, b: Version) -> Int / {} {
+  let x = cmp_int(a.major, b.major)
+  if x != 0 { return x }
+  let y = cmp_int(a.minor, b.minor)
+  if y != 0 { return y }
+  let z = cmp_int(a.patch, b.patch)
+  if z != 0 { return z }
+  match (a.pre.len == 0, b.pre.len == 0) { (true, true) => 0, (true, false) => 1, (false, true) => -1, _ => cmp_pre(a.pre, b.pre) }
+}
+pub fn equal_precedence(a: Version, b: Version) -> Bool / {} = compare_version(a, b) == 0
+fn pre_string(xs: List[PreId]) -> String / {} = xs.map(x => match x { .PreNum(n) => "${n}", .PreIdent(s) => s }).join(".")
+pub fn version_to_string(v: Version) -> String / {} {
+  let base = "${v.major}.${v.minor}.${v.patch}"
+  let p = if v.pre.len == 0 { base } else { base.concat("-").concat(pre_string(v.pre)) }
+  if v.build.len == 0 { p } else { p.concat("+").concat(v.build.join(".")) }
+}
+fn trim(s: String) -> String / {} {
+  let b = s.bytes(); let mut a = 0; let mut z = b.len
+  while a < z && (b[a] == 32 || b[a] == 9) { a = a + 1 }
+  while z > a && (b[z - 1] == 32 || b[z - 1] == 9) { z = z - 1 }
+  text.decode(b[a..<z])
+}
+fn comparator(raw: String) -> Result[Comparator, String] / {} {
+  let s = trim(raw)
+  if s == "" { return .Err("empty version comparator") }
+  let b = s.bytes(); let mut n = 0
+  let op = if b[0] == 94 { n = 1; .Caret } else if b[0] == 126 { n = 1; .Tilde } else if b[0] == 62 { if b.len > 1 && b[1] == 61 { n = 2; .Ge } else { n = 1; .Gt } } else if b[0] == 60 { if b.len > 1 && b[1] == 61 { n = 2; .Le } else { n = 1; .Lt } } else if b[0] == 61 { n = 1; .Eq } else { .Eq }
+  let rest = trim(text.decode(b[n..<b.len]))
+  let r = rest.bytes(); let dash = index(r, 0, 45)
+  let core = match dash { .Some(i) => text.decode(r[0..<i]), .None => rest }
+  let p = text.split(core, 46)
+  if p.len < 1 || p.len > 3 { return .Err("invalid version comparator: ${s}") }
+  if (match dash { .Some(_) => true, .None => false }) && p.len != 3 { return .Err("prerelease requires major.minor.patch in: ${s}") }
+  let major = parse_int(p[0], false)?
+  let minor: Option[Int] = if p.len > 1 { .Some(parse_int(p[1], false)?) } else { .None }
+  let patch: Option[Int] = if p.len > 2 { .Some(parse_int(p[2], false)?) } else { .None }
+  let pre: List[PreId] = match dash { .Some(i) => ids(text.decode(r[i + 1..<r.len]), true)?, .None => [] }
+  .Ok(Comparator(op, major, minor, patch, pre))
+}
+pub fn parse_requirement(raw: String) -> Result[List[Comparator], String] / {} {
+  let s = trim(raw); if s == "" { return .Err("empty version requirement") }
+  let parts = text.split(s, 44)
+  let mut result: Result[Unit, String] = .Ok(unit)
+  let out = List[Comparator].build { values =>
+    let mut i = 0
+    while i < parts.len {
+      match comparator(parts[i]) {
+        .Ok(value) => values.push(value),
+        .Err(message) => { result = .Err(message); break }
+      }
+      i = i + 1
+    }
+  }
+  result?
+  .Ok(out)
+}
+fn version(major: Int, minor: Int, patch: Int, pre: List[PreId]) -> Version / {} = Version(major, minor, patch, pre, [])
+fn number(value: Option[Int]) -> Int / {} = match value { .Some(n) => n, .None => 0 }
+fn present(value: Option[Int]) -> Bool / {} = match value { .Some(_) => true, .None => false }
+fn cmp(c: Comparator, v: Version) -> Bool / {} {
+  let mi = number(c.minor); let pa = number(c.patch)
+  let base = version(c.major, mi, pa, c.pre); let order = compare_version(v, base)
+  match c.op {
+    .Eq => order == 0, .Gt => order > 0, .Ge => order >= 0, .Lt => order < 0, .Le => order <= 0,
+    .Caret => { let upper = if c.major > 0 || !present(c.minor) { version(c.major + 1, 0, 0, []) } else if mi > 0 || !present(c.patch) { version(0, mi + 1, 0, []) } else { version(0, 0, pa + 1, []) }; order >= 0 && compare_version(v, upper) < 0 },
+    .Tilde => { let upper = if !present(c.minor) { version(c.major + 1, 0, 0, []) } else { version(c.major, mi + 1, 0, []) }; order >= 0 && compare_version(v, upper) < 0 }
+  }
+}
+pub fn matches(req: List[Comparator], v: Version) -> Bool / {} {
+  if v.pre.len > 0 {
+    let mut admitted = false; let mut i = 0
+    while i < req.len { let c = req[i]; if c.pre.len > 0 && c.major == v.major && c.minor == .Some(v.minor) && c.patch == .Some(v.patch) { admitted = true }; i = i + 1 }
+    if !admitted { return false }
+  }
+  let mut i = 0; while i < req.len { if !cmp(req[i], v) { return false }; i = i + 1 }; true
+}
+pub fn requirement_to_string(req: List[Comparator]) -> String / {} {
+  req.map(c => { let op = match c.op { .Eq => "=", .Gt => ">", .Ge => ">=", .Lt => "<", .Le => "<=", .Caret => "^", .Tilde => "~" }; let core = if present(c.patch) { "${c.major}.${number(c.minor)}.${number(c.patch)}" } else if present(c.minor) { "${c.major}.${number(c.minor)}" } else { "${c.major}" }; op.concat(core).concat(if c.pre.len == 0 { "" } else { "-".concat(pre_string(c.pre)) }) }).join(", ")
+}

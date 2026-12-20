@@ -1,0 +1,344 @@
+package keel_compiler version "1.0.0"
+module pkg.manifest
+
+import module support.diag
+import module pkg.text
+import module pkg.git_validate as gv
+import module pkg.semver
+
+pub enum GitSelector { GitRev(value: String), GitTag(value: String), GitBranch(value: String), GitVersion(value: List[semver.Comparator]) }
+pub record GitDep(url: String, canonical_url: String, selector: GitSelector, subdir: String)
+pub enum Source { Local(path: String), Builtin(name: String), Git(dep: GitDep) }
+pub record Dependency(source: Source, at: diag.Span, dev: Bool)
+pub record Manifest(name: String, version: String, entry: List[String], lib: List[String],
+                    has_explicit_entry: Bool, has_explicit_lib: Bool, src_dir: String,
+                    deps: Map[String, Dependency], dev_deps: Map[String, Dependency])
+
+record Line(source: String, size: Int, number: Int, offset: Int, raw: Bytes)
+record Field(value: String, at: diag.Span)
+
+fn span(line: Line, start: Int, end: Int) -> diag.Span / {} {
+  let first = line.offset + start
+  let last = if end > start { line.offset + end } else { first + 1 }
+  diag.Span(line.source, first, if last > line.size { line.size } else { last },
+            line.number, start + 1)
+}
+
+fn invalid(at: diag.Span, message: String) -> diag.Diag / {} =
+  diag.Diag("E_MANIFEST", message, [("here", at)])
+
+fn rest(line: Line, start: Int, message: String) -> diag.Diag / {} =
+  invalid(span(line, start, line.raw.len), message)
+
+fn space(c: Int) -> Bool / {} = c == 32 || c == 9 || c == 13
+
+fn skip(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && space(raw[i]) { i = i + 1 }
+  i
+}
+
+fn trim(raw: Bytes, end: Int) -> String / {} {
+  let mut start = 0
+  let mut stop = end
+  while start < stop && (space(raw[start]) || raw[start] == 12) { start = start + 1 }
+  while stop > start && (space(raw[stop - 1]) || raw[stop - 1] == 12) { stop = stop - 1 }
+  text.decode(raw[start..<stop])
+}
+
+fn uncomment(raw: Bytes) -> Bytes / {} {
+  let mut i = 0
+  let mut quoted = false
+  while i < raw.len {
+    if raw[i] == 34 { quoted = !quoted }
+    else if quoted && raw[i] == 92 { i = i + 1 }
+    else if !quoted && raw[i] == 35 { return raw[0..<i] }
+    i = i + 1
+  }
+  raw
+}
+
+fn alpha(c: Int) -> Bool / {} = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+fn alnum(c: Int) -> Bool / {} = alpha(c) || (c >= 48 && c <= 57)
+
+fn key_end(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && (alnum(raw[i]) || raw[i] == 45) { i = i + 1 }
+  i
+}
+
+fn scan(line: Line, start: Int, out: scoped mut Bytes) -> Result[Int, diag.Diag] / {} {
+  let raw = line.raw
+  if start == raw.len || raw[start] != 34 {
+    return .Err(invalid(span(line, start, start + 1), "expected a quoted string"))
+  }
+  let mut i = start + 1
+  while i < raw.len {
+    let c = raw[i]
+    if c == 34 { return .Ok(i + 1) }
+    if c == 92 {
+      if i + 1 == raw.len { return .Err(rest(line, i, "unfinished escape")) }
+      let escaped = raw[i + 1]
+      match escaped {
+        34 => out.push_byte(34),
+        92 => out.push_byte(92),
+        110 => out.push_byte(10),
+        114 => out.push_byte(13),
+        116 => out.push_byte(9),
+        _ => {
+          let ch = match raw[i + 1..<i + 2].to_string() { .Ok(v) => v, .Err(_) => "�" }
+          return .Err(invalid(span(line, i, i + 2), "unsupported escape: \\${ch}"))
+        }
+      }
+      i = i + 1
+    } else if c < 32 || c == 127 {
+      return .Err(invalid(span(line, i, i + 1), "unescaped control character in string"))
+    } else {
+      out.push_byte(c)
+    }
+    i = i + 1
+  }
+  .Err(rest(line, start, "unterminated string"))
+}
+
+fn quoted(line: Line, start: Int) -> Result[Field, diag.Diag] / {} {
+  let mut result: Result[Int, diag.Diag] = .Ok(start)
+  let bytes = Bytes.build { out => result = scan(line, start, out) }
+  let stop = result?
+  .Ok(Field(text.decode(bytes), span(line, start, stop)))
+}
+
+fn require_end(line: Line, pos: Int) -> Result[Unit, diag.Diag] / {} {
+  let next = skip(line.raw, pos)
+  if next < line.raw.len { return .Err(rest(line, next, "unexpected tokens after value")) }
+  .Ok(unit)
+}
+
+fn parse_fields(line: Line, start: Int, fields: scoped mut Map[String, Field]) -> Result[diag.Span, diag.Diag] / {} {
+  let raw = line.raw
+  if start == raw.len || raw[start] != 123 {
+    return .Err(rest(line, start, "dependency requires a path, builtin, or git table"))
+  }
+  let mut i = skip(raw, start + 1)
+  while i < raw.len && raw[i] != 125 {
+    let stop = key_end(raw, i)
+    if stop == i { return .Err(rest(line, i, "expected dependency field key")) }
+    let key = text.decode(raw[i..<stop])
+    let eq = skip(raw, stop)
+    if eq == raw.len || raw[eq] != 61 {
+      return .Err(rest(line, eq, "expected '=' after dependency field ${key}"))
+    }
+    let value = quoted(line, skip(raw, eq + 1))?
+    if fields.contains(key) {
+      return .Err(invalid(span(line, i, stop), "duplicate dependency field ${key}"))
+    }
+    ignore(fields.insert(key, value))
+    i = skip(raw, value.at.stop - line.offset)
+    if i == raw.len || raw[i] == 125 { break }
+    if raw[i] != 44 { return .Err(rest(line, i, "expected ',' or '}' in dependency table")) }
+    let next = skip(raw, i + 1)
+    if next < raw.len && raw[next] == 125 {
+      return .Err(invalid(span(line, i, i + 1), "trailing comma not allowed in dependency table"))
+    }
+    i = next
+  }
+  if i == raw.len { return .Err(rest(line, i, "expected closing }")) }
+  require_end(line, i + 1)?
+  .Ok(span(line, start, i + 1))
+}
+
+fn dependency(line: Line, start: Int) -> Result[Source, diag.Diag] / {} {
+  let mut result: Result[diag.Span, diag.Diag] = .Ok(diag.no_span())
+  let fields = Map[String, Field].build { out => result = parse_fields(line, start, out) }
+  let at = result?
+  let pairs = fields.entries()
+  let mut i = 0
+  let mut sources = 0
+  while i < pairs.len {
+    let (key, value) = pairs[i]
+    if key == "path" || key == "builtin" || key == "git" {
+      sources = sources + 1
+    } else if key != "rev" && key != "tag" && key != "branch" && key != "version" && key != "subdir" {
+      return .Err(invalid(value.at, "unknown dependency field: ${key}"))
+    }
+    i = i + 1
+  }
+  if sources == 0 {
+    return .Err(invalid(at, "dependency requires exactly one of path, builtin, or git"))
+  }
+  if sources > 1 {
+    return .Err(invalid(at, "dependency cannot specify multiple sources (path/builtin/git)"))
+  }
+  // Validate Git URL, selector, and subdir identically to Stage 0.
+  match fields.get("git") {
+    .Some(field) => {
+      let canonical = match gv.normalize_git_url(field.value) {
+        .Ok(u) => u,
+        .Err(msg) => return .Err(invalid(field.at, msg))
+      }
+      let selectors = List[(String, Field)].build { out =>
+        let names = ["rev", "tag", "branch", "version"]
+        let mut j = 0
+        while j < names.len {
+          match fields.get(names[j]) {
+            .Some(sel) => out.push((names[j], sel)),
+            .None => ()
+          }
+          j = j + 1
+        }
+      }
+      if selectors.len == 0 {
+        return .Err(invalid(at, "git dependency requires exactly one of rev, tag, branch, or version"))
+      }
+      if selectors.len > 1 {
+        return .Err(invalid(at, "git dependency cannot specify multiple selectors (rev/tag/branch/version)"))
+      }
+      let (sel_key, sel_field) = selectors[0]
+      let selector: GitSelector = if sel_key == "rev" {
+        match gv.validate_git_rev(sel_field.value) {
+          .Ok(rev) => .GitRev(rev),
+          .Err(msg) => return .Err(invalid(sel_field.at, msg))
+        }
+      } else if sel_key == "tag" || sel_key == "branch" {
+        match gv.validate_git_ref(sel_field.value) {
+          .Ok(ref) => if sel_key == "tag" { .GitTag(ref) } else { .GitBranch(ref) },
+          .Err(msg) => return .Err(invalid(sel_field.at, msg))
+        }
+      } else {
+        match semver.parse_requirement(sel_field.value) {
+          .Ok(req) => .GitVersion(req),
+          .Err(msg) => return .Err(invalid(sel_field.at, msg))
+        }
+      }
+      let subdir = match fields.get("subdir") {
+        .Some(sub) => match gv.normalize_subdir(sub.value) {
+          .Ok(path) => path,
+          .Err(msg) => return .Err(invalid(sub.at, msg))
+        },
+        .None => "."
+      }
+      return .Ok(.Git(GitDep(field.value, canonical, selector, subdir)))
+    },
+    .None => ()
+  }
+  let local = fields.contains("path")
+  if pairs.len > 1 {
+    let message = if local { "path dependency does not accept git selector fields" }
+                  else { "builtin dependency does not accept extra fields" }
+    return .Err(invalid(at, message))
+  }
+  let field = pairs[0].1
+  if field.value == "" { return .Err(invalid(field.at, "empty dependency target")) }
+  if local { .Ok(.Local(field.value)) } else { .Ok(.Builtin(field.value)) }
+}
+
+fn parse_line(line: Line, table: String, tables: scoped mut Set[String],
+              fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency]) -> Result[String, diag.Diag] / {} {
+  let raw = line.raw
+  let lead = skip(raw, 0)
+  let body = trim(raw, raw.len)
+  if body == "" { return .Ok(table) }
+  if body.bytes()[0] == 91 {
+    if body != "[package]" && body != "[dependencies]" && body != "[dev-dependencies]" {
+      return .Err(rest(line, lead, "unsupported table"))
+    }
+    let section = text.decode(body.bytes()[1..<body.byte_len() - 1])
+    if !tables.insert(section) { return .Err(rest(line, lead, "reopened table ${section}")) }
+    return .Ok(section)
+  }
+  let mut eq = 0
+  while eq < raw.len && raw[eq] != 61 { eq = eq + 1 }
+  if eq == raw.len { return .Err(rest(line, lead, "expected key = value")) }
+  let key = trim(raw, eq)
+  let at = span(line, lead, eq)
+  if key == "" || key_end(key.bytes(), 0) != key.byte_len() {
+    return .Err(invalid(at, "invalid bare key"))
+  }
+  if table == "" { return .Err(rest(line, lead, "key outside supported table")) }
+  let start = skip(raw, eq + 1)
+  if table == "package" {
+    if fields.contains(key) { return .Err(invalid(at, "duplicate key ${key}")) }
+    let value = quoted(line, start)?
+    require_end(line, value.at.stop - line.offset)?
+    ignore(fields.insert(key, value))
+  } else {
+    let dev = table == "dev-dependencies"
+    match deps.get(key) {
+      .Some(old) if dev == old.dev => return .Err(invalid(at, "duplicate key ${key}")),
+      .Some(_) => return .Err(invalid(at, "duplicate dependency across dependencies and dev-dependencies: ${key}")),
+      .None => ()
+    }
+    let source = dependency(line, start)?
+    ignore(deps.insert(key, Dependency(source, span(line, lead, raw.len), dev)))
+  }
+  .Ok(table)
+}
+
+fn lines(source: String, raw: Bytes, tables: scoped mut Set[String],
+         fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency]) -> Result[Unit, diag.Diag] / {} {
+  let mut table = ""
+  let mut number = 1
+  let mut start = 0
+  let mut i = 0
+  while i <= raw.len {
+    if i == raw.len || raw[i] == 10 {
+      let line = Line(source, raw.len, number, start, uncomment(raw[start..<i]))
+      table = parse_line(line, table, tables, fields, deps)?
+      number = number + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn value(fields: Map[String, Field], first: diag.Span, key: String, default: String) -> Result[Field, diag.Diag] / {} =
+  match fields.get(key) {
+    .Some(field) if field.value == "" => .Err(invalid(field.at, "empty package.${key}")),
+    .Some(field) => .Ok(field),
+    .None if default == "" => .Err(invalid(first, "missing package.${key}")),
+    .None => .Ok(Field(default, first))
+  }
+
+fn dotted(field: Field, key: String) -> Result[List[String], diag.Diag] / {} {
+  let parts = text.split(field.value, 46)
+  let mut i = 0
+  while i < parts.len {
+    let raw = parts[i].bytes()
+    let mut j = 0
+    while j < raw.len && alnum(raw[j]) { j = j + 1 }
+    if j != raw.len || j == 0 || !alpha(raw[0]) {
+      return .Err(invalid(field.at, "invalid dotted module name for package.${key}: ${field.value}"))
+    }
+    i = i + 1
+  }
+  .Ok(parts)
+}
+
+pub fn parse(source: String, contents: String) -> Result[Manifest, diag.Diag] / {} {
+  let raw = contents.bytes()
+  let mut status: Result[Unit, diag.Diag] = .Ok(unit)
+  let mut values: Map[String, Field] = Map[String, Field].build { out => () }
+  let deps = Map[String, Dependency].build { deps =>
+    values = Map[String, Field].build { fields =>
+      ignore(Set[String].build { tables => status = lines(source, raw, tables, fields, deps) })
+    }
+  }
+  status?
+  let first = diag.Span(source, 0, if raw.len == 0 { 0 } else { 1 }, 1, 1)
+  let entry = value(values, first, "entry", "main")?
+  let lib = value(values, first, "lib", "lib")?
+  let entry_path = dotted(entry, "entry")?
+  let lib_path = dotted(lib, "lib")?
+  let src = value(values, first, "src_dir", "src")?
+  let version = value(values, first, "version", "")?
+  let name = value(values, first, "name", "")?
+  let dev_deps = Map[String, Dependency].build { out =>
+    deps.entries().for_each(pair => match pair.1.dev {
+      true => ignore(out.insert(pair.0, pair.1)),
+      false => ()
+    })
+  }
+  .Ok(Manifest(name.value, version.value, entry_path, lib_path, values.contains("entry"),
+               values.contains("lib"), src.value, deps, dev_deps))
+}

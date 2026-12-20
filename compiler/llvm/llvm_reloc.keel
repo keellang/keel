@@ -1,0 +1,251 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_reloc
+
+import module ir.ir
+import module ir.ir_link as link
+import module ir.ir_validate as validator
+import module llvm.llvm_abi as abi
+import module llvm.llvm_emit as emit
+import module llvm.llvm_meta as meta
+import module llvm.llvm_debug as dwarf
+import module support.blake256
+import module support.diag
+
+pub record UnitPlan(up_owner: link.Owner, up_owner_key: String, up_reloc_sym: String,
+                    up_ll: String, up_fn_count: Int)
+pub record SplitPlan(sp_units: List[UnitPlan], sp_glue_ll: String)
+
+pub record LazyUnit(lu_owner: link.Owner, lu_owner_key: String, lu_reloc_sym: String,
+                    lu_fn_count: Int, lu_span_count: Int, lu_ctfe_sig: String, lu_funcs: List[ir.Func])
+pub record LazySplitPlan(lsp_units: List[LazyUnit], lsp_glue_ll: String,
+                         lsp_debug: Bool, lsp_mode: meta.Mode, lsp_symbols: Map[String, String],
+                         lsp_ctfe: Set[String])
+
+fn owner_key(owner: link.Owner) -> String / {} = match owner {
+  .OwnerPrelude => "prelude",
+  .OwnerModule(id) => "mod:${id}"
+}
+
+fn step_symbol(mode: meta.Mode, key: String, name: String) -> String / {} {
+  let salt = match mode { .ModeExe => "step", .ModeLib(p) => "step-lib:${p}" }
+  let bytes = Bytes.build { out =>
+    out.push_string(salt)
+    out.push_byte(0)
+    out.push_string(key)
+    out.push_byte(0)
+    out.push_string(name)
+  }
+  "keel_step_".concat(blake256.hash_bytes(bytes))
+}
+
+fn reloc_symbol(mode: meta.Mode, key: String, entries: List[emit.RelocRef]) -> String / {} {
+  let bytes = Bytes.build { out =>
+    out.push_string(match mode {
+      .ModeExe => "reloc-v1", .ModeLib(p) => "reloc-v1-lib:${p.byte_len()}:${p}"
+    })
+    out.push_byte(0)
+    out.push_string("${key.byte_len()}:${key}")
+    out.push_byte(0)
+    entries.for_each(ref => {
+      let (tag, name) = emit.reloc_key(ref)
+      out.push_string("${tag}:${name.byte_len()}:${name}")
+      out.push_byte(0)
+    })
+  }
+  "keel_reloc_".concat(blake256.hash_bytes(bytes))
+}
+
+fn relocation(op: ir.Opcode) -> Option[emit.RelocRef] / {} = match op {
+  .ConstGet(name) => .Some(.RelocConst(name)),
+  .Construct(name) => .Some(.RelocSchema(name)),
+  .ClosureMake(name) => .Some(.RelocFn(name)),
+  .CallDirect(name) => .Some(.RelocFn(name)),
+  .Lit(_) => .None, .Unary(_) => .None, .Binary(_) => .None,
+  .IoOp(_) => .None, .AsyncIoOp(_) => .None, .IntOp(_) => .None, .StringOp(_) => .None,
+  .TupleMake => .None, .TupleGet(_) => .None, .FieldGet(_) => .None,
+  .FieldSet(_) => .None, .Copy(_) => .None, .Variant(_, _) => .None,
+  .TagIs(_) => .None, .Payload(_) => .None, .ListMake => .None, .Index => .None,
+  .CollectionNew => .None, .CollectionOp(_) => .None, .BuilderNew => .None,
+  .BuilderOp(_) => .None, .BuilderFreeze => .None, .SliceBorrow => .None,
+  .SliceOp(_) => .None, .CellNew => .None, .CellGet => .None, .CellSet => .None,
+  .CallIndirect => .None, .EvidenceMake(_) => .None, .CallWitness(_) => .None,
+  .DeferPush => .None, .DeferRun => .None, .RecoverEnter(_) => .None,
+  .RecoverExit => .None, .Panic => .None, .Trace => .None, .RefEq => .None,
+  .AtomicOp(_) => .None, .MutexOp(_) => .None, .ChannelOp(_) => .None,
+  .TaskOp(_) => .None, .AsyncSpawn => .None, .AsyncAwait => .None,
+  .AsyncScope => .None, .ParMap => .None, .ParReduce => .None
+}
+
+// Slot zero is the unit's span base. All other slots follow first-use order.
+fn collect_unit_relocs(funcs: List[ir.Func], slots: MutMap[(String, String), Int]) -> List[emit.RelocRef] / Mut {
+  let entries = MutList[emit.RelocRef].new()
+  funcs.for_each(f => f.blocks.for_each(b => b.code.for_each(ins => {
+    match relocation(ins.op) {
+      .None => unit,
+      .Some(ref) => {
+        let key = emit.reloc_key(ref)
+        if !slots.contains(key) {
+          ignore(slots.insert(key, entries.len + 1))
+          entries.push(ref)
+        }
+      }
+    }
+  })))
+  entries.snapshot()
+}
+
+fn unit_needs_scalar_intrinsics(funcs: List[ir.Func]) -> Bool / {} {
+  let mut used = false
+  funcs.for_each(f => f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .Unary(_) => used = true, .Binary(_) => used = true, .IntOp(_) => used = true,
+    _ => unit
+  })))
+  used
+}
+
+fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String]) -> String / {} {
+  let hits = List[String].build { out =>
+    funcs.for_each(f => if ctfe.contains(f.name) { out.push(f.name) })
+  }
+  if hits.len == 0 { "" } else { blake256.hash_string(hits.join("\u{0000}")) }
+}
+
+fn plan_unit_meta(mode: meta.Mode, owner: link.Owner, funcs: List[ir.Func],
+                  ctfe: Set[String]) -> (LazyUnit, List[emit.RelocRef], List[diag.Span]) / Mut {
+  let key = owner_key(owner)
+  let slots = MutMap[(String, String), Int].new()
+  let entries = collect_unit_relocs(funcs, slots)
+  let sym = reloc_symbol(mode, key, entries)
+  let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
+  let mut i = 0
+  while i < funcs.len {
+    emit.collect_func_spans(funcs[i], ctfe.contains(funcs[i].name), spans)
+    i = i + 1
+  }
+  let local = spans.entries().map(pair => {
+    let (source, start, stop, line, col) = pair.0
+    diag.Span(source, start, stop, line, col)
+  })
+  (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe), funcs), entries, local)
+}
+
+pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
+  let slots = MutMap[(String, String), Int].new()
+  let entries = collect_unit_relocs(u.lu_funcs, slots)
+  let vis = meta.visibility(p.lsp_mode)
+  let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
+  let dbg = emit.debug_context(p.lsp_debug, u.lu_funcs)
+  let m = meta.create_empty()
+  let code = MutList[String].new()
+  let cfg = abi.native64()
+  let fast_fns = if p.lsp_debug {
+    Map[String, emit.FastFnInfo].build { _ => unit }
+  } else {
+    emit.plan_fast_fns(u.lu_funcs, p.lsp_ctfe)
+  }
+  let mut fi = 0
+  while fi < u.lu_funcs.len {
+    let f = u.lu_funcs[fi]
+    match fast_fns.get(f.name) {
+      .Some(info) => emit.emit_fast_companion(code, f, info, fast_fns),
+      .None => unit
+    }
+    fi = fi + 1
+  }
+  let mut i = 0
+  while i < u.lu_funcs.len {
+    let f = u.lu_funcs[i]
+    let step = match p.lsp_symbols.get(f.name) {
+      .Some(s) => s, .None => panic("missing step symbol for function: ${f.name}")
+    }
+    let resolver = emit.UnitResolver(vis, step, u.lu_reloc_sym, slots, spans)
+    ignore(emit.emit_func_with_fast(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns))
+    i = i + 1
+  }
+  let out = MutList[String].new()
+  abi.emit_header_with_intrinsics(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs))
+  out.push("@${u.lu_reloc_sym} = external ${vis} constant [${entries.len + 1} x i32], align 4\n\n")
+  meta.emit_pools(out, m)
+  code.snapshot().for_each(part => out.push(part))
+  match dbg { .Some(d) => dwarf.emit_metadata(out, d), .None => unit }
+  out.snapshot().join("")
+}
+
+pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} {
+  let mode = match lib_prefix { .None => meta.Mode.ModeExe, .Some(p) => meta.Mode.ModeLib(p) }
+  let program = validator.program(linked.lk_verified)
+  let groups = MutMap[String, MutList[ir.Func]].new()
+  let symbols = MutMap[String, String].new()
+  let seen = MutSet[String].new()
+  let steps = MutList[String].new()
+  let fns = MutList[meta.FnMeta].new()
+  let mut i = 0
+  while i < program.functions.len {
+    let f = program.functions[i]
+    let key = owner_key(link.fn_owner(linked, f.name)?)
+    let group = match groups.get(key) {
+      .Some(g) => g,
+      .None => {
+        let g = MutList[ir.Func].new()
+        ignore(groups.insert(key, g))
+        g
+      }
+    }
+    group.push(f)
+    let sym = step_symbol(mode, key, f.name)
+    if seen.contains(sym) { return .Err("duplicate generated LLVM step symbol: ${sym}") }
+    ignore(seen.insert(sym))
+    ignore(symbols.insert(f.name, sym))
+    steps.push(sym)
+    fns.push(emit.compute_fn_meta(i, f))
+    i = i + 1
+  }
+  let ctfe = emit.const_reachable(program)
+  let m = meta.create_exact(program)
+  let spans = MutList[diag.Span].new()
+  spans.push(diag.no_span())
+  let units = MutList[LazyUnit].new()
+  let relocs = MutList[(String, List[Int])].new()
+  let mut count = 0
+  i = 0
+  while i < linked.lk_owners.len {
+    let owner = linked.lk_owners[i]
+    match groups.get(owner_key(owner)) {
+      .None => unit,
+      .Some(group) => {
+        let (u, refs, local) = plan_unit_meta(mode, owner, group.snapshot(), ctfe)
+        let sym = u.lu_reloc_sym
+        if seen.contains(sym) { return .Err("duplicate generated LLVM relocation symbol: ${sym}") }
+        ignore(seen.insert(sym))
+        let base = if local.len == 0 { 0 } else { spans.len }
+        local.for_each(sp => spans.push(sp))
+        let values = List[Int].build { out =>
+          out.push(base)
+          refs.for_each(ref => out.push(emit.resolve_id(m, ref)))
+        }
+        relocs.push((sym, values))
+        units.push(u)
+        count = count + u.lu_fn_count
+      }
+    }
+    i = i + 1
+  }
+  if count != program.functions.len {
+    return .Err("split plan function count mismatch: emitted ${count}, expected ${program.functions.len}")
+  }
+  let glue = meta.Glue(spans.snapshot(), steps.snapshot(), relocs.snapshot())
+  let out = MutList[String].new()
+  let cfg = abi.native64()
+  abi.emit_header(out, cfg)
+  meta.emit_globals_with(out, m, program, fns.snapshot(), cfg, mode, .Some(glue))
+  let sym_map = Map[String, String].build { sm =>
+    symbols.entries().for_each(p => ignore(sm.insert(p.0, p.1)))
+  }
+  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, mode, sym_map, ctfe))
+}
+
+pub fn plan(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[SplitPlan, String] / {IO, Mut} {
+  let lp = plan_lazy(debug, lib_prefix, linked)?
+  let units = lp.lsp_units.map(u => UnitPlan(u.lu_owner, u.lu_owner_key, u.lu_reloc_sym, emit_lazy_unit(lp, u), u.lu_fn_count))
+  .Ok(SplitPlan(units, lp.lsp_glue_ll))
+}

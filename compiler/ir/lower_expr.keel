@@ -1,0 +1,815 @@
+package keel_compiler version "1.0.0"
+module ir.lower_expr
+
+import module check.annotations as a
+import module check.builtin_io
+import module check.builtin_net
+import module check.checker_ctx as x
+import module check.types as t
+import module ir.ir
+import module ir.ir_rules as rules
+import module ir.lower_cfg as cfg
+import module ir.lower_context as lc
+import module ir.lower_types as lt
+import module support.diag
+import module syntax.ast
+
+fn callable(ty: ir.IrTy) -> (List[ir.IrTy], ir.IrTy, List[String]) / {} = match ty {
+  .TFn(_, ps, ret, es) => (ps, ret, es),
+  .TScopedFn(ps, ret, es) => (ps, ret, es),
+  _ => panic("expected a checked callable")
+}
+
+fn family(ty: ir.IrTy) -> String / {} = match ty {
+  .TOption(_) => "Option",
+  .TResult(_, _) => "Result",
+  .TNominal(name, _) => name,
+  _ => panic("expected a checked variant")
+}
+
+fn guard(c: lc.Ctx, cond: Int, fail: cfg.Target) -> Unit / Mut {
+  let yes = cfg.target(c.b, [])
+  cfg.branch(c.b, cond, yes, fail)
+  cfg.enter(c.b, yes)
+}
+
+enum Projection { Tuple, Fields(items: List[t.FieldInfo]), Payload }
+
+fn children(c: lc.Ctx, mutable: Bool, fail: Option[cfg.Target], env: lc.Env,
+            value: Int, ps: List[ast.Pattern], kind: Projection) -> lc.Env / Mut {
+  let mut next = env
+  let mut i = 0
+  while i < ps.len {
+    let child = ps[i]
+    let op: ir.Opcode = match kind {
+      .Tuple => .TupleGet(i),
+      .Fields(fs) => .FieldGet(fs[i].fi_name),
+      .Payload => .Payload(i)
+    }
+    let id = lc.emit(c, child.pat_at, lc.pat_ty(c, child), op, [value])
+    next = pattern(c, mutable, fail, next, id, child)
+    i = i + 1
+  }
+  next
+}
+
+fn pattern(c: lc.Ctx, mutable: Bool, fail: Option[cfg.Target], env: lc.Env,
+           value: Int, p: ast.Pattern) -> lc.Env / Mut {
+  let at = p.pat_at
+  let ty = lc.pat_ty(c, p)
+  match p.pat_node {
+    .PatWild => env,
+    .PatVar(n) => {
+      let v = if mutable {
+        (lc.emit(c, at, .TCell(ty), .CellNew, [value]), ir.IrTy.TCell(ty))
+      } else { (value, ty) }
+      lc.bind(env, a.Key(n, at), v)
+    },
+    .PatLit(l) => {
+      match fail {
+        .Some(dest) => {
+          let v = lc.emit(c, at, ty, .Lit(lt.literal(l)), [])
+          guard(c, lc.emit(c, at, .TBool, .Binary("=="), [value, v]), dest)
+        },
+        .None => unit
+      }
+      env
+    },
+    .PatTuple(ps) => children(c, mutable, fail, env, value, ps, .Tuple),
+    .PatCtor(_, tag, args) => {
+      match ty {
+        .TNominal(n, _) => match x.get(c.p.cat.cat_nominals.get(n)).nd_kind {
+          .NKRecord(fs) => return children(c, mutable, fail, env, value, args, .Fields(fs)),
+          _ => unit
+        },
+        _ => unit
+      }
+      match fail {
+        .Some(dest) => guard(c, lc.emit(c, at, .TBool, .TagIs(tag), [value]), dest),
+        .None => unit
+      }
+      children(c, mutable, fail, env, value, args, .Payload)
+    }
+  }
+}
+
+// A completed path may have returned, tail-called, or transferred to a loop.
+// Diagnostics still propagate through every branch and lifted function.
+fn path(outcome: Result[Unit, cfg.Flow]) -> Result[Unit, cfg.Flow] / {} = match outcome {
+  .Err(.Stopped) => .Ok(unit),
+  _ => outcome
+}
+
+pub fn lift(p: lc.Program, name: String, eff_params: List[String], keys: List[a.Key],
+            params: List[(a.Key, ir.IrTy)], ret: ir.IrTy, declared: Option[List[String]],
+            effects: List[String], is_scoped: Bool, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
+  let b = cfg.create()
+  let all = MutList[ir.IrTy].new()
+  keys.for_each(k => all.push(lc.capture_type(p, k)))
+  params.for_each(pair => all.push(pair.1))
+  let tys = all.snapshot()
+  let entry = cfg.start(b, tys)
+  let mut env = lc.captured_env(p, body, keys, entry.params)
+  let mut i = 0
+  while i < params.len {
+    env = lc.bind(env, params[i].0, entry.params[keys.len + i])
+    i = i + 1
+  }
+  let c = lc.Ctx(p, b, env, name, ret, tys, [], .None, is_scoped)
+  match expr(c, body, true) {
+    .Ok(v) => cfg.finish(b, .Return(v)),
+    .Err(.Stopped) => unit,
+    .Err(err) => return .Err(err)
+  }
+  p.functions.push(ir.Func(name, eff_params, tys, ret, declared, effects, entry.label, b.blocks.snapshot(), b.self_tail))
+  .Ok(unit)
+}
+
+pub fn named(p: lc.Program, name: String, captures: List[a.Key], prefix: List[(a.Key, ir.IrTy)],
+             fs: t.FnSig, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
+  let params = x.concat(prefix, lt.formals(fs))
+  let eff_params = List[String].build { out =>
+    fs.fs_tparams.for_each(tp => { if tp.tp_bound == t.CapBound.CapEffect { out.push(tp.tp_name) } })
+  }
+  let mut is_scoped = false
+  let mut i = 0
+  while i < params.len {
+    match params[i].1 {
+      .TScopedMut(_) => is_scoped = true,
+      .TScopedView(_, _) => is_scoped = true,
+      .TScopedFn(_, _, _) => is_scoped = true,
+      _ => unit
+    }
+    i = i + 1
+  }
+  let declared: Option[List[String]] = match fs.fs_effs {
+    .Some(row) => .Some(lt.effects(row)),
+    .None => .None
+  }
+  let ret = lt.ty(x.get(p.notes.returns.get(a.span_key(fs.fs_at))))
+  lift(p, name, eff_params, captures, params, ret, declared, lc.effects(p, body), is_scoped, body)
+}
+
+fn captured(c: lc.Ctx, keys: List[a.Key]) -> Result[List[(Int, ir.IrTy)], cfg.Flow] / Mut {
+  let out = MutList[(Int, ir.IrTy)].new()
+  let mut i = 0
+  while i < keys.len {
+    out.push(lc.slot(c.env, keys[i])?)
+    i = i + 1
+  }
+  .Ok(out.snapshot())
+}
+
+fn wrapper(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, b: cfg.Builder, stem: String,
+           params: List[ir.IrTy], declared: Option[List[String]], value: Int, bound: List[Int]) -> Int / Mut {
+  let (_, ret, effects) = callable(ty)
+  cfg.finish(b, .Return(value))
+  let name = lc.fresh_name(c.p, stem)
+  let blocks = b.blocks.snapshot()
+  c.p.functions.push(ir.Func(name, [], params, ret, declared, effects, blocks[0].label, blocks, false))
+  lc.emit(c, at, ty, .ClosureMake(name), bound)
+}
+
+// A first-class reference binds evidence now. The wrapper moves it after
+// the caller's value arguments to recover the direct-call convention.
+fn function_value(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, name: String,
+                  free: List[(Int, ir.IrTy)]) -> Result[Int, cfg.Flow] / Mut {
+  let ws = x.fallback(c.p.notes.arguments.get(a.expr_key(e)), [])
+  if ws.len == 0 {
+    return .Ok(lc.emit(c, e.at, ty, .ClosureMake(name), free.map(v => v.0)))
+  }
+  let witnesses = MutList[(Int, ir.IrTy)].new()
+  let mut i = 0
+  while i < ws.len {
+    let witness_ty: ir.IrTy = match ws[i] {
+      .Instance(iface, _, _, _) => .TEvidence(iface),
+      .Lexical(key) => lc.slot(c.env, key)?.1
+    }
+    witnesses.push((lc.evidence(c, e.at, ws[i])?, witness_ty))
+    i = i + 1
+  }
+  let (args, ret, _) = callable(ty)
+  let bound = x.concat(free, witnesses.snapshot())
+  let params = x.concat(bound.map(v => v.1), args)
+  let b = cfg.create()
+  let entry = cfg.start(b, params)
+  let ids = entry.params.map(v => v.0)
+  let operands = List[Int].build { out =>
+    let mut k = 0
+    while k < free.len { out.push(ids[k]); k = k + 1 }
+    k = bound.len
+    while k < ids.len { out.push(ids[k]); k = k + 1 }
+    k = free.len
+    while k < bound.len { out.push(ids[k]); k = k + 1 }
+  }
+  let v = cfg.emit(b, e.at, ret, .CallDirect(name), operands)
+  .Ok(wrapper(c, e.at, ty, b, "bound", params, .None, v, bound.map(pair => pair.0)))
+}
+
+fn variant(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, tag: String, values: List[Int]) -> Int / Mut =
+  match ty {
+    .TFn(_, params, ret, _) => {
+      let b = cfg.create()
+      let entry = cfg.start(b, params)
+      let v = cfg.emit(b, at, ret, .Variant(family(ret), tag), entry.params.map(pair => pair.0))
+      wrapper(c, at, ty, b, "variant", params, .Some([]), v, [])
+    },
+    _ => lc.emit(c, at, ty, .Variant(family(ty), tag), values)
+  }
+
+fn closure(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, names: List[(String, diag.Span)],
+           body: ast.Expr) -> Result[Int, cfg.Flow] / Mut {
+  let (ps, ret, _) = callable(ty)
+  let name = lc.fresh_name(c.p, "closure")
+  let params = List[(a.Key, ir.IrTy)].build { out =>
+    let mut i = 0
+    while i < names.len {
+      out.push((a.Key(names[i].0, names[i].1), ps[i]))
+      i = i + 1
+    }
+  }
+  let keys = lc.capture_keys(c.p, body)
+  let is_scoped = match ty { .TScopedFn(_, _, _) => true, _ => false }
+  lift(c.p, name, [], keys, params, ret, .None, lc.effects(c.p, body), is_scoped, body)?
+  .Ok(lc.emit(c, at, ty, .ClosureMake(name), captured(c, keys)?.map(v => v.0)))
+}
+
+// Only the generated cleanup sees the token. DeferPush also covers a panic
+// during the callback, before control transfers to a recovery handler.
+fn unlock_closure(c: lc.Ctx, at: diag.Span, token: Int) -> Int / Mut {
+  let b = cfg.create()
+  let entry = cfg.start(b, [.TInt])
+  ignore(cfg.emit(b, at, .TResult(.TUnit, .TString), .IoOp("file_unlock"), [entry.params[0].0]))
+  let v = cfg.emit(b, at, .TUnit, .Lit(.LUnit), [])
+  wrapper(c, at, .TScopedFn([], .TUnit, ["IO"]), b, "file_unlock", [.TInt], .None, v, [token])
+}
+
+fn with_file_lock(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, file: Int, body: Int) -> Result[Int, cfg.Flow] / Mut {
+  let lock = lc.emit(c, at, .TResult(.TInt, .TString), .IoOp("file_lock"), [file])
+  let acquired = cfg.target(c.b, [])
+  let failed = cfg.target(c.b, [])
+  let join = cfg.target(c.b, [ty])
+  cfg.branch(c.b, lc.emit(c, at, .TBool, .TagIs("Ok"), [lock]), acquired, failed)
+  cfg.enter(c.b, failed)
+  let err = lc.emit(c, at, .TString, .Payload(0), [lock])
+  cfg.goto_target(c.b, join, [lc.emit(c, at, ty, .Variant("Result", "Err"), [err])])
+  cfg.enter(c.b, acquired)
+  let token = lc.emit(c, at, .TInt, .Payload(0), [lock])
+  ignore(lc.emit(c, at, .TUnit, .DeferPush, [unlock_closure(c, at, token)]))
+  let (_, ret, _) = callable(x.get(c.b.def_tys.get(body)))
+  let value = lc.emit(c, at, ret, .CallIndirect, [body])
+  ignore(lc.emit(c, at, .TUnit, .DeferRun, []))
+  cfg.goto_target(c.b, join, [lc.emit(c, at, ty, .Variant("Result", "Ok"), [value])])
+  cfg.result(c.b, join)
+}
+
+fn sub(c: lc.Ctx, e: ast.Expr) -> Result[Int, cfg.Flow] / Mut = expr(c, e, false)
+
+fn optional(c: lc.Ctx, at: diag.Span, payload: Option[ast.Expr], tail: Bool) -> Result[Int, cfg.Flow] / Mut =
+  match payload {
+    .Some(e) => expr(c, e, tail),
+    .None => .Ok(lc.unit_value(c, at))
+  }
+
+fn values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut {
+  let args = MutList[Int].new()
+  let mut i = 0
+  while i < items.len {
+    args.push(sub(c, items[i])?)
+    i = i + 1
+  }
+  .Ok(args.snapshot())
+}
+
+fn join_path(c: lc.Ctx, join: cfg.Target, result: Result[Int, cfg.Flow]) -> Result[Unit, cfg.Flow] / Mut =
+  match result {
+    .Ok(v) => { cfg.goto_target(c.b, join, [v]); .Ok(unit) },
+    .Err(.Stopped) => .Ok(unit),
+    .Err(err) => .Err(err)
+  }
+
+fn logical(c: lc.Ctx, op: String, left: ast.Expr, right: ast.Expr, tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let cond = sub(c, left)?
+  let rhs = cfg.target(c.b, [])
+  let join = cfg.target(c.b, [.TBool])
+  let skip = cfg.edge(join, [cond])
+  let take = cfg.edge(rhs, [])
+  if op == "&&" {
+    cfg.finish(c.b, .Branch(cond, take, skip))
+  } else {
+    cfg.finish(c.b, .Branch(cond, skip, take))
+  }
+  cfg.enter(c.b, rhs)
+  join_path(c, join, expr(c, right, tail))?
+  cfg.result(c.b, join)
+}
+
+fn conditional(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, cond: ast.Expr, then_arm: ast.Expr,
+               else_arm: Option[ast.Expr], tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let v = sub(c, cond)?
+  let yes = cfg.target(c.b, [])
+  let no = cfg.target(c.b, [])
+  let join = cfg.target(c.b, [ty])
+  cfg.branch(c.b, v, yes, no)
+  cfg.enter(c.b, yes)
+  join_path(c, join, expr(c, then_arm, tail))?
+  cfg.enter(c.b, no)
+  join_path(c, join, optional(c, at, else_arm, tail))?
+  cfg.result(c.b, join)
+}
+
+fn match_arm(c: lc.Ctx, v: Int, arm: ast.MatchArm, next: cfg.Target, join: cfg.Target,
+             tail: Bool) -> Result[Unit, cfg.Flow] / Mut {
+  let env = pattern(c, false, .Some(next), c.env, v, arm.arm_pat)
+  let frame = c.copy(env = env)
+  match arm.arm_guard {
+    .Some(g) => guard(c, sub(frame, g)?, next),
+    .None => unit
+  }
+  let result = expr(frame, arm.arm_body, tail)?
+  cfg.goto_target(c.b, join, [result])
+  .Ok(unit)
+}
+
+fn match_expr(c: lc.Ctx, ty: ir.IrTy, scrut: ast.Expr, arms: List[ast.MatchArm],
+              tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let v = sub(c, scrut)?
+  let join = cfg.target(c.b, [ty])
+  let mut i = 0
+  while i < arms.len {
+    let arm = arms[i]
+    if !c.p.notes.covered_arms.contains(a.span_key(arm.arm_at)) {
+      let next = cfg.target(c.b, [])
+      path(match_arm(c, v, arm, next, join, tail))?
+      if !next.incoming { return cfg.result(c.b, join) }
+      cfg.enter(c.b, next)
+    }
+    i = i + 1
+  }
+  cfg.finish(c.b, .Unreachable)
+  cfg.result(c.b, join)
+}
+
+fn propagate(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, item: ast.Expr) -> Result[Int, cfg.Flow] / Mut {
+  let v = sub(c, item)?
+  let tags: (String, String, Option[ir.IrTy]) = match lc.expr_ty(c, item) {
+    .TOption(_) => ("Some", "None", .None),
+    .TResult(_, err) => ("Ok", "Err", .Some(err)),
+    _ => panic("invalid propagation operand")
+  }
+  let yes = cfg.target(c.b, [])
+  let no = cfg.target(c.b, [])
+  cfg.branch(c.b, lc.emit(c, at, .TBool, .TagIs(tags.0), [v]), yes, no)
+  cfg.enter(c.b, no)
+  let args: List[Int] = match tags.2 {
+    .None => [],
+    .Some(err) => [lc.emit(c, at, err, .Payload(0), [v])]
+  }
+  let failed = lc.emit(c, at, c.ret, .Variant(family(c.ret), tags.1), args)
+  lc.unwind(c, at, 0)
+  cfg.finish(c.b, .Return(failed))
+  cfg.enter(c.b, yes)
+  .Ok(lc.emit(c, at, ty, .Payload(0), [v]))
+}
+
+fn recovery(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, item: ast.Expr) -> Result[Int, cfg.Flow] / Mut {
+  let handler = cfg.target(c.b, [.TFailure])
+  let join = cfg.target(c.b, [ty])
+  handler.incoming = true
+  ignore(lc.emit(c, at, .TUnit, .RecoverEnter(handler.label), []))
+  let frame = c.copy(guards = rules.append(c.guards, ir.Opcode.RecoverExit), enclosing = .None)
+  match sub(frame, item) {
+    .Ok(v) => {
+      ignore(lc.emit(c, at, .TUnit, .RecoverExit, []))
+      cfg.goto_target(c.b, join, [lc.emit(c, at, ty, .Variant("Result", "Ok"), [v])])
+    },
+    .Err(.Stopped) => unit,
+    .Err(err) => return .Err(err)
+  }
+  let failure = cfg.result(c.b, handler)?
+  cfg.goto_target(c.b, join, [lc.emit(c, at, ty, .Variant("Result", "Err"), [failure])])
+  cfg.result(c.b, join)
+}
+
+fn loop_body(c: lc.Ctx, at: diag.Span, bounds: lc.Loop, cond: Option[ast.Expr],
+             body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
+  match cond {
+    .Some(item) => {
+      let v = sub(c, item)?
+      let yes = cfg.target(c.b, [])
+      let u = lc.unit_value(c, at)
+      cfg.finish(c.b, .Branch(v, cfg.edge(yes, []), cfg.edge(bounds.exit, [u])))
+      cfg.enter(c.b, yes)
+    },
+    .None => unit
+  }
+  ignore(sub(c.copy(enclosing = .Some(bounds)), body)?)
+  cfg.goto_target(c.b, bounds.head, [])
+  .Ok(unit)
+}
+
+fn loop_expr(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, cond: Option[ast.Expr],
+             body: ast.Expr) -> Result[Int, cfg.Flow] / Mut {
+  let head = cfg.target(c.b, [])
+  let exit = cfg.target(c.b, [ty])
+  cfg.goto_target(c.b, head, [])
+  cfg.enter(c.b, head)
+  path(loop_body(c, at, lc.Loop(head, exit, c.guards.len), cond, body))?
+  cfg.result(c.b, exit)
+}
+
+fn block(c: lc.Ctx, at: diag.Span, stmts: List[ast.Stmt], tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let mut env = c.env
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLocalFn(f) => env = lc.local(env, a.Key(f.fn_sig.sig_name, f.fn_at)),
+      _ => unit
+    }
+    i = i + 1
+  }
+  let mut frame = c.copy(env = env)
+  let cleanups = MutList[diag.Span].new()
+  let mut result: Option[Int] = .None
+  i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SExpr(item) => {
+        let last = i + 1 == stmts.len
+        let v = expr(frame, item, last && tail)?
+        if last { result = .Some(v) }
+      },
+      .SLet(mutable, pat, _, init, _) => {
+        let v = sub(frame, init)?
+        frame = frame.copy(env = pattern(frame, mutable, .None, frame.env, v, pat))
+      },
+      .SLocalFn(_) => unit,
+      .SImport(_) => unit,
+      .SDefer(body, sp) => {
+        let cb = closure(frame, sp, .TScopedFn([], .TUnit, lc.effects(c.p, body)), [], body)?
+        ignore(lc.emit(frame, sp, .TUnit, .DeferPush, [cb]))
+        frame = frame.copy(guards = rules.append(frame.guards, ir.Opcode.DeferRun))
+        cleanups.push(sp)
+      },
+      .SUse(_, _, _) => panic("use must be desugared")
+    }
+    i = i + 1
+  }
+  let value = match result { .Some(v) => v, .None => lc.unit_value(frame, at) }
+  i = cleanups.len
+  while i > 0 {
+    i = i - 1
+    ignore(lc.emit(frame, x.get(cleanups.get(i)), .TUnit, .DeferRun, []))
+  }
+  .Ok(value)
+}
+
+fn unshadowed(c: lc.Ctx, n: String) -> Bool / {} {
+  let cat = c.p.cat
+  !c.env.names.contains(n) && !cat.cat_local_fns.contains(n) &&
+    !cat.cat_local_consts.contains(n) && !cat.cat_local_nominals.contains(n)
+}
+
+fn direct_net(c: lc.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .ETry(item) => direct_net(c, item),
+  .ECall(callee, _, _) => match callee.node {
+    .EField(base, name) => match base.node {
+      .EVar("net") if unshadowed(c, "net") => match builtin_net.lookup_async(name) {
+        .Some(_) => true,
+        .None => false
+      },
+      _ => false
+    },
+    _ => false
+  },
+  _ => false
+}
+
+fn witness_id(c: lc.Ctx, n: String) -> Option[Int] / {} = match c.env.names.get(n) {
+  .Some(.Value(id, .TEvidence(_))) => .Some(id),
+  _ => .None
+}
+
+// The parser also uses EIndex for a single explicit type argument.
+// Only treat it as a call when the checker resolved a generic callee.
+fn generic_index(c: lc.Ctx, e: ast.Expr) -> Bool / Mut {
+  let id = a.expr_key(e)
+  if c.p.notes.methods.contains(id) { return true }
+  match c.p.notes.refs.get(id) {
+    .Some(.RefFn(_)) => return true,
+    .Some(.RefConstruct(_)) => return true,
+    _ => unit
+  }
+  match e.node {
+    .EVar(n) => match c.env.names.get(n) { .Some(.Local(_)) => true, _ => false },
+    .EField(base, member) => match base.node {
+      .EVar("io") if member == "with_file_lock" => c.p.notes.arguments.contains(id),
+      .EVar(n) => match witness_id(c, n) { .Some(_) => true, .None => false },
+      _ => false
+    },
+    _ => false
+  }
+}
+
+record Call(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, callee: ast.Expr, args: List[ast.Expr], tail: Bool)
+
+fn operands(site: Call) -> Result[List[Int], cfg.Flow] / Mut {
+  let vs = values(site.c, site.args)?
+  let ws = x.fallback(site.c.p.notes.arguments.get(a.expr_key(site.callee)), [])
+  if ws.len == 0 { return .Ok(vs) }
+  let ids = MutList[Int].new()
+  let mut i = 0
+  while i < ws.len {
+    ids.push(lc.evidence(site.c, site.at, ws[i])?)
+    i = i + 1
+  }
+  .Ok(x.concat(vs, ids.snapshot()))
+}
+
+fn direct(site: Call, name: String, args: List[Int]) -> Result[Int, cfg.Flow] / Mut {
+  let c = site.c
+  if site.tail && c.guards.len == 0 && !c.is_scoped && name == c.name {
+    let tys = args.map(id => x.get(c.b.def_tys.get(id)))
+    if rules.fits_all(tys, c.param_tys) {
+      c.b.self_tail = true
+      return cfg.stop(c.b, .TailSelf(args))
+    }
+  }
+  .Ok(lc.emit(c, site.at, site.ty, .CallDirect(name), args))
+}
+
+fn indirect(site: Call) -> Result[Int, cfg.Flow] / Mut {
+  let f = sub(site.c, site.callee)?
+  .Ok(lc.emit(site.c, site.at, site.ty, .CallIndirect, x.concat([f], operands(site)?)))
+}
+
+fn intrinsic(site: Call, op: ir.Opcode) -> Result[Int, cfg.Flow] / Mut =
+  .Ok(lc.emit(site.c, site.at, site.ty, op, values(site.c, site.args)?))
+
+fn builder(site: Call) -> Result[Int, cfg.Flow] / Mut {
+  let args = site.args
+  let inits: List[Int] = match args.len {
+    1 => [],
+    2 => [sub(site.c, args[0])?],
+    _ => panic("invalid builder arity")
+  }
+  let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
+  let cb = sub(site.c, args[args.len - 1])?
+  ignore(lc.emit(site.c, site.at, .TUnit, .CallIndirect, [cb, b]))
+  .Ok(lc.emit(site.c, site.at, site.ty, .BuilderFreeze, [b]))
+}
+
+fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
+  let c = site.c
+  if unshadowed(c, n) {
+    match n {
+      "trace" => return intrinsic(site, .Trace),
+      "panic" => return intrinsic(site, .Panic),
+      "ref_eq" => return intrinsic(site, .RefEq),
+      "ignore" => {
+        ignore(values(c, site.args)?)
+        return .Ok(lc.unit_value(c, site.at))
+      },
+      _ => unit
+    }
+  }
+  match c.env.names.get(n) {
+    .Some(.Local(key)) => {
+      let id = a.binding_key(key)
+      let (_, body) = x.get(c.p.notes.locals.get(id))
+      let ids = captured(c, lc.capture_keys(c.p, body))?.map(v => v.0)
+      direct(site, x.get(c.p.local_names.get(id)), x.concat(ids, operands(site)?))
+    },
+    .Some(.Value(_, _)) => indirect(site),
+    .None if c.p.cat.cat_fns.contains(n) => direct(site, n, operands(site)?),
+    .None => .Ok(lc.emit(c, site.at, site.ty, .Construct(n), operands(site)?))
+  }
+}
+
+fn applied_owner(e: ast.Expr) -> Option[String] / {} {
+  let base = match e.node {
+    .ECall(f, _, args) if args.len == 0 => f,
+    .EIndex(f, _) => f,
+    _ => return .None
+  }
+  match base.node { .EVar(n) => .Some(n), _ => .None }
+}
+
+fn field_call(site: Call, recv: ast.Expr, member: String) -> Result[Int, cfg.Flow] / Mut {
+  let c = site.c
+  match recv.node {
+    .EVar(n) => {
+      let nominal = c.p.cat.cat_nominals.contains(n) && !c.env.names.contains(n) &&
+        !c.p.cat.cat_local_consts.contains(n)
+      if n == "Bytes" && unshadowed(c, n) {
+        if member == "empty" || member == "from_string" { return intrinsic(site, .StringOp(member)) }
+        if member == "build" { return builder(site) }
+      }
+      if nominal && member == "build" { return builder(site) }
+      if nominal || ((n == "Option" || n == "Result") && unshadowed(c, n)) {
+        return intrinsic(site, .Variant(n, member))
+      }
+      if unshadowed(c, n) {
+        match n {
+          "io" if member == "with_file_lock" => {
+            let args = values(c, site.args)?
+            return with_file_lock(c, site.at, site.ty, args[0], args[1])
+          },
+          "io" => match builtin_io.lookup(member) {
+            .Some(_) => return intrinsic(site, .IoOp(member)),
+            .None => unit
+          },
+          "net" => match builtin_net.lookup_async(member) {
+            .Some(_) => return intrinsic(site, .AsyncIoOp(member)),
+            .None => match builtin_net.lookup_sync(member) {
+              .Some(_) => return intrinsic(site, .IoOp("net_${member}")),
+              .None => unit
+            }
+          },
+          "async" if member == "spawn" => return intrinsic(site, .AsyncSpawn),
+          "async" if member == "scope" => return intrinsic(site, .AsyncScope),
+          "par" if member == "map" => return intrinsic(site, .ParMap),
+          "par" if member == "reduce" => return intrinsic(site, .ParReduce),
+          _ => unit
+        }
+      }
+      match witness_id(c, n) {
+        .Some(w) => return .Ok(lc.emit(c, site.at, site.ty, .CallWitness(member), x.concat([w], operands(site)?))),
+        .None => unit
+      }
+    },
+    _ => match applied_owner(recv) {
+      .Some(n) if unshadowed(c, n) => {
+        if member == "build" && (n == "List" || n == "Set" || n == "Map") {
+          return builder(site)
+        }
+        if member == "new" && (n == "Atomic" || n == "Mutex" || n == "Channel" ||
+            n == "MutList" || n == "MutSet" || n == "MutMap") {
+          let op: ir.Opcode = match site.ty {
+            .TAtomic(_) => .AtomicOp("new"),
+            .TMutex(_) => .MutexOp("new"),
+            .TChannel(_) => .ChannelOp("new"),
+            _ => .CollectionNew
+          }
+          return intrinsic(site, op)
+        }
+      },
+      _ => unit
+    }
+  }
+  let v = sub(c, recv)?
+  match c.p.notes.methods.get(a.expr_key(site.callee)) {
+    .Some(name) => direct(site, name, x.concat([v], operands(site)?)),
+    .None if member == "with_slice" => {
+      let vs = values(c, site.args)?
+      let slice = lc.emit(c, site.at, .TScopedView("ByteSlice", []), .SliceBorrow, [v, vs[0]])
+      .Ok(lc.emit(c, site.at, site.ty, .CallIndirect, [vs[1], slice]))
+    },
+    .None => match c.p.notes.types.get(a.expr_key(site.callee)) {
+      .Some(.PVal(.TFn(_, _, _, _))) => {
+        let f = lc.emit(c, site.callee.at, lc.expr_ty(c, site.callee), .FieldGet(member), [v])
+        .Ok(lc.emit(c, site.at, site.ty, .CallIndirect, x.concat([f], operands(site)?)))
+      },
+      _ => {
+        let op = lt.builtin(lc.expr_ty(c, recv), member)
+        .Ok(lc.emit(c, site.at, site.ty, op, x.concat([v], operands(site)?)))
+      }
+    }
+  }
+}
+
+fn call(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, callee: ast.Expr, arguments: List[ast.Arg],
+        tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  match callee.node {
+    .EIndex(real, _) if generic_index(c, real) => return call(c, e, ty, real, arguments, tail),
+    _ => unit
+  }
+  let args = List[ast.Expr].build { out =>
+    arguments.for_each(arg => match arg {
+      .ArgExpr(item) => out.push(item),
+      .ArgUsing(_, _, _) => unit
+    })
+  }
+  let site = Call(c, e.at, ty, callee, args, tail)
+  match c.p.notes.refs.get(a.expr_key(callee)) {
+    .Some(.RefFn(n)) => direct(site, n, operands(site)?),
+    .Some(.RefConstruct(n)) => .Ok(lc.emit(c, e.at, ty, .Construct(n), operands(site)?)),
+    .Some(.RefVariant(n, tag)) => intrinsic(site, .Variant(n, tag)),
+    .Some(.RefBuild(_)) => builder(site),
+    .Some(.RefConst(_)) => indirect(site),
+    .None => match callee.node {
+      .EVar(n) => variable_call(site, n),
+      .EField(recv, member) => field_call(site, recv, member),
+      _ => indirect(site)
+    }
+  }
+}
+
+fn variable(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, n: String) -> Result[Int, cfg.Flow] / Mut =
+  match c.env.names.get(n) {
+    .Some(.Value(id, .TCell(_))) => .Ok(lc.emit(c, e.at, ty, .CellGet, [id])),
+    .Some(.Value(id, _)) => .Ok(id),
+    .Some(.Local(key)) => {
+      let id = a.binding_key(key)
+      let (_, body) = x.get(c.p.notes.locals.get(id))
+      function_value(c, e, ty, x.get(c.p.local_names.get(id)), captured(c, lc.capture_keys(c.p, body))?)
+    },
+    .None => match c.p.notes.refs.get(a.expr_key(e)) {
+      .Some(.RefConst(k)) => .Ok(lc.emit(c, e.at, ty, .ConstGet(k), [])),
+      .Some(.RefFn(k)) => function_value(c, e, ty, k, []),
+      _ if c.p.cat.cat_consts.contains(n) => .Ok(lc.emit(c, e.at, ty, .ConstGet(n), [])),
+      _ => function_value(c, e, ty, n, [])
+    }
+  }
+
+fn field(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, recv: ast.Expr, name: String) -> Result[Int, cfg.Flow] / Mut {
+  let id = a.expr_key(e)
+  match c.p.notes.variants.get(id) {
+    .Some(tag) => .Ok(variant(c, e.at, ty, tag, [])),
+    .None => match c.p.notes.refs.get(id) {
+      .Some(.RefConst(k)) => .Ok(lc.emit(c, e.at, ty, .ConstGet(k), [])),
+      .Some(.RefFn(k)) => function_value(c, e, ty, k, []),
+      _ => .Ok(lc.emit(c, e.at, ty, .FieldGet(name), [sub(c, recv)?]))
+    }
+  }
+}
+
+fn node(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let at = e.at
+  match e.node {
+    .ELit(l) => .Ok(lc.emit(c, at, ty, .Lit(lt.literal(l)), [])),
+    .EVar(n) => variable(c, e, ty, n),
+    .EShow(item) => {
+      let v = sub(c, item)?
+      let w = x.get(c.p.notes.arguments.get(a.expr_key(e)))[0]
+      .Ok(lc.emit(c, at, ty, .CallWitness("show"), [lc.evidence(c, at, w)?, v]))
+    },
+    .ETuple(items) => .Ok(lc.emit(c, at, ty, .TupleMake, values(c, items)?)),
+    .EList(items) => .Ok(lc.emit(c, at, ty, .ListMake, values(c, items)?)),
+    .ETupleProj(item, i) => .Ok(lc.emit(c, at, ty, .TupleGet(i), [sub(c, item)?])),
+    .EVariant(_, tag, args) => .Ok(variant(c, at, ty, tag, values(c, x.fallback(args, []))?)),
+    .EUnary(op, item) => .Ok(lc.emit(c, at, ty, .Unary(op), [sub(c, item)?])),
+    .EBinary(op, left, right) if op == "&&" || op == "||" => logical(c, op, left, right, tail),
+    .EBinary(op, left, right) => .Ok(lc.emit(c, at, ty, .Binary(op), [sub(c, left)?, sub(c, right)?])),
+    .EIndex(base, _) if generic_index(c, base) => call(c, e, ty, base, [], tail),
+    .EIndex(base, idx) => .Ok(lc.emit(c, at, ty, .Index, [sub(c, base)?, sub(c, idx)?])),
+    .EField(recv, name) => field(c, e, ty, recv, name),
+    .ECopy(base, updates) => {
+      let v = sub(c, base)?
+      let vs = values(c, updates.map(item => item.1))?
+      .Ok(lc.emit(c, at, ty, .Copy(updates.map(item => item.0)), x.concat([v], vs)))
+    },
+    .EAssign(lhs, rhs) => match lhs.node {
+      .EVar(n) => match c.env.names.get(n) {
+        .Some(.Value(id, .TCell(_))) => .Ok(lc.emit(c, at, ty, .CellSet, [id, sub(c, rhs)?])),
+        _ => panic("expected mutable lexical binding")
+      },
+      .EField(recv, name) => .Ok(lc.emit(c, at, ty, .FieldSet(name), [sub(c, recv)?, sub(c, rhs)?])),
+      _ => panic("invalid assignment target")
+    },
+    .ETemplate(_) => panic("template must be desugared"),
+    .ETrailing(_, _, _) => panic("trailing call must be desugared"),
+    .EAwait(item) => {
+      let v = sub(c, item)?
+      // AsyncIoOp already suspends and checks cancellation. Yielding again
+      // could lose a newly returned handle before the caller installs defer.
+      if direct_net(c, item) { return .Ok(v) }
+      let awaited = lc.emit(c, at, ty, .AsyncAwait, [v])
+      let resume = cfg.target(c.b, [ty])
+      cfg.goto_target(c.b, resume, [awaited])
+      cfg.result(c.b, resume)
+    },
+    .ECall(callee, _, args) => call(c, e, ty, callee, args, tail),
+    .ELambda(names, body) => closure(c, at, ty, names, body),
+    .EBlock(stmts) => block(c, at, stmts, tail),
+    .EUnsafe(body) => expr(c, body, tail),
+    .EReturn(payload) => {
+      let v = optional(c, at, payload, true)?
+      lc.unwind(c, at, 0)
+      cfg.stop(c.b, .Return(v))
+    },
+    .EContinue => {
+      let bounds = x.get(c.enclosing)
+      lc.unwind(c, at, bounds.saved)
+      cfg.stop(c.b, .Goto(cfg.edge(bounds.head, [])))
+    },
+    .EBreak(payload) => {
+      let v = optional(c, at, payload, false)?
+      let bounds = x.get(c.enclosing)
+      lc.unwind(c, at, bounds.saved)
+      cfg.stop(c.b, .Goto(cfg.edge(bounds.exit, [v])))
+    },
+    .ELoop(body) => loop_expr(c, at, ty, .None, body),
+    .EWhile(cond, body) => loop_expr(c, at, ty, .Some(cond), body),
+    .EIf(cond, yes, no) => conditional(c, at, ty, cond, yes, no, tail),
+    .EMatch(scrut, arms) => match_expr(c, ty, scrut, arms, tail),
+    .ETry(item) => propagate(c, at, ty, item),
+    .ERecover(item) => recovery(c, at, ty, item)
+  }
+}
+
+fn expr(c: lc.Ctx, e: ast.Expr, tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let ty = lc.expr_ty(c, e)
+  let result = node(c, e, ty, tail)?
+  if ty == ir.IrTy.TNever { cfg.stop(c.b, .Unreachable) } else { .Ok(result) }
+}

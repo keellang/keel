@@ -1,0 +1,226 @@
+package keel_compiler version "1.0.0"
+module syntax.desugar
+
+import module support.diag
+import module syntax.ast
+
+fn map_result[T](xs: List[T], lower: fn(T) -> Result[T, diag.Diag] / {}) -> Result[List[T], diag.Diag] / {} {
+  let mut error: Option[diag.Diag] = .None
+  let ys = List[T].build { out =>
+    let mut i = 0
+    while i < xs.len {
+      match lower(xs[i]) {
+        .Ok(y) => out.push(y),
+        .Err(d) => {
+          error = .Some(d)
+          break
+        }
+      }
+      i = i + 1
+    }
+  }
+  match error {
+    .Some(d) => .Err(d),
+    .None => .Ok(ys)
+  }
+}
+
+// Pipes prepend an argument. Trailing blocks and use append a callback.
+fn add_arg(target: ast.Expr, value: ast.Expr, first: Bool) -> ast.ExprNode / {} = match target.node {
+  .ECall(callee, types, args) => {
+    let extended = List[ast.Arg].build { out =>
+      if first { out.push(.ArgExpr(value)) }
+      let mut i = 0
+      while i < args.len {
+        out.push(args[i])
+        i = i + 1
+      }
+      if !first { out.push(.ArgExpr(value)) }
+    }
+    .ECall(callee, types, extended)
+  },
+  _ => .ECall(target, [], [.ArgExpr(value)])
+}
+
+fn lower_arg(arg: ast.Arg) -> Result[ast.Arg, diag.Diag] / {} = match arg {
+  .ArgExpr(x) => .Ok(.ArgExpr(lower_expr(x)?)),
+  .ArgUsing(_, _, _) => .Ok(arg)
+}
+
+fn lower_update(update: (String, ast.Expr, diag.Span)) -> Result[(String, ast.Expr, diag.Span), diag.Diag] / {} =
+  .Ok((update.0, lower_expr(update.1)?, update.2))
+
+fn lower_opt(value: Option[ast.Expr]) -> Result[Option[ast.Expr], diag.Diag] / {} = match value {
+  .None => .Ok(.None),
+  .Some(e) => .Ok(.Some(lower_expr(e)?))
+}
+
+fn lower_arm(arm: ast.MatchArm) -> Result[ast.MatchArm, diag.Diag] / {} {
+  let body = lower_expr(arm.arm_body)?
+  let guard = lower_opt(arm.arm_guard)?
+  .Ok(arm.copy(arm_guard = guard, arm_body = body))
+}
+
+fn lower_expr(e: ast.Expr) -> Result[ast.Expr, diag.Diag] / {} {
+  // Preserve Stage 0's right-to-left evaluation of constructor fields for
+  // the first diagnostic. Explicit let bindings and list maps run in order.
+  let node: ast.ExprNode = match e.node {
+    .ELit(_) => e.node,
+    .EVar(_) => e.node,
+    .EContinue => e.node,
+    .ETemplate(parts) => {
+      let strings = ast.Expr(.EList(map_result(parts, lower_expr)?), e.at)
+      let callee = ast.Expr(.EField(strings, "join"), e.at)
+      let separator = ast.Expr(.ELit(.LString("")), e.at)
+      .ECall(callee, [], [.ArgExpr(separator)])
+    },
+    .EShow(x) => .EShow(lower_expr(x)?),
+    .ETuple(xs) => .ETuple(map_result(xs, lower_expr)?),
+    .ETupleProj(x, index) => .ETupleProj(lower_expr(x)?, index),
+    .EList(xs) => .EList(map_result(xs, lower_expr)?),
+    .EVariant(prefix, tag, args) => {
+      let values: Option[List[ast.Expr]] = match args {
+        .None => .None,
+        .Some(xs) => .Some(map_result(xs, lower_expr)?)
+      }
+      .EVariant(prefix, tag, values)
+    },
+    .EUnary(op, x) => .EUnary(op, lower_expr(x)?),
+    .EBinary(op, a, b) => {
+      if op == "|>" {
+        let lhs = lower_expr(a)?
+        let rhs = lower_expr(b)?
+        add_arg(rhs, lhs, true)
+      } else {
+        let rhs = lower_expr(b)?
+        .EBinary(op, lower_expr(a)?, rhs)
+      }
+    },
+    .EAwait(x) => .EAwait(lower_expr(x)?),
+    .ETry(x) => .ETry(lower_expr(x)?),
+    .EAssign(a, b) => {
+      let rhs = lower_expr(b)?
+      .EAssign(lower_expr(a)?, rhs)
+    },
+    .ECall(callee, types, args) => {
+      let values = map_result(args, lower_arg)?
+      .ECall(lower_expr(callee)?, types, values)
+    },
+    .EIndex(a, b) => {
+      let index = lower_expr(b)?
+      .EIndex(lower_expr(a)?, index)
+    },
+    .EField(x, name) => .EField(lower_expr(x)?, name),
+    .ECopy(base, updates) => {
+      let fields = map_result(updates, lower_update)?
+      .ECopy(lower_expr(base)?, fields)
+    },
+    .ETrailing(target, params, body) => {
+      let call = lower_expr(target)?
+      let block = ast.Expr(.EBlock(lower_stmts(body, 0)?), e.at)
+      let callback = ast.Expr(.ELambda(params, block), e.at)
+      add_arg(call, callback, false)
+    },
+    .ELambda(params, body) => .ELambda(params, lower_expr(body)?),
+    .EBlock(stmts) => .EBlock(lower_stmts(stmts, 0)?),
+    .EUnsafe(x) => .EUnsafe(lower_expr(x)?),
+    .ERecover(x) => .ERecover(lower_expr(x)?),
+    .EIf(cond, yes, no) => {
+      let otherwise = lower_opt(no)?
+      let branch = lower_expr(yes)?
+      .EIf(lower_expr(cond)?, branch, otherwise)
+    },
+    .EWhile(cond, body) => {
+      let block = lower_expr(body)?
+      .EWhile(lower_expr(cond)?, block)
+    },
+    .ELoop(x) => .ELoop(lower_expr(x)?),
+    .EBreak(x) => .EBreak(lower_opt(x)?),
+    .EReturn(x) => .EReturn(lower_opt(x)?),
+    .EMatch(scrut, arms) => {
+      let cases = map_result(arms, lower_arm)?
+      .EMatch(lower_expr(scrut)?, cases)
+    }
+  }
+  .Ok(ast.Expr(node, e.at))
+}
+
+fn lower_stmt(stmts: List[ast.Stmt], i: Int) -> Result[ast.Stmt, diag.Diag] / {} = match stmts[i] {
+  .SUse(name, rhs, at) => {
+    let target = lower_expr(rhs)?
+    match target.node {
+      .ECall(_, _, _) => unit,
+      _ => return .Err(diag.make_diag("E_DESUGAR", "right-hand side of 'use <-' must be a call", [("use", at)]))
+    }
+    let tail = lower_stmts(stmts, i + 1)?
+    let span = if tail.len == 0 { at } else {
+      match tail[tail.len - 1] {
+        .SExpr(last) => diag.span_through(at, last.at),
+        _ => at
+      }
+    }
+    let block = ast.Expr(.EBlock(tail), span)
+    let callback = ast.Expr(.ELambda([(name, at)], block), span)
+    .Ok(.SExpr(ast.Expr(add_arg(target, callback, false), span)))
+  },
+  .SLet(mutable, pat, typ, init, at) => .Ok(.SLet(mutable, pat, typ, lower_expr(init)?, at)),
+  .SLocalFn(decl) => .Ok(.SLocalFn(lower_fn(decl)?)),
+  .SImport(_) => .Ok(stmts[i]),
+  .SDefer(body, at) => .Ok(.SDefer(lower_expr(body)?, at)),
+  .SExpr(e) => .Ok(.SExpr(lower_expr(e)?))
+}
+
+fn lower_stmts(stmts: List[ast.Stmt], start: Int) -> Result[List[ast.Stmt], diag.Diag] / {} {
+  // A use consumes the remainder of the block. Visit each preceding statement
+  // from right to left without recursing once per ordinary statement.
+  let mut end = start
+  while end < stmts.len {
+    end = end + 1
+    match stmts[end - 1] {
+      .SUse(_, _, _) => break,
+      _ => unit
+    }
+  }
+  let mut error: Option[diag.Diag] = .None
+  let body = List[ast.Stmt].build { out =>
+    let mut i = start
+    while i < end {
+      out.push(stmts[i])
+      i = i + 1
+    }
+    while i > start {
+      i = i - 1
+      match lower_stmt(stmts, i) {
+        .Ok(s) => out.set(i - start, s),
+        .Err(d) => {
+          error = .Some(d)
+          break
+        }
+      }
+    }
+  }
+  match error {
+    .Some(d) => .Err(d),
+    .None => .Ok(body)
+  }
+}
+
+fn lower_fn(decl: ast.FnDecl) -> Result[ast.FnDecl, diag.Diag] / {} =
+  .Ok(decl.copy(fn_body = lower_expr(decl.fn_body)?))
+
+fn lower_decl(d: ast.Decl) -> Result[ast.Decl, diag.Diag] / {} = match d {
+  .DFn(decl) => .Ok(.DFn(lower_fn(decl)?)),
+  .DConst(v, n, s, typ, init, at) => .Ok(.DConst(v, n, s, typ, lower_expr(init)?, at)),
+  .DRecord(v, op, n, s, tp, fs, cs, ms, at) => .Ok(.DRecord(v, op, n, s, tp, fs, cs, map_result(ms, lower_fn)?, at)),
+  .DClass(v, op, n, s, tp, fs, cs, ms, at) => .Ok(.DClass(v, op, n, s, tp, fs, cs, map_result(ms, lower_fn)?, at)),
+  .DEnum(v, op, n, s, tp, cs, cases, ms, at) => .Ok(.DEnum(v, op, n, s, tp, cs, cases, map_result(ms, lower_fn)?, at)),
+  .DInterface(_, _, _, _, _, _) => .Ok(d),
+  .DWitness(v, n, s, tp, iface, typ, wh, ms, at) =>
+    .Ok(.DWitness(v, n, s, tp, iface, typ, wh, map_result(ms, lower_fn)?, at)),
+  .DExtension(v, n, s, tp, typ, ms, at) =>
+    .Ok(.DExtension(v, n, s, tp, typ, map_result(ms, lower_fn)?, at)),
+  .DConstraint(_, _, _, _, _, _, _) => .Ok(d)
+}
+
+pub fn desugar_file(file: ast.File) -> Result[ast.File, diag.Diag] / {} =
+  .Ok(file.copy(f_decls = map_result(file.f_decls, lower_decl)?))

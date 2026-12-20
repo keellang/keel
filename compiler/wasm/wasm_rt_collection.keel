@@ -1,0 +1,315 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_rt_collection
+
+import module support.diag
+import module ir.ir
+import module wasm.wasm_rt_value as v
+import module wasm.wasm_rt_scalar as scalar
+import module wasm.wasm_rt_key as key
+
+fn builder_value(cell: v.Cell[Option[v.Value]]) -> v.Value / Mut = match cell.value {
+  .Some(x) => x, .None => v.invalid("frozen builder")
+}
+
+pub fn contents(x: v.Value) -> v.Value / Mut = match x {
+  .VBuilder(cell) => builder_value(cell),
+  .VMutable(m) => m.content,
+  other => other
+}
+
+fn new_collection(ty: ir.IrTy) -> v.Value / Mut = match ty {
+  .TList(_) => .VList(MutList[v.Value].new()),
+  .TMutList(_) => .VList(MutList[v.Value].new()),
+  .TSet(_) => .VSet(key.create()),
+  .TMutSet(_) => .VSet(key.create()),
+  .TMap(_, _) => .VMap(key.create()),
+  .TMutMap(_, _) => .VMap(key.create()),
+  _ => v.invalid("collection type")
+}
+
+pub fn create(ty: ir.IrTy) -> v.Value / Mut = match ty {
+  .TMutList(_) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TMutSet(_) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TMutMap(_, _) => .VMutable(v.MutableCollection(new_collection(ty), 0)),
+  .TBytes => .VBytes(Bytes.empty()),
+  _ => new_collection(ty)
+}
+
+pub fn builder(ty: ir.IrTy, args: List[v.Value]) -> v.Value / Mut = match ty {
+  .TScopedMut(inner) => {
+    if args.len == 0 {
+      let inner_val = match inner {
+        .TBytes => v.Value.VByteBuilder(v.ByteBuilder(MutList[Int].new())),
+        _ => new_collection(inner)
+      }
+      return .VBuilder(v.Cell(.Some(inner_val)))
+    }
+    match (inner, args[0]) {
+      (.TNominal(_, _), .VRecord(_, _)) if args.len == 1 => .VBuilder(v.Cell(.Some(args[0]))),
+      _ => v.invalid("Builder_new")
+    }
+  },
+  _ => v.invalid("Builder_new")
+}
+
+fn freeze_byte_builder(b: v.ByteBuilder) -> Bytes / Mut = Bytes.build { out =>
+  let mut i = 0
+  while i < b.data.len { out.push_byte(b.data[i]); i = i + 1 }
+}
+
+pub fn freeze(x: v.Value) -> v.Value / Mut = match x {
+  .VBuilder(cell) => {
+    let inner = builder_value(cell)
+    cell.value = .None
+    match inner {
+      .VByteBuilder(b) => .VBytes(freeze_byte_builder(b)),
+      other => other
+    }
+  },
+  _ => v.invalid("Builder_freeze")
+}
+
+pub fn as_bytes(value: v.Value) -> Bytes / Mut = match contents(value) {
+  .VBytes(b) => b,
+  .VSlice(b) => b,
+  .VByteBuilder(b) => freeze_byte_builder(b),
+  _ => v.invalid("byte view")
+}
+
+pub fn length(value: v.Value) -> Int / Mut = match value {
+  .VList(xs) => xs.len,
+  .VSet(t) => t.ordered.len,
+  .VMap(t) => t.ordered.len,
+  .VBytes(b) => b.len,
+  .VSlice(b) => b.len,
+  .VByteBuilder(b) => b.data.len,
+  _ => v.invalid("len")
+}
+
+fn lookup_field(fs: List[(String, v.Value)], name: String) -> v.Value / {} {
+  let mut i = 0
+  while i < fs.len {
+    if fs[i].0 == name { return fs[i].1 }
+    i = i + 1
+  }
+  v.invalid(name)
+}
+
+pub fn replace_field(fs: List[(String, v.Value)], name: String, value: v.Value) -> List[(String, v.Value)] / {} =
+  fs.map(p => if p.0 == name { (p.0, value) } else { p })
+
+pub fn field(at: diag.Span, name: String, recv: v.Value) -> Result[v.Value, v.WasmFailure] / Mut =
+  match contents(recv) {
+    .VClass(_, cell) => .Ok(lookup_field(cell.value, name)),
+    .VRecord(_, fields) => .Ok(lookup_field(fields, name)),
+    .VFailure(f) if name == "primary" => .Ok(.VString(f.primary)),
+    .VFailure(f) if name == "suppressed" => .Ok(v.vlist(v.suppressed_messages(f).map(s => v.Value.VString(s)))),
+    .VRange(a, _, _) if name == "start" => .Ok(.VInt(a)),
+    .VRange(_, b, _) if name == "stop" => .Ok(.VInt(b)),
+    .VRange(_, _, incl) if name == "inclusive" => .Ok(.VBool(incl)),
+    .VRange(a, b, incl) if name == "len" => {
+      if b < a { return .Err(v.failure(at, "range length overflow")) }
+      let diff: Option[Int] = match b.checked_sub(a) {
+        .Some(d) => if incl { d.checked_add(1) } else { .Some(d) },
+        .None => .None
+      }
+      scalar.checked(at, "range length overflow", diff)
+    },
+    other if name == "len" => .Ok(v.size(length(other))),
+    _ => v.invalid(name)
+  }
+
+pub fn set_field(name: String, recv: v.Value, value: v.Value) -> v.Value / Mut {
+  match recv {
+    .VBuilder(cell) => match builder_value(cell) {
+      .VRecord(n, fs) => { cell.value = .Some(.VRecord(n, replace_field(fs, name, value))) },
+      _ => v.invalid(name)
+    },
+    .VClass(_, cell) => { cell.value = replace_field(cell.value, name, value) },
+    _ => v.invalid(name)
+  }
+  .VUnit
+}
+
+pub fn slice_bytes(at: diag.Span, data: Bytes, a: Int, b: Int, incl: Bool) -> Result[Bytes, v.WasmFailure] / {} {
+  let (start, len) = v.bounds_checked(at, data.len, a, b, incl)?
+  .Ok(data[start..<start + len])
+}
+
+pub fn subscript(at: diag.Span, recv: v.Value, sub: v.Value) -> Result[v.Value, v.WasmFailure] / Mut =
+  match (contents(recv), sub) {
+    (.VList(xs), .VInt(i)) => .Ok(xs[v.index_checked(at, xs.len, i)?]),
+    (.VList(xs), .VRange(a, b, incl)) => {
+      let (start, len) = v.bounds_checked(at, xs.len, a, b, incl)?
+      let out = MutList[v.Value].new()
+      let mut i = 0
+      while i < len { out.push(xs[start + i]); i = i + 1 }
+      .Ok(.VList(out))
+    },
+    (.VBytes(data), .VInt(i)) => .Ok(v.size(data[v.index_checked(at, data.len, i)?])),
+    (.VBytes(data), .VRange(a, b, incl)) => .Ok(.VBytes(slice_bytes(at, data, a, b, incl)?)),
+    _ => v.invalid("Index")
+  }
+
+fn check_byte(at: diag.Span, n: Int) -> Result[Int, v.WasmFailure] / {} {
+  if n < 0 || n > 255 { return .Err(v.failure(at, "byte out of range")) }
+  .Ok(n)
+}
+
+fn decode_runes(s: String, with_spans: Bool) -> v.Value / Mut {
+  let data = s.bytes()
+  let out = MutList[v.Value].new()
+  let mut i = 0
+  while i < data.len {
+    let b = data[i]
+    let width = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    let end_pos = i + width
+    let mut cp = if width == 1 { b } else { b & (0x7f >> width) }
+    let mut j = i + 1
+    while j < end_pos {
+      cp = (cp << 6) | (data[j] & 63)
+      j = j + 1
+    }
+    let rune = v.Value.VRune(cp)
+    if with_spans {
+      out.push(.VTuple([rune, v.size(i), v.size(end_pos)]))
+    } else {
+      out.push(rune)
+    }
+    i = end_pos
+  }
+  .VList(out)
+}
+
+pub fn string_op(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.WasmFailure] / Mut =
+  match op {
+    "empty" if args.len == 0 => .Ok(.VBytes(Bytes.empty())),
+    "from_string" if args.len == 1 => .Ok(.VBytes(v.string_arg(args[0]).bytes())),
+    "bytes" if args.len == 1 => .Ok(.VBytes(v.string_arg(args[0]).bytes())),
+    "byte_len" if args.len == 1 => .Ok(v.size(v.string_arg(args[0]).byte_len())),
+    "concat" if args.len == 2 => .Ok(.VString(v.string_arg(args[0]).concat(v.string_arg(args[1])))),
+    "runes" if args.len == 1 => .Ok(decode_runes(v.string_arg(args[0]), false)),
+    "rune_spans" if args.len == 1 => .Ok(decode_runes(v.string_arg(args[0]), true)),
+    "to_string" if args.len == 1 => match v.bytes_arg(args[0]).to_string() {
+      .Ok(s) => .Ok(v.ok(.VString(s))),
+      .Err(_) => .Ok(v.err(.VString("invalid UTF-8")))
+    },
+    "len" if args.len == 1 => .Ok(v.size(length(contents(args[0])))),
+    "byte_at" if args.len == 2 => {
+      let data = as_bytes(args[0])
+      let idx = v.index_checked(at, data.len, v.int_arg(args[1]))?
+      .Ok(v.size(data[idx]))
+    },
+    "push_byte" if args.len == 2 => match contents(args[0]) {
+      .VByteBuilder(b) => { b.data.push(check_byte(at, v.int_arg(args[1]))?); .Ok(.VUnit) },
+      _ => v.invalid(op)
+    },
+    "set_byte" if args.len == 3 => match contents(args[0]) {
+      .VByteBuilder(b) => {
+        let idx = v.index_checked(at, b.data.len, v.int_arg(args[1]))?
+        b.data.set(idx, check_byte(at, v.int_arg(args[2]))?)
+        .Ok(.VUnit)
+      },
+      _ => v.invalid(op)
+    },
+    "push_string" if args.len == 2 => match contents(args[0]) {
+      .VByteBuilder(b) => {
+        let raw = v.string_arg(args[1]).bytes()
+        let mut i = 0
+        while i < raw.len { b.data.push(raw[i]); i = i + 1 }
+        .Ok(.VUnit)
+      },
+      _ => v.invalid(op)
+    },
+    "push_slice" if args.len == 2 => match (contents(args[0]), args[1]) {
+      (.VByteBuilder(b), .VSlice(raw)) => {
+        let mut i = 0
+        while i < raw.len { b.data.push(raw[i]); i = i + 1 }
+        .Ok(.VUnit)
+      },
+      _ => v.invalid(op)
+    },
+    _ => v.invalid(op)
+  }
+
+fn mark_changed(recv: v.Value) -> Unit / Mut = match recv {
+  .VMutable(m) => { m.version = m.version + 1 },
+  _ => unit
+}
+
+pub fn member_sync(
+  at: diag.Span,
+  apply_pure: scoped fn(String, List[v.Value]) -> Result[v.Value, v.WasmFailure] / {IO, Mut},
+  op: String,
+  args: List[v.Value]
+) -> Result[v.Value, v.WasmFailure] / {IO, Mut} {
+  if args.len == 0 { return string_op(at, op, args) }
+  let recv = args[0]
+  let rest = args[1..<args.len]
+  match contents(recv) {
+    val if op == "len" && rest.len == 0 => .Ok(v.size(length(val))),
+    .VList(xs) if op == "get" && rest.len == 1 => {
+      let i = v.int_arg(rest[0])
+      if i < 0 || i >= xs.len { .Ok(v.none()) } else { .Ok(v.some(xs[i])) }
+    },
+    .VList(xs) if op == "join" && rest.len == 1 => {
+      let sep = v.string_arg(rest[0])
+      .Ok(.VString(xs.snapshot().map(v.string_arg).join(sep)))
+    },
+    .VList(xs) if op == "push" && rest.len == 1 => {
+      xs.push(rest[0])
+      mark_changed(recv)
+      .Ok(.VUnit)
+    },
+    .VList(xs) if op == "pop" && rest.len == 0 => {
+      let popped = xs.pop()
+      match popped { .Some(_) => mark_changed(recv), .None => unit }
+      .Ok(v.option(popped))
+    },
+    .VList(xs) if op == "set" && rest.len == 2 => {
+      let idx = v.index_checked(at, xs.len, v.int_arg(rest[0]))?
+      xs.set(idx, rest[1])
+      mark_changed(recv)
+      .Ok(.VUnit)
+    },
+    .VList(xs) if op == "snapshot" && rest.len == 0 => {
+      let cp = MutList[v.Value].new()
+      let mut i = 0
+      while i < xs.len { cp.push(xs[i]); i = i + 1 }
+      .Ok(.VList(cp))
+    },
+    .VSet(t) if op == "snapshot" && rest.len == 0 => .Ok(.VSet(key.copy(t))),
+    .VMap(t) if op == "snapshot" && rest.len == 0 => .Ok(.VMap(key.copy(t))),
+    .VMap(t) if op == "entries" && rest.len == 0 => {
+      let out = MutList[v.Value].new()
+      let mut i = 0
+      while i < t.ordered.len {
+        let e = t.ordered[i]
+        out.push(.VTuple([e.key, e.item]))
+        i = i + 1
+      }
+      .Ok(.VList(out))
+    },
+    .VSet(t) if op == "get" || op == "contains" || op == "insert" => {
+      let (res, mutated) = key.member(apply_pure, t, op, rest)?
+      if mutated { mark_changed(recv) }
+      .Ok(res)
+    },
+    .VMap(t) if op == "get" || op == "contains" || op == "insert" => {
+      let (res, mutated) = key.member(apply_pure, t, op, rest)?
+      if mutated { mark_changed(recv) }
+      .Ok(res)
+    },
+    .VSet(t) if op == "remove" && rest.len == 1 => {
+      let (res, mutated) = key.remove(apply_pure, false, t, rest[0])?
+      if mutated { mark_changed(recv) }
+      .Ok(res)
+    },
+    .VMap(t) if op == "remove" && rest.len == 1 => {
+      let (res, mutated) = key.remove(apply_pure, true, t, rest[0])?
+      if mutated { mark_changed(recv) }
+      .Ok(res)
+    },
+    _ => string_op(at, op, args)
+  }
+}

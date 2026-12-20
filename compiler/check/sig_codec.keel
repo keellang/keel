@@ -1,0 +1,637 @@
+package keel_compiler version "1.0.0"
+module check.sig_codec
+
+import module support.blake256
+import module syntax.ast
+import module check.types as t
+import module check.sig_types as s
+
+pub record ModuleSummary(
+  ms_pub: s.PubSig,
+  ms_internal: s.InternalSig,
+  ms_has_witness_calls: Bool
+)
+
+const MAGIC: Bytes = b"KSIG1"
+const DIGEST_LEN: Int = 32
+const MAX_STR: Int = 16_777_216
+const MAX_LIST: Int = 262_144
+const MAX_DEPTH: Int = 128
+
+fn nibble(b: Int) -> Int / {} = if b <= 57 { b - 48 } else { b - 87 }
+
+fn digest32(data: Bytes) -> Bytes / {} {
+  let hex = blake256.hash_bytes(data).bytes()
+  Bytes.build { out =>
+    let mut i = 0
+    while i < hex.len {
+      out.push_byte((nibble(hex[i]) << 4) | nibble(hex[i + 1]))
+      i = i + 2
+    }
+  }
+}
+
+fn put_u32(out: scoped mut Bytes, n: Int) -> Result[Unit, String] / {} {
+  if n < 0 || n > 2_147_483_647 { return .Err("KSIG1 integer out of bounds: ${n}") }
+  out.push_byte(n & 255)
+  out.push_byte((n >>> 8) & 255)
+  out.push_byte((n >>> 16) & 255)
+  out.push_byte((n >>> 24) & 255)
+  .Ok(unit)
+}
+
+fn put_bool(out: scoped mut Bytes, b: Bool) -> Unit / {} =
+  out.push_byte(if b { 1 } else { 0 })
+
+fn put_str(out: scoped mut Bytes, v: String) -> Result[Unit, String] / {} {
+  let len = v.byte_len()
+  if len > MAX_STR { return .Err("KSIG1 string too long") }
+  put_u32(out, len)?
+  out.push_string(v)
+  .Ok(unit)
+}
+
+fn put_list[T](out: scoped mut Bytes, xs: List[T],
+               write: scoped fn(scoped mut Bytes, T) -> Result[Unit, String] / {}) -> Result[Unit, String] / {} {
+  if xs.len > MAX_LIST { return .Err("KSIG1 list too long") }
+  put_u32(out, xs.len)?
+  let mut i = 0
+  while i < xs.len {
+    write(out, xs[i])?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn put_vis(out: scoped mut Bytes, v: ast.Vis) -> Unit / {} =
+  out.push_byte(match v { .Public => 0, .Internal => 1 })
+
+fn put_eff(out: scoped mut Bytes, e: t.Eff) -> Result[Unit, String] / {} = match e {
+  .EffIo => { out.push_byte(0); .Ok(unit) },
+  .EffAsync => { out.push_byte(1); .Ok(unit) },
+  .EffMut => { out.push_byte(2); .Ok(unit) },
+  .EffVar(v) => { out.push_byte(3); put_str(out, v) }
+}
+
+fn put_ty(out: scoped mut Bytes, v: t.Ty, depth: Int) -> Result[Unit, String] / {} {
+  if depth > MAX_DEPTH { return .Err("KSIG1 type nesting limit exceeded") }
+  match v {
+    .TUnit => { out.push_byte(0); .Ok(unit) },
+    .TBool => { out.push_byte(1); .Ok(unit) },
+    .TInt => { out.push_byte(2); .Ok(unit) },
+    .TFloat => { out.push_byte(3); .Ok(unit) },
+    .TRune => { out.push_byte(4); .Ok(unit) },
+    .TString => { out.push_byte(5); .Ok(unit) },
+    .TBytes => { out.push_byte(6); .Ok(unit) },
+    .TRange => { out.push_byte(7); .Ok(unit) },
+    .TFailure => { out.push_byte(8); .Ok(unit) },
+    .TNever => { out.push_byte(9); .Ok(unit) },
+    .TVar(n) => { out.push_byte(10); put_str(out, n) },
+    .TOption(x) => { out.push_byte(11); put_ty(out, x, depth + 1) },
+    .TResult(a, b) => { out.push_byte(12); put_ty(out, a, depth + 1)?; put_ty(out, b, depth + 1) },
+    .TTuple(xs) => { out.push_byte(13); put_list(out, xs, (o, x) => put_ty(o, x, depth + 1)) },
+    .TList(x) => { out.push_byte(14); put_ty(out, x, depth + 1) },
+    .TSet(x) => { out.push_byte(15); put_ty(out, x, depth + 1) },
+    .TMap(k, x) => { out.push_byte(16); put_ty(out, k, depth + 1)?; put_ty(out, x, depth + 1) },
+    .TMutList(x) => { out.push_byte(17); put_ty(out, x, depth + 1) },
+    .TMutSet(x) => { out.push_byte(18); put_ty(out, x, depth + 1) },
+    .TMutMap(k, x) => { out.push_byte(19); put_ty(out, k, depth + 1)?; put_ty(out, x, depth + 1) },
+    .TAtomic(x) => { out.push_byte(20); put_ty(out, x, depth + 1) },
+    .TMutex(x) => { out.push_byte(21); put_ty(out, x, depth + 1) },
+    .TChannel(x) => { out.push_byte(22); put_ty(out, x, depth + 1) },
+    .TTask(x) => { out.push_byte(23); put_ty(out, x, depth + 1) },
+    .TNominal(n, args) => {
+      out.push_byte(24)
+      put_str(out, n)?
+      put_list(out, args, (o, x) => put_ty(o, x, depth + 1))
+    },
+    .TFn(send, ps, ret, es) => {
+      out.push_byte(25)
+      put_bool(out, send)
+      put_list(out, ps, (o, p) => put_param_ty(o, p, depth + 1))?
+      put_ty(out, ret, depth + 1)?
+      put_list(out, es.items, put_eff)
+    }
+  }
+}
+
+fn put_param_ty(out: scoped mut Bytes, p: t.ParamTy, depth: Int) -> Result[Unit, String] / {} {
+  if depth > MAX_DEPTH { return .Err("KSIG1 param nesting limit exceeded") }
+  match p {
+    .PVal(x) => { out.push_byte(0); put_ty(out, x, depth + 1) },
+    .PScopedMut(x) => { out.push_byte(1); put_ty(out, x, depth + 1) },
+    .PScopedView(v) => {
+      out.push_byte(2)
+      match v {
+        .SVAsyncScope => { out.push_byte(0); .Ok(unit) },
+        .SVByteSlice => { out.push_byte(1); .Ok(unit) },
+        .SVMutexGuard(x) => { out.push_byte(2); put_ty(out, x, depth + 1) },
+        .SVHashState => { out.push_byte(3); .Ok(unit) }
+      }
+    },
+    .PScopedFn(ps, ret, es) => {
+      out.push_byte(3)
+      put_list(out, ps, (o, x) => put_param_ty(o, x, depth + 1))?
+      put_ty(out, ret, depth + 1)?
+      put_list(out, es.items, put_eff)
+    }
+  }
+}
+
+fn put_iface_ref(out: scoped mut Bytes, ir: t.IfaceRef) -> Result[Unit, String] / {} {
+  put_str(out, ir.ir_name)?
+  put_list(out, ir.ir_args, (o, x) => put_ty(o, x, 0))
+}
+
+fn put_req(out: scoped mut Bytes, r: t.Req) -> Result[Unit, String] / {} {
+  put_iface_ref(out, r.req_iface)?
+  put_ty(out, r.req_subject, 0)
+}
+
+fn put_tparam(out: scoped mut Bytes, tp: (String, t.CapBound)) -> Result[Unit, String] / {} {
+  put_str(out, tp.0)?
+  out.push_byte(match tp.1 { .CapAny => 0, .CapSendable => 1, .CapData => 2, .CapEffect => 3 })
+  .Ok(unit)
+}
+
+fn put_sig_param(out: scoped mut Bytes, p: s.SigParam) -> Result[Unit, String] / {} = match p {
+  .SPVal(n, pt) => { out.push_byte(0); put_str(out, n)?; put_param_ty(out, pt, 0) },
+  .SPUsing(n, r) => { out.push_byte(1); put_str(out, n)?; put_req(out, r) }
+}
+
+fn put_where(out: scoped mut Bytes, w: (String, t.Req)) -> Result[Unit, String] / {} {
+  put_str(out, w.0)?
+  put_req(out, w.1)
+}
+
+fn put_sig_fn(out: scoped mut Bytes, f: s.SigFn) -> Result[Unit, String] / {} {
+  put_vis(out, f.sf_vis)
+  put_bool(out, f.sf_unsafe)
+  put_str(out, f.sf_name)?
+  put_list(out, f.sf_tparams, put_tparam)?
+  put_bool(out, f.sf_has_self)
+  put_list(out, f.sf_params, put_sig_param)?
+  put_ty(out, f.sf_ret, 0)?
+  put_list(out, f.sf_where, put_where)?
+  put_list(out, f.sf_effs.items, put_eff)?
+  put_list(out, f.sf_key_params, put_str)
+}
+
+fn put_named_fn(out: scoped mut Bytes, pair: (String, s.SigFn)) -> Result[Unit, String] / {} {
+  put_str(out, pair.0)?
+  put_sig_fn(out, pair.1)
+}
+
+fn put_field(out: scoped mut Bytes, f: s.SigField) -> Result[Unit, String] / {} {
+  put_str(out, f.name)?
+  put_bool(out, f.is_mut)
+  put_ty(out, f.typ, 0)
+}
+
+fn put_enum_case(out: scoped mut Bytes, c: s.SigEnumCase) -> Result[Unit, String] / {} {
+  put_str(out, c.name)?
+  put_list(out, c.fields, put_field)
+}
+
+fn put_nominal(out: scoped mut Bytes, n: s.SigNominal) -> Result[Unit, String] / {} {
+  put_str(out, n.sn_key)?
+  put_str(out, n.sn_pkg_root)?
+  put_str(out, n.sn_name)?
+  put_vis(out, n.sn_vis)
+  put_bool(out, n.sn_opaque)
+  put_list(out, n.sn_tparams, put_tparam)?
+  match n.sn_kind {
+    .SKRecord(fs) => { out.push_byte(0); put_list(out, fs, put_field)? },
+    .SKClass(fs) => { out.push_byte(1); put_list(out, fs, put_field)? },
+    .SKEnum(cs) => { out.push_byte(2); put_list(out, cs, put_enum_case)? }
+  }
+  put_list(out, n.sn_conforms, put_iface_ref)?
+  put_list(out, n.sn_methods, put_named_fn)?
+  put_list(out, n.sn_private_methods, put_str)
+}
+
+fn put_iface(out: scoped mut Bytes, d: s.SigIface) -> Result[Unit, String] / {} {
+  put_str(out, d.si_key)?
+  put_str(out, d.si_pkg_root)?
+  put_str(out, d.si_name)?
+  put_vis(out, d.si_vis)
+  put_list(out, d.si_tparams, put_tparam)?
+  put_list(out, d.si_methods, put_named_fn)
+}
+
+fn put_witness(out: scoped mut Bytes, w: s.SigWitness) -> Result[Unit, String] / {} {
+  put_str(out, w.sw_key)?
+  put_str(out, w.sw_name)?
+  put_vis(out, w.sw_vis)
+  put_list(out, w.sw_tparams, put_tparam)?
+  put_iface_ref(out, w.sw_iface)?
+  put_ty(out, w.sw_target, 0)?
+  put_list(out, w.sw_where, put_where)?
+  put_list(out, w.sw_methods, put_named_fn)
+}
+
+fn put_ext(out: scoped mut Bytes, x: s.SigExt) -> Result[Unit, String] / {} {
+  put_str(out, x.sx_key)?
+  put_str(out, x.sx_pkg_root)?
+  put_str(out, x.sx_name)?
+  put_vis(out, x.sx_vis)
+  put_list(out, x.sx_tparams, put_tparam)?
+  put_ty(out, x.sx_target, 0)?
+  put_list(out, x.sx_methods, put_named_fn)?
+  put_list(out, x.sx_private_methods, put_str)
+}
+
+fn put_constraint(out: scoped mut Bytes, c: s.SigConstraint) -> Result[Unit, String] / {} {
+  put_str(out, c.sc_key)?
+  put_str(out, c.sc_name)?
+  put_vis(out, c.sc_vis)
+  put_str(out, c.sc_param)?
+  put_list(out, c.sc_reqs, put_req)
+}
+
+fn put_const(out: scoped mut Bytes, c: s.SigConst) -> Result[Unit, String] / {} {
+  put_str(out, c.sk_key)?
+  put_str(out, c.sk_name)?
+  put_vis(out, c.sk_vis)
+  put_ty(out, c.sk_ty, 0)
+}
+
+fn put_pub_sig(out: scoped mut Bytes, ps: s.PubSig, depth: Int) -> Result[Unit, String] / {} {
+  if depth > 64 { return .Err("KSIG1 submodule nesting limit exceeded") }
+  put_str(out, ps.ps_pkg_name)?
+  put_str(out, ps.ps_pkg_version)?
+  put_str(out, ps.ps_pkg_root)?
+  put_list(out, ps.ps_mod_path, put_str)?
+  put_list(out, ps.ps_nominals, put_nominal)?
+  put_list(out, ps.ps_ifaces, put_iface)?
+  put_list(out, ps.ps_witnesses, put_witness)?
+  put_list(out, ps.ps_extensions, put_ext)?
+  put_list(out, ps.ps_constraints, put_constraint)?
+  put_list(out, ps.ps_fns, put_named_fn)?
+  put_list(out, ps.ps_consts, put_const)?
+  put_list(out, ps.ps_private_names, put_str)?
+  put_list(out, ps.ps_trans_nominals, put_nominal)?
+  put_list(out, ps.ps_trans_ifaces, put_iface)?
+  put_list(out, ps.ps_submodules, (o, sub) => {
+    put_str(o, sub.0)?
+    put_pub_sig(o, sub.1, depth + 1)
+  })
+}
+
+fn put_method_group(out: scoped mut Bytes, pair: (String, List[(String, s.SigFn)])) -> Result[Unit, String] / {} {
+  put_str(out, pair.0)?
+  put_list(out, pair.1, put_named_fn)
+}
+
+fn put_internal_sig(out: scoped mut Bytes, isig: s.InternalSig) -> Result[Unit, String] / {} {
+  put_str(out, isig.is_pkg_root)?
+  put_list(out, isig.is_mod_path, put_str)?
+  put_list(out, isig.is_nominals, put_nominal)?
+  put_list(out, isig.is_ifaces, put_iface)?
+  put_list(out, isig.is_witnesses, put_witness)?
+  put_list(out, isig.is_extensions, put_ext)?
+  put_list(out, isig.is_constraints, put_constraint)?
+  put_list(out, isig.is_fns, put_named_fn)?
+  put_list(out, isig.is_consts, put_const)?
+  put_list(out, isig.is_nominal_internal_methods, put_method_group)?
+  put_list(out, isig.is_ext_internal_methods, put_method_group)?
+  put_list(out, isig.is_trans_nominals, put_nominal)?
+  put_list(out, isig.is_trans_ifaces, put_iface)
+}
+
+pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, String] / {} {
+  let mut err: Option[String] = .None
+  let body = Bytes.build { out =>
+    MAGIC.with_slice(0..<MAGIC.len) { v => out.push_slice(v) }
+    match put_str(out, summary_key) {
+      .Err(e) => { err = .Some(e) },
+      .Ok(_) => {
+        put_bool(out, summary.ms_has_witness_calls)
+        match put_pub_sig(out, summary.ms_pub, 0) {
+          .Err(e) => { err = .Some(e) },
+          .Ok(_) => match put_internal_sig(out, summary.ms_internal) {
+            .Err(e) => { err = .Some(e) },
+            .Ok(_) => ()
+          }
+        }
+      }
+    }
+  }
+  match err {
+    .Some(e) => return .Err(e),
+    .None => ()
+  }
+  let trailer = digest32(body)
+  .Ok(Bytes.build { out =>
+    body.with_slice(0..<body.len) { v => out.push_slice(v) }
+    trailer.with_slice(0..<trailer.len) { v => out.push_slice(v) }
+  })
+}
+
+class Reader(data: Bytes, mut pos: Int, limit: Int)
+
+fn get_u8(r: Reader) -> Result[Int, String] / Mut {
+  if r.pos >= r.limit { return .Err("KSIG1 truncated input") }
+  let b = r.data[r.pos]
+  r.pos = r.pos + 1
+  .Ok(b)
+}
+
+fn get_bool(r: Reader) -> Result[Bool, String] / Mut = match get_u8(r)? {
+  0 => .Ok(false),
+  1 => .Ok(true),
+  b => .Err("KSIG1 invalid bool tag: ${b}")
+}
+
+fn get_u32(r: Reader) -> Result[Int, String] / Mut {
+  let b0 = get_u8(r)?
+  let b1 = get_u8(r)?
+  let b2 = get_u8(r)?
+  let b3 = get_u8(r)?
+  let n = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  if n < 0 { .Err("KSIG1 negative length") } else { .Ok(n) }
+}
+
+fn get_str(r: Reader) -> Result[String, String] / Mut {
+  let len = get_u32(r)?
+  if len > MAX_STR || r.pos + len > r.limit { return .Err("KSIG1 invalid string length") }
+  let slice = r.data[r.pos..<(r.pos + len)]
+  r.pos = r.pos + len
+  match slice.to_string() {
+    .Ok(s) => .Ok(s),
+    .Err(_) => .Err("KSIG1 invalid UTF-8 string")
+  }
+}
+
+fn get_list[T](r: Reader, read: fn(Reader) -> Result[T, String] / Mut) -> Result[List[T], String] / Mut {
+  let len = get_u32(r)?
+  if len > MAX_LIST { return .Err("KSIG1 list too long") }
+  let out = MutList[T].new()
+  let mut i = 0
+  while i < len {
+    out.push(read(r)?)
+    i = i + 1
+  }
+  .Ok(out.snapshot())
+}
+
+fn get_vis(r: Reader) -> Result[ast.Vis, String] / Mut = match get_u8(r)? {
+  0 => .Ok(.Public),
+  1 => .Ok(.Internal),
+  tag => .Err("KSIG1 invalid vis tag: ${tag}")
+}
+
+fn get_eff(r: Reader) -> Result[t.Eff, String] / Mut = match get_u8(r)? {
+  0 => .Ok(.EffIo),
+  1 => .Ok(.EffAsync),
+  2 => .Ok(.EffMut),
+  3 => .Ok(.EffVar(get_str(r)?)),
+  tag => .Err("KSIG1 invalid eff tag: ${tag}")
+}
+
+fn get_ty(r: Reader, depth: Int) -> Result[t.Ty, String] / Mut {
+  if depth > MAX_DEPTH { return .Err("KSIG1 type nesting limit exceeded") }
+  match get_u8(r)? {
+    0 => .Ok(.TUnit), 1 => .Ok(.TBool), 2 => .Ok(.TInt), 3 => .Ok(.TFloat), 4 => .Ok(.TRune),
+    5 => .Ok(.TString), 6 => .Ok(.TBytes), 7 => .Ok(.TRange), 8 => .Ok(.TFailure), 9 => .Ok(.TNever),
+    10 => .Ok(.TVar(get_str(r)?)),
+    11 => .Ok(.TOption(get_ty(r, depth + 1)?)),
+    12 => { let a = get_ty(r, depth + 1)?; .Ok(.TResult(a, get_ty(r, depth + 1)?)) },
+    13 => .Ok(.TTuple(get_list(r, rd => get_ty(rd, depth + 1))?)),
+    14 => .Ok(.TList(get_ty(r, depth + 1)?)),
+    15 => .Ok(.TSet(get_ty(r, depth + 1)?)),
+    16 => { let k = get_ty(r, depth + 1)?; .Ok(.TMap(k, get_ty(r, depth + 1)?)) },
+    17 => .Ok(.TMutList(get_ty(r, depth + 1)?)),
+    18 => .Ok(.TMutSet(get_ty(r, depth + 1)?)),
+    19 => { let k = get_ty(r, depth + 1)?; .Ok(.TMutMap(k, get_ty(r, depth + 1)?)) },
+    20 => .Ok(.TAtomic(get_ty(r, depth + 1)?)),
+    21 => .Ok(.TMutex(get_ty(r, depth + 1)?)),
+    22 => .Ok(.TChannel(get_ty(r, depth + 1)?)),
+    23 => .Ok(.TTask(get_ty(r, depth + 1)?)),
+    24 => {
+      let n = get_str(r)?
+      .Ok(.TNominal(n, get_list(r, rd => get_ty(rd, depth + 1))?))
+    },
+    25 => {
+      let send = get_bool(r)?
+      let ps = get_list(r, rd => get_param_ty(rd, depth + 1))?
+      let ret = get_ty(r, depth + 1)?
+      let es = get_list(r, get_eff)?
+      .Ok(.TFn(send, ps, ret, t.EffRow(es)))
+    },
+    tag => .Err("KSIG1 invalid ty tag: ${tag}")
+  }
+}
+
+fn get_param_ty(r: Reader, depth: Int) -> Result[t.ParamTy, String] / Mut {
+  if depth > MAX_DEPTH { return .Err("KSIG1 param nesting limit exceeded") }
+  match get_u8(r)? {
+    0 => .Ok(.PVal(get_ty(r, depth + 1)?)),
+    1 => .Ok(.PScopedMut(get_ty(r, depth + 1)?)),
+    2 => match get_u8(r)? {
+      0 => .Ok(.PScopedView(.SVAsyncScope)),
+      1 => .Ok(.PScopedView(.SVByteSlice)),
+      2 => .Ok(.PScopedView(.SVMutexGuard(get_ty(r, depth + 1)?))),
+      3 => .Ok(.PScopedView(.SVHashState)),
+      tag => .Err("KSIG1 invalid scoped view tag: ${tag}")
+    },
+    3 => {
+      let ps = get_list(r, rd => get_param_ty(rd, depth + 1))?
+      let ret = get_ty(r, depth + 1)?
+      let es = get_list(r, get_eff)?
+      .Ok(.PScopedFn(ps, ret, t.EffRow(es)))
+    },
+    tag => .Err("KSIG1 invalid param_ty tag: ${tag}")
+  }
+}
+
+fn get_iface_ref(r: Reader) -> Result[t.IfaceRef, String] / Mut {
+  let n = get_str(r)?
+  .Ok(t.IfaceRef(n, get_list(r, rd => get_ty(rd, 0))?))
+}
+
+fn get_req(r: Reader) -> Result[t.Req, String] / Mut {
+  let ir = get_iface_ref(r)?
+  .Ok(t.Req(ir, get_ty(r, 0)?))
+}
+
+fn get_tparam(r: Reader) -> Result[(String, t.CapBound), String] / Mut {
+  let n = get_str(r)?
+  let b: t.CapBound = match get_u8(r)? {
+    0 => .CapAny, 1 => .CapSendable, 2 => .CapData, 3 => .CapEffect,
+    tag => return .Err("KSIG1 invalid cap_bound tag: ${tag}")
+  }
+  .Ok((n, b))
+}
+
+fn get_sig_param(r: Reader) -> Result[s.SigParam, String] / Mut = match get_u8(r)? {
+  0 => { let n = get_str(r)?; .Ok(.SPVal(n, get_param_ty(r, 0)?)) },
+  1 => { let n = get_str(r)?; .Ok(.SPUsing(n, get_req(r)?)) },
+  tag => .Err("KSIG1 invalid sig_param tag: ${tag}")
+}
+
+fn get_where(r: Reader) -> Result[(String, t.Req), String] / Mut {
+  let n = get_str(r)?
+  .Ok((n, get_req(r)?))
+}
+
+fn get_sig_fn(r: Reader) -> Result[s.SigFn, String] / Mut {
+  let vis = get_vis(r)?
+  let uns = get_bool(r)?
+  let name = get_str(r)?
+  let tps = get_list(r, get_tparam)?
+  let has_self = get_bool(r)?
+  let params = get_list(r, get_sig_param)?
+  let ret = get_ty(r, 0)?
+  let wh = get_list(r, get_where)?
+  let effs = get_list(r, get_eff)?
+  let keys = get_list(r, get_str)?
+  .Ok(s.SigFn(vis, uns, name, tps, has_self, params, ret, wh, t.EffRow(effs), keys))
+}
+
+fn get_named_fn(r: Reader) -> Result[(String, s.SigFn), String] / Mut {
+  let k = get_str(r)?
+  .Ok((k, get_sig_fn(r)?))
+}
+
+fn get_field(r: Reader) -> Result[s.SigField, String] / Mut {
+  let n = get_str(r)?
+  let m = get_bool(r)?
+  .Ok(s.SigField(n, m, get_ty(r, 0)?))
+}
+
+fn get_enum_case(r: Reader) -> Result[s.SigEnumCase, String] / Mut {
+  let n = get_str(r)?
+  .Ok(s.SigEnumCase(n, get_list(r, get_field)?))
+}
+
+fn get_nominal(r: Reader) -> Result[s.SigNominal, String] / Mut {
+  let key = get_str(r)?
+  let root = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  let opq = get_bool(r)?
+  let tps = get_list(r, get_tparam)?
+  let kind: s.SigNominalKind = match get_u8(r)? {
+    0 => .SKRecord(get_list(r, get_field)?),
+    1 => .SKClass(get_list(r, get_field)?),
+    2 => .SKEnum(get_list(r, get_enum_case)?),
+    tag => return .Err("KSIG1 invalid nominal kind tag: ${tag}")
+  }
+  let conforms = get_list(r, get_iface_ref)?
+  let meths = get_list(r, get_named_fn)?
+  let priv = get_list(r, get_str)?
+  .Ok(s.SigNominal(key, root, name, vis, opq, tps, kind, conforms, meths, priv))
+}
+
+fn get_iface(r: Reader) -> Result[s.SigIface, String] / Mut {
+  let key = get_str(r)?
+  let root = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  let tps = get_list(r, get_tparam)?
+  let meths = get_list(r, get_named_fn)?
+  .Ok(s.SigIface(key, root, name, vis, tps, meths))
+}
+
+fn get_witness(r: Reader) -> Result[s.SigWitness, String] / Mut {
+  let key = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  let tps = get_list(r, get_tparam)?
+  let iface = get_iface_ref(r)?
+  let target = get_ty(r, 0)?
+  let wh = get_list(r, get_where)?
+  let meths = get_list(r, get_named_fn)?
+  .Ok(s.SigWitness(key, name, vis, tps, iface, target, wh, meths))
+}
+
+fn get_ext(r: Reader) -> Result[s.SigExt, String] / Mut {
+  let key = get_str(r)?
+  let root = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  let tps = get_list(r, get_tparam)?
+  let target = get_ty(r, 0)?
+  let meths = get_list(r, get_named_fn)?
+  let priv = get_list(r, get_str)?
+  .Ok(s.SigExt(key, root, name, vis, tps, target, meths, priv))
+}
+
+fn get_constraint(r: Reader) -> Result[s.SigConstraint, String] / Mut {
+  let key = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  let param = get_str(r)?
+  let reqs = get_list(r, get_req)?
+  .Ok(s.SigConstraint(key, name, vis, param, reqs))
+}
+
+fn get_const(r: Reader) -> Result[s.SigConst, String] / Mut {
+  let key = get_str(r)?
+  let name = get_str(r)?
+  let vis = get_vis(r)?
+  .Ok(s.SigConst(key, name, vis, get_ty(r, 0)?))
+}
+
+fn get_pub_sig(r: Reader, depth: Int) -> Result[s.PubSig, String] / Mut {
+  if depth > 64 { return .Err("KSIG1 submodule nesting limit exceeded") }
+  let pkg = get_str(r)?
+  let ver = get_str(r)?
+  let root = get_str(r)?
+  let mpath = get_list(r, get_str)?
+  let noms = get_list(r, get_nominal)?
+  let ifaces = get_list(r, get_iface)?
+  let wits = get_list(r, get_witness)?
+  let exts = get_list(r, get_ext)?
+  let cons = get_list(r, get_constraint)?
+  let fns = get_list(r, get_named_fn)?
+  let consts = get_list(r, get_const)?
+  let priv = get_list(r, get_str)?
+  let tnoms = get_list(r, get_nominal)?
+  let tifaces = get_list(r, get_iface)?
+  let subs = get_list(r, rd => {
+    let k = get_str(rd)?
+    .Ok((k, get_pub_sig(rd, depth + 1)?))
+  })?
+  .Ok(s.PubSig(pkg, ver, root, mpath, noms, ifaces, wits, exts, cons, fns, consts, priv, tnoms, tifaces, subs))
+}
+
+fn get_method_group(r: Reader) -> Result[(String, List[(String, s.SigFn)]), String] / Mut {
+  let k = get_str(r)?
+  .Ok((k, get_list(r, get_named_fn)?))
+}
+
+fn get_internal_sig(r: Reader) -> Result[s.InternalSig, String] / Mut {
+  let root = get_str(r)?
+  let mpath = get_list(r, get_str)?
+  let noms = get_list(r, get_nominal)?
+  let ifaces = get_list(r, get_iface)?
+  let wits = get_list(r, get_witness)?
+  let exts = get_list(r, get_ext)?
+  let cons = get_list(r, get_constraint)?
+  let fns = get_list(r, get_named_fn)?
+  let consts = get_list(r, get_const)?
+  let n_im = get_list(r, get_method_group)?
+  let e_im = get_list(r, get_method_group)?
+  let tnoms = get_list(r, get_nominal)?
+  let tifaces = get_list(r, get_iface)?
+  .Ok(s.InternalSig(root, mpath, noms, ifaces, wits, exts, cons, fns, consts, n_im, e_im, tnoms, tifaces))
+}
+
+pub fn decode(expected_key: String, raw: Bytes) -> Result[ModuleSummary, String] / Mut {
+  if raw.len < MAGIC.len + DIGEST_LEN { return .Err("KSIG1 input too short") }
+  if raw[0..<MAGIC.len] != MAGIC { return .Err("KSIG1 bad magic") }
+  let body_len = raw.len - DIGEST_LEN
+  let body = raw[0..<body_len]
+  let trailer = raw[body_len..<raw.len]
+  if digest32(body) != trailer { return .Err("KSIG1 checksum mismatch") }
+  let r = Reader(raw, MAGIC.len, body_len)
+  let stored_key = get_str(r)?
+  if stored_key != expected_key { return .Err("KSIG1 key mismatch") }
+  let has_wit = get_bool(r)?
+  let ps = get_pub_sig(r, 0)?
+  let isig = get_internal_sig(r)?
+  if r.pos != r.limit { return .Err("KSIG1 trailing bytes") }
+  .Ok(ModuleSummary(ps, isig, has_wit))
+}

@@ -1,0 +1,173 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_debug
+
+import module ir.ir
+import module support.diag
+import module support.symbol
+
+// Node IDs are positions in the append-only list, including the five CU nodes.
+pub record Debug(
+  windows: Bool, nodes: MutList[String], files: MutMap[String, Int],
+  lex_blocks: MutMap[(Int, Int), Int], locs: MutMap[(Int, Int, Int), Int],
+  dwarf_ver_id: Int, dbg_info_ver_id: Int, cu_id: Int, subroutine_ty_id: Int
+)
+
+pub record FnScope(sp_id: Int, fn_file_id: Int, zero_loc_id: Int)
+
+fn decode(b: Bytes) -> String / {} = match b.to_string() {
+  .Ok(s) => s, .Err(msg) => panic(msg)
+}
+
+fn escape_md_string(s: String) -> String / {} {
+  let b = s.bytes()
+  let hex = b"0123456789ABCDEF"
+  decode(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      if c >= 32 && c <= 126 && c != 34 && c != 92 {
+        out.push_byte(c)
+      } else {
+        out.push_byte(92)
+        out.push_byte(hex[c >> 4])
+        out.push_byte(hex[c & 15])
+      }
+      i = i + 1
+    }
+  })
+}
+
+fn normalize_path_for_host(src: String, windows: Bool) -> String / {} {
+  if !windows { return src }
+  let b = src.bytes()
+  decode(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      out.push_byte(if b[i] == 92 { 47 } else { b[i] })
+      i = i + 1
+    }
+  })
+}
+
+fn split_source_path(norm: String, windows: Bool) -> (String, String) / {} {
+  let b = norm.bytes()
+  if b.len == 0 { return (".", "<keel>") }
+  let mut idx = b.len - 1
+  while idx >= 0 && b[idx] != 47 { idx = idx - 1 }
+  if idx < 0 { return (".", norm) }
+  let end_dir = if idx == 0 || (windows && idx == 2 && b[1] == 58) { idx + 1 } else { idx }
+  let file = if idx + 1 == b.len { "<keel>" } else { decode(b[idx + 1..<b.len]) }
+  (decode(b[0..<end_dir]), file)
+}
+
+fn alloc_node(nodes: MutList[String], body: String) -> Int / Mut {
+  let id = nodes.len
+  nodes.push(body)
+  id
+}
+
+fn intern_file(d: Debug, src: String) -> Int / Mut {
+  let key = normalize_path_for_host(src, d.windows)
+  match d.files.get(key) {
+    .Some(id) => id,
+    .None => {
+      let (dir, file) = split_source_path(key, d.windows)
+      let id = alloc_node(d.nodes, "!DIFile(filename: \"${escape_md_string(file)}\", directory: \"${escape_md_string(dir)}\")")
+      ignore(d.files.insert(key, id))
+      id
+    }
+  }
+}
+
+fn intern_lex_block(d: Debug, sp_id: Int, file_id: Int) -> Int / Mut {
+  let key = (sp_id, file_id)
+  match d.lex_blocks.get(key) {
+    .Some(id) => id,
+    .None => {
+      let id = alloc_node(d.nodes, "!DILexicalBlockFile(scope: !${sp_id}, file: !${file_id}, discriminator: 0)")
+      ignore(d.lex_blocks.insert(key, id))
+      id
+    }
+  }
+}
+
+fn intern_loc(d: Debug, line: Int, col: Int, scope_id: Int) -> Int / Mut {
+  let key = (line, col, scope_id)
+  match d.locs.get(key) {
+    .Some(id) => id,
+    .None => {
+      let column = if col > 0 { "column: ${col}, " } else { "" }
+      let id = alloc_node(d.nodes, "!DILocation(line: ${line}, ${column}scope: !${scope_id})")
+      ignore(d.locs.insert(key, id))
+      id
+    }
+  }
+}
+
+pub fn create(primary_source: String) -> Debug / {IO, Mut} {
+  let d = Debug(io.platform().0 == "windows", MutList[String].new(), MutMap[String, Int].new(),
+    MutMap[(Int, Int), Int].new(), MutMap[(Int, Int, Int), Int].new(), 0, 1, 3, 4)
+  d.nodes.push("!{i32 7, !\"Dwarf Version\", i32 4}")
+  d.nodes.push("!{i32 2, !\"Debug Info Version\", i32 3}")
+  let root_file = intern_file(d, primary_source)
+  d.nodes.push("distinct !DICompileUnit(language: DW_LANG_C99, file: !${root_file}, producer: \"keel 1.0.0\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
+  d.nodes.push("!DISubroutineType(types: !{})")
+  d
+}
+
+pub fn first_real_span(f: ir.Func) -> diag.Span / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    let code = f.blocks[i].code
+    let mut j = 0
+    while j < code.len {
+      let at = code[j].at
+      if at.source != "" && at.line > 0 { return at }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  diag.no_span()
+}
+
+pub fn first_real_source(funcs: List[ir.Func]) -> String / {} {
+  let mut i = 0
+  while i < funcs.len {
+    let sp = first_real_span(funcs[i])
+    if sp.source != "" { return sp.source }
+    i = i + 1
+  }
+  ""
+}
+
+pub fn declare_subprogram(d: Debug, name: String, is_local: Bool, span: diag.Span) -> FnScope / Mut {
+  let file = intern_file(d, span.source)
+  let line = if span.line > 0 { span.line } else { 1 }
+  let flags = if is_local { "DISPFlagLocalToUnit | DISPFlagDefinition" } else { "DISPFlagDefinition" }
+  let debug_name = escape_md_string(symbol.local_name(name))
+  let sp = alloc_node(d.nodes,
+    "distinct !DISubprogram(name: \"${debug_name}\", scope: !${file}, file: !${file}, line: ${line}, type: !${d.subroutine_ty_id}, scopeLine: ${line}, spFlags: ${flags}, unit: !${d.cu_id})")
+  FnScope(sp, file, intern_loc(d, 0, 0, sp))
+}
+
+pub fn sp_attr(s: FnScope) -> String / {} = " !dbg !${s.sp_id}"
+
+pub fn zero_dbg(s: FnScope) -> String / {} = ", !dbg !${s.zero_loc_id}"
+
+pub fn loc_dbg(d: Debug, s: FnScope, sp: diag.Span) -> String / Mut {
+  if sp.source == "" || sp.line <= 0 { return zero_dbg(s) }
+  let file = intern_file(d, sp.source)
+  let scope = if file == s.fn_file_id { s.sp_id } else { intern_lex_block(d, s.sp_id, file) }
+  let col = if sp.col > 0 && sp.col <= 65535 { sp.col } else { 0 }
+  let id = intern_loc(d, sp.line, col, scope)
+  ", !dbg !${id}"
+}
+
+pub fn emit_metadata(out: MutList[String], d: Debug) -> Unit / Mut {
+  out.push("!llvm.dbg.cu = !{!${d.cu_id}}\n!llvm.module.flags = !{!${d.dwarf_ver_id}, !${d.dbg_info_ver_id}}\n")
+  let mut i = 0
+  while i < d.nodes.len {
+    out.push("!${i} = ${d.nodes[i]}\n")
+    i = i + 1
+  }
+}

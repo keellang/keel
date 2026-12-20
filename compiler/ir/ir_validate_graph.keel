@@ -1,0 +1,278 @@
+package keel_compiler version "1.0.0"
+module ir.ir_validate_graph
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_validate_types as v
+
+// Evidence returned by a direct call can be local to the callee or forwarded
+// from a parameter. A recursive return with no known source is never a proof.
+pub fn expand(c: v.Env, ts: List[v.Token], seen: List[(String, Int)]) -> Result[List[v.Token], String] / Mut {
+  let found = MutList[v.Token].new()
+  let mut i = 0
+  while i < ts.len {
+    let tok = ts[i]
+    match tok {
+      .Unknown => return .Err("unknown evidence provenance"),
+      .Call(site) => {
+        if r.has(seen, site) { return .Err("cyclic evidence result") }
+        let (name, args) = match c.results.get(site) {
+          .Some(pair) => pair, .None => return .Err("unknown evidence result")
+        }
+        let ret = match c.returns.get(name) {
+          .Some(xs) if xs.len > 0 => xs, _ => return .Err("missing evidence result")
+        }
+        let next = r.append(seen, site)
+        let values = expand(c, ret, next)?
+        let mut j = 0
+        while j < values.len {
+          match values[j] {
+            .Param(_, idx) if idx < args.len => {
+              if args[idx].len == 0 { return .Err("missing evidence argument") }
+              let resolved = expand(c, args[idx], next)?
+              resolved.for_each(t => ignore(v.add(found, t)))
+            },
+            t => ignore(v.add(found, t))
+          }
+          j = j + 1
+        }
+      },
+      .Param(_, _) => ignore(v.add(found, tok)), .Site(_) => ignore(v.add(found, tok))
+    }
+    i = i + 1
+  }
+  .Ok(found.snapshot())
+}
+
+// A type argument can grow only along executable calls. Distinguish witness
+// sources, including nested dependencies, to avoid combining disjoint paths.
+// Cut a dependency at its second appearance on the same path.
+record Shape(site: (String, Int), deps: List[(Int, Shape)])
+record Node(name: String, context: List[(Int, Shape)])
+record Fact(origin: Int, shape: Shape)
+record Graph(c: v.Env, nodes: MutList[Node], by_name: MutMap[String, List[Int]],
+  facts: MutList[Fact], params: MutMap[(Int, Int), List[Int]], deps: MutMap[(Int, Int), List[Int]],
+  users: MutMap[Int, List[Int]], work: MutList[Int], queued: MutSet[Int],
+  calls: MutMap[String, List[v.Call]], requests: MutMap[String, List[(v.Request, v.Token)]], flow: v.Flow)
+
+fn ids(opt: Option[List[Int]]) -> List[Int] / {} = match opt { .Some(xs) => xs, .None => [] }
+
+fn requeue(g: Graph, n: Int) -> Unit / Mut {
+  if g.queued.insert(n) { g.work.push(n) }
+}
+
+fn add_fact(g: Graph, table: MutMap[(Int, Int), List[Int]], key: (Int, Int), fact: Int) -> Bool / Mut {
+  let prev = ids(table.get(key))
+  if r.has(prev, fact) { return false }
+  ignore(table.insert(key, r.append(prev, fact)))
+  true
+}
+
+fn node(g: Graph, name: String, choice: List[(Int, Int)]) -> Int / Mut {
+  let existing = ids(g.by_name.get(name))
+  let context = choice.map(p => (p.0, g.facts[p.1].shape))
+  let mut n = g.nodes.len
+  let mut i = 0
+  while i < existing.len {
+    if g.nodes[existing[i]].context == context {
+      n = existing[i]
+      break
+    }
+    i = i + 1
+  }
+  if n == g.nodes.len {
+    g.nodes.push(Node(name, context))
+    ignore(g.by_name.insert(name, r.append(existing, n)))
+    requeue(g, n)
+  }
+  choice.for_each(p => { if add_fact(g, g.params, (n, p.0), p.1) { requeue(g, n) } })
+  n
+}
+
+fn prune(shape: Shape, seen: List[(String, Int)]) -> Shape / {} {
+  if r.has(seen, shape.site) { return Shape(shape.site, []) }
+  let next = r.append(seen, shape.site)
+  Shape(shape.site, shape.deps.map(p => (p.0, prune(p.1, next))))
+}
+
+fn evidence(g: Graph, src: Int, site: (String, Int), choice: List[(Int, Int)]) -> Int / Mut {
+  let shape = Shape(site, choice.map(p => (p.0, prune(g.facts[p.1].shape, [site]))))
+  let fact = Fact(src, shape)
+  let mut id = 0
+  while id < g.facts.len && g.facts[id] != fact { id = id + 1 }
+  if id == g.facts.len { g.facts.push(fact) }
+  choice.for_each(p => {
+    if add_fact(g, g.deps, (id, p.0), p.1) {
+      ids(g.users.get(id)).for_each(n => requeue(g, n))
+    }
+  })
+  id
+}
+
+fn product(choices: List[List[(Int, Int)]], index: Int, options: List[Int]) -> List[List[(Int, Int)]] / {} {
+  if options.len == 0 { return choices }
+  List[List[(Int, Int)]].build { out =>
+    choices.for_each(xs => options.for_each(id => out.push(r.append(xs, (index, id)))))
+  }
+}
+
+fn resolve(g: Graph, src: Int, raw: List[v.Token], seen: List[(String, Int)]) -> Result[List[Int], String] / Mut {
+  if raw.len == 0 { return .Ok([]) }
+  let ts = expand(g.c, raw, [])?
+  let found = MutList[Int].new()
+  let mut i = 0
+  while i < ts.len {
+    match ts[i] {
+      .Param(name, index) if g.nodes[src].name == name => {
+        ids(g.params.get((src, index))).for_each(id => ignore(v.add(found, id)))
+      },
+      .Site(site) => {
+        let s = match g.c.sites.get(site) { .None => return .Err("unknown evidence site"), .Some(x) => x }
+        let mut combos: List[List[(Int, Int)]] = [[]]
+        if !r.has(seen, site) {
+          let next = r.append(seen, site)
+          let owner = if site.0 == g.nodes[src].name { src } else { node(g, site.0, []) }
+          combos = combinations(g, owner, combos, 0, s.origins, next)?
+        }
+        combos.for_each(xs => ignore(v.add(found, evidence(g, src, site, xs))))
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  .Ok(found.snapshot())
+}
+
+fn combinations(g: Graph, src: Int, init: List[List[(Int, Int)]], offset: Int, args: List[List[v.Token]],
+    seen: List[(String, Int)]) -> Result[List[List[(Int, Int)]], String] / Mut {
+  let mut combos = init
+  let mut j = 0
+  while j < args.len {
+    if args[j].len != 0 {
+      let opts = resolve(g, src, args[j], seen)?
+      combos = product(combos, offset + j, opts)
+    }
+    j = j + 1
+  }
+  .Ok(combos)
+}
+
+fn flow(g: Graph, src: Int, dst: Int, name: String, arg: ir.IrTy) -> Unit / Mut =
+  v.transition(g.flow, (g.nodes[src].name, src), (g.nodes[dst].name, dst), name, arg)
+
+fn raw_bind(g: Graph, src: Int, dst: Int, formal: ir.IrTy, actual: ir.IrTy) -> Unit / Mut {
+  match formal {
+    .TVar(name) => flow(g, src, dst, name, actual),
+    _ if r.same_head(formal, actual) => {
+      let xs = r.children(formal)
+      let ys = r.children(actual)
+      if xs.len == ys.len {
+        let mut i = 0
+        while i < xs.len {
+          raw_bind(g, src, dst, xs[i], ys[i])
+          i = i + 1
+        }
+      }
+    },
+    _ => unit
+  }
+}
+
+fn dispatch(g: Graph, src: Int, req: v.Request, id: Int) -> Result[Unit, String] / Mut {
+  let fact = g.facts[id]
+  let users = ids(g.users.get(id))
+  if !r.has(users, src) { ignore(g.users.insert(id, r.append(users, src))) }
+  let site = match g.c.sites.get(fact.shape.site) { .Some(s) => s, .None => return .Err("unknown evidence site") }
+  let name = "${site.owner}.${req.method}"
+  let target = match g.c.functions.get(name) { .Some(f) => f, .None => return .Ok(unit) }
+  let n = site.deps.len
+  let mut deps: List[List[(Int, Int)]] = [[]]
+  let mut j = 0
+  while j < n {
+    deps = product(deps, j, ids(g.deps.get((id, j))))
+    j = j + 1
+  }
+  let combos = combinations(g, src, deps, n, req.origins, [])?
+  combos.for_each(choice => {
+    let dst = node(g, name, choice)
+    let mut k = 0
+    if n <= target.params.len {
+      while k < n {
+        raw_bind(g, fact.origin, dst, target.params[k], site.deps[k])
+        k = k + 1
+      }
+    }
+    if target.params.len == n + req.args.len {
+      k = 0
+      while k < req.args.len {
+        raw_bind(g, src, dst, target.params[n + k], req.args[k])
+        k = k + 1
+      }
+      raw_bind(g, src, dst, target.ret, req.result)
+    }
+  })
+  .Ok(unit)
+}
+
+fn visit(g: Graph, src: Int) -> Result[Unit, String] / Mut {
+  let name = g.nodes[src].name
+  let calls: List[v.Call] = match g.calls.get(name) { .Some(xs) => xs, .None => [] }
+  let mut i = 0
+  while i < calls.len {
+    let call = calls[i]
+    let combos = combinations(g, src, [[]], 0, call.origins, [])?
+    combos.for_each(xs => {
+      let dst = node(g, call.target, xs)
+      call.binding.types.entries().for_each(p => flow(g, src, dst, p.0, p.1))
+    })
+    i = i + 1
+  }
+  let requests: List[(v.Request, v.Token)] = match g.requests.get(name) { .Some(xs) => xs, .None => [] }
+  i = 0
+  while i < requests.len {
+    let (req, tok) = requests[i]
+    let choices = resolve(g, src, [tok], [])?
+    let mut j = 0
+    while j < choices.len {
+      dispatch(g, src, req, choices[j])?
+      j = j + 1
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn finite(c: v.Env) -> Result[Unit, String] / Mut {
+  let g = Graph(c, MutList[Node].new(), MutMap[String, List[Int]].new(), MutList[Fact].new(),
+    MutMap[(Int, Int), List[Int]].new(), MutMap[(Int, Int), List[Int]].new(), MutMap[Int, List[Int]].new(),
+    MutList[Int].new(), MutSet[Int].new(), MutMap[String, List[v.Call]].new(),
+    MutMap[String, List[(v.Request, v.Token)]].new(), v.flow())
+  c.p.functions.for_each(f => ignore(node(g, f.name, [])))
+  c.calls.snapshot().for_each(call => {
+    if call.kind == v.Kind.Direct {
+      let prev: List[v.Call] = match g.calls.get(call.caller) { .Some(xs) => xs, .None => [] }
+      ignore(g.calls.insert(call.caller, r.append(prev, call)))
+    }
+  })
+  c.witnesses.snapshot().for_each(pair => {
+    let name = pair.0.origin.0
+    let prev: List[(v.Request, v.Token)] = match g.requests.get(name) { .Some(xs) => xs, .None => [] }
+    ignore(g.requests.insert(name, r.append(prev, pair)))
+  })
+  let mut i = 0
+  while i < g.work.len {
+    let src = g.work[i]
+    ignore(g.queued.remove(src))
+    visit(g, src)?
+    i = i + 1
+  }
+  c.calls.snapshot().for_each(call => {
+    if call.kind == v.Kind.Nominal {
+      let dst = node(g, call.target, [])
+      ids(g.by_name.get(call.caller)).for_each(src => {
+        call.binding.types.entries().for_each(p => flow(g, src, dst, p.0, p.1))
+      })
+    }
+  })
+  v.finite(g.flow, "expanding polymorphic recursion involving ")
+}

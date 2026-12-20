@@ -1,0 +1,290 @@
+package keel_compiler version "1.0.0"
+module ir.ir_builtin
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_instantiate as inst
+import module ir.ir_validate_types as v
+import module ir.ir_text
+import module ir.lower_types
+import module check.builtin_io
+import module check.builtin_net
+import module check.types
+
+pub fn may_suspend(es: List[String]) -> Bool / {} {
+  let mut i = 0
+  while i < es.len {
+    if es[i] == "Async" || inst.is_eff_var(es[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub record Callback(ps: List[ir.IrTy], ret: ir.IrTy, effects: List[String])
+pub fn callback(t: ir.IrTy) -> Result[Callback, String] / {} = match t {
+  .TFn(_, ps, ret, es) => .Ok(Callback(ps, ret, es)),
+  .TScopedFn(ps, ret, es) => .Ok(Callback(ps, ret, es)),
+  _ => .Err("expected function")
+}
+
+// Equality on a container can invoke user-defined Eq through a nested key.
+fn eq_keys(c: v.Env, t: ir.IrTy, seen: List[ir.IrTy]) -> Result[Unit, String] / Mut {
+  let mut next = seen
+  let ts: List[ir.IrTy] = match t {
+    .TSet(k) => return v.require(c, .EqOnly, k),
+    .TMutSet(k) => return v.require(c, .EqOnly, k),
+    .TMap(k, x) => {
+      v.require(c, .EqOnly, k)?
+      return eq_keys(c, x, seen)
+    },
+    .TMutMap(k, x) => {
+      v.require(c, .EqOnly, k)?
+      return eq_keys(c, x, seen)
+    },
+    .TList(x) => [x], .TOption(x) => [x], .TMutList(x) => [x],
+    .TResult(x, y) => [x, y], .TTuple(xs) => xs,
+    .TNominal(n, xs) => {
+      if r.has(seen, t) { return .Ok(unit) }
+      next = r.append(seen, t)
+      r.fields(inst.schema_map(c.schemas_map, n, xs)?).map(f => f.field_ty)
+    },
+    _ => []
+  }
+  let mut i = 0
+  while i < ts.len {
+    eq_keys(c, ts[i], next)?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn number(t: ir.IrTy) -> Bool / {} = t == ir.IrTy.TInt || t == ir.IrTy.TFloat
+
+fn binary(c: v.Env, op: String, a: ir.IrTy, b: ir.IrTy) -> Result[ir.IrTy, String] / Mut {
+  if !r.same_ty(a, b) { return .Err("binary operand type mismatch") }
+  if number(a) && r.has(["+", "-", "*", "/"], op) { return .Ok(a) }
+  if a == ir.IrTy.TInt {
+    if r.has(["%", "&", "|", "^", "<<", ">>", ">>>"], op) { return .Ok(.TInt) }
+    if op == ".." || op == "..<" { return .Ok(.TRange) }
+  }
+  if a == ir.IrTy.TBool && (op == "&&" || op == "||") { return .Ok(.TBool) }
+  if op == "==" || op == "!=" {
+    v.require(c, .DataReq, a)?
+    eq_keys(c, a, [])?
+    return .Ok(.TBool)
+  }
+  if r.has(["<", ">", "<=", ">="], op) && (number(a) || a == ir.IrTy.TRune || a == ir.IrTy.TString) {
+    return .Ok(.TBool)
+  }
+  .Err("invalid binary operation ${op}")
+}
+
+fn numeric(op: String, args: List[ir.IrTy]) -> Result[ir.IrTy, String] / {} {
+  if args.len == 1 {
+    let a = args[0]
+    if number(a) && op == "to_string" { return .Ok(.TString) }
+    if a == ir.IrTy.TFloat && (op == "to_bits" || op == "to_int") { return .Ok(.TInt) }
+    if a == ir.IrTy.TInt {
+      if op == "to_float" { return .Ok(.TFloat) }
+      if op == "checked_neg" { return .Ok(.TOption(.TInt)) }
+      if op == "saturating_neg" || op == "wrapping_neg" { return .Ok(.TInt) }
+    }
+  }
+  if args.len == 2 && args[0] == ir.IrTy.TInt && args[1] == ir.IrTy.TInt {
+    if r.has(["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "checked_shl",
+        "checked_shr", "checked_ushr"], op) { return .Ok(.TOption(.TInt)) }
+    if r.has(["wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_div", "wrapping_rem",
+        "wrapping_shl", "wrapping_shr", "wrapping_ushr", "saturating_add", "saturating_sub",
+        "saturating_mul", "saturating_div"], op) { return .Ok(.TInt) }
+  }
+  .Err("invalid numeric operation ${op}")
+}
+
+fn io_result(sig: Option[(List[types.Ty], types.Ty)], args: List[ir.IrTy]) -> Result[ir.IrTy, String] / {} {
+  match sig {
+    .Some(pair) if pair.0.map(lower_types.ty) == args => .Ok(lower_types.ty(pair.1)),
+    _ => .Err("invalid IO operation")
+  }
+}
+
+fn sync_io(op: String, args: List[ir.IrTy]) -> Result[ir.IrTy, String] / {} {
+  if op == "file_lock" && args.len == 1 && args[0] == ir.IrTy.TString { return .Ok(.TResult(.TInt, .TString)) }
+  if op == "file_unlock" && args.len == 1 && args[0] == ir.IrTy.TInt { return .Ok(.TResult(.TUnit, .TString)) }
+  if op == "run" && args.len == 2 && args[0] == ir.IrTy.TString && r.fits(args[1], .TList(.TString)) {
+    return .Ok(.TResult(.TTuple([.TInt, .TBytes, .TBytes]), .TString))
+  }
+  if op == "run_with" && args.len == 6 && args[0] == ir.IrTy.TString &&
+     r.fits(args[1], .TList(.TString)) && args[2] == ir.IrTy.TBytes &&
+     r.fits(args[3], .TList(.TTuple([.TString, .TOption(.TString)]))) &&
+     r.fits(args[4], .TOption(.TString)) && args[5] == ir.IrTy.TInt {
+    return .Ok(.TResult(.TTuple([.TInt, .TBytes, .TBytes]), .TString))
+  }
+  let raw = op.bytes()
+  if raw.len >= 4 && raw[0..<4] == b"net_" {
+    match raw[4..<raw.len].to_string() {
+      .Ok(name) => return io_result(builtin_net.lookup_sync(name), args),
+      .Err(_) => return .Err("invalid net operation")
+    }
+  }
+  io_result(builtin_io.lookup(op), args)
+}
+
+fn text(op: String, args: List[ir.IrTy]) -> Result[ir.IrTy, String] / {} {
+  if op == "empty" && args.len == 0 { return .Ok(.TBytes) }
+  if op == "show" && args.len == 1 && v.showable(args[0]) { return .Ok(.TString) }
+  if args.len == 1 && args[0] == ir.IrTy.TString {
+    match op {
+      "from_string" => return .Ok(.TBytes), "bytes" => return .Ok(.TBytes),
+      "byte_len" => return .Ok(.TInt), "runes" => return .Ok(.TList(.TRune)),
+      "rune_spans" => return .Ok(.TList(.TTuple([.TRune, .TInt, .TInt]))),
+      _ => unit
+    }
+  }
+  if args.len == 2 && args[0] == ir.IrTy.TString && args[1] == ir.IrTy.TString && op == "concat" { return .Ok(.TString) }
+  if args.len > 0 && args[0] == ir.IrTy.TBytes {
+    if op == "to_string" && args.len == 1 { return .Ok(.TResult(.TString, .TString)) }
+    if op == "len" && args.len == 1 { return .Ok(.TInt) }
+    if op == "byte_at" && args.len == 2 && args[1] == ir.IrTy.TInt { return .Ok(.TInt) }
+  }
+  .Err("invalid string operation ${op}")
+}
+
+fn collection(c: v.Env, op: String, a: List[ir.IrTy], recv: ir.IrTy, mutable: Bool, builder: Bool) -> Result[ir.IrTy, String] / Mut {
+  let n = a.len
+  match recv {
+    .TBytes if builder => {
+      if op == "len" && n == 1 { return .Ok(.TInt) }
+      if n == 2 {
+        if op == "push_byte" && a[1] == ir.IrTy.TInt { return .Ok(.TUnit) }
+        if op == "push_string" && a[1] == ir.IrTy.TString { return .Ok(.TUnit) }
+        if op == "push_slice" && a[1] == ir.IrTy.TScopedView("ByteSlice", []) { return .Ok(.TUnit) }
+      }
+      if op == "set_byte" && n == 3 && a[1] == ir.IrTy.TInt && a[2] == ir.IrTy.TInt { return .Ok(.TUnit) }
+    },
+    .TList(t) => {
+      if n == 1 {
+        if op == "len" { return .Ok(.TInt) }
+        if mutable && op == "pop" { return .Ok(.TOption(t)) }
+        if mutable && !builder && op == "snapshot" { return .Ok(recv) }
+      }
+      if n == 2 {
+        if op == "get" && a[1] == ir.IrTy.TInt { return .Ok(.TOption(t)) }
+        if mutable && op == "push" && r.fits(a[1], t) { return .Ok(.TUnit) }
+        if !mutable && op == "join" && t == ir.IrTy.TString && a[1] == ir.IrTy.TString { return .Ok(.TString) }
+        if !mutable && (op == "map" || op == "for_each") {
+          let cb = callback(a[1])?
+          if cb.ps.len == 1 && r.fits(t, cb.ps[0]) {
+            if op == "map" { return .Ok(.TList(cb.ret)) }
+            if r.fits(cb.ret, .TUnit) { return .Ok(.TUnit) }
+          }
+        }
+      }
+      if mutable && op == "set" && n == 3 && a[1] == ir.IrTy.TInt && r.fits(a[2], t) { return .Ok(.TUnit) }
+    },
+    .TSet(k) => {
+      if n == 1 {
+        v.require(c, .Key, k)?
+        if op == "len" { return .Ok(.TInt) }
+        if mutable && !builder && op == "snapshot" { return .Ok(recv) }
+      }
+      if n == 2 && r.fits(a[1], k) && (op == "contains" || (mutable && (op == "insert" || op == "remove"))) {
+        v.require(c, .KeyExec, k)?
+        return .Ok(.TBool)
+      }
+    },
+    .TMap(k, t) => {
+      if n == 1 {
+        v.require(c, .Key, k)?
+        if op == "len" { return .Ok(.TInt) }
+        if op == "entries" { return .Ok(.TList(.TTuple([k, t]))) }
+        if mutable && !builder && op == "snapshot" { return .Ok(recv) }
+      }
+      if n >= 2 && r.fits(a[1], k) {
+        v.require(c, .KeyExec, k)?
+        if op == "contains" && n == 2 { return .Ok(.TBool) }
+        if n == 2 && (op == "get" || (mutable && op == "remove")) { return .Ok(.TOption(t)) }
+        if mutable && op == "insert" && n == 3 && r.fits(a[2], t) { return .Ok(.TOption(t)) }
+      }
+    },
+    _ => unit
+  }
+  .Err("invalid collection operation ${op}")
+}
+
+pub fn result(c: v.Env, i: ir.Instr, a: List[ir.IrTy]) -> Result[ir.IrTy, String] / Mut {
+  let n = a.len
+  match i.op {
+    .IoOp(op) => return sync_io(op, a),
+    .AsyncIoOp(op) => return io_result(builtin_net.lookup_async(op), a),
+    .Binary(op) if n == 2 => return binary(c, op, a[0], a[1]),
+    .Unary("-") if n == 1 && number(a[0]) => return .Ok(a[0]),
+    .Unary("!") if n == 1 && a[0] == ir.IrTy.TBool => return .Ok(.TBool),
+    .Unary("~") if n == 1 && a[0] == ir.IrTy.TInt => return .Ok(.TInt),
+    .IntOp(op) => return numeric(op, a),
+    .StringOp(op) => return text(op, a),
+    .CollectionOp(op) if n > 0 => match a[0] {
+      .TMutList(t) => return collection(c, op, a, .TList(t), true, false),
+      .TMutSet(k) => return collection(c, op, a, .TSet(k), true, false),
+      .TMutMap(k, t) => return collection(c, op, a, .TMap(k, t), true, false),
+      _ => return collection(c, op, a, a[0], false, false)
+    },
+    .BuilderOp(op) if n > 0 => match a[0] {
+      .TScopedMut(t) => return collection(c, op, a, t, true, true),
+      _ => unit
+    },
+    .SliceOp(op) if n > 0 => {
+      if a[0] == ir.IrTy.TScopedView("ByteSlice", []) {
+        if op == "len" && n == 1 { return .Ok(.TInt) }
+        if op == "byte_at" && n == 2 && a[1] == ir.IrTy.TInt { return .Ok(.TInt) }
+      }
+      if a[0] == ir.IrTy.TScopedView("HashState", []) && n == 2 {
+        if op == "write_int" && a[1] == ir.IrTy.TInt { return .Ok(.TUnit) }
+        if op == "write_bytes" && a[1] == ir.IrTy.TBytes { return .Ok(.TUnit) }
+      }
+    },
+    .AtomicOp("new") if n == 1 => match i.ty {
+      .TAtomic(t) if (t == ir.IrTy.TInt || t == ir.IrTy.TBool) && r.fits(a[0], t) => return .Ok(i.ty),
+      _ => unit
+    },
+    .MutexOp("new") if n == 1 => match i.ty {
+      .TMutex(t) if r.fits(a[0], t) => {
+        v.require(c, .Send, t)?
+        return .Ok(i.ty)
+      },
+      _ => unit
+    },
+    .ChannelOp("new") if n == 0 => match i.ty {
+      .TChannel(t) => {
+        v.require(c, .Send, t)?
+        return .Ok(i.ty)
+      },
+      _ => unit
+    },
+    _ => unit
+  }
+  if n > 0 {
+    match (i.op, a[0]) {
+      (.AtomicOp("load"), .TAtomic(t)) if n == 1 => return .Ok(t),
+      (.AtomicOp("store"), .TAtomic(t)) if n == 2 && r.fits(a[1], t) => return .Ok(.TUnit),
+      (.AtomicOp("fetch_add"), .TAtomic(.TInt)) if n == 2 && a[1] == ir.IrTy.TInt => return .Ok(.TInt),
+      (.AtomicOp("compare_exchange"), .TAtomic(t)) if n == 3 && r.fits(a[1], t) && r.fits(a[2], t) =>
+        return .Ok(.TResult(t, t)),
+      (.MutexOp("get"), .TScopedView("MutexGuard", ts)) if n == 1 && ts.len == 1 => return .Ok(ts[0]),
+      (.MutexOp("set"), .TScopedView("MutexGuard", ts)) if n == 2 && ts.len == 1 && r.fits(a[1], ts[0]) =>
+        return .Ok(.TUnit),
+      (.MutexOp("with_lock"), .TMutex(t)) if n == 2 => {
+        let cb = callback(a[1])?
+        if cb.ps.len == 1 && r.fits(.TScopedView("MutexGuard", [t]), cb.ps[0]) && !may_suspend(cb.effects) {
+          return .Ok(cb.ret)
+        }
+      },
+      (.ChannelOp("send"), .TChannel(t)) if n == 2 && r.fits(a[1], t) => return .Ok(.TUnit),
+      (.ChannelOp("recv"), .TChannel(t)) if n == 1 => return .Ok(.TOption(t)),
+      (.ChannelOp("close"), .TChannel(_)) if n == 1 => return .Ok(.TUnit),
+      (.TaskOp("join"), .TTask(t)) if n == 1 => return .Ok(.TResult(t, .TFailure)),
+      (.TaskOp("cancel"), .TTask(_)) if n == 1 => return .Ok(.TUnit),
+      _ => unit
+    }
+  }
+  .Err("invalid operands for ${ir_text.opcode(i.op)}")
+}

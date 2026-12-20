@@ -1,0 +1,311 @@
+package keel_compiler version "1.0.0"
+module check.checker_expr
+
+import module support.diag
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.cap
+import module check.conformance as c
+import module check.conformance_call as cc
+import module check.checker_ctx as x
+import module check.resolve
+import module check.checker_arg as ar
+import module check.checker_dispatch as dispatch
+import module check.checker_scope as scope
+
+fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  match lhs.node {
+    .EVar(name) => {
+      let b = match x.env_get(ctx.env, name) {
+        .Some(raw) => x.force(raw)?,
+        .None => return .Err(x.error("E_TYPE", "cannot assign to '${name}'", "assign", lhs.at))
+      }
+      let ty = match b.kind {
+        .Val(ty, true) => ty,
+        .Val(_, false) => return .Err(diag.Diag("E_MUT", "cannot assign to immutable binding '${name}'",
+          [("assign", lhs.at), ("bound here", b.at)])),
+        _ => return .Err(x.error("E_TYPE", "cannot assign to '${name}'", "assign", lhs.at))
+      }
+      x.note_use(ctx, name, b)
+      let mut i = 0
+      while i < ctx.escape.len {
+        if b.depth < ctx.escape[i].0 {
+          return .Err(diag.Diag("E_CAPTURE", "escaping callable cannot mutate outer 'let mut' binding '${name}'",
+            [("assigned here", lhs.at), ("bound here", b.at)]))
+        }
+        i = i + 1
+      }
+      ignore(x.value(ctx, rhs, .Some(ty))?)
+      c.check_outer_mut_epoch(ctx.scoped_bounds, ctx.epoch.value, name, b.depth, b.at, lhs.at)?
+    },
+    .EField(recv, fld) => {
+      let pt = x.expr(ctx, recv, .None)?
+      let epoch = ctx.epoch.value
+      match pt {
+        .PScopedMut(inner_ty) => {
+          match inner_ty {
+            .TNominal(n, _) if !t.can_access_representation(ctx.cat, n) =>
+              return .Err(t.opaque_error(n, "mutate field '${fld}' of", lhs.at)),
+            _ => unit
+          }
+          match resolve.builtin_member(ctx.cat, pt, fld) {
+            .Some(.BMField(ty, true)) => {
+              ignore(x.value(ctx, rhs, .Some(ty))?)
+              c.check_pending_scoped(at, ctx.epoch.value, [(epoch, recv.at)])?
+            },
+            _ => return .Err(x.error("E_FIELD", "unknown mutable builder field '${fld}' on ${t.show_param_ty(pt)}", "field", lhs.at))
+          }
+        },
+        .PVal(ty) => match x.member(ctx, ty, fld, lhs.at)? {
+          .Some(.Field(ft, true, is_class)) => {
+            if is_class { x.add(ctx, at, t.EffRow([.EffMut]))? }
+            ignore(x.value(ctx, rhs, .Some(ft))?)
+          },
+          .Some(.Field(_, false, _)) => return .Err(x.error("E_MUT", "field '${fld}' on ${t.show_ty(ty)} is immutable", "assign", lhs.at)),
+          _ => return .Err(x.error("E_FIELD", "unknown field '${fld}' on ${t.show_ty(ty)}", "field", lhs.at))
+        },
+        _ => return .Err(x.error("E_MUT", "cannot mutate field on read-only scoped view", "assign", lhs.at))
+      }
+    },
+    _ => return .Err(x.error("E_TYPE", "invalid assignment target", "assign", lhs.at))
+  }
+  .Ok(.TUnit)
+}
+
+fn propagate(ctx: x.Ctx, at: diag.Span, ty: t.Ty) -> Result[t.Ty, diag.Diag] / Mut {
+  let ok = match ty {
+    .TOption(v) => v, .TResult(v, _) => v,
+    _ => return .Err(x.error("E_TYPE", "'?' requires Option or Result operand, got ${t.show_ty(ty)}", "try", at))
+  }
+  match (ty, ctx.target) {
+    (_, .Inferring(_, prop, _)) => prop.value = x.concat([(ty, at)], prop.value),
+    (.TOption(_), .Declared(.TOption(_))) => unit,
+    (.TResult(_, err), .Declared(.TResult(_, ret_err))) => c.check_type_fits(at, err, ret_err)?,
+    _ => return .Err(x.error("E_TYPE", "'?' requires enclosing function or closure returning compatible Option/Result", "try", at))
+  }
+  .Ok(ok)
+}
+
+fn branch(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span, cond: ast.Expr,
+    yes: ast.Expr, no: Option[ast.Expr]) -> Result[t.Ty, diag.Diag] / Mut {
+  ignore(x.value(ctx, cond, .Some(.TBool))?)
+  let start = ctx.epoch.value
+  let left = ctx.copy(epoch = x.Cell(start))
+  let other = match no {
+    .None => {
+      let ty = x.value(left, yes, .Some(.TUnit))?
+      if ty != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
+      return .Ok(.TUnit)
+    },
+    .Some(e) => e
+  }
+  let l = x.value(left, yes, expected)?
+  let right = ctx.copy(epoch = x.Cell(start))
+  let r = x.value(right, other, expected)?
+  if l != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
+  if r != t.Ty.TNever && right.epoch.value > ctx.epoch.value { ctx.epoch.value = right.epoch.value }
+  match t.join_ty(l, r) {
+    .Some(ty) => .Ok(ty),
+    .None => .Err(x.error("E_TYPE", "incompatible if branch types: ${t.show_ty(l)} vs ${t.show_ty(r)}", "if", at))
+  }
+}
+
+// Repeat the body with a later epoch only if a suspending path reaches
+// the back edge. A diverging path contributes no epoch to the loop exit.
+fn check_loop(ctx: x.Ctx, cond: Option[ast.Expr], body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let before = ctx.epoch.value
+  let track = x.LoopTrack(before, false, false, false)
+  let breaks = x.Cell[Option[t.Ty]](.None)
+  let is_while = match cond {
+    .Some(test) => { ignore(x.value(ctx, test, .Some(.TBool))?); true }, .None => false
+  }
+  let start = ctx.epoch.value
+  let sub = ctx.copy(in_loop = true, breaks = if is_while { .None } else { .Some(breaks) },
+    track = .Some(track), epoch = x.Cell(start))
+  let hint: Option[t.Ty] = if is_while { .Some(.TUnit) } else { .None }
+  let bt = x.value(sub, body, hint)?
+  let back = (bt != t.Ty.TNever && sub.epoch.value != before) || track.cont_susp ||
+    ((bt != t.Ty.TNever || track.continues) && start != before)
+  if back {
+    let again = sub.copy(track = .None, epoch = x.Cell(before + 1), eff = x.Cell(t.EffRow([])), last = false,
+      breaks = if is_while { .None } else { .Some(x.Cell[Option[t.Ty]](.None)) })
+    match cond { .Some(test) => ignore(x.value(again, test, .Some(.TBool))?), .None => unit }
+    ignore(x.value(again, body, hint)?)
+  }
+  let exits = match breaks.value { .Some(_) => true, .None => is_while }
+  if exits && (back || track.break_susp) {
+    ctx.epoch.value = if sub.epoch.value > before { sub.epoch.value } else { before + 1 }
+  }
+  if is_while { .Ok(.TUnit) } else { .Ok(x.fallback(breaks.value, .TNever)) }
+}
+
+fn payload_type(ctx: x.Ctx, payload: Option[ast.Expr], hint: Option[t.Ty]) -> Result[t.Ty, diag.Diag] / Mut =
+  match payload { .Some(e) => x.value(ctx, e, hint), .None => .Ok(.TUnit) }
+
+fn check_break(ctx: x.Ctx, at: diag.Span, payload: Option[ast.Expr]) -> Result[t.Ty, diag.Diag] / Mut {
+  if !ctx.in_loop { return .Err(x.error("E_CONTROL", "'break' is only valid inside a loop", "break", at)) }
+  let ty = payload_type(ctx, payload, .None)?
+  match ctx.track {
+    .Some(lt) if ctx.epoch.value != lt.entry => lt.break_susp = true, _ => unit
+  }
+  match ctx.breaks {
+    .None => {
+      if ty != t.Ty.TUnit { return .Err(x.error("E_TYPE", "'break' inside while loop cannot carry a value", "break", at)) }
+    },
+    .Some(r) => {
+      let prev = x.fallback(r.value, .TNever)
+      r.value = match t.join_ty(prev, ty) {
+        .Some(j) => .Some(j),
+        .None => return .Err(x.error("E_TYPE", "conflicting break payload types: ${t.show_ty(prev)} vs ${t.show_ty(ty)}", "break", at))
+      }
+    }
+  }
+  .Ok(.TNever)
+}
+
+fn inner(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let at = e.at
+  let result = match e.node {
+    .ELit(lit) => c.check_literal(lit),
+    .EVar(name) => return x.lookup(ctx, e, name),
+    .ETuple(xs) => {
+      let tys = MutList[t.Ty].new()
+      let mut i = 0
+      while i < xs.len {
+        let ty = match expected {
+          .Some(.TTuple(ts)) if ts.len == xs.len => {
+            let hint: Option[t.Ty] = match ts[i] { .TVar(_) => .None, _ => .Some(ts[i]) }
+            c.expect_val(xs[i].at, x.expr(ctx, xs[i], hint)?)?
+          },
+          _ => x.value(ctx, xs[i], .None)?
+        }
+        tys.push(ty)
+        i = i + 1
+      }
+      t.Ty.TTuple(tys.snapshot())
+    },
+    .EShow(item) => {
+      let req = t.Req(t.IfaceRef("Show", []), x.value(ctx, item, .None)?)
+      let ev = x.resolve_witness(ctx, item.at, req, .None)?
+      ignore(ctx.notes.arguments.insert(a.expr_key(e), [ev]))
+      match ctx.current {
+        .Some(src) if !ctx.discovery => cap.record_show_call(ctx.graph, src, ev, req, item.at),
+        _ => unit
+      }
+      t.Ty.TString
+    },
+    .ETupleProj(base, i) => match x.value(ctx, base, .None)? {
+      .TTuple(ts) => {
+        if i < 0 || i >= ts.len { return .Err(x.error("E_INDEX", "index ${i} outside tuple of arity ${ts.len}", "projection", at)) }
+        ts[i]
+      },
+      ty => return .Err(x.error("E_TYPE", "tuple projection requires a tuple, got ${t.show_ty(ty)}", "projection", at))
+    },
+    .EList(xs) => {
+      let hint: Option[t.Ty] = match expected {
+        .Some(.TList(ty)) if ty != t.Ty.TVar("$_") => .Some(ty), _ => .None
+      }
+      if xs.len == 0 {
+        match hint {
+          .Some(ty) if !cc.has_hint_hole(ty) => t.Ty.TList(ty),
+          _ => return .Err(x.error("E_TYPE", "cannot infer element type of empty list literal; add a type annotation", "list", at))
+        }
+      } else {
+        let first = x.value(ctx, xs[0], hint)?
+        let mut i = 1
+        while i < xs.len { ignore(x.value(ctx, xs[i], .Some(first))?); i = i + 1 }
+        t.Ty.TList(first)
+      }
+    },
+    .EVariant(prefix, tag, args) => dispatch.variant(ctx, e, expected, at, prefix, tag, args)?,
+    .EUnary(op, item) => c.check_unary(at, op, x.value(ctx, item, .None)?)?,
+    .EBinary(op, left, right) => {
+      let l = x.value(ctx, left, .None)?
+      let r = x.value(ctx, right, .None)?
+      match ctx.current {
+        .Some(src) if !ctx.discovery && (op == "==" || op == "!=") =>
+          cap.record_eq_key_exec(ctx.cat, ctx.graph, src, l, at),
+        _ => unit
+      }
+      c.check_binary(x.caps(ctx), n => x.infer(ctx, n), at, op, l, r)?
+    },
+    .EAwait(item) => {
+      match ctx.sync {
+        .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC", "'await' is forbidden inside synchronous ${why} scope",
+          [("await", at), (why, sp)])),
+        .None => unit
+      }
+      let saw = x.Cell(false)
+      let ty = x.value(ctx.copy(saw = .Some(saw)), item, expected)?
+      if ctx.last && !saw.value {
+        return .Err(x.error("E_REDUNDANT_AWAIT", "'await' applied to an expression with no concrete Async effect", "await", at))
+      }
+      ty
+    },
+    .ETry(item) => propagate(ctx, at, x.value(ctx, item, .None)?)?,
+    .EAssign(lhs, rhs) => assign(ctx, at, lhs, rhs)?,
+    .EField(recv, name) => return dispatch.field(ctx, e, recv, name, expected),
+    .ECopy(base, updates) => {
+      let ty = x.value(ctx, base, .None)?
+      let checks = c.resolve_copy_fields(ctx.cat, at, ty, updates)?
+      let mut i = 0
+      while i < checks.len {
+        ignore(x.value(ctx, checks[i].1, .Some(checks[i].0))?)
+        i = i + 1
+      }
+      ty
+    },
+    .EIndex(base, idx) => dispatch.index(ctx, expected, at, base, idx)?,
+    .ECall(callee, type_args, args) => dispatch.check_call(ctx.copy(call = .Some(callee)), expected, at, callee, type_args, args)?,
+    .ELambda(names, body) => ar.lambda(ctx, e, names, body, expected)?,
+    .EBlock(stmts) => scope.block(ctx, stmts, expected, .None)?,
+    .EUnsafe(body) => x.value(ctx.copy(in_unsafe = true), body, expected)?,
+    .ERecover(body) => {
+      let before = ctx.epoch.value
+      let saw = x.Cell(false)
+      let sub = ctx.copy(in_loop = false, breaks = .None, track = .None, recovered = .Some(saw))
+      let ty = x.value(sub, body, .None)?
+      if saw.value {
+        if ctx.epoch.value == before { ctx.epoch.value = before + 1 }
+        match ctx.recovered { .Some(flag) => flag.value = true, .None => unit }
+      }
+      t.Ty.TResult(ty, .TFailure)
+    },
+    .EIf(cond, yes, no) => branch(ctx, expected, at, cond, yes, no)?,
+    .EWhile(cond, body) => check_loop(ctx, .Some(cond), body)?,
+    .ELoop(body) => check_loop(ctx, .None, body)?,
+    .EBreak(payload) => check_break(ctx, at, payload)?,
+    .EContinue => {
+      if !ctx.in_loop { return .Err(x.error("E_CONTROL", "'continue' is only valid inside a loop", "continue", at)) }
+      match ctx.track {
+        .Some(lt) => {
+          lt.continues = true
+          if ctx.epoch.value != lt.entry { lt.cont_susp = true }
+        },
+        .None => unit
+      }
+      t.Ty.TNever
+    },
+    .EReturn(payload) => {
+      match ctx.target {
+        .Outside => return .Err(x.error("E_CONTROL", "'return' is not allowed here", "return", at)),
+        .Inferring(paths, _, hint) => {
+          let ty = payload_type(ctx, payload, hint)?
+          paths.value = c.join_return(at, paths.value, ty)?
+        },
+        .Declared(ret) => c.check_type_fits(at, payload_type(ctx, payload, .Some(ret))?, ret)?
+      }
+      t.Ty.TNever
+    },
+    .EMatch(scrut, arms) => scope.check_match(ctx, expected, at, scrut, arms)?,
+    _ => return .Err(x.error("E_INTERNAL", "surface expression must be eliminated by Desugar", "expr", at))
+  }
+  .Ok(.PVal(result))
+}
+
+pub fn check_expr(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let pt = inner(ctx, e, expected)?
+  x.note(ctx, e, pt)
+  .Ok(pt)
+}

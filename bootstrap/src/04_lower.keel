@@ -1,0 +1,3615 @@
+// Keel Core v0.3 Self-Hosting Resolver + SSA CFG IR Lowerer (Stage 1)
+// Exports: fn lower_file(file: S1File) -> S1IrProgram / Mut
+
+// ============================================================================
+// 1. Lowerer Types & State
+// ============================================================================
+
+enum LoValTy {
+  VtUnknown,
+  VtNever,
+  VtUnit,
+  VtBool,
+  VtInt,
+  VtFloat,
+  VtRune,
+  VtString,
+  VtBytes,
+  VtRange,
+  VtFailure,
+  VtOption(inner: LoValTy),
+  VtResult(ok_ty: LoValTy, err_ty: LoValTy),
+  VtBounce(inner: LoValTy),
+  VtList(elem: LoValTy),
+  VtSet(elem: LoValTy),
+  VtMap(key_ty: LoValTy, val_ty: LoValTy),
+  VtMutList(elem: LoValTy),
+  VtMutSet(elem: LoValTy),
+  VtMutMap(key_ty: LoValTy, val_ty: LoValTy),
+  VtBuilder(layout: Int, inner: LoValTy),
+  VtSlice,
+  VtHashState,
+  VtAsyncScope,
+  VtAtomic(inner: LoValTy),
+  VtMutex(inner: LoValTy),
+  VtGuard(inner: LoValTy),
+  VtChannel(inner: LoValTy),
+  VtTask(inner: LoValTy),
+  VtNominal(name: String),
+  VtTuple(elems: List[LoValTy]),
+  VtFn(params: List[LoValTy], ret: LoValTy),
+  VtEvidence(iface: String)
+}
+
+record LoFnSig(
+  name: String,
+  param_tys: List[LoValTy],
+  using_ifaces: List[String],
+  ret_ty: LoValTy,
+  has_scoped_param: Bool
+)
+
+enum LoBinding {
+  BindVal(slot: Int, ty: LoValTy, is_cell: Bool),
+  BindLocalFn(lifted_name: String, cap_names: List[String], sig: LoFnSig)
+}
+
+record LoScope(names: MutMap[String, LoBinding])
+
+class LoTarget(label: Int, params: List[Int], mut incoming: Bool)
+
+class LoLoop(head_label: Int, exit_label: Int, saved_guards: Int, mut exit_ty: LoValTy)
+
+class LoProg(
+  schemas: MutList[S1IrSchema],
+  consts: MutList[S1IrConst],
+  functions: MutList[S1IrFunc],
+  record_fields: MutMap[String, List[(String, LoValTy)]],
+  class_fields: MutMap[String, List[(String, LoValTy)]],
+  field_types: MutMap[String, LoValTy],
+  enum_names: MutSet[String],
+  enum_cases: MutMap[String, List[LoValTy]],
+  tag_to_enum: MutMap[String, String],
+  const_names: MutSet[String],
+  const_types: MutMap[String, LoValTy],
+  top_fns: MutMap[String, LoFnSig],
+  ext_methods: MutMap[String, String],
+  unique_methods: MutMap[String, String],
+  witness_by_iface_target: MutMap[String, String],
+  witness_by_iface: MutMap[String, String],
+  iface_method_ret: MutMap[String, LoValTy],
+  fn_declared: MutMap[String, (Bool, List[String])],
+  fn_builder_slots: MutMap[String, MutSet[Int]],
+  mut closure_seq: Int,
+  mut local_fn_seq: Int,
+  mut wrapper_seq: Int,
+  mut need_trampoline: Bool
+)
+
+class LoFn(
+  prog: LoProg,
+  fn_name: String,
+  param_count: Int,
+  ret_ty: LoValTy,
+  has_scoped_param: Bool,
+  targets: MutList[LoTarget],
+  blocks_by_label: MutList[Option[S1IrBlock]],
+  mut next_label: Int,
+  mut next_val: Int,
+  mut has_cur: Bool,
+  mut cur_label: Int,
+  mut cur_params: List[Int],
+  mut cur_code: MutList[S1IrInstr],
+  scopes: MutList[LoScope],
+  guards: MutList[Int],
+  builder_slots: MutSet[Int],
+  mut loop_ctx: Option[LoLoop]
+)
+
+class LoFvCollector(
+  outer: LoFn,
+  bound_stack: MutList[MutSet[String]],
+  free_list: MutList[String],
+  free_seen: MutSet[String],
+  ref_locals: MutList[(String, String, List[String], LoFnSig)],
+  ref_local_seen: MutSet[String]
+)
+
+// ============================================================================
+// 2. Type Conversion & Lightweight Inference Helpers
+// ============================================================================
+
+fn lo_ty_arg(args: List[LoValTy], idx: Int) -> LoValTy =
+  if idx < args.len { args[idx] } else { LoValTy.VtUnknown }
+
+fn lo_layout_of_name(name: String) -> Int = match name {
+  "List" => 0,
+  "Set" => 1,
+  "Map" => 2,
+  "MutList" => 3,
+  "MutSet" => 4,
+  "MutMap" => 5,
+  "Bytes" => 6,
+  _ => 7
+}
+
+fn lo_from_typ(t: S1Typ) -> LoValTy / Mut = match t {
+  .TyNamed(name, raw_args) => {
+    let args_buf = MutList[LoValTy].new()
+    let mut i = 0
+    while i < raw_args.len {
+      args_buf.push(lo_from_typ(raw_args[i]))
+      i = i + 1
+    }
+    let args = args_buf.snapshot()
+    match name {
+      "Unit" => LoValTy.VtUnit,
+      "Bool" => LoValTy.VtBool,
+      "Int" => LoValTy.VtInt,
+      "Float" => LoValTy.VtFloat,
+      "Rune" => LoValTy.VtRune,
+      "String" => LoValTy.VtString,
+      "Bytes" => LoValTy.VtBytes,
+      "Range" => LoValTy.VtRange,
+      "Failure" => LoValTy.VtFailure,
+      "Never" => LoValTy.VtNever,
+      "Option" => LoValTy.VtOption(lo_ty_arg(args, 0)),
+      "Result" => LoValTy.VtResult(lo_ty_arg(args, 0), lo_ty_arg(args, 1)),
+      "Bounce" => LoValTy.VtBounce(lo_ty_arg(args, 0)),
+      "List" => LoValTy.VtList(lo_ty_arg(args, 0)),
+      "Set" => LoValTy.VtSet(lo_ty_arg(args, 0)),
+      "Map" => LoValTy.VtMap(lo_ty_arg(args, 0), lo_ty_arg(args, 1)),
+      "MutList" => LoValTy.VtMutList(lo_ty_arg(args, 0)),
+      "MutSet" => LoValTy.VtMutSet(lo_ty_arg(args, 0)),
+      "MutMap" => LoValTy.VtMutMap(lo_ty_arg(args, 0), lo_ty_arg(args, 1)),
+      "ByteSlice" => LoValTy.VtSlice,
+      "HashState" => LoValTy.VtHashState,
+      "AsyncScope" => LoValTy.VtAsyncScope,
+      "Atomic" => LoValTy.VtAtomic(lo_ty_arg(args, 0)),
+      "Mutex" => LoValTy.VtMutex(lo_ty_arg(args, 0)),
+      "MutexGuard" => LoValTy.VtGuard(lo_ty_arg(args, 0)),
+      "Channel" => LoValTy.VtChannel(lo_ty_arg(args, 0)),
+      "Task" => LoValTy.VtTask(lo_ty_arg(args, 0)),
+      _ => LoValTy.VtNominal(name)
+    }
+  },
+  .TyTuple(items) => {
+    if items.len == 0 { return LoValTy.VtUnit }
+    let elems = MutList[LoValTy].new()
+    let mut i = 0
+    while i < items.len {
+      elems.push(lo_from_typ(items[i]))
+      i = i + 1
+    }
+    LoValTy.VtTuple(elems.snapshot())
+  },
+  .TyFn(_, _, ps, ret) => {
+    let pbuf = MutList[LoValTy].new()
+    let mut i = 0
+    while i < ps.len {
+      pbuf.push(lo_from_typ(ps[i]))
+      i = i + 1
+    }
+    LoValTy.VtFn(pbuf.snapshot(), lo_from_typ(ret))
+  },
+  .TyScoped(is_mut, inner) => {
+    let inner_ty = lo_from_typ(inner)
+    if is_mut {
+      let lay = match inner_ty {
+        .VtList(_) => 0,
+        .VtSet(_) => 1,
+        .VtMap(_, _) => 2,
+        .VtBytes => 6,
+        _ => 7
+      }
+      LoValTy.VtBuilder(lay, inner_ty)
+    } else {
+      inner_ty
+    }
+  }
+}
+
+fn lo_from_name(name: String) -> LoValTy / Mut =
+  lo_from_typ(S1Typ.TyNamed(name, []))
+
+fn lo_typ_is_scoped(t: S1Typ) -> Bool = match t {
+  .TyScoped(_, _) => true,
+  .TyFn(_, scoped_fn, _, _) => scoped_fn,
+  _ => false
+}
+
+fn lo_type_key(ty: LoValTy) -> String = match ty {
+  .VtUnit => "Unit",
+  .VtBool => "Bool",
+  .VtInt => "Int",
+  .VtFloat => "Float",
+  .VtRune => "Rune",
+  .VtString => "String",
+  .VtBytes => "Bytes",
+  .VtRange => "Range",
+  .VtFailure => "Failure",
+  .VtOption(_) => "Option",
+  .VtResult(_, _) => "Result",
+  .VtBounce(_) => "Bounce",
+  .VtList(_) => "List",
+  .VtSet(_) => "Set",
+  .VtMap(_, _) => "Map",
+  .VtMutList(_) => "MutList",
+  .VtMutSet(_) => "MutSet",
+  .VtMutMap(_, _) => "MutMap",
+  .VtAtomic(_) => "Atomic",
+  .VtMutex(_) => "Mutex",
+  .VtChannel(_) => "Channel",
+  .VtTask(_) => "Task",
+  .VtNominal(name) => name,
+  _ => ""
+}
+
+fn lo_is_unknown_or_never(ty: LoValTy) -> Bool = match ty {
+  .VtUnknown => true,
+  .VtNever => true,
+  _ => false
+}
+
+fn lo_merge_ty(a: LoValTy, b: LoValTy) -> LoValTy = match a {
+  .VtNever => b,
+  .VtUnknown => match b { .VtNever => a, _ => b },
+  _ => a
+}
+
+fn lo_fn_ret_ty(ty: LoValTy) -> LoValTy = match ty {
+  .VtFn(_, r) => r,
+  _ => LoValTy.VtUnknown
+}
+
+fn lo_fn_param_tys(ty: LoValTy) -> List[LoValTy] = match ty {
+  .VtFn(ps, _) => ps,
+  _ => []
+}
+
+fn lo_lit_ty(lit: S1Lit) -> LoValTy = match lit {
+  .LUnit => LoValTy.VtUnit,
+  .LBool(_) => LoValTy.VtBool,
+  .LInt(_) => LoValTy.VtInt,
+  .LFloat(_) => LoValTy.VtFloat,
+  .LRune(_) => LoValTy.VtRune,
+  .LStr(_) => LoValTy.VtString,
+  .LBytes(_) => LoValTy.VtBytes
+}
+
+fn lo_unwrap_typeapp(e: S1Expr) -> (S1Expr, List[S1Typ]) = match e {
+  .ETypeApp(inner, targs, _) => (inner, targs),
+  .ECall(inner, targs, args, _) => {
+    if args.len == 0 && targs.len > 0 { (inner, targs) } else { (e, []) }
+  },
+  _ => (e, [])
+}
+
+fn lo_convert_targs(targs: List[S1Typ]) -> List[LoValTy] / Mut {
+  let out = MutList[LoValTy].new()
+  let mut i = 0
+  while i < targs.len {
+    out.push(lo_from_typ(targs[i]))
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn lo_guess_expr_ty(prog: LoProg, e: S1Expr) -> LoValTy / Mut = match e {
+  .ELit(lit, _) => lo_lit_ty(lit),
+  .ETemplate(_, _) => LoValTy.VtString,
+  .EList(items, _) => {
+    if items.len > 0 { LoValTy.VtList(lo_guess_expr_ty(prog, items[0])) }
+    else { LoValTy.VtList(LoValTy.VtUnknown) }
+  },
+  .ETuple(items, _) => {
+    if items.len == 0 { return LoValTy.VtUnit }
+    let elems = MutList[LoValTy].new()
+    let mut i = 0
+    while i < items.len {
+      elems.push(lo_guess_expr_ty(prog, items[i]))
+      i = i + 1
+    }
+    LoValTy.VtTuple(elems.snapshot())
+  },
+  .ECall(callee, _, _, _) => {
+    let (base, _) = lo_unwrap_typeapp(callee)
+    match base {
+      .EVar(name, _) => {
+        if prog.record_fields.contains(name) || prog.class_fields.contains(name) {
+          LoValTy.VtNominal(name)
+        } else {
+          match prog.top_fns.get(name) {
+            .Some(sig) => sig.ret_ty,
+            .None => LoValTy.VtUnknown
+          }
+        }
+      },
+      .EField(recv_raw, m, _) => {
+        let (recv, recv_targs) = lo_unwrap_typeapp(recv_raw)
+        match recv {
+          .EVar(n, _) => {
+            if n == "Bytes" && (m == "empty" || m == "from_string" || m == "build") { LoValTy.VtBytes }
+            else if n == "List" && m == "build" { LoValTy.VtList(lo_ty_arg(lo_convert_targs(recv_targs), 0)) }
+            else if n == "Set" && m == "build" { LoValTy.VtSet(lo_ty_arg(lo_convert_targs(recv_targs), 0)) }
+            else if n == "Map" && m == "build" {
+              let ts = lo_convert_targs(recv_targs)
+              LoValTy.VtMap(lo_ty_arg(ts, 0), lo_ty_arg(ts, 1))
+            } else if n == "MutList" && m == "new" { LoValTy.VtMutList(lo_ty_arg(lo_convert_targs(recv_targs), 0)) }
+            else if n == "MutSet" && m == "new" { LoValTy.VtMutSet(lo_ty_arg(lo_convert_targs(recv_targs), 0)) }
+            else if n == "MutMap" && m == "new" {
+              let ts = lo_convert_targs(recv_targs)
+              LoValTy.VtMutMap(lo_ty_arg(ts, 0), lo_ty_arg(ts, 1))
+            } else if prog.record_fields.contains(n) && m == "build" { LoValTy.VtNominal(n) }
+            else if n == "Option" { LoValTy.VtOption(LoValTy.VtUnknown) }
+            else if n == "Result" { LoValTy.VtResult(LoValTy.VtUnknown, LoValTy.VtUnknown) }
+            else if prog.enum_names.contains(n) { LoValTy.VtNominal(n) }
+            else { LoValTy.VtUnknown }
+          },
+          _ => LoValTy.VtUnknown
+        }
+      },
+      _ => LoValTy.VtUnknown
+    }
+  },
+  _ => LoValTy.VtUnknown
+}
+
+fn lo_expect_string_arg(op: String, ty: LoValTy) -> Unit {
+  match ty {
+    .VtString => (),
+    .VtUnknown => (),
+    .VtNever => (),
+    _ => panic("E_TYPE: ".concat(op).concat(" expects String argument"))
+  }
+}
+
+fn lo_expect_string_list_arg(op: String, ty: LoValTy) -> Unit {
+  match ty {
+    .VtList(el) => lo_expect_string_arg(op, el),
+    .VtUnknown => (),
+    .VtNever => (),
+    _ => panic("E_TYPE: ".concat(op).concat(" expects List[String] argument"))
+  }
+}
+
+fn lo_is_builtin_ns(prog: LoProg, name: String) -> Bool =
+  name == "io" || name == "async" || name == "par" ||
+  name == "Bytes" || name == "List" || name == "Set" || name == "Map" ||
+  name == "MutList" || name == "MutSet" || name == "MutMap" ||
+  name == "Atomic" || name == "Mutex" || name == "Channel" ||
+  name == "Option" || name == "Result" || name == "Bounce" ||
+  prog.enum_names.contains(name) || prog.record_fields.contains(name) || prog.class_fields.contains(name)
+
+// ============================================================================
+// 3. CFG Builder, Scopes & Guard Stack Helpers
+// ============================================================================
+
+fn lo_new_fn(prog: LoProg, name: String, param_count: Int, ret_ty: LoValTy, has_scoped_param: Bool) -> LoFn / Mut {
+  LoFn(
+    prog, name, param_count, ret_ty, has_scoped_param,
+    MutList[LoTarget].new(),
+    MutList[Option[S1IrBlock]].new(),
+    0, 0, false, 0, [], MutList[S1IrInstr].new(),
+    MutList[LoScope].new(),
+    MutList[Int].new(),
+    MutSet[Int].new(),
+    .None
+  )
+}
+
+fn lo_fresh_val(fb: LoFn) -> Int / Mut {
+  let v = fb.next_val
+  fb.next_val = v + 1
+  v
+}
+
+fn lo_alloc_target(fb: LoFn, nparams: Int) -> Int / Mut {
+  let lbl = fb.next_label
+  fb.next_label = lbl + 1
+  let ps = MutList[Int].new()
+  let mut i = 0
+  while i < nparams {
+    ps.push(lo_fresh_val(fb))
+    i = i + 1
+  }
+  fb.targets.push(LoTarget(lbl, ps.snapshot(), false))
+  fb.blocks_by_label.push(.None)
+  lbl
+}
+
+fn lo_edge(fb: LoFn, label: Int, args: List[Int]) -> S1IrEdge / Mut {
+  fb.targets[label].incoming = true
+  S1IrEdge(label, args)
+}
+
+fn lo_enter(fb: LoFn, label: Int) -> Bool / Mut {
+  let t = fb.targets[label]
+  if !t.incoming {
+    fb.has_cur = false
+    return false
+  }
+  fb.has_cur = true
+  fb.cur_label = label
+  fb.cur_params = t.params
+  fb.cur_code = MutList[S1IrInstr].new()
+  true
+}
+
+fn lo_emit(fb: LoFn, op: S1IrOp, args: List[Int], at: S1Span) -> Int / Mut {
+  if !fb.has_cur { return 0 }
+  let dst = lo_fresh_val(fb)
+  fb.cur_code.push(S1IrInstr(dst, op, args, at))
+  dst
+}
+
+fn lo_emit_unit(fb: LoFn, at: S1Span) -> Int / Mut =
+  lo_emit(fb, S1IrOp.OpLit(S1Lit.LUnit), [], at)
+
+fn lo_finish(fb: LoFn, term: S1IrTerm) -> Unit / Mut {
+  if !fb.has_cur { return unit }
+  let blk = S1IrBlock(fb.cur_label, fb.cur_params, fb.cur_code.snapshot(), term)
+  fb.blocks_by_label.set(fb.cur_label, .Some(blk))
+  fb.has_cur = false
+}
+
+fn lo_finalize_fn(fb: LoFn) -> S1IrFunc / Mut {
+  ignore(fb.prog.fn_builder_slots.insert(fb.fn_name, fb.builder_slots))
+  let out = MutList[S1IrBlock].new()
+  let mut i = 0
+  while i < fb.blocks_by_label.len {
+    match fb.blocks_by_label[i] {
+      .Some(b) => out.push(b),
+      .None => unit
+    }
+    i = i + 1
+  }
+  S1IrFunc(fb.fn_name, fb.param_count, 0, out.snapshot())
+}
+
+fn lo_push_scope(fb: LoFn) -> Unit / Mut =
+  fb.scopes.push(LoScope(MutMap[String, LoBinding].new()))
+
+fn lo_pop_scope(fb: LoFn) -> Unit / Mut =
+  ignore(fb.scopes.pop())
+
+fn lo_bind(fb: LoFn, name: String, b: LoBinding) -> Unit / Mut {
+  match b {
+    .BindVal(sl, ty, _) => {
+      match ty {
+        .VtBuilder(_, _) => ignore(fb.builder_slots.insert(sl)),
+        _ => unit
+      }
+    },
+    _ => unit
+  }
+  if fb.scopes.len > 0 {
+    let top = fb.scopes[fb.scopes.len - 1]
+    ignore(top.names.insert(name, b))
+  }
+}
+
+fn lo_lookup_local(fb: LoFn, name: String) -> Option[LoBinding] / Mut {
+  let mut i = fb.scopes.len
+  while i > 0 {
+    i = i - 1
+    match fb.scopes[i].names.get(name) {
+      .Some(b) => return .Some(b),
+      .None => unit
+    }
+  }
+  .None
+}
+
+fn lo_find_lexical_evidence(fb: LoFn, iface: String) -> Option[Int] / Mut {
+  let mut i = fb.scopes.len
+  while i > 0 {
+    i = i - 1
+    let entries = fb.scopes[i].names.entries()
+    let mut j = 0
+    while j < entries.len {
+      match entries[j].1 {
+        .BindVal(slot, ty, _) => {
+          match ty {
+            .VtEvidence(ev_iface) => {
+              if ev_iface == iface { return .Some(slot) }
+            },
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+      j = j + 1
+    }
+  }
+  .None
+}
+
+fn lo_unwind(fb: LoFn, target_depth: Int, at: S1Span) -> Unit / Mut {
+  if !fb.has_cur { return unit }
+  let mut i = fb.guards.len
+  while i > target_depth {
+    i = i - 1
+    let g = fb.guards[i]
+    if g == 0 {
+      ignore(lo_emit(fb, S1IrOp.OpDeferRun, [], at))
+    } else {
+      ignore(lo_emit(fb, S1IrOp.OpRecoverExit, [], at))
+    }
+  }
+}
+
+fn lo_pop_guards_to(fb: LoFn, target_depth: Int) -> Unit / Mut {
+  while fb.guards.len > target_depth {
+    ignore(fb.guards.pop())
+  }
+}
+
+// ============================================================================
+// 4. Deterministic Free-Variable Collector
+// ============================================================================
+
+fn lo_fv_is_bound(fc: LoFvCollector, name: String) -> Bool / Mut {
+  let mut i = fc.bound_stack.len
+  while i > 0 {
+    i = i - 1
+    if fc.bound_stack[i].contains(name) { return true }
+  }
+  false
+}
+
+fn lo_fv_push_bound(fc: LoFvCollector) -> MutSet[String] / Mut {
+  let s = MutSet[String].new()
+  fc.bound_stack.push(s)
+  s
+}
+
+fn lo_fv_pop_bound(fc: LoFvCollector) -> Unit / Mut =
+  ignore(fc.bound_stack.pop())
+
+fn lo_fv_bind_pat(pat: S1Pat, s: MutSet[String]) -> Unit / Mut = match pat {
+  .PatWild(_) => unit,
+  .PatVar(name, _) => {
+    if name != "_" { ignore(s.insert(name)) }
+  },
+  .PatLit(_, _) => unit,
+  .PatTuple(items, _) => {
+    let mut i = 0
+    while i < items.len {
+      lo_fv_bind_pat(items[i], s)
+      i = i + 1
+    }
+  },
+  .PatCtor(_, _, args, _) => {
+    let mut i = 0
+    while i < args.len {
+      lo_fv_bind_pat(args[i], s)
+      i = i + 1
+    }
+  }
+}
+
+fn lo_fv_record_name(fc: LoFvCollector, name: String) -> Unit / Mut {
+  if lo_fv_is_bound(fc, name) { return unit }
+  match lo_lookup_local(fc.outer, name) {
+    .None => unit,
+    .Some(b) => match b {
+      .BindVal(_, _, _) => {
+        if !fc.free_seen.contains(name) {
+          ignore(fc.free_seen.insert(name))
+          fc.free_list.push(name)
+        }
+      },
+      .BindLocalFn(lifted, caps, sig) => {
+        if !fc.ref_local_seen.contains(name) {
+          ignore(fc.ref_local_seen.insert(name))
+          fc.ref_locals.push((name, lifted, caps, sig))
+        }
+        let mut i = 0
+        while i < caps.len {
+          let cn = caps[i]
+          if !fc.free_seen.contains(cn) {
+            ignore(fc.free_seen.insert(cn))
+            fc.free_list.push(cn)
+          }
+          i = i + 1
+        }
+      }
+    }
+  }
+}
+
+fn lo_fv_stmts(fc: LoFvCollector, stmts: List[S1Stmt]) -> Unit / Mut {
+  let bs = lo_fv_push_bound(fc)
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .StFn(decl) => ignore(bs.insert(decl.name)),
+      _ => unit
+    }
+    i = i + 1
+  }
+  let mut j = 0
+  while j < stmts.len {
+    match stmts[j] {
+      .StLet(_, pat, _, init, _) => {
+        lo_fv_expr(fc, init)
+        lo_fv_bind_pat(pat, bs)
+      },
+      .StFn(decl) => {
+        let pset = lo_fv_push_bound(fc)
+        let mut k = 0
+        while k < decl.params.len {
+          ignore(pset.insert(decl.params[k].name))
+          k = k + 1
+        }
+        lo_fv_expr(fc, decl.body)
+        lo_fv_pop_bound(fc)
+      },
+      .StDefer(body, _) => lo_fv_expr(fc, body),
+      .StExpr(e, _) => lo_fv_expr(fc, e)
+    }
+    j = j + 1
+  }
+  lo_fv_pop_bound(fc)
+}
+
+fn lo_fv_expr(fc: LoFvCollector, e: S1Expr) -> Unit / Mut = match e {
+  .ELit(_, _) => unit,
+  .EVar(name, _) => lo_fv_record_name(fc, name),
+  .ETuple(items, _) => {
+    let mut i = 0
+    while i < items.len { lo_fv_expr(fc, items[i]); i = i + 1 }
+  },
+  .ETupleProj(target, _, _) => lo_fv_expr(fc, target),
+  .EList(items, _) => {
+    let mut i = 0
+    while i < items.len { lo_fv_expr(fc, items[i]); i = i + 1 }
+  },
+  .EVariant(_, _, args, _, _) => {
+    let mut i = 0
+    while i < args.len { lo_fv_expr(fc, args[i]); i = i + 1 }
+  },
+  .EUnary(_, rhs, _) => lo_fv_expr(fc, rhs),
+  .EBinary(_, lhs, rhs, _) => { lo_fv_expr(fc, lhs); lo_fv_expr(fc, rhs) },
+  .EAwait(rhs, _) => lo_fv_expr(fc, rhs),
+  .EAssign(lhs, rhs, _) => { lo_fv_expr(fc, lhs); lo_fv_expr(fc, rhs) },
+  .EField(target, _, _) => lo_fv_expr(fc, target),
+  .ECopy(target, updates, _) => {
+    lo_fv_expr(fc, target)
+    let mut i = 0
+    while i < updates.len { lo_fv_expr(fc, updates[i].1); i = i + 1 }
+  },
+  .EIndex(target, idx, _) => { lo_fv_expr(fc, target); lo_fv_expr(fc, idx) },
+  .ETypeApp(target, _, _) => lo_fv_expr(fc, target),
+  .ECall(callee, _, args, _) => {
+    lo_fv_expr(fc, callee)
+    let mut i = 0
+    while i < args.len {
+      match args[i] {
+        .ArgExpr(ae) => lo_fv_expr(fc, ae),
+        .ArgUsing(un, _) => lo_fv_record_name(fc, un)
+      }
+      i = i + 1
+    }
+  },
+  .ETemplate(parts, _) => {
+    let mut si = fc.outer.scopes.len
+    while si > 0 {
+      si = si - 1
+      let entries = fc.outer.scopes[si].names.entries()
+      let mut ei = 0
+      while ei < entries.len {
+        match entries[ei].1 {
+          .BindVal(_, ty, _) => {
+            match ty {
+              .VtEvidence(ev_iface) => {
+                if ev_iface == "Show" { lo_fv_record_name(fc, entries[ei].0) }
+              },
+              _ => unit
+            }
+          },
+          _ => unit
+        }
+        ei = ei + 1
+      }
+    }
+    let mut i = 0
+    while i < parts.len { lo_fv_expr(fc, parts[i]); i = i + 1 }
+  },
+  .EBlock(stmts, _) => lo_fv_stmts(fc, stmts),
+  .ELambda(params, body, _) => {
+    let bs = lo_fv_push_bound(fc)
+    let mut i = 0
+    while i < params.len { ignore(bs.insert(params[i])); i = i + 1 }
+    lo_fv_expr(fc, body)
+    lo_fv_pop_bound(fc)
+  },
+  .EIf(cond, yes, no, _) => {
+    lo_fv_expr(fc, cond)
+    lo_fv_expr(fc, yes)
+    match no { .Some(ne) => lo_fv_expr(fc, ne), .None => unit }
+  },
+  .EWhile(cond, body, _) => { lo_fv_expr(fc, cond); lo_fv_expr(fc, body) },
+  .ELoop(body, _) => lo_fv_expr(fc, body),
+  .EBreak(v, _) => match v { .Some(ve) => lo_fv_expr(fc, ve), .None => unit },
+  .EContinue(_) => unit,
+  .EReturn(v, _) => match v { .Some(ve) => lo_fv_expr(fc, ve), .None => unit },
+  .EMatch(scrut, arms, _) => {
+    lo_fv_expr(fc, scrut)
+    let mut i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      let bs = lo_fv_push_bound(fc)
+      lo_fv_bind_pat(arm.pat, bs)
+      match arm.guard { .Some(ge) => lo_fv_expr(fc, ge), .None => unit }
+      lo_fv_expr(fc, arm.body)
+      lo_fv_pop_bound(fc)
+      i = i + 1
+    }
+  },
+  .ERecover(body, _) => lo_fv_expr(fc, body),
+  .EUnsafe(body, _) => lo_fv_expr(fc, body),
+  .EQuestion(target, _) => lo_fv_expr(fc, target)
+}
+
+fn lo_collect_free_vars(
+  outer: LoFn,
+  param_names: List[String],
+  body: S1Expr
+) -> (List[String], List[(String, String, List[String], LoFnSig)]) / Mut {
+  let fc = LoFvCollector(
+    outer,
+    MutList[MutSet[String]].new(),
+    MutList[String].new(),
+    MutSet[String].new(),
+    MutList[(String, String, List[String], LoFnSig)].new(),
+    MutSet[String].new()
+  )
+  let bs = lo_fv_push_bound(fc)
+  let mut i = 0
+  while i < param_names.len {
+    ignore(bs.insert(param_names[i]))
+    i = i + 1
+  }
+  lo_fv_expr(fc, body)
+  lo_fv_pop_bound(fc)
+  (fc.free_list.snapshot(), fc.ref_locals.snapshot())
+}
+
+// ============================================================================
+// 5. Patterns, Variants, Wrappers & Prelude Trampoline
+// ============================================================================
+
+fn lo_resolve_variant_owner(prog: LoProg, prefix: String, tag: String, expected_ty: LoValTy) -> String / Mut {
+  if prefix != "" { return prefix }
+  let from_exp = match expected_ty {
+    .VtOption(_) => if tag == "None" || tag == "Some" { "Option" } else { "" },
+    .VtResult(_, _) => if tag == "Ok" || tag == "Err" { "Result" } else { "" },
+    .VtBounce(_) => if tag == "Done" || tag == "More" { "Bounce" } else { "" },
+    .VtNominal(owner) => {
+      if prog.enum_cases.contains(owner.concat("#").concat(tag)) { owner } else { "" }
+    },
+    _ => ""
+  }
+  if from_exp != "" { return from_exp }
+  match prog.tag_to_enum.get(tag) {
+    .Some(owner) => owner,
+    .None => ""
+  }
+}
+
+fn lo_variant_payload_tys(prog: LoProg, owner: String, tag: String, val_ty: LoValTy) -> List[LoValTy] / Mut {
+  if owner == "Option" {
+    if tag == "Some" {
+      let inner = match val_ty { .VtOption(t) => t, _ => LoValTy.VtUnknown }
+      return [inner]
+    }
+    return []
+  }
+  if owner == "Result" {
+    if tag == "Ok" {
+      let ok_t = match val_ty { .VtResult(ok, _) => ok, _ => LoValTy.VtUnknown }
+      return [ok_t]
+    }
+    if tag == "Err" {
+      let err_t = match val_ty { .VtResult(_, err) => err, _ => LoValTy.VtUnknown }
+      return [err_t]
+    }
+    return []
+  }
+  if owner == "Bounce" {
+    let inner = match val_ty { .VtBounce(t) => t, _ => LoValTy.VtUnknown }
+    if tag == "Done" { return [inner] }
+    if tag == "More" { return [LoValTy.VtFn([], LoValTy.VtBounce(inner))] }
+    return []
+  }
+  match prog.enum_cases.get(owner.concat("#").concat(tag)) {
+    .Some(ts) => ts,
+    .None => []
+  }
+}
+
+fn lo_variant_result_ty(owner: String, tag: String, arg_tys: List[LoValTy], expected_ty: LoValTy) -> LoValTy {
+  if owner == "Option" {
+    if tag == "Some" && arg_tys.len > 0 { return LoValTy.VtOption(arg_tys[0]) }
+    return match expected_ty { .VtOption(_) => expected_ty, _ => LoValTy.VtOption(LoValTy.VtUnknown) }
+  }
+  if owner == "Result" {
+    if tag == "Ok" && arg_tys.len > 0 {
+      let err_t = match expected_ty { .VtResult(_, e) => e, _ => LoValTy.VtUnknown }
+      return LoValTy.VtResult(arg_tys[0], err_t)
+    }
+    if tag == "Err" && arg_tys.len > 0 {
+      let ok_t = match expected_ty { .VtResult(ok, _) => ok, _ => LoValTy.VtUnknown }
+      return LoValTy.VtResult(ok_t, arg_tys[0])
+    }
+    return match expected_ty { .VtResult(_, _) => expected_ty, _ => LoValTy.VtResult(LoValTy.VtUnknown, LoValTy.VtUnknown) }
+  }
+  if owner == "Bounce" {
+    if tag == "Done" && arg_tys.len > 0 { return LoValTy.VtBounce(arg_tys[0]) }
+    return match expected_ty { .VtBounce(_) => expected_ty, _ => LoValTy.VtBounce(LoValTy.VtUnknown) }
+  }
+  if owner != "" { LoValTy.VtNominal(owner) } else { expected_ty }
+}
+
+fn lo_make_variant_wrapper(prog: LoProg, owner: String, tag: String, arity: Int, at: S1Span) -> String / Mut {
+  let id = prog.wrapper_seq
+  prog.wrapper_seq = id + 1
+  let wname = "__variant_".concat(id.to_string())
+  let fb = lo_new_fn(prog, wname, arity, LoValTy.VtNominal(owner), false)
+  let entry = lo_alloc_target(fb, arity)
+  fb.targets[entry].incoming = true
+  ignore(lo_enter(fb, entry))
+  let dst = lo_emit(fb, S1IrOp.OpVariant(owner, tag), fb.targets[entry].params, at)
+  lo_finish(fb, S1IrTerm.TReturn(dst))
+  prog.functions.push(lo_finalize_fn(fb))
+  wname
+}
+
+fn lo_make_ctor_wrapper(prog: LoProg, schema: String, arity: Int, at: S1Span) -> String / Mut {
+  let id = prog.wrapper_seq
+  prog.wrapper_seq = id + 1
+  let wname = "__ctor_".concat(id.to_string())
+  let fb = lo_new_fn(prog, wname, arity, LoValTy.VtNominal(schema), false)
+  let entry = lo_alloc_target(fb, arity)
+  fb.targets[entry].incoming = true
+  ignore(lo_enter(fb, entry))
+  let dst = lo_emit(fb, S1IrOp.OpConstruct(schema), fb.targets[entry].params, at)
+  lo_finish(fb, S1IrTerm.TReturn(dst))
+  prog.functions.push(lo_finalize_fn(fb))
+  wname
+}
+
+fn lo_synth_trampoline(prog: LoProg) -> Unit / Mut {
+  let sp = s1_no_span()
+  let fb = lo_new_fn(prog, "trampoline", 1, LoValTy.VtUnknown, false)
+  let entry = lo_alloc_target(fb, 1)
+  let head = lo_alloc_target(fb, 0)
+  let done_bb = lo_alloc_target(fb, 0)
+  let more_bb = lo_alloc_target(fb, 0)
+
+  fb.targets[entry].incoming = true
+  ignore(lo_enter(fb, entry))
+  let init_slot = fb.targets[entry].params[0]
+  let cell = lo_emit(fb, S1IrOp.OpCellNew, [init_slot], sp)
+  lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head, [])))
+
+  ignore(lo_enter(fb, head))
+  let cur = lo_emit(fb, S1IrOp.OpCellGet, [cell], sp)
+  let is_done = lo_emit(fb, S1IrOp.OpTagIs("Done"), [cur], sp)
+  lo_finish(fb, S1IrTerm.TBranch(is_done, lo_edge(fb, done_bb, []), lo_edge(fb, more_bb, [])))
+
+  ignore(lo_enter(fb, done_bb))
+  let res = lo_emit(fb, S1IrOp.OpPayload(0), [cur], sp)
+  lo_finish(fb, S1IrTerm.TReturn(res))
+
+  ignore(lo_enter(fb, more_bb))
+  let step = lo_emit(fb, S1IrOp.OpPayload(0), [cur], sp)
+  let next = lo_emit(fb, S1IrOp.OpCallIndirect, [step], sp)
+  ignore(lo_emit(fb, S1IrOp.OpCellSet, [cell, next], sp))
+  lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head, [])))
+
+  prog.functions.push(lo_finalize_fn(fb))
+}
+
+fn lo_test_branch(fb: LoFn, cond_slot: Int, fail_lbl: Int) -> Unit / Mut {
+  if !fb.has_cur { return unit }
+  let yes = lo_alloc_target(fb, 0)
+  lo_finish(fb, S1IrTerm.TBranch(cond_slot, lo_edge(fb, yes, []), lo_edge(fb, fail_lbl, [])))
+  ignore(lo_enter(fb, yes))
+}
+
+fn lo_lower_pat(
+  fb: LoFn,
+  is_mut: Bool,
+  fail_lbl: Option[Int],
+  val_slot: Int,
+  val_ty: LoValTy,
+  pat: S1Pat
+) -> Unit / Mut {
+  if !fb.has_cur { return unit }
+  match pat {
+    .PatWild(_) => unit,
+    .PatVar(name, at) => {
+      if name == "_" { return unit }
+      if is_mut {
+        let cell = lo_emit(fb, S1IrOp.OpCellNew, [val_slot], at)
+        lo_bind(fb, name, LoBinding.BindVal(cell, val_ty, true))
+      } else {
+        lo_bind(fb, name, LoBinding.BindVal(val_slot, val_ty, false))
+      }
+    },
+    .PatLit(lit, at) => {
+      match fail_lbl {
+        .Some(fl) => {
+          let lit_slot = lo_emit(fb, S1IrOp.OpLit(lit), [], at)
+          let eq_slot = lo_emit(fb, S1IrOp.OpBinary("=="), [val_slot, lit_slot], at)
+          lo_test_branch(fb, eq_slot, fl)
+        },
+        .None => unit
+      }
+    },
+    .PatTuple(items, at) => {
+      let elem_tys: List[LoValTy] = match val_ty { .VtTuple(es) => es, _ => [] }
+      let mut i = 0
+      while i < items.len && fb.has_cur {
+        let eslot = lo_emit(fb, S1IrOp.OpTupleGet(i), [val_slot], at)
+        let ety = lo_ty_arg(elem_tys, i)
+        lo_lower_pat(fb, is_mut, fail_lbl, eslot, ety, items[i])
+        i = i + 1
+      }
+    },
+    .PatCtor(prefix, tag, args, at) => {
+      let is_rec = prefix == "" && fb.prog.record_fields.contains(tag) && match val_ty {
+        .VtNominal(owner) => owner == tag || !fb.prog.enum_names.contains(owner),
+        .VtOption(_) => false,
+        .VtResult(_, _) => false,
+        .VtBounce(_) => false,
+        _ => !fb.prog.tag_to_enum.contains(tag)
+      }
+      if is_rec {
+        let fields: List[(String, LoValTy)] = match fb.prog.record_fields.get(tag) { .Some(fs) => fs, .None => [] }
+        let mut i = 0
+        while i < args.len && fb.has_cur {
+          let fname = if i < fields.len { fields[i].0 } else { "" }
+          let fty = if i < fields.len { fields[i].1 } else { LoValTy.VtUnknown }
+          let fslot = lo_emit(fb, S1IrOp.OpFieldGet(fname), [val_slot], at)
+          lo_lower_pat(fb, is_mut, fail_lbl, fslot, fty, args[i])
+          i = i + 1
+        }
+      } else {
+        match fail_lbl {
+          .Some(fl) => {
+            let is_t = lo_emit(fb, S1IrOp.OpTagIs(tag), [val_slot], at)
+            lo_test_branch(fb, is_t, fl)
+          },
+          .None => unit
+        }
+        let owner = lo_resolve_variant_owner(fb.prog, prefix, tag, val_ty)
+        let ptys = lo_variant_payload_tys(fb.prog, owner, tag, val_ty)
+        let mut i = 0
+        while i < args.len && fb.has_cur {
+          let pslot = lo_emit(fb, S1IrOp.OpPayload(i), [val_slot], at)
+          let pty = lo_ty_arg(ptys, i)
+          lo_lower_pat(fb, is_mut, fail_lbl, pslot, pty, args[i])
+          i = i + 1
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 6. Closures, Builders, Methods & Calls
+// ============================================================================
+
+fn lo_lower_lambda(
+  outer: LoFn,
+  params: List[String],
+  body: S1Expr,
+  expected_param_tys: List[LoValTy],
+  expected_ret_ty: LoValTy,
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  let cid = outer.prog.closure_seq
+  outer.prog.closure_seq = cid + 1
+  let cname = "__closure_".concat(cid.to_string())
+
+  let (free_names, ref_locals) = lo_collect_free_vars(outer, params, body)
+  let cap_slots = MutList[Int].new()
+  let cap_tys = MutList[LoValTy].new()
+  let cap_cells = MutList[Bool].new()
+  let mut i = 0
+  while i < free_names.len {
+    let fnm = free_names[i]
+    match lo_lookup_local(outer, fnm) {
+      .Some(b) => match b {
+        .BindVal(sl, ty, is_cell) => {
+          cap_slots.push(sl)
+          cap_tys.push(ty)
+          cap_cells.push(is_cell)
+        },
+        .BindLocalFn(_, _, _) => {
+          cap_slots.push(0)
+          cap_tys.push(LoValTy.VtUnknown)
+          cap_cells.push(false)
+        }
+      },
+      .None => {
+        cap_slots.push(0)
+        cap_tys.push(LoValTy.VtUnknown)
+        cap_cells.push(false)
+      }
+    }
+    i = i + 1
+  }
+
+  let total_params = free_names.len + params.len
+  let cfb = lo_new_fn(outer.prog, cname, total_params, expected_ret_ty, false)
+  let entry = lo_alloc_target(cfb, total_params)
+  cfb.targets[entry].incoming = true
+  ignore(lo_enter(cfb, entry))
+  lo_push_scope(cfb)
+
+  let entry_ps = cfb.targets[entry].params
+  let mut ci = 0
+  while ci < free_names.len {
+    lo_bind(cfb, free_names[ci], LoBinding.BindVal(entry_ps[ci], cap_tys[ci], cap_cells[ci]))
+    ci = ci + 1
+  }
+  let mut li = 0
+  while li < ref_locals.len {
+    let (lname, lifted, lcaps, lsig) = ref_locals[li]
+    lo_bind(cfb, lname, LoBinding.BindLocalFn(lifted, lcaps, lsig))
+    li = li + 1
+  }
+  let p_tys_out = MutList[LoValTy].new()
+  let mut pi = 0
+  while pi < params.len {
+    let pty = lo_ty_arg(expected_param_tys, pi)
+    p_tys_out.push(pty)
+    lo_bind(cfb, params[pi], LoBinding.BindVal(entry_ps[free_names.len + pi], pty, false))
+    pi = pi + 1
+  }
+
+  let (rv, rt) = lo_lower_expr(cfb, body, true, expected_ret_ty)
+  if cfb.has_cur {
+    lo_unwind(cfb, 0, at)
+    lo_finish(cfb, S1IrTerm.TReturn(rv))
+  }
+  lo_pop_scope(cfb)
+  outer.prog.functions.push(lo_finalize_fn(cfb))
+
+  let cl_slot = lo_emit(outer, S1IrOp.OpClosureMake(cname), cap_slots.snapshot(), at)
+  let ret_t = lo_merge_ty(expected_ret_ty, rt)
+  (cl_slot, LoValTy.VtFn(p_tys_out.snapshot(), ret_t))
+}
+
+fn lo_lower_expr_with_cb(
+  fb: LoFn,
+  e: S1Expr,
+  cb_param_tys: List[LoValTy],
+  cb_ret_ty: LoValTy
+) -> (Int, LoValTy) / Mut = match e {
+  .ELambda(ps, body, at) => lo_lower_lambda(fb, ps, body, cb_param_tys, cb_ret_ty, at),
+  _ => lo_lower_expr(fb, e, false, LoValTy.VtFn(cb_param_tys, cb_ret_ty))
+}
+
+fn lo_split_args(args: List[S1Arg]) -> (List[S1Expr], List[(String, S1Span)]) / Mut {
+  let val_args = MutList[S1Expr].new()
+  let using_args = MutList[(String, S1Span)].new()
+  let mut i = 0
+  while i < args.len {
+    match args[i] {
+      .ArgExpr(e) => val_args.push(e),
+      .ArgUsing(n, sp) => using_args.push((n, sp))
+    }
+    i = i + 1
+  }
+  (val_args.snapshot(), using_args.snapshot())
+}
+
+fn lo_lower_val_args(
+  fb: LoFn,
+  val_args: List[S1Expr],
+  param_hints: List[LoValTy]
+) -> (List[Int], List[LoValTy]) / Mut {
+  let slots = MutList[Int].new()
+  let tys = MutList[LoValTy].new()
+  let mut i = 0
+  while i < val_args.len && fb.has_cur {
+    let hint = lo_ty_arg(param_hints, i)
+    let (s, t) = lo_lower_expr(fb, val_args[i], false, hint)
+    slots.push(s)
+    tys.push(t)
+    i = i + 1
+  }
+  (slots.snapshot(), tys.snapshot())
+}
+
+fn lo_collect_cand_keys(tys: List[LoValTy]) -> List[String] / Mut {
+  let out = MutList[String].new()
+  let mut i = 0
+  while i < tys.len {
+    let t = tys[i]
+    let k = lo_type_key(t)
+    if k != "" { out.push(k) }
+    match t {
+      .VtList(el) => { let ek = lo_type_key(el); if ek != "" { out.push(ek) } },
+      .VtMutList(el) => { let ek = lo_type_key(el); if ek != "" { out.push(ek) } },
+      .VtSet(el) => { let ek = lo_type_key(el); if ek != "" { out.push(ek) } },
+      .VtMutSet(el) => { let ek = lo_type_key(el); if ek != "" { out.push(ek) } },
+      .VtOption(el) => { let ek = lo_type_key(el); if ek != "" { out.push(ek) } },
+      .VtResult(ok, _) => { let ek = lo_type_key(ok); if ek != "" { out.push(ek) } },
+      .VtMap(mk, mv) => {
+        let kk = lo_type_key(mk)
+        if kk != "" { out.push(kk) }
+        let vk = lo_type_key(mv)
+        if vk != "" { out.push(vk) }
+      },
+      .VtMutMap(mk, mv) => {
+        let kk = lo_type_key(mk)
+        if kk != "" { out.push(kk) }
+        let vk = lo_type_key(mv)
+        if vk != "" { out.push(vk) }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn lo_is_scalar_key(k: String) -> Bool =
+  k == "Int" || k == "Float" || k == "Bool" || k == "Rune" || k == "String" || k == "Unit"
+
+fn lo_lower_using_args(
+  fb: LoFn,
+  explicit: List[(String, S1Span)],
+  needed_ifaces: List[String],
+  val_tys: List[LoValTy],
+  at: S1Span
+) -> List[Int] / Mut {
+  let slots = MutList[Int].new()
+  let mut i = 0
+  while i < explicit.len && fb.has_cur {
+    let (wname, wsp) = explicit[i]
+    match lo_lookup_local(fb, wname) {
+      .Some(b) => match b {
+        .BindVal(sl, _, is_cell) => {
+          if is_cell { slots.push(lo_emit(fb, S1IrOp.OpCellGet, [sl], wsp)) }
+          else { slots.push(sl) }
+        },
+        .BindLocalFn(_, _, _) => slots.push(lo_emit(fb, S1IrOp.OpEvidenceMake(wname), [], wsp))
+      },
+      .None => slots.push(lo_emit(fb, S1IrOp.OpEvidenceMake(wname), [], wsp))
+    }
+    i = i + 1
+  }
+  while i < needed_ifaces.len && fb.has_cur {
+    let iface = needed_ifaces[i]
+    match lo_find_lexical_evidence(fb, iface) {
+      .Some(sl) => slots.push(sl),
+      .None => {
+        let cands = lo_collect_cand_keys(val_tys)
+        let mut found_w = ""
+        let mut vi = 0
+        while vi < cands.len && found_w == "" {
+          let tk = cands[vi]
+          match fb.prog.witness_by_iface_target.get(iface.concat("#").concat(tk)) {
+            .Some(wn) => { found_w = wn },
+            .None => unit
+          }
+          vi = vi + 1
+        }
+        if found_w == "" && (iface == "Show" || iface == "Eq" || iface == "Hashable") {
+          let mname = if iface == "Show" { "show" } else if iface == "Eq" { "eq" } else { "hash" }
+          let mut ci = 0
+          while ci < cands.len && found_w == "" {
+            let tk = cands[ci]
+            if fb.prog.top_fns.contains(tk.concat(".").concat(mname)) {
+              found_w = tk
+            }
+            ci = ci + 1
+          }
+          let mut si = 0
+          while si < cands.len && found_w == "" {
+            let tk = cands[si]
+            if lo_is_scalar_key(tk) { found_w = tk }
+            si = si + 1
+          }
+        }
+        if found_w == "" {
+          match fb.prog.witness_by_iface.get(iface) {
+            .Some(wn) => { found_w = wn },
+            .None => unit
+          }
+        }
+        slots.push(lo_emit(fb, S1IrOp.OpEvidenceMake(found_w), [], at))
+      }
+    }
+    i = i + 1
+  }
+  slots.snapshot()
+}
+
+fn lo_concat_tys(a: List[LoValTy], b: List[LoValTy]) -> List[LoValTy] / Mut {
+  let out = MutList[LoValTy].new()
+  let mut i = 0
+  while i < a.len { out.push(a[i]); i = i + 1 }
+  let mut j = 0
+  while j < b.len { out.push(b[j]); j = j + 1 }
+  out.snapshot()
+}
+
+fn lo_concat_ints(a: List[Int], b: List[Int]) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  let mut i = 0
+  while i < a.len { out.push(a[i]); i = i + 1 }
+  let mut j = 0
+  while j < b.len { out.push(b[j]); j = j + 1 }
+  out.snapshot()
+}
+
+fn lo_prepend_int(x: Int, xs: List[Int]) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  out.push(x)
+  let mut i = 0
+  while i < xs.len { out.push(xs[i]); i = i + 1 }
+  out.snapshot()
+}
+
+fn lo_drop_first_ty(xs: List[LoValTy]) -> List[LoValTy] / Mut {
+  let out = MutList[LoValTy].new()
+  let mut i = 1
+  while i < xs.len { out.push(xs[i]); i = i + 1 }
+  out.snapshot()
+}
+
+fn lo_emit_direct_or_tail(
+  fb: LoFn,
+  tail: Bool,
+  target_name: String,
+  arg_slots: List[Int],
+  ret_ty: LoValTy,
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  if !fb.has_cur { return (0, LoValTy.VtNever) }
+  if tail && fb.guards.len == 0 && !fb.has_scoped_param &&
+     target_name == fb.fn_name && arg_slots.len == fb.param_count {
+    lo_finish(fb, S1IrTerm.TTailSelf(arg_slots))
+    return (0, LoValTy.VtNever)
+  }
+  let dst = lo_emit(fb, S1IrOp.OpCallDirect(target_name), arg_slots, at)
+  (dst, ret_ty)
+}
+
+fn lo_check_arity(kind: String, name: String, expected: Int, got: Int) -> Unit {
+  if got != expected {
+    panic("E_ARITY: ".concat(kind).concat(" ").concat(name)
+      .concat(" expects ").concat(expected.to_string())
+      .concat(" arguments, got ").concat(got.to_string()))
+  }
+}
+
+fn lo_check_using_arity(name: String, max_using: Int, got_using: Int) -> Unit {
+  if got_using > max_using {
+    panic("E_ARITY: ".concat(name).concat(" expects at most ")
+      .concat(max_using.to_string()).concat(" using arguments, got ")
+      .concat(got_using.to_string()))
+  }
+}
+
+fn lo_lower_build(
+  fb: LoFn,
+  layout: Int,
+  res_ty: LoValTy,
+  val_args: List[S1Expr],
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  let b_ty = LoValTy.VtBuilder(layout, res_ty)
+  if val_args.len == 2 {
+    let (base_slot, _) = lo_lower_expr(fb, val_args[0], false, res_ty)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let b_slot = lo_emit(fb, S1IrOp.OpBuilderNew(layout, true), [base_slot], at)
+    ignore(fb.builder_slots.insert(b_slot))
+    let (cb_slot, _) = lo_lower_expr_with_cb(fb, val_args[1], [b_ty], LoValTy.VtUnit)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    ignore(lo_emit(fb, S1IrOp.OpCallIndirect, [cb_slot, b_slot], at))
+    let frozen = lo_emit(fb, S1IrOp.OpBuilderFreeze, [b_slot], at)
+    return (frozen, res_ty)
+  }
+  let b_slot = lo_emit(fb, S1IrOp.OpBuilderNew(layout, false), [], at)
+  ignore(fb.builder_slots.insert(b_slot))
+  if val_args.len == 1 {
+    let (cb_slot, _) = lo_lower_expr_with_cb(fb, val_args[0], [b_ty], LoValTy.VtUnit)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    ignore(lo_emit(fb, S1IrOp.OpCallIndirect, [cb_slot, b_slot], at))
+  }
+  let frozen = lo_emit(fb, S1IrOp.OpBuilderFreeze, [b_slot], at)
+  (frozen, res_ty)
+}
+
+fn lo_lower_collection_method(
+  fb: LoFn,
+  rv: Int,
+  inner_ty: LoValTy,
+  m: String,
+  val_args: List[S1Expr],
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  let elem_ty = match inner_ty {
+    .VtList(t) => t,
+    .VtMutList(t) => t,
+    .VtSet(k) => k,
+    .VtMutSet(k) => k,
+    .VtMap(k, _) => k,
+    .VtMutMap(k, _) => k,
+    _ => LoValTy.VtUnknown
+  }
+  let map_val_ty = match inner_ty {
+    .VtMap(_, v) => v,
+    .VtMutMap(_, v) => v,
+    _ => LoValTy.VtUnknown
+  }
+  let is_map = match inner_ty {
+    .VtMap(_, _) => true,
+    .VtMutMap(_, _) => true,
+    _ => false
+  }
+  if (m == "map" || m == "for_each") && val_args.len == 1 {
+    let cb_ret_hint = if m == "for_each" { LoValTy.VtUnit } else { LoValTy.VtUnknown }
+    let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[0], [elem_ty], cb_ret_hint)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let dst = lo_emit(fb, S1IrOp.OpCollectionOp(m), [rv, cb_slot], at)
+    let rty = if m == "map" { LoValTy.VtList(lo_fn_ret_ty(cb_ty)) } else { LoValTy.VtUnit }
+    return (dst, rty)
+  }
+  let hints: List[LoValTy] = match m {
+    "push" => [elem_ty],
+    "set" => [LoValTy.VtInt, elem_ty],
+    "insert" => if is_map { [elem_ty, map_val_ty] } else { [elem_ty] },
+    "remove" => [elem_ty],
+    "contains" => [elem_ty],
+    "get" => if is_map { [elem_ty] } else { [LoValTy.VtInt] },
+    "join" => [LoValTy.VtString],
+    _ => []
+  }
+  let (aslots, _) = lo_lower_val_args(fb, val_args, hints)
+  if !fb.has_cur { return (0, LoValTy.VtNever) }
+  let dst = lo_emit(fb, S1IrOp.OpCollectionOp(m), lo_prepend_int(rv, aslots), at)
+  let rty = match m {
+    "len" => LoValTy.VtInt,
+    "push" => LoValTy.VtUnit,
+    "set" => LoValTy.VtUnit,
+    "pop" => LoValTy.VtOption(elem_ty),
+    "get" => if is_map { LoValTy.VtOption(map_val_ty) } else { LoValTy.VtOption(elem_ty) },
+    "contains" => LoValTy.VtBool,
+    "insert" => if is_map { LoValTy.VtOption(map_val_ty) } else { LoValTy.VtBool },
+    "remove" => if is_map { LoValTy.VtOption(map_val_ty) } else { LoValTy.VtBool },
+    "entries" => LoValTy.VtList(LoValTy.VtTuple([elem_ty, map_val_ty])),
+    "join" => LoValTy.VtString,
+    "snapshot" => match inner_ty {
+      .VtMutList(t) => LoValTy.VtList(t),
+      .VtMutSet(k) => LoValTy.VtSet(k),
+      .VtMutMap(k, v) => LoValTy.VtMap(k, v),
+      _ => inner_ty
+    },
+    _ => LoValTy.VtUnknown
+  }
+  (dst, rty)
+}
+
+fn lo_int_op_ret_ty(m: String) -> LoValTy = match m {
+  "to_string" => LoValTy.VtString,
+  "to_float" => LoValTy.VtFloat,
+  "to_bits" => LoValTy.VtInt,
+  "to_int" => LoValTy.VtInt,
+  "checked_neg" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_add" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_sub" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_mul" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_div" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_rem" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_shl" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_shr" => LoValTy.VtOption(LoValTy.VtInt),
+  "checked_ushr" => LoValTy.VtOption(LoValTy.VtInt),
+  _ => LoValTy.VtInt
+}
+
+fn lo_is_int_op_name(m: String) -> Bool =
+  m == "to_float" || m == "to_bits" || m == "to_int" ||
+  m == "checked_neg" || m == "wrapping_neg" || m == "saturating_neg" ||
+  m == "checked_add" || m == "checked_sub" || m == "checked_mul" ||
+  m == "checked_div" || m == "checked_rem" || m == "checked_shl" ||
+  m == "checked_shr" || m == "checked_ushr" ||
+  m == "wrapping_add" || m == "wrapping_sub" || m == "wrapping_mul" ||
+  m == "wrapping_div" || m == "wrapping_rem" || m == "wrapping_shl" ||
+  m == "wrapping_shr" || m == "wrapping_ushr" ||
+  m == "saturating_add" || m == "saturating_sub" || m == "saturating_mul" ||
+  m == "saturating_div"
+
+fn lo_is_str_op_name(m: String) -> Bool =
+  m == "bytes" || m == "byte_len" || m == "concat" || m == "runes" || m == "rune_spans" ||
+  m == "byte_at" || m == "push_byte" || m == "set_byte" || m == "push_string" || m == "push_slice" ||
+  m == "show"
+
+fn lo_lower_method_call(
+  fb: LoFn,
+  tail: Bool,
+  rv: Int,
+  rt: LoValTy,
+  m: String,
+  val_args: List[S1Expr],
+  using_args: List[(String, S1Span)],
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  // 1. Evidence / witness dispatch
+  match rt {
+    .VtEvidence(iface) => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpCallWitness(m), lo_prepend_int(rv, aslots), at)
+      let rty = match fb.prog.iface_method_ret.get(iface.concat("#").concat(m)) {
+        .Some(t) => t,
+        .None => if m == "show" { LoValTy.VtString } else if m == "eq" { LoValTy.VtBool } else if m == "hash" { LoValTy.VtUnit } else { LoValTy.VtUnknown }
+      }
+      return (dst, rty)
+    },
+    _ => unit
+  }
+
+  // 2. Direct nominal method (record/class/enum)
+  let tkey = lo_type_key(rt)
+  if tkey != "" {
+    let direct_name = tkey.concat(".").concat(m)
+    match fb.prog.top_fns.get(direct_name) {
+      .Some(sig) => {
+        lo_check_arity("method", direct_name, sig.param_tys.len - 1, val_args.len)
+        lo_check_using_arity(direct_name, sig.using_ifaces.len, using_args.len)
+        let hints = lo_drop_first_ty(sig.param_tys)
+        let (aslots, atys) = lo_lower_val_args(fb, val_args, hints)
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let uslots = lo_lower_using_args(fb, using_args, sig.using_ifaces, atys, at)
+        let all_args = lo_concat_ints(lo_prepend_int(rv, aslots), uslots)
+        return lo_emit_direct_or_tail(fb, tail, direct_name, all_args, sig.ret_ty, at)
+      },
+      .None => unit
+    }
+    // 3. Active imported extension method
+    match fb.prog.ext_methods.get(tkey.concat("#").concat(m)) {
+      .Some(ext_fn) => {
+        let sig_opt = fb.prog.top_fns.get(ext_fn)
+        match sig_opt {
+          .Some(s) => {
+            lo_check_arity("method", ext_fn, s.param_tys.len - 1, val_args.len)
+            lo_check_using_arity(ext_fn, s.using_ifaces.len, using_args.len)
+          },
+          .None => unit
+        }
+        let hints: List[LoValTy] = match sig_opt { .Some(s) => lo_drop_first_ty(s.param_tys), .None => [] }
+        let uifaces: List[String] = match sig_opt { .Some(s) => s.using_ifaces, .None => [] }
+        let rty = match sig_opt { .Some(s) => s.ret_ty, .None => LoValTy.VtUnknown }
+        let (aslots, atys) = lo_lower_val_args(fb, val_args, hints)
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let uslots = lo_lower_using_args(fb, using_args, uifaces, atys, at)
+        let all_args = lo_concat_ints(lo_prepend_int(rv, aslots), uslots)
+        return lo_emit_direct_or_tail(fb, tail, ext_fn, all_args, rty, at)
+      },
+      .None => unit
+    }
+    // 4. Function-typed field on record/class (e.g. obj.callback(x))
+    match fb.prog.field_types.get(tkey.concat("#").concat(m)) {
+      .Some(fty) => {
+        let fn_slot = lo_emit(fb, S1IrOp.OpFieldGet(m), [rv], at)
+        let (aslots, _) = lo_lower_val_args(fb, val_args, lo_fn_param_tys(fty))
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let dst = lo_emit(fb, S1IrOp.OpCallIndirect, lo_prepend_int(fn_slot, aslots), at)
+        return (dst, lo_fn_ret_ty(fty))
+      },
+      .None => unit
+    }
+  }
+
+  // 5. with_slice(range, cb) on Bytes / ByteBuilder
+  if m == "with_slice" && val_args.len == 2 {
+    let (rg_slot, _) = lo_lower_expr(fb, val_args[0], false, LoValTy.VtRange)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let sl_slot = lo_emit(fb, S1IrOp.OpSliceBorrow, [rv, rg_slot], at)
+    let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[1], [LoValTy.VtSlice], LoValTy.VtUnknown)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let dst = lo_emit(fb, S1IrOp.OpCallIndirect, [cb_slot, sl_slot], at)
+    return (dst, lo_fn_ret_ty(cb_ty))
+  }
+
+  // 6. Builtin dispatch by known receiver type
+  match rt {
+    .VtInt => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtInt])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      if m == "show" {
+        return (lo_emit(fb, S1IrOp.OpStrOp("show"), [rv], at), LoValTy.VtString)
+      }
+      return (lo_emit(fb, S1IrOp.OpIntOp(m), lo_prepend_int(rv, aslots), at), lo_int_op_ret_ty(m))
+    },
+    .VtFloat => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      if m == "show" {
+        return (lo_emit(fb, S1IrOp.OpStrOp("show"), [rv], at), LoValTy.VtString)
+      }
+      return (lo_emit(fb, S1IrOp.OpIntOp(m), lo_prepend_int(rv, aslots), at), lo_int_op_ret_ty(m))
+    },
+    .VtBool => {
+      return (lo_emit(fb, S1IrOp.OpStrOp("show"), [rv], at), LoValTy.VtString)
+    },
+    .VtRune => {
+      return (lo_emit(fb, S1IrOp.OpStrOp("show"), [rv], at), LoValTy.VtString)
+    },
+    .VtUnit => {
+      return (lo_emit(fb, S1IrOp.OpStrOp("show"), [rv], at), LoValTy.VtString)
+    },
+    .VtString => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let op_name = if m == "to_string" { "show" } else { m }
+      let dst = lo_emit(fb, S1IrOp.OpStrOp(op_name), lo_prepend_int(rv, aslots), at)
+      let rty = match op_name {
+        "bytes" => LoValTy.VtBytes,
+        "byte_len" => LoValTy.VtInt,
+        "concat" => LoValTy.VtString,
+        "show" => LoValTy.VtString,
+        "runes" => LoValTy.VtList(LoValTy.VtRune),
+        "rune_spans" => LoValTy.VtList(LoValTy.VtTuple([LoValTy.VtRune, LoValTy.VtInt, LoValTy.VtInt])),
+        _ => LoValTy.VtUnknown
+      }
+      return (dst, rty)
+    },
+    .VtBytes => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtInt])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpStrOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = match m {
+        "to_string" => LoValTy.VtResult(LoValTy.VtString, LoValTy.VtString),
+        "byte_at" => LoValTy.VtInt,
+        "len" => LoValTy.VtInt,
+        _ => LoValTy.VtUnknown
+      }
+      return (dst, rty)
+    },
+    .VtSlice => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtInt])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpSliceOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = match m {
+        "to_string" => LoValTy.VtResult(LoValTy.VtString, LoValTy.VtString),
+        "byte_at" => LoValTy.VtInt,
+        "len" => LoValTy.VtInt,
+        _ => LoValTy.VtUnknown
+      }
+      return (dst, rty)
+    },
+    .VtHashState => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      return (lo_emit(fb, S1IrOp.OpSliceOp(m), lo_prepend_int(rv, aslots), at), LoValTy.VtUnit)
+    },
+    .VtBuilder(lay, inner_ty) => {
+      if m == "push_byte" || m == "set_byte" || m == "push_string" || m == "push_slice" {
+        let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        return (lo_emit(fb, S1IrOp.OpStrOp(m), lo_prepend_int(rv, aslots), at), LoValTy.VtUnit)
+      }
+      if lay == 6 && m == "len" {
+        return (lo_emit(fb, S1IrOp.OpStrOp("len"), [rv], at), LoValTy.VtInt)
+      }
+      return lo_lower_collection_method(fb, rv, inner_ty, m, val_args, at)
+    },
+    .VtList(_) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtSet(_) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtMap(_, _) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtMutList(_) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtMutSet(_) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtMutMap(_, _) => return lo_lower_collection_method(fb, rv, rt, m, val_args, at),
+    .VtAtomic(inner) => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [inner, inner])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpAtomicOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = match m {
+        "load" => inner,
+        "store" => LoValTy.VtUnit,
+        "fetch_add" => LoValTy.VtInt,
+        "compare_exchange" => LoValTy.VtResult(inner, inner),
+        _ => LoValTy.VtUnknown
+      }
+      return (dst, rty)
+    },
+    .VtMutex(inner) => {
+      if m == "with_lock" && val_args.len == 1 {
+        let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[0], [LoValTy.VtGuard(inner)], LoValTy.VtUnknown)
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let dst = lo_emit(fb, S1IrOp.OpMutexOp("with_lock"), [rv, cb_slot], at)
+        return (dst, lo_fn_ret_ty(cb_ty))
+      }
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      return (lo_emit(fb, S1IrOp.OpMutexOp(m), lo_prepend_int(rv, aslots), at), LoValTy.VtUnknown)
+    },
+    .VtGuard(inner) => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [inner])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpMutexOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = if m == "get" { inner } else { LoValTy.VtUnit }
+      return (dst, rty)
+    },
+    .VtChannel(inner) => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [inner])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpChannelOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = if m == "recv" { LoValTy.VtOption(inner) } else { LoValTy.VtUnit }
+      return (dst, rty)
+    },
+    .VtTask(inner) => {
+      let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpTaskOp(m), lo_prepend_int(rv, aslots), at)
+      let rty = if m == "join" { LoValTy.VtResult(inner, LoValTy.VtFailure) } else { LoValTy.VtUnit }
+      return (dst, rty)
+    },
+    _ => unit
+  }
+
+  // 7. Arity-aware fallback when receiver type is VtUnknown
+  if lo_is_int_op_name(m) {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    return (lo_emit(fb, S1IrOp.OpIntOp(m), lo_prepend_int(rv, aslots), at), lo_int_op_ret_ty(m))
+  }
+  if lo_is_str_op_name(m) {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let rty = match m {
+      "bytes" => LoValTy.VtBytes,
+      "byte_len" => LoValTy.VtInt,
+      "byte_at" => LoValTy.VtInt,
+      "concat" => LoValTy.VtString,
+      "show" => LoValTy.VtString,
+      "runes" => LoValTy.VtList(LoValTy.VtRune),
+      "rune_spans" => LoValTy.VtList(LoValTy.VtTuple([LoValTy.VtRune, LoValTy.VtInt, LoValTy.VtInt])),
+      _ => LoValTy.VtUnit
+    }
+    return (lo_emit(fb, S1IrOp.OpStrOp(m), lo_prepend_int(rv, aslots), at), rty)
+  }
+  if m == "write_int" || m == "write_bytes" {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    return (lo_emit(fb, S1IrOp.OpSliceOp(m), lo_prepend_int(rv, aslots), at), LoValTy.VtUnit)
+  }
+  if m == "with_lock" && val_args.len == 1 {
+    let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[0], [LoValTy.VtGuard(LoValTy.VtUnknown)], LoValTy.VtUnknown)
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    return (lo_emit(fb, S1IrOp.OpMutexOp("with_lock"), [rv, cb_slot], at), lo_fn_ret_ty(cb_ty))
+  }
+  if m == "get" && val_args.len == 0 {
+    return (lo_emit(fb, S1IrOp.OpMutexOp("get"), [rv], at), LoValTy.VtUnknown)
+  }
+  if m == "set" && val_args.len == 1 {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    return (lo_emit(fb, S1IrOp.OpMutexOp("set"), lo_prepend_int(rv, aslots), at), LoValTy.VtUnit)
+  }
+  if m == "load" || m == "store" || m == "compare_exchange" || m == "fetch_add" {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let rty = if m == "fetch_add" { LoValTy.VtInt } else if m == "store" { LoValTy.VtUnit } else { LoValTy.VtUnknown }
+    return (lo_emit(fb, S1IrOp.OpAtomicOp(m), lo_prepend_int(rv, aslots), at), rty)
+  }
+  if m == "send" || m == "recv" || m == "close" {
+    let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+    if !fb.has_cur { return (0, LoValTy.VtNever) }
+    let rty = if m == "recv" { LoValTy.VtOption(LoValTy.VtUnknown) } else { LoValTy.VtUnit }
+    return (lo_emit(fb, S1IrOp.OpChannelOp(m), lo_prepend_int(rv, aslots), at), rty)
+  }
+  if (m == "join" && val_args.len == 0) || m == "cancel" {
+    let rty = if m == "join" { LoValTy.VtResult(LoValTy.VtUnknown, LoValTy.VtFailure) } else { LoValTy.VtUnit }
+    return (lo_emit(fb, S1IrOp.OpTaskOp(m), [rv], at), rty)
+  }
+  if m == "push" || m == "pop" || m == "get" || m == "set" || m == "contains" ||
+     m == "insert" || m == "remove" || m == "entries" || m == "snapshot" ||
+     m == "join" || m == "map" || m == "for_each" || m == "len" {
+    return lo_lower_collection_method(fb, rv, LoValTy.VtUnknown, m, val_args, at)
+  }
+  if m == "to_string" {
+    return (lo_emit(fb, S1IrOp.OpIntOp("to_string"), [rv], at), LoValTy.VtString)
+  }
+  // Unique user/extension method fallback
+  match fb.prog.unique_methods.get(m) {
+    .Some(target_fn) => {
+      if target_fn != "" {
+        let sig_opt = fb.prog.top_fns.get(target_fn)
+        match sig_opt {
+          .Some(s) => {
+            lo_check_arity("method", target_fn, s.param_tys.len - 1, val_args.len)
+            lo_check_using_arity(target_fn, s.using_ifaces.len, using_args.len)
+          },
+          .None => unit
+        }
+        let hints: List[LoValTy] = match sig_opt { .Some(s) => lo_drop_first_ty(s.param_tys), .None => [] }
+        let uifaces: List[String] = match sig_opt { .Some(s) => s.using_ifaces, .None => [] }
+        let rty = match sig_opt { .Some(s) => s.ret_ty, .None => LoValTy.VtUnknown }
+        let (aslots, atys) = lo_lower_val_args(fb, val_args, hints)
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let uslots = lo_lower_using_args(fb, using_args, uifaces, atys, at)
+        let all_args = lo_concat_ints(lo_prepend_int(rv, aslots), uslots)
+        return lo_emit_direct_or_tail(fb, tail, target_fn, all_args, rty, at)
+      }
+    },
+    .None => unit
+  }
+  panic("lower: cannot resolve method ".concat(m))
+}
+
+fn lo_lower_call(
+  fb: LoFn,
+  tail: Bool,
+  callee: S1Expr,
+  targs: List[S1Typ],
+  args: List[S1Arg],
+  expected_ty: LoValTy,
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  let (base_callee, inner_targs) = lo_unwrap_typeapp(callee)
+  let eff_targs = if targs.len > 0 { targs } else { inner_targs }
+  let (val_args, using_args) = lo_split_args(args)
+
+  match base_callee {
+    .EVar(name, _) => {
+      let local_opt = lo_lookup_local(fb, name)
+      match local_opt {
+        .Some(b) => match b {
+          .BindLocalFn(lifted, cap_names, sig) => {
+            lo_check_arity("function", name, sig.param_tys.len, val_args.len)
+            lo_check_using_arity(name, sig.using_ifaces.len, using_args.len)
+            let cap_slots = MutList[Int].new()
+            let mut ci = 0
+            while ci < cap_names.len {
+              match lo_lookup_local(fb, cap_names[ci]) {
+                .Some(cb) => match cb {
+                  .BindVal(sl, _, _) => cap_slots.push(sl),
+                  .BindLocalFn(_, _, _) => cap_slots.push(0)
+                },
+                .None => cap_slots.push(0)
+              }
+              ci = ci + 1
+            }
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, sig.param_tys)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let cand_tys = lo_concat_tys(lo_convert_targs(eff_targs), atys)
+            let uslots = lo_lower_using_args(fb, using_args, sig.using_ifaces, cand_tys, at)
+            let all_args = lo_concat_ints(lo_concat_ints(cap_slots.snapshot(), aslots), uslots)
+            return lo_emit_direct_or_tail(fb, tail, lifted, all_args, sig.ret_ty, at)
+          },
+          .BindVal(sl, ty, is_cell) => {
+            let fn_slot = if is_cell { lo_emit(fb, S1IrOp.OpCellGet, [sl], at) } else { sl }
+            let (aslots, _) = lo_lower_val_args(fb, val_args, lo_fn_param_tys(ty))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let dst = lo_emit(fb, S1IrOp.OpCallIndirect, lo_prepend_int(fn_slot, aslots), at)
+            return (dst, lo_fn_ret_ty(ty))
+          }
+        },
+        .None => {
+          // Builtin free functions
+          if name == "trace" {
+            lo_check_arity("builtin", "trace", 1, val_args.len)
+            let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpTrace, aslots, at), LoValTy.VtUnit)
+          }
+          if name == "panic" {
+            lo_check_arity("builtin", "panic", 1, val_args.len)
+            let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            ignore(lo_emit(fb, S1IrOp.OpPanic, aslots, at))
+            lo_finish(fb, S1IrTerm.TUnreachable)
+            return (0, LoValTy.VtNever)
+          }
+          if name == "ignore" {
+            lo_check_arity("builtin", "ignore", 1, val_args.len)
+            ignore(lo_lower_val_args(fb, val_args, []))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit_unit(fb, at), LoValTy.VtUnit)
+          }
+          if name == "ref_eq" {
+            lo_check_arity("builtin", "ref_eq", 2, val_args.len)
+            let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpRefEq, aslots, at), LoValTy.VtBool)
+          }
+          if name == "trampoline" && !fb.prog.top_fns.contains("trampoline") {
+            lo_check_arity("builtin", "trampoline", 1, val_args.len)
+            fb.prog.need_trampoline = true
+            let exp_res = if targs.len > 0 { lo_from_typ(targs[0]) }
+              else if inner_targs.len > 0 { lo_from_typ(inner_targs[0]) }
+              else { expected_ty }
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtBounce(exp_res)])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let rty = if atys.len > 0 {
+              match atys[0] { .VtBounce(inner) => lo_merge_ty(inner, exp_res), _ => exp_res }
+            } else { exp_res }
+            return lo_emit_direct_or_tail(fb, tail, "trampoline", aslots, rty, at)
+          }
+          // Top-level function
+          match fb.prog.top_fns.get(name) {
+            .Some(sig) => {
+              lo_check_arity("function", name, sig.param_tys.len, val_args.len)
+              lo_check_using_arity(name, sig.using_ifaces.len, using_args.len)
+              let (aslots, atys) = lo_lower_val_args(fb, val_args, sig.param_tys)
+              if !fb.has_cur { return (0, LoValTy.VtNever) }
+              let cand_tys = lo_concat_tys(lo_convert_targs(eff_targs), atys)
+              let uslots = lo_lower_using_args(fb, using_args, sig.using_ifaces, cand_tys, at)
+              let all_args = lo_concat_ints(aslots, uslots)
+              return lo_emit_direct_or_tail(fb, tail, name, all_args, sig.ret_ty, at)
+            },
+            .None => unit
+          }
+          // Record constructor
+          match fb.prog.record_fields.get(name) {
+            .Some(fields) => {
+              lo_check_arity("constructor", name, fields.len, val_args.len)
+              let hints = MutList[LoValTy].new()
+              let mut fi = 0
+              while fi < fields.len { hints.push(fields[fi].1); fi = fi + 1 }
+              let (aslots, _) = lo_lower_val_args(fb, val_args, hints.snapshot())
+              if !fb.has_cur { return (0, LoValTy.VtNever) }
+              let dst = lo_emit(fb, S1IrOp.OpConstruct(name), aslots, at)
+              return (dst, LoValTy.VtNominal(name))
+            },
+            .None => unit
+          }
+          // Class constructor
+          match fb.prog.class_fields.get(name) {
+            .Some(fields) => {
+              lo_check_arity("constructor", name, fields.len, val_args.len)
+              let hints = MutList[LoValTy].new()
+              let mut fi = 0
+              while fi < fields.len { hints.push(fields[fi].1); fi = fi + 1 }
+              let (aslots, _) = lo_lower_val_args(fb, val_args, hints.snapshot())
+              if !fb.has_cur { return (0, LoValTy.VtNever) }
+              let dst = lo_emit(fb, S1IrOp.OpConstruct(name), aslots, at)
+              return (dst, LoValTy.VtNominal(name))
+            },
+            .None => unit
+          }
+          // Global constant holding a closure
+          if fb.prog.const_names.contains(name) {
+            let cty = match fb.prog.const_types.get(name) { .Some(t) => t, .None => LoValTy.VtUnknown }
+            let fn_slot = lo_emit(fb, S1IrOp.OpConstGet(name), [], at)
+            let (aslots, _) = lo_lower_val_args(fb, val_args, lo_fn_param_tys(cty))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let dst = lo_emit(fb, S1IrOp.OpCallIndirect, lo_prepend_int(fn_slot, aslots), at)
+            return (dst, lo_fn_ret_ty(cty))
+          }
+          // Fallback direct call
+          let (aslots, _) = lo_lower_val_args(fb, val_args, [])
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          return lo_emit_direct_or_tail(fb, tail, name, aslots, expected_ty, at)
+        }
+      }
+    },
+    .EField(recv_raw, m, _) => {
+      let (recv, recv_targs) = lo_unwrap_typeapp(recv_raw)
+      let is_static = match recv {
+        .EVar(n, _) => match lo_lookup_local(fb, n) {
+          .None => !fb.prog.const_names.contains(n) && lo_is_builtin_ns(fb.prog, n),
+          .Some(_) => false
+        },
+        _ => false
+      }
+      if is_static {
+        let mod_name = match recv { .EVar(n, _) => n, _ => "" }
+        let raw_rtargs = if recv_targs.len > 0 { recv_targs } else { targs }
+        let rtargs = lo_convert_targs(raw_rtargs)
+        if mod_name == "io" {
+          if m == "read_file" {
+            lo_check_arity("builtin", "io.read_file", 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.read_file", atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp("read_file"), aslots, at), LoValTy.VtResult(LoValTy.VtString, LoValTy.VtString))
+          }
+          if m == "write_file" {
+            lo_check_arity("builtin", "io.write_file", 2, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString, LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.write_file", atys[0])
+            lo_expect_string_arg("io.write_file", atys[1])
+            return (lo_emit(fb, S1IrOp.OpIoOp("write_file"), aslots, at), LoValTy.VtResult(LoValTy.VtUnit, LoValTy.VtString))
+          }
+          if m == "println" || m == "eprintln" {
+            let full = "io.".concat(m)
+            lo_check_arity("builtin", full, 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg(full, atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp(m), aslots, at), LoValTy.VtResult(LoValTy.VtUnit, LoValTy.VtString))
+          }
+          if m == "read_stdin" || m == "current_dir" {
+            let full = "io.".concat(m)
+            lo_check_arity("builtin", full, 0, val_args.len)
+            return (lo_emit(fb, S1IrOp.OpIoOp(m), [], at), LoValTy.VtResult(LoValTy.VtString, LoValTy.VtString))
+          }
+          if m == "get_env" {
+            lo_check_arity("builtin", "io.get_env", 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.get_env", atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp("get_env"), aslots, at), LoValTy.VtResult(LoValTy.VtOption(LoValTy.VtString), LoValTy.VtString))
+          }
+          if m == "read_dir" {
+            lo_check_arity("builtin", "io.read_dir", 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.read_dir", atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp("read_dir"), aslots, at), LoValTy.VtResult(LoValTy.VtList(LoValTy.VtString), LoValTy.VtString))
+          }
+          if m == "create_dir" || m == "remove_dir" || m == "remove_file" {
+            let full = "io.".concat(m)
+            lo_check_arity("builtin", full, 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg(full, atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp(m), aslots, at), LoValTy.VtResult(LoValTy.VtUnit, LoValTy.VtString))
+          }
+          if m == "rename" {
+            lo_check_arity("builtin", "io.rename", 2, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString, LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.rename", atys[0])
+            lo_expect_string_arg("io.rename", atys[1])
+            return (lo_emit(fb, S1IrOp.OpIoOp("rename"), aslots, at), LoValTy.VtResult(LoValTy.VtUnit, LoValTy.VtString))
+          }
+          if m == "metadata" {
+            lo_check_arity("builtin", "io.metadata", 1, val_args.len)
+            let (aslots, atys) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.metadata", atys[0])
+            return (lo_emit(fb, S1IrOp.OpIoOp("metadata"), aslots, at), LoValTy.VtResult(LoValTy.VtTuple([LoValTy.VtString, LoValTy.VtInt]), LoValTy.VtString))
+          }
+          if m == "run" {
+            lo_check_arity("builtin", "io.run", 2, val_args.len)
+            let (p_slot, p_ty) = lo_lower_expr(fb, val_args[0], false, LoValTy.VtString)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_arg("io.run", p_ty)
+            let (a_slot, a_ty) = lo_lower_expr(fb, val_args[1], false, LoValTy.VtList(LoValTy.VtString))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            lo_expect_string_list_arg("io.run", a_ty)
+            return (lo_emit(fb, S1IrOp.OpIoOp("run"), [p_slot, a_slot], at), LoValTy.VtResult(LoValTy.VtTuple([LoValTy.VtInt, LoValTy.VtBytes, LoValTy.VtBytes]), LoValTy.VtString))
+          }
+        }
+        if mod_name == "async" {
+          if m == "spawn" && val_args.len == 1 {
+            let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[0], [], LoValTy.VtUnknown)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpAsyncSpawn, [cb_slot], at), LoValTy.VtTask(lo_fn_ret_ty(cb_ty)))
+          }
+          if m == "scope" && val_args.len == 1 {
+            let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[0], [LoValTy.VtAsyncScope], LoValTy.VtUnknown)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpAsyncScope, [cb_slot], at), lo_fn_ret_ty(cb_ty))
+          }
+        }
+        if mod_name == "par" {
+          if m == "map" && val_args.len == 2 {
+            let (xs_slot, xs_ty) = lo_lower_expr(fb, val_args[0], false, LoValTy.VtList(LoValTy.VtUnknown))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let elem_t = match xs_ty { .VtList(t) => t, .VtMutList(t) => t, _ => LoValTy.VtUnknown }
+            let (cb_slot, cb_ty) = lo_lower_expr_with_cb(fb, val_args[1], [elem_t], LoValTy.VtUnknown)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpParMap, [xs_slot, cb_slot], at), LoValTy.VtList(lo_fn_ret_ty(cb_ty)))
+          }
+          if m == "reduce" && val_args.len == 2 {
+            let (xs_slot, xs_ty) = lo_lower_expr(fb, val_args[0], false, LoValTy.VtList(LoValTy.VtUnknown))
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            let elem_t = match xs_ty { .VtList(t) => t, .VtMutList(t) => t, _ => LoValTy.VtUnknown }
+            let (cb_slot, _) = lo_lower_expr_with_cb(fb, val_args[1], [elem_t, elem_t], elem_t)
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpParReduce, [xs_slot, cb_slot], at), LoValTy.VtOption(elem_t))
+          }
+        }
+        if mod_name == "Bytes" {
+          if m == "empty" {
+            return (lo_emit(fb, S1IrOp.OpStrOp("empty"), [], at), LoValTy.VtBytes)
+          }
+          if m == "from_string" {
+            let (aslots, _) = lo_lower_val_args(fb, val_args, [LoValTy.VtString])
+            if !fb.has_cur { return (0, LoValTy.VtNever) }
+            return (lo_emit(fb, S1IrOp.OpStrOp("from_string"), aslots, at), LoValTy.VtBytes)
+          }
+          if m == "build" {
+            return lo_lower_build(fb, 6, LoValTy.VtBytes, val_args, at)
+          }
+        }
+        if (mod_name == "List" || mod_name == "Set" || mod_name == "Map") && m == "build" {
+          let lay = lo_layout_of_name(mod_name)
+          let rty = if mod_name == "List" {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let e0 = match expected_ty { .VtList(et) => et, _ => LoValTy.VtUnknown }
+            LoValTy.VtList(lo_merge_ty(t0, e0))
+          } else if mod_name == "Set" {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let e0 = match expected_ty { .VtSet(et) => et, _ => LoValTy.VtUnknown }
+            LoValTy.VtSet(lo_merge_ty(t0, e0))
+          } else {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let t1 = lo_ty_arg(rtargs, 1)
+            let e0 = match expected_ty { .VtMap(ek, _) => ek, _ => LoValTy.VtUnknown }
+            let e1 = match expected_ty { .VtMap(_, ev) => ev, _ => LoValTy.VtUnknown }
+            LoValTy.VtMap(lo_merge_ty(t0, e0), lo_merge_ty(t1, e1))
+          }
+          return lo_lower_build(fb, lay, rty, val_args, at)
+        }
+        if (mod_name == "MutList" || mod_name == "MutSet" || mod_name == "MutMap") && m == "new" {
+          let lay = lo_layout_of_name(mod_name)
+          let rty = if mod_name == "MutList" {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let e0 = match expected_ty { .VtMutList(et) => et, _ => LoValTy.VtUnknown }
+            LoValTy.VtMutList(lo_merge_ty(t0, e0))
+          } else if mod_name == "MutSet" {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let e0 = match expected_ty { .VtMutSet(et) => et, _ => LoValTy.VtUnknown }
+            LoValTy.VtMutSet(lo_merge_ty(t0, e0))
+          } else {
+            let t0 = lo_ty_arg(rtargs, 0)
+            let t1 = lo_ty_arg(rtargs, 1)
+            let e0 = match expected_ty { .VtMutMap(ek, _) => ek, _ => LoValTy.VtUnknown }
+            let e1 = match expected_ty { .VtMutMap(_, ev) => ev, _ => LoValTy.VtUnknown }
+            LoValTy.VtMutMap(lo_merge_ty(t0, e0), lo_merge_ty(t1, e1))
+          }
+          return (lo_emit(fb, S1IrOp.OpCollectionNew(lay), [], at), rty)
+        }
+        if mod_name == "Atomic" && m == "new" {
+          let hint = lo_ty_arg(rtargs, 0)
+          let (aslots, atys) = lo_lower_val_args(fb, val_args, [hint])
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          let inner = if rtargs.len > 0 { hint } else if atys.len > 0 { atys[0] } else { LoValTy.VtUnknown }
+          return (lo_emit(fb, S1IrOp.OpAtomicOp("new"), aslots, at), LoValTy.VtAtomic(inner))
+        }
+        if mod_name == "Mutex" && m == "new" {
+          let hint = lo_ty_arg(rtargs, 0)
+          let (aslots, atys) = lo_lower_val_args(fb, val_args, [hint])
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          let inner = if rtargs.len > 0 { hint } else if atys.len > 0 { atys[0] } else { LoValTy.VtUnknown }
+          return (lo_emit(fb, S1IrOp.OpMutexOp("new"), aslots, at), LoValTy.VtMutex(inner))
+        }
+        if mod_name == "Channel" && m == "new" {
+          let t0 = lo_ty_arg(rtargs, 0)
+          let e0 = match expected_ty { .VtChannel(et) => et, _ => LoValTy.VtUnknown }
+          return (lo_emit(fb, S1IrOp.OpChannelOp("new"), [], at), LoValTy.VtChannel(lo_merge_ty(t0, e0)))
+        }
+        if fb.prog.record_fields.contains(mod_name) && m == "build" {
+          return lo_lower_build(fb, 7, LoValTy.VtNominal(mod_name), val_args, at)
+        }
+        if mod_name == "Option" || mod_name == "Result" || mod_name == "Bounce" || fb.prog.enum_names.contains(mod_name) {
+          let ptys = lo_variant_payload_tys(fb.prog, mod_name, m, expected_ty)
+          let (aslots, atys) = lo_lower_val_args(fb, val_args, ptys)
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          let dst = lo_emit(fb, S1IrOp.OpVariant(mod_name, m), aslots, at)
+          return (dst, lo_variant_result_ty(mod_name, m, atys, expected_ty))
+        }
+      }
+      // Value method call
+      let (rv, rt) = lo_lower_expr(fb, recv_raw, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      lo_lower_method_call(fb, tail, rv, rt, m, val_args, using_args, at)
+    },
+    _ => {
+      let (fn_slot, fn_ty) = lo_lower_expr(fb, callee, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let (aslots, _) = lo_lower_val_args(fb, val_args, lo_fn_param_tys(fn_ty))
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpCallIndirect, lo_prepend_int(fn_slot, aslots), at)
+      (dst, lo_fn_ret_ty(fn_ty))
+    }
+  }
+}
+
+// ============================================================================
+// 7. Blocks, Local Functions & Expressions
+// ============================================================================
+
+fn lo_build_fn_sig(name: String, decl: S1FnDecl, self_ty: Option[LoValTy]) -> LoFnSig / Mut {
+  let ptys = MutList[LoValTy].new()
+  let uifaces = MutList[String].new()
+  let mut has_scoped = false
+  let mut skip_first = false
+  match self_ty {
+    .Some(st) => {
+      ptys.push(st)
+      if decl.params.len > 0 && decl.params[0].name == "self" {
+        skip_first = true
+      }
+    },
+    .None => unit
+  }
+  let mut i = if skip_first { 1 } else { 0 }
+  while i < decl.params.len {
+    let p = decl.params[i]
+    if lo_typ_is_scoped(p.typ) { has_scoped = true }
+    if p.is_using {
+      let iname = if p.iface_name != "" { p.iface_name } else {
+        match p.typ { .TyNamed(n, _) => n, _ => "" }
+      }
+      uifaces.push(iname)
+    } else {
+      ptys.push(lo_from_typ(p.typ))
+    }
+    i = i + 1
+  }
+  let rty = match decl.ret { .Some(rt) => lo_from_typ(rt), .None => LoValTy.VtUnknown }
+  LoFnSig(name, ptys.snapshot(), uifaces.snapshot(), rty, has_scoped)
+}
+
+fn lo_lower_local_fn(
+  outer: LoFn,
+  lifted_name: String,
+  cap_names: List[String],
+  ref_locals: List[(String, String, List[String], LoFnSig)],
+  decl: S1FnDecl,
+  sig: LoFnSig
+) -> Unit / Mut {
+  ignore(outer.prog.fn_declared.insert(lifted_name, (decl.has_declared_effects, decl.effects)))
+  let val_ps = MutList[(String, LoValTy)].new()
+  let use_ps = MutList[(String, LoValTy)].new()
+  let mut i = 0
+  while i < decl.params.len {
+    let p = decl.params[i]
+    if p.is_using {
+      let iname = if p.iface_name != "" { p.iface_name } else {
+        match p.typ { .TyNamed(n, _) => n, _ => "" }
+      }
+      use_ps.push((p.name, LoValTy.VtEvidence(iname)))
+    } else {
+      val_ps.push((p.name, lo_from_typ(p.typ)))
+    }
+    i = i + 1
+  }
+  let total_params = cap_names.len + val_ps.len + use_ps.len
+  let lfb = lo_new_fn(outer.prog, lifted_name, total_params, sig.ret_ty, sig.has_scoped_param)
+  let entry = lo_alloc_target(lfb, total_params)
+  lfb.targets[entry].incoming = true
+  ignore(lo_enter(lfb, entry))
+  lo_push_scope(lfb)
+  let entry_ps = lfb.targets[entry].params
+
+  let mut ci = 0
+  while ci < cap_names.len {
+    let cn = cap_names[ci]
+    match lo_lookup_local(outer, cn) {
+      .Some(b) => match b {
+        .BindVal(_, ty, is_cell) => lo_bind(lfb, cn, LoBinding.BindVal(entry_ps[ci], ty, is_cell)),
+        .BindLocalFn(_, _, _) => lo_bind(lfb, cn, LoBinding.BindVal(entry_ps[ci], LoValTy.VtUnknown, false))
+      },
+      .None => lo_bind(lfb, cn, LoBinding.BindVal(entry_ps[ci], LoValTy.VtUnknown, false))
+    }
+    ci = ci + 1
+  }
+  let mut ri = 0
+  while ri < ref_locals.len {
+    let (rn, rl, rc, rs) = ref_locals[ri]
+    lo_bind(lfb, rn, LoBinding.BindLocalFn(rl, rc, rs))
+    ri = ri + 1
+  }
+  lo_bind(lfb, decl.name, LoBinding.BindLocalFn(lifted_name, cap_names, sig))
+
+  let mut vi = 0
+  while vi < val_ps.len {
+    lo_bind(lfb, val_ps[vi].0, LoBinding.BindVal(entry_ps[cap_names.len + vi], val_ps[vi].1, false))
+    vi = vi + 1
+  }
+  let mut ui = 0
+  while ui < use_ps.len {
+    lo_bind(lfb, use_ps[ui].0, LoBinding.BindVal(entry_ps[cap_names.len + val_ps.len + ui], use_ps[ui].1, false))
+    ui = ui + 1
+  }
+
+  let (rv, _) = lo_lower_expr(lfb, decl.body, true, sig.ret_ty)
+  if lfb.has_cur {
+    lo_unwind(lfb, 0, decl.at)
+    lo_finish(lfb, S1IrTerm.TReturn(rv))
+  }
+  lo_pop_scope(lfb)
+  outer.prog.functions.push(lo_finalize_fn(lfb))
+}
+
+fn lo_refresh_local_fvs(
+  fb: LoFn,
+  local_decls: MutList[(S1FnDecl, String, LoFnSig)],
+  local_fvs: MutMap[String, (String, List[String], List[(String, String, List[String], LoFnSig)], LoFnSig)]
+) -> Unit / Mut {
+  let mut pass = 0
+  while pass < local_decls.len {
+    let mut li = 0
+    while li < local_decls.len {
+      let (decl, lifted, sig) = local_decls[li]
+      let pnames = MutList[String].new()
+      pnames.push(decl.name)
+      let mut pi = 0
+      while pi < decl.params.len {
+        pnames.push(decl.params[pi].name)
+        pi = pi + 1
+      }
+      let (caps, refs) = lo_collect_free_vars(fb, pnames.snapshot(), decl.body)
+      ignore(local_fvs.insert(decl.name, (lifted, caps, refs, sig)))
+      lo_bind(fb, decl.name, LoBinding.BindLocalFn(lifted, caps, sig))
+      li = li + 1
+    }
+    pass = pass + 1
+  }
+}
+
+fn lo_lower_block(
+  fb: LoFn,
+  tail: Bool,
+  stmts: List[S1Stmt],
+  expected_ty: LoValTy,
+  at: S1Span
+) -> (Int, LoValTy) / Mut {
+  lo_push_scope(fb)
+  let saved_guards = fb.guards.len
+
+  // Pre-register local functions in this block (caps computed lazily after preceding lets)
+  let local_fvs = MutMap[String, (String, List[String], List[(String, String, List[String], LoFnSig)], LoFnSig)].new()
+  let local_decls = MutList[(S1FnDecl, String, LoFnSig)].new()
+  let mut fi = 0
+  while fi < stmts.len {
+    match stmts[fi] {
+      .StFn(decl) => {
+        let lid = fb.prog.local_fn_seq
+        fb.prog.local_fn_seq = lid + 1
+        let lifted = "__local_".concat(lid.to_string()).concat("_").concat(decl.name)
+        let sig = lo_build_fn_sig(lifted, decl, .None)
+        local_decls.push((decl, lifted, sig))
+        lo_bind(fb, decl.name, LoBinding.BindLocalFn(lifted, [], sig))
+      },
+      _ => unit
+    }
+    fi = fi + 1
+  }
+  let mut fvs_dirty = local_decls.len > 0
+
+  let mut res_slot = 0
+  let mut res_ty = LoValTy.VtUnit
+  let mut has_res = false
+  let mut i = 0
+  while i < stmts.len && fb.has_cur {
+    let is_last = i + 1 == stmts.len
+    match stmts[i] {
+      .StLet(is_mut, pat, typ_opt, init, _) => {
+        if fvs_dirty {
+          lo_refresh_local_fvs(fb, local_decls, local_fvs)
+          fvs_dirty = false
+        }
+        let hint = match typ_opt { .Some(t) => lo_from_typ(t), .None => LoValTy.VtUnknown }
+        let (iv, it) = lo_lower_expr(fb, init, false, hint)
+        if fb.has_cur {
+          let bty = match typ_opt { .Some(_) => hint, .None => it }
+          lo_lower_pat(fb, is_mut, .None, iv, bty, pat)
+          if local_decls.len > 0 { fvs_dirty = true }
+        }
+      },
+      .StFn(decl) => {
+        if fvs_dirty {
+          lo_refresh_local_fvs(fb, local_decls, local_fvs)
+          fvs_dirty = false
+        }
+        match local_fvs.get(decl.name) {
+          .Some((lifted, caps, refs, sig)) => {
+            lo_lower_local_fn(fb, lifted, caps, refs, decl, sig)
+          },
+          .None => unit
+        }
+      },
+      .StDefer(body, dat) => {
+        if fvs_dirty {
+          lo_refresh_local_fvs(fb, local_decls, local_fvs)
+          fvs_dirty = false
+        }
+        let (cb_slot, _) = lo_lower_lambda(fb, [], body, [], LoValTy.VtUnit, dat)
+        if fb.has_cur {
+          ignore(lo_emit(fb, S1IrOp.OpDeferPush, [cb_slot], dat))
+          fb.guards.push(0)
+        }
+      },
+      .StExpr(e, _) => {
+        if fvs_dirty {
+          lo_refresh_local_fvs(fb, local_decls, local_fvs)
+          fvs_dirty = false
+        }
+        let can_tail = is_last && tail && fb.guards.len == saved_guards
+        let exp = if is_last { expected_ty } else { LoValTy.VtUnknown }
+        let (v, t) = lo_lower_expr(fb, e, can_tail, exp)
+        if is_last {
+          res_slot = v
+          res_ty = t
+          has_res = true
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  if fb.has_cur {
+    if !has_res {
+      res_slot = lo_emit_unit(fb, at)
+      res_ty = LoValTy.VtUnit
+    }
+    lo_unwind(fb, saved_guards, at)
+  }
+  lo_pop_guards_to(fb, saved_guards)
+  lo_pop_scope(fb)
+
+  if !fb.has_cur { return (0, LoValTy.VtNever) }
+  (res_slot, res_ty)
+}
+
+fn lo_lower_show_part(fb: LoFn, pv: Int, pt: LoValTy, at: S1Span) -> Int / Mut {
+  match pt {
+    .VtString => return pv,
+    .VtInt => return lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at),
+    .VtFloat => return lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at),
+    .VtBool => return lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at),
+    .VtRune => return lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at),
+    .VtUnit => return lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at),
+    _ => unit
+  }
+  let tkey = lo_type_key(pt)
+  if tkey != "" {
+    let direct_name = tkey.concat(".show")
+    match fb.prog.top_fns.get(direct_name) {
+      .Some(sig) => {
+        let uslots = lo_lower_using_args(fb, [], sig.using_ifaces, [pt], at)
+        let all_args = lo_concat_ints([pv], uslots)
+        return lo_emit(fb, S1IrOp.OpCallDirect(direct_name), all_args, at)
+      },
+      .None => unit
+    }
+    match fb.prog.witness_by_iface_target.get("Show#".concat(tkey)) {
+      .Some(wname) => {
+        let wfn = wname.concat(".show")
+        match fb.prog.top_fns.get(wfn) {
+          .Some(sig) => {
+            let uslots = lo_lower_using_args(fb, [], sig.using_ifaces, [pt], at)
+            let all_args = lo_concat_ints([pv], uslots)
+            return lo_emit(fb, S1IrOp.OpCallDirect(wfn), all_args, at)
+          },
+          .None => unit
+        }
+      },
+      .None => unit
+    }
+  }
+  match lo_find_lexical_evidence(fb, "Show") {
+    .Some(ev_slot) => return lo_emit(fb, S1IrOp.OpCallWitness("show"), [ev_slot, pv], at),
+    .None => unit
+  }
+  if tkey != "" {
+    match fb.prog.ext_methods.get(tkey.concat("#show")) {
+      .Some(ext_fn) => {
+        let uifaces: List[String] = match fb.prog.top_fns.get(ext_fn) {
+          .Some(s) => s.using_ifaces,
+          .None => []
+        }
+        let uslots = lo_lower_using_args(fb, [], uifaces, [pt], at)
+        let all_args = lo_concat_ints([pv], uslots)
+        return lo_emit(fb, S1IrOp.OpCallDirect(ext_fn), all_args, at)
+      },
+      .None => unit
+    }
+  }
+  lo_emit(fb, S1IrOp.OpStrOp("show"), [pv], at)
+}
+
+fn lo_lower_expr(
+  fb: LoFn,
+  e: S1Expr,
+  tail: Bool,
+  expected_ty: LoValTy
+) -> (Int, LoValTy) / Mut {
+  if !fb.has_cur { return (0, LoValTy.VtNever) }
+  match e {
+    .ELit(lit, at) => {
+      (lo_emit(fb, S1IrOp.OpLit(lit), [], at), lo_lit_ty(lit))
+    },
+    .EVar(name, at) => {
+      match lo_lookup_local(fb, name) {
+        .Some(b) => match b {
+          .BindVal(sl, ty, is_cell) => {
+            if is_cell { (lo_emit(fb, S1IrOp.OpCellGet, [sl], at), ty) }
+            else { (sl, ty) }
+          },
+          .BindLocalFn(lifted, cap_names, sig) => {
+            let cap_slots = MutList[Int].new()
+            let mut ci = 0
+            while ci < cap_names.len {
+              match lo_lookup_local(fb, cap_names[ci]) {
+                .Some(cb) => match cb {
+                  .BindVal(sl, _, _) => cap_slots.push(sl),
+                  .BindLocalFn(_, _, _) => cap_slots.push(0)
+                },
+                .None => cap_slots.push(0)
+              }
+              ci = ci + 1
+            }
+            let cl = lo_emit(fb, S1IrOp.OpClosureMake(lifted), cap_slots.snapshot(), at)
+            (cl, LoValTy.VtFn(sig.param_tys, sig.ret_ty))
+          }
+        },
+        .None => {
+          if fb.prog.const_names.contains(name) {
+            let cty = match fb.prog.const_types.get(name) { .Some(t) => t, .None => LoValTy.VtUnknown }
+            return (lo_emit(fb, S1IrOp.OpConstGet(name), [], at), cty)
+          }
+          if name == "unit" { return (lo_emit_unit(fb, at), LoValTy.VtUnit) }
+          if name == "true" { return (lo_emit(fb, S1IrOp.OpLit(S1Lit.LBool(true)), [], at), LoValTy.VtBool) }
+          if name == "false" { return (lo_emit(fb, S1IrOp.OpLit(S1Lit.LBool(false)), [], at), LoValTy.VtBool) }
+          if name == "trampoline" && !fb.prog.top_fns.contains("trampoline") {
+            fb.prog.need_trampoline = true
+            let cl = lo_emit(fb, S1IrOp.OpClosureMake("trampoline"), [], at)
+            return (cl, LoValTy.VtFn([LoValTy.VtBounce(LoValTy.VtUnknown)], LoValTy.VtUnknown))
+          }
+          match fb.prog.top_fns.get(name) {
+            .Some(sig) => {
+              let cl = lo_emit(fb, S1IrOp.OpClosureMake(name), [], at)
+              return (cl, LoValTy.VtFn(sig.param_tys, sig.ret_ty))
+            },
+            .None => unit
+          }
+          match fb.prog.record_fields.get(name) {
+            .Some(fields) => {
+              let wname = lo_make_ctor_wrapper(fb.prog, name, fields.len, at)
+              let cl = lo_emit(fb, S1IrOp.OpClosureMake(wname), [], at)
+              let ptys = MutList[LoValTy].new()
+              let mut fi = 0
+              while fi < fields.len { ptys.push(fields[fi].1); fi = fi + 1 }
+              return (cl, LoValTy.VtFn(ptys.snapshot(), LoValTy.VtNominal(name)))
+            },
+            .None => unit
+          }
+          match fb.prog.class_fields.get(name) {
+            .Some(fields) => {
+              let wname = lo_make_ctor_wrapper(fb.prog, name, fields.len, at)
+              let cl = lo_emit(fb, S1IrOp.OpClosureMake(wname), [], at)
+              let ptys = MutList[LoValTy].new()
+              let mut fi = 0
+              while fi < fields.len { ptys.push(fields[fi].1); fi = fi + 1 }
+              return (cl, LoValTy.VtFn(ptys.snapshot(), LoValTy.VtNominal(name)))
+            },
+            .None => unit
+          }
+          panic("lower: unbound identifier ".concat(name))
+        }
+      }
+    },
+    .ETuple(items, at) => {
+      if items.len == 0 { return (lo_emit_unit(fb, at), LoValTy.VtUnit) }
+      if items.len == 1 { return lo_lower_expr(fb, items[0], tail, expected_ty) }
+      let exp_elems: List[LoValTy] = match expected_ty { .VtTuple(es) => es, _ => [] }
+      let slots = MutList[Int].new()
+      let tys = MutList[LoValTy].new()
+      let mut i = 0
+      while i < items.len && fb.has_cur {
+        let (s, t) = lo_lower_expr(fb, items[i], false, lo_ty_arg(exp_elems, i))
+        slots.push(s)
+        tys.push(t)
+        i = i + 1
+      }
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      (lo_emit(fb, S1IrOp.OpTupleMake, slots.snapshot(), at), LoValTy.VtTuple(tys.snapshot()))
+    },
+    .ETupleProj(target, idx, at) => {
+      let (tv, tt) = lo_lower_expr(fb, target, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let rty = match tt {
+        .VtTuple(es) => lo_ty_arg(es, idx),
+        _ => LoValTy.VtUnknown
+      }
+      (lo_emit(fb, S1IrOp.OpTupleGet(idx), [tv], at), rty)
+    },
+    .EList(items, at) => {
+      let raw_exp = match expected_ty { .VtList(t) => t, _ => LoValTy.VtUnknown }
+      let exp_elem = match raw_exp {
+        .VtNominal(n) => {
+          if fb.prog.record_fields.contains(n) || fb.prog.class_fields.contains(n) || fb.prog.enum_names.contains(n) {
+            raw_exp
+          } else {
+            LoValTy.VtUnknown
+          }
+        },
+        _ => raw_exp
+      }
+      let slots = MutList[Int].new()
+      let mut elem_ty = exp_elem
+      let mut mismatch_ty = LoValTy.VtUnknown
+      let mut i = 0
+      while i < items.len && fb.has_cur {
+        let (s, t) = lo_lower_expr(fb, items[i], false, exp_elem)
+        slots.push(s)
+        if lo_is_unknown_or_never(elem_ty) && !lo_is_unknown_or_never(t) {
+          elem_ty = t
+        } else if !lo_is_unknown_or_never(exp_elem) && !lo_is_unknown_or_never(t) {
+          let expected_k = lo_type_key(exp_elem)
+          let got_k = lo_type_key(t)
+          if expected_k != "" && got_k != "" && expected_k != got_k {
+            mismatch_ty = t
+          }
+        }
+        i = i + 1
+      }
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let final_elem_ty = if !lo_is_unknown_or_never(mismatch_ty) { mismatch_ty } else { elem_ty }
+      (lo_emit(fb, S1IrOp.OpListMake, slots.snapshot(), at), LoValTy.VtList(final_elem_ty))
+    },
+    .EVariant(prefix, tag, args, has_args, at) => {
+      let owner = lo_resolve_variant_owner(fb.prog, prefix, tag, expected_ty)
+      let ptys = lo_variant_payload_tys(fb.prog, owner, tag, expected_ty)
+      if !has_args && ptys.len > 0 {
+        let wname = lo_make_variant_wrapper(fb.prog, owner, tag, ptys.len, at)
+        let cl = lo_emit(fb, S1IrOp.OpClosureMake(wname), [], at)
+        let rty = lo_variant_result_ty(owner, tag, ptys, expected_ty)
+        return (cl, LoValTy.VtFn(ptys, rty))
+      }
+      let (aslots, atys) = lo_lower_val_args(fb, args, ptys)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpVariant(owner, tag), aslots, at)
+      (dst, lo_variant_result_ty(owner, tag, atys, expected_ty))
+    },
+    .EUnary(op, rhs, at) => {
+      let (rv, rt) = lo_lower_expr(fb, rhs, false, expected_ty)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let rty = if op == "!" { LoValTy.VtBool } else if op == "~" { LoValTy.VtInt } else { rt }
+      (lo_emit(fb, S1IrOp.OpUnary(op), [rv], at), rty)
+    },
+    .EBinary(op, lhs, rhs, at) => {
+      if op == "|>" {
+        let piped = match rhs {
+          .ECall(c, ts, cargs, cat) => {
+            let new_args = MutList[S1Arg].new()
+            new_args.push(S1Arg.ArgExpr(lhs))
+            let mut ai = 0
+            while ai < cargs.len { new_args.push(cargs[ai]); ai = ai + 1 }
+            S1Expr.ECall(c, ts, new_args.snapshot(), cat)
+          },
+          _ => S1Expr.ECall(rhs, [], [S1Arg.ArgExpr(lhs)], at)
+        }
+        return lo_lower_expr(fb, piped, tail, expected_ty)
+      }
+      if op == "&&" || op == "||" {
+        let (lv, _) = lo_lower_expr(fb, lhs, false, LoValTy.VtBool)
+        if !fb.has_cur { return (0, LoValTy.VtNever) }
+        let rhs_bb = lo_alloc_target(fb, 0)
+        let join_bb = lo_alloc_target(fb, 1)
+        let take_edge = lo_edge(fb, rhs_bb, [])
+        let skip_edge = lo_edge(fb, join_bb, [lv])
+        if op == "&&" {
+          lo_finish(fb, S1IrTerm.TBranch(lv, take_edge, skip_edge))
+        } else {
+          lo_finish(fb, S1IrTerm.TBranch(lv, skip_edge, take_edge))
+        }
+        ignore(lo_enter(fb, rhs_bb))
+        let (rv, _) = lo_lower_expr(fb, rhs, tail, LoValTy.VtBool)
+        if fb.has_cur {
+          lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [rv])))
+        }
+        if lo_enter(fb, join_bb) {
+          return (fb.targets[join_bb].params[0], LoValTy.VtBool)
+        }
+        return (0, LoValTy.VtNever)
+      }
+      let (lv, lt) = lo_lower_expr(fb, lhs, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let (rv, rt) = lo_lower_expr(fb, rhs, false, lt)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let rty = if op == ".." || op == "..<" { LoValTy.VtRange }
+        else if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" { LoValTy.VtBool }
+        else if op == "+" || op == "-" || op == "*" || op == "/" {
+          match lt {
+            .VtFloat => LoValTy.VtFloat,
+            _ => match rt { .VtFloat => LoValTy.VtFloat, _ => LoValTy.VtInt }
+          }
+        } else { LoValTy.VtInt }
+      (lo_emit(fb, S1IrOp.OpBinary(op), [lv, rv], at), rty)
+    },
+    .EAwait(rhs, at) => {
+      let (v, vt) = lo_lower_expr(fb, rhs, false, expected_ty)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let awaited = lo_emit(fb, S1IrOp.OpAsyncAwait, [v], at)
+      let resume = lo_alloc_target(fb, 1)
+      lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, resume, [awaited])))
+      ignore(lo_enter(fb, resume))
+      (fb.targets[resume].params[0], vt)
+    },
+    .EAssign(lhs, rhs, at) => {
+      match lhs {
+        .EVar(name, _) => {
+          match lo_lookup_local(fb, name) {
+            .Some(b) => match b {
+              .BindVal(cell_slot, vty, is_cell) => {
+                if !is_cell { panic("lower: cannot assign to immutable binding ".concat(name)) }
+                let (rv, _) = lo_lower_expr(fb, rhs, false, vty)
+                if !fb.has_cur { return (0, LoValTy.VtNever) }
+                (lo_emit(fb, S1IrOp.OpCellSet, [cell_slot, rv], at), LoValTy.VtUnit)
+              },
+              .BindLocalFn(_, _, _) => panic("lower: cannot assign to local function ".concat(name))
+            },
+            .None => panic("lower: unbound assignment target ".concat(name))
+          }
+        },
+        .EField(recv, field, _) => {
+          let (ov, ot) = lo_lower_expr(fb, recv, false, LoValTy.VtUnknown)
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          let owner = match ot {
+            .VtNominal(n) => n,
+            .VtBuilder(_, inner) => lo_type_key(inner),
+            _ => ""
+          }
+          let fhint = if owner != "" {
+            match fb.prog.field_types.get(owner.concat("#").concat(field)) {
+              .Some(ft) => ft,
+              .None => LoValTy.VtUnknown
+            }
+          } else { LoValTy.VtUnknown }
+          let (rv, _) = lo_lower_expr(fb, rhs, false, fhint)
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          (lo_emit(fb, S1IrOp.OpFieldSet(field), [ov, rv], at), LoValTy.VtUnit)
+        },
+        _ => panic("lower: unsupported assignment target")
+      }
+    },
+    .EField(target, field, at) => {
+      let (base_t, _) = lo_unwrap_typeapp(target)
+      let is_enum_ns = match base_t {
+        .EVar(n, _) => match lo_lookup_local(fb, n) {
+          .None => n == "Option" || n == "Result" || n == "Bounce" || fb.prog.enum_names.contains(n),
+          .Some(_) => false
+        },
+        _ => false
+      }
+      if is_enum_ns {
+        let owner = match base_t { .EVar(n, _) => n, _ => "" }
+        let ptys = lo_variant_payload_tys(fb.prog, owner, field, expected_ty)
+        if ptys.len > 0 {
+          let wname = lo_make_variant_wrapper(fb.prog, owner, field, ptys.len, at)
+          let cl = lo_emit(fb, S1IrOp.OpClosureMake(wname), [], at)
+          let rty = lo_variant_result_ty(owner, field, ptys, expected_ty)
+          return (cl, LoValTy.VtFn(ptys, rty))
+        }
+        let dst = lo_emit(fb, S1IrOp.OpVariant(owner, field), [], at)
+        return (dst, lo_variant_result_ty(owner, field, [], expected_ty))
+      }
+      let (tv, tt) = lo_lower_expr(fb, target, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let dst = lo_emit(fb, S1IrOp.OpFieldGet(field), [tv], at)
+      let fty = match tt {
+        .VtFailure => if field == "primary" { LoValTy.VtString } else if field == "suppressed" { LoValTy.VtList(LoValTy.VtString) } else { LoValTy.VtUnknown },
+        .VtRange => if field == "inclusive" { LoValTy.VtBool } else { LoValTy.VtInt },
+        .VtNominal(owner) => match fb.prog.field_types.get(owner.concat("#").concat(field)) {
+          .Some(t) => t,
+          .None => if field == "len" { LoValTy.VtInt } else { LoValTy.VtUnknown }
+        },
+        .VtBuilder(_, inner) => {
+          let owner = lo_type_key(inner)
+          if owner != "" {
+            match fb.prog.field_types.get(owner.concat("#").concat(field)) {
+              .Some(t) => t,
+              .None => if field == "len" { LoValTy.VtInt } else { LoValTy.VtUnknown }
+            }
+          } else if field == "len" { LoValTy.VtInt } else { LoValTy.VtUnknown }
+        },
+        _ => if field == "len" { LoValTy.VtInt } else { LoValTy.VtUnknown }
+      }
+      (dst, fty)
+    },
+    .ECopy(target, updates, at) => {
+      let (tv, tt) = lo_lower_expr(fb, target, false, expected_ty)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let owner = lo_type_key(tt)
+      let fnames = MutList[String].new()
+      let args = MutList[Int].new()
+      args.push(tv)
+      let mut i = 0
+      while i < updates.len && fb.has_cur {
+        let (fnm, fexpr) = updates[i]
+        let fhint = if owner != "" {
+          match fb.prog.field_types.get(owner.concat("#").concat(fnm)) {
+            .Some(ft) => ft,
+            .None => LoValTy.VtUnknown
+          }
+        } else { LoValTy.VtUnknown }
+        let (fv, _) = lo_lower_expr(fb, fexpr, false, fhint)
+        fnames.push(fnm)
+        args.push(fv)
+        i = i + 1
+      }
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      (lo_emit(fb, S1IrOp.OpCopy(fnames.snapshot()), args.snapshot(), at), tt)
+    },
+    .EIndex(target, idx, at) => {
+      let (tv, tt) = lo_lower_expr(fb, target, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let (iv, it) = lo_lower_expr(fb, idx, false, LoValTy.VtInt)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let is_range = match it { .VtRange => true, _ => false }
+      let rty = if is_range {
+        match tt {
+          .VtMutList(el) => LoValTy.VtList(el),
+          .VtSlice => LoValTy.VtBytes,
+          _ => tt
+        }
+      } else {
+        match tt {
+          .VtList(el) => el,
+          .VtMutList(el) => el,
+          .VtBuilder(_, inner) => match inner { .VtList(el) => el, _ => LoValTy.VtInt },
+          .VtBytes => LoValTy.VtInt,
+          .VtSlice => LoValTy.VtInt,
+          _ => LoValTy.VtUnknown
+        }
+      }
+      (lo_emit(fb, S1IrOp.OpIndex, [tv, iv], at), rty)
+    },
+    .ETypeApp(target, _, _) => lo_lower_expr(fb, target, tail, expected_ty),
+    .ECall(callee, targs, args, at) => lo_lower_call(fb, tail, callee, targs, args, expected_ty, at),
+    .ETemplate(parts, at) => {
+      if parts.len == 0 {
+        return (lo_emit(fb, S1IrOp.OpLit(S1Lit.LStr("")), [], at), LoValTy.VtString)
+      }
+      let mut acc = 0
+      let mut has_acc = false
+      let mut i = 0
+      while i < parts.len && fb.has_cur {
+        let (pv, pt) = lo_lower_expr(fb, parts[i], false, LoValTy.VtUnknown)
+        if fb.has_cur {
+          let str_slot = lo_lower_show_part(fb, pv, pt, at)
+          if fb.has_cur {
+            if !has_acc {
+              acc = str_slot
+              has_acc = true
+            } else {
+              acc = lo_emit(fb, S1IrOp.OpStrOp("concat"), [acc, str_slot], at)
+            }
+          }
+        }
+        i = i + 1
+      }
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      (acc, LoValTy.VtString)
+    },
+    .EBlock(stmts, at) => lo_lower_block(fb, tail, stmts, expected_ty, at),
+    .ELambda(params, body, at) => {
+      lo_lower_lambda(fb, params, body, lo_fn_param_tys(expected_ty), lo_fn_ret_ty(expected_ty), at)
+    },
+    .EIf(cond, yes, no, at) => {
+      let (cv, _) = lo_lower_expr(fb, cond, false, LoValTy.VtBool)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let yes_bb = lo_alloc_target(fb, 0)
+      let no_bb = lo_alloc_target(fb, 0)
+      let join_bb = lo_alloc_target(fb, 1)
+      lo_finish(fb, S1IrTerm.TBranch(cv, lo_edge(fb, yes_bb, []), lo_edge(fb, no_bb, [])))
+
+      ignore(lo_enter(fb, yes_bb))
+      let (yv, yt) = lo_lower_expr(fb, yes, tail, expected_ty)
+      if fb.has_cur {
+        lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [yv])))
+      }
+
+      ignore(lo_enter(fb, no_bb))
+      let (nv, nt) = match no {
+        .Some(ne) => lo_lower_expr(fb, ne, tail, expected_ty),
+        .None => (lo_emit_unit(fb, at), LoValTy.VtUnit)
+      }
+      if fb.has_cur {
+        lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [nv])))
+      }
+
+      if lo_enter(fb, join_bb) {
+        return (fb.targets[join_bb].params[0], lo_merge_ty(yt, nt))
+      }
+      (0, LoValTy.VtNever)
+    },
+    .EWhile(cond, body, at) => {
+      let head_bb = lo_alloc_target(fb, 0)
+      let exit_bb = lo_alloc_target(fb, 1)
+      lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head_bb, [])))
+      ignore(lo_enter(fb, head_bb))
+
+      let lp = LoLoop(head_bb, exit_bb, fb.guards.len, LoValTy.VtUnit)
+      let prev_loop = fb.loop_ctx
+      fb.loop_ctx = .Some(lp)
+
+      let (cv, _) = lo_lower_expr(fb, cond, false, LoValTy.VtBool)
+      if fb.has_cur {
+        let body_bb = lo_alloc_target(fb, 0)
+        let u = lo_emit_unit(fb, at)
+        lo_finish(fb, S1IrTerm.TBranch(cv, lo_edge(fb, body_bb, []), lo_edge(fb, exit_bb, [u])))
+        ignore(lo_enter(fb, body_bb))
+        ignore(lo_lower_expr(fb, body, false, LoValTy.VtUnit))
+        if fb.has_cur {
+          lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head_bb, [])))
+        }
+      }
+      fb.loop_ctx = prev_loop
+
+      if lo_enter(fb, exit_bb) {
+        return (fb.targets[exit_bb].params[0], LoValTy.VtUnit)
+      }
+      (0, LoValTy.VtNever)
+    },
+    .ELoop(body, _) => {
+      let head_bb = lo_alloc_target(fb, 0)
+      let exit_bb = lo_alloc_target(fb, 1)
+      lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head_bb, [])))
+      ignore(lo_enter(fb, head_bb))
+
+      let lp = LoLoop(head_bb, exit_bb, fb.guards.len, LoValTy.VtNever)
+      let prev_loop = fb.loop_ctx
+      fb.loop_ctx = .Some(lp)
+
+      ignore(lo_lower_expr(fb, body, false, LoValTy.VtUnit))
+      if fb.has_cur {
+        lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, head_bb, [])))
+      }
+      fb.loop_ctx = prev_loop
+
+      if lo_enter(fb, exit_bb) {
+        return (fb.targets[exit_bb].params[0], lp.exit_ty)
+      }
+      (0, LoValTy.VtNever)
+    },
+    .EBreak(val_opt, at) => {
+      match fb.loop_ctx {
+        .None => panic("lower: break outside loop"),
+        .Some(lp) => {
+          let (bv, bt) = match val_opt {
+            .Some(ve) => lo_lower_expr(fb, ve, false, expected_ty),
+            .None => (lo_emit_unit(fb, at), LoValTy.VtUnit)
+          }
+          if !fb.has_cur { return (0, LoValTy.VtNever) }
+          lp.exit_ty = lo_merge_ty(lp.exit_ty, bt)
+          lo_unwind(fb, lp.saved_guards, at)
+          lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, lp.exit_label, [bv])))
+          (0, LoValTy.VtNever)
+        }
+      }
+    },
+    .EContinue(at) => {
+      match fb.loop_ctx {
+        .None => panic("lower: continue outside loop"),
+        .Some(lp) => {
+          lo_unwind(fb, lp.saved_guards, at)
+          lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, lp.head_label, [])))
+          (0, LoValTy.VtNever)
+        }
+      }
+    },
+    .EReturn(val_opt, at) => {
+      let (rv, _) = match val_opt {
+        .Some(ve) => lo_lower_expr(fb, ve, true, fb.ret_ty),
+        .None => (lo_emit_unit(fb, at), LoValTy.VtUnit)
+      }
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      lo_unwind(fb, 0, at)
+      lo_finish(fb, S1IrTerm.TReturn(rv))
+      (0, LoValTy.VtNever)
+    },
+    .EMatch(scrut, arms, _) => {
+      let (sv, st) = lo_lower_expr(fb, scrut, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let join_bb = lo_alloc_target(fb, 1)
+      let mut merged_ty = LoValTy.VtNever
+      let mut i = 0
+      while i < arms.len && fb.has_cur {
+        let arm = arms[i]
+        let next_bb = lo_alloc_target(fb, 0)
+        lo_push_scope(fb)
+        lo_lower_pat(fb, false, .Some(next_bb), sv, st, arm.pat)
+        if fb.has_cur {
+          match arm.guard {
+            .Some(ge) => {
+              let (gv, _) = lo_lower_expr(fb, ge, false, LoValTy.VtBool)
+              if fb.has_cur { lo_test_branch(fb, gv, next_bb) }
+            },
+            .None => unit
+          }
+        }
+        if fb.has_cur {
+          let (av, aty) = lo_lower_expr(fb, arm.body, tail, expected_ty)
+          merged_ty = lo_merge_ty(merged_ty, aty)
+          if fb.has_cur {
+            lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [av])))
+          }
+        }
+        lo_pop_scope(fb)
+        if fb.targets[next_bb].incoming {
+          ignore(lo_enter(fb, next_bb))
+        } else {
+          fb.has_cur = false
+        }
+        i = i + 1
+      }
+      if fb.has_cur {
+        lo_finish(fb, S1IrTerm.TUnreachable)
+      }
+      if lo_enter(fb, join_bb) {
+        return (fb.targets[join_bb].params[0], merged_ty)
+      }
+      (0, LoValTy.VtNever)
+    },
+    .ERecover(body, at) => {
+      let handler_bb = lo_alloc_target(fb, 1)
+      let join_bb = lo_alloc_target(fb, 1)
+      fb.targets[handler_bb].incoming = true
+      ignore(lo_emit(fb, S1IrOp.OpRecoverEnter(handler_bb), [], at))
+      fb.guards.push(1)
+      let prev_loop = fb.loop_ctx
+      fb.loop_ctx = .None
+
+      let exp_ok = match expected_ty { .VtResult(ok, _) => ok, _ => LoValTy.VtUnknown }
+      let (bv, bt) = lo_lower_expr(fb, body, false, exp_ok)
+      fb.loop_ctx = prev_loop
+      if fb.has_cur {
+        ignore(lo_emit(fb, S1IrOp.OpRecoverExit, [], at))
+        let ok_val = lo_emit(fb, S1IrOp.OpVariant("Result", "Ok"), [bv], at)
+        lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [ok_val])))
+      }
+      ignore(fb.guards.pop())
+
+      ignore(lo_enter(fb, handler_bb))
+      let fail_slot = fb.targets[handler_bb].params[0]
+      let err_val = lo_emit(fb, S1IrOp.OpVariant("Result", "Err"), [fail_slot], at)
+      lo_finish(fb, S1IrTerm.TGoto(lo_edge(fb, join_bb, [err_val])))
+
+      if lo_enter(fb, join_bb) {
+        return (fb.targets[join_bb].params[0], LoValTy.VtResult(bt, LoValTy.VtFailure))
+      }
+      (0, LoValTy.VtNever)
+    },
+    .EUnsafe(body, _) => lo_lower_expr(fb, body, tail, expected_ty),
+    .EQuestion(target, at) => {
+      let (tv, tt) = lo_lower_expr(fb, target, false, LoValTy.VtUnknown)
+      if !fb.has_cur { return (0, LoValTy.VtNever) }
+      let is_opt = match tt {
+        .VtOption(_) => true,
+        .VtResult(_, _) => false,
+        _ => match fb.ret_ty { .VtOption(_) => true, _ => false }
+      }
+      let good = if is_opt { "Some" } else { "Ok" }
+      let bad = if is_opt { "None" } else { "Err" }
+      let owner = if is_opt { "Option" } else { "Result" }
+      let ok_ty = match tt {
+        .VtOption(t) => t,
+        .VtResult(ok, _) => ok,
+        _ => LoValTy.VtUnknown
+      }
+      let is_good = lo_emit(fb, S1IrOp.OpTagIs(good), [tv], at)
+      let yes_bb = lo_alloc_target(fb, 0)
+      let no_bb = lo_alloc_target(fb, 0)
+      lo_finish(fb, S1IrTerm.TBranch(is_good, lo_edge(fb, yes_bb, []), lo_edge(fb, no_bb, [])))
+
+      ignore(lo_enter(fb, no_bb))
+      let failed = if is_opt {
+        lo_emit(fb, S1IrOp.OpVariant(owner, bad), [], at)
+      } else {
+        let ep = lo_emit(fb, S1IrOp.OpPayload(0), [tv], at)
+        lo_emit(fb, S1IrOp.OpVariant(owner, bad), [ep], at)
+      }
+      lo_unwind(fb, 0, at)
+      lo_finish(fb, S1IrTerm.TReturn(failed))
+
+      ignore(lo_enter(fb, yes_bb))
+      (lo_emit(fb, S1IrOp.OpPayload(0), [tv], at), ok_ty)
+    }
+  }
+}
+
+// ============================================================================
+// 8. Top-Level Collection & File Lowering
+// ============================================================================
+
+fn lo_ext_is_active(imports: List[S1ImportExt], bundle: String, method_name: String) -> Bool {
+  let mut i = 0
+  while i < imports.len {
+    let imp = imports[i]
+    if imp.bundle == bundle {
+      match imp.member {
+        .None => return true,
+        .Some(m) => { if m == method_name { return true } }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn lo_register_unique_method(prog: LoProg, mname: String, full_name: String) -> Unit / Mut {
+  match prog.unique_methods.get(mname) {
+    .None => ignore(prog.unique_methods.insert(mname, full_name)),
+    .Some(existing) => {
+      if existing != full_name {
+        ignore(prog.unique_methods.insert(mname, ""))
+      }
+    }
+  }
+}
+
+fn lo_lower_top_fn(
+  prog: LoProg,
+  full_name: String,
+  decl: S1FnDecl,
+  self_ty: Option[LoValTy]
+) -> Unit / Mut {
+  ignore(prog.fn_declared.insert(full_name, (decl.has_declared_effects, decl.effects)))
+  let sig = lo_build_fn_sig(full_name, decl, self_ty)
+  let val_ps = MutList[(String, LoValTy)].new()
+  let use_ps = MutList[(String, LoValTy)].new()
+  let mut skip_first = false
+  match self_ty {
+    .Some(st) => {
+      val_ps.push(("self", st))
+      if decl.params.len > 0 && decl.params[0].name == "self" {
+        skip_first = true
+      }
+    },
+    .None => unit
+  }
+  let mut i = if skip_first { 1 } else { 0 }
+  while i < decl.params.len {
+    let p = decl.params[i]
+    if p.is_using {
+      let iname = if p.iface_name != "" { p.iface_name } else {
+        match p.typ { .TyNamed(n, _) => n, _ => "" }
+      }
+      use_ps.push((p.name, LoValTy.VtEvidence(iname)))
+    } else {
+      val_ps.push((p.name, lo_from_typ(p.typ)))
+    }
+    i = i + 1
+  }
+
+  let total_params = val_ps.len + use_ps.len
+  let fb = lo_new_fn(prog, full_name, total_params, sig.ret_ty, sig.has_scoped_param)
+  let entry = lo_alloc_target(fb, total_params)
+  fb.targets[entry].incoming = true
+  ignore(lo_enter(fb, entry))
+  lo_push_scope(fb)
+
+  let entry_ps = fb.targets[entry].params
+  let mut vi = 0
+  while vi < val_ps.len {
+    lo_bind(fb, val_ps[vi].0, LoBinding.BindVal(entry_ps[vi], val_ps[vi].1, false))
+    vi = vi + 1
+  }
+  let mut ui = 0
+  while ui < use_ps.len {
+    lo_bind(fb, use_ps[ui].0, LoBinding.BindVal(entry_ps[val_ps.len + ui], use_ps[ui].1, false))
+    ui = ui + 1
+  }
+
+  let (rv, _) = lo_lower_expr(fb, decl.body, true, sig.ret_ty)
+  if fb.has_cur {
+    lo_unwind(fb, 0, decl.at)
+    lo_finish(fb, S1IrTerm.TReturn(rv))
+  }
+  lo_pop_scope(fb)
+  prog.functions.push(lo_finalize_fn(fb))
+}
+
+fn lo_lower_const_fn(prog: LoProg, name: String, init: S1Expr, cty: LoValTy, at: S1Span) -> Unit / Mut {
+  let fn_name = "__const_".concat(name)
+  ignore(prog.fn_declared.insert(fn_name, (true, [])))
+  let fb = lo_new_fn(prog, fn_name, 0, cty, false)
+  let entry = lo_alloc_target(fb, 0)
+  fb.targets[entry].incoming = true
+  ignore(lo_enter(fb, entry))
+  lo_push_scope(fb)
+  let (rv, rt) = lo_lower_expr(fb, init, true, cty)
+  if lo_is_unknown_or_never(cty) && !lo_is_unknown_or_never(rt) {
+    ignore(prog.const_types.insert(name, rt))
+  }
+  if fb.has_cur {
+    lo_unwind(fb, 0, at)
+    lo_finish(fb, S1IrTerm.TReturn(rv))
+  }
+  lo_pop_scope(fb)
+  prog.functions.push(lo_finalize_fn(fb))
+}
+
+fn lower_file(file: S1File) -> S1IrProgram / Mut {
+  let prog = LoProg(
+    MutList[S1IrSchema].new(),
+    MutList[S1IrConst].new(),
+    MutList[S1IrFunc].new(),
+    MutMap[String, List[(String, LoValTy)]].new(),
+    MutMap[String, List[(String, LoValTy)]].new(),
+    MutMap[String, LoValTy].new(),
+    MutSet[String].new(),
+    MutMap[String, List[LoValTy]].new(),
+    MutMap[String, String].new(),
+    MutSet[String].new(),
+    MutMap[String, LoValTy].new(),
+    MutMap[String, LoFnSig].new(),
+    MutMap[String, String].new(),
+    MutMap[String, String].new(),
+    MutMap[String, String].new(),
+    MutMap[String, String].new(),
+    MutMap[String, LoValTy].new(),
+    MutMap[String, (Bool, List[String])].new(),
+    MutMap[String, MutSet[Int]].new(),
+    0, 0, 0, false
+  )
+
+  // Seed prelude enums (Option, Result, Bounce)
+  ignore(prog.tag_to_enum.insert("None", "Option"))
+  ignore(prog.tag_to_enum.insert("Some", "Option"))
+  ignore(prog.tag_to_enum.insert("Ok", "Result"))
+  ignore(prog.tag_to_enum.insert("Err", "Result"))
+  ignore(prog.tag_to_enum.insert("Done", "Bounce"))
+  ignore(prog.tag_to_enum.insert("More", "Bounce"))
+
+  // Pass 1: Collect all schemas, fields, enums, consts, witnesses, extensions, function signatures
+  let mut i = 0
+  while i < file.decls.len {
+    match file.decls[i] {
+      .DRecord(name, fields, methods, _) => {
+        let fnames = MutList[String].new()
+        let fpairs = MutList[(String, LoValTy)].new()
+        let mut fi = 0
+        while fi < fields.len {
+          let f = fields[fi]
+          let fty = lo_from_typ(f.typ)
+          fnames.push(f.name)
+          fpairs.push((f.name, fty))
+          ignore(prog.field_types.insert(name.concat("#").concat(f.name), fty))
+          fi = fi + 1
+        }
+        prog.schemas.push(S1IrSchema(name, 0, fnames.snapshot()))
+        ignore(prog.record_fields.insert(name, fpairs.snapshot()))
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          let full = name.concat(".").concat(m.name)
+          let sig = lo_build_fn_sig(full, m, .Some(LoValTy.VtNominal(name)))
+          ignore(prog.top_fns.insert(full, sig))
+          lo_register_unique_method(prog, m.name, full)
+          mi = mi + 1
+        }
+      },
+      .DClass(name, fields, methods, _) => {
+        let fnames = MutList[String].new()
+        let fpairs = MutList[(String, LoValTy)].new()
+        let mut fi = 0
+        while fi < fields.len {
+          let f = fields[fi]
+          let fty = lo_from_typ(f.typ)
+          fnames.push(f.name)
+          fpairs.push((f.name, fty))
+          ignore(prog.field_types.insert(name.concat("#").concat(f.name), fty))
+          fi = fi + 1
+        }
+        prog.schemas.push(S1IrSchema(name, 1, fnames.snapshot()))
+        ignore(prog.class_fields.insert(name, fpairs.snapshot()))
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          let full = name.concat(".").concat(m.name)
+          let sig = lo_build_fn_sig(full, m, .Some(LoValTy.VtNominal(name)))
+          ignore(prog.top_fns.insert(full, sig))
+          lo_register_unique_method(prog, m.name, full)
+          mi = mi + 1
+        }
+      },
+      .DEnum(name, cases, methods, _) => {
+        prog.schemas.push(S1IrSchema(name, 2, []))
+        ignore(prog.enum_names.insert(name))
+        let mut ci = 0
+        while ci < cases.len {
+          let c = cases[ci]
+          let ptys = MutList[LoValTy].new()
+          let mut fi = 0
+          while fi < c.fields.len {
+            ptys.push(lo_from_typ(c.fields[fi].typ))
+            fi = fi + 1
+          }
+          ignore(prog.enum_cases.insert(name.concat("#").concat(c.name), ptys.snapshot()))
+          ignore(prog.tag_to_enum.insert(c.name, name))
+          ci = ci + 1
+        }
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          let full = name.concat(".").concat(m.name)
+          let sig = lo_build_fn_sig(full, m, .Some(LoValTy.VtNominal(name)))
+          ignore(prog.top_fns.insert(full, sig))
+          lo_register_unique_method(prog, m.name, full)
+          mi = mi + 1
+        }
+      },
+      .DInterface(_, _, _) => unit,
+      .DWitness(wname, iface, target, methods, _) => {
+        ignore(prog.witness_by_iface_target.insert(iface.concat("#").concat(target), wname))
+        match prog.witness_by_iface.get(iface) {
+          .None => ignore(prog.witness_by_iface.insert(iface, wname)),
+          .Some(prev) => {
+            if prev != wname { ignore(prog.witness_by_iface.insert(iface, "")) }
+          }
+        }
+        let target_ty = lo_from_name(target)
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          let full = wname.concat(".").concat(m.name)
+          let sig = lo_build_fn_sig(full, m, .Some(target_ty))
+          ignore(prog.top_fns.insert(full, sig))
+          match m.ret {
+            .Some(rt) => ignore(prog.iface_method_ret.insert(iface.concat("#").concat(m.name), lo_from_typ(rt))),
+            .None => unit
+          }
+          mi = mi + 1
+        }
+      },
+      .DExtension(bundle, target, methods, _) => {
+        let target_ty = lo_from_name(target)
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          if lo_ext_is_active(file.ext_imports, bundle, m.name) {
+            let full = bundle.concat(".").concat(m.name)
+            let sig = lo_build_fn_sig(full, m, .Some(target_ty))
+            ignore(prog.top_fns.insert(full, sig))
+            ignore(prog.ext_methods.insert(target.concat("#").concat(m.name), full))
+            lo_register_unique_method(prog, m.name, full)
+          }
+          mi = mi + 1
+        }
+      },
+      .DConst(name, typ_opt, init, _) => {
+        prog.consts.push(S1IrConst(name, "__const_".concat(name)))
+        ignore(prog.const_names.insert(name))
+        let cty = match typ_opt {
+          .Some(t) => lo_from_typ(t),
+          .None => lo_guess_expr_ty(prog, init)
+        }
+        ignore(prog.const_types.insert(name, cty))
+      },
+      .DFn(decl) => {
+        let sig = lo_build_fn_sig(decl.name, decl, .None)
+        ignore(prog.top_fns.insert(decl.name, sig))
+      }
+    }
+    i = i + 1
+  }
+
+  // Pass 2: Lower all declaration bodies in exact source order
+  let mut j = 0
+  while j < file.decls.len {
+    match file.decls[j] {
+      .DRecord(name, _, methods, _) => {
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          lo_lower_top_fn(prog, name.concat(".").concat(m.name), m, .Some(LoValTy.VtNominal(name)))
+          mi = mi + 1
+        }
+      },
+      .DClass(name, _, methods, _) => {
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          lo_lower_top_fn(prog, name.concat(".").concat(m.name), m, .Some(LoValTy.VtNominal(name)))
+          mi = mi + 1
+        }
+      },
+      .DEnum(name, _, methods, _) => {
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          lo_lower_top_fn(prog, name.concat(".").concat(m.name), m, .Some(LoValTy.VtNominal(name)))
+          mi = mi + 1
+        }
+      },
+      .DInterface(_, _, _) => unit,
+      .DWitness(wname, _, target, methods, _) => {
+        let target_ty = lo_from_name(target)
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          lo_lower_top_fn(prog, wname.concat(".").concat(m.name), m, .Some(target_ty))
+          mi = mi + 1
+        }
+      },
+      .DExtension(bundle, target, methods, _) => {
+        let target_ty = lo_from_name(target)
+        let mut mi = 0
+        while mi < methods.len {
+          let m = methods[mi]
+          if lo_ext_is_active(file.ext_imports, bundle, m.name) {
+            lo_lower_top_fn(prog, bundle.concat(".").concat(m.name), m, .Some(target_ty))
+          }
+          mi = mi + 1
+        }
+      },
+      .DConst(name, _, init, at) => {
+        let cty = match prog.const_types.get(name) { .Some(t) => t, .None => LoValTy.VtUnknown }
+        lo_lower_const_fn(prog, name, init, cty, at)
+      },
+      .DFn(decl) => {
+        lo_lower_top_fn(prog, decl.name, decl, .None)
+      }
+    }
+    j = j + 1
+  }
+
+  if prog.need_trampoline {
+    lo_synth_trampoline(prog)
+  }
+
+  lo_validate_program(prog)
+
+  S1IrProgram(prog.schemas.snapshot(), prog.consts.snapshot(), prog.functions.snapshot())
+}
+
+// ============================================================================
+// 9. Post-Lowering Effect & Direct-Call Arity Validation
+// ============================================================================
+
+fn lo_is_concrete_eff(e: String) -> Bool =
+  e == "IO" || e == "Mut" || e == "Async"
+
+fn lo_eff_bit(e: String) -> Int =
+  if e == "IO" { 1 }
+  else if e == "Mut" { 2 }
+  else if e == "Async" { 4 }
+  else { 0 }
+
+fn lo_has_open_eff_var(effs: List[String]) -> Bool {
+  let mut i = 0
+  while i < effs.len {
+    if !lo_is_concrete_eff(effs[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn lo_eff_list_mask(effs: List[String]) -> Int {
+  let mut m = 0
+  let mut i = 0
+  while i < effs.len {
+    m = m | lo_eff_bit(effs[i])
+    i = i + 1
+  }
+  m
+}
+
+fn lo_add_edge(edges: MutList[String], seen: MutSet[String], target: String) -> Unit / Mut {
+  if !seen.contains(target) {
+    ignore(seen.insert(target))
+    edges.push(target)
+  }
+}
+
+fn lo_validate_program(prog: LoProg) -> Unit / Mut {
+  let funcs = prog.functions.snapshot()
+  let param_counts = MutMap[String, Int].new()
+  let decl_masks = MutMap[String, Int].new()
+  let used_masks = MutMap[String, Int].new()
+  let callees = MutMap[String, MutList[String]].new()
+
+  let mut fi = 0
+  while fi < funcs.len {
+    let f = funcs[fi]
+    ignore(param_counts.insert(f.name, f.param_count))
+    let dmask = match prog.fn_declared.get(f.name) {
+      .Some((has_decl, effs)) => if has_decl { lo_eff_list_mask(effs) } else { 0 },
+      .None => 0
+    }
+    ignore(decl_masks.insert(f.name, dmask))
+    fi = fi + 1
+  }
+
+  // Pass 1: Direct concrete effects, call/callback edges, and direct call arity
+  fi = 0
+  while fi < funcs.len {
+    let f = funcs[fi]
+    let bset = match prog.fn_builder_slots.get(f.name) {
+      .Some(s) => s,
+      .None => MutSet[Int].new()
+    }
+    let closure_of_slot = MutMap[Int, String].new()
+    let evidence_of_slot = MutMap[Int, String].new()
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let blk = f.blocks[bi]
+      let mut ii = 0
+      while ii < blk.code.len {
+        let ins = blk.code[ii]
+        match ins.op {
+          .OpClosureMake(cname) => ignore(closure_of_slot.insert(ins.dst, cname)),
+          .OpEvidenceMake(owner) => ignore(evidence_of_slot.insert(ins.dst, owner)),
+          _ => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+
+    let mut mask = 0
+    let edges = MutList[String].new()
+    let edge_seen = MutSet[String].new()
+    bi = 0
+    while bi < f.blocks.len {
+      let blk = f.blocks[bi]
+      let mut ii = 0
+      while ii < blk.code.len {
+        let ins = blk.code[ii]
+        match ins.op {
+          .OpIoOp(_) => { mask = mask | 1 },
+          .OpTrace => { mask = mask | 1 },
+          .OpFieldSet(_) => {
+            if ins.args.len == 0 || !bset.contains(ins.args[0]) {
+              mask = mask | 2
+            }
+          },
+          .OpCollectionOp(op) => {
+            if op == "push" || op == "pop" || op == "set" || op == "insert" || op == "remove" {
+              if ins.args.len == 0 || !bset.contains(ins.args[0]) {
+                mask = mask | 2
+              }
+            } else if (op == "map" || op == "for_each") && ins.args.len >= 2 {
+              match closure_of_slot.get(ins.args[1]) {
+                .Some(cname) => lo_add_edge(edges, edge_seen, cname),
+                .None => unit
+              }
+            }
+          },
+          .OpAtomicOp(op) => {
+            if op == "store" || op == "compare_exchange" || op == "fetch_add" {
+              mask = mask | 2
+            }
+          },
+          .OpMutexOp(op) => {
+            if op == "set" {
+              mask = mask | 2
+            } else if op == "with_lock" && ins.args.len >= 2 {
+              match closure_of_slot.get(ins.args[1]) {
+                .Some(cname) => lo_add_edge(edges, edge_seen, cname),
+                .None => unit
+              }
+            }
+          },
+          .OpChannelOp(op) => {
+            if op == "close" { mask = mask | 2 }
+            else if op == "send" || op == "recv" { mask = mask | 4 }
+          },
+          .OpTaskOp(op) => {
+            if op == "cancel" { mask = mask | 2 }
+            else if op == "join" { mask = mask | 4 }
+          },
+          .OpAsyncSpawn => { mask = mask | 4 },
+          .OpAsyncAwait => { mask = mask | 4 },
+          .OpAsyncScope => {
+            mask = mask | 4
+            if ins.args.len >= 1 {
+              match closure_of_slot.get(ins.args[0]) {
+                .Some(cname) => lo_add_edge(edges, edge_seen, cname),
+                .None => unit
+              }
+            }
+          },
+          .OpDeferPush => {
+            if ins.args.len >= 1 {
+              match closure_of_slot.get(ins.args[0]) {
+                .Some(cname) => lo_add_edge(edges, edge_seen, cname),
+                .None => unit
+              }
+            }
+          },
+          .OpCallDirect(target) => {
+            match param_counts.get(target) {
+              .None => panic("E_UNBOUND: unknown function ".concat(target)),
+              .Some(expected_n) => {
+                if ins.args.len != expected_n {
+                  panic("E_ARITY: function ".concat(target)
+                    .concat(" expects ").concat(expected_n.to_string())
+                    .concat(" arguments, got ").concat(ins.args.len.to_string()))
+                }
+              }
+            }
+            lo_add_edge(edges, edge_seen, target)
+          },
+          .OpCallIndirect => {
+            if ins.args.len >= 1 {
+              match closure_of_slot.get(ins.args[0]) {
+                .Some(cname) => lo_add_edge(edges, edge_seen, cname),
+                .None => unit
+              }
+            }
+          },
+          .OpCallWitness(mname) => {
+            if ins.args.len >= 1 {
+              match evidence_of_slot.get(ins.args[0]) {
+                .Some(owner) => {
+                  let wfn = owner.concat(".").concat(mname)
+                  if param_counts.contains(wfn) {
+                    lo_add_edge(edges, edge_seen, wfn)
+                  }
+                },
+                .None => unit
+              }
+            }
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    ignore(used_masks.insert(f.name, mask))
+    ignore(callees.insert(f.name, edges))
+    fi = fi + 1
+  }
+
+  // Pass 2: Fixed-point transitive effect propagation
+  let mut changed = true
+  while changed {
+    changed = false
+    fi = 0
+    while fi < funcs.len {
+      let fname = funcs[fi].name
+      let cur = match used_masks.get(fname) { .Some(m) => m, .None => 0 }
+      let mut next = cur
+      match callees.get(fname) {
+        .Some(edges) => {
+          let mut ei = 0
+          while ei < edges.len {
+            let target = edges[ei]
+            let tm = match used_masks.get(target) { .Some(m) => m, .None => 0 }
+            let dm = match decl_masks.get(target) { .Some(m) => m, .None => 0 }
+            next = next | tm | dm
+            ei = ei + 1
+          }
+        },
+        .None => unit
+      }
+      if next != cur {
+        ignore(used_masks.insert(fname, next))
+        changed = true
+      }
+      fi = fi + 1
+    }
+  }
+
+  // Pass 3: Enforce closed declared effect rows
+  fi = 0
+  while fi < funcs.len {
+    let fname = funcs[fi].name
+    match prog.fn_declared.get(fname) {
+      .Some((has_decl, decl_effs)) => {
+        if has_decl && !lo_has_open_eff_var(decl_effs) {
+          let allowed = lo_eff_list_mask(decl_effs)
+          let used = match used_masks.get(fname) { .Some(m) => m, .None => 0 }
+          if (used & 1) != 0 && (allowed & 1) == 0 {
+            panic("E_EFFECT: function ".concat(fname).concat(" missing effect IO"))
+          }
+          if (used & 2) != 0 && (allowed & 2) == 0 {
+            panic("E_EFFECT: function ".concat(fname).concat(" missing effect Mut"))
+          }
+          if (used & 4) != 0 && (allowed & 4) == 0 {
+            panic("E_EFFECT: function ".concat(fname).concat(" missing effect Async"))
+          }
+        }
+      },
+      .None => unit
+    }
+    fi = fi + 1
+  }
+}

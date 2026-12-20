@@ -1,0 +1,125 @@
+package keel_compiler version "1.0.0"
+module ir.ir_lower
+
+import module check.annotations as a
+import module check.checker
+import module check.checker_ctx as x
+import module check.types as t
+import module ir.ir
+import module ir.ir_codec as codec
+import module ir.lower_cfg as cfg
+import module ir.lower_context as lc
+import module ir.lower_expr as le
+import module ir.lower_types as lt
+import module support.diag
+import module support.ordered_map as order
+import module syntax.ast
+
+fn keep(cat: t.Catalog, only_local: Bool, key: String) -> Bool / {} =
+  !only_local || cat.cat_local_decls.contains(key)
+
+fn selected[V](cat: t.Catalog, only_local: Bool, items: Map[String, V]) -> List[(String, V)] / {} =
+  List[(String, V)].build { out =>
+    order.sorted_map_entries(items).for_each(pair => {
+      if keep(cat, only_local, pair.0) { out.push(pair) }
+    })
+  }
+
+// Preserve source order for initializers. Append declarations that have no
+// AST entry in the same deterministic order as the other catalog tables.
+fn constant_keys(cat: t.Catalog, only_local: Bool) -> List[String] / {} =
+  List[String].build { out =>
+    let from_ast = List[String].build { keys =>
+      cat.cat_file.f_decls.for_each(d => match d {
+        .DConst(_, name, _, _, _, _) => match cat.cat_local_consts.get(name) {
+          .Some(key) if keep(cat, only_local, key) && cat.cat_consts.contains(key) => keys.push(key),
+          _ => { if !only_local && cat.cat_consts.contains(name) { keys.push(name) } }
+        },
+        _ => unit
+      })
+    }
+    from_ast.for_each(key => out.push(key))
+    let seen = x.keys(from_ast)
+    selected(cat, only_local, cat.cat_consts).for_each(pair => {
+      if !seen.contains(pair.0) { out.push(pair.0) }
+    })
+  }
+
+fn methods(p: lc.Program, owner: String, receiver: ir.IrTy, reqs: List[(String, t.Req, diag.Span)],
+           items: Map[String, (t.FnSig, ast.Expr)]) -> Result[Unit, cfg.Flow] / Mut {
+  let methods = order.sorted_map_entries(items)
+  let mut i = 0
+  while i < methods.len {
+    let (n, (sig, body)) = methods[i]
+    let prefix = List[(a.Key, ir.IrTy)].build { out =>
+      reqs.for_each(w => out.push((a.Key(w.0, w.2), lt.evidence(w.1))))
+      out.push((a.Key("self", sig.fs_at), receiver))
+    }
+    le.named(p, "${owner}.${n}", [], prefix, sig, body)?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn fragment(prefix: String, only_local: Bool, checked: checker.Checked) -> Result[codec.Fragment, cfg.Flow] / Mut {
+  let cat = checked.chk_catalog
+  let p = lc.create(prefix, cat, checked.chk_annotations)
+  let nominals = selected(cat, only_local, cat.cat_nominals)
+  let schemas = nominals.map(pair => (pair.0, lt.schema(pair.1)))
+  let consts = constant_keys(cat, only_local).map(n => (n, "$const.${n}"))
+  let mut i = 0
+  while i < consts.len {
+    let (key, name) = consts[i]
+    let decl = x.get(cat.cat_consts.get(key))
+    let ret = lt.ty(x.get(checked.chk_const_types.get(key)))
+    le.lift(p, name, [], [], [], ret, .Some([]), [], false, decl.ct_init)?
+    i = i + 1
+  }
+  let functions = selected(cat, only_local, cat.cat_fns)
+  i = 0
+  while i < functions.len {
+    let (name, (sig, body)) = functions[i]
+    le.named(p, name, [], [], sig, body)?
+    i = i + 1
+  }
+  i = 0
+  while i < nominals.len {
+    let (n, nd) = nominals[i]
+    let owner_ty = ir.IrTy.TNominal(n, nd.nd_tparams.map(tp => ir.IrTy.TVar(tp.tp_name)))
+    methods(p, n, owner_ty, [], nd.nd_methods)?
+    i = i + 1
+  }
+  let witnesses = selected(cat, only_local, cat.cat_witnesses)
+  i = 0
+  while i < witnesses.len {
+    let (n, w) = witnesses[i]
+    methods(p, n, lt.ty(w.wd_target), w.wd_where, w.wd_methods)?
+    i = i + 1
+  }
+  let extensions = selected(cat, only_local, cat.cat_extensions)
+  i = 0
+  while i < extensions.len {
+    let (n, ext) = extensions[i]
+    methods(p, n, lt.ty(ext.ed_target), [], ext.ed_methods)?
+    i = i + 1
+  }
+  i = 0
+  while i < p.locals.len {
+    let d = p.locals[i]
+    le.named(p, x.get(p.local_names.get(d.key)), lc.capture_keys(p, d.body), [], d.sig, d.body)?
+    i = i + 1
+  }
+  .Ok(codec.Fragment(schemas, consts, p.functions.snapshot(), .None))
+}
+
+pub fn lower_fragment(prefix: String, only_local: Bool, checked: checker.Checked) -> Result[codec.Fragment, List[diag.Diag]] / Mut =
+  match fragment(prefix, only_local, checked) {
+    .Ok(frag) => .Ok(frag),
+    .Err(.Rejected(problem)) => .Err([problem]),
+    .Err(.Stopped) => panic("control transfer escaped a function")
+  }
+
+pub fn lower_checked(checked: checker.Checked) -> Result[ir.Program, List[diag.Diag]] / Mut {
+  let f = lower_fragment("", false, checked)?
+  .Ok(ir.Program(f.frag_schemas, f.frag_consts, f.frag_functions, "main", .EvalMode, .None))
+}

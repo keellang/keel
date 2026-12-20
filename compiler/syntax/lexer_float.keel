@@ -1,0 +1,181 @@
+package keel_compiler version "1.0.0"
+module syntax.lexer_float
+
+// Convert a validated, unsigned decimal literal to binary64. The common
+// case needs just one rounded operation on two exactly representable inputs.
+// Larger inputs use decimal limbs so that rounding happens only once, even
+// at the normal/subnormal boundary.
+const BASE: Int = 1_000_000_000
+
+fn multiply(words: scoped mut List[Int], factor: Int) -> Unit / {} {
+  let mut carry = 0
+  let mut i = 0
+  while i < words.len {
+    let word = match words.get(i) {
+      .Some(n) => n,
+      .None => panic("missing decimal limb")
+    }
+    let product = word * factor + carry
+    words.set(i, product % BASE)
+    carry = product / BASE
+    i = i + 1
+  }
+  while carry > 0 {
+    words.push(carry % BASE)
+    carry = carry / BASE
+  }
+}
+
+// Return the coefficient of x / 2^unit_exp in base 10^9, low limb first.
+// For positive exponents, division by 2 is multiplication by 5 followed
+// by an adjustment of the decimal point in the caller.
+fn scaled_digits(digits: Bytes, unit_exp: Int) -> List[Int] / {} {
+  List[Int].build { words =>
+    let mut end = digits.len
+    while end > 0 {
+      let mut i = if end > 9 { end - 9 } else { 0 }
+      let mut word = 0
+      while i < end {
+        word = word * 10 + digits[i]
+        i = i + 1
+      }
+      words.push(word)
+      end = end - 9
+    }
+    let mut left = if unit_exp < 0 { -unit_exp } else { unit_exp }
+    let factor = if unit_exp < 0 { 2 } else { 5 }
+    let chunk = if factor == 2 { 30 } else { 13 }
+    while left >= chunk {
+      multiply(words, if factor == 2 { 1_073_741_824 } else { 1_220_703_125 })
+      left = left - chunk
+    }
+    let mut scale = 1
+    while left > 0 {
+      scale = scale * factor
+      left = left - 1
+    }
+    if scale > 1 { multiply(words, scale) }
+  }
+}
+
+fn scale_binary(n: Int, unit_exp: Int) -> Float / {} {
+  let mut value = n.to_float()
+  let mut left = if unit_exp < 0 { -unit_exp } else { unit_exp }
+  let mut factor = if unit_exp < 0 { 0.5 } else { 2.0 }
+  while left > 0 {
+    if (left & 1) != 0 { value = value * factor }
+    left = left >> 1
+    if left > 0 { factor = factor * factor }
+  }
+  value
+}
+
+fn round_binary(digits: Bytes, order: Int, tail: Bool) -> Float / {} {
+  // 3322/1000 approximates log2(10) to within 0.025 bits over the
+  // entire range. Keep two extra bits, clamping the unit at 2^-1074.
+  let estimate = order * 3322 / 1000 - 54
+  let unit_exp = if estimate < -1074 { -1074 } else { estimate }
+  let words = scaled_digits(digits, unit_exp)
+  let shift = order + 1 - digits.len - (if unit_exp > 0 { unit_exp } else { 0 })
+  let mut whole = 0
+  let mut tenths = 0
+  let mut sticky = tail
+  let mut i = words.len
+  while i > 0 {
+    i = i - 1
+    let mut place = 8
+    let mut divisor = 100_000_000
+    while place >= 0 {
+      let pos = shift + i * 9 + place
+      let d = (words[i] / divisor) % 10
+      if pos >= 0 {
+        whole = whole * 10 + d
+      } else if pos == -1 {
+        tenths = d
+      } else if d != 0 {
+        sticky = true
+      }
+      place = place - 1
+      divisor = divisor / 10
+    }
+  }
+  let mut zeros = shift
+  while zeros > 0 {
+    whole = whole * 10
+    zeros = zeros - 1
+  }
+  // As bits are discarded, move the rounding point left and remember
+  // any nonzero digits beyond it. Exact midpoints round to even.
+  let mut exponent = unit_exp
+  while whole >= 0x20_0000_0000_0000 {
+    sticky = sticky || tenths != 0
+    tenths = (whole & 1) * 5
+    whole = whole >> 1
+    exponent = exponent + 1
+  }
+  if tenths > 5 || (tenths == 5 && (sticky || (whole & 1) != 0)) {
+    whole = whole + 1
+  }
+  scale_binary(whole, exponent)
+}
+
+pub fn parse(raw: Bytes, start: Int, stop: Int) -> Float / {} {
+  let mut i = start
+  let mut order = -1
+  let mut fraction = false
+  let mut sticky = false
+  // Any binary64 midpoint has at most 768 significant decimal digits
+  // (at worst, a 54-bit integer times 5^1075). A sticky bit suffices
+  // beyond that, so storage stays bounded for long decimal literals.
+  let digits = Bytes.build { out =>
+    while i < stop && raw[i] != 69 && raw[i] != 101 {
+      let c = raw[i]
+      if c == 46 {
+        fraction = true
+      } else if c != 95 {
+        if fraction { order = order - 1 }
+        if c != 48 || out.len > 0 {
+          order = order + 1
+          if out.len < 768 {
+            out.push_byte(c - 48)
+          } else if c != 48 {
+            sticky = true
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  if digits.len == 0 { return 0.0 }
+  if i < stop {
+    i = i + 1
+    let negative = raw[i] == 45
+    if negative || raw[i] == 43 { i = i + 1 }
+    let mut exp = 0
+    while i < stop && exp <= stop - start + 324 {
+      if raw[i] != 95 { exp = exp * 10 + (raw[i] - 48) }
+      i = i + 1
+    }
+    order = if negative { order - exp } else { order + exp }
+  }
+  if order > 308 { return 1.0 / 0.0 }
+  if order < -324 { return 0.0 }
+  let exp = order + 1 - digits.len
+  if digits.len <= 15 && exp >= -22 && exp <= 22 {
+    let mut n = 0
+    let mut j = 0
+    while j < digits.len {
+      n = n * 10 + digits[j]
+      j = j + 1
+    }
+    let mut left = if exp < 0 { -exp } else { exp }
+    let mut factor = 1.0
+    while left > 0 {
+      factor = factor * 10.0
+      left = left - 1
+    }
+    if exp >= 0 { return n.to_float() * factor }
+    return n.to_float() / factor
+  }
+  round_binary(digits, order, sticky)
+}
