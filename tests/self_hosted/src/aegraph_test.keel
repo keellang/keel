@@ -1,0 +1,199 @@
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_text
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module build.opt_verify as ov_z3
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+// Regression suite for the opt-in acyclic e-graph pass (`--opt-egraph`).
+
+const eg_src: String = """
+  record P(a: Int, b: Int, c: Int)
+
+  fn dag(x: Int, y: Int) -> Int / {} {
+    let t1 = (x ^ y) ^ y
+    let t2 = (x & 12) & 10
+    let t3 = x.wrapping_add(3).wrapping_add(4)
+    let t4 = (x | y) & x
+    let u = x ^ 5
+    let v = x ^ 5
+    t1 + t2 + t3 + t4 + (u ^ v)
+  }
+
+  fn copies(p: P, k: Int) -> P / {} = p.copy(a = p.a).copy(b = k).copy(c = p.c)
+  fn rebuild(p: P) -> P / {} = P(p.a, p.b, p.c)
+  fn panicky(x: Int, y: Int) -> Int / {} = (x + y) - y
+  fn fneg(f: Float) -> Float / {} = -(-f)
+  fn fself(f: Float) -> Bool / {} = f == f
+  fn fadd0(f: Float) -> Float / {} = f + 0.0
+
+  fn main() -> Int / {} {
+    let p = copies(P(1, 2, 3), 9)
+    let q = rebuild(p)
+    let nz = fadd0(-0.0).to_bits()
+    let nan = 0.0 / 0.0
+    let flags = (if fself(nan) { 1 } else { 0 }) + (if fneg(-0.0).to_bits() == (-0.0).to_bits() { 10 } else { 0 })
+    dag(1000, 77) + q.a + q.b + q.c + nz + flags + panicky(5, 6)
+  }
+  """
+
+fn find(v: iv.Verified, name: String) -> Result[ir.Func, String] / {} {
+  let fs = iv.program(v).functions
+  let mut i = 0
+  while i < fs.len {
+    if fs[i].name == name { return .Ok(fs[i]) }
+    i = i + 1
+  }
+  .Err("missing function ${name}")
+}
+
+fn count(f: ir.Func, op: String) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => b.code.for_each(i => if ir_text.opcode(i.op) == op { n = n + 1 }))
+  n
+}
+
+fn size(f: ir.Func) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => { n = n + b.code.len })
+  n
+}
+
+fn expect(v: iv.Verified, name: String, op: String, want: Int) -> Result[Unit, String] / {} {
+  let got = count(find(v, name)?, op)
+  if got != want { return .Err("${name}: expected ${want} x `${op}`, got ${got}") }
+  .Ok(unit)
+}
+
+fn optimized(c: ir_opt.Config, v: iv.Verified) -> Result[(iv.Verified, ir_opt.Stats), String] / Mut =
+  ir_opt.optimize_with_stats(c, v)
+
+fn run(v: iv.Verified) -> String / {IO, Async, Mut} = match (await ir_eval.eval_program(v)).result {
+  .Ok(x) => "ok:${ev.show_value(x)}", .Err(f) => "panic:${f.primary}"
+}
+
+pub fn test_aegraph_is_opt_in() -> Result[Unit, String] / Mut {
+  if ir_opt.default_config().enable_egraph { return .Err("default_config must keep the e-graph off") }
+  if !ir_opt.egraph_config().enable_egraph { return .Err("egraph_config must enable the e-graph") }
+  if ir_opt.egraph_config().copy(enable_egraph = false) != ir_opt.default_config() {
+    return .Err("egraph_config must differ from default_config only in enable_egraph")
+  }
+  let unopt = ir_source.lower("eg_default.keel", eg_src)?
+  let (base, st) = optimized(ir_opt.default_config(), unopt)?
+  if st.st_egraph_rewrites != 0 { return .Err("default pipeline ran the e-graph") }
+  let (again, _) = optimized(ir_opt.default_config(), unopt)?
+  if iv.digest(base) != iv.digest(again) { return .Err("default pipeline is not deterministic") }
+  .Ok(unit)
+}
+
+pub fn test_aegraph_collapses_pure_dag_and_copies() -> Result[Unit, String] / {IO, Async, Mut} {
+  let unopt = ir_source.lower("eg_collapse.keel", eg_src)?
+  let (base, _) = optimized(ir_opt.default_config(), unopt)?
+  let (eg, st) = optimized(ir_opt.egraph_config(), unopt)?
+  if st.st_egraph_rewrites < 8 { return .Err("expected >= 8 e-graph rewrites, got ${st.st_egraph_rewrites}") }
+  // Cancellation, absorption, constant reassociation and literal-insensitive CSE.
+  expect(eg, "dag", "binary \"^\"", 0)?
+  expect(eg, "dag", "binary \"|\"", 0)?
+  expect(eg, "dag", "binary \"&\"", 1)?
+  expect(eg, "dag", "int.wrapping_add", 1)?
+  expect(eg, "dag", "binary \"+\"", 3)?
+  if count(find(base, "dag")?, "binary \"^\"") < 3 { return .Err("default pipeline unexpectedly removed xors") }
+  // Redundant `.copy(...)` updates and identity record rebuilds.
+  expect(eg, "copies", "copy (b)", 1)?
+  expect(eg, "copies", "field.get c", 0)?
+  if size(find(eg, "copies")?) != 1 { return .Err("copies should reduce to one copy") }
+  expect(eg, "rebuild", "construct P", 0)?
+  if size(find(eg, "rebuild")?) != 0 { return .Err("rebuild should return its parameter") }
+  // Bit-exact Float double negation.
+  expect(eg, "fneg", "unary \"-\"", 0)?
+  ["dag", "copies", "rebuild", "fneg"].for_each(name => {
+    let a = size(need(find(base, name)))
+    let b = size(need(find(eg, name)))
+    if b >= a { panic("${name}: e-graph did not shrink the function (${a} -> ${b})") }
+  })
+  // Panic-bearing and IEEE-754 sensitive shapes are preserved exactly.
+  expect(eg, "panicky", "binary \"+\"", 1)?
+  expect(eg, "panicky", "binary \"-\"", 1)?
+  expect(eg, "fself", "binary \"==\"", 1)?
+  expect(eg, "fadd0", "binary \"+\"", 1)?
+  ["panicky", "fself", "fadd0"].for_each(name => {
+    if ir_text.dump_func(need(find(base, name))) != ir_text.dump_func(need(find(eg, name))) {
+      panic("${name}: e-graph changed a preserved function")
+    }
+  })
+  let r0 = await run(unopt)
+  let r1 = await run(base)
+  let r2 = await run(eg)
+  if r0 != "ok:3043" || r1 != r0 || r2 != r0 { return .Err("eval parity: unopt=${r0} default=${r1} egraph=${r2}") }
+  .Ok(unit)
+}
+
+fn need[T](x: Result[T, String]) -> T / {} = match x { .Ok(v) => v, .Err(e) => panic(e) }
+
+pub fn test_aegraph_preserves_panics() -> Result[Unit, String] / {IO, Async, Mut} {
+  let cases = [
+    "fn boom(x: Int, y: Int) -> Int / {} = (x + y) - y\nfn main() -> Int / {} = boom(9223372036854775807, 1)\n",
+    "fn sh(x: Int, n: Int) -> Int / {} = (x << n) ^ (x << n)\nfn main() -> Int / {} = sh(1, 64)\n",
+    "fn ti(f: Float) -> Int / {} = f.to_int() - f.to_int()\nfn main() -> Int / {} = ti(1.0e300)\n",
+    "fn dz(x: Int, y: Int) -> Int / {} = (x / y) ^ (x / y)\nfn main() -> Int / {} = dz(7, 0)\n",
+    "fn mn(x: Int) -> Int / {} = -(-x)\nfn main() -> Int / {} = mn(-9223372036854775807 - 1)\n",
+    // A value computed inside `recover` must not be reused after the handler join.
+    "fn rj(x: Int, y: Int) -> Int / {} {\n  let r = recover { x + y }\n  let base = match r { .Ok(v) => v, .Err(_) => 0 }\n  base + (x + y)\n}\nfn main() -> Int / {} = rj(1, 2) + rj(9223372036854775807, 1)\n"
+  ]
+  let mut k = 0
+  while k < cases.len {
+    let unopt = ir_source.lower("eg_panic_${k}.keel", cases[k])?
+    let (base, _) = optimized(ir_opt.default_config(), unopt)?
+    let (eg, _) = optimized(ir_opt.egraph_config(), unopt)?
+    let a = await run(unopt)
+    let b = await run(eg)
+    let d = await run(base)
+    if a.byte_len() < 6 || a.bytes()[0..<6] != b"panic:" { return .Err("case ${k}: expected a panic, got ${a}") }
+    if a != b || a != d { return .Err("case ${k}: panic not preserved: unopt=${a} default=${d} egraph=${b}") }
+    k = k + 1
+  }
+  // The recover join also stays valid and correct when nothing panics.
+  let ok_src = "fn rj(x: Int, y: Int) -> Int / {} {\n  let r = recover { x + y }\n  let base = match r { .Ok(v) => v, .Err(_) => 0 }\n  base + (x + y)\n}\nfn main() -> Int / {} = rj(1, 2)\n"
+  let unopt = ir_source.lower("eg_recover_ok.keel", ok_src)?
+  let (eg, _) = optimized(ir_opt.egraph_config(), unopt)?
+  let got = await run(eg)
+  if got != "ok:6" { return .Err("recover join: expected ok:6, got ${got}") }
+  .Ok(unit)
+}
+
+pub fn test_aegraph_z3_translation_validation() -> Result[Unit, String] / {IO, Mut} {
+  let req = match io.get_env("KEEL_REQUIRE_Z3") { .Ok(.Some("1")) => true, _ => false }
+  let z3 = match ov_z3.find_z3() {
+    .Ok(p) => p,
+    .Err(e) => if req { return .Err("KEEL_REQUIRE_Z3=1 but ${e}") } else { return .Ok(unit) }
+  }
+  let unopt = ir_source.lower("eg_z3.keel", eg_src)?
+  let (eg, _) = optimized(ir_opt.egraph_config(), unopt)?
+  let results = ov_z3.verify_program(z3, unopt, eg, 15, 8, true)?
+  let proved = MutList[String].new()
+  results.for_each(res => match res.fr_status {
+    .Unsat => proved.push(res.fr_func),
+    .Sat(m) => panic("e-graph rewrite of ${res.fr_func} is SAT: ${m}"),
+    .Unknown(u) => panic("e-graph rewrite of ${res.fr_func} is UNKNOWN: ${u}"),
+    .Skipped(_) => unit
+  })
+  let got = proved.snapshot()
+  let mut i = 0
+  let must = ["dag", "copies", "rebuild", "fneg"]
+  while i < must.len {
+    let mut seen = false
+    got.for_each(n => if n == must[i] { seen = true })
+    if !seen { return .Err("expected Z3 UNSAT proof for ${must[i]}, proved ${got.join(",")}") }
+    i = i + 1
+  }
+  // Negative control: an unsound cancellation must be falsified.
+  let good = ir_source.lower("eg_neg.keel", "fn f(x: Int, y: Int) -> Int / {} = (x ^ y) ^ y\nfn main() -> Int / {} = f(1, 2)\n")?
+  let bad = ir_source.lower("eg_neg.keel", "fn f(x: Int, y: Int) -> Int / {} = y\nfn main() -> Int / {} = f(1, 2)\n")?
+  let neg = ov_z3.verify_program(z3, good, bad, 15, 8, false)?
+  let mut sat = false
+  neg.for_each(res => match res.fr_status { .Sat(_) => sat = true, _ => unit })
+  if !sat { return .Err("Z3 failed to falsify (x ^ y) ^ y -> y") }
+  .Ok(unit)
+}
