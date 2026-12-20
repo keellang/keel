@@ -1,0 +1,717 @@
+package keel_compiler version "1.0.0"
+module ir.ir_aegraph
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_text
+import module support.diag
+
+// Opt-in acyclic e-graph ("aegraph", after Cranelift) over the pure SSA DAG of
+// one pure function. Blocks are visited in dominator-tree preorder.
+//
+// - Every value is an e-class. A global union-find alias map collapses a value
+//   onto an equal value that dominates it, so substitution is valid at every use.
+// - A dominator-scoped hashcons maps every known form of a class to its
+//   representative. Every block reachable from a recover handler starts an
+//   empty scope, so a value defined after a potential panic point is never
+//   reused on a path that went through the handler.
+// - Rewrites add only total forms (bitwise, wrapping, Bool, record and tuple
+//   operations). They saturate per instruction under a node cap, and the
+//   cheapest form is extracted. Constants are folded into node arguments so
+//   identical expressions over separate literal instructions share a class.
+// - Potentially panicking operations (checked arithmetic, shifts, division,
+//   `Float.to_int`, `Int` negation) are only hashconsed. A hit means an
+//   identical dominating operation has already succeeded on every path, so no
+//   panic is dropped or reordered. Calls and effects are never touched.
+// - Float rules are bit-exact only: `-(-x)` is a sign-bit involution. No other
+//   Float identity is applied (signed zero and NaN payloads are preserved).
+
+enum Arg { V(id: Int), K(lit: ir.Literal) }
+record ENode(op: ir.Opcode, ty: ir.IrTy, args: List[Arg])
+enum RW { Same(arg: Arg), Form(node: ENode) }
+enum Kind { Total, Partial, Opaque }
+
+record Ctx(schemas: List[(String, ir.Schema)], blocks: MutMap[Int, ir.Block],
+  children: MutMap[Int, List[Int]], barrier: MutSet[Int], types: MutMap[Int, ir.IrTy],
+  lits: MutMap[Int, ir.Literal], uf: MutMap[Int, Int], forms: MutMap[Int, List[ENode]],
+  cost: MutMap[Int, Int], scope: MutList[MutMap[String, Int]], fresh: MutList[Int],
+  count: MutList[Int], max_nodes: Int)
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v, .None => panic("missing definition in verified IR")
+}
+
+fn none[T](x: Option[T]) -> Bool / {} = match x { .None => true, .Some(_) => false }
+
+fn resolve(c: Ctx, id: Int) -> Int / {} {
+  let mut x = id
+  while c.uf.contains(x) { x = need(c.uf.get(x)) }
+  x
+}
+
+fn lit_ty(v: ir.Literal) -> ir.IrTy / {} = match v {
+  .LUnit => .TUnit, .LBool(_) => .TBool, .LInt(_) => .TInt, .LFloat(_) => .TFloat,
+  .LRune(_) => .TRune, .LString(_) => .TString, .LBytes(_) => .TBytes
+}
+
+// Literal text is exact: floats print their IEEE-754 bits, strings are quoted.
+fn arg_text(a: Arg) -> String / {} = match a {
+  .V(x) => "%${x}",
+  .K(v) => "#${ir_text.ty(lit_ty(v))}:${ir_text.opcode(.Lit(v))}"
+}
+
+fn lit_key(v: ir.Literal) -> String / {} = "lit:${arg_text(.K(v))}"
+
+fn node_key(n: ENode) -> String / {} {
+  let name = ir_text.opcode(n.op)
+  let args = n.args.map(a => arg_text(a)).join(",")
+  "${name.bytes().len}:${name}:${ir_text.ty(n.ty)}:${args}"
+}
+
+fn ty_of(c: Ctx, a: Arg) -> ir.IrTy / {} = match a {
+  .V(x) => need(c.types.get(x)), .K(v) => lit_ty(v)
+}
+
+fn arg(c: Ctx, id: Int) -> Arg / {} {
+  let x = resolve(c, id)
+  match c.lits.get(x) { .Some(v) => .K(v), .None => .V(x) }
+}
+
+fn forms(c: Ctx, a: Arg) -> List[ENode] / {} = match a {
+  .V(x) => match c.forms.get(x) { .Some(xs) => xs, .None => [] },
+  .K(_) => []
+}
+
+fn scalar(t: ir.IrTy) -> Bool / {} = t == ir.IrTy.TBool || t == ir.IrTy.TInt || t == ir.IrTy.TRune ||
+  t == ir.IrTy.TString || t == ir.IrTy.TUnit || t == ir.IrTy.TFloat || t == ir.IrTy.TBytes
+
+fn ordered(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TBool || t == ir.IrTy.TInt || t == ir.IrTy.TRune || t == ir.IrTy.TString
+
+fn comparison(op: String) -> Bool / {} = r.has(["==", "!=", "<", ">", "<=", ">="], op)
+
+fn inverse(op: String) -> Option[String] / {} = match op {
+  "==" => .Some("!="), "!=" => .Some("=="), "<" => .Some(">="),
+  "<=" => .Some(">"), ">" => .Some("<="), ">=" => .Some("<"), _ => .None
+}
+
+fn record_fields(c: Ctx, t: ir.IrTy) -> Option[List[ir.Field]] / {} = match t {
+  .TNominal(n, _) => match r.assoc(c.schemas, n) {
+    .Some(s) => match ir.schema_body(s) { .Record(fs) => .Some(fs), _ => .None },
+    .None => .None
+  },
+  _ => .None
+}
+
+fn is_record(c: Ctx, t: ir.IrTy) -> Bool / {} = match record_fields(c, t) { .Some(_) => true, .None => false }
+
+fn key_index(keys: List[String], k: String) -> Int / {} {
+  let mut j = 0
+  while j < keys.len {
+    if keys[j] == k { return j }
+    j = j + 1
+  }
+  -1
+}
+
+fn total_int_op(op: String) -> Bool / {} = r.has(["wrapping_add", "wrapping_sub", "wrapping_mul",
+  "wrapping_neg", "wrapping_shl", "wrapping_shr", "wrapping_ushr", "saturating_add", "saturating_sub",
+  "saturating_mul", "saturating_neg", "to_float", "to_bits", "checked_neg", "checked_add", "checked_sub",
+  "checked_mul", "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_ushr"], op)
+
+fn partial_int_op(op: String) -> Bool / {} =
+  r.has(["to_int", "wrapping_div", "wrapping_rem", "saturating_div", "to_string"], op)
+
+// Total nodes may be rewritten and materialized; partial nodes are hashconsed only.
+fn kind(c: Ctx, n: ENode) -> Kind / {} {
+  let ts = n.args.map(a => ty_of(c, a))
+  match n.op {
+    .Unary(op) if ts.len == 1 => {
+      let t = ts[0]
+      if (op == "!" && t == ir.IrTy.TBool) || (op == "~" && t == ir.IrTy.TInt) ||
+        (op == "-" && t == ir.IrTy.TFloat) { return .Total }
+      if op == "-" && t == ir.IrTy.TInt { return .Partial }
+      .Opaque
+    },
+    .Binary(op) if ts.len == 2 => {
+      let a = ts[0]
+      let b = ts[1]
+      if !scalar(a) || a != b { return .Opaque }
+      if comparison(op) { return .Total }
+      if a == ir.IrTy.TInt {
+        if r.has(["&", "|", "^"], op) { return .Total }
+        if r.has(["+", "-", "*", "/", "%", "<<", ">>", ">>>"], op) { return .Partial }
+      }
+      if a == ir.IrTy.TBool && (op == "&&" || op == "||") { return .Total }
+      if a == ir.IrTy.TFloat && r.has(["+", "-", "*", "/"], op) { return .Total }
+      .Opaque
+    },
+    .IntOp(op) => if total_int_op(op) { .Total } else if partial_int_op(op) { .Partial } else { .Opaque },
+    .StringOp(op) => if r.has(["empty", "from_string", "bytes", "byte_len", "concat", "len", "show",
+      "to_string"], op) { .Partial } else { .Opaque },
+    .TupleMake => .Total,
+    .TupleGet(_) if ts.len == 1 => .Total,
+    .Construct(_) => if is_record(c, n.ty) { .Total } else { .Opaque },
+    .FieldGet(_) if ts.len == 1 => if is_record(c, ts[0]) { .Total } else { .Opaque },
+    .Copy(_) if ts.len >= 1 => if is_record(c, n.ty) { .Total } else { .Opaque },
+    _ => .Opaque
+  }
+}
+
+fn commutative(c: Ctx, n: ENode) -> Bool / {} {
+  if n.args.len != 2 { return false }
+  let t = ty_of(c, n.args[0])
+  match n.op {
+    .Binary(op) => (t == ir.IrTy.TInt && r.has(["+", "*", "&", "|", "^"], op)) ||
+      (t == ir.IrTy.TBool && (op == "&&" || op == "||")) ||
+      ((op == "==" || op == "!=") && scalar(t) && t != ir.IrTy.TUnit && t != ir.IrTy.TFloat),
+    .IntOp(op) => r.has(["checked_add", "checked_mul", "wrapping_add", "wrapping_mul",
+      "saturating_add", "saturating_mul"], op),
+    _ => false
+  }
+}
+
+fn arg_lt(a: Arg, b: Arg) -> Bool / {} = match (a, b) {
+  (.V(x), .V(y)) => x < y, (.V(_), .K(_)) => true, (.K(_), .V(_)) => false,
+  (.K(_), .K(_)) => arg_text(a) < arg_text(b)
+}
+
+fn canon(c: Ctx, n: ENode) -> ENode / {} =
+  if commutative(c, n) && arg_lt(n.args[1], n.args[0]) { n.copy(args = [n.args[1], n.args[0]]) } else { n }
+
+// ---- Rewrite rules -------------------------------------------------------
+
+fn fam(n: ENode) -> String / {} {
+  if n.ty != ir.IrTy.TInt || n.args.len != 2 { return "" }
+  match n.op {
+    .Binary("&") => "and", .Binary("|") => "or", .Binary("^") => "xor",
+    .IntOp("wrapping_add") => "add", .IntOp("wrapping_sub") => "sub", .IntOp("wrapping_mul") => "mul",
+    _ => ""
+  }
+}
+
+fn fam_op(f: String) -> ir.Opcode / {} = match f {
+  "and" => .Binary("&"), "or" => .Binary("|"), "xor" => .Binary("^"),
+  "add" => .IntOp("wrapping_add"), "sub" => .IntOp("wrapping_sub"), _ => .IntOp("wrapping_mul")
+}
+
+fn fold(f: String, x: Int, y: Int) -> Int / {} = match f {
+  "and" => x & y, "or" => x | y, "xor" => x ^ y, "add" => x.wrapping_add(y),
+  "sub" => x.wrapping_sub(y), _ => x.wrapping_mul(y)
+}
+
+fn int_of(a: Arg) -> Option[Int] / {} = match a { .K(.LInt(n)) => .Some(n), _ => .None }
+fn is_int(a: Arg, n: Int) -> Bool / {} = match a { .K(.LInt(m)) => m == n, _ => false }
+fn kint(n: Int) -> Arg / {} = .K(.LInt(n))
+fn kbool(b: Bool) -> Arg / {} = .K(.LBool(b))
+
+fn int_form(f: String, x: Arg, y: Arg) -> RW / {} = .Form(ENode(fam_op(f), .TInt, [x, y]))
+
+// Two's-complement Int64 identities over total operators only.
+fn int_rules(c: Ctx, n: ENode, f: String, out: MutList[RW]) -> Unit / Mut {
+  let a = n.args[0]
+  let b = n.args[1]
+  match (int_of(a), int_of(b)) {
+    (.Some(x), .Some(y)) => {
+      out.push(.Same(kint(fold(f, x, y))))
+      return unit
+    },
+    _ => unit
+  }
+  if a == b {
+    if f == "and" || f == "or" { out.push(.Same(a)) }
+    if f == "xor" || f == "sub" { out.push(.Same(kint(0))) }
+  }
+  match f {
+    "and" => {
+      if is_int(a, 0) || is_int(b, 0) { out.push(.Same(kint(0))) }
+      if is_int(b, -1) { out.push(.Same(a)) }
+      if is_int(a, -1) { out.push(.Same(b)) }
+    },
+    "or" => {
+      if is_int(a, -1) || is_int(b, -1) { out.push(.Same(kint(-1))) }
+      if is_int(b, 0) { out.push(.Same(a)) }
+      if is_int(a, 0) { out.push(.Same(b)) }
+    },
+    "mul" => {
+      if is_int(a, 0) || is_int(b, 0) { out.push(.Same(kint(0))) }
+      if is_int(b, 1) { out.push(.Same(a)) }
+      if is_int(a, 1) { out.push(.Same(b)) }
+    },
+    "sub" => {
+      if is_int(b, 0) { out.push(.Same(a)) }
+      forms(c, a).for_each(m => if fam(m) == "add" {
+        if m.args[1] == b { out.push(.Same(m.args[0])) }
+        if m.args[0] == b { out.push(.Same(m.args[1])) }
+      })
+      forms(c, b).for_each(m => if fam(m) == "sub" && m.args[0] == a { out.push(.Same(m.args[1])) })
+      // x - k == x + (-k) in wrapping arithmetic; exposes constant reassociation.
+      match int_of(b) { .Some(y) => out.push(int_form("add", a, kint(y.wrapping_neg()))), .None => unit }
+      return unit
+    },
+    _ => {
+      if is_int(b, 0) { out.push(.Same(a)) }
+      if is_int(a, 0) { out.push(.Same(b)) }
+    }
+  }
+  pair_rules(c, f, a, b, out)
+  pair_rules(c, f, b, a, out)
+}
+
+// `p OP q` where OP is commutative and associative, matching every form of `p`.
+fn pair_rules(c: Ctx, f: String, p: Arg, q: Arg, out: MutList[RW]) -> Unit / Mut {
+  forms(c, p).for_each(m => {
+    let g = fam(m)
+    if g != "" {
+      let x = m.args[0]
+      let y = m.args[1]
+      if g == f {
+        if f == "xor" {
+          if y == q { out.push(.Same(x)) }
+          if x == q { out.push(.Same(y)) }
+        }
+        if (f == "and" || f == "or") && (x == q || y == q) { out.push(.Same(p)) }
+        match (int_of(q), int_of(y), int_of(x)) {
+          (.Some(k2), .Some(k1), _) => out.push(int_form(f, x, kint(fold(f, k1, k2)))),
+          (.Some(k2), .None, .Some(k1)) => out.push(int_form(f, y, kint(fold(f, k1, k2)))),
+          _ => unit
+        }
+      }
+      if f == "add" && g == "sub" && y == q { out.push(.Same(x)) }
+      if (f == "and" && g == "or") || (f == "or" && g == "and") {
+        if x == q || y == q { out.push(.Same(q)) }
+      }
+    }
+  })
+}
+
+fn involution(op: ir.Opcode) -> Bool / {} = match op {
+  .Unary("~") => true, .Unary("!") => true, .Unary("-") => true, .IntOp("wrapping_neg") => true,
+  _ => false
+}
+
+// Unary "-" reaches here only for Float operands (Int negation is partial).
+fn unary_rules(c: Ctx, n: ENode, out: MutList[RW]) -> Unit / Mut {
+  let a = n.args[0]
+  match (n.op, a) {
+    (.Unary("~"), .K(.LInt(x))) => out.push(.Same(kint(~x))),
+    (.Unary("!"), .K(.LBool(x))) => out.push(.Same(kbool(!x))),
+    (.Unary("-"), .K(.LFloat(bits))) => out.push(.Same(.K(.LFloat(bits ^ 0x8000_0000_0000_0000)))),
+    (.IntOp("wrapping_neg"), .K(.LInt(x))) => out.push(.Same(kint(x.wrapping_neg()))),
+    _ => unit
+  }
+  forms(c, a).for_each(m => {
+    if involution(n.op) && m.op == n.op && m.ty == n.ty && m.args.len == 1 { out.push(.Same(m.args[0])) }
+    match (n.op, m.op) {
+      (.Unary("!"), .Binary(cmp)) if m.args.len == 2 && ordered(ty_of(c, m.args[0])) => match inverse(cmp) {
+        .Some(inv) => out.push(.Form(ENode(.Binary(inv), .TBool, m.args))), .None => unit
+      },
+      _ => unit
+    }
+  })
+}
+
+fn bool_rules(c: Ctx, n: ENode, op: String, out: MutList[RW]) -> Unit / Mut {
+  let a = n.args[0]
+  let b = n.args[1]
+  let id = op == "&&"
+  if a == b { out.push(.Same(a)) }
+  match (a, b) {
+    (.K(.LBool(x)), _) => out.push(if x == id { .Same(b) } else { .Same(kbool(x)) }),
+    (_, .K(.LBool(y))) => out.push(if y == id { .Same(a) } else { .Same(kbool(y)) }),
+    _ => unit
+  }
+  // a && !a == false and a || !a == true.
+  forms(c, b).for_each(m => if m.op == ir.Opcode.Unary("!") && m.args[0] == a { out.push(.Same(kbool(!id))) })
+  forms(c, a).for_each(m => if m.op == ir.Opcode.Unary("!") && m.args[0] == b { out.push(.Same(kbool(!id))) })
+}
+
+// Reflexive comparisons are folded only for non-Float scalars (NaN != NaN).
+fn compare_rules(c: Ctx, n: ENode, op: String, out: MutList[RW]) -> Unit / Mut {
+  let a = n.args[0]
+  let b = n.args[1]
+  if a == b && ty_of(c, a) != ir.IrTy.TFloat { out.push(.Same(kbool(op == "==" || op == "<=" || op == ">="))) }
+  match (a, b) {
+    (.K(.LInt(x)), .K(.LInt(y))) => {
+      let v = match op { "==" => x == y, "!=" => x != y, "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y }
+      out.push(.Same(kbool(v)))
+    },
+    _ => unit
+  }
+}
+
+fn sources(c: Ctx, a: Arg, want: ir.Opcode) -> List[Arg] / {} = List[Arg].build { out =>
+  forms(c, a).for_each(m => if m.op == want && m.args.len == 1 { out.push(m.args[0]) })
+}
+
+// `T(s.f0, s.f1, ...)` or `(t.0, t.1, ...)` rebuilds an existing value of the same type.
+fn rebuilt(c: Ctx, n: ENode, wants: List[ir.Opcode]) -> Option[Arg] / {} {
+  if n.args.len == 0 || n.args.len != wants.len { return .None }
+  let cands = sources(c, n.args[0], wants[0])
+  let mut i = 0
+  while i < cands.len {
+    let s = cands[i]
+    let mut ok = r.same_ty(ty_of(c, s), n.ty)
+    let mut j = 1
+    while ok && j < n.args.len {
+      ok = r.has(sources(c, n.args[j], wants[j]), s)
+      j = j + 1
+    }
+    if ok { return .Some(s) }
+    i = i + 1
+  }
+  .None
+}
+
+fn field_rules(c: Ctx, n: ENode, f: String, out: MutList[RW]) -> Unit / Mut {
+  let a = n.args[0]
+  let fs = match record_fields(c, ty_of(c, a)) { .Some(xs) => xs, .None => return unit }
+  forms(c, a).for_each(m => match m.op {
+    .Construct(_) if m.args.len == fs.len => {
+      let k = key_index(fs.map(x => x.field), f)
+      if k >= 0 { out.push(.Same(m.args[k])) }
+    },
+    .Copy(keys) => {
+      let k = key_index(keys, f)
+      if k >= 0 { out.push(.Same(m.args[k + 1])) }
+      else if r.same_ty(ty_of(c, m.args[0]), ty_of(c, a)) { out.push(.Form(n.copy(args = [m.args[0]]))) }
+    },
+    _ => unit
+  })
+}
+
+fn copy_rules(c: Ctx, n: ENode, keys: List[String], out: MutList[RW]) -> Unit / Mut {
+  let s = n.args[0]
+  if !r.same_ty(ty_of(c, s), n.ty) { return unit }
+  if keys.len == 0 {
+    out.push(.Same(s))
+    return unit
+  }
+  // Drop updates that write back the value just read from the same source.
+  let kept_keys = MutList[String].new()
+  let kept_vals = MutList[Arg].new()
+  let mut j = 0
+  while j < keys.len {
+    let v = n.args[j + 1]
+    if !r.has(sources(c, v, .FieldGet(keys[j])), s) {
+      kept_keys.push(keys[j])
+      kept_vals.push(v)
+    }
+    j = j + 1
+  }
+  if kept_keys.len == 0 {
+    out.push(.Same(s))
+    return unit
+  }
+  if kept_keys.len < keys.len {
+    out.push(.Form(ENode(.Copy(kept_keys.snapshot()), n.ty, r.concat([s], kept_vals.snapshot()))))
+  }
+  let fs = match record_fields(c, n.ty) { .Some(xs) => xs, .None => return unit }
+  forms(c, s).for_each(m => match m.op {
+    .Copy(inner) if r.same_ty(ty_of(c, m.args[0]), n.ty) => {
+      let mk = MutList[String].new()
+      let mv = MutList[Arg].new()
+      let mut k = 0
+      while k < inner.len {
+        mk.push(inner[k])
+        let o = key_index(keys, inner[k])
+        mv.push(if o >= 0 { n.args[o + 1] } else { m.args[k + 1] })
+        k = k + 1
+      }
+      k = 0
+      while k < keys.len {
+        if key_index(inner, keys[k]) < 0 {
+          mk.push(keys[k])
+          mv.push(n.args[k + 1])
+        }
+        k = k + 1
+      }
+      out.push(.Form(ENode(.Copy(mk.snapshot()), n.ty, r.concat([m.args[0]], mv.snapshot()))))
+    },
+    .Construct(name) if m.args.len == fs.len && r.same_ty(m.ty, n.ty) => {
+      let xs = List[Arg].build { o =>
+        let mut k = 0
+        while k < fs.len {
+          let at = key_index(keys, fs[k].field)
+          o.push(if at >= 0 { n.args[at + 1] } else { m.args[k] })
+          k = k + 1
+        }
+      }
+      out.push(.Form(ENode(.Construct(name), n.ty, xs)))
+    },
+    _ => unit
+  })
+}
+
+fn struct_rules(c: Ctx, n: ENode, out: MutList[RW]) -> Unit / Mut {
+  match n.op {
+    .TupleGet(k) => forms(c, n.args[0]).for_each(m =>
+      if m.op == ir.Opcode.TupleMake && k >= 0 && k < m.args.len { out.push(.Same(m.args[k])) }),
+    .TupleMake => {
+      let wants = List[ir.Opcode].build { o =>
+        let mut k = 0
+        while k < n.args.len {
+          o.push(.TupleGet(k))
+          k = k + 1
+        }
+      }
+      match rebuilt(c, n, wants) { .Some(t) => out.push(.Same(t)), .None => unit }
+    },
+    .Construct(_) => match record_fields(c, n.ty) {
+      .Some(fs) => match rebuilt(c, n, fs.map(x => ir.Opcode.FieldGet(x.field))) {
+        .Some(t) => out.push(.Same(t)), .None => unit
+      },
+      .None => unit
+    },
+    .FieldGet(f) => field_rules(c, n, f, out),
+    .Copy(keys) => copy_rules(c, n, keys, out),
+    _ => unit
+  }
+}
+
+fn rules(c: Ctx, n: ENode) -> List[RW] / Mut {
+  let out = MutList[RW].new()
+  let f = fam(n)
+  if f != "" {
+    int_rules(c, n, f, out)
+  } else {
+    match n.op {
+      .Unary(_) if n.args.len == 1 => unary_rules(c, n, out),
+      .IntOp("wrapping_neg") if n.args.len == 1 => unary_rules(c, n, out),
+      .Binary(op) if n.args.len == 2 && (op == "&&" || op == "||") && n.ty == ir.IrTy.TBool =>
+        bool_rules(c, n, op, out),
+      .Binary(op) if n.args.len == 2 && comparison(op) => compare_rules(c, n, op, out),
+      _ => struct_rules(c, n, out)
+    }
+  }
+  out.snapshot()
+}
+
+// ---- Extraction and elaboration ------------------------------------------
+
+fn weight(n: ENode) -> Int / {} = match n.op {
+  .TupleMake => 1 + n.args.len, .Construct(_) => 1 + n.args.len, .Copy(_) => 1 + n.args.len,
+  _ => 1
+}
+
+fn cost_of(c: Ctx, n: ENode) -> Int / {} {
+  let mut sum = weight(n)
+  let mut j = 0
+  while j < n.args.len {
+    match n.args[j] {
+      .V(x) => sum = sum.saturating_add(match c.cost.get(x) { .Some(k) => k, .None => 0 }),
+      .K(_) => unit
+    }
+    j = j + 1
+  }
+  if sum > 1000000 { 1000000 } else { sum }
+}
+
+fn top(c: Ctx) -> MutMap[String, Int] / {} = c.scope[c.scope.len - 1]
+
+fn bump(c: Ctx) -> Unit / Mut = c.count.set(0, c.count[0] + 1)
+
+fn alias(c: Ctx, dst: Int, x: Int) -> Unit / Mut {
+  ignore(c.uf.insert(dst, x))
+  bump(c)
+}
+
+fn register(c: Ctx, keys: MutList[String], k: String, id: Int) -> Unit / Mut {
+  let m = top(c)
+  if !m.contains(k) {
+    ignore(m.insert(k, id))
+    keys.push(k)
+  }
+}
+
+fn define_lit(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr) -> Unit / Mut {
+  match i.op {
+    .Lit(v) => {
+      ignore(c.lits.insert(i.dst, v))
+      register(c, keys, lit_key(v), i.dst)
+    },
+    _ => unit
+  }
+  ignore(c.types.insert(i.dst, i.ty))
+  out.push(i)
+}
+
+fn lit_id(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], v: ir.Literal, at: diag.Span) -> Int / Mut {
+  match top(c).get(lit_key(v)) { .Some(x) => return x, .None => unit }
+  let x = c.fresh[0]
+  c.fresh.set(0, x + 1)
+  define_lit(c, out, keys, ir.Instr(x, lit_ty(v), .Lit(v), [], at))
+  x
+}
+
+fn accept(c: Ctx, a: Arg, i: ir.Instr) -> Bool / {} = match a {
+  .V(x) => x != i.dst && r.same_ty(need(c.types.get(x)), i.ty),
+  .K(v) => r.same_ty(lit_ty(v), i.ty)
+}
+
+fn saturate(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], i: ir.Instr, n0: ENode) -> Unit / Mut {
+  let cands = MutList[ENode].new()
+  let seen = MutSet[String].new()
+  cands.push(n0)
+  ignore(seen.insert(node_key(n0)))
+  let mut hit: Option[Arg] = .None
+  let mut idx = 0
+  while idx < cands.len && none(hit) {
+    let n = cands[idx]
+    match top(c).get(node_key(n)) {
+      .Some(x) if accept(c, .V(x), i) => hit = .Some(.V(x)),
+      _ => {
+        let rws = rules(c, n)
+        let mut j = 0
+        while j < rws.len && none(hit) {
+          match rws[j] {
+            .Same(a) => if accept(c, a, i) { hit = .Some(a) },
+            .Form(m) => {
+              let m2 = canon(c, m)
+              if cands.len < c.max_nodes && seen.insert(node_key(m2)) { cands.push(m2) }
+            }
+          }
+          j = j + 1
+        }
+      }
+    }
+    idx = idx + 1
+  }
+  match hit {
+    .Some(.V(x)) => {
+      alias(c, i.dst, x)
+      return unit
+    },
+    .Some(.K(v)) => {
+      match top(c).get(lit_key(v)) {
+        .Some(x) => alias(c, i.dst, x),
+        .None => {
+          define_lit(c, out, keys, ir.Instr(i.dst, lit_ty(v), .Lit(v), [], i.at))
+          bump(c)
+        }
+      }
+      return unit
+    },
+    .None => unit
+  }
+  let all = cands.snapshot()
+  let mut best = 0
+  let mut best_cost = cost_of(c, all[0])
+  let mut k = 1
+  while k < all.len {
+    let ck = cost_of(c, all[k])
+    if ck < best_cost {
+      best = k
+      best_cost = ck
+    }
+    k = k + 1
+  }
+  if best == 0 {
+    out.push(i)
+  } else {
+    let n = all[best]
+    let ids = MutList[Int].new()
+    let mut j = 0
+    while j < n.args.len {
+      match n.args[j] { .V(x) => ids.push(x), .K(v) => ids.push(lit_id(c, out, keys, v, i.at)) }
+      j = j + 1
+    }
+    out.push(ir.Instr(i.dst, i.ty, n.op, ids.snapshot(), i.at))
+    bump(c)
+  }
+  ignore(c.cost.insert(i.dst, best_cost))
+  all.for_each(n => register(c, keys, node_key(n), i.dst))
+  ignore(c.forms.insert(i.dst, all))
+}
+
+fn step(c: Ctx, out: MutList[ir.Instr], keys: MutList[String], raw: ir.Instr) -> Unit / Mut {
+  let i = raw.copy(args = raw.args.map(x => resolve(c, x)))
+  match i.op {
+    .Lit(v) if r.same_ty(i.ty, lit_ty(v)) => {
+      match top(c).get(lit_key(v)) {
+        .Some(x) => alias(c, i.dst, x),
+        .None => define_lit(c, out, keys, i)
+      }
+      return unit
+    },
+    _ => unit
+  }
+  let n0 = canon(c, ENode(i.op, i.ty, i.args.map(x => arg(c, x))))
+  match kind(c, n0) {
+    .Opaque => out.push(i),
+    .Partial => {
+      let k = node_key(n0)
+      match top(c).get(k) {
+        .Some(x) => alias(c, i.dst, x),
+        .None => {
+          register(c, keys, k, i.dst)
+          ignore(c.cost.insert(i.dst, cost_of(c, n0)))
+          out.push(i)
+        }
+      }
+    },
+    .Total => saturate(c, out, keys, i, n0)
+  }
+}
+
+fn edge(c: Ctx, e: ir.Edge) -> ir.Edge / {} = ir.Edge(e.label, e.args.map(x => resolve(c, x)))
+
+fn subst_term(c: Ctx, t: ir.Terminator) -> ir.Terminator / {} = match t {
+  .Goto(e) => .Goto(edge(c, e)),
+  .Branch(x, a, b) => .Branch(resolve(c, x), edge(c, a), edge(c, b)),
+  .SwitchTag(v, cs, e) => .SwitchTag(resolve(c, v), cs.map(p => (p.0, edge(c, p.1))), edge(c, e)),
+  .Return(x) => .Return(resolve(c, x)), .TailSelf(xs) => .TailSelf(xs.map(x => resolve(c, x))),
+  .Unreachable => .Unreachable
+}
+
+fn visit(c: Ctx, id: Int) -> Unit / Mut {
+  let b = need(c.blocks.get(id))
+  let handler = c.barrier.contains(id)
+  if handler { c.scope.push(MutMap[String, Int].new()) }
+  let keys = MutList[String].new()
+  let out = MutList[ir.Instr].new()
+  b.code.for_each(i => step(c, out, keys, i))
+  ignore(c.blocks.insert(id, b.copy(code = out.snapshot(), term = subst_term(c, b.term))))
+  match c.children.get(id) {
+    .Some(xs) => xs.for_each(x => visit(c, x)), .None => unit
+  }
+  keys.snapshot().for_each(k => ignore(top(c).remove(k)))
+  if handler { ignore(c.scope.pop()) }
+}
+
+// Rewrites one pure function. `order` lists the reachable blocks (entry first),
+// `children` is the dominator tree and `barrier` the blocks reachable from a
+// recover handler, each of which starts an empty hashcons scope.
+// Returns the function and the number of rewrites; zero leaves `f` untouched.
+pub fn run(schemas: List[(String, ir.Schema)], f: ir.Func, order: List[Int],
+    children: MutMap[Int, List[Int]], barrier: MutSet[Int], max_nodes: Int) -> (ir.Func, Int) / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  let types = MutMap[Int, ir.IrTy].new()
+  let fresh = MutList[Int].new()
+  fresh.push(0)
+  f.blocks.for_each(b => {
+    ignore(blocks.insert(b.label, b))
+    b.params.for_each(p => {
+      ignore(types.insert(p.0, p.1))
+      if p.0 >= fresh[0] { fresh.set(0, p.0 + 1) }
+    })
+    b.code.for_each(i => {
+      ignore(types.insert(i.dst, i.ty))
+      if i.dst >= fresh[0] { fresh.set(0, i.dst + 1) }
+    })
+  })
+  let scope = MutList[MutMap[String, Int]].new()
+  scope.push(MutMap[String, Int].new())
+  let count = MutList[Int].new()
+  count.push(0)
+  let c = Ctx(schemas, blocks, children, barrier, types, MutMap[Int, ir.Literal].new(),
+    MutMap[Int, Int].new(), MutMap[Int, List[ENode]].new(), MutMap[Int, Int].new(), scope, fresh,
+    count, if max_nodes < 1 { 1 } else { max_nodes })
+  visit(c, f.entry)
+  if count[0] == 0 { return (f, 0) }
+  let bs = order.map(id => {
+    let b = need(c.blocks.get(id))
+    b.copy(code = b.code.map(i => i.copy(args = i.args.map(x => resolve(c, x)))), term = subst_term(c, b.term))
+  })
+  (f.copy(blocks = bs), count[0])
+}
