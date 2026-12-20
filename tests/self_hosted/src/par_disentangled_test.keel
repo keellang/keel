@@ -1,0 +1,266 @@
+import package keel_compiler module ir.ir_source
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module wasm.wasm_compile as wc
+import package keel_compiler module wasm.wasm_runtime as wr
+
+record ParGraphNode(tag: String, items: List[Int], score: Int)
+
+fn make_range(n: Int) -> List[Int] / {} =
+  List[Int].build { out =>
+    let mut i = 0
+    while i < n {
+      out.push(i)
+      i = i + 1
+    }
+  }
+
+fn nonassoc_step(a: Int, b: Int) -> Int / {} =
+  ((a * 131) - b + 17) % 1000000007
+
+fn ref_reduce_range(xs: List[Int], start: Int, count: Int) -> Int / {} {
+  if count == 1 { return xs[start] }
+  let half = count / 2
+  let left = ref_reduce_range(xs, start, half)
+  let right = ref_reduce_range(xs, start + half, count - half)
+  nonassoc_step(left, right)
+}
+
+pub fn test_par_map_deep_data_and_nested() -> Result[Unit, String] / {} {
+  let xs = make_range(220)
+  let prefix = "node"
+  let mapped = par.map(xs, x => {
+    // Nested par.map + par.reduce inside outer multi-core par.map worker
+    let inner_in = make_range(72)
+    let inner_mapped = par.map(inner_in, y => (x + y) * 2 + 1)
+    let inner_sum = match par.reduce(inner_mapped, (a, b) => a + b) {
+      .Some(s) => s,
+      .None => -1
+    }
+    // Churn worker nursery with transient strings and tuples
+    let mut k = 0
+    let mut acc = inner_sum
+    while k < 12 {
+      let tmp = "${prefix}-garbage-${x}-${k}"
+      acc = acc + tmp.byte_len()
+      k = k + 1
+    }
+    ParGraphNode("${prefix}#${x}", [x, x + 1, inner_sum], acc)
+  })
+  if mapped.len != 220 {
+    return .Err("expected 220 mapped nodes, got ${mapped.len}")
+  }
+  let mut i = 0
+  while i < 220 {
+    let n = mapped[i]
+    let want_tag = "node#${i}"
+    if n.tag != want_tag {
+      return .Err("tag mismatch at ${i}: got ${n.tag}, want ${want_tag}")
+    }
+    // sum_{y=0..71} ((i + y)*2 + 1) = 72*(2*i + 1) + 2*(71*72/2) = 144*i + 72 + 5112 = 144*i + 5184
+    let want_inner = 144 * i + 5184
+    if n.items != [i, i + 1, want_inner] {
+      return .Err("items mismatch at ${i}")
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn test_par_reduce_non_associative_parity() -> Result[Unit, String] / {} {
+  // Odd prime length >= 64 forces asymmetric split_at(count/2) across multi-core worker leaves + top tree
+  let xs = par.map(make_range(311), i => (i * 37 + 11) % 997)
+  let got = match par.reduce(xs, (a, b) => nonassoc_step(a, b)) {
+    .Some(v) => v,
+    .None => return .Err("expected Some from par.reduce(311)")
+  }
+  let want = ref_reduce_range(xs, 0, xs.len)
+  if got != want {
+    return .Err("non-associative par.reduce mismatch: got ${got}, want ${want}")
+  }
+  match par.reduce(List[Int].build { _ => unit }, (a, b) => a + b) {
+    .None => unit,
+    .Some(_) => return .Err("empty par.reduce must return None")
+  }
+  match par.reduce([42], (a, b) => a + b) {
+    .Some(42) => unit,
+    _ => return .Err("singleton par.reduce must return Some(42)")
+  }
+  .Ok(unit)
+}
+
+pub fn test_par_mutex_atomic_and_reentrancy() -> Result[Unit, String] / {} {
+  let shared_mtx = Mutex[(String, Int)].new(("seed", 500))
+  let shared_atom = Atomic[Int].new(23)
+  let shared_flag = Atomic[Bool].new(true)
+  let xs = make_range(256)
+
+  let out = par.map(xs, x => {
+    let base = shared_mtx.with_lock { g =>
+      let (lbl, num) = g.get()
+      lbl.byte_len() + num
+    }
+    let extra = if shared_flag.load() { shared_atom.load() } else { 0 }
+    base + extra + x
+  })
+  if out.len != 256 {
+    return .Err("mutex+atomic par.map len mismatch")
+  }
+  let mut i = 0
+  while i < 256 {
+    // "seed".byte_len() (4) + 500 + 23 + i = 527 + i
+    if out[i] != 527 + i {
+      return .Err("mutex+atomic par.map mismatch at ${i}")
+    }
+    i = i + 1
+  }
+
+  // Same-worker re-entrancy on worker-local Mutex must deterministically panic "mutex already locked"
+  let reentrant_worker = recover {
+    par.map(xs, x => {
+      let lm = Mutex[Int].new(x)
+      if x == 73 {
+        lm.with_lock { _ => lm.with_lock { g2 => g2.get() } }
+      } else {
+        lm.with_lock { g => g.get() + 1 }
+      }
+    }).len
+  }
+  match reentrant_worker {
+    .Err(f) => if f.primary != "mutex already locked" {
+      return .Err("expected 'mutex already locked', got '${f.primary}'")
+    },
+    .Ok(_) => return .Err("expected same-worker re-entrancy panic")
+  }
+
+  // Parent holding shared_mtx while invoking par.map that touches shared_mtx must panic, never deadlock
+  let parent_held = recover {
+    shared_mtx.with_lock { _ =>
+      par.map(xs, x => shared_mtx.with_lock { g2 => g2.get().1 + x }).len
+    }
+  }
+  match parent_held {
+    .Err(f) => if f.primary != "mutex already locked" {
+      return .Err("expected parent-held 'mutex already locked', got '${f.primary}'")
+    },
+    .Ok(_) => return .Err("expected parent-held mutex panic")
+  }
+  .Ok(unit)
+}
+
+pub fn test_par_deterministic_panic_ordering() -> Result[Unit, String] / {} {
+  let xs = make_range(192)
+  let r_map = recover {
+    par.map(xs, x => {
+      if x == 41 || x == 42 || x == 79 || x == 155 {
+        panic("par-map-fail-${x}")
+      }
+      x * 2
+    }).len
+  }
+  match r_map {
+    .Err(f) => if f.primary != "par-map-fail-41" {
+      return .Err("expected earliest index panic 'par-map-fail-41', got '${f.primary}'")
+    },
+    .Ok(_) => return .Err("expected par.map panic")
+  }
+
+  // 128 elements: leaf0=[0..3]->6, leaf1=[4..7]->22, combine(leaf0, leaf1) sees (6, 22) -> panics "combine-0-1",
+  // while leaf2=[8..11] sees (8, 9) -> panics "leaf-2"! Leftmost-postorder MUST report "combine-0-1"!
+  let r_red = recover {
+    match par.reduce(make_range(128), (a, b) => {
+      if a == 6 && b == 22 { panic("combine-0-1") }
+      if a == 8 && b == 9 { panic("leaf-2") }
+      a + b
+    }) {
+      .Some(v) => v,
+      .None => 0
+    }
+  }
+  match r_red {
+    .Err(f) => if f.primary != "combine-0-1" {
+      return .Err("expected leftmost-postorder 'combine-0-1', got '${f.primary}'")
+    },
+    .Ok(_) => return .Err("expected par.reduce panic")
+  }
+  .Ok(unit)
+}
+
+pub fn test_par_three_engine_parity() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn range(n: Int) -> List[Int] / {} = List[Int].build { out =>",
+    "  let mut i = 0",
+    "  while i < n { out.push(i); i = i + 1 }",
+    "}",
+    "fn step(a: Int, b: Int) -> Int / {} = ((a * 73) - b + 19) % 1000003",
+    "fn compute() -> (Int, String, String) / {} {",
+    "  let m = Mutex[Int].new(100)",
+    "  let a = Atomic[Int].new(7)",
+    "  let xs = range(150)",
+    "  let mapped = par.map(xs, x => m.with_lock { g => g.get() + a.load() + x })",
+    "  let red = match par.reduce(mapped, (u, v) => step(u, v)) { .Some(v) => v, .None => -1 }",
+    "  let p1 = match recover { par.map(xs, x => if x == 29 || x == 88 { panic(\"m:\".concat(x.to_string())) } else { x }).len } {",
+    "    .Err(f) => f.primary, .Ok(_) => \"ok\"",
+    "  }",
+    "  let p2 = match recover {",
+    "    match par.reduce(range(128), (u, v) => {",
+    "      if u == 6 && v == 22 { panic(\"c01\") }",
+    "      if u == 8 && v == 9 { panic(\"l2\") }",
+    "      u + v",
+    "    }) { .Some(z) => z, .None => 0 }",
+    "  } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  (red, p1, p2)",
+    "}",
+    "fn main() -> (Int, String, String) / {} = compute()",
+    ""
+  ].join("\n")
+
+  let verified = match ir_source.lower("par_diff.keel", src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let eval_res = await ir_eval.eval_program(verified)
+  let eval_str = match eval_res.result {
+    .Ok(v) => ev.show_value(v),
+    .Err(_) => return .Err("ir_eval trapped unexpectedly")
+  }
+  let wasm_bytes = match wc.compile(verified) {
+    .Ok(b) => b,
+    .Err(e) => return .Err("wasm compile failed: ${e}")
+  }
+  let vm_str = match wr.run_bytes_cli(wasm_bytes, .None, [], true) {
+    .CliOk(_, _, v_str, _) => v_str,
+    .CliPanic(_, _) => return .Err("wasm_vm trapped unexpectedly")
+  }
+
+  // Compute exact same tuple natively in multi-core mode right here
+  let m_nat = Mutex[Int].new(100)
+  let a_nat = Atomic[Int].new(7)
+  let xs_nat = make_range(150)
+  let mapped_nat = par.map(xs_nat, x => m_nat.with_lock { g => g.get() + a_nat.load() + x })
+  let red_nat = match par.reduce(mapped_nat, (u, v) => ((u * 73) - v + 19) % 1000003) {
+    .Some(v) => v,
+    .None => -1
+  }
+  let p1_nat = match recover {
+    par.map(xs_nat, x => if x == 29 || x == 88 { panic("m:${x}") } else { x }).len
+  } {
+    .Err(f) => f.primary,
+    .Ok(_) => "ok"
+  }
+  let p2_nat = match recover {
+    match par.reduce(make_range(128), (u, v) => {
+      if u == 6 && v == 22 { panic("c01") }
+      if u == 8 && v == 9 { panic("l2") }
+      u + v
+    }) { .Some(z) => z, .None => 0 }
+  } {
+    .Err(f) => f.primary,
+    .Ok(_) => "ok"
+  }
+  let nat_str = "(${red_nat}, \"${p1_nat}\", \"${p2_nat}\")"
+  if eval_str != vm_str || eval_str != nat_str {
+    return .Err("3-engine par parity mismatch: eval=${eval_str}, wasm_vm=${vm_str}, native=${nat_str}")
+  }
+  .Ok(unit)
+}
