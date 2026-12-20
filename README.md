@@ -34,8 +34,24 @@ This repository ships the **Keel Core language, self-hosted compiler, runtime, f
 - [keellang/keel-web](https://github.com/keellang/keel-web) — Pure-Keel web framework (JSON, router, middleware, `scope`/`resources`, in-memory & live server, `examples/web_api`)
 - [keellang/keel-contract](https://github.com/keellang/keel-contract) — Pure-Keel interface contract & Z3-backed `opaque` invariant verifier (`keel.api.v1` / `keel.ir.v1`)
 - [keellang/keel-ssg](https://github.com/keellang/keel-ssg) — Pure-Keel static page generator powering [keellang.github.io](https://keellang.github.io)
-- [keellang/keel-vscode](https://github.com/keellang/keel-vscode) — VS Code & Cursor TextMate grammar and `keel lsp` extension
+- [keellang/keel-vscode](https://github.com/keellang/keel-vscode) — VS Code / Cursor / Open VSX TextMate grammar and `keel lsp` extension
 - [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks) — Cross-language 7-benchmark × 3-OS benchmark suite & interactive dashboard
+- Package managers: [keellang/homebrew-tap](https://github.com/keellang/homebrew-tap) (macOS arm64 & Linux x86_64), [keellang/scoop-bucket](https://github.com/keellang/scoop-bucket) (Windows x64), [keellang/keel-aur](https://github.com/keellang/keel-aur) (Arch Linux AUR `keel-bin`)
+
+## Install
+
+Prebuilt v1.0.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/keellang/keel/releases/tag/v1.0.0), or install via a package manager:
+
+- **Homebrew (macOS Apple Silicon & Linux x86_64):**
+  ```sh
+  brew install keellang/tap/keel
+  ```
+- **Scoop (Windows x64):**
+  ```powershell
+  scoop bucket add keellang https://github.com/keellang/scoop-bucket
+  scoop install keellang/keel
+  ```
+- **Arch Linux (AUR `keel-bin`):** packaging files live in [keellang/keel-aur](https://github.com/keellang/keel-aur) (`PKGBUILD` + `.SRCINFO`).
 
 ## Authoritative Docs
 
