@@ -1,0 +1,1028 @@
+package keel_compiler version "1.0.0"
+module llvm.llvm_reuse
+
+import module ir.ir
+import module ir.ir_rules as r
+
+pub enum ReuseKind {
+  ReuseCopy(src_slot: Int, field_indices: List[Int], dead_slots: List[Int]),
+  ReuseVariant(src_slot: Int, exact_old_arity: Option[Int], dead_slots: List[Int])
+}
+
+pub record ReuseStats(
+  st_funcs_analyzed: Int,
+  st_copy_reuses: Int,
+  st_variant_reuses: Int
+)
+
+pub record FuncReusePlan(
+  sites: Map[(Int, Int), ReuseKind],
+  stats: ReuseStats
+)
+
+pub fn empty_stats() -> ReuseStats / {} = ReuseStats(0, 0, 0)
+
+pub fn empty_plan() -> FuncReusePlan / {} =
+  FuncReusePlan(Map[(Int, Int), ReuseKind].build { _ => unit }, empty_stats())
+
+enum FreshInfo {
+  NotFresh,
+  FreshRecord(schema_name: String),
+  FreshVariant(owner: String, min_arity: Int, exact_arity: Option[Int])
+}
+
+fn need[T](opt: Option[T]) -> T / {} = match opt {
+  .Some(v) => v,
+  .None => panic("missing entry in llvm_reuse")
+}
+
+fn bit_words(slot_count: Int) -> Int / {} = (slot_count + 62) / 63
+
+fn new_bitset(words: Int) -> MutList[Int] / Mut {
+  let out = MutList[Int].new()
+  let mut i = 0
+  while i < words {
+    out.push(0)
+    i = i + 1
+  }
+  out
+}
+
+fn bit_test(bs: MutList[Int], id: Int) -> Bool / {} {
+  if id < 0 { return false }
+  let wi = id / 63
+  if wi >= bs.len { return false }
+  (bs[wi] & (1 << (id % 63))) != 0
+}
+
+fn bit_set(bs: MutList[Int], id: Int) -> Unit / Mut {
+  if id < 0 { return unit }
+  let wi = id / 63
+  if wi < bs.len {
+    bs.set(wi, bs[wi] | (1 << (id % 63)))
+  }
+}
+
+fn add_unique_int(xs: List[Int], v: Int) -> List[Int] / {} =
+  if r.has(xs, v) { xs } else { r.append(xs, v) }
+
+fn union_ints(a: List[Int], b: List[Int]) -> List[Int] / {} {
+  if a.len == 0 { return b }
+  if b.len == 0 { return a }
+  let mut cur = a
+  let mut i = 0
+  while i < b.len {
+    cur = add_unique_int(cur, b[i])
+    i = i + 1
+  }
+  cur
+}
+
+fn term_edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, fallback) => r.append(cs.map(c => c.1), fallback),
+  .Return(_) => [],
+  .TailSelf(_) => [],
+  .Unreachable => []
+}
+
+fn normal_succs(b: ir.Block) -> List[Int] / {} {
+  let mut out: List[Int] = []
+  term_edges(b.term).for_each(e => { out = add_unique_int(out, e.label) })
+  out
+}
+
+fn immediate_targets(b: ir.Block) -> List[Int] / {} {
+  let mut out = normal_succs(b)
+  b.code.for_each(ins => match ins.op {
+    .RecoverEnter(h) => { out = add_unique_int(out, h) },
+    _ => unit
+  })
+  out
+}
+
+fn dfs_rpo(blocks: Map[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], label: Int) -> Unit / Mut {
+  if seen.insert(label) {
+    match blocks.get(label) {
+      .Some(b) => immediate_targets(b).for_each(t => dfs_rpo(blocks, seen, post, t)),
+      .None => unit
+    }
+    post.push(label)
+  }
+}
+
+fn record_field_indices(schemas: List[(String, ir.Schema)], schema_name: String) -> Option[Map[String, Int]] / {} =
+  match r.assoc(schemas, schema_name) {
+    .Some(s) => match ir.schema_body(s) {
+      .Record(fs) => .Some(Map[String, Int].build { out =>
+        let mut i = 0
+        while i < fs.len {
+          ignore(out.insert(fs[i].field, i))
+          i = i + 1
+        }
+      }),
+      _ => .None
+    },
+    .None => .None
+  }
+
+fn resolve_copy_indices(field_map: Map[String, Int], names: List[String]) -> Option[List[Int]] / {} {
+  let mut i = 0
+  let out = List[Int].build { acc =>
+    while i < names.len {
+      match field_map.get(names[i]) {
+        .Some(idx) => acc.push(idx),
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+  if out.len == names.len { .Some(out) } else { .None }
+}
+
+fn variant_tag_arity(schemas: List[(String, ir.Schema)], owner: String, tag: String) -> Option[Int] / {} {
+  if owner == "Option" {
+    if tag == "None" { return .Some(0) }
+    if tag == "Some" { return .Some(1) }
+    return .None
+  }
+  if owner == "Result" {
+    if tag == "Ok" || tag == "Err" { return .Some(1) }
+    return .None
+  }
+  match r.assoc(schemas, owner) {
+    .Some(s) => match ir.schema_body(s) {
+      .Enum(cases) => match r.assoc(cases, tag) {
+        .Some(fs) => .Some(fs.len),
+        .None => .None
+      },
+      _ => .None
+    },
+    .None => .None
+  }
+}
+
+// Propagate active RecoverEnter..RecoverExit handler stacks across all reachable
+// blocks so every block inside a multi-block `recover { ... }` includes active
+// handlers as exceptional CFG successors.
+fn compute_active_handlers(
+  order: List[Int],
+  blocks: Map[Int, ir.Block]
+) -> (Set[Int], Map[Int, List[Int]]) / Mut {
+  let handler_labels = MutSet[Int].new()
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    b.code.for_each(ins => match ins.op {
+      .RecoverEnter(h) => ignore(handler_labels.insert(h)),
+      _ => unit
+    })
+  })
+  let in_stacks = MutMap[Int, List[Int]].new()
+  let active_any = MutMap[Int, List[Int]].new()
+  order.for_each(lbl => {
+    ignore(in_stacks.insert(lbl, []))
+    ignore(active_any.insert(lbl, []))
+  })
+  let mut changed = true
+  let mut guard_iters = 0
+  while changed && guard_iters < order.len + 4 {
+    changed = false
+    guard_iters = guard_iters + 1
+    order.for_each(lbl => {
+      let b = need(blocks.get(lbl))
+      let mut stack = need(in_stacks.get(lbl))
+      let mut during = union_ints(need(active_any.get(lbl)), stack)
+      b.code.for_each(ins => match ins.op {
+        .RecoverEnter(h) => {
+          // Handler `h` itself runs after its own guard is popped, inheriting outer handlers.
+          if blocks.contains(h) {
+            let prev_h = need(in_stacks.get(h))
+            let next_h = union_ints(prev_h, stack)
+            if next_h.len != prev_h.len {
+              ignore(in_stacks.insert(h, next_h))
+              changed = true
+            }
+          }
+          stack = r.append(stack, h)
+          during = add_unique_int(during, h)
+        },
+        .RecoverExit => {
+          if stack.len > 0 {
+            stack = stack[0..<(stack.len - 1)]
+          }
+        },
+        _ => unit
+      })
+      if during.len != need(active_any.get(lbl)).len {
+        ignore(active_any.insert(lbl, during))
+        changed = true
+      }
+      normal_succs(b).for_each(succ => {
+        if blocks.contains(succ) {
+          let prev_s = need(in_stacks.get(succ))
+          let next_s = union_ints(prev_s, stack)
+          if next_s.len != prev_s.len {
+            ignore(in_stacks.insert(succ, next_s))
+            changed = true
+          }
+        }
+      })
+    })
+  }
+  let hset = Set[Int].build { out =>
+    order.for_each(lbl => if handler_labels.contains(lbl) { ignore(out.insert(lbl)) })
+  }
+  let amap = Map[Int, List[Int]].build { out =>
+    order.for_each(lbl => ignore(out.insert(lbl, need(active_any.get(lbl)))))
+  }
+  (hset, amap)
+}
+
+fn intersect_dom(rpo_idx: Map[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need(rpo_idx.get(a)) > need(rpo_idx.get(b)) {
+      a = need(dom.get(a))
+    } else {
+      b = need(dom.get(b))
+    }
+  }
+  a
+}
+
+fn compute_idom(
+  entry: Int,
+  order: List[Int],
+  rpo_idx: Map[Int, Int],
+  all_preds: Map[Int, List[Int]]
+) -> Map[Int, Int] / Mut {
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(entry, entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps: List[Int] = match all_preds.get(id) { .Some(xs) => xs, .None => [] }
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect_dom(rpo_idx, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if parent >= 0 && (!dom.contains(id) || need(dom.get(id)) != parent) {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  Map[Int, Int].build { out =>
+    order.for_each(id => match dom.get(id) {
+      .Some(p) => ignore(out.insert(id, p)),
+      .None => unit
+    })
+  }
+}
+
+fn dominates(idom: Map[Int, Int], a: Int, b: Int) -> Bool / {} {
+  if !idom.contains(a) || !idom.contains(b) { return false }
+  let mut cur = b
+  while cur != a {
+    let p = need(idom.get(cur))
+    if cur == p { return false }
+    cur = p
+  }
+  true
+}
+
+fn count_in_list(xs: List[Int], target: Int) -> Int / {} {
+  let mut n = 0
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == target { n = n + 1 }
+    i = i + 1
+  }
+  n
+}
+
+fn bump_count(m: MutMap[Int, Int], id: Int) -> Unit / Mut {
+  let prev = match m.get(id) { .Some(c) => c, .None => 0 }
+  ignore(m.insert(id, prev + 1))
+}
+
+fn add_block_set(m: MutMap[Int, List[Int]], id: Int, blk: Int) -> Unit / Mut {
+  let prev: List[Int] = match m.get(id) { .Some(xs) => xs, .None => [] }
+  ignore(m.insert(id, add_unique_int(prev, blk)))
+}
+
+// BFS reachability from `starts` when `stop_block` is not expanded.
+// Returns true if any block in `forbidden` is visited.
+fn reaches_forbidden_without_redefining(
+  starts: List[Int],
+  stop_block: Int,
+  all_succs: Map[Int, List[Int]],
+  forbidden: Set[Int]
+) -> Bool / Mut {
+  if forbidden.len == 0 || starts.len == 0 { return false }
+  let seen = MutSet[Int].new()
+  let work = MutList[Int].new()
+  starts.for_each(s => {
+    if seen.insert(s) { work.push(s) }
+  })
+  let mut i = 0
+  while i < work.len {
+    let cur = work[i]
+    i = i + 1
+    if cur != stop_block {
+      if forbidden.contains(cur) { return true }
+      let succs: List[Int] = match all_succs.get(cur) { .Some(xs) => xs, .None => [] }
+      succs.for_each(nxt => {
+        if seen.insert(nxt) { work.push(nxt) }
+      })
+    } else {
+      // Entering stop_block re-executes the dominating definition before any
+      // SSA-valid use in stop_block; only reject if stop_block itself was
+      // explicitly marked forbidden.
+      if forbidden.contains(cur) { return true }
+    }
+  }
+  false
+}
+
+pub fn analyze_func(schemas: List[(String, ir.Schema)], f: ir.Func) -> FuncReusePlan / Mut {
+  let blocks = Map[Int, ir.Block].build { out =>
+    f.blocks.for_each(b => ignore(out.insert(b.label, b)))
+  }
+  if !blocks.contains(f.entry) || f.blocks.len != blocks.len {
+    return empty_plan()
+  }
+
+  // 1. Reachable RPO from entry (including RecoverEnter targets).
+  let seen_rpo = MutSet[Int].new()
+  let post = MutList[Int].new()
+  dfs_rpo(blocks, seen_rpo, post, f.entry)
+  let order = List[Int].build { out =>
+    let mut k = post.len
+    while k > 0 {
+      k = k - 1
+      out.push(post[k])
+    }
+  }
+  let rpo_idx = Map[Int, Int].build { out =>
+    let mut i = 0
+    while i < order.len {
+      ignore(out.insert(order[i], i))
+      i = i + 1
+    }
+  }
+
+  // 2. Active recovery handlers, full successor/predecessor maps, and dominators.
+  let (handlers, active_handlers) = compute_active_handlers(order, blocks)
+  let norm_preds_mut = MutMap[Int, List[Int]].new()
+  let all_preds_mut = MutMap[Int, List[Int]].new()
+  let all_succs = Map[Int, List[Int]].build { out =>
+    order.for_each(lbl => {
+      let b = need(blocks.get(lbl))
+      let ns = List[Int].build { acc =>
+        normal_succs(b).for_each(s => if rpo_idx.contains(s) { acc.push(s) })
+      }
+      ns.for_each(s => add_block_set(norm_preds_mut, s, lbl))
+      let hs = List[Int].build { acc =>
+        need(active_handlers.get(lbl)).for_each(h => if rpo_idx.contains(h) { acc.push(h) })
+      }
+      let combined = union_ints(ns, hs)
+      combined.for_each(s => add_block_set(all_preds_mut, s, lbl))
+      ignore(out.insert(lbl, combined))
+    })
+  }
+  let norm_preds = Map[Int, List[Int]].build { out =>
+    order.for_each(lbl => {
+      let ps: List[Int] = match norm_preds_mut.get(lbl) { .Some(xs) => xs, .None => [] }
+      ignore(out.insert(lbl, ps))
+    })
+  }
+  let all_preds = Map[Int, List[Int]].build { out =>
+    order.for_each(lbl => {
+      let ps: List[Int] = match all_preds_mut.get(lbl) { .Some(xs) => xs, .None => [] }
+      ignore(out.insert(lbl, ps))
+    })
+  }
+  let idom = compute_idom(f.entry, order, rpo_idx, all_preds)
+
+  // 3. Verify single-assignment SSA across reachable blocks, track def locations,
+  //    count total operand uses, and classify escaping uses fail-closed.
+  let def_block = MutMap[Int, Int].new()
+  let def_idx = MutMap[Int, Int].new()
+  let mut max_slot = 0
+  let mut ssa_valid = true
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    b.params.for_each(p => {
+      let id = p.0
+      if id < 0 || def_block.contains(id) { ssa_valid = false }
+      ignore(def_block.insert(id, lbl))
+      ignore(def_idx.insert(id, -1))
+      if id >= max_slot { max_slot = id + 1 }
+    })
+    let mut idx = 0
+    while idx < b.code.len {
+      let ins = b.code[idx]
+      let id = ins.dst
+      if id < 0 || def_block.contains(id) { ssa_valid = false }
+      ignore(def_block.insert(id, lbl))
+      ignore(def_idx.insert(id, idx))
+      if id >= max_slot { max_slot = id + 1 }
+      ins.args.for_each(a => if a >= max_slot { max_slot = a + 1 })
+      idx = idx + 1
+    }
+  })
+  if !ssa_valid || max_slot > 1048576 { return empty_plan() }
+
+  let total_uses = MutMap[Int, Int].new()
+  let use_blocks = MutMap[Int, List[Int]].new()
+  let escaped = MutSet[Int].new()
+  let tag_predicates = MutMap[Int, (Int, String)].new()
+
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    let mut idx = 0
+    while idx < b.code.len {
+      let ins = b.code[idx]
+      ins.args.for_each(a => {
+        bump_count(total_uses, a)
+        add_block_set(use_blocks, a, lbl)
+      })
+      match ins.op {
+        .TagIs(tag) if ins.args.len == 1 => {
+          ignore(tag_predicates.insert(ins.dst, (ins.args[0], tag)))
+        },
+        .FieldGet(_) if ins.args.len == 1 => unit,
+        .Payload(_) if ins.args.len == 1 => unit,
+        .Copy(names) if ins.args.len == names.len + 1 => {
+          let recv = ins.args[0]
+          let mut k = 1
+          while k < ins.args.len {
+            let val_arg = ins.args[k]
+            // Any value stored INTO a record escapes (including recv if self-nested).
+            ignore(escaped.insert(val_arg))
+            if val_arg == recv { ignore(escaped.insert(recv)) }
+            k = k + 1
+          }
+        },
+        _ => {
+          // Fail-closed: every operand of every other instruction (Call*, ClosureMake,
+          // Construct, Variant, TupleMake, ListMake, Builder*, Cell*, CollectionOp,
+          // FieldSet, Return, DeferPush, RefEq, Binary, etc.) marks the operand escaped.
+          ins.args.for_each(a => ignore(escaped.insert(a)))
+        }
+      }
+      idx = idx + 1
+    }
+    match b.term {
+      .Goto(edge) => {
+        // Goto edge args may only stay unescaped if transferred 1-to-1 into a valid
+        // acyclic FreshJoin parameter (checked in Step 4); duplicate appearances in
+        // the same edge escape immediately.
+        edge.args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          if count_in_list(edge.args, a) > 1 { ignore(escaped.insert(a)) }
+        })
+      },
+      .Branch(cond, yes, no) => {
+        bump_count(total_uses, cond)
+        add_block_set(use_blocks, cond, lbl)
+        ignore(escaped.insert(cond))
+        yes.args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          ignore(escaped.insert(a))
+        })
+        no.args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          ignore(escaped.insert(a))
+        })
+      },
+      .SwitchTag(v, cases, fallback) => {
+        bump_count(total_uses, v)
+        add_block_set(use_blocks, v, lbl)
+        cases.for_each(c => c.1.args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          ignore(escaped.insert(a))
+        }))
+        fallback.args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          ignore(escaped.insert(a))
+        })
+      },
+      .Return(v) => {
+        bump_count(total_uses, v)
+        add_block_set(use_blocks, v, lbl)
+        ignore(escaped.insert(v))
+      },
+      .TailSelf(args) => {
+        args.for_each(a => {
+          bump_count(total_uses, a)
+          add_block_set(use_blocks, a, lbl)
+          ignore(escaped.insert(a))
+        })
+      },
+      .Unreachable => unit
+    }
+  })
+
+  // 4. RPO topological FreshInfo & origin_slots propagation.
+  let fresh = MutMap[Int, FreshInfo].new()
+  let origin_slots = MutMap[Int, List[Int]].new()
+  let transferred_to_join = MutSet[Int].new()
+  let record_cache = MutMap[String, Option[Map[String, Int]]].new()
+
+  fn get_record_fields(sname: String) -> Option[Map[String, Int]] / Mut =
+    match record_cache.get(sname) {
+      .Some(v) => v,
+      .None => {
+        let res = record_field_indices(schemas, sname)
+        ignore(record_cache.insert(sname, res))
+        res
+      }
+    }
+
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    let b_rpo = need(rpo_idx.get(lbl))
+    let nps = need(norm_preds.get(lbl))
+    let aps = need(all_preds.get(lbl))
+    let can_join =
+      lbl != f.entry &&
+      !handlers.contains(lbl) &&
+      nps.len >= 1 &&
+      nps.len == aps.len && {
+        let mut all_fwd_goto = true
+        let mut pi = 0
+        while pi < nps.len {
+          let plbl = nps[pi]
+          if need(rpo_idx.get(plbl)) >= b_rpo {
+            all_fwd_goto = false
+          } else {
+            match need(blocks.get(plbl)).term {
+              .Goto(e) if e.label == lbl && e.args.len == b.params.len => unit,
+              _ => all_fwd_goto = false
+            }
+          }
+          pi = pi + 1
+        }
+        all_fwd_goto
+      }
+
+    let mut p_idx = 0
+    while p_idx < b.params.len {
+      let pid = b.params[p_idx].0
+      let mut join_info: FreshInfo = .NotFresh
+      let mut origins: List[Int] = []
+      if can_join && !escaped.contains(pid) {
+        let mut ok = true
+        let mut pi = 0
+        while ok && pi < nps.len {
+          let pred_b = need(blocks.get(nps[pi]))
+          let in_id = match pred_b.term {
+            .Goto(e) => e.args[p_idx],
+            _ => -1
+          }
+          let in_uses = match total_uses.get(in_id) { .Some(c) => c, .None => 0 }
+          if in_id < 0 || in_uses != 1 || escaped.contains(in_id) || transferred_to_join.contains(in_id) {
+            ok = false
+          } else {
+            let in_fresh = match fresh.get(in_id) { .Some(fi) => fi, .None => .NotFresh }
+            match in_fresh {
+              .NotFresh => ok = false,
+              .FreshRecord(sname) => {
+                if pi == 0 {
+                  join_info = .FreshRecord(sname)
+                } else {
+                  match join_info {
+                    .FreshRecord(prev_s) if prev_s == sname => unit,
+                    _ => ok = false
+                  }
+                }
+              },
+              .FreshVariant(owner, min_ar, exact_ar) => {
+                if pi == 0 {
+                  join_info = .FreshVariant(owner, min_ar, exact_ar)
+                } else {
+                  match join_info {
+                    .FreshVariant(prev_o, prev_min, prev_ex) if prev_o == owner => {
+                      let next_min = if min_ar < prev_min { min_ar } else { prev_min }
+                      let next_ex: Option[Int] = match (prev_ex, exact_ar) {
+                        (.Some(a), .Some(b2)) if a == b2 => .Some(a),
+                        _ => .None
+                      }
+                      join_info = .FreshVariant(owner, next_min, next_ex)
+                    },
+                    _ => ok = false
+                  }
+                }
+              }
+            }
+            if ok {
+              let sub_orig: List[Int] = match origin_slots.get(in_id) { .Some(xs) => xs, .None => [] }
+              origins = union_ints(add_unique_int(origins, in_id), sub_orig)
+              if origins.len > 16 { ok = false }
+            }
+          }
+          pi = pi + 1
+        }
+        if !ok { join_info = .NotFresh }
+      }
+      match join_info {
+        .NotFresh => {
+          // Disqualify incoming Goto args that did not form a valid FreshJoin.
+          nps.for_each(plbl => match need(blocks.get(plbl)).term {
+            .Goto(e) if p_idx < e.args.len => ignore(escaped.insert(e.args[p_idx])),
+            _ => unit
+          })
+          ignore(fresh.insert(pid, .NotFresh))
+        },
+        _ => {
+          nps.for_each(plbl => match need(blocks.get(plbl)).term {
+            .Goto(e) if p_idx < e.args.len => ignore(transferred_to_join.insert(e.args[p_idx])),
+            _ => unit
+          })
+          ignore(fresh.insert(pid, join_info))
+          ignore(origin_slots.insert(pid, origins))
+        }
+      }
+      p_idx = p_idx + 1
+    }
+
+    let mut idx = 0
+    while idx < b.code.len {
+      let ins = b.code[idx]
+      let dst = ins.dst
+      let mut info: FreshInfo = .NotFresh
+      if !escaped.contains(dst) {
+        match ins.op {
+          .Construct(sname) => match get_record_fields(sname) {
+            .Some(_) => { info = .FreshRecord(sname) },
+            .None => unit
+          },
+          .Copy(_) => match ins.ty {
+            .TNominal(sname, _) => match get_record_fields(sname) {
+              .Some(_) => { info = .FreshRecord(sname) },
+              .None => unit
+            },
+            _ => unit
+          },
+          .Variant(owner, _) => {
+            info = .FreshVariant(owner, ins.args.len, .Some(ins.args.len))
+          },
+          _ => unit
+        }
+      }
+      ignore(fresh.insert(dst, info))
+      idx = idx + 1
+    }
+  })
+
+  // Quick exit if no fresh candidates exist in this function.
+  let mut any_fresh = false
+  fresh.entries().for_each(pair => match pair.1 {
+    .NotFresh => unit,
+    _ => { if !transferred_to_join.contains(pair.0) { any_fresh = true } }
+  })
+  if !any_fresh {
+    return FuncReusePlan(Map[(Int, Int), ReuseKind].build { _ => unit }, ReuseStats(1, 0, 0))
+  }
+
+  // 5. Backward dataflow liveness over all_succs (normal + active recover handlers).
+  let words = bit_words(max_slot)
+  let use_before_def = MutMap[Int, MutList[Int]].new()
+  let def_bits = MutMap[Int, MutList[Int]].new()
+  let live_out = MutMap[Int, MutList[Int]].new()
+
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    let ubd = new_bitset(words)
+    let defs = new_bitset(words)
+    b.params.for_each(p => bit_set(defs, p.0))
+    b.code.for_each(ins => {
+      ins.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) })
+      bit_set(defs, ins.dst)
+    })
+    match b.term {
+      .Goto(e) => e.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) }),
+      .Branch(c, yes, no) => {
+        if !bit_test(defs, c) { bit_set(ubd, c) }
+        yes.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) })
+        no.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) })
+      },
+      .SwitchTag(v, cs, fb) => {
+        if !bit_test(defs, v) { bit_set(ubd, v) }
+        cs.for_each(c => c.1.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) }))
+        fb.args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) })
+      },
+      .Return(v) => if !bit_test(defs, v) { bit_set(ubd, v) },
+      .TailSelf(args) => args.for_each(a => if !bit_test(defs, a) { bit_set(ubd, a) }),
+      .Unreachable => unit
+    }
+    ignore(use_before_def.insert(lbl, ubd))
+    ignore(def_bits.insert(lbl, defs))
+    ignore(live_out.insert(lbl, new_bitset(words)))
+  })
+
+  // Note: live_in/live_out need mutable MutList[Int] buffers.
+  let live_in_mut = MutMap[Int, MutList[Int]].new()
+  order.for_each(lbl => {
+    let ubd = need(use_before_def.get(lbl))
+    let li = new_bitset(words)
+    let mut wi = 0
+    while wi < words {
+      li.set(wi, ubd[wi])
+      wi = wi + 1
+    }
+    ignore(live_in_mut.insert(lbl, li))
+  })
+
+  let mut live_changed = true
+  while live_changed {
+    live_changed = false
+    let mut oi = order.len
+    while oi > 0 {
+      oi = oi - 1
+      let lbl = order[oi]
+      let lo = need(live_out.get(lbl))
+      let li = need(live_in_mut.get(lbl))
+      let ubd = need(use_before_def.get(lbl))
+      let defs = need(def_bits.get(lbl))
+      let succs = need(all_succs.get(lbl))
+      let mut wi = 0
+      while wi < words {
+        let mut out_w = 0
+        let mut si = 0
+        while si < succs.len {
+          let s_li = need(live_in_mut.get(succs[si]))
+          out_w = out_w | s_li[wi]
+          si = si + 1
+        }
+        if lo[wi] != out_w {
+          lo.set(wi, out_w)
+          live_changed = true
+        }
+        let in_w = ubd[wi] | (out_w & ~defs[wi])
+        if li[wi] != in_w {
+          li.set(wi, in_w)
+          live_changed = true
+        }
+        wi = wi + 1
+      }
+    }
+  }
+
+  // 6. Dominating single-predecessor tag facts for path-sensitive Variant arity.
+  let known_tags = MutMap[Int, List[(Int, String)]].new()
+  order.for_each(lbl => {
+    let nps = need(norm_preds.get(lbl))
+    let aps = need(all_preds.get(lbl))
+    let mut facts: List[(Int, String)] = []
+    if lbl != f.entry && !handlers.contains(lbl) && nps.len == 1 && aps.len == 1 {
+      let plbl = nps[0]
+      if need(rpo_idx.get(plbl)) < need(rpo_idx.get(lbl)) {
+        facts = match known_tags.get(plbl) { .Some(xs) => xs, .None => [] }
+        let pb = need(blocks.get(plbl))
+        match pb.term {
+          .Branch(cond, yes, no) => {
+            if yes.label == lbl && no.label != lbl {
+              match tag_predicates.get(cond) {
+                .Some((v, tag)) => { facts = r.append(facts, (v, tag)) },
+                .None => unit
+              }
+            }
+          },
+          .SwitchTag(v, cases, fb) => {
+            if fb.label != lbl {
+              let mut matched = ""
+              let mut hits = 0
+              cases.for_each(c => if c.1.label == lbl { matched = c.0; hits = hits + 1 })
+              if hits == 1 { facts = r.append(facts, (v, matched)) }
+            }
+          },
+          _ => unit
+        }
+      }
+    }
+    ignore(known_tags.insert(lbl, facts))
+  })
+
+  // 7. Select and certify strict last-use reuse sites.
+  let sites = MutMap[(Int, Int), ReuseKind].new()
+  let selected_blocks = MutMap[Int, List[Int]].new()
+  let mut copy_reuses = 0
+  let mut variant_reuses = 0
+
+  fn dead_slots_for(src: Int, dst: Int) -> List[Int] / {} {
+    let orig: List[Int] = match origin_slots.get(src) { .Some(xs) => xs, .None => [] }
+    let all = add_unique_int(orig, src)
+    List[Int].build { out =>
+      all.for_each(s => if s != dst { out.push(s) })
+    }
+  }
+
+  fn certify_post_reuse(src: Int, blk: Int) -> Bool / Mut {
+    let dblk = need(def_block.get(src))
+    let lo = need(live_out.get(blk))
+    if bit_test(lo, src) { return false }
+    let ublks: List[Int] = match use_blocks.get(src) { .Some(xs) => xs, .None => [] }
+    let sblks: List[Int] = match selected_blocks.get(src) { .Some(xs) => xs, .None => [] }
+    let forbidden = Set[Int].build { out =>
+      // If blk != dblk, reaching blk again without re-executing dblk would reuse twice.
+      if blk != dblk { ignore(out.insert(blk)) }
+      ublks.for_each(u => if u != dblk { ignore(out.insert(u)) })
+      sblks.for_each(sb => if sb != dblk { ignore(out.insert(sb)) })
+    }
+    let starts = need(all_succs.get(blk))
+    if reaches_forbidden_without_redefining(starts, dblk, all_succs, forbidden) {
+      return false
+    }
+    // Symmetrically ensure no previously selected reuse block for `src` can reach `blk`.
+    if blk != dblk && sblks.len > 0 {
+      let target_only = Set[Int].build { out => ignore(out.insert(blk)) }
+      let mut si = 0
+      while si < sblks.len {
+        let prev_blk = sblks[si]
+        let prev_starts = need(all_succs.get(prev_blk))
+        if reaches_forbidden_without_redefining(prev_starts, dblk, all_succs, target_only) {
+          return false
+        }
+        si = si + 1
+      }
+    }
+    true
+  }
+
+  order.for_each(lbl => {
+    let b = need(blocks.get(lbl))
+    let reused_in_blk = MutSet[Int].new()
+
+    // Compute per-slot last raw use index in `b` (`b.code.len` if used in `b.term`).
+    let last_use_in_b = MutMap[Int, Int].new()
+    let mut idx = 0
+    while idx < b.code.len {
+      let ins = b.code[idx]
+      ins.args.for_each(a => ignore(last_use_in_b.insert(a, idx)))
+      idx = idx + 1
+    }
+    match b.term {
+      .Goto(e) => e.args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len))),
+      .Branch(c, yes, no) => {
+        ignore(last_use_in_b.insert(c, b.code.len))
+        yes.args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len)))
+        no.args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len)))
+      },
+      .SwitchTag(v, cs, fb) => {
+        ignore(last_use_in_b.insert(v, b.code.len))
+        cs.for_each(c => c.1.args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len))))
+        fb.args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len)))
+      },
+      .Return(v) => ignore(last_use_in_b.insert(v, b.code.len)),
+      .TailSelf(args) => args.for_each(a => ignore(last_use_in_b.insert(a, b.code.len))),
+      .Unreachable => unit
+    }
+
+    // Track recently inspected Variant slots: seed from dominating tag refinements,
+    // then push slots inspected via TagIs/Payload inside `b` so innermost wins.
+    let block_facts: List[(Int, String)] = match known_tags.get(lbl) { .Some(xs) => xs, .None => [] }
+    let inspected_variants = MutList[Int].new()
+    let payload_bound = MutMap[Int, Int].new()
+    block_facts.for_each(pair => inspected_variants.push(pair.0))
+
+    idx = 0
+    while idx < b.code.len {
+      let ins = b.code[idx]
+      match ins.op {
+        .TagIs(_) if ins.args.len == 1 => inspected_variants.push(ins.args[0]),
+        .Payload(pidx) if ins.args.len == 1 => {
+          let sv = ins.args[0]
+          inspected_variants.push(sv)
+          let prev_b = match payload_bound.get(sv) { .Some(n) => n, .None => 0 }
+          if pidx + 1 > prev_b { ignore(payload_bound.insert(sv, pidx + 1)) }
+        },
+        .Copy(names) if ins.args.len == names.len + 1 => {
+          let src = ins.args[0]
+          if !escaped.contains(src) && !transferred_to_join.contains(src) && !reused_in_blk.contains(src) {
+            match (fresh.get(src), ins.ty) {
+              (.Some(.FreshRecord(sname)), .TNominal(tname, _)) if sname == tname => {
+                let dblk = need(def_block.get(src))
+                let didx = need(def_idx.get(src))
+                let dom_ok = dominates(idom, dblk, lbl) && (dblk != lbl || didx < idx)
+                let last_ok = match last_use_in_b.get(src) { .Some(lu) => lu == idx, .None => false }
+                let not_in_vals = count_in_list(ins.args[1..<ins.args.len], src) == 0
+                if dom_ok && last_ok && not_in_vals {
+                  match get_record_fields(sname) {
+                    .Some(fmap) => match resolve_copy_indices(fmap, names) {
+                      .Some(fidxs) => {
+                        if certify_post_reuse(src, lbl) {
+                          ignore(sites.insert((lbl, idx), .ReuseCopy(src, fidxs, dead_slots_for(src, ins.dst))))
+                          ignore(reused_in_blk.insert(src))
+                          add_block_set(selected_blocks, src, lbl)
+                          copy_reuses = copy_reuses + 1
+                        }
+                      },
+                      .None => unit
+                    },
+                    .None => unit
+                  }
+                }
+              },
+              _ => unit
+            }
+          }
+        },
+        .Variant(owner, _) => {
+          let mut chosen = false
+          let mut ci = inspected_variants.len
+          while !chosen && ci > 0 {
+            ci = ci - 1
+            let src = inspected_variants[ci]
+            if !escaped.contains(src) && !transferred_to_join.contains(src) && !reused_in_blk.contains(src) {
+              match fresh.get(src) {
+                .Some(.FreshVariant(src_owner, min_ar, exact_ar)) if src_owner == owner => {
+                  let dblk = need(def_block.get(src))
+                  let didx = need(def_idx.get(src))
+                  let dom_ok = dominates(idom, dblk, lbl) && (dblk != lbl || didx < idx)
+                  let last_ok = match last_use_in_b.get(src) {
+                    .Some(lu) => lu < idx,
+                    .None => true
+                  }
+                  let not_in_args = count_in_list(ins.args, src) == 0
+                  if dom_ok && last_ok && not_in_args {
+                    // Use path-sensitive matched tag arity if available; otherwise static min_arity.
+                    let mut matched_tag: Option[String] = .None
+                    let mut fi = block_facts.len
+                    while fi > 0 {
+                      fi = fi - 1
+                      if block_facts[fi].0 == src {
+                        matched_tag = .Some(block_facts[fi].1)
+                        fi = 0
+                      }
+                    }
+                    let (base_avail, known_exact) = match matched_tag {
+                      .Some(ktag) => match variant_tag_arity(schemas, owner, ktag) {
+                        .Some(ta) => (ta, .Some(ta)),
+                        .None => (min_ar, exact_ar)
+                      },
+                      .None => (min_ar, exact_ar)
+                    }
+                    let pbound = match payload_bound.get(src) { .Some(n) => n, .None => 0 }
+                    let avail_arity = if pbound > base_avail { pbound } else { base_avail }
+                    if ins.args.len <= avail_arity && certify_post_reuse(src, lbl) {
+                      ignore(sites.insert((lbl, idx), .ReuseVariant(src, known_exact, dead_slots_for(src, ins.dst))))
+                      ignore(reused_in_blk.insert(src))
+                      add_block_set(selected_blocks, src, lbl)
+                      variant_reuses = variant_reuses + 1
+                      chosen = true
+                    }
+                  }
+                },
+                _ => unit
+              }
+            }
+          }
+        },
+        _ => unit
+      }
+      idx = idx + 1
+    }
+  })
+
+  let out_sites = Map[(Int, Int), ReuseKind].build { out =>
+    sites.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+  }
+  FuncReusePlan(out_sites, ReuseStats(1, copy_reuses, variant_reuses))
+}
+
+pub fn analyze_program(p: ir.Program) -> (Map[String, FuncReusePlan], ReuseStats) / Mut {
+  let plans = MutMap[String, FuncReusePlan].new()
+  let mut funcs = 0
+  let mut copies = 0
+  let mut variants = 0
+  p.functions.for_each(f => {
+    let plan = analyze_func(p.schemas, f)
+    funcs = funcs + plan.stats.st_funcs_analyzed
+    copies = copies + plan.stats.st_copy_reuses
+    variants = variants + plan.stats.st_variant_reuses
+    ignore(plans.insert(f.name, plan))
+  })
+  let out = Map[String, FuncReusePlan].build { m =>
+    plans.entries().for_each(pair => ignore(m.insert(pair.0, pair.1)))
+  }
+  (out, ReuseStats(funcs, copies, variants))
+}

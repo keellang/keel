@@ -1975,6 +1975,196 @@ static void test_cabi_module_validation(void) {
     }
 }
 
+static int32_t fn_fip_reuse_torture(KeelRt *rt, KeelFrame *f) {
+    /* Compile-time layout locks matching llvm_abi.keel %KeelObjRecord / %KeelObjVariant */
+#if UINTPTR_MAX == UINT64_MAX
+    _Static_assert(offsetof(KeelObjRecord, schema_id) == 24, "KeelObjRecord.schema_id @ 24 on 64-bit");
+    _Static_assert(offsetof(KeelObjRecord, len) == 32, "KeelObjRecord.len @ 32 on 64-bit");
+    _Static_assert(offsetof(KeelObjRecord, fields) == 40, "KeelObjRecord.fields @ 40 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, owner) == 24, "KeelObjVariant.owner @ 24 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, tag) == 32, "KeelObjVariant.tag @ 32 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, len) == 40, "KeelObjVariant.len @ 40 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, items) == 48, "KeelObjVariant.items @ 48 on 64-bit");
+#elif UINTPTR_MAX == UINT32_MAX
+    _Static_assert(offsetof(KeelObjRecord, schema_id) == 16, "KeelObjRecord.schema_id @ 16 on 32-bit");
+    _Static_assert(offsetof(KeelObjRecord, len) == 20, "KeelObjRecord.len @ 20 on 32-bit");
+    _Static_assert(offsetof(KeelObjRecord, fields) == 24, "KeelObjRecord.fields @ 24 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, owner) == 16, "KeelObjVariant.owner @ 16 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, tag) == 20, "KeelObjVariant.tag @ 20 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, len) == 24, "KeelObjVariant.len @ 24 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, items) == 32, "KeelObjVariant.items @ 32 on 32-bit");
+#endif
+
+    /* Slots:
+     * 0: src Record (promoted to OLD, then reused in-place into slot 2)
+     * 1: src Variant arity 4 (promoted to OLD, then shrunk 4 -> 2 -> 0 into slot 3)
+     * 2: dst Record
+     * 3: dst Variant
+     * 4..7: temporaries (cleared before GC!)
+     */
+    CHECK(keel_rt_lit_str(rt, f, 4, "init-rec-a", 10) == KEEL_OK, "init rec a");
+    CHECK(keel_rt_lit_str(rt, f, 5, "init-rec-b", 10) == KEEL_OK, "init rec b");
+    f->hdr.slots[6] = keel_val_int(100);
+    int32_t rec_args[3] = { 4, 5, 6 };
+    CHECK(keel_rt_construct(rt, f, 0, 0, rec_args, 3) == KEEL_OK, "construct PairRec");
+
+    CHECK(keel_rt_lit_str(rt, f, 4, "v0", 2) == KEEL_OK, "v0");
+    CHECK(keel_rt_lit_str(rt, f, 5, "v1", 2) == KEEL_OK, "v1");
+    CHECK(keel_rt_lit_str(rt, f, 6, "v2", 2) == KEEL_OK, "v2");
+    CHECK(keel_rt_lit_str(rt, f, 7, "v3", 2) == KEEL_OK, "v3");
+    int32_t var_args[4] = { 4, 5, 6, 7 };
+    CHECK(keel_rt_variant(rt, f, 1, "Packet", "Quad", var_args, 4) == KEEL_OK, "construct Quad");
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    f->hdr.slots[6] = keel_val_unit();
+    f->hdr.slots[7] = keel_val_unit();
+
+    /* Force minor GC so both Record (slot 0) and Variant (slot 1) promote to OLD-gen */
+    keel_gc_minor(rt);
+    KeelObjRecord *old_rec = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[0]);
+    KeelObjVariant *old_va = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[1]);
+    CHECK(old_rec && (old_rec->hdr.flags & KEEL_GC_OLD) != 0, "src Record promoted to OLD");
+    CHECK(old_va && (old_va->hdr.flags & KEEL_GC_OLD) != 0, "src Variant promoted to OLD");
+    size_t orig_va_obj_size = old_va->hdr.obj_size;
+    CHECK(old_va->len == 4, "initial Variant len == 4");
+
+    /* Allocate fresh YOUNG nursery string & inner record for in-place FIP reuse */
+    CHECK(keel_rt_lit_str(rt, f, 4, "fresh-young-rec-field", 21) == KEEL_OK, "alloc young str 1");
+    CHECK(keel_rt_lit_str(rt, f, 5, "fresh-young-var-item0", 21) == KEEL_OK, "alloc young str 2");
+    CHECK(keel_rt_lit_str(rt, f, 6, "inner-x", 7) == KEEL_OK, "inner x");
+    CHECK(keel_rt_lit_str(rt, f, 7, "inner-y", 7) == KEEL_OK, "inner y");
+    f->hdr.slots[2] = keel_val_int(777);
+    int32_t inner_args[3] = { 6, 7, 2 };
+    CHECK(keel_rt_construct(rt, f, 7, 0, inner_args, 3) == KEEL_OK, "alloc young inner record");
+    f->hdr.slots[2] = keel_val_unit();
+    f->hdr.slots[6] = keel_val_unit();
+
+    /* Re-fetch promoted pointers in case KEEL_GC_STRESS=1 ran minor GC during allocations above;
+     * ensure at least one fresh young object stays in nursery right before in-place overwrite! */
+    old_rec = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[0]);
+    old_va = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[1]);
+    CHECK((old_rec->hdr.flags & KEEL_GC_OLD) != 0 && (old_va->hdr.flags & KEEL_GC_OLD) != 0,
+          "reused owners remain OLD");
+    CHECK((keel_val_as_obj(f->hdr.slots[7])->flags & KEEL_GC_OLD) == 0,
+          "last allocated inner record is in young nursery");
+
+    uint64_t wb_before = rt->gc_stats.write_barriers;
+
+    /* 1. Simulate exact inline LLVM FIP ReuseCopy: slot 0 -> slot 2 */
+    {
+        KeelVal new_f0 = f->hdr.slots[4];
+        KeelVal new_f1 = f->hdr.slots[7];
+        old_rec->fields[0] = new_f0;
+        if (new_f0.tag == KEEL_VAL_OBJ && new_f0.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_rec->hdr, (KeelObjHdr *)(uintptr_t)new_f0.payload);
+        }
+        old_rec->fields[1] = new_f1;
+        if (new_f1.tag == KEEL_VAL_OBJ && new_f1.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_rec->hdr, (KeelObjHdr *)(uintptr_t)new_f1.payload);
+        }
+        f->hdr.slots[2] = f->hdr.slots[0];
+        f->hdr.slots[0] = keel_val_unit();
+    }
+
+    /* 2. Simulate exact inline LLVM FIP shrinking ReuseVariant (4 -> 2): slot 1 -> slot 3 */
+    {
+        KeelVal new_i0 = f->hdr.slots[5];
+        KeelVal new_i1 = f->hdr.slots[7];
+        size_t old_len = old_va->len;
+        old_va->owner = "Packet";
+        old_va->tag = "Pair";
+        old_va->items[0] = new_i0;
+        if (new_i0.tag == KEEL_VAL_OBJ && new_i0.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_va->hdr, (KeelObjHdr *)(uintptr_t)new_i0.payload);
+        }
+        old_va->items[1] = new_i1;
+        if (new_i1.tag == KEEL_VAL_OBJ && new_i1.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_va->hdr, (KeelObjHdr *)(uintptr_t)new_i1.payload);
+        }
+        for (size_t c = 2; c < old_len; c++) {
+            old_va->items[c] = keel_val_unit();
+        }
+        old_va->len = 2;
+        CHECK(old_va->hdr.obj_size == orig_va_obj_size, "shrinking Variant preserves hdr.obj_size");
+        f->hdr.slots[3] = f->hdr.slots[1];
+        f->hdr.slots[1] = keel_val_unit();
+    }
+
+    /* Clear ALL temporary roots so ONLY old_rec and old_va reference the young objects! */
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    f->hdr.slots[7] = keel_val_unit();
+    CHECK(rt->gc_stats.write_barriers > wb_before, "FIP reuse write barriers recorded old->young edges");
+
+    /* Trigger minor GC (0xDE nursery poison) + nursery overwrite + major GC (+ shadow check) */
+    keel_gc_minor(rt);
+    for (int i = 0; i < 64; i++) {
+        CHECK(keel_rt_lit_str(rt, f, 4, "poison-overwrite-nursery-slots!", 31) == KEEL_OK, "churn");
+    }
+    f->hdr.slots[4] = keel_val_unit();
+    keel_gc_major(rt);
+
+    /* Assert exact survival of every field and payload! */
+    KeelObjRecord *r_after = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[2]);
+    CHECK(r_after == old_rec, "Record reused in-place identity preserved");
+    KeelObjString *rf0 = (KeelObjString *)keel_val_as_obj(r_after->fields[0]);
+    KeelObjRecord *rf1 = (KeelObjRecord *)keel_val_as_obj(r_after->fields[1]);
+    CHECK(rf0 && rf0->hdr.kind == KEEL_OBJ_STRING && strcmp(rf0->data, "fresh-young-rec-field") == 0,
+          "reused Record field 0 survived minor+major GC");
+    CHECK(rf1 && rf1->hdr.kind == KEEL_OBJ_RECORD && rf1->fields[2].payload == 777,
+          "reused Record field 1 nested young Record survived minor+major GC");
+    CHECK(r_after->fields[2].tag == KEEL_VAL_INT && r_after->fields[2].payload == 100,
+          "unmodified Record field 2 preserved");
+
+    KeelObjVariant *v_after = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[3]);
+    CHECK(v_after == old_va && v_after->len == 2 && strcmp(v_after->tag, "Pair") == 0,
+          "shrunk Variant metadata intact");
+    CHECK(v_after->hdr.obj_size == orig_va_obj_size, "Variant hdr.obj_size preserved across minor+major GC");
+    KeelObjString *vi0 = (KeelObjString *)keel_val_as_obj(v_after->items[0]);
+    KeelObjRecord *vi1 = (KeelObjRecord *)keel_val_as_obj(v_after->items[1]);
+    CHECK(vi0 && vi0->hdr.kind == KEEL_OBJ_STRING && strcmp(vi0->data, "fresh-young-var-item0") == 0,
+          "reused Variant item 0 survived minor+major GC");
+    CHECK(vi1 && vi1->hdr.kind == KEEL_OBJ_RECORD && vi1->fields[2].payload == 777,
+          "reused Variant item 1 survived minor+major GC");
+
+    /* Shrink 2 -> 0 (Empty) on the same OLD Variant and run major GC sweep */
+    for (size_t c = 0; c < v_after->len; c++) {
+        v_after->items[c] = keel_val_unit();
+    }
+    v_after->tag = "Empty";
+    v_after->len = 0;
+    keel_gc_minor(rt);
+    keel_gc_major(rt);
+    CHECK(v_after->hdr.obj_size == orig_va_obj_size && v_after->len == 0, "0-arity shrunk Variant survived");
+
+    /* Drop references and verify major GC sweeps both reused objects cleanly without byte mismatch */
+    f->hdr.slots[2] = keel_val_unit();
+    f->hdr.slots[3] = keel_val_unit();
+    keel_gc_major(rt);
+
+    f->hdr.result = keel_val_int(42);
+    return KEEL_STEP_DONE;
+}
+
+static void test_fip_reuse_gc_torture(void) {
+    static const char *const k_pair_rec_fields[] = { "a", "b", "seq" };
+    static const KeelSchema schemas[] = {
+        { "PairRec", KEEL_SCHEMA_RECORD, 3, k_pair_rec_fields }
+    };
+    static const KeelFnDesc fns[] = {
+        { "main", fn_fip_reuse_torture, 0, NULL, 8, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 1, schemas, 0, NULL, 1, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 64, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    CHECK(keel_rt_run_entry(rt, "main", &val, &fail), "fip_reuse_torture succeeded");
+    CHECK(fail == NULL && val.tag == KEEL_VAL_INT && val.payload == 42, "fip_reuse_torture returned 42");
+    keel_rt_destroy(rt);
+}
+
 static int32_t fn_cli_panic(KeelRt *rt, KeelFrame *f) {
     keel_rt_closure_make(rt, f, 0, 2, NULL, 0);
     keel_rt_defer_push(rt, f, 1, 0);
@@ -2011,6 +2201,7 @@ int main(int argc, char **argv) {
     test_embedded_nul_panic_text();
     test_cli_max_call_depth_validation();
     test_cabi_module_validation();
+    test_fip_reuse_gc_torture();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;
