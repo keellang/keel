@@ -56,7 +56,7 @@ RETIRED_V02_TOKENS = [
     "let rec",
 ]
 
-FROZEN_KEEL_RT_H_BLAKE256 = "6a625fb1714883703307284cc04222b93a8c65b29d92181a43c4ce919683362c"
+FROZEN_KEEL_RT_H_BLAKE256 = "49132a8cad280fb09e7fe524ab9aec57a745017345578f0d227dad523bb4b2de"
 
 GC_CORE_SYMBOLS = sorted([
     "keel_gc_core_checked_align8",
@@ -594,14 +594,14 @@ def suite_native_c_runtime():
     # 1. Frozen keel_rt.h BLAKE2b-256 + C<->LLVM 55-signature parity
     rt_h = open(os.path.join(rt_dir, "keel_rt.h"), "r", encoding="utf-8").read()
     rt_h_lines = [ln[:-1] if ln.endswith("\r") else ln for ln in rt_h.split("\n")]
-    assert "#define KEEL_NATIVE_ABI_VERSION 1" in [ln.strip() for ln in rt_h_lines], "missing KEEL_NATIVE_ABI_VERSION 1"
+    assert "#define KEEL_NATIVE_ABI_VERSION 2" in [ln.strip() for ln in rt_h_lines], "missing KEEL_NATIVE_ABI_VERSION 2"
     rt_h_norm = "\n".join(rt_h_lines).encode("utf-8")
     rt_h_hash = hashlib.blake2b(rt_h_norm, digest_size=32).hexdigest()
     assert rt_h_hash == FROZEN_KEEL_RT_H_BLAKE256, (
         f"keel_rt.h hash drift: {rt_h_hash} != {FROZEN_KEEL_RT_H_BLAKE256}"
     )
     llvm_abi_src = open(os.path.join(REPO, "compiler/llvm/llvm_abi.keel"), "r", encoding="utf-8").read()
-    assert "pub const abi_version: Int = 1" in llvm_abi_src, "compiler/llvm/llvm_abi.keel abi_version != 1"
+    assert "pub const abi_version: Int = 2" in llvm_abi_src, "compiler/llvm/llvm_abi.keel abi_version != 2"
     c_sigs = _parse_c_header_sigs(rt_h)
     ll_sigs = _parse_llvm_abi_sigs(llvm_abi_src)
     assert len(c_sigs) >= 50, f"expected >= 50 keel_rt_* signatures, got {len(c_sigs)}"
@@ -634,7 +634,7 @@ def suite_native_c_runtime():
             write_file(
                 cpp_src,
                 '#include "keel_rt.h"\n'
-                'static_assert(KEEL_NATIVE_ABI_VERSION == 1, "v1");\n'
+                'static_assert(KEEL_NATIVE_ABI_VERSION == 2, "v2");\n'
                 'static_assert(sizeof(KeelVal) == 16, "val16");\n'
                 'int main() { char *argv[] = { nullptr }; return keel_rt_main(nullptr, 0, argv) == 2 ? 0 : 1; }\n',
             )

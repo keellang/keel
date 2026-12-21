@@ -116,7 +116,7 @@ def generate(args):
         # Record a replayable command without machine-specific checkout or temp paths.
         source = "--stage0-ocaml _build/default/bin/main.exe" if args.stage0_ocaml else "--keel target/bootstrap/keel"
         info = dict(schema_version=1, archive_commit=commit, compiler_version=version,
-                    abi_version=1, llvm_version=llvm, targets=targets, runtime_snapshot_files=files,
+                    abi_version=2, llvm_version=llvm, targets=targets, runtime_snapshot_files=files,
                     generation_cmd=f"python3 bootstrap/generate_seeds.py {source} --archive-commit {commit}")
         (stage_out / "provenance.json").write_bytes((json.dumps(info, indent=2, sort_keys=True) + "\n").encode())
         (stage_out / MANIFEST).write_bytes(manifest(stage_out))

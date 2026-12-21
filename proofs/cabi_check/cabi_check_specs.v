@@ -24,7 +24,7 @@ Definition CABI_MAX_CONSTS_Z : Z := 1048576.
 Definition CABI_MAX_FNS_Z : Z := 1048576.
 Definition CABI_MAX_SLOTS_Z : Z := 1048576.
 Definition CABI_MAX_FIELDS_Z : Z := 65536.
-Definition CABI_ABI_VERSION_Z : Z := 1.
+Definition CABI_ABI_VERSION_Z : Z := 2.
 
 Definition MOD_OK : Z := 0.
 Definition MOD_ERR_NULL_MODULE : Z := 1.

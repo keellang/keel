@@ -1,4 +1,4 @@
-/* Standalone C11 ABI Stability Contract Suite for Keel Native Runtime v1.
+/* Standalone C11 ABI Stability Contract Suite for Keel Native Runtime v2.
  * Intentionally includes ONLY the public header "keel_rt.h" plus standard C11 headers
  * to verify self-containedness and exact binary layout/signature guarantees. */
 
@@ -13,7 +13,7 @@
  * 1. Compile-Time ABI Version & Enum Discriminant Locks
  * ============================================================================ */
 
-_Static_assert(KEEL_NATIVE_ABI_VERSION == 1, "KEEL_NATIVE_ABI_VERSION must remain 1");
+_Static_assert(KEEL_NATIVE_ABI_VERSION == 2, "KEEL_NATIVE_ABI_VERSION must be 2");
 
 _Static_assert(KEEL_OK == 0, "KEEL_OK must be 0");
 _Static_assert(KEEL_STEP_DONE == 0, "KEEL_STEP_DONE must be 0");
@@ -35,6 +35,10 @@ _Static_assert(KEEL_LAYOUT_MUT_SET == 4, "KEEL_LAYOUT_MUT_SET must be 4");
 _Static_assert(KEEL_LAYOUT_MUT_MAP == 5, "KEEL_LAYOUT_MUT_MAP must be 5");
 _Static_assert(KEEL_LAYOUT_BYTES == 6, "KEEL_LAYOUT_BYTES must be 6");
 _Static_assert(KEEL_LAYOUT_RECORD == 7, "KEEL_LAYOUT_RECORD must be 7");
+_Static_assert(KEEL_LAYOUT_LIST_I64 == 8, "KEEL_LAYOUT_LIST_I64 must be 8");
+_Static_assert(KEEL_LAYOUT_LIST_F64 == 9, "KEEL_LAYOUT_LIST_F64 must be 9");
+_Static_assert(KEEL_LAYOUT_MUT_LIST_I64 == 10, "KEEL_LAYOUT_MUT_LIST_I64 must be 10");
+_Static_assert(KEEL_LAYOUT_MUT_LIST_F64 == 11, "KEEL_LAYOUT_MUT_LIST_F64 must be 11");
 
 _Static_assert(KEEL_SCHEMA_RECORD == 0, "KEEL_SCHEMA_RECORD must be 0");
 _Static_assert(KEEL_SCHEMA_CLASS == 1, "KEEL_SCHEMA_CLASS must be 1");
@@ -57,6 +61,11 @@ _Static_assert(offsetof(KeelVal, tag) == 0, "KeelVal.tag offset must be 0");
 _Static_assert(offsetof(KeelVal, payload) == 8, "KeelVal.payload offset must be 8");
 
 #if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(KeelRtHeader) == 16, "KeelRtHeader size must be 16 on 64-bit");
+_Static_assert(_Alignof(KeelRtHeader) == 8, "KeelRtHeader align must be 8");
+_Static_assert(offsetof(KeelRtHeader, nursery_cur) == 0, "KeelRtHeader.nursery_cur @ 0");
+_Static_assert(offsetof(KeelRtHeader, nursery_limit) == 8, "KeelRtHeader.nursery_limit @ 8");
+
 _Static_assert(sizeof(KeelFrameHeader) == 32, "KeelFrameHeader size must be 32 on 64-bit");
 _Static_assert(_Alignof(KeelFrameHeader) == 8, "KeelFrameHeader align must be 8");
 _Static_assert(offsetof(KeelFrameHeader, pc) == 0, "KeelFrameHeader.pc @ 0");
@@ -104,6 +113,11 @@ _Static_assert(offsetof(KeelModule, const_count) == 32, "KeelModule.const_count 
 _Static_assert(offsetof(KeelModule, consts) == 40, "KeelModule.consts @ 40");
 _Static_assert(offsetof(KeelModule, fn_count) == 48, "KeelModule.fn_count @ 48");
 _Static_assert(offsetof(KeelModule, fns) == 56, "KeelModule.fns @ 56");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(sizeof(KeelRtHeader) == 8, "KeelRtHeader size must be 8 on 32-bit");
+_Static_assert(_Alignof(KeelRtHeader) == 4, "KeelRtHeader align must be 4");
+_Static_assert(offsetof(KeelRtHeader, nursery_cur) == 0, "KeelRtHeader.nursery_cur @ 0");
+_Static_assert(offsetof(KeelRtHeader, nursery_limit) == 4, "KeelRtHeader.nursery_limit @ 4");
 #endif
 
 /* ============================================================================
@@ -154,6 +168,8 @@ static void verify_public_prototypes_and_linkage(void) {
     CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, int32_t, int32_t), keel_rt_payload);
 
     CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, const int32_t *, int32_t), keel_rt_list_make);
+    CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, int32_t, const int32_t *, int32_t), keel_rt_list_make_typed);
+    CHECK_FN_PROTO(void *, (KeelRt *, int32_t, int32_t), keel_rt_alloc_young_slow);
     CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, int32_t, int32_t, int32_t), keel_rt_index);
     CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, int32_t), keel_rt_collection_new);
     CHECK_FN_PROTO(int32_t, (KeelRt *, KeelFrame *, int32_t, const char *, const int32_t *, int32_t, int32_t, int32_t), keel_rt_collection_op);
@@ -206,8 +222,11 @@ static void verify_abi_version_rejection(void) {
     KeelModule mod_v0 = { 0, 1, &sp0, 0, NULL, 0, NULL, 0, NULL };
     CHECK(keel_rt_main(&mod_v0, 1, argv) == 2, "abi_version=0 must exit with code 2");
 
-    KeelModule mod_v2 = { 2, 1, &sp0, 0, NULL, 0, NULL, 0, NULL };
-    CHECK(keel_rt_main(&mod_v2, 1, argv) == 2, "abi_version=2 must exit with code 2");
+    KeelModule mod_v1 = { 1, 1, &sp0, 0, NULL, 0, NULL, 0, NULL };
+    CHECK(keel_rt_main(&mod_v1, 1, argv) == 2, "abi_version=1 (ABI v1) must exit with code 2");
+
+    KeelModule mod_v3 = { 3, 1, &sp0, 0, NULL, 0, NULL, 0, NULL };
+    CHECK(keel_rt_main(&mod_v3, 1, argv) == 2, "abi_version=3 must exit with code 2");
 
     KeelModule mod_v999 = { 999, 1, &sp0, 0, NULL, 0, NULL, 0, NULL };
     CHECK(keel_rt_main_cli(&mod_v999, "main", KEEL_CLI_RET_UNIT, 1, argv) == 2,

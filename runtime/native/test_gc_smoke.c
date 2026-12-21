@@ -191,6 +191,8 @@ static void test_gc_generations(void) {
         free(rt->nursery_base);
         rt->nursery_cap = 4096;
         rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
+        rt->hdr.nursery_cur = rt->nursery_base;
+        keel_rt_sync_nursery_limit(rt);
     }
     KeelVal val = keel_val_unit();
     KeelObjFailure *fail = NULL;
@@ -564,8 +566,8 @@ static int32_t fn_sched_main(KeelRt *rt, KeelFrame *f) {
         keel_rt_field_get(rt, f, 12, 10, "suppressed", 0);
         KeelObjList *sup = (KeelObjList *)keel_val_as_obj(f->hdr.slots[12]);
         CHECK(sup && sup->len == 2, "2 suppressed failures");
-        KeelObjString *sm0 = (KeelObjString *)keel_val_as_obj(sup->arr->items[0]);
-        KeelObjString *sm1 = (KeelObjString *)keel_val_as_obj(sup->arr->items[1]);
+        KeelObjString *sm0 = (KeelObjString *)keel_val_as_obj(keel_list_get(sup, 0));
+        KeelObjString *sm1 = (KeelObjString *)keel_val_as_obj(keel_list_get(sup, 1));
         CHECK(strcmp(sm0->data, "cleanup two") == 0 && strcmp(sm1->data, "cleanup one") == 0, "LIFO suppressed");
 
         /* E. Mutex lock, panic poisoning, and poisoned rejection */
@@ -1317,12 +1319,14 @@ static void test_gc_safepoints(void) {
 #endif
     /* First evacuate a young slice and its young buffer in the same collection. */
     rt->gc_stress_enabled = false;
+    keel_rt_sync_nursery_limit(rt);
     KeelObjByteBuf *buf = keel_alloc_byte_buf(rt, 5);
     memcpy(buf->data, "abcde", 5);
     size_t r = keel_gc_root_push(rt, keel_val_obj(&buf->hdr));
     KeelObjSlice *slice = keel_alloc_slice_view(rt, r, 1, 3);
     rt->temp_roots[r] = keel_val_obj(&slice->hdr);
     rt->gc_stress_enabled = true;
+    keel_rt_sync_nursery_limit(rt);
     KeelFrame frame = {0};
     CHECK(keel_rt_tick(rt, &frame, -1) == KEEL_OK && rt->gc_stats.minor_gcs == 1,
           "tick collects a nonempty nursery");
@@ -1330,7 +1334,7 @@ static void test_gc_safepoints(void) {
           "tick skips an empty nursery");
     size_t i = 0;
     while (i < rt->nursery_cap && rt->nursery_base[i] == 0xDEu) i++;
-    CHECK(i == rt->nursery_cap && !rt->nursery_used, "tick poisons the entire nursery");
+    CHECK(i == rt->nursery_cap && !keel_rt_nursery_used(rt), "tick poisons the entire nursery");
     slice = (KeelObjSlice *)keel_val_as_obj(rt->temp_roots[r]);
     CHECK((slice->hdr.flags & KEEL_GC_OLD) && (slice->buf->hdr.flags & KEEL_GC_OLD) &&
           slice->start == 1 && slice->len == 3 &&
@@ -1745,9 +1749,9 @@ static int32_t fn_check_user_args(KeelRt *rt, KeelFrame *frame) {
     KeelObjList *lst = (KeelObjList *)keel_val_as_obj(lv);
     int64_t ok = (lst->len == 3) ? 1 : 0;
     if (ok) {
-        KeelObjString *s0 = (KeelObjString *)keel_val_as_obj(lst->arr->items[0]);
-        KeelObjString *s1 = (KeelObjString *)keel_val_as_obj(lst->arr->items[1]);
-        KeelObjString *s2 = (KeelObjString *)keel_val_as_obj(lst->arr->items[2]);
+        KeelObjString *s0 = (KeelObjString *)keel_val_as_obj(keel_list_get(lst, 0));
+        KeelObjString *s1 = (KeelObjString *)keel_val_as_obj(keel_list_get(lst, 1));
+        KeelObjString *s2 = (KeelObjString *)keel_val_as_obj(keel_list_get(lst, 2));
         ok = (s0->len == 6 && memcmp(s0->data, "--json", 6) == 0 &&
               s1->len == 7 && memcmp(s1->data, "--entry", 7) == 0 &&
               s2->len == 3 && memcmp(s2->data, "foo", 3) == 0) ? 1 : 0;
@@ -2349,10 +2353,10 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
     switch (f->hdr.pc) {
     case 0: {
         /* 1. Build input list [0 .. n_map-1] and run multi-core par.map with small worker heaps */
-        KeelObjList *in_l = keel_alloc_list(rt, (size_t)n_map);
+        KeelObjList *in_l = keel_alloc_list_typed(rt, (size_t)n_map, KEEL_LIST_ELEM_I64);
         in_l->len = (size_t)n_map;
         for (int32_t i = 0; i < n_map; i++) {
-            in_l->arr->items[i] = keel_val_int(i);
+            ((KeelObjI64Array *)in_l->arr)->items[i] = i;
         }
         f->hdr.slots[0] = keel_val_obj(&in_l->hdr);
         keel_rt_lit_str(rt, f, 1, "tag", 3);
@@ -2375,7 +2379,7 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
         keel_gc_major(rt);
         out_l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
         for (int32_t i = 0; i < n_map; i++) {
-            KeelObjTuple *tup = (KeelObjTuple *)keel_val_as_obj(out_l->arr->items[i]);
+            KeelObjTuple *tup = (KeelObjTuple *)keel_val_as_obj(keel_list_get(out_l, (size_t)i));
             CHECK(tup && tup->hdr.kind == KEEL_OBJ_TUPLE && tup->len == 2, "par.map tuple kind");
             CHECK(tup->hdr.reserved == 0, "spliced worker tuple reserved cleared to 0");
             KeelObjString *s = (KeelObjString *)keel_val_as_obj(tup->items[0]);
@@ -2386,10 +2390,10 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
         }
 
         /* 2. Non-associative par.reduce over odd size n_red (75 or 257) */
-        KeelObjList *rl = keel_alloc_list(rt, (size_t)n_red);
+        KeelObjList *rl = keel_alloc_list_typed(rt, (size_t)n_red, KEEL_LIST_ELEM_I64);
         rl->len = (size_t)n_red;
         for (int32_t i = 0; i < n_red; i++) {
-            rl->arr->items[i] = keel_val_int((i * 17) ^ 5);
+            ((KeelObjI64Array *)rl->arr)->items[i] = (i * 17) ^ 5;
         }
         f->hdr.slots[0] = keel_val_obj(&rl->hdr);
         keel_rt_closure_make(rt, f, 2, 1, NULL, 0);
@@ -2407,9 +2411,9 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
               "par.reduce exact non-associative binary bracket parity");
 
         /* 3. Concurrent Mutex.with_lock { g => g.get() } + Atomic.load() across workers */
-        KeelObjList *ml = keel_alloc_list(rt, (size_t)n_mtx);
+        KeelObjList *ml = keel_alloc_list_typed(rt, (size_t)n_mtx, KEEL_LIST_ELEM_I64);
         ml->len = (size_t)n_mtx;
-        for (int32_t i = 0; i < n_mtx; i++) ml->arr->items[i] = keel_val_int(i);
+        for (int32_t i = 0; i < n_mtx; i++) ((KeelObjI64Array *)ml->arr)->items[i] = i;
         f->hdr.slots[0] = keel_val_obj(&ml->hdr);
         f->hdr.slots[1] = keel_val_int(1000);
         int32_t mnew[1] = { 1 };
@@ -2426,7 +2430,7 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
         KeelObjList *out_m = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
         CHECK(out_m && (int32_t)out_m->len == n_mtx, "mutex+atomic par.map len");
         for (int32_t i = 0; i < n_mtx; i++) {
-            CHECK(out_m->arr->items[i].payload == 1077 + i, "mutex+atomic par.map value");
+            CHECK(keel_list_get(out_m, (size_t)i).payload == 1077 + i, "mutex+atomic par.map value");
         }
 
         /* 4. Same-worker Mutex re-entrancy inside parallel par.map MUST panic "mutex already locked" */
@@ -2447,9 +2451,9 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
               "same-worker mutex re-entrancy panicked 'mutex already locked'");
 
         /* 5. Canonical first-index panic propagation in par.map (indices 37, 38, 53, 91, 125) */
-        KeelObjList *pl = keel_alloc_list(rt, 160);
+        KeelObjList *pl = keel_alloc_list_typed(rt, 160, KEEL_LIST_ELEM_I64);
         pl->len = 160;
-        for (int32_t i = 0; i < 160; i++) pl->arr->items[i] = keel_val_int(i);
+        for (int32_t i = 0; i < 160; i++) ((KeelObjI64Array *)pl->arr)->items[i] = i;
         f->hdr.slots[0] = keel_val_obj(&pl->hdr);
         keel_rt_recover_enter(rt, f, 9, 7, 7);
         keel_rt_closure_make(rt, f, 2, 6, NULL, 0);
@@ -2472,9 +2476,9 @@ static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
               "par.map backtrace stitches worker callback -> parent caller");
 
         /* 6. Leftmost-postorder par.reduce combine(leaf0, leaf1) panic vs leaf2 panic */
-        KeelObjList *rl2 = keel_alloc_list(rt, 128);
+        KeelObjList *rl2 = keel_alloc_list_typed(rt, 128, KEEL_LIST_ELEM_I64);
         rl2->len = 128;
-        for (int32_t i = 0; i < 128; i++) rl2->arr->items[i] = keel_val_int(i);
+        for (int32_t i = 0; i < 128; i++) ((KeelObjI64Array *)rl2->arr)->items[i] = i;
         f->hdr.slots[0] = keel_val_obj(&rl2->hdr);
         keel_rt_recover_enter(rt, f, 9, 9, 7);
         keel_rt_closure_make(rt, f, 2, 7, NULL, 0);
@@ -2710,8 +2714,8 @@ static int32_t fn_ar_main(KeelRt *rt, KeelFrame *f) {
         keel_gc_major(rt);
         CHECK(keel_rt_builder_freeze(rt, f, 3, 0) == KEEL_OK, "freeze list");
         KeelObjList *lst = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
-        CHECK(lst && lst->len == 50 && ar_str_eq(lst->arr->items[7], "item-7") &&
-              ar_str_eq(lst->arr->items[49], "item-49"), "List.build items intact after minor+major GC");
+        CHECK(lst && lst->len == 50 && ar_str_eq(keel_list_get(lst, 7), "item-7") &&
+              ar_str_eq(keel_list_get(lst, 49), "item-49"), "List.build items intact after minor+major GC");
         keel_gc_minor(rt);
         CHECK(rt->stack_arena_used == base_mark, "compaction releases frozen list builder");
 
@@ -2793,8 +2797,8 @@ static int32_t fn_ar_main(KeelRt *rt, KeelFrame *f) {
         ar_push_str(rt, f, 11, 1, "parent-2");
         CHECK(keel_rt_builder_freeze(rt, f, 16, 11) == KEEL_OK, "freeze parent");
         KeelObjList *pl = (KeelObjList *)keel_val_as_obj(f->hdr.slots[16]);
-        CHECK(pl && pl->len == 3 && ar_str_eq(pl->arr->items[0], "parent-0") &&
-              ar_str_eq(pl->arr->items[1], "parent-1") && ar_str_eq(pl->arr->items[2], "parent-2"),
+        CHECK(pl && pl->len == 3 && ar_str_eq(keel_list_get(pl, 0), "parent-0") &&
+              ar_str_eq(keel_list_get(pl, 1), "parent-1") && ar_str_eq(keel_list_get(pl, 2), "parent-2"),
               "live parent builder survives the child panic");
         keel_gc_minor(rt);
         CHECK(rt->stack_arena_used == g_ar_slice_mark, "compaction releases parent down to the live slice");
@@ -2851,6 +2855,8 @@ static void test_scoped_stack_arena(void) {
         free(rt->nursery_base);
         rt->nursery_cap = 8192;
         rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
+        rt->hdr.nursery_cur = rt->nursery_base;
+        keel_rt_sync_nursery_limit(rt);
     }
 #ifdef KEEL_DEBUG_GC
     uint64_t shadow0 = rt->gc_shadow_checks;
@@ -2887,6 +2893,7 @@ static void test_scoped_stack_arena(void) {
     frame.hdr.slot_count = 8;
     /* The bare frame is not a GC root: keep the nursery fallbacks rooted. */
     rt->gc_stress_enabled = false;
+    keel_rt_sync_nursery_limit(rt);
     for (int32_t i = 0; i < 3; i++) {
         CHECK(keel_rt_builder_new(rt, &frame, i, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "nested builder");
     }
@@ -2914,6 +2921,7 @@ static void test_scoped_stack_arena(void) {
     rt->stack_arena_base = NULL;
     rt->stack_arena_cap = 0;
     rt->gc_stress_enabled = false;
+    keel_rt_sync_nursery_limit(rt);
     for (int i = 0; i < 8; i++) slots[i] = keel_val_unit();
     CHECK(keel_rt_builder_new(rt, &frame, 0, KEEL_LAYOUT_BYTES, 0, 0) == KEEL_OK, "disabled bytes builder");
     KeelObjHdr *db = keel_val_as_obj(slots[0]);
@@ -2948,6 +2956,130 @@ static void test_scoped_stack_arena(void) {
     keel_rt_destroy(rt);
 }
 
+static int32_t fn_abiv2_lists(KeelRt *rt, KeelFrame *f) {
+    CHECK(keel_rt_collection_new(rt, f, 0, KEEL_LAYOUT_MUT_LIST_I64) == KEEL_OK, "mut_list_i64 new");
+    for (int64_t i = 0; i < 200; i++) {
+        f->hdr.slots[1] = keel_val_int(i * 3 - 50);
+        int32_t pargs[2] = { 0, 1 };
+        CHECK(keel_rt_collection_op(rt, f, 2, "push", pargs, 2, -1, -1) == KEEL_OK, "i64 push");
+    }
+    KeelObjMutable *mi = (KeelObjMutable *)keel_val_as_obj(f->hdr.slots[0]);
+    KeelObjList *li = (KeelObjList *)keel_val_as_obj(mi->inner);
+    CHECK(li && li->len == 200 && li->elem_kind == KEEL_LIST_ELEM_I64 &&
+          li->arr && li->arr->kind == KEEL_OBJ_I64_ARRAY,
+          "MutList[Int] backed by KEEL_OBJ_I64_ARRAY");
+    CHECK(li->arr->obj_size < keel_flex_alloc_size(sizeof(KeelObjValArray), offsetof(KeelObjValArray, items),
+                                                   keel_list_arr_cap(li), sizeof(KeelVal), 0),
+          "KEEL_OBJ_I64_ARRAY uses half the element memory of KeelObjValArray");
+    int32_t sargs[1] = { 0 };
+    CHECK(keel_rt_collection_op(rt, f, 3, "snapshot", sargs, 1, -1, -1) == KEEL_OK, "i64 snapshot");
+    KeelObjList *snap = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+    CHECK(snap->arr->kind == KEEL_OBJ_I64_ARRAY && snap->len == 200, "snapshot preserves I64_ARRAY");
+    KeelObjList *boxed = keel_alloc_list(rt, 200);
+    f->hdr.slots[13] = keel_val_obj(&boxed->hdr);
+    snap = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+    boxed->len = 200;
+    for (size_t i = 0; i < 200; i++) {
+        ((KeelObjValArray *)boxed->arr)->items[i] = keel_val_int((int64_t)i * 3 - 50);
+    }
+    CHECK(keel_try_equal_sync(rt, false, f->hdr.slots[3], f->hdr.slots[13], 0) == 1,
+          "unboxed I64 list == boxed VAL list");
+    int64_t h1 = 0, h2 = 0;
+    CHECK(keel_try_hash_sync(KEEL_FNV_OFFSET, f->hdr.slots[3], &h1, 0) &&
+          keel_try_hash_sync(KEEL_FNV_OFFSET, f->hdr.slots[13], &h2, 0) && h1 == h2,
+          "unboxed I64 list hash == boxed VAL list hash");
+    keel_gc_minor(rt);
+    keel_gc_major(rt);
+    snap = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+    CHECK(snap->arr->kind == KEEL_OBJ_I64_ARRAY && keel_list_get(snap, 199).payload == 199 * 3 - 50,
+          "I64_ARRAY survives minor + major GC with exact elements");
+
+    /* 3. Unboxed F64 numeric list: exact -0.0 / +0.0 / NaN bit preservation & IEEE equality */
+    f->hdr.slots[4] = keel_val_float_bits(UINT64_C(0x8000000000000000));
+    f->hdr.slots[5] = keel_val_float_bits(UINT64_C(0x0000000000000000));
+    f->hdr.slots[6] = keel_val_float_bits(UINT64_C(0x7ff8000000000042));
+    int32_t fargs[3] = { 4, 5, 6 };
+    CHECK(keel_rt_list_make_typed(rt, f, 7, KEEL_LAYOUT_LIST_F64, fargs, 3) == KEEL_OK, "list_make_typed F64");
+    keel_gc_minor(rt);
+    keel_gc_major(rt);
+    KeelObjList *lf = (KeelObjList *)keel_val_as_obj(f->hdr.slots[7]);
+    CHECK(lf->arr->kind == KEEL_OBJ_F64_ARRAY && lf->len == 3, "F64_ARRAY kind preserved across GC");
+    CHECK((uint64_t)keel_list_get(lf, 0).payload == UINT64_C(0x8000000000000000), "-0.0 sign bit preserved");
+    CHECK((uint64_t)keel_list_get(lf, 2).payload == UINT64_C(0x7ff8000000000042), "NaN payload preserved");
+    CHECK(keel_try_equal_sync(rt, false, f->hdr.slots[7], f->hdr.slots[7], 0) == 0,
+          "F64 list with NaN != itself");
+    f->hdr.slots[9] = keel_val_float_bits(UINT64_C(0x8000000000000000));
+    f->hdr.slots[10] = keel_val_float_bits(UINT64_C(0x0000000000000000));
+    int32_t z1[2] = { 9, 10 };
+    int32_t z2[2] = { 10, 9 };
+    CHECK(keel_rt_list_make_typed(rt, f, 11, KEEL_LAYOUT_LIST_F64, z1, 2) == KEEL_OK, "z1");
+    CHECK(keel_rt_list_make_typed(rt, f, 12, KEEL_LAYOUT_LIST_F64, z2, 2) == KEEL_OK, "z2");
+    CHECK(keel_try_equal_sync(rt, false, f->hdr.slots[11], f->hdr.slots[12], 0) == 1,
+          "F64_ARRAY [-0.0, +0.0] == [+0.0, -0.0]");
+    f->hdr.result = keel_val_int(1);
+    return KEEL_STEP_DONE;
+}
+
+static void test_abi_v2_inline_nursery_and_unboxed_arrays(void) {
+    /* 1. KeelRtHeader inline bump-pointer fast mode vs slow/instrumented trap */
+    KeelRt *rt = keel_rt_create(NULL, 512, false);
+    if (!rt->gc_stress_enabled) {
+        CHECK(rt->hdr.nursery_cur == rt->nursery_base, "fast mode nursery_cur starts at base");
+        CHECK(rt->hdr.nursery_limit == rt->nursery_base + rt->nursery_cap, "fast mode nursery_limit == end");
+        size_t sz = (offsetof(KeelObjTuple, items) + 2 * sizeof(KeelVal) + 7u) & ~(size_t)7u;
+        uintptr_t rem = (uintptr_t)rt->hdr.nursery_limit - (uintptr_t)rt->hdr.nursery_cur;
+        CHECK(rem >= sz, "fast mode has inline nursery room");
+        KeelObjTuple *t = (KeelObjTuple *)(void *)rt->hdr.nursery_cur;
+        rt->hdr.nursery_cur += sz;
+        memset(t, 0, sz);
+        t->hdr.kind = KEEL_OBJ_TUPLE;
+        t->hdr.obj_size = sz;
+        t->len = 2;
+        t->items[0] = keel_val_int(42);
+        t->items[1] = keel_val_int(99);
+        CHECK(keel_rt_nursery_used(rt) == sz, "inline bump advances keel_rt_nursery_used");
+        size_t r = keel_gc_root_push(rt, keel_val_obj(&t->hdr));
+        keel_gc_minor(rt);
+        KeelObjTuple *promoted = (KeelObjTuple *)keel_val_as_obj(rt->temp_roots[r]);
+        CHECK(promoted && (promoted->hdr.flags & KEEL_GC_OLD) &&
+              promoted->items[0].payload == 42 && promoted->items[1].payload == 99,
+              "inline-bumped tuple survives minor GC promotion");
+        CHECK(rt->hdr.nursery_cur == rt->nursery_base &&
+              rt->hdr.nursery_limit == rt->nursery_base + rt->nursery_cap,
+              "minor GC resets nursery_cur and nursery_limit in fast mode");
+        keel_gc_root_pop(rt, r);
+    } else {
+        CHECK(rt->hdr.nursery_limit == rt->hdr.nursery_cur,
+              "stress mode traps inline bump via nursery_limit == nursery_cur");
+    }
+    keel_rt_destroy(rt);
+
+    KeelRt *rt_stats = keel_rt_create(NULL, 512, true);
+    CHECK(rt_stats->hdr.nursery_limit == rt_stats->hdr.nursery_cur,
+          "gc_stats mode traps inline bump via nursery_limit == nursery_cur");
+    size_t cell_sz = (sizeof(KeelObjCell) + 7u) & ~(size_t)7u;
+    KeelObjCell *c = (KeelObjCell *)keel_rt_alloc_young_slow(rt_stats, KEEL_OBJ_CELL, (int32_t)cell_sz);
+    CHECK(c && c->hdr.kind == KEEL_OBJ_CELL && rt_stats->gc_stats.young_allocs == 1,
+          "keel_rt_alloc_young_slow allocates and updates gc_stats");
+    CHECK(rt_stats->hdr.nursery_limit == rt_stats->hdr.nursery_cur,
+          "stats mode keeps nursery_limit == nursery_cur after slow alloc");
+    keel_rt_destroy(rt_stats);
+
+    /* 2. Run unboxed I64/F64 list torture inside a rooted KeelFrame */
+    static const KeelFnDesc fns[] = {
+        { "main", fn_abiv2_lists, 0, NULL, 16, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, fns
+    };
+    KeelRt *rt_list = keel_rt_create(&mod, 512, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    CHECK(keel_rt_run_entry(rt_list, "main", &val, &fail) && val.payload == 1,
+          "unboxed I64/F64 list suite succeeded under rooted frame");
+    keel_rt_destroy(rt_list);
+}
+
 int main(int argc, char **argv) {
     /* If invoked with --cli-test, exercise keel_rt_main directly with remaining flags */
     if (argc >= 2 && strcmp(argv[1], "--cli-test") == 0) {
@@ -2980,6 +3112,7 @@ int main(int argc, char **argv) {
     test_cabi_module_validation();
     test_fip_reuse_gc_torture();
     test_disentangled_par_multicore();
+    test_abi_v2_inline_nursery_and_unboxed_arrays();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;

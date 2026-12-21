@@ -76,7 +76,8 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
     rt->nursery_cap = parse_env_size("KEEL_GC_NURSERY_BYTES", KEEL_DEFAULT_NURSERY_BYTES);
     rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
     if (!rt->nursery_base) abort();
-    rt->nursery_used = 0;
+    rt->hdr.nursery_cur = rt->nursery_base;
+    keel_rt_sync_nursery_limit(rt);
 
     rt->major_min_threshold = parse_env_size("KEEL_GC_MAJOR_BYTES", KEEL_DEFAULT_MAJOR_BYTES);
     rt->major_threshold = rt->major_min_threshold;
@@ -499,6 +500,14 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         }
         break;
     }
+    case KEEL_OBJ_I64_ARRAY:
+        SCALAR(((KeelObjI64Array *)obj)->cap);
+        CONTENTS(((KeelObjI64Array *)obj)->items, ((KeelObjI64Array *)obj)->cap * sizeof(int64_t));
+        break;
+    case KEEL_OBJ_F64_ARRAY:
+        SCALAR(((KeelObjF64Array *)obj)->cap);
+        CONTENTS(((KeelObjF64Array *)obj)->items, ((KeelObjF64Array *)obj)->cap * sizeof(uint64_t));
+        break;
     case KEEL_OBJ_FAILURE: {
         KeelObjFailure *o = (KeelObjFailure *)obj;
         SCALAR(o->at.start);
@@ -553,7 +562,8 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
     case KEEL_OBJ_LIST: {
         KeelObjList *o = (KeelObjList *)obj;
         SCALAR(o->len);
-        VISIT_OBJ(KeelObjValArray, o->arr);
+        SCALAR(o->elem_kind);
+        VISIT_OBJ(KeelObjHdr, o->arr);
         break;
     }
     case KEEL_OBJ_TABLE_ENTRY: {
@@ -831,7 +841,7 @@ static ShadowGraph shadow_snapshot(KeelRt *rt, const char *phase, bool after) {
 
         /* Reject stale nursery addresses before reading a poisoned header. */
         uintptr_t offset = (uintptr_t)obj - (uintptr_t)rt->nursery_base;
-        if (offset < rt->nursery_cap && (after || offset >= rt->nursery_used)) {
+        if (offset < rt->nursery_cap && (after || offset >= keel_rt_nursery_used(rt))) {
             fprintf(stderr, "[keel-gc] %s node %zu child %zu: stale nursery pointer %p (+%" PRIuPTR ")\n",
                     phase, id, child, (void *)obj, offset);
             abort();
@@ -953,10 +963,11 @@ static void keel_gc_minor_only(KeelRt *rt) {
     }
 
     if (rt->gc_stress_enabled) {
-        KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, rt->nursery_used };
+        KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, keel_rt_nursery_used(rt) };
         keel_gc_core_poison_nursery(&arena, 0xDEu);
     }
-    rt->nursery_used = 0;
+    rt->hdr.nursery_cur = rt->nursery_base;
+    keel_rt_sync_nursery_limit(rt);
     rt->gc_stats.minor_gcs++;
 #ifdef KEEL_DEBUG_GC
     shadow_check(rt, &before, "after minor");
@@ -989,7 +1000,7 @@ void keel_gc_major(KeelRt *rt) {
 #ifdef KEEL_DEBUG_GC
     ShadowGraph before = shadow_snapshot(rt, "before major", false);
 #endif
-    if (rt->nursery_used > 0 || rt->remset_count > 0) {
+    if (keel_rt_nursery_used(rt) > 0 || rt->remset_count > 0) {
         keel_gc_minor_only(rt);
     }
 
@@ -1069,20 +1080,26 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
 KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
     size_t sz = 0;
     if (!keel_gc_checked_align8(size, &sz)) abort();
-    if (rt->gc_stress_enabled && rt->nursery_used > 0) keel_gc_minor(rt);
+    size_t used = keel_rt_nursery_used(rt);
+    if (rt->gc_stress_enabled && used > 0) {
+        keel_gc_minor(rt);
+        used = 0;
+    }
     if (sz > rt->nursery_cap / 2) {
         return keel_gc_alloc_old(rt, kind, sz);
     }
-    if (sz > rt->nursery_cap - rt->nursery_used) {
+    if (sz > rt->nursery_cap - used) {
         keel_gc_minor(rt);
+        used = 0;
     }
-    KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, rt->nursery_used };
+    KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, used };
     KeelObjHdr *obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);
     if (!obj) abort();
     obj->reserved = rt->worker_id;
-    rt->nursery_used = arena.used;
-    if (rt->nursery_used > rt->gc_stats.peak_nursery_bytes) {
-        rt->gc_stats.peak_nursery_bytes = rt->nursery_used;
+    rt->hdr.nursery_cur = rt->nursery_base + arena.used;
+    keel_rt_sync_nursery_limit(rt);
+    if (arena.used > rt->gc_stats.peak_nursery_bytes) {
+        rt->gc_stats.peak_nursery_bytes = arena.used;
     }
 
     rt->gc_stats.young_allocs++;
@@ -1091,6 +1108,11 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
         keel_prof_record_alloc(rt, sz);
     }
     return obj;
+}
+
+void *keel_rt_alloc_young_slow(KeelRt *rt, int32_t kind, int32_t size) {
+    if (!rt || size <= 0) abort();
+    return (void *)keel_gc_alloc_young(rt, (KeelObjKind)kind, (size_t)size);
 }
 
 static size_t arena_obj_keep_end(const KeelRt *rt, size_t min_off, const KeelObjHdr *o) {
@@ -1165,7 +1187,7 @@ KeelObjHdr *keel_gc_alloc_scoped_slow(KeelRt *rt, KeelObjKind kind, size_t size)
     }
     /* Same safepoint contract as keel_gc_alloc_young; a collection never moves
      * or resizes the stack arena. */
-    if (rt->gc_stress_enabled && rt->nursery_used > 0) keel_gc_minor(rt);
+    if (rt->gc_stress_enabled && keel_rt_nursery_used(rt) > 0) keel_gc_minor(rt);
     uint8_t *bytes = rt->stack_arena_base + rt->stack_arena_used;
     memset(bytes, 0, sz);
     KeelObjHdr *obj = (KeelObjHdr *)bytes;

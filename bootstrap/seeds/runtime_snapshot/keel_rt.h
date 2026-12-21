@@ -16,7 +16,7 @@ extern "C" {
  *   - C11 generational-GC native runtime (runtime/native/)
  * ============================================================================ */
 
-#define KEEL_NATIVE_ABI_VERSION 1
+#define KEEL_NATIVE_ABI_VERSION 2
 
 /* Step return codes for compiled LLVM functions and runtime helpers. */
 #define KEEL_OK             0 /* Instruction completed synchronously; fall through */
@@ -36,14 +36,18 @@ typedef enum KeelValTag {
 
 /* Layout kinds for Collection_new and Builder_new. */
 typedef enum KeelLayoutKind {
-    KEEL_LAYOUT_LIST     = 0,
-    KEEL_LAYOUT_SET      = 1,
-    KEEL_LAYOUT_MAP      = 2,
-    KEEL_LAYOUT_MUT_LIST = 3,
-    KEEL_LAYOUT_MUT_SET  = 4,
-    KEEL_LAYOUT_MUT_MAP  = 5,
-    KEEL_LAYOUT_BYTES    = 6,
-    KEEL_LAYOUT_RECORD   = 7
+    KEEL_LAYOUT_LIST         = 0,
+    KEEL_LAYOUT_SET          = 1,
+    KEEL_LAYOUT_MAP          = 2,
+    KEEL_LAYOUT_MUT_LIST     = 3,
+    KEEL_LAYOUT_MUT_SET      = 4,
+    KEEL_LAYOUT_MUT_MAP      = 5,
+    KEEL_LAYOUT_BYTES        = 6,
+    KEEL_LAYOUT_RECORD       = 7,
+    KEEL_LAYOUT_LIST_I64     = 8,
+    KEEL_LAYOUT_LIST_F64     = 9,
+    KEEL_LAYOUT_MUT_LIST_I64 = 10,
+    KEEL_LAYOUT_MUT_LIST_F64 = 11
 } KeelLayoutKind;
 
 typedef enum KeelSchemaKind {
@@ -60,6 +64,18 @@ typedef struct KeelVal {
 
 typedef struct KeelRt KeelRt;
 typedef struct KeelFrame KeelFrame;
+
+/* Public prefix of KeelRt accessed directly by LLVM IR (ABI v2, ADR-0001 Option A).
+ * LLVM type: %KeelRtHdr = type { ptr, ptr }
+ *   field 0 (offset 0): nursery_cur   (uint8_t *)
+ *   field 1 (offset 8 on 64-bit / 4 on 32-bit): nursery_limit (uint8_t *)
+ * Invariant: nursery_base <= nursery_cur <= nursery_limit <= nursery_base + nursery_cap.
+ * In slow/instrumented/worker modes nursery_limit == nursery_cur so inline bump checks
+ * always trap to keel_rt_alloc_young_slow. */
+typedef struct KeelRtHeader {
+    uint8_t *nursery_cur;
+    uint8_t *nursery_limit;
+} KeelRtHeader;
 
 /* Public prefix of KeelFrame accessed directly by LLVM IR.
  * LLVM type: %KeelFrame = type { i32, i32, ptr, %KeelVal }
@@ -176,6 +192,8 @@ int32_t keel_rt_tag_is(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t arg0, 
 int32_t keel_rt_payload(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t arg0, int32_t index);
 
 int32_t keel_rt_list_make(KeelRt *rt, KeelFrame *frame, int32_t dst, const int32_t *args, int32_t argc);
+int32_t keel_rt_list_make_typed(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t layout_kind, const int32_t *args, int32_t argc);
+void * keel_rt_alloc_young_slow(KeelRt *rt, int32_t kind, int32_t size);
 int32_t keel_rt_index(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t recv_slot, int32_t idx_slot, int32_t span_id);
 int32_t keel_rt_collection_new(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t layout_kind);
 int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op, const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc);

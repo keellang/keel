@@ -524,7 +524,7 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
     if (!p->argv) return "io error";
     p->argv[0] = prog->data;
     for (size_t i = 0; i < list->len; i++) {
-        KeelObjString *arg = (KeelObjString *)keel_val_as_obj(list->arr->items[i]);
+        KeelObjString *arg = (KeelObjString *)keel_val_as_obj(keel_list_get(list, i));
         if (!arg || arg->hdr.kind != KEEL_OBJ_STRING || has_nul_str(arg)) return "io error";
         p->argv[i + 1] = arg->data;
     }
@@ -541,7 +541,7 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
         if (input->len) p->input = input->buf->data + input->start;
         p->timeout_ms = slots[args[5]].payload;
         for (size_t i = 0; i < vars->len; i++) {
-            KeelObjTuple *pair = (KeelObjTuple *)keel_val_as_obj(vars->arr->items[i]);
+            KeelObjTuple *pair = (KeelObjTuple *)keel_val_as_obj(keel_list_get(vars, i));
             if (!pair || pair->hdr.kind != KEEL_OBJ_TUPLE || pair->len != 2) return "io error";
             KeelObjString *key = (KeelObjString *)keel_val_as_obj(pair->items[0]), *val;
             if (!key || key->hdr.kind != KEEL_OBJ_STRING) return "io error";
