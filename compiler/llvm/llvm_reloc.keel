@@ -8,6 +8,7 @@ import module llvm.llvm_abi as abi
 import module llvm.llvm_emit as emit
 import module llvm.llvm_meta as meta
 import module llvm.llvm_debug as dwarf
+import module llvm.llvm_reuse as reuse
 import module support.blake256
 import module support.diag
 
@@ -18,8 +19,9 @@ pub record SplitPlan(sp_units: List[UnitPlan], sp_glue_ll: String)
 pub record LazyUnit(lu_owner: link.Owner, lu_owner_key: String, lu_reloc_sym: String,
                     lu_fn_count: Int, lu_span_count: Int, lu_ctfe_sig: String, lu_funcs: List[ir.Func])
 pub record LazySplitPlan(lsp_units: List[LazyUnit], lsp_glue_ll: String,
-                         lsp_debug: Bool, lsp_mode: meta.Mode, lsp_symbols: Map[String, String],
-                         lsp_ctfe: Set[String])
+                         lsp_debug: Bool, lsp_opt_reuse: Bool, lsp_mode: meta.Mode,
+                         lsp_symbols: Map[String, String], lsp_ctfe: Set[String],
+                         lsp_schemas: List[(String, ir.Schema)])
 
 fn owner_key(owner: link.Owner) -> String / {} = match owner {
   .OwnerPrelude => "prelude",
@@ -152,6 +154,7 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
     }
     fi = fi + 1
   }
+  let mut any_reuse = false
   let mut i = 0
   while i < u.lu_funcs.len {
     let f = u.lu_funcs[i]
@@ -159,11 +162,13 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
       .Some(s) => s, .None => panic("missing step symbol for function: ${f.name}")
     }
     let resolver = emit.UnitResolver(vis, step, u.lu_reloc_sym, slots, spans)
-    ignore(emit.emit_func_with_fast(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns))
+    let rplan = if p.lsp_opt_reuse { reuse.analyze_func(p.lsp_schemas, f) } else { reuse.empty_plan() }
+    let (_, used_r) = emit.emit_func_with_reuse(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, rplan)
+    if used_r { any_reuse = true }
     i = i + 1
   }
   let out = MutList[String].new()
-  abi.emit_header_with_intrinsics(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs))
+  abi.emit_header_with_options(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs), any_reuse)
   out.push("@${u.lu_reloc_sym} = external ${vis} constant [${entries.len + 1} x i32], align 4\n\n")
   meta.emit_pools(out, m)
   code.snapshot().for_each(part => out.push(part))
@@ -171,7 +176,8 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
   out.snapshot().join("")
 }
 
-pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} {
+pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[String],
+                            linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} {
   let mode = match lib_prefix { .None => meta.Mode.ModeExe, .Some(p) => meta.Mode.ModeLib(p) }
   let program = validator.program(linked.lk_verified)
   let groups = MutMap[String, MutList[ir.Func]].new()
@@ -241,8 +247,11 @@ pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -
   let sym_map = Map[String, String].build { sm =>
     symbols.entries().for_each(p => ignore(sm.insert(p.0, p.1)))
   }
-  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, mode, sym_map, ctfe))
+  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas))
 }
+
+pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} =
+  plan_lazy_with_reuse(debug, false, lib_prefix, linked)
 
 pub fn plan(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[SplitPlan, String] / {IO, Mut} {
   let lp = plan_lazy(debug, lib_prefix, linked)?

@@ -1,0 +1,558 @@
+import package std module path
+import package keel_compiler module pkg.mod_graph as graph
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module wasm.wasm_compile as wc
+import package keel_compiler module wasm.wasm_runtime as wr
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reuse as lreuse
+import package keel_compiler module build.build_cache as bc
+import package keel_compiler module build.incremental_build as ibuild
+
+fn has_sub(haystack: String, needle: String) -> Bool / {} {
+  let hb = haystack.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn count_sub(haystack: String, needle: String) -> Int / {} {
+  let hb = haystack.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return 0 }
+  let mut hits = 0
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<(i + nb.len)] == nb {
+      hits = hits + 1
+      i = i + nb.len
+    } else {
+      i = i + 1
+    }
+  }
+  hits
+}
+
+fn parse_gc_stat(stderr_text: String, key: String) -> Option[Int] / {} {
+  let marker = "${key}=".bytes()
+  let raw = stderr_text.bytes()
+  let mut i = 0
+  while i + marker.len <= raw.len {
+    if raw[i..<(i + marker.len)] == marker {
+      let mut j = i + marker.len
+      if j >= raw.len || raw[j] < 48 || raw[j] > 57 { return .None }
+      let mut acc = 0
+      while j < raw.len && raw[j] >= 48 && raw[j] <= 57 {
+        acc = acc * 10 + (raw[j] - 48)
+        j = j + 1
+      }
+      return .Some(acc)
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn make_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_fip_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+pub fn test_fip_reuse_positive_analysis_and_llvm_lowering() -> Result[Unit, String] / Mut {
+  let src = [
+    "record State(a: Int, b: Int, c: Int, d: Int)",
+    "enum Expr {",
+    "  Empty,",
+    "  Lit(v: Int),",
+    "  Pair(a: Int, b: Int),",
+    "  Quad(a: Int, b: Int, c: Int, d: Int)",
+    "}",
+    "fn chain_copy(x: Int) -> State / {} {",
+    "  let s0 = State(x, x + 1, x + 2, x + 3)",
+    "  let s1 = s0.copy(a = s0.a + 10)",
+    "  let s2 = s1.copy(b = s1.b + 20)",
+    "  let s3 = s2.copy(c = s2.c + 30)",
+    "  let s4 = s3.copy(d = s3.d + 40)",
+    "  s4",
+    "}",
+    "fn rebuild_ast(kind: Int, x: Int) -> Expr / {} {",
+    "  let e0 = if (kind & 1) == 0 {",
+    "    Expr.Quad(x, x + 1, x + 2, x + 3)",
+    "  } else {",
+    "    Expr.Pair(x, x + 5)",
+    "  }",
+    "  let e1 = match e0 {",
+    "    .Quad(a, b, c, d) => Expr.Pair(a + b, c + d),",
+    "    .Pair(a, b) => Expr.Pair(a * 2, b * 3),",
+    "    .Lit(v) => Expr.Lit(v + 1),",
+    "    .Empty => Expr.Empty",
+    "  }",
+    "  match e1 {",
+    "    .Pair(a, b) if a == b => Expr.Empty,",
+    "    .Pair(a, b) => Expr.Lit(a + b),",
+    "    .Lit(v) => Expr.Lit(v),",
+    "    _ => Expr.Empty",
+    "  }",
+    "}",
+    "fn main() -> Int / {} {",
+    "  let st = chain_copy(5)",
+    "  let ex = rebuild_ast(0, 7)",
+    "  let v = match ex { .Lit(n) => n, _ => 0 }",
+    "  st.a + st.b + st.c + st.d + v",
+    "}"
+  ].join("\n")
+
+  let v_raw = ir_source.lower("pos_reuse.keel", src)?
+  let v_opt = ir_opt.optimize(ir_opt.default_config(), v_raw)?
+
+  // Verify default LLVM emission (opt_reuse=false) is byte-identical to emit_program and emits zero FIP sites.
+  let ll_base = lemit.emit_program(labi.native64(), v_opt)
+  let ll_off = lemit.emit_program_with_reuse(labi.native64(), v_opt, false)
+  if ll_base != ll_off { return .Err("opt_reuse=false drifted from baseline emit_program") }
+  if has_sub(ll_off, "keel.fip_reuse") || has_sub(ll_off, "@keel_gc_write_barrier_obj") {
+    return .Err("opt_reuse=false unexpectedly emitted FIP reuse constructs")
+  }
+
+  // Verify positive reuse analysis after full ir_opt optimization!
+  let (plans_opt, stats_opt) = lreuse.analyze_program(iv.program(v_opt))
+  if stats_opt.st_copy_reuses != 4 {
+    return .Err("expected 4 chained Record.copy reuses, got ${stats_opt.st_copy_reuses}")
+  }
+  if stats_opt.st_variant_reuses < 5 {
+    return .Err("expected >= 5 Enum Variant reuses across same-arity & shrinking transitions, got ${stats_opt.st_variant_reuses}")
+  }
+  match plans_opt.get("chain_copy") {
+    .Some(fp) => if fp.stats.st_copy_reuses != 4 {
+      return .Err("chain_copy expected 4 copy reuses, got ${fp.stats.st_copy_reuses}")
+    },
+    .None => return .Err("missing chain_copy in reuse plans")
+  }
+
+  // Verify LLVM IR with opt_reuse=true lowers all 4 copies in-place without @keel_rt_copy calls.
+  let ll_on = lemit.emit_program_with_reuse(labi.native64(), v_opt, true)
+  if count_sub(ll_on, "; keel.fip_reuse.copy") != 4 {
+    return .Err("expected 4 inline keel.fip_reuse.copy sites in LLVM IR")
+  }
+  if count_sub(ll_on, "call i32 @keel_rt_copy(") != 0 {
+    return .Err("expected zero @keel_rt_copy calls in chain_copy with opt_reuse=true")
+  }
+  if count_sub(ll_on, "; keel.fip_reuse.variant") < 5 {
+    return .Err("expected >= 5 inline keel.fip_reuse.variant sites in LLVM IR")
+  }
+  if !has_sub(ll_on, "declare void @keel_gc_write_barrier_obj(ptr, ptr, ptr)") {
+    return .Err("missing @keel_gc_write_barrier_obj declaration in reuse LLVM header")
+  }
+  if !has_sub(ll_on, "call void @keel_gc_write_barrier_obj(") {
+    return .Err("missing @keel_gc_write_barrier_obj call in reuse LLVM body")
+  }
+
+  // Verify 32-bit wasm32-wasip1 pointer-width header emission for reuse structs.
+  let ll_wasi = lemit.emit_program_with_reuse(labi.wasm32_wasi(), v_opt, true)
+  if !has_sub(ll_wasi, "%KeelObjHdr = type { i8, i8, i16, i32, i32, ptr }") {
+    return .Err("32-bit wasm32-wasip1 %KeelObjHdr size_t width mismatch")
+  }
+  .Ok(unit)
+}
+
+pub fn test_fip_reuse_negative_anti_aliasing() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "record Point(x: Int, y: Int)",
+    "enum Sized {",
+    "  Small(a: Int),",
+    "  Big(a: Int, b: Int, c: Int, d: Int)",
+    "}",
+    "// 1. Function param .copy MUST NOT reuse",
+    "fn neg_param(p: Point) -> Point / {} = p.copy(x = p.x + 1)",
+    "// 2. Aliased variable (`let b = a.copy(...); use(a)`) MUST NOT reuse",
+    "fn neg_aliased(n: Int) -> (Point, Point) / {} {",
+    "  let a = Point(n, n + 1)",
+    "  let b = a.copy(x = n + 10)",
+    "  (b, a)",
+    "}",
+    "// 3a. Closure-captured record MUST NOT reuse",
+    "fn neg_closure(n: Int) -> (Point, fn() -> Int / {}) / {} {",
+    "  let a = Point(n, n + 1)",
+    "  let f: fn() -> Int / {} = () => a.x + a.y",
+    "  let b = a.copy(x = n + 99)",
+    "  (b, f)",
+    "}",
+    "// 3b. Defer-captured record MUST NOT reuse",
+    "fn neg_defer(n: Int) -> (Point, Int) / Mut {",
+    "  let log = MutList[Int].new()",
+    "  let out = {",
+    "    let a = Point(n, n + 1)",
+    "    defer { log.push(a.x) }",
+    "    a.copy(x = n + 77)",
+    "  }",
+    "  (out, log[0])",
+    "}",
+    "// 4a. Branch-shared record (live after join) MUST NOT reuse",
+    "fn neg_branch_after(flag: Bool, n: Int) -> (Point, Point) / {} {",
+    "  let a = Point(n, n + 1)",
+    "  let b = if flag { a.copy(x = n + 20) } else { Point(0, 0) }",
+    "  (b, a)",
+    "}",
+    "// 4b. Branch-shared record (merged with external param) MUST NOT reuse",
+    "fn neg_branch_param(ext: Point, flag: Bool) -> Point / {} {",
+    "  let p = if flag { Point(1, 2) } else { ext }",
+    "  p.copy(x = 55)",
+    "}",
+    "// 4c. Branch-shared record (same binding routed to join + retained) MUST NOT reuse",
+    "fn neg_branch_dup(flag: Bool, n: Int) -> (Point, Point) / {} {",
+    "  let a = Point(n, n + 1)",
+    "  let p = if flag { a } else { a }",
+    "  (p.copy(x = 88), a)",
+    "}",
+    "// 5. Multi-block `recover`-live record panicking AFTER `.copy` MUST NOT reuse",
+    "fn neg_recover_live(n: Int, boom: Bool) -> Point / {} {",
+    "  let a = Point(n, n + 1)",
+    "  let res = recover {",
+    "    let step = if n > 0 { 1 } else { 2 }",
+    "    let b = a.copy(x = n + 100 + step)",
+    "    if boom { panic(\"abort-after-copy\") }",
+    "    b",
+    "  }",
+    "  match res {",
+    "    .Ok(ok_p) => ok_p,",
+    "    .Err(_) => a",
+    "  }",
+    "}",
+    "// 6a. Loop-carried record via mutable binding MUST NOT reuse",
+    "fn neg_loop_cell(n: Int) -> (Point, Point) / {} {",
+    "  let first = Point(1, 2)",
+    "  let mut cur = first",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    cur = cur.copy(x = cur.x + 1)",
+    "    i = i + 1",
+    "  }",
+    "  (first, cur)",
+    "}",
+    "// 6b. Outer record defined before loop and copied inside loop MUST NOT reuse",
+    "fn neg_outer_in_loop(n: Int) -> Int / Mut {",
+    "  let base = Point(10, 20)",
+    "  let acc = MutList[Point].new()",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    acc.push(base.copy(x = base.x + i))",
+    "    i = i + 1",
+    "  }",
+    "  base.x * 1000 + acc[0].x * 10 + acc[n - 1].x",
+    "}",
+    "// 7. Growing-arity Variant transition (`Small(1) -> Big(1, 2, 3, 4)`) MUST NOT reuse",
+    "fn neg_grow_variant(x: Int) -> Sized / {} {",
+    "  let s = if x >= 0 { Sized.Small(x) } else { Sized.Small(0 - x) }",
+    "  match s {",
+    "    .Small(v) => Sized.Big(v, v + 1, v + 2, v + 3),",
+    "    .Big(_, _, _, _) => panic(\"unreachable\")",
+    "  }",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let p0 = Point(3, 4)",
+    "  let p1 = neg_param(p0)",
+    "  let (al_b, al_a) = neg_aliased(5)",
+    "  let (cl_b, cl_f) = neg_closure(6)",
+    "  let (df_b, df_orig) = neg_defer(7)",
+    "  let (ba_b, ba_a) = neg_branch_after(true, 8)",
+    "  let bp = neg_branch_param(p0, false)",
+    "  let (bd_b, bd_a) = neg_branch_dup(true, 9)",
+    "  let rec_err = neg_recover_live(10, true)",
+    "  let rec_ok = neg_recover_live(10, false)",
+    "  let (lc_first, lc_last) = neg_loop_cell(4)",
+    "  let ol = neg_outer_in_loop(4)",
+    "  let gv = match neg_grow_variant(11) {",
+    "    .Big(a, b, c, d) => a + b + c + d,",
+    "    .Small(v) => v",
+    "  }",
+    "  p0.x + p1.x + al_a.x + al_b.x + cl_b.x + cl_f() + df_b.x + df_orig +",
+    "    ba_a.x + ba_b.x + p0.x + bp.x + bd_a.x + bd_b.x +",
+    "    rec_err.x * 100 + rec_ok.x + lc_first.x * 100 + lc_last.x + ol + gv",
+    "}"
+  ].join("\n")
+
+  let v_raw = ir_source.lower("neg_reuse.keel", src)?
+  let (_, st_raw) = lreuse.analyze_program(iv.program(v_raw))
+  if st_raw.st_copy_reuses != 0 || st_raw.st_variant_reuses != 0 {
+    return .Err("negative anti-aliasing suite reused under raw IR: copy=${st_raw.st_copy_reuses}, variant=${st_raw.st_variant_reuses}")
+  }
+
+  let v_opt = ir_opt.optimize(ir_opt.default_config(), v_raw)?
+  let (_, st_opt) = lreuse.analyze_program(iv.program(v_opt))
+  if st_opt.st_copy_reuses != 0 || st_opt.st_variant_reuses != 0 {
+    return .Err("negative anti-aliasing suite reused under optimized IR: copy=${st_opt.st_copy_reuses}, variant=${st_opt.st_variant_reuses}")
+  }
+
+  let ll_on = lemit.emit_program_with_reuse(labi.native64(), v_opt, true)
+  if has_sub(ll_on, "keel.fip_reuse") {
+    return .Err("negative anti-aliasing suite emitted keel.fip_reuse in LLVM IR")
+  }
+
+  // Verify IR Eval and Wasm_vm agree on all anti-aliasing values (especially recover_live & outer_in_loop).
+  let ev_out = await ir_eval.observe(v_opt, "main", [], 4096, false)
+  let ev_shown = match ev_out.result {
+    .Ok(val) => ev.show_value(val),
+    .Err(e) => return .Err("eval failed on negative suite: ${e.primary}")
+  }
+  let wasm_bytes = wc.compile(v_opt)?
+  let wasm_shown = match wr.run_bytes(wasm_bytes, .None, [], false) {
+    .RunOk(val, _, _) => val,
+    .RunPanic(f, _, _) => return .Err("wasm panicked on negative suite: ${f.primary}")
+  }
+  if ev_shown != wasm_shown {
+    return .Err("eval vs wasm mismatch on negative suite: ${ev_shown} vs ${wasm_shown}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_fip_reuse_native_gc_stats_and_old_to_young_torture() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = r#"
+record Inner(tag: String, num: Int)
+record Frame(a: String, b: Inner, c: Int, d: Int)
+enum Node {
+  Done,
+  Leaf(label: String, total: Int),
+  Pair(left: String, right: Inner),
+  Full(a: String, b: Inner, c: String, d: String)
+}
+fn churn_nursery(rounds: Int, seed: Int) -> Int / {} {
+  let mut i = 0
+  let mut sum = 0
+  while i < rounds {
+    let s = "garbage_pad_${seed}_${i}_xxxxxxxxxxxxxxxxxxxxxxxx"
+    sum = sum + s.byte_len()
+    i = i + 1
+  }
+  sum
+}
+fn step_frame_and_node(i: Int, force_promote: Bool) -> (Frame, Node, Int) / {} {
+  let f0 = Frame("init_${i}", Inner("in0_${i}", i), i + 1, i + 2)
+  let n0 = if (i & 1) == 0 {
+    Node.Full("fa_${i}", Inner("nb_${i}", i * 2), "fc_${i}", "fd_${i}")
+  } else {
+    Node.Pair("pa_${i}", Inner("pb_${i}", i * 3))
+  }
+  let pad1 = if force_promote { churn_nursery(600, i) } else { 0 }
+  // Now f0 and n0 are in OLD-gen when force_promote || KEEL_GC_STRESS=1;
+  // overwrite them in-place with freshly allocated nursery Strings & Inner Records!
+  let f1 = f0.copy(a = "young_a_${i}")
+  let f2 = f1.copy(b = Inner("young_in_${i}", i + 100))
+  let f3 = f2.copy(c = f2.c + 10)
+  let f4 = f3.copy(d = f3.d + 20)
+  let n1 = match n0 {
+    .Full(a, b, _, _) => Node.Pair("shrunk_${i}_${a.byte_len()}", Inner("ny_${i}", b.num + 7)),
+    .Pair(l, r) => Node.Pair("same_${i}_${l.byte_len()}", Inner("ny2_${i}", r.num + 9)),
+    .Leaf(s, t) => Node.Leaf(s, t),
+    .Done => Node.Done
+  }
+  let pad2 = if force_promote { churn_nursery(600, i + 50000) } else { 0 }
+  let n2 = match n1 {
+    .Pair(l, r) => Node.Leaf(l, r.num + r.tag.byte_len()),
+    .Leaf(s, t) => Node.Leaf(s, t),
+    _ => Node.Done
+  }
+  (f4, n2, (pad1 - pad2) * 0)
+}
+fn main() -> Int / {} {
+  let mut i = 0
+  let mut acc = 0
+  while i < 120 {
+    let (f4, n2, z) = step_frame_and_node(i, i < 4)
+    let nv = match n2 {
+      .Leaf(s, t) => s.byte_len() + t,
+      _ => -999999
+    }
+    acc = acc + f4.a.byte_len() + f4.b.tag.byte_len() + f4.b.num + f4.c + f4.d + nv + z
+    i = i + 1
+  }
+  acc
+}
+"#
+
+  let v_raw = ir_source.lower("torture_reuse.keel", src)?
+  let v_opt = ir_opt.optimize(ir_opt.default_config(), v_raw)?
+  let (_, stats) = lreuse.analyze_program(iv.program(v_opt))
+  if stats.st_copy_reuses != 4 || stats.st_variant_reuses < 3 {
+    return .Err("expected 4 copy + >=3 variant reuses in torture fixture, got copy=${stats.st_copy_reuses} variant=${stats.st_variant_reuses}")
+  }
+
+  let dir = make_temp_dir("native")?
+  let rt_dir = lc.default_runtime_dir()?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe_base = path.join(dir, "base${suffix}")
+  let exe_reuse = path.join(dir, "reuse${suffix}")
+  defer {
+    ignore(io.remove_file(exe_base))
+    ignore(io.remove_file(exe_reuse))
+    ignore(io.remove_dir(dir))
+  }
+
+  ignore(ibuild.build_single_file_native_with_reuse(
+    .CacheDisabled, false, .None, .Some("-O2"), false, false, .ArchHost, rt_dir, exe_base, v_opt
+  )?)
+  ignore(ibuild.build_single_file_native_with_reuse(
+    .CacheDisabled, false, .None, .Some("-O2"), false, true, .ArchHost, rt_dir, exe_reuse, v_opt
+  )?)
+
+  // 1. 4-way semantic parity + KEEL_RT_GC_STATS measurable nursery allocation reduction.
+  let ev_out = await ir_eval.observe(v_opt, "main", [], 4096, false)
+  let ev_val = match ev_out.result {
+    .Ok(v) => ev.show_value(v),
+    .Err(e) => return .Err("eval failed: ${e.primary}")
+  }
+  let wasm_val = match wr.run_bytes(wc.compile(v_opt)?, .None, [], false) {
+    .RunOk(val, _, _) => val,
+    .RunPanic(f, _, _) => return .Err("wasm panicked: ${f.primary}")
+  }
+  let (c_base, out_base_b, err_base_b) = lc.run_executable_args(exe_base, [], .None, [("KEEL_RT_GC_STATS", "1")])?
+  let (c_reuse, out_reuse_b, err_reuse_b) = lc.run_executable_args(exe_reuse, [], .None, [("KEEL_RT_GC_STATS", "1")])?
+  if c_base != 0 || c_reuse != 0 {
+    return .Err("native execution failed: base=${c_base} reuse=${c_reuse}")
+  }
+  let out_base = out_base_b.to_string()?
+  let out_reuse = out_reuse_b.to_string()?
+  if out_base != out_reuse || !has_sub(out_reuse, ev_val) || ev_val != wasm_val {
+    return .Err("4-way parity mismatch: eval=${ev_val} wasm=${wasm_val} base=${out_base} reuse=${out_reuse}")
+  }
+
+  let err_base = err_base_b.to_string()?
+  let err_reuse = err_reuse_b.to_string()?
+  let allocs_base = match parse_gc_stat(err_base, "young_allocs") {
+    .Some(n) => n, .None => return .Err("missing young_allocs in base stderr: ${err_base}")
+  }
+  let allocs_reuse = match parse_gc_stat(err_reuse, "young_allocs") {
+    .Some(n) => n, .None => return .Err("missing young_allocs in reuse stderr: ${err_reuse}")
+  }
+  let bytes_base = match parse_gc_stat(err_base, "young_bytes") {
+    .Some(n) => n, .None => return .Err("missing young_bytes in base stderr: ${err_base}")
+  }
+  let bytes_reuse = match parse_gc_stat(err_reuse, "young_bytes") {
+    .Some(n) => n, .None => return .Err("missing young_bytes in reuse stderr: ${err_reuse}")
+  }
+  // 120 iterations * (4 reused copies + 2 reused variants) = 720 eliminated heap objects!
+  if allocs_base - allocs_reuse < 700 || bytes_reuse >= bytes_base {
+    return .Err("expected >= 700 fewer young_allocs with --opt-reuse: base=${allocs_base} (${bytes_base}B) vs reuse=${allocs_reuse} (${bytes_reuse}B)")
+  }
+
+  // 2. Mandatory KEEL_GC_STRESS=1 torture on compiled --opt-reuse binary (forces every object
+  //    into OLD-gen before in-place overwrite with fresh nursery Strings/Records + 0xDE poison).
+  let (c_stress, out_stress_b, err_stress_b) = lc.run_executable_args(
+    exe_reuse, [], .None,
+    [("KEEL_GC_STRESS", "1"), ("KEEL_RT_GC_STATS", "1"), ("KEEL_GC_MAJOR_BYTES", "16384")]
+  )?
+  if c_stress != 0 {
+    return .Err("KEEL_GC_STRESS=1 native reuse binary failed (exit ${c_stress}): ${err_stress_b.to_string()?}")
+  }
+  let out_stress = out_stress_b.to_string()?
+  let err_stress = err_stress_b.to_string()?
+  if out_stress != out_base {
+    return .Err("KEEL_GC_STRESS=1 output mismatch: ${out_stress} vs ${out_base}")
+  }
+  let wbs = match parse_gc_stat(err_stress, "write_barriers") {
+    .Some(n) => n, .None => return .Err("missing write_barriers in stress stderr: ${err_stress}")
+  }
+  let minors = match parse_gc_stat(err_stress, "minor_gcs") {
+    .Some(n) => n, .None => return .Err("missing minor_gcs in stress stderr: ${err_stress}")
+  }
+  let majors = match parse_gc_stat(err_stress, "major_gcs") {
+    .Some(n) => n, .None => return .Err("missing major_gcs in stress stderr: ${err_stress}")
+  }
+  if wbs == 0 || minors < 100 || majors == 0 {
+    return .Err("expected active write barriers + minor/major GCs under stress: wb=${wbs} minor=${minors} major=${majors}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_fip_reuse_incremental_cache_isolation() -> Result[Unit, String] / {IO, Mut} {
+  let dir = make_temp_dir("cache")?
+  let ws = path.join(dir, "app")
+  let src_dir = path.join(ws, "src")
+  let cdir = path.join(dir, "bcache")
+  io.create_dir(ws)?
+  io.create_dir(src_dir)?
+  io.create_dir(cdir)?
+  let toml = "[package]\nname = \"reuse_cache_app\"\nversion = \"0.1.0\"\n"
+  let code = [
+    "package reuse_cache_app version \"0.1.0\"",
+    "module main",
+    "record Box4(a: Int, b: Int, c: Int, d: Int)",
+    "fn step(i: Int) -> Box4 / {} {",
+    "  let x0 = Box4(i, i + 1, i + 2, i + 3)",
+    "  let x1 = x0.copy(a = x0.a + 3)",
+    "  let x2 = x1.copy(b = x1.b + 5)",
+    "  x2.copy(c = x2.c + 7)",
+    "}",
+    "pub fn main() -> Int / {} {",
+    "  let mut i = 0",
+    "  let mut sum = 0",
+    "  while i < 50 {",
+    "    let b = step(i)",
+    "    sum = sum + b.a + b.b + b.c + b.d",
+    "    i = i + 1",
+    "  }",
+    "  if sum == 5950 { 0 } else { 1 }",
+    "}"
+  ].join("\n")
+  io.write_file(path.join(ws, "keel.toml"), toml)?
+  io.write_file(path.join(src_dir, "main.keel"), code)?
+
+  let g = match graph.load_project_with(ws, .RootEntry, .None, .None) {
+    .Ok(gr) => gr,
+    .Err(d) => return .Err("load_project_with failed: ${d.message}")
+  }
+  let rt_dir = lc.default_runtime_dir()?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe_no = path.join(dir, "app_no_reuse${suffix}")
+  let exe_yes = path.join(dir, "app_yes_reuse${suffix}")
+  let policy = bc.Policy.CacheReadWrite(cdir)
+
+  let st_no = ibuild.build_project_graph_with_reuse(
+    policy, true, .None, .Some("-O2"), .Some(true), false, false, false, .ArchHost, rt_dir, exe_no, g
+  )?
+  let st_yes = ibuild.build_project_graph_with_reuse(
+    policy, true, .None, .Some("-O2"), .Some(true), false, false, true, .ArchHost, rt_dir, exe_yes, g
+  )?
+  if st_no.st_obj_misses == 0 || st_yes.st_obj_misses == 0 || st_yes.st_bin_hit {
+    return .Err("expected distinct .obj/bin cache keys between opt_reuse=false and opt_reuse=true")
+  }
+  let st_yes_warm = ibuild.build_project_graph_with_reuse(
+    policy, true, .None, .Some("-O2"), .Some(true), false, false, true, .ArchHost, rt_dir, exe_yes, g
+  )?
+  if st_yes_warm.st_obj_hits == 0 {
+    return .Err("expected warm cache hit on repeat opt_reuse=true build")
+  }
+
+  let (rc_no, _, err_no_b) = lc.run_executable_args(exe_no, [], .None, [("KEEL_RT_GC_STATS", "1")])?
+  let (rc_yes, _, err_yes_b) = lc.run_executable_args(exe_yes, [], .None, [("KEEL_RT_GC_STATS", "1")])?
+  if rc_no != 0 || rc_yes != 0 {
+    return .Err("cached project binaries exited non-zero: no=${rc_no} yes=${rc_yes}")
+  }
+  let ya_no = match parse_gc_stat(err_no_b.to_string()?, "young_allocs") { .Some(n) => n, .None => -1 }
+  let ya_yes = match parse_gc_stat(err_yes_b.to_string()?, "young_allocs") { .Some(n) => n, .None => -1 }
+  if ya_no < 0 || ya_yes < 0 || ya_no - ya_yes < 140 {
+    return .Err("expected >= 140 fewer young_allocs in cached opt_reuse=true build: ${ya_no} vs ${ya_yes}")
+  }
+  bc.remove_tree(dir)
+  .Ok(unit)
+}
