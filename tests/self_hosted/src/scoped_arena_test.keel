@@ -1,0 +1,202 @@
+// INV-062: stack-disciplined arena for non-escaping `scoped` wrappers (Builder,
+// ByteBuilder, ByteSlice, MutexGuard, HashState) plus Record.build clone-once.
+// Every test is deterministic and must agree across IR eval, Wasm and native.
+
+record ArenaCfg(name: String, port: Int, tags: List[String], blob: Bytes)
+
+record ArenaKey(n: Int, label: String) : Eq, Hashable {
+  pub fn eq(self, other: ArenaKey) -> Bool / {} = self.n % 7 == other.n % 7
+  pub fn hash(self, h: scoped HashState) -> Unit / {} {
+    h.write_int(self.n % 7)
+    h.write_bytes(Bytes.from_string("arena-key"))
+  }
+}
+
+fn arena_fill(b: scoped mut Bytes, s: scoped ByteSlice, reps: Int) -> Unit / {} {
+  let mut i = 0
+  while i < reps {
+    b.push_slice(s)
+    b.push_byte(i % 251)
+    i = i + 1
+  }
+}
+
+fn arena_digest(x: Bytes) -> Int / {} {
+  let mut acc = 7
+  let mut i = 0
+  while i < x.len {
+    acc = (acc * 31 + x.byte_at(i)) % 1000000007
+    i = i + 1
+  }
+  acc
+}
+
+fn arena_explode(b: scoped mut List[String], n: Int) -> Int / {} {
+  b.push("inner-${n}")
+  let junk = Bytes.build { jb =>
+    jb.push_string("junk-${n}")
+    if n >= 0 { panic("boom-${n}") }
+  }
+  junk.len
+}
+
+pub fn test_scoped_arena_record_build_clone_once() -> Result[Unit, String] / {} {
+  let base = ArenaCfg("base", 80, ["a"], Bytes.from_string("blob"))
+  let same = ArenaCfg.build(base) { _ => unit }
+  if same != base { return .Err("zero-write Record.build changed the value") }
+  let upd = ArenaCfg.build(base) { b =>
+    b.port = 8080
+    b.name = "svc-${b.port}"
+    b.tags = ["x", "y", b.name]
+    b.port = b.port + 1
+  }
+  if upd.port != 8081 || upd.name != "svc-8080" || upd.tags.len != 3 || upd.tags[2] != "svc-8080" {
+    return .Err("multi-field Record.build lost a write: ${upd.port} ${upd.name}")
+  }
+  if upd.blob != base.blob { return .Err("untouched field changed") }
+  if base.port != 80 || base.name != "base" || base.tags.len != 1 || base.tags[0] != "a" {
+    return .Err("Record.build mutated its base")
+  }
+  let mut cur = base
+  let mut i = 0
+  while i < 3000 {
+    let prev = cur
+    cur = ArenaCfg.build(cur) { b =>
+      b.port = b.port + 1
+      b.name = "n${i}"
+      b.tags = [b.name, "${i % 10}"]
+    }
+    if prev.port + 1 != cur.port || prev.name == cur.name { return .Err("Record.build chain broke at ${i}") }
+    i = i + 1
+  }
+  if cur.port != 3080 || cur.name != "n2999" || cur.tags[0] != "n2999" || cur.tags[1] != "9" {
+    return .Err("Record.build chain result ${cur.port} ${cur.name}")
+  }
+  if base.port != 80 || upd.port != 8081 { return .Err("earlier Record.build results changed") }
+  .Ok(unit)
+}
+
+pub fn test_scoped_arena_nested_builders_and_slices() -> Result[Unit, String] / {} {
+  let data = Bytes.from_string("hello, scoped stack arena!")
+  let mut total = 0
+  let mut round = 0
+  while round < 300 {
+    let rows = List[Bytes].build { lb =>
+      let mut j = 0
+      while j < 4 {
+        let piece = Bytes.build { bb =>
+          use s <- data.with_slice(j..<(j + 6))
+          arena_fill(bb, s, 3)
+        }
+        lb.push(piece)
+        j = j + 1
+      }
+    }
+    if rows.len != 4 { return .Err("List.build lost rows") }
+    let mut j = 0
+    while j < 4 {
+      let p = rows[j]
+      if p.len != 21 || p.byte_at(0) != data.byte_at(j) || p.byte_at(6) != 0 || p.byte_at(13) != 1 {
+        return .Err("Bytes.build piece ${j} corrupted in round ${round}")
+      }
+      j = j + 1
+    }
+    let index = Map[Int, Int].build { mb =>
+      rows.for_each { r => ignore(mb.insert(arena_digest(r) % 97, r.len)) }
+    }
+    let names = Set[String].build { sb =>
+      rows.for_each { r => ignore(sb.insert("${r.len}-${round % 3}")) }
+    }
+    total = (total * 17 + arena_digest(rows[round % 4]) + index.len + names.len) % 1000000007
+    round = round + 1
+  }
+  if total != 811476482 { return .Err("nested scoped checksum ${total}") }
+  .Ok(unit)
+}
+
+pub fn test_scoped_arena_hash_state_keys() -> Result[Unit, String] / {} {
+  let m = Map[ArenaKey, Int].build { mb =>
+    let mut i = 0
+    while i < 300 {
+      ignore(mb.insert(ArenaKey(i, "k${i}"), i))
+      i = i + 1
+    }
+  }
+  if m.len != 7 { return .Err("custom Hashable keys collapsed to ${m.len}, expected 7") }
+  match m.get(ArenaKey(10, "probe")) {
+    .Some(v) => if v % 7 != 3 { return .Err("HashState-backed lookup returned ${v}") },
+    .None => return .Err("HashState-backed lookup missed")
+  }
+  let s = Set[ArenaKey].build { sb =>
+    m.entries().for_each { e =>
+      let (k, _) = e
+      ignore(sb.insert(k))
+    }
+  }
+  if s.len != 7 { return .Err("Set of custom keys has ${s.len}") }
+  .Ok(unit)
+}
+
+pub fn test_scoped_arena_panic_rewind_keeps_parent() -> Result[Unit, String] / {} {
+  let mut caught = 0
+  let out = List[String].build { parent =>
+    parent.push("start")
+    let mut k = 0
+    while k < 50 {
+      let r = recover { arena_explode(parent, k) }
+      match r {
+        .Err(f) => if f.primary == "boom-${k}" { caught = caught + 1 },
+        .Ok(_) => unit
+      }
+      parent.push("after-${k}")
+      k = k + 1
+    }
+  }
+  if caught != 50 { return .Err("recovered ${caught} builder panics, expected 50") }
+  if out.len != 101 || out[0] != "start" || out[1] != "inner-0" || out[2] != "after-0" || out[100] != "after-49" {
+    return .Err("parent builder corrupted after child panics: len ${out.len}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_scoped_arena_with_lock_and_slices() -> Result[Unit, String] / Mut {
+  let lock = Mutex[Int].new(0)
+  let data = Bytes.from_string("0123456789abcdef")
+  let mut expect = 0
+  let mut i = 0
+  while i < 500 {
+    let lo = i % 8
+    let got = data.with_slice(lo..<(lo + 8)) { s => s.len + s.byte_at(0) }
+    lock.with_lock { g => g.set(g.get() + got) }
+    expect = expect + 8 + data.byte_at(lo)
+    i = i + 1
+  }
+  let v = lock.with_lock { g => g.get() }
+  if v != expect { return .Err("with_lock/with_slice total ${v}, expected ${expect}") }
+  .Ok(unit)
+}
+
+pub fn test_scoped_arena_across_tasks() -> Result[Unit, String] / {Async, Mut} {
+  let ch = Channel[Int].new()
+  let t = await async.spawn {
+    let mut i = 0
+    while i < 50 {
+      let b = Bytes.build { bb => bb.push_string("task-${i}") }
+      await ch.send(b.len)
+      i = i + 1
+    }
+  }
+  let mut sum = 0
+  let mut j = 0
+  while j < 50 {
+    let l = List[Int].build { lb => lb.push(j); lb.push(j + 1) }
+    match await ch.recv() {
+      .Some(n) => sum = sum + n + l.len,
+      .None => unit
+    }
+    j = j + 1
+  }
+  ignore(await t.join())
+  if sum != 440 { return .Err("cross-task scoped builders sum ${sum}, expected 440") }
+  .Ok(unit)
+}

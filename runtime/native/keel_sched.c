@@ -253,11 +253,16 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
     f->last_span = last_span;
     f->resume_dst = -1;
     f->pool_bucket = b;
+    if (rt) keel_stack_arena_mark_frame(rt, f, rt->stack_arena_used);
     return f;
 }
 
 void keel_frame_free_rt(KeelRt *rt, KeelFrame *f) {
     if (!f) return;
+    /* INV-062: a frame pop releases every scoped object allocated since its push
+     * in the same task run (epoch-checked, so a foreign or pre-suspension frame
+     * never rewinds below a live handle). */
+    if (rt) keel_stack_arena_rewind(rt, f->arena_mark, f->arena_epoch);
     if (f->guards) {
         free(f->guards);
         f->guards = NULL;
@@ -754,6 +759,8 @@ int32_t keel_start_cont_hash(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t
                              int32_t span_id, size_t val_root, int64_t init_h,
                              size_t out_hs_root, bool has_out_hs) {
     KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_HASH, 6, caller->depth, span_id);
+    /* The HashState this continuation may allocate is released when it pops. */
+    keel_stack_arena_mark_frame(rt, cf, rt->stack_arena_used);
     cf->hdr.slots[0] = rt->temp_roots[val_root];
     cf->hdr.slots[1] = keel_val_int(init_h);
     cf->hdr.slots[5] = has_out_hs ? rt->temp_roots[out_hs_root] : keel_val_unit();
@@ -928,7 +935,7 @@ static int32_t step_cont_hash(KeelRt *rt, KeelFrame *f) {
                     return st;
                 }
                 if (fn_name != fn_stack) free(fn_name);
-                KeelObjHashState *hs = (KeelObjHashState *)keel_gc_alloc_young(
+                KeelObjHashState *hs = (KeelObjHashState *)keel_gc_alloc_scoped(
                     rt, KEEL_OBJ_HASH_STATE, sizeof(KeelObjHashState));
                 hs->state = h;
                 f->hdr.slots[4] = keel_val_obj(&hs->hdr);
@@ -1759,6 +1766,14 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
     volatile uint8_t stack_anchor = 0;
     uintptr_t prev_stack_base = rt->sync_stack_base;
     rt->sync_stack_base = (uintptr_t)&stack_anchor;
+    /* INV-062: by scoped Law 3 no handle survives this task's next suspension,
+     * so every exit below releases what this run allocated. A fresh epoch keeps
+     * marks taken by other runs (or this task before it parked) inert. */
+    size_t arena_entry = rt->stack_arena_used;
+    rt->stack_arena_epoch++;
+    if (task->top_frame != NULL) {
+        keel_stack_arena_mark_frame(rt, task->top_frame, arena_entry);
+    }
     size_t mark = rt->temp_root_count;
     size_t r_cur_fail = keel_gc_root_push(
         rt, interrupt_err ? keel_val_obj(&interrupt_err->hdr) : keel_val_unit());
@@ -1814,6 +1829,9 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
             }
             KeelGuard g = f->guards[--f->guard_count];
             if (g.kind == KEEL_GUARD_HANDLER) {
+                /* Scoped objects created inside the recover body are dead here;
+                 * handles created before `recover` sit below the mark. */
+                keel_stack_arena_rewind(rt, g.arena_mark, g.arena_epoch);
                 f->hdr.pc = g.handler_pc;
                 f->hdr.slots[g.handler_slot] = keel_val_obj(&f->unwinding_failure->hdr);
                 f->unwinding_failure = NULL;
@@ -1859,6 +1877,8 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
                 rt->current_task = NULL;
                 rt->sync_stack_base = prev_stack_base;
                 keel_gc_root_pop(rt, mark);
+                keel_stack_arena_release(rt, arena_entry);
+                rt->stack_arena_epoch++;
                 return;
             }
         } else if (st == KEEL_STEP_SUSPENDED) {
@@ -1868,6 +1888,8 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
                 rt->current_task = NULL;
                 rt->sync_stack_base = prev_stack_base;
                 keel_gc_root_pop(rt, mark);
+                keel_stack_arena_release(rt, arena_entry);
+                rt->stack_arena_epoch++;
                 return;
             }
             /* Child frame pushed; continue loop immediately */
@@ -1892,6 +1914,8 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
     rt->current_task = NULL;
     rt->sync_stack_base = prev_stack_base;
     keel_gc_root_pop(rt, mark);
+    keel_stack_arena_release(rt, arena_entry);
+    rt->stack_arena_epoch++;
 }
 
 static void run_scheduler_until_done(KeelRt *rt) {
@@ -2116,6 +2140,8 @@ int32_t keel_rt_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb
     g.handler_pc = 0;
     g.handler_slot = 0;
     g.cleanup = frame->hdr.slots[cb_slot];
+    g.arena_mark = 0;
+    g.arena_epoch = 0; /* cleanups never rewind the stack arena */
     frame_push_guard(frame, g);
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;
@@ -2136,12 +2162,13 @@ int32_t keel_rt_defer_run(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t spa
 }
 
 int32_t keel_rt_recover_enter(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t handler_pc, int32_t handler_slot) {
-    (void)rt;
     KeelGuard g;
     g.kind = KEEL_GUARD_HANDLER;
     g.handler_pc = handler_pc;
     g.handler_slot = handler_slot;
     g.cleanup = keel_val_unit();
+    g.arena_mark = rt->stack_arena_used;
+    g.arena_epoch = rt->stack_arena_epoch;
     frame_push_guard(frame, g);
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;
@@ -2232,7 +2259,9 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         par_atomic_store_u32(&m->owner_id, self_id);
         rt->held_mutex_count++;
 
-        KeelObjGuard *guard = (KeelObjGuard *)keel_gc_alloc_young(rt, KEEL_OBJ_GUARD, sizeof(KeelObjGuard));
+        /* The guard lives exactly as long as the CONT_MUTEX_LOCK frame below. */
+        size_t guard_mark = rt->stack_arena_used;
+        KeelObjGuard *guard = (KeelObjGuard *)keel_gc_alloc_scoped(rt, KEEL_OBJ_GUARD, sizeof(KeelObjGuard));
         /* Reload after possible GC */
         m = (KeelObjMutex *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
@@ -2243,6 +2272,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         frame->resume_dst = dst;
 
         KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_MUTEX_LOCK, 2, frame->depth, span_id);
+        keel_stack_arena_mark_frame(rt, cf, guard_mark);
         cf->hdr.slots[0] = keel_val_obj(&m->hdr);
         keel_task_push_frame(rt->current_task, cf);
 
@@ -3862,6 +3892,8 @@ void keel_sched_reset_call_state(KeelRt *rt) {
     rt->ctfe_budget = NULL;
     rt->trace_count = 0;
     rt->temp_root_count = 0;
+    keel_stack_arena_release(rt, 0);
+    rt->stack_arena_epoch++;
     for (size_t i = 0; i < rt->output_count; i++) {
         free(rt->outputs[i].data);
     }
