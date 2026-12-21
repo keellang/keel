@@ -9,6 +9,7 @@ import module llvm.llvm_meta as meta
 import module llvm.llvm_debug as dwarf
 import module llvm.llvm_unbox as unbox
 import module llvm.llvm_simd as simd
+import module llvm.llvm_reuse as reuse
 
 fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
   let mut n = initial
@@ -260,6 +261,7 @@ pub fn emit_fast_companion(out: MutList[String], f: ir.Func, info: unbox.FastFnI
   unbox.emit_fast_companion(out, f, info, fast_fns)
 
 class Emitter(
+  cfg: abi.TargetConfig,
   m: meta.Meta,
   blocks: Map[Int, BlockInfo],
   slot_types: Map[Int, ir.IrTy],
@@ -271,7 +273,11 @@ class Emitter(
   scope: Option[(dwarf.Debug, dwarf.FnScope)],
   mut loc: String,
   ctfe_reachable: Bool,
-  fast_fns: Map[String, unbox.FastFnInfo]
+  fast_fns: Map[String, unbox.FastFnInfo],
+  reuse_sites: Map[(Int, Int), reuse.ReuseKind],
+  mut cur_block: Int,
+  mut cur_idx: Int,
+  mut used_reuse: Bool
 )
 
 fn block(e: Emitter, label: Int) -> BlockInfo / {} = match e.blocks.get(label) {
@@ -700,6 +706,121 @@ fn emit_scalar_inline(e: Emitter, ins: ir.Instr, pre_span: Option[String]) -> Un
   }
 }
 
+fn emit_write_barrier(e: Emitter, obj_ptr: String, val_reg: String) -> Unit / Mut {
+  let k = fresh(e)
+  e.body.push("  %wb.tag.${k} = extractvalue %KeelVal ${val_reg}, 0${e.loc}\n")
+  e.body.push("  %wb.pay.${k} = extractvalue %KeelVal ${val_reg}, 1${e.loc}\n")
+  e.body.push("  %wb.isobj.${k} = icmp eq i64 %wb.tag.${k}, ${abi.val_obj}${e.loc}\n")
+  e.body.push("  %wb.nz.${k} = icmp ne i64 %wb.pay.${k}, 0${e.loc}\n")
+  e.body.push("  %wb.go.${k} = and i1 %wb.isobj.${k}, %wb.nz.${k}${e.loc}\n")
+  e.body.push("  br i1 %wb.go.${k}, label %wb.hit.${k}, label %wb.cont.${k}${e.loc}\nwb.hit.${k}:\n")
+  e.body.push("  %wb.child.${k} = inttoptr i64 %wb.pay.${k} to ptr${e.loc}\n")
+  e.body.push("  call void @keel_gc_write_barrier_obj(ptr %rt, ptr ${obj_ptr}, ptr %wb.child.${k})${e.loc}\n")
+  e.body.push("  br label %wb.cont.${k}${e.loc}\nwb.cont.${k}:\n")
+}
+
+fn emit_clear_dead_slots(e: Emitter, dead_slots: List[Int], dst: Int) -> Unit / Mut {
+  let mut i = 0
+  while i < dead_slots.len {
+    let s = dead_slots[i]
+    if s != dst {
+      let k = fresh(e)
+      e.body.push("  %dead.ptr.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${s}${e.loc}\n")
+      e.body.push("  store %KeelVal { i64 0, i64 0 }, ptr %dead.ptr.${k}, align 8${e.loc}\n")
+    }
+    i = i + 1
+  }
+}
+
+fn emit_reuse_copy(e: Emitter, dst: Int, src_slot: Int, val_slots: List[Int],
+                   field_indices: List[Int], dead_slots: List[Int]) -> Unit / Mut {
+  e.used_reuse = true
+  let k = fresh(e)
+  e.body.push("  ; keel.fip_reuse.copy slot ${src_slot} -> ${dst}\n")
+  e.body.push("  %rcp.sp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${src_slot}${e.loc}\n")
+  e.body.push("  %rcp.sv.${k} = load %KeelVal, ptr %rcp.sp.${k}, align 8${e.loc}\n")
+  e.body.push("  %rcp.raw.${k} = extractvalue %KeelVal %rcp.sv.${k}, 1${e.loc}\n")
+  e.body.push("  %rcp.obj.${k} = inttoptr i64 %rcp.raw.${k} to ptr${e.loc}\n")
+  let mut j = 0
+  while j < val_slots.len {
+    e.body.push("  %rcp.vp.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${val_slots[j]}${e.loc}\n")
+    e.body.push("  %rcp.v.${k}.${j} = load %KeelVal, ptr %rcp.vp.${k}.${j}, align 8${e.loc}\n")
+    j = j + 1
+  }
+  j = 0
+  while j < field_indices.len {
+    e.body.push("  %rcp.fp.${k}.${j} = getelementptr inbounds %KeelObjRecord, ptr %rcp.obj.${k}, i32 0, i32 3, i64 ${field_indices[j]}${e.loc}\n")
+    e.body.push("  store %KeelVal %rcp.v.${k}.${j}, ptr %rcp.fp.${k}.${j}, align 8${e.loc}\n")
+    emit_write_barrier(e, "%rcp.obj.${k}", "%rcp.v.${k}.${j}")
+    j = j + 1
+  }
+  emit_clear_dead_slots(e, dead_slots, dst)
+  e.body.push("  %rcp.dp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst}${e.loc}\n")
+  e.body.push("  store %KeelVal %rcp.sv.${k}, ptr %rcp.dp.${k}, align 8${e.loc}\n")
+}
+
+fn emit_reuse_variant(e: Emitter, dst: Int, src_slot: Int, owner: String, tag: String,
+                      arg_slots: List[Int], exact_old_arity: Option[Int], dead_slots: List[Int]) -> Unit / Mut {
+  e.used_reuse = true
+  let k = fresh(e)
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let owner_sym = meta.intern_string(e.m, owner)
+  let tag_sym = meta.intern_string(e.m, tag)
+  e.body.push("  ; keel.fip_reuse.variant slot ${src_slot} -> ${dst} (${owner}.${tag}/${arg_slots.len})\n")
+  e.body.push("  %rva.sp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${src_slot}${e.loc}\n")
+  e.body.push("  %rva.sv.${k} = load %KeelVal, ptr %rva.sp.${k}, align 8${e.loc}\n")
+  e.body.push("  %rva.raw.${k} = extractvalue %KeelVal %rva.sv.${k}, 1${e.loc}\n")
+  e.body.push("  %rva.obj.${k} = inttoptr i64 %rva.raw.${k} to ptr${e.loc}\n")
+  let mut j = 0
+  while j < arg_slots.len {
+    e.body.push("  %rva.vp.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${arg_slots[j]}${e.loc}\n")
+    e.body.push("  %rva.v.${k}.${j} = load %KeelVal, ptr %rva.vp.${k}.${j}, align 8${e.loc}\n")
+    j = j + 1
+  }
+  e.body.push("  %rva.op.${k} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 1${e.loc}\n")
+  e.body.push("  store ptr ${owner_sym}, ptr %rva.op.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  %rva.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 2${e.loc}\n")
+  e.body.push("  store ptr ${tag_sym}, ptr %rva.tp.${k}, align ${ptr_align}${e.loc}\n")
+  j = 0
+  while j < arg_slots.len {
+    e.body.push("  %rva.ip.${k}.${j} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 4, i64 ${j}${e.loc}\n")
+    e.body.push("  store %KeelVal %rva.v.${k}.${j}, ptr %rva.ip.${k}.${j}, align 8${e.loc}\n")
+    emit_write_barrier(e, "%rva.obj.${k}", "%rva.v.${k}.${j}")
+    j = j + 1
+  }
+  match exact_old_arity {
+    .Some(old_n) => {
+      let mut c = arg_slots.len
+      while c < old_n {
+        e.body.push("  %rva.cp.${k}.${c} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 4, i64 ${c}${e.loc}\n")
+        e.body.push("  store %KeelVal { i64 0, i64 0 }, ptr %rva.cp.${k}.${c}, align 8${e.loc}\n")
+        c = c + 1
+      }
+      if old_n != arg_slots.len {
+        e.body.push("  %rva.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 3${e.loc}\n")
+        e.body.push("  store ${sz_ty} ${arg_slots.len}, ptr %rva.lp.${k}, align ${ptr_align}${e.loc}\n")
+      }
+    },
+    .None => {
+      e.body.push("  %rva.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 3${e.loc}\n")
+      e.body.push("  %rva.olen.${k} = load ${sz_ty}, ptr %rva.lp.${k}, align ${ptr_align}${e.loc}\n")
+      e.body.push("  br label %rva.cpre.${k}${e.loc}\nrva.cpre.${k}:\n  br label %rva.ccond.${k}${e.loc}\nrva.ccond.${k}:\n")
+      e.body.push("  %rva.ci.${k} = phi ${sz_ty} [ ${arg_slots.len}, %rva.cpre.${k} ], [ %rva.cnext.${k}, %rva.cbody.${k} ]${e.loc}\n")
+      e.body.push("  %rva.cmore.${k} = icmp ult ${sz_ty} %rva.ci.${k}, %rva.olen.${k}${e.loc}\n")
+      e.body.push("  br i1 %rva.cmore.${k}, label %rva.cbody.${k}, label %rva.cdone.${k}${e.loc}\nrva.cbody.${k}:\n")
+      e.body.push("  %rva.cp.${k} = getelementptr inbounds %KeelObjVariant, ptr %rva.obj.${k}, i32 0, i32 4, ${sz_ty} %rva.ci.${k}${e.loc}\n")
+      e.body.push("  store %KeelVal { i64 0, i64 0 }, ptr %rva.cp.${k}, align 8${e.loc}\n")
+      e.body.push("  %rva.cnext.${k} = add ${sz_ty} %rva.ci.${k}, 1${e.loc}\n")
+      e.body.push("  br label %rva.ccond.${k}${e.loc}\nrva.cdone.${k}:\n")
+      e.body.push("  store ${sz_ty} ${arg_slots.len}, ptr %rva.lp.${k}, align ${ptr_align}${e.loc}\n")
+    }
+  }
+  emit_clear_dead_slots(e, dead_slots, dst)
+  e.body.push("  %rva.dp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst}${e.loc}\n")
+  e.body.push("  store %KeelVal %rva.sv.${k}, ptr %rva.dp.${k}, align 8${e.loc}\n")
+}
+
 fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
   locate(e, ins.at)
   let inline = inline_instr(e, ins)
@@ -757,13 +878,21 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .Construct(name) => sync(e, "construct", dst, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}"),
     .FieldGet(field) => sync(e, "field_get", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
     .FieldSet(field) => sync(e, "field_set", dst, ", i32 ${a[0]}, i32 ${a[1]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
-    .Copy(names) => {
-      let fields = meta.intern_str_array(e.m, names)
-      sync(e, "copy", dst, ", i32 ${a[0]}, ptr ${fields}${slots(e, a[1..<a.len])}")
+    .Copy(names) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
+      .Some(.ReuseCopy(src_slot, fidxs, dead_slots)) =>
+        emit_reuse_copy(e, dst, src_slot, a[1..<a.len], fidxs, dead_slots),
+      _ => {
+        let fields = meta.intern_str_array(e.m, names)
+        sync(e, "copy", dst, ", i32 ${a[0]}, ptr ${fields}${slots(e, a[1..<a.len])}")
+      }
     },
-    .Variant(owner, tag) => {
-      let owner_sym = meta.intern_string(e.m, owner)
-      sync(e, "variant", dst, ", ptr ${owner_sym}${named_args(e, tag, a)}")
+    .Variant(owner, tag) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
+      .Some(.ReuseVariant(src_slot, exact_old, dead_slots)) =>
+        emit_reuse_variant(e, dst, src_slot, owner, tag, a, exact_old, dead_slots),
+      _ => {
+        let owner_sym = meta.intern_string(e.m, owner)
+        sync(e, "variant", dst, ", ptr ${owner_sym}${named_args(e, tag, a)}")
+      }
     },
     .TagIs(tag) => sync(e, "tag_is", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, tag)}"),
     .Payload(i) => sync(e, "payload", dst, ", i32 ${a[0]}, i32 ${i}"),
@@ -1461,10 +1590,11 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   }
 }
 
-pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
              resolver: Option[UnitResolver], ctfe_reachable: Bool,
-             fast_fns: Map[String, unbox.FastFnInfo]) -> meta.FnMeta / Mut {
+             fast_fns: Map[String, unbox.FastFnInfo],
+             reuse_plan: reuse.FuncReusePlan) -> (meta.FnMeta, Bool) / Mut {
   let (linkage, symbol) = match resolver {
     .None => ("internal", "keel_fn_${id}"),
     .Some(r) => (r.linkage, r.symbol)
@@ -1483,11 +1613,12 @@ pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.
   let (resume_pcs, total_next_pc) = unbox.plan_resume_pcs(f, st, ctfe_reachable)
   let plan = unbox.plan_func_unbox(f, st, ctfe_reachable, has_dbg, fast_fns, resume_pcs)
   let entry = match blks.get(f.entry) { .Some(b) => b, .None => panic("missing entry block in ${f.name}") }
+  let empty_reuse = reuse.empty_plan().sites
 
   match plan.mode {
     .InPlaceUnbox => {
-      let e = Emitter(m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                      resolver, .None, "", false, fast_fns)
+      let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
+                      resolver, .None, "", false, fast_fns, empty_reuse, 0, 0, false)
       emit_unbox_blocks(e, f, plan, entry)
       let fn_out = MutList[String].new()
       fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1504,20 +1635,22 @@ pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.
       fn_out.push(e.body.snapshot().join(""))
       fn_out.push("}\n\n")
       out.push(fn_out.snapshot().join(""))
-      return meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc)
+      return (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), false)
     },
     _ => unit
   }
 
-  let e = Emitter(m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                  resolver, scope, "", ctfe_reachable, fast_fns)
+  let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
+                  resolver, scope, "", ctfe_reachable, fast_fns, reuse_plan.sites, 0, 0, false)
   let spans = term_spans(f)
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
+    e.cur_block = b.label
     e.body.push("bb_${b.label}:\n")
     let mut ii = 0
     while ii < b.code.len {
+      e.cur_idx = ii
       emit_instr(e, bi, ii, b.code[ii])
       ii = ii + 1
     }
@@ -1572,11 +1705,10 @@ pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.
   fn_out.push(e.body.snapshot().join(""))
   fn_out.push("}\n\n")
   out.push(fn_out.snapshot().join(""))
-
   match plan.mode {
     .CompanionUnbox(_) => {
-      let ue = Emitter(m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                       resolver, .None, "", false, fast_fns)
+      let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
+                       resolver, .None, "", false, fast_fns, empty_reuse, 0, 0, false)
       emit_unbox_blocks(ue, f, plan, entry)
       let u_out = MutList[String].new()
       u_out.push("define internal fastcc i32 @${unbox_sym}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1593,8 +1725,14 @@ pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.
     _ => unit
   }
 
-  meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc)
+  (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), e.used_reuse)
 }
+
+pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+             id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
+             resolver: Option[UnitResolver], ctfe_reachable: Bool,
+             fast_fns: Map[String, unbox.FastFnInfo]) -> meta.FnMeta / Mut =
+  emit_func_with_reuse(out, cfg, m, id, f, dbg, resolver, ctfe_reachable, fast_fns, reuse.empty_plan()).0
 
 pub fn emit_func_with(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
@@ -1604,25 +1742,32 @@ pub fn emit_func_with(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
 // Intern while lowering, then place the complete constant pools before the
 // functions. Emit in program order throughout, independent of lookup tables.
 // INV-007/INV-014: LLVM emission accepts only sealed `ir_validate.Verified`.
-pub fn emit_program_bytes_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> Bytes / Mut {
+pub fn emit_program_bytes_with_root_and_reuse(cfg: abi.TargetConfig, v: validator.Verified, root: String, opt_reuse: Bool) -> Bytes / Mut {
   let p = validator.program(v)
-  emit_bytes(cfg, p, meta.create_with_root(p, root), .ModeExe, .None)
+  emit_bytes_with_reuse(cfg, p, meta.create_with_root(p, root), .ModeExe, .None, opt_reuse)
 }
+
+pub fn emit_program_bytes_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> Bytes / Mut =
+  emit_program_bytes_with_root_and_reuse(cfg, v, root, false)
 
 pub fn debug_context(debug: Bool, funcs: List[ir.Func]) -> Option[dwarf.Debug] / {IO, Mut} =
   if debug { .Some(dwarf.create(dwarf.first_real_source(funcs))) } else { .None }
 
-pub fn emit_program_with_options(cfg: abi.TargetConfig, v: validator.Verified,
-                                 debug: Bool, mode: meta.Mode) -> String / {IO, Mut} {
+pub fn emit_program_with_reuse_options(cfg: abi.TargetConfig, v: validator.Verified,
+                                       debug: Bool, opt_reuse: Bool, mode: meta.Mode) -> String / {IO, Mut} {
   let p = validator.program(v)
   let dbg = debug_context(debug, p.functions)
-  match emit_bytes(cfg, p, meta.create_exact(p), mode, dbg).to_string() {
+  match emit_bytes_with_reuse(cfg, p, meta.create_exact(p), mode, dbg, opt_reuse).to_string() {
     .Ok(s) => s, .Err(e) => panic(e)
   }
 }
 
-fn emit_bytes(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mode: meta.Mode,
-              dbg: Option[dwarf.Debug]) -> Bytes / Mut {
+pub fn emit_program_with_options(cfg: abi.TargetConfig, v: validator.Verified,
+                                 debug: Bool, mode: meta.Mode) -> String / {IO, Mut} =
+  emit_program_with_reuse_options(cfg, v, debug, false, mode)
+
+fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mode: meta.Mode,
+                         dbg: Option[dwarf.Debug], opt_reuse: Bool) -> Bytes / Mut {
   let code = MutList[String].new()
   let fns = MutList[meta.FnMeta].new()
   let ctfe = const_reachable(p)
@@ -1634,9 +1779,15 @@ fn emit_bytes(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mode: meta.Mod
     .Some(info) => emit_fast_companion(code, f, info, fast_fns),
     .None => unit
   })
-  p.functions.for_each(f => fns.push(emit_func_with_fast(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns)))
+  let mut any_reuse = false
+  p.functions.for_each(f => {
+    let rplan = if opt_reuse { reuse.analyze_func(p.schemas, f) } else { reuse.empty_plan() }
+    let (fm, used_r) = emit_func_with_reuse(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, rplan)
+    if used_r { any_reuse = true }
+    fns.push(fm)
+  })
   let header = MutList[String].new()
-  abi.emit_header_with_intrinsics(header, cfg, needs_scalar_intrinsics(p, ctfe))
+  abi.emit_header_with_options(header, cfg, needs_scalar_intrinsics(p, ctfe), any_reuse)
   meta.emit_globals_with(header, m, p, fns.snapshot(), cfg, mode, .None)
   match dbg { .Some(d) => dwarf.emit_metadata(code, d), .None => unit }
   let hdr_parts = header.snapshot()
@@ -1647,11 +1798,17 @@ fn emit_bytes(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mode: meta.Mod
   }
 }
 
-pub fn emit_program_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> String / Mut =
-  match emit_program_bytes_with_root(cfg, v, root).to_string() {
+pub fn emit_program_with_root_and_reuse(cfg: abi.TargetConfig, v: validator.Verified, root: String, opt_reuse: Bool) -> String / Mut =
+  match emit_program_bytes_with_root_and_reuse(cfg, v, root, opt_reuse).to_string() {
     .Ok(s) => s,
     .Err(e) => panic(e)
   }
+
+pub fn emit_program_with_root(cfg: abi.TargetConfig, v: validator.Verified, root: String) -> String / Mut =
+  emit_program_with_root_and_reuse(cfg, v, root, false)
+
+pub fn emit_program_with_reuse(cfg: abi.TargetConfig, v: validator.Verified, opt_reuse: Bool) -> String / Mut =
+  emit_program_with_root_and_reuse(cfg, v, "", opt_reuse)
 
 pub fn emit_program(cfg: abi.TargetConfig, v: validator.Verified) -> String / Mut =
   emit_program_with_root(cfg, v, "")

@@ -32,6 +32,11 @@ extern char **environ;
 
 #define KEEL_MAX_PROC_OUTPUT (16u * 1024u * 1024u)
 
+/* io.run_with control override (INV-064): `(KEEL_HOST_INHERIT_STDIN, Some("1"))`
+   hands the child this process's own stdin instead of a captured pipe fed from
+   `input`. It is consumed by the host and never reaches the child environment. */
+#define KEEL_HOST_INHERIT_STDIN "KEEL_HOST_INHERIT_STDIN"
+
 static bool is_reserved_env_name(const char *s, size_t len) {
     if (len < 8) return false;
 #ifdef _WIN32
@@ -492,6 +497,7 @@ typedef struct {
     const uint8_t *input;
     size_t input_len;
     int64_t timeout_ms;
+    bool inherit_stdin;
     KeelStrBuf output[2];
     int64_t code;
 } Process;
@@ -540,6 +546,12 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
             KeelObjString *key = (KeelObjString *)keel_val_as_obj(pair->items[0]), *val;
             if (!key || key->hdr.kind != KEEL_OBJ_STRING) return "io error";
             /* Host_file.Os.run_with drops invalid keys before checking values. */
+            if (key->len == sizeof(KEEL_HOST_INHERIT_STDIN) - 1 &&
+                !memcmp(key->data, KEEL_HOST_INHERIT_STDIN, key->len)) {
+                if (!optional_string(pair->items[1], &val)) return "io error";
+                p->inherit_stdin = val && val->len == 1 && val->data[0] == '1';
+                continue;
+            }
             if (!key->len || has_nul_str(key) || strchr(key->data, '=') ||
                 is_reserved_env_name(key->data, key->len)) continue;
             if (!optional_string(pair->items[1], &val) ||
@@ -745,6 +757,7 @@ static const char *run_process(Process *p) {
     int child[4] = {-1, -1, -1, -1}, parent[4] = {-1, -1, -1, -1};
     for (int i = 0; i < 4; i++) {
         int pair[2];
+        if (i == 0 && p->inherit_stdin) continue; /* child keeps our fd 0 */
         if (pipe(pair)) goto done;
         child[i] = pair[i != 0];
         parent[i] = pair[i == 0];
@@ -761,11 +774,14 @@ static const char *run_process(Process *p) {
     if (pid == 0) {
         /* Only async-signal-safe operations between fork and execve. */
         int e = ENOENT;
-        if (setpgid(0, 0) || signal(SIGPIPE, SIG_DFL) == SIG_ERR || (p->cwd && chdir(p->cwd))) {
+        /* An inherited stdin may be a terminal: stay in our process group so the
+           child is not stopped by SIGTTIN. */
+        if ((!p->inherit_stdin && setpgid(0, 0)) || signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
+            (p->cwd && chdir(p->cwd))) {
             e = errno;
             goto failed;
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = p->inherit_stdin ? 1 : 0; i < 3; i++) {
             if (dup2(child[i], i) < 0) { e = errno; goto failed; }
         }
         for (size_t i = 0; i < count; i++) {
@@ -781,7 +797,7 @@ failed:
     }
     /* Place the child in its own process group from both parent and child to
        avoid any race before execve; ignore EACCES/ESRCH if child already ran. */
-    (void)setpgid(pid, pid);
+    if (!p->inherit_stdin) (void)setpgid(pid, pid);
     for (int i = 0; i < 4; i++) close_fd(&child[i]);
     error = exchange_pipes(p, pid, parent, start);
     if (error) {
@@ -922,8 +938,10 @@ static DWORD WINAPI pump_pipe(void *arg) {
 }
 
 static const char *wait_process(Process *p, HANDLE process, HANDLE threads[3], int64_t start) {
-    HANDLE pending[] = {process, threads[0], threads[1], threads[2]};
-    for (DWORD count = 4; count; count--) {
+    HANDLE pending[4] = {process};
+    DWORD total = 1;
+    for (int i = 0; i < 3; i++) if (threads[i]) pending[total++] = threads[i];
+    for (DWORD count = total; count; count--) {
         DWORD timeout = INFINITE;
         if (p->timeout_ms > 0) {
             int64_t left = p->timeout_ms - (monotonic_ns() - start) / 1000000;
@@ -968,6 +986,17 @@ static const char *run_process(Process *p) {
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
         goto done;
     for (int i = 0; i < 3; i++) {
+        if (i == 0 && p->inherit_stdin) {
+            /* Duplicate (inheritable) our own stdin; fall back to an empty pipe
+               when this process has no usable stdin. */
+            HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+            if (in && in != INVALID_HANDLE_VALUE &&
+                DuplicateHandle(GetCurrentProcess(), in, GetCurrentProcess(), &child[0], 0, TRUE,
+                                DUPLICATE_SAME_ACCESS)) continue;
+            p->inherit_stdin = false;
+            p->input = NULL;
+            p->input_len = 0;
+        }
         if (!CreatePipe(i ? &parent[i] : &child[i], i ? &child[i] : &parent[i], &sa, 0) ||
             !SetHandleInformation(parent[i], HANDLE_FLAG_INHERIT, 0)) goto done;
     }
@@ -995,6 +1024,7 @@ static const char *run_process(Process *p) {
     for (int i = 0; i < 3; i++) {
         CloseHandle(child[i]);
         child[i] = NULL;
+        if (i == 0 && p->inherit_stdin) continue; /* no pump: the child owns the handle */
         workers[i].pipe = parent[i];
         if (i) workers[i].output = &p->output[i - 1];
         else { workers[i].input = p->input; workers[i].len = p->input_len; }

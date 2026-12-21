@@ -341,8 +341,13 @@ typedef struct KeelObjMutable {
 typedef struct KeelObjBuilder {
     KeelObjHdr hdr;
     uint8_t frozen;
+    uint8_t owns_inner; /* 1 once `inner` is a private copy safe to mutate in place (INV-062) */
     KeelVal inner;
 } KeelObjBuilder;
+
+_Static_assert(offsetof(KeelObjBuilder, owns_inner) == offsetof(KeelObjBuilder, frozen) + 1 &&
+               offsetof(KeelObjBuilder, inner) == sizeof(KeelObjHdr) + 8,
+               "owns_inner reuses KeelObjBuilder padding; inner offset and size are unchanged");
 
 typedef struct KeelObjCell {
     KeelObjHdr hdr;
@@ -373,6 +378,8 @@ typedef struct KeelObjMutex {
     KeelVal val;
     uint8_t locked;
     uint8_t poisoned;
+    uint32_t owner_id;
+    void *os_lock;
 } KeelObjMutex;
 
 typedef struct KeelObjGuard {
@@ -506,6 +513,9 @@ typedef struct KeelGuard {
     int32_t handler_pc;
     int32_t handler_slot;
     KeelVal cleanup;
+    /* Stack-arena watermark at recover entry; epoch 0 = no rewind (INV-062). */
+    size_t arena_mark;
+    uint64_t arena_epoch;
 } KeelGuard;
 
 struct KeelFrame {
@@ -535,6 +545,9 @@ struct KeelFrame {
     uint64_t prof_alloc_objs;
     uint64_t prof_alloc_bytes;
     int32_t pool_bucket;
+    /* Stack-arena watermark at frame push; epoch 0 = no rewind on pop (INV-062). */
+    size_t arena_mark;
+    uint64_t arena_epoch;
 };
 
 _Static_assert(offsetof(KeelFrame, hdr) == 0, "KeelFrame.hdr must be at offset 0");
@@ -578,6 +591,10 @@ typedef struct KeelGcStats {
     uint64_t write_barriers;
     uint64_t peak_old_bytes;
     uint64_t peak_nursery_bytes;
+    uint64_t stack_arena_allocs;
+    uint64_t stack_arena_bytes;
+    uint64_t stack_arena_fallbacks;
+    uint64_t peak_stack_arena_bytes;
 } KeelGcStats;
 
 typedef enum KeelConstState {
@@ -689,6 +706,23 @@ struct KeelRt {
     uint32_t sync_call_depth;
     uintptr_t sync_stack_base;
     bool step_yielded;
+
+    /* Disentangled parallel worker isolation & mutex tracking (worker_id == 0 on parent) */
+    uint16_t worker_id;
+    uint16_t par_depth;
+    uint32_t held_mutex_count;
+    const KeelFrame *bt_parent_frame;
+
+    /* Stack-disciplined bump arena for non-escaping `scoped` wrappers (INV-062).
+     * Objects carry KEEL_GC_OLD | KEEL_GC_REMEMBERED, never join old_head, are
+     * scanned linearly as roots over [0, used) and are never traced through by
+     * pointer. Rewinds only happen to marks taken in the current epoch, which
+     * advances on every task entry/exit (scoped Law 3: no handle crosses a
+     * suspension). */
+    uint8_t *stack_arena_base;
+    size_t stack_arena_used;
+    size_t stack_arena_cap;
+    uint64_t stack_arena_epoch;
 };
 
 /* ============================================================================
@@ -709,12 +743,20 @@ void keel_rt_destroy(KeelRt *rt);
 void keel_gc_print_stats(const KeelRt *rt, FILE *out);
 
 KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size);
+/* Non-escaping scoped wrapper (Builder, ByteBuilder, Slice, Guard, HashState only;
+ * never a value that can escape such as a builder's inner collection). Falls back
+ * to the nursery when the stack arena is disabled or full. */
+KeelObjHdr *keel_gc_alloc_scoped_slow(KeelRt *rt, KeelObjKind kind, size_t size);
+void keel_gc_compact_top_frame_arena(KeelRt *rt);
 KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size);
 void keel_gc_minor(KeelRt *rt);
+void keel_gc_evacuate_nursery(KeelRt *rt);
 void keel_gc_major(KeelRt *rt);
 void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child);
 void keel_gc_free_task_aux(KeelObjTask *task);
 void keel_gc_free_channel_aux(KeelObjChannel *ch);
+void keel_gc_free_mutex_aux(KeelObjMutex *m);
+void keel_mutex_unlock_abandoned(KeelObjMutex *m);
 
 static inline size_t keel_gc_root_push(KeelRt *rt, KeelVal v) {
     if (rt->temp_root_count == rt->temp_root_cap) {
@@ -731,6 +773,50 @@ static inline size_t keel_gc_root_push(KeelRt *rt, KeelVal v) {
 
 static inline void keel_gc_root_pop(KeelRt *rt, size_t mark) {
     rt->temp_root_count = mark;
+}
+
+static inline bool keel_stack_arena_contains(const KeelRt *rt, const void *p) {
+    return (uintptr_t)p - (uintptr_t)rt->stack_arena_base < rt->stack_arena_cap;
+}
+
+/* Drop every stack-arena object at or above `mark`. Stress mode poisons the
+ * released bytes so a use-after-rewind fails loudly. */
+static inline void keel_stack_arena_release(KeelRt *rt, size_t mark) {
+    if (mark >= rt->stack_arena_used) return;
+    if (rt->gc_stress_enabled) {
+        memset(rt->stack_arena_base + mark, 0xDE, rt->stack_arena_used - mark);
+    }
+    rt->stack_arena_used = mark;
+}
+
+static inline void keel_stack_arena_rewind(KeelRt *rt, size_t mark, uint64_t epoch) {
+    if (epoch != 0 && epoch == rt->stack_arena_epoch) keel_stack_arena_release(rt, mark);
+}
+
+static inline void keel_stack_arena_mark_frame(const KeelRt *rt, KeelFrame *f, size_t mark) {
+    f->arena_mark = mark;
+    f->arena_epoch = rt->stack_arena_epoch;
+}
+
+static inline KeelObjHdr *keel_gc_alloc_scoped(KeelRt *rt, KeelObjKind kind, size_t size) {
+    size_t sz = (size < sizeof(KeelObjHdr)) ? sizeof(KeelObjHdr) : ((size + 7u) & ~(size_t)7u);
+    if (!rt->gc_stress_enabled && rt->prof == NULL && rt->stack_arena_base != NULL &&
+        sz <= rt->stack_arena_cap - rt->stack_arena_used) {
+        uint8_t *bytes = rt->stack_arena_base + rt->stack_arena_used;
+        memset(bytes, 0, sz);
+        KeelObjHdr *obj = (KeelObjHdr *)bytes;
+        obj->kind = (uint8_t)kind;
+        obj->flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+        obj->obj_size = sz;
+        rt->stack_arena_used += sz;
+        if (rt->stack_arena_used > rt->gc_stats.peak_stack_arena_bytes) {
+            rt->gc_stats.peak_stack_arena_bytes = rt->stack_arena_used;
+        }
+        rt->gc_stats.stack_arena_allocs++;
+        rt->gc_stats.stack_arena_bytes += sz;
+        return obj;
+    }
+    return keel_gc_alloc_scoped_slow(rt, kind, size);
 }
 
 static inline void keel_gc_write_barrier(KeelRt *rt, KeelObjHdr *owner, KeelVal child_val) {

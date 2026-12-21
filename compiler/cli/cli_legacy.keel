@@ -35,7 +35,7 @@ import module build.incremental_build as build
 import module build.build_cache as bc
 import module build.opt_verify
 
-pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-llvm PATH|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-native] [--release] [--opt|--no-opt] [--verify-opt] [--verify-cache] [--c-prefix PREFIX] [--arch arm64|x86_64|universal] [-g|--debug] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
+pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-llvm PATH|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-native] [--release] [--opt|--no-opt] [--opt-egraph] [--verify-opt] [--opt-hints PATH] [--verify-opt-hints-strict] [--verify-cache] [--c-prefix PREFIX] [--arch arm64|x86_64|universal] [-g|--debug] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
 
 record Request(flags: Map[String, String], input: String, arg: String, action: String,
                output: String, arch: lc.native.ArchSpec, args: List[String])
@@ -51,18 +51,34 @@ pub fn verify_cache(f: Map[String, String]) -> Bool / IO =
   bc.should_verify_cache(f.contains("--verify-cache"))
 
 pub fn opt_level(f: Map[String, String]) -> Option[String] / {} =
-  if f.contains("--release") || (f.contains("--opt") && !f.contains("--debug")) { .Some("-O2") }
+  if f.contains("--release") || ((f.contains("--opt") || f.contains("--opt-reuse")) && !f.contains("--debug")) { .Some("-O2") }
   else { .Some("-O0") }
+
+pub fn reuse_enabled(f: Map[String, String]) -> Bool / {} =
+  f.contains("--opt-reuse")
 
 pub fn enabled(f: Map[String, String]) -> Bool / {} =
   !f.contains("--no-opt") &&
-    (f.contains("--verify-opt") || f.contains("--opt") ||
+    (f.contains("--verify-opt") || f.contains("--opt") || f.contains("--opt-egraph") ||
       (f.contains("--release") && !f.contains("--dump-ir") && !f.contains("--dump-ir-json")))
 
+// `--opt-egraph` adds the opt-in acyclic e-graph pass to the default pipeline.
+pub fn opt_config(f: Map[String, String]) -> ir_opt.Config / {} =
+  if f.contains("--opt-egraph") { ir_opt.egraph_config() } else { ir_opt.default_config() }
+
 pub fn optimize(f: Map[String, String], v: validate.Verified) -> Result[validate.Verified, String] / {IO, Mut} {
-  if !enabled(f) { return .Ok(v) }
-  let opt = ir_opt.optimize(ir_opt.default_config(), v)?
-  if f.contains("--verify-opt") { ignore(opt_verify.verify_strict(v, opt, 10, 8)?) }
+  let mut cur = v
+  match f.get("--opt-hints") {
+    .Some(path) => {
+      let strict = f.contains("--verify-opt-hints-strict")
+      let (hinted, _) = opt_verify.apply_opt_hints_file(cur, path, strict, 15)?
+      cur = hinted
+    },
+    .None => unit
+  }
+  if !enabled(f) { return .Ok(cur) }
+  let opt = ir_opt.optimize(opt_config(f), cur)?
+  if f.contains("--verify-opt") { ignore(opt_verify.verify_strict(cur, opt, 10, 8)?) }
   .Ok(opt)
 }
 
@@ -97,9 +113,9 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   let (args, user) = a.split(argv)
   let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-native", "--emit-static",
     "--emit-shared", "--emit-header", "--c-prefix", "--arch", "--runtime-dir", "--target",
-    "--build-cache", "--emit-wasm", "--emit-wasm-esm"]
+    "--build-cache", "--emit-wasm", "--emit-wasm-esm", "--opt-hints"]
   let switches = ["--lock", "--fetch", "--update", "--locked", "--offline", "--frozen", "--no-cache", "--verify-cache",
-    "--release", "--debug", "--opt", "--no-opt", "--verify-opt", "--dump-tokens", "--dump-ast", "--dump-desugar",
+    "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--dump-tokens", "--dump-ast", "--dump-desugar",
     "--dump-ir", "--dump-ir-json", "--dump-api-json", "--dump-llvm", "--run-native", "--run-wasm", "--dump-wat", "--lsp"]
   let f = a.parse(args, switches, keys, 0)?.flags
   let mut input = ""
@@ -115,11 +131,11 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
         if input != "" { return .Err("conflicting options") }
         input = k
       },
-      _ if k == "--emit-header" || k == "--build-cache" => {
+      _ if k == "--emit-header" || k == "--build-cache" || k == "--opt-hints" => {
         if git.trim(v) == "" { return .Err("${k} requires a non-empty path") }
       },
       _ if a.member(["--locked", "--offline", "--frozen", "--no-cache", "--verify-cache", "--release", "--debug", "--opt", "--no-opt",
-      "--verify-opt", "--arch", "--c-prefix", "--runtime-dir", "--target"], k) => unit,
+      "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--arch", "--c-prefix", "--runtime-dir", "--target"], k) => unit,
       _ => {
         if act != "" { return .Err("conflicting options") }
         act = k
@@ -251,15 +267,16 @@ fn emit_library(r: Request) -> Result[Unit, String] / {IO, Mut} {
   let f = r.flags
   let debug = f.contains("--debug")
   let kind: lc.native.LibKind = if r.action == "--emit-static" { .LibStatic } else { .LibShared }
+  let opt_reuse = reuse_enabled(f)
   let manifest = if r.action == "--emit-header" {
     a.report(exports.collect(.TargetC, name, cp, source.lower_lib_project(cp)?))?
   } else if r.input == "--project" {
-    build.build_checked_library(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--verify-opt"),
-      debug, r.arch, kind, name, runtime(f)?, r.output, cp)?.0
+    build.build_checked_library_with_options(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--verify-opt"),
+      f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, r.arch, kind, name, runtime(f)?, r.output, cp)?.0
   } else {
     let v = optimize(f, source.lower_lib_project(cp)?)?
     let m = a.report(exports.collect(.TargetC, name, cp, v))?
-    lc.emit_library(.None, debug, r.arch, kind, runtime(f)?, r.output, m, v)?
+    lc.emit_library_with_reuse(.None, debug, opt_reuse, r.arch, kind, runtime(f)?, r.output, m, v)?
     m
   }
   match f.get("--emit-header") {
@@ -390,9 +407,13 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
     } else { true }
     let cp = checked(r, is_lib)?
     let pre_opt = if is_lib { source.lower_lib_project(cp)? } else { source.lower_project(cp)? }
+    let hinted = match f.get("--opt-hints") {
+      .Some(p) => opt_verify.apply_opt_hints_file(pre_opt, p, f.contains("--verify-opt-hints-strict"), 15)?.0,
+      .None => pre_opt
+    }
     let opt_on = enabled(f)
-    let post_opt = if opt_on { ir_opt.optimize(ir_opt.default_config(), pre_opt)? } else { pre_opt }
-    let v_results: List[opt_verify.FnResult] = if verify { opt_verify.verify_strict(pre_opt, post_opt, 10, 8)? } else { [] }
+    let post_opt = if opt_on { ir_opt.optimize(opt_config(f), hinted)? } else { hinted }
+    let v_results: List[opt_verify.FnResult] = if verify { opt_verify.verify_strict(hinted, post_opt, 10, 8)? } else { [] }
     dump(api_json.render(cp, pre_opt, post_opt, opt_on, verify, 8, v_results))?
   } else if act == "--emit-wasm-esm" {
     emit_wasm_esm(r)?
@@ -406,21 +427,23 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
     }
   } else if !cross && r.input == "--project" && (act == "--emit-native" || act == "--run-native") {
     let g = load_graph(r, false)?
+    let opt_reuse = reuse_enabled(f)
     if act == "--run-native" {
-      return .Ok(build.run_project_graph_live(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
-        debug, r.args, runtime(f)?, g)?.0)
+      return .Ok(build.run_project_graph_live_with_options(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
+        f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, r.args, runtime(f)?, g)?.0)
     }
-    ignore(build.build_project_graph(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify, debug,
-      r.arch, runtime(f)?, r.output, g)?)
+    ignore(build.build_project_graph_with_options(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
+      f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, r.arch, runtime(f)?, r.output, g)?)
   } else {
     let v = lower(r)?
     let cfg = if cross { abi.wasm32_wasi() } else { abi.native64() }
+    let opt_reuse = reuse_enabled(f)
     fn emit_ll() -> String / {IO, Mut} {
       if cross && !debug {
         let root = match io.current_dir() { .Ok(d) => d, .Err(_) => "" }
-        lc.emit.emit_program_with_root(cfg, v, root)
+        lc.emit.emit_program_with_root_and_reuse(cfg, v, root, opt_reuse)
       } else {
-        lc.emit.emit_program_with_options(cfg, v, debug, .ModeExe)
+        lc.emit.emit_program_with_reuse_options(cfg, v, debug, opt_reuse, .ModeExe)
       }
     }
     match act {
@@ -433,11 +456,11 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
         let ll = emit_ll()
         lc.native.compile_native_bytes(cfg, ll.bytes(), r.output, f.get("--runtime-dir"))?
       },
-      "--emit-native" => ignore(build.build_single_file_native(
-        policy(f)?, verify_cache(f), .None, opt_level(f), debug, r.arch, runtime(f)?, r.output, v
+      "--emit-native" => ignore(build.build_single_file_native_with_reuse(
+        policy(f)?, verify_cache(f), .None, opt_level(f), debug, opt_reuse, r.arch, runtime(f)?, r.output, v
       )?),
-      "--run-native" => return build.run_single_file_native_live(
-        policy(f)?, verify_cache(f), .None, opt_level(f), debug, r.args, runtime(f)?, v
+      "--run-native" => return build.run_single_file_native_live_with_reuse(
+        policy(f)?, verify_cache(f), .None, opt_level(f), debug, opt_reuse, r.args, runtime(f)?, v
       ),
       _ => return .Err("unexpected action: ${act}")
     }

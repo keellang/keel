@@ -1975,11 +1975,977 @@ static void test_cabi_module_validation(void) {
     }
 }
 
+static int32_t fn_fip_reuse_torture(KeelRt *rt, KeelFrame *f) {
+    /* Compile-time layout locks matching llvm_abi.keel %KeelObjRecord / %KeelObjVariant */
+#if UINTPTR_MAX == UINT64_MAX
+    _Static_assert(offsetof(KeelObjRecord, schema_id) == 24, "KeelObjRecord.schema_id @ 24 on 64-bit");
+    _Static_assert(offsetof(KeelObjRecord, len) == 32, "KeelObjRecord.len @ 32 on 64-bit");
+    _Static_assert(offsetof(KeelObjRecord, fields) == 40, "KeelObjRecord.fields @ 40 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, owner) == 24, "KeelObjVariant.owner @ 24 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, tag) == 32, "KeelObjVariant.tag @ 32 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, len) == 40, "KeelObjVariant.len @ 40 on 64-bit");
+    _Static_assert(offsetof(KeelObjVariant, items) == 48, "KeelObjVariant.items @ 48 on 64-bit");
+#elif UINTPTR_MAX == UINT32_MAX
+    _Static_assert(offsetof(KeelObjRecord, schema_id) == 16, "KeelObjRecord.schema_id @ 16 on 32-bit");
+    _Static_assert(offsetof(KeelObjRecord, len) == 20, "KeelObjRecord.len @ 20 on 32-bit");
+    _Static_assert(offsetof(KeelObjRecord, fields) == 24, "KeelObjRecord.fields @ 24 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, owner) == 16, "KeelObjVariant.owner @ 16 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, tag) == 20, "KeelObjVariant.tag @ 20 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, len) == 24, "KeelObjVariant.len @ 24 on 32-bit");
+    _Static_assert(offsetof(KeelObjVariant, items) == 32, "KeelObjVariant.items @ 32 on 32-bit");
+#endif
+
+    /* Slots:
+     * 0: src Record (promoted to OLD, then reused in-place into slot 2)
+     * 1: src Variant arity 4 (promoted to OLD, then shrunk 4 -> 2 -> 0 into slot 3)
+     * 2: dst Record
+     * 3: dst Variant
+     * 4..7: temporaries (cleared before GC!)
+     */
+    CHECK(keel_rt_lit_str(rt, f, 4, "init-rec-a", 10) == KEEL_OK, "init rec a");
+    CHECK(keel_rt_lit_str(rt, f, 5, "init-rec-b", 10) == KEEL_OK, "init rec b");
+    f->hdr.slots[6] = keel_val_int(100);
+    int32_t rec_args[3] = { 4, 5, 6 };
+    CHECK(keel_rt_construct(rt, f, 0, 0, rec_args, 3) == KEEL_OK, "construct PairRec");
+
+    CHECK(keel_rt_lit_str(rt, f, 4, "v0", 2) == KEEL_OK, "v0");
+    CHECK(keel_rt_lit_str(rt, f, 5, "v1", 2) == KEEL_OK, "v1");
+    CHECK(keel_rt_lit_str(rt, f, 6, "v2", 2) == KEEL_OK, "v2");
+    CHECK(keel_rt_lit_str(rt, f, 7, "v3", 2) == KEEL_OK, "v3");
+    int32_t var_args[4] = { 4, 5, 6, 7 };
+    CHECK(keel_rt_variant(rt, f, 1, "Packet", "Quad", var_args, 4) == KEEL_OK, "construct Quad");
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    f->hdr.slots[6] = keel_val_unit();
+    f->hdr.slots[7] = keel_val_unit();
+
+    /* Force minor GC so both Record (slot 0) and Variant (slot 1) promote to OLD-gen */
+    keel_gc_minor(rt);
+    KeelObjRecord *old_rec = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[0]);
+    KeelObjVariant *old_va = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[1]);
+    CHECK(old_rec && (old_rec->hdr.flags & KEEL_GC_OLD) != 0, "src Record promoted to OLD");
+    CHECK(old_va && (old_va->hdr.flags & KEEL_GC_OLD) != 0, "src Variant promoted to OLD");
+    size_t orig_va_obj_size = old_va->hdr.obj_size;
+    CHECK(old_va->len == 4, "initial Variant len == 4");
+
+    /* Allocate fresh YOUNG nursery string & inner record for in-place FIP reuse */
+    CHECK(keel_rt_lit_str(rt, f, 4, "fresh-young-rec-field", 21) == KEEL_OK, "alloc young str 1");
+    CHECK(keel_rt_lit_str(rt, f, 5, "fresh-young-var-item0", 21) == KEEL_OK, "alloc young str 2");
+    CHECK(keel_rt_lit_str(rt, f, 6, "inner-x", 7) == KEEL_OK, "inner x");
+    CHECK(keel_rt_lit_str(rt, f, 7, "inner-y", 7) == KEEL_OK, "inner y");
+    f->hdr.slots[2] = keel_val_int(777);
+    int32_t inner_args[3] = { 6, 7, 2 };
+    CHECK(keel_rt_construct(rt, f, 7, 0, inner_args, 3) == KEEL_OK, "alloc young inner record");
+    f->hdr.slots[2] = keel_val_unit();
+    f->hdr.slots[6] = keel_val_unit();
+
+    /* Re-fetch promoted pointers in case KEEL_GC_STRESS=1 ran minor GC during allocations above;
+     * ensure at least one fresh young object stays in nursery right before in-place overwrite! */
+    old_rec = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[0]);
+    old_va = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[1]);
+    CHECK((old_rec->hdr.flags & KEEL_GC_OLD) != 0 && (old_va->hdr.flags & KEEL_GC_OLD) != 0,
+          "reused owners remain OLD");
+    CHECK((keel_val_as_obj(f->hdr.slots[7])->flags & KEEL_GC_OLD) == 0,
+          "last allocated inner record is in young nursery");
+
+    uint64_t wb_before = rt->gc_stats.write_barriers;
+
+    /* 1. Simulate exact inline LLVM FIP ReuseCopy: slot 0 -> slot 2 */
+    {
+        KeelVal new_f0 = f->hdr.slots[4];
+        KeelVal new_f1 = f->hdr.slots[7];
+        old_rec->fields[0] = new_f0;
+        if (new_f0.tag == KEEL_VAL_OBJ && new_f0.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_rec->hdr, (KeelObjHdr *)(uintptr_t)new_f0.payload);
+        }
+        old_rec->fields[1] = new_f1;
+        if (new_f1.tag == KEEL_VAL_OBJ && new_f1.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_rec->hdr, (KeelObjHdr *)(uintptr_t)new_f1.payload);
+        }
+        f->hdr.slots[2] = f->hdr.slots[0];
+        f->hdr.slots[0] = keel_val_unit();
+    }
+
+    /* 2. Simulate exact inline LLVM FIP shrinking ReuseVariant (4 -> 2): slot 1 -> slot 3 */
+    {
+        KeelVal new_i0 = f->hdr.slots[5];
+        KeelVal new_i1 = f->hdr.slots[7];
+        size_t old_len = old_va->len;
+        old_va->owner = "Packet";
+        old_va->tag = "Pair";
+        old_va->items[0] = new_i0;
+        if (new_i0.tag == KEEL_VAL_OBJ && new_i0.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_va->hdr, (KeelObjHdr *)(uintptr_t)new_i0.payload);
+        }
+        old_va->items[1] = new_i1;
+        if (new_i1.tag == KEEL_VAL_OBJ && new_i1.payload != 0) {
+            keel_gc_write_barrier_obj(rt, &old_va->hdr, (KeelObjHdr *)(uintptr_t)new_i1.payload);
+        }
+        for (size_t c = 2; c < old_len; c++) {
+            old_va->items[c] = keel_val_unit();
+        }
+        old_va->len = 2;
+        CHECK(old_va->hdr.obj_size == orig_va_obj_size, "shrinking Variant preserves hdr.obj_size");
+        f->hdr.slots[3] = f->hdr.slots[1];
+        f->hdr.slots[1] = keel_val_unit();
+    }
+
+    /* Clear ALL temporary roots so ONLY old_rec and old_va reference the young objects! */
+    f->hdr.slots[4] = keel_val_unit();
+    f->hdr.slots[5] = keel_val_unit();
+    f->hdr.slots[7] = keel_val_unit();
+    CHECK(rt->gc_stats.write_barriers > wb_before, "FIP reuse write barriers recorded old->young edges");
+
+    /* Trigger minor GC (0xDE nursery poison) + nursery overwrite + major GC (+ shadow check) */
+    keel_gc_minor(rt);
+    for (int i = 0; i < 64; i++) {
+        CHECK(keel_rt_lit_str(rt, f, 4, "poison-overwrite-nursery-slots!", 31) == KEEL_OK, "churn");
+    }
+    f->hdr.slots[4] = keel_val_unit();
+    keel_gc_major(rt);
+
+    /* Assert exact survival of every field and payload! */
+    KeelObjRecord *r_after = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[2]);
+    CHECK(r_after == old_rec, "Record reused in-place identity preserved");
+    KeelObjString *rf0 = (KeelObjString *)keel_val_as_obj(r_after->fields[0]);
+    KeelObjRecord *rf1 = (KeelObjRecord *)keel_val_as_obj(r_after->fields[1]);
+    CHECK(rf0 && rf0->hdr.kind == KEEL_OBJ_STRING && strcmp(rf0->data, "fresh-young-rec-field") == 0,
+          "reused Record field 0 survived minor+major GC");
+    CHECK(rf1 && rf1->hdr.kind == KEEL_OBJ_RECORD && rf1->fields[2].payload == 777,
+          "reused Record field 1 nested young Record survived minor+major GC");
+    CHECK(r_after->fields[2].tag == KEEL_VAL_INT && r_after->fields[2].payload == 100,
+          "unmodified Record field 2 preserved");
+
+    KeelObjVariant *v_after = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[3]);
+    CHECK(v_after == old_va && v_after->len == 2 && strcmp(v_after->tag, "Pair") == 0,
+          "shrunk Variant metadata intact");
+    CHECK(v_after->hdr.obj_size == orig_va_obj_size, "Variant hdr.obj_size preserved across minor+major GC");
+    KeelObjString *vi0 = (KeelObjString *)keel_val_as_obj(v_after->items[0]);
+    KeelObjRecord *vi1 = (KeelObjRecord *)keel_val_as_obj(v_after->items[1]);
+    CHECK(vi0 && vi0->hdr.kind == KEEL_OBJ_STRING && strcmp(vi0->data, "fresh-young-var-item0") == 0,
+          "reused Variant item 0 survived minor+major GC");
+    CHECK(vi1 && vi1->hdr.kind == KEEL_OBJ_RECORD && vi1->fields[2].payload == 777,
+          "reused Variant item 1 survived minor+major GC");
+
+    /* Shrink 2 -> 0 (Empty) on the same OLD Variant and run major GC sweep */
+    for (size_t c = 0; c < v_after->len; c++) {
+        v_after->items[c] = keel_val_unit();
+    }
+    v_after->tag = "Empty";
+    v_after->len = 0;
+    keel_gc_minor(rt);
+    keel_gc_major(rt);
+    CHECK(v_after->hdr.obj_size == orig_va_obj_size && v_after->len == 0, "0-arity shrunk Variant survived");
+
+    /* Drop references and verify major GC sweeps both reused objects cleanly without byte mismatch */
+    f->hdr.slots[2] = keel_val_unit();
+    f->hdr.slots[3] = keel_val_unit();
+    keel_gc_major(rt);
+
+    f->hdr.result = keel_val_int(42);
+    return KEEL_STEP_DONE;
+}
+
+static void test_fip_reuse_gc_torture(void) {
+    static const char *const k_pair_rec_fields[] = { "a", "b", "seq" };
+    static const KeelSchema schemas[] = {
+        { "PairRec", KEEL_SCHEMA_RECORD, 3, k_pair_rec_fields }
+    };
+    static const KeelFnDesc fns[] = {
+        { "main", fn_fip_reuse_torture, 0, NULL, 8, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 1, schemas, 0, NULL, 1, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 64, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    CHECK(keel_rt_run_entry(rt, "main", &val, &fail), "fip_reuse_torture succeeded");
+    CHECK(fail == NULL && val.tag == KEEL_VAL_INT && val.payload == 42, "fip_reuse_torture returned 42");
+    keel_rt_destroy(rt);
+}
+
+static void par_test_set_env(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v && v[0]) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+/* Reference sequential canonical split_at(count/2) reduction for non-associative check */
+static int64_t ref_nonassoc_reduce(const int64_t *arr, int32_t start, int32_t count) {
+    if (count == 1) return arr[start];
+    int32_t half = count / 2;
+    int64_t l = ref_nonassoc_reduce(arr, start, half);
+    int64_t r = ref_nonassoc_reduce(arr, start + half, count - half);
+    return l * 131 - r + 7;
+}
+
+/* fn 0: map_gc_cb(prefix_str=0, x=1) -> (String, Int) while churning BOTH nursery AND worker old-gen */
+static int32_t fn_par_map_gc_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_tick(rt, f, 0);
+    if (st != KEEL_OK) return st;
+    int64_t x = f->hdr.slots[1].payload;
+    /* Allocate a 900-byte string held in slot[5] while filling a 4 KiB nursery so slot[5]
+     * gets promoted to w_rt.old_head, then overwrite slot[5] so w_rt's major GC marks & sweeps it! */
+    int rounds = rt->gc_stress_enabled ? 2 : 3;
+    char big[900];
+    memset(big, 'A' + (int)(x & 15), sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    for (int r = 0; r < rounds; r++) {
+        big[0] = (char)('0' + r);
+        keel_rt_lit_str(rt, f, 5, big, (int32_t)(sizeof(big) - 1));
+        int inner = rt->gc_stress_enabled ? 1 : 6;
+        for (int i = 0; i < inner; i++) {
+            keel_rt_lit_str(rt, f, 2, big, 700);
+            f->hdr.slots[3] = keel_val_int(x + i);
+            int32_t targs[2] = { 2, 3 };
+            keel_rt_tuple_make(rt, f, 4, targs, 2);
+        }
+    }
+    f->hdr.slots[5] = keel_val_unit(); /* drop promoted old-gen string so worker major GC sweeps it */
+    KeelObjString *pfx = (KeelObjString *)keel_val_as_obj(f->hdr.slots[0]);
+    char rbuf[80];
+    int rn = snprintf(rbuf, sizeof(rbuf), "%s:%lld", pfx ? pfx->data : "?", (long long)(x * 3 + 1));
+    keel_rt_lit_str(rt, f, 2, rbuf, rn);
+    f->hdr.slots[3] = keel_val_int(x * x + 5);
+    int32_t out_args[2] = { 2, 3 };
+    keel_rt_tuple_make(rt, f, 4, out_args, 2);
+    f->hdr.result = f->hdr.slots[4];
+    return KEEL_STEP_DONE;
+}
+
+/* fn 1: reduce_nonassoc_cb(a=0, b=1) -> a * 131 - b + 7 (allocating transient garbage) */
+static int32_t fn_par_reduce_nonassoc_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_tick(rt, f, 0);
+    if (st != KEEL_OK) return st;
+    keel_rt_lit_str(rt, f, 2, "reduce-node-garbage-0123456789abcdef", 36);
+    int64_t a = f->hdr.slots[0].payload;
+    int64_t b = f->hdr.slots[1].payload;
+    f->hdr.result = keel_val_int(a * 131 - b + 7);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 2: mutex_get_cb(x=0, guard=1) -> guard.get() + x */
+static int32_t fn_par_mutex_get_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t gargs[1] = { 1 };
+    int32_t st = keel_rt_mutex_op(rt, f, 2, "get", gargs, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_int(f->hdr.slots[2].payload + f->hdr.slots[0].payload);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 3: mutex_atom_worker(mutex=0, atom=1, x=2) -> m.with_lock(g => g.get() + x) + atom.load() */
+static int32_t fn_par_mutex_atom_worker(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t caps[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 2, caps, 1);
+        int32_t wargs[2] = { 0, 3 };
+        st = keel_rt_mutex_op(rt, f, 4, "with_lock", wargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t aargs[1] = { 1 };
+        st = keel_rt_atomic_op(rt, f, 5, "load", aargs, 1, 0);
+        if (st != KEEL_OK) return st;
+        f->hdr.result = keel_val_int(f->hdr.slots[4].payload + f->hdr.slots[5].payload);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 4: mutex_reentrant_inner(mutex=0, guard=1) -> tries m.with_lock again on SAME worker! */
+static int32_t fn_par_mutex_reentrant_inner(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[2] = keel_val_int(0);
+        int32_t caps[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 2, caps, 1);
+        int32_t wargs[2] = { 0, 3 };
+        st = keel_rt_mutex_op(rt, f, 4, "with_lock", wargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = f->hdr.slots[4];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 5: mutex_reentrant_worker(mutex=0, x=1) -> panics on x == 0 via same-worker re-entrancy */
+static int32_t fn_par_mutex_reentrant_worker(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        if (f->hdr.slots[1].payload == 0) {
+            int32_t caps[1] = { 0 };
+            keel_rt_closure_make(rt, f, 2, 4, caps, 1);
+            int32_t wargs[2] = { 0, 2 };
+            st = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        } else {
+            int32_t caps[1] = { 1 };
+            keel_rt_closure_make(rt, f, 2, 2, caps, 1);
+            int32_t wargs[2] = { 0, 2 };
+            st = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = f->hdr.slots[3];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 6: map_multi_panic_cb(x=0) -> panics at indices 37, 38, 53, 91, 125 */
+static int32_t fn_par_map_multi_panic_cb(KeelRt *rt, KeelFrame *f) {
+    int64_t x = f->hdr.slots[0].payload;
+    if (x == 37 || x == 38 || x == 53 || x == 91 || x == 125) {
+        char pbuf[32];
+        int n = snprintf(pbuf, sizeof(pbuf), "map-boom-%lld", (long long)x);
+        keel_rt_lit_str(rt, f, 1, pbuf, n);
+        return keel_rt_panic(rt, f, 1, 1);
+    }
+    f->hdr.result = keel_val_int(x + 1);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 7: reduce_postorder_panic_cb(a=0, b=1) ->
+ * For 0..127 (L=32 leaves of 4 elements each: leaf0=[0..3]->sum 6, leaf1=[4..7]->sum 22,
+ * combine(leaf0, leaf1) sees (6, 22) -> panics "combine-0-1", while leaf2=[8..11] panics
+ * "leaf-2-boom" on (8, 9)! Leftmost-postorder MUST pick "combine-0-1" over "leaf-2-boom"! */
+static int32_t fn_par_reduce_postorder_panic_cb(KeelRt *rt, KeelFrame *f) {
+    int64_t a = f->hdr.slots[0].payload;
+    int64_t b = f->hdr.slots[1].payload;
+    if (a == 6 && b == 22) {
+        keel_rt_lit_str(rt, f, 2, "combine-0-1", 11);
+        return keel_rt_panic(rt, f, 2, 1);
+    }
+    if (a == 8 && b == 9) {
+        keel_rt_lit_str(rt, f, 2, "leaf-2-boom", 11);
+        return keel_rt_panic(rt, f, 2, 1);
+    }
+    f->hdr.result = keel_val_int(a + b);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 8: driver_main() exercising all multi-core fork-join scenarios */
+static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    int32_t n_map = rt->gc_stress_enabled ? 80 : 600;
+    int32_t n_red = rt->gc_stress_enabled ? 75 : 257;
+    int32_t n_mtx = rt->gc_stress_enabled ? 80 : 256;
+
+    switch (f->hdr.pc) {
+    case 0: {
+        /* 1. Build input list [0 .. n_map-1] and run multi-core par.map with small worker heaps */
+        KeelObjList *in_l = keel_alloc_list(rt, (size_t)n_map);
+        in_l->len = (size_t)n_map;
+        for (int32_t i = 0; i < n_map; i++) {
+            in_l->arr->items[i] = keel_val_int(i);
+        }
+        f->hdr.slots[0] = keel_val_obj(&in_l->hdr);
+        keel_rt_lit_str(rt, f, 1, "tag", 3);
+        int32_t caps[1] = { 1 };
+        keel_rt_closure_make(rt, f, 2, 0, caps, 1);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        KeelObjList *out_l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(out_l && out_l->hdr.kind == KEEL_OBJ_LIST && (int32_t)out_l->len == n_map,
+              "par.map output list len");
+        CHECK(rt->gc_stats.minor_gcs >= 50, "par.map triggered >= 50 worker minor GCs");
+        if (!rt->gc_stress_enabled) {
+            CHECK(rt->gc_stats.major_gcs >= 50, "par.map triggered >= 50 worker major GCs");
+            CHECK(rt->gc_stats.major_swept_objs >= 50, "par.map swept >= 50 tenured worker old-gen objects");
+        }
+        /* Run a full parent major GC AFTER splicing worker old_head lists! */
+        keel_gc_major(rt);
+        out_l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        for (int32_t i = 0; i < n_map; i++) {
+            KeelObjTuple *tup = (KeelObjTuple *)keel_val_as_obj(out_l->arr->items[i]);
+            CHECK(tup && tup->hdr.kind == KEEL_OBJ_TUPLE && tup->len == 2, "par.map tuple kind");
+            CHECK(tup->hdr.reserved == 0, "spliced worker tuple reserved cleared to 0");
+            KeelObjString *s = (KeelObjString *)keel_val_as_obj(tup->items[0]);
+            char want[64];
+            snprintf(want, sizeof(want), "tag:%lld", (long long)(i * 3 + 1));
+            CHECK(s && s->hdr.reserved == 0 && strcmp(s->data, want) == 0, "par.map tuple string exact");
+            CHECK(tup->items[1].payload == (int64_t)i * i + 5, "par.map tuple int exact");
+        }
+
+        /* 2. Non-associative par.reduce over odd size n_red (75 or 257) */
+        KeelObjList *rl = keel_alloc_list(rt, (size_t)n_red);
+        rl->len = (size_t)n_red;
+        for (int32_t i = 0; i < n_red; i++) {
+            rl->arr->items[i] = keel_val_int((i * 17) ^ 5);
+        }
+        f->hdr.slots[0] = keel_val_obj(&rl->hdr);
+        keel_rt_closure_make(rt, f, 2, 1, NULL, 0);
+        st = keel_rt_par_reduce(rt, f, 3, 0, 2, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        int64_t ref_arr[300];
+        for (int32_t i = 0; i < n_red; i++) ref_arr[i] = (i * 17) ^ 5;
+        int64_t want_red = ref_nonassoc_reduce(ref_arr, 0, n_red);
+        CHECK(keel_rt_tag_eq(f, 3, "Some") == 1, "par.reduce Some");
+        keel_rt_payload(rt, f, 4, 3, 0);
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_INT && f->hdr.slots[4].payload == want_red,
+              "par.reduce exact non-associative binary bracket parity");
+
+        /* 3. Concurrent Mutex.with_lock { g => g.get() } + Atomic.load() across workers */
+        KeelObjList *ml = keel_alloc_list(rt, (size_t)n_mtx);
+        ml->len = (size_t)n_mtx;
+        for (int32_t i = 0; i < n_mtx; i++) ml->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&ml->hdr);
+        f->hdr.slots[1] = keel_val_int(1000);
+        int32_t mnew[1] = { 1 };
+        keel_rt_mutex_op(rt, f, 5, "new", mnew, 1, 0, 3);
+        f->hdr.slots[1] = keel_val_int(77);
+        keel_rt_atomic_op(rt, f, 6, "new", mnew, 1, 0);
+        int32_t mcaps[2] = { 5, 6 };
+        keel_rt_closure_make(rt, f, 2, 3, mcaps, 2);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        KeelObjList *out_m = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(out_m && (int32_t)out_m->len == n_mtx, "mutex+atomic par.map len");
+        for (int32_t i = 0; i < n_mtx; i++) {
+            CHECK(out_m->arr->items[i].payload == 1077 + i, "mutex+atomic par.map value");
+        }
+
+        /* 4. Same-worker Mutex re-entrancy inside parallel par.map MUST panic "mutex already locked" */
+        keel_rt_recover_enter(rt, f, 9, 5, 7);
+        int32_t rcaps[1] = { 5 };
+        keel_rt_closure_make(rt, f, 2, 5, rcaps, 1);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4:
+        CHECK(false, "re-entrant mutex inside par.map must panic");
+        return KEEL_STEP_DONE;
+    case 5: {
+        keel_rt_field_get(rt, f, 8, 7, "primary", 0);
+        KeelObjString *pmsg = (KeelObjString *)keel_val_as_obj(f->hdr.slots[8]);
+        CHECK(pmsg && strcmp(pmsg->data, "mutex already locked") == 0,
+              "same-worker mutex re-entrancy panicked 'mutex already locked'");
+
+        /* 5. Canonical first-index panic propagation in par.map (indices 37, 38, 53, 91, 125) */
+        KeelObjList *pl = keel_alloc_list(rt, 160);
+        pl->len = 160;
+        for (int32_t i = 0; i < 160; i++) pl->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&pl->hdr);
+        keel_rt_recover_enter(rt, f, 9, 7, 7);
+        keel_rt_closure_make(rt, f, 2, 6, NULL, 0);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 6);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 6:
+        CHECK(false, "multi-panic par.map must panic");
+        return KEEL_STEP_DONE;
+    case 7: {
+        KeelObjFailure *fo = (KeelObjFailure *)keel_val_as_obj(f->hdr.slots[7]);
+        CHECK(fo && fo->primary && strcmp(fo->primary->data, "map-boom-37") == 0,
+              "par.map selected deterministic earliest failing index 37");
+        CHECK(fo->bt_len >= 2 && fo->bt_frames != NULL,
+              "par.map failure captured worker + parent backtrace frames");
+        const KeelBtFrame *bt = (const KeelBtFrame *)(const void *)fo->bt_frames->data;
+        CHECK(strcmp(bt[0].fn_name, "map_multi_panic_cb") == 0 &&
+              strcmp(bt[1].fn_name, "main") == 0,
+              "par.map backtrace stitches worker callback -> parent caller");
+
+        /* 6. Leftmost-postorder par.reduce combine(leaf0, leaf1) panic vs leaf2 panic */
+        KeelObjList *rl2 = keel_alloc_list(rt, 128);
+        rl2->len = 128;
+        for (int32_t i = 0; i < 128; i++) rl2->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&rl2->hdr);
+        keel_rt_recover_enter(rt, f, 9, 9, 7);
+        keel_rt_closure_make(rt, f, 2, 7, NULL, 0);
+        st = keel_rt_par_reduce(rt, f, 3, 0, 2, 0, 8);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 8:
+        CHECK(false, "postorder par.reduce must panic");
+        return KEEL_STEP_DONE;
+    case 9: {
+        KeelObjFailure *fo2 = (KeelObjFailure *)keel_val_as_obj(f->hdr.slots[7]);
+        CHECK(fo2 && fo2->primary && strcmp(fo2->primary->data, "combine-0-1") == 0,
+              "par.reduce selected combine(leaf0, leaf1) over leaf2 in leftmost-postorder");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_disentangled_par_multicore(void) {
+    static const KeelSpan spans[] = {
+        { "par_smoke.keel", 0, 10, 1, 1 },
+        { "par_smoke.keel", 20, 30, 5, 3 }
+    };
+    static const int32_t p2[2] = { 0, 1 };
+    static const int32_t p3[3] = { 0, 1, 2 };
+    static const int32_t p1[1] = { 0 };
+    static const KeelFnDesc fns[] = {
+        { "map_gc_cb",             fn_par_map_gc_cb,                 2, p2, 6, 0 },
+        { "reduce_nonassoc_cb",    fn_par_reduce_nonassoc_cb,        2, p2, 4, 0 },
+        { "mutex_get_cb",          fn_par_mutex_get_cb,              2, p2, 4, 0 },
+        { "mutex_atom_worker",     fn_par_mutex_atom_worker,         3, p3, 7, 0 },
+        { "mutex_reentrant_inner", fn_par_mutex_reentrant_inner,     2, p2, 6, 0 },
+        { "mutex_reentrant_wk",    fn_par_mutex_reentrant_worker,    2, p2, 5, 0 },
+        { "map_multi_panic_cb",    fn_par_map_multi_panic_cb,        1, p1, 3, 0 },
+        { "reduce_postorder_cb",   fn_par_reduce_postorder_panic_cb, 2, p2, 4, 0 },
+        { "main",                  fn_par_driver_main,               0, NULL, 12, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, spans, 0, NULL, 0, NULL, 9, fns
+    };
+
+    const char *old_threads = getenv("KEEL_PAR_THREADS");
+    char saved_threads[32] = {0};
+    if (old_threads) snprintf(saved_threads, sizeof(saved_threads), "%s", old_threads);
+    const char *old_nursery = getenv("KEEL_GC_NURSERY_BYTES");
+    char saved_nursery[32] = {0};
+    if (old_nursery) snprintf(saved_nursery, sizeof(saved_nursery), "%s", old_nursery);
+    const char *old_major = getenv("KEEL_GC_MAJOR_BYTES");
+    char saved_major[32] = {0};
+    if (old_major) snprintf(saved_major, sizeof(saved_major), "%s", old_major);
+
+    par_test_set_env("KEEL_PAR_THREADS", "8");
+    par_test_set_env("KEEL_GC_NURSERY_BYTES", "4096");
+    par_test_set_env("KEEL_GC_MAJOR_BYTES", "16384");
+
+    KeelRt *rt = keel_rt_create(&mod, 128, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    if (!ok && fail && fail->primary) {
+        fprintf(stderr, "par_driver_main unexpected panic: %s\n", fail->primary->data);
+    }
+    CHECK(ok && val.tag == KEEL_VAL_INT && val.payload == 1, "disentangled par multi-core suite ok");
+    keel_rt_destroy(rt);
+
+    par_test_set_env("KEEL_PAR_THREADS", saved_threads[0] ? saved_threads : NULL);
+    par_test_set_env("KEEL_GC_NURSERY_BYTES", saved_nursery[0] ? saved_nursery : NULL);
+    par_test_set_env("KEEL_GC_MAJOR_BYTES", saved_major[0] ? saved_major : NULL);
+}
+
 static int32_t fn_cli_panic(KeelRt *rt, KeelFrame *f) {
     keel_rt_closure_make(rt, f, 0, 2, NULL, 0);
     keel_rt_defer_push(rt, f, 1, 0);
     keel_rt_lit_str(rt, f, 0, "root boom", 9);
     return keel_rt_panic(rt, f, 0, 0);
+}
+
+/* ============================================================================
+ * INV-062: Stack-disciplined arena for non-escaping scoped wrappers
+ *   fn 0: main                (state machine, 24 slots)
+ *   fn 1: leak_scoped()       [unfrozen List builder + live slice, then return]
+ *   fn 2: explode_in(b)       [push into parent builder, open child builder, panic]
+ *   fn 3: guard_cb(g)         [guard is arena-resident across a minor GC]
+ *   fn 4: AKey.eq(a, b)
+ *   fn 5: AKey.hash(self, h)  [HashState is arena-resident]
+ * ============================================================================ */
+
+static const char *const k_ar_rec_fields[] = { "a", "b", "c" };
+static const char *const k_ar_key_fields[] = { "n" };
+static const KeelSchema k_ar_schemas[] = {
+    { "ARec", KEEL_SCHEMA_RECORD, 3, k_ar_rec_fields },
+    { "AKey", KEEL_SCHEMA_RECORD, 1, k_ar_key_fields }
+};
+static size_t g_ar_slice_mark = 0;
+static size_t g_ar_guard_mark = 0;
+static size_t g_ar_before_call = 0;
+static bool g_ar_hash_in_arena = false;
+
+static bool ar_is_stack_obj(const KeelRt *rt, KeelVal v) {
+    KeelObjHdr *o = keel_val_as_obj(v);
+    return o && keel_stack_arena_contains(rt, o) &&
+           o->flags == (KEEL_GC_OLD | KEEL_GC_REMEMBERED) && o->gc_next == NULL;
+}
+
+static void ar_churn_nursery(KeelRt *rt, KeelFrame *f, int32_t slot) {
+    for (int i = 0; i < 64; i++) {
+        CHECK(keel_rt_lit_str(rt, f, slot, "arena-churn-garbage-0123456789", 30) == KEEL_OK, "churn");
+    }
+    f->hdr.slots[slot] = keel_val_unit();
+}
+
+static bool ar_str_eq(KeelVal v, const char *want) {
+    KeelObjString *s = (KeelObjString *)keel_val_as_obj(v);
+    return s && s->hdr.kind == KEEL_OBJ_STRING && strcmp(s->data, want) == 0;
+}
+
+static void ar_push_str(KeelRt *rt, KeelFrame *f, int32_t b_slot, int32_t tmp_slot, const char *s) {
+    CHECK(keel_rt_lit_str(rt, f, tmp_slot, s, (int32_t)strlen(s)) == KEEL_OK, "push lit");
+    int32_t pargs[2] = { b_slot, tmp_slot };
+    CHECK(keel_rt_collection_op(rt, f, tmp_slot, "push", pargs, 2, 0, -1) == KEEL_OK, "builder push");
+    f->hdr.slots[tmp_slot] = keel_val_unit();
+}
+
+static void ar_make_slice(KeelRt *rt, KeelFrame *f, int32_t dst, int32_t t0, const char *bytes) {
+    CHECK(keel_rt_lit_bytes(rt, f, t0, (const uint8_t *)bytes, (int32_t)strlen(bytes)) == KEEL_OK, "lit bytes");
+    f->hdr.slots[t0 + 1] = keel_val_int(1);
+    f->hdr.slots[t0 + 2] = keel_val_int(4);
+    CHECK(keel_rt_binary(rt, f, t0 + 3, "..<", t0 + 1, t0 + 2, 0, -1) == KEEL_OK, "range");
+    CHECK(keel_rt_slice_borrow(rt, f, dst, t0, t0 + 3, 0) == KEEL_OK, "slice_borrow");
+    f->hdr.slots[t0] = keel_val_unit();
+    f->hdr.slots[t0 + 3] = keel_val_unit();
+}
+
+static int32_t fn_ar_leak(KeelRt *rt, KeelFrame *f) {
+    size_t before = rt->stack_arena_used;
+    CHECK(keel_rt_builder_new(rt, f, 0, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "leak builder");
+    ar_make_slice(rt, f, 1, 2, "xyzw");
+    CHECK(ar_is_stack_obj(rt, f->hdr.slots[0]) && ar_is_stack_obj(rt, f->hdr.slots[1]) &&
+          rt->stack_arena_used > before, "callee scoped objects live in the stack arena");
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ar_explode(KeelRt *rt, KeelFrame *f) {
+    ar_push_str(rt, f, 0, 1, "parent-1");
+    CHECK(keel_rt_builder_new(rt, f, 2, KEEL_LAYOUT_BYTES, 0, 0) == KEEL_OK, "child bytes builder");
+    keel_gc_minor(rt);
+    CHECK(keel_rt_lit_str(rt, f, 3, "boom in builder", 15) == KEEL_OK, "panic msg");
+    return keel_rt_panic(rt, f, 3, 0);
+}
+
+static int32_t fn_ar_guard_cb(KeelRt *rt, KeelFrame *f) {
+    CHECK(ar_is_stack_obj(rt, f->hdr.slots[0]), "MutexGuard lives in the stack arena");
+    keel_gc_minor(rt);
+    keel_gc_major(rt);
+    KeelObjGuard *g = (KeelObjGuard *)keel_val_as_obj(f->hdr.slots[0]);
+    CHECK(g->mutex && (g->mutex->hdr.flags & KEEL_GC_OLD) && g->mutex->hdr.kind == KEEL_OBJ_MUTEX,
+          "guard->mutex forwarded by the arena root walk");
+    f->hdr.slots[1] = keel_val_int(7);
+    int32_t sargs[2] = { 0, 1 };
+    CHECK(keel_rt_mutex_op(rt, f, 2, "set", sargs, 2, 0, -1) == KEEL_OK, "guard set");
+    int32_t gargs[1] = { 0 };
+    CHECK(keel_rt_mutex_op(rt, f, 2, "get", gargs, 1, 0, -1) == KEEL_OK, "guard get");
+    f->hdr.result = f->hdr.slots[2];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ar_key_eq(KeelRt *rt, KeelFrame *f) {
+    keel_rt_field_get(rt, f, 2, 0, "n", 0);
+    keel_rt_field_get(rt, f, 3, 1, "n", 0);
+    keel_rt_binary(rt, f, 4, "==", 2, 3, 0, -1);
+    f->hdr.result = f->hdr.slots[4];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ar_key_hash(KeelRt *rt, KeelFrame *f) {
+    g_ar_hash_in_arena = ar_is_stack_obj(rt, f->hdr.slots[1]);
+    keel_gc_minor(rt);
+    keel_rt_field_get(rt, f, 2, 0, "n", 0);
+    int32_t wargs[2] = { 1, 2 };
+    keel_rt_slice_op(rt, f, 3, "write_int", wargs, 2, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_ar_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        size_t base_mark = rt->stack_arena_used;
+        CHECK(base_mark == 0, "stack arena starts empty for the root task");
+
+        /* A. Bytes.build: both wrappers in the arena, zero nursery allocations. */
+        uint64_t y0 = rt->gc_stats.young_allocs, a0 = rt->gc_stats.stack_arena_allocs;
+        CHECK(keel_rt_builder_new(rt, f, 0, KEEL_LAYOUT_BYTES, 0, 0) == KEEL_OK, "bytes builder");
+        CHECK(rt->gc_stats.young_allocs == y0 && rt->gc_stats.stack_arena_allocs == a0 + 2,
+              "Bytes.build wrappers allocate zero nursery objects");
+        KeelObjBuilder *bb = (KeelObjBuilder *)keel_val_as_obj(f->hdr.slots[0]);
+        CHECK(ar_is_stack_obj(rt, f->hdr.slots[0]) && ar_is_stack_obj(rt, bb->inner),
+              "Builder + ByteBuilder carry OLD|REMEMBERED stack headers");
+        CHECK(keel_rt_lit_str(rt, f, 1, "hello", 5) == KEEL_OK, "young str");
+        int32_t pargs[2] = { 0, 1 };
+        CHECK(keel_rt_collection_op(rt, f, 2, "push_string", pargs, 2, 0, -1) == KEEL_OK, "push_string");
+        f->hdr.slots[1] = keel_val_unit();
+        uint64_t wb0 = rt->gc_stats.write_barriers;
+        keel_gc_minor(rt);
+        ar_churn_nursery(rt, f, 1);
+        keel_gc_major(rt);
+        CHECK(rt->gc_stats.write_barriers == wb0 && rt->remset_count == 0,
+              "stack-arena owners never enter the remembered set");
+        CHECK(keel_rt_builder_freeze(rt, f, 3, 0) == KEEL_OK, "freeze bytes");
+        KeelObjBytes *by = (KeelObjBytes *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(by && by->hdr.kind == KEEL_OBJ_BYTES && !keel_stack_arena_contains(rt, by) && by->len == 5 &&
+              memcmp(by->buf->data + by->start, "hello", 5) == 0, "Bytes.build survived minor+major GC");
+        keel_gc_minor(rt);
+        CHECK(rt->stack_arena_used == base_mark, "compaction releases frozen Builder + ByteBuilder");
+
+        /* B. List.build: young items reachable only via an arena builder survive. */
+        CHECK(keel_rt_builder_new(rt, f, 0, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "list builder");
+        for (int i = 0; i < 50; i++) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "item-%d", i);
+            ar_push_str(rt, f, 0, 1, buf);
+        }
+        keel_gc_minor(rt);
+        KeelObjBuilder *lb = (KeelObjBuilder *)keel_val_as_obj(f->hdr.slots[0]);
+        CHECK((keel_val_as_obj(lb->inner)->flags & KEEL_GC_OLD) && !keel_stack_arena_contains(rt, keel_val_as_obj(lb->inner)),
+              "builder inner list promoted to the heap via the arena root walk");
+        ar_churn_nursery(rt, f, 1);
+        keel_gc_major(rt);
+        CHECK(keel_rt_builder_freeze(rt, f, 3, 0) == KEEL_OK, "freeze list");
+        KeelObjList *lst = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(lst && lst->len == 50 && ar_str_eq(lst->arr->items[7], "item-7") &&
+              ar_str_eq(lst->arr->items[49], "item-49"), "List.build items intact after minor+major GC");
+        keel_gc_minor(rt);
+        CHECK(rt->stack_arena_used == base_mark, "compaction releases frozen list builder");
+
+        /* C. Record.build: alias, clone once on first write, then mutate in place. */
+        f->hdr.slots[5] = keel_val_int(1);
+        f->hdr.slots[6] = keel_val_int(2);
+        f->hdr.slots[7] = keel_val_int(3);
+        int32_t cargs[3] = { 5, 6, 7 };
+        CHECK(keel_rt_construct(rt, f, 4, 0, cargs, 3) == KEEL_OK, "construct base");
+        uint64_t yr = rt->gc_stats.young_allocs;
+        CHECK(keel_rt_builder_new(rt, f, 0, KEEL_LAYOUT_RECORD, 1, 4) == KEEL_OK, "record builder");
+        CHECK(rt->gc_stats.young_allocs == yr, "Record.build(base) allocates nothing up front");
+        CHECK(keel_rt_lit_str(rt, f, 1, "A", 1) == KEEL_OK, "A");
+        yr = rt->gc_stats.young_allocs;
+        CHECK(keel_rt_field_set(rt, f, 2, 0, 1, "a", 0) == KEEL_OK, "set a");
+        CHECK(rt->gc_stats.young_allocs == yr + 1, "first field write clones base exactly once");
+        CHECK(keel_rt_lit_str(rt, f, 1, "B", 1) == KEEL_OK, "B");
+        yr = rt->gc_stats.young_allocs;
+        CHECK(keel_rt_field_set(rt, f, 2, 0, 1, "b", 0) == KEEL_OK, "set b");
+        CHECK(rt->gc_stats.young_allocs == yr, "second field write is in place");
+        keel_gc_minor(rt);
+        CHECK(keel_rt_lit_str(rt, f, 1, "C", 1) == KEEL_OK, "C");
+        uint64_t wbr = rt->gc_stats.write_barriers;
+        CHECK(keel_rt_field_set(rt, f, 2, 0, 1, "c", 0) == KEEL_OK, "set c");
+        CHECK(rt->gc_stats.write_barriers == wbr + 1, "in-place write into promoted copy hits the barrier");
+        f->hdr.slots[1] = keel_val_unit();
+        keel_gc_minor(rt);
+        ar_churn_nursery(rt, f, 1);
+        CHECK(keel_rt_builder_freeze(rt, f, 3, 0) == KEEL_OK, "freeze record");
+        KeelObjRecord *nr = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[3]);
+        KeelObjRecord *orig = (KeelObjRecord *)keel_val_as_obj(f->hdr.slots[4]);
+        CHECK(nr != orig && ar_str_eq(nr->fields[0], "A") && ar_str_eq(nr->fields[1], "B") &&
+              ar_str_eq(nr->fields[2], "C"), "Record.build result has all three writes");
+        CHECK(orig->fields[0].payload == 1 && orig->fields[1].payload == 2 && orig->fields[2].payload == 3,
+              "Record.build base stays immutable");
+        keel_gc_minor(rt);
+        CHECK(rt->stack_arena_used == base_mark, "compaction releases frozen record builder");
+        f->hdr.slots[4] = keel_val_unit();
+
+        /* D. with_slice: an arena slice keeps its young buffer alive. */
+        ar_make_slice(rt, f, 10, 6, "abcdef");
+        CHECK(ar_is_stack_obj(rt, f->hdr.slots[10]), "slice lives in the stack arena");
+        keel_gc_minor(rt);
+        ar_churn_nursery(rt, f, 1);
+        keel_gc_major(rt);
+        KeelObjSlice *sl = (KeelObjSlice *)keel_val_as_obj(f->hdr.slots[10]);
+        CHECK((sl->buf->hdr.flags & KEEL_GC_OLD) && sl->start == 1 && sl->len == 3 &&
+              memcmp(sl->buf->data + sl->start, "bcd", 3) == 0, "slice buffer rewritten by the arena walk");
+        g_ar_slice_mark = rt->stack_arena_used;
+
+        /* E. Frame pop rewinds whatever a callee left behind. */
+        g_ar_before_call = rt->stack_arena_used;
+        st = keel_rt_call_direct(rt, f, 11, 1, NULL, 0, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(rt->stack_arena_used == g_ar_before_call, "callee frame pop rewinds the stack arena");
+
+        /* F. panic inside a child builder, caught by recover: rewind + parent survives. */
+        CHECK(keel_rt_builder_new(rt, f, 11, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "parent builder");
+        ar_push_str(rt, f, 11, 1, "parent-0");
+        g_ar_guard_mark = rt->stack_arena_used;
+        CHECK(keel_rt_recover_enter(rt, f, 12, 3, 13) == KEEL_OK, "recover_enter");
+        CHECK(keel_rt_builder_new(rt, f, 14, KEEL_LAYOUT_MAP, 0, 0) == KEEL_OK, "child builder in body");
+        int32_t eargs[1] = { 11 };
+        st = keel_rt_call_direct(rt, f, 15, 2, eargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        CHECK(false, "explode_in should not return normally");
+        return KEEL_STEP_DONE;
+    case 3: {
+        CHECK(rt->stack_arena_used == g_ar_guard_mark, "recover handler rewinds to the guard watermark");
+        keel_rt_field_get(rt, f, 16, 13, "primary", 0);
+        CHECK(ar_str_eq(f->hdr.slots[16], "boom in builder"), "recovered builder panic");
+        keel_gc_minor(rt);
+        ar_push_str(rt, f, 11, 1, "parent-2");
+        CHECK(keel_rt_builder_freeze(rt, f, 16, 11) == KEEL_OK, "freeze parent");
+        KeelObjList *pl = (KeelObjList *)keel_val_as_obj(f->hdr.slots[16]);
+        CHECK(pl && pl->len == 3 && ar_str_eq(pl->arr->items[0], "parent-0") &&
+              ar_str_eq(pl->arr->items[1], "parent-1") && ar_str_eq(pl->arr->items[2], "parent-2"),
+              "live parent builder survives the child panic");
+        keel_gc_minor(rt);
+        CHECK(rt->stack_arena_used == g_ar_slice_mark, "compaction releases parent down to the live slice");
+
+        /* G. Mutex.with_lock: the guard is released with its continuation frame. */
+        f->hdr.slots[17] = keel_val_int(0);
+        int32_t mnew[1] = { 17 };
+        CHECK(keel_rt_mutex_op(rt, f, 18, "new", mnew, 1, 0, -1) == KEEL_OK, "mutex new");
+        CHECK(keel_rt_closure_make(rt, f, 19, 3, NULL, 0) == KEEL_OK, "guard closure");
+        int32_t wargs[2] = { 18, 19 };
+        st = keel_rt_mutex_op(rt, f, 20, "with_lock", wargs, 2, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4: {
+        CHECK(f->hdr.slots[20].tag == KEEL_VAL_INT && f->hdr.slots[20].payload == 7, "with_lock == 7");
+        CHECK(rt->stack_arena_used == g_ar_slice_mark, "with_lock releases its guard");
+
+        /* H. Custom Hashable: HashState lives in the arena for the hash continuation. */
+        CHECK(keel_rt_collection_new(rt, f, 21, KEEL_LAYOUT_MUT_MAP) == KEEL_OK, "mut map");
+        f->hdr.slots[22] = keel_val_int(5);
+        int32_t kargs[1] = { 22 };
+        CHECK(keel_rt_construct(rt, f, 23, 1, kargs, 1) == KEEL_OK, "construct key");
+        int32_t iargs[3] = { 21, 23, 22 };
+        st = keel_rt_collection_op(rt, f, 16, "insert", iargs, 3, 0, 5);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 5: {
+        CHECK(g_ar_hash_in_arena, "HashState passed to Hashable.hash lives in the stack arena");
+        CHECK(rt->stack_arena_used == g_ar_slice_mark, "hash continuation pop releases the HashState");
+        f->hdr.result = keel_val_bool(true);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_scoped_stack_arena(void) {
+    static const KeelFnDesc fns[] = {
+        { "main",       fn_ar_main,     0, NULL, 24, 0 },
+        { "leak",       fn_ar_leak,     0, NULL,  6, 0 },
+        { "explode_in", fn_ar_explode,  1, k_p1,  4, 0 },
+        { "guard_cb",   fn_ar_guard_cb, 1, k_p1,  3, 0 },
+        { "AKey.eq",    fn_ar_key_eq,   2, k_p2,  5, 0 },
+        { "AKey.hash",  fn_ar_key_hash, 2, k_p2,  4, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 2, k_ar_schemas, 0, NULL, 6, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, true);
+    CHECK(rt->stack_arena_base != NULL && rt->stack_arena_cap > 0, "stack arena enabled by default");
+    if (rt->nursery_cap > 8192) {
+        free(rt->nursery_base);
+        rt->nursery_cap = 8192;
+        rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
+    }
+#ifdef KEEL_DEBUG_GC
+    uint64_t shadow0 = rt->gc_shadow_checks;
+#endif
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    if (!ok) {
+        fprintf(stderr, "FAIL stack arena test panicked: %s\n",
+                (fail && fail->primary) ? fail->primary->data : "unknown");
+        exit(1);
+    }
+    CHECK(val.tag == KEEL_VAL_BOOL && val.payload == 1, "stack arena suite returned true");
+    CHECK(rt->stack_arena_used == 0, "task exit releases every stack-arena object (no watermark leak)");
+    CHECK(rt->gc_stats.stack_arena_allocs >= 12 && rt->gc_stats.stack_arena_fallbacks == 0,
+          "scoped wrappers hit the stack arena");
+#ifdef KEEL_DEBUG_GC
+    if (rt->gc_shadow_check_enabled) {
+        CHECK(rt->gc_shadow_checks > shadow0, "shadow checker covered stack-arena roots");
+    }
+#endif
+    keel_rt_destroy(rt);
+
+    /* Full arena: clean nursery fallback, LIFO release of the arena-resident part. */
+    rt = keel_rt_create(&mod, 512, true);
+    free(rt->stack_arena_base);
+    rt->stack_arena_cap = 64; /* exactly one KeelObjBuilder (48 bytes) fits */
+    rt->stack_arena_base = (uint8_t *)malloc(rt->stack_arena_cap);
+    KeelVal slots[8];
+    for (int i = 0; i < 8; i++) slots[i] = keel_val_unit();
+    KeelFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.hdr.slots = slots;
+    frame.hdr.slot_count = 8;
+    /* The bare frame is not a GC root: keep the nursery fallbacks rooted. */
+    rt->gc_stress_enabled = false;
+    for (int32_t i = 0; i < 3; i++) {
+        CHECK(keel_rt_builder_new(rt, &frame, i, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "nested builder");
+    }
+    CHECK(ar_is_stack_obj(rt, slots[0]) && !keel_stack_arena_contains(rt, keel_val_as_obj(slots[1])) &&
+          !keel_stack_arena_contains(rt, keel_val_as_obj(slots[2])) && rt->gc_stats.stack_arena_fallbacks == 2,
+          "deep nesting falls back to the nursery once the arena is full");
+    for (int32_t i = 2; i >= 0; i--) {
+        ar_push_str(rt, &frame, i, 4, "x");
+        size_t rmark = rt->temp_root_count;
+        for (int32_t j = 0; j < 3; j++) keel_gc_root_push(rt, slots[j]);
+        keel_gc_minor(rt);
+        for (int32_t j = 0; j < 3; j++) slots[j] = rt->temp_roots[rmark + (size_t)j];
+        keel_gc_root_pop(rt, rmark);
+        CHECK(keel_stack_arena_contains(rt, keel_val_as_obj(slots[0])), "arena builder never moves");
+        CHECK(keel_rt_builder_freeze(rt, &frame, 5 + i, i) == KEEL_OK, "freeze nested");
+    }
+    keel_stack_arena_release(rt, 0);
+    CHECK(rt->stack_arena_used == 0, "fallback builders release cleanly on scope exit");
+    keel_gc_major(rt);
+    keel_rt_destroy(rt);
+
+    /* Disabled arena (KEEL_GC_STACK_ARENA=0 equivalent): pure nursery behaviour. */
+    rt = keel_rt_create(&mod, 512, true);
+    free(rt->stack_arena_base);
+    rt->stack_arena_base = NULL;
+    rt->stack_arena_cap = 0;
+    rt->gc_stress_enabled = false;
+    for (int i = 0; i < 8; i++) slots[i] = keel_val_unit();
+    CHECK(keel_rt_builder_new(rt, &frame, 0, KEEL_LAYOUT_BYTES, 0, 0) == KEEL_OK, "disabled bytes builder");
+    KeelObjHdr *db = keel_val_as_obj(slots[0]);
+    CHECK(!(db->flags & KEEL_GC_OLD) && rt->gc_stats.stack_arena_fallbacks == 2, "disabled arena uses the nursery");
+    size_t dmark = keel_gc_root_push(rt, slots[0]);
+    keel_gc_minor(rt);
+    slots[0] = rt->temp_roots[dmark];
+    keel_gc_root_pop(rt, dmark);
+    CHECK(keel_rt_builder_freeze(rt, &frame, 1, 0) == KEEL_OK, "disabled freeze");
+    keel_rt_destroy(rt);
+
+    /* Forged post-freeze builder access: aliased frozen builder must never be
+     * overwritten by a subsequent BuilderNew in the same frame, and must trap. */
+    rt = keel_rt_create(&mod, 512, true);
+    for (int i = 0; i < 8; i++) slots[i] = keel_val_unit();
+    CHECK(keel_rt_builder_new(rt, &frame, 0, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "b0");
+    slots[6] = slots[0]; /* retain an alias slot across BuilderFreeze */
+    CHECK(keel_rt_builder_freeze(rt, &frame, 2, 0) == KEEL_OK, "freeze b0 with alias");
+    CHECK(slots[0].tag == KEEL_VAL_UNIT && rt->stack_arena_used > 0,
+          "aliased frozen builder stays pinned in the arena until frame exit");
+    CHECK(keel_rt_builder_new(rt, &frame, 1, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "b1");
+    CHECK(keel_val_as_obj(slots[1]) != keel_val_as_obj(slots[6]),
+          "new builder does not overwrite aliased frozen builder");
+    slots[4] = keel_val_int(99);
+    int32_t bad_push[2] = { 6, 4 };
+    CHECK(keel_rt_collection_op(rt, &frame, 5, "push", bad_push, 2, 0, -1) == KEEL_STEP_PANICKED &&
+          rt->has_fatal && rt->fatal_failure &&
+          strstr(rt->fatal_failure->primary->data, "frozen builder") != NULL,
+          "post-freeze mutation through alias traps with fatal frozen builder");
+    KeelObjList *b1_list = (KeelObjList *)keel_val_as_obj(((KeelObjBuilder *)keel_val_as_obj(slots[1]))->inner);
+    CHECK(b1_list && b1_list->len == 0, "b1 untouched by trapped post-freeze write");
+    keel_rt_destroy(rt);
 }
 
 int main(int argc, char **argv) {
@@ -2001,6 +2967,7 @@ int main(int argc, char **argv) {
     test_gc_core();
     test_gc_safepoints();
     test_gc_generations();
+    test_scoped_stack_arena();
     test_scheduler_and_runtime();
     test_ctfe_errors();
     test_extra_edge_cases();
@@ -2011,6 +2978,8 @@ int main(int argc, char **argv) {
     test_embedded_nul_panic_text();
     test_cli_max_call_depth_validation();
     test_cabi_module_validation();
+    test_fip_reuse_gc_torture();
+    test_disentangled_par_multicore();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;

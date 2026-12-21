@@ -2,6 +2,7 @@
 
 #define KEEL_DEFAULT_NURSERY_BYTES (2u * 1024u * 1024u)
 #define KEEL_DEFAULT_MAJOR_BYTES   (16u * 1024u * 1024u)
+#define KEEL_DEFAULT_STACK_ARENA_BYTES (256u * 1024u)
 #define KEEL_MIN_HEAP_BYTES        1024u
 
 static size_t parse_env_size(const char *name, size_t fallback) {
@@ -80,6 +81,15 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
     rt->major_min_threshold = parse_env_size("KEEL_GC_MAJOR_BYTES", KEEL_DEFAULT_MAJOR_BYTES);
     rt->major_threshold = rt->major_min_threshold;
 
+    /* INV-062: KEEL_GC_STACK_ARENA=0 disables the scoped stack arena (A/B runs). */
+    rt->stack_arena_epoch = 1;
+    const char *arena_env = getenv("KEEL_GC_STACK_ARENA");
+    if (!(arena_env && strcmp(arena_env, "0") == 0)) {
+        size_t cap = parse_env_size("KEEL_GC_STACK_ARENA_BYTES", KEEL_DEFAULT_STACK_ARENA_BYTES);
+        rt->stack_arena_cap = cap & ~(size_t)7u;
+        rt->stack_arena_base = (uint8_t *)malloc(rt->stack_arena_cap);
+        if (!rt->stack_arena_base) abort();
+    }
     init_fn_table(rt, mod);
 
     if (mod && mod->const_count > 0) {
@@ -95,6 +105,9 @@ void keel_gc_free_task_aux(KeelObjTask *task) {
     if (!task) return;
     KeelFrame *f = task->top_frame;
     while (f) {
+        if (f->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
+            keel_mutex_unlock_abandoned((KeelObjMutex *)keel_val_as_obj(f->hdr.slots[0]));
+        }
         KeelFrame *parent = f->parent;
         keel_frame_free(f);
         f = parent;
@@ -147,6 +160,8 @@ static void free_old_obj(KeelObjHdr *obj) {
         keel_gc_free_task_aux((KeelObjTask *)obj);
     } else if (obj->kind == KEEL_OBJ_CHANNEL) {
         keel_gc_free_channel_aux((KeelObjChannel *)obj);
+    } else if (obj->kind == KEEL_OBJ_MUTEX) {
+        keel_gc_free_mutex_aux((KeelObjMutex *)obj);
     }
     free(obj);
 }
@@ -182,6 +197,7 @@ void keel_rt_destroy(KeelRt *rt) {
     free(rt->stdin_buf);
     keel_host_release_locks(rt);
     free(rt->nursery_base);
+    free(rt->stack_arena_base);
     free(rt->remset);
     free(rt->worklist);
     free(rt->temp_roots);
@@ -221,6 +237,13 @@ void keel_gc_print_stats(const KeelRt *rt, FILE *out) {
 #ifdef KEEL_DEBUG_GC
     if (rt->gc_shadow_check_enabled) fprintf(out, " shadow_checks=%" PRIu64, rt->gc_shadow_checks);
 #endif
+    fprintf(out,
+            " stack_arena_allocs=%" PRIu64 " stack_arena_bytes=%" PRIu64
+            " stack_arena_fallbacks=%" PRIu64 " peak_stack_arena_bytes=%" PRIu64,
+            rt->gc_stats.stack_arena_allocs,
+            rt->gc_stats.stack_arena_bytes,
+            rt->gc_stats.stack_arena_fallbacks,
+            rt->gc_stats.peak_stack_arena_bytes);
     fputc('\n', out);
 }
 
@@ -238,6 +261,9 @@ static void grow_ptrs(KeelObjHdr ***items, size_t *cap) {
 }
 
 void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child) {
+    if (rt->worker_id != 0 && owner != NULL && owner->reserved != rt->worker_id) {
+        abort();
+    }
     KeelGcCoreRemset set = { rt->remset, rt->remset_count, rt->remset_cap };
     int result = keel_gc_core_write_barrier(&set, owner, child);
     if (result < 0) {
@@ -276,7 +302,11 @@ static void shadow_bytes(ShadowGraph *g, const void *bytes, size_t len);
 typedef struct GcTrace {
     KeelGcCoreWorklist wl;
     KeelGcCoreOldList old;
+    uint16_t worker_id;
     bool marking;
+    /* Stack-arena range: pointers into it are never traced (INV-062). */
+    uintptr_t arena_lo;
+    size_t arena_cap;
 #ifdef KEEL_DEBUG_GC
     ShadowGraph *shadow;
 #endif
@@ -286,7 +316,10 @@ static GcTrace begin_trace(KeelRt *rt, bool marking) {
     GcTrace trace = {
         .wl = { rt->worklist, 0, 0, rt->worklist_cap },
         .old = { rt->old_head, rt->old_count, rt->old_bytes },
-        .marking = marking
+        .worker_id = rt->worker_id,
+        .marking = marking,
+        .arena_lo = (uintptr_t)rt->stack_arena_base,
+        .arena_cap = rt->stack_arena_cap
     };
     return trace;
 }
@@ -300,6 +333,16 @@ static void end_trace(KeelRt *rt, const GcTrace *trace) {
 }
 
 static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *handle) {
+    /* Stack-arena objects never move, are never marked or swept, and may be
+     * stale (a dead slot after BuilderFreeze or a frame/scope rewind). Their
+     * children are scanned by the linear arena walk in visit_roots instead. */
+    uintptr_t arena_off = (uintptr_t)*slot - trace->arena_lo;
+    if (arena_off < trace->arena_cap) {
+#ifdef KEEL_DEBUG_GC
+        if (trace->shadow) shadow_word(trace->shadow, (int64_t)(arena_off ^ 0x5A5A0000u));
+#endif
+        return;
+    }
 #ifdef KEEL_DEBUG_GC
     if (trace->shadow) {
         shadow_edge(trace->shadow, *slot);
@@ -308,9 +351,13 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
 #endif
     KeelGcCoreWorklist *wl = &trace->wl;
     if (trace->marking) {
-        if (keel_gc_core_mark_slot(*slot, wl) < 0) {
+        KeelObjHdr *target = *slot;
+        if (target != NULL && target->reserved != trace->worker_id) {
+            return;
+        }
+        if (keel_gc_core_mark_slot(target, wl) < 0) {
             grow_ptrs(&wl->items, &wl->cap);
-            if (keel_gc_core_mark_slot(*slot, wl) != 1) abort();
+            if (keel_gc_core_mark_slot(target, wl) != 1) abort();
         }
         return;
     }
@@ -331,28 +378,31 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
 static void visit_val(GcTrace *trace, KeelVal *v) {
     SCALAR(v->tag);
     if (v->tag == KEEL_VAL_OBJ) {
-        KeelObjHdr *p = keel_val_as_obj(*v);
+        KeelObjHdr *old_p = keel_val_as_obj(*v);
+        KeelObjHdr *p = old_p;
         visit_ptr(trace, &p, NULL);
-        v->payload = (int64_t)(uintptr_t)p;
+        if (p != old_p) v->payload = (int64_t)(uintptr_t)p;
     } else {
         SCALAR(v->payload);
     }
 }
 
 #define VISIT_OBJ(T, field) do { \
-    KeelObjHdr *_p = (KeelObjHdr *)(field); \
+    KeelObjHdr *_old_p = (KeelObjHdr *)(field); \
+    KeelObjHdr *_p = _old_p; \
     visit_ptr(trace, &_p, NULL); \
-    (field) = (T *)_p; \
+    if (_p != _old_p) (field) = (T *)_p; \
 } while (0)
 
 static void visit_buffer(GcTrace *trace, KeelObjByteBuf **buf, size_t offset, size_t len) {
     /* Marshal typed buffer pointers without aliasing a runtime slice as
      * another struct. A builder describes the prefix [0, used). */
-    KeelGcCoreFatHandle handle = { (KeelObjHdr *)*buf, offset, len };
+    KeelObjHdr *old_base = (KeelObjHdr *)*buf;
+    KeelGcCoreFatHandle handle = { old_base, offset, len };
     SCALAR(handle.offset);
     SCALAR(handle.len);
     visit_ptr(trace, &handle.base_obj, &handle);
-    *buf = (KeelObjByteBuf *)handle.base_obj;
+    if (handle.base_obj != old_base) *buf = (KeelObjByteBuf *)handle.base_obj;
 }
 
 static void visit_frame_chain(GcTrace *trace, KeelFrame *top) {
@@ -600,8 +650,10 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
 }
 
 static void visit_roots(KeelRt *rt, GcTrace *trace, bool trace_active_task_fields) {
-    for (int32_t i = 0; i < rt->const_count; i++) {
-        visit_val(trace, &rt->consts[i]);
+    if (rt->worker_id == 0) {
+        for (int32_t i = 0; i < rt->const_count; i++) {
+            visit_val(trace, &rt->consts[i]);
+        }
     }
     for (size_t i = 0; i < rt->trace_count; i++) {
         visit_val(trace, &rt->traces[i]);
@@ -637,6 +689,16 @@ static void visit_roots(KeelRt *rt, GcTrace *trace, bool trace_active_task_field
                 VISIT_OBJ(KeelObjTask, act->token->target_task);
             }
         }
+    }
+
+    /* INV-062: every object in [0, stack_arena_used) is live by stack discipline.
+     * Scan its children as roots in BOTH minor and major collections, because the
+     * OLD|REMEMBERED header makes the write barrier a no-op for these owners. */
+    for (size_t off = 0; off < rt->stack_arena_used;) {
+        KeelObjHdr *obj = (KeelObjHdr *)(rt->stack_arena_base + off);
+        SCALAR(obj->kind);
+        visit_obj_children(trace, obj);
+        off += obj->obj_size;
     }
 }
 
@@ -727,10 +789,18 @@ static void shadow_add_node(KeelRt *rt, ShadowGraph *g, size_t parent, KeelObjHd
     ShadowNode *node = &g->nodes[g->node_count++];
     *node = (ShadowNode){ .obj = obj, .kind = obj ? obj->kind : 0, .digest = KEEL_FNV_OFFSET,
                           .first = g->edge_count, .parent = parent };
-    GcTrace trace = { .shadow = g };
+    GcTrace trace = { .worker_id = rt->worker_id, .shadow = g,
+                      .arena_lo = (uintptr_t)rt->stack_arena_base,
+                      .arena_cap = rt->stack_arena_cap };
     if (obj) {
-        shadow_word(g, (int64_t)obj->obj_size);
-        visit_obj_children(&trace, obj);
+        if (rt->worker_id != 0 && obj->reserved == 0) {
+            /* Shared immutable parent old-gen leaf: verify exact pointer identity
+             * without reading mutable OS-locked fields across concurrent workers. */
+            shadow_word(g, (int64_t)(uintptr_t)obj);
+        } else {
+            shadow_word(g, (int64_t)obj->obj_size);
+            visit_obj_children(&trace, obj);
+        }
     } else {
         visit_roots(rt, &trace, false);
     }
@@ -761,11 +831,33 @@ static ShadowGraph shadow_snapshot(KeelRt *rt, const char *phase, bool after) {
                     phase, id, child, (void *)obj, offset);
             abort();
         }
+        /* Stack-arena objects are valid non-nursery objects, but visit_ptr folds
+         * them into their parent's digest (their children are root edges), so
+         * one must never surface here as a graph edge (INV-062). */
+        if (keel_stack_arena_contains(rt, obj)) {
+            fprintf(stderr, "[keel-gc] %s node %zu child %zu: stack-arena pointer %p traced as edge\n",
+                    phase, id, child, (void *)obj);
+            abort();
+        }
         if (obj->kind == 0xDEu || obj->flags == 0xDEu || (obj->flags & KEEL_GC_FORWARDED) ||
             (after && !(obj->flags & KEEL_GC_OLD))) {
             fprintf(stderr, "[keel-gc] %s node %zu child %zu: invalid object %p kind=%u flags=0x%02x\n",
                     phase, id, child, (void *)obj, (unsigned)obj->kind, (unsigned)obj->flags);
             abort();
+        }
+        if (rt->worker_id == 0) {
+            if (obj->reserved != 0) {
+                fprintf(stderr, "[keel-gc] %s node %zu child %zu: uncleared worker tag %u on %p\n",
+                        phase, id, child, (unsigned)obj->reserved, (void *)obj);
+                abort();
+            }
+        } else if (obj->reserved != rt->worker_id) {
+            if (obj->reserved != 0 || !(obj->flags & KEEL_GC_OLD)) {
+                fprintf(stderr, "[keel-gc] %s worker %u node %zu child %zu: entangled object %p owner=%u flags=0x%02x\n",
+                        phase, (unsigned)rt->worker_id, id, child, (void *)obj,
+                        (unsigned)obj->reserved, (unsigned)obj->flags);
+                abort();
+            }
         }
         edge->id = shadow_intern(&g, obj);
         if (edge->id == g.node_count) {
@@ -818,6 +910,7 @@ static void shadow_check(KeelRt *rt, ShadowGraph *before, const char *phase) {
  * ============================================================================ */
 
 static void keel_gc_minor_only(KeelRt *rt) {
+    keel_gc_compact_top_frame_arena(rt);
 #ifdef KEEL_DEBUG_GC
     ShadowGraph before = shadow_snapshot(rt, "before minor", false);
 #endif
@@ -871,6 +964,10 @@ static void keel_gc_minor_only(KeelRt *rt) {
     }
 }
 
+void keel_gc_evacuate_nursery(KeelRt *rt) {
+    keel_gc_minor_only(rt);
+}
+
 void keel_gc_minor(KeelRt *rt) {
     keel_gc_minor_only(rt);
     if (rt->old_bytes >= rt->major_threshold) {
@@ -883,6 +980,7 @@ void keel_gc_minor(KeelRt *rt) {
  * ============================================================================ */
 
 void keel_gc_major(KeelRt *rt) {
+    keel_gc_compact_top_frame_arena(rt);
 #ifdef KEEL_DEBUG_GC
     ShadowGraph before = shadow_snapshot(rt, "before major", false);
 #endif
@@ -946,6 +1044,7 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     if (!obj) abort();
     obj->kind = (uint8_t)kind;
     obj->flags = KEEL_GC_OLD;
+    obj->reserved = rt->worker_id;
     obj->obj_size = sz;
     obj->gc_next = rt->old_head;
     rt->old_head = obj;
@@ -975,6 +1074,7 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
     KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, rt->nursery_used };
     KeelObjHdr *obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);
     if (!obj) abort();
+    obj->reserved = rt->worker_id;
     rt->nursery_used = arena.used;
     if (rt->nursery_used > rt->gc_stats.peak_nursery_bytes) {
         rt->gc_stats.peak_nursery_bytes = rt->nursery_used;
@@ -982,6 +1082,100 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
 
     rt->gc_stats.young_allocs++;
     rt->gc_stats.young_bytes += sz;
+    if (rt->prof) {
+        keel_prof_record_alloc(rt, sz);
+    }
+    return obj;
+}
+
+static size_t arena_obj_keep_end(const KeelRt *rt, size_t min_off, const KeelObjHdr *o) {
+    uintptr_t off = (uintptr_t)o - (uintptr_t)rt->stack_arena_base;
+    if (off < min_off || off >= rt->stack_arena_used) return min_off;
+    size_t end = (size_t)off + o->obj_size;
+    if (o->kind == KEEL_OBJ_BUILDER) {
+        const KeelObjHdr *io = keel_val_as_obj(((const KeelObjBuilder *)o)->inner);
+        if (io) {
+            uintptr_t io_off = (uintptr_t)io - (uintptr_t)rt->stack_arena_base;
+            if (io_off >= min_off && io_off < rt->stack_arena_used) {
+                size_t io_end = (size_t)io_off + io->obj_size;
+                if (io_end > end) end = io_end;
+            }
+        }
+    }
+    return end;
+}
+
+static bool arena_val_keep_end(const KeelRt *rt, size_t min_off, KeelVal v, size_t *keep) {
+    const KeelObjHdr *o = keel_val_as_obj(v);
+    if (!o) return true;
+    size_t end = arena_obj_keep_end(rt, min_off, o);
+    if (end > *keep) *keep = end;
+    if (o->kind == KEEL_OBJ_CLOSURE) {
+        const KeelObjClosure *cl = (const KeelObjClosure *)o;
+        for (size_t k = 0; k < cl->len; k++) {
+            const KeelObjHdr *c = keel_val_as_obj(cl->captures[k]);
+            if (!c) continue;
+            if (c->kind == KEEL_OBJ_CLOSURE) return false; /* nested closure: keep all */
+            size_t cend = arena_obj_keep_end(rt, min_off, c);
+            if (cend > *keep) *keep = cend;
+        }
+    }
+    return true;
+}
+
+/* Reclaim unreferenced frozen builders/slices above the highest stack-arena
+ * object still reachable from `top_frame` (and `temp_roots`). Never touches
+ * `[0, top_frame->arena_mark)`, so ancestor frames stay untouched (INV-062). */
+void keel_gc_compact_top_frame_arena(KeelRt *rt) {
+    if (!rt->stack_arena_base || rt->stack_arena_used == 0 || !rt->current_task) return;
+    const KeelFrame *f = rt->current_task->top_frame;
+    if (!f || f->kind != KEEL_FRAME_LLVM || f->arena_epoch != rt->stack_arena_epoch) return;
+    size_t min_off = f->arena_mark;
+    if (min_off >= rt->stack_arena_used) return;
+    size_t keep = min_off;
+    for (int32_t i = 0; i < f->hdr.slot_count; i++) {
+        if (!arena_val_keep_end(rt, min_off, f->hdr.slots[i], &keep)) return;
+    }
+    if (!arena_val_keep_end(rt, min_off, f->hdr.result, &keep)) return;
+    for (int32_t i = 0; i < f->guard_count; i++) {
+        if (f->guards[i].kind == KEEL_GUARD_CLEANUP) {
+            if (!arena_val_keep_end(rt, min_off, f->guards[i].cleanup, &keep)) return;
+        }
+    }
+    for (size_t i = 0; i < rt->temp_root_count; i++) {
+        if (!arena_val_keep_end(rt, min_off, rt->temp_roots[i], &keep)) return;
+    }
+    keel_stack_arena_release(rt, keep);
+}
+
+KeelObjHdr *keel_gc_alloc_scoped_slow(KeelRt *rt, KeelObjKind kind, size_t size) {
+    size_t sz = 0;
+    if (!keel_gc_checked_align8(size, &sz)) abort();
+    if (rt->stack_arena_base != NULL && sz > rt->stack_arena_cap - rt->stack_arena_used) {
+        keel_gc_compact_top_frame_arena(rt);
+    }
+    if (rt->stack_arena_base == NULL || sz > rt->stack_arena_cap - rt->stack_arena_used) {
+        rt->gc_stats.stack_arena_fallbacks++;
+        return keel_gc_alloc_young(rt, kind, size);
+    }
+    /* Same safepoint contract as keel_gc_alloc_young; a collection never moves
+     * or resizes the stack arena. */
+    if (rt->gc_stress_enabled && rt->nursery_used > 0) keel_gc_minor(rt);
+    uint8_t *bytes = rt->stack_arena_base + rt->stack_arena_used;
+    memset(bytes, 0, sz);
+    KeelObjHdr *obj = (KeelObjHdr *)bytes;
+    obj->kind = (uint8_t)kind;
+    /* OLD: never forwarded by keel_gc_core_forward_slot. REMEMBERED: the core
+     * write barrier is a no-op, so no stack address ever enters the remset. */
+    obj->flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+    obj->obj_size = sz;
+    obj->gc_next = NULL;
+    rt->stack_arena_used += sz;
+    if (rt->stack_arena_used > rt->gc_stats.peak_stack_arena_bytes) {
+        rt->gc_stats.peak_stack_arena_bytes = rt->stack_arena_used;
+    }
+    rt->gc_stats.stack_arena_allocs++;
+    rt->gc_stats.stack_arena_bytes += sz;
     if (rt->prof) {
         keel_prof_record_alloc(rt, sz);
     }

@@ -1,0 +1,599 @@
+package keel_compiler version "1.0.0"
+module ir.ir_hints
+
+import module ir.ir
+import module ir.ir_opt as opt
+
+pub const SCHEMA_V1: String = "keel.opt_hints.v1"
+
+pub enum HintKind {
+  NoOverflow,
+  ShiftInRange,
+  DeadBranch(taken: Bool)
+}
+
+pub record OptHint(
+  hint_func: String,
+  hint_block: Option[Int],
+  hint_dst: Option[Int],
+  hint_kind: HintKind
+)
+
+pub record LoopProvenance(
+  lp_func: String,
+  lp_header_block: Int,
+  lp_backedge_block: Int,
+  lp_carried_params: List[Int]
+)
+
+pub record HintFile(
+  hf_hints: List[OptHint],
+  hf_ignored_count: Int,
+  hf_loop_provenance: List[LoopProvenance]
+)
+
+pub fn is_cfg_hint(h: OptHint) -> Bool / {} = match h.hint_kind {
+  .DeadBranch(_) => true,
+  _ => false
+}
+
+pub fn hint_key(h: OptHint) -> String / {} {
+  let blk = match h.hint_block { .Some(b) => b.to_string(), .None => "*" }
+  let dst = match h.hint_dst { .Some(r) => r.to_string(), .None => "*" }
+  let kind = match h.hint_kind {
+    .NoOverflow => "no_overflow",
+    .ShiftInRange => "shift_in_range",
+    .DeadBranch(true) => "dead_branch:true",
+    .DeadBranch(false) => "dead_branch:false"
+  }
+  "${h.hint_func}|${kind}|b=${blk}|r=${dst}"
+}
+
+/* ============================================================================
+ * Strict Pure JSON Parser (zero IO, depth-bounded)
+ * ============================================================================ */
+
+enum Json {
+  Null,
+  Bool(v: Bool),
+  Int(v: Int),
+  Float(raw: String),
+  Str(v: String),
+  Arr(items: List[Json]),
+  Obj(fields: Map[String, Json])
+}
+
+const MAX_JSON_DEPTH: Int = 64
+
+fn skip_ws(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len {
+    let c = raw[i]
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn hex_nibble(c: Int) -> Int / {} {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  -1
+}
+
+fn parse_u4(raw: Bytes, pos: Int) -> Option[Int] / {} {
+  if pos + 4 > raw.len { return .None }
+  let a = hex_nibble(raw[pos])
+  let b = hex_nibble(raw[pos + 1])
+  let c = hex_nibble(raw[pos + 2])
+  let d = hex_nibble(raw[pos + 3])
+  if a < 0 || b < 0 || c < 0 || d < 0 { return .None }
+  .Some((a << 12) | (b << 8) | (c << 4) | d)
+}
+
+fn push_utf8_scalar(b: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp < 128 {
+    b.push_byte(cp)
+  } else if cp < 2048 {
+    b.push_byte(192 | (cp >> 6))
+    b.push_byte(128 | (cp & 63))
+  } else if cp < 65536 {
+    b.push_byte(224 | (cp >> 12))
+    b.push_byte(128 | ((cp >> 6) & 63))
+    b.push_byte(128 | (cp & 63))
+  } else {
+    b.push_byte(240 | (cp >> 18))
+    b.push_byte(128 | ((cp >> 12) & 63))
+    b.push_byte(128 | ((cp >> 6) & 63))
+    b.push_byte(128 | (cp & 63))
+  }
+}
+
+fn parse_string(raw: Bytes, start: Int) -> Result[(String, Int), String] / {} {
+  if start >= raw.len || raw[start] != 34 {
+    return .Err("expected JSON string")
+  }
+  let mut i = start + 1
+  let mut err_opt: Option[String] = .None
+  let mut closed = false
+  let out = Bytes.build { b =>
+    while i < raw.len {
+      let c = raw[i]
+      if c == 34 {
+        i = i + 1
+        closed = true
+        break
+      }
+      if c < 32 {
+        err_opt = .Some("unescaped control character in JSON string")
+        break
+      }
+      if c == 92 {
+        i = i + 1
+        if i >= raw.len {
+          err_opt = .Some("unterminated escape in JSON string")
+          break
+        }
+        let esc = raw[i]
+        if esc == 34 { b.push_byte(34); i = i + 1 }
+        else if esc == 92 { b.push_byte(92); i = i + 1 }
+        else if esc == 47 { b.push_byte(47); i = i + 1 }
+        else if esc == 98 { b.push_byte(8); i = i + 1 }
+        else if esc == 102 { b.push_byte(12); i = i + 1 }
+        else if esc == 110 { b.push_byte(10); i = i + 1 }
+        else if esc == 114 { b.push_byte(13); i = i + 1 }
+        else if esc == 116 { b.push_byte(9); i = i + 1 }
+        else if esc == 117 {
+          match parse_u4(raw, i + 1) {
+            .None => {
+              err_opt = .Some("invalid \\uXXXX escape in JSON string")
+              break
+            },
+            .Some(u1) => {
+              i = i + 5
+              if u1 >= 55296 && u1 <= 56319 {
+                if i + 6 <= raw.len && raw[i] == 92 && raw[i + 1] == 117 {
+                  match parse_u4(raw, i + 2) {
+                    .Some(u2) if u2 >= 56320 && u2 <= 57343 => {
+                      let cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                      push_utf8_scalar(b, cp)
+                      i = i + 6
+                    },
+                    _ => {
+                      err_opt = .Some("invalid surrogate pair in JSON string")
+                      break
+                    }
+                  }
+                } else {
+                  err_opt = .Some("unpaired high surrogate in JSON string")
+                  break
+                }
+              } else if u1 >= 56320 && u1 <= 57343 {
+                err_opt = .Some("unpaired low surrogate in JSON string")
+                break
+              } else {
+                push_utf8_scalar(b, u1)
+              }
+            }
+          }
+        } else {
+          err_opt = .Some("invalid escape in JSON string")
+          break
+        }
+      } else {
+        b.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt { .Some(e) => return .Err(e), .None => unit }
+  if !closed { return .Err("unterminated JSON string") }
+  match out.to_string() {
+    .Ok(s) => .Ok((s, i)),
+    .Err(e) => .Err("invalid UTF-8 in JSON string: ${e}")
+  }
+}
+
+fn is_digit(c: Int) -> Bool / {} = c >= 48 && c <= 57
+
+fn parse_number(raw: Bytes, start: Int) -> Result[(Json, Int), String] / {} {
+  let mut i = start
+  let mut neg = false
+  if i < raw.len && raw[i] == 45 {
+    neg = true
+    i = i + 1
+  }
+  if i >= raw.len || !is_digit(raw[i]) {
+    return .Err("invalid JSON number")
+  }
+  let int_start = i
+  if raw[i] == 48 {
+    i = i + 1
+    if i < raw.len && is_digit(raw[i]) {
+      return .Err("leading zero in JSON number")
+    }
+  } else {
+    while i < raw.len && is_digit(raw[i]) { i = i + 1 }
+  }
+  let int_end = i
+  let mut is_float = false
+  if i < raw.len && raw[i] == 46 {
+    is_float = true
+    i = i + 1
+    if i >= raw.len || !is_digit(raw[i]) {
+      return .Err("invalid fractional part in JSON number")
+    }
+    while i < raw.len && is_digit(raw[i]) { i = i + 1 }
+  }
+  if i < raw.len && (raw[i] == 101 || raw[i] == 69) {
+    is_float = true
+    i = i + 1
+    if i < raw.len && (raw[i] == 43 || raw[i] == 45) { i = i + 1 }
+    if i >= raw.len || !is_digit(raw[i]) {
+      return .Err("invalid exponent in JSON number")
+    }
+    while i < raw.len && is_digit(raw[i]) { i = i + 1 }
+  }
+  if is_float {
+    let slice = match raw[start..<i].to_string() { .Ok(s) => s, .Err(e) => return .Err(e) }
+    return .Ok((.Float(slice), i))
+  }
+  let mut acc = 0
+  let mut k = int_start
+  while k < int_end {
+    let d = raw[k] - 48
+    let mul = match acc.checked_mul(10) {
+      .Some(v) => v,
+      .None => return .Err("JSON integer overflow")
+    }
+    acc = if neg {
+      match mul.checked_sub(d) {
+        .Some(v) => v,
+        .None => return .Err("JSON integer underflow")
+      }
+    } else {
+      match mul.checked_add(d) {
+        .Some(v) => v,
+        .None => return .Err("JSON integer overflow")
+      }
+    }
+    k = k + 1
+  }
+  .Ok((.Int(acc), i))
+}
+
+fn match_literal(raw: Bytes, start: Int, lit: Bytes) -> Bool / {} {
+  if start + lit.len > raw.len { return false }
+  raw[start..<start + lit.len] == lit
+}
+
+fn parse_value(raw: Bytes, start: Int, depth: Int) -> Result[(Json, Int), String] / Mut {
+  if depth > MAX_JSON_DEPTH {
+    return .Err("JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})")
+  }
+  let i = skip_ws(raw, start)
+  if i >= raw.len { return .Err("unexpected end of JSON input") }
+  let c = raw[i]
+  if c == 34 {
+    let (s, next) = parse_string(raw, i)?
+    return .Ok((.Str(s), next))
+  }
+  if c == 123 {
+    let mut pos = skip_ws(raw, i + 1)
+    let fields = MutMap[String, Json].new()
+    if pos < raw.len && raw[pos] == 125 {
+      return .Ok((.Obj(Map[String, Json].build { _ => unit }), pos + 1))
+    }
+    while true {
+      let (k, after_key) = parse_string(raw, pos)?
+      let colon = skip_ws(raw, after_key)
+      if colon >= raw.len || raw[colon] != 58 {
+        return .Err("expected ':' after JSON object key")
+      }
+      let (v, after_val) = parse_value(raw, colon + 1, depth + 1)?
+      ignore(fields.insert(k, v))
+      let sep = skip_ws(raw, after_val)
+      if sep >= raw.len { return .Err("unterminated JSON object") }
+      if raw[sep] == 125 {
+        let frozen = Map[String, Json].build { out =>
+          fields.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+        }
+        return .Ok((.Obj(frozen), sep + 1))
+      }
+      if raw[sep] != 44 { return .Err("expected ',' or '}' in JSON object") }
+      pos = skip_ws(raw, sep + 1)
+    }
+    return .Err("unterminated JSON object")
+  }
+  if c == 91 {
+    let mut pos = skip_ws(raw, i + 1)
+    let items = MutList[Json].new()
+    if pos < raw.len && raw[pos] == 93 {
+      return .Ok((.Arr([]), pos + 1))
+    }
+    while true {
+      let (v, after_val) = parse_value(raw, pos, depth + 1)?
+      items.push(v)
+      let sep = skip_ws(raw, after_val)
+      if sep >= raw.len { return .Err("unterminated JSON array") }
+      if raw[sep] == 93 {
+        return .Ok((.Arr(items.snapshot()), sep + 1))
+      }
+      if raw[sep] != 44 { return .Err("expected ',' or ']' in JSON array") }
+      pos = skip_ws(raw, sep + 1)
+    }
+    return .Err("unterminated JSON array")
+  }
+  if match_literal(raw, i, b"true") { return .Ok((.Bool(true), i + 4)) }
+  if match_literal(raw, i, b"false") { return .Ok((.Bool(false), i + 5)) }
+  if match_literal(raw, i, b"null") { return .Ok((.Null, i + 4)) }
+  if c == 45 || is_digit(c) { return parse_number(raw, i) }
+  .Err("unexpected character in JSON at byte ${i}")
+}
+
+fn parse_json(raw: String) -> Result[Json, String] / Mut {
+  let bytes = raw.bytes()
+  let (val, end_pos) = parse_value(bytes, 0, 0)?
+  let tail = skip_ws(bytes, end_pos)
+  if tail != bytes.len {
+    return .Err("trailing content after JSON value at byte ${tail}")
+  }
+  .Ok(val)
+}
+
+/* ============================================================================
+ * Strict keel.opt_hints.v1 Validation
+ * ============================================================================ */
+
+fn require_untrusted(fields: Map[String, Json], ctx: String) -> Result[Unit, String] / {} =
+  match fields.get("trusted") {
+    .Some(.Bool(false)) => .Ok(unit),
+    .Some(.Bool(true)) => .Err("E_OPT_HINTS: ${ctx} has \"trusted\": true; only untrusted hints (\"trusted\": false) are permitted"),
+    .Some(_) => .Err("E_OPT_HINTS: ${ctx} field \"trusted\" must be boolean false"),
+    .None => .Err("E_OPT_HINTS: ${ctx} missing required \"trusted\": false")
+  }
+
+fn opt_int_field(fields: Map[String, Json], key: String, ctx: String) -> Result[Option[Int], String] / {} =
+  match fields.get(key) {
+    .None => .Ok(.None),
+    .Some(.Int(n)) => .Ok(.Some(n)),
+    .Some(_) => .Err("E_OPT_HINTS: ${ctx} field \"${key}\" must be an integer")
+  }
+
+fn opt_str_field(fields: Map[String, Json], key: String, ctx: String) -> Result[Option[String], String] / {} =
+  match fields.get(key) {
+    .None => .Ok(.None),
+    .Some(.Str(s)) => .Ok(.Some(s)),
+    .Some(_) => .Err("E_OPT_HINTS: ${ctx} field \"${key}\" must be a string")
+  }
+
+fn parse_loop_provenance(items: List[Json]) -> Result[List[LoopProvenance], String] / Mut {
+  let out = MutList[LoopProvenance].new()
+  let mut idx = 0
+  while idx < items.len {
+    let ctx = "loop_provenance[${idx}]"
+    let fs = match items[idx] {
+      .Obj(m) => m,
+      _ => return .Err("E_OPT_HINTS: ${ctx} must be a JSON object")
+    }
+    let fn_name = match fs.get("func") {
+      .Some(.Str(s)) if s.byte_len() > 0 => s,
+      _ => return .Err("E_OPT_HINTS: ${ctx} missing non-empty string \"func\"")
+    }
+    let header = match fs.get("header_block") {
+      .Some(.Int(b)) => b,
+      _ => return .Err("E_OPT_HINTS: ${ctx} missing integer \"header_block\"")
+    }
+    let backedge = match fs.get("backedge_block") {
+      .Some(.Int(b)) => b,
+      _ => return .Err("E_OPT_HINTS: ${ctx} missing integer \"backedge_block\"")
+    }
+    let carried: List[Int] = match fs.get("carried_params") {
+      .None => [],
+      .Some(.Arr(xs)) => {
+        let ps = MutList[Int].new()
+        let mut j = 0
+        while j < xs.len {
+          match xs[j] {
+            .Int(p) => ps.push(p),
+            _ => return .Err("E_OPT_HINTS: ${ctx}.carried_params[${j}] must be an integer")
+          }
+          j = j + 1
+        }
+        ps.snapshot()
+      },
+      .Some(_) => return .Err("E_OPT_HINTS: ${ctx} field \"carried_params\" must be an integer array")
+    }
+    out.push(LoopProvenance(fn_name, header, backedge, carried))
+    idx = idx + 1
+  }
+  .Ok(out.snapshot())
+}
+
+pub fn parse_hints_json(raw: String) -> Result[HintFile, String] / Mut {
+  let root = match parse_json(raw) {
+    .Ok(j) => j,
+    .Err(e) => return .Err("E_OPT_HINTS: malformed JSON: ${e}")
+  }
+  let fields = match root {
+    .Obj(m) => m,
+    _ => return .Err("E_OPT_HINTS: root JSON value must be an object")
+  }
+  match fields.get("schema") {
+    .Some(.Str(s)) if s == SCHEMA_V1 => unit,
+    .Some(.Str(other)) => return .Err("E_OPT_HINTS: unsupported schema \"${other}\" (expected \"${SCHEMA_V1}\")"),
+    _ => return .Err("E_OPT_HINTS: missing or non-string \"schema\" (expected \"${SCHEMA_V1}\")")
+  }
+  require_untrusted(fields, "root")?
+  let hint_items = match fields.get("hints") {
+    .Some(.Arr(xs)) => xs,
+    _ => return .Err("E_OPT_HINTS: missing or non-array \"hints\" field")
+  }
+  let loop_prov: List[LoopProvenance] = match fields.get("loop_provenance") {
+    .None => [],
+    .Some(.Arr(xs)) => parse_loop_provenance(xs)?,
+    .Some(_) => return .Err("E_OPT_HINTS: \"loop_provenance\" must be a JSON array")
+  }
+  let hints = MutList[OptHint].new()
+  let mut ignored = 0
+  let mut idx = 0
+  while idx < hint_items.len {
+    let ctx = "hints[${idx}]"
+    let entry = match hint_items[idx] {
+      .Obj(m) => m,
+      _ => return .Err("E_OPT_HINTS: ${ctx} must be a JSON object")
+    }
+    require_untrusted(entry, ctx)?
+    let fn_opt = opt_str_field(entry, "func", ctx)?
+    let block_opt = opt_int_field(entry, "block", ctx)?
+    let dst_opt = opt_int_field(entry, "dst", ctx)?
+    let reg_opt = opt_int_field(entry, "target_reg", ctx)?
+    let target_reg: Option[Int] = match (dst_opt, reg_opt) {
+      (.Some(a), .Some(b)) if a != b =>
+        return .Err("E_OPT_HINTS: ${ctx} conflicting \"dst\" (${a}) and \"target_reg\" (${b})"),
+      (.Some(a), _) => .Some(a),
+      (.None, .Some(b)) => .Some(b),
+      (.None, .None) => .None
+    }
+    match opt_str_field(entry, "kind", ctx)? {
+      .None => {
+        // Receipt-only entry (e.g., keel-contract owner-site receipt) — safely ignored.
+        ignored = ignored + 1
+      },
+      .Some(kind_str) => {
+        let fn_name = match fn_opt {
+          .Some(s) if s.byte_len() > 0 => s,
+          _ => return .Err("E_OPT_HINTS: ${ctx} with kind \"${kind_str}\" requires non-empty string \"func\"")
+        }
+        match kind_str {
+          "no_overflow" => match target_reg {
+            .Some(reg) => hints.push(OptHint(fn_name, block_opt, .Some(reg), .NoOverflow)),
+            .None => return .Err("E_OPT_HINTS: ${ctx} \"no_overflow\" requires integer \"dst\" or \"target_reg\"")
+          },
+          "shift_in_range" => match target_reg {
+            .Some(reg) => hints.push(OptHint(fn_name, block_opt, .Some(reg), .ShiftInRange)),
+            .None => return .Err("E_OPT_HINTS: ${ctx} \"shift_in_range\" requires integer \"dst\" or \"target_reg\"")
+          },
+          "dead_branch" => {
+            let blk = match block_opt {
+              .Some(b) => b,
+              .None => return .Err("E_OPT_HINTS: ${ctx} \"dead_branch\" requires integer \"block\"")
+            }
+            let taken = match entry.get("branch_taken") {
+              .Some(.Bool(v)) => v,
+              _ => return .Err("E_OPT_HINTS: ${ctx} \"dead_branch\" requires boolean \"branch_taken\"")
+            }
+            hints.push(OptHint(fn_name, .Some(blk), .None, .DeadBranch(taken)))
+          },
+          _ => {
+            // Strictly additive unknown optimization kind — safely ignored.
+            ignored = ignored + 1
+          }
+        }
+      }
+    }
+    idx = idx + 1
+  }
+  .Ok(HintFile(hints.snapshot(), ignored, loop_prov))
+}
+
+/* ============================================================================
+ * Pure Candidate Function Rewriter (untrusted proposal only; verified by Z3)
+ * ============================================================================ */
+
+fn rewrite_op(kind: HintKind, i: ir.Instr) -> Option[ir.Opcode] / {} = match kind {
+  .NoOverflow => {
+    if i.ty != ir.IrTy.TInt { return .None }
+    match i.op {
+      .Binary("+") if i.args.len == 2 => .Some(.IntOp("wrapping_add")),
+      .Binary("-") if i.args.len == 2 => .Some(.IntOp("wrapping_sub")),
+      .Binary("*") if i.args.len == 2 => .Some(.IntOp("wrapping_mul")),
+      .Unary("-") if i.args.len == 1 => .Some(.IntOp("wrapping_neg")),
+      _ => .None
+    }
+  },
+  .ShiftInRange => {
+    if i.ty != ir.IrTy.TInt || i.args.len != 2 { return .None }
+    match i.op {
+      .Binary("<<") => .Some(.IntOp("wrapping_shl")),
+      .Binary(">>") => .Some(.IntOp("wrapping_shr")),
+      .Binary(">>>") => .Some(.IntOp("wrapping_ushr")),
+      _ => .None
+    }
+  },
+  .DeadBranch(_) => .None
+}
+
+pub fn apply_hint_to_func(schemas: List[(String, ir.Schema)], f: ir.Func, hint: OptHint) -> Option[ir.Func] / Mut {
+  if !opt.is_pure_func(f) || f.name != hint.hint_func { return .None }
+  match hint.hint_kind {
+    .DeadBranch(taken) => {
+      let target_block = match hint.hint_block { .Some(b) => b, .None => return .None }
+      let mut matched = false
+      let new_blocks = List[ir.Block].build { out =>
+        let mut bi = 0
+        while bi < f.blocks.len {
+          let blk = f.blocks[bi]
+          if blk.label == target_block {
+            match blk.term {
+              .Branch(_, yes, no) => {
+                matched = true
+                out.push(blk.copy(term = .Goto(if taken { yes } else { no })))
+              },
+              _ => out.push(blk)
+            }
+          } else {
+            out.push(blk)
+          }
+          bi = bi + 1
+        }
+      }
+      if !matched { return .None }
+      .Some(opt.cleanup_func(schemas, f.copy(blocks = new_blocks)))
+    },
+    _ => {
+      let target_reg = match hint.hint_dst { .Some(r) => r, .None => return .None }
+      let mut matched = false
+      let new_blocks = List[ir.Block].build { out =>
+        let mut bi = 0
+        while bi < f.blocks.len {
+          let blk = f.blocks[bi]
+          let block_ok = match hint.hint_block {
+            .Some(lbl) => blk.label == lbl,
+            .None => true
+          }
+          if block_ok {
+            let new_code = List[ir.Instr].build { cout =>
+              let mut ci = 0
+              while ci < blk.code.len {
+                let ins = blk.code[ci]
+                if ins.dst == target_reg {
+                  match rewrite_op(hint.hint_kind, ins) {
+                    .Some(new_op) => {
+                      matched = true
+                      cout.push(ins.copy(op = new_op))
+                    },
+                    .None => cout.push(ins)
+                  }
+                } else {
+                  cout.push(ins)
+                }
+                ci = ci + 1
+              }
+            }
+            out.push(blk.copy(code = new_code))
+          } else {
+            out.push(blk)
+          }
+          bi = bi + 1
+        }
+      }
+      if !matched { return .None }
+      .Some(f.copy(blocks = new_blocks))
+    }
+  }
+}
