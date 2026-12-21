@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -1032,6 +1033,9 @@ def suite_cli_pkg_opt_interop(keel):
         assert io_res.stdout.startswith(b"hello-wasi"), f"binary stdio mismatch: {io_res.stdout!r}"
         checks += 1
 
+        # INV-064: --run-native must not slurp the parent's stdin to EOF before spawning
+        checks += _check_run_native_open_stdin(keel, tmp)
+
         # Stage v0.8b: Axis 4 contextual opaque nominal types + --dump-api-json / --dump-ir-json
         checks += _check_v08b_opaque_and_exports(keel, tmp, z3)
 
@@ -1043,6 +1047,91 @@ def suite_cli_pkg_opt_interop(keel):
 
         # Stage v0.9 P2: CTFE-gated tick elision + inline Int/Bool scalar ops exact overflow/shift/CTFE parity
         checks += _check_v09_p2_scalar_and_ctfe_parity(keel, tmp)
+    return checks
+
+
+def _check_run_native_open_stdin(keel, tmp):
+    """INV-064: `--run-native` used to read stdin to EOF *before* spawning the program, so a
+    parent that kept stdin open (agent harnesses, CI, `subprocess.PIPE`) hung forever at ~0 CPU
+    even when the program never touched stdin. Every spawn below keeps stdin open, uses a strict
+    bounded timeout, and captures stdout/stderr."""
+    checks = 0
+    quiet = os.path.join(tmp, "open_stdin_quiet.keel")
+    write_file(
+        quiet,
+        'fn main() -> Result[Unit, String] / IO {\n'
+        '  let mut i = 0\n'
+        '  while i < 20000 {\n'
+        '    io.println("line ${i} 0123456789012345678901234567890123456789")?\n'
+        '    i = i + 1\n'
+        '  }\n'
+        '  io.eprintln("done-err")?\n'
+        '  .Ok(unit)\n'
+        '}\n',
+    )
+    echo = os.path.join(tmp, "open_stdin_echo.keel")
+    write_file(
+        echo,
+        'fn main() -> Result[Unit, String] / IO {\n'
+        '  let l = io.read_stdin_line()?\n'
+        '  match l { .Some(s) => io.write_stdout_bytes(s.bytes()), .None => .Ok(unit) }\n'
+        '}\n',
+    )
+    env = make_env()
+
+    def spawn(path):
+        proc = subprocess.Popen(
+            [keel, "--run-native", "--file", path], cwd=REPO, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        # Drain both pipes concurrently so large outputs cannot block the child; stdin stays open.
+        proc.captured = {}
+        proc.drains = []
+        for name in ("stdout", "stderr"):
+            t = threading.Thread(
+                target=lambda n=name: proc.captured.__setitem__(n, getattr(proc, n).read()),
+                daemon=True,
+            )
+            t.start()
+            proc.drains.append(t)
+        return proc
+
+    def finish(proc, label, timeout=240):
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise AssertionError(f"--run-native hung with an open stdin pipe ({label}, INV-064)")
+        finally:
+            proc.stdin.close()
+        for t in proc.drains:
+            t.join(timeout=30)
+        out, err = proc.captured["stdout"], proc.captured["stderr"]
+        assert proc.returncode == 0, f"{label}: exit {proc.returncode}: {err!r}"
+        return out, err
+
+    # 1. Concurrent runs, stdin held open (never written, never closed) until after exit.
+    procs = [spawn(quiet) for _ in range(4)]
+    for i, proc in enumerate(procs):
+        try:
+            out, err = finish(proc, f"concurrent {i}")
+        except AssertionError:
+            for q in procs:
+                q.kill()
+            raise
+        lines = out.decode("utf-8").replace("\r\n", "\n").split("\n")
+        assert lines[0].startswith("line 0 ") and lines[19999].startswith("line 19999 "), \
+            f"concurrent {i}: large stdout truncated ({len(out)} bytes)"
+        assert b"done-err" in err, f"concurrent {i}: stderr lost: {err!r}"
+        checks += 1
+
+    # 2. Stdin is streamed live: the child sees one line without waiting for EOF.
+    proc = spawn(echo)
+    proc.stdin.write(b"streamed\n")
+    proc.stdin.flush()
+    out, _ = finish(proc, "streamed stdin")
+    assert out.startswith(b"streamed"), f"streamed stdin not forwarded: {out!r}"
+    checks += 1
     return checks
 
 
