@@ -1,0 +1,276 @@
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module ir.ir_link as link
+
+fn has_sub(haystack: String, needle: String) -> Bool / {} {
+  let hb = haystack.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+record AbiPair(a: Int, b: Int)
+class AbiCounter(mut n: Int)
+enum AbiTree { Leaf(v: Int), Node(left: AbiTree, right: AbiTree) }
+
+fn make_generic[T](a: T, b: T, c: T) -> List[T] / {} = [a, b, c]
+
+fn build_tree(depth: Int, seed: Int) -> AbiTree / {} =
+  if depth <= 0 {
+    .Leaf(seed)
+  } else {
+    .Node(build_tree(depth - 1, seed * 2 + 1), build_tree(depth - 1, seed * 2 + 2))
+  }
+
+fn sum_tree(t: AbiTree) -> Int / {} = match t {
+  .Leaf(v) => v,
+  .Node(l, r) => sum_tree(l) + sum_tree(r)
+}
+
+fn sum_i64_list(xs: List[Int]) -> Int / {} {
+  let mut acc = 0
+  let mut i = 0
+  while i < xs.len {
+    acc = acc + xs[i]
+    i = i + 1
+  }
+  acc
+}
+
+fn sum_f64_list(xs: List[Float]) -> Float / {} {
+  let mut acc = 0.0
+  let mut i = 0
+  while i < xs.len {
+    acc = acc + xs[i]
+    i = i + 1
+  }
+  acc
+}
+
+fn oob_i64(xs: List[Int], idx: Int) -> Int / {} = xs[idx]
+fn oob_f64(xs: List[Float], idx: Int) -> Float / {} = xs[idx]
+
+pub fn test_abi_v2_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "record Pair(a: Int, b: Int)",
+    "class Box(mut v: Int)",
+    "enum Node { Empty, Cons(head: Int, tail: Node) }",
+    "fn make_all(x: Int) -> Int / Mut {",
+    "  let p = Pair(x, x + 1)",
+    "  let b = Box(p.a)",
+    "  b.v = b.v + 1",
+    "  let t = (p.a, p.b)",
+    "  let n = Node.Cons(t.0, .Empty)",
+    "  let mut cell = x",
+    "  cell = cell + b.v",
+    "  let ints: List[Int] = [10, 20, 30, 40]",
+    "  let flts: List[Float] = [1.5, 2.5, -0.0]",
+    "  let mi = MutList[Int].new()",
+    "  mi.push(ints[2])",
+    "  let mf = MutList[Float].new()",
+    "  mf.push(flts[1])",
+    "  let s = match n { .Cons(h, _) => h, .Empty => 0 }",
+    "  s + cell + mi[0] + flts[0].to_int()",
+    "}",
+    "fn sum_fast(xs: List[Int], ys: List[Float]) -> Int / {} {",
+    "  xs[0] + xs[1] + ys[0].to_int()",
+    "}",
+    "fn main() -> Int / Mut = make_all(5) + sum_fast([3, 4], [2.0])"
+  ].join("\n")
+
+  let unopt = match ir_source.lower("abi_v2_ir_test.keel", src) {
+    .Ok(p) => p, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+
+  let ll64 = lemit.emit_program(labi.native64(), ver)
+  if !has_sub(ll64, "; Keel Core v0.3 LLVM IR (ABI v2)") {
+    return .Err("expected ABI v2 LLVM IR header banner")
+  }
+  if !has_sub(ll64, "%KeelRtHdr = type { ptr, ptr }") {
+    return .Err("expected %KeelRtHdr inline nursery prefix struct")
+  }
+  if !has_sub(ll64, "%KeelObjI64Array = type { %KeelObjHdr, i64, [0 x i64] }") {
+    return .Err("expected 64-bit %KeelObjI64Array struct")
+  }
+  if !has_sub(ll64, "; keel.inline_nursery_alloc kind=10 size=64") {
+    return .Err("expected 64-bit inline nursery TupleMake (32 + 2*16 = 64)")
+  }
+  if !has_sub(ll64, "; keel.inline_nursery_alloc kind=11 size=80") {
+    return .Err("expected 64-bit inline nursery Variant (48 + 2*16 = 80)")
+  }
+  if !has_sub(ll64, "; keel.inline_nursery_alloc kind=12 size=72") {
+    return .Err("expected 64-bit inline nursery Record Construct (40 + 2*16 = 72)")
+  }
+  if !has_sub(ll64, "; keel.inline_nursery_alloc kind=13 size=56") {
+    return .Err("expected 64-bit inline nursery Class Construct (40 + 1*16 = 56)")
+  }
+  if !has_sub(ll64, "; keel.inline_nursery_alloc kind=19 size=40") {
+    return .Err("expected 64-bit inline nursery escaping CellNew (40)")
+  }
+  if !has_sub(ll64, "call ptr @keel_rt_alloc_young_slow(") {
+    return .Err("expected @keel_rt_alloc_young_slow slow-path call")
+  }
+  if !has_sub(ll64, "call i32 @keel_rt_list_make_typed(ptr %rt, ptr %frame, i32 ") {
+    return .Err("expected specialized @keel_rt_list_make_typed for List[Int]/List[Float]")
+  }
+  if !has_sub(ll64, "call i32 @keel_rt_collection_new(ptr %rt, ptr %frame, i32 ") ||
+     !has_sub(ll64, ", i32 10)") || !has_sub(ll64, ", i32 11)") {
+    return .Err("expected specialized layout_mut_list_i64 (10) and layout_mut_list_f64 (11)")
+  }
+  if !has_sub(ll64, "; keel.inline_list_index elem=i64") || !has_sub(ll64, "; keel.inline_list_index elem=f64") {
+    return .Err("expected monomorphic inline unboxed List[Int] & List[Float] index fast paths")
+  }
+
+  // Verify 32-bit wasm32-wasip1 header offsets & sizes
+  let ll32 = lemit.emit_program(labi.wasm32_wasi(), ver)
+  if !has_sub(ll32, "%KeelObjI64Array = type { %KeelObjHdr, i32, [0 x i64] }") {
+    return .Err("expected 32-bit %KeelObjI64Array struct")
+  }
+  if !has_sub(ll32, "; keel.inline_nursery_alloc kind=10 size=56") ||
+     !has_sub(ll32, "; keel.inline_nursery_alloc kind=11 size=64") ||
+     !has_sub(ll32, "; keel.inline_nursery_alloc kind=12 size=56") ||
+     !has_sub(ll32, "; keel.inline_nursery_alloc kind=19 size=32") {
+    return .Err("expected exact 32-bit inline nursery sizes (tuple=56, variant=64, record=56, cell=32)")
+  }
+
+  // Verify relocatable cache tag bump
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "+abi-v2") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to include +abi-v2")
+  }
+
+  // Verify IR Eval parity on the same program
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "56" {
+    return .Err("expected main() == 56 in IR Eval, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_abi_v2_runtime_inline_alloc_and_unboxed_lists() -> Result[Unit, String] / Mut {
+  // 1. Heavy inline nursery allocation (records, classes, tuples, variants) crossing minor/major GC
+  let t = build_tree(10, 1)
+  if sum_tree(t) != 2619904 {
+    return .Err("build_tree(10, 1) sum mismatch: ${sum_tree(t)}")
+  }
+  let mut p_acc = 0
+  let c = AbiCounter(0)
+  let mut k = 0
+  while k < 5000 {
+    let p = AbiPair(k, k * 2)
+    let tup = (p.a, p.b, k + 1)
+    c.n = c.n + 1
+    p_acc = p_acc + tup.0 + tup.1 - tup.2
+    k = k + 1
+  }
+  if c.n != 5000 || p_acc != 24990000 {
+    return .Err("inline record/class/tuple loop mismatch: c.n=${c.n}, p_acc=${p_acc}")
+  }
+
+  // 2. Specialized unboxed List[Int] / MutList[Int] / List[Int].build + generic fallback parity
+  let lit_i: List[Int] = [10, -20, 30]
+  let gen_i: List[Int] = make_generic(10, -20, 30)
+  if lit_i != gen_i {
+    return .Err("specialized unboxed List[Int] must equal generic boxed List[Int]")
+  }
+  if sum_i64_list(lit_i) != 20 || sum_i64_list(gen_i) != 20 {
+    return .Err("monomorphic inline index must agree across unboxed and boxed List[Int]")
+  }
+  // Map key hash parity between unboxed and boxed List[Int]
+  let lmap = MutMap[List[Int], Int].new()
+  ignore(lmap.insert(lit_i, 777))
+  match lmap.get(gen_i) {
+    .Some(777) => unit,
+    _ => return .Err("Map[List[Int], Int] hash/eq parity failed between unboxed and boxed lists")
+  }
+
+  let built_i = List[Int].build { out =>
+    let mut i = 0
+    while i < 200 {
+      out.push(i * 3 - 50)
+      i = i + 1
+    }
+  }
+  if built_i.len != 200 || built_i[0] != -50 || built_i[199] != 547 {
+    return .Err("List[Int].build unboxed mismatch")
+  }
+  let sliced_i = built_i[10..<20]
+  if sliced_i.len != 10 || sliced_i[0] != -20 || sliced_i[9] != 7 {
+    return .Err("List[Int] slice mismatch")
+  }
+  let ml_i = MutList[Int].new()
+  ml_i.push(1)
+  ml_i.push(2)
+  ml_i.push(3)
+  ml_i.set(1, 99)
+  let snap_i = ml_i.snapshot()
+  match ml_i.pop() {
+    .Some(3) => unit,
+    _ => return .Err("MutList[Int].pop mismatch")
+  }
+  if snap_i != [1, 99, 3] || ml_i.snapshot() != [1, 99] {
+    return .Err("MutList[Int] snapshot isolation mismatch")
+  }
+
+  // 3. Specialized unboxed List[Float] / MutList[Float] with -0.0 and NaN bit preservation
+  let int_min = -9223372036854775807 - 1
+  let nan_v = 0.0 / 0.0
+  let flts: List[Float] = [-0.0, 0.0, 1.5, -2.5]
+  let gen_f: List[Float] = make_generic(-0.0, 0.0, 1.5)
+  if flts[0].to_bits() != int_min || flts[1].to_bits() != 0 {
+    return .Err("unboxed List[Float] must preserve -0.0 vs +0.0 sign bit")
+  }
+  if flts[0..<3] != gen_f {
+    return .Err("unboxed List[Float] slice must equal generic boxed List[Float]")
+  }
+  if sum_f64_list(flts) != -1.0 || sum_f64_list(gen_f) != 1.5 {
+    return .Err("monomorphic inline List[Float] index mismatch")
+  }
+  let flt_nan: List[Float] = [1.0, nan_v]
+  if flt_nan == flt_nan || !(flt_nan != flt_nan) {
+    return .Err("unboxed List[Float] NaN equality must follow IEEE-754 (NaN != NaN)")
+  }
+  let flt_pz: List[Float] = [0.0, -0.0]
+  let flt_nz: List[Float] = [-0.0, 0.0]
+  if flt_pz != flt_nz {
+    return .Err("unboxed List[Float] -0.0 == +0.0 must hold")
+  }
+
+  // 4. Out-of-bounds panic parity on inline unboxed index (negative and >= len)
+  match recover { oob_i64(lit_i, -1) } {
+    .Ok(_) => return .Err("expected OOB panic on lit_i[-1]"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad i64 -1 panic: ${f.primary}") }
+  }
+  match recover { oob_i64(lit_i, 3) } {
+    .Ok(_) => return .Err("expected OOB panic on lit_i[3]"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad i64 3 panic: ${f.primary}") }
+  }
+  match recover { oob_f64(flts, 4) } {
+    .Ok(_) => return .Err("expected OOB panic on flts[4]"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad f64 4 panic: ${f.primary}") }
+  }
+  .Ok(unit)
+}

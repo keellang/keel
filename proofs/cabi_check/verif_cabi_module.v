@@ -383,7 +383,7 @@ Proof.
         assert (Hmod_pack :
           data_at sh t_mod (mod_rep m) mod_p * mod_payload_own sh m ⊢ mod_own sh mod_p m).
         { unfold mod_own. entailer!. }
-        (* 2. abi_version != 1 *)
+        (* 2. abi_version != 2 *)
         forward.
         forward_if.
         { sep_apply (opt_out_i32_to_any out_p MOD_OK).

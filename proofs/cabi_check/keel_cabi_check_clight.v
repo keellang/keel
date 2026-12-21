@@ -978,7 +978,7 @@ Definition f_keel_cabi_check_module := {|
             (Ederef (Etempvar _mod (tptr (Tstruct _KeelModule noattr)))
               (Tstruct _KeelModule noattr)) _abi_version tint))
         (Sifthenelse (Ebinop One (Etempvar _t'101 tint)
-                       (Econst_int (Int.repr 1) tint) tint)
+                       (Econst_int (Int.repr 2) tint) tint)
           (Ssequence
             (Scall (Some _t'2)
               (Evar _cabi_check_fail (Tfunction ((tptr tint) :: tint :: nil)

@@ -862,7 +862,7 @@ int32_t keel_start_cont_par_reduce(KeelRt *rt, KeelFrame *caller, int32_t dst, i
     }
     if (l->len == 1) {
         size_t mark = rt->temp_root_count;
-        size_t r_el = keel_gc_root_push(rt, l->arr->items[0]);
+        size_t r_el = keel_gc_root_push(rt, keel_list_get(l, 0));
         KeelObjVariant *sv = keel_alloc_variant1(rt, "Option", "Some", r_el);
         caller->hdr.slots[dst] = keel_val_obj(&sv->hdr);
         keel_gc_root_pop(rt, mark);
@@ -973,7 +973,7 @@ static int32_t step_cont_hash(KeelRt *rt, KeelFrame *f) {
             }
             KeelVal elem = (o->kind == KEEL_OBJ_TUPLE)
                                ? ((KeelObjTuple *)o)->items[idx]
-                               : ((KeelObjList *)o)->arr->items[idx];
+                               : keel_list_get((KeelObjList *)o, idx);
             f->hdr.slots[2] = keel_val_int((int64_t)(idx + 1));
             int64_t h = f->hdr.slots[1].payload;
             int64_t next_h = 0;
@@ -1116,7 +1116,7 @@ static int32_t step_cont_equal(KeelRt *rt, KeelFrame *f) {
             if (idx >= len) return cont_finish_eq(f, true);
             KeelVal ea, eb;
             if (oa->kind == KEEL_OBJ_TUPLE) { ea = ((KeelObjTuple *)oa)->items[idx]; eb = ((KeelObjTuple *)ob)->items[idx]; }
-            else if (oa->kind == KEEL_OBJ_LIST) { ea = ((KeelObjList *)oa)->arr->items[idx]; eb = ((KeelObjList *)ob)->arr->items[idx]; }
+            else if (oa->kind == KEEL_OBJ_LIST) { ea = keel_list_get((KeelObjList *)oa, idx); eb = keel_list_get((KeelObjList *)ob, idx); }
             else if (oa->kind == KEEL_OBJ_RECORD) { ea = ((KeelObjRecord *)oa)->fields[idx]; eb = ((KeelObjRecord *)ob)->fields[idx]; }
             else { ea = ((KeelObjVariant *)oa)->items[idx]; eb = ((KeelObjVariant *)ob)->items[idx]; }
 
@@ -1402,7 +1402,7 @@ static int32_t step_cont_list_iter(KeelRt *rt, KeelFrame *f) {
     KeelObjHdr *ro = keel_val_as_obj(recv);
     f->cont_i64 = (ro && ro->kind == KEEL_OBJ_MUTABLE) ? ((KeelObjMutable *)ro)->version : 0;
     f->cont_state = 1;
-    KeelVal item = l->arr->items[idx];
+    KeelVal item = keel_list_get(l, idx);
     KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(f->hdr.slots[1]);
     if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
         return keel_raise_fatal_span_id(rt, "invalid verified IR: expected closure", f->last_span);
@@ -1419,7 +1419,7 @@ static int32_t step_cont_par_reduce(KeelRt *rt, KeelFrame *f) {
     if (f->cont_state == 0) {
         KeelObjList *l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[0]);
         if (count == 1) {
-            KeelVal res = l->arr->items[(size_t)start];
+            KeelVal res = keel_list_get(l, (size_t)start);
             if (wrap_some) {
                 size_t mark = rt->temp_root_count;
                 size_t r = keel_gc_root_push(rt, res);
@@ -1988,7 +1988,7 @@ static void run_scheduler_until_done(KeelRt *rt) {
  * ============================================================================ */
 
 int32_t keel_rt_tick(KeelRt *rt, KeelFrame *frame, int32_t span_id) {
-    if (rt->gc_stress_enabled && rt->nursery_used > 0) keel_gc_minor(rt);
+    if (rt->gc_stress_enabled && keel_rt_nursery_used(rt) > 0) keel_gc_minor(rt);
     if (span_id >= 0) frame->last_span = span_id;
     if (rt->ctfe_budget != NULL) {
         if (*rt->ctfe_budget == 0) {
@@ -2877,7 +2877,7 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
         if (!wrt->nursery_base) abort();
         wrt->nursery_cap = parent_rt->nursery_cap;
     }
-    wrt->nursery_used = 0;
+    wrt->hdr.nursery_cur = wrt->nursery_base;
     wrt->mod = parent_rt->mod;
     wrt->max_call_depth = parent_rt->max_call_depth;
     wrt->ctfe_budget = NULL;
@@ -2929,6 +2929,7 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
     wrt->par_depth = parent_rt->par_depth + 1u;
     wrt->held_mutex_count = 0;
     wrt->bt_parent_frame = caller_frame;
+    keel_rt_sync_nursery_limit(wrt);
     slot->result_count = 0;
 }
 
@@ -3002,7 +3003,7 @@ static void par_worker_finish_heap(KeelParSlotCache *slot, KeelObjTask *w_task) 
     wrt->has_fatal = false;
     wrt->fatal_failure = NULL;
     wrt->held_mutex_count = 0;
-    if (wrt->nursery_used > 0 || wrt->remset_count > 0) {
+    if (keel_rt_nursery_used(wrt) > 0 || wrt->remset_count > 0) {
         keel_gc_evacuate_nursery(wrt);
     }
 }
@@ -3086,7 +3087,7 @@ static void par_map_worker_fn(void *raw_ctx, uint32_t slot_idx) {
 
             KeelObjTask *t = par_worker_ensure_task(wrt, &w_task);
             wrt->current_task = t;
-            KeelVal item = ctx->list->arr->items[idx];
+            KeelVal item = keel_list_get(ctx->list, idx);
             int32_t st = push_closure_call(wrt, NULL, ctx->closure, &item, 1,
                                            ctx->caller_depth + 1, ctx->span_id, -1, -1);
             wrt->current_task = NULL;
@@ -3204,7 +3205,7 @@ static void par_reduce_worker_fn(void *raw_ctx, uint32_t slot_idx) {
 
         const ParReduceTreeNode *leaf = ctx->leaves[k];
         if (leaf->count == 1) {
-            par_slot_record(slot, k, ctx->list->arr->items[(size_t)leaf->start], PAR_RES_OK);
+            par_slot_record(slot, k, keel_list_get(ctx->list, (size_t)leaf->start), PAR_RES_OK);
             continue;
         }
 
@@ -3502,8 +3503,9 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
                     KeelParResultItem it = sc->results[i];
                     KeelVal v = sc->rt.temp_roots[it.root_slot];
                     if (it.status == PAR_RES_OK) {
-                        out_list->arr->items[it.index] = v;
-                        keel_gc_write_barrier(rt, &out_list->arr->hdr, v);
+                        KeelObjValArray *ova = (KeelObjValArray *)out_list->arr;
+                        ova->items[it.index] = v;
+                        keel_gc_write_barrier(rt, &ova->hdr, v);
                     } else if (it.index < best_fail_idx) {
                         best_fail_idx = it.index;
                         best_fail_status = it.status;
@@ -4358,6 +4360,7 @@ int keel_rt_main_cli(const KeelModule *mod, const char *default_entry, int32_t c
             keel_rt_destroy(rt);
             return 2;
         }
+        keel_rt_sync_nursery_limit(rt);
     }
     KeelVal val = keel_val_unit();
     KeelObjFailure *fail = NULL;

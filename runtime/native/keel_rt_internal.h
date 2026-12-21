@@ -52,8 +52,16 @@ typedef enum KeelObjKind {
     KEEL_OBJ_SCOPE        = 26,
     KEEL_OBJ_TASK         = 27,
     KEEL_OBJ_HASH_STATE   = 28,
-    KEEL_OBJ_SIMD         = 29
+    KEEL_OBJ_SIMD         = 29,
+    KEEL_OBJ_I64_ARRAY    = 30,
+    KEEL_OBJ_F64_ARRAY    = 31
 } KeelObjKind;
+
+typedef enum KeelListElemKind {
+    KEEL_LIST_ELEM_VAL = 0,
+    KEEL_LIST_ELEM_I64 = 1,
+    KEEL_LIST_ELEM_F64 = 2
+} KeelListElemKind;
 
 typedef enum KeelSimdKind {
     KEEL_SIMD_U8X16 = 0,
@@ -160,6 +168,13 @@ static inline KeelVal keel_val_float(double d) {
     return v;
 }
 
+static inline KeelVal keel_val_float_bits(uint64_t bits) {
+    KeelVal v;
+    v.tag = KEEL_VAL_FLOAT;
+    v.payload = (int64_t)bits;
+    return v;
+}
+
 static inline double keel_val_as_float(KeelVal v) {
     double d = 0.0;
     memcpy(&d, &v.payload, sizeof(double));
@@ -258,6 +273,18 @@ typedef struct KeelObjValArray {
     KeelVal items[]; /* flexible: cap elements */
 } KeelObjValArray;
 
+typedef struct KeelObjI64Array {
+    KeelObjHdr hdr;
+    size_t cap;
+    int64_t items[]; /* flexible: cap elements, 8 bytes/elem, zero GC pointers */
+} KeelObjI64Array;
+
+typedef struct KeelObjF64Array {
+    KeelObjHdr hdr;
+    size_t cap;
+    uint64_t items[]; /* flexible: cap elements, IEEE-754 binary64 bits, zero GC pointers */
+} KeelObjF64Array;
+
 typedef struct KeelBtFrame {
     const char *fn_name; /* Static pointer into KeelModule->fns[i].name (non-GC) */
     KeelSpan at;         /* Call site or panic site span (at.source is static, non-GC) */
@@ -309,8 +336,40 @@ typedef struct KeelObjClass {
 typedef struct KeelObjList {
     KeelObjHdr hdr;
     size_t len;
-    KeelObjValArray *arr;
+    KeelObjHdr *arr; /* NULL, KEEL_OBJ_VAL_ARRAY, KEEL_OBJ_I64_ARRAY, or KEEL_OBJ_F64_ARRAY */
+    uint8_t elem_kind; /* KeelListElemKind */
 } KeelObjList;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(KeelObjTuple, items) == 32, "KeelObjTuple.items @ 32 (64-bit)");
+_Static_assert(offsetof(KeelObjVariant, items) == 48, "KeelObjVariant.items @ 48 (64-bit)");
+_Static_assert(offsetof(KeelObjRecord, fields) == 40, "KeelObjRecord.fields @ 40 (64-bit)");
+_Static_assert(offsetof(KeelObjI64Array, items) == 32, "KeelObjI64Array.items @ 32 (64-bit)");
+_Static_assert(offsetof(KeelObjF64Array, items) == 32, "KeelObjF64Array.items @ 32 (64-bit)");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(offsetof(KeelObjTuple, items) == 24, "KeelObjTuple.items @ 24 (32-bit)");
+_Static_assert(offsetof(KeelObjVariant, items) == 32, "KeelObjVariant.items @ 32 (32-bit)");
+_Static_assert(offsetof(KeelObjRecord, fields) == 24, "KeelObjRecord.fields @ 24 (32-bit)");
+_Static_assert(offsetof(KeelObjI64Array, items) == 24, "KeelObjI64Array.items @ 24 (32-bit)");
+_Static_assert(offsetof(KeelObjF64Array, items) == 24, "KeelObjF64Array.items @ 24 (32-bit)");
+#endif
+
+static inline size_t keel_list_arr_cap(const KeelObjList *l) {
+    if (!l || !l->arr) return 0;
+    if (l->arr->kind == KEEL_OBJ_I64_ARRAY) return ((const KeelObjI64Array *)l->arr)->cap;
+    if (l->arr->kind == KEEL_OBJ_F64_ARRAY) return ((const KeelObjF64Array *)l->arr)->cap;
+    return ((const KeelObjValArray *)l->arr)->cap;
+}
+
+static inline KeelVal keel_list_get(const KeelObjList *l, size_t idx) {
+    if (l->arr->kind == KEEL_OBJ_I64_ARRAY) {
+        return keel_val_int(((const KeelObjI64Array *)l->arr)->items[idx]);
+    }
+    if (l->arr->kind == KEEL_OBJ_F64_ARRAY) {
+        return keel_val_float_bits(((const KeelObjF64Array *)l->arr)->items[idx]);
+    }
+    return ((const KeelObjValArray *)l->arr)->items[idx];
+}
 
 typedef struct KeelObjTableEntry {
     KeelObjHdr hdr;
@@ -616,6 +675,7 @@ typedef struct KeelOutputEvent {
 } KeelOutputEvent;
 
 struct KeelRt {
+    KeelRtHeader hdr; /* MUST BE OFFSET 0 (ABI v2 contract with LLVM IR) */
     const KeelModule *mod;
     int32_t max_call_depth;
     int32_t *ctfe_budget; /* NULL outside CTFE */
@@ -665,9 +725,8 @@ struct KeelRt {
     size_t temp_root_count;
     size_t temp_root_cap;
 
-    /* Generational GC state */
+    /* Generational GC state (hdr.nursery_cur is the single bump-pointer source of truth) */
     uint8_t *nursery_base;
-    size_t nursery_used;
     size_t nursery_cap;
 
     KeelObjHdr *old_head;
@@ -724,6 +783,29 @@ struct KeelRt {
     size_t stack_arena_cap;
     uint64_t stack_arena_epoch;
 };
+
+_Static_assert(offsetof(KeelRt, hdr) == 0, "KeelRt.hdr must be at offset 0");
+_Static_assert(offsetof(KeelRtHeader, nursery_cur) == 0, "KeelRtHeader.nursery_cur must be at offset 0");
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(KeelRtHeader) == 16 && offsetof(KeelRtHeader, nursery_limit) == 8,
+               "KeelRtHeader layout on 64-bit");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(sizeof(KeelRtHeader) == 8 && offsetof(KeelRtHeader, nursery_limit) == 4,
+               "KeelRtHeader layout on 32-bit");
+#endif
+
+static inline size_t keel_rt_nursery_used(const KeelRt *rt) {
+    return rt->nursery_base ? (size_t)(rt->hdr.nursery_cur - rt->nursery_base) : 0;
+}
+
+static inline void keel_rt_sync_nursery_limit(KeelRt *rt) {
+    bool fast = rt->nursery_base != NULL &&
+                !rt->gc_stress_enabled &&
+                !rt->gc_stats_enabled &&
+                rt->prof == NULL &&
+                rt->worker_id == 0;
+    rt->hdr.nursery_limit = fast ? (rt->nursery_base + rt->nursery_cap) : rt->hdr.nursery_cur;
+}
 
 /* ============================================================================
  * Internal Cross-Module Prototypes
@@ -838,7 +920,11 @@ KeelObjSlice *keel_alloc_slice_view(KeelRt *rt, size_t buf_root, size_t start, s
 KeelObjByteBuilder *keel_alloc_byte_builder(KeelRt *rt);
 KeelObjRawBuf *keel_alloc_raw_buf(KeelRt *rt, size_t byte_len);
 KeelObjValArray *keel_alloc_val_array(KeelRt *rt, size_t cap);
+KeelObjI64Array *keel_alloc_i64_array(KeelRt *rt, size_t cap);
+KeelObjF64Array *keel_alloc_f64_array(KeelRt *rt, size_t cap);
 KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap);
+KeelObjList *keel_alloc_list_typed(KeelRt *rt, size_t initial_cap, KeelListElemKind elem_kind);
+void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root);
 KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map);
 KeelObjVariant *keel_alloc_variant0(KeelRt *rt, const char *owner, const char *tag);
 KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root);

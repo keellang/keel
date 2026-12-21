@@ -133,24 +133,52 @@ KeelObjValArray *keel_alloc_val_array(KeelRt *rt, size_t cap) {
     return a;
 }
 
-KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap) {
+KeelObjI64Array *keel_alloc_i64_array(KeelRt *rt, size_t cap) {
+    size_t sz = keel_flex_alloc_size(sizeof(KeelObjI64Array), offsetof(KeelObjI64Array, items),
+                                     cap, sizeof(int64_t), 0);
+    KeelObjI64Array *a = (KeelObjI64Array *)keel_gc_alloc_young(rt, KEEL_OBJ_I64_ARRAY, sz);
+    a->cap = cap;
+    return a;
+}
+
+KeelObjF64Array *keel_alloc_f64_array(KeelRt *rt, size_t cap) {
+    size_t sz = keel_flex_alloc_size(sizeof(KeelObjF64Array), offsetof(KeelObjF64Array, items),
+                                     cap, sizeof(uint64_t), 0);
+    KeelObjF64Array *a = (KeelObjF64Array *)keel_gc_alloc_young(rt, KEEL_OBJ_F64_ARRAY, sz);
+    a->cap = cap;
+    return a;
+}
+
+KeelObjList *keel_alloc_list_typed(KeelRt *rt, size_t initial_cap, KeelListElemKind elem_kind) {
     size_t mark = rt->temp_root_count;
     size_t r_arr = 0;
     if (initial_cap > 0) {
-        KeelObjValArray *arr = keel_alloc_val_array(rt, initial_cap);
-        r_arr = keel_gc_root_push(rt, keel_val_obj(&arr->hdr));
+        KeelObjHdr *arr = NULL;
+        if (elem_kind == KEEL_LIST_ELEM_I64) {
+            arr = &keel_alloc_i64_array(rt, initial_cap)->hdr;
+        } else if (elem_kind == KEEL_LIST_ELEM_F64) {
+            arr = &keel_alloc_f64_array(rt, initial_cap)->hdr;
+        } else {
+            arr = &keel_alloc_val_array(rt, initial_cap)->hdr;
+        }
+        r_arr = keel_gc_root_push(rt, keel_val_obj(arr));
     }
     KeelObjList *l = (KeelObjList *)keel_gc_alloc_young(rt, KEEL_OBJ_LIST, sizeof(KeelObjList));
     l->len = 0;
+    l->elem_kind = (uint8_t)elem_kind;
     if (initial_cap > 0) {
-        KeelObjValArray *arr = (KeelObjValArray *)keel_val_as_obj(rt->temp_roots[r_arr]);
+        KeelObjHdr *arr = keel_val_as_obj(rt->temp_roots[r_arr]);
         l->arr = arr;
-        keel_gc_write_barrier_obj(rt, &l->hdr, &arr->hdr);
+        keel_gc_write_barrier_obj(rt, &l->hdr, arr);
     } else {
         l->arr = NULL;
     }
     keel_gc_root_pop(rt, mark);
     return l;
+}
+
+KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap) {
+    return keel_alloc_list_typed(rt, initial_cap, KEEL_LIST_ELEM_VAL);
 }
 
 KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map) {
@@ -384,25 +412,110 @@ KeelObjFailure *keel_failure_from_messages(KeelRt *rt, size_t base_root, bool ha
  * List & Hash Table Operations
  * ============================================================================ */
 
+static void keel_list_widen_to_val_rooted(KeelRt *rt, size_t list_root, size_t min_cap) {
+    KeelObjList *l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+    size_t cur_cap = keel_list_arr_cap(l);
+    size_t new_cap = cur_cap > min_cap ? cur_cap : (min_cap > 8 ? min_cap : 8);
+    KeelObjValArray *va = keel_alloc_val_array(rt, new_cap);
+    l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+    if (l->arr && l->len > 0) {
+        for (size_t i = 0; i < l->len; i++) {
+            KeelVal it = keel_list_get(l, i);
+            va->items[i] = it;
+            keel_gc_write_barrier(rt, &va->hdr, it);
+        }
+    }
+    l->arr = &va->hdr;
+    l->elem_kind = KEEL_LIST_ELEM_VAL;
+    keel_gc_write_barrier_obj(rt, &l->hdr, &va->hdr);
+}
+
+void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root) {
+    KeelObjList *l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+    KeelVal val = rt->temp_roots[val_root];
+    if (l->arr->kind == KEEL_OBJ_I64_ARRAY) {
+        if (val.tag == KEEL_VAL_INT) {
+            ((KeelObjI64Array *)l->arr)->items[idx] = val.payload;
+            return;
+        }
+        keel_list_widen_to_val_rooted(rt, list_root, l->len);
+        l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+        val = rt->temp_roots[val_root];
+    } else if (l->arr->kind == KEEL_OBJ_F64_ARRAY) {
+        if (val.tag == KEEL_VAL_FLOAT) {
+            ((KeelObjF64Array *)l->arr)->items[idx] = (uint64_t)val.payload;
+            return;
+        }
+        keel_list_widen_to_val_rooted(rt, list_root, l->len);
+        l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+        val = rt->temp_roots[val_root];
+    }
+    KeelObjValArray *va = (KeelObjValArray *)l->arr;
+    va->items[idx] = val;
+    keel_gc_write_barrier(rt, &va->hdr, val);
+}
+
 void keel_list_push_rooted(KeelRt *rt, size_t list_root, size_t val_root) {
     KeelObjList *l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
-    size_t cap = l->arr ? l->arr->cap : 0;
+    KeelVal val = rt->temp_roots[val_root];
+    if (l->elem_kind == KEEL_LIST_ELEM_I64) {
+        if (val.tag != KEEL_VAL_INT) {
+            keel_list_widen_to_val_rooted(rt, list_root, l->len + 1);
+            l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+        } else {
+            size_t cap = keel_list_arr_cap(l);
+            if (l->len == cap) {
+                size_t new_cap = cap ? cap * 2 : 8;
+                KeelObjI64Array *na = keel_alloc_i64_array(rt, new_cap);
+                l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+                if (l->arr && l->len > 0) {
+                    memcpy(na->items, ((KeelObjI64Array *)l->arr)->items, l->len * sizeof(int64_t));
+                }
+                l->arr = &na->hdr;
+                keel_gc_write_barrier_obj(rt, &l->hdr, &na->hdr);
+            }
+            ((KeelObjI64Array *)l->arr)->items[l->len++] = rt->temp_roots[val_root].payload;
+            return;
+        }
+    } else if (l->elem_kind == KEEL_LIST_ELEM_F64) {
+        if (val.tag != KEEL_VAL_FLOAT) {
+            keel_list_widen_to_val_rooted(rt, list_root, l->len + 1);
+            l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+        } else {
+            size_t cap = keel_list_arr_cap(l);
+            if (l->len == cap) {
+                size_t new_cap = cap ? cap * 2 : 8;
+                KeelObjF64Array *na = keel_alloc_f64_array(rt, new_cap);
+                l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
+                if (l->arr && l->len > 0) {
+                    memcpy(na->items, ((KeelObjF64Array *)l->arr)->items, l->len * sizeof(uint64_t));
+                }
+                l->arr = &na->hdr;
+                keel_gc_write_barrier_obj(rt, &l->hdr, &na->hdr);
+            }
+            ((KeelObjF64Array *)l->arr)->items[l->len++] = (uint64_t)rt->temp_roots[val_root].payload;
+            return;
+        }
+    }
+    size_t cap = keel_list_arr_cap(l);
     if (l->len == cap) {
         size_t new_cap = cap ? cap * 2 : 8;
         KeelObjValArray *new_arr = keel_alloc_val_array(rt, new_cap);
         l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[list_root]);
         if (l->arr && l->len > 0) {
+            KeelObjValArray *old_arr = (KeelObjValArray *)l->arr;
             for (size_t i = 0; i < l->len; i++) {
-                new_arr->items[i] = l->arr->items[i];
+                new_arr->items[i] = old_arr->items[i];
                 keel_gc_write_barrier(rt, &new_arr->hdr, new_arr->items[i]);
             }
         }
-        l->arr = new_arr;
+        l->arr = &new_arr->hdr;
         keel_gc_write_barrier_obj(rt, &l->hdr, &new_arr->hdr);
     }
-    KeelVal val = rt->temp_roots[val_root];
-    l->arr->items[l->len++] = val;
-    keel_gc_write_barrier(rt, &l->arr->hdr, val);
+    val = rt->temp_roots[val_root];
+    KeelObjValArray *va = (KeelObjValArray *)l->arr;
+    va->items[l->len++] = val;
+    keel_gc_write_barrier(rt, &va->hdr, val);
 }
 
 KeelObjTableEntry *keel_table_bucket_head(const KeelObjTable *t, int64_t hash) {
@@ -591,7 +704,7 @@ bool keel_try_hash_sync(int64_t h, KeelVal v, int64_t *out_h, int depth) {
             KeelObjList *l = (KeelObjList *)o;
             int64_t acc = keel_fnv_word(keel_fnv_byte(h, 0x14), (int64_t)l->len);
             for (size_t i = 0; i < l->len; i++) {
-                if (!keel_try_hash_sync(acc, l->arr->items[i], &acc, depth + 1)) return false;
+                if (!keel_try_hash_sync(acc, keel_list_get(l, i), &acc, depth + 1)) return false;
             }
             *out_h = acc;
             return true;
@@ -728,8 +841,14 @@ int keel_try_equal_sync(const KeelRt *rt, bool key_mode, KeelVal a, KeelVal b, i
             KeelObjList *la = (KeelObjList *)oa;
             KeelObjList *lb = (KeelObjList *)ob;
             if (la->len != lb->len) return 0;
+            if (la->len == 0) return 1;
+            if (la->arr->kind == KEEL_OBJ_I64_ARRAY && lb->arr->kind == KEEL_OBJ_I64_ARRAY) {
+                return memcmp(((KeelObjI64Array *)la->arr)->items,
+                              ((KeelObjI64Array *)lb->arr)->items,
+                              la->len * sizeof(int64_t)) == 0 ? 1 : 0;
+            }
             for (size_t i = 0; i < la->len; i++) {
-                int r = keel_try_equal_sync(rt, key_mode, la->arr->items[i], lb->arr->items[i], depth + 1);
+                int r = keel_try_equal_sync(rt, key_mode, keel_list_get(la, i), keel_list_get(lb, i), depth + 1);
                 if (r <= 0) return r;
             }
             return 1;
@@ -1159,7 +1278,7 @@ void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v) {
             keel_sb_append_char(sb, '[');
             for (size_t i = 0; i < l->len; i++) {
                 if (i > 0) keel_sb_append_str(sb, ", ");
-                keel_sb_show_value(rt, sb, l->arr->items[i]);
+                keel_sb_show_value(rt, sb, keel_list_get(l, i));
             }
             keel_sb_append_char(sb, ']');
             return;
@@ -2070,10 +2189,11 @@ int32_t keel_rt_field_get(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t arg
             KeelObjList *list = keel_alloc_list(rt, n);
             f = (KeelObjFailure *)keel_val_as_obj(rt->temp_roots[r_f]);
             list->len = n;
+            KeelObjValArray *lva = (KeelObjValArray *)list->arr;
             for (size_t i = 0; i < n; i++) {
                 KeelVal sm = f->sup_msgs->items[i];
-                list->arr->items[i] = sm;
-                keel_gc_write_barrier(rt, &list->arr->hdr, sm);
+                lva->items[i] = sm;
+                keel_gc_write_barrier(rt, &lva->hdr, sm);
             }
             frame->hdr.slots[dst] = keel_val_obj(&list->hdr);
             keel_gc_root_pop(rt, mark);
@@ -2232,14 +2352,70 @@ int32_t keel_rt_payload(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t arg0,
 }
 
 int32_t keel_rt_list_make(KeelRt *rt, KeelFrame *frame, int32_t dst, const int32_t *args, int32_t argc) {
-    size_t n = (size_t)(argc > 0 ? argc : 0);
-    KeelObjList *l = keel_alloc_list(rt, n);
-    l->len = n;
-    for (size_t i = 0; i < n; i++) {
-        KeelVal v = frame->hdr.slots[args[i]];
-        l->arr->items[i] = v;
-        keel_gc_write_barrier(rt, &l->arr->hdr, v);
+    return keel_rt_list_make_typed(rt, frame, dst, KEEL_LAYOUT_LIST, args, argc);
+}
+
+static KeelListElemKind layout_to_list_elem_kind(int32_t layout_kind) {
+    if (layout_kind == KEEL_LAYOUT_LIST_I64 || layout_kind == KEEL_LAYOUT_MUT_LIST_I64) {
+        return KEEL_LIST_ELEM_I64;
     }
+    if (layout_kind == KEEL_LAYOUT_LIST_F64 || layout_kind == KEEL_LAYOUT_MUT_LIST_F64) {
+        return KEEL_LIST_ELEM_F64;
+    }
+    return KEEL_LIST_ELEM_VAL;
+}
+
+int32_t keel_rt_list_make_typed(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t layout_kind,
+                                const int32_t *args, int32_t argc) {
+    size_t n = (size_t)(argc > 0 ? argc : 0);
+    KeelListElemKind ek = layout_to_list_elem_kind(layout_kind);
+    KeelObjList *l = keel_alloc_list_typed(rt, n, ek);
+    if (n > 0) {
+        if (ek == KEEL_LIST_ELEM_I64) {
+            KeelObjI64Array *ia = (KeelObjI64Array *)l->arr;
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                KeelVal v = frame->hdr.slots[args[i]];
+                if (v.tag != KEEL_VAL_INT) { ok = false; break; }
+                ia->items[i] = v.payload;
+            }
+            if (ok) {
+                l->len = n;
+                frame->hdr.slots[dst] = keel_val_obj(&l->hdr);
+                return KEEL_OK;
+            }
+            size_t mark = rt->temp_root_count;
+            size_t r_l = keel_gc_root_push(rt, keel_val_obj(&l->hdr));
+            keel_list_widen_to_val_rooted(rt, r_l, n);
+            l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_l]);
+            keel_gc_root_pop(rt, mark);
+        } else if (ek == KEEL_LIST_ELEM_F64) {
+            KeelObjF64Array *fa = (KeelObjF64Array *)l->arr;
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                KeelVal v = frame->hdr.slots[args[i]];
+                if (v.tag != KEEL_VAL_FLOAT) { ok = false; break; }
+                fa->items[i] = (uint64_t)v.payload;
+            }
+            if (ok) {
+                l->len = n;
+                frame->hdr.slots[dst] = keel_val_obj(&l->hdr);
+                return KEEL_OK;
+            }
+            size_t mark = rt->temp_root_count;
+            size_t r_l = keel_gc_root_push(rt, keel_val_obj(&l->hdr));
+            keel_list_widen_to_val_rooted(rt, r_l, n);
+            l = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_l]);
+            keel_gc_root_pop(rt, mark);
+        }
+        KeelObjValArray *va = (KeelObjValArray *)l->arr;
+        for (size_t i = 0; i < n; i++) {
+            KeelVal v = frame->hdr.slots[args[i]];
+            va->items[i] = v;
+            keel_gc_write_barrier(rt, &va->hdr, v);
+        }
+    }
+    l->len = n;
     frame->hdr.slots[dst] = keel_val_obj(&l->hdr);
     return KEEL_OK;
 }
@@ -2259,7 +2435,7 @@ int32_t keel_rt_index(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t recv_sl
             if (sub.payload < 0 || (uint64_t)sub.payload >= (uint64_t)l->len) {
                 return keel_raise_panic(rt, frame, "index out of bounds", span_id);
             }
-            frame->hdr.slots[dst] = l->arr->items[(size_t)sub.payload];
+            frame->hdr.slots[dst] = keel_list_get(l, (size_t)sub.payload);
             return KEEL_OK;
         }
         KeelObjHdr *so = keel_val_as_obj(sub);
@@ -2269,14 +2445,28 @@ int32_t keel_rt_index(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t recv_sl
             if (!check_bounds(l->len, rg->start, rg->stop, rg->inclusive != 0, &start, &len)) {
                 return keel_raise_panic(rt, frame, "slice range out of bounds", span_id);
             }
-            KeelObjList *nl = keel_alloc_list(rt, len);
+            KeelListElemKind ek = (KeelListElemKind)l->elem_kind;
+            KeelObjList *nl = keel_alloc_list_typed(rt, len, ek);
             u = keel_unwrap_contents(frame->hdr.slots[recv_slot], &frozen);
             l = (KeelObjList *)keel_val_as_obj(u);
             nl->len = len;
-            for (size_t i = 0; i < len; i++) {
-                KeelVal item = l->arr->items[start + i];
-                nl->arr->items[i] = item;
-                keel_gc_write_barrier(rt, &nl->arr->hdr, item);
+            if (len > 0) {
+                if (ek == KEEL_LIST_ELEM_I64 && l->arr->kind == KEEL_OBJ_I64_ARRAY) {
+                    memcpy(((KeelObjI64Array *)nl->arr)->items,
+                           ((KeelObjI64Array *)l->arr)->items + start,
+                           len * sizeof(int64_t));
+                } else if (ek == KEEL_LIST_ELEM_F64 && l->arr->kind == KEEL_OBJ_F64_ARRAY) {
+                    memcpy(((KeelObjF64Array *)nl->arr)->items,
+                           ((KeelObjF64Array *)l->arr)->items + start,
+                           len * sizeof(uint64_t));
+                } else {
+                    KeelObjValArray *nva = (KeelObjValArray *)nl->arr;
+                    for (size_t i = 0; i < len; i++) {
+                        KeelVal item = keel_list_get(l, start + i);
+                        nva->items[i] = item;
+                        keel_gc_write_barrier(rt, &nva->hdr, item);
+                    }
+                }
             }
             frame->hdr.slots[dst] = keel_val_obj(&nl->hdr);
             return KEEL_OK;
@@ -2317,6 +2507,12 @@ static KeelVal create_inner_collection(KeelRt *rt, int32_t layout_kind) {
     case KEEL_LAYOUT_LIST:
     case KEEL_LAYOUT_MUT_LIST:
         return keel_val_obj(&keel_alloc_list(rt, 0)->hdr);
+    case KEEL_LAYOUT_LIST_I64:
+    case KEEL_LAYOUT_MUT_LIST_I64:
+        return keel_val_obj(&keel_alloc_list_typed(rt, 0, KEEL_LIST_ELEM_I64)->hdr);
+    case KEEL_LAYOUT_LIST_F64:
+    case KEEL_LAYOUT_MUT_LIST_F64:
+        return keel_val_obj(&keel_alloc_list_typed(rt, 0, KEEL_LIST_ELEM_F64)->hdr);
     case KEEL_LAYOUT_SET:
     case KEEL_LAYOUT_MUT_SET:
         return keel_val_obj(&keel_alloc_table(rt, false)->hdr);
@@ -2332,6 +2528,8 @@ static KeelVal create_inner_collection(KeelRt *rt, int32_t layout_kind) {
 
 int32_t keel_rt_collection_new(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t layout_kind) {
     bool is_mut = (layout_kind == KEEL_LAYOUT_MUT_LIST ||
+                   layout_kind == KEEL_LAYOUT_MUT_LIST_I64 ||
+                   layout_kind == KEEL_LAYOUT_MUT_LIST_F64 ||
                    layout_kind == KEEL_LAYOUT_MUT_SET ||
                    layout_kind == KEEL_LAYOUT_MUT_MAP);
     if (!is_mut) {
@@ -2385,7 +2583,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
             } else {
                 size_t mark = rt->temp_root_count;
-                size_t r_el = keel_gc_root_push(rt, l->arr->items[(size_t)idx]);
+                size_t r_el = keel_gc_root_push(rt, keel_list_get(l, (size_t)idx));
                 KeelObjVariant *some_v = keel_alloc_variant1(rt, "Option", "Some", r_el);
                 frame->hdr.slots[dst] = keel_val_obj(&some_v->hdr);
                 keel_gc_root_pop(rt, mark);
@@ -2407,8 +2605,14 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                 return KEEL_OK;
             }
-            KeelVal last = l->arr->items[--l->len];
-            l->arr->items[l->len] = keel_val_unit();
+            KeelVal last = keel_list_get(l, --l->len);
+            if (l->arr->kind == KEEL_OBJ_I64_ARRAY) {
+                ((KeelObjI64Array *)l->arr)->items[l->len] = 0;
+            } else if (l->arr->kind == KEEL_OBJ_F64_ARRAY) {
+                ((KeelObjF64Array *)l->arr)->items[l->len] = 0;
+            } else {
+                ((KeelObjValArray *)l->arr)->items[l->len] = keel_val_unit();
+            }
             bump_mut_version(recv);
             size_t mark = rt->temp_root_count;
             size_t r_el = keel_gc_root_push(rt, last);
@@ -2423,9 +2627,22 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 return keel_raise_panic(rt, frame, "index out of bounds", span_id);
             }
             KeelVal val = frame->hdr.slots[args[2]];
-            l->arr->items[(size_t)idx] = val;
-            keel_gc_write_barrier(rt, &l->arr->hdr, val);
-            bump_mut_version(recv);
+            if (l->arr->kind == KEEL_OBJ_I64_ARRAY && val.tag == KEEL_VAL_INT) {
+                ((KeelObjI64Array *)l->arr)->items[(size_t)idx] = val.payload;
+            } else if (l->arr->kind == KEEL_OBJ_F64_ARRAY && val.tag == KEEL_VAL_FLOAT) {
+                ((KeelObjF64Array *)l->arr)->items[(size_t)idx] = (uint64_t)val.payload;
+            } else if (l->arr->kind == KEEL_OBJ_VAL_ARRAY) {
+                KeelObjValArray *va = (KeelObjValArray *)l->arr;
+                va->items[(size_t)idx] = val;
+                keel_gc_write_barrier(rt, &va->hdr, val);
+            } else {
+                size_t mark = rt->temp_root_count;
+                size_t r_l = keel_gc_root_push(rt, u);
+                size_t r_v = keel_gc_root_push(rt, val);
+                keel_list_set_rooted(rt, r_l, (size_t)idx, r_v);
+                keel_gc_root_pop(rt, mark);
+            }
+            bump_mut_version(frame->hdr.slots[args[0]]);
             frame->hdr.slots[dst] = keel_val_unit();
             return KEEL_OK;
         }
@@ -2436,7 +2653,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
             }
             size_t total = 0;
             for (size_t i = 0; i < l->len; i++) {
-                KeelObjString *el = (KeelObjString *)keel_val_as_obj(l->arr->items[i]);
+                KeelObjString *el = (KeelObjString *)keel_val_as_obj(keel_list_get(l, i));
                 if (!el || el->hdr.kind != KEEL_OBJ_STRING) {
                     return keel_raise_fatal_span_id(rt, "invalid verified IR: join", span_id);
                 }
@@ -2458,7 +2675,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                     memcpy(out->data + pos, sep->data, sep->len);
                     pos += sep->len;
                 }
-                KeelObjString *el = (KeelObjString *)keel_val_as_obj(l->arr->items[i]);
+                KeelObjString *el = (KeelObjString *)keel_val_as_obj(keel_list_get(l, i));
                 if (el->len > 0) {
                     memcpy(out->data + pos, el->data, el->len);
                     pos += el->len;
@@ -2470,14 +2687,28 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
         }
         if (strcmp(op, "snapshot") == 0 && argc == 1) {
             size_t n = l->len;
-            KeelObjList *copy = keel_alloc_list(rt, n);
+            KeelListElemKind ek = (KeelListElemKind)l->elem_kind;
+            KeelObjList *copy = keel_alloc_list_typed(rt, n, ek);
             u = keel_unwrap_contents(frame->hdr.slots[args[0]], &frozen);
             l = (KeelObjList *)keel_val_as_obj(u);
             copy->len = n;
-            for (size_t i = 0; i < n; i++) {
-                KeelVal item = l->arr->items[i];
-                copy->arr->items[i] = item;
-                keel_gc_write_barrier(rt, &copy->arr->hdr, item);
+            if (n > 0) {
+                if (ek == KEEL_LIST_ELEM_I64 && l->arr->kind == KEEL_OBJ_I64_ARRAY) {
+                    memcpy(((KeelObjI64Array *)copy->arr)->items,
+                           ((KeelObjI64Array *)l->arr)->items,
+                           n * sizeof(int64_t));
+                } else if (ek == KEEL_LIST_ELEM_F64 && l->arr->kind == KEEL_OBJ_F64_ARRAY) {
+                    memcpy(((KeelObjF64Array *)copy->arr)->items,
+                           ((KeelObjF64Array *)l->arr)->items,
+                           n * sizeof(uint64_t));
+                } else {
+                    KeelObjValArray *cva = (KeelObjValArray *)copy->arr;
+                    for (size_t i = 0; i < n; i++) {
+                        KeelVal item = keel_list_get(l, i);
+                        cva->items[i] = item;
+                        keel_gc_write_barrier(rt, &cva->hdr, item);
+                    }
+                }
             }
             frame->hdr.slots[dst] = keel_val_obj(&copy->hdr);
             return KEEL_OK;

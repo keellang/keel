@@ -100,12 +100,12 @@ def verify(directory, target=None):
         raise ValueError(f"{MANIFEST} mismatch")
     info = json.loads((directory / "provenance.json").read_bytes())
     if (not isinstance(info, dict) or info.get("schema_version") != 1
-            or info.get("abi_version") != 1
+            or info.get("abi_version") != 2
             or not all(isinstance(info.get(k), str) and info[k].strip()
                        for k in ("archive_commit", "compiler_version", "llvm_version", "generation_cmd"))
             or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", info["archive_commit"])
             or not isinstance(info.get("targets"), dict) or info["targets"].keys() != TRIPLES.keys()):
-        raise ValueError("invalid v1 provenance")
+        raise ValueError("invalid v2 provenance")
     snapshot = directory / "runtime_snapshot"
     files = sorted(p.name for p in snapshot.iterdir())
     if (info.get("runtime_snapshot_files") != files or not V1_RUNTIME.issubset(files)

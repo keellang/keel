@@ -172,3 +172,34 @@ Proof.
     iMod (gc_fupd_step s1 s2 Hstep with "Hinv Hcli") as "(Hinv & Hcli & _)".
     iApply (IH with "Hinv Hcli").
 Qed.
+
+(* -------------------------------------------------------------------------- *)
+(* Theorem 5 (ABI v2 / INV-066): Scalar-Only Numeric Arrays Need Zero Barriers*)
+(* -------------------------------------------------------------------------- *)
+
+Theorem fv3a_scalar_only_array_gc_sound s owner idx n s' (φ : loc -> loc) (ns : list Z) :
+  gc_wf s ->
+  write_field_with_barrier s owner idx (GVScalar n) s' ->
+  write_barrier_needed s owner (GVScalar n) = false ∧
+  s'.(gc_remset) = s.(gc_remset) ∧
+  gc_wf s' ∧ remset_complete s' ∧ no_dangling s' ∧
+  vals_in_dom (dom s.(gc_nursery) ∪ dom s.(gc_old)) (map GVScalar ns) ∧
+  map_vals φ (map GVScalar ns) = map GVScalar ns.
+Proof.
+  intros Hwf Hw.
+  assert (Hwb : write_barrier_needed s owner (GVScalar n) = false).
+  { unfold write_barrier_needed. destruct (s.(gc_old) !! owner); reflexivity. }
+  assert (Hrem : s'.(gc_remset) = s.(gc_remset)).
+  { destruct Hw as [_ Hw].
+    destruct (s.(gc_nursery) !! owner) as [on|].
+    - rewrite Hw; reflexivity.
+    - destruct (s.(gc_old) !! owner) as [oo|]; [|contradiction].
+      cbv zeta in Hw. rewrite Hwb in Hw. rewrite Hw; reflexivity. }
+  pose proof (fv3a_write_barrier_remset_complete s owner idx (GVScalar n) s' Hwf Hw)
+    as (Hwf' & Hrc' & Hnd').
+  assert (Hdom : vals_in_dom (dom s.(gc_nursery) ∪ dom s.(gc_old)) (map GVScalar ns)).
+  { unfold vals_in_dom. induction ns as [|z zs IH]; simpl; constructor; [exact I | exact IH]. }
+  assert (Hmap : map_vals φ (map GVScalar ns) = map GVScalar ns).
+  { clear Hdom. unfold map_vals. induction ns as [|z zs IH]; simpl; [reflexivity | f_equal; exact IH]. }
+  split; [exact Hwb | split; [exact Hrem | split; [exact Hwf' | split; [exact Hrc' | split; [exact Hnd' | split; [exact Hdom | exact Hmap]]]]]].
+Qed.

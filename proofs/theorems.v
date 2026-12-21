@@ -36,6 +36,7 @@ Definition m3_fv3a_minor_gc_isomorphism := fv3a_minor_gc_isomorphism.
 Definition m3_fv3a_major_gc_soundness := fv3a_major_gc_soundness.
 Definition m3_fv3a_gc_lifecycle_soundness := fv3a_gc_lifecycle_soundness.
 Definition m3_fv3a_iris_gc_trace_soundness := @fv3a_iris_gc_trace_soundness.
+Definition v2_fv3a_scalar_only_array_gc_sound := fv3a_scalar_only_array_gc_sound.
 
 (* M3 — FV-4: Rocq Ir_validate Soundness & FV-3a Root-Map / Write-Barrier Bridge *)
 Definition m3_fv4_ssa_typing_sound := fv4_ssa_typing_sound.

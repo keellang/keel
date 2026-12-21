@@ -260,6 +260,18 @@ pub fn emit_fast_companion(out: MutList[String], f: ir.Func, info: unbox.FastFnI
                            fast_fns: Map[String, unbox.FastFnInfo]) -> Unit / Mut =
   unbox.emit_fast_companion(out, f, info, fast_fns)
 
+pub fn schema_obj_kinds(schemas: List[(String, ir.Schema)]) -> Map[String, Int] / {} =
+  Map[String, Int].build { out =>
+    schemas.for_each(pair => {
+      let (kind, _) = abi.schema_info(pair.1)
+      if kind == abi.schema_record {
+        ignore(out.insert(pair.0, abi.obj_record))
+      } else if kind == abi.schema_class {
+        ignore(out.insert(pair.0, abi.obj_class))
+      }
+    })
+  }
+
 class Emitter(
   cfg: abi.TargetConfig,
   m: meta.Meta,
@@ -275,6 +287,7 @@ class Emitter(
   ctfe_reachable: Bool,
   fast_fns: Map[String, unbox.FastFnInfo],
   reuse_sites: Map[(Int, Int), reuse.ReuseKind],
+  schema_kinds: Map[String, Int],
   mut cur_block: Int,
   mut cur_idx: Int,
   mut used_reuse: Bool
@@ -821,6 +834,132 @@ fn emit_reuse_variant(e: Emitter, dst: Int, src_slot: Int, owner: String, tag: S
   e.body.push("  store %KeelVal %rva.sv.${k}, ptr %rva.dp.${k}, align 8${e.loc}\n")
 }
 
+// ABI v2 inline bump-pointer nursery cap: `KEEL_MIN_HEAP_BYTES = 1024`, so
+// `nursery_cap / 2 >= 512`. Capping inline allocations at 512 bytes guarantees
+// `@keel_rt_alloc_young_slow` never returns an OLD-gen object, so post-alloc
+// operand stores never need write barriers.
+const inline_nursery_max_bytes: Int = 512
+
+fn emit_inline_nursery_alloc(e: Emitter, kind: Int, aligned_size: Int) -> String / Mut {
+  let k = fresh(e)
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  e.body.push("  ; keel.inline_nursery_alloc kind=${kind} size=${aligned_size}\n")
+  e.body.push("  %al.cp.${k} = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 0${e.loc}\n")
+  e.body.push("  %al.lp.${k} = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 1${e.loc}\n")
+  e.body.push("  %al.c.${k} = load ptr, ptr %al.cp.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  %al.l.${k} = load ptr, ptr %al.lp.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  %al.ci.${k} = ptrtoint ptr %al.c.${k} to ${sz_ty}${e.loc}\n")
+  e.body.push("  %al.li.${k} = ptrtoint ptr %al.l.${k} to ${sz_ty}${e.loc}\n")
+  e.body.push("  %al.rem.${k} = sub ${sz_ty} %al.li.${k}, %al.ci.${k}${e.loc}\n")
+  e.body.push("  %al.ok.${k} = icmp uge ${sz_ty} %al.rem.${k}, ${aligned_size}${e.loc}\n")
+  e.body.push("  br i1 %al.ok.${k}, label %al.fast.${k}, label %al.slow.${k}${e.loc}\nal.fast.${k}:\n")
+  e.body.push("  %al.nx.${k} = getelementptr inbounds i8, ptr %al.c.${k}, ${sz_ty} ${aligned_size}${e.loc}\n")
+  e.body.push("  store ptr %al.nx.${k}, ptr %al.cp.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  store %KeelObjHdr { i8 ${kind}, i8 0, i16 0, i32 0, ${sz_ty} ${aligned_size}, ptr null }, ptr %al.c.${k}, align 8${e.loc}\n")
+  e.body.push("  br label %al.done.${k}${e.loc}\nal.slow.${k}:\n")
+  e.body.push("  %al.sp.${k} = call ptr @keel_rt_alloc_young_slow(ptr %rt, i32 ${kind}, i32 ${aligned_size})${e.loc}\n")
+  e.body.push("  br label %al.done.${k}${e.loc}\nal.done.${k}:\n")
+  e.body.push("  %al.o.${k} = phi ptr [ %al.c.${k}, %al.fast.${k} ], [ %al.sp.${k}, %al.slow.${k} ]${e.loc}\n")
+  "%al.o.${k}"
+}
+
+fn store_obj_to_slot(e: Emitter, dst: Int, obj: String) -> Unit / Mut {
+  let k = fresh(e)
+  e.body.push("  %al.pi.${k} = ptrtoint ptr ${obj} to i64${e.loc}\n")
+  scalar_word(e, dst, abi.val_obj, "%al.pi.${k}")
+}
+
+fn emit_inline_tuple_make(e: Emitter, dst: Int, args: List[Int]) -> Bool / Mut {
+  let hdr_bytes = if e.cfg.ptr_bits == 64 { 32 } else { 24 }
+  let sz = hdr_bytes + args.len * 16
+  if sz > inline_nursery_max_bytes { return false }
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let obj = emit_inline_nursery_alloc(e, abi.obj_tuple, sz)
+  let k = fresh(e)
+  e.body.push("  %it.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1${e.loc}\n")
+  e.body.push("  store ${sz_ty} ${args.len}, ptr %it.lp.${k}, align ${ptr_align}${e.loc}\n")
+  let mut j = 0
+  while j < args.len {
+    e.body.push("  %it.sp.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${args[j]}${e.loc}\n")
+    e.body.push("  %it.v.${k}.${j} = load %KeelVal, ptr %it.sp.${k}.${j}, align 8${e.loc}\n")
+    e.body.push("  %it.dp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}${e.loc}\n")
+    e.body.push("  store %KeelVal %it.v.${k}.${j}, ptr %it.dp.${k}.${j}, align 8${e.loc}\n")
+    j = j + 1
+  }
+  store_obj_to_slot(e, dst, obj)
+  true
+}
+
+fn emit_inline_variant(e: Emitter, dst: Int, owner: String, tag: String, args: List[Int]) -> Bool / Mut {
+  let hdr_bytes = if e.cfg.ptr_bits == 64 { 48 } else { 32 }
+  let sz = hdr_bytes + args.len * 16
+  if sz > inline_nursery_max_bytes { return false }
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let owner_sym = meta.intern_string(e.m, owner)
+  let tag_sym = meta.intern_string(e.m, tag)
+  let obj = emit_inline_nursery_alloc(e, abi.obj_variant, sz)
+  let k = fresh(e)
+  e.body.push("  %iv.op.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 1${e.loc}\n")
+  e.body.push("  store ptr ${owner_sym}, ptr %iv.op.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  %iv.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2${e.loc}\n")
+  e.body.push("  store ptr ${tag_sym}, ptr %iv.tp.${k}, align ${ptr_align}${e.loc}\n")
+  e.body.push("  %iv.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 3${e.loc}\n")
+  e.body.push("  store ${sz_ty} ${args.len}, ptr %iv.lp.${k}, align ${ptr_align}${e.loc}\n")
+  let mut j = 0
+  while j < args.len {
+    e.body.push("  %iv.sp.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${args[j]}${e.loc}\n")
+    e.body.push("  %iv.v.${k}.${j} = load %KeelVal, ptr %iv.sp.${k}.${j}, align 8${e.loc}\n")
+    e.body.push("  %iv.dp.${k}.${j} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${j}${e.loc}\n")
+    e.body.push("  store %KeelVal %iv.v.${k}.${j}, ptr %iv.dp.${k}.${j}, align 8${e.loc}\n")
+    j = j + 1
+  }
+  store_obj_to_slot(e, dst, obj)
+  true
+}
+
+fn emit_inline_construct(e: Emitter, dst: Int, name: String, args: List[Int]) -> Bool / Mut {
+  let obj_kind = match e.schema_kinds.get(name) {
+    .Some(kind) => kind,
+    .None => return false
+  }
+  let hdr_bytes = if e.cfg.ptr_bits == 64 { 40 } else { 24 }
+  let sz = hdr_bytes + args.len * 16
+  if sz > inline_nursery_max_bytes { return false }
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let sid = id_operand(e, .RelocSchema(name))
+  let obj = emit_inline_nursery_alloc(e, obj_kind, sz)
+  let k = fresh(e)
+  e.body.push("  %ir.sp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 1${e.loc}\n")
+  e.body.push("  store i32 ${sid}, ptr %ir.sp.${k}, align 4${e.loc}\n")
+  e.body.push("  %ir.lp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 2${e.loc}\n")
+  e.body.push("  store ${sz_ty} ${args.len}, ptr %ir.lp.${k}, align ${ptr_align}${e.loc}\n")
+  let mut j = 0
+  while j < args.len {
+    e.body.push("  %ir.vp.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${args[j]}${e.loc}\n")
+    e.body.push("  %ir.v.${k}.${j} = load %KeelVal, ptr %ir.vp.${k}.${j}, align 8${e.loc}\n")
+    e.body.push("  %ir.dp.${k}.${j} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${j}${e.loc}\n")
+    e.body.push("  store %KeelVal %ir.v.${k}.${j}, ptr %ir.dp.${k}.${j}, align 8${e.loc}\n")
+    j = j + 1
+  }
+  store_obj_to_slot(e, dst, obj)
+  true
+}
+
+fn emit_inline_cell_new(e: Emitter, dst: Int, val_slot: Int) -> Unit / Mut {
+  let sz = if e.cfg.ptr_bits == 64 { 40 } else { 32 }
+  let obj = emit_inline_nursery_alloc(e, abi.obj_cell, sz)
+  let k = fresh(e)
+  e.body.push("  %ic.sp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${val_slot}${e.loc}\n")
+  e.body.push("  %ic.v.${k} = load %KeelVal, ptr %ic.sp.${k}, align 8${e.loc}\n")
+  e.body.push("  %ic.dp.${k} = getelementptr inbounds %KeelObjCell, ptr ${obj}, i32 0, i32 1${e.loc}\n")
+  e.body.push("  store %KeelVal %ic.v.${k}, ptr %ic.dp.${k}, align 8${e.loc}\n")
+  store_obj_to_slot(e, dst, obj)
+}
+
 fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
   locate(e, ins.at)
   let inline = inline_instr(e, ins)
@@ -873,9 +1012,13 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .IntOp(op) => sync_op(e, "int_op", dst, op, a, span),
     .SimdOp(op) => call_sym(e, "keel_simd_op", dst, "${named_args(e, op, a)}, i32 ${span}", .None),
     .StringOp(op) => sync_op(e, "str_op", dst, op, a, span),
-    .TupleMake => sync(e, "tuple_make", dst, slots(e, a)),
+    .TupleMake => if !emit_inline_tuple_make(e, dst, a) {
+      sync(e, "tuple_make", dst, slots(e, a))
+    },
     .TupleGet(i) => sync(e, "tuple_get", dst, ", i32 ${a[0]}, i32 ${i}"),
-    .Construct(name) => sync(e, "construct", dst, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}"),
+    .Construct(name) => if !emit_inline_construct(e, dst, name, a) {
+      sync(e, "construct", dst, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}")
+    },
     .FieldGet(field) => sync(e, "field_get", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
     .FieldSet(field) => sync(e, "field_set", dst, ", i32 ${a[0]}, i32 ${a[1]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}"),
     .Copy(names) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
@@ -889,14 +1032,21 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .Variant(owner, tag) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
       .Some(.ReuseVariant(src_slot, exact_old, dead_slots)) =>
         emit_reuse_variant(e, dst, src_slot, owner, tag, a, exact_old, dead_slots),
-      _ => {
+      _ => if !emit_inline_variant(e, dst, owner, tag, a) {
         let owner_sym = meta.intern_string(e.m, owner)
         sync(e, "variant", dst, ", ptr ${owner_sym}${named_args(e, tag, a)}")
       }
     },
     .TagIs(tag) => sync(e, "tag_is", dst, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, tag)}"),
     .Payload(i) => sync(e, "payload", dst, ", i32 ${a[0]}, i32 ${i}"),
-    .ListMake => sync(e, "list_make", dst, slots(e, a)),
+    .ListMake => {
+      let layout = abi.layout_of_ty(ins.ty)
+      if layout != abi.layout_list {
+        sync(e, "list_make_typed", dst, ", i32 ${layout}${slots(e, a)}")
+      } else {
+        sync(e, "list_make", dst, slots(e, a))
+      }
+    },
     .Index => sync(e, "index", dst, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}"),
     .CollectionNew => sync(e, "collection_new", dst, ", i32 ${abi.layout_of_ty(ins.ty)}"),
     .CollectionOp(op) => call_resumable(e, bi, ii, "collection_op", dst, named_args(e, op, a), span),
@@ -908,7 +1058,7 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .BuilderFreeze => sync(e, "builder_freeze", dst, ", i32 ${a[0]}"),
     .SliceBorrow => sync(e, "slice_borrow", dst, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}"),
     .SliceOp(op) => sync_op(e, "slice_op", dst, op, a, span),
-    .CellNew => sync(e, "cell_new", dst, ", i32 ${a[0]}"),
+    .CellNew => emit_inline_cell_new(e, dst, a[0]),
     .CellGet => sync(e, "cell_get", dst, ", i32 ${a[0]}"),
     .CellSet => sync(e, "cell_set", dst, ", i32 ${a[0]}, i32 ${a[1]}"),
     .ClosureMake(name) => sync(e, "closure_make", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}"),
@@ -1341,12 +1491,85 @@ fn emit_unbox_scalar_op(e: Emitter, plan: unbox.UnboxPlan,
   }
 }
 
+fn try_emit_unbox_list_index(e: Emitter, plan: unbox.UnboxPlan,
+                             regs: MutMap[Int, String], ins: ir.Instr) -> Bool / Mut {
+  match ins.op {
+    .Index if ins.args.len == 2 => unit,
+    _ => return false
+  }
+  let lst_slot = ins.args[0]
+  let idx_slot = ins.args[1]
+  if !unbox.slot_is_in(e.slot_types, idx_slot, ir.IrTy.TInt) { return false }
+  let elem_ty = match e.slot_types.get(lst_slot) {
+    .Some(.TList(.TInt)) if ins.ty == ir.IrTy.TInt => ir.IrTy.TInt,
+    .Some(.TList(.TFloat)) if ins.ty == ir.IrTy.TFloat => ir.IrTy.TFloat,
+    _ => return false
+  }
+  let is_f64 = elem_ty == ir.IrTy.TFloat
+  let want_kind = if is_f64 { abi.obj_f64_array } else { abi.obj_i64_array }
+  let res_ty = if is_f64 { "double" } else { "i64" }
+  let ptr_align = e.cfg.ptr_bits / 8
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let k = fresh(e)
+  let idx = unbox_read(e, regs, idx_slot, .TInt)
+  e.body.push("  ; keel.inline_list_index elem=${if is_f64 { "f64" } else { "i64" }}\n")
+  e.body.push("  %li.lp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${lst_slot}\n")
+  e.body.push("  %li.lv.${k} = load %KeelVal, ptr %li.lp.${k}, align 8\n")
+  e.body.push("  %li.raw.${k} = extractvalue %KeelVal %li.lv.${k}, 1\n")
+  e.body.push("  %li.obj.${k} = inttoptr i64 %li.raw.${k} to ptr\n")
+  e.body.push("  %li.lenp.${k} = getelementptr inbounds %KeelObjList, ptr %li.obj.${k}, i32 0, i32 1\n")
+  e.body.push("  %li.len.${k} = load ${sz_ty}, ptr %li.lenp.${k}, align ${ptr_align}\n")
+  let len64 = if e.cfg.ptr_bits == 64 {
+    "%li.len.${k}"
+  } else {
+    e.body.push("  %li.len64.${k} = zext i32 %li.len.${k} to i64\n")
+    "%li.len64.${k}"
+  }
+  e.body.push("  %li.inb.${k} = icmp ult i64 ${idx}, ${len64}\n")
+  e.body.push("  br i1 %li.inb.${k}, label %li.chk.${k}, label %li.slow.${k}\nli.chk.${k}:\n")
+  e.body.push("  %li.arrp.${k} = getelementptr inbounds %KeelObjList, ptr %li.obj.${k}, i32 0, i32 2\n")
+  e.body.push("  %li.arr.${k} = load ptr, ptr %li.arrp.${k}, align ${ptr_align}\n")
+  e.body.push("  %li.nn.${k} = icmp ne ptr %li.arr.${k}, null\n")
+  e.body.push("  br i1 %li.nn.${k}, label %li.kind.${k}, label %li.slow.${k}\nli.kind.${k}:\n")
+  e.body.push("  %li.kp.${k} = getelementptr inbounds %KeelObjHdr, ptr %li.arr.${k}, i32 0, i32 0\n")
+  e.body.push("  %li.kv.${k} = load i8, ptr %li.kp.${k}, align 1\n")
+  e.body.push("  %li.kok.${k} = icmp eq i8 %li.kv.${k}, ${want_kind}\n")
+  e.body.push("  br i1 %li.kok.${k}, label %li.fast.${k}, label %li.slow.${k}\nli.fast.${k}:\n")
+  let idx_sz = if e.cfg.ptr_bits == 64 {
+    idx
+  } else {
+    e.body.push("  %li.idx32.${k} = trunc i64 ${idx} to i32\n")
+    "%li.idx32.${k}"
+  }
+  e.body.push("  %li.ep.${k} = getelementptr inbounds %KeelObjI64Array, ptr %li.arr.${k}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n")
+  e.body.push("  %li.w.${k} = load i64, ptr %li.ep.${k}, align 8\n")
+  let fval = if is_f64 {
+    e.body.push("  %li.fv.${k} = bitcast i64 %li.w.${k} to double\n")
+    "%li.fv.${k}"
+  } else {
+    "%li.w.${k}"
+  }
+  e.body.push("  br label %li.join.${k}\nli.slow.${k}:\n")
+  box_scalar_to_slot(e, idx_slot, .TInt, idx)
+  let sp = span_operand(e, ins.at)
+  e.body.push("  %li.rc.${k} = call i32 @keel_rt_index(ptr %rt, ptr %frame, i32 ${ins.dst}, i32 ${lst_slot}, i32 ${idx_slot}, i32 ${sp})\n")
+  checked(e, "%li.rc.${k}", "li.scont.${k}")
+  let sval = unbox_from_slot(e, ins.dst, elem_ty)
+  e.body.push("  br label %li.join.${k}\nli.join.${k}:\n")
+  e.body.push("  %li.res.${k} = phi ${res_ty} [ ${fval}, %li.fast.${k} ], [ ${sval}, %li.scont.${k} ]\n")
+  unbox_bind(e, plan, regs, ins.dst, elem_ty, "%li.res.${k}")
+  true
+}
+
 fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
                     regs: MutMap[Int, String], cell_regs: MutMap[Int, String],
                     bail_edges: MutList[(String, String)],
                     bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
   if inline_instr(e, ins) || is_simd_binary_eq(e.slot_types, ins) || simd.unbox_simd_op_ok(e.slot_types, ins, true) {
     emit_unbox_scalar_op(e, plan, regs, cell_regs, ins)
+    return unit
+  }
+  if try_emit_unbox_list_index(e, plan, regs, ins) {
     return unit
   }
   match (ins.op, unbox.is_fast_call(e.slot_types, false, e.fast_fns, ins)) {
@@ -1410,9 +1633,13 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .IntOp(op) => unbox_rt_call(e, plan, regs, bail_edges, "int_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
     .SimdOp(op) => unbox_sym_call(e, plan, regs, bail_edges, "keel_simd_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
     .StringOp(op) => unbox_rt_call(e, plan, regs, bail_edges, "str_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
-    .TupleMake => unbox_rt_call(e, plan, regs, bail_edges, "tuple_make", dst, dty, slots(e, a), .None),
+    .TupleMake => if !emit_inline_tuple_make(e, dst, a) {
+      unbox_rt_call(e, plan, regs, bail_edges, "tuple_make", dst, dty, slots(e, a), .None)
+    },
     .TupleGet(i) => unbox_rt_call(e, plan, regs, bail_edges, "tuple_get", dst, dty, ", i32 ${a[0]}, i32 ${i}", .None),
-    .Construct(name) => unbox_rt_call(e, plan, regs, bail_edges, "construct", dst, dty, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}", .None),
+    .Construct(name) => if !emit_inline_construct(e, dst, name, a) {
+      unbox_rt_call(e, plan, regs, bail_edges, "construct", dst, dty, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}", .None)
+    },
     .FieldGet(field) => unbox_rt_call(e, plan, regs, bail_edges, "field_get", dst, dty, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}", .None),
     .FieldSet(field) => unbox_rt_call(e, plan, regs, bail_edges, "field_set", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}", .None),
     .Copy(names) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
@@ -1426,14 +1653,21 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .Variant(owner, tag) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
       .Some(.ReuseVariant(src_slot, exact_old_arity, dead_slots)) =>
         emit_reuse_variant(e, dst, src_slot, owner, tag, a, exact_old_arity, dead_slots),
-      _ => {
+      _ => if !emit_inline_variant(e, dst, owner, tag, a) {
         let owner_sym = meta.intern_string(e.m, owner)
         unbox_rt_call(e, plan, regs, bail_edges, "variant", dst, dty, ", ptr ${owner_sym}${named_args(e, tag, a)}", .None)
       }
     },
     .TagIs(tag) => unbox_rt_call(e, plan, regs, bail_edges, "tag_is", dst, dty, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, tag)}", .None),
     .Payload(i) => unbox_rt_call(e, plan, regs, bail_edges, "payload", dst, dty, ", i32 ${a[0]}, i32 ${i}", .None),
-    .ListMake => unbox_rt_call(e, plan, regs, bail_edges, "list_make", dst, dty, slots(e, a), .None),
+    .ListMake => {
+      let layout = abi.layout_of_ty(ins.ty)
+      if layout != abi.layout_list {
+        unbox_rt_call(e, plan, regs, bail_edges, "list_make_typed", dst, dty, ", i32 ${layout}${slots(e, a)}", .None)
+      } else {
+        unbox_rt_call(e, plan, regs, bail_edges, "list_make", dst, dty, slots(e, a), .None)
+      }
+    },
     .Index => unbox_rt_call(e, plan, regs, bail_edges, "index", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}", .None),
     .CollectionNew => unbox_rt_call(e, plan, regs, bail_edges, "collection_new", dst, dty, ", i32 ${abi.layout_of_ty(ins.ty)}", .None),
     .CollectionOp(op) => unbox_rt_resumable(e, plan, regs, bail_edges, bi, ii, "collection_op", dst, dty, named_args(e, op, a), span),
@@ -1445,7 +1679,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .BuilderFreeze => unbox_rt_call(e, plan, regs, bail_edges, "builder_freeze", dst, dty, ", i32 ${a[0]}", .None),
     .SliceBorrow => unbox_rt_call(e, plan, regs, bail_edges, "slice_borrow", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}, i32 ${span}", .None),
     .SliceOp(op) => unbox_rt_call(e, plan, regs, bail_edges, "slice_op", dst, dty, "${named_args(e, op, a)}, i32 ${span}", .None),
-    .CellNew => unbox_rt_call(e, plan, regs, bail_edges, "cell_new", dst, dty, ", i32 ${a[0]}", .None),
+    .CellNew => emit_inline_cell_new(e, dst, a[0]),
     .CellGet => unbox_rt_call(e, plan, regs, bail_edges, "cell_get", dst, dty, ", i32 ${a[0]}", .None),
     .CellSet => unbox_rt_call(e, plan, regs, bail_edges, "cell_set", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}", .None),
     .ClosureMake(name) => unbox_rt_call(e, plan, regs, bail_edges, "closure_make", dst, dty, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", .None),
@@ -1600,11 +1834,12 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   }
 }
 
-pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+pub fn emit_func_with_schemas(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
              resolver: Option[UnitResolver], ctfe_reachable: Bool,
              fast_fns: Map[String, unbox.FastFnInfo],
-             reuse_plan: reuse.FuncReusePlan) -> (meta.FnMeta, Bool) / Mut {
+             reuse_plan: reuse.FuncReusePlan,
+             schema_kinds: Map[String, Int]) -> (meta.FnMeta, Bool) / Mut {
   let (linkage, symbol) = match resolver {
     .None => ("internal", "keel_fn_${id}"),
     .Some(r) => (r.linkage, r.symbol)
@@ -1627,7 +1862,7 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
   match plan.mode {
     .InPlaceUnbox => {
       let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                      resolver, .None, "", false, fast_fns, reuse_plan.sites, 0, 0, false)
+                      resolver, .None, "", false, fast_fns, reuse_plan.sites, schema_kinds, 0, 0, false)
       emit_unbox_blocks(e, f, plan, entry)
       let fn_out = MutList[String].new()
       fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1650,7 +1885,7 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
   }
 
   let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                  resolver, scope, "", ctfe_reachable, fast_fns, reuse_plan.sites, 0, 0, false)
+                  resolver, scope, "", ctfe_reachable, fast_fns, reuse_plan.sites, schema_kinds, 0, 0, false)
   let spans = term_spans(f)
   let mut bi = 0
   while bi < f.blocks.len {
@@ -1718,7 +1953,7 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
   match plan.mode {
     .CompanionUnbox(_) => {
       let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                       resolver, .None, "", false, fast_fns, reuse_plan.sites, 0, 0, false)
+                       resolver, .None, "", false, fast_fns, reuse_plan.sites, schema_kinds, 0, 0, false)
       emit_unbox_blocks(ue, f, plan, entry)
       if ue.used_reuse { used_reuse = true }
       let u_out = MutList[String].new()
@@ -1738,6 +1973,14 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
 
   (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), used_reuse)
 }
+
+pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+             id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
+             resolver: Option[UnitResolver], ctfe_reachable: Bool,
+             fast_fns: Map[String, unbox.FastFnInfo],
+             reuse_plan: reuse.FuncReusePlan) -> (meta.FnMeta, Bool) / Mut =
+  emit_func_with_schemas(out, cfg, m, id, f, dbg, resolver, ctfe_reachable, fast_fns, reuse_plan,
+                         Map[String, Int].build { _ => unit })
 
 pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
@@ -1790,10 +2033,11 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
     .Some(info) => emit_fast_companion(code, f, info, fast_fns),
     .None => unit
   })
+  let skinds = schema_obj_kinds(p.schemas)
   let mut any_reuse = false
   p.functions.for_each(f => {
     let rplan = if opt_reuse { reuse.analyze_func(p.schemas, f) } else { reuse.empty_plan() }
-    let (fm, used_r) = emit_func_with_reuse(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, rplan)
+    let (fm, used_r) = emit_func_with_schemas(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, rplan, skinds)
     if used_r { any_reuse = true }
     fns.push(fm)
   })
