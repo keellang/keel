@@ -2165,6 +2165,389 @@ static void test_fip_reuse_gc_torture(void) {
     keel_rt_destroy(rt);
 }
 
+static void par_test_set_env(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v && v[0]) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+/* Reference sequential canonical split_at(count/2) reduction for non-associative check */
+static int64_t ref_nonassoc_reduce(const int64_t *arr, int32_t start, int32_t count) {
+    if (count == 1) return arr[start];
+    int32_t half = count / 2;
+    int64_t l = ref_nonassoc_reduce(arr, start, half);
+    int64_t r = ref_nonassoc_reduce(arr, start + half, count - half);
+    return l * 131 - r + 7;
+}
+
+/* fn 0: map_gc_cb(prefix_str=0, x=1) -> (String, Int) while churning BOTH nursery AND worker old-gen */
+static int32_t fn_par_map_gc_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_tick(rt, f, 0);
+    if (st != KEEL_OK) return st;
+    int64_t x = f->hdr.slots[1].payload;
+    /* Allocate a 900-byte string held in slot[5] while filling a 4 KiB nursery so slot[5]
+     * gets promoted to w_rt.old_head, then overwrite slot[5] so w_rt's major GC marks & sweeps it! */
+    int rounds = rt->gc_stress_enabled ? 2 : 3;
+    char big[900];
+    memset(big, 'A' + (int)(x & 15), sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    for (int r = 0; r < rounds; r++) {
+        big[0] = (char)('0' + r);
+        keel_rt_lit_str(rt, f, 5, big, (int32_t)(sizeof(big) - 1));
+        int inner = rt->gc_stress_enabled ? 1 : 6;
+        for (int i = 0; i < inner; i++) {
+            keel_rt_lit_str(rt, f, 2, big, 700);
+            f->hdr.slots[3] = keel_val_int(x + i);
+            int32_t targs[2] = { 2, 3 };
+            keel_rt_tuple_make(rt, f, 4, targs, 2);
+        }
+    }
+    f->hdr.slots[5] = keel_val_unit(); /* drop promoted old-gen string so worker major GC sweeps it */
+    KeelObjString *pfx = (KeelObjString *)keel_val_as_obj(f->hdr.slots[0]);
+    char rbuf[80];
+    int rn = snprintf(rbuf, sizeof(rbuf), "%s:%lld", pfx ? pfx->data : "?", (long long)(x * 3 + 1));
+    keel_rt_lit_str(rt, f, 2, rbuf, rn);
+    f->hdr.slots[3] = keel_val_int(x * x + 5);
+    int32_t out_args[2] = { 2, 3 };
+    keel_rt_tuple_make(rt, f, 4, out_args, 2);
+    f->hdr.result = f->hdr.slots[4];
+    return KEEL_STEP_DONE;
+}
+
+/* fn 1: reduce_nonassoc_cb(a=0, b=1) -> a * 131 - b + 7 (allocating transient garbage) */
+static int32_t fn_par_reduce_nonassoc_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t st = keel_rt_tick(rt, f, 0);
+    if (st != KEEL_OK) return st;
+    keel_rt_lit_str(rt, f, 2, "reduce-node-garbage-0123456789abcdef", 36);
+    int64_t a = f->hdr.slots[0].payload;
+    int64_t b = f->hdr.slots[1].payload;
+    f->hdr.result = keel_val_int(a * 131 - b + 7);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 2: mutex_get_cb(x=0, guard=1) -> guard.get() + x */
+static int32_t fn_par_mutex_get_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t gargs[1] = { 1 };
+    int32_t st = keel_rt_mutex_op(rt, f, 2, "get", gargs, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_int(f->hdr.slots[2].payload + f->hdr.slots[0].payload);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 3: mutex_atom_worker(mutex=0, atom=1, x=2) -> m.with_lock(g => g.get() + x) + atom.load() */
+static int32_t fn_par_mutex_atom_worker(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t caps[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 2, caps, 1);
+        int32_t wargs[2] = { 0, 3 };
+        st = keel_rt_mutex_op(rt, f, 4, "with_lock", wargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t aargs[1] = { 1 };
+        st = keel_rt_atomic_op(rt, f, 5, "load", aargs, 1, 0);
+        if (st != KEEL_OK) return st;
+        f->hdr.result = keel_val_int(f->hdr.slots[4].payload + f->hdr.slots[5].payload);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 4: mutex_reentrant_inner(mutex=0, guard=1) -> tries m.with_lock again on SAME worker! */
+static int32_t fn_par_mutex_reentrant_inner(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[2] = keel_val_int(0);
+        int32_t caps[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 2, caps, 1);
+        int32_t wargs[2] = { 0, 3 };
+        st = keel_rt_mutex_op(rt, f, 4, "with_lock", wargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = f->hdr.slots[4];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 5: mutex_reentrant_worker(mutex=0, x=1) -> panics on x == 0 via same-worker re-entrancy */
+static int32_t fn_par_mutex_reentrant_worker(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        if (f->hdr.slots[1].payload == 0) {
+            int32_t caps[1] = { 0 };
+            keel_rt_closure_make(rt, f, 2, 4, caps, 1);
+            int32_t wargs[2] = { 0, 2 };
+            st = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        } else {
+            int32_t caps[1] = { 1 };
+            keel_rt_closure_make(rt, f, 2, 2, caps, 1);
+            int32_t wargs[2] = { 0, 2 };
+            st = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    }
+    case 1:
+        f->hdr.result = f->hdr.slots[3];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+/* fn 6: map_multi_panic_cb(x=0) -> panics at indices 37, 38, 53, 91, 125 */
+static int32_t fn_par_map_multi_panic_cb(KeelRt *rt, KeelFrame *f) {
+    int64_t x = f->hdr.slots[0].payload;
+    if (x == 37 || x == 38 || x == 53 || x == 91 || x == 125) {
+        char pbuf[32];
+        int n = snprintf(pbuf, sizeof(pbuf), "map-boom-%lld", (long long)x);
+        keel_rt_lit_str(rt, f, 1, pbuf, n);
+        return keel_rt_panic(rt, f, 1, 1);
+    }
+    f->hdr.result = keel_val_int(x + 1);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 7: reduce_postorder_panic_cb(a=0, b=1) ->
+ * For 0..127 (L=32 leaves of 4 elements each: leaf0=[0..3]->sum 6, leaf1=[4..7]->sum 22,
+ * combine(leaf0, leaf1) sees (6, 22) -> panics "combine-0-1", while leaf2=[8..11] panics
+ * "leaf-2-boom" on (8, 9)! Leftmost-postorder MUST pick "combine-0-1" over "leaf-2-boom"! */
+static int32_t fn_par_reduce_postorder_panic_cb(KeelRt *rt, KeelFrame *f) {
+    int64_t a = f->hdr.slots[0].payload;
+    int64_t b = f->hdr.slots[1].payload;
+    if (a == 6 && b == 22) {
+        keel_rt_lit_str(rt, f, 2, "combine-0-1", 11);
+        return keel_rt_panic(rt, f, 2, 1);
+    }
+    if (a == 8 && b == 9) {
+        keel_rt_lit_str(rt, f, 2, "leaf-2-boom", 11);
+        return keel_rt_panic(rt, f, 2, 1);
+    }
+    f->hdr.result = keel_val_int(a + b);
+    return KEEL_STEP_DONE;
+}
+
+/* fn 8: driver_main() exercising all multi-core fork-join scenarios */
+static int32_t fn_par_driver_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    int32_t n_map = rt->gc_stress_enabled ? 80 : 600;
+    int32_t n_red = rt->gc_stress_enabled ? 75 : 257;
+    int32_t n_mtx = rt->gc_stress_enabled ? 80 : 256;
+
+    switch (f->hdr.pc) {
+    case 0: {
+        /* 1. Build input list [0 .. n_map-1] and run multi-core par.map with small worker heaps */
+        KeelObjList *in_l = keel_alloc_list(rt, (size_t)n_map);
+        in_l->len = (size_t)n_map;
+        for (int32_t i = 0; i < n_map; i++) {
+            in_l->arr->items[i] = keel_val_int(i);
+        }
+        f->hdr.slots[0] = keel_val_obj(&in_l->hdr);
+        keel_rt_lit_str(rt, f, 1, "tag", 3);
+        int32_t caps[1] = { 1 };
+        keel_rt_closure_make(rt, f, 2, 0, caps, 1);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        KeelObjList *out_l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(out_l && out_l->hdr.kind == KEEL_OBJ_LIST && (int32_t)out_l->len == n_map,
+              "par.map output list len");
+        CHECK(rt->gc_stats.minor_gcs >= 50, "par.map triggered >= 50 worker minor GCs");
+        if (!rt->gc_stress_enabled) {
+            CHECK(rt->gc_stats.major_gcs >= 50, "par.map triggered >= 50 worker major GCs");
+            CHECK(rt->gc_stats.major_swept_objs >= 50, "par.map swept >= 50 tenured worker old-gen objects");
+        }
+        /* Run a full parent major GC AFTER splicing worker old_head lists! */
+        keel_gc_major(rt);
+        out_l = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        for (int32_t i = 0; i < n_map; i++) {
+            KeelObjTuple *tup = (KeelObjTuple *)keel_val_as_obj(out_l->arr->items[i]);
+            CHECK(tup && tup->hdr.kind == KEEL_OBJ_TUPLE && tup->len == 2, "par.map tuple kind");
+            CHECK(tup->hdr.reserved == 0, "spliced worker tuple reserved cleared to 0");
+            KeelObjString *s = (KeelObjString *)keel_val_as_obj(tup->items[0]);
+            char want[64];
+            snprintf(want, sizeof(want), "tag:%lld", (long long)(i * 3 + 1));
+            CHECK(s && s->hdr.reserved == 0 && strcmp(s->data, want) == 0, "par.map tuple string exact");
+            CHECK(tup->items[1].payload == (int64_t)i * i + 5, "par.map tuple int exact");
+        }
+
+        /* 2. Non-associative par.reduce over odd size n_red (75 or 257) */
+        KeelObjList *rl = keel_alloc_list(rt, (size_t)n_red);
+        rl->len = (size_t)n_red;
+        for (int32_t i = 0; i < n_red; i++) {
+            rl->arr->items[i] = keel_val_int((i * 17) ^ 5);
+        }
+        f->hdr.slots[0] = keel_val_obj(&rl->hdr);
+        keel_rt_closure_make(rt, f, 2, 1, NULL, 0);
+        st = keel_rt_par_reduce(rt, f, 3, 0, 2, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        int64_t ref_arr[300];
+        for (int32_t i = 0; i < n_red; i++) ref_arr[i] = (i * 17) ^ 5;
+        int64_t want_red = ref_nonassoc_reduce(ref_arr, 0, n_red);
+        CHECK(keel_rt_tag_eq(f, 3, "Some") == 1, "par.reduce Some");
+        keel_rt_payload(rt, f, 4, 3, 0);
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_INT && f->hdr.slots[4].payload == want_red,
+              "par.reduce exact non-associative binary bracket parity");
+
+        /* 3. Concurrent Mutex.with_lock { g => g.get() } + Atomic.load() across workers */
+        KeelObjList *ml = keel_alloc_list(rt, (size_t)n_mtx);
+        ml->len = (size_t)n_mtx;
+        for (int32_t i = 0; i < n_mtx; i++) ml->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&ml->hdr);
+        f->hdr.slots[1] = keel_val_int(1000);
+        int32_t mnew[1] = { 1 };
+        keel_rt_mutex_op(rt, f, 5, "new", mnew, 1, 0, 3);
+        f->hdr.slots[1] = keel_val_int(77);
+        keel_rt_atomic_op(rt, f, 6, "new", mnew, 1, 0);
+        int32_t mcaps[2] = { 5, 6 };
+        keel_rt_closure_make(rt, f, 2, 3, mcaps, 2);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        KeelObjList *out_m = (KeelObjList *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(out_m && (int32_t)out_m->len == n_mtx, "mutex+atomic par.map len");
+        for (int32_t i = 0; i < n_mtx; i++) {
+            CHECK(out_m->arr->items[i].payload == 1077 + i, "mutex+atomic par.map value");
+        }
+
+        /* 4. Same-worker Mutex re-entrancy inside parallel par.map MUST panic "mutex already locked" */
+        keel_rt_recover_enter(rt, f, 9, 5, 7);
+        int32_t rcaps[1] = { 5 };
+        keel_rt_closure_make(rt, f, 2, 5, rcaps, 1);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4:
+        CHECK(false, "re-entrant mutex inside par.map must panic");
+        return KEEL_STEP_DONE;
+    case 5: {
+        keel_rt_field_get(rt, f, 8, 7, "primary", 0);
+        KeelObjString *pmsg = (KeelObjString *)keel_val_as_obj(f->hdr.slots[8]);
+        CHECK(pmsg && strcmp(pmsg->data, "mutex already locked") == 0,
+              "same-worker mutex re-entrancy panicked 'mutex already locked'");
+
+        /* 5. Canonical first-index panic propagation in par.map (indices 37, 38, 53, 91, 125) */
+        KeelObjList *pl = keel_alloc_list(rt, 160);
+        pl->len = 160;
+        for (int32_t i = 0; i < 160; i++) pl->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&pl->hdr);
+        keel_rt_recover_enter(rt, f, 9, 7, 7);
+        keel_rt_closure_make(rt, f, 2, 6, NULL, 0);
+        st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 6);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 6:
+        CHECK(false, "multi-panic par.map must panic");
+        return KEEL_STEP_DONE;
+    case 7: {
+        KeelObjFailure *fo = (KeelObjFailure *)keel_val_as_obj(f->hdr.slots[7]);
+        CHECK(fo && fo->primary && strcmp(fo->primary->data, "map-boom-37") == 0,
+              "par.map selected deterministic earliest failing index 37");
+        CHECK(fo->bt_len >= 2 && fo->bt_frames != NULL,
+              "par.map failure captured worker + parent backtrace frames");
+        const KeelBtFrame *bt = (const KeelBtFrame *)(const void *)fo->bt_frames->data;
+        CHECK(strcmp(bt[0].fn_name, "map_multi_panic_cb") == 0 &&
+              strcmp(bt[1].fn_name, "main") == 0,
+              "par.map backtrace stitches worker callback -> parent caller");
+
+        /* 6. Leftmost-postorder par.reduce combine(leaf0, leaf1) panic vs leaf2 panic */
+        KeelObjList *rl2 = keel_alloc_list(rt, 128);
+        rl2->len = 128;
+        for (int32_t i = 0; i < 128; i++) rl2->arr->items[i] = keel_val_int(i);
+        f->hdr.slots[0] = keel_val_obj(&rl2->hdr);
+        keel_rt_recover_enter(rt, f, 9, 9, 7);
+        keel_rt_closure_make(rt, f, 2, 7, NULL, 0);
+        st = keel_rt_par_reduce(rt, f, 3, 0, 2, 0, 8);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 8:
+        CHECK(false, "postorder par.reduce must panic");
+        return KEEL_STEP_DONE;
+    case 9: {
+        KeelObjFailure *fo2 = (KeelObjFailure *)keel_val_as_obj(f->hdr.slots[7]);
+        CHECK(fo2 && fo2->primary && strcmp(fo2->primary->data, "combine-0-1") == 0,
+              "par.reduce selected combine(leaf0, leaf1) over leaf2 in leftmost-postorder");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_disentangled_par_multicore(void) {
+    static const KeelSpan spans[] = {
+        { "par_smoke.keel", 0, 10, 1, 1 },
+        { "par_smoke.keel", 20, 30, 5, 3 }
+    };
+    static const int32_t p2[2] = { 0, 1 };
+    static const int32_t p3[3] = { 0, 1, 2 };
+    static const int32_t p1[1] = { 0 };
+    static const KeelFnDesc fns[] = {
+        { "map_gc_cb",             fn_par_map_gc_cb,                 2, p2, 6, 0 },
+        { "reduce_nonassoc_cb",    fn_par_reduce_nonassoc_cb,        2, p2, 4, 0 },
+        { "mutex_get_cb",          fn_par_mutex_get_cb,              2, p2, 4, 0 },
+        { "mutex_atom_worker",     fn_par_mutex_atom_worker,         3, p3, 7, 0 },
+        { "mutex_reentrant_inner", fn_par_mutex_reentrant_inner,     2, p2, 6, 0 },
+        { "mutex_reentrant_wk",    fn_par_mutex_reentrant_worker,    2, p2, 5, 0 },
+        { "map_multi_panic_cb",    fn_par_map_multi_panic_cb,        1, p1, 3, 0 },
+        { "reduce_postorder_cb",   fn_par_reduce_postorder_panic_cb, 2, p2, 4, 0 },
+        { "main",                  fn_par_driver_main,               0, NULL, 12, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, spans, 0, NULL, 0, NULL, 9, fns
+    };
+
+    const char *old_threads = getenv("KEEL_PAR_THREADS");
+    char saved_threads[32] = {0};
+    if (old_threads) snprintf(saved_threads, sizeof(saved_threads), "%s", old_threads);
+    const char *old_nursery = getenv("KEEL_GC_NURSERY_BYTES");
+    char saved_nursery[32] = {0};
+    if (old_nursery) snprintf(saved_nursery, sizeof(saved_nursery), "%s", old_nursery);
+    const char *old_major = getenv("KEEL_GC_MAJOR_BYTES");
+    char saved_major[32] = {0};
+    if (old_major) snprintf(saved_major, sizeof(saved_major), "%s", old_major);
+
+    par_test_set_env("KEEL_PAR_THREADS", "8");
+    par_test_set_env("KEEL_GC_NURSERY_BYTES", "4096");
+    par_test_set_env("KEEL_GC_MAJOR_BYTES", "16384");
+
+    KeelRt *rt = keel_rt_create(&mod, 128, false);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    bool ok = keel_rt_run_entry(rt, "main", &val, &fail);
+    if (!ok && fail && fail->primary) {
+        fprintf(stderr, "par_driver_main unexpected panic: %s\n", fail->primary->data);
+    }
+    CHECK(ok && val.tag == KEEL_VAL_INT && val.payload == 1, "disentangled par multi-core suite ok");
+    keel_rt_destroy(rt);
+
+    par_test_set_env("KEEL_PAR_THREADS", saved_threads[0] ? saved_threads : NULL);
+    par_test_set_env("KEEL_GC_NURSERY_BYTES", saved_nursery[0] ? saved_nursery : NULL);
+    par_test_set_env("KEEL_GC_MAJOR_BYTES", saved_major[0] ? saved_major : NULL);
+}
+
 static int32_t fn_cli_panic(KeelRt *rt, KeelFrame *f) {
     keel_rt_closure_make(rt, f, 0, 2, NULL, 0);
     keel_rt_defer_push(rt, f, 1, 0);
@@ -2202,6 +2585,7 @@ int main(int argc, char **argv) {
     test_cli_max_call_depth_validation();
     test_cabi_module_validation();
     test_fip_reuse_gc_torture();
+    test_disentangled_par_multicore();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;

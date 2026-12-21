@@ -356,6 +356,8 @@ typedef struct KeelObjMutex {
     KeelVal val;
     uint8_t locked;
     uint8_t poisoned;
+    uint32_t owner_id;
+    void *os_lock;
 } KeelObjMutex;
 
 typedef struct KeelObjGuard {
@@ -672,6 +674,12 @@ struct KeelRt {
     uint32_t sync_call_depth;
     uintptr_t sync_stack_base;
     bool step_yielded;
+
+    /* Disentangled parallel worker isolation & mutex tracking (worker_id == 0 on parent) */
+    uint16_t worker_id;
+    uint16_t par_depth;
+    uint32_t held_mutex_count;
+    const KeelFrame *bt_parent_frame;
 };
 
 /* ============================================================================
@@ -694,10 +702,13 @@ void keel_gc_print_stats(const KeelRt *rt, FILE *out);
 KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size);
 KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size);
 void keel_gc_minor(KeelRt *rt);
+void keel_gc_evacuate_nursery(KeelRt *rt);
 void keel_gc_major(KeelRt *rt);
 void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child);
 void keel_gc_free_task_aux(KeelObjTask *task);
 void keel_gc_free_channel_aux(KeelObjChannel *ch);
+void keel_gc_free_mutex_aux(KeelObjMutex *m);
+void keel_mutex_unlock_abandoned(KeelObjMutex *m);
 
 static inline size_t keel_gc_root_push(KeelRt *rt, KeelVal v) {
     if (rt->temp_root_count == rt->temp_root_cap) {
