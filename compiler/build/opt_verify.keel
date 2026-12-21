@@ -1,9 +1,13 @@
 package keel_compiler version "1.0.0"
 module build.opt_verify
 
+import module ir.ir
+import module ir.ir_hints as hints
+import module ir.ir_opt as opt
 import module ir.ir_validate
 import module ir.ir_smt as smt
 import module pkg.text
+import module support.blake256 as blake
 
 pub enum Z3Status { Unsat, Sat(model: String), Unknown(reason: String), Skipped(reason: String) }
 pub record FnResult(fr_func: String, fr_kind: smt.ObligationKind, fr_status: Z3Status)
@@ -150,4 +154,173 @@ pub fn verify_strict(src: ir_validate.Verified, dst: ir_validate.Verified,
   }
   if bad.len == 0 { return .Ok(results) }
   .Err("E_OPT_VERIFY: Z3 translation validation failed:\n".concat(bad.join("\n")))
+}
+
+pub record HintVerifyOutcome(
+  hvo_accepted: Bool,
+  hvo_kind: smt.ObligationKind,
+  hvo_status: Z3Status
+)
+
+pub record HintApplyStats(
+  has_total_hints: Int,
+  has_ignored_receipts: Int,
+  has_applied: Int,
+  has_rejected: Int,
+  has_stale: Int,
+  has_accepted_digest: String
+)
+
+fn status_detail(st: Z3Status) -> String / {} = match st {
+  .Unsat => "unsat",
+  .Sat(model) => "SAT counterexample:\n${model}",
+  .Unknown(reason) => "unknown (${reason})",
+  .Skipped(reason) => "skipped (${reason})"
+}
+
+// Exact-mode Z3 gate for untrusted optimization hints: accepts ONLY
+// (.DagExact | .LoopInductiveExact) + .Unsat; fails closed on .Skipped,
+// .BoundedLoop, .Sat, .Unknown, or missing/broken Z3.
+pub fn verify_hint_exact_detail(z3: String, schemas: List[(String, ir.Schema)],
+    src: ir.Func, dst: ir.Func, timeout_sec: Int) -> Result[HintVerifyOutcome, String] / {IO, Mut} {
+  if trim(z3) == "" { return .Err("E_OPT_HINTS: z3 executable path is empty") }
+  let ob = smt.emit_exact_hint_obligation(schemas, src, dst)
+  let exact_kind = match ob.ob_kind {
+    .DagExact => true,
+    .LoopInductiveExact => true,
+    .BoundedLoop(_) => false,
+    .Skipped(_) => false
+  }
+  if !exact_kind {
+    let reason = match ob.ob_kind {
+      .Skipped(r) => r,
+      .BoundedLoop(k) => "bounded loop (${k}) rejected in exact hint mode",
+      _ => "unsupported obligation kind"
+    }
+    return .Ok(HintVerifyOutcome(false, ob.ob_kind, .Skipped(reason)))
+  }
+  let res = verify_obligation(z3, ob, timeout_sec)?
+  let accepted = match res.fr_status {
+    .Unsat => true,
+    .Sat(_) => false,
+    .Unknown(_) => false,
+    .Skipped(_) => false
+  }
+  .Ok(HintVerifyOutcome(accepted, res.fr_kind, res.fr_status))
+}
+
+pub fn verify_hint_exact(z3: String, schemas: List[(String, ir.Schema)],
+    src: ir.Func, dst: ir.Func, timeout_sec: Int) -> Result[Bool, String] / {IO, Mut} {
+  let out = verify_hint_exact_detail(z3, schemas, src, dst, timeout_sec)?
+  .Ok(out.hvo_accepted)
+}
+
+fn order_func_hints(xs: List[hints.OptHint]) -> List[hints.OptHint] / {} = List[hints.OptHint].build { out =>
+  xs.for_each(h => if !hints.is_cfg_hint(h) { out.push(h) })
+  xs.for_each(h => if hints.is_cfg_hint(h) { out.push(h) })
+}
+
+pub fn apply_opt_hints_with_z3(z3: String, verified: ir_validate.Verified,
+    hints_json: String, strict: Bool, timeout_sec: Int) -> Result[(ir_validate.Verified, HintApplyStats), String] / {IO, Mut} {
+  let hf = hints.parse_hints_json(hints_json)?
+  if trim(z3) == "" { return .Err("E_OPT_HINTS: z3 executable not configured") }
+  let p = ir_validate.program(verified)
+  let by_func = MutMap[String, MutList[hints.OptHint]].new()
+  let mut i = 0
+  while i < hf.hf_hints.len {
+    let h = hf.hf_hints[i]
+    let bucket = match by_func.get(h.hint_func) {
+      .Some(xs) => xs,
+      .None => {
+        let xs = MutList[hints.OptHint].new()
+        ignore(by_func.insert(h.hint_func, xs))
+        xs
+      }
+    }
+    bucket.push(h)
+    i = i + 1
+  }
+  let seen_funcs = MutSet[String].new()
+  let accepted_keys = MutList[String].new()
+  let out_funcs = MutList[ir.Func].new()
+  let mut applied = 0
+  let mut rejected = 0
+  let mut stale = 0
+  let mut fi = 0
+  while fi < p.functions.len {
+    let f = p.functions[fi]
+    ignore(seen_funcs.insert(f.name))
+    match by_func.get(f.name) {
+      .None => out_funcs.push(f),
+      .Some(raw_bucket) => {
+        let ordered = order_func_hints(raw_bucket.snapshot())
+        if !opt.is_pure_func(f) {
+          rejected = rejected + ordered.len
+          if strict {
+            return .Err("E_OPT_HINT_REJECTED: function ${f.name} is not pure (/ {})")
+          }
+          out_funcs.push(f)
+        } else {
+          let mut cur = f
+          let mut hi = 0
+          while hi < ordered.len {
+            let h = ordered[hi]
+            match hints.apply_hint_to_func(p.schemas, cur, h) {
+              .None => { stale = stale + 1 },
+              .Some(cand) => {
+                if cand == cur {
+                  stale = stale + 1
+                } else {
+                  let res = verify_hint_exact_detail(z3, p.schemas, cur, cand, timeout_sec)?
+                  if res.hvo_accepted {
+                    cur = cand
+                    applied = applied + 1
+                    accepted_keys.push(hints.hint_key(h))
+                  } else {
+                    rejected = rejected + 1
+                    if strict {
+                      let kind_s = smt.kind_to_string(res.hvo_kind)
+                      return .Err("E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(res.hvo_status)}")
+                    }
+                  }
+                }
+              }
+            }
+            hi = hi + 1
+          }
+          out_funcs.push(cur)
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  by_func.entries().for_each(pair => {
+    if !seen_funcs.contains(pair.0) {
+      stale = stale + pair.1.len
+    }
+  })
+  let sealed = ir_validate.validate_program(p.copy(functions = out_funcs.snapshot()))?
+  let digest = if applied == 0 { "" } else {
+    blake.hash_string("keel-opt-hints-v1\u{0000}".concat(accepted_keys.snapshot().join("\n")))
+  }
+  .Ok((sealed, HintApplyStats(hf.hf_hints.len, hf.hf_ignored_count, applied, rejected, stale, digest)))
+}
+
+pub fn apply_opt_hints_json(verified: ir_validate.Verified,
+    hints_json: String, strict: Bool, timeout_sec: Int) -> Result[(ir_validate.Verified, HintApplyStats), String] / {IO, Mut} {
+  ignore(hints.parse_hints_json(hints_json)?)
+  let z3 = match find_z3() {
+    .Ok(path) => path,
+    .Err(e) => return .Err("E_OPT_HINTS: ${e}")
+  }
+  apply_opt_hints_with_z3(z3, verified, hints_json, strict, timeout_sec)
+}
+
+pub fn apply_opt_hints_file(verified: ir_validate.Verified,
+    hints_path: String, strict: Bool, timeout_sec: Int) -> Result[(ir_validate.Verified, HintApplyStats), String] / {IO, Mut} {
+  let raw = match io.read_file(hints_path) {
+    .Ok(s) => s,
+    .Err(e) => return .Err("E_OPT_HINTS: could not read ${hints_path}: ${e}")
+  }
+  apply_opt_hints_json(verified, raw, strict, timeout_sec)
 }

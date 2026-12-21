@@ -1,0 +1,618 @@
+package keel_self_hosted_tests version "1.0.0"
+module proof_hints_test
+
+import package keel_compiler module support.diag
+import package keel_compiler module cli.cli_args as cli_args
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_hints as hints
+import package keel_compiler module ir.ir_smt as smt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module build.opt_verify as ov_z3
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module wasm.wasm_compile as wc
+import package keel_compiler module wasm.wasm_runtime as wr
+
+fn str_contains(s: String, sub: String) -> Bool / {} {
+  let a = s.bytes()
+  let b = sub.bytes()
+  if b.len == 0 { return true }
+  if b.len > a.len { return false }
+  let mut i = 0
+  while i + b.len <= a.len {
+    if a[i..<i + b.len] == b { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn require_z3() -> Result[Option[String], String] / IO {
+  let req = match io.get_env("KEEL_REQUIRE_Z3") { .Ok(.Some("1")) => true, _ => false }
+  match ov_z3.find_z3() {
+    .Ok(p) => .Ok(.Some(p)),
+    .Err(e) => if req { .Err("KEEL_REQUIRE_Z3=1 but ${e}") } else { .Ok(.None) }
+  }
+}
+
+fn find_func(v: iv.Verified, name: String) -> Result[ir.Func, String] / {} {
+  let p = iv.program(v)
+  let mut i = 0
+  while i < p.functions.len {
+    if p.functions[i].name == name { return .Ok(p.functions[i]) }
+    i = i + 1
+  }
+  .Err("function ${name} not found in IR")
+}
+
+fn find_instr_op(f: ir.Func, target_op: ir.Opcode) -> Result[(Int, Int), String] / {} {
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ci = 0
+    while ci < b.code.len {
+      if b.code[ci].op == target_op { return .Ok((b.label, b.code[ci].dst)) }
+      ci = ci + 1
+    }
+    bi = bi + 1
+  }
+  .Err("opcode not found in ${f.name}")
+}
+
+fn has_instr_op(f: ir.Func, target_op: ir.Opcode) -> Bool / {} =
+  match find_instr_op(f, target_op) { .Ok(_) => true, .Err(_) => false }
+
+fn count_branches(f: ir.Func) -> Int / {} {
+  let mut n = 0
+  let mut i = 0
+  while i < f.blocks.len {
+    match f.blocks[i].term { .Branch(_, _, _) => { n = n + 1 }, _ => unit }
+    i = i + 1
+  }
+  n
+}
+
+fn find_non_entry_branch(f: ir.Func) -> Result[Int, String] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    let b = f.blocks[i]
+    if b.label != f.entry {
+      match b.term { .Branch(_, _, _) => return .Ok(b.label), _ => unit }
+    }
+    i = i + 1
+  }
+  .Err("no non-entry Branch found in ${f.name}")
+}
+
+fn find_any_branch(f: ir.Func) -> Result[Int, String] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    let b = f.blocks[i]
+    match b.term { .Branch(_, _, _) => return .Ok(b.label), _ => unit }
+    i = i + 1
+  }
+  .Err("no Branch found in ${f.name}")
+}
+
+fn check_eval_and_wasm_parity(unopt: iv.Verified, hinted: iv.Verified, expected: String) -> Result[Unit, String] / {IO, Mut, Async} {
+  let p1 = iv.program(unopt)
+  let o1 = await ir_eval.observe(unopt, p1.entry_name, [], 4096, false)
+  let v1 = match o1.result { .Ok(x) => ev.show_value(x), .Err(e) => return .Err("unopt eval panic: ${e.primary}") }
+  let p2 = iv.program(hinted)
+  let o2 = await ir_eval.observe(hinted, p2.entry_name, [], 4096, false)
+  let v2 = match o2.result { .Ok(x) => ev.show_value(x), .Err(e) => return .Err("hinted eval panic: ${e.primary}") }
+  if v1 != expected || v2 != expected {
+    return .Err("eval parity mismatch: expected ${expected}, unopt=${v1}, hinted=${v2}")
+  }
+  let w1 = wc.compile(unopt)?
+  let w2 = wc.compile(hinted)?
+  let r1 = match wr.run_bytes(w1, .None, [], false) {
+    .RunOk(val, _, _) => val,
+    .RunPanic(f, _, _) => return .Err("unopt wasm panic: ${f.primary}")
+  }
+  let r2 = match wr.run_bytes(w2, .None, [], false) {
+    .RunOk(val, _, _) => val,
+    .RunPanic(f, _, _) => return .Err("hinted wasm panic: ${f.primary}")
+  }
+  if r1 != expected || r2 != expected {
+    return .Err("wasm parity mismatch: expected ${expected}, unopt=${r1}, hinted=${r2}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_hints_positive_no_overflow() -> Result[Unit, String] / {IO, Mut, Async} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn guarded_add(x: Int, y: Int) -> Int / {} {
+      if x >= 0 && x <= 100 && y >= 0 && y <= 100 { x + y } else { 0 }
+    }
+    fn guarded_sub(x: Int, y: Int) -> Int / {} {
+      if x >= 0 && x <= 100 && y >= 0 && y <= 100 { x - y } else { 0 }
+    }
+    fn guarded_mul(x: Int, y: Int) -> Int / {} {
+      if x >= 0 && x <= 100 && y >= 0 && y <= 100 { x * y } else { 0 }
+    }
+    fn main() -> Int / {} = guarded_add(40, 2) + guarded_sub(50, 8) + guarded_mul(6, 7) + guarded_add(200, 1)
+  """
+  let unopt = ir_source.lower("pos_no_overflow.keel", src)?
+  let (b_add, r_add) = find_instr_op(find_func(unopt, "guarded_add")?, .Binary("+"))?
+  let (b_sub, r_sub) = find_instr_op(find_func(unopt, "guarded_sub")?, .Binary("-"))?
+  let (b_mul, r_mul) = find_instr_op(find_func(unopt, "guarded_mul")?, .Binary("*"))?
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "guarded_add", "block": ${b_add}, "target_reg": ${r_add}, "trusted": false },
+        { "kind": "no_overflow", "func": "guarded_sub", "block": ${b_sub}, "dst": ${r_sub}, "trusted": false },
+        { "kind": "no_overflow", "func": "guarded_mul", "block": ${b_mul}, "target_reg": ${r_mul}, "trusted": false }
+      ]
+    }
+  """
+  let (hinted, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, true, 15)?
+  if st.has_applied != 3 || st.has_rejected != 0 || st.has_stale != 0 {
+    return .Err("expected 3 applied no_overflow hints, got applied=${st.has_applied} rejected=${st.has_rejected} stale=${st.has_stale}")
+  }
+  if st.has_accepted_digest.byte_len() != 64 {
+    return .Err("expected 64-hex accepted hints digest")
+  }
+  let f_add = find_func(hinted, "guarded_add")?
+  let f_sub = find_func(hinted, "guarded_sub")?
+  let f_mul = find_func(hinted, "guarded_mul")?
+  if !has_instr_op(f_add, .IntOp("wrapping_add")) || has_instr_op(f_add, .Binary("+")) {
+    return .Err("guarded_add was not rewritten to wrapping_add")
+  }
+  if !has_instr_op(f_sub, .IntOp("wrapping_sub")) || has_instr_op(f_sub, .Binary("-")) {
+    return .Err("guarded_sub was not rewritten to wrapping_sub")
+  }
+  if !has_instr_op(f_mul, .IntOp("wrapping_mul")) || has_instr_op(f_mul, .Binary("*")) {
+    return .Err("guarded_mul was not rewritten to wrapping_mul")
+  }
+  await check_eval_and_wasm_parity(unopt, hinted, "126")
+}
+
+pub fn test_hints_positive_shift_in_range() -> Result[Unit, String] / {IO, Mut, Async} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn guarded_shl(x: Int, s: Int) -> Int / {} {
+      if s >= 0 && s < 64 { x << s } else { 0 }
+    }
+    fn guarded_shr(x: Int, s: Int) -> Int / {} {
+      if s >= 0 && s < 64 { x >> s } else { 0 }
+    }
+    fn guarded_ushr(x: Int, s: Int) -> Int / {} {
+      if s >= 0 && s < 64 { x >>> s } else { 0 }
+    }
+    fn main() -> Int / {} = guarded_shl(3, 4) + guarded_shr(64, 2) + guarded_ushr(128, 3) + guarded_shl(1, 70)
+  """
+  let unopt = ir_source.lower("pos_shift.keel", src)?
+  let (b1, r1) = find_instr_op(find_func(unopt, "guarded_shl")?, .Binary("<<"))?
+  let (b2, r2) = find_instr_op(find_func(unopt, "guarded_shr")?, .Binary(">>"))?
+  let (b3, r3) = find_instr_op(find_func(unopt, "guarded_ushr")?, .Binary(">>>"))?
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "shift_in_range", "func": "guarded_shl", "block": ${b1}, "target_reg": ${r1}, "trusted": false },
+        { "kind": "shift_in_range", "func": "guarded_shr", "block": ${b2}, "dst": ${r2}, "trusted": false },
+        { "kind": "shift_in_range", "func": "guarded_ushr", "block": ${b3}, "target_reg": ${r3}, "trusted": false }
+      ]
+    }
+  """
+  let (hinted, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, true, 15)?
+  if st.has_applied != 3 || st.has_rejected != 0 {
+    return .Err("expected 3 applied shift hints, got applied=${st.has_applied} rejected=${st.has_rejected}")
+  }
+  if !has_instr_op(find_func(hinted, "guarded_shl")?, .IntOp("wrapping_shl")) {
+    return .Err("guarded_shl not rewritten to wrapping_shl")
+  }
+  if !has_instr_op(find_func(hinted, "guarded_shr")?, .IntOp("wrapping_shr")) {
+    return .Err("guarded_shr not rewritten to wrapping_shr")
+  }
+  if !has_instr_op(find_func(hinted, "guarded_ushr")?, .IntOp("wrapping_ushr")) {
+    return .Err("guarded_ushr not rewritten to wrapping_ushr")
+  }
+  await check_eval_and_wasm_parity(unopt, hinted, "80")
+}
+
+pub fn test_hints_positive_dead_branch() -> Result[Unit, String] / {IO, Mut, Async} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn nested(x: Int) -> Int / {} {
+      if x > 10 {
+        if x > 0 { 1 } else { 2 }
+      } else {
+        0
+      }
+    }
+    fn main() -> Int / {} = nested(20) + nested(5) + nested(-3)
+  """
+  let unopt = ir_source.lower("pos_dead_branch.keel", src)?
+  let orig_f = find_func(unopt, "nested")?
+  let inner_blk = find_non_entry_branch(orig_f)?
+  let orig_branches = count_branches(orig_f)
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "dead_branch", "func": "nested", "block": ${inner_blk}, "branch_taken": true, "trusted": false }
+      ]
+    }
+  """
+  let (hinted, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, true, 15)?
+  if st.has_applied != 1 || st.has_rejected != 0 {
+    return .Err("expected 1 applied dead_branch hint, got applied=${st.has_applied} rejected=${st.has_rejected}")
+  }
+  let hinted_f = find_func(hinted, "nested")?
+  if count_branches(hinted_f) >= orig_branches {
+    return .Err("expected dead_branch to eliminate inner branch (before=${orig_branches}, after=${count_branches(hinted_f)})")
+  }
+  await check_eval_and_wasm_parity(unopt, hinted, "1")
+}
+
+pub fn test_hints_keel_contract_receipt_only() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let receipt_json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        {
+          "owner": "#symbol:app@0.1.0::net.Port",
+          "invariant": "positive_port",
+          "op": "Construct",
+          "func": "#symbol:app@0.1.0::net.make_port",
+          "block": 0,
+          "dst": 7,
+          "trusted": false
+        }
+      ]
+    }
+  """
+  let parsed = hints.parse_hints_json(receipt_json)?
+  if parsed.hf_hints.len != 0 || parsed.hf_ignored_count != 1 {
+    return .Err("expected 0 optimization hints and 1 ignored receipt, got ${parsed.hf_hints.len}/${parsed.hf_ignored_count}")
+  }
+  let unopt = ir_source.lower("receipt_only.keel", "fn main(x: Int) -> Int / {} = x + 1\n")?
+  let (after, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, receipt_json, true, 15)?
+  if st.has_applied != 0 || st.has_rejected != 0 || st.has_ignored_receipts != 1 || st.has_accepted_digest != "" {
+    return .Err("receipt-only hints should apply 0 rewrites with empty digest")
+  }
+  if iv.program(unopt) != iv.program(after) {
+    return .Err("receipt-only hints unexpectedly modified IR")
+  }
+  .Ok(unit)
+}
+
+// Negative Falsification Cases 1, 2, 3: forged no_overflow, shift_in_range, dead_branch -> Z3 SAT, rejected.
+pub fn test_hints_falsify_1_2_3_forged_rewrites() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn bad_add(a: Int, b: Int) -> Int / {} = a + b
+    fn bad_shl(a: Int, b: Int) -> Int / {} = a << b
+    fn bad_br(x: Int) -> Int / {} { if x > 0 { 1 } else { 2 } }
+    fn main() -> Int / {} = bad_add(1, 2) + bad_shl(1, 2) + bad_br(1)
+  """
+  let unopt = ir_source.lower("falsify_123.keel", src)?
+  let p = iv.program(unopt)
+  let f_add = find_func(unopt, "bad_add")?
+  let f_shl = find_func(unopt, "bad_shl")?
+  let f_br = find_func(unopt, "bad_br")?
+  let (b_add, r_add) = find_instr_op(f_add, .Binary("+"))?
+  let (b_shl, r_shl) = find_instr_op(f_shl, .Binary("<<"))?
+  let b_br = find_any_branch(f_br)?
+
+  // Direct verify_hint_exact_detail check: each forged candidate must produce SAT and accepted=false.
+  let c_add = match hints.apply_hint_to_func(p.schemas, f_add, hints.OptHint("bad_add", .Some(b_add), .Some(r_add), .NoOverflow)) {
+    .Some(f) => f, .None => return .Err("failed to build forged no_overflow candidate")
+  }
+  let o_add = ov_z3.verify_hint_exact_detail(z3, p.schemas, f_add, c_add, 15)?
+  if o_add.hvo_accepted { return .Err("Case 1 FAIL: forged no_overflow was accepted!") }
+  match o_add.hvo_status { .Sat(_) => unit, _ => return .Err("Case 1 FAIL: expected SAT for forged no_overflow") }
+
+  let c_shl = match hints.apply_hint_to_func(p.schemas, f_shl, hints.OptHint("bad_shl", .Some(b_shl), .Some(r_shl), .ShiftInRange)) {
+    .Some(f) => f, .None => return .Err("failed to build forged shift_in_range candidate")
+  }
+  let o_shl = ov_z3.verify_hint_exact_detail(z3, p.schemas, f_shl, c_shl, 15)?
+  if o_shl.hvo_accepted { return .Err("Case 2 FAIL: forged shift_in_range was accepted!") }
+  match o_shl.hvo_status { .Sat(_) => unit, _ => return .Err("Case 2 FAIL: expected SAT for forged shift_in_range") }
+
+  let c_br = match hints.apply_hint_to_func(p.schemas, f_br, hints.OptHint("bad_br", .Some(b_br), .None, .DeadBranch(true))) {
+    .Some(f) => f, .None => return .Err("failed to build forged dead_branch candidate")
+  }
+  let o_br = ov_z3.verify_hint_exact_detail(z3, p.schemas, f_br, c_br, 15)?
+  if o_br.hvo_accepted { return .Err("Case 3 FAIL: forged dead_branch was accepted!") }
+  match o_br.hvo_status { .Sat(_) => unit, _ => return .Err("Case 3 FAIL: expected SAT for forged dead_branch") }
+
+  // End-to-end JSON pass: non-strict rejects all 3 and preserves original IR; strict returns E_OPT_HINT_REJECTED.
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "bad_add", "block": ${b_add}, "dst": ${r_add}, "trusted": false },
+        { "kind": "shift_in_range", "func": "bad_shl", "block": ${b_shl}, "dst": ${r_shl}, "trusted": false },
+        { "kind": "dead_branch", "func": "bad_br", "block": ${b_br}, "branch_taken": true, "trusted": false }
+      ]
+    }
+  """
+  let (after, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, false, 15)?
+  if st.has_applied != 0 || st.has_rejected != 3 || st.has_accepted_digest != "" {
+    return .Err("expected 0 applied / 3 rejected, got applied=${st.has_applied} rejected=${st.has_rejected}")
+  }
+  if iv.program(after) != p { return .Err("rejected forged hints must not alter IR") }
+  match ov_z3.apply_opt_hints_with_z3(z3, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "E_OPT_HINT_REJECTED") => .Ok(unit),
+    .Err(e) => .Err("unexpected strict error: ${e}"),
+    .Ok(_) => .Err("strict mode unexpectedly accepted forged hints")
+  }
+}
+
+// Negative Falsification Case 4: bounded-loop unsoundness trap.
+// acc starts at INT64_MAX - 10, so first 8 iterations never overflow (BoundedLoop(8) would say UNSAT),
+// but iteration 11 overflows! verify_hint_exact MUST reject cyclic functions (NEVER accept BoundedLoop).
+pub fn test_hints_falsify_4_bounded_loop_trap() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn loop_trap(n: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 9223372036854775797
+      while i < n {
+        acc = acc + 1
+        i = i + 1
+      }
+      acc
+    }
+    fn main() -> Int / {} = loop_trap(3)
+  """
+  let unopt = ir_source.lower("falsify_4_loop.keel", src)?
+  let p = iv.program(unopt)
+  let f = find_func(unopt, "loop_trap")?
+  let (blk, dst) = find_instr_op(f, .Binary("+"))?
+  let cand = match hints.apply_hint_to_func(p.schemas, f, hints.OptHint("loop_trap", .Some(blk), .Some(dst), .NoOverflow)) {
+    .Some(cf) => cf, .None => return .Err("failed to build loop_trap candidate")
+  }
+  let ob = smt.emit_exact_hint_obligation(p.schemas, f, cand)
+  match ob.ob_kind {
+    .Skipped(_) => unit,
+    .BoundedLoop(_) => return .Err("Case 4 FAIL: emit_exact_hint_obligation must NEVER emit BoundedLoop"),
+    .DagExact => return .Err("Case 4 FAIL: cyclic loop was misclassified as DagExact"),
+    .LoopInductiveExact => return .Err("Case 4 FAIL: unproved loop was misclassified as LoopInductiveExact")
+  }
+  let accepted = ov_z3.verify_hint_exact(z3, p.schemas, f, cand, 15)?
+  if accepted { return .Err("Case 4 FAIL: verify_hint_exact accepted cyclic bounded-loop trap!") }
+
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "loop_trap", "block": ${blk}, "dst": ${dst}, "trusted": false }
+      ]
+    }
+  """
+  let (after, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, false, 15)?
+  if st.has_applied != 0 || st.has_rejected != 1 {
+    return .Err("Case 4 FAIL: expected 0 applied / 1 rejected for cyclic loop")
+  }
+  if !has_instr_op(find_func(after, "loop_trap")?, .Binary("+")) {
+    return .Err("Case 4 FAIL: cyclic loop instruction was unexpectedly rewritten")
+  }
+  match ov_z3.apply_opt_hints_with_z3(z3, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "E_OPT_HINT_REJECTED") => .Ok(unit),
+    .Err(e) => .Err("unexpected strict error on loop trap: ${e}"),
+    .Ok(_) => .Err("Case 4 FAIL: strict mode accepted cyclic loop trap")
+  }
+}
+
+// Negative Falsification Case 5: Skipped unsupported-op trap (Bytes.build + forged no_overflow).
+pub fn test_hints_falsify_5_skipped_unsupported_op_trap() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn with_builder(a: Int, b: Int) -> Int / {} {
+      let raw = Bytes.build { out => out.push_byte(65) }
+      let sum = a + b
+      sum + raw.len
+    }
+    fn main() -> Int / {} = with_builder(1, 2)
+  """
+  let unopt = ir_source.lower("falsify_5_skipped.keel", src)?
+  let p = iv.program(unopt)
+  let f = find_func(unopt, "with_builder")?
+  let (blk, dst) = find_instr_op(f, .Binary("+"))?
+  let cand = match hints.apply_hint_to_func(p.schemas, f, hints.OptHint("with_builder", .Some(blk), .Some(dst), .NoOverflow)) {
+    .Some(cf) => cf, .None => return .Err("failed to build with_builder candidate")
+  }
+  let ob = smt.emit_exact_hint_obligation(p.schemas, f, cand)
+  match ob.ob_kind {
+    .Skipped(reason) if str_contains(reason, "builder") => unit,
+    .Skipped(_) => unit,
+    _ => return .Err("Case 5 FAIL: expected Skipped for Bytes.build function")
+  }
+  let out = ov_z3.verify_hint_exact_detail(z3, p.schemas, f, cand, 15)?
+  if out.hvo_accepted { return .Err("Case 5 FAIL: verify_hint_exact silently accepted Skipped function!") }
+
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "with_builder", "block": ${blk}, "dst": ${dst}, "trusted": false }
+      ]
+    }
+  """
+  let (after, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, json, false, 15)?
+  if st.has_applied != 0 || st.has_rejected != 1 {
+    return .Err("Case 5 FAIL: expected 0 applied / 1 rejected for Skipped function")
+  }
+  if iv.program(after) != p { return .Err("Case 5 FAIL: Skipped function IR was modified") }
+  .Ok(unit)
+}
+
+// Negative Falsification Case 6: panic tag & span drift rejected; panic-preserving rewrite accepted.
+pub fn test_hints_falsify_6_panic_tag_and_span() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+
+  // 6a: Span drift (same overflow op, mutated source span -> Z3 SAT -> rejected).
+  let v_span = ir_source.lower("falsify_6a.keel", "fn main(a: Int, b: Int) -> Int / {} = a + b\n")?
+  let p_span = iv.program(v_span)
+  let f_span = find_func(v_span, "main")?
+  let drifted_blocks = f_span.blocks.map(blk => blk.copy(code = blk.code.map(ins =>
+    match ins.op {
+      .Binary("+") => ins.copy(at = diag.Span(ins.at.source, ins.at.start + 100, ins.at.stop + 100, ins.at.line + 1, ins.at.col)),
+      _ => ins
+    }
+  )))
+  let f_span_drift = f_span.copy(blocks = drifted_blocks)
+  let o_span = ov_z3.verify_hint_exact_detail(z3, p_span.schemas, f_span, f_span_drift, 15)?
+  if o_span.hvo_accepted { return .Err("Case 6a FAIL: panic span drift was accepted!") }
+  match o_span.hvo_status { .Sat(_) => unit, _ => return .Err("Case 6a FAIL: expected SAT on panic span drift") }
+
+  // 6b: Panic tag drift (divide-by-zero ptag=2 vs explicit Panic ptag=5 at identical span -> Z3 SAT -> rejected).
+  let v_tag = ir_source.lower("falsify_6b.keel", "fn main(a: Int, b: Int) -> Int / {} { if b == 0 { a / b } else { 0 } }\n")?
+  let p_tag = iv.program(v_tag)
+  let f_tag = find_func(v_tag, "main")?
+  let tag_drift_blocks = f_tag.blocks.map(blk => blk.copy(code = blk.code.map(ins =>
+    match ins.op {
+      .Binary("/") => ins.copy(op = .Panic, args = []),
+      _ => ins
+    }
+  )))
+  let f_tag_drift = f_tag.copy(blocks = tag_drift_blocks)
+  let o_tag = ov_z3.verify_hint_exact_detail(z3, p_tag.schemas, f_tag, f_tag_drift, 15)?
+  if o_tag.hvo_accepted { return .Err("Case 6b FAIL: panic tag drift (div-by-zero vs panic) was accepted!") }
+  match o_tag.hvo_status { .Sat(_) => unit, _ => return .Err("Case 6b FAIL: expected SAT on panic tag drift") }
+
+  // 6c: Valid hint coexisting with a separate panicking op preserves exact (ptag, pspan) -> UNSAT accepted.
+  let src_ok = """
+    fn main(x: Int, y: Int, z: Int) -> Int / {} {
+      let s = if x >= 0 && x <= 100 && y >= 0 && y <= 100 { x + y } else { 0 }
+      s + z
+    }
+  """
+  let v_ok = ir_source.lower("falsify_6c.keel", src_ok)?
+  let f_ok = find_func(v_ok, "main")?
+  let (blk, dst) = find_instr_op(f_ok, .Binary("+"))?
+  let json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "main", "block": ${blk}, "dst": ${dst}, "trusted": false }
+      ]
+    }
+  """
+  let (hinted, st) = ov_z3.apply_opt_hints_with_z3(z3, v_ok, json, true, 15)?
+  if st.has_applied != 1 || !has_instr_op(find_func(hinted, "main")?, .IntOp("wrapping_add")) {
+    return .Err("Case 6c FAIL: panic-preserving valid hint was not accepted")
+  }
+  if !has_instr_op(find_func(hinted, "main")?, .Binary("+")) {
+    return .Err("Case 6c FAIL: unguarded s + z checked add should remain intact")
+  }
+  .Ok(unit)
+}
+
+// Negative Falsification Case 7: trusted:true, wrong schema, malformed JSON, missing Z3, stale block/dst.
+pub fn test_hints_falsify_7_schema_trusted_malformed_stale() -> Result[Unit, String] / {IO, Mut} {
+  let bad_docs = [
+    ("trusted_root_true", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":true,\"hints\":[]}"),
+    ("trusted_entry_true", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"f\",\"dst\":1,\"trusted\":true}]}"),
+    ("trusted_missing", "{\"schema\":\"keel.opt_hints.v1\",\"hints\":[]}"),
+    ("entry_trusted_missing", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"f\",\"dst\":1}]}"),
+    ("wrong_schema", "{\"schema\":\"keel.opt_hints.v2\",\"trusted\":false,\"hints\":[]}"),
+    ("missing_schema", "{\"trusted\":false,\"hints\":[]}"),
+    ("malformed_json", "{\"schema\":\"keel.opt_hints.v1\", bad"),
+    ("trailing_comma", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[],}"),
+    ("root_array", "[]"),
+    ("missing_branch_taken", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"dead_branch\",\"func\":\"f\",\"block\":0,\"trusted\":false}]}"),
+    ("missing_dst", "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"f\",\"block\":0,\"trusted\":false}]}")
+  ]
+  let mut i = 0
+  while i < bad_docs.len {
+    let (label, raw) = bad_docs[i]
+    match hints.parse_hints_json(raw) {
+      .Ok(_) => return .Err("Case 7 FAIL: ${label} was unexpectedly accepted by parse_hints_json"),
+      .Err(_) => unit
+    }
+    i = i + 1
+  }
+
+  let unopt = ir_source.lower("falsify_7.keel", "fn main(x: Int) -> Int / {} = x + 1\n")?
+
+  // Missing / empty Z3 must fail closed even on an empty hints array.
+  let empty_ok_json = "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[]}"
+  match ov_z3.apply_opt_hints_with_z3("", unopt, empty_ok_json, false, 5) {
+    .Err(_) => unit,
+    .Ok(_) => return .Err("Case 7 FAIL: empty z3 path did not fail closed")
+  }
+
+  // Stale func / block / dst entries are safely ignored and final IR remains sealed by ir_validate.
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let stale_json = """
+    {
+      "schema": "keel.opt_hints.v1",
+      "trusted": false,
+      "hints": [
+        { "kind": "no_overflow", "func": "nonexistent_fn", "block": 0, "dst": 1, "trusted": false },
+        { "kind": "no_overflow", "func": "main", "block": 9999, "dst": 1, "trusted": false },
+        { "kind": "no_overflow", "func": "main", "block": 0, "dst": 9999, "trusted": false }
+      ]
+    }
+  """
+  let (sealed, st) = ov_z3.apply_opt_hints_with_z3(z3, unopt, stale_json, false, 15)?
+  if st.has_applied != 0 || st.has_rejected != 0 || st.has_stale != 3 || st.has_accepted_digest != "" {
+    return .Err("Case 7 FAIL: expected 3 stale hints, got applied=${st.has_applied} rejected=${st.has_rejected} stale=${st.has_stale}")
+  }
+  if iv.program(sealed) != iv.program(unopt) {
+    return .Err("Case 7 FAIL: stale hints modified sealed IR")
+  }
+  .Ok(unit)
+}
+
+pub fn test_hints_cli_flags_and_digest_isolation() -> Result[Unit, String] / {IO, Mut} {
+  let switches = ["--opt", "--no-opt", "--verify-opt", "--verify-opt-hints-strict"]
+  let keys = ["--opt-hints", "--file"]
+  match cli_args.parse(["--no-opt", "--opt-hints", "h.json", "--file", "a.keel"], switches, keys, 0) {
+    .Err(e) if str_contains(e, "--opt-hints cannot be combined with --no-opt") => unit,
+    _ => return .Err("expected error for --opt-hints + --no-opt")
+  }
+  match cli_args.parse(["--verify-opt-hints-strict", "--file", "a.keel"], switches, keys, 0) {
+    .Err(e) if str_contains(e, "--verify-opt-hints-strict requires --opt-hints") => unit,
+    _ => return .Err("expected error for --verify-opt-hints-strict without --opt-hints")
+  }
+  let ok = cli_args.parse(["--opt-hints", "h.json", "--verify-opt-hints-strict", "--file", "a.keel"], switches, keys, 0)?
+  match ok.flags.get("--opt-hints") {
+    .Some("h.json") => unit,
+    _ => return .Err("expected --opt-hints=h.json")
+  }
+  if !ok.flags.contains("--verify-opt-hints-strict") {
+    return .Err("expected --verify-opt-hints-strict flag")
+  }
+
+  // Distinct accepted hint sets must produce distinct non-empty digests for .obj cache isolation.
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn f1(x: Int) -> Int / {} { if x >= 0 && x <= 10 { x + 1 } else { 0 } }
+    fn f2(x: Int) -> Int / {} { if x >= 0 && x <= 10 { x + 2 } else { 0 } }
+    fn main() -> Int / {} = f1(3) + f2(4)
+  """
+  let unopt = ir_source.lower("digest_iso.keel", src)?
+  let (b1, r1) = find_instr_op(find_func(unopt, "f1")?, .Binary("+"))?
+  let (b2, r2) = find_instr_op(find_func(unopt, "f2")?, .Binary("+"))?
+  let j0 = "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[]}"
+  let j1 = "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"f1\",\"block\":${b1},\"dst\":${r1},\"trusted\":false}]}"
+  let j2 = "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"f1\",\"block\":${b1},\"dst\":${r1},\"trusted\":false},{\"kind\":\"no_overflow\",\"func\":\"f2\",\"block\":${b2},\"dst\":${r2},\"trusted\":false}]}"
+  let (_, st0) = ov_z3.apply_opt_hints_with_z3(z3, unopt, j0, true, 15)?
+  let (_, st1) = ov_z3.apply_opt_hints_with_z3(z3, unopt, j1, true, 15)?
+  let (_, st2) = ov_z3.apply_opt_hints_with_z3(z3, unopt, j2, true, 15)?
+  if st0.has_accepted_digest != "" { return .Err("expected empty digest for 0 accepted hints") }
+  if st1.has_accepted_digest.byte_len() != 64 || st2.has_accepted_digest.byte_len() != 64 {
+    return .Err("expected 64-hex digests for accepted hint sets")
+  }
+  if st1.has_accepted_digest == st2.has_accepted_digest {
+    return .Err("distinct accepted hint sets must not collide on cache digest")
+  }
+  .Ok(unit)
+}
