@@ -2105,24 +2105,33 @@ int32_t keel_rt_field_set(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t rec
         }
         int32_t idx = find_schema_field(&rt->mod->schemas[rec->schema_id], field_name);
         if (idx < 0 || (size_t)idx >= rec->len) return keel_raise_fatal_span_id(rt, "invalid verified IR: Field_set", span_id);
-        size_t n = rec->len;
-        int32_t sc_id = rec->schema_id;
-        size_t sz = keel_flex_alloc_size(sizeof(KeelObjRecord), offsetof(KeelObjRecord, fields),
-                                         n, sizeof(KeelVal), 0);
-        KeelObjRecord *nr = (KeelObjRecord *)keel_gc_alloc_young(rt, KEEL_OBJ_RECORD, sz);
-        /* Reload from frame slots after possible GC */
-        b = (KeelObjBuilder *)keel_val_as_obj(frame->hdr.slots[recv_slot]);
-        rec = (KeelObjRecord *)keel_val_as_obj(b->inner);
-        KeelVal new_val = frame->hdr.slots[val_slot];
-        nr->schema_id = sc_id;
-        nr->len = n;
-        for (size_t i = 0; i < n; i++) {
-            KeelVal fv = ((int32_t)i == idx) ? new_val : rec->fields[i];
-            nr->fields[i] = fv;
-            keel_gc_write_barrier(rt, &nr->hdr, fv);
+        if (!b->owns_inner) {
+            /* Clone the aliased `base` exactly once (INV-062); later writes are in
+             * place. scoped Law 1 (non-escape) + Law 2 (exclusivity) guarantee the
+             * private copy is unobservable until BuilderFreeze hands it out. */
+            size_t n = rec->len;
+            int32_t sc_id = rec->schema_id;
+            size_t sz = keel_flex_alloc_size(sizeof(KeelObjRecord), offsetof(KeelObjRecord, fields),
+                                             n, sizeof(KeelVal), 0);
+            KeelObjRecord *nr = (KeelObjRecord *)keel_gc_alloc_young(rt, KEEL_OBJ_RECORD, sz);
+            /* Reload from frame slots after possible GC */
+            b = (KeelObjBuilder *)keel_val_as_obj(frame->hdr.slots[recv_slot]);
+            rec = (KeelObjRecord *)keel_val_as_obj(b->inner);
+            nr->schema_id = sc_id;
+            nr->len = n;
+            for (size_t i = 0; i < n; i++) {
+                nr->fields[i] = rec->fields[i];
+                keel_gc_write_barrier(rt, &nr->hdr, rec->fields[i]);
+            }
+            b->inner = keel_val_obj(&nr->hdr);
+            b->owns_inner = 1;
+            keel_gc_write_barrier_obj(rt, &b->hdr, &nr->hdr);
+            rec = nr;
         }
-        b->inner = keel_val_obj(&nr->hdr);
-        keel_gc_write_barrier_obj(rt, &b->hdr, &nr->hdr);
+        KeelVal new_val = frame->hdr.slots[val_slot];
+        rec->fields[idx] = new_val;
+        /* The private record may have been promoted by an earlier minor GC. */
+        keel_gc_write_barrier(rt, &rec->hdr, new_val);
         frame->hdr.slots[dst] = keel_val_unit();
         return KEEL_OK;
     }
@@ -2624,16 +2633,32 @@ int32_t keel_rt_builder_new(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t l
     size_t mark = rt->temp_root_count;
     KeelVal inner;
     if (has_base) {
+        /* Aliased until the first write clones it (keel_rt_field_set). */
         inner = frame->hdr.slots[base_slot];
     } else if (layout_kind == KEEL_LAYOUT_BYTES) {
-        inner = keel_val_obj(&keel_alloc_byte_builder(rt)->hdr);
+        /* Compact before splitting the (ByteBuilder, Builder) pair across the
+         * end of the arena so neither half falls back unnecessarily. */
+        if (rt->stack_arena_base != NULL &&
+            sizeof(KeelObjByteBuilder) + sizeof(KeelObjBuilder) >
+                rt->stack_arena_cap - rt->stack_arena_used) {
+            keel_gc_compact_top_frame_arena(rt);
+        }
+        /* The ByteBuilder wrapper never escapes: BuilderFreeze wraps bb->buf in
+         * a fresh heap KeelObjBytes. Its ByteBuf stays on the GC heap. */
+        KeelObjByteBuilder *bb = (KeelObjByteBuilder *)keel_gc_alloc_scoped(
+            rt, KEEL_OBJ_BYTE_BUILDER, sizeof(KeelObjByteBuilder));
+        bb->buf = NULL;
+        bb->used = 0;
+        inner = keel_val_obj(&bb->hdr);
     } else {
+        /* Heap only: BuilderFreeze returns this collection directly in O(1). */
         inner = create_inner_collection(rt, layout_kind);
     }
     size_t r_in = keel_gc_root_push(rt, inner);
-    KeelObjBuilder *b = (KeelObjBuilder *)keel_gc_alloc_young(rt, KEEL_OBJ_BUILDER, sizeof(KeelObjBuilder));
+    KeelObjBuilder *b = (KeelObjBuilder *)keel_gc_alloc_scoped(rt, KEEL_OBJ_BUILDER, sizeof(KeelObjBuilder));
     inner = rt->temp_roots[r_in];
     b->frozen = 0;
+    b->owns_inner = has_base ? 0 : 1;
     b->inner = inner;
     keel_gc_write_barrier(rt, &b->hdr, inner);
     keel_gc_root_pop(rt, mark);
@@ -2653,13 +2678,22 @@ int32_t keel_rt_builder_freeze(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_
     if (io && io->kind == KEEL_OBJ_BYTE_BUILDER) {
         KeelObjByteBuilder *bb = (KeelObjByteBuilder *)io;
         size_t used = bb->used;
+        KeelObjByteBuf *buf = bb->buf;
+        /* Drop the buffer edge before allocation may trigger GC, so a frozen
+         * ByteBuilder still sitting in the stack arena never promotes a dead buf. */
+        bb->buf = NULL;
+        bb->used = 0;
         size_t mark = rt->temp_root_count;
-        size_t r_buf = keel_gc_root_push(rt, bb->buf ? keel_val_obj(&bb->buf->hdr) : keel_val_unit());
+        size_t r_buf = keel_gc_root_push(rt, buf ? keel_val_obj(&buf->hdr) : keel_val_unit());
         KeelObjBytes *res = keel_alloc_bytes_view(rt, r_buf, 0, used);
         keel_gc_root_pop(rt, mark);
+        /* Clear the dead builder slot so amortized arena compaction can reclaim
+         * unaliased frozen builders in long loops without per-freeze slot scans. */
+        frame->hdr.slots[builder_slot] = keel_val_unit();
         frame->hdr.slots[dst] = keel_val_obj(&res->hdr);
         return KEEL_OK;
     }
+    frame->hdr.slots[builder_slot] = keel_val_unit();
     frame->hdr.slots[dst] = inner;
     return KEEL_OK;
 }
@@ -2679,7 +2713,14 @@ int32_t keel_rt_slice_borrow(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t 
     }
     size_t mark = rt->temp_root_count;
     size_t r_buf = keel_gc_root_push(rt, buf ? keel_val_obj(&buf->hdr) : keel_val_unit());
-    KeelObjSlice *sl = keel_alloc_slice_view(rt, r_buf, vstart + start, len);
+    /* `with_slice` hands this view only to its scoped callback (Law 1), so it lives
+     * in the stack arena until the enclosing frame or task run ends (INV-062). */
+    KeelObjSlice *sl = (KeelObjSlice *)keel_gc_alloc_scoped(rt, KEEL_OBJ_SLICE, sizeof(KeelObjSlice));
+    buf = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[r_buf]);
+    sl->buf = buf;
+    sl->start = vstart + start;
+    sl->len = len;
+    if (buf) keel_gc_write_barrier_obj(rt, &sl->hdr, &buf->hdr);
     keel_gc_root_pop(rt, mark);
     frame->hdr.slots[dst] = keel_val_obj(&sl->hdr);
     return KEEL_OK;
