@@ -22,7 +22,8 @@ pub record LazyUnit(lu_owner: link.Owner, lu_owner_key: String, lu_reloc_sym: St
 pub record LazySplitPlan(lsp_units: List[LazyUnit], lsp_glue_ll: String,
                          lsp_debug: Bool, lsp_opt_reuse: Bool, lsp_mode: meta.Mode,
                          lsp_symbols: Map[String, String], lsp_ctfe: Set[String],
-                         lsp_schemas: List[(String, ir.Schema)])
+                         lsp_schemas: List[(String, ir.Schema)],
+                         lsp_const_lits: Map[String, ir.Literal])
 
 fn owner_key(owner: link.Owner) -> String / {} = match owner {
   .OwnerPrelude => "prelude",
@@ -108,23 +109,52 @@ fn unit_needs_scalar_intrinsics(funcs: List[ir.Func]) -> Bool / {} {
   used
 }
 
-fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String]) -> String / {} {
+fn const_lit_sig(lit: ir.Literal) -> String / {} = match lit {
+  .LInt(n) => "i:${n}",
+  .LFloat(b) => "f:${b}",
+  .LBool(bv) => if bv { "b:1" } else { "b:0" },
+  .LRune(r) => "r:${r}",
+  _ => panic("unexpected non-scalar literal in unit_ctfe_sig")
+}
+
+fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String], const_lits: Map[String, ir.Literal]) -> String / Mut {
   let hits = List[String].build { out =>
     funcs.for_each(f => if ctfe.contains(f.name) { out.push(f.name) })
   }
-  if hits.len == 0 { "unbox-ssa-v2+simd-unbox-v1+abi-v2" } else { "unbox-ssa-v2+simd-unbox-v1+abi-v2:".concat(blake256.hash_string(hits.join("\u{0000}"))) }
+  let seen_c = MutSet[String].new()
+  let c_hits = MutList[String].new()
+  funcs.for_each(f => {
+    if !ctfe.contains(f.name) {
+      f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+        .ConstGet(cname) if !seen_c.contains(cname) => match const_lits.get(cname) {
+          .Some(lit) => {
+            ignore(seen_c.insert(cname))
+            c_hits.push("${cname}=${const_lit_sig(lit)}")
+          },
+          .None => unit
+        },
+        _ => unit
+      }))
+    }
+  })
+  let base = "unbox-ssa-v3+inline-containers-v1+simd-unbox-v1+abi-v2"
+  let with_ctfe = if hits.len == 0 { base } else { "${base}:ctfe:${blake256.hash_string(hits.join("\u{0000}"))}" }
+  if c_hits.len == 0 { with_ctfe } else { "${with_ctfe}:cl:${blake256.hash_string(c_hits.snapshot().join("\u{0000}"))}" }
 }
 
 fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[ir.Func],
-                  ctfe: Set[String]) -> (LazyUnit, List[emit.RelocRef], List[diag.Span]) / Mut {
+                  ctfe: Set[String], const_lits: Map[String, ir.Literal],
+                  schema_fields: Map[(String, String), Int]) -> (LazyUnit, List[emit.RelocRef], List[diag.Span]) / Mut {
   let key = owner_key(owner)
   let slots = MutMap[(String, String), Int].new()
   let entries = collect_unit_relocs(funcs, slots)
   let sym = reloc_symbol(mode, key, entries)
+  let eff_const_lits = if debug { Map[String, ir.Literal].build { _ => unit } } else { const_lits }
+  let eff_fields = if debug { Map[(String, String), Int].build { _ => unit } } else { schema_fields }
   let fast_fns = if debug {
     Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
-    emit.plan_fast_fns(funcs, ctfe)
+    emit.plan_fast_fns(funcs, ctfe, eff_const_lits, eff_fields)
   }
   let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
   let mut i = 0
@@ -136,7 +166,7 @@ fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[i
     let (source, start, stop, line, col) = pair.0
     diag.Span(source, start, stop, line, col)
   })
-  (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe), funcs), entries, local)
+  (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe, eff_const_lits), funcs), entries, local)
 }
 
 pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
@@ -148,16 +178,18 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
   let m = meta.create_empty()
   let code = MutList[String].new()
   let cfg = abi.native64()
+  let eff_const_lits = if p.lsp_debug { Map[String, ir.Literal].build { _ => unit } } else { p.lsp_const_lits }
+  let eff_fields = if p.lsp_debug { Map[(String, String), Int].build { _ => unit } } else { unbox.schema_fields_of(p.lsp_schemas) }
   let fast_fns = if p.lsp_debug {
     Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
-    emit.plan_fast_fns(u.lu_funcs, p.lsp_ctfe)
+    emit.plan_fast_fns(u.lu_funcs, p.lsp_ctfe, eff_const_lits, eff_fields)
   }
   let mut fi = 0
   while fi < u.lu_funcs.len {
     let f = u.lu_funcs[fi]
     match fast_fns.get(f.name) {
-      .Some(info) => emit.emit_fast_companion(code, f, info, fast_fns),
+      .Some(info) => emit.emit_fast_companion(code, cfg, f, info, fast_fns, eff_const_lits, eff_fields),
       .None => unit
     }
     fi = fi + 1
@@ -172,7 +204,7 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
     }
     let resolver = emit.UnitResolver(vis, step, u.lu_reloc_sym, slots, spans)
     let rplan = if p.lsp_opt_reuse { reuse.analyze_func(p.lsp_schemas, f) } else { reuse.empty_plan() }
-    let (_, used_r) = emit.emit_func_with_schemas(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, rplan, skinds)
+    let (_, used_r) = emit.emit_func_with_schemas(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, eff_const_lits, rplan, skinds)
     if used_r { any_reuse = true }
     i = i + 1
   }
@@ -216,6 +248,8 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
     i = i + 1
   }
   let ctfe = emit.const_reachable(program)
+  let const_lits = unbox.plan_scalar_const_lits(program)
+  let schema_fields = unbox.schema_fields_of(program.schemas)
   let m = meta.create_exact(program)
   let spans = MutList[diag.Span].new()
   spans.push(diag.no_span())
@@ -228,7 +262,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
     match groups.get(owner_key(owner)) {
       .None => unit,
       .Some(group) => {
-        let (u, refs, local) = plan_unit_meta(debug, mode, owner, group.snapshot(), ctfe)
+        let (u, refs, local) = plan_unit_meta(debug, mode, owner, group.snapshot(), ctfe, const_lits, schema_fields)
         let sym = u.lu_reloc_sym
         if seen.contains(sym) { return .Err("duplicate generated LLVM relocation symbol: ${sym}") }
         ignore(seen.insert(sym))
@@ -256,7 +290,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
   let sym_map = Map[String, String].build { sm =>
     symbols.entries().for_each(p => ignore(sm.insert(p.0, p.1)))
   }
-  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas))
+  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas, const_lits))
 }
 
 pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} =
