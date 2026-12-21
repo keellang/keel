@@ -22,6 +22,10 @@ Inductive ir_ty : Type :=
 | TRange
 | TFailure
 | TNever
+| TU8x16
+| TI32x4
+| TI64x2
+| TF64x2
 | TVar (name : string)
 | TOption (t : ir_ty)
 | TResult (ok err : ir_ty)
@@ -115,7 +119,8 @@ Inductive ir_opcode : Type :=
 | OpAsyncAwait
 | OpAsyncScope
 | OpParMap
-| OpParReduce.
+| OpParReduce
+| OpSimd (op : string).
 
 Definition value_id := nat.
 Definition ir_param := (value_id * ir_ty)%type.
@@ -197,7 +202,8 @@ Fixpoint ir_ty_eqb (a b : ir_ty) : bool :=
   match a, b with
   | TUnit, TUnit | TBool, TBool | TInt, TInt | TFloat, TFloat
   | TRune, TRune | TString, TString | TBytes, TBytes | TRange, TRange
-  | TFailure, TFailure | TNever, TNever => true
+  | TFailure, TFailure | TNever, TNever
+  | TU8x16, TU8x16 | TI32x4, TI32x4 | TI64x2, TI64x2 | TF64x2, TF64x2 => true
   | TVar x, TVar y => str_eqb x y
   | TOption x, TOption y | TList x, TList y | TSet x, TSet y
   | TMutList x, TMutList y | TMutSet x, TMutSet y
@@ -305,7 +311,8 @@ Fixpoint ty_wf_flag (allow_scoped : bool) (t : ir_ty) : bool :=
       andb ((fix go l := match l with [] => true | a :: r => andb (ty_wf_flag true a) (go r) end) ps)
            (ty_wf_flag false r)
   | TUnit | TBool | TInt | TFloat | TRune | TString | TBytes
-  | TRange | TFailure | TNever | TVar _ | TEvidence _ => true
+  | TRange | TFailure | TNever | TU8x16 | TI32x4 | TI64x2 | TF64x2
+  | TVar _ | TEvidence _ => true
   end.
 
 Definition storable_ty (t : ir_ty) : bool := ty_wf_flag false t.
@@ -419,7 +426,8 @@ Definition is_safepoint_op (op : ir_opcode) : bool :=
   | OpCellNew | OpClosureMake _ | OpCallDirect _ | OpCallIndirect
   | OpEvidenceMake _ | OpCallWitness _ | OpDeferPush | OpDeferRun
   | OpPanic | OpAtomicOp _ | OpMutexOp _ | OpChannelOp _ | OpTaskOp _
-  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpParMap | OpParReduce => true
+  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpParMap | OpParReduce
+  | OpSimd _ => true
   | _ => false
   end.
 

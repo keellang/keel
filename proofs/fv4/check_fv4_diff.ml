@@ -260,6 +260,10 @@ module ValidatorProjection = struct
     | "TRange", [] -> A.TRange
     | "TFailure", [] -> A.TFailure
     | "TNever", [] -> A.TNever
+    | "TU8x16", [] -> A.TU8x16
+    | "TI32x4", [] -> A.TI32x4
+    | "TI64x2", [] -> A.TI64x2
+    | "TF64x2", [] -> A.TF64x2
     | "TVar", [ n ] -> A.TVar (cl (as_str n))
     | "TOption", [ x ] -> A.TOption (project_ty x)
     | "TResult", [ a; b ] -> A.TResult (project_ty a, project_ty b)
@@ -382,6 +386,7 @@ module ValidatorProjection = struct
     | "AsyncScope", [] -> A.OpAsyncScope
     | "ParMap", [] -> A.OpParMap
     | "ParReduce", [] -> A.OpParReduce
+    | "SimdOp", [ s ] -> A.OpSimd (cl (as_str s))
     | tag, _ -> failwith ("unknown Opcode tag: " ^ tag)
 
   let project_instr j : A.ir_instr =

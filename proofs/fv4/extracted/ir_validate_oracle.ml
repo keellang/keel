@@ -205,6 +205,10 @@ module KeelIrAst =
   | TRange
   | TFailure
   | TNever
+  | TU8x16
+  | TI32x4
+  | TI64x2
+  | TF64x2
   | TVar of char list
   | TOption of ir_ty
   | TResult of ir_ty * ir_ty
@@ -310,6 +314,7 @@ module KeelIrAst =
   | OpAsyncScope
   | OpParMap
   | OpParReduce
+  | OpSimd of char list
 
   type value_id = int
 
@@ -516,6 +521,18 @@ module KeelIrAst =
                    | _ -> false)
     | TNever -> (match b with
                  | TNever -> true
+                 | _ -> false)
+    | TU8x16 -> (match b with
+                 | TU8x16 -> true
+                 | _ -> false)
+    | TI32x4 -> (match b with
+                 | TI32x4 -> true
+                 | _ -> false)
+    | TI64x2 -> (match b with
+                 | TI64x2 -> true
+                 | _ -> false)
+    | TF64x2 -> (match b with
+                 | TF64x2 -> true
                  | _ -> false)
     | TVar x -> (match b with
                  | TVar y -> str_eqb x y
@@ -1375,6 +1392,10 @@ let showable_ty = function
 | KeelIrAst.TFloat -> true
 | KeelIrAst.TRune -> true
 | KeelIrAst.TString -> true
+| KeelIrAst.TU8x16 -> true
+| KeelIrAst.TI32x4 -> true
+| KeelIrAst.TI64x2 -> true
+| KeelIrAst.TF64x2 -> true
 | _ -> false
 
 (** val is_evidence_ty : KeelIrAst.ir_ty -> bool **)
@@ -1520,6 +1541,9 @@ let rec require_cap_aux fuel schemas fns cap t =
           | KeelIrAst.TRune -> Inr ()
           | KeelIrAst.TString -> Inr ()
           | KeelIrAst.TBytes -> Inr ()
+          | KeelIrAst.TU8x16 -> Inr ()
+          | KeelIrAst.TI32x4 -> Inr ()
+          | KeelIrAst.TI64x2 -> Inr ()
           | KeelIrAst.TOption x -> require_cap_aux fuel' schemas fns cap x
           | KeelIrAst.TTuple xs ->
             bind_res
@@ -1749,6 +1773,10 @@ let rec schema_param_edges schemas src t =
     | KeelIrAst.TRange -> []
     | KeelIrAst.TFailure -> []
     | KeelIrAst.TNever -> []
+    | KeelIrAst.TU8x16 -> []
+    | KeelIrAst.TI32x4 -> []
+    | KeelIrAst.TI64x2 -> []
+    | KeelIrAst.TF64x2 -> []
     | KeelIrAst.TVar _ -> []
     | KeelIrAst.TOption _ -> []
     | KeelIrAst.TResult (_, _) -> []
@@ -1805,6 +1833,10 @@ let rec schema_param_edges schemas src t =
     | KeelIrAst.TRange -> []
     | KeelIrAst.TFailure -> []
     | KeelIrAst.TNever -> []
+    | KeelIrAst.TU8x16 -> []
+    | KeelIrAst.TI32x4 -> []
+    | KeelIrAst.TI64x2 -> []
+    | KeelIrAst.TF64x2 -> []
     | KeelIrAst.TVar _ -> []
     | KeelIrAst.TOption x -> schema_param_edges schemas src x
     | KeelIrAst.TResult (k, v) ->
@@ -3102,6 +3134,388 @@ let check_string_op op = function
       | _ :: _ ->
         Inl
           ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('s'::('t'::('r'::('i'::('n'::('g'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::(' '::('a'::('r'::('i'::('t'::('y'::[]))))))))))))))))))))))))))))))))
+
+(** val simd_info :
+    char list ->
+    ((((KeelIrAst.ir_ty * KeelIrAst.ir_ty) * int) * bool) * bool) option **)
+
+let simd_info prefix =
+  if KeelIrAst.str_eqb prefix ('u'::('8'::('x'::('1'::('6'::[])))))
+  then Some ((((KeelIrAst.TU8x16, KeelIrAst.TInt), (Stdlib.Int.succ
+         (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+         (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+         (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+         (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+         0))))))))))))))))), true), true)
+  else if KeelIrAst.str_eqb prefix ('i'::('3'::('2'::('x'::('4'::[])))))
+       then Some ((((KeelIrAst.TI32x4, KeelIrAst.TInt), (Stdlib.Int.succ
+              (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ 0))))),
+              true), true)
+       else if KeelIrAst.str_eqb prefix ('i'::('6'::('4'::('x'::('2'::[])))))
+            then Some ((((KeelIrAst.TI64x2, KeelIrAst.TInt), (Stdlib.Int.succ
+                   (Stdlib.Int.succ 0))), true), false)
+            else if KeelIrAst.str_eqb prefix
+                      ('f'::('6'::('4'::('x'::('2'::[])))))
+                 then Some ((((KeelIrAst.TF64x2, KeelIrAst.TFloat),
+                        (Stdlib.Int.succ (Stdlib.Int.succ 0))), false), false)
+                 else None
+
+(** val simd_split_aux :
+    char list -> char list -> (char list * char list) option **)
+
+let rec simd_split_aux acc = function
+| [] -> None
+| c::rest ->
+  if (=) c '.'
+  then Some (acc, rest)
+  else simd_split_aux (append acc (c::[])) rest
+
+(** val simd_split : char list -> (char list * char list) option **)
+
+let simd_split op =
+  simd_split_aux [] op
+
+(** val check_simd_op :
+    char list -> KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum **)
+
+let check_simd_op op args =
+  match simd_split op with
+  | Some p ->
+    let (prefix, method0) = p in
+    (match simd_info prefix with
+     | Some p0 ->
+       let (p1, has_sat) = p0 in
+       let (p2, is_int) = p1 in
+       let (p3, lanes) = p2 in
+       let (vty, lane) = p3 in
+       let n = length args in
+       if (&&)
+            (KeelIrAst.str_eqb method0 ('s'::('p'::('l'::('a'::('t'::[]))))))
+            ((&&) ((=) n (Stdlib.Int.succ 0)) (ty_list_eqb args (lane :: [])))
+       then Inr vty
+       else if (&&)
+                 (KeelIrAst.str_eqb method0
+                   ('f'::('r'::('o'::('m'::('_'::('l'::('a'::('n'::('e'::('s'::[])))))))))))
+                 ((&&) ((=) n lanes)
+                   (forallb (KeelIrAst.ir_ty_eqb lane) args))
+            then Inr vty
+            else if (&&)
+                      (KeelIrAst.str_eqb method0
+                        ('l'::('o'::('a'::('d'::('_'::('b'::('y'::('t'::('e'::('s'::[])))))))))))
+                      (ty_list_eqb args
+                        (KeelIrAst.TBytes :: (KeelIrAst.TInt :: [])))
+                 then Inr vty
+                 else if (&&)
+                           (KeelIrAst.str_eqb method0
+                             ('l'::('o'::('a'::('d'::('_'::('s'::('l'::('i'::('c'::('e'::[])))))))))))
+                           (ty_list_eqb args ((KeelIrAst.TScopedView
+                             (('B'::('y'::('t'::('e'::('S'::('l'::('i'::('c'::('e'::[]))))))))),
+                             [])) :: (KeelIrAst.TInt :: [])))
+                      then Inr vty
+                      else if (&&)
+                                (KeelIrAst.str_eqb method0
+                                  ('f'::('r'::('o'::('m'::('_'::('b'::('i'::('t'::('s'::[]))))))))))
+                                ((&&) (negb is_int)
+                                  (ty_list_eqb args (KeelIrAst.TI64x2 :: [])))
+                           then Inr KeelIrAst.TF64x2
+                           else if (&&)
+                                     (KeelIrAst.str_eqb method0
+                                       ('e'::('x'::('t'::('r'::('a'::('c'::('t'::[]))))))))
+                                     (ty_list_eqb args
+                                       (vty :: (KeelIrAst.TInt :: [])))
+                                then Inr lane
+                                else if (&&)
+                                          (KeelIrAst.str_eqb method0
+                                            ('r'::('e'::('p'::('l'::('a'::('c'::('e'::[]))))))))
+                                          (ty_list_eqb args
+                                            (vty :: (KeelIrAst.TInt :: (lane :: []))))
+                                     then Inr vty
+                                     else if (&&)
+                                               (KeelIrAst.str_eqb method0
+                                                 ('t'::('o'::('_'::('b'::('y'::('t'::('e'::('s'::[])))))))))
+                                               (ty_list_eqb args (vty :: []))
+                                          then Inr KeelIrAst.TBytes
+                                          else if (&&)
+                                                    (KeelIrAst.str_eqb
+                                                      method0
+                                                      ('t'::('o'::('_'::('u'::('8'::('x'::('1'::('6'::[])))))))))
+                                                    (ty_list_eqb args
+                                                      (vty :: []))
+                                               then Inr KeelIrAst.TU8x16
+                                               else if (&&)
+                                                         (KeelIrAst.str_eqb
+                                                           method0
+                                                           ('t'::('o'::('_'::('i'::('3'::('2'::('x'::('4'::[])))))))))
+                                                         (ty_list_eqb args
+                                                           (vty :: []))
+                                                    then Inr KeelIrAst.TI32x4
+                                                    else if (&&)
+                                                              (KeelIrAst.str_eqb
+                                                                method0
+                                                                ('t'::('o'::('_'::('i'::('6'::('4'::('x'::('2'::[])))))))))
+                                                              (ty_list_eqb
+                                                                args
+                                                                (vty :: []))
+                                                         then Inr
+                                                                KeelIrAst.TI64x2
+                                                         else if (&&)
+                                                                   (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('t'::('o'::('_'::('f'::('6'::('4'::('x'::('2'::[])))))))))
+                                                                   (ty_list_eqb
+                                                                    args
+                                                                    (vty :: []))
+                                                              then Inr
+                                                                    KeelIrAst.TF64x2
+                                                              else if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('t'::('o'::('_'::('b'::('i'::('t'::('s'::[]))))))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    is_int)
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                   then 
+                                                                    Inr
+                                                                    KeelIrAst.TI64x2
+                                                                   else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('n'::('o'::('t'::[]))))
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: []))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('b'::('i'::('t'::('s'::('e'::('l'::('e'::('c'::('t'::[]))))))))))
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: (vty :: (vty :: []))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('n'::('e'::('g'::[]))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    (KeelIrAst.str_eqb
+                                                                    prefix
+                                                                    ('u'::('8'::('x'::('1'::('6'::[])))))))
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('w'::('r'::('a'::('p'::('p'::('i'::('n'::('g'::('_'::('s'::('u'::('m'::[])))))))))))))
+                                                                    ((&&)
+                                                                    is_int
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr
+                                                                    KeelIrAst.TInt
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('u'::('m'::('_'::('u'::('6'::('4'::[]))))))))
+                                                                    ((&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    prefix
+                                                                    ('u'::('8'::('x'::('1'::('6'::[]))))))
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr
+                                                                    KeelIrAst.TInt
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('u'::('m'::('_'::('i'::('6'::('4'::[]))))))))
+                                                                    ((&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    prefix
+                                                                    ('i'::('3'::('2'::('x'::('4'::[]))))))
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr
+                                                                    KeelIrAst.TInt
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('d'::('i'::('v'::[]))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    is_int)
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: (vty :: []))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('a'::('b'::('s'::[]))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    is_int)
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('q'::('r'::('t'::[])))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    is_int)
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('u'::('m'::[]))))
+                                                                    ((&&)
+                                                                    (negb
+                                                                    is_int)
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: [])))
+                                                                    then 
+                                                                    Inr
+                                                                    KeelIrAst.TFloat
+                                                                    else 
+                                                                    if 
+                                                                    ty_list_eqb
+                                                                    args
+                                                                    (vty :: (vty :: []))
+                                                                    then 
+                                                                    if 
+                                                                    KeelIrAst.str_mem
+                                                                    method0
+                                                                    (('a'::('n'::('d'::[]))) :: (('o'::('r'::[])) :: (('x'::('o'::('r'::[]))) :: (('a'::('d'::('d'::[]))) :: (('s'::('u'::('b'::[]))) :: (('m'::('u'::('l'::[]))) :: []))))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    has_sat
+                                                                    ((||)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('a'::('t'::('_'::('a'::('d'::('d'::[]))))))))
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('a'::('t'::('_'::('s'::('u'::('b'::[])))))))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    ((||)
+                                                                    has_sat
+                                                                    (negb
+                                                                    is_int))
+                                                                    ((||)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('m'::('i'::('n'::[]))))
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('m'::('a'::('x'::[])))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    if 
+                                                                    KeelIrAst.str_mem
+                                                                    method0
+                                                                    (('e'::('q'::('_'::('m'::('a'::('s'::('k'::[]))))))) :: (('l'::('t'::('_'::('m'::('a'::('s'::('k'::[]))))))) :: (('l'::('e'::('_'::('m'::('a'::('s'::('k'::[]))))))) :: (('g'::('t'::('_'::('m'::('a'::('s'::('k'::[]))))))) :: (('g'::('e'::('_'::('m'::('a'::('s'::('k'::[]))))))) :: [])))))
+                                                                    then 
+                                                                    Inr
+                                                                    (if is_int
+                                                                    then vty
+                                                                    else 
+                                                                    KeelIrAst.TI64x2)
+                                                                    else 
+                                                                    Inl
+                                                                    ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('S'::('I'::('M'::('D'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::[]))))))))))))))))))))))
+                                                                    else 
+                                                                    if 
+                                                                    (&&)
+                                                                    is_int
+                                                                    (ty_list_eqb
+                                                                    args
+                                                                    (vty :: (KeelIrAst.TInt :: [])))
+                                                                    then 
+                                                                    if 
+                                                                    (||)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('h'::('l'::[]))))
+                                                                    ((||)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('s'::('h'::('r'::[]))))
+                                                                    ((&&)
+                                                                    (KeelIrAst.str_eqb
+                                                                    method0
+                                                                    ('u'::('s'::('h'::('r'::[])))))
+                                                                    (negb
+                                                                    (KeelIrAst.str_eqb
+                                                                    prefix
+                                                                    ('u'::('8'::('x'::('1'::('6'::[])))))))))
+                                                                    then 
+                                                                    Inr vty
+                                                                    else 
+                                                                    Inl
+                                                                    ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('S'::('I'::('M'::('D'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::[]))))))))))))))))))))))
+                                                                    else 
+                                                                    Inl
+                                                                    ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('S'::('I'::('M'::('D'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::[]))))))))))))))))))))))
+     | None ->
+       Inl
+         ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('S'::('I'::('M'::('D'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::[])))))))))))))))))))))))
+  | None ->
+    Inl
+      ('i'::('n'::('v'::('a'::('l'::('i'::('d'::(' '::('S'::('I'::('M'::('D'::(' '::('o'::('p'::('e'::('r'::('a'::('t'::('i'::('o'::('n'::[]))))))))))))))))))))))
 
 (** val check_index_op :
     KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum **)
@@ -10400,6 +10814,18 @@ let same_ty_head a b =
   | KeelIrAst.TNever -> (match b with
                          | KeelIrAst.TNever -> true
                          | _ -> false)
+  | KeelIrAst.TU8x16 -> (match b with
+                         | KeelIrAst.TU8x16 -> true
+                         | _ -> false)
+  | KeelIrAst.TI32x4 -> (match b with
+                         | KeelIrAst.TI32x4 -> true
+                         | _ -> false)
+  | KeelIrAst.TI64x2 -> (match b with
+                         | KeelIrAst.TI64x2 -> true
+                         | _ -> false)
+  | KeelIrAst.TF64x2 -> (match b with
+                         | KeelIrAst.TF64x2 -> true
+                         | _ -> false)
   | KeelIrAst.TVar x ->
     (match b with
      | KeelIrAst.TVar y -> KeelIrAst.str_eqb x y
@@ -11072,6 +11498,10 @@ let compute_func_tokens f edge_xfers defs =
                | KeelIrAst.TRange -> []
                | KeelIrAst.TFailure -> []
                | KeelIrAst.TNever -> []
+               | KeelIrAst.TU8x16 -> []
+               | KeelIrAst.TI32x4 -> []
+               | KeelIrAst.TI64x2 -> []
+               | KeelIrAst.TF64x2 -> []
                | KeelIrAst.TVar _ -> []
                | KeelIrAst.TOption _ -> []
                | KeelIrAst.TResult (_, _) -> []
@@ -11529,6 +11959,10 @@ let compute_evidence_origins f =
            | KeelIrAst.TRange -> []
            | KeelIrAst.TFailure -> []
            | KeelIrAst.TNever -> []
+           | KeelIrAst.TU8x16 -> []
+           | KeelIrAst.TI32x4 -> []
+           | KeelIrAst.TI64x2 -> []
+           | KeelIrAst.TF64x2 -> []
            | KeelIrAst.TVar _ -> []
            | KeelIrAst.TOption _ -> []
            | KeelIrAst.TResult (_, _) -> []
@@ -11601,6 +12035,10 @@ let compute_evidence_origins f =
                | KeelIrAst.TRange -> []
                | KeelIrAst.TFailure -> []
                | KeelIrAst.TNever -> []
+               | KeelIrAst.TU8x16 -> []
+               | KeelIrAst.TI32x4 -> []
+               | KeelIrAst.TI64x2 -> []
+               | KeelIrAst.TF64x2 -> []
                | KeelIrAst.TVar _ -> []
                | KeelIrAst.TOption _ -> []
                | KeelIrAst.TResult (_, _) -> []
@@ -13302,6 +13740,8 @@ let check_instr_effects_and_typing p f ev_origins facts i arg_tys =
           (check_par_reduce p.KeelIrAst.p_schemas p.KeelIrAst.p_functions
             arg_tys)
           i.KeelIrAst.i_ty
+      | KeelIrAst.OpSimd op ->
+        check_builtin_result (check_simd_op op arg_tys) i.KeelIrAst.i_ty
       | _ ->
         check_cond
           ((&&) ((=) (length arg_tys) 0)

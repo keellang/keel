@@ -218,7 +218,8 @@ Fixpoint subst_ty (env : list (string * ir_ty)) (t : ir_ty) : ir_ty :=
       TScopedFn ((fix go l := match l with [] => [] | a :: r => subst_ty env a :: go r end) ps)
                 (subst_ty env r) es
   | TUnit | TBool | TInt | TFloat | TRune | TString | TBytes
-  | TRange | TFailure | TNever | TEvidence _ => t
+  | TRange | TFailure | TNever | TU8x16 | TI32x4 | TI64x2 | TF64x2
+  | TEvidence _ => t
   end.
 
 Definition subst_fields (env : list (string * ir_ty)) (fs : list ir_field) : list ir_field :=
@@ -284,7 +285,8 @@ Definition variant_owner (t : ir_ty) : option string :=
 
 Definition showable_ty (t : ir_ty) : bool :=
   match t with
-  | TUnit | TBool | TInt | TFloat | TRune | TString => true
+  | TUnit | TBool | TInt | TFloat | TRune | TString
+  | TU8x16 | TI32x4 | TI64x2 | TF64x2 => true
   | _ => false
   end.
 
@@ -365,7 +367,8 @@ Fixpoint structural_cap (fuel : nat) (schemas : list (string * ir_schema))
           andb (structural_cap fuel' schemas cap seen k)
                (structural_cap fuel' schemas cap seen v)
       | TUnit | TBool | TInt | TFloat | TRune | TString | TBytes
-      | TRange | TFailure | TNever | TEvidence _ => true
+      | TRange | TFailure | TNever | TU8x16 | TI32x4 | TI64x2 | TF64x2
+      | TEvidence _ => true
       end
   end.
 
@@ -402,7 +405,8 @@ Fixpoint require_cap_aux (fuel : nat) (schemas : list (string * ir_schema))
                          "type does not satisfy Sendable"
           | CapKey | CapEqOnly | CapHashOnly | CapKeyExec =>
               match t with
-              | TUnit | TBool | TInt | TRune | TString | TBytes => inr tt
+              | TUnit | TBool | TInt | TRune | TString | TBytes
+              | TU8x16 | TI32x4 | TI64x2 => inr tt
               | TOption x | TList x | TSet x => require_cap_aux fuel' schemas fns cap x
               | TMap k v =>
                   bind_res (require_cap_aux fuel' schemas fns cap k) (fun _ =>
@@ -506,7 +510,8 @@ Fixpoint wf_ty_in (schemas : list (string * ir_schema)) (allow_scoped : bool) (t
       andb ((fix go l := match l with [] => true | a :: rest => andb (wf_ty_in schemas true a) (go rest) end) ps)
            (wf_ty_in schemas false r)
   | TUnit | TBool | TInt | TFloat | TRune | TString | TBytes
-  | TRange | TFailure | TNever | TVar _ | TEvidence _ => true
+  | TRange | TFailure | TNever | TU8x16 | TI32x4 | TI64x2 | TF64x2
+  | TVar _ | TEvidence _ => true
   end.
 
 Definition flow_node := (string * nat * string)%type.

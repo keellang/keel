@@ -28,7 +28,7 @@ V1_RUNTIME = set("""
 keel_cabi.c keel_cabi.h keel_cabi_check.c keel_cabi_check.h
 keel_float.c keel_gc.c keel_gc_core.c keel_gc_core.h
 keel_host_os.c keel_ops.c keel_prof.c keel_reactor.c keel_rt.h keel_rt_internal.h
-keel_sched.c test_abi_v05.c test_gc_smoke.c
+keel_sched.c keel_simd.c test_abi_v05.c test_gc_smoke.c
 """.split())
 MANIFEST = "MANIFEST.sha256"
 SYNTHETIC_HOST_LITERALS = {b'C:/Main.keel'}  # compiler/main.keel drive-root test
