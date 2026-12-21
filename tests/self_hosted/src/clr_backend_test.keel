@@ -1,0 +1,304 @@
+import package keel_compiler module clr.clr_abi
+import package keel_compiler module clr.clr_compile
+import package keel_compiler module clr.clr_emit
+import package keel_compiler module clr.clr_run
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+// Unit tests and differential parity checks for the experimental .NET CLR IL backend.
+
+fn clr_required() -> Bool / IO = match io.get_env("KEEL_REQUIRE_CLR") {
+  .Ok(.Some("1")) => true,
+  _ => false
+}
+
+fn clr_available() -> Bool / IO {
+  match clr_run.find_dotnet() { .Err(_) => return false, .Ok(_) => unit }
+  match clr_run.find_ilasm() { .Err(_) => return false, .Ok(_) => unit }
+  match clr_run.find_csc() { .Err(_) => return false, .Ok(_) => unit }
+  match clr_run.default_runtime_dir() { .Err(_) => return false, .Ok(_) => unit }
+  true
+}
+
+fn eval_observe_text(v: iv.Verified) -> String / {IO, Async, Mut} {
+  let p = iv.program(v)
+  let outcome = await ir_eval.observe(v, p.entry_name, [], 4096, false)
+  match outcome.ctfe_error { .Some(msg) => return "E_CTFE: ${msg}", .None => unit }
+  match outcome.result {
+    .Ok(x) => {
+      let log = outcome.trace_log.map(s => ev.show_value(ev.Value.VString(s))).join(", ")
+      "value: ${ev.show_value(x)}\ntrace: [${log}]\n"
+    },
+    .Err(e) => {
+      let rest = e.suppressed.map(pair => "\nsuppressed: ".concat(pair.0)).join("")
+      "E_RUNTIME: ${e.primary}${rest}\n"
+    }
+  }
+}
+
+fn run_clr_capture(v: iv.Verified) -> Result[(Int, String, String), String] / {IO, Mut} {
+  let il = clr_compile.emit_il(v)?
+  let rt_dir = clr_run.default_runtime_dir()?
+  let dotnet = clr_run.find_dotnet()?
+  let ver_res = io.run(dotnet, ["--list-runtimes"])?
+  let ver_txt = match ver_res.1.to_string() { .Ok(s) => s, .Err(_) => "" }
+  let mut best_ver = ""
+  let vb = ver_txt.bytes()
+  let mut st = 0
+  let mut i = 0
+  let prefix = b"Microsoft.NETCore.App "
+  while i <= vb.len {
+    if i == vb.len || vb[i] == 10 {
+      let sp = if i > st && vb[i - 1] == 13 { i - 1 } else { i }
+      let line = vb[st..<sp]
+      if line.len > prefix.len && line[0..<prefix.len] == prefix {
+        let mut j = prefix.len
+        while j < line.len && line[j] != 32 { j = j + 1 }
+        match line[prefix.len..<j].to_string() { .Ok(vs) => best_ver = vs, .Err(_) => unit }
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  if best_ver == "" { return .Err("no Microsoft.NETCore.App runtime found") }
+  let mut maj_end = 0
+  let bb = best_ver.bytes()
+  while maj_end < bb.len && bb[maj_end] != 46 { maj_end = maj_end + 1 }
+  let maj = match bb[0..<maj_end].to_string() { .Ok(m) => m, .Err(_) => "10" }
+  let base_tmp = match io.get_env("TMP") {
+    .Ok(.Some(t)) if t != "" => t,
+    _ => match io.get_env("TEMP") { .Ok(.Some(t)) if t != "" => t, _ => "/tmp" }
+  }
+  let dir = "${base_tmp}/keel_clr_test_${io.pid()}_${io.monotonic_ns()}"
+  io.create_dir(dir)?
+  let il_p = "${dir}/prog.il"
+  let rt_dll = "${dir}/KeelClrRt.dll"
+  let dll_p = "${dir}/prog.dll"
+  let rc_p = "${dir}/prog.runtimeconfig.json"
+  let rc = "{\"runtimeOptions\":{\"tfm\":\"net${maj}.0\",\"framework\":{\"name\":\"Microsoft.NETCore.App\",\"version\":\"${best_ver}\"}}}\n"
+  io.write_file(il_p, il)?
+  clr_run.compile_runtime_dll(rt_dir, rt_dll)?
+  clr_run.assemble_il(il_p, dll_p, false)?
+  io.write_file(rc_p, rc)?
+  let run_res = io.run(dotnet, [dll_p])
+  ignore(io.remove_file(il_p))
+  ignore(io.remove_file(rt_dll))
+  ignore(io.remove_file(dll_p))
+  ignore(io.remove_file(rc_p))
+  ignore(io.remove_dir(dir))
+  let (code, out_b, err_b) = run_res?
+  let out_s = match out_b.to_string() { .Ok(s) => s, .Err(_) => "" }
+  let err_s = match err_b.to_string() { .Ok(s) => s, .Err(_) => "" }
+  .Ok((code, out_s, err_s))
+}
+
+fn contains(s: String, sub: String) -> Bool / {} {
+  let hb = s.bytes()
+  let nb = sub.bytes()
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<i + nb.len] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn normalize_lf(s: String) -> String / {} = text_replace_crlf(s)
+
+fn text_replace_crlf(s: String) -> String / {} {
+  let bs = s.bytes()
+  let out = Bytes.build { buf =>
+    let mut i = 0
+    while i < bs.len {
+      if bs[i] == 13 && i + 1 < bs.len && bs[i + 1] == 10 {
+        buf.push_byte(10)
+        i = i + 2
+      } else {
+        buf.push_byte(bs[i])
+        i = i + 1
+      }
+    }
+  }
+  match out.to_string() { .Ok(t) => t, .Err(_) => s }
+}
+
+pub fn test_clr_il_emission_and_validation() -> Result[Unit, String] / Mut {
+  let src = "fn count(n: Int, acc: Int) -> Int = if n == 0 { acc } else { count(n - 1, acc + 1) }\nfn main() -> Int = count(5, 37)\n"
+  let v = ir_source.lower("clr_smoke.keel", src)?
+  let il1 = clr_compile.emit_il(v)?
+  let il2 = clr_compile.emit_il(v)?
+  if il1 != il2 { return .Err("CLR IL emission is not deterministic") }
+  clr_compile.validate_il(il1)?
+  if !contains(il1, "KeelProgram") || !contains(il1, "InitProgram") || !contains(il1, "Step_0") {
+    return .Err("CLR IL missing expected structure")
+  }
+  if !contains(il1, "CommitTailSelf") {
+    return .Err("CLR IL missing TailSelf emission")
+  }
+  if clr_abi.u64_hex(-9223372036854775807 - 1) != "0x8000000000000000" {
+    return .Err("u64_hex failed on Int64 min_int")
+  }
+  if clr_abi.is_ascii_plain("雪") {
+    return .Err("is_ascii_plain must reject non-ASCII UTF-8")
+  }
+  match clr_compile.validate_il(".assembly extern mscorlib {") {
+    .Ok(_) => return .Err("validate_il accepted malformed IL"),
+    .Err(_) => unit
+  }
+  // Ensure NaN bit payloads are preserved verbatim as 64-bit hex in emitted CIL.
+  let at = diag.no_span()
+  let nan_bits = 0x7ff8000000000123
+  let blk = ir.Block(0, [], [
+    ir.Instr(0, .TFloat, .Lit(.LFloat(nan_bits)), [], at),
+    ir.Instr(1, .TInt, .IntOp("to_bits"), [0], at)
+  ], .Return(1))
+  let f = ir.Func("main", [], [], .TInt, .Some([]), [], 0, [blk], false)
+  let nan_v = iv.validate_program(ir.Program([], [], [f], "main", .EvalMode, .None))?
+  let nan_il = clr_compile.emit_il(nan_v)?
+  if !contains(nan_il, "0x7ff8000000000123") {
+    return .Err("CLR IL did not preserve exact NaN bit pattern")
+  }
+  .Ok(unit)
+}
+
+pub fn test_clr_core_v03_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  if !clr_available() {
+    if clr_required() { return .Err("KEEL_REQUIRE_CLR=1 but dotnet/ilasm/csc/runtime unavailable") }
+    return .Ok(unit)
+  }
+  let s_int = """
+    fn main() -> (String, String, String, Int, Int) {
+      let ov = match recover { 9223372036854775807 + 1 } { .Err(f) => f.primary, .Ok(_) => "bad" }
+      let sh = match recover { 1 << 64 } { .Err(f) => f.primary, .Ok(_) => "bad" }
+      let dz = match recover { 7 / 0 } { .Err(f) => f.primary, .Ok(_) => "bad" }
+      let mn = -9223372036854775807 - 1
+      let mr = mn % -1
+      let w = mn.wrapping_neg()
+      (ov, sh, dz, mr, w)
+    }
+    """
+  let s_float = """
+    fn main() -> (Int, Int, Int, String, String, String, Bool) {
+      let nz = -0.0
+      let nan = 0.0 / 0.0
+      let r1 = match recover { (1.0e300).to_int() } { .Err(f) => f.primary, .Ok(_) => "bad" }
+      (nz.to_bits(), (-nz).to_bits(), (1.0 / nz).to_bits(), nz.to_string(), (0.0).to_string(), r1, nan == nan)
+    }
+    """
+  let s_rec = """
+    fn main() -> (String, List[String]) {
+      let r = recover {
+        defer { trace("d1") }
+        defer { trace("d2"); panic("sec") }
+        panic("pri")
+        0
+      }
+      match r {
+        .Err(f) => (f.primary, f.suppressed),
+        .Ok(_) => ("bad", [])
+      }
+    }
+    """
+  let s_col = """
+    record Key(id: Int) : Eq, Hashable {
+      pub fn eq(self, other: Key) -> Bool / {} = self.id == other.id
+      pub fn hash(self, h: scoped HashState) -> Unit / {} = h.write_int(self.id)
+    }
+    interface Label { fn tag(self) -> String / {} }
+    witness KeyLabel : Label for Key { fn tag(self) -> String / {} = "k:".concat(self.id.to_string()) }
+    fn get_tag[T](x: T, using w: Label[T]) -> String = w.tag(x)
+    class Box(mut n: Int)
+    fn main() -> (Int, Bool, Bool, String, Option[Int]) {
+      let m = MutMap[Key, Int].new()
+      ignore(m.insert(Key(1), 10))
+      ignore(m.insert(Key(2), 20))
+      let s = Set[Int].build { out => ignore(out.insert(3)); ignore(out.insert(3)); ignore(out.insert(4)) }
+      let a = Box(1)
+      let b = a
+      let c = Box(1)
+      (m.len + s.len, ref_eq(a, b), ref_eq(a, c), get_tag(Key(7), using: KeyLabel), m.get(Key(2)))
+    }
+    """
+  let s_clo = """
+    fn tloop(n: Int, acc: Int) -> Int = if n == 0 { acc } else { tloop(n - 1, acc + 1) }
+    fn bounce(n: Int) -> Bounce[Int] = if n == 0 { .Done(42) } else { .More(() => bounce(n - 1)) }
+    fn mk(k: Int) -> fn(Int) -> Int = x => x + k
+    fn main() -> (Int, Int, Int) {
+      let add5 = mk(5)
+      (tloop(50000, 0), trampoline(bounce(10000)), add5(37))
+    }
+    """
+  let s_async = """
+    fn main() -> (Bool, Bool, Option[Int], List[Int]) / {Async, IO, Mut} {
+      let m = Mutex[Int].new(1)
+      ignore(recover { m.with_lock { g => g.set(9); panic("boom") } })
+      let poisoned = match recover { m.with_lock { g => g.get() } } {
+        .Err(f) => f.primary == "mutex poisoned",
+        .Ok(_) => false
+      }
+      let ch = Channel[Int].new()
+      let child = await async.spawn {
+        defer { trace("c"); panic("s") }
+        ignore(await ch.recv())
+      }
+      child.cancel()
+      let c_ok = match await child.join() {
+        .Err(f) => f.primary == "cancelled" && f.suppressed == ["s"],
+        .Ok(_) => false
+      }
+      let mapped = par.map([1, 2, 3, 4], x => x * x)
+      let reduced = par.reduce(mapped, (a, b) => a + b)
+      (poisoned, c_ok, reduced, mapped)
+    }
+    """
+  let s_simd = """
+    fn main() -> (Int, Int, Int, Float, Bool) {
+      let u = U8x16.splat(3).add(U8x16.splat(254))
+      let i4 = I32x4.from_lanes(1, -2, 3, 4)
+      let i2 = I64x2.from_lanes(10, 20).add(I64x2.splat(5))
+      let f2 = F64x2.from_lanes(1.5, 4.0).sqrt()
+      let nz = F64x2.from_lanes(-0.0, 0.0)
+      (u.sum_u64(), i4.sum_i64(), i2.wrapping_sum(), f2.sum(), nz == F64x2.from_lanes(0.0, -0.0))
+    }
+    """
+  let cases: List[(String, String)] = [
+    ("int_checked_and_shifts", s_int),
+    ("float_ieee754_bits", s_float),
+    ("recover_defer_suppressed", s_rec),
+    ("collections_and_witness", s_col),
+    ("closures_trampoline_tailself", s_clo),
+    ("async_cancel_mutex_par", s_async),
+    ("simd_scalar_ops", s_simd),
+  ]
+  let mut k = 0
+  while k < cases.len {
+    let (name, src) = cases[k]
+    let v = ir_source.lower("${name}.keel", src)?
+    let want = await eval_observe_text(v)
+    let (code, out_s, err_s) = run_clr_capture(v)?
+    let got = normalize_lf(out_s)
+    if code != 0 || got != want {
+      return .Err("CLR parity mismatch on ${name}: exit=${code}\nwant:\n${want}\ngot:\n${got}\nstderr:\n${err_s}")
+    }
+    k = k + 1
+  }
+  // Exact NaN payload preservation across CLR runtime execution.
+  let at = diag.no_span()
+  let nan_bits = 0x7ff8000000000123
+  let blk = ir.Block(0, [], [
+    ir.Instr(0, .TFloat, .Lit(.LFloat(nan_bits)), [], at),
+    ir.Instr(1, .TInt, .IntOp("to_bits"), [0], at)
+  ], .Return(1))
+  let f = ir.Func("main", [], [], .TInt, .Some([]), [], 0, [blk], false)
+  let nan_v = iv.validate_program(ir.Program([], [], [f], "main", .EvalMode, .None))?
+  let want_nan = await eval_observe_text(nan_v)
+  let (nc, nout, nerr) = run_clr_capture(nan_v)?
+  if nc != 0 || normalize_lf(nout) != want_nan {
+    return .Err("CLR NaN payload mismatch: exit=${nc} want=${want_nan} got=${nout} err=${nerr}")
+  }
+  .Ok(unit)
+}

@@ -1,0 +1,503 @@
+package keel_compiler version "1.0.0"
+module clr.clr_emit
+
+import module ir.ir
+import module ir.ir_validate as validate
+import module clr.clr_abi as abi
+import module clr.clr_meta as meta
+
+fn block_idx(plan: meta.FuncPlan, label: Int) -> Int / {} =
+  match plan.block_to_idx.get(label) {
+    .Some(idx) => idx,
+    .None => panic("missing target block ${label} in ${plan.name}")
+  }
+
+fn ty_code(t: ir.IrTy) -> String / {} = match t {
+  .TBytes => "bytes",
+  .TList(_) => "list",
+  .TMutList(_) => "mut_list",
+  .TSet(_) => "set",
+  .TMutSet(_) => "mut_set",
+  .TMap(_, _) => "map",
+  .TMutMap(_, _) => "mut_map",
+  .TScopedMut(.TBytes) => "builder_bytes",
+  .TScopedMut(.TList(_)) => "builder_list",
+  .TScopedMut(.TSet(_)) => "builder_set",
+  .TScopedMut(.TMap(_, _)) => "builder_map",
+  .TScopedMut(.TNominal(_, _)) => "builder_record",
+  _ => "other"
+}
+
+fn push_args(out: MutList[String], args: List[Int]) -> Unit / Mut {
+  let rt = abi.rt_class
+  out.push("    ldarg.1")
+  out.push("    callvirt instance void ".concat(rt).concat("::ClearArgs()"))
+  let mut i = 0
+  while i < args.len {
+    out.push("    ldarg.1")
+    abi.push_i32(out, args[i])
+    out.push("    callvirt instance void ".concat(rt).concat("::PushArg(int32)"))
+    i = i + 1
+  }
+}
+
+fn push_strs(out: MutList[String], strs: List[String]) -> Unit / Mut {
+  let rt = abi.rt_class
+  out.push("    ldarg.1")
+  out.push("    callvirt instance void ".concat(rt).concat("::ClearStrs()"))
+  let mut i = 0
+  while i < strs.len {
+    out.push("    ldarg.1")
+    abi.push_str(out, strs[i])
+    out.push("    callvirt instance void ".concat(rt).concat("::PushStr(string)"))
+    i = i + 1
+  }
+}
+
+fn emit_step_check_n(out: MutList[String], tag: String) -> Unit / Mut {
+  out.push("    brfalse ".concat(tag))
+  out.push("    ldc.i4.1")
+  out.push("    ret")
+  out.push("  ".concat(tag).concat(":"))
+}
+
+fn emit_instr_setup(
+  out: MutList[String],
+  sources: Map[String, Int],
+  ins: ir.Instr,
+  next_pc: Int
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let sid = match sources.get(ins.at.source) { .Some(k) => k, .None => 0 }
+  out.push("    ldarg.1")
+  out.push("    ldarg.0")
+  abi.push_i32(out, next_pc)
+  abi.push_i32(out, ins.dst)
+  abi.push_i32(out, sid)
+  abi.push_i32(out, ins.at.start)
+  abi.push_i32(out, ins.at.stop)
+  abi.push_i32(out, ins.at.line)
+  abi.push_i32(out, ins.at.col)
+  out.push("    callvirt instance int32 ".concat(rt)
+    .concat("::BeginInstr(class ").concat(abi.frame_class)
+    .concat(", int32, int32, int32, int32, int32, int32, int32)"))
+}
+
+fn emit_lit(out: MutList[String], lit: ir.Literal) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fc = abi.frame_class
+  match lit {
+    .LUnit => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitUnit(class ").concat(fc).concat(")"))
+    },
+    .LBool(b) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, if b { 1 } else { 0 })
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitBool(class ").concat(fc).concat(", int32)"))
+    },
+    .LInt(n) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i64(out, n)
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitInt(class ").concat(fc).concat(", int64)"))
+    },
+    .LFloat(bits) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i64(out, bits)
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitFloatBits(class ").concat(fc).concat(", int64)"))
+    },
+    .LRune(cp) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, cp)
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitRune(class ").concat(fc).concat(", int32)"))
+    },
+    .LString(s) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_str(out, s)
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitString(class ").concat(fc).concat(", string)"))
+    },
+    .LBytes(bs) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      out.push("    ldstr \"".concat(abi.bytes_hex(bs)).concat("\""))
+      out.push("    callvirt instance void ".concat(rt).concat("::OpLitBytesHex(class ").concat(fc).concat(", string)"))
+    }
+  }
+}
+
+fn emit_op_call(
+  out: MutList[String],
+  op_code: String,
+  aux_str: String,
+  aux_int: Int,
+  ok_label: String
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fc = abi.frame_class
+  out.push("    ldarg.1")
+  out.push("    ldarg.0")
+  abi.push_str(out, op_code)
+  abi.push_str(out, aux_str)
+  abi.push_i32(out, aux_int)
+  out.push("    callvirt instance int32 ".concat(rt)
+    .concat("::ExecOp(class ").concat(fc).concat(", string, string, int32)"))
+  emit_step_check_n(out, ok_label)
+}
+
+fn emit_instr(
+  out: MutList[String],
+  plan: meta.FuncPlan,
+  sources: Map[String, Int],
+  bi: Int,
+  ii: Int,
+  ins: ir.Instr
+) -> Unit / Mut {
+  let lbl = "PC_".concat(bi.to_string()).concat("_").concat(ii.to_string())
+  let ok_fuel = "OKF_".concat(bi.to_string()).concat("_").concat(ii.to_string())
+  let ok_op = "OKO_".concat(bi.to_string()).concat("_").concat(ii.to_string())
+  out.push("  ".concat(lbl).concat(":"))
+  emit_instr_setup(out, sources, ins, ii + 1)
+  emit_step_check_n(out, ok_fuel)
+  match ins.op {
+    .Lit(lit) => emit_lit(out, lit),
+    .ConstGet(name) => {
+      push_args(out, ins.args)
+      emit_op_call(out, "const_get", name, 0, ok_op)
+    },
+    .Unary(op) => { push_args(out, ins.args); emit_op_call(out, "unary", op, 0, ok_op) },
+    .Binary(op) => { push_args(out, ins.args); emit_op_call(out, "binary", op, 0, ok_op) },
+    .IoOp(op) => { push_args(out, ins.args); emit_op_call(out, "io_op", op, 0, ok_op) },
+    .AsyncIoOp(op) => { push_args(out, ins.args); emit_op_call(out, "async_io_op", op, 0, ok_op) },
+    .IntOp(op) => { push_args(out, ins.args); emit_op_call(out, "int_op", op, 0, ok_op) },
+    .StringOp(op) => { push_args(out, ins.args); emit_op_call(out, "string_op", op, 0, ok_op) },
+    .SimdOp(op) => { push_args(out, ins.args); emit_op_call(out, "simd_op", op, 0, ok_op) },
+    .TupleMake => { push_args(out, ins.args); emit_op_call(out, "tuple_make", "", 0, ok_op) },
+    .TupleGet(j) => { push_args(out, ins.args); emit_op_call(out, "tuple_get", "", j, ok_op) },
+    .Construct(name) => { push_args(out, ins.args); emit_op_call(out, "construct", name, 0, ok_op) },
+    .FieldGet(name) => { push_args(out, ins.args); emit_op_call(out, "field_get", name, 0, ok_op) },
+    .FieldSet(name) => { push_args(out, ins.args); emit_op_call(out, "field_set", name, 0, ok_op) },
+    .Copy(names) => {
+      push_args(out, ins.args)
+      push_strs(out, names)
+      emit_op_call(out, "copy", "", 0, ok_op)
+    },
+    .Variant(owner, tag) => {
+      push_args(out, ins.args)
+      push_strs(out, [owner, tag])
+      emit_op_call(out, "variant", owner, 0, ok_op)
+    },
+    .TagIs(tag) => { push_args(out, ins.args); emit_op_call(out, "tag_is", tag, 0, ok_op) },
+    .Payload(j) => { push_args(out, ins.args); emit_op_call(out, "payload", "", j, ok_op) },
+    .ListMake => { push_args(out, ins.args); emit_op_call(out, "list_make", "", 0, ok_op) },
+    .Index => { push_args(out, ins.args); emit_op_call(out, "index", "", 0, ok_op) },
+    .CollectionNew => { push_args(out, ins.args); emit_op_call(out, "collection_new", ty_code(ins.ty), 0, ok_op) },
+    .CollectionOp(op) => { push_args(out, ins.args); emit_op_call(out, "collection_op", op, 0, ok_op) },
+    .BuilderNew => { push_args(out, ins.args); emit_op_call(out, "builder_new", ty_code(ins.ty), 0, ok_op) },
+    .BuilderOp(op) => { push_args(out, ins.args); emit_op_call(out, "builder_op", op, 0, ok_op) },
+    .BuilderFreeze => { push_args(out, ins.args); emit_op_call(out, "builder_freeze", "", 0, ok_op) },
+    .SliceBorrow => { push_args(out, ins.args); emit_op_call(out, "slice_borrow", "", 0, ok_op) },
+    .SliceOp(op) => { push_args(out, ins.args); emit_op_call(out, "slice_op", op, 0, ok_op) },
+    .CellNew => { push_args(out, ins.args); emit_op_call(out, "cell_new", "", 0, ok_op) },
+    .CellGet => { push_args(out, ins.args); emit_op_call(out, "cell_get", "", 0, ok_op) },
+    .CellSet => { push_args(out, ins.args); emit_op_call(out, "cell_set", "", 0, ok_op) },
+    .ClosureMake(name) => { push_args(out, ins.args); emit_op_call(out, "closure_make", name, 0, ok_op) },
+    .CallDirect(name) => { push_args(out, ins.args); emit_op_call(out, "call_direct", name, 0, ok_op) },
+    .CallIndirect => { push_args(out, ins.args); emit_op_call(out, "call_indirect", "", 0, ok_op) },
+    .EvidenceMake(name) => { push_args(out, ins.args); emit_op_call(out, "evidence_make", name, 0, ok_op) },
+    .CallWitness(mname) => { push_args(out, ins.args); emit_op_call(out, "call_witness", mname, 0, ok_op) },
+    .DeferPush => { push_args(out, ins.args); emit_op_call(out, "defer_push", "", 0, ok_op) },
+    .DeferRun => { push_args(out, ins.args); emit_op_call(out, "defer_run", "", 0, ok_op) },
+    .RecoverEnter(label) => {
+      let target = block_idx(plan, label)
+      push_args(out, ins.args)
+      emit_op_call(out, "recover_enter", "", target, ok_op)
+    },
+    .RecoverExit => { push_args(out, ins.args); emit_op_call(out, "recover_exit", "", 0, ok_op) },
+    .Panic => { push_args(out, ins.args); emit_op_call(out, "panic", "", 0, ok_op) },
+    .Trace => { push_args(out, ins.args); emit_op_call(out, "trace", "", 0, ok_op) },
+    .RefEq => { push_args(out, ins.args); emit_op_call(out, "ref_eq", "", 0, ok_op) },
+    .AtomicOp(op) => { push_args(out, ins.args); emit_op_call(out, "atomic_op", op, 0, ok_op) },
+    .MutexOp(op) => { push_args(out, ins.args); emit_op_call(out, "mutex_op", op, 0, ok_op) },
+    .ChannelOp(op) => { push_args(out, ins.args); emit_op_call(out, "channel_op", op, 0, ok_op) },
+    .TaskOp(op) => { push_args(out, ins.args); emit_op_call(out, "task_op", op, 0, ok_op) },
+    .AsyncSpawn => { push_args(out, ins.args); emit_op_call(out, "async_spawn", "", 0, ok_op) },
+    .AsyncAwait => { push_args(out, ins.args); emit_op_call(out, "async_await", "", 0, ok_op) },
+    .AsyncScope => { push_args(out, ins.args); emit_op_call(out, "async_scope", "", 0, ok_op) },
+    .ParMap => { push_args(out, ins.args); emit_op_call(out, "par_map", "", 0, ok_op) },
+    .ParReduce => { push_args(out, ins.args); emit_op_call(out, "par_reduce", "", 0, ok_op) }
+  }
+}
+
+fn emit_edge(
+  out: MutList[String],
+  f: ir.Func,
+  plan: meta.FuncPlan,
+  edge: ir.Edge
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fc = abi.frame_class
+  let target_idx = block_idx(plan, edge.label)
+  let params = f.blocks[target_idx].params
+  if params.len > 0 {
+    out.push("    ldarg.1")
+    out.push("    callvirt instance void ".concat(rt).concat("::BeginEdge()"))
+    let mut i = 0
+    while i < params.len {
+      out.push("    ldarg.1")
+      abi.push_i32(out, params[i].0)
+      abi.push_i32(out, edge.args[i])
+      out.push("    callvirt instance void ".concat(rt).concat("::AddEdgePair(int32, int32)"))
+      i = i + 1
+    }
+    out.push("    ldarg.1")
+    out.push("    ldarg.0")
+    abi.push_i32(out, target_idx)
+    out.push("    callvirt instance void ".concat(rt).concat("::CommitEdge(class ").concat(fc).concat(", int32)"))
+  } else {
+    out.push("    ldarg.0")
+    abi.push_i32(out, target_idx)
+    out.push("    callvirt instance void ".concat(fc).concat("::JumpBlock(int32)"))
+  }
+  out.push("    br BB_".concat(target_idx.to_string()))
+}
+
+fn emit_term(
+  out: MutList[String],
+  f: ir.Func,
+  plan: meta.FuncPlan,
+  bi: Int,
+  b: ir.Block
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fc = abi.frame_class
+  let pc_lbl = "PC_".concat(bi.to_string()).concat("_").concat(b.code.len.to_string())
+  let ok_t = "OKT_".concat(bi.to_string())
+  out.push("  ".concat(pc_lbl).concat(":"))
+  out.push("    ldarg.1")
+  out.push("    ldarg.0")
+  out.push("    callvirt instance int32 ".concat(rt).concat("::Tick(class ").concat(fc).concat(")"))
+  emit_step_check_n(out, ok_t)
+  match b.term {
+    .Goto(edge) => emit_edge(out, f, plan, edge),
+    .Branch(cond, yes, no) => {
+      let no_lbl = "BRN_".concat(bi.to_string())
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, cond)
+      out.push("    callvirt instance int32 ".concat(rt).concat("::Truth(class ").concat(fc).concat(", int32)"))
+      out.push("    brfalse ".concat(no_lbl))
+      emit_edge(out, f, plan, yes)
+      out.push("  ".concat(no_lbl).concat(":"))
+      emit_edge(out, f, plan, no)
+    },
+    .SwitchTag(val, cases, fallback) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, val)
+      out.push("    callvirt instance string ".concat(rt).concat("::TagOf(class ").concat(fc).concat(", int32)"))
+      out.push("    stloc.0")
+      let mut ci = 0
+      while ci < cases.len {
+        let (tag, edge) = cases[ci]
+        let next_lbl = "SW_".concat(bi.to_string()).concat("_").concat(ci.to_string())
+        out.push("    ldloc.0")
+        abi.push_str(out, tag)
+        out.push("    call bool ".concat(rt).concat("::StrEq(string, string)"))
+        out.push("    brfalse ".concat(next_lbl))
+        emit_edge(out, f, plan, edge)
+        out.push("  ".concat(next_lbl).concat(":"))
+        ci = ci + 1
+      }
+      emit_edge(out, f, plan, fallback)
+    },
+    .TailSelf(args) => {
+      let entry = plan.entry_idx
+      let params = plan.entry_param_slots
+      out.push("    ldarg.1")
+      out.push("    callvirt instance void ".concat(rt).concat("::BeginEdge()"))
+      let mut i = 0
+      while i < params.len {
+        out.push("    ldarg.1")
+        abi.push_i32(out, params[i])
+        abi.push_i32(out, args[i])
+        out.push("    callvirt instance void ".concat(rt).concat("::AddEdgePair(int32, int32)"))
+        i = i + 1
+      }
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, entry)
+      out.push("    callvirt instance void ".concat(rt).concat("::CommitTailSelf(class ").concat(fc).concat(", int32)"))
+      out.push("    br BB_".concat(entry.to_string()))
+    },
+    .Return(val) => {
+      out.push("    ldarg.1")
+      out.push("    ldarg.0")
+      abi.push_i32(out, val)
+      out.push("    callvirt instance int32 ".concat(rt).concat("::Finish(class ").concat(fc).concat(", int32)"))
+      out.push("    ret")
+    },
+    .Unreachable => {
+      out.push("    ldarg.1")
+      out.push("    ldstr \"unreachable terminator\"")
+      out.push("    callvirt instance int32 ".concat(rt).concat("::FailInvalid(string)"))
+      out.push("    ret")
+    }
+  }
+}
+
+fn emit_switch(out: MutList[String], labels: List[String]) -> Unit / Mut {
+  if labels.len == 1 {
+    out.push("    pop")
+    out.push("    br ".concat(labels[0]))
+    return unit
+  }
+  out.push("    switch (".concat(labels.join(", ")).concat(")"))
+}
+
+fn emit_func(
+  out: MutList[String],
+  f: ir.Func,
+  plan: meta.FuncPlan,
+  sources: Map[String, Int]
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fc = abi.frame_class
+  out.push("  // ".concat(f.name))
+  out.push("  .method private hidebysig static int32 Step_".concat(plan.index.to_string())
+    .concat("(class ").concat(fc).concat(" f, class ").concat(rt).concat(" rt) cil managed {"))
+  // Max evaluation stack depth is bounded by BeginInstr (9 args on stack);
+  // PushArg/PushStr/BeginEdge/AddEdgePair/CommitEdge <= 3, ExecOp <= 5, SwitchTag <= 2.
+  out.push("    .maxstack 12")
+  out.push("    .locals init ([0] string _tag)")
+  // Block dispatch switch.
+  let b_labels = List[String].build { ls =>
+    let mut bi = 0
+    while bi < f.blocks.len {
+      ls.push("BB_".concat(bi.to_string()))
+      bi = bi + 1
+    }
+  }
+  out.push("    ldarg.0")
+  out.push("    callvirt instance int32 ".concat(fc).concat("::get_Block()"))
+  emit_switch(out, b_labels)
+  out.push("    ldarg.1")
+  out.push("    ldstr \"invalid block index\"")
+  out.push("    callvirt instance int32 ".concat(rt).concat("::FailInvalid(string)"))
+  out.push("    ret")
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    out.push("  BB_".concat(bi.to_string()).concat(":"))
+    let pc_labels = List[String].build { ls =>
+      let mut ii = 0
+      while ii <= b.code.len {
+        ls.push("PC_".concat(bi.to_string()).concat("_").concat(ii.to_string()))
+        ii = ii + 1
+      }
+    }
+    out.push("    ldarg.0")
+    out.push("    callvirt instance int32 ".concat(fc).concat("::get_Pc()"))
+    emit_switch(out, pc_labels)
+    out.push("    ldarg.1")
+    out.push("    ldstr \"invalid pc index\"")
+    out.push("    callvirt instance int32 ".concat(rt).concat("::FailInvalid(string)"))
+    out.push("    ret")
+    let mut ii = 0
+    while ii < b.code.len {
+      emit_instr(out, plan, sources, bi, ii, b.code[ii])
+      ii = ii + 1
+    }
+    emit_term(out, f, plan, bi, b)
+    bi = bi + 1
+  }
+  out.push("  }")
+}
+
+pub fn emit_il(verified: validate.Verified) -> String / Mut {
+  let p = validate.program(verified)
+  let (sources, src_map) = meta.collect_sources(p)
+  let plans = List[meta.FuncPlan].build { out =>
+    let mut fi = 0
+    while fi < p.functions.len {
+      out.push(meta.plan_func(fi, p.functions[fi]))
+      fi = fi + 1
+    }
+  }
+  let out = MutList[String].new()
+  out.push("// Generated by Keel CLR backend (ABI v".concat(abi.abi_version.to_string()).concat(")"))
+  out.push(".assembly extern mscorlib {}")
+  out.push(".assembly extern ".concat(abi.rt_asm).concat(" {}"))
+  out.push(".assembly KeelOutput {}")
+  out.push(".module KeelOutput.dll")
+  out.push(".class public auto ansi sealed beforefieldinit KeelProgram extends ".concat(abi.mscorlib_obj).concat(" {"))
+  // Entry point
+  out.push("  .method public hidebysig static int32 Main(string[] args) cil managed {")
+  out.push("    .entrypoint")
+  out.push("    .maxstack 4")
+  out.push("    ldnull")
+  out.push("    ldftn void KeelProgram::InitProgram(class ".concat(abi.rt_class).concat(")"))
+  out.push("    newobj instance void ".concat(abi.init_fn_class).concat("::.ctor(object, native int)"))
+  out.push("    ldarg.0")
+  out.push("    call int32 ".concat(abi.rt_class).concat("::RunMain(class ").concat(abi.init_fn_class).concat(", string[])"))
+  out.push("    ret")
+  out.push("  }")
+  meta.emit_init_method(out, p, plans, sources)
+  let mut fi = 0
+  while fi < p.functions.len {
+    emit_func(out, p.functions[fi], plans[fi], src_map)
+    fi = fi + 1
+  }
+  out.push("}")
+  out.snapshot().join("\n").concat("\n")
+}
+
+fn contains(s: String, sub: String) -> Bool / {} {
+  let hb = s.bytes()
+  let nb = sub.bytes()
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<i + nb.len] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn validate_il(il: String) -> Result[Unit, String] / {} {
+  if il.byte_len() == 0 { return .Err("empty CIL output") }
+  if !contains(il, ".assembly extern mscorlib") { return .Err("missing mscorlib reference") }
+  if !contains(il, ".assembly extern KeelClrRt") { return .Err("missing KeelClrRt reference") }
+  if !contains(il, ".entrypoint") { return .Err("missing .entrypoint") }
+  if !contains(il, "InitProgram(") { return .Err("missing InitProgram") }
+  let bs = il.bytes()
+  let mut depth = 0
+  let mut in_str = false
+  let mut esc = false
+  let mut i = 0
+  while i < bs.len {
+    let b = bs[i]
+    if in_str {
+      if esc { esc = false }
+      else if b == 92 { esc = true }
+      else if b == 34 { in_str = false }
+    } else if b == 47 && i + 1 < bs.len && bs[i + 1] == 47 {
+      while i < bs.len && bs[i] != 10 { i = i + 1 }
+    } else if b == 34 {
+      in_str = true
+    } else if b == 123 {
+      depth = depth + 1
+    } else if b == 125 {
+      depth = depth - 1
+      if depth < 0 { return .Err("unbalanced '}' in CIL output") }
+    }
+    i = i + 1
+  }
+  if in_str { return .Err("unterminated string literal in CIL output") }
+  if depth != 0 { return .Err("unbalanced '{' in CIL output") }
+  .Ok(unit)
+}
