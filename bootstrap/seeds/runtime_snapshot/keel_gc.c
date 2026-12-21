@@ -95,6 +95,9 @@ void keel_gc_free_task_aux(KeelObjTask *task) {
     if (!task) return;
     KeelFrame *f = task->top_frame;
     while (f) {
+        if (f->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
+            keel_mutex_unlock_abandoned((KeelObjMutex *)keel_val_as_obj(f->hdr.slots[0]));
+        }
         KeelFrame *parent = f->parent;
         keel_frame_free(f);
         f = parent;
@@ -147,6 +150,8 @@ static void free_old_obj(KeelObjHdr *obj) {
         keel_gc_free_task_aux((KeelObjTask *)obj);
     } else if (obj->kind == KEEL_OBJ_CHANNEL) {
         keel_gc_free_channel_aux((KeelObjChannel *)obj);
+    } else if (obj->kind == KEEL_OBJ_MUTEX) {
+        keel_gc_free_mutex_aux((KeelObjMutex *)obj);
     }
     free(obj);
 }
@@ -238,6 +243,9 @@ static void grow_ptrs(KeelObjHdr ***items, size_t *cap) {
 }
 
 void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child) {
+    if (rt->worker_id != 0 && owner != NULL && owner->reserved != rt->worker_id) {
+        abort();
+    }
     KeelGcCoreRemset set = { rt->remset, rt->remset_count, rt->remset_cap };
     int result = keel_gc_core_write_barrier(&set, owner, child);
     if (result < 0) {
@@ -276,6 +284,7 @@ static void shadow_bytes(ShadowGraph *g, const void *bytes, size_t len);
 typedef struct GcTrace {
     KeelGcCoreWorklist wl;
     KeelGcCoreOldList old;
+    uint16_t worker_id;
     bool marking;
 #ifdef KEEL_DEBUG_GC
     ShadowGraph *shadow;
@@ -286,6 +295,7 @@ static GcTrace begin_trace(KeelRt *rt, bool marking) {
     GcTrace trace = {
         .wl = { rt->worklist, 0, 0, rt->worklist_cap },
         .old = { rt->old_head, rt->old_count, rt->old_bytes },
+        .worker_id = rt->worker_id,
         .marking = marking
     };
     return trace;
@@ -308,9 +318,13 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
 #endif
     KeelGcCoreWorklist *wl = &trace->wl;
     if (trace->marking) {
-        if (keel_gc_core_mark_slot(*slot, wl) < 0) {
+        KeelObjHdr *target = *slot;
+        if (target != NULL && target->reserved != trace->worker_id) {
+            return;
+        }
+        if (keel_gc_core_mark_slot(target, wl) < 0) {
             grow_ptrs(&wl->items, &wl->cap);
-            if (keel_gc_core_mark_slot(*slot, wl) != 1) abort();
+            if (keel_gc_core_mark_slot(target, wl) != 1) abort();
         }
         return;
     }
@@ -331,28 +345,31 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
 static void visit_val(GcTrace *trace, KeelVal *v) {
     SCALAR(v->tag);
     if (v->tag == KEEL_VAL_OBJ) {
-        KeelObjHdr *p = keel_val_as_obj(*v);
+        KeelObjHdr *old_p = keel_val_as_obj(*v);
+        KeelObjHdr *p = old_p;
         visit_ptr(trace, &p, NULL);
-        v->payload = (int64_t)(uintptr_t)p;
+        if (p != old_p) v->payload = (int64_t)(uintptr_t)p;
     } else {
         SCALAR(v->payload);
     }
 }
 
 #define VISIT_OBJ(T, field) do { \
-    KeelObjHdr *_p = (KeelObjHdr *)(field); \
+    KeelObjHdr *_old_p = (KeelObjHdr *)(field); \
+    KeelObjHdr *_p = _old_p; \
     visit_ptr(trace, &_p, NULL); \
-    (field) = (T *)_p; \
+    if (_p != _old_p) (field) = (T *)_p; \
 } while (0)
 
 static void visit_buffer(GcTrace *trace, KeelObjByteBuf **buf, size_t offset, size_t len) {
     /* Marshal typed buffer pointers without aliasing a runtime slice as
      * another struct. A builder describes the prefix [0, used). */
-    KeelGcCoreFatHandle handle = { (KeelObjHdr *)*buf, offset, len };
+    KeelObjHdr *old_base = (KeelObjHdr *)*buf;
+    KeelGcCoreFatHandle handle = { old_base, offset, len };
     SCALAR(handle.offset);
     SCALAR(handle.len);
     visit_ptr(trace, &handle.base_obj, &handle);
-    *buf = (KeelObjByteBuf *)handle.base_obj;
+    if (handle.base_obj != old_base) *buf = (KeelObjByteBuf *)handle.base_obj;
 }
 
 static void visit_frame_chain(GcTrace *trace, KeelFrame *top) {
@@ -600,8 +617,10 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
 }
 
 static void visit_roots(KeelRt *rt, GcTrace *trace, bool trace_active_task_fields) {
-    for (int32_t i = 0; i < rt->const_count; i++) {
-        visit_val(trace, &rt->consts[i]);
+    if (rt->worker_id == 0) {
+        for (int32_t i = 0; i < rt->const_count; i++) {
+            visit_val(trace, &rt->consts[i]);
+        }
     }
     for (size_t i = 0; i < rt->trace_count; i++) {
         visit_val(trace, &rt->traces[i]);
@@ -727,10 +746,16 @@ static void shadow_add_node(KeelRt *rt, ShadowGraph *g, size_t parent, KeelObjHd
     ShadowNode *node = &g->nodes[g->node_count++];
     *node = (ShadowNode){ .obj = obj, .kind = obj ? obj->kind : 0, .digest = KEEL_FNV_OFFSET,
                           .first = g->edge_count, .parent = parent };
-    GcTrace trace = { .shadow = g };
+    GcTrace trace = { .worker_id = rt->worker_id, .shadow = g };
     if (obj) {
-        shadow_word(g, (int64_t)obj->obj_size);
-        visit_obj_children(&trace, obj);
+        if (rt->worker_id != 0 && obj->reserved == 0) {
+            /* Shared immutable parent old-gen leaf: verify exact pointer identity
+             * without reading mutable OS-locked fields across concurrent workers. */
+            shadow_word(g, (int64_t)(uintptr_t)obj);
+        } else {
+            shadow_word(g, (int64_t)obj->obj_size);
+            visit_obj_children(&trace, obj);
+        }
     } else {
         visit_roots(rt, &trace, false);
     }
@@ -766,6 +791,20 @@ static ShadowGraph shadow_snapshot(KeelRt *rt, const char *phase, bool after) {
             fprintf(stderr, "[keel-gc] %s node %zu child %zu: invalid object %p kind=%u flags=0x%02x\n",
                     phase, id, child, (void *)obj, (unsigned)obj->kind, (unsigned)obj->flags);
             abort();
+        }
+        if (rt->worker_id == 0) {
+            if (obj->reserved != 0) {
+                fprintf(stderr, "[keel-gc] %s node %zu child %zu: uncleared worker tag %u on %p\n",
+                        phase, id, child, (unsigned)obj->reserved, (void *)obj);
+                abort();
+            }
+        } else if (obj->reserved != rt->worker_id) {
+            if (obj->reserved != 0 || !(obj->flags & KEEL_GC_OLD)) {
+                fprintf(stderr, "[keel-gc] %s worker %u node %zu child %zu: entangled object %p owner=%u flags=0x%02x\n",
+                        phase, (unsigned)rt->worker_id, id, child, (void *)obj,
+                        (unsigned)obj->reserved, (unsigned)obj->flags);
+                abort();
+            }
         }
         edge->id = shadow_intern(&g, obj);
         if (edge->id == g.node_count) {
@@ -871,6 +910,10 @@ static void keel_gc_minor_only(KeelRt *rt) {
     }
 }
 
+void keel_gc_evacuate_nursery(KeelRt *rt) {
+    keel_gc_minor_only(rt);
+}
+
 void keel_gc_minor(KeelRt *rt) {
     keel_gc_minor_only(rt);
     if (rt->old_bytes >= rt->major_threshold) {
@@ -946,6 +989,7 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     if (!obj) abort();
     obj->kind = (uint8_t)kind;
     obj->flags = KEEL_GC_OLD;
+    obj->reserved = rt->worker_id;
     obj->obj_size = sz;
     obj->gc_next = rt->old_head;
     rt->old_head = obj;
@@ -975,6 +1019,7 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
     KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, rt->nursery_used };
     KeelObjHdr *obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);
     if (!obj) abort();
+    obj->reserved = rt->worker_id;
     rt->nursery_used = arena.used;
     if (rt->nursery_used > rt->gc_stats.peak_nursery_bytes) {
         rt->gc_stats.peak_nursery_bytes = rt->nursery_used;
