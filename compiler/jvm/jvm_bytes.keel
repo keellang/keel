@@ -1,0 +1,236 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_bytes
+
+// Binary buffer builder, IEEE-754 Modified UTF-8 encoder, CRC-32, and pure STORE JAR writer.
+
+pub class Buf(data: MutList[Int])
+
+pub fn buf() -> Buf / Mut = Buf(MutList[Int].new())
+
+pub fn len(b: Buf) -> Int / Mut = b.data.len
+
+pub fn u1(b: Buf, v: Int) -> Unit / Mut {
+  b.data.push(v & 0xff)
+}
+
+pub fn u2(b: Buf, v: Int) -> Unit / Mut {
+  b.data.push((v >>> 8) & 0xff)
+  b.data.push(v & 0xff)
+}
+
+pub fn u4(b: Buf, v: Int) -> Unit / Mut {
+  b.data.push((v >>> 24) & 0xff)
+  b.data.push((v >>> 16) & 0xff)
+  b.data.push((v >>> 8) & 0xff)
+  b.data.push(v & 0xff)
+}
+
+pub fn u8(b: Buf, v: Int) -> Unit / Mut {
+  u4(b, v >>> 32)
+  u4(b, v & 0xffff_ffff)
+}
+
+pub fn le2(b: Buf, v: Int) -> Unit / Mut {
+  b.data.push(v & 0xff)
+  b.data.push((v >>> 8) & 0xff)
+}
+
+pub fn le4(b: Buf, v: Int) -> Unit / Mut {
+  b.data.push(v & 0xff)
+  b.data.push((v >>> 8) & 0xff)
+  b.data.push((v >>> 16) & 0xff)
+  b.data.push((v >>> 24) & 0xff)
+}
+
+pub fn push_bytes(b: Buf, raw: Bytes) -> Unit / Mut {
+  let mut i = 0
+  while i < raw.len {
+    b.data.push(raw[i])
+    i = i + 1
+  }
+}
+
+pub fn patch_u2(b: Buf, pos: Int, v: Int) -> Unit / Mut {
+  b.data.set(pos, (v >>> 8) & 0xff)
+  b.data.set(pos + 1, v & 0xff)
+}
+
+pub fn patch_u4(b: Buf, pos: Int, v: Int) -> Unit / Mut {
+  b.data.set(pos, (v >>> 24) & 0xff)
+  b.data.set(pos + 1, (v >>> 16) & 0xff)
+  b.data.set(pos + 2, (v >>> 8) & 0xff)
+  b.data.set(pos + 3, v & 0xff)
+}
+
+pub fn finish(b: Buf) -> Bytes / Mut = Bytes.build { out =>
+  let mut i = 0
+  while i < b.data.len {
+    out.push_byte(b.data[i])
+    i = i + 1
+  }
+}
+
+// JVM CONSTANT_Utf8 uses Modified UTF-8:
+// U+0000 -> C0 80; U+0001..U+007F -> 1 byte; U+0080..U+07FF -> 2 bytes;
+// U+0800..U+FFFF -> 3 bytes; U+10000..U+10FFFF -> CESU-8 surrogate pair (6 bytes).
+pub fn modified_utf8(s: String) -> Bytes / {} = Bytes.build { out =>
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    let b0 = raw[i]
+    if b0 == 0 {
+      out.push_byte(0xc0)
+      out.push_byte(0x80)
+      i = i + 1
+    } else if b0 < 0x80 {
+      out.push_byte(b0)
+      i = i + 1
+    } else if b0 < 0xe0 {
+      out.push_byte(b0)
+      out.push_byte(raw[i + 1])
+      i = i + 2
+    } else if b0 < 0xf0 {
+      out.push_byte(b0)
+      out.push_byte(raw[i + 1])
+      out.push_byte(raw[i + 2])
+      i = i + 3
+    } else {
+      let cp = ((b0 & 0x07) << 18) | ((raw[i + 1] & 0x3f) << 12) | ((raw[i + 2] & 0x3f) << 6) | (raw[i + 3] & 0x3f)
+      let u = cp - 0x10000
+      let hi = 0xd800 | (u >>> 10)
+      let lo = 0xdc00 | (u & 0x3ff)
+      out.push_byte(0xe0 | ((hi >>> 12) & 0x0f))
+      out.push_byte(0x80 | ((hi >>> 6) & 0x3f))
+      out.push_byte(0x80 | (hi & 0x3f))
+      out.push_byte(0xe0 | ((lo >>> 12) & 0x0f))
+      out.push_byte(0x80 | ((lo >>> 6) & 0x3f))
+      out.push_byte(0x80 | (lo & 0x3f))
+      i = i + 4
+    }
+  }
+}
+
+pub fn hex_encode(raw: Bytes) -> String / {} {
+  let digits = b"0123456789abcdef"
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let x = raw[i]
+      b.push_byte(digits[(x >>> 4) & 0x0f])
+      b.push_byte(digits[x & 0x0f])
+      i = i + 1
+    }
+  }
+  match out.to_string() { .Ok(s) => s, .Err(_) => "" }
+}
+
+pub fn crc32(data: Bytes) -> Int / {} {
+  let mut crc = 0xffff_ffff
+  let mut i = 0
+  while i < data.len {
+    crc = crc ^ data[i]
+    let mut k = 0
+    while k < 8 {
+      let mask = -(crc & 1)
+      crc = (crc >>> 1) ^ (0xedb8_8320 & mask)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  (crc ^ 0xffff_ffff) & 0xffff_ffff
+}
+
+fn str_less(a: String, b: String) -> Bool / {} {
+  let ba = a.bytes()
+  let bb = b.bytes()
+  let min_len = if ba.len < bb.len { ba.len } else { bb.len }
+  let mut i = 0
+  while i < min_len {
+    if ba[i] != bb[i] { return ba[i] < bb[i] }
+    i = i + 1
+  }
+  ba.len < bb.len
+}
+
+fn sort_entries(entries: List[(String, Bytes)]) -> List[(String, Bytes)] / Mut {
+  let arr = MutList[(String, Bytes)].new()
+  entries.for_each(e => arr.push(e))
+  let mut i = 1
+  while i < arr.len {
+    let cur = arr[i]
+    let mut j = i - 1
+    while j >= 0 && str_less(cur.0, arr[j].0) {
+      arr.set(j + 1, arr[j])
+      j = j - 1
+    }
+    arr.set(j + 1, cur)
+    i = i + 1
+  }
+  arr.snapshot()
+}
+
+// Deterministic PKZIP STORE (method 0) JAR archive writer.
+pub fn write_jar(main_class: String, entries: List[(String, Bytes)]) -> Bytes / Mut {
+  let manifest = "Manifest-Version: 1.0\r\nMain-Class: ${main_class}\r\n\r\n".bytes()
+  let all = MutList[(String, Bytes)].new()
+  all.push(("META-INF/MANIFEST.MF", manifest))
+  sort_entries(entries).for_each(e => all.push(e))
+
+  let out = buf()
+  let central = buf()
+  let mut i = 0
+  while i < all.len {
+    let (name, payload) = all[i]
+    let name_b = name.bytes()
+    let crc = crc32(payload)
+    let offset = len(out)
+    // Local file header
+    le4(out, 0x04034b50)
+    le2(out, 20)
+    le2(out, 0x0800) // UTF-8 filename flag
+    le2(out, 0)      // STORE
+    le2(out, 0)      // mod time
+    le2(out, 0x0021) // mod date (1980-01-01)
+    le4(out, crc)
+    le4(out, payload.len)
+    le4(out, payload.len)
+    le2(out, name_b.len)
+    le2(out, 0)
+    push_bytes(out, name_b)
+    push_bytes(out, payload)
+
+    // Central directory header
+    le4(central, 0x02014b50)
+    le2(central, 20)
+    le2(central, 20)
+    le2(central, 0x0800)
+    le2(central, 0)
+    le2(central, 0)
+    le2(central, 0x0021)
+    le4(central, crc)
+    le4(central, payload.len)
+    le4(central, payload.len)
+    le2(central, name_b.len)
+    le2(central, 0)
+    le2(central, 0)
+    le2(central, 0)
+    le2(central, 0)
+    le4(central, 0)
+    le4(central, offset)
+    push_bytes(central, name_b)
+    i = i + 1
+  }
+  let cd_offset = len(out)
+  let cd_bytes = finish(central)
+  push_bytes(out, cd_bytes)
+  // End of central directory
+  le4(out, 0x06054b50)
+  le2(out, 0)
+  le2(out, 0)
+  le2(out, all.len)
+  le2(out, all.len)
+  le4(out, cd_bytes.len)
+  le4(out, cd_offset)
+  le2(out, 0)
+  finish(out)
+}

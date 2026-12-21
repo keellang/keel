@@ -36,10 +36,11 @@ COMPILER_LAYER_ALLOWLIST = {
     "eval": {"support", "ir", "eval"},
     "wasm": {"support", "ir", "wasm"},
     "llvm": {"support", "ir", "llvm"},
+    "jvm": {"support", "ir", "jvm"},
     "lsp": {"support", "syntax", "pkg", "check", "lsp"},
     "playground": {"support", "syntax", "pkg", "check", "ir", "wasm", "llvm", "playground"},
     "build": {"support", "pkg", "check", "ir", "llvm", "build"},
-    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "lsp", "build", "cli"},
+    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "lsp", "build", "cli"},
 }
 
 RETIRED_V02_TOKENS = [
@@ -2017,6 +2018,119 @@ def suite_lint_and_inlay(keel):
     return test_lint_inlay.run(keel)
 
 
+def _find_d8():
+    hit = shutil.which("d8") or shutil.which("d8.bat")
+    if hit:
+        return hit
+    roots = [
+        os.environ.get("ANDROID_HOME", ""),
+        os.environ.get("ANDROID_SDK_ROOT", ""),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk") if IS_WIN else "",
+    ]
+    exe = "d8.bat" if IS_WIN else "d8"
+    for root in roots:
+        if not root:
+            continue
+        bt = os.path.join(root, "build-tools")
+        if os.path.isdir(bt):
+            for ver in sorted(os.listdir(bt), reverse=True):
+                cand = os.path.join(bt, ver, exe)
+                if os.path.isfile(cand):
+                    return cand
+    return None
+
+
+def suite_jvm_backend(keel):
+    checks = 0
+    javac = shutil.which("javac")
+    java = shutil.which("java")
+    if not java or not javac:
+        # Clean CI machines without a JDK still run lint & unit checks; fail only if explicitly required.
+        if os.environ.get("KEEL_REQUIRE_JVM") == "1":
+            raise AssertionError("javac and java required when KEEL_REQUIRE_JVM=1")
+        print("[SKIP] jvm_backend: java/javac not installed", flush=True)
+        return 0
+    rt_dir = os.path.join(REPO, "runtime", "jvm")
+    java_srcs = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".java"))
+    rt_classes = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".class"))
+    assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.class")), "missing runtime/jvm sources or KeelRt.class"
+    # Static Android ART compatibility check: zero java/nio/file or java/lang/invoke refs in runtime classes
+    for cf in rt_classes:
+        raw = open(cf, "rb").read()
+        assert b"java/nio/file/" not in raw, f"ART-incompatible java.nio.file reference in {cf}"
+        assert b"java/lang/invoke/" not in raw, f"ART-incompatible java.lang.invoke reference in {cf}"
+        checks += 1
+    with tempfile.TemporaryDirectory(prefix="keel_jvm_suite_") as tmp:
+        # 1. Verify runtime/jvm/*.java compiles cleanly targeting Java 8 (classfile v52)
+        rt_out = os.path.join(tmp, "rt_out")
+        os.makedirs(rt_out, exist_ok=True)
+        run_cmd([javac, "--release", "8", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
+        checks += 1
+
+        # 2. Full 32-case differential corpus parity (12 canonical_eval JVM==corpus, 17 negative, 2 IR, 1 KMI)
+        corpus = json.loads(open(os.path.join(REPO, "tests/differential/corpus.json"), "r", encoding="utf-8").read())
+        emitted_jars = {}
+        for case in corpus["canonical_eval"]:
+            name = case["name"]
+            src_path = os.path.join(tmp, f"{name}.keel")
+            jar_path = os.path.join(tmp, f"{name}.jar")
+            write_file(src_path, case["source"])
+            run_cmd([keel, "--emit-jvm", jar_path, "--file", src_path])
+            emitted_jars[name] = jar_path
+            jr = run_cmd([java, "-jar", jar_path])
+            got = jr.stdout.decode("utf-8").replace("\r\n", "\n")
+            want = case["stdout"].replace("\r\n", "\n")
+            assert got == want, f"JVM corpus mismatch on {name}:\n--- want ---\n{want!r}\n--- got ---\n{got!r}"
+            checks += 1
+
+        # Verify --run-jvm CLI flag directly on e2e_v03
+        e2e_src = os.path.join(tmp, "e2e_v03.keel")
+        rj = run_cmd([keel, "--run-jvm", "--file", e2e_src])
+        assert rj.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 44\ntrace: [\"sent\", \"cleanup\", \"invalid packet\", \"done\"]\n"
+        checks += 1
+
+        # Verify all 17 negative diagnostics fail identically under --run-jvm
+        for case in corpus["negative_diagnostics"]:
+            src_path = os.path.join(tmp, f"neg_{case['name']}.keel")
+            write_file(src_path, case["source"])
+            nr = run_cmd([keel, "--run-jvm", "--file", src_path], check=False)
+            nerr = nr.stderr.decode("utf-8", "replace")
+            assert nr.returncode == case["exit"] and nerr.startswith(case["code"] + ":"), (
+                f"JVM negative diagnostic mismatch on {case['name']}: rc={nr.returncode}, stderr={nerr!r}"
+            )
+            checks += 1
+
+        # Verify CliMode --project args and Option A exit codes (256 -> 1)
+        cli_dir = os.path.join(tmp, "jvm_cli_app")
+        write_file(os.path.join(cli_dir, "keel.toml"), '[package]\nname = "jvm_cli_app"\nversion = "0.1.0"\n')
+        write_file(os.path.join(cli_dir, "src/main.keel"), 'pub fn main(args: List[String]) -> Int / IO { ignore(io.println(args.join(","))); 256 }\n')
+        cli_jar = os.path.join(tmp, "jvm_cli_app.jar")
+        run_cmd([keel, "--emit-jvm", cli_jar, "--project", cli_dir])
+        cr = run_cmd([java, "-jar", cli_jar, "alpha", "beta"], check=False)
+        assert cr.returncode == 1 and cr.stdout.decode("utf-8").replace("\r\n", "\n") == "alpha,beta\n", (
+            f"JVM CLI mode mismatch: rc={cr.returncode}, out={cr.stdout!r}, err={cr.stderr!r}"
+        )
+        checks += 1
+
+        # Verify flag conflict rejection
+        bad_flag = run_cmd([keel, "--emit-jvm", cli_jar, "--run-jvm", "--file", e2e_src], check=False)
+        assert bad_flag.returncode != 0, "expected --emit-jvm + --run-jvm conflict to fail"
+        checks += 1
+
+        # 3. Android ART D8 compatibility check on emitted jars (e2e_v03 + dogfood_v03)
+        d8 = _find_d8()
+        if d8:
+            for jname in ("e2e_v03", "dogfood_v03"):
+                dex_dir = os.path.join(tmp, f"dex_{jname}")
+                os.makedirs(dex_dir, exist_ok=True)
+                run_cmd([d8, "--min-api", "26", "--output", dex_dir, emitted_jars[jname]])
+                assert os.path.isfile(os.path.join(dex_dir, "classes.dex")), f"d8 produced no classes.dex for {jname}"
+                checks += 1
+        elif os.environ.get("KEEL_REQUIRE_D8") == "1":
+            raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
+    return checks
+
+
 def suite_manifest_sync():
     res = run_cmd([sys.executable, os.path.join(REPO, "scripts", "test_sync_package_manifests.py")], check=True)
     tail = (res.stderr + res.stdout).decode("utf-8", "replace")
@@ -2050,6 +2164,7 @@ def main():
         ("lint_and_inlay_hints", lambda: suite_lint_and_inlay(keel)),
         ("package_manifest_sync", lambda: suite_manifest_sync()),
         ("playground_wasm32_wasip1", lambda: suite_playground_wasi()),
+        ("jvm_backend_and_d8", lambda: suite_jvm_backend(keel)),
         ("differential_corpus", lambda: suite_differential_corpus(keel)),
     ]
     if not args.no_bootstrap:

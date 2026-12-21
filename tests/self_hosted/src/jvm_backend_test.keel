@@ -1,0 +1,239 @@
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module jvm.jvm_bytes as jb
+import package keel_compiler module jvm.jvm_cp as cp
+import package keel_compiler module jvm.jvm_class as jc
+import package keel_compiler module jvm.jvm_compile as jcomp
+
+fn read_fixture(rel: String) -> Result[String, String] / IO = match io.read_file(rel) {
+  .Ok(s) => .Ok(s),
+  .Err(_) => io.read_file("../../".concat(rel))
+}
+
+fn trim_crlf(s: String) -> String / {} {
+  let b = s.bytes()
+  let out = Bytes.build { buf =>
+    let mut i = 0
+    while i < b.len {
+      if b[i] != 13 { buf.push_byte(b[i]) }
+      i = i + 1
+    }
+  }
+  match out.to_string() { .Ok(t) => t, .Err(_) => s }
+}
+
+fn run_jvm_src(name: String, src: String) -> Result[(Int, String, String), String] / {IO, Mut} {
+  let v = ir_source.lower(name, src)?
+  let jar = jcomp.compile_jar(v)?
+  let base = match io.get_env("TEMP") {
+    .Ok(.Some(t)) if t != "" => t,
+    _ => match io.get_env("TMPDIR") { .Ok(.Some(t)) if t != "" => t, _ => "." }
+  }
+  let jar_path = "${base}/keel_jvm_test_${io.pid()}_${io.monotonic_ns()}.jar"
+  io.write_file_bytes(jar_path, jar)?
+  let java_bin = jcomp.find_java()?
+  let res = io.run_with(java_bin, ["-jar", jar_path], b"", [], .None, 60000)
+  ignore(io.remove_file(jar_path))
+  match res {
+    .Err(e) => .Err("failed to execute java: ${e}"),
+    .Ok((code, so, se)) => {
+      let out_s = match so.to_string() { .Ok(t) => trim_crlf(t), .Err(_) => return .Err("invalid utf-8 stdout") }
+      let err_s = match se.to_string() { .Ok(t) => trim_crlf(t), .Err(_) => return .Err("invalid utf-8 stderr") }
+      .Ok((code, out_s, err_s))
+    }
+  }
+}
+
+fn eval_src_stdout(name: String, src: String) -> Result[String, String] / {IO, Async, Mut} {
+  let v = ir_source.lower(name, src)?
+  let p = iv.program(v)
+  let outcome = await ir_eval.observe(v, p.entry_name, [], 4096, false)
+  match outcome.ctfe_error { .Some(m) => return .Err("CTFE error: ${m}"), .None => unit }
+  match outcome.result {
+    .Err(e) => .Err("eval runtime error: ${e.primary}"),
+    .Ok(val) => {
+      let log = outcome.trace_log.map(s => ev.show_value(ev.Value.VString(s))).join(", ")
+      .Ok("value: ${ev.show_value(val)}\ntrace: [${log}]\n")
+    }
+  }
+}
+
+fn assert_jvm_matches_eval(name: String, src: String) -> Result[Unit, String] / {IO, Async, Mut} {
+  let expected = await eval_src_stdout(name, src)?
+  let (code, got, err) = run_jvm_src(name, src)?
+  if code != 0 {
+    return .Err("${name}: jvm exit ${code}, stderr=${err}, stdout=${got}")
+  }
+  if got != expected {
+    return .Err("${name}: jvm/eval mismatch\n--- eval ---\n${expected}\n--- jvm ---\n${got}\n--- stderr ---\n${err}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_jvm_bytes_cp_and_class_primitives() -> Result[Unit, String] / Mut {
+  // IEEE CRC-32 standard check value: "123456789" -> 0xcbf43926
+  if jb.crc32(b"123456789") != 0xcbf43926 {
+    return .Err("CRC-32 mismatch: ${jb.crc32(b"123456789")}")
+  }
+  // Modified UTF-8: NUL -> C0 80, astral U+1F600 -> 6-byte CESU-8 surrogate pair
+  let nul_m = jb.modified_utf8("\u{0}")
+  if nul_m != b"\xc0\x80" {
+    return .Err("Modified UTF-8 NUL encoding mismatch")
+  }
+  let cjk_m = jb.modified_utf8("雪")
+  if cjk_m != "雪".bytes() {
+    return .Err("Modified UTF-8 CJK encoding mismatch")
+  }
+  let emoji_m = jb.modified_utf8("😀")
+  if emoji_m.len != 6 || emoji_m[0] != 0xed || emoji_m[3] != 0xed {
+    return .Err("Modified UTF-8 astral surrogate pair mismatch")
+  }
+  if jb.hex_encode(b"\x00\x0a\xff") != "000aff" {
+    return .Err("hex_encode mismatch")
+  }
+  // Constant pool deduplication + Long occupies 2 slots
+  let p = cp.create()
+  let s1 = cp.utf8(p, "hello")
+  let s2 = cp.utf8(p, "hello")
+  if s1 != s2 { return .Err("constant pool utf8 deduplication failed") }
+  let before_long = p.count
+  ignore(cp.long_const(p, 42))
+  if p.count != before_long + 2 {
+    return .Err("CONSTANT_Long must consume 2 constant pool slots")
+  }
+  // Deterministic STORE JAR magic and manifest entry
+  let jar1 = jb.write_jar("KeelProgram", [("b.class", b"2"), ("a.class", b"1")])
+  let jar2 = jb.write_jar("KeelProgram", [("a.class", b"1"), ("b.class", b"2")])
+  if jar1 != jar2 { return .Err("write_jar must be order-independent and deterministic") }
+  if jar1.len < 22 || jar1[0] != 0x50 || jar1[1] != 0x4b || jar1[2] != 0x03 || jar1[3] != 0x04 {
+    return .Err("write_jar missing PKZIP local header magic")
+  }
+  // Minimal Java 8 classfile magic + version 52
+  let cls_p = cp.create()
+  let mc = jc.code()
+  jc.op(mc, 177)
+  let mdef = jc.build_method(mc, jc.acc_public | jc.acc_static, "noop", "()V", 1, 0)?
+  let cbytes = jc.serialize_class("Tiny", "java/lang/Object", [], cls_p, [mdef])?
+  if cbytes.len < 10 || cbytes[0] != 0xca || cbytes[1] != 0xfe || cbytes[2] != 0xba || cbytes[3] != 0xbe {
+    return .Err("classfile missing 0xCAFEBABE magic")
+  }
+  if cbytes[6] != 0 || cbytes[7] != 52 {
+    return .Err("classfile major version must be 52 (Java 8)")
+  }
+  .Ok(unit)
+}
+
+pub fn test_jvm_scalars_ieee754_and_checked_panics() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "fn main() -> (String, String, String, String, String, String, Int, Bool, Bool, Bool, Bool, String, String, String) / {} {",
+    "  let max = 9223372036854775807",
+    "  let min = -9223372036854775807 - 1",
+    "  let z = 0.0",
+    "  let nz = -0.0",
+    "  let nan = z / z",
+    "  let ov = match recover { max + 1 } { .Err(f) => f.primary, .Ok(_) => \"bad\" }",
+    "  let d0 = match recover { 1 / 0 } { .Err(f) => f.primary, .Ok(_) => \"bad\" }",
+    "  let sh = match recover { 1 << 64 } { .Err(f) => f.primary, .Ok(_) => \"bad\" }",
+    "  let fti = match recover { (1e20).to_int() } { .Err(f) => f.primary, .Ok(_) => \"bad\" }",
+    "  let neg_min = match recover { -min } { .Err(f) => f.primary, .Ok(_) => \"bad\" }",
+    "  let rem_min = min % -1",
+    "  let rem_chk = match min.checked_rem(-1) { .None => \"none\", .Some(_) => \"some\" }",
+    "  (ov, d0, sh, fti, neg_min, nz.to_string(), rem_min, nz.to_bits() == min, nan == nan, nan != nan, z == nz, (1.0 / z).to_string(), (-1.0 / z).to_string(), rem_chk)",
+    "}"
+  ].join("\n")
+  await assert_jvm_matches_eval("scalars_ieee754", src)
+}
+
+pub fn test_jvm_recover_defer_closures_witness_and_collections() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "record Point(x: Int, y: Int)",
+    "class Box(mut n: Int)",
+    "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree) }",
+    "interface Score { fn score(self) -> Int / {} }",
+    "witness PointScore : Score for Point { fn score(self) -> Int / {} = self.x * 10 + self.y }",
+    "fn eval_score[T](x: T, using w: Score[T]) -> Int / {} = w.score(x)",
+    "fn sum_tree(t: Tree) -> Int / {} = match t { .Leaf(v) => v, .Node(l, r) => sum_tree(l) + sum_tree(r) }",
+    "fn countdown(n: Int, acc: Int) -> Int / {} = if n == 0 { acc } else { countdown(n - 1, acc + 1) }",
+    "fn step(n: Int) -> Bounce[Int] / {} = if n == 0 { .Done(99) } else { .More(() => step(n - 1)) }",
+    "fn main() -> (Int, Int, Int, Int, String, List[String]) / {IO, Mut} {",
+    "  defer { trace(\"main-defer\") }",
+    "  let rec = recover {",
+    "    defer { panic(\"suppressed-1\") }",
+    "    defer { trace(\"inner-defer\") }",
+    "    panic(\"primary-boom\")",
+    "    0",
+    "  }",
+    "  let (pmsg, sups) = match rec { .Err(f) => (f.primary, f.suppressed), .Ok(_) => { let none_s: List[String] = []; (\"ok\", none_s) } }",
+    "  let p1 = Point(3, 4)",
+    "  let p2 = p1.copy(y = 7)",
+    "  let b = Box(1)",
+    "  let b2 = b",
+    "  b2.n = b.n + eval_score(p2, using: PointScore)",
+    "  fn apply2(f: scoped fn() -> Int / Mut) -> Int / Mut = f() + f()",
+    "  let mut cell = 0",
+    "  let inc_sum = apply2(() => { cell = cell + 1; cell })",
+    "  let m = MutMap[String, Int].new()",
+    "  ignore(m.insert(\"b\", 2))",
+    "  ignore(m.insert(\"a\", 1))",
+    "  let s = Set[String].build { out => ignore(out.insert(\"x\")); ignore(out.insert(\"y\")); ignore(out.insert(\"x\")) }",
+    "  let tsum = sum_tree(.Node(.Leaf(10), .Leaf(20)))",
+    "  (b.n + inc_sum + m.len + s.len, tsum, countdown(50000, 0), trampoline(step(5000)), pmsg, sups)",
+    "}"
+  ].join("\n")
+  await assert_jvm_matches_eval("recover_defer_col", src)
+}
+
+pub fn test_jvm_async_scope_mutex_and_simd_scalar_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "fn main() -> (Int, Int, Int, String, String, String, String, String) / {IO, Async, Mut} {",
+    "  let ch = Channel[Int].new()",
+    "  let m = Mutex[Int].new(10)",
+    "  let at = Atomic[Int].new(5)",
+    "  let sv = await async.scope { _ =>",
+    "    let t = await async.spawn {",
+    "      defer { trace(\"child-exit\") }",
+    "      ignore(at.fetch_add(2))",
+    "      await ch.send(35)",
+    "    }",
+    "    let got = await ch.recv()",
+    "    ignore(await t.join())",
+    "    match got { .Some(v) => v, .None => 0 }",
+    "  }",
+    "  let poison = recover { m.with_lock { g => g.set(99); panic(\"boom\") } }",
+    "  let p_err = match poison { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  let p_lock = match recover { m.with_lock { g => g.get() } } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  let ua = U8x16.splat(250).sat_add(U8x16.splat(10))",
+    "  let ia = I32x4.from_lanes(1, -2, 3, -4).neg()",
+    "  let fa = F64x2.from_lanes(-0.0, 9.0).min(F64x2.from_lanes(0.0, 4.0))",
+    "  let sq = F64x2.from_lanes(9.0, -1.0).sqrt()",
+    "  let oob = match recover { U8x16.load_bytes(b\"short\", 0) } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  (sv + at.load(), ua.sum_u64(), ia.sum_i64(), p_err, p_lock, fa.to_string(), sq.to_string(), oob)",
+    "}"
+  ].join("\n")
+  await assert_jvm_matches_eval("async_simd", src)
+}
+
+pub fn test_jvm_corpus_12_canonical_eval_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  let cases: List[(String, String)] = [
+    ("five_axes", "record Box(n: Int)\nenum Item { Full(x: Box), Empty }\nclass Acc(mut n: Int)\nfn get[T: Data](x: T) -> T = x\nfn main() -> Int / Mut {\n  let a = Acc(1)\n  let item = Item.Full(get(Box(41)))\n  a.n = a.n + match item { .Full(x) => x.n, .Empty => 0 }\n  a.n\n}"),
+    ("async", "fn main() -> Int / Async {\n  let ch = Channel[Int].new()\n  let task = await async.spawn { await ch.send(37) }\n  let result = await ch.recv()\n  ignore(await task.join())\n  match result { .Some(n) => n, .None => -1 }\n}"),
+    ("scoped", "fn main() -> Int {\n  let b = Bytes.build { out =>\n    use s <- \"xyz\".bytes().with_slice(1..<3)\n    out.push_slice(s)\n  }\n  b.byte_at(1)\n}"),
+    ("float", "fn main() -> Float = (1.25 + 0.5) * 2.0"),
+    ("utf8", "fn main() -> Bool = \"a雪\".runes()[1] == '雪' && \"雪\".bytes().len == 3"),
+    ("recover", "fn main() -> String = match recover { panic(\"caught\") } {\n  .Err(f) => f.primary, .Ok(_) => \"unexpected\"\n}"),
+    ("defer", "fn main() -> Int / IO {\n  defer { trace(\"outer\") }\n  defer { trace(\"inner\") }\n  7\n}"),
+    ("ctfe", "fn square(n: Int) -> Int = n * n\nconst ANSWER: Int = square(6) + 6\nfn main() -> Int = ANSWER"),
+    ("trampoline", "fn step(n: Int) -> Bounce[Int] =\n  if n == 0 { .Done(42) } else { .More(() => step(n - 1)) }\nfn main() -> Int = trampoline(step(10000))"),
+    ("int_overflow", "fn main() -> String = match recover { 9223372036854775807 + 1 } {\n  .Err(f) => f.primary, .Ok(_) => \"unexpected\"\n}")
+  ]
+  let mut i = 0
+  while i < cases.len {
+    let (name, src) = cases[i]
+    await assert_jvm_matches_eval(name, src)?
+    i = i + 1
+  }
+  await assert_jvm_matches_eval("e2e_v03", read_fixture("test/fixtures/e2e_v03.keel")?)?
+  await assert_jvm_matches_eval("dogfood_v03", read_fixture("test/fixtures/dogfood_v03.keel")?)
+}
