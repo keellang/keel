@@ -1,0 +1,206 @@
+package keel_compiler version "1.0.0"
+module clr.clr_meta
+
+import module ir.ir
+import module clr.clr_abi as abi
+
+pub record FuncPlan(
+  index: Int,
+  name: String,
+  entry_idx: Int,
+  max_slot: Int,
+  block_to_idx: Map[Int, Int],
+  entry_param_slots: List[Int]
+)
+
+fn max_int(a: Int, b: Int) -> Int / {} = if a >= b { a } else { b }
+
+pub fn plan_func(idx: Int, f: ir.Func) -> FuncPlan / Mut {
+  let bmap = MutMap[Int, Int].new()
+  let mut max_slot = -1
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    ignore(bmap.insert(b.label, bi))
+    let mut pi = 0
+    while pi < b.params.len {
+      max_slot = max_int(max_slot, b.params[pi].0)
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      max_slot = max_int(max_slot, ins.dst)
+      let mut ai = 0
+      while ai < ins.args.len {
+        max_slot = max_int(max_slot, ins.args[ai])
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  let entry_idx = match bmap.get(f.entry) {
+    .Some(k) => k,
+    .None => panic("missing entry block for ${f.name}")
+  }
+  let entry_param_slots = f.blocks[entry_idx].params.map(p => p.0)
+  FuncPlan(idx, f.name, entry_idx, max_slot, bmap.snapshot(), entry_param_slots)
+}
+
+pub fn collect_sources(p: ir.Program) -> (List[String], Map[String, Int]) / Mut {
+  let list = MutList[String].new()
+  let map = MutMap[String, Int].new()
+  let mut fi = 0
+  while fi < p.functions.len {
+    let f = p.functions[fi]
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        let src = b.code[ii].at.source
+        if !map.contains(src) {
+          let id = list.len
+          list.push(src)
+          ignore(map.insert(src, id))
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    fi = fi + 1
+  }
+  (list.snapshot(), map.snapshot())
+}
+
+pub fn schema_kind_code(s: ir.Schema) -> Int / {} = match ir.schema_body(s) {
+  .Record(_) => 0,
+  .Class(_) => 1,
+  .Enum(_) => 2,
+  .Poly(_, _) => 2
+}
+
+pub fn cli_ret_code(r: Option[ir.CliRet]) -> Int / {} = match r {
+  .None => -1,
+  .Some(.CliUnit) => 0,
+  .Some(.CliInt) => 1,
+  .Some(.CliResultUnitString) => 2
+}
+
+pub fn emit_init_method(
+  out: MutList[String],
+  p: ir.Program,
+  plans: List[FuncPlan],
+  sources: List[String]
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let step_cls = abi.step_fn_class
+  out.push("  .method public hidebysig static void InitProgram(class ".concat(rt).concat(" rt) cil managed {"))
+  out.push("    .maxstack 8")
+  // Intern span source names first.
+  let mut si = 0
+  while si < sources.len {
+    out.push("    ldarg.0")
+    abi.push_str(out, sources[si])
+    out.push("    callvirt instance void ".concat(rt).concat("::AddSource(string)"))
+    si = si + 1
+  }
+  // Register schemas.
+  let mut sc = 0
+  while sc < p.schemas.len {
+    let (sname, raw_schema) = p.schemas[sc]
+    let body = ir.schema_body(raw_schema)
+    out.push("    ldarg.0")
+    abi.push_str(out, sname)
+    abi.push_i32(out, schema_kind_code(body))
+    out.push("    callvirt instance void ".concat(rt).concat("::BeginSchema(string, int32)"))
+    match body {
+      .Record(fs) => {
+        let mut fi = 0
+        while fi < fs.len {
+          let fld = fs[fi]
+          out.push("    ldarg.0")
+          abi.push_str(out, fld.field)
+          abi.push_i32(out, if fld.mutable_field { 1 } else { 0 })
+          out.push("    callvirt instance void ".concat(rt).concat("::AddField(string, int32)"))
+          fi = fi + 1
+        }
+      },
+      .Class(fs) => {
+        let mut fi = 0
+        while fi < fs.len {
+          let fld = fs[fi]
+          out.push("    ldarg.0")
+          abi.push_str(out, fld.field)
+          abi.push_i32(out, if fld.mutable_field { 1 } else { 0 })
+          out.push("    callvirt instance void ".concat(rt).concat("::AddField(string, int32)"))
+          fi = fi + 1
+        }
+      },
+      _ => unit
+    }
+    sc = sc + 1
+  }
+  // Register constant initializers in deterministic program order.
+  let mut ci = 0
+  while ci < p.consts.len {
+    let (cname, init_fn) = p.consts[ci]
+    out.push("    ldarg.0")
+    abi.push_str(out, cname)
+    abi.push_str(out, init_fn)
+    out.push("    callvirt instance void ".concat(rt).concat("::AddConst(string, string)"))
+    ci = ci + 1
+  }
+  // Register functions and bind Step_<i> delegates.
+  let mut fi = 0
+  while fi < p.functions.len {
+    let f = p.functions[fi]
+    let plan = plans[fi]
+    out.push("    ldarg.0")
+    abi.push_str(out, f.name)
+    abi.push_i32(out, f.params.len)
+    abi.push_i32(out, plan.entry_idx)
+    abi.push_i32(out, plan.max_slot)
+    out.push("    ldnull")
+    out.push("    ldftn int32 KeelProgram::Step_".concat(plan.index.to_string())
+      .concat("(class ").concat(abi.frame_class).concat(", class ").concat(rt).concat(")"))
+    out.push("    newobj instance void ".concat(step_cls).concat("::.ctor(object, native int)"))
+    out.push("    callvirt instance void ".concat(rt)
+      .concat("::BeginFunc(string, int32, int32, int32, class ").concat(step_cls).concat(")"))
+    let mut pi = 0
+    while pi < plan.entry_param_slots.len {
+      out.push("    ldarg.0")
+      abi.push_i32(out, plan.entry_param_slots[pi])
+      out.push("    callvirt instance void ".concat(rt).concat("::AddFuncParamSlot(int32)"))
+      pi = pi + 1
+    }
+    let mut ei = 0
+    while ei < f.effects.len {
+      out.push("    ldarg.0")
+      abi.push_str(out, f.effects[ei])
+      out.push("    callvirt instance void ".concat(rt).concat("::AddFuncEffect(string)"))
+      ei = ei + 1
+    }
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let blk = f.blocks[bi]
+      if blk.params.len == 1 {
+        out.push("    ldarg.0")
+        abi.push_i32(out, bi)
+        abi.push_i32(out, blk.params[0].0)
+        out.push("    callvirt instance void ".concat(rt).concat("::AddHandlerSlot(int32, int32)"))
+      }
+      bi = bi + 1
+    }
+    fi = fi + 1
+  }
+  // Set entrypoint mode.
+  out.push("    ldarg.0")
+  abi.push_str(out, p.entry_name)
+  abi.push_i32(out, if p.entry_mode == ir.EntryMode.CliMode { 1 } else { 0 })
+  abi.push_i32(out, cli_ret_code(p.cli_ret))
+  out.push("    callvirt instance void ".concat(rt).concat("::SetEntry(string, int32, int32)"))
+  out.push("    ret")
+  out.push("  }")
+}

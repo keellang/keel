@@ -37,10 +37,11 @@ COMPILER_LAYER_ALLOWLIST = {
     "wasm": {"support", "ir", "wasm"},
     "llvm": {"support", "ir", "llvm"},
     "jvm": {"support", "ir", "jvm"},
+    "clr": {"support", "ir", "clr"},
     "lsp": {"support", "syntax", "pkg", "check", "lsp"},
     "playground": {"support", "syntax", "pkg", "check", "ir", "wasm", "llvm", "playground"},
     "build": {"support", "pkg", "check", "ir", "llvm", "build"},
-    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "lsp", "build", "cli"},
+    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "clr", "lsp", "build", "cli"},
 }
 
 RETIRED_V02_TOKENS = [
@@ -2138,6 +2139,138 @@ def suite_manifest_sync():
     assert m and "OK" in tail, tail
     return int(m.group(1))
 
+def _find_clr_toolchain():
+    is_win = os.name == "nt"
+    exe_ext = ".exe" if is_win else ""
+
+    def find_first(cands):
+        for p in cands:
+            if p and os.path.isfile(p):
+                return p
+        return None
+
+    dotnet_cands = [os.environ.get("KEEL_DOTNET", "").strip()]
+    dotnet_root = os.environ.get("DOTNET_ROOT", "").strip()
+    if dotnet_root:
+        dotnet_cands.append(os.path.join(dotnet_root, "dotnet" + exe_ext))
+    dotnet_cands.append(shutil.which("dotnet"))
+    dotnet = find_first(dotnet_cands)
+
+    ilasm_cands = [os.environ.get("KEEL_ILASM", "").strip(), shutil.which("ilasm")]
+    csc_cands = [os.environ.get("KEEL_CSC", "").strip(), shutil.which("csc")]
+    if is_win:
+        win_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+        if win_dir:
+            fw = os.path.join(win_dir, "Microsoft.NET", "Framework64", "v4.0.30319")
+            ilasm_cands.append(os.path.join(fw, "ilasm.exe"))
+            csc_cands.append(os.path.join(fw, "csc.exe"))
+    ilasm = find_first(ilasm_cands)
+    csc = find_first(csc_cands)
+    return dotnet, ilasm, csc
+
+
+def suite_clr_backend(keel):
+    checks = 0
+    corpus_json = os.path.join(REPO, "tests/differential/corpus.json")
+    data = json.loads(open(corpus_json, "r", encoding="utf-8").read())
+    positives = data["canonical_eval"]
+    negatives = data["negative_diagnostics"]
+    kmi_golden = data["kmi_golden"]
+    assert len(positives) == 12 and len(negatives) == 17, "unexpected corpus shape"
+    dotnet, ilasm, csc = _find_clr_toolchain()
+    clr_ready = bool(dotnet and ilasm and csc)
+    req_clr = os.environ.get("KEEL_REQUIRE_CLR", "").strip() == "1"
+    if req_clr and not clr_ready:
+        raise AssertionError(
+            f"KEEL_REQUIRE_CLR=1 but CLR toolchain incomplete: dotnet={dotnet} ilasm={ilasm} csc={csc}"
+        )
+    clr_env = make_env({"KEEL_CLR_RUNTIME_DIR": os.path.join(REPO, "runtime", "clr")})
+    if dotnet:
+        clr_env["KEEL_DOTNET"] = dotnet
+    if ilasm:
+        clr_env["KEEL_ILASM"] = ilasm
+    if csc:
+        clr_env["KEEL_CSC"] = csc
+
+    with tempfile.TemporaryDirectory(prefix="keel_sh_clr_") as tmp:
+        # Verify all 12 canonical_eval cases emit valid deterministic ECMA-335 CIL .il
+        # and (when dotnet/ilasm/csc are available) execute with exact stdout parity.
+        for case in positives:
+            name = case["name"]
+            src_path = os.path.join(tmp, f"{name}.keel")
+            il_a = os.path.join(tmp, f"{name}.a.il")
+            il_b = os.path.join(tmp, f"{name}.b.il")
+            write_file(src_path, case["source"])
+            run_cmd([keel, "--emit-clr", il_a, "--file", src_path], env=clr_env)
+            run_cmd([keel, "--emit-clr", il_b, "--file", src_path], env=clr_env)
+            text_a = open(il_a, "r", encoding="utf-8").read()
+            text_b = open(il_b, "r", encoding="utf-8").read()
+            assert text_a == text_b and ".assembly extern KeelClrRt" in text_a and ".entrypoint" in text_a, (
+                f"CLR IL emit invalid or non-deterministic for {name}"
+            )
+            checks += 1
+            if clr_ready:
+                res = run_cmd([keel, "--run-clr", "--file", src_path], env=clr_env)
+                got = res.stdout.decode("utf-8").replace("\r\n", "\n")
+                want = case["stdout"].replace("\r\n", "\n")
+                assert got == want, f"CLR vs corpus mismatch on {name}:\nwant:\n{want}\ngot:\n{got}"
+                checks += 1
+
+        # Verify all 17 negative_diagnostics cases are rejected before CLR emission.
+        for case in negatives:
+            name = case["name"]
+            src_path = os.path.join(tmp, f"neg_{name}.keel")
+            il_path = os.path.join(tmp, f"neg_{name}.il")
+            write_file(src_path, case["source"])
+            res = run_cmd([keel, "--emit-clr", il_path, "--file", src_path], env=clr_env, check=False)
+            err = res.stderr.decode("utf-8", "replace")
+            assert res.returncode != 0 and case["code"] in err and not os.path.exists(il_path), (
+                f"CLR failed to reject negative case {name} ({case['code']}): rc={res.returncode}, err={err!r}"
+            )
+            checks += 1
+
+        # Verify kmi_golden remains intact (all 32 corpus entries accounted for).
+        golden_bytes = bytes.fromhex(kmi_golden["hex"])
+        assert len(golden_bytes) == 827 and hashlib.blake2b(golden_bytes, digest_size=32).hexdigest() == kmi_golden["blake2b_256"]
+        checks += 1
+
+        if clr_ready:
+            # Verify --emit-clr to .dll creates KeelClrRt.dll + .runtimeconfig.json + .dll runnable via dotnet.
+            dll_src = os.path.join(tmp, "emit_dll.keel")
+            dll_out = os.path.join(tmp, "emit_dll_dir", "prog.dll")
+            write_file(dll_src, "fn main() -> Int = 42\n")
+            run_cmd([keel, "--emit-clr", dll_out, "--file", dll_src], env=clr_env)
+            for req_f in ("prog.dll", "prog.il", "prog.runtimeconfig.json", "KeelClrRt.dll"):
+                assert os.path.isfile(os.path.join(os.path.dirname(dll_out), req_f)), f"missing {req_f}"
+            dres = run_cmd([dotnet, dll_out], env=clr_env)
+            assert dres.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 42\ntrace: []\n"
+            checks += 2
+
+            # Verify CLI-mode exit mapping on CLR (0, 7, 256 -> 1, Result.Err -> stderr + 1).
+            for cname, code_src, want_rc, want_err in (
+                ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
+                ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
+                ("cli_trunc", 'fn main(args: List[String]) -> Int = 256\n', 1, ""),
+                ("cli_err", 'fn main(args: List[String]) -> Result[Unit, String] = .Err("boom")\n', 1, "boom"),
+            ):
+                pdir = os.path.join(tmp, cname)
+                os.makedirs(pdir, exist_ok=True)
+                write_file(os.path.join(pdir, "keel.toml"), f'[package]\nname = "{cname}"\nversion = "0.1.0"\n')
+                write_file(os.path.join(pdir, "src", "main.keel"), code_src)
+                run_args = [keel, "--run-clr", "--project", pdir]
+                if cname == "cli_zero":
+                    run_args += ["--", "a", "b"]
+                cres = run_cmd(run_args, env=clr_env, check=False)
+                cerr = cres.stderr.decode("utf-8", "replace")
+                assert cres.returncode == want_rc and (not want_err or want_err in cerr), (
+                    f"CLR CLI {cname}: rc={cres.returncode} (want {want_rc}), err={cerr!r}"
+                )
+                checks += 1
+        else:
+            print("[SKIP] live CLR execution (dotnet/ilasm/csc not all installed; IL emit + negative gates verified)", flush=True)
+    return checks
+
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
@@ -2166,6 +2299,7 @@ def main():
         ("playground_wasm32_wasip1", lambda: suite_playground_wasi()),
         ("jvm_backend_and_d8", lambda: suite_jvm_backend(keel)),
         ("differential_corpus", lambda: suite_differential_corpus(keel)),
+        ("clr_backend", lambda: suite_clr_backend(keel)),
     ]
     if not args.no_bootstrap:
         suites.append(("bootstrap_fixed_point", lambda: suite_bootstrap_fixed_point(keel)))
