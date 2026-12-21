@@ -2,6 +2,13 @@
 
 All notable changes to Keel (Core language, self-hosted compiler, runtime, and bundled `std`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- LSP `textDocument/inlayHint`: inferred types for unannotated `let` bindings and return types (range-filtered, UTF-16/CRLF-safe, empty on parse/check failure).
+- Opt-in `keel lint [--strict-sigs] [--fix] [--json]`: flags top-level/method `fn` without `-> T` with `file:line:col` diagnostics; `--fix` inserts only unambiguous inferred types, re-checks, and reverts on failure.
+- `scripts/sync_package_manifests.py` and `.github/workflows/release-sync.yml` to sync Homebrew, Scoop and AUR manifests from `SHA256SUMS.txt` after each release.
+
 ## [1.0.0] - 2026-12-20
 
 First stable public release of **Keel**, a GC-first, statically typed, immutable-by-default programming language built around five strictly orthogonal axes, a zero-OCaml self-hosted compiler targeting Native (LLVM) and WebAssembly, and 58 machine-checked Rocq/Iris/CompCert/VST proofs (`Admitted = 0`).
