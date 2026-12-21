@@ -2271,6 +2271,50 @@ def suite_clr_backend(keel):
     return checks
 
 
+def suite_runtime_dir_precedence(keel):
+    """INV-069: executable-relative runtime dir must beat ambient decoy CWD."""
+    import zipfile
+    checks = 0
+    with tempfile.TemporaryDirectory(prefix="keel_rtdir_prec_") as tmp:
+        fake_root = os.path.join(tmp, "install")
+        fake_bin_dir = os.path.join(fake_root, "bin")
+        os.makedirs(fake_bin_dir, exist_ok=True)
+        fake_keel = os.path.join(fake_bin_dir, os.path.basename(keel))
+        shutil.copy2(keel, fake_keel)
+        shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(fake_root, "runtime", "native"))
+        jvm_src = os.path.join(REPO, "runtime", "jvm")
+        has_jvm = os.path.isfile(os.path.join(jvm_src, "KeelRt.class"))
+        if has_jvm:
+            shutil.copytree(jvm_src, os.path.join(fake_root, "runtime", "jvm"))
+
+        decoy = os.path.join(tmp, "decoy")
+        os.makedirs(os.path.join(decoy, "runtime", "native"), exist_ok=True)
+        write_file(os.path.join(decoy, "runtime", "native", "keel_rt.h"), "/* decoy */\n")
+        os.makedirs(os.path.join(decoy, "runtime", "jvm"), exist_ok=True)
+        with open(os.path.join(decoy, "runtime", "jvm", "KeelRt.class"), "wb") as f:
+            f.write(b"NOT_A_CLASS")
+        src = os.path.join(decoy, "main.keel")
+        write_file(src, "fn main() -> Int = 42\n")
+
+        env = make_env()
+        env.pop("KEEL_RUNTIME_DIR", None)
+        env.pop("KEEL_JVM_RUNTIME_DIR", None)
+
+        native_out = os.path.join(decoy, "out" + EXE_EXT)
+        run_cmd([fake_keel, "--no-cache", "--emit-native", native_out, "--file", src], cwd=decoy, env=env)
+        assert os.path.isfile(native_out), "expected native exe compiled via executable-relative runtime/native"
+        checks += 1
+
+        if has_jvm:
+            jar_out = os.path.join(decoy, "out.jar")
+            run_cmd([fake_keel, "--emit-jvm", jar_out, "--file", src], cwd=decoy, env=env)
+            with zipfile.ZipFile(jar_out) as zf:
+                rt_bytes = zf.read("KeelRt.class")
+            assert rt_bytes[:4] == b"\xca\xfe\xba\xbe", f"decoy KeelRt.class leaked into jar: {rt_bytes[:12]!r}"
+            checks += 1
+    return checks
+
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
@@ -2300,6 +2344,7 @@ def main():
         ("jvm_backend_and_d8", lambda: suite_jvm_backend(keel)),
         ("differential_corpus", lambda: suite_differential_corpus(keel)),
         ("clr_backend", lambda: suite_clr_backend(keel)),
+        ("runtime_dir_precedence", lambda: suite_runtime_dir_precedence(keel)),
     ]
     if not args.no_bootstrap:
         suites.append(("bootstrap_fixed_point", lambda: suite_bootstrap_fixed_point(keel)))
