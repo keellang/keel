@@ -177,7 +177,8 @@ Definition same_ty_head (a b : ir_ty) : bool :=
   match a, b with
   | TUnit, TUnit | TBool, TBool | TInt, TInt | TFloat, TFloat
   | TRune, TRune | TString, TString | TBytes, TBytes | TRange, TRange
-  | TFailure, TFailure | TNever, TNever => true
+  | TFailure, TFailure | TNever, TNever
+  | TU8x16, TU8x16 | TI32x4, TI32x4 | TI64x2, TI64x2 | TF64x2, TF64x2 => true
   | TVar x, TVar y | TEvidence x, TEvidence y => str_eqb x y
   | TOption _, TOption _ | TList _, TList _ | TSet _, TSet _
   | TMutList _, TMutList _ | TMutSet _, TMutSet _

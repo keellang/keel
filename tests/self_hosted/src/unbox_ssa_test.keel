@@ -1,0 +1,346 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn has_sub(hay: String, needle: String) -> Bool / {} = match find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+// 1. Self-tail pure scalar loop across all 4 fast scalar types (Int, Float, Bool, Rune)
+fn unbox_tail_loop(n: Int, acc: Int, f: Float, flag: Bool, r: Rune) -> Int / {} {
+  if n <= 0 {
+    let bonus = if flag && r == 'z' { 10 } else { 20 }
+    return acc + f.to_int() + bonus
+  }
+  let next_r = if r < 'z' { 'z' } else { 'a' }
+  unbox_tail_loop(n - 1, acc + 2, f + 0.5, !flag, next_r)
+}
+
+// 2. Deep acyclic pure scalar helper chain (depth = 7 > P3's old limit of 4)
+fn d1(x: Int) -> Int / {} = x + 1
+fn d2(x: Int) -> Int / {} = d1(x) * 2
+fn d3(x: Int) -> Int / {} = d2(x) - 3
+fn d4(x: Int) -> Int / {} = d3(x) ^ 7
+fn d5(x: Int) -> Int / {} = d4(x) + d1(x)
+fn d6(x: Int) -> Int / {} = d5(x) + d2(1)
+fn d7(x: Int) -> Int / {} = d6(x) + 5
+
+// 3. Pure scalar loop with non-escaping `let mut` cells across Int, Float, Bool, Rune
+fn unbox_mut_scalar_loop(rounds: Int) -> (Int, Float, Bool, Rune) / {} {
+  let mut a: Int = 1
+  let mut b: Int = 2
+  let mut f: Float = -0.0
+  let mut ok: Bool = true
+  let mut ch: Rune = 'a'
+  let mut i = 0
+  while i < rounds {
+    let tmp = a.wrapping_add(b)
+    a = b
+    b = tmp
+    f = f + (i & 3).to_float() * 0.25
+    ok = (ok != ((i & 1) == 0))
+    if ch < 'd' { ch = 'd' } else { ch = 'b' }
+    i = i + 1
+  }
+  (a ^ b, f, ok, ch)
+}
+
+// 4. Escaping vs non-escaping `let mut` cells in the same pure function + heap boxing boundaries
+record ScalarBox(i: Int, f: Float, b: Bool, r: Rune)
+
+fn unbox_mixed_boundaries(xs: List[Int]) -> ScalarBox / {} {
+  let mut escaped_sum = 0
+  let mut local_xor = 0x55
+  let mut local_f = 1.5
+  xs.for_each(x => { escaped_sum = escaped_sum + x })
+  let mut idx = 0
+  while idx < xs.len {
+    let v = xs[idx]
+    local_xor = (local_xor ^ v).wrapping_add(escaped_sum)
+    local_f = local_f * 1.25 + v.to_float()
+    idx = idx + 1
+  }
+  let final_xor = local_xor
+  let clos: fn(Int) -> Int / {} = k => k + final_xor
+  ScalarBox(clos(7), local_f, final_xor > escaped_sum, 'K')
+}
+
+// 5. Deep recursion (> 32 frames) crossing P3.1 sync_call_depth suspension boundary
+// with live cross-call unboxed SSA values AND live non-escaping `let mut` scalar cells!
+fn unbox_deep_suspend(depth: Int, seed: Int) -> Int / {} {
+  let mut local_acc = seed + depth
+  let mut local_f = depth.to_float() * 0.5
+  let mut local_b = (depth & 1) == 0
+  let pre_ssa = seed * 3 + 1
+  if depth <= 0 {
+    return local_acc + local_f.to_int() + pre_ssa + (if local_b { 1 } else { 0 })
+  }
+  let sub = unbox_deep_suspend(depth - 1, seed + 1)
+  local_acc = local_acc + sub
+  local_f = local_f + 1.5
+  local_b = !local_b
+  local_acc + local_f.to_int() + pre_ssa + (if local_b { 2 } else { 0 })
+}
+
+// 5b. CompanionUnbox loop + branch suspending mid-loop across sync_call_depth >= 32,
+// mixing promoted non-escaping scalar cells (`acc`, `f`, `flag`, `ch`, `i`) with an
+// escaping `KEEL_OBJ_CELL` (`esc`) and cross-branch SSA values (`pre_ssa`), then
+// continuing remaining loop iterations in the resumed boxed `@keel_fn_<id>` slow path.
+fn unbox_loop_deep_suspend(depth: Int, iters: Int, xs: List[Int]) -> Int / {} {
+  if depth <= 0 { return 1 }
+  let mut esc = 0
+  xs.for_each(v => { esc = esc + v })
+  let mut acc = 0
+  let mut f = 0.5
+  let mut flag = false
+  let mut ch = 'a'
+  let mut i = 0
+  while i < iters {
+    let pre_ssa = (i + 1) * 5
+    let step = if (i & 1) == 1 {
+      unbox_loop_deep_suspend(depth - 1, iters, xs) + pre_ssa
+    } else {
+      depth + pre_ssa
+    }
+    acc = acc + step + esc
+    f = f + 0.5
+    flag = !flag
+    ch = if ch == 'a' { 'z' } else { 'a' }
+    esc = esc + 1
+    i = i + 1
+  }
+  let bonus = if flag && ch == 'z' { 7 } else { 3 }
+  acc + f.to_int() + bonus
+}
+
+// 5c. CompanionUnbox loop calling a `fastcc` helper that deopts on division-by-zero
+// past sync_call_depth >= 32 (`ufc.deopt` with real `resume_pc` + `suspend_bail`).
+fn unbox_fast_deopt_deep(depth: Int, bad_denom: Int) -> Int / {} {
+  let mut acc = 0
+  let mut i = 0
+  while i < 2 {
+    let d = if depth == 0 && i == 1 { bad_denom } else { 5 }
+    acc = acc + unbox_div(100, d)
+    if i == 0 && depth > 0 {
+      acc = acc + unbox_fast_deopt_deep(depth - 1, bad_denom)
+    }
+    i = i + 1
+  }
+  acc
+}
+
+// 6. Panic & boundary helpers
+fn unbox_unary_neg(x: Int) -> Int / {} = -x
+fn unbox_rem(x: Int, y: Int) -> Int / {} = x % y
+fn unbox_div(x: Int, y: Int) -> Int / {} = x / y
+fn unbox_shr_u(x: Int, n: Int) -> Int / {} = x >>> n
+fn unbox_ftoi(x: Float) -> Int / {} = x.to_int()
+fn unbox_never_branch(cond: Bool, x: Int) -> (Int, Float, Bool, Rune) / {} {
+  let mut m: Float = 2.5
+  let iv: Int = if cond { panic("never_int") } else { x + 1 }
+  if cond { m = panic("never_float") }
+  let bv: Bool = if cond { panic("never_bool") } else { iv > 0 }
+  let rv: Rune = if cond { panic("never_rune") } else { 'Q' }
+  (iv, m, bv, rv)
+}
+
+pub fn test_unboxed_ssa_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = """
+    fn f_float(x: Float, n: Int) -> Float / {} {
+      let mut acc = x
+      let mut i = 0
+      while i < n {
+        acc = acc * 0.5 + 1.0
+        i = i + 1
+      }
+      acc
+    }
+    fn d1(x: Int) -> Int / {} = x + 1
+    fn d2(x: Int) -> Int / {} = d1(x) + 1
+    fn d3(x: Int) -> Int / {} = d2(x) + 1
+    fn d4(x: Int) -> Int / {} = d3(x) + 1
+    fn d5(x: Int) -> Int / {} = d4(x) + 1
+    fn d6(x: Int) -> Int / {} = d5(x) + 1
+    fn mix_bytes(b: Bytes) -> Int / {} {
+      let mut h = 0
+      let mut i = 0
+      while i < b.len {
+        h = d6(h ^ b.byte_at(i))
+        i = i + 1
+      }
+      h + f_float(2.0, 4).to_int()
+    }
+    fn rec_loop_spill(depth: Int) -> Int / {} {
+      if depth <= 0 { return 1 }
+      let mut acc = 0
+      let mut i = 0
+      while i < 3 {
+        let step = if i == 1 { rec_loop_spill(depth - 1) } else { depth }
+        acc = acc + step
+        i = i + 1
+      }
+      acc
+    }
+    fn main() -> Int / {} = mix_bytes(b"keel") + rec_loop_spill(2) - 7
+    """
+  let unopt = match ir_source.lower("unbox_struct.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // Typed double fastcc companion must exist for f_float with zero @keel_rt_cell_new
+  if !has_sub(ll, "define internal fastcc { i32, double } @keel_fast_") {
+    return .Err("expected typed { i32, double } fastcc companion for f_float")
+  }
+  // Depth-6 chain d6 must also receive a fastcc companion (depth <= 16)
+  if !has_sub(ll, "call i32 @keel_fast_call_ok(ptr %rt, ptr %frame, i32 6)") {
+    return .Err("expected depth-6 fastcc entry gate on mix_bytes")
+  }
+  // Pure mixed function mix_bytes / rec_loop_spill must receive @keel_unbox_ companion + suspend_spill
+  if !has_sub(ll, "define internal fastcc i32 @keel_unbox_") || !has_sub(ll, "suspend_spill:") {
+    return .Err("expected @keel_unbox_ companion with suspend_spill handoff")
+  }
+  let user_ll = slice_before(ll, "; fn trampoline")
+  if has_sub(user_ll, "call i32 @keel_rt_cell_new(") || has_sub(user_ll, "call i32 @keel_rt_cell_get(") || has_sub(user_ll, "call i32 @keel_rt_cell_set(") {
+    return .Err("expected non-escaping pure scalar let-mut cells in user fns to eliminate all @keel_rt_cell_* calls")
+  }
+  if !has_sub(ll, "call i32 @keel_rt_cell_new(") {
+    return .Err("expected effect-polymorphic prelude trampoline to retain boxed @keel_rt_cell_new")
+  }
+  // Verify relocatable unit planner (`llvm_reloc`) cache signature tag & unit IR emission
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "unbox-ssa-v2") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry unbox-ssa-v2 cache tag")
+  }
+  let unit_ll = lreloc.emit_lazy_unit(lp, lp.lsp_units[0])
+  if !has_sub(unit_ll, "define internal fastcc { i32, double } @keel_fast_") || !has_sub(unit_ll, "define internal fastcc i32 @keel_unbox_") {
+    return .Err("expected relocatable emit_lazy_unit to emit typed fastcc + unbox companions")
+  }
+  // Verify IR Eval parity on the same program
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "241" {
+    return .Err("expected mix_bytes(b\"keel\") == 241, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_unboxed_ssa_runtime_semantics_and_panics() -> Result[Unit, String] / Mut {
+  // 1. Self-tail 50,000-iteration pure scalar loop
+  let tail_v = unbox_tail_loop(50000, 0, 0.0, false, 'a')
+  if tail_v != 125020 { return .Err("unbox_tail_loop mismatch: ${tail_v}") }
+
+  // 2. Depth-7 pure scalar DAG
+  if d7(10) != 40 { return .Err("d7(10) expected 40, got ${d7(10)}") }
+
+  // 3. Non-escaping let-mut scalar loop across all 4 scalar types
+  let (xr, fr, okr, chr) = unbox_mut_scalar_loop(25)
+  if xr != 402993 || fr != 9.0 || okr || chr != 'd' {
+    return .Err("unbox_mut_scalar_loop mismatch: xr=${xr}, fr=${fr}, ok=${okr}")
+  }
+
+  // 4. Escaping vs non-escaping cells & aggregate/closure boxing boundaries
+  let sb = unbox_mixed_boundaries([3, 5, 7, 11])
+  if !sb.b || sb.r != 'K' || sb.i != 202 || sb.f != 37.083984375 {
+    return .Err("unbox_mixed_boundaries mismatch: i=${sb.i}, f=${sb.f}")
+  }
+
+  // 5. Deep recursion (depth 45 > 32 sync_call_depth limit) testing suspend_bail spill & resume reload!
+  let deep45 = unbox_deep_suspend(45, 2)
+  let deep5 = unbox_deep_suspend(5, 2)
+  if deep5 != 150 || deep45 != 6210 {
+    return .Err("unbox_deep_suspend mismatch: deep5=${deep5}, deep45=${deep45}")
+  }
+  let loop_d4 = unbox_loop_deep_suspend(4, 3, [2, 3])
+  let loop_d40 = unbox_loop_deep_suspend(40, 3, [2, 3])
+  if loop_d4 != 249 || loop_d40 != 3921 {
+    return .Err("unbox_loop_deep_suspend mismatch: d4=${loop_d4}, d40=${loop_d40}")
+  }
+  if unbox_fast_deopt_deep(38, 4) != 1565 {
+    return .Err("unbox_fast_deopt_deep(38, 4) expected 1565")
+  }
+  match recover { unbox_fast_deopt_deep(38, 0) } {
+    .Ok(_) => return .Err("expected fastcc deopt div-by-zero panic at depth 38"),
+    .Err(f) => if !has_sub(f.primary, "division by zero") { return .Err("bad deep deopt msg: ${f.primary}") }
+  }
+
+  // 6. Never-typed branch/cell assignments
+  let (ni, nf, nb, nr) = unbox_never_branch(false, 41)
+  if ni != 42 || nf != 2.5 || !nb || nr != 'Q' {
+    return .Err("unbox_never_branch mismatch")
+  }
+
+  // 7. IEEE-754 -0.0, NaN, Float.to_bits, Float.to_int, saturating ops, INT64_MIN % -1 == 0
+  let int_min = -9223372036854775807 - 1
+  let int_max = 9223372036854775807
+  let nz = -0.0
+  if nz.to_bits() != int_min { return .Err("-0.0 to_bits must equal INT64_MIN") }
+  if (-nz).to_bits() != 0 { return .Err("-(-0.0) to_bits must equal +0.0 (0)") }
+  if unbox_rem(int_min, -1) != 0 { return .Err("INT64_MIN % -1 must equal 0 without panicking") }
+  if int_min.saturating_neg() != int_max { return .Err("INT64_MIN.saturating_neg mismatch") }
+  if int_max.saturating_add(10) != int_max { return .Err("INT64_MAX.saturating_add mismatch") }
+  if int_min.saturating_sub(10) != int_min { return .Err("INT64_MIN.saturating_sub mismatch") }
+  if unbox_ftoi(-9223372036854775808.0) != int_min { return .Err("Float.to_int(-2^63) must succeed") }
+
+  // 8. Exact panics on unary -INT64_MIN, div0, rem0, shift >= 64, Float.to_int(2^63 / NaN)
+  match recover { unbox_unary_neg(int_min) } {
+    .Ok(_) => return .Err("expected -INT64_MIN overflow panic"),
+    .Err(f) => if !has_sub(f.primary, "overflow") { return .Err("bad unary neg msg: ${f.primary}") }
+  }
+  match recover { unbox_rem(10, 0) } {
+    .Ok(_) => return .Err("expected rem by zero panic"),
+    .Err(f) => if !has_sub(f.primary, "division by zero") { return .Err("bad rem0 msg: ${f.primary}") }
+  }
+  match recover { unbox_div(int_min, -1) } {
+    .Ok(_) => return .Err("expected MIN / -1 overflow panic"),
+    .Err(f) => if !has_sub(f.primary, "overflow") { return .Err("bad MIN/-1 msg: ${f.primary}") }
+  }
+  match recover { unbox_shr_u(1, 64) } {
+    .Ok(_) => return .Err("expected >>> 64 shift panic"),
+    .Err(f) => if !has_sub(f.primary, "shift") { return .Err("bad >>> 64 msg: ${f.primary}") }
+  }
+  match recover { unbox_ftoi(9223372036854775808.0) } {
+    .Ok(_) => return .Err("expected Float.to_int(2^63) panic"),
+    .Err(f) => if !has_sub(f.primary, "float to int") { return .Err("bad ftoi 2^63 msg: ${f.primary}") }
+  }
+  match recover { unbox_ftoi(0.0 / 0.0) } {
+    .Ok(_) => return .Err("expected Float.to_int(NaN) panic"),
+    .Err(f) => if !has_sub(f.primary, "float to int") { return .Err("bad ftoi NaN msg: ${f.primary}") }
+  }
+  .Ok(unit)
+}

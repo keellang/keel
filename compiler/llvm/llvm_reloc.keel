@@ -8,6 +8,7 @@ import module llvm.llvm_abi as abi
 import module llvm.llvm_emit as emit
 import module llvm.llvm_meta as meta
 import module llvm.llvm_debug as dwarf
+import module llvm.llvm_unbox as unbox
 import module llvm.llvm_reuse as reuse
 import module support.blake256
 import module support.diag
@@ -43,7 +44,7 @@ fn step_symbol(mode: meta.Mode, key: String, name: String) -> String / {} {
 fn reloc_symbol(mode: meta.Mode, key: String, entries: List[emit.RelocRef]) -> String / {} {
   let bytes = Bytes.build { out =>
     out.push_string(match mode {
-      .ModeExe => "reloc-v1", .ModeLib(p) => "reloc-v1-lib:${p.byte_len()}:${p}"
+      .ModeExe => "reloc-v2", .ModeLib(p) => "reloc-v2-lib:${p.byte_len()}:${p}"
     })
     out.push_byte(0)
     out.push_string("${key.byte_len()}:${key}")
@@ -64,6 +65,7 @@ fn relocation(op: ir.Opcode) -> Option[emit.RelocRef] / {} = match op {
   .CallDirect(name) => .Some(.RelocFn(name)),
   .Lit(_) => .None, .Unary(_) => .None, .Binary(_) => .None,
   .IoOp(_) => .None, .AsyncIoOp(_) => .None, .IntOp(_) => .None, .StringOp(_) => .None,
+  .SimdOp(_) => .None,
   .TupleMake => .None, .TupleGet(_) => .None, .FieldGet(_) => .None,
   .FieldSet(_) => .None, .Copy(_) => .None, .Variant(_, _) => .None,
   .TagIs(_) => .None, .Payload(_) => .None, .ListMake => .None, .Index => .None,
@@ -100,6 +102,7 @@ fn unit_needs_scalar_intrinsics(funcs: List[ir.Func]) -> Bool / {} {
   let mut used = false
   funcs.for_each(f => f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
     .Unary(_) => used = true, .Binary(_) => used = true, .IntOp(_) => used = true,
+    .SimdOp(_) => used = true,
     _ => unit
   })))
   used
@@ -109,19 +112,24 @@ fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String]) -> String / {} {
   let hits = List[String].build { out =>
     funcs.for_each(f => if ctfe.contains(f.name) { out.push(f.name) })
   }
-  if hits.len == 0 { "" } else { blake256.hash_string(hits.join("\u{0000}")) }
+  if hits.len == 0 { "unbox-ssa-v2+simd-unbox-v1" } else { "unbox-ssa-v2+simd-unbox-v1:".concat(blake256.hash_string(hits.join("\u{0000}"))) }
 }
 
-fn plan_unit_meta(mode: meta.Mode, owner: link.Owner, funcs: List[ir.Func],
+fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[ir.Func],
                   ctfe: Set[String]) -> (LazyUnit, List[emit.RelocRef], List[diag.Span]) / Mut {
   let key = owner_key(owner)
   let slots = MutMap[(String, String), Int].new()
   let entries = collect_unit_relocs(funcs, slots)
   let sym = reloc_symbol(mode, key, entries)
+  let fast_fns = if debug {
+    Map[String, unbox.FastFnInfo].build { _ => unit }
+  } else {
+    emit.plan_fast_fns(funcs, ctfe)
+  }
   let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
   let mut i = 0
   while i < funcs.len {
-    emit.collect_func_spans(funcs[i], ctfe.contains(funcs[i].name), spans)
+    emit.collect_func_spans_with_fast(funcs[i], ctfe.contains(funcs[i].name), debug, fast_fns, spans)
     i = i + 1
   }
   let local = spans.entries().map(pair => {
@@ -141,7 +149,7 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
   let code = MutList[String].new()
   let cfg = abi.native64()
   let fast_fns = if p.lsp_debug {
-    Map[String, emit.FastFnInfo].build { _ => unit }
+    Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
     emit.plan_fast_fns(u.lu_funcs, p.lsp_ctfe)
   }
@@ -219,7 +227,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
     match groups.get(owner_key(owner)) {
       .None => unit,
       .Some(group) => {
-        let (u, refs, local) = plan_unit_meta(mode, owner, group.snapshot(), ctfe)
+        let (u, refs, local) = plan_unit_meta(debug, mode, owner, group.snapshot(), ctfe)
         let sym = u.lu_reloc_sym
         if seen.contains(sym) { return .Err("duplicate generated LLVM relocation symbol: ${sym}") }
         ignore(seen.insert(sym))

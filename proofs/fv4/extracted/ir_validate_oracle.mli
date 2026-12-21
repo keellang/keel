@@ -79,6 +79,10 @@ module KeelIrAst :
   | TRange
   | TFailure
   | TNever
+  | TU8x16
+  | TI32x4
+  | TI64x2
+  | TF64x2
   | TVar of char list
   | TOption of ir_ty
   | TResult of ir_ty * ir_ty
@@ -175,6 +179,7 @@ module KeelIrAst :
   | OpAsyncScope
   | OpParMap
   | OpParReduce
+  | OpSimd of char list
 
   type value_id = int
 
@@ -555,6 +560,17 @@ val check_int_op :
   char list -> KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
 
 val check_string_op :
+  char list -> KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
+
+val simd_info :
+  char list -> ((((KeelIrAst.ir_ty * KeelIrAst.ir_ty) * int) * bool) * bool)
+  option
+
+val simd_split_aux : char list -> char list -> (char list * char list) option
+
+val simd_split : char list -> (char list * char list) option
+
+val check_simd_op :
   char list -> KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
 
 val check_index_op : KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum

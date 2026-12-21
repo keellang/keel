@@ -1,0 +1,510 @@
+package keel_compiler version "1.0.0"
+module eval.eval_simd
+
+import module support.diag
+import module support.float_fmt
+import module eval.eval_value as v
+import module eval.eval_scalar as scalar
+
+const qnan_bits: Int = 0x7ff8_0000_0000_0000
+const neg_zero_bits: Int = 0x8000_0000_0000_0000
+
+fn is_nan_bits(b: Int) -> Bool / {} =
+  (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (b & 0x000f_ffff_ffff_ffff) != 0
+
+pub fn u8_get(lo: Int, hi: Int, idx: Int) -> Int / {} {
+  let i = idx & 15
+  let w = if i < 8 { lo } else { hi }
+  (w >>> ((i & 7) * 8)) & 0xff
+}
+
+fn u8_set(lo: Int, hi: Int, idx: Int, val: Int) -> (Int, Int) / {} {
+  let i = idx & 15
+  let sh = (i & 7) * 8
+  let mask = ~(0xff << sh)
+  let put = (val & 0xff) << sh
+  if i < 8 { ((lo & mask) | put, hi) } else { (lo, (hi & mask) | put) }
+}
+
+pub fn i32_get(lo: Int, hi: Int, idx: Int) -> Int / {} {
+  let i = idx & 3
+  let w = if i < 2 { lo } else { hi }
+  let raw = (w >>> ((i & 1) * 32)) & 0xffff_ffff
+  (raw << 32) >> 32
+}
+
+fn i32_set(lo: Int, hi: Int, idx: Int, val: Int) -> (Int, Int) / {} {
+  let i = idx & 3
+  let sh = (i & 1) * 32
+  let mask = ~(0xffff_ffff << sh)
+  let put = (val & 0xffff_ffff) << sh
+  if i < 2 { ((lo & mask) | put, hi) } else { (lo, (hi & mask) | put) }
+}
+
+pub fn i64_get(lo: Int, hi: Int, idx: Int) -> Int / {} =
+  if (idx & 1) == 0 { lo } else { hi }
+
+fn i64_set(lo: Int, hi: Int, idx: Int, val: Int) -> (Int, Int) / {} =
+  if (idx & 1) == 0 { (val, hi) } else { (lo, val) }
+
+fn f64_bits(x: v.Value) -> Int / {} = match x {
+  .VFloat(f) => f.to_bits(),
+  .VNaN(bits) => bits,
+  _ => v.invalid("expected Float")
+}
+
+fn f64_val(bits: Int) -> v.Value / {} = v.float_literal(bits)
+
+pub fn f64_eq_bits(a: Int, b: Int) -> Bool / {} {
+  if is_nan_bits(a) || is_nan_bits(b) { return false }
+  if (a & 0x7fff_ffff_ffff_ffff) == 0 && (b & 0x7fff_ffff_ffff_ffff) == 0 { return true }
+  a == b
+}
+
+pub fn simd_eq(k1: Int, lo1: Int, hi1: Int, k2: Int, lo2: Int, hi2: Int) -> Bool / {} {
+  if k1 != k2 { return false }
+  if k1 == 3 { return f64_eq_bits(lo1, lo2) && f64_eq_bits(hi1, hi2) }
+  lo1 == lo2 && hi1 == hi2
+}
+
+fn format_f64_bits(bits: Int) -> String / {} = match f64_val(bits) {
+  .VFloat(f) => float_fmt.format_float(f),
+  .VNaN(_) => "NaN",
+  _ => "NaN"
+}
+
+pub fn show_simd(kind: Int, lo: Int, hi: Int) -> String / {} = match kind {
+  0 => {
+    let parts = List[String].build { out =>
+      let mut i = 0
+      while i < 16 { out.push(u8_get(lo, hi, i).to_string()); i = i + 1 }
+    }
+    "U8x16(${parts.join(", ")})"
+  },
+  1 => {
+    let parts = List[String].build { out =>
+      let mut i = 0
+      while i < 4 { out.push(i32_get(lo, hi, i).to_string()); i = i + 1 }
+    }
+    "I32x4(${parts.join(", ")})"
+  },
+  2 => "I64x2(${lo}, ${hi})",
+  3 => "F64x2(${format_f64_bits(lo)}, ${format_f64_bits(hi)})",
+  _ => v.invalid("SIMD kind")
+}
+
+fn sqrt_f64_bits(bits: Int) -> Int / {} {
+  if (bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 {
+    if (bits & 0x000f_ffff_ffff_ffff) != 0 { return qnan_bits }
+    if bits < 0 { return qnan_bits }
+    return bits
+  }
+  if (bits & 0x7fff_ffff_ffff_ffff) == 0 { return bits }
+  if bits < 0 { return qnan_bits }
+  let mut exp = (bits >>> 52) & 0x7ff
+  let mut mant = bits & 0x000f_ffff_ffff_ffff
+  let implicit = 1 << 52
+  if exp == 0 {
+    exp = 1
+    while (mant & implicit) == 0 {
+      mant = mant << 1
+      exp = exp - 1
+    }
+  } else {
+    mant = mant | implicit
+  }
+  let mut e = exp - 1023
+  if (e & 1) != 0 {
+    e = e - 1
+    mant = mant << 1
+  }
+  let mut out_exp = (e / 2) + 1023
+  let mut q = 0
+  let mut rem = 0
+  let mut i = 0
+  while i < 54 {
+    let top2 = if i < 27 { (mant >>> (52 - 2 * i)) & 3 } else { 0 }
+    rem = (rem << 2) | top2
+    let trial = (q << 2) + 1
+    if rem >= trial {
+      rem = rem - trial
+      q = (q << 1) + 1
+    } else {
+      q = q << 1
+    }
+    i = i + 1
+  }
+  let mut sig = q >>> 1
+  if (q & 1) != 0 && (rem > 0 || (sig & 1) != 0) {
+    sig = sig + 1
+    if sig == (1 << 53) {
+      sig = implicit
+      out_exp = out_exp + 1
+    }
+  }
+  (out_exp << 52) | (sig & 0x000f_ffff_ffff_ffff)
+}
+
+fn simd_arg(x: v.Value, expected_kind: Int) -> (Int, Int) / {} = match x {
+  .VSimd(k, lo, hi) if k == expected_kind => (lo, hi),
+  _ => v.invalid("expected SIMD vector")
+}
+
+fn bytes_view_arg(x: v.Value) -> Bytes / {} = match x {
+  .VBytes(bs) => bs,
+  .VSlice(bs) => bs,
+  _ => v.invalid("expected Bytes or ByteSlice")
+}
+
+fn pack_bytes_le(bs: Bytes, offset: Int) -> (Int, Int) / {} {
+  let mut lo = 0
+  let mut hi = 0
+  let mut i = 0
+  while i < 8 {
+    lo = lo | ((bs[offset + i] & 0xff) << (i * 8))
+    hi = hi | ((bs[offset + 8 + i] & 0xff) << (i * 8))
+    i = i + 1
+  }
+  (lo, hi)
+}
+
+fn unpack_bytes_le(lo: Int, hi: Int) -> Bytes / {} = Bytes.build { out =>
+  let mut i = 0
+  while i < 8 { out.push_byte((lo >>> (i * 8)) & 0xff); i = i + 1 }
+  i = 0
+  while i < 8 { out.push_byte((hi >>> (i * 8)) & 0xff); i = i + 1 }
+}
+
+fn sat_u8(x: Int) -> Int / {} = if x < 0 { 0 } else if x > 255 { 255 } else { x }
+
+fn sat_i32(x: Int) -> Int / {} =
+  if x < -2147483648 { -2147483648 } else if x > 2147483647 { 2147483647 } else { x }
+
+fn u8_lane_bin(method: String, a: Int, b: Int) -> Int / {} = match method {
+  "add" => (a + b) & 0xff,
+  "sub" => (a - b) & 0xff,
+  "mul" => (a * b) & 0xff,
+  "sat_add" => sat_u8(a + b),
+  "sat_sub" => sat_u8(a - b),
+  "min" => if a < b { a } else { b },
+  "max" => if a > b { a } else { b },
+  "eq_mask" => if a == b { 0xff } else { 0 },
+  "lt_mask" => if a < b { 0xff } else { 0 },
+  "le_mask" => if a <= b { 0xff } else { 0 },
+  "gt_mask" => if a > b { 0xff } else { 0 },
+  "ge_mask" => if a >= b { 0xff } else { 0 },
+  _ => v.invalid(method)
+}
+
+fn i32_lane_bin(method: String, a: Int, b: Int) -> Int / {} = match method {
+  "add" => a.wrapping_add(b),
+  "sub" => a.wrapping_sub(b),
+  "mul" => a.wrapping_mul(b),
+  "sat_add" => sat_i32(a + b),
+  "sat_sub" => sat_i32(a - b),
+  "min" => if a < b { a } else { b },
+  "max" => if a > b { a } else { b },
+  "eq_mask" => if a == b { -1 } else { 0 },
+  "lt_mask" => if a < b { -1 } else { 0 },
+  "le_mask" => if a <= b { -1 } else { 0 },
+  "gt_mask" => if a > b { -1 } else { 0 },
+  "ge_mask" => if a >= b { -1 } else { 0 },
+  _ => v.invalid(method)
+}
+
+fn i64_lane_bin(method: String, a: Int, b: Int) -> Int / {} = match method {
+  "add" => a.wrapping_add(b),
+  "sub" => a.wrapping_sub(b),
+  "mul" => a.wrapping_mul(b),
+  "eq_mask" => if a == b { -1 } else { 0 },
+  "lt_mask" => if a < b { -1 } else { 0 },
+  "le_mask" => if a <= b { -1 } else { 0 },
+  "gt_mask" => if a > b { -1 } else { 0 },
+  "ge_mask" => if a >= b { -1 } else { 0 },
+  _ => v.invalid(method)
+}
+
+fn f64_cmp(at: diag.Span, cmp_op: String, a: Int, b: Int) -> Result[Bool, v.EvalFailure] / {} =
+  match scalar.binary(at, cmp_op, [f64_val(a), f64_val(b)])? {
+    .VBool(r) => .Ok(r),
+    _ => v.invalid(cmp_op)
+  }
+
+fn f64_min_bits(at: diag.Span, a: Int, b: Int) -> Result[Int, v.EvalFailure] / {} {
+  if is_nan_bits(a) || is_nan_bits(b) { return .Ok(qnan_bits) }
+  if (a & 0x7fff_ffff_ffff_ffff) == 0 && (b & 0x7fff_ffff_ffff_ffff) == 0 {
+    return .Ok(if a < 0 || b < 0 { neg_zero_bits } else { 0 })
+  }
+  .Ok(if f64_cmp(at, "<", a, b)? { a } else { b })
+}
+
+fn f64_max_bits(at: diag.Span, a: Int, b: Int) -> Result[Int, v.EvalFailure] / {} {
+  if is_nan_bits(a) || is_nan_bits(b) { return .Ok(qnan_bits) }
+  if (a & 0x7fff_ffff_ffff_ffff) == 0 && (b & 0x7fff_ffff_ffff_ffff) == 0 {
+    return .Ok(if a >= 0 || b >= 0 { 0 } else { neg_zero_bits })
+  }
+  .Ok(if f64_cmp(at, ">", a, b)? { a } else { b })
+}
+
+fn f64_lane_bin(at: diag.Span, method: String, a: Int, b: Int) -> Result[Int, v.EvalFailure] / {} =
+  match method {
+    "add" => .Ok(f64_bits(scalar.binary(at, "+", [f64_val(a), f64_val(b)])?)),
+    "sub" => .Ok(f64_bits(scalar.binary(at, "-", [f64_val(a), f64_val(b)])?)),
+    "mul" => .Ok(f64_bits(scalar.binary(at, "*", [f64_val(a), f64_val(b)])?)),
+    "div" => .Ok(f64_bits(scalar.binary(at, "/", [f64_val(a), f64_val(b)])?)),
+    "min" => f64_min_bits(at, a, b),
+    "max" => f64_max_bits(at, a, b),
+    _ => v.invalid(method)
+  }
+
+fn f64_lane_cmp(at: diag.Span, method: String, a: Int, b: Int) -> Result[Int, v.EvalFailure] / {} {
+  let cmp_op = match method {
+    "eq_mask" => "==", "lt_mask" => "<", "le_mask" => "<=",
+    "gt_mask" => ">", "ge_mask" => ">=", _ => v.invalid(method)
+  }
+  .Ok(if f64_cmp(at, cmp_op, a, b)? { -1 } else { 0 })
+}
+
+fn split_op(op: String) -> (Int, String) / {} {
+  let bs = op.bytes()
+  let mut i = 0
+  while i < bs.len {
+    if bs[i] == 46 {
+      match (bs[0..<i].to_string(), bs[(i + 1)..<bs.len].to_string()) {
+        (.Ok(p), .Ok(m)) => {
+          let k = match p { "u8x16" => 0, "i32x4" => 1, "i64x2" => 2, "f64x2" => 3, _ => v.invalid(op) }
+          return (k, m)
+        },
+        _ => v.invalid(op)
+      }
+    }
+    i = i + 1
+  }
+  v.invalid(op)
+}
+
+pub fn eval_simd_op(at: diag.Span, op: String, args: List[v.Value]) -> Result[v.Value, v.EvalFailure] / {} {
+  let (kind, method) = split_op(op)
+  if method == "load_bytes" || method == "load_slice" {
+    let bs = bytes_view_arg(args[0])
+    let off = v.int_arg(args[1])
+    if off < 0 || off > bs.len || (bs.len - off) < 16 {
+      return .Err(v.failure(at, "index out of bounds"))
+    }
+    let (lo, hi) = pack_bytes_le(bs, off)
+    return .Ok(.VSimd(kind, lo, hi))
+  }
+  if method == "from_bits" {
+    let (lo, hi) = simd_arg(args[0], 2)
+    return .Ok(.VSimd(3, lo, hi))
+  }
+  if method == "splat" {
+    return .Ok(match kind {
+      0 => {
+        let b = v.int_arg(args[0]) & 0xff
+        let mut w = 0
+        let mut i = 0
+        while i < 8 { w = w | (b << (i * 8)); i = i + 1 }
+        .VSimd(0, w, w)
+      },
+      1 => {
+        let x = v.int_arg(args[0]) & 0xffff_ffff
+        let w = x | (x << 32)
+        .VSimd(1, w, w)
+      },
+      2 => {
+        let x = v.int_arg(args[0])
+        .VSimd(2, x, x)
+      },
+      _ => {
+        let x = f64_bits(args[0])
+        .VSimd(3, x, x)
+      }
+    })
+  }
+  if method == "from_lanes" {
+    return .Ok(match kind {
+      0 => {
+        let mut lo = 0
+        let mut hi = 0
+        let mut i = 0
+        while i < 8 {
+          lo = lo | ((v.int_arg(args[i]) & 0xff) << (i * 8))
+          hi = hi | ((v.int_arg(args[8 + i]) & 0xff) << (i * 8))
+          i = i + 1
+        }
+        .VSimd(0, lo, hi)
+      },
+      1 => {
+        let lo = (v.int_arg(args[0]) & 0xffff_ffff) | ((v.int_arg(args[1]) & 0xffff_ffff) << 32)
+        let hi = (v.int_arg(args[2]) & 0xffff_ffff) | ((v.int_arg(args[3]) & 0xffff_ffff) << 32)
+        .VSimd(1, lo, hi)
+      },
+      2 => .VSimd(2, v.int_arg(args[0]), v.int_arg(args[1])),
+      _ => .VSimd(3, f64_bits(args[0]), f64_bits(args[1]))
+    })
+  }
+
+  let (lo, hi) = simd_arg(args[0], kind)
+  match method {
+    "to_bytes" => return .Ok(.VBytes(unpack_bytes_le(lo, hi))),
+    "to_u8x16" => return .Ok(.VSimd(0, lo, hi)),
+    "to_i32x4" => return .Ok(.VSimd(1, lo, hi)),
+    "to_i64x2" => return .Ok(.VSimd(2, lo, hi)),
+    "to_bits" => return .Ok(.VSimd(2, lo, hi)),
+    "to_f64x2" => return .Ok(.VSimd(3, lo, hi)),
+    "not" => return .Ok(.VSimd(kind, ~lo, ~hi)),
+    "and" => { let (rlo, rhi) = simd_arg(args[1], kind); return .Ok(.VSimd(kind, lo & rlo, hi & rhi)) },
+    "or" => { let (rlo, rhi) = simd_arg(args[1], kind); return .Ok(.VSimd(kind, lo | rlo, hi | rhi)) },
+    "xor" => { let (rlo, rhi) = simd_arg(args[1], kind); return .Ok(.VSimd(kind, lo ^ rlo, hi ^ rhi)) },
+    "bitselect" => {
+      let (alo, ahi) = simd_arg(args[1], kind)
+      let (blo, bhi) = simd_arg(args[2], kind)
+      return .Ok(.VSimd(kind, (lo & alo) | ((~lo) & blo), (hi & ahi) | ((~hi) & bhi)))
+    },
+    "extract" => {
+      let idx = v.int_arg(args[1])
+      return .Ok(match kind {
+        0 => .VInt(u8_get(lo, hi, idx)),
+        1 => .VInt(i32_get(lo, hi, idx)),
+        2 => .VInt(i64_get(lo, hi, idx)),
+        _ => f64_val(i64_get(lo, hi, idx))
+      })
+    },
+    "replace" => {
+      let idx = v.int_arg(args[1])
+      let (nlo, nhi) = match kind {
+        0 => u8_set(lo, hi, idx, v.int_arg(args[2])),
+        1 => i32_set(lo, hi, idx, v.int_arg(args[2])),
+        2 => i64_set(lo, hi, idx, v.int_arg(args[2])),
+        _ => i64_set(lo, hi, idx, f64_bits(args[2]))
+      }
+      return .Ok(.VSimd(kind, nlo, nhi))
+    },
+    _ => unit
+  }
+
+  if kind == 0 {
+    if method == "sum_u64" || method == "wrapping_sum" {
+      let mut s = 0
+      let mut i = 0
+      while i < 16 { s = s + u8_get(lo, hi, i); i = i + 1 }
+      return .Ok(.VInt(if method == "wrapping_sum" { s & 0xff } else { s }))
+    }
+    if method == "shl" || method == "shr" {
+      let sh = v.int_arg(args[1]) & 7
+      let mut nlo = 0
+      let mut nhi = 0
+      let mut i = 0
+      while i < 16 {
+        let lane = u8_get(lo, hi, i)
+        let res = if method == "shl" { (lane << sh) & 0xff } else { (lane >>> sh) & 0xff }
+        let p = u8_set(nlo, nhi, i, res)
+        nlo = p.0; nhi = p.1
+        i = i + 1
+      }
+      return .Ok(.VSimd(0, nlo, nhi))
+    }
+    let (rlo, rhi) = simd_arg(args[1], 0)
+    let mut nlo = 0
+    let mut nhi = 0
+    let mut i = 0
+    while i < 16 {
+      let p = u8_set(nlo, nhi, i, u8_lane_bin(method, u8_get(lo, hi, i), u8_get(rlo, rhi, i)))
+      nlo = p.0; nhi = p.1
+      i = i + 1
+    }
+    return .Ok(.VSimd(0, nlo, nhi))
+  }
+
+  if kind == 1 {
+    if method == "wrapping_sum" || method == "sum_i64" {
+      let mut s = 0
+      let mut i = 0
+      while i < 4 {
+        let lane = i32_get(lo, hi, i)
+        s = if method == "wrapping_sum" {
+          let w = (s.wrapping_add(lane)) & 0xffff_ffff
+          (w << 32) >> 32
+        } else {
+          s.wrapping_add(lane)
+        }
+        i = i + 1
+      }
+      return .Ok(.VInt(s))
+    }
+    if method == "neg" {
+      let mut nlo = 0
+      let mut nhi = 0
+      let mut i = 0
+      while i < 4 {
+        let p = i32_set(nlo, nhi, i, 0.wrapping_sub(i32_get(lo, hi, i)))
+        nlo = p.0; nhi = p.1
+        i = i + 1
+      }
+      return .Ok(.VSimd(1, nlo, nhi))
+    }
+    if method == "shl" || method == "shr" || method == "ushr" {
+      let sh = v.int_arg(args[1]) & 31
+      let mut nlo = 0
+      let mut nhi = 0
+      let mut i = 0
+      while i < 4 {
+        let lane = i32_get(lo, hi, i)
+        let res = if method == "shl" {
+          lane << sh
+        } else if method == "shr" {
+          lane >> sh
+        } else {
+          (lane & 0xffff_ffff) >>> sh
+        }
+        let p = i32_set(nlo, nhi, i, res)
+        nlo = p.0; nhi = p.1
+        i = i + 1
+      }
+      return .Ok(.VSimd(1, nlo, nhi))
+    }
+    let (rlo, rhi) = simd_arg(args[1], 1)
+    let mut nlo = 0
+    let mut nhi = 0
+    let mut i = 0
+    while i < 4 {
+      let p = i32_set(nlo, nhi, i, i32_lane_bin(method, i32_get(lo, hi, i), i32_get(rlo, rhi, i)))
+      nlo = p.0; nhi = p.1
+      i = i + 1
+    }
+    return .Ok(.VSimd(1, nlo, nhi))
+  }
+
+  if kind == 2 {
+    if method == "wrapping_sum" { return .Ok(.VInt(lo.wrapping_add(hi))) }
+    if method == "neg" { return .Ok(.VSimd(2, 0.wrapping_sub(lo), 0.wrapping_sub(hi))) }
+    if method == "shl" || method == "shr" || method == "ushr" {
+      let sh = v.int_arg(args[1]) & 63
+      let (nlo, nhi) = if method == "shl" {
+        (lo.wrapping_shl(sh), hi.wrapping_shl(sh))
+      } else if method == "shr" {
+        (lo.wrapping_shr(sh), hi.wrapping_shr(sh))
+      } else {
+        (lo.wrapping_ushr(sh), hi.wrapping_ushr(sh))
+      }
+      return .Ok(.VSimd(2, nlo, nhi))
+    }
+    let (rlo, rhi) = simd_arg(args[1], 2)
+    return .Ok(.VSimd(2, i64_lane_bin(method, lo, rlo), i64_lane_bin(method, hi, rhi)))
+  }
+
+  // kind == 3 (F64x2)
+  match method {
+    "sum" => return scalar.binary(at, "+", [f64_val(lo), f64_val(hi)]),
+    "neg" => return .Ok(.VSimd(3, lo ^ neg_zero_bits, hi ^ neg_zero_bits)),
+    "abs" => return .Ok(.VSimd(3, lo & 0x7fff_ffff_ffff_ffff, hi & 0x7fff_ffff_ffff_ffff)),
+    "sqrt" => return .Ok(.VSimd(3, sqrt_f64_bits(lo), sqrt_f64_bits(hi))),
+    _ => unit
+  }
+  let (rlo, rhi) = simd_arg(args[1], 3)
+  if method == "eq_mask" || method == "lt_mask" || method == "le_mask" || method == "gt_mask" || method == "ge_mask" {
+    return .Ok(.VSimd(2, f64_lane_cmp(at, method, lo, rlo)?, f64_lane_cmp(at, method, hi, rhi)?))
+  }
+  .Ok(.VSimd(3, f64_lane_bin(at, method, lo, rlo)?, f64_lane_bin(at, method, hi, rhi)?))
+}

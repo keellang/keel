@@ -196,6 +196,85 @@ Definition check_string_op (op : string) (args : list ir_ty) : sum string ir_ty 
   | _ => inl "invalid string operation arity"
   end.
 
+Definition simd_info (prefix : string) : option (ir_ty * ir_ty * nat * bool * bool) :=
+  if str_eqb prefix "u8x16" then Some (TU8x16, TInt, 16%nat, true, true)
+  else if str_eqb prefix "i32x4" then Some (TI32x4, TInt, 4%nat, true, true)
+  else if str_eqb prefix "i64x2" then Some (TI64x2, TInt, 2%nat, true, false)
+  else if str_eqb prefix "f64x2" then Some (TF64x2, TFloat, 2%nat, false, false)
+  else None.
+
+Fixpoint simd_split_aux (acc : string) (s : string) : option (string * string) :=
+  match s with
+  | EmptyString => None
+  | String c rest =>
+      if Ascii.eqb c "."%char then Some (acc, rest)
+      else simd_split_aux (String.append acc (String c EmptyString)) rest
+  end.
+
+Definition simd_split (op : string) : option (string * string) :=
+  simd_split_aux EmptyString op.
+
+Definition check_simd_op (op : string) (args : list ir_ty) : sum string ir_ty :=
+  match simd_split op with
+  | None => inl "invalid SIMD operation"
+  | Some (prefix, method) =>
+      match simd_info prefix with
+      | None => inl "invalid SIMD operation"
+      | Some (vty, lane, lanes, is_int, has_sat) =>
+          let n := length args in
+          if andb (str_eqb method "splat") (andb (Nat.eqb n 1) (ty_list_eqb args [lane])) then inr vty
+          else if andb (str_eqb method "from_lanes")
+                       (andb (Nat.eqb n lanes) (forallb (ir_ty_eqb lane) args)) then inr vty
+          else if andb (str_eqb method "load_bytes") (ty_list_eqb args [TBytes; TInt]) then inr vty
+          else if andb (str_eqb method "load_slice")
+                       (ty_list_eqb args [TScopedView "ByteSlice" []; TInt]) then inr vty
+          else if andb (str_eqb method "from_bits")
+                       (andb (negb is_int) (ty_list_eqb args [TI64x2])) then inr TF64x2
+          else if andb (str_eqb method "extract") (ty_list_eqb args [vty; TInt]) then inr lane
+          else if andb (str_eqb method "replace") (ty_list_eqb args [vty; TInt; lane]) then inr vty
+          else if andb (str_eqb method "to_bytes") (ty_list_eqb args [vty]) then inr TBytes
+          else if andb (str_eqb method "to_u8x16") (ty_list_eqb args [vty]) then inr TU8x16
+          else if andb (str_eqb method "to_i32x4") (ty_list_eqb args [vty]) then inr TI32x4
+          else if andb (str_eqb method "to_i64x2") (ty_list_eqb args [vty]) then inr TI64x2
+          else if andb (str_eqb method "to_f64x2") (ty_list_eqb args [vty]) then inr TF64x2
+          else if andb (str_eqb method "to_bits")
+                       (andb (negb is_int) (ty_list_eqb args [vty])) then inr TI64x2
+          else if andb (str_eqb method "not") (ty_list_eqb args [vty]) then inr vty
+          else if andb (str_eqb method "bitselect") (ty_list_eqb args [vty; vty; vty]) then inr vty
+          else if andb (str_eqb method "neg")
+                       (andb (negb (str_eqb prefix "u8x16")) (ty_list_eqb args [vty])) then inr vty
+          else if andb (str_eqb method "wrapping_sum")
+                       (andb is_int (ty_list_eqb args [vty])) then inr TInt
+          else if andb (str_eqb method "sum_u64")
+                       (andb (str_eqb prefix "u8x16") (ty_list_eqb args [vty])) then inr TInt
+          else if andb (str_eqb method "sum_i64")
+                       (andb (str_eqb prefix "i32x4") (ty_list_eqb args [vty])) then inr TInt
+          else if andb (str_eqb method "div")
+                       (andb (negb is_int) (ty_list_eqb args [vty; vty])) then inr vty
+          else if andb (str_eqb method "abs")
+                       (andb (negb is_int) (ty_list_eqb args [vty])) then inr vty
+          else if andb (str_eqb method "sqrt")
+                       (andb (negb is_int) (ty_list_eqb args [vty])) then inr vty
+          else if andb (str_eqb method "sum")
+                       (andb (negb is_int) (ty_list_eqb args [vty])) then inr TFloat
+          else if ty_list_eqb args [vty; vty] then
+            if str_mem method ["and"; "or"; "xor"; "add"; "sub"; "mul"] then inr vty
+            else if andb has_sat (orb (str_eqb method "sat_add") (str_eqb method "sat_sub")) then inr vty
+            else if andb (orb has_sat (negb is_int))
+                         (orb (str_eqb method "min") (str_eqb method "max")) then inr vty
+            else if str_mem method ["eq_mask"; "lt_mask"; "le_mask"; "gt_mask"; "ge_mask"] then
+              inr (if is_int then vty else TI64x2)
+            else inl "invalid SIMD operation"
+          else if andb is_int (ty_list_eqb args [vty; TInt]) then
+            if orb (str_eqb method "shl")
+                   (orb (str_eqb method "shr")
+                        (andb (str_eqb method "ushr") (negb (str_eqb prefix "u8x16"))))
+            then inr vty
+            else inl "invalid SIMD operation"
+          else inl "invalid SIMD operation"
+      end
+  end.
+
 Definition check_index_op (args : list ir_ty) : sum string ir_ty :=
   match args with
   | [TList x; TInt] | [TMutList x; TInt] => inr x

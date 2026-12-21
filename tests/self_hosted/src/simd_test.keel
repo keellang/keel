@@ -1,0 +1,397 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package std module simd
+
+const C_U8_SEED: U8x16 = U8x16.splat(7).add(U8x16.from_lanes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+const C_I32_SEED: I32x4 = I32x4.from_lanes(10, -20, 30, -40).sat_add(I32x4.splat(5))
+const C_I64_SEED: I64x2 = I64x2.from_lanes(100, -200).xor(I64x2.splat(0x55))
+const C_F64_SEED: F64x2 = F64x2.from_lanes(1.5, -2.5).abs()
+
+fn has_sub(hay: String, needle: String) -> Bool / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  if nb.len > hb.len { return false }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} {
+  let hb = hay.bytes()
+  let nb = marker.bytes()
+  if nb.len == 0 || nb.len > hb.len { return hay }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb {
+      return match hb[0..<i].to_string() { .Ok(s) => s, .Err(_) => hay }
+    }
+    i = i + 1
+  }
+  hay
+}
+
+fn pure_u8_loop(rounds: Int) -> Int / {} {
+  let mut acc = U8x16.splat(3)
+  let step = U8x16.from_lanes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+  let mut i = 0
+  while i < rounds {
+    acc = acc.add(step).xor(U8x16.splat(i))
+    i = i + 1
+  }
+  acc.sum_u64()
+}
+
+fn pure_f64_loop(rounds: Int) -> Float / {} {
+  let mut acc = F64x2.from_lanes(0.0, 1.0)
+  let delta = F64x2.from_lanes(0.25, 0.5)
+  let mut i = 0
+  while i < rounds {
+    acc = acc.add(delta).min(F64x2.splat(1000.0))
+    i = i + 1
+  }
+  acc.sum()
+}
+
+pub fn test_simd_llvm_ir_unboxed_and_eval_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = """
+    fn simd_u8_kernel(n: Int) -> Int / {} {
+      let mut acc = U8x16.splat(1)
+      let inc = U8x16.from_lanes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+      let mut i = 0
+      while i < n {
+        acc = acc.sat_add(inc).xor(U8x16.splat(3))
+        i = i + 1
+      }
+      acc.sum_u64()
+    }
+    fn simd_f64_kernel(a: F64x2, b: F64x2, c: F64x2) -> Int / {} {
+      let m = a.mul(b).add(c)
+      let d = m.min(F64x2.from_lanes(-0.0, 1.0))
+      d.to_bits().extract(0)
+    }
+    fn main() -> Int / {} = simd_u8_kernel(12) + simd_f64_kernel(F64x2.splat(1.0), F64x2.splat(2.0), F64x2.splat(-2.0))
+    """
+  let unopt = match ir_source.lower("simd_ir.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  let user_ll = slice_before(ll, "; fn trampoline")
+
+  if !has_sub(user_ll, "<16 x i8>") || !has_sub(user_ll, "<2 x double>") {
+    return .Err("expected unboxed <16 x i8> and <2 x double> vector types in user LLVM IR")
+  }
+  if !has_sub(user_ll, "@llvm.uadd.sat.v16i8") || !has_sub(user_ll, "@llvm.minimum.v2f64") {
+    return .Err("expected portable LLVM vector intrinsics in user LLVM IR")
+  }
+  if has_sub(user_ll, "fmuladd") || has_sub(user_ll, "fmul contract") || has_sub(user_ll, "fadd contract") {
+    return .Err("forbidden FMA contraction detected in emitted LLVM IR")
+  }
+  if has_sub(user_ll, "define internal fastcc i32 @keel_unbox_") == false {
+    return .Err("expected @keel_unbox_ companion for SIMD kernels")
+  }
+
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "simd-unbox-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry simd-unbox-v1 tag")
+  }
+
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  let expected_ev = (-9223372036854775807 - 1 + 1552).to_string()
+  if ev_res != expected_ev {
+    return .Err("expected IR Eval main() == ${expected_ev}, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_simd_construction_lanes_load_and_bounds() -> Result[Unit, String] / Mut {
+  // 1. Construction, extract, replace, bitcasts
+  let u = U8x16.from_lanes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255)
+  if u.extract(0) != 0 || u.extract(15) != 255 {
+    return .Err("U8x16.extract mismatch")
+  }
+  let u2 = u.replace(5, 300) // wraps low 8 bits -> 44
+  if u2.extract(5) != 44 || u.extract(5) != 5 {
+    return .Err("U8x16.replace immutability/wrap mismatch")
+  }
+  let b = u.to_bytes()
+  if b.len != 16 || b.byte_at(0) != 0 || b.byte_at(15) != 255 {
+    return .Err("U8x16.to_bytes mismatch")
+  }
+  let i32v = u.to_i32x4()
+  // Little-endian bytes 0,1,2,3 -> 0x03020100 = 50462976
+  if i32v.extract(0) != 50462976 {
+    return .Err("U8x16 -> I32x4 little-endian bitcast mismatch: ${i32v.extract(0)}")
+  }
+  if i32v.to_u8x16() != u {
+    return .Err("I32x4 -> U8x16 roundtrip bitcast mismatch")
+  }
+
+  // 2. Aligned, unaligned, and tail-edge load_bytes + load_slice
+  let buf = Bytes.build { out =>
+    let mut k = 0
+    while k < 23 {
+      out.push_byte(k + 10)
+      k = k + 1
+    }
+  }
+  let lu0 = U8x16.load_bytes(buf, 3) // unaligned offset 3
+  if lu0.extract(0) != 13 || lu0.extract(15) != 28 {
+    return .Err("U8x16.load_bytes unaligned offset 3 mismatch")
+  }
+  let lu_end = U8x16.load_bytes(buf, buf.len - 16) // offset 7
+  if lu_end.extract(0) != 17 || lu_end.extract(15) != 32 {
+    return .Err("U8x16.load_bytes len-16 mismatch")
+  }
+  let slice_v = buf.with_slice(0..<buf.len, sl => I32x4.load_slice(sl, 3))
+  if slice_v.to_u8x16() != lu0 {
+    return .Err("I32x4.load_slice mismatch")
+  }
+  let fslice = buf.with_slice(0..<buf.len, sl => F64x2.load_slice(sl, 7))
+  if fslice.to_u8x16() != lu_end {
+    return .Err("F64x2.load_slice mismatch")
+  }
+
+  // 3. Wrapped lane indexing (total/non-panicking) & load_bytes/load_slice OOB panics
+  if u.extract(16) != u.extract(0) || u.extract(-1) != u.extract(15) {
+    return .Err("U8x16.extract lane masking mismatch")
+  }
+  if i32v.replace(-1, 99).extract(3) != 99 {
+    return .Err("I32x4.replace lane masking mismatch")
+  }
+  match recover { U8x16.load_bytes(buf, buf.len - 15) } {
+    .Ok(_) => return .Err("expected OOB panic for load_bytes at len-15"),
+    .Err(f) => if !has_sub(f.primary, "index out of bounds") { return .Err("bad load_bytes OOB msg: ${f.primary}") }
+  }
+  match recover { I64x2.load_bytes(buf, -1) } {
+    .Ok(_) => return .Err("expected OOB panic for load_bytes at -1"),
+    .Err(f) => if !has_sub(f.primary, "index out of bounds") { return .Err("bad negative load_bytes msg: ${f.primary}") }
+  }
+  match recover { buf.with_slice(0..<buf.len, sl => I32x4.load_slice(sl, 8)) } {
+    .Ok(_) => return .Err("expected OOB panic for load_slice at len-15"),
+    .Err(f) => if !has_sub(f.primary, "index out of bounds") { return .Err("bad load_slice OOB msg: ${f.primary}") }
+  }
+  .Ok(unit)
+}
+
+pub fn test_simd_integer_wrap_sat_shift_and_masks() -> Result[Unit, String] / Mut {
+  // U8x16 wrap & saturate
+  let ua = U8x16.from_lanes(255, 0, 16, 200, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 250)
+  let ub = U8x16.from_lanes(1, 1, 16, 100, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 10)
+  let uw_add = ua.add(ub)
+  let uw_sub = ua.sub(ub)
+  let uw_mul = ua.mul(ub)
+  let us_add = ua.sat_add(ub)
+  let us_sub = ua.sat_sub(ub)
+  if uw_add.extract(0) != 0 || uw_sub.extract(1) != 255 || uw_mul.extract(2) != 0 {
+    return .Err("U8x16 wrapping arithmetic mismatch")
+  }
+  if us_add.extract(0) != 255 || us_add.extract(3) != 255 || us_sub.extract(1) != 0 || us_sub.extract(4) != 0 {
+    return .Err("U8x16 saturating arithmetic mismatch")
+  }
+  if ua.shl(8) != ua || ua.shl(-7) != ua.shl(1) || ua.shr(8) != ua {
+    return .Err("U8x16 masked shift mismatch")
+  }
+  if ua.wrapping_sum() != (787 & 255) || ua.sum_u64() != 787 {
+    return .Err("U8x16 horizontal sum mismatch: wrap=${ua.wrapping_sum()}, u64=${ua.sum_u64()}")
+  }
+
+  // I32x4 wrap, saturate, signed/unsigned shift, masks
+  let i32_max = 2147483647
+  let i32_min = -2147483648
+  let ia = I32x4.from_lanes(i32_max, i32_min, -4, 16)
+  let ib = I32x4.from_lanes(1, 1, 2, -16)
+  if ia.add(ib).extract(0) != i32_min || ia.sub(ib).extract(1) != i32_max {
+    return .Err("I32x4 wrapping add/sub mismatch")
+  }
+  if ia.sat_add(ib).extract(0) != i32_max || ia.sat_sub(ib).extract(1) != i32_min {
+    return .Err("I32x4 sat_add/sat_sub mismatch")
+  }
+  if ia.neg().extract(1) != i32_min {
+    return .Err("I32x4 wrapping neg(MIN) mismatch")
+  }
+  if ia.shl(32) != ia || ia.shr(1).extract(2) != -2 || ia.ushr(31).extract(1) != 1 {
+    return .Err("I32x4 shift mismatch")
+  }
+  let mlt = ia.lt_mask(ib)
+  if mlt.extract(0) != 0 || mlt.extract(1) != -1 || mlt.extract(2) != -1 || mlt.extract(3) != 0 {
+    return .Err("I32x4.lt_mask mismatch")
+  }
+  let sel = mlt.bitselect(ia, ib)
+  if sel.extract(0) != 1 || sel.extract(1) != i32_min || sel.extract(2) != -4 || sel.extract(3) != -16 {
+    return .Err("I32x4.bitselect mismatch")
+  }
+  if ia.sum_i64() != 11 {
+    return .Err("I32x4.sum_i64 mismatch: ${ia.sum_i64()}")
+  }
+
+  // I64x2 wrap, masked shift, neg
+  let i64_min = -9223372036854775807 - 1
+  let i64_max = 9223372036854775807
+  let la = I64x2.from_lanes(i64_max, i64_min)
+  let lb = I64x2.from_lanes(1, 1)
+  if la.add(lb).extract(0) != i64_min || la.sub(lb).extract(1) != i64_max {
+    return .Err("I64x2 wrapping add/sub mismatch")
+  }
+  if la.neg().extract(1) != i64_min || la.shl(64) != la || la.ushr(63).extract(1) != 1 {
+    return .Err("I64x2 neg/shift mismatch")
+  }
+  if la.wrapping_sum() != -1 {
+    return .Err("I64x2.wrapping_sum mismatch: ${la.wrapping_sum()}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_simd_f64x2_ieee754_determinism() -> Result[Unit, String] / Mut {
+  let int_min = -9223372036854775807 - 1
+  let qnan_bits = 0x7ff8_0000_0000_0000
+  let pnan_bits = 0x7ff8_0000_0000_0001
+  let nz_pz = F64x2.from_lanes(-0.0, 0.0)
+  let pz_nz = F64x2.from_lanes(0.0, -0.0)
+
+  // 1. Signed zero min/max
+  let zmin = nz_pz.min(pz_nz)
+  let zmax = nz_pz.max(pz_nz)
+  if zmin.to_bits() != I64x2.splat(int_min) {
+    return .Err("F64x2.min(-0.0, +0.0) must return -0.0 in both lanes")
+  }
+  if zmax.to_bits() != I64x2.splat(0) {
+    return .Err("F64x2.max(-0.0, +0.0) must return +0.0 in both lanes")
+  }
+
+  // 2. Canonical qNaN propagation on min/max/sqrt regardless of operand order or payload
+  let pnan_vec = F64x2.from_bits(I64x2.from_lanes(pnan_bits, 1.0.to_bits()))
+  let one_nan = F64x2.from_bits(I64x2.from_lanes(1.0.to_bits(), pnan_bits))
+  if pnan_vec.min(one_nan).to_bits() != I64x2.splat(qnan_bits) {
+    return .Err("F64x2.min must propagate canonical qNaN")
+  }
+  if one_nan.max(pnan_vec).to_bits() != I64x2.splat(qnan_bits) {
+    return .Err("F64x2.max must propagate canonical qNaN")
+  }
+  let sq = F64x2.from_lanes(-0.0, -1.0).sqrt()
+  if sq.to_bits().extract(0) != int_min || sq.to_bits().extract(1) != qnan_bits {
+    return .Err("F64x2.sqrt(-0.0, -1.0) bits mismatch")
+  }
+
+  // 3. Inf and subnormals
+  let inf_v = F64x2.from_lanes(-1.0 / 0.0, 1.0 / 0.0)
+  let sub_v = F64x2.from_bits(I64x2.from_lanes(1, 2))
+  if inf_v.min(sub_v).to_bits() != F64x2.from_lanes(-1.0 / 0.0, sub_v.extract(1)).to_bits() ||
+     inf_v.max(sub_v).to_bits() != F64x2.from_lanes(sub_v.extract(0), 1.0 / 0.0).to_bits() {
+    return .Err("F64x2 Inf/subnormal min/max mismatch")
+  }
+
+  // 4. Anti-FMA witness: a = 1 + 2^-27, b = 1 - 2^-27, c = -1
+  // Unfused RNE: a * b rounds to 1.0 exactly, so (a * b) + c == +0.0.
+  let a = F64x2.from_bits(I64x2.splat(0x3ff0_0000_0200_0000))
+  let b = F64x2.from_bits(I64x2.splat(0x3fef_ffff_fc00_0000))
+  let c = F64x2.splat(-1.0)
+  let unfused = simd.f64x2_mul_add(a, b, c)
+  if unfused.to_bits() != I64x2.splat(0) {
+    return .Err("anti-FMA witness failed (got non-zero bits ${unfused.to_bits().extract(0)})")
+  }
+
+  // 5. Structural IEEE-754 == / != and lane masks
+  let qnan = F64x2.from_bits(I64x2.splat(qnan_bits))
+  if qnan == qnan || !(qnan != qnan) {
+    return .Err("F64x2 NaN != NaN rule violated")
+  }
+  if nz_pz != pz_nz || !(nz_pz == pz_nz) {
+    return .Err("F64x2 -0.0 == +0.0 rule violated")
+  }
+  let cmp = F64x2.from_lanes(1.0, 5.0).lt_mask(F64x2.from_lanes(2.0, 5.0))
+  if cmp.extract(0) != -1 || cmp.extract(1) != 0 {
+    return .Err("F64x2.lt_mask mismatch")
+  }
+  // Left-to-right sum sensitivity test: (1e16 + -1e16) + 1.0 == 1.0
+  let s_v = F64x2.from_lanes(10000000000000000.0, -10000000000000000.0)
+  if s_v.sum() != 0.0 || F64x2.from_lanes(1.0, 2.5).sum() != 3.5 {
+    return .Err("F64x2.sum mismatch")
+  }
+  .Ok(unit)
+}
+
+pub fn test_simd_const_collections_parallel_and_loops() -> Result[Unit, String] / {Async, Mut} {
+  // 1. const CTFE evaluation
+  if C_U8_SEED.extract(0) != 8 || C_U8_SEED.extract(15) != 23 {
+    return .Err("CTFE C_U8_SEED mismatch")
+  }
+  if C_I32_SEED.extract(0) != 15 || C_I32_SEED.extract(3) != -35 {
+    return .Err("CTFE C_I32_SEED mismatch")
+  }
+  if C_I64_SEED.extract(0) != (100 ^ 0x55) || C_F64_SEED.extract(1) != 2.5 {
+    return .Err("CTFE C_I64_SEED / C_F64_SEED mismatch")
+  }
+
+  // 2. Map[I64x2, F64x2] and Set[U8x16]
+  let k1 = I64x2.from_lanes(11, 22)
+  let k2 = I64x2.from_lanes(33, 44)
+  let mp = Map[I64x2, F64x2].build { m =>
+    ignore(m.insert(k1, F64x2.from_lanes(1.25, 2.5)))
+    ignore(m.insert(k2, F64x2.from_lanes(3.75, 4.5)))
+  }
+  match mp.get(I64x2.from_lanes(11, 22)) {
+    .Some(v) => if v != F64x2.from_lanes(1.25, 2.5) { return .Err("Map[I64x2, F64x2] value mismatch") },
+    .None => return .Err("Map[I64x2, F64x2] lookup failed")
+  }
+  let st = Set[U8x16].build { s =>
+    ignore(s.insert(C_U8_SEED))
+    ignore(s.insert(U8x16.splat(99)))
+  }
+  if st.len != 2 || !st.contains(C_U8_SEED) || st.contains(U8x16.splat(1)) {
+    return .Err("Set[U8x16] membership mismatch")
+  }
+
+  // 3. par.map over List[U8x16] (Sendable + concurrent task boxing)
+  let xs = List[U8x16].build { out =>
+    let mut i = 0
+    while i < 16 {
+      out.push(U8x16.splat(i).add(C_U8_SEED))
+      i = i + 1
+    }
+  }
+  let ys = par.map(xs, v => v.sat_add(U8x16.splat(2)))
+  let mut total = 0
+  let mut idx = 0
+  while idx < ys.len {
+    total = total + ys[idx].sum_u64()
+    idx = idx + 1
+  }
+  let exp_total = xs.len * (C_U8_SEED.sum_u64() + 32) + (15 * 16 / 2) * 16
+  if total != exp_total {
+    return .Err("par.map List[U8x16] mismatch: got ${total}, expected ${exp_total}")
+  }
+
+  // 4. Pure loops in native/eval
+  if pure_u8_loop(50) != 2288 {
+    return .Err("pure_u8_loop(50) expected 2288, got ${pure_u8_loop(50)}")
+  }
+  if pure_f64_loop(20) != 16.0 {
+    return .Err("pure_f64_loop(20) expected 16.0, got ${pure_f64_loop(20)}")
+  }
+  .Ok(unit)
+}

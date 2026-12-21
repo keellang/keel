@@ -717,6 +717,7 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
   | OpAsyncIo op => check_builtin_result (check_async_io_op op arg_tys) i.(i_ty)
   | OpInt op => check_builtin_result (check_int_op op arg_tys) i.(i_ty)
   | OpString op => check_builtin_result (check_string_op op arg_tys) i.(i_ty)
+  | OpSimd op => check_builtin_result (check_simd_op op arg_tys) i.(i_ty)
   | OpIndex => check_builtin_result (check_index_op arg_tys) i.(i_ty)
   | OpCollectionNew =>
       check_builtin_result (check_collection_new p.(p_schemas) p.(p_functions) i.(i_ty) arg_tys) i.(i_ty)

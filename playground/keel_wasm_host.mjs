@@ -218,6 +218,39 @@ const err = value => variant("Result", "Err", [value]);
 const closure = (name, captures = []) => ({ k: "closure", name, captures });
 const bytes = data => ({ k: "bytes", data });
 const quote = s => ocamlEscapeBytes(utf8Encoder.encode(s));
+const QNAN_BITS = 0x7ff8000000000000n;
+const simd = (kind, lo, hi) => ({ k: "simd", kind, lo: BigInt.asIntN(64, lo), hi: BigInt.asIntN(64, hi) });
+
+function simdToView(lo, hi) {
+  const buf = new ArrayBuffer(16);
+  const dv = new DataView(buf);
+  dv.setBigInt64(0, lo, true);
+  dv.setBigInt64(8, hi, true);
+  return [buf, dv];
+}
+
+function viewToSimd(kind, dv) {
+  return simd(kind, dv.getBigInt64(0, true), dv.getBigInt64(8, true));
+}
+
+function showSimd(v) {
+  const [, dv] = simdToView(v.lo, v.hi);
+  if (v.kind === 0) {
+    const out = [];
+    for (let i = 0; i < 16; i++) out.push(String(dv.getUint8(i)));
+    return "U8x16(" + out.join(", ") + ")";
+  }
+  if (v.kind === 1) {
+    const out = [];
+    for (let i = 0; i < 4; i++) out.push(String(dv.getInt32(i * 4, true)));
+    return "I32x4(" + out.join(", ") + ")";
+  }
+  if (v.kind === 2) return `I64x2(${v.lo}, ${v.hi})`;
+  if (v.kind === 3) {
+    return `F64x2(${ocamlFloatString(dv.getFloat64(0, true))}, ${ocamlFloatString(dv.getFloat64(8, true))})`;
+  }
+  return invalid("simd kind " + v.kind);
+}
 
 function invalid(operation) {
   throw new Error("invalid verified IR: " + operation);
@@ -271,6 +304,7 @@ function show(v) {
     case "task": return "<Task>";
     case "scope": return "<scope>";
     case "hash": return "<HashState>";
+    case "simd": return showSimd(v);
     default: return invalid("show " + v.k);
   }
 }
@@ -331,7 +365,241 @@ function intOp(at, mode, op, a, b) {
 function scalarString(value) {
   if (value === unit) return "unit";
   if (value.k === "rune") return String.fromCodePoint(value.value);
+  if (value.k === "simd") return showSimd(value);
   return typeof value === "number" ? ocamlFloatString(value) : String(value);
+}
+
+function simdOp(at, op, args) {
+  const dot = op.indexOf(".");
+  if (dot < 0) return invalid(op);
+  const prefix = op.slice(0, dot);
+  const method = op.slice(dot + 1);
+  const kind = prefix === "u8x16" ? 0 : prefix === "i32x4" ? 1 : prefix === "i64x2" ? 2 : prefix === "f64x2" ? 3 : -1;
+  if (kind < 0) return invalid(op);
+  if (method === "load_bytes" || method === "load_slice") {
+    const mem = byteView(args[0]);
+    const len = BigInt(mem.length);
+    const offB = args[1];
+    if (offB < 0n || offB > len || (len - offB) < 16n) throw new Panic("index out of bounds", at);
+    const off = Number(offB);
+    const buf = new ArrayBuffer(16);
+    new Uint8Array(buf).set(mem.subarray(off, off + 16));
+    return viewToSimd(kind, new DataView(buf));
+  }
+  if (method === "from_bits") return simd(3, args[0].lo, args[0].hi);
+  if (method === "splat") {
+    const buf = new ArrayBuffer(16);
+    const dv = new DataView(buf);
+    if (kind === 0) {
+      const b = Number(args[0] & 0xffn);
+      for (let i = 0; i < 16; i++) dv.setUint8(i, b);
+    } else if (kind === 1) {
+      const x = Number(BigInt.asIntN(32, args[0]));
+      for (let i = 0; i < 4; i++) dv.setInt32(i * 4, x, true);
+    } else if (kind === 2) {
+      dv.setBigInt64(0, args[0], true);
+      dv.setBigInt64(8, args[0], true);
+    } else {
+      dv.setFloat64(0, args[0], true);
+      dv.setFloat64(8, args[0], true);
+    }
+    return viewToSimd(kind, dv);
+  }
+  if (method === "from_lanes") {
+    const buf = new ArrayBuffer(16);
+    const dv = new DataView(buf);
+    if (kind === 0) for (let i = 0; i < 16; i++) dv.setUint8(i, Number(args[i] & 0xffn));
+    else if (kind === 1) for (let i = 0; i < 4; i++) dv.setInt32(i * 4, Number(BigInt.asIntN(32, args[i])), true);
+    else if (kind === 2) { dv.setBigInt64(0, args[0], true); dv.setBigInt64(8, args[1], true); }
+    else { dv.setFloat64(0, args[0], true); dv.setFloat64(8, args[1], true); }
+    return viewToSimd(kind, dv);
+  }
+  const a = args[0];
+  switch (method) {
+    case "to_bytes": {
+      const [buf] = simdToView(a.lo, a.hi);
+      return bytes(new Uint8Array(buf));
+    }
+    case "to_u8x16": return simd(0, a.lo, a.hi);
+    case "to_i32x4": return simd(1, a.lo, a.hi);
+    case "to_i64x2": case "to_bits": return simd(2, a.lo, a.hi);
+    case "to_f64x2": return simd(3, a.lo, a.hi);
+    case "not": return simd(kind, ~a.lo, ~a.hi);
+    case "and": return simd(kind, a.lo & args[1].lo, a.hi & args[1].hi);
+    case "or": return simd(kind, a.lo | args[1].lo, a.hi | args[1].hi);
+    case "xor": return simd(kind, a.lo ^ args[1].lo, a.hi ^ args[1].hi);
+    case "bitselect":
+      return simd(kind, (a.lo & args[1].lo) | ((~a.lo) & args[2].lo), (a.hi & args[1].hi) | ((~a.hi) & args[2].hi));
+  }
+  const [, dvA] = simdToView(a.lo, a.hi);
+  if (method === "extract") {
+    const idx = Number(args[1]);
+    if (kind === 0) return BigInt(dvA.getUint8(idx & 15));
+    if (kind === 1) return BigInt(dvA.getInt32((idx & 3) * 4, true));
+    if (kind === 2) return dvA.getBigInt64((idx & 1) * 8, true);
+    return dvA.getFloat64((idx & 1) * 8, true);
+  }
+  if (method === "replace") {
+    const idx = Number(args[1]);
+    if (kind === 0) dvA.setUint8(idx & 15, Number(args[2] & 0xffn));
+    else if (kind === 1) dvA.setInt32((idx & 3) * 4, Number(BigInt.asIntN(32, args[2])), true);
+    else if (kind === 2) dvA.setBigInt64((idx & 1) * 8, args[2], true);
+    else dvA.setFloat64((idx & 1) * 8, args[2], true);
+    return viewToSimd(kind, dvA);
+  }
+  const outBuf = new ArrayBuffer(16);
+  const out = new DataView(outBuf);
+  if (kind === 0) {
+    if (method === "sum_u64" || method === "wrapping_sum") {
+      let s = 0;
+      for (let i = 0; i < 16; i++) s += dvA.getUint8(i);
+      return BigInt(method === "wrapping_sum" ? (s & 0xff) : s);
+    }
+    if (method === "shl" || method === "shr") {
+      const sh = Number(args[1] & 7n);
+      for (let i = 0; i < 16; i++) {
+        const x = dvA.getUint8(i);
+        out.setUint8(i, method === "shl" ? ((x << sh) & 0xff) : ((x >>> sh) & 0xff));
+      }
+      return viewToSimd(0, out);
+    }
+    const [, dvB] = simdToView(args[1].lo, args[1].hi);
+    for (let i = 0; i < 16; i++) {
+      const x = dvA.getUint8(i), y = dvB.getUint8(i);
+      let r = 0;
+      switch (method) {
+        case "add": r = (x + y) & 0xff; break;
+        case "sub": r = (x - y) & 0xff; break;
+        case "mul": r = (x * y) & 0xff; break;
+        case "sat_add": r = Math.min(255, x + y); break;
+        case "sat_sub": r = Math.max(0, x - y); break;
+        case "min": r = Math.min(x, y); break;
+        case "max": r = Math.max(x, y); break;
+        case "eq_mask": r = x === y ? 0xff : 0; break;
+        case "lt_mask": r = x < y ? 0xff : 0; break;
+        case "le_mask": r = x <= y ? 0xff : 0; break;
+        case "gt_mask": r = x > y ? 0xff : 0; break;
+        case "ge_mask": r = x >= y ? 0xff : 0; break;
+        default: return invalid(op);
+      }
+      out.setUint8(i, r);
+    }
+    return viewToSimd(0, out);
+  }
+  if (kind === 1) {
+    if (method === "wrapping_sum" || method === "sum_i64") {
+      let s = 0n;
+      for (let i = 0; i < 4; i++) {
+        const x = BigInt(dvA.getInt32(i * 4, true));
+        s = method === "wrapping_sum" ? BigInt.asIntN(32, s + x) : (s + x);
+      }
+      return s;
+    }
+    if (method === "neg") {
+      for (let i = 0; i < 4; i++) out.setInt32(i * 4, (-dvA.getInt32(i * 4, true)) | 0, true);
+      return viewToSimd(1, out);
+    }
+    if (method === "shl" || method === "shr" || method === "ushr") {
+      const sh = Number(args[1] & 31n);
+      for (let i = 0; i < 4; i++) {
+        const x = dvA.getInt32(i * 4, true);
+        out.setInt32(i * 4, method === "shl" ? (x << sh) : method === "shr" ? (x >> sh) : (x >>> sh), true);
+      }
+      return viewToSimd(1, out);
+    }
+    const [, dvB] = simdToView(args[1].lo, args[1].hi);
+    for (let i = 0; i < 4; i++) {
+      const x = dvA.getInt32(i * 4, true), y = dvB.getInt32(i * 4, true);
+      let r = 0;
+      switch (method) {
+        case "add": r = (x + y) | 0; break;
+        case "sub": r = (x - y) | 0; break;
+        case "mul": r = Math.imul(x, y); break;
+        case "sat_add": r = Math.max(-2147483648, Math.min(2147483647, x + y)); break;
+        case "sat_sub": r = Math.max(-2147483648, Math.min(2147483647, x - y)); break;
+        case "min": r = Math.min(x, y); break;
+        case "max": r = Math.max(x, y); break;
+        case "eq_mask": r = x === y ? -1 : 0; break;
+        case "lt_mask": r = x < y ? -1 : 0; break;
+        case "le_mask": r = x <= y ? -1 : 0; break;
+        case "gt_mask": r = x > y ? -1 : 0; break;
+        case "ge_mask": r = x >= y ? -1 : 0; break;
+        default: return invalid(op);
+      }
+      out.setInt32(i * 4, r, true);
+    }
+    return viewToSimd(1, out);
+  }
+  if (kind === 2) {
+    if (method === "wrapping_sum") return BigInt.asIntN(64, a.lo + a.hi);
+    if (method === "neg") return simd(2, -a.lo, -a.hi);
+    if (method === "shl" || method === "shr" || method === "ushr") {
+      const sh = BigInt(Number(args[1] & 63n));
+      const fn = x => method === "shl" ? (x << sh) : method === "shr" ? (x >> sh) : (BigInt.asUintN(64, x) >> sh);
+      return simd(2, fn(a.lo), fn(a.hi));
+    }
+    const b = args[1];
+    const lane = (x, y) => {
+      switch (method) {
+        case "add": return x + y;
+        case "sub": return x - y;
+        case "mul": return x * y;
+        case "eq_mask": return x === y ? -1n : 0n;
+        case "lt_mask": return x < y ? -1n : 0n;
+        case "le_mask": return x <= y ? -1n : 0n;
+        case "gt_mask": return x > y ? -1n : 0n;
+        case "ge_mask": return x >= y ? -1n : 0n;
+        default: return invalid(op);
+      }
+    };
+    return simd(2, lane(a.lo, b.lo), lane(a.hi, b.hi));
+  }
+  // kind === 3 (F64x2)
+  const a0 = dvA.getFloat64(0, true), a1 = dvA.getFloat64(8, true);
+  if (method === "sum") return a0 + a1;
+  if (method === "neg") return simd(3, a.lo ^ (-9223372036854775808n), a.hi ^ (-9223372036854775808n));
+  if (method === "abs") return simd(3, a.lo & 0x7fffffffffffffffn, a.hi & 0x7fffffffffffffffn);
+  if (method === "sqrt") {
+    const r0 = Math.sqrt(a0), r1 = Math.sqrt(a1);
+    return simd(3, Number.isNaN(r0) ? QNAN_BITS : floatBits64(r0), Number.isNaN(r1) ? QNAN_BITS : floatBits64(r1));
+  }
+  const [, dvB] = simdToView(args[1].lo, args[1].hi);
+  const b0 = dvB.getFloat64(0, true), b1 = dvB.getFloat64(8, true);
+  if (method.endsWith("_mask")) {
+    const cmp = (x, y) => {
+      switch (method) {
+        case "eq_mask": return x === y ? -1n : 0n;
+        case "lt_mask": return x < y ? -1n : 0n;
+        case "le_mask": return x <= y ? -1n : 0n;
+        case "gt_mask": return x > y ? -1n : 0n;
+        case "ge_mask": return x >= y ? -1n : 0n;
+        default: return invalid(op);
+      }
+    };
+    return simd(2, cmp(a0, b0), cmp(a1, b1));
+  }
+  const fminBits = (x, y) => {
+    if (Number.isNaN(x) || Number.isNaN(y)) return QNAN_BITS;
+    if (x === 0 && y === 0) return (Object.is(x, -0) || Object.is(y, -0)) ? -9223372036854775808n : 0n;
+    return floatBits64(x < y ? x : y);
+  };
+  const fmaxBits = (x, y) => {
+    if (Number.isNaN(x) || Number.isNaN(y)) return QNAN_BITS;
+    if (x === 0 && y === 0) return (Object.is(x, 0) || Object.is(y, 0)) ? 0n : -9223372036854775808n;
+    return floatBits64(x > y ? x : y);
+  };
+  const fbin = (x, y) => {
+    switch (method) {
+      case "add": return floatBits64(x + y);
+      case "sub": return floatBits64(x - y);
+      case "mul": return floatBits64(x * y);
+      case "div": return floatBits64(x / y);
+      case "min": return fminBits(x, y);
+      case "max": return fmaxBits(x, y);
+      default: return invalid(op);
+    }
+  };
+  return simd(3, fbin(a0, b0), fbin(a1, b1));
 }
 
 function numberMember(at, op, a, b) {
@@ -409,6 +677,9 @@ function* hashValue(call, h, v) {
     case "unit": return fnvByte(h, 1);
     case "rune": return fnvInt64(fnvByte(h, 5), BigInt(v.value));
     case "bytes": return writeData(h, 0x42, v.data);
+    case "simd":
+      if (v.kind === 3) return invalid("value has no inherent Hashable");
+      return fnvInt64(fnvInt64(fnvByte(h, 0x30 + v.kind), v.lo), v.hi);
     case "tuple": case "list":
       h = fnvInt64(fnvByte(h, v.k === "tuple" ? 0x18 : 0x14), BigInt(v.items.length));
       for (const x of v.items) h = yield* hashValue(call, h, x);
@@ -452,6 +723,13 @@ function* equal(call, key, a, b) {
     case "unit": return true;
     case "rune": return a.value === b.value;
     case "bytes": return bytesEqual(a.data, b.data);
+    case "simd": {
+      if (a.kind !== b.kind) return false;
+      if (a.kind === 3) {
+        return bits64ToFloat(a.lo) === bits64ToFloat(b.lo) && bits64ToFloat(a.hi) === bits64ToFloat(b.hi);
+      }
+      return a.lo === b.lo && a.hi === b.hi;
+    }
     case "range": return a.start === b.start && a.stop === b.stop && a.inclusive === b.inclusive;
     case "failure":
       return a.message === b.message && a.suppressed.length === b.suppressed.length &&
@@ -1647,6 +1925,7 @@ class Runtime {
         return err("unsupported");
       }
       case "Int_op": return numberMember(at, imm, a, b);
+      case "Simd_op": return simdOp(at, imm, args);
       case "String_op": case "Slice_op": return stringOp(at, imm, args);
       case "Tuple_make": return tuple(args);
       case "Tuple_get": case "Payload": return a.items[imm];

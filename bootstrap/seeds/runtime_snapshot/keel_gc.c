@@ -471,6 +471,11 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
     case KEEL_OBJ_HASH_STATE:
         SCALAR(((KeelObjHashState *)obj)->state);
         break;
+    case KEEL_OBJ_SIMD:
+        SCALAR(((KeelObjSimd *)obj)->simd_kind);
+        SCALAR(((KeelObjSimd *)obj)->lo);
+        SCALAR(((KeelObjSimd *)obj)->hi);
+        break;
     case KEEL_OBJ_BYTES: {
         KeelObjBytes *o = (KeelObjBytes *)obj;
         visit_buffer(trace, &o->buf, o->start, o->len);
