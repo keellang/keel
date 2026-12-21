@@ -1,0 +1,1027 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_emit
+
+import module support.diag
+import module ir.ir
+import module ir.ir_validate as validate
+import module jvm.jvm_bytes as jb
+import module jvm.jvm_cp as cp
+import module jvm.jvm_class as jc
+
+// Direct JVM bytecode emitter (classfile major version 52 = Java 8).
+// Emits resumable step methods `public static int f<id>(KeelRt, KeelRt$Frame, int)`
+// sharded across KeelProgram$C<k> and initializer shards KeelProgram$I<k> so neither
+// the 65,535-byte Code limit nor the 65,535-entry constant pool limit is breached.
+
+const rt_cls: String = "KeelRt"
+const frame_cls: String = "KeelRt$Frame"
+const disp_cls: String = "KeelRt$Dispatch"
+const prog_cls: String = "KeelProgram"
+const obj_cls: String = "java/lang/Object"
+const str_cls: String = "java/lang/String"
+const step_desc: String = "(LKeelRt;LKeelRt$Frame;I)I"
+const obj_desc: String = "Ljava/lang/Object;"
+const str_desc: String = "Ljava/lang/String;"
+const obj_arr_desc: String = "[Ljava/lang/Object;"
+
+const funcs_per_chunk: Int = 100
+const init_ops_per_chunk: Int = 120
+const dispatch_per_chunk: Int = 256
+
+fn std_locals() -> List[jc.VerifTy] / {} =
+  [.VObj(rt_cls), .VObj(frame_cls), .VInt, .VObj(obj_arr_desc)]
+
+fn empty_stack() -> List[jc.VerifTy] / {} = []
+
+class MetaIntern(
+  span_ids: MutMap[String, Int],
+  spans: MutList[diag.Span]
+)
+
+fn span_key(sp: diag.Span) -> String / {} = "${sp.source}\u{0}${sp.start}:${sp.stop}:${sp.line}:${sp.col}"
+
+fn intern_span(mi: MetaIntern, sp: diag.Span) -> Int / Mut {
+  let k = span_key(sp)
+  match mi.span_ids.get(k) {
+    .Some(id) => id,
+    .None => {
+      let id = mi.spans.len
+      ignore(mi.span_ids.insert(k, id))
+      mi.spans.push(sp)
+      id
+    }
+  }
+}
+
+fn find_block(f: ir.Func, label: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return .Some(f.blocks[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn block_param_slots(f: ir.Func, label: Int) -> List[Int] / {} = match find_block(f, label) {
+  .Some(b) => b.params.map(p => p.0),
+  .None => []
+}
+
+fn compute_slot_count(f: ir.Func) -> Int / {} {
+  let mut max_id = f.params.len - 1
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      if b.params[pi].0 > max_id { max_id = b.params[pi].0 }
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ins.dst > max_id { max_id = ins.dst }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if ins.args[ai] > max_id { max_id = ins.args[ai] }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    match b.term {
+      .Goto(e) => {
+        let mut k = 0
+        while k < e.args.len { if e.args[k] > max_id { max_id = e.args[k] }; k = k + 1 }
+      },
+      .Branch(cond, y, n) => {
+        if cond > max_id { max_id = cond }
+        let mut k = 0
+        while k < y.args.len { if y.args[k] > max_id { max_id = y.args[k] }; k = k + 1 }
+        k = 0
+        while k < n.args.len { if n.args[k] > max_id { max_id = n.args[k] }; k = k + 1 }
+      },
+      .SwitchTag(v, cases, fb) => {
+        if v > max_id { max_id = v }
+        let mut ci = 0
+        while ci < cases.len {
+          let e = cases[ci].1
+          let mut k = 0
+          while k < e.args.len { if e.args[k] > max_id { max_id = e.args[k] }; k = k + 1 }
+          ci = ci + 1
+        }
+        let mut k = 0
+        while k < fb.args.len { if fb.args[k] > max_id { max_id = fb.args[k] }; k = k + 1 }
+      },
+      .Return(v) => { if v > max_id { max_id = v } },
+      .TailSelf(args) => {
+        let mut k = 0
+        while k < args.len { if args[k] > max_id { max_id = args[k] }; k = k + 1 }
+      },
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+  if max_id < 0 { 1 } else { max_id + 1 }
+}
+
+fn is_step_op(op: ir.Opcode) -> Bool / {} = match op {
+  .ConstGet(_) => true,
+  .Binary("==") => true,
+  .Binary("!=") => true,
+  .CallDirect(_) => true,
+  .CallIndirect => true,
+  .CallWitness(_) => true,
+  .DeferRun => true,
+  .CollectionOp(_) => true,
+  .BuilderOp(_) => true,
+  .MutexOp(_) => true,
+  .ChannelOp(_) => true,
+  .TaskOp(_) => true,
+  .AsyncAwait => true,
+  .AsyncScope => true,
+  .ParMap => true,
+  .ParReduce => true,
+  .IoOp(_) => true,
+  .AsyncIoOp(_) => true,
+  .Panic => true,
+  _ => false
+}
+
+fn load_slot(c: jc.Code, p: cp.Pool, slot: Int) -> Unit / Mut {
+  jc.aload(c, 3)
+  jc.push_int(c, p, slot)
+  jc.op(c, 50) // aaload
+}
+
+fn store_slot_begin(c: jc.Code, p: cp.Pool, dst: Int) -> Unit / Mut {
+  jc.aload(c, 3)
+  jc.push_int(c, p, dst)
+}
+
+fn store_slot_end(c: jc.Code) -> Unit / Mut {
+  jc.op(c, 83) // aastore
+}
+
+fn push_obj_array(c: jc.Code, p: cp.Pool, slots: List[Int]) -> Unit / Mut {
+  jc.push_int(c, p, slots.len)
+  jc.anewarray(c, p, obj_cls)
+  let mut i = 0
+  while i < slots.len {
+    jc.op(c, 89) // dup
+    jc.push_int(c, p, i)
+    load_slot(c, p, slots[i])
+    jc.op(c, 83) // aastore
+    i = i + 1
+  }
+}
+
+fn push_int_array(c: jc.Code, p: cp.Pool, vals: List[Int]) -> Unit / Mut {
+  jc.push_int(c, p, vals.len)
+  jc.newarray_int(c)
+  let mut i = 0
+  while i < vals.len {
+    jc.op(c, 89) // dup
+    jc.push_int(c, p, i)
+    jc.push_int(c, p, vals[i])
+    jc.op(c, 79) // iastore
+    i = i + 1
+  }
+}
+
+fn push_str_array(c: jc.Code, p: cp.Pool, strs: List[String]) -> Unit / Mut {
+  jc.push_int(c, p, strs.len)
+  jc.anewarray(c, p, str_cls)
+  let mut i = 0
+  while i < strs.len {
+    jc.op(c, 89) // dup
+    jc.push_int(c, p, i)
+    push_string_literal(c, p, strs[i])
+    jc.op(c, 83) // aastore
+    i = i + 1
+  }
+}
+
+// Handles arbitrarily long strings safely (splitting before the 65,535-byte Modified UTF-8 limit).
+fn push_string_literal(c: jc.Code, p: cp.Pool, s: String) -> Unit / Mut {
+  let raw = jb.modified_utf8(s)
+  if raw.len <= 16384 {
+    jc.ldc_str(c, p, s)
+    return unit
+  }
+  let src = s.bytes()
+  let mut pos = 0
+  let mut first = true
+  while pos < src.len {
+    let mut end = pos + 8192
+    if end > src.len { end = src.len }
+    // Walk back off UTF-8 continuation bytes (0x80..0xbf) so we split at codepoint boundaries.
+    while end < src.len && end > pos && (src[end] & 0xc0) == 0x80 {
+      end = end - 1
+    }
+    if end == pos { end = pos + 1 }
+    let chunk = match src[pos..<end].to_string() { .Ok(cs) => cs, .Err(_) => "" }
+    jc.ldc_str(c, p, chunk)
+    if !first {
+      jc.invoke_virtual(c, p, str_cls, "concat", "(${str_desc})${str_desc}")
+    }
+    first = false
+    pos = end
+  }
+  if first { jc.ldc_str(c, p, "") }
+}
+
+fn push_bytes_literal(c: jc.Code, p: cp.Pool, raw: Bytes) -> Unit / Mut {
+  if raw.len == 0 {
+    jc.ldc_str(c, p, "")
+    jc.invoke_static(c, p, rt_cls, "bytesFromHex", "(${str_desc})${obj_desc}")
+    return unit
+  }
+  let mut pos = 0
+  let mut first = true
+  while pos < raw.len {
+    let mut end = pos + 8192
+    if end > raw.len { end = raw.len }
+    jc.ldc_str(c, p, jb.hex_encode(raw[pos..<end]))
+    jc.invoke_static(c, p, rt_cls, "bytesFromHex", "(${str_desc})${obj_desc}")
+    if !first {
+      jc.invoke_static(c, p, rt_cls, "bytesConcat", "(${obj_desc}${obj_desc})${obj_desc}")
+    }
+    first = false
+    pos = end
+  }
+}
+
+fn collection_kind(t: ir.IrTy) -> Int / {} = match t {
+  .TBytes => 0,
+  .TList(_) => 1,
+  .TSet(_) => 2,
+  .TMap(_, _) => 3,
+  .TMutList(_) => 4,
+  .TMutSet(_) => 5,
+  .TMutMap(_, _) => 6,
+  _ => 1
+}
+
+fn builder_kind(t: ir.IrTy) -> Int / {} = match t {
+  .TScopedMut(.TBytes) => 0,
+  .TScopedMut(.TList(_)) => 1,
+  .TScopedMut(.TSet(_)) => 2,
+  .TScopedMut(.TMap(_, _)) => 3,
+  _ => 4
+}
+
+fn emit_edge_move(c: jc.Code, p: cp.Pool, dsts: List[Int], srcs: List[Int]) -> Unit / Mut {
+  if dsts.len == 0 { return unit }
+  jc.aload(c, 3)
+  push_int_array(c, p, dsts)
+  push_int_array(c, p, srcs)
+  jc.invoke_static(c, p, rt_cls, "moveEdge", "(${obj_arr_desc}[I[I)V")
+}
+
+class LabelGen(mut next: Int)
+fn next_label(lg: LabelGen) -> Int / Mut {
+  let id = lg.next
+  lg.next = lg.next + 1
+  id
+}
+
+class InitState(
+  mut p: cp.Pool,
+  mut c: jc.Code,
+  mut ops: Int,
+  mut shard: Int,
+  classes: MutList[(String, Bytes)],
+  names: MutList[String]
+)
+
+fn init_flush(st: InitState) -> Result[Unit, String] / Mut {
+  if st.ops == 0 { return .Ok(unit) }
+  jc.op(st.c, 177) // return
+  let cls_name = "${prog_cls}$I${st.shard}"
+  let m = jc.build_method(st.c, jc.acc_public | jc.acc_static, "init", "(LKeelRt;)V", 16, 1)?
+  let bs = jc.serialize_class(cls_name, obj_cls, [], st.p, [m])?
+  st.classes.push(("${cls_name}.class", bs))
+  st.names.push(cls_name)
+  st.shard = st.shard + 1
+  st.p = cp.create()
+  st.c = jc.code()
+  st.ops = 0
+  .Ok(unit)
+}
+
+fn init_step(st: InitState) -> Result[Unit, String] / Mut {
+  st.ops = st.ops + 1
+  if st.ops >= init_ops_per_chunk || st.p.count > 40000 { init_flush(st) } else { .Ok(unit) }
+}
+
+fn emit_func(
+  f: ir.Func,
+  fn_id: Int,
+  fn_ids: Map[String, Int],
+  mi: MetaIntern,
+  p: cp.Pool,
+  cls_name: String
+) -> Result[jc.MethodDef, String] / Mut {
+  let c = jc.code()
+  let locals = std_locals()
+  let stk = empty_stack()
+
+  // Allocate state IDs: block entry labels first, then resume PCs after step ops.
+  let block_state = MutMap[Int, Int].new()
+  let block_asm = MutMap[Int, Int].new()
+  let resume_asm = MutMap[String, Int].new()
+  let resume_state = MutMap[String, Int].new()
+  let state_asm_labels = MutList[Int].new()
+
+  let lg = LabelGen(100)
+
+  // Ensure entry block gets state 0.
+  let entry_asm = next_label(lg)
+  ignore(block_state.insert(f.entry, 0))
+  ignore(block_asm.insert(f.entry, entry_asm))
+  state_asm_labels.push(entry_asm)
+
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    if b.label != f.entry {
+      let sid = state_asm_labels.len
+      let al = next_label(lg)
+      ignore(block_state.insert(b.label, sid))
+      ignore(block_asm.insert(b.label, al))
+      state_asm_labels.push(al)
+    }
+    bi = bi + 1
+  }
+
+  // Pre-assign resume states for every step-returning instruction.
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      if is_step_op(b.code[ii].op) {
+        let key = "${b.label}:${ii}"
+        let sid = state_asm_labels.len
+        let al = next_label(lg)
+        ignore(resume_state.insert(key, sid))
+        ignore(resume_asm.insert(key, al))
+        state_asm_labels.push(al)
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  // Method prologue: slots = frame.slots; tableswitch(pc)
+  jc.aload(c, 1)
+  jc.getfield(c, p, frame_cls, "slots", obj_arr_desc)
+  jc.astore(c, 3)
+
+  let def_lbl = next_label(lg)
+  jc.iload(c, 2)
+  jc.tableswitch(c, state_asm_labels.snapshot(), def_lbl)
+
+  // Emit each block
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let blbl = match block_asm.get(b.label) { .Some(v) => v, .None => 0 }
+    jc.mark(c, blbl)
+    jc.frame_at(c, blbl, locals, stk)
+
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let span_id = intern_span(mi, ins.at)
+      let key = "${b.label}:${ii}"
+      if is_step_op(ins.op) {
+        let next_pc = match resume_state.get(key) { .Some(v) => v, .None => 0 }
+        match ins.op {
+          .ConstGet(name) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, name)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "constGet", "(LKeelRt;LKeelRt$Frame;${str_desc}III)I")
+          },
+          .Binary(op) => {
+            let pos_flag = if op == "==" { 1 } else { 0 }
+            jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, pos_flag)
+            load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "binaryEq", "(LKeelRt;LKeelRt$Frame;I${obj_desc}${obj_desc}III)I")
+          },
+          .CallDirect(name) => {
+            let tid = match fn_ids.get(name) { .Some(id) => id, .None => return .Err("unknown function ${name} in JVM emit") }
+            jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, tid); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "callDirect", "(LKeelRt;LKeelRt$Frame;I${obj_arr_desc}III)I")
+          },
+          .CallIndirect => {
+            jc.aload(c, 0); jc.aload(c, 1); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "callIndirect", "(LKeelRt;LKeelRt$Frame;${obj_arr_desc}III)I")
+          },
+          .CallWitness(mname) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, mname); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "callWitness", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .DeferRun => {
+            jc.aload(c, 0); jc.aload(c, 1)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "deferRun", "(LKeelRt;LKeelRt$Frame;III)I")
+          },
+          .CollectionOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "collectionOpCall", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .BuilderOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "builderOpCall", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .MutexOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "mutexOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .ChannelOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "channelOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .TaskOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "taskOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .AsyncAwait => {
+            jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "asyncAwait", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+          },
+          .AsyncScope => {
+            jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "asyncScope", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+          },
+          .ParMap => {
+            jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "parMap", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+          },
+          .ParReduce => {
+            jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "parReduce", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+          },
+          .IoOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "ioOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .AsyncIoOp(op) => {
+            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "asyncIoOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+          },
+          .Panic => {
+            jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); jc.push_int(c, p, span_id)
+            jc.invoke_static(c, p, rt_cls, "doPanic", "(LKeelRt;LKeelRt$Frame;${obj_desc}I)I")
+          },
+          _ => return .Err("unhandled step op in JVM emit")
+        }
+        jc.op(c, 172) // ireturn
+        let rlbl = match resume_asm.get(key) { .Some(v) => v, .None => 0 }
+        jc.mark(c, rlbl)
+        jc.frame_at(c, rlbl, locals, stk)
+      } else {
+        store_slot_begin(c, p, ins.dst)
+        match ins.op {
+          .Lit(.LUnit) => jc.invoke_static(c, p, rt_cls, "unit", "()${obj_desc}"),
+          .Lit(.LBool(b)) => {
+            jc.push_int(c, p, if b { 1 } else { 0 })
+            jc.invoke_static(c, p, rt_cls, "boolVal", "(I)${obj_desc}")
+          },
+          .Lit(.LInt(n)) => {
+            jc.push_long(c, p, n)
+            jc.invoke_static(c, p, rt_cls, "intVal", "(J)${obj_desc}")
+          },
+          .Lit(.LFloat(bits)) => {
+            jc.push_long(c, p, bits)
+            jc.invoke_static(c, p, rt_cls, "floatVal", "(J)${obj_desc}")
+          },
+          .Lit(.LRune(cp_v)) => {
+            jc.push_int(c, p, cp_v)
+            jc.invoke_static(c, p, rt_cls, "runeVal", "(I)${obj_desc}")
+          },
+          .Lit(.LString(s)) => push_string_literal(c, p, s),
+          .Lit(.LBytes(bs)) => push_bytes_literal(c, p, bs),
+          .Unary(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "unary", "(I${str_desc}${obj_desc})${obj_desc}")
+          },
+          .Binary(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op)
+            load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "binary", "(I${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .IntOp(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "intOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .StringOp(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "stringOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .SimdOp(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "simdOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .TupleMake => {
+            push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "tupleMake", "(${obj_arr_desc})${obj_desc}")
+          },
+          .TupleGet(idx) => {
+            load_slot(c, p, ins.args[0]); jc.push_int(c, p, idx)
+            jc.invoke_static(c, p, rt_cls, "tupleGet", "(${obj_desc}I)${obj_desc}")
+          },
+          .Construct(name) => {
+            jc.aload(c, 0); push_string_literal(c, p, name); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "construct", "(LKeelRt;${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .FieldGet(name) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, name); load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "fieldGet", "(I${str_desc}${obj_desc})${obj_desc}")
+          },
+          .FieldSet(name) => {
+            push_string_literal(c, p, name); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "fieldSet", "(${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .Copy(names) => {
+            push_str_array(c, p, names); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "copyRecord", "([${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .Variant(owner, tag) => {
+            push_string_literal(c, p, owner); push_string_literal(c, p, tag); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "variant", "(${str_desc}${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .TagIs(tag) => {
+            load_slot(c, p, ins.args[0]); push_string_literal(c, p, tag)
+            jc.invoke_static(c, p, rt_cls, "tagIs", "(${obj_desc}${str_desc})${obj_desc}")
+          },
+          .Payload(idx) => {
+            load_slot(c, p, ins.args[0]); jc.push_int(c, p, idx)
+            jc.invoke_static(c, p, rt_cls, "payload", "(${obj_desc}I)${obj_desc}")
+          },
+          .ListMake => {
+            push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "listMake", "(${obj_arr_desc})${obj_desc}")
+          },
+          .Index => {
+            jc.push_int(c, p, span_id); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "index", "(I${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .CollectionNew => {
+            jc.push_int(c, p, collection_kind(ins.ty))
+            jc.invoke_static(c, p, rt_cls, "collectionNew", "(I)${obj_desc}")
+          },
+          .BuilderNew => {
+            jc.push_int(c, p, builder_kind(ins.ty)); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "builderNew", "(I${obj_arr_desc})${obj_desc}")
+          },
+          .BuilderFreeze => {
+            load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "builderFreeze", "(${obj_desc})${obj_desc}")
+          },
+          .SliceBorrow => {
+            jc.push_int(c, p, span_id); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "sliceBorrow", "(I${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .SliceOp(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "sliceOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .CellNew => {
+            load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "cellNew", "(${obj_desc})${obj_desc}")
+          },
+          .CellGet => {
+            load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "cellGet", "(${obj_desc})${obj_desc}")
+          },
+          .CellSet => {
+            load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "cellSet", "(${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .ClosureMake(name) => {
+            let tid = match fn_ids.get(name) { .Some(id) => id, .None => return .Err("unknown closure ${name} in JVM emit") }
+            jc.push_int(c, p, tid); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "closureMake", "(I${obj_arr_desc})${obj_desc}")
+          },
+          .EvidenceMake(name) => {
+            push_string_literal(c, p, name); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "evidenceMake", "(${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .DeferPush => {
+            jc.aload(c, 1); load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "deferPush", "(LKeelRt$Frame;${obj_desc})${obj_desc}")
+          },
+          .RecoverEnter(hlbl) => {
+            let hpc = match block_state.get(hlbl) { .Some(s) => s, .None => return .Err("missing recover handler block ${hlbl}") }
+            let hps = block_param_slots(f, hlbl)
+            let hparam = if hps.len > 0 { hps[0] } else { -1 }
+            jc.aload(c, 1); jc.push_int(c, p, hpc); jc.push_int(c, p, hparam)
+            jc.invoke_static(c, p, rt_cls, "recoverEnter", "(LKeelRt$Frame;II)${obj_desc}")
+          },
+          .RecoverExit => {
+            jc.aload(c, 1)
+            jc.invoke_static(c, p, rt_cls, "recoverExit", "(LKeelRt$Frame;)${obj_desc}")
+          },
+          .Trace => {
+            jc.aload(c, 0); load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "trace", "(LKeelRt;${obj_desc})${obj_desc}")
+          },
+          .RefEq => {
+            load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+            jc.invoke_static(c, p, rt_cls, "refEq", "(${obj_desc}${obj_desc})${obj_desc}")
+          },
+          .AtomicOp(op) => {
+            jc.push_int(c, p, span_id); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+            jc.invoke_static(c, p, rt_cls, "atomicOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+          },
+          .AsyncSpawn => {
+            jc.aload(c, 0); jc.push_int(c, p, span_id); load_slot(c, p, ins.args[0])
+            jc.invoke_static(c, p, rt_cls, "asyncSpawn", "(LKeelRt;I${obj_desc})${obj_desc}")
+          },
+          _ => return .Err("unhandled sync op in JVM emit")
+        }
+        store_slot_end(c)
+      }
+      ii = ii + 1
+    }
+
+    // Terminator
+    match b.term {
+      .Goto(edge) => {
+        let tlbl = match block_asm.get(edge.label) { .Some(v) => v, .None => return .Err("missing goto target ${edge.label}") }
+        emit_edge_move(c, p, block_param_slots(f, edge.label), edge.args)
+        jc.goto_w(c, tlbl)
+      },
+      .Branch(cond, yes_e, no_e) => {
+        let no_edge_lbl = next_label(lg)
+        load_slot(c, p, cond)
+        jc.invoke_static(c, p, rt_cls, "asBool", "(${obj_desc})I")
+        jc.branch(c, 153, no_edge_lbl) // ifeq
+        let ylbl = match block_asm.get(yes_e.label) { .Some(v) => v, .None => return .Err("missing branch yes ${yes_e.label}") }
+        emit_edge_move(c, p, block_param_slots(f, yes_e.label), yes_e.args)
+        jc.goto_w(c, ylbl)
+        jc.mark(c, no_edge_lbl)
+        jc.frame_at(c, no_edge_lbl, locals, stk)
+        let nlbl = match block_asm.get(no_e.label) { .Some(v) => v, .None => return .Err("missing branch no ${no_e.label}") }
+        emit_edge_move(c, p, block_param_slots(f, no_e.label), no_e.args)
+        jc.goto_w(c, nlbl)
+      },
+      .SwitchTag(val, cases, fb) => {
+        if cases.len == 0 {
+          let fblbl = match block_asm.get(fb.label) { .Some(v) => v, .None => return .Err("missing fallback ${fb.label}") }
+          emit_edge_move(c, p, block_param_slots(f, fb.label), fb.args)
+          jc.goto_w(c, fblbl)
+        } else {
+          let tags = cases.map(x => x.0)
+          let case_edge_lbls = cases.map(_ => next_label(lg))
+          let fb_edge_lbl = next_label(lg)
+          load_slot(c, p, val)
+          push_str_array(c, p, tags)
+          jc.invoke_static(c, p, rt_cls, "tagIndex", "(${obj_desc}[${str_desc})I")
+          jc.tableswitch(c, case_edge_lbls, fb_edge_lbl)
+          let mut ci = 0
+          while ci < cases.len {
+            let el = case_edge_lbls[ci]
+            let edge = cases[ci].1
+            jc.mark(c, el)
+            jc.frame_at(c, el, locals, stk)
+            let tlbl = match block_asm.get(edge.label) { .Some(v) => v, .None => return .Err("missing case target ${edge.label}") }
+            emit_edge_move(c, p, block_param_slots(f, edge.label), edge.args)
+            jc.goto_w(c, tlbl)
+            ci = ci + 1
+          }
+          jc.mark(c, fb_edge_lbl)
+          jc.frame_at(c, fb_edge_lbl, locals, stk)
+          let fblbl = match block_asm.get(fb.label) { .Some(v) => v, .None => return .Err("missing fallback ${fb.label}") }
+          emit_edge_move(c, p, block_param_slots(f, fb.label), fb.args)
+          jc.goto_w(c, fblbl)
+        }
+      },
+      .Return(val) => {
+        jc.aload(c, 0); load_slot(c, p, val)
+        jc.invoke_static(c, p, rt_cls, "doReturn", "(LKeelRt;${obj_desc})I")
+        jc.op(c, 172) // ireturn
+      },
+      .TailSelf(args) => {
+        jc.aload(c, 3)
+        push_int_array(c, p, block_param_slots(f, f.entry))
+        push_int_array(c, p, args)
+        jc.invoke_static(c, p, rt_cls, "resetTail", "(${obj_arr_desc}[I[I)V")
+        jc.goto_w(c, entry_asm)
+      },
+      .Unreachable => {
+        jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, 0)
+        jc.invoke_static(c, p, rt_cls, "doUnreachable", "(LKeelRt;LKeelRt$Frame;I)I")
+        jc.op(c, 172) // ireturn
+      }
+    }
+    bi = bi + 1
+  }
+
+  // Default switch arm
+  jc.mark(c, def_lbl)
+  jc.frame_at(c, def_lbl, locals, stk)
+  jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, 0)
+  jc.invoke_static(c, p, rt_cls, "doUnreachable", "(LKeelRt;LKeelRt$Frame;I)I")
+  jc.op(c, 172) // ireturn
+
+  jc.build_method(c, jc.acc_public | jc.acc_static, "f${fn_id}", step_desc, 16, 4)
+}
+
+fn schema_kind(s: ir.Schema) -> Int / {} = match ir.schema_body(s) {
+  .Record(_) => 0,
+  .Class(_) => 1,
+  .Enum(_) => 2,
+  .Poly(_, _) => 2
+}
+
+fn schema_fields(s: ir.Schema) -> List[String] / {} = match ir.schema_body(s) {
+  .Record(fs) => fs.map(f => f.field),
+  .Class(fs) => fs.map(f => f.field),
+  .Enum(_) => [],
+  .Poly(_, _) => []
+}
+
+fn emit_chunk_classes(
+  prog: ir.Program,
+  fn_ids: Map[String, Int],
+  mi: MetaIntern
+) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
+  let classes = MutList[(String, Bytes)].new()
+  let fn_owner = MutList[String].new()
+  let mut start = 0
+  let mut chunk_idx = 0
+  while start < prog.functions.len || (prog.functions.len == 0 && chunk_idx == 0) {
+    let cls_name = "${prog_cls}$C${chunk_idx}"
+    let p = cp.create()
+    let methods = MutList[jc.MethodDef].new()
+    let mut count = 0
+    while start + count < prog.functions.len && count < funcs_per_chunk {
+      let fi = start + count
+      let m = emit_func(prog.functions[fi], fi, fn_ids, mi, p, cls_name)?
+      methods.push(m)
+      fn_owner.push(cls_name)
+      count = count + 1
+      if p.count > 42000 { break }
+    }
+    let bytes = jc.serialize_class(cls_name, obj_cls, [], p, methods.snapshot())?
+    classes.push(("${cls_name}.class", bytes))
+    start = start + count
+    chunk_idx = chunk_idx + 1
+    if prog.functions.len == 0 { break }
+  }
+  .Ok((classes.snapshot(), fn_owner.snapshot()))
+}
+
+fn emit_init_chunks(
+  prog: ir.Program,
+  fn_ids: Map[String, Int],
+  mi: MetaIntern
+) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
+  let st = InitState(cp.create(), jc.code(), 0, 0, MutList[(String, Bytes)].new(), MutList[String].new())
+
+  let mut i = 0
+  while i < prog.schemas.len {
+    let (sname, sch) = prog.schemas[i]
+    jc.aload(st.c, 0)
+    jc.push_int(st.c, st.p, i)
+    push_string_literal(st.c, st.p, sname)
+    jc.push_int(st.c, st.p, schema_kind(sch))
+    push_str_array(st.c, st.p, schema_fields(sch))
+    jc.invoke_static(st.c, st.p, rt_cls, "addSchema", "(LKeelRt;I${str_desc}I[${str_desc})V")
+    init_step(st)?
+    i = i + 1
+  }
+
+  i = 0
+  while i < prog.functions.len {
+    let f = prog.functions[i]
+    let pslots = block_param_slots(f, f.entry)
+    let accepts_cli = match prog.entry_mode {
+      .CliMode => f.name == prog.entry_name && f.params == [ir.IrTy.TList(.TString)],
+      .EvalMode => false
+    }
+    jc.aload(st.c, 0)
+    jc.push_int(st.c, st.p, i)
+    push_string_literal(st.c, st.p, f.name)
+    push_int_array(st.c, st.p, pslots)
+    jc.push_int(st.c, st.p, if accepts_cli { 1 } else { 0 })
+    jc.push_int(st.c, st.p, compute_slot_count(f))
+    jc.invoke_static(st.c, st.p, rt_cls, "addFunc", "(LKeelRt;I${str_desc}[IZI)V")
+    init_step(st)?
+    i = i + 1
+  }
+
+  i = 0
+  while i < prog.consts.len {
+    let (cname, init_fn) = prog.consts[i]
+    let tid = match fn_ids.get(init_fn) { .Some(id) => id, .None => return .Err("unknown const init ${init_fn}") }
+    jc.aload(st.c, 0)
+    push_string_literal(st.c, st.p, cname)
+    jc.push_int(st.c, st.p, tid)
+    jc.invoke_static(st.c, st.p, rt_cls, "addConst", "(LKeelRt;${str_desc}I)V")
+    init_step(st)?
+    i = i + 1
+  }
+
+  i = 0
+  while i < mi.spans.len {
+    let sp = mi.spans[i]
+    jc.aload(st.c, 0)
+    jc.push_int(st.c, st.p, i)
+    push_string_literal(st.c, st.p, sp.source)
+    jc.push_int(st.c, st.p, sp.start)
+    jc.push_int(st.c, st.p, sp.stop)
+    jc.push_int(st.c, st.p, sp.line)
+    jc.push_int(st.c, st.p, sp.col)
+    jc.invoke_static(st.c, st.p, rt_cls, "addSpan", "(LKeelRt;I${str_desc}IIII)V")
+    init_step(st)?
+    i = i + 1
+  }
+
+  let entry_id = match fn_ids.get(prog.entry_name) { .Some(id) => id, .None => 0 }
+  let emode = match prog.entry_mode { .EvalMode => 0, .CliMode => 1 }
+  let cret = match prog.cli_ret {
+    .None => -1,
+    .Some(.CliUnit) => 0,
+    .Some(.CliInt) => 1,
+    .Some(.CliResultUnitString) => 2
+  }
+  jc.aload(st.c, 0)
+  jc.push_int(st.c, st.p, entry_id)
+  jc.push_int(st.c, st.p, emode)
+  jc.push_int(st.c, st.p, cret)
+  jc.invoke_static(st.c, st.p, rt_cls, "setEntry", "(LKeelRt;III)V")
+  st.ops = st.ops + 1
+  init_flush(st)?
+  .Ok((st.classes.snapshot(), st.names.snapshot()))
+}
+
+fn emit_dispatch_shards(fn_owner: List[String]) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
+  let classes = MutList[(String, Bytes)].new()
+  let names = MutList[String].new()
+  let mut start = 0
+  let mut shard = 0
+  while start < fn_owner.len {
+    let mut stop = start + dispatch_per_chunk
+    if stop > fn_owner.len { stop = fn_owner.len }
+    let count = stop - start
+    let cls_name = "${prog_cls}$D${shard}"
+    let p = cp.create()
+    let c = jc.code()
+    let locals: List[jc.VerifTy] = [.VInt, .VObj(rt_cls), .VObj(frame_cls), .VInt]
+    let stk: List[jc.VerifTy] = []
+    let lg = LabelGen(100)
+    let def_lbl = next_label(lg)
+    let case_lbls = MutList[Int].new()
+    let mut k = 0
+    while k < count { case_lbls.push(next_label(lg)); k = k + 1 }
+    jc.iload(c, 0)
+    jc.push_int(c, p, start)
+    jc.op(c, 100) // isub (fnId - start)
+    jc.tableswitch(c, case_lbls.snapshot(), def_lbl)
+    k = 0
+    while k < count {
+      let fi = start + k
+      let cl = case_lbls[k]
+      jc.mark(c, cl)
+      jc.frame_at(c, cl, locals, stk)
+      jc.aload(c, 1)
+      jc.aload(c, 2)
+      jc.iload(c, 3)
+      jc.invoke_static(c, p, fn_owner[fi], "f${fi}", step_desc)
+      jc.op(c, 172) // ireturn
+      k = k + 1
+    }
+    jc.mark(c, def_lbl)
+    jc.frame_at(c, def_lbl, locals, stk)
+    jc.new_obj(c, p, "java/lang/IllegalStateException")
+    jc.op(c, 89)
+    jc.ldc_str(c, p, "unknown Keel function id")
+    jc.invoke_special(c, p, "java/lang/IllegalStateException", "<init>", "(${str_desc})V")
+    jc.op(c, 191)
+    let m = jc.build_method(c, jc.acc_public | jc.acc_static, "call", "(ILKeelRt;LKeelRt$Frame;I)I", 8, 4)?
+    let bs = jc.serialize_class(cls_name, obj_cls, [], p, [m])?
+    classes.push(("${cls_name}.class", bs))
+    names.push(cls_name)
+    start = stop
+    shard = shard + 1
+  }
+  .Ok((classes.snapshot(), names.snapshot()))
+}
+
+fn emit_program_class(
+  dispatch_shards: List[String],
+  init_shards: List[String]
+) -> Result[Bytes, String] / Mut {
+  let p = cp.create()
+  let methods = MutList[jc.MethodDef].new()
+
+  // <init>()V
+  let ctor_c = jc.code()
+  jc.aload(ctor_c, 0)
+  jc.invoke_special(ctor_c, p, obj_cls, "<init>", "()V")
+  jc.op(ctor_c, 177)
+  methods.push(jc.build_method(ctor_c, jc.acc_public, "<init>", "()V", 2, 1)?)
+
+  // call(ILKeelRt;LKeelRt$Frame;I)I — sharded over fnId / dispatch_per_chunk
+  let call_c = jc.code()
+  let call_locals: List[jc.VerifTy] = [.VObj(prog_cls), .VInt, .VObj(rt_cls), .VObj(frame_cls), .VInt]
+  let call_stk: List[jc.VerifTy] = []
+  let lg = LabelGen(100)
+  let def_lbl = next_label(lg)
+  if dispatch_shards.len == 0 {
+    jc.goto_w(call_c, def_lbl)
+  } else {
+    let case_lbls = dispatch_shards.map(_ => next_label(lg))
+    jc.iload(call_c, 1)
+    jc.push_int(call_c, p, dispatch_per_chunk)
+    jc.op(call_c, 108) // idiv
+    jc.tableswitch(call_c, case_lbls, def_lbl)
+    let mut si = 0
+    while si < dispatch_shards.len {
+      let cl = case_lbls[si]
+      jc.mark(call_c, cl)
+      jc.frame_at(call_c, cl, call_locals, call_stk)
+      jc.iload(call_c, 1)
+      jc.aload(call_c, 2)
+      jc.aload(call_c, 3)
+      jc.iload(call_c, 4)
+      jc.invoke_static(call_c, p, dispatch_shards[si], "call", "(ILKeelRt;LKeelRt$Frame;I)I")
+      jc.op(call_c, 172) // ireturn
+      si = si + 1
+    }
+  }
+  jc.mark(call_c, def_lbl)
+  jc.frame_at(call_c, def_lbl, call_locals, call_stk)
+  jc.new_obj(call_c, p, "java/lang/IllegalStateException")
+  jc.op(call_c, 89)
+  jc.ldc_str(call_c, p, "unknown Keel function id")
+  jc.invoke_special(call_c, p, "java/lang/IllegalStateException", "<init>", "(${str_desc})V")
+  jc.op(call_c, 191) // athrow
+  methods.push(jc.build_method(call_c, jc.acc_public, "call", "(ILKeelRt;LKeelRt$Frame;I)I", 8, 5)?)
+
+  // main([Ljava/lang/String;)V
+  let main_c = jc.code()
+  jc.new_obj(main_c, p, rt_cls)
+  jc.op(main_c, 89)
+  jc.new_obj(main_c, p, prog_cls)
+  jc.op(main_c, 89)
+  jc.invoke_special(main_c, p, prog_cls, "<init>", "()V")
+  jc.invoke_special(main_c, p, rt_cls, "<init>", "(L${disp_cls};)V")
+  jc.astore(main_c, 1) // rt
+  let mut si = 0
+  while si < init_shards.len {
+    jc.aload(main_c, 1)
+    jc.invoke_static(main_c, p, init_shards[si], "init", "(LKeelRt;)V")
+    si = si + 1
+  }
+  jc.aload(main_c, 1)
+  jc.aload(main_c, 0)
+  jc.invoke_virtual(main_c, p, rt_cls, "run", "([${str_desc})I")
+  jc.invoke_static(main_c, p, "java/lang/System", "exit", "(I)V")
+  jc.op(main_c, 177) // return
+  methods.push(jc.build_method(main_c, jc.acc_public | jc.acc_static, "main", "([${str_desc})V", 8, 2)?)
+
+  jc.serialize_class(prog_cls, obj_cls, [disp_cls], p, methods.snapshot())
+}
+
+// Consumes only sealed `ir_validate.Verified` (INV-007 / INV-014 / INV-052).
+pub fn emit_classes(v: validate.Verified) -> Result[List[(String, Bytes)], String] / Mut {
+  let prog = validate.program(v)
+  let fn_ids = Map[String, Int].build { out =>
+    let mut i = 0
+    while i < prog.functions.len {
+      ignore(out.insert(prog.functions[i].name, i))
+      i = i + 1
+    }
+  }
+  let mi = MetaIntern(MutMap[String, Int].new(), MutList[diag.Span].new())
+  let (fn_classes, fn_owner) = emit_chunk_classes(prog, fn_ids, mi)?
+  let (disp_classes, disp_shards) = emit_dispatch_shards(fn_owner)?
+  let (init_classes, init_shards) = emit_init_chunks(prog, fn_ids, mi)?
+  let main_bytes = emit_program_class(disp_shards, init_shards)?
+  let out = MutList[(String, Bytes)].new()
+  out.push(("${prog_cls}.class", main_bytes))
+  fn_classes.for_each(e => out.push(e))
+  disp_classes.for_each(e => out.push(e))
+  init_classes.for_each(e => out.push(e))
+  .Ok(out.snapshot())
+}

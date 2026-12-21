@@ -1,0 +1,182 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_compile
+
+import module ir.ir_validate as validate
+import module jvm.jvm_bytes as jb
+import module jvm.jvm_emit as emit
+
+// Public JVM backend API: emits standard Java 8 (.class / .jar) artifacts from
+// sealed `ir_validate.Verified` programs and executes them via `java`.
+
+fn windows() -> Bool / IO = io.platform().0 == "windows"
+
+fn is_file(path: String) -> Bool / IO = match io.metadata(path) {
+  .Ok(("file", _)) => true,
+  _ => false
+}
+
+fn is_dir(path: String) -> Bool / IO = match io.metadata(path) {
+  .Ok(("dir", _)) => true,
+  _ => false
+}
+
+fn env_val(key: String) -> String / IO = match io.get_env(key) {
+  .Ok(.Some(v)) => v,
+  _ => ""
+}
+
+fn parent(path: String, win: Bool) -> String / {} {
+  let raw = path.bytes()
+  let mut stop = raw.len
+  while stop > 1 && (raw[stop - 1] == 47 || (win && raw[stop - 1] == 92)) { stop = stop - 1 }
+  let mut i = stop
+  while i > 0 {
+    let b = raw[i - 1]
+    if b == 47 || (win && b == 92) {
+      let cut = if i == 1 || (win && i == 3 && raw[1] == 58) { i } else { i - 1 }
+      return match raw[0..<cut].to_string() { .Ok(s) => s, .Err(_) => path }
+    }
+    i = i - 1
+  }
+  path
+}
+
+fn runtime_upwards(start: String, win: Bool) -> Option[String] / IO {
+  let mut dir = start
+  let mut depth = 0
+  while depth < 8 {
+    let cand = dir.concat("/runtime/jvm")
+    if is_file(cand.concat("/KeelRt.class")) { return .Some(cand) }
+    let next = parent(dir, win)
+    if next == dir { break }
+    dir = next
+    depth = depth + 1
+  }
+  .None
+}
+
+pub fn default_runtime_dir() -> Result[String, String] / IO {
+  let win = windows()
+  let configured = env_val("KEEL_JVM_RUNTIME_DIR")
+  if configured != "" && is_file(configured.concat("/KeelRt.class")) { return .Ok(configured) }
+  if is_file("runtime/jvm/KeelRt.class") { return .Ok("runtime/jvm") }
+  match io.current_dir() {
+    .Ok(cwd) => match runtime_upwards(cwd, win) { .Some(d) => return .Ok(d), .None => unit },
+    .Err(_) => unit
+  }
+  match io.executable_path() {
+    .Ok(exe) => match runtime_upwards(parent(exe, win), win) { .Some(d) => return .Ok(d), .None => unit },
+    .Err(_) => unit
+  }
+  .Err("JVM runtime directory not found (expected runtime/jvm/KeelRt.class or KEEL_JVM_RUNTIME_DIR)")
+}
+
+fn ends_with_class(name: String) -> Bool / {} {
+  let b = name.bytes()
+  b.len >= 6 && b[b.len - 6..<b.len] == b".class"
+}
+
+pub fn load_runtime_classes(rt_dir: String) -> Result[List[(String, Bytes)], String] / {IO, Mut} {
+  if !is_dir(rt_dir) {
+    return .Err("JVM runtime directory not found: ${rt_dir}")
+  }
+  let entries = io.read_dir(rt_dir)?
+  let out = MutList[(String, Bytes)].new()
+  let mut has_rt = false
+  let mut i = 0
+  while i < entries.len {
+    let name = entries[i]
+    if ends_with_class(name) {
+      let full = rt_dir.concat("/").concat(name)
+      let raw = io.read_file_bytes(full)?
+      if name == "KeelRt.class" { has_rt = true }
+      out.push((name, raw))
+    }
+    i = i + 1
+  }
+  if !has_rt {
+    return .Err("missing KeelRt.class in ${rt_dir}; run `javac --release 8 -g:none runtime/jvm/*.java`")
+  }
+  .Ok(out.snapshot())
+}
+
+pub fn compile_classes(v: validate.Verified) -> Result[List[(String, Bytes)], String] / Mut =
+  emit.emit_classes(v)
+
+pub fn compile_jar_with_rt(rt_dir: String, v: validate.Verified) -> Result[Bytes, String] / {IO, Mut} {
+  let prog_classes = emit.emit_classes(v)?
+  let rt_classes = load_runtime_classes(rt_dir)?
+  let all = MutList[(String, Bytes)].new()
+  rt_classes.for_each(e => all.push(e))
+  prog_classes.for_each(e => all.push(e))
+  .Ok(jb.write_jar("KeelProgram", all.snapshot()))
+}
+
+pub fn compile_jar(v: validate.Verified) -> Result[Bytes, String] / {IO, Mut} {
+  let rt_dir = default_runtime_dir()?
+  compile_jar_with_rt(rt_dir, v)
+}
+
+pub fn find_java() -> Result[String, String] / IO {
+  let win = windows()
+  let exe = if win { "java.exe" } else { "java" }
+  let jh = env_val("JAVA_HOME")
+  if jh != "" {
+    let cand = jh.concat("/bin/").concat(exe)
+    if is_file(cand) { return .Ok(cand) }
+  }
+  .Ok(exe)
+}
+
+pub fn run_jar(jar_path: String, args: List[String]) -> Result[Int, String] / IO {
+  let java_bin = find_java()?
+  let cmd_args = List[String].build { out =>
+    out.push("-jar")
+    out.push(jar_path)
+    args.for_each(a => out.push(a))
+  }
+  match io.run_with(java_bin, cmd_args, b"", [("KEEL_HOST_INHERIT_STDIN", .Some("1"))], .None, 0) {
+    .Err(e) => .Err("could not run ${java_bin}: ${e}"),
+    .Ok((code, stdout_b, stderr_b)) => {
+      if stdout_b.len > 0 { io.write_stdout_bytes(stdout_b)? }
+      if stderr_b.len > 0 {
+        match stderr_b.to_string() {
+          .Ok(s) => {
+            let sb = s.bytes()
+            let trimmed = if sb.len > 0 && sb[sb.len - 1] == 10 {
+              match sb[0..<sb.len - 1].to_string() { .Ok(t) => t, .Err(_) => s }
+            } else { s }
+            io.eprintln(trimmed)?
+          },
+          .Err(_) => unit
+        }
+      }
+      .Ok(code)
+    }
+  }
+}
+
+pub fn run_verified(v: validate.Verified, args: List[String]) -> Result[Int, String] / {IO, Mut} {
+  let jar_bytes = compile_jar(v)?
+  let tmp_base = env_val("TEMP")
+  let base = if tmp_base != "" { tmp_base } else {
+    let t2 = env_val("TMPDIR")
+    if t2 != "" { t2 } else { "." }
+  }
+  let mut attempt = 0
+  let mut jar_path = ""
+  while attempt < 64 {
+    let cand = "${base}/keel_jvm_${io.pid()}_${io.monotonic_ns()}_${attempt}.jar"
+    match io.create_file_excl(cand, jar_bytes) {
+      .Ok(_) => { jar_path = cand; break },
+      .Err("exists") => { attempt = attempt + 1 },
+      .Err(e) => return .Err("failed to create temp jar ${cand}: ${e}")
+    }
+  }
+  if jar_path == "" {
+    return .Err("failed to allocate unique temp jar under ${base}")
+  }
+  let res = run_jar(jar_path, args)
+  ignore(io.remove_file(jar_path))
+  res
+}
