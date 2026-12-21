@@ -2,6 +2,7 @@ package keel_compiler version "1.0.0"
 module ir.ir_opt
 
 import module ir.ir
+import module ir.ir_aegraph as aegraph
 import module ir.ir_rules as r
 import module ir.ir_text
 import module ir.ir_validate
@@ -9,16 +10,20 @@ import module support.float_fmt
 
 pub record Config(enabled: Bool, max_rounds: Int, enable_const_fold: Bool,
   enable_algebraic: Bool, enable_projection: Bool, enable_gvn: Bool,
-  enable_cfg_simplify: Bool, enable_dce: Bool)
+  enable_cfg_simplify: Bool, enable_dce: Bool, enable_egraph: Bool)
 
-pub fn default_config() -> Config / {} = Config(true, 4, true, true, true, true, true, true)
+pub fn default_config() -> Config / {} = Config(true, 4, true, true, true, true, true, true, false)
 pub fn disabled_config() -> Config / {} = default_config().copy(enabled = false)
+// Opt-in (`--opt-egraph`): the default pipeline plus the acyclic e-graph pass.
+pub fn egraph_config() -> Config / {} = default_config().copy(enable_egraph = true)
+// Per-instruction e-node cap for the e-graph rewrite saturation.
+const egraph_max_nodes: Int = 32
 
 pub record Stats(st_funcs_considered: Int, st_funcs_optimized: Int, st_const_folds: Int,
   st_algebraic_rewrites: Int, st_projection_forwards: Int, st_gvn_eliminations: Int,
-  st_cfg_simplifications: Int, st_dce_eliminations: Int, st_rounds: Int)
+  st_cfg_simplifications: Int, st_dce_eliminations: Int, st_rounds: Int, st_egraph_rewrites: Int)
 
-pub fn empty_stats() -> Stats / {} = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)
+pub fn empty_stats() -> Stats / {} = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 pub fn is_pure_func(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 &&
@@ -454,7 +459,7 @@ fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
 }
 
 record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], handlers: MutSet[Int],
-  idom: MutMap[Int, Int], children: MutMap[Int, List[Int]])
+  barrier: MutSet[Int], idom: MutMap[Int, Int], children: MutMap[Int, List[Int]])
 
 fn add[T](m: MutMap[Int, List[T]], key: Int, v: T) -> Unit / Mut {
   let vs: List[T] = match m.get(key) { .Some(xs) => xs, .None => [] }
@@ -519,7 +524,15 @@ fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
   let children = MutMap[Int, List[Int]].new()
   let ids = order.snapshot()
   ids.for_each(id => if id != f.entry { add(children, need(dom.get(id)), id) })
-  Cfg(blocks, ids, handlers, dom, children)
+  // A panic leaves its block midway, so dominance alone does not make a value
+  // available in a block reachable from a recover handler.
+  let barrier = MutSet[Int].new()
+  ids.for_each(id => if handlers.contains(id) { reach(blocks, barrier, id) })
+  Cfg(blocks, ids, handlers, barrier, dom, children)
+}
+
+fn reach(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => reach(blocks, seen, t)) }
 }
 
 fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
@@ -701,7 +714,9 @@ fn emit(p: Forward, out: MutList[ir.Instr], keys: MutList[String], raw: ir.Instr
 }
 
 // Roll back precisely the keys introduced by this block before visiting a sibling.
-fn visit_dom(p: Forward, id: Int) -> Unit / Mut {
+// Blocks reachable from a recover handler start with an empty value table.
+fn visit_dom(raw: Forward, id: Int) -> Unit / Mut {
+  let p = if raw.g.barrier.contains(id) { raw.copy(gvn = MutMap[String, Int].new()) } else { raw }
   let b = need(p.g.blocks.get(id))
   let keys = MutList[String].new()
   let out = MutList[ir.Instr].new()
@@ -855,6 +870,13 @@ fn dce(f: ir.Func, schemas: List[(String, ir.Schema)], st: MutList[Stats]) -> ir
   f.copy(blocks = bs)
 }
 
+fn egraph(st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
+  let g = analyze_cfg(f)
+  let (out, n) = aegraph.run(schemas, f, g.order, g.children, g.barrier, egraph_max_nodes)
+  if n > 0 { st.set(0, st[0].copy(st_egraph_rewrites = st[0].st_egraph_rewrites + n)) }
+  out
+}
+
 fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
   let mut cur = f
   let mut rounds = 0
@@ -862,6 +884,7 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
   let start = st[0]
   while changed && (rounds == 0 || rounds < c.max_rounds) {
     let before = st[0]
+    if c.enable_egraph { cur = egraph(st, schemas, cur) }
     if c.enable_const_fold || c.enable_algebraic || c.enable_projection || c.enable_gvn {
       cur = forward(c, st, schemas, cur)
     }

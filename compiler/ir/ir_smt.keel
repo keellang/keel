@@ -542,7 +542,7 @@ fn construct(c: Ctx, name: String, xs: List[String], ss: List[Sort]) -> Expr / M
   pure_expr(obj)
 }
 
-fn copy_record(c: Ctx, name: String, keys: List[String], xs: List[String], ss: List[Sort]) -> Expr / Mut {
+fn copy_record(c: Ctx, name: String, t: ir.IrTy, keys: List[String], xs: List[String], ss: List[Sort]) -> Expr / Mut {
   let names = keys.map(k => ident(k)).join("_")
   let sorts = List[Sort].build { out =>
     let mut j = 1
@@ -552,19 +552,50 @@ fn copy_record(c: Ctx, name: String, keys: List[String], xs: List[String], ss: L
     }
   }
   let ctor = "k_copy_${ident(name)}_${names}_${suffix(sorts)}"
-  let obj = bind(c, "cp", .Handle, uf(c, ctor, xs, ss, .Handle))
-  match opt.record_fields_opt(c.schemas, name) {
-    .Some(fs) => fs.for_each(f => {
-      let s = sort(f.field_ty)
-      let mut j = 0
-      while j < keys.len && keys[j] != f.field { j = j + 1 }
-      let v = if j < keys.len && ss[j + 1] == s { xs[j + 1] }
-        else { field(c, name, f.field, xs[0], s) }
-      equal(c, field(c, name, f.field, obj, s), v)
-    }),
-    .None => unit
+  let fs: List[ir.Field] = match opt.record_fields_opt(c.schemas, name) { .Some(xs) => xs, .None => [] }
+  let vals = MutList[String].new()
+  fs.for_each(f => {
+    let s = sort(f.field_ty)
+    let mut j = 0
+    while j < keys.len && keys[j] != f.field { j = j + 1 }
+    vals.push(if j < keys.len && ss[j + 1] == s { xs[j + 1] } else { field(c, name, f.field, xs[0], s) })
+  })
+  let term = match exact_record(c, t) {
+    .Some((_, rfs)) if rfs.len == vals.len => mk_record(c, name, rfs, vals.snapshot()),
+    _ => uf(c, ctor, xs, ss, .Handle)
+  }
+  let obj = bind(c, "cp", .Handle, term)
+  let mut j = 0
+  while j < fs.len {
+    equal(c, field(c, name, fs[j].field, obj, sort(fs[j].field_ty)), vals[j])
+    j = j + 1
   }
   pure_expr(obj)
+}
+
+// Non-generic records are immutable values without identity (`ref_eq` admits
+// only classes and Mut* types), so every such value equals the constructor
+// applied to its fields. Copies use that constructor and opaque record values
+// get the eta equation, which lets Z3 prove copy elision and rebuild forwarding.
+fn exact_record(c: Ctx, t: ir.IrTy) -> Option[(String, List[ir.Field])] / {} = match t {
+  .TNominal(n, args) if args.len == 0 => match r.assoc(c.schemas, n) {
+    .Some(.Record(fs)) => .Some((n, fs)), _ => .None
+  },
+  _ => .None
+}
+
+fn mk_record(c: Ctx, name: String, fs: List[ir.Field], xs: List[String]) -> String / Mut {
+  let ss = fs.map(f => sort(f.field_ty))
+  uf(c, "k_mk_rec_${ident(name)}_${suffix(ss)}", xs, ss, .Handle)
+}
+
+fn eta(c: Ctx, t: ir.IrTy, v: String) -> Unit / Mut = match exact_record(c, t) {
+  .Some((name, fs)) => {
+    let parts = MutList[String].new()
+    fs.for_each(f => parts.push(field(c, name, f.field, v, sort(f.field_ty))))
+    equal(c, v, mk_record(c, name, fs, parts.snapshot()))
+  },
+  .None => unit
 }
 
 fn opaque(c: Ctx, name: String, xs: List[String], ss: List[Sort], s: Sort, call: Bool) -> Expr / Mut {
@@ -606,7 +637,7 @@ fn encode_instr(c: Ctx, env: Env, i: ir.Instr) -> Expr / Mut {
     },
     .TupleGet(k) => pure_expr(project(c, "k_tuple_get_${k}_${tag(s)}", xs[0], s)),
     .Construct(n) => construct(c, n, xs, ss),
-    .Copy(ks) => copy_record(c, owner(env, i.args[0], "anon"), ks, xs, ss),
+    .Copy(ks) => copy_record(c, owner(env, i.args[0], "anon"), need(env.types.get(i.args[0])), ks, xs, ss),
     .FieldGet(k) => pure_expr(field(c, owner(env, i.args[0], "builtin"), k, xs[0], s)),
     .Variant(n, t) => pure_expr(variant(c, "var", n, t, xs, ss)),
     .TagIs(t) => pure_expr(project(c, "k_tag_is_${ident(t)}", xs[0], .Boolean)),
@@ -766,6 +797,7 @@ fn encode_block(p: Flow, b: ir.Block, iter: Int, inputs: List[String]) -> Unit /
     let expr = encode_instr(p.c, p.env, i)
     let sym = bind(p.c, "v", sort(i.ty), expr.value)
     ignore(p.env.values.insert(i.dst, sym))
+    match i.op { .Construct(_) => unit, .Copy(_) => unit, _ => eta(p.c, i.ty, sym) }
     match expr.failure {
       .None => unit,
       .Some((cond, pt)) => {
@@ -875,7 +907,11 @@ fn build_mode(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: 
   collect(c, src)
   collect(c, dst)
   let inputs = MutList[String].new()
-  src.params.for_each(t => inputs.push(declare(c, "in_arg_${inputs.len}", sort(t))))
+  src.params.for_each(t => {
+    let v = declare(c, "in_arg_${inputs.len}", sort(t))
+    eta(c, t, v)
+    inputs.push(v)
+  })
   let a = encode_func(c, "src", bound, inputs.snapshot(), src)
   let b = encode_func(c, "dst", bound, inputs.snapshot(), dst)
   distinct_lits(c, "str_lit", c.strings.len)

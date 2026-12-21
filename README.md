@@ -92,7 +92,7 @@ node runtime/keel_wasm_host.mjs e2e.wasm
 KEEL_RT_PROFILE=trace.json ./e2e
 ```
 
-Release builds (`--release`) enable `-O2` and pure `/ {}` IR optimizations re-sealed by `Ir_validate.verify`; use `--verify-opt` for Z3 SMT-LIB2 translation validation. Native builds support DWARF 4 (`-g`), panic traces (`KEEL_RT_BACKTRACE=0|1`), and profiling (`KEEL_RT_PROFILE=<path|-|fd:N>`).
+Release builds (`--release`) enable `-O2` and pure `/ {}` IR optimizations re-sealed by `Ir_validate.verify`; use `--verify-opt` for Z3 SMT-LIB2 translation validation and the experimental `--opt-egraph` for the opt-in acyclic e-graph pass (legacy flag mode). Native builds support DWARF 4 (`-g`), panic traces (`KEEL_RT_BACKTRACE=0|1`), and profiling (`KEEL_RT_PROFILE=<path|-|fd:N>`).
 
 ### Package & Library Workflow
 
