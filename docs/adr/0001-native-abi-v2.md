@@ -1,6 +1,6 @@
 # ADR-0001: Native/LLVM Runtime ABI v2 (`KEEL_NATIVE_ABI_VERSION 2`) — Inline Nursery Fast Paths & Unboxed Numeric Arrays
 
-- **Status**: Proposed (Awaiting Explicit Approval to Open ABI v2 Solo Window)
+- **Status**: Accepted — Option A (Approved 2026-12-21; Wave 1–3 merged on `main` at `e79a521`)
 - **Date**: 2026-12-21
 - **Tracking Item**: Post-1.0 Research Backlog `#8` (`exp/unboxed-arrays-inline-nursery`, [docs/roadmap.md](../roadmap.md))
 - **Governing Contracts**: `INV-030`, `INV-048`, `INV-049`, `INV-054` ([docs/invariants.md](../invariants.md)); [proofs/TCB.md](../../proofs/TCB.md)
@@ -101,7 +101,7 @@ For compile-time-constant 8-byte-aligned allocation size `S` (`24 <= S <= 1024`,
    - Store tagged `KeelVal { KEEL_VAL_OBJ, ptrtoint(cur) }` into the destination frame slot.
 5. **Cold slow branch (`unlikely`)**:
    - Call `declare ptr @keel_rt_alloc_young_slow(ptr %rt, i32 %kind, iN %size)` (where `size` is already 8-byte aligned).
-   - `keel_rt_alloc_young_slow` syncs `rt->nursery_used = (size_t)(rt->hdr.nursery_cur - rt->nursery_base)`, invokes `keel_gc_alloc_young(rt, kind, size)`, updates `rt->hdr.nursery_cur` (and `rt->hdr.nursery_limit` per fast/slow mode), and returns the zeroed `KeelObjHdr *`.
+   - `keel_rt_alloc_young_slow` invokes `keel_gc_alloc_young(rt, kind, size)` (which derives `used = (size_t)(rt->hdr.nursery_cur - rt->nursery_base)` on demand with no duplicate `rt->nursery_used` field), refreshes `rt->hdr.nursery_cur` / `rt->hdr.nursery_limit` per fast/slow mode, and returns the zeroed `KeelObjHdr *`.
    - **Rooting invariant**: All source operands live in `frame->slots` (already GC-rooted) and MUST be re-loaded from `frame->slots` after `@keel_rt_alloc_young_slow` returns, because the slow path may have triggered a minor GC and evacuated young operands!
 
 #### Decision: `keel_gc_core.{h,c}` Arena Representation (Option A vs Option B)
@@ -115,7 +115,7 @@ Two choices exist for how `KeelRtHeader` relates to `KeelGcCoreArena` (`runtime/
 | Runtime sync cost | 1 subtraction (`used = (size_t)(cur - base)`) only on slow path / minor GC entry (never on fast path) | Zero conversion |
 | Pointer-provenance risk in CompCert | Zero (stays purely integer offsets in verified C core) | Requires `Ptrofs` pointer-difference bounds in VST |
 
-**Decision**: Adopt **Option A** for ABI v2. `keel_gc_core.{h,c}` remains completely untouched and 100% covered by the existing 24 `FV-3b` theorems. `keel_gc.c` owns the 1-line bridge between `rt->hdr.nursery_cur` and `rt->nursery_used` at C slow-path and `keel_gc_minor_only` boundaries.
+**Decision (Accepted)**: Adopt **Option A** for ABI v2 and remove the duplicate `rt->nursery_used` field from `struct KeelRt`. `keel_gc_core.{h,c}` remains completely untouched and 100% covered by the existing 24 `FV-3b` theorems. `rt->hdr.nursery_cur` is the single live bump-pointer source of truth in `struct KeelRt`, and `keel_gc.c` constructs a temporary `KeelGcCoreArena { rt->nursery_base, rt->nursery_cap, (size_t)(rt->hdr.nursery_cur - rt->nursery_base) }` at C slow-path and `keel_gc_minor_only` boundaries so pointer and offset state can never drift. Option B is recorded as a rejected alternative (avoiding unnecessary `FV-3b` / CompCert `Ptrofs` churn).
 
 ---
 
@@ -225,7 +225,7 @@ Because ABI v2 changes `KEEL_NATIVE_ABI_VERSION` (`1 -> 2`), the Stage 1 bootstr
 ## 6. Sequencing, Benchmarks & Rollback
 
 ### Sequencing
-1. **Prerequisite**: Merge the verified Wave 1–3 ABI v1 branches (`fix/win-run-native-hang`, `feat/lsp-inlay-lint-release`, `exp/aegraph-opt`, `exp/proof-hints-opt`, `exp/fip-reuse`, followed by the runtime/LLVM batch `exp/disentangled-par`, `exp/scoped-stack-arena`, `exp/portable-simd-unboxed`, `exp/portable-simd`) first, so ABI v2 branches from a clean post-Wave-3 `main` with zero rebase conflicts in `keel_gc.c`, `keel_ops.c`, `keel_rt_internal.h`, and `llvm_emit.keel`.
+1. **Prerequisite (Complete)**: All Wave 1–3 ABI v1 PRs (#5–#8, #10–#13: `fix/win-run-native-hang`, `feat/lsp-inlay-lint-release`, `exp/aegraph-opt`, `exp/proof-hints-opt`, `exp/fip-reuse`, `exp/disentangled-par`, `exp/scoped-stack-arena`, `exp/portable-simd`) are merged on `main` (`e79a521`), so ABI v2 branches cleanly with zero rebase conflicts in `keel_gc.c`, `keel_ops.c`, `keel_rt_internal.h`, and `llvm_emit.keel`.
 2. **Solo Window Execution**: Implement `#8 exp/unboxed-arrays-inline-nursery` in one isolated worktree with WSL2 `proofs/` verification active throughout.
 
 ### Quantitative Acceptance Targets (`keel-benchmarks`)
