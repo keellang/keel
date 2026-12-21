@@ -1415,13 +1415,21 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .Construct(name) => unbox_rt_call(e, plan, regs, bail_edges, "construct", dst, dty, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}", .None),
     .FieldGet(field) => unbox_rt_call(e, plan, regs, bail_edges, "field_get", dst, dty, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}", .None),
     .FieldSet(field) => unbox_rt_call(e, plan, regs, bail_edges, "field_set", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}, ptr ${meta.intern_string(e.m, field)}, i32 ${span}", .None),
-    .Copy(names) => {
-      let fields = meta.intern_str_array(e.m, names)
-      unbox_rt_call(e, plan, regs, bail_edges, "copy", dst, dty, ", i32 ${a[0]}, ptr ${fields}${slots(e, a[1..<a.len])}", .None)
+    .Copy(names) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
+      .Some(.ReuseCopy(src_slot, field_indices, dead_slots)) =>
+        emit_reuse_copy(e, dst, src_slot, a[1..<a.len], field_indices, dead_slots),
+      _ => {
+        let fields = meta.intern_str_array(e.m, names)
+        unbox_rt_call(e, plan, regs, bail_edges, "copy", dst, dty, ", i32 ${a[0]}, ptr ${fields}${slots(e, a[1..<a.len])}", .None)
+      }
     },
-    .Variant(owner, tag) => {
-      let owner_sym = meta.intern_string(e.m, owner)
-      unbox_rt_call(e, plan, regs, bail_edges, "variant", dst, dty, ", ptr ${owner_sym}${named_args(e, tag, a)}", .None)
+    .Variant(owner, tag) => match e.reuse_sites.get((e.cur_block, e.cur_idx)) {
+      .Some(.ReuseVariant(src_slot, exact_old_arity, dead_slots)) =>
+        emit_reuse_variant(e, dst, src_slot, owner, tag, a, exact_old_arity, dead_slots),
+      _ => {
+        let owner_sym = meta.intern_string(e.m, owner)
+        unbox_rt_call(e, plan, regs, bail_edges, "variant", dst, dty, ", ptr ${owner_sym}${named_args(e, tag, a)}", .None)
+      }
     },
     .TagIs(tag) => unbox_rt_call(e, plan, regs, bail_edges, "tag_is", dst, dty, ", i32 ${a[0]}, ptr ${meta.intern_string(e.m, tag)}", .None),
     .Payload(i) => unbox_rt_call(e, plan, regs, bail_edges, "payload", dst, dty, ", i32 ${a[0]}, i32 ${i}", .None),
@@ -1551,11 +1559,13 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
+    e.cur_block = b.label
     e.body.push("ubb_${b.label}:\n")
     let regs = MutMap[Int, String].new()
     let cell_regs = MutMap[Int, String].new()
     let mut ii = 0
     while ii < b.code.len {
+      e.cur_idx = ii
       emit_unbox_instr(e, plan, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
       ii = ii + 1
     }
@@ -1613,12 +1623,11 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
   let (resume_pcs, total_next_pc) = unbox.plan_resume_pcs(f, st, ctfe_reachable)
   let plan = unbox.plan_func_unbox(f, st, ctfe_reachable, has_dbg, fast_fns, resume_pcs)
   let entry = match blks.get(f.entry) { .Some(b) => b, .None => panic("missing entry block in ${f.name}") }
-  let empty_reuse = reuse.empty_plan().sites
 
   match plan.mode {
     .InPlaceUnbox => {
       let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                      resolver, .None, "", false, fast_fns, empty_reuse, 0, 0, false)
+                      resolver, .None, "", false, fast_fns, reuse_plan.sites, 0, 0, false)
       emit_unbox_blocks(e, f, plan, entry)
       let fn_out = MutList[String].new()
       fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1635,7 +1644,7 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
       fn_out.push(e.body.snapshot().join(""))
       fn_out.push("}\n\n")
       out.push(fn_out.snapshot().join(""))
-      return (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), false)
+      return (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), e.used_reuse)
     },
     _ => unit
   }
@@ -1705,11 +1714,13 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
   fn_out.push(e.body.snapshot().join(""))
   fn_out.push("}\n\n")
   out.push(fn_out.snapshot().join(""))
+  let mut used_reuse = e.used_reuse
   match plan.mode {
     .CompanionUnbox(_) => {
       let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, MutList[String].new(), 0,
-                       resolver, .None, "", false, fast_fns, empty_reuse, 0, 0, false)
+                       resolver, .None, "", false, fast_fns, reuse_plan.sites, 0, 0, false)
       emit_unbox_blocks(ue, f, plan, entry)
+      if ue.used_reuse { used_reuse = true }
       let u_out = MutList[String].new()
       u_out.push("define internal fastcc i32 @${unbox_sym}(ptr %rt, ptr %frame) {\nentry:\n")
       match resolver {
@@ -1725,7 +1736,7 @@ pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta
     _ => unit
   }
 
-  (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), e.used_reuse)
+  (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), used_reuse)
 }
 
 pub fn emit_func_with_fast(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
