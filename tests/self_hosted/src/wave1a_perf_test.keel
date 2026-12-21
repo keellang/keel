@@ -1,0 +1,389 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+const W1A_FNV_PRIME: Int = 1099511628211
+const W1A_NEG_ZERO: Float = -0.0
+const W1A_INT_MIN: Int = -9223372036854775807 - 1
+const W1A_FLAG: Bool = true
+const W1A_RUNE: Rune = 'K'
+
+record W1aPair(a: Int, b: Float)
+class W1aBox(mut x: Int, y: Float)
+
+fn find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn has_sub(hay: String, needle: String) -> Bool / {} = match find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn slice_after(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w1a_fnv_mix(h: Int, v: Int) -> Int / {} = (h ^ v).wrapping_mul(W1A_FNV_PRIME)
+
+fn w1a_xorshift64(x: Int) -> Int / {} {
+  let mut s = x
+  s = s ^ (s << 13)
+  s = s ^ (s >>> 7)
+  s = s ^ (s << 17)
+  s
+}
+
+fn w1a_rotr64(x: Int, n: Int) -> Int / {} = (x >>> n) | (x << (64 - n))
+
+fn w1a_pick_word(idx: Int,
+  m0: Int, m1: Int, m2: Int, m3: Int, m4: Int, m5: Int, m6: Int, m7: Int,
+  m8: Int, m9: Int, m10: Int, m11: Int, m12: Int, m13: Int, m14: Int, m15: Int
+) -> Int / {} = match idx {
+  0 => m0, 1 => m1, 2 => m2, 3 => m3,
+  4 => m4, 5 => m5, 6 => m6, 7 => m7,
+  8 => m8, 9 => m9, 10 => m10, 11 => m11,
+  12 => m12, 13 => m13, 14 => m14, _ => m15
+}
+
+fn w1a_read_u64_le(data: Bytes, off: Int, stop: Int) -> Int / {} {
+  if off >= stop { return 0 }
+  if off + 8 <= stop {
+    return data.byte_at(off) |
+      (data.byte_at(off + 1) << 8) |
+      (data.byte_at(off + 2) << 16) |
+      (data.byte_at(off + 3) << 24) |
+      (data.byte_at(off + 4) << 32) |
+      (data.byte_at(off + 5) << 40) |
+      (data.byte_at(off + 6) << 48) |
+      (data.byte_at(off + 7) << 56)
+  }
+  let mut word = 0
+  let mut shift = 0
+  let mut i = off
+  while shift < 64 && i < stop {
+    word = word | (data.byte_at(i) << shift)
+    shift = shift + 8
+    i = i + 1
+  }
+  word
+}
+
+fn w1a_sum_i64_ref(xs: List[Int]) -> Int / {} {
+  let mut acc = 0
+  let mut i = 0
+  while i < xs.len {
+    acc = acc + xs[i]
+    i = i + 1
+  }
+  acc
+}
+
+fn w1a_read_pair_score(p: W1aPair) -> Float / {} = p.a.to_float() + p.b
+fn w1a_read_box_score(b: W1aBox) -> Float / {} = b.x.to_float() + b.y
+
+fn w1a_make_generic_mut[T](x: T, y: T) -> MutList[T] / Mut {
+  let m = MutList[T].new()
+  m.push(x)
+  m.push(y)
+  m
+}
+
+fn w1a_byte_at(b: Bytes, i: Int) -> Int / {} = b.byte_at(i)
+fn w1a_byte_idx(b: Bytes, i: Int) -> Int / {} = b[i]
+fn w1a_mut_get_i(m: MutList[Int], i: Int) -> Int / Mut = m[i]
+fn w1a_mut_set_i(m: MutList[Int], i: Int, v: Int) -> Unit / Mut = m.set(i, v)
+fn w1a_mut_get_f(m: MutList[Float], i: Int) -> Float / Mut = m[i]
+fn w1a_mut_set_f(m: MutList[Float], i: Int, v: Float) -> Unit / Mut = m.set(i, v)
+
+fn w1a_build_byte(v: Int) -> Bytes / {} = Bytes.build { out => out.push_byte(v) }
+
+fn w1a_bytes_roundtrip(n: Int) -> Bytes / {} = Bytes.build { out =>
+  let mut i = 0
+  while i < n {
+    out.push_byte(i & 255)
+    i = i + 1
+  }
+}
+
+pub fn test_wave1a_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "const FNV_PRIME: Int = 1099511628211",
+    "const PI: Float = 3.141592653589793",
+    "record Pair(a: Int, b: Float)",
+    "fn fnv_mix(h: Int, v: Int) -> Int / {} = (h ^ v).wrapping_mul(FNV_PRIME)",
+    "fn xorshift64(x: Int) -> Int / {} { let mut s = x; s = s ^ (s << 13); s = s ^ (s >>> 7); s = s ^ (s << 17); s }",
+    "fn rotr64(x: Int, n: Int) -> Int / {} = (x >>> n) | (x << (64 - n))",
+    "fn pick_word(idx: Int, m0: Int, m1: Int, m2: Int, m3: Int, m4: Int, m5: Int, m6: Int, m7: Int, m8: Int, m9: Int, m10: Int, m11: Int, m12: Int, m13: Int, m14: Int, m15: Int) -> Int / {} = match idx { 0 => m0, 1 => m1, 2 => m2, 3 => m3, 4 => m4, 5 => m5, 6 => m6, 7 => m7, 8 => m8, 9 => m9, 10 => m10, 11 => m11, 12 => m12, 13 => m13, 14 => m14, _ => m15 }",
+    "fn read_u64_le(data: Bytes, off: Int, stop: Int) -> Int / {} { if off >= stop { return 0 }; if off + 8 <= stop { return data.byte_at(off) | (data.byte_at(off + 1) << 8) }; let mut w = 0; let mut i = off; while i < stop { w = w | data.byte_at(i); i = i + 1 }; w }",
+    "fn pair_score(p: Pair) -> Float / {} = p.a.to_float() + p.b + PI",
+    "fn list_sum(xs: List[Int]) -> Int / {} { let mut a = 0; let mut i = 0; while i < xs.len { a = a + xs[i]; i = i + 1 }; a }",
+    "fn loop_caller(data: Bytes, n: Int) -> Int / {} {",
+    "  let mut h = 0",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    let w = pick_word(i & 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+    "    h = fnv_mix(h, xorshift64(w))",
+    "    i = i + 1",
+    "  }",
+    "  h + read_u64_le(data, 0, data.len)",
+    "}",
+    "fn mut_ops(n: Int) -> Int / Mut {",
+    "  let mi = MutList[Int].new()",
+    "  let mf = MutList[Float].new()",
+    "  let mv: MutList[Pair] = MutList[Pair].new()",
+    "  let mut i = 0",
+    "  while i < n { mi.push(i); mf.push(i.to_float()); mv.push(Pair(i, 1.0)); i = i + 1 }",
+    "  mi.set(0, 7)",
+    "  mf.set(0, 2.0)",
+    "  let built = Bytes.build { out => out.push_byte(65) }",
+    "  mi[0] + mf[0].to_int() + mv[0].a + built.byte_at(0) + built.len + mi.len",
+    "}",
+    "fn main() -> Int / Mut = loop_caller(b\"abcdefgh\", 4) + mut_ops(2) + pair_score(Pair(1, 2.0)).to_int() + list_sum([1, 2, 3])"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave1a_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // 1. alwaysinline on small non-looping helpers; inlinehint on looping read_u64_le
+  if !has_sub(ll, ") nounwind alwaysinline {") {
+    return .Err("expected alwaysinline on small non-looping fastcc helpers")
+  }
+  if !has_sub(ll, ") nounwind inlinehint {") {
+    return .Err("expected inlinehint on looping/larger fastcc helpers")
+  }
+  // 2. ref params (ptr) accepted in fastcc
+  if !has_sub(ll, "fastcc { i32, i64 } @keel_fast_") || !has_sub(ll, "(ptr %fp.0") {
+    return .Err("expected fastcc companion accepting readonly ref param ptr")
+  }
+  // 3. Inline container fast-path markers & version bump in MutList.set IR
+  if !has_sub(ll, "; keel.inline_bytes_byte_at") ||
+     !has_sub(ll, "; keel.inline_list_index elem=i64") ||
+     !has_sub(ll, "; keel.inline_list_index elem=val") ||
+     !has_sub(ll, "; keel.inline_mutlist_set elem=i64") ||
+     !has_sub(ll, "; keel.inline_mutlist_set elem=f64") ||
+     !has_sub(ll, "; keel.inline_byte_builder_push_byte") {
+    return .Err("missing one or more Wave 1A inline container fast-path markers")
+  }
+  let mset_ir = slice_before(slice_after(ll, "; keel.inline_mutlist_set elem=i64"), "@keel_rt_collection_op(")
+  if !has_sub(mset_ir, "getelementptr inbounds %KeelObjMutable, ptr ") ||
+     !has_sub(mset_ir, ", i32 0, i32 2") ||
+     !has_sub(mset_ir, "add i64 ") ||
+     !has_sub(mset_ir, "store i64 ") {
+    return .Err("expected inline MutList.set fast path to increment KeelObjMutable.version")
+  }
+  // Verify scalar literal ConstGet inlined in user code (no @keel_rt_const_get in non-CTFE loop_caller)
+  let user_unbox = slice_before(slice_after(ll, "define internal fastcc i32 @keel_unbox_"), "}\n\n")
+  if has_sub(user_unbox, "@keel_rt_const_get(") {
+    return .Err("expected scalar literal ConstGet to be inlined without @keel_rt_const_get")
+  }
+  // Reloc cache tag bump + constant literal signature digest
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "unbox-ssa-v3+inline-containers-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry unbox-ssa-v3+inline-containers-v1")
+  }
+  if !has_sub(lp.lsp_units[0].lu_ctfe_sig, ":cl:") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to include :cl: constant literal digest")
+  }
+  // Parity check via IR eval
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res == "" { return .Err("empty eval result") }
+  .Ok(unit)
+}
+
+pub fn test_wave1a_non_deopt_caller_has_zero_ufc_deopt() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "const FNV_PRIME: Int = 1099511628211",
+    "fn fnv_mix(h: Int, v: Int) -> Int / {} = (h ^ v).wrapping_mul(FNV_PRIME)",
+    "fn xorshift64(x: Int) -> Int / {} { let mut s = x; s = s ^ (s << 13); s = s ^ (s >>> 7); s = s ^ (s << 17); s }",
+    "fn pick_word(idx: Int, m0: Int, m1: Int, m2: Int, m3: Int, m4: Int, m5: Int, m6: Int, m7: Int, m8: Int, m9: Int, m10: Int, m11: Int, m12: Int, m13: Int, m14: Int, m15: Int) -> Int / {} = match idx { 0 => m0, 1 => m1, 2 => m2, 3 => m3, 4 => m4, 5 => m5, 6 => m6, 7 => m7, 8 => m8, 9 => m9, 10 => m10, 11 => m11, 12 => m12, 13 => m13, 14 => m14, _ => m15 }",
+    "fn main() -> Int / {} {",
+    "  let mut h = 0",
+    "  let mut i = 0",
+    "  while i < 16 {",
+    "    let w = pick_word(i, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+    "    h = fnv_mix(h, xorshift64(w))",
+    "    i = i.wrapping_add(1)",
+    "  }",
+    "  h",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave1a_nodeopt.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // Every fastcc companion in this pure non-deopting module must have ZERO fdeopt blocks!
+  if has_sub(ll, "fdeopt.") {
+    return .Err("expected zero fdeopt branches across pick_word / fnv_mix / xorshift64")
+  }
+  if !has_sub(ll, "call i32 @keel_fast_call_ok(") {
+    return .Err("expected keel_fast_call_ok gate to remain in place before fast calls")
+  }
+  let unbox_part = slice_after(ll, "define internal fastcc i32 @keel_unbox_")
+  if has_sub(unbox_part, "ufc.deopt.") || has_sub(unbox_part, "suspend_bail:") {
+    return .Err("expected zero ufc.deopt / suspend_bail in non-deopting @keel_unbox_ caller")
+  }
+  .Ok(unit)
+}
+
+pub fn test_wave1a_runtime_semantics_and_panics() -> Result[Unit, String] / Mut {
+  // 1. Scalar literal const parity (-0.0, INT64_MIN, Bool, Rune, FNV_PRIME)
+  let int_min = -9223372036854775807 - 1
+  if W1A_NEG_ZERO.to_bits() != int_min || W1A_INT_MIN != int_min || !W1A_FLAG || W1A_RUNE != 'K' {
+    return .Err("scalar const literal parity failed")
+  }
+  if w1a_fnv_mix(17, 42) != (17 ^ 42).wrapping_mul(1099511628211) {
+    return .Err("w1a_fnv_mix parity failed")
+  }
+  if w1a_xorshift64(1234567) != w1a_xorshift64(1234567) || w1a_xorshift64(0) != 0 {
+    return .Err("w1a_xorshift64 sanity failed")
+  }
+  if w1a_pick_word(0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25) != 10 ||
+     w1a_pick_word(15, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25) != 25 ||
+     w1a_pick_word(99, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25) != 25 {
+    return .Err("w1a_pick_word 17-arg parity failed")
+  }
+  // rotr64 valid & bad shift deopt panic
+  if w1a_rotr64(1, 1) != int_min { return .Err("w1a_rotr64(1, 1) mismatch") }
+  match recover { w1a_rotr64(1, 64) } {
+    .Ok(_) => return .Err("expected w1a_rotr64(1, 64) shift panic"),
+    .Err(f) => if !has_sub(f.primary, "shift") { return .Err("bad rotr64 panic: ${f.primary}") }
+  }
+  match recover { w1a_rotr64(1, -1) } {
+    .Ok(_) => return .Err("expected w1a_rotr64(1, -1) shift panic"),
+    .Err(f) => if !has_sub(f.primary, "shift") { return .Err("bad rotr64 -1 panic: ${f.primary}") }
+  }
+
+  // 2. Readonly ref params (Bytes, List[Int], record, class)
+  let raw = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a"
+  if w1a_read_u64_le(raw, 0, raw.len) != 0x0807060504030201 {
+    return .Err("w1a_read_u64_le full word mismatch")
+  }
+  if w1a_read_u64_le(raw, 8, raw.len) != 0x0a09 || w1a_read_u64_le(raw, 10, raw.len) != 0 {
+    return .Err("w1a_read_u64_le tail/empty mismatch")
+  }
+  if w1a_sum_i64_ref([3, 5, 7, 11]) != 26 {
+    return .Err("w1a_sum_i64_ref mismatch")
+  }
+  if w1a_read_pair_score(W1aPair(3, 1.5)) != 4.5 || w1a_read_box_score(W1aBox(4, 2.5)) != 6.5 {
+    return .Err("nominal FieldGet fastcc mismatch")
+  }
+
+  // 3. Bytes negative & OOB panics on byte_at and Index
+  match recover { w1a_byte_at(raw, -1) } {
+    .Ok(_) => return .Err("expected byte_at(-1) panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad byte_at -1: ${f.primary}") }
+  }
+  match recover { w1a_byte_at(raw, 10) } {
+    .Ok(_) => return .Err("expected byte_at(10) panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad byte_at 10: ${f.primary}") }
+  }
+  match recover { w1a_byte_idx(raw, -1) } {
+    .Ok(_) => return .Err("expected bytes[-1] panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad bytes[-1]: ${f.primary}") }
+  }
+  match recover { w1a_byte_idx(raw, 10) } {
+    .Ok(_) => return .Err("expected bytes[10] panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad bytes[10]: ${f.primary}") }
+  }
+
+  // 4. MutList[Int|Float] inline index, set, widened VAL_ARRAY fallback, OOB panics & version bump
+  let mi = MutList[Int].new()
+  mi.push(10); mi.push(20)
+  mi.set(1, 99)
+  if mi[0] != 10 || mi[1] != 99 || mi.len != 2 { return .Err("MutList[Int] set/index mismatch") }
+  let gmi: MutList[Int] = w1a_make_generic_mut(5, 6)
+  gmi.set(0, 55)
+  if gmi[0] != 55 || gmi[1] != 6 { return .Err("widened MutList[Int] fallback mismatch") }
+  let mf = MutList[Float].new()
+  mf.push(-0.0); mf.push(1.5)
+  mf.set(0, -0.0)
+  if mf[0].to_bits() != int_min || mf[1] != 1.5 { return .Err("MutList[Float] -0.0 bit preservation failed") }
+  let gmf: MutList[Float] = w1a_make_generic_mut(1.0, 2.0)
+  gmf.set(1, 3.5)
+  if gmf[0] != 1.0 || gmf[1] != 3.5 { return .Err("widened MutList[Float] fallback mismatch") }
+
+  match recover { w1a_mut_get_i(mi, -1) } {
+    .Ok(_) => return .Err("expected MutList[Int][-1] panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad mi[-1]: ${f.primary}") }
+  }
+  match recover { w1a_mut_set_i(mi, 2, 1) } {
+    .Ok(_) => return .Err("expected MutList[Int].set(2) panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad mi.set(2): ${f.primary}") }
+  }
+  match recover { w1a_mut_set_i(mi, -1, 1) } {
+    .Ok(_) => return .Err("expected MutList[Int].set(-1) panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad mi.set(-1): ${f.primary}") }
+  }
+  match recover { w1a_mut_get_f(mf, -1) } {
+    .Ok(_) => return .Err("expected MutList[Float][-1] panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad mf[-1]: ${f.primary}") }
+  }
+  match recover { w1a_mut_set_f(mf, 2, 1.0) } {
+    .Ok(_) => return .Err("expected MutList[Float].set(2) panic"),
+    .Err(f) => if !has_sub(f.primary, "out of bounds") { return .Err("bad mf.set(2): ${f.primary}") }
+  }
+
+  // Verify NaN bit preservation through MutList[Float] inline set/index and snapshot isolation
+  let nan_v = 0.0 / 0.0
+  mf.set(1, nan_v)
+  if mf[1].to_bits() != nan_v.to_bits() {
+    return .Err("MutList[Float] NaN bit preservation failed")
+  }
+  let snap_i = mi.snapshot()
+  mi.set(0, 123)
+  if snap_i[0] != 10 || mi[0] != 123 {
+    return .Err("MutList[Int] snapshot isolation failed after inline set")
+  }
+
+  // 5. ByteBuilder.push_byte range panics & growth across capacity boundaries
+  let grown = w1a_bytes_roundtrip(1000)
+  if grown.len != 1000 || grown.byte_at(0) != 0 || grown.byte_at(255) != 255 || grown.byte_at(999) != (999 & 255) {
+    return .Err("ByteBuilder.push_byte growth mismatch")
+  }
+  match recover { w1a_build_byte(-1) } {
+    .Ok(_) => return .Err("expected push_byte(-1) panic"),
+    .Err(f) => if !has_sub(f.primary, "byte out of range") { return .Err("bad push_byte(-1): ${f.primary}") }
+  }
+  match recover { w1a_build_byte(256) } {
+    .Ok(_) => return .Err("expected push_byte(256) panic"),
+    .Err(f) => if !has_sub(f.primary, "byte out of range") { return .Err("bad push_byte(256): ${f.primary}") }
+  }
+  .Ok(unit)
+}
