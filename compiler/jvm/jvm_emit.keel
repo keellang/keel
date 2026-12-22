@@ -7,6 +7,7 @@ import module ir.ir_validate as validate
 import module jvm.jvm_bytes as jb
 import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
+import module jvm.jvm_unbox as unbox
 
 // Direct JVM bytecode emitter (classfile major version 52 = Java 8).
 // Emits resumable step methods `public static int f<id>(KeelRt, KeelRt$Frame, int)`
@@ -253,9 +254,13 @@ fn push_bytes_literal(c: jc.Code, p: cp.Pool, raw: Bytes) -> Unit / Mut {
 
 fn collection_kind(t: ir.IrTy) -> Int / {} = match t {
   .TBytes => 0,
+  .TList(.TInt) => 7,
+  .TList(.TFloat) => 8,
   .TList(_) => 1,
   .TSet(_) => 2,
   .TMap(_, _) => 3,
+  .TMutList(.TInt) => 9,
+  .TMutList(.TFloat) => 10,
   .TMutList(_) => 4,
   .TMutSet(_) => 5,
   .TMutMap(_, _) => 6,
@@ -264,6 +269,8 @@ fn collection_kind(t: ir.IrTy) -> Int / {} = match t {
 
 fn builder_kind(t: ir.IrTy) -> Int / {} = match t {
   .TScopedMut(.TBytes) => 0,
+  .TScopedMut(.TList(.TInt)) => 5,
+  .TScopedMut(.TList(.TFloat)) => 6,
   .TScopedMut(.TList(_)) => 1,
   .TScopedMut(.TSet(_)) => 2,
   .TScopedMut(.TMap(_, _)) => 3,
@@ -318,7 +325,8 @@ fn emit_func(
   f: ir.Func,
   fn_id: Int,
   fn_ids: Map[String, Int],
-  mi: MetaIntern,
+  mi: unbox.SpanTable,
+  plan: unbox.UnboxPlan,
   p: cp.Pool,
   cls_name: String
 ) -> Result[jc.MethodDef, String] / Mut {
@@ -373,10 +381,13 @@ fn emit_func(
     bi = bi + 1
   }
 
-  // Method prologue: slots = frame.slots; tableswitch(pc)
+  // Method prologue: slots = frame.slots; fast-path entry bridge if eligible; tableswitch(pc)
   jc.aload(c, 1)
   jc.getfield(c, p, frame_cls, "slots", obj_arr_desc)
   jc.astore(c, 3)
+
+  let slow_lbl = next_label(lg)
+  unbox.emit_step_fast_bridge(c, p, f, fn_id, plan, slow_lbl, locals)
 
   let def_lbl = next_label(lg)
   jc.iload(c, 2)
@@ -393,7 +404,7 @@ fn emit_func(
     let mut ii = 0
     while ii < b.code.len {
       let ins = b.code[ii]
-      let span_id = intern_span(mi, ins.at)
+      let span_id = unbox.intern_span(mi, ins.at)
       let key = "${b.label}:${ii}"
       if is_step_op(ins.op) {
         let next_pc = match resume_state.get(key) { .Some(v) => v, .None => 0 }
@@ -742,7 +753,8 @@ fn emit_func(
   jc.invoke_static(c, p, rt_cls, "doUnreachable", "(LKeelRt;LKeelRt$Frame;I)I")
   jc.op(c, 172) // ireturn
 
-  jc.build_method(c, jc.acc_public | jc.acc_static, "f${fn_id}", step_desc, 16, 4)
+  let max_stk = if f.params.len * 2 + 8 > 16 { f.params.len * 2 + 8 } else { 16 }
+  jc.build_method(c, jc.acc_public | jc.acc_static, "f${fn_id}", step_desc, max_stk, 4)
 }
 
 fn schema_kind(s: ir.Schema) -> Int / {} = match ir.schema_body(s) {
@@ -762,7 +774,8 @@ fn schema_fields(s: ir.Schema) -> List[String] / {} = match ir.schema_body(s) {
 fn emit_chunk_classes(
   prog: ir.Program,
   fn_ids: Map[String, Int],
-  mi: MetaIntern
+  mi: unbox.SpanTable,
+  plan: unbox.UnboxPlan
 ) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
   let classes = MutList[(String, Bytes)].new()
   let fn_owner = MutList[String].new()
@@ -775,7 +788,7 @@ fn emit_chunk_classes(
     let mut count = 0
     while start + count < prog.functions.len && count < funcs_per_chunk {
       let fi = start + count
-      let m = emit_func(prog.functions[fi], fi, fn_ids, mi, p, cls_name)?
+      let m = emit_func(prog.functions[fi], fi, fn_ids, mi, plan, p, cls_name)?
       methods.push(m)
       fn_owner.push(cls_name)
       count = count + 1
@@ -793,7 +806,7 @@ fn emit_chunk_classes(
 fn emit_init_chunks(
   prog: ir.Program,
   fn_ids: Map[String, Int],
-  mi: MetaIntern
+  mi: unbox.SpanTable
 ) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
   let st = InitState(cp.create(), jc.code(), 0, 0, MutList[(String, Bytes)].new(), MutList[String].new())
 
@@ -1013,13 +1026,16 @@ pub fn emit_classes(v: validate.Verified) -> Result[List[(String, Bytes)], Strin
       i = i + 1
     }
   }
-  let mi = MetaIntern(MutMap[String, Int].new(), MutList[diag.Span].new())
-  let (fn_classes, fn_owner) = emit_chunk_classes(prog, fn_ids, mi)?
+  let mi = unbox.SpanTable(MutMap[String, Int].new(), MutList[diag.Span].new())
+  let plan = unbox.plan_program(prog, fn_ids)
+  let unbox_classes = unbox.emit_unbox_chunks(prog, fn_ids, plan, mi)?
+  let (fn_classes, fn_owner) = emit_chunk_classes(prog, fn_ids, mi, plan)?
   let (disp_classes, disp_shards) = emit_dispatch_shards(fn_owner)?
   let (init_classes, init_shards) = emit_init_chunks(prog, fn_ids, mi)?
   let main_bytes = emit_program_class(disp_shards, init_shards)?
   let out = MutList[(String, Bytes)].new()
   out.push(("${prog_cls}.class", main_bytes))
+  unbox_classes.for_each(e => out.push(e))
   fn_classes.for_each(e => out.push(e))
   disp_classes.for_each(e => out.push(e))
   init_classes.for_each(e => out.push(e))

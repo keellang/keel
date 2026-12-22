@@ -175,15 +175,160 @@ public final class KeelRt {
         final String owner;
         final String[] fieldNames;
         final Object[] fields;
+        long[] primBits;
+        byte[] primKinds;
         KClass(String owner, String[] fieldNames, Object[] fields) {
             this.owner = owner;
             this.fieldNames = fieldNames;
             this.fields = fields;
         }
+        Object getField(int i) {
+            if (primKinds != null) {
+                byte k = primKinds[i];
+                if (k == 1) return Long.valueOf(primBits[i]);
+                if (k == 2) return new KFloat(primBits[i]);
+            }
+            return fields[i];
+        }
+        long getFieldI64(int i) {
+            if (primKinds != null && primKinds[i] == 1) return primBits[i];
+            return ((Long) fields[i]).longValue();
+        }
+        double getFieldF64(int i) {
+            if (primKinds != null && primKinds[i] == 2) return Double.longBitsToDouble(primBits[i]);
+            return Double.longBitsToDouble(((KFloat) fields[i]).bits);
+        }
+        void setFieldObj(int i, Object v) {
+            if (primKinds != null) primKinds[i] = 0;
+            fields[i] = v;
+        }
+        void setFieldI64(int i, long v) {
+            if (primKinds == null) {
+                primBits = new long[fields.length];
+                primKinds = new byte[fields.length];
+            }
+            primBits[i] = v;
+            primKinds[i] = 1;
+            fields[i] = null;
+        }
+        void setFieldF64(int i, double v) {
+            if (primKinds == null) {
+                primBits = new long[fields.length];
+                primKinds = new byte[fields.length];
+            }
+            primBits[i] = Double.doubleToRawLongBits(v);
+            primKinds[i] = 2;
+            fields[i] = null;
+        }
     }
     static final class KList {
-        final ArrayList<Object> items;
-        KList(ArrayList<Object> items) { this.items = items; }
+        static final int KIND_OBJ = 0;
+        static final int KIND_I64 = 1;
+        static final int KIND_F64 = 2;
+        int kind;
+        ArrayList<Object> items;
+        long[] i64;
+        double[] f64;
+        int len;
+        KList(ArrayList<Object> items) {
+            this.kind = KIND_OBJ;
+            this.items = items;
+            this.len = items.size();
+        }
+        static KList newI64(int cap) {
+            KList l = new KList(KIND_I64);
+            l.i64 = new long[cap > 0 ? cap : 8];
+            return l;
+        }
+        static KList newF64(int cap) {
+            KList l = new KList(KIND_F64);
+            l.f64 = new double[cap > 0 ? cap : 8];
+            return l;
+        }
+        private KList(int kind) { this.kind = kind; }
+        int size() { return kind == KIND_OBJ ? items.size() : len; }
+        ArrayList<Object> boxed() {
+            if (kind == KIND_OBJ) return items;
+            ArrayList<Object> out = new ArrayList<Object>(len);
+            if (kind == KIND_I64) {
+                for (int i = 0; i < len; i++) out.add(Long.valueOf(i64[i]));
+                i64 = null;
+            } else {
+                for (int i = 0; i < len; i++) out.add(new KFloat(Double.doubleToRawLongBits(f64[i])));
+                f64 = null;
+            }
+            items = out;
+            kind = KIND_OBJ;
+            return out;
+        }
+        Object getObj(int idx) {
+            if (kind == KIND_OBJ) return items.get(idx);
+            if (kind == KIND_I64) return Long.valueOf(i64[idx]);
+            return new KFloat(Double.doubleToRawLongBits(f64[idx]));
+        }
+        long getI64(int idx) {
+            if (kind == KIND_I64) return i64[idx];
+            return ((Long) items.get(idx)).longValue();
+        }
+        double getF64(int idx) {
+            if (kind == KIND_F64) return f64[idx];
+            return Double.longBitsToDouble(((KFloat) items.get(idx)).bits);
+        }
+        void pushObj(Object v) {
+            if (kind == KIND_I64 && v instanceof Long) { pushI64(((Long) v).longValue()); return; }
+            if (kind == KIND_F64 && v instanceof KFloat) { pushF64(Double.longBitsToDouble(((KFloat) v).bits)); return; }
+            boxed().add(v);
+        }
+        void pushI64(long v) {
+            if (kind == KIND_I64) {
+                if (len == i64.length) i64 = Arrays.copyOf(i64, i64.length == 0 ? 8 : i64.length * 2);
+                i64[len++] = v;
+                return;
+            }
+            boxed().add(Long.valueOf(v));
+        }
+        void pushF64(double v) {
+            if (kind == KIND_F64) {
+                if (len == f64.length) f64 = Arrays.copyOf(f64, f64.length == 0 ? 8 : f64.length * 2);
+                f64[len++] = v;
+                return;
+            }
+            boxed().add(new KFloat(Double.doubleToRawLongBits(v)));
+        }
+        void setObj(int idx, Object v) {
+            if (kind == KIND_I64 && v instanceof Long) { i64[idx] = ((Long) v).longValue(); return; }
+            if (kind == KIND_F64 && v instanceof KFloat) { f64[idx] = Double.longBitsToDouble(((KFloat) v).bits); return; }
+            boxed().set(idx, v);
+        }
+        void setI64(int idx, long v) {
+            if (kind == KIND_I64) { i64[idx] = v; return; }
+            boxed().set(idx, Long.valueOf(v));
+        }
+        void setF64(int idx, double v) {
+            if (kind == KIND_F64) { f64[idx] = v; return; }
+            boxed().set(idx, new KFloat(Double.doubleToRawLongBits(v)));
+        }
+        Object popObj() {
+            if (kind == KIND_OBJ) return items.isEmpty() ? null : items.remove(items.size() - 1);
+            if (len == 0) return null;
+            len--;
+            return kind == KIND_I64 ? Long.valueOf(i64[len]) : new KFloat(Double.doubleToRawLongBits(f64[len]));
+        }
+        KList copy() {
+            if (kind == KIND_I64) {
+                KList c = new KList(KIND_I64);
+                c.i64 = Arrays.copyOf(i64, len);
+                c.len = len;
+                return c;
+            }
+            if (kind == KIND_F64) {
+                KList c = new KList(KIND_F64);
+                c.f64 = Arrays.copyOf(f64, len);
+                c.len = len;
+                return c;
+            }
+            return new KList(new ArrayList<Object>(items));
+        }
     }
     static final class KEntry {
         final long hash;
@@ -1106,7 +1251,7 @@ public final class KeelRt {
             KList list = (KList) unwrapContents(recv);
             KClosure cb = (KClosure) args[1];
             ArrayList<Object> mapped = "map".equals(op) ? new ArrayList<Object>() : null;
-            IterState it = new IterState(recv, colVersion(recv), list.items, cb, mapped);
+            IterState it = new IterState(recv, colVersion(recv), list.boxed(), cb, mapped);
             return hand(rt, f, dst, nextPc, spanId, rt.advanceIter(f, it));
         }
         Object res = rt.collectionMember(spanId, f.depth, op, args);
@@ -1206,15 +1351,16 @@ public final class KeelRt {
     public static int parMap(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KList list = (KList) unwrapContents(listObj);
         KClosure cb = (KClosure) cbObj;
-        IterState it = new IterState(listObj, colVersion(listObj), list.items, cb, new ArrayList<Object>());
+        IterState it = new IterState(listObj, colVersion(listObj), list.boxed(), cb, new ArrayList<Object>());
         return hand(rt, f, dst, nextPc, spanId, rt.advanceIter(f, it));
     }
     public static int parReduce(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KList list = (KList) unwrapContents(listObj);
-        if (list.items.isEmpty()) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(none()));
+        ArrayList<Object> items = list.boxed();
+        if (items.isEmpty()) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(none()));
         KClosure cb = (KClosure) cbObj;
-        ReduceState rs = new ReduceState(list.items, cb);
-        return hand(rt, f, dst, nextPc, spanId, rt.reduceStep(f, rs, 0, list.items.size()));
+        ReduceState rs = new ReduceState(items, cb);
+        return hand(rt, f, dst, nextPc, spanId, rt.reduceStep(f, rs, 0, items.size()));
     }
     public static int ioOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         if (rt.bounded) {
@@ -1309,7 +1455,7 @@ public final class KeelRt {
             for (int i = 0; i < r.fieldNames.length; i++) if (r.fieldNames[i].equals(name)) return r.fields[i];
         } else if (c instanceof KClass) {
             KClass cl = (KClass) c;
-            for (int i = 0; i < cl.fieldNames.length; i++) if (cl.fieldNames[i].equals(name)) return cl.fields[i];
+            for (int i = 0; i < cl.fieldNames.length; i++) if (cl.fieldNames[i].equals(name)) return cl.getField(i);
         } else if (c instanceof KFailure) {
             KFailure f = (KFailure) c;
             if ("primary".equals(name)) return f.primary;
@@ -1345,7 +1491,7 @@ public final class KeelRt {
             return UNIT;
         }
         KClass cl = (KClass) target;
-        for (int i = 0; i < cl.fieldNames.length; i++) if (cl.fieldNames[i].equals(name)) cl.fields[i] = val;
+        for (int i = 0; i < cl.fieldNames.length; i++) if (cl.fieldNames[i].equals(name)) cl.setFieldObj(i, val);
         return UNIT;
     }
     public static Object copyRecord(String[] names, Object[] args) {
@@ -1378,6 +1524,10 @@ public final class KeelRt {
             case 4: return new KMutable(new KList(new ArrayList<Object>()));
             case 5: return new KMutable(new KSet(new KTable()));
             case 6: return new KMutable(new KMap(new KTable()));
+            case 7: return KList.newI64(8);
+            case 8: return KList.newF64(8);
+            case 9: return new KMutable(KList.newI64(8));
+            case 10: return new KMutable(KList.newF64(8));
             default: throw new IllegalStateException("collectionNew kind: " + kind);
         }
     }
@@ -1389,6 +1539,8 @@ public final class KeelRt {
             case 2: inner = new KSet(new KTable()); break;
             case 3: inner = new KMap(new KTable()); break;
             case 4: inner = args[0]; break;
+            case 5: inner = KList.newI64(8); break;
+            case 6: inner = KList.newF64(8); break;
             default: throw new IllegalStateException("builderNew kind: " + kind);
         }
         return new KBuilder(inner);
@@ -1712,7 +1864,7 @@ public final class KeelRt {
         throw new IllegalStateException("expected byte view");
     }
     private static int colLen(Object c) {
-        if (c instanceof KList) return ((KList) c).items.size();
+        if (c instanceof KList) return ((KList) c).size();
         if (c instanceof KSet) return ((KSet) c).table.ordered.size();
         if (c instanceof KMap) return ((KMap) c).table.ordered.size();
         if (c instanceof KBytes) return ((KBytes) c).len;
@@ -1806,13 +1958,14 @@ public final class KeelRt {
         Object recv = unwrapContents(recvObj);
         if (recv instanceof KList) {
             KList l = (KList) recv;
+            int sz = l.size();
             if (sub instanceof Long) {
-                return l.items.get(checkIndex(spanId, l.items.size(), ((Long) sub).longValue()));
+                return l.getObj(checkIndex(spanId, sz, ((Long) sub).longValue()));
             }
             KRange r = (KRange) sub;
-            int end = checkSlice(spanId, l.items.size(), r.start, r.stop, r.inclusive);
+            int end = checkSlice(spanId, sz, r.start, r.stop, r.inclusive);
             ArrayList<Object> out = new ArrayList<Object>(end - (int) r.start);
-            for (int i = (int) r.start; i < end; i++) out.add(l.items.get(i));
+            for (int i = (int) r.start; i < end; i++) out.add(l.getObj(i));
             return new KList(out);
         }
         KBytes b = (KBytes) recv;
@@ -1833,32 +1986,33 @@ public final class KeelRt {
             KList l = (KList) recv;
             if ("get".equals(op)) {
                 long idx = ((Long) args[1]).longValue();
-                if (idx < 0L || idx >= (long) l.items.size()) return none();
-                return some(l.items.get((int) idx));
+                if (idx < 0L || idx >= (long) l.size()) return none();
+                return some(l.getObj((int) idx));
             }
             if ("join".equals(op)) {
                 String sep = (String) args[1];
                 StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < l.items.size(); i++) {
+                int sz = l.size();
+                for (int i = 0; i < sz; i++) {
                     if (i > 0) sb.append(sep);
-                    sb.append((String) l.items.get(i));
+                    sb.append((String) l.getObj(i));
                 }
                 return sb.toString();
             }
-            if ("push".equals(op)) { l.items.add(args[1]); bumpVersion(rawRecv); return UNIT; }
+            if ("push".equals(op)) { l.pushObj(args[1]); bumpVersion(rawRecv); return UNIT; }
             if ("pop".equals(op)) {
-                if (l.items.isEmpty()) return none();
-                Object last = l.items.remove(l.items.size() - 1);
+                Object last = l.popObj();
+                if (last == null) return none();
                 bumpVersion(rawRecv);
                 return some(last);
             }
             if ("set".equals(op)) {
-                int idx = checkIndex(spanId, l.items.size(), ((Long) args[1]).longValue());
-                l.items.set(idx, args[2]);
+                int idx = checkIndex(spanId, l.size(), ((Long) args[1]).longValue());
+                l.setObj(idx, args[2]);
                 bumpVersion(rawRecv);
                 return UNIT;
             }
-            if ("snapshot".equals(op)) return new KList(new ArrayList<Object>(l.items));
+            if ("snapshot".equals(op)) return l.copy();
         }
         if (recv instanceof KSet) {
             KTable t = ((KSet) recv).table;
@@ -1937,7 +2091,7 @@ public final class KeelRt {
             if (s.kind != 3) return fnvWord(fnvWord(fnvByte(h, 0x30 + s.kind), s.lo), s.hi);
         }
         if (key instanceof KTuple) return arrHash(spanId, depth, h, 0x18, ((KTuple) key).items);
-        if (key instanceof KList) return seqHash(spanId, depth, h, 0x14, ((KList) key).items);
+        if (key instanceof KList) return seqHash(spanId, depth, h, 0x14, ((KList) key).boxed());
         if (key instanceof KVariant) {
             KVariant v = (KVariant) key;
             if ("Option".equals(v.owner)) {
@@ -2031,9 +2185,14 @@ public final class KeelRt {
             return true;
         }
         if (a instanceof KList && b instanceof KList) {
-            ArrayList<Object> x = ((KList) a).items; ArrayList<Object> y = ((KList) b).items;
-            if (x.size() != y.size()) return false;
-            for (int i = 0; i < x.size(); i++) if (!compareValue(spanId, depth, asKey, x.get(i), y.get(i))) return false;
+            KList x = (KList) a; KList y = (KList) b;
+            int sz = x.size();
+            if (sz != y.size()) return false;
+            if (x.kind == KList.KIND_I64 && y.kind == KList.KIND_I64) {
+                for (int i = 0; i < sz; i++) if (x.i64[i] != y.i64[i]) return false;
+                return true;
+            }
+            for (int i = 0; i < sz; i++) if (!compareValue(spanId, depth, asKey, x.getObj(i), y.getObj(i))) return false;
             return true;
         }
         if (a instanceof KSet && b instanceof KSet) return tablesEq(spanId, depth, asKey, false, ((KSet) a).table, ((KSet) b).table);
@@ -2527,9 +2686,10 @@ public final class KeelRt {
             return sb.append('}').toString();
         }
         if (v instanceof KList) {
-            ArrayList<Object> xs = ((KList) v).items;
+            KList kl = (KList) v;
+            int sz = kl.size();
             StringBuilder sb = new StringBuilder("[");
-            for (int i = 0; i < xs.size(); i++) { if (i > 0) sb.append(", "); sb.append(showValue(xs.get(i))); }
+            for (int i = 0; i < sz; i++) { if (i > 0) sb.append(", "); sb.append(showValue(kl.getObj(i))); }
             return sb.append(']').toString();
         }
         if (v instanceof KSet) {
@@ -2566,6 +2726,254 @@ public final class KeelRt {
         if (v instanceof KScope) return "<scope>";
         if (v instanceof KHashState) return "<HashState>";
         return String.valueOf(v);
+    }
+
+    // ---- Wave 2 unboxed JVM fast-path helpers ----
+    public static int canRunFast(KeelRt rt, Frame f) {
+        return (!rt.bounded && f.guards.isEmpty() && f.depth < 256) ? 1 : 0;
+    }
+    public static int frameDepth(Frame f) { return f.depth; }
+    public static void checkDepth(KeelRt rt, int depth, int spanId) {
+        if (depth > rt.maxDepth) panicAt(spanId, "stack overflow");
+    }
+    public static Object callSyncBridge(KeelRt rt, int fnId, Object[] args, int spanId, int depth) {
+        ArrayList<Frame> stack = new ArrayList<Frame>();
+        Ctrl res = rt.drive(stack, Ctrl.invoke(fnId, args, spanId, depth, new Cont(Cont.STORE)));
+        if (res.kind == Ctrl.EXIT_OK) return res.val;
+        if (res.kind == Ctrl.EXIT_ERR) throw new GuestPanic(res.err);
+        throw new IllegalStateException("suspended sync call");
+    }
+    public static Object constGetSync(KeelRt rt, String name, int spanId) {
+        Object cached = rt.constCache.get(name);
+        if (cached != null) return cached;
+        panicAt(spanId, "missing constant " + name);
+        return UNIT;
+    }
+    public static long unboxI64(Object v) { return ((Long) v).longValue(); }
+    public static double unboxF64(Object v) { return Double.longBitsToDouble(((KFloat) v).bits); }
+    public static int unboxBool(Object v) { return ((Boolean) v).booleanValue() ? 1 : 0; }
+    public static int unboxRune(Object v) { return ((KRune) v).code; }
+    public static Object boxI64(long v) { return Long.valueOf(v); }
+    public static Object boxF64(double v) { return new KFloat(Double.doubleToRawLongBits(v)); }
+    public static Object boxBool(int v) { return Boolean.valueOf(v != 0); }
+    public static Object boxRune(int v) { return new KRune(v); }
+
+    public static long addI64(long a, long b, int spanId) {
+        long r = a + b;
+        if (((a ^ r) & (b ^ r)) < 0L) panicAt(spanId, "integer overflow");
+        return r;
+    }
+    public static long subI64(long a, long b, int spanId) {
+        long r = a - b;
+        if (((a ^ b) & (a ^ r)) < 0L) panicAt(spanId, "integer overflow");
+        return r;
+    }
+    public static long mulI64(long a, long b, int spanId) {
+        if (mulOverflows(a, b)) panicAt(spanId, "integer overflow");
+        return a * b;
+    }
+    public static long divI64(long a, long b, int spanId) {
+        if (b == 0L) panicAt(spanId, "division by zero");
+        if (a == Long.MIN_VALUE && b == -1L) panicAt(spanId, "integer overflow");
+        return a / b;
+    }
+    public static long remI64(long a, long b, int spanId) {
+        if (b == 0L) panicAt(spanId, "division by zero");
+        return a % b;
+    }
+    public static long negI64(long a, int spanId) {
+        if (a == Long.MIN_VALUE) panicAt(spanId, "integer overflow");
+        return -a;
+    }
+    public static long shlI64(long a, long b, int spanId) {
+        if ((b & ~63L) != 0L) panicAt(spanId, "shift count out of range");
+        return a << (int) b;
+    }
+    public static long shrI64(long a, long b, int spanId) {
+        if ((b & ~63L) != 0L) panicAt(spanId, "shift count out of range");
+        return a >> (int) b;
+    }
+    public static long ushrI64(long a, long b, int spanId) {
+        if ((b & ~63L) != 0L) panicAt(spanId, "shift count out of range");
+        return a >>> (int) b;
+    }
+    public static long f64ToInt(double f, int spanId) {
+        double limit = 9223372036854775808.0;
+        if (f != f || f < -limit || f >= limit) panicAt(spanId, "float to int out of range");
+        return (long) f;
+    }
+    public static long f64ToBits(double f) { return Double.doubleToRawLongBits(f); }
+    public static double f64FromBits(long bits) { return Double.longBitsToDouble(bits); }
+
+    public static long colLenI64(Object recv) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KList) return (long) ((KList) c).size();
+        if (c instanceof KBytes) return (long) ((KBytes) c).len;
+        if (c instanceof KSlice) return (long) ((KSlice) c).len;
+        return (long) colLen(c);
+    }
+    public static long bytesGetI64(Object recv, long idx, int spanId) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KBytes) {
+            KBytes b = (KBytes) c;
+            if (idx < 0L || idx >= (long) b.len) panicAt(spanId, "index out of bounds");
+            return (long) (b.data[b.start + (int) idx] & 0xff);
+        }
+        KSlice s = (KSlice) c;
+        if (idx < 0L || idx >= (long) s.len) panicAt(spanId, "index out of bounds");
+        return (long) (s.data[s.start + (int) idx] & 0xff);
+    }
+    public static long listGetI64(Object recv, long idx, int spanId) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KList) {
+            KList l = (KList) c;
+            if (l.kind == KList.KIND_I64) {
+                if (idx < 0L || idx >= (long) l.len) panicAt(spanId, "index out of bounds");
+                return l.i64[(int) idx];
+            }
+            int i = checkIndex(spanId, l.size(), idx);
+            return l.getI64(i);
+        }
+        return bytesGetI64(c, idx, spanId);
+    }
+    public static double listGetF64(Object recv, long idx, int spanId) {
+        KList l = (KList) unwrapContents(recv);
+        if (l.kind == KList.KIND_F64) {
+            if (idx < 0L || idx >= (long) l.len) panicAt(spanId, "index out of bounds");
+            return l.f64[(int) idx];
+        }
+        int i = checkIndex(spanId, l.size(), idx);
+        return l.getF64(i);
+    }
+    public static Object listGetObj(Object recv, long idx, int spanId) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KList) {
+            KList l = (KList) c;
+            int i = checkIndex(spanId, l.size(), idx);
+            return l.getObj(i);
+        }
+        return Long.valueOf(bytesGetI64(c, idx, spanId));
+    }
+    public static void mutListSetI64(Object recv, long idx, long val, int spanId) {
+        KMutable m = (KMutable) recv;
+        KList l = (KList) m.content;
+        if (l.kind == KList.KIND_I64) {
+            if (idx < 0L || idx >= (long) l.len) panicAt(spanId, "index out of bounds");
+            l.i64[(int) idx] = val;
+            m.version++;
+            return;
+        }
+        int i = checkIndex(spanId, l.size(), idx);
+        l.setI64(i, val);
+        m.version++;
+    }
+    public static void mutListSetF64(Object recv, long idx, double val, int spanId) {
+        KMutable m = (KMutable) recv;
+        KList l = (KList) m.content;
+        if (l.kind == KList.KIND_F64) {
+            if (idx < 0L || idx >= (long) l.len) panicAt(spanId, "index out of bounds");
+            l.f64[(int) idx] = val;
+            m.version++;
+            return;
+        }
+        int i = checkIndex(spanId, l.size(), idx);
+        l.setF64(i, val);
+        m.version++;
+    }
+    public static void mutListSetObj(Object recv, long idx, Object val, int spanId) {
+        KMutable m = (KMutable) recv;
+        KList l = (KList) m.content;
+        int i = checkIndex(spanId, l.size(), idx);
+        l.setObj(i, val);
+        m.version++;
+    }
+    public static void mutListPushI64(Object recv, long val) {
+        if (recv instanceof KMutable) {
+            KMutable m = (KMutable) recv;
+            ((KList) m.content).pushI64(val);
+            m.version++;
+            return;
+        }
+        KBuilder b = (KBuilder) recv;
+        if (b.frozen) throw new IllegalStateException("frozen builder");
+        ((KList) b.inner).pushI64(val);
+    }
+    public static void mutListPushF64(Object recv, double val) {
+        if (recv instanceof KMutable) {
+            KMutable m = (KMutable) recv;
+            ((KList) m.content).pushF64(val);
+            m.version++;
+            return;
+        }
+        KBuilder b = (KBuilder) recv;
+        if (b.frozen) throw new IllegalStateException("frozen builder");
+        ((KList) b.inner).pushF64(val);
+    }
+    public static void mutListPushObj(Object recv, Object val) {
+        if (recv instanceof KMutable) {
+            KMutable m = (KMutable) recv;
+            ((KList) m.content).pushObj(val);
+            m.version++;
+            return;
+        }
+        KBuilder b = (KBuilder) recv;
+        if (b.frozen) throw new IllegalStateException("frozen builder");
+        ((KList) b.inner).pushObj(val);
+    }
+    public static Object mutListPopObj(Object recv) {
+        KMutable m = (KMutable) recv;
+        Object last = ((KList) m.content).popObj();
+        if (last == null) return none();
+        m.version++;
+        return some(last);
+    }
+    public static Object listMakeI64(long[] vals) {
+        KList l = KList.newI64(vals.length);
+        System.arraycopy(vals, 0, l.i64, 0, vals.length);
+        l.len = vals.length;
+        return l;
+    }
+    public static Object listMakeF64(double[] vals) {
+        KList l = KList.newF64(vals.length);
+        System.arraycopy(vals, 0, l.f64, 0, vals.length);
+        l.len = vals.length;
+        return l;
+    }
+    public static Object fieldGetIdx(Object recv, int idx) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KRecord) return ((KRecord) c).fields[idx];
+        return ((KClass) c).getField(idx);
+    }
+    public static long fieldGetIdxI64(Object recv, int idx) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KRecord) return ((Long) ((KRecord) c).fields[idx]).longValue();
+        return ((KClass) c).getFieldI64(idx);
+    }
+    public static double fieldGetIdxF64(Object recv, int idx) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KRecord) return Double.longBitsToDouble(((KFloat) ((KRecord) c).fields[idx]).bits);
+        return ((KClass) c).getFieldF64(idx);
+    }
+    public static void fieldSetIdx(Object recv, int idx, Object val) {
+        ((KClass) unwrapContents(recv)).setFieldObj(idx, val);
+    }
+    public static void fieldSetIdxI64(Object recv, int idx, long val) {
+        ((KClass) unwrapContents(recv)).setFieldI64(idx, val);
+    }
+    public static void fieldSetIdxF64(Object recv, int idx, double val) {
+        ((KClass) unwrapContents(recv)).setFieldF64(idx, val);
+    }
+    public static int tagIsBool(Object v, String tag) {
+        return ((KVariant) v).tag.equals(tag) ? 1 : 0;
+    }
+    public static int eqSync(KeelRt rt, int depth, int spanId, Object a, Object b) {
+        return rt.compareValue(spanId, depth, false, a, b) ? 1 : 0;
+    }
+    public static void panicMsg(int spanId, Object msg) {
+        panicAt(spanId, (String) msg);
+    }
+    public static Object collectionMemberSync(KeelRt rt, int depth, int spanId, String op, Object[] args) {
+        return rt.collectionMember(spanId, depth, op, args);
     }
 
     private static Object[] concatArgs(Object[] a, Object b) {
