@@ -1836,6 +1836,96 @@ def suite_lsp_and_gc_soak(keel):
                 if proc.poll() is None:
                     proc.kill()
 
+        # Regression: multi-package workspace whose rootUri has no keel.toml (issue #20).
+        multi_root = os.path.join(root, "multi_ws")
+        pkg_a = os.path.join(multi_root, "pkg_a")
+        pkg_b = os.path.join(multi_root, "pkg_b")
+        write_file(os.path.join(pkg_a, "keel.toml"), '[package]\nname = "pkg_a"\nversion = "0.1.0"\n[dependencies]\npkg_b = { path = "../pkg_b" }\n')
+        write_file(os.path.join(pkg_b, "keel.toml"), '[package]\nname = "pkg_b"\nversion = "0.1.0"\n')
+        write_file(os.path.join(pkg_a, "src/helper.keel"), "pub fn answer() -> Int / {} = 42\n")
+        a_main_src = "import module helper\nimport package pkg_b\npub fn main() -> Int / {} = helper.answer() + pkg_b.value()\n"
+        a_main_p = os.path.join(pkg_a, "src/main.keel")
+        write_file(a_main_p, a_main_src)
+        write_file(os.path.join(pkg_b, "src/lib.keel"), "pub fn value() -> Int / {} = 7\n")
+        b_main_src = "pub fn main() -> Int / {} = 7\n"
+        b_main_p = os.path.join(pkg_b, "src/main.keel")
+        write_file(b_main_p, b_main_src)
+        a_main_uri = file_uri(a_main_p)
+        b_main_uri = file_uri(b_main_p)
+        a_line = a_main_src.splitlines()[2]
+        a_answer_ch = a_line.index("answer")
+        a_dot_ch = a_line.index("helper.") + len("helper.")
+        proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
+        try:
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(multi_root)}}))
+            proc.stdin.flush()
+            assert lsp_read(proc.stdout)["id"] == 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": a_main_uri, "languageId": "keel", "version": 1, "text": a_main_src}}}))
+            proc.stdin.flush()
+            d_a = lsp_read(proc.stdout)
+            while d_a.get("params", {}).get("uri") != a_main_uri:
+                d_a = lsp_read(proc.stdout)
+            assert d_a["params"]["diagnostics"] == [], f"nested package fell back to single-file checking: {d_a}"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+            proc.stdin.flush()
+            def_a = lsp_read(proc.stdout)
+            while def_a.get("id") != 2:
+                def_a = lsp_read(proc.stdout)
+            assert def_a["result"] is not None, f"definition returned null in nested package: {def_a}"
+            assert def_a["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"unexpected definition URI: {def_a}"
+            assert "/./" not in def_a["result"]["uri"], f"definition URI not normalized: {def_a}"
+            checks += 2
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+            proc.stdin.flush()
+            hover_a = lsp_read(proc.stdout)
+            while hover_a.get("id") != 3:
+                hover_a = lsp_read(proc.stdout)
+            assert hover_a["result"] is not None and "answer" in hover_a["result"]["contents"]["value"], f"hover failed across modules: {hover_a}"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_dot_ch}}}))
+            proc.stdin.flush()
+            comp_a = lsp_read(proc.stdout)
+            while comp_a.get("id") != 4:
+                comp_a = lsp_read(proc.stdout)
+            comp_labels = [item["label"] for item in comp_a["result"]]
+            assert "answer" in comp_labels, f"dot alias completion missing helper.answer: {comp_labels}"
+            checks += 1
+            # Switch to pkg_b and back: per-package snapshots must coexist.
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": b_main_uri, "languageId": "keel", "version": 1, "text": b_main_src}}}))
+            proc.stdin.flush()
+            d_b = lsp_read(proc.stdout)
+            while d_b.get("params", {}).get("uri") != b_main_uri:
+                d_b = lsp_read(proc.stdout)
+            assert d_b["params"]["diagnostics"] == [], f"pkg_b diagnostics failed: {d_b}"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": a_main_uri, "version": 2}, "contentChanges": [{"text": a_main_src}]}}))
+            proc.stdin.flush()
+            d_back = lsp_read(proc.stdout)
+            while d_back.get("params", {}).get("uri") != a_main_uri:
+                d_back = lsp_read(proc.stdout)
+            assert d_back["params"]["diagnostics"] == [], f"pkg_a diagnostics regressed after pkg_b switch: {d_back}"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+            proc.stdin.flush()
+            def_back = lsp_read(proc.stdout)
+            while def_back.get("id") != 5:
+                def_back = lsp_read(proc.stdout)
+            assert def_back["result"] is not None and def_back["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"definition regressed after pkg_b switch: {def_back}"
+            checks += 1
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+            proc.stdin.flush()
+            shut3 = lsp_read(proc.stdout)
+            while shut3.get("id") != 99:
+                shut3 = lsp_read(proc.stdout)
+            assert proc.wait(timeout=15) == 0
+            checks += 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
         # KEEL_GC_STRESS=1 soak (10 cycles)
         proc = subprocess.Popen([keel, "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env({"KEEL_GC_STRESS": "1"}))
         try:
