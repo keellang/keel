@@ -1,0 +1,245 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+record W1bRec(a: Int, b: Float, label: String)
+class W1bScalarBox(mut i: Int, mut f: Float, mut b: Bool, mut r: Rune, mut u: Unit)
+class W1bRefHolder(mut child: W1bRec, mut tag: String, mut rev: Int)
+class W1bGenBox[T](mut val: T)
+
+const W1B_CONST_REC: W1bRec = W1bRec(19, 2.0, "ctfe")
+const W1B_CONST_SUM: Int = W1B_CONST_REC.a + W1B_CONST_REC.b.to_int()
+
+fn find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn has_sub(hay: String, needle: String) -> Bool / {} = match find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn slice_after(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+pub fn test_wave1b_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "record Rec(a: Int, b: Float, tag: String)",
+    "class ScalarBox(mut i: Int, mut f: Float, mut b: Bool, mut r: Rune, mut u: Unit)",
+    "class RefBox(mut rec: Rec, mut rev: Int)",
+    "fn read_rec(x: Rec) -> Int / {} = x.a + x.b.to_int() + x.tag.bytes().len",
+    "fn write_scalars(bx: ScalarBox, ni: Int, nf: Float, nb: Bool, nr: Rune) -> Unit / Mut {",
+    "  bx.i = ni",
+    "  bx.f = nf",
+    "  bx.b = nb",
+    "  bx.r = nr",
+    "  bx.u = unit",
+    "}",
+    "fn write_ref(bx: RefBox, nr: Rec, nrev: Int) -> Unit / Mut {",
+    "  bx.rec = nr",
+    "  bx.rev = nrev",
+    "}",
+    "fn edit_builder(base: Rec, na: Int) -> Rec / {} {",
+    "  Rec.build(base) { b => b.a = na }",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let bx = ScalarBox(1, 2.0, false, 'a', unit)",
+    "  write_scalars(bx, 7, 3.5, true, 'z')",
+    "  let rb = RefBox(Rec(4, 5.0, \"hi\"), 0)",
+    "  write_ref(rb, edit_builder(rb.rec, 9), 2)",
+    "  read_rec(rb.rec) + bx.i + bx.f.to_int() + rb.rev",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave1b_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // 1. Inline FieldGet / FieldSet markers emitted
+  if !has_sub(ll, "; keel.inline_field_get fidx=0") ||
+     !has_sub(ll, "; keel.inline_field_get fidx=1") ||
+     !has_sub(ll, "; keel.inline_field_set fidx=0 wb=0") ||
+     !has_sub(ll, "; keel.inline_field_set fidx=0 wb=1") ||
+     !has_sub(ll, "; keel.inline_field_set fidx=1 wb=0") {
+    return .Err("missing expected Wave 1B inline field markers")
+  }
+  // 2. Module declares write barrier helper for ref FieldSet
+  if !has_sub(ll, "declare void @keel_gc_write_barrier_obj(ptr, ptr, ptr)") {
+    return .Err("expected write barrier declaration when ref FieldSet is inlined")
+  }
+  // 3. write_scalars function must contain ZERO @keel_gc_write_barrier_obj calls
+  let ws_ir = slice_before(slice_after(ll, "; fn write_scalars"), "}\n\n")
+  if has_sub(ws_ir, "@keel_gc_write_barrier_obj(") {
+    return .Err("scalar-only write_scalars must elide @keel_gc_write_barrier_obj")
+  }
+  if has_sub(ws_ir, "call i32 @keel_rt_tick(") {
+    return .Err("inline FieldSet in write_scalars should elide @keel_rt_tick")
+  }
+  // 4. write_ref function must call @keel_gc_write_barrier_obj for ref field (fidx=0)
+  let wr_ir = slice_before(slice_after(ll, "; fn write_ref"), "}\n\n")
+  if !has_sub(wr_ir, "@keel_gc_write_barrier_obj(") {
+    return .Err("ref FieldSet in write_ref must emit @keel_gc_write_barrier_obj")
+  }
+  // 5. Record builder closure operates on TScopedMut(Rec), so FieldSet must stay on @keel_rt_field_set
+  if !has_sub(ll, "@keel_rt_field_set(") {
+    return .Err("record builder FieldSet must remain on @keel_rt_field_set")
+  }
+  let closure_ir = slice_before(slice_after(ll, "; fn $closure"), "}\n\n")
+  if has_sub(closure_ir, "; keel.inline_field_set") || !has_sub(closure_ir, "@keel_rt_field_set(") {
+    return .Err("record builder closure FieldSet must not be inlined")
+  }
+  // 6. Reloc cache tag includes inline-fields-v1
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "inline-fields-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry inline-fields-v1")
+  }
+  // 7. Parity with IR eval
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "28" {
+    return .Err("expected eval result 28, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_wave1b_scalar_only_has_no_wb_decl() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "class Pair(mut x: Int, mut y: Float)",
+    "fn swap_scale(p: Pair, s: Float) -> Float / Mut {",
+    "  let ox = p.x",
+    "  p.x = ox + 1",
+    "  p.y = p.y * s",
+    "  p.x.to_float() + p.y",
+    "}",
+    "fn main() -> Int / Mut = swap_scale(Pair(2, 3.0), 4.0).to_int()"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave1b_scalar_only.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  if has_sub(ll, "keel_gc_write_barrier_obj") {
+    return .Err("scalar-only class FieldSet should not reference or declare keel_gc_write_barrier_obj")
+  }
+  .Ok(unit)
+}
+
+fn make_gc_churn(rounds: Int) -> Int / Mut {
+  let mut acc = 0
+  let mut r = 0
+  while r < rounds {
+    let tmp = List[W1bRec].build { b =>
+      let mut i = 0
+      while i < 64 {
+        b.push(W1bRec(r + i, i.to_float(), "churn_${r}_${i}"))
+        i = i + 1
+      }
+    }
+    acc = acc + tmp[tmp.len - 1].a
+    r = r + 1
+  }
+  acc
+}
+
+pub fn test_wave1b_runtime_semantics_and_wb() -> Result[Unit, String] / Mut {
+  // 1. CTFE record field read parity
+  if W1B_CONST_SUM != 21 {
+    return .Err("CTFE W1B_CONST_SUM expected 21, got ${W1B_CONST_SUM}")
+  }
+  // 2. Class scalar field read/write with -0.0 and NaN bit-exact preservation
+  let int_min = -9223372036854775807 - 1
+  let nan_v = 0.0 / 0.0
+  let bx = W1bScalarBox(42, 1.5, false, 'A', unit)
+  bx.i = -99
+  bx.f = -0.0
+  bx.b = true
+  bx.r = 'λ'
+  bx.u = unit
+  if bx.i != -99 || bx.f.to_bits() != int_min || !bx.b || bx.r != 'λ' || bx.u != unit {
+    return .Err("scalar class field read/write parity failed (-0.0)")
+  }
+  bx.f = nan_v
+  if bx.f.to_bits() != nan_v.to_bits() {
+    return .Err("scalar class field NaN bit preservation failed")
+  }
+  // 3. Old -> young write barrier stress for inline ref FieldSet
+  let holders = List[W1bRefHolder].build { out =>
+    let mut i = 0
+    while i < 256 {
+      out.push(W1bRefHolder(W1bRec(i, i.to_float(), "init_${i}"), "t_${i}", 0))
+      i = i + 1
+    }
+  }
+  // Promote holders into old gen
+  ignore(make_gc_churn(40))
+  // Overwrite old-gen holders with freshly allocated young records & strings
+  let mut i = 0
+  while i < holders.len {
+    let h = holders[i]
+    h.child = W1bRec(i * 10 + 3, (i * 2).to_float(), "young_${i}")
+    h.tag = "new_${i}"
+    h.rev = h.rev + 7
+    i = i + 1
+  }
+  // Force nursery collections and check every surviving young child
+  ignore(make_gc_churn(40))
+  i = 0
+  while i < holders.len {
+    let h = holders[i]
+    if h.child.a != i * 10 + 3 || h.child.label != "young_${i}" || h.tag != "new_${i}" || h.rev != 7 {
+      return .Err("old->young FieldSet write barrier lost update at index ${i}")
+    }
+    i = i + 1
+  }
+  // 4. Generic class box read/write (both scalar Int and ref String)
+  let gi = W1bGenBox[Int](5)
+  gi.val = 123
+  let gs = W1bGenBox[String]("a")
+  ignore(make_gc_churn(20))
+  gs.val = "young_gen_${gi.val}"
+  ignore(make_gc_churn(20))
+  if gi.val != 123 || gs.val != "young_gen_123" {
+    return .Err("generic class FieldGet/FieldSet failed")
+  }
+  // 5. Scoped mut record builder isolation (must not mutate base)
+  let base = W1bRec(10, 2.5, "base")
+  let updated = W1bRec.build(base) { b => b.a = 77 }
+  if base.a != 10 || updated.a != 77 || updated.label != "base" {
+    return .Err("record builder FieldSet isolation failed")
+  }
+  .Ok(unit)
+}
