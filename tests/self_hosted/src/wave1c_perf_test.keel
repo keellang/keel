@@ -1,0 +1,246 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+enum W1cTree {
+  Leaf(v: Int),
+  Node(left: W1cTree, right: W1cTree, tag: Int)
+}
+
+class W1cAcc(mut sum: Int, mut label: String, mut tree: W1cTree)
+
+fn find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn has_sub(hay: String, needle: String) -> Bool / {} = match find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn slice_after(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+pub fn test_wave1c_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree) }",
+    "class Box(mut n: Int)",
+    "fn mut_scalar_loop(xs: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  let mut f = 0.0",
+    "  let mut ok = true",
+    "  let mut ch = 'a'",
+    "  while i < n {",
+    "    xs.set(i, i + 1)",
+    "    acc = acc + xs[i]",
+    "    f = f + 1.5",
+    "    ok = !ok",
+    "    if ch == 'a' { ch = 'b' } else { ch = 'a' }",
+    "    i = i + 1",
+    "  }",
+    "  if ok { acc + f.to_int() } else { acc + f.to_int() + 1 }",
+    "}",
+    "fn escaping_cell_fn(xs: List[Int]) -> Int / Mut {",
+    "  let mut total = 0",
+    "  xs.for_each(x => { total = total + x })",
+    "  total",
+    "}",
+    "fn ref_cell_fn(n: Int) -> String / Mut {",
+    "  let mut s = \"init\"",
+    "  let mut i = 0",
+    "  while i < n { s = \"step\"; i = i + 1 }",
+    "  s",
+    "}",
+    "fn walk(t: Tree) -> Int / {} = match t {",
+    "  .Leaf(v) => v,",
+    "  .Node(l, r) => walk(l) + walk(r)",
+    "}",
+    "fn with_recover(bx: Box) -> Int / Mut {",
+    "  match recover { bx.n = 7; bx.n } { .Ok(v) => v, .Err(_) => 0 }",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  xs.push(0); xs.push(0); xs.push(0)",
+    "  let a = mut_scalar_loop(xs, 3)",
+    "  let b = escaping_cell_fn([1, 2, 3])",
+    "  let c = ref_cell_fn(2).bytes().len",
+    "  let d = walk(.Node(.Leaf(2), .Leaf(5)))",
+    "  let e = with_recover(Box(1))",
+    "  a + b + c + d + e",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave1c_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // 1. mut_scalar_loop must be unboxed InPlaceUnbox with ZERO @keel_rt_cell_* calls
+  let ml_ir = slice_before(slice_after(ll, "; fn mut_scalar_loop"), "}\n\n")
+  if !has_sub(ml_ir, "unbox_entry:") {
+    return .Err("expected / Mut non-Async mut_scalar_loop to use InPlaceUnbox")
+  }
+  if has_sub(ml_ir, "@keel_rt_cell_new(") || has_sub(ml_ir, "@keel_rt_cell_get(") || has_sub(ml_ir, "@keel_rt_cell_set(") {
+    return .Err("non-escaping scalar cells in mut_scalar_loop must not call @keel_rt_cell_*")
+  }
+  // 2. escaping_cell_fn captures total in closure -> MUST retain heap cell
+  let ec_ir = slice_before(slice_after(ll, "; fn escaping_cell_fn"), "}\n\n")
+  if !has_sub(ec_ir, "keel.inline_nursery_alloc kind=19") {
+    return .Err("captured scalar cell in escaping_cell_fn must remain heap-allocated KEEL_OBJ_CELL")
+  }
+  // 3. ref_cell_fn has String cell (non-scalar) -> MUST retain heap cell
+  let rc_ir = slice_before(slice_after(ll, "; fn ref_cell_fn"), "}\n\n")
+  if !has_sub(rc_ir, "keel.inline_nursery_alloc kind=19") {
+    return .Err("non-scalar String cell in ref_cell_fn must remain heap-allocated KEEL_OBJ_CELL")
+  }
+  // 4. with_recover uses RecoverEnter/RecoverExit -> MUST NOT enter unbox_entry or @keel_unbox_
+  let wr_ir = slice_before(slice_after(ll, "; fn with_recover"), "}\n\n")
+  if has_sub(wr_ir, "unbox_entry:") || has_sub(wr_ir, "entry_unbox:") {
+    return .Err("with_recover must remain boxed")
+  }
+  // 5. walk uses inline TagIs (ptr-eq + @keel_rt_tag_eq fallback) and inline Payload
+  let wk_ir = slice_before(slice_after(ll, "; fn walk"), "}\n\n")
+  if !(has_sub(wk_ir, "; keel.inline_tag_is") && has_sub(wk_ir, "icmp eq ptr %iti.tg.") && has_sub(wk_ir, "@keel_rt_tag_eq(")) &&
+     !(has_sub(wk_ir, "; keel.inline_switch_tag") && has_sub(wk_ir, "icmp eq ptr %sw.tg.") && has_sub(wk_ir, "@keel_rt_tag_eq(")) {
+    return .Err("walk missing inline TagIs/SwitchTag ptr-eq or @keel_rt_tag_eq fallback")
+  }
+  if !has_sub(wk_ir, "; keel.inline_payload idx=0") {
+    return .Err("walk missing inline Payload idx=0")
+  }
+  // 6. Reloc cache signature tag includes frame-variant-mut-unbox-v1
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 || !has_sub(lp.lsp_units[0].lu_ctfe_sig, "frame-variant-mut-unbox-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry frame-variant-mut-unbox-v1")
+  }
+  // 7. IR eval parity: mut_scalar_loop=11, escaping=6, ref_cell=4, walk=7, recover=7 => 35
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "35" {
+    return .Err("expected eval result 35, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+fn make_w1c_tree(depth: Int, seed: Int) -> W1cTree / {} =
+  if depth <= 0 {
+    .Leaf(seed)
+  } else {
+    .Node(make_w1c_tree(depth - 1, seed * 3 + 1), make_w1c_tree(depth - 1, seed * 5 + 2), seed ^ depth)
+  }
+
+fn sum_w1c_tree(t: W1cTree) -> Int / {} = match t {
+  .Leaf(v) => v,
+  .Node(l, r, tag) => sum_w1c_tree(l).wrapping_add(sum_w1c_tree(r)).wrapping_add(tag)
+}
+
+fn mut_mixed_gc_loop(rounds: Int) -> Int / Mut {
+  let acc = W1cAcc(0, "start", .Leaf(0))
+  let mut i = 0
+  let mut f = -0.0
+  let mut flip = false
+  let mut ch = 'A'
+  let nums = MutList[Int].new()
+  while i < rounds {
+    nums.push(i)
+    let t = make_w1c_tree(4, i)
+    acc.tree = t
+    acc.label = "lbl_${i}"
+    acc.sum = acc.sum.wrapping_add(sum_w1c_tree(t)).wrapping_add(nums[i])
+    f = if i == 0 { -0.0 } else { f + 0.5 }
+    flip = !flip
+    ch = if flip { 'B' } else { 'A' }
+    i = i + 1
+  }
+  let int_min = -9223372036854775807 - 1
+  if rounds == 1 && f.to_bits() != int_min { return -1 }
+  if acc.label != "lbl_${rounds - 1}" || ch != (if (rounds & 1) == 1 { 'B' } else { 'A' }) {
+    return -2
+  }
+  acc.sum.wrapping_add(sum_w1c_tree(acc.tree))
+}
+
+fn mut_escaping_cell_sum(xs: List[Int]) -> Int / Mut {
+  let mut total = 0
+  xs.for_each(x => { total = total + x * 2 })
+  total
+}
+
+fn mut_nested_callee(n: Int) -> Int / Mut {
+  let mut s = 0
+  let mut i = 0
+  while i < n {
+    s = s + i
+    i = i + 1
+  }
+  s
+}
+
+fn mut_caller_with_cell_across_call(n: Int) -> Int / Mut {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + mut_nested_callee(i)
+    i = i + 1
+  }
+  acc
+}
+
+pub fn test_wave1c_runtime_semantics_and_gc() -> Result[Unit, String] / Mut {
+  // 1. Mixed scalar Cell + heap refs + GC churn + SwitchTag/Payload
+  let r1 = mut_mixed_gc_loop(1)
+  if r1 < 0 { return .Err("mut_mixed_gc_loop(1) failed: ${r1}") }
+  let r2 = mut_mixed_gc_loop(120)
+  if r2 < 0 { return .Err("mut_mixed_gc_loop(120) failed: ${r2}") }
+  // 2. Escaping scalar Cell captured by closure
+  if mut_escaping_cell_sum([1, 2, 3, 4, 5]) != 30 {
+    return .Err("mut_escaping_cell_sum mismatch")
+  }
+  // 3. Promoted scalar Cell live across nested / Mut CallDirect (spill/reload)
+  if mut_caller_with_cell_across_call(20) != 1140 {
+    return .Err("mut_caller_with_cell_across_call(20) expected 1140")
+  }
+  // 4. NaN bit preservation through / Mut scalar Float Cell
+  let nan_v = 0.0 / 0.0
+  let mut fc = 1.0
+  let mut k = 0
+  while k < 3 {
+    if k == 1 { fc = nan_v }
+    k = k + 1
+  }
+  if fc.to_bits() != nan_v.to_bits() {
+    return .Err("/ Mut Float Cell NaN bit preservation failed")
+  }
+  .Ok(unit)
+}

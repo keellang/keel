@@ -38,6 +38,46 @@ pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 &&
     match f.declared { .None => true, .Some(es) => es.len == 0 }
 
+fn all_mut_effects(es: List[String]) -> Bool / {} {
+  let mut ok = true
+  es.for_each(e => if e != "Mut" { ok = false })
+  ok
+}
+
+pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} =
+  f.eff_params.len == 0 && all_mut_effects(f.effects) &&
+    match f.declared { .None => true, .Some(es) => all_mut_effects(es) }
+
+pub fn is_unbox_eligible_fn(f: ir.Func) -> Bool / {} =
+  is_pure_fn(f) || is_mut_only_fn(f)
+
+fn is_non_simd_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TInt => true, .TFloat => true, .TBool => true, .TRune => true,
+  _ => false
+}
+
+// Exhaustive match mirroring `emit_unbox_instr` in `llvm_emit.keel`.
+// Rejects guards, IO, Async, Atomics, Mutex, Channel, Task, and Trace so
+// non-Async `/ Mut` functions never hit `emit_unbox_instr`'s panic branch.
+pub fn unbox_opcode_supported(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true, .ConstGet(_) => true, .Unary(_) => true, .Binary(_) => true,
+  .IntOp(_) => true, .SimdOp(_) => true, .StringOp(_) => true,
+  .TupleMake => true, .TupleGet(_) => true, .Construct(_) => true,
+  .FieldGet(_) => true, .FieldSet(_) => true, .Copy(_) => true,
+  .Variant(_, _) => true, .TagIs(_) => true, .Payload(_) => true,
+  .ListMake => true, .Index => true, .CollectionNew => true, .CollectionOp(_) => true,
+  .BuilderNew => true, .BuilderOp(_) => true, .BuilderFreeze => true,
+  .SliceBorrow => true, .SliceOp(_) => true,
+  .CellNew => true, .CellGet => true, .CellSet => true,
+  .ClosureMake(_) => true, .CallDirect(_) => true, .CallIndirect => true,
+  .EvidenceMake(_) => true, .CallWitness(_) => true,
+  .Panic => true, .RefEq => true, .ParMap => true, .ParReduce => true,
+  .DeferPush => false, .DeferRun => false, .RecoverEnter(_) => false, .RecoverExit => false,
+  .Trace => false, .IoOp(_) => false, .AsyncIoOp(_) => false,
+  .AtomicOp(_) => false, .MutexOp(_) => false, .ChannelOp(_) => false, .TaskOp(_) => false,
+  .AsyncSpawn => false, .AsyncAwait => false, .AsyncScope => false
+}
+
 pub fn is_fast_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
   .TInt => true, .TFloat => true, .TBool => true, .TRune => true,
   .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
@@ -231,11 +271,11 @@ pub fn unbox_int_op_ok(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = matc
   _ => false
 }
 
-pub fn non_escaping_scalar_cells(f: ir.Func, st: Map[Int, ir.IrTy]) -> Map[Int, ir.IrTy] / Mut {
+pub fn non_escaping_scalar_cells_with(f: ir.Func, st: Map[Int, ir.IrTy], allow_simd: Bool) -> Map[Int, ir.IrTy] / Mut {
   let cand = MutMap[Int, ir.IrTy].new()
   f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
     .CellNew if ins.args.len == 1 => match ins.ty {
-      .TCell(elem_ty) if is_fast_scalar(elem_ty) && slot_fits_scalar(st, ins.args[0], elem_ty) =>
+      .TCell(elem_ty) if (if allow_simd { is_fast_scalar(elem_ty) } else { is_non_simd_scalar(elem_ty) }) && slot_fits_scalar(st, ins.args[0], elem_ty) =>
         ignore(cand.insert(ins.dst, elem_ty)),
       _ => unit
     },
@@ -283,6 +323,21 @@ pub fn non_escaping_scalar_cells(f: ir.Func, st: Map[Int, ir.IrTy]) -> Map[Int, 
   Map[Int, ir.IrTy].build { out =>
     cand.entries().for_each(p => ignore(out.insert(p.0, p.1)))
   }
+}
+
+pub fn non_escaping_scalar_cells(f: ir.Func, st: Map[Int, ir.IrTy]) -> Map[Int, ir.IrTy] / Mut =
+  non_escaping_scalar_cells_with(f, st, true)
+
+// Shared single source of truth used by both `collect_func_spans_with_fast`
+// (`llvm_emit.keel` / `llvm_reloc.keel`) and `plan_func_unbox`.
+// Pure functions allow SIMD scalar cells; `/ Mut` non-Async functions restrict
+// promoted cells to `{Int, Float, Bool, Rune}` so `suspend_spill` stays zero-alloc.
+pub fn eligible_local_cells(f: ir.Func, st: Map[Int, ir.IrTy],
+                            ctfe_reachable: Bool, has_dbg: Bool) -> Map[Int, ir.IrTy] / Mut {
+  if ctfe_reachable || has_dbg || !is_unbox_eligible_fn(f) {
+    return Map[Int, ir.IrTy].build { _ => unit }
+  }
+  non_escaping_scalar_cells_with(f, st, is_pure_fn(f))
 }
 
 fn is_list_slot(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(slot) {
@@ -855,20 +910,16 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
                        resume_pcs: Map[(Int, Int), Int]) -> UnboxPlan / Mut {
   let empty_cells = Map[Int, ir.IrTy].build { _ => unit }
   let empty_set = Set[Int].build { _ => unit }
-  if ctfe_reachable || has_dbg || !is_pure_fn(f) {
+  if ctfe_reachable || has_dbg || !is_unbox_eligible_fn(f) {
     return UnboxPlan(.NoUnbox, [], empty_set, empty_cells, [], empty_set, false)
   }
-  let mut has_guards = false
-  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
-    .RecoverEnter(_) => has_guards = true,
-    .RecoverExit => has_guards = true,
-    .DeferPush => has_guards = true,
-    .DeferRun => has_guards = true,
-    _ => unit
+  let mut has_unsupported = false
+  f.blocks.for_each(b => b.code.for_each(ins => {
+    if !unbox_opcode_supported(ins.op) { has_unsupported = true }
   }))
-  let local_cells = non_escaping_scalar_cells(f, st)
+  let local_cells = eligible_local_cells(f, st, ctfe_reachable, has_dbg)
   let local_cell_list = local_cells.entries()
-  if has_guards {
+  if has_unsupported {
     return UnboxPlan(.NoUnbox, [], empty_set, local_cells, local_cell_list, empty_set, false)
   }
   let unbox_suspends = MutSet[(Int, Int)].new()
@@ -908,6 +959,23 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
             .CellNew => local_cells.contains(ins.dst),
             .CellGet => ins.args.len == 1 && local_cells.contains(ins.args[0]),
             .CellSet => ins.args.len == 2 && local_cells.contains(ins.args[0]),
+            .FieldGet(_) => ins.args.len == 1 && match st.get(ins.args[0]) { .Some(.TNominal(_, _)) => true, _ => false },
+            .FieldSet(_) => ins.args.len == 2 && match st.get(ins.args[0]) { .Some(.TNominal(_, _)) => true, _ => false },
+            .Payload(idx) => idx >= 0 && ins.args.len == 1 && !simd.is_simd_ty(ins.ty),
+            .TagIs(_) => ins.args.len == 1,
+            .StringOp(op) => (op == "byte_at" && ins.args.len == 2) || (op == "len" && ins.args.len == 1),
+            .Index => ins.args.len == 2 && slot_is_in(st, ins.args[1], ir.IrTy.TInt),
+            .CollectionOp(op) =>
+              (op == "len" && ins.args.len == 1 && is_list_slot(st, ins.args[0])) ||
+              (op == "set" && ins.args.len == 3 && slot_is_in(st, ins.args[1], ir.IrTy.TInt) &&
+               match st.get(ins.args[0]) {
+                 .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
+                 .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[2], ir.IrTy.TFloat),
+                 _ => false
+               }),
+            .BuilderOp("push_byte") => ins.args.len == 2 &&
+              slot_is_in(st, ins.args[0], .TScopedMut(.TBytes)) &&
+              slot_is_in(st, ins.args[1], ir.IrTy.TInt),
             _ => false
           }
           if is_inl {

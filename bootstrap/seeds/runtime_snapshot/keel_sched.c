@@ -233,16 +233,35 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
     size_t cap_slots = sc;
     int32_t b = rt ? frame_pool_bucket_for(slot_count, &cap_slots) : -1;
     size_t hdr_bytes = (sizeof(KeelFrame) + 15u) & ~(size_t)15u;
+    if (cap_slots > (SIZE_MAX - hdr_bytes) / sizeof(KeelVal)) abort();
     KeelFrame *f = NULL;
     if (b >= 0 && rt->frame_pool[b]) {
         f = rt->frame_pool[b];
         rt->frame_pool[b] = f->parent;
         rt->frame_pool_count[b]--;
-        memset(f, 0, hdr_bytes + sc * sizeof(KeelVal));
     } else {
         size_t total = hdr_bytes + cap_slots * sizeof(KeelVal);
-        f = (KeelFrame *)calloc(1, total);
+        f = (KeelFrame *)malloc(total);
         if (!f) abort();
+    }
+    if (kind == KEEL_FRAME_LLVM && (!rt || !rt->prof)) {
+        /* Slim init for non-profiled LLVM frames: skip zeroing cont_* (never read
+         * on KEEL_FRAME_LLVM) and prof_{enter,active,self,alloc}_* (only read when
+         * rt->prof != NULL && prof_started). Always zero slots[0..sc) so
+         * visit_frame_chain and stack-arena compaction never see stale/garbage vals. */
+        f->hdr.pc = 0;
+        f->step_fn = NULL;
+        f->parent = NULL;
+        f->guards = NULL;
+        f->guard_count = 0;
+        f->guard_cap = 0;
+        f->unwinding_failure = NULL;
+        f->prof_started = 0;
+        f->prof_finalized = 0;
+        f->prof_stack_depth = 0;
+        if (sc > 0) memset((uint8_t *)f + hdr_bytes, 0, sc * sizeof(KeelVal));
+    } else {
+        memset(f, 0, hdr_bytes + sc * sizeof(KeelVal));
     }
     f->hdr.slot_count = (int32_t)sc;
     f->hdr.slots = sc > 0 ? (KeelVal *)((uint8_t *)f + hdr_bytes) : NULL;
@@ -253,7 +272,12 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
     f->last_span = last_span;
     f->resume_dst = -1;
     f->pool_bucket = b;
-    if (rt) keel_stack_arena_mark_frame(rt, f, rt->stack_arena_used);
+    if (rt) {
+        keel_stack_arena_mark_frame(rt, f, rt->stack_arena_used);
+    } else {
+        f->arena_mark = 0;
+        f->arena_epoch = 0;
+    }
     return f;
 }
 

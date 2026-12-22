@@ -892,6 +892,90 @@ fn try_emit_inline_field_set(c: InlineState, plan_opt: Option[unbox.UnboxPlan], 
   true
 }
 
+fn try_emit_inline_payload(c: InlineState, plan_opt: Option[unbox.UnboxPlan], regs_opt: Option[MutMap[Int, String]],
+                           ins: ir.Instr) -> Bool / Mut {
+  let idx = match ins.op {
+    .Payload(i) if i >= 0 && ins.args.len == 1 => i,
+    _ => return false
+  }
+  let is_unbox = match regs_opt { .Some(_) => true, .None => false }
+  if is_unbox && simd.is_simd_ty(ins.ty) { return false }
+  let need_unbox_scalar = is_unbox && unbox.is_fast_scalar(ins.ty)
+  let rslot = ins.args[0]
+  let ptr_align = c.cfg.ptr_bits / 8
+  let sz_ty = "i${c.cfg.ptr_bits}"
+  let k = fresh(c)
+  c.body.push("  ; keel.inline_payload idx=${idx}\n")
+  let obj = emit_ic_obj_kind_guard(c, rslot, abi.obj_variant, "ipl.len.${k}", "ipl.slow.${k}")
+  c.body.push("ipl.len.${k}:\n  %ipl.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 3${c.loc}\n  %ipl.ln.${k} = load ${sz_ty}, ptr %ipl.lp.${k}, align ${ptr_align}${c.loc}\n  %ipl.in.${k} = icmp ugt ${sz_ty} %ipl.ln.${k}, ${idx}${c.loc}\n  br i1 %ipl.in.${k}, label %ipl.fast.${k}, label %ipl.slow.${k}${c.loc}\nipl.fast.${k}:\n")
+  let mut fval = ""
+  if need_unbox_scalar {
+    c.body.push("  %ipl.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 0\n  %ipl.tg.${k} = load i64, ptr %ipl.tp.${k}, align 8\n  %ipl.to.${k} = icmp eq i64 %ipl.tg.${k}, ${unbox.scalar_tag(ins.ty)}\n  br i1 %ipl.to.${k}, label %ipl.fok.${k}, label %ipl.slow.${k}\nipl.fok.${k}:\n")
+    c.body.push("  %ipl.vp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 1\n  %ipl.rw.${k} = load i64, ptr %ipl.vp.${k}, align 8\n")
+    fval = match ins.ty {
+      .TInt => "%ipl.rw.${k}",
+      .TFloat => { c.body.push("  %ipl.vf.${k} = bitcast i64 %ipl.rw.${k} to double\n"); "%ipl.vf.${k}" },
+      .TBool => { c.body.push("  %ipl.vb.${k} = icmp ne i64 %ipl.rw.${k}, 0\n"); "%ipl.vb.${k}" },
+      .TRune => { c.body.push("  %ipl.vr.${k} = trunc i64 %ipl.rw.${k} to i32\n"); "%ipl.vr.${k}" },
+      _ => panic("unexpected scalar payload type")
+    }
+    c.body.push("  br label %ipl.join.${k}\n")
+  } else {
+    c.body.push("  %ipl.fp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}${c.loc}\n  %ipl.fv.${k} = load %KeelVal, ptr %ipl.fp.${k}, align 8${c.loc}\n  %ipl.dp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${ins.dst}${c.loc}\n  store %KeelVal %ipl.fv.${k}, ptr %ipl.dp.${k}, align 8${c.loc}\n  br label %ipl.join.${k}${c.loc}\n")
+  }
+  c.body.push("ipl.slow.${k}:\n  %ipl.rc.${k} = call i32 @keel_rt_payload(ptr %rt, ptr %frame, i32 ${ins.dst}, i32 ${rslot}, i32 ${idx})${c.loc}\n")
+  checked(c, "%ipl.rc.${k}", "ipl.scont.${k}")
+  if need_unbox_scalar {
+    let plan = match plan_opt { .Some(p) => p, .None => panic("missing plan") }
+    let regs = match regs_opt { .Some(r) => r, .None => panic("missing regs") }
+    let sval = unbox_from_slot(c, ins.dst, ins.ty)
+    c.body.push("  br label %ipl.join.${k}\nipl.join.${k}:\n  %ipl.res.${k} = phi ${unbox.llvm_ty(ins.ty)} [ ${fval}, %ipl.fok.${k} ], [ ${sval}, %ipl.scont.${k} ]\n")
+    unbox_bind(c, plan, regs, ins.dst, ins.ty, "%ipl.res.${k}")
+  } else {
+    c.body.push("  br label %ipl.join.${k}${c.loc}\nipl.join.${k}:\n")
+  }
+  true
+}
+
+fn try_emit_inline_tag_is(c: InlineState, plan_opt: Option[unbox.UnboxPlan], regs_opt: Option[MutMap[Int, String]],
+                          ins: ir.Instr) -> Bool / Mut {
+  let tag = match ins.op {
+    .TagIs(t) if ins.args.len == 1 => t,
+    _ => return false
+  }
+  let rslot = ins.args[0]
+  let ptr_align = c.cfg.ptr_bits / 8
+  let sym = meta.intern_string(c.m, tag)
+  let k = fresh(c)
+  c.body.push("  ; keel.inline_tag_is\n")
+  let obj = emit_ic_obj_kind_guard(c, rslot, abi.obj_variant, "iti.ld.${k}", "iti.no.${k}")
+  c.body.push("iti.ld.${k}:\n  %iti.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2${c.loc}\n  %iti.tg.${k} = load ptr, ptr %iti.tp.${k}, align ${ptr_align}${c.loc}\n  %iti.peq.${k} = icmp eq ptr %iti.tg.${k}, ${sym}${c.loc}\n  br i1 %iti.peq.${k}, label %iti.yes.${k}, label %iti.cmp.${k}${c.loc}\n")
+  c.body.push("iti.no.${k}:\n  br label %iti.join.${k}${c.loc}\niti.yes.${k}:\n  br label %iti.join.${k}${c.loc}\n")
+  c.body.push("iti.cmp.${k}:\n  %iti.teq.${k} = call i32 @keel_rt_tag_eq(ptr %frame, i32 ${rslot}, ptr ${sym})${c.loc}\n  %iti.tok.${k} = icmp ne i32 %iti.teq.${k}, 0${c.loc}\n  br label %iti.join.${k}${c.loc}\n")
+  c.body.push("iti.join.${k}:\n  %iti.res.${k} = phi i1 [ false, %iti.no.${k} ], [ true, %iti.yes.${k} ], [ %iti.tok.${k}, %iti.cmp.${k} ]${c.loc}\n")
+  match (plan_opt, regs_opt) {
+    (.Some(plan), .Some(regs)) => unbox_bind(c, plan, regs, ins.dst, .TBool, "%iti.res.${k}"),
+    _ => {
+      c.body.push("  %iti.b64.${k} = zext i1 %iti.res.${k} to i64${c.loc}\n")
+      scalar_word(c, ins.dst, abi.val_bool, "%iti.b64.${k}")
+    }
+  }
+  true
+}
+
+pub fn emit_inline_switch_tag_head(c: InlineState, v: Int, k: Int) -> String / Mut {
+  let ptr_align = c.cfg.ptr_bits / 8
+  c.body.push("  ; keel.inline_switch_tag\n")
+  let obj = emit_ic_obj_kind_guard(c, v, abi.obj_variant, "sw.ld.${k}", "sw.fb.${k}")
+  c.body.push("sw.ld.${k}:\n  %sw.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2${c.loc}\n  %sw.tg.${k} = load ptr, ptr %sw.tp.${k}, align ${ptr_align}${c.loc}\n")
+  "%sw.tg.${k}"
+}
+
+pub fn emit_inline_switch_tag_arm_check(c: InlineState, v: Int, tag_ptr: String, tag: String, ck: Int) -> Unit / Mut {
+  let sym = meta.intern_string(c.m, tag)
+  c.body.push("  %sw.peq.${ck} = icmp eq ptr ${tag_ptr}, ${sym}${c.loc}\n  br i1 %sw.peq.${ck}, label %sw.arm.${ck}, label %sw.cmp.${ck}${c.loc}\nsw.cmp.${ck}:\n  %sw.teq.${ck} = call i32 @keel_rt_tag_eq(ptr %frame, i32 ${v}, ptr ${sym})${c.loc}\n  %sw.tok.${ck} = icmp ne i32 %sw.teq.${ck}, 0${c.loc}\n  br i1 %sw.tok.${ck}, label %sw.arm.${ck}, label %sw.next.${ck}${c.loc}\nsw.arm.${ck}:\n")
+}
+
 pub fn try_emit_inline_container(c: InlineState, plan_opt: Option[unbox.UnboxPlan], regs_opt: Option[MutMap[Int, String]],
                                  pre_span: Option[String], ins: ir.Instr) -> Bool / Mut {
   match ins.op {
@@ -907,6 +991,8 @@ pub fn try_emit_inline_container(c: InlineState, plan_opt: Option[unbox.UnboxPla
     .BuilderOp("push_byte") => try_emit_inline_byte_builder_push(c, plan_opt, regs_opt, pre_span, ins),
     .FieldGet(_) => try_emit_inline_field_get(c, plan_opt, regs_opt, pre_span, ins),
     .FieldSet(_) => try_emit_inline_field_set(c, plan_opt, regs_opt, pre_span, ins),
+    .Payload(_) => try_emit_inline_payload(c, plan_opt, regs_opt, ins),
+    .TagIs(_) => try_emit_inline_tag_is(c, plan_opt, regs_opt, ins),
     _ => false
   }
 }
