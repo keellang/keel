@@ -1024,11 +1024,76 @@ def suite_five_way_parity(keel):
             assert cap_json["status"] == "ok" and cap_json["value"] == "1", f"JS host read_stdin_line cap failed: {cap_json}"
             return 1
 
+        def _check_wasm_wave3_v8():
+            w3_src = os.path.join(tmp, "wasm_wave3_v8.keel")
+            w3_wasm = os.path.join(tmp, "wasm_wave3_v8.wasm")
+            write_file(
+                w3_src,
+                "record Pair(a: Float, b: Int)\n"
+                "fn rotr64(x: Int, k: Int) -> Int = (x >>> k) | (x << (64 - k))\n"
+                "fn push_two(ml: MutList[Int], a: Int, b: Int) -> Unit / Mut { ml.push(a); ml.push(b) }\n"
+                "fn pop_one(ml: MutList[Int]) -> (Int, Int) / Mut { let x = match ml.pop() { .Some(v) => v, .None => -1 }; (x, ml.len) }\n"
+                "fn heap_flow(n: Int) -> Int / Mut {\n"
+                "  let ml = MutList[Int].new()\n"
+                "  push_two(ml, n, rotr64(n, 17))\n"
+                "  let (a, l1) = pop_one(ml)\n"
+                "  let (b, l2) = pop_one(ml)\n"
+                "  let (c, l3) = pop_one(ml)\n"
+                "  (a ^ b) + l1 * 100 + l2 * 10 + c + l3\n"
+                "}\n"
+                "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree) }\n"
+                "fn deep_tree(d: Int) -> Int / {} {\n"
+                "  if d <= 0 { return 1 }\n"
+                "  if d == 150 { panic(\"boom150\") }\n"
+                "  1 + deep_tree(d - 1)\n"
+                "}\n"
+                "fn deep_sum(d: Int) -> Int / {} = if d <= 0 { 0 } else { 1 + deep_sum(d - 1) }\n"
+                "fn main() -> (Int, Int, String, Bool, Int, Int, String) / Mut {\n"
+                "  let hf = heap_flow(0x123456789abcdef0)\n"
+                "  let ds = deep_sum(340)\n"
+                "  let rec_msg = match recover { deep_tree(320) } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  let nan = 0.0 / 0.0\n"
+                "  let p = Pair(nan, 1)\n"
+                "  let nan_ok = !(p == p)\n"
+                "  let mm = MutMap[String, Int].new()\n"
+                "  ignore(mm.insert(\"k1\", 10))\n"
+                "  ignore(mm.insert(\"k2\", 20))\n"
+                "  let snap = mm.snapshot()\n"
+                "  ignore(mm.insert(\"k1\", 99))\n"
+                "  ignore(mm.remove(\"k2\"))\n"
+                "  let outer = MutSet[Map[String, Int]].new()\n"
+                "  ignore(outer.insert(snap))\n"
+                "  let has_snap = if outer.contains(snap) { 1 } else { 0 }\n"
+                "  let s_val = match snap.get(\"k1\") { .Some(v) => v, .None => -1 }\n"
+                "  let utf = Bytes.build { b => b.push_string(\"hi\"); b.push_string(\"雪🚀\") }\n"
+                "  let dec = match utf.to_string() { .Ok(s) => \"${s}:${s.runes().len}\", .Err(e) => e }\n"
+                "  (hf, ds, rec_msg, nan_ok, s_val + has_snap, mm.len, dec)\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-wasm", w3_wasm, "--file", w3_src])
+            ev_out = run_cmd([keel, "--file", w3_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            v8_json = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, w3_wasm]).stdout.decode("utf-8"))
+            assert v8_json["status"] == "ok" and f"value: {v8_json['value']}\ntrace: []" == ev_out, (
+                f"Wave 3 V8 mismatch: {v8_json} vs {ev_out}"
+            )
+            d5_script = (
+                'import fs from "node:fs"; '
+                'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+                'const r = await runKeelWasm(fs.readFileSync(process.argv[1]), { maxCallDepth: 5 }); '
+                'console.log(JSON.stringify(r));'
+            )
+            d5_json = json.loads(run_cmd([node, "--input-type=module", "-e", d5_script, w3_wasm]).stdout.decode("utf-8"))
+            assert d5_json["status"] == "panic" and "stack overflow" in d5_json["failure"]["primary"], (
+                f"expected maxCallDepth=5 stack overflow even with fastExec: {d5_json}"
+            )
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
             _check_fast_guard,
             _check_stdin_cap,
+            _check_wasm_wave3_v8,
         ]
         checks += sum(parallel_call(tasks))
     return checks
