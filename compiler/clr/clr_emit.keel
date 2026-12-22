@@ -5,6 +5,7 @@ import module ir.ir
 import module ir.ir_validate as validate
 import module clr.clr_abi as abi
 import module clr.clr_meta as meta
+import module clr.clr_unbox as unbox
 
 fn block_idx(plan: meta.FuncPlan, label: Int) -> Int / {} =
   match plan.block_to_idx.get(label) {
@@ -14,13 +15,19 @@ fn block_idx(plan: meta.FuncPlan, label: Int) -> Int / {} =
 
 fn ty_code(t: ir.IrTy) -> String / {} = match t {
   .TBytes => "bytes",
+  .TList(.TInt) => "list_i64",
+  .TList(.TFloat) => "list_f64",
   .TList(_) => "list",
+  .TMutList(.TInt) => "mut_list_i64",
+  .TMutList(.TFloat) => "mut_list_f64",
   .TMutList(_) => "mut_list",
   .TSet(_) => "set",
   .TMutSet(_) => "mut_set",
   .TMap(_, _) => "map",
   .TMutMap(_, _) => "mut_map",
   .TScopedMut(.TBytes) => "builder_bytes",
+  .TScopedMut(.TList(.TInt)) => "builder_list_i64",
+  .TScopedMut(.TList(.TFloat)) => "builder_list_f64",
   .TScopedMut(.TList(_)) => "builder_list",
   .TScopedMut(.TSet(_)) => "builder_set",
   .TScopedMut(.TMap(_, _)) => "builder_map",
@@ -364,17 +371,18 @@ fn emit_func(
   out: MutList[String],
   f: ir.Func,
   plan: meta.FuncPlan,
-  sources: Map[String, Int]
+  sources: Map[String, Int],
+  uplan: unbox.UnboxPlan
 ) -> Unit / Mut {
   let rt = abi.rt_class
   let fc = abi.frame_class
   out.push("  // ".concat(f.name))
   out.push("  .method private hidebysig static int32 Step_".concat(plan.index.to_string())
     .concat("(class ").concat(fc).concat(" f, class ").concat(rt).concat(" rt) cil managed {"))
-  // Max evaluation stack depth is bounded by BeginInstr (9 args on stack);
-  // PushArg/PushStr/BeginEdge/AddEdgePair/CommitEdge <= 3, ExecOp <= 5, SwitchTag <= 2.
-  out.push("    .maxstack 12")
+  let max_stk = if f.params.len + 6 > 16 { f.params.len + 6 } else { 16 }
+  out.push("    .maxstack ${max_stk}")
   out.push("    .locals init ([0] string _tag)")
+  unbox.emit_step_fast_bridge(out, f, plan, uplan)
   // Block dispatch switch.
   let b_labels = List[String].build { ls =>
     let mut bi = 0
@@ -447,11 +455,30 @@ pub fn emit_il(verified: validate.Verified) -> String / Mut {
   out.push("    call int32 ".concat(abi.rt_class).concat("::RunMain(class ").concat(abi.init_fn_class).concat(", string[])"))
   out.push("    ret")
   out.push("  }")
-  meta.emit_init_method(out, p, plans, sources)
+  let fn_ids_mut = MutMap[String, Int].new()
   let mut fi = 0
   while fi < p.functions.len {
-    emit_func(out, p.functions[fi], plans[fi], src_map)
+    ignore(fn_ids_mut.insert(p.functions[fi].name, fi))
     fi = fi + 1
+  }
+  let fn_ids = fn_ids_mut.snapshot()
+  let uplan = unbox.plan_program(p, fn_ids)
+  let st = meta.new_span_table()
+  let methods = MutList[String].new()
+  fi = 0
+  while fi < p.functions.len {
+    match uplan.eligible.get(fi) {
+      .Some(true) => unbox.emit_unbox_func(methods, p.functions[fi], plans[fi], fn_ids, uplan, src_map, st),
+      _ => unit
+    }
+    emit_func(methods, p.functions[fi], plans[fi], src_map, uplan)
+    fi = fi + 1
+  }
+  meta.emit_init_method(out, p, plans, sources, st)
+  let mut mi = 0
+  while mi < methods.len {
+    out.push(methods[mi])
+    mi = mi + 1
   }
   out.push("}")
   out.snapshot().join("\n").concat("\n")
