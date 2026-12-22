@@ -6,6 +6,7 @@ Runs the full Keel test surface using only a self-hosted `keel` binary,
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -17,9 +18,76 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+from host_jobs import resolve_jobs  # noqa: E402
+
+_TLS = threading.local()
+_PRINT_LOCK = threading.Lock()
+_MAX_WORKERS = 1
+_CPU_SEM = None
+_STRESS_SEM = None
+
+
+def _init_scheduler(workers):
+    global _MAX_WORKERS, _CPU_SEM, _STRESS_SEM
+    _MAX_WORKERS = max(1, workers)
+    if _MAX_WORKERS > 1:
+        _CPU_SEM = threading.BoundedSemaphore(_MAX_WORKERS)
+        # Bound concurrent KEEL_GC_STRESS=1 sessions (1 on 4-core CI, 2 on 16-core local).
+        stress_cap = max(1, min(2, _MAX_WORKERS // 2))
+        _STRESS_SEM = threading.BoundedSemaphore(stress_cap)
+    else:
+        _CPU_SEM = None
+        _STRESS_SEM = None
+
+
+def run_with_permits(fn, stress=False):
+    """Acquire shared host-wide CPU (and optional stress) permits in fixed order."""
+    if getattr(_TLS, "holding_permit", False):
+        raise RuntimeError("nested run_with_permits detected: parent must not hold scheduler permits across nested work")
+    s_sem = _STRESS_SEM if stress else None
+    c_sem = _CPU_SEM
+    if s_sem is not None:
+        s_sem.acquire()
+    try:
+        if c_sem is not None:
+            c_sem.acquire()
+        _TLS.holding_permit = True
+        try:
+            return fn()
+        finally:
+            _TLS.holding_permit = False
+            if c_sem is not None:
+                c_sem.release()
+    finally:
+        if s_sem is not None:
+            s_sem.release()
+
+
+def parallel_call(fns):
+    """Run independent callables concurrently under the global 80%-CPU permit scheduler."""
+    fns = list(fns)
+    if not fns:
+        return []
+    if _MAX_WORKERS <= 1 or len(fns) == 1:
+        return [fn() for fn in fns]
+    parent_kh = getattr(_TLS, "keel_home", None)
+
+    def _wrapped(fn):
+        prev_kh = getattr(_TLS, "keel_home", None)
+        _TLS.keel_home = parent_kh
+        try:
+            return fn()
+        finally:
+            _TLS.keel_home = prev_kh
+
+    with ThreadPoolExecutor(max_workers=min(len(fns), _MAX_WORKERS)) as pool:
+        futs = [pool.submit(_wrapped, fn) for fn in fns]
+        return [fut.result() for fut in futs]
 IS_WIN = os.name == "nt"
 EXE_EXT = ".exe" if IS_WIN else ""
 OBJ_EXT = ".obj" if IS_WIN else ".o"
@@ -92,6 +160,14 @@ def make_env(extra=None):
     env = dict(os.environ)
     env["KEEL_STD_DIR"] = os.path.join(REPO, "std")
     env["KEEL_RUNTIME_DIR"] = os.path.join(REPO, "runtime", "native")
+    keel_home = getattr(_TLS, "keel_home", None)
+    if keel_home:
+        env["KEEL_HOME"] = keel_home
+        env.pop("KEEL_BUILD_CACHE", None)
+    # Prevent each keel subprocess from spawning up to 8 internal clang workers on top of our
+    # host-wide 80%-CPU scheduler (which caused 80+ concurrent clang processes and 4-5x L3 thrash).
+    if _MAX_WORKERS > 1:
+        env["KEEL_JOBS"] = "1"
     for key in ("KEEL_Z3", "KEEL_Z3_BIN"):
         val = env.get(key, "").strip()
         if val:
@@ -103,16 +179,21 @@ def make_env(extra=None):
     return env
 
 
-def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300):
+def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300, stress=False):
     kw = {"input": stdin_bytes} if stdin_bytes is not None else {"stdin": subprocess.DEVNULL}
-    res = subprocess.run(
-        args,
-        cwd=cwd,
-        env=env if env is not None else make_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        **kw,
+    run_env = env if env is not None else make_env()
+    is_stress = stress or run_env.get("KEEL_GC_STRESS") == "1"
+    res = run_with_permits(
+        lambda: subprocess.run(
+            args,
+            cwd=cwd,
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            **kw,
+        ),
+        stress=is_stress,
     )
     if check and res.returncode != 0:
         raise AssertionError(
@@ -611,26 +692,62 @@ def suite_native_c_runtime():
     checks += 4 + len(c_sigs)
 
     with tempfile.TemporaryDirectory(prefix="keel_sh_crt_") as tmp:
-        # 2. Frozen 9-symbol keel_gc_core.{h,c} & 4-symbol keel_cabi_check.{h,c} strict C11 boundaries
-        checks += _check_gc_core_perimeter(clang, rt_dir, tmp)
-        checks += _check_cabi_check_perimeter(clang, rt_dir, tmp)
+        # 2. Compile all runtime .c files in parallel (strict -Wall -Wextra -Werror -O1 for non-cabi)
+        # alongside frozen perimeter checks, then reuse compiled objects across ABI/C++/nm/GC tests.
+        def _compile_rt_obj(cf):
+            obj = os.path.join(tmp, "rt_" + os.path.basename(cf) + OBJ_EXT)
+            flags = ["-std=c11", "-O1", f"-I{rt_dir}", "-c", cf, "-o", obj]
+            if os.path.basename(cf) != "keel_cabi.c":
+                flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}", "-c", cf, "-o", obj]
+            run_cmd([clang, *flags])
+            return cf, obj
 
-        # 3. test_abi_v05.c warning-clean C11 compile & run
-        abi_bin = os.path.join(tmp, "test_abi_v05" + EXE_EXT)
-        run_cmd([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}",
-                 os.path.join(rt_dir, "test_abi_v05.c"), *rt_c_no_cabi, "-o", abi_bin, *LINK_LIBS])
-        abi_out = run_cmd([abi_bin], cwd=tmp).stdout.decode("utf-8", "replace")
-        assert "test_abi_v05_c:" in abi_out, f"unexpected test_abi_v05_c output: {abi_out!r}"
-        checks += 2
+        def _build_and_run_gc_dbg():
+            dbg_objs = []
+            def _compile_dbg(cf):
+                obj = os.path.join(tmp, "dbg_" + os.path.basename(cf) + OBJ_EXT)
+                run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", f"-I{rt_dir}", "-c", cf, "-o", obj])
+                return obj
+            dbg_srcs = [os.path.join(rt_dir, "test_gc_smoke.c"), *rt_c]
+            dbg_objs = parallel_call([lambda s=s: _compile_dbg(s) for s in dbg_srcs])
+            gc_dbg_bin = os.path.join(tmp, "test_gc_smoke_dbg" + EXE_EXT)
+            run_cmd([clang, "-std=c11", "-O1", *dbg_objs, "-o", gc_dbg_bin, *LINK_LIBS])
+            run_cmd([gc_dbg_bin], cwd=tmp, env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1"}))
+            return 1
 
-        # 4. C++17 extern "C" linkage against compiled runtime .o files
-        clangxx = shutil.which("clang++") or os.path.join(os.path.dirname(clang), "clang++" + EXE_EXT)
-        rt_objs = []
-        for cf in rt_c_no_cabi:
-            obj = os.path.join(tmp, os.path.basename(cf) + OBJ_EXT)
-            run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", "-c", cf, "-o", obj])
-            rt_objs.append(obj)
-        if os.path.isfile(clangxx):
+        phase1_tasks = [
+            lambda: ("perim", _check_gc_core_perimeter(clang, rt_dir, tmp)),
+            lambda: ("perim", _check_cabi_check_perimeter(clang, rt_dir, tmp)),
+            lambda: ("gc_dbg", _build_and_run_gc_dbg()),
+            *[lambda cf=cf: ("obj", _compile_rt_obj(cf)) for cf in rt_c],
+        ]
+        obj_map = {}
+        for kind, val in parallel_call(phase1_tasks):
+            if kind in ("perim", "gc_dbg"):
+                checks += val
+            else:
+                cf, obj = val
+                obj_map[cf] = obj
+        rt_objs = [obj_map[cf] for cf in rt_c_no_cabi]
+        rt_all_objs = [obj_map[cf] for cf in rt_c]
+
+        # 3-6. Run test_abi_v05, C++17 linkage, POSIX nm -g, and test_gc_smoke in parallel.
+        def _run_abi_v05():
+            abi_cwd = os.path.join(tmp, "run_abi_v05")
+            os.makedirs(abi_cwd, exist_ok=True)
+            abi_bin = os.path.join(tmp, "test_abi_v05" + EXE_EXT)
+            run_cmd([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}",
+                     os.path.join(rt_dir, "test_abi_v05.c"), *rt_objs, "-o", abi_bin, *LINK_LIBS])
+            abi_out = run_cmd([abi_bin], cwd=abi_cwd).stdout.decode("utf-8", "replace")
+            assert "test_abi_v05_c:" in abi_out, f"unexpected test_abi_v05_c output: {abi_out!r}"
+            return 2
+
+        def _run_cpp_linkage():
+            clangxx = shutil.which("clang++") or os.path.join(os.path.dirname(clang), "clang++" + EXE_EXT)
+            if not os.path.isfile(clangxx):
+                return 0
+            cpp_cwd = os.path.join(tmp, "run_cpp")
+            os.makedirs(cpp_cwd, exist_ok=True)
             cpp_src = os.path.join(tmp, "abi_cpp.cpp")
             cpp_bin = os.path.join(tmp, "abi_cpp" + EXE_EXT)
             write_file(
@@ -642,11 +759,12 @@ def suite_native_c_runtime():
             )
             run_cmd([clangxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{rt_dir}",
                      cpp_src, *rt_objs, "-o", cpp_bin, *LINK_LIBS])
-            run_cmd([cpp_bin], cwd=tmp)
-            checks += 1
+            run_cmd([cpp_bin], cwd=cpp_cwd)
+            return 1
 
-        # 5. Runtime symbol surface guard on POSIX via nm -g
-        if not IS_WIN:
+        def _run_nm_surface():
+            if IS_WIN:
+                return 0
             nm_out = run_cmd(["nm", "-g", *rt_objs]).stdout.decode("utf-8", "replace")
             syms = _parse_nm_defined_globals(nm_out)
             assert len(syms) >= 50, f"expected >= 50 runtime globals, got {len(syms)}"
@@ -658,20 +776,23 @@ def suite_native_c_runtime():
             for sym in syms:
                 if sym.startswith("keel_rt_") and sym not in public_rt_names:
                     assert sym in ALLOWED_PRIVATE_KEEL_RT, f"unlisted private keel_rt_* global: {sym}"
-            checks += 3
+            return 3
 
-        # 6. test_gc_smoke.c (normal + KEEL_GC_STRESS=1 + -DKEEL_DEBUG_GC shadow check)
-        gc_bin = os.path.join(tmp, "test_gc_smoke" + EXE_EXT)
-        run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", os.path.join(rt_dir, "test_gc_smoke.c"), *rt_c, "-o", gc_bin, *LINK_LIBS])
-        run_cmd([gc_bin], cwd=tmp)
-        checks += 1
-        run_cmd([gc_bin], cwd=tmp, env=make_env({"KEEL_GC_STRESS": "1"}))
-        checks += 1
-        gc_dbg_bin = os.path.join(tmp, "test_gc_smoke_dbg" + EXE_EXT)
-        run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", f"-I{rt_dir}",
-                 os.path.join(rt_dir, "test_gc_smoke.c"), *rt_c, "-o", gc_dbg_bin, *LINK_LIBS])
-        run_cmd([gc_dbg_bin], cwd=tmp, env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1"}))
-        checks += 1
+        def _run_gc_smoke():
+            gc_bin = os.path.join(tmp, "test_gc_smoke" + EXE_EXT)
+            run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", os.path.join(rt_dir, "test_gc_smoke.c"),
+                     *rt_all_objs, "-o", gc_bin, *LINK_LIBS])
+            cwd_norm = os.path.join(tmp, "gc_smoke_norm")
+            cwd_stress = os.path.join(tmp, "gc_smoke_stress")
+            os.makedirs(cwd_norm, exist_ok=True)
+            os.makedirs(cwd_stress, exist_ok=True)
+            parallel_call([
+                lambda: run_cmd([gc_bin], cwd=cwd_norm),
+                lambda: run_cmd([gc_bin], cwd=cwd_stress, env=make_env({"KEEL_GC_STRESS": "1"})),
+            ])
+            return 2
+
+        checks += sum(parallel_call([_run_abi_v05, _run_cpp_linkage, _run_nm_surface, _run_gc_smoke]))
 
     # 7. Golden KMI v1 hex fixture: exact 827 bytes, KMI1 magic, version=1, and valid BLAKE2b-256 trailer.
     golden_hex = open(os.path.join(REPO, "test/fixtures/golden_kmi_v1.hex"), "r", encoding="utf-8").read().strip()
@@ -688,13 +809,95 @@ def suite_native_c_runtime():
 # ---- 3. Keel Unit Test Suite (tests/self_hosted) ----
 
 def suite_keel_tests(keel):
-    checks = 0
-    for proj in ("tests/self_hosted",):
-        res = run_cmd([keel, "test", "-g", "--project", os.path.join(REPO, proj)], timeout=600)
+    proj_dir = os.path.join(REPO, "tests/self_hosted")
+    src_dir = os.path.join(proj_dir, "src")
+    test_files = sorted(f for f in os.listdir(src_dir) if f.endswith("_test.keel"))
+    if _MAX_WORKERS <= 1 or len(test_files) <= 1:
+        res = run_cmd([keel, "test", "-g", "--project", proj_dir], timeout=600)
         out = res.stdout.decode("utf-8", "replace")
-        assert "test result: ok." in out, f"unexpected test output for {proj}: {out}"
-        checks += 1
-    return checks
+        assert "test result: ok." in out, f"unexpected test output for tests/self_hosted: {out}"
+        return 1
+
+    # Shard each *_test.keel into an isolated wrapper manifest sharing one atomic --build-cache.
+    # Warm the shared cache once on the broadest file (compiler_unit_test.keel) so all remaining
+    # shards hit warm compiler .kmi/.obj and runtime .obj entries in parallel without duplicate compiles.
+    compiler_path = toml_escape_path(os.path.join(REPO, "compiler"))
+    lib_src = open(os.path.join(src_dir, "lib.keel"), "r", encoding="utf-8").read()
+    manifest_text = (
+        '[package]\n'
+        'name = "keel_self_hosted_tests"\n'
+        'version = "1.0.0"\n'
+        'src_dir = "src"\n\n'
+        '[dependencies]\n'
+        f'keel_compiler = {{ path = "{compiler_path}" }}\n'
+        'std = { builtin = "std" }\n'
+    )
+    with tempfile.TemporaryDirectory(prefix="keel_sh_unit_shards_") as tmp:
+        shared_cache = os.path.join(tmp, "bcache")
+        # Pre-create all hex bucket dirs + tmp before fanout to eliminate any mkdir_p EEXIST race.
+        os.makedirs(os.path.join(shared_cache, "tmp"), exist_ok=True)
+        for bucket in ("kmi", "sigs", "objects", "runtime", "glue", "bins"):
+            bdir = os.path.join(shared_cache, bucket)
+            os.makedirs(bdir, exist_ok=True)
+            for hx in range(256):
+                os.makedirs(os.path.join(bdir, f"{hx:02x}"), exist_ok=True)
+
+        # Warm shared_cache ONCE with a synthetic shard importing the union of all keel_compiler/std
+        # modules referenced across all *_test.keel files. That ensures 100% read-only cache hits on
+        # shared compiler/runtime modules during parallel fanout (zero concurrent writers per key).
+        union_imports = []
+        seen_imports = set()
+        for fname in test_files:
+            with open(os.path.join(src_dir, fname), "r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s.startswith("import package ") and (" keel_compiler " in s or " std " in s):
+                        # Strip `as alias` so identical modules don't collide on alias names.
+                        base = s.split(" as ", 1)[0].strip()
+                        if base not in seen_imports:
+                            seen_imports.add(base)
+                            union_imports.append(base)
+        if union_imports:
+            warm_dir = os.path.join(tmp, "shard__warm_cache")
+            warm_home = os.path.join(tmp, "home__warm_cache")
+            os.makedirs(warm_home, exist_ok=True)
+            write_file(os.path.join(warm_dir, "keel.toml"), manifest_text)
+            write_file(os.path.join(warm_dir, "src", "lib.keel"), lib_src)
+            warm_lines = [f"{imp} as _w{idx}" for idx, imp in enumerate(union_imports)]
+            warm_src = "\n".join(warm_lines) + "\npub fn test_cache_warm() -> Result[Unit, String] / {} = .Ok(unit)\n"
+            write_file(os.path.join(warm_dir, "src", "warm_test.keel"), warm_src)
+            warm_res = run_cmd(
+                [keel, "test", "-g", "--build-cache", shared_cache, "--project", warm_dir],
+                cwd=REPO,
+                env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(4, max(1, _MAX_WORKERS // 3)))}),
+                timeout=600,
+            )
+            assert "test result: ok." in warm_res.stdout.decode("utf-8", "replace"), "cache warmer failed"
+
+        def _run_shard(fname):
+            stem = fname[:-len(".keel")]
+            sdir = os.path.join(tmp, f"shard_{stem}")
+            shome = os.path.join(tmp, f"home_{stem}")
+            os.makedirs(shome, exist_ok=True)
+            write_file(os.path.join(sdir, "keel.toml"), manifest_text)
+            write_file(os.path.join(sdir, "src", "lib.keel"), lib_src)
+            shutil.copy2(os.path.join(src_dir, fname), os.path.join(sdir, "src", fname))
+            res = run_cmd(
+                [keel, "test", "-g", "--build-cache", shared_cache, "--project", sdir],
+                cwd=REPO,
+                env=make_env({"KEEL_HOME": shome, "KEEL_JOBS": "1"}),
+                timeout=600,
+            )
+            out = res.stdout.decode("utf-8", "replace")
+            assert "test result: ok." in out, f"unexpected test output for {fname}: {out}"
+            assert re.search(r"\b[1-9]\d* passed;", out), f"shard {fname} ran zero tests: {out}"
+            return 1
+
+        # Sort shards largest-first for LPT scheduling; every shard has its own KEEL_HOME and
+        # unique *_test.keel module key, while shared compiler/runtime objs are already warm.
+        ordered = sorted(test_files, key=lambda f: os.path.getsize(os.path.join(src_dir, f)), reverse=True)
+        parallel_call([lambda f=f: _run_shard(f) for f in ordered])
+    return 1
 
 
 # ---- 4. 5-Way Differential Parity (Ir_eval, Wasm_vm, Node V8, Native LLVM, Playground WASI) ----
@@ -708,107 +911,121 @@ def suite_five_way_parity(keel):
         ("test/fixtures/dogfood_v03.keel", "28", None),
     ]
     with tempfile.TemporaryDirectory(prefix="keel_sh_5way_") as tmp:
-        for rel_path, expected_val, expected_trace in fixtures:
+        node_script = (
+            'import fs from "node:fs"; '
+            'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+            'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
+            'console.log(JSON.stringify(r));'
+        )
+        pg_script = (
+            'import fs from "node:fs"; import vm from "node:vm"; '
+            'import { runKeelWasm } from "./playground/keel_wasm_host.mjs"; '
+            'vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8")); '
+            'const src = fs.readFileSync(process.argv[1], "utf8"); '
+            'const c = JSON.parse(KeelCompiler.compile(process.argv[1], src)); '
+            'if (!c.ok) throw new Error(JSON.stringify(c)); '
+            'const r = await runKeelWasm(Buffer.from(c.wasmBase64, "base64")); '
+            'console.log(JSON.stringify(r));'
+        )
+
+        def _check_fixture(rel_path, expected_val, expected_trace):
             fpath = os.path.join(REPO, rel_path)
-            # 1. Ir_eval
-            ev_out = run_cmd([keel, "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
-            # 2. Wasm_vm
-            vm_out = run_cmd([keel, "--run-wasm", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
-            assert ev_out == vm_out, f"eval vs wasm_vm mismatch on {rel_path}:\n{ev_out}\n---\n{vm_out}"
-            checks += 1
-            # 3. Native LLVM
-            nat_out = run_cmd([keel, "--run-native", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
-            assert nat_out == ev_out, f"native vs eval mismatch on {rel_path}:\n{nat_out}\n---\n{ev_out}"
-            checks += 1
-            # 4. Node V8 via --emit-wasm
             wasm_path = os.path.join(tmp, os.path.basename(rel_path) + ".wasm")
-            run_cmd([keel, "--emit-wasm", wasm_path, "--file", fpath])
-            node_script = (
-                'import fs from "node:fs"; '
-                'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
-                'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
-                'console.log(JSON.stringify(r));'
-            )
-            v8_json = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
+
+            def _run_v8():
+                run_cmd([keel, "--emit-wasm", wasm_path, "--file", fpath])
+                return json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
+
+            ev_out, vm_out, nat_out, v8_json, pg_json = parallel_call([
+                lambda: run_cmd([keel, "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([keel, "--run-wasm", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([keel, "--run-native", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                _run_v8,
+                lambda: json.loads(run_cmd([node, "--input-type=module", "-e", pg_script, fpath]).stdout.decode("utf-8")),
+            ])
+            assert ev_out == vm_out, f"eval vs wasm_vm mismatch on {rel_path}:\n{ev_out}\n---\n{vm_out}"
+            assert nat_out == ev_out, f"native vs eval mismatch on {rel_path}:\n{nat_out}\n---\n{ev_out}"
             assert v8_json["status"] == "ok" and v8_json["value"] == expected_val, f"V8 mismatch on {rel_path}: {v8_json}"
             if expected_trace is not None:
                 assert v8_json["trace"] == expected_trace, f"V8 trace mismatch on {rel_path}: {v8_json}"
-            checks += 1
-            # 5. Playground wasm32-wasip1
-            pg_script = (
-                'import fs from "node:fs"; import vm from "node:vm"; '
-                'import { runKeelWasm } from "./playground/keel_wasm_host.mjs"; '
-                'vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8")); '
-                'const src = fs.readFileSync(process.argv[1], "utf8"); '
-                'const c = JSON.parse(KeelCompiler.compile(process.argv[1], src)); '
-                'if (!c.ok) throw new Error(JSON.stringify(c)); '
-                'const r = await runKeelWasm(Buffer.from(c.wasmBase64, "base64")); '
+            assert pg_json == v8_json, f"Playground vs V8 mismatch on {rel_path}: {pg_json} != {v8_json}"
+            return 4
+
+        def _check_abi_v9():
+            v3_src = os.path.join(tmp, "abi_v3_ctrl.keel")
+            v3_wasm = os.path.join(tmp, "abi_v3_ctrl.wasm")
+            v9_wasm = os.path.join(tmp, "abi_v9_bad.wasm")
+            write_file(v3_src, "fn main() -> Int = 42\n")
+            run_cmd([keel, "--emit-wasm", v3_wasm, "--file", v3_src])
+            raw_wasm = open(v3_wasm, "rb").read()
+            assert b'"version":3' in raw_wasm, 'expected "version":3 in compiled WASM metadata'
+            patched_v9 = raw_wasm.replace(b'"version":3', b'"version":9', 1)
+            with open(v9_wasm, "wb") as f:
+                f.write(patched_v9)
+            js_v9 = run_cmd([node, os.path.join(REPO, "runtime/keel_wasm_host.mjs"), v9_wasm], check=False)
+            js_v9_err = js_v9.stderr.decode("utf-8", "replace") + js_v9.stdout.decode("utf-8", "replace")
+            assert js_v9.returncode != 0 and "unsupported Keel WASM ABI version" in js_v9_err, (
+                f"Node JS host failed to reject WASM ABI v9: rc={js_v9.returncode}, out={js_v9_err!r}"
+            )
+            return 1
+
+        def _check_fast_guard():
+            fast_src = os.path.join(tmp, "fast_guard.keel")
+            fast_bin = os.path.join(tmp, "fast_guard" + EXE_EXT)
+            write_file(
+                fast_src,
+                "fn leaf(x: Int) -> Int / {} = x + 1\n"
+                "fn main() -> Unit / IO {\n"
+                "  let v = match recover { leaf(41) } { .Ok(v) => v, .Err(_) => -1 }\n"
+                "  ignore(io.println(v.to_string()))\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-native", fast_bin, "--opt", "--no-cache", "--file", fast_src])
+            fg_norm_cwd = os.path.join(tmp, "fg_norm")
+            fg_d1_cwd = os.path.join(tmp, "fg_depth1")
+            fg_prof_cwd = os.path.join(tmp, "fg_prof")
+            for d in (fg_norm_cwd, fg_d1_cwd, fg_prof_cwd):
+                os.makedirs(d, exist_ok=True)
+            prof_path = os.path.join(fg_prof_cwd, "fast_guard_prof.json")
+            out_norm, out_depth1, _ = parallel_call([
+                lambda: run_cmd([fast_bin], cwd=fg_norm_cwd).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([fast_bin], cwd=fg_d1_cwd, env=make_env({"KEEL_RT_MAX_CALL_DEPTH": "1"})).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([fast_bin], cwd=fg_prof_cwd, env=make_env({"KEEL_RT_PROFILE": prof_path, "KEEL_RT_PROFILE_FORMAT": "summary"})),
+            ])
+            assert out_norm == "42", f"fast_guard normal expected '42', got {out_norm!r}"
+            assert out_depth1 == "-1", f"fast_guard depth=1 expected '-1', got {out_depth1!r}"
+            prof_json = json.loads(open(prof_path, "r", encoding="utf-8").read())
+            assert any("leaf" in fn_rec.get("name", "") and fn_rec.get("calls", 0) >= 1 for fn_rec in prof_json.get("functions", [])), (
+                f"KEEL_RT_PROFILE missed fastcc leaf function: {prof_json.get('functions')}"
+            )
+            return 3
+
+        def _check_stdin_cap():
+            stdin_src = os.path.join(tmp, "stdin_line_cap.keel")
+            stdin_wasm = os.path.join(tmp, "stdin_line_cap.wasm")
+            write_file(
+                stdin_src,
+                'fn main() -> Int / IO = match io.read_stdin_line() { .Err("io error") => 1, _ => 0 }\n',
+            )
+            run_cmd([keel, "--emit-wasm", stdin_wasm, "--file", stdin_src])
+            cap_script = (
+                'import fs from "node:fs"; '
+                'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+                'const big = new Uint8Array(16 * 1024 * 1024 + 64); big.fill(65); '
+                'const r = await runKeelWasm(fs.readFileSync(process.argv[1]), { stdin: big }); '
                 'console.log(JSON.stringify(r));'
             )
-            pg_json = json.loads(run_cmd([node, "--input-type=module", "-e", pg_script, fpath]).stdout.decode("utf-8"))
-            assert pg_json == v8_json, f"Playground vs V8 mismatch on {rel_path}: {pg_json} != {v8_json}"
-            checks += 1
+            cap_json = json.loads(run_cmd([node, "--input-type=module", "-e", cap_script, stdin_wasm]).stdout.decode("utf-8"))
+            assert cap_json["status"] == "ok" and cap_json["value"] == "1", f"JS host read_stdin_line cap failed: {cap_json}"
+            return 1
 
-        # WASM ABI v3 rejection of patched v9 metadata in both Wasm_vm and Node JS host
-        v3_src = os.path.join(tmp, "abi_v3_ctrl.keel")
-        v3_wasm = os.path.join(tmp, "abi_v3_ctrl.wasm")
-        v9_wasm = os.path.join(tmp, "abi_v9_bad.wasm")
-        write_file(v3_src, "fn main() -> Int = 42\n")
-        run_cmd([keel, "--emit-wasm", v3_wasm, "--file", v3_src])
-        raw_wasm = open(v3_wasm, "rb").read()
-        assert b'"version":3' in raw_wasm, 'expected "version":3 in compiled WASM metadata'
-        patched_v9 = raw_wasm.replace(b'"version":3', b'"version":9', 1)
-        with open(v9_wasm, "wb") as f:
-            f.write(patched_v9)
-        js_v9 = run_cmd([node, os.path.join(REPO, "runtime/keel_wasm_host.mjs"), v9_wasm], check=False)
-        js_v9_err = js_v9.stderr.decode("utf-8", "replace") + js_v9.stdout.decode("utf-8", "replace")
-        assert js_v9.returncode != 0 and "unsupported Keel WASM ABI version" in js_v9_err, (
-            f"Node JS host failed to reject WASM ABI v9: rc={js_v9.returncode}, out={js_v9_err!r}"
-        )
-        checks += 1
-
-        # P3 fastcc runtime guard checks: KEEL_RT_MAX_CALL_DEPTH=1 and KEEL_RT_PROFILE=summary
-        fast_src = os.path.join(tmp, "fast_guard.keel")
-        fast_bin = os.path.join(tmp, "fast_guard" + EXE_EXT)
-        write_file(
-            fast_src,
-            "fn leaf(x: Int) -> Int / {} = x + 1\n"
-            "fn main() -> Unit / IO {\n"
-            "  let v = match recover { leaf(41) } { .Ok(v) => v, .Err(_) => -1 }\n"
-            "  ignore(io.println(v.to_string()))\n"
-            "}\n",
-        )
-        run_cmd([keel, "--emit-native", fast_bin, "--opt", "--no-cache", "--file", fast_src])
-        out_norm = run_cmd([fast_bin]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
-        assert out_norm == "42", f"fast_guard normal expected '42', got {out_norm!r}"
-        out_depth1 = run_cmd([fast_bin], env=make_env({"KEEL_RT_MAX_CALL_DEPTH": "1"})).stdout.decode("utf-8").replace("\r\n", "\n").strip()
-        assert out_depth1 == "-1", f"fast_guard depth=1 expected '-1', got {out_depth1!r}"
-        prof_path = os.path.join(tmp, "fast_guard_prof.json")
-        run_cmd([fast_bin], env=make_env({"KEEL_RT_PROFILE": prof_path, "KEEL_RT_PROFILE_FORMAT": "summary"}))
-        prof_json = json.loads(open(prof_path, "r", encoding="utf-8").read())
-        assert any("leaf" in fn_rec.get("name", "") and fn_rec.get("calls", 0) >= 1 for fn_rec in prof_json.get("functions", [])), (
-            f"KEEL_RT_PROFILE missed fastcc leaf function: {prof_json.get('functions')}"
-        )
-        checks += 3
-
-        # v0.8 JS host bounded read_stdin_line (>16 MiB without newline rejected with Err("io error"))
-        stdin_src = os.path.join(tmp, "stdin_line_cap.keel")
-        stdin_wasm = os.path.join(tmp, "stdin_line_cap.wasm")
-        write_file(
-            stdin_src,
-            'fn main() -> Int / IO = match io.read_stdin_line() { .Err("io error") => 1, _ => 0 }\n',
-        )
-        run_cmd([keel, "--emit-wasm", stdin_wasm, "--file", stdin_src])
-        cap_script = (
-            'import fs from "node:fs"; '
-            'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
-            'const big = new Uint8Array(16 * 1024 * 1024 + 64); big.fill(65); '
-            'const r = await runKeelWasm(fs.readFileSync(process.argv[1]), { stdin: big }); '
-            'console.log(JSON.stringify(r));'
-        )
-        cap_json = json.loads(run_cmd([node, "--input-type=module", "-e", cap_script, stdin_wasm]).stdout.decode("utf-8"))
-        assert cap_json["status"] == "ok" and cap_json["value"] == "1", f"JS host read_stdin_line cap failed: {cap_json}"
-        checks += 1
+        tasks = [
+            *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
+            _check_abi_v9,
+            _check_fast_guard,
+            _check_stdin_cap,
+        ]
+        checks += sum(parallel_call(tasks))
     return checks
 
 
@@ -826,230 +1043,252 @@ def _find_z3():
 
 
 def suite_cli_pkg_opt_interop(keel):
-    checks = 0
     node = shutil.which("node")
     clang = shutil.which("clang")
     z3 = _find_z3()
     with tempfile.TemporaryDirectory(prefix="keel_sh_cli_") as tmp:
-        # Cargo-style project workflow: new, check, build, build --wasm, run, run --wasm, run --eval, test, test --wasm
-        app_dir = os.path.join(tmp, "demo_app")
-        cache_dir = os.path.join(tmp, "bcache")
-        run_cmd([keel, "new", app_dir, "--bin", "--no-std"])
-        run_cmd([keel, "check", "--project", app_dir])
-        run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
-        run_cmd([keel, "build", "--wasm", "--project", app_dir])
-        out_nat = run_cmd([keel, "run", "--build-cache", cache_dir, "--project", app_dir]).stdout.decode("utf-8")
-        out_wasm = run_cmd([keel, "run", "--wasm", "--project", app_dir]).stdout.decode("utf-8")
-        out_eval = run_cmd([keel, "run", "--eval", "--project", app_dir]).stdout.decode("utf-8")
-        assert out_nat == out_wasm == out_eval, f"run parity mismatch: {out_nat!r} / {out_wasm!r} / {out_eval!r}"
-        checks += 4
+        def _sub_cargo_and_git():
+            sub_checks = 0
+            # Cargo-style project workflow: keep commands sharing `app_dir` serialized so
+            # target/debug outputs and keel.lock auto-sync never race on the same workspace.
+            app_dir = os.path.join(tmp, "demo_app")
+            cache_dir = os.path.join(tmp, "bcache")
+            run_cmd([keel, "new", app_dir, "--bin", "--no-std"])
+            run_cmd([keel, "check", "--project", app_dir])
+            run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
+            run_cmd([keel, "build", "--wasm", "--project", app_dir])
+            out_nat = run_cmd([keel, "run", "--build-cache", cache_dir, "--project", app_dir]).stdout.decode("utf-8")
+            out_wasm = run_cmd([keel, "run", "--wasm", "--project", app_dir]).stdout.decode("utf-8")
+            out_eval = run_cmd([keel, "run", "--eval", "--project", app_dir]).stdout.decode("utf-8")
+            assert out_nat == out_wasm == out_eval, f"run parity mismatch: {out_nat!r} / {out_wasm!r} / {out_eval!r}"
+            sub_checks += 4
 
-        # Add unit test + run `keel test` and `keel test --wasm`
-        write_file(os.path.join(app_dir, "src/math_test.keel"), 'pub fn test_add() -> Result[Unit, String] / {} = if 2 + 2 == 4 { .Ok(unit) } else { .Err("bad") }\n')
-        run_cmd([keel, "test", "--build-cache", cache_dir, "--project", app_dir])
-        run_cmd([keel, "test", "--wasm", "--project", app_dir])
-        checks += 2
+            # Add unit test + run `keel test` and `keel test --wasm`
+            write_file(os.path.join(app_dir, "src/math_test.keel"), 'pub fn test_add() -> Result[Unit, String] / {} = if 2 + 2 == 4 { .Ok(unit) } else { .Err("bad") }\n')
+            run_cmd([keel, "test", "--build-cache", cache_dir, "--project", app_dir])
+            run_cmd([keel, "test", "--wasm", "--project", app_dir])
+            sub_checks += 2
 
-        # Warm build cache check + DWARF -g build + WASM debug/library build parity
-        run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
-        run_cmd([keel, "build", "-g", "--build-cache", cache_dir, "--project", app_dir])
-        run_cmd([keel, "build", "--wasm", "-g", "--project", app_dir])
-        assert os.path.isfile(os.path.join(app_dir, "target", "debug", "demo_app.wasm")), "missing debug wasm artifact"
-        lib_only_dir = os.path.join(tmp, "lib_only")
-        run_cmd([keel, "new", lib_only_dir, "--lib", "--no-std"])
-        lib_wasm_out = run_cmd([keel, "build", "--wasm", "--project", lib_only_dir]).stdout.decode("utf-8")
-        assert "checked library lib_only" in lib_wasm_out, f"unexpected lib --wasm build output: {lib_wasm_out}"
-        checks += 4
+            # Warm build cache check + DWARF -g build + WASM debug/library build parity
+            run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
+            run_cmd([keel, "build", "-g", "--build-cache", cache_dir, "--project", app_dir])
+            run_cmd([keel, "build", "--wasm", "-g", "--project", app_dir])
+            assert os.path.isfile(os.path.join(app_dir, "target", "debug", "demo_app.wasm")), "missing debug wasm artifact"
+            lib_only_dir = os.path.join(tmp, "lib_only")
+            run_cmd([keel, "new", lib_only_dir, "--lib", "--no-std"])
+            lib_wasm_out = run_cmd([keel, "build", "--wasm", "--project", lib_only_dir]).stdout.decode("utf-8")
+            assert "checked library lib_only" in lib_wasm_out, f"unexpected lib --wasm build output: {lib_wasm_out}"
+            sub_checks += 4
 
-        # WASM CLI panic includes primary source location (regression for test_cli_v04.ml:234)
-        panic_dir = os.path.join(tmp, "panic_app")
-        write_file(os.path.join(panic_dir, "keel.toml"), '[package]\nname = "panic_app"\nversion = "0.1.0"\n')
-        write_file(os.path.join(panic_dir, "src/main.keel"), 'pub fn main() -> Int / {} = panic("boom")\n')
-        panic_res = run_cmd([keel, "--run-wasm", "--project", panic_dir], check=False)
-        panic_err = panic_res.stderr.decode("utf-8", "replace")
-        assert panic_res.returncode == 1 and "boom" in panic_err and "main.keel" in panic_err, (
-            f"WASM panic missing location: rc={panic_res.returncode}, err={panic_err!r}"
-        )
-        checks += 1
+            # Git dependency resolution, keel.lock, --locked/--frozen, overrides & release-check
+            git = shutil.which("git")
+            assert git, "git required for package manager tests"
+            keel_home = os.path.join(tmp, "keel_home")
+            os.makedirs(keel_home, exist_ok=True)
+            git_env = make_env({"KEEL_HOME": keel_home, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
+            git_repo = os.path.join(tmp, "greeter_repo")
+            write_file(os.path.join(git_repo, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
+            write_file(os.path.join(git_repo, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-git"\n')
+            run_cmd([git, "init", "-b", "main"], cwd=git_repo, env=git_env)
+            run_cmd([git, "config", "user.email", "test@keel.local"], cwd=git_repo, env=git_env)
+            run_cmd([git, "config", "user.name", "Keel Test"], cwd=git_repo, env=git_env)
+            run_cmd([git, "add", "."], cwd=git_repo, env=git_env)
+            run_cmd([git, "commit", "-m", "v0.1.0"], cwd=git_repo, env=git_env)
+            run_cmd([git, "tag", "v0.1.0"], cwd=git_repo, env=git_env)
 
-        # Git dependency resolution, keel.lock, --locked/--frozen, overrides & release-check
-        git = shutil.which("git")
-        assert git, "git required for package manager tests"
-        keel_home = os.path.join(tmp, "keel_home")
-        os.makedirs(keel_home, exist_ok=True)
-        git_env = make_env({"KEEL_HOME": keel_home, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
-        git_repo = os.path.join(tmp, "greeter_repo")
-        write_file(os.path.join(git_repo, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
-        write_file(os.path.join(git_repo, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-git"\n')
-        run_cmd([git, "init", "-b", "main"], cwd=git_repo, env=git_env)
-        run_cmd([git, "config", "user.email", "test@keel.local"], cwd=git_repo, env=git_env)
-        run_cmd([git, "config", "user.name", "Keel Test"], cwd=git_repo, env=git_env)
-        run_cmd([git, "add", "."], cwd=git_repo, env=git_env)
-        run_cmd([git, "commit", "-m", "v0.1.0"], cwd=git_repo, env=git_env)
-        run_cmd([git, "tag", "v0.1.0"], cwd=git_repo, env=git_env)
+            patch_dir = os.path.join(tmp, "greeter_patch")
+            write_file(os.path.join(patch_dir, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
+            write_file(os.path.join(patch_dir, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-override"\n')
 
-        patch_dir = os.path.join(tmp, "greeter_patch")
-        write_file(os.path.join(patch_dir, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
-        write_file(os.path.join(patch_dir, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-override"\n')
+            git_app = os.path.join(tmp, "git_app")
+            write_file(os.path.join(git_app, "keel.toml"), '[package]\nname = "git_app"\nversion = "0.1.0"\n[dependencies]\nstd = { builtin = "std" }\n')
+            write_file(os.path.join(git_app, "src/lib.keel"), 'pub fn greet() -> String / {} = "hi"\n')
+            write_file(os.path.join(git_app, "src/main.keel"), 'import package greeter\npub fn main() -> Result[Unit, String] / IO = io.println(greeter.msg())\n')
+            git_url = file_uri(git_repo)
+            run_cmd([keel, "add", "--git", git_url, "--version", "^0.1.0", "-p", git_app], env=git_env)
+            assert os.path.isfile(os.path.join(git_app, "keel.lock")), "missing keel.lock after git add"
+            run_cmd([keel, "check", "--locked", "-p", git_app], env=git_env)
+            git_out = run_cmd([keel, "run", "--frozen", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
+            assert git_out == "from-git", f"unexpected git dep output: {git_out!r}"
+            run_cmd([keel, "override", "add", "greeter", "--path", patch_dir, "-p", git_app], env=git_env)
+            ov_out = run_cmd([keel, "run", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
+            assert ov_out == "from-override", f"unexpected override output: {ov_out!r}"
+            rc_fail = run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env, check=False)
+            assert rc_fail.returncode != 0, "release-check must reject active overrides"
+            run_cmd([keel, "override", "clear", "-p", git_app], env=git_env)
+            run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env)
+            sub_checks += 6
+            return sub_checks
 
-        git_app = os.path.join(tmp, "git_app")
-        write_file(os.path.join(git_app, "keel.toml"), '[package]\nname = "git_app"\nversion = "0.1.0"\n[dependencies]\nstd = { builtin = "std" }\n')
-        write_file(os.path.join(git_app, "src/lib.keel"), 'pub fn greet() -> String / {} = "hi"\n')
-        write_file(os.path.join(git_app, "src/main.keel"), 'import package greeter\npub fn main() -> Result[Unit, String] / IO = io.println(greeter.msg())\n')
-        git_url = file_uri(git_repo)
-        run_cmd([keel, "add", "--git", git_url, "--version", "^0.1.0", "-p", git_app], env=git_env)
-        assert os.path.isfile(os.path.join(git_app, "keel.lock")), "missing keel.lock after git add"
-        run_cmd([keel, "check", "--locked", "-p", git_app], env=git_env)
-        git_out = run_cmd([keel, "run", "--frozen", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
-        assert git_out == "from-git", f"unexpected git dep output: {git_out!r}"
-        run_cmd([keel, "override", "add", "greeter", "--path", patch_dir, "-p", git_app], env=git_env)
-        ov_out = run_cmd([keel, "run", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
-        assert ov_out == "from-override", f"unexpected override output: {ov_out!r}"
-        rc_fail = run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env, check=False)
-        assert rc_fail.returncode != 0, "release-check must reject active overrides"
-        run_cmd([keel, "override", "clear", "-p", git_app], env=git_env)
-        run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env)
-        checks += 6
+        def _sub_wasm_panic():
+            panic_dir = os.path.join(tmp, "panic_app")
+            write_file(os.path.join(panic_dir, "keel.toml"), '[package]\nname = "panic_app"\nversion = "0.1.0"\n')
+            write_file(os.path.join(panic_dir, "src/main.keel"), 'pub fn main() -> Int / {} = panic("boom")\n')
+            panic_res = run_cmd([keel, "--run-wasm", "--project", panic_dir], check=False)
+            panic_err = panic_res.stderr.decode("utf-8", "replace")
+            assert panic_res.returncode == 1 and "boom" in panic_err and "main.keel" in panic_err, (
+                f"WASM panic missing location: rc={panic_res.returncode}, err={panic_err!r}"
+            )
+            return 1
 
-        # Legacy dump phases
-        e2e = os.path.join(REPO, "test/fixtures/e2e_v03.keel")
-        for flag in ("--dump-tokens", "--dump-ast", "--dump-desugar", "--dump-ir", "--dump-wat", "--dump-llvm"):
-            out = run_cmd([keel, flag, "--file", e2e]).stdout.decode("utf-8")
-            assert len(out) > 20, f"empty {flag}"
-            checks += 1
+        def _sub_dumps():
+            e2e = os.path.join(REPO, "test/fixtures/e2e_v03.keel")
+            flags = ("--dump-tokens", "--dump-ast", "--dump-desugar", "--dump-ir", "--dump-wat", "--dump-llvm")
+            def _one(flag):
+                out = run_cmd([keel, flag, "--file", e2e]).stdout.decode("utf-8")
+                assert len(out) > 20, f"empty {flag}"
+                return 1
+            return sum(parallel_call([lambda fl=fl: _one(fl) for fl in flags]))
 
-        # --emit-wasm-esm + live Node ESM import
-        esm_src = os.path.join(tmp, "esm_lib.keel")
-        write_file(esm_src, "pub fn add(a: Int, b: Int) -> Int / {} = a + b\npub fn greet(name: String) -> Result[String, String] / {} = if name == \"\" { .Err(\"empty\") } else { .Ok(\"hi ${name}\") }\n")
-        esm_out = os.path.join(tmp, "esm_out/mod.mjs")
-        os.makedirs(os.path.dirname(esm_out), exist_ok=True)
-        run_cmd([keel, "--emit-wasm-esm", esm_out, "--file", esm_src])
-        esm_uri = file_uri(esm_out)
-        esm_check = (
-            'import assert from "node:assert/strict"; '
-            f'import {{ instantiate }} from "{esm_uri}"; '
-            'const m = await instantiate(); '
-            'assert.equal(await m.add(20n, 22n), 42n); '
-            'assert.deepEqual(await m.greet("keel"), { ok: true, value: "hi keel" }); '
-            'assert.deepEqual(await m.greet(""), { ok: false, error: "empty" }); '
-            'm.dispose();'
-        )
-        run_cmd([node, "--input-type=module", "-e", esm_check])
-        checks += 1
+        def _sub_wasm_esm():
+            esm_src = os.path.join(tmp, "esm_lib.keel")
+            write_file(esm_src, "pub fn add(a: Int, b: Int) -> Int / {} = a + b\npub fn greet(name: String) -> Result[String, String] / {} = if name == \"\" { .Err(\"empty\") } else { .Ok(\"hi ${name}\") }\n")
+            esm_out = os.path.join(tmp, "esm_out/mod.mjs")
+            os.makedirs(os.path.dirname(esm_out), exist_ok=True)
+            run_cmd([keel, "--emit-wasm-esm", esm_out, "--file", esm_src])
+            esm_uri = file_uri(esm_out)
+            esm_check = (
+                'import assert from "node:assert/strict"; '
+                f'import {{ instantiate }} from "{esm_uri}"; '
+                'const m = await instantiate(); '
+                'assert.equal(await m.add(20n, 22n), 42n); '
+                'assert.deepEqual(await m.greet("keel"), { ok: true, value: "hi keel" }); '
+                'assert.deepEqual(await m.greet(""), { ok: false, error: "empty" }); '
+                'm.dispose();'
+            )
+            run_cmd([node, "--input-type=module", "-e", esm_check])
+            return 1
 
-        # C interop: --emit-static + --emit-header + clang link & run
-        c_lib_dir = os.path.join(tmp, "clib")
-        write_file(os.path.join(c_lib_dir, "keel.toml"), '[package]\nname = "clib"\nversion = "0.1.0"\nlib = "lib"\nsrc_dir = "src"\n')
-        write_file(os.path.join(c_lib_dir, "src/lib.keel"), "module lib\npub fn mul(a: Int, b: Int) -> Int / {} = a * b\n")
-        static_a = os.path.join(tmp, "libclib.a")
-        header_h = os.path.join(tmp, "clib.h")
-        run_cmd([keel, "--emit-static", static_a, "--emit-header", header_h, "--c-prefix", "clib", "--project", c_lib_dir, "--no-cache"])
-        host_c = os.path.join(tmp, "host.c")
-        write_file(
-            host_c,
-            '#include <stdio.h>\n#include "clib.h"\n'
-            'int main(void) {\n'
-            '  clib_instance *inst = NULL;\n'
-            '  KeelCabiBytes err = { NULL, 0 };\n'
-            '  if (clib_create(&inst, &err) != KEEL_CABI_OK) return 1;\n'
-            '  int64_t r = 0;\n'
-            '  int32_t rc = clib_mul(inst, 6, 7, &r);\n'
-            '  clib_destroy(inst);\n'
-            '  if (rc != KEEL_CABI_OK) return 2;\n'
-            '  printf("%lld\\n", (long long)r);\n'
-            '  return r == 42 ? 0 : 3;\n'
-            '}\n',
-        )
-        host_bin = os.path.join(tmp, "host_bin" + EXE_EXT)
-        run_cmd([clang, "-std=c11", "-DCLIB_STATIC", f"-I{tmp}", host_c, static_a, "-o", host_bin, *LINK_LIBS, *THREAD_LIBS])
-        out_c = run_cmd([host_bin]).stdout.decode("utf-8").strip()
-        assert out_c == "42", f"C interop expected 42, got {out_c}"
-        checks += 1
+        def _sub_c_interop():
+            c_lib_dir = os.path.join(tmp, "clib")
+            write_file(os.path.join(c_lib_dir, "keel.toml"), '[package]\nname = "clib"\nversion = "0.1.0"\nlib = "lib"\nsrc_dir = "src"\n')
+            write_file(os.path.join(c_lib_dir, "src/lib.keel"), "module lib\npub fn mul(a: Int, b: Int) -> Int / {} = a * b\n")
+            static_a = os.path.join(tmp, "libclib.a")
+            header_h = os.path.join(tmp, "clib.h")
+            run_cmd([keel, "--emit-static", static_a, "--emit-header", header_h, "--c-prefix", "clib", "--project", c_lib_dir, "--no-cache"])
+            host_c = os.path.join(tmp, "host.c")
+            write_file(
+                host_c,
+                '#include <stdio.h>\n#include "clib.h"\n'
+                'int main(void) {\n'
+                '  clib_instance *inst = NULL;\n'
+                '  KeelCabiBytes err = { NULL, 0 };\n'
+                '  if (clib_create(&inst, &err) != KEEL_CABI_OK) return 1;\n'
+                '  int64_t r = 0;\n'
+                '  int32_t rc = clib_mul(inst, 6, 7, &r);\n'
+                '  clib_destroy(inst);\n'
+                '  if (rc != KEEL_CABI_OK) return 2;\n'
+                '  printf("%lld\\n", (long long)r);\n'
+                '  return r == 42 ? 0 : 3;\n'
+                '}\n',
+            )
+            host_bin = os.path.join(tmp, "host_bin" + EXE_EXT)
+            run_cmd([clang, "-std=c11", "-DCLIB_STATIC", f"-I{tmp}", host_c, static_a, "-o", host_bin, *LINK_LIBS, *THREAD_LIBS])
+            out_c = run_cmd([host_bin]).stdout.decode("utf-8").strip()
+            assert out_c == "42", f"C interop expected 42, got {out_c}"
+            return 1
 
-        # Debug GC stress + shadow-heap isomorphism counter assertion on compiled e2e_v03.keel
-        rt_dir = os.path.join(REPO, "runtime/native")
-        rt_c_no_cabi = [
-            os.path.join(rt_dir, f)
-            for f in sorted(os.listdir(rt_dir))
-            if f.endswith(".c") and not f.startswith("test_") and f != "keel_cabi.c"
+        def _sub_debug_gc():
+            e2e = os.path.join(REPO, "test/fixtures/e2e_v03.keel")
+            rt_dir = os.path.join(REPO, "runtime/native")
+            rt_c_no_cabi = [
+                os.path.join(rt_dir, f)
+                for f in sorted(os.listdir(rt_dir))
+                if f.endswith(".c") and not f.startswith("test_") and f != "keel_cabi.c"
+            ]
+            e2e_ll = os.path.join(tmp, "e2e_dbg.ll")
+            e2e_dbg_bin = os.path.join(tmp, "e2e_dbg" + EXE_EXT)
+            def _compile_dbg_c(cf):
+                obj = os.path.join(tmp, "e2edbg_" + os.path.basename(cf) + OBJ_EXT)
+                run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", f"-I{rt_dir}", "-c", cf, "-o", obj])
+                return obj
+            results = parallel_call([
+                lambda: run_cmd([keel, "--emit-llvm", e2e_ll, "--file", e2e]),
+                *[lambda cf=cf: _compile_dbg_c(cf) for cf in rt_c_no_cabi],
+            ])
+            dbg_objs = results[1:]
+            run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", "-Wno-override-module", f"-I{rt_dir}",
+                     e2e_ll, *dbg_objs, "-o", e2e_dbg_bin, *LINK_LIBS])
+            dbg_res = run_cmd(
+                [e2e_dbg_bin],
+                cwd=tmp,
+                env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1", "KEEL_RT_GC_STATS": "1"}),
+            )
+            dbg_out = dbg_res.stdout.decode("utf-8", "replace")
+            dbg_err = dbg_res.stderr.decode("utf-8", "replace")
+            assert "44" in dbg_out, f"debug GC e2e output mismatch: {dbg_out!r}"
+            m_min = re.search(r"minor_gcs=(\d+)", dbg_err)
+            m_maj = re.search(r"major_gcs=(\d+)", dbg_err)
+            m_shd = re.search(r"shadow_checks=(\d+)", dbg_err)
+            assert m_min and m_maj and m_shd, f"missing [keel-gc] shadow counters in stderr: {dbg_err!r}"
+            minor_gcs, major_gcs, shadow_checks = int(m_min.group(1)), int(m_maj.group(1)), int(m_shd.group(1))
+            assert minor_gcs > 0 and shadow_checks == minor_gcs + major_gcs, (
+                f"unexpected GC shadow counters: minor={minor_gcs}, major={major_gcs}, shadow={shadow_checks}"
+            )
+            return 2
+
+        def _sub_opt_z3():
+            sub_checks = 0
+            opt_src = os.path.join(tmp, "opt_test.keel")
+            write_file(
+                opt_src,
+                "fn fold(n: Int) -> Int / {} {\n"
+                "  let x = (20 + 22) * 1\n"
+                "  if true { x + n - n } else { 0 }\n"
+                "}\n"
+                "fn main() -> Int / {} = fold(7)\n",
+            )
+            if os.environ.get("KEEL_REQUIRE_Z3") == "1":
+                assert z3, "z3 required when KEEL_REQUIRE_Z3=1"
+            opt_tasks = [
+                lambda: run_cmd([keel, "--no-opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8"),
+                lambda: run_cmd([keel, "--opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8"),
+                lambda: run_cmd([keel, "--no-opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([keel, "--opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([keel, "--opt", "--no-opt", "--file", opt_src], check=False),
+            ]
+            if z3:
+                opt_tasks.append(lambda: run_cmd([keel, "--opt", "--verify-opt", "--file", opt_src]).stdout.decode("utf-8").strip())
+            opt_res = parallel_call(opt_tasks)
+            ir_no_opt, ir_opt, out_no_opt, out_opt, conflict = opt_res[:5]
+            assert ir_opt != ir_no_opt and len(ir_opt) < len(ir_no_opt), "expected --opt to simplify pure IR"
+            assert out_no_opt == out_opt and "42" in out_opt, f"opt parity mismatch: {out_no_opt!r} vs {out_opt!r}"
+            assert conflict.returncode != 0, "expected --opt --no-opt conflict to fail"
+            sub_checks += 3
+            if z3:
+                assert "42" in opt_res[5], f"opt verify unexpected: {opt_res[5]}"
+                sub_checks += 1
+            return sub_checks
+
+        def _sub_binary_stdio():
+            io_src = os.path.join(tmp, "io_test.keel")
+            write_file(
+                io_src,
+                'fn main() -> Result[Unit, String] / IO {\n'
+                '  let l = io.read_stdin_line()?\n'
+                '  match l { .Some(s) => io.write_stdout_bytes(s.bytes()), .None => .Ok(unit) }\n'
+                '}\n',
+            )
+            io_res = run_cmd([keel, "--run-native", "--file", io_src], stdin_bytes=b"hello-wasi\n")
+            assert io_res.stdout.startswith(b"hello-wasi"), f"binary stdio mismatch: {io_res.stdout!r}"
+            return 1
+
+        tasks = [
+            lambda: _check_v08b_opaque_and_exports(keel, tmp, z3),
+            _sub_cargo_and_git,
+            lambda: _check_v09_p1_parallel_and_summaries(keel, tmp),
+            lambda: _check_v09_p0_perf_and_cache(keel, tmp),
+            lambda: _check_v09_p2_scalar_and_ctfe_parity(keel, tmp),
+            _sub_debug_gc,
+            _sub_c_interop,
+            _sub_opt_z3,
+            lambda: _check_run_native_open_stdin(keel, tmp),
+            _sub_dumps,
+            _sub_wasm_esm,
+            _sub_binary_stdio,
+            _sub_wasm_panic,
         ]
-        e2e_ll = os.path.join(tmp, "e2e_dbg.ll")
-        e2e_dbg_bin = os.path.join(tmp, "e2e_dbg" + EXE_EXT)
-        run_cmd([keel, "--emit-llvm", e2e_ll, "--file", e2e])
-        run_cmd([clang, "-std=c11", "-O1", "-DKEEL_DEBUG_GC", "-Wno-override-module", f"-I{rt_dir}",
-                 e2e_ll, *rt_c_no_cabi, "-o", e2e_dbg_bin, *LINK_LIBS])
-        dbg_res = run_cmd(
-            [e2e_dbg_bin],
-            cwd=tmp,
-            env=make_env({"KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1", "KEEL_RT_GC_STATS": "1"}),
-        )
-        dbg_out = dbg_res.stdout.decode("utf-8", "replace")
-        dbg_err = dbg_res.stderr.decode("utf-8", "replace")
-        assert "44" in dbg_out, f"debug GC e2e output mismatch: {dbg_out!r}"
-        m_min = re.search(r"minor_gcs=(\d+)", dbg_err)
-        m_maj = re.search(r"major_gcs=(\d+)", dbg_err)
-        m_shd = re.search(r"shadow_checks=(\d+)", dbg_err)
-        assert m_min and m_maj and m_shd, f"missing [keel-gc] shadow counters in stderr: {dbg_err!r}"
-        minor_gcs, major_gcs, shadow_checks = int(m_min.group(1)), int(m_maj.group(1)), int(m_shd.group(1))
-        assert minor_gcs > 0 and shadow_checks == minor_gcs + major_gcs, (
-            f"unexpected GC shadow counters: minor={minor_gcs}, major={major_gcs}, shadow={shadow_checks}"
-        )
-        checks += 2
-
-        # --opt / --no-opt / flag conflicts + mandatory Z3 --verify-opt when KEEL_REQUIRE_Z3=1
-        opt_src = os.path.join(tmp, "opt_test.keel")
-        write_file(
-            opt_src,
-            "fn fold(n: Int) -> Int / {} {\n"
-            "  let x = (20 + 22) * 1\n"
-            "  if true { x + n - n } else { 0 }\n"
-            "}\n"
-            "fn main() -> Int / {} = fold(7)\n",
-        )
-        ir_no_opt = run_cmd([keel, "--no-opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8")
-        ir_opt = run_cmd([keel, "--opt", "--dump-ir", "--file", opt_src]).stdout.decode("utf-8")
-        assert ir_opt != ir_no_opt and len(ir_opt) < len(ir_no_opt), "expected --opt to simplify pure IR"
-        out_no_opt = run_cmd([keel, "--no-opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip()
-        out_opt = run_cmd([keel, "--opt", "--run-native", "--file", opt_src]).stdout.decode("utf-8").strip()
-        assert out_no_opt == out_opt and "42" in out_opt, f"opt parity mismatch: {out_no_opt!r} vs {out_opt!r}"
-        conflict = run_cmd([keel, "--opt", "--no-opt", "--file", opt_src], check=False)
-        assert conflict.returncode != 0, "expected --opt --no-opt conflict to fail"
-        checks += 3
-        if os.environ.get("KEEL_REQUIRE_Z3") == "1":
-            assert z3, "z3 required when KEEL_REQUIRE_Z3=1"
-        if z3:
-            opt_v_out = run_cmd([keel, "--opt", "--verify-opt", "--file", opt_src]).stdout.decode("utf-8").strip()
-            assert "42" in opt_v_out, f"opt verify unexpected: {opt_v_out}"
-            checks += 1
-
-        # Binary stdio host builtins (M1)
-        io_src = os.path.join(tmp, "io_test.keel")
-        write_file(
-            io_src,
-            'fn main() -> Result[Unit, String] / IO {\n'
-            '  let l = io.read_stdin_line()?\n'
-            '  match l { .Some(s) => io.write_stdout_bytes(s.bytes()), .None => .Ok(unit) }\n'
-            '}\n',
-        )
-        io_res = run_cmd([keel, "--run-native", "--file", io_src], stdin_bytes=b"hello-wasi\n")
-        assert io_res.stdout.startswith(b"hello-wasi"), f"binary stdio mismatch: {io_res.stdout!r}"
-        checks += 1
-
-        # INV-064: --run-native must not slurp the parent's stdin to EOF before spawning
-        checks += _check_run_native_open_stdin(keel, tmp)
-
-        # Stage v0.8b: Axis 4 contextual opaque nominal types + --dump-api-json / --dump-ir-json
-        checks += _check_v08b_opaque_and_exports(keel, tmp, z3)
-
-        # Stage v0.9 P0: --no-cache fingerprint bypass, --release, --verify-cache heal, cache gc, snapshot drift guard
-        checks += _check_v09_p0_perf_and_cache(keel, tmp)
-
-        # Stage v0.9 P1: parallel clang pool, lazy reloc, glue/bin cache, KSIG1 Early_cutoff, single-file runtime reuse, shared lib+bin check
-        checks += _check_v09_p1_parallel_and_summaries(keel, tmp)
-
-        # Stage v0.9 P2: CTFE-gated tick elision + inline Int/Bool scalar ops exact overflow/shift/CTFE parity
-        checks += _check_v09_p2_scalar_and_ctfe_parity(keel, tmp)
-    return checks
+        return sum(parallel_call(tasks))
 
 
 def _check_run_native_open_stdin(keel, tmp):
@@ -1079,11 +1318,11 @@ def _check_run_native_open_stdin(keel, tmp):
         '  match l { .Some(s) => io.write_stdout_bytes(s.bytes()), .None => .Ok(unit) }\n'
         '}\n',
     )
-    env = make_env()
-
-    def spawn(path):
+    def spawn(path, tag):
+        shome = os.path.join(tmp, f"open_stdin_home_{tag}")
+        os.makedirs(shome, exist_ok=True)
         proc = subprocess.Popen(
-            [keel, "--run-native", "--file", path], cwd=REPO, env=env,
+            [keel, "--run-native", "--file", path], cwd=REPO, env=make_env({"KEEL_HOME": shome}),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         # Drain both pipes concurrently so large outputs cannot block the child; stdin stays open.
@@ -1103,38 +1342,51 @@ def _check_run_native_open_stdin(keel, tmp):
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=10)
             raise AssertionError(f"--run-native hung with an open stdin pipe ({label}, INV-064)")
         finally:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         for t in proc.drains:
             t.join(timeout=30)
+        for st in (proc.stdout, proc.stderr):
+            try:
+                st.close()
+            except OSError:
+                pass
         out, err = proc.captured["stdout"], proc.captured["stderr"]
         assert proc.returncode == 0, f"{label}: exit {proc.returncode}: {err!r}"
         return out, err
 
-    # 1. Concurrent runs, stdin held open (never written, never closed) until after exit.
-    procs = [spawn(quiet) for _ in range(4)]
-    for i, proc in enumerate(procs):
-        try:
-            out, err = finish(proc, f"concurrent {i}")
-        except AssertionError:
-            for q in procs:
-                q.kill()
-            raise
-        lines = out.decode("utf-8").replace("\r\n", "\n").split("\n")
-        assert lines[0].startswith("line 0 ") and lines[19999].startswith("line 19999 "), \
-            f"concurrent {i}: large stdout truncated ({len(out)} bytes)"
-        assert b"done-err" in err, f"concurrent {i}: stderr lost: {err!r}"
-        checks += 1
+    def _run_group():
+        local_checks = 0
+        # 1. Concurrent runs, stdin held open (never written, never closed) until after exit.
+        procs = [spawn(quiet, f"q{i}") for i in range(4)]
+        for i, proc in enumerate(procs):
+            try:
+                out, err = finish(proc, f"concurrent {i}")
+            except AssertionError:
+                for q in procs:
+                    _close_proc(q)
+                raise
+            lines = out.decode("utf-8").replace("\r\n", "\n").split("\n")
+            assert lines[0].startswith("line 0 ") and lines[19999].startswith("line 19999 "), \
+                f"concurrent {i}: large stdout truncated ({len(out)} bytes)"
+            assert b"done-err" in err, f"concurrent {i}: stderr lost: {err!r}"
+            local_checks += 1
 
-    # 2. Stdin is streamed live: the child sees one line without waiting for EOF.
-    proc = spawn(echo)
-    proc.stdin.write(b"streamed\n")
-    proc.stdin.flush()
-    out, _ = finish(proc, "streamed stdin")
-    assert out.startswith(b"streamed"), f"streamed stdin not forwarded: {out!r}"
-    checks += 1
-    return checks
+        # 2. Stdin is streamed live: the child sees one line without waiting for EOF.
+        proc = spawn(echo, "echo")
+        proc.stdin.write(b"streamed\n")
+        proc.stdin.flush()
+        out, _ = finish(proc, "streamed stdin")
+        assert out.startswith(b"streamed"), f"streamed stdin not forwarded: {out!r}"
+        local_checks += 1
+        return local_checks
+
+    return run_with_permits(_run_group)
 
 
 def _check_v09_p0_perf_and_cache(keel, tmp):
@@ -1231,7 +1483,7 @@ def _check_v09_p0_perf_and_cache(keel, tmp):
 
     # 5. bootstrap/bootstrap.py runtime_snapshot drift guard
     import importlib.util
-    spec = importlib.util.spec_from_file_location("keel_bootstrap", os.path.join(REPO, "bootstrap", "bootstrap.py"))
+    spec = importlib.util.spec_from_file_location(f"keel_bootstrap_{threading.get_ident()}", os.path.join(REPO, "bootstrap", "bootstrap.py"))
     boot = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(boot)
     fake_seeds = os.path.join(tmp, "fake_seeds")
@@ -1534,7 +1786,7 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
     write_file(os.path.join(proj, "src/vault.keel"), vault_src)
     checks += 1
 
-    # 5. Full E_OPAQUE negative matrix (all representation sites outside defining module)
+    # 5. Full E_OPAQUE negative matrix (parallelized across isolated per-case project dirs)
     neg_cases = [
         ("record_ctor", "fn bad() -> vault.Token / {} = vault.Token(1)", "E_OPAQUE"),
         ("class_ctor", "fn bad() -> vault.Counter / {} = vault.Counter(1)", "E_OPAQUE"),
@@ -1556,37 +1808,55 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
         ("opaque_callable_field_paren", "fn bad(s: vault.SecretFn) -> Int / {} = (s.cb)(1)", "E_OPAQUE"),
         ("opaque_on_fn_parse", "pub opaque fn bad() -> Int / {} = 1", "E_PARSE"),
     ]
-    for label, snippet, expected_code in neg_cases:
-        write_file(main_path, f"module main\nimport module vault\n{snippet}\npub fn main() -> Unit / {{}} = unit\n")
-        res = run_cmd([keel, "check", "--bin", "-p", proj], check=False)
+    v08b_manifest = (
+        '[package]\nname = "v08b_opaque"\nversion = "0.1.0"\n'
+        '[dependencies]\nstd = { builtin = "std" }\n'
+    )
+
+    def _run_neg_case(idx, label, snippet, expected_code):
+        ndir = os.path.join(tmp, f"v08b_neg_{idx:02d}_{label}")
+        write_file(os.path.join(ndir, "keel.toml"), v08b_manifest)
+        write_file(os.path.join(ndir, "src/vault.keel"), vault_src)
+        write_file(
+            os.path.join(ndir, "src/main.keel"),
+            f"module main\nimport module vault\n{snippet}\npub fn main() -> Unit / {{}} = unit\n",
+        )
+        res = run_cmd([keel, "check", "--bin", "-p", ndir], check=False)
         out = (res.stdout + res.stderr).decode("utf-8", "replace")
         assert res.returncode != 0 and expected_code in out, (
             f"v08b negative case {label!r}: expected {expected_code}, rc={res.returncode}, out={out!r}"
         )
-        checks += 1
-    write_file(main_path, main_ok)
+        return 1
 
     # 6. Step A2 compile-time sealing check: external package cannot forge ir_validate.Verified.Sealed
-    forge_dir = os.path.join(tmp, "v08b_forge_verified")
-    compiler_path_norm = os.path.join(REPO, "compiler").replace("\\", "/")
-    write_file(
-        os.path.join(forge_dir, "keel.toml"),
-        f'[package]\nname = "forge_verified"\nversion = "0.1.0"\n[dependencies]\nkeel_compiler = {{ path = "{compiler_path_norm}" }}\n',
-    )
-    write_file(
-        os.path.join(forge_dir, "src/main.keel"),
-        "import package keel_compiler module ir.ir\n"
-        "import package keel_compiler module ir.ir_validate as iv\n"
-        "fn forge() -> iv.Verified / {} = iv.Verified.Sealed(ir.Program([], [], [], \"main\", .EvalMode, .None))\n"
-        "pub fn main() -> Unit / {} = unit\n",
-    )
-    forge_res = run_cmd([keel, "check", "--bin", "-p", forge_dir], check=False)
-    forge_out = (forge_res.stdout + forge_res.stderr).decode("utf-8", "replace")
-    assert forge_res.returncode != 0 and "E_OPAQUE" in forge_out, (
-        f"expected E_OPAQUE forging ir_validate.Verified.Sealed, rc={forge_res.returncode}, out={forge_out!r}"
-    )
-    checks += 1
-    checks += _test_v10_api_ir_json_export_contract(keel, tmp)
+    def _run_forge_check():
+        forge_dir = os.path.join(tmp, "v08b_forge_verified")
+        compiler_path_norm = os.path.join(REPO, "compiler").replace("\\", "/")
+        write_file(
+            os.path.join(forge_dir, "keel.toml"),
+            f'[package]\nname = "forge_verified"\nversion = "0.1.0"\n[dependencies]\nkeel_compiler = {{ path = "{compiler_path_norm}" }}\n',
+        )
+        write_file(
+            os.path.join(forge_dir, "src/main.keel"),
+            "import package keel_compiler module ir.ir\n"
+            "import package keel_compiler module ir.ir_validate as iv\n"
+            "fn forge() -> iv.Verified / {} = iv.Verified.Sealed(ir.Program([], [], [], \"main\", .EvalMode, .None))\n"
+            "pub fn main() -> Unit / {} = unit\n",
+        )
+        forge_res = run_cmd([keel, "check", "--bin", "-p", forge_dir], check=False)
+        forge_out = (forge_res.stdout + forge_res.stderr).decode("utf-8", "replace")
+        assert forge_res.returncode != 0 and "E_OPAQUE" in forge_out, (
+            f"expected E_OPAQUE forging ir_validate.Verified.Sealed, rc={forge_res.returncode}, out={forge_out!r}"
+        )
+        return 1
+
+    v08b_tail = [
+        *[lambda i=i, lb=lb, sn=sn, ec=ec: _run_neg_case(i, lb, sn, ec)
+          for i, (lb, sn, ec) in enumerate(neg_cases)],
+        _run_forge_check,
+        lambda: _test_v10_api_ir_json_export_contract(keel, tmp),
+    ]
+    checks += sum(parallel_call(v08b_tail))
     return checks
 
 
@@ -1672,114 +1942,134 @@ def lsp_read(stream):
     return json.loads(body.decode("utf-8")) if len(body) == cl else None
 
 
+def _close_proc(proc):
+    if proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    for st in (proc.stdin, proc.stdout, proc.stderr):
+        if st is not None:
+            try:
+                st.close()
+            except OSError:
+                pass
+
+
 def suite_lsp_and_gc_soak(keel):
-    checks = 0
     with tempfile.TemporaryDirectory(prefix="keel_sh_lsp_") as tmp:
         root = os.path.realpath(tmp)
-        dep_dir = os.path.join(root, "dep")
-        dep_ov = os.path.join(root, "dep_ov")
-        app_dir = os.path.join(root, "app")
-        write_file(os.path.join(dep_dir, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
-        write_file(os.path.join(dep_dir, "src/sub.keel"), "pub fn leaf(x: Int) -> Int / {} = x * 3\n")
-        write_file(os.path.join(dep_dir, "src/lib.keel"), "pub import module sub\npub fn exported(x: Int) -> Int / {} = sub.leaf(x)\n")
-        write_file(os.path.join(dep_ov, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
-        write_file(os.path.join(dep_ov, "src/lib.keel"), "pub fn ov_only() -> Int / {} = 99\n")
-        write_file(os.path.join(app_dir, "keel.toml"), '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "../dep" }\n')
-        main_p = os.path.join(app_dir, "src/main.keel")
-        main_src = "import package dep\npub fn main() -> Int / {} = dep.exported(10)\n"
-        write_file(main_p, main_src)
-        main_uri = file_uri(main_p)
-        dep_uri = file_uri(os.path.join(dep_dir, "src/lib.keel"))
 
-        # Workspace LSP session via `keel lsp`
-        proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
-        try:
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(app_dir)}}))
-            proc.stdin.flush()
-            r1 = lsp_read(proc.stdout)
-            assert r1["result"]["serverInfo"]["name"] == "keel-lsp"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": main_uri, "languageId": "keel", "version": 1, "text": main_src}}}))
-            proc.stdin.flush()
-            d1 = lsp_read(proc.stdout)
-            assert d1["params"]["diagnostics"] == []
-            checks += 1
-            # Cross-package definition
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 34}}}))
-            proc.stdin.flush()
-            def_r = lsp_read(proc.stdout)
-            assert def_r["result"]["uri"] == dep_uri
-            checks += 1
-            # .keel/overrides.toml hot-swap
-            write_file(os.path.join(app_dir, ".keel/overrides.toml"), f'[overrides]\ndep = {{ path = "{toml_escape_path(dep_ov)}" }}\n')
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": "import package dep\npub fn main() -> Int / {} = dep.ov_only()\n"}]}}))
-            proc.stdin.flush()
-            d2 = lsp_read(proc.stdout)
-            assert d2["params"]["diagnostics"] == []
-            checks += 1
-            # Regression: deleting & closing an imported module must not panic on qualified type lookup
-            helper_p = os.path.join(app_dir, "src/helper.keel")
-            write_file(helper_p, "pub record Boxed(v: Int)\n")
-            helper_uri = file_uri(helper_p)
-            q_main_src = "import module helper\npub fn mk() -> Option[helper.Boxed] / {} = .None\n"
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": helper_uri, "languageId": "keel", "version": 1, "text": "pub record Boxed(v: Int)\n"}}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": q_main_src}]}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-            # Before deletion: qualified type lookup jumps to helper.keel
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
-            proc.stdin.flush()
-            def_before_del = lsp_read(proc.stdout)
-            while def_before_del.get("id") != 3:
+        def _lsp_env(tag, extra=None):
+            hdir = os.path.join(root, f"home_{tag}")
+            os.makedirs(hdir, exist_ok=True)
+            merged = {"KEEL_HOME": hdir}
+            if extra:
+                merged.update(extra)
+            return make_env(merged)
+
+        def _session_workspace():
+            sub_checks = 0
+            dep_dir = os.path.join(root, "dep")
+            dep_ov = os.path.join(root, "dep_ov")
+            app_dir = os.path.join(root, "app")
+            write_file(os.path.join(dep_dir, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
+            write_file(os.path.join(dep_dir, "src/sub.keel"), "pub fn leaf(x: Int) -> Int / {} = x * 3\n")
+            write_file(os.path.join(dep_dir, "src/lib.keel"), "pub import module sub\npub fn exported(x: Int) -> Int / {} = sub.leaf(x)\n")
+            write_file(os.path.join(dep_ov, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
+            write_file(os.path.join(dep_ov, "src/lib.keel"), "pub fn ov_only() -> Int / {} = 99\n")
+            write_file(os.path.join(app_dir, "keel.toml"), '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "../dep" }\n')
+            main_p = os.path.join(app_dir, "src/main.keel")
+            main_src = "import package dep\npub fn main() -> Int / {} = dep.exported(10)\n"
+            write_file(main_p, main_src)
+            main_uri = file_uri(main_p)
+            dep_uri = file_uri(os.path.join(dep_dir, "src/lib.keel"))
+
+            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("ws"))
+            try:
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(app_dir)}}))
+                proc.stdin.flush()
+                r1 = lsp_read(proc.stdout)
+                assert r1["result"]["serverInfo"]["name"] == "keel-lsp"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": main_uri, "languageId": "keel", "version": 1, "text": main_src}}}))
+                proc.stdin.flush()
+                d1 = lsp_read(proc.stdout)
+                assert d1["params"]["diagnostics"] == []
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 34}}}))
+                proc.stdin.flush()
+                def_r = lsp_read(proc.stdout)
+                assert def_r["result"]["uri"] == dep_uri
+                sub_checks += 1
+                write_file(os.path.join(app_dir, ".keel/overrides.toml"), f'[overrides]\ndep = {{ path = "{toml_escape_path(dep_ov)}" }}\n')
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": "import package dep\npub fn main() -> Int / {} = dep.ov_only()\n"}]}}))
+                proc.stdin.flush()
+                d2 = lsp_read(proc.stdout)
+                assert d2["params"]["diagnostics"] == []
+                sub_checks += 1
+                helper_p = os.path.join(app_dir, "src/helper.keel")
+                write_file(helper_p, "pub record Boxed(v: Int)\n")
+                helper_uri = file_uri(helper_p)
+                q_main_src = "import module helper\npub fn mk() -> Option[helper.Boxed] / {} = .None\n"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": helper_uri, "languageId": "keel", "version": 1, "text": "pub record Boxed(v: Int)\n"}}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": q_main_src}]}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
+                proc.stdin.flush()
                 def_before_del = lsp_read(proc.stdout)
-            assert def_before_del["result"]["uri"] == helper_uri, f"expected helper.keel before deletion, got {def_before_del}"
-            os.remove(helper_p)
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": helper_uri}}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
-            proc.stdin.flush()
-            def_after_del = lsp_read(proc.stdout)
-            while def_after_del.get("id") != 4:
+                while def_before_del.get("id") != 3:
+                    def_before_del = lsp_read(proc.stdout)
+                assert def_before_del["result"]["uri"] == helper_uri, f"expected helper.keel before deletion, got {def_before_del}"
+                os.remove(helper_p)
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": helper_uri}}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
+                proc.stdin.flush()
                 def_after_del = lsp_read(proc.stdout)
-            assert def_after_del["result"] is None, f"expected null definition after deleting helper, got {def_after_del}"
-            checks += 1
-            # Regression: symlinked directory respects unsaved LSP overlay (POSIX)
-            if os.name == "posix":
-                real_sub = os.path.join(app_dir, "src/real_sub")
-                write_file(os.path.join(real_sub, "symmod.keel"), "pub fn val() -> Int / {} = 1\n")
-                sym_sub = os.path.join(app_dir, "src/linked")
-                os.symlink(real_sub, sym_sub)
-                sym_file_uri = "file://" + os.path.join(sym_sub, "symmod.keel")
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": sym_file_uri, "languageId": "keel", "version": 1, "text": "pub fn val() -> Int / {} = 1\npub fn overlay_fn() -> Int / {} = 7\n"}}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": sym_file_uri}}}))
-                proc.stdin.flush()
-                while True:
-                    msg = lsp_read(proc.stdout)
-                    if msg.get("id") == 5:
-                        break
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 4}, "contentChanges": [{"text": "import module linked.symmod\npub fn main() -> Int / {} = symmod.overlay_fn()\n"}]}}))
-                proc.stdin.flush()
-                d_sym = lsp_read(proc.stdout)
-                while d_sym.get("params", {}).get("uri") != main_uri:
+                while def_after_del.get("id") != 4:
+                    def_after_del = lsp_read(proc.stdout)
+                assert def_after_del["result"] is None, f"expected null definition after deleting helper, got {def_after_del}"
+                sub_checks += 1
+                if os.name == "posix":
+                    real_sub = os.path.join(app_dir, "src/real_sub")
+                    write_file(os.path.join(real_sub, "symmod.keel"), "pub fn val() -> Int / {} = 1\n")
+                    sym_sub = os.path.join(app_dir, "src/linked")
+                    os.symlink(real_sub, sym_sub)
+                    sym_file_uri = "file://" + os.path.join(sym_sub, "symmod.keel")
+                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": sym_file_uri, "languageId": "keel", "version": 1, "text": "pub fn val() -> Int / {} = 1\npub fn overlay_fn() -> Int / {} = 7\n"}}}))
+                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": sym_file_uri}}}))
+                    proc.stdin.flush()
+                    while True:
+                        msg = lsp_read(proc.stdout)
+                        if msg.get("id") == 5:
+                            break
+                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 4}, "contentChanges": [{"text": "import module linked.symmod\npub fn main() -> Int / {} = symmod.overlay_fn()\n"}]}}))
+                    proc.stdin.flush()
                     d_sym = lsp_read(proc.stdout)
-                assert d_sym["params"]["diagnostics"] == [], f"symlinked overlay ignored: {d_sym}"
-                checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-            proc.stdin.flush()
-            shut = lsp_read(proc.stdout)
-            while shut.get("id") != 99:
+                    while d_sym.get("params", {}).get("uri") != main_uri:
+                        d_sym = lsp_read(proc.stdout)
+                    assert d_sym["params"]["diagnostics"] == [], f"symlinked overlay ignored: {d_sym}"
+                    sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+                proc.stdin.flush()
                 shut = lsp_read(proc.stdout)
-            assert proc.wait(timeout=15) == 0
-            checks += 1
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+                while shut.get("id") != 99:
+                    shut = lsp_read(proc.stdout)
+                assert proc.wait(timeout=15) == 0
+                sub_checks += 1
+            finally:
+                _close_proc(proc)
+            return sub_checks
 
-        # Regression: '?' percent-encoded as %3F in definition URIs + distinct POSIX backslash overlay keys
-        if os.name == "posix":
+        def _session_posix_percent():
+            if os.name != "posix":
+                return 0
             q_root = os.path.join(root, "a?b")
             q_dep = os.path.join(q_root, "qdep")
             q_app = os.path.join(q_root, "qapp")
@@ -1792,7 +2082,7 @@ def suite_lsp_and_gc_soak(keel):
             write_file(q_main_p, q_main_src)
             q_app_uri = "file://" + urllib.parse.quote(q_app)
             q_main_uri = "file://" + urllib.parse.quote(q_main_p)
-            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
+            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("posix"))
             try:
                 proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": q_app_uri}}))
                 proc.stdin.flush()
@@ -1808,7 +2098,6 @@ def suite_lsp_and_gc_soak(keel):
                 parsed_u = urllib.parse.urlparse(q_def["result"]["uri"])
                 assert parsed_u.query == "", f"'?' was not percent-encoded in URI: {q_def['result']['uri']}"
                 assert urllib.parse.unquote(parsed_u.path) == q_dep_lib, f"decoded URI mismatch: {parsed_u}"
-                # Distinct POSIX overlay keys: opening file://.../src/a%5Cb.keel with broken text must NOT clobber src/a/b.keel
                 write_file(os.path.join(q_app, "src/a/b.keel"), "pub fn ok() -> Int / {} = 7\n")
                 bs_uri = "file://" + urllib.parse.quote(os.path.join(q_app, "src")) + "/a%5Cb.keel"
                 proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": bs_uri, "languageId": "keel", "version": 1, "text": "pub fn ok() -> Int / {} = \"broken\"\n"}}}))
@@ -1831,130 +2120,136 @@ def suite_lsp_and_gc_soak(keel):
                 while shut2.get("id") != 99:
                     shut2 = lsp_read(proc.stdout)
                 assert proc.wait(timeout=15) == 0
-                checks += 2
+                return 2
             finally:
-                if proc.poll() is None:
-                    proc.kill()
+                _close_proc(proc)
 
-        # Regression: multi-package workspace whose rootUri has no keel.toml (issue #20).
-        multi_root = os.path.join(root, "multi_ws")
-        pkg_a = os.path.join(multi_root, "pkg_a")
-        pkg_b = os.path.join(multi_root, "pkg_b")
-        write_file(os.path.join(pkg_a, "keel.toml"), '[package]\nname = "pkg_a"\nversion = "0.1.0"\n[dependencies]\npkg_b = { path = "../pkg_b" }\n')
-        write_file(os.path.join(pkg_b, "keel.toml"), '[package]\nname = "pkg_b"\nversion = "0.1.0"\n')
-        write_file(os.path.join(pkg_a, "src/helper.keel"), "pub fn answer() -> Int / {} = 42\n")
-        a_main_src = "import module helper\nimport package pkg_b\npub fn main() -> Int / {} = helper.answer() + pkg_b.value()\n"
-        a_main_p = os.path.join(pkg_a, "src/main.keel")
-        write_file(a_main_p, a_main_src)
-        write_file(os.path.join(pkg_b, "src/lib.keel"), "pub fn value() -> Int / {} = 7\n")
-        b_main_src = "pub fn main() -> Int / {} = 7\n"
-        b_main_p = os.path.join(pkg_b, "src/main.keel")
-        write_file(b_main_p, b_main_src)
-        a_main_uri = file_uri(a_main_p)
-        b_main_uri = file_uri(b_main_p)
-        a_line = a_main_src.splitlines()[2]
-        a_answer_ch = a_line.index("answer")
-        a_dot_ch = a_line.index("helper.") + len("helper.")
-        proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env())
-        try:
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(multi_root)}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["id"] == 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": a_main_uri, "languageId": "keel", "version": 1, "text": a_main_src}}}))
-            proc.stdin.flush()
-            d_a = lsp_read(proc.stdout)
-            while d_a.get("params", {}).get("uri") != a_main_uri:
-                d_a = lsp_read(proc.stdout)
-            assert d_a["params"]["diagnostics"] == [], f"nested package fell back to single-file checking: {d_a}"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-            proc.stdin.flush()
-            def_a = lsp_read(proc.stdout)
-            while def_a.get("id") != 2:
-                def_a = lsp_read(proc.stdout)
-            assert def_a["result"] is not None, f"definition returned null in nested package: {def_a}"
-            assert def_a["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"unexpected definition URI: {def_a}"
-            assert "/./" not in def_a["result"]["uri"], f"definition URI not normalized: {def_a}"
-            checks += 2
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-            proc.stdin.flush()
-            hover_a = lsp_read(proc.stdout)
-            while hover_a.get("id") != 3:
-                hover_a = lsp_read(proc.stdout)
-            assert hover_a["result"] is not None and "answer" in hover_a["result"]["contents"]["value"], f"hover failed across modules: {hover_a}"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_dot_ch}}}))
-            proc.stdin.flush()
-            comp_a = lsp_read(proc.stdout)
-            while comp_a.get("id") != 4:
-                comp_a = lsp_read(proc.stdout)
-            comp_labels = [item["label"] for item in comp_a["result"]]
-            assert "answer" in comp_labels, f"dot alias completion missing helper.answer: {comp_labels}"
-            checks += 1
-            # Switch to pkg_b and back: per-package snapshots must coexist.
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": b_main_uri, "languageId": "keel", "version": 1, "text": b_main_src}}}))
-            proc.stdin.flush()
-            d_b = lsp_read(proc.stdout)
-            while d_b.get("params", {}).get("uri") != b_main_uri:
-                d_b = lsp_read(proc.stdout)
-            assert d_b["params"]["diagnostics"] == [], f"pkg_b diagnostics failed: {d_b}"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": a_main_uri, "version": 2}, "contentChanges": [{"text": a_main_src}]}}))
-            proc.stdin.flush()
-            d_back = lsp_read(proc.stdout)
-            while d_back.get("params", {}).get("uri") != a_main_uri:
-                d_back = lsp_read(proc.stdout)
-            assert d_back["params"]["diagnostics"] == [], f"pkg_a diagnostics regressed after pkg_b switch: {d_back}"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-            proc.stdin.flush()
-            def_back = lsp_read(proc.stdout)
-            while def_back.get("id") != 5:
-                def_back = lsp_read(proc.stdout)
-            assert def_back["result"] is not None and def_back["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"definition regressed after pkg_b switch: {def_back}"
-            checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-            proc.stdin.flush()
-            shut3 = lsp_read(proc.stdout)
-            while shut3.get("id") != 99:
-                shut3 = lsp_read(proc.stdout)
-            assert proc.wait(timeout=15) == 0
-            checks += 1
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-
-        # KEEL_GC_STRESS=1 soak (10 cycles)
-        proc = subprocess.Popen([keel, "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env({"KEEL_GC_STRESS": "1"}))
-        try:
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["id"] == 1
-            uri = "file:///gc_soak.keel"
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "keel", "version": 1, "text": "fn main() -> Int = 1\n"}}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-            for i in range(10):
-                txt = f"fn main() -> Int = {i} + 1\n" if i % 3 else "fn main() -> Int = \"err\"\n"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": i + 2}, "contentChanges": [{"text": txt}]}}))
+        def _session_multi_ws():
+            sub_checks = 0
+            multi_root = os.path.join(root, "multi_ws")
+            pkg_a = os.path.join(multi_root, "pkg_a")
+            pkg_b = os.path.join(multi_root, "pkg_b")
+            write_file(os.path.join(pkg_a, "keel.toml"), '[package]\nname = "pkg_a"\nversion = "0.1.0"\n[dependencies]\npkg_b = { path = "../pkg_b" }\n')
+            write_file(os.path.join(pkg_b, "keel.toml"), '[package]\nname = "pkg_b"\nversion = "0.1.0"\n')
+            write_file(os.path.join(pkg_a, "src/helper.keel"), "pub fn answer() -> Int / {} = 42\n")
+            a_main_src = "import module helper\nimport package pkg_b\npub fn main() -> Int / {} = helper.answer() + pkg_b.value()\n"
+            a_main_p = os.path.join(pkg_a, "src/main.keel")
+            write_file(a_main_p, a_main_src)
+            write_file(os.path.join(pkg_b, "src/lib.keel"), "pub fn value() -> Int / {} = 7\n")
+            b_main_src = "pub fn main() -> Int / {} = 7\n"
+            b_main_p = os.path.join(pkg_b, "src/main.keel")
+            write_file(b_main_p, b_main_src)
+            a_main_uri = file_uri(a_main_p)
+            b_main_uri = file_uri(b_main_p)
+            a_line = a_main_src.splitlines()[2]
+            a_answer_ch = a_line.index("answer")
+            a_dot_ch = a_line.index("helper.") + len("helper.")
+            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("multi"))
+            try:
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(multi_root)}}))
                 proc.stdin.flush()
-                dn = lsp_read(proc.stdout)
-                if i % 3:
-                    assert dn["params"]["diagnostics"] == []
-                else:
-                    assert dn["params"]["diagnostics"][0]["code"] == "E_TYPE"
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-            proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-            proc.stdin.flush()
-            assert lsp_read(proc.stdout)["id"] == 99
-            assert proc.wait(timeout=30) == 0
-            checks += 1
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-    return checks
+                assert lsp_read(proc.stdout)["id"] == 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": a_main_uri, "languageId": "keel", "version": 1, "text": a_main_src}}}))
+                proc.stdin.flush()
+                d_a = lsp_read(proc.stdout)
+                while d_a.get("params", {}).get("uri") != a_main_uri:
+                    d_a = lsp_read(proc.stdout)
+                assert d_a["params"]["diagnostics"] == [], f"nested package fell back to single-file checking: {d_a}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+                proc.stdin.flush()
+                def_a = lsp_read(proc.stdout)
+                while def_a.get("id") != 2:
+                    def_a = lsp_read(proc.stdout)
+                assert def_a["result"] is not None, f"definition returned null in nested package: {def_a}"
+                assert def_a["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"unexpected definition URI: {def_a}"
+                assert "/./" not in def_a["result"]["uri"], f"definition URI not normalized: {def_a}"
+                sub_checks += 2
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+                proc.stdin.flush()
+                hover_a = lsp_read(proc.stdout)
+                while hover_a.get("id") != 3:
+                    hover_a = lsp_read(proc.stdout)
+                assert hover_a["result"] is not None and "answer" in hover_a["result"]["contents"]["value"], f"hover failed across modules: {hover_a}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_dot_ch}}}))
+                proc.stdin.flush()
+                comp_a = lsp_read(proc.stdout)
+                while comp_a.get("id") != 4:
+                    comp_a = lsp_read(proc.stdout)
+                comp_labels = [item["label"] for item in comp_a["result"]]
+                assert "answer" in comp_labels, f"dot alias completion missing helper.answer: {comp_labels}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": b_main_uri, "languageId": "keel", "version": 1, "text": b_main_src}}}))
+                proc.stdin.flush()
+                d_b = lsp_read(proc.stdout)
+                while d_b.get("params", {}).get("uri") != b_main_uri:
+                    d_b = lsp_read(proc.stdout)
+                assert d_b["params"]["diagnostics"] == [], f"pkg_b diagnostics failed: {d_b}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": a_main_uri, "version": 2}, "contentChanges": [{"text": a_main_src}]}}))
+                proc.stdin.flush()
+                d_back = lsp_read(proc.stdout)
+                while d_back.get("params", {}).get("uri") != a_main_uri:
+                    d_back = lsp_read(proc.stdout)
+                assert d_back["params"]["diagnostics"] == [], f"pkg_a diagnostics regressed after pkg_b switch: {d_back}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
+                proc.stdin.flush()
+                def_back = lsp_read(proc.stdout)
+                while def_back.get("id") != 5:
+                    def_back = lsp_read(proc.stdout)
+                assert def_back["result"] is not None and def_back["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"definition regressed after pkg_b switch: {def_back}"
+                sub_checks += 1
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+                proc.stdin.flush()
+                shut3 = lsp_read(proc.stdout)
+                while shut3.get("id") != 99:
+                    shut3 = lsp_read(proc.stdout)
+                assert proc.wait(timeout=15) == 0
+                sub_checks += 1
+            finally:
+                _close_proc(proc)
+            return sub_checks
+
+        def _session_gc_soak():
+            proc = subprocess.Popen([keel, "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("gc_soak", {"KEEL_GC_STRESS": "1"}))
+            try:
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["id"] == 1
+                uri = "file:///gc_soak.keel"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "keel", "version": 1, "text": "fn main() -> Int = 1\n"}}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
+                for i in range(10):
+                    txt = f"fn main() -> Int = {i} + 1\n" if i % 3 else "fn main() -> Int = \"err\"\n"
+                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": i + 2}, "contentChanges": [{"text": txt}]}}))
+                    proc.stdin.flush()
+                    dn = lsp_read(proc.stdout)
+                    if i % 3:
+                        assert dn["params"]["diagnostics"] == []
+                    else:
+                        assert dn["params"]["diagnostics"][0]["code"] == "E_TYPE"
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
+                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
+                proc.stdin.flush()
+                assert lsp_read(proc.stdout)["id"] == 99
+                assert proc.wait(timeout=30) == 0
+                return 1
+            finally:
+                _close_proc(proc)
+
+        # Start the slowest KEEL_GC_STRESS=1 soak first so all independent LSP sessions overlap cleanly.
+        tasks = [
+            lambda: run_with_permits(_session_gc_soak, stress=True),
+            lambda: run_with_permits(_session_workspace),
+            lambda: run_with_permits(_session_multi_ws),
+            lambda: run_with_permits(_session_posix_percent),
+        ]
+        return sum(parallel_call(tasks))
 
 
 # ---- 7. Self-Hosted wasm32-wasip1 Playground Suite ----
@@ -2060,15 +2355,28 @@ def suite_bootstrap_fixed_point(keel):
         comp = os.path.join(REPO, "compiler")
         cwd_a = os.path.join(tmp, "cwd_a")
         cwd_b = os.path.join(tmp, "cwd b")
+        rt_obj_dir = os.path.join(tmp, "rt_objs")
         os.makedirs(cwd_a, exist_ok=True)
         os.makedirs(cwd_b, exist_ok=True)
+        os.makedirs(rt_obj_dir, exist_ok=True)
         ll1 = os.path.join(tmp, "stage_next.ll")
         bin1 = os.path.join(tmp, "keel_next" + EXE_EXT)
         ll2 = os.path.join(tmp, "stage_fixed.ll")
-        run_cmd([keel, "--emit-llvm", ll1, "--project", comp], cwd=cwd_a)
+
+        # Overlap parallel runtime .o/.obj compilation with Stage N emitting LLVM IR.
+        def _compile_rt(cf):
+            obj = os.path.join(rt_obj_dir, os.path.basename(cf) + OBJ_EXT)
+            run_cmd([clang, "-std=c11", "-O1", f"-I{rt_dir}", "-c", cf, "-o", obj])
+            return obj
+
+        res = parallel_call([
+            lambda: run_cmd([keel, "--emit-llvm", ll1, "--project", comp], cwd=cwd_a),
+            *[lambda cf=cf: _compile_rt(cf) for cf in rt_c],
+        ])
+        rt_objs = res[1:]
         raw1 = open(ll1, "rb").read()
         assert len(raw1) > 1_000_000, f"unexpectedly small compiler LLVM IR: {len(raw1)} bytes"
-        run_cmd([clang, "-std=c11", "-O1", "-Wno-override-module", f"-I{rt_dir}", ll1, *rt_c, "-o", bin1, *LINK_LIBS])
+        run_cmd([clang, "-O1", "-Wno-override-module", ll1, *rt_objs, "-o", bin1, *LINK_LIBS])
         run_cmd([bin1, "--emit-llvm", ll2, "--project", comp], cwd=cwd_b)
         raw2 = open(ll2, "rb").read()
         h1 = hashlib.sha256(raw1).hexdigest()
@@ -2079,13 +2387,16 @@ def suite_bootstrap_fixed_point(keel):
 
 # ---- 9. Retained Differential Corpus Replay (tests/differential/corpus.json) ----
 
-def suite_differential_corpus(keel):
+def suite_differential_corpus(keel, jobs=1):
     corpus_script = os.path.join(REPO, "tests/differential/export_corpus.py")
     corpus_json = os.path.join(REPO, "tests/differential/corpus.json")
     assert os.path.isfile(corpus_script) and os.path.isfile(corpus_json), (
         "missing tests/differential/export_corpus.py or corpus.json"
     )
-    res = run_cmd([sys.executable, corpus_script, "--verify", "--keel", keel, "--corpus", corpus_json], timeout=600)
+    res = run_cmd(
+        [sys.executable, corpus_script, "--verify", "--keel", keel, "--corpus", corpus_json, "--jobs", str(jobs)],
+        timeout=600,
+    )
     out = res.stdout.decode("utf-8", "replace").strip()
     assert out, "export_corpus.py --verify produced empty stdout"
     payload = json.loads(out.splitlines()[-1])
@@ -2103,10 +2414,24 @@ def suite_differential_corpus(keel):
 
 # ---- 6b. LSP inlay hints, `keel lint --strict-sigs`, release manifest sync ----
 
+_TEST_LINT_INLAY_MOD = None
+
+
+def _preload_suite_modules(suite_names):
+    global _TEST_LINT_INLAY_MOD
+    if "lint_and_inlay_hints" in suite_names and _TEST_LINT_INLAY_MOD is None:
+        import importlib.util
+        mod_path = os.path.join(REPO, "tests", "self_hosted", "test_lint_inlay.py")
+        spec = importlib.util.spec_from_file_location("keel_test_lint_inlay", mod_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TEST_LINT_INLAY_MOD = mod
+
+
 def suite_lint_and_inlay(keel):
-    sys.path.insert(0, os.path.join(REPO, "tests", "self_hosted"))
-    import test_lint_inlay
-    return test_lint_inlay.run(keel)
+    if _TEST_LINT_INLAY_MOD is None:
+        _preload_suite_modules(["lint_and_inlay_hints"])
+    return _TEST_LINT_INLAY_MOD.run(keel)
 
 
 def _find_d8():
@@ -2152,73 +2477,87 @@ def suite_jvm_backend(keel):
         assert b"java/lang/invoke/" not in raw, f"ART-incompatible java.lang.invoke reference in {cf}"
         checks += 1
     with tempfile.TemporaryDirectory(prefix="keel_jvm_suite_") as tmp:
-        # 1. Verify runtime/jvm/*.java compiles cleanly targeting Java 8 (classfile v52)
-        rt_out = os.path.join(tmp, "rt_out")
-        os.makedirs(rt_out, exist_ok=True)
-        run_cmd([javac, "--release", "8", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
-        checks += 1
-
-        # 2. Full 32-case differential corpus parity (12 canonical_eval JVM==corpus, 17 negative, 2 IR, 1 KMI)
         corpus = json.loads(open(os.path.join(REPO, "tests/differential/corpus.json"), "r", encoding="utf-8").read())
-        emitted_jars = {}
-        for case in corpus["canonical_eval"]:
+        d8 = _find_d8()
+        if not d8 and os.environ.get("KEEL_REQUIRE_D8") == "1":
+            raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
+
+        # 1. Verify runtime/jvm/*.java compiles cleanly targeting Java 8 (classfile v52)
+        def _check_javac():
+            rt_out = os.path.join(tmp, "rt_out")
+            os.makedirs(rt_out, exist_ok=True)
+            run_cmd([javac, "--release", "8", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
+            return 1
+
+        # 2. Full 32-case differential corpus parity + Android ART D8 compatibility per isolated case dir
+        def _run_pos(case):
             name = case["name"]
-            src_path = os.path.join(tmp, f"{name}.keel")
-            jar_path = os.path.join(tmp, f"{name}.jar")
+            cdir = os.path.join(tmp, f"pos_{name}")
+            src_path = os.path.join(cdir, f"{name}.keel")
+            jar_path = os.path.join(cdir, f"{name}.jar")
             write_file(src_path, case["source"])
             run_cmd([keel, "--emit-jvm", jar_path, "--file", src_path])
-            emitted_jars[name] = jar_path
-            jr = run_cmd([java, "-jar", jar_path])
-            got = jr.stdout.decode("utf-8").replace("\r\n", "\n")
-            want = case["stdout"].replace("\r\n", "\n")
-            assert got == want, f"JVM corpus mismatch on {name}:\n--- want ---\n{want!r}\n--- got ---\n{got!r}"
-            checks += 1
+            local_checks = 0
 
-        # Verify --run-jvm CLI flag directly on e2e_v03
-        e2e_src = os.path.join(tmp, "e2e_v03.keel")
-        rj = run_cmd([keel, "--run-jvm", "--file", e2e_src])
-        assert rj.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 44\ntrace: [\"sent\", \"cleanup\", \"invalid packet\", \"done\"]\n"
-        checks += 1
+            def _run_jar():
+                jr = run_cmd([java, "-jar", jar_path])
+                got = jr.stdout.decode("utf-8").replace("\r\n", "\n")
+                want = case["stdout"].replace("\r\n", "\n")
+                assert got == want, f"JVM corpus mismatch on {name}:\n--- want ---\n{want!r}\n--- got ---\n{got!r}"
+                return 1
 
-        # Verify all 17 negative diagnostics fail identically under --run-jvm
-        for case in corpus["negative_diagnostics"]:
-            src_path = os.path.join(tmp, f"neg_{case['name']}.keel")
+            sub_tasks = [_run_jar]
+            if name == "e2e_v03":
+                def _run_direct():
+                    rj = run_cmd([keel, "--run-jvm", "--file", src_path])
+                    assert rj.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 44\ntrace: [\"sent\", \"cleanup\", \"invalid packet\", \"done\"]\n"
+                    return 1
+                sub_tasks.append(_run_direct)
+            if d8 and name in ("e2e_v03", "dogfood_v03"):
+                def _run_d8():
+                    dex_dir = os.path.join(cdir, "dex")
+                    os.makedirs(dex_dir, exist_ok=True)
+                    run_cmd([d8, "--min-api", "26", "--output", dex_dir, jar_path])
+                    assert os.path.isfile(os.path.join(dex_dir, "classes.dex")), f"d8 produced no classes.dex for {name}"
+                    return 1
+                sub_tasks.append(_run_d8)
+            local_checks += sum(parallel_call(sub_tasks))
+            return local_checks
+
+        def _run_neg(case):
+            cdir = os.path.join(tmp, f"neg_{case['name']}")
+            src_path = os.path.join(cdir, f"neg_{case['name']}.keel")
             write_file(src_path, case["source"])
             nr = run_cmd([keel, "--run-jvm", "--file", src_path], check=False)
             nerr = nr.stderr.decode("utf-8", "replace")
             assert nr.returncode == case["exit"] and nerr.startswith(case["code"] + ":"), (
                 f"JVM negative diagnostic mismatch on {case['name']}: rc={nr.returncode}, stderr={nerr!r}"
             )
-            checks += 1
+            return 1
 
-        # Verify CliMode --project args and Option A exit codes (256 -> 1)
-        cli_dir = os.path.join(tmp, "jvm_cli_app")
-        write_file(os.path.join(cli_dir, "keel.toml"), '[package]\nname = "jvm_cli_app"\nversion = "0.1.0"\n')
-        write_file(os.path.join(cli_dir, "src/main.keel"), 'pub fn main(args: List[String]) -> Int / IO { ignore(io.println(args.join(","))); 256 }\n')
-        cli_jar = os.path.join(tmp, "jvm_cli_app.jar")
-        run_cmd([keel, "--emit-jvm", cli_jar, "--project", cli_dir])
-        cr = run_cmd([java, "-jar", cli_jar, "alpha", "beta"], check=False)
-        assert cr.returncode == 1 and cr.stdout.decode("utf-8").replace("\r\n", "\n") == "alpha,beta\n", (
-            f"JVM CLI mode mismatch: rc={cr.returncode}, out={cr.stdout!r}, err={cr.stderr!r}"
-        )
-        checks += 1
+        def _run_cli_and_conflict():
+            cli_dir = os.path.join(tmp, "jvm_cli_app")
+            write_file(os.path.join(cli_dir, "keel.toml"), '[package]\nname = "jvm_cli_app"\nversion = "0.1.0"\n')
+            write_file(os.path.join(cli_dir, "src/main.keel"), 'pub fn main(args: List[String]) -> Int / IO { ignore(io.println(args.join(","))); 256 }\n')
+            cli_jar = os.path.join(tmp, "jvm_cli_app.jar")
+            run_cmd([keel, "--emit-jvm", cli_jar, "--project", cli_dir])
+            cr = run_cmd([java, "-jar", cli_jar, "alpha", "beta"], check=False)
+            assert cr.returncode == 1 and cr.stdout.decode("utf-8").replace("\r\n", "\n") == "alpha,beta\n", (
+                f"JVM CLI mode mismatch: rc={cr.returncode}, out={cr.stdout!r}, err={cr.stderr!r}"
+            )
+            conflict_src = os.path.join(tmp, "jvm_conflict.keel")
+            write_file(conflict_src, "fn main() -> Int = 1\n")
+            bad_flag = run_cmd([keel, "--emit-jvm", cli_jar, "--run-jvm", "--file", conflict_src], check=False)
+            assert bad_flag.returncode != 0, "expected --emit-jvm + --run-jvm conflict to fail"
+            return 2
 
-        # Verify flag conflict rejection
-        bad_flag = run_cmd([keel, "--emit-jvm", cli_jar, "--run-jvm", "--file", e2e_src], check=False)
-        assert bad_flag.returncode != 0, "expected --emit-jvm + --run-jvm conflict to fail"
-        checks += 1
-
-        # 3. Android ART D8 compatibility check on emitted jars (e2e_v03 + dogfood_v03)
-        d8 = _find_d8()
-        if d8:
-            for jname in ("e2e_v03", "dogfood_v03"):
-                dex_dir = os.path.join(tmp, f"dex_{jname}")
-                os.makedirs(dex_dir, exist_ok=True)
-                run_cmd([d8, "--min-api", "26", "--output", dex_dir, emitted_jars[jname]])
-                assert os.path.isfile(os.path.join(dex_dir, "classes.dex")), f"d8 produced no classes.dex for {jname}"
-                checks += 1
-        elif os.environ.get("KEEL_REQUIRE_D8") == "1":
-            raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
+        tasks = [
+            _check_javac,
+            *[lambda c=c: _run_pos(c) for c in corpus["canonical_eval"]],
+            *[lambda c=c: _run_neg(c) for c in corpus["negative_diagnostics"]],
+            _run_cli_and_conflict,
+        ]
+        checks += sum(parallel_call(tasks))
     return checks
 
 
@@ -2283,66 +2622,76 @@ def suite_clr_backend(keel):
         clr_env["KEEL_CSC"] = csc
 
     with tempfile.TemporaryDirectory(prefix="keel_sh_clr_") as tmp:
-        # Verify all 12 canonical_eval cases emit valid deterministic ECMA-335 CIL .il
-        # and (when dotnet/ilasm/csc are available) execute with exact stdout parity.
-        for case in positives:
+        # Verify kmi_golden remains intact (all 32 corpus entries accounted for).
+        golden_bytes = bytes.fromhex(kmi_golden["hex"])
+        assert len(golden_bytes) == 827 and hashlib.blake2b(golden_bytes, digest_size=32).hexdigest() == kmi_golden["blake2b_256"]
+        checks += 1
+
+        # Each CLR case keeps one read-only src_path (so emitted source-span paths are deterministic)
+        # while giving each invocation its own output/cwd directory so Windows DLL/PDB/ilasm never collide.
+        def _run_clr_pos(case):
             name = case["name"]
-            src_path = os.path.join(tmp, f"{name}.keel")
-            il_a = os.path.join(tmp, f"{name}.a.il")
-            il_b = os.path.join(tmp, f"{name}.b.il")
+            cdir = os.path.join(tmp, f"pos_{name}")
+            src_path = os.path.join(cdir, f"{name}.keel")
+            dir_a = os.path.join(cdir, "emit_a")
+            dir_b = os.path.join(cdir, "emit_b")
+            dir_r = os.path.join(cdir, "run_clr")
+            for d in (dir_a, dir_b, dir_r):
+                os.makedirs(d, exist_ok=True)
+            il_a = os.path.join(dir_a, f"{name}.il")
+            il_b = os.path.join(dir_b, f"{name}.il")
             write_file(src_path, case["source"])
-            run_cmd([keel, "--emit-clr", il_a, "--file", src_path], env=clr_env)
-            run_cmd([keel, "--emit-clr", il_b, "--file", src_path], env=clr_env)
+            sub = [
+                lambda: run_cmd([keel, "--emit-clr", il_a, "--file", src_path], cwd=dir_a, env=clr_env),
+                lambda: run_cmd([keel, "--emit-clr", il_b, "--file", src_path], cwd=dir_b, env=clr_env),
+            ]
+            if clr_ready:
+                sub.append(lambda: run_cmd([keel, "--run-clr", "--file", src_path], cwd=dir_r, env=clr_env))
+            res_list = parallel_call(sub)
             text_a = open(il_a, "r", encoding="utf-8").read()
             text_b = open(il_b, "r", encoding="utf-8").read()
             assert text_a == text_b and ".assembly extern KeelClrRt" in text_a and ".entrypoint" in text_a, (
                 f"CLR IL emit invalid or non-deterministic for {name}"
             )
-            checks += 1
+            local_checks = 1
             if clr_ready:
-                res = run_cmd([keel, "--run-clr", "--file", src_path], env=clr_env)
-                got = res.stdout.decode("utf-8").replace("\r\n", "\n")
+                got = res_list[2].stdout.decode("utf-8").replace("\r\n", "\n")
                 want = case["stdout"].replace("\r\n", "\n")
                 assert got == want, f"CLR vs corpus mismatch on {name}:\nwant:\n{want}\ngot:\n{got}"
-                checks += 1
+                local_checks += 1
+            return local_checks
 
-        # Verify all 17 negative_diagnostics cases are rejected before CLR emission.
-        for case in negatives:
+        def _run_clr_neg(case):
             name = case["name"]
-            src_path = os.path.join(tmp, f"neg_{name}.keel")
-            il_path = os.path.join(tmp, f"neg_{name}.il")
+            cdir = os.path.join(tmp, f"neg_{name}")
+            src_path = os.path.join(cdir, f"neg_{name}.keel")
+            il_path = os.path.join(cdir, f"neg_{name}.il")
             write_file(src_path, case["source"])
             res = run_cmd([keel, "--emit-clr", il_path, "--file", src_path], env=clr_env, check=False)
             err = res.stderr.decode("utf-8", "replace")
             assert res.returncode != 0 and case["code"] in err and not os.path.exists(il_path), (
                 f"CLR failed to reject negative case {name} ({case['code']}): rc={res.returncode}, err={err!r}"
             )
-            checks += 1
+            return 1
 
-        # Verify kmi_golden remains intact (all 32 corpus entries accounted for).
-        golden_bytes = bytes.fromhex(kmi_golden["hex"])
-        assert len(golden_bytes) == 827 and hashlib.blake2b(golden_bytes, digest_size=32).hexdigest() == kmi_golden["blake2b_256"]
-        checks += 1
+        tasks = [
+            *[lambda c=c: _run_clr_pos(c) for c in positives],
+            *[lambda c=c: _run_clr_neg(c) for c in negatives],
+        ]
 
         if clr_ready:
-            # Verify --emit-clr to .dll creates KeelClrRt.dll + .runtimeconfig.json + .dll runnable via dotnet.
-            dll_src = os.path.join(tmp, "emit_dll.keel")
-            dll_out = os.path.join(tmp, "emit_dll_dir", "prog.dll")
-            write_file(dll_src, "fn main() -> Int = 42\n")
-            run_cmd([keel, "--emit-clr", dll_out, "--file", dll_src], env=clr_env)
-            for req_f in ("prog.dll", "prog.il", "prog.runtimeconfig.json", "KeelClrRt.dll"):
-                assert os.path.isfile(os.path.join(os.path.dirname(dll_out), req_f)), f"missing {req_f}"
-            dres = run_cmd([dotnet, dll_out], env=clr_env)
-            assert dres.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 42\ntrace: []\n"
-            checks += 2
+            def _run_clr_dll():
+                dll_src = os.path.join(tmp, "emit_dll.keel")
+                dll_out = os.path.join(tmp, "emit_dll_dir", "prog.dll")
+                write_file(dll_src, "fn main() -> Int = 42\n")
+                run_cmd([keel, "--emit-clr", dll_out, "--file", dll_src], env=clr_env)
+                for req_f in ("prog.dll", "prog.il", "prog.runtimeconfig.json", "KeelClrRt.dll"):
+                    assert os.path.isfile(os.path.join(os.path.dirname(dll_out), req_f)), f"missing {req_f}"
+                dres = run_cmd([dotnet, dll_out], env=clr_env)
+                assert dres.stdout.decode("utf-8").replace("\r\n", "\n") == "value: 42\ntrace: []\n"
+                return 2
 
-            # Verify CLI-mode exit mapping on CLR (0, 7, 256 -> 1, Result.Err -> stderr + 1).
-            for cname, code_src, want_rc, want_err in (
-                ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
-                ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
-                ("cli_trunc", 'fn main(args: List[String]) -> Int = 256\n', 1, ""),
-                ("cli_err", 'fn main(args: List[String]) -> Result[Unit, String] = .Err("boom")\n', 1, "boom"),
-            ):
+            def _run_clr_cli(cname, code_src, want_rc, want_err):
                 pdir = os.path.join(tmp, cname)
                 os.makedirs(pdir, exist_ok=True)
                 write_file(os.path.join(pdir, "keel.toml"), f'[package]\nname = "{cname}"\nversion = "0.1.0"\n')
@@ -2355,9 +2704,20 @@ def suite_clr_backend(keel):
                 assert cres.returncode == want_rc and (not want_err or want_err in cerr), (
                     f"CLR CLI {cname}: rc={cres.returncode} (want {want_rc}), err={cerr!r}"
                 )
-                checks += 1
+                return 1
+
+            tasks.append(_run_clr_dll)
+            for cname, code_src, want_rc, want_err in (
+                ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
+                ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
+                ("cli_trunc", 'fn main(args: List[String]) -> Int = 256\n', 1, ""),
+                ("cli_err", 'fn main(args: List[String]) -> Result[Unit, String] = .Err("boom")\n', 1, "boom"),
+            ):
+                tasks.append(lambda cn=cname, cs=code_src, wr=want_rc, we=want_err: _run_clr_cli(cn, cs, wr, we))
         else:
             print("[SKIP] live CLR execution (dotnet/ilasm/csc not all installed; IL emit + negative gates verified)", flush=True)
+
+        checks += sum(parallel_call(tasks))
     return checks
 
 
@@ -2405,6 +2765,36 @@ def suite_runtime_dir_precedence(keel):
     return checks
 
 
+# Longest-processing-time-first priority so critical-path suites launch at t=0.
+_SUITE_LPT_RANK = {
+    "bootstrap_fixed_point": 0,
+    "keel_unit_and_pkg_tests": 1,
+    "lint_and_inlay_hints": 2,
+    "workspace_lsp_and_gc_soak": 3,
+    "cli_pkg_opt_interop_host": 4,
+    "native_c_runtime_abi_gc": 5,
+    "five_way_differential_parity": 6,
+    "lint_and_invariants": 7,
+    "clr_backend": 8,
+    "jvm_backend_and_d8": 9,
+    "runtime_dir_precedence": 10,
+    "differential_corpus": 11,
+    "playground_wasm32_wasip1": 12,
+    "package_manifest_sync": 13,
+}
+
+
+def _run_suite_isolated(name, fn):
+    st = time.time()
+    with tempfile.TemporaryDirectory(prefix=f"keel_sh_home_{name}_") as kh:
+        _TLS.keel_home = kh
+        try:
+            n = fn()
+        finally:
+            _TLS.keel_home = None
+    return name, n, time.time() - st
+
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
@@ -2412,6 +2802,8 @@ def main():
     ap.add_argument("--keel", required=True, help="Path to self-hosted keel binary (Stage 1 or Stage 2)")
     ap.add_argument("--no-bootstrap", action="store_true", help="Skip 3-stage fixed-point re-bootstrap")
     ap.add_argument("--only", default=None, help="Comma-separated subset of suite names to run")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
     args = ap.parse_args()
     keel = os.path.abspath(args.keel)
     assert os.path.isfile(keel), f"keel binary not found: {keel}"
@@ -2420,38 +2812,83 @@ def main():
         only_set = {s.strip() for s in args.only.split(",") if s.strip()}
         assert only_set, "--only was specified but empty"
 
+    workers = resolve_jobs(args.jobs)
+    _init_scheduler(workers)
     t0 = time.time()
-    suites = [
-        ("lint_and_invariants", lambda: suite_lint()),
-        ("native_c_runtime_abi_gc", lambda: suite_native_c_runtime()),
-        ("keel_unit_and_pkg_tests", lambda: suite_keel_tests(keel)),
-        ("five_way_differential_parity", lambda: suite_five_way_parity(keel)),
-        ("cli_pkg_opt_interop_host", lambda: suite_cli_pkg_opt_interop(keel)),
-        ("workspace_lsp_and_gc_soak", lambda: suite_lsp_and_gc_soak(keel)),
-        ("lint_and_inlay_hints", lambda: suite_lint_and_inlay(keel)),
-        ("package_manifest_sync", lambda: suite_manifest_sync()),
-        ("playground_wasm32_wasip1", lambda: suite_playground_wasi()),
-        ("jvm_backend_and_d8", lambda: suite_jvm_backend(keel)),
-        ("differential_corpus", lambda: suite_differential_corpus(keel)),
-        ("clr_backend", lambda: suite_clr_backend(keel)),
-        ("runtime_dir_precedence", lambda: suite_runtime_dir_precedence(keel)),
+    suite_names = [
+        "lint_and_invariants",
+        "native_c_runtime_abi_gc",
+        "keel_unit_and_pkg_tests",
+        "five_way_differential_parity",
+        "cli_pkg_opt_interop_host",
+        "workspace_lsp_and_gc_soak",
+        "lint_and_inlay_hints",
+        "package_manifest_sync",
+        "playground_wasm32_wasip1",
+        "jvm_backend_and_d8",
+        "differential_corpus",
+        "clr_backend",
+        "runtime_dir_precedence",
     ]
     if not args.no_bootstrap:
-        suites.append(("bootstrap_fixed_point", lambda: suite_bootstrap_fixed_point(keel)))
+        suite_names.append("bootstrap_fixed_point")
     if only_set is not None:
-        known = {n for (n, _) in suites}
+        known = set(suite_names)
         unknown = sorted(only_set - known)
         assert not unknown, f"unknown suite(s) in --only: {unknown} (known: {sorted(known)})"
-        suites = [(n, fn) for (n, fn) in suites if n in only_set]
-        assert suites, "--only matched zero suites"
+        suite_names = [n for n in suite_names if n in only_set]
+        assert suite_names, "--only matched zero suites"
+
+    _preload_suite_modules(suite_names)
+
+    corpus_jobs = workers if len(suite_names) == 1 else 1
+    suite_fns = {
+        "lint_and_invariants": lambda: suite_lint(),
+        "native_c_runtime_abi_gc": lambda: suite_native_c_runtime(),
+        "keel_unit_and_pkg_tests": lambda: suite_keel_tests(keel),
+        "five_way_differential_parity": lambda: suite_five_way_parity(keel),
+        "cli_pkg_opt_interop_host": lambda: suite_cli_pkg_opt_interop(keel),
+        "workspace_lsp_and_gc_soak": lambda: suite_lsp_and_gc_soak(keel),
+        "lint_and_inlay_hints": lambda: suite_lint_and_inlay(keel),
+        "package_manifest_sync": lambda: suite_manifest_sync(),
+        "playground_wasm32_wasip1": lambda: suite_playground_wasi(),
+        "jvm_backend_and_d8": lambda: suite_jvm_backend(keel),
+        "differential_corpus": lambda: suite_differential_corpus(keel, jobs=corpus_jobs),
+        "clr_backend": lambda: suite_clr_backend(keel),
+        "runtime_dir_precedence": lambda: suite_runtime_dir_precedence(keel),
+        "bootstrap_fixed_point": lambda: suite_bootstrap_fixed_point(keel),
+    }
+    suites = [(n, suite_fns[n]) for n in suite_names]
 
     total = 0
-    for name, fn in suites:
-        st = time.time()
-        n = fn()
-        total += n
-        print(f"[PASS] {name}: {n} checks ({time.time() - st:.2f}s)", flush=True)
-    print(f"test_self_hosted: {total} checks passed across {len(suites)} OCaml-free suites ({time.time() - t0:.2f}s)")
+    failures = []
+    if workers <= 1 or len(suites) <= 1:
+        for name, fn in suites:
+            _, n, elapsed = _run_suite_isolated(name, fn)
+            total += n
+            print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
+    else:
+        scheduled = sorted(suites, key=lambda item: _SUITE_LPT_RANK.get(item[0], 99))
+        # All top-level suites enter the pool together; actual active subprocesses/LSPs are strictly
+        # gated by _CPU_SEM (80% host CPU cap) and _STRESS_SEM, preventing both oversubscription and deadlock.
+        with ThreadPoolExecutor(max_workers=len(scheduled)) as pool:
+            fut_to_name = {pool.submit(_run_suite_isolated, name, fn): name for name, fn in scheduled}
+            for fut in as_completed(fut_to_name):
+                name = fut_to_name[fut]
+                try:
+                    _, n, elapsed = fut.result()
+                    total += n
+                    with _PRINT_LOCK:
+                        print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
+                except BaseException as exc:
+                    tb = traceback.format_exc()
+                    failures.append((name, exc, tb))
+                    with _PRINT_LOCK:
+                        print(f"[FAIL] {name}: {exc}\n{tb}", file=sys.stderr, flush=True)
+        if failures:
+            failed_names = ", ".join(name for name, _, _ in failures)
+            raise SystemExit(f"test_self_hosted: {len(failures)} suite(s) failed: {failed_names}")
+    print(f"test_self_hosted: {total} checks passed across {len(suites)} OCaml-free suites ({time.time() - t0:.2f}s, jobs={workers})")
 
 
 if __name__ == "__main__":
