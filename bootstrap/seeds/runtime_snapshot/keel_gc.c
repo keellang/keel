@@ -1,7 +1,7 @@
 #include "keel_rt_internal.h"
 
-#define KEEL_DEFAULT_NURSERY_BYTES (8u * 1024u * 1024u)
-#define KEEL_DEFAULT_MAJOR_BYTES   (32u * 1024u * 1024u)
+#define KEEL_DEFAULT_NURSERY_BYTES (32u * 1024u * 1024u)
+#define KEEL_DEFAULT_MAJOR_BYTES   (64u * 1024u * 1024u)
 #define KEEL_DEFAULT_STACK_ARENA_BYTES (256u * 1024u)
 #define KEEL_MIN_HEAP_BYTES        1024u
 
