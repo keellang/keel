@@ -268,6 +268,8 @@ def main():
     parser.add_argument("--require-no-ocaml", action="store_true")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--skip-stage3", action="store_true")
+    parser.add_argument("--link-stage3", action="store_true",
+                        help="Re-link stage3 binary even after stage2.ll == stage3.ll convergence")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("-j", "--jobs", type=int, default=None,
                         help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
@@ -305,10 +307,12 @@ def main():
         if not args.skip_stage3:
             third = emit(binary, work, 3)
             compare(second, third)
-            binary = link(args.clang, third, RUNTIME, work / ("stage3" + EXE), rt_objs=live_objs)
+            if args.link_stage3:
+                binary = link(args.clang, third, RUNTIME, work / ("stage3" + EXE), rt_objs=live_objs)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, args.out)
-        print(f"Installed {binary.name} at {args.out}")
+        suffix = "" if args.skip_stage3 or args.link_stage3 else " (verified stage2.ll == stage3.ll)"
+        print(f"Installed {binary.name}{suffix} at {args.out}")
 
 
 if __name__ == "__main__":

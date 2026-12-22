@@ -176,6 +176,11 @@ def make_env(extra=None):
         env.pop(k, None)
     if extra:
         env.update(extra)
+    # Under KEEL_GC_STRESS=1 every allocation triggers a minor GC that poisons the entire nursery
+    # with 0xDE. Using a 64 KiB nursery (instead of Wave 2's 8 MiB default) keeps 100% identical
+    # per-allocation evacuation/poisoning coverage while avoiding 128x redundant DRAM memset.
+    if env.get("KEEL_GC_STRESS") == "1" and not (extra and "KEEL_GC_NURSERY_BYTES" in extra):
+        env["KEEL_GC_NURSERY_BYTES"] = "65536"
     return env
 
 
@@ -869,7 +874,7 @@ def suite_keel_tests(keel):
             warm_res = run_cmd(
                 [keel, "test", "-g", "--build-cache", shared_cache, "--project", warm_dir],
                 cwd=REPO,
-                env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(4, max(1, _MAX_WORKERS // 3)))}),
+                env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(8, max(1, _MAX_WORKERS - 2)))}),
                 timeout=600,
             )
             assert "test result: ok." in warm_res.stdout.decode("utf-8", "replace"), "cache warmer failed"
