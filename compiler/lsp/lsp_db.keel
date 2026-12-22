@@ -74,7 +74,7 @@ pub class LspDb(
   ws_last_aliases: MutMap[String, List[ScopedAlias]],
   mut ws_canon_rev: Int,
   ws_canon_cache: MutMap[String, String],
-  mut ws_pkg_snapshot: Option[PkgSnapshot],
+  mut ws_pkg_snapshots: MutMap[String, PkgSnapshot],
   mut frozen_loader: Option[fn(String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut}],
   ws_parse_cache: MutMap[String, Result[ast.File, diag.Diag]],
   ws_desugar_cache: MutMap[String, Result[ast.File, diag.Diag]],
@@ -98,7 +98,7 @@ pub fn create() -> LspDb / Mut = LspDb(
   MutMap[String, List[ScopedAlias]].new(),
   0,
   MutMap[String, String].new(),
-  .None,
+  MutMap[String, PkgSnapshot].new(),
   .None,
   MutMap[String, Result[ast.File, diag.Diag]].new(),
   MutMap[String, Result[ast.File, diag.Diag]].new(),
@@ -137,7 +137,7 @@ pub fn set_workspace_root(db: LspDb, root: Option[String]) -> Unit / {IO, Mut} {
     }
   }
   db.workspace_root = resolved
-  db.ws_pkg_snapshot = .None
+  db.ws_pkg_snapshots = MutMap[String, PkgSnapshot].new()
   db.rev = db.rev + 1
 }
 
@@ -826,21 +826,20 @@ fn run_ws_internal_sig(db: LspDb, nk: String) -> Result[st.InternalSig, diag.Dia
 
 enum WsSyncResult { WsReady(nk: String), WsDiag(d: diag.Diag), WsFallback }
 
-fn workspace_resolved_graph(db: LspDb, ws_root: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
-  let canon_ws = norm_path_key_db(db, ws_root)
-  match db.ws_pkg_snapshot {
-    .Some(snap) if snap.snap_ws == canon_ws &&
-        fs.fingerprint_ws_pkg_files(ws_root, snap.snap_manifests, snap.snap_git_dirs) == snap.snap_fp =>
+fn workspace_resolved_graph(db: LspDb, project_root: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
+  let canon_ws = norm_path_key_db(db, project_root)
+  match db.ws_pkg_snapshots.get(canon_ws) {
+    .Some(snap) if fs.fingerprint_ws_pkg_files(project_root, snap.snap_manifests, snap.snap_git_dirs) == snap.snap_fp =>
       return .Ok(snap.snap_rg),
     _ => unit
   }
   let rg_opt: Option[rg.ResolvedGraph] = match db.frozen_loader {
-    .Some(loader) => loader(ws_root)?,
+    .Some(loader) => loader(project_root)?,
     .None => .None
   }
-  let (watched_m, watched_g) = fs.watched_paths_of_rg(p => norm_path_key_db(db, p), ws_root, rg_opt)
-  let snap_fp = fs.fingerprint_ws_pkg_files(ws_root, watched_m, watched_g)
-  db.ws_pkg_snapshot = .Some(PkgSnapshot(canon_ws, snap_fp, watched_m, watched_g, rg_opt))
+  let (watched_m, watched_g) = fs.watched_paths_of_rg(p => norm_path_key_db(db, p), project_root, rg_opt)
+  let snap_fp = fs.fingerprint_ws_pkg_files(project_root, watched_m, watched_g)
+  ignore(db.ws_pkg_snapshots.insert(canon_ws, PkgSnapshot(canon_ws, snap_fp, watched_m, watched_g, rg_opt)))
   .Ok(rg_opt)
 }
 
@@ -857,9 +856,12 @@ fn mod_triple_key(pkg: String, ver: String, mod_path: List[String]) -> String / 
 
 fn sync_workspace_for_uri(db: LspDb, uri: String) -> WsSyncResult / {IO, Mut} {
   match (db.workspace_root, uri_to_path(uri)) {
-    (.Some(ws_root), .Some(fpath)) => {
-      let project_root = fs.owning_pkg_root(ws_root, fpath)
-      let resolved = match workspace_resolved_graph(db, ws_root) {
+    (.Some(_), .Some(fpath)) => {
+      let project_root = match fs.owning_pkg_root(fpath) {
+        .Some(p) => p,
+        .None => return .WsFallback
+      }
+      let resolved = match workspace_resolved_graph(db, project_root) {
         .Ok(r) => r,
         .Err(d) => return if d.code == "E_PACKAGE" { .WsFallback } else { .WsDiag(rewrite_diag_uris(db, d)) }
       }
@@ -1279,7 +1281,10 @@ pub fn definition(db: LspDb, uri: String, offset: Int) -> Option[DefinitionInfo]
   }
   let cross_hit = cross_file_target_at(db, uri, ws_ready, chk, ix_opt, offset)
   match pick_symbol_hit(uri, local_hit, cross_hit) {
-    .Some((_, def_uri, def)) => .Some(DefinitionInfo(def_uri, def.def_span)),
+    .Some((_, def_uri, def)) => {
+      let norm_uri = if def_uri == "" || fs.starts_with(def_uri, "file://") { def_uri } else { ws_uri_for_path(db, def_uri) }
+      .Some(DefinitionInfo(norm_uri, def.def_span))
+    },
     .None => .None
   }
 }
@@ -1398,8 +1403,8 @@ fn synthesize_placeholder_completion(uri: String, src: String, d: DotContext) ->
 
 fn ws_alias_completions(db: LspDb, uri: String, src: String, d: DotContext) -> Option[List[fmt.CompletionItem]] / {IO, Mut} {
   if d.recv_chain.len == 0 { return .None }
-  let (ws_root, fpath) = match (db.workspace_root, uri_to_path(uri)) {
-    (.Some(w), .Some(f)) => (w, f),
+  let fpath = match (db.workspace_root, uri_to_path(uri)) {
+    (.Some(_), .Some(f)) => f,
     _ => return .None
   }
   let synced = sync_workspace_for_uri(db, uri)
@@ -1408,13 +1413,16 @@ fn ws_alias_completions(db: LspDb, uri: String, src: String, d: DotContext) -> O
     .WsReady(_) => unit,
     _ => {
       ignore(db.ws_last_aliases.remove(nk))
-      let project_root = fs.owning_pkg_root(ws_root, fpath)
+      let project_root = match fs.owning_pkg_root(fpath) {
+        .Some(p) => p,
+        .None => return .None
+      }
       let recovered = "${fs.sub_str(src, 0, d.id_start)}${completion_placeholder}${fs.sub_str(src, d.id_end, src.byte_len())}"
       let overlays = Map[String, String].build { out =>
         db.open_overlays.entries().for_each(p => ignore(out.insert(p.0, p.1.1)))
         ignore(out.insert(nk, recovered))
       }
-      let resolved_opt: Option[rg.ResolvedGraph] = match workspace_resolved_graph(db, ws_root) { .Ok(r) => r, .Err(_) => .None }
+      let resolved_opt: Option[rg.ResolvedGraph] = match workspace_resolved_graph(db, project_root) { .Ok(r) => r, .Err(_) => .None }
       match graph.load_closure_for_file_with_overlays(project_root, fpath, .None, resolved_opt, overlays) {
         .Err(_) => unit,
         .Ok(g) => {
