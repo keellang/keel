@@ -1020,12 +1020,31 @@ static size_t utf8_encode_one(int64_t cp, char out[4]) {
     }
 }
 
+static inline size_t keel_ascii_prefix_len(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0ULL) break;
+        i += 8;
+    }
+    while (i < len && data[i] < 0x80u) {
+        i++;
+    }
+    return i;
+}
+
 static bool utf8_is_valid(const uint8_t *data, size_t len) {
-    return keel_cabi_check_utf8(data, len) != 0;
+    if (len == 0) return true;
+    if (!data) return keel_cabi_check_utf8(data, len) != 0;
+    size_t ascii = keel_ascii_prefix_len(data, len);
+    if (ascii == len) return true;
+    return keel_cabi_check_utf8(data + ascii, len - ascii) != 0;
 }
 
 bool keel_utf8_is_valid(const uint8_t *data, size_t len) {
-    return keel_cabi_check_utf8(data, len) != 0;
+    return utf8_is_valid(data, len);
 }
 
 static size_t utf8_decode_one(const uint8_t *data, size_t len, size_t off, int64_t *out_cp) {
@@ -1156,6 +1175,21 @@ void keel_sb_append_json_str(KeelStrBuf *sb, const char *s, size_t len) {
     keel_sb_append_char(sb, '"');
 }
 
+static size_t keel_fmt_i64(int64_t val, char *buf) {
+    uint64_t mag = (val < 0) ? (0ULL - (uint64_t)val) : (uint64_t)val;
+    char rev[24];
+    size_t rlen = 0;
+    do {
+        rev[rlen++] = (char)('0' + (mag % 10ULL));
+        mag /= 10ULL;
+    } while (mag != 0ULL);
+    size_t pos = 0;
+    if (val < 0) buf[pos++] = '-';
+    while (rlen > 0) buf[pos++] = rev[--rlen];
+    buf[pos] = '\0';
+    return pos;
+}
+
 void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v) {
     switch ((KeelValTag)v.tag) {
     case KEEL_VAL_UNIT:
@@ -1166,8 +1200,8 @@ void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v) {
         return;
     case KEEL_VAL_INT: {
         char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%" PRId64, v.payload);
-        keel_sb_append_mem(sb, buf, (size_t)n);
+        size_t n = keel_fmt_i64(v.payload, buf);
+        keel_sb_append_mem(sb, buf, n);
         return;
     }
     case KEEL_VAL_FLOAT: {
@@ -1368,8 +1402,8 @@ KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out) {
         return keel_val_obj(&keel_alloc_string(rt, v.payload ? "true" : "false", v.payload ? 4 : 5)->hdr);
     case KEEL_VAL_INT: {
         char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%" PRId64, v.payload);
-        return keel_val_obj(&keel_alloc_string(rt, buf, (size_t)n)->hdr);
+        size_t n = keel_fmt_i64(v.payload, buf);
+        return keel_val_obj(&keel_alloc_string(rt, buf, n)->hdr);
     }
     case KEEL_VAL_FLOAT: {
         char buf[64];
@@ -1871,19 +1905,19 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         frame->hdr.slots[dst] = keel_val_int((int64_t)len);
         return KEEL_OK;
     }
-    if (strcmp(op, "empty") == 0 && argc == 0) {
+    if (op[0] == 'e' && argc == 0 && strcmp(op, "empty") == 0) {
         KeelObjBytes *b = keel_alloc_bytes_copy(rt, NULL, 0);
         frame->hdr.slots[dst] = keel_val_obj(&b->hdr);
         return KEEL_OK;
     }
-    if (strcmp(op, "show") == 0 && argc == 1) {
+    if (op[0] == 's' && argc == 1 && strcmp(op, "show") == 0) {
         bool ok = false;
         KeelVal s = keel_scalar_string_val(rt, frame->hdr.slots[args[0]], &ok);
         if (!ok) return keel_raise_fatal_span_id(rt, "invalid verified IR: Show", span_id);
         frame->hdr.slots[dst] = s;
         return KEEL_OK;
     }
-    if ((strcmp(op, "from_string") == 0 || strcmp(op, "bytes") == 0) && argc == 1) {
+    if (argc == 1 && ((op[0] == 'b' && strcmp(op, "bytes") == 0) || (op[0] == 'f' && strcmp(op, "from_string") == 0))) {
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: bytes", span_id);
         size_t len = s->len;
@@ -1908,13 +1942,13 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         frame->hdr.slots[dst] = keel_val_obj(&b->hdr);
         return KEEL_OK;
     }
-    if (strcmp(op, "byte_len") == 0 && argc == 1) {
+    if (op[0] == 'b' && argc == 1 && strcmp(op, "byte_len") == 0) {
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: byte_len", span_id);
         frame->hdr.slots[dst] = keel_val_int((int64_t)s->len);
         return KEEL_OK;
     }
-    if (strcmp(op, "concat") == 0 && argc == 2) {
+    if (op[0] == 'c' && argc == 2 && strcmp(op, "concat") == 0) {
         KeelObjString *s1 = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         KeelObjString *s2 = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[1]]);
         if (!s1 || s1->hdr.kind != KEEL_OBJ_STRING || !s2 || s2->hdr.kind != KEEL_OBJ_STRING) {
@@ -1931,11 +1965,63 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         frame->hdr.slots[dst] = keel_val_obj(&out->hdr);
         return KEEL_OK;
     }
-    if ((strcmp(op, "runes") == 0 || strcmp(op, "rune_spans") == 0) && argc == 1) {
-        bool with_spans = (strcmp(op, "rune_spans") == 0);
+    if (op[0] == 'r' && argc == 1 && strcmp(op, "rune_len") == 0) {
+        KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
+        if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: rune_len", span_id);
+        size_t slen = s->len;
+        const uint8_t *raw = (const uint8_t *)s->data;
+        size_t ascii = keel_ascii_prefix_len(raw, slen);
+        size_t rune_count = ascii;
+        if (ascii < slen) {
+            size_t off = ascii;
+            while (off < slen) {
+                int64_t dummy = 0;
+                off += utf8_decode_one(raw, slen, off, &dummy);
+                rune_count++;
+            }
+        }
+        frame->hdr.slots[dst] = keel_val_int((int64_t)rune_count);
+        return KEEL_OK;
+    }
+    if (op[0] == 'r' && argc == 1 && (strcmp(op, "runes") == 0 || strcmp(op, "rune_spans") == 0)) {
+        bool with_spans = (op[4] == '_');
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: runes", span_id);
         size_t slen = s->len;
+        if (!with_spans) {
+            const uint8_t *raw = (const uint8_t *)s->data;
+            size_t ascii = keel_ascii_prefix_len(raw, slen);
+            size_t rune_count = ascii;
+            if (ascii < slen) {
+                size_t off = ascii;
+                while (off < slen) {
+                    int64_t dummy = 0;
+                    off += utf8_decode_one(raw, slen, off, &dummy);
+                    rune_count++;
+                }
+            }
+            KeelObjList *list = keel_alloc_list(rt, rune_count);
+            if (rune_count > 0) {
+                s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
+                raw = (const uint8_t *)s->data;
+                KeelObjValArray *va = (KeelObjValArray *)list->arr;
+                if (ascii == slen) {
+                    for (size_t i = 0; i < slen; i++) {
+                        va->items[i] = keel_val_rune((int64_t)raw[i]);
+                    }
+                } else {
+                    size_t off = 0;
+                    for (size_t i = 0; i < rune_count; i++) {
+                        int64_t cp = 0;
+                        off += utf8_decode_one(raw, slen, off, &cp);
+                        va->items[i] = keel_val_rune(cp);
+                    }
+                }
+                list->len = rune_count;
+            }
+            frame->hdr.slots[dst] = keel_val_obj(&list->hdr);
+            return KEEL_OK;
+        }
         size_t mark = rt->temp_root_count;
         KeelObjList *list = keel_alloc_list(rt, slen > 0 ? (slen < 16 ? slen : 16) : 0);
         size_t r_list = keel_gc_root_push(rt, keel_val_obj(&list->hdr));
@@ -1946,19 +2032,14 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
             size_t step = utf8_decode_one((const uint8_t *)s->data, slen, off, &cp);
             size_t stop = off + step;
             size_t item_mark = rt->temp_root_count;
-            KeelVal item;
-            if (!with_spans) {
-                item = keel_val_rune(cp);
-            } else {
-                size_t tsz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
-                                                  3, sizeof(KeelVal), 0);
-                KeelObjTuple *tup = (KeelObjTuple *)keel_gc_alloc_young(rt, KEEL_OBJ_TUPLE, tsz);
-                tup->len = 3;
-                tup->items[0] = keel_val_rune(cp);
-                tup->items[1] = keel_val_int((int64_t)off);
-                tup->items[2] = keel_val_int((int64_t)stop);
-                item = keel_val_obj(&tup->hdr);
-            }
+            size_t tsz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                              3, sizeof(KeelVal), 0);
+            KeelObjTuple *tup = (KeelObjTuple *)keel_gc_alloc_young(rt, KEEL_OBJ_TUPLE, tsz);
+            tup->len = 3;
+            tup->items[0] = keel_val_rune(cp);
+            tup->items[1] = keel_val_int((int64_t)off);
+            tup->items[2] = keel_val_int((int64_t)stop);
+            KeelVal item = keel_val_obj(&tup->hdr);
             size_t r_item = keel_gc_root_push(rt, item);
             keel_list_push_rooted(rt, r_list, r_item);
             keel_gc_root_pop(rt, item_mark);
@@ -1968,7 +2049,7 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         keel_gc_root_pop(rt, mark);
         return KEEL_OK;
     }
-    if (strcmp(op, "to_string") == 0 && argc == 1) {
+    if (op[0] == 't' && argc == 1 && strcmp(op, "to_string") == 0) {
         KeelObjByteBuf *buf = NULL;
         size_t start = 0, len = 0;
         if (!get_byte_view(frame->hdr.slots[args[0]], &buf, &start, &len)) {
@@ -2568,7 +2649,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
     if (frozen) return keel_raise_fatal_span_id(rt, "invalid verified IR: frozen builder", span_id);
     KeelObjHdr *o = keel_val_as_obj(u);
 
-    if (strcmp(op, "len") == 0 && argc == 1) {
+    if (op[0] == 'l' && argc == 1 && strcmp(op, "len") == 0) {
         size_t len = 0;
         if (!get_obj_length(u, &len)) return keel_raise_fatal_span_id(rt, "invalid verified IR: len", span_id);
         frame->hdr.slots[dst] = keel_val_int((int64_t)len);
@@ -2577,7 +2658,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
 
     if (o && o->kind == KEEL_OBJ_LIST) {
         KeelObjList *l = (KeelObjList *)o;
-        if (strcmp(op, "get") == 0 && argc == 2 && frame->hdr.slots[args[1]].tag == KEEL_VAL_INT) {
+        if (op[0] == 'g' && argc == 2 && strcmp(op, "get") == 0 && frame->hdr.slots[args[1]].tag == KEEL_VAL_INT) {
             int64_t idx = frame->hdr.slots[args[1]].payload;
             if (idx < 0 || (uint64_t)idx >= (uint64_t)l->len) {
                 frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
@@ -2590,7 +2671,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
             }
             return KEEL_OK;
         }
-        if (strcmp(op, "push") == 0 && argc == 2) {
+        if (op[0] == 'p' && argc == 2 && strcmp(op, "push") == 0) {
             size_t mark = rt->temp_root_count;
             size_t r_l = keel_gc_root_push(rt, u);
             size_t r_v = keel_gc_root_push(rt, frame->hdr.slots[args[1]]);
@@ -2600,7 +2681,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
             frame->hdr.slots[dst] = keel_val_unit();
             return KEEL_OK;
         }
-        if (strcmp(op, "pop") == 0 && argc == 1) {
+        if (op[0] == 'p' && argc == 1 && strcmp(op, "pop") == 0) {
             if (l->len == 0) {
                 frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                 return KEEL_OK;

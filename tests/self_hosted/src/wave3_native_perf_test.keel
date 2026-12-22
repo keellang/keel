@@ -1,0 +1,306 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+enum W3Tree {
+  Leaf(v: Int),
+  Node(left: W3Tree, right: W3Tree, tag: Int)
+}
+
+fn w3_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w3_has_sub(hay: String, needle: String) -> Bool / {} = match w3_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn w3_slice_after(hay: String, marker: String) -> String / {} = match w3_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w3_slice_before(hay: String, marker: String) -> String / {} = match w3_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+pub fn test_wave3_native_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree, tag: Int) }",
+    "fn make_tree(d: Int, seed: Int) -> Tree / {} =",
+    "  if d <= 0 {",
+    "    .Leaf(seed & 1023)",
+    "  } else {",
+    "    let s1 = seed.wrapping_mul(6364136223846793005).wrapping_add(1)",
+    "    let s2 = s1.wrapping_mul(6364136223846793005).wrapping_add(1)",
+    "    .Node(make_tree(d - 1, s1), make_tree(d - 1, s2), (seed >>> 16) & 255)",
+    "  }",
+    "fn mut_walk_push(t: Tree, out: MutList[Int]) -> Int / Mut = match t {",
+    "  .Leaf(v) => { out.push(v); v },",
+    "  .Node(l, r, tag) => mut_walk_push(l, out).wrapping_add(mut_walk_push(r, out)).wrapping_add(tag)",
+    "}",
+    "fn sum_list_get(xs: List[Tree]) -> Int / {} {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i <= xs.len {",
+    "    match xs.get(i) {",
+    "      .Some(.Leaf(v)) => acc = acc + v,",
+    "      .Some(.Node(_, _, t)) => acc = acc + t,",
+    "      .None => acc = acc + 7",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn utf8_and_builder_len(n: Int) -> Int / {} {",
+    "  let b = Bytes.build { out => out.push_byte(65); out.push_byte(66) }",
+    "  let s = \"".concat("$").concat("{n}_雪\""),
+    "  b.len + s.runes().len",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let t1 = make_tree(2, 17)",
+    "  let t2 = .Leaf(42)",
+    "  let scratch = MutList[Int].new()",
+    "  let mw = mut_walk_push(t1, scratch)",
+    "  sum_list_get([t1, t2]) + (mw - mw) + utf8_and_builder_len(9) - 5",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave3_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // 1a. Pure allocating self-recursive make_tree gets transactional nursery fastcc @keel_fast_<id>(ptr %rt, ..., i32 %fdepth)
+  if !w3_has_sub(ll, "define internal fastcc { i32, ptr } @keel_fast_") ||
+     !w3_has_sub(ll, "(ptr %rt, i64 %fp.0, i64 %fp.1, i32 %fdepth)") {
+    return .Err("expected pure allocating make_tree to emit transactional nursery fastcc @keel_fast_(ptr %rt, ..., i32 %fdepth)")
+  }
+  // 1b. Effectful / Mut recursive mut_walk_push gets @keel_unbox_<id> and direct sync calls via keel_fast_enter_sync
+  if !w3_has_sub(ll, "; keel.unbox_sync_call mut_walk_push") {
+    return .Err("expected / Mut recursive mut_walk_push to emit ; keel.unbox_sync_call mut_walk_push")
+  }
+  if !w3_has_sub(ll, "@keel_fast_enter_sync(") || !w3_has_sub(ll, "@keel_fast_exit_sync(") {
+    return .Err("expected @keel_fast_enter_sync and @keel_fast_exit_sync in emitted LLVM IR")
+  }
+  // 2. List.get emits inline nursery Option allocation with cold fallback
+  if !w3_has_sub(ll, "; keel.inline_list_get") {
+    return .Err("expected xs.get(i) to emit ; keel.inline_list_get")
+  }
+  // 2b. Peephole devirtualizes Bytes.build (zero closure_make / call_indirect in utf8_and_builder_len) and fuses runes().len -> rune_len
+  let ub_ir = w3_slice_before(w3_slice_after(ll, "; fn utf8_and_builder_len"), "\n; fn ")
+  if w3_has_sub(ub_ir, "@keel_rt_closure_make(") || w3_has_sub(ub_ir, "@keel_rt_call_indirect(") {
+    return .Err("expected Bytes.build closure in utf8_and_builder_len to devirtualize without @keel_rt_closure_make/@keel_rt_call_indirect")
+  }
+  if !w3_has_sub(ll, "rune_len\\00") {
+    return .Err("expected s.runes().len to fuse into StringOp rune_len")
+  }
+  // 3. Reloc cache signature tag includes wave3-sync-call-v1 and fastcc-alloc-peephole-v1
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 ||
+     !w3_has_sub(lp.lsp_units[0].lu_ctfe_sig, "wave3-sync-call-v1") ||
+     !w3_has_sub(lp.lsp_units[0].lu_ctfe_sig, "fastcc-alloc-peephole-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry wave3-sync-call-v1 and fastcc-alloc-peephole-v1")
+  }
+  // 4. IR eval parity
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "49" {
+    return .Err("expected eval result 49, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+fn w3_alloc_spine(depth: Int, acc: Int) -> W3Tree / {} =
+  if depth <= 0 {
+    .Leaf(acc)
+  } else {
+    let left = w3_alloc_spine(depth - 1, acc + 1)
+    .Node(left, .Leaf(depth), depth * 2)
+  }
+
+fn w3_alloc_spine_panic(depth: Int) -> W3Tree / {} =
+  if depth <= 0 {
+    panic("w3_deep_alloc_boom")
+  } else {
+    let left = w3_alloc_spine_panic(depth - 1)
+    .Node(left, .Leaf(depth), depth)
+  }
+
+fn w3_sum_spine(t: W3Tree) -> Int / {} = match t {
+  .Leaf(v) => v,
+  .Node(l, r, tag) => w3_sum_spine(l) + w3_sum_spine(r) + tag
+}
+
+pub fn test_wave3_native_sync_call_list_get_and_utf8() -> Result[Unit, String] / Mut {
+  // 1. Allocating recursion at depth 90 (inside @keel_fast_ <= 128) and depth 150 (transactional nursery rewind -> @keel_unbox_ <= 48 -> scheduler)
+  // depth = 90: 90 + 3 * (90 * 91 / 2) = 12375
+  // depth = 150: 150 + 3 * (150 * 151 / 2) = 34125
+  let deep = w3_alloc_spine(90, 0)
+  let s_deep = w3_sum_spine(deep)
+  if s_deep != 12375 {
+    return .Err("allocating fastcc spine(90) expected 12375, got ${s_deep}")
+  }
+  let very_deep = w3_alloc_spine(150, 0)
+  let s_vdeep = w3_sum_spine(very_deep)
+  if s_vdeep != 34125 {
+    return .Err("transactional deopt + sync call + scheduler spine(150) expected 34125, got ${s_vdeep}")
+  }
+  // 2. Panic unwind acrossboth sync_call_depth <= 48 and > 48 frames
+  match recover { w3_alloc_spine_panic(20) } {
+    .Ok(_) => return .Err("expected w3_alloc_spine_panic(20) to panic"),
+    .Err(f) => if f.primary != "w3_deep_alloc_boom" {
+      return .Err("unexpected panic message at depth 20: ${f.primary}")
+    }
+  }
+  match recover { w3_alloc_spine_panic(70) } {
+    .Ok(_) => return .Err("expected w3_alloc_spine_panic(70) to panic"),
+    .Err(f) => if f.primary != "w3_deep_alloc_boom" {
+      return .Err("unexpected panic message at depth 70: ${f.primary}")
+    }
+  }
+  // 3. Inline List.get & MutList.get across Int, Float (-0.0 / NaN), String, and OOB indices
+  let nan_v = 0.0 / 0.0
+  let int_min = -9223372036854775807 - 1
+  let li: List[Int] = [10, 20, 30]
+  let lf: List[Float] = [-0.0, nan_v, 3.5]
+  let ls: List[String] = ["alpha", "beta"]
+  let ml = MutList[Int].new()
+  ml.push(100)
+  ml.push(200)
+  match (li.get(-1), li.get(0), li.get(2), li.get(3)) {
+    (.None, .Some(10), .Some(30), .None) => unit,
+    _ => return .Err("List[Int].get mismatch")
+  }
+  match (ml.get(-5), ml.get(1), ml.get(2)) {
+    (.None, .Some(200), .None) => unit,
+    _ => return .Err("MutList[Int].get mismatch")
+  }
+  match (lf.get(0), lf.get(1), lf.get(2), lf.get(9)) {
+    (.Some(z), .Some(n), .Some(v), .None) => {
+      if z.to_bits() != int_min { return .Err("List[Float].get lost -0.0 bits") }
+      if n.to_bits() != nan_v.to_bits() { return .Err("List[Float].get lost NaN bits") }
+      if v != 3.5 { return .Err("List[Float].get value mismatch") }
+    },
+    _ => return .Err("List[Float].get shape mismatch")
+  }
+  match (ls.get(0), ls.get(1), ls.get(2)) {
+    (.Some(a), .Some(b), .None) => if a != "alpha" || b != "beta" {
+      return .Err("List[String].get content mismatch")
+    },
+    _ => return .Err("List[String].get shape mismatch")
+  }
+  let empty_list: List[Int] = []
+  match empty_list.get(0) {
+    .None => unit,
+    .Some(_) => return .Err("empty List.get(0) expected None")
+  }
+  // 4. SWAR 8-byte ASCII prefix UTF-8 validation boundaries (lengths 0..25 + invalid tails)
+  let mut prefix_len = 0
+  while prefix_len <= 25 {
+    let ascii_b = Bytes.build { b =>
+      let mut j = 0
+      while j < prefix_len {
+        b.push_byte(65 + (j % 26))
+        j = j + 1
+      }
+    }
+    match ascii_b.to_string() {
+      .Ok(s) => if s.byte_len() != prefix_len || s.runes().len != prefix_len {
+        return .Err("ASCII SWAR boundary mismatch at len ${prefix_len}")
+      },
+      .Err(e) => return .Err("valid ASCII rejected at len ${prefix_len}: ${e}")
+    }
+    let mixed_b = Bytes.build { b =>
+      let mut j = 0
+      while j < prefix_len {
+        b.push_byte(97 + (j % 26))
+        j = j + 1
+      }
+      b.push_string("é雪🚀")
+    }
+    match mixed_b.to_string() {
+      .Ok(s) => {
+        let rs = s.runes()
+        if rs.len != prefix_len + 3 {
+          return .Err("mixed UTF-8 rune count mismatch at prefix ${prefix_len}: got ${rs.len}")
+        }
+        if rs[prefix_len] != 'é' || rs[prefix_len + 1] != '雪' || rs[prefix_len + 2] != '🚀' {
+          return .Err("mixed UTF-8 decoded runes mismatch at prefix ${prefix_len}")
+        }
+      },
+      .Err(e) => return .Err("valid mixed UTF-8 rejected at prefix ${prefix_len}: ${e}")
+    }
+    // Invalid lone continuation byte 0x80 after `prefix_len` ASCII bytes
+    let bad_cont = Bytes.build { b =>
+      let mut j = 0
+      while j < prefix_len {
+        b.push_byte(65)
+        j = j + 1
+      }
+      b.push_byte(0x80)
+    }
+    match bad_cont.to_string() {
+      .Ok(_) => return .Err("expected lone 0x80 after ${prefix_len} ASCII bytes to fail UTF-8 check"),
+      .Err(_) => unit
+    }
+    // Invalid UTF-16 surrogate U+D800 (ED A0 80) after `prefix_len` ASCII bytes
+    let bad_sur = Bytes.build { b =>
+      let mut j = 0
+      while j < prefix_len {
+        b.push_byte(66)
+        j = j + 1
+      }
+      b.push_byte(0xED)
+      b.push_byte(0xA0)
+      b.push_byte(0x80)
+    }
+    match bad_sur.to_string() {
+      .Ok(_) => return .Err("expected UTF-16 surrogate after ${prefix_len} ASCII bytes to fail UTF-8 check"),
+      .Err(_) => unit
+    }
+    // Truncated 4-byte sequence (F0 9F 9A) after `prefix_len` ASCII bytes
+    let bad_trunc = Bytes.build { b =>
+      let mut j = 0
+      while j < prefix_len {
+        b.push_byte(67)
+        j = j + 1
+      }
+      b.push_byte(0xF0)
+      b.push_byte(0x9F)
+      b.push_byte(0x9A)
+    }
+    match bad_trunc.to_string() {
+      .Ok(_) => return .Err("expected truncated 4-byte UTF-8 after ${prefix_len} ASCII bytes to fail"),
+      .Err(_) => unit
+    }
+    prefix_len = prefix_len + 1
+  }
+  .Ok(unit)
+}

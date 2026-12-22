@@ -1088,12 +1088,61 @@ def suite_five_way_parity(keel):
             )
             return 2
 
+        def _check_native_wave3_guards():
+            nw3_src = os.path.join(tmp, "native_wave3_guard.keel")
+            nw3_bin = os.path.join(tmp, "native_wave3_guard" + EXE_EXT)
+            write_file(
+                nw3_src,
+                "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree, tag: Int) }\n"
+                "fn make_tree(d: Int, seed: Int) -> Tree / {} =\n"
+                "  if d <= 0 { .Leaf(seed & 255) }\n"
+                "  else { .Node(make_tree(d - 1, seed + 1), make_tree(d - 1, seed + 2), d) }\n"
+                "fn sum_tree(t: Tree) -> Int / {} = match t {\n"
+                "  .Leaf(v) => v,\n"
+                "  .Node(l, r, tag) => sum_tree(l) + sum_tree(r) + tag\n"
+                "}\n"
+                "fn main() -> Unit / IO {\n"
+                "  let res = match recover {\n"
+                "    let t = make_tree(3, 10)\n"
+                "    let xs = [t, .Leaf(5)]\n"
+                "    let g0 = match xs.get(0) { .Some(tr) => sum_tree(tr), .None => -1 }\n"
+                "    let g2 = match xs.get(2) { .Some(_) => -99, .None => 7 }\n"
+                "    let rlen = \"hello_雪🚀_world_123456789\".runes().len\n"
+                "    g0 + g2 + rlen\n"
+                "  } { .Ok(v) => v, .Err(_) => -1 }\n"
+                "  ignore(io.println(res.to_string()))\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-native", nw3_bin, "--opt", "--no-cache", "--file", nw3_src])
+            c_norm = os.path.join(tmp, "nw3_norm")
+            c_d2 = os.path.join(tmp, "nw3_d2")
+            c_prof = os.path.join(tmp, "nw3_prof")
+            c_gcs = os.path.join(tmp, "nw3_gcs")
+            for d in (c_norm, c_d2, c_prof, c_gcs):
+                os.makedirs(d, exist_ok=True)
+            prof_p = os.path.join(c_prof, "nw3_prof.json")
+            out_n, out_d2, _, out_gcs = parallel_call([
+                lambda: run_cmd([nw3_bin], cwd=c_norm).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([nw3_bin], cwd=c_d2, env=make_env({"KEEL_RT_MAX_CALL_DEPTH": "2"})).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+                lambda: run_cmd([nw3_bin], cwd=c_prof, env=make_env({"KEEL_RT_PROFILE": prof_p, "KEEL_RT_PROFILE_FORMAT": "summary"})),
+                lambda: run_cmd([nw3_bin], cwd=c_gcs, env=make_env({"KEEL_GC_STRESS": "1"})).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
+            ])
+            assert out_n == "158", f"native_wave3_guard normal expected '158', got {out_n!r}"
+            assert out_d2 == "-1", f"native_wave3_guard depth=2 expected '-1', got {out_d2!r}"
+            assert out_gcs == "158", f"native_wave3_guard KEEL_GC_STRESS=1 expected '158', got {out_gcs!r}"
+            p_json = json.loads(open(prof_p, "r", encoding="utf-8").read())
+            assert any("make_tree" in fn_rec.get("name", "") and fn_rec.get("calls", 0) >= 15 for fn_rec in p_json.get("functions", [])), (
+                f"KEEL_RT_PROFILE missed direct sync unbox make_tree calls: {p_json.get('functions')}"
+            )
+            return 4
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
             _check_fast_guard,
             _check_stdin_cap,
             _check_wasm_wave3_v8,
+            _check_native_wave3_guards,
         ]
         checks += sum(parallel_call(tasks))
     return checks
