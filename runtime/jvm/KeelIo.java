@@ -48,6 +48,22 @@ final class KeelIo {
     private long nextLockToken = 1L;
 
     static String decodeUtf8Strict(byte[] data, int off, int len) throws CharacterCodingException {
+        if (len == 0) return "";
+        int end = off + len;
+        boolean ascii = true;
+        for (int i = off; i < end; i++) {
+            if (data[i] < 0) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) {
+            char[] cs = new char[len];
+            for (int i = 0; i < len; i++) {
+                cs[i] = (char) data[off + i];
+            }
+            return new String(cs);
+        }
         CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder();
         dec.onMalformedInput(CodingErrorAction.REPORT);
         dec.onUnmappableCharacter(CodingErrorAction.REPORT);
@@ -403,7 +419,7 @@ final class KeelIo {
         if ("run_with".equals(op)) {
             KeelRt.KList overrides = (KeelRt.KList) args[3];
             KeelRt.KVariant cwdOpt = (KeelRt.KVariant) args[4];
-            String cwd = "Some".equals(cwdOpt.tag) ? (String) cwdOpt.items[0] : null;
+            String cwd = "Some".equals(cwdOpt.tag) ? (String) cwdOpt.getObj(0) : null;
             long timeoutMs = ((Long) args[5]).longValue();
             return runProcess((String) args[0], (KeelRt.KList) args[1], (KeelRt.KBytes) args[2], overrides, cwd, timeoutMs);
         }
@@ -415,10 +431,11 @@ final class KeelIo {
 
     private static Object runProcess(String prog, KeelRt.KList argList, KeelRt.KBytes stdinBytes,
                                      KeelRt.KList envOverrides, String cwd, long timeoutMs) {
-        List<String> cmd = new ArrayList<String>(1 + argList.items.size());
+        int argc = argList.size();
+        List<String> cmd = new ArrayList<String>(1 + argc);
         cmd.add(prog);
-        for (int i = 0; i < argList.items.size(); i++) {
-            cmd.add((String) argList.items.get(i));
+        for (int i = 0; i < argc; i++) {
+            cmd.add((String) argList.getObj(i));
         }
         ProcessBuilder pb = new ProcessBuilder(cmd);
         Map<String, String> env = pb.environment();
@@ -428,12 +445,13 @@ final class KeelIo {
         }
         for (int i = 0; i < toRemove.size(); i++) env.remove(toRemove.get(i));
         if (envOverrides != null) {
-            for (int i = 0; i < envOverrides.items.size(); i++) {
-                KeelRt.KTuple pair = (KeelRt.KTuple) envOverrides.items.get(i);
-                String k = (String) pair.items[0];
-                KeelRt.KVariant v = (KeelRt.KVariant) pair.items[1];
+            int ovLen = envOverrides.size();
+            for (int i = 0; i < ovLen; i++) {
+                KeelRt.KTuple pair = (KeelRt.KTuple) envOverrides.getObj(i);
+                String k = (String) pair.getObj(0);
+                KeelRt.KVariant v = (KeelRt.KVariant) pair.getObj(1);
                 if ("Some".equals(v.tag)) {
-                    env.put(k, (String) v.items[0]);
+                    env.put(k, (String) v.getObj(0));
                 } else {
                     env.remove(k);
                 }
