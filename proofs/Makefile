@@ -59,7 +59,7 @@ fv3a/gc_soundness.vo: fv3a/gc_model.vo fv3a/gc_invariants.vo
 fv3b/gc_core_specs.vo: c11_spike/keel_gc_core_clight.vo
 fv3b/verif_alloc_align.vo: c11_spike/keel_gc_core_clight.vo fv3b/gc_core_specs.vo
 fv3b/verif_barrier_mark_sweep.vo: c11_spike/keel_gc_core_clight.vo fv3b/gc_core_specs.vo
-fv3b/verif_forward.vo: c11_spike/keel_gc_core_clight.vo fv3b/gc_core_specs.vo
+fv3b/verif_forward.vo: c11_spike/keel_gc_core_clight.vo fv3b/gc_core_specs.vo fv3b/verif_barrier_mark_sweep.vo
 fv3b/gc_refinement_model.vo: fv3a/gc_model.vo fv3a/gc_invariants.vo fv3a/gc_soundness.vo
 fv3b/gc_refinement.vo: c11_spike/keel_gc_core_clight.vo fv3b/gc_core_specs.vo fv3b/verif_alloc_align.vo fv3b/verif_barrier_mark_sweep.vo fv3b/verif_forward.vo fv3b/gc_refinement_model.vo
 fv4/ir_validate_caps.vo: fv4/ir_ast.vo
