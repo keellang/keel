@@ -5,12 +5,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Keel.Clr
 {
     public delegate void InitFn(Rt rt);
     public delegate int StepFn(Frame f, Rt rt);
+    public delegate Val FastFn(Rt rt, int depth, Val[] args);
 
     public struct Span
     {
@@ -74,58 +76,87 @@ namespace Keel.Clr
         public long Hash;
         public Val Key;
         public Val Item;
+        public Entry Next;
 
-        public Entry(long hash, Val key, Val item)
+        public Entry(long hash, Val key, Val item, Entry next)
         {
             Hash = hash;
             Key = key;
             Item = item;
+            Next = next;
         }
     }
 
     public sealed class Table
     {
         public List<Entry> Ordered = new List<Entry>();
-        public Dictionary<long, List<Entry>> Buckets = new Dictionary<long, List<Entry>>();
+        public Entry[] Buckets;
 
-        public List<Entry> Bucket(long h)
+        [MethodImpl((MethodImplOptions)256)]
+        public Entry FirstInBucket(long h)
         {
-            List<Entry> xs;
-            if (Buckets.TryGetValue(h, out xs)) return xs;
-            return null;
+            Entry[] b = Buckets;
+            return b == null ? null : b[(int)h & (b.Length - 1)];
+        }
+
+        private void Rehash(int newCap)
+        {
+            Entry[] nb = new Entry[newCap];
+            int mask = newCap - 1;
+            int n = Ordered.Count;
+            for (int i = 0; i < n; i++)
+            {
+                Entry e = Ordered[i];
+                int idx = (int)e.Hash & mask;
+                e.Next = nb[idx];
+                nb[idx] = e;
+            }
+            Buckets = nb;
         }
 
         public void Add(long h, Val key, Val item)
         {
-            Entry e = new Entry(h, key, item);
-            List<Entry> xs;
-            if (!Buckets.TryGetValue(h, out xs))
+            Entry[] b = Buckets;
+            if (b == null)
             {
-                xs = new List<Entry>();
-                Buckets[h] = xs;
+                b = new Entry[8];
+                Buckets = b;
             }
-            xs.Insert(0, e);
+            else if (Ordered.Count >= b.Length)
+            {
+                Rehash(b.Length * 2);
+                b = Buckets;
+            }
+            int idx = (int)h & (b.Length - 1);
+            Entry e = new Entry(h, key, item, b[idx]);
+            b[idx] = e;
             Ordered.Add(e);
         }
 
-        public void Remove(Entry e)
+        public void Remove(Entry target)
         {
-            List<Entry> xs;
-            if (Buckets.TryGetValue(e.Hash, out xs))
+            Entry[] b = Buckets;
+            if (b != null)
             {
-                for (int i = 0; i < xs.Count; i++)
+                int idx = (int)target.Hash & (b.Length - 1);
+                Entry prev = null;
+                Entry cur = b[idx];
+                while (cur != null)
                 {
-                    if (object.ReferenceEquals(xs[i], e))
+                    if (object.ReferenceEquals(cur, target))
                     {
-                        xs.RemoveAt(i);
+                        if (prev == null) b[idx] = cur.Next;
+                        else prev.Next = cur.Next;
+                        cur.Next = null;
                         break;
                     }
+                    prev = cur;
+                    cur = cur.Next;
                 }
-                if (xs.Count == 0) Buckets.Remove(e.Hash);
             }
             for (int i = 0; i < Ordered.Count; i++)
             {
-                if (object.ReferenceEquals(Ordered[i], e))
+                if (object.ReferenceEquals(Ordered[i], target))
                 {
                     Ordered.RemoveAt(i);
                     break;
@@ -136,12 +167,121 @@ namespace Keel.Clr
         public Table Clone()
         {
             Table t = new Table();
-            for (int i = 0; i < Ordered.Count; i++)
+            int n = Ordered.Count;
+            if (n > 0)
             {
-                Entry e = Ordered[i];
-                t.Add(e.Hash, e.Key, e.Item);
+                int cap = 8;
+                while (cap < n) cap *= 2;
+                t.Buckets = new Entry[cap];
+                t.Ordered.Capacity = n;
+                for (int i = 0; i < n; i++)
+                {
+                    Entry e = Ordered[i];
+                    t.Add(e.Hash, e.Key, e.Item);
+                }
             }
             return t;
+        }
+    }
+
+    public sealed class ClassData
+    {
+        public string[] Names;
+        public Val[] Arr;
+        public long[] PrimBits;
+        public byte[] PrimKinds;
+    }
+
+    public sealed class ByteBuf
+    {
+        public byte[] Data;
+        public int Len;
+
+        public ByteBuf(int cap)
+        {
+            Data = new byte[cap > 16 ? cap : 64];
+            Len = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Grow(int minCap)
+        {
+            int next = Data.Length * 2;
+            if (next < minCap) next = minCap;
+            byte[] nd = new byte[next];
+            if (Len > 0) Buffer.BlockCopy(Data, 0, nd, 0, Len);
+            Data = nd;
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public void PushByte(byte b)
+        {
+            int pos = Len;
+            if (pos == Data.Length) Grow(pos + 1);
+            Data[pos] = b;
+            Len = pos + 1;
+        }
+
+        public void PushString(string s)
+        {
+            int slen = s.Length;
+            if (slen == 0) return;
+            int pos = Len;
+            if (pos + slen > Data.Length) Grow(pos + slen);
+            byte[] dst = Data;
+            for (int i = 0; i < slen; i++)
+            {
+                char c = s[i];
+                if (c >= 0x80)
+                {
+                    Len = pos + i;
+                    PushStringUtf8Tail(s, i);
+                    return;
+                }
+                dst[pos + i] = (byte)c;
+            }
+            Len = pos + slen;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void PushStringUtf8Tail(string s, int startChar)
+        {
+            int remChars = s.Length - startChar;
+            int need = ScalarOps.StrictUtf8.GetByteCount(s.ToCharArray(), startChar, remChars);
+            if (Len + need > Data.Length) Grow(Len + need);
+            Len += ScalarOps.StrictUtf8.GetBytes(s, startChar, remChars, Data, Len);
+        }
+
+        public void PushBytes(byte[] src)
+        {
+            int n = src.Length;
+            if (n == 0) return;
+            if (Len + n > Data.Length) Grow(Len + n);
+            Buffer.BlockCopy(src, 0, Data, Len, n);
+            Len += n;
+        }
+
+        public byte[] Freeze()
+        {
+            if (Len == 0) { Data = null; return Val.EmptyBytes; }
+            if (Len == Data.Length)
+            {
+                byte[] exact = Data;
+                Data = null;
+                return exact;
+            }
+            byte[] res = new byte[Len];
+            Buffer.BlockCopy(Data, 0, res, 0, Len);
+            Data = null;
+            return res;
+        }
+
+        public byte[] ToArrayCopy()
+        {
+            if (Len == 0) return Val.EmptyBytes;
+            byte[] res = new byte[Len];
+            Buffer.BlockCopy(Data, 0, res, 0, Len);
+            return res;
         }
     }
 
@@ -178,12 +318,33 @@ namespace Keel.Clr
         public TaskObj(int id) { Id = id; }
     }
 
-    public enum ValKind
+    public enum ValKind : byte
     {
         Unit, Bool, Int, Float, NaN, Rune, String, Bytes, Range, Simd, Failure,
         Tuple, Variant, Record, Class, List, Set, Map, Mutable, Builder,
         ByteBuilder, Slice, Cell, Closure, Evidence, Atomic, Mutex, Guard,
         Channel, Task, Scope, HashState
+    }
+
+    public sealed class RecordData
+    {
+        public string[] Names;
+        public Val[] Arr;
+        public RecordData(string[] names, Val[] arr) { Names = names; Arr = arr; }
+    }
+
+    public sealed class ClosureData
+    {
+        public FuncInfo FastInfo;
+        public Val[] Caps;
+        public ClosureData(FuncInfo fi, Val[] caps) { FastInfo = fi; Caps = caps; }
+    }
+
+    public sealed class VariantExt
+    {
+        public string Owner;
+        public Val V2;
+        public Val[] Arr;
     }
 
     public sealed class GuestPanicException : Exception
@@ -194,177 +355,310 @@ namespace Keel.Clr
 
     public sealed class Val
     {
-        public ValKind Kind;
-        public bool B;
-        public long I;
-        public long Hi;
-        public double F;
-        public int TagInt;
+        // Compact Wave 3 64-byte cache-line layout on x64 CLR (16B header + 32B refs + 8B Int64 + 8B tags):
+        // - Variant & Tuple inline PKind:
+        //   0 = >=4-arg Variant (VariantExt in Obj) or 0/>=4-arg Tuple (Val[] in Obj)
+        //   1 = 1 boxed Val in V0 (Variant: S=tag, Obj=owner)
+        //   2 = 1 unboxed Int64 in I (Variant: S=tag, Obj=owner)
+        //   3 = 1 unboxed Float64 IEEE-754 bits in I (Variant: S=tag, Obj=owner)
+        //   4 = 2 boxed Vals in (V0, V1) (Variant: S=tag, Obj=owner)
+        //   5 = 2 unboxed Int64s in (I, (long)TagInt)
+        //   6 = (Val V0, Val V1, Int64 I) (e.g. Tree.Node(l, r, tag); Variant: S=tag, Obj=owner)
+        //   7 = 3 boxed Vals: Tuple (V0, V1, (Val)Obj) or Variant (V0, V1, VariantExt{Owner,V2} in Obj)
+        //   8 = 2 unboxed Int64s in (I, V0.I) when second lane overflows Int32
+        //   9 = 0-arg Variant (S=tag, Obj=owner)
+        // - Float/NaN: IEEE-754 bits in I; List PKind: 0=List<Val>, 1=long[], 2=double[] in Obj (TagInt=len)
         public string S;
-        public string S2;
-        public byte[] Raw;
-        public Val[] Arr;
-        public string[] Names;
         public object Obj;
-        // Wave 2 primitive backings (lazy, zero alloc unless used):
-        // - On Class: PrimBits/PrimKinds (0=Arr, 1=i64, 2=f64)
-        // - On List: PrimListKind (0=List<Val> in Obj, 1=I64Arr, 2=F64Arr), TagInt = len
-        public long[] PrimBits;
-        public byte[] PrimKinds;
-        public int PrimListKind;
-        public long[] I64Arr;
-        public double[] F64Arr;
+        public Val V0;
+        public Val V1;
+        public long I;
+        public int TagInt;
+        public ValKind Kind;
+        public byte PKind;
+        public bool B;
 
+        [MethodImpl((MethodImplOptions)256)]
+        public double FloatVal() { return BitConverter.Int64BitsToDouble(I); }
+        [MethodImpl((MethodImplOptions)256)]
+        public long RangeHi() { return PKind == 0 ? (long)TagInt : ((Box<long>)Obj).Value; }
+        [MethodImpl((MethodImplOptions)256)]
+        public long SimdHi() { return PKind == 0 ? 0L : ((Box<long>)Obj).Value; }
+        [MethodImpl((MethodImplOptions)256)]
+        public byte[] RawBytes() { return (byte[])Obj; }
+        [MethodImpl((MethodImplOptions)256)]
+        public string[] RecordNames() { return ((RecordData)Obj).Names; }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val[] RecordVals() { return ((RecordData)Obj).Arr; }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val[] ClosureCaps() { return ((ClosureData)Obj).Caps; }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val[] EvidenceDeps() { return (Val[])Obj; }
+        [MethodImpl((MethodImplOptions)256)]
+        public ClassData ClassInfo() { return (ClassData)Obj; }
+        [MethodImpl((MethodImplOptions)256)]
+        public string VarOwner() { return (PKind == 0 || PKind == 7) ? ((VariantExt)Obj).Owner : (string)Obj; }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public int ArityCount()
+        {
+            switch (PKind)
+            {
+                case 0: return Kind == ValKind.Variant ? ((VariantExt)Obj).Arr.Length : ((Val[])Obj).Length;
+                case 1:
+                case 2:
+                case 3: return 1;
+                case 4:
+                case 5:
+                case 8: return 2;
+                case 6:
+                case 7: return 3;
+                default: return 0;
+            }
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public Val PayloadVal(int idx)
+        {
+            switch (PKind)
+            {
+                case 0: return Kind == ValKind.Variant ? ((VariantExt)Obj).Arr[idx] : ((Val[])Obj)[idx];
+                case 1: return V0;
+                case 2: return MakeInt(I);
+                case 3: return ScalarOps.FloatFromBits(I);
+                case 4: return idx == 0 ? V0 : V1;
+                case 5: return MakeInt(idx == 0 ? I : (long)TagInt);
+                case 6: return idx == 0 ? V0 : (idx == 1 ? V1 : MakeInt(I));
+                case 7: return idx == 0 ? V0 : (idx == 1 ? V1 : (Kind == ValKind.Variant ? ((VariantExt)Obj).V2 : (Val)Obj));
+                case 8: return idx == 0 ? MakeInt(I) : V0;
+                default: return EmptyVals[idx];
+            }
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public long PayloadI64(int idx)
+        {
+            if (idx == 0 && (PKind == 2 || PKind == 5 || PKind == 8)) return I;
+            if (idx == 1 && PKind == 5) return (long)TagInt;
+            if (idx == 1 && PKind == 8) return V0.I;
+            if (idx == 2 && PKind == 6) return I;
+            return PayloadVal(idx).I;
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public double PayloadF64(int idx)
+        {
+            if (idx == 0 && PKind == 3) return BitConverter.Int64BitsToDouble(I);
+            return BitConverter.Int64BitsToDouble(PayloadVal(idx).I);
+        }
+
+        public Val[] EnsureArr()
+        {
+            switch (PKind)
+            {
+                case 0: return Kind == ValKind.Variant ? ((VariantExt)Obj).Arr : (Val[])Obj;
+                case 1: return new Val[] { V0 };
+                case 2: return new Val[] { MakeInt(I) };
+                case 3: return new Val[] { ScalarOps.FloatFromBits(I) };
+                case 4: return new Val[] { V0, V1 };
+                case 5: return new Val[] { MakeInt(I), MakeInt((long)TagInt) };
+                case 6: return new Val[] { V0, V1, MakeInt(I) };
+                case 7: return new Val[] { V0, V1, Kind == ValKind.Variant ? ((VariantExt)Obj).V2 : (Val)Obj };
+                case 8: return new Val[] { MakeInt(I), V0 };
+                default: return EmptyVals;
+            }
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
         public Val GetClassField(int idx)
         {
-            if (PrimKinds != null)
-            {
-                byte k = PrimKinds[idx];
-                if (k == 1) return MakeInt(PrimBits[idx]);
-                if (k == 2) return ScalarOps.FloatFromBits(PrimBits[idx]);
-            }
-            return Arr[idx];
+            ClassData cd = (ClassData)Obj;
+            byte k = cd.PrimKinds[idx];
+            if (k == 0) return cd.Arr[idx];
+            if (k == 1) return MakeInt(cd.PrimBits[idx]);
+            return ScalarOps.FloatFromBits(cd.PrimBits[idx]);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public long GetClassFieldI64(int idx)
         {
-            if (PrimKinds != null && PrimKinds[idx] == 1) return PrimBits[idx];
-            return Arr[idx].I;
+            ClassData cd = (ClassData)Obj;
+            return cd.PrimKinds[idx] == 1 ? cd.PrimBits[idx] : cd.Arr[idx].I;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public double GetClassFieldF64(int idx)
         {
-            if (PrimKinds != null && PrimKinds[idx] == 2) return BitConverter.Int64BitsToDouble(PrimBits[idx]);
-            Val v = Arr[idx];
-            return v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F;
+            ClassData cd = (ClassData)Obj;
+            if (cd.PrimKinds[idx] == 2) return BitConverter.Int64BitsToDouble(cd.PrimBits[idx]);
+            Val v = cd.Arr[idx];
+            return BitConverter.Int64BitsToDouble(v.I);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void SetClassFieldObj(int idx, Val v)
         {
-            if (PrimKinds != null) PrimKinds[idx] = 0;
-            Arr[idx] = v;
+            ClassData cd = (ClassData)Obj;
+            if (v.Kind == ValKind.Int)
+            {
+                cd.PrimBits[idx] = v.I;
+                cd.PrimKinds[idx] = 1;
+                cd.Arr[idx] = null;
+                return;
+            }
+            if (v.Kind == ValKind.Float || v.Kind == ValKind.NaN)
+            {
+                cd.PrimBits[idx] = v.I;
+                cd.PrimKinds[idx] = 2;
+                cd.Arr[idx] = null;
+                return;
+            }
+            cd.PrimKinds[idx] = 0;
+            cd.Arr[idx] = v;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void SetClassFieldI64(int idx, long v)
         {
-            if (PrimKinds == null)
-            {
-                PrimBits = new long[Arr.Length];
-                PrimKinds = new byte[Arr.Length];
-            }
-            PrimBits[idx] = v;
-            PrimKinds[idx] = 1;
-            Arr[idx] = null;
+            ClassData cd = (ClassData)Obj;
+            cd.PrimBits[idx] = v;
+            cd.PrimKinds[idx] = 1;
+            cd.Arr[idx] = null;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void SetClassFieldF64(int idx, double v)
         {
-            if (PrimKinds == null)
-            {
-                PrimBits = new long[Arr.Length];
-                PrimKinds = new byte[Arr.Length];
-            }
-            PrimBits[idx] = BitConverter.DoubleToInt64Bits(v);
-            PrimKinds[idx] = 2;
-            Arr[idx] = null;
+            ClassData cd = (ClassData)Obj;
+            cd.PrimBits[idx] = BitConverter.DoubleToInt64Bits(v);
+            cd.PrimKinds[idx] = 2;
+            cd.Arr[idx] = null;
         }
 
         public static Val MakeListI64(int cap)
         {
-            return new Val { Kind = ValKind.List, PrimListKind = 1, I64Arr = new long[cap > 0 ? cap : 8], TagInt = 0 };
+            return new Val { Kind = ValKind.List, PKind = 1, Obj = new long[cap > 0 ? cap : 8], TagInt = 0 };
         }
         public static Val MakeListF64(int cap)
         {
-            return new Val { Kind = ValKind.List, PrimListKind = 2, F64Arr = new double[cap > 0 ? cap : 8], TagInt = 0 };
+            return new Val { Kind = ValKind.List, PKind = 2, Obj = new double[cap > 0 ? cap : 8], TagInt = 0 };
         }
+        [MethodImpl((MethodImplOptions)256)]
         public int ListLen()
         {
-            return PrimListKind == 0 ? ((List<Val>)Obj).Count : TagInt;
+            return PKind == 0 ? ((List<Val>)Obj).Count : TagInt;
         }
         public List<Val> EnsureBoxedList()
         {
-            if (PrimListKind == 0) return (List<Val>)Obj;
+            if (PKind == 0) return (List<Val>)Obj;
             int n = TagInt;
             List<Val> xs = new List<Val>(n);
-            if (PrimListKind == 1)
+            if (PKind == 1)
             {
-                for (int i = 0; i < n; i++) xs.Add(MakeInt(I64Arr[i]));
-                I64Arr = null;
+                long[] ia = (long[])Obj;
+                for (int i = 0; i < n; i++) xs.Add(MakeInt(ia[i]));
             }
             else
             {
-                for (int i = 0; i < n; i++) xs.Add(ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(F64Arr[i])));
-                F64Arr = null;
+                double[] da = (double[])Obj;
+                for (int i = 0; i < n; i++) xs.Add(ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(da[i])));
             }
             Obj = xs;
-            PrimListKind = 0;
+            PKind = 0;
             return xs;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public Val ListGetVal(int idx)
         {
-            if (PrimListKind == 0) return ((List<Val>)Obj)[idx];
-            if (PrimListKind == 1) return MakeInt(I64Arr[idx]);
-            return ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(F64Arr[idx]));
+            if (PKind == 0) return ((List<Val>)Obj)[idx];
+            if (PKind == 1) return MakeInt(((long[])Obj)[idx]);
+            return ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(((double[])Obj)[idx]));
         }
+        [MethodImpl((MethodImplOptions)256)]
         public long ListGetI64(int idx)
         {
-            if (PrimListKind == 1) return I64Arr[idx];
-            return ((List<Val>)Obj)[idx].I;
+            return PKind == 1 ? ((long[])Obj)[idx] : ((List<Val>)Obj)[idx].I;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public double ListGetF64(int idx)
         {
-            if (PrimListKind == 2) return F64Arr[idx];
-            Val v = ((List<Val>)Obj)[idx];
-            return v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F;
+            if (PKind == 2) return ((double[])Obj)[idx];
+            return BitConverter.Int64BitsToDouble(((List<Val>)Obj)[idx].I);
         }
         public void ListPushVal(Val v)
         {
-            if (PrimListKind == 1 && v.Kind == ValKind.Int) { ListPushI64(v.I); return; }
-            if (PrimListKind == 2 && (v.Kind == ValKind.Float || v.Kind == ValKind.NaN))
+            if (PKind == 1 && v.Kind == ValKind.Int) { ListPushI64(v.I); return; }
+            if (PKind == 2 && (v.Kind == ValKind.Float || v.Kind == ValKind.NaN))
             {
-                ListPushF64(v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F);
+                ListPushF64(BitConverter.Int64BitsToDouble(v.I));
                 return;
             }
             EnsureBoxedList().Add(v);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void ListPushI64(long v)
         {
-            if (PrimListKind == 1)
+            if (PKind == 1)
             {
-                if (TagInt == I64Arr.Length) Array.Resize(ref I64Arr, I64Arr.Length == 0 ? 8 : I64Arr.Length * 2);
-                I64Arr[TagInt++] = v;
+                long[] ia = (long[])Obj;
+                int n = TagInt;
+                if (n == ia.Length) ia = GrowListI64(ia, n);
+                ia[n] = v;
+                TagInt = n + 1;
                 return;
             }
             EnsureBoxedList().Add(MakeInt(v));
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private long[] GrowListI64(long[] ia, int n)
+        {
+            long[] next = new long[ia.Length == 0 ? 8 : ia.Length * 2];
+            if (n > 0) Array.Copy(ia, 0, next, 0, n);
+            Obj = next;
+            return next;
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public void ListPushF64(double v)
         {
-            if (PrimListKind == 2)
+            if (PKind == 2)
             {
-                if (TagInt == F64Arr.Length) Array.Resize(ref F64Arr, F64Arr.Length == 0 ? 8 : F64Arr.Length * 2);
-                F64Arr[TagInt++] = v;
+                double[] da = (double[])Obj;
+                int n = TagInt;
+                if (n == da.Length) da = GrowListF64(da, n);
+                da[n] = v;
+                TagInt = n + 1;
                 return;
             }
             EnsureBoxedList().Add(ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(v)));
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private double[] GrowListF64(double[] da, int n)
+        {
+            double[] next = new double[da.Length == 0 ? 8 : da.Length * 2];
+            if (n > 0) Array.Copy(da, 0, next, 0, n);
+            Obj = next;
+            return next;
+        }
         public void ListSetVal(int idx, Val v)
         {
-            if (PrimListKind == 1 && v.Kind == ValKind.Int) { I64Arr[idx] = v.I; return; }
-            if (PrimListKind == 2 && (v.Kind == ValKind.Float || v.Kind == ValKind.NaN))
+            if (PKind == 1 && v.Kind == ValKind.Int) { ((long[])Obj)[idx] = v.I; return; }
+            if (PKind == 2 && (v.Kind == ValKind.Float || v.Kind == ValKind.NaN))
             {
-                F64Arr[idx] = v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F;
+                ((double[])Obj)[idx] = BitConverter.Int64BitsToDouble(v.I);
                 return;
             }
             EnsureBoxedList()[idx] = v;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void ListSetI64(int idx, long v)
         {
-            if (PrimListKind == 1) { I64Arr[idx] = v; return; }
+            if (PKind == 1) { ((long[])Obj)[idx] = v; return; }
             EnsureBoxedList()[idx] = MakeInt(v);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public void ListSetF64(int idx, double v)
         {
-            if (PrimListKind == 2) { F64Arr[idx] = v; return; }
+            if (PKind == 2) { ((double[])Obj)[idx] = v; return; }
             EnsureBoxedList()[idx] = ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(v));
         }
         public Val ListPopVal()
         {
-            if (PrimListKind == 0)
+            if (PKind == 0)
             {
                 List<Val> xs = (List<Val>)Obj;
                 if (xs.Count == 0) return null;
@@ -374,55 +668,202 @@ namespace Keel.Clr
             }
             if (TagInt == 0) return null;
             TagInt--;
-            return PrimListKind == 1 ? MakeInt(I64Arr[TagInt]) : ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(F64Arr[TagInt]));
+            return PKind == 1 ? MakeInt(((long[])Obj)[TagInt]) : ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(((double[])Obj)[TagInt]));
         }
         public Val ListCopy()
         {
-            if (PrimListKind == 1)
+            if (PKind == 1)
             {
                 long[] cp = new long[TagInt];
-                Array.Copy(I64Arr, 0, cp, 0, TagInt);
-                return new Val { Kind = ValKind.List, PrimListKind = 1, I64Arr = cp, TagInt = TagInt };
+                Array.Copy((long[])Obj, 0, cp, 0, TagInt);
+                return new Val { Kind = ValKind.List, PKind = 1, Obj = cp, TagInt = TagInt };
             }
-            if (PrimListKind == 2)
+            if (PKind == 2)
             {
                 double[] cp = new double[TagInt];
-                Array.Copy(F64Arr, 0, cp, 0, TagInt);
-                return new Val { Kind = ValKind.List, PrimListKind = 2, F64Arr = cp, TagInt = TagInt };
+                Array.Copy((double[])Obj, 0, cp, 0, TagInt);
+                return new Val { Kind = ValKind.List, PKind = 2, Obj = cp, TagInt = TagInt };
             }
             return MakeList(new List<Val>((List<Val>)Obj));
         }
 
+        public static readonly Val[] EmptyVals = new Val[0];
+        public static readonly byte[] EmptyBytes = new byte[0];
         public static readonly Val Unit = new Val { Kind = ValKind.Unit };
         public static readonly Val True = new Val { Kind = ValKind.Bool, B = true };
         public static readonly Val False = new Val { Kind = ValKind.Bool, B = false };
-        public static readonly Val NoneVal = MakeVariant("Option", "None", EmptyVals);
-        public static readonly Val[] EmptyVals = new Val[0];
+        public static readonly Val EmptyStr = new Val { Kind = ValKind.String, S = "" };
+        public static readonly Val EmptyBytesVal = new Val { Kind = ValKind.Bytes, Obj = EmptyBytes };
+        public static readonly Val NoneVal = new Val { Kind = ValKind.Variant, PKind = 9, S = "None", Obj = "Option" };
+        public static readonly Val OkEmptyStr = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = EmptyStr };
+        private static readonly Val[] IntCache = InitIntCache();
+        private static readonly Val[] AsciiRunes = InitAsciiRunes();
 
+        private static Val[] InitIntCache()
+        {
+            Val[] c = new Val[384];
+            for (int i = 0; i < 384; i++) c[i] = new Val { Kind = ValKind.Int, I = (long)(i - 128) };
+            return c;
+        }
+        private static Val[] InitAsciiRunes()
+        {
+            Val[] c = new Val[128];
+            for (int i = 0; i < 128; i++) c[i] = new Val { Kind = ValKind.Rune, TagInt = i };
+            return c;
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeBool(bool b) { return b ? True : False; }
-        public static Val MakeInt(long n) { return new Val { Kind = ValKind.Int, I = n }; }
-        public static Val MakeFloat(double d) { return new Val { Kind = ValKind.Float, F = d }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeInt(long n)
+        {
+            if (n >= -128L && n < 256L) return IntCache[(int)n + 128];
+            return new Val { Kind = ValKind.Int, I = n };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeFloat(double d) { return new Val { Kind = ValKind.Float, I = BitConverter.DoubleToInt64Bits(d) }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeFloatBits(long bits) { return new Val { Kind = ValKind.Float, I = bits }; }
         public static Val MakeNaN(long bits) { return new Val { Kind = ValKind.NaN, I = bits }; }
-        public static Val MakeRune(int cp) { return new Val { Kind = ValKind.Rune, TagInt = cp }; }
-        public static Val MakeString(string s) { return new Val { Kind = ValKind.String, S = s ?? "" }; }
-        public static Val MakeBytes(byte[] b) { return new Val { Kind = ValKind.Bytes, Raw = b ?? new byte[0] }; }
-        public static Val MakeRange(long a, long b, bool incl) { return new Val { Kind = ValKind.Range, I = a, Hi = b, B = incl }; }
-        public static Val MakeSimd(int kind, long lo, long hi) { return new Val { Kind = ValKind.Simd, TagInt = kind, I = lo, Hi = hi }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeRune(int cp)
+        {
+            if ((uint)cp < 128U) return AsciiRunes[cp];
+            return new Val { Kind = ValKind.Rune, TagInt = cp };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return EmptyStr;
+            return new Val { Kind = ValKind.String, S = s };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeBytes(byte[] b)
+        {
+            if (b == null || b.Length == 0) return EmptyBytesVal;
+            return new Val { Kind = ValKind.Bytes, Obj = b };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeRange(long a, long b, bool incl)
+        {
+            if (b == (long)(int)b) return new Val { Kind = ValKind.Range, PKind = 0, I = a, TagInt = (int)b, B = incl };
+            return new Val { Kind = ValKind.Range, PKind = 1, I = a, Obj = new Box<long>(b), B = incl };
+        }
+        public static Val MakeSimd(int kind, long lo, long hi)
+        {
+            if (hi == 0L) return new Val { Kind = ValKind.Simd, PKind = 0, TagInt = kind, I = lo };
+            return new Val { Kind = ValKind.Simd, PKind = 1, TagInt = kind, I = lo, Obj = new Box<long>(hi) };
+        }
         public static Val MakeFailure(Failure f) { return new Val { Kind = ValKind.Failure, Obj = f }; }
-        public static Val MakeTuple(Val[] items) { return new Val { Kind = ValKind.Tuple, Arr = items }; }
-        public static Val MakeVariant(string owner, string tag, Val[] args) { return new Val { Kind = ValKind.Variant, S = owner, S2 = tag, Arr = args ?? EmptyVals }; }
-        public static Val MakeRecord(string owner, string[] names, Val[] vals) { return new Val { Kind = ValKind.Record, S = owner, Names = names, Arr = vals }; }
-        public static Val MakeClass(string owner, string[] names, Val[] vals) { return new Val { Kind = ValKind.Class, S = owner, Names = names, Arr = vals }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeTuple(Val[] items)
+        {
+            int n = items.Length;
+            if (n == 2) return new Val { Kind = ValKind.Tuple, PKind = 4, V0 = items[0], V1 = items[1] };
+            if (n == 3) return new Val { Kind = ValKind.Tuple, PKind = 7, V0 = items[0], V1 = items[1], Obj = items[2] };
+            if (n == 1) return new Val { Kind = ValKind.Tuple, PKind = 1, V0 = items[0] };
+            return new Val { Kind = ValKind.Tuple, PKind = 0, Obj = items };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeTuple2(Val a0, Val a1) { return new Val { Kind = ValKind.Tuple, PKind = 4, V0 = a0, V1 = a1 }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeTupleII(long a0, long a1)
+        {
+            if (a1 == (long)(int)a1) return new Val { Kind = ValKind.Tuple, PKind = 5, I = a0, TagInt = (int)a1 };
+            return new Val { Kind = ValKind.Tuple, PKind = 8, I = a0, V0 = MakeInt(a1) };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeTuple3(Val a0, Val a1, Val a2) { return new Val { Kind = ValKind.Tuple, PKind = 7, V0 = a0, V1 = a1, Obj = a2 }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant(string owner, string tag, Val[] args)
+        {
+            if (args == null || args.Length == 0) return MakeVariant0(owner, tag);
+            int n = args.Length;
+            if (n == 1) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = args[0] };
+            if (n == 2) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = args[0], V1 = args[1] };
+            if (n == 3) return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = args[2] }, PKind = 7, V0 = args[0], V1 = args[1] };
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, Arr = args }, PKind = 0 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant0(string owner, string tag)
+        {
+            if (object.ReferenceEquals(tag, "None") && object.ReferenceEquals(owner, "Option")) return NoneVal;
+            return new Val { Kind = ValKind.Variant, PKind = 9, S = tag, Obj = owner };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1(string owner, string tag, Val a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = a0 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1I64(string owner, string tag, long a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 2, I = a0 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1F64(string owner, string tag, double a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 3, I = BitConverter.DoubleToInt64Bits(a0) };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant2(string owner, string tag, Val a0, Val a1)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = a0, V1 = a1 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant3(string owner, string tag, Val a0, Val a1, Val a2)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = a2 }, PKind = 7, V0 = a0, V1 = a1 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariantVVI64(string owner, string tag, Val a0, Val a1, long a2)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 6, V0 = a0, V1 = a1, I = a2 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeRecord(string owner, string[] names, Val[] vals)
+        {
+            return new Val { Kind = ValKind.Record, S = owner, Obj = new RecordData(names, vals) };
+        }
+        public static Val MakeClass(string owner, string[] names, Val[] vals)
+        {
+            int n = vals.Length;
+            long[] pbits = new long[n];
+            byte[] pkinds = new byte[n];
+            for (int i = 0; i < n; i++)
+            {
+                Val fv = vals[i];
+                if (fv != null)
+                {
+                    if (fv.Kind == ValKind.Int) { pbits[i] = fv.I; pkinds[i] = 1; vals[i] = null; }
+                    else if (fv.Kind == ValKind.Float || fv.Kind == ValKind.NaN) { pbits[i] = fv.I; pkinds[i] = 2; vals[i] = null; }
+                }
+            }
+            ClassData cd = new ClassData { Names = names, Arr = vals, PrimBits = pbits, PrimKinds = pkinds };
+            return new Val { Kind = ValKind.Class, S = owner, Obj = cd };
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeList(List<Val> items) { return new Val { Kind = ValKind.List, Obj = items }; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeSet(Table t) { return new Val { Kind = ValKind.Set, Obj = t }; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeMap(Table t) { return new Val { Kind = ValKind.Map, Obj = t }; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeMutable(Val content) { return new Val { Kind = ValKind.Mutable, Obj = new MutCol(content) }; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeBuilder(Val content) { return new Val { Kind = ValKind.Builder, Obj = new Box<Val>(content) }; }
-        public static Val MakeByteBuilder() { return new Val { Kind = ValKind.ByteBuilder, Obj = new List<byte>() }; }
-        public static Val MakeSlice(byte[] b) { return new Val { Kind = ValKind.Slice, Raw = b }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeByteBuilder() { return new Val { Kind = ValKind.ByteBuilder, Obj = new ByteBuf(64) }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeSlice(byte[] b) { return new Val { Kind = ValKind.Slice, Obj = b ?? EmptyBytes }; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeCell(Val init) { return new Val { Kind = ValKind.Cell, Obj = new Box<Val>(init) }; }
-        public static Val MakeClosure(string fn, Val[] caps) { return new Val { Kind = ValKind.Closure, S = fn, Arr = caps ?? EmptyVals }; }
-        public static Val MakeEvidence(string name, Val[] deps) { return new Val { Kind = ValKind.Evidence, S = name, Arr = deps ?? EmptyVals }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeClosure(string fn, Val[] caps) { return new Val { Kind = ValKind.Closure, S = fn, Obj = new ClosureData(null, caps ?? EmptyVals) }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeClosureInfo(FuncInfo fi, Val[] caps) { return new Val { Kind = ValKind.Closure, S = fi.Name, Obj = new ClosureData(fi, caps ?? EmptyVals) }; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeEvidence(string name, Val[] deps) { return new Val { Kind = ValKind.Evidence, S = name, Obj = deps ?? EmptyVals }; }
         public static Val MakeAtomic(Val init) { return new Val { Kind = ValKind.Atomic, Obj = new Box<Val>(init) }; }
         public static Val MakeMutex(Val init) { return new Val { Kind = ValKind.Mutex, Obj = new MutexObj(init) }; }
         public static Val MakeGuard(MutexObj m) { return new Val { Kind = ValKind.Guard, Obj = m }; }
@@ -431,9 +872,15 @@ namespace Keel.Clr
         public static Val MakeScope(int id) { return new Val { Kind = ValKind.Scope, TagInt = id }; }
         public static Val MakeHashState(long seed) { return new Val { Kind = ValKind.HashState, Obj = new Box<long>(seed) }; }
 
-        public static Val Some(Val x) { return MakeVariant("Option", "Some", new Val[] { x }); }
-        public static Val Ok(Val x) { return MakeVariant("Result", "Ok", new Val[] { x }); }
-        public static Val Err(Val x) { return MakeVariant("Result", "Err", new Val[] { x }); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Some(Val x) { return MakeVariant1("Option", "Some", x); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val SomeI64(long x) { return MakeVariant1I64("Option", "Some", x); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Ok(Val x) { return MakeVariant1("Result", "Ok", x); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Err(Val x) { return MakeVariant1("Result", "Err", x); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val Option(Val x) { return x == null ? NoneVal : Some(x); }
     }
 
@@ -443,6 +890,7 @@ namespace Keel.Clr
         public int Kind; // 0 = Record, 1 = Class, 2 = Enum
         public List<string> Fields = new List<string>();
         public List<bool> MutFlags = new List<bool>();
+        public string[] FieldNames;
     }
 
     public sealed class FuncInfo
@@ -452,6 +900,8 @@ namespace Keel.Clr
         public int EntryBlock;
         public int MaxSlot;
         public StepFn Step;
+        public FastFn Fast;
+        public Val ZeroCapClosure;
         public List<int> EntryParamSlots = new List<int>();
         public List<string> Effects = new List<string>();
     }
@@ -776,13 +1226,12 @@ namespace Keel.Clr
             long exp = (int)(((ulong)bits >> 52) & 2047UL);
             long frac = bits & 0x000fffffffffffffL;
             if (exp == 2047 && frac != 0) return Val.MakeNaN(bits);
-            return Val.MakeFloat(BitConverter.Int64BitsToDouble(bits));
+            return Val.MakeFloatBits(bits);
         }
 
         public static long BitsOf(Val v)
         {
-            if (v.Kind == ValKind.NaN) return v.I;
-            if (v.Kind == ValKind.Float) return BitConverter.DoubleToInt64Bits(v.F);
+            if (v.Kind == ValKind.NaN || v.Kind == ValKind.Float) return v.I;
             throw new InvalidOperationException("expected Float");
         }
 
@@ -846,8 +1295,8 @@ namespace Keel.Clr
                 return "I64x2(" + lo.ToString(CultureInfo.InvariantCulture) + ", " + hi.ToString(CultureInfo.InvariantCulture) + ")";
             Val a = FloatFromBits(lo);
             Val b = FloatFromBits(hi);
-            string sa = a.Kind == ValKind.Float ? FloatFmt.Format(a.F) : "NaN";
-            string sb = b.Kind == ValKind.Float ? FloatFmt.Format(b.F) : "NaN";
+            string sa = a.Kind == ValKind.Float ? FloatFmt.Format(a.FloatVal()) : "NaN";
+            string sb = b.Kind == ValKind.Float ? FloatFmt.Format(b.FloatVal()) : "NaN";
             return "F64x2(" + sa + ", " + sb + ")";
         }
 
@@ -858,11 +1307,11 @@ namespace Keel.Clr
                 case ValKind.Unit: return "unit";
                 case ValKind.Bool: return v.B ? "true" : "false";
                 case ValKind.Int: return v.I.ToString(CultureInfo.InvariantCulture);
-                case ValKind.Float: return FloatFmt.Format(v.F);
+                case ValKind.Float: return FloatFmt.Format(v.FloatVal());
                 case ValKind.NaN: return "NaN";
                 case ValKind.Rune: return RuneString(v.TagInt);
                 case ValKind.String: return v.S;
-                case ValKind.Simd: return ShowSimd(v.TagInt, v.I, v.Hi);
+                case ValKind.Simd: return ShowSimd(v.TagInt, v.I, v.SimdHi());
                 default: throw new InvalidOperationException("invalid Show scalar");
             }
         }
@@ -874,13 +1323,13 @@ namespace Keel.Clr
                 case ValKind.Unit: return "unit";
                 case ValKind.Bool: return v.B ? "true" : "false";
                 case ValKind.Int: return v.I.ToString(CultureInfo.InvariantCulture);
-                case ValKind.Float: return FloatFmt.Format(v.F);
+                case ValKind.Float: return FloatFmt.Format(v.FloatVal());
                 case ValKind.NaN: return "NaN";
                 case ValKind.Rune: return "'" + RuneString(v.TagInt) + "'";
                 case ValKind.String: return QuoteBytes(StrictUtf8.GetBytes(v.S));
-                case ValKind.Bytes: return "Bytes(" + QuoteBytes(v.Raw) + ")";
-                case ValKind.Simd: return ShowSimd(v.TagInt, v.I, v.Hi);
-                case ValKind.Range: return v.I.ToString(CultureInfo.InvariantCulture) + (v.B ? ".." : "..<") + v.Hi.ToString(CultureInfo.InvariantCulture);
+                case ValKind.Bytes: return "Bytes(" + QuoteBytes(v.RawBytes()) + ")";
+                case ValKind.Simd: return ShowSimd(v.TagInt, v.I, v.SimdHi());
+                case ValKind.Range: return v.I.ToString(CultureInfo.InvariantCulture) + (v.B ? ".." : "..<") + v.RangeHi().ToString(CultureInfo.InvariantCulture);
                 case ValKind.Failure:
                     {
                         Failure f = (Failure)v.Obj;
@@ -888,13 +1337,18 @@ namespace Keel.Clr
                         for (int i = 0; i < sups.Length; i++) sups[i] = QuoteBytes(StrictUtf8.GetBytes(f.Suppressed[i].Message));
                         return "Failure(" + QuoteBytes(StrictUtf8.GetBytes(f.Primary)) + ", [" + string.Join(", ", sups) + "])";
                     }
-                case ValKind.Tuple: return "(" + JoinValues(v.Arr) + ")";
+                case ValKind.Tuple: return "(" + JoinValues(v.EnsureArr()) + ")";
                 case ValKind.Variant:
-                    return v.Arr.Length == 0 ? ("." + v.S2) : ("." + v.S2 + "(" + JoinValues(v.Arr) + ")");
+                    {
+                        Val[] va = v.EnsureArr();
+                        return va.Length == 0 ? ("." + v.S) : ("." + v.S + "(" + JoinValues(va) + ")");
+                    }
                 case ValKind.Record:
                     {
-                        string[] fs = new string[v.Names.Length];
-                        for (int i = 0; i < fs.Length; i++) fs[i] = v.Names[i] + " = " + ShowValue(v.Arr[i]);
+                        string[] names = v.RecordNames();
+                        Val[] rv = v.RecordVals();
+                        string[] fs = new string[names.Length];
+                        for (int i = 0; i < fs.Length; i++) fs[i] = names[i] + " = " + ShowValue(rv[i]);
                         return "{" + string.Join(", ", fs) + "}";
                     }
                 case ValKind.List:
@@ -913,7 +1367,7 @@ namespace Keel.Clr
                     {
                         Table t = (Table)v.Obj;
                         Val[] es = new Val[t.Ordered.Count];
-                        for (int i = 0; i < es.Length; i++) es[i] = Val.MakeTuple(new Val[] { t.Ordered[i].Key, t.Ordered[i].Item });
+                        for (int i = 0; i < es.Length; i++) es[i] = Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item);
                         return "Map[" + JoinValues(es) + "]";
                     }
                 case ValKind.Class: return "<" + v.S + ">";
@@ -1009,7 +1463,7 @@ namespace Keel.Clr
             if (a == long.MinValue && b == -1) return long.MaxValue;
             return a / b;
         }
-        public static Val IntOpt(bool ok, long v) { return ok ? Val.Some(Val.MakeInt(v)) : Val.NoneVal; }
+        public static Val IntOpt(bool ok, long v) { return ok ? Val.SomeI64(v) : Val.NoneVal; }
 
         public static int CompareUtf8Ordinal(string a, string b)
         {
@@ -1045,7 +1499,7 @@ namespace Keel.Clr
                 if (!CheckedNeg(a.I, out r)) { err = Failure.Simple(at, "integer overflow"); return null; }
                 return Val.MakeInt(r);
             }
-            if (op == "-" && a.Kind == ValKind.Float) return Val.MakeFloat(-a.F);
+            if (op == "-" && a.Kind == ValKind.Float) return Val.MakeFloat(-a.FloatVal());
             if (op == "-" && a.Kind == ValKind.NaN) return Val.MakeNaN(a.I ^ unchecked((long)0x8000000000000000UL));
             if (op == "~" && a.Kind == ValKind.Int) return Val.MakeInt(~a.I);
             if (op == "!" && a.Kind == ValKind.Bool) return Val.MakeBool(!a.B);
@@ -1103,12 +1557,13 @@ namespace Keel.Clr
                 return NaNBinary(op, a.I);
             if (a.Kind == ValKind.Float && b.Kind == ValKind.NaN)
             {
-                long bits = double.IsNaN(a.F) ? BitConverter.DoubleToInt64Bits(a.F) : b.I;
+                double af = a.FloatVal();
+                long bits = double.IsNaN(af) ? a.I : b.I;
                 return NaNBinary(op, bits);
             }
             if (a.Kind == ValKind.Float && b.Kind == ValKind.Float)
             {
-                double x = a.F, y = b.F;
+                double x = a.FloatVal(), y = b.FloatVal();
                 switch (op)
                 {
                     case "+": return Val.MakeFloat(x + y);
@@ -1165,7 +1620,7 @@ namespace Keel.Clr
             {
                 case "to_int":
                     if (a.Kind == ValKind.NaN) { err = Failure.Simple(at, "float to int out of range"); return null; }
-                    double f = a.F;
+                    double f = a.FloatVal();
                     double limit = 9223372036854775808.0;
                     if (double.IsNaN(f) || f < -limit || f >= limit)
                     {
@@ -1319,7 +1774,7 @@ namespace Keel.Clr
 
             if (method == "load_bytes" || method == "load_slice")
             {
-                byte[] bs = args[0].Raw;
+                byte[] bs = args[0].RawBytes();
                 long off = args[1].I;
                 if (off < 0 || off > bs.Length || (bs.Length - off) < 16)
                 {
@@ -1334,7 +1789,7 @@ namespace Keel.Clr
                 }
                 return Val.MakeSimd(kind, rlo, rhi);
             }
-            if (method == "from_bits") return Val.MakeSimd(3, args[0].I, args[0].Hi);
+            if (method == "from_bits") return Val.MakeSimd(3, args[0].I, args[0].SimdHi());
             if (method == "splat")
             {
                 if (kind == 0)
@@ -1375,7 +1830,7 @@ namespace Keel.Clr
                 return Val.MakeSimd(3, ScalarOps.BitsOf(args[0]), ScalarOps.BitsOf(args[1]));
             }
 
-            long lo = args[0].I, hi = args[0].Hi;
+            long lo = args[0].I, hi = args[0].SimdHi();
             switch (method)
             {
                 case "to_bytes":
@@ -1394,11 +1849,11 @@ namespace Keel.Clr
                 case "to_bits": return Val.MakeSimd(2, lo, hi);
                 case "to_f64x2": return Val.MakeSimd(3, lo, hi);
                 case "not": return Val.MakeSimd(kind, ~lo, ~hi);
-                case "and": return Val.MakeSimd(kind, lo & args[1].I, hi & args[1].Hi);
-                case "or": return Val.MakeSimd(kind, lo | args[1].I, hi | args[1].Hi);
-                case "xor": return Val.MakeSimd(kind, lo ^ args[1].I, hi ^ args[1].Hi);
+                case "and": return Val.MakeSimd(kind, lo & args[1].I, hi & args[1].SimdHi());
+                case "or": return Val.MakeSimd(kind, lo | args[1].I, hi | args[1].SimdHi());
+                case "xor": return Val.MakeSimd(kind, lo ^ args[1].I, hi ^ args[1].SimdHi());
                 case "bitselect":
-                    return Val.MakeSimd(kind, (lo & args[1].I) | ((~lo) & args[2].I), (hi & args[1].Hi) | ((~hi) & args[2].Hi));
+                    return Val.MakeSimd(kind, (lo & args[1].I) | ((~lo) & args[2].I), (hi & args[1].SimdHi()) | ((~hi) & args[2].SimdHi()));
                 case "extract":
                     {
                         int idx = (int)args[1].I;
@@ -1441,7 +1896,7 @@ namespace Keel.Clr
                 }
                 for (int i = 0; i < 16; i++)
                 {
-                    long a = U8Get(lo, hi, i), b = U8Get(args[1].I, args[1].Hi, i), r;
+                    long a = U8Get(lo, hi, i), b = U8Get(args[1].I, args[1].SimdHi(), i), r;
                     switch (method)
                     {
                         case "add": r = (a + b) & 0xffL; break;
@@ -1494,7 +1949,7 @@ namespace Keel.Clr
                 }
                 for (int i = 0; i < 4; i++)
                 {
-                    long a = I32Get(lo, hi, i), b = I32Get(args[1].I, args[1].Hi, i), r;
+                    long a = I32Get(lo, hi, i), b = I32Get(args[1].I, args[1].SimdHi(), i), r;
                     switch (method)
                     {
                         case "add": r = unchecked(a + b); break;
@@ -1527,7 +1982,7 @@ namespace Keel.Clr
                     if (method == "shr") return Val.MakeSimd(2, lo >> sh, hi >> sh);
                     return Val.MakeSimd(2, unchecked((long)((ulong)lo >> sh)), unchecked((long)((ulong)hi >> sh)));
                 }
-                long rlo = args[1].I, rhi = args[1].Hi;
+                long rlo = args[1].I, rhi = args[1].SimdHi();
                 switch (method)
                 {
                     case "add": return Val.MakeSimd(2, unchecked(lo + rlo), unchecked(hi + rhi));
@@ -1553,11 +2008,11 @@ namespace Keel.Clr
             if (method == "eq_mask" || method == "lt_mask" || method == "le_mask" || method == "gt_mask" || method == "ge_mask")
             {
                 long c0 = F64Cmp(at, method, lo, args[1].I, out err);
-                long c1 = F64Cmp(at, method, hi, args[1].Hi, out err);
+                long c1 = F64Cmp(at, method, hi, args[1].SimdHi(), out err);
                 return Val.MakeSimd(2, c0, c1);
             }
             long b0 = F64Bin(at, method, lo, args[1].I, out err);
-            long b1 = F64Bin(at, method, hi, args[1].Hi, out err);
+            long b1 = F64Bin(at, method, hi, args[1].SimdHi(), out err);
             return Val.MakeSimd(3, b0, b1);
         }
     }
@@ -1583,7 +2038,77 @@ namespace Keel.Clr
             return state;
         }
 
-        public static long WriteInt(long h, long n) { return WriteWord(WriteByte(h, 3), n); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long WriteInt(long h, long n)
+        {
+            long s = unchecked((h ^ 3L) * FnvPrime);
+            ulong u = (ulong)n;
+            s = unchecked((s ^ (long)(u & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 8) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 16) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 24) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 32) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 40) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 48) & 255UL)) * FnvPrime);
+            s = unchecked((s ^ (long)((u >> 56) & 255UL)) * FnvPrime);
+            return s;
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static long HashString(long h, string s)
+        {
+            int n = s.Length;
+            bool ascii = true;
+            for (int i = 0; i < n; i++)
+            {
+                if (s[i] >= 0x80) { ascii = false; break; }
+            }
+            if (ascii)
+            {
+                long state = WriteWord(WriteByte(h, 0x53L), (long)n);
+                for (int i = 0; i < n; i++)
+                    state = unchecked((state ^ (long)s[i]) * FnvPrime);
+                return state;
+            }
+            return HashStringUtf8Slow(h, s);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static long HashStringUtf8Slow(long h, string s)
+        {
+            int byteLen = ScalarOps.StrictUtf8.GetByteCount(s);
+            long state = WriteWord(WriteByte(h, 0x53L), (long)byteLen);
+            int n = s.Length;
+            for (int i = 0; i < n; i++)
+            {
+                int c = s[i];
+                if (c < 0x80)
+                {
+                    state = unchecked((state ^ (long)c) * FnvPrime);
+                }
+                else if (c < 0x800)
+                {
+                    state = unchecked((state ^ (long)(0xc0 | (c >> 6))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | (c & 0x3f))) * FnvPrime);
+                }
+                else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n)
+                {
+                    int lo = s[++i];
+                    int cp = 0x10000 + (((c - 0xd800) << 10) | (lo - 0xdc00));
+                    state = unchecked((state ^ (long)(0xf0 | (cp >> 18))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | ((cp >> 12) & 0x3f))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | ((cp >> 6) & 0x3f))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | (cp & 0x3f))) * FnvPrime);
+                }
+                else
+                {
+                    state = unchecked((state ^ (long)(0xe0 | (c >> 12))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | ((c >> 6) & 0x3f))) * FnvPrime);
+                    state = unchecked((state ^ (long)(0x80 | (c & 0x3f))) * FnvPrime);
+                }
+            }
+            return state;
+        }
 
         public static long WriteBytes(long h, long tag, byte[] data)
         {
@@ -1594,7 +2119,7 @@ namespace Keel.Clr
 
         public static long WriteView(long h, byte[] data) { return WriteBytes(h, 0x42, data); }
 
-        public static long Hash(Rt rt, Frame f, long h, Val key, out Failure err)
+        public static long Hash(Rt rt, int depth, Span at, long h, Val key, out Failure err)
         {
             err = null;
             switch (key.Kind)
@@ -1603,72 +2128,106 @@ namespace Keel.Clr
                 case ValKind.Bool: return WriteByte(WriteByte(h, 2), key.B ? 1 : 0);
                 case ValKind.Int: return WriteInt(h, key.I);
                 case ValKind.Rune: return WriteWord(WriteByte(h, 5), key.TagInt);
-                case ValKind.String: return WriteBytes(h, 0x53, ScalarOps.StrictUtf8.GetBytes(key.S));
-                case ValKind.Bytes: return WriteView(h, key.Raw);
+                case ValKind.String: return HashString(h, key.S);
+                case ValKind.Bytes: return WriteView(h, key.RawBytes());
                 case ValKind.Simd:
                     if (key.TagInt == 3) throw new InvalidOperationException("F64x2 has no inherent Hashable");
-                    return WriteWord(WriteWord(WriteByte(h, 0x30 + key.TagInt), key.I), key.Hi);
-                case ValKind.Tuple: return SeqHash(rt, f, h, 0x18, key.Arr, out err);
-                case ValKind.List: return SeqHash(rt, f, h, 0x14, key.EnsureBoxedList().ToArray(), out err);
+                    return WriteWord(WriteWord(WriteByte(h, 0x30 + key.TagInt), key.I), key.SimdHi());
+                case ValKind.Tuple:
+                    if (key.PKind == 5 || key.PKind == 8)
+                    {
+                        long s2 = WriteWord(WriteByte(h, 0x18), 2L);
+                        return WriteInt(WriteInt(s2, key.I), key.PayloadI64(1));
+                    }
+                    return SeqHashVal(rt, depth, at, h, 0x18, key, out err);
+                case ValKind.List:
+                    if (key.PKind == 1)
+                    {
+                        int n = key.TagInt;
+                        long[] ia = (long[])key.Obj;
+                        long s = WriteWord(WriteByte(h, 0x14), n);
+                        for (int i = 0; i < n; i++) s = WriteInt(s, ia[i]);
+                        return s;
+                    }
+                    return SeqHashArr(rt, depth, at, h, 0x14, key.EnsureBoxedList(), out err);
                 case ValKind.Variant:
-                    if (key.S == "Option" && key.S2 == "None") return WriteByte(h, 0x10);
-                    if (key.S == "Option" && key.S2 == "Some") return Hash(rt, f, WriteByte(h, 0x11), key.Arr[0], out err);
-                    if (key.S == "Result" && key.S2 == "Ok") return Hash(rt, f, WriteByte(h, 0x12), key.Arr[0], out err);
-                    if (key.S == "Result" && key.S2 == "Err") return Hash(rt, f, WriteByte(h, 0x13), key.Arr[0], out err);
-                    return NominalHash(rt, f, h, key.S, key, out err);
+                    {
+                        string kOwner = key.VarOwner(), kTag = key.S;
+                        if (kOwner == "Option" && kTag == "None") return WriteByte(h, 0x10);
+                        if (kOwner == "Option" && kTag == "Some")
+                            return key.PKind == 2 ? WriteInt(WriteByte(h, 0x11), key.I) : Hash(rt, depth, at, WriteByte(h, 0x11), key.PayloadVal(0), out err);
+                        if (kOwner == "Result" && kTag == "Ok")
+                            return key.PKind == 2 ? WriteInt(WriteByte(h, 0x12), key.I) : Hash(rt, depth, at, WriteByte(h, 0x12), key.PayloadVal(0), out err);
+                        if (kOwner == "Result" && kTag == "Err")
+                            return key.PKind == 2 ? WriteInt(WriteByte(h, 0x13), key.I) : Hash(rt, depth, at, WriteByte(h, 0x13), key.PayloadVal(0), out err);
+                        return NominalHash(rt, depth, at, h, kOwner, key, out err);
+                    }
                 case ValKind.Record:
-                    return NominalHash(rt, f, h, key.S, key, out err);
+                    return NominalHash(rt, depth, at, h, key.S, key, out err);
                 case ValKind.Map:
-                    return TableHash(rt, f, h, (Table)key.Obj, true, out err);
+                    return TableHash(rt, depth, at, h, (Table)key.Obj, true, out err);
                 case ValKind.Set:
-                    return TableHash(rt, f, h, (Table)key.Obj, false, out err);
+                    return TableHash(rt, depth, at, h, (Table)key.Obj, false, out err);
                 default:
                     throw new InvalidOperationException("value has no inherent Hashable: " + key.Kind);
             }
         }
 
-        private static long SeqHash(Rt rt, Frame f, long h, long tag, Val[] xs, out Failure err)
+        private static long SeqHashVal(Rt rt, int depth, Span at, long h, long tag, Val tup, out Failure err)
         {
             err = null;
-            long state = WriteWord(WriteByte(h, tag), xs.Length);
-            for (int i = 0; i < xs.Length; i++)
+            int n = tup.ArityCount();
+            long state = WriteWord(WriteByte(h, tag), n);
+            for (int i = 0; i < n; i++)
             {
-                state = Hash(rt, f, state, xs[i], out err);
+                state = Hash(rt, depth, at, state, tup.PayloadVal(i), out err);
                 if (err != null) return 0;
             }
             return state;
         }
 
-        private static long TableHash(Rt rt, Frame f, long h, Table t, bool isMap, out Failure err)
+        private static long SeqHashArr(Rt rt, int depth, Span at, long h, long tag, List<Val> xs, out Failure err)
+        {
+            err = null;
+            long state = WriteWord(WriteByte(h, tag), xs.Count);
+            for (int i = 0; i < xs.Count; i++)
+            {
+                state = Hash(rt, depth, at, state, xs[i], out err);
+                if (err != null) return 0;
+            }
+            return state;
+        }
+
+        private static long TableHash(Rt rt, int depth, Span at, long h, Table t, bool isMap, out Failure err)
         {
             err = null;
             long sum = 0;
             for (int i = 0; i < t.Ordered.Count; i++)
             {
                 Entry e = t.Ordered[i];
-                long entry = isMap ? Hash(rt, f, WriteWord(FnvOffset, e.Hash), e.Item, out err) : e.Hash;
+                long entry = isMap ? Hash(rt, depth, at, WriteWord(FnvOffset, e.Hash), e.Item, out err) : e.Hash;
                 if (err != null) return 0;
                 sum = unchecked(sum + entry);
             }
             return WriteWord(WriteWord(WriteByte(h, isMap ? 0x16 : 0x15), t.Ordered.Count), sum);
         }
 
-        private static long NominalHash(Rt rt, Frame f, long h, string owner, Val key, out Failure err)
+        private static long NominalHash(Rt rt, int depth, Span at, long h, string owner, Val key, out Failure err)
         {
             Val hs = Val.MakeHashState(h);
-            rt.ApplyPure(f, owner + ".hash", new Val[] { key, hs }, out err);
+            rt.ApplyPure(depth, at, owner + ".hash", new Val[] { key, hs }, out err);
             if (err != null) return 0;
             return ((Box<long>)hs.Obj).Value;
         }
 
-        private static bool NominalEq(Rt rt, Frame f, string owner, Val a, Val b, out Failure err)
+        private static bool NominalEq(Rt rt, int depth, Span at, string owner, Val a, Val b, out Failure err)
         {
-            Val res = rt.ApplyPure(f, owner + ".eq", new Val[] { a, b }, out err);
+            Val res = rt.ApplyPure(depth, at, owner + ".eq", new Val[] { a, b }, out err);
             if (err != null) return false;
             return res.B;
         }
 
-        public static bool Compare(Rt rt, Frame f, bool asKey, Val a, Val b, out Failure err)
+        public static bool Compare(Rt rt, int depth, Span at, bool asKey, Val a, Val b, out Failure err)
         {
             err = null;
             if (a.Kind == ValKind.NaN || b.Kind == ValKind.NaN) return false;
@@ -1678,18 +2237,21 @@ namespace Keel.Clr
                 case ValKind.Unit: return true;
                 case ValKind.Bool: return a.B == b.B;
                 case ValKind.Int: return a.I == b.I;
-                case ValKind.Float: return a.F == b.F;
+                case ValKind.Float: return a.FloatVal() == b.FloatVal();
                 case ValKind.Rune: return a.TagInt == b.TagInt;
                 case ValKind.String: return string.Equals(a.S, b.S, StringComparison.Ordinal);
                 case ValKind.Bytes:
-                    if (a.Raw.Length != b.Raw.Length) return false;
-                    for (int i = 0; i < a.Raw.Length; i++) if (a.Raw[i] != b.Raw[i]) return false;
-                    return true;
+                    {
+                        byte[] ar = a.RawBytes(), br = b.RawBytes();
+                        if (ar.Length != br.Length) return false;
+                        for (int i = 0; i < ar.Length; i++) if (ar[i] != br[i]) return false;
+                        return true;
+                    }
                 case ValKind.Simd:
                     if (a.TagInt != b.TagInt) return false;
-                    if (a.TagInt == 3) return SimdOps.F64EqBits(a.I, b.I) && SimdOps.F64EqBits(a.Hi, b.Hi);
-                    return a.I == b.I && a.Hi == b.Hi;
-                case ValKind.Range: return a.I == b.I && a.Hi == b.Hi && a.B == b.B;
+                    if (a.TagInt == 3) return SimdOps.F64EqBits(a.I, b.I) && SimdOps.F64EqBits(a.SimdHi(), b.SimdHi());
+                    return a.I == b.I && a.SimdHi() == b.SimdHi();
+                case ValKind.Range: return a.I == b.I && a.RangeHi() == b.RangeHi() && a.B == b.B;
                 case ValKind.Failure:
                     {
                         Failure x = (Failure)a.Obj, y = (Failure)b.Obj;
@@ -1698,82 +2260,135 @@ namespace Keel.Clr
                             if (x.Suppressed[i].Message != y.Suppressed[i].Message) return false;
                         return true;
                     }
-                case ValKind.Tuple: return SeqEq(rt, f, asKey, a.Arr, b.Arr, out err);
+                case ValKind.Tuple:
+                    if ((a.PKind == 5 || a.PKind == 8) && (b.PKind == 5 || b.PKind == 8)) return a.I == b.I && a.PayloadI64(1) == b.PayloadI64(1);
+                    return SeqEqVal(rt, depth, at, asKey, a, b, out err);
                 case ValKind.List:
-                    if (a.PrimListKind == 1 && b.PrimListKind == 1)
+                    if (a.PKind == 1 && b.PKind == 1)
                     {
                         if (a.TagInt != b.TagInt) return false;
-                        for (int i = 0; i < a.TagInt; i++) if (a.I64Arr[i] != b.I64Arr[i]) return false;
+                        long[] xa = (long[])a.Obj, ya = (long[])b.Obj;
+                        for (int i = 0; i < a.TagInt; i++) if (xa[i] != ya[i]) return false;
                         return true;
                     }
-                    return SeqEq(rt, f, asKey, a.EnsureBoxedList().ToArray(), b.EnsureBoxedList().ToArray(), out err);
-                case ValKind.Set: return TablesEq(rt, f, asKey, false, (Table)a.Obj, (Table)b.Obj, out err);
-                case ValKind.Map: return TablesEq(rt, f, asKey, true, (Table)a.Obj, (Table)b.Obj, out err);
+                    return SeqEqList(rt, depth, at, asKey, a, b, out err);
+                case ValKind.Set: return TablesEq(rt, depth, at, asKey, false, (Table)a.Obj, (Table)b.Obj, out err);
+                case ValKind.Map: return TablesEq(rt, depth, at, asKey, true, (Table)a.Obj, (Table)b.Obj, out err);
                 case ValKind.Variant:
-                    if (a.S != b.S) return false;
-                    if (asKey && a.S != "Option" && a.S != "Result") return NominalEq(rt, f, a.S, a, b, out err);
-                    if (a.S2 != b.S2) return false;
-                    return SeqEq(rt, f, asKey, a.Arr, b.Arr, out err);
-                case ValKind.Record:
-                    if (a.S != b.S) return false;
-                    if (asKey && a.S != "Option" && a.S != "Result") return NominalEq(rt, f, a.S, a, b, out err);
-                    if (a.Names.Length != b.Names.Length) return false;
-                    for (int i = 0; i < a.Names.Length; i++)
                     {
-                        if (a.Names[i] != b.Names[i]) return false;
-                        if (!Compare(rt, f, asKey, a.Arr[i], b.Arr[i], out err) || err != null) return false;
+                        string aOwner = a.VarOwner(), bOwner = b.VarOwner();
+                        if (!string.Equals(aOwner, bOwner, StringComparison.Ordinal)) return false;
+                        if (asKey && aOwner != "Option" && aOwner != "Result") return NominalEq(rt, depth, at, aOwner, a, b, out err);
+                        if (!string.Equals(a.S, b.S, StringComparison.Ordinal)) return false;
+                        if (a.PKind == 2 && b.PKind == 2) return a.I == b.I;
+                        return SeqEqVal(rt, depth, at, asKey, a, b, out err);
                     }
-                    return true;
+                case ValKind.Record:
+                    if (!string.Equals(a.S, b.S, StringComparison.Ordinal)) return false;
+                    if (asKey && a.S != "Option" && a.S != "Result") return NominalEq(rt, depth, at, a.S, a, b, out err);
+                    {
+                        string[] an = a.RecordNames(), bn = b.RecordNames();
+                        if (an.Length != bn.Length) return false;
+                        Val[] av = a.RecordVals(), bv = b.RecordVals();
+                        for (int i = 0; i < an.Length; i++)
+                        {
+                            if (an[i] != bn[i]) return false;
+                            if (!Compare(rt, depth, at, asKey, av[i], bv[i], out err) || err != null) return false;
+                        }
+                        return true;
+                    }
                 default: return false;
             }
         }
 
-        private static bool SeqEq(Rt rt, Frame f, bool asKey, Val[] xs, Val[] ys, out Failure err)
+        private static bool SeqEqVal(Rt rt, int depth, Span at, bool asKey, Val a, Val b, out Failure err)
         {
             err = null;
-            if (xs.Length != ys.Length) return false;
-            for (int i = 0; i < xs.Length; i++)
+            int na = a.ArityCount();
+            if (na != b.ArityCount()) return false;
+            for (int i = 0; i < na; i++)
             {
-                if (!Compare(rt, f, asKey, xs[i], ys[i], out err) || err != null) return false;
+                if (!Compare(rt, depth, at, asKey, a.PayloadVal(i), b.PayloadVal(i), out err) || err != null) return false;
             }
             return true;
         }
 
-        private static bool TablesEq(Rt rt, Frame f, bool asKey, bool values, Table x, Table y, out Failure err)
+        private static bool SeqEqList(Rt rt, int depth, Span at, bool asKey, Val a, Val b, out Failure err)
+        {
+            err = null;
+            int na = a.ListLen();
+            if (na != b.ListLen()) return false;
+            for (int i = 0; i < na; i++)
+            {
+                if (!Compare(rt, depth, at, asKey, a.ListGetVal(i), b.ListGetVal(i), out err) || err != null) return false;
+            }
+            return true;
+        }
+
+        private static bool TablesEq(Rt rt, int depth, Span at, bool asKey, bool values, Table x, Table y, out Failure err)
         {
             err = null;
             if (x.Ordered.Count != y.Ordered.Count) return false;
             for (int i = 0; i < x.Ordered.Count; i++)
             {
                 Entry e = x.Ordered[i];
-                Entry other = Lookup(rt, f, y, e.Hash, e.Key, out err);
+                Entry other = Lookup(rt, depth, at, y, e.Hash, e.Key, out err);
                 if (err != null) return false;
                 if (other == null) return false;
-                if (values && (!Compare(rt, f, asKey, e.Item, other.Item, out err) || err != null)) return false;
+                if (values && (!Compare(rt, depth, at, asKey, e.Item, other.Item, out err) || err != null)) return false;
             }
             return true;
         }
 
-        private static Entry Lookup(Rt rt, Frame f, Table t, long h, Val key, out Failure err)
+        public static Entry Lookup(Rt rt, int depth, Span at, Table t, long h, Val key, out Failure err)
         {
             err = null;
-            List<Entry> xs = t.Bucket(h);
-            if (xs == null) return null;
-            for (int i = 0; i < xs.Count; i++)
+            Entry cur = t.FirstInBucket(h);
+            while (cur != null)
             {
-                if (Compare(rt, f, true, xs[i].Key, key, out err)) return xs[i];
-                if (err != null) return null;
+                if (cur.Hash == h)
+                {
+                    if (Compare(rt, depth, at, true, cur.Key, key, out err)) return cur;
+                    if (err != null) return null;
+                }
+                cur = cur.Next;
             }
             return null;
         }
 
-        public static Val Member(Rt rt, Frame f, Table t, bool isMap, string op, Val[] args, out bool changed, out Failure err)
+        [MethodImpl((MethodImplOptions)256)]
+        public static Entry LookupStr(Table t, long h, string s)
+        {
+            Entry cur = t.FirstInBucket(h);
+            while (cur != null)
+            {
+                if (cur.Hash == h && cur.Key.Kind == ValKind.String && string.Equals(cur.Key.S, s, StringComparison.Ordinal))
+                    return cur;
+                cur = cur.Next;
+            }
+            return null;
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static Entry LookupI64(Table t, long h, long k)
+        {
+            Entry cur = t.FirstInBucket(h);
+            while (cur != null)
+            {
+                if (cur.Hash == h && cur.Key.Kind == ValKind.Int && cur.Key.I == k)
+                    return cur;
+                cur = cur.Next;
+            }
+            return null;
+        }
+
+        public static Val Member(Rt rt, int depth, Span at, Table t, bool isMap, string op, Val[] args, out bool changed, out Failure err)
         {
             changed = false;
             Val key = args[0];
-            long h = Hash(rt, f, FnvOffset, key, out err);
+            long h = Hash(rt, depth, at, FnvOffset, key, out err);
             if (err != null) return null;
-            Entry found = Lookup(rt, f, t, h, key, out err);
+            Entry found = Lookup(rt, depth, at, t, h, key, out err);
             if (err != null) return null;
             bool present = found != null;
             Val prev = present ? Val.Some(found.Item) : Val.NoneVal;
@@ -1800,15 +2415,16 @@ namespace Keel.Clr
 
     internal static class ColOps
     {
+        [MethodImpl((MethodImplOptions)256)]
         public static Val Contents(Val recv)
         {
+            if (recv.Kind == ValKind.Mutable) return ((MutCol)recv.Obj).Content;
             if (recv.Kind == ValKind.Builder)
             {
                 Val v = ((Box<Val>)recv.Obj).Value;
                 if (v == null) throw new InvalidOperationException("frozen builder");
                 return v;
             }
-            if (recv.Kind == ValKind.Mutable) return ((MutCol)recv.Obj).Content;
             return recv;
         }
 
@@ -1852,15 +2468,16 @@ namespace Keel.Clr
             Val x = b.Value;
             if (x == null) throw new InvalidOperationException("frozen builder");
             b.Value = null;
-            if (x.Kind == ValKind.ByteBuilder) return Val.MakeBytes(((List<byte>)x.Obj).ToArray());
+            if (x.Kind == ValKind.ByteBuilder) return Val.MakeBytes(((ByteBuf)x.Obj).Freeze());
             return x;
         }
 
+        [MethodImpl((MethodImplOptions)256)]
         public static byte[] AsView(Val recv)
         {
             Val c = Contents(recv);
-            if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return c.Raw;
-            if (c.Kind == ValKind.ByteBuilder) return ((List<byte>)c.Obj).ToArray();
+            if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return c.RawBytes();
+            if (c.Kind == ValKind.ByteBuilder) return ((ByteBuf)c.Obj).ToArrayCopy();
             throw new InvalidOperationException("expected byte view");
         }
 
@@ -1872,8 +2489,8 @@ namespace Keel.Clr
                 case ValKind.Set:
                 case ValKind.Map: return ((Table)x.Obj).Ordered.Count;
                 case ValKind.Bytes:
-                case ValKind.Slice: return x.Raw.Length;
-                case ValKind.ByteBuilder: return ((List<byte>)x.Obj).Count;
+                case ValKind.Slice: return x.RawBytes().Length;
+                case ValKind.ByteBuilder: return ((ByteBuf)x.Obj).Len;
                 default: throw new InvalidOperationException("invalid len target");
             }
         }
@@ -1884,14 +2501,17 @@ namespace Keel.Clr
             Val c = Contents(recv);
             if (c.Kind == ValKind.Record)
             {
-                for (int i = 0; i < c.Names.Length; i++)
-                    if (c.Names[i] == name) return c.Arr[i];
+                string[] names = c.RecordNames();
+                Val[] rv = c.RecordVals();
+                for (int i = 0; i < names.Length; i++)
+                    if (names[i] == name) return rv[i];
                 throw new InvalidOperationException("unknown field " + name);
             }
             if (c.Kind == ValKind.Class)
             {
-                for (int i = 0; i < c.Names.Length; i++)
-                    if (c.Names[i] == name) return c.GetClassField(i);
+                string[] names = c.ClassInfo().Names;
+                for (int i = 0; i < names.Length; i++)
+                    if (names[i] == name) return c.GetClassField(i);
                 throw new InvalidOperationException("unknown field " + name);
             }
             if (c.Kind == ValKind.Failure)
@@ -1907,14 +2527,15 @@ namespace Keel.Clr
             }
             if (c.Kind == ValKind.Range)
             {
+                long rhi = c.RangeHi();
                 if (name == "start") return Val.MakeInt(c.I);
-                if (name == "stop") return Val.MakeInt(c.Hi);
+                if (name == "stop") return Val.MakeInt(rhi);
                 if (name == "inclusive") return Val.MakeBool(c.B);
                 if (name == "len")
                 {
-                    if (c.Hi < c.I) { err = Failure.Simple(at, "range length overflow"); return null; }
+                    if (rhi < c.I) { err = Failure.Simple(at, "range length overflow"); return null; }
                     long diff;
-                    if (!ScalarOps.CheckedSub(c.Hi, c.I, out diff)) { err = Failure.Simple(at, "range length overflow"); return null; }
+                    if (!ScalarOps.CheckedSub(rhi, c.I, out diff)) { err = Failure.Simple(at, "range length overflow"); return null; }
                     if (c.B)
                     {
                         long len;
@@ -1935,14 +2556,16 @@ namespace Keel.Clr
                 Box<Val> b = (Box<Val>)recv.Obj;
                 Val rec = b.Value;
                 if (rec == null || rec.Kind != ValKind.Record) throw new InvalidOperationException("invalid builder field_set");
-                Val[] next = (Val[])rec.Arr.Clone();
-                for (int i = 0; i < rec.Names.Length; i++) if (rec.Names[i] == name) { next[i] = val; break; }
-                b.Value = Val.MakeRecord(rec.S, rec.Names, next);
+                string[] names = rec.RecordNames();
+                Val[] next = (Val[])rec.RecordVals().Clone();
+                for (int i = 0; i < names.Length; i++) if (names[i] == name) { next[i] = val; break; }
+                b.Value = Val.MakeRecord(rec.S, names, next);
                 return;
             }
             if (recv.Kind == ValKind.Class)
             {
-                for (int i = 0; i < recv.Names.Length; i++) if (recv.Names[i] == name) { recv.SetClassFieldObj(i, val); return; }
+                string[] names = recv.ClassInfo().Names;
+                for (int i = 0; i < names.Length; i++) if (names[i] == name) { recv.SetClassFieldObj(i, val); return; }
             }
             throw new InvalidOperationException("invalid field_set: " + name);
         }
@@ -1988,7 +2611,7 @@ namespace Keel.Clr
                 }
                 if (sub.Kind == ValKind.Range)
                 {
-                    int end = CheckStop(at, sz, sub.I, sub.Hi, sub.B, out err);
+                    int end = CheckStop(at, sz, sub.I, sub.RangeHi(), sub.B, out err);
                     if (err != null) return null;
                     List<Val> res = new List<Val>(end - (int)sub.I);
                     for (int i = (int)sub.I; i < end; i++) res.Add(c.ListGetVal(i));
@@ -1997,14 +2620,15 @@ namespace Keel.Clr
             }
             if (c.Kind == ValKind.Bytes)
             {
+                byte[] raw = c.RawBytes();
                 if (sub.Kind == ValKind.Int)
                 {
-                    int idx = CheckIndex(at, c.Raw.Length, sub.I, out err);
-                    return err != null ? null : Val.MakeInt(c.Raw[idx]);
+                    int idx = CheckIndex(at, raw.Length, sub.I, out err);
+                    return err != null ? null : Val.MakeInt(raw[idx]);
                 }
                 if (sub.Kind == ValKind.Range)
                 {
-                    byte[] s = SliceBytes(at, c.Raw, sub.I, sub.Hi, sub.B, out err);
+                    byte[] s = SliceBytes(at, raw, sub.I, sub.RangeHi(), sub.B, out err);
                     return err != null ? null : Val.MakeBytes(s);
                 }
             }
@@ -2051,8 +2675,7 @@ namespace Keel.Clr
                 case "runes": return DecodeRunes(recv.S, false);
                 case "rune_spans": return DecodeRunes(recv.S, true);
                 case "to_string":
-                    try { return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(recv.Raw))); }
-                    catch (DecoderFallbackException) { return Val.Err(Val.MakeString("invalid UTF-8")); }
+                    return Rt.BytesToStringFast(recv);
                 case "len": return Val.MakeInt(LengthOf(recv));
                 case "byte_at":
                     {
@@ -2064,24 +2687,24 @@ namespace Keel.Clr
                     {
                         int bv = ValidByte(at, args[1], out err);
                         if (err != null) return null;
-                        ((List<byte>)recv.Obj).Add((byte)bv);
+                        ((ByteBuf)recv.Obj).PushByte((byte)bv);
                         return Val.Unit;
                     }
                 case "set_byte":
                     {
                         int bv = ValidByte(at, args[2], out err);
                         if (err != null) return null;
-                        List<byte> buf = (List<byte>)recv.Obj;
-                        int idx = CheckIndex(at, buf.Count, args[1].I, out err);
+                        ByteBuf buf = (ByteBuf)recv.Obj;
+                        int idx = CheckIndex(at, buf.Len, args[1].I, out err);
                         if (err != null) return null;
-                        buf[idx] = (byte)bv;
+                        buf.Data[idx] = (byte)bv;
                         return Val.Unit;
                     }
                 case "push_string":
-                    ((List<byte>)recv.Obj).AddRange(ScalarOps.StrictUtf8.GetBytes(args[1].S));
+                    ((ByteBuf)recv.Obj).PushString(args[1].S);
                     return Val.Unit;
                 case "push_slice":
-                    ((List<byte>)recv.Obj).AddRange(AsView(args[1]));
+                    ((ByteBuf)recv.Obj).PushBytes(AsView(args[1]));
                     return Val.Unit;
                 default: throw new InvalidOperationException("invalid string op: " + op);
             }
@@ -2092,7 +2715,7 @@ namespace Keel.Clr
             if (recv.Kind == ValKind.Mutable) ((MutCol)recv.Obj).Version++;
         }
 
-        public static Val Member(Rt rt, Frame f, Span at, string op, Val[] args, out Failure err)
+        public static Val Member(Rt rt, int depth, Span at, string op, Val[] args, out Failure err)
         {
             err = null;
             if (args.Length == 0) return StringOp(at, op, args, out err);
@@ -2142,13 +2765,13 @@ namespace Keel.Clr
                 if (op == "entries")
                 {
                     List<Val> es = new List<Val>(t.Ordered.Count);
-                    for (int i = 0; i < t.Ordered.Count; i++) es.Add(Val.MakeTuple(new Val[] { t.Ordered[i].Key, t.Ordered[i].Item }));
+                    for (int i = 0; i < t.Ordered.Count; i++) es.Add(Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item));
                     return Val.MakeList(es);
                 }
                 if (op == "snapshot") return Val.MakeMap(t.Clone());
                 Val[] rest = SliceArgs(args);
                 bool ch;
-                Val r = KeyOps.Member(rt, f, t, true, op, rest, out ch, out err);
+                Val r = KeyOps.Member(rt, depth, at, t, true, op, rest, out ch, out err);
                 if (err == null && ch) Changed(recv);
                 return r;
             }
@@ -2158,7 +2781,7 @@ namespace Keel.Clr
                 if (op == "snapshot") return Val.MakeSet(t.Clone());
                 Val[] rest = SliceArgs(args);
                 bool ch;
-                Val r = KeyOps.Member(rt, f, t, false, op, rest, out ch, out err);
+                Val r = KeyOps.Member(rt, depth, at, t, false, op, rest, out ch, out err);
                 if (err == null && ch) Changed(recv);
                 return r;
             }
@@ -2218,8 +2841,9 @@ namespace Keel.Clr
                         }
                     case "write_stdout_bytes":
                         {
+                            byte[] raw = xs[0].RawBytes();
                             Stream stdout = Console.OpenStandardOutput();
-                            stdout.Write(xs[0].Raw, 0, xs[0].Raw.Length);
+                            stdout.Write(raw, 0, raw.Length);
                             stdout.Flush();
                             return Val.Ok(Val.Unit);
                         }
@@ -2237,12 +2861,13 @@ namespace Keel.Clr
                     case "read_file_bytes":
                         return Val.Ok(Val.MakeBytes(File.ReadAllBytes(xs[0].S)));
                     case "write_file_bytes":
-                        File.WriteAllBytes(xs[0].S, xs[1].Raw);
+                        File.WriteAllBytes(xs[0].S, xs[1].RawBytes());
                         return Val.Ok(Val.Unit);
                     case "create_file_excl":
                         using (FileStream fs = new FileStream(xs[0].S, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                         {
-                            fs.Write(xs[1].Raw, 0, xs[1].Raw.Length);
+                            byte[] raw = xs[1].RawBytes();
+                            fs.Write(raw, 0, raw.Length);
                         }
                         return Val.Ok(Val.Unit);
                     case "realpath":
@@ -2560,9 +3185,15 @@ namespace Keel.Clr
         private readonly List<string> _sources = new List<string>();
         private readonly List<Span> _spans = new List<Span>();
         private readonly Dictionary<string, SchemaInfo> _schemas = new Dictionary<string, SchemaInfo>();
+        private readonly List<SchemaInfo> _schemaList = new List<SchemaInfo>();
+        private SchemaInfo[] _schemaArr;
         private readonly Dictionary<string, string> _consts = new Dictionary<string, string>();
         private readonly List<string> _constOrder = new List<string>();
+        private readonly Dictionary<string, int> _constIdByName = new Dictionary<string, int>();
+        private Val[] _constSlots;
         private readonly Dictionary<string, FuncInfo> _funcs = new Dictionary<string, FuncInfo>();
+        private readonly List<FuncInfo> _funcList = new List<FuncInfo>();
+        private FuncInfo[] _funcArr;
         private SchemaInfo _curSchema;
         private FuncInfo _curFunc;
         private string _entryName = "main";
@@ -2610,6 +3241,7 @@ namespace Keel.Clr
         {
             _curSchema = new SchemaInfo { Name = name, Kind = kind };
             _schemas[name] = _curSchema;
+            _schemaList.Add(_curSchema);
         }
 
         public void AddField(string name, int isMut)
@@ -2621,6 +3253,7 @@ namespace Keel.Clr
         public void AddConst(string name, string initFn)
         {
             _consts[name] = initFn;
+            _constIdByName[name] = _constOrder.Count;
             _constOrder.Add(name);
         }
 
@@ -2628,8 +3261,10 @@ namespace Keel.Clr
         {
             _curFunc = new FuncInfo { Name = name, ParamCount = paramCount, EntryBlock = entryBlock, MaxSlot = maxSlot, Step = step };
             _funcs[name] = _curFunc;
+            _funcList.Add(_curFunc);
         }
 
+        public void BindFast(FastFn fast) { _curFunc.Fast = fast; }
         public void AddFuncParamSlot(int slot) { _curFunc.EntryParamSlots.Add(slot); }
         public void AddFuncEffect(string eff) { _curFunc.Effects.Add(eff); }
 
@@ -2638,6 +3273,11 @@ namespace Keel.Clr
             _entryName = name;
             _cliMode = cliMode != 0;
             _cliRetKind = cliRetKind;
+            for (int i = 0; i < _schemaList.Count; i++)
+                _schemaList[i].FieldNames = _schemaList[i].Fields.ToArray();
+            _schemaArr = _schemaList.ToArray();
+            _funcArr = _funcList.ToArray();
+            _constSlots = new Val[_constOrder.Count];
         }
 
         public static string Utf8FromHex(string hex)
@@ -2688,7 +3328,7 @@ namespace Keel.Clr
         }
 
         public int Truth(Frame f, int slot) { return f.GetSlot(slot).B ? 1 : 0; }
-        public string TagOf(Frame f, int slot) { return f.GetSlot(slot).S2; }
+        public string TagOf(Frame f, int slot) { return f.GetSlot(slot).S; }
 
         public int Tick(Frame f)
         {
@@ -2762,9 +3402,10 @@ namespace Keel.Clr
 
         private int PauseClosure(Val cb, Val[] xs, Span at, int depth, Continuation after)
         {
-            Val[] all = new Val[cb.Arr.Length + xs.Length];
-            Array.Copy(cb.Arr, 0, all, 0, cb.Arr.Length);
-            Array.Copy(xs, 0, all, cb.Arr.Length, xs.Length);
+            Val[] caps = cb.ClosureCaps();
+            Val[] all = new Val[caps.Length + xs.Length];
+            Array.Copy(caps, 0, all, 0, caps.Length);
+            Array.Copy(xs, 0, all, caps.Length, xs.Length);
             return PauseInvoke(cb.S, all, at, depth, after);
         }
 
@@ -2852,7 +3493,7 @@ namespace Keel.Clr
                 case "binary":
                     if (aux == "==" || aux == "!=")
                     {
-                        bool eq = KeyOps.Compare(this, f, false, xs[0], xs[1], out err);
+                        bool eq = KeyOps.Compare(this, f.Depth, at, false, xs[0], xs[1], out err);
                         if (err != null) return PauseErr(err);
                         return SetVal(f, Val.MakeBool(aux == "==" ? eq : !eq));
                     }
@@ -2894,11 +3535,11 @@ namespace Keel.Clr
                         return SetVal(f, Val.Err(Val.MakeString("unsupported")));
                     }
                 case "tuple_make": return SetVal(f, Val.MakeTuple(xs));
-                case "tuple_get": return SetVal(f, xs[0].Arr[auxInt]);
+                case "tuple_get": return SetVal(f, xs[0].PayloadVal(auxInt));
                 case "construct":
                     {
                         SchemaInfo sc = _schemas[aux];
-                        string[] names = sc.Fields.ToArray();
+                        string[] names = sc.FieldNames ?? sc.Fields.ToArray();
                         return SetVal(f, sc.Kind == 1 ? Val.MakeClass(aux, names, xs) : Val.MakeRecord(aux, names, xs));
                     }
                 case "field_get":
@@ -2912,21 +3553,22 @@ namespace Keel.Clr
                 case "copy":
                     {
                         Val src = xs[0];
-                        Val[] next = (Val[])src.Arr.Clone();
+                        string[] snames = src.RecordNames();
+                        Val[] next = (Val[])src.RecordVals().Clone();
                         for (int i = 0; i < _strs.Count; i++)
                         {
                             string fname = _strs[i];
-                            for (int j = 0; j < src.Names.Length; j++)
-                                if (src.Names[j] == fname) { next[j] = xs[i + 1]; break; }
+                            for (int j = 0; j < snames.Length; j++)
+                                if (snames[j] == fname) { next[j] = xs[i + 1]; break; }
                         }
-                        return SetVal(f, Val.MakeRecord(src.S, src.Names, next));
+                        return SetVal(f, Val.MakeRecord(src.S, snames, next));
                     }
                 case "variant":
                     return SetVal(f, Val.MakeVariant(_strs[0], _strs[1], xs));
                 case "tag_is":
-                    return SetVal(f, Val.MakeBool(xs[0].S2 == aux));
+                    return SetVal(f, Val.MakeBool(xs[0].S == aux));
                 case "payload":
-                    return SetVal(f, xs[0].Arr[auxInt]);
+                    return SetVal(f, xs[0].PayloadVal(auxInt));
                 case "list_make":
                     return SetVal(f, Val.MakeList(new List<Val>(xs)));
                 case "index":
@@ -2939,14 +3581,14 @@ namespace Keel.Clr
                 case "collection_op":
                     if (aux == "map" || aux == "for_each") return StartIter(f, xs[0], xs[1], aux == "map");
                     {
-                        Val r = ColOps.Member(this, f, at, aux, xs, out err);
+                        Val r = ColOps.Member(this, f.Depth, at, aux, xs, out err);
                         return err != null ? PauseErr(err) : SetVal(f, r);
                     }
                 case "builder_new":
                     return SetVal(f, ColOps.CreateBuilder(aux, xs));
                 case "builder_op":
                     {
-                        Val r = ColOps.Member(this, f, at, aux, xs, out err);
+                        Val r = ColOps.Member(this, f.Depth, at, aux, xs, out err);
                         return err != null ? PauseErr(err) : SetVal(f, r);
                     }
                 case "builder_freeze":
@@ -2954,14 +3596,14 @@ namespace Keel.Clr
                 case "slice_borrow":
                     {
                         byte[] view = ColOps.AsView(xs[0]);
-                        byte[] sl = ColOps.SliceBytes(at, view, xs[1].I, xs[1].Hi, xs[1].B, out err);
+                        byte[] sl = ColOps.SliceBytes(at, view, xs[1].I, xs[1].RangeHi(), xs[1].B, out err);
                         return err != null ? PauseErr(err) : SetVal(f, Val.MakeSlice(sl));
                     }
                 case "slice_op":
                     if (aux == "write_int" || aux == "write_bytes")
                     {
                         Box<long> hs = (Box<long>)xs[0].Obj;
-                        hs.Value = aux == "write_int" ? KeyOps.WriteInt(hs.Value, xs[1].I) : KeyOps.WriteView(hs.Value, xs[1].Raw);
+                        hs.Value = aux == "write_int" ? KeyOps.WriteInt(hs.Value, xs[1].I) : KeyOps.WriteView(hs.Value, xs[1].RawBytes());
                         return SetVal(f, Val.Unit);
                     }
                     {
@@ -2986,21 +3628,22 @@ namespace Keel.Clr
                         string target = ev.S + "." + aux;
                         if (_funcs.ContainsKey(target))
                         {
-                            Val[] callArgs = new Val[ev.Arr.Length + xs.Length - 1];
-                            Array.Copy(ev.Arr, 0, callArgs, 0, ev.Arr.Length);
-                            Array.Copy(xs, 1, callArgs, ev.Arr.Length, xs.Length - 1);
+                            Val[] deps = ev.EvidenceDeps();
+                            Val[] callArgs = new Val[deps.Length + xs.Length - 1];
+                            Array.Copy(deps, 0, callArgs, 0, deps.Length);
+                            Array.Copy(xs, 1, callArgs, deps.Length, xs.Length - 1);
                             return PauseInvoke(target, callArgs, at, f.Depth + 1, Continuation.Store);
                         }
                         if (aux == "show") return SetVal(f, Val.MakeString(ScalarOps.ShowScalar(xs[1])));
                         if (aux == "eq")
                         {
-                            bool eq = KeyOps.Compare(this, f, true, xs[1], xs[2], out err);
+                            bool eq = KeyOps.Compare(this, f.Depth, at, true, xs[1], xs[2], out err);
                             return err != null ? PauseErr(err) : SetVal(f, Val.MakeBool(eq));
                         }
                         if (aux == "hash")
                         {
                             Box<long> hs = (Box<long>)xs[2].Obj;
-                            long nh = KeyOps.Hash(this, f, hs.Value, xs[1], out err);
+                            long nh = KeyOps.Hash(this, f.Depth, at, hs.Value, xs[1], out err);
                             if (err != null) return PauseErr(err);
                             hs.Value = nh;
                             return SetVal(f, Val.Unit);
@@ -3028,7 +3671,7 @@ namespace Keel.Clr
                     _traceLog.Add(xs[0].S);
                     return SetVal(f, Val.Unit);
                 case "ref_eq":
-                    return SetVal(f, Val.MakeBool(object.ReferenceEquals(xs[0].Obj, xs[1].Obj) && (xs[0].Kind == ValKind.Mutable || (xs[0].Kind == ValKind.Class && object.ReferenceEquals(xs[0].Arr, xs[1].Arr)))));
+                    return SetVal(f, Val.MakeBool(RefEqBool(xs[0], xs[1])));
                 case "atomic_op":
                     if (aux == "new") return SetVal(f, Val.MakeAtomic(xs[0]));
                     {
@@ -3131,7 +3774,7 @@ namespace Keel.Clr
                         Val scope = _sched.EnterScope(at);
                         Val cb = xs[0];
                         FuncInfo fi = _funcs[cb.S];
-                        Val[] callArgs = fi.ParamCount == cb.Arr.Length ? Val.EmptyVals : new Val[] { scope };
+                        Val[] callArgs = fi.ParamCount == cb.ClosureCaps().Length ? Val.EmptyVals : new Val[] { scope };
                         return PauseClosure(cb, callArgs, at, f.Depth + 1, Continuation.ScopeExit);
                     }
                 case "par_map":
@@ -3158,7 +3801,13 @@ namespace Keel.Clr
                     return;
                 case ContKind.Init:
                     _constActive.Remove(after.Name);
-                    if (ok) _constCache[after.Name] = val;
+                    if (ok)
+                    {
+                        _constCache[after.Name] = val;
+                        int cid;
+                        if (_constSlots != null && _constIdByName.TryGetValue(after.Name, out cid))
+                            _constSlots[cid] = val;
+                    }
                     _ctrl = ok ? CtrlKind.AcceptOk : CtrlKind.AcceptErr;
                     _ctrlVal = val; _ctrlErr = err;
                     return;
@@ -3304,6 +3953,21 @@ namespace Keel.Clr
                         _fatal = Failure.Simple(at, "wrong number of arguments for " + fn);
                         exitOk = false; exitVal = null; exitErr = _fatal; return true;
                     }
+                    if (!_bounded && _maxDepth > 260 && depth < 256 && code.Fast != null)
+                    {
+                        try
+                        {
+                            Val fastVal = code.Fast(this, depth, args);
+                            if (stack.Count == 0) { exitOk = true; exitVal = fastVal; exitErr = null; return true; }
+                            Resume(stack.Peek(), after, true, fastVal, null);
+                        }
+                        catch (GuestPanicException gp)
+                        {
+                            if (stack.Count == 0) { exitOk = false; exitVal = null; exitErr = gp.Failure; return true; }
+                            Resume(stack.Peek(), after, false, null, gp.Failure);
+                        }
+                        continue;
+                    }
                     Frame nf = new Frame(code, depth, after, at);
                     for (int i = 0; i < code.EntryParamSlots.Count; i++) nf.SetSlot(code.EntryParamSlots[i], args[i]);
                     stack.Push(nf);
@@ -3342,12 +4006,55 @@ namespace Keel.Clr
             }
         }
 
-        // ---- Wave 2 unboxed CIL fast-path helpers (strict C# 5) ----
+        // ---- Wave 2 & Wave 3 unboxed CIL fast-path helpers (strict C# 5) ----
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowOverflow(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowDivZero(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "division by zero"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowShift(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "shift count out of range"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowFloatToInt(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "float to int out of range"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowOob(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowSliceOob(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "slice range out of bounds"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowByteRange(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "byte out of range"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowStackOverflow(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "stack overflow"));
+        }
+
         public static int CanRunFast(Rt rt, Frame f, int entryBlock)
         {
-            return (!rt._bounded && f.Block == entryBlock && f.Pc == 0 && f.Guards.Count == 0 && f.Depth < 256) ? 1 : 0;
+            return (!rt._bounded && rt._maxDepth > 260 && f.Block == entryBlock && f.Pc == 0 && f.Guards.Count == 0 && f.Depth < 256) ? 1 : 0;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static int FrameDepth(Frame f) { return f.Depth; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val FrameSlot(Frame f, int slot) { return f.Slots[slot]; }
         public static int FinishVal(Rt rt, Val v)
         {
@@ -3355,11 +4062,29 @@ namespace Keel.Clr
             rt._ctrlVal = v;
             return 0;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void CheckDepth(Rt rt, int depth, int spanId)
         {
-            if (depth > rt._maxDepth) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "stack overflow"));
+            if (depth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
         }
         public static Val CallSyncBridge(Rt rt, string fnName, Val[] args, int spanId, int depth)
+        {
+            if (depth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi;
+            if (!rt._bounded && rt._maxDepth > 260 && depth < 256 && rt._funcs.TryGetValue(fnName, out fi) && fi.Fast != null)
+                return fi.Fast(rt, depth, args);
+            return CallSyncBridgeSlow(rt, fnName, args, spanId, depth);
+        }
+        public static Val CallSyncBridgeIdx(Rt rt, int fid, Val[] args, int spanId, int depth)
+        {
+            if (depth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi = rt._funcArr[fid];
+            if (!rt._bounded && rt._maxDepth > 260 && depth < 256 && fi.Fast != null)
+                return fi.Fast(rt, depth, args);
+            return CallSyncBridgeSlow(rt, fi.Name, args, spanId, depth);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Val CallSyncBridgeSlow(Rt rt, string fnName, Val[] args, int spanId, int depth)
         {
             Stack<Frame> stack = new Stack<Frame>();
             CtrlKind savedCtrl = rt._ctrl; Val savedVal = rt._ctrlVal; Failure savedErr = rt._ctrlErr;
@@ -3380,183 +4105,579 @@ namespace Keel.Clr
             if (!ok) throw new GuestPanicException(err);
             return v;
         }
+        private static FuncInfo ResolveClosureFunc(Rt rt, Val cb)
+        {
+            ClosureData cd = (ClosureData)cb.Obj;
+            if (cd.FastInfo != null) return cd.FastInfo;
+            FuncInfo fi = rt._funcs[cb.S];
+            cd.FastInfo = fi;
+            return fi;
+        }
+        public static Val CallIndirect0(Rt rt, int nextDepth, int spanId, Val cb)
+        {
+            if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi = ResolveClosureFunc(rt, cb);
+            Val[] all = cb.ClosureCaps();
+            if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.Fast != null)
+                return fi.Fast(rt, nextDepth, all);
+            return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
+        }
+        public static Val CallIndirect1(Rt rt, int nextDepth, int spanId, Val cb, Val a0)
+        {
+            if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi = ResolveClosureFunc(rt, cb);
+            Val[] caps = cb.ClosureCaps();
+            Val[] all;
+            if (caps.Length == 0) all = new Val[] { a0 };
+            else
+            {
+                all = new Val[caps.Length + 1];
+                Array.Copy(caps, 0, all, 0, caps.Length);
+                all[caps.Length] = a0;
+            }
+            if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.Fast != null)
+                return fi.Fast(rt, nextDepth, all);
+            return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
+        }
+        public static Val CallIndirect2(Rt rt, int nextDepth, int spanId, Val cb, Val a0, Val a1)
+        {
+            if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi = ResolveClosureFunc(rt, cb);
+            Val[] caps = cb.ClosureCaps();
+            Val[] all;
+            if (caps.Length == 0) all = new Val[] { a0, a1 };
+            else
+            {
+                all = new Val[caps.Length + 2];
+                Array.Copy(caps, 0, all, 0, caps.Length);
+                all[caps.Length] = a0;
+                all[caps.Length + 1] = a1;
+            }
+            if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.Fast != null)
+                return fi.Fast(rt, nextDepth, all);
+            return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
+        }
+        public static Val CallIndirectSync(Rt rt, int nextDepth, int spanId, Val cb, Val[] rest)
+        {
+            if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+            FuncInfo fi = ResolveClosureFunc(rt, cb);
+            Val[] caps = cb.ClosureCaps();
+            Val[] all;
+            if (caps.Length == 0) all = rest;
+            else if (rest.Length == 0) all = caps;
+            else
+            {
+                all = new Val[caps.Length + rest.Length];
+                Array.Copy(caps, 0, all, 0, caps.Length);
+                Array.Copy(rest, 0, all, caps.Length, rest.Length);
+            }
+            if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.Fast != null)
+                return fi.Fast(rt, nextDepth, all);
+            return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
+        }
+        public static Val CallWitnessSync(Rt rt, int nextDepth, int spanId, string mname, Val ev, Val[] rest)
+        {
+            string target = ev.S + "." + mname;
+            FuncInfo fi;
+            if (rt._funcs.TryGetValue(target, out fi))
+            {
+                if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
+                Val[] deps = ev.EvidenceDeps();
+                Val[] all;
+                if (deps.Length == 0) all = rest;
+                else
+                {
+                    all = new Val[deps.Length + rest.Length];
+                    Array.Copy(deps, 0, all, 0, deps.Length);
+                    Array.Copy(rest, 0, all, deps.Length, rest.Length);
+                }
+                if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.Fast != null)
+                    return fi.Fast(rt, nextDepth, all);
+                return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
+            }
+            if (mname == "show") return Val.MakeString(ScalarOps.ShowScalar(rest[0]));
+            Failure err;
+            if (mname == "eq")
+            {
+                bool eq = KeyOps.Compare(rt, nextDepth - 1, rt.SpanAt(spanId), true, rest[0], rest[1], out err);
+                if (err != null) throw new GuestPanicException(err);
+                return Val.MakeBool(eq);
+            }
+            if (mname == "hash")
+            {
+                Box<long> hs = (Box<long>)rest[1].Obj;
+                long nh = KeyOps.Hash(rt, nextDepth - 1, rt.SpanAt(spanId), hs.Value, rest[0], out err);
+                if (err != null) throw new GuestPanicException(err);
+                hs.Value = nh;
+                return Val.Unit;
+            }
+            throw new InvalidOperationException("unknown witness method: " + target);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ConstGetIdx(Rt rt, int cid)
+        {
+            return rt._constSlots[cid];
+        }
         public static Val ConstGetSync(Rt rt, string name, int spanId)
         {
             Val cached;
             if (rt._constCache.TryGetValue(name, out cached)) return cached;
             throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "missing constant " + name));
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long UnboxI64(Val v) { return v.I; }
-        public static double UnboxF64(Val v) { return v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static double UnboxF64(Val v) { return BitConverter.Int64BitsToDouble(v.I); }
+        [MethodImpl((MethodImplOptions)256)]
         public static bool UnboxBool(Val v) { return v.B; }
+        [MethodImpl((MethodImplOptions)256)]
         public static int UnboxRune(Val v) { return v.TagInt; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val BoxI64(long v) { return Val.MakeInt(v); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val BoxF64(double v) { return ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(v)); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val BoxBool(bool v) { return Val.MakeBool(v); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val BoxRune(int v) { return Val.MakeRune(v); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val UnitVal() { return Val.Unit; }
-        public static Val StringVal(string s) { return Val.MakeString(s); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val EmptyBytesVal() { return Val.EmptyBytesVal; }
+        [ThreadStatic]
+        private static Dictionary<string, Val> _litStrCache;
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val StringVal(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return Val.EmptyStr;
+            Dictionary<string, Val> c = _litStrCache;
+            Val v;
+            if (c != null && c.TryGetValue(s, out v)) return v;
+            return InternLitStringSlow(s);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Val InternLitStringSlow(string s)
+        {
+            Dictionary<string, Val> c = _litStrCache;
+            if (c == null) { c = new Dictionary<string, Val>(128, StringComparer.Ordinal); _litStrCache = c; }
+            Val v = new Val { Kind = ValKind.String, S = s };
+            if (c.Count < 4096) c[s] = v;
+            return v;
+        }
         public static Val BytesHexVal(string hex) { return Val.MakeBytes(BytesFromHex(hex)); }
 
+        [MethodImpl((MethodImplOptions)256)]
         public static long AddI64(Rt rt, long a, long b, int spanId)
         {
             long r = unchecked(a + b);
-            if (((a ^ r) & (b ^ r)) < 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+            if (((a ^ r) & (b ^ r)) < 0L) ThrowOverflow(rt, spanId);
             return r;
         }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long AddPosI64(Rt rt, long a, int k, int spanId)
+        {
+            long r = unchecked(a + (long)k);
+            if (((a ^ r) & r) < 0L) ThrowOverflow(rt, spanId);
+            return r;
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static long SubI64(Rt rt, long a, long b, int spanId)
         {
             long r = unchecked(a - b);
-            if (((a ^ b) & (a ^ r)) < 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+            if (((a ^ b) & (a ^ r)) < 0L) ThrowOverflow(rt, spanId);
             return r;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long MulI64(Rt rt, long a, long b, int spanId)
         {
-            long r;
-            if (!ScalarOps.CheckedMul(a, b, out r)) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+            long r = unchecked(a * b);
+            ulong ua = (ulong)(a < 0L ? unchecked(-a) : a);
+            ulong ub = (ulong)(b < 0L ? unchecked(-b) : b);
+            if (((ua | ub) >> 31) != 0UL) CheckMulSlow(rt, a, b, r, spanId);
             return r;
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void CheckMulSlow(Rt rt, long a, long b, long r, int spanId)
+        {
+            if ((b != 0L && (a == long.MinValue && b == -1L || r / b != a))) ThrowOverflow(rt, spanId);
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static long DivI64(Rt rt, long a, long b, int spanId)
         {
-            if (b == 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "division by zero"));
-            if (a == long.MinValue && b == -1L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+            if (b == 0L) ThrowDivZero(rt, spanId);
+            if (a == long.MinValue && b == -1L) ThrowOverflow(rt, spanId);
             return a / b;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long RemI64(Rt rt, long a, long b, int spanId)
         {
-            if (b == 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "division by zero"));
+            if (b == 0L) ThrowDivZero(rt, spanId);
             if (a == long.MinValue && b == -1L) return 0L;
             return a % b;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long NegI64(Rt rt, long a, int spanId)
         {
-            if (a == long.MinValue) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "integer overflow"));
+            if (a == long.MinValue) ThrowOverflow(rt, spanId);
             return -a;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long ShlI64(Rt rt, long a, long b, int spanId)
         {
-            if ((b & ~63L) != 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "shift count out of range"));
+            if ((ulong)b >= 64UL) ThrowShift(rt, spanId);
             return a << (int)b;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long ShrI64(Rt rt, long a, long b, int spanId)
         {
-            if ((b & ~63L) != 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "shift count out of range"));
+            if ((ulong)b >= 64UL) ThrowShift(rt, spanId);
             return a >> (int)b;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long UshrI64(Rt rt, long a, long b, int spanId)
         {
-            if ((b & ~63L) != 0L) throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "shift count out of range"));
+            if ((ulong)b >= 64UL) ThrowShift(rt, spanId);
             return unchecked((long)(((ulong)a) >> (int)b));
         }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long Rotr64(long x, long k)
+        {
+            int s = (int)k;
+            return unchecked((long)(((ulong)x >> s) | ((ulong)x << (64 - s))));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long Rotl64(long x, long k)
+        {
+            int s = (int)k;
+            return unchecked((long)(((ulong)x << s) | ((ulong)x >> (64 - s))));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long MuxIdx(long idx, long[] vals, int numCases, int defPos)
+        {
+            if ((ulong)idx < (ulong)numCases) return vals[(int)idx];
+            return vals[defPos];
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long WrappingDivI64(Rt rt, long a, long b, int spanId)
+        {
+            if (b == 0L) ThrowDivZero(rt, spanId);
+            return ScalarOps.WrappingDiv(a, b);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long WrappingRemI64(Rt rt, long a, long b, int spanId)
+        {
+            if (b == 0L) ThrowDivZero(rt, spanId);
+            return ScalarOps.WrappingRem(a, b);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long SaturatingAddI64(long a, long b) { return ScalarOps.SaturatingAdd(a, b); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long SaturatingSubI64(long a, long b) { return ScalarOps.SaturatingSub(a, b); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long SaturatingMulI64(long a, long b) { return ScalarOps.SaturatingMul(a, b); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long SaturatingDivI64(Rt rt, long a, long b, int spanId)
+        {
+            if (b == 0L) ThrowDivZero(rt, spanId);
+            return ScalarOps.SaturatingDiv(a, b);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long SaturatingNegI64(long a) { return a == long.MinValue ? long.MaxValue : -a; }
+        public static Val CheckedAddOpt(long a, long b) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedAdd(a, b, out r), r); }
+        public static Val CheckedSubOpt(long a, long b) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedSub(a, b, out r), r); }
+        public static Val CheckedMulOpt(long a, long b) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedMul(a, b, out r), r); }
+        public static Val CheckedDivOpt(long a, long b) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedDiv(a, b, out r), r); }
+        public static Val CheckedRemOpt(long a, long b) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedRem(a, b, out r), r); }
+        public static Val CheckedShlOpt(long a, long b) { bool ok = (ulong)b < 64UL; return ScalarOps.IntOpt(ok, ok ? unchecked(a << (int)b) : 0L); }
+        public static Val CheckedShrOpt(long a, long b) { bool ok = (ulong)b < 64UL; return ScalarOps.IntOpt(ok, ok ? (a >> (int)b) : 0L); }
+        public static Val CheckedUshrOpt(long a, long b) { bool ok = (ulong)b < 64UL; return ScalarOps.IntOpt(ok, ok ? unchecked((long)((ulong)a >> (int)b)) : 0L); }
+        public static Val CheckedNegOpt(long a) { long r; return ScalarOps.IntOpt(ScalarOps.CheckedNeg(a, out r), r); }
+        public static Val I64ToStr(long v) { return Val.MakeString(v.ToString(CultureInfo.InvariantCulture)); }
+        public static Val F64ToStr(double v) { return Val.MakeString(FloatFmt.Format(v)); }
+        public static Val BoolToStr(bool v) { return Val.MakeString(v ? "true" : "false"); }
+        public static Val RuneToStr(int v) { return Val.MakeString(ScalarOps.RuneString(v)); }
+        public static Val ShowScalarVal(Val v) { return v.Kind == ValKind.String ? v : Val.MakeString(ScalarOps.ShowScalar(v)); }
+        [MethodImpl((MethodImplOptions)256)]
         public static long F64ToInt(Rt rt, double f, int spanId)
         {
             double limit = 9223372036854775808.0;
-            if (double.IsNaN(f) || f < -limit || f >= limit)
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "float to int out of range"));
+            if (double.IsNaN(f) || f < -limit || f >= limit) ThrowFloatToInt(rt, spanId);
             return (long)f;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long F64ToBits(double f) { return BitConverter.DoubleToInt64Bits(f); }
+        [MethodImpl((MethodImplOptions)256)]
         public static double F64FromBits(long bits) { return BitConverter.Int64BitsToDouble(bits); }
 
+        [MethodImpl((MethodImplOptions)256)]
         public static long ColLenI64(Val recv)
         {
             Val c = ColOps.Contents(recv);
             if (c.Kind == ValKind.List) return (long)c.ListLen();
-            if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return (long)c.Raw.Length;
+            if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return (long)c.RawBytes().Length;
             return ColOps.LengthOf(c);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long BytesGetI64(Rt rt, Val recv, long idx, int spanId)
         {
-            Val c = ColOps.Contents(recv);
-            byte[] raw = c.Raw;
-            if (idx < 0L || idx >= (long)raw.Length)
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+            byte[] raw = ColOps.AsView(recv);
+            if ((ulong)idx >= (ulong)raw.Length) ThrowOob(rt, spanId);
             return (long)raw[(int)idx];
         }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long BytesGetOffI64(Rt rt, Val recv, long baseIdx, long off, int spanId)
+        {
+            long idx = unchecked(baseIdx + off);
+            if (((baseIdx ^ idx) & (off ^ idx)) < 0L) ThrowOverflow(rt, spanId);
+            byte[] raw = ColOps.AsView(recv);
+            if ((ulong)idx >= (ulong)raw.Length) ThrowOob(rt, spanId);
+            return (long)raw[(int)idx];
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long BytesGetU64LE(Rt rt, Val recv, long idx, int spanId)
+        {
+            byte[] raw = ColOps.AsView(recv);
+            if (idx < 0L || idx > (long)raw.Length - 8L) ThrowOob(rt, spanId);
+            if (BitConverter.IsLittleEndian) return BitConverter.ToInt64(raw, (int)idx);
+            int p = (int)idx;
+            return (long)raw[p]
+                | ((long)raw[p + 1] << 8)
+                | ((long)raw[p + 2] << 16)
+                | ((long)raw[p + 3] << 24)
+                | ((long)raw[p + 4] << 32)
+                | ((long)raw[p + 5] << 40)
+                | ((long)raw[p + 6] << 48)
+                | ((long)raw[p + 7] << 56);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val StrToBytes(Val s) { return Val.MakeBytes(ScalarOps.StrictUtf8.GetBytes(s.S)); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long StrByteLenI64(Val v)
+        {
+            string s = v.S;
+            int n = s.Length;
+            for (int i = 0; i < n; i++)
+            {
+                if (s[i] >= 0x80) return (long)ScalarOps.StrictUtf8.GetByteCount(s);
+            }
+            return (long)n;
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long StrRuneLenI64(Val v)
+        {
+            string s = v.S;
+            int n = s.Length;
+            int count = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (!char.IsLowSurrogate(s[i])) count++;
+            }
+            return (long)count;
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val StrConcat(Val a, Val b) { return Val.MakeString(a.S + b.S); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static bool ValStrEq(Val a, Val b) { return string.Equals(a.S, b.S, StringComparison.Ordinal); }
+        public static Val BytesToStringFast(Val recv)
+        {
+            byte[] raw = ColOps.AsView(recv);
+            int n = raw.Length;
+            if (n == 0) return Val.OkEmptyStr;
+            for (int i = 0; i < n; i++)
+            {
+                if (raw[i] >= 0x80) return BytesToStringUtf8(raw);
+            }
+            char[] cs = new char[n];
+            for (int i = 0; i < n; i++) cs[i] = (char)raw[i];
+            return Val.Ok(Val.MakeString(new string(cs)));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Val BytesToStringUtf8(byte[] raw)
+        {
+            try { return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(raw))); }
+            catch (DecoderFallbackException) { return Val.Err(Val.MakeString("invalid UTF-8")); }
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val RangeMake(long lo, long hi, bool incl) { return Val.MakeRange(lo, hi, incl); }
+        public static Val SubscriptRange(Rt rt, int spanId, Val recv, long lo, long hi, bool incl)
+        {
+            Val c = ColOps.Contents(recv);
+            if (c.Kind == ValKind.Bytes)
+            {
+                byte[] raw = c.RawBytes();
+                if (lo < 0L || lo > hi || hi > (long)raw.Length || (incl && hi == (long)raw.Length))
+                    ThrowSliceOob(rt, spanId);
+                int end = (int)(incl ? hi + 1L : hi);
+                int len = end - (int)lo;
+                if (len == 0) return Val.EmptyBytesVal;
+                byte[] res = new byte[len];
+                Buffer.BlockCopy(raw, (int)lo, res, 0, len);
+                return Val.MakeBytes(res);
+            }
+            int sz = c.ListLen();
+            if (lo < 0L || lo > hi || hi > (long)sz || (incl && hi == (long)sz))
+                ThrowSliceOob(rt, spanId);
+            int lend = (int)(incl ? hi + 1L : hi);
+            List<Val> lres = new List<Val>(lend - (int)lo);
+            for (int i = (int)lo; i < lend; i++) lres.Add(c.ListGetVal(i));
+            return Val.MakeList(lres);
+        }
+        public static Val SliceBorrowRange(Rt rt, int spanId, Val recv, long lo, long hi, bool incl)
+        {
+            byte[] view = ColOps.AsView(recv);
+            if (lo < 0L || lo > hi || hi > (long)view.Length || (incl && hi == (long)view.Length))
+                ThrowSliceOob(rt, spanId);
+            int end = (int)(incl ? hi + 1L : hi);
+            int len = end - (int)lo;
+            if (len == 0) return Val.MakeSlice(Val.EmptyBytes);
+            byte[] res = new byte[len];
+            Buffer.BlockCopy(view, (int)lo, res, 0, len);
+            return Val.MakeSlice(res);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ByteBufPushByte(Rt rt, Val recv, long b, int spanId)
+        {
+            if ((ulong)b > 255UL) ThrowByteRange(rt, spanId);
+            ((ByteBuf)ColOps.Contents(recv).Obj).PushByte((byte)b);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ByteBufSetByte(Rt rt, Val recv, long idx, long b, int spanId)
+        {
+            if ((ulong)b > 255UL) ThrowByteRange(rt, spanId);
+            ByteBuf buf = (ByteBuf)ColOps.Contents(recv).Obj;
+            if ((ulong)idx >= (ulong)buf.Len) ThrowOob(rt, spanId);
+            buf.Data[(int)idx] = (byte)b;
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ByteBufPushString(Val recv, Val s)
+        {
+            ((ByteBuf)ColOps.Contents(recv).Obj).PushString(s.S);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ByteBufPushSlice(Val recv, Val sl)
+        {
+            ((ByteBuf)ColOps.Contents(recv).Obj).PushBytes(ColOps.AsView(sl));
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
         public static long ListGetI64(Rt rt, Val recv, long idx, int spanId)
         {
             Val c = ColOps.Contents(recv);
             if (c.Kind == ValKind.List)
             {
-                if (c.PrimListKind == 1)
+                if (c.PKind == 1)
                 {
-                    if (idx < 0L || idx >= (long)c.TagInt)
-                        throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
-                    return c.I64Arr[(int)idx];
+                    if ((ulong)idx >= (ulong)c.TagInt) ThrowOob(rt, spanId);
+                    return ((long[])c.Obj)[(int)idx];
                 }
-                if (idx < 0L || idx >= (long)c.ListLen())
-                    throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+                if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
                 return c.ListGetI64((int)idx);
             }
             return BytesGetI64(rt, c, idx, spanId);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static double ListGetF64(Rt rt, Val recv, long idx, int spanId)
         {
             Val c = ColOps.Contents(recv);
-            if (c.PrimListKind == 2)
+            if (c.PKind == 2)
             {
-                if (idx < 0L || idx >= (long)c.TagInt)
-                    throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
-                return c.F64Arr[(int)idx];
+                if ((ulong)idx >= (ulong)c.TagInt) ThrowOob(rt, spanId);
+                return ((double[])c.Obj)[(int)idx];
             }
-            if (idx < 0L || idx >= (long)c.ListLen())
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+            if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
             return c.ListGetF64((int)idx);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val ListGetVal(Rt rt, Val recv, long idx, int spanId)
         {
             Val c = ColOps.Contents(recv);
             if (c.Kind == ValKind.List)
             {
-                if (idx < 0L || idx >= (long)c.ListLen())
-                    throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+                if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
                 return c.ListGetVal((int)idx);
             }
             return Val.MakeInt(BytesGetI64(rt, c, idx, spanId));
         }
+        public static Val ListGetOptVal(Val recv, long idx)
+        {
+            Val c = ColOps.Contents(recv);
+            int n = c.ListLen();
+            if ((ulong)idx >= (ulong)n) return Val.NoneVal;
+            if (c.PKind == 1) return Val.SomeI64(((long[])c.Obj)[(int)idx]);
+            return Val.Some(c.ListGetVal((int)idx));
+        }
+        public static Val ListJoin(Val recv, Val sep)
+        {
+            Val c = ColOps.Contents(recv);
+            int sz = c.ListLen();
+            if (sz == 0) return Val.EmptyStr;
+            if (sz == 1) return c.ListGetVal(0);
+            string[] parts = new string[sz];
+            for (int i = 0; i < sz; i++) parts[i] = c.ListGetVal(i).S;
+            return Val.MakeString(string.Join(sep.S, parts));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Join2(Val a, Val b, Val sep)
+        {
+            string sp = sep.S;
+            return Val.MakeString(sp.Length == 0 ? string.Concat(a.S, b.S) : string.Concat(a.S, sp, b.S));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Join3(Val a, Val b, Val c, Val sep)
+        {
+            string sp = sep.S;
+            return Val.MakeString(sp.Length == 0 ? string.Concat(a.S, b.S, c.S) : string.Join(sp, new string[] { a.S, b.S, c.S }));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Join4(Val a, Val b, Val c, Val d, Val sep)
+        {
+            string sp = sep.S;
+            return Val.MakeString(sp.Length == 0 ? string.Concat(a.S, b.S, c.S, d.S) : string.Join(sp, new string[] { a.S, b.S, c.S, d.S }));
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ListSnapshot(Val recv) { return ColOps.Contents(recv).ListCopy(); }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListSetI64(Rt rt, Val recv, long idx, long val, int spanId)
         {
             MutCol m = (MutCol)recv.Obj;
             Val c = m.Content;
-            if (c.PrimListKind == 1)
+            if (c.PKind == 1)
             {
-                if (idx < 0L || idx >= (long)c.TagInt)
-                    throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
-                c.I64Arr[(int)idx] = val;
+                if ((ulong)idx >= (ulong)c.TagInt) ThrowOob(rt, spanId);
+                ((long[])c.Obj)[(int)idx] = val;
                 m.Version++;
                 return;
             }
-            if (idx < 0L || idx >= (long)c.ListLen())
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+            if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
             c.ListSetI64((int)idx, val);
             m.Version++;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListSetF64(Rt rt, Val recv, long idx, double val, int spanId)
         {
             MutCol m = (MutCol)recv.Obj;
             Val c = m.Content;
-            if (c.PrimListKind == 2)
+            if (c.PKind == 2)
             {
-                if (idx < 0L || idx >= (long)c.TagInt)
-                    throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
-                c.F64Arr[(int)idx] = val;
+                if ((ulong)idx >= (ulong)c.TagInt) ThrowOob(rt, spanId);
+                ((double[])c.Obj)[(int)idx] = val;
                 m.Version++;
                 return;
             }
-            if (idx < 0L || idx >= (long)c.ListLen())
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+            if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
             c.ListSetF64((int)idx, val);
             m.Version++;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListSetVal(Rt rt, Val recv, long idx, Val val, int spanId)
         {
             MutCol m = (MutCol)recv.Obj;
             Val c = m.Content;
-            if (idx < 0L || idx >= (long)c.ListLen())
-                throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+            if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
             c.ListSetVal((int)idx, val);
             m.Version++;
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListPushI64(Val recv, long val)
         {
             if (recv.Kind == ValKind.Mutable)
@@ -3568,6 +4689,7 @@ namespace Keel.Clr
             }
             ColOps.Contents(recv).ListPushI64(val);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListPushF64(Val recv, double val)
         {
             if (recv.Kind == ValKind.Mutable)
@@ -3579,6 +4701,7 @@ namespace Keel.Clr
             }
             ColOps.Contents(recv).ListPushF64(val);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void MutListPushVal(Val recv, Val val)
         {
             if (recv.Kind == ValKind.Mutable)
@@ -3593,29 +4716,33 @@ namespace Keel.Clr
         public static Val MutListPopVal(Val recv)
         {
             MutCol m = (MutCol)recv.Obj;
-            Val last = m.Content.ListPopVal();
+            Val c = m.Content;
+            if (c.PKind == 1)
+            {
+                if (c.TagInt == 0) return Val.NoneVal;
+                c.TagInt--;
+                m.Version++;
+                return Val.SomeI64(((long[])c.Obj)[c.TagInt]);
+            }
+            Val last = c.ListPopVal();
             if (last == null) return Val.NoneVal;
             m.Version++;
             return Val.Some(last);
         }
         public static Val ListMakeI64(long[] vals)
         {
-            long[] cp = new long[vals.Length];
-            Array.Copy(vals, 0, cp, 0, vals.Length);
-            return new Val { Kind = ValKind.List, PrimListKind = 1, I64Arr = cp, TagInt = vals.Length };
+            return new Val { Kind = ValKind.List, PKind = 1, Obj = vals, TagInt = vals.Length };
         }
         public static Val ListMakeF64(double[] vals)
         {
-            double[] cp = new double[vals.Length];
-            Array.Copy(vals, 0, cp, 0, vals.Length);
-            return new Val { Kind = ValKind.List, PrimListKind = 2, F64Arr = cp, TagInt = vals.Length };
+            return new Val { Kind = ValKind.List, PKind = 2, Obj = vals, TagInt = vals.Length };
         }
         public static Val ListMakeFast(Val[] vals) { return Val.MakeList(new List<Val>(vals)); }
         public static Val CollectionNewFast(int kind)
         {
             switch (kind)
             {
-                case 0: return Val.MakeBytes(new byte[0]);
+                case 0: return Val.EmptyBytesVal;
                 case 1: return Val.MakeList(new List<Val>());
                 case 2: return Val.MakeSet(new Table());
                 case 3: return Val.MakeMap(new Table());
@@ -3629,50 +4756,312 @@ namespace Keel.Clr
                 default: throw new InvalidOperationException("bad collection kind " + kind);
             }
         }
+        public static Val BuilderNewKind(int kind)
+        {
+            switch (kind)
+            {
+                case 0: return Val.MakeBuilder(Val.MakeByteBuilder());
+                case 1: return Val.MakeBuilder(Val.MakeList(new List<Val>()));
+                case 2: return Val.MakeBuilder(Val.MakeSet(new Table()));
+                case 3: return Val.MakeBuilder(Val.MakeMap(new Table()));
+                case 5: return Val.MakeBuilder(Val.MakeListI64(8));
+                case 6: return Val.MakeBuilder(Val.MakeListF64(8));
+                default: throw new InvalidOperationException("bad builder kind " + kind);
+            }
+        }
+        public static Val BuilderNewRecord(Val rec) { return Val.MakeBuilder(rec); }
+
+        // Direct String/Int Map & Set helpers (zero Val[] / Frame / UTF-8 byte[] alloc)
+        public static Val MapGetStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            Entry e = KeyOps.LookupStr(t, h, s);
+            return e == null ? Val.NoneVal : Val.Some(e.Item);
+        }
+        public static bool MapContainsStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            return KeyOps.LookupStr(t, h, s) != null;
+        }
+        public static Val MapInsertStr(Val recv, Val keyStr, Val item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            Entry e = KeyOps.LookupStr(t, h, s);
+            ColOps.Changed(recv);
+            if (e == null) { t.Add(h, keyStr, item); return Val.NoneVal; }
+            Val prev = Val.Some(e.Item);
+            e.Item = item;
+            return prev;
+        }
+        public static void MapInsertStrVoid(Val recv, Val keyStr, Val item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            Entry e = KeyOps.LookupStr(t, h, s);
+            ColOps.Changed(recv);
+            if (e == null) t.Add(h, keyStr, item);
+            else e.Item = item;
+        }
+        public static Val MapRemoveStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            Entry e = KeyOps.LookupStr(t, h, s);
+            if (e == null) return Val.NoneVal;
+            Val prev = Val.Some(e.Item);
+            t.Remove(e);
+            ColOps.Changed(recv);
+            return prev;
+        }
+        public static Val MapGetI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            Entry e = KeyOps.LookupI64(t, h, key);
+            return e == null ? Val.NoneVal : Val.Some(e.Item);
+        }
+        public static bool MapContainsI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            return KeyOps.LookupI64(t, h, key) != null;
+        }
+        public static Val MapInsertI64(Val recv, long key, Val item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            Entry e = KeyOps.LookupI64(t, h, key);
+            ColOps.Changed(recv);
+            if (e == null) { t.Add(h, Val.MakeInt(key), item); return Val.NoneVal; }
+            Val prev = Val.Some(e.Item);
+            e.Item = item;
+            return prev;
+        }
+        public static void MapInsertI64Void(Val recv, long key, Val item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            Entry e = KeyOps.LookupI64(t, h, key);
+            ColOps.Changed(recv);
+            if (e == null) t.Add(h, Val.MakeInt(key), item);
+            else e.Item = item;
+        }
+        public static Val MapRemoveI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            Entry e = KeyOps.LookupI64(t, h, key);
+            if (e == null) return Val.NoneVal;
+            Val prev = Val.Some(e.Item);
+            t.Remove(e);
+            ColOps.Changed(recv);
+            return prev;
+        }
+        public static bool SetContainsStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            return KeyOps.LookupStr(t, h, s) != null;
+        }
+        public static bool SetInsertStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            if (KeyOps.LookupStr(t, h, s) != null) return false;
+            t.Add(h, keyStr, Val.Unit);
+            ColOps.Changed(recv);
+            return true;
+        }
+        public static bool SetRemoveStr(Val recv, Val keyStr)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            string s = keyStr.S;
+            long h = KeyOps.HashString(KeyOps.FnvOffset, s);
+            Entry e = KeyOps.LookupStr(t, h, s);
+            if (e == null) return false;
+            t.Remove(e);
+            ColOps.Changed(recv);
+            return true;
+        }
+        public static bool SetContainsI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            return KeyOps.LookupI64(t, h, key) != null;
+        }
+        public static bool SetInsertI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            if (KeyOps.LookupI64(t, h, key) != null) return false;
+            t.Add(h, Val.MakeInt(key), Val.Unit);
+            ColOps.Changed(recv);
+            return true;
+        }
+        public static bool SetRemoveI64(Val recv, long key)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            Entry e = KeyOps.LookupI64(t, h, key);
+            if (e == null) return false;
+            t.Remove(e);
+            ColOps.Changed(recv);
+            return true;
+        }
+        public static Val MapEntries(Val recv)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            int n = t.Ordered.Count;
+            List<Val> es = new List<Val>(n);
+            for (int i = 0; i < n; i++) es.Add(Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item));
+            return Val.MakeList(es);
+        }
+        public static Val TableSnapshot(Val recv)
+        {
+            Val c = ColOps.Contents(recv);
+            Table cp = ((Table)c.Obj).Clone();
+            return c.Kind == ValKind.Map ? Val.MakeMap(cp) : Val.MakeSet(cp);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ClassGetVal(Val recv, int idx) { return recv.GetClassField(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long ClassGetI64(Val recv, int idx) { return recv.GetClassFieldI64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static double ClassGetF64(Val recv, int idx) { return recv.GetClassFieldF64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ClassSetVal(Val recv, int idx, Val val) { recv.SetClassFieldObj(idx, val); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ClassSetI64(Val recv, int idx, long val) { recv.SetClassFieldI64(idx, val); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void ClassSetF64(Val recv, int idx, double val) { recv.SetClassFieldF64(idx, val); }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val RecordGetVal(Val recv, int idx) { return recv.RecordVals()[idx]; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long RecordGetI64(Val recv, int idx) { return recv.RecordVals()[idx].I; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static double RecordGetF64(Val recv, int idx)
+        {
+            return BitConverter.Int64BitsToDouble(recv.RecordVals()[idx].I);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
         public static Val FieldGetIdx(Val recv, int idx)
         {
             Val c = ColOps.Contents(recv);
-            if (c.Kind == ValKind.Record) return c.Arr[idx];
+            if (c.Kind == ValKind.Record) return c.RecordVals()[idx];
             return c.GetClassField(idx);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static long FieldGetIdxI64(Val recv, int idx)
         {
             Val c = ColOps.Contents(recv);
-            if (c.Kind == ValKind.Record) return c.Arr[idx].I;
+            if (c.Kind == ValKind.Record) return c.RecordVals()[idx].I;
             return c.GetClassFieldI64(idx);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static double FieldGetIdxF64(Val recv, int idx)
         {
             Val c = ColOps.Contents(recv);
-            if (c.Kind == ValKind.Record)
-            {
-                Val v = c.Arr[idx];
-                return v.Kind == ValKind.NaN ? BitConverter.Int64BitsToDouble(v.I) : v.F;
-            }
+            if (c.Kind == ValKind.Record) return BitConverter.Int64BitsToDouble(c.RecordVals()[idx].I);
             return c.GetClassFieldF64(idx);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static void FieldSetIdx(Val recv, int idx, Val val) { ColOps.Contents(recv).SetClassFieldObj(idx, val); }
+        [MethodImpl((MethodImplOptions)256)]
         public static void FieldSetIdxI64(Val recv, int idx, long val) { ColOps.Contents(recv).SetClassFieldI64(idx, val); }
+        [MethodImpl((MethodImplOptions)256)]
         public static void FieldSetIdxF64(Val recv, int idx, double val) { ColOps.Contents(recv).SetClassFieldF64(idx, val); }
-        public static bool TagIsBool(Val v, string tag) { return v.S2 == tag; }
-        public static Val PayloadFast(Val v, int idx) { return v.Arr[idx]; }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static bool TagIsBool(Val v, string tag)
+        {
+            return object.ReferenceEquals(v.S, tag) || string.Equals(v.S, tag, StringComparison.Ordinal);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val PayloadFast(Val v, int idx) { return v.PayloadVal(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long PayloadI64(Val v, int idx) { return v.PayloadI64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static double PayloadF64(Val v, int idx) { return v.PayloadF64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val TupleMakeFast(Val[] args) { return Val.MakeTuple(args); }
-        public static Val TupleGetFast(Val v, int idx) { return v.Arr[idx]; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val TupleMake2(Val a0, Val a1) { return Val.MakeTuple2(a0, a1); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val TupleMakeII(long a0, long a1) { return Val.MakeTupleII(a0, a1); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val TupleMake3(Val a0, Val a1, Val a2) { return Val.MakeTuple3(a0, a1, a2); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val TupleGetFast(Val v, int idx) { return v.PayloadVal(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static long TupleGetI64(Val v, int idx) { return v.PayloadI64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static double TupleGetF64(Val v, int idx) { return v.PayloadF64(idx); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant0(string owner, string tag) { return Val.MakeVariant0(owner, tag); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1(string owner, string tag, Val a0) { return Val.MakeVariant1(owner, tag, a0); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1I64(string owner, string tag, long a0) { return Val.MakeVariant1I64(owner, tag, a0); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1F64(string owner, string tag, double a0) { return Val.MakeVariant1F64(owner, tag, a0); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant2(string owner, string tag, Val a0, Val a1) { return Val.MakeVariant2(owner, tag, a0, a1); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant3(string owner, string tag, Val a0, Val a1, Val a2) { return Val.MakeVariant3(owner, tag, a0, a1, a2); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val VariantVVI64(string owner, string tag, Val a0, Val a1, long a2) { return Val.MakeVariantVVI64(owner, tag, a0, a1, a2); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val VariantFast(string owner, string tag, Val[] args) { return Val.MakeVariant(owner, tag, args); }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ConstructIdx(Rt rt, int sid, Val[] args)
+        {
+            SchemaInfo sc = rt._schemaArr[sid];
+            return sc.Kind == 1 ? Val.MakeClass(sc.Name, sc.FieldNames, args) : Val.MakeRecord(sc.Name, sc.FieldNames, args);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ConstructIdx1(Rt rt, int sid, Val a0)
+        {
+            return ConstructIdx(rt, sid, new Val[] { a0 });
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ConstructIdx2(Rt rt, int sid, Val a0, Val a1)
+        {
+            return ConstructIdx(rt, sid, new Val[] { a0, a1 });
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ConstructIdx3(Rt rt, int sid, Val a0, Val a1, Val a2)
+        {
+            return ConstructIdx(rt, sid, new Val[] { a0, a1, a2 });
+        }
         public static Val ConstructFast(Rt rt, string name, Val[] args)
         {
             SchemaInfo sc = rt._schemas[name];
-            string[] names = sc.Fields.ToArray();
+            string[] names = sc.FieldNames ?? sc.Fields.ToArray();
             return sc.Kind == 1 ? Val.MakeClass(name, names, args) : Val.MakeRecord(name, names, args);
         }
         public static Val CopyRecordFast(string[] keys, Val[] args)
         {
             Val orig = args[0];
-            Val[] next = (Val[])orig.Arr.Clone();
+            string[] names = orig.RecordNames();
+            Val[] next = (Val[])orig.RecordVals().Clone();
             for (int k = 0; k < keys.Length; k++)
-                for (int i = 0; i < orig.Names.Length; i++)
-                    if (orig.Names[i] == keys[k]) { next[i] = args[k + 1]; break; }
-            return Val.MakeRecord(orig.S, orig.Names, next);
+                for (int i = 0; i < names.Length; i++)
+                    if (names[i] == keys[k]) { next[i] = args[k + 1]; break; }
+            return Val.MakeRecord(orig.S, names, next);
         }
         public static Val FieldGetBoxed(Rt rt, int spanId, string name, Val recv)
         {
@@ -3714,12 +5103,24 @@ namespace Keel.Clr
             if (err != null) throw new GuestPanicException(err);
             return r;
         }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void HashWriteInt(Val hsVal, long v)
+        {
+            Box<long> hs = (Box<long>)hsVal.Obj;
+            hs.Value = KeyOps.WriteInt(hs.Value, v);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static void HashWriteBytes(Val hsVal, Val bytesVal)
+        {
+            Box<long> hs = (Box<long>)hsVal.Obj;
+            hs.Value = KeyOps.WriteView(hs.Value, ColOps.AsView(bytesVal));
+        }
         public static Val SliceOpBoxed(Rt rt, int spanId, string op, Val[] args)
         {
             if (op == "write_int" || op == "write_bytes")
             {
                 Box<long> hs = (Box<long>)args[0].Obj;
-                hs.Value = op == "write_int" ? KeyOps.WriteInt(hs.Value, args[1].I) : KeyOps.WriteView(hs.Value, args[1].Raw);
+                hs.Value = op == "write_int" ? KeyOps.WriteInt(hs.Value, args[1].I) : KeyOps.WriteView(hs.Value, args[1].RawBytes());
                 return Val.Unit;
             }
             return StringOpBoxed(rt, spanId, op, args);
@@ -3741,56 +5142,82 @@ namespace Keel.Clr
         public static Val CollectionOpBoxed(Rt rt, int depth, int spanId, string op, Val[] args)
         {
             Failure err;
-            Frame dummy = new Frame(new FuncInfo { Name = "<fast>", EntryBlock = 0, MaxSlot = 0 }, depth, Continuation.Store, rt.SpanAt(spanId));
-            Val r = ColOps.Member(rt, dummy, rt.SpanAt(spanId), op, args, out err);
+            Val r = ColOps.Member(rt, depth, rt.SpanAt(spanId), op, args, out err);
             if (err != null) throw new GuestPanicException(err);
             return r;
         }
         public static Val BuilderNewBoxed(string tyCode, Val[] args) { return ColOps.CreateBuilder(tyCode, args); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val BuilderFreezeBoxed(Val recv) { return ColOps.Freeze(recv); }
         public static Val SliceBorrowBoxed(Rt rt, int spanId, Val recv, Val rng)
         {
-            Failure err;
-            byte[] view = ColOps.AsView(recv);
-            byte[] sl = ColOps.SliceBytes(rt.SpanAt(spanId), view, rng.I, rng.Hi, rng.B, out err);
-            if (err != null) throw new GuestPanicException(err);
-            return Val.MakeSlice(sl);
+            return SliceBorrowRange(rt, spanId, recv, rng.I, rng.RangeHi(), rng.B);
         }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val CellNewBoxed(Val init) { return Val.MakeCell(init); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val CellGetBoxed(Val cell) { return ((Box<Val>)cell.Obj).Value; }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val CellSetBoxed(Val cell, Val v) { ((Box<Val>)cell.Obj).Value = v; return Val.Unit; }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ClosureMakeIdx0(Rt rt, int fid)
+        {
+            FuncInfo fi = rt._funcArr[fid];
+            Val c = fi.ZeroCapClosure;
+            if (c == null) { c = Val.MakeClosureInfo(fi, Val.EmptyVals); fi.ZeroCapClosure = c; }
+            return c;
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ClosureMakeIdx1(Rt rt, int fid, Val c0) { return Val.MakeClosureInfo(rt._funcArr[fid], new Val[] { c0 }); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val ClosureMakeIdx(Rt rt, int fid, Val[] caps) { return Val.MakeClosureInfo(rt._funcArr[fid], caps); }
         public static Val ClosureMakeBoxed(string name, Val[] caps) { return Val.MakeClosure(name, caps); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val EvidenceMake0(string name) { return Val.MakeEvidence(name, Val.EmptyVals); }
         public static Val EvidenceMakeBoxed(string name, Val[] deps) { return Val.MakeEvidence(name, deps); }
+        [MethodImpl((MethodImplOptions)256)]
         public static bool RefEqBool(Val a, Val b)
         {
-            return object.ReferenceEquals(a.Obj, b.Obj) && (a.Kind == ValKind.Mutable || (a.Kind == ValKind.Class && object.ReferenceEquals(a.Arr, b.Arr)));
+            return a.Kind == b.Kind && object.ReferenceEquals(a.Obj, b.Obj) && (a.Kind == ValKind.Mutable || a.Kind == ValKind.Class);
         }
         public static bool EqSync(Rt rt, int depth, int spanId, Val a, Val b)
         {
             Failure err;
-            Frame dummy = new Frame(new FuncInfo { Name = "<fast>", EntryBlock = 0, MaxSlot = 0 }, depth, Continuation.Store, rt.SpanAt(spanId));
-            bool r = KeyOps.Compare(rt, dummy, false, a, b, out err);
+            bool r = KeyOps.Compare(rt, depth, rt.SpanAt(spanId), false, a, b, out err);
             if (err != null) throw new GuestPanicException(err);
             return r;
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void PanicMsg(Rt rt, int spanId, Val msg)
         {
             throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), msg.S));
         }
 
-        internal Val ApplyPure(Frame caller, string fnName, Val[] args, out Failure err)
+        internal Val ApplyPure(int callerDepth, Span callerAt, string fnName, Val[] args, out Failure err)
         {
+            err = null;
+            int nextDepth = callerDepth + 1;
+            FuncInfo fi;
+            if (!_bounded && _maxDepth > 260 && nextDepth < 256 && _funcs.TryGetValue(fnName, out fi) && fi.Fast != null)
+            {
+                try { return fi.Fast(this, nextDepth, args); }
+                catch (GuestPanicException gp) { err = gp.Failure; return null; }
+            }
             Stack<Frame> stack = new Stack<Frame>();
             CtrlKind savedCtrl = _ctrl; Val savedVal = _ctrlVal; Failure savedErr = _ctrlErr;
+            string savedFn = _ctrlFn; Val[] savedArgs = _ctrlArgs; Span savedAt = _ctrlAt;
+            int savedDepth = _ctrlDepth; Continuation savedAfter = _ctrlAfter;
             _ctrl = CtrlKind.Invoke;
             _ctrlFn = fnName;
             _ctrlArgs = args;
-            _ctrlAt = caller.At;
-            _ctrlDepth = caller.Depth + 1;
+            _ctrlAt = callerAt;
+            _ctrlDepth = nextDepth;
             _ctrlAfter = Continuation.Store;
             bool ok; Val v;
             bool done = Drive(stack, out ok, out v, out err);
             _ctrl = savedCtrl; _ctrlVal = savedVal; _ctrlErr = savedErr;
+            _ctrlFn = savedFn; _ctrlArgs = savedArgs; _ctrlAt = savedAt;
+            _ctrlDepth = savedDepth; _ctrlAfter = savedAfter;
             if (!done) throw new InvalidOperationException("suspended pure callback");
             return ok ? v : null;
         }
@@ -3800,7 +5227,12 @@ namespace Keel.Clr
             for (int i = 0; i < _constOrder.Count; i++)
             {
                 string name = _constOrder[i];
-                if (_constCache.ContainsKey(name)) continue;
+                Val existing;
+                if (_constCache.TryGetValue(name, out existing))
+                {
+                    if (_constSlots != null) _constSlots[i] = existing;
+                    continue;
+                }
                 string initFn = _consts[name];
                 _bounded = true; _maxDepth = 64; _fuel = 10000; _fatal = null;
                 _constActive.Add(name);
@@ -3816,6 +5248,7 @@ namespace Keel.Clr
                     return Failure.Simple(err.At, "constant " + name + " panicked: " + err.Primary);
                 }
                 _constCache[name] = v;
+                if (_constSlots != null) _constSlots[i] = v;
             }
             return null;
         }
@@ -3888,7 +5321,7 @@ namespace Keel.Clr
                     curStack = next.Stack;
                     if (st == FiberStatus.Fresh)
                     {
-                        _ctrl = CtrlKind.Invoke; _ctrlFn = next.FreshCb.S; _ctrlArgs = next.FreshCb.Arr; _ctrlAt = next.FreshAt; _ctrlDepth = 1; _ctrlAfter = Continuation.Store;
+                        _ctrl = CtrlKind.Invoke; _ctrlFn = next.FreshCb.S; _ctrlArgs = next.FreshCb.ClosureCaps(); _ctrlAt = next.FreshAt; _ctrlDepth = 1; _ctrlAfter = Continuation.Store;
                         break;
                     }
                     if (st == FiberStatus.Woken)
@@ -3961,8 +5394,8 @@ namespace Keel.Clr
                 if (rt._cliRetKind == 1) return resVal.I == 0 ? 0 : (resVal.I > 0 && resVal.I < 256 ? (int)resVal.I : 1);
                 if (rt._cliRetKind == 2)
                 {
-                    if (resVal.S2 == "Ok") return 0;
-                    Console.Error.WriteLine(resVal.Arr[0].S);
+                    if (resVal.S == "Ok") return 0;
+                    Console.Error.WriteLine(resVal.PayloadVal(0).S);
                     return 1;
                 }
                 return 0;
