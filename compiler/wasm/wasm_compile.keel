@@ -10,6 +10,7 @@ import module ir.ir_validate as validate
 import module wasm.wasm_abi as abi
 import module wasm.wasm_emit as emit
 import module wasm.wasm_meta as meta
+import module wasm.wasm_unbox as unbox
 
 fn schema_info(name: String, s: ir.Schema) -> (String, String, List[String]) / {} = match ir.schema_body(s) {
   .Record(fs) => (name, "record", fs.map(f => f.field)),
@@ -20,18 +21,30 @@ fn schema_info(name: String, s: ir.Schema) -> (String, String, List[String]) / {
 
 pub fn compile_module(verified: validate.Verified) -> w.Module / Mut {
   let program = validate.program(verified)
+  let count = program.functions.len
+  let fplan = unbox.plan_program(program, count)
   let functions = MutList[meta.Fn].new()
   let codes = MutList[List[w.Instr]].new()
+  let fn_ids_mut = MutMap[String, Int].new()
   let mut i = 0
-  while i < program.functions.len {
-    let (fm, body) = emit.emit_func(program.functions[i])
+  while i < count {
+    ignore(fn_ids_mut.insert(program.functions[i].name, i))
+    let (fm0, body) = emit.emit_func(program.functions[i])
+    let fm = match fplan.metas.get(i) {
+      .Some(fmeta) => meta.Fn(fm0.name, fm0.entry, fm0.params, fm0.accepts_cli_args, fm0.sites, fm0.edges, fm0.tags, .Some(fmeta)),
+      .None => fm0
+    }
     functions.push(fm)
     codes.push(body)
     i = i + 1
   }
+  let fn_ids = fn_ids_mut.snapshot()
   let schemas = program.schemas.map(p => schema_info(p.0, p.1))
   let img = meta.Image(schemas, program.consts, functions.snapshot(), program.entry_name, program.entry_mode, program.cli_ret)
   let meta_bytes = meta.write(img).bytes()
+  let ro_base = ((abi.meta_ptr + meta_bytes.len + 7) / 8) * 8
+  let static_end = ((ro_base + fplan.ro_blobs.len + 7) / 8) * 8
+
   let sigs = MutList[w.FuncType].new()
   let imports = MutList[w.Import].new()
   i = 0
@@ -44,7 +57,6 @@ pub fn compile_module(verified: validate.Verified) -> w.Module / Mut {
   let empty_vt: List[w.ValType] = []
   sigs.push(w.FuncType(empty_vt, [.I32]))
   let first = imports.len
-  let count = codes.len
   let step = abi.index(.Pc)
   let getter = first
   let funcs = MutList[w.FuncBody].new()
@@ -55,19 +67,42 @@ pub fn compile_module(verified: validate.Verified) -> w.Module / Mut {
   }
   funcs.push(w.FuncBody(getter, empty_vt, [emit.i32_c(abi.meta_ptr)]))
   funcs.push(w.FuncBody(getter, empty_vt, [emit.i32_c(meta_bytes.len)]))
-  let length = meta_bytes.len
-  let pages = (abi.meta_ptr + length + 65535) / 65536
+
+  // Append native Layer B fast WASM functions after the two metadata getters.
+  let fast_func_base = first + count + 2
+  let fast_count = fplan.func_order.len
+  let mut oi = 0
+  while oi < fast_count {
+    let fid = fplan.func_order[oi]
+    let empty_pks: List[unbox.ParamKind] = []
+    let pks = match fplan.param_kinds.get(fid) { .Some(xs) => xs, .None => empty_pks }
+    let rk = match fplan.ret_kinds.get(fid) { .Some(r) => r, .None => unbox.RetKind.RU }
+    let tidx = sigs.len
+    sigs.push(unbox.wasm_sig_of(pks, rk))
+    funcs.push(unbox.emit_fast_func(program.functions[fid], fid, tidx, fast_func_base, fn_ids, fplan, ro_base))
+    oi = oi + 1
+  }
+
+  let total_table = count + fast_count
+  let pages = (static_end + 65535) / 65536
   let elem_funcs = List[Int].build { out =>
     let mut ix = 0
     while ix < count { out.push(first + ix); ix = ix + 1 }
+    let mut fx = 0
+    while fx < fast_count { out.push(fast_func_base + fx); fx = fx + 1 }
+  }
+  let data_segs = MutList[w.DataSeg].new()
+  data_segs.push(w.DataSeg(abi.meta_ptr, meta_bytes))
+  if fplan.ro_blobs.len > 0 {
+    data_segs.push(w.DataSeg(ro_base, fplan.ro_blobs))
   }
   let empty_globals: List[w.Global] = []
   w.Module(
     sigs.snapshot(),
     imports.snapshot(),
     funcs.snapshot(),
-    .Some(w.Limits(count, .Some(count))),
-    .Some(w.Limits(pages, .Some(pages))),
+    .Some(w.Limits(total_table, .Some(total_table))),
+    .Some(w.Limits(pages, .Some(4096))),
     empty_globals,
     [
       w.Export("memory", .ExpMemory, 0),
@@ -77,7 +112,7 @@ pub fn compile_module(verified: validate.Verified) -> w.Module / Mut {
     ],
     .None,
     [w.Elem(0, elem_funcs)],
-    [w.DataSeg(abi.meta_ptr, meta_bytes)]
+    data_segs.snapshot()
   )
 }
 
