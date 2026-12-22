@@ -13,7 +13,20 @@ pub record FastFnInfo(
   can_deopt: Bool,
   ir_size: Int,
   has_loop: Bool,
-  is_self_rec: Bool
+  is_self_rec: Bool,
+  allocates: Bool
+)
+
+pub record UnboxCalleeInfo(
+  unbox_sym: String,
+  step_sym: String,
+  is_fastcc: Bool,
+  param_slots: List[Int],
+  param_tys: List[ir.IrTy],
+  ret_ty: ir.IrTy,
+  slot_count: Int,
+  entry_pc: Int,
+  max_fast_depth: Int
 )
 
 pub enum UnboxMode {
@@ -87,7 +100,13 @@ pub fn is_fast_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
 }
 
 pub fn is_fast_ref_param(ty: ir.IrTy) -> Bool / {} = match ty {
-  .TBytes => true, .TList(_) => true, .TNominal(_, _) => true,
+  .TString => true, .TBytes => true, .TList(_) => true, .TNominal(_, _) => true,
+  .TOption(_) => true, .TResult(_, _) => true, .TTuple(_) => true,
+  _ => false
+}
+
+fn is_fast_variant_ty(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TNominal(_, _) => true, .TOption(_) => true, .TResult(_, _) => true,
   _ => false
 }
 
@@ -133,8 +152,8 @@ pub fn schema_fields_of(schemas: List[(String, ir.Schema)]) -> Map[(String, Stri
     schemas.for_each(pair => {
       let sname = pair.0
       let fs: List[ir.Field] = match ir.schema_body(pair.1) {
-        .Record(fields) => fields,
-        .Class(fields) => fields,
+        .Record(fields) => { ignore(out.insert((sname, "$arity"), fields.len)); fields },
+        .Class(fields) => { ignore(out.insert((sname, "$arity"), fields.len)); fields },
         _ => []
       }
       let mut i = 0
@@ -145,13 +164,13 @@ pub fn schema_fields_of(schemas: List[(String, ir.Schema)]) -> Map[(String, Stri
     })
   }
 
-fn fast_param_llvm_ty(ty: ir.IrTy) -> String / {} =
+pub fn fast_param_llvm_ty(ty: ir.IrTy) -> String / {} =
   if is_fast_ref_param(ty) { "ptr" } else { llvm_ty(ty) }
 
 fn fast_param_align(ptr_bits: Int, ty: ir.IrTy) -> Int / {} =
   if is_fast_ref_param(ty) { ptr_bits / 8 } else { llvm_align(ty) }
 
-fn fast_param_zero(ty: ir.IrTy) -> String / {} =
+pub fn fast_param_zero(ty: ir.IrTy) -> String / {} =
   if is_fast_ref_param(ty) { "null" } else { zero_lit(ty) }
 
 pub fn llvm_ty(ty: ir.IrTy) -> String / {} = match ty {
@@ -348,6 +367,16 @@ fn is_list_slot(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(sl
   _ => false
 }
 
+fn is_inline_list_get(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .CollectionOp("get") if ins.args.len == 2 && is_list_slot(st, ins.args[0]) &&
+    slot_is_in(st, ins.args[1], ir.IrTy.TInt) => match ins.ty {
+      .TOption(et) => !simd.is_simd_ty(et),
+      .TNominal("Option", targs) => targs.len == 1 && !simd.is_simd_ty(targs[0]),
+      _ => false
+    },
+  _ => false
+}
+
 fn is_sync_eq_ty(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(slot) {
   .Some(.TInt) => true,
   .Some(.TFloat) => true,
@@ -487,7 +516,7 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
   .Binary(_) => unbox_binary_ok(st, ins),
   .IntOp(_) => unbox_int_op_ok(st, ins),
   .SimdOp(_) => simd.unbox_simd_op_ok(st, ins, true),
-  .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len",
+  .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len" || op == "rune_len" || op == "show",
   .SliceOp(op) => op == "byte_at" || op == "len",
   .FieldGet(_) => true,
   .FieldSet(_) => true,
@@ -503,6 +532,7 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
   .CellSet => true,
   .CollectionOp(op) =>
     (op == "len" && ins.args.len == 1 && is_list_slot(st, ins.args[0])) ||
+    is_inline_list_get(st, ins) ||
     (op == "set" && ins.args.len == 3 && slot_is_in(st, ins.args[1], ir.IrTy.TInt) &&
      match st.get(ins.args[0]) {
        .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
@@ -537,13 +567,14 @@ pub fn cold_span_for(st: Map[Int, ir.IrTy], fast_fns: Map[String, FastFnInfo], i
     op == "i64x2.load_bytes" || op == "f64x2.load_bytes" ||
     op == "u8x16.load_slice" || op == "i32x4.load_slice" ||
     op == "i64x2.load_slice" || op == "f64x2.load_slice",
-  .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len",
+  .StringOp(op) => op == "byte_at" || op == "len" || op == "byte_len" || op == "rune_len" || op == "show",
   .SliceOp(op) => op == "byte_at" || op == "len",
   .FieldGet(_) => true,
   .FieldSet(_) => true,
   .Index => ins.args.len == 2 && slot_is_in(st, ins.args[1], ir.IrTy.TInt),
   .CollectionOp(op) =>
     (op == "len" && ins.args.len == 1 && is_list_slot(st, ins.args[0])) ||
+    is_inline_list_get(st, ins) ||
     (op == "set" && ins.args.len == 3 && slot_is_in(st, ins.args[1], ir.IrTy.TInt) &&
      match st.get(ins.args[0]) {
        .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
@@ -568,7 +599,176 @@ pub fn needs_span_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
                       fast_fns: Map[String, FastFnInfo], ctfe_reachable: Bool, ins: ir.Instr) -> Bool / {} =
   ctfe_reachable || !elide_tick_for(st, local_cells, fast_fns, ins) || cold_span_for(st, fast_fns, ins)
 
-// ---- Typed `fastcc` Pure Scalar Companion Planning & Emission ----
+// ---- Intrablock Devirtualization & UTF-8 / Show Peephole Pre-Pass ----
+
+fn is_builtin_show_ty(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(slot) {
+  .Some(.TInt) => true, .Some(.TFloat) => true, .Some(.TBool) => true,
+  .Some(.TRune) => true, .Some(.TUnit) => true, .Some(.TString) => true,
+  _ => false
+}
+
+fn is_peephole_removable(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true,
+  .ClosureMake(_) => true,
+  .EvidenceMake(ename) => ename == "$Show",
+  .ListMake => true,
+  .StringOp(sop) => sop == "runes" || sop == "show",
+  _ => false
+}
+
+fn is_single_def(defs: MutMap[Int, Int], slot: Int) -> Bool / {} = match defs.get(slot) {
+  .Some(1) => true,
+  _ => false
+}
+
+fn bump_def(defs: MutMap[Int, Int], slot: Int) -> Unit / Mut {
+  let next = match defs.get(slot) { .Some(n) => n + 1, .None => 1 }
+  ignore(defs.insert(slot, next))
+}
+
+fn collect_all_used_slots(f: ir.Func) -> Set[Int] / Mut {
+  let used = MutSet[Int].new()
+  f.blocks.for_each(b => {
+    b.code.for_each(ins => ins.args.for_each(a => ignore(used.insert(a))))
+    match b.term {
+      .Goto(edge) => edge.args.for_each(a => ignore(used.insert(a))),
+      .Branch(v, yes, no) => {
+        ignore(used.insert(v))
+        yes.args.for_each(a => ignore(used.insert(a)))
+        no.args.for_each(a => ignore(used.insert(a)))
+      },
+      .SwitchTag(v, cases, fallback) => {
+        ignore(used.insert(v))
+        cases.for_each(c => c.1.args.for_each(a => ignore(used.insert(a))))
+        fallback.args.for_each(a => ignore(used.insert(a)))
+      },
+      .Return(v) => ignore(used.insert(v)),
+      .TailSelf(args) => args.for_each(a => ignore(used.insert(a))),
+      .Unreachable => unit
+    }
+  })
+  used.snapshot()
+}
+
+pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
+  let st = slot_types(f)
+  let defs = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_def(defs, p.0))
+    b.code.for_each(ins => bump_def(defs, ins.dst))
+  })
+  let mut changed = false
+  let pass1_blocks = MutList[ir.Block].new()
+  f.blocks.for_each(b => {
+    let closures = MutMap[Int, (String, List[Int])].new()
+    let show_evs = MutSet[Int].new()
+    let show_arg = MutMap[Int, Int].new()
+    let str_list1 = MutMap[Int, Int].new()
+    let runes_src = MutMap[Int, Int].new()
+    let dcode = MutList[ir.Instr].new()
+    b.code.for_each(orig => {
+      let mut ins = orig
+      match ins.op {
+        .CallIndirect if ins.args.len >= 1 => match closures.get(ins.args[0]) {
+          .Some((cname, caps)) => {
+            let cargs = List[Int].build { out =>
+              caps.for_each(c => out.push(c))
+              let mut k = 1
+              while k < ins.args.len {
+                out.push(ins.args[k])
+                k = k + 1
+              }
+            }
+            ins = ir.Instr(ins.dst, ins.ty, .CallDirect(cname), cargs, ins.at)
+            changed = true
+          },
+          .None => unit
+        },
+        .CallWitness(m) if m == "show" && ins.args.len == 2 && ins.ty == ir.IrTy.TString => {
+          if show_evs.contains(ins.args[0]) && is_builtin_show_ty(st, ins.args[1]) {
+            ins = ir.Instr(ins.dst, ins.ty, .StringOp("show"), [ins.args[1]], ins.at)
+            changed = true
+          }
+        },
+        .CollectionOp(m) if m == "join" && ins.args.len == 2 && ins.ty == ir.IrTy.TString => {
+          match str_list1.get(ins.args[0]) {
+            .Some(s0) => {
+              let target = match show_arg.get(s0) { .Some(orig_v) => orig_v, .None => s0 }
+              ins = ir.Instr(ins.dst, ins.ty, .StringOp("show"), [target], ins.at)
+              changed = true
+            },
+            .None => unit
+          }
+        },
+        .FieldGet("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => match runes_src.get(ins.args[0]) {
+          .Some(s0) => {
+            ins = ir.Instr(ins.dst, ins.ty, .StringOp("rune_len"), [s0], ins.at)
+            changed = true
+          },
+          .None => unit
+        },
+        .CollectionOp("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => match runes_src.get(ins.args[0]) {
+          .Some(s0) => {
+            ins = ir.Instr(ins.dst, ins.ty, .StringOp("rune_len"), [s0], ins.at)
+            changed = true
+          },
+          .None => unit
+        },
+        _ => unit
+      }
+      if is_single_def(defs, ins.dst) {
+        let mut args_single = true
+        ins.args.for_each(a => if !is_single_def(defs, a) { args_single = false })
+        if args_single {
+          match ins.op {
+            .ClosureMake(cname) => ignore(closures.insert(ins.dst, (cname, ins.args))),
+            .EvidenceMake(ename) if ename == "$Show" && ins.args.len == 0 => ignore(show_evs.insert(ins.dst)),
+            .StringOp("show") if ins.args.len == 1 && is_builtin_show_ty(st, ins.args[0]) =>
+              ignore(show_arg.insert(ins.dst, ins.args[0])),
+            .ListMake if ins.args.len == 1 && ins.ty == ir.IrTy.TList(.TString) && slot_is_in(st, ins.args[0], .TString) =>
+              ignore(str_list1.insert(ins.dst, ins.args[0])),
+            .StringOp("runes") if ins.args.len == 1 && slot_is_in(st, ins.args[0], .TString) =>
+              ignore(runes_src.insert(ins.dst, ins.args[0])),
+            _ => unit
+          }
+        }
+      }
+      dcode.push(ins)
+    })
+    pass1_blocks.push(ir.Block(b.label, b.params, dcode.snapshot(), b.term))
+  })
+  if !changed { return f }
+  let f1 = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, pass1_blocks.snapshot(), f.self_tail)
+  let used = collect_all_used_slots(f1)
+  let final_blocks = f1.blocks.map(b => {
+    let pcode = List[ir.Instr].build { out =>
+      b.code.for_each(ins => {
+        if used.contains(ins.dst) || !is_single_def(defs, ins.dst) || !is_peephole_removable(ins.op) {
+          out.push(ins)
+        }
+      })
+    }
+    ir.Block(b.label, b.params, pcode, b.term)
+  })
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, final_blocks, f.self_tail)
+}
+
+pub fn peephole_funcs(funcs: List[ir.Func], ctfe: Set[String], debug: Bool) -> List[ir.Func] / Mut {
+  if debug { return funcs }
+  funcs.map(f => if ctfe.contains(f.name) { f } else { peephole_func(f) })
+}
+
+// ---- Typed `fastcc` Pure Scalar & Transactional Nursery Companion Planning & Emission ----
+
+fn fast_alloc_args_ok(st: Map[Int, ir.IrTy], args: List[Int]) -> Bool / {} {
+  if args.len > 29 { return false }
+  let mut ok = true
+  args.for_each(s => match st.get(s) {
+    .Some(t) => if !((is_fast_param(t) && !simd.is_simd_ty(t)) || t == ir.IrTy.TUnit || t == ir.IrTy.TNever) { ok = false },
+    .None => ok = false
+  })
+  ok
+}
 
 fn fast_ref_read_ok(st: Map[Int, ir.IrTy], schema_fields: Map[(String, String), Int], ins: ir.Instr) -> Bool / {} = match ins.op {
   .StringOp("byte_at") => ins.args.len == 2 && ins.ty == ir.IrTy.TInt &&
@@ -584,19 +784,26 @@ fn fast_ref_read_ok(st: Map[Int, ir.IrTy], schema_fields: Map[(String, String), 
       .Some(.TList(.TFloat)) => ins.ty == ir.IrTy.TFloat,
       _ => false
     },
-  .FieldGet(field) => ins.args.len == 1 && is_fast_scalar(ins.ty) && !simd.is_simd_ty(ins.ty) &&
+  .FieldGet("len") => ins.args.len == 1 && ins.ty == ir.IrTy.TInt &&
+    (slot_is_in(st, ins.args[0], .TBytes) || match st.get(ins.args[0]) { .Some(.TList(_)) => true, _ => false }),
+  .FieldGet(field) => ins.args.len == 1 && is_fast_param(ins.ty) && !simd.is_simd_ty(ins.ty) &&
     match st.get(ins.args[0]) {
       .Some(.TNominal(sname, _)) => schema_fields.contains((sname, field)),
       _ => false
     },
+  .TupleGet(idx) => idx >= 0 && ins.args.len == 1 && is_fast_param(ins.ty) && !simd.is_simd_ty(ins.ty) &&
+    match st.get(ins.args[0]) {
+      .Some(.TTuple(_)) => true,
+      _ => false
+    },
   .TagIs(_) => ins.args.len == 1 && ins.ty == ir.IrTy.TBool &&
     match st.get(ins.args[0]) {
-      .Some(.TNominal(_, _)) => true,
+      .Some(t) => is_fast_variant_ty(t),
       _ => false
     },
   .Payload(idx) => idx >= 0 && ins.args.len == 1 && is_fast_param(ins.ty) && !simd.is_simd_ty(ins.ty) &&
     match st.get(ins.args[0]) {
-      .Some(.TNominal(_, _)) => true,
+      .Some(t) => is_fast_variant_ty(t),
       _ => false
     },
   _ => false
@@ -607,7 +814,7 @@ fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.Ir
                   const_lits: Map[String, ir.Literal],
                   schema_fields: Map[(String, String), Int]) -> Bool / {} {
   if ctfe.contains(f.name) || !is_pure_fn(f) { return false }
-  if !is_fast_scalar(f.ret) { return false }
+  if !is_fast_param(f.ret) { return false }
   let mut p_ok = true
   f.params.for_each(p => if !is_fast_param(p) { p_ok = false })
   if !p_ok { return false }
@@ -628,24 +835,37 @@ fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.Ir
       .CollectionOp(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .Index => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .FieldGet(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
+      .TupleGet(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .TagIs(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .Payload(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
+      .TupleMake => if !is_fast_ref_param(ins.ty) || !fast_alloc_args_ok(st, ins.args) { ok = false },
+      .Variant(_, _) => if !is_fast_ref_param(ins.ty) || !fast_alloc_args_ok(st, ins.args) { ok = false },
       .CellNew => if !local_cells.contains(ins.dst) { ok = false },
       .CellGet => if !(ins.args.len == 1 && local_cells.contains(ins.args[0])) { ok = false },
       .CellSet => if !(ins.args.len == 2 && local_cells.contains(ins.args[0])) { ok = false },
-      .CallDirect(callee) => if !unit_names.contains(callee) || !is_fast_scalar(ins.ty) { ok = false },
+      .CallDirect(callee) => if !unit_names.contains(callee) || !is_fast_param(ins.ty) { ok = false },
       _ => ok = false
     })
     match b.term {
       .Goto(_) => unit, .Branch(_, _, _) => unit, .Return(_) => unit,
       .TailSelf(_) => unit, .Unreachable => unit,
       .SwitchTag(v, _, _) => match st.get(v) {
-        .Some(.TNominal(_, _)) => unit,
+        .Some(t) if is_fast_variant_ty(t) => unit,
         _ => ok = false
       }
     }
   })
   ok
+}
+
+fn func_own_allocates(f: ir.Func) -> Bool / {} {
+  let mut a = false
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .Variant(_, _) => a = true,
+    .TupleMake => a = true,
+    _ => unit
+  }))
+  a
 }
 
 fn known_shift_ok(known_ints: MutMap[Int, Int], slot: Int) -> Bool / {} = match known_ints.get(slot) {
@@ -696,8 +916,11 @@ fn fast_can_deopt(f: ir.Func, st: Map[Int, ir.IrTy], const_lits: Map[String, ir.
         .CollectionOp(_) => deopts = true,
         .Index => deopts = true,
         .FieldGet(_) => deopts = true,
+        .TupleGet(_) => deopts = true,
         .TagIs(_) => deopts = true,
         .Payload(_) => deopts = true,
+        .TupleMake => deopts = true,
+        .Variant(_, _) => deopts = true,
         .CallDirect(callee) => match verified_info.get(callee) {
           .Some(ci) => if ci.can_deopt { deopts = true },
           .None => deopts = true
@@ -752,6 +975,7 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
         let mut max_child_dag = 0
         let mut max_child_stack = 0
         let mut is_self_rec = false
+        let mut child_alloc = false
         f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
           .CallDirect(callee) => {
             if callee == f.name {
@@ -768,6 +992,7 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
                   } else {
                     if cd > max_child_dag { max_child_dag = cd }
                     if cinfo.max_depth > max_child_stack { max_child_stack = cinfo.max_depth }
+                    if cinfo.allocates { child_alloc = true }
                   }
                 },
                 _ => all_callees_ok = false
@@ -779,11 +1004,12 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
         if all_callees_ok && max_child_dag + 1 <= max_fast_dag_depth {
           let dag_depth = max_child_dag + 1
           let stack_depth = max_child_stack + (if is_self_rec { max_fast_rec_depth } else { 1 })
-          let can_deopt = fast_can_deopt(f, st, const_lits, verified_info, is_self_rec)
+          let allocates = func_own_allocates(f) || child_alloc
+          let can_deopt = allocates || is_fast_ref_param(f.ret) || fast_can_deopt(f, st, const_lits, verified_info, is_self_rec)
           let ir_sz = func_ir_size(f)
           let has_loop = func_has_loop(f)
           ignore(verified_dag.insert(f.name, dag_depth))
-          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, ir_sz, has_loop, is_self_rec)))
+          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, ir_sz, has_loop, is_self_rec, allocates)))
           progress = true
         }
       }
@@ -978,6 +1204,8 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
   let mut max_fast_d = 0
   let mut fast_calls = 0
   let mut has_direct_call = false
+  let mut has_indirect_call = false
+  let mut calls_self = false
   let mut scalar_ops = 0
   let mut rt_box_ops = 0
   let mut bi = 0
@@ -987,7 +1215,15 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
     let mut ii = 0
     while ii < b.code.len {
       let ins = b.code[ii]
-      match ins.op { .CallDirect(_) => has_direct_call = true, _ => unit }
+      match ins.op {
+        .CallDirect(callee) => {
+          has_direct_call = true
+          if callee == f.name { calls_self = true }
+        },
+        .CallIndirect => has_indirect_call = true,
+        .CallWitness(_) => has_indirect_call = true,
+        _ => unit
+      }
       if resume_pcs.contains((bi, ii)) && instr_may_suspend(st, false, fast_fns, ins) {
         ignore(unbox_suspends.insert((bi, ii)))
       }
@@ -1011,8 +1247,16 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
             .CellNew => local_cells.contains(ins.dst),
             .CellGet => ins.args.len == 1 && local_cells.contains(ins.args[0]),
             .CellSet => ins.args.len == 2 && local_cells.contains(ins.args[0]),
-            .FieldGet(_) => ins.args.len == 1 && match st.get(ins.args[0]) { .Some(.TNominal(_, _)) => true, _ => false },
+            .FieldGet(fld) => ins.args.len == 1 && (match st.get(ins.args[0]) {
+              .Some(.TNominal(_, _)) => true,
+              .Some(.TBytes) => fld == "len",
+              .Some(.TList(_)) => fld == "len",
+              .Some(.TMutList(_)) => fld == "len",
+              _ => false
+            }),
             .FieldSet(_) => ins.args.len == 2 && match st.get(ins.args[0]) { .Some(.TNominal(_, _)) => true, _ => false },
+            .TupleMake => ins.args.len <= 29,
+            .Variant(_, _) => ins.args.len <= 29,
             .Payload(idx) => idx >= 0 && ins.args.len == 1 && !simd.is_simd_ty(ins.ty),
             .TagIs(_) => ins.args.len == 1,
             .StringOp(op) => (op == "byte_at" && ins.args.len == 2) || (op == "len" && ins.args.len == 1),
@@ -1063,12 +1307,95 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
   let has_loop = func_has_loop(f)
   let want_companion =
     fast_calls >= 2 ||
+    (calls_self && (scalar_ops >= 3 || local_cell_list.len > 0)) ||
     (has_loop && (fast_calls > 0 || ((local_cell_list.len > 0 || scalar_ops >= 6) && scalar_ops >= rt_box_ops))) ||
+    (has_direct_call && !has_indirect_call && scalar_ops >= 6 && scalar_ops >= rt_box_ops) ||
     (local_cell_list.len >= 2 && scalar_ops >= rt_box_ops * 2)
   if !want_companion {
     return UnboxPlan(.NoUnbox, [], empty_set, local_cells, local_cell_list, empty_set, false)
   }
   UnboxPlan(.CompanionUnbox(max_fast_d), alloc_scalars, alloc_scalar_set, local_cells, local_cell_list, used_slots, has_susp)
+}
+
+pub fn is_unbox_sync_call(st: Map[Int, ir.IrTy], ctfe_reachable: Bool,
+                          unbox_callees: Map[String, UnboxCalleeInfo], ins: ir.Instr) -> Option[UnboxCalleeInfo] / {} = match ins.op {
+  .CallDirect(name) if !ctfe_reachable => match unbox_callees.get(name) {
+    .Some(uci) if ins.args.len == uci.param_tys.len && ins.ty == uci.ret_ty => {
+      let mut ok = true
+      let mut i = 0
+      while i < ins.args.len {
+        let pty = uci.param_tys[i]
+        if is_fast_scalar(pty) && !slot_fits_scalar(st, ins.args[i], pty) {
+          ok = false
+        }
+        i = i + 1
+      }
+      if ok { .Some(uci) } else { .None }
+    },
+    _ => .None
+  },
+  _ => .None
+}
+
+pub fn plan_unbox_callees(funcs: List[ir.Func], ctfe: Set[String],
+                          fast_fns: Map[String, FastFnInfo],
+                          const_lits: Map[String, ir.Literal],
+                          step_syms: Option[Map[String, String]],
+                          slot_count_fn: fn(ir.Func) -> Int / {}) -> Map[String, UnboxCalleeInfo] / Mut {
+  Map[String, UnboxCalleeInfo].build { out =>
+    let mut i = 0
+    while i < funcs.len {
+      let f = funcs[i]
+      let is_ctfe = ctfe.contains(f.name)
+      let mut has_simd = simd.is_simd_ty(f.ret)
+      f.params.for_each(p => if simd.is_simd_ty(p) { has_simd = true })
+      if !is_ctfe && !has_simd {
+        let st = slot_types(f)
+        let (resume_pcs, _) = plan_resume_pcs(f, st, false)
+        let plan = plan_func_unbox(f, st, false, false, fast_fns, const_lits, resume_pcs)
+        match plan.mode {
+          .NoUnbox => unit,
+          _ => {
+            let (is_companion, max_fd) = match plan.mode {
+              .CompanionUnbox(d) => (true, d),
+              _ => (false, 0)
+            }
+            let mut entry_pc = -1
+            let mut pslots: List[Int] = []
+            let mut ptypes: List[ir.IrTy] = []
+            let mut bi = 0
+            while bi < f.blocks.len {
+              let b = f.blocks[bi]
+              if b.label == f.entry {
+                entry_pc = bi
+                pslots = b.params.map(p => p.0)
+                ptypes = b.params.map(p => p.1)
+              }
+              bi = bi + 1
+            }
+            let step_opt: Option[String] = match step_syms {
+              .None => .Some("keel_fn_${i}"),
+              .Some(sm) => sm.get(f.name)
+            }
+            match step_opt {
+              .Some(ssym) if entry_pc >= 0 && ptypes.len == f.params.len => {
+                let mut p_no_simd = true
+                ptypes.for_each(pt => if simd.is_simd_ty(pt) { p_no_simd = false })
+                if p_no_simd {
+                  let usym = if is_companion { "keel_unbox_${i}" } else { ssym }
+                  ignore(out.insert(f.name, UnboxCalleeInfo(
+                    usym, ssym, is_companion, pslots, ptypes, f.ret, slot_count_fn(f), entry_pc, max_fd
+                  )))
+                }
+              },
+              _ => unit
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
 }
 
 // ---- Typed `fastcc` Pure Scalar Companion Emitter ----
@@ -1178,6 +1505,49 @@ fn emit_fast_kind_guard(c: FastCtx, obj: String, want_kind: Int) -> Unit / Mut {
   c.body.push("  %fkp.${k} = getelementptr inbounds %KeelObjHdr, ptr ${obj}, i32 0, i32 0\n  %fkv.${k} = load i8, ptr %fkp.${k}, align 1\n  %fko.${k} = icmp eq i8 %fkv.${k}, ${want_kind}\n  br i1 %fko.${k}, label %fok.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fok.${k}:\n")
 }
 
+fn emit_fast_val_words(c: FastCtx, regs: MutMap[Int, String], slot: Int) -> (String, String) / Mut {
+  let aty = match c.st.get(slot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+  if aty == ir.IrTy.TUnit || aty == ir.IrTy.TNever {
+    return ("${abi.val_unit}", "0")
+  }
+  if is_fast_ref_param(aty) {
+    let p = fast_read(c, regs, slot, aty)
+    let k = fast_fresh(c)
+    c.body.push("  %fann.${k} = icmp ne ptr ${p}, null\n  br i1 %fann.${k}, label %faok.${k}, label %fadeopt.${k}\nfadeopt.${k}:\n${fast_deopt_ret(c)}faok.${k}:\n  %fapi.${k} = ptrtoint ptr ${p} to i64\n")
+    return ("${abi.val_obj}", "%fapi.${k}")
+  }
+  match aty {
+    .TInt => ("${abi.val_int}", fast_read(c, regs, slot, .TInt)),
+    .TFloat => {
+      let fv = fast_read(c, regs, slot, .TFloat)
+      let k = fast_fresh(c)
+      c.body.push("  %fafb.${k} = bitcast double ${fv} to i64\n")
+      ("${abi.val_float}", "%fafb.${k}")
+    },
+    .TBool => {
+      let bv = fast_read(c, regs, slot, .TBool)
+      let k = fast_fresh(c)
+      c.body.push("  %fabb.${k} = zext i1 ${bv} to i64\n")
+      ("${abi.val_bool}", "%fabb.${k}")
+    },
+    .TRune => {
+      let rv = fast_read(c, regs, slot, .TRune)
+      let k = fast_fresh(c)
+      c.body.push("  %farb.${k} = zext i32 ${rv} to i64\n")
+      ("${abi.val_rune}", "%farb.${k}")
+    },
+    _ => panic("unexpected arg type in fast alloc")
+  }
+}
+
+fn emit_fast_nursery_alloc(c: FastCtx, kind: Int, aligned_size: Int) -> String / Mut {
+  let k = fast_fresh(c)
+  let ptr_align = c.ptr_bits / 8
+  let sz_ty = "i${c.ptr_bits}"
+  c.body.push("  %fnal.cp.${k} = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 0\n  %fnal.lp.${k} = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 1\n  %fnal.c.${k} = load ptr, ptr %fnal.cp.${k}, align ${ptr_align}\n  %fnal.l.${k} = load ptr, ptr %fnal.lp.${k}, align ${ptr_align}\n  %fnal.ci.${k} = ptrtoint ptr %fnal.c.${k} to ${sz_ty}\n  %fnal.li.${k} = ptrtoint ptr %fnal.l.${k} to ${sz_ty}\n  %fnal.rem.${k} = sub ${sz_ty} %fnal.li.${k}, %fnal.ci.${k}\n  %fnal.ok.${k} = icmp uge ${sz_ty} %fnal.rem.${k}, ${aligned_size}\n  br i1 %fnal.ok.${k}, label %fnal.go.${k}, label %fnal.deopt.${k}\nfnal.deopt.${k}:\n${fast_deopt_ret(c)}fnal.go.${k}:\n  %fnal.nx.${k} = getelementptr inbounds i8, ptr %fnal.c.${k}, ${sz_ty} ${aligned_size}\n  store ptr %fnal.nx.${k}, ptr %fnal.cp.${k}, align ${ptr_align}\n  store %KeelObjHdr { i8 ${kind}, i8 0, i16 0, i32 0, ${sz_ty} ${aligned_size}, ptr null }, ptr %fnal.c.${k}, align 8\n")
+  "%fnal.c.${k}"
+}
+
 pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Func, info: FastFnInfo,
                            fast_fns: Map[String, FastFnInfo],
                            const_lits: Map[String, ir.Literal],
@@ -1192,14 +1562,15 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
   let alloc_slots = collect_cross_block_slots(f, st, empty_susp, true)
   let alloc_set = Set[Int].build { s => alloc_slots.for_each(p => ignore(s.insert(p.0))) }
   let entry_params = match blks.get(f.entry) { .Some(ps) => ps, .None => panic("missing entry") }
-  let ret_llvm = llvm_ty(info.ret_ty)
-  let ret_zero = zero_lit(info.ret_ty)
+  let ret_llvm = fast_param_llvm_ty(info.ret_ty)
+  let ret_zero = fast_param_zero(info.ret_ty)
   let ptr_align = cfg.ptr_bits / 8
   let sz_ty = "i${cfg.ptr_bits}"
   let inline_attr = if info.is_self_rec { "" } else if !info.has_loop && info.ir_size <= alwaysinline_ir_limit { " alwaysinline" } else { " inlinehint" }
   let c = FastCtx(MutList[String].new(), blks, st, alloc_set, local_cells, cfg.ptr_bits, info.can_deopt, ret_llvm, ret_zero, 0)
   let body = c.body
   let p_decls = List[String].build { ps =>
+    if info.allocates { ps.push("ptr %rt") }
     let mut i = 0
     while i < entry_params.len {
       ps.push("${fast_param_llvm_ty(entry_params[i].1)} %fp.${i}")
@@ -1507,31 +1878,126 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
         },
         .FieldGet(field) => {
           let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing field recv type") }
-          let sname = match recv_ty { .TNominal(n, _) => n, _ => panic("expected nominal") }
-          let fidx = match schema_fields.get((sname, field)) { .Some(i) => i, .None => panic("missing schema field") }
-          let obj = fast_read(c, regs, a[0], recv_ty)
-          let k = fast_fresh(c)
-          body.push("  %ffnn.${k} = icmp ne ptr ${obj}, null\n  br i1 %ffnn.${k}, label %ffk.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}ffk.${k}:\n")
-          body.push("  %ffkp.${k} = getelementptr inbounds %KeelObjHdr, ptr ${obj}, i32 0, i32 0\n  %ffkv.${k} = load i8, ptr %ffkp.${k}, align 1\n  %ffkr.${k} = icmp eq i8 %ffkv.${k}, ${abi.obj_record}\n  %ffkc.${k} = icmp eq i8 %ffkv.${k}, ${abi.obj_class}\n  %ffko.${k} = or i1 %ffkr.${k}, %ffkc.${k}\n  br i1 %ffko.${k}, label %fflen.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fflen.${k}:\n")
-          body.push("  %fflp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 2\n  %ffln.${k} = load ${sz_ty}, ptr %fflp.${k}, align ${ptr_align}\n  %ffok.${k} = icmp ugt ${sz_ty} %ffln.${k}, ${fidx}\n  br i1 %ffok.${k}, label %ffld.${k}, label %fdeopt3.${k}\nfdeopt3.${k}:\n${fast_deopt_ret(c)}ffld.${k}:\n")
-          body.push("  %fftp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 0\n  %fftg.${k} = load i64, ptr %fftp.${k}, align 8\n  %ffto.${k} = icmp eq i64 %fftg.${k}, ${scalar_tag(ins.ty)}\n  br i1 %ffto.${k}, label %ffval.${k}, label %fdeopt4.${k}\nfdeopt4.${k}:\n${fast_deopt_ret(c)}ffval.${k}:\n")
-          body.push("  %ffvp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 1\n  %ffraw.${k} = load i64, ptr %ffvp.${k}, align 8\n")
-          match ins.ty {
-            .TInt => fast_bind(c, regs, dst, .TInt, "%ffraw.${k}"),
-            .TFloat => {
-              body.push("  %fff.${k} = bitcast i64 %ffraw.${k} to double\n")
-              fast_bind(c, regs, dst, .TFloat, "%fff.${k}")
+          match recv_ty {
+            .TBytes if field == "len" => {
+              let obj = fast_read(c, regs, a[0], .TBytes)
+              emit_fast_kind_guard(c, obj, abi.obj_bytes)
+              let k = fast_fresh(c)
+              body.push("  %fblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %fbl.${k} = load ${sz_ty}, ptr %fblp.${k}, align ${ptr_align}\n")
+              let len64 = if cfg.ptr_bits == 64 { "%fbl.${k}" } else {
+                body.push("  %fbl64.${k} = zext i32 %fbl.${k} to i64\n")
+                "%fbl64.${k}"
+              }
+              fast_bind(c, regs, dst, .TInt, len64)
             },
-            .TBool => {
-              body.push("  %ffb.${k} = icmp ne i64 %ffraw.${k}, 0\n")
-              fast_bind(c, regs, dst, .TBool, "%ffb.${k}")
+            .TList(_) if field == "len" => {
+              let obj = fast_read(c, regs, a[0], recv_ty)
+              emit_fast_kind_guard(c, obj, abi.obj_list)
+              let k = fast_fresh(c)
+              body.push("  %fllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %fll.${k} = load ${sz_ty}, ptr %fllp.${k}, align ${ptr_align}\n")
+              let len64 = if cfg.ptr_bits == 64 { "%fll.${k}" } else {
+                body.push("  %fll64.${k} = zext i32 %fll.${k} to i64\n")
+                "%fll64.${k}"
+              }
+              fast_bind(c, regs, dst, .TInt, len64)
             },
-            .TRune => {
-              body.push("  %ffr.${k} = trunc i64 %ffraw.${k} to i32\n")
-              fast_bind(c, regs, dst, .TRune, "%ffr.${k}")
+            .TNominal(sname, _) => {
+              let fidx = match schema_fields.get((sname, field)) { .Some(i) => i, .None => panic("missing schema field") }
+              let obj = fast_read(c, regs, a[0], recv_ty)
+              let k = fast_fresh(c)
+              body.push("  %ffnn.${k} = icmp ne ptr ${obj}, null\n  br i1 %ffnn.${k}, label %ffk.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}ffk.${k}:\n")
+              body.push("  %ffkp.${k} = getelementptr inbounds %KeelObjHdr, ptr ${obj}, i32 0, i32 0\n  %ffkv.${k} = load i8, ptr %ffkp.${k}, align 1\n  %ffkr.${k} = icmp eq i8 %ffkv.${k}, ${abi.obj_record}\n  %ffkc.${k} = icmp eq i8 %ffkv.${k}, ${abi.obj_class}\n  %ffko.${k} = or i1 %ffkr.${k}, %ffkc.${k}\n  br i1 %ffko.${k}, label %fflen.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fflen.${k}:\n")
+              body.push("  %fflp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 2\n  %ffln.${k} = load ${sz_ty}, ptr %fflp.${k}, align ${ptr_align}\n  %ffok.${k} = icmp ugt ${sz_ty} %ffln.${k}, ${fidx}\n  br i1 %ffok.${k}, label %ffld.${k}, label %fdeopt3.${k}\nfdeopt3.${k}:\n${fast_deopt_ret(c)}ffld.${k}:\n")
+              let want_tag = if is_fast_ref_param(ins.ty) { abi.val_obj } else { scalar_tag(ins.ty) }
+              body.push("  %fftp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 0\n  %fftg.${k} = load i64, ptr %fftp.${k}, align 8\n  %ffto.${k} = icmp eq i64 %fftg.${k}, ${want_tag}\n  br i1 %ffto.${k}, label %ffval.${k}, label %fdeopt4.${k}\nfdeopt4.${k}:\n${fast_deopt_ret(c)}ffval.${k}:\n")
+              body.push("  %ffvp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 1\n  %ffraw.${k} = load i64, ptr %ffvp.${k}, align 8\n")
+              if is_fast_ref_param(ins.ty) {
+                body.push("  %ffrnn.${k} = icmp ne i64 %ffraw.${k}, 0\n  br i1 %ffrnn.${k}, label %ffrok.${k}, label %fdeopt5.${k}\nfdeopt5.${k}:\n${fast_deopt_ret(c)}ffrok.${k}:\n  %ffptr.${k} = inttoptr i64 %ffraw.${k} to ptr\n")
+                fast_bind(c, regs, dst, ins.ty, "%ffptr.${k}")
+              } else {
+                match ins.ty {
+                  .TInt => fast_bind(c, regs, dst, .TInt, "%ffraw.${k}"),
+                  .TFloat => {
+                    body.push("  %fff.${k} = bitcast i64 %ffraw.${k} to double\n")
+                    fast_bind(c, regs, dst, .TFloat, "%fff.${k}")
+                  },
+                  .TBool => {
+                    body.push("  %ffb.${k} = icmp ne i64 %ffraw.${k}, 0\n")
+                    fast_bind(c, regs, dst, .TBool, "%ffb.${k}")
+                  },
+                  .TRune => {
+                    body.push("  %ffr.${k} = trunc i64 %ffraw.${k} to i32\n")
+                    fast_bind(c, regs, dst, .TRune, "%ffr.${k}")
+                  },
+                  _ => panic("unexpected scalar field type")
+                }
+              }
             },
-            _ => panic("unexpected scalar field type")
+            _ => panic("expected nominal")
           }
+        },
+        .TupleGet(idx) => {
+          let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing tuple_get recv type") }
+          let obj = fast_read(c, regs, a[0], recv_ty)
+          emit_fast_kind_guard(c, obj, abi.obj_tuple)
+          let k = fast_fresh(c)
+          body.push("  %ftg.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1\n  %ftg.ln.${k} = load ${sz_ty}, ptr %ftg.lp.${k}, align ${ptr_align}\n  %ftg.in.${k} = icmp ugt ${sz_ty} %ftg.ln.${k}, ${idx}\n  br i1 %ftg.in.${k}, label %ftg.tg.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}ftg.tg.${k}:\n")
+          let want_tag = if is_fast_ref_param(ins.ty) { abi.val_obj } else { scalar_tag(ins.ty) }
+          body.push("  %ftg.tp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${idx}, i32 0\n  %ftg.tv.${k} = load i64, ptr %ftg.tp.${k}, align 8\n  %ftg.to.${k} = icmp eq i64 %ftg.tv.${k}, ${want_tag}\n  br i1 %ftg.to.${k}, label %ftg.val.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}ftg.val.${k}:\n")
+          body.push("  %ftg.vp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${idx}, i32 1\n  %ftg.rw.${k} = load i64, ptr %ftg.vp.${k}, align 8\n")
+          if is_fast_ref_param(ins.ty) {
+            body.push("  %ftg.nn.${k} = icmp ne i64 %ftg.rw.${k}, 0\n  br i1 %ftg.nn.${k}, label %ftg.rok.${k}, label %fdeopt3.${k}\nfdeopt3.${k}:\n${fast_deopt_ret(c)}ftg.rok.${k}:\n  %ftg.ptr.${k} = inttoptr i64 %ftg.rw.${k} to ptr\n")
+            fast_bind(c, regs, dst, ins.ty, "%ftg.ptr.${k}")
+          } else {
+            match ins.ty {
+              .TInt => fast_bind(c, regs, dst, .TInt, "%ftg.rw.${k}"),
+              .TFloat => {
+                body.push("  %ftg.fv.${k} = bitcast i64 %ftg.rw.${k} to double\n")
+                fast_bind(c, regs, dst, .TFloat, "%ftg.fv.${k}")
+              },
+              .TBool => {
+                body.push("  %ftg.bv.${k} = icmp ne i64 %ftg.rw.${k}, 0\n")
+                fast_bind(c, regs, dst, .TBool, "%ftg.bv.${k}")
+              },
+              .TRune => {
+                body.push("  %ftg.rv.${k} = trunc i64 %ftg.rw.${k} to i32\n")
+                fast_bind(c, regs, dst, .TRune, "%ftg.rv.${k}")
+              },
+              _ => panic("unexpected scalar tuple_get type")
+            }
+          }
+        },
+        .TupleMake => {
+          let words = a.map(s => emit_fast_val_words(c, regs, s))
+          let hdr_bytes = if cfg.ptr_bits == 64 { 32 } else { 24 }
+          let sz = hdr_bytes + a.len * 16
+          let obj = emit_fast_nursery_alloc(c, abi.obj_tuple, sz)
+          let k = fast_fresh(c)
+          body.push("  %ftm.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1\n  store ${sz_ty} ${a.len}, ptr %ftm.lp.${k}, align ${ptr_align}\n")
+          let mut j = 0
+          while j < words.len {
+            let (tg, bw) = words[j]
+            body.push("  %ftm.tp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 0\n  store i64 ${tg}, ptr %ftm.tp.${k}.${j}, align 8\n  %ftm.vp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 1\n  store i64 ${bw}, ptr %ftm.vp.${k}.${j}, align 8\n")
+            j = j + 1
+          }
+          fast_bind(c, regs, dst, ins.ty, obj)
+        },
+        .Variant(owner, tag) => {
+          let words = a.map(s => emit_fast_val_words(c, regs, s))
+          let hdr_bytes = if cfg.ptr_bits == 64 { 48 } else { 32 }
+          let sz = hdr_bytes + a.len * 16
+          let owner_sym = intern_str(owner)
+          let tag_sym = intern_str(tag)
+          let obj = emit_fast_nursery_alloc(c, abi.obj_variant, sz)
+          let k = fast_fresh(c)
+          body.push("  %fvm.op.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %fvm.op.${k}, align ${ptr_align}\n  %fvm.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2\n  store ptr ${tag_sym}, ptr %fvm.tp.${k}, align ${ptr_align}\n  %fvm.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 3\n  store ${sz_ty} ${a.len}, ptr %fvm.lp.${k}, align ${ptr_align}\n")
+          let mut j = 0
+          while j < words.len {
+            let (tg, bw) = words[j]
+            body.push("  %fvm.itp.${k}.${j} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${j}, i32 0\n  store i64 ${tg}, ptr %fvm.itp.${k}.${j}, align 8\n  %fvm.ivp.${k}.${j} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${j}, i32 1\n  store i64 ${bw}, ptr %fvm.ivp.${k}.${j}, align 8\n")
+            j = j + 1
+          }
+          fast_bind(c, regs, dst, ins.ty, obj)
         },
         .TagIs(tag) => {
           let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing tag_is recv type") }
@@ -1554,7 +2020,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
           body.push("  %fpl.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 0\n  %fpl.tv.${k} = load i64, ptr %fpl.tp.${k}, align 8\n  %fpl.to.${k} = icmp eq i64 %fpl.tv.${k}, ${want_tag}\n  br i1 %fpl.to.${k}, label %fpl.val.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fpl.val.${k}:\n")
           body.push("  %fpl.vp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 1\n  %fpl.rw.${k} = load i64, ptr %fpl.vp.${k}, align 8\n")
           if is_fast_ref_param(ins.ty) {
-            body.push("  %fpl.ptr.${k} = inttoptr i64 %fpl.rw.${k} to ptr\n")
+            body.push("  %fpl.nn.${k} = icmp ne i64 %fpl.rw.${k}, 0\n  br i1 %fpl.nn.${k}, label %fpl.rok.${k}, label %fdeopt3.${k}\nfdeopt3.${k}:\n${fast_deopt_ret(c)}fpl.rok.${k}:\n  %fpl.ptr.${k} = inttoptr i64 %fpl.rw.${k} to ptr\n")
             fast_bind(c, regs, dst, ins.ty, "%fpl.ptr.${k}")
           } else {
             match ins.ty {
@@ -1579,6 +2045,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
           let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee ${callee}") }
           let k = fast_fresh(c)
           let cargs = List[String].build { ca =>
+            if cinfo.allocates { ca.push("ptr %rt") }
             let mut i = 0
             while i < a.len {
               let pty = cinfo.param_tys[i]
@@ -1594,7 +2061,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               }
             }
           }
-          let cret = llvm_ty(cinfo.ret_ty)
+          let cret = fast_param_llvm_ty(cinfo.ret_ty)
           if cinfo.can_deopt {
             body.push("  %fc.${k} = call fastcc { i32, ${cret} } @${cinfo.symbol}(${cargs.join(", ")})\n  %fcs.${k} = extractvalue { i32, ${cret} } %fc.${k}, 0\n  %fco.${k} = icmp eq i32 %fcs.${k}, 0\n  br i1 %fco.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fok.${k}:\n  %fcv.${k} = extractvalue { i32, ${cret} } %fc.${k}, 1\n")
           } else {
@@ -1636,6 +2103,9 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
       .Return(v) => {
         let rv = fast_read(c, regs, v, info.ret_ty)
         let k = fast_fresh(c)
+        if is_fast_ref_param(info.ret_ty) {
+          body.push("  %frnn.${k} = icmp ne ptr ${rv}, null\n  br i1 %frnn.${k}, label %frok.${k}, label %frdeopt.${k}\nfrdeopt.${k}:\n${fast_deopt_ret(c)}frok.${k}:\n")
+        }
         body.push("  %fret.${k} = insertvalue { i32, ${ret_llvm} } { i32 0, ${ret_llvm} ${ret_zero} }, ${ret_llvm} ${rv}, 1\n  ret { i32, ${ret_llvm} } %fret.${k}\n")
       },
       .TailSelf(args) => emit_fast_edge(c, regs, ir.Edge(f.entry, args)),

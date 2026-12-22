@@ -1018,6 +1018,12 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
 void keel_frame_free_rt(KeelRt *rt, KeelFrame *f);
 void keel_frame_pool_destroy(KeelRt *rt);
 int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth);
+KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
+                                int32_t slot_count, int32_t entry_pc,
+                                KeelStepFn step_fn, int32_t span_id,
+                                int32_t max_fast_depth);
+int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
+                            int32_t st, int32_t resume_dst, int32_t next_pc);
 void keel_task_push_frame(KeelObjTask *task, KeelFrame *f);
 int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                             const KeelVal *arg_vals, int32_t argc,

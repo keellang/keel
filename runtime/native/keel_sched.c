@@ -191,15 +191,17 @@ static char *format_owner_method(const char *owner, const char *method,
  * Frame & Guard Stack Management
  * ============================================================================ */
 
-static int32_t frame_pool_bucket_for(int32_t slot_count, size_t *cap_slots_out) {
-    static const size_t k_caps[6] = { 8, 16, 32, 64, 128, 256 };
+static inline int32_t frame_pool_bucket_for(int32_t slot_count, size_t *cap_slots_out) {
     size_t sc = (slot_count > 0) ? (size_t)slot_count : 0;
-    for (int32_t i = 0; i < 6; i++) {
-        if (sc <= k_caps[i]) {
-            *cap_slots_out = k_caps[i];
-            return i;
-        }
+    if (sc <= 32) {
+        if (sc <= 8)  { *cap_slots_out = 8;  return 0; }
+        if (sc <= 16) { *cap_slots_out = 16; return 1; }
+        *cap_slots_out = 32;
+        return 2;
     }
+    if (sc <= 64)  { *cap_slots_out = 64;  return 3; }
+    if (sc <= 128) { *cap_slots_out = 128; return 4; }
+    if (sc <= 256) { *cap_slots_out = 256; return 5; }
     *cap_slots_out = sc;
     return -1;
 }
@@ -286,7 +288,9 @@ void keel_frame_free_rt(KeelRt *rt, KeelFrame *f) {
     /* INV-062: a frame pop releases every scoped object allocated since its push
      * in the same task run (epoch-checked, so a foreign or pre-suspension frame
      * never rewinds below a live handle). */
-    if (rt) keel_stack_arena_rewind(rt, f->arena_mark, f->arena_epoch);
+    if (rt && f->arena_mark < rt->stack_arena_used) {
+        keel_stack_arena_rewind(rt, f->arena_mark, f->arena_epoch);
+    }
     if (f->guards) {
         free(f->guards);
         f->guards = NULL;
@@ -321,6 +325,101 @@ int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_
     if (rt->prof != NULL || rt->ctfe_budget != NULL) return 0;
     if (max_dag_depth < 0 || frame->depth > rt->max_call_depth - max_dag_depth) return 0;
     return 1;
+}
+
+KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
+                                int32_t slot_count, int32_t entry_pc,
+                                KeelStepFn step_fn, int32_t span_id,
+                                int32_t max_fast_depth) {
+    if (!rt || !caller || rt->prof != NULL || rt->ctfe_budget != NULL || rt->has_fatal) return NULL;
+    KeelObjTask *task = rt->current_task;
+    if (!task || task->pending_panic || task->pending_cancel || caller->kind != KEEL_FRAME_LLVM) return NULL;
+    int32_t call_depth = caller->depth + 1;
+    uint32_t sd = rt->sync_call_depth;
+    if (max_fast_depth < 0 || call_depth > rt->max_call_depth - max_fast_depth || sd >= 48u || rt->sync_stack_base == 0) return NULL;
+    if ((sd & 7u) == 0u) {
+        volatile uint8_t stack_probe = 0;
+        uintptr_t sp = (uintptr_t)&stack_probe;
+        uintptr_t stack_used = (sp > rt->sync_stack_base) ? (sp - rt->sync_stack_base) : (rt->sync_stack_base - sp);
+        if (stack_used >= (192u * 1024u)) return NULL;
+    }
+    size_t sc = (slot_count > 0) ? (size_t)slot_count : 0;
+    size_t cap_slots = sc;
+    int32_t b = frame_pool_bucket_for(slot_count, &cap_slots);
+    size_t hdr_bytes = (sizeof(KeelFrame) + 15u) & ~(size_t)15u;
+    KeelFrame *f = NULL;
+    if (b >= 0 && rt->frame_pool[b] != NULL) {
+        f = rt->frame_pool[b];
+        rt->frame_pool[b] = f->parent;
+        rt->frame_pool_count[b]--;
+    } else {
+        if (cap_slots > (SIZE_MAX - hdr_bytes) / sizeof(KeelVal)) abort();
+        f = (KeelFrame *)malloc(hdr_bytes + cap_slots * sizeof(KeelVal));
+        if (!f) abort();
+    }
+    KeelVal *slots = sc > 0 ? (KeelVal *)((uint8_t *)f + hdr_bytes) : NULL;
+    if (sc > 0) memset(slots, 0, sc * sizeof(KeelVal));
+    f->hdr.pc = entry_pc;
+    f->hdr.slot_count = (int32_t)sc;
+    f->hdr.slots = slots;
+    f->hdr.result = keel_val_unit();
+    f->kind = KEEL_FRAME_LLVM;
+    f->fn_id = fn_id;
+    f->depth = call_depth;
+    f->last_span = span_id;
+    f->resume_dst = -1;
+    f->step_fn = step_fn;
+    f->parent = task->top_frame;
+    f->guards = NULL;
+    f->guard_count = 0;
+    f->guard_cap = 0;
+    f->unwinding_failure = NULL;
+    f->prof_started = 0;
+    f->prof_finalized = 0;
+    f->prof_stack_depth = 0;
+    f->pool_bucket = b;
+    f->arena_mark = rt->stack_arena_used;
+    f->arena_epoch = rt->stack_arena_epoch;
+    if (span_id >= 0) caller->last_span = span_id;
+    task->top_frame = f;
+    rt->sync_call_depth = sd + 1u;
+    if (rt->gc_stress_enabled && keel_rt_nursery_used(rt) > 0) {
+        keel_gc_minor(rt);
+    }
+    return f;
+}
+
+int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
+                            int32_t st, int32_t resume_dst, int32_t next_pc) {
+    rt->sync_call_depth--;
+    if (rt->has_fatal) return KEEL_STEP_PANICKED;
+    KeelObjTask *task = rt->current_task;
+    if (st == KEEL_STEP_DONE && task && task->top_frame == callee &&
+        !task->pending_panic && !task->pending_cancel) {
+        task->top_frame = callee->parent;
+        if (callee->arena_mark < rt->stack_arena_used) {
+            keel_stack_arena_rewind(rt, callee->arena_mark, callee->arena_epoch);
+        }
+        if (callee->guards) {
+            free(callee->guards);
+            callee->guards = NULL;
+            callee->guard_cap = 0;
+        }
+        int32_t b = callee->pool_bucket;
+        if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
+            callee->parent = rt->frame_pool[b];
+            rt->frame_pool[b] = callee;
+            rt->frame_pool_count[b]++;
+        } else {
+            free(callee);
+        }
+        return KEEL_OK;
+    }
+    if (caller) {
+        if (next_pc >= 0) caller->hdr.pc = next_pc;
+        caller->resume_dst = resume_dst;
+    }
+    return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
 }
 
 void keel_task_push_frame(KeelObjTask *task, KeelFrame *f) {
