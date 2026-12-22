@@ -12,7 +12,8 @@ pub record FastFnInfo(
   max_depth: Int,
   can_deopt: Bool,
   ir_size: Int,
-  has_loop: Bool
+  has_loop: Bool,
+  is_self_rec: Bool
 )
 
 pub enum UnboxMode {
@@ -32,6 +33,7 @@ pub record UnboxPlan(
 )
 
 const max_fast_dag_depth: Int = 16
+const max_fast_rec_depth: Int = 128
 const alwaysinline_ir_limit: Int = 40
 
 pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
@@ -490,11 +492,13 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
   .FieldGet(_) => true,
   .FieldSet(_) => true,
   .Index => ins.args.len == 2 && slot_is_in(st, ins.args[1], ir.IrTy.TInt),
+  .TupleMake => ins.args.len <= 29,
   .TupleGet(_) => true,
+  .Variant(_, _) => ins.args.len <= 29,
   .Payload(_) => true,
   .TagIs(_) => true,
   .RefEq => true,
-  .CellNew => local_cells.contains(ins.dst),
+  .CellNew => true,
   .CellGet => true,
   .CellSet => true,
   .CollectionOp(op) =>
@@ -503,6 +507,12 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
      match st.get(ins.args[0]) {
        .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
        .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[2], ir.IrTy.TFloat),
+       _ => false
+     }) ||
+    (op == "push" && ins.args.len == 2 &&
+     match st.get(ins.args[0]) {
+       .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[1], ir.IrTy.TInt),
+       .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[1], ir.IrTy.TFloat),
        _ => false
      }),
   .BuilderOp(op) =>
@@ -539,6 +549,12 @@ pub fn cold_span_for(st: Map[Int, ir.IrTy], fast_fns: Map[String, FastFnInfo], i
        .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
        .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[2], ir.IrTy.TFloat),
        _ => false
+     }) ||
+    (op == "push" && ins.args.len == 2 &&
+     match st.get(ins.args[0]) {
+       .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[1], ir.IrTy.TInt),
+       .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[1], ir.IrTy.TFloat),
+       _ => false
      }),
   .BuilderOp(op) =>
     op == "push_byte" && ins.args.len == 2 &&
@@ -573,6 +589,16 @@ fn fast_ref_read_ok(st: Map[Int, ir.IrTy], schema_fields: Map[(String, String), 
       .Some(.TNominal(sname, _)) => schema_fields.contains((sname, field)),
       _ => false
     },
+  .TagIs(_) => ins.args.len == 1 && ins.ty == ir.IrTy.TBool &&
+    match st.get(ins.args[0]) {
+      .Some(.TNominal(_, _)) => true,
+      _ => false
+    },
+  .Payload(idx) => idx >= 0 && ins.args.len == 1 && is_fast_param(ins.ty) && !simd.is_simd_ty(ins.ty) &&
+    match st.get(ins.args[0]) {
+      .Some(.TNominal(_, _)) => true,
+      _ => false
+    },
   _ => false
 }
 
@@ -602,6 +628,8 @@ fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.Ir
       .CollectionOp(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .Index => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .FieldGet(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
+      .TagIs(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
+      .Payload(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .CellNew => if !local_cells.contains(ins.dst) { ok = false },
       .CellGet => if !(ins.args.len == 1 && local_cells.contains(ins.args[0])) { ok = false },
       .CellSet => if !(ins.args.len == 2 && local_cells.contains(ins.args[0])) { ok = false },
@@ -611,7 +639,10 @@ fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.Ir
     match b.term {
       .Goto(_) => unit, .Branch(_, _, _) => unit, .Return(_) => unit,
       .TailSelf(_) => unit, .Unreachable => unit,
-      _ => ok = false
+      .SwitchTag(v, _, _) => match st.get(v) {
+        .Some(.TNominal(_, _)) => unit,
+        _ => ok = false
+      }
     }
   })
   ok
@@ -635,7 +666,8 @@ fn record_known_int(known_ints: MutMap[Int, Int], const_lits: Map[String, ir.Lit
 }
 
 fn fast_can_deopt(f: ir.Func, st: Map[Int, ir.IrTy], const_lits: Map[String, ir.Literal],
-                  verified_info: MutMap[String, FastFnInfo]) -> Bool / Mut {
+                  verified_info: MutMap[String, FastFnInfo], is_self_rec: Bool) -> Bool / Mut {
+  if is_self_rec { return true }
   let mut deopts = false
   let mut bi = 0
   while bi < f.blocks.len && !deopts {
@@ -664,6 +696,8 @@ fn fast_can_deopt(f: ir.Func, st: Map[Int, ir.IrTy], const_lits: Map[String, ir.
         .CollectionOp(_) => deopts = true,
         .Index => deopts = true,
         .FieldGet(_) => deopts = true,
+        .TagIs(_) => deopts = true,
+        .Payload(_) => deopts = true,
         .CallDirect(callee) => match verified_info.get(callee) {
           .Some(ci) => if ci.can_deopt { deopts = true },
           .None => deopts = true
@@ -671,6 +705,10 @@ fn fast_can_deopt(f: ir.Func, st: Map[Int, ir.IrTy], const_lits: Map[String, ir.
         _ => unit
       }
       ii = ii + 1
+    }
+    match b.term {
+      .SwitchTag(_, _, _) => deopts = true,
+      _ => unit
     }
     bi = bi + 1
   }
@@ -700,7 +738,7 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
     }
     idx = idx + 1
   }
-  let verified_depth = MutMap[String, Int].new()
+  let verified_dag = MutMap[String, Int].new()
   let verified_info = MutMap[String, FastFnInfo].new()
   let mut progress = true
   while progress {
@@ -708,30 +746,44 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
     let mut i = 0
     while i < funcs.len {
       let f = funcs[i]
-      if cand.contains(f.name) && !verified_depth.contains(f.name) {
+      if cand.contains(f.name) && !verified_dag.contains(f.name) {
         let st = match st_by_name.get(f.name) { .Some(m) => m, .None => slot_types(f) }
         let mut all_callees_ok = true
-        let mut max_child = 0
+        let mut max_child_dag = 0
+        let mut max_child_stack = 0
+        let mut is_self_rec = false
         f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
-          .CallDirect(callee) => match (verified_depth.get(callee), verified_info.get(callee)) {
-            (.Some(cd), .Some(cinfo)) => {
-              if ins.ty != cinfo.ret_ty || !fast_args_match(st, ins.args, cinfo.param_tys) {
+          .CallDirect(callee) => {
+            if callee == f.name {
+              if ins.ty != f.ret || !fast_args_match(st, ins.args, f.params) {
                 all_callees_ok = false
-              } else if cd > max_child {
-                max_child = cd
+              } else {
+                is_self_rec = true
               }
-            },
-            _ => all_callees_ok = false
+            } else {
+              match (verified_dag.get(callee), verified_info.get(callee)) {
+                (.Some(cd), .Some(cinfo)) => {
+                  if ins.ty != cinfo.ret_ty || !fast_args_match(st, ins.args, cinfo.param_tys) {
+                    all_callees_ok = false
+                  } else {
+                    if cd > max_child_dag { max_child_dag = cd }
+                    if cinfo.max_depth > max_child_stack { max_child_stack = cinfo.max_depth }
+                  }
+                },
+                _ => all_callees_ok = false
+              }
+            }
           },
           _ => unit
         }))
-        if all_callees_ok && max_child + 1 <= max_fast_dag_depth {
-          let depth = max_child + 1
-          let can_deopt = fast_can_deopt(f, st, const_lits, verified_info)
+        if all_callees_ok && max_child_dag + 1 <= max_fast_dag_depth {
+          let dag_depth = max_child_dag + 1
+          let stack_depth = max_child_stack + (if is_self_rec { max_fast_rec_depth } else { 1 })
+          let can_deopt = fast_can_deopt(f, st, const_lits, verified_info, is_self_rec)
           let ir_sz = func_ir_size(f)
           let has_loop = func_has_loop(f)
-          ignore(verified_depth.insert(f.name, depth))
-          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, depth, can_deopt, ir_sz, has_loop)))
+          ignore(verified_dag.insert(f.name, dag_depth))
+          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, ir_sz, has_loop, is_self_rec)))
           progress = true
         }
       }
@@ -972,6 +1024,12 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
                  .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[2], ir.IrTy.TInt),
                  .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[2], ir.IrTy.TFloat),
                  _ => false
+               }) ||
+              (op == "push" && ins.args.len == 2 &&
+               match st.get(ins.args[0]) {
+                 .Some(.TMutList(.TInt)) => slot_is_in(st, ins.args[1], ir.IrTy.TInt),
+                 .Some(.TMutList(.TFloat)) => slot_is_in(st, ins.args[1], ir.IrTy.TFloat),
+                 _ => false
                }),
             .BuilderOp("push_byte") => ins.args.len == 2 &&
               slot_is_in(st, ins.args[0], .TScopedMut(.TBytes)) &&
@@ -1042,10 +1100,23 @@ fn fast_deopt_ret(c: FastCtx) -> String / {} =
   }
 
 fn fast_bind(c: FastCtx, regs: MutMap[Int, String], slot: Int, ty: ir.IrTy, val: String) -> Unit / Mut {
-  if !is_fast_scalar(ty) { return unit }
+  if !is_fast_param(ty) { return unit }
   ignore(regs.insert(slot, val))
   if c.alloc_set.contains(slot) {
-    c.body.push("  store ${llvm_ty(ty)} ${val}, ptr %fs.${slot}, align ${llvm_align(ty)}\n")
+    c.body.push("  store ${fast_param_llvm_ty(ty)} ${val}, ptr %fs.${slot}, align ${fast_param_align(c.ptr_bits, ty)}\n")
+  }
+}
+
+fn fast_read_nocache(c: FastCtx, regs: MutMap[Int, String], slot: Int, expected_ty: ir.IrTy) -> String / Mut {
+  if slot_is_in(c.st, slot, ir.IrTy.TNever) { return fast_param_zero(expected_ty) }
+  match regs.get(slot) {
+    .Some(v) => v,
+    .None => {
+      let lty = fast_param_llvm_ty(expected_ty)
+      let r = "%fl.${fast_fresh(c)}"
+      c.body.push("  ${r} = load ${lty}, ptr %fs.${slot}, align ${fast_param_align(c.ptr_bits, expected_ty)}\n")
+      r
+    }
   }
 }
 
@@ -1070,7 +1141,7 @@ fn emit_fast_edge(c: FastCtx, regs: MutMap[Int, String], edge: ir.Edge) -> Unit 
     while i < edst.len {
       let (dslot, dty) = edst[i]
       if edge.args[i] != dslot && is_fast_param(dty) {
-        out.push(fast_read(c, regs, edge.args[i], dty))
+        out.push(fast_read_nocache(c, regs, edge.args[i], dty))
       } else {
         out.push("")
       }
@@ -1110,7 +1181,8 @@ fn emit_fast_kind_guard(c: FastCtx, obj: String, want_kind: Int) -> Unit / Mut {
 pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Func, info: FastFnInfo,
                            fast_fns: Map[String, FastFnInfo],
                            const_lits: Map[String, ir.Literal],
-                           schema_fields: Map[(String, String), Int]) -> Unit / Mut {
+                           schema_fields: Map[(String, String), Int],
+                           intern_str: fn(String) -> String / Mut) -> Unit / Mut {
   let blks = Map[Int, List[(Int, ir.IrTy)]].build { m =>
     f.blocks.for_each(b => ignore(m.insert(b.label, b.params)))
   }
@@ -1124,7 +1196,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
   let ret_zero = zero_lit(info.ret_ty)
   let ptr_align = cfg.ptr_bits / 8
   let sz_ty = "i${cfg.ptr_bits}"
-  let inline_attr = if !info.has_loop && info.ir_size <= alwaysinline_ir_limit { " alwaysinline" } else { " inlinehint" }
+  let inline_attr = if info.is_self_rec { "" } else if !info.has_loop && info.ir_size <= alwaysinline_ir_limit { " alwaysinline" } else { " inlinehint" }
   let c = FastCtx(MutList[String].new(), blks, st, alloc_set, local_cells, cfg.ptr_bits, info.can_deopt, ret_llvm, ret_zero, 0)
   let body = c.body
   let p_decls = List[String].build { ps =>
@@ -1133,6 +1205,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
       ps.push("${fast_param_llvm_ty(entry_params[i].1)} %fp.${i}")
       i = i + 1
     }
+    if info.is_self_rec { ps.push("i32 %fdepth") }
   }
   body.push("define internal fastcc { i32, ${ret_llvm} } @${info.symbol}(${p_decls.join(", ")}) nounwind${inline_attr} {\nentry:\n")
   alloc_slots.for_each(p => {
@@ -1141,6 +1214,9 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
   local_cells.entries().for_each(p => {
     body.push("  %fc_cell.${p.0} = alloca ${llvm_ty(p.1)}, align ${llvm_align(p.1)}\n")
   })
+  if info.is_self_rec {
+    body.push("  %fd.ok = icmp ult i32 %fdepth, ${max_fast_rec_depth}\n  br i1 %fd.ok, label %fd.go, label %fd.deopt\nfd.deopt:\n${fast_deopt_ret(c)}fd.go:\n")
+  }
   let mut pi = 0
   while pi < entry_params.len {
     let (pslot, pty) = entry_params[pi]
@@ -1457,8 +1533,51 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
             _ => panic("unexpected scalar field type")
           }
         },
+        .TagIs(tag) => {
+          let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing tag_is recv type") }
+          let obj = fast_read(c, regs, a[0], recv_ty)
+          emit_fast_kind_guard(c, obj, abi.obj_variant)
+          let sym = intern_str(tag)
+          let want_b0 = if tag.byte_len() > 0 { tag.bytes()[0] } else { 0 }
+          let k = fast_fresh(c)
+          body.push("  %fti.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2\n  %fti.tg.${k} = load ptr, ptr %fti.tp.${k}, align ${ptr_align}\n  %fti.nn.${k} = icmp ne ptr %fti.tg.${k}, null\n  br i1 %fti.nn.${k}, label %fti.cmp.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fti.cmp.${k}:\n")
+          body.push("  %fti.peq.${k} = icmp eq ptr %fti.tg.${k}, ${sym}\n  br i1 %fti.peq.${k}, label %fti.yes.${k}, label %fti.fb.${k}\nfti.fb.${k}:\n  %fti.b0.${k} = load i8, ptr %fti.tg.${k}, align 1\n  %fti.ne.${k} = icmp ne i8 %fti.b0.${k}, ${want_b0}\n  br i1 %fti.ne.${k}, label %fti.no.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fti.yes.${k}:\n  br label %fti.join.${k}\nfti.no.${k}:\n  br label %fti.join.${k}\nfti.join.${k}:\n  %fti.res.${k} = phi i1 [ true, %fti.yes.${k} ], [ false, %fti.no.${k} ]\n")
+          fast_bind(c, regs, dst, .TBool, "%fti.res.${k}")
+        },
+        .Payload(idx) => {
+          let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing payload recv type") }
+          let obj = fast_read(c, regs, a[0], recv_ty)
+          emit_fast_kind_guard(c, obj, abi.obj_variant)
+          let k = fast_fresh(c)
+          body.push("  %fpl.lp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 3\n  %fpl.ln.${k} = load ${sz_ty}, ptr %fpl.lp.${k}, align ${ptr_align}\n  %fpl.in.${k} = icmp ugt ${sz_ty} %fpl.ln.${k}, ${idx}\n  br i1 %fpl.in.${k}, label %fpl.tg.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fpl.tg.${k}:\n")
+          let want_tag = if is_fast_ref_param(ins.ty) { abi.val_obj } else { scalar_tag(ins.ty) }
+          body.push("  %fpl.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 0\n  %fpl.tv.${k} = load i64, ptr %fpl.tp.${k}, align 8\n  %fpl.to.${k} = icmp eq i64 %fpl.tv.${k}, ${want_tag}\n  br i1 %fpl.to.${k}, label %fpl.val.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fpl.val.${k}:\n")
+          body.push("  %fpl.vp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 ${idx}, i32 1\n  %fpl.rw.${k} = load i64, ptr %fpl.vp.${k}, align 8\n")
+          if is_fast_ref_param(ins.ty) {
+            body.push("  %fpl.ptr.${k} = inttoptr i64 %fpl.rw.${k} to ptr\n")
+            fast_bind(c, regs, dst, ins.ty, "%fpl.ptr.${k}")
+          } else {
+            match ins.ty {
+              .TInt => fast_bind(c, regs, dst, .TInt, "%fpl.rw.${k}"),
+              .TFloat => {
+                body.push("  %fpl.fv.${k} = bitcast i64 %fpl.rw.${k} to double\n")
+                fast_bind(c, regs, dst, .TFloat, "%fpl.fv.${k}")
+              },
+              .TBool => {
+                body.push("  %fpl.bv.${k} = icmp ne i64 %fpl.rw.${k}, 0\n")
+                fast_bind(c, regs, dst, .TBool, "%fpl.bv.${k}")
+              },
+              .TRune => {
+                body.push("  %fpl.rv.${k} = trunc i64 %fpl.rw.${k} to i32\n")
+                fast_bind(c, regs, dst, .TRune, "%fpl.rv.${k}")
+              },
+              _ => panic("unexpected scalar payload type")
+            }
+          }
+        },
         .CallDirect(callee) => {
           let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee ${callee}") }
+          let k = fast_fresh(c)
           let cargs = List[String].build { ca =>
             let mut i = 0
             while i < a.len {
@@ -1466,9 +1585,16 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               ca.push("${fast_param_llvm_ty(pty)} ${fast_read(c, regs, a[i], pty)}")
               i = i + 1
             }
+            if cinfo.is_self_rec {
+              if callee == f.name {
+                body.push("  %fdn.${k} = add i32 %fdepth, 1\n")
+                ca.push("i32 %fdn.${k}")
+              } else {
+                ca.push("i32 0")
+              }
+            }
           }
           let cret = llvm_ty(cinfo.ret_ty)
-          let k = fast_fresh(c)
           if cinfo.can_deopt {
             body.push("  %fc.${k} = call fastcc { i32, ${cret} } @${cinfo.symbol}(${cargs.join(", ")})\n  %fcs.${k} = extractvalue { i32, ${cret} } %fc.${k}, 0\n  %fco.${k} = icmp eq i32 %fcs.${k}, 0\n  br i1 %fco.${k}, label %fok.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fok.${k}:\n  %fcv.${k} = extractvalue { i32, ${cret} } %fc.${k}, 1\n")
           } else {
@@ -1489,14 +1615,31 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
         body.push("fno.${k}:\n")
         emit_fast_edge(c, regs, no)
       },
+      .SwitchTag(v, cases, fallback) => {
+        let recv_ty = match st.get(v) { .Some(t) => t, .None => panic("missing switch recv type") }
+        let obj = fast_read(c, regs, v, recv_ty)
+        emit_fast_kind_guard(c, obj, abi.obj_variant)
+        let k = fast_fresh(c)
+        body.push("  %fsw.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2\n  %fsw.tg.${k} = load ptr, ptr %fsw.tp.${k}, align ${ptr_align}\n  %fsw.nn.${k} = icmp ne ptr %fsw.tg.${k}, null\n  br i1 %fsw.nn.${k}, label %fsw.b0b.${k}, label %fsw.deopt.${k}\nfsw.deopt.${k}:\n${fast_deopt_ret(c)}fsw.b0b.${k}:\n  %fsw.b0.${k} = load i8, ptr %fsw.tg.${k}, align 1\n")
+        let mut ci = 0
+        while ci < cases.len {
+          let (tag, edge) = cases[ci]
+          let sym = intern_str(tag)
+          let want_b0 = if tag.byte_len() > 0 { tag.bytes()[0] } else { 0 }
+          body.push("  %fsw.peq.${k}.${ci} = icmp eq ptr %fsw.tg.${k}, ${sym}\n  br i1 %fsw.peq.${k}.${ci}, label %fsw.arm.${k}.${ci}, label %fsw.chk.${k}.${ci}\nfsw.chk.${k}.${ci}:\n  %fsw.ne.${k}.${ci} = icmp ne i8 %fsw.b0.${k}, ${want_b0}\n  br i1 %fsw.ne.${k}.${ci}, label %fsw.next.${k}.${ci}, label %fsw.deopt.${k}.${ci}\nfsw.deopt.${k}.${ci}:\n${fast_deopt_ret(c)}fsw.arm.${k}.${ci}:\n")
+          emit_fast_edge(c, regs, edge)
+          body.push("fsw.next.${k}.${ci}:\n")
+          ci = ci + 1
+        }
+        emit_fast_edge(c, regs, fallback)
+      },
       .Return(v) => {
         let rv = fast_read(c, regs, v, info.ret_ty)
         let k = fast_fresh(c)
         body.push("  %fret.${k} = insertvalue { i32, ${ret_llvm} } { i32 0, ${ret_llvm} ${ret_zero} }, ${ret_llvm} ${rv}, 1\n  ret { i32, ${ret_llvm} } %fret.${k}\n")
       },
       .TailSelf(args) => emit_fast_edge(c, regs, ir.Edge(f.entry, args)),
-      .Unreachable => body.push("  unreachable\n"),
-      _ => panic("unexpected term in fast companion")
+      .Unreachable => body.push("  unreachable\n")
     }
   })
   body.push("}\n\n")

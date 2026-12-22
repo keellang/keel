@@ -1,0 +1,236 @@
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+enum W2Tree {
+  Leaf(v: Int),
+  Node(left: W2Tree, right: W2Tree, tag: Int)
+}
+
+enum W2SamePrefix {
+  Alpha(v: Int),
+  Apex(next: W2SamePrefix, bonus: Int)
+}
+
+fn find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn has_sub(hay: String, needle: String) -> Bool / {} = match find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn slice_after(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn slice_before(hay: String, marker: String) -> String / {} = match find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+pub fn test_wave2_native_llvm_ir_structure() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree, tag: Int) }",
+    "fn check_tree(t: Tree) -> Int / {} = match t {",
+    "  .Leaf(v) => v,",
+    "  .Node(l, r, tag) => check_tree(l).wrapping_sub(check_tree(r)).wrapping_add(tag)",
+    "}",
+    "fn fill_lists(n: Int) -> Int / Mut {",
+    "  let ints = MutList[Int].new()",
+    "  let floats = MutList[Float].new()",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    ints.push(i * 3)",
+    "    floats.push(i.to_float() + 0.5)",
+    "    i = i + 1",
+    "  }",
+    "  ints[n - 1] + floats[n - 1].to_int()",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let t = .Node(.Leaf(10), .Leaf(3), 5)",
+    "  check_tree(t) + fill_lists(8)",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("wave2_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // 1. Self-recursive fastcc companion with bounded %fdepth < 128 guard
+  if !has_sub(ll, "i32 %fdepth) nounwind {") {
+    return .Err("expected self-recursive fastcc companion for check_tree with i32 %fdepth")
+  }
+  if !has_sub(ll, "%fd.ok = icmp ult i32 %fdepth, 128") {
+    return .Err("expected bounded recursion guard icmp ult i32 %fdepth, 128")
+  }
+  if !has_sub(ll, "@keel_fast_call_ok(ptr %rt, ptr %frame, i32 128)") {
+    return .Err("expected caller guard @keel_fast_call_ok(..., i32 128)")
+  }
+  // 2. Inline MutList[Int|Float].push with cold slow fallback
+  let fl_ir = slice_before(slice_after(ll, "; fn fill_lists"), "\n; fn ")
+  if !has_sub(fl_ir, "; keel.inline_mutlist_push") {
+    return .Err("expected fill_lists to emit ; keel.inline_mutlist_push")
+  }
+  if !has_sub(fl_ir, "@keel_rt_collection_op(") || !has_sub(fl_ir, ") cold") {
+    return .Err("expected cold attribute on inline MutList.push slow fallback")
+  }
+  // 3. Reloc cache signature tag includes selfrec-fastcc-v1 & inline-push-v1
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 ||
+     !has_sub(lp.lsp_units[0].lu_ctfe_sig, "selfrec-fastcc-v1") ||
+     !has_sub(lp.lsp_units[0].lu_ctfe_sig, "inline-push-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to carry selfrec-fastcc-v1 and inline-push-v1")
+  }
+  // 4. IR eval parity: check_tree = 10 - 3 + 5 = 12; fill_lists(8) = 21 + 7 = 28 => 40
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "40" {
+    return .Err("expected eval result 40, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+fn make_vine(depth: Int) -> W2Tree / {} =
+  if depth <= 0 {
+    .Leaf(1)
+  } else {
+    .Node(make_vine(depth - 1), .Leaf(0), depth)
+  }
+
+fn sum_w2_tree(t: W2Tree) -> Int / {} = match t {
+  .Leaf(v) => v,
+  .Node(l, r, tag) => sum_w2_tree(l).wrapping_add(sum_w2_tree(r)).wrapping_add(tag)
+}
+
+fn make_prefix_chain(depth: Int) -> W2SamePrefix / {} =
+  if depth <= 0 {
+    .Alpha(7)
+  } else {
+    .Apex(make_prefix_chain(depth - 1), 2)
+  }
+
+fn sum_prefix_chain(p: W2SamePrefix) -> Int / {} = match p {
+  .Alpha(v) => v,
+  .Apex(next, bonus) => sum_prefix_chain(next) + bonus
+}
+
+fn deep_direct_panic(depth: Int) -> Int / {} =
+  if depth <= 0 {
+    panic("direct_call_boom")
+  } else {
+    let t = (depth, depth + 1)
+    let v = W2Tree.Leaf(t.0)
+    match v {
+      .Leaf(x) => deep_direct_panic(depth - 1) + x,
+      .Node(_, _, _) => 0
+    }
+  }
+
+fn alloc_tick_elided_stress(rounds: Int) -> Int / Mut {
+  let out = MutList[Int].new()
+  let mut i = 0
+  let mut sum = 0
+  while i < rounds {
+    let pair = (i, i * 2)
+    let tr = W2Tree.Node(.Leaf(pair.0), .Leaf(pair.1), i)
+    out.push(sum_w2_tree(tr))
+    sum = sum.wrapping_add(out[i])
+    i = i + 1
+  }
+  sum
+}
+
+pub fn test_wave2_native_runtime_deopt_and_push() -> Result[Unit, String] / Mut {
+  // 1. Shallow tree stays in fastcc (depth 12 < 128)
+  let t12 = make_vine(12)
+  // 1 + (1..12) = 1 + 78 = 79
+  if sum_w2_tree(t12) != 79 {
+    return .Err("shallow fastcc sum_w2_tree(12) expected 79")
+  }
+  // 2. Deep vine (> 128) forces fastcc %fdepth >= 128 deopt AND sync_call_depth > 48 fallback
+  let t160 = make_vine(160)
+  // 1 + 160*161/2 = 12881
+  let s160 = sum_w2_tree(t160)
+  if s160 != 12881 {
+    return .Err("deep deopt sum_w2_tree(160) expected 12881, got ${s160}")
+  }
+  // 3. Same-first-byte tags ("Alpha" vs "Apex") exercise first-byte match fallback / deopt
+  let pc = make_prefix_chain(25)
+  // 7 + 25*2 = 57
+  let ps = sum_prefix_chain(pc)
+  if ps != 57 {
+    return .Err("same-prefix sum_prefix_chain(25) expected 57, got ${ps}")
+  }
+  // 4. Inline MutList[Int|Float].push across multiple growth boundaries + -0.0/NaN bit preservation
+  let ints = MutList[Int].new()
+  let floats = MutList[Float].new()
+  let nan_v = 0.0 / 0.0
+  let int_min = -9223372036854775807 - 1
+  let mut i = 0
+  while i < 1000 {
+    ints.push(i * 7 - 500)
+    if i == 0 {
+      floats.push(-0.0)
+    } else if i == 1 {
+      floats.push(nan_v)
+    } else {
+      floats.push(i.to_float() * 0.25)
+    }
+    i = i + 1
+  }
+  if ints.len != 1000 || floats.len != 1000 {
+    return .Err("inline push length mismatch")
+  }
+  if ints[0] != -500 || ints[999] != 6493 {
+    return .Err("inline MutList[Int].push value mismatch")
+  }
+  if floats[0].to_bits() != int_min {
+    return .Err("inline MutList[Float].push failed to preserve -0.0 bits")
+  }
+  if floats[1].to_bits() != nan_v.to_bits() {
+    return .Err("inline MutList[Float].push failed to preserve NaN bits")
+  }
+  if floats[999] != 249.75 {
+    return .Err("inline MutList[Float].push tail value mismatch")
+  }
+  // 5. Panic unwinding through zero-copy keel_rt_call_direct fast path (depth 30 < 48)
+  match recover { deep_direct_panic(30) } {
+    .Ok(_) => return .Err("expected deep_direct_panic(30) to panic"),
+    .Err(_) => unit
+  }
+  // 6. Tick-elided TupleMake + Variant + MutList.push allocation loop
+  // sum_{i=0..63} (i + 2*i + i) = 4 * 63 * 64 / 2 = 8064
+  let s_alloc = alloc_tick_elided_stress(64)
+  if s_alloc != 8064 {
+    return .Err("alloc_tick_elided_stress(64) expected 8064, got ${s_alloc}")
+  }
+  .Ok(unit)
+}

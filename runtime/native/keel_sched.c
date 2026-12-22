@@ -368,42 +368,44 @@ int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
         if (next_pc >= 0) caller->hdr.pc = next_pc;
         caller->resume_dst = resume_dst;
     }
-    bool depth_used_chain = false;
-    const KeelFrame *parent_llvm = rt->current_task->top_frame;
-    if (!parent_llvm && rt->bt_parent_frame) {
-        depth_used_chain = true;
-        parent_llvm = rt->bt_parent_frame;
+    if (rt->prof) {
+        bool depth_used_chain = false;
+        const KeelFrame *parent_llvm = rt->current_task->top_frame;
+        if (!parent_llvm && rt->bt_parent_frame) {
+            depth_used_chain = true;
+            parent_llvm = rt->bt_parent_frame;
+        }
+        while (parent_llvm && parent_llvm->kind != KEEL_FRAME_LLVM) {
+            parent_llvm = bt_next_frame(rt, parent_llvm, &depth_used_chain);
+        }
+        callee->prof_stack_depth = parent_llvm ? (parent_llvm->prof_stack_depth + 1u) : 1u;
     }
-    while (parent_llvm && parent_llvm->kind != KEEL_FRAME_LLVM) {
-        parent_llvm = bt_next_frame(rt, parent_llvm, &depth_used_chain);
-    }
-    callee->prof_stack_depth = parent_llvm ? (parent_llvm->prof_stack_depth + 1u) : 1u;
     keel_task_push_frame(rt->current_task, callee);
     if (rt->prof) {
         keel_prof_frame_enter(rt, rt->current_task, callee);
     }
     /* Bounded synchronous direct-call fast-path: avoids scheduler round-trip & pc switch
      * while keeping callee linked on current_task->top_frame for exact GC roots & backtraces.
-     * Guarded by both depth (<=32) and C stack byte budget (<192 KiB) plus no pending cancel. */
+     * Guarded by both depth (<=48) and C stack byte budget (<192 KiB) plus no pending cancel. */
     volatile uint8_t stack_probe = 0;
     uintptr_t sp = (uintptr_t)&stack_probe;
     uintptr_t stack_used = (rt->sync_stack_base != 0)
         ? ((sp > rt->sync_stack_base) ? (sp - rt->sync_stack_base) : (rt->sync_stack_base - sp))
         : (192u * 1024u);
     if (caller != NULL && caller->kind == KEEL_FRAME_LLVM && next_pc >= 0 &&
-        rt->sync_call_depth < 32u && stack_used < (192u * 1024u) &&
+        rt->sync_call_depth < 48u && stack_used < (192u * 1024u) &&
         !rt->has_fatal && !rt->current_task->pending_panic && !rt->current_task->pending_cancel) {
         rt->sync_call_depth++;
         int32_t st = callee->step_fn(rt, callee);
         rt->sync_call_depth--;
-        if (rt->has_fatal) return KEEL_STEP_PANICKED;
+        if (rt->has_fatal) return KEEL_STEP_PANICKED; /* fatal aborts scheduler; callee stays linked for backtrace & rt destroy */
         KeelObjTask *task = rt->current_task;
-        if (st == KEEL_STEP_DONE && task && task->top_frame == callee && !task->pending_panic) {
+        if (st == KEEL_STEP_DONE && task && task->top_frame == callee && !task->pending_panic && !task->pending_cancel) {
             KeelVal res = callee->hdr.result;
             if (rt->prof) {
                 keel_prof_frame_exit(rt, task, callee);
+                keel_prof_detach_frame(rt, callee);
             }
-            keel_prof_detach_frame(rt, callee);
             task->top_frame = callee->parent;
             keel_frame_free_rt(rt, callee);
             if (resume_dst >= 0) {
@@ -2060,6 +2062,53 @@ int32_t keel_rt_const_get(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t con
 
 int32_t keel_rt_call_direct(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t fn_id,
                             const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc) {
+    /* Zero-copy synchronous direct-call fast path when not profiling or in bounded CTFE. */
+    if (!rt->prof && !rt->ctfe_budget && frame && frame->kind == KEEL_FRAME_LLVM &&
+        next_pc >= 0 && rt->mod && fn_id >= 0 && fn_id < rt->mod->fn_count &&
+        rt->sync_call_depth < 48u && !rt->has_fatal &&
+        !rt->current_task->pending_panic && !rt->current_task->pending_cancel) {
+        const KeelFnDesc *desc = &rt->mod->fns[fn_id];
+        int32_t call_depth = frame->depth + 1;
+        if (call_depth <= rt->max_call_depth && argc == desc->param_count) {
+            volatile uint8_t stack_probe = 0;
+            uintptr_t sp = (uintptr_t)&stack_probe;
+            uintptr_t stack_used = (rt->sync_stack_base != 0)
+                ? ((sp > rt->sync_stack_base) ? (sp - rt->sync_stack_base) : (rt->sync_stack_base - sp))
+                : (192u * 1024u);
+            if (stack_used < (192u * 1024u)) {
+                KeelFrame *callee = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, call_depth, span_id);
+                callee->fn_id = fn_id;
+                callee->step_fn = desc->step;
+                callee->hdr.pc = desc->entry_pc;
+                const KeelVal *src_slots = frame->hdr.slots;
+                KeelVal *dst_slots = callee->hdr.slots;
+                const int32_t *pslots = desc->param_slots;
+                for (int32_t i = 0; i < argc; i++) {
+                    dst_slots[pslots[i]] = src_slots[args[i]];
+                }
+                frame->hdr.pc = next_pc;
+                frame->resume_dst = dst;
+                KeelObjTask *task = rt->current_task;
+                keel_task_push_frame(task, callee);
+                rt->sync_call_depth++;
+                int32_t st = callee->step_fn(rt, callee);
+                rt->sync_call_depth--;
+                if (rt->has_fatal) return KEEL_STEP_PANICKED; /* fatal aborts scheduler; callee stays linked for backtrace & rt destroy */
+                task = rt->current_task;
+                if (st == KEEL_STEP_DONE && task && task->top_frame == callee && !task->pending_panic && !task->pending_cancel) {
+                    KeelVal res = callee->hdr.result;
+                    task->top_frame = callee->parent;
+                    keel_frame_free_rt(rt, callee);
+                    if (dst >= 0) {
+                        frame->hdr.slots[dst] = res;
+                        frame->resume_dst = -1;
+                    }
+                    return KEEL_OK;
+                }
+                return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
+            }
+        }
+    }
     KeelVal stack_vals[32];
     KeelVal *vals = (argc <= 32) ? stack_vals : (KeelVal *)malloc((size_t)argc * sizeof(KeelVal));
     if (!vals) abort();
