@@ -2,6 +2,7 @@
 """Verify the archived LLVM seeds and bootstrap Keel without OCaml."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import lzma
@@ -18,6 +19,34 @@ ROOT = Path(__file__).resolve().parents[1]
 SEEDS = ROOT / "bootstrap/seeds"
 RUNTIME = ROOT / "runtime/native"
 EXE = ".exe" if os.name == "nt" else ""
+OBJ = ".obj" if os.name == "nt" else ".o"
+
+
+def _default_jobs(requested=None):
+    """Dynamic host 80% CPU cap (self-contained so bootstrap.py works without scripts/)."""
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                cpus = min(cpus, aff)
+        except OSError:
+            pass
+    try:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
+            parts = f.read().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    cpus = min(cpus, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    cap = max(1, int(cpus * 0.8))
+    if requested is None:
+        return cap
+    if requested < 1:
+        raise ValueError(f"jobs must be >= 1, got {requested}")
+    return min(requested, cap)
 TRIPLES = {
     "x86_64-linux": "x86_64-unknown-linux-gnu",
     "arm64-macos": "arm64-apple-darwin",
@@ -112,9 +141,8 @@ def verify(directory, target=None):
             or any(not re.fullmatch(r"(?:keel_\w+\.[ch]|test_\w+\.c)", f)
                    or not (snapshot / f).is_file() or not (snapshot / f).stat().st_size for f in files)):
         raise ValueError("incomplete or unexpected runtime snapshot")
-    selected = None
-    body_digest = None
-    for name, triple in TRIPLES.items():
+    def _verify_one(item):
+        name, triple = item
         packed = (directory / f"seed-{name}.ll.xz").read_bytes()
         record = info["targets"][name]
         if not isinstance(record, dict) or record.get("xz_sha256") != sha(packed):
@@ -128,12 +156,23 @@ def verify(directory, target=None):
             raise ValueError(f"{name}: missing triple after header")
         body = header + b"\n" + tail[len(prefix):]
         check_body(body)
-        digest = sha(body)
+        return name, sha(body), (raw if name == target else None)
+
+    items = list(TRIPLES.items())
+    workers = min(_default_jobs(), len(items))
+    if workers <= 1:
+        results = [_verify_one(it) for it in items]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_verify_one, items))
+    selected = None
+    body_digest = None
+    for name, digest, maybe_raw in results:
         if body_digest is not None and digest != body_digest:
             raise ValueError(f"{name}: normalized body differs")
         body_digest = digest
-        if name == target:
-            selected = raw
+        if maybe_raw is not None:
+            selected = maybe_raw
     return selected
 
 
@@ -156,11 +195,31 @@ def emit(binary, work, stage):
     return output
 
 
-def link(clang, ir, runtime, output):
+def compile_runtime_objs(clang, runtime, obj_dir, jobs=None):
+    obj_dir.mkdir(parents=True, exist_ok=True)
     sources = sorted(p for p in runtime.glob("keel_*.c") if p.name != "keel_cabi.c")
-    subprocess.run([clang, "-std=c11", "-O1", "-Wno-override-module", f"-I{runtime}",
-                    ir, *sources, "-lws2_32" if os.name == "nt" else "-lm", "-o", output],
-                   check=True)
+    workers = _default_jobs(jobs)
+
+    def _compile_one(src):
+        obj = obj_dir / (src.stem + OBJ)
+        subprocess.run([clang, "-std=c11", "-O1", f"-I{runtime}", "-c", src, "-o", obj], check=True)
+        return obj
+
+    if workers <= 1:
+        return [_compile_one(src) for src in sources]
+    with ThreadPoolExecutor(max_workers=min(workers, len(sources))) as pool:
+        return list(pool.map(_compile_one, sources))
+
+
+def link(clang, ir, runtime, output, rt_objs=None):
+    if rt_objs is None:
+        sources = sorted(p for p in runtime.glob("keel_*.c") if p.name != "keel_cabi.c")
+        cmd = [clang, "-std=c11", "-O1", "-Wno-override-module", f"-I{runtime}",
+               ir, *sources, "-lws2_32" if os.name == "nt" else "-lm", "-o", output]
+    else:
+        cmd = [clang, "-O1", "-Wno-override-module",
+               ir, *rt_objs, "-lws2_32" if os.name == "nt" else "-lm", "-o", output]
+    subprocess.run(cmd, check=True)
     return output
 
 
@@ -209,8 +268,13 @@ def main():
     parser.add_argument("--require-no-ocaml", action="store_true")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--skip-stage3", action="store_true")
+    parser.add_argument("--link-stage3", action="store_true",
+                        help="Re-link stage3 binary even after stage2.ll == stage3.ll convergence")
     parser.add_argument("--clang", default="clang")
+    parser.add_argument("-j", "--jobs", type=int, default=None,
+                        help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
     args = parser.parse_args()
+    workers = _default_jobs(args.jobs)
     if args.require_no_ocaml:
         found = [tool for tool in ("ocaml", "dune", "opam") if shutil.which(tool)]
         if found:
@@ -226,16 +290,29 @@ def main():
         work = Path(tmp).resolve()
         ir = work / "seed.ll"
         ir.write_bytes(seed)
-        stage1 = link(args.clang, ir, args.seeds_dir / "runtime_snapshot", work / ("stage1" + EXE))
-        second = emit(stage1, work, 2)
-        binary = link(args.clang, second, RUNTIME, work / ("stage2" + EXE))
+        snap_objs = compile_runtime_objs(args.clang, args.seeds_dir / "runtime_snapshot", work / "rt_snap_objs", jobs=workers)
+        stage1 = link(args.clang, ir, args.seeds_dir / "runtime_snapshot", work / ("stage1" + EXE), rt_objs=snap_objs)
+        # Overlap compiling live runtime .o/.obj files with Stage 1 emitting stage2.ll.
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=1) as rt_pool:
+                live_objs_fut = rt_pool.submit(
+                    compile_runtime_objs, args.clang, RUNTIME, work / "rt_live_objs", max(1, workers - 1)
+                )
+                second = emit(stage1, work, 2)
+                live_objs = live_objs_fut.result()
+        else:
+            second = emit(stage1, work, 2)
+            live_objs = compile_runtime_objs(args.clang, RUNTIME, work / "rt_live_objs", jobs=1)
+        binary = link(args.clang, second, RUNTIME, work / ("stage2" + EXE), rt_objs=live_objs)
         if not args.skip_stage3:
             third = emit(binary, work, 3)
             compare(second, third)
-            binary = link(args.clang, third, RUNTIME, work / ("stage3" + EXE))
+            if args.link_stage3:
+                binary = link(args.clang, third, RUNTIME, work / ("stage3" + EXE), rt_objs=live_objs)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, args.out)
-        print(f"Installed {binary.name} at {args.out}")
+        suffix = "" if args.skip_stage3 or args.link_stage3 else " (verified stage2.ll == stage3.ll)"
+        print(f"Installed {binary.name}{suffix} at {args.out}")
 
 
 if __name__ == "__main__":

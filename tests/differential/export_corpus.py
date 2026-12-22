@@ -2,6 +2,7 @@
 """Export Stage 0 observations or replay the retained differential corpus."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -12,6 +13,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from host_jobs import resolve_jobs  # noqa: E402
 DEFAULT = Path(__file__).resolve().with_name("corpus.json")
 FIXTURES = ROOT / "test/fixtures"
 PROGRAMS = {
@@ -167,7 +170,44 @@ def export(binary, work):
     return dict(schema_version=1, canonical_eval=positive, negative_diagnostics=negative, kmi_golden=kmi)
 
 
-def verify(binary, data, work):
+def _verify_case(binary, case, work, self_hosted, kmi):
+    name = case["name"]
+    path = work / (name + ".keel")
+    path.write_bytes(case["source"].encode())
+    result = evaluate(binary, path, self_hosted)
+    local_failures = {}
+    if name in INVALID:
+        matches = result.stderr.startswith(case["code"] + ":") and case["code"] == INVALID[name][0]
+    else:
+        matches = result.stdout == case["stdout"]
+    if result.returncode != case["exit"] or not matches:
+        local_failures[name] = dict(exit=result.returncode, stdout=result.stdout, stderr=result.stderr)
+    if name in FIXTURE_NAMES:
+        try:
+            actual = ir_expectations(binary, path, self_hosted)
+            if actual != kmi["fixtures"][name]:
+                local_failures[name + "_ir"] = actual
+        except ValueError as error:
+            local_failures[name + "_ir"] = str(error)
+    return local_failures
+
+
+def _verify_kmi(binary, work, self_hosted, kmi):
+    try:
+        if self_hosted:
+            path = work / "golden.hex"
+            path.write_bytes((kmi["hex"] + "\n").encode())
+            encoded = output(binary, "--kmi-roundtrip", path)
+        else:
+            encoded = (FIXTURES / "golden_kmi_v1.hex").read_text()
+        if golden(bytes.fromhex(encoded)) != {k: v for k, v in kmi.items() if k != "fixtures"}:
+            return {"kmi": "KMI bytes or BLAKE2b-256 mismatch"}
+    except ValueError as error:
+        return {"kmi": str(error)}
+    return {}
+
+
+def verify(binary, data, work, jobs=None):
     positives, negatives = data["canonical_eval"], data["negative_diagnostics"]
     kmi = data["kmi_golden"]
     if (data["schema_version"] != 1 or [c["name"] for c in positives] != [*FIXTURE_NAMES, *PROGRAMS]
@@ -178,36 +218,19 @@ def verify(binary, data, work):
     probe.write_bytes(b"fn main() -> Int = 0")
     # Stage 0 defaults to eval and rejects the explicit self-hosted flag.
     self_hosted = "unknown option '--run-eval'" not in evaluate(binary, probe, True).stderr
+    cases = positives + negatives
+    workers = resolve_jobs(jobs)
     failures = {}
-    for case in positives + negatives:
-        name = case["name"]
-        path = work / (name + ".keel")
-        path.write_bytes(case["source"].encode())
-        result = evaluate(binary, path, self_hosted)
-        if name in INVALID:
-            matches = result.stderr.startswith(case["code"] + ":") and case["code"] == INVALID[name][0]
-        else:
-            matches = result.stdout == case["stdout"]
-        if result.returncode != case["exit"] or not matches:
-            failures[name] = dict(exit=result.returncode, stdout=result.stdout, stderr=result.stderr)
-        if name in FIXTURE_NAMES:
-            try:
-                actual = ir_expectations(binary, path, self_hosted)
-                if actual != kmi["fixtures"][name]:
-                    failures[name + "_ir"] = actual
-            except ValueError as error:
-                failures[name + "_ir"] = str(error)
-    try:
-        if self_hosted:
-            path = work / "golden.hex"
-            path.write_bytes((kmi["hex"] + "\n").encode())
-            encoded = output(binary, "--kmi-roundtrip", path)
-        else:
-            encoded = (FIXTURES / "golden_kmi_v1.hex").read_text()
-        if golden(bytes.fromhex(encoded)) != {k: v for k, v in kmi.items() if k != "fixtures"}:
-            failures["kmi"] = "KMI bytes or BLAKE2b-256 mismatch"
-    except ValueError as error:
-        failures["kmi"] = str(error)
+    if workers <= 1:
+        for case in cases:
+            failures.update(_verify_case(binary, case, work, self_hosted, kmi))
+        failures.update(_verify_kmi(binary, work, self_hosted, kmi))
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(cases) + 1)) as pool:
+            futs = [pool.submit(_verify_case, binary, case, work, self_hosted, kmi) for case in cases]
+            futs.append(pool.submit(_verify_kmi, binary, work, self_hosted, kmi))
+            for fut in futs:
+                failures.update(fut.result())
     total = len(positives) + len(negatives) + len(FIXTURE_NAMES) + 1
     print(json.dumps(dict(total=total, passed=total - len(failures), failed=len(failures),
                           failures=failures), sort_keys=True))
@@ -222,6 +245,8 @@ def main():
     parser.add_argument("--oracle", "--keel", dest="binary", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=DEFAULT)
     parser.add_argument("--corpus", type=Path, default=DEFAULT)
+    parser.add_argument("-j", "--jobs", type=int, default=None,
+                        help="Max parallel workers (capped at 80%% of host CPUs)")
     args = parser.parse_args()
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -231,7 +256,7 @@ def main():
             data = export(binary, work)
             args.out.write_bytes((json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode())
             return 0
-        return verify(binary, json.loads(args.corpus.read_bytes()), work)
+        return verify(binary, json.loads(args.corpus.read_bytes()), work, jobs=args.jobs)
 
 
 if __name__ == "__main__":

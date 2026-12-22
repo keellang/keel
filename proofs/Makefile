@@ -2,6 +2,9 @@ COQC ?= coqc
 COQCHK ?= coqchk
 CLIGHTGEN ?= clightgen
 COQFLAGS := -exclude-dir _opam -Q . KeelProofs
+JOBS ?= $(shell python3 ../scripts/host_jobs.py --mem-gb-per-job 2.5 2>/dev/null || echo 1)
+FV4_EXTRACT_STAMP := fv4/.extracted_build/stamp
+FV4_EXTRACT_DEPS := fv4/extract_oracle.v fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_validate_builtins.vo fv4/ir_validate_calls.vo fv4/ir_validate_spec.vo
 
 VFILES := \
 	iris_sanity.v \
@@ -39,7 +42,9 @@ VFILES := \
 
 VOFILES := $(VFILES:.v=.vo)
 
-.PHONY: all verify check-clight check-extract check-oracle check-diff check-no-admit check-coqchk check-assumptions clean
+.DELETE_ON_ERROR:
+
+.PHONY: all verify verify-all check-clight check-clight-gc check-clight-cabi check-extract check-oracle check-diff check-no-admit check-coqchk check-coqchk-rec check-coqchk-norec check-assumptions clean
 
 all: $(VOFILES)
 
@@ -72,24 +77,41 @@ cabi_check/verif_cabi_check.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/
 cabi_check/verif_cabi_module.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
 theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv2/csl_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
 
-check-clight:
-	@tmp=$$(mktemp /tmp/keel_clight_check_XXXXXX.v); \
-	tmp2=$$(mktemp /tmp/keel_cabi_clight_check_XXXXXX.v); \
-	trap 'rm -f "$$tmp" "$$tmp2"' EXIT; \
+check-clight-gc:
+	@set -e; \
+	tmp=$$(mktemp /tmp/keel_clight_gc_check_XXXXXX.v); \
+	trap 'rm -f "$$tmp"' EXIT; \
 	(cd .. && $(CLIGHTGEN) -normalize -I runtime/native -o "$$tmp" runtime/native/keel_gc_core.c); \
-	diff -u c11_spike/keel_gc_core_clight.v "$$tmp" || (echo "ERROR: c11_spike/keel_gc_core_clight.v is out of sync with runtime/native/keel_gc_core.c"; exit 1); \
-	(cd .. && $(CLIGHTGEN) -normalize -I runtime/native -o "$$tmp2" runtime/native/keel_cabi_check.c); \
-	diff -u cabi_check/keel_cabi_check_clight.v "$$tmp2" || (echo "ERROR: cabi_check/keel_cabi_check_clight.v is out of sync with runtime/native/keel_cabi_check.c"; exit 1)
+	diff -u c11_spike/keel_gc_core_clight.v "$$tmp" || (echo "ERROR: c11_spike/keel_gc_core_clight.v is out of sync with runtime/native/keel_gc_core.c"; exit 1)
+
+check-clight-cabi:
+	@set -e; \
+	tmp=$$(mktemp /tmp/keel_clight_cabi_check_XXXXXX.v); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	(cd .. && $(CLIGHTGEN) -normalize -I runtime/native -o "$$tmp" runtime/native/keel_cabi_check.c); \
+	diff -u cabi_check/keel_cabi_check_clight.v "$$tmp" || (echo "ERROR: cabi_check/keel_cabi_check_clight.v is out of sync with runtime/native/keel_cabi_check.c"; exit 1)
+
+check-clight: check-clight-gc check-clight-cabi
 	@echo "[keel-fv] clightgen freshness check PASSED."
 
-check-extract: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_validate_builtins.vo fv4/ir_validate_calls.vo fv4/ir_validate_spec.vo
+$(FV4_EXTRACT_STAMP): $(FV4_EXTRACT_DEPS)
 	@set -e; \
-	tmpdir=$$(mktemp -d /tmp/keel_fv4_extract_XXXXXX); \
+	tmpdir=$$(mktemp -d /tmp/keel_fv4_extract_run_XXXXXX); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	sed "s|fv4/extracted|$$tmpdir|" fv4/extract_oracle.v > "$$tmpdir/run_extract.v"; \
 	$(COQC) $(COQFLAGS) "$$tmpdir/run_extract.v"; \
-	diff -u fv4/extracted/ir_validate_oracle.ml "$$tmpdir/ir_validate_oracle.ml" || (echo "ERROR: fv4/extracted/ir_validate_oracle.ml is out of sync with fv4/ir_validate_spec.v"; exit 1); \
-	diff -u fv4/extracted/ir_validate_oracle.mli "$$tmpdir/ir_validate_oracle.mli" || (echo "ERROR: fv4/extracted/ir_validate_oracle.mli is out of sync with fv4/ir_validate_spec.v"; exit 1)
+	test -f "$$tmpdir/ir_validate_oracle.ml" && test -f "$$tmpdir/ir_validate_oracle.mli"; \
+	rm -rf fv4/.extracted_build.next; \
+	mkdir -p fv4/.extracted_build.next; \
+	cp "$$tmpdir/ir_validate_oracle.ml" "$$tmpdir/ir_validate_oracle.mli" fv4/.extracted_build.next/; \
+	touch fv4/.extracted_build.next/stamp; \
+	rm -rf fv4/.extracted_build; \
+	mv fv4/.extracted_build.next fv4/.extracted_build
+
+check-extract: $(FV4_EXTRACT_STAMP)
+	@set -e; \
+	diff -u fv4/extracted/ir_validate_oracle.ml fv4/.extracted_build/ir_validate_oracle.ml || (echo "ERROR: fv4/extracted/ir_validate_oracle.ml is out of sync with fv4/ir_validate_spec.v"; exit 1); \
+	diff -u fv4/extracted/ir_validate_oracle.mli fv4/.extracted_build/ir_validate_oracle.mli || (echo "ERROR: fv4/extracted/ir_validate_oracle.mli is out of sync with fv4/ir_validate_spec.v"; exit 1)
 	@echo "[keel-fv] FV-4 OCaml extraction freshness check PASSED."
 
 check-no-admit:
@@ -99,9 +121,9 @@ check-no-admit:
 	fi
 	@echo "[keel-fv] Admitted/admit scan PASSED (0 occurrences)."
 
-check-coqchk: all
+check-coqchk-rec: all
 	@set -e; \
-	tmpdir=$$(mktemp -d /tmp/keel_coqchk_XXXXXX); \
+	tmpdir=$$(mktemp -d /tmp/keel_coqchk_rec_XXXXXX); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	for entry in *; do \
 	  if [ "$$entry" != "_opam" ]; then ln -s "$$PWD/$$entry" "$$tmpdir/$$entry"; fi; \
@@ -128,7 +150,15 @@ check-coqchk: all
 	  KeelProofs.fv4.ir_validate_calls \
 	  KeelProofs.fv4.ir_validate_spec \
 	  KeelProofs.fv4.ir_validate_soundness \
-	  KeelProofs.cabi_check.keel_cabi_check_clight; \
+	  KeelProofs.cabi_check.keel_cabi_check_clight
+
+check-coqchk-norec: all
+	@set -e; \
+	tmpdir=$$(mktemp -d /tmp/keel_coqchk_norec_XXXXXX); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	for entry in *; do \
+	  if [ "$$entry" != "_opam" ]; then ln -s "$$PWD/$$entry" "$$tmpdir/$$entry"; fi; \
+	done; \
 	$(COQCHK) -silent -o -Q "$$tmpdir" KeelProofs \
 	  -norec KeelProofs.c11_spike.verif_gc_core_spike \
 	  -norec KeelProofs.fv3b.gc_core_specs \
@@ -140,34 +170,46 @@ check-coqchk: all
 	  -norec KeelProofs.cabi_check.verif_cabi_check \
 	  -norec KeelProofs.cabi_check.verif_cabi_module \
 	  -norec KeelProofs.theorems
+
+check-coqchk: check-coqchk-rec check-coqchk-norec
 	@echo "[keel-fv] coqchk kernel verification PASSED."
 
 check-assumptions: all
 	bash ./check_assumptions.sh
 
-check-oracle: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_validate_builtins.vo fv4/ir_validate_calls.vo fv4/ir_validate_spec.vo
+check-oracle: $(FV4_EXTRACT_STAMP)
 	@set -e; \
 	tmpdir=$$(mktemp -d /tmp/keel_fv4_oracle_XXXXXX); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
-	sed "s|fv4/extracted|$$tmpdir|" fv4/extract_oracle.v > "$$tmpdir/run_extract.v"; \
-	$(COQC) $(COQFLAGS) "$$tmpdir/run_extract.v"; \
-	cp fv4/check_oracle_standalone.ml "$$tmpdir/check_oracle_standalone.ml"; \
+	cp fv4/.extracted_build/ir_validate_oracle.mli fv4/.extracted_build/ir_validate_oracle.ml fv4/check_oracle_standalone.ml "$$tmpdir/"; \
 	ocamlopt -w -33-34-39 -I "$$tmpdir" "$$tmpdir/ir_validate_oracle.mli" "$$tmpdir/ir_validate_oracle.ml" "$$tmpdir/check_oracle_standalone.ml" -o "$$tmpdir/check_oracle"; \
 	"$$tmpdir/check_oracle"
 
-check-diff: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_validate_builtins.vo fv4/ir_validate_calls.vo fv4/ir_validate_spec.vo
+check-diff: $(FV4_EXTRACT_STAMP)
 	@set -e; \
 	tmpdir=$$(mktemp -d /tmp/keel_fv4_diff_bin_XXXXXX); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
-	sed "s|fv4/extracted|$$tmpdir|" fv4/extract_oracle.v > "$$tmpdir/run_extract.v"; \
-	$(COQC) $(COQFLAGS) "$$tmpdir/run_extract.v"; \
-	cp fv4/check_fv4_diff.ml "$$tmpdir/check_fv4_diff.ml"; \
+	cp fv4/.extracted_build/ir_validate_oracle.mli fv4/.extracted_build/ir_validate_oracle.ml fv4/check_fv4_diff.ml "$$tmpdir/"; \
 	ocamlopt -w -33-34-39 -I "$$tmpdir" "$$tmpdir/ir_validate_oracle.mli" "$$tmpdir/ir_validate_oracle.ml" "$$tmpdir/check_fv4_diff.ml" -o "$$tmpdir/check_fv4_diff"; \
-	python3 fv4/run_diff.py --oracle-bin "$$tmpdir/check_fv4_diff"
+	python3 fv4/run_diff.py --oracle-bin "$$tmpdir/check_fv4_diff" --jobs "$(if $(filter 1,$(JOBS)),1,4)"
 
-verify: check-clight check-no-admit all check-extract check-oracle check-diff check-coqchk check-assumptions
+AUTO_PARALLEL := $(if $(filter -j% --jobserver-auth=%,$(MAKEFLAGS)),,1)
+ifeq ($(JOBS),1)
+  AUTO_PARALLEL :=
+endif
+
+verify-all: check-clight check-no-admit all check-extract check-oracle check-diff check-coqchk check-assumptions
+
+ifeq ($(AUTO_PARALLEL),1)
+verify:
+	@echo "[keel-fv] running parallel verify with -j$(JOBS) (80% host CPU/RAM cap)"
+	+$(MAKE) -j$(JOBS) verify-all
+else
+verify: verify-all
+endif
 
 clean:
+	rm -rf fv4/.extracted_build
 	rm -f $(VOFILES) *.glob *.vos *.vok .*.aux \
 	  c11_spike/*.glob c11_spike/*.vos c11_spike/*.vok c11_spike/.*.aux \
 	  fv1/*.glob fv1/*.vos fv1/*.vok fv1/.*.aux \

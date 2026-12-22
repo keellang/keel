@@ -14,6 +14,7 @@ and asserts 100% verdict agreement + exact `fn_slot_count` parity on every valid
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -24,6 +25,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from host_jobs import resolve_jobs  # noqa: E402
 PROOFS_FV4 = Path(__file__).resolve().parent
 PRODUCER_DIR = PROOFS_FV4 / "kmi_producer"
 CORPUS_PATH = ROOT / "tests/differential/corpus.json"
@@ -38,7 +41,7 @@ def load_bootstrap_module():
     return mod
 
 
-def build_live_keel(work: Path) -> Path:
+def build_live_keel(work: Path, jobs: int = 1) -> Path:
     """Link Stage 1 from host seed + snapshot, then compile live `compiler/` -> Stage 2."""
     boot = load_bootstrap_module()
     target = boot.host_target()
@@ -47,10 +50,20 @@ def build_live_keel(work: Path) -> Path:
     s1_ll = work / "stage1.ll"
     s1_ll.write_bytes(raw_seed)
     stage1 = work / f"keel-stage1{EXE}"
-    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1)
-    s2_ll = boot.emit(stage1, work, 2)
+    snap_objs = boot.compile_runtime_objs(clang, boot.SEEDS / "runtime_snapshot", work / "rt_snap_objs", jobs=jobs)
+    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1, rt_objs=snap_objs)
+    if jobs > 1:
+        with ThreadPoolExecutor(max_workers=1) as rt_pool:
+            live_objs_fut = rt_pool.submit(
+                boot.compile_runtime_objs, clang, boot.RUNTIME, work / "rt_live_objs", max(1, jobs - 1)
+            )
+            s2_ll = boot.emit(stage1, work, 2)
+            live_objs = live_objs_fut.result()
+    else:
+        s2_ll = boot.emit(stage1, work, 2)
+        live_objs = boot.compile_runtime_objs(clang, boot.RUNTIME, work / "rt_live_objs", jobs=1)
     stage2 = work / f"keel-stage2{EXE}"
-    boot.link(clang, s2_ll, boot.RUNTIME, stage2)
+    boot.link(clang, s2_ll, boot.RUNTIME, stage2, rt_objs=live_objs)
     return stage2
 
 
@@ -78,7 +91,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--oracle-bin", required=True, type=Path, help="Compiled check_fv4_diff binary")
     ap.add_argument("--keel", type=Path, default=None, help="Path to live self-hosted keel binary")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
     args = ap.parse_args()
+    workers = resolve_jobs(args.jobs)
 
     keel_bin = args.keel
     if keel_bin is None and os.environ.get("KEEL_BIN"):
@@ -94,7 +110,7 @@ def main():
             print("[keel-fv] building live self-hosted keel (Stage 1 -> Stage 2) for FV-4 diff...", flush=True)
             boot_dir = work / "boot"
             boot_dir.mkdir()
-            keel_bin = build_live_keel(boot_dir)
+            keel_bin = build_live_keel(boot_dir, jobs=workers)
         keel_bin = keel_bin.resolve()
 
         # Compile isolated KMI1 fixture producer under proofs/fv4/kmi_producer
@@ -118,13 +134,20 @@ def main():
         canonical = corpus["canonical_eval"]
         if len(canonical) != 12:
             raise RuntimeError(f"expected 12 canonical_eval fixtures in corpus.json, found {len(canonical)}")
-        for case in canonical:
+
+        def _emit_canonical(case):
             name = case["name"]
             src_path = src_dir / f"{name}.keel"
             src_path.write_text(case["source"], encoding="utf-8")
             kmi_path = kmi_dir / f"{name}.kmi"
             run([producer_bin, "emit-file", src_path, kmi_path], env=env)
-            fixtures.append((f"canonical:{name}", True, kmi_path))
+            return (f"canonical:{name}", True, kmi_path)
+
+        if workers <= 1:
+            fixtures.extend(_emit_canonical(case) for case in canonical)
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(canonical))) as pool:
+                fixtures.extend(pool.map(_emit_canonical, canonical))
 
         # 2. Frozen golden KMI1 fixture (includes Int64.min_int, -0.0, NaN)
         fixtures.append(("golden:kmi_v1", True, GOLDEN_KMI_PATH))
@@ -138,8 +161,8 @@ def main():
             fixtures.append((f"mutation:{mname}", expected_s == "true", mut_dir / fname))
 
         # 4. Run same-source --kmi-validate-bytes and --dump-ir-json --kmi for every fixture
-        manifest_rows = []
-        for idx, (label, expected_ok, kmi_path) in enumerate(fixtures):
+        def _inspect_fixture(item):
+            idx, (label, expected_ok, kmi_path) = item
             val_out = run([keel_bin, "--kmi-validate-bytes", kmi_path], env=env)
             val_json = json.loads(val_out)
             if "ok" not in val_json or not isinstance(val_json["ok"], bool):
@@ -149,9 +172,14 @@ def main():
             ir_json = run([keel_bin, "--dump-ir-json", "--kmi", kmi_path], env=env)
             json_path = json_dir / f"{idx:03d}.json"
             json_path.write_text(ir_json, encoding="utf-8")
-            manifest_rows.append(
-                f"{label}\t{'true' if expected_ok else 'false'}\t{'true' if keel_ok else 'false'}\t{json_path}"
-            )
+            return f"{label}\t{'true' if expected_ok else 'false'}\t{'true' if keel_ok else 'false'}\t{json_path}"
+
+        indexed = list(enumerate(fixtures))
+        if workers <= 1:
+            manifest_rows = [_inspect_fixture(item) for item in indexed]
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(indexed))) as pool:
+                manifest_rows = list(pool.map(_inspect_fixture, indexed))
 
         manifest_path = work / "manifest.tsv"
         manifest_path.write_text("\n".join(manifest_rows) + "\n", encoding="utf-8")

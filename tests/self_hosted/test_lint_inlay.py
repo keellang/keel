@@ -110,16 +110,25 @@ class Lsp:
         self.send("textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]}, False)
 
     def finish(self):
-        self.send("shutdown", {})
-        self.send("exit", {}, False)
-        self.proc.stdin.close()
         try:
-            self.proc.wait(timeout=30)
+            self.send("shutdown", {})
+            self.send("exit", {}, False)
         finally:
-            if self.proc.poll() is None:
-                self.proc.kill()
-            self.proc.stdout.close()
-            self.proc.stderr.close()
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=30)
+            finally:
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                    self.proc.wait(timeout=10)
+                for st in (self.proc.stdout, self.proc.stderr):
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
 
 
 def lsp_session(keel, args, root_uri, uri, main_decl, env):
@@ -194,20 +203,33 @@ def lsp_session(keel, args, root_uri, uri, main_decl, env):
 
 
 def suite_inlay(keel):
-    checks = 0
     with tempfile.TemporaryDirectory(prefix="keel_inlay_") as tmp:
         root = os.path.realpath(tmp)
         app = os.path.join(root, "app")
         write_bytes(os.path.join(app, "keel.toml"), b'[package]\nname = "app"\nversion = "0.1.0"\n')
         main_p = os.path.join(app, "src", "main.keel")
         write_bytes(main_p, b"pub fn main() -> Int / {} = 0\n")
-        # workspace mode (`keel lsp` with a keel.toml root)
-        checks += lsp_session(keel, ["lsp"], h.file_uri(app), h.file_uri(main_p), "pub fn main() -> Int / {}", h.make_env())
-        # single-document mode, also under GC stress
-        single = h.file_uri(os.path.join(root, "single.keel"))
-        checks += lsp_session(keel, ["--lsp"], None, single, "fn main() -> Int", h.make_env())
-        checks += lsp_session(keel, ["--lsp"], None, single, "fn main() -> Int", h.make_env({"KEEL_GC_STRESS": "1"}))
-    return checks
+        single_norm = h.file_uri(os.path.join(root, "single_norm", "single.keel"))
+        single_gc = h.file_uri(os.path.join(root, "single_gc", "single.keel"))
+        home_gc = os.path.join(root, "home_gc")
+        home_ws = os.path.join(root, "home_ws")
+        home_norm = os.path.join(root, "home_norm")
+        for d in (home_gc, home_ws, home_norm):
+            os.makedirs(d, exist_ok=True)
+        # Start the slowest KEEL_GC_STRESS=1 session first so all 3 LSP sessions overlap cleanly.
+        tasks = [
+            lambda: h.run_with_permits(
+                lambda: lsp_session(keel, ["--lsp"], None, single_gc, "fn main() -> Int", h.make_env({"KEEL_HOME": home_gc, "KEEL_GC_STRESS": "1"})),
+                stress=True,
+            ),
+            lambda: h.run_with_permits(
+                lambda: lsp_session(keel, ["lsp"], h.file_uri(app), h.file_uri(main_p), "pub fn main() -> Int / {}", h.make_env({"KEEL_HOME": home_ws})),
+            ),
+            lambda: h.run_with_permits(
+                lambda: lsp_session(keel, ["--lsp"], None, single_norm, "fn main() -> Int", h.make_env({"KEEL_HOME": home_norm})),
+            ),
+        ]
+        return sum(h.parallel_call(tasks))
 
 
 # ---- keel lint --------------------------------------------------------------
@@ -377,7 +399,7 @@ def suite_lint(keel):
 
 
 def run(keel):
-    return suite_inlay(keel) + suite_lint(keel)
+    return sum(h.parallel_call([lambda: suite_inlay(keel), lambda: suite_lint(keel)]))
 
 
 if __name__ == "__main__":
