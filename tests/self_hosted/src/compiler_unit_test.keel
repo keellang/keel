@@ -1328,6 +1328,124 @@ pub fn test_wasm_wave2_fast_layer_b_and_deopt() -> Result[Unit, String] / {IO, A
     .RunOk(v, _, _) => v,
     .RunPanic(f, _, _) => return .Err("wasm_vm panicked: ${f.primary}")
   }
+  if (got_vm != want) { return .Err("wasm_vm mismatch: want=${want} got=${got_vm}") }
+  .Ok(unit)
+}
+
+pub fn test_wasm_wave3_rot_mutlist_mux_and_sync_vm() -> Result[Unit, String] / {IO, Async, Mut} {
+  // 1. Direct Wasm_bin / Wasm_bin_decode / Wasm_bin_validate / Wasm_bin_wat / Wasm_vm I64Rotl & I64Rotr test.
+  let ft = wb.FuncType([.I64, .I64], [.I64])
+  let rot_mod = wb.Module(
+    [ft], [],
+    [
+      wb.FuncBody(0, [], [.LocalGet(0), .LocalGet(1), .I64Rotl]),
+      wb.FuncBody(0, [], [.LocalGet(0), .LocalGet(1), .I64Rotr])
+    ],
+    .None, .None, [],
+    [wb.Export("rotl", .ExpFunc, 0), wb.Export("rotr", .ExpFunc, 1)],
+    .None, [], []
+  )
+  let raw_rot = wb.encode(rot_mod)
+  let dec_rot = match wdec.decode(raw_rot) { .Ok(m) => m, .Err(e) => return .Err("rot decode: ${e}") }
+  match wval.validate(dec_rot) { .Ok(_) => unit, .Err(e) => return .Err("rot validate: ${e}") }
+  let wat_rot = wwat.to_wat(dec_rot)
+  if !str_contains(wat_rot, "i64.rotl") || !str_contains(wat_rot, "i64.rotr") {
+    return .Err("rot wat missing i64.rotl/i64.rotr: ${wat_rot}")
+  }
+  let inst_rot = match wvm.instantiate([], raw_rot) {
+    .Ok(i) => i, .Err(e) => return .Err("rot inst: ${e}")
+  }
+  let x_val = 0x0123_4567_89ab_cdef
+  let rl0 = match wvm.call_export(inst_rot, "rotl", [.VI64(x_val), .VI64(0)]) {
+    .Ok(vs) if vs.len == 1 => match vs[0] { .VI64(n) => n, _ => -1 },
+    _ => return .Err("rotl(0) failed")
+  }
+  let rr64 = match wvm.call_export(inst_rot, "rotr", [.VI64(x_val), .VI64(64)]) {
+    .Ok(vs) if vs.len == 1 => match vs[0] { .VI64(n) => n, _ => -1 },
+    _ => return .Err("rotr(64) failed")
+  }
+  let rl8 = match wvm.call_export(inst_rot, "rotl", [.VI64(x_val), .VI64(8)]) {
+    .Ok(vs) if vs.len == 1 => match vs[0] { .VI64(n) => n, _ => -1 },
+    _ => return .Err("rotl(8) failed")
+  }
+  let rr8 = match wvm.call_export(inst_rot, "rotr", [.VI64(rl8), .VI64(8)]) {
+    .Ok(vs) if vs.len == 1 => match vs[0] { .VI64(n) => n, _ => -1 },
+    _ => return .Err("rotr(8) failed")
+  }
+  if rl0 != x_val || rr64 != x_val || rr8 != x_val {
+    return .Err("rot VM semantics mismatch")
+  }
+
+  // 2. End-to-end Wave 3 compiler lowering: rotate collapse, MuxPlan >=2^32 guard,
+  // 8-lane LE gather, byte_at(base+k) overflow vs OOB, cross-function Layer B MutList + pop + (Int,Int) return.
+  let src = [
+    "fn rotr64(x: Int, k: Int) -> Int = (x >>> k) | (x << (64 - k))",
+    "fn rotl64(x: Int, k: Int) -> Int = (x << k) | (x >>> (64 - k))",
+    "fn pick5(i: Int, a: Int, b: Int, c: Int, d: Int, e: Int) -> Int = match i {",
+    "  0 => a, 1 => b, 2 => c, 3 => d, _ => e",
+    "}",
+    "fn load_u64_le(bs: Bytes, base: Int) -> Int {",
+    "  let b0 = bs.byte_at(base)",
+    "  let b1 = bs.byte_at(base + 1)",
+    "  let b2 = bs.byte_at(base + 2)",
+    "  let b3 = bs.byte_at(base + 3)",
+    "  let b4 = bs.byte_at(base + 4)",
+    "  let b5 = bs.byte_at(base + 5)",
+    "  let b6 = bs.byte_at(base + 6)",
+    "  let b7 = bs.byte_at(base + 7)",
+    "  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)",
+    "}",
+    "fn push_pair(ml: MutList[Int], a: Int, b: Int) -> Unit / Mut { ml.push(a); ml.push(b) }",
+    "fn pop_two(ml: MutList[Int]) -> (Int, Int) / Mut {",
+    "  let x = match ml.pop() { .Some(v) => v, .None => -10 }",
+    "  let y = match ml.pop() { .Some(v) => v, .None => -20 }",
+    "  (x, y)",
+    "}",
+    "fn run_fast(bs: Bytes, hi_idx: Int) -> Int / Mut {",
+    "  let w = load_u64_le(bs, 1)",
+    "  let r = rotl64(rotr64(w, 24), 24)",
+    "  let m_hi = pick5(hi_idx, 11, 22, 33, 44, 55)",
+    "  let m_neg = pick5(-1, 11, 22, 33, 44, 55)",
+    "  let m_two = pick5(2, 11, 22, 33, 44, 55)",
+    "  let ml = MutList[Int].new()",
+    "  push_pair(ml, m_hi + m_neg, m_two)",
+    "  let (a, b) = pop_two(ml)",
+    "  let (c, _) = pop_two(ml)",
+    "  r ^ (a * 100 + b * 10 - c)",
+    "}",
+    "fn mul_check(a: Int, b: Int) -> Int = a * b",
+    "fn byte_off(bs: Bytes, base: Int) -> Int = bs.byte_at(base + 3)",
+    "fn bad_rot(x: Int) -> Int = rotr64(x, 0)",
+    "fn main() -> (Int, Int, String, String, String, String) / Mut {",
+    "  let f = run_fast(b\"Z01234567Q\", 1 << 32)",
+    "  let mok = mul_check(3037000499, 3037000499)",
+    "  let e_mul = match recover { mul_check(3037000500, 3037000500) } { .Err(err) => err.primary, .Ok(_) => \"ok\" }",
+    "  let e_ovf = match recover { byte_off(b\"abcd\", 9223372036854775807) } { .Err(err) => err.primary, .Ok(_) => \"ok\" }",
+    "  let e_oob = match recover { byte_off(b\"abcd\", 5) } { .Err(err) => err.primary, .Ok(_) => \"ok\" }",
+    "  let e_rot = match recover { bad_rot(7) } { .Err(err) => err.primary, .Ok(_) => \"ok\" }",
+    "  (f, mok, e_mul, e_ovf, e_oob, e_rot)",
+    "}"
+  ].join("\n")
+  let verified = ir_source.lower("wasm_wave3.keel", src)?
+  let wat = wc.dump_wat(verified)
+  if !str_contains(wat, "i64.rotr") || !str_contains(wat, "i64.rotl") ||
+     !str_contains(wat, "i64.load align=1") || !str_contains(wat, "select") {
+    return .Err("expected Wave 3 WAT to contain i64.rotr, i64.rotl, i64.load align=1, and select")
+  }
+  let wasm_bytes = wc.compile(verified)?
+  let m = match wdec.decode(wasm_bytes) { .Ok(md) => md, .Err(e) => return .Err("decode: ${e}") }
+  if m.m_imports.len != 7 || m.m_exports.len != 4 {
+    return .Err("WASM Wave 3 altered ABI v3 import/export count")
+  }
+  let ev_out = await ir_eval.eval_program(verified)
+  let want = match ev_out.result {
+    .Ok(v) => ev.show_value(v),
+    .Err(f) => return .Err("eval panicked: ${f.primary}")
+  }
+  let got_vm = match wr.run_bytes(wasm_bytes, .None, [], true) {
+    .RunOk(v, _, _) => v,
+    .RunPanic(f, _, _) => return .Err("wasm_vm panicked: ${f.primary}")
+  }
   if got_vm != want { return .Err("wasm_vm mismatch: want=${want} got=${got_vm}") }
   .Ok(unit)
 }

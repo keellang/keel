@@ -192,18 +192,18 @@ function fnvInt64(h, n) {
   return acc;
 }
 
+const scratchF64Buf = new ArrayBuffer(16);
+const scratchF64Dv = new DataView(scratchF64Buf);
+const emptyU8 = new Uint8Array(0);
+
 function floatBits64(f) {
-  const buf = new ArrayBuffer(8);
-  const dv = new DataView(buf);
-  dv.setFloat64(0, f, true);
-  return dv.getBigInt64(0, true);
+  scratchF64Dv.setFloat64(0, f, true);
+  return scratchF64Dv.getBigInt64(0, true);
 }
 
 function bits64ToFloat(bits) {
-  const buf = new ArrayBuffer(8);
-  const dv = new DataView(buf);
-  dv.setBigInt64(0, bits, true);
-  return dv.getFloat64(0, true);
+  scratchF64Dv.setBigInt64(0, bits, true);
+  return scratchF64Dv.getFloat64(0, true);
 }
 
 // Scalars use their JS primitive except for Rune, whose numeric payload
@@ -288,9 +288,9 @@ function show(v) {
     case "tuple": return "(" + items(v.items) + ")";
     case "variant": return "." + v.tag + (v.items.length ? "(" + items(v.items) + ")" : "");
     case "record": {
-      const fs = v.schema.fields;
+      const fs = v.schema.fields, vals = v.vals;
       const parts = new Array(fs.length);
-      for (let i = 0; i < fs.length; i++) parts[i] = fs[i] + " = " + show(v.fields[fs[i]]);
+      for (let i = 0; i < fs.length; i++) parts[i] = fs[i] + " = " + show(vals[i]);
       return "{" + parts.join(", ") + "}";
     }
     case "class": return "<" + v.owner + ">";
@@ -656,15 +656,68 @@ function binary(at, op, a, b) {
   }
 }
 
-// Hash buckets use portable Keel hashes. Entries also belong to an
-// insertion-ordered set, so replacement leaves the original key in place.
-const table = k => ({ k, ordered: new Set(), buckets: new Map() });
+// Hash buckets use portable Keel hashes. Primitive keys (String/Int/Bool) use
+// a direct JS Map for O(1) lookup without UTF-8 encoding or BigInt FNV hashing,
+// computing e.hash lazily only if the Map/Set itself is hashed.
+const table = k => ({ k, ordered: new Set(), buckets: new Map(), prim: new Map() });
+
+function isPrimKey(key) {
+  const t = typeof key;
+  return t === "string" || t === "bigint" || t === "boolean";
+}
+
+function primKeyHash(v) {
+  if (typeof v === "bigint") return fnvInt64(fnvByte(FNV_OFFSET, 3), v);
+  if (typeof v === "boolean") return fnvByte(fnvByte(FNV_OFFSET, 2), Number(v));
+  return writeData(FNV_OFFSET, 0x53, utf8Encoder.encode(v));
+}
+
+function entryHash(e) {
+  return e.hash !== null ? e.hash : (e.hash = primKeyHash(e.key));
+}
+
+function addPrimEntry(t, key, item, hash = null) {
+  const entry = { hash, key, item };
+  t.prim.set(key, entry);
+  t.ordered.add(entry);
+}
 
 function addEntry(t, hash, key, item) {
   const entry = { hash, key, item };
   if (!t.buckets.has(hash)) t.buckets.set(hash, []);
   t.buckets.get(hash).unshift(entry);
   t.ordered.add(entry);
+}
+
+function tablePrimOp(t, op, key, value) {
+  const found = t.prim.get(key);
+  switch (op) {
+    case "get": return [found !== undefined ? some(found.item) : none, false];
+    case "contains": return [found !== undefined, false];
+    case "insert": {
+      if (t.k === "set") {
+        if (found === undefined) {
+          addPrimEntry(t, key, unit, null);
+          return [true, true];
+        }
+        return [false, false];
+      }
+      if (found === undefined) {
+        addPrimEntry(t, key, value, null);
+        return [none, true];
+      }
+      const prev = some(found.item);
+      found.item = value;
+      return [prev, true];
+    }
+    case "remove": {
+      if (found === undefined) return [t.k === "map" ? none : false, false];
+      t.ordered.delete(found);
+      t.prim.delete(key);
+      return [t.k === "map" ? some(found.item) : true, true];
+    }
+    default: return invalid(op);
+  }
 }
 
 function writeData(h, tag, data) {
@@ -707,7 +760,52 @@ function* hashValue(call, h, v) {
     case "set": case "map": {
       let sum = 0n;
       for (const e of v.ordered) {
-        sum += v.k === "set" ? e.hash : yield* hashValue(call, fnvInt64(FNV_OFFSET, e.hash), e.item);
+        const eh = entryHash(e);
+        sum += v.k === "set" ? eh : yield* hashValue(call, fnvInt64(FNV_OFFSET, eh), e.item);
+      }
+      h = fnvInt64(fnvByte(h, v.k === "set" ? 0x15 : 0x16), BigInt(v.ordered.size));
+      return fnvInt64(h, sum);
+    }
+    default: return invalid("value has no inherent Hashable");
+  }
+}
+
+function hashValueSync(syncCall, h, v) {
+  switch (typeof v) {
+    case "bigint": return fnvInt64(fnvByte(h, 3), v);
+    case "boolean": return fnvByte(fnvByte(h, 2), Number(v));
+    case "string": return writeData(h, 0x53, utf8Encoder.encode(v));
+  }
+  switch (v.k) {
+    case "unit": return fnvByte(h, 1);
+    case "rune": return fnvInt64(fnvByte(h, 5), BigInt(v.value));
+    case "bytes": return writeData(h, 0x42, v.data);
+    case "simd":
+      if (v.kind === 3) return invalid("value has no inherent Hashable");
+      return fnvInt64(fnvInt64(fnvByte(h, 0x30 + v.kind), v.lo), v.hi);
+    case "tuple": case "list":
+      h = fnvInt64(fnvByte(h, v.k === "tuple" ? 0x18 : 0x14), BigInt(v.items.length));
+      for (let i = 0; i < v.items.length; i++) h = hashValueSync(syncCall, h, v.items[i]);
+      return h;
+    case "variant":
+      if (v.owner === "Option") {
+        if (v.tag === "None") return fnvByte(h, 0x10);
+        return hashValueSync(syncCall, fnvByte(h, 0x11), v.items[0]);
+      }
+      if (v.owner === "Result") {
+        return hashValueSync(syncCall, fnvByte(h, v.tag === "Ok" ? 0x12 : 0x13), v.items[0]);
+      }
+      // Nominal enum and record keys use their inherent implementation.
+    case "record": {
+      const state = { k: "hash", value: h };
+      syncCall(v.owner + ".hash", [v, state]);
+      return state.value;
+    }
+    case "set": case "map": {
+      let sum = 0n;
+      for (const e of v.ordered) {
+        const eh = entryHash(e);
+        sum += v.k === "set" ? eh : hashValueSync(syncCall, fnvInt64(FNV_OFFSET, eh), e.item);
       }
       h = fnvInt64(fnvByte(h, v.k === "set" ? 0x15 : 0x16), BigInt(v.ordered.size));
       return fnvInt64(h, sum);
@@ -720,6 +818,16 @@ function* findEntry(call, t, hash, key) {
   for (const e of t.buckets.get(hash) || []) {
     if (yield* equal(call, true, e.key, key)) return e;
   }
+}
+
+function findEntrySync(syncCall, t, hash, key) {
+  const bucket = t.buckets.get(hash);
+  if (!bucket) return undefined;
+  for (let i = 0; i < bucket.length; i++) {
+    const e = bucket[i];
+    if (equalFullSync(syncCall, true, e.key, key)) return e;
+  }
+  return undefined;
 }
 
 function* equal(call, key, a, b) {
@@ -744,10 +852,9 @@ function* equal(call, key, a, b) {
       if (a.owner !== b.owner) return false;
       if (key && a.owner !== "Option" && a.owner !== "Result") return yield call(a.owner + ".eq", [a, b]);
       if (a.k === "record") {
-        const fs = a.schema.fields;
-        for (let i = 0; i < fs.length; i++) {
-          const n = fs[i];
-          if (!(yield* equal(call, key, a.fields[n], b.fields[n]))) return false;
+        const av = a.vals, bv = b.vals;
+        for (let i = 0; i < av.length; i++) {
+          if (!(yield* equal(call, key, av[i], bv[i]))) return false;
         }
         return true;
       }
@@ -762,7 +869,9 @@ function* equal(call, key, a, b) {
     case "map": case "set":
       if (a.ordered.size !== b.ordered.size) return false;
       for (const e of a.ordered) {
-        const other = yield* findEntry(call, b, e.hash, e.key);
+        const other = isPrimKey(e.key)
+          ? b.prim.get(e.key)
+          : yield* findEntry(call, b, entryHash(e), e.key);
         if (!other || (a.k === "map" && !(yield* equal(call, key, e.item, other.item)))) return false;
       }
       return true;
@@ -770,9 +879,79 @@ function* equal(call, key, a, b) {
   }
 }
 
+function equalFullSync(syncCall, key, a, b) {
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (a.k !== b.k) return false;
+  switch (a.k) {
+    case "unit": return true;
+    case "rune": return a.value === b.value;
+    case "bytes": return bytesEqual(a.data, b.data);
+    case "simd":
+      if (a.kind !== b.kind) return false;
+      if (a.kind === 3) return bits64ToFloat(a.lo) === bits64ToFloat(b.lo) && bits64ToFloat(a.hi) === bits64ToFloat(b.hi);
+      return a.lo === b.lo && a.hi === b.hi;
+    case "range": return a.start === b.start && a.stop === b.stop && a.inclusive === b.inclusive;
+    case "failure":
+      return a.message === b.message && a.suppressed.length === b.suppressed.length &&
+        a.suppressed.every(([message], i) => message === b.suppressed[i][0]);
+    case "record": case "variant":
+      if (a.owner !== b.owner) return false;
+      if (key && a.owner !== "Option" && a.owner !== "Result") return syncCall(a.owner + ".eq", [a, b]);
+      if (a.k === "record") {
+        const av = a.vals, bv = b.vals;
+        for (let i = 0; i < av.length; i++) {
+          if (!equalFullSync(syncCall, key, av[i], bv[i])) return false;
+        }
+        return true;
+      }
+      if (a.tag !== b.tag) return false;
+    case "list": case "tuple":
+      if (a.items.length !== b.items.length) return false;
+      for (let i = 0; i < a.items.length; ++i) {
+        if (!equalFullSync(syncCall, key, a.items[i], b.items[i])) return false;
+      }
+      return true;
+    case "map": case "set":
+      if (a.ordered.size !== b.ordered.size) return false;
+      for (const e of a.ordered) {
+        const other = isPrimKey(e.key)
+          ? b.prim.get(e.key)
+          : findEntrySync(syncCall, b, entryHash(e), e.key);
+        if (!other || (a.k === "map" && !equalFullSync(syncCall, key, e.item, other.item))) return false;
+      }
+      return true;
+    default: return false;
+  }
+}
+
 function* tableMember(call, t, op, key, value) {
+  if (isPrimKey(key)) return tablePrimOp(t, op, key, value);
   const hash = yield* hashValue(call, FNV_OFFSET, key);
   const found = yield* findEntry(call, t, hash, key);
+  const previous = found ? some(found.item) : none;
+  switch (op) {
+    case "get": return [previous, false];
+    case "contains": return [!!found, false];
+    case "insert":
+      if (!found) addEntry(t, hash, key, value ?? unit);
+      else if (t.k === "map") found.item = value;
+      return t.k === "map" ? [previous, true] : [!found, !found];
+    case "remove":
+      if (found) {
+        t.ordered.delete(found);
+        const bucket = t.buckets.get(hash);
+        bucket.splice(bucket.indexOf(found), 1);
+        if (!bucket.length) t.buckets.delete(hash);
+      }
+      return [t.k === "map" ? previous : !!found, !!found];
+    default: return invalid(op);
+  }
+}
+
+function tableMemberSync(syncCall, t, op, key, value) {
+  if (isPrimKey(key)) return tablePrimOp(t, op, key, value);
+  const hash = hashValueSync(syncCall, FNV_OFFSET, key);
+  const found = findEntrySync(syncCall, t, hash, key);
   const previous = found ? some(found.item) : none;
   switch (op) {
     case "get": return [previous, false];
@@ -827,7 +1006,6 @@ function index(at, len, i) {
 
 function equalSync(a, b) {
   if (typeof a !== "object" || typeof b !== "object") return a === b;
-  if (a === b) return true;
   if (a.k !== b.k) return false;
   switch (a.k) {
     case "unit": return true;
@@ -843,10 +1021,10 @@ function equalSync(a, b) {
         a.suppressed.every(([message], i) => message === b.suppressed[i][0]);
     case "record": {
       if (a.owner !== b.owner) return false;
-      const fs = a.schema.fields;
-      for (let i = 0; i < fs.length; i++) {
-        const n = fs[i];
-        if (!equalSync(a.fields[n], b.fields[n])) return false;
+      const av = a.vals, bv = b.vals;
+      for (let i = 0; i < av.length; i++) {
+        const r = equalSync(av[i], bv[i]);
+        if (!r) return r;
       }
       return true;
     }
@@ -855,16 +1033,15 @@ function equalSync(a, b) {
     case "list": case "tuple":
       if (a.items.length !== b.items.length) return false;
       for (let i = 0; i < a.items.length; ++i) {
-        if (!equalSync(a.items[i], b.items[i])) return false;
+        const r = equalSync(a.items[i], b.items[i]);
+        if (!r) return r;
       }
       return true;
     default: return null; // fall back to generator equal for map/set
   }
 }
 
-function field(at, recv, name) {
-  const v = contents(recv);
-  if (v.k === "record" || v.k === "class") return v.fields[name];
+function fieldOther(at, v, name) {
   if (v.k === "failure") {
     if (name === "primary") return v.message;
     if (name === "suppressed") return list(v.suppressed.map(([s]) => s));
@@ -877,6 +1054,12 @@ function field(at, recv, name) {
   }
   if (name === "len") return BigInt(length(v));
   return invalid(name);
+}
+
+function field(at, recv, name) {
+  const v = contents(recv);
+  if (v.k === "record" || v.k === "class") return v.vals[v.schema.indexMap.get(name)];
+  return fieldOther(at, v, name);
 }
 
 function byteView(v) {
@@ -909,38 +1092,100 @@ function asByte(at, n) {
   return Number(n);
 }
 
-function stringOp(at, op, args) {
-  const [recv, b, c] = args;
+function stringOp(at, op, recv, b, c) {
   const a = recv === undefined ? undefined : contents(recv);
   switch (op) {
     case "show": return scalarString(recv);
-    case "empty": return bytes(new Uint8Array());
-    case "from_string": case "bytes": return bytes(utf8Encoder.encode(a));
-    case "byte_len": return BigInt(utf8Encoder.encode(a).length);
+    case "empty": return bytes(emptyU8);
+    case "from_string": case "bytes": {
+      const len = a.length;
+      if (len === 0) return bytes(emptyU8);
+      if (len <= 96) {
+        const out = new Uint8Array(len);
+        let ascii = true;
+        for (let i = 0; i < len; i++) {
+          const ch = a.charCodeAt(i);
+          if (ch >= 0x80) { ascii = false; break; }
+          out[i] = ch;
+        }
+        if (ascii) return bytes(out);
+      }
+      return bytes(utf8Encoder.encode(a));
+    }
+    case "byte_len": {
+      const len = a.length;
+      if (len <= 96) {
+        let ascii = true;
+        for (let i = 0; i < len; i++) {
+          if (a.charCodeAt(i) >= 0x80) { ascii = false; break; }
+        }
+        if (ascii) return BigInt(len);
+      }
+      return BigInt(utf8Encoder.encode(a).length);
+    }
     case "concat": return a + b;
     case "rune_spans": {
       let stop = 0n;
-      return list(Array.from(a, s => {
-        const value = s.codePointAt(0);
+      const out = [];
+      for (let i = 0, len = a.length; i < len; i++) {
+        let value = a.charCodeAt(i);
+        if (value >= 0xd800 && value <= 0xdbff && i + 1 < len) {
+          const lo = a.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            value = ((value - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+            i++;
+          }
+        }
         const start = stop;
         stop += value < 0x80 ? 1n : value < 0x800 ? 2n : value < 0x10000 ? 3n : 4n;
-        return tuple([{ k: "rune", value }, start, stop]);
-      }));
+        out.push(tuple([{ k: "rune", value }, start, stop]));
+      }
+      return list(out);
     }
-    case "runes": return list(Array.from(a, s => ({ k: "rune", value: s.codePointAt(0) })));
-    case "to_string":
-      try { return ok(utf8Decoder.decode(a.data)); }
+    case "runes": {
+      const out = [];
+      for (let i = 0, len = a.length; i < len; i++) {
+        let value = a.charCodeAt(i);
+        if (value >= 0xd800 && value <= 0xdbff && i + 1 < len) {
+          const lo = a.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            value = ((value - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+            i++;
+          }
+        }
+        out.push({ k: "rune", value });
+      }
+      return list(out);
+    }
+    case "to_string": {
+      const d = a.data, dlen = d.length;
+      if (dlen === 0) return ok("");
+      if (dlen <= 96) {
+        let ascii = true;
+        for (let i = 0; i < dlen; i++) {
+          if (d[i] >= 0x80) { ascii = false; break; }
+        }
+        if (ascii) {
+          if (dlen === 1) return ok(String.fromCharCode(d[0]));
+          if (dlen === 2) return ok(String.fromCharCode(d[0], d[1]));
+          if (dlen === 3) return ok(String.fromCharCode(d[0], d[1], d[2]));
+          if (dlen === 4) return ok(String.fromCharCode(d[0], d[1], d[2], d[3]));
+          return ok(String.fromCharCode.apply(null, d));
+        }
+      }
+      try { return ok(utf8Decoder.decode(d)); }
       catch (error) {
         if (!(error instanceof TypeError)) throw error;
         return err("invalid UTF-8");
       }
+    }
     case "len": return BigInt(length(a));
     case "byte_at": return BigInt(a.data[index(at, length(a), b)]);
     case "push_byte": {
       const bv = asByte(at, b);
       const used = a.used;
       if (used >= a.data.length) {
-        const buf = new Uint8Array(Math.max(used + 1, 16, 2 * a.data.length));
+        const buf = new Uint8Array(Math.max(used + 1, 32, 2 * a.data.length));
         buf.set(a.data);
         a.data = buf;
       }
@@ -953,13 +1198,89 @@ function stringOp(at, op, args) {
       a.data[index(at, a.used, b)] = value;
       break;
     }
-    case "push_string": appendBytes(a, utf8Encoder.encode(b)); break;
+    case "push_string": {
+      const slen = b.length;
+      if (slen === 0) break;
+      if (slen <= 128) {
+        const used = a.used;
+        const need = used + slen;
+        if (need > a.data.length) {
+          const buf = new Uint8Array(Math.max(need, 32, 2 * a.data.length));
+          buf.set(a.data.subarray(0, used));
+          a.data = buf;
+        }
+        const dst = a.data;
+        let ascii = true;
+        for (let i = 0; i < slen; i++) {
+          const ch = b.charCodeAt(i);
+          if (ch >= 0x80) { ascii = false; break; }
+          dst[used + i] = ch;
+        }
+        if (ascii) {
+          a.used = need;
+          break;
+        }
+      }
+      appendBytes(a, utf8Encoder.encode(b));
+      break;
+    }
     case "push_slice": appendBytes(a, b.data); break;
     case "write_int": a.value = fnvInt64(fnvByte(a.value, 3), b); break;
     case "write_bytes": a.value = writeData(a.value, 0x42, b.data); break;
     default: return invalid(op);
   }
   return unit;
+}
+
+function snapshotTable(v) {
+  const copy = table(v.k);
+  for (const e of v.ordered) {
+    if (isPrimKey(e.key)) addPrimEntry(copy, e.key, e.item, e.hash);
+    else addEntry(copy, e.hash, e.key, e.item);
+  }
+  return copy;
+}
+
+function collectionMemberSync(at, syncCall, op, recv, b, c) {
+  const v = contents(recv);
+  let result = unit, changed = false;
+  switch (op) {
+    case "push": v.items.push(b); changed = true; break;
+    case "pop":
+      changed = v.items.length !== 0;
+      result = changed ? some(v.items.pop()) : none;
+      break;
+    case "set": v.items[index(at, v.items.length, b)] = c; changed = true; break;
+    case "map": case "for_each": {
+      const items = v.items;
+      const mapped = op === "map" ? new Array(items.length) : null;
+      for (let i = 0; i < items.length; i++) {
+        const before = recv.version;
+        const value = syncCall(b.name, b.captures.length ? b.captures.concat([items[i]]) : [items[i]]);
+        if (recv.version !== before) throw new Panic("collection modified during iteration", at);
+        if (mapped) mapped[i] = value;
+      }
+      return mapped ? list(mapped) : unit;
+    }
+    case "join": return v.items.join(b);
+    case "insert": case "remove": case "contains": case "get":
+      if (op === "get" && v.k === "list") {
+        return b >= 0n && b < v.items.length ? some(v.items[Number(b)]) : none;
+      }
+      [result, changed] = tableMemberSync(syncCall, v, op, b, c);
+      break;
+    case "entries": {
+      const out = new Array(v.ordered.size);
+      let idx = 0;
+      for (const e of v.ordered) out[idx++] = tuple([e.key, e.item]);
+      return list(out);
+    }
+    case "snapshot":
+      return v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
+    default: return stringOp(at, op, recv, b, c);
+  }
+  if (changed && recv.k === "mutable") ++recv.version;
+  return result;
 }
 
 function* collectionMember(at, call, op, args) {
@@ -991,13 +1312,9 @@ function* collectionMember(at, call, op, args) {
       [result, changed] = yield* tableMember(call, v, op, b, c);
       break;
     case "entries": return list(Array.from(v.ordered, e => tuple([e.key, e.item])));
-    case "snapshot": {
-      if (v.k === "list") return list(v.items.slice());
-      const copy = table(v.k);
-      for (const e of v.ordered) addEntry(copy, e.hash, e.key, e.item);
-      return copy;
-    }
-    default: return stringOp(at, op, args);
+    case "snapshot":
+      return v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
+    default: return stringOp(at, op, recv, b, c);
   }
   if (changed && recv.k === "mutable") ++recv.version;
   return result;
@@ -1355,7 +1672,333 @@ const OP_RECOVER_EXIT = 64;
 const OP_SIMD_OP = 65;
 const OP_EVIDENCE_MAKE = 66;
 const OP_DEFER_PUSH = 67;
+const OP_COLL_SYNC = 68;
+const OP_CALL_INDIRECT = 69;
+const OP_CALL_WITNESS = 70;
 const NEED_GEN = Symbol("need_gen");
+
+const TERM_GOTO = 1;
+const TERM_BRANCH = 2;
+const TERM_SWITCH = 3;
+const TERM_RETURN = 4;
+const TERM_UNREACHABLE = 5;
+
+function applyEdge(slots, edges, edgeIdx, edgeTmp) {
+  const pair = edges[edgeIdx];
+  const dst = pair[0], src = pair[1];
+  const n = dst.length;
+  if (n === 1) {
+    slots[dst[0]] = slots[src[0]];
+  } else if (n === 2) {
+    const v0 = slots[src[0]], v1 = slots[src[1]];
+    slots[dst[0]] = v0;
+    slots[dst[1]] = v1;
+  } else if (n === 3) {
+    const v0 = slots[src[0]], v1 = slots[src[1]], v2 = slots[src[2]];
+    slots[dst[0]] = v0;
+    slots[dst[1]] = v1;
+    slots[dst[2]] = v2;
+  } else {
+    for (let j = 0; j < n; j++) edgeTmp[j] = slots[src[j]];
+    for (let j = 0; j < n; j++) slots[dst[j]] = edgeTmp[j];
+  }
+}
+
+function decodeStepTerms(bytes, fnList) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 8) return;
+  if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
+      bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) return;
+  let pos = 8;
+  const readUleb = () => {
+    let val = 0, shift = 0;
+    for (;;) {
+      if (pos >= bytes.length) return -1;
+      const b = bytes[pos++];
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return val >>> 0;
+      shift += 7;
+      if (shift > 35) return -1;
+    }
+  };
+  const readSleb32 = () => {
+    let val = 0, shift = 0, b = 0;
+    for (;;) {
+      if (pos >= bytes.length) return 0;
+      b = bytes[pos++];
+      val |= (b & 0x7f) << shift;
+      shift += 7;
+      if ((b & 0x80) === 0) break;
+      if (shift > 35) return 0;
+    }
+    if (shift < 32 && (b & 0x40) !== 0) val |= (~0 << shift);
+    return val | 0;
+  };
+  const skipName = () => {
+    const len = readUleb();
+    if (len < 0 || pos + len > bytes.length) { pos = bytes.length + 1; return; }
+    pos += len;
+  };
+  const skipLimits = () => {
+    const flags = bytes[pos++];
+    readUleb();
+    if (flags & 1) readUleb();
+  };
+
+  let numFuncImports = 0;
+  let elemFuncs = null;
+  let codeStart = -1, codeEnd = -1;
+  while (pos < bytes.length) {
+    const secId = bytes[pos++];
+    const secLen = readUleb();
+    if (secLen < 0 || pos + secLen > bytes.length) return;
+    const secEnd = pos + secLen;
+    if (secId === 2) {
+      const cnt = readUleb();
+      for (let i = 0; i < cnt && pos < secEnd; i++) {
+        skipName();
+        skipName();
+        const kind = bytes[pos++];
+        if (kind === 0x00) { readUleb(); numFuncImports++; }
+        else if (kind === 0x01) { pos++; skipLimits(); }
+        else if (kind === 0x02) { skipLimits(); }
+        else if (kind === 0x03) { pos += 2; }
+        else { pos = secEnd; break; }
+      }
+      pos = secEnd;
+    } else if (secId === 9) {
+      const cnt = readUleb();
+      if (cnt === 1 && bytes[pos] === 0x00 && bytes[pos + 1] === 0x41 && bytes[pos + 2] === 0x00 && bytes[pos + 3] === 0x0b) {
+        pos += 4;
+        const n = readUleb();
+        elemFuncs = new Int32Array(n);
+        for (let i = 0; i < n; i++) elemFuncs[i] = readUleb();
+      }
+      pos = secEnd;
+    } else if (secId === 10) {
+      codeStart = pos;
+      codeEnd = secEnd;
+      pos = secEnd;
+    } else {
+      pos = secEnd;
+    }
+  }
+  if (numFuncImports !== 7 || codeStart < 0) return;
+
+  pos = codeStart;
+  const bodyCount = readUleb();
+  if (bodyCount < fnList.length) return;
+  const bodyRanges = new Array(bodyCount);
+  for (let i = 0; i < bodyCount; i++) {
+    const bsz = readUleb();
+    if (bsz < 0 || pos + bsz > codeEnd) return;
+    bodyRanges[i] = [pos, pos + bsz];
+    pos += bsz;
+  }
+
+  for (let fi = 0; fi < fnList.length; fi++) {
+    const fn = fnList[fi];
+    const defIdx = elemFuncs ? (elemFuncs[fi] - numFuncImports) : fi;
+    if (defIdx < 0 || defIdx >= bodyCount) continue;
+    const [bStart, bEnd] = bodyRanges[defIdx];
+    pos = bStart;
+    const localGroups = readUleb();
+    for (let g = 0; g < localGroups; g++) {
+      readUleb();
+      pos++;
+    }
+    if (pos >= bEnd || bytes[bEnd - 1] !== 0x0b) continue;
+    const limitPos = bEnd - 1;
+    const ops = [];
+    const vals = [];
+    let ok = true;
+    while (pos < limitPos) {
+      const op = bytes[pos++];
+      let v = 0;
+      switch (op) {
+        case 0x00: case 0x05: case 0x0b: case 0x0f:
+        case 0x47: case 0x49: case 0x4d:
+          break;
+        case 0x03: case 0x04:
+          v = bytes[pos++];
+          if (v !== 0x40) ok = false;
+          break;
+        case 0x0c: case 0x10: case 0x20: case 0x21: case 0x22:
+          v = readUleb();
+          break;
+        case 0x36: {
+          const al = readUleb();
+          const off = readUleb();
+          if (al !== 2 || off !== 0) ok = false;
+          break;
+        }
+        case 0x41:
+          v = readSleb32();
+          break;
+        default:
+          ok = false;
+          break;
+      }
+      if (!ok) break;
+      ops.push(op);
+      vals.push(v);
+    }
+    if (!ok || pos !== limitPos) continue;
+
+    let nonNullSites = 0;
+    const nullPcs = [];
+    for (let pc = 0; pc < fn.sites.length; pc++) {
+      if (fn.sites[pc] === null) nullPcs.push(pc);
+      else nonNullSites++;
+    }
+
+    let opCalls = 0;
+    const parsedTerms = [];
+    let ti = 0;
+    const tlen = ops.length;
+    const parseJump = () => {
+      if (ti + 1 < tlen && ops[ti] === 0x41 && ops[ti + 1] === 0x21 && vals[ti + 1] === 1) {
+        const target = vals[ti];
+        ti += 2;
+        return { edge: -1, target };
+      }
+      if (ti + 4 < tlen &&
+          ops[ti] === 0x20 && vals[ti] === 0 &&
+          ops[ti + 1] === 0x41 &&
+          ops[ti + 2] === 0x10 && vals[ti + 2] === 4 &&
+          ops[ti + 3] === 0x41 &&
+          ops[ti + 4] === 0x21 && vals[ti + 4] === 1) {
+        const edge = vals[ti + 1];
+        const target = vals[ti + 3];
+        ti += 5;
+        return { edge, target };
+      }
+      return null;
+    };
+    const parseSwitchRest = (slot, cases) => {
+      if (ti + 4 < tlen &&
+          ops[ti] === 0x20 && vals[ti] === 0 &&
+          ops[ti + 1] === 0x41 && vals[ti + 1] === slot &&
+          ops[ti + 2] === 0x41 &&
+          ops[ti + 3] === 0x10 && vals[ti + 3] === 3 &&
+          ops[ti + 4] === 0x04) {
+        const tix = vals[ti + 2];
+        if (tix < 0 || tix >= fn.tags.length) return null;
+        ti += 5;
+        const yes = parseJump();
+        if (!yes || ti >= tlen || ops[ti] !== 0x05) return null;
+        ti++;
+        cases.push(fn.tags[tix], yes.edge, yes.target);
+        const res = parseSwitchRest(slot, cases);
+        if (!res || ti >= tlen || ops[ti] !== 0x0b) return null;
+        ti++;
+        return res;
+      }
+      const other = parseJump();
+      if (!other) return null;
+      return { k: TERM_SWITCH, slot, cases, otherEdge: other.edge, otherTarget: other.target };
+    };
+
+    while (ti < tlen) {
+      if (ops[ti] === 0x10 && vals[ti] === 1) {
+        opCalls++;
+        ti++;
+        continue;
+      }
+      if (ops[ti] === 0x10 && vals[ti] === 6) {
+        ti++;
+        if (ti >= tlen) { ok = false; break; }
+        if (ops[ti] === 0x00) {
+          parsedTerms.push({ k: TERM_UNREACHABLE });
+          ti++;
+          continue;
+        }
+        const jmp = parseJump();
+        if (jmp) {
+          parsedTerms.push({ k: TERM_GOTO, edge: jmp.edge, target: jmp.target });
+          continue;
+        }
+        if (ti + 4 < tlen &&
+            ops[ti] === 0x20 && vals[ti] === 0 &&
+            ops[ti + 1] === 0x41 &&
+            ops[ti + 2] === 0x10 && vals[ti + 2] === 5 &&
+            ops[ti + 3] === 0x41 && vals[ti + 3] === 0 &&
+            ops[ti + 4] === 0x0f) {
+          parsedTerms.push({ k: TERM_RETURN, slot: vals[ti + 1] });
+          ti += 5;
+          continue;
+        }
+        if (ti + 3 < tlen &&
+            ops[ti] === 0x20 && vals[ti] === 0 &&
+            ops[ti + 1] === 0x41 &&
+            ops[ti + 2] === 0x10 && vals[ti + 2] === 2 &&
+            ops[ti + 3] === 0x04) {
+          const slot = vals[ti + 1];
+          ti += 4;
+          const yes = parseJump();
+          if (!yes || ti >= tlen || ops[ti] !== 0x05) { ok = false; break; }
+          ti++;
+          const no = parseJump();
+          if (!no || ti >= tlen || ops[ti] !== 0x0b) { ok = false; break; }
+          ti++;
+          parsedTerms.push({
+            k: TERM_BRANCH, slot,
+            yesEdge: yes.edge, yesTarget: yes.target,
+            noEdge: no.edge, noTarget: no.target,
+          });
+          continue;
+        }
+        if (ti + 4 < tlen &&
+            ops[ti] === 0x20 && vals[ti] === 0 &&
+            ops[ti + 1] === 0x41 &&
+            ops[ti + 2] === 0x41 &&
+            ops[ti + 3] === 0x10 && vals[ti + 3] === 3 &&
+            ops[ti + 4] === 0x04) {
+          const slot = vals[ti + 1];
+          const tix = vals[ti + 2];
+          if (tix < 0 || tix >= fn.tags.length) { ok = false; break; }
+          ti += 5;
+          const yes = parseJump();
+          if (!yes || ti >= tlen || ops[ti] !== 0x05) { ok = false; break; }
+          ti++;
+          const cases = [fn.tags[tix], yes.edge, yes.target];
+          const sw = parseSwitchRest(slot, cases);
+          if (!sw || ti >= tlen || ops[ti] !== 0x0b) { ok = false; break; }
+          ti++;
+          parsedTerms.push(sw);
+          continue;
+        }
+        ok = false;
+        break;
+      }
+      ti++;
+    }
+    if (!ok || opCalls !== nonNullSites || parsedTerms.length !== nullPcs.length) continue;
+
+    const siteLen = fn.sites.length;
+    const edgeLen = fn.edges.length;
+    const checkJump = (edge, target) =>
+      target >= 0 && target < siteLen && (edge === -1 || (edge >= 0 && edge < edgeLen));
+    for (let bi = 0; bi < parsedTerms.length; bi++) {
+      const t = parsedTerms[bi];
+      if (t.k === TERM_GOTO && !checkJump(t.edge, t.target)) { ok = false; break; }
+      if (t.k === TERM_BRANCH && (!checkJump(t.yesEdge, t.yesTarget) || !checkJump(t.noEdge, t.noTarget))) {
+        ok = false;
+        break;
+      }
+      if (t.k === TERM_SWITCH) {
+        if (!checkJump(t.otherEdge, t.otherTarget)) { ok = false; break; }
+        for (let ci = 0; ci < t.cases.length; ci += 3) {
+          if (!checkJump(t.cases[ci + 1], t.cases[ci + 2])) { ok = false; break; }
+        }
+      }
+    }
+    if (!ok) continue;
+
+    const terms = new Array(siteLen).fill(null);
+    for (let bi = 0; bi < nullPcs.length; bi++) terms[nullPcs[bi]] = parsedTerms[bi];
+    fn.terms = terms;
+  }
+}
 
 class Runtime {
   constructor(options) {
@@ -1364,6 +2007,8 @@ class Runtime {
     this.frameCount = 0;
     this.nextId = 1;
     this.syncDepth = 0;
+    this.vmStack = [];
+    this.vmSp = 0;
     this.edgeTmp = [];
     this.scheduler = new Scheduler();
     this.constants = new Map();
@@ -1572,9 +2217,12 @@ class Runtime {
       if (typeof name !== "string" || (kind !== "record" && kind !== "class" && kind !== "enum") || !Array.isArray(fields)) {
         throw new Error("invalid Keel WASM metadata");
       }
-      return [name, { name, kind, fields }];
+      const indexMap = new Map();
+      for (let i = 0; i < fields.length; i++) indexMap.set(fields[i], i);
+      return [name, { name, kind, fields, indexMap }];
     }));
     const tableLen = exports.__keel_table.length;
+    const fnList = [];
     this.functions = new Map(metadata.functions.map((fn, i) => {
       if (!fn || typeof fn !== "object" || typeof fn.name !== "string" ||
           !Array.isArray(fn.sites) || !Array.isArray(fn.edges) || !Array.isArray(fn.tags) ||
@@ -1592,7 +2240,14 @@ class Runtime {
             !Number.isInteger(dst) || dst < 0 || !Array.isArray(args)) {
           throw new Error("Keel WASM metadata site index out of bounds");
         }
-        return { op, imm, ty, dst, args, at: spans[at], next: pc + 1, opId: OP_OTHER, aux: null };
+        const argc = args.length;
+        return {
+          op, imm, ty, dst, args, argc,
+          a0: argc > 0 ? args[0] : -1,
+          a1: argc > 1 ? args[1] : -1,
+          a2: argc > 2 ? args[2] : -1,
+          at: spans[at], next: pc + 1, opId: OP_OTHER, aux: null, icSchema: null, icIdx: -1,
+        };
       });
       let fastExec = null;
       if (fn.fast != null) {
@@ -1637,22 +2292,60 @@ class Runtime {
           throw new Error("invalid Keel WASM fast param spec: " + sp);
         });
         if (fFunc.length !== wasmArity) throw new Error("invalid Keel WASM fast table arity");
-        fastExec = { fn: fFunc, params: parsedParams, ret: fRet, mutates: fMut };
+        fastExec = {
+          fn: fFunc, params: parsedParams, ret: fRet, mutates: fMut, wasmArity,
+          argBuf: new Array(wasmArity), wbItems: [], wbPtr: [], wbIsF64: [],
+        };
       }
-      return [fn.name, { ...fn, sites, step, canSuspend: false, fastExec }];
+      const fnObj = {
+        ...fn, sites, step, canSuspend: false, fastExec, terms: null, slotCount: 0,
+        usesEqHash: false, usesClosures: false, directCallees: [],
+      };
+      fnList.push(fnObj);
+      return [fn.name, fnObj];
     }));
     this.fastBase = (this.memory.buffer.byteLength + 7) & ~7;
     this.fastEnd = this.memory.buffer.byteLength;
     this.initializers = new Map(metadata.consts);
+    decodeStepTerms(bytes, fnList);
     this.compileSites();
   }
 
   compileSites() {
+    const eqHashCallees = [];
+    const witnessMap = new Map();
+    for (const fn of this.functions.values()) {
+      const dot = fn.name.lastIndexOf(".");
+      if (dot >= 0) {
+        const m = fn.name.slice(dot + 1);
+        let arr = witnessMap.get(m);
+        if (!arr) { arr = []; witnessMap.set(m, arr); }
+        arr.push(fn);
+        if (m === "eq" || m === "hash") eqHashCallees.push(fn);
+      }
+    }
+    const closureTargets = [];
+    const seenClosureTargets = new Set();
+    let hasUnknownClosure = false;
+
     for (const fn of this.functions.values()) {
       let maySuspend = false;
       const directCallees = [];
+      let maxSlot = -1;
+      for (let i = 0; i < fn.params.length; i++) {
+        if (fn.params[i] > maxSlot) maxSlot = fn.params[i];
+      }
+      for (let ei = 0; ei < fn.edges.length; ei++) {
+        const [dst, src] = fn.edges[ei];
+        for (let j = 0; j < dst.length; j++) if (dst[j] > maxSlot) maxSlot = dst[j];
+        for (let j = 0; j < src.length; j++) if (src[j] > maxSlot) maxSlot = src[j];
+      }
       for (const site of fn.sites) {
         if (!site) continue;
+        if (site.dst > maxSlot) maxSlot = site.dst;
+        for (let ai = 0; ai < site.args.length; ai++) {
+          if (site.args[ai] > maxSlot) maxSlot = site.args[ai];
+        }
         const { op, imm, ty } = site;
         switch (op) {
           case "Literal":
@@ -1681,8 +2374,8 @@ class Runtime {
             else if (imm === "<=") site.opId = OP_BIN_LE;
             else if (imm === ">") site.opId = OP_BIN_GT;
             else if (imm === ">=") site.opId = OP_BIN_GE;
-            else if (imm === "==") site.opId = OP_BIN_EQ;
-            else if (imm === "!=") site.opId = OP_BIN_NE;
+            else if (imm === "==") { site.opId = OP_BIN_EQ; fn.usesEqHash = true; }
+            else if (imm === "!=") { site.opId = OP_BIN_NE; fn.usesEqHash = true; }
             else site.opId = OP_BIN_OTHER;
             break;
           case "Int_op":
@@ -1719,9 +2412,15 @@ class Runtime {
             else if (imm === "len") site.opId = OP_COLL_LEN;
             else if (imm === "push_byte") site.opId = OP_COLL_PUSH_BYTE;
             else if (imm === "set_byte") site.opId = OP_COLL_SET_BYTE;
-            else if (imm === "get") { site.opId = OP_COLL_GET_LIST; maySuspend = true; }
-            else if (imm === "map" || imm === "for_each" || imm === "insert" || imm === "remove" || imm === "contains") {
-              maySuspend = true;
+            else if (imm === "get") { site.opId = OP_COLL_GET_LIST; fn.usesEqHash = true; }
+            else if (imm === "insert" || imm === "remove" || imm === "contains") {
+              site.opId = OP_COLL_SYNC;
+              fn.usesEqHash = true;
+            } else if (imm === "map" || imm === "for_each") {
+              site.opId = OP_COLL_SYNC;
+              fn.usesClosures = true;
+            } else {
+              site.opId = OP_COLL_SYNC;
             }
             break;
           case "Builder_new":
@@ -1734,7 +2433,16 @@ class Runtime {
           case "Cell_new": site.opId = OP_CELL_NEW; break;
           case "Cell_get": site.opId = OP_CELL_GET; break;
           case "Cell_set": site.opId = OP_CELL_SET; break;
-          case "Closure_make": site.opId = OP_CLOSURE_MAKE; break;
+          case "Closure_make": {
+            site.opId = OP_CLOSURE_MAKE;
+            const ct = this.functions.get(imm);
+            if (!ct) hasUnknownClosure = true;
+            else if (!seenClosureTargets.has(ct)) {
+              seenClosureTargets.add(ct);
+              closureTargets.push(ct);
+            }
+            break;
+          }
           case "Call_direct": {
             site.opId = OP_CALL_DIRECT;
             const target = this.functions.get(imm);
@@ -1743,11 +2451,27 @@ class Runtime {
             else maySuspend = true;
             break;
           }
+          case "Call_indirect":
+            site.opId = OP_CALL_INDIRECT;
+            fn.usesClosures = true;
+            break;
           case "Evidence_make": site.opId = OP_EVIDENCE_MAKE; break;
+          case "Call_witness": {
+            site.opId = OP_CALL_WITNESS;
+            const impls = witnessMap.get(imm);
+            if (impls) {
+              for (let wi = 0; wi < impls.length; wi++) directCallees.push(impls[wi]);
+            }
+            if (imm === "eq" || imm === "hash") fn.usesEqHash = true;
+            break;
+          }
           case "Ref_eq": site.opId = OP_REF_EQ; break;
           case "Panic": site.opId = OP_PANIC; break;
           case "Trace": site.opId = OP_TRACE; break;
-          case "Recover_enter": site.opId = OP_RECOVER_ENTER; break;
+          case "Recover_enter":
+            site.opId = OP_RECOVER_ENTER;
+            if (Array.isArray(imm) && imm[1] > maxSlot) maxSlot = imm[1];
+            break;
           case "Recover_exit": site.opId = OP_RECOVER_EXIT; break;
           case "Simd_op": site.opId = OP_SIMD_OP; break;
           case "Defer_push":
@@ -1759,16 +2483,39 @@ class Runtime {
             break;
         }
       }
+      if (fn.terms) {
+        for (let ti = 0; ti < fn.terms.length; ti++) {
+          const t = fn.terms[ti];
+          if (t && t.slot !== undefined && t.slot > maxSlot) maxSlot = t.slot;
+        }
+      }
+      fn.slotCount = maxSlot + 1;
       fn.canSuspend = maySuspend;
       fn.directCallees = directCallees;
     }
+
     let changed = true;
     while (changed) {
       changed = false;
+      let anyEqHashSuspends = false;
+      for (let i = 0; i < eqHashCallees.length; i++) {
+        if (eqHashCallees[i].canSuspend) { anyEqHashSuspends = true; break; }
+      }
+      let anyClosureSuspends = hasUnknownClosure;
+      if (!anyClosureSuspends) {
+        for (let i = 0; i < closureTargets.length; i++) {
+          if (closureTargets[i].canSuspend) { anyClosureSuspends = true; break; }
+        }
+      }
       for (const fn of this.functions.values()) {
         if (fn.canSuspend) continue;
-        for (const callee of fn.directCallees) {
-          if (callee.canSuspend) {
+        if ((fn.usesEqHash && anyEqHashSuspends) || (fn.usesClosures && anyClosureSuspends)) {
+          fn.canSuspend = true;
+          changed = true;
+          continue;
+        }
+        for (let ci = 0; ci < fn.directCallees.length; ci++) {
+          if (fn.directCallees[ci].canSuspend) {
             fn.canSuspend = true;
             changed = true;
             break;
@@ -1822,26 +2569,44 @@ class Runtime {
     const ps = fe.params;
     let extraBytes = 64;
     let seenObjs = null;
+    let prevLcItems = null;
     for (let i = 0; i < ps.length; i++) {
       const p = ps[i];
       if (p.k === 5) extraBytes += ((args[i].data.length + 7) & ~7);
       else if (p.k === 6 || p.k === 7) extraBytes += args[i].items.length * 8;
       else if (p.k === 8) {
         const items = args[i].items;
-        if (fe.mutates && items.length > 1) {
-          if (!seenObjs) seenObjs = new Set();
-          for (let j = 0; j < items.length; j++) {
-            if (seenObjs.has(items[j])) return FAST_DEOPT_SENTINEL;
-            seenObjs.add(items[j]);
+        if (fe.mutates) {
+          if (!seenObjs && !prevLcItems && items.length <= 16) {
+            for (let j = 1; j < items.length; j++) {
+              const x = items[j];
+              for (let k = 0; k < j; k++) {
+                if (items[k] === x) return FAST_DEOPT_SENTINEL;
+              }
+            }
+            prevLcItems = items;
+          } else if (items.length > 0) {
+            if (!seenObjs) {
+              seenObjs = new Set();
+              if (prevLcItems) {
+                for (let j = 0; j < prevLcItems.length; j++) seenObjs.add(prevLcItems[j]);
+                prevLcItems = null;
+              }
+            }
+            for (let j = 0; j < items.length; j++) {
+              if (seenObjs.has(items[j])) return FAST_DEOPT_SENTINEL;
+              seenObjs.add(items[j]);
+            }
           }
         }
-        extraBytes += items.length * p.fields.length * 8;
+        extraBytes += items.length * p.isF64.length * 8;
       }
     }
     if (!this.ensureFastMem(extraBytes + 65536)) return FAST_DEOPT_SENTINEL;
     let cur = this.fastBase;
-    const wasmArgs = [];
-    let writebacks = null;
+    const wasmArgs = fe.argBuf;
+    let ai = 0;
+    let wbCount = 0;
     const u8 = this.fastU8;
     const i64 = this.fastI64;
     const f64 = this.fastF64;
@@ -1849,17 +2614,18 @@ class Runtime {
       const p = ps[i];
       const a = args[i];
       switch (p.k) {
-        case 0: wasmArgs.push(a); break;
-        case 1: wasmArgs.push(a); break;
-        case 2: wasmArgs.push(a ? 1 : 0); break;
-        case 3: wasmArgs.push(a.value); break;
-        case 4: wasmArgs.push(0); break;
+        case 0: wasmArgs[ai++] = a; break;
+        case 1: wasmArgs[ai++] = a; break;
+        case 2: wasmArgs[ai++] = a ? 1 : 0; break;
+        case 3: wasmArgs[ai++] = a.value; break;
+        case 4: wasmArgs[ai++] = 0; break;
         case 5: {
           const raw = a.data;
           const ptr = cur;
           u8.set(raw, ptr);
           cur = (ptr + raw.length + 7) & ~7;
-          wasmArgs.push(ptr, raw.length);
+          wasmArgs[ai++] = ptr;
+          wasmArgs[ai++] = raw.length;
           break;
         }
         case 6: {
@@ -1868,7 +2634,8 @@ class Runtime {
           let off = ptr >> 3;
           for (let j = 0; j < items.length; j++) i64[off + j] = items[j];
           cur = ptr + items.length * 8;
-          wasmArgs.push(ptr, items.length);
+          wasmArgs[ai++] = ptr;
+          wasmArgs[ai++] = items.length;
           break;
         }
         case 7: {
@@ -1877,40 +2644,55 @@ class Runtime {
           let off = ptr >> 3;
           for (let j = 0; j < items.length; j++) f64[off + j] = items[j];
           cur = ptr + items.length * 8;
-          wasmArgs.push(ptr, items.length);
+          wasmArgs[ai++] = ptr;
+          wasmArgs[ai++] = items.length;
           break;
         }
         case 8: {
           const items = a.items;
-          const fields = p.fields;
           const isF64 = p.isF64;
-          const nf = fields.length;
+          const nf = isF64.length;
           const ptr = cur;
           let off = ptr >> 3;
           for (let j = 0; j < items.length; j++) {
-            const fs = items[j].fields;
+            const vals = items[j].vals;
             for (let k = 0; k < nf; k++) {
-              if (isF64[k]) f64[off++] = fs[fields[k]];
-              else i64[off++] = fs[fields[k]];
+              if (isF64[k]) f64[off++] = vals[k];
+              else i64[off++] = vals[k];
             }
           }
           cur = ptr + items.length * nf * 8;
-          wasmArgs.push(ptr, items.length);
+          wasmArgs[ai++] = ptr;
+          wasmArgs[ai++] = items.length;
           if (fe.mutates) {
-            if (!writebacks) writebacks = [];
-            writebacks.push([items, ptr, fields, isF64]);
+            fe.wbItems[wbCount] = items;
+            fe.wbPtr[wbCount] = ptr;
+            fe.wbIsF64[wbCount] = isF64;
+            wbCount++;
           }
           break;
         }
       }
     }
     const arenaPtr = (cur + 7) & ~7;
-    wasmArgs.push(depth, arenaPtr, this.fastEnd);
+    wasmArgs[ai++] = depth;
+    wasmArgs[ai++] = arenaPtr;
+    wasmArgs[ai++] = this.fastEnd;
     this.fastI32[7] = 0;
     this.fastActive = true;
     let raw;
+    const ffn = fe.fn;
     try {
-      raw = fe.fn(...wasmArgs);
+      switch (ai) {
+        case 3: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2]); break;
+        case 4: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3]); break;
+        case 5: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4]); break;
+        case 6: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5]); break;
+        case 7: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6]); break;
+        case 8: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7]); break;
+        case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
+        default: raw = ffn(...wasmArgs); break;
+      }
     } finally {
       this.fastActive = false;
     }
@@ -1918,16 +2700,17 @@ class Runtime {
       this.fastI32[7] = 0;
       return FAST_DEOPT_SENTINEL;
     }
-    if (writebacks) {
-      for (let wi = 0; wi < writebacks.length; wi++) {
-        const [items, ptr, fields, isF64] = writebacks[wi];
-        const nf = fields.length;
-        let off = ptr >> 3;
-        for (let j = 0; j < items.length; j++) {
-          const fs = items[j].fields;
-          for (let k = 0; k < nf; k++) {
-            fs[fields[k]] = isF64[k] ? f64[off++] : i64[off++];
-          }
+    for (let wi = 0; wi < wbCount; wi++) {
+      const items = fe.wbItems[wi];
+      const ptr = fe.wbPtr[wi];
+      const isF64 = fe.wbIsF64[wi];
+      fe.wbItems[wi] = null;
+      const nf = isF64.length;
+      let off = ptr >> 3;
+      for (let j = 0; j < items.length; j++) {
+        const vals = items[j].vals;
+        for (let k = 0; k < nf; k++) {
+          vals[k] = isF64[k] ? f64[off++] : i64[off++];
         }
       }
     }
@@ -1941,15 +2724,772 @@ class Runtime {
     }
   }
 
+  tryCallFastFromSlots(fe, slots, sargs, offset, nargs, depth) {
+    let fastArgs = this.fastSlotArgs;
+    if (!fastArgs || fastArgs.length < nargs) {
+      fastArgs = new Array(Math.max(8, nargs));
+      this.fastSlotArgs = fastArgs;
+    }
+    for (let i = 0; i < nargs; i++) fastArgs[i] = slots[sargs[offset + i]];
+    return this.tryCallFast(fe, fastArgs, depth);
+  }
+
+  tryCallFastWithPrefix(fe, prefix, slots, sargs, offset, restLen, depth) {
+    const plen = prefix.length;
+    const total = plen + restLen;
+    let fastArgs = this.fastSlotArgs;
+    if (!fastArgs || fastArgs.length < total) {
+      fastArgs = new Array(Math.max(8, total));
+      this.fastSlotArgs = fastArgs;
+    }
+    for (let i = 0; i < plen; i++) fastArgs[i] = prefix[i];
+    for (let i = 0; i < restLen; i++) fastArgs[plen + i] = slots[sargs[offset + i]];
+    return this.tryCallFast(fe, fastArgs, depth);
+  }
+
+  runSyncVM(baseDepth, entryAt, entryFn, entryArgs, entryNargs) {
+    const maxDepth = this.maxDepth;
+    if (baseDepth > maxDepth) throw new Panic("stack overflow", entryAt);
+    if (entryNargs !== entryFn.params.length) {
+      diagnostic("E_RUNTIME", "wrong number of arguments for " + entryFn.name, "call", entryAt);
+    }
+    const vmStack = this.vmStack;
+    const spBase = this.vmSp;
+    let sp = spBase;
+    let cur = vmStack[sp];
+    if (!cur) {
+      cur = { fn: null, slots: null, pc: 0, guards: null, retDst: 0 };
+      vmStack[sp] = cur;
+    }
+    let fn = entryFn;
+    let slots = new Array(fn.slotCount);
+    const eparams = fn.params;
+    for (let i = 0; i < entryNargs; i++) slots[eparams[i]] = entryArgs[i];
+    let pc = fn.entry;
+    cur.fn = fn;
+    cur.slots = slots;
+    cur.pc = pc;
+    cur.guards = null;
+    cur.retDst = 0;
+    this.vmSp = sp + 1;
+
+    let sites = fn.sites;
+    let terms = fn.terms;
+    let edges = fn.edges;
+    let depth = baseDepth;
+    const edgeTmp = this.edgeTmp;
+
+    try {
+      outer: for (;;) {
+        try {
+          for (;;) {
+            const site = sites[pc];
+            if (site === null) {
+              const term = terms[pc];
+              switch (term.k) {
+                case TERM_GOTO:
+                  if (term.edge >= 0) applyEdge(slots, edges, term.edge, edgeTmp);
+                  pc = term.target;
+                  continue;
+                case TERM_BRANCH:
+                  if (slots[term.slot]) {
+                    if (term.yesEdge >= 0) applyEdge(slots, edges, term.yesEdge, edgeTmp);
+                    pc = term.yesTarget;
+                  } else {
+                    if (term.noEdge >= 0) applyEdge(slots, edges, term.noEdge, edgeTmp);
+                    pc = term.noTarget;
+                  }
+                  continue;
+                case TERM_SWITCH: {
+                  const vtag = slots[term.slot].tag;
+                  const cs = term.cases;
+                  let matched = false;
+                  for (let ci = 0; ci < cs.length; ci += 3) {
+                    if (cs[ci] === vtag) {
+                      const eidx = cs[ci + 1];
+                      if (eidx >= 0) applyEdge(slots, edges, eidx, edgeTmp);
+                      pc = cs[ci + 2];
+                      matched = true;
+                      break;
+                    }
+                  }
+                  if (!matched) {
+                    if (term.otherEdge >= 0) applyEdge(slots, edges, term.otherEdge, edgeTmp);
+                    pc = term.otherTarget;
+                  }
+                  continue;
+                }
+                case TERM_RETURN: {
+                  const retVal = slots[term.slot];
+                  cur.slots = null;
+                  cur.guards = null;
+                  if (sp === spBase) return retVal;
+                  const retDst = cur.retDst;
+                  sp--;
+                  depth--;
+                  this.vmSp = sp + 1;
+                  cur = vmStack[sp];
+                  fn = cur.fn;
+                  sites = fn.sites;
+                  terms = fn.terms;
+                  edges = fn.edges;
+                  slots = cur.slots;
+                  pc = cur.pc;
+                  slots[retDst] = retVal;
+                  continue;
+                }
+                default:
+                  throw new Error("unreachable verified IR");
+              }
+            }
+
+            pc = site.next;
+            const n = site.argc;
+            const a = n > 0 ? slots[site.a0] : undefined;
+            const b = n > 1 ? slots[site.a1] : undefined;
+            let res;
+            switch (site.opId) {
+              case OP_LIT: res = site.aux; break;
+              case OP_CONST_GET: {
+                const cname = site.imm;
+                if (!this.constants.has(cname)) diagnostic("E_RUNTIME", "missing constant " + cname, "read", site.at);
+                res = this.constants.get(cname);
+                break;
+              }
+              case OP_UNARY: {
+                const imm = site.imm;
+                if (imm === "!") res = !a;
+                else if (imm === "~") res = ~a;
+                else if (imm === "-") res = typeof a === "number" ? -a : intResult(site.at, null, -a);
+                else res = invalid(imm);
+                break;
+              }
+              case OP_BIN_INT_ADD:
+                if (typeof a === "bigint") {
+                  res = a + b;
+                  if (res < I64_MIN || res > I64_MAX) throw new Panic("integer overflow", site.at);
+                } else res = a + b;
+                break;
+              case OP_BIN_INT_SUB:
+                if (typeof a === "bigint") {
+                  res = a - b;
+                  if (res < I64_MIN || res > I64_MAX) throw new Panic("integer overflow", site.at);
+                } else res = a - b;
+                break;
+              case OP_BIN_INT_MUL:
+                if (typeof a === "bigint") {
+                  res = a * b;
+                  if (res < I64_MIN || res > I64_MAX) throw new Panic("integer overflow", site.at);
+                } else res = a * b;
+                break;
+              case OP_BIN_DIV:
+                if (typeof a === "bigint") {
+                  if (b === 0n) throw new Panic("division by zero", site.at);
+                  res = a / b;
+                  if (res < I64_MIN || res > I64_MAX) throw new Panic("integer overflow", site.at);
+                } else res = a / b;
+                break;
+              case OP_BIN_REM:
+                if (typeof a === "bigint") {
+                  if (b === 0n) throw new Panic("division by zero", site.at);
+                  res = a % b;
+                  if (res < I64_MIN || res > I64_MAX) throw new Panic("integer overflow", site.at);
+                } else res = a % b;
+                break;
+              case OP_BIN_BIT_AND: res = a & b; break;
+              case OP_BIN_BIT_OR: res = a | b; break;
+              case OP_BIN_BIT_XOR: res = a ^ b; break;
+              case OP_BIN_SHL:
+                if (b < 0n || b > 63n) throw new Panic("shift count out of range", site.at);
+                res = BigInt.asIntN(64, a << b);
+                break;
+              case OP_BIN_SHR:
+                if (b < 0n || b > 63n) throw new Panic("shift count out of range", site.at);
+                res = BigInt.asIntN(64, a >> b);
+                break;
+              case OP_BIN_USHR:
+                if (b < 0n || b > 63n) throw new Panic("shift count out of range", site.at);
+                res = BigInt.asIntN(64, BigInt.asUintN(64, a) >> b);
+                break;
+              case OP_BIN_LT:
+                res = (typeof a === "bigint" || typeof a === "number") ? a < b : binary(site.at, "<", a, b);
+                break;
+              case OP_BIN_LE:
+                res = (typeof a === "bigint" || typeof a === "number") ? a <= b : binary(site.at, "<=", a, b);
+                break;
+              case OP_BIN_GT:
+                res = (typeof a === "bigint" || typeof a === "number") ? a > b : binary(site.at, ">", a, b);
+                break;
+              case OP_BIN_GE:
+                res = (typeof a === "bigint" || typeof a === "number") ? a >= b : binary(site.at, ">=", a, b);
+                break;
+              case OP_BIN_EQ: {
+                const eq = equalSync(a, b);
+                if (eq !== null) res = eq;
+                else {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const at = site.at, d = depth + 1;
+                  res = equalFullSync((nm, vs) => this.callSyncByName(d, at, nm, vs), false, a, b);
+                }
+                break;
+              }
+              case OP_BIN_NE: {
+                const eq = equalSync(a, b);
+                if (eq !== null) res = !eq;
+                else {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const at = site.at, d = depth + 1;
+                  res = !equalFullSync((nm, vs) => this.callSyncByName(d, at, nm, vs), false, a, b);
+                }
+                break;
+              }
+              case OP_BIN_OTHER: res = binary(site.at, site.imm, a, b); break;
+              case OP_INT_WRAP_ADD: res = BigInt.asIntN(64, a + b); break;
+              case OP_INT_WRAP_SUB: res = BigInt.asIntN(64, a - b); break;
+              case OP_INT_WRAP_MUL: res = BigInt.asIntN(64, a * b); break;
+              case OP_INT_WRAP_SHL: res = BigInt.asIntN(64, a << (b & 63n)); break;
+              case OP_INT_WRAP_SHR: res = BigInt.asIntN(64, a >> (b & 63n)); break;
+              case OP_INT_WRAP_USHR: res = BigInt.asIntN(64, BigInt.asUintN(64, a) >> (b & 63n)); break;
+              case OP_INT_TO_FLOAT: res = Number(a); break;
+              case OP_INT_TO_INT:
+                if (!(a >= -(2 ** 63) && a < 2 ** 63)) throw new Panic("float to int out of range", site.at);
+                res = BigInt(Math.trunc(a));
+                break;
+              case OP_INT_TO_BITS: res = floatBits64(a); break;
+              case OP_INT_OTHER: res = numberMember(site.at, site.imm, a, b); break;
+              case OP_TUPLE_GET: res = a.items[site.imm]; break;
+              case OP_CONSTRUCT: {
+                const schema = site.aux;
+                const sargs = site.args;
+                const vals = new Array(n);
+                if (n === 1) { vals[0] = a; }
+                else if (n === 2) { vals[0] = a; vals[1] = b; }
+                else if (n === 3) { vals[0] = a; vals[1] = b; vals[2] = slots[site.a2]; }
+                else { for (let i = 0; i < n; i++) vals[i] = slots[sargs[i]]; }
+                res = { k: schema.kind, owner: schema.name, schema, vals };
+                break;
+              }
+              case OP_FIELD_GET: {
+                const v = (a.k === "class" || a.k === "record") ? a : contents(a);
+                if (v.k === "class" || v.k === "record") {
+                  let idx = site.icIdx;
+                  if (site.icSchema !== v.schema) {
+                    idx = v.schema.indexMap.get(site.imm);
+                    site.icSchema = v.schema;
+                    site.icIdx = idx;
+                  }
+                  res = v.vals[idx];
+                } else {
+                  res = fieldOther(site.at, v, site.imm);
+                }
+                break;
+              }
+              case OP_FIELD_SET: {
+                if (a.k === "class") {
+                  let idx = site.icIdx;
+                  if (site.icSchema !== a.schema) {
+                    idx = a.schema.indexMap.get(site.imm);
+                    site.icSchema = a.schema;
+                    site.icIdx = idx;
+                  }
+                  a.vals[idx] = b;
+                } else {
+                  const rec = contents(a);
+                  let idx = site.icIdx;
+                  if (site.icSchema !== rec.schema) {
+                    idx = rec.schema.indexMap.get(site.imm);
+                    site.icSchema = rec.schema;
+                    site.icIdx = idx;
+                  }
+                  const vals = rec.vals.slice();
+                  vals[idx] = b;
+                  a.value = { k: rec.k, owner: rec.owner, schema: rec.schema, vals };
+                }
+                res = unit;
+                break;
+              }
+              case OP_COPY: {
+                let idxs = site.icIdx;
+                if (site.icSchema !== a.schema) {
+                  const keys = site.imm;
+                  idxs = new Int32Array(keys.length);
+                  for (let i = 0; i < keys.length; i++) idxs[i] = a.schema.indexMap.get(keys[i]);
+                  site.icSchema = a.schema;
+                  site.icIdx = idxs;
+                }
+                const vals = a.vals.slice();
+                const sargs = site.args;
+                for (let i = 0; i < idxs.length; i++) vals[idxs[i]] = slots[sargs[i + 1]];
+                res = { k: a.k, owner: a.owner, schema: a.schema, vals };
+                break;
+              }
+              case OP_VARIANT: {
+                let items;
+                if (n === 0) items = [];
+                else if (n === 1) items = [a];
+                else if (n === 2) items = [a, b];
+                else if (n === 3) items = [a, b, slots[site.a2]];
+                else {
+                  const sargs = site.args;
+                  items = new Array(n);
+                  for (let i = 0; i < n; i++) items[i] = slots[sargs[i]];
+                }
+                res = variant(site.imm[0], site.imm[1], items);
+                break;
+              }
+              case OP_TAG_IS: res = a.tag === site.imm; break;
+              case OP_TUPLE_MAKE: {
+                let items;
+                if (n === 2) items = [a, b];
+                else if (n === 3) items = [a, b, slots[site.a2]];
+                else {
+                  const sargs = site.args;
+                  items = new Array(n);
+                  for (let i = 0; i < n; i++) items[i] = slots[sargs[i]];
+                }
+                res = tuple(items);
+                break;
+              }
+              case OP_LIST_MAKE: {
+                const sargs = site.args;
+                const items = new Array(n);
+                for (let i = 0; i < n; i++) items[i] = slots[sargs[i]];
+                res = list(items);
+                break;
+              }
+              case OP_INDEX: {
+                const v = contents(a);
+                if (typeof b === "bigint") {
+                  if (v.k === "list") {
+                    const len = v.items.length;
+                    if (b < 0n || b >= len) throw new Panic("index out of bounds", site.at);
+                    res = v.items[Number(b)];
+                  } else {
+                    const len = v.data.length;
+                    if (b < 0n || b >= len) throw new Panic("index out of bounds", site.at);
+                    res = BigInt(v.data[Number(b)]);
+                  }
+                } else if (b.k === "range") {
+                  res = slice(site.at, v, b, false);
+                } else {
+                  const idx = index(site.at, length(v), b);
+                  res = v.k === "list" ? v.items[idx] : BigInt(v.data[idx]);
+                }
+                break;
+              }
+              case OP_COLL_NEW: res = newCollection(site.ty); break;
+              case OP_COLL_PUSH: {
+                const v = contents(a);
+                v.items.push(b);
+                if (a.k === "mutable") ++a.version;
+                res = unit;
+                break;
+              }
+              case OP_COLL_POP: {
+                const v = contents(a);
+                if (v.items.length === 0) res = none;
+                else {
+                  res = some(v.items.pop());
+                  if (a.k === "mutable") ++a.version;
+                }
+                break;
+              }
+              case OP_COLL_SET: {
+                const v = contents(a);
+                const len = v.items.length;
+                if (b < 0n || b >= len) throw new Panic("index out of bounds", site.at);
+                v.items[Number(b)] = slots[site.a2];
+                if (a.k === "mutable") ++a.version;
+                res = unit;
+                break;
+              }
+              case OP_COLL_GET_LIST: {
+                const v = contents(a);
+                if (v.k === "list") {
+                  res = b >= 0n && b < v.items.length ? some(v.items[Number(b)]) : none;
+                } else if (isPrimKey(b)) {
+                  const found = v.prim.get(b);
+                  res = found !== undefined ? some(found.item) : none;
+                } else {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const at = site.at, d = depth + 1;
+                  [res] = tableMemberSync((nm, vs) => this.callSyncByName(d, at, nm, vs), v, "get", b, undefined);
+                }
+                break;
+              }
+              case OP_COLL_SYNC: {
+                const c = n > 2 ? slots[site.a2] : undefined;
+                const op = site.imm;
+                if ((op === "insert" || op === "contains" || op === "remove") && isPrimKey(b)) {
+                  const v = contents(a);
+                  const [r, changed] = tablePrimOp(v, op, b, c);
+                  if (changed && a.k === "mutable") ++a.version;
+                  res = r;
+                } else if (op === "entries") {
+                  const v = contents(a);
+                  const out = new Array(v.ordered.size);
+                  let idx = 0;
+                  for (const e of v.ordered) out[idx++] = tuple([e.key, e.item]);
+                  res = list(out);
+                } else if (op === "snapshot") {
+                  const v = contents(a);
+                  res = v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
+                } else if (op === "join") {
+                  res = contents(a).items.join(b);
+                } else if (op !== "insert" && op !== "contains" && op !== "remove" && op !== "get" && op !== "map" && op !== "for_each") {
+                  res = stringOp(site.at, op, a, b, c);
+                } else {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const at = site.at, d = depth + 1;
+                  res = collectionMemberSync(at, (nm, vs) => this.callSyncByName(d, at, nm, vs), op, a, b, c);
+                }
+                break;
+              }
+              case OP_COLL_BYTE_AT: {
+                const v = contents(a);
+                const len = v.k === "byte_builder" ? v.used : v.data.length;
+                if (b < 0n || b >= len) throw new Panic("index out of bounds", site.at);
+                res = BigInt(v.data[Number(b)]);
+                break;
+              }
+              case OP_COLL_LEN: res = BigInt(length(contents(a))); break;
+              case OP_COLL_PUSH_BYTE: {
+                const v = contents(a);
+                const bv = asByte(site.at, b);
+                const used = v.used;
+                if (used >= v.data.length) {
+                  const buf = new Uint8Array(Math.max(used + 1, 32, 2 * v.data.length));
+                  buf.set(v.data);
+                  v.data = buf;
+                }
+                v.data[used] = bv;
+                v.used = used + 1;
+                res = unit;
+                break;
+              }
+              case OP_COLL_SET_BYTE: {
+                const v = contents(a);
+                const bv = asByte(site.at, slots[site.a2]);
+                if (b < 0n || b >= v.used) throw new Panic("index out of bounds", site.at);
+                v.data[Number(b)] = bv;
+                res = unit;
+                break;
+              }
+              case OP_BUILDER_NEW: {
+                const target = site.aux;
+                const value = a ?? (target === "Bytes" ? { k: "byte_builder", data: new Uint8Array(32), used: 0 } : newCollection(target));
+                res = { k: "builder", value };
+                break;
+              }
+              case OP_BUILDER_FREEZE: {
+                const value = contents(a);
+                a.value = undefined;
+                res = value.k === "byte_builder" ? bytes(byteView(value)) : value;
+                break;
+              }
+              case OP_SLICE_BORROW: res = slice(site.at, contents(a), b, true); break;
+              case OP_STRING_OP:
+                res = stringOp(site.at, site.imm, a, b, n > 2 ? slots[site.a2] : undefined);
+                break;
+              case OP_CELL_NEW: res = { k: "cell", value: a }; break;
+              case OP_CELL_GET: res = a.value; break;
+              case OP_CELL_SET: a.value = b; res = unit; break;
+              case OP_CLOSURE_MAKE: {
+                let caps;
+                if (n === 0) caps = [];
+                else if (n === 1) caps = [a];
+                else if (n === 2) caps = [a, b];
+                else {
+                  const sargs = site.args;
+                  caps = new Array(n);
+                  for (let i = 0; i < n; i++) caps[i] = slots[sargs[i]];
+                }
+                res = closure(site.imm, caps);
+                break;
+              }
+              case OP_CALL_DIRECT: {
+                const callee = site.aux;
+                const nextDepth = depth + 1;
+                if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
+                if (n !== callee.params.length) {
+                  diagnostic("E_RUNTIME", "wrong number of arguments for " + callee.name, "call", site.at);
+                }
+                if (callee.fastExec && maxDepth > 260 && nextDepth < 256) {
+                  const fastRes = this.tryCallFastFromSlots(callee.fastExec, slots, site.args, 0, n, nextDepth);
+                  if (fastRes !== FAST_DEOPT_SENTINEL) {
+                    slots[site.dst] = fastRes;
+                    continue;
+                  }
+                }
+                if (!callee.terms) {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const cargs = new Array(n);
+                  const sargs = site.args;
+                  for (let i = 0; i < n; i++) cargs[i] = slots[sargs[i]];
+                  res = this.callSync(null, null, nextDepth, site.at, callee, cargs, n);
+                  break;
+                }
+                const cslots = new Array(callee.slotCount);
+                const cparams = callee.params;
+                if (n === 1) {
+                  cslots[cparams[0]] = a;
+                } else if (n === 2) {
+                  cslots[cparams[0]] = a;
+                  cslots[cparams[1]] = b;
+                } else if (n === 3) {
+                  cslots[cparams[0]] = a;
+                  cslots[cparams[1]] = b;
+                  cslots[cparams[2]] = slots[site.a2];
+                } else if (n > 0) {
+                  const sargs = site.args;
+                  for (let i = 0; i < n; i++) cslots[cparams[i]] = slots[sargs[i]];
+                }
+                cur.pc = pc;
+                sp++;
+                depth = nextDepth;
+                this.vmSp = sp + 1;
+                let nextFrame = vmStack[sp];
+                if (!nextFrame) {
+                  nextFrame = { fn: null, slots: null, pc: 0, guards: null, retDst: 0 };
+                  vmStack[sp] = nextFrame;
+                }
+                nextFrame.fn = callee;
+                nextFrame.slots = cslots;
+                nextFrame.pc = callee.entry;
+                nextFrame.guards = null;
+                nextFrame.retDst = site.dst;
+                cur = nextFrame;
+                fn = callee;
+                sites = callee.sites;
+                terms = callee.terms;
+                edges = callee.edges;
+                slots = cslots;
+                pc = callee.entry;
+                continue;
+              }
+              case OP_CALL_INDIRECT: {
+                const callee = this.functions.get(a.name);
+                if (!callee) diagnostic("E_RUNTIME", "unknown function " + a.name, "call", site.at);
+                const nextDepth = depth + 1;
+                if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
+                const caps = a.captures;
+                const capLen = caps.length;
+                const restLen = n - 1;
+                const totalArgs = capLen + restLen;
+                if (totalArgs !== callee.params.length) {
+                  diagnostic("E_RUNTIME", "wrong number of arguments for " + a.name, "call", site.at);
+                }
+                if (callee.fastExec && maxDepth > 260 && nextDepth < 256) {
+                  const fastRes = this.tryCallFastWithPrefix(callee.fastExec, caps, slots, site.args, 1, restLen, nextDepth);
+                  if (fastRes !== FAST_DEOPT_SENTINEL) {
+                    slots[site.dst] = fastRes;
+                    continue;
+                  }
+                }
+                if (!callee.terms) {
+                  cur.pc = pc;
+                  this.vmSp = sp + 1;
+                  const cargs = new Array(totalArgs);
+                  for (let i = 0; i < capLen; i++) cargs[i] = caps[i];
+                  const sargs = site.args;
+                  for (let i = 0; i < restLen; i++) cargs[capLen + i] = slots[sargs[1 + i]];
+                  res = this.callSync(null, null, nextDepth, site.at, callee, cargs, totalArgs);
+                  break;
+                }
+                const cslots = new Array(callee.slotCount);
+                const cparams = callee.params;
+                for (let i = 0; i < capLen; i++) cslots[cparams[i]] = caps[i];
+                const sargs = site.args;
+                for (let i = 0; i < restLen; i++) cslots[cparams[capLen + i]] = slots[sargs[1 + i]];
+                cur.pc = pc;
+                sp++;
+                depth = nextDepth;
+                this.vmSp = sp + 1;
+                let nextFrame = vmStack[sp];
+                if (!nextFrame) {
+                  nextFrame = { fn: null, slots: null, pc: 0, guards: null, retDst: 0 };
+                  vmStack[sp] = nextFrame;
+                }
+                nextFrame.fn = callee;
+                nextFrame.slots = cslots;
+                nextFrame.pc = callee.entry;
+                nextFrame.guards = null;
+                nextFrame.retDst = site.dst;
+                cur = nextFrame;
+                fn = callee;
+                sites = callee.sites;
+                terms = callee.terms;
+                edges = callee.edges;
+                slots = cslots;
+                pc = callee.entry;
+                continue;
+              }
+              case OP_EVIDENCE_MAKE: {
+                const sargs = site.args;
+                const deps = new Array(n);
+                for (let i = 0; i < n; i++) deps[i] = slots[sargs[i]];
+                res = { k: "evidence", name: site.imm, deps };
+                break;
+              }
+              case OP_CALL_WITNESS: {
+                const wname = a.name + "." + site.imm;
+                const callee = this.functions.get(wname);
+                if (callee) {
+                  const nextDepth = depth + 1;
+                  if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
+                  const deps = a.deps;
+                  const depLen = deps.length;
+                  const restLen = n - 1;
+                  const totalArgs = depLen + restLen;
+                  if (totalArgs !== callee.params.length) {
+                    diagnostic("E_RUNTIME", "wrong number of arguments for " + wname, "call", site.at);
+                  }
+                  if (callee.fastExec && maxDepth > 260 && nextDepth < 256) {
+                    const fastRes = this.tryCallFastWithPrefix(callee.fastExec, deps, slots, site.args, 1, restLen, nextDepth);
+                    if (fastRes !== FAST_DEOPT_SENTINEL) {
+                      slots[site.dst] = fastRes;
+                      continue;
+                    }
+                  }
+                  if (!callee.terms) {
+                    cur.pc = pc;
+                    this.vmSp = sp + 1;
+                    const cargs = new Array(totalArgs);
+                    for (let i = 0; i < depLen; i++) cargs[i] = deps[i];
+                    const sargs = site.args;
+                    for (let i = 0; i < restLen; i++) cargs[depLen + i] = slots[sargs[1 + i]];
+                    res = this.callSync(null, null, nextDepth, site.at, callee, cargs, totalArgs);
+                    break;
+                  }
+                  const cslots = new Array(callee.slotCount);
+                  const cparams = callee.params;
+                  for (let i = 0; i < depLen; i++) cslots[cparams[i]] = deps[i];
+                  const sargs = site.args;
+                  for (let i = 0; i < restLen; i++) cslots[cparams[depLen + i]] = slots[sargs[1 + i]];
+                  cur.pc = pc;
+                  sp++;
+                  depth = nextDepth;
+                  this.vmSp = sp + 1;
+                  let nextFrame = vmStack[sp];
+                  if (!nextFrame) {
+                    nextFrame = { fn: null, slots: null, pc: 0, guards: null, retDst: 0 };
+                    vmStack[sp] = nextFrame;
+                  }
+                  nextFrame.fn = callee;
+                  nextFrame.slots = cslots;
+                  nextFrame.pc = callee.entry;
+                  nextFrame.guards = null;
+                  nextFrame.retDst = site.dst;
+                  cur = nextFrame;
+                  fn = callee;
+                  sites = callee.sites;
+                  terms = callee.terms;
+                  edges = callee.edges;
+                  slots = cslots;
+                  pc = callee.entry;
+                  continue;
+                }
+                if (site.imm === "show") { res = scalarString(b); break; }
+                const c = n > 2 ? slots[site.a2] : undefined;
+                cur.pc = pc;
+                this.vmSp = sp + 1;
+                const at = site.at, d = depth + 1;
+                if (site.imm === "eq") {
+                  res = equalFullSync((nm, vs) => this.callSyncByName(d, at, nm, vs), true, b, c);
+                  break;
+                }
+                if (site.imm === "hash") {
+                  c.value = hashValueSync((nm, vs) => this.callSyncByName(d, at, nm, vs), c.value, b);
+                  res = unit;
+                  break;
+                }
+                res = invalid(wname);
+                break;
+              }
+              case OP_REF_EQ: res = a === b; break;
+              case OP_PANIC: throw new Panic(a, site.at);
+              case OP_TRACE: this.trace.push(a); res = unit; break;
+              case OP_RECOVER_ENTER:
+                if (!cur.guards) cur.guards = [];
+                cur.guards.push(site.imm);
+                res = unit;
+                break;
+              case OP_RECOVER_EXIT:
+                cur.guards.pop();
+                res = unit;
+                break;
+              case OP_SIMD_OP: {
+                const sargs = site.args;
+                const args = new Array(n);
+                for (let i = 0; i < n; i++) args[i] = slots[sargs[i]];
+                res = simdOp(site.at, site.imm, args);
+                break;
+              }
+              default:
+                throw new Error("unexpected opcode in runSyncVM: " + site.op);
+            }
+            slots[site.dst] = res;
+          }
+        } catch (err) {
+          if (!(err instanceof Panic)) throw err;
+          while (sp >= spBase) {
+            const f = vmStack[sp];
+            if (f.guards && f.guards.length > 0) {
+              const handler = f.guards.pop();
+              cur = f;
+              fn = f.fn;
+              sites = fn.sites;
+              terms = fn.terms;
+              edges = fn.edges;
+              slots = f.slots;
+              slots[handler[1]] = err;
+              pc = handler[0];
+              f.pc = pc;
+              this.vmSp = sp + 1;
+              continue outer;
+            }
+            f.slots = null;
+            f.guards = null;
+            sp--;
+            depth--;
+          }
+          throw err;
+        }
+      }
+    } finally {
+      for (let i = spBase; i <= sp && i < vmStack.length; i++) {
+        if (vmStack[i]) {
+          vmStack[i].slots = null;
+          vmStack[i].guards = null;
+        }
+      }
+      this.vmSp = spBase;
+    }
+  }
+
+  callSyncByName(depth, at, name, args) {
+    const fn = this.functions.get(name);
+    if (!fn) diagnostic("E_RUNTIME", "unknown function " + name, "call", at);
+    return this.callSync(null, null, depth, at, fn, args, args.length);
+  }
+
   callSync(task, budget, depth, at, fn, args, nargs) {
     if (depth > (budget ? 64 : this.maxDepth)) {
       if (budget) diagnostic("E_CTFE", "constant evaluation call depth budget exceeded", "initializer", at);
       throw new Panic("stack overflow", at);
     }
     if (nargs !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + fn.name, "call", at);
-    if (!budget && fn.fastExec && depth < 256) {
+    if (!budget && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
+    }
+    if (!budget && !fn.canSuspend && fn.terms !== null) {
+      return this.runSyncVM(depth, at, fn, args, nargs);
     }
     const id = this.nextId++;
     const slots = [];
@@ -2097,31 +3637,32 @@ class Runtime {
       case OP_TUPLE_GET: return a.items[site.imm];
       case OP_CONSTRUCT: {
         const schema = site.aux;
-        const fs = schema.fields;
-        const fields = Object.create(null);
-        for (let i = 0; i < fs.length; i++) {
-          fields[fs[i]] = slots[i < 8 ? scratch[i] : sargs[i]];
+        const nFields = schema.fields.length;
+        const vals = new Array(nFields);
+        for (let i = 0; i < nFields; i++) {
+          vals[i] = slots[i < 8 ? scratch[i] : sargs[i]];
         }
-        return { k: schema.kind, owner: schema.name, schema, fields };
+        return { k: schema.kind, owner: schema.name, schema, vals };
       }
       case OP_FIELD_GET: return field(at, a, site.imm);
       case OP_FIELD_SET:
-        if (a.k === "class") a.fields[site.imm] = b;
+        if (a.k === "class") a.vals[a.schema.indexMap.get(site.imm)] = b;
         else {
           const record = contents(a);
-          const fields = Object.assign(Object.create(null), record.fields);
-          fields[site.imm] = b;
-          a.value = { k: record.k, owner: record.owner, schema: record.schema, fields };
+          const vals = record.vals.slice();
+          vals[record.schema.indexMap.get(site.imm)] = b;
+          a.value = { k: record.k, owner: record.owner, schema: record.schema, vals };
         }
         return unit;
       case OP_COPY: {
-        const fields = Object.assign(Object.create(null), a.fields);
+        const vals = a.vals.slice();
         const keys = site.imm;
+        const idxMap = a.schema.indexMap;
         for (let i = 0; i < keys.length; i++) {
           const idx = i + 1;
-          fields[keys[i]] = slots[idx < 8 ? scratch[idx] : sargs[idx]];
+          vals[idxMap.get(keys[i])] = slots[idx < 8 ? scratch[idx] : sargs[idx]];
         }
-        return { k: a.k, owner: a.owner, schema: a.schema, fields };
+        return { k: a.k, owner: a.owner, schema: a.schema, vals };
       }
       case OP_VARIANT: {
         const items = new Array(n);
@@ -2184,6 +3725,22 @@ class Runtime {
         }
         return NEED_GEN;
       }
+      case OP_COLL_SYNC: {
+        const op = site.imm;
+        if (op === "entries" || op === "snapshot" || op === "join") {
+          return collectionMemberSync(at, null, op, a, b, c);
+        }
+        if ((op === "insert" || op === "contains" || op === "remove") && isPrimKey(b)) {
+          const v = contents(a);
+          const [r, changed] = tablePrimOp(v, op, b, c);
+          if (changed && a.k === "mutable") ++a.version;
+          return r;
+        }
+        if (op !== "insert" && op !== "contains" && op !== "remove" && op !== "get" && op !== "map" && op !== "for_each") {
+          return stringOp(at, op, a, b, c);
+        }
+        return NEED_GEN;
+      }
       case OP_COLL_BYTE_AT: {
         const v = contents(a);
         const len = v.k === "byte_builder" ? v.used : v.data.length;
@@ -2222,11 +3779,8 @@ class Runtime {
         return value.k === "byte_builder" ? bytes(byteView(value)) : value;
       }
       case OP_SLICE_BORROW: return slice(at, contents(a), b, true);
-      case OP_STRING_OP: {
-        const args = new Array(n);
-        for (let i = 0; i < n; i++) args[i] = slots[i < 8 ? scratch[i] : sargs[i]];
-        return stringOp(at, site.imm, args);
-      }
+      case OP_STRING_OP:
+        return stringOp(at, site.imm, a, b, c);
       case OP_CELL_NEW: return { k: "cell", value: a };
       case OP_CELL_GET: return a.value;
       case OP_CELL_SET: a.value = b; return unit;
@@ -2237,7 +3791,7 @@ class Runtime {
       }
       case OP_CALL_DIRECT: {
         const callee = site.aux;
-        if (!callee || callee.canSuspend || this.syncDepth >= 160) return NEED_GEN;
+        if (frame.budget || !callee || callee.canSuspend || this.syncDepth >= 160) return NEED_GEN;
         const args = new Array(n);
         for (let i = 0; i < n; i++) args[i] = slots[i < 8 ? scratch[i] : sargs[i]];
         return this.callSync(frame.task, frame.budget, frame.depth + 1, at, callee, args, n);
@@ -2319,11 +3873,11 @@ class Runtime {
     const fn = this.functions.get(name);
     if (!fn) diagnostic("E_RUNTIME", "unknown function " + name, "call", at);
     if (args.length !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + name, "call", at);
-    if (!budget && fn.fastExec && depth < 256) {
+    if (!budget && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
     }
-    if (!fn.canSuspend && this.syncDepth < 160) {
+    if (!budget && !fn.canSuspend && (fn.terms !== null || this.syncDepth < 160)) {
       return this.callSync(task, budget, depth, at, fn, args, args.length);
     }
     const id = this.nextId++;
@@ -2783,30 +4337,29 @@ class Runtime {
       }
       case "Int_op": return numberMember(at, imm, a, b);
       case "Simd_op": return simdOp(at, imm, args);
-      case "String_op": case "Slice_op": return stringOp(at, imm, args);
+      case "String_op": case "Slice_op": return stringOp(at, imm, a, b, c);
       case "Tuple_make": return tuple(args);
       case "Tuple_get": case "Payload": return a.items[imm];
       case "Construct": {
         const schema = this.schemas.get(imm);
-        const fs = schema.fields;
-        const fields = Object.create(null);
-        for (let i = 0; i < fs.length; i++) fields[fs[i]] = args[i];
-        return { k: schema.kind, owner: imm, schema, fields };
+        const vals = args.slice(0, schema.fields.length);
+        return { k: schema.kind, owner: imm, schema, vals };
       }
       case "Field_get": return field(at, a, imm);
       case "Field_set":
-        if (a.k === "class") a.fields[imm] = b;
+        if (a.k === "class") a.vals[a.schema.indexMap.get(imm)] = b;
         else {
           const record = contents(a);
-          const fields = Object.assign(Object.create(null), record.fields);
-          fields[imm] = b;
-          a.value = { k: record.k, owner: record.owner, schema: record.schema, fields };
+          const vals = record.vals.slice();
+          vals[record.schema.indexMap.get(imm)] = b;
+          a.value = { k: record.k, owner: record.owner, schema: record.schema, vals };
         }
         return unit;
       case "Copy": {
-        const fields = Object.assign(Object.create(null), a.fields);
-        for (let i = 0; i < imm.length; i++) fields[imm[i]] = args[i + 1];
-        return { k: a.k, owner: a.owner, schema: a.schema, fields };
+        const vals = a.vals.slice();
+        const idxMap = a.schema.indexMap;
+        for (let i = 0; i < imm.length; i++) vals[idxMap.get(imm[i])] = args[i + 1];
+        return { k: a.k, owner: a.owner, schema: a.schema, vals };
       }
       case "Variant": return variant(imm[0], imm[1], args);
       case "Tag_is": return a.tag === imm;
