@@ -1,0 +1,753 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_unbox_loops
+
+import module support.diag
+import module ir.ir
+import module jvm.jvm_unbox_ops as uops
+
+// Loop outlining passes for HotSpot C1/C2 compilation hygiene in the direct unboxed JVM backend:
+// 1. `try_split_cold_loop_func`: splits an acyclic fast-return entry diamond from a cold fallback
+//    loop (`u<id>` -> `u<id>s`), keeping hot fast paths tiny under C2's `DesiredMethodLimit`.
+// 2. `try_outline_heavy_inner_loop`: outlines a self-contained heavy 2-block scalar `Int` inner loop
+//    inside a large outer function (`>= 220` IR instructions) into `u<id>l(KeelRt, int, long[])V`
+//    so HotSpot compiles the inner kernel directly via fast non-OSR Tier-4 invocation counters
+//    without OSR `unstable_if` outer-branch traps or multi-hundred-local register-allocator blowup.
+
+pub record InnerLoopSplit(
+  outer_fn: ir.Func,
+  hdr_lbl: Int,
+  exit_lbl: Int,
+  loop_fn: ir.Func,
+  wrap_lbl: Int,
+  loop_exit_lbl: Int,
+  cells: List[Int],
+  ros: List[Int]
+)
+
+fn find_blk(f: ir.Func, label: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return .Some(f.blocks[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn max_ssa_of(f: ir.Func) -> Int / {} {
+  let mut mx = 0
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      if b.params[pi].0 > mx { mx = b.params[pi].0 }
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ins.dst > mx { mx = ins.dst }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if ins.args[ai] > mx { mx = ins.args[ai] }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  mx
+}
+
+fn block_succ_lbls(b: ir.Block) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  match b.term {
+    .Goto(e) => out.push(e.label),
+    .Branch(_, y, n) => { out.push(y.label); out.push(n.label) },
+    .SwitchTag(_, cs, fb) => {
+      let mut ci = 0
+      while ci < cs.len { out.push(cs[ci].1.label); ci = ci + 1 }
+      out.push(fb.label)
+    },
+    _ => unit
+  }
+  out.snapshot()
+}
+
+pub fn try_split_cold_loop_func(f: ir.Func) -> Option[(ir.Func, Int, ir.Func)] / Mut {
+  if f.self_tail || f.blocks.len < 4 { return .None }
+  let entry_b = match find_blk(f, f.entry) { .Some(b) => b, .None => return .None }
+  let entry_pset = MutMap[Int, Bool].new()
+  let mut pi = 0
+  while pi < entry_b.params.len {
+    ignore(entry_pset.insert(entry_b.params[pi].0, true))
+    pi = pi + 1
+  }
+  let mut max_lbl = f.entry
+  let mut bi = 0
+  while bi < f.blocks.len {
+    if f.blocks[bi].label > max_lbl { max_lbl = f.blocks[bi].label }
+    bi = bi + 1
+  }
+
+  let has_cycle_in_set: fn(Map[Int, Bool]) -> Bool / Mut = sub => {
+    let active = MutMap[Int, Bool].new()
+    let mut k = 0
+    let mut cnt = 0
+    while k < f.blocks.len {
+      let lbl = f.blocks[k].label
+      match sub.get(lbl) { .Some(true) => { ignore(active.insert(lbl, true)); cnt = cnt + 1 }, _ => unit }
+      k = k + 1
+    }
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut i = 0
+      while i < f.blocks.len {
+        let b = f.blocks[i]
+        let is_act = match active.get(b.label) { .Some(true) => true, _ => false }
+        if is_act {
+          let succs = block_succ_lbls(b)
+          let mut has_act_succ = false
+          let mut si = 0
+          while si < succs.len {
+            match active.get(succs[si]) { .Some(true) => { has_act_succ = true }, _ => unit }
+            si = si + 1
+          }
+          if !has_act_succ {
+            ignore(active.insert(b.label, false))
+            cnt = cnt - 1
+            changed = true
+          }
+        }
+        i = i + 1
+      }
+    }
+    cnt > 0
+  }
+
+  let mut best_slow_len = 999999
+  let mut best_split: Option[(ir.Func, Int, ir.Func)] = .None
+  let mut cand_i = 0
+  while cand_i < f.blocks.len {
+    let cand = f.blocks[cand_i]
+    if cand.label != f.entry && cand.params.len == 0 {
+      let slow_m = MutMap[Int, Bool].new()
+      let q = MutList[Int].new()
+      ignore(slow_m.insert(cand.label, true))
+      q.push(cand.label)
+      let mut qi = 0
+      while qi < q.len {
+        let cur_lbl = q[qi]
+        match find_blk(f, cur_lbl) {
+          .Some(cb) => {
+            let succs = block_succ_lbls(cb)
+            let mut si = 0
+            while si < succs.len {
+              let sl = succs[si]
+              match slow_m.get(sl) {
+                .Some(true) => unit,
+                _ => { ignore(slow_m.insert(sl, true)); q.push(sl) }
+              }
+              si = si + 1
+            }
+          },
+          .None => unit
+        }
+        qi = qi + 1
+      }
+      let slow_set = slow_m.snapshot()
+      let entry_in_slow = match slow_set.get(f.entry) { .Some(true) => true, _ => false }
+      if !entry_in_slow && q.len >= 2 && q.len < best_slow_len && has_cycle_in_set(slow_set) {
+        let fast_m = MutMap[Int, Bool].new()
+        let mut fast_cnt = 0
+        let mut fast_ins = 0
+        let mut fast_has_ret = false
+        let mut unique_entry_ok = true
+        let mut j = 0
+        while j < f.blocks.len {
+          let bj = f.blocks[j]
+          let in_slow = match slow_set.get(bj.label) { .Some(true) => true, _ => false }
+          if !in_slow {
+            ignore(fast_m.insert(bj.label, true))
+            fast_cnt = fast_cnt + 1
+            fast_ins = fast_ins + bj.code.len
+            match bj.term { .Return(_) => { fast_has_ret = true }, _ => unit }
+            let succs = block_succ_lbls(bj)
+            let mut si = 0
+            while si < succs.len {
+              let sl = succs[si]
+              let sl_in_slow = match slow_set.get(sl) { .Some(true) => true, _ => false }
+              if sl_in_slow && sl != cand.label { unique_entry_ok = false }
+              si = si + 1
+            }
+          }
+          j = j + 1
+        }
+        let fast_set = fast_m.snapshot()
+        if unique_entry_ok && fast_has_ret && fast_cnt >= 1 && fast_cnt <= 6 && fast_ins <= 24 && !has_cycle_in_set(fast_set) {
+          let slow_defs = MutMap[Int, Bool].new()
+          j = 0
+          while j < f.blocks.len {
+            let bj = f.blocks[j]
+            match slow_set.get(bj.label) {
+              .Some(true) => {
+                let mut pk = 0
+                while pk < bj.params.len { ignore(slow_defs.insert(bj.params[pk].0, true)); pk = pk + 1 }
+                let mut ik = 0
+                while ik < bj.code.len { ignore(slow_defs.insert(bj.code[ik].dst, true)); ik = ik + 1 }
+              },
+              _ => unit
+            }
+            j = j + 1
+          }
+          let ok_ref: fn(Int) -> Bool / Mut = ssa => {
+            match slow_defs.get(ssa) { .Some(true) => return true, _ => unit }
+            match entry_pset.get(ssa) { .Some(true) => true, _ => false }
+          }
+          let mut refs_ok = true
+          j = 0
+          while j < f.blocks.len {
+            let bj = f.blocks[j]
+            match slow_set.get(bj.label) {
+              .Some(true) => {
+                let mut ik = 0
+                while ik < bj.code.len {
+                  let args = bj.code[ik].args
+                  let mut ak = 0
+                  while ak < args.len { if !ok_ref(args[ak]) { refs_ok = false }; ak = ak + 1 }
+                  ik = ik + 1
+                }
+                let all_ok: fn(List[Int]) -> Bool / Mut = xs => {
+                  let mut xk = 0
+                  while xk < xs.len { if !ok_ref(xs[xk]) { return false }; xk = xk + 1 }
+                  true
+                }
+                match bj.term {
+                  .Goto(e) => { if !all_ok(e.args) { refs_ok = false } },
+                  .Branch(c, y, n) => { if !ok_ref(c) || !all_ok(y.args) || !all_ok(n.args) { refs_ok = false } },
+                  .SwitchTag(v, cs, fb) => {
+                    if !ok_ref(v) || !all_ok(fb.args) { refs_ok = false }
+                    let mut ck = 0
+                    while ck < cs.len { if !all_ok(cs[ck].1.args) { refs_ok = false }; ck = ck + 1 }
+                  },
+                  .Return(v) => { if !ok_ref(v) { refs_ok = false } },
+                  .TailSelf(xs) => { if !all_ok(xs) { refs_ok = false } },
+                  .Unreachable => unit
+                }
+              },
+              _ => unit
+            }
+            j = j + 1
+          }
+          if refs_ok {
+            let fast_blks = MutList[ir.Block].new()
+            let slow_blks = MutList[ir.Block].new()
+            let wrap_lbl = max_lbl + 1
+            slow_blks.push(ir.Block(wrap_lbl, entry_b.params, [], .Goto(ir.Edge(cand.label, []))))
+            j = 0
+            while j < f.blocks.len {
+              let bj = f.blocks[j]
+              match slow_set.get(bj.label) {
+                .Some(true) => slow_blks.push(bj),
+                _ => fast_blks.push(bj)
+              }
+              j = j + 1
+            }
+            fast_blks.push(ir.Block(cand.label, [], [], .Unreachable))
+            let f_fast = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, fast_blks.snapshot(), false)
+            let f_slow = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, wrap_lbl, slow_blks.snapshot(), false)
+            best_slow_len = q.len
+            best_split = .Some((f_fast, cand.label, f_slow))
+          }
+        }
+      }
+    }
+    cand_i = cand_i + 1
+  }
+  best_split
+}
+
+fn compute_dominators(f: ir.Func) -> Map[Int, Map[Int, Bool]] / Mut {
+  let all_lbls = MutList[Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    all_lbls.push(f.blocks[bi].label)
+    bi = bi + 1
+  }
+  let lbls = all_lbls.snapshot()
+  // Reachability from f.entry so unreachable dead blocks never pollute dominance intersections.
+  let reach_m = MutMap[Int, Bool].new()
+  let q = MutList[Int].new()
+  ignore(reach_m.insert(f.entry, true))
+  q.push(f.entry)
+  let mut qi = 0
+  while qi < q.len {
+    let cur = q[qi]
+    match find_blk(f, cur) {
+      .Some(cb) => {
+        let succs = block_succ_lbls(cb)
+        let mut si = 0
+        while si < succs.len {
+          let sl = succs[si]
+          match reach_m.get(sl) {
+            .Some(true) => unit,
+            _ => match find_blk(f, sl) {
+              .Some(_) => { ignore(reach_m.insert(sl, true)); q.push(sl) },
+              .None => unit
+            }
+          }
+          si = si + 1
+        }
+      },
+      .None => unit
+    }
+    qi = qi + 1
+  }
+  let reach = reach_m.snapshot()
+  let preds_m = MutMap[Int, List[Int]].new()
+  let mut li = 0
+  while li < lbls.len {
+    let target = lbls[li]
+    let ps = MutList[Int].new()
+    let mut pi = 0
+    while pi < f.blocks.len {
+      let pb = f.blocks[pi]
+      match reach.get(pb.label) {
+        .Some(true) => {
+          let succs = block_succ_lbls(pb)
+          let mut si = 0
+          let mut hit = false
+          while si < succs.len {
+            if succs[si] == target { hit = true }
+            si = si + 1
+          }
+          if hit { ps.push(pb.label) }
+        },
+        _ => unit
+      }
+      pi = pi + 1
+    }
+    ignore(preds_m.insert(target, ps.snapshot()))
+    li = li + 1
+  }
+  let preds = preds_m.snapshot()
+
+  let full_set_m = MutMap[Int, Bool].new()
+  li = 0
+  while li < lbls.len {
+    match reach.get(lbls[li]) {
+      .Some(true) => ignore(full_set_m.insert(lbls[li], true)),
+      _ => unit
+    }
+    li = li + 1
+  }
+  let full_set = full_set_m.snapshot()
+  let dom_m = MutMap[Int, Map[Int, Bool]].new()
+  li = 0
+  while li < lbls.len {
+    let l = lbls[li]
+    match reach.get(l) {
+      .Some(true) => {
+        if l == f.entry {
+          let em = MutMap[Int, Bool].new()
+          ignore(em.insert(f.entry, true))
+          ignore(dom_m.insert(l, em.snapshot()))
+        } else {
+          ignore(dom_m.insert(l, full_set))
+        }
+      },
+      _ => unit
+    }
+    li = li + 1
+  }
+
+  let mut changed = true
+  while changed {
+    changed = false
+    li = 0
+    while li < lbls.len {
+      let l = lbls[li]
+      let is_r = match reach.get(l) { .Some(true) => true, _ => false }
+      if is_r && l != f.entry {
+        let empty_l: List[Int] = []
+        let ps = match preds.get(l) { .Some(xs) => xs, .None => empty_l }
+        let next_m = MutMap[Int, Bool].new()
+        ignore(next_m.insert(l, true))
+        if ps.len > 0 {
+          let empty_dm = Map[Int, Bool].build { _ => unit }
+          let d0 = match dom_m.get(ps[0]) { .Some(m) => m, .None => empty_dm }
+          let mut ci = 0
+          while ci < lbls.len {
+            let cand_l = lbls[ci]
+            let mut in_all = match d0.get(cand_l) { .Some(true) => true, _ => false }
+            let mut pk = 1
+            while pk < ps.len && in_all {
+              let dp = match dom_m.get(ps[pk]) { .Some(m) => m, .None => empty_dm }
+              let has_c = match dp.get(cand_l) { .Some(true) => true, _ => false }
+              if !has_c { in_all = false }
+              pk = pk + 1
+            }
+            if in_all { ignore(next_m.insert(cand_l, true)) }
+            ci = ci + 1
+          }
+        }
+        let next_s = next_m.snapshot()
+        let empty_dm2 = Map[Int, Bool].build { _ => unit }
+        let prev_s = match dom_m.get(l) { .Some(m) => m, .None => empty_dm2 }
+        if next_s.len != prev_s.len {
+          ignore(dom_m.insert(l, next_s))
+          changed = true
+        }
+      }
+      li = li + 1
+    }
+  }
+  dom_m.snapshot()
+}
+
+fn is_ro_seq_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TBytes => true,
+  .TList(_) => true,
+  _ => false
+}
+
+fn is_loop_hdr_op_ok(
+  ins: ir.Instr,
+  promo_cells: Map[Int, ir.IrTy],
+  idefs: Map[Int, Bool],
+  slot_tys: Map[Int, ir.IrTy],
+  const_lits: Map[String, uops.ScalarConst]
+) -> Bool / {} {
+  if !uops.is_scalar_ir_ty(ins.ty) { return false }
+  match ins.op {
+    .Lit(.LInt(_)) => true,
+    .Lit(.LFloat(_)) => true,
+    .Lit(.LBool(_)) => true,
+    .Lit(.LRune(_)) => true,
+    .ConstGet(cname) => match const_lits.get(cname) { .Some(_) => true, .None => false },
+    .CellGet => if ins.args.len == 1 {
+      let cid = ins.args[0]
+      let in_inner = match idefs.get(cid) { .Some(true) => true, _ => false }
+      !in_inner && match promo_cells.get(cid) { .Some(.TInt) => true, _ => false }
+    } else { false },
+    .Unary(op) => ins.args.len == 1 && (op == "-" || op == "~" || op == "!") &&
+      match slot_tys.get(ins.args[0]) { .Some(t) => uops.is_scalar_ir_ty(t), .None => false },
+    .Binary(op) => ins.args.len == 2 && op != ".." && op != "..<" &&
+      match slot_tys.get(ins.args[0]) { .Some(t) => uops.is_scalar_ir_ty(t), .None => false },
+    .IntOp(_) => true,
+    _ => false
+  }
+}
+
+fn is_loop_body_op_ok(
+  ins: ir.Instr,
+  promo_cells: Map[Int, ir.IrTy],
+  idefs: Map[Int, Bool],
+  slot_tys: Map[Int, ir.IrTy],
+  const_lits: Map[String, uops.ScalarConst],
+  const_ids: Map[String, Int],
+  pure_fn_names: Map[String, Bool]
+) -> Bool / {} {
+  if is_loop_hdr_op_ok(ins, promo_cells, idefs, slot_tys, const_lits) { return true }
+  match ins.op {
+    // Only pre-evaluated program constants in const_ids are permitted beyond const_lits:
+    // u<fi> is gated by canRunFast (!rt.bounded), which runs strictly after evalConsts()
+    // has populated every rt.constSlots[cid], so KeelRt.constGetIdx(rt, cid) is a direct
+    // immutable array read (e.g. BLAKE2b SIGMA). Constants absent from const_ids (which
+    // would emit constGetSync) are rejected.
+    .ConstGet(cname) => (uops.is_scalar_ir_ty(ins.ty) || is_ro_seq_ty(ins.ty)) &&
+      (match const_ids.get(cname) { .Some(_) => true, .None => false }),
+    .CellSet => if ins.args.len == 2 {
+      let cid = ins.args[0]
+      let in_inner = match idefs.get(cid) { .Some(true) => true, _ => false }
+      !in_inner &&
+        (match promo_cells.get(cid) { .Some(.TInt) => true, _ => false }) &&
+        (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false })
+    } else { false },
+    .Index => ins.args.len == 2 &&
+      (match slot_tys.get(ins.args[0]) { .Some(rt) => is_ro_seq_ty(rt), .None => false }) &&
+      (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }),
+    .CollectionOp(op) => (op == "len" || op == "byte_at") && ins.args.len >= 1 &&
+      (match slot_tys.get(ins.args[0]) { .Some(rt) => is_ro_seq_ty(rt), .None => false }),
+    .FieldGet("len") => ins.args.len == 1 &&
+      (match slot_tys.get(ins.args[0]) { .Some(rt) => is_ro_seq_ty(rt), .None => false }),
+    .StringOp(op) => (op == "byte_at" || op == "__kbytes_at_off" || op == "__kbytes_u64_le") && ins.args.len >= 2 &&
+      (match slot_tys.get(ins.args[0]) { .Some(.TBytes) => true, _ => false }),
+    .CallDirect(cname) => uops.is_scalar_ir_ty(ins.ty) &&
+      (match pure_fn_names.get(cname) { .Some(true) => true, _ => false }),
+    _ => false
+  }
+}
+
+pub fn try_outline_heavy_inner_loop(
+  f: ir.Func,
+  const_lits: Map[String, uops.ScalarConst],
+  const_ids: Map[String, Int],
+  pure_fn_names: Map[String, Bool]
+) -> Option[InnerLoopSplit] / Mut {
+  if f.self_tail || f.blocks.len < 5 { return .None }
+  let mut total_ins = 0
+  let mut max_lbl = f.entry
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    total_ins = total_ins + b.code.len
+    if b.label > max_lbl { max_lbl = b.label }
+    bi = bi + 1
+  }
+  if total_ins < 220 { return .None }
+
+  let dom_map = compute_dominators(f)
+  let promo_cells = uops.non_escaping_scalar_cells(f)
+  let slot_tys_m = MutMap[Int, ir.IrTy].new()
+  let const_ins_m = MutMap[Int, ir.Instr].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len { ignore(slot_tys_m.insert(b.params[pi].0, b.params[pi].1)); pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      ignore(slot_tys_m.insert(ins.dst, ins.ty))
+      match promo_cells.get(ins.dst) {
+        .Some(_) => unit,
+        .None => match ins.op {
+          .Lit(.LUnit) => ignore(const_ins_m.insert(ins.dst, ins)),
+          .Lit(.LInt(_)) => ignore(const_ins_m.insert(ins.dst, ins)),
+          .Lit(.LFloat(_)) => ignore(const_ins_m.insert(ins.dst, ins)),
+          .Lit(.LBool(_)) => ignore(const_ins_m.insert(ins.dst, ins)),
+          .Lit(.LRune(_)) => ignore(const_ins_m.insert(ins.dst, ins)),
+          .ConstGet(cname) => match const_lits.get(cname) {
+            .Some(_) => ignore(const_ins_m.insert(ins.dst, ins)),
+            .None => unit
+          },
+          _ => unit
+        }
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  let slot_tys = slot_tys_m.snapshot()
+  let const_ins = const_ins_m.snapshot()
+
+  let mut hi = 0
+  while hi < f.blocks.len {
+    let b_hdr = f.blocks[hi]
+    let hdr_dom_opt = dom_map.get(b_hdr.label)
+    let hdr_reachable = match hdr_dom_opt { .Some(_) => true, .None => false }
+    if hdr_reachable && b_hdr.label != f.entry && b_hdr.params.len == 0 {
+      let empty_dom = Map[Int, Bool].build { _ => unit }
+      let hdr_dom = match hdr_dom_opt { .Some(m) => m, .None => empty_dom }
+      match b_hdr.term {
+        .Branch(hcond, y_e, n_e) if y_e.args.len == 0 && n_e.args.len == 0 && y_e.label != n_e.label => {
+          let mut side = 0
+          while side < 2 {
+            let body_lbl = if side == 0 { y_e.label } else { n_e.label }
+            let exit_lbl = if side == 0 { n_e.label } else { y_e.label }
+            if body_lbl != f.entry && body_lbl != b_hdr.label && exit_lbl != b_hdr.label && exit_lbl != body_lbl {
+              match find_blk(f, body_lbl) {
+                .Some(b_body) if b_body.params.len == 0 && b_body.code.len >= 60 => {
+                  let back_ok = match b_body.term {
+                    .Goto(be) => be.label == b_hdr.label && be.args.len == 0,
+                    _ => false
+                  }
+                  if back_ok {
+                    let inner_defs = MutMap[Int, Bool].new()
+                    let mut ik = 0
+                    while ik < b_hdr.code.len { ignore(inner_defs.insert(b_hdr.code[ik].dst, true)); ik = ik + 1 }
+                    ik = 0
+                    while ik < b_body.code.len { ignore(inner_defs.insert(b_body.code[ik].dst, true)); ik = ik + 1 }
+                    let idefs = inner_defs.snapshot()
+
+                    let dom_outer_defs_m = MutMap[Int, Bool].new()
+                    let mut cfg_ok = true
+                    let mut ext_hdr_preds = 0
+                    let mut oi = 0
+                    while oi < f.blocks.len {
+                      let bo = f.blocks[oi]
+                      if bo.label != b_hdr.label && bo.label != body_lbl {
+                        match hdr_dom.get(bo.label) {
+                          .Some(true) => {
+                            let mut dpi = 0
+                            while dpi < bo.params.len { ignore(dom_outer_defs_m.insert(bo.params[dpi].0, true)); dpi = dpi + 1 }
+                            let mut dii = 0
+                            while dii < bo.code.len { ignore(dom_outer_defs_m.insert(bo.code[dii].dst, true)); dii = dii + 1 }
+                          },
+                          _ => unit
+                        }
+                        let succs = block_succ_lbls(bo)
+                        let mut si = 0
+                        while si < succs.len {
+                          if succs[si] == body_lbl { cfg_ok = false }
+                          if succs[si] == b_hdr.label { ext_hdr_preds = ext_hdr_preds + 1 }
+                          si = si + 1
+                        }
+                        let mut ci = 0
+                        while ci < bo.code.len {
+                          let args = bo.code[ci].args
+                          let mut ai = 0
+                          while ai < args.len {
+                            match idefs.get(args[ai]) { .Some(true) => { cfg_ok = false }, _ => unit }
+                            ai = ai + 1
+                          }
+                          ci = ci + 1
+                        }
+                        let no_leak: fn(List[Int]) -> Bool / {} = xs => {
+                          let mut xk = 0
+                          while xk < xs.len {
+                            match idefs.get(xs[xk]) { .Some(true) => return false, _ => unit }
+                            xk = xk + 1
+                          }
+                          true
+                        }
+                        match bo.term {
+                          .Goto(e) => { if !no_leak(e.args) { cfg_ok = false } },
+                          .Branch(c, y, n) => {
+                            match idefs.get(c) { .Some(true) => { cfg_ok = false }, _ => unit }
+                            if !no_leak(y.args) || !no_leak(n.args) { cfg_ok = false }
+                          },
+                          .SwitchTag(v, cs, fb) => {
+                            match idefs.get(v) { .Some(true) => { cfg_ok = false }, _ => unit }
+                            if !no_leak(fb.args) { cfg_ok = false }
+                            let mut ck = 0
+                            while ck < cs.len { if !no_leak(cs[ck].1.args) { cfg_ok = false }; ck = ck + 1 }
+                          },
+                          .Return(v) => match idefs.get(v) { .Some(true) => { cfg_ok = false }, _ => unit },
+                          .TailSelf(xs) => { if !no_leak(xs) { cfg_ok = false } },
+                          .Unreachable => unit
+                        }
+                      }
+                      oi = oi + 1
+                    }
+                    let dom_outer_defs = dom_outer_defs_m.snapshot()
+
+                    let mut ops_ok = true
+                    ik = 0
+                    while ik < b_hdr.code.len && ops_ok {
+                      if !is_loop_hdr_op_ok(b_hdr.code[ik], promo_cells, idefs, slot_tys, const_lits) { ops_ok = false }
+                      ik = ik + 1
+                    }
+                    ik = 0
+                    while ik < b_body.code.len && ops_ok {
+                      if !is_loop_body_op_ok(b_body.code[ik], promo_cells, idefs, slot_tys, const_lits, const_ids, pure_fn_names) { ops_ok = false }
+                      ik = ik + 1
+                    }
+
+                    if cfg_ok && ops_ok && ext_hdr_preds >= 1 {
+                      let seen_const = MutMap[Int, Bool].new()
+                      let used_consts = MutList[ir.Instr].new()
+                      let seen_cell = MutMap[Int, Bool].new()
+                      let cells = MutList[Int].new()
+                      let seen_ro = MutMap[Int, Bool].new()
+                      let ros = MutList[Int].new()
+
+                      let classify_ssa: fn(Int) -> Bool / Mut = aid => {
+                        match idefs.get(aid) { .Some(true) => return true, _ => unit }
+                        let is_dom_outer = match dom_outer_defs.get(aid) { .Some(true) => true, _ => false }
+                        if !is_dom_outer { return false }
+                        match const_ins.get(aid) {
+                          .Some(cins) => {
+                            match seen_const.get(aid) {
+                              .Some(true) => unit,
+                              _ => { ignore(seen_const.insert(aid, true)); used_consts.push(cins) }
+                            }
+                            return true
+                          },
+                          .None => unit
+                        }
+                        match promo_cells.get(aid) {
+                          .Some(.TInt) => {
+                            match seen_cell.get(aid) {
+                              .Some(true) => unit,
+                              _ => { ignore(seen_cell.insert(aid, true)); cells.push(aid) }
+                            }
+                            return true
+                          },
+                          .Some(_) => return false,
+                          .None => unit
+                        }
+                        match slot_tys.get(aid) {
+                          .Some(.TInt) => {
+                            match seen_ro.get(aid) {
+                              .Some(true) => unit,
+                              _ => { ignore(seen_ro.insert(aid, true)); ros.push(aid) }
+                            }
+                            return true
+                          },
+                          _ => false
+                        }
+                      }
+
+                      let mut cap_ok = classify_ssa(hcond)
+                      ik = 0
+                      while ik < b_hdr.code.len {
+                        let args = b_hdr.code[ik].args
+                        let mut ak = 0
+                        while ak < args.len { if !classify_ssa(args[ak]) { cap_ok = false }; ak = ak + 1 }
+                        ik = ik + 1
+                      }
+                      ik = 0
+                      while ik < b_body.code.len {
+                        let args = b_body.code[ik].args
+                        let mut ak = 0
+                        while ak < args.len { if !classify_ssa(args[ak]) { cap_ok = false }; ak = ak + 1 }
+                        ik = ik + 1
+                      }
+
+                      let cells_snap = cells.snapshot()
+                      let ros_snap = ros.snapshot()
+                      if cap_ok && cells_snap.len >= 1 && (cells_snap.len + ros_snap.len) <= 64 {
+                        let empty_stub: List[ir.Instr] = []
+                        let outer_blks = MutList[ir.Block].new()
+                        oi = 0
+                        while oi < f.blocks.len {
+                          let bo = f.blocks[oi]
+                          if bo.label == b_hdr.label {
+                            outer_blks.push(ir.Block(b_hdr.label, [], empty_stub, .Goto(ir.Edge(exit_lbl, []))))
+                          } else if bo.label != body_lbl {
+                            outer_blks.push(bo)
+                          }
+                          oi = oi + 1
+                        }
+                        let outer_fn = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, outer_blks.snapshot(), false)
+
+                        let wrap_lbl = max_lbl + 1
+                        let loop_exit_lbl = max_lbl + 2
+                        // wrap_lbl carries only outer literal/const_lits definitions so inline_lits_m
+                        // folds them directly; captured cells and readonly Ints are registered and
+                        // loaded from the loop I/O long[] array in emit_unbox_func_named (no synthetic
+                        // CellNew or Unary redefinitions).
+                        let wrap_code = used_consts.snapshot()
+                        let new_hdr_term: ir.Terminator = if side == 0 {
+                          .Branch(hcond, ir.Edge(body_lbl, []), ir.Edge(loop_exit_lbl, []))
+                        } else {
+                          .Branch(hcond, ir.Edge(loop_exit_lbl, []), ir.Edge(body_lbl, []))
+                        }
+                        let loop_blks = [
+                          ir.Block(wrap_lbl, [], wrap_code, .Goto(ir.Edge(b_hdr.label, []))),
+                          ir.Block(b_hdr.label, [], b_hdr.code, new_hdr_term),
+                          b_body,
+                          ir.Block(loop_exit_lbl, [], [], .Unreachable)
+                        ]
+                        let loop_fn = ir.Func(f.name, f.eff_params, [], .TUnit, f.declared, f.effects, wrap_lbl, loop_blks, false)
+                        return .Some(InnerLoopSplit(outer_fn, b_hdr.label, exit_lbl, loop_fn, wrap_lbl, loop_exit_lbl, cells_snap, ros_snap))
+                      }
+                    }
+                  }
+                },
+                _ => unit
+              }
+            }
+            side = side + 1
+          }
+        },
+        _ => unit
+      }
+    }
+    hi = hi + 1
+  }
+  .None
+}
