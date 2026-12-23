@@ -4586,19 +4586,18 @@ namespace Keel.Clr
                         if (caps.Length > 0) Array.Copy(caps, 0, callArgs, 0, caps.Length);
                         for (int pi = lo; pi < hi; pi++)
                         {
-                            if (Volatile.Read(ref hasErr) != 0) return;
                             callArgs[caps.Length] = ia != null ? Val.MakeInt(ia[pi])
                                 : (da != null ? ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(da[pi])) : items[pi]);
                             if (pfi.Fast != null)
                             {
                                 try { results[pi] = pfi.Fast(wrt, nextDepth, callArgs); }
-                                catch (GuestPanicException gp) { errs[pi] = gp.Failure; Volatile.Write(ref hasErr, 1); return; }
+                                catch (GuestPanicException gp) { errs[pi] = gp.Failure; Volatile.Write(ref hasErr, 1); break; }
                             }
                             else
                             {
                                 Failure perr;
                                 Val rv = wrt.ApplyPure(f.Depth, at, cb.S, callArgs, out perr);
-                                if (perr != null) { errs[pi] = perr; Volatile.Write(ref hasErr, 1); return; }
+                                if (perr != null) { errs[pi] = perr; Volatile.Write(ref hasErr, 1); break; }
                                 results[pi] = rv;
                             }
                         }

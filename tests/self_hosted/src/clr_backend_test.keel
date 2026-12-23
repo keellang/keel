@@ -718,7 +718,7 @@ pub fn test_clr_wave4_opt_and_concurrency_regressions() -> Result[Unit, String] 
     "  z = (z ^ (z >>> 30)).wrapping_mul(-4658895280553007687)",
     "  z ^ (z >>> 31)",
     "}",
-    "fn main() -> (Int, Option[Int], Int, Bool, Int) / {Async, Mut} {",
+    "fn main() -> (Int, Option[Int], Int, Bool, Int, String) / {Async, Mut} {",
     "  let xs = List[Int].build { b => let mut i = 0; while i < 96 { b.push(i + 1); i = i + 1 } }",
     "  let ys = par.map(xs, x => work(x))",
     "  let red = par.reduce(ys, (a, b) => a.wrapping_mul(31).wrapping_add(b))",
@@ -750,7 +750,19 @@ pub fn test_clr_wave4_opt_and_concurrency_regressions() -> Result[Unit, String] 
     "  let pois = match recover { m2.with_lock { g => g.get() } } {",
     "    .Err(f) => f.primary == \"mutex poisoned\", .Ok(_) => false",
     "  }",
-    "  (ys[0] ^ ys[95], red, ord, pois, mu.with_lock { g => g.get() })",
+    "  // Deterministic lowest-index par.map error even when higher-index workers fail faster.",
+    "  let err_xs = List[Int].build { b => let mut i = 0; while i < 128 { b.push(i); i = i + 1 } }",
+    "  let par_err = match recover {",
+    "    par.map(err_xs, x => {",
+    "      if x == 0 {",
+    "        let mut s = 0; let mut k = 0; while k < 2000 { s = s.wrapping_add(k); k = k + 1 }",
+    "        if s != 0 { panic(\"err_0\") }",
+    "      }",
+    "      if x == 16 || x == 32 || x == 64 || x == 96 || x == 127 { panic(\"err_hi\") }",
+    "      x",
+    "    })",
+    "  } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  (ys[0] ^ ys[95], red, ord, pois, mu.with_lock { g => g.get() }, par_err)",
     "}"
   ].join("\n")
   let v_par = ir_source.lower("clr_wave4_par.keel", src_par)?
@@ -795,6 +807,50 @@ pub fn test_clr_wave4_opt_and_concurrency_regressions() -> Result[Unit, String] 
   let want3 = "value: (\"keel-clr-net\", true, true, true)\ntrace: []\n"
   if c3 != 0 || got3 != want3 {
     return .Err("CLR Wave 4 net/async mismatch: exit=${c3}\nwant:\n${want3}\ngot:\n${got3}\nstderr:\n${err3}")
+  }
+
+  // 4. Bounded localloc mux fallback (>64 arms uses heap int64[] instead of unbounded stack localloc).
+  let mux_params = List[String].build { ps =>
+    ps.push("idx: Int")
+    let mut k = 0
+    while k < 66 { ps.push("v${k}: Int"); k = k + 1 }
+  }.join(", ")
+  let mux_body = List[String].build { bs =>
+    let mut k = 0
+    while k < 66 {
+      if k == 0 { bs.push("  if idx == 0 { v0 }") }
+      else { bs.push("  else if idx == ${k} { v${k} }") }
+      k = k + 1
+    }
+    bs.push("  else { -1 }")
+  }.join("\n")
+  let mux_args = List[String].build { a =>
+    let mut k = 0
+    while k < 66 { a.push("k + ${k * 3}"); k = k + 1 }
+  }.join(", ")
+  let src_bigmux = [
+    "fn big_mux(${mux_params}) -> Int {",
+    mux_body,
+    "}",
+    "fn main() -> (Int, Int, Int) {",
+    "  let k = 10",
+    "  (big_mux(0, ${mux_args}), big_mux(65, ${mux_args}), big_mux(99, ${mux_args}))",
+    "}"
+  ].join("\n")
+  let v_bigmux = ir_source.lower("clr_wave4_bigmux.keel", src_bigmux)?
+  let il_bigmux = clr_compile.emit_il(v_bigmux)?
+  clr_compile.validate_il(il_bigmux)?
+  if contains(il_bigmux, "localloc") {
+    return .Err("CLR Wave 4 big_mux (>64 arms) must not emit stack localloc")
+  }
+  if !contains(il_bigmux, "newarr [mscorlib]System.Int64") {
+    return .Err("CLR Wave 4 big_mux (>64 arms) expected heap int64[] fallback")
+  }
+  let (c4, out4, err4) = run_clr_capture(v_bigmux)?
+  let got4 = normalize_lf(out4)
+  let want4 = "value: (10, 205, -1)\ntrace: []\n"
+  if c4 != 0 || got4 != want4 {
+    return .Err("CLR Wave 4 big_mux mismatch: exit=${c4}\nwant:\n${want4}\ngot:\n${got4}\nstderr:\n${err4}")
   }
   .Ok(unit)
 }
