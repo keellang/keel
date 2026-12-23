@@ -1,4 +1,4 @@
-package keel_compiler version "1.2.0"
+package keel_compiler version "1.2.1"
 module ir.ir_opt
 
 import module ir.ir
@@ -52,18 +52,93 @@ fn ordered(t: ir.IrTy) -> Bool / {} = t == ir.IrTy.TBool || t == ir.IrTy.TInt ||
 fn comparison(op: String) -> Bool / {} = r.has(["==", "!=", "<", ">", "<=", ">="], op)
 
 record Facts(schemas: List[(String, ir.Schema)], types: MutMap[Int, ir.IrTy],
-  defs: MutMap[Int, ir.Instr])
+  defs: MutMap[Int, ir.Instr], handles: MutMap[Int, List[Int]])
 
-fn facts(schemas: List[(String, ir.Schema)], blocks: List[ir.Block]) -> Facts / Mut {
-  let d = Facts(schemas, MutMap[Int, ir.IrTy].new(), MutMap[Int, ir.Instr].new())
+fn union_ints(xs: List[Int], ys: List[Int]) -> List[Int] / {} = List[Int].build { out =>
+  xs.for_each(x => out.push(x))
+  ys.for_each(y => if !r.has(xs, y) { out.push(y) })
+}
+
+fn is_tail_term(t: ir.Terminator) -> Bool / {} = match t { .TailSelf(_) => true, _ => false }
+fn term_tail_args(t: ir.Terminator) -> List[Int] / {} = match t { .TailSelf(xs) => xs, _ => [] }
+
+fn facts(schemas: List[(String, ir.Schema)], entry: Int, blocks: List[ir.Block]) -> Facts / Mut {
+  let d = Facts(schemas, MutMap[Int, ir.IrTy].new(), MutMap[Int, ir.Instr].new(), MutMap[Int, List[Int]].new())
   blocks.for_each(b => {
-    b.params.for_each(p => ignore(d.types.insert(p.0, p.1)))
+    b.params.for_each(p => {
+      ignore(d.types.insert(p.0, p.1))
+      if b.label == entry { match p.1 { .TScopedMut(_) => ignore(d.handles.insert(p.0, [p.0])), _ => unit } }
+    })
     b.code.for_each(i => {
       ignore(d.types.insert(i.dst, i.ty))
       ignore(d.defs.insert(i.dst, i))
+      match i.op { .BuilderNew => ignore(d.handles.insert(i.dst, [i.dst])), _ => unit }
     })
   })
+  if d.handles.len > 0 {
+    let transfers = MutList[(Int, Int)].new()
+    let bmap = MutMap[Int, ir.Block].new()
+    blocks.for_each(b => {
+      ignore(bmap.insert(b.label, b))
+      b.code.for_each(i => match i.op {
+        .ClosureMake(_) => i.args.for_each(src => transfers.push((src, i.dst))),
+        _ => unit
+      })
+    })
+    blocks.for_each(b => {
+      let es = if is_tail_term(b.term) { r.append(edges(b.term), ir.Edge(entry, term_tail_args(b.term))) } else { edges(b.term) }
+      es.for_each(e => match bmap.get(e.label) {
+        .Some(dest) if dest.params.len == e.args.len => {
+          let mut m = 0
+          while m < e.args.len {
+            transfers.push((e.args[m], dest.params[m].0))
+            m = m + 1
+          }
+        },
+        _ => unit
+      })
+    })
+    let mut changed = true
+    while changed {
+      changed = false
+      transfers.snapshot().for_each(pair => match d.handles.get(pair.0) {
+        .Some(xs) => {
+          let ys: List[Int] = match d.handles.get(pair.1) { .Some(v) => v, .None => [] }
+          let joined = union_ints(ys, xs)
+          if joined.len > ys.len { ignore(d.handles.insert(pair.1, joined)); changed = true }
+        },
+        .None => unit
+      })
+    }
+  }
   d
+}
+
+fn has_scoped_mut_alias(d: Facts, args: List[Int]) -> Bool / {} {
+  if d.handles.len == 0 { return false }
+  let mut j = 0
+  while j < args.len {
+    match d.types.get(args[j]) {
+      .Some(.TScopedMut(_)) => {
+        let lhs: List[Int] = match d.handles.get(args[j]) { .Some(xs) => xs, .None => [] }
+        let mut k = 0
+        while k < args.len {
+          if k != j {
+            let rhs: List[Int] = match d.handles.get(args[k]) { .Some(xs) => xs, .None => [] }
+            let mut z = 0
+            while z < lhs.len {
+              if r.has(rhs, lhs[z]) { return true }
+              z = z + 1
+            }
+          }
+          k = k + 1
+        }
+      },
+      _ => unit
+    }
+    j = j + 1
+  }
+  false
 }
 
 fn arg_ty(d: Facts, i: ir.Instr) -> ir.IrTy / {} = need(d.types.get(i.args[0]))
@@ -393,36 +468,38 @@ fn try_algebraic(d: Facts, i: ir.Instr) -> Rewrite / {} {
   .Keep
 }
 
-fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
-  match i.op {
-    .CallIndirect if i.args.len >= 1 => {
-      match d.defs.get(i.args[0]) {
-        .Some(src) => match src.op {
-          .ClosureMake(callee) => {
-            let (ps, ret) = match src.ty {
-              .TFn(_, ps, ret, _) => (ps, ret),
-              .TScopedFn(ps, ret, _) => (ps, ret),
-              _ => return .Keep
-            }
-            let call_tys = List[ir.IrTy].build { out =>
-              let mut k = 1
-              while k < i.args.len { out.push(need(d.types.get(i.args[k]))); k = k + 1 }
-            }
-            if !r.same_types(call_tys, ps) || !r.same_ty(i.ty, ret) { return .Keep }
-            let combined = List[Int].build { out =>
-              src.args.for_each(c => out.push(c))
-              let mut k = 1
-              while k < i.args.len { out.push(i.args[k]); k = k + 1 }
-            }
-            return .Replace(.CallDirect(callee), combined)
-          },
-          _ => return .Keep
-        },
-        .None => return .Keep
-      }
-    },
-    _ => unit
+fn try_devirt_closure(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  match i.op { .CallIndirect => unit, _ => return .Keep }
+  if i.args.len < 1 { return .Keep }
+  let src = match d.defs.get(i.args[0]) { .Some(x) => x, .None => return .Keep }
+  let callee = match src.op { .ClosureMake(name) => name, _ => return .Keep }
+  let (ps, ret) = match src.ty {
+    .TFn(_, ps, ret, _) => (ps, ret),
+    .TScopedFn(ps, ret, _) => (ps, ret),
+    _ => return .Keep
   }
+  let mut have_types = true
+  let call_tys = List[ir.IrTy].build { out =>
+    let mut k = 1
+    while k < i.args.len {
+      match d.types.get(i.args[k]) {
+        .Some(t) => out.push(t),
+        .None => have_types = false
+      }
+      k = k + 1
+    }
+  }
+  if !have_types || !r.same_types(call_tys, ps) || !r.same_ty(i.ty, ret) { return .Keep }
+  let combined = List[Int].build { out =>
+    src.args.for_each(c => out.push(c))
+    let mut k = 1
+    while k < i.args.len { out.push(i.args[k]); k = k + 1 }
+  }
+  if has_scoped_mut_alias(d, combined) { return .Keep }
+  .Replace(.CallDirect(callee), combined)
+}
+
+fn try_projection_rest(d: Facts, i: ir.Instr) -> Rewrite / {} {
   if i.args.len != 1 { return .Keep }
   let src = match d.defs.get(i.args[0]) { .Some(j) => j, .None => return .Keep }
   match (i.op, src.op) {
@@ -453,6 +530,11 @@ fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
     _ => unit
   }
   .Keep
+}
+
+fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} = match i.op {
+  .CallIndirect => try_devirt_closure(d, i),
+  _ => try_projection_rest(d, i)
 }
 
 pub fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
@@ -745,7 +827,7 @@ fn forward(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f:
     b.params.for_each(x => if x.0 >= fresh[0] { fresh.set(0, x.0 + 1) })
     b.code.for_each(i => if i.dst >= fresh[0] { fresh.set(0, i.dst + 1) })
   })
-  let p = Forward(c, st, facts(schemas, f.blocks), g, substitution(), MutMap[String, Int].new(), fresh)
+  let p = Forward(c, st, facts(schemas, f.entry, f.blocks), g, substitution(), MutMap[String, Int].new(), fresh)
   visit_dom(p, f.entry)
   f.copy(blocks = apply(p.s, g.order.map(id => need(g.blocks.get(id)))))
 }
@@ -858,7 +940,7 @@ fn simplify_cfg(f: ir.Func, st: MutList[Stats]) -> ir.Func / Mut {
 }
 
 fn dce(f: ir.Func, schemas: List[(String, ir.Schema)], st: MutList[Stats]) -> ir.Func / Mut {
-  let d = facts(schemas, f.blocks)
+  let d = facts(schemas, f.entry, f.blocks)
   let mut bs = f.blocks
   let mut changed = true
   while changed {
@@ -876,6 +958,86 @@ fn dce(f: ir.Func, schemas: List[(String, ir.Schema)], st: MutList[Stats]) -> ir
     changed = before != st[0]
   }
   f.copy(blocks = bs)
+}
+
+fn dce_dead_closures(bs: List[ir.Block], st: MutList[Stats]) -> List[ir.Block] / Mut {
+  let mut cur = bs
+  let mut changed = true
+  while changed {
+    changed = false
+    let uses = used(cur)
+    cur = cur.map(b => {
+      let code = List[ir.Instr].build { out =>
+        b.code.for_each(i => match i.op {
+          .ClosureMake(_) if !uses.contains(i.dst) => { bump(st, .Dead); changed = true },
+          _ => out.push(i)
+        })
+      }
+      b.copy(code = code)
+    })
+  }
+  cur
+}
+
+fn compact_slots_if_sparse(bs: List[ir.Block]) -> List[ir.Block] / Mut {
+  let mut def_count = 0
+  let mut max_id = -1
+  bs.for_each(b => {
+    b.params.for_each(p => { def_count = def_count + 1; if p.0 > max_id { max_id = p.0 } })
+    b.code.for_each(i => { def_count = def_count + 1; if i.dst > max_id { max_id = i.dst } })
+  })
+  let slot_count = max_id + 1
+  let raw_dense = def_count * 16 + 4096
+  let dense_limit = if raw_dense > 1048576 { 1048576 } else { raw_dense }
+  if slot_count <= dense_limit { return bs }
+  let remap = MutMap[Int, Int].new()
+  let mut next = 0
+  bs.for_each(b => {
+    b.params.for_each(p => { ignore(remap.insert(p.0, next)); next = next + 1 })
+    b.code.for_each(i => { ignore(remap.insert(i.dst, next)); next = next + 1 })
+  })
+  fn remap_id(remap: MutMap[Int, Int], x: Int) -> Int / {} = need(remap.get(x))
+  fn remap_edge(remap: MutMap[Int, Int], e: ir.Edge) -> ir.Edge / {} =
+    ir.Edge(e.label, e.args.map(x => remap_id(remap, x)))
+  bs.map(b => b.copy(
+    params = b.params.map(p => (remap_id(remap, p.0), p.1)),
+    code = b.code.map(i => i.copy(dst = remap_id(remap, i.dst), args = i.args.map(x => remap_id(remap, x)))),
+    term = match b.term {
+      .Goto(e) => .Goto(remap_edge(remap, e)),
+      .Branch(c, yes, no) => .Branch(remap_id(remap, c), remap_edge(remap, yes), remap_edge(remap, no)),
+      .SwitchTag(v, cases, fallback) => .SwitchTag(remap_id(remap, v), cases.map(c => (c.0, remap_edge(remap, c.1))), remap_edge(remap, fallback)),
+      .Return(v) => .Return(remap_id(remap, v)),
+      .TailSelf(xs) => .TailSelf(xs.map(x => remap_id(remap, x))),
+      .Unreachable => .Unreachable
+    }))
+}
+
+fn devirt_impure_func(c: Config, st: MutList[Stats], f: ir.Func) -> ir.Func / Mut {
+  let d = facts([], f.entry, f.blocks)
+  let mut changed = false
+  let bs = f.blocks.map(b => {
+    let code = b.code.map(i => match i.op {
+      .CallIndirect if c.enable_projection => match try_devirt_closure(d, i) {
+        .Replace(op, args) => {
+          changed = true
+          bump(st, .Projection)
+          let out = i.copy(op = op, args = args)
+          ignore(d.defs.insert(i.dst, out))
+          ignore(d.types.insert(i.dst, i.ty))
+          out
+        },
+        _ => i
+      },
+      _ => i
+    })
+    b.copy(code = code)
+  })
+  let final_bs = compact_slots_if_sparse(if changed && c.enable_dce { dce_dead_closures(bs, st) } else { bs })
+  let start = st[0]
+  st.set(0, start.copy(st_funcs_considered = start.st_funcs_considered + 1,
+    st_funcs_optimized = start.st_funcs_optimized + (if changed { 1 } else { 0 }),
+    st_rounds = start.st_rounds + (if changed { 1 } else { 0 })))
+  f.copy(blocks = final_bs)
 }
 
 fn egraph(st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
@@ -901,6 +1063,7 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
     changed = before != st[0]
     rounds = rounds + 1
   }
+  cur = cur.copy(blocks = compact_slots_if_sparse(cur.blocks))
   let end_stats = st[0]
   let delta = if end_stats == start { 0 } else { 1 }
   st.set(0, end_stats.copy(st_funcs_considered = start.st_funcs_considered + 1,
@@ -918,6 +1081,7 @@ pub fn cleanup_func(schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func /
   st.push(empty_stats())
   let mut cur = simplify_cfg(f, st)
   cur = dce(cur, schemas, st)
+  cur = cur.copy(blocks = compact_slots_if_sparse(cur.blocks))
   let mut j = 0
   while j < cur.blocks.len {
     match cur.blocks[j].term { .TailSelf(_) => return cur.copy(self_tail = true), _ => unit }
@@ -932,8 +1096,9 @@ pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[
   st.push(empty_stats())
   let out = MutList[ir.Func].new()
   p.functions.for_each(f => {
-    if c.enabled && is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
-    else { out.push(f) }
+    if !c.enabled { out.push(f) }
+    else if is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
+    else { out.push(devirt_impure_func(c, st, f)) }
   })
   let result = ir_validate.validate_program(p.copy(functions = out.snapshot()))?
   .Ok((result, st[0]))

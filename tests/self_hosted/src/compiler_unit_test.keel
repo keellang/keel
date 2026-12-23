@@ -22,6 +22,7 @@ import package keel_compiler module ir.ir_validate as iv
 import package keel_compiler module build.opt_verify as ov_z3
 import package keel_compiler module llvm.llvm_abi as labi
 import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_unbox as unbox
 import package keel_compiler module eval.ir_eval
 import package keel_compiler module eval.eval_value as ev
 import package keel_compiler module wasm.wasm_abi as wabi
@@ -934,6 +935,453 @@ fn p3_self_cancel_inner(ch: Channel[Int]) -> Int / Async {
 fn p3_self_cancel_outer(me: Task[Int], ch: Channel[Int]) -> Int / {Async, Mut} {
   me.cancel()
   await p3_self_cancel_inner(ch)
+}
+
+fn peephole_guard_func(arg_ty: ir.IrTy, ret_ty: ir.IrTy, is_scoped: Bool) -> ir.Func / {} {
+  let fn_ty = if is_scoped {
+    ir.IrTy.TScopedFn([ir.IrTy.TInt], ir.IrTy.TInt, [])
+  } else {
+    ir.IrTy.TFn(false, [ir.IrTy.TInt], ir.IrTy.TInt, [])
+  }
+  let sp = diag.no_span()
+  ir.Func("peephole_guard", [], [arg_ty], ret_ty, .None, [], 0,
+    [ir.Block(0, [(0, arg_ty)], [
+      ir.Instr(1, fn_ty, .ClosureMake("callback"), [], sp),
+      ir.Instr(2, ret_ty, .CallIndirect, [1, 0], sp)
+    ], .Return(2))], false)
+}
+
+pub fn test_impure_cross_block_closure_devirt_and_signature_guards() -> Result[Unit, String] / {IO, Async, Mut} {
+  let cross_src = "fn compute(cond: Bool) -> Int / IO {\n  let f: fn(Int) -> Int / {} = x => x + 10\n  if cond { f(1) } else { f(2) }\n}\nfn main() -> Int / IO = compute(true)\n"
+  let cross_unopt = match ir_source.lower("impure_cross.keel", cross_src) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let (cross_opt, cross_stats) = match ir_opt.optimize_with_stats(ir_opt.default_config(), cross_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err(e)
+  }
+  let cross_prog = iv.program(cross_opt)
+  let mut cross_indirect = 0
+  let mut cross_direct = 0
+  let mut cross_closures = 0
+  cross_prog.functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => cross_indirect = cross_indirect + 1,
+      .CallDirect(_) => cross_direct = cross_direct + 1,
+      .ClosureMake(_) => cross_closures = cross_closures + 1,
+      _ => unit
+    }))
+  })
+  if cross_indirect != 0 || cross_direct != 2 || cross_closures != 0 {
+    return .Err("impure cross-block devirt counts: indirect=${cross_indirect}, direct=${cross_direct}, closures=${cross_closures}")
+  }
+  if cross_stats.st_funcs_optimized < 1 || cross_stats.st_projection_forwards < 2 || cross_stats.st_dce_eliminations < 1 {
+    return .Err("impure cross-block devirt stats missing: optimized=${cross_stats.st_funcs_optimized}, projection=${cross_stats.st_projection_forwards}, dce=${cross_stats.st_dce_eliminations}")
+  }
+  let cross_before = match (await ir_eval.eval_program(cross_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("cross-block unoptimized eval failed: ${f.primary}")
+  }
+  let cross_after = match (await ir_eval.eval_program(cross_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("cross-block optimized eval failed: ${f.primary}")
+  }
+  if cross_before != "11" || cross_after != cross_before {
+    return .Err("impure cross-block parity mismatch: before=${cross_before}, after=${cross_after}")
+  }
+  let (no_projection, _) = match ir_opt.optimize_with_stats(ir_opt.default_config().copy(enable_projection = false), cross_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("cross-block no-projection optimize failed: ${e}")
+  }
+  let mut no_projection_indirect = 0
+  iv.program(no_projection).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => no_projection_indirect = no_projection_indirect + 1,
+      _ => unit
+    }))
+  })
+  if no_projection_indirect != 2 { return .Err("disabling projection should retain two indirect calls, got ${no_projection_indirect}") }
+  let (no_dce, _) = match ir_opt.optimize_with_stats(ir_opt.default_config().copy(enable_dce = false), cross_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("cross-block no-DCE optimize failed: ${e}")
+  }
+  let mut no_dce_indirect = 0
+  let mut no_dce_closures = 0
+  iv.program(no_dce).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => no_dce_indirect = no_dce_indirect + 1,
+      .ClosureMake(_) => no_dce_closures = no_dce_closures + 1,
+      _ => unit
+    }))
+  })
+  if no_dce_indirect != 0 || no_dce_closures != 1 { return .Err("disabling DCE counts: indirect=${no_dce_indirect}, closures=${no_dce_closures}") }
+
+  let poly_never_src = "fn check_set[T: Data](_x: T) -> Int / {} = Set[T].build { _ => unit }.len\nfn compute(cond: Bool) -> Int / IO {\n  let f: fn(Int) -> Int / {} = x => check_set(x)\n  let g: fn(Option[Int]) -> Int / {} = o => match o { .Some(v) => v, .None => 42 }\n  if cond { f(panic(\"boom\")) } else { g(.None) }\n}\nfn main() -> Int / IO = compute(false)\n"
+  let poly_unopt = match ir_source.lower("poly_never.keel", poly_never_src) {
+    .Ok(v) => v, .Err(e) => return .Err("impure poly_never lower failed: ${e}")
+  }
+  let (poly_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), poly_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("impure poly_never optimize failed: ${e}")
+  }
+  let mut poly_indirect = 0
+  let mut poly_direct = 0
+  iv.program(poly_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => {
+      b.code.for_each(ins => match ins.op {
+        .CallIndirect => poly_indirect = poly_indirect + 1,
+        .CallDirect(_) => poly_direct = poly_direct + 1,
+        _ => unit
+      })
+    })
+  })
+  if poly_indirect != 0 || poly_direct != 1 {
+    return .Err("impure poly_never counts: indirect=${poly_indirect}, direct=${poly_direct}")
+  }
+  let poly_before = match (await ir_eval.eval_program(poly_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("impure poly_never unoptimized eval failed: ${f.primary}")
+  }
+  let poly_after = match (await ir_eval.eval_program(poly_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("impure poly_never optimized eval failed: ${f.primary}")
+  }
+  if poly_before != "42" || poly_after != poly_before { return .Err("impure poly_never parity mismatch: before=${poly_before}, after=${poly_after}") }
+
+  let synth_sp = diag.no_span()
+  let synth_fn_ty = ir.IrTy.TFn(false, [ir.IrTy.TInt], ir.IrTy.TInt, [])
+  let synth_cb = ir.Func("callback", [], [ir.IrTy.TInt], ir.IrTy.TInt, .None, [], 0,
+    [ir.Block(0, [(0, ir.IrTy.TInt)], [], .Return(0))], false)
+  let synth_compute = ir.Func("compute", [], [], ir.IrTy.TInt, .Some(["IO"]), ["IO"], 0,
+    [ir.Block(0, [], [
+      ir.Instr(1, synth_fn_ty, .ClosureMake("callback"), [], synth_sp),
+      ir.Instr(2, ir.IrTy.TString, .Lit(.LString("boom")), [], synth_sp),
+      ir.Instr(3, ir.IrTy.TNever, .Panic, [2], synth_sp),
+      ir.Instr(4, ir.IrTy.TInt, .CallIndirect, [1, 3], synth_sp)
+    ], .Return(4))], false)
+  let synth_unopt = match iv.validate_program(ir.Program([], [], [synth_cb, synth_compute], "compute", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("synthetic impure TNever validate failed: ${e}")
+  }
+  let (synth_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), synth_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("synthetic impure TNever optimize failed: ${e}")
+  }
+  let mut synth_indirect = 0
+  let mut synth_never_arg = false
+  let mut synth_closures = 0
+  let mut synth_direct = 0
+  iv.program(synth_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => {
+        synth_indirect = synth_indirect + 1
+        if ins.args.len > 1 {
+          b.code.for_each(def => if def.dst == ins.args[1] && def.ty == ir.IrTy.TNever { synth_never_arg = true })
+        }
+      },
+      .ClosureMake(_) => synth_closures = synth_closures + 1,
+      .CallDirect(_) => synth_direct = synth_direct + 1,
+      _ => unit
+    }))
+  })
+  if synth_indirect != 1 || !synth_never_arg || synth_closures != 1 || synth_direct != 0 {
+    return .Err("synthetic impure TNever counts/types: indirect=${synth_indirect}, never_arg=${synth_never_arg}, closures=${synth_closures}, direct=${synth_direct}")
+  }
+
+  let cwd_raw = match io.current_dir() { .Ok(d) => d, .Err(e) => return .Err(e) }
+  let cwd_bytes = Bytes.build { out =>
+    let bs = cwd_raw.bytes()
+    let mut i = 0
+    while i < bs.len {
+      let b = bs[i]
+      out.push_byte(if b == 92 { 47 } else { b })
+      i = i + 1
+    }
+  }
+  let cwd = match cwd_bytes.to_string() { .Ok(s) => s, .Err(e) => return .Err(e) }
+  let lock_path = "${cwd}/.keel_ir_devirt_${io.pid()}.lock"
+  defer { ignore(io.remove_file(lock_path)) }
+  let lock_src = "fn main() -> Result[Int, String] / IO {\n  let p = \"${lock_path}\"\n  let mut data = Bytes.from_string(\"x\")\n  let a = io.with_file_lock(p, () => {\n    defer { trace(\"outer\") }\n    defer { trace(\"inner\") }\n    data = Bytes.build { out =>\n      use sl <- data.with_slice(0..<data.len)\n      out.push_slice(sl)\n      out.push_byte(97)\n    }\n    data.byte_at(1)\n  })?\n  let c = match io.with_file_lock(p, () => {\n    defer { trace(\"use-unlock\") }\n    data = Bytes.build { out =>\n      use sl <- data.with_slice(0..<data.len)\n      out.push_slice(sl)\n      out.push_byte(33)\n    }\n    data.len\n  }) {\n    .Ok(v) => v, .Err(e) => return .Err(e)\n  }\n  let _ = recover { ignore(io.with_file_lock(p, () => {\n    defer { trace(\"panic-clean\") }\n    panic(\"locked panic\")\n    0\n  })) }\n  let b = io.with_file_lock(p, () => 42)?\n  .Ok(a + b + c - 3)\n}\n"
+  let lock_unopt = match ir_source.lower("impure_file_lock.keel", lock_src) {
+    .Ok(v) => v, .Err(e) => return .Err("file-lock lower failed: ${e}")
+  }
+  let (lock_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), lock_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("file-lock optimize/validate failed: ${e}")
+  }
+  let mut lock_indirect = 0
+  let mut lock_direct = 0
+  let mut lock_closures = 0
+  let mut lock_pushes = 0
+  let mut lock_runs = 0
+  iv.program(lock_opt).functions.for_each(f => if f.name == "main" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => lock_indirect = lock_indirect + 1,
+      .CallDirect(_) => lock_direct = lock_direct + 1,
+      .ClosureMake(_) => lock_closures = lock_closures + 1,
+      .DeferPush => lock_pushes = lock_pushes + 1,
+      .DeferRun => lock_runs = lock_runs + 1,
+      _ => unit
+    }))
+  })
+  if lock_indirect != 0 || lock_direct != 4 || lock_closures != lock_pushes || lock_pushes != 4 || lock_runs != 4 {
+    return .Err("file-lock optimized IR counts: indirect=${lock_indirect}, direct=${lock_direct}, closures=${lock_closures}, pushes=${lock_pushes}, runs=${lock_runs}")
+  }
+  let lock_before = await ir_eval.eval_program(lock_unopt)
+  let lock_after = await ir_eval.eval_program(lock_opt)
+  let lock_before_value = match lock_before.result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("file-lock unoptimized eval failed: ${f.primary}")
+  }
+  let lock_after_value = match lock_after.result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("file-lock optimized eval failed: ${f.primary}")
+  }
+  if lock_before_value != ".Ok(139)" || lock_after_value != lock_before_value ||
+      lock_before.trace_log != ["inner", "outer", "use-unlock", "panic-clean"] || lock_after.trace_log != lock_before.trace_log {
+    return .Err("file-lock/defer parity mismatch: before=${lock_before_value}, after=${lock_after_value}")
+  }
+
+  let mutex_src = "fn main() -> Int / {IO, Mut} {\n  let m = Mutex[Int].new(40)\n  use g <- m.with_lock()\n  g.set(g.get() + 2)\n  g.get()\n}\n"
+  let mutex_unopt = match ir_source.lower("impure_mutex_lock.keel", mutex_src) {
+    .Ok(v) => v, .Err(e) => return .Err("mutex-lock lower failed: ${e}")
+  }
+  let mutex_opt = match ir_opt.optimize(ir_opt.default_config(), mutex_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err("mutex-lock optimize failed: ${e}")
+  }
+  let mut mutex_ops = 0
+  let mut mutex_closures = 0
+  iv.program(mutex_opt).functions.for_each(f => if f.name == "main" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .MutexOp(name) if name == "with_lock" => mutex_ops = mutex_ops + 1,
+      .ClosureMake(_) => mutex_closures = mutex_closures + 1,
+      _ => unit
+    }))
+  })
+  if mutex_ops != 1 || mutex_closures < 1 { return .Err("MutexOp with_lock contract counts: ops=${mutex_ops}, closures=${mutex_closures}") }
+  let mutex_before = match (await ir_eval.eval_program(mutex_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("mutex-lock unoptimized eval failed: ${f.primary}")
+  }
+  let mutex_after = match (await ir_eval.eval_program(mutex_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("mutex-lock optimized eval failed: ${f.primary}")
+  }
+  if mutex_before != "42" || mutex_after != mutex_before { return .Err("mutex-lock parity mismatch: before=${mutex_before}, after=${mutex_after}") }
+
+  let escape_src = "fn compute(cond: Bool) -> (Int, Option[fn(Int) -> Int / {}]) / IO {\n  let captured = 2\n  let f: fn(Int) -> Int / {} = x => x + captured\n  let called = if cond { f(40) } else { f(41) }\n  (called, .Some(f))\n}\nfn main() -> (Int, Option[fn(Int) -> Int / {}]) / IO = compute(true)\n"
+  let escape_unopt = match ir_source.lower("impure_escape_and_call.keel", escape_src) {
+    .Ok(v) => v, .Err(e) => return .Err("escape-and-call lower failed: ${e}")
+  }
+  let escape_opt = match ir_opt.optimize(ir_opt.default_config(), escape_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err("escape-and-call optimize failed: ${e}")
+  }
+  let mut escape_indirect = 0
+  let mut escape_direct = 0
+  let mut escape_closures = 0
+  iv.program(escape_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => escape_indirect = escape_indirect + 1,
+      .CallDirect(_) => escape_direct = escape_direct + 1,
+      .ClosureMake(_) => escape_closures = escape_closures + 1,
+      _ => unit
+    }))
+  })
+  if escape_indirect != 0 || escape_direct < 1 || escape_closures < 1 { return .Err("called escaping closure counts: indirect=${escape_indirect}, direct=${escape_direct}, closures=${escape_closures}") }
+  let escape_before = match (await ir_eval.eval_program(escape_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("escape-and-call unoptimized eval failed: ${f.primary}")
+  }
+  let escape_after = match (await ir_eval.eval_program(escape_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("escape-and-call optimized eval failed: ${f.primary}")
+  }
+  if escape_before != escape_after { return .Err("escape-and-call parity mismatch: before=${escape_before}, after=${escape_after}") }
+
+  let recover_src = "fn compute() -> Result[Int, Failure] / IO {\n  let captured = 42\n  let f: fn(Int) -> Int / {} = x => x + captured\n  recover { f(0) }\n}\nfn main() -> Result[Int, Failure] / IO = compute()\n"
+  let recover_unopt = match ir_source.lower("impure_recover_devirt.keel", recover_src) {
+    .Ok(v) => v, .Err(e) => return .Err("recover devirt lower failed: ${e}")
+  }
+  let recover_opt = match ir_opt.optimize(ir_opt.default_config(), recover_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err("recover devirt optimize failed: ${e}")
+  }
+  let mut recover_indirect = 0
+  let mut recover_direct = 0
+  iv.program(recover_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => recover_indirect = recover_indirect + 1,
+      .CallDirect(_) => recover_direct = recover_direct + 1,
+      _ => unit
+    }))
+  })
+  if recover_indirect != 0 || recover_direct < 1 { return .Err("RecoverEnter devirt counts: indirect=${recover_indirect}, direct=${recover_direct}") }
+  let recover_before = match (await ir_eval.eval_program(recover_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("recover devirt unoptimized eval failed: ${f.primary}")
+  }
+  let recover_after = match (await ir_eval.eval_program(recover_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("recover devirt optimized eval failed: ${f.primary}")
+  }
+  if recover_before != ".Ok(42)" || recover_after != recover_before { return .Err("recover devirt parity mismatch: before=${recover_before}, after=${recover_after}") }
+
+  let phi_src = "fn compute(cond: Bool) -> Int / IO {\n  let f: fn(Int) -> Int / {} = x => x + 1\n  let g: fn(Int) -> Int / {} = x => x + 2\n  let h = if cond { f } else { g }\n  h(40)\n}\nfn main() -> Int / IO = compute(true)\n"
+  let phi_unopt = match ir_source.lower("impure_phi.keel", phi_src) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let phi_opt = match ir_opt.optimize(ir_opt.default_config(), phi_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let mut phi_indirect = 0
+  iv.program(phi_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => phi_indirect = phi_indirect + 1,
+      _ => unit
+    }))
+  })
+  if phi_indirect != 1 { return .Err("phi-merged impure closure should retain one CallIndirect, got ${phi_indirect}") }
+
+  let loop_src = "fn compute() -> Int / IO {\n  let mut i = 0\n  let mut f: fn(Int) -> Int / {} = x => x + 1\n  while i < 1 {\n    f = x => x + 2\n    i = i + 1\n  }\n  f(40)\n}\nfn main() -> Int / IO = compute()\n"
+  let loop_unopt = match ir_source.lower("impure_loop_closure.keel", loop_src) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let loop_opt = match ir_opt.optimize(ir_opt.default_config(), loop_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let mut loop_indirect = 0
+  iv.program(loop_opt).functions.for_each(f => if str_contains(f.name, "compute") {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => loop_indirect = loop_indirect + 1,
+      _ => unit
+    }))
+  })
+  if loop_indirect != 1 { return .Err("loop-carried closure should retain one CallIndirect, got ${loop_indirect}") }
+
+  let nested_src = "fn compute() -> Int / IO {\n  let inner: fn(Int) -> Int / {} = x => x + 2\n  let outer: fn(Int) -> Int / {} = y => inner(y)\n  outer(40)\n}\nfn main() -> Int / IO = compute()\n"
+  let nested_unopt = match ir_source.lower("impure_nested_closure.keel", nested_src) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let nested_opt = match ir_opt.optimize(ir_opt.default_config(), nested_unopt) {
+    .Ok(v) => v, .Err(e) => return .Err(e)
+  }
+  let mut nested_indirect = 0
+  let mut nested_direct = 0
+  let mut nested_closures = 0
+  iv.program(nested_opt).functions.for_each(f => if str_contains(f.name, "compute") {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => nested_indirect = nested_indirect + 1,
+      .CallDirect(_) => nested_direct = nested_direct + 1,
+      .ClosureMake(_) => nested_closures = nested_closures + 1,
+      _ => unit
+    }))
+  })
+  if nested_indirect != 0 || nested_direct != 1 || nested_closures != 1 {
+    return .Err("nested closure DCE counts: indirect=${nested_indirect}, direct=${nested_direct}, captured=${nested_closures}")
+  }
+
+  let exact = unbox.peephole_func(peephole_guard_func(ir.IrTy.TInt, ir.IrTy.TInt, false))
+  let mut exact_direct = false
+  let mut exact_closure = false
+  exact.blocks[0].code.for_each(ins => match ins.op {
+    .CallDirect(name) if name == "callback" => exact_direct = true,
+    .ClosureMake(_) => exact_closure = true,
+    _ => unit
+  })
+  if !exact_direct || exact_closure { return .Err("LLVM peephole exact signature did not rewrite and remove ClosureMake") }
+  let mut bad_cases = 0
+  let bad_args = [ir.IrTy.TNever, ir.IrTy.TVar("T"), ir.IrTy.TInt]
+  let bad_rets = [ir.IrTy.TInt, ir.IrTy.TInt, ir.IrTy.TVar("R")]
+  let mut j = 0
+  while j < bad_args.len {
+    let guarded = unbox.peephole_func(peephole_guard_func(bad_args[j], bad_rets[j], false))
+    let mut retained_indirect = false
+    let mut retained_closure = false
+    guarded.blocks[0].code.for_each(ins => match ins.op {
+      .CallIndirect => retained_indirect = true,
+      .ClosureMake(_) => retained_closure = true,
+      _ => unit
+    })
+    if !retained_indirect || !retained_closure { return .Err("LLVM peephole rewrote mismatched closure signature at case ${j}") }
+    bad_cases = bad_cases + 1
+    j = j + 1
+  }
+  if bad_cases != 3 { return .Err("expected three LLVM signature guard cases") }
+  let scoped_exact = unbox.peephole_func(peephole_guard_func(ir.IrTy.TInt, ir.IrTy.TInt, true))
+  let mut scoped_direct = false
+  let mut scoped_closure = false
+  scoped_exact.blocks[0].code.for_each(ins => match ins.op {
+    .CallDirect(name) if name == "callback" => scoped_direct = true,
+    .ClosureMake(_) => scoped_closure = true,
+    _ => unit
+  })
+  if !scoped_direct || scoped_closure { return .Err("scoped LLVM peephole exact signature did not rewrite and remove ClosureMake") }
+  let mut scoped_bad_cases = 0
+  while scoped_bad_cases < 2 {
+    let scoped_guarded = if scoped_bad_cases == 0 {
+      unbox.peephole_func(peephole_guard_func(ir.IrTy.TNever, ir.IrTy.TInt, true))
+    } else {
+      unbox.peephole_func(peephole_guard_func(ir.IrTy.TInt, ir.IrTy.TVar("R"), true))
+    }
+    let mut retained_indirect = false
+    let mut retained_closure = false
+    scoped_guarded.blocks[0].code.for_each(ins => match ins.op {
+      .CallIndirect => retained_indirect = true,
+      .ClosureMake(_) => retained_closure = true,
+      _ => unit
+    })
+    if !retained_indirect || !retained_closure { return .Err("scoped LLVM peephole rewrote mismatched closure signature at case ${scoped_bad_cases}") }
+    scoped_bad_cases = scoped_bad_cases + 1
+  }
+
+  let alias_sp = diag.no_span()
+  let alias_cb_ty = ir.IrTy.TScopedFn([], ir.IrTy.TUnit, [])
+  let alias_callee = ir.Func("callee", [], [ir.IrTy.TScopedMut(ir.IrTy.TBytes), alias_cb_ty], ir.IrTy.TUnit, .None, [], 0,
+    [ir.Block(0, [(0, ir.IrTy.TScopedMut(ir.IrTy.TBytes)), (1, alias_cb_ty)], [ir.Instr(2, ir.IrTy.TUnit, .Lit(.LUnit), [], alias_sp)], .Return(2))], false)
+  let alias_arg_cb = ir.Func("arg_cb", [], [ir.IrTy.TScopedMut(ir.IrTy.TBytes)], ir.IrTy.TUnit, .None, [], 0,
+    [ir.Block(0, [(0, ir.IrTy.TScopedMut(ir.IrTy.TBytes))], [ir.Instr(1, ir.IrTy.TUnit, .Lit(.LUnit), [], alias_sp)], .Return(1))], false)
+  let alias_callee_ty = ir.IrTy.TScopedFn([alias_cb_ty], ir.IrTy.TUnit, [])
+  let alias_compute = ir.Func("compute", [], [], ir.IrTy.TBytes, .Some(["IO"]), ["IO"], 0,
+    [ir.Block(0, [], [
+      ir.Instr(1, ir.IrTy.TScopedMut(ir.IrTy.TBytes), .BuilderNew, [], alias_sp),
+      ir.Instr(2, alias_callee_ty, .ClosureMake("callee"), [1], alias_sp),
+      ir.Instr(3, alias_cb_ty, .ClosureMake("arg_cb"), [1], alias_sp),
+      ir.Instr(4, ir.IrTy.TUnit, .CallIndirect, [2, 3], alias_sp),
+      ir.Instr(5, ir.IrTy.TBytes, .BuilderFreeze, [1], alias_sp)
+    ], .Return(5))], false)
+  let alias_unopt = match iv.validate_program(ir.Program([], [], [alias_callee, alias_arg_cb, alias_compute], "compute", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("scoped alias validate failed: ${e}")
+  }
+  let (alias_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), alias_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("scoped alias optimize failed: ${e}")
+  }
+  let mut alias_indirect = 0
+  iv.program(alias_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op { .CallIndirect => alias_indirect = alias_indirect + 1, _ => unit }))
+  })
+  if alias_indirect != 1 { return .Err("scoped alias guard should retain CallIndirect, got ${alias_indirect}") }
+  let alias_before = match (await ir_eval.eval_program(alias_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("scoped alias unoptimized eval failed: ${f.primary}")
+  }
+  let alias_after = match (await ir_eval.eval_program(alias_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("scoped alias optimized eval failed: ${f.primary}")
+  }
+  if alias_before != alias_after { return .Err("scoped alias parity mismatch: before=${alias_before}, after=${alias_after}") }
+
+  let sparse_sp = diag.no_span()
+  let sparse_cb = ir.Func("cb", [], [], ir.IrTy.TInt, .None, [], 0,
+    [ir.Block(0, [], [ir.Instr(0, ir.IrTy.TInt, .Lit(.LInt(42)), [], sparse_sp)], .Return(0))], false)
+  let sparse_compute = ir.Func("compute", [], [], ir.IrTy.TInt, .Some(["IO"]), ["IO"], 0,
+    [ir.Block(0, [], [
+      ir.Instr(0, ir.IrTy.TFn(false, [], ir.IrTy.TInt, []), .ClosureMake("cb"), [], sparse_sp),
+      ir.Instr(4127, ir.IrTy.TInt, .CallIndirect, [0], sparse_sp)
+    ], .Return(4127))], false)
+  let sparse_unopt = match iv.validate_program(ir.Program([], [], [sparse_cb, sparse_compute], "compute", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("sparse SSA validate failed: ${e}")
+  }
+  let (sparse_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), sparse_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("sparse SSA optimize failed: ${e}")
+  }
+  let mut sparse_indirect = 0
+  let mut sparse_closures = 0
+  let mut sparse_direct = 0
+  let mut sparse_direct_dst = -1
+  iv.program(sparse_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => sparse_indirect = sparse_indirect + 1,
+      .ClosureMake(_) => sparse_closures = sparse_closures + 1,
+      .CallDirect(_) => { sparse_direct = sparse_direct + 1; sparse_direct_dst = ins.dst },
+      _ => unit
+    }))
+  })
+  if sparse_indirect != 0 || sparse_closures != 0 || sparse_direct != 1 || sparse_direct_dst != 0 {
+    return .Err("sparse SSA optimized counts/dst: indirect=${sparse_indirect}, closures=${sparse_closures}, direct=${sparse_direct}, dst=${sparse_direct_dst}")
+  }
+  let sparse_value = match (await ir_eval.eval_program(sparse_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("sparse SSA optimized eval failed: ${f.primary}")
+  }
+  if sparse_value != "42" { return .Err("sparse SSA optimized value: ${sparse_value}") }
+  .Ok(unit)
 }
 
 pub fn test_v09_p3_opt_devirt_and_fastcc_semantics() -> Result[Unit, String] / {IO, Async, Mut} {

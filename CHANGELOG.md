@@ -2,6 +2,13 @@
 
 All notable changes to Keel (Core language, self-hosted compiler, runtime, and bundled `std`) are documented in this file.
 
+## [1.2.1] - 2026-12-24
+
+Patch release (`keel 1.2.1`, bundled `std 1.2.1`) preserving Native ABI v2, `KMI1`, `Wasm_abi v3`, `runtime/native/`, and all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
+
+- **Performance & Optimizer (`INV-086`):** Cross-block impure closure devirtualization uses `try_devirt_closure`, `devirt_impure_func`, targeted fixpoint `dce_dead_closures`, `has_scoped_mut_alias`, and `compact_slots_if_sparse` in `compiler/ir/ir_opt.keel`, mechanically re-sealed by `ir_validate.validate_program`. It removes indirect dispatch and dead closure allocations across branch boundaries, including `io.with_file_lock`, across Native, WebAssembly, JVM, and CLR while retaining `DeferPush`/`DeferRun`, escaping closures, phi/loop-carried closures, `.TScopedMut` alias invariants, dense SSA slot bounds, and `MutexOp("with_lock")`.
+- **Fixed (`INV-086`):** Added a fail-closed `.TFn`/`.TScopedFn` exact argument/return signature guard in `compiler/llvm/llvm_unbox.keel` (`peephole_func`, 2,266 <= 2,500 LOC per `INV-003`) to prevent `TNever`/erased `TVar` slot mismatches from rewriting to `CallDirect`; bumped the incremental `.obj` cache key to `keel-obj-v14`; added `.SImport` `use <-` tail-span and impure cross-block devirtualization/signature-guard regressions.
+
 ## [1.2.0] - 2026-12-23
 
 Major compiler, runtime, performance, and single-responsibility ecosystem release (`keel 1.2.0`, bundled `std 1.2.0`), preserving all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
