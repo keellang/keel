@@ -1,6 +1,7 @@
 #include "keel_rt_internal.h"
 
 #define KEEL_DEFAULT_NURSERY_BYTES (32u * 1024u * 1024u)
+#define KEEL_STRESS_NURSERY_BYTES  (256u * 1024u)
 #define KEEL_DEFAULT_MAJOR_BYTES   (64u * 1024u * 1024u)
 #define KEEL_DEFAULT_STACK_ARENA_BYTES (256u * 1024u)
 #define KEEL_MIN_HEAP_BYTES        1024u
@@ -66,6 +67,7 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
     rt->gc_stats_enabled = gc_stats;
     const char *stress = getenv("KEEL_GC_STRESS");
     rt->gc_stress_enabled = stress && strcmp(stress, "1") == 0;
+    keel_rt_sync_ticks_needed(rt);
 #ifdef KEEL_DEBUG_GC
     const char *shadow = getenv("KEEL_GC_SHADOW_CHECK");
     rt->gc_shadow_check_enabled = shadow && strcmp(shadow, "1") == 0;
@@ -73,7 +75,8 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
     rt->backtrace_enabled = true;
     rt->next_task_id = 1;
 
-    rt->nursery_cap = parse_env_size("KEEL_GC_NURSERY_BYTES", KEEL_DEFAULT_NURSERY_BYTES);
+    rt->nursery_cap = parse_env_size("KEEL_GC_NURSERY_BYTES",
+                                     rt->gc_stress_enabled ? KEEL_STRESS_NURSERY_BYTES : KEEL_DEFAULT_NURSERY_BYTES);
     rt->nursery_base = (uint8_t *)malloc(rt->nursery_cap);
     if (!rt->nursery_base) abort();
     rt->hdr.nursery_cur = rt->nursery_base;
@@ -156,13 +159,66 @@ void keel_gc_free_channel_aux(KeelObjChannel *ch) {
     ch->readers_tail = NULL;
 }
 
-static void free_old_obj(KeelObjHdr *obj) {
+static KeelObjHdr *old_raw_alloc(KeelRt *rt, size_t sz, bool *from_slab) {
+    if (rt && rt->worker_id == 0 && sz >= sizeof(KeelObjHdr) &&
+        sz <= KEEL_OLD_SLAB_MAX_BYTES && (sz & 7u) == 0) {
+        size_t cls = sz >> 3;
+        KeelObjHdr *obj = rt->old_freelist[cls];
+        if (obj) {
+            rt->old_freelist[cls] = obj->gc_next;
+            *from_slab = true;
+            return obj;
+        }
+        KeelOldSlabChunk *chunk = rt->old_slabs;
+        if (!chunk || sz > chunk->cap - chunk->used) {
+            size_t hdr_sz = (sizeof(KeelOldSlabChunk) + 7u) & ~(size_t)7u;
+            chunk = (KeelOldSlabChunk *)malloc(hdr_sz + KEEL_OLD_SLAB_CHUNK_SZ);
+            if (!chunk) abort();
+            chunk->next = rt->old_slabs;
+            chunk->used = 0;
+            chunk->cap = KEEL_OLD_SLAB_CHUNK_SZ;
+            chunk->align_pad = 0;
+            rt->old_slabs = chunk;
+        }
+        size_t hdr_sz = (sizeof(KeelOldSlabChunk) + 7u) & ~(size_t)7u;
+        uint8_t *base = (uint8_t *)chunk + hdr_sz;
+        obj = (KeelObjHdr *)(base + chunk->used);
+        chunk->used += sz;
+        *from_slab = true;
+        return obj;
+    }
+    *from_slab = false;
+    KeelObjHdr *obj = (KeelObjHdr *)malloc(sz);
+    if (!obj) abort();
+    return obj;
+}
+
+static void free_old_obj_aux(KeelObjHdr *obj) {
     if (obj->kind == KEEL_OBJ_TASK) {
         keel_gc_free_task_aux((KeelObjTask *)obj);
     } else if (obj->kind == KEEL_OBJ_CHANNEL) {
         keel_gc_free_channel_aux((KeelObjChannel *)obj);
     } else if (obj->kind == KEEL_OBJ_MUTEX) {
         keel_gc_free_mutex_aux((KeelObjMutex *)obj);
+    }
+}
+
+static void free_old_obj(KeelRt *rt, KeelObjHdr *obj) {
+    free_old_obj_aux(obj);
+    if (rt && obj->reserved2 == KEEL_OLD_SLAB_TAG) {
+        size_t sz = obj->obj_size;
+        size_t cls = sz >> 3;
+        if (rt->worker_id != 0 || cls >= KEEL_OLD_SLAB_CLASSES || (sz & 7u) != 0) abort();
+#ifdef KEEL_DEBUG_GC
+        if (sz > sizeof(KeelObjHdr)) {
+            memset((uint8_t *)obj + sizeof(KeelObjHdr), 0xDD, sz - sizeof(KeelObjHdr));
+        }
+#endif
+        obj->kind = 0xDEu;
+        obj->flags = 0xDEu;
+        obj->gc_next = rt->old_freelist[cls];
+        rt->old_freelist[cls] = obj;
+        return;
     }
     free(obj);
 }
@@ -189,9 +245,19 @@ void keel_rt_destroy(KeelRt *rt) {
     KeelObjHdr *cur = rt->old_head;
     while (cur) {
         KeelObjHdr *next = cur->gc_next;
-        free_old_obj(cur);
+        free_old_obj_aux(cur);
+        if (cur->reserved2 != KEEL_OLD_SLAB_TAG) {
+            free(cur);
+        }
         cur = next;
     }
+    KeelOldSlabChunk *chunk = rt->old_slabs;
+    while (chunk) {
+        KeelOldSlabChunk *next = chunk->next;
+        free(chunk);
+        chunk = next;
+    }
+    rt->old_slabs = NULL;
 
     keel_frame_pool_destroy(rt);
     keel_reactor_destroy(rt);
@@ -301,6 +367,7 @@ static void shadow_bytes(ShadowGraph *g, const void *bytes, size_t len);
 #endif
 
 typedef struct GcTrace {
+    KeelRt *rt;
     KeelGcCoreWorklist wl;
     KeelGcCoreOldList old;
     uint16_t worker_id;
@@ -315,6 +382,7 @@ typedef struct GcTrace {
 
 static GcTrace begin_trace(KeelRt *rt, bool marking) {
     GcTrace trace = {
+        .rt = rt,
         .wl = { rt->worklist, 0, 0, rt->worklist_cap },
         .old = { rt->old_head, rt->old_count, rt->old_bytes },
         .worker_id = rt->worker_id,
@@ -363,16 +431,29 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
         return;
     }
 
-    /* Ask the core first so aliases never need speculative copy storage. */
+    /* Pre-allocate copy only when target is a live un-forwarded young object
+     * so keel_gc_core_forward_slot succeeds in a single call. */
+    KeelObjHdr *target = handle ? handle->base_obj : *slot;
     KeelObjHdr *copy = NULL;
+    bool from_slab = false;
+    if (target != NULL && !(target->flags & (KEEL_GC_OLD | KEEL_GC_FORWARDED))) {
+        if (wl->free_idx == wl->cap) grow_ptrs(&wl->items, &wl->cap);
+        copy = old_raw_alloc(trace->rt, target->obj_size, &from_slab);
+    }
     for (;;) {
         int result = handle
             ? keel_gc_core_rewrite_fat_handle(handle, copy, &trace->old, wl)
             : keel_gc_core_forward_slot(slot, copy, &trace->old, wl);
-        if (result >= 0) return;
+        if (result >= 0) {
+            if (result == 1 && from_slab && copy != NULL) {
+                copy->reserved2 = KEEL_OLD_SLAB_TAG;
+            }
+            return;
+        }
         if (wl->free_idx == wl->cap) grow_ptrs(&wl->items, &wl->cap);
-        copy = malloc((*slot)->obj_size);
-        if (!copy) abort();
+        if (!copy) {
+            copy = old_raw_alloc(trace->rt, (*slot)->obj_size, &from_slab);
+        }
     }
 }
 
@@ -1024,7 +1105,7 @@ void keel_gc_major(KeelRt *rt) {
         int advance;
         KeelObjHdr *dead = keel_gc_core_sweep_step(cursor, &trace.old, &advance);
         if (advance) cursor = &(*cursor)->gc_next;
-        if (dead) free_old_obj(dead);
+        if (dead) free_old_obj(rt, dead);
     }
     rt->gc_stats.major_swept_objs += rt->old_count - trace.old.count;
     rt->gc_stats.major_swept_bytes += rt->old_bytes - trace.old.bytes;
@@ -1056,11 +1137,13 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     if (rt->old_bytes >= rt->major_threshold) {
         keel_gc_major(rt);
     }
-    KeelObjHdr *obj = (KeelObjHdr *)calloc(1, sz);
-    if (!obj) abort();
+    bool from_slab = false;
+    KeelObjHdr *obj = old_raw_alloc(rt, sz, &from_slab);
+    memset(obj, 0, sz);
     obj->kind = (uint8_t)kind;
     obj->flags = KEEL_GC_OLD;
     obj->reserved = rt->worker_id;
+    obj->reserved2 = from_slab ? KEEL_OLD_SLAB_TAG : 0u;
     obj->obj_size = sz;
     obj->gc_next = rt->old_head;
     rt->old_head = obj;

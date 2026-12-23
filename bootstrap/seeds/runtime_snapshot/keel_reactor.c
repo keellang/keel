@@ -135,6 +135,8 @@ typedef enum KeelNetOpKind {
 
 #if defined(KEEL_REACTOR_IOCP)
 #define KEEL_IOCP_ADDR_STRIDE ((DWORD)(sizeof(struct sockaddr_storage) + 16u))
+#define KEEL_IOCP_INLINE_BUF_BYTES 4096u
+#define KEEL_IOCP_FREELIST_MAX     256u
 
 typedef struct KeelIocpOp {
     OVERLAPPED ov;                 /* MUST be offset 0 for OVERLAPPED_ENTRY cast */
@@ -150,15 +152,17 @@ typedef struct KeelIocpOp {
     bool completed;
     bool orphaned;
     bool has_peer_addr;
+    bool buf_is_inline;
     KeelWaitToken *token;
     WSABUF wsabuf;
-    uint8_t *buf;                  /* C-heap buffer (never GC nursery) */
-    size_t buf_cap;                /* Accounted against reactor->inflight_buf_bytes */
+    uint8_t *buf;                  /* inline_buf or C-heap buffer (never GC nursery) */
+    size_t buf_cap;                /* Heap bytes accounted against reactor->inflight_buf_bytes */
     DWORD flags;                   /* WSARecv flags storage while in_flight */
     DWORD transferred;
     DWORD win_err;
     keel_sock_t accept_sock;
     struct sockaddr_storage peer_addr;
+    uint8_t inline_buf[KEEL_IOCP_INLINE_BUF_BYTES];
 } KeelIocpOp;
 
 _Static_assert(offsetof(KeelIocpOp, ov) == 0, "KeelIocpOp.ov must be at offset 0");
@@ -172,6 +176,7 @@ typedef struct KeelNetSlot {
 #if defined(KEEL_REACTOR_IOCP)
     int family;
     bool iocp_bound;
+    bool skip_iocp_on_success;
     KeelIocpOp *ops_head;
     KeelIocpOp *ops_tail;
 #endif
@@ -192,6 +197,8 @@ struct KeelReactor {
     LPFN_GETACCEPTEXSOCKADDRS fn_getacceptaddrs[2];
     KeelIocpOp *all_ops_head;
     KeelIocpOp *all_ops_tail;
+    KeelIocpOp *free_ops_head;
+    size_t free_ops_count;
     size_t inflight_count;
     size_t total_ops_count;
     size_t inflight_buf_bytes;
@@ -395,6 +402,7 @@ static int64_t alloc_slot(KeelReactor *r, KeelNetSlotKind kind, keel_sock_t fd, 
 #if defined(KEEL_REACTOR_IOCP)
     s->family = AF_INET;
     s->iocp_bound = false;
+    s->skip_iocp_on_success = false;
     s->ops_head = NULL;
     s->ops_tail = NULL;
 #endif
@@ -455,6 +463,12 @@ static bool iocp_bind_slot(KeelReactor *r, uint32_t slot_idx) {
         return false;
     }
     s->iocp_bound = true;
+    /* Fast-path synchronous completions when supported by the Winsock provider (Vista+).
+     * Guard gracefully: if an LSP rejects this mode, fall back to always-IOCP completions. */
+    s->skip_iocp_on_success =
+        SetFileCompletionNotificationModes(
+            (HANDLE)s->fd,
+            FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
     return true;
 }
 
@@ -537,8 +551,17 @@ static void iocp_slot_unlink(KeelNetSlot *s, KeelIocpOp *op) {
 static KeelIocpOp *iocp_op_alloc(KeelReactor *r, uint32_t slot_idx, uint32_t slot_gen,
                                  KeelNetOpKind kind) {
     if (!r || r->total_ops_count >= KEEL_REACTOR_MAX_IOCP_OPS) return NULL;
-    KeelIocpOp *op = (KeelIocpOp *)calloc(1, sizeof(KeelIocpOp));
-    if (!op) return NULL;
+    KeelIocpOp *op = NULL;
+    if (r->free_ops_head) {
+        op = r->free_ops_head;
+        r->free_ops_head = op->all_next;
+        if (r->free_ops_count > 0) r->free_ops_count--;
+        memset(op, 0, offsetof(KeelIocpOp, inline_buf));
+    } else {
+        op = (KeelIocpOp *)malloc(sizeof(KeelIocpOp));
+        if (!op) return NULL;
+        memset(op, 0, offsetof(KeelIocpOp, inline_buf));
+    }
     op->reactor = r;
     op->slot_idx = slot_idx;
     op->slot_gen = slot_gen;
@@ -551,6 +574,13 @@ static KeelIocpOp *iocp_op_alloc(KeelReactor *r, uint32_t slot_idx, uint32_t slo
 
 static bool iocp_op_alloc_buf(KeelReactor *r, KeelIocpOp *op, size_t len, bool zero_fill) {
     if (!r || !op || len == 0) return false;
+    if (len <= KEEL_IOCP_INLINE_BUF_BYTES) {
+        if (zero_fill) memset(op->inline_buf, 0, len);
+        op->buf = op->inline_buf;
+        op->buf_cap = 0;
+        op->buf_is_inline = true;
+        return true;
+    }
     if (len > KEEL_REACTOR_MAX_IOCP_BUF_BYTES ||
         r->inflight_buf_bytes > KEEL_REACTOR_MAX_IOCP_BUF_BYTES - len) {
         return false;
@@ -559,6 +589,7 @@ static bool iocp_op_alloc_buf(KeelReactor *r, KeelIocpOp *op, size_t len, bool z
     if (!b) return false;
     op->buf = b;
     op->buf_cap = len;
+    op->buf_is_inline = false;
     r->inflight_buf_bytes += len;
     return true;
 }
@@ -574,7 +605,7 @@ static void iocp_op_free(KeelReactor *r, KeelIocpOp *op) {
     if (r) {
         iocp_all_unlink(r, op);
         if (r->total_ops_count > 0) r->total_ops_count--;
-        if (op->buf_cap > 0) {
+        if (!op->buf_is_inline && op->buf_cap > 0) {
             if (r->inflight_buf_bytes >= op->buf_cap) r->inflight_buf_bytes -= op->buf_cap;
             else r->inflight_buf_bytes = 0;
         }
@@ -583,9 +614,18 @@ static void iocp_op_free(KeelReactor *r, KeelIocpOp *op) {
         keel_sock_close(op->accept_sock);
         op->accept_sock = KEEL_INVALID_SOCK;
     }
-    free(op->buf);
+    if (!op->buf_is_inline) {
+        free(op->buf);
+    }
     op->buf = NULL;
     op->buf_cap = 0;
+    op->buf_is_inline = false;
+    if (r && r->free_ops_count < KEEL_IOCP_FREELIST_MAX) {
+        op->all_next = r->free_ops_head;
+        r->free_ops_head = op;
+        r->free_ops_count++;
+        return;
+    }
     free(op);
 }
 
@@ -791,6 +831,7 @@ static void reactor_disarm_for_close(KeelReactor *r, uint32_t slot_idx) {
     s->ops_head = NULL;
     s->ops_tail = NULL;
     s->iocp_bound = false;
+    s->skip_iocp_on_success = false;
 #endif
     s->armed_mask = 0;
 }
@@ -1101,6 +1142,12 @@ void keel_reactor_destroy(KeelRt *rt) {
             break;
         }
     }
+    while (r->free_ops_head != NULL) {
+        KeelIocpOp *fop = r->free_ops_head;
+        r->free_ops_head = fop->all_next;
+        free(fop);
+    }
+    r->free_ops_count = 0;
     if (r->iocp != NULL) {
         CloseHandle(r->iocp);
         r->iocp = NULL;
@@ -1442,64 +1489,132 @@ static bool park_on_timer(KeelRt *rt, KeelReactor *r, uint64_t deadline_ms) {
 
 #if defined(KEEL_REACTOR_IOCP)
 /* ============================================================================
- * Windows IOCP Overlapped Submissions (All Buffers C-Heap Owned)
+ * Windows IOCP Overlapped Submissions (All Buffers C-Heap/Inline Owned)
+ * Return value for submit helpers:
+ *   true  = pending on IOCP (*out_op and *out_slot populated; caller must park)
+ *   false = completed synchronously (success or error; *out_done_res populated)
  * ============================================================================ */
 
+static KeelVal iocp_finish_accepted_sock(KeelRt *rt, KeelReactor *r, keel_sock_t cfd,
+                                         bool has_peer, const struct sockaddr_storage *peer) {
+    uint32_t csidx = 0;
+    int64_t cid = alloc_slot(r, KEEL_NET_STREAM, cfd, &csidx);
+    if (cid == 0) {
+        keel_sock_close(cfd);
+        return make_result_err(rt, "io error");
+    }
+    r->slots[csidx].family = (has_peer && peer->ss_family == AF_INET6) ? AF_INET6 : AF_INET;
+    if (!iocp_bind_slot(r, csidx)) {
+        close_slot_and_wake(rt, r, csidx);
+        return make_result_err(rt, "io error");
+    }
+    char ip_buf[INET6_ADDRSTRLEN];
+    int64_t peer_port = 0;
+    if (!has_peer || !format_sockaddr(peer, ip_buf, sizeof(ip_buf), &peer_port)) {
+        ip_buf[0] = '\0';
+        peer_port = 0;
+    }
+    size_t mark = rt->temp_root_count;
+    size_t r_id = keel_gc_root_push(rt, keel_val_int(cid));
+    KeelObjString *ip_s = keel_alloc_string(rt, ip_buf, strlen(ip_buf));
+    size_t r_ip = keel_gc_root_push(rt, keel_val_obj(&ip_s->hdr));
+    size_t r_pt = keel_gc_root_push(rt, keel_val_int(peer_port));
+    size_t tup_roots[3] = { r_id, r_ip, r_pt };
+    KeelObjTuple *tup = alloc_net_tuple_rooted(rt, tup_roots, 3);
+    size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
+    KeelVal out = make_result_ok_rooted(rt, r_tup);
+    keel_gc_root_pop(rt, mark);
+    return out;
+}
+
 static bool iocp_submit_accept(KeelRt *rt, KeelReactor *r, int64_t handle_id,
-                               KeelVal *out_err, KeelIocpOp **out_op, uint32_t *out_slot) {
+                               KeelVal *out_done_res, KeelIocpOp **out_op, uint32_t *out_slot) {
     const char *err_tag = NULL;
     uint32_t sidx = 0;
     KeelNetSlot *s = lookup_slot(r, handle_id, &sidx, &err_tag);
     if (!s) {
-        *out_err = make_result_err(rt, err_tag);
+        *out_done_res = make_result_err(rt, err_tag);
         return false;
     }
     if (s->kind != KEEL_NET_LISTENER) {
-        *out_err = make_result_err(rt, "invalid handle");
+        *out_done_res = make_result_err(rt, "invalid handle");
         return false;
     }
     if (!iocp_bind_slot(r, sidx) || !iocp_ensure_accept_fns(r, s->fd, s->family)) {
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     keel_sock_t cfd = iocp_create_socket(s->family);
     if (cfd == KEEL_INVALID_SOCK) {
-        *out_err = make_result_err(rt, map_sock_error(keel_sock_errno()));
+        *out_done_res = make_result_err(rt, map_sock_error(keel_sock_errno()));
         return false;
     }
     KeelIocpOp *op = iocp_op_alloc(r, sidx, s->gen, KEEL_NET_OP_ACCEPT);
     if (!op) {
         keel_sock_close(cfd);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     op->accept_sock = cfd;
     if (!iocp_op_alloc_buf(r, op, (size_t)(2u * KEEL_IOCP_ADDR_STRIDE), true)) {
         iocp_op_free(r, op);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
 
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append(s, op);
-
     int fam_idx = (s->family == AF_INET6) ? 1 : 0;
+    DWORD bytes_xfer = 0;
     BOOL ok = r->fn_acceptex[fam_idx](
         s->fd, op->accept_sock, op->buf, 0,
         KEEL_IOCP_ADDR_STRIDE, KEEL_IOCP_ADDR_STRIDE,
-        &op->transferred, &op->ov);
+        &bytes_xfer, &op->ov);
+    if (ok && s->skip_iocp_on_success) {
+        /* Synchronous completion with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: no IOCP packet. */
+        if (setsockopt(op->accept_sock, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                       (const char *)&s->fd, (int)sizeof(s->fd)) != 0) {
+            int e = WSAGetLastError();
+            iocp_op_free(r, op);
+            *out_done_res = make_result_err(rt, map_sock_error(e));
+            return false;
+        }
+        bool has_peer = false;
+        struct sockaddr_storage peer;
+        memset(&peer, 0, sizeof(peer));
+        if (r->fn_getacceptaddrs[fam_idx] && op->buf) {
+            struct sockaddr *loc_sa = NULL;
+            struct sockaddr *rem_sa = NULL;
+            INT loc_len = 0, rem_len = 0;
+            r->fn_getacceptaddrs[fam_idx](
+                op->buf, 0, KEEL_IOCP_ADDR_STRIDE, KEEL_IOCP_ADDR_STRIDE,
+                &loc_sa, &loc_len, &rem_sa, &rem_len);
+            if (rem_sa && rem_len > 0 && (size_t)rem_len <= sizeof(peer)) {
+                memcpy(&peer, rem_sa, (size_t)rem_len);
+                has_peer = true;
+            }
+        }
+        keel_sock_t accepted = op->accept_sock;
+        op->accept_sock = KEEL_INVALID_SOCK;
+        iocp_op_free(r, op);
+        if (!has_peer) {
+            socklen_t plen = (socklen_t)sizeof(peer);
+            if (getpeername(accepted, (struct sockaddr *)&peer, &plen) == 0) {
+                has_peer = true;
+            }
+        }
+        *out_done_res = iocp_finish_accepted_sock(rt, r, accepted, has_peer, &peer);
+        return false;
+    }
     if (!ok) {
         int e = WSAGetLastError();
         if (e != WSA_IO_PENDING) {
-            op->in_flight = false;
-            if (r->inflight_count > 0) r->inflight_count--;
-            iocp_slot_unlink(s, op);
             iocp_op_free(r, op);
-            *out_err = make_result_err(rt, map_sock_error(e));
+            *out_done_res = make_result_err(rt, map_sock_error(e));
             return false;
         }
     }
+    op->in_flight = true;
+    r->inflight_count++;
+    iocp_slot_append(s, op);
     *out_op = op;
     *out_slot = sidx;
     return true;
@@ -1507,11 +1622,11 @@ static bool iocp_submit_accept(KeelRt *rt, KeelReactor *r, int64_t handle_id,
 
 static bool iocp_submit_connect(KeelRt *rt, KeelReactor *r,
                                 const struct sockaddr_storage *ss, socklen_t slen, int family,
-                                KeelVal *out_err, int64_t *out_hid,
+                                KeelVal *out_done_res, int64_t *out_hid,
                                 KeelIocpOp **out_op, uint32_t *out_slot) {
     keel_sock_t fd = iocp_create_socket(family);
     if (fd == KEEL_INVALID_SOCK) {
-        *out_err = make_result_err(rt, map_sock_error(keel_sock_errno()));
+        *out_done_res = make_result_err(rt, map_sock_error(keel_sock_errno()));
         return false;
     }
     /* ConnectEx requires the socket to be bound to a wildcard local address first. */
@@ -1533,49 +1648,59 @@ static bool iocp_submit_connect(KeelRt *rt, KeelReactor *r,
     if (bind(fd, (struct sockaddr *)&local_ss, (int)local_len) != 0) {
         int e = keel_sock_errno();
         keel_sock_close(fd);
-        *out_err = make_result_err(rt, map_sock_error(e));
+        *out_done_res = make_result_err(rt, map_sock_error(e));
         return false;
     }
     uint32_t sidx = 0;
     int64_t hid = alloc_slot(r, KEEL_NET_CONNECTING, fd, &sidx);
     if (hid == 0) {
         keel_sock_close(fd);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     KeelNetSlot *s = &r->slots[sidx];
     s->family = family;
     if (!iocp_bind_slot(r, sidx) || !iocp_ensure_connect_fn(r, fd, family)) {
         close_slot_and_wake(rt, r, sidx);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
 
     KeelIocpOp *op = iocp_op_alloc(r, sidx, s->gen, KEEL_NET_OP_CONNECT);
     if (!op) {
         close_slot_and_wake(rt, r, sidx);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
+    }
+
+    int fam_idx = (family == AF_INET6) ? 1 : 0;
+    DWORD bytes_xfer = 0;
+    BOOL ok = r->fn_connectex[fam_idx](
+        fd, (const struct sockaddr *)ss, (int)slen, NULL, 0, &bytes_xfer, &op->ov);
+    if (ok && s->skip_iocp_on_success) {
+        iocp_op_free(r, op);
+        if (setsockopt(fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) != 0) {
+            int e = WSAGetLastError();
+            close_slot_and_wake(rt, r, sidx);
+            *out_done_res = make_result_err(rt, map_sock_error(e));
+            return false;
+        }
+        s->kind = KEEL_NET_STREAM;
+        *out_done_res = make_result_ok_val(rt, keel_val_int(hid));
+        return false;
+    }
+    if (!ok) {
+        int e = WSAGetLastError();
+        if (e != WSA_IO_PENDING) {
+            iocp_op_free(r, op);
+            close_slot_and_wake(rt, r, sidx);
+            *out_done_res = make_result_err(rt, map_sock_error(e));
+            return false;
+        }
     }
     op->in_flight = true;
     r->inflight_count++;
     iocp_slot_append(s, op);
-
-    int fam_idx = (family == AF_INET6) ? 1 : 0;
-    BOOL ok = r->fn_connectex[fam_idx](
-        fd, (const struct sockaddr *)ss, (int)slen, NULL, 0, NULL, &op->ov);
-    if (!ok) {
-        int e = WSAGetLastError();
-        if (e != WSA_IO_PENDING) {
-            op->in_flight = false;
-            if (r->inflight_count > 0) r->inflight_count--;
-            iocp_slot_unlink(s, op);
-            iocp_op_free(r, op);
-            close_slot_and_wake(rt, r, sidx);
-            *out_err = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-    }
     *out_hid = hid;
     *out_op = op;
     *out_slot = sidx;
@@ -1583,24 +1708,24 @@ static bool iocp_submit_connect(KeelRt *rt, KeelReactor *r,
 }
 
 static bool iocp_submit_read(KeelRt *rt, KeelReactor *r, int64_t handle_id, int64_t max_bytes,
-                             KeelVal *out_err, KeelIocpOp **out_op, uint32_t *out_slot) {
+                             KeelVal *out_done_res, KeelIocpOp **out_op, uint32_t *out_slot) {
     if (max_bytes <= 0) {
-        *out_err = make_result_err(rt, "invalid argument");
+        *out_done_res = make_result_err(rt, "invalid argument");
         return false;
     }
     const char *err_tag = NULL;
     uint32_t sidx = 0;
     KeelNetSlot *s = lookup_slot(r, handle_id, &sidx, &err_tag);
     if (!s) {
-        *out_err = make_result_err(rt, err_tag);
+        *out_done_res = make_result_err(rt, err_tag);
         return false;
     }
     if (s->kind != KEEL_NET_STREAM) {
-        *out_err = make_result_err(rt, "invalid handle");
+        *out_done_res = make_result_err(rt, "invalid handle");
         return false;
     }
     if (!iocp_bind_slot(r, sidx)) {
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     size_t cap = ((uint64_t)max_bytes > KEEL_NET_MAX_READ_BYTES)
@@ -1608,34 +1733,40 @@ static bool iocp_submit_read(KeelRt *rt, KeelReactor *r, int64_t handle_id, int6
                      : (size_t)max_bytes;
     KeelIocpOp *op = iocp_op_alloc(r, sidx, s->gen, KEEL_NET_OP_READ);
     if (!op) {
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     if (!iocp_op_alloc_buf(r, op, cap, false)) {
         iocp_op_free(r, op);
-        *out_err = make_result_err(rt, "io error");
+        *out_done_res = make_result_err(rt, "io error");
         return false;
     }
     op->wsabuf.buf = (CHAR *)op->buf;
     op->wsabuf.len = (ULONG)cap;
     op->flags = 0;
 
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append(s, op);
-
-    int rc = WSARecv(s->fd, &op->wsabuf, 1, NULL, &op->flags, &op->ov, NULL);
+    DWORD bytes_xfer = 0;
+    int rc = WSARecv(s->fd, &op->wsabuf, 1, &bytes_xfer, &op->flags, &op->ov, NULL);
+    if (rc == 0 && s->skip_iocp_on_success) {
+        size_t mark = rt->temp_root_count;
+        KeelObjBytes *bs = keel_alloc_bytes_copy(rt, op->buf, (size_t)bytes_xfer);
+        iocp_op_free(r, op);
+        size_t r_bs = keel_gc_root_push(rt, keel_val_obj(&bs->hdr));
+        *out_done_res = make_result_ok_rooted(rt, r_bs);
+        keel_gc_root_pop(rt, mark);
+        return false;
+    }
     if (rc == SOCKET_ERROR) {
         int e = WSAGetLastError();
         if (e != WSA_IO_PENDING) {
-            op->in_flight = false;
-            if (r->inflight_count > 0) r->inflight_count--;
-            iocp_slot_unlink(s, op);
             iocp_op_free(r, op);
-            *out_err = make_result_err(rt, map_sock_error(e));
+            *out_done_res = make_result_err(rt, map_sock_error(e));
             return false;
         }
     }
+    op->in_flight = true;
+    r->inflight_count++;
+    iocp_slot_append(s, op);
     *out_op = op;
     *out_slot = sidx;
     return true;
@@ -1670,7 +1801,7 @@ static bool iocp_submit_write(KeelRt *rt, KeelReactor *r, int64_t handle_id, Kee
     size_t to_send = (bs->len > KEEL_NET_MAX_WRITE_BYTES) ? KEEL_NET_MAX_WRITE_BYTES : bs->len;
     const uint8_t *src = bs->buf ? (bs->buf->data + bs->start) : (const uint8_t *)"";
 
-    /* Copy out of GC nursery/heap into C heap before posting overlapped WSASend. */
+    /* Copy out of GC nursery/heap into op inline/C-heap buffer before posting overlapped WSASend. */
     KeelIocpOp *op = iocp_op_alloc(r, sidx, s->gen, KEEL_NET_OP_WRITE);
     if (!op) {
         *out_done_res = make_result_err(rt, "io error");
@@ -1685,22 +1816,24 @@ static bool iocp_submit_write(KeelRt *rt, KeelReactor *r, int64_t handle_id, Kee
     op->wsabuf.buf = (CHAR *)op->buf;
     op->wsabuf.len = (ULONG)to_send;
 
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append(s, op);
-
-    int rc = WSASend(s->fd, &op->wsabuf, 1, NULL, 0, &op->ov, NULL);
+    DWORD bytes_xfer = 0;
+    int rc = WSASend(s->fd, &op->wsabuf, 1, &bytes_xfer, 0, &op->ov, NULL);
+    if (rc == 0 && s->skip_iocp_on_success) {
+        iocp_op_free(r, op);
+        *out_done_res = make_result_ok_val(rt, keel_val_int((int64_t)bytes_xfer));
+        return false;
+    }
     if (rc == SOCKET_ERROR) {
         int e = WSAGetLastError();
         if (e != WSA_IO_PENDING) {
-            op->in_flight = false;
-            if (r->inflight_count > 0) r->inflight_count--;
-            iocp_slot_unlink(s, op);
             iocp_op_free(r, op);
             *out_done_res = make_result_err(rt, map_sock_error(e));
             return false;
         }
     }
+    op->in_flight = true;
+    r->inflight_count++;
+    iocp_slot_append(s, op);
     *out_op = op;
     *out_slot = sidx;
     return true;
@@ -1984,36 +2117,7 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         bool has_peer = iop->has_peer_addr;
         struct sockaddr_storage peer = iop->peer_addr;
         iocp_op_free(r, iop);
-
-        uint32_t csidx = 0;
-        int64_t cid = alloc_slot(r, KEEL_NET_STREAM, cfd, &csidx);
-        if (cid == 0) {
-            keel_sock_close(cfd);
-            f->hdr.result = make_result_err(rt, "io error");
-            return KEEL_STEP_DONE;
-        }
-        r->slots[csidx].family = (has_peer && peer.ss_family == AF_INET6) ? AF_INET6 : AF_INET;
-        if (!iocp_bind_slot(r, csidx)) {
-            close_slot_and_wake(rt, r, csidx);
-            f->hdr.result = make_result_err(rt, "io error");
-            return KEEL_STEP_DONE;
-        }
-        char ip_buf[INET6_ADDRSTRLEN];
-        int64_t peer_port = 0;
-        if (!has_peer || !format_sockaddr(&peer, ip_buf, sizeof(ip_buf), &peer_port)) {
-            ip_buf[0] = '\0';
-            peer_port = 0;
-        }
-        size_t mark = rt->temp_root_count;
-        size_t r_id = keel_gc_root_push(rt, keel_val_int(cid));
-        KeelObjString *ip_s = keel_alloc_string(rt, ip_buf, strlen(ip_buf));
-        size_t r_ip = keel_gc_root_push(rt, keel_val_obj(&ip_s->hdr));
-        size_t r_pt = keel_gc_root_push(rt, keel_val_int(peer_port));
-        size_t tup_roots[3] = { r_id, r_ip, r_pt };
-        KeelObjTuple *tup = alloc_net_tuple_rooted(rt, tup_roots, 3);
-        size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
-        f->hdr.result = make_result_ok_rooted(rt, r_tup);
-        keel_gc_root_pop(rt, mark);
+        f->hdr.result = iocp_finish_accepted_sock(rt, r, cfd, has_peer, &peer);
         return KEEL_STEP_DONE;
 #else
         uint32_t sidx = 0;
@@ -2144,6 +2248,7 @@ void keel_reactor_cont_on_panic(KeelRt *rt, KeelFrame *f) {
 
 int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                             const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc) {
+    if (frame && span_id >= 0) frame->last_span = span_id;
     if (rt->ctfe_budget != NULL) {
         return keel_raise_fatal_span_id(
             rt, "async IO operation is not allowed in constant evaluation", span_id);
