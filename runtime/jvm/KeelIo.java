@@ -1,19 +1,22 @@
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -21,11 +24,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Host I/O helpers for the Keel JVM backend.
- * Uses only Java 8 / Android ART-compatible standard APIs (java.io, java.nio.channels,
- * java.nio.charset, java.util) with zero java.nio.file or reflection dependencies.
+ * Targets JDK 21 LTS / Android API 34+ standard APIs (java.io, java.nio.file,
+ * java.nio.channels, java.nio.charset, java.util).
  */
 final class KeelIo {
     static final int MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
@@ -46,29 +51,180 @@ final class KeelIo {
 
     private final Map<Long, LockedFile> locks = new HashMap<Long, LockedFile>();
     private long nextLockToken = 1L;
+    final ConcurrentHashMap<Long, Closeable> netHandles = new ConcurrentHashMap<Long, Closeable>();
+    private final AtomicLong nextNetHandle = new AtomicLong(1L);
+    private ByteBuffer netDirectBuf;
+
+    private ByteBuffer directBuf() {
+        if (netDirectBuf == null) netDirectBuf = ByteBuffer.allocateDirect(65536);
+        return netDirectBuf;
+    }
+
+    long registerNet(Closeable c) {
+        long id = nextNetHandle.getAndIncrement();
+        netHandles.put(Long.valueOf(id), c);
+        return id;
+    }
+
+    Closeable getNet(long id) {
+        return netHandles.get(Long.valueOf(id));
+    }
+
+    static String mapNetError(IOException e) {
+        String msg = e.getMessage();
+        if (msg == null) return "io error";
+        String lower = msg.toLowerCase();
+        if (lower.contains("refused")) return "connection refused";
+        if (lower.contains("reset") || lower.contains("aborted")) return "connection reset";
+        if (lower.contains("broken pipe")) return "broken pipe";
+        if (lower.contains("address already in use")) return "address in use";
+        if (lower.contains("timed out")) return "timeout";
+        if (lower.contains("closed")) return "closed";
+        return "io error";
+    }
+
+    Object netListen(String host, int port) {
+        ServerSocketChannel ssc = null;
+        try {
+            ssc = ServerSocketChannel.open();
+            ssc.configureBlocking(false);
+            ssc.setOption(StandardSocketOptions.SO_REUSEADDR, Boolean.TRUE);
+            ssc.bind(new InetSocketAddress(InetAddress.getByName(host), port), 1024);
+            return KeelRt.ok(Long.valueOf(registerNet(ssc)));
+        } catch (IOException e) {
+            if (ssc != null) { try { ssc.close(); } catch (IOException ignored) {} }
+            return KeelRt.err(mapNetError(e));
+        }
+    }
+
+    // Returns null if would-block (EAGAIN), otherwise Ok((handle, ip, port)) or Err(msg).
+    Object netTryAccept(ServerSocketChannel ssc) {
+        SocketChannel sc = null;
+        try {
+            sc = ssc.accept();
+            if (sc == null) return null;
+            sc.configureBlocking(false);
+            InetSocketAddress ra = (InetSocketAddress) sc.getRemoteAddress();
+            String ip = ra != null && ra.getAddress() != null ? ra.getAddress().getHostAddress() : "";
+            long rport = ra != null ? (long) ra.getPort() : 0L;
+            long sh = registerNet(sc);
+            return KeelRt.ok(new KeelRt.KTuple(new Object[] { Long.valueOf(sh), ip, Long.valueOf(rport) }));
+        } catch (IOException e) {
+            if (sc != null) { try { sc.close(); } catch (IOException ignored) {} }
+            return KeelRt.err(mapNetError(e));
+        }
+    }
+
+    // Returns null if connect is in progress (sc stored in outPending[0]), else Ok(handle) or Err(msg).
+    Object netTryConnect(String host, int port, SocketChannel[] outPending) {
+        SocketChannel sc = null;
+        try {
+            sc = SocketChannel.open();
+            sc.configureBlocking(false);
+            if (sc.connect(new InetSocketAddress(InetAddress.getByName(host), port))) {
+                return KeelRt.ok(Long.valueOf(registerNet(sc)));
+            }
+            outPending[0] = sc;
+            return null;
+        } catch (IOException e) {
+            if (sc != null) { try { sc.close(); } catch (IOException ignored) {} }
+            return KeelRt.err(mapNetError(e));
+        }
+    }
+
+    Object netFinishConnect(SocketChannel sc) {
+        try {
+            if (!sc.finishConnect()) return null;
+            return KeelRt.ok(Long.valueOf(registerNet(sc)));
+        } catch (IOException e) {
+            try { sc.close(); } catch (IOException ignored) {}
+            return KeelRt.err(mapNetError(e));
+        }
+    }
+
+    // Returns null if would-block (0 bytes ready), else Ok(KBytes) or Err(msg).
+    Object netTryRead(SocketChannel sc, long maxBytes) {
+        if (maxBytes <= 0L) return KeelRt.ok(KeelRt.emptyBytes());
+        int want = maxBytes > 65536L ? 65536 : (int) maxBytes;
+        try {
+            ByteBuffer bb = directBuf();
+            bb.clear();
+            bb.limit(want);
+            int n = sc.read(bb);
+            if (n == 0) return null;
+            if (n < 0) return KeelRt.ok(KeelRt.emptyBytes());
+            bb.flip();
+            byte[] out = new byte[n];
+            bb.get(out, 0, n);
+            return KeelRt.ok(new KeelRt.KBytes(out, 0, n));
+        } catch (IOException e) {
+            return KeelRt.err(mapNetError(e));
+        }
+    }
+
+    // Returns null if would-block (0 bytes written), else Ok(n) or Err(msg).
+    Object netTryWrite(SocketChannel sc, KeelRt.KBytes b) {
+        if (b.len == 0) return KeelRt.ok(Long.valueOf(0L));
+        try {
+            int n;
+            if (b.len <= 65536) {
+                ByteBuffer bb = directBuf();
+                bb.clear();
+                bb.put(b.data, b.start, b.len);
+                bb.flip();
+                n = sc.write(bb);
+            } else {
+                n = sc.write(ByteBuffer.wrap(b.data, b.start, b.len));
+            }
+            if (n == 0) return null;
+            return KeelRt.ok(Long.valueOf((long) n));
+        } catch (IOException e) {
+            return KeelRt.err(mapNetError(e));
+        }
+    }
 
     static String decodeUtf8Strict(byte[] data, int off, int len) throws CharacterCodingException {
         if (len == 0) return "";
         int end = off + len;
-        boolean ascii = true;
-        for (int i = off; i < end; i++) {
-            if (data[i] < 0) {
-                ascii = false;
-                break;
+        int i = off;
+        while (i < end && data[i] >= 0) i++;
+        if (i == end) {
+            return new String(data, off, len, StandardCharsets.ISO_8859_1);
+        }
+        char[] cs = new char[len];
+        int out = i - off;
+        for (int k = 0; k < out; k++) cs[k] = (char) data[off + k];
+        while (i < end) {
+            int b0 = data[i++] & 0xff;
+            if (b0 < 0x80) {
+                cs[out++] = (char) b0;
+            } else if ((b0 & 0xe0) == 0xc0) {
+                if (b0 < 0xc2 || i >= end) throw new CharacterCodingException();
+                int b1 = data[i++] & 0xff;
+                if ((b1 & 0xc0) != 0x80) throw new CharacterCodingException();
+                cs[out++] = (char) (((b0 & 0x1f) << 6) | (b1 & 0x3f));
+            } else if ((b0 & 0xf0) == 0xe0) {
+                if (i + 1 >= end) throw new CharacterCodingException();
+                int b1 = data[i++] & 0xff;
+                int b2 = data[i++] & 0xff;
+                if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80) throw new CharacterCodingException();
+                if ((b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 > 0x9f)) throw new CharacterCodingException();
+                cs[out++] = (char) (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+            } else if ((b0 & 0xf8) == 0xf0) {
+                if (b0 > 0xf4 || i + 2 >= end) throw new CharacterCodingException();
+                int b1 = data[i++] & 0xff;
+                int b2 = data[i++] & 0xff;
+                int b3 = data[i++] & 0xff;
+                if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80) throw new CharacterCodingException();
+                if ((b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 > 0x8f)) throw new CharacterCodingException();
+                int cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+                cs[out++] = (char) (0xd800 | (cp >>> 10));
+                cs[out++] = (char) (0xdc00 | (cp & 0x3ff));
+            } else {
+                throw new CharacterCodingException();
             }
         }
-        if (ascii) {
-            char[] cs = new char[len];
-            for (int i = 0; i < len; i++) {
-                cs[i] = (char) data[off + i];
-            }
-            return new String(cs);
-        }
-        CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder();
-        dec.onMalformedInput(CodingErrorAction.REPORT);
-        dec.onUnmappableCharacter(CodingErrorAction.REPORT);
-        CharBuffer cb = dec.decode(ByteBuffer.wrap(data, off, len));
-        return cb.toString();
+        return new String(cs, 0, out);
     }
 
     static byte[] encodeUtf8(String s) {
@@ -423,6 +579,63 @@ final class KeelIo {
             long timeoutMs = ((Long) args[5]).longValue();
             return runProcess((String) args[0], (KeelRt.KList) args[1], (KeelRt.KBytes) args[2], overrides, cwd, timeoutMs);
         }
+        if ("net_close".equals(op)) {
+            long h = ((Long) args[0]).longValue();
+            Closeable c = netHandles.remove(Long.valueOf(h));
+            if (c == null) return KeelRt.err("invalid handle");
+            try {
+                c.close();
+                return KeelRt.ok(KeelRt.UNIT);
+            } catch (IOException e) {
+                return KeelRt.err(mapNetError(e));
+            }
+        }
+        if ("net_shutdown_write".equals(op)) {
+            Closeable c = getNet(((Long) args[0]).longValue());
+            if (!(c instanceof SocketChannel)) return KeelRt.err("invalid handle");
+            try {
+                ((SocketChannel) c).shutdownOutput();
+                return KeelRt.ok(KeelRt.UNIT);
+            } catch (IOException e) {
+                return KeelRt.err(mapNetError(e));
+            }
+        }
+        if ("net_local_addr".equals(op)) {
+            Closeable c = getNet(((Long) args[0]).longValue());
+            try {
+                InetSocketAddress la = null;
+                if (c instanceof ServerSocketChannel) la = (InetSocketAddress) ((ServerSocketChannel) c).getLocalAddress();
+                else if (c instanceof SocketChannel) la = (InetSocketAddress) ((SocketChannel) c).getLocalAddress();
+                else return KeelRt.err("invalid handle");
+                if (la == null) return KeelRt.err("not bound");
+                String ip = la.getAddress() != null ? la.getAddress().getHostAddress() : "0.0.0.0";
+                return KeelRt.ok(new KeelRt.KTuple(new Object[] { ip, Long.valueOf((long) la.getPort()) }));
+            } catch (IOException e) {
+                return KeelRt.err(mapNetError(e));
+            }
+        }
+        if ("net_peer_addr".equals(op)) {
+            Closeable c = getNet(((Long) args[0]).longValue());
+            if (!(c instanceof SocketChannel)) return KeelRt.err("invalid handle");
+            try {
+                InetSocketAddress ra = (InetSocketAddress) ((SocketChannel) c).getRemoteAddress();
+                if (ra == null) return KeelRt.err("not connected");
+                String ip = ra.getAddress() != null ? ra.getAddress().getHostAddress() : "";
+                return KeelRt.ok(new KeelRt.KTuple(new Object[] { ip, Long.valueOf((long) ra.getPort()) }));
+            } catch (IOException e) {
+                return KeelRt.err(mapNetError(e));
+            }
+        }
+        if ("net_tcp_set_nodelay".equals(op)) {
+            Closeable c = getNet(((Long) args[0]).longValue());
+            if (!(c instanceof SocketChannel)) return KeelRt.err("invalid handle");
+            try {
+                ((SocketChannel) c).setOption(StandardSocketOptions.TCP_NODELAY, (Boolean) args[1]);
+                return KeelRt.ok(KeelRt.UNIT);
+            } catch (IOException e) {
+                return KeelRt.err(mapNetError(e));
+            }
+        }
         if (op.startsWith("net_")) {
             return KeelRt.err("unsupported");
         }
@@ -546,12 +759,7 @@ final class KeelIo {
     }
 
     private static byte[] readFile(File f) throws IOException {
-        FileInputStream fis = new FileInputStream(f);
-        try {
-            return readAllStream(fis, 0);
-        } finally {
-            fis.close();
-        }
+        return Files.readAllBytes(f.toPath());
     }
 
     private static void writeFile(File f, byte[] data) throws IOException {
@@ -559,11 +767,13 @@ final class KeelIo {
     }
 
     private static void writeFileSlice(File f, byte[] data, int off, int len) throws IOException {
-        FileOutputStream fos = new FileOutputStream(f);
-        try {
-            fos.write(data, off, len);
-        } finally {
-            fos.close();
+        try (FileChannel ch = FileChannel.open(
+                f.toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer bb = ByteBuffer.wrap(data, off, len);
+            while (bb.hasRemaining()) ch.write(bb);
         }
     }
 

@@ -1,0 +1,669 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_unbox_simd
+
+import module support.diag
+import module ir.ir
+import module jvm.jvm_cp as cp
+import module jvm.jvm_class as jc
+import module jvm.jvm_unbox_ops as uops
+
+// Wave 4 2-lane SIMD scalarization pass (`I64x2` -> `(long, long)`, `F64x2` -> `(double, double)`).
+// Rewrites non-escaping `I64x2`/`F64x2` SSA values and `TCell(TI64x2)`/`TCell(TF64x2)` cells
+// directly at IR level into scalar `TInt`/`TFloat` pairs so standard unbox cell promotion,
+// constant folding, stack-top carry, and HotSpot C2 register allocation eliminate 100% of
+// `KSimd`/`KCell`/`Object[]` allocations while preserving exact `eval_simd.keel` semantics.
+
+class SsaGen(mut next: Int)
+fn next_id(g: SsaGen) -> Int / Mut {
+  let id = g.next
+  g.next = g.next + 1
+  id
+}
+
+fn max_ssa_simd(f: ir.Func) -> Int / {} {
+  let mut mx = 0
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      if b.params[pi].0 > mx { mx = b.params[pi].0 }
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ins.dst > mx { mx = ins.dst }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if ins.args[ai] > mx { mx = ins.args[ai] }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  mx
+}
+
+fn is_vec2_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TI64x2 => true,
+  .TF64x2 => true,
+  _ => false
+}
+
+fn lane_ty_of(t: ir.IrTy) -> ir.IrTy / {} = match t {
+  .TF64x2 => .TFloat,
+  .TCell(.TF64x2) => .TFloat,
+  _ => .TInt
+}
+
+fn is_supported_vec2_producer(op: ir.Opcode, ty: ir.IrTy, argc: Int) -> Bool / {} = match op {
+  .SimdOp(name) => match ty {
+    .TI64x2 =>
+      (name == "i64x2.from_lanes" && argc == 2) ||
+      (name == "i64x2.splat" && argc == 1) ||
+      ((name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" ||
+        name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" ||
+        name == "i64x2.shl" || name == "i64x2.shr" || name == "i64x2.ushr" ||
+        name == "i64x2.eq_mask" || name == "i64x2.lt_mask" || name == "i64x2.le_mask" ||
+        name == "i64x2.gt_mask" || name == "i64x2.ge_mask" ||
+        name == "i64x2.load_bytes" || name == "i64x2.load_slice" ||
+        name == "f64x2.eq_mask" || name == "f64x2.lt_mask" || name == "f64x2.le_mask" ||
+        name == "f64x2.gt_mask" || name == "f64x2.ge_mask") && argc == 2) ||
+      ((name == "i64x2.neg" || name == "i64x2.not" ||
+        name == "f64x2.to_bits" || name == "f64x2.to_i64x2") && argc == 1) ||
+      ((name == "i64x2.bitselect" || name == "i64x2.replace") && argc == 3),
+    .TF64x2 =>
+      (name == "f64x2.from_lanes" && argc == 2) ||
+      (name == "f64x2.splat" && argc == 1) ||
+      ((name == "f64x2.add" || name == "f64x2.sub" || name == "f64x2.mul" || name == "f64x2.div" ||
+        name == "f64x2.min" || name == "f64x2.max" ||
+        name == "f64x2.and" || name == "f64x2.or" || name == "f64x2.xor" ||
+        name == "f64x2.load_bytes" || name == "f64x2.load_slice") && argc == 2) ||
+      ((name == "f64x2.neg" || name == "f64x2.abs" || name == "f64x2.sqrt" || name == "f64x2.not" ||
+        name == "f64x2.from_bits" || name == "i64x2.to_f64x2") && argc == 1) ||
+      ((name == "f64x2.bitselect" || name == "f64x2.replace") && argc == 3),
+    _ => false
+  },
+  .CellGet => is_vec2_ty(ty) && argc == 1,
+  .CellNew => match ty { .TCell(inner) => is_vec2_ty(inner) && argc == 1, _ => false },
+  _ => false
+}
+
+fn is_supported_vec2_consumer(op: ir.Opcode, argc: Int, arg_idx: Int) -> Bool / {} = match op {
+  .SimdOp(name) => {
+    if name == "i64x2.extract" || name == "f64x2.extract" { return argc == 2 && arg_idx == 0 }
+    if name == "i64x2.wrapping_sum" || name == "f64x2.sum" { return argc == 1 && arg_idx == 0 }
+    if name == "i64x2.shl" || name == "i64x2.shr" || name == "i64x2.ushr" { return argc == 2 && arg_idx == 0 }
+    if name == "i64x2.replace" || name == "f64x2.replace" { return argc == 3 && arg_idx == 0 }
+    if name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" ||
+       name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" ||
+       name == "i64x2.eq_mask" || name == "i64x2.lt_mask" || name == "i64x2.le_mask" ||
+       name == "i64x2.gt_mask" || name == "i64x2.ge_mask" ||
+       name == "f64x2.add" || name == "f64x2.sub" || name == "f64x2.mul" || name == "f64x2.div" ||
+       name == "f64x2.min" || name == "f64x2.max" ||
+       name == "f64x2.and" || name == "f64x2.or" || name == "f64x2.xor" ||
+       name == "f64x2.eq_mask" || name == "f64x2.lt_mask" || name == "f64x2.le_mask" ||
+       name == "f64x2.gt_mask" || name == "f64x2.ge_mask" {
+      return argc == 2
+    }
+    if name == "i64x2.neg" || name == "i64x2.not" ||
+       name == "f64x2.neg" || name == "f64x2.abs" || name == "f64x2.sqrt" || name == "f64x2.not" ||
+       name == "f64x2.to_bits" || name == "f64x2.to_i64x2" ||
+       name == "f64x2.from_bits" || name == "i64x2.to_f64x2" {
+      return argc == 1 && arg_idx == 0
+    }
+    if name == "i64x2.bitselect" || name == "f64x2.bitselect" { return argc == 3 }
+    false
+  },
+  _ => false
+}
+
+fn resolve_alias(aliases: Map[Int, Int], ssa: Int) -> Int / {} {
+  let mut cur = ssa
+  let mut steps = 0
+  while steps < 64 {
+    match aliases.get(cur) {
+      .Some(nxt) if nxt != cur => { cur = nxt; steps = steps + 1 },
+      _ => return cur
+    }
+  }
+  cur
+}
+
+fn rewrite_edge(e: ir.Edge, aliases: Map[Int, Int]) -> ir.Edge / {} =
+  ir.Edge(e.label, e.args.map(a => resolve_alias(aliases, a)))
+
+pub fn scalarize_simd_func(f: ir.Func, const_lits: Map[String, uops.ScalarConst]) -> ir.Func / Mut {
+  // Fast exit if the function contains zero SimdOp instructions.
+  let mut has_simd = false
+  let mut bi = 0
+  while bi < f.blocks.len && !has_simd {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      match b.code[ii].op { .SimdOp(_) => { has_simd = true; break }, _ => unit }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  if !has_simd { return f }
+
+  let slot_tys_m = MutMap[Int, ir.IrTy].new()
+  let known_ints = MutMap[Int, Int].new()
+  let cand_ty = MutMap[Int, ir.IrTy].new() // ssa -> TI64x2 | TF64x2 | TCell(TI64x2) | TCell(TF64x2)
+  let alive = MutMap[Int, Bool].new()
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len { ignore(slot_tys_m.insert(b.params[pi].0, b.params[pi].1)); pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      ignore(slot_tys_m.insert(ins.dst, ins.ty))
+      match ins.op {
+        .Lit(.LInt(v)) => ignore(known_ints.insert(ins.dst, v)),
+        .ConstGet(cname) => match const_lits.get(cname) { .Some(.SCInt(v)) => ignore(known_ints.insert(ins.dst, v)), _ => unit },
+        _ => unit
+      }
+      if is_supported_vec2_producer(ins.op, ins.ty, ins.args.len) {
+        ignore(cand_ty.insert(ins.dst, ins.ty))
+        ignore(alive.insert(ins.dst, true))
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  let is_alive: fn(Int) -> Bool / Mut = id => match alive.get(id) { .Some(true) => true, _ => false }
+  let is_cell_cand: fn(Int) -> Bool / Mut = id => match cand_ty.get(id) {
+    .Some(.TCell(_)) => is_alive(id),
+    _ => false
+  }
+  let kill: fn(Int) -> Bool / Mut = id => {
+    if is_alive(id) {
+      ignore(alive.insert(id, false))
+      true
+    } else {
+      false
+    }
+  }
+
+  // Fixed-point non-escaping elimination: kill any candidate that escapes to a terminator,
+  // an unsupported op, or a dead cell/producer.
+  let mut changed = true
+  while changed {
+    changed = false
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        // If a CellGet depends on a dead cell, kill the CellGet too.
+        match ins.op {
+          .CellGet if ins.args.len == 1 && is_alive(ins.dst) => {
+            if !is_cell_cand(ins.args[0]) {
+              if kill(ins.dst) { changed = true }
+            }
+          },
+          _ => unit
+        }
+        let mut ai = 0
+        while ai < ins.args.len {
+          let a = ins.args[ai]
+          if is_alive(a) {
+            let a_is_cell = is_cell_cand(a)
+            let ok = if a_is_cell {
+              match ins.op {
+                .CellGet => ai == 0 && is_alive(ins.dst),
+                .CellSet => ai == 0 && ins.args.len == 2,
+                _ => false
+              }
+            } else {
+              match ins.op {
+                .CellNew => ai == 0 && is_cell_cand(ins.dst),
+                .CellSet => ai == 1 && ins.args.len == 2 && is_cell_cand(ins.args[0]),
+                _ => {
+                  let consumer_ok = is_supported_vec2_consumer(ins.op, ins.args.len, ai)
+                  // If consumer produces a vec2, that producer must also be alive!
+                  if consumer_ok && is_vec2_ty(ins.ty) { is_alive(ins.dst) } else { consumer_ok }
+                }
+              }
+            }
+            if !ok {
+              if kill(a) { changed = true }
+            }
+          }
+          ai = ai + 1
+        }
+        ii = ii + 1
+      }
+      let kill_list: fn(List[Int]) -> Bool / Mut = xs => {
+        let mut hit = false
+        let mut k = 0
+        while k < xs.len { if kill(xs[k]) { hit = true }; k = k + 1 }
+        hit
+      }
+      match b.term {
+        .Goto(e) => { if kill_list(e.args) { changed = true } },
+        .Branch(c, y, n) => {
+          if kill(c) { changed = true }
+          if kill_list(y.args) { changed = true }
+          if kill_list(n.args) { changed = true }
+        },
+        .SwitchTag(v, cs, fb) => {
+          if kill(v) { changed = true }
+          let mut ci = 0
+          while ci < cs.len { if kill_list(cs[ci].1.args) { changed = true }; ci = ci + 1 }
+          if kill_list(fb.args) { changed = true }
+        },
+        .Return(v) => { if kill(v) { changed = true } },
+        .TailSelf(xs) => { if kill_list(xs) { changed = true } },
+        .Unreachable => unit
+      }
+      bi = bi + 1
+    }
+  }
+
+  let mut live_cnt = 0
+  let pair_lo = MutMap[Int, Int].new()
+  let pair_hi = MutMap[Int, Int].new()
+  let sgen = SsaGen(max_ssa_simd(f) + 1)
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      if is_alive(dst) {
+        live_cnt = live_cnt + 1
+        ignore(pair_lo.insert(dst, next_id(sgen)))
+        ignore(pair_hi.insert(dst, next_id(sgen)))
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  if live_cnt == 0 { return f }
+
+  let aliases_m = MutMap[Int, Int].new()
+  let slot_tys = slot_tys_m.snapshot()
+  let new_blocks = MutList[ir.Block].new()
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let out = MutList[ir.Instr].new()
+    let fresh: fn() -> Int / Mut = () => next_id(sgen)
+
+    let get_lanes: fn(Int, ir.IrTy, diag.Span) -> (Int, Int) / Mut = (ssa, want_ty, at) => {
+      if is_alive(ssa) {
+        let lo = match pair_lo.get(ssa) { .Some(v) => v, .None => ssa }
+        let hi = match pair_hi.get(ssa) { .Some(v) => v, .None => ssa }
+        (lo, hi)
+      } else {
+        let lo = fresh()
+        let hi = fresh()
+        if want_ty == ir.IrTy.TF64x2 {
+          out.push(ir.Instr(lo, .TFloat, .IntOp("__simd_lo_f64"), [ssa], at))
+          out.push(ir.Instr(hi, .TFloat, .IntOp("__simd_hi_f64"), [ssa], at))
+        } else {
+          out.push(ir.Instr(lo, .TInt, .IntOp("__simd_lo_i64"), [ssa], at))
+          out.push(ir.Instr(hi, .TInt, .IntOp("__simd_hi_i64"), [ssa], at))
+        }
+        (lo, hi)
+      }
+    }
+
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let at = ins.at
+      if is_alive(ins.dst) {
+        let dlo = match pair_lo.get(ins.dst) { .Some(v) => v, .None => fresh() }
+        let dhi = match pair_hi.get(ins.dst) { .Some(v) => v, .None => fresh() }
+        match ins.op {
+          .CellNew => {
+            let inner = match ins.ty { .TCell(x) => x, _ => ir.IrTy.TI64x2 }
+            let lt = lane_ty_of(inner)
+            let (vlo, vhi) = get_lanes(ins.args[0], inner, at)
+            out.push(ir.Instr(dlo, .TCell(lt), .CellNew, [vlo], at))
+            out.push(ir.Instr(dhi, .TCell(lt), .CellNew, [vhi], at))
+          },
+          .CellGet => {
+            let lt = lane_ty_of(ins.ty)
+            let clo = match pair_lo.get(ins.args[0]) { .Some(v) => v, .None => ins.args[0] }
+            let chi = match pair_hi.get(ins.args[0]) { .Some(v) => v, .None => ins.args[0] }
+            out.push(ir.Instr(dlo, lt, .CellGet, [clo], at))
+            out.push(ir.Instr(dhi, lt, .CellGet, [chi], at))
+          },
+          .SimdOp(name) => {
+            if name == "i64x2.from_lanes" || name == "f64x2.from_lanes" {
+              ignore(aliases_m.insert(dlo, ins.args[0]))
+              ignore(aliases_m.insert(dhi, ins.args[1]))
+            } else if name == "i64x2.splat" || name == "f64x2.splat" {
+              ignore(aliases_m.insert(dlo, ins.args[0]))
+              ignore(aliases_m.insert(dhi, ins.args[0]))
+            } else if name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" {
+              let iop = if name == "i64x2.add" { "wrapping_add" } else if name == "i64x2.sub" { "wrapping_sub" } else { "wrapping_mul" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .IntOp(iop), [alo, blo], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp(iop), [ahi, bhi], at))
+            } else if name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" {
+              let bop = if name == "i64x2.and" { "&" } else if name == "i64x2.or" { "|" } else { "^" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .Binary(bop), [alo, blo], at))
+              out.push(ir.Instr(dhi, .TInt, .Binary(bop), [ahi, bhi], at))
+            } else if name == "i64x2.neg" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .IntOp("wrapping_neg"), [alo], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp("wrapping_neg"), [ahi], at))
+            } else if name == "i64x2.not" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .Unary("~"), [alo], at))
+              out.push(ir.Instr(dhi, .TInt, .Unary("~"), [ahi], at))
+            } else if name == "i64x2.bitselect" {
+              let (mlo, mhi) = get_lanes(ins.args[0], .TI64x2, at)
+              let (alo, ahi) = get_lanes(ins.args[1], .TI64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[2], .TI64x2, at)
+              let t1 = fresh(); let nm1 = fresh(); let t2 = fresh()
+              out.push(ir.Instr(t1, .TInt, .Binary("&"), [mlo, alo], at))
+              out.push(ir.Instr(nm1, .TInt, .Unary("~"), [mlo], at))
+              out.push(ir.Instr(t2, .TInt, .Binary("&"), [nm1, blo], at))
+              out.push(ir.Instr(dlo, .TInt, .Binary("|"), [t1, t2], at))
+              let t3 = fresh(); let nm2 = fresh(); let t4 = fresh()
+              out.push(ir.Instr(t3, .TInt, .Binary("&"), [mhi, ahi], at))
+              out.push(ir.Instr(nm2, .TInt, .Unary("~"), [mhi], at))
+              out.push(ir.Instr(t4, .TInt, .Binary("&"), [nm2, bhi], at))
+              out.push(ir.Instr(dhi, .TInt, .Binary("|"), [t3, t4], at))
+            } else if name == "i64x2.shl" || name == "i64x2.shr" || name == "i64x2.ushr" {
+              let iop = if name == "i64x2.shl" { "wrapping_shl" } else if name == "i64x2.shr" { "wrapping_shr" } else { "wrapping_ushr" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .IntOp(iop), [alo, ins.args[1]], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp(iop), [ahi, ins.args[1]], at))
+            } else if name == "i64x2.eq_mask" || name == "i64x2.lt_mask" || name == "i64x2.le_mask" || name == "i64x2.gt_mask" || name == "i64x2.ge_mask" {
+              let cmp = if name == "i64x2.eq_mask" { "==" } else if name == "i64x2.lt_mask" { "<" }
+                else if name == "i64x2.le_mask" { "<=" } else if name == "i64x2.gt_mask" { ">" } else { ">=" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TI64x2, at)
+              let c0 = fresh(); let c1 = fresh()
+              out.push(ir.Instr(c0, .TBool, .Binary(cmp), [alo, blo], at))
+              out.push(ir.Instr(dlo, .TInt, .IntOp("__bool_to_mask"), [c0], at))
+              out.push(ir.Instr(c1, .TBool, .Binary(cmp), [ahi, bhi], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp("__bool_to_mask"), [c1], at))
+            } else if name == "i64x2.replace" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              match known_ints.get(ins.args[1]) {
+                .Some(k) => if (k & 1) == 0 {
+                  ignore(aliases_m.insert(dlo, ins.args[2])); ignore(aliases_m.insert(dhi, ahi))
+                } else {
+                  ignore(aliases_m.insert(dlo, alo)); ignore(aliases_m.insert(dhi, ins.args[2]))
+                },
+                .None => {
+                  out.push(ir.Instr(dlo, .TInt, .IntOp("__simd_sel_i64"), [ins.args[2], alo, ins.args[1]], at))
+                  out.push(ir.Instr(dhi, .TInt, .IntOp("__simd_sel_i64"), [ahi, ins.args[2], ins.args[1]], at))
+                }
+              }
+            } else if name == "i64x2.load_bytes" || name == "i64x2.load_slice" {
+              out.push(ir.Instr(dlo, .TInt, .IntOp("__simd_load_lo_i64"), [ins.args[0], ins.args[1]], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp("__simd_load_hi_i64"), [ins.args[0], ins.args[1]], at))
+            } else if name == "f64x2.to_bits" || name == "f64x2.to_i64x2" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              out.push(ir.Instr(dlo, .TInt, .IntOp("to_bits"), [alo], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp("to_bits"), [ahi], at))
+            } else if name == "f64x2.from_bits" || name == "i64x2.to_f64x2" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+              out.push(ir.Instr(dlo, .TFloat, .IntOp("__f64_from_bits"), [alo], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp("__f64_from_bits"), [ahi], at))
+            } else if name == "f64x2.add" || name == "f64x2.sub" || name == "f64x2.mul" || name == "f64x2.div" {
+              let bop = if name == "f64x2.add" { "+" } else if name == "f64x2.sub" { "-" } else if name == "f64x2.mul" { "*" } else { "/" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TF64x2, at)
+              out.push(ir.Instr(dlo, .TFloat, .Binary(bop), [alo, blo], at))
+              out.push(ir.Instr(dhi, .TFloat, .Binary(bop), [ahi, bhi], at))
+            } else if name == "f64x2.min" || name == "f64x2.max" {
+              let iop = if name == "f64x2.min" { "__simd_min_f64" } else { "__simd_max_f64" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TF64x2, at)
+              out.push(ir.Instr(dlo, .TFloat, .IntOp(iop), [alo, blo], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp(iop), [ahi, bhi], at))
+            } else if name == "f64x2.neg" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              out.push(ir.Instr(dlo, .TFloat, .Unary("-"), [alo], at))
+              out.push(ir.Instr(dhi, .TFloat, .Unary("-"), [ahi], at))
+            } else if name == "f64x2.abs" || name == "f64x2.sqrt" {
+              let iop = if name == "f64x2.abs" { "__simd_abs_f64" } else { "__simd_sqrt_f64" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              out.push(ir.Instr(dlo, .TFloat, .IntOp(iop), [alo], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp(iop), [ahi], at))
+            } else if name == "f64x2.not" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              let b0 = fresh(); let n0 = fresh(); let b1 = fresh(); let n1 = fresh()
+              out.push(ir.Instr(b0, .TInt, .IntOp("to_bits"), [alo], at))
+              out.push(ir.Instr(n0, .TInt, .Unary("~"), [b0], at))
+              out.push(ir.Instr(dlo, .TFloat, .IntOp("__f64_from_bits"), [n0], at))
+              out.push(ir.Instr(b1, .TInt, .IntOp("to_bits"), [ahi], at))
+              out.push(ir.Instr(n1, .TInt, .Unary("~"), [b1], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp("__f64_from_bits"), [n1], at))
+            } else if name == "f64x2.and" || name == "f64x2.or" || name == "f64x2.xor" {
+              let bop = if name == "f64x2.and" { "&" } else if name == "f64x2.or" { "|" } else { "^" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TF64x2, at)
+              let a0 = fresh(); let b0 = fresh(); let r0 = fresh()
+              out.push(ir.Instr(a0, .TInt, .IntOp("to_bits"), [alo], at))
+              out.push(ir.Instr(b0, .TInt, .IntOp("to_bits"), [blo], at))
+              out.push(ir.Instr(r0, .TInt, .Binary(bop), [a0, b0], at))
+              out.push(ir.Instr(dlo, .TFloat, .IntOp("__f64_from_bits"), [r0], at))
+              let a1 = fresh(); let b1 = fresh(); let r1 = fresh()
+              out.push(ir.Instr(a1, .TInt, .IntOp("to_bits"), [ahi], at))
+              out.push(ir.Instr(b1, .TInt, .IntOp("to_bits"), [bhi], at))
+              out.push(ir.Instr(r1, .TInt, .Binary(bop), [a1, b1], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp("__f64_from_bits"), [r1], at))
+            } else if name == "f64x2.bitselect" {
+              let (mlo, mhi) = get_lanes(ins.args[0], .TF64x2, at)
+              let (alo, ahi) = get_lanes(ins.args[1], .TF64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[2], .TF64x2, at)
+              let bm0 = fresh(); let ba0 = fresh(); let bb0 = fresh()
+              let t1 = fresh(); let nm1 = fresh(); let t2 = fresh(); let r0 = fresh()
+              out.push(ir.Instr(bm0, .TInt, .IntOp("to_bits"), [mlo], at))
+              out.push(ir.Instr(ba0, .TInt, .IntOp("to_bits"), [alo], at))
+              out.push(ir.Instr(bb0, .TInt, .IntOp("to_bits"), [blo], at))
+              out.push(ir.Instr(t1, .TInt, .Binary("&"), [bm0, ba0], at))
+              out.push(ir.Instr(nm1, .TInt, .Unary("~"), [bm0], at))
+              out.push(ir.Instr(t2, .TInt, .Binary("&"), [nm1, bb0], at))
+              out.push(ir.Instr(r0, .TInt, .Binary("|"), [t1, t2], at))
+              out.push(ir.Instr(dlo, .TFloat, .IntOp("__f64_from_bits"), [r0], at))
+              let bm1 = fresh(); let ba1 = fresh(); let bb1 = fresh()
+              let t3 = fresh(); let nm2 = fresh(); let t4 = fresh(); let r1 = fresh()
+              out.push(ir.Instr(bm1, .TInt, .IntOp("to_bits"), [mhi], at))
+              out.push(ir.Instr(ba1, .TInt, .IntOp("to_bits"), [ahi], at))
+              out.push(ir.Instr(bb1, .TInt, .IntOp("to_bits"), [bhi], at))
+              out.push(ir.Instr(t3, .TInt, .Binary("&"), [bm1, ba1], at))
+              out.push(ir.Instr(nm2, .TInt, .Unary("~"), [bm1], at))
+              out.push(ir.Instr(t4, .TInt, .Binary("&"), [nm2, bb1], at))
+              out.push(ir.Instr(r1, .TInt, .Binary("|"), [t3, t4], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp("__f64_from_bits"), [r1], at))
+            } else if name == "f64x2.eq_mask" || name == "f64x2.lt_mask" || name == "f64x2.le_mask" || name == "f64x2.gt_mask" || name == "f64x2.ge_mask" {
+              let cmp = if name == "f64x2.eq_mask" { "==" } else if name == "f64x2.lt_mask" { "<" }
+                else if name == "f64x2.le_mask" { "<=" } else if name == "f64x2.gt_mask" { ">" } else { ">=" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TF64x2, at)
+              let c0 = fresh(); let c1 = fresh()
+              out.push(ir.Instr(c0, .TBool, .Binary(cmp), [alo, blo], at))
+              out.push(ir.Instr(dlo, .TInt, .IntOp("__bool_to_mask"), [c0], at))
+              out.push(ir.Instr(c1, .TBool, .Binary(cmp), [ahi, bhi], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp("__bool_to_mask"), [c1], at))
+            } else if name == "f64x2.replace" {
+              let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+              match known_ints.get(ins.args[1]) {
+                .Some(k) => if (k & 1) == 0 {
+                  ignore(aliases_m.insert(dlo, ins.args[2])); ignore(aliases_m.insert(dhi, ahi))
+                } else {
+                  ignore(aliases_m.insert(dlo, alo)); ignore(aliases_m.insert(dhi, ins.args[2]))
+                },
+                .None => {
+                  out.push(ir.Instr(dlo, .TFloat, .IntOp("__simd_sel_f64"), [ins.args[2], alo, ins.args[1]], at))
+                  out.push(ir.Instr(dhi, .TFloat, .IntOp("__simd_sel_f64"), [ahi, ins.args[2], ins.args[1]], at))
+                }
+              }
+            } else if name == "f64x2.load_bytes" || name == "f64x2.load_slice" {
+              let b0 = fresh(); let b1 = fresh()
+              out.push(ir.Instr(b0, .TInt, .IntOp("__simd_load_lo_i64"), [ins.args[0], ins.args[1]], at))
+              out.push(ir.Instr(b1, .TInt, .IntOp("__simd_load_hi_i64"), [ins.args[0], ins.args[1]], at))
+              out.push(ir.Instr(dlo, .TFloat, .IntOp("__f64_from_bits"), [b0], at))
+              out.push(ir.Instr(dhi, .TFloat, .IntOp("__f64_from_bits"), [b1], at))
+            } else {
+              out.push(ins)
+            }
+          },
+          _ => out.push(ins)
+        }
+      } else {
+        match ins.op {
+          .CellSet if ins.args.len == 2 && is_cell_cand(ins.args[0]) => {
+            let clo = match pair_lo.get(ins.args[0]) { .Some(v) => v, .None => ins.args[0] }
+            let chi = match pair_hi.get(ins.args[0]) { .Some(v) => v, .None => ins.args[0] }
+            let inner = match slot_tys.get(ins.args[0]) { .Some(.TCell(x)) => x, _ => ir.IrTy.TI64x2 }
+            let (vlo, vhi) = get_lanes(ins.args[1], inner, at)
+            out.push(ir.Instr(fresh(), .TUnit, .CellSet, [clo, vlo], at))
+            out.push(ir.Instr(ins.dst, .TUnit, .CellSet, [chi, vhi], at))
+          },
+          .SimdOp("i64x2.extract") if ins.args.len == 2 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+            match known_ints.get(ins.args[1]) {
+              .Some(k) => ignore(aliases_m.insert(ins.dst, if (k & 1) == 0 { alo } else { ahi })),
+              .None => out.push(ir.Instr(ins.dst, .TInt, .IntOp("__simd_sel_i64"), [alo, ahi, ins.args[1]], at))
+            }
+          },
+          .SimdOp("f64x2.extract") if ins.args.len == 2 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+            match known_ints.get(ins.args[1]) {
+              .Some(k) => ignore(aliases_m.insert(ins.dst, if (k & 1) == 0 { alo } else { ahi })),
+              .None => out.push(ir.Instr(ins.dst, .TFloat, .IntOp("__simd_sel_f64"), [alo, ahi, ins.args[1]], at))
+            }
+          },
+          .SimdOp("i64x2.wrapping_sum") if ins.args.len == 1 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+            out.push(ir.Instr(ins.dst, .TInt, .IntOp("wrapping_add"), [alo, ahi], at))
+          },
+          .SimdOp("f64x2.sum") if ins.args.len == 1 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TF64x2, at)
+            out.push(ir.Instr(ins.dst, .TFloat, .Binary("+"), [alo, ahi], at))
+          },
+          _ => out.push(ins)
+        }
+      }
+      ii = ii + 1
+    }
+    new_blocks.push(ir.Block(b.label, b.params, out.snapshot(), b.term))
+    bi = bi + 1
+  }
+
+  let aliases = aliases_m.snapshot()
+  let nbs = new_blocks.snapshot()
+  let fixed = MutList[ir.Block].new()
+  bi = 0
+  while bi < nbs.len {
+    let b = nbs[bi]
+    let fcode = b.code.map(ins => ir.Instr(ins.dst, ins.ty, ins.op, ins.args.map(a => resolve_alias(aliases, a)), ins.at))
+    let fterm: ir.Terminator = match b.term {
+      .Goto(e) => .Goto(rewrite_edge(e, aliases)),
+      .Branch(c, y, n) => .Branch(resolve_alias(aliases, c), rewrite_edge(y, aliases), rewrite_edge(n, aliases)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(
+        resolve_alias(aliases, v),
+        cs.map(pair => (pair.0, rewrite_edge(pair.1, aliases))),
+        rewrite_edge(fb, aliases)
+      ),
+      .Return(v) => .Return(resolve_alias(aliases, v)),
+      .TailSelf(xs) => .TailSelf(xs.map(a => resolve_alias(aliases, a))),
+      .Unreachable => .Unreachable
+    }
+    fixed.push(ir.Block(b.label, b.params, fcode, fterm))
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, fixed.snapshot(), f.self_tail)
+}
+
+// Emits JVM bytecode for internal scalarized SIMD IntOps. Returns true if handled.
+pub fn emit_simd_int_op(ctx: uops.EmitCtx, op: String, ins: ir.Instr, span_id: Int) -> Bool / Mut {
+  let c = ctx.c
+  let p = ctx.p
+  if op == "__bool_to_mask" {
+    uops.load_val(ctx, ins.args[0])
+    jc.op(c, 133) // i2l
+    jc.op(c, 117) // lneg (1 -> -1L, 0 -> 0L)
+    return true
+  }
+  if op == "__f64_from_bits" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "f64FromBits", "(J)D")
+    return true
+  }
+  if op == "__simd_abs_f64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdAbsF64", "(D)D")
+    return true
+  }
+  if op == "__simd_sqrt_f64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdSqrtF64", "(D)D")
+    return true
+  }
+  if op == "__simd_min_f64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdMinF64", "(DD)D")
+    return true
+  }
+  if op == "__simd_max_f64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdMaxF64", "(DD)D")
+    return true
+  }
+  if op == "__simd_sel_i64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1]); uops.load_val(ctx, ins.args[2])
+    jc.invoke_static(c, p, uops.rt_cls, "simdSelectI64", "(JJJ)J")
+    return true
+  }
+  if op == "__simd_sel_f64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1]); uops.load_val(ctx, ins.args[2])
+    jc.invoke_static(c, p, uops.rt_cls, "simdSelectF64", "(DDJ)D")
+    return true
+  }
+  if op == "__simd_load_lo_i64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1]); jc.push_int(c, p, span_id)
+    jc.invoke_static(c, p, uops.rt_cls, "simdLoadLoI64", "(${uops.obj_desc}JI)J")
+    return true
+  }
+  if op == "__simd_load_hi_i64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdLoadHiI64", "(${uops.obj_desc}J)J")
+    return true
+  }
+  if op == "__simd_lo_i64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdUnpackLoI64", "(${uops.obj_desc})J")
+    return true
+  }
+  if op == "__simd_hi_i64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdUnpackHiI64", "(${uops.obj_desc})J")
+    return true
+  }
+  if op == "__simd_lo_f64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdUnpackLoF64", "(${uops.obj_desc})D")
+    return true
+  }
+  if op == "__simd_hi_f64" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdUnpackHiF64", "(${uops.obj_desc})D")
+    return true
+  }
+  false
+}

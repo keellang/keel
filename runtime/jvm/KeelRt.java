@@ -1,5 +1,16 @@
-import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.VarHandle;
 import java.math.BigInteger;
+import java.nio.ByteOrder;
+import java.nio.channels.SelectableChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -7,21 +18,66 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.RecursiveTask;
 
 /**
- * Self-contained Keel Core v0.3 runtime for JVM & Android ART (D8).
- * Compiled with `javac --release 8 -g:none` — zero invokedynamic, zero reflection,
- * zero platform threads, deterministic cooperative FIFO scheduler.
+ * Self-contained Keel Core v0.3 runtime for JVM (JDK 21 LTS).
+ * Compiled with `javac --release 21 -g:none` — deterministic cooperative FIFO
+ * async scheduler, VarHandle LE views, sealed KVariant hierarchy, virtual-thread parMap.
  */
 public final class KeelRt {
     public interface Dispatch {
         int call(int fnId, KeelRt rt, Frame frame, int pc);
     }
 
-    public static final int ST_STEP = 0;
+    public static final int ST_CONTINUE = 0;
     public static final int ST_RETURN = 1;
+    public static final int ST_STEP = 2;
+    static final int ST_INVOKE = 3;
+    static final int ST_PARKED = 4;
+    static final int ST_ERR = 5;
+    static final int ST_BOUNDED_CONT = 6;
+
+    static final int CTRL_STEP = 0;
+    static final int CTRL_ACCEPT_OK = 1;
+    static final int CTRL_ACCEPT_ERR = 2;
+    static final int CTRL_EXIT_OK = 3;
+    static final int CTRL_EXIT_ERR = 4;
+    static final int CTRL_INVOKE = 5;
+    static final int CTRL_PARKED = 6;
+
+    static final VarHandle LE_LONG =
+        MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final MethodHandle VTHREAD_START = resolveVThreadStart();
+    private static MethodHandle resolveVThreadStart() {
+        try {
+            MethodHandles.Lookup lk = MethodHandles.publicLookup();
+            Class<?> builderCls = Class.forName("java.lang.Thread$Builder$OfVirtual");
+            MethodHandle ofVirtual = lk.findStatic(Thread.class, "ofVirtual", MethodType.methodType(builderCls));
+            MethodHandle start = lk.findVirtual(builderCls, "start", MethodType.methodType(Thread.class, Runnable.class));
+            return MethodHandles.foldArguments(start, ofVirtual);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+    private static Thread startTimerThread(Runnable work) {
+        if (VTHREAD_START != null) {
+            try {
+                return (Thread) VTHREAD_START.invokeExact(work);
+            } catch (Throwable ignored) {}
+        }
+        Thread t = new Thread(work);
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
 
     static final int MODE_EVAL = 0;
     static final int MODE_CLI = 1;
@@ -46,7 +102,10 @@ public final class KeelRt {
     static final byte[] EMPTY_BYTES = new byte[0];
     static final KBytes EMPTY_KBYTES = new KBytes(EMPTY_BYTES, 0, 0);
     static final Object[] EMPTY_OBJS = new Object[0];
-    public static final KVariant OPT_NONE = KVariant.of0("Option", "None");
+    public static final KVariant OPT_NONE = new KVar0("Option", "None");
+    private static final int ZERO_VARIANT_CACHE_MAX = 1024;
+    private static final ConcurrentHashMap<String, KVariant> ZERO_VARIANTS =
+        new ConcurrentHashMap<String, KVariant>();
     static final KRune[] ASCII_RUNES = new KRune[128];
     static {
         for (int i = 0; i < 128; i++) ASCII_RUNES[i] = new KRune(i);
@@ -90,17 +149,12 @@ public final class KeelRt {
         long getU8Off(long base, int off, int spanId) {
             return (long) (data[start + checkOff(base, base + (long) off, spanId)] & 0xff);
         }
-        static int getI32LE(byte[] d, int p) {
-            return (d[p] & 0xff) | ((d[p + 1] & 0xff) << 8) | ((d[p + 2] & 0xff) << 16) | (d[p + 3] << 24);
-        }
         int checkIdx8(long off, int spanId) {
             if (off < 0L || off > (long) len - 8L) panicOob(spanId);
             return start + (int) off;
         }
         long getU64LE(long off, int spanId) {
-            int p = checkIdx8(off, spanId);
-            byte[] d = data;
-            return ((long) getI32LE(d, p) & 0xffffffffL) | ((long) getI32LE(d, p + 4) << 32);
+            return (long) LE_LONG.get(data, checkIdx8(off, spanId));
         }
     }
     static final class KSlice {
@@ -243,85 +297,83 @@ public final class KeelRt {
             return Double.longBitsToDouble(((KFloat) getObj(idx)).bits);
         }
     }
-    static final class KVariant {
-        // pKind: 0 = objects only (a0..a2 when arity <= 3, items[] when arity > 3)
-        //        1..3 = slot (pKind - 1) is unboxed long in p0
-        //        4..6 = slot (pKind - 4) is unboxed double raw bits in p0
+    public static sealed abstract class KVariant permits KVar0, KVar1O, KVar1J, KVar1D, KVar2O, KVarOOJ, KVarN {
+        final int arity;
         final String owner;
         final String tag;
-        final int arity;
-        final byte pKind;
-        final long p0;
-        final Object a0;
-        final Object a1;
-        final Object a2;
-        final Object[] items;
-        private KVariant(String owner, String tag, int arity, byte pKind, long p0,
-                         Object a0, Object a1, Object a2, Object[] items) {
+        KVariant(String owner, String tag, int arity) {
             this.owner = owner;
             this.tag = tag;
             this.arity = arity;
-            this.pKind = pKind;
-            this.p0 = p0;
-            this.a0 = a0;
-            this.a1 = a1;
-            this.a2 = a2;
-            this.items = items;
         }
-        KVariant(String owner, String tag, Object[] arr) {
-            this.owner = owner;
-            this.tag = tag;
-            int n = arr.length;
-            this.arity = n;
-            this.pKind = 0;
-            this.p0 = 0L;
-            if (n == 0) {
-                this.a0 = null; this.a1 = null; this.a2 = null; this.items = null;
-            } else if (n == 1) {
-                this.a0 = arr[0]; this.a1 = null; this.a2 = null; this.items = null;
-            } else if (n == 2) {
-                this.a0 = arr[0]; this.a1 = arr[1]; this.a2 = null; this.items = null;
-            } else if (n == 3) {
-                this.a0 = arr[0]; this.a1 = arr[1]; this.a2 = arr[2]; this.items = null;
-            } else {
-                this.a0 = null; this.a1 = null; this.a2 = null; this.items = arr;
-            }
-        }
-        static KVariant of0(String owner, String tag) {
-            return new KVariant(owner, tag, 0, (byte) 0, 0L, null, null, null, null);
-        }
-        static KVariant of1(String owner, String tag, Object x0) {
-            return new KVariant(owner, tag, 1, (byte) 0, 0L, x0, null, null, null);
-        }
-        static KVariant of1J(String owner, String tag, long x0) {
-            return new KVariant(owner, tag, 1, (byte) 1, x0, null, null, null, null);
-        }
+        abstract Object getObj(int idx);
+        long getI64(int idx) { return ((Long) getObj(idx)).longValue(); }
+        double getF64(int idx) { return Double.longBitsToDouble(((KFloat) getObj(idx)).bits); }
+        static KVariant of0(String owner, String tag) { return new KVar0(owner, tag); }
+        static KVariant of1(String owner, String tag, Object x0) { return new KVar1O(owner, tag, x0); }
+        static KVariant of1J(String owner, String tag, long x0) { return new KVar1J(owner, tag, x0); }
         static KVariant of1D(String owner, String tag, double x0) {
-            return new KVariant(owner, tag, 1, (byte) 4, Double.doubleToRawLongBits(x0), null, null, null, null);
+            return new KVar1D(owner, tag, Double.doubleToRawLongBits(x0));
         }
-        static KVariant of2(String owner, String tag, Object x0, Object x1) {
-            return new KVariant(owner, tag, 2, (byte) 0, 0L, x0, x1, null, null);
-        }
+        static KVariant of2(String owner, String tag, Object x0, Object x1) { return new KVar2O(owner, tag, x0, x1); }
         static KVariant of3(String owner, String tag, Object x0, Object x1, Object x2) {
-            return new KVariant(owner, tag, 3, (byte) 0, 0L, x0, x1, x2, null);
+            return new KVarN(owner, tag, new Object[] { x0, x1, x2 });
         }
         static KVariant ofOOJ(String owner, String tag, Object x0, Object x1, long x2) {
-            return new KVariant(owner, tag, 3, (byte) 3, x2, x0, x1, null, null);
+            return new KVarOOJ(owner, tag, x0, x1, x2);
         }
-        Object getObj(int idx) {
-            if (pKind >= 1 && pKind <= 3 && (pKind - 1) == idx) return Long.valueOf(p0);
-            if (pKind >= 4 && pKind <= 6 && (pKind - 4) == idx) return new KFloat(p0);
-            if (items != null) return items[idx];
-            return idx == 0 ? a0 : (idx == 1 ? a1 : a2);
+        static KVariant ofArr(String owner, String tag, Object[] arr) {
+            int n = arr.length;
+            if (n == 0) return (KVariant) variant0(owner, tag);
+            if (n == 1) return new KVar1O(owner, tag, arr[0]);
+            if (n == 2) return new KVar2O(owner, tag, arr[0], arr[1]);
+            return new KVarN(owner, tag, arr);
         }
-        long getI64(int idx) {
-            if (pKind >= 1 && pKind <= 3 && (pKind - 1) == idx) return p0;
-            return ((Long) getObj(idx)).longValue();
+    }
+    static final class KVar0 extends KVariant {
+        KVar0(String owner, String tag) { super(owner, tag, 0); }
+        @Override Object getObj(int idx) { throw new IndexOutOfBoundsException(idx); }
+    }
+    static final class KVar1O extends KVariant {
+        final Object a0;
+        KVar1O(String owner, String tag, Object a0) { super(owner, tag, 1); this.a0 = a0; }
+        @Override Object getObj(int idx) { return a0; }
+    }
+    static final class KVar1J extends KVariant {
+        final long p0;
+        KVar1J(String owner, String tag, long p0) { super(owner, tag, 1); this.p0 = p0; }
+        @Override Object getObj(int idx) { return Long.valueOf(p0); }
+        @Override long getI64(int idx) { return p0; }
+    }
+    static final class KVar1D extends KVariant {
+        final long p0;
+        KVar1D(String owner, String tag, long p0) { super(owner, tag, 1); this.p0 = p0; }
+        @Override Object getObj(int idx) { return new KFloat(p0); }
+        @Override double getF64(int idx) { return Double.longBitsToDouble(p0); }
+    }
+    static final class KVar2O extends KVariant {
+        final Object a0;
+        final Object a1;
+        KVar2O(String owner, String tag, Object a0, Object a1) { super(owner, tag, 2); this.a0 = a0; this.a1 = a1; }
+        @Override Object getObj(int idx) { return idx == 0 ? a0 : a1; }
+    }
+    static final class KVarOOJ extends KVariant {
+        final Object a0;
+        final Object a1;
+        final long p2;
+        KVarOOJ(String owner, String tag, Object a0, Object a1, long p2) {
+            super(owner, tag, 3);
+            this.a0 = a0;
+            this.a1 = a1;
+            this.p2 = p2;
         }
-        double getF64(int idx) {
-            if (pKind >= 4 && pKind <= 6 && (pKind - 4) == idx) return Double.longBitsToDouble(p0);
-            return Double.longBitsToDouble(((KFloat) getObj(idx)).bits);
-        }
+        @Override Object getObj(int idx) { return idx == 0 ? a0 : (idx == 1 ? a1 : Long.valueOf(p2)); }
+        @Override long getI64(int idx) { return idx == 2 ? p2 : ((Long) getObj(idx)).longValue(); }
+    }
+    static final class KVarN extends KVariant {
+        final Object[] items;
+        KVarN(String owner, String tag, Object[] items) { super(owner, tag, items.length); this.items = items; }
+        @Override Object getObj(int idx) { return items[idx]; }
     }
     static final class KRecord {
         final String owner;
@@ -337,84 +389,108 @@ public final class KeelRt {
         final String owner;
         final String[] fieldNames;
         final Object[] fields;
+        int primMask; // 2 bits/field for <=16 fields (0=obj, 1=i64, 2=f64); -1 => use primKinds
         long[] primBits;
         byte[] primKinds;
         KClass(String owner, String[] fieldNames, Object[] fields) {
             this.owner = owner;
             this.fieldNames = fieldNames;
             this.fields = fields;
+            int n = fields.length;
+            boolean wide = n > 16;
+            int mask = wide ? -1 : 0;
             long[] pb = null;
             byte[] pk = null;
-            for (int i = 0; i < fields.length; i++) {
+            for (int i = 0; i < n; i++) {
                 Object v = fields[i];
                 if (v instanceof Long) {
-                    if (pk == null) { pb = new long[fields.length]; pk = new byte[fields.length]; }
+                    if (pb == null) { pb = new long[n]; if (wide) pk = new byte[n]; }
                     pb[i] = ((Long) v).longValue();
-                    pk[i] = 1;
+                    if (wide) pk[i] = 1; else mask |= (1 << (i << 1));
                     fields[i] = null;
                 } else if (v instanceof KFloat) {
-                    if (pk == null) { pb = new long[fields.length]; pk = new byte[fields.length]; }
+                    if (pb == null) { pb = new long[n]; if (wide) pk = new byte[n]; }
                     pb[i] = ((KFloat) v).bits;
-                    pk[i] = 2;
+                    if (wide) pk[i] = 2; else mask |= (2 << (i << 1));
                     fields[i] = null;
                 }
             }
+            this.primMask = mask;
             this.primBits = pb;
             this.primKinds = pk;
         }
         private Object getFieldSlow(int i) {
-            byte k = primKinds[i];
+            int k = primMask < 0 ? (primKinds != null ? primKinds[i] : 0) : ((primMask >>> (i << 1)) & 3);
             if (k == 1) return Long.valueOf(primBits[i]);
             if (k == 2) return new KFloat(primBits[i]);
             return fields[i];
         }
         Object getField(int i) {
-            return (primKinds != null && primKinds[i] != 0) ? getFieldSlow(i) : fields[i];
+            int m = primMask;
+            if (m >= 0 && ((m >>> (i << 1)) & 3) == 0) return fields[i];
+            return getFieldSlow(i);
         }
         private long getFieldI64Slow(int i) {
+            if (primKinds != null && primKinds[i] == 1) return primBits[i];
             return ((Long) fields[i]).longValue();
         }
         long getFieldI64(int i) {
-            return (primKinds != null && primKinds[i] == 1) ? primBits[i] : getFieldI64Slow(i);
+            int m = primMask;
+            if (m >= 0 && ((m >>> (i << 1)) & 3) == 1) return primBits[i];
+            return getFieldI64Slow(i);
         }
         private double getFieldF64Slow(int i) {
+            if (primKinds != null && primKinds[i] == 2) return Double.longBitsToDouble(primBits[i]);
             return Double.longBitsToDouble(((KFloat) fields[i]).bits);
         }
         double getFieldF64(int i) {
-            return (primKinds != null && primKinds[i] == 2) ? Double.longBitsToDouble(primBits[i]) : getFieldF64Slow(i);
+            int m = primMask;
+            if (m >= 0 && ((m >>> (i << 1)) & 3) == 2) return Double.longBitsToDouble(primBits[i]);
+            return getFieldF64Slow(i);
+        }
+        private void clearWideKind(int i) {
+            if (primKinds != null) primKinds[i] = 0;
         }
         void setFieldObj(int i, Object v) {
-            if (primKinds != null) primKinds[i] = 0;
+            int m = primMask;
+            if (m >= 0) primMask = m & ~(3 << (i << 1));
+            else clearWideKind(i);
             fields[i] = v;
         }
         private void setFieldI64Slow(int i, long v) {
-            if (primKinds == null) {
-                primBits = new long[fields.length];
-                primKinds = new byte[fields.length];
-            }
+            if (primBits == null) primBits = new long[fields.length];
             primBits[i] = v;
-            primKinds[i] = 1;
+            if (primMask >= 0) {
+                primMask = (primMask & ~(3 << (i << 1))) | (1 << (i << 1));
+            } else {
+                if (primKinds == null) primKinds = new byte[fields.length];
+                primKinds[i] = 1;
+            }
             fields[i] = null;
         }
         void setFieldI64(int i, long v) {
-            if (primKinds != null && primKinds[i] == 1) { primBits[i] = v; return; }
+            int m = primMask;
+            if (m >= 0 && ((m >>> (i << 1)) & 3) == 1) { primBits[i] = v; return; }
             setFieldI64Slow(i, v);
         }
         private void setFieldF64Slow(int i, double v) {
-            if (primKinds == null) {
-                primBits = new long[fields.length];
-                primKinds = new byte[fields.length];
-            }
+            if (primBits == null) primBits = new long[fields.length];
             primBits[i] = Double.doubleToRawLongBits(v);
-            primKinds[i] = 2;
+            if (primMask >= 0) {
+                primMask = (primMask & ~(3 << (i << 1))) | (2 << (i << 1));
+            } else {
+                if (primKinds == null) primKinds = new byte[fields.length];
+                primKinds[i] = 2;
+            }
             fields[i] = null;
         }
         void setFieldF64(int i, double v) {
-            if (primKinds != null && primKinds[i] == 2) { primBits[i] = Double.doubleToRawLongBits(v); return; }
+            int m = primMask;
+            if (m >= 0 && ((m >>> (i << 1)) & 3) == 2) { primBits[i] = Double.doubleToRawLongBits(v); return; }
             setFieldF64Slow(i, v);
         }
     }
-    static final class KList {
+    public static final class KList {
         static final int KIND_OBJ = 0;
         static final int KIND_I64 = 1;
         static final int KIND_F64 = 2;
@@ -701,16 +777,59 @@ public final class KeelRt {
         KEvidence(String name, Object[] deps) { this.name = name; this.deps = deps; }
     }
     static final class KAtomic { Object value; KAtomic(Object v) { this.value = v; } }
+    static final class IntRing {
+        int[] buf;
+        int head;
+        int tail;
+        int size;
+        boolean isEmpty() { return size == 0; }
+        void addLast(int v) {
+            if (buf == null) {
+                buf = new int[4];
+            } else if (size == buf.length) {
+                int oldCap = buf.length;
+                int[] nb = new int[oldCap << 1];
+                int first = oldCap - head;
+                System.arraycopy(buf, head, nb, 0, first);
+                System.arraycopy(buf, 0, nb, first, head);
+                buf = nb;
+                head = 0;
+                tail = oldCap;
+            }
+            buf[tail] = v;
+            tail = (tail + 1) & (buf.length - 1);
+            size++;
+        }
+        int pollFirst() {
+            int v = buf[head];
+            head = (head + 1) & (buf.length - 1);
+            size--;
+            return v;
+        }
+        void removeAll(int id) {
+            int n = size;
+            for (int i = 0; i < n; i++) {
+                int x = pollFirst();
+                if (x != id) addLast(x);
+            }
+        }
+    }
     static final class KMutex {
         Object contents;
         boolean locked;
         boolean poisoned;
-        KMutex(Object c) { this.contents = c; }
+        final KGuard guard;
+        final Cont unlockCont;
+        KMutex(Object c) {
+            this.contents = c;
+            this.guard = new KGuard(this);
+            this.unlockCont = new Cont(Cont.UNLOCK, this.guard);
+        }
     }
     static final class KGuard { final KMutex mutex; KGuard(KMutex m) { this.mutex = m; } }
     static final class KChannel {
         final ArrayDeque<Object> msgs = new ArrayDeque<Object>();
-        final ArrayDeque<Integer> readers = new ArrayDeque<Integer>();
+        final IntRing readers = new IntRing();
         boolean closed;
     }
     static final class KTask {
@@ -785,19 +904,22 @@ public final class KeelRt {
         final Object a;
         final Object b;
         final int flag;
+        static final Cont CONT_STORE = new Cont(Cont.STORE);
+        static final Cont CONT_DISCARD = new Cont(Cont.DISCARD);
+        static final Cont CONT_SCOPE_EXIT = new Cont(Cont.SCOPE_EXIT);
         Cont(int kind) { this(kind, null, null, 0); }
         Cont(int kind, Object a) { this(kind, a, null, 0); }
         Cont(int kind, Object a, Object b, int flag) { this.kind = kind; this.a = a; this.b = b; this.flag = flag; }
     }
     public static final class Frame {
-        final int fnId;
-        final int depth;
-        final Cont after;
+        int fnId;
+        int depth;
+        Cont after;
         public final Object[] slots;
         public int pc;
         public int dst;
         public int spanId;
-        final ArrayDeque<GuardEntry> guards = new ArrayDeque<GuardEntry>();
+        ArrayDeque<GuardEntry> guards;
         Frame(int fnId, int depth, Cont after, int slotCount, int spanId) {
             this.fnId = fnId;
             this.depth = depth;
@@ -805,36 +927,9 @@ public final class KeelRt {
             this.slots = new Object[slotCount];
             this.spanId = spanId;
         }
-    }
-    static final class Ctrl {
-        static final int STEP = 0;
-        static final int ACCEPT_OK = 1;
-        static final int ACCEPT_ERR = 2;
-        static final int EXIT_OK = 3;
-        static final int EXIT_ERR = 4;
-        static final int INVOKE = 5;
-        static final int PARKED = 6;
-        int kind;
-        int fnId;
-        Object[] args;
-        int spanId;
-        int depth;
-        Cont after;
-        Object val;
-        KFailure err;
-        Ctrl(int kind) { this.kind = kind; }
-        static Ctrl acceptOk(Object v) { Ctrl c = new Ctrl(ACCEPT_OK); c.val = v; return c; }
-        static Ctrl acceptErr(KFailure e) { Ctrl c = new Ctrl(ACCEPT_ERR); c.err = e; return c; }
-        static Ctrl exitOk(Object v) { Ctrl c = new Ctrl(EXIT_OK); c.val = v; return c; }
-        static Ctrl exitErr(KFailure e) { Ctrl c = new Ctrl(EXIT_ERR); c.err = e; return c; }
-        static Ctrl invoke(int fnId, Object[] args, int spanId, int depth, Cont after) {
-            Ctrl c = new Ctrl(INVOKE);
-            c.fnId = fnId;
-            c.args = args;
-            c.spanId = spanId;
-            c.depth = depth;
-            c.after = after;
-            return c;
+        ArrayDeque<GuardEntry> ensureGuards() {
+            if (guards == null) guards = new ArrayDeque<GuardEntry>(2);
+            return guards;
         }
     }
 
@@ -863,12 +958,17 @@ public final class KeelRt {
         static final int DRAINING = 5;
         static final int INTERRUPTED = 6;
         static final int FINISHED = 7;
+        static final int IO_WAITING = 8;
         final KTask task;
         int status;
         int group;
-        final ArrayDeque<Integer> waiters = new ArrayDeque<Integer>();
+        final IntRing waiters = new IntRing();
+        ArrayList<Frame> stack;
         KFailure pending;
         int generation;
+        SelectionKey ioKey;
+        int ioOp;
+        volatile Thread timerThread;
         KClosure freshCb;
         int freshSpan;
         KChannel waitChan;
@@ -914,41 +1014,194 @@ public final class KeelRt {
 
     // ---- Runtime state ----
     final Dispatch dispatch;
-    final KeelIo io = new KeelIo();
-    final HashMap<String, SchemaInfo> schemas = new HashMap<String, SchemaInfo>();
-    final ArrayList<SchemaInfo> schemaById = new ArrayList<SchemaInfo>();
-    final HashMap<Integer, FuncInfo> funcs = new HashMap<Integer, FuncInfo>();
-    final HashMap<String, Integer> funcByName = new HashMap<String, Integer>();
-    final HashMap<Integer, SpanInfo> spans = new HashMap<Integer, SpanInfo>();
-    final ArrayList<String> constNames = new ArrayList<String>();
-    final HashMap<String, Integer> constInit = new HashMap<String, Integer>();
-    final HashMap<String, Object> constCache = new HashMap<String, Object>();
+    final KeelIo io;
+    final HashMap<String, SchemaInfo> schemas;
+    final ArrayList<SchemaInfo> schemaById;
+    final HashMap<Integer, FuncInfo> funcs;
+    FuncInfo[] funcArr = new FuncInfo[64];
+    final HashMap<String, Integer> funcByName;
+    final HashMap<Integer, SpanInfo> spans;
+    final ArrayList<String> constNames;
+    final HashMap<String, Integer> constInit;
+    final HashMap<String, Object> constCache;
     Object[] constSlots;
-    final Set<String> constActive = new HashSet<String>();
-    final ArrayList<String> traceLog = new ArrayList<String>();
+    final Set<String> constActive;
+    final ArrayList<String> traceLog;
 
     int entryFnId = 0;
     int entryMode = MODE_EVAL;
     int cliRet = CLI_NONE;
 
-    // Scheduler state
+    // Scheduler state (primitive arrays + ring buffer + NIO Selector reactor + min-heap timers)
+    static final class NetWaiter {
+        int inFid = -1; // OP_ACCEPT / OP_CONNECT / OP_READ waiter
+        int inGen;
+        int inOp;
+        long readMax;
+        int outFid = -1; // OP_WRITE waiter
+        int outGen;
+        KBytes writeBuf;
+    }
     int currentFiber = 0;
     int nextFiber = 1;
     int nextGroup = 1;
-    final HashMap<Integer, Fiber> fibers = new HashMap<Integer, Fiber>();
-    final HashMap<Integer, Group> groups = new HashMap<Integer, Group>();
-    final ArrayDeque<long[]> ready = new ArrayDeque<long[]>();
+    Fiber[] fiberArr = new Fiber[64];
+    Group[] groupArr = new Group[32];
+    long[] readyBuf = new long[64];
+    int readyHead = 0;
+    int readyTail = 0;
+    int readySize = 0;
+    int ioWaitingCount = 0;
+    volatile Selector netSelector;
+    final ConcurrentLinkedQueue<long[]> timerDone = new ConcurrentLinkedQueue<long[]>();
+    final Object timerWaitLock = new Object();
 
-    // Execution control state
-    Ctrl nextCtrl;
+    // Execution control state (zero-alloc unboxed Ctrl fields + frame pool)
+    int ctrlKind;
+    int ctrlFnId;
+    Object[] ctrlArgs;
+    int ctrlSpanId;
+    int ctrlDepth;
+    Cont ctrlAfter;
+    Object ctrlVal;
+    KFailure ctrlErr;
+    ArrayList<Frame> curStack;
+    final Frame[] framePool = new Frame[8];
+    int framePoolSize = 0;
     Object retVal;
+    int invFnId;
+    Object[] invArgs;
+    int invSpanId;
+    int invDepth;
+    Cont invAfter;
+    KFailure errVal;
     boolean bounded;
     int fuel;
     int maxDepth;
     KFailure fatal;
 
+    private Frame borrowFrame(int fnId, int depth, Cont after, int slotCount, int spanId) {
+        for (int i = framePoolSize - 1; i >= 0; i--) {
+            Frame f = framePool[i];
+            if (f.slots.length == slotCount) {
+                framePool[i] = framePool[--framePoolSize];
+                framePool[framePoolSize] = null;
+                f.fnId = fnId;
+                f.depth = depth;
+                f.after = after;
+                f.pc = 0;
+                f.dst = -1;
+                f.spanId = spanId;
+                f.guards = null;
+                return f;
+            }
+        }
+        return new Frame(fnId, depth, after, slotCount, spanId);
+    }
+    private void recycleFrame(Frame f) {
+        if (framePoolSize < framePool.length) {
+            Arrays.fill(f.slots, null);
+            f.after = null;
+            f.guards = null;
+            framePool[framePoolSize++] = f;
+        }
+    }
+    private void setCtrlStep() { ctrlKind = CTRL_STEP; }
+    private void setCtrlParked() { ctrlKind = CTRL_PARKED; }
+    private void setCtrlAcceptOk(Object v) { ctrlKind = CTRL_ACCEPT_OK; ctrlVal = v; }
+    private void setCtrlAcceptErr(KFailure e) { ctrlKind = CTRL_ACCEPT_ERR; ctrlErr = e; }
+    private void setCtrlExitOk(Object v) { ctrlKind = CTRL_EXIT_OK; ctrlVal = v; }
+    private void setCtrlExitErr(KFailure e) { ctrlKind = CTRL_EXIT_ERR; ctrlErr = e; }
+    private void setCtrlInvoke(int fnId, Object[] args, int spanId, int depth, Cont after) {
+        ctrlKind = CTRL_INVOKE;
+        ctrlFnId = fnId;
+        ctrlArgs = args;
+        ctrlSpanId = spanId;
+        ctrlDepth = depth;
+        ctrlAfter = after;
+    }
+
     public KeelRt(Dispatch dispatch) {
         this.dispatch = dispatch;
+        this.io = new KeelIo();
+        this.schemas = new HashMap<String, SchemaInfo>();
+        this.schemaById = new ArrayList<SchemaInfo>();
+        this.funcs = new HashMap<Integer, FuncInfo>();
+        this.funcByName = new HashMap<String, Integer>();
+        this.spans = new HashMap<Integer, SpanInfo>();
+        this.constNames = new ArrayList<String>();
+        this.constInit = new HashMap<String, Integer>();
+        this.constCache = new HashMap<String, Object>();
+        this.constActive = new HashSet<String>();
+        this.traceLog = new ArrayList<String>();
+    }
+    private KeelRt(KeelRt parent) {
+        this.dispatch = parent.dispatch;
+        this.io = null;
+        this.schemas = parent.schemas;
+        this.schemaById = parent.schemaById;
+        this.funcs = parent.funcs;
+        this.funcArr = parent.funcArr;
+        this.funcByName = parent.funcByName;
+        this.spans = parent.spans;
+        this.constNames = parent.constNames;
+        this.constInit = parent.constInit;
+        this.constCache = parent.constCache;
+        this.constSlots = parent.constSlots;
+        this.constActive = null;
+        this.traceLog = null;
+        this.bounded = false;
+        this.maxDepth = parent.maxDepth;
+    }
+
+    FuncInfo getFunc(int id) {
+        FuncInfo[] fa = funcArr;
+        return (id >= 0 && id < fa.length) ? fa[id] : funcs.get(Integer.valueOf(id));
+    }
+    Fiber getFiber(int id) {
+        Fiber[] fa = fiberArr;
+        return (id >= 0 && id < fa.length) ? fa[id] : null;
+    }
+    void putFiber(int id, Fiber f) {
+        if (id >= fiberArr.length) {
+            int ncap = fiberArr.length << 1;
+            while (ncap <= id) ncap <<= 1;
+            fiberArr = Arrays.copyOf(fiberArr, ncap);
+        }
+        fiberArr[id] = f;
+    }
+    Group getGroup(int id) {
+        Group[] ga = groupArr;
+        return (id >= 0 && id < ga.length) ? ga[id] : null;
+    }
+    void putGroup(int id, Group g) {
+        if (id >= groupArr.length) {
+            int ncap = groupArr.length << 1;
+            while (ncap <= id) ncap <<= 1;
+            groupArr = Arrays.copyOf(groupArr, ncap);
+        }
+        groupArr[id] = g;
+    }
+    private void readyPush(int fid, int gen) {
+        if (readySize == readyBuf.length) {
+            int oldCap = readyBuf.length;
+            long[] nb = new long[oldCap << 1];
+            int first = oldCap - readyHead;
+            System.arraycopy(readyBuf, readyHead, nb, 0, first);
+            System.arraycopy(readyBuf, 0, nb, first, readyHead);
+            readyBuf = nb;
+            readyHead = 0;
+            readyTail = oldCap;
+        }
+        readyBuf[readyTail] = (((long) fid) << 32) | ((long) gen & 0xffffffffL);
+        readyTail = (readyTail + 1) & (readyBuf.length - 1);
+        readySize++;
+    }
+    private long readyPoll() {
+        long v = readyBuf[readyHead];
+        readyHead = (readyHead + 1) & (readyBuf.length - 1);
+        readySize--;
+        return v;
     }
 
     public static void addSchema(KeelRt rt, int id, String name, int kind, String[] fields) {
@@ -964,6 +1217,14 @@ public final class KeelRt {
     public static void addFunc(KeelRt rt, int id, String name, int[] paramSlots, boolean acceptsCliArgs, int slotCount) {
         FuncInfo fi = new FuncInfo(name, paramSlots, acceptsCliArgs, slotCount);
         rt.funcs.put(Integer.valueOf(id), fi);
+        if (id >= 0) {
+            if (id >= rt.funcArr.length) {
+                int ncap = rt.funcArr.length << 1;
+                while (ncap <= id) ncap <<= 1;
+                rt.funcArr = Arrays.copyOf(rt.funcArr, ncap);
+            }
+            rt.funcArr[id] = fi;
+        }
         rt.funcByName.put(name, Integer.valueOf(id));
     }
     public static void addSpan(KeelRt rt, int id, String src, int start, int stop, int line, int col) {
@@ -1006,114 +1267,124 @@ public final class KeelRt {
         bounded = false;
         maxDepth = depthLimit;
         fatal = null;
-        groups.put(Integer.valueOf(0), new Group(0, 0));
-        fibers.put(Integer.valueOf(0), new Fiber(new KTask(0), Fiber.RUNNING, 0));
-
-        HashMap<Integer, ArrayList<Frame>> stacks = new HashMap<Integer, ArrayList<Frame>>();
-        ArrayList<Frame> stack = new ArrayList<Frame>();
-        stacks.put(Integer.valueOf(0), stack);
+        putGroup(0, new Group(0, 0));
+        Fiber rootFiber = new Fiber(new KTask(0), Fiber.RUNNING, 0);
+        ArrayList<Frame> stack = new ArrayList<Frame>(8);
+        rootFiber.stack = stack;
+        putFiber(0, rootFiber);
         boolean draining = false;
 
-        FuncInfo entryInfo = funcs.get(Integer.valueOf(entryFnId));
+        FuncInfo entryInfo = getFunc(entryFnId);
         Object[] entryArgs = EMPTY_OBJS;
         if (entryInfo != null && entryInfo.acceptsCliArgs) {
             ArrayList<Object> argList = new ArrayList<Object>(args.length);
             for (int i = 0; i < args.length; i++) argList.add(args[i]);
             entryArgs = new Object[] { new KList(argList) };
         }
-        Ctrl next = Ctrl.invoke(entryFnId, entryArgs, 0, 1, new Cont(Cont.STORE));
+        setCtrlInvoke(entryFnId, entryArgs, 0, 1, Cont.CONT_STORE);
         boolean runFailed = false;
         Object runOk = UNIT;
         KFailure runErr = null;
 
         while (true) {
-            Ctrl ev = drive(stack, next);
+            int evKind = drive(stack);
+            Object evVal = ctrlVal;
+            KFailure evErr = ctrlErr;
+            ctrlVal = null;
+            ctrlErr = null;
             boolean switchTask = false;
-            if (ev.kind == Ctrl.PARKED) {
+            if (evKind == CTRL_PARKED) {
                 switchTask = true;
-            } else if (ev.kind == Ctrl.EXIT_OK || ev.kind == Ctrl.EXIT_ERR) {
-                boolean isErr = ev.kind == Ctrl.EXIT_ERR;
+            } else if (evKind == CTRL_EXIT_OK || evKind == CTRL_EXIT_ERR) {
+                boolean isErr = evKind == CTRL_EXIT_ERR;
                 if (currentFiber == 0 && !draining) {
                     draining = true;
-                    Ctrl act = leaveScope(isErr, ev.val, ev.err);
-                    if (act.kind == Ctrl.ACCEPT_OK) finishFiber(0, false, act.val, null);
-                    else if (act.kind == Ctrl.ACCEPT_ERR) finishFiber(0, true, null, act.err);
+                    leaveScope(isErr, evVal, evErr);
+                    if (ctrlKind == CTRL_ACCEPT_OK) finishFiber(0, false, ctrlVal, null);
+                    else if (ctrlKind == CTRL_ACCEPT_ERR) finishFiber(0, true, null, ctrlErr);
+                    ctrlVal = null;
+                    ctrlErr = null;
                 } else {
-                    stacks.remove(Integer.valueOf(currentFiber));
-                    finishFiber(currentFiber, isErr, ev.val, ev.err);
+                    Fiber cf = getFiber(currentFiber);
+                    if (cf != null) cf.stack = null;
+                    finishFiber(currentFiber, isErr, evVal, evErr);
                 }
                 switchTask = true;
             } else {
-                throw new IllegalStateException("unexpected control escaped drive: " + ev.kind);
+                throw new IllegalStateException("unexpected control escaped drive: " + evKind);
             }
             while (switchTask) {
-                Fiber root = fibers.get(Integer.valueOf(0));
-                if (root.status == Fiber.FINISHED) {
-                    runFailed = root.finFailed;
-                    runOk = root.finOk;
-                    runErr = root.finErr;
+                if (rootFiber.status == Fiber.FINISHED) {
+                    runFailed = rootFiber.finFailed;
+                    runOk = rootFiber.finOk;
+                    runErr = rootFiber.finErr;
                     break;
                 }
-                if (ready.isEmpty()) {
-                    KFailure dl = new KFailure("async deadlock: no runnable tasks", new String[0], new int[0], groups.get(Integer.valueOf(0)).spanId);
-                    if (root.status == Fiber.RUNNING || root.status == Fiber.INTERRUPTED) {
+                while (readySize == 0 && ioWaitingCount > 0) {
+                    pollIo();
+                }
+                if (readySize == 0) {
+                    KFailure dl = new KFailure("async deadlock: no runnable tasks", new String[0], new int[0], getGroup(0).spanId);
+                    if (rootFiber.status == Fiber.RUNNING || rootFiber.status == Fiber.INTERRUPTED) {
                         runFailed = true;
                         runErr = dl;
                         break;
                     }
                     interrupt(0, dl);
                 }
-                long[] item = ready.pollFirst();
-                int fid = (int) item[0];
-                int gen = (int) item[1];
-                Fiber f = fibers.get(Integer.valueOf(fid));
+                long item = readyPoll();
+                int fid = (int) (item >>> 32);
+                int gen = (int) item;
+                Fiber f = getFiber(fid);
                 if (f == null || gen != f.generation || f.status == Fiber.FINISHED) continue;
                 currentFiber = fid;
                 int st = f.status;
                 f.status = Fiber.RUNNING;
                 if (st == Fiber.FRESH) {
-                    stack = new ArrayList<Frame>();
-                    stacks.put(Integer.valueOf(fid), stack);
-                    next = Ctrl.invoke(f.freshCb.fnId, f.freshCb.caps, f.freshSpan, 1, new Cont(Cont.STORE));
+                    stack = new ArrayList<Frame>(4);
+                    f.stack = stack;
+                    setCtrlInvoke(f.freshCb.fnId, f.freshCb.caps, f.freshSpan, 1, Cont.CONT_STORE);
                     switchTask = false;
                 } else if (st == Fiber.WOKEN) {
-                    stack = stacks.get(Integer.valueOf(fid));
-                    next = Ctrl.acceptOk(f.wokenVal);
+                    stack = f.stack;
+                    setCtrlAcceptOk(f.wokenVal);
                     switchTask = false;
                 } else if (st == Fiber.JOINING) {
-                    stack = stacks.get(Integer.valueOf(fid));
-                    next = Ctrl.acceptOk(joined(f.joinTarget));
+                    stack = f.stack;
+                    setCtrlAcceptOk(joined(f.joinTarget));
                     switchTask = false;
                 } else if (st == Fiber.DRAINING) {
-                    Ctrl act = drainScope(f.drain);
-                    if (act.kind == Ctrl.PARKED) continue;
-                    stack = stacks.get(Integer.valueOf(fid));
-                    next = act;
+                    drainScope(f.drain);
+                    if (ctrlKind == CTRL_PARKED) continue;
+                    stack = f.stack;
                     switchTask = false;
                 } else if (st == Fiber.INTERRUPTED) {
                     if (f.drain == null) {
-                        stack = stacks.get(Integer.valueOf(fid));
-                        next = Ctrl.acceptErr(f.interruptErr);
+                        stack = f.stack;
+                        setCtrlAcceptErr(f.interruptErr);
                         switchTask = false;
                     } else {
                         addFailure(f.drain, f.interruptErr);
                         int child = f.drain.batch.get(f.drain.batch.size() - 1).intValue();
-                        interrupt(child, failure(groups.get(Integer.valueOf(f.group)).spanId, "cancelled"));
-                        Ctrl act = drainScope(f.drain);
-                        if (act.kind == Ctrl.PARKED) continue;
-                        stack = stacks.get(Integer.valueOf(fid));
-                        next = act;
+                        interrupt(child, failure(getGroup(f.group).spanId, "cancelled"));
+                        drainScope(f.drain);
+                        if (ctrlKind == CTRL_PARKED) continue;
+                        stack = f.stack;
                         switchTask = false;
                     }
                 } else {
                     throw new IllegalStateException("bad wake status: " + st);
                 }
             }
-            if (fibers.get(Integer.valueOf(0)).status == Fiber.FINISHED || (ready.isEmpty() && runFailed)) {
+            if (rootFiber.status == Fiber.FINISHED || (readySize == 0 && runFailed)) {
                 break;
             }
         }
 
+        if (netSelector != null) {
+            try { netSelector.close(); } catch (IOException ignored) {}
+            netSelector = null;
+        }
         if (fatal != null) {
             System.err.println("E_RUNTIME: " + fatal.primary);
             return 1;
@@ -1167,14 +1438,19 @@ public final class KeelRt {
         fatal = null;
         constActive.add(name);
         ArrayList<Frame> stack = new ArrayList<Frame>();
-        Ctrl res = drive(stack, Ctrl.invoke(fnId, EMPTY_OBJS, 0, 1, new Cont(Cont.STORE)));
+        setCtrlInvoke(fnId, EMPTY_OBJS, 0, 1, Cont.CONT_STORE);
+        int resKind = drive(stack);
+        Object resVal = ctrlVal;
+        KFailure resErr = ctrlErr;
+        ctrlVal = null;
+        ctrlErr = null;
         constActive.remove(name);
         KFailure outErr = null;
-        if (res.kind == Ctrl.EXIT_OK) {
-            constCache.put(name, res.val);
-        } else if (res.kind == Ctrl.EXIT_ERR) {
-            if (fatal != null) outErr = res.err;
-            else outErr = failure(res.err.spanId, "constant " + name + " panicked: " + res.err.primary);
+        if (resKind == CTRL_EXIT_OK) {
+            constCache.put(name, resVal);
+        } else if (resKind == CTRL_EXIT_ERR) {
+            if (fatal != null) outErr = resErr;
+            else outErr = failure(resErr.spanId, "constant " + name + " panicked: " + resErr.primary);
         } else {
             outErr = failure(0, "suspended initializer");
         }
@@ -1185,145 +1461,270 @@ public final class KeelRt {
         return outErr;
     }
 
-    private Ctrl drive(ArrayList<Frame> stack, Ctrl initial) {
-        Ctrl next = initial;
-        while (true) {
-            if (fatal != null) return Ctrl.exitErr(fatal);
-            int kind = next.kind;
-            if (kind == Ctrl.INVOKE) {
-                if (next.depth > maxDepth) {
+    private void stepToCtrlFields(int st) {
+        if (st == ST_RETURN) { setCtrlExitOk(retVal); return; }
+        if (st == ST_CONTINUE || st == ST_BOUNDED_CONT) { setCtrlStep(); return; }
+        if (st == ST_INVOKE) {
+            Object[] args = invArgs;
+            Cont after = invAfter;
+            invArgs = null;
+            invAfter = null;
+            setCtrlInvoke(invFnId, args, invSpanId, invDepth, after);
+            return;
+        }
+        if (st == ST_PARKED) { setCtrlParked(); return; }
+        if (st == ST_ERR) {
+            KFailure e = errVal;
+            errVal = null;
+            setCtrlAcceptErr(e);
+            return;
+        }
+        if (st == ST_STEP) return; // ctrl* fields already populated
+        throw new IllegalStateException("unexpected step status: " + st);
+    }
+
+    private int drive(ArrayList<Frame> stack) {
+        ArrayList<Frame> prevStack = this.curStack;
+        this.curStack = stack;
+        int kind = ctrlKind;
+        int cFnId = ctrlFnId;
+        Object[] cArgs = ctrlArgs;
+        int cSpanId = ctrlSpanId;
+        int cDepth = ctrlDepth;
+        Cont cAfter = ctrlAfter;
+        Object cVal = ctrlVal;
+        KFailure cErr = ctrlErr;
+        ctrlArgs = null;
+        ctrlAfter = null;
+        ctrlVal = null;
+        ctrlErr = null;
+        try {
+            while (true) {
+                if (fatal != null) { setCtrlExitErr(fatal); return CTRL_EXIT_ERR; }
+                if (kind == CTRL_INVOKE) {
+                    if (cDepth > maxDepth) {
+                        if (bounded) {
+                            fatal = failure(cSpanId, "constant evaluation call depth budget exceeded");
+                            setCtrlExitErr(fatal);
+                            return CTRL_EXIT_ERR;
+                        }
+                        KFailure err = failure(cSpanId, "stack overflow");
+                        if (stack.isEmpty()) { setCtrlExitErr(err); return CTRL_EXIT_ERR; }
+                        resume(stack.get(stack.size() - 1), cAfter, true, null, err);
+                        kind = ctrlKind; cFnId = ctrlFnId; cArgs = ctrlArgs; cSpanId = ctrlSpanId;
+                        cDepth = ctrlDepth; cAfter = ctrlAfter; cVal = ctrlVal; cErr = ctrlErr;
+                        ctrlArgs = null; ctrlAfter = null; ctrlVal = null; ctrlErr = null;
+                        continue;
+                    }
+                    FuncInfo fi = getFunc(cFnId);
+                    if (fi == null) {
+                        fatal = failure(cSpanId, "unknown function id " + cFnId);
+                        setCtrlExitErr(fatal);
+                        return CTRL_EXIT_ERR;
+                    }
+                    if (cArgs.length != fi.paramSlots.length) {
+                        fatal = failure(cSpanId, "wrong number of arguments for " + fi.name);
+                        setCtrlExitErr(fatal);
+                        return CTRL_EXIT_ERR;
+                    }
+                    Frame f = borrowFrame(cFnId, cDepth, cAfter, fi.slotCount, cSpanId);
+                    int[] pslots = fi.paramSlots;
+                    Object[] fslots = f.slots;
+                    for (int i = 0; i < cArgs.length; i++) fslots[pslots[i]] = cArgs[i];
+                    stack.add(f);
+                    cArgs = null;
+                    cAfter = null;
+                    kind = CTRL_STEP;
+                } else if (kind == CTRL_STEP) {
+                    Frame f = stack.get(stack.size() - 1);
                     if (bounded) {
-                        fatal = failure(next.spanId, "constant evaluation call depth budget exceeded");
-                        return Ctrl.exitErr(fatal);
+                        if (fuel <= 0) {
+                            fatal = failure(f.spanId, "constant evaluation step budget exceeded");
+                            setCtrlExitErr(fatal);
+                            return CTRL_EXIT_ERR;
+                        }
+                        fuel--;
                     }
-                    KFailure err = failure(next.spanId, "stack overflow");
-                    if (stack.isEmpty()) return Ctrl.exitErr(err);
-                    next = resume(stack.get(stack.size() - 1), next.after, true, null, err);
-                    continue;
-                }
-                FuncInfo fi = funcs.get(Integer.valueOf(next.fnId));
-                if (fi == null) {
-                    fatal = failure(next.spanId, "unknown function id " + next.fnId);
-                    return Ctrl.exitErr(fatal);
-                }
-                if (next.args.length != fi.paramSlots.length) {
-                    fatal = failure(next.spanId, "wrong number of arguments for " + fi.name);
-                    return Ctrl.exitErr(fatal);
-                }
-                Frame f = new Frame(next.fnId, next.depth, next.after, fi.slotCount, next.spanId);
-                for (int i = 0; i < next.args.length; i++) f.slots[fi.paramSlots[i]] = next.args[i];
-                stack.add(f);
-                next = new Ctrl(Ctrl.STEP);
-            } else if (kind == Ctrl.STEP) {
-                Frame f = stack.get(stack.size() - 1);
-                if (bounded) {
-                    if (fuel <= 0) {
-                        fatal = failure(f.spanId, "constant evaluation step budget exceeded");
-                        return Ctrl.exitErr(fatal);
+                    int st;
+                    try {
+                        st = dispatch.call(f.fnId, this, f, f.pc);
+                    } catch (GuestPanic gp) {
+                        unwindFrame(f, gp.failure);
+                        kind = ctrlKind; cFnId = ctrlFnId; cArgs = ctrlArgs; cSpanId = ctrlSpanId;
+                        cDepth = ctrlDepth; cAfter = ctrlAfter; cVal = ctrlVal; cErr = ctrlErr;
+                        ctrlArgs = null; ctrlAfter = null; ctrlVal = null; ctrlErr = null;
+                        continue;
                     }
-                    fuel--;
+                    if (st == ST_CONTINUE || st == ST_BOUNDED_CONT) {
+                        continue;
+                    } else if (st == ST_RETURN) {
+                        kind = CTRL_EXIT_OK;
+                        cVal = retVal;
+                    } else if (st == ST_INVOKE) {
+                        kind = CTRL_INVOKE;
+                        cFnId = invFnId; cArgs = invArgs; cSpanId = invSpanId; cDepth = invDepth; cAfter = invAfter;
+                        invArgs = null; invAfter = null;
+                    } else if (st == ST_PARKED) {
+                        setCtrlParked();
+                        return CTRL_PARKED;
+                    } else if (st == ST_ERR) {
+                        kind = CTRL_ACCEPT_ERR;
+                        cErr = errVal;
+                        errVal = null;
+                    } else if (st == ST_STEP) {
+                        kind = ctrlKind; cFnId = ctrlFnId; cArgs = ctrlArgs; cSpanId = ctrlSpanId;
+                        cDepth = ctrlDepth; cAfter = ctrlAfter; cVal = ctrlVal; cErr = ctrlErr;
+                        ctrlArgs = null; ctrlAfter = null; ctrlVal = null; ctrlErr = null;
+                    } else {
+                        throw new IllegalStateException("unexpected step status: " + st);
+                    }
+                } else if (kind == CTRL_ACCEPT_OK || kind == CTRL_ACCEPT_ERR) {
+                    if (stack.isEmpty()) {
+                        if (kind == CTRL_ACCEPT_OK) { setCtrlExitOk(cVal); return CTRL_EXIT_OK; }
+                        setCtrlExitErr(cErr); return CTRL_EXIT_ERR;
+                    }
+                    Frame f = stack.get(stack.size() - 1);
+                    if (kind == CTRL_ACCEPT_OK) {
+                        if (f.dst >= 0) f.slots[f.dst] = cVal;
+                        cVal = null;
+                        kind = CTRL_STEP;
+                    } else {
+                        unwindFrame(f, cErr);
+                        kind = ctrlKind; cFnId = ctrlFnId; cArgs = ctrlArgs; cSpanId = ctrlSpanId;
+                        cDepth = ctrlDepth; cAfter = ctrlAfter; cVal = ctrlVal; cErr = ctrlErr;
+                        ctrlArgs = null; ctrlAfter = null; ctrlVal = null; ctrlErr = null;
+                    }
+                } else if (kind == CTRL_EXIT_OK || kind == CTRL_EXIT_ERR) {
+                    Frame f = stack.remove(stack.size() - 1);
+                    Cont after = f.after;
+                    recycleFrame(f);
+                    if (stack.isEmpty()) {
+                        if (kind == CTRL_EXIT_OK) { setCtrlExitOk(cVal); return CTRL_EXIT_OK; }
+                        setCtrlExitErr(cErr); return CTRL_EXIT_ERR;
+                    }
+                    boolean failed = kind == CTRL_EXIT_ERR;
+                    int ak = after.kind;
+                    if (ak == Cont.STORE) {
+                        if (!failed) {
+                            Frame pf = stack.get(stack.size() - 1);
+                            if (pf.dst >= 0) pf.slots[pf.dst] = cVal;
+                            cVal = null;
+                            kind = CTRL_STEP;
+                        } else {
+                            kind = CTRL_ACCEPT_ERR;
+                        }
+                    } else if (ak == Cont.UNLOCK) {
+                        KGuard g = (KGuard) after.a;
+                        g.mutex.locked = false;
+                        if (failed) {
+                            g.mutex.poisoned = true;
+                            kind = CTRL_ACCEPT_ERR;
+                        } else {
+                            Frame pf = stack.get(stack.size() - 1);
+                            if (pf.dst >= 0) pf.slots[pf.dst] = cVal;
+                            cVal = null;
+                            kind = CTRL_STEP;
+                        }
+                    } else if (ak == Cont.DISCARD) {
+                        if (!failed) {
+                            Frame pf = stack.get(stack.size() - 1);
+                            if (pf.dst >= 0) pf.slots[pf.dst] = UNIT;
+                            cVal = null;
+                            kind = CTRL_STEP;
+                        } else {
+                            kind = CTRL_ACCEPT_ERR;
+                        }
+                    } else {
+                        resume(stack.get(stack.size() - 1), after, failed, cVal, cErr);
+                        kind = ctrlKind; cFnId = ctrlFnId; cArgs = ctrlArgs; cSpanId = ctrlSpanId;
+                        cDepth = ctrlDepth; cAfter = ctrlAfter; cVal = ctrlVal; cErr = ctrlErr;
+                        ctrlArgs = null; ctrlAfter = null; ctrlVal = null; ctrlErr = null;
+                    }
+                } else if (kind == CTRL_PARKED) {
+                    setCtrlParked();
+                    return CTRL_PARKED;
                 }
-                nextCtrl = null;
-                int st;
-                try {
-                    st = dispatch.call(f.fnId, this, f, f.pc);
-                } catch (GuestPanic gp) {
-                    next = unwindFrame(f, gp.failure);
-                    continue;
-                }
-                if (st == ST_RETURN) {
-                    next = Ctrl.exitOk(retVal);
-                } else if (nextCtrl != null) {
-                    next = nextCtrl;
-                    nextCtrl = null;
-                } else {
-                    throw new IllegalStateException("step method returned ST_STEP without setting nextCtrl");
-                }
-            } else if (kind == Ctrl.ACCEPT_OK || kind == Ctrl.ACCEPT_ERR) {
-                if (stack.isEmpty()) {
-                    return kind == Ctrl.ACCEPT_OK ? Ctrl.exitOk(next.val) : Ctrl.exitErr(next.err);
-                }
-                Frame f = stack.get(stack.size() - 1);
-                if (kind == Ctrl.ACCEPT_OK) {
-                    if (f.dst >= 0) f.slots[f.dst] = next.val;
-                    next = new Ctrl(Ctrl.STEP);
-                } else {
-                    next = unwindFrame(f, next.err);
-                }
-            } else if (kind == Ctrl.EXIT_OK || kind == Ctrl.EXIT_ERR) {
-                Frame f = stack.remove(stack.size() - 1);
-                if (stack.isEmpty()) return next;
-                next = resume(stack.get(stack.size() - 1), f.after, kind == Ctrl.EXIT_ERR, next.val, next.err);
-            } else if (kind == Ctrl.PARKED) {
-                return next;
             }
+        } finally {
+            this.curStack = prevStack;
         }
     }
 
-    private Ctrl unwindFrame(Frame f, KFailure err) {
-        if (f.guards.isEmpty()) return Ctrl.exitErr(err);
+    private void unwindFrame(Frame f, KFailure err) {
+        if (f.guards == null || f.guards.isEmpty()) { setCtrlExitErr(err); return; }
         GuardEntry g = f.guards.pop();
         if (g.cleanup != null) {
-            return Ctrl.invoke(g.cleanup.fnId, g.cleanup.caps, err.spanId, f.depth, new Cont(Cont.UNWIND, err));
+            setCtrlInvoke(g.cleanup.fnId, g.cleanup.caps, err.spanId, f.depth, new Cont(Cont.UNWIND, err));
+            return;
         }
         f.pc = g.handlerPc;
         f.dst = g.handlerParamSlot;
-        return Ctrl.acceptOk(err);
+        setCtrlAcceptOk(err);
     }
 
-    private Ctrl resume(Frame f, Cont after, boolean failed, Object val, KFailure err) {
+    private void resume(Frame f, Cont after, boolean failed, Object val, KFailure err) {
         switch (after.kind) {
             case Cont.STORE:
-                return failed ? Ctrl.acceptErr(err) : Ctrl.acceptOk(val);
+                if (failed) setCtrlAcceptErr(err); else setCtrlAcceptOk(val);
+                return;
             case Cont.INIT: {
                 String name = (String) after.a;
                 constActive.remove(name);
                 if (!failed) constCache.put(name, val);
-                return failed ? Ctrl.acceptErr(err) : Ctrl.acceptOk(val);
+                if (failed) setCtrlAcceptErr(err); else setCtrlAcceptOk(val);
+                return;
             }
             case Cont.DISCARD:
-                return failed ? Ctrl.acceptErr(err) : Ctrl.acceptOk(UNIT);
+                if (failed) setCtrlAcceptErr(err); else setCtrlAcceptOk(UNIT);
+                return;
             case Cont.UNWIND: {
                 KFailure primary = (KFailure) after.a;
                 KFailure combined = failed ? primary.withSuppressed(err) : primary;
-                return unwindFrame(f, combined);
+                unwindFrame(f, combined);
+                return;
             }
             case Cont.UNLOCK: {
                 KGuard g = (KGuard) after.a;
                 g.mutex.locked = false;
                 if (failed) g.mutex.poisoned = true;
-                return failed ? Ctrl.acceptErr(err) : Ctrl.acceptOk(val);
+                if (failed) setCtrlAcceptErr(err); else setCtrlAcceptOk(val);
+                return;
             }
             case Cont.SCOPE_EXIT:
-                return leaveScope(failed, val, err);
+                leaveScope(failed, val, err);
+                return;
             case Cont.NEXT_ITEM: {
-                if (failed) return Ctrl.acceptErr(err);
+                if (failed) { setCtrlAcceptErr(err); return; }
                 IterState it = (IterState) after.a;
                 if (colVersion(it.recv) != it.version) {
-                    return Ctrl.acceptErr(failure(f.spanId, "collection modified during iteration"));
+                    setCtrlAcceptErr(failure(f.spanId, "collection modified during iteration"));
+                    return;
                 }
                 if (it.mapped != null) it.mapped.add(val);
                 it.index++;
-                return advanceIter(f, it);
+                advanceIter(f, it);
+                return;
             }
             case Cont.REDUCE: {
-                if (failed) return Ctrl.acceptErr(err);
-                return reduceDeliver(f, (ReduceState) after.a, val);
+                if (failed) { setCtrlAcceptErr(err); return; }
+                reduceDeliver(f, (ReduceState) after.a, val);
+                return;
             }
             default:
                 throw new IllegalStateException("unknown continuation: " + after.kind);
         }
     }
 
-    private Ctrl advanceIter(Frame f, IterState it) {
+    private void advanceIter(Frame f, IterState it) {
         if (it.index == it.items.size()) {
-            return Ctrl.acceptOk(it.mapped == null ? UNIT : new KList(it.mapped));
+            setCtrlAcceptOk(it.mapped == null ? UNIT : new KList(it.mapped));
+            return;
         }
         Object item = it.items.get(it.index);
-        return Ctrl.invoke(it.cb.fnId, concatArgs(it.cb.caps, item), f.spanId, f.depth + 1, new Cont(Cont.NEXT_ITEM, it));
+        setCtrlInvoke(it.cb.fnId, concatArgs(it.cb.caps, item), f.spanId, f.depth + 1, new Cont(Cont.NEXT_ITEM, it));
     }
 
-    private Ctrl reduceStep(Frame f, ReduceState rs, int start, int count) {
+    private void reduceStep(Frame f, ReduceState rs, int start, int count) {
         int i = start;
         int len = count;
         while (len > 1) {
@@ -1331,35 +1732,41 @@ public final class KeelRt {
             rs.pending.push(new ReduceStep(i + n, len - n));
             len = n;
         }
-        return reduceDeliver(f, rs, rs.items.get(i));
+        reduceDeliver(f, rs, rs.items.get(i));
     }
 
-    private Ctrl reduceDeliver(Frame f, ReduceState rs, Object val) {
-        if (rs.pending.isEmpty()) return Ctrl.acceptOk(some(val));
+    private void reduceDeliver(Frame f, ReduceState rs, Object val) {
+        if (rs.pending.isEmpty()) { setCtrlAcceptOk(some(val)); return; }
         ReduceStep s = rs.pending.pop();
         if (s.isRight) {
             rs.pending.push(new ReduceStep(val));
-            return reduceStep(f, rs, s.lo, s.len);
+            reduceStep(f, rs, s.lo, s.len);
+            return;
         }
-        return Ctrl.invoke(rs.cb.fnId, concatArgs2(rs.cb.caps, s.left, val), f.spanId, f.depth + 1, new Cont(Cont.REDUCE, rs));
+        setCtrlInvoke(rs.cb.fnId, concatArgs2(rs.cb.caps, s.left, val), f.spanId, f.depth + 1, new Cont(Cont.REDUCE, rs));
     }
 
     private Object applyPure(int spanId, int depth, KClosure cb, Object[] args) {
         ArrayList<Frame> stack = new ArrayList<Frame>();
-        Ctrl res = drive(stack, Ctrl.invoke(cb.fnId, concatArrays(cb.caps, args), spanId, depth + 1, new Cont(Cont.STORE)));
-        if (res.kind == Ctrl.EXIT_OK) return res.val;
-        if (res.kind == Ctrl.EXIT_ERR) throw new GuestPanic(res.err);
+        setCtrlInvoke(cb.fnId, concatArrays(cb.caps, args), spanId, depth + 1, Cont.CONT_STORE);
+        int resKind = drive(stack);
+        Object resVal = ctrlVal;
+        KFailure resErr = ctrlErr;
+        ctrlVal = null;
+        ctrlErr = null;
+        if (resKind == CTRL_EXIT_OK) return resVal;
+        if (resKind == CTRL_EXIT_ERR) throw new GuestPanic(resErr);
         throw new IllegalStateException("suspended pure callback");
     }
 
     // ---- Scheduler helpers ----
     private void enqueue(int id) {
-        Fiber f = fibers.get(Integer.valueOf(id));
+        Fiber f = getFiber(id);
         f.generation++;
-        ready.addLast(new long[] { (long) id, (long) f.generation });
+        readyPush(id, f.generation);
     }
     private void finishFiber(int id, boolean failed, Object okVal, KFailure errVal) {
-        Fiber f = fibers.get(Integer.valueOf(id));
+        Fiber f = getFiber(id);
         f.task.done = true;
         f.task.okVal = okVal;
         f.task.errVal = errVal;
@@ -1367,17 +1774,10 @@ public final class KeelRt {
         f.finOk = okVal;
         f.finErr = errVal;
         f.status = Fiber.FINISHED;
-        while (!f.waiters.isEmpty()) enqueue(f.waiters.pollFirst().intValue());
-    }
-    private void unregister(ArrayDeque<Integer> q, int id) {
-        int n = q.size();
-        for (int i = 0; i < n; i++) {
-            Integer x = q.pollFirst();
-            if (x.intValue() != id) q.addLast(x);
-        }
+        while (!f.waiters.isEmpty()) enqueue(f.waiters.pollFirst());
     }
     private void interrupt(int id, KFailure reason) {
-        Fiber f = fibers.get(Integer.valueOf(id));
+        Fiber f = getFiber(id);
         if (f == null || f.status == Fiber.FINISHED) return;
         if (f.status == Fiber.FRESH) {
             finishFiber(id, true, null, reason);
@@ -1389,24 +1789,175 @@ public final class KeelRt {
         }
         Drain d = null;
         if (f.status == Fiber.RECEIVING) {
-            unregister(f.waitChan.readers, id);
+            f.waitChan.readers.removeAll(id);
             f.waitChan = null;
         } else if (f.status == Fiber.JOINING) {
-            Fiber tf = fibers.get(Integer.valueOf(f.joinTarget.id));
-            if (tf != null) unregister(tf.waiters, id);
+            Fiber tf = getFiber(f.joinTarget.id);
+            if (tf != null) tf.waiters.removeAll(id);
             f.joinTarget = null;
         } else if (f.status == Fiber.DRAINING) {
-            Fiber cf = fibers.get(Integer.valueOf(f.drainChild));
-            if (cf != null) unregister(cf.waiters, id);
+            Fiber cf = getFiber(f.drainChild);
+            if (cf != null) cf.waiters.removeAll(id);
             d = f.drain;
+        } else if (f.status == Fiber.IO_WAITING) {
+            ioWaitingCount--;
+            Thread tt = f.timerThread;
+            f.timerThread = null;
+            if (tt != null) tt.interrupt();
+            SelectionKey key = f.ioKey;
+            int op = f.ioOp;
+            f.ioKey = null;
+            f.ioOp = 0;
+            if (key != null && key.isValid()) {
+                NetWaiter w = (NetWaiter) key.attachment();
+                if (w != null) {
+                    if (op == SelectionKey.OP_WRITE && w.outFid == id) {
+                        w.outFid = -1;
+                        w.writeBuf = null;
+                        key.interestOps(key.interestOps() & ~SelectionKey.OP_WRITE);
+                    } else if (w.inFid == id) {
+                        w.inFid = -1;
+                        w.inOp = 0;
+                        key.interestOps(key.interestOps() & ~op);
+                        if (op == SelectionKey.OP_CONNECT) {
+                            try { key.channel().close(); } catch (IOException ignored) {}
+                            key.cancel();
+                        }
+                    }
+                }
+            }
         }
         f.drain = d;
         f.interruptErr = reason;
         f.status = Fiber.INTERRUPTED;
         enqueue(id);
     }
-    private Ctrl suspend(int status) {
-        Fiber f = fibers.get(Integer.valueOf(currentFiber));
+    private Selector ensureSelector() throws IOException {
+        if (netSelector == null) netSelector = Selector.open();
+        return netSelector;
+    }
+    private int parkNetIo(Frame f, int dst, int nextPc, int spanId, SelectableChannel ch, int op, long readMax, KBytes writeBuf) {
+        try {
+            Selector sel = ensureSelector();
+            SelectionKey key = ch.keyFor(sel);
+            NetWaiter w;
+            if (key == null || !key.isValid()) {
+                w = new NetWaiter();
+                key = ch.register(sel, op, w);
+            } else {
+                w = (NetWaiter) key.attachment();
+                key.interestOps(key.interestOps() | op);
+            }
+            Fiber cf = getFiber(currentFiber);
+            cf.generation++;
+            int gen = cf.generation;
+            if (op == SelectionKey.OP_WRITE) {
+                w.outFid = currentFiber;
+                w.outGen = gen;
+                w.writeBuf = writeBuf;
+            } else {
+                w.inFid = currentFiber;
+                w.inGen = gen;
+                w.inOp = op;
+                w.readMax = readMax;
+            }
+            cf.ioKey = key;
+            cf.ioOp = op;
+            cf.timerThread = null;
+            cf.status = Fiber.IO_WAITING;
+            ioWaitingCount++;
+            return handParked(f, dst, nextPc, spanId);
+        } catch (IOException e) {
+            return handOk(this, f, dst, nextPc, spanId, err(KeelIo.mapNetError(e)));
+        }
+    }
+    private void wakeIoFiber(int fid, int gen, Object res) {
+        Fiber f = getFiber(fid);
+        if (f != null && f.status == Fiber.IO_WAITING && f.generation == gen) {
+            ioWaitingCount--;
+            f.ioKey = null;
+            f.ioOp = 0;
+            f.timerThread = null;
+            f.wokenVal = res;
+            f.status = Fiber.WOKEN;
+            enqueue(fid);
+        }
+    }
+    private void postTimerDone(int fid, int gen) {
+        timerDone.add(new long[] { (long) fid, (long) gen });
+        Selector sel = netSelector;
+        if (sel != null) sel.wakeup();
+        synchronized (timerWaitLock) { timerWaitLock.notify(); }
+    }
+    private void drainTimers() {
+        long[] te;
+        while ((te = timerDone.poll()) != null) {
+            wakeIoFiber((int) te[0], (int) te[1], ok(UNIT));
+        }
+    }
+    private void pollIo() {
+        drainTimers();
+        if (readySize > 0) return;
+        Selector sel = netSelector;
+        if (sel != null) {
+            try { sel.select(); } catch (IOException ignored) {}
+            drainTimers();
+        } else {
+            synchronized (timerWaitLock) {
+                while (timerDone.isEmpty()) {
+                    try { timerWaitLock.wait(); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            drainTimers();
+            return;
+        }
+        Set<SelectionKey> keys = sel.selectedKeys();
+        if (keys.isEmpty()) return;
+        Iterator<SelectionKey> it = keys.iterator();
+        while (it.hasNext()) {
+            SelectionKey key = it.next();
+            it.remove();
+            if (!key.isValid()) continue;
+            NetWaiter w = (NetWaiter) key.attachment();
+            if (w == null) continue;
+            int rops = key.readyOps();
+            if (w.inFid >= 0 && (rops & w.inOp) != 0) {
+                Object res = null;
+                if (w.inOp == SelectionKey.OP_ACCEPT) {
+                    res = io.netTryAccept((ServerSocketChannel) key.channel());
+                } else if (w.inOp == SelectionKey.OP_CONNECT) {
+                    res = io.netFinishConnect((SocketChannel) key.channel());
+                } else if (w.inOp == SelectionKey.OP_READ) {
+                    res = io.netTryRead((SocketChannel) key.channel(), w.readMax);
+                }
+                if (res != null) {
+                    int fid = w.inFid;
+                    int gen = w.inGen;
+                    int op = w.inOp;
+                    w.inFid = -1;
+                    w.inOp = 0;
+                    if (key.isValid()) key.interestOps(key.interestOps() & ~op);
+                    wakeIoFiber(fid, gen, res);
+                }
+            }
+            if (w.outFid >= 0 && (rops & SelectionKey.OP_WRITE) != 0 && key.isValid()) {
+                Object res = io.netTryWrite((SocketChannel) key.channel(), w.writeBuf);
+                if (res != null) {
+                    int fid = w.outFid;
+                    int gen = w.outGen;
+                    w.outFid = -1;
+                    w.writeBuf = null;
+                    if (key.isValid()) key.interestOps(key.interestOps() & ~SelectionKey.OP_WRITE);
+                    wakeIoFiber(fid, gen, res);
+                }
+            }
+        }
+    }
+    private void suspend(int status) {
+        Fiber f = getFiber(currentFiber);
         f.status = status;
         if (status == Fiber.WOKEN) enqueue(currentFiber);
         if (f.pending != null) {
@@ -1414,7 +1965,17 @@ public final class KeelRt {
             f.pending = null;
             interrupt(currentFiber, p);
         }
-        return new Ctrl(Ctrl.PARKED);
+        setCtrlParked();
+    }
+    private void suspendFast(int status) {
+        Fiber f = getFiber(currentFiber);
+        f.status = status;
+        if (status == Fiber.WOKEN) enqueue(currentFiber);
+        if (f.pending != null) {
+            KFailure p = f.pending;
+            f.pending = null;
+            interrupt(currentFiber, p);
+        }
     }
     private void addFailure(Drain d, KFailure reason) {
         int extraLen = (reason.primary.equals("cancelled") ? 0 : 1) + reason.supMsgs.length;
@@ -1443,13 +2004,13 @@ public final class KeelRt {
             d.errVal = new KFailure(d.errVal.primary, nm, ns, d.errVal.spanId);
         }
     }
-    private Ctrl leaveScope(boolean failed, Object okVal, KFailure errVal) {
-        return drainScope(new Drain(failed, okVal, errVal));
+    private void leaveScope(boolean failed, Object okVal, KFailure errVal) {
+        drainScope(new Drain(failed, okVal, errVal));
     }
-    private Ctrl drainScope(Drain d) {
-        Fiber owner = fibers.get(Integer.valueOf(currentFiber));
+    private void drainScope(Drain d) {
+        Fiber owner = getFiber(currentFiber);
         int gid = owner.group;
-        Group g = groups.get(Integer.valueOf(gid));
+        Group g = getGroup(gid);
         while (!d.batch.isEmpty() || !g.children.isEmpty()) {
             if (d.batch.isEmpty()) {
                 d.batch = g.children;
@@ -1460,23 +2021,24 @@ public final class KeelRt {
             }
             int lastIdx = d.batch.size() - 1;
             int id = d.batch.get(lastIdx).intValue();
-            Fiber child = fibers.get(Integer.valueOf(id));
+            Fiber child = getFiber(id);
             if (child == null) {
                 d.batch.remove(lastIdx);
             } else if (child.status == Fiber.FINISHED) {
                 if (child.finFailed && !child.task.joined) addFailure(d, child.finErr);
-                fibers.remove(Integer.valueOf(id));
+                fiberArr[id] = null;
                 d.batch.remove(lastIdx);
             } else {
-                child.waiters.addLast(Integer.valueOf(currentFiber));
+                child.waiters.addLast(currentFiber);
                 owner.drain = d;
                 owner.drainChild = id;
-                return suspend(Fiber.DRAINING);
+                suspend(Fiber.DRAINING);
+                return;
             }
         }
         owner.group = g.previous;
-        if (gid != 0) groups.remove(Integer.valueOf(gid));
-        return d.failed ? Ctrl.acceptErr(d.errVal) : Ctrl.acceptOk(d.okVal);
+        if (gid != 0) groupArr[gid] = null;
+        if (d.failed) setCtrlAcceptErr(d.errVal); else setCtrlAcceptOk(d.okVal);
     }
     private static Object joined(KTask h) {
         h.joined = true;
@@ -1484,12 +2046,42 @@ public final class KeelRt {
     }
 
     // ---- Step-returning runtime entrypoints called by generated bytecode ----
-    private static int hand(KeelRt rt, Frame f, int dst, int nextPc, int spanId, Ctrl c) {
+    private static int handCtrl(Frame f, int dst, int nextPc, int spanId) {
         f.dst = dst;
         f.pc = nextPc;
         f.spanId = spanId;
-        rt.nextCtrl = c;
         return ST_STEP;
+    }
+    private static int handOk(KeelRt rt, Frame f, int dst, int nextPc, int spanId, Object val) {
+        if (dst >= 0) f.slots[dst] = val;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        return rt.bounded ? ST_BOUNDED_CONT : ST_CONTINUE;
+    }
+    private static int handInvoke(KeelRt rt, Frame f, int dst, int nextPc, int spanId,
+                                  int fnId, Object[] args, int depth, Cont after) {
+        f.dst = dst;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        rt.invFnId = fnId;
+        rt.invArgs = args;
+        rt.invSpanId = spanId;
+        rt.invDepth = depth;
+        rt.invAfter = after;
+        return ST_INVOKE;
+    }
+    private static int handErr(KeelRt rt, Frame f, int dst, int nextPc, int spanId, KFailure err) {
+        f.dst = dst;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        rt.errVal = err;
+        return ST_ERR;
+    }
+    private static int handParked(Frame f, int dst, int nextPc, int spanId) {
+        f.dst = dst;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        return ST_PARKED;
     }
     public static int doReturn(KeelRt rt, Object val) {
         rt.retVal = val;
@@ -1497,35 +2089,42 @@ public final class KeelRt {
     }
     public static int doPanic(KeelRt rt, Frame f, Object msg, int spanId) {
         f.spanId = spanId;
-        rt.nextCtrl = Ctrl.acceptErr(failure(spanId, (String) msg));
-        return ST_STEP;
+        rt.errVal = failure(spanId, (String) msg);
+        return ST_ERR;
     }
     public static int doUnreachable(KeelRt rt, Frame f, int spanId) {
         throw new IllegalStateException("unreachable terminator at span " + spanId);
     }
+    public static int constGetIdxStep(KeelRt rt, Frame f, int idx, String name, int dst, int nextPc, int spanId) {
+        Object[] cs = rt.constSlots;
+        if (cs != null) return handOk(rt, f, dst, nextPc, spanId, cs[idx]);
+        return constGet(rt, f, name, dst, nextPc, spanId);
+    }
     public static int constGet(KeelRt rt, Frame f, String name, int dst, int nextPc, int spanId) {
         Object cached = rt.constCache.get(name);
         if (cached != null) {
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(cached));
+            return handOk(rt, f, dst, nextPc, spanId, cached);
         }
         if (!rt.bounded) {
             rt.fatal = failure(spanId, "missing constant " + name);
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.exitErr(rt.fatal));
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
         }
         if (!rt.constActive.add(name)) {
             rt.fatal = failure(spanId, "cyclic constant " + name);
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.exitErr(rt.fatal));
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
         }
         int initFn = rt.constInit.get(name).intValue();
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(initFn, EMPTY_OBJS, spanId, f.depth + 1, new Cont(Cont.INIT, name)));
+        return handInvoke(rt, f, dst, nextPc, spanId, initFn, EMPTY_OBJS, f.depth + 1, new Cont(Cont.INIT, name));
     }
     public static int callDirect(KeelRt rt, Frame f, int fnId, Object[] args, int dst, int nextPc, int spanId) {
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(fnId, args, spanId, f.depth + 1, new Cont(Cont.STORE)));
+        return handInvoke(rt, f, dst, nextPc, spanId, fnId, args, f.depth + 1, Cont.CONT_STORE);
     }
     public static int callIndirect(KeelRt rt, Frame f, Object[] args, int dst, int nextPc, int spanId) {
         KClosure cb = (KClosure) args[0];
         Object[] callArgs = concatArrays(cb.caps, Arrays.copyOfRange(args, 1, args.length));
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(cb.fnId, callArgs, spanId, f.depth + 1, new Cont(Cont.STORE)));
+        return handInvoke(rt, f, dst, nextPc, spanId, cb.fnId, callArgs, f.depth + 1, Cont.CONT_STORE);
     }
     public static int callWitness(KeelRt rt, Frame f, String method, Object[] args, int dst, int nextPc, int spanId) {
         KEvidence ev = (KEvidence) args[0];
@@ -1533,14 +2132,14 @@ public final class KeelRt {
         Integer tid = rt.funcByName.get(target);
         if (tid != null) {
             Object[] callArgs = concatArrays(ev.deps, Arrays.copyOfRange(args, 1, args.length));
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(tid.intValue(), callArgs, spanId, f.depth + 1, new Cont(Cont.STORE)));
+            return handInvoke(rt, f, dst, nextPc, spanId, tid.intValue(), callArgs, f.depth + 1, Cont.CONT_STORE);
         }
-        if ("show".equals(method)) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(scalarString(args[1])));
+        if ("show".equals(method)) return handOk(rt, f, dst, nextPc, spanId, scalarString(args[1]));
         if ("eq".equals(method)) return binaryEq(rt, f, 1, args[1], args[2], dst, nextPc, spanId, true);
         if ("hash".equals(method)) {
             KHashState hs = (KHashState) args[2];
             hs.hash = rt.hashValue(spanId, f.depth, hs.hash, args[1]);
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(UNIT));
+            return handOk(rt, f, dst, nextPc, spanId, UNIT);
         }
         throw new IllegalStateException("unknown witness method: " + target);
     }
@@ -1549,11 +2148,11 @@ public final class KeelRt {
     }
     private static int binaryEq(KeelRt rt, Frame f, int positive, Object a, Object b, int dst, int nextPc, int spanId, boolean asKey) {
         boolean eq = rt.compareValue(spanId, f.depth, asKey, a, b);
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(Boolean.valueOf(eq == (positive != 0))));
+        return handOk(rt, f, dst, nextPc, spanId, Boolean.valueOf(eq == (positive != 0)));
     }
     public static int deferRun(KeelRt rt, Frame f, int dst, int nextPc, int spanId) {
         GuardEntry g = f.guards.pop();
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(g.cleanup.fnId, g.cleanup.caps, spanId, f.depth, new Cont(Cont.DISCARD)));
+        return handInvoke(rt, f, dst, nextPc, spanId, g.cleanup.fnId, g.cleanup.caps, f.depth, Cont.CONT_DISCARD);
     }
     public static int collectionOpCall(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         if (("map".equals(op) || "for_each".equals(op)) && args.length == 2) {
@@ -1562,140 +2161,509 @@ public final class KeelRt {
             KClosure cb = (KClosure) args[1];
             ArrayList<Object> mapped = "map".equals(op) ? new ArrayList<Object>() : null;
             IterState it = new IterState(recv, colVersion(recv), list.boxed(), cb, mapped);
-            return hand(rt, f, dst, nextPc, spanId, rt.advanceIter(f, it));
+            rt.advanceIter(f, it);
+            return handCtrl(f, dst, nextPc, spanId);
         }
         Object res = rt.collectionMember(spanId, f.depth, op, args);
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(res));
+        return handOk(rt, f, dst, nextPc, spanId, res);
     }
     public static int builderOpCall(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         Object res = rt.collectionMember(spanId, f.depth, op, args);
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(res));
+        return handOk(rt, f, dst, nextPc, spanId, res);
+    }
+    public static int mutexNew(KeelRt rt, Frame f, Object initVal, int dst, int nextPc, int spanId) {
+        return handOk(rt, f, dst, nextPc, spanId, new KMutex(initVal));
+    }
+    public static int mutexGet(KeelRt rt, Frame f, Object gObj, int dst, int nextPc, int spanId) {
+        return handOk(rt, f, dst, nextPc, spanId, ((KGuard) gObj).mutex.contents);
+    }
+    public static int mutexSet(KeelRt rt, Frame f, Object gObj, Object val, int dst, int nextPc, int spanId) {
+        ((KGuard) gObj).mutex.contents = val;
+        return handOk(rt, f, dst, nextPc, spanId, UNIT);
+    }
+    public static int mutexWithLock(KeelRt rt, Frame f, Object mObj, Object cbObj, int dst, int nextPc, int spanId) {
+        KMutex m = (KMutex) mObj;
+        if (m.poisoned) return handErr(rt, f, dst, nextPc, spanId, failure(spanId, "mutex poisoned"));
+        if (m.locked) return handErr(rt, f, dst, nextPc, spanId, failure(spanId, "mutex already locked"));
+        KClosure cb = (KClosure) cbObj;
+        if (!rt.bounded && f.depth < rt.maxDepth && rt.curStack != null) {
+            FuncInfo fi = rt.getFunc(cb.fnId);
+            if (fi != null && cb.caps.length + 1 == fi.paramSlots.length) {
+                m.locked = true;
+                Frame cf = rt.borrowFrame(cb.fnId, f.depth + 1, m.unlockCont, fi.slotCount, spanId);
+                int[] pslots = fi.paramSlots;
+                Object[] cslots = cf.slots;
+                int clen = cb.caps.length;
+                for (int i = 0; i < clen; i++) cslots[pslots[i]] = cb.caps[i];
+                cslots[pslots[clen]] = m.guard;
+                int st;
+                try {
+                    st = rt.dispatch.call(cb.fnId, rt, cf, 0);
+                } catch (GuestPanic gp) {
+                    if (cf.guards == null || cf.guards.isEmpty()) {
+                        m.locked = false;
+                        m.poisoned = true;
+                        rt.recycleFrame(cf);
+                        return handErr(rt, f, dst, nextPc, spanId, gp.failure);
+                    }
+                    f.dst = dst; f.pc = nextPc; f.spanId = spanId;
+                    rt.curStack.add(cf);
+                    rt.unwindFrame(cf, gp.failure);
+                    return ST_STEP;
+                }
+                if (st == ST_RETURN) {
+                    m.locked = false;
+                    Object res = rt.retVal;
+                    rt.recycleFrame(cf);
+                    return handOk(rt, f, dst, nextPc, spanId, res);
+                }
+                if (st == ST_ERR && (cf.guards == null || cf.guards.isEmpty())) {
+                    m.locked = false;
+                    m.poisoned = true;
+                    KFailure err = rt.errVal;
+                    rt.errVal = null;
+                    rt.recycleFrame(cf);
+                    return handErr(rt, f, dst, nextPc, spanId, err);
+                }
+                f.dst = dst; f.pc = nextPc; f.spanId = spanId;
+                rt.curStack.add(cf);
+                rt.stepToCtrlFields(st);
+                return ST_STEP;
+            }
+        }
+        m.locked = true;
+        return handInvoke(rt, f, dst, nextPc, spanId,
+            cb.fnId, concatArgs(cb.caps, m.guard), f.depth + 1, m.unlockCont);
     }
     public static int mutexOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
-        if ("new".equals(op)) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(new KMutex(args[0])));
-        if ("get".equals(op)) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(((KGuard) args[0]).mutex.contents));
-        if ("set".equals(op)) {
-            ((KGuard) args[0]).mutex.contents = args[1];
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(UNIT));
-        }
-        if ("with_lock".equals(op)) {
-            KMutex m = (KMutex) args[0];
-            if (m.poisoned) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptErr(failure(spanId, "mutex poisoned")));
-            if (m.locked) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptErr(failure(spanId, "mutex already locked")));
-            m.locked = true;
-            KGuard g = new KGuard(m);
-            KClosure cb = (KClosure) args[1];
-            return hand(rt, f, dst, nextPc, spanId,
-                Ctrl.invoke(cb.fnId, concatArgs(cb.caps, g), spanId, f.depth + 1, new Cont(Cont.UNLOCK, g)));
-        }
+        if ("new".equals(op)) return mutexNew(rt, f, args[0], dst, nextPc, spanId);
+        if ("get".equals(op)) return mutexGet(rt, f, args[0], dst, nextPc, spanId);
+        if ("set".equals(op)) return mutexSet(rt, f, args[0], args[1], dst, nextPc, spanId);
+        if ("with_lock".equals(op)) return mutexWithLock(rt, f, args[0], args[1], dst, nextPc, spanId);
         throw new IllegalStateException("unknown mutex op: " + op);
     }
+    public static int channelNew(KeelRt rt, Frame f, int dst, int nextPc, int spanId) {
+        return handOk(rt, f, dst, nextPc, spanId, new KChannel());
+    }
+    public static int channelSend(KeelRt rt, Frame f, Object chObj, Object val, int dst, int nextPc, int spanId) {
+        KChannel ch = (KChannel) chObj;
+        if (ch.closed) return handErr(rt, f, dst, nextPc, spanId, failure(spanId, "send on closed channel"));
+        if (!ch.readers.isEmpty()) {
+            int reader = ch.readers.pollFirst();
+            Fiber rf = rt.getFiber(reader);
+            rf.wokenVal = some(val);
+            rf.status = Fiber.WOKEN;
+            rt.enqueue(reader);
+        } else {
+            ch.msgs.addLast(val);
+        }
+        return handOk(rt, f, dst, nextPc, spanId, UNIT);
+    }
+    public static int channelRecv(KeelRt rt, Frame f, Object chObj, int dst, int nextPc, int spanId) {
+        KChannel ch = (KChannel) chObj;
+        if (!ch.msgs.isEmpty()) return handOk(rt, f, dst, nextPc, spanId, some(ch.msgs.pollFirst()));
+        if (ch.closed) return handOk(rt, f, dst, nextPc, spanId, OPT_NONE);
+        ch.readers.addLast(rt.currentFiber);
+        Fiber cf = rt.getFiber(rt.currentFiber);
+        cf.waitChan = ch;
+        rt.suspendFast(Fiber.RECEIVING);
+        return handParked(f, dst, nextPc, spanId);
+    }
+    public static int channelClose(KeelRt rt, Frame f, Object chObj, int dst, int nextPc, int spanId) {
+        KChannel ch = (KChannel) chObj;
+        ch.closed = true;
+        while (!ch.readers.isEmpty()) {
+            int reader = ch.readers.pollFirst();
+            Fiber rf = rt.getFiber(reader);
+            rf.wokenVal = OPT_NONE;
+            rf.status = Fiber.WOKEN;
+            rt.enqueue(reader);
+        }
+        return handOk(rt, f, dst, nextPc, spanId, UNIT);
+    }
     public static int channelOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
-        if ("new".equals(op)) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(new KChannel()));
-        KChannel ch = (KChannel) args[0];
-        if ("send".equals(op)) {
-            if (ch.closed) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptErr(failure(spanId, "send on closed channel")));
-            if (!ch.readers.isEmpty()) {
-                int reader = ch.readers.pollFirst().intValue();
-                Fiber rf = rt.fibers.get(Integer.valueOf(reader));
-                rf.wokenVal = some(args[1]);
-                rf.status = Fiber.WOKEN;
-                rt.enqueue(reader);
-            } else {
-                ch.msgs.addLast(args[1]);
-            }
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(UNIT));
-        }
-        if ("recv".equals(op)) {
-            if (!ch.msgs.isEmpty()) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(some(ch.msgs.pollFirst())));
-            if (ch.closed) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(none()));
-            ch.readers.addLast(Integer.valueOf(rt.currentFiber));
-            Fiber cf = rt.fibers.get(Integer.valueOf(rt.currentFiber));
-            cf.waitChan = ch;
-            return hand(rt, f, dst, nextPc, spanId, rt.suspend(Fiber.RECEIVING));
-        }
-        if ("close".equals(op)) {
-            ch.closed = true;
-            while (!ch.readers.isEmpty()) {
-                int reader = ch.readers.pollFirst().intValue();
-                Fiber rf = rt.fibers.get(Integer.valueOf(reader));
-                rf.wokenVal = none();
-                rf.status = Fiber.WOKEN;
-                rt.enqueue(reader);
-            }
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(UNIT));
-        }
+        if ("new".equals(op)) return channelNew(rt, f, dst, nextPc, spanId);
+        if ("send".equals(op)) return channelSend(rt, f, args[0], args[1], dst, nextPc, spanId);
+        if ("recv".equals(op)) return channelRecv(rt, f, args[0], dst, nextPc, spanId);
+        if ("close".equals(op)) return channelClose(rt, f, args[0], dst, nextPc, spanId);
         throw new IllegalStateException("unknown channel op: " + op);
     }
+    public static int taskJoin(KeelRt rt, Frame f, Object hObj, int dst, int nextPc, int spanId) {
+        KTask h = (KTask) hObj;
+        if (h.done) return handOk(rt, f, dst, nextPc, spanId, joined(h));
+        Fiber tf = rt.getFiber(h.id);
+        tf.waiters.addLast(rt.currentFiber);
+        Fiber cf = rt.getFiber(rt.currentFiber);
+        cf.joinTarget = h;
+        rt.suspendFast(Fiber.JOINING);
+        return handParked(f, dst, nextPc, spanId);
+    }
+    public static int taskCancel(KeelRt rt, Frame f, Object hObj, int dst, int nextPc, int spanId) {
+        KTask h = (KTask) hObj;
+        if (!h.done) rt.interrupt(h.id, failure(spanId, "cancelled"));
+        return handOk(rt, f, dst, nextPc, spanId, UNIT);
+    }
     public static int taskOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
-        KTask h = (KTask) args[0];
-        if ("join".equals(op)) {
-            if (h.done) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(joined(h)));
-            Fiber tf = rt.fibers.get(Integer.valueOf(h.id));
-            tf.waiters.addLast(Integer.valueOf(rt.currentFiber));
-            Fiber cf = rt.fibers.get(Integer.valueOf(rt.currentFiber));
-            cf.joinTarget = h;
-            return hand(rt, f, dst, nextPc, spanId, rt.suspend(Fiber.JOINING));
-        }
-        if ("cancel".equals(op)) {
-            if (!h.done) rt.interrupt(h.id, failure(spanId, "cancelled"));
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(UNIT));
-        }
+        if ("join".equals(op)) return taskJoin(rt, f, args[0], dst, nextPc, spanId);
+        if ("cancel".equals(op)) return taskCancel(rt, f, args[0], dst, nextPc, spanId);
         throw new IllegalStateException("unknown task op: " + op);
     }
     public static int asyncAwait(KeelRt rt, Frame f, Object val, int dst, int nextPc, int spanId) {
-        Fiber cf = rt.fibers.get(Integer.valueOf(rt.currentFiber));
+        Fiber cf = rt.getFiber(rt.currentFiber);
         cf.wokenVal = val;
-        return hand(rt, f, dst, nextPc, spanId, rt.suspend(Fiber.WOKEN));
+        rt.suspendFast(Fiber.WOKEN);
+        return handParked(f, dst, nextPc, spanId);
     }
     public static int asyncScope(KeelRt rt, Frame f, Object cbObj, int dst, int nextPc, int spanId) {
         KClosure cb = (KClosure) cbObj;
-        Fiber owner = rt.fibers.get(Integer.valueOf(rt.currentFiber));
+        Fiber owner = rt.getFiber(rt.currentFiber);
         int gid = rt.nextGroup++;
-        rt.groups.put(Integer.valueOf(gid), new Group(owner.group, spanId));
+        rt.putGroup(gid, new Group(owner.group, spanId));
         owner.group = gid;
-        FuncInfo fi = rt.funcs.get(Integer.valueOf(cb.fnId));
+        FuncInfo fi = rt.getFunc(cb.fnId);
         Object[] args = (fi != null && fi.paramSlots.length == cb.caps.length) ? cb.caps : concatArgs(cb.caps, new KScope(gid));
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.invoke(cb.fnId, args, spanId, f.depth + 1, new Cont(Cont.SCOPE_EXIT)));
+        return handInvoke(rt, f, dst, nextPc, spanId, cb.fnId, args, f.depth + 1, Cont.CONT_SCOPE_EXIT);
+    }
+    private KFailure runParChunk(KList list, KClosure cb, int start, int end, int spanId, int depth, Object[] out) {
+        FuncInfo fi = getFunc(cb.fnId);
+        int capsLen = cb.caps.length;
+        int[] pslots = fi.paramSlots;
+        Frame frame = new Frame(cb.fnId, depth, Cont.CONT_STORE, fi.slotCount, spanId);
+        Object[] fslots = frame.slots;
+        for (int c = 0; c < capsLen; c++) fslots[pslots[c]] = cb.caps[c];
+        int itemSlot = pslots[capsLen];
+        ArrayList<Frame> stk = null;
+        for (int i = start; i < end; i++) {
+            frame.pc = 0;
+            frame.dst = -1;
+            frame.spanId = spanId;
+            frame.guards = null;
+            fslots[itemSlot] = list.getObj(i);
+            int st;
+            try {
+                st = dispatch.call(cb.fnId, this, frame, 0);
+            } catch (GuestPanic gp) {
+                return gp.failure;
+            }
+            if (st == ST_RETURN) {
+                out[i] = retVal;
+            } else {
+                if (stk == null) stk = new ArrayList<Frame>(4);
+                else stk.clear();
+                stk.add(frame);
+                stepToCtrlFields(st);
+                int resKind = drive(stk);
+                Object resVal = ctrlVal;
+                KFailure resErr = ctrlErr;
+                ctrlVal = null;
+                ctrlErr = null;
+                if (resKind == CTRL_EXIT_OK) {
+                    out[i] = resVal;
+                } else if (resKind == CTRL_EXIT_ERR) {
+                    return resErr;
+                } else {
+                    throw new IllegalStateException("suspended pure callback");
+                }
+                frame = new Frame(cb.fnId, depth, Cont.CONT_STORE, fi.slotCount, spanId);
+                fslots = frame.slots;
+                for (int c = 0; c < capsLen; c++) fslots[pslots[c]] = cb.caps[c];
+            }
+        }
+        return null;
     }
     public static int parMap(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KList list = (KList) unwrapContents(listObj);
         KClosure cb = (KClosure) cbObj;
+        if (!rt.bounded && !(listObj instanceof KMutable) && (f.guards == null || f.guards.isEmpty())) {
+            int n = list.size();
+            if (n == 0) return handOk(rt, f, dst, nextPc, spanId, new KList(new ArrayList<Object>(0)));
+            Object[] out = new Object[n];
+            int procs = Runtime.getRuntime().availableProcessors();
+            int depth = f.depth + 1;
+            KFailure firstErr = null;
+            if (n >= 16 && procs > 1) {
+                int chunks = Math.min(procs, n / 4);
+                if (chunks < 2) chunks = 2;
+                ForkJoinPool pool = ForkJoinPool.commonPool();
+                @SuppressWarnings("unchecked")
+                ForkJoinTask<KFailure>[] tasks = (ForkJoinTask<KFailure>[]) new ForkJoinTask<?>[chunks - 1];
+                for (int c = 1; c < chunks; c++) {
+                    final int lo = (int) (((long) c * n) / chunks);
+                    final int hi = (int) (((long) (c + 1) * n) / chunks);
+                    tasks[c - 1] = pool.submit(new java.util.concurrent.Callable<KFailure>() {
+                        @Override public KFailure call() {
+                            KeelRt worker = new KeelRt(rt);
+                            return worker.runParChunk(list, cb, lo, hi, spanId, depth, out);
+                        }
+                    });
+                }
+                int hi0 = (int) ((long) n / chunks);
+                KeelRt worker0 = new KeelRt(rt);
+                firstErr = worker0.runParChunk(list, cb, 0, hi0, spanId, depth, out);
+                for (int c = 0; c < tasks.length; c++) {
+                    KFailure ce = tasks[c].join();
+                    if (firstErr == null && ce != null) firstErr = ce;
+                }
+            } else {
+                KeelRt worker = new KeelRt(rt);
+                firstErr = worker.runParChunk(list, cb, 0, n, spanId, depth, out);
+            }
+            if (firstErr != null) return handErr(rt, f, dst, nextPc, spanId, firstErr);
+            return handOk(rt, f, dst, nextPc, spanId, listMake(out));
+        }
         IterState it = new IterState(listObj, colVersion(listObj), list.boxed(), cb, new ArrayList<Object>());
-        return hand(rt, f, dst, nextPc, spanId, rt.advanceIter(f, it));
+        rt.advanceIter(f, it);
+        return handCtrl(f, dst, nextPc, spanId);
+    }
+    private Object runParReduceSeq(KList list, KClosure cb, int start, int len, int spanId, int depth) {
+        if (len == 1) return list.getObj(start);
+        int half = len / 2;
+        Object left = runParReduceSeq(list, cb, start, half, spanId, depth);
+        Object right = runParReduceSeq(list, cb, start + half, len - half, spanId, depth);
+        return applyPure2Fast(cb, left, right, spanId, depth);
+    }
+    private Object applyPure2Fast(KClosure cb, Object a, Object b, int spanId, int depth) {
+        FuncInfo fi = getFunc(cb.fnId);
+        int capsLen = cb.caps.length;
+        int[] pslots = fi.paramSlots;
+        Frame frame = borrowFrame(cb.fnId, depth, Cont.CONT_STORE, fi.slotCount, spanId);
+        Object[] fslots = frame.slots;
+        for (int c = 0; c < capsLen; c++) fslots[pslots[c]] = cb.caps[c];
+        fslots[pslots[capsLen]] = a;
+        fslots[pslots[capsLen + 1]] = b;
+        int st = dispatch.call(cb.fnId, this, frame, 0);
+        if (st == ST_RETURN) {
+            Object rv = retVal;
+            recycleFrame(frame);
+            return rv;
+        }
+        ArrayList<Frame> stk = new ArrayList<Frame>(4);
+        stk.add(frame);
+        stepToCtrlFields(st);
+        int resKind = drive(stk);
+        Object resVal = ctrlVal;
+        KFailure resErr = ctrlErr;
+        ctrlVal = null;
+        ctrlErr = null;
+        if (resKind == CTRL_EXIT_OK) return resVal;
+        if (resKind == CTRL_EXIT_ERR) throw new GuestPanic(resErr);
+        throw new IllegalStateException("suspended pure callback");
+    }
+    @SuppressWarnings("serial")
+    private static final class ParReduceTask extends RecursiveTask<Object> {
+        final transient KeelRt root;
+        final transient KList list;
+        final transient KClosure cb;
+        final int start;
+        final int len;
+        final int spanId;
+        final int depth;
+        ParReduceTask(KeelRt root, KList list, KClosure cb, int start, int len, int spanId, int depth) {
+            this.root = root; this.list = list; this.cb = cb;
+            this.start = start; this.len = len; this.spanId = spanId; this.depth = depth;
+        }
+        @Override protected Object compute() {
+            if (len < 32) {
+                return new KeelRt(root).runParReduceSeq(list, cb, start, len, spanId, depth);
+            }
+            int half = len / 2;
+            ParReduceTask rightTask = new ParReduceTask(root, list, cb, start + half, len - half, spanId, depth);
+            rightTask.fork();
+            Object leftVal;
+            GuestPanic leftErr = null;
+            try {
+                leftVal = new ParReduceTask(root, list, cb, start, half, spanId, depth).compute();
+            } catch (GuestPanic gp) {
+                leftVal = null;
+                leftErr = gp;
+            }
+            Object rightVal;
+            try {
+                rightVal = rightTask.join();
+            } catch (GuestPanic gp) {
+                if (leftErr != null) throw leftErr;
+                throw gp;
+            }
+            if (leftErr != null) throw leftErr;
+            return new KeelRt(root).applyPure2Fast(cb, leftVal, rightVal, spanId, depth);
+        }
     }
     public static int parReduce(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KList list = (KList) unwrapContents(listObj);
-        ArrayList<Object> items = list.boxed();
-        if (items.isEmpty()) return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(none()));
         KClosure cb = (KClosure) cbObj;
+        if (!rt.bounded && !(listObj instanceof KMutable) && (f.guards == null || f.guards.isEmpty())) {
+            int n = list.size();
+            if (n == 0) return handOk(rt, f, dst, nextPc, spanId, OPT_NONE);
+            if (n == 1) return handOk(rt, f, dst, nextPc, spanId, some(list.getObj(0)));
+            int depth = f.depth + 1;
+            try {
+                Object val;
+                if (n >= 32 && Runtime.getRuntime().availableProcessors() > 1) {
+                    val = ForkJoinPool.commonPool().invoke(new ParReduceTask(rt, list, cb, 0, n, spanId, depth));
+                } else {
+                    val = new KeelRt(rt).runParReduceSeq(list, cb, 0, n, spanId, depth);
+                }
+                return handOk(rt, f, dst, nextPc, spanId, some(val));
+            } catch (GuestPanic gp) {
+                return handErr(rt, f, dst, nextPc, spanId, gp.failure);
+            }
+        }
+        ArrayList<Object> items = list.boxed();
+        if (items.isEmpty()) return handOk(rt, f, dst, nextPc, spanId, OPT_NONE);
         ReduceState rs = new ReduceState(items, cb);
-        return hand(rt, f, dst, nextPc, spanId, rt.reduceStep(f, rs, 0, items.size()));
+        rt.reduceStep(f, rs, 0, items.size());
+        return handCtrl(f, dst, nextPc, spanId);
+    }
+    private void wakeParkedNetWaiters(long handle) {
+        Selector sel = netSelector;
+        if (sel == null) return;
+        Closeable c = io.getNet(handle);
+        if (!(c instanceof SelectableChannel)) return;
+        SelectionKey key = ((SelectableChannel) c).keyFor(sel);
+        if (key == null) return;
+        NetWaiter w = (NetWaiter) key.attachment();
+        if (w != null) {
+            if (w.inFid >= 0) {
+                int fid = w.inFid;
+                int gen = w.inGen;
+                w.inFid = -1;
+                w.inOp = 0;
+                wakeIoFiber(fid, gen, err("closed"));
+            }
+            if (w.outFid >= 0) {
+                int fid = w.outFid;
+                int gen = w.outGen;
+                w.outFid = -1;
+                w.writeBuf = null;
+                wakeIoFiber(fid, gen, err("closed"));
+            }
+        }
+        key.cancel();
     }
     public static int ioOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         if (rt.bounded) {
             rt.fatal = failure(spanId, "IO operation io." + op + " is not allowed in constant evaluation");
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.exitErr(rt.fatal));
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
+        }
+        if ("net_close".equals(op) && args.length >= 1) {
+            rt.wakeParkedNetWaiters(((Long) args[0]).longValue());
         }
         Object res = rt.io.ioOp(rt, spanId, op, args);
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(res));
+        return handOk(rt, f, dst, nextPc, spanId, res);
     }
-    public static int asyncIoOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
+    public static int asyncSleepMs(KeelRt rt, Frame f, Object msObj, int dst, int nextPc, int spanId) {
         if (rt.bounded) {
-            rt.fatal = failure(spanId, "async IO operation net." + op + " is not allowed in constant evaluation");
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.exitErr(rt.fatal));
+            rt.fatal = failure(spanId, "async IO operation net.sleep_ms is not allowed in constant evaluation");
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
         }
-        Fiber cf = rt.fibers.get(Integer.valueOf(rt.currentFiber));
+        Fiber cf = rt.getFiber(rt.currentFiber);
         if (cf.pending != null) {
             KFailure p = cf.pending;
             cf.pending = null;
-            return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptErr(p));
+            return handErr(rt, f, dst, nextPc, spanId, p);
         }
-        if ("sleep_ms".equals(op) && ((Long) args[0]).longValue() == 0L) {
+        final long ms = ((Long) msObj).longValue();
+        if (ms <= 0L) {
             cf.wokenVal = ok(UNIT);
-            return hand(rt, f, dst, nextPc, spanId, rt.suspend(Fiber.WOKEN));
+            rt.suspendFast(Fiber.WOKEN);
+            return handParked(f, dst, nextPc, spanId);
         }
-        return hand(rt, f, dst, nextPc, spanId, Ctrl.acceptOk(err("unsupported")));
+        final int fid = rt.currentFiber;
+        cf.generation++;
+        final int gen = cf.generation;
+        cf.ioKey = null;
+        cf.ioOp = 0;
+        cf.status = Fiber.IO_WAITING;
+        rt.ioWaitingCount++;
+        cf.timerThread = startTimerThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Thread.sleep(ms);
+                    rt.postTimerDone(fid, gen);
+                } catch (InterruptedException ignored) {}
+            }
+        });
+        return handParked(f, dst, nextPc, spanId);
+    }
+    public static int asyncTcpRead(KeelRt rt, Frame f, Object handleObj, Object maxObj, int dst, int nextPc, int spanId) {
+        if (rt.bounded) {
+            rt.fatal = failure(spanId, "async IO operation net.tcp_read is not allowed in constant evaluation");
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
+        }
+        Fiber cf = rt.getFiber(rt.currentFiber);
+        if (cf.pending != null) {
+            KFailure p = cf.pending;
+            cf.pending = null;
+            return handErr(rt, f, dst, nextPc, spanId, p);
+        }
+        Closeable c = rt.io.getNet(((Long) handleObj).longValue());
+        if (!(c instanceof SocketChannel)) return handOk(rt, f, dst, nextPc, spanId, err("invalid handle"));
+        SocketChannel sc = (SocketChannel) c;
+        long maxBytes = ((Long) maxObj).longValue();
+        Object res = rt.io.netTryRead(sc, maxBytes);
+        if (res != null) return handOk(rt, f, dst, nextPc, spanId, res);
+        return rt.parkNetIo(f, dst, nextPc, spanId, sc, SelectionKey.OP_READ, maxBytes, null);
+    }
+    public static int asyncTcpWrite(KeelRt rt, Frame f, Object handleObj, Object dataObj, int dst, int nextPc, int spanId) {
+        if (rt.bounded) {
+            rt.fatal = failure(spanId, "async IO operation net.tcp_write is not allowed in constant evaluation");
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
+        }
+        Fiber cf = rt.getFiber(rt.currentFiber);
+        if (cf.pending != null) {
+            KFailure p = cf.pending;
+            cf.pending = null;
+            return handErr(rt, f, dst, nextPc, spanId, p);
+        }
+        Closeable c = rt.io.getNet(((Long) handleObj).longValue());
+        if (!(c instanceof SocketChannel)) return handOk(rt, f, dst, nextPc, spanId, err("invalid handle"));
+        SocketChannel sc = (SocketChannel) c;
+        KBytes data = (KBytes) unwrapContents(dataObj);
+        Object res = rt.io.netTryWrite(sc, data);
+        if (res != null) return handOk(rt, f, dst, nextPc, spanId, res);
+        return rt.parkNetIo(f, dst, nextPc, spanId, sc, SelectionKey.OP_WRITE, 0L, data);
+    }
+    public static int asyncIoOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
+        if ("sleep_ms".equals(op)) return asyncSleepMs(rt, f, args[0], dst, nextPc, spanId);
+        if ("tcp_read".equals(op)) return asyncTcpRead(rt, f, args[0], args[1], dst, nextPc, spanId);
+        if ("tcp_write".equals(op)) return asyncTcpWrite(rt, f, args[0], args[1], dst, nextPc, spanId);
+        if (rt.bounded) {
+            rt.fatal = failure(spanId, "async IO operation net." + op + " is not allowed in constant evaluation");
+            rt.setCtrlExitErr(rt.fatal);
+            return handCtrl(f, dst, nextPc, spanId);
+        }
+        Fiber cf = rt.getFiber(rt.currentFiber);
+        if (cf.pending != null) {
+            KFailure p = cf.pending;
+            cf.pending = null;
+            return handErr(rt, f, dst, nextPc, spanId, p);
+        }
+        if ("tcp_listen".equals(op)) {
+            String host = (String) args[0];
+            int port = (int) ((Long) args[1]).longValue();
+            return handOk(rt, f, dst, nextPc, spanId, rt.io.netListen(host, port));
+        }
+        if ("tcp_accept".equals(op)) {
+            Closeable c = rt.io.getNet(((Long) args[0]).longValue());
+            if (!(c instanceof ServerSocketChannel)) return handOk(rt, f, dst, nextPc, spanId, err("invalid handle"));
+            ServerSocketChannel ssc = (ServerSocketChannel) c;
+            Object res = rt.io.netTryAccept(ssc);
+            if (res != null) return handOk(rt, f, dst, nextPc, spanId, res);
+            return rt.parkNetIo(f, dst, nextPc, spanId, ssc, SelectionKey.OP_ACCEPT, 0L, null);
+        }
+        if ("tcp_connect".equals(op)) {
+            String host = (String) args[0];
+            int port = (int) ((Long) args[1]).longValue();
+            SocketChannel[] pending = new SocketChannel[1];
+            Object res = rt.io.netTryConnect(host, port, pending);
+            if (res != null) return handOk(rt, f, dst, nextPc, spanId, res);
+            return rt.parkNetIo(f, dst, nextPc, spanId, pending[0], SelectionKey.OP_CONNECT, 0L, null);
+        }
+        return handOk(rt, f, dst, nextPc, spanId, err("unsupported"));
     }
 
     // ---- Synchronous helpers called directly by emitted bytecode ----
@@ -1828,7 +2796,7 @@ public final class KeelRt {
         return new KRecord(old.owner, old.fieldNames, nf);
     }
     public static Object variant(String owner, String tag, Object[] args) {
-        return new KVariant(owner, tag, args);
+        return KVariant.ofArr(owner, tag, args);
     }
     public static Object tagIs(Object v, String tag) {
         String vt = ((KVariant) v).tag;
@@ -1927,21 +2895,21 @@ public final class KeelRt {
     public static Object cellSet(Object c, Object v) { ((KCell) c).value = v; return UNIT; }
     public static Object closureMake(int fnId, Object[] caps) { return new KClosure(fnId, caps); }
     public static Object evidenceMake(String name, Object[] deps) { return new KEvidence(name, deps); }
-    public static Object deferPush(Frame f, Object cb) { f.guards.push(new GuardEntry((KClosure) cb, -1, -1)); return UNIT; }
-    public static Object recoverEnter(Frame f, int handlerPc, int handlerParamSlot) { f.guards.push(new GuardEntry(null, handlerPc, handlerParamSlot)); return UNIT; }
+    public static Object deferPush(Frame f, Object cb) { f.ensureGuards().push(new GuardEntry((KClosure) cb, -1, -1)); return UNIT; }
+    public static Object recoverEnter(Frame f, int handlerPc, int handlerParamSlot) { f.ensureGuards().push(new GuardEntry(null, handlerPc, handlerParamSlot)); return UNIT; }
     public static Object recoverExit(Frame f) { f.guards.pop(); return UNIT; }
     public static Object trace(KeelRt rt, Object msg) { rt.traceLog.add((String) msg); return UNIT; }
     public static Object refEq(Object a, Object b) { return Boolean.valueOf(a == b); }
     public static Object asyncSpawn(KeelRt rt, int spanId, Object cbObj) {
         KClosure cb = (KClosure) cbObj;
         int id = rt.nextFiber++;
-        int gid = rt.fibers.get(Integer.valueOf(rt.currentFiber)).group;
+        int gid = rt.getFiber(rt.currentFiber).group;
         KTask handle = new KTask(id);
         Fiber f = new Fiber(handle, Fiber.FRESH, gid);
         f.freshCb = cb;
         f.freshSpan = spanId;
-        rt.fibers.put(Integer.valueOf(id), f);
-        rt.groups.get(Integer.valueOf(gid)).children.add(Integer.valueOf(id));
+        rt.putFiber(id, f);
+        rt.getGroup(gid).children.add(Integer.valueOf(id));
         rt.enqueue(id);
         return handle;
     }
@@ -2605,9 +3573,7 @@ public final class KeelRt {
         if (a instanceof String && b instanceof String) return ((String) a).equals(b);
         if (a instanceof KBytes && b instanceof KBytes) {
             KBytes x = (KBytes) a; KBytes y = (KBytes) b;
-            if (x.len != y.len) return false;
-            for (int i = 0; i < x.len; i++) if (x.data[x.start + i] != y.data[y.start + i]) return false;
-            return true;
+            return Arrays.equals(x.data, x.start, x.start + x.len, y.data, y.start, y.start + y.len);
         }
         if (a instanceof KSimd && b instanceof KSimd) {
             KSimd x = (KSimd) a; KSimd y = (KSimd) b;
@@ -2646,12 +3612,20 @@ public final class KeelRt {
         if (a instanceof KMap && b instanceof KMap) return tablesEq(spanId, depth, asKey, true, ((KMap) a).table, ((KMap) b).table);
         if (a instanceof KVariant && b instanceof KVariant) {
             KVariant x = (KVariant) a; KVariant y = (KVariant) b;
+            if (x == y && !asKey && x.arity == 0) return true;
             if (!x.owner.equals(y.owner)) return false;
             if (asKey && !"Option".equals(x.owner) && !"Result".equals(x.owner)) {
                 int fnId = funcByName.get(x.owner + ".eq").intValue();
                 return ((Boolean) applyPure(spanId, depth, new KClosure(fnId, EMPTY_OBJS), new Object[] { a, b })).booleanValue();
             }
             if (!x.tag.equals(y.tag) || x.arity != y.arity) return false;
+            if (x instanceof KVar1J && y instanceof KVar1J) return ((KVar1J) x).p0 == ((KVar1J) y).p0;
+            if (x instanceof KVarOOJ && y instanceof KVarOOJ) {
+                KVarOOJ ox = (KVarOOJ) x; KVarOOJ oy = (KVarOOJ) y;
+                return ox.p2 == oy.p2
+                    && compareValue(spanId, depth, asKey, ox.a0, oy.a0)
+                    && compareValue(spanId, depth, asKey, ox.a1, oy.a1);
+            }
             for (int i = 0; i < x.arity; i++) if (!compareValue(spanId, depth, asKey, x.getObj(i), y.getObj(i))) return false;
             return true;
         }
@@ -2744,12 +3718,7 @@ public final class KeelRt {
             long off = ((Long) args[1]).longValue();
             if (off < 0L || off > (long) bs.len || ((long) bs.len - off) < 16L) panicAt(spanId, "index out of bounds");
             int base = bs.start + (int) off;
-            long lo = 0L, hi = 0L;
-            for (int i = 0; i < 8; i++) {
-                lo |= ((long) (bs.data[base + i] & 0xff)) << (i * 8);
-                hi |= ((long) (bs.data[base + 8 + i] & 0xff)) << (i * 8);
-            }
-            return new KSimd(kind, lo, hi);
+            return new KSimd(kind, (long) LE_LONG.get(bs.data, base), (long) LE_LONG.get(bs.data, base + 8));
         }
         if ("from_bits".equals(method)) {
             KSimd s = (KSimd) args[0];
@@ -3178,7 +4147,10 @@ public final class KeelRt {
 
     // ---- Wave 2 & Wave 3 unboxed JVM fast-path helpers ----
     public static int canRunFast(KeelRt rt, Frame f) {
-        return (!rt.bounded && rt.maxDepth > 260 && f.guards.isEmpty() && f.depth < 256) ? 1 : 0;
+        return (!rt.bounded && rt.maxDepth > 260 && (f.guards == null || f.guards.isEmpty()) && f.depth < 256) ? 1 : 0;
+    }
+    public static int canCallDirectFast(KeelRt rt, Frame f) {
+        return (!rt.bounded && rt.maxDepth > 260 && f.depth < 255) ? 1 : 0;
     }
     public static int frameDepth(Frame f) { return f.depth; }
     public static void checkDepth(KeelRt rt, int depth, int spanId) {
@@ -3186,9 +4158,14 @@ public final class KeelRt {
     }
     public static Object callSyncBridge(KeelRt rt, int fnId, Object[] args, int spanId, int depth) {
         ArrayList<Frame> stack = new ArrayList<Frame>();
-        Ctrl res = rt.drive(stack, Ctrl.invoke(fnId, args, spanId, depth, new Cont(Cont.STORE)));
-        if (res.kind == Ctrl.EXIT_OK) return res.val;
-        if (res.kind == Ctrl.EXIT_ERR) throw new GuestPanic(res.err);
+        rt.setCtrlInvoke(fnId, args, spanId, depth, Cont.CONT_STORE);
+        int resKind = rt.drive(stack);
+        Object resVal = rt.ctrlVal;
+        KFailure resErr = rt.ctrlErr;
+        rt.ctrlVal = null;
+        rt.ctrlErr = null;
+        if (resKind == CTRL_EXIT_OK) return resVal;
+        if (resKind == CTRL_EXIT_ERR) throw new GuestPanic(resErr);
         throw new IllegalStateException("suspended sync call");
     }
     public static Object callIndirectSync(KeelRt rt, Object cloObj, Object[] extraArgs, int spanId, int depth) {
@@ -3260,10 +4237,14 @@ public final class KeelRt {
         return a / b;
     }
     public static long divI64(long a, long b, int spanId) {
-        return (b > 0L || b < -1L) ? (a / b) : divSlow(a, b, spanId);
+        if (b > 0L) {
+            return (((a | b) >>> 31) == 0L) ? (long) ((int) a / (int) b) : (a / b);
+        }
+        return b < -1L ? (a / b) : divSlow(a, b, spanId);
     }
     public static long remI64(long a, long b, int spanId) {
         if (b == 0L) panicDivZero(spanId);
+        if (((a | b) >>> 31) == 0L) return (long) ((int) a % (int) b);
         return a % b;
     }
     public static long negI64(long a, int spanId) {
@@ -3504,10 +4485,150 @@ public final class KeelRt {
         int m = (int) ((idx >> 63) | (((long) (limit - 1) - idx) >> 63));
         return ((int) idx & ~m) | (limit & m);
     }
+    public static Object variant0Key(String owner, String tag, String key) {
+        KVariant v = ZERO_VARIANTS.get(key);
+        if (v != null) return v;
+        KVariant nv = new KVar0(owner, tag);
+        if (ZERO_VARIANTS.size() < ZERO_VARIANT_CACHE_MAX) {
+            KVariant prev = ZERO_VARIANTS.putIfAbsent(key, nv);
+            if (prev != null) return prev;
+        }
+        return nv;
+    }
     public static Object variant0(String owner, String tag) {
         if ("Option".equals(owner) && "None".equals(tag)) return OPT_NONE;
-        return KVariant.of0(owner, tag);
+        return variant0Key(owner, tag, owner + "\0" + tag);
     }
+
+    // ---- Wave 4: local non-escaping KList fast paths (zero KMutable / zero version++) ----
+    public static KList localListNewI64() { return KList.newI64(8); }
+    public static KList localListNewF64() { return KList.newF64(8); }
+    public static long klistI64Get(KList l, long idx, int spanId) {
+        if (idx < 0L || idx >= (long) l.len) panicOob(spanId);
+        return l.i64[(int) idx];
+    }
+    public static void klistI64Set(KList l, long idx, long val, int spanId) {
+        if (idx < 0L || idx >= (long) l.len) panicOob(spanId);
+        l.i64[(int) idx] = val;
+    }
+    public static void klistI64Add(KList l, long val) { l.pushI64(val); }
+    public static long klistI64Len(KList l) { return (long) l.len; }
+    public static long klistI64PopUnchecked(KList l) { return l.i64[--l.len]; }
+    public static double klistF64Get(KList l, long idx, int spanId) {
+        if (idx < 0L || idx >= (long) l.len) panicOob(spanId);
+        return l.f64[(int) idx];
+    }
+    public static void klistF64Set(KList l, long idx, double val, int spanId) {
+        if (idx < 0L || idx >= (long) l.len) panicOob(spanId);
+        l.f64[(int) idx] = val;
+    }
+    public static void klistF64Add(KList l, double val) { l.pushF64(val); }
+    public static long klistF64Len(KList l) { return (long) l.len; }
+    public static double klistF64PopUnchecked(KList l) { return l.f64[--l.len]; }
+    public static Object klistCopy(KList l) { return l.copy(); }
+    public static Object klistPopObj(KList l) {
+        if (l.kind == KList.KIND_I64) return l.len == 0 ? OPT_NONE : someI64(l.i64[--l.len]);
+        if (l.kind == KList.KIND_F64) return l.len == 0 ? OPT_NONE : someF64(l.f64[--l.len]);
+        Object last = l.popObj();
+        return last == null ? OPT_NONE : some(last);
+    }
+    public static Object klistGetOptObj(KList l, long idx) {
+        if (idx < 0L || idx >= (long) l.size()) return OPT_NONE;
+        if (l.kind == KList.KIND_I64) return someI64(l.i64[(int) idx]);
+        if (l.kind == KList.KIND_F64) return someF64(l.f64[(int) idx]);
+        return some(l.getObj((int) idx));
+    }
+    public static int klistHasIdx(KList l, long idx) {
+        return (idx >= 0L && idx < (long) l.len) ? 1 : 0;
+    }
+    public static int klistNonEmpty(KList l) {
+        return l.len > 0 ? 1 : 0;
+    }
+
+    // ---- Wave 4: Option-allocation-free list.get / mutlist.pop helpers ----
+    public static Object listGetOrNull(Object recv, long idx) {
+        KList l = (recv instanceof KList) ? (KList) recv : (KList) unwrapContents(recv);
+        if (l.kind == KList.KIND_OBJ) {
+            ArrayList<Object> xs = l.items;
+            if (idx < 0L || idx >= (long) xs.size()) return null;
+            return xs.get((int) idx);
+        }
+        if (idx < 0L || idx >= (long) l.len) return null;
+        return l.getObj((int) idx);
+    }
+    public static Object mutListPopOrNull(Object recv) {
+        KList l = (KList) unwrapContents(recv);
+        Object last = l.popObj();
+        if (last != null) bumpVersion(recv);
+        return last;
+    }
+    public static int listHasIdx(Object recv, long idx) {
+        KList l = (recv instanceof KList) ? (KList) recv : (KList) unwrapContents(recv);
+        return (idx >= 0L && idx < (long) l.size()) ? 1 : 0;
+    }
+    public static int mutListNonEmpty(Object recv) {
+        KList l = (KList) unwrapContents(recv);
+        return l.size() > 0 ? 1 : 0;
+    }
+    public static long mutListPopUncheckedI64(Object recv) {
+        KMutable m = (KMutable) recv;
+        KList l = (KList) m.content;
+        m.version++;
+        if (l.kind == KList.KIND_I64) return l.i64[--l.len];
+        return ((Long) l.popObj()).longValue();
+    }
+
+    // ---- Wave 4: scalarized 2-lane SIMD helpers (exact eval_simd.keel parity) ----
+    public static double simdSqrtF64(double d) {
+        long bits = Double.doubleToRawLongBits(d);
+        if ((bits & EXP_MASK) == EXP_MASK) {
+            if ((bits & FRAC_MASK) != 0L || bits < 0L) return Double.longBitsToDouble(QNAN_BITS);
+            return d;
+        }
+        if ((bits & SIGN_MASK) == 0L) return d;
+        if (bits < 0L) return Double.longBitsToDouble(QNAN_BITS);
+        return Math.sqrt(d);
+    }
+    public static double simdMinF64(double a, double b) {
+        if (a != a || b != b) return Double.longBitsToDouble(QNAN_BITS);
+        if (a == 0.0 && b == 0.0) {
+            return (Double.doubleToRawLongBits(a) < 0L || Double.doubleToRawLongBits(b) < 0L) ? -0.0 : 0.0;
+        }
+        return a < b ? a : b;
+    }
+    public static double simdMaxF64(double a, double b) {
+        if (a != a || b != b) return Double.longBitsToDouble(QNAN_BITS);
+        if (a == 0.0 && b == 0.0) {
+            return (Double.doubleToRawLongBits(a) >= 0L || Double.doubleToRawLongBits(b) >= 0L) ? 0.0 : -0.0;
+        }
+        return a > b ? a : b;
+    }
+    public static double simdAbsF64(double a) {
+        return Double.longBitsToDouble(Double.doubleToRawLongBits(a) & SIGN_MASK);
+    }
+    public static long simdSelectI64(long lo, long hi, long idx) {
+        return (idx & 1L) == 0L ? lo : hi;
+    }
+    public static double simdSelectF64(double lo, double hi, long idx) {
+        return (idx & 1L) == 0L ? lo : hi;
+    }
+    public static long simdLoadLoI64(Object recv, long off, int spanId) {
+        KBytes bs = asView(recv);
+        if (off < 0L || off > (long) bs.len || ((long) bs.len - off) < 16L) panicOob(spanId);
+        return (long) LE_LONG.get(bs.data, bs.start + (int) off);
+    }
+    public static long simdLoadHiI64(Object recv, long off) {
+        KBytes bs = asView(recv);
+        return (long) LE_LONG.get(bs.data, bs.start + (int) off + 8);
+    }
+    public static Object simdPackI64x2(long lo, long hi) { return new KSimd(2, lo, hi); }
+    public static Object simdPackF64x2(double lo, double hi) {
+        return new KSimd(3, Double.doubleToRawLongBits(lo), Double.doubleToRawLongBits(hi));
+    }
+    public static long simdUnpackLoI64(Object v) { return ((KSimd) v).lo; }
+    public static long simdUnpackHiI64(Object v) { return ((KSimd) v).hi; }
+    public static double simdUnpackLoF64(Object v) { return Double.longBitsToDouble(((KSimd) v).lo); }
+    public static double simdUnpackHiF64(Object v) { return Double.longBitsToDouble(((KSimd) v).hi); }
     public static Object variant1(String owner, String tag, Object a0) {
         return KVariant.of1(owner, tag, a0);
     }
