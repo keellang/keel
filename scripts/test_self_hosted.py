@@ -2516,13 +2516,24 @@ def suite_plugins_and_parallel(keel):
         d1 = run_cmd([keel, "hello", "a", "b"], env=env)
         assert d1.stdout.decode("utf-8").strip() == "hello:1.2.0:a,b"
         assert "hello-err" in d1.stderr.decode("utf-8")
+        pkg_root = os.path.join(tmp, "pkg")
+        pkg_bin = os.path.join(pkg_root, "bin")
+        os.makedirs(pkg_bin, exist_ok=True)
+        staged_keel = os.path.join(pkg_bin, "keel" + EXE_EXT)
+        shutil.copy2(keel, staged_keel)
+        if not IS_WIN:
+            os.chmod(staged_keel, 0o755)
+        shutil.copytree(os.path.join(REPO, "std"), os.path.join(pkg_root, "std"))
+        shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(pkg_root, "runtime", "native"))
         env_unset = make_env({"KEEL_HOME": kh})
         env_unset.pop("KEEL_STD_DIR", None)
         env_unset.pop("KEEL_RUNTIME_DIR", None)
-        de = run_cmd([keel, "hello", "env"], env=env_unset).stdout.decode("utf-8").strip()
+        de = run_cmd([staged_keel, "hello", "env"], env=env_unset, cwd=tmp).stdout.decode("utf-8").strip()
         sd_val, rd_val = de.split("|", 1)
         assert sd_val and os.path.isfile(os.path.join(sd_val, "keel.toml")), f"missing injected KEEL_STD_DIR: {de!r}"
         assert rd_val and os.path.isdir(rd_val), f"missing injected KEEL_RUNTIME_DIR: {de!r}"
+        assert os.path.realpath(sd_val) == os.path.realpath(os.path.join(pkg_root, "std")), f"wrong KEEL_STD_DIR: {sd_val!r}"
+        assert os.path.realpath(rd_val) == os.path.realpath(os.path.join(pkg_root, "runtime", "native")), f"wrong KEEL_RUNTIME_DIR: {rd_val!r}"
         d2 = run_cmd([keel, "hello", "exit7"], env=env, check=False)
         assert d2.returncode == 7
         run_cmd([keel, "uninstall", "hello"], env=env)
