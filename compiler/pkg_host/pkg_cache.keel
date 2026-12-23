@@ -97,8 +97,29 @@ pub fn resolve_cache_root() -> Result[String, diag.Diag] / IO {
 
 pub fn bare_repo_dir(root: String, url: String) -> String / {} = join(root, "repos/${git.url_digest(url)}")
 
+fn has_prefix(s: String, prefix: String) -> Bool / {} =
+  s.byte_len() >= prefix.byte_len() && s.bytes()[0..<prefix.byte_len()] == prefix.bytes()
+
 pub fn commit_tree_dir(root: String, url: String, commit: String) -> String / {} =
   join(root, "trees/${git.url_digest(url)}/${commit}")
+
+fn hex_prefix(digest: String, n: Int) -> String / {} {
+  let b = digest.bytes()
+  if b.len > n { text.decode(b[0..<n]) } else { digest }
+}
+
+pub fn subdir_tree_dir(root: String, url: String, commit: String, subdir: String) -> String / {} =
+  if subdir == "" || subdir == "." { commit_tree_dir(root, url, commit) }
+  else { join(root, "s/${hex_prefix(git.url_digest(url), 24)}/${commit}/${hex_prefix(blake256.hash_string(subdir), 16)}") }
+
+pub fn cached_subdir_root(root: String, url: String, commit: String, subdir: String) -> String / IO {
+  let sub_dir = subdir_tree_dir(root, url, commit, subdir)
+  if subdir != "" && subdir != "." && !is_real_dir(sub_dir) {
+    let full = commit_tree_dir(root, url, commit)
+    if is_real_dir(full) { return full }
+  }
+  sub_dir
+}
 
 pub fn isolated_home_dir(root: String) -> Result[String, diag.Diag] / IO {
   let home = join(root, "empty_home")
@@ -141,45 +162,53 @@ fn create_unique_staging_dir(tmp: String, prefix: String) -> Result[String, diag
 }
 
 fn stage_tree(policy: git.Policy, home: String, bare: String, commit: String, entries: List[git.TreeEntry],
-              staging: String, target: String) -> Result[Unit, diag.Diag] / IO {
+              subdir: String, staging: String, target: String) -> Result[Unit, diag.Diag] / IO {
   let staging_real = match io.realpath(staging) {
     .Ok(abs) => abs,
     .Err(msg) => return .Err(integrity("failed to resolve staging dir ${staging}: ${msg}"))
   }
+  let prefix = if subdir == "" || subdir == "." { "" } else { subdir.concat("/") }
+  let mut matched = 0
   let mut total = 0
   let mut i = 0
   while i < entries.len {
     let entry = entries[i]
-    let data = git.read_blob(policy, home, bare, entry.te_oid)?
-    total = total + data.len
-    if total > git.max_total_tree_bytes {
-      return .Err(integrity("materialized tree ${commit} exceeds 64 MiB limit"))
-    }
-    let dst = join(staging, entry.te_path)
-    mkdir_p(paths.parent(dst))?
-    check_no_symlink_components(staging, entry.te_path)?
-    match io.create_file_excl(dst, data) {
-      .Ok(_) => (),
-      .Err(msg) => return .Err(integrity("failed to create cached file ${dst}: ${msg}"))
-    }
-    // Exclusive creation uses 0666 & ~umask. Apply the Git execute bits before publication.
-    if entry.te_exec && io.platform().0 != "windows" {
-      match io.metadata(dst) {
-        .Ok(("file", _)) => (),
-        _ => return .Err(integrity("cached file is not a regular file: ${dst}"))
+    if prefix == "" || has_prefix(entry.te_path, prefix) {
+      matched = matched + 1
+      let data = git.read_blob(policy, home, bare, entry.te_oid)?
+      total = total + data.len
+      if total > git.max_total_tree_bytes {
+        return .Err(integrity("materialized tree ${commit} exceeds 64 MiB limit"))
       }
-      let file = match io.realpath(dst) {
-        .Ok(abs) => abs, .Err(msg) => return .Err(integrity("failed to resolve ${dst}: ${msg}"))
+      let dst = join(staging, entry.te_path)
+      mkdir_p(paths.parent(dst))?
+      check_no_symlink_components(staging, entry.te_path)?
+      match io.create_file_excl(dst, data) {
+        .Ok(_) => (),
+        .Err(msg) => return .Err(integrity("failed to create cached file ${dst}: ${msg}"))
       }
-      if !path_within(staging_real, file) {
-        return .Err(integrity("cached file escaped staging directory: ${dst}"))
-      }
-      match io.run("/bin/chmod", ["+x", file]) {
-        .Ok((0, _, _)) => (),
-        _ => return .Err(integrity("failed to make cached file executable: ${dst}"))
+      // Exclusive creation uses 0666 & ~umask. Apply the Git execute bits before publication.
+      if entry.te_exec && io.platform().0 != "windows" {
+        match io.metadata(dst) {
+          .Ok(("file", _)) => (),
+          _ => return .Err(integrity("cached file is not a regular file: ${dst}"))
+        }
+        let file = match io.realpath(dst) {
+          .Ok(abs) => abs, .Err(msg) => return .Err(integrity("failed to resolve ${dst}: ${msg}"))
+        }
+        if !path_within(staging_real, file) {
+          return .Err(integrity("cached file escaped staging directory: ${dst}"))
+        }
+        match io.run("/bin/chmod", ["+x", file]) {
+          .Ok((0, _, _)) => (),
+          _ => return .Err(integrity("failed to make cached file executable: ${dst}"))
+        }
       }
     }
     i = i + 1
+  }
+  if prefix != "" && matched == 0 {
+    return .Err(diag.Diag("E_CACHE_MISS", "missing subdir '${subdir}' in git commit ${commit}", []))
   }
   mkdir_p(paths.parent(target))?
   reject_symlink(target)?
@@ -190,8 +219,8 @@ fn stage_tree(policy: git.Policy, home: String, bare: String, commit: String, en
   }
 }
 
-pub fn materialize_commit(policy: git.Policy, root: String, url: String, commit: String) -> Result[String, diag.Diag] / {IO, Mut} {
-  let target = commit_tree_dir(root, url, commit)
+pub fn materialize_subdir(policy: git.Policy, root: String, url: String, commit: String, subdir: String) -> Result[String, diag.Diag] / {IO, Mut} {
+  let target = subdir_tree_dir(root, url, commit, subdir)
   reject_symlink(root)?
   reject_symlink(target)?
   if is_real_dir(target) { return .Ok(target) }
@@ -208,10 +237,13 @@ pub fn materialize_commit(policy: git.Policy, root: String, url: String, commit:
     mkdir_p(tmp)?
     let staging = create_unique_staging_dir(tmp, git.url_digest(url))?
     defer { rm_rf(staging) }
-    stage_tree(policy, home, bare, commit, entries, staging, target)?
+    stage_tree(policy, home, bare, commit, entries, subdir, staging, target)?
     .Ok(target)
   })
 }
+
+pub fn materialize_commit(policy: git.Policy, root: String, url: String, commit: String) -> Result[String, diag.Diag] / {IO, Mut} =
+  materialize_subdir(policy, root, url, commit, ".")
 
 fn walk(root_real: String, dir: String, prefix: String, files: MutList[(String, Bytes)], total: Int) -> Result[Int, diag.Diag] / {IO, Mut} {
   let names = match io.read_dir(dir) {

@@ -2604,7 +2604,26 @@ def suite_plugins_and_parallel(keel):
         dg = run_cmd([keel, "ghello", "ok"], env=env)
         assert dg.stdout.decode("utf-8").strip() == "hello:1.2.0:ok"
         run_cmd([keel, "uninstall", "keel-ghello"], env=env)
-        checks += 3
+        # Subdir materialization must ignore >16 MiB sibling blobs outside --subdir (e.g. bootstrap/seeds/*.xz).
+        gsub_repo = os.path.join(tmp, "git_plugin_big_sibling")
+        shutil.copytree(pdir, os.path.join(gsub_repo, "sub"))
+        os.makedirs(os.path.join(gsub_repo, "big"), exist_ok=True)
+        with open(os.path.join(gsub_repo, "big", "huge.bin"), "wb") as hf:
+            hf.write(b"\x00" * (17 * 1024 * 1024))
+        run_cmd(["git", "init", "-b", "main"], cwd=gsub_repo)
+        run_cmd(["git", "config", "user.email", "test@keellang.org"], cwd=gsub_repo)
+        run_cmd(["git", "config", "user.name", "Keel Test"], cwd=gsub_repo)
+        run_cmd(["git", "add", "."], cwd=gsub_repo)
+        run_cmd(["git", "commit", "-m", "init with big sibling"], cwd=gsub_repo)
+        run_cmd(["git", "tag", "v1.0.0"], cwd=gsub_repo)
+        gsub_url = "file://" + gsub_repo.replace("\\", "/")
+        if os.name == "nt" and not gsub_url.startswith("file:///"):
+            gsub_url = "file:///" + gsub_repo.replace("\\", "/")
+        run_cmd([keel, "install", "--git", gsub_url, "--tag", "v1.0.0", "--subdir", "sub", "--bin", "keel-gsub"], env=env)
+        ds = run_cmd([keel, "gsub", "ok"], env=env)
+        assert ds.stdout.decode("utf-8").strip() == "hello:1.2.0:ok"
+        run_cmd([keel, "uninstall", "keel-gsub"], env=env)
+        checks += 4
 
         # 5. Deterministic DAG-wave parallel compilation (-j 1 vs -j 4) + parallel keel test -j 2
         dag = os.path.join(tmp, "dag_proj")
