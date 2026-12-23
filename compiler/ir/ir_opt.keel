@@ -393,36 +393,37 @@ fn try_algebraic(d: Facts, i: ir.Instr) -> Rewrite / {} {
   .Keep
 }
 
-fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
-  match i.op {
-    .CallIndirect if i.args.len >= 1 => {
-      match d.defs.get(i.args[0]) {
-        .Some(src) => match src.op {
-          .ClosureMake(callee) => {
-            let (ps, ret) = match src.ty {
-              .TFn(_, ps, ret, _) => (ps, ret),
-              .TScopedFn(ps, ret, _) => (ps, ret),
-              _ => return .Keep
-            }
-            let call_tys = List[ir.IrTy].build { out =>
-              let mut k = 1
-              while k < i.args.len { out.push(need(d.types.get(i.args[k]))); k = k + 1 }
-            }
-            if !r.same_types(call_tys, ps) || !r.same_ty(i.ty, ret) { return .Keep }
-            let combined = List[Int].build { out =>
-              src.args.for_each(c => out.push(c))
-              let mut k = 1
-              while k < i.args.len { out.push(i.args[k]); k = k + 1 }
-            }
-            return .Replace(.CallDirect(callee), combined)
-          },
-          _ => return .Keep
-        },
-        .None => return .Keep
-      }
-    },
-    _ => unit
+fn try_devirt_closure(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  match i.op { .CallIndirect => unit, _ => return .Keep }
+  if i.args.len < 1 { return .Keep }
+  let src = match d.defs.get(i.args[0]) { .Some(x) => x, .None => return .Keep }
+  let callee = match src.op { .ClosureMake(name) => name, _ => return .Keep }
+  let (ps, ret) = match src.ty {
+    .TFn(_, ps, ret, _) => (ps, ret),
+    .TScopedFn(ps, ret, _) => (ps, ret),
+    _ => return .Keep
   }
+  let mut have_types = true
+  let call_tys = List[ir.IrTy].build { out =>
+    let mut k = 1
+    while k < i.args.len {
+      match d.types.get(i.args[k]) {
+        .Some(t) => out.push(t),
+        .None => have_types = false
+      }
+      k = k + 1
+    }
+  }
+  if !have_types || !r.same_types(call_tys, ps) || !r.same_ty(i.ty, ret) { return .Keep }
+  let combined = List[Int].build { out =>
+    src.args.for_each(c => out.push(c))
+    let mut k = 1
+    while k < i.args.len { out.push(i.args[k]); k = k + 1 }
+  }
+  .Replace(.CallDirect(callee), combined)
+}
+
+fn try_projection_rest(d: Facts, i: ir.Instr) -> Rewrite / {} {
   if i.args.len != 1 { return .Keep }
   let src = match d.defs.get(i.args[0]) { .Some(j) => j, .None => return .Keep }
   match (i.op, src.op) {
@@ -453,6 +454,11 @@ fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
     _ => unit
   }
   .Keep
+}
+
+fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} = match i.op {
+  .CallIndirect => try_devirt_closure(d, i),
+  _ => try_projection_rest(d, i)
 }
 
 pub fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
@@ -878,6 +884,53 @@ fn dce(f: ir.Func, schemas: List[(String, ir.Schema)], st: MutList[Stats]) -> ir
   f.copy(blocks = bs)
 }
 
+fn dce_dead_closures(bs: List[ir.Block], st: MutList[Stats]) -> List[ir.Block] / Mut {
+  let mut cur = bs
+  let mut changed = true
+  while changed {
+    changed = false
+    let uses = used(cur)
+    cur = cur.map(b => {
+      let code = List[ir.Instr].build { out =>
+        b.code.for_each(i => match i.op {
+          .ClosureMake(_) if !uses.contains(i.dst) => { bump(st, .Dead); changed = true },
+          _ => out.push(i)
+        })
+      }
+      b.copy(code = code)
+    })
+  }
+  cur
+}
+
+fn devirt_impure_func(c: Config, st: MutList[Stats], f: ir.Func) -> ir.Func / Mut {
+  let d = facts([], f.blocks)
+  let mut changed = false
+  let bs = f.blocks.map(b => {
+    let code = b.code.map(i => match i.op {
+      .CallIndirect if c.enable_projection => match try_devirt_closure(d, i) {
+        .Replace(op, args) => {
+          changed = true
+          bump(st, .Projection)
+          let out = i.copy(op = op, args = args)
+          ignore(d.defs.insert(i.dst, out))
+          ignore(d.types.insert(i.dst, i.ty))
+          out
+        },
+        _ => i
+      },
+      _ => i
+    })
+    b.copy(code = code)
+  })
+  let final_bs = if changed && c.enable_dce { dce_dead_closures(bs, st) } else { bs }
+  let start = st[0]
+  st.set(0, start.copy(st_funcs_considered = start.st_funcs_considered + 1,
+    st_funcs_optimized = start.st_funcs_optimized + (if changed { 1 } else { 0 }),
+    st_rounds = start.st_rounds + (if changed { 1 } else { 0 })))
+  f.copy(blocks = final_bs)
+}
+
 fn egraph(st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
   let g = analyze_cfg(f)
   let (out, n) = aegraph.run(schemas, f, g.order, g.children, g.barrier, egraph_max_nodes)
@@ -932,8 +985,9 @@ pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[
   st.push(empty_stats())
   let out = MutList[ir.Func].new()
   p.functions.for_each(f => {
-    if c.enabled && is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
-    else { out.push(f) }
+    if !c.enabled { out.push(f) }
+    else if is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
+    else { out.push(devirt_impure_func(c, st, f)) }
   })
   let result = ir_validate.validate_program(p.copy(functions = out.snapshot()))?
   .Ok((result, st[0]))
