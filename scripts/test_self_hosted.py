@@ -2575,6 +2575,28 @@ def _find_d8():
     return None
 
 
+def _find_android_jar(api_level="34"):
+    roots = [
+        os.environ.get("ANDROID_HOME", ""),
+        os.environ.get("ANDROID_SDK_ROOT", ""),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk") if IS_WIN else "",
+    ]
+    for root in roots:
+        if not root:
+            continue
+        cand = os.path.join(root, "platforms", f"android-{api_level}", "android.jar")
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _check_java_major(java_bin, javac_bin):
+    ver = run_cmd([javac_bin, "-version"], check=False)
+    text = (ver.stdout + ver.stderr).decode("utf-8", "replace")
+    m = re.search(r"javac\s+(\d+)", text)
+    return int(m.group(1)) if m else 0
+
+
 def suite_jvm_backend(keel):
     checks = 0
     javac = shutil.which("javac")
@@ -2585,30 +2607,43 @@ def suite_jvm_backend(keel):
             raise AssertionError("javac and java required when KEEL_REQUIRE_JVM=1")
         print("[SKIP] jvm_backend: java/javac not installed", flush=True)
         return 0
+    if _check_java_major(java, javac) < 21:
+        for cand_bin in [
+            os.path.join(os.environ.get("USERPROFILE", ""), "scoop", "apps", "temurin25-jdk", "current", "bin") if IS_WIN else "",
+            os.path.join(os.environ.get("USERPROFILE", ""), "scoop", "apps", "temurin21-jdk", "current", "bin") if IS_WIN else "",
+        ]:
+            if cand_bin and os.path.isfile(os.path.join(cand_bin, "javac.exe" if IS_WIN else "javac")):
+                javac = os.path.join(cand_bin, "javac.exe" if IS_WIN else "javac")
+                java = os.path.join(cand_bin, "java.exe" if IS_WIN else "java")
+                break
+    assert _check_java_major(java, javac) >= 21, f"JDK >= 21 required for JVM backend (found {javac})"
     rt_dir = os.path.join(REPO, "runtime", "jvm")
     java_srcs = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".java"))
     rt_classes = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".class"))
     assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.class")), "missing runtime/jvm sources or KeelRt.class"
-    # Static Android ART compatibility check: zero java/nio/file or java/lang/invoke refs in runtime classes
+    # JDK 21 (major 65) + Android API 34 compatibility check: exact classfile magic/major <= 65 and no hard-linked VirtualThread API
     for cf in rt_classes:
         raw = open(cf, "rb").read()
-        assert b"java/nio/file/" not in raw, f"ART-incompatible java.nio.file reference in {cf}"
-        assert b"java/lang/invoke/" not in raw, f"ART-incompatible java.lang.invoke reference in {cf}"
+        assert raw[:4] == b"\xca\xfe\xba\xbe", f"invalid classfile magic in {cf}"
+        major = int.from_bytes(raw[6:8], "big")
+        assert major == 65, f"expected JDK 21 classfile major 65 in {cf}, got {major}"
+        assert b"ofVirtual" not in raw or b"MethodHandles" in raw, f"hard-linked Thread.ofVirtual() in {cf}"
         checks += 1
     with tempfile.TemporaryDirectory(prefix="keel_jvm_suite_") as tmp:
         corpus = json.loads(open(os.path.join(REPO, "tests/differential/corpus.json"), "r", encoding="utf-8").read())
         d8 = _find_d8()
+        android_jar = _find_android_jar("34")
         if not d8 and os.environ.get("KEEL_REQUIRE_D8") == "1":
             raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
 
-        # 1. Verify runtime/jvm/*.java compiles cleanly targeting Java 8 (classfile v52)
+        # 1. Verify runtime/jvm/*.java compiles cleanly targeting JDK 21 (classfile v65)
         def _check_javac():
             rt_out = os.path.join(tmp, "rt_out")
             os.makedirs(rt_out, exist_ok=True)
-            run_cmd([javac, "--release", "8", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
+            run_cmd([javac, "--release", "21", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
             return 1
 
-        # 2. Full 32-case differential corpus parity + Android ART D8 compatibility per isolated case dir
+        # 2. Full 32-case differential corpus parity + Android 14 (API 34) ART D8 compatibility per isolated case dir
         def _run_pos(case):
             name = case["name"]
             cdir = os.path.join(tmp, f"pos_{name}")
@@ -2619,7 +2654,7 @@ def suite_jvm_backend(keel):
             local_checks = 0
 
             def _run_jar():
-                jr = run_cmd([java, "-jar", jar_path])
+                jr = run_cmd([java, "-Xverify:all", "-jar", jar_path])
                 got = jr.stdout.decode("utf-8").replace("\r\n", "\n")
                 want = case["stdout"].replace("\r\n", "\n")
                 assert got == want, f"JVM corpus mismatch on {name}:\n--- want ---\n{want!r}\n--- got ---\n{got!r}"
@@ -2636,7 +2671,11 @@ def suite_jvm_backend(keel):
                 def _run_d8():
                     dex_dir = os.path.join(cdir, "dex")
                     os.makedirs(dex_dir, exist_ok=True)
-                    run_cmd([d8, "--min-api", "26", "--output", dex_dir, jar_path])
+                    d8_cmd = [d8]
+                    if android_jar:
+                        d8_cmd += ["--lib", android_jar]
+                    d8_cmd += ["--min-api", "34", "--output", dex_dir, jar_path]
+                    run_cmd(d8_cmd)
                     assert os.path.isfile(os.path.join(dex_dir, "classes.dex")), f"d8 produced no classes.dex for {name}"
                     return 1
                 sub_tasks.append(_run_d8)
