@@ -676,6 +676,12 @@ typedef struct KeelOutputEvent {
 
 struct KeelRt {
     KeelRtHeader hdr; /* MUST BE OFFSET 0 (ABI v2 contract with LLVM IR) */
+    uint8_t ticks_needed; /* 1 iff gc_stress_enabled || ctfe_budget != NULL (offset sizeof(KeelRtHeader)) */
+#if UINTPTR_MAX == UINT64_MAX
+    uint8_t ticks_pad[7];
+#elif UINTPTR_MAX == UINT32_MAX
+    uint8_t ticks_pad[3];
+#endif
     const KeelModule *mod;
     int32_t max_call_depth;
     int32_t *ctfe_budget; /* NULL outside CTFE */
@@ -782,23 +788,48 @@ struct KeelRt {
     size_t stack_arena_used;
     size_t stack_arena_cap;
     uint64_t stack_arena_epoch;
+
+    /* Per-KeelRt small-object old-gen slab pool (worker_id == 0 only, <= 256B) */
+    KeelObjHdr *old_freelist[33];
+    struct KeelOldSlabChunk *old_slabs;
 };
+
+#define KEEL_OLD_SLAB_MAX_BYTES 256u
+#define KEEL_OLD_SLAB_CLASSES   33u
+#define KEEL_OLD_SLAB_CHUNK_SZ  (64u * 1024u)
+#define KEEL_OLD_SLAB_TAG       0x51AB0001u
+
+typedef struct KeelOldSlabChunk {
+    struct KeelOldSlabChunk *next;
+    size_t used;
+    size_t cap;
+    uint64_t align_pad;
+} KeelOldSlabChunk;
 
 _Static_assert(offsetof(KeelRt, hdr) == 0, "KeelRt.hdr must be at offset 0");
 _Static_assert(offsetof(KeelRtHeader, nursery_cur) == 0, "KeelRtHeader.nursery_cur must be at offset 0");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(KeelRtHeader) == 16 && offsetof(KeelRtHeader, nursery_limit) == 8,
                "KeelRtHeader layout on 64-bit");
+_Static_assert(offsetof(KeelRt, ticks_needed) == 16,
+               "KeelRt.ticks_needed must be at offset 16 on 64-bit");
 #elif UINTPTR_MAX == UINT32_MAX
 _Static_assert(sizeof(KeelRtHeader) == 8 && offsetof(KeelRtHeader, nursery_limit) == 4,
                "KeelRtHeader layout on 32-bit");
+_Static_assert(offsetof(KeelRt, ticks_needed) == 8,
+               "KeelRt.ticks_needed must be at offset 8 on 32-bit");
 #endif
+
+static inline void keel_rt_sync_ticks_needed(KeelRt *rt) {
+    rt->ticks_needed = (uint8_t)((rt->gc_stress_enabled || rt->ctfe_budget != NULL) ? 1u : 0u);
+}
 
 static inline size_t keel_rt_nursery_used(const KeelRt *rt) {
     return rt->nursery_base ? (size_t)(rt->hdr.nursery_cur - rt->nursery_base) : 0;
 }
 
 static inline void keel_rt_sync_nursery_limit(KeelRt *rt) {
+    keel_rt_sync_ticks_needed(rt);
     bool fast = rt->nursery_base != NULL &&
                 !rt->gc_stress_enabled &&
                 !rt->gc_stats_enabled &&
@@ -1018,6 +1049,7 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
 void keel_frame_free_rt(KeelRt *rt, KeelFrame *f);
 void keel_frame_pool_destroy(KeelRt *rt);
 int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth);
+int32_t keel_fast_minor_gc_retry(KeelRt *rt);
 KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                                 int32_t slot_count, int32_t entry_pc,
                                 KeelStepFn step_fn, int32_t span_id,

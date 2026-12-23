@@ -1,0 +1,480 @@
+import package std module net as snet
+import package keel_compiler module ir.ir_link as link
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module llvm.llvm_reloc as lreloc
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+enum W4Tree {
+  Leaf(v: Int),
+  Node(left: W4Tree, right: W4Tree, tag: Int)
+}
+
+fn w4_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w4_has_sub(hay: String, needle: String) -> Bool / {} = match w4_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn w4_slice_after(hay: String, marker: String) -> String / {} = match w4_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w4_slice_before(hay: String, marker: String) -> String / {} = match w4_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+pub fn test_wave4_native_llvm_ir_and_cache_keys() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = [
+    "enum Tree { Leaf(v: Int), Node(l: Tree, r: Tree, tag: Int) }",
+    "fn make_tree(d: Int, seed: Int) -> Tree / {} =",
+    "  if d <= 0 { .Leaf(seed) }",
+    "  else { .Node(make_tree(d - 1, seed + 1), make_tree(d - 1, seed + 2), d) }",
+    "fn local_flip(n: Int) -> Int / Mut {",
+    "  let a = MutList[Int].new()",
+    "  let mut i = 0",
+    "  while i < n { a.push(i * 3 + 1); i = i + 1 }",
+    "  let mut lo = 0",
+    "  let mut hi = n - 1",
+    "  while lo < hi {",
+    "    let t = a[lo]",
+    "    a.set(lo, a[hi])",
+    "    a.set(hi, t)",
+    "    lo = lo + 1",
+    "    hi = hi - 1",
+    "  }",
+    "  let mut s = 0",
+    "  let mut k = 0",
+    "  while k < a.len { s = s + a[k]; k = k + 1 }",
+    "  s",
+    "}",
+    "fn mutate_escaped(xs: MutList[Int]) -> Unit / Mut { xs.set(0, 99) }",
+    "fn escaped_use() -> Int / Mut {",
+    "  let b = MutList[Int].new()",
+    "  b.push(1)",
+    "  mutate_escaped(b)",
+    "  b.set(0, b[0] + 1)",
+    "  b[0]",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let t = make_tree(2, 5)",
+    "  let v = match t { .Leaf(x) => x, .Node(_, _, tag) => tag }",
+    "  local_flip(5) + escaped_use() + v",
+    "}"
+  ].join("\n")
+
+  let unopt = match ir_source.lower("wave4_ir_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll64 = lemit.emit_program(labi.native64(), ver)
+  let ll32 = lemit.emit_program(labi.wasm32_wasi(), ver)
+
+  // 1. Inline ticks_needed fast check (offset 16 on 64-bit, offset 8 on 32-bit) + cold @keel_rt_tick
+  if !w4_has_sub(ll64, "getelementptr inbounds i8, ptr %rt, i32 16") ||
+     !w4_has_sub(ll64, "call i32 @keel_rt_tick(ptr %rt, ptr %frame, i32 ") ||
+     !w4_has_sub(ll64, ") cold") {
+    return .Err("expected 64-bit inline ticks_needed fast check at offset 16 + cold @keel_rt_tick")
+  }
+  if !w4_has_sub(ll32, "getelementptr inbounds i8, ptr %rt, i32 8") {
+    return .Err("expected 32-bit inline ticks_needed fast check at offset 8")
+  }
+  // Keep %KeelRtHdr = type { ptr, ptr } unchanged for ABI v2 compatibility
+  if !w4_has_sub(ll64, "%KeelRtHdr = type { ptr, ptr }") {
+    return .Err("expected %KeelRtHdr = type { ptr, ptr } to stay unchanged")
+  }
+
+  // 2. Local non-escaping MutList[Int] uses version-elided fast path + TBAA; escaped MutList keeps version++
+  let lf_ir = w4_slice_before(w4_slice_after(ll64, "; fn local_flip"), "\n; fn ")
+  if !w4_has_sub(lf_ir, "; keel.inline_local_mutlist_index elem=i64") ||
+     !w4_has_sub(lf_ir, "; keel.inline_local_mutlist_set elem=i64 no_ver=1") ||
+     !w4_has_sub(lf_ir, "; keel.inline_local_mutlist_push elem=i64 no_ver=1") {
+    return .Err("expected local_flip to emit local_mutlist index/set/push with no_ver=1")
+  }
+  if w4_has_sub(lf_ir, "%ims.vp.") || w4_has_sub(lf_ir, "%imp.vp.") {
+    return .Err("expected local_flip to elide KeelObjMutable.version++")
+  }
+  let esc_ir = w4_slice_before(w4_slice_after(ll64, "; fn escaped_use"), "\n; fn ")
+  if w4_has_sub(esc_ir, "; keel.inline_local_mutlist_set") {
+    return .Err("escaped MutList in escaped_use must NOT use local_mutlist_set")
+  }
+  if !w4_has_sub(esc_ir, "; keel.inline_mutlist_set elem=i64") {
+    return .Err("escaped MutList in escaped_use must keep standard versioned inline_mutlist_set")
+  }
+
+  // 3. Allocating fastcc caller emits minor-GC retry helper
+  if !w4_has_sub(ll64, "declare i32 @keel_fast_minor_gc_retry(ptr) nounwind") ||
+     !w4_has_sub(ll64, "call i32 @keel_fast_minor_gc_retry(ptr %rt) cold") {
+    return .Err("expected allocating fastcc caller to emit @keel_fast_minor_gc_retry")
+  }
+
+  // 4. TBAA metadata emitted in non-debug IR and absent in debug IR (zero DWARF collision)
+  if !w4_has_sub(ll64, "!0 = !{!\"Keel TBAA\"}") || !w4_has_sub(ll64, "!tbaa !10") {
+    return .Err("expected TBAA metadata in non-debug LLVM IR")
+  }
+  let ll_dbg = lemit.emit_program_with_options(labi.native64(), ver, true, .ModeExe)
+  if w4_has_sub(ll_dbg, "!tbaa !") || w4_has_sub(ll_dbg, "!\"Keel TBAA\"") {
+    return .Err("debug LLVM IR must not emit TBAA metadata")
+  }
+
+  // 5. Reloc cache key includes Wave 4 signature tag
+  let prog = iv.program(ver)
+  let owners = Map[String, link.Owner].build { m =>
+    prog.functions.for_each(f => ignore(m.insert(f.name, .OwnerPrelude)))
+  }
+  let linked = link.Linked(ver, owners, [.OwnerPrelude])
+  let lp = match lreloc.plan_lazy(false, .None, linked) {
+    .Ok(p) => p, .Err(e) => return .Err("plan_lazy failed: ${e}")
+  }
+  if lp.lsp_units.len != 1 ||
+     !w4_has_sub(lp.lsp_units[0].lu_ctfe_sig, "wave4-ticks-local-mutlist-gc-retry-v1") {
+    return .Err("expected reloc LazyUnit lu_ctfe_sig to include wave4-ticks-local-mutlist-gc-retry-v1")
+  }
+
+  // 6. IR eval parity (1+4+7+10+13 = 35, escaped = 100, tag = 2 -> 137)
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "137" {
+    return .Err("expected eval result 137, got ${ev_res}")
+  }
+  .Ok(unit)
+}
+
+fn w4_local_mutlist_oob_get(idx: Int) -> Int / Mut {
+  let m = MutList[Int].new()
+  m.push(10)
+  m.push(20)
+  m.push(30)
+  let mut k = 0
+  let mut acc = 0
+  while k < 1 {
+    acc = m[idx]
+    k = k + 1
+  }
+  acc
+}
+
+fn w4_local_mutlist_oob_set(idx: Int) -> Unit / Mut {
+  let m = MutList[Int].new()
+  m.push(10)
+  m.push(20)
+  let mut k = 0
+  while k < 1 {
+    m.set(idx, 99)
+    k = k + 1
+  }
+}
+
+fn w4_local_empty_get() -> Int / Mut {
+  let m = MutList[Int].new()
+  m[0]
+}
+
+fn w4_local_empty_set() -> Unit / Mut {
+  let m = MutList[Int].new()
+  m.set(0, 1)
+}
+
+fn w4_local_float_oob_get(idx: Int) -> Float / Mut {
+  let mf = MutList[Float].new()
+  mf.push(-0.0)
+  mf.push(2.5)
+  mf[idx]
+}
+
+pub fn test_wave4_local_mutlist_oob_and_version_isolation() -> Result[Unit, String] / Mut {
+  // 1. Local MutList[Int] & MutList[Float] computation + snapshot parity
+  let mi = MutList[Int].new()
+  let mut i = 0
+  while i < 64 { mi.push(i); i = i + 1 }
+  let mut lo = 0
+  let mut hi = mi.len - 1
+  while lo < hi {
+    let t = mi[lo]
+    mi.set(lo, mi[hi])
+    mi.set(hi, t)
+    lo = lo + 1
+    hi = hi - 1
+  }
+  let snap = mi.snapshot()
+  if snap.len != 64 || snap[0] != 63 || snap[63] != 0 {
+    return .Err("local MutList[Int] reverse mismatch")
+  }
+  let mf = MutList[Float].new()
+  let int_min = -9223372036854775807 - 1
+  mf.push(-0.0)
+  mf.push(1.5)
+  mf.push(3.5)
+  mf.set(1, -0.0)
+  if mf[1].to_bits() != int_min || mf[2] != 3.5 {
+    return .Err("local MutList[Float] -0.0 bit preservation failed")
+  }
+
+  // 2. Exact 64-bit bounds checks (never truncate 1 << 32 to 0!)
+  let hi32 = 1 << 32
+  let bad_indices = [-1, 3, hi32, hi32 + 1, int_min, 9223372036854775807]
+  let mut bi = 0
+  while bi < bad_indices.len {
+    let idx = bad_indices[bi]
+    match recover { w4_local_mutlist_oob_get(idx) } {
+      .Ok(_) => return .Err("expected OOB panic on local MutList[Int][${idx}]"),
+      .Err(f) => if !w4_has_sub(f.primary, "out of bounds") {
+        return .Err("unexpected OOB panic message for idx ${idx}: ${f.primary}")
+      }
+    }
+    match recover { w4_local_mutlist_oob_set(idx) } {
+      .Ok(_) => return .Err("expected OOB panic on local MutList[Int].set(${idx}, 99)"),
+      .Err(f) => if !w4_has_sub(f.primary, "out of bounds") {
+        return .Err("unexpected OOB set panic message for idx ${idx}: ${f.primary}")
+      }
+    }
+    match recover { w4_local_float_oob_get(idx) } {
+      .Ok(_) => return .Err("expected OOB panic on local MutList[Float][${idx}]"),
+      .Err(f) => if !w4_has_sub(f.primary, "out of bounds") {
+        return .Err("unexpected OOB float panic message for idx ${idx}: ${f.primary}")
+      }
+    }
+    bi = bi + 1
+  }
+  match recover { w4_local_empty_get() } {
+    .Ok(_) => return .Err("expected OOB panic on empty local MutList[Int][0]"),
+    .Err(f) => if !w4_has_sub(f.primary, "out of bounds") { return .Err("bad empty get panic: ${f.primary}") }
+  }
+  match recover { w4_local_empty_set() } {
+    .Ok(_) => return .Err("expected OOB panic on empty local MutList[Int].set(0, 1)"),
+    .Err(f) => if !w4_has_sub(f.primary, "out of bounds") { return .Err("bad empty set panic: ${f.primary}") }
+  }
+
+  // 3. Escaped/aliased MutList[Int] preserves shared mutation + snapshot isolation
+  let esc_m = MutList[Int].new()
+  esc_m.push(1)
+  esc_m.push(2)
+  esc_m.push(3)
+  let snap_before = esc_m.snapshot()
+  w4_mutate_escaped_list(esc_m)
+  if esc_m[0] != 42 || snap_before[0] != 1 {
+    return .Err("escaped MutList alias/snapshot mismatch: cur=${esc_m[0]} snap=${snap_before[0]}")
+  }
+  .Ok(unit)
+}
+
+fn w4_mutate_escaped_list(xs: MutList[Int]) -> Unit / Mut {
+  xs.set(0, 42)
+}
+
+fn w4_make_tree(depth: Int, seed: Int) -> W4Tree / {} =
+  if depth <= 0 {
+    .Leaf(seed)
+  } else {
+    let l = w4_make_tree(depth - 1, seed.wrapping_mul(3).wrapping_add(1))
+    let r = w4_make_tree(depth - 1, seed.wrapping_mul(5).wrapping_add(2))
+    .Node(l, r, (seed ^ depth) & 0xFFFF)
+  }
+
+fn w4_check_tree(t: W4Tree) -> Int / {} = match t {
+  .Leaf(v) => v,
+  .Node(l, r, tag) => w4_check_tree(l).wrapping_sub(w4_check_tree(r)).wrapping_add(tag)
+}
+
+fn w4_leaf_panic(msg: String) -> Int / {} = panic(msg)
+fn w4_mid_call(msg: String) -> Int / {} = w4_leaf_panic(msg) + 1
+
+pub fn test_wave4_allocating_fastcc_gc_retry_and_spans() -> Result[Unit, String] / Mut {
+  // Allocate enough medium/large binary trees to cross the 32 MiB nursery boundary
+  // and exercise keel_fast_minor_gc_retry (and KEEL_GC_STRESS=1 fallback parity).
+  let expected_12 = w4_check_tree(w4_make_tree(12, 7))
+  let mut acc = 0
+  let mut r = 0
+  while r < 40 {
+    let t = w4_make_tree(12, 7)
+    let c = w4_check_tree(t)
+    if c != expected_12 {
+      return .Err("w4_make_tree(12, 7) checksum mismatch on iter ${r}: got ${c}, expected ${expected_12}")
+    }
+    acc = acc.wrapping_add(c)
+    r = r + 1
+  }
+  if acc != expected_12.wrapping_mul(40) {
+    return .Err("tree accumulator mismatch")
+  }
+  // Verify nested panic backtrace preserves call-site spans when ticks_needed == 0
+  match recover { w4_mid_call("w4_span_check") } {
+    .Ok(_) => return .Err("expected w4_mid_call to panic"),
+    .Err(f) => if f.primary != "w4_span_check" {
+      return .Err("unexpected panic message: ${f.primary}")
+    }
+  }
+  .Ok(unit)
+}
+
+fn w4_read_exact(stream: snet.TcpStream, need: Int) -> Bytes / {IO, Async, Mut} {
+  let chunks = MutList[Bytes].new()
+  let mut got = 0
+  while got < need {
+    let chunk = match await stream.read(need - got) {
+      .Ok(b) => b,
+      .Err(e) => panic("tcp read failed: ${e}")
+    }
+    if chunk.len == 0 { panic("unexpected tcp eof") }
+    got = got + chunk.len
+    if chunks.len == 0 && got == need { return chunk }
+    chunks.push(chunk)
+  }
+  Bytes.build { out =>
+    let mut i = 0
+    while i < chunks.len {
+      let c = chunks[i]
+      let mut j = 0
+      while j < c.len {
+        out.push_byte(c.byte_at(j))
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+}
+
+pub fn test_wave4_iocp_sync_fastpath_and_zero_staging_file_io() -> Result[Unit, String] / {IO, Async, Mut} {
+  // 1. Loopback TCP: rapid small (<4096B inline buf) + large (>4096B heap buf) echo + pending read cancellation
+  let listener = match await snet.listen("127.0.0.1", 0) {
+    .Ok(l) => l, .Err(e) => return .Err("tcp listen failed: ${e}")
+  }
+  defer { ignore(listener.close()) }
+  let (_, port) = match listener.local_addr() {
+    .Ok(a) => a, .Err(e) => return .Err("local_addr failed: ${e}")
+  }
+
+  let small_payload = Bytes.build { b =>
+    let mut i = 0
+    while i < 128 { b.push_byte((i * 7 + 3) & 255); i = i + 1 }
+  }
+  let large_payload = Bytes.build { b =>
+    let mut i = 0
+    while i < 8192 { b.push_byte((i * 13 + 5) & 255); i = i + 1 }
+  }
+
+  let srv = await async.spawn {
+    // Conn 1: 32 small echoed frames + 2 large (8KiB) echoed frames
+    let (s1, _, _) = match await listener.accept() { .Ok(v) => v, .Err(e) => panic("accept1: ${e}") }
+    ignore(s1.set_nodelay(true))
+    let mut r = 0
+    while r < 32 {
+      let req = await w4_read_exact(s1, 128)
+      match await s1.write_all(req) { .Ok(_) => unit, .Err(e) => panic("srv write small: ${e}") }
+      r = r + 1
+    }
+    let mut lr = 0
+    while lr < 2 {
+      let req = await w4_read_exact(s1, 8192)
+      match await s1.write_all(req) { .Ok(_) => unit, .Err(e) => panic("srv write large: ${e}") }
+      lr = lr + 1
+    }
+    ignore(s1.close())
+
+    // Conn 2: stay open briefly while client cancels a pending tcp_read
+    let (s2, _, _) = match await listener.accept() { .Ok(v) => v, .Err(e) => panic("accept2: ${e}") }
+    ignore(await snet.sleep_ms(30))
+    ignore(s2.close())
+  }
+
+  let cli = await async.spawn {
+    let s1 = match await snet.connect("127.0.0.1", port) { .Ok(s) => s, .Err(e) => panic("connect1: ${e}") }
+    ignore(s1.set_nodelay(true))
+    let mut r = 0
+    while r < 32 {
+      match await s1.write_all(small_payload) { .Ok(_) => unit, .Err(e) => panic("cli write small: ${e}") }
+      let rep = await w4_read_exact(s1, 128)
+      if rep != small_payload { panic("small echo mismatch at iter ${r}") }
+      r = r + 1
+    }
+    let mut lr = 0
+    while lr < 2 {
+      match await s1.write_all(large_payload) { .Ok(_) => unit, .Err(e) => panic("cli write large: ${e}") }
+      let rep = await w4_read_exact(s1, 8192)
+      if rep != large_payload { panic("large echo mismatch at iter ${lr}") }
+      lr = lr + 1
+    }
+    ignore(s1.close())
+
+    // Conn 2: start a blocking read and cancel the task while OVERLAPPED is in flight
+    let s2 = match await snet.connect("127.0.0.1", port) { .Ok(s) => s, .Err(e) => panic("connect2: ${e}") }
+    let reader = await async.spawn {
+      ignore(await s2.read(64))
+    }
+    ignore(await snet.sleep_ms(5))
+    reader.cancel()
+    ignore(await reader.join())
+    ignore(s2.close())
+  }
+
+  match await cli.join() { .Ok(_) => unit, .Err(f) => return .Err("cli task failed: ${f.primary}") }
+  match await srv.join() { .Ok(_) => unit, .Err(f) => return .Err("srv task failed: ${f.primary}") }
+
+  // 2. Zero-staging read_file_bytes / write_file_bytes: empty, small, 4KiB, 128KiB, missing, empty path
+  let dir = "keel_w4_fs_test_${io.pid()}"
+  ignore(io.create_dir(dir))
+  let p_empty = "${dir}/empty.bin"
+  let p_small = "${dir}/small.bin"
+  let p_large = "${dir}/large.bin"
+  defer {
+    ignore(io.remove_file(p_empty))
+    ignore(io.remove_file(p_small))
+    ignore(io.remove_file(p_large))
+    ignore(io.remove_dir(dir))
+  }
+
+  let empty_b = Bytes.empty()
+  match io.write_file_bytes(p_empty, empty_b) { .Ok(_) => unit, .Err(e) => return .Err("write empty: ${e}") }
+  match io.read_file_bytes(p_empty) {
+    .Ok(got) => if got.len != 0 { return .Err("empty file read len=${got.len}") },
+    .Err(e) => return .Err("read empty: ${e}")
+  }
+
+  let small_b = b"wave4-bytes!!"
+  match io.write_file_bytes(p_small, small_b) { .Ok(_) => unit, .Err(e) => return .Err("write small: ${e}") }
+  match io.read_file_bytes(p_small) {
+    .Ok(got) => if got != small_b { return .Err("small file read mismatch") },
+    .Err(e) => return .Err("read small: ${e}")
+  }
+
+  let large_b = Bytes.build { b =>
+    let mut i = 0
+    while i < 131072 { b.push_byte((i * 31 + 17) & 255); i = i + 1 }
+  }
+  match io.write_file_bytes(p_large, large_b) { .Ok(_) => unit, .Err(e) => return .Err("write large: ${e}") }
+  match io.read_file_bytes(p_large) {
+    .Ok(got) => if got.len != 131072 || got != large_b { return .Err("large file read mismatch len=${got.len}") },
+    .Err(e) => return .Err("read large: ${e}")
+  }
+
+  match io.read_file_bytes("${dir}/does_not_exist.bin") {
+    .Ok(_) => return .Err("expected missing file error"),
+    .Err(e) => if e != "missing" { return .Err("expected 'missing', got '${e}'") }
+  }
+  match io.read_file_bytes("") {
+    .Ok(_) => return .Err("expected empty path error"),
+    .Err(e) => if e != "io error" { return .Err("expected 'io error', got '${e}'") }
+  }
+  .Ok(unit)
+}

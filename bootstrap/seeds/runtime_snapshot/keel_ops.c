@@ -2656,6 +2656,59 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
         return KEEL_OK;
     }
 
+    if (o && o->kind == KEEL_OBJ_BYTE_BUILDER) {
+        KeelObjByteBuilder *bb = (KeelObjByteBuilder *)o;
+        if (op[0] == 'p' && argc == 2) {
+            if (strcmp(op, "push_string") == 0) {
+                KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[1]]);
+                if (!s || s->hdr.kind != KEEL_OBJ_STRING) {
+                    return keel_raise_fatal_span_id(rt, "invalid verified IR: push_string", span_id);
+                }
+                size_t slen = s->len;
+                if (slen > 0) {
+                    if (bb->buf && slen <= bb->buf->cap - bb->used) {
+                        memcpy(bb->buf->data + bb->used, s->data, slen);
+                        bb->used += slen;
+                    } else {
+                        size_t mark = rt->temp_root_count;
+                        size_t r_bb = keel_gc_root_push(rt, u);
+                        size_t off = 0;
+                        byte_builder_reserve_rooted(rt, r_bb, slen, &off);
+                        bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[r_bb]);
+                        s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[1]]);
+                        memcpy(bb->buf->data + off, s->data, slen);
+                        keel_gc_root_pop(rt, mark);
+                    }
+                }
+                frame->hdr.slots[dst] = keel_val_unit();
+                return KEEL_OK;
+            }
+            if (strcmp(op, "push_byte") == 0) {
+                KeelVal bv = frame->hdr.slots[args[1]];
+                if (bv.tag != KEEL_VAL_INT) {
+                    return keel_raise_fatal_span_id(rt, "invalid verified IR: push_byte", span_id);
+                }
+                if (bv.payload < 0 || bv.payload > 255) {
+                    return keel_raise_panic(rt, frame, "byte out of range", span_id);
+                }
+                if (bb->buf && bb->used < bb->buf->cap) {
+                    bb->buf->data[bb->used++] = (uint8_t)bv.payload;
+                } else {
+                    size_t mark = rt->temp_root_count;
+                    size_t r_bb = keel_gc_root_push(rt, u);
+                    size_t off = 0;
+                    byte_builder_reserve_rooted(rt, r_bb, 1, &off);
+                    bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[r_bb]);
+                    bb->buf->data[off] = (uint8_t)bv.payload;
+                    keel_gc_root_pop(rt, mark);
+                }
+                frame->hdr.slots[dst] = keel_val_unit();
+                return KEEL_OK;
+            }
+        }
+        return keel_rt_str_op(rt, frame, dst, op, args, argc, span_id);
+    }
+
     if (o && o->kind == KEEL_OBJ_LIST) {
         KeelObjList *l = (KeelObjList *)o;
         if (op[0] == 'g' && argc == 2 && strcmp(op, "get") == 0 && frame->hdr.slots[args[1]].tag == KEEL_VAL_INT) {
@@ -2815,13 +2868,15 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
         if (strcmp(op, "entries") == 0 && argc == 1 && t->is_map) {
             size_t n = t->len;
             size_t mark = rt->temp_root_count;
-            size_t r_list = keel_gc_root_push(rt, keel_val_obj(&keel_alloc_list(rt, n)->hdr));
+            KeelObjList *lst = keel_alloc_list(rt, n);
+            size_t r_list = keel_gc_root_push(rt, keel_val_obj(&lst->hdr));
             u = keel_unwrap_contents(frame->hdr.slots[args[0]], &frozen);
             t = (KeelObjTable *)keel_val_as_obj(u);
             size_t r_cur = keel_gc_root_push(rt, t->ord_head ? keel_val_obj(&t->ord_head->hdr) : keel_val_unit());
+            size_t idx = 0;
+            size_t tsz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                              2, sizeof(KeelVal), 0);
             while (keel_val_as_obj(rt->temp_roots[r_cur]) != NULL) {
-                size_t tsz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
-                                                  2, sizeof(KeelVal), 0);
                 KeelObjTuple *tup = (KeelObjTuple *)keel_gc_alloc_young(rt, KEEL_OBJ_TUPLE, tsz);
                 KeelObjTableEntry *e = (KeelObjTableEntry *)keel_val_as_obj(rt->temp_roots[r_cur]);
                 tup->len = 2;
@@ -2830,9 +2885,18 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 keel_gc_write_barrier(rt, &tup->hdr, e->key);
                 keel_gc_write_barrier(rt, &tup->hdr, e->item);
                 rt->temp_roots[r_cur] = e->ord_next ? keel_val_obj(&e->ord_next->hdr) : keel_val_unit();
-                size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
-                keel_list_push_rooted(rt, r_list, r_tup);
-                rt->temp_root_count = r_tup;
+                lst = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_list]);
+                if (idx < keel_list_arr_cap(lst) && lst->arr && lst->arr->kind == KEEL_OBJ_VAL_ARRAY) {
+                    KeelObjValArray *va = (KeelObjValArray *)lst->arr;
+                    va->items[idx++] = keel_val_obj(&tup->hdr);
+                    keel_gc_write_barrier_obj(rt, &va->hdr, &tup->hdr);
+                    lst->len = idx;
+                } else {
+                    size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
+                    keel_list_push_rooted(rt, r_list, r_tup);
+                    rt->temp_root_count = r_tup;
+                    idx++;
+                }
             }
             frame->hdr.slots[dst] = rt->temp_roots[r_list];
             keel_gc_root_pop(rt, mark);
@@ -2841,8 +2905,12 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
         if (strcmp(op, "snapshot") == 0 && argc == 1) {
             size_t mark = rt->temp_root_count;
             bool is_map = (t->is_map != 0);
+            size_t init_cap = t->bucket_cap;
             KeelObjTable *copy = keel_alloc_table(rt, is_map);
             size_t r_copy = keel_gc_root_push(rt, keel_val_obj(&copy->hdr));
+            if (init_cap > 0) {
+                table_rehash_rooted(rt, r_copy, init_cap);
+            }
             u = keel_unwrap_contents(frame->hdr.slots[args[0]], &frozen);
             t = (KeelObjTable *)keel_val_as_obj(u);
             size_t r_cur = keel_gc_root_push(rt, t->ord_head ? keel_val_obj(&t->ord_head->hdr) : keel_val_unit());
