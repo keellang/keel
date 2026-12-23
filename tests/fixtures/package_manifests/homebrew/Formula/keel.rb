@@ -2,7 +2,7 @@ class Keel < Formula
   desc "GC-first, 5-axis orthogonal programming language with a zero-OCaml self-hosted compiler"
   homepage "https://keellang.github.io"
   version "1.0.0"
-  license "MIT"
+  license :cannot_represent # LicenseRef-MITNC-1.0 (MIT + NO CLAUDE License)
 
   on_macos do
     on_arm do

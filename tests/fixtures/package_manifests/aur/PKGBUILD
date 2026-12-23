@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="GC-first, 5-axis orthogonal programming language with a zero-OCaml self-hosted compiler (prebuilt binary)"
 arch=('x86_64')
 url="https://keellang.github.io"
-license=('MIT')
+license=('LicenseRef-MITNC-1.0')
 depends=('glibc' 'clang')
 optdepends=(
   'z3: SMT optimization and contract verification'

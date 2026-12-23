@@ -2,12 +2,45 @@
 
 All notable changes to Keel (Core language, self-hosted compiler, runtime, and bundled `std`) are documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-23
+
+Major compiler, runtime, performance, and single-responsibility ecosystem release (`keel 1.2.0`, bundled `std 1.2.0`), preserving all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
 
 ### Added
-- LSP `textDocument/inlayHint`: inferred types for unannotated `let` bindings and return types (range-filtered, UTF-16/CRLF-safe, empty on parse/check failure).
-- Opt-in `keel lint [--strict-sigs] [--fix] [--json]`: flags top-level/method `fn` without `-> T` with `file:line:col` diagnostics; `--fix` inserts only unambiguous inferred types, re-checks, and reverts on failure.
-- `scripts/sync_package_manifests.py` and `.github/workflows/release-sync.yml` to sync Homebrew, Scoop and AUR manifests from `SHA256SUMS.txt` after each release.
+- **Cargo-style Tools & External Plugins (`INV-085`)**:
+  - External subcommand dispatch: `keel <cmd> [args...]` resolves `keel-<cmd>[.exe]` across `${KEEL_HOME:-~/.keel}/bin`, the running `keel` executable directory, and `PATH`, using true descriptor/handle inheritance (`KEEL_HOST_INHERIT_STDIO=1`) so interactive servers (`keel lsp`) stream without capture-pipe deadlocks or size caps, injecting resolved `KEEL`, `KEEL_VERSION`, `KEEL_STD_DIR`, and `KEEL_RUNTIME_DIR`, and forwarding exact exit codes.
+  - `keel --list` lists built-in subcommands and discovered `keel-*` plugins.
+  - `keel install (--path DIR | --git URL [--tag|--branch|--rev|--version] [--subdir P]) [--bin NAME] [--force] [-j N]` (with source locking, `--subdir` containment checks, symlink target rejection, and atomic binary replacement), `keel install --list`, and `keel uninstall <name>`.
+- **Parallel Compilation (`INV-085`)**:
+  - Explicit `-j N` / `--jobs N` across `keel build`, `keel run`, `keel test`, `keel install`, and legacy flag mode.
+  - Real cross-OS logical CPU detection in `default_jobs()` (`KEEL_JOBS`, uncapped Windows `NUMBER_OF_PROCESSORS` up to 64, macOS `sysctl -n hw.ncpu`, Linux `nproc` + `/proc/cpuinfo` fallback).
+  - Parallel native test execution in `keel test -j N` with deterministic sorted output.
+  - Deterministic topological **DAG-wave parallel frontend & IR lowering** (`compute_dag_waves` + bounded cache-populating workers passing resolved Git/override graphs) guaranteeing byte-identical LLVM IR (`-j 1 == -j 4`, `stage2.ll == stage3.ll`).
+- **`use <-` Syntax Hardening**:
+  - Parser rejects unparenthesized trailing blocks on the RHS of `use <-` with `E_PARSE`; desugaring adds recursive pipe-aware `.ETrailing` defense-in-depth (`E_DESUGAR`) and accurate `stmt_span` reporting for non-expression tails (`let`, local `fn`, `defer`, `import`, `use`, empty).
+- **Native ABI v2, SIMD, Multi-Core Parallelism & Wave 1–4 4-Target Optimizations (`INV-059`–`INV-084`)**:
+  - **Native ABI v2 (`ADR-0001`, `INV-066`)**: inline bump-pointer nursery allocation and unboxed primitive numeric arrays (`List[Int]`, `List[Float]`, `MutList[Int]`, `MutList[Float]`).
+  - **Portable 128-bit SIMD (`INV-065`)**: `U8x16`, `I32x4`, `I64x2`, `F64x2` types with native LLVM vector lowering and differential parity.
+  - **Disentangled Multi-Core Parallelism (`INV-060`)**: lock-free per-worker nurseries for `par.map` and `par.reduce`.
+  - **Scoped Stack Arena & `Record.build` (`INV-062`)**: bump-pointer stack arena Phase 1a for `scoped` handles.
+  - **IR & Codegen Optimization**: opt-in acyclic e-graph pass (`--opt-egraph`, `INV-059`), Z3-verified `--opt-hints` (`INV-061`), intraprocedural FIP reuse (`--opt-reuse`, `INV-063`), **Wave 1A–1C + Wave 2** (`INV-070`–`INV-076`), and **Wave 3 + Wave 4** 4-target optimizations (`INV-077`–`INV-084`):
+    - **Native (`INV-080`, `INV-083`)**: transactional inline-nursery `fastcc`, direct synchronous `@keel_unbox_<id>` calls, inline `KeelRtHdr.ticks_needed`, loop-local `MutList` disjoint TBAA, 1-shot `fastcc` minor-GC retry, per-`KeelRt` old-gen slab pool, `256 KiB` stress nursery default, Windows IOCP skip-on-success + freelist, zero-staging file I/O, and `keel-obj-v13`.
+    - **JVM (`INV-077`, `INV-081`)**: JDK 21 LTS (`major 65`) / Android 14 (`API 34`) baseline, `LoopKernel` hoist fix, owned local `MutList` unwrap, `I64x2`/`F64x2` SIMD scalarization, `ForkJoinPool` `par.map`/`par.reduce`, and non-blocking NIO `SocketChannel`/`Selector` (unlocking benchmark workloads `10`/`11`).
+    - **.NET CLR (`INV-078`, `INV-082`)**: modern .NET 10/11 CoreCLR/RyuJIT Roslyn toolchain, `aggressiveinlining`/safe `ldc.r8`/`CTBL`/`localloc`, owned `FastListI64`, `Vector128` SIMD + `Parallel.For`, `RandomAccess` file I/O, and `ValueTask` async sockets (unlocking benchmark workloads `10`/`11`).
+    - **WebAssembly (`INV-079`, `INV-084`)**: WebAssembly 1.0 `i64.rotl`/`i64.rotr`, explicit-stack `runSyncVM`, MVP SIMD scalarization, dominator CFG stackifier, flat `E|`/`C|`/`SB` Layer B with fail-closed `schema_types`, nested `WeakRef` compaction safety, pooled `ByteBuilder`, `worker_threads` `par.map`, and sandboxed `node:net` (unlocking benchmark workloads `10`/`11` under strict `Wasm_abi.version = 3`).
+  - **Experimental Backends**: direct JVM classfile/JAR + Android ART D8 backend (`--emit-jvm` / `--run-jvm`, `INV-067`, `INV-081`) and .NET CLR CIL backend (`--emit-clr` / `--run-clr`, `INV-068`, `INV-082`).
+- **Release Automation**:
+  - Added `.github/workflows/release.yml` building zero-OCaml deterministic 3-OS release archives (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) with symlink-safe staging, job-scoped permissions, validated tags, and unified `SHA256SUMS.txt` feeding `.github/workflows/release-sync.yml` (`keellang/homebrew-tap`, `keellang/scoop-bucket`, `keellang/keel-aur`).
+
+### Changed (Single-Responsibility Core & Ecosystem Extraction)
+- Extracted non-core tooling out of `keellang/keel` into dedicated public repositories (each released at `v1.0.0`, installable via `keel install --git ...` or Homebrew/Scoop/AUR, and invoked seamlessly as `keel fmt`, `keel lsp`, `keel lint`):
+  - [`keellang/keel-fmt`](https://github.com/keellang/keel-fmt) — Official canonical Keel formatter (`keel fmt`)
+  - [`keellang/keel-lsp`](https://github.com/keellang/keel-lsp) — Standalone Language Server (`keel lsp` / `keel-lsp`) with `inlayHint` and `textDocument/formatting`
+  - [`keellang/keel-lint`](https://github.com/keellang/keel-lint) — Standalone linter (`keel lint --strict-sigs [--fix] [--json]`)
+  - [`keellang/keel-playground`](https://github.com/keellang/keel-playground) — Self-hosted `wasm32-wasip1` Browser Playground (removing the 8 MiB `.wasm` binary from core git)
+- Promoted shared signature-site analysis (`check.sig_sites`) into `keel_compiler` so `keel-lsp` and `keel-lint` share one authoritative source of truth.
+- Relicensed the Keel ecosystem from MIT to the **MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`)**.
+- Fixed Windows `--run-native` stdin inheritance (`INV-064`) and executable-relative runtime directory precedence (`INV-069`).
 
 ## [1.0.0] - 2026-12-20
 
@@ -20,36 +53,6 @@ First stable public release of **Keel**, a GC-first, statically typed, immutable
   3. *Effects & Control*: Single effect row `/ {IO, Async, Mut, e}`, explicit `await`, `Result`/`Option`/`?`, LIFO `defer`, `panic`/`recover`, `use <-`, `|>`, `Bounce[T]` / `trampoline`.
   4. *Abstraction*: Package-internal inference with explicit `pub` contracts, contextual `opaque` nominal types (`[pub|internal] opaque record|class|enum`), generics `[T]`, nominal `interface` + explicit `witness` (`using:`), lexical `import extension`, and lexical `unsafe`.
   5. *Execution & Meta*: Bounded CTFE `const` (`10,000` steps / `64` frames) and single-lowering Semantic Verified SSA IR (`pub opaque enum Verified`).
-- **Frozen Binary & Interop Contracts**:
-  - `KEEL_NATIVE_ABI_VERSION 1` (`runtime/native/keel_rt.h`, `keel_cabi_v1` C11/C++17 shared & static library interop).
-  - `KMI1` versioned binary IR module cache format and `KSIG1` two-tier frontend signature cache.
-  - `Wasm_abi v3` WebAssembly 1.0 + typed ESM library export (`--emit-wasm-esm`).
-  - Read-only out-of-core export contracts: `--dump-api-json` (`keel.api.v1`) and lossless `--dump-ir-json` (`keel.ir.v1`).
-- **Bundled Standard Library (`std` 1.0.0)**:
-  - `std.io`, `std.fs`, `std.cli`, `std.env`, `std.process`, `std.path`, `std.test`, `std.net`, and `std.http` (non-blocking OS reactor backed by `kqueue` on macOS, `epoll` on Linux, and native `IOCP` on Windows).
-- **Formal Verification (`proofs/`)**:
-  - **58 / 58 audited top-level theorems** (`Admitted = 0`, `coqchk` + `Print Assumptions` clean) across `FV-1` (5-Axis Core semantic type soundness & opacity erasure), `FV-2` (Iris CSL concurrency, `Mutex` poisoning, `Channel`, LIFO `async.scope` cancellation), `FV-3a` (abstract generational GC), `FV-3b` (deductive CompCert/VST C11 verification & refinement of all 9 functions in `runtime/native/keel_gc_core.c`), `FV-4` (SSA IR validator soundness + extracted oracle), and `cabi_check` (all 5 functions of strict-C11 `runtime/native/keel_cabi_check.c`).
-- **Self-Hosted Tooling & Distribution**:
-  - Zero-OCaml 3-stage deterministic bootstrap (`Stage 1 -> Stage 2 -> Stage 3`, byte-identical `stage2.ll == stage3.ll` across Windows x64, macOS arm64, and Linux x86_64).
-  - Cargo-style CLI (`new`, `init`, `pkg`, `add`, `remove`, `lock`, `fetch`, `update`, `deps`, `override`, `cache gc`, `check`, `build`, `run`, `test`, `release-check`, `lsp`), DWARF 4 `-g` debug info, `KEEL_RT_PROFILE` profiler, and Z3-validated pure `/ {}` IR optimizer (`--opt`, `--verify-opt`).
-  - Self-hosted `wasm32-wasip1` Browser Playground (`playground/`).
-- **MIT License & Standalone Ecosystem Repositories**:
-  - Added MIT `LICENSE` (`Copyright (c) 2026 Phil Lui <phillui37@gmail.com>`).
-  - Core repository focuses strictly on the Keel language, compiler, runtime, formal proofs, Playground, and bundled `std`; companion projects live in dedicated public repositories:
-    - [`keellang/keel-web`](https://github.com/keellang/keel-web) — Pure-Keel web framework & `web_api` example
-    - [`keellang/keel-contract`](https://github.com/keellang/keel-contract) — Pure-Keel interface contract & Z3 `opaque` invariant verifier
-    - [`keellang/keel-vscode`](https://github.com/keellang/keel-vscode) — VS Code / Cursor syntax highlighting & `keel lsp` extension
-    - [`keellang/keel-benchmarks`](https://github.com/keellang/keel-benchmarks) — Cross-language 7-benchmark × 3-OS benchmark suite & report
-
-### Summary of Pre-1.0 Milestones
-- **v0.9 (P0–P3)**: Parallel Clang worker pool, lazy relocatable codegen, `KSIG1` early-cutoff summaries, `keel cache gc`, CTFE-gated `@keel_rt_tick` elision, inline scalar/Float64/div-rem/edge moves, `KeelFrame` slab pooling, bounded synchronous direct calls, Z3-verified closure devirtualization, guarded `fastcc` scalar companions, and callable function-field invocation (`INV-056`, `INV-057`).
-- **v0.9a / v0.9b**: Full `FV-4` §2a closure, strict-C11 VST ingress perimeter `keel_cabi_check.{h,c}` (58/58 theorems), and additive `keel.api.v1` capability summaries + structured type ASTs (`INV-053`–`INV-055`).
-- **v0.8 / v0.8b**: Security/network/runtime hardening (RFC 9110 HTTP parsing, IOCP teardown, bounded quotas, `O_NOFOLLOW` cache safety), Axis 4 contextual `opaque` nominal types, native `pub opaque enum Verified`, and `--dump-api-json` / `--dump-ir-json` (`INV-051`, `INV-052`).
-- **v0.7 (M0–M6 & FV-3b)**: Complete compiler rewrite in Keel, zero-OCaml 3-stage deterministic bootstrap, self-hosted `wasm32-wasip1` Playground, OCaml-free test harness, and deductive VST C11 verification of `keel_gc_core.c` (`INV-037`–`INV-050`).
-- **v0.6a / v0.6b / v0.6c**: Async OS reactor (`kqueue`/`epoll`/Windows `IOCP`), `std.net` & `std.http`, Z3 translation-validated pure `/ {}` IR optimizer, and expanded `/ IO` host builtins (`INV-034`–`INV-037`).
-- **v0.5a / v0.5b / v0.5c**: DWARF 4 `-g`, GC-rooted panic traces, `KEEL_RT_PROFILE`, `keel_cabi_v1` C/C++/C#/Java/WASM ESM interop, macOS universal binaries, Cargo-style CLI, Git SSH/HTTPS deps, overrides, `keel test`, and `release-check` (`INV-029`–`INV-033`).
-- **v0.4a–v0.4e**: Multi-file packages, `keel.toml`/`keel.lock`, workspace incremental LSP, bundled `std`, `pub import` re-exports, and `.kmi`/`.o` incremental caching (`INV-021`–`INV-028`).
-- **Core v0.3 (Stages 0–6)**: 5-Axis Core language reset, single-lowering Verified IR, WASM 1.0 & Native LLVM backends, generational GC runtime, and first self-hosting fixed point (`INV-001`–`INV-020`).
-
-### Deferred to Post-1.0 Roadmap
-- ABI-evolving performance experiments (unboxed primitive arrays, inline bump-pointer stack arenas for `scoped` handles, multi-core disentangled parallelism) and additional backends (e.g., .NET CLR / JVM) are explicitly deferred beyond v1.0.0 to preserve `KEEL_NATIVE_ABI_VERSION 1` and all 58 formal proofs.
+- **Bundled Standard Library (`std` 1.0.0)**: `std.io`, `std.fs`, `std.cli`, `std.env`, `std.process`, `std.path`, `std.test`, `std.net`, and `std.http` (`kqueue`/`epoll`/Windows `IOCP`).
+- **Formal Verification (`proofs/`)**: **59 / 59 audited top-level theorems** (`Admitted = 0`, `coqchk` + `Print Assumptions` clean) across `FV-1`, `FV-2`, `FV-3a`, `FV-3b`, `FV-4`, and `cabi_check`.
+- **Self-Hosted Tooling & MIT License**: Zero-OCaml 3-stage deterministic bootstrap (`stage2.ll == stage3.ll`), Cargo-style CLI, DWARF 4 `-g`, `KEEL_RT_PROFILE`, and Z3-validated IR optimizer.

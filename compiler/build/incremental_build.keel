@@ -1,4 +1,4 @@
-package keel_compiler version "1.0.0"
+package keel_compiler version "1.2.0"
 module build.incremental_build
 
 import package std module path
@@ -8,6 +8,7 @@ import module support.ordered_map
 import module support.symbol
 import module pkg.mod_graph as graph
 import module pkg.paths
+import module pkg.resolved_graph as rg
 import module pkg.text
 import module check.cap
 import module check.checker
@@ -436,8 +437,202 @@ fn format_graph_diag(g: graph.Graph, d: diag.Diag) -> String / {} {
 fn logical_id_of_mod(id: graph.ModId) -> String / {} =
   symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path, "")
 
+// Partition g.mg_order into topological DAG waves: wave 0 has no in-graph deps;
+// wave k depends only on modules in waves < k. Deterministic index order per wave.
+pub fn compute_dag_waves(g: graph.Graph) -> List[List[Int]] / Mut {
+  let levels = MutMap[String, Int].new()
+  let mut max_lvl = 0
+  let mod_lvls = MutList[Int].new()
+  let mut i = 0
+  while i < g.mg_order.len {
+    let mu = g.mg_order[i]
+    let mut lvl = 0
+    let mut d = 0
+    while d < mu.mu_deps.len {
+      match levels.get(mod_id_key(mu.mu_deps[d])) {
+        .Some(dl) => if dl + 1 > lvl { lvl = dl + 1 },
+        .None => unit
+      }
+      d = d + 1
+    }
+    if lvl > max_lvl { max_lvl = lvl }
+    ignore(levels.insert(mod_id_key(mu.mu_id), lvl))
+    mod_lvls.push(lvl)
+    i = i + 1
+  }
+  List[List[Int]].build { waves =>
+    let mut w = 0
+    while w <= max_lvl {
+      let wave = List[Int].build { out =>
+        let mut idx = 0
+        while idx < mod_lvls.len {
+          if mod_lvls[idx] == w { out.push(idx) }
+          idx = idx + 1
+        }
+      }
+      if wave.len > 0 { waves.push(wave) }
+      w = w + 1
+    }
+  }
+}
+
+fn parse_csv_ints(raw: String) -> List[Int] / {} = List[Int].build { out =>
+  text.split(raw, 44).for_each(tok => {
+    let b = tok.bytes()
+    if b.len > 0 {
+      let mut acc = 0
+      let mut ok = true
+      let mut i = 0
+      while i < b.len {
+        let c = b[i]
+        if c < 48 || c > 57 { ok = false } else { acc = acc * 10 + (c - 48) }
+        i = i + 1
+      }
+      if ok { out.push(acc) }
+    }
+  })
+}
+
+fn is_wave_worker() -> Bool / IO = match io.get_env("KEEL_IN_WAVE_WORKER") {
+  .Ok(.Some("1")) => true,
+  _ => false
+}
+
+// Internal DAG-wave worker: populates KSIG1 + KMI1 cache entries for assigned
+// independent module indices in a single topological wave. Never alters ordering.
+pub fn run_internal_wave_check(argv: List[String]) -> Result[Int, String] / {IO, Mut} =
+  run_internal_wave_check_with(argv, .None)
+
+pub fn run_internal_wave_check_with(
+  argv: List[String], resolved: Option[rg.ResolvedGraph]
+) -> Result[Int, String] / {IO, Mut} {
+  if argv.len != 4 { return .Err("usage: --internal-wave-check <ws> <lib|bin> <cache_dir> <indices>") }
+  let ws = argv[0]
+  let lib_mode = argv[1] == "lib"
+  let cache_dir = argv[2]
+  let target_indices = parse_csv_ints(argv[3])
+  if target_indices.len == 0 { return .Ok(0) }
+  let policy = bc.resolve_policy(.Some(cache_dir), false, false)?
+  let g = match graph.load_project_with(ws, if lib_mode { .RootLib } else { .RootEntry }, .None, resolved) {
+    .Ok(v) => v,
+    .Err(_) => return .Ok(0)
+  }
+  let stamp = bc.compiler_stamp()
+  let pre_dig = link.prelude_digest()?
+  let base = match checker.prelude_catalog() {
+    .Ok(v) => v,
+    .Err(d) => return .Err(format_graph_diag(g, d))
+  }
+  let wanted = MutSet[Int].new()
+  target_indices.for_each(idx => ignore(wanted.insert(idx)))
+  let mut max_idx = 0
+  target_indices.for_each(idx => if idx > max_idx { max_idx = idx })
+  let sig_map = MutMap[String, (st.PubSig, st.InternalSig)].new()
+  let digest_map = MutMap[String, (String, String)].new()
+  let mut i = 0
+  while i <= max_idx && i < g.mg_order.len {
+    let mu = g.mg_order[i]
+    let mk = mod_id_key(mu.mu_id)
+    let kmi_key = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
+      match digest_map.get(mod_id_key(dep)) {
+        .Some(pair) => pair,
+        .None => ("", "")
+      }
+    }) {
+      .Ok(k) => k,
+      .Err(_) => return .Ok(0)
+    }
+    let ksig_key = blake.hash_string("keel-ksig-v1\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+    if wanted.contains(i) {
+      let mut all_deps_present = true
+      let mut d = 0
+      while d < mu.mu_deps.len {
+        if !sig_map.contains(mod_id_key(mu.mu_deps[d])) { all_deps_present = false }
+        d = d + 1
+      }
+      if all_deps_present {
+        match checker.check_single_module_with_prelude(
+          base,
+          dep => match sig_map.get(mod_id_key(dep)) {
+            .Some(pair) => pair,
+            .None => panic("missing dependency signature in wave worker")
+          },
+          mu
+        ) {
+          .Ok((cm, _, has_wit)) => {
+            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit)) {
+              .Ok(raw) => bc.put_ksig(policy, ksig_key, raw),
+              .Err(_) => ()
+            }
+            match link.lower_module(cm) {
+              .Ok(m) => match codec.encode(kmi_key, mu.mu_file, m) {
+                .Ok(enc) => bc.put_kmi(policy, kmi_key, enc),
+                .Err(_) => ()
+              },
+              .Err(_) => ()
+            }
+          },
+          .Err(_) => ()
+        }
+      }
+    } else {
+      match bc.get_ksig(policy, ksig_key) {
+        .Some(sraw) => match scodec.decode(ksig_key, sraw) {
+          .Ok(summary) => {
+            ignore(sig_map.insert(mk, (summary.ms_pub, summary.ms_internal)))
+            let pd = sf.pub_sig_digest(summary.ms_pub)
+            let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, summary.ms_internal)
+            ignore(digest_map.insert(mk, (pd, idig)))
+          },
+          .Err(_) => ()
+        },
+        .None => ()
+      }
+    }
+    i = i + 1
+  }
+  .Ok(0)
+}
+
+fn cache_dir_of(policy: bc.Policy) -> Option[String] / {} = match policy {
+  .CacheReadWrite(dir) => .Some(dir),
+  _ => .None
+}
+
+fn prewarm_dag_wave(
+  policy: bc.Policy, lib_mode: Bool, g: graph.Graph, misses: List[Int], workers: Int
+) -> Unit / {IO, Mut} {
+  if workers <= 1 || misses.len < 2 || is_wave_worker() { return unit }
+  let cache_dir = match cache_dir_of(policy) { .Some(d) => d, .None => return unit }
+  let exe = match io.executable_path() { .Ok(p) => p, .Err(_) => return unit }
+  let ws = g.mg_root_pkg.pk_root
+  let mode_s = if lib_mode { "lib" } else { "bin" }
+  let n_buckets = if workers < misses.len { workers } else { misses.len }
+  let cmds = List[(String, List[String], List[(String, Option[String])])].build { out =>
+    let mut b = 0
+    while b < n_buckets {
+      let idxs = List[String].build { xs =>
+        let mut k = b
+        while k < misses.len {
+          xs.push("${misses[k]}")
+          k = k + n_buckets
+        }
+      }
+      if idxs.len > 0 {
+        out.push((
+          exe,
+          ["--internal-wave-check", ws, mode_s, cache_dir, idxs.join(",")],
+          [("KEEL_IN_WAVE_WORKER", .Some("1"))]
+        ))
+      }
+      b = b + 1
+    }
+  }
+  ignore(lc.run_parallel_commands(cmds, n_buckets))
+}
+
 fn check_and_lower_graph_cached(
-  policy: bc.Policy, lib_mode: Bool, g: graph.Graph
+  policy: bc.Policy, lib_mode: Bool, jobs_override: Option[Int], g: graph.Graph
 ) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
   let mode: cctx.EntryMode = if lib_mode { .EvalMode } else { .CliMode }
   if cache_disabled(policy) {
@@ -448,6 +643,7 @@ fn check_and_lower_graph_cached(
     let (linked, kh, km, vr, pre_dig, unit_keys) = lower_and_link_cached(policy, lib_mode, cp)?
     return .Ok((linked, kh, km, vr, 0, g.mg_order.len, pre_dig, unit_keys))
   }
+  let workers = lc.resolve_jobs(jobs_override)
   let stamp = bc.compiler_stamp()
   let pre_dig = link.prelude_digest()?
   let base = match checker.prelude_catalog() {
@@ -457,7 +653,7 @@ fn check_and_lower_graph_cached(
   let sig_map = MutMap[String, (st.PubSig, st.InternalSig)].new()
   let digest_map = MutMap[String, (String, String)].new()
   let rec_acc = cap.create_recursion_acc()
-  let mods = MutList[(String, codec.Fragment)].new()
+  let mods_by_idx = MutMap[Int, (String, codec.Fragment)].new()
   let unit_keys_mut = MutMap[String, (String, String)].new()
   let root_key = mod_id_key(g.mg_root_mod)
   let mut root_entry: Option[(String, Option[cctx.CliRet])] = .None
@@ -465,83 +661,126 @@ fn check_and_lower_graph_cached(
   let mut kmi_misses = 0
   let mut sig_hits = 0
   let mut sig_misses = 0
-  let mut i = 0
-  while i < g.mg_order.len {
-    let mu = g.mg_order[i]
-    let mk = mod_id_key(mu.mu_id)
-    let logical_id = logical_id_of_mod(mu.mu_id)
-    let is_root = mk == root_key
-    let kmi_key = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
-      match digest_map.get(mod_id_key(dep)) {
-        .Some(pair) => pair,
-        .None => panic("missing dependency digest in cached project graph")
-      }
-    }) {
-      .Ok(k) => k,
-      .Err(d) => return .Err(format_graph_diag(g, d))
-    }
-    ignore(unit_keys_mut.insert(logical_id, (kmi_key, mu.mu_file)))
-    let ksig_key = blake.hash_string("keel-ksig-v1\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
-    let mut hit_summary: Option[(scodec.ModuleSummary, codec.Fragment)] = .None
-    if !is_root {
-      match bc.get_ksig(policy, ksig_key) {
-        .Some(sraw) => match scodec.decode(ksig_key, sraw) {
-          .Ok(summary) if !summary.ms_has_witness_calls => match bc.get_kmi(policy, kmi_key) {
-            .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
-              .Ok(frag) => { hit_summary = .Some((summary, frag)) },
-              .Err(_) => ()
-            },
-            .None => ()
-          },
-          _ => ()
-        },
-        .None => ()
-      }
-    }
-    match hit_summary {
-      .Some((summary, frag)) => {
-        sig_hits = sig_hits + 1
-        kmi_hits = kmi_hits + 1
-        ignore(sig_map.insert(mk, (summary.ms_pub, summary.ms_internal)))
-        let pd = sf.pub_sig_digest(summary.ms_pub)
-        let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, summary.ms_internal)
-        ignore(digest_map.insert(mk, (pd, idig)))
-        mods.push((logical_id, frag))
-      },
-      .None => {
-        sig_misses = sig_misses + 1
-        let (cm, cg, has_wit) = match checker.check_single_module_with_prelude(
-          base,
-          dep => match sig_map.get(mod_id_key(dep)) {
-            .Some(pair) => pair,
-            .None => panic("missing dependency signature in cached project graph")
-          },
-          mu
-        ) {
-          .Ok(v) => v,
-          .Err(d) => return .Err(format_graph_diag(g, d))
-        }
-        cap.add_recursion_entry(rec_acc, cm.cm_checked.chk_catalog, cg)
-        ignore(sig_map.insert(mk, (cm.cm_pub_sig, cm.cm_internal_sig)))
-        let pd = sf.pub_sig_digest(cm.cm_pub_sig)
-        let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, cm.cm_internal_sig)
-        ignore(digest_map.insert(mk, (pd, idig)))
-        if !is_root {
-          match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit)) {
-            .Ok(raw) => bc.put_ksig(policy, ksig_key, raw),
-            .Err(_) => ()
+  let waves = compute_dag_waves(g)
+  let mut wi = 0
+  while wi < waves.len {
+    let wave = waves[wi]
+    if workers > 1 && cache_writable(policy) && wave.len >= 2 {
+      let wave_misses = List[Int].build { out =>
+        let mut k = 0
+        while k < wave.len {
+          let idx = wave[k]
+          let mu = g.mg_order[idx]
+          let mk = mod_id_key(mu.mu_id)
+          if mk != root_key {
+            match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
+              match digest_map.get(mod_id_key(dep)) { .Some(p) => p, .None => ("", "") }
+            }) {
+              .Ok(kk) => {
+                let sk = blake.hash_string("keel-ksig-v1\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+                match bc.get_ksig(policy, sk) {
+                  .None => out.push(idx),
+                  .Some(_) => match bc.get_kmi(policy, kk) { .None => out.push(idx), .Some(_) => unit }
+                }
+              },
+              .Err(_) => unit
+            }
           }
-        } else {
-          let validated = match checker.validate_root_module(g, mode, "main", cm) {
+          k = k + 1
+        }
+      }
+      if wave_misses.len >= 2 {
+        prewarm_dag_wave(policy, lib_mode, g, wave_misses, workers)
+      }
+    }
+    let mut k = 0
+    while k < wave.len {
+      let i = wave[k]
+      let mu = g.mg_order[i]
+      let mk = mod_id_key(mu.mu_id)
+      let logical_id = logical_id_of_mod(mu.mu_id)
+      let is_root = mk == root_key
+      let kmi_key = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
+        match digest_map.get(mod_id_key(dep)) {
+          .Some(pair) => pair,
+          .None => panic("missing dependency digest in cached project graph")
+        }
+      }) {
+        .Ok(k2) => k2,
+        .Err(d) => return .Err(format_graph_diag(g, d))
+      }
+      ignore(unit_keys_mut.insert(logical_id, (kmi_key, mu.mu_file)))
+      let ksig_key = blake.hash_string("keel-ksig-v1\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+      let mut hit_summary: Option[(scodec.ModuleSummary, codec.Fragment)] = .None
+      if !is_root {
+        match bc.get_ksig(policy, ksig_key) {
+          .Some(sraw) => match scodec.decode(ksig_key, sraw) {
+            .Ok(summary) if !summary.ms_has_witness_calls => match bc.get_kmi(policy, kmi_key) {
+              .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
+                .Ok(frag) => { hit_summary = .Some((summary, frag)) },
+                .Err(_) => ()
+              },
+              .None => ()
+            },
+            _ => ()
+          },
+          .None => ()
+        }
+      }
+      match hit_summary {
+        .Some((summary, frag)) => {
+          sig_hits = sig_hits + 1
+          kmi_hits = kmi_hits + 1
+          ignore(sig_map.insert(mk, (summary.ms_pub, summary.ms_internal)))
+          let pd = sf.pub_sig_digest(summary.ms_pub)
+          let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, summary.ms_internal)
+          ignore(digest_map.insert(mk, (pd, idig)))
+          ignore(mods_by_idx.insert(i, (logical_id, frag)))
+        },
+        .None => {
+          sig_misses = sig_misses + 1
+          let (cm, cg, has_wit) = match checker.check_single_module_with_prelude(
+            base,
+            dep => match sig_map.get(mod_id_key(dep)) {
+              .Some(pair) => pair,
+              .None => panic("missing dependency signature in cached project graph")
+            },
+            mu
+          ) {
             .Ok(v) => v,
             .Err(d) => return .Err(format_graph_diag(g, d))
           }
-          root_entry = .Some(validated)
-        }
-        let frag = match bc.get_kmi(policy, kmi_key) {
-          .Some(raw) => match codec.decode(kmi_key, mu.mu_file, raw) {
-            .Ok(m) => { kmi_hits = kmi_hits + 1; m },
-            .Err(_) => {
+          cap.add_recursion_entry(rec_acc, cm.cm_checked.chk_catalog, cg)
+          ignore(sig_map.insert(mk, (cm.cm_pub_sig, cm.cm_internal_sig)))
+          let pd = sf.pub_sig_digest(cm.cm_pub_sig)
+          let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, cm.cm_internal_sig)
+          ignore(digest_map.insert(mk, (pd, idig)))
+          if !is_root {
+            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit)) {
+              .Ok(raw) => bc.put_ksig(policy, ksig_key, raw),
+              .Err(_) => ()
+            }
+          } else {
+            let validated = match checker.validate_root_module(g, mode, "main", cm) {
+              .Ok(v) => v,
+              .Err(d) => return .Err(format_graph_diag(g, d))
+            }
+            root_entry = .Some(validated)
+          }
+          let frag = match bc.get_kmi(policy, kmi_key) {
+            .Some(raw) => match codec.decode(kmi_key, mu.mu_file, raw) {
+              .Ok(m) => { kmi_hits = kmi_hits + 1; m },
+              .Err(_) => {
+                kmi_misses = kmi_misses + 1
+                let m = link.lower_module(cm)?
+                match codec.encode(kmi_key, mu.mu_file, m) {
+                  .Ok(enc) => bc.put_kmi(policy, kmi_key, enc),
+                  .Err(_) => ()
+                }
+                m
+              }
+            },
+            .None => {
               kmi_misses = kmi_misses + 1
               let m = link.lower_module(cm)?
               match codec.encode(kmi_key, mu.mu_file, m) {
@@ -550,21 +789,22 @@ fn check_and_lower_graph_cached(
               }
               m
             }
-          },
-          .None => {
-            kmi_misses = kmi_misses + 1
-            let m = link.lower_module(cm)?
-            match codec.encode(kmi_key, mu.mu_file, m) {
-              .Ok(enc) => bc.put_kmi(policy, kmi_key, enc),
-              .Err(_) => ()
-            }
-            m
           }
+          ignore(mods_by_idx.insert(i, (logical_id, frag)))
         }
-        mods.push((logical_id, frag))
       }
+      k = k + 1
     }
-    i = i + 1
+    wi = wi + 1
+  }
+  let mods = MutList[(String, codec.Fragment)].new()
+  let mut mi = 0
+  while mi < g.mg_order.len {
+    match mods_by_idx.get(mi) {
+      .Some(pair) => mods.push(pair),
+      .None => return .Err("missing module fragment in DAG wave output")
+    }
+    mi = mi + 1
   }
   match cap.finish_recursion_acc(rec_acc) {
     .Ok(_) => (),
@@ -617,7 +857,7 @@ fn build_cached_objs(
   hints_digest: String, debug: Bool, mode_tag: String, pre_dig: String, unit_keys: Map[String, (String, String)],
   extra_flags: List[String], clang_fp: String, headers_digest: String,
   runtime_dir: String, c_files: List[String], plan: reloc.LazySplitPlan,
-  temps: MutList[String]
+  jobs_override: Option[Int], temps: MutList[String]
 ) -> Result[(List[String], List[String], List[String], List[String], Int, Int, Bool, Int, Int, Int), String] / {IO, Mut} {
   let disabled = cache_disabled(policy)
   let writable = cache_writable(policy)
@@ -731,7 +971,7 @@ fn build_cached_objs(
     i = i + 1
   }
   if batch_jobs.len > 0 {
-    lc.compile_batch_rsp(clang_bin, batch_jobs.snapshot(), lc.default_jobs())?
+    lc.compile_batch_rsp(clang_bin, batch_jobs.snapshot(), lc.resolve_jobs(jobs_override))?
   }
   if !disabled && writable {
     let mut ui = 0
@@ -787,7 +1027,7 @@ fn arch_tag(arch: lc.native.ArchSpec) -> String / {} = match arch {
 fn build_checked_project_slice(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
   hints_digest: String, debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
-  arch: lc.native.ArchSpec, headers_digest: String, runtime_dir: String,
+  arch: lc.native.ArchSpec, jobs_override: Option[Int], headers_digest: String, runtime_dir: String,
   c_files: List[String], plan: reloc.LazySplitPlan, output: String, temps: MutList[String],
   kmi_hits: Int, kmi_misses: Int, verify_retries: Int, sig_hits: Int, sig_misses: Int
 ) -> Result[Stats, String] / {IO, Mut} {
@@ -801,7 +1041,7 @@ fn build_checked_project_slice(
   let mode_tag = if plan.lsp_opt_reuse { "exe:reuse" } else { "exe" }
   let (unit_objs, rt_objs, unit_obj_keys, rt_obj_keys, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses, ci) =
     build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, mode_tag, pre_dig, unit_keys,
-                      extra_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, temps)?
+                      extra_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, jobs_override, temps)?
   let glue_key = if disabled { "" } else {
     blake.hash_string("keel-glue-v1\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${dbg_s}\u{0000}exe\u{0000}${plan.lsp_glue_ll}")
   }
@@ -886,7 +1126,7 @@ fn cleanup_temps(temps: MutList[String]) -> Unit / {IO, Mut} {
 fn finish_project_build(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
   verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool, debug: Bool, opt_reuse: Bool,
-  arch: lc.native.ArchSpec, headers_digest: String, runtime_dir: String,
+  arch: lc.native.ArchSpec, jobs_override: Option[Int], headers_digest: String, runtime_dir: String,
   c_files: List[String], output: String,
   raw_linked: link.Linked, kmi_hits: Int, kmi_misses: Int, verify_retries: Int,
   sig_hits: Int, sig_misses: Int, pre_dig: String, unit_keys: Map[String, (String, String)]
@@ -902,11 +1142,11 @@ fn finish_project_build(
       temps.push(s_arm)
       temps.push(s_x86)
       let st1 = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchArm64, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchArm64, jobs_override, headers_digest, runtime_dir,
         c_files, plan, s_arm, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       let st2 = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchX86_64, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchX86_64, jobs_override, headers_digest, runtime_dir,
         c_files, plan, s_x86, temps, 0, 0, 0, 0, 0
       )?
       lc.combine_universal_lipo([s_arm, s_x86], output)?
@@ -917,7 +1157,7 @@ fn finish_project_build(
     },
     _ => {
       let stats = build_checked_project_slice(
-        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, arch, headers_digest, runtime_dir,
+        policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, arch, jobs_override, headers_digest, runtime_dir,
         c_files, plan, output, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       if debug { lc.ensure_darwin_dsym(output)? }
@@ -927,11 +1167,11 @@ fn finish_project_build(
   }
 }
 
-pub fn build_checked_project_with_options(
+pub fn build_checked_project_with_options_jobs(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
-  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
-  cp: checker.CheckedProject
+  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, jobs_override: Option[Int],
+  runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[Stats, String] / {IO, Mut} {
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
   let opt_ir = match opt_ir_flag { .Some(b) => b, .None => false }
@@ -943,11 +1183,22 @@ pub fn build_checked_project_with_options(
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_cached(policy, false, cp)?
   finish_project_build(
-    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch,
+    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, jobs_override,
     headers_digest, runtime_dir, c_files, output, raw_linked,
     kmi_hits, kmi_misses, verify_retries, 0, cp.cp_modules.len, pre_dig, unit_keys
   )
 }
+
+pub fn build_checked_project_with_options(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
+  cp: checker.CheckedProject
+) -> Result[Stats, String] / {IO, Mut} =
+  build_checked_project_with_options_jobs(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
+    debug, opt_reuse, arch, .None, runtime_dir, output, cp
+  )
 
 pub fn build_checked_project_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -982,11 +1233,11 @@ pub fn build_checked_project(
     debug, false, arch, runtime_dir, output, cp
   )
 
-pub fn build_project_graph_with_options(
+pub fn build_project_graph_with_options_jobs(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
-  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
-  g: graph.Graph
+  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, jobs_override: Option[Int],
+  runtime_dir: String, output: String, g: graph.Graph
 ) -> Result[Stats, String] / {IO, Mut} {
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
   let opt_ir = match opt_ir_flag { .Some(b) => b, .None => false }
@@ -997,13 +1248,24 @@ pub fn build_project_graph_with_options(
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys) =
-    check_and_lower_graph_cached(policy, false, g)?
+    check_and_lower_graph_cached(policy, false, jobs_override, g)?
   finish_project_build(
-    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch,
+    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, jobs_override,
     headers_digest, runtime_dir, c_files, output, raw_linked,
     kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys
   )
 }
+
+pub fn build_project_graph_with_options(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, runtime_dir: String, output: String,
+  g: graph.Graph
+) -> Result[Stats, String] / {IO, Mut} =
+  build_project_graph_with_options_jobs(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
+    debug, opt_reuse, arch, .None, runtime_dir, output, g
+  )
 
 pub fn build_project_graph_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -1055,7 +1317,7 @@ fn build_checked_library_slice(
   let lib_mode_tag = if plan.lsp_opt_reuse { "lib:${manifest.em_prefix}:reuse" } else { "lib:${manifest.em_prefix}" }
   let (unit_objs, rt_objs, _, _, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses, ci) =
     build_cached_objs(policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, lib_mode_tag, pre_dig, unit_keys,
-                      cf_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, temps)?
+                      cf_flags, clang_fp, headers_digest, runtime_dir, c_files, plan, .None, temps)?
   let glue_ll = bc.create_staging_path(policy, "keel-glue", ".ll")?
   let glue_obj = bc.create_staging_path(policy, "keel-glue", bc.obj_ext())?
   let shim_obj = bc.create_staging_path(policy, "keel-shim", bc.obj_ext())?
@@ -1260,21 +1522,31 @@ pub fn run_checked_project_json(
   else { .Err("native binary exited with code ${code}: ${trim("${stderr_s}\n${stdout_s}")}") }
 }
 
-pub fn run_project_graph_live_with_options(
+pub fn run_project_graph_live_with_options_jobs(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
-  debug: Bool, opt_reuse: Bool, args: List[String], runtime_dir: String, g: graph.Graph
+  debug: Bool, opt_reuse: Bool, jobs_override: Option[Int], args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} {
   let exe_suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
   let exe_path = bc.create_staging_path(policy, "keel-inc", exe_suffix)?
   defer { bc.remove_exe_with_sidecars(exe_path) }
-  let stats = build_project_graph_with_options(
+  let stats = build_project_graph_with_options_jobs(
     policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
-    debug, opt_reuse, .ArchHost, runtime_dir, exe_path, g
+    debug, opt_reuse, .ArchHost, jobs_override, runtime_dir, exe_path, g
   )?
   let code = lc.run_executable_live(exe_path, args)?
   .Ok((code, stats))
 }
+
+pub fn run_project_graph_live_with_options(
+  policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
+  opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
+  debug: Bool, opt_reuse: Bool, args: List[String], runtime_dir: String, g: graph.Graph
+) -> Result[(Int, Stats), String] / {IO, Mut} =
+  run_project_graph_live_with_options_jobs(
+    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
+    debug, opt_reuse, .None, args, runtime_dir, g
+  )
 
 pub fn run_project_graph_live_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -1359,7 +1631,7 @@ fn build_cached_runtime_only(
     i = i + 1
   }
   if batch_jobs.len > 0 {
-    lc.compile_batch_rsp(clang_bin, batch_jobs.snapshot(), lc.default_jobs())?
+    lc.compile_batch_rsp(clang_bin, batch_jobs.snapshot(), lc.resolve_jobs(.None))?
   }
   if rt_pending.len > 0 {
     let headers_ok = match runtime_headers_digest(runtime_dir) {

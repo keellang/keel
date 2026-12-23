@@ -1,0 +1,469 @@
+package keel_compiler version "1.2.0"
+module cli.cli_plugin
+
+import package std module path
+import module support.diag
+import module pkg.text as text
+import module support.ordered_map as ordered
+import module cli.cli_args as args
+import module pkg.mod_graph as graph
+import module pkg.manifest
+import module pkg.paths
+import module pkg.resolver
+import module pkg.semver
+import module pkg_host.git_transport as git
+import module pkg_host.pkg_cache as cache
+import module pkg_host.pkg_manager as pm
+import module build.build_cache as bc
+import module build.incremental_build as build
+import module llvm.llvm_compile as lc
+
+const official: List[String] = ["fmt", "lsp", "lint"]
+const inherit_stdio_key: String = "KEEL_HOST_INHERIT_STDIO"
+
+fn env(name: String) -> String / IO = match io.get_env(name) {
+  .Ok(.Some(v)) => v,
+  _ => ""
+}
+
+fn home() -> String / IO {
+  let h = env("KEEL_HOME")
+  if h != "" { return h }
+  let u = env("USERPROFILE")
+  if u != "" { return path.join(u, ".keel") }
+  let x = env("HOME")
+  if x != "" { return path.join(x, ".keel") }
+  ".keel"
+}
+
+fn is_official(name: String) -> Bool / {} {
+  let mut i = 0
+  while i < official.len { if official[i] == name { return true }; i = i + 1 }
+  false
+}
+
+fn valid_name(name: String) -> Bool / {} {
+  let b = name.bytes()
+  if b.len == 0 { return false }
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 95) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn exists_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(q) => match io.metadata(q) { .Ok(("file", _)) => true, _ => false },
+    _ => false
+  },
+  _ => false
+}
+
+fn is_symlink(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("symlink", _)) => true,
+  _ => false
+}
+
+fn path_within(root: String, child: String) -> Bool / {} {
+  let rb = root.bytes()
+  let cb = child.bytes()
+  if cb.len < rb.len || cb[0..<rb.len] != rb { return false }
+  if cb.len == rb.len { return true }
+  let sep = cb[rb.len]
+  sep == 47 || sep == 92 || (rb.len > 0 && (rb[rb.len - 1] == 47 || rb[rb.len - 1] == 92))
+}
+
+fn valid_subdir(sub: String) -> Bool / {} {
+  let b = sub.bytes()
+  if b.len == 0 { return false }
+  if b[0] == 47 || b[0] == 92 { return false }
+  if b.len >= 2 && b[1] == 58 { return false }
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 0 || b[i] == 92 { return false }
+    i = i + 1
+  }
+  let parts = text.split(sub, 47)
+  let mut j = 0
+  while j < parts.len {
+    if parts[j] == ".." { return false }
+    j = j + 1
+  }
+  true
+}
+
+fn suffix() -> String / IO = if io.platform().0 == "windows" { ".exe" } else { "" }
+
+fn path_dirs() -> List[String] / IO {
+  let sep = if io.platform().0 == "windows" { 59 } else { 58 }
+  let dirs = env("PATH")
+  List[String].build { out =>
+    text.split(dirs, sep).for_each(d => if d != "" { out.push(d) })
+  }
+}
+
+fn candidates(name: String) -> List[String] / {IO, Mut} {
+  let file = "keel-${name}${suffix()}"
+  let out = MutList[String].new()
+  let installed = path.join(path.join(home(), "bin"), file)
+  if exists_file(installed) { out.push(installed) }
+  match io.executable_path() {
+    .Ok(exe) => {
+      let beside = path.join(path.dirname(exe), file)
+      if exists_file(beside) { out.push(beside) }
+    },
+    _ => unit
+  }
+  let parts = path_dirs()
+  let mut i = 0
+  while i < parts.len {
+    let p = path.join(parts[i], file)
+    if exists_file(p) { out.push(p) }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn install_name(raw: String) -> String / {} {
+  let b = raw.bytes()
+  let mut out = ""
+  let mut i = 0
+  while i < b.len {
+    out = out.concat(if b[i] == 95 { "-" } else { text.decode(b[i..<i + 1]) })
+    i = i + 1
+  }
+  out
+}
+
+fn install_db() -> String / IO = path.join(path.join(home(), "bin"), ".keel-installs.txt")
+
+fn read_install_db() -> List[String] / IO = match io.read_file(install_db()) {
+  .Ok(raw) => text.split(raw, 10),
+  .Err(_) => []
+}
+
+fn tracked_name(line: String) -> String / {} {
+  let parts = text.split(line, 9)
+  if parts.len > 0 { parts[0] } else { "" }
+}
+
+fn write_install_db(entries: List[String]) -> Result[Unit, String] / IO {
+  let mut raw = ""
+  let mut i = 0
+  while i < entries.len {
+    if entries[i] != "" { raw = raw.concat(entries[i]).concat("\n") }
+    i = i + 1
+  }
+  io.write_file(install_db(), raw)
+}
+
+fn install_binary(staging: String, target: String) -> Result[Unit, String] / IO {
+  if is_symlink(target) {
+    return .Err("refusing to overwrite symlink target: ${target}")
+  }
+  if !bc.install_cached_bin(staging, target) {
+    return .Err("failed to atomically install ${target}")
+  }
+  .Ok(unit)
+}
+
+fn resolve_git_install_dir(url: String, f: Map[String, String]) -> Result[String, String] / {IO, Mut} {
+  match f.get("--subdir") {
+    .Some(sub) if sub != "" && sub != "." && !valid_subdir(sub) =>
+      return .Err("invalid --subdir path: ${sub}"),
+    _ => unit
+  }
+  let offline = f.contains("--offline")
+  let policy = git.default_policy(args.allow_local_git(), offline)
+  let root = args.report(cache.resolve_cache_root())?
+  let home_dir = args.report(cache.isolated_home_dir(root))?
+  let bare = cache.bare_repo_dir(root, url)
+  args.report(cache.mkdir_p(path.dirname(bare)))?
+  // Release the source lock before cache.materialize_commit, which acquires it internally.
+  let commit = args.report(cache.with_source_lock(root, url, () => {
+    git.ensure_bare_repo(policy, home_dir, bare, url)?
+    match f.get("--rev") {
+      .Some(r) => git.resolve_ref(policy, home_dir, bare, url, .RefRev, r),
+      .None => match f.get("--tag") {
+        .Some(t) => git.resolve_ref(policy, home_dir, bare, url, .RefTag, t),
+        .None => match f.get("--branch") {
+          .Some(b) => git.resolve_ref(policy, home_dir, bare, url, .RefBranch, b),
+          .None => match f.get("--version") {
+            .Some(req_s) => {
+              let req = match semver.parse_requirement(req_s) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(diag.Diag("E_MANIFEST", "invalid --version requirement '${req_s}': ${msg}", []))
+              }
+              let tags = git.list_semver_tags(policy, home_dir, bare)?
+              let mut best: Option[resolver.GitReleaseTag] = .None
+              let mut ti = 0
+              while ti < tags.len {
+                let t = tags[ti]
+                if semver.matches(req, t.gt_version) {
+                  match best {
+                    .None => { best = .Some(t) },
+                    .Some(cur) => if semver.compare_version(t.gt_version, cur.gt_version) > 0 { best = .Some(t) }
+                  }
+                }
+                ti = ti + 1
+              }
+              match best {
+                .Some(b) => .Ok(b.gt_commit),
+                .None => .Err(diag.Diag("E_GIT", "no git tag in ${url} satisfies version ${req_s}", []))
+              }
+            },
+            .None => {
+              let def_b = match git.ls_remote_default_branch(policy, home_dir, url)? {
+                .Some(b) => b,
+                .None => "main"
+              }
+              match git.resolve_ref(policy, home_dir, bare, url, .RefBranch, def_b) {
+                .Ok(sha) => .Ok(sha),
+                .Err(_) => git.resolve_ref(policy, home_dir, bare, url, .RefBranch, "master")
+              }
+            }
+          }
+        }
+      }
+    }
+  }))?
+  let mat = args.report(cache.materialize_commit(policy, root, url, commit))?
+  match f.get("--subdir") {
+    .Some(sub) if sub != "" && sub != "." => {
+      let joined = path.join(mat, sub)
+      let mat_real = match io.realpath(mat) { .Ok(v) => v, .Err(e) => return .Err("failed to resolve cache dir: ${e}") }
+      let sub_real = match io.realpath(joined) { .Ok(v) => v, .Err(e) => return .Err("invalid --subdir '${sub}': ${e}") }
+      if !path_within(mat_real, sub_real) {
+        return .Err("--subdir '${sub}' escapes materialized repository")
+      }
+      .Ok(sub_real)
+    },
+    _ => .Ok(mat)
+  }
+}
+
+fn install_dir(raw_path: String, f: Map[String, String], jobs: Option[Int]) -> Result[Int, String] / {IO, Mut} {
+  let source = match io.realpath(raw_path) { .Ok(p) => p, .Err(_) => raw_path }
+  let manifest_path = path.join(source, "keel.toml")
+  let m = args.report(manifest.parse(manifest_path, io.read_file(manifest_path)?))?
+  let requested = f.get("--bin")
+  let force = f.contains("--force")
+  let name0 = match requested { .Some(v) => v, .None => install_name(m.name) }
+  if !valid_name(name0) { return .Err("invalid install binary name: ${name0}") }
+  let bin_dir = path.join(home(), "bin")
+  args.report(cache.mkdir_p(bin_dir))?
+  let suffix0 = suffix()
+  let target = path.join(bin_dir, name0.concat(suffix0))
+  if is_symlink(target) {
+    return .Err("refusing to overwrite symlink target: ${target}")
+  }
+  if exists_file(target) && !force {
+    return .Err("${target} already exists; pass --force to overwrite")
+  }
+  let mode = args.mode(f)
+  let auto_sync = mode != pm.LoadMode.Locked && mode != pm.LoadMode.Frozen
+  let resolved = args.report(pm.ensure_synced_graph(false, mode, args.allow_local_git(), auto_sync, cache.resolve_cache_root, source))?
+  let graph0 = args.report(graph.load_project_with(source, .RootEntry, .None, resolved))?
+  let build_policy = bc.resolve_policy(.None, false, false)?
+  let staging = bc.create_staging_path(build_policy, "keel-install-${name0}", suffix0)?
+  defer { bc.remove_exe_with_sidecars(staging) }
+  ignore(build.build_project_graph_with_options_jobs(
+    build_policy, false, .None, .Some("-O2"), .Some(true), false,
+    .None, false, false, false, .ArchHost, jobs, lc.default_runtime_dir()?, staging, graph0
+  )?)
+  install_binary(staging, target)?
+  let kept = MutList[String].new()
+  let old = read_install_db()
+  let mut i = 0
+  while i < old.len {
+    if old[i] != "" && tracked_name(old[i]) != name0 { kept.push(old[i]) }
+    i = i + 1
+  }
+  kept.push("${name0}\t${target}")
+  write_install_db(kept.snapshot())?
+  io.println("installed ${name0} -> ${target}")?
+  .Ok(0)
+}
+
+fn list_installed() -> Result[Int, String] / {IO, Mut} {
+  let rows = read_install_db()
+  let mut printed = 0
+  let mut i = 0
+  while i < rows.len {
+    if rows[i] != "" {
+      io.println(rows[i])?
+      printed = printed + 1
+    }
+    i = i + 1
+  }
+  if printed == 0 {
+    let bin_dir = path.join(home(), "bin")
+    match io.read_dir(bin_dir) {
+      .Ok(xs) => {
+        let sorted = ordered.sort_pairs(xs.map(n => (n, n)))
+        let mut j = 0
+        while j < sorted.len {
+          let n = sorted[j].0
+          if n.bytes().len > 0 && n.bytes()[0] != 46 {
+            io.println("${n}\t${path.join(bin_dir, n)}")?
+          }
+          j = j + 1
+        }
+      },
+      _ => unit
+    }
+  }
+  .Ok(0)
+}
+
+pub fn install(argv: List[String]) -> Result[Int, String] / {IO, Mut} {
+  let o = args.parse(argv, ["--list", "--force", "--locked", "--offline", "--frozen"],
+    ["--path", "--git", "--tag", "--branch", "--rev", "--version", "--subdir", "--bin", "--jobs"], 0)?
+  if o.flags.contains("--list") { return list_installed() }
+  let jobs: Option[Int] = match o.flags.get("--jobs") {
+    .Some(s) => .Some(lc.parse_jobs_str(s)?),
+    .None => .None
+  }
+  match o.flags.get("--path") {
+    .Some(p) => install_dir(p, o.flags, jobs),
+    .None => match o.flags.get("--git") {
+      .Some(url) => {
+        let dir = resolve_git_install_dir(url, o.flags)?
+        install_dir(dir, o.flags, jobs)
+      },
+      .None => .Err("keel install requires --path DIR or --git URL")
+    }
+  }
+}
+
+pub fn uninstall(argv: List[String]) -> Result[Int, String] / {IO, Mut} {
+  if argv.len != 1 { return .Err("usage: keel uninstall <name>") }
+  let name = argv[0]
+  if !valid_name(name) { return .Err("invalid tool name: ${name}") }
+  let bin_dir = path.join(home(), "bin")
+  let alt = if name.bytes().len >= 5 && name.bytes()[0..<5] == b"keel-" {
+    text.decode(name.bytes()[5..<name.bytes().len])
+  } else {
+    "keel-${name}"
+  }
+  let names = [name, alt]
+  let mut removed = false
+  let mut i = 0
+  while i < names.len {
+    let p = path.join(bin_dir, names[i].concat(suffix()))
+    if exists_file(p) {
+      io.remove_file(p)?
+      removed = true
+    }
+    i = i + 1
+  }
+  let old = read_install_db()
+  let kept = MutList[String].new()
+  i = 0
+  while i < old.len {
+    let tn = tracked_name(old[i])
+    if old[i] != "" && tn != name && tn != alt { kept.push(old[i]) }
+    i = i + 1
+  }
+  if removed { write_install_db(kept.snapshot())? }
+  if !removed { return .Err("${name} is not installed in ${bin_dir}") }
+  io.println("uninstalled ${name}")?
+  .Ok(0)
+}
+
+pub fn dispatch(name: String, rest: List[String]) -> Result[Int, String] / {IO, Mut} {
+  if !valid_name(name) {
+    return .Err("invalid external subcommand '${name}': use ASCII letters, digits, '-' or '_'")
+  }
+  let found = candidates(name)
+  if found.len == 0 {
+    let hint = if is_official(name) {
+      " Install it with 'keel install --git https://github.com/keellang/keel-${name}'."
+    } else { "" }
+    return .Err("keel-${name} not found.${hint}")
+  }
+  let exe = found[0]
+  let running = match io.executable_path() { .Ok(v) => v, .Err(_) => "keel" }
+  let cwd = match io.current_dir() { .Ok(d) => d, .Err(_) => "." }
+  let overrides = List[(String, Option[String])].build { out =>
+    out.push((inherit_stdio_key, .Some("1")))
+    out.push(("KEEL", .Some(running)))
+    out.push(("KEEL_VERSION", .Some("1.2.0")))
+    let sd = env("KEEL_STD_DIR")
+    if sd != "" {
+      out.push(("KEEL_STD_DIR", .Some(sd)))
+    } else {
+      match paths.builtin_std(cwd, .None) {
+        .Ok(std_manifest) => out.push(("KEEL_STD_DIR", .Some(paths.parent(std_manifest)))),
+        .Err(_) => unit
+      }
+    }
+    let rd = env("KEEL_RUNTIME_DIR")
+    if rd != "" {
+      out.push(("KEEL_RUNTIME_DIR", .Some(rd)))
+    } else {
+      match lc.default_runtime_dir() {
+        .Ok(dir) => out.push(("KEEL_RUNTIME_DIR", .Some(dir))),
+        .Err(_) => unit
+      }
+    }
+  }
+  match io.run_with(exe, rest, b"", overrides, .None, 0) {
+    .Ok((code, _, _)) => .Ok(code),
+    .Err(e) => .Err("failed to execute keel-${name}: ${e}")
+  }
+}
+
+pub fn list_plugins() -> Result[Int, String] / {IO, Mut} {
+  let names = MutMap[String, String].new()
+  let builtins = [
+    "new", "init", "pkg", "add", "remove", "lock", "fetch", "update", "deps", "tree",
+    "override", "cache", "check", "build", "run", "test", "install", "uninstall",
+    "release-check", "help", "version"
+  ]
+  let mut i = 0
+  while i < builtins.len { ignore(names.insert(builtins[i], "builtin")); i = i + 1 }
+  let dirs = MutList[String].new()
+  dirs.push(path.join(home(), "bin"))
+  match io.executable_path() {
+    .Ok(v) => dirs.push(path.dirname(v)),
+    _ => unit
+  }
+  path_dirs().for_each(d => dirs.push(d))
+  let mut d = 0
+  while d < dirs.len {
+    if dirs[d] != "" {
+      match io.read_dir(dirs[d]) {
+        .Ok(xs) => {
+          let mut j = 0
+          while j < xs.len {
+            let n = xs[j]
+            let nb = n.bytes()
+            if nb.len > 5 && nb[0..<5] == b"keel-" {
+              let sub = text.decode(nb[5..<nb.len])
+              let sb = sub.bytes()
+              let clean = if sb.len > 4 && sb[(sb.len - 4)..<sb.len] == b".exe" {
+                text.decode(sb[0..<(sb.len - 4)])
+              } else { sub }
+              if valid_name(clean) && !names.contains(clean) {
+                ignore(names.insert(clean, path.join(dirs[d], n)))
+              }
+            }
+            j = j + 1
+          }
+        },
+        _ => unit
+      }
+    }
+    d = d + 1
+  }
+  let entries = ordered.sort_pairs(names.entries())
+  let mut k = 0
+  while k < entries.len { io.println("${entries[k].0}\t${entries[k].1}")?; k = k + 1 }
+  .Ok(0)
+}

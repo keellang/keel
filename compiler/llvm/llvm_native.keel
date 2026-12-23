@@ -1,4 +1,4 @@
-package keel_compiler version "1.0.0"
+package keel_compiler version "1.2.0"
 module llvm.llvm_native
 
 import module ir.ir_export as exports
@@ -461,15 +461,59 @@ fn parse_pos_int(raw: String) -> Option[Int] / {} {
   if acc <= 0 { .None } else { .Some(acc) }
 }
 
+fn clamp_jobs(n: Int) -> Int / {} = if n < 1 { 1 } else if n > 64 { 64 } else { n }
+
+pub fn parse_jobs_str(raw: String) -> Result[Int, String] / {} = match parse_pos_int(trim(raw)) {
+  .Some(n) => if n > 64 { .Err("invalid --jobs value '${raw}': expected integer 1..64") } else { .Ok(n) },
+  .None => .Err("invalid --jobs value '${raw}': expected integer 1..64")
+}
+
+fn probe_jobs(program: String, args: List[String]) -> Option[Int] / IO {
+  match io.run_with(program, args, b"", [], .None, 1000) {
+    .Ok((code, out, _)) if code == 0 => match out.to_string() { .Ok(s) => match parse_pos_int(trim(s)) { .Some(n) => .Some(clamp_jobs(n)), .None => .None }, _ => .None },
+    _ => .None
+  }
+}
+
+fn probe_proc_cpuinfo() -> Option[Int] / IO {
+  match io.read_file("/proc/cpuinfo") {
+    .Ok(raw) => {
+      let lines = raw.bytes()
+      let mut count = 0
+      let mut start = 0
+      let mut i = 0
+      while i <= lines.len {
+        if i == lines.len || lines[i] == 10 {
+          if i - start >= 9 && lines[start..<start + 9] == b"processor" {
+            count = count + 1
+          }
+          start = i + 1
+        }
+        i = i + 1
+      }
+      if count > 0 { .Some(clamp_jobs(count)) } else { .None }
+    },
+    .Err(_) => .None
+  }
+}
+
 pub fn default_jobs() -> Int / IO {
-  match parse_pos_int(env("KEEL_JOBS")) {
-    .Some(n) => return if n > 32 { 32 } else { n },
-    .None => unit
+  match parse_pos_int(env("KEEL_JOBS")) { .Some(n) => return clamp_jobs(n), .None => unit }
+  let os = io.platform().0
+  if os == "windows" {
+    match parse_pos_int(env("NUMBER_OF_PROCESSORS")) { .Some(n) => return clamp_jobs(n), .None => unit }
+  } else if os == "macos" || os == "darwin" {
+    match probe_jobs("sysctl", ["-n", "hw.ncpu"]) { .Some(n) => return n, .None => unit }
+  } else {
+    match probe_jobs("nproc", []) { .Some(n) => return n, .None => unit }
+    match probe_proc_cpuinfo() { .Some(n) => return n, .None => unit }
   }
-  match parse_pos_int(env("NUMBER_OF_PROCESSORS")) {
-    .Some(n) => if n > 8 { 8 } else { n },
-    .None => 4
-  }
+  4
+}
+
+pub fn resolve_jobs(explicit: Option[Int]) -> Int / IO = match explicit {
+  .Some(n) => clamp_jobs(n),
+  .None => default_jobs()
 }
 
 fn read_bytes_or_empty(path: String) -> Bytes / IO = match io.read_file_bytes(path) {
@@ -594,6 +638,234 @@ wait
     i = i + 1
   }
   .Ok(unit)
+}
+
+fn quote_sh_single(s: String) -> String / {} {
+  let b = s.bytes()
+  path_text(Bytes.build { out =>
+    out.push_byte(39)
+    let mut i = 0
+    while i < b.len {
+      if b[i] == 39 { out.push_string("'\"'\"'") } else { out.push_byte(b[i]) }
+      i = i + 1
+    }
+    out.push_byte(39)
+  })
+}
+
+fn quote_ps_single(s: String) -> String / {} {
+  let b = s.bytes()
+  path_text(Bytes.build { out =>
+    out.push_byte(39)
+    let mut i = 0
+    while i < b.len {
+      if b[i] == 39 { out.push_string("''") } else { out.push_byte(b[i]) }
+      i = i + 1
+    }
+    out.push_byte(39)
+  })
+}
+
+fn valid_env_key(k: String) -> Bool / {} {
+  let b = k.bytes()
+  if b.len == 0 { return false }
+  let first = b[0]
+  if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) { return false }
+  let mut i = 1
+  while i < b.len {
+    let c = b[i]
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn has_ctrl_newline(s: String) -> Bool / {} {
+  let b = s.bytes()
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 10 || b[i] == 13 || b[i] == 0 { return true }
+    i = i + 1
+  }
+  false
+}
+
+// Bounded parallel command runner preserving exact index-ordered (rc, stdout, stderr) results.
+pub fn run_parallel_commands(
+  cmds: List[(String, List[String], List[(String, Option[String])])],
+  max_jobs: Int
+) -> Result[List[(Int, Bytes, Bytes)], String] / {IO, Mut} {
+  if cmds.len == 0 { return .Ok([]) }
+  let mut vi = 0
+  while vi < cmds.len {
+    let (prog, argv, overrides) = cmds[vi]
+    if has_ctrl_newline(prog) { return .Err("invalid control character in command path") }
+    let mut ai = 0
+    while ai < argv.len {
+      if has_ctrl_newline(argv[ai]) { return .Err("invalid control character in command argument") }
+      ai = ai + 1
+    }
+    let mut ei = 0
+    while ei < overrides.len {
+      let (k, v) = overrides[ei]
+      if !valid_env_key(k) { return .Err("invalid environment variable name: ${k}") }
+      match v {
+        .Some(val) if has_ctrl_newline(val) => return .Err("invalid control character in environment value for ${k}"),
+        _ => unit
+      }
+      ei = ei + 1
+    }
+    vi = vi + 1
+  }
+  let workers = if max_jobs < 1 { 1 } else if max_jobs > cmds.len { cmds.len } else { max_jobs }
+  if workers <= 1 || cmds.len <= 1 {
+    let out = MutList[(Int, Bytes, Bytes)].new()
+    let mut i = 0
+    while i < cmds.len {
+      let (prog, argv, overrides) = cmds[i]
+      let res = io.run_with(prog, argv, b"", overrides, .None, 0)?
+      out.push(res)
+      i = i + 1
+    }
+    return .Ok(out.snapshot())
+  }
+  let dir = temp_dir(temp_root(), "keel-parcmd-")?
+  defer { remove_tree(dir) }
+  if windows() {
+    let mut i = 0
+    while i < cmds.len {
+      let (prog, argv, overrides) = cmds[i]
+      let meta = path_text(Bytes.build { b =>
+        b.push_string("P\t${prog}\n")
+        if argv.len > 0 {
+          b.push_string("A\t${argv.map(windows_arg).join(" ")}\n")
+        }
+        overrides.for_each(pair => {
+          let (k, v) = pair
+          match v {
+            .Some(val) => b.push_string("E\t${k}\t${val}\n"),
+            .None => b.push_string("U\t${k}\n")
+          }
+        })
+      })
+      io.write_file("${dir}/job_${i}.meta", meta)?
+      i = i + 1
+    }
+    let runner = r#"
+$ErrorActionPreference = 'Stop'
+$dir = $env:KEEL_PAR_DIR
+$count = [int]$env:KEEL_PAR_COUNT
+$max = [int]$env:KEEL_PAR_JOBS
+$active = New-Object System.Collections.ArrayList
+$next = 0
+while ($next -lt $count -or $active.Count -gt 0) {
+  while ($next -lt $count -and $active.Count -lt $max) {
+    $idx = $next; $next = $next + 1
+    $lines = [System.IO.File]::ReadAllLines((Join-Path $dir ('job_' + $idx + '.meta')), [System.Text.Encoding]::UTF8)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($ln in $lines) {
+      if ($ln.StartsWith("P`t")) { $psi.FileName = $ln.Substring(2) }
+      elseif ($ln.StartsWith("A`t")) { $psi.Arguments = $ln.Substring(2) }
+      elseif ($ln.StartsWith("E`t")) {
+        $rest = $ln.Substring(2); $t = $rest.IndexOf("`t")
+        if ($t -gt 0) { $psi.EnvironmentVariables[$rest.Substring(0,$t)] = $rest.Substring($t+1) }
+      }
+      elseif ($ln.StartsWith("U`t")) { $psi.EnvironmentVariables.Remove($ln.Substring(2)) }
+    }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $ofs = [System.IO.File]::Create((Join-Path $dir ('job_' + $idx + '.out')))
+    $efs = [System.IO.File]::Create((Join-Path $dir ('job_' + $idx + '.err')))
+    $ot = $p.StandardOutput.BaseStream.CopyToAsync($ofs)
+    $et = $p.StandardError.BaseStream.CopyToAsync($efs)
+    $null = $active.Add(@{ idx = $idx; proc = $p; ot = $ot; et = $et; ofs = $ofs; efs = $efs })
+  }
+  if ($active.Count -gt 0) {
+    $done = $false
+    for ($k = $active.Count - 1; $k -ge 0; $k--) {
+      $item = $active[$k]
+      if ($item.proc.HasExited) {
+        $item.ot.Wait(); $item.et.Wait()
+        $item.ofs.Dispose(); $item.efs.Dispose()
+        [System.IO.File]::WriteAllText((Join-Path $dir ('job_' + $item.idx + '.rc')), $item.proc.ExitCode.ToString())
+        $item.proc.Dispose()
+        $active.RemoveAt($k)
+        $done = $true
+      }
+    }
+    if (-not $done) { Start-Sleep -Milliseconds 5 }
+  }
+}
+exit 0
+"#
+    let overrides = [
+      ("KEEL_PAR_DIR", .Some(dir)),
+      ("KEEL_PAR_COUNT", .Some("${cmds.len}")),
+      ("KEEL_PAR_JOBS", .Some("${workers}"))
+    ]
+    let (code, stdout, stderr) = io.run_with(
+      "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", runner], b"", overrides, .None, 0
+    )?
+    if code != 0 {
+      return .Err("parallel command pool failed (exit ${code}): ${detail(stdout, stderr)}")
+    }
+  } else {
+    let mut i = 0
+    while i < cmds.len {
+      let (prog, argv, overrides) = cmds[i]
+      let script = path_text(Bytes.build { b =>
+        b.push_string("#!/bin/sh\n")
+        overrides.for_each(pair => {
+          let (k, v) = pair
+          match v {
+            .Some(val) => b.push_string("export ${k}=${quote_sh_single(val)}\n"),
+            .None => b.push_string("unset ${k}\n")
+          }
+        })
+        b.push_string(quote_sh_single(prog))
+        argv.for_each(a => { b.push_byte(32); b.push_string(quote_sh_single(a)) })
+        b.push_string(" >${quote_sh_single("${dir}/job_${i}.out")} 2>${quote_sh_single("${dir}/job_${i}.err")}\n")
+        b.push_string("printf '%s\\n' \"$?\" >${quote_sh_single("${dir}/job_${i}.rc")}\n")
+      })
+      io.write_file("${dir}/job_${i}.sh", script)?
+      i = i + 1
+    }
+    let runner = r#"
+w=0
+while [ "$w" -lt "$KEEL_PAR_JOBS" ]; do
+  (
+    i="$w"
+    while [ "$i" -lt "$KEEL_PAR_COUNT" ]; do
+      /bin/sh "$KEEL_PAR_DIR/job_$i.sh"
+      i=$((i + KEEL_PAR_JOBS))
+    done
+  ) &
+  w=$((w + 1))
+done
+wait
+"#
+    let overrides = [
+      ("KEEL_PAR_DIR", .Some(dir)),
+      ("KEEL_PAR_COUNT", .Some("${cmds.len}")),
+      ("KEEL_PAR_JOBS", .Some("${workers}"))
+    ]
+    let (code, stdout, stderr) = io.run_with("/bin/sh", ["-c", runner], b"", overrides, .None, 0)?
+    if code != 0 {
+      return .Err("parallel command pool failed (exit ${code}): ${detail(stdout, stderr)}")
+    }
+  }
+  let results = MutList[(Int, Bytes, Bytes)].new()
+  let mut j = 0
+  while j < cmds.len {
+    let rc = read_rc_or_fail("${dir}/job_${j}.rc")
+    let out_b = read_bytes_or_empty("${dir}/job_${j}.out")
+    let err_b = read_bytes_or_empty("${dir}/job_${j}.err")
+    results.push((rc, out_b, err_b))
+    j = j + 1
+  }
+  .Ok(results.snapshot())
 }
 
 fn quote_rsp_arg(arg: String) -> String / {} {

@@ -106,10 +106,8 @@ COMPILER_LAYER_ALLOWLIST = {
     "llvm": {"support", "ir", "llvm"},
     "jvm": {"support", "ir", "jvm"},
     "clr": {"support", "ir", "clr"},
-    "lsp": {"support", "syntax", "pkg", "check", "lsp"},
-    "playground": {"support", "syntax", "pkg", "check", "ir", "wasm", "llvm", "playground"},
     "build": {"support", "pkg", "check", "ir", "llvm", "build"},
-    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "clr", "lsp", "build", "cli"},
+    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "clr", "build", "cli"},
 }
 
 RETIRED_V02_TOKENS = [
@@ -445,39 +443,14 @@ def suite_lint():
     # Version alignment across spec, README, and self-hosted CLI
     readme_text = open(os.path.join(REPO, "README.md"), "r", encoding="utf-8").read()
     cli_main_text = open(os.path.join(compiler_dir, "cli", "cli_main.keel"), "r", encoding="utf-8").read()
-    assert "Keel v1.0" in spec_text, "version_spec mismatch"
-    assert "Keel v1.0.0" in readme_text, "version_readme mismatch"
-    assert "keel 1.0.0" in cli_main_text, "version_cli mismatch"
+    assert "Keel v1.2" in spec_text, "version_spec mismatch"
+    assert "Keel v1.2.0" in readme_text, "version_readme mismatch"
+    assert "keel 1.2.0" in cli_main_text, "version_cli mismatch"
     checks += 3
 
     # Historical Stage 6 bootstrap assembly freshness
     run_cmd([sys.executable, os.path.join(REPO, "bootstrap/assemble.py"), "--check"])
     checks += 1
-
-    # Host shim equality
-    rt_host = open(os.path.join(REPO, "runtime/keel_wasm_host.mjs"), "rb").read()
-    pg_host = open(os.path.join(REPO, "playground/keel_wasm_host.mjs"), "rb").read()
-    assert rt_host == pg_host, "playground/keel_wasm_host.mjs drifted from runtime/keel_wasm_host.mjs"
-    checks += 1
-    # Zero js_of_ocaml dependency in Playground build/shim
-    build_sh = open(os.path.join(REPO, "playground/build.sh"), "r", encoding="utf-8").read()
-    assert "js_of_ocaml" not in build_sh.replace("# Self-hosted wasm32-wasip1 Playground build (zero OCaml / js_of_ocaml dependency).", ""), (
-        "playground/build.sh still invokes js_of_ocaml"
-    )
-    pg_js = open(os.path.join(REPO, "playground/keel_compiler.js"), "r", encoding="utf-8").read()
-    assert "js_of_ocaml" not in pg_js, "playground/keel_compiler.js still references js_of_ocaml"
-    assert os.path.isfile(os.path.join(REPO, "playground/keel_compiler.wasm")), "missing playground/keel_compiler.wasm"
-    # Playground WASM must not embed local absolute .keel source paths (username privacy).
-    pg_wasm = open(os.path.join(REPO, "playground/keel_compiler.wasm"), "rb").read()
-    leaks = sorted(set(
-        m.decode("ascii", "replace")
-        for m in re.findall(rb"(?:/(?:Users|home|mnt|srv|root|opt|var|tmp)/|[A-Za-z]:[/\\])[A-Za-z0-9_./\\-]+\.keel", pg_wasm)
-    ))
-    assert not leaks, f"playground/keel_compiler.wasm leaks {len(leaks)} absolute .keel paths (e.g. {leaks[0]})"
-    checks += 4
-    for doc in ("README.md", "docs/spec.md", "docs/roadmap.md", "docs/invariants.md"):
-        assert os.path.isfile(os.path.join(REPO, doc)), f"missing {doc}"
-        checks += 1
     return checks
 
 
@@ -905,7 +878,7 @@ def suite_keel_tests(keel):
     return 1
 
 
-# ---- 4. 5-Way Differential Parity (Ir_eval, Wasm_vm, Node V8, Native LLVM, Playground WASI) ----
+# ---- 4. 4-Way In-Repo Differential Parity (Ir_eval, Wasm_vm, Node V8, Native LLVM; Playground WASI lives in keellang/keel-playground) ----
 
 def suite_five_way_parity(keel):
     checks = 0
@@ -922,17 +895,6 @@ def suite_five_way_parity(keel):
             'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
             'console.log(JSON.stringify(r));'
         )
-        pg_script = (
-            'import fs from "node:fs"; import vm from "node:vm"; '
-            'import { runKeelWasm } from "./playground/keel_wasm_host.mjs"; '
-            'vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8")); '
-            'const src = fs.readFileSync(process.argv[1], "utf8"); '
-            'const c = JSON.parse(KeelCompiler.compile(process.argv[1], src)); '
-            'if (!c.ok) throw new Error(JSON.stringify(c)); '
-            'const r = await runKeelWasm(Buffer.from(c.wasmBase64, "base64")); '
-            'console.log(JSON.stringify(r));'
-        )
-
         def _check_fixture(rel_path, expected_val, expected_trace):
             fpath = os.path.join(REPO, rel_path)
             wasm_path = os.path.join(tmp, os.path.basename(rel_path) + ".wasm")
@@ -941,19 +903,17 @@ def suite_five_way_parity(keel):
                 run_cmd([keel, "--emit-wasm", wasm_path, "--file", fpath])
                 return json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
 
-            ev_out, vm_out, nat_out, v8_json, pg_json = parallel_call([
+            ev_out, vm_out, nat_out, v8_json = parallel_call([
                 lambda: run_cmd([keel, "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
                 lambda: run_cmd([keel, "--run-wasm", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
                 lambda: run_cmd([keel, "--run-native", "--file", fpath]).stdout.decode("utf-8").replace("\r\n", "\n").strip(),
                 _run_v8,
-                lambda: json.loads(run_cmd([node, "--input-type=module", "-e", pg_script, fpath]).stdout.decode("utf-8")),
             ])
             assert ev_out == vm_out, f"eval vs wasm_vm mismatch on {rel_path}:\n{ev_out}\n---\n{vm_out}"
             assert nat_out == ev_out, f"native vs eval mismatch on {rel_path}:\n{nat_out}\n---\n{ev_out}"
             assert v8_json["status"] == "ok" and v8_json["value"] == expected_val, f"V8 mismatch on {rel_path}: {v8_json}"
             if expected_trace is not None:
                 assert v8_json["trace"] == expected_trace, f"V8 trace mismatch on {rel_path}: {v8_json}"
-            assert pg_json == v8_json, f"Playground vs V8 mismatch on {rel_path}: {pg_json} != {v8_json}"
             return 4
 
         def _check_abi_v9():
@@ -2031,435 +1991,7 @@ pub fn main() -> Int / {} {
     return checks
 
 
-# ---- 6. Workspace LSP Stdio & KEEL_GC_STRESS=1 Soak ----
-
-def lsp_encode(obj):
-    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
-
-
-def lsp_read(stream):
-    cl = None
-    saw = False
-    while True:
-        line = stream.readline()
-        if not line:
-            return None
-        s = line.decode("ascii", "replace").rstrip("\r\n")
-        if s == "":
-            if saw:
-                break
-            continue
-        saw = True
-        if ":" in s:
-            k, v = s.split(":", 1)
-            if k.strip().lower() == "content-length":
-                cl = int(v.strip())
-    if cl is None:
-        return None
-    body = stream.read(cl)
-    return json.loads(body.decode("utf-8")) if len(body) == cl else None
-
-
-def _close_proc(proc):
-    if proc.poll() is None:
-        proc.kill()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-    for st in (proc.stdin, proc.stdout, proc.stderr):
-        if st is not None:
-            try:
-                st.close()
-            except OSError:
-                pass
-
-
-def suite_lsp_and_gc_soak(keel):
-    with tempfile.TemporaryDirectory(prefix="keel_sh_lsp_") as tmp:
-        root = os.path.realpath(tmp)
-
-        def _lsp_env(tag, extra=None):
-            hdir = os.path.join(root, f"home_{tag}")
-            os.makedirs(hdir, exist_ok=True)
-            merged = {"KEEL_HOME": hdir}
-            if extra:
-                merged.update(extra)
-            return make_env(merged)
-
-        def _session_workspace():
-            sub_checks = 0
-            dep_dir = os.path.join(root, "dep")
-            dep_ov = os.path.join(root, "dep_ov")
-            app_dir = os.path.join(root, "app")
-            write_file(os.path.join(dep_dir, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
-            write_file(os.path.join(dep_dir, "src/sub.keel"), "pub fn leaf(x: Int) -> Int / {} = x * 3\n")
-            write_file(os.path.join(dep_dir, "src/lib.keel"), "pub import module sub\npub fn exported(x: Int) -> Int / {} = sub.leaf(x)\n")
-            write_file(os.path.join(dep_ov, "keel.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
-            write_file(os.path.join(dep_ov, "src/lib.keel"), "pub fn ov_only() -> Int / {} = 99\n")
-            write_file(os.path.join(app_dir, "keel.toml"), '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "../dep" }\n')
-            main_p = os.path.join(app_dir, "src/main.keel")
-            main_src = "import package dep\npub fn main() -> Int / {} = dep.exported(10)\n"
-            write_file(main_p, main_src)
-            main_uri = file_uri(main_p)
-            dep_uri = file_uri(os.path.join(dep_dir, "src/lib.keel"))
-
-            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("ws"))
-            try:
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(app_dir)}}))
-                proc.stdin.flush()
-                r1 = lsp_read(proc.stdout)
-                assert r1["result"]["serverInfo"]["name"] == "keel-lsp"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": main_uri, "languageId": "keel", "version": 1, "text": main_src}}}))
-                proc.stdin.flush()
-                d1 = lsp_read(proc.stdout)
-                assert d1["params"]["diagnostics"] == []
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 34}}}))
-                proc.stdin.flush()
-                def_r = lsp_read(proc.stdout)
-                assert def_r["result"]["uri"] == dep_uri
-                sub_checks += 1
-                write_file(os.path.join(app_dir, ".keel/overrides.toml"), f'[overrides]\ndep = {{ path = "{toml_escape_path(dep_ov)}" }}\n')
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": "import package dep\npub fn main() -> Int / {} = dep.ov_only()\n"}]}}))
-                proc.stdin.flush()
-                d2 = lsp_read(proc.stdout)
-                assert d2["params"]["diagnostics"] == []
-                sub_checks += 1
-                helper_p = os.path.join(app_dir, "src/helper.keel")
-                write_file(helper_p, "pub record Boxed(v: Int)\n")
-                helper_uri = file_uri(helper_p)
-                q_main_src = "import module helper\npub fn mk() -> Option[helper.Boxed] / {} = .None\n"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": helper_uri, "languageId": "keel", "version": 1, "text": "pub record Boxed(v: Int)\n"}}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": q_main_src}]}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
-                proc.stdin.flush()
-                def_before_del = lsp_read(proc.stdout)
-                while def_before_del.get("id") != 3:
-                    def_before_del = lsp_read(proc.stdout)
-                assert def_before_del["result"]["uri"] == helper_uri, f"expected helper.keel before deletion, got {def_before_del}"
-                os.remove(helper_p)
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": helper_uri}}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": main_uri}, "position": {"line": 1, "character": 30}}}))
-                proc.stdin.flush()
-                def_after_del = lsp_read(proc.stdout)
-                while def_after_del.get("id") != 4:
-                    def_after_del = lsp_read(proc.stdout)
-                assert def_after_del["result"] is None, f"expected null definition after deleting helper, got {def_after_del}"
-                sub_checks += 1
-                if os.name == "posix":
-                    real_sub = os.path.join(app_dir, "src/real_sub")
-                    write_file(os.path.join(real_sub, "symmod.keel"), "pub fn val() -> Int / {} = 1\n")
-                    sym_sub = os.path.join(app_dir, "src/linked")
-                    os.symlink(real_sub, sym_sub)
-                    sym_file_uri = "file://" + os.path.join(sym_sub, "symmod.keel")
-                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": sym_file_uri, "languageId": "keel", "version": 1, "text": "pub fn val() -> Int / {} = 1\npub fn overlay_fn() -> Int / {} = 7\n"}}}))
-                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": sym_file_uri}}}))
-                    proc.stdin.flush()
-                    while True:
-                        msg = lsp_read(proc.stdout)
-                        if msg.get("id") == 5:
-                            break
-                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": main_uri, "version": 4}, "contentChanges": [{"text": "import module linked.symmod\npub fn main() -> Int / {} = symmod.overlay_fn()\n"}]}}))
-                    proc.stdin.flush()
-                    d_sym = lsp_read(proc.stdout)
-                    while d_sym.get("params", {}).get("uri") != main_uri:
-                        d_sym = lsp_read(proc.stdout)
-                    assert d_sym["params"]["diagnostics"] == [], f"symlinked overlay ignored: {d_sym}"
-                    sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-                proc.stdin.flush()
-                shut = lsp_read(proc.stdout)
-                while shut.get("id") != 99:
-                    shut = lsp_read(proc.stdout)
-                assert proc.wait(timeout=15) == 0
-                sub_checks += 1
-            finally:
-                _close_proc(proc)
-            return sub_checks
-
-        def _session_posix_percent():
-            if os.name != "posix":
-                return 0
-            q_root = os.path.join(root, "a?b")
-            q_dep = os.path.join(q_root, "qdep")
-            q_app = os.path.join(q_root, "qapp")
-            write_file(os.path.join(q_dep, "keel.toml"), '[package]\nname = "qdep"\nversion = "0.1.0"\n')
-            q_dep_lib = os.path.join(q_dep, "src/lib.keel")
-            write_file(q_dep_lib, "pub fn answer() -> Int / {} = 42\n")
-            write_file(os.path.join(q_app, "keel.toml"), '[package]\nname = "qapp"\nversion = "0.1.0"\n[dependencies]\nqdep = { path = "../qdep" }\n')
-            q_main_p = os.path.join(q_app, "src/main.keel")
-            q_main_src = "import package qdep\npub fn main() -> Int / {} = qdep.answer()\n"
-            write_file(q_main_p, q_main_src)
-            q_app_uri = "file://" + urllib.parse.quote(q_app)
-            q_main_uri = "file://" + urllib.parse.quote(q_main_p)
-            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("posix"))
-            try:
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": q_app_uri}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["id"] == 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": q_main_uri, "languageId": "keel", "version": 1, "text": q_main_src}}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": q_main_uri}, "position": {"line": 1, "character": 34}}}))
-                proc.stdin.flush()
-                q_def = lsp_read(proc.stdout)
-                while q_def.get("id") != 2:
-                    q_def = lsp_read(proc.stdout)
-                parsed_u = urllib.parse.urlparse(q_def["result"]["uri"])
-                assert parsed_u.query == "", f"'?' was not percent-encoded in URI: {q_def['result']['uri']}"
-                assert urllib.parse.unquote(parsed_u.path) == q_dep_lib, f"decoded URI mismatch: {parsed_u}"
-                write_file(os.path.join(q_app, "src/a/b.keel"), "pub fn ok() -> Int / {} = 7\n")
-                bs_uri = "file://" + urllib.parse.quote(os.path.join(q_app, "src")) + "/a%5Cb.keel"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": bs_uri, "languageId": "keel", "version": 1, "text": "pub fn ok() -> Int / {} = \"broken\"\n"}}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": bs_uri}}}))
-                proc.stdin.flush()
-                while True:
-                    m = lsp_read(proc.stdout)
-                    if m.get("id") == 3:
-                        break
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": q_main_uri, "version": 2}, "contentChanges": [{"text": "import module a.b\npub fn main() -> Int / {} = b.ok()\n"}]}}))
-                proc.stdin.flush()
-                d_main = lsp_read(proc.stdout)
-                while d_main.get("params", {}).get("uri") != q_main_uri:
-                    d_main = lsp_read(proc.stdout)
-                assert d_main["params"]["diagnostics"] == [], f"a%5Cb.keel overlay clobbered src/a/b.keel: {d_main}"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-                proc.stdin.flush()
-                shut2 = lsp_read(proc.stdout)
-                while shut2.get("id") != 99:
-                    shut2 = lsp_read(proc.stdout)
-                assert proc.wait(timeout=15) == 0
-                return 2
-            finally:
-                _close_proc(proc)
-
-        def _session_multi_ws():
-            sub_checks = 0
-            multi_root = os.path.join(root, "multi_ws")
-            pkg_a = os.path.join(multi_root, "pkg_a")
-            pkg_b = os.path.join(multi_root, "pkg_b")
-            write_file(os.path.join(pkg_a, "keel.toml"), '[package]\nname = "pkg_a"\nversion = "0.1.0"\n[dependencies]\npkg_b = { path = "../pkg_b" }\n')
-            write_file(os.path.join(pkg_b, "keel.toml"), '[package]\nname = "pkg_b"\nversion = "0.1.0"\n')
-            write_file(os.path.join(pkg_a, "src/helper.keel"), "pub fn answer() -> Int / {} = 42\n")
-            a_main_src = "import module helper\nimport package pkg_b\npub fn main() -> Int / {} = helper.answer() + pkg_b.value()\n"
-            a_main_p = os.path.join(pkg_a, "src/main.keel")
-            write_file(a_main_p, a_main_src)
-            write_file(os.path.join(pkg_b, "src/lib.keel"), "pub fn value() -> Int / {} = 7\n")
-            b_main_src = "pub fn main() -> Int / {} = 7\n"
-            b_main_p = os.path.join(pkg_b, "src/main.keel")
-            write_file(b_main_p, b_main_src)
-            a_main_uri = file_uri(a_main_p)
-            b_main_uri = file_uri(b_main_p)
-            a_line = a_main_src.splitlines()[2]
-            a_answer_ch = a_line.index("answer")
-            a_dot_ch = a_line.index("helper.") + len("helper.")
-            proc = subprocess.Popen([keel, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("multi"))
-            try:
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": file_uri(multi_root)}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["id"] == 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": a_main_uri, "languageId": "keel", "version": 1, "text": a_main_src}}}))
-                proc.stdin.flush()
-                d_a = lsp_read(proc.stdout)
-                while d_a.get("params", {}).get("uri") != a_main_uri:
-                    d_a = lsp_read(proc.stdout)
-                assert d_a["params"]["diagnostics"] == [], f"nested package fell back to single-file checking: {d_a}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-                proc.stdin.flush()
-                def_a = lsp_read(proc.stdout)
-                while def_a.get("id") != 2:
-                    def_a = lsp_read(proc.stdout)
-                assert def_a["result"] is not None, f"definition returned null in nested package: {def_a}"
-                assert def_a["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"unexpected definition URI: {def_a}"
-                assert "/./" not in def_a["result"]["uri"], f"definition URI not normalized: {def_a}"
-                sub_checks += 2
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-                proc.stdin.flush()
-                hover_a = lsp_read(proc.stdout)
-                while hover_a.get("id") != 3:
-                    hover_a = lsp_read(proc.stdout)
-                assert hover_a["result"] is not None and "answer" in hover_a["result"]["contents"]["value"], f"hover failed across modules: {hover_a}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_dot_ch}}}))
-                proc.stdin.flush()
-                comp_a = lsp_read(proc.stdout)
-                while comp_a.get("id") != 4:
-                    comp_a = lsp_read(proc.stdout)
-                comp_labels = [item["label"] for item in comp_a["result"]]
-                assert "answer" in comp_labels, f"dot alias completion missing helper.answer: {comp_labels}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": b_main_uri, "languageId": "keel", "version": 1, "text": b_main_src}}}))
-                proc.stdin.flush()
-                d_b = lsp_read(proc.stdout)
-                while d_b.get("params", {}).get("uri") != b_main_uri:
-                    d_b = lsp_read(proc.stdout)
-                assert d_b["params"]["diagnostics"] == [], f"pkg_b diagnostics failed: {d_b}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": a_main_uri, "version": 2}, "contentChanges": [{"text": a_main_src}]}}))
-                proc.stdin.flush()
-                d_back = lsp_read(proc.stdout)
-                while d_back.get("params", {}).get("uri") != a_main_uri:
-                    d_back = lsp_read(proc.stdout)
-                assert d_back["params"]["diagnostics"] == [], f"pkg_a diagnostics regressed after pkg_b switch: {d_back}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition", "params": {"textDocument": {"uri": a_main_uri}, "position": {"line": 2, "character": a_answer_ch}}}))
-                proc.stdin.flush()
-                def_back = lsp_read(proc.stdout)
-                while def_back.get("id") != 5:
-                    def_back = lsp_read(proc.stdout)
-                assert def_back["result"] is not None and def_back["result"]["uri"] == file_uri(os.path.join(pkg_a, "src/helper.keel")), f"definition regressed after pkg_b switch: {def_back}"
-                sub_checks += 1
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-                proc.stdin.flush()
-                shut3 = lsp_read(proc.stdout)
-                while shut3.get("id") != 99:
-                    shut3 = lsp_read(proc.stdout)
-                assert proc.wait(timeout=15) == 0
-                sub_checks += 1
-            finally:
-                _close_proc(proc)
-            return sub_checks
-
-        def _session_gc_soak():
-            proc = subprocess.Popen([keel, "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_lsp_env("gc_soak", {"KEEL_GC_STRESS": "1"}))
-            try:
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["id"] == 1
-                uri = "file:///gc_soak.keel"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "keel", "version": 1, "text": "fn main() -> Int = 1\n"}}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["params"]["diagnostics"] == []
-                for i in range(10):
-                    txt = f"fn main() -> Int = {i} + 1\n" if i % 3 else "fn main() -> Int = \"err\"\n"
-                    proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": i + 2}, "contentChanges": [{"text": txt}]}}))
-                    proc.stdin.flush()
-                    dn = lsp_read(proc.stdout)
-                    if i % 3:
-                        assert dn["params"]["diagnostics"] == []
-                    else:
-                        assert dn["params"]["diagnostics"][0]["code"] == "E_TYPE"
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {}}))
-                proc.stdin.write(lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}))
-                proc.stdin.flush()
-                assert lsp_read(proc.stdout)["id"] == 99
-                assert proc.wait(timeout=30) == 0
-                return 1
-            finally:
-                _close_proc(proc)
-
-        # Start the slowest KEEL_GC_STRESS=1 soak first so all independent LSP sessions overlap cleanly.
-        tasks = [
-            lambda: run_with_permits(_session_gc_soak, stress=True),
-            lambda: run_with_permits(_session_workspace),
-            lambda: run_with_permits(_session_multi_ws),
-            lambda: run_with_permits(_session_posix_percent),
-        ]
-        return sum(parallel_call(tasks))
-
-
-# ---- 7. Self-Hosted wasm32-wasip1 Playground Suite ----
-
-def suite_playground_wasi():
-    node = shutil.which("node")
-    assert node, "node required for Playground WASI suite"
-    script = r'''
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
-import { runKeelWasm } from "./playground/keel_wasm_host.mjs";
-import { EXAMPLES } from "./playground/examples.js";
-
-vm.runInThisContext(fs.readFileSync("./playground/keel_compiler.js", "utf8"));
-const expected = {
-  v09_syntax_tour: [".Ok(\"keel=30:total=82\")", ["tour.exit"], [["stdout", "Keel v0.9 ready · keel=30 · score=72 · total=82\n"]]],
-  v03_overview: ["3", []],
-  v09_literals_ops_control: ["\"ok=true cube=343 bits=63 snap=2\"", []],
-  v03_tuples: ["\"anchors\"", []],
-  v03_scoped_builders: ["10", []],
-  v09_callable_fields_closures: ["96", []],
-  v03_capabilities: ["[1, 4, 9, 16]", []],
-  v09_structured_async_streams: [".Ok(\"sum=32:primary.boom+1:unsupported\")", ["worker.defer", "outer.defer"], [["stdout", "async=32 cas=true net=unsupported\n"], ["stderr", "recovered=primary.boom+1\n"]]],
-  v03_desugar: ["42", ["computed", "computed"]],
-  v09_opaque_constraints_unsafe: ["\"[tok#7] same:tok#7 score=70 tick=1\"", []],
-  v03_utf8_rune: ["1", []],
-  v03_stage4d_polish: ["\"ok=true \\194\\183 Core#3\\npacket=4B\"", []],
-  v09_ctfe_and_pure_opt: ["(89, 2420, 5)", []],
-  v03_e2e_five_axes: ["44", ["sent", "cleanup", "invalid packet", "done"]],
-  v04a_entrypoint: ["\"no CLI args (Playground default)\"", []],
-};
-let count = 0;
-assert.deepEqual(EXAMPLES.map(e => e.id).sort(), Object.keys(expected).sort());
-for (const ex of EXAMPLES) {
-  const syn = JSON.parse(KeelCompiler.exportSyntax("playground.keel", ex.code));
-  assert.equal(syn.schema, "keel.syntax.v3");
-  assert.ok(syn.ok && syn.symbols.length, ex.id);
-  const c = JSON.parse(KeelCompiler.compile("playground.keel", ex.code));
-  assert.ok(c.ok, JSON.stringify(c));
-  const bytes = Buffer.from(c.wasmBase64, "base64");
-  assert.equal(bytes.length, c.wasmBytes);
-  const out = await runKeelWasm(bytes, { captureOutput: true });
-  const [value, trace, output = []] = expected[ex.id];
-  assert.deepEqual(out, { status: "ok", value, trace, output, dbg: [] }, ex.id);
-  count += 2;
-}
-const repl = (decls, code) => JSON.parse(KeelCompiler.compileRepl("repl.keel", decls, code));
-assert.equal(repl("", "").kind, "empty");
-const decl = repl("", "fn twice(n: Int) -> Int = n * 2");
-assert.equal(decl.kind, "decl");
-const expr = repl(decl.decl, "twice(21)");
-assert.equal(expr.kind, "expr");
-assert.equal(expr.inferredType, "Int");
-assert.equal((await runKeelWasm(Buffer.from(expr.wasmBase64, "base64"))).value, "42");
-count += 4;
-for (const ph of ["tokens", "ast", "desugar", "ir", "wat", "llvm"]) {
-  const r = JSON.parse(KeelCompiler.dumpPhase("main.keel", ph, "fn main() -> Int = 1"));
-  assert.ok(r.ok && r.text.length > 0, ph);
-  if (ph === "wat") assert.ok(r.text.includes("__keel_meta_ptr"), "wat missing __keel_meta_ptr");
-  if (ph === "llvm") assert.ok(r.text.includes("@keel_module") && r.text.includes("@keel_rt_main"), "llvm missing module/main");
-  count += 1;
-}
-const entryDemo = EXAMPLES.find(e => e.id === "v04a_entrypoint");
-const entryCompiled = JSON.parse(KeelCompiler.compile("playground.keel", entryDemo.code));
-assert.ok(entryCompiled.ok, JSON.stringify(entryCompiled));
-const entryWithArgs = await runKeelWasm(Buffer.from(entryCompiled.wasmBase64, "base64"), { args: ["--json", "keel"] });
-assert.deepEqual(entryWithArgs, { status: "ok", value: "\"args(2): --json, keel\"", trace: [], output: [], dbg: [] });
-count += 1;
-const streamC = JSON.parse(KeelCompiler.compile("stream.keel",
-  'fn main() -> Result[Unit, String] / IO { io.println("hi")?; io.eprintln("err")?; let s = io.read_stdin()?; io.println(s) }'));
-assert.ok(streamC.ok);
-assert.deepEqual(await runKeelWasm(Buffer.from(streamC.wasmBase64, "base64"), { stdin: "in\r\n" }),
-  { status: "ok", value: ".Ok(unit)", trace: [], output: [["stdout", "hi\n"], ["stderr", "err\n"], ["stdout", "in\r\n\n"]], dbg: [] });
-assert.deepEqual(await runKeelWasm(Buffer.from(streamC.wasmBase64, "base64"), { stdin: "\uD800" }),
-  { status: "ok", value: ".Err(\"invalid UTF-8\")", trace: [], output: [["stdout", "hi\n"], ["stderr", "err\n"]], dbg: [] });
-const hostOsC = JSON.parse(KeelCompiler.compile("host_os.keel",
-  'fn main() -> (Result[Option[String], String], Result[String, String]) / IO = (io.get_env("KEEL_RT_JSON"), io.current_dir())'));
-assert.ok(hostOsC.ok, JSON.stringify(hostOsC));
-const hostOsRun = await runKeelWasm(Buffer.from(hostOsC.wasmBase64, "base64"));
-assert.equal(hostOsRun.status, "ok");
-assert.ok(hostOsRun.value.startsWith("(.Ok(.None), .Ok(\""), hostOsRun.value);
-count += 3;
-console.log(JSON.stringify({ checks: count }));
-'''
-    res = run_cmd([node, "--input-type=module", "-e", script])
-    data = json.loads(res.stdout.decode("utf-8").strip().splitlines()[-1])
-    return data["checks"]
-
-
-# ---- 8. Deterministic Self-Host Fixed Point (linked stage2.ll == stage3.ll across distinct cwds) ----
+# ---- 6. Bootstrap Fixed-Point Suite ----
 
 def suite_bootstrap_fixed_point(keel):
     clang = shutil.which("clang")
@@ -2531,26 +2063,8 @@ def suite_differential_corpus(keel, jobs=1):
     return passed
 
 
-# ---- 6b. LSP inlay hints, `keel lint --strict-sigs`, release manifest sync ----
-
-_TEST_LINT_INLAY_MOD = None
-
-
 def _preload_suite_modules(suite_names):
-    global _TEST_LINT_INLAY_MOD
-    if "lint_and_inlay_hints" in suite_names and _TEST_LINT_INLAY_MOD is None:
-        import importlib.util
-        mod_path = os.path.join(REPO, "tests", "self_hosted", "test_lint_inlay.py")
-        spec = importlib.util.spec_from_file_location("keel_test_lint_inlay", mod_path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _TEST_LINT_INLAY_MOD = mod
-
-
-def suite_lint_and_inlay(keel):
-    if _TEST_LINT_INLAY_MOD is None:
-        _preload_suite_modules(["lint_and_inlay_hints"])
-    return _TEST_LINT_INLAY_MOD.run(keel)
+    return None
 
 
 def _find_d8():
@@ -2927,18 +2441,16 @@ def suite_runtime_dir_precedence(keel):
 _SUITE_LPT_RANK = {
     "bootstrap_fixed_point": 0,
     "keel_unit_and_pkg_tests": 1,
-    "lint_and_inlay_hints": 2,
-    "workspace_lsp_and_gc_soak": 3,
-    "cli_pkg_opt_interop_host": 4,
-    "native_c_runtime_abi_gc": 5,
-    "five_way_differential_parity": 6,
-    "lint_and_invariants": 7,
-    "clr_backend": 8,
-    "jvm_backend_and_d8": 9,
-    "runtime_dir_precedence": 10,
-    "differential_corpus": 11,
-    "playground_wasm32_wasip1": 12,
-    "package_manifest_sync": 13,
+    "plugins_and_parallel": 2,
+    "cli_pkg_opt_interop_host": 3,
+    "native_c_runtime_abi_gc": 4,
+    "five_way_differential_parity": 5,
+    "lint_and_invariants": 6,
+    "clr_backend": 7,
+    "jvm_backend_and_d8": 8,
+    "runtime_dir_precedence": 9,
+    "differential_corpus": 10,
+    "package_manifest_sync": 11,
 }
 
 
@@ -2951,6 +2463,175 @@ def _run_suite_isolated(name, fn):
         finally:
             _TLS.keel_home = None
     return name, n, time.time() - st
+
+
+def suite_plugins_and_parallel(keel):
+    """INV-085: Cargo-style plugins (dispatch/stdio/--list/install/uninstall) and deterministic -j / DAG-wave parallel builds."""
+    checks = 0
+    with tempfile.TemporaryDirectory(prefix="keel_v12_plug_par_") as tmp:
+        kh = os.path.join(tmp, "keel_home")
+        os.makedirs(kh, exist_ok=True)
+        env = make_env({"KEEL_HOME": kh, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
+
+        # 1. Version & --list
+        vres = run_cmd([keel, "--version"], env=env)
+        assert vres.stdout.decode("utf-8").strip() == "keel 1.2.0", f"unexpected version: {vres.stdout!r}"
+        lres = run_cmd([keel, "--list"], env=env)
+        lout = lres.stdout.decode("utf-8")
+        assert "build\tbuiltin" in lout and "install\tbuiltin" in lout and "uninstall\tbuiltin" in lout
+        checks += 2
+
+        # 2. Missing official tool hint & path traversal rejection
+        mres = run_cmd([keel, "lsp"], env=make_env({"KEEL_HOME": kh, "PATH": ""}), check=False)
+        assert mres.returncode != 0 and "keel-lsp" in mres.stderr.decode("utf-8", "replace")
+        bad = run_cmd([keel, "../evil"], env=env, check=False)
+        assert bad.returncode != 0
+        checks += 2
+
+        # 3. Build & install a local plugin via `keel install --path`, dispatch `keel hello`, verify env/args/stdout/stderr/exit, then uninstall
+        pdir = os.path.join(tmp, "keel_hello")
+        os.makedirs(os.path.join(pdir, "src"), exist_ok=True)
+        write_file(os.path.join(pdir, "keel.toml"), '[package]\nname = "keel_hello"\nversion = "1.0.0"\nentry = "main"\nsrc_dir = "src"\n\n[dependencies]\nstd = { builtin = "std" }\n')
+        write_file(
+            os.path.join(pdir, "src", "main.keel"),
+            'package keel_hello version "1.0.0"\nmodule main\n\n'
+            'pub fn main(args: List[String]) -> Int / IO {\n'
+            '  let ver = match io.get_env("KEEL_VERSION") { .Ok(.Some(v)) => v, _ => "" }\n'
+            '  let sd = match io.get_env("KEEL_STD_DIR") { .Ok(.Some(v)) => v, _ => "" }\n'
+            '  let rd = match io.get_env("KEEL_RUNTIME_DIR") { .Ok(.Some(v)) => v, _ => "" }\n'
+            '  if args.len > 0 && args[0] == "env" {\n'
+            '    ignore(io.println("${sd}|${rd}"))\n'
+            '    return 0\n'
+            '  }\n'
+            '  ignore(io.println("hello:${ver}:${args.join(\",\")}"))\n'
+            '  ignore(io.eprintln("hello-err"))\n'
+            '  if args.len > 0 && args[0] == "exit7" { 7 } else { 0 }\n'
+            '}\n',
+        )
+        run_cmd([keel, "install", "--path", pdir], env=env)
+        il = run_cmd([keel, "install", "--list"], env=env).stdout.decode("utf-8")
+        assert "keel-hello" in il
+        l2 = run_cmd([keel, "--list"], env=env).stdout.decode("utf-8")
+        assert "hello\t" in l2
+        d1 = run_cmd([keel, "hello", "a", "b"], env=env)
+        assert d1.stdout.decode("utf-8").strip() == "hello:1.2.0:a,b"
+        assert "hello-err" in d1.stderr.decode("utf-8")
+        env_unset = make_env({"KEEL_HOME": kh})
+        env_unset.pop("KEEL_STD_DIR", None)
+        env_unset.pop("KEEL_RUNTIME_DIR", None)
+        de = run_cmd([keel, "hello", "env"], env=env_unset).stdout.decode("utf-8").strip()
+        sd_val, rd_val = de.split("|", 1)
+        assert sd_val and os.path.isfile(os.path.join(sd_val, "keel.toml")), f"missing injected KEEL_STD_DIR: {de!r}"
+        assert rd_val and os.path.isdir(rd_val), f"missing injected KEEL_RUNTIME_DIR: {de!r}"
+        d2 = run_cmd([keel, "hello", "exit7"], env=env, check=False)
+        assert d2.returncode == 7
+        run_cmd([keel, "uninstall", "hello"], env=env)
+        d3 = run_cmd([keel, "hello"], env=env, check=False)
+        assert d3.returncode != 0
+        checks += 7
+
+        # 3b. Interactive bidirectional stdio streaming (regression test for LSP deadlock under capture pipes)
+        edir = os.path.join(tmp, "keel_echo")
+        os.makedirs(os.path.join(edir, "src"), exist_ok=True)
+        write_file(os.path.join(edir, "keel.toml"), '[package]\nname = "keel_echo"\nversion = "1.0.0"\nentry = "main"\nsrc_dir = "src"\n\n[dependencies]\nstd = { builtin = "std" }\n')
+        write_file(
+            os.path.join(edir, "src", "main.keel"),
+            'package keel_echo version "1.0.0"\nmodule main\n\n'
+            'pub fn main() -> Int / IO {\n'
+            '  let mut done = false\n'
+            '  while !done {\n'
+            '    match io.read_stdin_line() {\n'
+            '      .Ok(.Some(line)) => {\n'
+            '        if line == "quit" { done = true }\n'
+            '        else { ignore(io.println("pong:${line}")) }\n'
+            '      },\n'
+            '      _ => { done = true }\n'
+            '    }\n'
+            '  }\n'
+            '  0\n'
+            '}\n',
+        )
+        run_cmd([keel, "install", "--path", edir], env=env)
+        eproc = subprocess.Popen([keel, "echo"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        try:
+            eproc.stdin.write(b"ping1\n")
+            eproc.stdin.flush()
+            r1 = eproc.stdout.readline().decode("utf-8").strip()
+            assert r1 == "pong:ping1", f"interactive stdio failed on ping1: {r1!r}"
+            eproc.stdin.write(b"ping2\n")
+            eproc.stdin.flush()
+            r2 = eproc.stdout.readline().decode("utf-8").strip()
+            assert r2 == "pong:ping2", f"interactive stdio failed on ping2: {r2!r}"
+            eproc.stdin.write(b"quit\n")
+            eproc.stdin.flush()
+            assert eproc.wait(timeout=15) == 0
+        finally:
+            if eproc.poll() is None:
+                eproc.kill()
+                eproc.wait(timeout=5)
+            for st in (eproc.stdin, eproc.stdout, eproc.stderr):
+                if st is not None:
+                    st.close()
+        run_cmd([keel, "uninstall", "echo"], env=env)
+        checks += 1
+
+        # 4. Install from local git repo via `keel install --git file://...` and reject `--subdir ..` traversal
+        gdir = os.path.join(tmp, "git_plugin")
+        shutil.copytree(pdir, gdir)
+        run_cmd(["git", "init", "-b", "main"], cwd=gdir)
+        run_cmd(["git", "config", "user.email", "test@keellang.org"], cwd=gdir)
+        run_cmd(["git", "config", "user.name", "Keel Test"], cwd=gdir)
+        run_cmd(["git", "add", "."], cwd=gdir)
+        run_cmd(["git", "commit", "-m", "init"], cwd=gdir)
+        run_cmd(["git", "tag", "v1.0.0"], cwd=gdir)
+        gurl = "file://" + gdir.replace("\\", "/")
+        if os.name == "nt" and not gurl.startswith("file:///"):
+            gurl = "file:///" + gdir.replace("\\", "/")
+        bad_sub = run_cmd([keel, "install", "--git", gurl, "--tag", "v1.0.0", "--subdir", ".."], env=env, check=False)
+        assert bad_sub.returncode != 0, "expected --subdir .. traversal to be rejected"
+        run_cmd([keel, "install", "--git", gurl, "--tag", "v1.0.0", "--bin", "keel-ghello"], env=env)
+        dg = run_cmd([keel, "ghello", "ok"], env=env)
+        assert dg.stdout.decode("utf-8").strip() == "hello:1.2.0:ok"
+        run_cmd([keel, "uninstall", "keel-ghello"], env=env)
+        checks += 3
+
+        # 5. Deterministic DAG-wave parallel compilation (-j 1 vs -j 4) + parallel keel test -j 2
+        dag = os.path.join(tmp, "dag_proj")
+        os.makedirs(os.path.join(dag, "src"), exist_ok=True)
+        write_file(os.path.join(dag, "keel.toml"), '[package]\nname = "dag_proj"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n\n[dependencies]\nstd = { builtin = "std" }\n')
+        for nm, val in (("a", 10), ("b", 20), ("c", 30), ("d", 40)):
+            write_file(os.path.join(dag, "src", f"{nm}.keel"), f'package dag_proj version "0.1.0"\nmodule {nm}\npub fn val() -> Int / {{}} = {val}\n')
+        write_file(
+            os.path.join(dag, "src", "main.keel"),
+            'package dag_proj version "0.1.0"\nmodule main\nimport module a\nimport module b\nimport module c\nimport module d\n'
+            'pub fn main(args: List[String]) -> Result[Unit, String] / IO {\n'
+            '  let s = a.val() + b.val() + c.val() + d.val()\n'
+            '  io.println("sum=${s}")\n'
+            '}\n',
+        )
+        write_file(
+            os.path.join(dag, "src", "dag_test.keel"),
+            'package dag_proj version "0.1.0"\nmodule dag_test\nimport module a\nimport module b\nimport module c\nimport module d\n'
+            'pub fn test_one() -> Unit / {} = if a.val() + b.val() != 30 { panic("bad") }\n'
+            'pub fn test_two() -> Unit / {} = if c.val() + d.val() != 70 { panic("bad") }\n'
+            'pub fn test_three() -> Unit / {} = if a.val() * 4 != d.val() { panic("bad") }\n',
+        )
+        c1 = os.path.join(tmp, "cache_j1")
+        c4 = os.path.join(tmp, "cache_j4")
+        exe1 = os.path.join(tmp, "dag_j1" + EXE_EXT)
+        exe4 = os.path.join(tmp, "dag_j4" + EXE_EXT)
+        run_cmd([keel, "build", "--project", dag, "-j", "1", "--build-cache", c1, "-o", exe1], env=env)
+        run_cmd([keel, "build", "--project", dag, "-j", "4", "--build-cache", c4, "-o", exe4], env=env)
+        o1 = run_cmd([exe1], env=env).stdout.decode("utf-8").strip()
+        o4 = run_cmd([exe4], env=env).stdout.decode("utf-8").strip()
+        assert o1 == "sum=100" and o4 == "sum=100", f"DAG build mismatch: {o1!r} vs {o4!r}"
+        t1 = run_cmd([keel, "test", "--project", dag, "-j", "1", "--build-cache", c1], env=env).stdout.decode("utf-8")
+        t2 = run_cmd([keel, "test", "--project", dag, "-j", "2", "--build-cache", c4], env=env).stdout.decode("utf-8")
+        assert "3 passed; 0 failed" in t1 and t1 == t2, f"parallel keel test output diverged:\n{t1}\n---\n{t2}"
+        bad_j = run_cmd([keel, "build", "--project", dag, "-j", "0"], env=env, check=False)
+        assert bad_j.returncode != 0
+        checks += 4
+    return checks
 
 
 def main():
@@ -2979,14 +2660,12 @@ def main():
         "keel_unit_and_pkg_tests",
         "five_way_differential_parity",
         "cli_pkg_opt_interop_host",
-        "workspace_lsp_and_gc_soak",
-        "lint_and_inlay_hints",
         "package_manifest_sync",
-        "playground_wasm32_wasip1",
         "jvm_backend_and_d8",
         "differential_corpus",
         "clr_backend",
         "runtime_dir_precedence",
+        "plugins_and_parallel",
     ]
     if not args.no_bootstrap:
         suite_names.append("bootstrap_fixed_point")
@@ -3006,14 +2685,12 @@ def main():
         "keel_unit_and_pkg_tests": lambda: suite_keel_tests(keel),
         "five_way_differential_parity": lambda: suite_five_way_parity(keel),
         "cli_pkg_opt_interop_host": lambda: suite_cli_pkg_opt_interop(keel),
-        "workspace_lsp_and_gc_soak": lambda: suite_lsp_and_gc_soak(keel),
-        "lint_and_inlay_hints": lambda: suite_lint_and_inlay(keel),
         "package_manifest_sync": lambda: suite_manifest_sync(),
-        "playground_wasm32_wasip1": lambda: suite_playground_wasi(),
         "jvm_backend_and_d8": lambda: suite_jvm_backend(keel),
         "differential_corpus": lambda: suite_differential_corpus(keel, jobs=corpus_jobs),
         "clr_backend": lambda: suite_clr_backend(keel),
         "runtime_dir_precedence": lambda: suite_runtime_dir_precedence(keel),
+        "plugins_and_parallel": lambda: suite_plugins_and_parallel(keel),
         "bootstrap_fixed_point": lambda: suite_bootstrap_fixed_point(keel),
     }
     suites = [(n, suite_fns[n]) for n in suite_names]
