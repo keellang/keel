@@ -1,0 +1,439 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_unbox_simd
+
+import module support.wasm_bin as w
+import module ir.ir
+
+// Wave 4 WASM Layer B scalarized 128-bit SIMD (I64x2 / F64x2 -> pairs of native
+// WebAssembly 1.0 MVP i64/f64 locals). Zero simd128 opcodes required, preserving
+// full Wasm 1.0 / Wasm_vm / ABI v3 compatibility.
+
+const qnan_bits: Int = 0x7ff8_0000_0000_0000
+const fast_deopt_addr: Int = 28
+
+pub const kind_scalar: Int = 0
+pub const kind_bytes: Int = 1
+pub const kind_i64x2: Int = 19
+pub const kind_f64x2: Int = 20
+
+pub fn is_simd_unbox_ty(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TI64x2 || t == ir.IrTy.TF64x2
+
+pub fn is_pure_simd_op(op: String) -> Bool / {} =
+  op != "i64x2.load_bytes" && op != "f64x2.load_bytes" &&
+  op != "i64x2.load_slice" && op != "f64x2.load_slice"
+
+pub fn simd_op_can_deopt(op: String) -> Bool / {} =
+  op == "i64x2.load_bytes" || op == "f64x2.load_bytes"
+
+pub fn check_simd_op(op: String, arg_kinds: List[Int], pass: Int) -> Option[Int] / {} {
+  let n = arg_kinds.len
+  let chk: fn(Int, Int) -> Bool / {} = (i, want) =>
+    if pass == 0 { true } else { i < n && arg_kinds[i] == want }
+
+  if op == "i64x2.from_lanes" {
+    return if n == 2 && chk(0, 0) && chk(1, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.splat" {
+    return if n == 1 && chk(0, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.load_bytes" {
+    return if n == 2 && chk(0, kind_bytes) && chk(1, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.extract" {
+    return if n == 2 && chk(0, kind_i64x2) && chk(1, 0) { .Some(kind_scalar) } else { .None }
+  }
+  if op == "i64x2.replace" {
+    return if n == 3 && chk(0, kind_i64x2) && chk(1, 0) && chk(2, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.wrapping_sum" {
+    return if n == 1 && chk(0, kind_i64x2) { .Some(kind_scalar) } else { .None }
+  }
+  if op == "i64x2.neg" || op == "i64x2.not" || op == "i64x2.to_i64x2" || op == "i64x2.to_bits" {
+    return if n == 1 && chk(0, kind_i64x2) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.to_f64x2" {
+    return if n == 1 && chk(0, kind_i64x2) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "i64x2.shl" || op == "i64x2.shr" || op == "i64x2.ushr" {
+    return if n == 2 && chk(0, kind_i64x2) && chk(1, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.bitselect" {
+    return if n == 3 && chk(0, kind_i64x2) && chk(1, kind_i64x2) && chk(2, kind_i64x2) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "i64x2.add" || op == "i64x2.sub" || op == "i64x2.mul" ||
+     op == "i64x2.and" || op == "i64x2.or" || op == "i64x2.xor" ||
+     op == "i64x2.eq_mask" || op == "i64x2.lt_mask" || op == "i64x2.le_mask" ||
+     op == "i64x2.gt_mask" || op == "i64x2.ge_mask" {
+    return if n == 2 && chk(0, kind_i64x2) && chk(1, kind_i64x2) { .Some(kind_i64x2) } else { .None }
+  }
+
+  if op == "f64x2.from_lanes" {
+    return if n == 2 && chk(0, 0) && chk(1, 0) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.splat" {
+    return if n == 1 && chk(0, 0) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.from_bits" {
+    return if n == 1 && chk(0, kind_i64x2) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.to_bits" || op == "f64x2.to_i64x2" {
+    return if n == 1 && chk(0, kind_f64x2) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "f64x2.to_f64x2" || op == "f64x2.neg" || op == "f64x2.abs" || op == "f64x2.not" {
+    return if n == 1 && chk(0, kind_f64x2) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.load_bytes" {
+    return if n == 2 && chk(0, kind_bytes) && chk(1, 0) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.extract" {
+    return if n == 2 && chk(0, kind_f64x2) && chk(1, 0) { .Some(kind_scalar) } else { .None }
+  }
+  if op == "f64x2.replace" {
+    return if n == 3 && chk(0, kind_f64x2) && chk(1, 0) && chk(2, 0) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.sum" {
+    return if n == 1 && chk(0, kind_f64x2) { .Some(kind_scalar) } else { .None }
+  }
+  if op == "f64x2.bitselect" {
+    return if n == 3 && chk(0, kind_f64x2) && chk(1, kind_f64x2) && chk(2, kind_f64x2) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.add" || op == "f64x2.sub" || op == "f64x2.mul" || op == "f64x2.div" ||
+     op == "f64x2.min" || op == "f64x2.max" ||
+     op == "f64x2.and" || op == "f64x2.or" || op == "f64x2.xor" {
+    return if n == 2 && chk(0, kind_f64x2) && chk(1, kind_f64x2) { .Some(kind_f64x2) } else { .None }
+  }
+  if op == "f64x2.eq_mask" || op == "f64x2.lt_mask" || op == "f64x2.le_mask" ||
+     op == "f64x2.gt_mask" || op == "f64x2.ge_mask" {
+    return if n == 2 && chk(0, kind_f64x2) && chk(1, kind_f64x2) { .Some(kind_i64x2) } else { .None }
+  }
+  .None
+}
+
+fn push_zero_vt(out: MutList[w.Instr], vt: w.ValType) -> Unit / Mut {
+  match vt {
+    .I64 => out.push(.I64Const(0)),
+    .F64 => out.push(.F64Const(0)),
+    .F32 => out.push(.F32Const(0)),
+    .I32 => out.push(.I32Const(0))
+  }
+}
+
+fn emit_deopt_local(out: MutList[w.Instr], rvt: w.ValType) -> Unit / Mut {
+  out.push(.I32Const(fast_deopt_addr))
+  out.push(.I32Const(1))
+  out.push(.I32Store(w.MemArg(2, 0)))
+  push_zero_vt(out, rvt)
+  out.push(.Return)
+}
+
+fn emit_load16_guard(
+  out: MutList[w.Instr],
+  off_loc: Int,
+  len_loc: Int,
+  rvt: w.ValType
+) -> Unit / Mut {
+  // Guard: off < 0 || u32(len) < 16 || off > (i64)u32(len) - 16
+  out.push(.LocalGet(len_loc)); out.push(.I32Const(16)); out.push(.I32LtU)
+  out.push(.LocalGet(off_loc))
+  out.push(.LocalGet(len_loc)); out.push(.I32Const(16)); out.push(.I32Sub); out.push(.I64ExtendI32U)
+  out.push(.I64GtU)
+  out.push(.I32Or)
+  let db = MutList[w.Instr].new()
+  emit_deopt_local(db, rvt)
+  out.push(.If(.BtEmpty, db.snapshot(), []))
+}
+
+fn emit_mask_lane_i64(out: MutList[w.Instr], a_loc: Int, b_loc: Int, cmp: w.Instr) -> Unit / Mut {
+  out.push(.I64Const(-1))
+  out.push(.I64Const(0))
+  out.push(.LocalGet(a_loc))
+  out.push(.LocalGet(b_loc))
+  out.push(cmp)
+  out.push(.Select)
+}
+
+fn emit_f64_minmax_lane(
+  out: MutList[w.Instr],
+  a_loc: Int,
+  b_loc: Int,
+  is_max: Bool,
+  tmp_d1: Int,
+  tmp_d2: Int
+) -> Unit / Mut {
+  // Exact Keel F64x2.min / max: NaN -> canonical qNaN, (-0.0, +0.0) tie-break.
+  out.push(.LocalGet(a_loc)); out.push(.LocalSet(tmp_d1))
+  out.push(.LocalGet(b_loc)); out.push(.LocalSet(tmp_d2))
+  out.push(.LocalGet(tmp_d1)); out.push(.LocalGet(tmp_d1)); out.push(.F64Ne)
+  out.push(.LocalGet(tmp_d2)); out.push(.LocalGet(tmp_d2)); out.push(.F64Ne)
+  out.push(.I32Or)
+  let zero_branch: List[w.Instr] = [
+    .LocalGet(tmp_d1), .I64ReinterpretF64,
+    .LocalGet(tmp_d2), .I64ReinterpretF64,
+    if is_max { w.Instr.I64And } else { w.Instr.I64Or },
+    .F64ReinterpretI64
+  ]
+  let ord_branch: List[w.Instr] = [
+    .LocalGet(tmp_d1),
+    .LocalGet(tmp_d2),
+    .LocalGet(tmp_d1),
+    .LocalGet(tmp_d2),
+    if is_max { w.Instr.F64Gt } else { w.Instr.F64Lt },
+    .Select
+  ]
+  let non_nan: List[w.Instr] = [
+    .LocalGet(tmp_d1), .F64Const(0), .F64Eq,
+    .LocalGet(tmp_d2), .F64Const(0), .F64Eq,
+    .I32And,
+    .If(.BtVal(.F64), zero_branch, ord_branch)
+  ]
+  out.push(.If(.BtVal(.F64), [.F64Const(qnan_bits)], non_nan))
+}
+
+// Emits a scalarized I64x2 or F64x2 SimdOp.
+// Callbacks read scalar/bytes/vec locals from wasm_unbox's SlotRep table.
+pub fn emit_simd_op(
+  out: MutList[w.Instr],
+  op: String,
+  args: List[Int],
+  dst: Int,
+  rvt: w.ValType,
+  tmp_j1: Int,
+  tmp_d1: Int,
+  tmp_d2: Int,
+  tmp_i1: Int,
+  load_scalar: fn(Int) -> Unit / Mut,
+  store_scalar: fn(Int) -> Unit / Mut,
+  get_bytes: fn(Int) -> (Int, Int) / {},
+  get_vec: fn(Int) -> (Int, Int) / {}
+) -> Unit / Mut {
+  if op == "i64x2.from_lanes" || op == "f64x2.from_lanes" {
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[0]); out.push(.LocalSet(dlo))
+    load_scalar(args[1]); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.splat" || op == "f64x2.splat" {
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[0]); out.push(.LocalTee(dlo)); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.load_bytes" || op == "f64x2.load_bytes" {
+    let (ploc, lloc) = get_bytes(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[1]); out.push(.LocalSet(tmp_j1))
+    emit_load16_guard(out, tmp_j1, lloc, rvt)
+    out.push(.LocalGet(ploc))
+    out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+    out.push(.LocalTee(tmp_i1))
+    if op == "i64x2.load_bytes" {
+      out.push(.I64Load(w.MemArg(0, 0))); out.push(.LocalSet(dlo))
+      out.push(.LocalGet(tmp_i1)); out.push(.I64Load(w.MemArg(0, 8))); out.push(.LocalSet(dhi))
+    } else {
+      out.push(.F64Load(w.MemArg(0, 0))); out.push(.LocalSet(dlo))
+      out.push(.LocalGet(tmp_i1)); out.push(.F64Load(w.MemArg(0, 8))); out.push(.LocalSet(dhi))
+    }
+    return unit
+  }
+  if op == "i64x2.extract" || op == "f64x2.extract" {
+    let (alo, ahi) = get_vec(args[0])
+    out.push(.LocalGet(alo))
+    out.push(.LocalGet(ahi))
+    load_scalar(args[1])
+    out.push(.I64Const(1)); out.push(.I64And); out.push(.I64Eqz)
+    out.push(.Select)
+    store_scalar(dst)
+    return unit
+  }
+  if op == "i64x2.replace" || op == "f64x2.replace" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[1])
+    out.push(.I64Const(1)); out.push(.I64And); out.push(.I64Eqz); out.push(.LocalSet(tmp_i1))
+    if op == "i64x2.replace" {
+      load_scalar(args[2]); out.push(.LocalSet(tmp_j1))
+      out.push(.LocalGet(tmp_j1)); out.push(.LocalGet(alo)); out.push(.LocalGet(tmp_i1)); out.push(.Select); out.push(.LocalSet(dlo))
+      out.push(.LocalGet(ahi)); out.push(.LocalGet(tmp_j1)); out.push(.LocalGet(tmp_i1)); out.push(.Select); out.push(.LocalSet(dhi))
+    } else {
+      load_scalar(args[2]); out.push(.LocalSet(tmp_d1))
+      out.push(.LocalGet(tmp_d1)); out.push(.LocalGet(alo)); out.push(.LocalGet(tmp_i1)); out.push(.Select); out.push(.LocalSet(dlo))
+      out.push(.LocalGet(ahi)); out.push(.LocalGet(tmp_d1)); out.push(.LocalGet(tmp_i1)); out.push(.Select); out.push(.LocalSet(dhi))
+    }
+    return unit
+  }
+  if op == "i64x2.wrapping_sum" {
+    let (alo, ahi) = get_vec(args[0])
+    out.push(.LocalGet(alo)); out.push(.LocalGet(ahi)); out.push(.I64Add)
+    store_scalar(dst)
+    return unit
+  }
+  if op == "f64x2.sum" {
+    let (alo, ahi) = get_vec(args[0])
+    out.push(.LocalGet(alo)); out.push(.LocalGet(ahi)); out.push(.F64Add)
+    store_scalar(dst)
+    return unit
+  }
+  if op == "i64x2.to_i64x2" || op == "i64x2.to_bits" || op == "f64x2.to_f64x2" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(alo)); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.to_f64x2" || op == "f64x2.from_bits" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(alo)); out.push(.F64ReinterpretI64); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.F64ReinterpretI64); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.to_bits" || op == "f64x2.to_i64x2" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(alo)); out.push(.I64ReinterpretF64); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.I64ReinterpretF64); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.neg" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.I64Const(0)); out.push(.LocalGet(alo)); out.push(.I64Sub); out.push(.LocalSet(dlo))
+    out.push(.I64Const(0)); out.push(.LocalGet(ahi)); out.push(.I64Sub); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.not" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(alo)); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.neg" || op == "f64x2.abs" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    let uins: w.Instr = if op == "f64x2.neg" { .F64Neg } else { .F64Abs }
+    out.push(.LocalGet(alo)); out.push(uins); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(uins); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.not" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(alo)); out.push(.I64ReinterpretF64); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.F64ReinterpretI64); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.I64ReinterpretF64); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.F64ReinterpretI64); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.shl" || op == "i64x2.shr" || op == "i64x2.ushr" {
+    let (alo, ahi) = get_vec(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    let sh_ins: w.Instr = if op == "i64x2.shl" { .I64Shl } else if op == "i64x2.shr" { .I64ShrS } else { .I64ShrU }
+    load_scalar(args[1]); out.push(.LocalSet(tmp_j1))
+    out.push(.LocalGet(alo)); out.push(.LocalGet(tmp_j1)); out.push(sh_ins); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.LocalGet(tmp_j1)); out.push(sh_ins); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.bitselect" {
+    let (mlo, mhi) = get_vec(args[0])
+    let (alo, ahi) = get_vec(args[1])
+    let (blo, bhi) = get_vec(args[2])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(mlo)); out.push(.LocalGet(alo)); out.push(.I64And)
+    out.push(.LocalGet(mlo)); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.LocalGet(blo)); out.push(.I64And)
+    out.push(.I64Or); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(mhi)); out.push(.LocalGet(ahi)); out.push(.I64And)
+    out.push(.LocalGet(mhi)); out.push(.I64Const(-1)); out.push(.I64Xor); out.push(.LocalGet(bhi)); out.push(.I64And)
+    out.push(.I64Or); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.bitselect" {
+    let (mlo, mhi) = get_vec(args[0])
+    let (alo, ahi) = get_vec(args[1])
+    let (blo, bhi) = get_vec(args[2])
+    let (dlo, dhi) = get_vec(dst)
+    out.push(.LocalGet(mlo)); out.push(.I64ReinterpretF64); out.push(.LocalTee(tmp_j1))
+    out.push(.LocalGet(alo)); out.push(.I64ReinterpretF64); out.push(.I64And)
+    out.push(.LocalGet(tmp_j1)); out.push(.I64Const(-1)); out.push(.I64Xor)
+    out.push(.LocalGet(blo)); out.push(.I64ReinterpretF64); out.push(.I64And)
+    out.push(.I64Or); out.push(.F64ReinterpretI64); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(mhi)); out.push(.I64ReinterpretF64); out.push(.LocalTee(tmp_j1))
+    out.push(.LocalGet(ahi)); out.push(.I64ReinterpretF64); out.push(.I64And)
+    out.push(.LocalGet(tmp_j1)); out.push(.I64Const(-1)); out.push(.I64Xor)
+    out.push(.LocalGet(bhi)); out.push(.I64ReinterpretF64); out.push(.I64And)
+    out.push(.I64Or); out.push(.F64ReinterpretI64); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.add" || op == "i64x2.sub" || op == "i64x2.mul" ||
+     op == "i64x2.and" || op == "i64x2.or" || op == "i64x2.xor" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let bins: w.Instr = if op == "i64x2.add" { .I64Add }
+      else if op == "i64x2.sub" { .I64Sub }
+      else if op == "i64x2.mul" { .I64Mul }
+      else if op == "i64x2.and" { .I64And }
+      else if op == "i64x2.or" { .I64Or }
+      else { .I64Xor }
+    out.push(.LocalGet(alo)); out.push(.LocalGet(blo)); out.push(bins); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.LocalGet(bhi)); out.push(bins); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "i64x2.eq_mask" || op == "i64x2.lt_mask" || op == "i64x2.le_mask" ||
+     op == "i64x2.gt_mask" || op == "i64x2.ge_mask" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let cmp: w.Instr = if op == "i64x2.eq_mask" { .I64Eq }
+      else if op == "i64x2.lt_mask" { .I64LtS }
+      else if op == "i64x2.le_mask" { .I64LeS }
+      else if op == "i64x2.gt_mask" { .I64GtS }
+      else { .I64GeS }
+    emit_mask_lane_i64(out, alo, blo, cmp); out.push(.LocalSet(dlo))
+    emit_mask_lane_i64(out, ahi, bhi, cmp); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.add" || op == "f64x2.sub" || op == "f64x2.mul" || op == "f64x2.div" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let fins: w.Instr = if op == "f64x2.add" { .F64Add }
+      else if op == "f64x2.sub" { .F64Sub }
+      else if op == "f64x2.mul" { .F64Mul }
+      else { .F64Div }
+    out.push(.LocalGet(alo)); out.push(.LocalGet(blo)); out.push(fins); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.LocalGet(bhi)); out.push(fins); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.min" || op == "f64x2.max" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let is_max = op == "f64x2.max"
+    emit_f64_minmax_lane(out, alo, blo, is_max, tmp_d1, tmp_d2); out.push(.LocalSet(dlo))
+    emit_f64_minmax_lane(out, ahi, bhi, is_max, tmp_d1, tmp_d2); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.and" || op == "f64x2.or" || op == "f64x2.xor" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let bw: w.Instr = if op == "f64x2.and" { .I64And } else if op == "f64x2.or" { .I64Or } else { .I64Xor }
+    out.push(.LocalGet(alo)); out.push(.I64ReinterpretF64); out.push(.LocalGet(blo)); out.push(.I64ReinterpretF64); out.push(bw); out.push(.F64ReinterpretI64); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(ahi)); out.push(.I64ReinterpretF64); out.push(.LocalGet(bhi)); out.push(.I64ReinterpretF64); out.push(bw); out.push(.F64ReinterpretI64); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "f64x2.eq_mask" || op == "f64x2.lt_mask" || op == "f64x2.le_mask" ||
+     op == "f64x2.gt_mask" || op == "f64x2.ge_mask" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let cmp: w.Instr = if op == "f64x2.eq_mask" { .F64Eq }
+      else if op == "f64x2.lt_mask" { .F64Lt }
+      else if op == "f64x2.le_mask" { .F64Le }
+      else if op == "f64x2.gt_mask" { .F64Gt }
+      else { .F64Ge }
+    emit_mask_lane_i64(out, alo, blo, cmp); out.push(.LocalSet(dlo))
+    emit_mask_lane_i64(out, ahi, bhi, cmp); out.push(.LocalSet(dhi))
+    return unit
+  }
+  emit_deopt_local(out, rvt)
+}

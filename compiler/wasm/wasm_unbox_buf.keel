@@ -1,0 +1,199 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_unbox_buf
+
+import module support.wasm_bin as w
+import module ir.ir
+
+// Wave 4 WebAssembly 1.0 Layer B Flat Class Params (with Bytes/Int/Float/Bool
+// fields, e.g. Parser(src: Bytes, mut pos: Int)) and Scoped Bytes Builders
+// (scoped mut Bytes, e.g. Bytes.build closures & push_u64_le).
+//
+// PClass layout in linear memory (8 bytes per field):
+//   'J' (TInt)   : i64 @ off
+//   'D' (TFloat) : f64 @ off
+//   'B' (TBool)  : i32 @ off
+//   'Y' (TBytes) : ptr: i32 @ off, len: i32 @ off + 4
+// Fast spec: "C|<sname>|<fcodes>"
+//
+// PScopedBytes descriptor in linear memory (12 bytes):
+//   [0..4)  ptr: i32
+//   [4..8)  used: i32
+//   [8..12) cap: i32
+// Fast spec: "SB"
+
+const fast_deopt_addr: Int = 28
+
+pub const kind_class_obj: Int = 22
+pub const kind_scoped_bytes: Int = 23
+
+pub record FlatClassObj(
+  sname: String,
+  spec: String,
+  foffs: Map[String, Int],
+  fcodes: Map[String, String],
+  stride: Int
+)
+
+pub fn analyze_flat_class_obj(schemas: Map[String, ir.Schema], sname: String) -> Option[FlatClassObj] / Mut {
+  match schemas.get(sname) {
+    .Some(sch) => match ir.schema_body(sch) {
+      .Class(fs) if fs.len > 0 => {
+        let chars = MutList[String].new()
+        let foffs = MutMap[String, Int].new()
+        let fcodes = MutMap[String, String].new()
+        let mut i = 0
+        while i < fs.len {
+          let fld = fs[i]
+          let code = match fld.field_ty {
+            .TInt => "J",
+            .TFloat => "D",
+            .TBool => "B",
+            .TBytes => "Y",
+            _ => return .None
+          }
+          chars.push(code)
+          ignore(foffs.insert(fld.field, i * 8))
+          ignore(fcodes.insert(fld.field, code))
+          i = i + 1
+        }
+        let fspec = chars.snapshot().join("")
+        .Some(FlatClassObj(sname, "C|${sname}|${fspec}", foffs.snapshot(), fcodes.snapshot(), fs.len * 8))
+      },
+      _ => .None
+    },
+    .None => .None
+  }
+}
+
+fn push_zero(out: MutList[w.Instr], vt: w.ValType) -> Unit / Mut {
+  match vt {
+    .I64 => out.push(.I64Const(0)),
+    .F64 => out.push(.F64Const(0)),
+    .F32 => out.push(.F32Const(0)),
+    .I32 => out.push(.I32Const(0))
+  }
+}
+
+fn emit_deopt(out: MutList[w.Instr], code: Int, rvt: w.ValType) -> Unit / Mut {
+  out.push(.I32Const(fast_deopt_addr))
+  out.push(.I32Const(code))
+  out.push(.I32Store(w.MemArg(2, 0)))
+  push_zero(out, rvt)
+  out.push(.Return)
+}
+
+pub fn emit_class_field_get(
+  out: MutList[w.Instr],
+  ptr_loc: Int,
+  foffs: Map[String, Int],
+  fcodes: Map[String, String],
+  fname: String,
+  rvt: w.ValType,
+  store_scalar: fn() -> Unit / Mut,
+  store_bytes: fn(Int, Int) -> Unit / Mut
+) -> Unit / Mut {
+  let off = match foffs.get(fname) { .Some(o) => o, .None => 0 }
+  let code = match fcodes.get(fname) { .Some(c) => c, .None => "" }
+  if code == "J" {
+    out.push(.LocalGet(ptr_loc)); out.push(.I64Load(w.MemArg(3, off))); store_scalar()
+  } else if code == "D" {
+    out.push(.LocalGet(ptr_loc)); out.push(.F64Load(w.MemArg(3, off))); store_scalar()
+  } else if code == "B" {
+    out.push(.LocalGet(ptr_loc)); out.push(.I32Load(w.MemArg(2, off))); store_scalar()
+  } else if code == "Y" {
+    store_bytes(ptr_loc, off)
+  } else {
+    emit_deopt(out, 1, rvt)
+  }
+}
+
+pub fn emit_class_field_set(
+  out: MutList[w.Instr],
+  ptr_loc: Int,
+  foffs: Map[String, Int],
+  fcodes: Map[String, String],
+  fname: String,
+  rvt: w.ValType,
+  load_val: fn() -> Unit / Mut,
+  store_unit: fn() -> Unit / Mut
+) -> Unit / Mut {
+  let off = match foffs.get(fname) { .Some(o) => o, .None => 0 }
+  let code = match fcodes.get(fname) { .Some(c) => c, .None => "" }
+  if code == "J" {
+    out.push(.LocalGet(ptr_loc)); load_val(); out.push(.I64Store(w.MemArg(3, off)))
+    out.push(.I32Const(0)); store_unit()
+  } else if code == "D" {
+    out.push(.LocalGet(ptr_loc)); load_val(); out.push(.F64Store(w.MemArg(3, off)))
+    out.push(.I32Const(0)); store_unit()
+  } else if code == "B" {
+    out.push(.LocalGet(ptr_loc)); load_val(); out.push(.I32Store(w.MemArg(2, off)))
+    out.push(.I32Const(0)); store_unit()
+  } else {
+    emit_deopt(out, 1, rvt)
+  }
+}
+
+pub fn emit_sb_push_byte(
+  out: MutList[w.Instr],
+  dloc: Int,
+  val_loc: Int,
+  arena_cur_loc: Int,
+  arena_end_loc: Int,
+  tmp_i1: Int,
+  tmp_i2: Int,
+  tmp_i3: Int,
+  old_ptr_loc: Int,
+  old_used_loc: Int,
+  old_cap_loc: Int,
+  rvt: w.ValType,
+  load_val: fn() -> Unit / Mut,
+  store_unit: fn() -> Unit / Mut
+) -> Unit / Mut {
+  load_val(); out.push(.LocalTee(val_loc))
+  out.push(.I64Const(255)); out.push(.I64GtU)
+  let db_rng = MutList[w.Instr].new(); emit_deopt(db_rng, 1, rvt)
+  out.push(.If(.BtEmpty, db_rng.snapshot(), []))
+
+  out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 0))); out.push(.LocalSet(old_ptr_loc))
+  out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.LocalSet(old_used_loc))
+  out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 8))); out.push(.LocalSet(old_cap_loc))
+
+  out.push(.LocalGet(old_used_loc)); out.push(.LocalGet(old_cap_loc)); out.push(.I32Eq)
+  let grow = MutList[w.Instr].new()
+  grow.push(.LocalGet(old_cap_loc)); grow.push(.I32Const(16777216)); grow.push(.I32GeU)
+  let db0 = MutList[w.Instr].new(); emit_deopt(db0, 1, rvt)
+  grow.push(.If(.BtEmpty, db0.snapshot(), []))
+  grow.push(.LocalGet(old_cap_loc)); grow.push(.I32Eqz)
+  grow.push(.If(.BtVal(.I32), [.I32Const(64)], [.LocalGet(old_cap_loc), .I32Const(1), .I32Shl]))
+  grow.push(.LocalSet(tmp_i1))
+  // Arena check (aligned to 8 bytes)
+  grow.push(.LocalGet(arena_end_loc)); grow.push(.LocalGet(arena_cur_loc)); grow.push(.I32LtU)
+  grow.push(.LocalGet(arena_end_loc)); grow.push(.LocalGet(arena_cur_loc)); grow.push(.I32Sub)
+  grow.push(.LocalGet(tmp_i1)); grow.push(.I32LtU); grow.push(.I32Or)
+  let db1 = MutList[w.Instr].new(); emit_deopt(db1, 1, rvt)
+  grow.push(.If(.BtEmpty, db1.snapshot(), []))
+  grow.push(.LocalGet(arena_cur_loc)); grow.push(.LocalSet(tmp_i3))
+  grow.push(.LocalGet(arena_cur_loc)); grow.push(.LocalGet(tmp_i1)); grow.push(.I32Add); grow.push(.LocalSet(arena_cur_loc))
+  // Copy old bytes
+  grow.push(.I32Const(0)); grow.push(.LocalSet(tmp_i2))
+  let cp_loop = MutList[w.Instr].new()
+  cp_loop.push(.LocalGet(tmp_i2)); cp_loop.push(.LocalGet(old_used_loc)); cp_loop.push(.I32GeU); cp_loop.push(.BrIf(1))
+  cp_loop.push(.LocalGet(tmp_i3)); cp_loop.push(.LocalGet(tmp_i2)); cp_loop.push(.I32Add)
+  cp_loop.push(.LocalGet(old_ptr_loc)); cp_loop.push(.LocalGet(tmp_i2)); cp_loop.push(.I32Add)
+  cp_loop.push(.I32Load8U(w.MemArg(0, 0)))
+  cp_loop.push(.I32Store8(w.MemArg(0, 0)))
+  cp_loop.push(.LocalGet(tmp_i2)); cp_loop.push(.I32Const(1)); cp_loop.push(.I32Add); cp_loop.push(.LocalSet(tmp_i2))
+  cp_loop.push(.Br(0))
+  grow.push(.Block(.BtEmpty, [.Loop(.BtEmpty, cp_loop.snapshot())]))
+  grow.push(.LocalGet(tmp_i3)); grow.push(.LocalSet(old_ptr_loc))
+  grow.push(.LocalGet(dloc)); grow.push(.LocalGet(tmp_i3)); grow.push(.I32Store(w.MemArg(2, 0)))
+  grow.push(.LocalGet(dloc)); grow.push(.LocalGet(tmp_i1)); grow.push(.I32Store(w.MemArg(2, 8)))
+  out.push(.If(.BtEmpty, grow.snapshot(), []))
+
+  out.push(.LocalGet(old_ptr_loc)); out.push(.LocalGet(old_used_loc)); out.push(.I32Add)
+  out.push(.LocalGet(val_loc)); out.push(.I32WrapI64)
+  out.push(.I32Store8(w.MemArg(0, 0)))
+  out.push(.LocalGet(dloc)); out.push(.LocalGet(old_used_loc)); out.push(.I32Const(1)); out.push(.I32Add)
+  out.push(.I32Store(w.MemArg(2, 4)))
+  out.push(.I32Const(0)); store_unit()
+}

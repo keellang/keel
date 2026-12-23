@@ -5,6 +5,10 @@ import module support.wasm_bin as w
 import module ir.ir
 import module wasm.wasm_meta as meta
 import module wasm.wasm_unbox_ops as uops
+import module wasm.wasm_unbox_simd as usimd
+import module wasm.wasm_unbox_cfg as ucfg
+import module wasm.wasm_unbox_enum as uenum
+import module wasm.wasm_unbox_buf as ubuf
 
 // Wave 2 + Wave 3 WASM Layer B (INV-075, INV-079): compiles eligible pure and
 // non-Async / Mut functions into native WebAssembly 1.0 machine code appended to
@@ -32,7 +36,10 @@ pub enum ParamKind {
   PListF64,
   PListClass(sname: String, field_spec: String, field_offsets: Map[String, Int], field_is_f64: Map[String, Bool], stride: Int),
   PMutListI64,
-  PMutListF64
+  PMutListF64,
+  PEnum(ename: String, spec: String),
+  PClass(info: ubuf.FlatClassObj),
+  PScopedBytes
 }
 
 pub enum RetKind {
@@ -41,30 +48,8 @@ pub enum RetKind {
   RB,
   RR,
   RU,
-  RTupleJJ
-}
-
-pub record Static1D(rel_off: Int, len: Int)
-pub record Static2D(rel_off: Int, rows: Int, cols: Int)
-
-enum SlotRep {
-  RScalar(loc: Int, vt: w.ValType),
-  RConstI64(val: Int),
-  RConstF64(bits: Int),
-  RConstI32(val: Int),
-  RBytes(ptr_loc: Int, len_loc: Int),
-  RListI64(ptr_loc: Int, len_loc: Int),
-  RListF64(ptr_loc: Int, len_loc: Int),
-  RListClass(ptr_loc: Int, len_loc: Int, stride: Int, foffs: Map[String, Int], ff64: Map[String, Bool]),
-  RClassElem(ptr_loc: Int, foffs: Map[String, Int], ff64: Map[String, Bool]),
-  RLocalMutList(ptr_loc: Int, len_loc: Int, cap_loc: Int, is_f64: Bool),
-  RBoxedMutList(desc_loc: Int, is_f64: Bool),
-  ROptScalar(has_loc: Int, val_loc: Int, is_f64: Bool),
-  RTuple2J(loc0: Int, loc1: Int),
-  RStatic1D(rel_off: Int, len: Int),
-  RStatic2D(rel_off: Int, rows: Int, cols: Int),
-  RStaticRow(ptr_loc: Int, cols: Int),
-  RDeadStr
+  RTupleJJ,
+  REnum(ename: String, spec: String)
 }
 
 pub record FastPlan(
@@ -78,9 +63,10 @@ pub record FastPlan(
   non_recursive: Map[Int, Bool],
   non_deopting: Map[Int, Bool],
   const_lits: Map[String, ir.Literal],
-  static_1d: Map[String, Static1D],
-  static_2d: Map[String, Static2D],
-  ro_blobs: Bytes
+  static_1d: Map[String, uops.Static1D],
+  static_2d: Map[String, uops.Static2D],
+  ro_blobs: Bytes,
+  flat_enums: Map[String, uenum.EnumLayout]
 )
 
 fn is_pure_fn(f: ir.Func) -> Bool / {} =
@@ -130,6 +116,15 @@ fn has_mutlist_param(pks: List[ParamKind]) -> Bool / {} {
   false
 }
 
+fn has_scoped_bytes_param(pks: List[ParamKind]) -> Bool / {} {
+  let mut i = 0
+  while i < pks.len {
+    match pks[i] { .PScopedBytes => return true, _ => unit }
+    i = i + 1
+  }
+  false
+}
+
 fn is_host_callable(pks: List[ParamKind], rk: RetKind) -> Bool / {} {
   match rk {
     .RTupleJJ => return false,
@@ -138,13 +133,16 @@ fn is_host_callable(pks: List[ParamKind], rk: RetKind) -> Bool / {} {
   !has_mutlist_param(pks)
 }
 
+fn returns_enum(r: RetKind) -> Bool / {} = match r { .REnum(_, _) => true, _ => false }
+
 fn ret_spec(r: RetKind) -> String / {} = match r {
   .RJ => "J",
   .RD => "D",
   .RB => "B",
   .RR => "R",
   .RU => "U",
-  .RTupleJJ => "JJ"
+  .RTupleJJ => "JJ",
+  .REnum(_, spec) => spec
 }
 
 fn param_spec(p: ParamKind) -> String / {} = match p {
@@ -158,16 +156,23 @@ fn param_spec(p: ParamKind) -> String / {} = match p {
   .PListF64 => "LF",
   .PListClass(sname, fspec, _, _, _) => "LC|${sname}|${fspec}",
   .PMutListI64 => "MLI",
-  .PMutListF64 => "MLF"
+  .PMutListF64 => "MLF",
+  .PEnum(_, spec) => spec,
+  .PClass(info) => info.spec,
+  .PScopedBytes => "SB"
 }
 
-fn ret_kind_of(t: ir.IrTy) -> Option[RetKind] / {} = match t {
+fn ret_kind_of(flat_enums: Map[String, uenum.EnumLayout], t: ir.IrTy) -> Option[RetKind] / {} = match t {
   .TInt => .Some(.RJ),
   .TFloat => .Some(.RD),
   .TBool => .Some(.RB),
   .TRune => .Some(.RR),
   .TUnit => .Some(.RU),
   .TTuple(ts) if ts.len == 2 && ts[0] == ir.IrTy.TInt && ts[1] == ir.IrTy.TInt => .Some(.RTupleJJ),
+  .TNominal(nm, args) if args.len == 0 => match flat_enums.get(nm) {
+    .Some(el) => .Some(.REnum(nm, el.spec)),
+    .None => .None
+  },
   _ => .None
 }
 
@@ -207,7 +212,7 @@ fn flat_class_info(
   }
 }
 
-fn param_kind_of(schemas: Map[String, ir.Schema], t: ir.IrTy) -> Option[ParamKind] / Mut = match t {
+fn param_kind_of(schemas: Map[String, ir.Schema], flat_enums: Map[String, uenum.EnumLayout], t: ir.IrTy) -> Option[ParamKind] / Mut = match t {
   .TInt => .Some(.PJ),
   .TFloat => .Some(.PD),
   .TBool => .Some(.PB),
@@ -222,202 +227,39 @@ fn param_kind_of(schemas: Map[String, ir.Schema], t: ir.IrTy) -> Option[ParamKin
     .Some((fspec, foffs, ff64, stride)) => .Some(.PListClass(sname, fspec, foffs, ff64, stride)),
     .None => .None
   },
+  .TScopedMut(.TBytes) => .Some(.PScopedBytes),
+  .TNominal(nm, args) if args.len == 0 => match flat_enums.get(nm) {
+    .Some(el) => .Some(.PEnum(nm, el.spec)),
+    .None => match ubuf.analyze_flat_class_obj(schemas, nm) {
+      .Some(ci) => .Some(.PClass(ci)),
+      .None => .None
+    }
+  },
   _ => .None
 }
 
-fn compute_ctfe_reachable(prog: ir.Program, fn_ids: Map[String, Int]) -> Map[Int, Bool] / Mut {
-  let reach = MutMap[Int, Bool].new()
-  let q = MutList[Int].new()
-  let mut ci = 0
-  while ci < prog.consts.len {
-    match fn_ids.get(prog.consts[ci].1) {
-      .Some(id) => match reach.get(id) {
-        .None => { ignore(reach.insert(id, true)); q.push(id) },
-        .Some(_) => unit
-      },
-      .None => unit
-    }
-    ci = ci + 1
-  }
-  let mut head = 0
-  while head < q.len {
-    let fid = q[head]
-    head = head + 1
-    let f = prog.functions[fid]
-    let mut bi = 0
-    while bi < f.blocks.len {
-      let b = f.blocks[bi]
-      let mut ii = 0
-      while ii < b.code.len {
-        let target: Option[String] = match b.code[ii].op {
-          .CallDirect(name) => .Some(name),
-          .ClosureMake(name) => .Some(name),
-          _ => .None
-        }
-        match target {
-          .Some(name) => match fn_ids.get(name) {
-            .Some(tid) => match reach.get(tid) {
-              .None => { ignore(reach.insert(tid, true)); q.push(tid) },
-              .Some(_) => unit
-            },
-            .None => unit
-          },
-          .None => unit
-        }
-        ii = ii + 1
-      }
-      bi = bi + 1
-    }
-  }
-  reach.snapshot()
-}
-
-fn push_i64_le(out: MutList[Int], n: Int) -> Unit / Mut {
-  let mut k = 0
-  while k < 8 {
-    out.push((n >>> (k * 8)) & 0xff)
-    k = k + 1
-  }
-}
-
-fn collect_static_consts(
-  prog: ir.Program,
-  fn_ids: Map[String, Int]
-) -> (Map[String, ir.Literal], Map[String, Static1D], Map[String, Static2D], Bytes) / Mut {
-  let lits = MutMap[String, ir.Literal].new()
-  let s1d = MutMap[String, Static1D].new()
-  let s2d = MutMap[String, Static2D].new()
-  let blob = MutList[Int].new()
-
-  let mut ci = 0
-  while ci < prog.consts.len {
-    let (cname, init_fn) = prog.consts[ci]
-    match fn_ids.get(init_fn) {
-      .Some(fid) => {
-        let f = prog.functions[fid]
-        if f.blocks.len == 1 {
-          let b = f.blocks[0]
-          match b.term {
-            .Return(ret_s) => {
-              let int_slots = MutMap[Int, Int].new()
-              let list1_slots = MutMap[Int, List[Int]].new()
-              let mut scalar_lit: Option[ir.Literal] = .None
-              let mut mat2_opt: Option[List[List[Int]]] = .None
-              let mut ii = 0
-              while ii < b.code.len {
-                let ins = b.code[ii]
-                match ins.op {
-                  .Lit(lit) => {
-                    if ins.dst == ret_s {
-                      match lit {
-                        .LInt(_) => { scalar_lit = .Some(lit) },
-                        .LFloat(_) => { scalar_lit = .Some(lit) },
-                        .LBool(_) => { scalar_lit = .Some(lit) },
-                        .LRune(_) => { scalar_lit = .Some(lit) },
-                        _ => unit
-                      }
-                    }
-                    match lit {
-                      .LInt(n) => ignore(int_slots.insert(ins.dst, n)),
-                      _ => unit
-                    }
-                  },
-                  .ListMake => match ins.ty {
-                    .TList(.TInt) => {
-                      let vals = MutList[Int].new()
-                      let mut ok = true
-                      let mut k = 0
-                      while k < ins.args.len && ok {
-                        match int_slots.get(ins.args[k]) {
-                          .Some(n) => vals.push(n),
-                          .None => { ok = false }
-                        }
-                        k = k + 1
-                      }
-                      if ok { ignore(list1_slots.insert(ins.dst, vals.snapshot())) }
-                    },
-                    .TList(.TList(.TInt)) if ins.dst == ret_s && ins.args.len > 0 => {
-                      let rows = MutList[List[Int]].new()
-                      let mut ok = true
-                      let mut k = 0
-                      while k < ins.args.len && ok {
-                        match list1_slots.get(ins.args[k]) {
-                          .Some(r) => rows.push(r),
-                          .None => { ok = false }
-                        }
-                        k = k + 1
-                      }
-                      if ok { mat2_opt = .Some(rows.snapshot()) }
-                    },
-                    _ => unit
-                  },
-                  _ => unit
-                }
-                ii = ii + 1
-              }
-              match scalar_lit {
-                .Some(lit) => ignore(lits.insert(cname, lit)),
-                .None => match list1_slots.get(ret_s) {
-                  .Some(xs) if xs.len > 0 => {
-                    let rel = blob.len
-                    let mut k = 0
-                    while k < xs.len { push_i64_le(blob, xs[k]); k = k + 1 }
-                    ignore(s1d.insert(cname, Static1D(rel, xs.len)))
-                  },
-                  _ => match mat2_opt {
-                    .Some(rows) if rows.len > 0 && rows[0].len > 0 => {
-                      let cols = rows[0].len
-                      let mut uniform = true
-                      let mut ri = 0
-                      while ri < rows.len {
-                        if rows[ri].len != cols { uniform = false }
-                        ri = ri + 1
-                      }
-                      if uniform {
-                        let rel = blob.len
-                        ri = 0
-                        while ri < rows.len {
-                          let row = rows[ri]
-                          let mut cj = 0
-                          while cj < cols { push_i64_le(blob, row[cj]); cj = cj + 1 }
-                          ri = ri + 1
-                        }
-                        ignore(s2d.insert(cname, Static2D(rel, rows.len, cols)))
-                      }
-                    },
-                    _ => unit
-                  }
-                }
-              }
-            },
-            _ => unit
-          }
-        }
-      },
-      .None => unit
-    }
-    ci = ci + 1
-  }
-
-  let raw = Bytes.build { out =>
-    let mut k = 0
-    while k < blob.len { out.push_byte(blob[k]); k = k + 1 }
-  }
-  (lits.snapshot(), s1d.snapshot(), s2d.snapshot(), raw)
-}
-
-fn collect_slot_tys(f: ir.Func) -> Map[Int, ir.IrTy] / Mut {
-  let tys = MutMap[Int, ir.IrTy].new()
-  let mut bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut pi = 0
-    while pi < b.params.len { ignore(tys.insert(b.params[pi].0, b.params[pi].1)); pi = pi + 1 }
-    let mut ii = 0
-    while ii < b.code.len { ignore(tys.insert(b.code[ii].dst, b.code[ii].ty)); ii = ii + 1 }
-    bi = bi + 1
-  }
-  tys.snapshot()
+enum SlotRep {
+  RScalar(loc: Int, vt: w.ValType),
+  RConstI64(val: Int),
+  RConstF64(bits: Int),
+  RConstI32(val: Int),
+  RBytes(ptr_loc: Int, len_loc: Int),
+  RListI64(ptr_loc: Int, len_loc: Int),
+  RListF64(ptr_loc: Int, len_loc: Int),
+  RListClass(ptr_loc: Int, len_loc: Int, stride: Int, foffs: Map[String, Int], ff64: Map[String, Bool]),
+  RClassElem(ptr_loc: Int, foffs: Map[String, Int], ff64: Map[String, Bool]),
+  RClassObj(ptr_loc: Int, foffs: Map[String, Int], fcodes: Map[String, String]),
+  RScopedBytes(desc_loc: Int),
+  RLocalMutList(ptr_loc: Int, len_loc: Int, cap_loc: Int, is_f64: Bool),
+  RBoxedMutList(desc_loc: Int, is_f64: Bool),
+  ROptScalar(has_loc: Int, val_loc: Int, is_f64: Bool),
+  RTuple2J(loc0: Int, loc1: Int),
+  RI64x2(lo_loc: Int, hi_loc: Int),
+  RF64x2(lo_loc: Int, hi_loc: Int),
+  RStatic1D(rel_off: Int, len: Int),
+  RStatic2D(rel_off: Int, rows: Int, cols: Int),
+  RStaticRow(ptr_loc: Int, cols: Int),
+  RDeadStr
 }
 
 // Maps dst -> (is_f64, needs_boxed_desc) for local MutList[Int|Float] created by CollectionNew.
@@ -561,79 +403,6 @@ fn find_block_idx(f: ir.Func, label: Int) -> Int / {} {
   0
 }
 
-fn panic_only_strings(f: ir.Func) -> Map[Int, Bool] / Mut {
-  let cand = MutMap[Int, Bool].new()
-  let bad = MutMap[Int, Bool].new()
-  let mut bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut ii = 0
-    while ii < b.code.len {
-      let ins = b.code[ii]
-      match ins.op {
-        .Lit(.LString(_)) => ignore(cand.insert(ins.dst, true)),
-        _ => unit
-      }
-      ii = ii + 1
-    }
-    bi = bi + 1
-  }
-  bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut ii = 0
-    while ii < b.code.len {
-      let ins = b.code[ii]
-      let is_panic = match ins.op { .Panic => true, _ => false }
-      let mut ai = 0
-      while ai < ins.args.len {
-        if !is_panic {
-          match cand.get(ins.args[ai]) { .Some(_) => ignore(bad.insert(ins.args[ai], true)), .None => unit }
-        }
-        ai = ai + 1
-      }
-      ii = ii + 1
-    }
-    let mark_e: fn(List[Int]) -> Unit / Mut = xs => {
-      let mut k = 0
-      while k < xs.len {
-        match cand.get(xs[k]) { .Some(_) => ignore(bad.insert(xs[k], true)), .None => unit }
-        k = k + 1
-      }
-    }
-    match b.term {
-      .Goto(e) => mark_e(e.args),
-      .Branch(c, y, n) => { mark_e([c]); mark_e(y.args); mark_e(n.args) },
-      .SwitchTag(v, cs, fb) => {
-        mark_e([v])
-        let mut ci = 0
-        while ci < cs.len { mark_e(cs[ci].1.args); ci = ci + 1 }
-        mark_e(fb.args)
-      },
-      .Return(v) => mark_e([v]),
-      .TailSelf(xs) => mark_e(xs),
-      .Unreachable => unit
-    }
-    bi = bi + 1
-  }
-  let out = MutMap[Int, Bool].new()
-  bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut ii = 0
-    while ii < b.code.len {
-      let dst = b.code[ii].dst
-      match cand.get(dst) {
-        .Some(true) => match bad.get(dst) { .None => ignore(out.insert(dst, true)), .Some(_) => unit },
-        _ => unit
-      }
-      ii = ii + 1
-    }
-    bi = bi + 1
-  }
-  out.snapshot()
-}
-
 fn is_mut_list_kind(k: Int) -> Bool / {} =
   k == 6 || k == 7 || k == 12 || k == 13
 
@@ -651,13 +420,14 @@ fn check_func_body(
   rks_map: Map[Int, RetKind],
   mux_funcs: Map[Int, uops.MuxPlan],
   const_lits: Map[String, ir.Literal],
-  s1d: Map[String, Static1D],
-  s2d: Map[String, Static2D]
+  s1d: Map[String, uops.Static1D],
+  s2d: Map[String, uops.Static2D],
+  flat_enums: Map[String, uenum.EnumLayout]
 ) -> Bool / Mut {
-  let slot_tys = collect_slot_tys(f)
+  let slot_tys = uops.collect_slot_tys(f)
   let promo_cells = uops.non_escaping_scalar_cells(f)
   let local_ml = analyze_local_mut_lists(f, fn_ids, cand_set, pks_map)
-  let dead_strs = panic_only_strings(f)
+  let dead_strs = uops.panic_only_strings(f)
 
   // Abstract representation kind for each SSA id:
   // 0=scalar, 1=bytes, 2=list_i64, 3=list_f64, 4=list_class, 5=class_elem,
@@ -676,6 +446,9 @@ fn check_func_body(
       .PListClass(_, _, _, _, _) => 4,
       .PMutListI64 => 12,
       .PMutListF64 => 13,
+      .PEnum(_, _) => uenum.kind_enum,
+      .PClass(_) => ubuf.kind_class_obj,
+      .PScopedBytes => ubuf.kind_scoped_bytes,
       _ => 0
     }
     ignore(kinds.insert(ssa, k))
@@ -688,8 +461,18 @@ fn check_func_body(
       let mut k = 0
       while k < ps.len {
         let (ssa, ty) = ps[k]
-        if !(is_scalar_ir_ty(ty) || ty == ir.IrTy.TUnit) { return false }
-        ignore(kinds.insert(ssa, 0))
+        if is_scalar_ir_ty(ty) || ty == ir.IrTy.TUnit {
+          ignore(kinds.insert(ssa, 0))
+        } else if ty == ir.IrTy.TI64x2 {
+          ignore(kinds.insert(ssa, usimd.kind_i64x2))
+        } else if ty == ir.IrTy.TF64x2 {
+          ignore(kinds.insert(ssa, usimd.kind_f64x2))
+        } else {
+          match uenum.enum_owner_of(ty, flat_enums) {
+            .Some(_) => ignore(kinds.insert(ssa, uenum.kind_enum)),
+            .None => return false
+          }
+        }
         k = k + 1
       }
     }
@@ -749,6 +532,8 @@ fn check_func_body(
                 op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=",
               .TBool => op == "==" || op == "!=" || op == "&&" || op == "||",
               .TRune => op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=",
+              .TI64x2 => op == "==" || op == "!=",
+              .TF64x2 => op == "==" || op == "!=",
               _ => false
             }
             if !ok { return false }
@@ -788,9 +573,19 @@ fn check_func_body(
               _ => return false
             }
           },
+          .BuilderOp(op) => match kinds.get(ins.args[0]) {
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 =>
+              ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "len" && ins.args.len == 1 =>
+              ignore(kinds.insert(ins.dst, 0)),
+            .None if pass == 0 => unit,
+            _ => return false
+          },
           .CollectionOp(op) => {
             match kinds.get(ins.args[0]) {
-              .Some(k) if op == "len" && ins.args.len == 1 && is_len_kind(k) =>
+              .Some(k) if op == "len" && ins.args.len == 1 && (is_len_kind(k) || k == ubuf.kind_scoped_bytes) =>
+                ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 =>
                 ignore(kinds.insert(ins.dst, 0)),
               .Some(1) if op == "byte_at" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
               .Some(k) if is_mut_list_kind(k) && ((op == "push" && ins.args.len == 2) || (op == "set" && ins.args.len == 3)) =>
@@ -807,33 +602,78 @@ fn check_func_body(
             .Some(1) if op == "byte_at" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
             .Some(1) if op == "__bytes_at_off" && ins.args.len == 3 => ignore(kinds.insert(ins.dst, 0)),
             .Some(1) if op == "__bytes_u64_le" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
             .None if pass == 0 => unit,
             _ => return false
           },
           .FieldGet(name) => match kinds.get(ins.args[0]) {
             .Some(5) => ignore(kinds.insert(ins.dst, 0)),
-            .Some(k) if name == "len" && is_len_kind(k) => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_class_obj =>
+              ignore(kinds.insert(ins.dst, if ins.ty == ir.IrTy.TBytes { 1 } else { 0 })),
+            .Some(k) if name == "len" && (is_len_kind(k) || k == ubuf.kind_scoped_bytes) => ignore(kinds.insert(ins.dst, 0)),
             .None if pass == 0 => unit,
             _ => return false
           },
           .FieldSet(_) => match kinds.get(ins.args[0]) {
             .Some(5) => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_class_obj => {
+              let vt = match slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              if vt == ir.IrTy.TInt || vt == ir.IrTy.TFloat || vt == ir.IrTy.TBool { ignore(kinds.insert(ins.dst, 0)) }
+              else { return false }
+            },
             .None if pass == 0 => unit,
             _ => return false
           },
+          .Variant(nm, tg) => match flat_enums.get(nm) {
+            .Some(el) => match el.case_tys.get(tg) {
+              .Some(ftys) if ftys.len == ins.args.len => {
+                if pass == 1 {
+                  let mut ai = 0
+                  while ai < ftys.len {
+                    let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
+                    let want = match uenum.enum_owner_of(ftys[ai], flat_enums) { .Some(_) => uenum.kind_enum, .None => 0 }
+                    if ak != want { return false }
+                    ai = ai + 1
+                  }
+                }
+                ignore(kinds.insert(ins.dst, uenum.kind_enum))
+              },
+              _ => return false
+            },
+            .None => return false
+          },
           .TagIs(tg) => {
-            if (tg != "Some" && tg != "None") || ins.args.len != 1 || ins.ty != ir.IrTy.TBool { return false }
+            if ins.args.len != 1 || ins.ty != ir.IrTy.TBool { return false }
             match kinds.get(ins.args[0]) {
-              .Some(k) if k == 16 || k == 17 => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if (k == 16 || k == 17) && (tg == "Some" || tg == "None") => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == uenum.kind_enum => {
+                let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                match uenum.enum_owner_of(at, flat_enums) {
+                  .Some(nm) => match flat_enums.get(nm) {
+                    .Some(el) => match el.tag_idx.get(tg) { .Some(_) => ignore(kinds.insert(ins.dst, 0)), .None => return false },
+                    .None => return false
+                  },
+                  .None => return false
+                }
+              },
               .None if pass == 0 => unit,
               _ => return false
             }
           },
           .Payload(idx) => {
-            if idx != 0 || ins.args.len != 1 { return false }
+            if ins.args.len != 1 { return false }
             match kinds.get(ins.args[0]) {
-              .Some(16) if ins.ty == ir.IrTy.TInt => ignore(kinds.insert(ins.dst, 0)),
-              .Some(17) if ins.ty == ir.IrTy.TFloat => ignore(kinds.insert(ins.dst, 0)),
+              .Some(16) if idx == 0 && ins.ty == ir.IrTy.TInt => ignore(kinds.insert(ins.dst, 0)),
+              .Some(17) if idx == 0 && ins.ty == ir.IrTy.TFloat => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == uenum.kind_enum => {
+                if is_scalar_ir_ty(ins.ty) || ins.ty == ir.IrTy.TUnit { ignore(kinds.insert(ins.dst, 0)) }
+                else {
+                  match uenum.enum_owner_of(ins.ty, flat_enums) {
+                    .Some(_) => ignore(kinds.insert(ins.dst, uenum.kind_enum)),
+                    .None => return false
+                  }
+                }
+              },
               .None if pass == 0 => unit,
               _ => return false
             }
@@ -861,16 +701,27 @@ fn check_func_body(
             }
           },
           .CellNew => match promo_cells.get(ins.dst) {
+            .Some(.TI64x2) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TF64x2) => ignore(kinds.insert(ins.dst, usimd.kind_f64x2)),
             .Some(_) => ignore(kinds.insert(ins.dst, 0)),
             .None => return false
           },
           .CellGet => match promo_cells.get(ins.args[0]) {
+            .Some(.TI64x2) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TF64x2) => ignore(kinds.insert(ins.dst, usimd.kind_f64x2)),
             .Some(_) => ignore(kinds.insert(ins.dst, 0)),
             .None => return false
           },
           .CellSet => match promo_cells.get(ins.args[0]) {
             .Some(_) => ignore(kinds.insert(ins.dst, 0)),
             .None => return false
+          },
+          .SimdOp(sop) => {
+            let aks = ins.args.map(a => match kinds.get(a) { .Some(v) => v, .None => -1 })
+            match usimd.check_simd_op(sop, aks, pass) {
+              .Some(dk) => ignore(kinds.insert(ins.dst, dk)),
+              .None => return false
+            }
           },
           .Panic => ignore(kinds.insert(ins.dst, 0)),
           .CallDirect(name) => {
@@ -906,6 +757,9 @@ fn check_func_body(
                             .PListClass(_, _, _, _, _) => ak == 4,
                             .PMutListI64 => ak == 12,
                             .PMutListF64 => ak == 13,
+                            .PEnum(_, _) => ak == uenum.kind_enum,
+                            .PClass(_) => ak == ubuf.kind_class_obj,
+                            .PScopedBytes => ak == ubuf.kind_scoped_bytes,
                             _ => ak == 0
                           }
                           if !param_ok { return false }
@@ -913,7 +767,7 @@ fn check_func_body(
                         }
                       }
                       let crk = match rks_map.get(tid) { .Some(r) => r, .None => .RU }
-                      let dst_k = match crk { .RTupleJJ => 18, _ => 0 }
+                      let dst_k = match crk { .RTupleJJ => 18, .REnum(_, _) => uenum.kind_enum, _ => 0 }
                       ignore(kinds.insert(ins.dst, dst_k))
                     },
                     _ => return false
@@ -936,7 +790,7 @@ fn check_func_body(
           },
           .Return(v) => {
             let vk = match kinds.get(v) { .Some(k) => k, .None => -1 }
-            let want_k = match rk { .RTupleJJ => 18, _ => 0 }
+            let want_k = match rk { .RTupleJJ => 18, .REnum(_, _) => uenum.kind_enum, _ => 0 }
             if vk != want_k { return false }
           },
           .TailSelf(xs) => {
@@ -952,13 +806,29 @@ fn check_func_body(
           .Unreachable => unit,
           .SwitchTag(v, cs, _) => {
             let vk = match kinds.get(v) { .Some(k) => k, .None => -1 }
-            if vk != 16 && vk != 17 { return false }
-            let mut ci = 0
-            while ci < cs.len {
-              let tg = cs[ci].0
-              if tg != "Some" && tg != "None" { return false }
-              ci = ci + 1
-            }
+            if vk == 16 || vk == 17 {
+              let mut ci = 0
+              while ci < cs.len {
+                let tg = cs[ci].0
+                if tg != "Some" && tg != "None" { return false }
+                ci = ci + 1
+              }
+            } else if vk == uenum.kind_enum {
+              let vt = match slot_tys.get(v) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              match uenum.enum_owner_of(vt, flat_enums) {
+                .Some(nm) => match flat_enums.get(nm) {
+                  .Some(el) => {
+                    let mut ci = 0
+                    while ci < cs.len {
+                      match el.tag_idx.get(cs[ci].0) { .Some(_) => unit, .None => return false }
+                      ci = ci + 1
+                    }
+                  },
+                  .None => return false
+                },
+                .None => return false
+              }
+            } else { return false }
           }
         }
       }
@@ -971,7 +841,7 @@ fn check_func_body(
 
 fn func_own_can_deopt(f: ir.Func, is_leaf: Bool) -> Bool / Mut {
   if !is_leaf { return true }
-  let slot_tys = collect_slot_tys(f)
+  let slot_tys = uops.collect_slot_tys(f)
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
@@ -989,8 +859,11 @@ fn func_own_can_deopt(f: ir.Func, is_leaf: Bool) -> Bool / Mut {
         },
         .CollectionNew => true,
         .Index => true,
-        .CollectionOp(op) => op == "byte_at" || op == "push" || op == "set",
+        .CollectionOp(op) => op == "byte_at" || op == "push" || op == "set" || op == "push_byte",
+        .BuilderOp(_) => true,
         .StringOp(_) => true,
+        .SimdOp(sop) => usimd.simd_op_can_deopt(sop),
+        .Variant(_, _) => true,
         .Panic => true,
         .CallDirect(_) => true,
         _ => false
@@ -1022,8 +895,9 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
     si = si + 1
   }
   let schemas = schemas_mut.snapshot()
-  let ctfe = compute_ctfe_reachable(prog, fn_ids)
-  let (const_lits, s1d, s2d, ro_blobs) = collect_static_consts(prog, fn_ids)
+  let flat_enums = uenum.analyze_flat_enums(prog.schemas)
+  let ctfe = uops.compute_ctfe_reachable(prog, fn_ids)
+  let (const_lits, s1d, s2d, ro_blobs) = uops.collect_static_consts(prog, fn_ids)
 
   // Collect inlineable pure scalar leaves & MuxPlans across non-CTFE pure functions.
   let inline_m = MutMap[Int, ir.Func].new()
@@ -1056,13 +930,13 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
     let f = prog.functions[fi]
     let is_ctfe = match ctfe.get(fi) { .Some(true) => true, _ => false }
     if !is_ctfe && (is_pure_fn(f) || is_mut_only_fn(f)) {
-      match ret_kind_of(f.ret) {
+      match ret_kind_of(flat_enums, f.ret) {
         .Some(rk) => {
           let pks = MutList[ParamKind].new()
           let mut ok = true
           let mut pi = 0
           while pi < f.params.len && ok {
-            match param_kind_of(schemas, f.params[pi]) {
+            match param_kind_of(schemas, flat_enums, f.params[pi]) {
               .Some(pk) => pks.push(pk),
               .None => { ok = false }
             }
@@ -1098,7 +972,7 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
           let pks = match pks_map.get(fi) { .Some(xs) => xs, .None => empty_pks }
           let rk = match rks_map.get(fi) { .Some(r) => r, .None => .RU }
           let of = match opt_funcs.get(fi) { .Some(fn_o) => fn_o, .None => prog.functions[fi] }
-          if !check_func_body(of, fi, pks, rk, fn_ids, snap, pks_map, rks_map, mux_funcs, const_lits, s1d, s2d) {
+          if !check_func_body(of, fi, pks, rk, fn_ids, snap, pks_map, rks_map, mux_funcs, const_lits, s1d, s2d, flat_enums) {
             ignore(cand.insert(fi, false))
             changed = true
           }
@@ -1187,7 +1061,8 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
     const_lits,
     s1d,
     s2d,
-    ro_blobs
+    ro_blobs,
+    flat_enums
   )
 }
 
@@ -1205,6 +1080,9 @@ pub fn wasm_sig_of(pks: List[ParamKind], rk: RetKind) -> w.FuncType / Mut {
       .PU => ps.push(.I32),
       .PMutListI64 => ps.push(.I32),
       .PMutListF64 => ps.push(.I32),
+      .PEnum(_, _) => ps.push(.I32),
+      .PClass(_) => ps.push(.I32),
+      .PScopedBytes => ps.push(.I32),
       _ => { ps.push(.I32); ps.push(.I32) }
     }
     i = i + 1
@@ -1275,13 +1153,21 @@ fn emit_edge_copy(
 ) -> Unit / Mut {
   let mut i = 0
   while i < srcs.len {
-    load_scalar(out, reps, srcs[i])
+    match reps.get(srcs[i]) {
+      .Some(.RI64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
+      .Some(.RF64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
+      _ => load_scalar(out, reps, srcs[i])
+    }
     i = i + 1
   }
   i = dsts.len
   while i > 0 {
     i = i - 1
-    store_scalar(out, reps, dsts[i])
+    match reps.get(dsts[i]) {
+      .Some(.RI64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
+      .Some(.RF64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
+      _ => store_scalar(out, reps, dsts[i])
+    }
   }
 }
 
@@ -1292,13 +1178,9 @@ fn emit_bounds_guard(
   rvt: w.ValType
 ) -> Unit / Mut {
   out.push(.LocalGet(idx_loc))
-  out.push(.I64Const(0))
-  out.push(.I64LtS)
-  out.push(.LocalGet(idx_loc))
   out.push(.LocalGet(len_loc))
   out.push(.I64ExtendI32U)
-  out.push(.I64GeS)
-  out.push(.I32Or)
+  out.push(.I64GeU)
   let deopt_b = MutList[w.Instr].new()
   emit_deopt(deopt_b, rvt)
   out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
@@ -1311,12 +1193,8 @@ fn emit_bounds_const_guard(
   rvt: w.ValType
 ) -> Unit / Mut {
   out.push(.LocalGet(idx_loc))
-  out.push(.I64Const(0))
-  out.push(.I64LtS)
-  out.push(.LocalGet(idx_loc))
   out.push(.I64Const(const_len))
-  out.push(.I64GeS)
-  out.push(.I32Or)
+  out.push(.I64GeU)
   let deopt_b = MutList[w.Instr].new()
   emit_deopt(deopt_b, rvt)
   out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
@@ -1336,16 +1214,16 @@ pub fn emit_fast_func(
   let pks = match plan.param_kinds.get(fid) { .Some(xs) => xs, .None => empty_pks }
   let rk = match plan.ret_kinds.get(fid) { .Some(r) => r, .None => .RU }
   let rvt = ret_val_type(rk)
-  let sync_caller_arena = has_mutlist_param(pks)
+  let sync_caller_arena = has_mutlist_param(pks) || returns_enum(rk) || has_scoped_bytes_param(pks)
   let is_leaf = match plan.non_recursive.get(fid) { .Some(true) => true, _ => false }
-  let slot_tys = collect_slot_tys(f)
+  let slot_tys = uops.collect_slot_tys(f)
   let promo_cells = uops.non_escaping_scalar_cells(f)
   let dummy_cand = Map[Int, Bool].build { m =>
     let mut k = 0
     while k < plan.func_order.len { ignore(m.insert(plan.func_order[k], true)); k = k + 1 }
   }
   let local_ml = analyze_local_mut_lists(f, fn_ids, dummy_cand, plan.param_kinds)
-  let dead_strs = panic_only_strings(f)
+  let dead_strs = uops.panic_only_strings(f)
 
   // Detect MuxPlan calls and optional outer-block hoisting (strictly immutable non-cell SSAs).
   let ssa_def_bidx = MutMap[Int, Int].new()
@@ -1441,7 +1319,7 @@ pub fn emit_fast_func(
   while pi < pks.len {
     param_count = param_count + match pks[pi] {
       .PJ => 1, .PD => 1, .PB => 1, .PR => 1, .PU => 1,
-      .PMutListI64 => 1, .PMutListF64 => 1,
+      .PMutListI64 => 1, .PMutListF64 => 1, .PEnum(_, _) => 1, .PClass(_) => 1, .PScopedBytes => 1,
       _ => 2
     }
     pi = pi + 1
@@ -1464,6 +1342,7 @@ pub fn emit_fast_func(
   let tmp_j2 = alloc_loc(.I64)
   let tmp_jr = alloc_loc(.I64)
   let tmp_d1 = alloc_loc(.F64)
+  let tmp_d2 = alloc_loc(.F64)
   let tmp_i1 = alloc_loc(.I32)
   let tmp_i2 = alloc_loc(.I32)
   let tmp_i3 = alloc_loc(.I32)
@@ -1484,6 +1363,9 @@ pub fn emit_fast_func(
       .PU => { ignore(reps_mut.insert(ssa, .RScalar(p_cursor, .I32))); p_cursor = p_cursor + 1 },
       .PMutListI64 => { ignore(reps_mut.insert(ssa, .RBoxedMutList(p_cursor, false))); p_cursor = p_cursor + 1 },
       .PMutListF64 => { ignore(reps_mut.insert(ssa, .RBoxedMutList(p_cursor, true))); p_cursor = p_cursor + 1 },
+      .PEnum(_, _) => { ignore(reps_mut.insert(ssa, .RScalar(p_cursor, .I32))); p_cursor = p_cursor + 1 },
+      .PClass(ci) => { ignore(reps_mut.insert(ssa, .RClassObj(p_cursor, ci.foffs, ci.fcodes))); p_cursor = p_cursor + 1 },
+      .PScopedBytes => { ignore(reps_mut.insert(ssa, .RScopedBytes(p_cursor))); p_cursor = p_cursor + 1 },
       .PBytes => { ignore(reps_mut.insert(ssa, .RBytes(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
       .PListI64 => { ignore(reps_mut.insert(ssa, .RListI64(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
       .PListF64 => { ignore(reps_mut.insert(ssa, .RListF64(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
@@ -1505,8 +1387,14 @@ pub fn emit_fast_func(
         let mut k = 0
         while k < b.params.len {
           let (ssa, ty) = b.params[k]
-          let vt = scalar_val_type(ty)
-          ignore(reps_mut.insert(ssa, .RScalar(alloc_loc(vt), vt)))
+          if ty == ir.IrTy.TI64x2 {
+            ignore(reps_mut.insert(ssa, .RI64x2(alloc_loc(.I64), alloc_loc(.I64))))
+          } else if ty == ir.IrTy.TF64x2 {
+            ignore(reps_mut.insert(ssa, .RF64x2(alloc_loc(.F64), alloc_loc(.F64))))
+          } else {
+            let vt = scalar_val_type(ty)
+            ignore(reps_mut.insert(ssa, .RScalar(alloc_loc(vt), vt)))
+          }
           k = k + 1
         }
       }
@@ -1567,6 +1455,14 @@ pub fn emit_fast_func(
                 ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
               }
             },
+            .FieldGet(_) => {
+              if ins.ty == ir.IrTy.TBytes {
+                ignore(reps_mut.insert(ins.dst, .RBytes(alloc_loc(.I32), alloc_loc(.I32))))
+              } else {
+                let vt = scalar_val_type(ins.ty)
+                ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
+              }
+            },
             .Index => match reps_mut.get(ins.args[0]) {
               .Some(.RListClass(_, _, _, foffs, ff64)) =>
                 ignore(reps_mut.insert(ins.dst, .RClassElem(alloc_loc(.I32), foffs, ff64))),
@@ -1579,6 +1475,8 @@ pub fn emit_fast_func(
               }
             },
             .CellNew => match promo_cells.get(ins.dst) {
+              .Some(.TI64x2) => ignore(reps_mut.insert(ins.dst, .RI64x2(alloc_loc(.I64), alloc_loc(.I64)))),
+              .Some(.TF64x2) => ignore(reps_mut.insert(ins.dst, .RF64x2(alloc_loc(.F64), alloc_loc(.F64)))),
               .Some(inner) => {
                 let vt = scalar_val_type(inner)
                 ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
@@ -1586,8 +1484,14 @@ pub fn emit_fast_func(
               .None => ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(.I32), .I32)))
             },
             _ => {
-              let vt = scalar_val_type(ins.ty)
-              ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
+              if ins.ty == ir.IrTy.TI64x2 {
+                ignore(reps_mut.insert(ins.dst, .RI64x2(alloc_loc(.I64), alloc_loc(.I64))))
+              } else if ins.ty == ir.IrTy.TF64x2 {
+                ignore(reps_mut.insert(ins.dst, .RF64x2(alloc_loc(.F64), alloc_loc(.F64))))
+              } else {
+                let vt = scalar_val_type(ins.ty)
+                ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
+              }
             }
           }
         }
@@ -1624,19 +1528,7 @@ pub fn emit_fast_func(
     out.push(.Block(.BtEmpty, [.Loop(.BtEmpty, cp_loop.snapshot())]))
   }
 
-  let emit_cfg_jump: fn(MutList[w.Instr], Int, Int, List[Int], Int) -> Unit / Mut = (out, cur_bidx, tidx, eargs, extra_depth) => {
-    emit_edge_copy(out, reps, f.blocks[tidx].params.map(p => p.0), eargs)
-    if tidx > cur_bidx {
-      // Direct forward branch in structured Block stack: zero pc_loc write, zero BrTable dispatch!
-      out.push(.Br((tidx - cur_bidx - 1) + extra_depth))
-    } else {
-      out.push(.I32Const(tidx))
-      out.push(.LocalSet(pc_loc))
-      out.push(.Br((n_blocks - 1 - cur_bidx) + extra_depth))
-    }
-  }
-
-  let emit_block: fn(Int, Bool) -> List[w.Instr] / Mut = (b_idx, in_loop) => {
+  let emit_block: fn(Int, Bool, fn(MutList[w.Instr], Int, Int) -> Unit / Mut) -> List[w.Instr] / Mut = (b_idx, in_loop, emit_jmp) => {
     let b = f.blocks[b_idx]
     let out = MutList[w.Instr].new()
     let mut ii = 0
@@ -1860,6 +1752,24 @@ pub fn emit_fast_func(
               else { out.push(.I32GeS) }
               store_scalar(out, reps, ins.dst)
             },
+            .TI64x2 => match (reps.get(a0), reps.get(a1)) {
+              (.Some(.RI64x2(alo, ahi)), .Some(.RI64x2(blo, bhi))) => {
+                out.push(.LocalGet(alo)); out.push(.LocalGet(blo)); out.push(if op == "==" { .I64Eq } else { .I64Ne })
+                out.push(.LocalGet(ahi)); out.push(.LocalGet(bhi)); out.push(if op == "==" { .I64Eq } else { .I64Ne })
+                out.push(if op == "==" { .I32And } else { .I32Or })
+                store_scalar(out, reps, ins.dst)
+              },
+              _ => emit_deopt(out, rvt)
+            },
+            .TF64x2 => match (reps.get(a0), reps.get(a1)) {
+              (.Some(.RF64x2(alo, ahi)), .Some(.RF64x2(blo, bhi))) => {
+                out.push(.LocalGet(alo)); out.push(.LocalGet(blo)); out.push(if op == "==" { .F64Eq } else { .F64Ne })
+                out.push(.LocalGet(ahi)); out.push(.LocalGet(bhi)); out.push(if op == "==" { .F64Eq } else { .F64Ne })
+                out.push(if op == "==" { .I32And } else { .I32Or })
+                store_scalar(out, reps, ins.dst)
+              },
+              _ => emit_deopt(out, rvt)
+            },
             _ => emit_deopt(out, rvt)
           }
         },
@@ -1991,6 +1901,20 @@ pub fn emit_fast_func(
             _ => emit_deopt(out, rvt)
           }
         },
+        .BuilderOp(op) => {
+          if op == "push_byte" {
+            match reps.get(ins.args[0]) {
+              .Some(.RScopedBytes(dloc)) =>
+                ubuf.emit_sb_push_byte(out, dloc, tmp_j1, arena_cur_loc, arena_end_loc, tmp_i1, tmp_i2, tmp_i3, alloc_loc(.I32), alloc_loc(.I32), alloc_loc(.I32), rvt, () => load_scalar(out, reps, ins.args[1]), () => store_scalar(out, reps, ins.dst)),
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "len" {
+            match reps.get(ins.args[0]) {
+              .Some(.RScopedBytes(dloc)) => { out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
+              _ => emit_deopt(out, rvt)
+            }
+          } else { emit_deopt(out, rvt) }
+        },
         .CollectionOp(op) => {
           if op == "len" {
             match reps.get(ins.args[0]) {
@@ -2000,9 +1924,16 @@ pub fn emit_fast_func(
               .Some(.RListClass(_, lloc, _, _, _)) => { out.push(.LocalGet(lloc)); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
               .Some(.RLocalMutList(_, lloc, _, _)) => { out.push(.LocalGet(lloc)); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
               .Some(.RBoxedMutList(dloc, _)) => { out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
+              .Some(.RScopedBytes(dloc)) => { out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
               .Some(.RStatic1D(_, len)) => { out.push(.I64Const(len)); store_scalar(out, reps, ins.dst) },
               .Some(.RStatic2D(_, rows, _)) => { out.push(.I64Const(rows)); store_scalar(out, reps, ins.dst) },
               .Some(.RStaticRow(_, cols)) => { out.push(.I64Const(cols)); store_scalar(out, reps, ins.dst) },
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "push_byte" {
+            match reps.get(ins.args[0]) {
+              .Some(.RScopedBytes(dloc)) =>
+                ubuf.emit_sb_push_byte(out, dloc, tmp_j1, arena_cur_loc, arena_end_loc, tmp_i1, tmp_i2, tmp_i3, alloc_loc(.I32), alloc_loc(.I32), alloc_loc(.I32), rvt, () => load_scalar(out, reps, ins.args[1]), () => store_scalar(out, reps, ins.dst)),
               _ => emit_deopt(out, rvt)
             }
           } else if op == "byte_at" {
@@ -2175,6 +2106,12 @@ pub fn emit_fast_func(
               },
               _ => emit_deopt(out, rvt)
             }
+          } else if op == "push_byte" {
+            match reps.get(ins.args[0]) {
+              .Some(.RScopedBytes(dloc)) =>
+                ubuf.emit_sb_push_byte(out, dloc, tmp_j1, arena_cur_loc, arena_end_loc, tmp_i1, tmp_i2, tmp_i3, alloc_loc(.I32), alloc_loc(.I32), alloc_loc(.I32), rvt, () => load_scalar(out, reps, ins.args[1]), () => store_scalar(out, reps, ins.dst)),
+              _ => emit_deopt(out, rvt)
+            }
           } else {
             emit_deopt(out, rvt)
           }
@@ -2187,6 +2124,14 @@ pub fn emit_fast_func(
             if is_f { out.push(.F64Load(w.MemArg(3, off))) } else { out.push(.I64Load(w.MemArg(3, off))) }
             store_scalar(out, reps, ins.dst)
           },
+          .Some(.RClassObj(ploc, foffs, fcodes)) => ubuf.emit_class_field_get(out, ploc, foffs, fcodes, name, rvt, () => store_scalar(out, reps, ins.dst), (p_l, off) => match reps.get(ins.dst) {
+            .Some(.RBytes(dp, dl)) => {
+              out.push(.LocalGet(p_l)); out.push(.I32Load(w.MemArg(2, off))); out.push(.LocalSet(dp))
+              out.push(.LocalGet(p_l)); out.push(.I32Load(w.MemArg(2, off + 4))); out.push(.LocalSet(dl))
+            },
+            _ => emit_deopt(out, rvt)
+          }),
+          .Some(.RScopedBytes(dloc)) if name == "len" => { out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
           .Some(.RBytes(_, lloc)) if name == "len" => { out.push(.LocalGet(lloc)); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
           .Some(.RListI64(_, lloc)) if name == "len" => { out.push(.LocalGet(lloc)); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
           .Some(.RListF64(_, lloc)) if name == "len" => { out.push(.LocalGet(lloc)); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst) },
@@ -2207,19 +2152,33 @@ pub fn emit_fast_func(
             if is_f { out.push(.F64Store(w.MemArg(3, off))) } else { out.push(.I64Store(w.MemArg(3, off))) }
             out.push(.I32Const(0)); store_scalar(out, reps, ins.dst)
           },
+          .Some(.RClassObj(ploc, foffs, fcodes)) => ubuf.emit_class_field_set(out, ploc, foffs, fcodes, name, rvt, () => load_scalar(out, reps, ins.args[1]), () => store_scalar(out, reps, ins.dst)),
           _ => emit_deopt(out, rvt)
+        },
+        .Variant(nm, tg) => match plan.flat_enums.get(nm) {
+          .Some(el) => uenum.emit_variant(out, el, tg, ins.args, ins.dst, arena_cur_loc, arena_end_loc, tmp_i1, rvt, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s)),
+          .None => emit_deopt(out, rvt)
         },
         .TagIs(tg) => match reps.get(ins.args[0]) {
           .Some(.ROptScalar(hloc, _, _)) if tg == "Some" => { out.push(.LocalGet(hloc)); store_scalar(out, reps, ins.dst) },
           .Some(.ROptScalar(hloc, _, _)) if tg == "None" => { out.push(.LocalGet(hloc)); out.push(.I32Eqz); store_scalar(out, reps, ins.dst) },
-          _ => emit_deopt(out, rvt)
+          _ => {
+            let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            match uenum.enum_owner_of(at, plan.flat_enums) {
+              .Some(nm) => match plan.flat_enums.get(nm) {
+                .Some(el) => uenum.emit_tag_is(out, el, tg, ins.args[0], ins.dst, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s)),
+                .None => emit_deopt(out, rvt)
+              },
+              .None => emit_deopt(out, rvt)
+            }
+          }
         },
-        .Payload(0) => match reps.get(ins.args[0]) {
-          .Some(.ROptScalar(_, vloc, _)) => {
+        .Payload(idx) => match reps.get(ins.args[0]) {
+          .Some(.ROptScalar(_, vloc, _)) if idx == 0 => {
             out.push(.LocalGet(vloc))
             store_scalar(out, reps, ins.dst)
           },
-          _ => emit_deopt(out, rvt)
+          _ => uenum.emit_payload(out, idx, ins.ty, ins.args[0], ins.dst, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s))
         },
         .TupleMake => match reps.get(ins.dst) {
           .Some(.RTuple2J(loc0, loc1)) => {
@@ -2235,19 +2194,33 @@ pub fn emit_fast_func(
           },
           _ => emit_deopt(out, rvt)
         },
-        .CellNew => {
-          load_scalar(out, reps, ins.args[0])
-          store_scalar(out, reps, ins.dst)
+        .CellNew => match (reps.get(ins.args[0]), reps.get(ins.dst)) {
+          (.Some(.RI64x2(slo, shi)), .Some(.RI64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+          (.Some(.RF64x2(slo, shi)), .Some(.RF64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+          _ => { load_scalar(out, reps, ins.args[0]); store_scalar(out, reps, ins.dst) }
         },
-        .CellGet => {
-          load_scalar(out, reps, ins.args[0])
-          store_scalar(out, reps, ins.dst)
+        .CellGet => match (reps.get(ins.args[0]), reps.get(ins.dst)) {
+          (.Some(.RI64x2(slo, shi)), .Some(.RI64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+          (.Some(.RF64x2(slo, shi)), .Some(.RF64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+          _ => { load_scalar(out, reps, ins.args[0]); store_scalar(out, reps, ins.dst) }
         },
         .CellSet => {
-          load_scalar(out, reps, ins.args[1])
-          store_scalar(out, reps, ins.args[0])
+          match (reps.get(ins.args[1]), reps.get(ins.args[0])) {
+            (.Some(.RI64x2(slo, shi)), .Some(.RI64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+            (.Some(.RF64x2(slo, shi)), .Some(.RF64x2(dlo, dhi))) => { out.push(.LocalGet(slo)); out.push(.LocalSet(dlo)); out.push(.LocalGet(shi)); out.push(.LocalSet(dhi)) },
+            _ => { load_scalar(out, reps, ins.args[1]); store_scalar(out, reps, ins.args[0]) }
+          }
           out.push(.I32Const(0))
           store_scalar(out, reps, ins.dst)
+        },
+        .SimdOp(sop) => {
+          let get_bs: fn(Int) -> (Int, Int) / {} = s => match reps.get(s) { .Some(.RBytes(p, l)) => (p, l), _ => (0, 0) }
+          let get_vc: fn(Int) -> (Int, Int) / {} = s => match reps.get(s) {
+            .Some(.RI64x2(lo, hi)) => (lo, hi),
+            .Some(.RF64x2(lo, hi)) => (lo, hi),
+            _ => (0, 0)
+          }
+          usimd.emit_simd_op(out, sop, ins.args, ins.dst, rvt, tmp_j1, tmp_d1, tmp_d2, tmp_i1, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s), get_bs, get_vc)
         },
         .Panic => emit_deopt(out, rvt),
         .CallDirect(name) => {
@@ -2295,6 +2268,8 @@ pub fn emit_fast_func(
                   .Some(.RConstF64(bits)) => out.push(.F64Const(bits)),
                   .Some(.RConstI32(v)) => out.push(.I32Const(v)),
                   .Some(.RBoxedMutList(dl, _)) => out.push(.LocalGet(dl)),
+                  .Some(.RClassObj(pl, _, _)) => out.push(.LocalGet(pl)),
+                  .Some(.RScopedBytes(dl)) => out.push(.LocalGet(dl)),
                   .Some(.RBytes(pl, ll)) => { out.push(.LocalGet(pl)); out.push(.LocalGet(ll)) },
                   .Some(.RListI64(pl, ll)) => { out.push(.LocalGet(pl)); out.push(.LocalGet(ll)) },
                   .Some(.RListF64(pl, ll)) => { out.push(.LocalGet(pl)); out.push(.LocalGet(ll)) },
@@ -2318,7 +2293,8 @@ pub fn emit_fast_func(
               }
               let empty_cpks: List[ParamKind] = []
               let cpks = match plan.param_kinds.get(tid) { .Some(xs) => xs, .None => empty_cpks }
-              if has_mutlist_param(cpks) {
+              let crk = match plan.ret_kinds.get(tid) { .Some(r) => r, .None => .RU }
+              if has_mutlist_param(cpks) || returns_enum(crk) || has_scoped_bytes_param(cpks) {
                 out.push(.I32Const(fast_arena_cur_addr))
                 out.push(.I32Load(w.MemArg(2, 0)))
                 out.push(.LocalSet(arena_cur_loc))
@@ -2354,7 +2330,8 @@ pub fn emit_fast_func(
       .Goto(e) => {
         let tidx = find_block_idx(f, e.label)
         if in_loop {
-          emit_cfg_jump(out, b_idx, tidx, e.args, 0)
+          emit_edge_copy(out, reps, f.blocks[tidx].params.map(p => p.0), e.args)
+          emit_jmp(out, tidx, 0)
         }
       },
       .Branch(cond, yes_e, no_e) => {
@@ -2363,8 +2340,10 @@ pub fn emit_fast_func(
         let yt = MutList[w.Instr].new()
         let nt = MutList[w.Instr].new()
         if in_loop {
-          emit_cfg_jump(yt, b_idx, yidx, yes_e.args, 1)
-          emit_cfg_jump(nt, b_idx, nidx, no_e.args, 1)
+          emit_edge_copy(yt, reps, f.blocks[yidx].params.map(p => p.0), yes_e.args)
+          emit_jmp(yt, yidx, 1)
+          emit_edge_copy(nt, reps, f.blocks[nidx].params.map(p => p.0), no_e.args)
+          emit_jmp(nt, nidx, 1)
         }
         load_scalar(out, reps, cond)
         out.push(.If(.BtEmpty, yt.snapshot(), nt.snapshot()))
@@ -2384,25 +2363,34 @@ pub fn emit_fast_func(
           let yt = MutList[w.Instr].new()
           let nt = MutList[w.Instr].new()
           if in_loop {
-            emit_cfg_jump(yt, b_idx, sidx, some_e.args, 1)
-            emit_cfg_jump(nt, b_idx, nidx, none_e.args, 1)
+            emit_edge_copy(yt, reps, f.blocks[sidx].params.map(p => p.0), some_e.args)
+            emit_jmp(yt, sidx, 1)
+            emit_edge_copy(nt, reps, f.blocks[nidx].params.map(p => p.0), none_e.args)
+            emit_jmp(nt, nidx, 1)
           }
           out.push(.LocalGet(hloc))
           out.push(.If(.BtEmpty, yt.snapshot(), nt.snapshot()))
         },
-        _ => emit_deopt(out, rvt)
+        _ => {
+          let vt = match slot_tys.get(val) { .Some(t) => t, .None => ir.IrTy.TUnit }
+          match uenum.enum_owner_of(vt, plan.flat_enums) {
+            .Some(nm) => match plan.flat_enums.get(nm) {
+              .Some(el) => uenum.emit_switch_tag(out, el, val, cs, fb, tmp_i1, s => load_scalar(out, reps, s), (jout, e, extra) => {
+                let tidx = find_block_idx(f, e.label)
+                if in_loop {
+                  emit_edge_copy(jout, reps, f.blocks[tidx].params.map(p => p.0), e.args)
+                  emit_jmp(jout, tidx, extra)
+                }
+              }),
+              .None => emit_deopt(out, rvt)
+            },
+            .None => emit_deopt(out, rvt)
+          }
+        }
       },
       .TailSelf(args) => {
         emit_edge_copy(out, reps, entry_params.map(p => p.0), args)
-        if in_loop {
-          if entry_idx > b_idx {
-            out.push(.Br(entry_idx - b_idx - 1))
-          } else {
-            out.push(.I32Const(entry_idx))
-            out.push(.LocalSet(pc_loc))
-            out.push(.Br(n_blocks - 1 - b_idx))
-          }
-        }
+        if in_loop { emit_jmp(out, entry_idx, 0) }
       },
       .Return(v) => {
         if sync_caller_arena {
@@ -2454,29 +2442,15 @@ pub fn emit_fast_func(
   } else { false }
 
   if single_no_loop {
-    let b0 = emit_block(0, false)
+    let noop_jmp: fn(MutList[w.Instr], Int, Int) -> Unit / Mut = (_, _, _) => unit
+    let b0 = emit_block(0, false, noop_jmp)
     let mut k = 0
     while k < b0.len { body.push(b0[k]); k = k + 1 }
     push_zero(body, rvt)
   } else {
-    body.push(.I32Const(entry_idx))
-    body.push(.LocalSet(pc_loc))
-    let targets = List[Int].build { ts =>
-      let mut k = 0
-      while k < n_blocks { ts.push(k); k = k + 1 }
-    }
-    let mut inner: List[w.Instr] = [.LocalGet(pc_loc), .BrTable(targets, n_blocks - 1)]
+    let cfg_code = ucfg.emit_cfg_body(f, entry_idx, pc_loc, (bi_c, jfn) => emit_block(bi_c, true, jfn))
     let mut k = 0
-    while k < n_blocks {
-      let wrapped = MutList[w.Instr].new()
-      wrapped.push(.Block(.BtEmpty, inner))
-      let blk_code = emit_block(k, true)
-      let mut ci = 0
-      while ci < blk_code.len { wrapped.push(blk_code[ci]); ci = ci + 1 }
-      inner = wrapped.snapshot()
-      k = k + 1
-    }
-    body.push(.Loop(.BtEmpty, inner))
+    while k < cfg_code.len { body.push(cfg_code[k]); k = k + 1 }
     push_zero(body, rvt)
   }
 
