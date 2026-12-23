@@ -1313,6 +1313,74 @@ pub fn test_impure_cross_block_closure_devirt_and_signature_guards() -> Result[U
     if !retained_indirect || !retained_closure { return .Err("scoped LLVM peephole rewrote mismatched closure signature at case ${scoped_bad_cases}") }
     scoped_bad_cases = scoped_bad_cases + 1
   }
+
+  let alias_sp = diag.no_span()
+  let alias_cb_ty = ir.IrTy.TScopedFn([], ir.IrTy.TUnit, [])
+  let alias_callee = ir.Func("callee", [], [ir.IrTy.TScopedMut(ir.IrTy.TBytes), alias_cb_ty], ir.IrTy.TUnit, .None, [], 0,
+    [ir.Block(0, [(0, ir.IrTy.TScopedMut(ir.IrTy.TBytes)), (1, alias_cb_ty)], [ir.Instr(2, ir.IrTy.TUnit, .Lit(.LUnit), [], alias_sp)], .Return(2))], false)
+  let alias_arg_cb = ir.Func("arg_cb", [], [ir.IrTy.TScopedMut(ir.IrTy.TBytes)], ir.IrTy.TUnit, .None, [], 0,
+    [ir.Block(0, [(0, ir.IrTy.TScopedMut(ir.IrTy.TBytes))], [ir.Instr(1, ir.IrTy.TUnit, .Lit(.LUnit), [], alias_sp)], .Return(1))], false)
+  let alias_callee_ty = ir.IrTy.TScopedFn([alias_cb_ty], ir.IrTy.TUnit, [])
+  let alias_compute = ir.Func("compute", [], [], ir.IrTy.TBytes, .Some(["IO"]), ["IO"], 0,
+    [ir.Block(0, [], [
+      ir.Instr(1, ir.IrTy.TScopedMut(ir.IrTy.TBytes), .BuilderNew, [], alias_sp),
+      ir.Instr(2, alias_callee_ty, .ClosureMake("callee"), [1], alias_sp),
+      ir.Instr(3, alias_cb_ty, .ClosureMake("arg_cb"), [1], alias_sp),
+      ir.Instr(4, ir.IrTy.TUnit, .CallIndirect, [2, 3], alias_sp),
+      ir.Instr(5, ir.IrTy.TBytes, .BuilderFreeze, [1], alias_sp)
+    ], .Return(5))], false)
+  let alias_unopt = match iv.validate_program(ir.Program([], [], [alias_callee, alias_arg_cb, alias_compute], "compute", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("scoped alias validate failed: ${e}")
+  }
+  let (alias_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), alias_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("scoped alias optimize failed: ${e}")
+  }
+  let mut alias_indirect = 0
+  iv.program(alias_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op { .CallIndirect => alias_indirect = alias_indirect + 1, _ => unit }))
+  })
+  if alias_indirect != 1 { return .Err("scoped alias guard should retain CallIndirect, got ${alias_indirect}") }
+  let alias_before = match (await ir_eval.eval_program(alias_unopt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("scoped alias unoptimized eval failed: ${f.primary}")
+  }
+  let alias_after = match (await ir_eval.eval_program(alias_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("scoped alias optimized eval failed: ${f.primary}")
+  }
+  if alias_before != alias_after { return .Err("scoped alias parity mismatch: before=${alias_before}, after=${alias_after}") }
+
+  let sparse_sp = diag.no_span()
+  let sparse_cb = ir.Func("cb", [], [], ir.IrTy.TInt, .None, [], 0,
+    [ir.Block(0, [], [ir.Instr(0, ir.IrTy.TInt, .Lit(.LInt(42)), [], sparse_sp)], .Return(0))], false)
+  let sparse_compute = ir.Func("compute", [], [], ir.IrTy.TInt, .Some(["IO"]), ["IO"], 0,
+    [ir.Block(0, [], [
+      ir.Instr(0, ir.IrTy.TFn(false, [], ir.IrTy.TInt, []), .ClosureMake("cb"), [], sparse_sp),
+      ir.Instr(4127, ir.IrTy.TInt, .CallIndirect, [0], sparse_sp)
+    ], .Return(4127))], false)
+  let sparse_unopt = match iv.validate_program(ir.Program([], [], [sparse_cb, sparse_compute], "compute", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("sparse SSA validate failed: ${e}")
+  }
+  let (sparse_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), sparse_unopt) {
+    .Ok(pair) => pair, .Err(e) => return .Err("sparse SSA optimize failed: ${e}")
+  }
+  let mut sparse_indirect = 0
+  let mut sparse_closures = 0
+  let mut sparse_direct = 0
+  let mut sparse_direct_dst = -1
+  iv.program(sparse_opt).functions.for_each(f => if f.name == "compute" {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .CallIndirect => sparse_indirect = sparse_indirect + 1,
+      .ClosureMake(_) => sparse_closures = sparse_closures + 1,
+      .CallDirect(_) => { sparse_direct = sparse_direct + 1; sparse_direct_dst = ins.dst },
+      _ => unit
+    }))
+  })
+  if sparse_indirect != 0 || sparse_closures != 0 || sparse_direct != 1 || sparse_direct_dst != 0 {
+    return .Err("sparse SSA optimized counts/dst: indirect=${sparse_indirect}, closures=${sparse_closures}, direct=${sparse_direct}, dst=${sparse_direct_dst}")
+  }
+  let sparse_value = match (await ir_eval.eval_program(sparse_opt)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("sparse SSA optimized eval failed: ${f.primary}")
+  }
+  if sparse_value != "42" { return .Err("sparse SSA optimized value: ${sparse_value}") }
   .Ok(unit)
 }
 
