@@ -1,0 +1,505 @@
+package keel_compiler version "1.0.0"
+module wasm.wasm_unbox_cfg
+
+import module support.wasm_bin as w
+import module ir.ir
+
+// Wave 4 WebAssembly 1.0 Structured CFG Stackifier for Layer B.
+// Orders reachable blocks in loop-contiguous Reverse Post-Order (using iterative
+// dominators + natural loops) so while-loop exits and break targets are always
+// placed after their enclosing loops, then converts reducible CFGs into true
+// nested WebAssembly `loop` and `block` scopes with direct `br` jumps.
+// Irreducible CFGs cleanly fall back to the BrTable emitter.
+
+fn find_block_idx(f: ir.Func, label: Int) -> Int / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return i }
+    i = i + 1
+  }
+  0
+}
+
+fn block_succs(f: ir.Func, bi: Int, entry_idx: Int) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  let add_uniq: fn(Int) -> Unit / Mut = t => {
+    let mut k = 0
+    while k < out.len {
+      if out[k] == t { return unit }
+      k = k + 1
+    }
+    out.push(t)
+  }
+  match f.blocks[bi].term {
+    .Goto(e) => add_uniq(find_block_idx(f, e.label)),
+    .Branch(_, y, n) => {
+      add_uniq(find_block_idx(f, y.label))
+      add_uniq(find_block_idx(f, n.label))
+    },
+    .SwitchTag(_, cs, fb) => {
+      let mut ci = 0
+      while ci < cs.len {
+        add_uniq(find_block_idx(f, cs[ci].1.label))
+        ci = ci + 1
+      }
+      add_uniq(find_block_idx(f, fb.label))
+    },
+    .TailSelf(_) => add_uniq(entry_idx),
+    _ => unit
+  }
+  out.snapshot()
+}
+
+fn dfs_postorder(
+  node: Int,
+  succs: List[List[Int]],
+  vis: MutList[Bool],
+  post: MutList[Int]
+) -> Unit / Mut {
+  vis.set(node, true)
+  let ss = succs[node]
+  let mut i = 0
+  while i < ss.len {
+    let nxt = ss[i]
+    if !vis[nxt] {
+      dfs_postorder(nxt, succs, vis, post)
+    }
+    i = i + 1
+  }
+  post.push(node)
+}
+
+fn intersect_dom(idom: MutList[Int], a0: Int, b0: Int) -> Int / {} {
+  let mut a = a0
+  let mut b = b0
+  while a != b {
+    while a > b { a = idom[a] }
+    while b > a { b = idom[b] }
+  }
+  a
+}
+
+fn dominates(idom: List[Int], a: Int, b: Int) -> Bool / {} {
+  let mut cur = b
+  while cur > a {
+    cur = idom[cur]
+  }
+  cur == a
+}
+
+// Returns (rpo_to_orig, orig_to_rpo) for all blocks reachable from entry_idx,
+// ordered in loop-contiguous Reverse Post-Order.
+fn compute_loop_rpo(f: ir.Func, entry_idx: Int) -> (List[Int], List[Int]) / Mut {
+  let n = f.blocks.len
+  let orig_succs = MutList[List[Int]].new()
+  let mut i = 0
+  while i < n {
+    orig_succs.push(block_succs(f, i, entry_idx))
+    i = i + 1
+  }
+  let orig_succs_s = orig_succs.snapshot()
+
+  // Pass 1: initial RPO of reachable blocks.
+  let vis0 = MutList[Bool].new()
+  i = 0
+  while i < n { vis0.push(false); i = i + 1 }
+  let post0 = MutList[Int].new()
+  dfs_postorder(entry_idx, orig_succs_s, vis0, post0)
+  let m = post0.len
+  let order0 = MutList[Int].new()
+  let pos0 = MutList[Int].new()
+  i = 0
+  while i < n { pos0.push(-1); i = i + 1 }
+  i = 0
+  while i < m {
+    let orig = post0[m - 1 - i]
+    order0.push(orig)
+    pos0.set(orig, i)
+    i = i + 1
+  }
+  let order0_s = order0.snapshot()
+  let pos0_s = pos0.snapshot()
+
+  // Build compacted succs & preds on 0..m-1.
+  let succs = MutList[List[Int]].new()
+  let preds_m = MutList[MutList[Int]].new()
+  i = 0
+  while i < m { preds_m.push(MutList[Int].new()); i = i + 1 }
+  i = 0
+  while i < m {
+    let orig = order0_s[i]
+    let os = orig_succs_s[orig]
+    let cs = MutList[Int].new()
+    let mut k = 0
+    while k < os.len {
+      let rp = pos0_s[os[k]]
+      if rp >= 0 {
+        cs.push(rp)
+        preds_m[rp].push(i)
+      }
+      k = k + 1
+    }
+    succs.push(cs.snapshot())
+    i = i + 1
+  }
+  let succs_s = succs.snapshot()
+  let preds_s = List[List[Int]].build { out =>
+    let mut k = 0
+    while k < m { out.push(preds_m[k].snapshot()); k = k + 1 }
+  }
+
+  // Cooper-Harvey-Kennedy iterative dominators on 0..m-1.
+  let idom = MutList[Int].new()
+  idom.push(0)
+  i = 1
+  while i < m { idom.push(-1); i = i + 1 }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut b = 1
+    while b < m {
+      let ps = preds_s[b]
+      let mut new_idom = -1
+      let mut pi = 0
+      while pi < ps.len {
+        let p = ps[pi]
+        if idom[p] >= 0 {
+          if new_idom < 0 { new_idom = p }
+          else { new_idom = intersect_dom(idom, p, new_idom) }
+        }
+        pi = pi + 1
+      }
+      if new_idom >= 0 && new_idom != idom[b] {
+        idom.set(b, new_idom)
+        changed = true
+      }
+      b = b + 1
+    }
+  }
+  let idom_s = idom.snapshot()
+
+  // Collect natural loops: for every back-edge u -> h (h dominates u),
+  // backward BFS from u stopping at h finds all nodes in L(h).
+  let loops_of = MutList[MutList[Int]].new()
+  i = 0
+  while i < m { loops_of.push(MutList[Int].new()); i = i + 1 }
+  let add_loop_hdr: fn(Int, Int) -> Unit / Mut = (node, hdr) => {
+    let ls = loops_of[node]
+    let mut k = 0
+    while k < ls.len { if ls[k] == hdr { return unit }; k = k + 1 }
+    ls.push(hdr)
+  }
+  let mut u = 0
+  while u < m {
+    let ss = succs_s[u]
+    let mut si = 0
+    while si < ss.len {
+      let h = ss[si]
+      if dominates(idom_s, h, u) {
+        add_loop_hdr(h, h)
+        let seen = MutList[Bool].new()
+        let mut k = 0
+        while k < m { seen.push(false); k = k + 1 }
+        seen.set(h, true)
+        let stack = MutList[Int].new()
+        if !seen[u] {
+          seen.set(u, true)
+          stack.push(u)
+        }
+        let mut top = 0
+        while top < stack.len {
+          let cur = stack[top]
+          top = top + 1
+          add_loop_hdr(cur, h)
+          let ps = preds_s[cur]
+          let mut pi = 0
+          while pi < ps.len {
+            let p = ps[pi]
+            if !seen[p] {
+              seen.set(p, true)
+              stack.push(p)
+            }
+            pi = pi + 1
+          }
+        }
+      }
+      si = si + 1
+    }
+    u = u + 1
+  }
+
+  let shared_loops: fn(Int, Int) -> Int / {} = (a, b) => {
+    let la = loops_of[a]
+    let lb = loops_of[b]
+    let mut cnt = 0
+    let mut ia = 0
+    while ia < la.len {
+      let h = la[ia]
+      let mut ib = 0
+      while ib < lb.len {
+        if lb[ib] == h { cnt = cnt + 1 }
+        ib = ib + 1
+      }
+      ia = ia + 1
+    }
+    cnt
+  }
+
+  // Sort each node's successors by shared loop depth ASCENDING so DFS visits
+  // loop exits FIRST -> loop exits finish first in postorder -> appear AFTER
+  // the entire loop body in Reverse Post-Order!
+  let sorted_succs = MutList[List[Int]].new()
+  i = 0
+  while i < m {
+    let ss = succs_s[i]
+    let arr = MutList[Int].new()
+    let mut k = 0
+    while k < ss.len { arr.push(ss[k]); k = k + 1 }
+    // Insertion sort (ss.len is tiny, usually 1..4)
+    let mut a = 1
+    while a < arr.len {
+      let v = arr[a]
+      let sv = shared_loops(i, v)
+      let mut b = a - 1
+      while b >= 0 && shared_loops(i, arr[b]) > sv {
+        arr.set(b + 1, arr[b])
+        b = b - 1
+      }
+      arr.set(b + 1, v)
+      a = a + 1
+    }
+    sorted_succs.push(arr.snapshot())
+    i = i + 1
+  }
+
+  // Pass 2: loop-contiguous RPO.
+  let vis1 = MutList[Bool].new()
+  i = 0
+  while i < m { vis1.push(false); i = i + 1 }
+  let post1 = MutList[Int].new()
+  dfs_postorder(0, sorted_succs.snapshot(), vis1, post1)
+  let rpo_to_orig = MutList[Int].new()
+  let orig_to_rpo = MutList[Int].new()
+  i = 0
+  while i < n { orig_to_rpo.push(-1); i = i + 1 }
+  i = 0
+  while i < post1.len {
+    let orig = order0_s[post1[post1.len - 1 - i]]
+    rpo_to_orig.push(orig)
+    orig_to_rpo.set(orig, i)
+    i = i + 1
+  }
+  (rpo_to_orig.snapshot(), orig_to_rpo.snapshot())
+}
+
+fn analyze_stackify_rpo(
+  f: ir.Func,
+  entry_idx: Int,
+  rpo_to_orig: List[Int],
+  orig_to_rpo: List[Int]
+) -> Option[List[Int]] / Mut {
+  let m = rpo_to_orig.len
+  if m < 2 { return .None }
+  let edges = MutList[(Int, Int)].new()
+  let mut ri = 0
+  while ri < m {
+    let ss = block_succs(f, rpo_to_orig[ri], entry_idx)
+    let mut si = 0
+    while si < ss.len {
+      let rt = orig_to_rpo[ss[si]]
+      if rt >= 0 { edges.push((ri, rt)) }
+      si = si + 1
+    }
+    ri = ri + 1
+  }
+  let edges_s = edges.snapshot()
+  let loop_end = MutList[Int].new()
+  let mut i = 0
+  while i < m { loop_end.push(-1); i = i + 1 }
+
+  let mut ei = 0
+  while ei < edges_s.len {
+    let (u, v) = edges_s[ei]
+    if v <= u && u > loop_end[v] {
+      loop_end.set(v, u)
+    }
+    ei = ei + 1
+  }
+
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut h1 = 0
+    while h1 < m {
+      let e1 = loop_end[h1]
+      if e1 >= 0 {
+        let mut h2 = h1 + 1
+        while h2 <= e1 {
+          let e2 = loop_end[h2]
+          if e2 > e1 {
+            loop_end.set(h1, e2)
+            changed = true
+          }
+          h2 = h2 + 1
+        }
+      }
+      h1 = h1 + 1
+    }
+  }
+
+  let le = loop_end.snapshot()
+  ei = 0
+  while ei < edges_s.len {
+    let (u, v) = edges_s[ei]
+    let mut h = 0
+    while h < m {
+      let e = le[h]
+      if e >= 0 && v > h && v <= e {
+        if u < h || u > e { return .None }
+      }
+      h = h + 1
+    }
+    ei = ei + 1
+  }
+  .Some(le)
+}
+
+fn lookup_label(labels: List[(Bool, Int)], is_loop: Bool, target: Int) -> Int / {} {
+  let mut d = 0
+  let mut i = labels.len - 1
+  while i >= 0 {
+    let (lp, tg) = labels[i]
+    if lp == is_loop && tg == target { return d }
+    d = d + 1
+    i = i - 1
+  }
+  -1
+}
+
+fn push_label(labels: List[(Bool, Int)], item: (Bool, Int)) -> List[(Bool, Int)] / Mut {
+  let out = MutList[(Bool, Int)].new()
+  let mut i = 0
+  while i < labels.len { out.push(labels[i]); i = i + 1 }
+  out.push(item)
+  out.snapshot()
+}
+
+fn emit_seq(
+  lo: Int,
+  hi: Int,
+  inside_loop: Bool,
+  loop_end: List[Int],
+  rpo_to_orig: List[Int],
+  orig_to_rpo: List[Int],
+  outer_labels: List[(Bool, Int)],
+  emit_blk: fn(Int, fn(MutList[w.Instr], Int, Int) -> Unit / Mut) -> List[w.Instr] / Mut
+) -> List[w.Instr] / Mut {
+  let items = MutList[(Int, Int, Bool)].new()
+  let mut k = lo
+  while k <= hi {
+    let le = loop_end[k]
+    if le >= 0 && !(k == lo && inside_loop) {
+      let e_clamped = if le > hi { hi } else { le }
+      items.push((k, e_clamped, true))
+      k = e_clamped + 1
+    } else {
+      items.push((k, k, false))
+      k = k + 1
+    }
+  }
+  let m = items.len
+  if m == 0 { return [] }
+
+  let emit_item: fn(Int) -> List[w.Instr] / Mut = j => {
+    let mut cur_labels = outer_labels
+    let mut b_idx = m - 1
+    while b_idx > j {
+      cur_labels = push_label(cur_labels, (false, items[b_idx].0))
+      b_idx = b_idx - 1
+    }
+    let (s, e, is_lp) = items[j]
+    let lbls = cur_labels
+    if is_lp {
+      let lp_labels = push_label(lbls, (true, s))
+      let lp_body = emit_seq(s, e, true, loop_end, rpo_to_orig, orig_to_rpo, lp_labels, emit_blk)
+      [.Loop(.BtEmpty, lp_body)]
+    } else {
+      let jump_fn: fn(MutList[w.Instr], Int, Int) -> Unit / Mut = (out, orig_tidx, extra_depth) => {
+        let rt = orig_to_rpo[orig_tidx]
+        if rt < 0 {
+          out.push(.Unreachable)
+        } else {
+          let is_back = rt <= s
+          let d = lookup_label(lbls, is_back, rt)
+          if d >= 0 {
+            out.push(.Br(d + extra_depth))
+          } else {
+            out.push(.Unreachable)
+          }
+        }
+      }
+      emit_blk(rpo_to_orig[s], jump_fn)
+    }
+  }
+
+  let mut acc = emit_item(0)
+  let mut j = 1
+  while j < m {
+    let wrapped = MutList[w.Instr].new()
+    wrapped.push(.Block(.BtEmpty, acc))
+    let nxt = emit_item(j)
+    let mut ci = 0
+    while ci < nxt.len { wrapped.push(nxt[ci]); ci = ci + 1 }
+    acc = wrapped.snapshot()
+    j = j + 1
+  }
+  acc
+}
+
+pub fn emit_cfg_body(
+  f: ir.Func,
+  entry_idx: Int,
+  pc_loc: Int,
+  emit_blk: fn(Int, fn(MutList[w.Instr], Int, Int) -> Unit / Mut) -> List[w.Instr] / Mut
+) -> List[w.Instr] / Mut {
+  let n_blocks = f.blocks.len
+  let (rpo_to_orig, orig_to_rpo) = compute_loop_rpo(f, entry_idx)
+  match analyze_stackify_rpo(f, entry_idx, rpo_to_orig, orig_to_rpo) {
+    .Some(loop_end) => {
+      let empty_labels: List[(Bool, Int)] = []
+      emit_seq(0, rpo_to_orig.len - 1, false, loop_end, rpo_to_orig, orig_to_rpo, empty_labels, emit_blk)
+    },
+    .None => {
+      let out = MutList[w.Instr].new()
+      out.push(.I32Const(entry_idx))
+      out.push(.LocalSet(pc_loc))
+      let targets = List[Int].build { ts =>
+        let mut k = 0
+        while k < n_blocks { ts.push(k); k = k + 1 }
+      }
+      let mut inner: List[w.Instr] = [.LocalGet(pc_loc), .BrTable(targets, n_blocks - 1)]
+      let mut k = 0
+      while k < n_blocks {
+        let cur_k = k
+        let wrapped = MutList[w.Instr].new()
+        wrapped.push(.Block(.BtEmpty, inner))
+        let jump_fn: fn(MutList[w.Instr], Int, Int) -> Unit / Mut = (jout, tidx, extra_depth) => {
+          if tidx > cur_k {
+            jout.push(.Br((tidx - cur_k - 1) + extra_depth))
+          } else {
+            jout.push(.I32Const(tidx))
+            jout.push(.LocalSet(pc_loc))
+            jout.push(.Br((n_blocks - 1 - cur_k) + extra_depth))
+          }
+        }
+        let blk_code = emit_blk(cur_k, jump_fn)
+        let mut ci = 0
+        while ci < blk_code.len { wrapped.push(blk_code[ci]); ci = ci + 1 }
+        inner = wrapped.snapshot()
+        k = k + 1
+      }
+      out.push(.Loop(.BtEmpty, inner))
+      out.snapshot()
+    }
+  }
+}

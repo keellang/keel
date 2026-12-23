@@ -27,6 +27,7 @@ import package keel_compiler module eval.eval_value as ev
 import package keel_compiler module wasm.wasm_abi as wabi
 import package keel_compiler module wasm.wasm_compile as wc
 import package keel_compiler module wasm.wasm_json as wjson
+import package keel_compiler module wasm.wasm_meta as wmeta
 import package keel_compiler module wasm.wasm_runtime as wr
 import package keel_compiler module lsp.lsp_pos as pos
 import package keel_compiler module lsp.lsp_json as json
@@ -1447,5 +1448,161 @@ pub fn test_wasm_wave3_rot_mutlist_mux_and_sync_vm() -> Result[Unit, String] / {
     .RunPanic(f, _, _) => return .Err("wasm_vm panicked: ${f.primary}")
   }
   if got_vm != want { return .Err("wasm_vm mismatch: want=${want} got=${got_vm}") }
+  .Ok(unit)
+}
+
+pub fn test_wasm_wave4_simd_enum_buf_and_host_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  // Covers:
+  // 1. Layer B scalarized I64x2/F64x2 (NaN min/max/eq_mask/to_bits, -0.0 tie-break, wrapping ops)
+  // 2. Layer B flat recursive enum (Tree) + JS/Wasm show/eq/hash + 0-arg variant caching
+  // 3. Layer B PClass (Parser) + PScopedBytes (scoped mut Bytes) + RPO stackified loop
+  // 4. Pooled ByteBuilder freeze isolation (nested & sequential builders <= 256B and > 256B)
+  // 5. Wasm_abi.version = 3 exact 7 imports / 4 exports invariant
+  let src = [
+    "enum Tree { Empty, Leaf(v: Int), Node(l: Tree, r: Tree, tag: Int) }",
+    "class Scanner(src: Bytes, mut pos: Int)",
+    "fn simd_edge(a: Int, b: Int) -> Int / {} {",
+    "  let v1 = I64x2.from_lanes(a, b)",
+    "  let v2 = I64x2.from_lanes(9223372036854775807, -9223372036854775807 - 1)",
+    "  let v3 = v1.add(v2).xor(v1.mul(I64x2.splat(3))).shl(1).ushr(1)",
+    "  let nan = 0.0 / 0.0",
+    "  let f1 = F64x2.from_lanes(-0.0, nan)",
+    "  let f2 = F64x2.from_lanes(0.0, 1.5)",
+    "  let mn = f1.min(f2).to_bits()",
+    "  let mx = f1.max(f2).to_bits()",
+    "  let ltm = f1.lt_mask(f2)",
+    "  let gem = f1.ge_mask(f2)",
+    "  v3.wrapping_sum() ^ mn.wrapping_sum() ^ mx.wrapping_sum() ^ ltm.wrapping_sum() ^ gem.wrapping_sum()",
+    "}",
+    "fn make_tree(d: Int, seed: Int) -> Tree / {} {",
+    "  if d <= 0 { if (seed & 1) == 0 { .Empty } else { .Leaf(seed) } }",
+    "  else { .Node(make_tree(d - 1, seed * 3 + 1), make_tree(d - 1, seed * 5 + 2), d) }",
+    "}",
+    "fn check_tree(t: Tree) -> Int / {} = match t {",
+    "  .Empty => 0,",
+    "  .Leaf(v) => v,",
+    "  .Node(l, r, tg) => check_tree(l).wrapping_sub(check_tree(r)).wrapping_add(tg)",
+    "}",
+    "fn scan_digits(sc: Scanner, out: scoped mut Bytes) -> Int / Mut {",
+    "  let mut n = 0",
+    "  while sc.pos < sc.src.len {",
+    "    let c = sc.src.byte_at(sc.pos)",
+    "    if c >= 48 && c <= 57 {",
+    "      out.push_byte(c)",
+    "      n = n * 10 + (c - 48)",
+    "      sc.pos = sc.pos + 1",
+    "    } else { break }",
+    "  }",
+    "  n",
+    "}",
+    "fn check_bb_isolation() -> Bool / {} {",
+    "  let small1 = Bytes.build { b =>",
+    "    b.push_string(\"hello_small\")",
+    "    let inner = Bytes.build { ib => ib.push_string(\"NESTED\") }",
+    "    b.push_byte(inner.byte_at(0))",
+    "  }",
+    "  let small2 = Bytes.build { b => b.push_string(\"OVERWRITE_ME\") }",
+    "  let big1 = Bytes.build { b =>",
+    "    let mut i = 0",
+    "    while i < 320 { b.push_byte(65 + (i % 26)); i = i + 1 }",
+    "  }",
+    "  let big2 = Bytes.build { b =>",
+    "    let mut i = 0",
+    "    while i < 320 { b.push_byte(97 + (i % 26)); i = i + 1 }",
+    "  }",
+    "  small1.byte_at(0) == 104 && small1.byte_at(11) == 78 && small2.byte_at(0) == 79 && big1.byte_at(0) == 65 && big1.byte_at(319) == 65 + (319 % 26) && big2.byte_at(0) == 97",
+    "}",
+    "fn main() -> (Int, Int, Bool, Int, Int, Bool) / Mut {",
+    "  let sr = simd_edge(17, -42)",
+    "  let t1 = make_tree(4, 7)",
+    "  let t2 = make_tree(4, 7)",
+    "  let eq_ok = (t1 == t2) && (Tree.Empty == Tree.Empty) && !(t1 == Tree.Empty)",
+    "  let ct = check_tree(t1)",
+    "  let sc = Scanner(b\"12345abc\", 0)",
+    "  let mut parsed = 0",
+    "  let captured = Bytes.build { out => parsed = scan_digits(sc, out) }",
+    "  (sr, ct, eq_ok, parsed, sc.pos + captured.len, check_bb_isolation())",
+    "}"
+  ].join("\n")
+  let verified = ir_source.lower("wasm_wave4.keel", src)?
+  let wasm_bytes = wc.compile(verified)?
+  let m = match wdec.decode(wasm_bytes) { .Ok(md) => md, .Err(e) => return .Err("decode: ${e}") }
+  if m.m_imports.len != 7 || m.m_exports.len != 4 {
+    return .Err("WASM Wave 4 altered ABI v3 import/export count")
+  }
+  match wval.validate(m) { .Ok(_) => unit, .Err(e) => return .Err("validate: ${e}") }
+  let has_bytes: fn(Bytes) -> Bool / {} = needle => {
+    let mut i = 0
+    while i + needle.len <= wasm_bytes.len {
+      if wasm_bytes[i..<i + needle.len] == needle { return true }
+      i = i + 1
+    }
+    false
+  }
+  if !has_bytes(b"\"fast\":") || !has_bytes(b"\"E|") || !has_bytes(b"\"C|") || !has_bytes(b"\"SB\"") {
+    return .Err("WASM Wave 4 missing expected Layer B fast metadata (E|, C|, SB)")
+  }
+  let ev_out = await ir_eval.eval_program(verified)
+  let want = match ev_out.result {
+    .Ok(v) => ev.show_value(v),
+    .Err(f) => return .Err("eval panicked: ${f.primary}")
+  }
+  let got_vm = match wr.run_bytes(wasm_bytes, .None, [], true) {
+    .RunOk(v, _, _) => v,
+    .RunPanic(f, _, _) => return .Err("wasm_vm panicked: ${f.primary}")
+  }
+  if got_vm != want { return .Err("wasm_vm mismatch: want=${want} got=${got_vm}") }
+  if !has_bytes(b"\"schema_types\":") {
+    return .Err("WASM Wave 4 missing schema_types metadata")
+  }
+  .Ok(unit)
+}
+
+pub fn test_wasm_wave4_fail_closed_meta_validation() -> Result[Unit, String] / Mut {
+  // Verify wasm_meta.read rejects forged/malformed fast param/return specs fail-closed.
+  let mk_meta: fn(String, String, String) -> String / {} = (stypes, fparams, fret) =>
+    "{\"version\":3,\"entry\":\"f\",\"sources\":[\"t.keel\"],\"spans\":[[0,0,1,1,1]],\"schemas\":[[\"T\",\"enum\",[]],[\"Box\",\"class\",[\"a\",\"b\"]]],${stypes}\"consts\":[],\"functions\":[{\"name\":\"f\",\"entry\":0,\"params\":[0],\"sites\":[null],\"edges\":[],\"tags\":[],\"fast\":[1,[${fparams}],\"${fret}\",false]}]}"
+  let valid_st = "\"schema_types\":[[\"T\",\"enum\",[\"Leaf:J\",\"Node:EE\"]],[\"Box\",\"class\",[\"J\",\"Y\"]]],"
+  // 1. Valid C| + E| matching trusted schema_types must succeed
+  match wmeta.read(mk_meta(valid_st, "\"C|Box|JY\"", "E|T|Leaf:J,Node:EE")) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("valid fast meta unexpectedly rejected: ${e}")
+  }
+  // 2. Arbitrary fast param token must fail closed
+  match wmeta.read(mk_meta(valid_st, "\"BOGUS\"", "J")) {
+    .Ok(_) => return .Err("arbitrary fast param token was accepted"),
+    .Err(_) => unit
+  }
+  // 3. Forged C| field type mismatch (JD instead of trusted JY) must fail closed
+  match wmeta.read(mk_meta(valid_st, "\"C|Box|JD\"", "J")) {
+    .Ok(_) => return .Err("forged C| field type mismatch was accepted"),
+    .Err(_) => unit
+  }
+  // 4. C| without trusted schema_types must fail closed
+  match wmeta.read(mk_meta("", "\"C|Box|JY\"", "J")) {
+    .Ok(_) => return .Err("C| without trusted schema_types was accepted"),
+    .Err(_) => unit
+  }
+  // 5. Forged E| return (wrong case order / missing case / wrong field type / garbage / missing schema_types)
+  let bad_enums = [
+    "E|T|Node:EE,Leaf:J",
+    "E|T|Leaf:J",
+    "E|T|Leaf:D,Node:EE",
+    "E|T|Leaf:J,Leaf:J",
+    "E|T|garbage",
+    "E|Unknown|Leaf:J"
+  ]
+  let mut i = 0
+  while i < bad_enums.len {
+    match wmeta.read(mk_meta(valid_st, "\"J\"", bad_enums[i])) {
+      .Ok(_) => return .Err("forged E| spec was accepted: ${bad_enums[i]}"),
+      .Err(_) => unit
+    }
+    i = i + 1
+  }
+  match wmeta.read(mk_meta("", "\"J\"", "E|T|Leaf:J,Node:EE")) {
+    .Ok(_) => return .Err("E| without trusted schema_types was accepted"),
+    .Err(_) => unit
+  }
   .Ok(unit)
 }
