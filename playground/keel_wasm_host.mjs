@@ -231,24 +231,59 @@ class Variant {
   }
 }
 
-function wrapWasmEnum(rt, layout, ptr) {
+function wrapWasmEnum(rt, layout, ptr, register = true) {
+  ptr = ptr >>> 0;
   if (rt.fastBuf !== rt.memory.buffer) rt.refreshFastViews();
+  const bufLen = rt.fastBuf.byteLength;
+  if ((ptr & 7) !== 0 || ptr < rt.fastInitBase || ptr + 8 > bufLen) {
+    throw new Error("invalid Keel WASM enum handle pointer");
+  }
   const tagIdx = rt.fastI32[ptr >> 2];
+  if (tagIdx < 0 || tagIdx >= layout.cases.length) {
+    throw new Error("invalid Keel WASM enum tag index");
+  }
   const c = layout.cases[tagIdx];
   const n = c.types.length;
-  return new Variant(layout.owner, c.tag, n, undefined, undefined, undefined, null, ptr, n === 0 ? null : layout, rt);
+  if (ptr + 8 + n * 8 > bufLen) {
+    throw new Error("Keel WASM enum handle out of memory bounds");
+  }
+  const v = new Variant(layout.owner, c.tag, n, undefined, undefined, undefined, null, ptr, n === 0 ? null : layout, rt);
+  if (register) {
+    if (typeof WeakRef !== "undefined") {
+      rt.registerLiveEnumHandle(v);
+    } else if (n > 0) {
+      materializeWasmVariantDeep(v);
+    } else {
+      v._wPtr = 0;
+      v._wRt = null;
+    }
+  }
+  return v;
 }
 
-function materializeWasmVariant(v) {
+function materializeWasmVariant(v, registerChildren = true) {
   const layout = v._wLayout;
   if (layout === null) return;
   const rt = v._wRt;
-  const ptr = v._wPtr;
-  if (rt.fastBuf !== rt.memory.buffer) rt.refreshFastViews();
+  const ptr = v._wPtr >>> 0;
+  if (!rt || rt.fastBuf !== rt.memory.buffer) {
+    if (!rt) throw new Error("invalid Keel WASM enum handle runtime");
+    rt.refreshFastViews();
+  }
+  const bufLen = rt.fastBuf.byteLength;
+  if ((ptr & 7) !== 0 || ptr < rt.fastInitBase || ptr + 8 > bufLen) {
+    throw new Error("invalid Keel WASM enum handle pointer");
+  }
   const i32 = rt.fastI32, i64 = rt.fastI64, f64 = rt.fastF64;
   const tagIdx = i32[ptr >> 2];
+  if (tagIdx < 0 || tagIdx >= layout.cases.length) {
+    throw new Error("invalid Keel WASM enum tag index");
+  }
   const types = layout.cases[tagIdx].types;
   const n = types.length;
+  if (ptr + 8 + n * 8 > bufLen) {
+    throw new Error("Keel WASM enum handle out of memory bounds");
+  }
   const readField = idx => {
     const off = ptr + 8 + idx * 8;
     const t = types[idx];
@@ -257,7 +292,7 @@ function materializeWasmVariant(v) {
     if (t === 2) return i32[off >> 2] !== 0;
     if (t === 3) return makeRune(i32[off >> 2]);
     if (t === 4) return unit;
-    return wrapWasmEnum(rt, layout, i32[off >> 2]);
+    return wrapWasmEnum(rt, layout, i32[off >> 2], registerChildren);
   };
   if (n > 0) v.a0 = readField(0);
   if (n > 1) v.a1 = readField(1);
@@ -272,10 +307,15 @@ function materializeWasmVariant(v) {
 
 function materializeWasmVariantDeep(v) {
   if (!v || v.k !== "variant" || v._wPtr === 0) return;
+  const rt = v._wRt;
+  const maxNodes = rt && rt.fastBuf ? Math.max(1024, (rt.fastBuf.byteLength >>> 3) + 1) : 1048576;
   const stack = [v];
+  let visited = 0;
   while (stack.length > 0) {
     const cur = stack.pop();
-    if (cur._wLayout !== null) materializeWasmVariant(cur);
+    if (!cur || cur._wPtr === 0) continue;
+    if (++visited > maxNodes) throw new Error("Keel WASM enum handle graph exceeds memory bounds");
+    if (cur._wLayout !== null) materializeWasmVariant(cur, false);
     cur._wPtr = 0;
     cur._wRt = null;
     const len = cur.len;
@@ -291,19 +331,37 @@ function materializeWasmVariantDeep(v) {
   }
 }
 
-function parseFastEnumSpec(spec, schemas) {
+function parseFastEnumSpec(spec, schemas, schemaTypes) {
   const parts = spec.split("|");
-  if (parts.length !== 3 || parts[0] !== "E") throw new Error("invalid Keel WASM enum spec");
+  if (parts.length !== 3 || parts[0] !== "E" || parts[1].length === 0 || parts[2].length === 0) {
+    throw new Error("invalid Keel WASM enum spec");
+  }
   const owner = parts[1];
   const sc = schemas.get(owner);
   if (!sc || sc.kind !== "enum") throw new Error("invalid Keel WASM enum schema");
+  const st = schemaTypes.get(owner);
+  if (!st || st.kind !== "enum" || st.entries.length === 0) {
+    throw new Error("missing or invalid trusted Keel WASM enum schema types");
+  }
   const caseStrs = parts[2].split(",");
+  if (caseStrs.length !== st.entries.length || caseStrs.length === 0 || caseStrs.length > 256) {
+    throw new Error("Keel WASM enum spec case count mismatch");
+  }
+  const seenTags = new Set();
   const cases = [];
   for (let i = 0; i < caseStrs.length; i++) {
+    if (caseStrs[i] !== st.entries[i]) {
+      throw new Error("Keel WASM enum spec does not match trusted schema");
+    }
     const colon = caseStrs[i].indexOf(":");
-    if (colon < 0) throw new Error("invalid Keel WASM enum case spec");
+    if (colon <= 0 || caseStrs[i].indexOf(":", colon + 1) !== -1) {
+      throw new Error("invalid Keel WASM enum case spec");
+    }
     const tag = caseStrs[i].slice(0, colon);
+    if (seenTags.has(tag)) throw new Error("duplicate Keel WASM enum case tag");
+    seenTags.add(tag);
     const fstr = caseStrs[i].slice(colon + 1);
+    if (fstr.length > 64) throw new Error("Keel WASM enum case arity exceeds limit");
     const types = new Int32Array(fstr.length);
     for (let j = 0; j < fstr.length; j++) {
       const ch = fstr[j];
@@ -2511,6 +2569,8 @@ class Runtime {
     this.activeTimers = new Set();
     this.wasmModule = null;
     this.parWorkers = null;
+    this.parActiveJobs = new Set();
+    this.parClosing = false;
     this.parInSab = null;
     this.parOutSab = null;
     this.parJobId = 1;
@@ -2519,9 +2579,36 @@ class Runtime {
     this.witnessMap = new Map();
     this.stepDecoder = null;
     this.fastEnumLayouts = new Map();
+    this.schemaTypes = new Map();
+    this.hasSchemaTypes = false;
     this.fastInitBase = 0;
     this.liveEnumHandles = [];
     this.cachedBytes = [];
+  }
+
+  registerLiveEnumHandle(v) {
+    if (typeof WeakRef !== "undefined" && v && v._wPtr !== 0) {
+      this.liveEnumHandles.push(new WeakRef(v));
+    }
+    return v;
+  }
+
+  _onParWorkerFail(_worker, _err) {
+    const ws = this.parWorkers;
+    this.parWorkers = null;
+    this.parClosing = true;
+    if (ws) {
+      for (const w of ws) {
+        try { w.terminate().catch(() => {}); } catch (_) {}
+      }
+    }
+    if (this.parActiveJobs.size > 0) {
+      const jobs = Array.from(this.parActiveJobs);
+      this.parActiveJobs.clear();
+      for (const failJob of jobs) {
+        try { failJob(); } catch (_) {}
+      }
+    }
   }
 
   closeFileLocks() {}
@@ -2540,6 +2627,14 @@ class Runtime {
       } catch (_) {}
     }
     this.netHandles.clear();
+    this.parClosing = true;
+    if (this.parActiveJobs.size > 0) {
+      const jobs = Array.from(this.parActiveJobs);
+      this.parActiveJobs.clear();
+      for (const failJob of jobs) {
+        try { failJob(); } catch (_) {}
+      }
+    }
     if (this.parWorkers) {
       const ws = this.parWorkers;
       this.parWorkers = null;
@@ -2746,6 +2841,24 @@ class Runtime {
       for (let i = 0; i < fields.length; i++) indexMap.set(fields[i], i);
       return [name, { name, kind, fields, indexMap }];
     }));
+    this.schemaTypes = new Map();
+    this.hasSchemaTypes = metadata.schema_types !== undefined;
+    if (this.hasSchemaTypes) {
+      if (!Array.isArray(metadata.schema_types)) throw new Error("invalid Keel WASM schema_types metadata");
+      for (let si = 0; si < metadata.schema_types.length; si++) {
+        const entry = metadata.schema_types[si];
+        if (!Array.isArray(entry) || entry.length !== 3) throw new Error("invalid Keel WASM schema_types entry");
+        const [name, kind, entries] = entry;
+        if (typeof name !== "string" || (kind !== "class" && kind !== "enum" && kind !== "poly_enum") || !Array.isArray(entries)) {
+          throw new Error("invalid Keel WASM schema_types entry");
+        }
+        if (this.schemaTypes.has(name)) throw new Error("duplicate Keel WASM schema_types entry");
+        for (let ei = 0; ei < entries.length; ei++) {
+          if (typeof entries[ei] !== "string") throw new Error("invalid Keel WASM schema_types item");
+        }
+        this.schemaTypes.set(name, { kind, entries });
+      }
+    }
     const tableLen = exports.__keel_table.length;
     const fnList = [];
     this.functions = new Map(metadata.functions.map((fn, i) => {
@@ -2789,7 +2902,7 @@ class Runtime {
         const getEnumLayout = spec => {
           let el = this.fastEnumLayouts.get(spec);
           if (!el) {
-            el = parseFastEnumSpec(spec, this.schemas);
+            el = parseFastEnumSpec(spec, this.schemas, this.schemaTypes);
             this.fastEnumLayouts.set(spec, el);
           }
           return el;
@@ -2809,22 +2922,31 @@ class Runtime {
           if (sp === "LF") { wasmArity += 2; return { k: 7 }; }
           if (typeof sp === "string" && sp.startsWith("LC|")) {
             const parts = sp.split("|");
-            if (parts.length !== 3) throw new Error("invalid Keel WASM LC spec");
+            if (parts.length !== 3 || parts[1].length === 0 || parts[2].length === 0) {
+              throw new Error("invalid Keel WASM LC spec");
+            }
             const sc = this.schemas.get(parts[1]);
             const fspec = parts[2];
             if (!sc || sc.kind !== "class" || sc.fields.length !== fspec.length) {
               throw new Error("invalid Keel WASM LC schema");
+            }
+            const st = this.schemaTypes.get(parts[1]);
+            if (this.hasSchemaTypes) {
+              if (!st || st.kind !== "class" || st.entries.length !== fspec.length) {
+                throw new Error("Keel WASM LC schema type mismatch");
+              }
             }
             const isF64 = new Array(fspec.length);
             let allF64 = true;
             for (let fi = 0; fi < fspec.length; fi++) {
               const ch = fspec[fi];
               if (ch !== "D" && ch !== "J") throw new Error("invalid Keel WASM LC field code");
+              if (st && st.entries[fi] !== ch) throw new Error("Keel WASM LC field type mismatch");
               isF64[fi] = ch === "D";
               if (!isF64[fi]) allF64 = false;
             }
             wasmArity += 2;
-            return { k: 8, fields: sc.fields, isF64, allF64 };
+            return { k: 8, owner: parts[1], fields: sc.fields, isF64, allF64 };
           }
           if (typeof sp === "string" && sp.startsWith("E|")) {
             wasmArity += 1;
@@ -2832,15 +2954,22 @@ class Runtime {
           }
           if (typeof sp === "string" && sp.startsWith("C|")) {
             const parts = sp.split("|");
-            if (parts.length !== 3) throw new Error("invalid Keel WASM C spec");
+            if (parts.length !== 3 || parts[1].length === 0 || parts[2].length === 0) {
+              throw new Error("invalid Keel WASM C spec");
+            }
             const sc = this.schemas.get(parts[1]);
             const fspec = parts[2];
             if (!sc || sc.kind !== "class" || sc.fields.length !== fspec.length) {
               throw new Error("invalid Keel WASM C schema");
             }
+            const st = this.schemaTypes.get(parts[1]);
+            if (!st || st.kind !== "class" || st.entries.length !== fspec.length) {
+              throw new Error("missing or invalid trusted Keel WASM C schema types");
+            }
             const codes = new Int32Array(fspec.length);
             for (let fi = 0; fi < fspec.length; fi++) {
               const ch = fspec[fi];
+              if (st.entries[fi] !== ch) throw new Error("Keel WASM C field type mismatch");
               if (ch === "J") codes[fi] = 0;
               else if (ch === "D") codes[fi] = 1;
               else if (ch === "B") codes[fi] = 2;
@@ -2885,34 +3014,49 @@ class Runtime {
   }
 
   async initParWorkers() {
+    const spawned = [];
     try {
       const wt = await import("node:worker_threads");
       if (!wt.isMainThread) return;
       const cpus = this.os?.cpus?.()?.length || 4;
       const nWorkers = Math.min(4, Math.max(2, cpus));
       const url = new URL(import.meta.url);
-      const workers = [];
+      this.parClosing = false;
       const readyPromises = [];
       for (let i = 0; i < nWorkers; i++) {
         const w = new wt.Worker(url, {
           workerData: { keelWasmWorker: true, wasmModule: this.wasmModule },
         });
         w.unref?.();
+        spawned.push(w);
+        let ready = false;
         const p = new Promise((resolve, reject) => {
           const onMsg = msg => {
-            if (msg && msg.ready) { w.off("message", onMsg); w.off("error", onErr); resolve(); }
+            if (msg && msg.ready) {
+              ready = true;
+              w.off("message", onMsg);
+              resolve();
+            }
           };
-          const onErr = err => { w.off("message", onMsg); reject(err); };
           w.on("message", onMsg);
-          w.on("error", onErr);
+          // Persistent error and unexpected-exit handlers stay attached for the full worker lifetime.
+          w.on("error", err => {
+            if (!ready) { w.off("message", onMsg); reject(err); }
+            else this._onParWorkerFail(w, err);
+          });
+          w.on("exit", code => {
+            if (!ready) { w.off("message", onMsg); reject(new Error("worker exited during startup: " + code)); }
+            else if (!this.parClosing) this._onParWorkerFail(w, new Error("worker exited unexpectedly: " + code));
+          });
         });
-        workers.push(w);
         readyPromises.push(p);
       }
       await Promise.all(readyPromises);
-      this.parWorkers = workers;
+      this.parWorkers = spawned;
     } catch (_) {
+      this.parClosing = true;
       this.parWorkers = null;
+      await Promise.all(spawned.map(w => w.terminate().catch(() => {})));
     }
   }
 
@@ -3603,12 +3747,44 @@ class Runtime {
     let prevLcItems = null;
     for (let i = 0; i < ps.length; i++) {
       const p = ps[i];
-      if (p.k === 5) {
+      if (p.k === 0) {
+        if (typeof args[i] !== "bigint") return FAST_DEOPT_SENTINEL;
+      } else if (p.k === 1) {
+        if (typeof args[i] !== "number") return FAST_DEOPT_SENTINEL;
+      } else if (p.k === 2) {
+        if (typeof args[i] !== "boolean") return FAST_DEOPT_SENTINEL;
+      } else if (p.k === 3) {
         const a = args[i];
+        if (!a || a.k !== "rune") return FAST_DEOPT_SENTINEL;
+      } else if (p.k === 5) {
+        const a = args[i];
+        if (!a || a.k !== "bytes" || !(a.data instanceof Uint8Array)) return FAST_DEOPT_SENTINEL;
         if (a._wPtr === 0 || a._wRt !== this) extraBytes += ((a.data.length + 7) & ~7);
-      } else if (p.k === 6 || p.k === 7) extraBytes += args[i].items.length * 8;
-      else if (p.k === 8) {
-        const items = args[i].items;
+      } else if (p.k === 6 || p.k === 7) {
+        const a = args[i];
+        if (!a || a.k !== "list") return FAST_DEOPT_SENTINEL;
+        const items = a.items;
+        const wantTy = p.k === 6 ? "bigint" : "number";
+        for (let j = 0; j < items.length; j++) {
+          if (typeof items[j] !== wantTy) return FAST_DEOPT_SENTINEL;
+        }
+        extraBytes += items.length * 8;
+      } else if (p.k === 8) {
+        const a = args[i];
+        if (!a || a.k !== "list") return FAST_DEOPT_SENTINEL;
+        const items = a.items;
+        const isF64 = p.isF64;
+        const nf = isF64.length;
+        for (let j = 0; j < items.length; j++) {
+          const elem = items[j];
+          if (!elem || elem.k !== "class" || elem.owner !== p.owner || elem.vals.length !== nf) {
+            return FAST_DEOPT_SENTINEL;
+          }
+          const vals = elem.vals;
+          for (let k = 0; k < nf; k++) {
+            if (typeof vals[k] !== (isF64[k] ? "number" : "bigint")) return FAST_DEOPT_SENTINEL;
+          }
+        }
         if (fe.mutates) {
           if (!seenObjs && !prevLcItems && items.length <= 16) {
             for (let j = 1; j < items.length; j++) {
@@ -3632,7 +3808,7 @@ class Runtime {
             }
           }
         }
-        extraBytes += items.length * p.isF64.length * 8;
+        extraBytes += items.length * nf * 8;
       } else if (p.k === 9) {
         const a = args[i];
         if (!a || a._wPtr === 0 || a._wRt !== this || a.owner !== p.enumLayout.owner) {
@@ -3642,11 +3818,17 @@ class Runtime {
         const a = args[i];
         if (!a || a.k !== "class" || a.owner !== p.owner) return FAST_DEOPT_SENTINEL;
         const codes = p.codes, vals = a.vals;
+        if (!Array.isArray(vals) || vals.length !== codes.length) return FAST_DEOPT_SENTINEL;
         extraBytes += codes.length * 8;
         for (let k = 0; k < codes.length; k++) {
-          if (codes[k] === 3) {
-            const b = vals[k];
-            if (b._wPtr === 0 || b._wRt !== this) extraBytes += ((b.data.length + 7) & ~7);
+          const c = codes[k];
+          const v = vals[k];
+          if (c === 0) { if (typeof v !== "bigint") return FAST_DEOPT_SENTINEL; }
+          else if (c === 1) { if (typeof v !== "number") return FAST_DEOPT_SENTINEL; }
+          else if (c === 2) { if (typeof v !== "boolean") return FAST_DEOPT_SENTINEL; }
+          else {
+            if (!v || v.k !== "bytes" || !(v.data instanceof Uint8Array)) return FAST_DEOPT_SENTINEL;
+            if (v._wPtr === 0 || v._wRt !== this) extraBytes += ((v.data.length + 7) & ~7);
           }
         }
       } else if (p.k === 11) {
@@ -3941,9 +4123,7 @@ class Runtime {
     }
     if (fe.retEnum !== null) {
       this.fastBase = (wi32[6] + 7) & ~7;
-      const v = wrapWasmEnum(this, fe.retEnum, raw >>> 0);
-      if (typeof WeakRef !== "undefined") this.liveEnumHandles.push(new WeakRef(v));
-      return v;
+      return wrapWasmEnum(this, fe.retEnum, raw >>> 0, true);
     }
     switch (fe.ret) {
       case "J": return raw;
@@ -6363,7 +6543,20 @@ class Runtime {
           const deopted = yield parkIo(wake => {
             let pending = 0;
             let anyDeopt = false;
+            let settled = false;
             const handlers = [];
+            const cleanup = () => {
+              this.parActiveJobs.delete(failJob);
+              for (const [w, onMsg] of handlers) w.off("message", onMsg);
+            };
+            const finish = val => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              wake(val);
+            };
+            const failJob = () => finish(true);
+            this.parActiveJobs.add(failJob);
             for (let wi = 0; wi < nW; wi++) {
               const start = wi * chunk;
               const end = Math.min(len, start + chunk);
@@ -6373,16 +6566,20 @@ class Runtime {
               const onMsg = msg => {
                 if (!msg || msg.id !== jobId) return;
                 w.off("message", onMsg);
-                if (msg.deopt) anyDeopt = true;
-                if (--pending === 0) wake(anyDeopt);
+                if (msg.deopt || msg.error) anyDeopt = true;
+                if (--pending === 0) finish(anyDeopt);
               };
               handlers.push([w, onMsg]);
               w.on("message", onMsg);
-              w.postMessage({ id: jobId, mode: "map_i64", tableIdx, inSab: this.parInSab, outSab: this.parOutSab, start, end });
+              try {
+                w.postMessage({ id: jobId, mode: "map_i64", tableIdx, inSab: this.parInSab, outSab: this.parOutSab, start, end });
+              } catch (err) {
+                this._onParWorkerFail(w, err);
+                return cleanup;
+              }
             }
-            return () => {
-              for (const [w, onMsg] of handlers) w.off("message", onMsg);
-            };
+            if (pending === 0) finish(false);
+            return cleanup;
           });
           if (!deopted) {
             const out = new Array(len);
@@ -6740,21 +6937,30 @@ if (typeof process !== "undefined" && process.versions?.node) {
     const scratchI32 = new Int32Array(mem.buffer, 0, 8);
     wt.parentPort.on("message", msg => {
       if (!msg || msg.mode !== "map_i64") return;
-      const ffn = table.get(msg.tableIdx);
-      const inI64 = new BigInt64Array(msg.inSab);
-      const outI64 = new BigInt64Array(msg.outSab);
-      scratchI32[7] = 0;
-      let deopt = false;
-      for (let i = msg.start; i < msg.end; i++) {
-        const r = ffn(inI64[i], 1, base, end);
-        if (scratchI32[7] !== 0) {
-          scratchI32[7] = 0;
-          deopt = true;
-          break;
+      try {
+        const ffn = table.get(msg.tableIdx);
+        if (typeof ffn !== "function") {
+          wt.parentPort.postMessage({ id: msg.id, deopt: true, error: "invalid fast table entry" });
+          return;
         }
-        outI64[i] = r;
+        const inI64 = new BigInt64Array(msg.inSab);
+        const outI64 = new BigInt64Array(msg.outSab);
+        scratchI32[7] = 0;
+        let deopt = false;
+        for (let i = msg.start; i < msg.end; i++) {
+          const r = ffn(inI64[i], 1, base, end);
+          if (scratchI32[7] !== 0) {
+            scratchI32[7] = 0;
+            deopt = true;
+            break;
+          }
+          outI64[i] = r;
+        }
+        wt.parentPort.postMessage({ id: msg.id, deopt });
+      } catch (err) {
+        scratchI32[7] = 0;
+        wt.parentPort.postMessage({ id: msg.id, deopt: true, error: String(err?.message || err) });
       }
-      wt.parentPort.postMessage({ id: msg.id, deopt });
     });
     wt.parentPort.postMessage({ ready: true });
   } else if (process.argv[1]) {

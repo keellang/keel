@@ -37,6 +37,7 @@ pub record Fn(
 
 pub record Image(
   schemas: List[(String, String, List[String])],
+  schema_types: List[(String, String, List[String])],
   consts: List[(String, String)],
   functions: List[Fn],
   entry: String,
@@ -134,7 +135,166 @@ fn func_json(st: InternState, f: Fn) -> j.Json / Mut {
   .Obj(fields.snapshot())
 }
 
-fn read_func(spans: List[diag.Span], data: j.Json) -> Result[Fn, String] / Mut {
+fn split_byte(s: String, sep: Int) -> List[String] / Mut {
+  let bs = s.bytes()
+  let out = MutList[String].new()
+  let mut start = 0
+  let mut i = 0
+  while i < bs.len {
+    if bs.byte_at(i) == sep {
+      let piece = Bytes.build { b =>
+        let mut k = start
+        while k < i { b.push_byte(bs.byte_at(k)); k = k + 1 }
+      }
+      out.push(match piece.to_string() { .Ok(t) => t, .Err(_) => "" })
+      start = i + 1
+    }
+    i = i + 1
+  }
+  let tail = Bytes.build { b =>
+    let mut k = start
+    while k < bs.len { b.push_byte(bs.byte_at(k)); k = k + 1 }
+  }
+  out.push(match tail.to_string() { .Ok(t) => t, .Err(_) => "" })
+  out.snapshot()
+}
+
+fn byte_as_code(b: Int) -> String / {} =
+  if b == 74 { "J" }
+  else if b == 68 { "D" }
+  else if b == 66 { "B" }
+  else if b == 82 { "R" }
+  else if b == 85 { "U" }
+  else if b == 89 { "Y" }
+  else if b == 69 { "E" }
+  else { "" }
+
+fn valid_fast_enum(
+  schema_map: Map[String, (String, List[String])],
+  stype_map: Map[String, (String, List[String])],
+  spec: String
+) -> Bool / Mut {
+  let parts = split_byte(spec, 124)
+  if parts.len != 3 || parts[0] != "E" || parts[1].bytes().len == 0 || parts[2].bytes().len == 0 {
+    return false
+  }
+  let owner = parts[1]
+  match schema_map.get(owner) {
+    .Some((k, _)) if k == "enum" => unit,
+    _ => return false
+  }
+  let st_cases = match stype_map.get(owner) {
+    .Some((k, cs)) if k == "enum" && cs.len > 0 => cs,
+    _ => return false
+  }
+  let case_strs = split_byte(parts[2], 44)
+  if case_strs.len != st_cases.len || case_strs.len == 0 || case_strs.len > 256 {
+    return false
+  }
+  let seen = MutSet[String].new()
+  let mut ci = 0
+  while ci < case_strs.len {
+    if case_strs[ci] != st_cases[ci] { return false }
+    let cparts = split_byte(case_strs[ci], 58)
+    if cparts.len != 2 { return false }
+    let tag = cparts[0]
+    let fbs = cparts[1].bytes()
+    if tag.bytes().len == 0 || fbs.len > 64 { return false }
+    if seen.contains(tag) { return false }
+    ignore(seen.insert(tag))
+    let mut fi = 0
+    while fi < fbs.len {
+      let b = fbs.byte_at(fi)
+      if b != 74 && b != 68 && b != 66 && b != 82 && b != 85 && b != 69 { return false }
+      fi = fi + 1
+    }
+    ci = ci + 1
+  }
+  true
+}
+
+fn valid_fast_class(
+  schema_map: Map[String, (String, List[String])],
+  stype_map: Map[String, (String, List[String])],
+  has_stypes: Bool,
+  spec: String,
+  allow_by: Bool
+) -> Bool / Mut {
+  let parts = split_byte(spec, 124)
+  let expected_prefix = if allow_by { "C" } else { "LC" }
+  if parts.len != 3 || parts[0] != expected_prefix || parts[1].bytes().len == 0 || parts[2].bytes().len == 0 {
+    return false
+  }
+  let owner = parts[1]
+  let fbs = parts[2].bytes()
+  match schema_map.get(owner) {
+    .Some((k, fs)) if k == "class" && fs.len == fbs.len => unit,
+    _ => return false
+  }
+  let mut fi = 0
+  while fi < fbs.len {
+    let b = fbs.byte_at(fi)
+    let ok = b == 74 || b == 68 || (allow_by && (b == 66 || b == 89))
+    if !ok { return false }
+    fi = fi + 1
+  }
+  match stype_map.get(owner) {
+    .Some((sk, st_fields)) => {
+      if sk != "class" || st_fields.len != fbs.len { return false }
+      fi = 0
+      while fi < fbs.len {
+        if st_fields[fi] != byte_as_code(fbs.byte_at(fi)) { return false }
+        fi = fi + 1
+      }
+      true
+    },
+    .None => !allow_by && !has_stypes
+  }
+}
+
+fn valid_fast_param(
+  schema_map: Map[String, (String, List[String])],
+  stype_map: Map[String, (String, List[String])],
+  has_stypes: Bool,
+  sp: String
+) -> Bool / Mut {
+  if sp == "J" || sp == "D" || sp == "B" || sp == "R" || sp == "U" || sp == "Y" || sp == "LI" || sp == "LF" || sp == "SB" {
+    return true
+  }
+  let bs = sp.bytes()
+  if bs.len >= 3 && bs.byte_at(0) == 76 && bs.byte_at(1) == 67 && bs.byte_at(2) == 124 {
+    return valid_fast_class(schema_map, stype_map, has_stypes, sp, false)
+  }
+  if bs.len >= 2 && bs.byte_at(0) == 67 && bs.byte_at(1) == 124 {
+    return valid_fast_class(schema_map, stype_map, has_stypes, sp, true)
+  }
+  if bs.len >= 2 && bs.byte_at(0) == 69 && bs.byte_at(1) == 124 {
+    return valid_fast_enum(schema_map, stype_map, sp)
+  }
+  false
+}
+
+fn valid_fast_ret(
+  schema_map: Map[String, (String, List[String])],
+  stype_map: Map[String, (String, List[String])],
+  rt: String
+) -> Bool / Mut {
+  if rt == "J" || rt == "D" || rt == "B" || rt == "R" || rt == "U" { return true }
+  let bs = rt.bytes()
+  if bs.len >= 2 && bs.byte_at(0) == 69 && bs.byte_at(1) == 124 {
+    return valid_fast_enum(schema_map, stype_map, rt)
+  }
+  false
+}
+
+fn read_func(
+  spans: List[diag.Span],
+  schema_map: Map[String, (String, List[String])],
+  stype_map: Map[String, (String, List[String])],
+  has_stypes: Bool,
+  fn_count: Int,
+  data: j.Json
+) -> Result[Fn, String] / Mut {
   let name = j.as_str(j.field("name", data)?)?
   let entry = j.as_int(j.field("entry", data)?)?
   let params = j.as_list[Int](j.field("params", data)?, j.as_int)?
@@ -179,11 +339,13 @@ fn read_func(spans: List[diag.Span], data: j.Json) -> Result[Fn, String] / Mut {
       let ps = j.as_list[String](xs[1], j.as_str)?
       let rt = j.as_str(xs[2])?
       let muts = match xs[3] { .Bool(b) => b, _ => return .Err(j.invalid()) }
-      if tidx < 0 || ps.len != params.len { return .Err(j.invalid()) }
-      let rt_bs = rt.bytes()
-      let rt_ok = rt == "J" || rt == "D" || rt == "B" || rt == "R" || rt == "U" ||
-        (rt_bs.len >= 2 && rt_bs.byte_at(0) == 69 && rt_bs.byte_at(1) == 124)
-      if !rt_ok { return .Err(j.invalid()) }
+      if tidx < fn_count || ps.len != params.len { return .Err(j.invalid()) }
+      let mut fpi = 0
+      while fpi < ps.len {
+        if !valid_fast_param(schema_map, stype_map, has_stypes, ps[fpi]) { return .Err(j.invalid()) }
+        fpi = fpi + 1
+      }
+      if !valid_fast_ret(schema_map, stype_map, rt) { return .Err(j.invalid()) }
       .Some(FastMeta(tidx, ps, rt, muts))
     },
     .Some(_) => return .Err(j.invalid())
@@ -214,6 +376,7 @@ pub fn write(image: Image) -> String / Mut {
     .Some(.CliResultUnitString) => .Str("result_unit_string")
   }
   let schemas_j = image.schemas.map(sc => j.Json.Arr([.Str(sc.0), .Str(sc.1), j.strings(sc.2)]))
+  let stypes_j = image.schema_types.map(sc => j.Json.Arr([.Str(sc.0), .Str(sc.1), j.strings(sc.2)]))
   let consts_j = image.consts.map(c => j.strings([c.0, c.1]))
   j.encode(.Obj([
     ("version", .Int(abi.version)),
@@ -223,6 +386,7 @@ pub fn write(image: Image) -> String / Mut {
     ("sources", j.strings(st.sources.snapshot())),
     ("spans", .Arr(spans_j.snapshot())),
     ("schemas", .Arr(schemas_j)),
+    ("schema_types", .Arr(stypes_j)),
     ("consts", .Arr(consts_j)),
     ("functions", .Arr(fns_j.snapshot()))
   ]))
@@ -268,6 +432,36 @@ pub fn read(text: String) -> Result[Image, String] / Mut {
     },
     _ => .Err(j.invalid())
   })?
+  let (has_stypes, schema_types) = match j.field_opt("schema_types", obj) {
+    .None => { let empty: List[(String, String, List[String])] = []; (false, empty) },
+    .Some(raw_st) => {
+      let parsed = j.as_list[(String, String, List[String])](raw_st, item => match item {
+        .Arr(xs) if xs.len == 3 => match (xs[0], xs[1], xs[2]) {
+          (.Str(n), .Str(k), fs) if k == "class" || k == "enum" || k == "poly_enum" => .Ok((n, k, j.as_list[String](fs, j.as_str)?)),
+          _ => .Err(j.invalid())
+        },
+        _ => .Err(j.invalid())
+      })?
+      (true, parsed)
+    }
+  }
+  let schema_map_mut = MutMap[String, (String, List[String])].new()
+  let mut si = 0
+  while si < schemas.len {
+    let sc = schemas[si]
+    ignore(schema_map_mut.insert(sc.0, (sc.1, sc.2)))
+    si = si + 1
+  }
+  let schema_map = schema_map_mut.snapshot()
+  let stype_map_mut = MutMap[String, (String, List[String])].new()
+  si = 0
+  while si < schema_types.len {
+    let sc = schema_types[si]
+    if stype_map_mut.contains(sc.0) { return .Err(j.invalid()) }
+    ignore(stype_map_mut.insert(sc.0, (sc.1, sc.2)))
+    si = si + 1
+  }
+  let stype_map = stype_map_mut.snapshot()
   let consts = j.as_list[(String, String)](j.field("consts", obj)?, item => match item {
     .Arr(xs) if xs.len == 2 => match (xs[0], xs[1]) {
       (.Str(n), .Str(f)) => .Ok((n, f)),
@@ -279,8 +473,8 @@ pub fn read(text: String) -> Result[Image, String] / Mut {
   let functions = MutList[Fn].new()
   let mut i = 0
   while i < fns_raw.len {
-    functions.push(read_func(spans, fns_raw[i])?)
+    functions.push(read_func(spans, schema_map, stype_map, has_stypes, fns_raw.len, fns_raw[i])?)
     i = i + 1
   }
-  .Ok(Image(schemas, consts, functions.snapshot(), entry, entry_mode, cli_ret))
+  .Ok(Image(schemas, schema_types, consts, functions.snapshot(), entry, entry_mode, cli_ret))
 }
