@@ -1252,7 +1252,8 @@ static int32_t write_file_bytes_direct_win(KeelRt *rt, KeelFrame *frame, int32_t
     if (h == INVALID_HANDLE_VALUE) {
         error = map_file_win_error(open_err, false);
     } else {
-        const uint8_t *data = (bs->len > 0 && bs->buf) ? (bs->buf->data + bs->start) : (const uint8_t *)"";
+        if (bs->len > 0 && !bs->buf) abort();
+        const uint8_t *data = (bs->len > 0) ? (bs->buf->data + bs->start) : (const uint8_t *)"";
         size_t rem = bs->len;
         while (rem > 0) {
             size_t chunk = rem > 0x40000000u ? 0x40000000u : rem;
