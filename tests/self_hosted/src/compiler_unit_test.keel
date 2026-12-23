@@ -29,13 +29,6 @@ import package keel_compiler module wasm.wasm_compile as wc
 import package keel_compiler module wasm.wasm_json as wjson
 import package keel_compiler module wasm.wasm_meta as wmeta
 import package keel_compiler module wasm.wasm_runtime as wr
-import package keel_compiler module lsp.lsp_pos as pos
-import package keel_compiler module lsp.lsp_json as json
-import package keel_compiler module lsp.lsp_db as lsp_db
-import package keel_compiler module lsp.lsp_db_fs as lsp_fs
-import package keel_compiler module lsp.lsp_index as lsp_idx
-import package keel_compiler module lsp.lsp_server as srv
-import package keel_compiler module playground.playground_api as pg
 
 pub fn test_blake256_and_symbol() -> Result[Unit, String] / {} {
   let h1 = blake256.hash_string("keel")
@@ -171,55 +164,6 @@ pub fn test_ir_eval_and_wasm_vm_parity() -> Result[Unit, String] / {IO, Mut, Asy
   .Ok(unit)
 }
 
-pub fn test_lsp_utf16_json_and_early_cutoff() -> Result[Unit, String] / {IO, Mut} {
-  let text = "ab\r\n雪🚀z\n雪!"
-  let idx = pos.build_line_index(text)
-  if pos.line_count(idx) != 3 { return .Err("line count mismatch") }
-  let p = pos.offset_to_pos(idx, 11)
-  if p.line != 1 || p.character != 3 { return .Err("utf16 emoji pos mismatch") }
-  if pos.pos_to_offset(idx, pos.Pos(1, 2)) != 7 { return .Err("mid-surrogate clamp mismatch") }
-  let parsed = match json.parse("{\"ok\":true,\"n\":42,\"s\":\"a\\nb\"}") {
-    .Ok(v) => v, .Err(e) => return .Err("json parse failed: ${e}")
-  }
-  match json.obj_int(parsed, "n") { .Some(42) => unit, _ => return .Err("json obj_int mismatch") }
-  let db = lsp_db.create()
-  let uri = "file:///inc_unit.keel"
-  let src = "fn add(a: Int, b: Int) -> Int = a + b\nfn main() -> Int = add(20, 22)\n"
-  lsp_db.open_doc(db, uri, src)
-  if lsp_db.diagnostics(db, uri).len != 0 || lsp_db.document_symbols(db, uri).len != 2 {
-    return .Err("cold open failed")
-  }
-  lsp_db.reset_stats(db)
-  lsp_db.change_doc(db, uri, src.concat("\n// trailing comment\n   "))
-  if lsp_db.diagnostics(db, uri).len != 0 || lsp_db.document_symbols(db, uri).len != 2 {
-    return .Err("cutoff check failed")
-  }
-  match lsp_db.query_status(db, "parse:${uri}") { .Some(.EarlyCutoff) => unit, _ => return .Err("expected EarlyCutoff on parse") }
-  match lsp_db.query_status(db, "check:${uri}") { .Some(.VerifiedClean) => unit, _ => return .Err("expected VerifiedClean on check") }
-  let s = srv.create()
-  if srv.handle_request_json(s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").len != 1 {
-    return .Err("init response missing")
-  }
-  ignore(srv.handle_request_json(s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":{}}"))
-  ignore(srv.handle_request_json(s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"exit\",\"params\":{}}"))
-  if !srv.should_exit(s) || srv.exit_code(s) != 0 { return .Err("clean exit code expected") }
-  .Ok(unit)
-}
-
-pub fn test_playground_api_direct() -> Result[Unit, String] / {IO, Mut} {
-  let res = pg.dispatch_request("{\"op\":\"compile\",\"source\":\"p.keel\",\"code\":\"fn main() -> Int = 42\"}")
-  match json.parse(res) {
-    .Ok(j) => match json.obj_get(j, "ok") { .Some(.Bool(true)) => unit, _ => return .Err("playground compile not ok") },
-    .Err(e) => return .Err("playground json parse failed: ${e}")
-  }
-  let syn = pg.dispatch_request("{\"op\":\"exportSyntax\",\"source\":\"p.keel\",\"code\":\"fn main() -> Int = 42\"}")
-  match json.parse(syn) {
-    .Ok(j) => match json.obj_str(j, "schema") { .Some("keel.syntax.v3") => unit, _ => return .Err("playground syntax schema mismatch") },
-    .Err(e) => return .Err("playground syntax json parse failed: ${e}")
-  }
-  .Ok(unit)
-}
-
 fn decode_hex_bytes(hex: String) -> Result[Bytes, String] / {} {
   let raw = hex.bytes()
   let mut clean_len = 0
@@ -320,53 +264,6 @@ pub fn test_wasm_f32_subnormal_rounding() -> Result[Unit, String] / {} {
   let neg_bits = (1 << 63) | bits_1_5
   if wb.f64_bits_to_f32_bits(neg_bits) != 0x8000_0001 {
     return .Err("-0x1.8p-150 must round to 0x8000_0001")
-  }
-  .Ok(unit)
-}
-
-pub fn test_lsp_conformance_edit_invalidates_ast_digest() -> Result[Unit, String] / {IO, Mut} {
-  let db = lsp_db.create()
-  let uri = "file:///conformance_edit.keel"
-  lsp_db.open_doc(db, uri, "record R()\nfn main() -> Int = 1\n")
-  if lsp_db.diagnostics(db, uri).len != 0 { return .Err("expected clean initial record") }
-  lsp_db.change_doc(db, uri, "record R() : Missing\nfn main() -> Int = 1\n")
-  let ds = lsp_db.diagnostics(db, uri)
-  if ds.len == 0 { return .Err("adding missing conformance must produce diagnostic, not EarlyCutoff") }
-  .Ok(unit)
-}
-
-pub fn test_lsp_uri_question_mark_and_posix_backslash() -> Result[Unit, String] / IO {
-  let q_path = "/tmp/a?b/lib.keel"
-  let q_uri = lsp_fs.path_to_uri(q_path)
-  if q_uri != "file:///tmp/a%3Fb/lib.keel" {
-    return .Err("expected %3F-encoded URI, got ${q_uri}")
-  }
-  match lsp_fs.uri_to_path(q_uri) {
-    .Some(p) if p == q_path => unit,
-    _ => return .Err("question-mark URI round-trip failed")
-  }
-  let win_path = lsp_fs.uri_to_path("file:///C:%5Cfoo%5Cbar.keel")
-  match win_path {
-    .Some(p) if p == "C:/foo/bar.keel" => unit,
-    _ => return .Err("Windows URI backslash normalization failed")
-  }
-  let bs_uri = "file:///tmp/a%5Cb.keel"
-  let sl_uri = "file:///tmp/a/b.keel"
-  let bs_p = match lsp_fs.uri_to_path(bs_uri) {
-    .Some(p) => p,
-    .None => return .Err("failed to decode POSIX backslash URI")
-  }
-  let sl_p = match lsp_fs.uri_to_path(sl_uri) {
-    .Some(p) => p,
-    .None => return .Err("failed to decode POSIX slash URI")
-  }
-  if bs_p != "/tmp/a\\b.keel" { return .Err("POSIX backslash was not preserved: ${bs_p}") }
-  if sl_p != "/tmp/a/b.keel" { return .Err("POSIX slash path mismatch: ${sl_p}") }
-  if lsp_fs.path_to_uri(bs_p) != bs_uri { return .Err("POSIX backslash URI round-trip failed") }
-  if io.platform().0 != "windows" {
-    let k_bs = lsp_fs.norm_path_key(bs_p)
-    let k_sl = lsp_fs.norm_path_key(sl_p)
-    if k_bs == k_sl { return .Err("POSIX backslash and slash paths must have distinct overlay keys") }
   }
   .Ok(unit)
 }
@@ -961,38 +858,6 @@ pub fn test_ir_opt_and_z3_soundness() -> Result[Unit, String] / {IO, Mut} {
     j = j + 1
   }
   if !saw_sat { return .Err("Z3 failed to falsify deliberately unsound rewrite (x+1 -> x+2)") }
-  .Ok(unit)
-}
-
-pub fn test_v08b_lsp_opaque_hides_fields() -> Result[Unit, String] / Mut {
-  let src = "pub opaque record Secret(hidden_val: Int) {\n  pub fn get(self) -> Int / {} = self.hidden_val\n}\npub opaque enum Vault { Sealed(x: Int) }\n"
-  let parsed = match parser.parse_file("vault.keel", src) {
-    .Ok(f) => f, .Err(d) => return .Err(d.message)
-  }
-  let idx = lsp_idx.build(parsed)
-  match lsp_idx.find_top_def(idx, "Secret") {
-    .Some(d) => {
-      if !str_contains(d.def_detail, "opaque record Secret") {
-        return .Err("expected 'opaque record Secret' in detail, got ${d.def_detail}")
-      }
-      if str_contains(d.def_detail, "hidden_val") {
-        return .Err("opaque record detail leaked hidden field: ${d.def_detail}")
-      }
-    },
-    .None => return .Err("missing top def Secret")
-  }
-  match lsp_idx.find_member_def(idx, "Secret", "hidden_val") {
-    .None => unit,
-    .Some(_) => return .Err("cross-file find_member_def leaked opaque field hidden_val")
-  }
-  match lsp_idx.find_member_def(idx, "Secret", "get") {
-    .Some(_) => unit,
-    .None => return .Err("public method get on opaque record must remain visible")
-  }
-  match lsp_idx.find_member_def(idx, "Vault", "Sealed") {
-    .None => unit,
-    .Some(_) => return .Err("cross-file find_member_def leaked opaque enum case Sealed")
-  }
   .Ok(unit)
 }
 

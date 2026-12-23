@@ -1,4 +1,4 @@
-package keel_compiler version "1.0.0"
+package keel_compiler version "1.2.0"
 module cli.cli_test
 
 import package std module path
@@ -8,6 +8,7 @@ import module support.ordered_map as order
 import module pkg.mod_graph as graph
 import module pkg.resolved_graph as rg
 import module pkg.text
+import module pkg.paths
 import module pkg_host.git_transport as git
 import module check.checker
 import module check.test_check as tc
@@ -135,10 +136,7 @@ fn details(obj: json.Json, status: String, shown: String) -> String / {} {
   lines.join("\n  ")
 }
 
-fn native_failure(exe: String, test: tc.TestCase) -> Option[String] / IO {
-  let (_, stdout, stderr) = match lc.run_executable_json(exe, true, .Some(test.tc_symbol), [], .None) {
-    .Ok(v) => v, .Err(e) => return .Some(e)
-  }
+fn parse_native_outcome(test: tc.TestCase, stdout: Bytes, stderr: Bytes) -> Option[String] / {} {
   let raw = match stdout.to_string() { .Ok(s) => s, .Err(_) => return .Some("invalid native runner JSON: invalid UTF-8") }
   let obj = match json.parse(raw) {
     .Ok(.Obj(fields)) => json.Json.Obj(fields),
@@ -156,6 +154,13 @@ fn native_failure(exe: String, test: tc.TestCase) -> Option[String] / IO {
   .Some(details(obj, status, shown))
 }
 
+fn native_failure(exe: String, test: tc.TestCase) -> Option[String] / IO {
+  let (_, stdout, stderr) = match lc.run_executable_json(exe, true, .Some(test.tc_symbol), [], .None) {
+    .Ok(v) => v, .Err(e) => return .Some(e)
+  }
+  parse_native_outcome(test, stdout, stderr)
+}
+
 fn show_case(rel: String, test: tc.TestCase, failure: Option[String]) -> Result[Int, String] / IO {
   let label = "${rel}::${test.tc_local_name}"
   match failure {
@@ -165,13 +170,38 @@ fn show_case(rel: String, test: tc.TestCase, failure: Option[String]) -> Result[
 }
 
 fn run_native_suite(rel: String, cp: checker.CheckedProject, cases: List[tc.TestCase],
-    debug: Bool, opt_reuse: Bool, policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut} {
+    debug: Bool, opt_reuse: Bool, jobs: Option[Int], policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut} {
   let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
-  let exe = bc.create_staging_path(policy, "keel-test", suffix)?
-  defer { bc.remove_exe_with_sidecars(exe) }
-  match build.build_checked_project_with_reuse(policy, verify_cache, .None, .None, .None, false, debug, opt_reuse, .ArchHost, runtime, exe, cp) {
+  let staged = bc.create_staging_path(policy, "keel-test", suffix)?
+  let exe = paths.resolve(io.current_dir()?, staged)
+  defer { bc.remove_exe_with_sidecars(staged) }
+  match build.build_checked_project_with_options_jobs(policy, verify_cache, .None, .None, .None, false, .None, false, debug, opt_reuse, .ArchHost, jobs, runtime, exe, cp) {
     .Err(e) => { io.println("FAIL ${rel}\n  compilation failed\n  ${e}")?; return .Ok(0) },
     .Ok(_) => unit
+  }
+  let workers = lc.resolve_jobs(jobs)
+  if workers > 1 && cases.len > 1 {
+    let cmds = List[(String, List[String], List[(String, Option[String])])].build { out =>
+      let mut ci = 0
+      while ci < cases.len {
+        let vars = [
+          ("KEEL_RT_JSON", .Some("1")),
+          ("KEEL_RT_JSON_BACKTRACE", .Some("1")),
+          ("KEEL_RT_ENTRY", .Some(cases[ci].tc_symbol))
+        ]
+        out.push((exe, [], vars))
+        ci = ci + 1
+      }
+    }
+    let outcomes = lc.run_parallel_commands(cmds, workers)?
+    let mut count = 0
+    let mut i = 0
+    while i < cases.len {
+      let (_, stdout, stderr) = outcomes[i]
+      count = count + show_case(rel, cases[i], parse_native_outcome(cases[i], stdout, stderr))?
+      i = i + 1
+    }
+    return .Ok(count)
   }
   let mut count = 0
   let mut i = 0
@@ -221,9 +251,9 @@ fn run_wasm_suite(rel: String, cp: checker.CheckedProject, cases: List[tc.TestCa
   .Ok(count)
 }
 
-pub fn run_tests_with_reuse(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
+pub fn run_tests_with_jobs(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
     filter: Option[String], only_unit: Bool, only_integration: Bool, debug: Bool, opt_reuse: Bool,
-    policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut, Async} {
+    jobs: Option[Int], policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut, Async} {
   let files = discover_test_files(ws, path.join(ws, a.load(ws)?.src_dir))?
   let mut success = 0
   let mut failed = 0
@@ -244,7 +274,7 @@ pub fn run_tests_with_reuse(ws: String, resolved: Option[rg.ResolvedGraph], engi
     let cp = checked.copy(cp_entry_symbol = selected[0].tc_symbol)
     let result = if engine == "--eval" { await run_eval_suite(rel, cp, selected) }
                  else if engine == "--wasm" { run_wasm_suite(rel, cp, selected) }
-                 else { run_native_suite(rel, cp, selected, debug, opt_reuse, policy, verify_cache, runtime) }
+                 else { run_native_suite(rel, cp, selected, debug, opt_reuse, jobs, policy, verify_cache, runtime) }
     match result {
       .Ok(n) => { success = success + n; failed = failed + selected.len - n },
       .Err(e) => { io.println("FAIL ${rel}\n  ${e}")?; failed = failed + 1 }
@@ -254,6 +284,11 @@ pub fn run_tests_with_reuse(ws: String, resolved: Option[rg.ResolvedGraph], engi
   io.println("test result: ${status}. ${success} passed; ${failed} failed; ${filtered} filtered out")?
   .Ok(if failed == 0 { 0 } else { 1 })
 }
+
+pub fn run_tests_with_reuse(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
+    filter: Option[String], only_unit: Bool, only_integration: Bool, debug: Bool, opt_reuse: Bool,
+    policy: bc.Policy, verify_cache: Bool, runtime: String) -> Result[Int, String] / {IO, Mut, Async} =
+  await run_tests_with_jobs(ws, resolved, engine, filter, only_unit, only_integration, debug, opt_reuse, .None, policy, verify_cache, runtime)
 
 pub fn run_tests(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
     filter: Option[String], only_unit: Bool, only_integration: Bool, debug: Bool,

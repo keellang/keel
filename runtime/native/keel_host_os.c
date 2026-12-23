@@ -32,10 +32,13 @@ extern char **environ;
 
 #define KEEL_MAX_PROC_OUTPUT (16u * 1024u * 1024u)
 
-/* io.run_with control override (INV-064): `(KEEL_HOST_INHERIT_STDIN, Some("1"))`
-   hands the child this process's own stdin instead of a captured pipe fed from
-   `input`. It is consumed by the host and never reaches the child environment. */
+/* io.run_with control overrides (INV-064, INV-085):
+   - `(KEEL_HOST_INHERIT_STDIN, Some("1"))` hands the child this process's stdin.
+   - `(KEEL_HOST_INHERIT_STDIO, Some("1"))` hands the child stdin, stdout, and
+     stderr directly with no capture pipes (required for interactive servers such
+     as `keel lsp`). Both are consumed by the host and never enter child env. */
 #define KEEL_HOST_INHERIT_STDIN "KEEL_HOST_INHERIT_STDIN"
+#define KEEL_HOST_INHERIT_STDIO "KEEL_HOST_INHERIT_STDIO"
 
 static bool is_reserved_env_name(const char *s, size_t len) {
     if (len < 8) return false;
@@ -498,6 +501,7 @@ typedef struct {
     size_t input_len;
     int64_t timeout_ms;
     bool inherit_stdin;
+    bool inherit_stdio;
     KeelStrBuf output[2];
     int64_t code;
 } Process;
@@ -550,6 +554,13 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
                 !memcmp(key->data, KEEL_HOST_INHERIT_STDIN, key->len)) {
                 if (!optional_string(pair->items[1], &val)) return "io error";
                 p->inherit_stdin = val && val->len == 1 && val->data[0] == '1';
+                continue;
+            }
+            if (key->len == sizeof(KEEL_HOST_INHERIT_STDIO) - 1 &&
+                !memcmp(key->data, KEEL_HOST_INHERIT_STDIO, key->len)) {
+                if (!optional_string(pair->items[1], &val)) return "io error";
+                p->inherit_stdio = val && val->len == 1 && val->data[0] == '1';
+                if (p->inherit_stdio) p->inherit_stdin = true;
                 continue;
             }
             if (!key->len || has_nul_str(key) || strchr(key->data, '=') ||
@@ -757,7 +768,7 @@ static const char *run_process(Process *p) {
     int child[4] = {-1, -1, -1, -1}, parent[4] = {-1, -1, -1, -1};
     for (int i = 0; i < 4; i++) {
         int pair[2];
-        if (i == 0 && p->inherit_stdin) continue; /* child keeps our fd 0 */
+        if ((i == 0 && p->inherit_stdin) || (i < 3 && p->inherit_stdio)) continue; /* child keeps our fd */
         if (pipe(pair)) goto done;
         child[i] = pair[i != 0];
         parent[i] = pair[i == 0];
@@ -768,6 +779,7 @@ static const char *run_process(Process *p) {
     bool direct = strchr(p->argv[0], '/') != NULL;
     char *empty_env[] = { NULL };
     char **env = p->env.entries ? p->env.entries : empty_env;
+    if (p->inherit_stdio) { fflush(stdout); fflush(stderr); }
     int64_t start = monotonic_ns();
     pid_t pid = fork();
     if (pid < 0) goto done;
@@ -781,7 +793,7 @@ static const char *run_process(Process *p) {
             e = errno;
             goto failed;
         }
-        for (int i = p->inherit_stdin ? 1 : 0; i < 3; i++) {
+        for (int i = p->inherit_stdio ? 3 : (p->inherit_stdin ? 1 : 0); i < 3; i++) {
             if (dup2(child[i], i) < 0) { e = errno; goto failed; }
         }
         for (size_t i = 0; i < count; i++) {
@@ -986,20 +998,22 @@ static const char *run_process(Process *p) {
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
         goto done;
     for (int i = 0; i < 3; i++) {
-        if (i == 0 && p->inherit_stdin) {
-            /* Duplicate (inheritable) our own stdin; fall back to an empty pipe
-               when this process has no usable stdin. */
-            HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-            if (in && in != INVALID_HANDLE_VALUE &&
-                DuplicateHandle(GetCurrentProcess(), in, GetCurrentProcess(), &child[0], 0, TRUE,
+        if ((i == 0 && p->inherit_stdin) || p->inherit_stdio) {
+            DWORD std_id = i == 0 ? STD_INPUT_HANDLE : (i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+            HANDLE h = GetStdHandle(std_id);
+            if (h && h != INVALID_HANDLE_VALUE &&
+                DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &child[i], 0, TRUE,
                                 DUPLICATE_SAME_ACCESS)) continue;
-            p->inherit_stdin = false;
-            p->input = NULL;
-            p->input_len = 0;
+            if (i == 0) {
+                p->inherit_stdin = false;
+                p->input = NULL;
+                p->input_len = 0;
+            }
         }
         if (!CreatePipe(i ? &parent[i] : &child[i], i ? &child[i] : &parent[i], &sa, 0) ||
             !SetHandleInformation(parent[i], HANDLE_FLAG_INHERIT, 0)) goto done;
     }
+    if (p->inherit_stdio) { fflush(stdout); fflush(stderr); }
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = child[0];
@@ -1024,7 +1038,7 @@ static const char *run_process(Process *p) {
     for (int i = 0; i < 3; i++) {
         CloseHandle(child[i]);
         child[i] = NULL;
-        if (i == 0 && p->inherit_stdin) continue; /* no pump: the child owns the handle */
+        if ((i == 0 && p->inherit_stdin) || (p->inherit_stdio && !parent[i])) continue; /* child owns the handle */
         workers[i].pipe = parent[i];
         if (i) workers[i].output = &p->output[i - 1];
         else { workers[i].input = p->input; workers[i].len = p->input_len; }

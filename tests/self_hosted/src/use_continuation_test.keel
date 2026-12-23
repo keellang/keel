@@ -1,0 +1,281 @@
+import package keel_compiler module support.diag
+import package keel_compiler module syntax.ast
+import package keel_compiler module syntax.parser
+import package keel_compiler module syntax.desugar
+import package keel_compiler module ir.ir_source
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn contains_sub(haystack: String, needle: String) -> Bool / {} {
+  let hb = haystack.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn first_fn_body_stmts(file: ast.File) -> Result[List[ast.Stmt], String] / {} {
+  if file.f_decls.len == 0 { return .Err("expected at least one declaration") }
+  match file.f_decls[0] {
+    .DFn(decl) => match decl.fn_body.node {
+      .EBlock(stmts) => .Ok(stmts),
+      _ => .Err("expected block body")
+    },
+    _ => .Err("expected function declaration")
+  }
+}
+
+fn eval_source(name: String, src: String) -> Result[String, String] / {IO, Mut, Async} {
+  let verified = match ir_source.lower(name, src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("lower failed for ${name}: ${e}")
+  }
+  let res = await ir_eval.eval_program(verified)
+  match res.result {
+    .Ok(v) => .Ok(ev.show_value(v)),
+    .Err(_) => .Err("eval trapped for ${name}")
+  }
+}
+
+pub fn test_use_rhs_rejects_trailing_block() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Unparenthesized trailing block on `use <-` RHS must fail parse cleanly
+  // instead of silently appending a second callback.
+  match parser.parse_file("bad_use_tb1.keel", "fn f() {\n  use r <- x.build { out => out }\n  r\n}\n") {
+    .Err(d) => {
+      if d.code != "E_PARSE" || !contains_sub(d.message, "trailing block") {
+        return .Err("unexpected error for field trailing block: ${d.code}: ${d.message}")
+      }
+    },
+    .Ok(_) => return .Err("expected E_PARSE for `use r <- x.build { ... }`")
+  }
+
+  match parser.parse_file("bad_use_tb2.keel", "fn f() {\n  use r <- g(1) { a => a + 1 }\n  r\n}\n") {
+    .Err(d) => {
+      if d.code != "E_PARSE" || !contains_sub(d.message, "trailing block") {
+        return .Err("unexpected error for call trailing block: ${d.code}: ${d.message}")
+      }
+    },
+    .Ok(_) => return .Err("expected E_PARSE for `use r <- g(1) { ... }`")
+  }
+
+  // Parenthesized trailing block on `use <-` RHS must fail desugar cleanly.
+  let paren_parsed = match parser.parse_file("bad_use_tb3.keel", "fn f() {\n  use r <- (g(1) { a => a + 1 })\n  r\n}\n") {
+    .Ok(f) => f,
+    .Err(d) => return .Err("parenthesized trailing block failed parse unexpectedly: ${d.code}: ${d.message}")
+  }
+  match desugar.desugar_file(paren_parsed) {
+    .Err(d) => {
+      if d.code != "E_DESUGAR" || !contains_sub(d.message, "trailing block") {
+        return .Err("unexpected error for parenthesized trailing block: ${d.code}: ${d.message}")
+      }
+    },
+    .Ok(_) => return .Err("expected E_DESUGAR for `use r <- (g(1) { ... })`")
+  }
+
+  // Piped parenthesized trailing block on `use <-` RHS must also fail desugar.
+  let pipe_paren_parsed = match parser.parse_file("bad_use_tb4.keel", "fn f() {\n  use r <- 1 |> (g(2) { a => a + 1 })\n  r\n}\n") {
+    .Ok(f) => f,
+    .Err(d) => return .Err("piped parenthesized trailing block failed parse unexpectedly: ${d.code}: ${d.message}")
+  }
+  match desugar.desugar_file(pipe_paren_parsed) {
+    .Err(d) => {
+      if d.code != "E_DESUGAR" || !contains_sub(d.message, "trailing block") {
+        return .Err("unexpected error for piped parenthesized trailing block: ${d.code}: ${d.message}")
+      }
+    },
+    .Ok(_) => return .Err("expected E_DESUGAR for `use r <- 1 |> (g(2) { ... })`")
+  }
+
+  // Non-call RHS (`1`, `acquire()?`) remains rejected with E_DESUGAR.
+  let non_call = match parser.parse_file("bad_use_nc.keel", "fn f() {\n  use r <- acquire()?\n  r\n}\n") {
+    .Ok(f) => f,
+    .Err(d) => return .Err("unexpected parse error for try RHS: ${d.code}: ${d.message}")
+  }
+  match desugar.desugar_file(non_call) {
+    .Err(d) if d.code == "E_DESUGAR" => unit,
+    _ => return .Err("expected E_DESUGAR for `use r <- acquire()?`")
+  }
+
+  // Trailing block nested inside call arguments MUST still work.
+  let nested_arg_src = "fn apply_list(xs: List[Int], f: fn(Int) -> Int / {}) -> Int / {} = f(xs.len)\nfn main() -> Int / {} {\n  use n <- apply_list(List[Int].build { out => out.push(10); out.push(20) })\n  n * 21\n}\n"
+  let nested_val = await eval_source("use_nested_tb_arg.keel", nested_arg_src)?
+  if nested_val != "42" { return .Err("expected 42 for nested trailing-block arg, got ${nested_val}") }
+
+  // A block expression on the NEXT line after `use <-` (with or without a comment) MUST still parse as the tail.
+  let next_line_block_src = "fn with_val(n: Int, f: fn(Int) -> Int / {}) -> Int / {} = f(n + 1)\nfn main() -> Int / {} {\n  use x <- with_val(40) // comment before block tail\n  {\n    let y = x + 1\n    y\n  }\n}\n"
+  let block_val = await eval_source("use_next_line_block.keel", next_line_block_src)?
+  if block_val != "42" { return .Err("expected 42 for next-line block tail, got ${block_val}") }
+
+  // Multiline call on `use <-` RHS MUST still work, while a trailing `{` on the closing `)` line MUST fail parse.
+  let multi_ok_src = "fn combine(a: Int, b: Int, f: fn(Int) -> Int / {}) -> Int / {} = f(a + b)\nfn main() -> Int / {} {\n  use x <- combine(\n    20,\n    22\n  )\n  x\n}\n"
+  let multi_val = await eval_source("use_multiline_call.keel", multi_ok_src)?
+  if multi_val != "42" { return .Err("expected 42 for multiline call RHS, got ${multi_val}") }
+
+  match parser.parse_file("bad_use_multiline_tb.keel", "fn f() {\n  use x <- combine(\n    1,\n    2\n  ) { a => a }\n  x\n}\n") {
+    .Err(d) => {
+      if d.code != "E_PARSE" || !contains_sub(d.message, "trailing block") {
+        return .Err("unexpected error for multiline trailing block: ${d.code}: ${d.message}")
+      }
+    },
+    .Ok(_) => return .Err("expected E_PARSE for multiline `use x <- combine(...) { ... }`")
+  }
+
+  // Pipe RHS (`a |> f(b)`) lowers to ECall and composes with `use <-`.
+  let pipe_src = "fn add_with(a: Int, b: Int, f: fn(Int) -> Int / {}) -> Int / {} = f(a + b)\nfn main() -> Int / {} {\n  use x <- 20 |> add_with(22)\n  x\n}\n"
+  let pipe_val = await eval_source("use_pipe_rhs.keel", pipe_src)?
+  if pipe_val != "42" { return .Err("expected 42 for piped use RHS, got ${pipe_val}") }
+
+  .Ok(unit)
+}
+
+pub fn test_use_desugar_span_non_expr_tail() -> Result[Unit, String] / {} {
+  // Tail ending in `let` statement must extend the desugared span past the `use` line.
+  let let_src = "fn f() {\n  use x <- g(1)\n  let y = x + 1\n}\n"
+  let parsed_let = match parser.parse_file("span_let.keel", let_src) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let desugared_let = match desugar.desugar_file(parsed_let) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let stmts_let = first_fn_body_stmts(desugared_let)?
+  if stmts_let.len != 1 { return .Err("expected 1 desugared statement for let tail") }
+  match stmts_let[0] {
+    .SExpr(call_e) => {
+      let expected_end = let_src.bytes().len - 3 // before "\n}\n"
+      if call_e.at.stop != expected_end {
+        return .Err("let-tail desugared span mismatch: stop=${call_e.at.stop}, expected=${expected_end}")
+      }
+    },
+    _ => return .Err("expected desugared SExpr for let tail")
+  }
+
+  // Tail ending in `defer` statement must extend the desugared span through the defer block.
+  let defer_src = "fn f() {\n  use x <- g(1)\n  defer { ignore(x) }\n}\n"
+  let parsed_defer = match parser.parse_file("span_defer.keel", defer_src) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let desugared_defer = match desugar.desugar_file(parsed_defer) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let stmts_defer = first_fn_body_stmts(desugared_defer)?
+  if stmts_defer.len != 1 { return .Err("expected 1 desugared statement for defer tail") }
+  match stmts_defer[0] {
+    .SExpr(call_e) => {
+      let expected_end = defer_src.bytes().len - 3
+      if call_e.at.stop != expected_end {
+        return .Err("defer-tail desugared span mismatch: stop=${call_e.at.stop}, expected=${expected_end}")
+      }
+    },
+    _ => return .Err("expected desugared SExpr for defer tail")
+  }
+
+  // Tail ending in local `fn` must extend the desugared span through the local fn.
+  let lfn_src = "fn f() {\n  use x <- g(1)\n  fn helper() -> Int = x\n}\n"
+  let parsed_lfn = match parser.parse_file("span_lfn.keel", lfn_src) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let desugared_lfn = match desugar.desugar_file(parsed_lfn) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let stmts_lfn = first_fn_body_stmts(desugared_lfn)?
+  if stmts_lfn.len != 1 { return .Err("expected 1 desugared statement for local-fn tail") }
+  match stmts_lfn[0] {
+    .SExpr(call_e) => {
+      let expected_end = lfn_src.bytes().len - 3
+      if call_e.at.stop != expected_end {
+        return .Err("local-fn-tail desugared span mismatch: stop=${call_e.at.stop}, expected=${expected_end}")
+      }
+    },
+    _ => return .Err("expected desugared SExpr for local-fn tail")
+  }
+
+  // Empty tail after `use <-` remains valid and keeps the `use` line span.
+  let empty_src = "fn f() {\n  use x <- g(1)\n}\n"
+  let parsed_empty = match parser.parse_file("span_empty.keel", empty_src) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let desugared_empty = match desugar.desugar_file(parsed_empty) {
+    .Ok(f) => f, .Err(d) => return .Err(d.message)
+  }
+  let stmts_empty = first_fn_body_stmts(desugared_empty)?
+  if stmts_empty.len != 1 { return .Err("expected 1 desugared statement for empty tail") }
+
+  .Ok(unit)
+}
+
+pub fn test_use_control_flow_and_wildcard_matrix() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Nested wildcard `use _ <-` preserves 1-arg arity.
+  let wild_src = "fn feed(v: Int, f: fn(Int) -> Int / {}) -> Int / {} = f(v)\nfn main() -> Int / {} {\n  use _ <- feed(1)\n  use _ <- feed(2)\n  use x <- feed(42)\n  x\n}\n"
+  let wild_val = await eval_source("use_wildcard.keel", wild_src)?
+  if wild_val != "42" { return .Err("expected 42 for wildcard use, got ${wild_val}") }
+
+  // `break` and `continue` inside `use <-` cannot target an enclosing loop (`in_loop = false`).
+  let bad_break = "fn run(f: scoped fn(Int) -> Unit / {}) -> Unit / {} = f(1)\nfn main() -> Int / {} {\n  while true {\n    use _ <- run()\n    break\n  }\n  0\n}\n"
+  match ir_source.check("use_break.keel", bad_break) {
+    .Err(d) if d.code == "E_CONTROL" => unit,
+    _ => return .Err("expected E_CONTROL for `break` inside `use <-`")
+  }
+
+  let bad_cont = "fn run(f: scoped fn(Int) -> Unit / {}) -> Unit / {} = f(1)\nfn main() -> Int / {} {\n  while true {\n    use _ <- run()\n    continue\n  }\n  0\n}\n"
+  match ir_source.check("use_cont.keel", bad_cont) {
+    .Err(d) if d.code == "E_CONTROL" => unit,
+    _ => return .Err("expected E_CONTROL for `continue` inside `use <-`")
+  }
+
+  // `return` inside `use <-` is local to the generated lambda, not the outer function.
+  let local_ret_src = "fn main() -> Int / {} {\n  let raw = \"abcdef\".bytes()\n  let first = {\n    use s <- raw.with_slice(1..<4)\n    if s.len == 3 { return s.byte_at(0) }\n    0\n  }\n  first + 100\n}\n"
+  let ret_val = await eval_source("use_local_return.keel", local_ret_src)?
+  if ret_val != "198" { return .Err("expected 198 (98 + 100) for local return in use <-, got ${ret_val}") }
+
+  // Postfix `?` inside `use <-` propagates locally to the callback's Result return type.
+  let try_src = "fn check_byte(b: Int) -> Result[Int, String] / {} = if b > 100 { .Ok(b) } else { .Err(\"small\") }\nfn probe(raw: Bytes, start: Int) -> Result[Int, String] / {} {\n  use s <- raw.with_slice(start..<(start + 2))\n  let x = check_byte(s.byte_at(0))?\n  .Ok(x + 1)\n}\nfn main() -> Int / {} {\n  let raw = \"az\".bytes()\n  let a = match probe(raw, 0) { .Err(\"small\") => 10, _ => -1 }\n  let raw2 = \"zz\".bytes()\n  let b = match probe(raw2, 0) { .Ok(123) => 32, _ => -1 }\n  a + b\n}\n"
+  let try_val = await eval_source("use_local_try.keel", try_src)?
+  if try_val != "42" { return .Err("expected 42 for local `?` in use <-, got ${try_val}") }
+
+  // Scoped Law 3 (`E_SCOPED_ASYNC`): `await` while a `use <-` scoped slice is live must fail.
+  let bad_async = "fn step(ch: Channel[Int]) -> Int / Async {\n  let raw = \"abcd\".bytes()\n  use s <- raw.with_slice(0..<2)\n  ignore(await ch.recv())\n  s.byte_at(0)\n}\n"
+  match ir_source.check("use_scoped_async.keel", bad_async) {
+    .Err(d) if d.code == "E_SCOPED_ASYNC" => unit,
+    .Err(d) => return .Err("expected E_SCOPED_ASYNC, got ${d.code}: ${d.message}"),
+    .Ok(_) => return .Err("expected E_SCOPED_ASYNC for await inside use <- with_slice")
+  }
+
+  // Scoped Law 2: escaping a scoped handle bound by `use <-` must fail.
+  let bad_escape = "fn bad() -> fn() -> Int / {} / {} {\n  let raw = \"abcd\".bytes()\n  let mut saved: Option[fn() -> Int / {}] = .None\n  ignore({\n    use s <- raw.with_slice(0..<2)\n    saved = .Some(() => s.byte_at(0))\n  })\n  () => 0\n}\n"
+  match ir_source.check("use_scoped_escape.keel", bad_escape) {
+    .Err(d) if d.code == "E_CAPTURE" || d.code == "E_SCOPE" || d.code == "E_SCOPED_ESCAPE" => unit,
+    .Err(d) => return .Err("expected capture/escape error, got ${d.code}: ${d.message}"),
+    .Ok(_) => return .Err("expected escape error for capturing use <- ByteSlice in escaping closure")
+  }
+
+  .Ok(unit)
+}
+
+pub fn test_use_defer_isolation_and_panic_unwinding() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Nested `use <-` with Mutex.with_lock + LIFO defer + panic recovery:
+  // verifies inner defers run before lock release on normal exit, locks remain
+  // re-acquirable after normal exit, and panic unwinds defers in LIFO order while
+  // poisoning both enclosing mutexes.
+  let lock_src = "fn main() -> Int / {IO, Mut} {\n  let m1 = Mutex[Int].new(1)\n  let m2 = Mutex[Int].new(10)\n  let log = MutList[Int].new()\n  let normal = {\n    use g1 <- m1.with_lock()\n    defer { log.push(2) }\n    use g2 <- m2.with_lock()\n    defer { log.push(1) }\n    g1.set(g1.get() + 1)\n    g2.set(g2.get() + 5)\n    g1.get() + g2.get()\n  }\n  let reacquired = {\n    use g1 <- m1.with_lock()\n    use g2 <- m2.with_lock()\n    g1.get() + g2.get()\n  }\n  let caught = recover {\n    use g1 <- m1.with_lock()\n    defer { log.push(4) }\n    use g2 <- m2.with_lock()\n    defer { log.push(3) }\n    g1.set(g1.get() + 100)\n    panic(\"boom\")\n    g2.get()\n  }\n  let panicked = match caught { .Err(f) if f.primary == \"boom\" => 1, _ => 0 }\n  let poisoned1 = match recover { use g <- m1.with_lock(); g.get() } { .Err(f) if f.primary == \"mutex poisoned\" => 1, _ => 0 }\n  let poisoned2 = match recover { use g <- m2.with_lock(); g.get() } { .Err(f) if f.primary == \"mutex poisoned\" => 1, _ => 0 }\n  let order_ok = if log.len == 4 && log[0] == 1 && log[1] == 2 && log[2] == 3 && log[3] == 4 { 1 } else { 0 }\n  if normal == 17 && reacquired == 17 && panicked == 1 && poisoned1 == 1 && poisoned2 == 1 && order_ok == 1 { 42 } else { -1 }\n}\n"
+  let lock_val = await eval_source("use_defer_locks.keel", lock_src)?
+  if lock_val != "42" { return .Err("expected 42 for nested use <- lock/defer/panic test, got ${lock_val}") }
+
+  // Native execution parity check on nested `use <-` with `with_slice` inside `Bytes.build`.
+  let data = Bytes.from_string("keel-use-continuation")
+  let built = Bytes.build { out =>
+    use s1 <- data.with_slice(0..<4)
+    use s2 <- data.with_slice(5..<8)
+    out.push_slice(s1)
+    out.push_byte(45)
+    out.push_slice(s2)
+  }
+  match built.to_string() {
+    .Ok("keel-use") => .Ok(unit),
+    .Ok(other) => .Err("expected 'keel-use', got '${other}'"),
+    .Err(e) => .Err("invalid UTF-8: ${e}")
+  }
+}
