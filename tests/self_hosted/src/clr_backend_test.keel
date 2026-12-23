@@ -566,3 +566,235 @@ pub fn test_clr_wave3_unbox_regressions() -> Result[Unit, String] / {IO, Async, 
   }
   .Ok(unit)
 }
+
+pub fn test_clr_wave4_opt_and_concurrency_regressions() -> Result[Unit, String] / {IO, Async, Mut} {
+  if !clr_available() {
+    if clr_required() { return .Err("KEEL_REQUIRE_CLR=1 but dotnet/ilasm/csc/runtime unavailable") }
+    return .Ok(unit)
+  }
+  // 1. ldc.r8 vs F64FromBits (-0.0 / NaN / Inf / finite), immutable SIGMA + reentrant localloc mux,
+  //    owned FastListI64 OOB vs escaped alias iterator invalidation, ByteBufPushLit/PushI64 UTF-8,
+  //    and unboxed Vector128 I64x2/F64x2 SIMD parity.
+  let src_opt = [
+    "const SIG2: List[List[Int]] = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]]",
+    "const LUT1: List[Int] = [11, 22, 33, 44]",
+    "class CursorW4(src: Bytes, mut pos: Int, mut scale: Float)",
+    "fn pick4(i: Int, a0: Int, a1: Int, a2: Int, a3: Int) -> Int = match i {",
+    "  0 => a0, 1 => a1, 2 => a2, _ => a3",
+    "}",
+    "fn rec_mux(depth: Int, seed: Int) -> Int {",
+    "  let m0 = seed + 1; let m1 = seed + 2; let m2 = seed + 3; let m3 = seed + 4",
+    "  let mut acc = 0",
+    "  let mut r = 0",
+    "  while r < 3 {",
+    "    let row = SIG2[r % 3]",
+    "    let s0 = row[0]; let s1 = row[1]; let s2 = row[2]; let s3 = row[3]",
+    "    let a = pick4(s0, m0, m1, m2, m3)",
+    "    let b = pick4(s1, m0, m1, m2, m3)",
+    "    let c = pick4(s2, m0, m1, m2, m3)",
+    "    let d = pick4(s3, m0, m1, m2, m3)",
+    "    acc = acc.wrapping_add(a).wrapping_add(b * 3).wrapping_add(c * 5).wrapping_add(d * 7)",
+    "    r = r + 1",
+    "  }",
+    "  let sub = if depth > 0 { rec_mux(depth - 1, seed + 100) } else { 0 }",
+    "  let hi32 = 1 << 32",
+    "  acc.wrapping_add(sub).wrapping_add(pick4(-1, m0, m1, m2, m3)).wrapping_add(pick4(hi32, m0, m1, m2, m3)).wrapping_add(LUT1[depth % 4])",
+    "}",
+    "fn float_bits_check() -> (Int, Int, Int, Int, Int, Bool) {",
+    "  let nz = -0.0",
+    "  let pz = 0.0",
+    "  let fin = 1.5 + 0.25",
+    "  let pinf = 1.0 / 0.0",
+    "  let ninf = -1.0 / 0.0",
+    "  let nan = 0.0 / 0.0",
+    "  (nz.to_bits(), pz.to_bits(), fin.to_bits(), pinf.to_bits(), ninf.to_bits(), !(nan == nan))",
+    "}",
+    "fn owned_vs_escaped_mutlist() -> (Int, String, String, String, String) / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  let mut i = 0",
+    "  while i < 16 { xs.push(i * 10); i = i + 1 }",
+    "  xs.set(3, 999)",
+    "  let popped = match xs.pop() { .Some(v) => v, .None => -1 }",
+    "  let g_ok = match xs.get(3) { .Some(v) => v, .None => -1 }",
+    "  let g_oob = match xs.get(1 << 32) { .Some(v) => v, .None => -7 }",
+    "  let snap = xs.snapshot()",
+    "  let e_neg = match recover { xs[-1] } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  let e_hi32 = match recover { xs[1 << 32] } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  let e_set_hi = match recover { xs.set(1 << 32, 1); 0 } { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  // Escaped alias MutList must still increment Version and fail concurrent iteration mutation.",
+    "  let aliased = MutList[Int].new()",
+    "  aliased.push(1); aliased.push(2); aliased.push(3)",
+    "  let alias_ref = aliased",
+    "  let e_iter = match recover { aliased.for_each(_ => { alias_ref.set(0, 99) }); 0 } {",
+    "    .Err(f) => f.primary, .Ok(_) => \"ok\"",
+    "  }",
+    "  (xs[0] + xs[3] + popped + g_ok + g_oob + snap.len + xs.len, e_neg, e_hi32, e_set_hi, e_iter)",
+    "}",
+    "fn bytebuf_and_cursor() -> (String, Int, Int) / Mut {",
+    "  let min_i = -9223372036854775807 - 1",
+    "  let raw = Bytes.build { b =>",
+    "    b.push_string(\"hello:\")",
+    "    b.push_string(\"雪🚀αβ\")",
+    "    b.push_string(\":\")",
+    "    b.push_string((-12345).to_string())",
+    "    b.push_string(\":\")",
+    "    b.push_string(min_i.to_string())",
+    "  }",
+    "  let c = CursorW4(raw, 0, 1.5)",
+    "  let mut acc = 0",
+    "  while c.pos < c.src.len {",
+    "    acc = acc.wrapping_add(c.src.byte_at(c.pos))",
+    "    c.pos = c.pos + 1",
+    "    c.scale = c.scale + 0.25",
+    "  }",
+    "  let txt = match raw.to_string() { .Ok(s) => s, .Err(e) => e }",
+    "  (txt, acc + c.pos, c.scale.to_bits())",
+    "}",
+    "fn simd_w4_kernel(seed: Int) -> (Int, Int, Int, Bool) {",
+    "  let mut iv = I64x2.from_lanes(seed, -9223372036854775807 - 1)",
+    "  let step = I64x2.from_lanes(7, -1)",
+    "  let mut fv = F64x2.from_lanes(-0.0, 4.0)",
+    "  let mul = F64x2.from_lanes(1.5, 0.5)",
+    "  let add = F64x2.from_lanes(0.25, -0.125)",
+    "  let mut r = 0",
+    "  while r < 8 {",
+    "    iv = iv.add(step).sub(I64x2.splat(r)).xor(I64x2.from_lanes(r, r * 3 + 1))",
+    "    fv = fv.mul(mul).add(add)",
+    "    r = r + 1",
+    "  }",
+    "  let sh = iv.shl(65).xor(iv.shr(66)).xor(iv.ushr(67)).neg().not()",
+    "  let mask = sh.gt_mask(I64x2.splat(0))",
+    "  let sel = mask.bitselect(sh, iv).replace(1, 42)",
+    "  let f_ops = F64x2.from_lanes(9.0, -0.0).sqrt().neg().abs()",
+    "  let f_mm = F64x2.from_lanes(-0.0, 0.0 / 0.0).min(F64x2.from_lanes(0.0, 1.0))",
+    "  let f_mx = F64x2.from_lanes(-0.0, 2.0).max(F64x2.from_lanes(0.0, 1.0))",
+    "  let f_cmp = f_ops.ge_mask(F64x2.splat(0.0))",
+    "  let fb = fv.to_bits()",
+    "  let rt_ok = (F64x2.from_bits(fb) == fv) && (F64x2.from_lanes(-0.0, 0.0) == F64x2.from_lanes(0.0, -0.0))",
+    "  let bs = sel.to_bytes()",
+    "  let ld = I64x2.load_bytes(bs, 0)",
+    "  (sel.wrapping_sum() ^ ld.extract(0) ^ ld.extract(1) ^ f_cmp.wrapping_sum(),",
+    "   f_mm.to_bits().extract(0) ^ f_mm.to_bits().extract(1) ^ f_mx.to_bits().extract(0),",
+    "   f_ops.sum().to_bits() ^ fb.extract(0) ^ fb.extract(1),",
+    "   rt_ok && (ld == sel))",
+    "}",
+    "fn main() -> (Int, Int, Int, Int, Int, Int, Bool, Int, String, String, String, String, String, Int, Int, Int, Int, Int, Bool) / Mut {",
+    "  let rm = rec_mux(3, 17)",
+    "  let (f0, f1, f2, f3, f4, f5) = float_bits_check()",
+    "  let (ol, e1, e2, e3, e4) = owned_vs_escaped_mutlist()",
+    "  let (bt, bp, bs) = bytebuf_and_cursor()",
+    "  let (s0, s1, s2, s3) = simd_w4_kernel(12345)",
+    "  (rm, f0, f1, f2, f3, f4, f5, ol, e1, e2, e3, e4, bt, bp, bs, s0, s1, s2, s3)",
+    "}"
+  ].join("\n")
+  let v_opt = ir_source.lower("clr_wave4_opt.keel", src_opt)?
+  let il_opt = clr_compile.emit_il(v_opt)?
+  clr_compile.validate_il(il_opt)?
+  if !contains(il_opt, "aggressiveinlining") { return .Err("CLR Wave 4 IL missing aggressiveinlining") }
+  if !contains(il_opt, "ldc.r8 float64(") { return .Err("CLR Wave 4 IL missing direct ldc.r8") }
+  if !contains(il_opt, "F64FromBits") { return .Err("CLR Wave 4 IL must retain F64FromBits for -0.0/NaN") }
+  if !contains(il_opt, "CTBL2_") { return .Err("CLR Wave 4 IL missing immutable CTBL2_ table") }
+  if !contains(il_opt, "localloc") { return .Err("CLR Wave 4 IL missing stack localloc vmux") }
+  if !contains(il_opt, "FastListI64New") { return .Err("CLR Wave 4 IL missing owned FastListI64New") }
+  if !contains(il_opt, "ByteBufPushLit") || !contains(il_opt, "ByteBufPushI64") {
+    return .Err("CLR Wave 4 IL missing ByteBufPushLit / ByteBufPushI64")
+  }
+  if !contains(il_opt, "SimdI64x2Add") || !contains(il_opt, "SimdF64x2Mul") {
+    return .Err("CLR Wave 4 IL missing unboxed Vector128 SIMD helpers")
+  }
+  if contains(il_opt, "SimdOpBoxed") {
+    return .Err("CLR Wave 4 IL should not emit SimdOpBoxed for pure I64x2/F64x2 kernel")
+  }
+  let want_opt = await eval_observe_text(v_opt)
+  let (c1, out1, err1) = run_clr_capture(v_opt)?
+  if c1 != 0 || normalize_lf(out1) != want_opt {
+    return .Err("CLR Wave 4 opt parity mismatch: exit=${c1}\nwant:\n${want_opt}\ngot:\n${out1}\nstderr:\n${err1}")
+  }
+
+  // 2. Multi-core par.map / par.reduce parity (len >= 32) + struct QueueItem/Fiber[] FIFO + with_lock fast path.
+  let src_par = [
+    "fn work(x: Int) -> Int {",
+    "  let mut z = x.wrapping_add(-7046029254386353131)",
+    "  z = (z ^ (z >>> 30)).wrapping_mul(-4658895280553007687)",
+    "  z ^ (z >>> 31)",
+    "}",
+    "fn main() -> (Int, Option[Int], Int, Bool, Int) / {Async, Mut} {",
+    "  let xs = List[Int].build { b => let mut i = 0; while i < 96 { b.push(i + 1); i = i + 1 } }",
+    "  let ys = par.map(xs, x => work(x))",
+    "  let red = par.reduce(ys, (a, b) => a.wrapping_mul(31).wrapping_add(b))",
+    "  let ch = Channel[Int].new()",
+    "  let mu = Mutex[Int].new(0)",
+    "  let p1 = await async.spawn {",
+    "    let mut i = 0",
+    "    while i < 20 { await ch.send(i * 2); i = i + 1 }",
+    "    ch.close()",
+    "  }",
+    "  let c1 = await async.spawn {",
+    "    let mut ord = 0",
+    "    let mut run = true",
+    "    while run {",
+    "      match await ch.recv() {",
+    "        .Some(v) => {",
+    "          ord = ord.wrapping_mul(131).wrapping_add(v)",
+    "          mu.with_lock { g => g.set(g.get() + 1) }",
+    "        },",
+    "        .None => run = false",
+    "      }",
+    "    }",
+    "    ord",
+    "  }",
+    "  ignore(await p1.join())",
+    "  let ord = match await c1.join() { .Ok(v) => v, .Err(f) => panic(f.primary) }",
+    "  let m2 = Mutex[Int].new(5)",
+    "  ignore(recover { m2.with_lock { g => g.set(7); panic(\"poison_fast\") } })",
+    "  let pois = match recover { m2.with_lock { g => g.get() } } {",
+    "    .Err(f) => f.primary == \"mutex poisoned\", .Ok(_) => false",
+    "  }",
+    "  (ys[0] ^ ys[95], red, ord, pois, mu.with_lock { g => g.get() })",
+    "}"
+  ].join("\n")
+  let v_par = ir_source.lower("clr_wave4_par.keel", src_par)?
+  let want_par = await eval_observe_text(v_par)
+  let (c2, out2, err2) = run_clr_capture(v_par)?
+  if c2 != 0 || normalize_lf(out2) != want_par {
+    return .Err("CLR Wave 4 par/sched parity mismatch: exit=${c2}\nwant:\n${want_par}\ngot:\n${out2}\nstderr:\n${err2}")
+  }
+
+  // 3. Loopback async TCP sockets (listen/accept/connect/read/write/nodelay/addrs/close) + sleep_ms + cancel.
+  let src_net = [
+    "fn main() -> (String, Bool, Bool, Bool) / {IO, Async, Mut} {",
+    "  let lh = match await net.tcp_listen(\"127.0.0.1\", 0) { .Ok(h) => h, .Err(e) => panic(e) }",
+    "  let (lip, port) = match net.local_addr(lh) { .Ok(a) => a, .Err(e) => panic(e) }",
+    "  let srv = await async.spawn {",
+    "    let (sh, _, _) = match await net.tcp_accept(lh) { .Ok(v) => v, .Err(e) => panic(e) }",
+    "    ignore(net.tcp_set_nodelay(sh, true))",
+    "    let req = match await net.tcp_read(sh, 64) { .Ok(b) => b, .Err(e) => panic(e) }",
+    "    ignore(await net.tcp_write(sh, req))",
+    "    ignore(net.shutdown_write(sh))",
+    "    ignore(net.close(sh))",
+    "  }",
+    "  let ch = match await net.tcp_connect(\"127.0.0.1\", port) { .Ok(h) => h, .Err(e) => panic(e) }",
+    "  ignore(net.tcp_set_nodelay(ch, true))",
+    "  let peer_ok = match net.peer_addr(ch) { .Ok((_, pp)) => pp == port, .Err(_) => false }",
+    "  ignore(await net.tcp_write(ch, \"keel-clr-net\".bytes()))",
+    "  let rep = match await net.tcp_read(ch, 64) { .Ok(b) => b, .Err(e) => panic(e) }",
+    "  let rep_s = match rep.to_string() { .Ok(s) => s, .Err(e) => e }",
+    "  ignore(net.close(ch))",
+    "  ignore(await srv.join())",
+    "  let sl_ok = match await net.sleep_ms(1) { .Ok(_) => true, .Err(_) => false }",
+    "  let sleeper = await async.spawn { ignore(await net.sleep_ms(5000)) }",
+    "  sleeper.cancel()",
+    "  let can_ok = match await sleeper.join() { .Err(f) => f.primary == \"cancelled\", .Ok(_) => false }",
+    "  ignore(net.close(lh))",
+    "  (rep_s, lip == \"127.0.0.1\" && peer_ok, sl_ok, can_ok)",
+    "}"
+  ].join("\n")
+  let v_net = ir_source.lower("clr_wave4_net.keel", src_net)?
+  let (c3, out3, err3) = run_clr_capture(v_net)?
+  let got3 = normalize_lf(out3)
+  let want3 = "value: (\"keel-clr-net\", true, true, true)\ntrace: []\n"
+  if c3 != 0 || got3 != want3 {
+    return .Err("CLR Wave 4 net/async mismatch: exit=${c3}\nwant:\n${want3}\ngot:\n${got3}\nstderr:\n${err3}")
+  }
+  .Ok(unit)
+}

@@ -1,0 +1,981 @@
+package keel_compiler version "1.0.0"
+module clr.clr_unbox_opt
+
+import module ir.ir
+import module clr.clr_abi as abi
+import module clr.clr_unbox_ops as uops
+
+// Wave 4 CLR unboxed optimization analyses & CIL emission helpers:
+// 1. Safe IEEE-754 ldc.r8 classification (excludes -0.0, NaNs, infinities)
+// 2. Compile-time immutable constant List[Int] / List[List[Int]] static initonly tables (.cctor)
+// 3. Uniquely-owned non-escaping local MutList[Int] analysis -> FastListI64 (safe version++ elision)
+// 4. Hoisted ClassData ref analysis for repeated FieldGet/FieldSet on class instances
+// 5. Stack-only localloc int64* Mux emitter (replaces per-call heap newarr int64[N])
+
+pub record ConstIntTables(
+  tbl1_vals: Map[String, (Int, List[Int])],
+  tbl2_rows: Map[String, (Int, List[List[Int]], Int)],
+  order1: List[(Int, List[Int])],
+  order2: List[(Int, List[List[Int]])]
+)
+
+pub fn is_safe_ldc_r8_bits(bits: Int) -> Bool / {} {
+  let neg_zero = -9223372036854775807 - 1
+  if bits == neg_zero { return false }
+  let exp_mask = 0x7ff0000000000000
+  (bits & exp_mask) != exp_mask
+}
+
+pub fn collect_const_int_tables(prog: ir.Program, fn_ids: Map[String, Int]) -> ConstIntTables / Mut {
+  let tbl1_m = MutMap[String, (Int, List[Int])].new()
+  let tbl2_m = MutMap[String, (Int, List[List[Int]], Int)].new()
+  let ord1 = MutList[(Int, List[Int])].new()
+  let ord2 = MutList[(Int, List[List[Int]])].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let (cname, init_fn) = prog.consts[ci]
+    match fn_ids.get(init_fn) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        if f.blocks.len == 1 {
+          let b = f.blocks[0]
+          match b.term {
+            .Return(ret_s) => {
+              let int_lits = MutMap[Int, Int].new()
+              let int_lists = MutMap[Int, List[Int]].new()
+              let int_list2 = MutMap[Int, List[List[Int]]].new()
+              let mut ok = true
+              let mut ii = 0
+              while ii < b.code.len && ok {
+                let ins = b.code[ii]
+                match ins.op {
+                  .Lit(.LInt(v)) => ignore(int_lits.insert(ins.dst, v)),
+                  .ListMake if ins.ty == ir.IrTy.TList(.TInt) => {
+                    let row = MutList[Int].new()
+                    let mut ai = 0
+                    while ai < ins.args.len && ok {
+                      match int_lits.get(ins.args[ai]) {
+                        .Some(v) => row.push(v),
+                        .None => { ok = false }
+                      }
+                      ai = ai + 1
+                    }
+                    if ok { ignore(int_lists.insert(ins.dst, row.snapshot())) }
+                  },
+                  .ListMake if ins.ty == ir.IrTy.TList(.TList(.TInt)) => {
+                    let rows = MutList[List[Int]].new()
+                    let mut ai = 0
+                    while ai < ins.args.len && ok {
+                      match int_lists.get(ins.args[ai]) {
+                        .Some(r) => rows.push(r),
+                        .None => { ok = false }
+                      }
+                      ai = ai + 1
+                    }
+                    if ok { ignore(int_list2.insert(ins.dst, rows.snapshot())) }
+                  },
+                  _ => { ok = false }
+                }
+                ii = ii + 1
+              }
+              if ok {
+                match int_list2.get(ret_s) {
+                  .Some(rows) if rows.len > 0 && rows.len <= 256 => {
+                    let mut uni = rows[0].len
+                    let mut ri = 1
+                    while ri < rows.len {
+                      if rows[ri].len != uni { uni = -1 }
+                      ri = ri + 1
+                    }
+                    ignore(tbl2_m.insert(cname, (ci, rows, uni)))
+                    ord2.push((ci, rows))
+                  },
+                  _ => match int_lists.get(ret_s) {
+                    .Some(vals) if vals.len > 0 && vals.len <= 1024 => {
+                      ignore(tbl1_m.insert(cname, (ci, vals)))
+                      ord1.push((ci, vals))
+                    },
+                    _ => unit
+                  }
+                }
+              }
+            },
+            _ => unit
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  ConstIntTables(tbl1_m.snapshot(), tbl2_m.snapshot(), ord1.snapshot(), ord2.snapshot())
+}
+
+pub fn emit_const_table_fields_and_cctor(out: MutList[String], tbls: ConstIntTables) -> Unit / Mut {
+  if tbls.order1.len == 0 && tbls.order2.len == 0 { return unit }
+  let mut i = 0
+  while i < tbls.order1.len {
+    let cid = tbls.order1[i].0
+    out.push("  .field private static initonly int64[] CTBL1_${cid}")
+    i = i + 1
+  }
+  i = 0
+  while i < tbls.order2.len {
+    let cid = tbls.order2[i].0
+    out.push("  .field private static initonly int64[][] CTBL2_${cid}")
+    i = i + 1
+  }
+  out.push("  .method private hidebysig specialname rtspecialname static void .cctor() cil managed {")
+  out.push("    .maxstack 8")
+  i = 0
+  while i < tbls.order1.len {
+    let (cid, vals) = tbls.order1[i]
+    abi.push_i32(out, vals.len)
+    out.push("    newarr [mscorlib]System.Int64")
+    let mut k = 0
+    while k < vals.len {
+      out.push("    dup")
+      abi.push_i32(out, k)
+      abi.push_i64(out, vals[k])
+      out.push("    stelem.i8")
+      k = k + 1
+    }
+    out.push("    stsfld int64[] KeelProgram::CTBL1_${cid}")
+    i = i + 1
+  }
+  i = 0
+  while i < tbls.order2.len {
+    let (cid, rows) = tbls.order2[i]
+    abi.push_i32(out, rows.len)
+    out.push("    newarr int64[]")
+    let mut r = 0
+    while r < rows.len {
+      let row = rows[r]
+      out.push("    dup")
+      abi.push_i32(out, r)
+      abi.push_i32(out, row.len)
+      out.push("    newarr [mscorlib]System.Int64")
+      let mut c = 0
+      while c < row.len {
+        out.push("    dup")
+        abi.push_i32(out, c)
+        abi.push_i64(out, row[c])
+        out.push("    stelem.i8")
+        c = c + 1
+      }
+      out.push("    stelem.ref")
+      r = r + 1
+    }
+    out.push("    stsfld int64[][] KeelProgram::CTBL2_${cid}")
+    i = i + 1
+  }
+  out.push("    ret")
+  out.push("  }")
+}
+
+pub fn find_owned_mut_i64(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  skip_blocks: Map[Int, Bool]
+) -> Map[Int, Bool] / Mut {
+  let cand = MutMap[Int, Bool].new()
+  let escaped = MutMap[Int, Bool].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match ins.op {
+          .CollectionNew if ins.ty == ir.IrTy.TMutList(.TInt) => ignore(cand.insert(ins.dst, true)),
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  let mark_esc: fn(Int) -> Unit / Mut = ssa => {
+    match cand.get(ssa) { .Some(true) => ignore(escaped.insert(ssa, true)), _ => unit }
+  }
+  let mark_list: fn(List[Int]) -> Unit / Mut = xs => {
+    let mut k = 0
+    while k < xs.len { mark_esc(xs[k]); k = k + 1 }
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let ok_recv = match ins.op {
+          .Index if ins.args.len == 2 => match slot_tys.get(ins.args[1]) {
+            .Some(.TInt) => ins.ty == ir.IrTy.TInt,
+            _ => false
+          },
+          .CollectionOp("set") if ins.args.len == 3 =>
+            match (slot_tys.get(ins.args[1]), slot_tys.get(ins.args[2])) {
+              (.Some(.TInt), .Some(.TInt)) => true,
+              _ => false
+            },
+          .CollectionOp("push") if ins.args.len == 2 =>
+            match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false },
+          .CollectionOp("pop") => ins.args.len == 1,
+          .CollectionOp("get") if ins.args.len == 2 =>
+            match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false },
+          .CollectionOp("len") => ins.args.len == 1,
+          .CollectionOp("snapshot") => ins.args.len == 1,
+          .FieldGet("len") => ins.args.len == 1,
+          _ => false
+        }
+        let mut ai = 0
+        while ai < ins.args.len {
+          if !(ok_recv && ai == 0) { mark_esc(ins.args[ai]) }
+          ai = ai + 1
+        }
+        ii = ii + 1
+      }
+      match b.term {
+        .Goto(e) => mark_list(e.args),
+        .Branch(c, y, n) => { mark_esc(c); mark_list(y.args); mark_list(n.args) },
+        .SwitchTag(v, cs, fb) => {
+          mark_esc(v)
+          let mut ci = 0
+          while ci < cs.len { mark_list(cs[ci].1.args); ci = ci + 1 }
+          mark_list(fb.args)
+        },
+        .Return(v) => mark_esc(v),
+        .TailSelf(xs) => mark_list(xs),
+        .Unreachable => unit
+      }
+    }
+    bi = bi + 1
+  }
+  let out = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let dst = b.code[ii].dst
+        match cand.get(dst) {
+          .Some(true) => match escaped.get(dst) {
+            .None => ignore(out.insert(dst, true)),
+            _ => unit
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+pub record ConstTablePlan(
+  tbl1_ssas: Map[Int, Int],
+  tbl2_ssas: Map[Int, (Int, Int)],
+  row_ssas: Map[Int, (Int, Int)],
+  elided_tbl_ssas: Map[Int, Bool],
+  inline_row_get: Map[Int, (Int, Int)]
+)
+
+pub fn analyze_const_table_accesses(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  skip_blocks: Map[Int, Bool],
+  use_counts: Map[Int, Int],
+  tbls: ConstIntTables
+) -> ConstTablePlan / Mut {
+  let c1_raw = MutMap[Int, Int].new()
+  let c2_raw = MutMap[Int, (Int, Int)].new()
+  let c1_esc = MutMap[Int, Bool].new()
+  let c2_esc = MutMap[Int, Bool].new()
+  let int_lits = MutMap[Int, Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match ins.op {
+          .Lit(.LInt(v)) => ignore(int_lits.insert(ins.dst, v)),
+          .ConstGet(cname) => match tbls.tbl2_rows.get(cname) {
+            .Some((cid, _, uni)) => ignore(c2_raw.insert(ins.dst, (cid, uni))),
+            .None => match tbls.tbl1_vals.get(cname) {
+              .Some((cid, _)) => ignore(c1_raw.insert(ins.dst, cid)),
+              .None => unit
+            }
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let mark_c: fn(Int) -> Unit / Mut = s => {
+    match c1_raw.get(s) { .Some(_) => ignore(c1_esc.insert(s, true)), .None => unit }
+    match c2_raw.get(s) { .Some(_) => ignore(c2_esc.insert(s, true)), .None => unit }
+  }
+  let mark_cl: fn(List[Int]) -> Unit / Mut = xs => {
+    let mut k = 0; while k < xs.len { mark_c(xs[k]); k = k + 1 }
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let ok_idx = match ins.op {
+          .Index if ins.args.len == 2 => match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false },
+          _ => false
+        }
+        let mut ai = 0
+        while ai < ins.args.len {
+          if !(ok_idx && ai == 0) { mark_c(ins.args[ai]) }
+          ai = ai + 1
+        }
+        ii = ii + 1
+      }
+      match b.term {
+        .Goto(e) => mark_cl(e.args),
+        .Branch(c, y, n) => { mark_c(c); mark_cl(y.args); mark_cl(n.args) },
+        .SwitchTag(v, cs, fb) => {
+          mark_c(v)
+          let mut ci = 0; while ci < cs.len { mark_cl(cs[ci].1.args); ci = ci + 1 }
+          mark_cl(fb.args)
+        },
+        .Return(v) => mark_c(v),
+        .TailSelf(xs) => mark_cl(xs),
+        .Unreachable => unit
+      }
+    }
+    bi = bi + 1
+  }
+
+  let tbl1_ssas = MutMap[Int, Int].new()
+  let tbl2_ssas = MutMap[Int, (Int, Int)].new()
+  let elided = MutMap[Int, Bool].new()
+  let row_cand = MutMap[Int, (Int, Int, Int)].new()
+  let row_esc = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match c1_raw.get(ins.dst) {
+          .Some(cid) => match c1_esc.get(ins.dst) {
+            .None => { ignore(tbl1_ssas.insert(ins.dst, cid)); ignore(elided.insert(ins.dst, true)) },
+            _ => unit
+          },
+          .None => unit
+        }
+        match c2_raw.get(ins.dst) {
+          .Some((cid, uni)) => match c2_esc.get(ins.dst) {
+            .None => { ignore(tbl2_ssas.insert(ins.dst, (cid, uni))); ignore(elided.insert(ins.dst, true)) },
+            _ => unit
+          },
+          .None => unit
+        }
+        match ins.op {
+          .Index if ins.args.len == 2 => match tbl2_ssas.get(ins.args[0]) {
+            .Some((cid, uni)) => ignore(row_cand.insert(ins.dst, (cid, uni, b.label))),
+            .None => unit
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let mark_r: fn(Int) -> Unit / Mut = s => {
+    match row_cand.get(s) { .Some(_) => ignore(row_esc.insert(s, true)), .None => unit }
+  }
+  let mark_rl: fn(List[Int]) -> Unit / Mut = xs => {
+    let mut k = 0; while k < xs.len { mark_r(xs[k]); k = k + 1 }
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let ok_idx = match ins.op {
+          .Index if ins.args.len == 2 => match slot_tys.get(ins.args[1]) {
+            .Some(.TInt) => ins.ty == ir.IrTy.TInt,
+            _ => false
+          },
+          _ => false
+        }
+        let mut ai = 0
+        while ai < ins.args.len {
+          if !(ok_idx && ai == 0) { mark_r(ins.args[ai]) }
+          ai = ai + 1
+        }
+        ii = ii + 1
+      }
+      match b.term {
+        .Goto(e) => mark_rl(e.args),
+        .Branch(c, y, n) => { mark_r(c); mark_rl(y.args); mark_rl(n.args) },
+        .SwitchTag(v, cs, fb) => {
+          mark_r(v)
+          let mut ci = 0; while ci < cs.len { mark_rl(cs[ci].1.args); ci = ci + 1 }
+          mark_rl(fb.args)
+        },
+        .Return(v) => mark_r(v),
+        .TailSelf(xs) => mark_rl(xs),
+        .Unreachable => unit
+      }
+    }
+    bi = bi + 1
+  }
+
+  let row_ssas = MutMap[Int, (Int, Int)].new()
+  let inline_row_get = MutMap[Int, (Int, Int)].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match row_cand.get(ins.dst) {
+          .Some((cid, uni, _)) => match row_esc.get(ins.dst) {
+            .None => ignore(row_ssas.insert(ins.dst, (cid, uni))),
+            _ => unit
+          },
+          .None => unit
+        }
+        match ins.op {
+          .Index if ins.args.len == 2 => match row_cand.get(ins.args[0]) {
+            .Some((_, uni, rlbl)) if uni > 0 && rlbl == b.label => match row_esc.get(ins.args[0]) {
+              .None => match int_lits.get(ins.args[1]) {
+                .Some(k) if k >= 0 && k < uni => match use_counts.get(ins.dst) {
+                  .Some(1) => {
+                    ignore(inline_row_get.insert(ins.dst, (ins.args[0], k)))
+                    ignore(elided.insert(ins.dst, true))
+                  },
+                  _ => unit
+                },
+                _ => unit
+              },
+              _ => unit
+            },
+            _ => unit
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  ConstTablePlan(tbl1_ssas.snapshot(), tbl2_ssas.snapshot(), row_ssas.snapshot(), elided.snapshot(), inline_row_get.snapshot())
+}
+
+pub fn find_hoisted_class_data(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  schema_kinds: Map[String, Int],
+  skip_blocks: Map[Int, Bool]
+) -> Map[Int, Bool] / Mut {
+  // Hoist ClassData for class SSAs accessed >= 2 times via FieldGet/FieldSet in the function.
+  let counts = MutMap[Int, Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let is_class_op = match ins.op { .FieldGet(_) => true, .FieldSet(_) => true, _ => false }
+        if is_class_op && ins.args.len >= 1 {
+          let r = ins.args[0]
+          match slot_tys.get(r) {
+            .Some(.TNominal(sname, _)) => match schema_kinds.get(sname) {
+              .Some(1) => {
+                let prev = match counts.get(r) { .Some(n) => n, .None => 0 }
+                ignore(counts.insert(r, prev + 1))
+              },
+              _ => unit
+            },
+            _ => unit
+          }
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  let out = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      if b.label == f.entry {
+        let mut pi = 0
+        while pi < b.params.len {
+          let s = b.params[pi].0
+          match counts.get(s) { .Some(n) if n >= 2 => ignore(out.insert(s, true)), _ => unit }
+          pi = pi + 1
+        }
+      }
+      let mut ii = 0
+      while ii < b.code.len {
+        let s = b.code[ii].dst
+        match counts.get(s) { .Some(n) if n >= 2 => ignore(out.insert(s, true)), _ => unit }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+fn ldloc_str(slot: Int) -> String / {} =
+  if slot >= 0 && slot <= 3 { "    ldloc.${slot}" }
+  else if slot <= 255 { "    ldloc.s ${slot}" }
+  else { "    ldloc ${slot}" }
+
+fn stloc_str(slot: Int) -> String / {} =
+  if slot >= 0 && slot <= 3 { "    stloc.${slot}" }
+  else if slot <= 255 { "    stloc.s ${slot}" }
+  else { "    stloc ${slot}" }
+
+pub fn emit_localloc_mux_init(out: MutList[String], max_mux_len: Int, mux_slot: Int) -> Unit / Mut {
+  abi.push_i32(out, max_mux_len * 8)
+  out.push("    localloc")
+  out.push(stloc_str(mux_slot))
+}
+
+pub fn emit_localloc_mux_store_prefix(out: MutList[String], mux_slot: Int, idx_k: Int) -> Unit / Mut {
+  out.push(ldloc_str(mux_slot))
+  if idx_k > 0 {
+    abi.push_i32(out, idx_k * 8)
+    out.push("    add")
+  }
+}
+
+pub fn emit_localloc_mux_load_suffix(out: MutList[String], mux_slot: Int, num_cases: Int, lbl_id: Int) -> Unit / Mut {
+  let ok_lbl = "UMUX_${lbl_id}"
+  out.push("    dup")
+  abi.push_i64(out, num_cases)
+  out.push("    blt.un ${ok_lbl}")
+  out.push("    pop")
+  abi.push_i64(out, num_cases)
+  out.push("  ${ok_lbl}:")
+  out.push("    conv.i")
+  out.push("    ldc.i4.3")
+  out.push("    shl")
+  out.push(ldloc_str(mux_slot))
+  out.push("    add")
+  out.push("    ldind.i8")
+}
+
+pub fn is_self_recursive(f: ir.Func) -> Bool / {} {
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    match b.term {
+      .TailSelf(_) => return true,
+      _ => unit
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      match b.code[ii].op {
+        .CallDirect(name) if name == f.name => return true,
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+pub fn should_aggressive_inline(f: ir.Func, is_leaf: Bool, body_lines: Int) -> Bool / {} {
+  if is_self_recursive(f) { return false }
+  if is_leaf && body_lines <= 240 { return true }
+  body_lines <= 80
+}
+
+pub fn emit_cd_get(body: MutList[String], cd_slot: Int, fidx: Int, dst_ty: ir.IrTy) -> Unit / Mut {
+  let rt = abi.rt_class
+  let cd = abi.class_data_class
+  let vc = abi.val_class
+  body.push(ldloc_str(cd_slot))
+  abi.push_i32(body, fidx)
+  match dst_ty {
+    .TInt => body.push("    call int64 ${rt}::CdGetI64(class ${cd}, int32)"),
+    .TFloat => body.push("    call float64 ${rt}::CdGetF64(class ${cd}, int32)"),
+    _ => body.push("    call class ${vc} ${rt}::CdGetVal(class ${cd}, int32)")
+  }
+}
+
+pub fn emit_cd_set_prefix(body: MutList[String], cd_slot: Int, fidx: Int) -> Unit / Mut {
+  body.push(ldloc_str(cd_slot))
+  abi.push_i32(body, fidx)
+}
+
+pub fn emit_cd_set_call(body: MutList[String], vty: ir.IrTy) -> Unit / Mut {
+  let rt = abi.rt_class
+  let cd = abi.class_data_class
+  let vc = abi.val_class
+  match vty {
+    .TInt => body.push("    call void ${rt}::CdSetI64(class ${cd}, int32, int64)"),
+    .TFloat => body.push("    call void ${rt}::CdSetF64(class ${cd}, int32, float64)"),
+    _ => body.push("    call void ${rt}::CdSetVal(class ${cd}, int32, class ${vc})")
+  }
+}
+
+pub fn emit_owned_fl_get(body: MutList[String], span_id: Int) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fl = abi.fast_list_i64_class
+  abi.push_i32(body, span_id)
+  body.push("    call instance int64 ${fl}::Get(class ${rt}, int64, int32)")
+}
+
+pub fn emit_owned_fl_set(body: MutList[String], span_id: Int) -> Unit / Mut {
+  let rt = abi.rt_class
+  let fl = abi.fast_list_i64_class
+  abi.push_i32(body, span_id)
+  body.push("    call instance void ${fl}::Set(class ${rt}, int64, int64, int32)")
+}
+
+pub fn emit_owned_fl_push(body: MutList[String]) -> Unit / Mut {
+  let fl = abi.fast_list_i64_class
+  body.push("    call instance void ${fl}::Push(int64)")
+}
+
+pub fn emit_owned_fl_pop(body: MutList[String]) -> Unit / Mut {
+  let fl = abi.fast_list_i64_class
+  let vc = abi.val_class
+  body.push("    call instance class ${vc} ${fl}::Pop()")
+}
+
+pub fn emit_owned_fl_get_opt(body: MutList[String]) -> Unit / Mut {
+  let fl = abi.fast_list_i64_class
+  let vc = abi.val_class
+  body.push("    call instance class ${vc} ${fl}::GetOpt(int64)")
+}
+
+pub fn emit_owned_fl_snapshot(body: MutList[String]) -> Unit / Mut {
+  let fl = abi.fast_list_i64_class
+  let vc = abi.val_class
+  body.push("    call instance class ${vc} ${fl}::Snapshot()")
+}
+
+pub fn emit_owned_fl_len(body: MutList[String]) -> Unit / Mut {
+  let fl = abi.fast_list_i64_class
+  body.push("    ldfld int32 ${fl}::Len")
+  body.push("    conv.i8")
+}
+
+pub fn compute_ctfe_reachable(prog: ir.Program, fn_ids: Map[String, Int]) -> Map[Int, Bool] / Mut {
+  let reach = MutMap[Int, Bool].new()
+  let q = MutList[Int].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let init_fn = prog.consts[ci].1
+    match fn_ids.get(init_fn) {
+      .Some(id) => match reach.get(id) {
+        .None => { ignore(reach.insert(id, true)); q.push(id) },
+        .Some(_) => unit
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  let mut head = 0
+  while head < q.len {
+    let fid = q[head]
+    head = head + 1
+    let f = prog.functions[fid]
+    let evs = MutList[String].new()
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        match b.code[ii].op {
+          .EvidenceMake(ename) => evs.push(ename),
+          _ => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        match b.code[ii].op {
+          .CallDirect(name) => match fn_ids.get(name) {
+            .Some(tid) => match reach.get(tid) {
+              .None => { ignore(reach.insert(tid, true)); q.push(tid) },
+              .Some(_) => unit
+            },
+            .None => unit
+          },
+          .ClosureMake(name) => match fn_ids.get(name) {
+            .Some(tid) => match reach.get(tid) {
+              .None => { ignore(reach.insert(tid, true)); q.push(tid) },
+              .Some(_) => unit
+            },
+            .None => unit
+          },
+          .CallWitness(mname) => {
+            let mut ei = 0
+            while ei < evs.len {
+              let cand = evs[ei].concat(".").concat(mname)
+              match fn_ids.get(cand) {
+                .Some(tid) => match reach.get(tid) {
+                  .None => { ignore(reach.insert(tid, true)); q.push(tid) },
+                  .Some(_) => unit
+                },
+                .None => unit
+              }
+              ei = ei + 1
+            }
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+  }
+  reach.snapshot()
+}
+
+pub fn collect_const_info(prog: ir.Program, fn_ids: Map[String, Int]) -> (Map[String, uops.ScalarConst], Map[String, Int]) / Mut {
+  let lits = MutMap[String, uops.ScalarConst].new()
+  let ids = MutMap[String, Int].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let (cname, init_fn) = prog.consts[ci]
+    ignore(ids.insert(cname, ci))
+    match fn_ids.get(init_fn) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        if f.blocks.len == 1 {
+          let b = f.blocks[0]
+          if b.code.len == 1 {
+            match b.term {
+              .Return(ret_s) if ret_s == b.code[0].dst => match b.code[0].op {
+                .Lit(.LInt(n)) => ignore(lits.insert(cname, .SCInt(n))),
+                .Lit(.LFloat(bits)) => ignore(lits.insert(cname, .SCFloat(bits))),
+                .Lit(.LBool(bv)) => ignore(lits.insert(cname, .SCBool(bv))),
+                .Lit(.LRune(cp)) => ignore(lits.insert(cname, .SCRune(cp))),
+                _ => unit
+              },
+              _ => unit
+            }
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  (lits.snapshot(), ids.snapshot())
+}
+
+pub fn build_schema_maps(prog: ir.Program) -> (Map[String, Map[String, Int]], Map[String, Int], Map[String, Int]) / Mut {
+  let sfields = MutMap[String, Map[String, Int]].new()
+  let skinds = MutMap[String, Int].new()
+  let sids = MutMap[String, Int].new()
+  let mut i = 0
+  while i < prog.schemas.len {
+    let (sname, sch) = prog.schemas[i]
+    ignore(sids.insert(sname, i))
+    match ir.schema_body(sch) {
+      .Record(fs) => {
+        ignore(skinds.insert(sname, 0))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Class(fs) => {
+        ignore(skinds.insert(sname, 1))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Enum(_) => ignore(skinds.insert(sname, 2)),
+      .Poly(_, _) => ignore(skinds.insert(sname, 2))
+    }
+    i = i + 1
+  }
+  (sfields.snapshot(), skinds.snapshot(), sids.snapshot())
+}
+
+pub fn emit_int_op(
+  body: MutList[String],
+  op: String,
+  ins: ir.Instr,
+  span_id: Int,
+  slot_tys: Map[Int, ir.IrTy],
+  inline_lits: Map[Int, uops.ScalarConst],
+  load_v: fn(Int) -> Unit / Mut,
+  load_vb: fn(Int) -> Unit / Mut,
+  push_ba: fn(List[Int]) -> Unit / Mut,
+  unbox_v: fn(ir.IrTy) -> Unit / Mut
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let vc = abi.val_class
+  if op == "wrapping_add" {
+    load_v(ins.args[0]); load_v(ins.args[1]); body.push("    add")
+  } else if op == "wrapping_sub" {
+    load_v(ins.args[0]); load_v(ins.args[1]); body.push("    sub")
+  } else if op == "wrapping_mul" {
+    load_v(ins.args[0]); load_v(ins.args[1]); body.push("    mul")
+  } else if op == "wrapping_neg" {
+    load_v(ins.args[0]); body.push("    neg")
+  } else if op == "wrapping_div" {
+    body.push("    ldarg.0"); load_v(ins.args[0]); load_v(ins.args[1]); abi.push_i32(body, span_id)
+    body.push("    call int64 ${rt}::WrappingDivI64(class ${rt}, int64, int64, int32)")
+  } else if op == "wrapping_rem" {
+    body.push("    ldarg.0"); load_v(ins.args[0]); load_v(ins.args[1]); abi.push_i32(body, span_id)
+    body.push("    call int64 ${rt}::WrappingRemI64(class ${rt}, int64, int64, int32)")
+  } else if op == "wrapping_shl" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    conv.i4"); body.push("    ldc.i4.s 63"); body.push("    and"); body.push("    shl")
+  } else if op == "wrapping_shr" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    conv.i4"); body.push("    ldc.i4.s 63"); body.push("    and"); body.push("    shr")
+  } else if op == "wrapping_ushr" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    conv.i4"); body.push("    ldc.i4.s 63"); body.push("    and"); body.push("    shr.un")
+  } else if op == "__rotr64" {
+    match inline_lits.get(ins.args[1]) {
+      .Some(.SCInt(k)) if k >= 1 && k <= 63 => {
+        load_v(ins.args[0]); abi.push_i32(body, k); body.push("    shr.un")
+        load_v(ins.args[0]); abi.push_i32(body, 64 - k); body.push("    shl")
+        body.push("    or")
+      },
+      _ => {
+        load_v(ins.args[0]); load_v(ins.args[1])
+        body.push("    call int64 ${rt}::Rotr64(int64, int64)")
+      }
+    }
+  } else if op == "__rotl64" {
+    match inline_lits.get(ins.args[1]) {
+      .Some(.SCInt(k)) if k >= 1 && k <= 63 => {
+        load_v(ins.args[0]); abi.push_i32(body, k); body.push("    shl")
+        load_v(ins.args[0]); abi.push_i32(body, 64 - k); body.push("    shr.un")
+        body.push("    or")
+      },
+      _ => {
+        load_v(ins.args[0]); load_v(ins.args[1])
+        body.push("    call int64 ${rt}::Rotl64(int64, int64)")
+      }
+    }
+  } else if op == "saturating_add" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call int64 ${rt}::SaturatingAddI64(int64, int64)")
+  } else if op == "saturating_sub" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call int64 ${rt}::SaturatingSubI64(int64, int64)")
+  } else if op == "saturating_mul" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call int64 ${rt}::SaturatingMulI64(int64, int64)")
+  } else if op == "saturating_div" {
+    body.push("    ldarg.0"); load_v(ins.args[0]); load_v(ins.args[1]); abi.push_i32(body, span_id)
+    body.push("    call int64 ${rt}::SaturatingDivI64(class ${rt}, int64, int64, int32)")
+  } else if op == "saturating_neg" {
+    load_v(ins.args[0])
+    body.push("    call int64 ${rt}::SaturatingNegI64(int64)")
+  } else if op == "checked_add" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedAddOpt(int64, int64)")
+  } else if op == "checked_sub" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedSubOpt(int64, int64)")
+  } else if op == "checked_mul" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedMulOpt(int64, int64)")
+  } else if op == "checked_div" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedDivOpt(int64, int64)")
+  } else if op == "checked_rem" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedRemOpt(int64, int64)")
+  } else if op == "checked_shl" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedShlOpt(int64, int64)")
+  } else if op == "checked_shr" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedShrOpt(int64, int64)")
+  } else if op == "checked_ushr" {
+    load_v(ins.args[0]); load_v(ins.args[1])
+    body.push("    call class ${vc} ${rt}::CheckedUshrOpt(int64, int64)")
+  } else if op == "checked_neg" {
+    load_v(ins.args[0])
+    body.push("    call class ${vc} ${rt}::CheckedNegOpt(int64)")
+  } else if op == "to_float" {
+    load_v(ins.args[0]); body.push("    conv.r8")
+  } else if op == "to_int" {
+    let a0t = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+    match a0t {
+      .TFloat => {
+        body.push("    ldarg.0"); load_v(ins.args[0]); abi.push_i32(body, span_id)
+        body.push("    call int64 ${rt}::F64ToInt(class ${rt}, float64, int32)")
+      },
+      .TRune => { load_v(ins.args[0]); body.push("    conv.i8") },
+      _ => {
+        body.push("    ldarg.0"); abi.push_i32(body, span_id); abi.push_str(body, op)
+        push_ba(ins.args)
+        body.push("    call class ${vc} ${rt}::IntOpBoxed(class ${rt}, int32, string, class ${vc}[])")
+        unbox_v(ins.ty)
+      }
+    }
+  } else if op == "to_bits" {
+    load_v(ins.args[0])
+    body.push("    call int64 ${rt}::F64ToBits(float64)")
+  } else if op == "from_bits" {
+    load_v(ins.args[0])
+    body.push("    call float64 ${rt}::F64FromBits(int64)")
+  } else if op == "to_string" && ins.args.len == 1 {
+    let a0t = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+    match a0t {
+      .TInt => { load_v(ins.args[0]); body.push("    call class ${vc} ${rt}::I64ToStr(int64)") },
+      .TFloat => { load_v(ins.args[0]); body.push("    call class ${vc} ${rt}::F64ToStr(float64)") },
+      .TBool => { load_v(ins.args[0]); body.push("    call class ${vc} ${rt}::BoolToStr(bool)") },
+      .TRune => { load_v(ins.args[0]); body.push("    call class ${vc} ${rt}::RuneToStr(int32)") },
+      _ => { load_vb(ins.args[0]); body.push("    call class ${vc} ${rt}::ShowScalarVal(class ${vc})") }
+    }
+  } else {
+    body.push("    ldarg.0"); abi.push_i32(body, span_id); abi.push_str(body, op)
+    push_ba(ins.args)
+    body.push("    call class ${vc} ${rt}::IntOpBoxed(class ${rt}, int32, string, class ${vc}[])")
+    unbox_v(ins.ty)
+  }
+}
+
