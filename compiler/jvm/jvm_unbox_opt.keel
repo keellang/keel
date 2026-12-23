@@ -1,0 +1,533 @@
+package keel_compiler version "1.0.0"
+module jvm.jvm_unbox_opt
+
+import module ir.ir
+import module jvm.jvm_class as jc
+import module jvm.jvm_unbox_ops as uops
+
+// Wave 4 unbox analyses & typed emission helpers:
+// 1. Strict local non-escaping MutList[Int|Float] analysis (unwraps KMutable + elides m.version++
+//    ONLY when freshly allocated locally, never escapes, zero aliases, zero active iterators).
+// 2. Option-allocation-free list.get / mutlist.pop match fusion (reference-typed get/pop -> null
+//    sentinel, immutable List[Int].get -> bounds check + Index, immediate MutList[Int].pop ->
+//    non-empty check + unchecked pop).
+
+pub const klist_cls: String = "KeelRt$KList"
+pub const klist_desc: String = "LKeelRt$KList;"
+
+fn is_local_mut_elem(t: ir.IrTy) -> Bool / {} = match t {
+  .TInt => true,
+  .TFloat => true,
+  _ => false
+}
+
+pub fn non_escaping_local_mut_lists(f: ir.Func, slot_tys: Map[Int, ir.IrTy]) -> Map[Int, ir.IrTy] / Mut {
+  let cand = MutMap[Int, ir.IrTy].new()
+  let escaped = MutMap[Int, Bool].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CollectionNew => match ins.ty {
+          .TMutList(inner) if is_local_mut_elem(inner) => ignore(cand.insert(ins.dst, inner)),
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  let mark_esc: fn(Int) -> Unit / Mut = ssa => {
+    match cand.get(ssa) { .Some(_) => ignore(escaped.insert(ssa, true)), .None => unit }
+  }
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        match cand.get(a) {
+          .Some(elem_ty) => {
+            let ok = if ai != 0 {
+              false
+            } else {
+              match ins.op {
+                .Index => ins.args.len == 2 &&
+                  (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }) &&
+                  ins.ty == elem_ty,
+                .FieldGet("len") => ins.args.len == 1,
+                .CollectionOp("len") => ins.args.len == 1,
+                .CollectionOp("push") => ins.args.len == 2 &&
+                  (match slot_tys.get(ins.args[1]) { .Some(vt) => vt == elem_ty, .None => false }),
+                .CollectionOp("set") => ins.args.len == 3 &&
+                  (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }) &&
+                  (match slot_tys.get(ins.args[2]) { .Some(vt) => vt == elem_ty, .None => false }),
+                .CollectionOp("pop") => ins.args.len == 1,
+                .CollectionOp("get") => ins.args.len == 2 &&
+                  (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }),
+                .CollectionOp("snapshot") => ins.args.len == 1,
+                .CollectionOp("__list_has_idx") => ins.args.len == 2 &&
+                  (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }),
+                .CollectionOp("__list_nonempty") => ins.args.len == 1,
+                .CollectionOp("__pop_unchecked_i64") => ins.args.len == 1 && elem_ty == ir.IrTy.TInt,
+                _ => false
+              }
+            }
+            if !ok { ignore(escaped.insert(a, true)) }
+          },
+          .None => unit
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    let esc_list: fn(List[Int]) -> Unit / Mut = xs => {
+      let mut k = 0
+      while k < xs.len { mark_esc(xs[k]); k = k + 1 }
+    }
+    match b.term {
+      .Goto(e) => esc_list(e.args),
+      .Branch(c, y, n) => { mark_esc(c); esc_list(y.args); esc_list(n.args) },
+      .SwitchTag(v, cs, fb) => {
+        mark_esc(v)
+        let mut ci = 0
+        while ci < cs.len { esc_list(cs[ci].1.args); ci = ci + 1 }
+        esc_list(fb.args)
+      },
+      .Return(v) => mark_esc(v),
+      .TailSelf(xs) => esc_list(xs),
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+
+  let out = MutMap[Int, ir.IrTy].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match cand.get(dst) {
+        .Some(inner) => match escaped.get(dst) {
+          .None => ignore(out.insert(dst, inner)),
+          .Some(_) => unit
+        },
+        .None => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+pub fn emit_local_mut_list_op(
+  ctx: uops.EmitCtx,
+  op: String,
+  ins: ir.Instr,
+  elem_ty: ir.IrTy,
+  span_id: Int,
+  is_used: Bool
+) -> Option[Bool] / Mut {
+  let c = ctx.c
+  let p = ctx.p
+  let rslot = ins.args[0]
+  let is_i64 = elem_ty == ir.IrTy.TInt
+  if op == "len" && ins.args.len == 1 {
+    uops.load_val(ctx, rslot)
+    jc.invoke_static(c, p, uops.rt_cls, if is_i64 { "klistI64Len" } else { "klistF64Len" }, "(${klist_desc})J")
+    return .Some(false)
+  }
+  if op == "push" && ins.args.len == 2 {
+    uops.load_val(ctx, rslot)
+    uops.load_val(ctx, ins.args[1])
+    if is_i64 {
+      jc.invoke_static(c, p, uops.rt_cls, "klistI64Add", "(${klist_desc}J)V")
+    } else {
+      jc.invoke_static(c, p, uops.rt_cls, "klistF64Add", "(${klist_desc}D)V")
+    }
+    if is_used { jc.getstatic(c, p, uops.rt_cls, "UNIT", uops.obj_desc); return .Some(false) }
+    return .Some(true)
+  }
+  if op == "set" && ins.args.len == 3 {
+    uops.load_val(ctx, rslot)
+    uops.load_val(ctx, ins.args[1])
+    uops.load_val(ctx, ins.args[2])
+    jc.push_int(c, p, span_id)
+    if is_i64 {
+      jc.invoke_static(c, p, uops.rt_cls, "klistI64Set", "(${klist_desc}JJI)V")
+    } else {
+      jc.invoke_static(c, p, uops.rt_cls, "klistF64Set", "(${klist_desc}JDI)V")
+    }
+    if is_used { jc.getstatic(c, p, uops.rt_cls, "UNIT", uops.obj_desc); return .Some(false) }
+    return .Some(true)
+  }
+  if op == "snapshot" && ins.args.len == 1 {
+    uops.load_val(ctx, rslot)
+    jc.invoke_static(c, p, uops.rt_cls, "klistCopy", "(${klist_desc})${uops.obj_desc}")
+    return .Some(false)
+  }
+  if op == "pop" && ins.args.len == 1 {
+    uops.load_val(ctx, rslot)
+    jc.invoke_static(c, p, uops.rt_cls, "klistPopObj", "(${klist_desc})${uops.obj_desc}")
+    return .Some(false)
+  }
+  if op == "get" && ins.args.len == 2 {
+    uops.load_val(ctx, rslot)
+    uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "klistGetOptObj", "(${klist_desc}J)${uops.obj_desc}")
+    return .Some(false)
+  }
+  if op == "__list_has_idx" && ins.args.len == 2 {
+    uops.load_val(ctx, rslot)
+    uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "klistHasIdx", "(${klist_desc}J)I")
+    return .Some(false)
+  }
+  if op == "__list_nonempty" && ins.args.len == 1 {
+    uops.load_val(ctx, rslot)
+    jc.invoke_static(c, p, uops.rt_cls, "klistNonEmpty", "(${klist_desc})I")
+    return .Some(false)
+  }
+  if op == "__pop_unchecked_i64" && ins.args.len == 1 && is_i64 {
+    uops.load_val(ctx, rslot)
+    jc.invoke_static(c, p, uops.rt_cls, "klistI64PopUnchecked", "(${klist_desc})J")
+    return .Some(false)
+  }
+  .None
+}
+
+pub fn emit_opt_fusion_op(ctx: uops.EmitCtx, op: String, ins: ir.Instr) -> Option[Bool] / Mut {
+  let c = ctx.c
+  let p = ctx.p
+  if op == "__get_or_null" && ins.args.len == 2 {
+    uops.load_val(ctx, ins.args[0])
+    uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "listGetOrNull", "(${uops.obj_desc}J)${uops.obj_desc}")
+    return .Some(false)
+  }
+  if op == "__pop_or_null" && ins.args.len == 1 {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "mutListPopOrNull", "(${uops.obj_desc})${uops.obj_desc}")
+    return .Some(false)
+  }
+  if op == "__list_has_idx" && ins.args.len == 2 {
+    uops.load_val(ctx, ins.args[0])
+    uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "listHasIdx", "(${uops.obj_desc}J)I")
+    return .Some(false)
+  }
+  if op == "__list_nonempty" && ins.args.len == 1 {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "mutListNonEmpty", "(${uops.obj_desc})I")
+    return .Some(false)
+  }
+  if op == "__pop_unchecked_i64" && ins.args.len == 1 {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "mutListPopUncheckedI64", "(${uops.obj_desc})J")
+    return .Some(false)
+  }
+  .None
+}
+
+// ---- Option-allocation-free list.get / mutlist.pop fusion ----
+
+fn find_blk_opt(f: ir.Func, lbl: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == lbl { return .Some(f.blocks[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn res_opt_alias(aliases: Map[Int, Int], ssa: Int) -> Int / {} {
+  let mut cur = ssa
+  let mut steps = 0
+  while steps < 64 {
+    match aliases.get(cur) {
+      .Some(nxt) if nxt != cur => { cur = nxt; steps = steps + 1 },
+      _ => return cur
+    }
+  }
+  cur
+}
+
+fn rew_opt_edge(e: ir.Edge, aliases: Map[Int, Int]) -> ir.Edge / {} =
+  ir.Edge(e.label, e.args.map(a => res_opt_alias(aliases, a)))
+
+pub fn fuse_option_get_pop(f: ir.Func) -> ir.Func / Mut {
+  let slot_tys_m = MutMap[Int, ir.IrTy].new()
+  let preds_m = MutMap[Int, Int].new()
+  let bump_p: fn(Int) -> Unit / Mut = lbl => {
+    let n = match preds_m.get(lbl) { .Some(v) => v, .None => 0 }
+    ignore(preds_m.insert(lbl, n + 1))
+  }
+  bump_p(f.entry)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len { ignore(slot_tys_m.insert(b.params[pi].0, b.params[pi].1)); pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len { ignore(slot_tys_m.insert(b.code[ii].dst, b.code[ii].ty)); ii = ii + 1 }
+    match b.term {
+      .Goto(e) => bump_p(e.label),
+      .Branch(_, y, n) => { bump_p(y.label); bump_p(n.label) },
+      .SwitchTag(_, cs, fb) => {
+        let mut ci = 0
+        while ci < cs.len { bump_p(cs[ci].1.label); ci = ci + 1 }
+        bump_p(fb.label)
+      },
+      .TailSelf(_) => bump_p(f.entry),
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  let slot_tys = slot_tys_m.snapshot()
+  let preds = preds_m.snapshot()
+
+  // Kind: 1 = ref-typed get, 2 = ref-typed pop, 3 = TList(TInt).get, 4 = TMutList(TInt).pop immediate
+  let cand_kind = MutMap[Int, Int].new()
+  let cand_args = MutMap[Int, List[Int]].new()
+  let cand_bad = MutMap[Int, Bool].new()
+  let pop_pay_dst = MutMap[Int, Int].new() // for kind 4: opt_ssa -> authorized Payload(0) dst
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.ty {
+        .TOption(et) => match ins.op {
+          .CollectionOp("get") if ins.args.len == 2 => {
+            let rty = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            let ity = match slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            if ity == ir.IrTy.TInt {
+              let is_list = match rty { .TList(_) => true, .TMutList(_) => true, _ => false }
+              let is_imm_i64 = match rty { .TList(.TInt) => true, _ => false }
+              if is_list && uops.jvm_ty(et) == uops.JvmTy.O {
+                ignore(cand_kind.insert(ins.dst, 1))
+                ignore(cand_args.insert(ins.dst, ins.args))
+              } else if is_imm_i64 && et == ir.IrTy.TInt {
+                ignore(cand_kind.insert(ins.dst, 3))
+                ignore(cand_args.insert(ins.dst, ins.args))
+              }
+            }
+          },
+          .CollectionOp("pop") if ins.args.len == 1 => {
+            let rty = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            let is_ml = match rty { .TMutList(_) => true, _ => false }
+            if is_ml && uops.jvm_ty(et) == uops.JvmTy.O {
+              ignore(cand_kind.insert(ins.dst, 2))
+              ignore(cand_args.insert(ins.dst, ins.args))
+            } else if is_ml && et == ir.IrTy.TInt {
+              // Immediate match pattern: ins is followed immediately by TagIs("Some", [opt]) and Branch(_, some_blk, _),
+              // where some_blk has 1 pred, 0 params, and starts with Payload(0, [opt]) of TInt.
+              if ii + 1 == b.code.len - 1 {
+                let nxt = b.code[ii + 1]
+                let tag_ok = match nxt.op { .TagIs("Some") => nxt.args.len == 1 && nxt.args[0] == ins.dst, _ => false }
+                if tag_ok {
+                  match b.term {
+                    .Branch(c, ye, ne) if c == nxt.dst && ye.args.len == 0 && ne.args.len == 0 => {
+                      let pc = match preds.get(ye.label) { .Some(v) => v, .None => 0 }
+                      if pc == 1 {
+                        match find_blk_opt(f, ye.label) {
+                          .Some(sb) if sb.params.len == 0 && sb.code.len >= 1 => {
+                            let p0 = sb.code[0]
+                            let pay_ok = match p0.op {
+                              .Payload(0) => p0.args.len == 1 && p0.args[0] == ins.dst && p0.ty == ir.IrTy.TInt,
+                              _ => false
+                            }
+                            if pay_ok {
+                              ignore(cand_kind.insert(ins.dst, 4))
+                              ignore(cand_args.insert(ins.dst, ins.args))
+                              ignore(pop_pay_dst.insert(ins.dst, p0.dst))
+                            }
+                          },
+                          _ => unit
+                        }
+                      }
+                    },
+                    _ => unit
+                  }
+                }
+              }
+            }
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  let kill_opt: fn(Int) -> Unit / Mut = ssa => {
+    match cand_kind.get(ssa) { .Some(_) => ignore(cand_bad.insert(ssa, true)), .None => unit }
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        match cand_kind.get(a) {
+          .Some(k) => {
+            let ok = if ins.args.len != 1 {
+              false
+            } else {
+              match ins.op {
+                .TagIs("Some") => true,
+                .TagIs("None") => true,
+                .Payload(0) => if k == 1 || k == 2 {
+                  uops.jvm_ty(ins.ty) == uops.JvmTy.O
+                } else if k == 3 {
+                  ins.ty == ir.IrTy.TInt
+                } else {
+                  match pop_pay_dst.get(a) { .Some(d) => d == ins.dst, .None => false }
+                },
+                _ => false
+              }
+            }
+            if !ok { ignore(cand_bad.insert(a, true)) }
+          },
+          .None => unit
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    let kill_l: fn(List[Int]) -> Unit / Mut = xs => { let mut k = 0; while k < xs.len { kill_opt(xs[k]); k = k + 1 } }
+    match b.term {
+      .Goto(e) => kill_l(e.args),
+      .Branch(c, y, n) => { kill_opt(c); kill_l(y.args); kill_l(n.args) },
+      .SwitchTag(v, cs, fb) => {
+        kill_opt(v)
+        let mut ci = 0
+        while ci < cs.len { kill_l(cs[ci].1.args); ci = ci + 1 }
+        kill_l(fb.args)
+      },
+      .Return(v) => kill_opt(v),
+      .TailSelf(xs) => kill_l(xs),
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+
+  let active_k: fn(Int) -> Int / Mut = ssa => match cand_bad.get(ssa) {
+    .Some(true) => 0,
+    _ => match cand_kind.get(ssa) { .Some(k) => k, .None => 0 }
+  }
+
+  let mut any_fused = false
+  let aliases_m = MutMap[Int, Int].new()
+  let new_blks = MutList[ir.Block].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let out = MutList[ir.Instr].new()
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let dk = active_k(ins.dst)
+      if dk == 1 {
+        any_fused = true
+        out.push(ir.Instr(ins.dst, ins.ty, .CollectionOp("__get_or_null"), ins.args, ins.at))
+      } else if dk == 2 {
+        any_fused = true
+        out.push(ir.Instr(ins.dst, ins.ty, .CollectionOp("__pop_or_null"), ins.args, ins.at))
+      } else if dk == 3 {
+        any_fused = true
+        out.push(ir.Instr(ins.dst, .TBool, .CollectionOp("__list_has_idx"), ins.args, ins.at))
+      } else if dk == 4 {
+        any_fused = true
+        out.push(ir.Instr(ins.dst, .TBool, .CollectionOp("__list_nonempty"), ins.args, ins.at))
+      } else {
+        let mut handled = false
+        if ins.args.len == 1 {
+          let a0 = ins.args[0]
+          let ak = active_k(a0)
+          if ak > 0 {
+            match ins.op {
+              .TagIs("Some") => {
+                handled = true
+                if ak == 1 || ak == 2 {
+                  out.push(ir.Instr(ins.dst, .TBool, .IntOp("__is_nonnull"), [a0], ins.at))
+                } else {
+                  ignore(aliases_m.insert(ins.dst, a0))
+                }
+              },
+              .TagIs("None") => {
+                handled = true
+                if ak == 1 || ak == 2 {
+                  out.push(ir.Instr(ins.dst, .TBool, .IntOp("__is_null"), [a0], ins.at))
+                } else {
+                  out.push(ir.Instr(ins.dst, .TBool, .Unary("!"), [a0], ins.at))
+                }
+              },
+              .Payload(0) => {
+                handled = true
+                let empty_args: List[Int] = []
+                if ak == 1 || ak == 2 {
+                  ignore(aliases_m.insert(ins.dst, a0))
+                } else if ak == 3 {
+                  let orig_args = match cand_args.get(a0) { .Some(xs) => xs, .None => empty_args }
+                  out.push(ir.Instr(ins.dst, .TInt, .Index, orig_args, ins.at))
+                } else {
+                  let orig_args = match cand_args.get(a0) { .Some(xs) => xs, .None => empty_args }
+                  out.push(ir.Instr(ins.dst, .TInt, .CollectionOp("__pop_unchecked_i64"), orig_args, ins.at))
+                }
+              },
+              _ => unit
+            }
+          }
+        }
+        if !handled { out.push(ins) }
+      }
+      ii = ii + 1
+    }
+    new_blks.push(ir.Block(b.label, b.params, out.snapshot(), b.term))
+    bi = bi + 1
+  }
+  if !any_fused { return f }
+
+  let aliases = aliases_m.snapshot()
+  let nbs = new_blks.snapshot()
+  let fixed = MutList[ir.Block].new()
+  bi = 0
+  while bi < nbs.len {
+    let b = nbs[bi]
+    let fcode = b.code.map(ins => ir.Instr(ins.dst, ins.ty, ins.op, ins.args.map(a => res_opt_alias(aliases, a)), ins.at))
+    let fterm: ir.Terminator = match b.term {
+      .Goto(e) => .Goto(rew_opt_edge(e, aliases)),
+      .Branch(c, y, n) => .Branch(res_opt_alias(aliases, c), rew_opt_edge(y, aliases), rew_opt_edge(n, aliases)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(
+        res_opt_alias(aliases, v),
+        cs.map(pair => (pair.0, rew_opt_edge(pair.1, aliases))),
+        rew_opt_edge(fb, aliases)
+      ),
+      .Return(v) => .Return(res_opt_alias(aliases, v)),
+      .TailSelf(xs) => .TailSelf(xs.map(a => res_opt_alias(aliases, a))),
+      .Unreachable => .Unreachable
+    }
+    fixed.push(ir.Block(b.label, b.params, fcode, fterm))
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, fixed.snapshot(), f.self_tail)
+}

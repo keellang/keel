@@ -34,7 +34,7 @@ fn run_jvm_src(name: String, src: String) -> Result[(Int, String, String), Strin
   let jar_path = "${base}/keel_jvm_test_${io.pid()}_${io.monotonic_ns()}.jar"
   io.write_file_bytes(jar_path, jar)?
   let java_bin = jcomp.find_java()?
-  let res = io.run_with(java_bin, ["-jar", jar_path], b"", [], .None, 60000)
+  let res = io.run_with(java_bin, ["-Xverify:all", "-jar", jar_path], b"", [], .None, 60000)
   ignore(io.remove_file(jar_path))
   match res {
     .Err(e) => .Err("failed to execute java: ${e}"),
@@ -110,7 +110,7 @@ pub fn test_jvm_bytes_cp_and_class_primitives() -> Result[Unit, String] / Mut {
   if jar1.len < 22 || jar1[0] != 0x50 || jar1[1] != 0x4b || jar1[2] != 0x03 || jar1[3] != 0x04 {
     return .Err("write_jar missing PKZIP local header magic")
   }
-  // Minimal Java 8 classfile magic + version 52
+  // Minimal JDK 21 classfile magic + version 65
   let cls_p = cp.create()
   let mc = jc.code()
   jc.op(mc, 177)
@@ -119,8 +119,8 @@ pub fn test_jvm_bytes_cp_and_class_primitives() -> Result[Unit, String] / Mut {
   if cbytes.len < 10 || cbytes[0] != 0xca || cbytes[1] != 0xfe || cbytes[2] != 0xba || cbytes[3] != 0xbe {
     return .Err("classfile missing 0xCAFEBABE magic")
   }
-  if cbytes[6] != 0 || cbytes[7] != 52 {
-    return .Err("classfile major version must be 52 (Java 8)")
+  if cbytes[6] != 0 || cbytes[7] != 65 {
+    return .Err("classfile major version must be 65 (JDK 21)")
   }
   .Ok(unit)
 }
@@ -528,4 +528,159 @@ pub fn test_jvm_wave3_unbox_regressions() -> Result[Unit, String] / {IO, Async, 
   lines.push("}")
   lines.push("fn main() -> (Int, Int) / Mut = (big_cond_branch(0, \"w\"), big_cond_branch(1, \"w\"))")
   await assert_jvm_matches_eval("wave3_wide_cond_branch", lines.snapshot().join("\n"))
+}
+
+pub fn test_jvm_wave4_unbox_and_jdk21_regressions() -> Result[Unit, String] / {IO, Async, Mut} {
+  // 1. Eval-parity regression suite for Wave 4:
+  //    - LoopKernel hoist_mux_lbl + SIGMA ConstGet hoisting + direct aload_2 mux
+  //    - Local non-escaping MutList[Int|Float] (version++ elision) + 64-bit (1<<32) OOB checks
+  //    - Escaped MutList iterator invalidation panic preserved
+  //    - 0-arg KVariant singleton cache equality/hash/show + sealed KVariant subclasses
+  //    - Scalarized I64x2/F64x2 SIMD bit/NaN/wrapping/shift/lane-order/load_bytes parity
+  //    - Option-free list.get / mutlist.pop fusion
+  //    - Multi-core par.map & par.reduce parity + deterministic error ordering
+  let src = [
+    "enum Tag0 { A, B, C }",
+    "enum Node4 { E, N(l: Node4, r: Node4, k: Int), V(x: Int), F(d: Float) }",
+    "const ROW_TBL: List[List[Int]] = [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 0, 4, 1, 3]]",
+    "fn pick5_w4(idx: Int, m0: Int, m1: Int, m2: Int, m3: Int, m4: Int) -> Int = match idx {",
+    "  0 => m0, 1 => m1, 2 => m2, 3 => m3, _ => m4",
+    "}",
+    "fn kernel_mux_hoist(seed: Int) -> Int {",
+    "  let m0 = seed + 1; let m1 = seed + 3; let m2 = seed + 7; let m3 = seed + 11; let m4 = seed + 17",
+    "  let mut outer = 0; let mut acc = seed",
+    "  while outer < 2 {",
+    "    let w0 = m0 ^ outer; let w1 = m1 + outer; let w2 = m2 ^ (outer * 5); let w3 = m3 + 9; let w4 = m4 ^ 13",
+    "    let mut v0 = acc.wrapping_add(w0); let mut v1 = acc.wrapping_sub(w1)",
+    "    let mut v2 = acc.wrapping_mul(3).wrapping_add(w2); let mut v3 = (acc ^ w3).wrapping_add(w4)",
+    "    let mut r = 0",
+    "    while r < 6 {",
+    "      let row = ROW_TBL[r % 3]",
+    "      let x0 = pick5_w4(row[0], w0, w1, w2, w3, w4)",
+    "      let x1 = pick5_w4(row[1], w0, w1, w2, w3, w4)",
+    "      let x2 = pick5_w4(row[2], w0, w1, w2, w3, w4)",
+    "      let x3 = pick5_w4(row[3], w0, w1, w2, w3, w4)",
+    "      let x4 = pick5_w4(row[4], w0, w1, w2, w3, w4)",
+    "      v0 = v0.wrapping_add(v1).wrapping_add(x0); v1 = (v1 ^ v0) ^ (v1 >>> 7)",
+    "      v2 = v2.wrapping_add(v3).wrapping_add(x1); v3 = (v3 ^ v2) ^ (v3 << 5)",
+    "      v0 = v0.wrapping_add(v2).wrapping_add(x2); v2 = (v2 ^ v0) ^ (v2 >>> 11)",
+    "      v1 = v1.wrapping_add(v3).wrapping_add(x3); v3 = (v3 ^ v1) ^ (v3 >>> 3)",
+    "      v0 = v0.wrapping_sub(x4); v1 = v1.wrapping_add(x0 ^ x2)",
+    "      v2 = v2.wrapping_add(x1 ^ x3); v3 = v3.wrapping_sub(x4 ^ r)",
+    "      v0 = v0.wrapping_add(v3); v1 = v1.wrapping_sub(v2)",
+    "      v2 = v2.wrapping_add(v0); v3 = v3.wrapping_sub(v1)",
+    "      r = r + 1",
+    "    }",
+    "    acc = acc ^ v0 ^ v1 ^ v2 ^ v3",
+    "    outer = outer + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn bump_alias(xs: MutList[Int]) -> Int / Mut { xs.set(0, 99); xs.push(44); xs.len }",
+    "fn local_mutlist_and_oob() -> (Int, Int, String, String, String, Int) / Mut {",
+    "  let a = MutList[Int].new()",
+    "  let f = MutList[Float].new()",
+    "  let mut i = 0",
+    "  while i < 8 { a.push(i * 10); f.push(i.to_float() * 0.5); i = i + 1 }",
+    "  a.set(3, 999); f.set(2, -0.0)",
+    "  let hi32 = 1 << 32",
+    "  let e_r = match recover { a[hi32] } { .Err(e) => e.primary, .Ok(_) => \"ok\" }",
+    "  let e_w = match recover { a.set(hi32, 1); 0 } { .Err(e) => e.primary, .Ok(_) => \"ok\" }",
+    "  let e_n = match recover { a[-1] } { .Err(e) => e.primary, .Ok(_) => \"ok\" }",
+    "  let popped = match a.pop() { .Some(v) => v, .None => -1 }",
+    "  let snap = a.snapshot()",
+    "  // Escaped alias: MUST stay KMutable and share mutations across helper calls!",
+    "  let esc = MutList[Int].new()",
+    "  esc.push(1); esc.push(2); esc.push(3)",
+    "  let alias = esc",
+    "  let esc_snap_before = esc.snapshot()",
+    "  let alen = bump_alias(alias)",
+    "  let esc_chk = esc[0] * 100 + esc[3] + alen + esc_snap_before[0]",
+    "  (snap[3] + popped + a.len, f[2].to_bits(), e_r, e_w, e_n, esc_chk)",
+    "}",
+    "fn simd_scalarized_kernel(n: Int, raw: Bytes) -> (Int, Int, Int, Int, Int, String) / {} {",
+    "  let mut iv = I64x2.from_lanes(n + 1, -n - 2)",
+    "  let mut fv = F64x2.from_lanes(-0.0, 9.0)",
+    "  let step = I64x2.from_lanes(0x123456789abcdef, -7046029254386353131)",
+    "  let mut i = 0",
+    "  while i < 16 {",
+    "    iv = iv.add(step).xor(I64x2.from_lanes(i, i * 3 + 1))",
+    "    iv = iv.shl(i + 65).or(iv.ushr(63 - (i & 63)))",
+    "    fv = fv.add(F64x2.splat(0.25)).mul(F64x2.from_lanes(1.0, 0.5))",
+    "    i = i + 1",
+    "  }",
+    "  let mn = F64x2.from_lanes(-0.0, 4.0).min(F64x2.from_lanes(0.0, 2.0))",
+    "  let mx = F64x2.from_lanes(-0.0, 1.0).max(F64x2.from_lanes(0.0, 0.0 / 0.0))",
+    "  let sq = F64x2.from_lanes(16.0, -4.0).sqrt()",
+    "  let mask = I64x2.from_lanes(1, 5).lt_mask(I64x2.from_lanes(2, 3))",
+    "  let bsel = mask.bitselect(I64x2.from_lanes(100, 200), I64x2.from_lanes(300, 400))",
+    "  let ld = I64x2.load_bytes(raw, 0)",
+    "  let rep = ld.replace(n & 1, 777)",
+    "  let fb = fv.to_bits()",
+    "  let oob = match recover { I64x2.load_bytes(raw, 8).extract(0) } { .Err(e) => e.primary, .Ok(_) => \"ok\" }",
+    "  (iv.wrapping_sum() ^ bsel.extract(0) ^ bsel.extract(1) ^ rep.extract(0) ^ rep.extract(1),",
+    "   fb.extract(0) ^ fb.extract(1),",
+    "   mn.extract(0).to_bits(), mx.extract(0).to_bits() ^ mx.extract(1).to_bits(),",
+    "   sq.extract(0).to_bits() ^ sq.extract(1).to_bits(), oob)",
+    "}",
+    "fn par_work(x: Int) -> Int / {} = (x * x + 3) ^ (x << 5)",
+    "fn main() -> (Int, Int, Int, String, String, String, Int, Int, Int, Int, Int, Int, String, Bool, Int, Int, String) / Mut {",
+    "  let kh = kernel_mux_hoist(42)",
+    "  let (ml_sum, nz_bits, e_r, e_w, e_n, esc_chk) = local_mutlist_and_oob()",
+    "  let raw = Bytes.build { b => let mut k = 0; while k < 16 { b.push_byte((k * 17 + 3) & 255); k = k + 1 } }",
+    "  let (s0, s1, s2, s3, s4, s_oob) = simd_scalarized_kernel(7, raw)",
+    "  let a1: Tag0 = .A; let a2: Tag0 = .A; let b1: Tag0 = .B",
+    "  let t_eq = (a1 == a2) && !(a1 == b1) && (Node4.E == Node4.E) && (Node4.N(.E, .V(5), 9) == Node4.N(.E, .V(5), 9))",
+    "  let xs = List[Int].build { b => let mut k = 0; while k < 96 { b.push(k); k = k + 1 } }",
+    "  let ys = par.map(xs, x => par_work(x))",
+    "  let mut pm_xor = 0; let mut j = 0",
+    "  while j < ys.len { match ys.get(j) { .Some(v) => pm_xor = pm_xor ^ v, .None => unit }; j = j + 1 }",
+    "  let pr_sum = match par.reduce(xs, (a, b) => a + b) { .Some(v) => v, .None => -1 }",
+    "  let pm_err = match recover { par.map(xs, x => if x == 50 { panic(\"p50\") } else { x }) } { .Err(e) => e.primary, .Ok(_) => \"ok\" }",
+    "  (kh, ml_sum, nz_bits, e_r, e_w, e_n, esc_chk, s0, s1, s2, s3, s4, s_oob, t_eq, pm_xor, pr_sum, pm_err)",
+    "}"
+  ].join("\n")
+  await assert_jvm_matches_eval("wave4_unbox_jdk21", src)?
+
+  // 2. JDK 21 virtual-thread net.* loopback + sleep_ms + cancellation test (run directly on JVM)
+  let net_src = [
+    "fn main() -> (Int, Int, String) / {IO, Async, Mut} {",
+    "  let l = match await net.tcp_listen(\"127.0.0.1\", 0) { .Ok(h) => h, .Err(e) => panic(e) }",
+    "  let (_, port) = match net.local_addr(l) { .Ok(a) => a, .Err(e) => panic(e) }",
+    "  let srv = await async.spawn {",
+    "    let (sh, _, _) = match await net.tcp_accept(l) { .Ok(v) => v, .Err(e) => panic(e) }",
+    "    ignore(net.tcp_set_nodelay(sh, true))",
+    "    let got = match await net.tcp_read(sh, 16) { .Ok(b) => b, .Err(e) => panic(e) }",
+    "    ignore(await net.tcp_write(sh, got))",
+    "    ignore(net.close(sh))",
+    "    got.len",
+    "  }",
+    "  let ch = match await net.tcp_connect(\"127.0.0.1\", port) { .Ok(h) => h, .Err(e) => panic(e) }",
+    "  ignore(net.tcp_set_nodelay(ch, true))",
+    "  ignore(await net.tcp_write(ch, b\"keel21\"))",
+    "  let rep = match await net.tcp_read(ch, 16) { .Ok(b) => b, .Err(e) => panic(e) }",
+    "  ignore(net.close(ch))",
+    "  let slen = match await srv.join() { .Ok(n) => n, .Err(f) => panic(f.primary) }",
+    "  ignore(net.close(l))",
+    "  ignore(await net.sleep_ms(1))",
+    "  let cancel_res = recover {",
+    "    await async.scope { _ =>",
+    "      let _t = await async.spawn { ignore(await net.sleep_ms(5000)) }",
+    "      panic(\"cancel_net\")",
+    "    }",
+    "  }",
+    "  let cmsg = match cancel_res { .Err(f) => f.primary, .Ok(_) => \"ok\" }",
+    "  let rstr = match rep.to_string() { .Ok(s) => s, .Err(e) => e }",
+    "  (slen, rep.len, rstr.concat(\":\").concat(cmsg))",
+    "}"
+  ].join("\n")
+  let (ncode, nout, nerr) = run_jvm_src("wave4_net_vthreads", net_src)?
+  if ncode != 0 {
+    return .Err("wave4_net_vthreads failed rc=${ncode} stderr=${nerr} stdout=${nout}")
+  }
+  let want_net = "value: (6, 6, \"keel21:cancel_net\")\ntrace: []\n"
+  if nout != want_net {
+    return .Err("wave4_net_vthreads mismatch\n--- want ---\n${want_net}\n--- got ---\n${nout}")
+  }
+  .Ok(unit)
 }

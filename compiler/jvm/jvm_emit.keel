@@ -8,8 +8,9 @@ import module jvm.jvm_bytes as jb
 import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox as unbox
+import module jvm.jvm_unbox_ops as uops
 
-// Direct JVM bytecode emitter (classfile major version 52 = Java 8).
+// Direct JVM bytecode emitter (classfile major version 65 = JDK 21).
 // Emits resumable step methods `public static int f<id>(KeelRt, KeelRt$Frame, int)`
 // sharded across KeelProgram$C<k> and initializer shards KeelProgram$I<k> so neither
 // the 65,535-byte Code limit nor the 65,535-entry constant pool limit is breached.
@@ -324,6 +325,7 @@ fn init_step(st: InitState) -> Result[Unit, String] / Mut {
 fn emit_func(
   f: ir.Func,
   fn_id: Int,
+  funcs: List[ir.Func],
   fn_ids: Map[String, Int],
   mi: unbox.SpanTable,
   plan: unbox.UnboxPlan,
@@ -333,6 +335,7 @@ fn emit_func(
   let c = jc.code()
   let locals = std_locals()
   let stk = empty_stack()
+  let mut max_stk = if f.params.len * 2 + 8 > 16 { f.params.len * 2 + 8 } else { 16 }
 
   // Allocate state IDs: block entry labels first, then resume PCs after step ops.
   let block_state = MutMap[Int, Int].new()
@@ -408,11 +411,22 @@ fn emit_func(
       let key = "${b.label}:${ii}"
       if is_step_op(ins.op) {
         let next_pc = match resume_state.get(key) { .Some(v) => v, .None => 0 }
+        let rlbl = match resume_asm.get(key) { .Some(v) => v, .None => 0 }
+        let mut inline_continue = true
         match ins.op {
           .ConstGet(name) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, name)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "constGet", "(LKeelRt;LKeelRt$Frame;${str_desc}III)I")
+            match plan.const_ids.get(name) {
+              .Some(cid) => {
+                jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, cid); push_string_literal(c, p, name)
+                jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+                jc.invoke_static(c, p, rt_cls, "constGetIdxStep", "(LKeelRt;LKeelRt$Frame;I${str_desc}III)I")
+              },
+              .None => {
+                jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, name)
+                jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+                jc.invoke_static(c, p, rt_cls, "constGet", "(LKeelRt;LKeelRt$Frame;${str_desc}III)I")
+              }
+            }
           },
           .Binary(op) => {
             let pos_flag = if op == "==" { 1 } else { 0 }
@@ -423,14 +437,50 @@ fn emit_func(
           },
           .CallDirect(name) => {
             let tid = match fn_ids.get(name) { .Some(id) => id, .None => return .Err("unknown function ${name} in JVM emit") }
+            match plan.eligible.get(tid) {
+              .Some(owner_cls) => {
+                let callee = funcs[tid]
+                let mdesc = match plan.descs.get(tid) { .Some(d) => d, .None => "" }
+                if mdesc != "" && ins.args.len == callee.params.len {
+                  let need_stk = ins.args.len * 2 + 8
+                  if need_stk > max_stk { max_stk = need_stk }
+                  let slow_call_lbl = next_label(lg)
+                  jc.aload(c, 0)
+                  jc.aload(c, 1)
+                  jc.invoke_static(c, p, rt_cls, "canCallDirectFast", "(L${rt_cls};L${frame_cls};)I")
+                  jc.branch(c, 153, slow_call_lbl) // ifeq slow_call_lbl
+                  store_slot_begin(c, p, ins.dst)
+                  jc.aload(c, 0)
+                  jc.aload(c, 1)
+                  jc.invoke_static(c, p, rt_cls, "frameDepth", "(L${frame_cls};)I")
+                  jc.op(c, 4) // iconst_1
+                  jc.op(c, 96) // iadd
+                  let mut ai = 0
+                  while ai < ins.args.len {
+                    load_slot(c, p, ins.args[ai])
+                    uops.unbox_to(c, p, callee.params[ai])
+                    ai = ai + 1
+                  }
+                  jc.invoke_static(c, p, owner_cls, "u${tid}", mdesc)
+                  uops.box_from(c, p, callee.ret)
+                  store_slot_end(c)
+                  jc.goto_w(c, rlbl)
+                  jc.mark(c, slow_call_lbl)
+                  jc.frame_at(c, slow_call_lbl, locals, stk)
+                }
+              },
+              .None => unit
+            }
             jc.aload(c, 0); jc.aload(c, 1); jc.push_int(c, p, tid); push_obj_array(c, p, ins.args)
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "callDirect", "(LKeelRt;LKeelRt$Frame;I${obj_arr_desc}III)I")
+            inline_continue = false
           },
           .CallIndirect => {
             jc.aload(c, 0); jc.aload(c, 1); push_obj_array(c, p, ins.args)
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "callIndirect", "(LKeelRt;LKeelRt$Frame;${obj_arr_desc}III)I")
+            inline_continue = false
           },
           .CallWitness(mname) => {
             jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, mname); push_obj_array(c, p, ins.args)
@@ -441,6 +491,7 @@ fn emit_func(
             jc.aload(c, 0); jc.aload(c, 1)
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "deferRun", "(LKeelRt;LKeelRt$Frame;III)I")
+            inline_continue = false
           },
           .CollectionOp(op) => {
             jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
@@ -453,29 +504,77 @@ fn emit_func(
             jc.invoke_static(c, p, rt_cls, "builderOpCall", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
           },
           .MutexOp(op) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "mutexOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            if op == "new" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "mutexNew", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else if op == "get" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "mutexGet", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else if op == "set" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "mutexSet", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else if op == "with_lock" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "mutexWithLock", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else {
+              jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "mutexOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            }
           },
           .ChannelOp(op) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "channelOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            if op == "new" && ins.args.len == 0 {
+              jc.aload(c, 0); jc.aload(c, 1)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "channelNew", "(LKeelRt;LKeelRt$Frame;III)I")
+            } else if op == "send" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "channelSend", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else if op == "recv" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "channelRecv", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else if op == "close" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "channelClose", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else {
+              jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "channelOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            }
           },
           .TaskOp(op) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "taskOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            if op == "join" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "taskJoin", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else if op == "cancel" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "taskCancel", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else {
+              jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "taskOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            }
           },
           .AsyncAwait => {
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "asyncAwait", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            inline_continue = false
           },
           .AsyncScope => {
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "asyncScope", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            inline_continue = false
           },
           .ParMap => {
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
@@ -493,18 +592,42 @@ fn emit_func(
             jc.invoke_static(c, p, rt_cls, "ioOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
           },
           .AsyncIoOp(op) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "asyncIoOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            if op == "tcp_read" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "asyncTcpRead", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else if op == "tcp_write" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "asyncTcpWrite", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else if op == "sleep_ms" && ins.args.len == 1 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "asyncSleepMs", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
+            } else {
+              jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "asyncIoOp", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            }
           },
           .Panic => {
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "doPanic", "(LKeelRt;LKeelRt$Frame;${obj_desc}I)I")
+            inline_continue = false
           },
           _ => return .Err("unhandled step op in JVM emit")
         }
-        jc.op(c, 172) // ireturn
-        let rlbl = match resume_asm.get(key) { .Some(v) => v, .None => 0 }
+        if inline_continue {
+          let fall_lbl = next_label(lg)
+          jc.op(c, 89) // dup
+          jc.branch(c, 153, fall_lbl) // ifeq fall_lbl (ST_CONTINUE == 0)
+          jc.op(c, 172) // ireturn
+          jc.mark(c, fall_lbl)
+          jc.frame_at(c, fall_lbl, locals, [.VInt])
+          jc.op(c, 87) // pop
+        } else {
+          jc.op(c, 172) // ireturn
+        }
         jc.mark(c, rlbl)
         jc.frame_at(c, rlbl, locals, stk)
       } else {
@@ -753,7 +876,6 @@ fn emit_func(
   jc.invoke_static(c, p, rt_cls, "doUnreachable", "(LKeelRt;LKeelRt$Frame;I)I")
   jc.op(c, 172) // ireturn
 
-  let max_stk = if f.params.len * 2 + 8 > 16 { f.params.len * 2 + 8 } else { 16 }
   jc.build_method(c, jc.acc_public | jc.acc_static, "f${fn_id}", step_desc, max_stk, 4)
 }
 
@@ -788,7 +910,7 @@ fn emit_chunk_classes(
     let mut count = 0
     while start + count < prog.functions.len && count < funcs_per_chunk {
       let fi = start + count
-      let m = emit_func(prog.functions[fi], fi, fn_ids, mi, plan, p, cls_name)?
+      let m = emit_func(prog.functions[fi], fi, prog.functions, fn_ids, mi, plan, p, cls_name)?
       methods.push(m)
       fn_owner.push(cls_name)
       count = count + 1
