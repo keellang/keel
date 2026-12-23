@@ -1060,6 +1060,221 @@ done:
 }
 #endif
 
+#ifdef _WIN32
+static const char *map_file_win_error(DWORD code, bool reading) {
+    if (reading && (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND || code == ERROR_INVALID_DRIVE)) {
+        return "missing";
+    }
+    if (code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION || code == ERROR_PRIVILEGE_NOT_HELD) {
+        return "denied";
+    }
+    return "io error";
+}
+#else
+static const char *map_file_errno(int code, bool reading) {
+    if (reading && code == ENOENT) return "missing";
+    if (code == EACCES || code == EPERM) return "denied";
+    return "io error";
+}
+#endif
+
+static int32_t read_file_bytes_direct(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                      KeelObjString *path) {
+    if (path->len == 0 || has_nul_str(path)) {
+        return finish_result_rooted(rt, frame, dst, "io error", 0);
+    }
+#ifdef _WIN32
+    wchar_t *wide = to_wide(path->data);
+    if (!wide) return finish_result_rooted(rt, frame, dst, "io error", 0);
+    HANDLE h = CreateFileW(wide, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    DWORD open_err = GetLastError();
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) {
+        return finish_result_rooted(rt, frame, dst, map_file_win_error(open_err, true), 0);
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        return finish_result_rooted(rt, frame, dst, map_file_win_error(e, true), 0);
+    }
+    if (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(h);
+        return finish_result_rooted(rt, frame, dst, "io error", 0);
+    }
+    uint64_t fsize64 = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
+#else
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path->data, flags);
+    if (fd < 0) {
+        return finish_result_rooted(rt, frame, dst, map_file_errno(errno, true), 0);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return finish_result_rooted(rt, frame, dst, map_file_errno(e, true), 0);
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        return finish_result_rooted(rt, frame, dst, "io error", 0);
+    }
+    uint64_t fsize64 = (S_ISREG(st.st_mode) && st.st_size > 0) ? (uint64_t)st.st_size : 0u;
+#endif
+    if (fsize64 > (uint64_t)(SIZE_MAX - sizeof(KeelObjByteBuf))) {
+#ifdef _WIN32
+        CloseHandle(h);
+#else
+        close(fd);
+#endif
+        return finish_result_rooted(rt, frame, dst, "io error", 0);
+    }
+
+    size_t mark = rt->temp_root_count;
+    size_t cap = (size_t)fsize64;
+    size_t total = 0;
+    size_t r_buf = 0;
+    bool has_buf = false;
+    const char *error = NULL;
+
+    if (cap > 0) {
+        KeelObjByteBuf *buf = keel_alloc_byte_buf(rt, cap);
+        r_buf = keel_gc_root_push(rt, keel_val_obj(&buf->hdr));
+        has_buf = true;
+        while (total < cap) {
+            size_t want = cap - total;
+            if (want > 0x40000000u) want = 0x40000000u;
+#ifdef _WIN32
+            DWORD got = 0;
+            if (!ReadFile(h, buf->data + total, (DWORD)want, &got, NULL)) {
+                error = map_file_win_error(GetLastError(), true);
+                break;
+            }
+            if (got == 0) break;
+            total += (size_t)got;
+#else
+            ssize_t got = read(fd, buf->data + total, want);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) { error = map_file_errno(errno, true); break; }
+            if (got == 0) break;
+            total += (size_t)got;
+#endif
+        }
+    }
+
+    /* Handle files with 0 reported size (e.g. /proc, FIFO) or concurrent growth past fsize. */
+    if (!error && total == cap) {
+        uint8_t extra[8192];
+        for (;;) {
+#ifdef _WIN32
+            DWORD got = 0;
+            if (!ReadFile(h, extra, (DWORD)sizeof(extra), &got, NULL)) {
+                error = map_file_win_error(GetLastError(), true);
+                break;
+            }
+            if (got == 0) break;
+            size_t n = (size_t)got;
+#else
+            ssize_t got = read(fd, extra, sizeof(extra));
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) { error = map_file_errno(errno, true); break; }
+            if (got == 0) break;
+            size_t n = (size_t)got;
+#endif
+            if (!has_buf) {
+                size_t ncap = n < 4096u ? 4096u : n;
+                KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, ncap);
+                r_buf = keel_gc_root_push(rt, keel_val_obj(&nb->hdr));
+                has_buf = true;
+                cap = ncap;
+            } else if (n > cap - total) {
+                size_t need = total + n;
+                if (need < total || need > SIZE_MAX - sizeof(KeelObjByteBuf)) {
+                    error = "io error";
+                    break;
+                }
+                size_t ncap = cap ? cap : 4096u;
+                while (ncap < need) {
+                    if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+                    ncap *= 2;
+                }
+                KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, ncap);
+                KeelObjByteBuf *old = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[r_buf]);
+                if (total > 0) memcpy(nb->data, old->data, total);
+                rt->temp_roots[r_buf] = keel_val_obj(&nb->hdr);
+                cap = ncap;
+            }
+            KeelObjByteBuf *cur = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[r_buf]);
+            memcpy(cur->data + total, extra, n);
+            total += n;
+        }
+    }
+
+#ifdef _WIN32
+    if (!CloseHandle(h) && !error) error = map_file_win_error(GetLastError(), true);
+#else
+    if (close(fd) != 0 && !error) error = map_file_errno(errno, true);
+#endif
+
+    size_t r_ok = 0;
+    if (!error) {
+        KeelObjBytes *bs = (total == 0)
+            ? keel_alloc_bytes_copy(rt, NULL, 0)
+            : keel_alloc_bytes_view(rt, r_buf, 0, total);
+        r_ok = keel_gc_root_push(rt, keel_val_obj(&bs->hdr));
+    }
+    int32_t res_st = finish_result_rooted(rt, frame, dst, error, r_ok);
+    keel_gc_root_pop(rt, mark);
+    return res_st;
+}
+
+#ifdef _WIN32
+static int32_t write_file_bytes_direct_win(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                           KeelObjString *path, KeelObjBytes *bs) {
+    if (path->len == 0 || has_nul_str(path)) {
+        return finish_result_rooted(rt, frame, dst, "io error", 0);
+    }
+    wchar_t *wide = to_wide(path->data);
+    if (!wide) return finish_result_rooted(rt, frame, dst, "io error", 0);
+    HANDLE h = CreateFileW(wide, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    DWORD open_err = GetLastError();
+    free(wide);
+    const char *error = NULL;
+    if (h == INVALID_HANDLE_VALUE) {
+        error = map_file_win_error(open_err, false);
+    } else {
+        const uint8_t *data = (bs->len > 0 && bs->buf) ? (bs->buf->data + bs->start) : (const uint8_t *)"";
+        size_t rem = bs->len;
+        while (rem > 0) {
+            size_t chunk = rem > 0x40000000u ? 0x40000000u : rem;
+            DWORD written = 0;
+            if (!WriteFile(h, data, (DWORD)chunk, &written, NULL)) {
+                error = map_file_win_error(GetLastError(), false);
+                break;
+            }
+            if (written == 0) { error = "io error"; break; }
+            data += written;
+            rem -= (size_t)written;
+        }
+        if (!CloseHandle(h) && !error) error = map_file_win_error(GetLastError(), false);
+    }
+    size_t mark = rt->temp_root_count;
+    size_t r_u = keel_gc_root_push(rt, keel_val_unit());
+    int32_t res_st = finish_result_rooted(rt, frame, dst, error, r_u);
+    keel_gc_root_pop(rt, mark);
+    return res_st;
+}
+#endif
+
 int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                         const int32_t *args, int32_t argc, int32_t span_id, bool *handled) {
     *handled = true;
@@ -1412,6 +1627,22 @@ int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
         keel_gc_root_pop(rt, mark);
         return st;
     }
+
+    if (strcmp(op, "read_file_bytes") == 0 && argc == 1) {
+        KeelObjString *path = expect_string_slot(frame, args[0]);
+        if (!path) return keel_raise_fatal_span_id(rt, "invalid verified IR: Io_op", span_id);
+        return read_file_bytes_direct(rt, frame, dst, path);
+    }
+#ifdef _WIN32
+    if (strcmp(op, "write_file_bytes") == 0 && argc == 2) {
+        KeelObjString *path = expect_string_slot(frame, args[0]);
+        KeelObjHdr *bh = keel_val_as_obj(frame->hdr.slots[args[1]]);
+        if (!path || !bh || bh->kind != KEEL_OBJ_BYTES) {
+            return keel_raise_fatal_span_id(rt, "invalid verified IR: Io_op", span_id);
+        }
+        return write_file_bytes_direct_win(rt, frame, dst, path, (KeelObjBytes *)bh);
+    }
+#endif
 
     if (strncmp(op, "net_", 4) == 0) {
         return keel_reactor_sync_op(rt, frame, dst, op, args, argc, span_id, handled);

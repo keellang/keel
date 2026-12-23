@@ -327,6 +327,18 @@ int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_
     return 1;
 }
 
+int32_t keel_fast_minor_gc_retry(KeelRt *rt) {
+    if (!rt || rt->worker_id != 0 || rt->gc_stress_enabled || rt->gc_stats_enabled ||
+        rt->prof != NULL || rt->ctfe_budget != NULL || !rt->nursery_base) {
+        return 0;
+    }
+    size_t used_before = keel_rt_nursery_used(rt);
+    if (used_before == 0) return 0;
+    keel_gc_minor(rt);
+    size_t used_after = keel_rt_nursery_used(rt);
+    return (used_after < used_before && rt->hdr.nursery_limit > rt->hdr.nursery_cur) ? 1 : 0;
+}
+
 KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                                 int32_t slot_count, int32_t entry_pc,
                                 KeelStepFn step_fn, int32_t span_id,
@@ -464,6 +476,7 @@ int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
         callee->hdr.slots[desc->param_slots[i]] = arg_vals[i];
     }
     if (caller) {
+        if (span_id >= 0) caller->last_span = span_id;
         if (next_pc >= 0) caller->hdr.pc = next_pc;
         caller->resume_dst = resume_dst;
     }
@@ -892,6 +905,7 @@ int32_t keel_start_cont_hash(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t
     cf->cont_state = 0;
     cf->cont_aux0 = 0;
     cf->cont_aux1 = has_out_hs ? 1 : 0;
+    if (span_id >= 0) caller->last_span = span_id;
     if (next_pc >= 0) caller->hdr.pc = next_pc;
     caller->resume_dst = dst;
     keel_task_push_frame(rt->current_task, cf);
@@ -908,6 +922,7 @@ int32_t keel_start_cont_equal(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_
     cf->cont_state = 0;
     cf->cont_aux0 = key_mode ? 1 : 0;
     cf->cont_aux1 = negate ? 1 : 0;
+    if (span_id >= 0) caller->last_span = span_id;
     if (next_pc >= 0) caller->hdr.pc = next_pc;
     caller->resume_dst = dst;
     keel_task_push_frame(rt->current_task, cf);
@@ -925,6 +940,7 @@ int32_t keel_start_cont_table_op(KeelRt *rt, KeelFrame *caller, int32_t dst, int
     cf->cont_state = 0;
     cf->cont_aux0 = has_val ? 1 : 0;
     cf->cont_op = op;
+    if (span_id >= 0) caller->last_span = span_id;
     if (next_pc >= 0) caller->hdr.pc = next_pc;
     caller->resume_dst = dst;
     keel_task_push_frame(rt->current_task, cf);
@@ -952,6 +968,7 @@ int32_t keel_start_cont_list_iter(KeelRt *rt, KeelFrame *caller, int32_t dst, in
     cf->cont_aux1 = 0; /* current index */
     cf->cont_i64 = 0;  /* saved version */
     keel_gc_root_pop(rt, mark);
+    if (span_id >= 0) caller->last_span = span_id;
     if (next_pc >= 0) caller->hdr.pc = next_pc;
     caller->resume_dst = dst;
     keel_task_push_frame(rt->current_task, cf);
@@ -969,6 +986,7 @@ static int32_t push_par_reduce_node(KeelRt *rt, KeelFrame *caller, int32_t resum
     cf->cont_aux0 = start;
     cf->cont_aux1 = count;
     cf->cont_i64 = wrap_some ? 1 : 0;
+    if (span_id >= 0) caller->last_span = span_id;
     if (next_pc >= 0) caller->hdr.pc = next_pc;
     caller->resume_dst = resume_dst;
     keel_task_push_frame(rt->current_task, cf);
@@ -2185,6 +2203,7 @@ int32_t keel_rt_call_direct(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t f
                 for (int32_t i = 0; i < argc; i++) {
                     dst_slots[pslots[i]] = src_slots[args[i]];
                 }
+                if (span_id >= 0) frame->last_span = span_id;
                 frame->hdr.pc = next_pc;
                 frame->resume_dst = dst;
                 KeelObjTask *task = rt->current_task;
@@ -2606,6 +2625,7 @@ int32_t keel_rt_task_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
             keel_gc_root_pop(rt, mark);
             return KEEL_OK;
         }
+        if (span_id >= 0) frame->last_span = span_id;
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
         KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_TASK_JOIN, 1, frame->depth, span_id);
@@ -2653,7 +2673,7 @@ int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
 
 int32_t keel_rt_async_await(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t val_slot,
                             int32_t span_id, int32_t next_pc) {
-    (void)span_id;
+    if (span_id >= 0) frame->last_span = span_id;
     frame->hdr.pc = next_pc;
     frame->resume_dst = dst;
     task_park_yield(rt, rt->current_task, frame->hdr.slots[val_slot]);
@@ -2678,6 +2698,7 @@ int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
     owner->scope = new_sc;
     keel_gc_write_barrier_obj(rt, &owner->hdr, &new_sc->hdr);
 
+    if (span_id >= 0) frame->last_span = span_id;
     frame->hdr.pc = next_pc;
     frame->resume_dst = dst;
 
@@ -3055,6 +3076,7 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
     wrt->ctfe_budget = NULL;
     wrt->gc_stats_enabled = parent_rt->gc_stats_enabled;
     wrt->gc_stress_enabled = parent_rt->gc_stress_enabled;
+    keel_rt_sync_ticks_needed(wrt);
 #ifdef KEEL_DEBUG_GC
     wrt->gc_shadow_check_enabled = parent_rt->gc_shadow_check_enabled;
     wrt->gc_shadow_checks = 0;
@@ -3913,12 +3935,14 @@ bool keel_sched_init_consts(KeelRt *rt, KeelObjFailure **out_fail) {
         if (rt->const_states[i] == KEEL_CONST_DONE) continue;
         int32_t budget = 10000;
         rt->ctfe_budget = &budget;
+        keel_rt_sync_ticks_needed(rt);
         rt->const_states[i] = KEEL_CONST_ACTIVE;
 
         KeelVal cval = keel_val_unit();
         KeelObjFailure *cfail = NULL;
         bool ok = run_single_fn(rt, rt->mod->consts[i].fn_id, false, &cval, &cfail);
         rt->ctfe_budget = NULL;
+        keel_rt_sync_ticks_needed(rt);
 
         if (!ok) {
             rt->const_states[i] = KEEL_CONST_UNINIT;
@@ -4064,6 +4088,7 @@ void keel_sched_reset_call_state(KeelRt *rt) {
     rt->has_fatal = false;
     rt->fatal_failure = NULL;
     rt->ctfe_budget = NULL;
+    keel_rt_sync_ticks_needed(rt);
     rt->trace_count = 0;
     rt->temp_root_count = 0;
     keel_stack_arena_release(rt, 0);
