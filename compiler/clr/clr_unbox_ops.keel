@@ -18,7 +18,12 @@ pub enum ClrTy {
   F64,
   Bool,
   I32,
-  Val
+  Val,
+  I64x2,
+  F64x2,
+  FastListI64,
+  I64Arr,
+  ClassData
 }
 
 pub enum ScalarConst {
@@ -46,6 +51,8 @@ pub fn clr_ty(t: ir.IrTy) -> ClrTy / {} = match t {
   .TFloat => .F64,
   .TBool => .Bool,
   .TRune => .I32,
+  .TI64x2 => .I64x2,
+  .TF64x2 => .F64x2,
   _ => .Val
 }
 
@@ -54,7 +61,12 @@ pub fn il_ty_name(t: ClrTy) -> String / {} = match t {
   .F64 => "float64",
   .Bool => "bool",
   .I32 => "int32",
-  .Val => "class ".concat(abi.val_class)
+  .Val => "class ".concat(abi.val_class),
+  .I64x2 => abi.simd_i64x2_type,
+  .F64x2 => abi.simd_f64x2_type,
+  .FastListI64 => "class ".concat(abi.fast_list_i64_class),
+  .I64Arr => "int64[]",
+  .ClassData => "class ".concat(abi.class_data_class)
 }
 
 pub fn is_scalar_ir_ty(t: ir.IrTy) -> Bool / {} = match t {
@@ -62,6 +74,16 @@ pub fn is_scalar_ir_ty(t: ir.IrTy) -> Bool / {} = match t {
   .TFloat => true,
   .TBool => true,
   .TRune => true,
+  _ => false
+}
+
+pub fn is_promotable_cell_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TInt => true,
+  .TFloat => true,
+  .TBool => true,
+  .TRune => true,
+  .TI64x2 => true,
+  .TF64x2 => true,
   _ => false
 }
 
@@ -108,7 +130,7 @@ pub fn non_escaping_scalar_cells(f: ir.Func) -> Map[Int, ir.IrTy] / Mut {
       let ins = b.code[ii]
       match ins.op {
         .CellNew => match ins.ty {
-          .TCell(inner) if is_scalar_ir_ty(inner) => ignore(cand.insert(ins.dst, inner)),
+          .TCell(inner) if is_promotable_cell_ty(inner) => ignore(cand.insert(ins.dst, inner)),
           _ => unit
         },
         _ => unit
@@ -1284,6 +1306,7 @@ pub record LocalAlloc(
   loc_m: Map[Int, Int],
   ty_m: Map[Int, ClrTy],
   loc_tys: List[ClrTy],
+  cd_slots: Map[Int, Int],
   mux_arr_slot: Int
 )
 
@@ -1297,6 +1320,9 @@ pub fn alloc_unbox_locals(
   fused_conds: Map[Int, ir.Instr],
   inline_ranges: Map[Int, (Int, Int, Bool)],
   inline_joins: Map[Int, List[Int]],
+  inline_dep: Map[Int, Int],
+  override_tys: Map[Int, ClrTy],
+  hoisted_cd: Map[Int, Bool],
   use_counts: Map[Int, Int],
   need_mux_arr: Bool
 ) -> LocalAlloc / Mut {
@@ -1335,7 +1361,11 @@ pub fn alloc_unbox_locals(
     let b = f.blocks[cur_bi]
     let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
     if !skipped {
-      let mark_use: fn(Int, Int) -> Unit / Mut = (ssa, pos) => {
+      let mark_use: fn(Int, Int) -> Unit / Mut = (raw_ssa, pos) => {
+        let ssa = match inline_dep.get(raw_ssa) {
+          .Some(dep_s) => dep_s,
+          .None => raw_ssa
+        }
         match no_slot_ssas.get(ssa) {
           .Some(true) => unit,
           _ => match def_blk.get(ssa) {
@@ -1458,7 +1488,10 @@ pub fn alloc_unbox_locals(
               .None => {
                 let ct = match promo_cells.get(ins.dst) {
                   .Some(inner) => clr_ty(inner),
-                  .None => clr_ty(ins.ty)
+                  .None => match override_tys.get(ins.dst) {
+                    .Some(ot) => ot,
+                    .None => clr_ty(ins.ty)
+                  }
                 }
                 let id = loc_tys.len
                 loc_tys.push(ct)
@@ -1480,6 +1513,9 @@ pub fn alloc_unbox_locals(
   let pool_b = MutList[Int].new()
   let pool_i = MutList[Int].new()
   let pool_v = MutList[Int].new()
+  let pool_i2 = MutList[Int].new()
+  let pool_f2 = MutList[Int].new()
+  let pool_ia = MutList[Int].new()
 
   bi = 0
   while bi < f.blocks.len {
@@ -1491,11 +1527,17 @@ pub fn alloc_unbox_locals(
       let free_b = MutList[Int].new()
       let free_i = MutList[Int].new()
       let free_v = MutList[Int].new()
+      let free_i2 = MutList[Int].new()
+      let free_f2 = MutList[Int].new()
+      let free_ia = MutList[Int].new()
       let mut pj = 0; while pj < pool_j.len { free_j.push(pool_j[pj]); pj = pj + 1 }
       let mut pd = 0; while pd < pool_d.len { free_d.push(pool_d[pd]); pd = pd + 1 }
       let mut pb = 0; while pb < pool_b.len { free_b.push(pool_b[pb]); pb = pb + 1 }
       let mut pii = 0; while pii < pool_i.len { free_i.push(pool_i[pii]); pii = pii + 1 }
       let mut pv = 0; while pv < pool_v.len { free_v.push(pool_v[pv]); pv = pv + 1 }
+      let mut pi2 = 0; while pi2 < pool_i2.len { free_i2.push(pool_i2[pi2]); pi2 = pi2 + 1 }
+      let mut pf2 = 0; while pf2 < pool_f2.len { free_f2.push(pool_f2[pf2]); pf2 = pf2 + 1 }
+      let mut pia = 0; while pia < pool_ia.len { free_ia.push(pool_ia[pia]); pia = pia + 1 }
       let live = MutList[(Int, Int, ClrTy, Int)].new()
 
       let mut ii = 0
@@ -1509,7 +1551,10 @@ pub fn alloc_unbox_locals(
         if !elided && is_used {
           match loc_m.get(ins.dst) {
             .None => {
-              let ct = clr_ty(ins.ty)
+              let ct = match override_tys.get(ins.dst) {
+                .Some(ot) => ot,
+                .None => clr_ty(ins.ty)
+              }
               let phys = match ct {
                 .I64 => match free_j.pop() {
                   .Some(s) => s,
@@ -1530,7 +1575,20 @@ pub fn alloc_unbox_locals(
                 .Val => match free_v.pop() {
                   .Some(s) => s,
                   .None => { let s = loc_tys.len; loc_tys.push(.Val); pool_v.push(s); s }
-                }
+                },
+                .I64x2 => match free_i2.pop() {
+                  .Some(s) => s,
+                  .None => { let s = loc_tys.len; loc_tys.push(.I64x2); pool_i2.push(s); s }
+                },
+                .F64x2 => match free_f2.pop() {
+                  .Some(s) => s,
+                  .None => { let s = loc_tys.len; loc_tys.push(.F64x2); pool_f2.push(s); s }
+                },
+                .I64Arr => match free_ia.pop() {
+                  .Some(s) => s,
+                  .None => { let s = loc_tys.len; loc_tys.push(.I64Arr); pool_ia.push(s); s }
+                },
+                _ => { let s = loc_tys.len; loc_tys.push(ct); s }
               }
               ignore(loc_m.insert(ins.dst, phys))
               ignore(ty_m.insert(ins.dst, ct))
@@ -1541,7 +1599,11 @@ pub fn alloc_unbox_locals(
                   .F64 => free_d.push(phys),
                   .Bool => free_b.push(phys),
                   .I32 => free_i.push(phys),
-                  .Val => free_v.push(phys)
+                  .Val => free_v.push(phys),
+                  .I64x2 => free_i2.push(phys),
+                  .F64x2 => free_f2.push(phys),
+                  .I64Arr => free_ia.push(phys),
+                  _ => unit
                 }
               } else {
                 live.push((ins.dst, phys, ct, lu))
@@ -1559,7 +1621,11 @@ pub fn alloc_unbox_locals(
               .F64 => free_d.push(lphys),
               .Bool => free_b.push(lphys),
               .I32 => free_i.push(lphys),
-              .Val => free_v.push(lphys)
+              .Val => free_v.push(lphys),
+              .I64x2 => free_i2.push(lphys),
+              .F64x2 => free_f2.push(lphys),
+              .I64Arr => free_ia.push(lphys),
+              _ => unit
             }
             live.set(li, (lssa, lphys, lct, -1))
           }
@@ -1571,6 +1637,45 @@ pub fn alloc_unbox_locals(
     bi = bi + 1
   }
 
+  let cd_slots = MutMap[Int, Int].new()
+  pi = 0
+  while pi < entry_pslots.len {
+    let ssa = entry_pslots[pi]
+    match hoisted_cd.get(ssa) {
+      .Some(true) => {
+        let s = loc_tys.len
+        loc_tys.push(.ClassData)
+        ignore(cd_slots.insert(ssa, s))
+      },
+      _ => unit
+    }
+    pi = pi + 1
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ssa = b.code[ii].dst
+        match hoisted_cd.get(ssa) {
+          .Some(true) => match cd_slots.get(ssa) {
+            .None => {
+              let s = loc_tys.len
+              loc_tys.push(.ClassData)
+              ignore(cd_slots.insert(ssa, s))
+            },
+            .Some(_) => unit
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
   let mux_arr_slot = if need_mux_arr { loc_tys.len } else { -1 }
-  LocalAlloc(loc_m.snapshot(), ty_m.snapshot(), loc_tys.snapshot(), mux_arr_slot)
+  LocalAlloc(loc_m.snapshot(), ty_m.snapshot(), loc_tys.snapshot(), cd_slots.snapshot(), mux_arr_slot)
 }

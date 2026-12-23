@@ -1,12 +1,24 @@
 // Keel CLR Managed Runtime Shim (ABI v1)
-// Pure C# 5 compatible; zero external dependencies (compiles with csc.exe v4.0, Roslyn csc.dll, or mcs).
+// Modern cross-platform .NET (CoreCLR / RyuJIT, .NET 10 / 11+) compiled via Roslyn csc.dll.
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Buffers.Text;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace Keel.Clr
 {
@@ -184,6 +196,99 @@ namespace Keel.Clr
         }
     }
 
+    public readonly struct SimdI64x2
+    {
+        public readonly Vector128<long> V;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdI64x2(Vector128<long> v) { V = v; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdI64x2(long lo, long hi) { V = Vector128.Create(lo, hi); }
+        public long Lo { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(0); } }
+        public long Hi { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(1); } }
+    }
+
+    public readonly struct SimdF64x2
+    {
+        public readonly Vector128<double> V;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdF64x2(Vector128<double> v) { V = v; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdF64x2(double lo, double hi) { V = Vector128.Create(lo, hi); }
+        public double Lo { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(0); } }
+        public double Hi { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(1); } }
+    }
+
+    public sealed class FastListI64
+    {
+        public long[] Arr;
+        public int Len;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public FastListI64()
+        {
+            Arr = new long[8];
+            Len = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private long[] Grow(long[] ia, int n)
+        {
+            long[] next = new long[ia.Length == 0 ? 8 : ia.Length * 2];
+            if (n > 0) Array.Copy(ia, 0, next, 0, n);
+            Arr = next;
+            return next;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Push(long v)
+        {
+            long[] ia = Arr;
+            int n = Len;
+            if ((uint)n >= (uint)ia.Length) ia = Grow(ia, n);
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ia), (nint)(uint)n) = v;
+            Len = n + 1;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public long Get(Rt rt, long idx, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)Len) Rt.ThrowOobPub(rt, spanId);
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)idx);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Set(Rt rt, long idx, long val, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)Len) Rt.ThrowOobPub(rt, spanId);
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)idx) = val;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Val GetOpt(long idx)
+        {
+            if ((ulong)idx >= (ulong)(uint)Len) return Val.NoneVal;
+            return Val.SomeI64(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)idx));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Val Pop()
+        {
+            int n = Len;
+            if (n == 0) return Val.NoneVal;
+            n--;
+            Len = n;
+            return Val.SomeI64(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)(uint)n));
+        }
+
+        public Val Snapshot()
+        {
+            int n = Len;
+            long[] cp = new long[n];
+            if (n > 0) Array.Copy(Arr, 0, cp, 0, n);
+            return new Val { Kind = ValKind.List, PKind = 1, Obj = cp, TagInt = n };
+        }
+    }
+
     public sealed class ClassData
     {
         public string[] Names;
@@ -246,10 +351,19 @@ namespace Keel.Clr
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void PushStringUtf8Tail(string s, int startChar)
         {
-            int remChars = s.Length - startChar;
-            int need = ScalarOps.StrictUtf8.GetByteCount(s.ToCharArray(), startChar, remChars);
+            ReadOnlySpan<char> tail = s.AsSpan(startChar);
+            int need = ScalarOps.StrictUtf8.GetByteCount(tail);
             if (Len + need > Data.Length) Grow(Len + need);
-            Len += ScalarOps.StrictUtf8.GetBytes(s, startChar, remChars, Data, Len);
+            Len += ScalarOps.StrictUtf8.GetBytes(tail, Data.AsSpan(Len));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushI64(long v)
+        {
+            if (Len + 24 > Data.Length) Grow(Len + 24);
+            int written;
+            Utf8Formatter.TryFormat(v, Data.AsSpan(Len), out written);
+            Len += written;
         }
 
         public void PushBytes(byte[] src)
@@ -295,6 +409,7 @@ namespace Keel.Clr
     public sealed class MutexObj
     {
         public Val Contents;
+        public Val CachedGuard;
         public bool Locked;
         public bool Poisoned;
         public MutexObj(Val contents) { Contents = contents; }
@@ -478,19 +593,15 @@ namespace Keel.Clr
             if (k == 1) return MakeInt(cd.PrimBits[idx]);
             return ScalarOps.FloatFromBits(cd.PrimBits[idx]);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public long GetClassFieldI64(int idx)
         {
-            ClassData cd = (ClassData)Obj;
-            return cd.PrimKinds[idx] == 1 ? cd.PrimBits[idx] : cd.Arr[idx].I;
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(((ClassData)Obj).PrimBits), idx);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public double GetClassFieldF64(int idx)
         {
-            ClassData cd = (ClassData)Obj;
-            if (cd.PrimKinds[idx] == 2) return BitConverter.Int64BitsToDouble(cd.PrimBits[idx]);
-            Val v = cd.Arr[idx];
-            return BitConverter.Int64BitsToDouble(v.I);
+            return Unsafe.As<long, double>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(((ClassData)Obj).PrimBits), idx));
         }
         [MethodImpl((MethodImplOptions)256)]
         public void SetClassFieldObj(int idx, Val v)
@@ -513,21 +624,15 @@ namespace Keel.Clr
             cd.PrimKinds[idx] = 0;
             cd.Arr[idx] = v;
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetClassFieldI64(int idx, long v)
         {
-            ClassData cd = (ClassData)Obj;
-            cd.PrimBits[idx] = v;
-            cd.PrimKinds[idx] = 1;
-            cd.Arr[idx] = null;
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(((ClassData)Obj).PrimBits), idx) = v;
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetClassFieldF64(int idx, double v)
         {
-            ClassData cd = (ClassData)Obj;
-            cd.PrimBits[idx] = BitConverter.DoubleToInt64Bits(v);
-            cd.PrimKinds[idx] = 2;
-            cd.Arr[idx] = null;
+            Unsafe.As<long, double>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(((ClassData)Obj).PrimBits), idx)) = v;
         }
 
         public static Val MakeListI64(int cap)
@@ -784,11 +889,25 @@ namespace Keel.Clr
             if (n == 3) return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = args[2] }, PKind = 7, V0 = args[0], V1 = args[1] };
             return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, Arr = args }, PKind = 0 };
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [ThreadStatic]
+        private static Dictionary<string, Val> _var0Cache;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val MakeVariant0(string owner, string tag)
         {
             if (object.ReferenceEquals(tag, "None") && object.ReferenceEquals(owner, "Option")) return NoneVal;
-            return new Val { Kind = ValKind.Variant, PKind = 9, S = tag, Obj = owner };
+            return MakeVariant0Cached(owner, tag);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Val MakeVariant0Cached(string owner, string tag)
+        {
+            Dictionary<string, Val> c = _var0Cache;
+            if (c == null) { c = new Dictionary<string, Val>(32, StringComparer.Ordinal); _var0Cache = c; }
+            string key = owner + "\0" + tag;
+            Val v;
+            if (c.TryGetValue(key, out v)) return v;
+            v = new Val { Kind = ValKind.Variant, PKind = 9, S = tag, Obj = owner };
+            if (c.Count < 1024) c[key] = v;
+            return v;
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant1(string owner, string tag, Val a0)
@@ -2817,6 +2936,36 @@ namespace Keel.Clr
             return "io error";
         }
 
+        private static byte[] ReadAllBytesFast(string path)
+        {
+            using (SafeFileHandle h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.SequentialScan))
+            {
+                long len64 = RandomAccess.GetLength(h);
+                if (len64 == 0L) return Val.EmptyBytes;
+                int len = checked((int)len64);
+                byte[] buf = new byte[len];
+                int off = 0;
+                while (off < len)
+                {
+                    int n = RandomAccess.Read(h, buf.AsSpan(off), off);
+                    if (n == 0) break;
+                    off += n;
+                }
+                if (off == len) return buf;
+                byte[] exact = new byte[off];
+                Buffer.BlockCopy(buf, 0, exact, 0, off);
+                return exact;
+            }
+        }
+
+        private static void WriteAllBytesFast(string path, ReadOnlySpan<byte> data)
+        {
+            using (SafeFileHandle h = File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.None))
+            {
+                if (data.Length > 0) RandomAccess.Write(h, data, 0);
+            }
+        }
+
         public static Val Exec(string op, Val[] xs)
         {
             try
@@ -2854,20 +3003,20 @@ namespace Keel.Clr
                             return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(ms.ToArray())));
                         }
                     case "read_file":
-                        return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(File.ReadAllBytes(xs[0].S))));
+                        return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(ReadAllBytesFast(xs[0].S))));
                     case "write_file":
-                        File.WriteAllBytes(xs[0].S, ScalarOps.StrictUtf8.GetBytes(xs[1].S));
+                        WriteAllBytesFast(xs[0].S, ScalarOps.StrictUtf8.GetBytes(xs[1].S));
                         return Val.Ok(Val.Unit);
                     case "read_file_bytes":
-                        return Val.Ok(Val.MakeBytes(File.ReadAllBytes(xs[0].S)));
+                        return Val.Ok(Val.MakeBytes(ReadAllBytesFast(xs[0].S)));
                     case "write_file_bytes":
-                        File.WriteAllBytes(xs[0].S, xs[1].RawBytes());
+                        WriteAllBytesFast(xs[0].S, xs[1].RawBytes());
                         return Val.Ok(Val.Unit);
                     case "create_file_excl":
-                        using (FileStream fs = new FileStream(xs[0].S, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        using (SafeFileHandle h = File.OpenHandle(xs[0].S, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.None))
                         {
                             byte[] raw = xs[1].RawBytes();
-                            fs.Write(raw, 0, raw.Length);
+                            if (raw.Length > 0) RandomAccess.Write(h, raw, 0);
                         }
                         return Val.Ok(Val.Unit);
                     case "realpath":
@@ -2966,7 +3115,7 @@ namespace Keel.Clr
         public List<int> Batch = new List<int>();
     }
 
-    internal enum FiberStatus { Fresh, Running, Receiving, Woken, Joining, Draining, Interrupted, Finished }
+    internal enum FiberStatus { Fresh, Running, Receiving, Woken, Joining, Draining, WaitingIo, Interrupted, Finished }
 
     internal sealed class Fiber
     {
@@ -2983,21 +3132,137 @@ namespace Keel.Clr
         public TaskObj JoinTarget;
         public DrainState Drain;
         public int DrainChild;
+        public CancellationTokenSource IoCts;
         public Failure InterruptReason;
         public DrainState InterruptDrain;
         public Stack<Frame> Stack = new Stack<Frame>();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public CancellationTokenSource RentCts()
+        {
+            CancellationTokenSource cts = IoCts;
+            if (cts != null && cts.TryReset()) return cts;
+            if (cts != null) { try { cts.Dispose(); } catch { } }
+            cts = new CancellationTokenSource();
+            IoCts = cts;
+            return cts;
+        }
     }
 
-    internal sealed class QueueItem { public int Id; public int Gen; public QueueItem(int i, int g) { Id = i; Gen = g; } }
+    internal readonly struct NetCompletion
+    {
+        public readonly int FiberId;
+        public readonly int Gen;
+        public readonly Val Result;
+        public NetCompletion(int fid, int gen, Val res) { FiberId = fid; Gen = gen; Result = res; }
+    }
+
+    internal sealed class NetManager : IDisposable
+    {
+        private readonly ConcurrentDictionary<long, Socket> _sockets = new ConcurrentDictionary<long, Socket>();
+        private long _nextHandle = 0;
+        public readonly ConcurrentQueue<NetCompletion> Completions = new ConcurrentQueue<NetCompletion>();
+        public readonly ManualResetEventSlim Signal = new ManualResetEventSlim(false);
+
+        public long AddSocket(Socket s)
+        {
+            long h = Interlocked.Increment(ref _nextHandle);
+            _sockets[h] = s;
+            return h;
+        }
+
+        public bool TryGetSocket(long h, out Socket s) { return _sockets.TryGetValue(h, out s); }
+
+        public bool RemoveSocket(long h, out Socket s) { return _sockets.TryRemove(h, out s); }
+
+        public void Post(int fid, int gen, Val res)
+        {
+            Completions.Enqueue(new NetCompletion(fid, gen, res));
+            Signal.Set();
+        }
+
+        public static IPAddress ResolveIp(string host)
+        {
+            if (string.IsNullOrEmpty(host) || host == "localhost") return IPAddress.Loopback;
+            IPAddress ip;
+            if (IPAddress.TryParse(host, out ip)) return ip;
+            IPAddress[] addrs = Dns.GetHostAddresses(host);
+            for (int i = 0; i < addrs.Length; i++)
+                if (addrs[i].AddressFamily == AddressFamily.InterNetwork) return addrs[i];
+            if (addrs.Length > 0) return addrs[0];
+            throw new SocketException((int)SocketError.HostNotFound);
+        }
+
+        public Val ExecSync(string op, Val[] xs)
+        {
+            long h = xs[0].I;
+            if (op == "net_close")
+            {
+                Socket s;
+                if (!RemoveSocket(h, out s)) return Val.Err(Val.MakeString("invalid handle"));
+                try { s.Dispose(); } catch { }
+                return Val.Ok(Val.Unit);
+            }
+            Socket sock;
+            if (!TryGetSocket(h, out sock)) return Val.Err(Val.MakeString("invalid handle"));
+            try
+            {
+                if (op == "net_shutdown_write")
+                {
+                    sock.Shutdown(SocketShutdown.Send);
+                    return Val.Ok(Val.Unit);
+                }
+                if (op == "net_local_addr")
+                {
+                    IPEndPoint ep = (IPEndPoint)sock.LocalEndPoint;
+                    return Val.Ok(Val.MakeTuple2(Val.MakeString(ep.Address.ToString()), Val.MakeInt(ep.Port)));
+                }
+                if (op == "net_peer_addr")
+                {
+                    IPEndPoint ep = (IPEndPoint)sock.RemoteEndPoint;
+                    return Val.Ok(Val.MakeTuple2(Val.MakeString(ep.Address.ToString()), Val.MakeInt(ep.Port)));
+                }
+                if (op == "net_tcp_set_nodelay")
+                {
+                    sock.NoDelay = xs[1].B;
+                    return Val.Ok(Val.Unit);
+                }
+                return Val.Err(Val.MakeString("unsupported"));
+            }
+            catch (Exception ex)
+            {
+                return Val.Err(Val.MakeString(ex.Message));
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (KeyValuePair<long, Socket> kv in _sockets)
+            {
+                try { kv.Value.Dispose(); } catch { }
+            }
+            _sockets.Clear();
+            Signal.Dispose();
+        }
+    }
+
+    internal readonly struct QueueItem
+    {
+        public readonly int Id;
+        public readonly int Gen;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public QueueItem(int i, int g) { Id = i; Gen = g; }
+    }
 
     internal sealed class Scheduler
     {
         public int Current;
-        public Dictionary<int, Fiber> Fibers = new Dictionary<int, Fiber>();
+        public Fiber[] Fibers = new Fiber[32];
         public int NextFiber = 1;
-        public Dictionary<int, GroupState> Groups = new Dictionary<int, GroupState>();
+        public GroupState[] Groups = new GroupState[16];
         public int NextGroup = 1;
         public Queue<QueueItem> Ready = new Queue<QueueItem>();
+        public int PendingIo;
 
         public Scheduler(Span at)
         {
@@ -3009,6 +3274,62 @@ namespace Keel.Clr
             Fibers[0] = root;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetFiber(int id, out Fiber f)
+        {
+            Fiber[] arr = Fibers;
+            if ((uint)id < (uint)arr.Length)
+            {
+                f = arr[id];
+                return f != null;
+            }
+            f = null;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetFiber(int id, Fiber f)
+        {
+            if (id >= Fibers.Length) GrowFibers(id + 1);
+            Fibers[id] = f;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowFibers(int minCap)
+        {
+            int next = Fibers.Length * 2;
+            while (next < minCap) next *= 2;
+            Array.Resize(ref Fibers, next);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void RemoveFiber(int id)
+        {
+            if ((uint)id < (uint)Fibers.Length) Fibers[id] = null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetGroup(int id, GroupState g)
+        {
+            if (id >= Groups.Length) GrowGroups(id + 1);
+            Groups[id] = g;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowGroups(int minCap)
+        {
+            int next = Groups.Length * 2;
+            while (next < minCap) next *= 2;
+            Array.Resize(ref Groups, next);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void RemoveGroup(int id)
+        {
+            if ((uint)id < (uint)Groups.Length) Groups[id] = null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void Enqueue(int id)
         {
             Fiber t = Fibers[id];
@@ -3037,7 +3358,7 @@ namespace Keel.Clr
             f.Group = gid;
             f.FreshAt = at;
             f.FreshCb = cb;
-            Fibers[id] = f;
+            SetFiber(id, f);
             Groups[gid].Children.Add(id);
             Enqueue(id);
             return Val.MakeTask(h);
@@ -3057,7 +3378,7 @@ namespace Keel.Clr
         public void Interrupt(int id, Failure reason)
         {
             Fiber t;
-            if (!Fibers.TryGetValue(id, out t)) return;
+            if (!TryGetFiber(id, out t)) return;
             if (t.Status == FiberStatus.Finished) return;
             if (t.Status == FiberStatus.Fresh) { FinishTask(id, false, null, reason); return; }
             if (t.Status == FiberStatus.Running || t.Status == FiberStatus.Interrupted)
@@ -3070,13 +3391,20 @@ namespace Keel.Clr
             else if (t.Status == FiberStatus.Joining)
             {
                 Fiber tf;
-                if (Fibers.TryGetValue(t.JoinTarget.Id, out tf)) Unregister(tf.Waiters, id);
+                if (TryGetFiber(t.JoinTarget.Id, out tf)) Unregister(tf.Waiters, id);
             }
             else if (t.Status == FiberStatus.Draining)
             {
                 Fiber cf;
-                if (Fibers.TryGetValue(t.DrainChild, out cf)) Unregister(cf.Waiters, id);
+                if (TryGetFiber(t.DrainChild, out cf)) Unregister(cf.Waiters, id);
                 d = t.Drain;
+            }
+            else if (t.Status == FiberStatus.WaitingIo)
+            {
+                PendingIo--;
+                CancellationTokenSource cts = t.IoCts;
+                t.IoCts = null;
+                if (cts != null) { try { cts.Cancel(); } catch { } }
             }
             t.Status = FiberStatus.Interrupted;
             t.InterruptReason = reason;
@@ -3084,6 +3412,7 @@ namespace Keel.Clr
             Enqueue(id);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Failure TakeCancel()
         {
             Fiber t = Fibers[Current];
@@ -3101,6 +3430,7 @@ namespace Keel.Clr
             if (p != null) Interrupt(Current, p);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void WakeReader(int id, Val v)
         {
             Fiber t = Fibers[id];
@@ -3113,7 +3443,7 @@ namespace Keel.Clr
         {
             Fiber owner = Fibers[Current];
             int id = NextGroup++;
-            Groups[id] = new GroupState(owner.Group, at);
+            SetGroup(id, new GroupState(owner.Group, at));
             owner.Group = id;
             return Val.MakeScope(id);
         }
@@ -3153,14 +3483,14 @@ namespace Keel.Clr
                 }
                 int cid = d.Batch[d.Batch.Count - 1];
                 Fiber child;
-                if (!Fibers.TryGetValue(cid, out child))
+                if (!TryGetFiber(cid, out child))
                 {
                     d.Batch.RemoveAt(d.Batch.Count - 1);
                 }
                 else if (child.Status == FiberStatus.Finished)
                 {
                     if (!child.Task.Ok && !child.Task.Joined) AddFailure(d, child.Task.Error);
-                    Fibers.Remove(cid);
+                    RemoveFiber(cid);
                     d.Batch.RemoveAt(d.Batch.Count - 1);
                 }
                 else
@@ -3174,7 +3504,7 @@ namespace Keel.Clr
                 }
             }
             owner.Group = g.Previous;
-            if (gid != 0) Groups.Remove(gid);
+            if (gid != 0) RemoveGroup(gid);
             resOk = d.Ok; resVal = d.Value; resErr = d.Error;
             return true;
         }
@@ -3183,6 +3513,7 @@ namespace Keel.Clr
     public sealed class Rt
     {
         private readonly List<string> _sources = new List<string>();
+        private string[] _sourcesArr = Array.Empty<string>();
         private readonly List<Span> _spans = new List<Span>();
         private readonly Dictionary<string, SchemaInfo> _schemas = new Dictionary<string, SchemaInfo>();
         private readonly List<SchemaInfo> _schemaList = new List<SchemaInfo>();
@@ -3200,15 +3531,329 @@ namespace Keel.Clr
         private bool _cliMode;
         private int _cliRetKind = -1;
 
-        private readonly List<int> _args = new List<int>();
+        private int[] _argsBuf = new int[32];
+        private int _argsLen;
+        private readonly Val[] _arg1 = new Val[1];
+        private readonly Val[] _arg2 = new Val[2];
+        private readonly Val[] _arg3 = new Val[3];
+        private readonly Val[] _arg4 = new Val[4];
+        private readonly Val[] _lockArg1 = new Val[1];
+        private readonly Val[] _lockArg2 = new Val[2];
         private readonly List<string> _strs = new List<string>();
-        private readonly List<int> _edgeDst = new List<int>();
-        private readonly List<int> _edgeSrc = new List<int>();
+        private int[] _edgeDstBuf = new int[32];
+        private int[] _edgeSrcBuf = new int[32];
+        private Val[] _edgeValsBuf = new Val[32];
+        private int _edgeLen;
 
         private readonly Dictionary<string, Val> _constCache = new Dictionary<string, Val>();
         private readonly HashSet<string> _constActive = new HashSet<string>();
         private readonly List<string> _traceLog = new List<string>();
         private Scheduler _sched = new Scheduler(Span.None);
+        private NetManager _net;
+
+        public Rt() { }
+
+        private Rt(Rt parent)
+        {
+            _sources = parent._sources;
+            _sourcesArr = parent._sourcesArr;
+            _spans = parent._spans;
+            _schemas = parent._schemas;
+            _schemaArr = parent._schemaArr;
+            _consts = parent._consts;
+            _constOrder = parent._constOrder;
+            _constIdByName = parent._constIdByName;
+            _constSlots = parent._constSlots;
+            _constCache = parent._constCache;
+            _funcs = parent._funcs;
+            _funcArr = parent._funcArr;
+            _handlerSlots = parent._handlerSlots;
+            _entryName = parent._entryName;
+            _bounded = false;
+            _maxDepth = parent._maxDepth;
+        }
+
+        private void DrainNetCompletions()
+        {
+            if (_net == null) return;
+            NetCompletion c;
+            while (_net.Completions.TryDequeue(out c))
+            {
+                Fiber tf;
+                if (_sched.TryGetFiber(c.FiberId, out tf) && tf.Status == FiberStatus.WaitingIo && tf.Generation == c.Gen)
+                {
+                    _sched.PendingIo--;
+                    _sched.WakeReader(c.FiberId, c.Result);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ParkForIoWithCts(CancellationTokenSource cts, out int fid, out int gen)
+        {
+            fid = _sched.Current;
+            Fiber cur = _sched.Fibers[fid];
+            cur.IoCts = cts;
+            _sched.PendingIo++;
+            cur.Generation++;
+            gen = cur.Generation;
+            _sched.Suspend(FiberStatus.WaitingIo);
+            _ctrl = CtrlKind.Parked;
+        }
+
+        private static string UnwrapTaskErr(AggregateException ae)
+        {
+            if (ae == null) return "io error";
+            Exception inner = ae.InnerException ?? ae;
+            return inner.Message;
+        }
+
+        private int ExecAsyncIo(Frame f, string aux, Val[] xs)
+        {
+            Failure cancel = _sched.TakeCancel();
+            if (cancel != null) return PauseErr(cancel);
+            if (_net == null) _net = new NetManager();
+            if (aux == "sleep_ms")
+            {
+                long ms = xs[0].I;
+                if (ms < 0L) return SetVal(f, Val.Err(Val.MakeString("negative sleep duration")));
+                if (ms == 0L)
+                {
+                    _sched.Fibers[_sched.Current].WokenVal = Val.Ok(Val.Unit);
+                    _sched.Suspend(FiberStatus.Woken);
+                    _ctrl = CtrlKind.Parked;
+                    return 1;
+                }
+                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                int fid, gen;
+                ParkForIoWithCts(cts, out fid, out gen);
+                int delayMs = ms > (long)int.MaxValue ? int.MaxValue : (int)ms;
+                NetManager nm = _net;
+                Task.Delay(delayMs, cts.Token).ContinueWith(t =>
+                {
+                    if (!t.IsCanceled) nm.Post(fid, gen, Val.Ok(Val.Unit));
+                }, TaskScheduler.Default);
+                return 1;
+            }
+            if (aux == "tcp_listen")
+            {
+                string host = xs[0].S;
+                long port = xs[1].I;
+                if (port < 0L || port > 65535L) return SetVal(f, Val.Err(Val.MakeString("invalid port")));
+                try
+                {
+                    IPAddress ip = NetManager.ResolveIp(host);
+                    Socket s = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                    if (port > 0L) s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    s.Bind(new IPEndPoint(ip, (int)port));
+                    s.Listen(512);
+                    long h = _net.AddSocket(s);
+                    return SetVal(f, Val.Ok(Val.MakeInt(h)));
+                }
+                catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+            }
+            if (aux == "tcp_accept")
+            {
+                Socket ls;
+                if (!_net.TryGetSocket(xs[0].I, out ls)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
+                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationToken ct = cts.Token;
+                ValueTask<Socket> vt;
+                try { vt = ls.AcceptAsync(ct); }
+                catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                if (vt.IsCompletedSuccessfully)
+                {
+                    Socket client = vt.Result;
+                    long ch = _net.AddSocket(client);
+                    IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
+                    return SetVal(f, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
+                }
+                if (vt.IsFaulted)
+                {
+                    try { vt.GetAwaiter().GetResult(); }
+                    catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                }
+                int fid, gen;
+                ParkForIoWithCts(cts, out fid, out gen);
+                NetManager nm = _net;
+                vt.AsTask().ContinueWith(t =>
+                {
+                    if (t.IsCanceled || ct.IsCancellationRequested)
+                    {
+                        if (t.IsCompletedSuccessfully && t.Result != null) { try { t.Result.Dispose(); } catch { } }
+                        return;
+                    }
+                    if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
+                    Socket client = t.Result;
+                    long ch = nm.AddSocket(client);
+                    IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
+                    nm.Post(fid, gen, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
+                }, TaskScheduler.Default);
+                return 1;
+            }
+            if (aux == "tcp_connect")
+            {
+                string host = xs[0].S;
+                long port = xs[1].I;
+                if (port < 0L || port > 65535L) return SetVal(f, Val.Err(Val.MakeString("invalid port")));
+                IPAddress ip;
+                try { ip = NetManager.ResolveIp(host); }
+                catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                Socket s = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationToken ct = cts.Token;
+                ValueTask vt;
+                try { vt = s.ConnectAsync(new IPEndPoint(ip, (int)port), ct); }
+                catch (Exception ex) { try { s.Dispose(); } catch { } return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                if (vt.IsCompletedSuccessfully)
+                {
+                    long ch = _net.AddSocket(s);
+                    return SetVal(f, Val.Ok(Val.MakeInt(ch)));
+                }
+                if (vt.IsFaulted)
+                {
+                    try { s.Dispose(); } catch { }
+                    try { vt.GetAwaiter().GetResult(); }
+                    catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                }
+                int fid, gen;
+                ParkForIoWithCts(cts, out fid, out gen);
+                NetManager nm = _net;
+                vt.AsTask().ContinueWith(t =>
+                {
+                    if (t.IsCanceled || ct.IsCancellationRequested) { try { s.Dispose(); } catch { } return; }
+                    if (t.IsFaulted) { try { s.Dispose(); } catch { } nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
+                    long ch = nm.AddSocket(s);
+                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(ch)));
+                }, TaskScheduler.Default);
+                return 1;
+            }
+            if (aux == "tcp_read")
+            {
+                Socket sock;
+                if (!_net.TryGetSocket(xs[0].I, out sock)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
+                long maxB = xs[1].I;
+                if (maxB < 0L) return SetVal(f, Val.Err(Val.MakeString("negative read length")));
+                if (maxB == 0L) return SetVal(f, Val.Ok(Val.EmptyBytesVal));
+                int cap = maxB > 1048576L ? 1048576 : (int)maxB;
+                byte[] poolBuf = ArrayPool<byte>.Shared.Rent(cap);
+                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationToken ct = cts.Token;
+                ValueTask<int> vt;
+                try { vt = sock.ReceiveAsync(new Memory<byte>(poolBuf, 0, cap), SocketFlags.None, ct); }
+                catch (Exception ex) { ArrayPool<byte>.Shared.Return(poolBuf); return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                if (vt.IsCompletedSuccessfully)
+                {
+                    int n = vt.Result;
+                    Val res;
+                    if (n == 0) res = Val.Ok(Val.EmptyBytesVal);
+                    else
+                    {
+                        byte[] exact = new byte[n];
+                        Buffer.BlockCopy(poolBuf, 0, exact, 0, n);
+                        res = Val.Ok(Val.MakeBytes(exact));
+                    }
+                    ArrayPool<byte>.Shared.Return(poolBuf);
+                    return SetVal(f, res);
+                }
+                if (vt.IsFaulted)
+                {
+                    ArrayPool<byte>.Shared.Return(poolBuf);
+                    try { vt.GetAwaiter().GetResult(); }
+                    catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                }
+                int fid, gen;
+                ParkForIoWithCts(cts, out fid, out gen);
+                NetManager nm = _net;
+                vt.AsTask().ContinueWith(t =>
+                {
+                    try
+                    {
+                        if (t.IsCanceled || ct.IsCancellationRequested) return;
+                        if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
+                        int n = t.Result;
+                        if (n == 0) { nm.Post(fid, gen, Val.Ok(Val.EmptyBytesVal)); return; }
+                        byte[] exact = new byte[n];
+                        Buffer.BlockCopy(poolBuf, 0, exact, 0, n);
+                        nm.Post(fid, gen, Val.Ok(Val.MakeBytes(exact)));
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(poolBuf);
+                    }
+                }, TaskScheduler.Default);
+                return 1;
+            }
+            if (aux == "tcp_write")
+            {
+                Socket sock;
+                if (!_net.TryGetSocket(xs[0].I, out sock)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
+                byte[] raw = xs[1].RawBytes();
+                if (raw.Length == 0) return SetVal(f, Val.Ok(Val.MakeInt(0)));
+                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationToken ct = cts.Token;
+                ValueTask<int> vt;
+                try { vt = sock.SendAsync(new ReadOnlyMemory<byte>(raw), SocketFlags.None, ct); }
+                catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                if (vt.IsCompletedSuccessfully)
+                {
+                    return SetVal(f, Val.Ok(Val.MakeInt(vt.Result)));
+                }
+                if (vt.IsFaulted)
+                {
+                    try { vt.GetAwaiter().GetResult(); }
+                    catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                }
+                int fid, gen;
+                ParkForIoWithCts(cts, out fid, out gen);
+                NetManager nm = _net;
+                vt.AsTask().ContinueWith(t =>
+                {
+                    if (t.IsCanceled || ct.IsCancellationRequested) return;
+                    if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
+                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(t.Result)));
+                }, TaskScheduler.Default);
+                return 1;
+            }
+            return SetVal(f, Val.Err(Val.MakeString("unsupported")));
+        }
+
+        private Val ExecParReduceTree(Rt wrt, Val cb, FuncInfo rfi, Val[] caps, List<Val> items, int start, int count, int depth, Span at, out Failure err)
+        {
+            err = null;
+            if (count == 1) return items[start];
+            int mid = count / 2;
+            Val left, right;
+            if (count >= 32 && Environment.ProcessorCount > 1 && depth < 16)
+            {
+                Failure lerr = null, rerr = null;
+                Val lv = null, rv = null;
+                Parallel.Invoke(
+                    () => { Rt w1 = new Rt(this); lv = ExecParReduceTree(w1, cb, rfi, caps, items, start, mid, depth + 1, at, out lerr); },
+                    () => { Rt w2 = new Rt(this); rv = ExecParReduceTree(w2, cb, rfi, caps, items, start + mid, count - mid, depth + 1, at, out rerr); }
+                );
+                if (lerr != null) { err = lerr; return null; }
+                if (rerr != null) { err = rerr; return null; }
+                left = lv; right = rv;
+            }
+            else
+            {
+                left = ExecParReduceTree(wrt, cb, rfi, caps, items, start, mid, depth + 1, at, out err);
+                if (err != null) return null;
+                right = ExecParReduceTree(wrt, cb, rfi, caps, items, start + mid, count - mid, depth + 1, at, out err);
+                if (err != null) return null;
+            }
+            Val[] callArgs = new Val[caps.Length + 2];
+            if (caps.Length > 0) Array.Copy(caps, 0, callArgs, 0, caps.Length);
+            callArgs[caps.Length] = left;
+            callArgs[caps.Length + 1] = right;
+            if (rfi.Fast != null)
+            {
+                try { return rfi.Fast(wrt, depth, callArgs); }
+                catch (GuestPanicException gp) { err = gp.Failure; return null; }
+            }
+            return wrt.ApplyPure(depth - 1, at, cb.S, callArgs, out err);
+        }
 
         private bool _bounded;
         private int _maxDepth = 4096;
@@ -3273,6 +3918,7 @@ namespace Keel.Clr
             _entryName = name;
             _cliMode = cliMode != 0;
             _cliRetKind = cliRetKind;
+            _sourcesArr = _sources.ToArray();
             for (int i = 0; i < _schemaList.Count; i++)
                 _schemaList[i].FieldNames = _schemaList[i].Fields.ToArray();
             _schemaArr = _schemaList.ToArray();
@@ -3300,36 +3946,67 @@ namespace Keel.Clr
             return string.Equals(a, b, StringComparison.Ordinal);
         }
 
-        public void ClearArgs() { _args.Clear(); }
-        public void PushArg(int slot) { _args.Add(slot); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ClearArgs() { _argsLen = 0; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushArg(int slot)
+        {
+            int n = _argsLen;
+            if (n == _argsBuf.Length) Array.Resize(ref _argsBuf, n * 2);
+            _argsBuf[n] = slot;
+            _argsLen = n + 1;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ClearStrs() { _strs.Clear(); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushStr(string s) { _strs.Add(s); }
 
-        public void BeginEdge() { _edgeDst.Clear(); _edgeSrc.Clear(); }
-        public void AddEdgePair(int dst, int src) { _edgeDst.Add(dst); _edgeSrc.Add(src); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void BeginEdge() { _edgeLen = 0; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AddEdgePair(int dst, int src)
+        {
+            int n = _edgeLen;
+            if (n == _edgeDstBuf.Length)
+            {
+                int next = n * 2;
+                Array.Resize(ref _edgeDstBuf, next);
+                Array.Resize(ref _edgeSrcBuf, next);
+                Array.Resize(ref _edgeValsBuf, next);
+            }
+            _edgeDstBuf[n] = dst;
+            _edgeSrcBuf[n] = src;
+            _edgeLen = n + 1;
+        }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CommitEdge(Frame f, int targetBlock)
         {
-            Val[] vals = new Val[_edgeSrc.Count];
-            for (int i = 0; i < vals.Length; i++) vals[i] = f.GetSlot(_edgeSrc[i]);
-            for (int i = 0; i < vals.Length; i++) f.SetSlot(_edgeDst[i], vals[i]);
+            int n = _edgeLen;
+            Val[] vals = _edgeValsBuf;
+            for (int i = 0; i < n; i++) vals[i] = f.GetSlot(_edgeSrcBuf[i]);
+            for (int i = 0; i < n; i++) f.SetSlot(_edgeDstBuf[i], vals[i]);
             f.Block = targetBlock;
             f.Pc = 0;
         }
 
         public void CommitTailSelf(Frame f, int entryBlock)
         {
-            Val[] vals = new Val[_edgeSrc.Count];
-            for (int i = 0; i < vals.Length; i++) vals[i] = f.GetSlot(_edgeSrc[i]);
+            int n = _edgeLen;
+            Val[] vals = _edgeValsBuf;
+            for (int i = 0; i < n; i++) vals[i] = f.GetSlot(_edgeSrcBuf[i]);
             Array.Clear(f.Slots, 0, f.Slots.Length);
-            for (int i = 0; i < vals.Length; i++) f.SetSlot(_edgeDst[i], vals[i]);
+            for (int i = 0; i < n; i++) f.SetSlot(_edgeDstBuf[i], vals[i]);
             f.Block = entryBlock;
             f.Pc = 0;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Truth(Frame f, int slot) { return f.GetSlot(slot).B ? 1 : 0; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public string TagOf(Frame f, int slot) { return f.GetSlot(slot).S; }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Tick(Frame f)
         {
             if (_bounded)
@@ -3340,11 +4017,13 @@ namespace Keel.Clr
             return 0;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int BeginInstr(Frame f, int nextPc, int dst, int srcId, int start, int stop, int line, int col)
         {
             f.Pc = nextPc;
             f.Dst = dst;
-            string src = (srcId >= 0 && srcId < _sources.Count) ? _sources[srcId] : "";
+            string[] srcs = _sourcesArr;
+            string src = (uint)srcId < (uint)srcs.Length ? srcs[srcId] : "";
             f.At = new Span(src, start, stop, line, col);
             if (_bounded)
             {
@@ -3411,11 +4090,24 @@ namespace Keel.Clr
 
         private int SetVal(Frame f, Val v) { f.SetSlot(f.Dst, v); return 0; }
 
-        private Val[] ReadArgs(Frame f)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Val[] ReadArgsScratch(Frame f)
         {
-            Val[] xs = new Val[_args.Count];
-            for (int i = 0; i < xs.Length; i++) xs[i] = f.GetSlot(_args[i]);
+            int n = _argsLen;
+            if (n == 0) return Val.EmptyVals;
+            Val[] xs = n == 1 ? _arg1 : (n == 2 ? _arg2 : (n == 3 ? _arg3 : (n == 4 ? _arg4 : new Val[n])));
+            int[] buf = _argsBuf;
+            for (int i = 0; i < n; i++) xs[i] = f.GetSlot(buf[i]);
             return xs;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Val[] CloneIfScratch(Val[] xs)
+        {
+            if (xs.Length == 0) return Val.EmptyVals;
+            Val[] cp = new Val[xs.Length];
+            Array.Copy(xs, 0, cp, 0, xs.Length);
+            return cp;
         }
 
         private int AdvanceIter(Frame f, IterationState it)
@@ -3468,9 +4160,10 @@ namespace Keel.Clr
             return PauseClosure(ctx.Callback, new Val[] { st.Left, val }, f.At, f.Depth + 1, cont);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public int ExecOp(Frame f, string op, string aux, int auxInt)
         {
-            Val[] xs = ReadArgs(f);
+            Val[] xs = ReadArgsScratch(f);
             Span at = f.At;
             Failure err = null;
             switch (op)
@@ -3491,15 +4184,51 @@ namespace Keel.Clr
                         return err != null ? PauseErr(err) : SetVal(f, r);
                     }
                 case "binary":
-                    if (aux == "==" || aux == "!=")
                     {
-                        bool eq = KeyOps.Compare(this, f.Depth, at, false, xs[0], xs[1], out err);
-                        if (err != null) return PauseErr(err);
-                        return SetVal(f, Val.MakeBool(aux == "==" ? eq : !eq));
-                    }
-                    {
-                        Val r = ScalarOps.Binary(at, aux, xs[0], xs[1], out err);
-                        return err != null ? PauseErr(err) : SetVal(f, r);
+                        Val a = xs[0], b = xs[1];
+                        if (a.Kind == ValKind.Int && b.Kind == ValKind.Int)
+                        {
+                            long x = a.I, y = b.I;
+                            if (aux.Length == 1)
+                            {
+                                char c = aux[0];
+                                if (c == '+')
+                                {
+                                    long r = unchecked(x + y);
+                                    if (((x ^ r) & (y ^ r)) < 0L) return PauseErr(Failure.Simple(at, "integer overflow"));
+                                    return SetVal(f, Val.MakeInt(r));
+                                }
+                                if (c == '-')
+                                {
+                                    long r = unchecked(x - y);
+                                    if (((x ^ y) & (x ^ r)) < 0L) return PauseErr(Failure.Simple(at, "integer overflow"));
+                                    return SetVal(f, Val.MakeInt(r));
+                                }
+                                if (c == '^') return SetVal(f, Val.MakeInt(x ^ y));
+                                if (c == '&') return SetVal(f, Val.MakeInt(x & y));
+                                if (c == '|') return SetVal(f, Val.MakeInt(x | y));
+                                if (c == '<') return SetVal(f, Val.MakeBool(x < y));
+                                if (c == '>') return SetVal(f, Val.MakeBool(x > y));
+                                if (c == '*')
+                                {
+                                    long r;
+                                    if (!ScalarOps.CheckedMul(x, y, out r)) return PauseErr(Failure.Simple(at, "integer overflow"));
+                                    return SetVal(f, Val.MakeInt(r));
+                                }
+                            }
+                            else if (aux == "==") return SetVal(f, Val.MakeBool(x == y));
+                            else if (aux == "!=") return SetVal(f, Val.MakeBool(x != y));
+                            else if (aux == "<=") return SetVal(f, Val.MakeBool(x <= y));
+                            else if (aux == ">=") return SetVal(f, Val.MakeBool(x >= y));
+                        }
+                        if (aux == "==" || aux == "!=")
+                        {
+                            bool eq = KeyOps.Compare(this, f.Depth, at, false, a, b, out err);
+                            if (err != null) return PauseErr(err);
+                            return SetVal(f, Val.MakeBool(aux == "==" ? eq : !eq));
+                        }
+                        Val rb = ScalarOps.Binary(at, aux, a, b, out err);
+                        return err != null ? PauseErr(err) : SetVal(f, rb);
                     }
                 case "int_op":
                     {
@@ -3519,28 +4248,23 @@ namespace Keel.Clr
                     }
                 case "io_op":
                     if (_bounded) return Reject(at, "IO operation io." + aux + " is not allowed in constant evaluation");
+                    if (aux.StartsWith("net_", StringComparison.Ordinal))
+                    {
+                        if (_net == null) _net = new NetManager();
+                        return SetVal(f, _net.ExecSync(aux, xs));
+                    }
                     return SetVal(f, HostOps.Exec(aux, xs));
                 case "async_io_op":
                     if (_bounded) return Reject(at, "async IO operation net." + aux + " is not allowed in constant evaluation");
-                    {
-                        Failure cancel = _sched.TakeCancel();
-                        if (cancel != null) return PauseErr(cancel);
-                        if (aux == "sleep_ms" && xs[0].I == 0)
-                        {
-                            _sched.Fibers[_sched.Current].WokenVal = Val.Ok(Val.Unit);
-                            _sched.Suspend(FiberStatus.Woken);
-                            _ctrl = CtrlKind.Parked;
-                            return 1;
-                        }
-                        return SetVal(f, Val.Err(Val.MakeString("unsupported")));
-                    }
-                case "tuple_make": return SetVal(f, Val.MakeTuple(xs));
+                    return ExecAsyncIo(f, aux, xs);
+                case "tuple_make": return SetVal(f, Val.MakeTuple(xs.Length >= 4 ? CloneIfScratch(xs) : xs));
                 case "tuple_get": return SetVal(f, xs[0].PayloadVal(auxInt));
                 case "construct":
                     {
                         SchemaInfo sc = _schemas[aux];
                         string[] names = sc.FieldNames ?? sc.Fields.ToArray();
-                        return SetVal(f, sc.Kind == 1 ? Val.MakeClass(aux, names, xs) : Val.MakeRecord(aux, names, xs));
+                        Val[] owned = CloneIfScratch(xs);
+                        return SetVal(f, sc.Kind == 1 ? Val.MakeClass(aux, names, owned) : Val.MakeRecord(aux, names, owned));
                     }
                 case "field_get":
                     {
@@ -3564,9 +4288,9 @@ namespace Keel.Clr
                         return SetVal(f, Val.MakeRecord(src.S, snames, next));
                     }
                 case "variant":
-                    return SetVal(f, Val.MakeVariant(_strs[0], _strs[1], xs));
+                    return SetVal(f, Val.MakeVariant(_strs[0], _strs[1], xs.Length >= 4 ? CloneIfScratch(xs) : xs));
                 case "tag_is":
-                    return SetVal(f, Val.MakeBool(xs[0].S == aux));
+                    return SetVal(f, Val.MakeBool(object.ReferenceEquals(xs[0].S, aux) || string.Equals(xs[0].S, aux, StringComparison.Ordinal)));
                 case "payload":
                     return SetVal(f, xs[0].PayloadVal(auxInt));
                 case "list_make":
@@ -3613,15 +4337,25 @@ namespace Keel.Clr
                 case "cell_new": return SetVal(f, Val.MakeCell(xs[0]));
                 case "cell_get": return SetVal(f, ((Box<Val>)xs[0].Obj).Value);
                 case "cell_set": ((Box<Val>)xs[0].Obj).Value = xs[1]; return SetVal(f, Val.Unit);
-                case "closure_make": return SetVal(f, Val.MakeClosure(aux, xs));
-                case "call_direct": return PauseInvoke(aux, xs, at, f.Depth + 1, Continuation.Store);
+                case "closure_make": return SetVal(f, Val.MakeClosure(aux, CloneIfScratch(xs)));
+                case "call_direct":
+                    if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256)
+                    {
+                        FuncInfo cfi;
+                        if (_funcs.TryGetValue(aux, out cfi) && cfi.Fast != null)
+                        {
+                            try { return SetVal(f, cfi.Fast(this, f.Depth + 1, xs)); }
+                            catch (GuestPanicException gp) { return PauseErr(gp.Failure); }
+                        }
+                    }
+                    return PauseInvoke(aux, CloneIfScratch(xs), at, f.Depth + 1, Continuation.Store);
                 case "call_indirect":
                     {
                         Val[] rest = new Val[xs.Length - 1];
                         Array.Copy(xs, 1, rest, 0, rest.Length);
                         return PauseClosure(xs[0], rest, at, f.Depth + 1, Continuation.Store);
                     }
-                case "evidence_make": return SetVal(f, Val.MakeEvidence(aux, xs));
+                case "evidence_make": return SetVal(f, Val.MakeEvidence(aux, CloneIfScratch(xs)));
                 case "call_witness":
                     {
                         Val ev = xs[0];
@@ -3688,9 +4422,10 @@ namespace Keel.Clr
                         }
                         if (aux == "fetch_add")
                         {
-                            Val sum = ScalarOps.Binary(at, "+", old, xs[1], out err);
-                            if (err != null) return PauseErr(err);
-                            cell.Value = sum;
+                            long oa = old.I, ob = xs[1].I;
+                            long r = unchecked(oa + ob);
+                            if (((oa ^ r) & (ob ^ r)) < 0L) return PauseErr(Failure.Simple(at, "integer overflow"));
+                            cell.Value = Val.MakeInt(r);
                             return SetVal(f, old);
                         }
                         throw new InvalidOperationException("invalid atomic op: " + aux);
@@ -3699,16 +4434,7 @@ namespace Keel.Clr
                     if (aux == "new") return SetVal(f, Val.MakeMutex(xs[0]));
                     if (aux == "get") return SetVal(f, ((MutexObj)xs[0].Obj).Contents);
                     if (aux == "set") { ((MutexObj)xs[0].Obj).Contents = xs[1]; return SetVal(f, Val.Unit); }
-                    if (aux == "with_lock")
-                    {
-                        MutexObj m = (MutexObj)xs[0].Obj;
-                        if (m.Poisoned) return PauseErr(Failure.Simple(at, "mutex poisoned"));
-                        if (m.Locked) return PauseErr(Failure.Simple(at, "mutex already locked"));
-                        m.Locked = true;
-                        Val guard = Val.MakeGuard(m);
-                        Continuation cont = new Continuation { Kind = ContKind.Unlock, Guard = guard };
-                        return PauseClosure(xs[1], new Val[] { guard }, at, f.Depth + 1, cont);
-                    }
+                    if (aux == "with_lock") return ExecMutexWithLock(f, xs[0], xs[1], at);
                     throw new InvalidOperationException("invalid mutex op: " + aux);
                 case "channel_op":
                     if (aux == "new") return SetVal(f, Val.MakeChannel(new ChannelObj()));
@@ -3778,17 +4504,171 @@ namespace Keel.Clr
                         return PauseClosure(cb, callArgs, at, f.Depth + 1, Continuation.ScopeExit);
                     }
                 case "par_map":
-                    return StartIter(f, xs[0], xs[1], true);
+                    return ExecParMap(f, xs[0], xs[1], at);
                 case "par_reduce":
-                    {
-                        List<Val> items = xs[0].EnsureBoxedList();
-                        if (items.Count == 0) return SetVal(f, Val.NoneVal);
-                        ReduceState rs = new ReduceState { Items = items, Callback = xs[1] };
-                        return ReduceStep(f, rs, 0, items.Count);
-                    }
+                    return ExecParReduce(f, xs[0], xs[1], at);
                 default:
                     throw new InvalidOperationException("unknown op: " + op);
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int ExecMutexWithLock(Frame f, Val muVal, Val cb, Span at)
+        {
+            MutexObj m = (MutexObj)muVal.Obj;
+            if (m.Poisoned) return PauseErr(Failure.Simple(at, "mutex poisoned"));
+            if (m.Locked) return PauseErr(Failure.Simple(at, "mutex already locked"));
+            if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256)
+            {
+                FuncInfo mfi = ResolveClosureFunc(this, cb);
+                if (mfi.Fast != null)
+                {
+                    m.Locked = true;
+                    Val guard = m.CachedGuard ?? (m.CachedGuard = Val.MakeGuard(m));
+                    Val[] caps = cb.ClosureCaps();
+                    Val[] callArgs;
+                    if (caps.Length == 0) { callArgs = _lockArg1; callArgs[0] = guard; }
+                    else if (caps.Length == 1) { callArgs = _lockArg2; callArgs[0] = caps[0]; callArgs[1] = guard; }
+                    else
+                    {
+                        callArgs = new Val[caps.Length + 1];
+                        Array.Copy(caps, 0, callArgs, 0, caps.Length);
+                        callArgs[caps.Length] = guard;
+                    }
+                    try
+                    {
+                        Val res = mfi.Fast(this, f.Depth + 1, callArgs);
+                        m.Locked = false;
+                        return SetVal(f, res);
+                    }
+                    catch (GuestPanicException gp)
+                    {
+                        m.Locked = false;
+                        m.Poisoned = true;
+                        return PauseErr(gp.Failure);
+                    }
+                }
+            }
+            m.Locked = true;
+            Val guardSlow = m.CachedGuard ?? (m.CachedGuard = Val.MakeGuard(m));
+            Continuation cont = new Continuation { Kind = ContKind.Unlock, Guard = guardSlow };
+            return PauseClosure(cb, new Val[] { guardSlow }, at, f.Depth + 1, cont);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int ExecParMap(Frame f, Val listVal, Val cb, Span at)
+        {
+            if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256)
+            {
+                FuncInfo pfi = ResolveClosureFunc(this, cb);
+                Val c = ColOps.Contents(listVal);
+                int len = c.ListLen();
+                if (len == 0) return SetVal(f, Val.MakeList(new List<Val>(0)));
+                Val[] caps = cb.ClosureCaps();
+                int nextDepth = f.Depth + 1;
+                if (len >= 16 && Environment.ProcessorCount > 1)
+                {
+                    Val[] results = new Val[len];
+                    Failure[] errs = new Failure[len];
+                    int hasErr = 0;
+                    int workers = Math.Min(Environment.ProcessorCount, (len + 7) / 8);
+                    int chunk = (len + workers - 1) / workers;
+                    long[] ia = c.PKind == 1 ? (long[])c.Obj : null;
+                    double[] da = c.PKind == 2 ? (double[])c.Obj : null;
+                    List<Val> items = c.PKind == 0 ? (List<Val>)c.Obj : null;
+                    Parallel.For(0, workers, w =>
+                    {
+                        int lo = w * chunk;
+                        int hi = Math.Min(len, lo + chunk);
+                        if (lo >= hi) return;
+                        Rt wrt = new Rt(this);
+                        Val[] callArgs = new Val[caps.Length + 1];
+                        if (caps.Length > 0) Array.Copy(caps, 0, callArgs, 0, caps.Length);
+                        for (int pi = lo; pi < hi; pi++)
+                        {
+                            callArgs[caps.Length] = ia != null ? Val.MakeInt(ia[pi])
+                                : (da != null ? ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(da[pi])) : items[pi]);
+                            if (pfi.Fast != null)
+                            {
+                                try { results[pi] = pfi.Fast(wrt, nextDepth, callArgs); }
+                                catch (GuestPanicException gp) { errs[pi] = gp.Failure; Volatile.Write(ref hasErr, 1); break; }
+                            }
+                            else
+                            {
+                                Failure perr;
+                                Val rv = wrt.ApplyPure(f.Depth, at, cb.S, callArgs, out perr);
+                                if (perr != null) { errs[pi] = perr; Volatile.Write(ref hasErr, 1); break; }
+                                results[pi] = rv;
+                            }
+                        }
+                    });
+                    if (hasErr != 0)
+                    {
+                        for (int ei = 0; ei < len; ei++)
+                            if (errs[ei] != null) return PauseErr(errs[ei]);
+                    }
+                    return SetVal(f, Val.MakeList(new List<Val>(results)));
+                }
+                if (pfi.Fast != null)
+                {
+                    Val[] callArgs = new Val[caps.Length + 1];
+                    if (caps.Length > 0) Array.Copy(caps, 0, callArgs, 0, caps.Length);
+                    List<Val> mapped = new List<Val>(len);
+                    try
+                    {
+                        if (c.PKind == 1)
+                        {
+                            long[] ia = (long[])c.Obj;
+                            for (int pi = 0; pi < len; pi++)
+                            {
+                                callArgs[caps.Length] = Val.MakeInt(ia[pi]);
+                                mapped.Add(pfi.Fast(this, nextDepth, callArgs));
+                            }
+                        }
+                        else if (c.PKind == 2)
+                        {
+                            double[] da = (double[])c.Obj;
+                            for (int pi = 0; pi < len; pi++)
+                            {
+                                callArgs[caps.Length] = ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(da[pi]));
+                                mapped.Add(pfi.Fast(this, nextDepth, callArgs));
+                            }
+                        }
+                        else
+                        {
+                            List<Val> items = (List<Val>)c.Obj;
+                            for (int pi = 0; pi < len; pi++)
+                            {
+                                callArgs[caps.Length] = items[pi];
+                                mapped.Add(pfi.Fast(this, nextDepth, callArgs));
+                            }
+                        }
+                    }
+                    catch (GuestPanicException gp)
+                    {
+                        return PauseErr(gp.Failure);
+                    }
+                    return SetVal(f, Val.MakeList(mapped));
+                }
+            }
+            return StartIter(f, listVal, cb, true);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int ExecParReduce(Frame f, Val listVal, Val cb, Span at)
+        {
+            List<Val> items = listVal.EnsureBoxedList();
+            if (items.Count == 0) return SetVal(f, Val.NoneVal);
+            if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256 && items.Count >= 16)
+            {
+                FuncInfo rfi = ResolveClosureFunc(this, cb);
+                Failure rerr;
+                Val rres = ExecParReduceTree(this, cb, rfi, cb.ClosureCaps(), items, 0, items.Count, f.Depth + 1, at, out rerr);
+                if (rerr != null) return PauseErr(rerr);
+                return SetVal(f, Val.Some(rres));
+            }
+            ReduceState rs = new ReduceState { Items = items, Callback = cb };
+            return ReduceStep(f, rs, 0, items.Count);
         }
 
         private void Resume(Frame f, Continuation after, bool ok, Val val, Failure err)
@@ -3909,6 +4789,7 @@ namespace Keel.Clr
             throw new InvalidOperationException("missing handler slot for " + fnName + ":" + blockIdx);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private bool Drive(Stack<Frame> stack, out bool exitOk, out Val exitVal, out Failure exitErr)
         {
             while (true)
@@ -3926,6 +4807,12 @@ namespace Keel.Clr
                     {
                         Unwind(f, gp.Failure);
                         continue;
+                    }
+                    if (paused != 0 && _ctrl == CtrlKind.Parked)
+                    {
+                        _ctrl = CtrlKind.None;
+                        exitOk = false; exitVal = null; exitErr = null;
+                        return false;
                     }
                     if (paused == 0 && _ctrl == CtrlKind.None) continue;
                     continue;
@@ -4028,6 +4915,11 @@ namespace Keel.Clr
             throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "float to int out of range"));
         }
         [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void ThrowOobPub(Rt rt, int spanId)
+        {
+            throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowOob(Rt rt, int spanId)
         {
             throw new GuestPanicException(Failure.Simple(rt.SpanAt(spanId), "index out of bounds"));
@@ -4052,10 +4944,276 @@ namespace Keel.Clr
         {
             return (!rt._bounded && rt._maxDepth > 260 && f.Block == entryBlock && f.Pc == 0 && f.Guards.Count == 0 && f.Depth < 256) ? 1 : 0;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int CanCallFast(Rt rt, Frame f)
+        {
+            return (!rt._bounded && rt._maxDepth > 260 && f.Depth + 1 < 256) ? 1 : 0;
+        }
         [MethodImpl((MethodImplOptions)256)]
         public static int FrameDepth(Frame f) { return f.Depth; }
         [MethodImpl((MethodImplOptions)256)]
         public static Val FrameSlot(Frame f, int slot) { return f.Slots[slot]; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void FrameSetSlot(Frame f, int slot, Val v) { f.Slots[slot] = v; }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int StepBoundedSlow(Frame f, int nextPc, int dst, int spanId)
+        {
+            f.Pc = nextPc;
+            f.Dst = dst;
+            f.At = SpanAt(spanId);
+            if (_fuel == 0) return Reject(f.At, "constant evaluation step budget exceeded");
+            _fuel--;
+            return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepLitUnit(Rt rt, Frame f, int dst, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = Val.Unit;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepLitBool(Rt rt, Frame f, int dst, int b, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = b != 0 ? Val.True : Val.False;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepLitInt(Rt rt, Frame f, int dst, long n, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = Val.MakeInt(n);
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepLitStr(Rt rt, Frame f, int dst, string s, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = StringVal(s);
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepCellGet(Rt rt, Frame f, int dst, int a0, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = ((Box<Val>)f.Slots[a0].Obj).Value;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepCellSet(Rt rt, Frame f, int dst, int a0, int a1, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            ((Box<Val>)f.Slots[a0].Obj).Value = f.Slots[a1];
+            f.Slots[dst] = Val.Unit;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepTagIs(Rt rt, Frame f, int dst, int a0, string tag, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            string s = f.Slots[a0].S;
+            f.Slots[dst] = (object.ReferenceEquals(s, tag) || string.Equals(s, tag, StringComparison.Ordinal)) ? Val.True : Val.False;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepPayload(Rt rt, Frame f, int dst, int a0, int idx, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = f.Slots[a0].PayloadVal(idx);
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepTuple2(Rt rt, Frame f, int dst, int a0, int a1, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            f.Slots[dst] = Val.MakeTuple2(f.Slots[a0], f.Slots[a1]);
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int StepErrAt(Frame f, int nextPc, int dst, int spanId, string msg)
+        {
+            f.Pc = nextPc;
+            f.Dst = dst;
+            f.At = SpanAt(spanId);
+            return PauseErr(Failure.Simple(f.At, msg));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepBinI64(Rt rt, Frame f, int dst, int a0, int a1, int opCode, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            long x = f.Slots[a0].I;
+            long y = f.Slots[a1].I;
+            switch (opCode)
+            {
+                case 0:
+                    {
+                        long r = unchecked(x + y);
+                        if (((x ^ r) & (y ^ r)) < 0L) return rt.StepErrAt(f, nextPc, dst, spanId, "integer overflow");
+                        f.Slots[dst] = Val.MakeInt(r);
+                        return 0;
+                    }
+                case 1:
+                    {
+                        long r = unchecked(x - y);
+                        if (((x ^ y) & (x ^ r)) < 0L) return rt.StepErrAt(f, nextPc, dst, spanId, "integer overflow");
+                        f.Slots[dst] = Val.MakeInt(r);
+                        return 0;
+                    }
+                case 2:
+                    {
+                        long r;
+                        if (!ScalarOps.CheckedMul(x, y, out r)) return rt.StepErrAt(f, nextPc, dst, spanId, "integer overflow");
+                        f.Slots[dst] = Val.MakeInt(r);
+                        return 0;
+                    }
+                case 3: f.Slots[dst] = Val.MakeInt(x ^ y); return 0;
+                case 4: f.Slots[dst] = Val.MakeInt(x & y); return 0;
+                case 5: f.Slots[dst] = Val.MakeInt(x | y); return 0;
+                case 6: f.Slots[dst] = x < y ? Val.True : Val.False; return 0;
+                case 7: f.Slots[dst] = x <= y ? Val.True : Val.False; return 0;
+                case 8: f.Slots[dst] = x > y ? Val.True : Val.False; return 0;
+                case 9: f.Slots[dst] = x >= y ? Val.True : Val.False; return 0;
+                case 10: f.Slots[dst] = x == y ? Val.True : Val.False; return 0;
+                default: f.Slots[dst] = x != y ? Val.True : Val.False; return 0;
+            }
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepAtomicFetchAdd(Rt rt, Frame f, int dst, int a0, int a1, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            Box<Val> cell = (Box<Val>)f.Slots[a0].Obj;
+            Val old = cell.Value;
+            long oa = old.I, ob = f.Slots[a1].I;
+            long r = unchecked(oa + ob);
+            if (((oa ^ r) & (ob ^ r)) < 0L) return rt.StepErrAt(f, nextPc, dst, spanId, "integer overflow");
+            cell.Value = Val.MakeInt(r);
+            f.Slots[dst] = old;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepChanSend(Rt rt, Frame f, int dst, int a0, int a1, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            ChannelObj ch = (ChannelObj)f.Slots[a0].Obj;
+            if (ch.Closed) return rt.StepErrAt(f, nextPc, dst, spanId, "send on closed channel");
+            Val msg = f.Slots[a1];
+            if (ch.Readers.Count > 0) rt._sched.WakeReader(ch.Readers.Dequeue(), Val.Some(msg));
+            else ch.Messages.Enqueue(msg);
+            f.Slots[dst] = Val.Unit;
+            return 0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepChanRecv(Rt rt, Frame f, int dst, int a0, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            ChannelObj ch = (ChannelObj)f.Slots[a0].Obj;
+            if (ch.Messages.Count > 0) { f.Slots[dst] = Val.Some(ch.Messages.Dequeue()); return 0; }
+            if (ch.Closed) { f.Slots[dst] = Val.NoneVal; return 0; }
+            return rt.StepChanRecvPark(f, dst, ch, nextPc, spanId);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int StepChanRecvPark(Frame f, int dst, ChannelObj ch, int nextPc, int spanId)
+        {
+            f.Pc = nextPc;
+            f.Dst = dst;
+            f.At = SpanAt(spanId);
+            ch.Readers.Enqueue(_sched.Current);
+            _sched.Fibers[_sched.Current].RecvCh = ch;
+            _sched.Suspend(FiberStatus.Receiving);
+            _ctrl = CtrlKind.Parked;
+            return 1;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepTaskJoin(Rt rt, Frame f, int dst, int a0, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            TaskObj t = (TaskObj)f.Slots[a0].Obj;
+            if (t.Done)
+            {
+                t.Joined = true;
+                f.Slots[dst] = t.Ok ? Val.Ok(t.Value) : Val.Err(Val.MakeFailure(t.Error));
+                return 0;
+            }
+            return rt.StepTaskJoinPark(f, dst, t, nextPc, spanId);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int StepTaskJoinPark(Frame f, int dst, TaskObj t, int nextPc, int spanId)
+        {
+            f.Pc = nextPc;
+            f.Dst = dst;
+            f.At = SpanAt(spanId);
+            _sched.Fibers[t.Id].Waiters.Enqueue(_sched.Current);
+            _sched.Fibers[_sched.Current].JoinTarget = t;
+            _sched.Suspend(FiberStatus.Joining);
+            _ctrl = CtrlKind.Parked;
+            return 1;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepMutexWithLock(Rt rt, Frame f, int dst, int a0, int a1, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            MutexObj m = (MutexObj)f.Slots[a0].Obj;
+            Val cb = f.Slots[a1];
+            if (!m.Poisoned && !m.Locked && !rt._bounded && rt._maxDepth > 260 && f.Depth + 1 < 256)
+            {
+                FuncInfo mfi = ResolveClosureFunc(rt, cb);
+                if (mfi.Fast != null)
+                {
+                    m.Locked = true;
+                    Val guard = m.CachedGuard ?? (m.CachedGuard = Val.MakeGuard(m));
+                    Val[] caps = cb.ClosureCaps();
+                    Val[] callArgs;
+                    if (caps.Length == 0) { callArgs = rt._lockArg1; callArgs[0] = guard; }
+                    else if (caps.Length == 1) { callArgs = rt._lockArg2; callArgs[0] = caps[0]; callArgs[1] = guard; }
+                    else
+                    {
+                        callArgs = new Val[caps.Length + 1];
+                        Array.Copy(caps, 0, callArgs, 0, caps.Length);
+                        callArgs[caps.Length] = guard;
+                    }
+                    try
+                    {
+                        Val res = mfi.Fast(rt, f.Depth + 1, callArgs);
+                        m.Locked = false;
+                        f.Slots[dst] = res;
+                        return 0;
+                    }
+                    catch (GuestPanicException gp)
+                    {
+                        m.Locked = false;
+                        m.Poisoned = true;
+                        f.Pc = nextPc;
+                        f.Dst = dst;
+                        return rt.PauseErr(gp.Failure);
+                    }
+                }
+            }
+            f.Pc = nextPc;
+            f.Dst = dst;
+            f.At = rt.SpanAt(spanId);
+            return rt.ExecMutexWithLock(f, f.Slots[a0], cb, f.At);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int StepAsyncAwait(Rt rt, Frame f, int dst, int a0, int nextPc, int spanId)
+        {
+            if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
+            Scheduler s = rt._sched;
+            Fiber cur = s.Fibers[s.Current];
+            if (cur.Pending == null && s.Ready.Count == 0 && s.PendingIo == 0)
+            {
+                f.Slots[dst] = f.Slots[a0];
+                return 0;
+            }
+            f.Pc = nextPc;
+            f.Dst = dst;
+            cur.WokenVal = f.Slots[a0];
+            s.Suspend(FiberStatus.Woken);
+            rt._ctrl = CtrlKind.Parked;
+            return 1;
+        }
         public static int FinishVal(Rt rt, Val v)
         {
             rt._ctrl = CtrlKind.ExitOk;
@@ -4277,7 +5435,7 @@ namespace Keel.Clr
         public static long AddPosI64(Rt rt, long a, int k, int spanId)
         {
             long r = unchecked(a + (long)k);
-            if (((a ^ r) & r) < 0L) ThrowOverflow(rt, spanId);
+            if (r < a) ThrowOverflow(rt, spanId);
             return r;
         }
         [MethodImpl((MethodImplOptions)256)]
@@ -4339,17 +5497,15 @@ namespace Keel.Clr
             if ((ulong)b >= 64UL) ThrowShift(rt, spanId);
             return unchecked((long)(((ulong)a) >> (int)b));
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long Rotr64(long x, long k)
         {
-            int s = (int)k;
-            return unchecked((long)(((ulong)x >> s) | ((ulong)x << (64 - s))));
+            return unchecked((long)BitOperations.RotateRight((ulong)x, (int)k));
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long Rotl64(long x, long k)
         {
-            int s = (int)k;
-            return unchecked((long)(((ulong)x << s) | ((ulong)x >> (64 - s))));
+            return unchecked((long)BitOperations.RotateLeft((ulong)x, (int)k));
         }
         [MethodImpl((MethodImplOptions)256)]
         public static long MuxIdx(long idx, long[] vals, int numCases, int defPos)
@@ -4417,37 +5573,46 @@ namespace Keel.Clr
             if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return (long)c.RawBytes().Length;
             return ColOps.LengthOf(c);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long BytesGetDirectI64(Rt rt, Val recv, long idx, int spanId)
+        {
+            byte[] raw = (byte[])recv.Obj;
+            if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
+            return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetI64(Rt rt, Val recv, long idx, int spanId)
         {
             byte[] raw = ColOps.AsView(recv);
-            if ((ulong)idx >= (ulong)raw.Length) ThrowOob(rt, spanId);
-            return (long)raw[(int)idx];
+            if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
+            return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetOffI64(Rt rt, Val recv, long baseIdx, long off, int spanId)
         {
             long idx = unchecked(baseIdx + off);
             if (((baseIdx ^ idx) & (off ^ idx)) < 0L) ThrowOverflow(rt, spanId);
             byte[] raw = ColOps.AsView(recv);
-            if ((ulong)idx >= (ulong)raw.Length) ThrowOob(rt, spanId);
-            return (long)raw[(int)idx];
+            if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
+            return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long BytesGetU64LEFast(Rt rt, Val recv, long idx, int spanId)
+        {
+            byte[] raw = (byte[])recv.Obj;
+            int len = raw.Length;
+            if (len < 8 || (ulong)idx > (ulong)(uint)(len - 8)) ThrowOob(rt, spanId);
+            long v = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx));
+            return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetU64LE(Rt rt, Val recv, long idx, int spanId)
         {
             byte[] raw = ColOps.AsView(recv);
-            if (idx < 0L || idx > (long)raw.Length - 8L) ThrowOob(rt, spanId);
-            if (BitConverter.IsLittleEndian) return BitConverter.ToInt64(raw, (int)idx);
-            int p = (int)idx;
-            return (long)raw[p]
-                | ((long)raw[p + 1] << 8)
-                | ((long)raw[p + 2] << 16)
-                | ((long)raw[p + 3] << 24)
-                | ((long)raw[p + 4] << 32)
-                | ((long)raw[p + 5] << 40)
-                | ((long)raw[p + 6] << 48)
-                | ((long)raw[p + 7] << 56);
+            int len = raw.Length;
+            if (len < 8 || (ulong)idx > (ulong)(uint)(len - 8)) ThrowOob(rt, spanId);
+            long v = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx));
+            return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val StrToBytes(Val s) { return Val.MakeBytes(ScalarOps.StrictUtf8.GetBytes(s.S)); }
@@ -4478,22 +5643,11 @@ namespace Keel.Clr
         public static Val StrConcat(Val a, Val b) { return Val.MakeString(a.S + b.S); }
         [MethodImpl((MethodImplOptions)256)]
         public static bool ValStrEq(Val a, Val b) { return string.Equals(a.S, b.S, StringComparison.Ordinal); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val BytesToStringFast(Val recv)
         {
             byte[] raw = ColOps.AsView(recv);
-            int n = raw.Length;
-            if (n == 0) return Val.OkEmptyStr;
-            for (int i = 0; i < n; i++)
-            {
-                if (raw[i] >= 0x80) return BytesToStringUtf8(raw);
-            }
-            char[] cs = new char[n];
-            for (int i = 0; i < n; i++) cs[i] = (char)raw[i];
-            return Val.Ok(Val.MakeString(new string(cs)));
-        }
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static Val BytesToStringUtf8(byte[] raw)
-        {
+            if (raw.Length == 0) return Val.OkEmptyStr;
             try { return Val.Ok(Val.MakeString(ScalarOps.StrictUtf8.GetString(raw))); }
             catch (DecoderFallbackException) { return Val.Err(Val.MakeString("invalid UTF-8")); }
         }
@@ -4548,15 +5702,58 @@ namespace Keel.Clr
             if ((ulong)idx >= (ulong)buf.Len) ThrowOob(rt, spanId);
             buf.Data[(int)idx] = (byte)b;
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushString(Val recv, Val s)
         {
             ((ByteBuf)ColOps.Contents(recv).Obj).PushString(s.S);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ByteBufPushLit(Val recv, string s)
+        {
+            ((ByteBuf)ColOps.Contents(recv).Obj).PushString(s);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ByteBufPushI64(Val recv, long v)
+        {
+            ((ByteBuf)ColOps.Contents(recv).Obj).PushI64(v);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushSlice(Val recv, Val sl)
         {
             ((ByteBuf)ColOps.Contents(recv).Obj).PushBytes(ColOps.AsView(sl));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long[] RowI64(Rt rt, long[][] tbl, long idx, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)tbl.Length) ThrowOob(rt, spanId);
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long ArrGetI64(Rt rt, long[] arr, long idx, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)arr.Length) ThrowOob(rt, spanId);
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(arr), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static FastListI64 FastListI64New() { return new FastListI64(); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long MutListGetI64(Rt rt, Val recv, long idx, int spanId)
+        {
+            Val c = ((MutCol)recv.Obj).Content;
+            if (c.PKind == 1)
+            {
+                if ((ulong)idx >= (ulong)(uint)c.TagInt) ThrowOob(rt, spanId);
+                return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference((long[])c.Obj), (nint)idx);
+            }
+            return ListGetI64Slow(rt, c, idx, spanId);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static long ListGetI64Slow(Rt rt, Val c, long idx, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)c.ListLen()) ThrowOob(rt, spanId);
+            return c.ListGetI64((int)idx);
         }
 
         [MethodImpl((MethodImplOptions)256)]
@@ -4587,23 +5784,35 @@ namespace Keel.Clr
             if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
             return c.ListGetF64((int)idx);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val ListGetVal(Rt rt, Val recv, long idx, int spanId)
         {
-            Val c = ColOps.Contents(recv);
+            Val c = recv.Kind == ValKind.List ? recv : ColOps.Contents(recv);
             if (c.Kind == ValKind.List)
             {
-                if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
+                if (c.PKind == 0)
+                {
+                    List<Val> xs = (List<Val>)c.Obj;
+                    if ((ulong)idx >= (ulong)(uint)xs.Count) ThrowOob(rt, spanId);
+                    return xs[(int)idx];
+                }
+                if ((ulong)idx >= (ulong)(uint)c.TagInt) ThrowOob(rt, spanId);
                 return c.ListGetVal((int)idx);
             }
             return Val.MakeInt(BytesGetI64(rt, c, idx, spanId));
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val ListGetOptVal(Val recv, long idx)
         {
-            Val c = ColOps.Contents(recv);
-            int n = c.ListLen();
-            if ((ulong)idx >= (ulong)n) return Val.NoneVal;
-            if (c.PKind == 1) return Val.SomeI64(((long[])c.Obj)[(int)idx]);
+            Val c = recv.Kind == ValKind.List ? recv : ColOps.Contents(recv);
+            if (c.PKind == 0)
+            {
+                List<Val> xs = (List<Val>)c.Obj;
+                if ((ulong)idx >= (ulong)(uint)xs.Count) return Val.NoneVal;
+                return Val.Some(xs[(int)idx]);
+            }
+            if ((ulong)idx >= (ulong)(uint)c.TagInt) return Val.NoneVal;
+            if (c.PKind == 1) return Val.SomeI64(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference((long[])c.Obj), (nint)idx));
             return Val.Some(c.ListGetVal((int)idx));
         }
         public static Val ListJoin(Val recv, Val sep)
@@ -4636,19 +5845,24 @@ namespace Keel.Clr
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val ListSnapshot(Val recv) { return ColOps.Contents(recv).ListCopy(); }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void MutListSetI64(Rt rt, Val recv, long idx, long val, int spanId)
         {
             MutCol m = (MutCol)recv.Obj;
             Val c = m.Content;
             if (c.PKind == 1)
             {
-                if ((ulong)idx >= (ulong)c.TagInt) ThrowOob(rt, spanId);
-                ((long[])c.Obj)[(int)idx] = val;
+                if ((ulong)idx >= (ulong)(uint)c.TagInt) ThrowOob(rt, spanId);
+                Unsafe.Add(ref MemoryMarshal.GetArrayDataReference((long[])c.Obj), (nint)idx) = val;
                 m.Version++;
                 return;
             }
-            if ((ulong)idx >= (ulong)c.ListLen()) ThrowOob(rt, spanId);
+            MutListSetI64Slow(rt, m, c, idx, val, spanId);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void MutListSetI64Slow(Rt rt, MutCol m, Val c, long idx, long val, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)c.ListLen()) ThrowOob(rt, spanId);
             c.ListSetI64((int)idx, val);
             m.Version++;
         }
@@ -4931,6 +6145,268 @@ namespace Keel.Clr
             Val c = ColOps.Contents(recv);
             Table cp = ((Table)c.Obj).Clone();
             return c.Kind == ValKind.Map ? Val.MakeMap(cp) : Val.MakeSet(cp);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ClassData ClassDataOf(Val recv) { return (ClassData)recv.Obj; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val CdGetVal(ClassData cd, int idx)
+        {
+            byte k = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimKinds), idx);
+            if (k == 0) return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.Arr), idx);
+            if (k == 1) return Val.MakeInt(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx));
+            return ScalarOps.FloatFromBits(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long CdGetI64(ClassData cd, int idx)
+        {
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double CdGetF64(ClassData cd, int idx)
+        {
+            return Unsafe.As<long, double>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void CdSetVal(ClassData cd, int idx, Val v)
+        {
+            if (v.Kind == ValKind.Int)
+            {
+                Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx) = v.I;
+                ref byte pk = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimKinds), idx);
+                if (pk != 1) { pk = 1; Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.Arr), idx) = null; }
+                return;
+            }
+            if (v.Kind == ValKind.Float || v.Kind == ValKind.NaN)
+            {
+                Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx) = v.I;
+                ref byte pk = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimKinds), idx);
+                if (pk != 2) { pk = 2; Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.Arr), idx) = null; }
+                return;
+            }
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimKinds), idx) = 0;
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.Arr), idx) = v;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void CdSetI64(ClassData cd, int idx, long v)
+        {
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx) = v;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void CdSetF64(ClassData cd, int idx, double v)
+        {
+            Unsafe.As<long, double>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cd.PrimBits), idx)) = v;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val MutexGuardGet(Val guard) { return ((MutexObj)guard.Obj).Contents; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void MutexGuardSet(Val guard, Val v) { ((MutexObj)guard.Obj).Contents = v; }
+
+        // ---- Wave 4 Unboxed Vector128 SIMD helpers (I64x2 / F64x2) ----
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val BoxI64x2(SimdI64x2 v) { return Val.MakeSimd(2, v.Lo, v.Hi); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 UnboxI64x2(Val v) { return new SimdI64x2(v.I, v.SimdHi()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val BoxF64x2(SimdF64x2 v)
+        {
+            Vector128<long> b = v.V.AsInt64();
+            return Val.MakeSimd(3, b.GetElement(0), b.GetElement(1));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 UnboxF64x2(Val v)
+        {
+            return new SimdF64x2(Vector128.Create(v.I, v.SimdHi()).AsDouble());
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2FromLanes(long a, long b) { return new SimdI64x2(a, b); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Splat(long a) { return new SimdI64x2(Vector128.Create(a)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Add(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V + b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Sub(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V - b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Mul(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V * b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Neg(SimdI64x2 a) { return new SimdI64x2(-a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Not(SimdI64x2 a) { return new SimdI64x2(~a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2And(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V & b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Or(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V | b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Xor(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(a.V ^ b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Bitselect(SimdI64x2 m, SimdI64x2 a, SimdI64x2 b)
+        {
+            return new SimdI64x2(Vector128.ConditionalSelect(m.V, a.V, b.V));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Shl(SimdI64x2 a, long s)
+        {
+            int sh = (int)(s & 63L);
+            return new SimdI64x2(unchecked(a.Lo << sh), unchecked(a.Hi << sh));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Shr(SimdI64x2 a, long s)
+        {
+            int sh = (int)(s & 63L);
+            return new SimdI64x2(a.Lo >> sh, a.Hi >> sh);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Ushr(SimdI64x2 a, long s)
+        {
+            int sh = (int)(s & 63L);
+            return new SimdI64x2(unchecked((long)((ulong)a.Lo >> sh)), unchecked((long)((ulong)a.Hi >> sh)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2EqMask(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(Vector128.Equals(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2LtMask(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(Vector128.LessThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2LeMask(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(Vector128.LessThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2GtMask(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(Vector128.GreaterThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2GeMask(SimdI64x2 a, SimdI64x2 b) { return new SimdI64x2(Vector128.GreaterThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdI64x2WrappingSum(SimdI64x2 a) { return unchecked(a.Lo + a.Hi); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdI64x2Extract(SimdI64x2 a, long idx) { return a.V.GetElement((int)idx & 1); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2Replace(SimdI64x2 a, long idx, long v)
+        {
+            return new SimdI64x2(a.V.WithElement((int)idx & 1, v));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdI64x2ToF64x2(SimdI64x2 a) { return new SimdF64x2(a.V.AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI64x2LoadBytes(Rt rt, Val bsVal, long off, int spanId)
+        {
+            byte[] bs = bsVal.RawBytes();
+            int len = bs.Length;
+            if (len < 16 || (ulong)off > (ulong)(uint)(len - 16)) ThrowOob(rt, spanId);
+            ref byte r = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bs), (nint)off);
+            long lo = Unsafe.ReadUnaligned<long>(ref r);
+            long hi = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref r, 8));
+            if (!BitConverter.IsLittleEndian)
+            {
+                lo = BinaryPrimitives.ReverseEndianness(lo);
+                hi = BinaryPrimitives.ReverseEndianness(hi);
+            }
+            return new SimdI64x2(lo, hi);
+        }
+        public static Val SimdI64x2ToBytes(SimdI64x2 a)
+        {
+            byte[] bs = new byte[16];
+            long lo = BitConverter.IsLittleEndian ? a.Lo : BinaryPrimitives.ReverseEndianness(a.Lo);
+            long hi = BitConverter.IsLittleEndian ? a.Hi : BinaryPrimitives.ReverseEndianness(a.Hi);
+            ref byte r = ref MemoryMarshal.GetArrayDataReference(bs);
+            Unsafe.WriteUnaligned(ref r, lo);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 8), hi);
+            return Val.MakeBytes(bs);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2FromLanes(double a, double b) { return new SimdF64x2(a, b); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Splat(double a) { return new SimdF64x2(Vector128.Create(a)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2FromBits(SimdI64x2 a) { return new SimdF64x2(a.V.AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2ToBits(SimdF64x2 a) { return new SimdI64x2(a.V.AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Add(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(a.V + b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Sub(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(a.V - b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Mul(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(a.V * b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Div(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(a.V / b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Neg(SimdF64x2 a)
+        {
+            return new SimdF64x2((a.V.AsInt64() ^ Vector128.Create(unchecked((long)0x8000000000000000UL))).AsDouble());
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Abs(SimdF64x2 a)
+        {
+            return new SimdF64x2((a.V.AsInt64() & Vector128.Create(0x7fffffffffffffffL)).AsDouble());
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Not(SimdF64x2 a) { return new SimdF64x2((~a.V.AsInt64()).AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2And(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2((a.V.AsInt64() & b.V.AsInt64()).AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Or(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2((a.V.AsInt64() | b.V.AsInt64()).AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Xor(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2((a.V.AsInt64() ^ b.V.AsInt64()).AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Bitselect(SimdF64x2 m, SimdF64x2 a, SimdF64x2 b)
+        {
+            return new SimdF64x2(Vector128.ConditionalSelect(m.V.AsInt64(), a.V.AsInt64(), b.V.AsInt64()).AsDouble());
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double F64MinLane(double a, double b)
+        {
+            if (double.IsNaN(a) || double.IsNaN(b)) return BitConverter.Int64BitsToDouble(0x7ff8000000000000L);
+            if (a == 0.0 && b == 0.0)
+                return (BitConverter.DoubleToInt64Bits(a) < 0L || BitConverter.DoubleToInt64Bits(b) < 0L)
+                    ? BitConverter.Int64BitsToDouble(unchecked((long)0x8000000000000000UL)) : 0.0;
+            return a < b ? a : b;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double F64MaxLane(double a, double b)
+        {
+            if (double.IsNaN(a) || double.IsNaN(b)) return BitConverter.Int64BitsToDouble(0x7ff8000000000000L);
+            if (a == 0.0 && b == 0.0)
+                return (BitConverter.DoubleToInt64Bits(a) >= 0L || BitConverter.DoubleToInt64Bits(b) >= 0L)
+                    ? 0.0 : BitConverter.Int64BitsToDouble(unchecked((long)0x8000000000000000UL));
+            return a > b ? a : b;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double F64SqrtLane(double a)
+        {
+            double r = Math.Sqrt(a);
+            return double.IsNaN(r) ? BitConverter.Int64BitsToDouble(0x7ff8000000000000L) : r;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Min(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(F64MinLane(a.Lo, b.Lo), F64MinLane(a.Hi, b.Hi)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Max(SimdF64x2 a, SimdF64x2 b) { return new SimdF64x2(F64MaxLane(a.Lo, b.Lo), F64MaxLane(a.Hi, b.Hi)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Sqrt(SimdF64x2 a) { return new SimdF64x2(F64SqrtLane(a.Lo), F64SqrtLane(a.Hi)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2EqMask(SimdF64x2 a, SimdF64x2 b) { return new SimdI64x2(Vector128.Equals(a.V, b.V).AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2LtMask(SimdF64x2 a, SimdF64x2 b) { return new SimdI64x2(Vector128.LessThan(a.V, b.V).AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2LeMask(SimdF64x2 a, SimdF64x2 b) { return new SimdI64x2(Vector128.LessThanOrEqual(a.V, b.V).AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2GtMask(SimdF64x2 a, SimdF64x2 b) { return new SimdI64x2(Vector128.GreaterThan(a.V, b.V).AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdF64x2GeMask(SimdF64x2 a, SimdF64x2 b) { return new SimdI64x2(Vector128.GreaterThanOrEqual(a.V, b.V).AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double SimdF64x2Sum(SimdF64x2 a) { return a.Lo + a.Hi; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double SimdF64x2Extract(SimdF64x2 a, long idx) { return a.V.GetElement((int)idx & 1); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2Replace(SimdF64x2 a, long idx, double v)
+        {
+            return new SimdF64x2(a.V.WithElement((int)idx & 1, v));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdF64x2LoadBytes(Rt rt, Val bsVal, long off, int spanId)
+        {
+            return new SimdF64x2(SimdI64x2LoadBytes(rt, bsVal, off, spanId).V.AsDouble());
+        }
+        public static Val SimdF64x2ToBytes(SimdF64x2 a)
+        {
+            return SimdI64x2ToBytes(new SimdI64x2(a.V.AsInt64()));
         }
 
         [MethodImpl((MethodImplOptions)256)]
@@ -5253,6 +6729,7 @@ namespace Keel.Clr
             return null;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private bool Execute(string[] cliArgs, out Val resVal, out Failure resErr, out string fatalMsg)
         {
             fatalMsg = null;
@@ -5302,6 +6779,20 @@ namespace Keel.Clr
                         resErr = root.Task.Error;
                         return root.Task.Ok;
                     }
+                    if (_sched.PendingIo > 0) DrainNetCompletions();
+                    if (_sched.Ready.Count == 0 && _sched.PendingIo > 0 && _net != null)
+                    {
+                        while (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
+                        {
+                            _net.Signal.Reset();
+                            DrainNetCompletions();
+                            if (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
+                            {
+                                _net.Signal.Wait();
+                                DrainNetCompletions();
+                            }
+                        }
+                    }
                     if (_sched.Ready.Count == 0)
                     {
                         Failure dl = Failure.Simple(_sched.Groups[0].At, "async deadlock: no runnable tasks");
@@ -5313,7 +6804,7 @@ namespace Keel.Clr
                     }
                     QueueItem item = _sched.Ready.Dequeue();
                     Fiber next;
-                    if (!_sched.Fibers.TryGetValue(item.Id, out next) || item.Gen != next.Generation) continue;
+                    if (!_sched.TryGetFiber(item.Id, out next) || item.Gen != next.Generation) continue;
                     if (next.Status == FiberStatus.Finished) continue;
                     FiberStatus st = next.Status;
                     _sched.Current = item.Id;
@@ -5326,7 +6817,16 @@ namespace Keel.Clr
                     }
                     if (st == FiberStatus.Woken)
                     {
-                        _ctrl = CtrlKind.AcceptOk; _ctrlVal = next.WokenVal;
+                        if (curStack.Count > 0)
+                        {
+                            Frame top = curStack.Peek();
+                            top.Slots[top.Dst] = next.WokenVal;
+                            _ctrl = CtrlKind.None;
+                        }
+                        else
+                        {
+                            _ctrl = CtrlKind.AcceptOk; _ctrlVal = next.WokenVal;
+                        }
                         break;
                     }
                     if (st == FiberStatus.Joining)
@@ -5373,7 +6873,15 @@ namespace Keel.Clr
             Rt rt = new Rt();
             init(rt);
             Val resVal; Failure resErr; string fatalMsg;
-            bool ok = rt.Execute(args ?? new string[0], out resVal, out resErr, out fatalMsg);
+            bool ok;
+            try
+            {
+                ok = rt.Execute(args ?? new string[0], out resVal, out resErr, out fatalMsg);
+            }
+            finally
+            {
+                if (rt._net != null) { rt._net.Dispose(); rt._net = null; }
+            }
             if (fatalMsg != null)
             {
                 Console.Error.WriteLine(fatalMsg);
