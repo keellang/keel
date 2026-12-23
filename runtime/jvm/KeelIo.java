@@ -29,8 +29,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Host I/O helpers for the Keel JVM backend.
- * Uses only Java 8 / Android ART-compatible standard APIs (java.io, java.nio.channels,
- * java.nio.charset, java.util) with zero java.nio.file or reflection dependencies.
+ * Targets JDK 21 LTS / Android API 34+ standard APIs (java.io, java.nio.file,
+ * java.nio.channels, java.nio.charset, java.util).
  */
 final class KeelIo {
     static final int MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
@@ -84,29 +84,33 @@ final class KeelIo {
     }
 
     Object netListen(String host, int port) {
+        ServerSocketChannel ssc = null;
         try {
-            ServerSocketChannel ssc = ServerSocketChannel.open();
+            ssc = ServerSocketChannel.open();
             ssc.configureBlocking(false);
             ssc.setOption(StandardSocketOptions.SO_REUSEADDR, Boolean.TRUE);
             ssc.bind(new InetSocketAddress(InetAddress.getByName(host), port), 1024);
             return KeelRt.ok(Long.valueOf(registerNet(ssc)));
         } catch (IOException e) {
+            if (ssc != null) { try { ssc.close(); } catch (IOException ignored) {} }
             return KeelRt.err(mapNetError(e));
         }
     }
 
     // Returns null if would-block (EAGAIN), otherwise Ok((handle, ip, port)) or Err(msg).
     Object netTryAccept(ServerSocketChannel ssc) {
+        SocketChannel sc = null;
         try {
-            SocketChannel sc = ssc.accept();
+            sc = ssc.accept();
             if (sc == null) return null;
             sc.configureBlocking(false);
-            long sh = registerNet(sc);
             InetSocketAddress ra = (InetSocketAddress) sc.getRemoteAddress();
             String ip = ra != null && ra.getAddress() != null ? ra.getAddress().getHostAddress() : "";
             long rport = ra != null ? (long) ra.getPort() : 0L;
+            long sh = registerNet(sc);
             return KeelRt.ok(new KeelRt.KTuple(new Object[] { Long.valueOf(sh), ip, Long.valueOf(rport) }));
         } catch (IOException e) {
+            if (sc != null) { try { sc.close(); } catch (IOException ignored) {} }
             return KeelRt.err(mapNetError(e));
         }
     }

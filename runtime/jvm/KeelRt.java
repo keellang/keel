@@ -2514,11 +2514,40 @@ public final class KeelRt {
         rt.reduceStep(f, rs, 0, items.size());
         return handCtrl(f, dst, nextPc, spanId);
     }
+    private void wakeParkedNetWaiters(long handle) {
+        Selector sel = netSelector;
+        if (sel == null) return;
+        Closeable c = io.getNet(handle);
+        if (!(c instanceof SelectableChannel)) return;
+        SelectionKey key = ((SelectableChannel) c).keyFor(sel);
+        if (key == null) return;
+        NetWaiter w = (NetWaiter) key.attachment();
+        if (w != null) {
+            if (w.inFid >= 0) {
+                int fid = w.inFid;
+                int gen = w.inGen;
+                w.inFid = -1;
+                w.inOp = 0;
+                wakeIoFiber(fid, gen, err("closed"));
+            }
+            if (w.outFid >= 0) {
+                int fid = w.outFid;
+                int gen = w.outGen;
+                w.outFid = -1;
+                w.writeBuf = null;
+                wakeIoFiber(fid, gen, err("closed"));
+            }
+        }
+        key.cancel();
+    }
     public static int ioOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         if (rt.bounded) {
             rt.fatal = failure(spanId, "IO operation io." + op + " is not allowed in constant evaluation");
             rt.setCtrlExitErr(rt.fatal);
             return handCtrl(f, dst, nextPc, spanId);
+        }
+        if ("net_close".equals(op) && args.length >= 1) {
+            rt.wakeParkedNetWaiters(((Long) args[0]).longValue());
         }
         Object res = rt.io.ioOp(rt, spanId, op, args);
         return handOk(rt, f, dst, nextPc, spanId, res);
