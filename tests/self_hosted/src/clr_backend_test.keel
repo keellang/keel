@@ -1,3 +1,5 @@
+import package std module path
+import package keel_compiler module support.blake256 as blake
 import package keel_compiler module clr.clr_abi
 import package keel_compiler module clr.clr_compile
 import package keel_compiler module clr.clr_emit
@@ -40,10 +42,35 @@ fn eval_observe_text(v: iv.Verified) -> String / {IO, Async, Mut} {
   }
 }
 
-fn run_clr_capture(v: iv.Verified) -> Result[(Int, String, String), String] / {IO, Mut} {
-  let il = clr_compile.emit_il(v)?
-  let rt_dir = clr_run.default_runtime_dir()?
-  let dotnet = clr_run.find_dotnet()?
+fn clr_env_str(name: String) -> String / IO = match io.get_env(name) {
+  .Ok(.Some(v)) => v,
+  _ => ""
+}
+
+fn clr_is_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  _ => false
+}
+
+fn clr_is_dir(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("dir", _)) => true,
+  _ => false
+}
+
+fn clr_ensure_dir(dir: String) -> Result[Unit, String] / IO {
+  if clr_is_dir(dir) { return .Ok(unit) }
+  match io.create_dir(dir) {
+    .Ok(_) => .Ok(unit),
+    .Err(e) => if clr_is_dir(dir) { .Ok(unit) } else { .Err(e) }
+  }
+}
+
+fn clr_temp_base() -> String / IO = match io.get_env("TMP") {
+  .Ok(.Some(t)) if t != "" => t,
+  _ => match io.get_env("TEMP") { .Ok(.Some(t)) if t != "" => t, _ => "/tmp" }
+}
+
+fn clr_pick_runtime_version(dotnet: String) -> Result[(String, String), String] / IO {
   let ver_res = io.run(dotnet, ["--list-runtimes"])?
   let ver_txt = match ver_res.1.to_string() { .Ok(s) => s, .Err(_) => "" }
   let mut best_ver = ""
@@ -69,10 +96,111 @@ fn run_clr_capture(v: iv.Verified) -> Result[(Int, String, String), String] / {I
   let bb = best_ver.bytes()
   while maj_end < bb.len && bb[maj_end] != 46 { maj_end = maj_end + 1 }
   let maj = match bb[0..<maj_end].to_string() { .Ok(m) => m, .Err(_) => "10" }
-  let base_tmp = match io.get_env("TMP") {
-    .Ok(.Some(t)) if t != "" => t,
-    _ => match io.get_env("TEMP") { .Ok(.Some(t)) if t != "" => t, _ => "/tmp" }
+  .Ok((best_ver, maj))
+}
+
+fn clr_split_lines_lf(s: String) -> List[String] / {} {
+  let bs = s.bytes()
+  List[String].build { out =>
+    let mut st = 0
+    let mut i = 0
+    while i <= bs.len {
+      if i == bs.len || bs[i] == 10 {
+        let sp = if i > st && bs[i - 1] == 13 { i - 1 } else { i }
+        match bs[st..<sp].to_string() { .Ok(line) => out.push(line), .Err(_) => unit }
+        st = i + 1
+      }
+      i = i + 1
+    }
   }
+}
+
+fn clr_is_ascii_ver(s: String, allow_dot: Bool) -> Bool / {} {
+  let bs = s.bytes()
+  if bs.len == 0 { return false }
+  let mut i = 0
+  while i < bs.len {
+    let c = bs[i]
+    let ok = (c >= 48 && c <= 57) || (allow_dot && (c == 46 || c == 45 || (c >= 97 && c <= 122)))
+    if !ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn ensure_clr_test_cache(rt_dir: String) -> Result[(String, String, String, Option[String]), String] / IO {
+  // Always resolve dotnet fresh; never trust an executable path from a cache file.
+  let dotnet = clr_run.find_dotnet()?
+  let kh = clr_env_str("KEEL_HOME")
+  if kh == "" {
+    // Disable persistent cache when no private KEEL_HOME root is configured.
+    let (best_ver, maj) = clr_pick_runtime_version(dotnet)?
+    return .Ok((dotnet, best_ver, maj, .None))
+  }
+  let cs_bytes = io.read_file_bytes(path.join(rt_dir, "KeelClrRt.cs"))?
+  let key_hdr = "clr-test-rt-v2\u{0000}${dotnet}\u{0000}${rt_dir}\u{0000}${clr_env_str("KEEL_DOTNET")}\u{0000}${clr_env_str("DOTNET_ROOT")}\u{0000}${clr_env_str("KEEL_CSC")}\u{0000}${clr_env_str("KEEL_CLR_RUNTIME_DIR")}\u{0000}"
+  let key_raw = Bytes.build { buf =>
+    buf.push_string(key_hdr)
+    cs_bytes.with_slice(0..<cs_bytes.len) { v => buf.push_slice(v) }
+  }
+  let key = blake.hash_bytes(key_raw)
+  let p1 = path.join(kh, "clr_test_cache")
+  clr_ensure_dir(p1)?
+  let cache_dir = path.join(p1, key)
+  clr_ensure_dir(cache_dir)?
+  let ver_path = path.join(cache_dir, "ver.txt")
+  let cached_dll = path.join(cache_dir, "KeelClrRt.dll")
+  if clr_is_file(ver_path) && clr_is_file(cached_dll) {
+    match io.read_file(ver_path) {
+      .Ok(raw) => {
+        let lines = clr_split_lines_lf(raw)
+        if lines.len >= 2 && clr_is_ascii_ver(lines[0], true) && clr_is_ascii_ver(lines[1], false) {
+          return .Ok((dotnet, lines[0], lines[1], .Some(cached_dll)))
+        }
+      },
+      .Err(_) => unit
+    }
+  }
+  let (best_ver, maj) = clr_pick_runtime_version(dotnet)?
+  if !clr_is_file(cached_dll) {
+    // Compile inside a unique subdir with exact basename `KeelClrRt.dll` because
+    // Roslyn derives the embedded .NET assembly identity from the `-out:` filename.
+    let tmp_dir = path.join(cache_dir, "tmp_${io.pid()}_${io.monotonic_ns()}")
+    clr_ensure_dir(tmp_dir)?
+    let tmp_dll = path.join(tmp_dir, "KeelClrRt.dll")
+    let comp_res = clr_run.compile_runtime_dll(rt_dir, tmp_dll)
+    match comp_res {
+      .Err(e) => {
+        ignore(io.remove_file(tmp_dll))
+        ignore(io.remove_dir(tmp_dir))
+        return .Err(e)
+      },
+      .Ok(_) => unit
+    }
+    match io.rename(tmp_dll, cached_dll) {
+      .Ok(_) => unit,
+      .Err(e) => {
+        ignore(io.remove_file(tmp_dll))
+        ignore(io.remove_dir(tmp_dir))
+        if !clr_is_file(cached_dll) { return .Err("failed caching KeelClrRt.dll: ${e}") }
+      }
+    }
+    ignore(io.remove_dir(tmp_dir))
+  }
+  let tmp_ver = path.join(cache_dir, "ver_${io.pid()}_${io.monotonic_ns()}.txt")
+  io.write_file(tmp_ver, "${best_ver}\n${maj}\n")?
+  match io.rename(tmp_ver, ver_path) {
+    .Ok(_) => unit,
+    .Err(_) => ignore(io.remove_file(tmp_ver))
+  }
+  .Ok((dotnet, best_ver, maj, .Some(cached_dll)))
+}
+
+fn run_clr_capture(v: iv.Verified) -> Result[(Int, String, String), String] / {IO, Mut} {
+  let il = clr_compile.emit_il(v)?
+  let rt_dir = clr_run.default_runtime_dir()?
+  let (dotnet, best_ver, maj, cached_rt_dll) = ensure_clr_test_cache(rt_dir)?
+  let base_tmp = clr_temp_base()
   let dir = "${base_tmp}/keel_clr_test_${io.pid()}_${io.monotonic_ns()}"
   io.create_dir(dir)?
   let il_p = "${dir}/prog.il"
@@ -81,7 +209,13 @@ fn run_clr_capture(v: iv.Verified) -> Result[(Int, String, String), String] / {I
   let rc_p = "${dir}/prog.runtimeconfig.json"
   let rc = "{\"runtimeOptions\":{\"tfm\":\"net${maj}.0\",\"framework\":{\"name\":\"Microsoft.NETCore.App\",\"version\":\"${best_ver}\"}}}\n"
   io.write_file(il_p, il)?
-  clr_run.compile_runtime_dll(rt_dir, rt_dll)?
+  match cached_rt_dll {
+    .Some(cached_p) => {
+      let rt_dll_bytes = io.read_file_bytes(cached_p)?
+      io.write_file_bytes(rt_dll, rt_dll_bytes)?
+    },
+    .None => clr_run.compile_runtime_dll(rt_dir, rt_dll)?
+  }
   clr_run.assemble_il(il_p, dll_p, false)?
   io.write_file(rc_p, rc)?
   let run_res = io.run(dotnet, [dll_p])

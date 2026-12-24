@@ -791,7 +791,7 @@ def suite_keel_tests(keel):
     src_dir = os.path.join(proj_dir, "src")
     test_files = sorted(f for f in os.listdir(src_dir) if f.endswith("_test.keel"))
     if _MAX_WORKERS <= 1 or len(test_files) <= 1:
-        res = run_cmd([keel, "test", "-g", "--project", proj_dir], timeout=600)
+        res = run_cmd([keel, "test", "--project", proj_dir], timeout=600)
         out = res.stdout.decode("utf-8", "replace")
         assert "test result: ok." in out, f"unexpected test output for tests/self_hosted: {out}"
         return 1
@@ -845,7 +845,7 @@ def suite_keel_tests(keel):
             warm_src = "\n".join(warm_lines) + "\npub fn test_cache_warm() -> Result[Unit, String] / {} = .Ok(unit)\n"
             write_file(os.path.join(warm_dir, "src", "warm_test.keel"), warm_src)
             warm_res = run_cmd(
-                [keel, "test", "-g", "--build-cache", shared_cache, "--project", warm_dir],
+                [keel, "test", "--build-cache", shared_cache, "--project", warm_dir],
                 cwd=REPO,
                 env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(8, max(1, _MAX_WORKERS - 2)))}),
                 timeout=600,
@@ -861,7 +861,7 @@ def suite_keel_tests(keel):
             write_file(os.path.join(sdir, "src", "lib.keel"), lib_src)
             shutil.copy2(os.path.join(src_dir, fname), os.path.join(sdir, "src", fname))
             res = run_cmd(
-                [keel, "test", "-g", "--build-cache", shared_cache, "--project", sdir],
+                [keel, "test", "--build-cache", shared_cache, "--project", sdir],
                 cwd=REPO,
                 env=make_env({"KEEL_HOME": shome, "KEEL_JOBS": "1"}),
                 timeout=600,
@@ -1581,6 +1581,12 @@ def _check_v09_p0_perf_and_cache(keel, tmp):
         raise AssertionError("expected runtime_snapshot drift check to fail")
     except ValueError as e:
         assert "keel_x.c" in str(e)
+    os.remove(os.path.join(fake_rt, "keel_x.c"))
+    try:
+        boot.check_runtime_snapshot_drift(pathlib.Path(fake_seeds), pathlib.Path(fake_rt))
+        raise AssertionError("expected runtime_snapshot drift check to catch deleted live file")
+    except ValueError as e:
+        assert "keel_x.c" in str(e) and "missing from runtime/native" in str(e)
     checks += 1
     return checks
 
@@ -2650,8 +2656,72 @@ def suite_plugins_and_parallel(keel):
         c4 = os.path.join(tmp, "cache_j4")
         exe1 = os.path.join(tmp, "dag_j1" + EXE_EXT)
         exe4 = os.path.join(tmp, "dag_j4" + EXE_EXT)
-        run_cmd([keel, "build", "--project", dag, "-j", "1", "--build-cache", c1, "-o", exe1], env=env)
-        run_cmd([keel, "build", "--project", dag, "-j", "4", "--build-cache", c4, "-o", exe4], env=env)
+        # Capture actual emitted unit + glue .ll files produced inside the DAG-wave parallel
+        # `build -j 1` vs `build -j 4` path via a thin --clang wrapper (INV-017).
+        real_clang = shutil.which("clang")
+        assert real_clang, "clang not found on PATH for DAG-wave IR determinism check"
+        cap_py = os.path.join(tmp, "capture_clang.py")
+        write_file(
+            cap_py,
+            "import hashlib, os, shlex, subprocess, sys, time\n"
+            "real_clang = sys.argv[1]\n"
+            "args = sys.argv[2:]\n"
+            "cap_dir = os.environ.get('TEST_CAPTURE_LL_DIR', '')\n"
+            "def scan(argv):\n"
+            "    idx = 0\n"
+            "    for raw_a in argv:\n"
+            "        a = raw_a.strip('\"')\n"
+            "        if a.startswith('@'):\n"
+            "            rp = a[1:].strip('\"')\n"
+            "            if os.path.isfile(rp):\n"
+            "                scan(shlex.split(open(rp, 'r', encoding='utf-8').read(), posix=(os.name != 'nt')))\n"
+            "        elif a.endswith('.ll') and os.path.isfile(a) and cap_dir:\n"
+            "            raw = open(a, 'rb').read()\n"
+            "            h = hashlib.sha256(raw).hexdigest()\n"
+            "            os.makedirs(cap_dir, exist_ok=True)\n"
+            "            idx += 1\n"
+            "            dst = os.path.join(cap_dir, f'{h}_{os.getpid()}_{time.monotonic_ns()}_{idx}.ll')\n"
+            "            open(dst, 'wb').write(raw)\n"
+            "scan(args)\n"
+            "sys.exit(subprocess.call([real_clang, *args]))\n",
+        )
+        if os.name == "nt":
+            cap_bin = os.path.join(tmp, "capture_clang.cmd")
+            write_file(cap_bin, f'@echo off\r\n"{sys.executable}" "{cap_py}" "{real_clang}" %*\r\n')
+        else:
+            cap_bin = os.path.join(tmp, "capture_clang.sh")
+            write_file(cap_bin, f'#!/bin/sh\nexec "{sys.executable}" "{cap_py}" "{real_clang}" "$@"\n')
+            os.chmod(cap_bin, 0o755)
+        ll_dir1 = os.path.join(tmp, "dag_ll_j1")
+        ll_dir4 = os.path.join(tmp, "dag_ll_j4")
+        st1_p = os.path.join(tmp, "dag_stats_j1.json")
+        st4_p = os.path.join(tmp, "dag_stats_j4.json")
+        env_cap1 = dict(env); env_cap1["TEST_CAPTURE_LL_DIR"] = ll_dir1; env_cap1["KEEL_CLANG"] = cap_bin; env_cap1["KEEL_BUILD_STATS_FILE"] = st1_p
+        env_cap4 = dict(env); env_cap4["TEST_CAPTURE_LL_DIR"] = ll_dir4; env_cap4["KEEL_CLANG"] = cap_bin; env_cap4["KEEL_BUILD_STATS_FILE"] = st4_p
+        r_b1 = run_cmd([keel, "build", "--project", dag, "-j", "1", "--build-cache", c1, "-o", exe1], env=env_cap1)
+        r_b4 = run_cmd([keel, "build", "--project", dag, "-j", "4", "--build-cache", c4, "-o", exe4], env=env_cap4)
+        err4 = r_b4.stderr.decode("utf-8", "replace")
+        assert "[keel-wave]" not in err4, f"DAG -j 4 wave worker fell back to serial check:\n{err4}"
+        st4 = json.loads(open(st4_p, "r", encoding="utf-8").read())
+        assert st4.get("sig_hits", 0) > 0, f"expected positive sig_hits from parallel wave prewarm on cold -j 4 build, got {st4}"
+        def _cache_bucket_bytes(root_dir, bucket):
+            bdir = os.path.join(root_dir, bucket)
+            out = {}
+            for r, _, fs in os.walk(bdir):
+                for fn in sorted(fs):
+                    p = os.path.join(r, fn)
+                    rel = os.path.relpath(p, bdir).replace("\\", "/")
+                    out[rel] = open(p, "rb").read()
+            return out
+        kmi1, kmi4 = _cache_bucket_bytes(c1, "kmi"), _cache_bucket_bytes(c4, "kmi")
+        sig1, sig4 = _cache_bucket_bytes(c1, "sigs"), _cache_bucket_bytes(c4, "sigs")
+        assert len(kmi1) >= 5 and kmi1 == kmi4, f"DAG -j 1 vs -j 4 KMI bytes diverged (count {len(kmi1)} vs {len(kmi4)})"
+        assert len(sig1) >= 4 and sig1 == sig4, f"DAG -j 1 vs -j 4 KSIG bytes diverged (count {len(sig1)} vs {len(sig4)})"
+        ll_units1 = sorted(open(os.path.join(ll_dir1, fn), "rb").read() for fn in os.listdir(ll_dir1) if fn.endswith(".ll"))
+        ll_units4 = sorted(open(os.path.join(ll_dir4, fn), "rb").read() for fn in os.listdir(ll_dir4) if fn.endswith(".ll"))
+        assert len(ll_units1) >= 2 and ll_units1 == ll_units4, (
+            f"DAG -j 1 vs -j 4 per-unit/glue LLVM IR bytes diverged (INV-017: {len(ll_units1)} vs {len(ll_units4)} units)"
+        )
         o1 = run_cmd([exe1], env=env).stdout.decode("utf-8").strip()
         o4 = run_cmd([exe4], env=env).stdout.decode("utf-8").strip()
         assert o1 == "sum=100" and o4 == "sum=100", f"DAG build mismatch: {o1!r} vs {o4!r}"
@@ -2660,7 +2730,7 @@ def suite_plugins_and_parallel(keel):
         assert "3 passed; 0 failed" in t1 and t1 == t2, f"parallel keel test output diverged:\n{t1}\n---\n{t2}"
         bad_j = run_cmd([keel, "build", "--project", dag, "-j", "0"], env=env, check=False)
         assert bad_j.returncode != 0
-        checks += 4
+        checks += 5
     return checks
 
 

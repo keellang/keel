@@ -2,6 +2,7 @@
 """Produce deterministic per-target seeds from a converged Keel compiler."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import lzma
 from pathlib import Path
@@ -107,12 +108,19 @@ def generate(args):
         snapshot.mkdir(parents=True, exist_ok=True)
         for name in files:
             (snapshot / name).write_bytes((RUNTIME / name).read_bytes().replace(b"\r\n", b"\n"))
-        targets = {}
-        for name, triple in TRIPLES.items():
+        def _compress_target(item):
+            name, triple = item
             raw = header + b"\n" + directive(triple) + rest
             packed = lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=6)
-            targets[name] = metadata(name, raw, packed)
-            (stage_out / targets[name]["seed_file"]).write_bytes(packed)
+            return name, metadata(name, raw, packed), packed
+
+        items = list(TRIPLES.items())
+        with ThreadPoolExecutor(max_workers=len(items)) as pool:
+            compressed_results = list(pool.map(_compress_target, items))
+        targets = {}
+        for name, meta_rec, packed in compressed_results:
+            targets[name] = meta_rec
+            (stage_out / meta_rec["seed_file"]).write_bytes(packed)
         # Record a replayable command without machine-specific checkout or temp paths.
         source = "--stage0-ocaml _build/default/bin/main.exe" if args.stage0_ocaml else "--keel target/bootstrap/keel"
         info = dict(schema_version=1, archive_commit=commit, compiler_version=version,
@@ -144,11 +152,14 @@ def main():
     args = parser.parse_args()
     if not args.verify_only:
         generate(args)
-    verify(args.out_dir)
-    if args.archive_commit:
-        info = json.loads((args.out_dir / "provenance.json").read_bytes())
-        if info["archive_commit"] != args.archive_commit:
-            raise ValueError("archive commit mismatch")
+        if (args.out_dir / MANIFEST).read_bytes() != manifest(args.out_dir):
+            raise ValueError(f"{MANIFEST} mismatch after copy")
+        if args.archive_commit:
+            info = json.loads((args.out_dir / "provenance.json").read_bytes())
+            if info["archive_commit"] != args.archive_commit:
+                raise ValueError("archive commit mismatch")
+    else:
+        verify(args.out_dir, archive_commit=args.archive_commit)
     print(f"Verified {len(TRIPLES)} seeds and runtime snapshot in {args.out_dir}")
 
 
