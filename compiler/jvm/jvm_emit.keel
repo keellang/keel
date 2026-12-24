@@ -9,6 +9,7 @@ import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox as unbox
 import module jvm.jvm_unbox_ops as uops
+import module jvm.jvm_w5_opt as w5
 
 // Direct JVM bytecode emitter (classfile major version 65 = JDK 21).
 // Emits resumable step methods `public static int f<id>(KeelRt, KeelRt$Frame, int)`
@@ -494,9 +495,15 @@ fn emit_func(
             inline_continue = false
           },
           .CollectionOp(op) => {
-            jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
-            jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
-            jc.invoke_static(c, p, rt_cls, "collectionOpCall", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            if op == "get" && ins.args.len == 2 {
+              jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "collectionGet", "(LKeelRt;LKeelRt$Frame;${obj_desc}${obj_desc}III)I")
+            } else {
+              jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
+              jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
+              jc.invoke_static(c, p, rt_cls, "collectionOpCall", "(LKeelRt;LKeelRt$Frame;${str_desc}${obj_arr_desc}III)I")
+            }
           },
           .BuilderOp(op) => {
             jc.aload(c, 0); jc.aload(c, 1); push_string_literal(c, p, op); push_obj_array(c, p, ins.args)
@@ -568,7 +575,6 @@ fn emit_func(
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
             jc.push_int(c, p, ins.dst); jc.push_int(c, p, next_pc); jc.push_int(c, p, span_id)
             jc.invoke_static(c, p, rt_cls, "asyncAwait", "(LKeelRt;LKeelRt$Frame;${obj_desc}III)I")
-            inline_continue = false
           },
           .AsyncScope => {
             jc.aload(c, 0); jc.aload(c, 1); load_slot(c, p, ins.args[0])
@@ -686,8 +692,13 @@ fn emit_func(
             jc.invoke_static(c, p, rt_cls, "construct", "(LKeelRt;${str_desc}${obj_arr_desc})${obj_desc}")
           },
           .FieldGet(name) => {
-            jc.push_int(c, p, span_id); push_string_literal(c, p, name); load_slot(c, p, ins.args[0])
-            jc.invoke_static(c, p, rt_cls, "fieldGet", "(I${str_desc}${obj_desc})${obj_desc}")
+            if name == "len" {
+              jc.push_int(c, p, span_id); load_slot(c, p, ins.args[0])
+              jc.invoke_static(c, p, rt_cls, "fieldGetLen", "(I${obj_desc})${obj_desc}")
+            } else {
+              jc.push_int(c, p, span_id); push_string_literal(c, p, name); load_slot(c, p, ins.args[0])
+              jc.invoke_static(c, p, rt_cls, "fieldGet", "(I${str_desc}${obj_desc})${obj_desc}")
+            }
           },
           .FieldSet(name) => {
             push_string_literal(c, p, name); load_slot(c, p, ins.args[0]); load_slot(c, p, ins.args[1])
@@ -928,7 +939,8 @@ fn emit_chunk_classes(
 fn emit_init_chunks(
   prog: ir.Program,
   fn_ids: Map[String, Int],
-  mi: unbox.SpanTable
+  mi: unbox.SpanTable,
+  fpt: w5.FastParTable
 ) -> Result[(List[(String, Bytes)], List[String]), String] / Mut {
   let st = InitState(cp.create(), jc.code(), 0, 0, MutList[(String, Bytes)].new(), MutList[String].new())
 
@@ -987,6 +999,25 @@ fn emit_init_chunks(
     jc.push_int(st.c, st.p, sp.line)
     jc.push_int(st.c, st.p, sp.col)
     jc.invoke_static(st.c, st.p, rt_cls, "addSpan", "(LKeelRt;I${str_desc}IIII)V")
+    init_step(st)?
+    i = i + 1
+  }
+
+  i = 0
+  while i < fpt.i64_fns.len {
+    jc.aload(st.c, 0)
+    jc.push_int(st.c, st.p, fpt.i64_fns[i].0)
+    jc.push_int(st.c, st.p, i)
+    jc.invoke_static(st.c, st.p, rt_cls, "setFastI64", "(LKeelRt;II)V")
+    init_step(st)?
+    i = i + 1
+  }
+  i = 0
+  while i < fpt.f64_fns.len {
+    jc.aload(st.c, 0)
+    jc.push_int(st.c, st.p, fpt.f64_fns[i].0)
+    jc.push_int(st.c, st.p, i)
+    jc.invoke_static(st.c, st.p, rt_cls, "setFastF64", "(LKeelRt;II)V")
     init_step(st)?
     i = i + 1
   }
@@ -1064,7 +1095,8 @@ fn emit_dispatch_shards(fn_owner: List[String]) -> Result[(List[(String, Bytes)]
 
 fn emit_program_class(
   dispatch_shards: List[String],
-  init_shards: List[String]
+  init_shards: List[String],
+  fpt: w5.FastParTable
 ) -> Result[Bytes, String] / Mut {
   let p = cp.create()
   let methods = MutList[jc.MethodDef].new()
@@ -1112,6 +1144,7 @@ fn emit_program_class(
   jc.invoke_special(call_c, p, "java/lang/IllegalStateException", "<init>", "(${str_desc})V")
   jc.op(call_c, 191) // athrow
   methods.push(jc.build_method(call_c, jc.acc_public, "call", "(ILKeelRt;LKeelRt$Frame;I)I", 8, 5)?)
+  w5.emit_fast_par_methods(p, prog_cls, fpt, methods)?
 
   // main([Ljava/lang/String;)V
   let main_c = jc.code()
@@ -1150,11 +1183,12 @@ pub fn emit_classes(v: validate.Verified) -> Result[List[(String, Bytes)], Strin
   }
   let mi = unbox.SpanTable(MutMap[String, Int].new(), MutList[diag.Span].new())
   let plan = unbox.plan_program(prog, fn_ids)
+  let fpt = w5.collect_fast_par_fns(prog, plan.eligible)
   let unbox_classes = unbox.emit_unbox_chunks(prog, fn_ids, plan, mi)?
   let (fn_classes, fn_owner) = emit_chunk_classes(prog, fn_ids, mi, plan)?
   let (disp_classes, disp_shards) = emit_dispatch_shards(fn_owner)?
-  let (init_classes, init_shards) = emit_init_chunks(prog, fn_ids, mi)?
-  let main_bytes = emit_program_class(disp_shards, init_shards)?
+  let (init_classes, init_shards) = emit_init_chunks(prog, fn_ids, mi, fpt)?
+  let main_bytes = emit_program_class(disp_shards, init_shards, fpt)?
   let out = MutList[(String, Bytes)].new()
   out.push(("${prog_cls}.class", main_bytes))
   unbox_classes.for_each(e => out.push(e))
