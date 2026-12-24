@@ -15,6 +15,7 @@ pub enum Policy {
 pub enum ObjBucket { Objects, Runtime, Glue }
 
 pub const OBJ_META_HEADER: String = "KEEL_OBJ_META_V1"
+pub const BIN_REF_HEADER: String = "KEEL_BIN_REF_V1"
 
 pub fn obj_ext() -> String / IO =
   if io.platform().0 == "windows" { ".obj" } else { ".o" }
@@ -208,6 +209,47 @@ fn bin_paths(root: String, key: String) -> (String, String) / IO {
   (path.join(dir, "${key}${exe_ext()}"), path.join(dir, "${key}.meta"))
 }
 
+fn bin_ref_path(root: String, key: String) -> String / {} =
+  path.join(shard_dir(path.join(root, "bins"), key), "${key}.ref")
+
+fn norm_slash_path(p: String, win: Bool) -> String / {} {
+  let s = text.split(p, 92).join("/")
+  if win { paths.lower(s) } else { s }
+}
+
+fn staged_in_cache_tmp(root: String, staged_path: String) -> Bool / IO {
+  let win = io.platform().0 == "windows"
+  let tmp_norm = norm_slash_path(path.join(root, "tmp"), win)
+  let prefix = if tmp_norm.bytes().len > 0 && tmp_norm.bytes()[tmp_norm.bytes().len - 1] == 47 {
+    tmp_norm
+  } else {
+    "${tmp_norm}/"
+  }
+  let p_norm = norm_slash_path(staged_path, win)
+  let pb = p_norm.bytes()
+  let prb = prefix.bytes()
+  if pb.len <= prb.len || pb[0..<prb.len] != prb { return false }
+  let tail = text.decode(pb[prb.len..<pb.len])
+  let segs = text.split(tail, 47)
+  let mut si = 0
+  while si < segs.len {
+    if segs[si] == ".." { return false }
+    si = si + 1
+  }
+  true
+}
+
+fn publish_staged_file(root: String, staged_path: String, dst: String, raw: Bytes) -> Bool / IO {
+  if staged_in_cache_tmp(root, staged_path) {
+    match mkdir_p(paths.parent(dst)) {
+      .Err(_) => return false,
+      .Ok(_) => ()
+    }
+    return atomic_rename_keep_src(staged_path, dst, raw)
+  }
+  write_atomic(root, dst, raw)
+}
+
 fn obj_paths(root: String, bucket: ObjBucket, key: String) -> (String, String) / IO {
   let dir = shard_dir(bucket_dir(root, bucket), key)
   (path.join(dir, "${key}${obj_ext()}"), path.join(dir, "${key}.meta"))
@@ -221,11 +263,10 @@ fn read_bytes_opt(p: String) -> Option[Bytes] / IO {
   }
 }
 
-fn atomic_rename(src: String, dst: String, expected: Bytes) -> Bool / IO {
+fn atomic_rename_keep_src(src: String, dst: String, expected: Bytes) -> Bool / IO {
   match io.rename(src, dst) {
     .Ok(_) => true,
     .Err(_) => {
-      ignore(io.remove_file(src))
       if io.platform().0 == "windows" {
         match read_bytes_opt(dst) {
           .Some(actual) => actual == expected,
@@ -233,6 +274,16 @@ fn atomic_rename(src: String, dst: String, expected: Bytes) -> Bool / IO {
         }
       } else { false }
     }
+  }
+}
+
+fn atomic_rename(src: String, dst: String, expected: Bytes) -> Bool / IO {
+  if atomic_rename_keep_src(src, dst, expected) {
+    ignore(io.remove_file(src))
+    true
+  } else {
+    ignore(io.remove_file(src))
+    false
   }
 }
 
@@ -405,9 +456,13 @@ pub fn put_obj(policy: Policy, bucket: ObjBucket, key: String, staged_path: Stri
   let size = raw.len
   let digest_hex = blake.hash_bytes(raw)
   let (obj_path, meta_path) = obj_paths(root, bucket, key)
-  if !write_atomic(root, obj_path, raw) { return .None }
+  if !publish_staged_file(root, staged_path, obj_path, raw) { return .None }
   let meta = "${OBJ_META_HEADER}\n${key}\n${size}\n${digest_hex}\n"
-  if write_atomic(root, meta_path, meta.bytes()) { .Some(obj_path) } else { .None }
+  // Even if metadata publication fails, obj_path now holds the valid compiled object
+  // (when staged_path was relocated into place). Always return obj_path so the link
+  // succeeds; without .meta, subsequent cache lookups will safely miss and republish.
+  ignore(write_atomic(root, meta_path, meta.bytes()))
+  .Some(obj_path)
 }
 
 pub fn get_verified_bin(policy: Policy, key: String, verify_full: Bool) -> Option[String] / IO {
@@ -469,6 +524,55 @@ pub fn put_bin(policy: Policy, key: String, exe_path: String) -> Unit / IO {
   if !write_atomic(root, bin_path, raw) { return () }
   let meta = "${OBJ_META_HEADER}\n${key}\n${size}\n${digest_hex}\n"
   ignore(write_atomic(root, meta_path, meta.bytes()))
+}
+
+pub fn get_verified_bin_ref(policy: Policy, early_key: String, verify_full: Bool) -> Option[String] / IO {
+  if !valid_hex_key(early_key) { return .None }
+  let (root, writable) = match policy {
+    .CacheDisabled => return .None,
+    .CacheReadWrite(r) => (r, true),
+    .CacheReadOnly(r) => (r, false)
+  }
+  let ref_path = bin_ref_path(root, early_key)
+  let raw = match read_bytes_opt(ref_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let txt = match raw.to_string() {
+    .Ok(s) => s,
+    .Err(_) => {
+      if writable { remove_or_quarantine(root, ref_path) }
+      return .None
+    }
+  }
+  let lines = text.split(trim(txt), 10)
+  if lines.len != 4 || lines[0] != BIN_REF_HEADER || lines[1] != early_key || !valid_hex_key(lines[2]) {
+    if writable { remove_or_quarantine(root, ref_path) }
+    return .None
+  }
+  let expected_digest = blake.hash_string("${BIN_REF_HEADER}\n${lines[1]}\n${lines[2]}\n")
+  if lines[3] != expected_digest {
+    if writable { remove_or_quarantine(root, ref_path) }
+    return .None
+  }
+  match get_verified_bin(policy, lines[2], verify_full) {
+    .Some(p) => .Some(p),
+    .None => {
+      if writable { remove_or_quarantine(root, ref_path) }
+      .None
+    }
+  }
+}
+
+pub fn put_bin_ref(policy: Policy, early_key: String, target_bin_key: String) -> Unit / IO {
+  if !valid_hex_key(early_key) || !valid_hex_key(target_bin_key) { return () }
+  let root = match policy {
+    .CacheReadWrite(r) => r,
+    _ => return ()
+  }
+  let body = "${BIN_REF_HEADER}\n${early_key}\n${target_bin_key}\n"
+  let digest = blake.hash_string(body)
+  ignore(write_atomic(root, bin_ref_path(root, early_key), "${body}${digest}\n".bytes()))
 }
 
 pub fn install_cached_bin(cached_bin: String, output: String) -> Bool / IO {

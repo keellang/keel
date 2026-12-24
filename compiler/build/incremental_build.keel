@@ -500,7 +500,7 @@ fn is_wave_worker() -> Bool / IO = match io.get_env("KEEL_IN_WAVE_WORKER") {
   _ => false
 }
 
-// Internal DAG-wave worker: populates KSIG1 + KMI1 cache entries for assigned
+// Internal DAG-wave worker: populates KSIG2 + KMI1 cache entries for assigned
 // independent module indices in a single topological wave. Never alters ordering.
 pub fn run_internal_wave_check(argv: List[String]) -> Result[Int, String] / {IO, Mut} =
   run_internal_wave_check_with(argv, .None)
@@ -544,7 +544,7 @@ pub fn run_internal_wave_check_with(
       .Ok(k) => k,
       .Err(_) => return .Ok(0)
     }
-    let ksig_key = blake.hash_string("keel-ksig-v1\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+    let ksig_key = blake.hash_string("keel-ksig-v2\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
     if wanted.contains(i) {
       let mut all_deps_present = true
       let mut d = 0
@@ -561,8 +561,9 @@ pub fn run_internal_wave_check_with(
           },
           mu
         ) {
-          .Ok((cm, _, has_wit)) => {
-            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit)) {
+          .Ok((cm, cg, has_wit)) => {
+            let cd = cap.extract_cap_decls(cm.cm_checked.chk_catalog)
+            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit, .Some(cd), .Some(cg))) {
               .Ok(raw) => bc.put_ksig(policy, ksig_key, raw),
               .Err(_) => ()
             }
@@ -651,17 +652,24 @@ fn prewarm_dag_wave(
   }
 }
 
-fn check_and_lower_graph_cached(
-  policy: bc.Policy, lib_mode: Bool, jobs_override: Option[Int], g: graph.Graph
-) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
+fn check_and_lower_graph_cached_ex(
+  policy: bc.Policy, lib_mode: Bool, entry_override: Option[String], jobs_override: Option[Int], g: graph.Graph
+) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)], Map[String, (st.PubSig, st.InternalSig)]), String] / {IO, Mut} {
   let mode: cctx.EntryMode = if lib_mode { .EvalMode } else { .CliMode }
   if cache_disabled(policy) {
     let cp = match checker.check_project(g, mode, "main") {
       .Ok(v) => v,
       .Err(d) => return .Err(format_graph_diag(g, d))
     }
-    let (linked, kh, km, vr, pre_dig, unit_keys) = lower_and_link_cached(policy, lib_mode, cp)?
-    return .Ok((linked, kh, km, vr, 0, g.mg_order.len, pre_dig, unit_keys))
+    let cp2 = match entry_override {
+      .Some(sym) => cp.copy(cp_entry_symbol = sym, cp_entry_mode = .EvalMode, cp_cli_ret = .None),
+      .None => cp
+    }
+    let (linked, kh, km, vr, pre_dig, unit_keys) = lower_and_link_cached(policy, lib_mode, cp2)?
+    let sigs = Map[String, (st.PubSig, st.InternalSig)].build { out =>
+      cp.cp_modules.for_each(cm => ignore(out.insert(mod_id_key(cm.cm_id), (cm.cm_pub_sig, cm.cm_internal_sig))))
+    }
+    return .Ok((linked, kh, km, vr, 0, g.mg_order.len, pre_dig, unit_keys, sigs))
   }
   let workers = lc.resolve_jobs(jobs_override)
   let stamp = bc.compiler_stamp()
@@ -699,18 +707,19 @@ fn check_and_lower_graph_cached(
               match digest_map.get(mod_id_key(dep)) { .Some(p) => p, .None => ("", "") }
             }) {
               .Ok(kk) => {
-                let sk = blake.hash_string("keel-ksig-v1\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+                let sk = blake.hash_string("keel-ksig-v2\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}")
                 ignore(wave_keys.insert(idx, (kk, sk)))
                 match bc.get_ksig(policy, sk) {
                   .None => out.push(idx),
                   .Some(sraw) => match scodec.decode(sk, sraw) {
                     .Ok(summary) => match bc.get_kmi(policy, kk) {
                       .None => out.push(idx),
-                      .Some(kraw) => if !summary.ms_has_witness_calls {
-                        match codec.decode(kk, mu.mu_file, kraw) {
+                      .Some(kraw) => match (summary.ms_cap_decls, summary.ms_call_graph) {
+                        (.Some(_), .Some(_)) => match codec.decode(kk, mu.mu_file, kraw) {
                           .Ok(frag) => ignore(preloaded.insert(idx, (summary, frag))),
                           .Err(_) => out.push(idx)
-                        }
+                        },
+                        _ => out.push(idx)
                       }
                     },
                     .Err(_) => out.push(idx)
@@ -746,7 +755,7 @@ fn check_and_lower_graph_cached(
             .Ok(k2) => k2,
             .Err(d) => return .Err(format_graph_diag(g, d))
           }
-          (kk, blake.hash_string("keel-ksig-v1\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}"))
+          (kk, blake.hash_string("keel-ksig-v2\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}"))
         }
       }
       ignore(unit_keys_mut.insert(logical_id, (kmi_key, mu.mu_file)))
@@ -756,12 +765,15 @@ fn check_and_lower_graph_cached(
           .Some(pair) => { hit_summary = .Some(pair) },
           .None => match bc.get_ksig(policy, ksig_key) {
             .Some(sraw) => match scodec.decode(ksig_key, sraw) {
-              .Ok(summary) if !summary.ms_has_witness_calls => match bc.get_kmi(policy, kmi_key) {
-                .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
-                  .Ok(frag) => { hit_summary = .Some((summary, frag)) },
-                  .Err(_) => ()
+              .Ok(summary) => match (summary.ms_cap_decls, summary.ms_call_graph) {
+                (.Some(_), .Some(_)) => match bc.get_kmi(policy, kmi_key) {
+                  .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
+                    .Ok(frag) => { hit_summary = .Some((summary, frag)) },
+                    .Err(_) => ()
+                  },
+                  .None => ()
                 },
-                .None => ()
+                _ => ()
               },
               _ => ()
             },
@@ -773,6 +785,10 @@ fn check_and_lower_graph_cached(
         .Some((summary, frag)) => {
           sig_hits = sig_hits + 1
           kmi_hits = kmi_hits + 1
+          match (summary.ms_cap_decls, summary.ms_call_graph) {
+            (.Some(cd), .Some(cg)) => cap.add_recursion_entry(rec_acc, cap.cap_decls_to_catalog(cd), cg),
+            _ => ()
+          }
           ignore(sig_map.insert(mk, (summary.ms_pub, summary.ms_internal)))
           let pd = sf.pub_sig_digest(summary.ms_pub)
           let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, summary.ms_internal)
@@ -798,7 +814,8 @@ fn check_and_lower_graph_cached(
           let idig = sf.internal_sig_digest(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, cm.cm_internal_sig)
           ignore(digest_map.insert(mk, (pd, idig)))
           if !is_root {
-            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit)) {
+            let cd = cap.extract_cap_decls(cm.cm_checked.chk_catalog)
+            match scodec.encode(ksig_key, scodec.ModuleSummary(cm.cm_pub_sig, cm.cm_internal_sig, has_wit, .Some(cd), .Some(cg))) {
               .Ok(raw) => bc.put_ksig(policy, ksig_key, raw),
               .Err(_) => ()
             }
@@ -856,16 +873,25 @@ fn check_and_lower_graph_cached(
     .Some(pair) => pair,
     .None => return .Err("missing root module in project graph")
   }
-  let entry_name = if lib_mode { "" } else { entry_sym }
-  let entry_mode = if lib_mode { ir.EntryMode.EvalMode } else { ir_entry_mode(mode) }
-  let cli_ret: Option[ir.CliRet] = if lib_mode { .None } else {
-    match entry_cli_ret { .Some(r) => .Some(ir_cli_ret(r)), .None => .None }
+  let (entry_name, entry_mode, cli_ret): (String, ir.EntryMode, Option[ir.CliRet]) = match entry_override {
+    .Some(sym) => (sym, .EvalMode, .None),
+    .None => {
+      let en = if lib_mode { "" } else { entry_sym }
+      let em = if lib_mode { ir.EntryMode.EvalMode } else { ir_entry_mode(mode) }
+      let cr: Option[ir.CliRet] = if lib_mode { .None } else {
+        match entry_cli_ret { .Some(r) => .Some(ir_cli_ret(r)), .None => .None }
+      }
+      (en, em, cr)
+    }
   }
   let unit_keys = Map[String, (String, String)].build { out =>
     unit_keys_mut.entries().for_each(p => ignore(out.insert(p.0, p.1)))
   }
+  let sigs_out = Map[String, (st.PubSig, st.InternalSig)].build { out =>
+    sig_map.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+  }
   match link.link_modules(entry_name, entry_mode, cli_ret, mods.snapshot()) {
-    .Ok(linked) => .Ok((linked, kmi_hits, kmi_misses, 0, sig_hits, sig_misses, pre_dig, unit_keys)),
+    .Ok(linked) => .Ok((linked, kmi_hits, kmi_misses, 0, sig_hits, sig_misses, pre_dig, unit_keys, sigs_out)),
     .Err(err) => {
       if kmi_hits == 0 && sig_hits == 0 { return .Err(err) }
       let cp = match checker.check_project(g, mode, "main") {
@@ -888,10 +914,21 @@ fn check_and_lower_graph_cached(
         fresh.push((lid, m))
         k = k + 1
       }
+      let fresh_sigs = Map[String, (st.PubSig, st.InternalSig)].build { out =>
+        cp.cp_modules.for_each(cm => ignore(out.insert(mod_id_key(cm.cm_id), (cm.cm_pub_sig, cm.cm_internal_sig))))
+      }
       let linked = link.link_modules(entry_name, entry_mode, cli_ret, fresh.snapshot())?
-      .Ok((linked, 0, cp.cp_modules.len, 1, 0, cp.cp_modules.len, pre_dig, unit_keys))
+      .Ok((linked, 0, cp.cp_modules.len, 1, 0, cp.cp_modules.len, pre_dig, unit_keys, fresh_sigs))
     }
   }
+}
+
+fn check_and_lower_graph_cached(
+  policy: bc.Policy, lib_mode: Bool, jobs_override: Option[Int], g: graph.Graph
+) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
+  let (linked, kh, km, vr, sh, sm, pre_dig, unit_keys, _) =
+    check_and_lower_graph_cached_ex(policy, lib_mode, .None, jobs_override, g)?
+  .Ok((linked, kh, km, vr, sh, sm, pre_dig, unit_keys))
 }
 
 fn build_cached_objs(
@@ -1070,8 +1107,8 @@ fn build_checked_project_slice(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
   hints_digest: String, debug: Bool, pre_dig: String, unit_keys: Map[String, (String, String)],
   arch: lc.native.ArchSpec, jobs_override: Option[Int], headers_digest: String, runtime_dir: String,
-  c_files: List[String], plan: reloc.LazySplitPlan, output: String, temps: MutList[String],
-  kmi_hits: Int, kmi_misses: Int, verify_retries: Int, sig_hits: Int, sig_misses: Int
+  c_files: List[String], plan: reloc.LazySplitPlan, output: String, early_bin_key: Option[String],
+  temps: MutList[String], kmi_hits: Int, kmi_misses: Int, verify_retries: Int, sig_hits: Int, sig_misses: Int
 ) -> Result[Stats, String] / {IO, Mut} {
   let disabled = cache_disabled(policy)
   let writable = cache_writable(policy)
@@ -1097,6 +1134,9 @@ fn build_checked_project_slice(
   if !disabled && !debug {
     match bc.get_verified_bin(policy, bin_key, verify_cache) {
       .Some(cached_bin) => if bc.install_cached_bin(cached_bin, output) {
+        if writable {
+          match early_bin_key { .Some(ek) => bc.put_bin_ref(policy, ek, bin_key), .None => () }
+        }
         return .Ok(Stats(kmi_hits, kmi_misses, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses,
                          ci, probes, verify_retries, sig_hits, sig_misses, true, true))
       },
@@ -1132,6 +1172,7 @@ fn build_checked_project_slice(
   lc.link_objs(clang_bin, all_objs, output, opt, debug, extra_flags)?
   if !disabled && !debug && writable {
     bc.put_bin(policy, bin_key, output)
+    match early_bin_key { .Some(ek) => bc.put_bin_ref(policy, ek, bin_key), .None => () }
   }
   .Ok(Stats(kmi_hits, kmi_misses, obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses,
             ci + glue_ci + 1, probes, verify_retries, sig_hits, sig_misses, glue_hit, false))
@@ -1165,11 +1206,58 @@ fn cleanup_temps(temps: MutList[String]) -> Unit / {IO, Mut} {
   }
 }
 
-fn finish_project_build(
+fn root_kind_tag(rk: graph.RootKind) -> String / {} = match rk {
+  .RootEntry => "entry",
+  .RootLib => "lib",
+  .RootTestUnit => "test_unit",
+  .RootTestIntegration => "test_integ"
+}
+
+fn compute_early_bin_key(
+  stamp: String, clang_fp: String, opt: String, opt_ir: Bool, verify_opt: Bool,
+  opt_hints: Option[String], opt_hints_strict: Bool, debug: Bool, opt_reuse: Bool,
+  arch: lc.native.ArchSpec, headers_digest: String, pre_dig: String,
+  c_files: List[String], g: graph.Graph, entry_override: Option[String]
+) -> Result[Option[String], String] / IO {
+  if debug { return .Ok(.None) }
+  let hints_hash = match opt_hints {
+    .None => "",
+    .Some(hp) => match io.read_file_bytes(hp) {
+      .Ok(b) => blake.hash_bytes(b),
+      .Err(_) => return .Ok(.None)
+    }
+  }
+  let opt_ir_s = if opt_ir { "1" } else { "0" }
+  let ver_s = if verify_opt { "1" } else { "0" }
+  let strict_s = if opt_hints_strict { "1" } else { "0" }
+  let reuse_s = if opt_reuse { "1" } else { "0" }
+  let eo_s = match entry_override { .Some(s) => s, .None => "" }
+  let mut c_hashes = ""
+  let mut ci = 0
+  while ci < c_files.len {
+    let cf = c_files[ci]
+    let cb = io.read_file_bytes(cf)?
+    c_hashes = "${c_hashes}c:${path.basename(cf)}:${blake.hash_bytes(cb)}\u{0000}"
+    ci = ci + 1
+  }
+  let raw = Bytes.build { buf =>
+    push_raw(buf, "keel-bin-early-v1\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${ver_s}\u{0000}${hints_hash}\u{0000}${strict_s}\u{0000}${reuse_s}\u{0000}${arch_tag(arch)}\u{0000}${headers_digest}\u{0000}${pre_dig}\u{0000}${root_kind_tag(g.mg_root_kind)}\u{0000}${mod_id_key(g.mg_root_mod)}\u{0000}${eo_s}\u{0000}".bytes())
+    push_raw(buf, c_hashes.bytes())
+    let mut mi = 0
+    while mi < g.mg_order.len {
+      let mu = g.mg_order[mi]
+      push_raw(buf, "m:${mod_id_key(mu.mu_id)}:${blake.hash_string(mu.mu_source)}\u{0000}".bytes())
+      mi = mi + 1
+    }
+  }
+  .Ok(.Some(blake.hash_bytes(raw)))
+}
+
+fn finish_project_build_ex(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
   verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool, debug: Bool, opt_reuse: Bool,
   arch: lc.native.ArchSpec, jobs_override: Option[Int], headers_digest: String, runtime_dir: String,
-  c_files: List[String], output: String,
+  c_files: List[String], output: String, early_bin_key: Option[String],
   raw_linked: link.Linked, kmi_hits: Int, kmi_misses: Int, verify_retries: Int,
   sig_hits: Int, sig_misses: Int, pre_dig: String, unit_keys: Map[String, (String, String)]
 ) -> Result[Stats, String] / {IO, Mut} {
@@ -1185,11 +1273,11 @@ fn finish_project_build(
       temps.push(s_x86)
       let st1 = build_checked_project_slice(
         policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchArm64, jobs_override, headers_digest, runtime_dir,
-        c_files, plan, s_arm, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
+        c_files, plan, s_arm, .None, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       let st2 = build_checked_project_slice(
         policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, .ArchX86_64, jobs_override, headers_digest, runtime_dir,
-        c_files, plan, s_x86, temps, 0, 0, 0, 0, 0
+        c_files, plan, s_x86, .None, temps, 0, 0, 0, 0, 0
       )?
       lc.combine_universal_lipo([s_arm, s_x86], output)?
       if debug { lc.ensure_darwin_dsym(output)? }
@@ -1200,7 +1288,7 @@ fn finish_project_build(
     _ => {
       let stats = build_checked_project_slice(
         policy, verify_cache, stamp, clang_bin, opt, opt_ir, hints_digest, debug, pre_dig, unit_keys, arch, jobs_override, headers_digest, runtime_dir,
-        c_files, plan, output, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
+        c_files, plan, output, early_bin_key, temps, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses
       )?
       if debug { lc.ensure_darwin_dsym(output)? }
       maybe_write_stats_file(stats)
@@ -1208,6 +1296,20 @@ fn finish_project_build(
     }
   }
 }
+
+fn finish_project_build(
+  policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
+  verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool, debug: Bool, opt_reuse: Bool,
+  arch: lc.native.ArchSpec, jobs_override: Option[Int], headers_digest: String, runtime_dir: String,
+  c_files: List[String], output: String,
+  raw_linked: link.Linked, kmi_hits: Int, kmi_misses: Int, verify_retries: Int,
+  sig_hits: Int, sig_misses: Int, pre_dig: String, unit_keys: Map[String, (String, String)]
+) -> Result[Stats, String] / {IO, Mut} =
+  finish_project_build_ex(
+    policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse,
+    arch, jobs_override, headers_digest, runtime_dir, c_files, output, .None,
+    raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys
+  )
 
 pub fn build_checked_project_with_options_jobs(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -1293,13 +1395,138 @@ pub fn build_project_graph_with_options_jobs(
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
+  let mut early_bin_key: Option[String] = .None
+  if !cache_disabled(policy) && !debug && !verify_cache && arch != lc.native.ArchSpec.ArchUniversal {
+    let pre_dig0 = link.prelude_digest()?
+    let extra_flags = lc.arch_clang_flags(arch)
+    let clang_fp0 = clang_fingerprint(clang_bin, opt, debug, extra_flags)?
+    early_bin_key = compute_early_bin_key(
+      stamp, clang_fp0, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse,
+      arch, headers_digest, pre_dig0, c_files, g, .None
+    )?
+    match early_bin_key {
+      .Some(ek) => match bc.get_verified_bin_ref(policy, ek, verify_cache) {
+        .Some(cached_bin) => if bc.install_cached_bin(cached_bin, output) {
+          let stats = Stats(0, 0, 0, 0, true, 0, 0, 0, 1, 0, 0, 0, true, true)
+          maybe_write_stats_file(stats)
+          return .Ok(stats)
+        },
+        .None => ()
+      },
+      .None => ()
+    }
+  }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys) =
     check_and_lower_graph_cached(policy, false, jobs_override, g)?
-  finish_project_build(
+  finish_project_build_ex(
     policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, jobs_override,
-    headers_digest, runtime_dir, c_files, output, raw_linked,
+    headers_digest, runtime_dir, c_files, output, early_bin_key, raw_linked,
     kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys
   )
+}
+
+pub record CachedGraph(
+  cg_linked: link.Linked,
+  cg_kmi_hits: Int,
+  cg_kmi_misses: Int,
+  cg_verify_retries: Int,
+  cg_sig_hits: Int,
+  cg_sig_misses: Int,
+  cg_pre_dig: String,
+  cg_unit_keys: Map[String, (String, String)],
+  cg_sigs: Map[String, (st.PubSig, st.InternalSig)]
+)
+
+pub fn check_test_graph_cached(
+  policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph
+) -> Result[CachedGraph, String] / {IO, Mut} {
+  let (linked, kh, km, vr, sh, sm, pre_dig, unit_keys, sigs) =
+    check_and_lower_graph_cached_ex(policy, true, .None, jobs_override, g)?
+  .Ok(CachedGraph(linked, kh, km, vr, sh, sm, pre_dig, unit_keys, sigs))
+}
+
+pub fn build_cached_test_graph(
+  policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+  jobs_override: Option[Int], runtime_dir: String, output: String,
+  g: graph.Graph, cg: CachedGraph, entry_override: Option[String]
+) -> Result[Stats, String] / {IO, Mut} {
+  let opt = "-O0"
+  let clang_bin = lc.find_clang(.None)?
+  let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
+  let c_files = lc.collect_runtime_c_files(runtime_dir)?
+  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
+  let raw_linked = match entry_override {
+    .None => cg.cg_linked,
+    .Some(sym) => {
+      let prog = validator.program(cg.cg_linked.lk_verified)
+      let v2 = validator.validate_program(prog.copy(entry_name = sym, entry_mode = .EvalMode, cli_ret = .None))?
+      cg.cg_linked.copy(lk_verified = v2)
+    }
+  }
+  let mut early_bin_key: Option[String] = .None
+  if !cache_disabled(policy) && !debug && !verify_cache {
+    let extra_flags = lc.arch_clang_flags(.ArchHost)
+    let clang_fp0 = clang_fingerprint(clang_bin, opt, debug, extra_flags)?
+    early_bin_key = compute_early_bin_key(
+      stamp, clang_fp0, opt, false, false, .None, false, debug, opt_reuse,
+      .ArchHost, headers_digest, cg.cg_pre_dig, c_files, g, entry_override
+    )?
+    match early_bin_key {
+      .Some(ek) => match bc.get_verified_bin_ref(policy, ek, verify_cache) {
+        .Some(cached_bin) => if bc.install_cached_bin(cached_bin, output) {
+          let stats = Stats(cg.cg_kmi_hits, cg.cg_kmi_misses, 0, 0, true, 0, 0, 0, 1,
+                            cg.cg_verify_retries, cg.cg_sig_hits, cg.cg_sig_misses, true, true)
+          maybe_write_stats_file(stats)
+          return .Ok(stats)
+        },
+        .None => ()
+      },
+      .None => ()
+    }
+  }
+  finish_project_build_ex(
+    policy, verify_cache, stamp, clang_bin, opt, false, false, .None, false, debug, opt_reuse,
+    .ArchHost, jobs_override, headers_digest, runtime_dir, c_files, output, early_bin_key,
+    raw_linked, cg.cg_kmi_hits, cg.cg_kmi_misses, cg.cg_verify_retries, cg.cg_sig_hits, cg.cg_sig_misses,
+    cg.cg_pre_dig, cg.cg_unit_keys
+  )
+}
+
+pub fn build_test_graph_with_options_jobs(
+  policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+  jobs_override: Option[Int], runtime_dir: String, output: String,
+  g: graph.Graph, entry_override: Option[String]
+) -> Result[(Stats, Map[String, (st.PubSig, st.InternalSig)]), String] / {IO, Mut} {
+  let opt = "-O0"
+  let clang_bin = lc.find_clang(.None)?
+  let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
+  let c_files = lc.collect_runtime_c_files(runtime_dir)?
+  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
+  let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys, sigs) =
+    check_and_lower_graph_cached_ex(policy, false, entry_override, jobs_override, g)?
+  let mut early_bin_key: Option[String] = .None
+  if !cache_disabled(policy) && !debug && !verify_cache {
+    let extra_flags = lc.arch_clang_flags(.ArchHost)
+    let clang_fp0 = clang_fingerprint(clang_bin, opt, debug, extra_flags)?
+    early_bin_key = compute_early_bin_key(
+      stamp, clang_fp0, opt, false, false, .None, false, debug, opt_reuse,
+      .ArchHost, headers_digest, pre_dig, c_files, g, entry_override
+    )?
+  }
+  let stats = finish_project_build_ex(
+    policy, verify_cache, stamp, clang_bin, opt, false, false, .None, false, debug, opt_reuse,
+    .ArchHost, jobs_override, headers_digest, runtime_dir, c_files, output, early_bin_key,
+    raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys
+  )?
+  .Ok((stats, sigs))
+}
+
+pub fn check_graph_sigs_cached(
+  policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph
+) -> Result[(link.Linked, Map[String, (st.PubSig, st.InternalSig)]), String] / {IO, Mut} {
+  let (raw_linked, _, _, _, _, _, _, _, sigs) =
+    check_and_lower_graph_cached_ex(policy, false, .None, jobs_override, g)?
+  .Ok((raw_linked, sigs))
 }
 
 pub fn build_project_graph_with_options(
