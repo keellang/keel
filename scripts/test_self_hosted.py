@@ -791,7 +791,7 @@ def suite_keel_tests(keel):
     src_dir = os.path.join(proj_dir, "src")
     test_files = sorted(f for f in os.listdir(src_dir) if f.endswith("_test.keel"))
     if _MAX_WORKERS <= 1 or len(test_files) <= 1:
-        res = run_cmd([keel, "test", "-g", "--project", proj_dir], timeout=600)
+        res = run_cmd([keel, "test", "--project", proj_dir], timeout=600)
         out = res.stdout.decode("utf-8", "replace")
         assert "test result: ok." in out, f"unexpected test output for tests/self_hosted: {out}"
         return 1
@@ -845,7 +845,7 @@ def suite_keel_tests(keel):
             warm_src = "\n".join(warm_lines) + "\npub fn test_cache_warm() -> Result[Unit, String] / {} = .Ok(unit)\n"
             write_file(os.path.join(warm_dir, "src", "warm_test.keel"), warm_src)
             warm_res = run_cmd(
-                [keel, "test", "-g", "--build-cache", shared_cache, "--project", warm_dir],
+                [keel, "test", "--build-cache", shared_cache, "--project", warm_dir],
                 cwd=REPO,
                 env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(8, max(1, _MAX_WORKERS - 2)))}),
                 timeout=600,
@@ -861,7 +861,7 @@ def suite_keel_tests(keel):
             write_file(os.path.join(sdir, "src", "lib.keel"), lib_src)
             shutil.copy2(os.path.join(src_dir, fname), os.path.join(sdir, "src", fname))
             res = run_cmd(
-                [keel, "test", "-g", "--build-cache", shared_cache, "--project", sdir],
+                [keel, "test", "--build-cache", shared_cache, "--project", sdir],
                 cwd=REPO,
                 env=make_env({"KEEL_HOME": shome, "KEEL_JOBS": "1"}),
                 timeout=600,
@@ -1581,6 +1581,12 @@ def _check_v09_p0_perf_and_cache(keel, tmp):
         raise AssertionError("expected runtime_snapshot drift check to fail")
     except ValueError as e:
         assert "keel_x.c" in str(e)
+    os.remove(os.path.join(fake_rt, "keel_x.c"))
+    try:
+        boot.check_runtime_snapshot_drift(pathlib.Path(fake_seeds), pathlib.Path(fake_rt))
+        raise AssertionError("expected runtime_snapshot drift check to catch deleted live file")
+    except ValueError as e:
+        assert "keel_x.c" in str(e) and "missing from runtime/native" in str(e)
     checks += 1
     return checks
 
@@ -2378,7 +2384,161 @@ def suite_clr_backend(keel):
                 )
                 return 1
 
+            def _run_clr_w5_soundness():
+                w5_src = os.path.join(tmp, "w5_soundness.keel")
+                write_file(w5_src, """record FakeLen(len: Int)
+
+fn c1_user_len() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(10)
+  a.push(20)
+  let r = FakeLen(-1)
+  let idx = r.len
+  if idx < a.len { a[idx] } else { 0 }
+}
+
+fn c2_nine_cells() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(10)
+  a.push(20)
+  let mut c0 = 0
+  let mut c1 = 0
+  let mut c2 = 0
+  let mut c3 = 0
+  let mut c4 = 0
+  let mut c5 = 0
+  let mut c6 = 0
+  let mut c7 = 0
+  let mut c8 = 0
+  let mut step = 0
+  while step < 10 {
+    c8 = c7
+    c7 = c6
+    c6 = c5
+    c5 = c4
+    c4 = c3
+    c3 = c2
+    c2 = c1
+    c1 = c0
+    c0 = -1
+    step = step + 1
+  }
+  if c8 < a.len { a[c8] } else { 0 }
+}
+
+fn alias_pop_helper(x: MutList[Int], y: MutList[Int]) -> Int / Mut {
+  let v0 = x[0]
+  let _ = y.pop()
+  v0 + x[0]
+}
+
+fn c3_param_alias() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(42)
+  alias_pop_helper(a, a)
+}
+
+fn c4_transitive_ne(x: Int, n: Int) -> Int / Mut {
+  let a = MutList[Int].new()
+  let mut i = 0
+  while i < n { a.push(i); i = i + 1 }
+  let mut idx = 100
+  if idx < x {
+    if x != n {
+      return a[idx]
+    }
+  }
+  0
+}
+
+fn c5_short_circuit_join(flag: Bool) -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(7)
+  let mut i = 0
+  let ok = flag && i < a.len
+  i = 100
+  if ok { a[i] } else { 0 }
+}
+
+fn c6_pop_hdr_write(n: Int) -> Int / Mut {
+  let a = MutList[Int].new()
+  let mut i = 0
+  while { let ok = i < n; i = 100; ok } {
+    a.push(1)
+    i = i + 1
+  }
+  let mut k = 0
+  if k < n {
+    k = n - 1
+    if k < n { return a[k] }
+  }
+  0
+}
+
+fn c7_sq_stale_write(n: Int) -> Int / {} {
+  let mut i = 2
+  let q = i * i
+  i = 9223372036854775807
+  if q <= n { i + 1 } else { 0 }
+}
+
+fn c8_entry_sw_overflow(x: Int, k: Int) -> Int / {} {
+  let v = match x {
+    0 => if k < 10 { 1 } else { return 0 },
+    1 => 2,
+    2 => 3,
+    3 => 4,
+    _ => 5
+  }
+  k + 1 + v
+}
+
+fn c9_stale_cmp_cellget() -> Int / {} {
+  let mut i = 0
+  let ok = i < 10
+  i = 9223372036854775807
+  let saved = i
+  if ok { i + 1 } else { saved }
+}
+
+fn c10_and_join_pop(flag: Bool) -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(99)
+  let ok = flag && 0 < a.len
+  let _ = a.pop()
+  if ok { a[0] } else { 0 }
+}
+
+fn main() -> String / Mut {
+  let r1 = match recover { c1_user_len() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r2 = match recover { c2_nine_cells() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r3 = match recover { c3_param_alias() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r4 = match recover { c4_transitive_ne(101, 1) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r5 = match recover { c5_short_circuit_join(true) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r6 = match recover { c6_pop_hdr_write(10) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r7 = match recover { c7_sq_stale_write(100) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r8 = match recover { c8_entry_sw_overflow(2, 9223372036854775807) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r9 = match recover { c9_stale_cmp_cellget() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r10 = match recover { c10_and_join_pop(true) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10].join("|")
+}
+""")
+                want = (
+                    'value: "index out of bounds|index out of bounds|index out of bounds|'
+                    'index out of bounds|index out of bounds|index out of bounds|'
+                    'integer overflow|integer overflow|integer overflow|index out of bounds"\ntrace: []\n'
+                )
+                clr_r = run_cmd([keel, "--run-clr", "--file", w5_src], env=clr_env)
+                clr_out = clr_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                nat_r = run_cmd([keel, "--run-native", "--file", w5_src], env=clr_env)
+                nat_out = nat_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                assert clr_out == want and nat_out == want, (
+                    f"W5 soundness regression failed:\n  clr={clr_out!r}\n  nat={nat_out!r}\n  want={want!r}"
+                )
+                return 10
+
             tasks.append(_run_clr_dll)
+            tasks.append(_run_clr_w5_soundness)
             for cname, code_src, want_rc, want_err in (
                 ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
                 ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
@@ -2650,8 +2810,72 @@ def suite_plugins_and_parallel(keel):
         c4 = os.path.join(tmp, "cache_j4")
         exe1 = os.path.join(tmp, "dag_j1" + EXE_EXT)
         exe4 = os.path.join(tmp, "dag_j4" + EXE_EXT)
-        run_cmd([keel, "build", "--project", dag, "-j", "1", "--build-cache", c1, "-o", exe1], env=env)
-        run_cmd([keel, "build", "--project", dag, "-j", "4", "--build-cache", c4, "-o", exe4], env=env)
+        # Capture actual emitted unit + glue .ll files produced inside the DAG-wave parallel
+        # `build -j 1` vs `build -j 4` path via a thin --clang wrapper (INV-017).
+        real_clang = shutil.which("clang")
+        assert real_clang, "clang not found on PATH for DAG-wave IR determinism check"
+        cap_py = os.path.join(tmp, "capture_clang.py")
+        write_file(
+            cap_py,
+            "import hashlib, os, shlex, subprocess, sys, time\n"
+            "real_clang = sys.argv[1]\n"
+            "args = sys.argv[2:]\n"
+            "cap_dir = os.environ.get('TEST_CAPTURE_LL_DIR', '')\n"
+            "def scan(argv):\n"
+            "    idx = 0\n"
+            "    for raw_a in argv:\n"
+            "        a = raw_a.strip('\"')\n"
+            "        if a.startswith('@'):\n"
+            "            rp = a[1:].strip('\"')\n"
+            "            if os.path.isfile(rp):\n"
+            "                scan(shlex.split(open(rp, 'r', encoding='utf-8').read(), posix=(os.name != 'nt')))\n"
+            "        elif a.endswith('.ll') and os.path.isfile(a) and cap_dir:\n"
+            "            raw = open(a, 'rb').read()\n"
+            "            h = hashlib.sha256(raw).hexdigest()\n"
+            "            os.makedirs(cap_dir, exist_ok=True)\n"
+            "            idx += 1\n"
+            "            dst = os.path.join(cap_dir, f'{h}_{os.getpid()}_{time.monotonic_ns()}_{idx}.ll')\n"
+            "            open(dst, 'wb').write(raw)\n"
+            "scan(args)\n"
+            "sys.exit(subprocess.call([real_clang, *args]))\n",
+        )
+        if os.name == "nt":
+            cap_bin = os.path.join(tmp, "capture_clang.cmd")
+            write_file(cap_bin, f'@echo off\r\n"{sys.executable}" "{cap_py}" "{real_clang}" %*\r\n')
+        else:
+            cap_bin = os.path.join(tmp, "capture_clang.sh")
+            write_file(cap_bin, f'#!/bin/sh\nexec "{sys.executable}" "{cap_py}" "{real_clang}" "$@"\n')
+            os.chmod(cap_bin, 0o755)
+        ll_dir1 = os.path.join(tmp, "dag_ll_j1")
+        ll_dir4 = os.path.join(tmp, "dag_ll_j4")
+        st1_p = os.path.join(tmp, "dag_stats_j1.json")
+        st4_p = os.path.join(tmp, "dag_stats_j4.json")
+        env_cap1 = dict(env); env_cap1["TEST_CAPTURE_LL_DIR"] = ll_dir1; env_cap1["KEEL_CLANG"] = cap_bin; env_cap1["KEEL_BUILD_STATS_FILE"] = st1_p
+        env_cap4 = dict(env); env_cap4["TEST_CAPTURE_LL_DIR"] = ll_dir4; env_cap4["KEEL_CLANG"] = cap_bin; env_cap4["KEEL_BUILD_STATS_FILE"] = st4_p
+        r_b1 = run_cmd([keel, "build", "--project", dag, "-j", "1", "--build-cache", c1, "-o", exe1], env=env_cap1)
+        r_b4 = run_cmd([keel, "build", "--project", dag, "-j", "4", "--build-cache", c4, "-o", exe4], env=env_cap4)
+        err4 = r_b4.stderr.decode("utf-8", "replace")
+        assert "[keel-wave]" not in err4, f"DAG -j 4 wave worker fell back to serial check:\n{err4}"
+        st4 = json.loads(open(st4_p, "r", encoding="utf-8").read())
+        assert st4.get("sig_hits", 0) > 0, f"expected positive sig_hits from parallel wave prewarm on cold -j 4 build, got {st4}"
+        def _cache_bucket_bytes(root_dir, bucket):
+            bdir = os.path.join(root_dir, bucket)
+            out = {}
+            for r, _, fs in os.walk(bdir):
+                for fn in sorted(fs):
+                    p = os.path.join(r, fn)
+                    rel = os.path.relpath(p, bdir).replace("\\", "/")
+                    out[rel] = open(p, "rb").read()
+            return out
+        kmi1, kmi4 = _cache_bucket_bytes(c1, "kmi"), _cache_bucket_bytes(c4, "kmi")
+        sig1, sig4 = _cache_bucket_bytes(c1, "sigs"), _cache_bucket_bytes(c4, "sigs")
+        assert len(kmi1) >= 5 and kmi1 == kmi4, f"DAG -j 1 vs -j 4 KMI bytes diverged (count {len(kmi1)} vs {len(kmi4)})"
+        assert len(sig1) >= 4 and sig1 == sig4, f"DAG -j 1 vs -j 4 KSIG bytes diverged (count {len(sig1)} vs {len(sig4)})"
+        ll_units1 = sorted(open(os.path.join(ll_dir1, fn), "rb").read() for fn in os.listdir(ll_dir1) if fn.endswith(".ll"))
+        ll_units4 = sorted(open(os.path.join(ll_dir4, fn), "rb").read() for fn in os.listdir(ll_dir4) if fn.endswith(".ll"))
+        assert len(ll_units1) >= 2 and ll_units1 == ll_units4, (
+            f"DAG -j 1 vs -j 4 per-unit/glue LLVM IR bytes diverged (INV-017: {len(ll_units1)} vs {len(ll_units4)} units)"
+        )
         o1 = run_cmd([exe1], env=env).stdout.decode("utf-8").strip()
         o4 = run_cmd([exe4], env=env).stdout.decode("utf-8").strip()
         assert o1 == "sum=100" and o4 == "sum=100", f"DAG build mismatch: {o1!r} vs {o4!r}"
@@ -2660,7 +2884,7 @@ def suite_plugins_and_parallel(keel):
         assert "3 passed; 0 failed" in t1 and t1 == t2, f"parallel keel test output diverged:\n{t1}\n---\n{t2}"
         bad_j = run_cmd([keel, "build", "--project", dag, "-j", "0"], env=env, check=False)
         assert bad_j.returncode != 0
-        checks += 4
+        checks += 5
     return checks
 
 

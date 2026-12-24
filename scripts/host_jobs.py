@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dynamic host CPU (and optional RAM) concurrency budget helper (max 80% cap)."""
+"""Dynamic host CPU (and optional RAM) concurrency budget helper (100% CPU on CI, 80% locally)."""
 
 import argparse
 import ctypes
@@ -110,23 +110,29 @@ def host_mem_gb():
     return total_bytes / (1024.0 ** 3)
 
 
-def max_jobs(cap_ratio=DEFAULT_CAP_RATIO, mem_gb_per_job=None):
-    """Return max allowed worker count capped at cap_ratio (default 80%) of host CPUs (and RAM)."""
-    if not (0.0 < cap_ratio <= 1.0):
-        raise ValueError(f"cap_ratio must be in (0, 1], got {cap_ratio}")
-    cap = max(1, int(host_cpu_count() * cap_ratio))
+def max_jobs(cap_ratio=None, mem_gb_per_job=None):
+    """Return max allowed worker count (100% CPU on GitHub Actions CI when default, 80% locally and for RAM)."""
+    if cap_ratio is None:
+        cpu_ratio = 1.0 if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else DEFAULT_CAP_RATIO
+        mem_ratio = DEFAULT_CAP_RATIO
+    else:
+        if not (0.0 < cap_ratio <= 1.0):
+            raise ValueError(f"cap_ratio must be in (0, 1], got {cap_ratio}")
+        cpu_ratio = cap_ratio
+        mem_ratio = cap_ratio
+    cap = max(1, int(host_cpu_count() * cpu_ratio))
     if mem_gb_per_job is not None:
         if mem_gb_per_job <= 0:
             raise ValueError(f"mem_gb_per_job must be > 0, got {mem_gb_per_job}")
         mem = host_mem_gb()
         if mem is not None:
-            mem_cap = max(1, int((mem * cap_ratio) / mem_gb_per_job))
+            mem_cap = max(1, int((mem * mem_ratio) / mem_gb_per_job))
             cap = min(cap, mem_cap)
     return cap
 
 
-def resolve_jobs(requested=None, cap_ratio=DEFAULT_CAP_RATIO, mem_gb_per_job=None):
-    """Resolve worker count, dynamically clamping to the host 80% CPU (and optional RAM) cap."""
+def resolve_jobs(requested=None, cap_ratio=None, mem_gb_per_job=None):
+    """Resolve worker count, dynamically clamping to the host CPU (and optional RAM) cap."""
     cap = max_jobs(cap_ratio=cap_ratio, mem_gb_per_job=mem_gb_per_job)
     if requested is None:
         return cap
@@ -137,7 +143,7 @@ def resolve_jobs(requested=None, cap_ratio=DEFAULT_CAP_RATIO, mem_gb_per_job=Non
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--cap-ratio", type=float, default=DEFAULT_CAP_RATIO)
+    ap.add_argument("--cap-ratio", type=float, default=None)
     ap.add_argument("--requested", "-j", type=int, default=None)
     ap.add_argument("--mem-gb-per-job", type=float, default=None)
     args = ap.parse_args()

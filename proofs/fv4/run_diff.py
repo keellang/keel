@@ -42,28 +42,31 @@ def load_bootstrap_module():
 
 
 def build_live_keel(work: Path, jobs: int = 1) -> Path:
-    """Link Stage 1 from host seed + snapshot, then compile live `compiler/` -> Stage 2."""
+    """Link Stage 1 from host seed + snapshot, then compile live `compiler/` -> Stage 2 (-O0)."""
     boot = load_bootstrap_module()
     target = boot.host_target()
     clang = shutil.which("clang") or "clang"
-    raw_seed = boot.verify(boot.SEEDS, target)
+    raw_seed = boot.verify(boot.SEEDS, target, jobs=jobs)
+    boot.check_runtime_snapshot_drift(boot.SEEDS, boot.RUNTIME)
     s1_ll = work / "stage1.ll"
     s1_ll.write_bytes(raw_seed)
     stage1 = work / f"keel-stage1{EXE}"
-    snap_objs = boot.compile_runtime_objs(clang, boot.SEEDS / "runtime_snapshot", work / "rt_snap_objs", jobs=jobs)
-    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1, rt_objs=snap_objs)
+    snap_objs = boot.compile_runtime_objs(
+        clang, boot.SEEDS / "runtime_snapshot", work / "rt_snap_objs", jobs=jobs, opt="-O0"
+    )
+    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1, rt_objs=snap_objs, opt="-O0")
     if jobs > 1:
         with ThreadPoolExecutor(max_workers=1) as rt_pool:
             live_objs_fut = rt_pool.submit(
-                boot.compile_runtime_objs, clang, boot.RUNTIME, work / "rt_live_objs", max(1, jobs - 1)
+                boot.compile_runtime_objs, clang, boot.RUNTIME, work / "rt_live_objs", max(1, jobs - 1), "-O0"
             )
             s2_ll = boot.emit(stage1, work, 2)
             live_objs = live_objs_fut.result()
     else:
         s2_ll = boot.emit(stage1, work, 2)
-        live_objs = boot.compile_runtime_objs(clang, boot.RUNTIME, work / "rt_live_objs", jobs=1)
+        live_objs = boot.compile_runtime_objs(clang, boot.RUNTIME, work / "rt_live_objs", jobs=1, opt="-O0")
     stage2 = work / f"keel-stage2{EXE}"
-    boot.link(clang, s2_ll, boot.RUNTIME, stage2, rt_objs=live_objs)
+    boot.link(clang, s2_ll, boot.RUNTIME, stage2, rt_objs=live_objs, opt="-O0")
     return stage2
 
 
@@ -152,13 +155,26 @@ def main():
         # 2. Frozen golden KMI1 fixture (includes Int64.min_int, -0.0, NaN)
         fixtures.append(("golden:kmi_v1", True, GOLDEN_KMI_PATH))
 
-        # 3. Checksum-valid mutated KMI1 fixtures
+        # 3. Checksum-valid mutated KMI1 fixtures (must cover all 21 mutations -> 34 total unique cases)
         run([producer_bin, "emit-mutations", mut_dir], env=env)
+        mutations = []
         for line in (mut_dir / "mutations.tsv").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             mname, expected_s, fname = line.split("\t")
-            fixtures.append((f"mutation:{mname}", expected_s == "true", mut_dir / fname))
+            mpath = mut_dir / fname
+            if not mpath.is_file():
+                raise RuntimeError(f"missing emitted mutation fixture {mpath}")
+            mutations.append((f"mutation:{mname}", expected_s == "true", mpath))
+        if len(mutations) != 21:
+            raise RuntimeError(f"expected 21 mutation fixtures in mutations.tsv, found {len(mutations)}")
+        fixtures.extend(mutations)
+        labels = [label for label, _, _ in fixtures]
+        if len(fixtures) != 34 or len(set(labels)) != 34:
+            raise RuntimeError(
+                f"expected 34 unique FV-4 diff fixtures (12 canonical + 1 golden + 21 mutations), "
+                f"got {len(fixtures)} ({len(set(labels))} unique)"
+            )
 
         # 4. Run same-source --kmi-validate-bytes and --dump-ir-json --kmi for every fixture
         def _inspect_fixture(item):

@@ -1,0 +1,778 @@
+package keel_compiler version "1.2.1"
+module jvm.jvm_w5_opt
+
+import module ir.ir
+import module jvm.jvm_cp as cp
+import module jvm.jvm_class as jc
+import module jvm.jvm_unbox_ops as uops
+
+// Wave 5 Phase 3B JVM backend optimizations:
+// 1. Verified rectangular immutable 1D/2D Int const table flattening into static
+//    long[] / long[][] initialized once in KeelProgram$T.<clinit> with range tracking.
+// 2. Sound inline muxIdx elimination (direct l2i when proven in [0, limit], else exact
+//    64-bit Long.compareUnsigned check).
+// 3. Hoisted backing array (long[]/double[]) + length (long) locals for non-escaping
+//    local MutList[Int|Float] (direct laload/lastore with exact 64-bit OOB guard).
+// 4. Specialized pure Int->Int / Float->Float fast dispatch on KeelProgram for parMap.
+// 5. Proven-safe loop-guarded x+1 / y-1 overflow elision (INV-065 exact).
+
+pub const tbl_cls: String = "KeelProgram$T"
+const klist_cls: String = "KeelRt$KList"
+const klist_desc: String = "LKeelRt$KList;"
+const max_tbl_elems: Int = 2048
+const max_clinit_bytes: Int = 48000
+const max_fast_par_fns: Int = 256
+
+pub record ConstTable1D(field_name: String, vals: List[Int], min_val: Int, max_val: Int)
+pub record ConstTable2D(field_name: String, rows: Int, cols: Int, vals: List[Int], min_val: Int, max_val: Int)
+pub record ConstTables(t1d: Map[String, ConstTable1D], t2d: Map[String, ConstTable2D], t1d_list: List[ConstTable1D], t2d_list: List[ConstTable2D])
+pub record ConstTblUse(
+  ssa_t1d: Map[Int, ConstTable1D],
+  ssa_t2d: Map[Int, ConstTable2D],
+  row_ssa_t2d: Map[Int, ConstTable2D],
+  elide_const_get: Map[Int, Bool],
+  val_ranges: Map[Int, (Int, Int)]
+)
+pub record HoistedListSlots(arr_slot: Map[Int, Int], len_slot: Map[Int, Int], elem_ty: Map[Int, ir.IrTy])
+pub record FastParTable(i64_fns: List[(Int, String)], f64_fns: List[(Int, String)])
+
+fn visit_term_ssas(t: ir.Terminator, f: fn(Int) -> Unit / Mut) -> Unit / Mut {
+  let walk: fn(List[Int]) -> Unit / Mut = xs => { let mut i = 0; while i < xs.len { f(xs[i]); i = i + 1 } }
+  match t {
+    .Goto(e) => walk(e.args),
+    .Branch(c, y, n) => { f(c); walk(y.args); walk(n.args) },
+    .SwitchTag(v, cs, fb) => {
+      f(v)
+      let mut ci = 0; while ci < cs.len { walk(cs[ci].1.args); ci = ci + 1 }
+      walk(fb.args)
+    },
+    .Return(v) => f(v),
+    .TailSelf(xs) => walk(xs),
+    .Unreachable => unit
+  }
+}
+
+fn find_blk_w5(f: ir.Func, lbl: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len { if f.blocks[i].label == lbl { return .Some(f.blocks[i]) }; i = i + 1 }
+  .None
+}
+
+// ---- 1. Verified 1D/2D immutable Int const table collection & <clinit> emission ----
+
+pub fn collect_const_tables(
+  prog: ir.Program,
+  fn_ids: Map[String, Int],
+  const_lits: Map[String, uops.ScalarConst]
+) -> ConstTables / Mut {
+  let t1d_m = MutMap[String, ConstTable1D].new()
+  let t2d_m = MutMap[String, ConstTable2D].new()
+  let t1d_l = MutList[ConstTable1D].new()
+  let t2d_l = MutList[ConstTable2D].new()
+  let min_i64: Int = -9223372036854775807 - 1
+  let mut total_clinit_bytes = 0
+  let mut field_idx = 0
+
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let (cname, init_name) = prog.consts[ci]
+    match fn_ids.get(init_name) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        if f.blocks.len == 1 && f.params.len == 0 {
+          let b = f.blocks[0]
+          match b.term {
+            .Return(rv) => {
+              let ints = MutMap[Int, Int].new()
+              let lists1d = MutMap[Int, List[Int]].new()
+              let lists2d = MutMap[Int, List[List[Int]]].new()
+              let mut pure_ok = true
+              let mut ii = 0
+              while ii < b.code.len && pure_ok {
+                let ins = b.code[ii]
+                match ins.op {
+                  .Lit(.LInt(v)) => ignore(ints.insert(ins.dst, v)),
+                  .ConstGet(k) => match const_lits.get(k) { .Some(.SCInt(v)) => ignore(ints.insert(ins.dst, v)), _ => { pure_ok = false } },
+                  .Unary("-") if ins.args.len == 1 => match ints.get(ins.args[0]) { .Some(v) if v != min_i64 => ignore(ints.insert(ins.dst, 0 - v)), _ => { pure_ok = false } },
+                  .ListMake => match ins.ty {
+                    .TList(.TInt) => {
+                      let row = MutList[Int].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && pure_ok {
+                        match ints.get(ins.args[ai]) { .Some(v) => row.push(v), .None => { pure_ok = false } }
+                        ai = ai + 1
+                      }
+                      if pure_ok { ignore(lists1d.insert(ins.dst, row.snapshot())) }
+                    },
+                    .TList(.TList(.TInt)) => {
+                      let rows = MutList[List[Int]].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && pure_ok {
+                        match lists1d.get(ins.args[ai]) { .Some(r) => rows.push(r), .None => { pure_ok = false } }
+                        ai = ai + 1
+                      }
+                      if pure_ok { ignore(lists2d.insert(ins.dst, rows.snapshot())) }
+                    },
+                    _ => { pure_ok = false }
+                  },
+                  _ => { pure_ok = false }
+                }
+                ii = ii + 1
+              }
+              if pure_ok {
+                match lists1d.get(rv) {
+                  .Some(vs) if vs.len >= 1 && vs.len <= max_tbl_elems => {
+                    let est_bytes = 32 + vs.len * 16
+                    if total_clinit_bytes + est_bytes <= max_clinit_bytes {
+                      let mut mn = vs[0]; let mut mx = vs[0]; let mut k = 1
+                      while k < vs.len { if vs[k] < mn { mn = vs[k] }; if vs[k] > mx { mx = vs[k] }; k = k + 1 }
+                      let tbl = ConstTable1D("T${field_idx}", vs, mn, mx)
+                      field_idx = field_idx + 1; total_clinit_bytes = total_clinit_bytes + est_bytes
+                      ignore(t1d_m.insert(cname, tbl)); t1d_l.push(tbl)
+                    }
+                  },
+                  _ => match lists2d.get(rv) {
+                    .Some(rs) if rs.len >= 1 => {
+                      let cols = rs[0].len
+                      let est_bytes = 32 + rs.len * 20 + rs.len * cols * 16
+                      let mut rect = cols >= 1 && rs.len * cols <= max_tbl_elems && total_clinit_bytes + est_bytes <= max_clinit_bytes
+                      let mut ri = 1
+                      while ri < rs.len && rect { if rs[ri].len != cols { rect = false }; ri = ri + 1 }
+                      if rect {
+                        let flat = MutList[Int].new()
+                        let mut mn = rs[0][0]; let mut mx = rs[0][0]
+                        ri = 0
+                        while ri < rs.len {
+                          let row = rs[ri]; let mut cj = 0
+                          while cj < cols {
+                            let v = row[cj]
+                            if v < mn { mn = v }; if v > mx { mx = v }
+                            flat.push(v); cj = cj + 1
+                          }
+                          ri = ri + 1
+                        }
+                        let tbl = ConstTable2D("T${field_idx}", rs.len, cols, flat.snapshot(), mn, mx)
+                        field_idx = field_idx + 1; total_clinit_bytes = total_clinit_bytes + est_bytes
+                        ignore(t2d_m.insert(cname, tbl)); t2d_l.push(tbl)
+                      }
+                    },
+                    _ => unit
+                  }
+                }
+              }
+            },
+            _ => unit
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  ConstTables(t1d_m.snapshot(), t2d_m.snapshot(), t1d_l.snapshot(), t2d_l.snapshot())
+}
+
+pub fn emit_const_table_class(ct: ConstTables) -> Result[Option[(String, Bytes)], String] / Mut {
+  if ct.t1d_list.len == 0 && ct.t2d_list.len == 0 { return .Ok(.None) }
+  let p = cp.create()
+  let fields = MutList[jc.FieldDef].new()
+  let c = jc.code()
+  let facc = jc.acc_public | jc.acc_static | jc.acc_final
+
+  let mut i = 0
+  while i < ct.t1d_list.len {
+    let t = ct.t1d_list[i]
+    fields.push(jc.FieldDef(facc, t.field_name, "[J"))
+    jc.push_int(c, p, t.vals.len); jc.newarray_long(c)
+    let mut k = 0
+    while k < t.vals.len {
+      jc.op(c, 89); jc.push_int(c, p, k); jc.push_long(c, p, t.vals[k]); jc.op(c, 80)
+      k = k + 1
+    }
+    jc.putstatic(c, p, tbl_cls, t.field_name, "[J")
+    i = i + 1
+  }
+  i = 0
+  while i < ct.t2d_list.len {
+    let t = ct.t2d_list[i]
+    fields.push(jc.FieldDef(facc, t.field_name, "[[J"))
+    jc.push_int(c, p, t.rows); jc.anewarray(c, p, "[J")
+    let mut r = 0
+    while r < t.rows {
+      jc.op(c, 89); jc.push_int(c, p, r); jc.push_int(c, p, t.cols); jc.newarray_long(c)
+      let base = r * t.cols; let mut col = 0
+      while col < t.cols {
+        jc.op(c, 89); jc.push_int(c, p, col); jc.push_long(c, p, t.vals[base + col]); jc.op(c, 80)
+        col = col + 1
+      }
+      jc.op(c, 83)
+      r = r + 1
+    }
+    jc.putstatic(c, p, tbl_cls, t.field_name, "[[J")
+    i = i + 1
+  }
+  jc.op(c, 177)
+  let clinit = jc.build_method(c, jc.acc_static, "<clinit>", "()V", 16, 0)?
+  let bs = jc.serialize_class_with_fields(tbl_cls, "java/lang/Object", [], p, fields.snapshot(), [clinit])?
+  .Ok(.Some(("${tbl_cls}.class", bs)))
+}
+
+pub fn analyze_const_table_uses(f: ir.Func, slot_tys: Map[Int, ir.IrTy], ct: ConstTables) -> ConstTblUse / Mut {
+  let empty_t1 = Map[Int, ConstTable1D].build { _ => unit }
+  let empty_t2 = Map[Int, ConstTable2D].build { _ => unit }
+  let empty_el = Map[Int, Bool].build { _ => unit }
+  let empty_rg = Map[Int, (Int, Int)].build { _ => unit }
+  if ct.t1d_list.len == 0 && ct.t2d_list.len == 0 {
+    return ConstTblUse(empty_t1, empty_t2, empty_t2, empty_el, empty_rg)
+  }
+
+  let ssa_t1d_m = MutMap[Int, ConstTable1D].new()
+  let ssa_t2d_m = MutMap[Int, ConstTable2D].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .ConstGet(cname) => {
+          match ct.t1d.get(cname) { .Some(t) => ignore(ssa_t1d_m.insert(ins.dst, t)), .None => unit }
+          match ct.t2d.get(cname) { .Some(t) => ignore(ssa_t2d_m.insert(ins.dst, t)), .None => unit }
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  let ssa_t1d = ssa_t1d_m.snapshot()
+  let ssa_t2d = ssa_t2d_m.snapshot()
+  if ssa_t1d.len == 0 && ssa_t2d.len == 0 {
+    return ConstTblUse(empty_t1, empty_t2, empty_t2, empty_el, empty_rg)
+  }
+
+  let row_cand = MutMap[Int, ConstTable2D].new()
+  let row_bad = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .Index if ins.args.len == 2 => match ssa_t2d.get(ins.args[0]) {
+          .Some(t2) => match slot_tys.get(ins.args[1]) { .Some(.TInt) => ignore(row_cand.insert(ins.dst, t2)), _ => unit },
+          .None => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  let kill_row: fn(Int) -> Unit / Mut = ssa => { match row_cand.get(ssa) { .Some(_) => ignore(row_bad.insert(ssa, true)), .None => unit } }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]; let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        match row_cand.get(a) {
+          .Some(_) => {
+            let ok = ai == 0 && match ins.op {
+              .Index => ins.args.len == 2 && ins.ty == ir.IrTy.TInt && (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }),
+              .FieldGet("len") => ins.args.len == 1,
+              .CollectionOp("len") => ins.args.len == 1,
+              _ => false
+            }
+            if !ok { ignore(row_bad.insert(a, true)) }
+          },
+          .None => unit
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    visit_term_ssas(b.term, kill_row)
+    bi = bi + 1
+  }
+
+  let row_ssa_m = MutMap[Int, ConstTable2D].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match row_cand.get(dst) { .Some(t2) => match row_bad.get(dst) { .None => ignore(row_ssa_m.insert(dst, t2)), .Some(_) => unit }, .None => unit }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  let row_ssa_t2d = row_ssa_m.snapshot()
+
+  let cg_bad = MutMap[Int, Bool].new()
+  let kill_cg: fn(Int) -> Unit / Mut = ssa => {
+    match ssa_t1d.get(ssa) { .Some(_) => ignore(cg_bad.insert(ssa, true)), .None => unit }
+    match ssa_t2d.get(ssa) { .Some(_) => ignore(cg_bad.insert(ssa, true)), .None => unit }
+  }
+  let val_ranges_m = MutMap[Int, (Int, Int)].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .Index if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => match ssa_t1d.get(ins.args[0]) {
+          .Some(t1) => ignore(val_ranges_m.insert(ins.dst, (t1.min_val, t1.max_val))),
+          .None => match row_ssa_t2d.get(ins.args[0]) { .Some(t2) => ignore(val_ranges_m.insert(ins.dst, (t2.min_val, t2.max_val))), .None => unit }
+        },
+        _ => unit
+      }
+      let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        let is_t1 = match ssa_t1d.get(a) { .Some(_) => true, .None => false }
+        let is_t2 = match ssa_t2d.get(a) { .Some(_) => true, .None => false }
+        if is_t1 {
+          let ok = ai == 0 && match ins.op {
+            .Index => ins.args.len == 2 && ins.ty == ir.IrTy.TInt && (match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }),
+            .FieldGet("len") => ins.args.len == 1,
+            .CollectionOp("len") => ins.args.len == 1,
+            _ => false
+          }
+          if !ok { ignore(cg_bad.insert(a, true)) }
+        }
+        if is_t2 {
+          let ok = ai == 0 && match ins.op {
+            .Index => ins.args.len == 2 && (match row_ssa_t2d.get(ins.dst) { .Some(_) => true, .None => false }),
+            .FieldGet("len") => ins.args.len == 1,
+            .CollectionOp("len") => ins.args.len == 1,
+            _ => false
+          }
+          if !ok { ignore(cg_bad.insert(a, true)) }
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    visit_term_ssas(b.term, kill_cg)
+    bi = bi + 1
+  }
+
+  let elide_m = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      let is_cg = (match ssa_t1d.get(dst) { .Some(_) => true, .None => false }) || (match ssa_t2d.get(dst) { .Some(_) => true, .None => false })
+      if is_cg { match cg_bad.get(dst) { .None => ignore(elide_m.insert(dst, true)), .Some(_) => unit } }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  ConstTblUse(ssa_t1d, ssa_t2d, row_ssa_t2d, elide_m.snapshot(), val_ranges_m.snapshot())
+}
+
+fn emit_const_bound_idx(ctx: uops.EmitCtx, arr_vty: jc.VerifTy, islot: Int, bound: Int, span_id: Int, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Unit / Mut {
+  let c = ctx.c; let p = ctx.p
+  match ctx.inline_lits.get(islot) {
+    .Some(.SCInt(k)) if k >= 0 && k < bound => { jc.push_int(c, p, k); return unit },
+    _ => unit
+  }
+  let ok_lbl = uops.next_label(lg)
+  uops.load_val(ctx, islot); jc.op(c, 92); jc.push_long(c, p, bound)
+  jc.invoke_static(c, p, "java/lang/Long", "compareUnsigned", "(JJ)I")
+  jc.branch(c, 155, ok_lbl)
+  jc.push_int(c, p, span_id); jc.invoke_static(c, p, uops.rt_cls, "panicOob", "(I)V")
+  jc.mark(c, ok_lbl); jc.frame_at(c, ok_lbl, flocs, [arr_vty, .VLong]); jc.op(c, 136)
+}
+
+pub fn emit_const_tbl_index(ctx: uops.EmitCtx, ctu: ConstTblUse, ins: ir.Instr, span_id: Int, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Bool / Mut {
+  let c = ctx.c; let p = ctx.p; let rslot = ins.args[0]; let islot = ins.args[1]
+  match ctu.row_ssa_t2d.get(ins.dst) {
+    .Some(t2) => {
+      jc.getstatic(c, p, tbl_cls, t2.field_name, "[[J")
+      emit_const_bound_idx(ctx, .VObj("[[J"), islot, t2.rows, span_id, lg, flocs)
+      jc.op(c, 50); return true
+    },
+    .None => unit
+  }
+  match ctu.row_ssa_t2d.get(rslot) {
+    .Some(t2) if ins.ty == ir.IrTy.TInt => {
+      uops.load_val(ctx, rslot)
+      emit_const_bound_idx(ctx, .VObj("[J"), islot, t2.cols, span_id, lg, flocs)
+      jc.op(c, 47); return true
+    },
+    _ => unit
+  }
+  match ctu.ssa_t1d.get(rslot) {
+    .Some(t1) if ins.ty == ir.IrTy.TInt => {
+      jc.getstatic(c, p, tbl_cls, t1.field_name, "[J")
+      emit_const_bound_idx(ctx, .VObj("[J"), islot, t1.vals.len, span_id, lg, flocs)
+      jc.op(c, 47); return true
+    },
+    _ => unit
+  }
+  false
+}
+
+pub fn emit_const_tbl_len(ctx: uops.EmitCtx, ctu: ConstTblUse, rslot: Int) -> Bool / Mut {
+  match ctu.ssa_t1d.get(rslot) { .Some(t1) => { jc.push_long(ctx.c, ctx.p, t1.vals.len); return true }, .None => unit }
+  match ctu.ssa_t2d.get(rslot) { .Some(t2) => { jc.push_long(ctx.c, ctx.p, t2.rows); return true }, .None => unit }
+  match ctu.row_ssa_t2d.get(rslot) { .Some(t2) => { jc.push_long(ctx.c, ctx.p, t2.cols); return true }, .None => unit }
+  false
+}
+
+// ---- 2. Sound inline muxIdx elimination ----
+
+pub fn emit_mux_idx_checked(ctx: uops.EmitCtx, ctu: ConstTblUse, scrut_ssa: Int, limit: Int, add_off: Int, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Unit / Mut {
+  let c = ctx.c; let p = ctx.p
+  match ctx.inline_lits.get(scrut_ssa) {
+    .Some(.SCInt(v)) => { jc.push_int(c, p, (if v >= 0 && v < limit { v } else { limit }) + add_off); return unit },
+    _ => unit
+  }
+  match ctu.val_ranges.get(scrut_ssa) {
+    .Some((lo, hi)) if lo >= 0 && hi <= limit => {
+      uops.load_val(ctx, scrut_ssa); jc.op(c, 136)
+      if add_off > 0 { jc.push_int(c, p, add_off); jc.op(c, 96) }
+      return unit
+    },
+    _ => unit
+  }
+  let ok_lbl = uops.next_label(lg); let done_lbl = uops.next_label(lg)
+  uops.load_val(ctx, scrut_ssa); jc.op(c, 92); jc.push_long(c, p, limit)
+  jc.invoke_static(c, p, "java/lang/Long", "compareUnsigned", "(JJ)I")
+  jc.branch(c, 155, ok_lbl)
+  jc.op(c, 88); jc.push_int(c, p, limit + add_off); jc.goto_near(c, done_lbl)
+  jc.mark(c, ok_lbl); jc.frame_at(c, ok_lbl, flocs, [.VObj("[J"), .VLong]); jc.op(c, 136)
+  if add_off > 0 { jc.push_int(c, p, add_off); jc.op(c, 96) }
+  jc.mark(c, done_lbl); jc.frame_at(c, done_lbl, flocs, [.VObj("[J"), .VInt])
+}
+
+pub fn emit_inline_mux_w5(
+  ctx: uops.EmitCtx, ctu: ConstTblUse, mux: uops.MuxPlan, ins: ir.Instr,
+  mux_j_slot: Int, cached_vals: List[Int], lg: uops.LabelGen, flocs: List[jc.VerifTy]
+) -> List[Int] / Mut {
+  let c = ctx.c; let p = ctx.p; let m = mux.case_idxs.len
+  let want_vals = MutList[Int].new()
+  let mut i = 0
+  while i < m { want_vals.push(ins.args[mux.case_idxs[i]]); i = i + 1 }
+  want_vals.push(ins.args[mux.default_idx])
+  let wv = want_vals.snapshot()
+  let mut same = cached_vals.len == wv.len
+  if same { let mut k = 0; while k < wv.len { if cached_vals[k] != wv[k] { same = false }; k = k + 1 } }
+  if !same {
+    let mut k = 0
+    while k < wv.len { jc.aload(c, mux_j_slot); jc.push_int(c, p, k); uops.load_val(ctx, wv[k]); jc.op(c, 80); k = k + 1 }
+  }
+  jc.aload(c, mux_j_slot)
+  emit_mux_idx_checked(ctx, ctu, ins.args[mux.scrut_idx], m, 0, lg, flocs)
+  jc.op(c, 47)
+  wv
+}
+
+// ---- 3. Hoisted primitive array + length locals for local_mut_lists ----
+
+pub fn alloc_hoisted_lists(
+  f: ir.Func, local_mut_lists: Map[Int, ir.IrTy], no_slot_ssas: Map[Int, Bool],
+  frame_locals: MutList[jc.VerifTy], init_slots: MutList[(Int, uops.JvmTy)], next_phys_in: Int
+) -> (HoistedListSlots, Int) / Mut {
+  let arr_m = MutMap[Int, Int].new(); let len_m = MutMap[Int, Int].new(); let ety_m = MutMap[Int, ir.IrTy].new()
+  let mut np = next_phys_in; let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match local_mut_lists.get(dst) {
+        .Some(et) => {
+          let no_s = match no_slot_ssas.get(dst) { .Some(true) => true, _ => false }
+          let already = match arr_m.get(dst) { .Some(_) => true, .None => false }
+          if !no_s && !already {
+            let aslot = np; np = np + 1
+            frame_locals.push(.VObj(if et == ir.IrTy.TInt { "[J" } else { "[D" }))
+            init_slots.push((aslot, .O))
+            let lslot = np; np = np + 2
+            frame_locals.push(.VLong); init_slots.push((lslot, .J))
+            ignore(arr_m.insert(dst, aslot)); ignore(len_m.insert(dst, lslot)); ignore(ety_m.insert(dst, et))
+          }
+        },
+        .None => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  (HoistedListSlots(arr_m.snapshot(), len_m.snapshot(), ety_m.snapshot()), np)
+}
+
+pub fn emit_hoisted_sync_after_new(ctx: uops.EmitCtx, hl: HoistedListSlots, list_ssa: Int) -> Unit / Mut {
+  match hl.arr_slot.get(list_ssa) {
+    .Some(aslot) => {
+      let lslot = match hl.len_slot.get(list_ssa) { .Some(s) => s, .None => return unit }
+      let is_i64 = match hl.elem_ty.get(list_ssa) { .Some(.TInt) => true, _ => false }
+      jc.op(ctx.c, 89)
+      jc.getfield(ctx.c, ctx.p, klist_cls, if is_i64 { "i64" } else { "f64" }, if is_i64 { "[J" } else { "[D" })
+      jc.astore(ctx.c, aslot); jc.op(ctx.c, 9); jc.lstore(ctx.c, lslot)
+    },
+    .None => unit
+  }
+}
+
+fn emit_hoisted_refresh(ctx: uops.EmitCtx, hl: HoistedListSlots, list_ssa: Int, refresh_arr: Bool) -> Unit / Mut {
+  match hl.arr_slot.get(list_ssa) {
+    .Some(aslot) => {
+      let lslot = match hl.len_slot.get(list_ssa) { .Some(s) => s, .None => return unit }
+      let is_i64 = match hl.elem_ty.get(list_ssa) { .Some(.TInt) => true, _ => false }
+      jc.aload(ctx.c, uops.require_slot(ctx.loc_m, list_ssa))
+      if refresh_arr {
+        jc.op(ctx.c, 89)
+        jc.getfield(ctx.c, ctx.p, klist_cls, if is_i64 { "i64" } else { "f64" }, if is_i64 { "[J" } else { "[D" })
+        jc.astore(ctx.c, aslot)
+      }
+      jc.getfield(ctx.c, ctx.p, klist_cls, "len", "I"); jc.op(ctx.c, 133); jc.lstore(ctx.c, lslot)
+    },
+    .None => unit
+  }
+}
+
+fn emit_hoisted_idx_check(ctx: uops.EmitCtx, arr_vty: jc.VerifTy, lslot: Int, islot: Int, span_id: Int, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Unit / Mut {
+  let c = ctx.c; let p = ctx.p
+  match ctx.inline_lits.get(islot) {
+    .Some(.SCInt(k)) if k >= 0 && k <= 2147483647 => {
+      let ok_lbl = uops.next_label(lg)
+      jc.lload(c, lslot); jc.push_long(c, p, k); jc.op(c, 148); jc.branch(c, 157, ok_lbl)
+      jc.push_int(c, p, span_id); jc.invoke_static(c, p, uops.rt_cls, "panicOob", "(I)V")
+      jc.mark(c, ok_lbl); jc.frame_at(c, ok_lbl, flocs, [arr_vty]); jc.push_int(c, p, k)
+      return unit
+    },
+    _ => unit
+  }
+  let ok_lbl = uops.next_label(lg)
+  uops.load_val(ctx, islot); jc.op(c, 92); jc.lload(c, lslot)
+  jc.invoke_static(c, p, "java/lang/Long", "compareUnsigned", "(JJ)I")
+  jc.branch(c, 155, ok_lbl)
+  jc.push_int(c, p, span_id); jc.invoke_static(c, p, uops.rt_cls, "panicOob", "(I)V")
+  jc.mark(c, ok_lbl); jc.frame_at(c, ok_lbl, flocs, [arr_vty, .VLong]); jc.op(c, 136)
+}
+
+pub fn emit_hoisted_index(ctx: uops.EmitCtx, hl: HoistedListSlots, rslot: Int, islot: Int, span_id: Int, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Bool / Mut {
+  match hl.arr_slot.get(rslot) {
+    .Some(aslot) => {
+      let lslot = match hl.len_slot.get(rslot) { .Some(s) => s, .None => return false }
+      let is_i64 = match hl.elem_ty.get(rslot) { .Some(.TInt) => true, _ => false }
+      jc.aload(ctx.c, aslot)
+      emit_hoisted_idx_check(ctx, .VObj(if is_i64 { "[J" } else { "[D" }), lslot, islot, span_id, lg, flocs)
+      jc.op(ctx.c, if is_i64 { 47 } else { 49 })
+      true
+    },
+    .None => false
+  }
+}
+
+pub fn emit_hoisted_len(ctx: uops.EmitCtx, hl: HoistedListSlots, rslot: Int) -> Bool / Mut {
+  match hl.len_slot.get(rslot) { .Some(lslot) => { jc.lload(ctx.c, lslot); true }, .None => false }
+}
+
+pub fn emit_hoisted_op(ctx: uops.EmitCtx, hl: HoistedListSlots, op: String, ins: ir.Instr, span_id: Int, is_used: Bool, lg: uops.LabelGen, flocs: List[jc.VerifTy]) -> Option[Bool] / Mut {
+  if ins.args.len < 1 { return .None }
+  let rslot = ins.args[0]
+  let aslot = match hl.arr_slot.get(rslot) { .Some(s) => s, .None => return .None }
+  let lslot = match hl.len_slot.get(rslot) { .Some(s) => s, .None => return .None }
+  let is_i64 = match hl.elem_ty.get(rslot) { .Some(.TInt) => true, _ => false }
+  let c = ctx.c; let p = ctx.p
+  if op == "len" && ins.args.len == 1 { jc.lload(c, lslot); return .Some(false) }
+  if op == "set" && ins.args.len == 3 {
+    jc.aload(c, aslot)
+    emit_hoisted_idx_check(ctx, .VObj(if is_i64 { "[J" } else { "[D" }), lslot, ins.args[1], span_id, lg, flocs)
+    uops.load_val(ctx, ins.args[2]); jc.op(c, if is_i64 { 80 } else { 82 })
+    if is_used { jc.getstatic(c, p, uops.rt_cls, "UNIT", uops.obj_desc); return .Some(false) }
+    return .Some(true)
+  }
+  if op == "push" && ins.args.len == 2 {
+    uops.load_val(ctx, rslot); uops.load_val(ctx, ins.args[1])
+    if is_i64 { jc.invoke_static(c, p, uops.rt_cls, "klistI64Add", "(${klist_desc}J)V") }
+    else { jc.invoke_static(c, p, uops.rt_cls, "klistF64Add", "(${klist_desc}D)V") }
+    emit_hoisted_refresh(ctx, hl, rslot, true)
+    if is_used { jc.getstatic(c, p, uops.rt_cls, "UNIT", uops.obj_desc); return .Some(false) }
+    return .Some(true)
+  }
+  if op == "pop" && ins.args.len == 1 {
+    uops.load_val(ctx, rslot); jc.invoke_static(c, p, uops.rt_cls, "klistPopObj", "(${klist_desc})${uops.obj_desc}")
+    emit_hoisted_refresh(ctx, hl, rslot, false); return .Some(false)
+  }
+  if op == "__pop_unchecked_i64" && ins.args.len == 1 && is_i64 {
+    uops.load_val(ctx, rslot); jc.invoke_static(c, p, uops.rt_cls, "klistI64PopUnchecked", "(${klist_desc})J")
+    emit_hoisted_refresh(ctx, hl, rslot, false); return .Some(false)
+  }
+  .None
+}
+
+// ---- 4. Specialized fast parMapI64 / parMapF64 dispatch on KeelProgram ----
+
+fn is_pure_ir_fn(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 && match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+pub fn collect_fast_par_fns(prog: ir.Program, eligible: Map[Int, String]) -> FastParTable / Mut {
+  let i64s = MutList[(Int, String)].new(); let f64s = MutList[(Int, String)].new()
+  let mut fi = 0
+  while fi < prog.functions.len {
+    match eligible.get(fi) {
+      .Some(owner) => {
+        let f = prog.functions[fi]
+        if is_pure_ir_fn(f) && f.params.len == 1 {
+          if f.params[0] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && i64s.len < max_fast_par_fns { i64s.push((fi, owner)) }
+          else if f.params[0] == ir.IrTy.TFloat && f.ret == ir.IrTy.TFloat && f64s.len < max_fast_par_fns { f64s.push((fi, owner)) }
+        }
+      },
+      .None => unit
+    }
+    fi = fi + 1
+  }
+  FastParTable(i64s.snapshot(), f64s.snapshot())
+}
+
+fn emit_fast_par_one(p: cp.Pool, prog_cls: String, fns: List[(Int, String)], is_i64: Bool, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
+  if fns.len == 0 { return .Ok(unit) }
+  let c = jc.code()
+  let vty: jc.VerifTy = if is_i64 { .VLong } else { .VDouble }
+  let tchar = if is_i64 { "J" } else { "D" }
+  let locals: List[jc.VerifTy] = [.VObj(prog_cls), .VInt, .VObj(uops.rt_cls), .VInt, vty]
+  let stk: List[jc.VerifTy] = []
+  let lg = uops.LabelGen(100)
+  let def_lbl = uops.next_label(lg)
+  let case_lbls = fns.map(_ => uops.next_label(lg))
+  jc.iload(c, 1); jc.tableswitch(c, case_lbls, def_lbl)
+  let mut k = 0
+  while k < fns.len {
+    let (fid, owner) = fns[k]
+    jc.mark(c, case_lbls[k]); jc.frame_at(c, case_lbls[k], locals, stk)
+    jc.aload(c, 2); jc.iload(c, 3)
+    if is_i64 { jc.lload(c, 4) } else { jc.dload(c, 4) }
+    jc.invoke_static(c, p, owner, "u${fid}", "(L${uops.rt_cls};I${tchar})${tchar}")
+    if is_i64 { jc.lreturn(c) } else { jc.dreturn(c) }
+    k = k + 1
+  }
+  jc.mark(c, def_lbl); jc.frame_at(c, def_lbl, locals, stk)
+  jc.new_obj(c, p, "java/lang/IllegalStateException"); jc.op(c, 89)
+  jc.ldc_str(c, p, "bad fast par slot")
+  jc.invoke_special(c, p, "java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V"); jc.op(c, 191)
+  let mname = if is_i64 { "callFastI64" } else { "callFastF64" }
+  methods.push(jc.build_method(c, jc.acc_public, mname, "(IL${uops.rt_cls};I${tchar})${tchar}", 8, 6)?)
+  .Ok(unit)
+}
+
+pub fn emit_fast_par_methods(p: cp.Pool, prog_cls: String, fpt: FastParTable, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
+  emit_fast_par_one(p, prog_cls, fpt.i64_fns, true, methods)?
+  emit_fast_par_one(p, prog_cls, fpt.f64_fns, false, methods)
+}
+
+// ---- 5. Proven-safe loop-guarded x+1 / y-1 overflow elision (INV-065 exact) ----
+
+pub fn collect_safe_step_ops(
+  f: ir.Func, slot_tys: Map[Int, ir.IrTy], promo_cells: Map[Int, ir.IrTy], inline_lits: Map[Int, uops.ScalarConst]
+) -> Map[Int, Int] / Mut {
+  let preds = MutMap[Int, Int].new()
+  let bump: fn(Int) -> Unit / Mut = lbl => { ignore(preds.insert(lbl, (match preds.get(lbl) { .Some(v) => v, .None => 0 }) + 1)) }
+  bump(f.entry)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    match f.blocks[bi].term {
+      .Goto(e) => bump(e.label),
+      .Branch(_, y, n) => { bump(y.label); bump(n.label) },
+      .SwitchTag(_, cs, fb) => { let mut ci = 0; while ci < cs.len { bump(cs[ci].1.label); ci = ci + 1 }; bump(fb.label) },
+      .TailSelf(_) => bump(f.entry),
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  let safe = MutMap[Int, Int].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let hdr = f.blocks[bi]
+    match hdr.term {
+      .Branch(cond, ye, ne) => {
+        let mut cond_ins: Option[ir.Instr] = .None
+        let mut ii = 0
+        while ii < hdr.code.len { if hdr.code[ii].dst == cond { cond_ins = .Some(hdr.code[ii]) }; ii = ii + 1 }
+        match cond_ins {
+          .Some(ci) if ci.args.len == 2 => {
+            let is_t0 = match slot_tys.get(ci.args[0]) { .Some(.TInt) => true, _ => false }
+            let is_t1 = match slot_tys.get(ci.args[1]) { .Some(.TInt) => true, _ => false }
+            if is_t0 && is_t1 {
+              let norm: Option[(Int, Int, Int)] = match ci.op {
+                .Binary("<") => .Some((ye.label, ci.args[0], ci.args[1])),
+                .Binary(">") => .Some((ye.label, ci.args[1], ci.args[0])),
+                .Binary(">=") => .Some((ne.label, ci.args[0], ci.args[1])),
+                .Binary("<=") => .Some((ne.label, ci.args[1], ci.args[0])),
+                _ => .None
+              }
+              match norm {
+                .Some((body_lbl, lo_ssa, hi_ssa)) if (match preds.get(body_lbl) { .Some(1) => true, _ => false }) => {
+                  let find_hdr_cell: fn(Int) -> Int / {} = ssa => {
+                    let mut cid = -1; let mut k = 0
+                    while k < hdr.code.len {
+                      let ins = hdr.code[k]
+                      if ins.dst == ssa {
+                        match ins.op { .CellGet if ins.args.len == 1 => match promo_cells.get(ins.args[0]) { .Some(.TInt) => { cid = ins.args[0] }, _ => unit }, _ => unit }
+                      } else if cid >= 0 {
+                        match ins.op { .CellSet if ins.args.len == 2 && ins.args[0] == cid => { cid = -1 }, _ => unit }
+                      }
+                      k = k + 1
+                    }
+                    cid
+                  }
+                  let lo_cell = find_hdr_cell(lo_ssa)
+                  let hi_cell = find_hdr_cell(hi_ssa)
+                  if lo_cell >= 0 || hi_cell >= 0 {
+                    match find_blk_w5(f, body_lbl) {
+                      .Some(bb) => {
+                        let lo_ok = MutMap[Int, Bool].new(); let hi_ok = MutMap[Int, Bool].new()
+                        if lo_cell >= 0 { ignore(lo_ok.insert(lo_ssa, true)) }
+                        if hi_cell >= 0 { ignore(hi_ok.insert(hi_ssa, true)) }
+                        let mut lo_alive = lo_cell >= 0; let mut hi_alive = hi_cell >= 0; let mut k = 0
+                        while k < bb.code.len {
+                          let ins = bb.code[k]
+                          match ins.op {
+                            .CellGet if ins.args.len == 1 => {
+                              if lo_alive && ins.args[0] == lo_cell { ignore(lo_ok.insert(ins.dst, true)) }
+                              if hi_alive && ins.args[0] == hi_cell { ignore(hi_ok.insert(ins.dst, true)) }
+                            },
+                            .CellSet if ins.args.len == 2 => {
+                              if ins.args[0] == lo_cell { lo_alive = false }
+                              if ins.args[0] == hi_cell { hi_alive = false }
+                            },
+                            .Binary("+") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                              if (match lo_ok.get(ins.args[0]) { .Some(true) => true, _ => false }) &&
+                                 (match inline_lits.get(ins.args[1]) { .Some(.SCInt(1)) => true, _ => false }) {
+                                ignore(safe.insert(ins.dst, 1))
+                              }
+                            },
+                            .Binary("-") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                              if (match hi_ok.get(ins.args[0]) { .Some(true) => true, _ => false }) &&
+                                 (match inline_lits.get(ins.args[1]) { .Some(.SCInt(1)) => true, _ => false }) {
+                                ignore(safe.insert(ins.dst, 2))
+                              }
+                            },
+                            _ => unit
+                          }
+                          k = k + 1
+                        }
+                      },
+                      .None => unit
+                    }
+                  }
+                },
+                _ => unit
+              }
+            }
+          },
+          _ => unit
+        }
+      },
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  safe.snapshot()
+}

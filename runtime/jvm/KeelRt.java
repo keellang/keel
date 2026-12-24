@@ -1,8 +1,6 @@
 import java.io.Closeable;
 import java.io.IOException;
-import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
@@ -22,10 +20,10 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RecursiveTask;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Self-contained Keel Core v0.3 runtime for JVM (JDK 21 LTS).
@@ -35,6 +33,12 @@ import java.util.concurrent.RecursiveTask;
 public final class KeelRt {
     public interface Dispatch {
         int call(int fnId, KeelRt rt, Frame frame, int pc);
+        default long callFastI64(int slot, KeelRt rt, int depth, long x) {
+            throw new UnsupportedOperationException("no fastI64 slot " + slot);
+        }
+        default double callFastF64(int slot, KeelRt rt, int depth, double x) {
+            throw new UnsupportedOperationException("no fastF64 slot " + slot);
+        }
     }
 
     public static final int ST_CONTINUE = 0;
@@ -55,29 +59,6 @@ public final class KeelRt {
 
     static final VarHandle LE_LONG =
         MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final MethodHandle VTHREAD_START = resolveVThreadStart();
-    private static MethodHandle resolveVThreadStart() {
-        try {
-            MethodHandles.Lookup lk = MethodHandles.publicLookup();
-            Class<?> builderCls = Class.forName("java.lang.Thread$Builder$OfVirtual");
-            MethodHandle ofVirtual = lk.findStatic(Thread.class, "ofVirtual", MethodType.methodType(builderCls));
-            MethodHandle start = lk.findVirtual(builderCls, "start", MethodType.methodType(Thread.class, Runnable.class));
-            return MethodHandles.foldArguments(start, ofVirtual);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-    private static Thread startTimerThread(Runnable work) {
-        if (VTHREAD_START != null) {
-            try {
-                return (Thread) VTHREAD_START.invokeExact(work);
-            } catch (Throwable ignored) {}
-        }
-        Thread t = new Thread(work);
-        t.setDaemon(true);
-        t.start();
-        return t;
-    }
 
     static final int MODE_EVAL = 0;
     static final int MODE_CLI = 1;
@@ -89,6 +70,8 @@ public final class KeelRt {
     static final int DEFAULT_MAX_DEPTH = 4096;
     static final int CTFE_MAX_DEPTH = 64;
     static final int CTFE_MAX_FUEL = 10000;
+    private static final long MAX_TIMER_DELAY_NS = Long.MAX_VALUE / 4L;
+    private static final long MAX_TIMER_DELAY_MS = MAX_TIMER_DELAY_NS / 1_000_000L;
     static final long FNV_OFFSET = 0xcbf29ce484222325L;
     static final long FNV_PRIME = 0x100000001b3L;
     static final long QNAN_BITS = 0x7ff8000000000000L;
@@ -496,9 +479,9 @@ public final class KeelRt {
         static final int KIND_F64 = 2;
         int kind;
         ArrayList<Object> items;
-        long[] i64;
-        double[] f64;
-        int len;
+        public long[] i64;
+        public double[] f64;
+        public int len;
         KList(ArrayList<Object> items) {
             this.kind = KIND_OBJ;
             this.items = items;
@@ -968,7 +951,6 @@ public final class KeelRt {
         int generation;
         SelectionKey ioKey;
         int ioOp;
-        volatile Thread timerThread;
         KClosure freshCb;
         int freshSpan;
         KChannel waitChan;
@@ -1018,7 +1000,9 @@ public final class KeelRt {
     final HashMap<String, SchemaInfo> schemas;
     final ArrayList<SchemaInfo> schemaById;
     final HashMap<Integer, FuncInfo> funcs;
-    FuncInfo[] funcArr = new FuncInfo[64];
+    FuncInfo[] funcArr;
+    int[] fastI64Slot;
+    int[] fastF64Slot;
     final HashMap<String, Integer> funcByName;
     final HashMap<Integer, SpanInfo> spans;
     final ArrayList<String> constNames;
@@ -1045,16 +1029,18 @@ public final class KeelRt {
     int currentFiber = 0;
     int nextFiber = 1;
     int nextGroup = 1;
-    Fiber[] fiberArr = new Fiber[64];
-    Group[] groupArr = new Group[32];
-    long[] readyBuf = new long[64];
+    Fiber[] fiberArr;
+    Group[] groupArr;
+    long[] readyBuf;
     int readyHead = 0;
     int readyTail = 0;
     int readySize = 0;
     int ioWaitingCount = 0;
     volatile Selector netSelector;
-    final ConcurrentLinkedQueue<long[]> timerDone = new ConcurrentLinkedQueue<long[]>();
-    final Object timerWaitLock = new Object();
+    long[] timerDeadlines;
+    int[] timerFids;
+    int[] timerGens;
+    int timerSize = 0;
 
     // Execution control state (zero-alloc unboxed Ctrl fields + frame pool)
     int ctrlKind;
@@ -1066,7 +1052,7 @@ public final class KeelRt {
     Object ctrlVal;
     KFailure ctrlErr;
     ArrayList<Frame> curStack;
-    final Frame[] framePool = new Frame[8];
+    Frame[] framePool;
     int framePoolSize = 0;
     Object retVal;
     int invFnId;
@@ -1081,24 +1067,27 @@ public final class KeelRt {
     KFailure fatal;
 
     private Frame borrowFrame(int fnId, int depth, Cont after, int slotCount, int spanId) {
-        for (int i = framePoolSize - 1; i >= 0; i--) {
-            Frame f = framePool[i];
-            if (f.slots.length == slotCount) {
-                framePool[i] = framePool[--framePoolSize];
-                framePool[framePoolSize] = null;
-                f.fnId = fnId;
-                f.depth = depth;
-                f.after = after;
-                f.pc = 0;
-                f.dst = -1;
-                f.spanId = spanId;
-                f.guards = null;
-                return f;
+        if (framePool != null) {
+            for (int i = framePoolSize - 1; i >= 0; i--) {
+                Frame f = framePool[i];
+                if (f.slots.length == slotCount) {
+                    framePool[i] = framePool[--framePoolSize];
+                    framePool[framePoolSize] = null;
+                    f.fnId = fnId;
+                    f.depth = depth;
+                    f.after = after;
+                    f.pc = 0;
+                    f.dst = -1;
+                    f.spanId = spanId;
+                    f.guards = null;
+                    return f;
+                }
             }
         }
         return new Frame(fnId, depth, after, slotCount, spanId);
     }
     private void recycleFrame(Frame f) {
+        if (framePool == null) framePool = new Frame[8];
         if (framePoolSize < framePool.length) {
             Arrays.fill(f.slots, null);
             f.after = null;
@@ -1127,6 +1116,7 @@ public final class KeelRt {
         this.schemas = new HashMap<String, SchemaInfo>();
         this.schemaById = new ArrayList<SchemaInfo>();
         this.funcs = new HashMap<Integer, FuncInfo>();
+        this.funcArr = new FuncInfo[64];
         this.funcByName = new HashMap<String, Integer>();
         this.spans = new HashMap<Integer, SpanInfo>();
         this.constNames = new ArrayList<String>();
@@ -1134,6 +1124,10 @@ public final class KeelRt {
         this.constCache = new HashMap<String, Object>();
         this.constActive = new HashSet<String>();
         this.traceLog = new ArrayList<String>();
+        this.fiberArr = new Fiber[64];
+        this.groupArr = new Group[32];
+        this.readyBuf = new long[64];
+        this.framePool = new Frame[8];
     }
     private KeelRt(KeelRt parent) {
         this.dispatch = parent.dispatch;
@@ -1142,6 +1136,8 @@ public final class KeelRt {
         this.schemaById = parent.schemaById;
         this.funcs = parent.funcs;
         this.funcArr = parent.funcArr;
+        this.fastI64Slot = parent.fastI64Slot;
+        this.fastF64Slot = parent.fastF64Slot;
         this.funcByName = parent.funcByName;
         this.spans = parent.spans;
         this.constNames = parent.constNames;
@@ -1229,6 +1225,40 @@ public final class KeelRt {
     }
     public static void addSpan(KeelRt rt, int id, String src, int start, int stop, int line, int col) {
         rt.spans.put(Integer.valueOf(id), new SpanInfo(src, start, stop, line, col));
+    }
+    public static void setFastI64(KeelRt rt, int fnId, int slot) {
+        if (fnId < 0) return;
+        int[] arr = rt.fastI64Slot;
+        if (arr == null || fnId >= arr.length) {
+            int ncap = arr == null ? 64 : arr.length << 1;
+            while (ncap <= fnId) ncap <<= 1;
+            int[] na = new int[ncap];
+            Arrays.fill(na, -1);
+            if (arr != null) System.arraycopy(arr, 0, na, 0, arr.length);
+            rt.fastI64Slot = arr = na;
+        }
+        arr[fnId] = slot;
+    }
+    public static void setFastF64(KeelRt rt, int fnId, int slot) {
+        if (fnId < 0) return;
+        int[] arr = rt.fastF64Slot;
+        if (arr == null || fnId >= arr.length) {
+            int ncap = arr == null ? 64 : arr.length << 1;
+            while (ncap <= fnId) ncap <<= 1;
+            int[] na = new int[ncap];
+            Arrays.fill(na, -1);
+            if (arr != null) System.arraycopy(arr, 0, na, 0, arr.length);
+            rt.fastF64Slot = arr = na;
+        }
+        arr[fnId] = slot;
+    }
+    private int getFastI64Slot(int fnId) {
+        int[] arr = fastI64Slot;
+        return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
+    }
+    private int getFastF64Slot(int fnId) {
+        int[] arr = fastF64Slot;
+        return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
     }
     public static void setEntry(KeelRt rt, int entryFnId, int entryMode, int cliRet) {
         rt.entryFnId = entryFnId;
@@ -1801,9 +1831,6 @@ public final class KeelRt {
             d = f.drain;
         } else if (f.status == Fiber.IO_WAITING) {
             ioWaitingCount--;
-            Thread tt = f.timerThread;
-            f.timerThread = null;
-            if (tt != null) tt.interrupt();
             SelectionKey key = f.ioKey;
             int op = f.ioOp;
             f.ioKey = null;
@@ -1863,7 +1890,6 @@ public final class KeelRt {
             }
             cf.ioKey = key;
             cf.ioOp = op;
-            cf.timerThread = null;
             cf.status = Fiber.IO_WAITING;
             ioWaitingCount++;
             return handParked(f, dst, nextPc, spanId);
@@ -1877,22 +1903,74 @@ public final class KeelRt {
             ioWaitingCount--;
             f.ioKey = null;
             f.ioOp = 0;
-            f.timerThread = null;
             f.wokenVal = res;
             f.status = Fiber.WOKEN;
             enqueue(fid);
         }
     }
-    private void postTimerDone(int fid, int gen) {
-        timerDone.add(new long[] { (long) fid, (long) gen });
-        Selector sel = netSelector;
-        if (sel != null) sel.wakeup();
-        synchronized (timerWaitLock) { timerWaitLock.notify(); }
+    private void pushTimer(long deadline, int fid, int gen) {
+        if (timerDeadlines == null) {
+            timerDeadlines = new long[16];
+            timerFids = new int[16];
+            timerGens = new int[16];
+        } else if (timerSize == timerDeadlines.length) {
+            int ncap = timerDeadlines.length << 1;
+            timerDeadlines = Arrays.copyOf(timerDeadlines, ncap);
+            timerFids = Arrays.copyOf(timerFids, ncap);
+            timerGens = Arrays.copyOf(timerGens, ncap);
+        }
+        int i = timerSize++;
+        while (i > 0) {
+            int p = (i - 1) >>> 1;
+            if (timerDeadlines[p] - deadline <= 0L) break;
+            timerDeadlines[i] = timerDeadlines[p];
+            timerFids[i] = timerFids[p];
+            timerGens[i] = timerGens[p];
+            i = p;
+        }
+        timerDeadlines[i] = deadline;
+        timerFids[i] = fid;
+        timerGens[i] = gen;
+    }
+    private void popTimer() {
+        int n = --timerSize;
+        if (n <= 0) return;
+        long dl = timerDeadlines[n];
+        int fid = timerFids[n];
+        int gen = timerGens[n];
+        int i = 0;
+        int half = n >>> 1;
+        while (i < half) {
+            int c = (i << 1) + 1;
+            int r = c + 1;
+            if (r < n && timerDeadlines[r] - timerDeadlines[c] < 0L) c = r;
+            if (dl - timerDeadlines[c] <= 0L) break;
+            timerDeadlines[i] = timerDeadlines[c];
+            timerFids[i] = timerFids[c];
+            timerGens[i] = timerGens[c];
+            i = c;
+        }
+        timerDeadlines[i] = dl;
+        timerFids[i] = fid;
+        timerGens[i] = gen;
     }
     private void drainTimers() {
-        long[] te;
-        while ((te = timerDone.poll()) != null) {
-            wakeIoFiber((int) te[0], (int) te[1], ok(UNIT));
+        if (timerSize == 0) return;
+        long now = System.nanoTime();
+        while (timerSize > 0) {
+            int fid = timerFids[0];
+            int gen = timerGens[0];
+            Fiber f = getFiber(fid);
+            if (f == null || f.status != Fiber.IO_WAITING || f.generation != gen) {
+                popTimer();
+                continue;
+            }
+            if (timerDeadlines[0] - now <= 0L) {
+                popTimer();
+                wakeIoFiber(fid, gen, ok(UNIT));
+            } else {
+                break;
+            }
         }
     }
     private void pollIo() {
@@ -1900,16 +1978,24 @@ public final class KeelRt {
         if (readySize > 0) return;
         Selector sel = netSelector;
         if (sel != null) {
-            try { sel.select(); } catch (IOException ignored) {}
+            try {
+                if (timerSize > 0) {
+                    long remNs = timerDeadlines[0] - System.nanoTime();
+                    if (remNs <= 0L) {
+                        drainTimers();
+                        return;
+                    }
+                    long waitMs = 1L + (remNs - 1L) / 1_000_000L;
+                    sel.select(waitMs);
+                } else {
+                    sel.select();
+                }
+            } catch (IOException ignored) {}
             drainTimers();
         } else {
-            synchronized (timerWaitLock) {
-                while (timerDone.isEmpty()) {
-                    try { timerWaitLock.wait(); } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
+            if (timerSize > 0) {
+                long remNs = timerDeadlines[0] - System.nanoTime();
+                if (remNs > 0L) LockSupport.parkNanos(remNs);
             }
             drainTimers();
             return;
@@ -2154,6 +2240,28 @@ public final class KeelRt {
         GuardEntry g = f.guards.pop();
         return handInvoke(rt, f, dst, nextPc, spanId, g.cleanup.fnId, g.cleanup.caps, f.depth, Cont.CONT_DISCARD);
     }
+    public static int collectionGet(KeelRt rt, Frame f, Object recv, Object idxObj, int dst, int nextPc, int spanId) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KList) {
+            KList l = (KList) c;
+            long idx = ((Long) idxObj).longValue();
+            int sz = l.size();
+            if (idx < 0L || idx >= (long) sz) return handOk(rt, f, dst, nextPc, spanId, OPT_NONE);
+            int ii = (int) idx;
+            Object res = l.kind == KList.KIND_I64 ? someI64(l.i64[ii])
+                : (l.kind == KList.KIND_F64 ? someF64(l.f64[ii]) : some(l.items.get(ii)));
+            return handOk(rt, f, dst, nextPc, spanId, res);
+        }
+        Object res = rt.collectionMember(spanId, f.depth, "get", new Object[] { recv, idxObj });
+        return handOk(rt, f, dst, nextPc, spanId, res);
+    }
+    public static Object fieldGetLen(int spanId, Object recv) {
+        Object c = unwrapContents(recv);
+        if (c instanceof KList) return Long.valueOf((long) ((KList) c).size());
+        if (c instanceof KBytes) return Long.valueOf((long) ((KBytes) c).len);
+        if (c instanceof KSlice) return Long.valueOf((long) ((KSlice) c).len);
+        return fieldGet(spanId, "len", recv);
+    }
     public static int collectionOpCall(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) {
         if (("map".equals(op) || "for_each".equals(op)) && args.length == 2) {
             Object recv = args[0];
@@ -2310,6 +2418,14 @@ public final class KeelRt {
     }
     public static int asyncAwait(KeelRt rt, Frame f, Object val, int dst, int nextPc, int spanId) {
         Fiber cf = rt.getFiber(rt.currentFiber);
+        if (cf.pending != null) {
+            KFailure p = cf.pending;
+            cf.pending = null;
+            return handErr(rt, f, dst, nextPc, spanId, p);
+        }
+        if (rt.readySize == 0) {
+            return handOk(rt, f, dst, nextPc, spanId, val);
+        }
         cf.wokenVal = val;
         rt.suspendFast(Fiber.WOKEN);
         return handParked(f, dst, nextPc, spanId);
@@ -2371,15 +2487,112 @@ public final class KeelRt {
         }
         return null;
     }
+    private static KFailure runParI64Chunk(KeelRt worker, Dispatch disp, int slot, long[] in, long[] out, int start, int end, int depth) {
+        for (int i = start; i < end; i++) {
+            try {
+                out[i] = disp.callFastI64(slot, worker, depth, in[i]);
+            } catch (GuestPanic gp) {
+                return gp.failure;
+            }
+        }
+        return null;
+    }
+    private static int parMapI64(KeelRt rt, Frame f, KList list, int slot, int depth, int dst, int nextPc, int spanId) {
+        int n = list.len;
+        long[] in = list.i64;
+        long[] out = new long[n];
+        Dispatch disp = rt.dispatch;
+        int procs = Runtime.getRuntime().availableProcessors();
+        KFailure firstErr = null;
+        if (n >= 16 && procs > 1) {
+            int chunks = Math.min(procs, n / 4);
+            if (chunks < 2) chunks = 2;
+            ForkJoinPool pool = ForkJoinPool.commonPool();
+            @SuppressWarnings("unchecked")
+            ForkJoinTask<KFailure>[] tasks = (ForkJoinTask<KFailure>[]) new ForkJoinTask<?>[chunks - 1];
+            for (int c = 1; c < chunks; c++) {
+                final int lo = (int) (((long) c * n) / chunks);
+                final int hi = (int) (((long) (c + 1) * n) / chunks);
+                tasks[c - 1] = pool.submit(new java.util.concurrent.Callable<KFailure>() {
+                    @Override public KFailure call() {
+                        return runParI64Chunk(new KeelRt(rt), disp, slot, in, out, lo, hi, depth);
+                    }
+                });
+            }
+            int hi0 = (int) ((long) n / chunks);
+            firstErr = runParI64Chunk(new KeelRt(rt), disp, slot, in, out, 0, hi0, depth);
+            for (int c = 0; c < tasks.length; c++) {
+                KFailure ce = tasks[c].join();
+                if (firstErr == null && ce != null) firstErr = ce;
+            }
+        } else {
+            firstErr = runParI64Chunk(new KeelRt(rt), disp, slot, in, out, 0, n, depth);
+        }
+        if (firstErr != null) return handErr(rt, f, dst, nextPc, spanId, firstErr);
+        return handOk(rt, f, dst, nextPc, spanId, listMakeI64(out));
+    }
+    private static KFailure runParF64Chunk(KeelRt worker, Dispatch disp, int slot, double[] in, double[] out, int start, int end, int depth) {
+        for (int i = start; i < end; i++) {
+            try {
+                out[i] = disp.callFastF64(slot, worker, depth, in[i]);
+            } catch (GuestPanic gp) {
+                return gp.failure;
+            }
+        }
+        return null;
+    }
+    private static int parMapF64(KeelRt rt, Frame f, KList list, int slot, int depth, int dst, int nextPc, int spanId) {
+        int n = list.len;
+        double[] in = list.f64;
+        double[] out = new double[n];
+        Dispatch disp = rt.dispatch;
+        int procs = Runtime.getRuntime().availableProcessors();
+        KFailure firstErr = null;
+        if (n >= 16 && procs > 1) {
+            int chunks = Math.min(procs, n / 4);
+            if (chunks < 2) chunks = 2;
+            ForkJoinPool pool = ForkJoinPool.commonPool();
+            @SuppressWarnings("unchecked")
+            ForkJoinTask<KFailure>[] tasks = (ForkJoinTask<KFailure>[]) new ForkJoinTask<?>[chunks - 1];
+            for (int c = 1; c < chunks; c++) {
+                final int lo = (int) (((long) c * n) / chunks);
+                final int hi = (int) (((long) (c + 1) * n) / chunks);
+                tasks[c - 1] = pool.submit(new java.util.concurrent.Callable<KFailure>() {
+                    @Override public KFailure call() {
+                        return runParF64Chunk(new KeelRt(rt), disp, slot, in, out, lo, hi, depth);
+                    }
+                });
+            }
+            int hi0 = (int) ((long) n / chunks);
+            firstErr = runParF64Chunk(new KeelRt(rt), disp, slot, in, out, 0, hi0, depth);
+            for (int c = 0; c < tasks.length; c++) {
+                KFailure ce = tasks[c].join();
+                if (firstErr == null && ce != null) firstErr = ce;
+            }
+        } else {
+            firstErr = runParF64Chunk(new KeelRt(rt), disp, slot, in, out, 0, n, depth);
+        }
+        if (firstErr != null) return handErr(rt, f, dst, nextPc, spanId, firstErr);
+        return handOk(rt, f, dst, nextPc, spanId, listMakeF64(out));
+    }
     public static int parMap(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KList list = (KList) unwrapContents(listObj);
         KClosure cb = (KClosure) cbObj;
         if (!rt.bounded && !(listObj instanceof KMutable) && (f.guards == null || f.guards.isEmpty())) {
             int n = list.size();
             if (n == 0) return handOk(rt, f, dst, nextPc, spanId, new KList(new ArrayList<Object>(0)));
+            int depth = f.depth + 1;
+            if (cb.caps.length == 0 && rt.maxDepth > 260 && depth < rt.maxDepth - 260) {
+                if (list.kind == KList.KIND_I64) {
+                    int slot = rt.getFastI64Slot(cb.fnId);
+                    if (slot >= 0) return parMapI64(rt, f, list, slot, depth, dst, nextPc, spanId);
+                } else if (list.kind == KList.KIND_F64) {
+                    int slot = rt.getFastF64Slot(cb.fnId);
+                    if (slot >= 0) return parMapF64(rt, f, list, slot, depth, dst, nextPc, spanId);
+                }
+            }
             Object[] out = new Object[n];
             int procs = Runtime.getRuntime().availableProcessors();
-            int depth = f.depth + 1;
             KFailure firstErr = null;
             if (n >= 16 && procs > 1) {
                 int chunks = Math.min(procs, n / 4);
@@ -2577,14 +2790,8 @@ public final class KeelRt {
         cf.ioOp = 0;
         cf.status = Fiber.IO_WAITING;
         rt.ioWaitingCount++;
-        cf.timerThread = startTimerThread(new Runnable() {
-            @Override public void run() {
-                try {
-                    Thread.sleep(ms);
-                    rt.postTimerDone(fid, gen);
-                } catch (InterruptedException ignored) {}
-            }
-        });
+        long delayNs = ms >= MAX_TIMER_DELAY_MS ? MAX_TIMER_DELAY_NS : (ms * 1_000_000L);
+        rt.pushTimer(System.nanoTime() + delayNs, fid, gen);
         return handParked(f, dst, nextPc, spanId);
     }
     public static int asyncTcpRead(KeelRt rt, Frame f, Object handleObj, Object maxObj, int dst, int nextPc, int spanId) {
@@ -2700,7 +2907,7 @@ public final class KeelRt {
     static Object option(Object x) { return x == null ? OPT_NONE : some(x); }
     static KFailure failure(int spanId, String msg) { return new KFailure(msg, new String[0], new int[0], spanId); }
     private static void panicAt(int spanId, String msg) { throw new GuestPanic(failure(spanId, msg)); }
-    static void panicOob(int spanId) { panicAt(spanId, "index out of bounds"); }
+    public static void panicOob(int spanId) { panicAt(spanId, "index out of bounds"); }
     static void panicOverflow(int spanId) { panicAt(spanId, "integer overflow"); }
     static long panicOverflowJ(int spanId) { panicAt(spanId, "integer overflow"); return 0L; }
     static void panicDivZero(int spanId) { panicAt(spanId, "division by zero"); }

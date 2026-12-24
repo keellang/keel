@@ -264,6 +264,18 @@ namespace Keel.Clr
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public long GetUnchecked(long idx)
+        {
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)idx);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetUnchecked(long idx, long val)
+        {
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Arr), (nint)idx) = val;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Val GetOpt(long idx)
         {
             if ((ulong)idx >= (ulong)(uint)Len) return Val.NoneVal;
@@ -799,8 +811,8 @@ namespace Keel.Clr
         public static readonly Val False = new Val { Kind = ValKind.Bool, B = false };
         public static readonly Val EmptyStr = new Val { Kind = ValKind.String, S = "" };
         public static readonly Val EmptyBytesVal = new Val { Kind = ValKind.Bytes, Obj = EmptyBytes };
-        public static readonly Val NoneVal = new Val { Kind = ValKind.Variant, PKind = 9, S = "None", Obj = "Option" };
-        public static readonly Val OkEmptyStr = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = EmptyStr };
+        public static readonly Val NoneVal = new Val { Kind = ValKind.Variant, PKind = 9, S = "None", Obj = "Option", TagInt = 1 };
+        public static readonly Val OkEmptyStr = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = EmptyStr, TagInt = 1 };
         private static readonly Val[] IntCache = InitIntCache();
         private static readonly Val[] AsciiRunes = InitAsciiRunes();
 
@@ -882,30 +894,44 @@ namespace Keel.Clr
         [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant(string owner, string tag, Val[] args)
         {
-            if (args == null || args.Length == 0) return MakeVariant0(owner, tag);
+            return MakeVariantTag(owner, tag, 0, args);
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariantTag(string owner, string tag, int tid, Val[] args)
+        {
+            if (args == null || args.Length == 0) return MakeVariant0Tag(owner, tag, tid);
             int n = args.Length;
-            if (n == 1) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = args[0] };
-            if (n == 2) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = args[0], V1 = args[1] };
-            if (n == 3) return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = args[2] }, PKind = 7, V0 = args[0], V1 = args[1] };
-            return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, Arr = args }, PKind = 0 };
+            if (n == 1) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = args[0], TagInt = tid };
+            if (n == 2) return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = args[0], V1 = args[1], TagInt = tid };
+            if (n == 3) return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = args[2] }, PKind = 7, V0 = args[0], V1 = args[1], TagInt = tid };
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, Arr = args }, PKind = 0, TagInt = tid };
         }
         [ThreadStatic]
         private static Dictionary<string, Val> _var0Cache;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val MakeVariant0(string owner, string tag)
         {
+            return MakeVariant0Tag(owner, tag, 0);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val MakeVariant0Tag(string owner, string tag, int tid)
+        {
             if (object.ReferenceEquals(tag, "None") && object.ReferenceEquals(owner, "Option")) return NoneVal;
-            return MakeVariant0Cached(owner, tag);
+            return MakeVariant0Cached(owner, tag, tid);
         }
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static Val MakeVariant0Cached(string owner, string tag)
+        private static Val MakeVariant0Cached(string owner, string tag, int tid)
         {
             Dictionary<string, Val> c = _var0Cache;
             if (c == null) { c = new Dictionary<string, Val>(32, StringComparer.Ordinal); _var0Cache = c; }
             string key = owner + "\0" + tag;
             Val v;
-            if (c.TryGetValue(key, out v)) return v;
-            v = new Val { Kind = ValKind.Variant, PKind = 9, S = tag, Obj = owner };
+            if (c.TryGetValue(key, out v))
+            {
+                if (tid != 0 && v.TagInt == 0) v.TagInt = tid;
+                return v;
+            }
+            v = new Val { Kind = ValKind.Variant, PKind = 9, S = tag, Obj = owner, TagInt = tid };
             if (c.Count < 1024) c[key] = v;
             return v;
         }
@@ -915,9 +941,19 @@ namespace Keel.Clr
             return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = a0 };
         }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1Tag(string owner, string tag, int tid, Val a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 1, V0 = a0, TagInt = tid };
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant1I64(string owner, string tag, long a0)
         {
             return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 2, I = a0 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1I64Tag(string owner, string tag, int tid, long a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 2, I = a0, TagInt = tid };
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant1F64(string owner, string tag, double a0)
@@ -925,9 +961,19 @@ namespace Keel.Clr
             return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 3, I = BitConverter.DoubleToInt64Bits(a0) };
         }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant1F64Tag(string owner, string tag, int tid, double a0)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 3, I = BitConverter.DoubleToInt64Bits(a0), TagInt = tid };
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant2(string owner, string tag, Val a0, Val a1)
         {
             return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = a0, V1 = a1 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant2Tag(string owner, string tag, int tid, Val a0, Val a1)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 4, V0 = a0, V1 = a1, TagInt = tid };
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariant3(string owner, string tag, Val a0, Val a1, Val a2)
@@ -935,9 +981,19 @@ namespace Keel.Clr
             return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = a2 }, PKind = 7, V0 = a0, V1 = a1 };
         }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariant3Tag(string owner, string tag, int tid, Val a0, Val a1, Val a2)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = new VariantExt { Owner = owner, V2 = a2 }, PKind = 7, V0 = a0, V1 = a1, TagInt = tid };
+        }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val MakeVariantVVI64(string owner, string tag, Val a0, Val a1, long a2)
         {
             return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 6, V0 = a0, V1 = a1, I = a2 };
+        }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val MakeVariantVVI64Tag(string owner, string tag, int tid, Val a0, Val a1, long a2)
+        {
+            return new Val { Kind = ValKind.Variant, S = tag, Obj = owner, PKind = 6, V0 = a0, V1 = a1, I = a2, TagInt = tid };
         }
         [MethodImpl((MethodImplOptions)256)]
         public static Val MakeRecord(string owner, string[] names, Val[] vals)
@@ -992,13 +1048,13 @@ namespace Keel.Clr
         public static Val MakeHashState(long seed) { return new Val { Kind = ValKind.HashState, Obj = new Box<long>(seed) }; }
 
         [MethodImpl((MethodImplOptions)256)]
-        public static Val Some(Val x) { return MakeVariant1("Option", "Some", x); }
+        public static Val Some(Val x) { return MakeVariant1Tag("Option", "Some", 2, x); }
         [MethodImpl((MethodImplOptions)256)]
-        public static Val SomeI64(long x) { return MakeVariant1I64("Option", "Some", x); }
+        public static Val SomeI64(long x) { return MakeVariant1I64Tag("Option", "Some", 2, x); }
         [MethodImpl((MethodImplOptions)256)]
-        public static Val Ok(Val x) { return MakeVariant1("Result", "Ok", x); }
+        public static Val Ok(Val x) { return MakeVariant1Tag("Result", "Ok", 1, x); }
         [MethodImpl((MethodImplOptions)256)]
-        public static Val Err(Val x) { return MakeVariant1("Result", "Err", x); }
+        public static Val Err(Val x) { return MakeVariant1Tag("Result", "Err", 2, x); }
         [MethodImpl((MethodImplOptions)256)]
         public static Val Option(Val x) { return x == null ? NoneVal : Some(x); }
     }
@@ -1010,6 +1066,7 @@ namespace Keel.Clr
         public List<string> Fields = new List<string>();
         public List<bool> MutFlags = new List<bool>();
         public string[] FieldNames;
+        public Dictionary<string, int> EnumTags;
     }
 
     public sealed class FuncInfo
@@ -1088,7 +1145,7 @@ namespace Keel.Clr
         public int Dst;
         public Span At;
         public Val[] Slots;
-        public List<GuardEntry> Guards = new List<GuardEntry>();
+        public List<GuardEntry> Guards;
 
         public Frame(FuncInfo code, int depth, Continuation after, Span at)
         {
@@ -1099,6 +1156,21 @@ namespace Keel.Clr
             Pc = 0;
             At = at;
             Slots = new Val[Math.Max(1, code.MaxSlot + 1)];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Reset(FuncInfo code, int depth, Continuation after, Span at)
+        {
+            Code = code;
+            Depth = depth;
+            After = after;
+            Block = code.EntryBlock;
+            Pc = 0;
+            Dst = 0;
+            At = at;
+            int need = Math.Max(1, code.MaxSlot + 1);
+            if (Slots.Length < need) Slots = new Val[need];
+            if (Guards != null && Guards.Count > 0) Guards.Clear();
         }
 
         public int get_Block() { return Block; }
@@ -2943,7 +3015,7 @@ namespace Keel.Clr
                 long len64 = RandomAccess.GetLength(h);
                 if (len64 == 0L) return Val.EmptyBytes;
                 int len = checked((int)len64);
-                byte[] buf = new byte[len];
+                byte[] buf = GC.AllocateUninitializedArray<byte>(len);
                 int off = 0;
                 while (off < len)
                 {
@@ -2952,7 +3024,7 @@ namespace Keel.Clr
                     off += n;
                 }
                 if (off == len) return buf;
-                byte[] exact = new byte[off];
+                byte[] exact = GC.AllocateUninitializedArray<byte>(off);
                 Buffer.BlockCopy(buf, 0, exact, 0, off);
                 return exact;
             }
@@ -3163,6 +3235,7 @@ namespace Keel.Clr
         private long _nextHandle = 0;
         public readonly ConcurrentQueue<NetCompletion> Completions = new ConcurrentQueue<NetCompletion>();
         public readonly ManualResetEventSlim Signal = new ManualResetEventSlim(false);
+        public int Waiting;
 
         public long AddSocket(Socket s)
         {
@@ -3178,7 +3251,8 @@ namespace Keel.Clr
         public void Post(int fid, int gen, Val res)
         {
             Completions.Enqueue(new NetCompletion(fid, gen, res));
-            Signal.Set();
+            Thread.MemoryBarrier();
+            if (Volatile.Read(ref Waiting) != 0) Signal.Set();
         }
 
         public static IPAddress ResolveIp(string host)
@@ -3550,6 +3624,32 @@ namespace Keel.Clr
         private readonly List<string> _traceLog = new List<string>();
         private Scheduler _sched = new Scheduler(Span.None);
         private NetManager _net;
+        private readonly Stack<Frame> _framePool = new Stack<Frame>(64);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Frame RentFrame(FuncInfo code, int depth, Continuation after, Span at)
+        {
+            if (_framePool.Count > 0)
+            {
+                Frame rf = _framePool.Pop();
+                rf.Reset(code, depth, after, at);
+                return rf;
+            }
+            return new Frame(code, depth, after, at);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ReturnFrame(Frame f)
+        {
+            if (_framePool.Count < 64)
+            {
+                int clearLen = Math.Min(f.Slots.Length, f.Code.MaxSlot + 1);
+                Array.Clear(f.Slots, 0, clearLen);
+                if (f.Guards != null && f.Guards.Count > 0) f.Guards.Clear();
+                f.Code = null;
+                _framePool.Push(f);
+            }
+        }
 
         public Rt() { }
 
@@ -3625,14 +3725,19 @@ namespace Keel.Clr
                     return 1;
                 }
                 CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationToken ct = cts.Token;
                 int fid, gen;
                 ParkForIoWithCts(cts, out fid, out gen);
                 int delayMs = ms > (long)int.MaxValue ? int.MaxValue : (int)ms;
                 NetManager nm = _net;
-                Task.Delay(delayMs, cts.Token).ContinueWith(t =>
+                TaskAwaiter daw = Task.Delay(delayMs, ct).GetAwaiter();
+                daw.UnsafeOnCompleted(() =>
                 {
-                    if (!t.IsCanceled) nm.Post(fid, gen, Val.Ok(Val.Unit));
-                }, TaskScheduler.Default);
+                    try { daw.GetResult(); }
+                    catch (OperationCanceledException) { return; }
+                    catch { return; }
+                    if (!ct.IsCancellationRequested) nm.Post(fid, gen, Val.Ok(Val.Unit));
+                });
                 return 1;
             }
             if (aux == "tcp_listen")
@@ -3676,19 +3781,27 @@ namespace Keel.Clr
                 int fid, gen;
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
-                vt.AsTask().ContinueWith(t =>
+                ValueTaskAwaiter<Socket> aw = vt.GetAwaiter();
+                aw.UnsafeOnCompleted(() =>
                 {
-                    if (t.IsCanceled || ct.IsCancellationRequested)
+                    Socket client;
+                    try { client = aw.GetResult(); }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex)
                     {
-                        if (t.IsCompletedSuccessfully && t.Result != null) { try { t.Result.Dispose(); } catch { } }
+                        if (ct.IsCancellationRequested) return;
+                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
                         return;
                     }
-                    if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
-                    Socket client = t.Result;
+                    if (ct.IsCancellationRequested)
+                    {
+                        if (client != null) { try { client.Dispose(); } catch { } }
+                        return;
+                    }
                     long ch = nm.AddSocket(client);
                     IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
                     nm.Post(fid, gen, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
-                }, TaskScheduler.Default);
+                });
                 return 1;
             }
             if (aux == "tcp_connect")
@@ -3719,13 +3832,22 @@ namespace Keel.Clr
                 int fid, gen;
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
-                vt.AsTask().ContinueWith(t =>
+                ValueTaskAwaiter aw = vt.GetAwaiter();
+                aw.UnsafeOnCompleted(() =>
                 {
-                    if (t.IsCanceled || ct.IsCancellationRequested) { try { s.Dispose(); } catch { } return; }
-                    if (t.IsFaulted) { try { s.Dispose(); } catch { } nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
+                    try { aw.GetResult(); }
+                    catch (OperationCanceledException) { try { s.Dispose(); } catch { } return; }
+                    catch (Exception ex)
+                    {
+                        try { s.Dispose(); } catch { }
+                        if (ct.IsCancellationRequested) return;
+                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                        return;
+                    }
+                    if (ct.IsCancellationRequested) { try { s.Dispose(); } catch { } return; }
                     long ch = nm.AddSocket(s);
                     nm.Post(fid, gen, Val.Ok(Val.MakeInt(ch)));
-                }, TaskScheduler.Default);
+                });
                 return 1;
             }
             if (aux == "tcp_read")
@@ -3736,52 +3858,63 @@ namespace Keel.Clr
                 if (maxB < 0L) return SetVal(f, Val.Err(Val.MakeString("negative read length")));
                 if (maxB == 0L) return SetVal(f, Val.Ok(Val.EmptyBytesVal));
                 int cap = maxB > 1048576L ? 1048576 : (int)maxB;
-                byte[] poolBuf = ArrayPool<byte>.Shared.Rent(cap);
+                bool usePool = cap > 4096;
+                byte[] buf = usePool ? ArrayPool<byte>.Shared.Rent(cap) : GC.AllocateUninitializedArray<byte>(cap);
                 CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
                 CancellationToken ct = cts.Token;
                 ValueTask<int> vt;
-                try { vt = sock.ReceiveAsync(new Memory<byte>(poolBuf, 0, cap), SocketFlags.None, ct); }
-                catch (Exception ex) { ArrayPool<byte>.Shared.Return(poolBuf); return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                try { vt = sock.ReceiveAsync(new Memory<byte>(buf, 0, cap), SocketFlags.None, ct); }
+                catch (Exception ex) { if (usePool) ArrayPool<byte>.Shared.Return(buf); return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 if (vt.IsCompletedSuccessfully)
                 {
                     int n = vt.Result;
                     Val res;
                     if (n == 0) res = Val.Ok(Val.EmptyBytesVal);
+                    else if (!usePool && n == cap) res = Val.Ok(Val.MakeBytes(buf));
                     else
                     {
-                        byte[] exact = new byte[n];
-                        Buffer.BlockCopy(poolBuf, 0, exact, 0, n);
+                        byte[] exact = GC.AllocateUninitializedArray<byte>(n);
+                        Buffer.BlockCopy(buf, 0, exact, 0, n);
                         res = Val.Ok(Val.MakeBytes(exact));
                     }
-                    ArrayPool<byte>.Shared.Return(poolBuf);
+                    if (usePool) ArrayPool<byte>.Shared.Return(buf);
                     return SetVal(f, res);
                 }
                 if (vt.IsFaulted)
                 {
-                    ArrayPool<byte>.Shared.Return(poolBuf);
+                    if (usePool) ArrayPool<byte>.Shared.Return(buf);
                     try { vt.GetAwaiter().GetResult(); }
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
-                vt.AsTask().ContinueWith(t =>
+                ValueTaskAwaiter<int> aw = vt.GetAwaiter();
+                aw.UnsafeOnCompleted(() =>
                 {
                     try
                     {
-                        if (t.IsCanceled || ct.IsCancellationRequested) return;
-                        if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
-                        int n = t.Result;
+                        int n;
+                        try { n = aw.GetResult(); }
+                        catch (OperationCanceledException) { return; }
+                        catch (Exception ex)
+                        {
+                            if (ct.IsCancellationRequested) return;
+                            nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                            return;
+                        }
+                        if (ct.IsCancellationRequested) return;
                         if (n == 0) { nm.Post(fid, gen, Val.Ok(Val.EmptyBytesVal)); return; }
-                        byte[] exact = new byte[n];
-                        Buffer.BlockCopy(poolBuf, 0, exact, 0, n);
+                        if (!usePool && n == cap) { nm.Post(fid, gen, Val.Ok(Val.MakeBytes(buf))); return; }
+                        byte[] exact = GC.AllocateUninitializedArray<byte>(n);
+                        Buffer.BlockCopy(buf, 0, exact, 0, n);
                         nm.Post(fid, gen, Val.Ok(Val.MakeBytes(exact)));
                     }
                     finally
                     {
-                        ArrayPool<byte>.Shared.Return(poolBuf);
+                        if (usePool) ArrayPool<byte>.Shared.Return(buf);
                     }
-                }, TaskScheduler.Default);
+                });
                 return 1;
             }
             if (aux == "tcp_write")
@@ -3807,12 +3940,21 @@ namespace Keel.Clr
                 int fid, gen;
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
-                vt.AsTask().ContinueWith(t =>
+                ValueTaskAwaiter<int> aw = vt.GetAwaiter();
+                aw.UnsafeOnCompleted(() =>
                 {
-                    if (t.IsCanceled || ct.IsCancellationRequested) return;
-                    if (t.IsFaulted) { nm.Post(fid, gen, Val.Err(Val.MakeString(UnwrapTaskErr(t.Exception)))); return; }
-                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(t.Result)));
-                }, TaskScheduler.Default);
+                    int n;
+                    try { n = aw.GetResult(); }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex)
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                        return;
+                    }
+                    if (ct.IsCancellationRequested) return;
+                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(n)));
+                });
                 return 1;
             }
             return SetVal(f, Val.Err(Val.MakeString("unsupported")));
@@ -3893,6 +4035,26 @@ namespace Keel.Clr
         {
             _curSchema.Fields.Add(name);
             _curSchema.MutFlags.Add(isMut != 0);
+        }
+
+        public void AddEnumTag(string tag, int tid)
+        {
+            if (_curSchema.EnumTags == null)
+                _curSchema.EnumTags = new Dictionary<string, int>(StringComparer.Ordinal);
+            _curSchema.EnumTags[tag] = tid;
+        }
+
+        private int LookupTagId(string owner, string tag)
+        {
+            if (owner == "Option") return tag == "None" ? 1 : (tag == "Some" ? 2 : 0);
+            if (owner == "Result") return tag == "Ok" ? 1 : (tag == "Err" ? 2 : 0);
+            SchemaInfo sc;
+            if (_schemas.TryGetValue(owner, out sc) && sc.EnumTags != null)
+            {
+                int tid;
+                if (sc.EnumTags.TryGetValue(tag, out tid)) return tid;
+            }
+            return 0;
         }
 
         public void AddConst(string name, string initFn)
@@ -4288,7 +4450,7 @@ namespace Keel.Clr
                         return SetVal(f, Val.MakeRecord(src.S, snames, next));
                     }
                 case "variant":
-                    return SetVal(f, Val.MakeVariant(_strs[0], _strs[1], xs.Length >= 4 ? CloneIfScratch(xs) : xs));
+                    return SetVal(f, Val.MakeVariantTag(_strs[0], _strs[1], LookupTagId(_strs[0], _strs[1]), xs.Length >= 4 ? CloneIfScratch(xs) : xs));
                 case "tag_is":
                     return SetVal(f, Val.MakeBool(object.ReferenceEquals(xs[0].S, aux) || string.Equals(xs[0].S, aux, StringComparison.Ordinal)));
                 case "payload":
@@ -4385,6 +4547,7 @@ namespace Keel.Clr
                         throw new InvalidOperationException("unknown witness method: " + target);
                     }
                 case "defer_push":
+                    if (f.Guards == null) f.Guards = new List<GuardEntry>(4);
                     f.Guards.Add(new GuardEntry(xs[0]));
                     return SetVal(f, Val.Unit);
                 case "defer_run":
@@ -4394,6 +4557,7 @@ namespace Keel.Clr
                         return PauseClosure(g.Cleanup, Val.EmptyVals, at, f.Depth, Continuation.Discard);
                     }
                 case "recover_enter":
+                    if (f.Guards == null) f.Guards = new List<GuardEntry>(4);
                     f.Guards.Add(new GuardEntry(auxInt));
                     return SetVal(f, Val.Unit);
                 case "recover_exit":
@@ -4753,7 +4917,7 @@ namespace Keel.Clr
 
         private void Unwind(Frame f, Failure failure)
         {
-            if (f.Guards.Count == 0)
+            if (f.Guards == null || f.Guards.Count == 0)
             {
                 _ctrl = CtrlKind.ExitErr;
                 _ctrlErr = failure;
@@ -4855,7 +5019,7 @@ namespace Keel.Clr
                         }
                         continue;
                     }
-                    Frame nf = new Frame(code, depth, after, at);
+                    Frame nf = RentFrame(code, depth, after, at);
                     for (int i = 0; i < code.EntryParamSlots.Count; i++) nf.SetSlot(code.EntryParamSlots[i], args[i]);
                     stack.Push(nf);
                     continue;
@@ -4880,8 +5044,10 @@ namespace Keel.Clr
                     Val v = _ctrlVal; Failure e = _ctrlErr;
                     _ctrl = CtrlKind.None;
                     Frame popped = stack.Pop();
+                    Continuation poppedAfter = popped.After;
+                    ReturnFrame(popped);
                     if (stack.Count == 0) { exitOk = ok; exitVal = v; exitErr = e; return true; }
-                    Resume(stack.Peek(), popped.After, ok, v, e);
+                    Resume(stack.Peek(), poppedAfter, ok, v, e);
                     continue;
                 }
                 if (_ctrl == CtrlKind.Parked)
@@ -4942,7 +5108,7 @@ namespace Keel.Clr
 
         public static int CanRunFast(Rt rt, Frame f, int entryBlock)
         {
-            return (!rt._bounded && rt._maxDepth > 260 && f.Block == entryBlock && f.Pc == 0 && f.Guards.Count == 0 && f.Depth < 256) ? 1 : 0;
+            return (!rt._bounded && rt._maxDepth > 260 && f.Block == entryBlock && f.Pc == 0 && (f.Guards == null || f.Guards.Count == 0) && f.Depth < 256) ? 1 : 0;
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int CanCallFast(Rt rt, Frame f)
@@ -5579,6 +5745,11 @@ namespace Keel.Clr
             byte[] raw = (byte[])recv.Obj;
             if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
             return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long BytesGetUncheckedI64(Val recv, long idx)
+        {
+            return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference((byte[])recv.Obj), (nint)idx);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetI64(Rt rt, Val recv, long idx, int spanId)
@@ -6488,19 +6659,35 @@ namespace Keel.Clr
         [MethodImpl((MethodImplOptions)256)]
         public static Val Variant0(string owner, string tag) { return Val.MakeVariant0(owner, tag); }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant0Tag(string owner, string tag, int tid) { return Val.MakeVariant0Tag(owner, tag, tid); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val Variant1(string owner, string tag, Val a0) { return Val.MakeVariant1(owner, tag, a0); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1Tag(string owner, string tag, int tid, Val a0) { return Val.MakeVariant1Tag(owner, tag, tid, a0); }
         [MethodImpl((MethodImplOptions)256)]
         public static Val Variant1I64(string owner, string tag, long a0) { return Val.MakeVariant1I64(owner, tag, a0); }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1I64Tag(string owner, string tag, int tid, long a0) { return Val.MakeVariant1I64Tag(owner, tag, tid, a0); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val Variant1F64(string owner, string tag, double a0) { return Val.MakeVariant1F64(owner, tag, a0); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant1F64Tag(string owner, string tag, int tid, double a0) { return Val.MakeVariant1F64Tag(owner, tag, tid, a0); }
         [MethodImpl((MethodImplOptions)256)]
         public static Val Variant2(string owner, string tag, Val a0, Val a1) { return Val.MakeVariant2(owner, tag, a0, a1); }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant2Tag(string owner, string tag, int tid, Val a0, Val a1) { return Val.MakeVariant2Tag(owner, tag, tid, a0, a1); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val Variant3(string owner, string tag, Val a0, Val a1, Val a2) { return Val.MakeVariant3(owner, tag, a0, a1, a2); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val Variant3Tag(string owner, string tag, int tid, Val a0, Val a1, Val a2) { return Val.MakeVariant3Tag(owner, tag, tid, a0, a1, a2); }
         [MethodImpl((MethodImplOptions)256)]
         public static Val VariantVVI64(string owner, string tag, Val a0, Val a1, long a2) { return Val.MakeVariantVVI64(owner, tag, a0, a1, a2); }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val VariantVVI64Tag(string owner, string tag, int tid, Val a0, Val a1, long a2) { return Val.MakeVariantVVI64Tag(owner, tag, tid, a0, a1, a2); }
+        [MethodImpl((MethodImplOptions)256)]
         public static Val VariantFast(string owner, string tag, Val[] args) { return Val.MakeVariant(owner, tag, args); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val VariantFastTag(string owner, string tag, int tid, Val[] args) { return Val.MakeVariantTag(owner, tag, tid, args); }
 
         [MethodImpl((MethodImplOptions)256)]
         public static Val ConstructIdx(Rt rt, int sid, Val[] args)
@@ -6785,12 +6972,15 @@ namespace Keel.Clr
                         while (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
                         {
                             _net.Signal.Reset();
+                            Volatile.Write(ref _net.Waiting, 1);
+                            Thread.MemoryBarrier();
                             DrainNetCompletions();
                             if (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
                             {
                                 _net.Signal.Wait();
                                 DrainNetCompletions();
                             }
+                            Volatile.Write(ref _net.Waiting, 0);
                         }
                     }
                     if (_sched.Ready.Count == 0)

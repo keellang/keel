@@ -1,0 +1,466 @@
+package keel_compiler version "1.2.1"
+module ir.ir_licm
+
+import module ir.ir
+import module ir.ir_rules as r
+
+// Dominator-based natural-loop LICM for pure and barrier-free / Mut loops.
+//
+// Soundness invariants:
+// - Requires a unique dedicated preheader (Goto(header), no RecoverEnter, outside loop).
+// - Blocks motion across RecoverEnter/RecoverExit, DeferPush/DeferRun, suspension,
+//   concurrency, IO, or potentially aliasing mutable storage.
+// - Hoists ONLY total, non-allocating, immutable operations:
+//   * `.len` on immutable `TBytes`/`TList`/`TSet`/`TMap` and `StringOp("byte_len"|"len")`
+//   * `FieldGet` on immutable `Record`, `TRange`, `TFailure`, or non-`mut` `Class` fields
+//   * pure total scalar arithmetic/bitwise ops (`~`, `!`, float unary `-`, `&`, `|`, `^`,
+//     `&&`, `||`, float `+`/`-`/`*`/`/`, scalar comparisons, wrapping/saturating non-div
+//     `IntOp`s, `to_float`, `to_bits`) whose operands are loop-invariant
+//   * immutable `ConstGet` (total, never panics, never allocates)
+//   * `TupleGet` / `TagIs` (NEVER `Payload`, which depends on in-loop tag refinement!)
+// - NEVER hoists a potentially panicking op (checked Int `+`/`-`/`*`/`/`/`%`/shifts,
+//   `Index`, `byte_at`, `to_int`, `wrapping_div`/`rem`, `Panic`) out of a loop!
+// - Deterministic RPO/innermost-first loop ordering (INV-017 / INV-048).
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v,
+  .None => panic("missing definition in verified IR")
+}
+
+fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => r.append(cs.map(c => c.1), e),
+  .Return(_) => [],
+  .TailSelf(_) => [],
+  .Unreachable => []
+}
+
+fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
+  edges(b.term).for_each(e => out.push(e.label))
+  b.code.for_each(i => match i.op { .RecoverEnter(h) => out.push(h), _ => unit })
+}
+
+fn add_list[T](m: MutMap[Int, List[T]], k: Int, v: T) -> Unit / Mut {
+  let vs: List[T] = match m.get(k) { .Some(xs) => xs, .None => [] }
+  ignore(m.insert(k, r.append(vs, v)))
+}
+
+fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t))
+    post.push(id)
+  }
+}
+
+fn reach(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    targets(need(blocks.get(id))).for_each(t => reach(blocks, seen, t))
+  }
+}
+
+fn intersect(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need(rank.get(a)) > need(rank.get(b)) { a = need(dom.get(a)) }
+    else { b = need(dom.get(b)) }
+  }
+  a
+}
+
+record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], rank: MutMap[Int, Int],
+  preds: MutMap[Int, List[Int]], handlers: MutSet[Int], barrier: MutSet[Int], idom: MutMap[Int, Int])
+
+fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(blocks.insert(b.label, b)))
+  let post = MutList[Int].new()
+  dfs(blocks, MutSet[Int].new(), post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let preds = MutMap[Int, List[Int]].new()
+  let handlers = MutSet[Int].new()
+  let order = MutList[Int].new()
+  let mut k = post.len
+  while k > 0 {
+    k = k - 1
+    let id = post[k]
+    ignore(rank.insert(id, order.len))
+    order.push(id)
+    let b = need(blocks.get(id))
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit })
+    targets(b).for_each(t => add_list(preds, t, id))
+  }
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(f.entry, f.entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps = need(preds.get(id))
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect(rank, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if !dom.contains(id) || need(dom.get(id)) != parent {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  let ids = order.snapshot()
+  let barrier = MutSet[Int].new()
+  ids.for_each(id => if handlers.contains(id) { reach(blocks, barrier, id) })
+  Cfg(blocks, ids, rank, preds, handlers, barrier, dom)
+}
+
+fn dominates(g: Cfg, a: Int, b: Int) -> Bool / {} {
+  let mut id = b
+  while id != a {
+    let p = need(g.idom.get(id))
+    if id == p { return false }
+    id = p
+  }
+  true
+}
+
+record NatLoop(header: Int, preheader: Int, blocks: List[Int], body_set: MutSet[Int])
+
+fn has_recover_enter(b: ir.Block) -> Bool / {} {
+  let mut j = 0
+  while j < b.code.len {
+    match b.code[j].op { .RecoverEnter(_) => return true, _ => unit }
+    j = j + 1
+  }
+  false
+}
+
+fn loop_has_control_barrier(g: Cfg, blocks: List[Int]) -> Bool / {} {
+  let mut bi = 0
+  while bi < blocks.len {
+    let bid = blocks[bi]
+    if g.handlers.contains(bid) || g.barrier.contains(bid) { return true }
+    let b = need(g.blocks.get(bid))
+    let mut ci = 0
+    while ci < b.code.len {
+      match b.code[ci].op {
+        .RecoverEnter(_) => return true,
+        .RecoverExit => return true,
+        .DeferPush => return true,
+        .DeferRun => return true,
+        .AsyncSpawn => return true,
+        .AsyncAwait => return true,
+        .AsyncScope => return true,
+        .AsyncIoOp(_) => return true,
+        .ChannelOp(_) => return true,
+        .TaskOp(_) => return true,
+        .AtomicOp(_) => return true,
+        .MutexOp(_) => return true,
+        .ParMap => return true,
+        .ParReduce => return true,
+        _ => unit
+      }
+      ci = ci + 1
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+fn find_natural_loops(f: ir.Func, g: Cfg) -> List[NatLoop] / Mut {
+  let backedges = MutMap[Int, List[Int]].new()
+  let mut bi = 0
+  while bi < g.order.len {
+    let u = g.order[bi]
+    let b = need(g.blocks.get(u))
+    edges(b.term).for_each(e => {
+      if dominates(g, e.label, u) { add_list(backedges, e.label, u) }
+    })
+    bi = bi + 1
+  }
+  let raw = MutList[NatLoop].new()
+  bi = 0
+  while bi < g.order.len {
+    let h = g.order[bi]
+    if h != f.entry && !g.handlers.contains(h) && !g.barrier.contains(h) {
+      match backedges.get(h) {
+        .None => unit,
+        .Some(srcs) => {
+          let body = MutSet[Int].new()
+          ignore(body.insert(h))
+          let stack = MutList[Int].new()
+          srcs.for_each(u => if body.insert(u) { stack.push(u) })
+          let mut sp = 0
+          while sp < stack.len {
+            let cur = stack[sp]
+            sp = sp + 1
+            let ps: List[Int] = match g.preds.get(cur) { .Some(xs) => xs, .None => [] }
+            ps.for_each(p => if body.insert(p) { stack.push(p) })
+          }
+          // Deterministic RPO list of loop blocks.
+          let lblocks = List[Int].build { out =>
+            g.order.for_each(id => if body.contains(id) { out.push(id) })
+          }
+          // Verify single-entry natural loop (reducible).
+          let mut single_entry = true
+          let mut lj = 0
+          while lj < lblocks.len && single_entry {
+            let id = lblocks[lj]
+            if id != h {
+              let ps: List[Int] = match g.preds.get(id) { .Some(xs) => xs, .None => [] }
+              let mut pk = 0
+              while pk < ps.len {
+                if !body.contains(ps[pk]) { single_entry = false; break }
+                pk = pk + 1
+              }
+            }
+            lj = lj + 1
+          }
+          if single_entry && !loop_has_control_barrier(g, lblocks) {
+            // Require a unique dedicated preheader ending in Goto(h).
+            let hpreds: List[Int] = match g.preds.get(h) { .Some(xs) => xs, .None => [] }
+            let outside = List[Int].build { out =>
+              hpreds.for_each(p => if !body.contains(p) { out.push(p) })
+            }
+            if outside.len == 1 {
+              let pre = outside[0]
+              let pre_blk = need(g.blocks.get(pre))
+              let valid_pre = !g.handlers.contains(pre) && !g.barrier.contains(pre) &&
+                !has_recover_enter(pre_blk) && match pre_blk.term {
+                  .Goto(e) => e.label == h,
+                  _ => false
+                }
+              if valid_pre {
+                raw.push(NatLoop(h, pre, lblocks, body))
+              }
+            }
+          }
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  // Sort innermost-first (smaller loop body first; ties broken by header RPO).
+  let loops = raw.snapshot()
+  let chosen = MutList[Bool].new()
+  loops.for_each(_ => chosen.push(false))
+  List[NatLoop].build { out =>
+    let mut count = 0
+    while count < loops.len {
+      let mut best = -1
+      let mut j = 0
+      while j < loops.len {
+        if !chosen[j] {
+          if best < 0 || loops[j].blocks.len < loops[best].blocks.len {
+            best = j
+          }
+        }
+        j = j + 1
+      }
+      chosen.set(best, true)
+      out.push(loops[best])
+      count = count + 1
+    }
+  }
+}
+
+fn is_immutable_field(schemas: List[(String, ir.Schema)], t: ir.IrTy, field: String) -> Bool / {} =
+  match t {
+    .TBytes => field == "len",
+    .TList(_) => field == "len",
+    .TSet(_) => field == "len",
+    .TMap(_, _) => field == "len",
+    .TRange => r.has(["start", "stop", "inclusive"], field),
+    .TFailure => true,
+    .TNominal(n, _) => match r.assoc(schemas, n) {
+      .Some(s) => match ir.schema_body(s) {
+        .Record(_) => true,
+        .Class(fs) => {
+          let mut j = 0
+          while j < fs.len {
+            if fs[j].field == field { return !fs[j].mutable_field }
+            j = j + 1
+          }
+          false
+        },
+        _ => false
+      },
+      .None => false
+    },
+    _ => false
+  }
+
+fn is_immutable_const_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true,
+  .TString => true, .TBytes => true, .TList(_) => true, .TSet(_) => true, .TMap(_, _) => true,
+  .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
+  _ => false
+}
+
+fn is_scalar_ty(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TBool || t == ir.IrTy.TInt || t == ir.IrTy.TRune || t == ir.IrTy.TString ||
+    t == ir.IrTy.TUnit || t == ir.IrTy.TFloat || t == ir.IrTy.TBytes
+
+fn is_hoistable_op(schemas: List[(String, ir.Schema)], types: MutMap[Int, ir.IrTy], i: ir.Instr) -> Bool / {} {
+  match i.ty {
+    .TCell(_) => return false,
+    _ if r.scoped_ty(i.ty) || r.evidence(i.ty) => return false,
+    _ => unit
+  }
+  match i.op {
+    .ConstGet(_) => is_immutable_const_ty(i.ty),
+    .FieldGet(k) if i.args.len == 1 => is_immutable_field(schemas, need(types.get(i.args[0])), k),
+    .StringOp(op) if i.args.len == 1 => {
+      let at = need(types.get(i.args[0]))
+      (op == "byte_len" && at == ir.IrTy.TString) || (op == "len" && at == ir.IrTy.TBytes)
+    },
+    .CollectionOp("len") if i.args.len == 1 => match need(types.get(i.args[0])) {
+      .TList(_) => true, .TSet(_) => true, .TMap(_, _) => true, _ => false
+    },
+    .Unary(op) if i.args.len == 1 =>
+      op == "~" || op == "!" || (op == "-" && need(types.get(i.args[0])) == ir.IrTy.TFloat),
+    .Binary(op) if i.args.len == 2 => {
+      let t0 = need(types.get(i.args[0]))
+      let t1 = need(types.get(i.args[1]))
+      r.has(["&", "|", "^", "&&", "||"], op) ||
+        (r.has(["+", "-", "*", "/"], op) && t0 == ir.IrTy.TFloat && t1 == ir.IrTy.TFloat) ||
+        (r.has(["==", "!=", "<", ">", "<=", ">="], op) && is_scalar_ty(t0))
+    },
+    .IntOp(op) => r.has(["wrapping_neg", "wrapping_add", "wrapping_sub", "wrapping_mul",
+      "wrapping_shl", "wrapping_shr", "wrapping_ushr", "saturating_neg", "saturating_add",
+      "saturating_sub", "saturating_mul", "to_float", "to_bits"], op),
+    .TupleGet(_) => true,
+    .TagIs(_) => true,
+    _ => false
+  }
+}
+
+fn is_scalar_lit(i: ir.Instr) -> Bool / {} = match i.op {
+  .Lit(.LUnit) => true, .Lit(.LBool(_)) => true, .Lit(.LInt(_)) => true,
+  .Lit(.LFloat(_)) => true, .Lit(.LRune(_)) => true,
+  _ => false
+}
+
+fn is_eligible_func(f: ir.Func) -> Bool / {} {
+  if f.eff_params.len > 0 { return false }
+  if r.has(f.effects, "Async") { return false }
+  match f.declared {
+    .Some(es) => !r.has(es, "Async"),
+    .None => true
+  }
+}
+
+pub fn run(schemas: List[(String, ir.Schema)], f: ir.Func) -> (ir.Func, Int) / Mut {
+  if !is_eligible_func(f) { return (f, 0) }
+  let g = analyze_cfg(f)
+  let loops = find_natural_loops(f, g)
+  if loops.len == 0 { return (f, 0) }
+
+  let types = MutMap[Int, ir.IrTy].new()
+  let def_blk = MutMap[Int, Int].new()
+  let lit_defs = MutMap[Int, ir.Instr].new()
+  g.order.for_each(bid => {
+    let b = need(g.blocks.get(bid))
+    b.params.for_each(p => {
+      ignore(types.insert(p.0, p.1))
+      ignore(def_blk.insert(p.0, bid))
+    })
+    b.code.for_each(i => {
+      ignore(types.insert(i.dst, i.ty))
+      ignore(def_blk.insert(i.dst, bid))
+      if is_scalar_lit(i) { ignore(lit_defs.insert(i.dst, i)) }
+    })
+  })
+
+  let mut total_hoists = 0
+  let mut li = 0
+  while li < loops.len {
+    let lp = loops[li]
+    let hoisted_ids = MutSet[Int].new()
+    let hoisted_ins = MutList[ir.Instr].new()
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut bi = 0
+      while bi < lp.blocks.len {
+        let bid = lp.blocks[bi]
+        let b = need(g.blocks.get(bid))
+        let mut ci = 0
+        while ci < b.code.len {
+          let ins = b.code[ci]
+          if !hoisted_ids.contains(ins.dst) && is_hoistable_op(schemas, types, ins) {
+            // Check every operand: either outside loop (dominating preheader), already hoisted,
+            // or a scalar Lit inside the loop that can be hoisted first.
+            let mut ok = true
+            let need_lits = MutList[ir.Instr].new()
+            let mut ai = 0
+            while ai < ins.args.len {
+              let a = ins.args[ai]
+              if hoisted_ids.contains(a) {
+                unit
+              } else {
+                let db = need(def_blk.get(a))
+                if !lp.body_set.contains(db) {
+                  if !dominates(g, db, lp.preheader) { ok = false; break }
+                } else {
+                  match lit_defs.get(a) {
+                    .Some(li_ins) => need_lits.push(li_ins),
+                    .None => { ok = false; break }
+                  }
+                }
+              }
+              ai = ai + 1
+            }
+            if ok {
+              let mut ni = 0
+              while ni < need_lits.len {
+                let lins = need_lits[ni]
+                if hoisted_ids.insert(lins.dst) {
+                  hoisted_ins.push(lins)
+                  ignore(def_blk.insert(lins.dst, lp.preheader))
+                }
+                ni = ni + 1
+              }
+              ignore(hoisted_ids.insert(ins.dst))
+              hoisted_ins.push(ins)
+              ignore(def_blk.insert(ins.dst, lp.preheader))
+              total_hoists = total_hoists + 1
+              changed = true
+            }
+          }
+          ci = ci + 1
+        }
+        bi = bi + 1
+      }
+    }
+    if hoisted_ins.len > 0 {
+      // Remove hoisted instructions from loop blocks.
+      let mut bi = 0
+      while bi < lp.blocks.len {
+        let bid = lp.blocks[bi]
+        let b = need(g.blocks.get(bid))
+        let kept = List[ir.Instr].build { out =>
+          b.code.for_each(ins => if !hoisted_ids.contains(ins.dst) { out.push(ins) })
+        }
+        ignore(g.blocks.insert(bid, b.copy(code = kept)))
+        bi = bi + 1
+      }
+      // Append hoisted instructions to the end of the unique preheader.
+      let pre = need(g.blocks.get(lp.preheader))
+      ignore(g.blocks.insert(lp.preheader, pre.copy(code = r.concat(pre.code, hoisted_ins.snapshot()))))
+    }
+    li = li + 1
+  }
+
+  if total_hoists == 0 { return (f, 0) }
+  let out_blocks = f.blocks.map(b => match g.blocks.get(b.label) { .Some(nb) => nb, .None => b })
+  (f.copy(blocks = out_blocks), total_hoists)
+}
