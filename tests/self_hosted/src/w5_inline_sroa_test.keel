@@ -1,0 +1,406 @@
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_inline as inl
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_sroa as sroa
+import package keel_compiler module ir.ir_text
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module build.opt_verify as ov_z3
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn w5_find_fn(v: iv.Verified, name: String) -> Result[ir.Func, String] / {} {
+  let fs = iv.program(v).functions
+  let mut i = 0
+  while i < fs.len {
+    if fs[i].name == name { return .Ok(fs[i]) }
+    i = i + 1
+  }
+  .Err("missing function ${name}")
+}
+
+fn w5_count_op(f: ir.Func, op: String) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => b.code.for_each(i => if ir_text.opcode(i.op) == op { n = n + 1 }))
+  n
+}
+
+fn w5_count_call(f: ir.Func, callee: String) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .CallDirect(name) if name == callee => { n = n + 1 },
+    _ => unit
+  }))
+  n
+}
+
+fn w5_eval(v: iv.Verified) -> Result[String, String] / {IO, Mut, Async} {
+  let res = await ir_eval.eval_program(v)
+  match res.result {
+    .Ok(val) => .Ok(ev.show_value(val)),
+    .Err(f) => .Err("eval trapped: ${f.primary}")
+  }
+}
+
+pub fn test_w5_inline_closure_wrapper_and_cell_promotion() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn repeat_n(n: Int, f: scoped fn(Int) -> Unit / {}) -> Unit / {} {",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    f(i)",
+    "    i = i + 1",
+    "  }",
+    "}",
+    "fn rotr(x: Int, n: Int) -> Int / {} = (x >>> n) | (x << (64 - n))",
+    "fn main() -> Int / {} {",
+    "  let mut acc = 0",
+    "  repeat_n(10, k => { acc = acc + k * 2 })",
+    "  let r = rotr(0x0123456789abcdef, 32)",
+    "  acc + (r & 255)",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("w5_inline_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (inlined, ist) = inl.run(iv.program(unopt))
+  let _ = match iv.validate_program(inlined) {
+    .Ok(v) => v, .Err(e) => return .Err("post-inline validate failed: ${e}")
+  }
+  if ist.st_wrappers_specialized < 1 {
+    return .Err("expected repeat_n wrapper specialization >= 1, got ${ist.st_wrappers_specialized}")
+  }
+  if ist.st_closures_inlined < 1 {
+    return .Err("expected single-use closure inlining >= 1, got ${ist.st_closures_inlined}")
+  }
+  if ist.st_helpers_inlined < 1 {
+    return .Err("expected small helper rotr inlining >= 1, got ${ist.st_helpers_inlined}")
+  }
+  if ist.st_cells_promoted < 1 {
+    return .Err("expected captured scalar Cell promotion >= 1, got ${ist.st_cells_promoted}")
+  }
+  let (opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let main_fn = w5_find_fn(opt, "main")?
+  if w5_count_op(main_fn, "call.indirect") != 0 || w5_count_op(main_fn, "cell.new") != 0 {
+    return .Err("expected main to have 0 call.indirect and 0 cell.new after inline+promote")
+  }
+  let got_unopt = await w5_eval(unopt)?
+  let got_opt = await w5_eval(opt)?
+  if got_unopt != got_opt || got_opt != "193" {
+    return .Err("eval parity mismatch: unopt=${got_unopt}, opt=${got_opt}, expected 193")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w5_inline_rejects_defer_recover_async_recursion() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn with_defer(log: MutList[Int]) -> Int / Mut {",
+    "  defer { log.push(99) }",
+    "  log.push(1)",
+    "  7",
+    "}",
+    "fn with_recover(x: Int) -> Int / {} {",
+    "  match recover { if x == 0 { panic(\"zero\") } else { x + 1 } } {",
+    "    .Ok(v) => v, .Err(_) => 42",
+    "  }",
+    "}",
+    "fn with_async(x: Int) -> Int / Async {",
+    "  let t = await async.spawn { x * 3 }",
+    "  match await t.join() { .Ok(v) => v, .Err(_) => 0 }",
+    "}",
+    "fn fact(n: Int) -> Int / {} = if n <= 1 { 1 } else { n * fact(n - 1) }",
+    "fn even(n: Int) -> Bool / {} = if n == 0 { true } else { odd(n - 1) }",
+    "fn odd(n: Int) -> Bool / {} = if n == 0 { false } else { even(n - 1) }",
+    "fn main() -> Int / {Mut, Async} {",
+    "  let log = MutList[Int].new()",
+    "  let a = with_defer(log)",
+    "  let b = with_recover(0) + with_recover(5)",
+    "  let c = await with_async(4)",
+    "  let d = fact(5) + (if even(6) { 1 } else { 0 })",
+    "  a + b + c + d + log[0] + log[1]",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("w5_reject_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let main_fn = w5_find_fn(opt, "main")?
+  if w5_count_call(main_fn, "with_defer") != 1 {
+    return .Err("with_defer must NOT be inlined")
+  }
+  if w5_count_call(main_fn, "with_recover") != 2 {
+    return .Err("with_recover must NOT be inlined")
+  }
+  if w5_count_call(main_fn, "with_async") != 1 {
+    return .Err("with_async must NOT be inlined")
+  }
+  if w5_count_call(main_fn, "fact") != 1 || w5_count_call(main_fn, "even") != 1 {
+    return .Err("recursive functions fact/even must NOT be inlined")
+  }
+  let got_unopt = await w5_eval(unopt)?
+  let got_opt = await w5_eval(opt)?
+  // 7 + (42 + 6) + 12 + (120 + 1) + 1 + 99 = 288
+  if got_unopt != got_opt || got_opt != "288" {
+    return .Err("reject test eval mismatch: unopt=${got_unopt}, opt=${got_opt}, expected 288")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w5_sroa_tuple_option_list_get_and_mutlist_pop() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn pop_pair(xs: MutList[Int], ys: MutList[Int]) -> (Int, Int) / Mut {",
+    "  let a = match xs.pop() { .Some(v) => v, .None => -10 }",
+    "  let b = match ys.pop() { .Some(v) => v, .None => -20 }",
+    "  (a, b)",
+    "}",
+    "fn escape_tuple(x: Int) -> (Int, Int) / {} = (x, x + 1)",
+    "fn escape_opt(xs: List[Int], i: Int) -> Option[Int] / {} = xs.get(i)",
+    "fn local_tuple_and_opt(flag: Bool, x: Int) -> Int / {} {",
+    "  let t = (x + 1, x * 2)",
+    "  let o: Option[Int] = if flag { .Some(t.0 + t.1) } else { .None }",
+    "  match o { .Some(v) => v, .None => 5 }",
+    "}",
+    "fn sum_list_get(xs: List[Int]) -> Int / {} {",
+    "  let mut s = 0",
+    "  let mut i = -1",
+    "  while i <= xs.len {",
+    "    match xs.get(i) { .Some(v) => s = s + v, .None => s = s + 1 }",
+    "    i = i + 1",
+    "  }",
+    "  s",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  let ys = MutList[Int].new()",
+    "  xs.push(10); xs.push(20); xs.push(30)",
+    "  ys.push(7)",
+    "  let (p1, q1) = pop_pair(xs, ys)",
+    "  // xs must have len 2 (pop executed EXACTLY ONCE), ys must have len 0",
+    "  let len_after_1 = xs.len * 100 + ys.len * 10",
+    "  // Second pop: xs pops 20 (len->1), ys is empty (None -> -20, len stays 0)",
+    "  let (p2, q2) = pop_pair(xs, ys)",
+    "  let len_after_2 = xs.len * 10 + ys.len",
+    "  let et = escape_tuple(3)",
+    "  let eo = match escape_opt([4, 5], 1) { .Some(v) => v, .None => 0 }",
+    "  let lo = local_tuple_and_opt(true, 4) + local_tuple_and_opt(false, 4)",
+    "  let sg = sum_list_get([10, 20, 30])",
+    "  p1 + q1 + len_after_1 + p2 + q2 + len_after_2 + et.0 + et.1 + eo + lo + sg",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("w5_sroa_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (inlined, _) = inl.run(iv.program(unopt))
+  let (sroa_p, sst) = sroa.run(inlined)
+  let _ = match iv.validate_program(sroa_p) {
+    .Ok(v) => v, .Err(e) => return .Err("post-sroa validate failed: ${e}")
+  }
+  if sst.st_tuples_eliminated < 1 {
+    return .Err("expected >= 1 tuple eliminated by SROA, got ${sst.st_tuples_eliminated}")
+  }
+  if sst.st_options_eliminated < 1 {
+    return .Err("expected >= 1 option eliminated by SROA, got ${sst.st_options_eliminated}")
+  }
+  if sst.st_list_gets_sroa < 1 {
+    return .Err("expected >= 1 List.get eliminated by SROA, got ${sst.st_list_gets_sroa}")
+  }
+  if sst.st_mutlist_pops_sroa < 2 {
+    return .Err("expected >= 2 MutList.pop SROA in pop_pair, got ${sst.st_mutlist_pops_sroa}")
+  }
+  let (opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let sg_fn = w5_find_fn(opt, "sum_list_get")?
+  if w5_count_op(sg_fn, "collection.get") != 0 {
+    return .Err("expected sum_list_get to have 0 collection.get after SROA")
+  }
+  let lto_fn = w5_find_fn(opt, "local_tuple_and_opt")?
+  if w5_count_op(lto_fn, "tuple.make") != 0 {
+    return .Err("expected local_tuple_and_opt to have 0 tuple.make after SROA")
+  }
+  let esc_t = w5_find_fn(opt, "escape_tuple")?
+  if w5_count_op(esc_t, "tuple.make") != 1 {
+    return .Err("escaping tuple in escape_tuple must be preserved")
+  }
+  let esc_o = w5_find_fn(opt, "escape_opt")?
+  if w5_count_op(esc_o, "collection.get") != 1 {
+    return .Err("escaping List.get in escape_opt must be preserved")
+  }
+  let got_unopt = await w5_eval(unopt)?
+  let got_opt = await w5_eval(opt)?
+  // p1=30, q1=7, len_after_1=200, p2=20, q2=-20, len_after_2=10, et=3+4=7, eo=5, lo=(5+8)+5=18, sg=1+10+20+30+1=62
+  // sum = 30+7+200+20-20+10+7+5+18+62 = 339
+  if got_unopt != got_opt || got_opt != "339" {
+    return .Err("sroa test eval mismatch: unopt=${got_unopt}, opt=${got_opt}, expected 339")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w5_scoped_mut_non_aliasing_and_single_pop_eval_order() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn with_buf(b: scoped mut List[Int], f: scoped fn(scoped mut List[Int]) -> Unit / {}) -> Unit / {} {",
+    "  f(b)",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let xs = List[Int].build { out =>",
+    "    with_buf(out, b => { b.push(11); b.push(22); b.push(33) })",
+    "  }",
+    "  let ml = MutList[Int].new()",
+    "  ml.push(xs[0]); ml.push(xs[1]); ml.push(xs[2])",
+    "  // Observe ml.len immediately AFTER pop() inside Some arm (must be 2, not 3!)",
+    "  let r1 = match ml.pop() { .Some(v) => v * 10 + ml.len, .None => -1 }",
+    "  let _ = ml.pop()",
+    "  let _ = ml.pop()",
+    "  // Empty pop must return None and never touch payload or panic",
+    "  let r2 = match ml.pop() { .Some(v) => v + 999, .None => 5 }",
+    "  r1 + r2",
+    "}"
+  ].join("\n")
+  let unopt = match ir_source.lower("w5_scoped_order_test.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let got_unopt = await w5_eval(unopt)?
+  let got_opt = await w5_eval(opt)?
+  // r1 = 33 * 10 + 2 = 332, r2 = 5 => 337
+  if got_unopt != got_opt || got_opt != "337" {
+    return .Err("scoped/order eval mismatch: unopt=${got_unopt}, opt=${got_opt}, expected 337")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w5_judge_r1_regressions() -> Result[Unit, String] / {IO, Mut, Async} {
+  let sp = diag.no_span()
+  // R1 #4: 3-way SwitchTag (Some + None + separate fallback) on List.get prunes unreachable fallback cleanly.
+  let sw_fn = ir.Func("sw_get", [], [.TList(.TInt), .TInt], .TInt, .None, [], 0, [
+    ir.Block(0, [(0, .TList(.TInt)), (1, .TInt)], [
+      ir.Instr(2, .TOption(.TInt), .CollectionOp("get"), [0, 1], sp)
+    ], .SwitchTag(2, [("Some", ir.Edge(1, [])), ("None", ir.Edge(2, []))], ir.Edge(3, []))),
+    ir.Block(1, [], [ir.Instr(3, .TInt, .Payload(0), [2], sp)], .Return(3)),
+    ir.Block(2, [], [ir.Instr(4, .TInt, .Lit(.LInt(-1)), [], sp)], .Return(4)),
+    ir.Block(3, [], [ir.Instr(5, .TInt, .Lit(.LInt(-99)), [], sp)], .Return(5))
+  ], false)
+  let sw_main = ir.Func("main", [], [], .TInt, .None, [], 0, [
+    ir.Block(0, [], [
+      ir.Instr(0, .TInt, .Lit(.LInt(42)), [], sp),
+      ir.Instr(1, .TList(.TInt), .ListMake, [0], sp),
+      ir.Instr(2, .TInt, .Lit(.LInt(0)), [], sp),
+      ir.Instr(3, .TInt, .CallDirect("sw_get"), [1, 2], sp)
+    ], .Return(3))
+  ], false)
+  let sw_unopt = match iv.validate_program(ir.Program([], [], [sw_fn, sw_main], "main", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("R1#4 validate unopt failed: ${e}")
+  }
+  let (sw_sroa, sw_st) = sroa.run(iv.program(sw_unopt))
+  let sw_ver = match iv.validate_program(sw_sroa) {
+    .Ok(v) => v, .Err(e) => return .Err("R1#4 validate post-sroa failed: ${e}")
+  }
+  if sw_st.st_list_gets_sroa != 1 { return .Err("R1#4 expected 1 List.get SROA, got ${sw_st.st_list_gets_sroa}") }
+  if (await w5_eval(sw_ver)?) != "42" { return .Err("R1#4 eval mismatch") }
+
+  // R1 #5: `!c` trampoline block whose negated bool is used downstream (Return(ni.dst)) must NOT be bypassed.
+  let neg_fn = ir.Func("neg_use", [], [.TList(.TInt), .TInt], .TBool, .None, [], 0, [
+    ir.Block(0, [(0, .TList(.TInt)), (1, .TInt)], [
+      ir.Instr(2, .TOption(.TInt), .CollectionOp("get"), [0, 1], sp),
+      ir.Instr(3, .TBool, .TagIs("Some"), [2], sp)
+    ], .Branch(3, ir.Edge(1, []), ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(4, .TBool, .Lit(.LBool(false)), [], sp)], .Return(4)),
+    ir.Block(2, [], [ir.Instr(5, .TBool, .TagIs("None"), [2], sp)], .Branch(5, ir.Edge(3, []), ir.Edge(4, []))),
+    ir.Block(3, [], [], .Return(5)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  let neg_main = ir.Func("main", [], [], .TBool, .None, [], 0, [
+    ir.Block(0, [], [
+      ir.Instr(0, .TList(.TInt), .ListMake, [], sp),
+      ir.Instr(1, .TInt, .Lit(.LInt(0)), [], sp),
+      ir.Instr(2, .TBool, .CallDirect("neg_use"), [0, 1], sp)
+    ], .Return(2))
+  ], false)
+  let neg_unopt = match iv.validate_program(ir.Program([], [], [neg_fn, neg_main], "main", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("R1#5 validate unopt failed: ${e}")
+  }
+  let (neg_sroa, neg_st) = sroa.run(iv.program(neg_unopt))
+  let neg_ver = match iv.validate_program(neg_sroa) {
+    .Ok(v) => v, .Err(e) => return .Err("R1#5 validate post-sroa failed: ${e}")
+  }
+  if neg_st.st_list_gets_sroa != 1 { return .Err("R1#5 expected 1 List.get SROA, got ${neg_st.st_list_gets_sroa}") }
+  if (await w5_eval(neg_ver)?) != "true" { return .Err("R1#5 eval mismatch") }
+
+  // R1 #7: Callees containing ChannelOp("new"|"close") or TaskOp("cancel") must NOT be inlined.
+  let chan_src = [
+    "fn mk_ch(x: Int) -> Channel[Int] / {} { let _ = x; Channel[Int].new() }",
+    "fn close_ch(ch: Channel[Int]) -> Unit / Mut { ch.close() }",
+    "fn cancel_task(t: Task[Int]) -> Unit / Mut { t.cancel() }",
+    "fn main() -> Int / {Async, Mut} {",
+    "  let ch = mk_ch(1)",
+    "  close_ch(ch)",
+    "  let t = await async.spawn { 7 }",
+    "  cancel_task(t)",
+    "  let _ = await t.join()",
+    "  1",
+    "}"
+  ].join("\n")
+  let ch_unopt = match ir_source.lower("w5_r1_chan_task.keel", chan_src) {
+    .Ok(v) => v, .Err(e) => return .Err("R1#7 lower failed: ${e}")
+  }
+  let (ch_opt, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), ch_unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("R1#7 opt failed: ${e}")
+  }
+  let ch_main = w5_find_fn(ch_opt, "main")?
+  if w5_count_call(ch_main, "mk_ch") != 1 || w5_count_call(ch_main, "close_ch") != 1 || w5_count_call(ch_main, "cancel_task") != 1 {
+    return .Err("R1#7 ChannelOp/TaskOp callees must NOT be inlined")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w5_judge_r2_smt_unreachable_soundness() -> Result[Unit, String] / {IO, Mut} {
+  let req_z3 = match io.get_env("KEEL_REQUIRE_Z3") { .Ok(.Some("1")) => true, _ => false }
+  let z3 = match ov_z3.find_z3() {
+    .Ok(p) => p,
+    .Err(e) => if req_z3 { return .Err("KEEL_REQUIRE_Z3=1 but ${e}") } else { return .Ok(unit) }
+  }
+  let sp = diag.no_span()
+  let id_fn = ir.Func("id_int", [], [.TInt], .TInt, .None, [], 0, [
+    ir.Block(0, [(0, .TInt)], [], .Return(0))
+  ], false)
+  let src_f = ir.Func("target", [], [.TInt], .TInt, .None, [], 0, [
+    ir.Block(0, [(0, .TInt)], [
+      ir.Instr(1, .TInt, .CallDirect("id_int"), [0], sp)
+    ], .Unreachable)
+  ], false)
+  let dst_f = ir.Func("target", [], [.TInt], .TInt, .None, [], 0, [
+    ir.Block(0, [(0, .TInt)], [
+      ir.Instr(1, .TInt, .Lit(.LInt(0)), [], sp)
+    ], .Return(1))
+  ], false)
+  let src_v = match iv.validate_program(ir.Program([], [], [id_fn, src_f], "target", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("R2#1 src validate failed: ${e}")
+  }
+  let dst_v = match iv.validate_program(ir.Program([], [], [id_fn, dst_f], "target", .EvalMode, .None)) {
+    .Ok(v) => v, .Err(e) => return .Err("R2#1 dst validate failed: ${e}")
+  }
+  let res = match ov_z3.verify_program(z3, src_v, dst_v, 15, 8, true) {
+    .Ok(rs) => rs, .Err(e) => return .Err("R2#1 Z3 verify failed: ${e}")
+  }
+  let mut saw_sat = false
+  let mut i = 0
+  while i < res.len {
+    if res[i].fr_func == "target" {
+      match res[i].fr_status {
+        .Sat(_) => { saw_sat = true },
+        .Unsat => return .Err("R2#1 UNSOUND: Unreachable after inlined identity helper proved equivalent to return 0!"),
+        .Unknown(u) => return .Err("R2#1 expected Sat, got Unknown: ${u}"),
+        .Skipped(s) => return .Err("R2#1 expected Sat, got Skipped: ${s}")
+      }
+    }
+    i = i + 1
+  }
+  if !saw_sat { return .Err("R2#1 missing Sat result for target") }
+  .Ok(unit)
+}

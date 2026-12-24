@@ -1,0 +1,680 @@
+package keel_self_hosted_tests version "1.0.0"
+module w5_ir_passes_test
+
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_licm as licm
+import package keel_compiler module ir.ir_opt as ir_opt
+import package keel_compiler module ir.ir_ranges as ranges
+import package keel_compiler module ir.ir_smt_induct as smt_induct
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module build.opt_verify as ov_z3
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn require_z3() -> Result[Option[String], String] / IO {
+  let req = match io.get_env("KEEL_REQUIRE_Z3") { .Ok(.Some("1")) => true, _ => false }
+  match ov_z3.find_z3() {
+    .Ok(p) => .Ok(.Some(p)),
+    .Err(e) => if req { .Err("KEEL_REQUIRE_Z3=1 but ${e}") } else { .Ok(.None) }
+  }
+}
+
+fn find_func(v: iv.Verified, name: String) -> Result[ir.Func, String] / {} {
+  let p = iv.program(v)
+  let mut i = 0
+  while i < p.functions.len {
+    if p.functions[i].name == name { return .Ok(p.functions[i]) }
+    i = i + 1
+  }
+  .Err("function ${name} not found")
+}
+
+fn count_op(f: ir.Func, target: ir.Opcode) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => b.code.for_each(i => if i.op == target { n = n + 1 }))
+  n
+}
+
+fn block_has_op(b: ir.Block, target: ir.Opcode) -> Bool / {} {
+  let mut j = 0
+  while j < b.code.len {
+    if b.code[j].op == target { return true }
+    j = j + 1
+  }
+  false
+}
+
+fn eval_str(v: iv.Verified) -> Result[String, String] / {IO, Mut, Async} {
+  let o = await ir_eval.eval_program(v)
+  match o.result {
+    .Ok(x) => .Ok(ev.show_value(x)),
+    .Err(f) => .Err("panic:${f.primary}")
+  }
+}
+
+pub fn test_mut_gvn_flushes_across_barriers() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    class Box(mut x: Int, tag: Int)
+    fn bump_box(b: Box) -> Unit / Mut {
+      b.x = b.x + 10
+    }
+    fn field_barrier(b: Box) -> Int / Mut {
+      let a1 = b.x
+      let a2 = b.x
+      b.x = 77
+      let c1 = b.x
+      bump_box(b)
+      let d1 = b.x
+      a1 + a2 + c1 + d1
+    }
+    fn coll_barrier(xs: MutList[Int]) -> Int / Mut {
+      let a = xs[0]
+      xs.set(0, 99)
+      let b = xs[0]
+      a + b
+    }
+    fn cell_and_defer(log: MutList[Int]) -> Int / Mut {
+      let mut v = 5
+      let a = v + v
+      v = 20
+      let b = v
+      let r = recover {
+        defer { log.push(1) }
+        let k = (20 + 22) * 1
+        if k > 0 { panic("boom") } else { 0 }
+      }
+      let extra = match r { .Ok(x) => x, .Err(_) => 3 }
+      a + b + extra
+    }
+    fn main() -> Int / Mut {
+      let b = Box(1, 2)
+      let r1 = field_barrier(b)
+      let xs = MutList[Int].new()
+      xs.push(11)
+      let r2 = coll_barrier(xs)
+      let log = MutList[Int].new()
+      let r3 = cell_and_defer(log)
+      r1 + r2 + r3 + log.len * 1000
+    }
+  """
+  let unopt = ir_source.lower("mut_barriers.keel", src)?
+  let (opt_v, st) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if st.st_mut_opts < 1 {
+    return .Err("expected / Mut optimizer to record >= 1 optimization, got ${st.st_mut_opts}")
+  }
+  // Expected: field_barrier = 1 + 1 + 77 + 87 = 166; coll_barrier = 11 + 99 = 110;
+  // cell_and_defer = 10 + 20 + 3 = 33, log.len = 1 -> 1000; total = 1309.
+  let e_unopt = (await eval_str(unopt))?
+  let e_opt = (await eval_str(opt_v))?
+  if e_unopt != "1309" || e_opt != "1309" {
+    return .Err("barrier parity mismatch: unopt=${e_unopt}, opt=${e_opt}")
+  }
+  // Ensure `field_barrier` keeps 3 distinct `field.get x` (a1/a2 GVN'd to 1, plus c1 after FieldSet, plus d1 after CallDirect).
+  let fb = find_func(opt_v, "field_barrier")?
+  let gets = count_op(fb, .FieldGet("x"))
+  if gets < 3 {
+    return .Err("stale FieldGet reuse across FieldSet/CallDirect: expected >= 3 field.get x, got ${gets}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_mut_preserves_float_and_panics() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    fn neg_zero_bits() -> Int / Mut {
+      let mut z = -0.0
+      z = -(-z)
+      z.to_bits()
+    }
+    fn min_rem_neg1() -> Int / Mut {
+      let mut m = -9223372036854775807 - 1
+      m % -1
+    }
+    fn overflow_not_dropped() -> Int / Mut {
+      let _dead = 9223372036854775807 + 1
+      0
+    }
+    fn main() -> Int / Mut {
+      let b = neg_zero_bits()
+      let r = min_rem_neg1()
+      let p = match recover { overflow_not_dropped() } { .Ok(_) => 0, .Err(_) => 1 }
+      (if b == -9223372036854775807 - 1 { 10 } else { 0 }) + r + p
+    }
+  """
+  let unopt = ir_source.lower("mut_semantics.keel", src)?
+  let (opt_v, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  let e1 = (await eval_str(unopt))?
+  let e2 = (await eval_str(opt_v))?
+  if e1 != "11" || e2 != "11" {
+    return .Err("mut float/panic semantics mismatch: unopt=${e1}, opt=${e2}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_licm_hoists_safe_and_blocks_panicking_zero_trip() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    const MASK: Int = 255
+    fn hoist_len_and_const(bs: Bytes) -> Int / {} {
+      let mut acc = 0
+      let mut i = 0
+      while i < bs.len {
+        let m = MASK
+        acc = acc.wrapping_add(bs.byte_at(i) & m)
+        i = i + 1
+      }
+      acc
+    }
+    fn zero_trip_panic(n: Int, d: Int) -> Int / {} {
+      let mut acc = 0
+      let mut i = 0
+      while i < n {
+        acc = acc.wrapping_add(100 / d)
+        i = i + 1
+      }
+      acc
+    }
+    fn zero_trip_shift(n: Int, s: Int) -> Int / Mut {
+      let mut acc = 0
+      let mut i = 0
+      while i < n {
+        acc = acc.wrapping_add(1 << s)
+        i = i + 1
+      }
+      acc
+    }
+    fn main() -> Int / Mut {
+      let r1 = hoist_len_and_const(b"abc")
+      let r2 = zero_trip_panic(0, 0)
+      let r3 = zero_trip_shift(0, 64)
+      let p1 = match recover { zero_trip_panic(1, 0) } { .Ok(_) => 0, .Err(_) => 1 }
+      let p2 = match recover { zero_trip_shift(1, 64) } { .Ok(_) => 0, .Err(_) => 1 }
+      r1 + r2 + r3 + p1 * 1000 + p2 * 10000
+    }
+  """
+  let unopt = ir_source.lower("licm_zero_trip.keel", src)?
+  let (opt_v, st) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if st.st_licm_hoists < 2 {
+    return .Err("expected >= 2 LICM hoists (bs.len and MASK), got ${st.st_licm_hoists}")
+  }
+  // Verify entry block of zero_trip_panic / zero_trip_shift does NOT contain `/` or `<<`!
+  let fp = find_func(opt_v, "zero_trip_panic")?
+  let fs = find_func(opt_v, "zero_trip_shift")?
+  if block_has_op(fp.blocks[0], .Binary("/")) {
+    return .Err("LICM unsoundly hoisted panicking `/` into zero-trip preheader!")
+  }
+  if block_has_op(fs.blocks[0], .Binary("<<")) {
+    return .Err("LICM unsoundly hoisted panicking `<<` into zero-trip preheader!")
+  }
+  // Verify entry block of hoist_len_and_const DOES contain hoisted `field.get len` and `const.get MASK`!
+  let fh = find_func(opt_v, "hoist_len_and_const")?
+  if !block_has_op(fh.blocks[0], .FieldGet("len")) {
+    return .Err("expected LICM to hoist bs.len into preheader")
+  }
+  if !block_has_op(fh.blocks[0], .ConstGet("MASK")) {
+    return .Err("expected LICM to hoist const.get MASK into preheader")
+  }
+  // Expected: 97+98+99 = 294, +0 +0 +1000 +10000 = 11294
+  let e1 = (await eval_str(unopt))?
+  let e2 = (await eval_str(opt_v))?
+  if e1 != "11294" || e2 != "11294" {
+    return .Err("LICM eval parity mismatch: unopt=${e1}, opt=${e2}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_canonical_iv_wrapping_add_and_bounds_hints() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    fn sum_bytes(bs: Bytes) -> Int / {} {
+      let mut acc = 0
+      let mut i = 0
+      while i < bs.len {
+        acc = acc.wrapping_add(bs.byte_at(i))
+        i = i + 1
+      }
+      acc
+    }
+    fn non_proven_le(limit: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 0
+      while i <= limit {
+        acc = acc.wrapping_add(i)
+        i = i + 1
+      }
+      acc
+    }
+    fn non_proven_neg(n: Int) -> Int / {} {
+      let mut i = -5
+      let mut acc = 0
+      while i < n {
+        acc = acc.wrapping_add(i)
+        i = i + 1
+      }
+      acc
+    }
+    fn mut_loop_and_guard(a: MutList[Int], mid: Int, right: Int) -> Int / Mut {
+      let mut p = 0
+      let mut q = 0
+      let mut s = 0
+      while p < mid && q < right {
+        s = s.wrapping_add(a[p])
+        p = p + 1
+        q = q + 1
+      }
+      s
+    }
+    fn main() -> Int / Mut {
+      let xs = MutList[Int].new()
+      xs.push(10); xs.push(20); xs.push(30)
+      sum_bytes(b"AB") + non_proven_le(3) + non_proven_neg(2) + mut_loop_and_guard(xs, 3, 2)
+    }
+  """
+  let unopt = ir_source.lower("iv_ranges.keel", src)?
+  let (opt_v, st) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if st.st_iv_wrapping_rewrites < 3 {
+    return .Err("expected >= 3 IV wrapping_add rewrites, got ${st.st_iv_wrapping_rewrites}")
+  }
+  // `sum_bytes`: `i + 1` MUST be rewritten to `wrapping_add` (0 checked `+` remaining).
+  let f_sum = find_func(opt_v, "sum_bytes")?
+  if count_op(f_sum, .Binary("+")) != 0 {
+    return .Err("sum_bytes should have 0 checked `+` after IV rewrite")
+  }
+  if count_op(f_sum, .IntOp("wrapping_add")) < 2 {
+    return .Err("sum_bytes should have wrapping_add for canonical IV")
+  }
+  // Bounds hint helper must find the in-bounds `byte_at` while keeping it checked in IR.
+  let ba = ranges.analyze_bounds_hints(f_sum)
+  if ba.ba_ivs.len != 1 || ba.ba_in_bounds.len != 1 {
+    return .Err("expected 1 IV and 1 InBoundsHint in sum_bytes, got ivs=${ba.ba_ivs.len} hints=${ba.ba_in_bounds.len}")
+  }
+  if count_op(f_sum, .StringOp("byte_at")) != 1 {
+    return .Err("byte_at must remain checked in IR")
+  }
+  // `non_proven_le` and `non_proven_neg` MUST keep checked `+`!
+  let f_le = find_func(opt_v, "non_proven_le")?
+  if count_op(f_le, .Binary("+")) != 1 {
+    return .Err("non_proven_le (i <= unknown limit) must keep checked `+`!")
+  }
+  let f_neg = find_func(opt_v, "non_proven_neg")?
+  if count_op(f_neg, .Binary("+")) != 1 {
+    return .Err("non_proven_neg (i starts at -5) must keep checked `+`!")
+  }
+  // `mut_loop_and_guard` (`p < mid && q < right`): both `p + 1` and `q + 1` rewritten!
+  let f_mut = find_func(opt_v, "mut_loop_and_guard")?
+  if count_op(f_mut, .Binary("+")) != 0 {
+    return .Err("mut_loop_and_guard should rewrite both p+1 and q+1 to wrapping_add")
+  }
+  // Determinism check (INV-017 / INV-048).
+  let (opt_v2, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if iv.digest(opt_v) != iv.digest(opt_v2) {
+    return .Err("optimizer output is not deterministic")
+  }
+  let e1 = (await eval_str(unopt))?
+  let e2 = (await eval_str(opt_v))?
+  if e1 != e2 {
+    return .Err("IV eval parity mismatch: unopt=${e1}, opt=${e2}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_smt_induct_soundness_and_fail_closed() -> Result[Unit, String] / {IO, Mut} {
+  let z3 = match require_z3()? { .Some(p) => p, .None => return .Ok(unit) }
+  let src = """
+    fn dag_fn(x: Int) -> Int / {} = x + 0
+    fn mut_fn(xs: MutList[Int]) -> Int / Mut { xs.push(1); xs.len }
+    fn canon_loop(n: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 0
+      while i < n {
+        acc = acc.wrapping_add(i)
+        i = i + 1
+      }
+      acc
+    }
+    fn trap_loop(n: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 9223372036854775797
+      while i < n {
+        acc = acc + 1
+        i = i + 1
+      }
+      acc
+    }
+    fn complex_loop(n: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 0
+      while i < n {
+        if (i & 1) == 0 { acc = acc.wrapping_add(i) } else { acc = acc.wrapping_sub(i) }
+        i = i + 1
+      }
+      acc
+    }
+    fn main() -> Int / {} = dag_fn(1) + canon_loop(5) + trap_loop(2) + complex_loop(4)
+  """
+  let unopt = ir_source.lower("induct_test.keel", src)?
+  let (opt_v, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  let p_src = iv.program(unopt)
+
+  // 1. / Mut -> Skipped("mut_unsupported")
+  let f_mut_s = find_func(unopt, "mut_fn")?
+  let f_mut_d = find_func(opt_v, "mut_fn")?
+  let pr_mut = smt_induct.emit_func(p_src.schemas, f_mut_s, f_mut_d)
+  match pr_mut.kind {
+    .Skipped("mut_unsupported") => unit,
+    _ => return .Err("expected Skipped(mut_unsupported), got ${smt_induct.kind_to_string(pr_mut.kind)}")
+  }
+
+  // 2. Acyclic DAG -> DagExact + Z3 UNSAT
+  let f_dag_s = find_func(unopt, "dag_fn")?
+  let f_dag_d = find_func(opt_v, "dag_fn")?
+  let pr_dag = smt_induct.emit_func(p_src.schemas, f_dag_s, f_dag_d)
+  match (pr_dag.kind, pr_dag.obligation) {
+    (.DagExact, .Some(ob)) => {
+      let res = ov_z3.verify_obligation(z3, ob, 15)?
+      match res.fr_status { .Unsat => unit, _ => return .Err("expected DagExact UNSAT") }
+    },
+    _ => return .Err("expected DagExact with obligation for dag_fn")
+  }
+
+  // 3. Canonical single-loop IV rewrite -> LoopInductiveExact + Z3 UNSAT (unbounded proof!)
+  let f_can_s = find_func(unopt, "canon_loop")?
+  let f_can_d = find_func(opt_v, "canon_loop")?
+  let pr_can = smt_induct.emit_func(p_src.schemas, f_can_s, f_can_d)
+  match (pr_can.kind, pr_can.obligation) {
+    (.LoopInductiveExact, .Some(ob)) => {
+      let res = ov_z3.verify_obligation(z3, ob, 15)?
+      match res.fr_status {
+        .Unsat => unit,
+        .Sat(m) => return .Err("canon_loop inductive proof unexpectedly SAT: ${m}"),
+        .Unknown(r) => return .Err("canon_loop inductive proof UNKNOWN: ${r}"),
+        .Skipped(r) => return .Err("canon_loop inductive proof SKIPPED: ${r}")
+      }
+    },
+    _ => return .Err("expected LoopInductiveExact for canon_loop, got ${smt_induct.kind_to_string(pr_can.kind)}")
+  }
+
+  // 4. Unsound bounded-loop trap: forge `acc + 1` -> `acc.wrapping_add(1)` -> Z3 MUST return SAT!
+  let f_trap_s = find_func(unopt, "trap_loop")?
+  let mut forged_first = false
+  let forged_blocks = f_trap_s.blocks.map(b => b.copy(code = b.code.map(ins => {
+    if !forged_first && ins.op == ir.Opcode.Binary("+") {
+      forged_first = true
+      ins.copy(op = .IntOp("wrapping_add"))
+    } else {
+      ins
+    }
+  })))
+  let f_trap_forged = f_trap_s.copy(blocks = forged_blocks)
+  let pr_trap = smt_induct.emit_func(p_src.schemas, f_trap_s, f_trap_forged)
+  match (pr_trap.kind, pr_trap.obligation) {
+    (.LoopInductiveExact, .Some(ob)) => {
+      let res = ov_z3.verify_obligation(z3, ob, 15)?
+      match res.fr_status {
+        .Sat(_) => unit,
+        _ => return .Err("FAIL: inductive verifier did NOT catch unsound acc+1 -> wrapping_add trap!")
+      }
+    },
+    _ => return .Err("expected LoopInductiveExact obligation for trap_loop")
+  }
+
+  // 5. Multi-block loop -> fail closed as Skipped("bounded_only") with .None obligation!
+  let f_cmp_s = find_func(unopt, "complex_loop")?
+  let f_cmp_d = find_func(opt_v, "complex_loop")?
+  let pr_cmp = smt_induct.emit_func(p_src.schemas, f_cmp_s, f_cmp_d)
+  match (pr_cmp.kind, pr_cmp.obligation) {
+    (.Skipped("bounded_only"), .None) => unit,
+    _ => return .Err("complex_loop must fail closed as Skipped(bounded_only), got ${smt_induct.kind_to_string(pr_cmp.kind)}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_judge_r1_soundness_counterexamples() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    record FakeLen(len: Int)
+    fn pre_guard_inc(limit: Int) -> Int / {} {
+      let mut i = 9223372036854775807
+      let mut running = true
+      while running {
+        let next = i + 1
+        if i < limit {
+          i = next
+        } else {
+          running = false
+        }
+      }
+      i
+    }
+    fn custom_record_len(r: FakeLen, n: Int) -> Int / {} {
+      let mut i = r.len
+      let mut acc = 0
+      while i < n {
+        acc = acc.wrapping_add(i)
+        i = i + 1
+      }
+      acc
+    }
+    fn mutlist_pop_before_loop(xs: MutList[Int]) -> Int / Mut {
+      let n = xs.len
+      ignore(xs.pop())
+      let mut i = 0
+      let mut s = 0
+      while i < n {
+        s = s.wrapping_add(xs[i])
+        i = i + 1
+      }
+      s
+    }
+    fn dead_desc_range_pure() -> Int / {} {
+      let _dead = (5..<2).len
+      42
+    }
+    fn dead_desc_range_mut(xs: MutList[Int]) -> Int / Mut {
+      xs.push(1)
+      let _dead = (5..<2).len
+      xs.len
+    }
+    fn zero_trip_desc_range(n: Int) -> Int / {} {
+      let mut i = 0
+      let mut acc = 0
+      while i < n {
+        acc = acc.wrapping_add((5..<2).len)
+        i = i + 1
+      }
+      acc
+    }
+    fn unrelated_closure_kept(xs: MutList[Int]) -> Int / Mut {
+      let used_fn: fn(Int) -> Int / {} = x => x + 1
+      let _unused_fn: fn(Int) -> Int / {} = y => y + 2
+      xs.push(used_fn(10))
+      xs.len
+    }
+    fn main() -> Int / Mut {
+      let p1 = match recover { pre_guard_inc(0) } { .Ok(_) => 0, .Err(_) => 1 }
+      let p2 = match recover { dead_desc_range_pure() } { .Ok(_) => 0, .Err(_) => 1 }
+      let xs = MutList[Int].new()
+      let p3 = match recover { dead_desc_range_mut(xs) } { .Ok(_) => 0, .Err(_) => 1 }
+      let z0 = zero_trip_desc_range(0)
+      let p4 = match recover { zero_trip_desc_range(1) } { .Ok(_) => 0, .Err(_) => 1 }
+      let c1 = custom_record_len(FakeLen(-1), 2)
+      let u1 = unrelated_closure_kept(MutList[Int].new())
+      p1 * 10000 + p2 * 1000 + p3 * 100 + p4 * 10 + z0 + u1 + (if c1 == 0 { 1 } else { 0 })
+    }
+  """
+  let unopt = ir_source.lower("judge_r1.keel", src)?
+  let (opt_v, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+
+  // 1. `pre_guard_inc`: `next = i + 1` before `if i < limit` MUST stay checked `+`.
+  let f_pre = find_func(opt_v, "pre_guard_inc")?
+  if count_op(f_pre, .Binary("+")) != 1 {
+    return .Err("Bug 1 FAIL: pre_guard_inc rewrote unguarded `next = i + 1`!")
+  }
+
+  // 2. `custom_record_len`: custom record `FakeLen(len = -1)` MUST NOT be treated as non-negative.
+  let f_rec = find_func(opt_v, "custom_record_len")?
+  if count_op(f_rec, .Binary("+")) != 1 {
+    return .Err("Bug 3 FAIL: custom_record_len treated FakeLen.len as non-negative!")
+  }
+  let ba_rec = ranges.analyze_bounds_hints(f_rec)
+  if ba_rec.ba_ivs.len != 0 || ba_rec.ba_in_bounds.len != 0 {
+    return .Err("Bug 3 FAIL: FakeLen.len produced IV/bounds hint!")
+  }
+
+  // 3. `mutlist_pop_before_loop`: `TMutList` MUST NOT receive bounds hints.
+  let f_ml = find_func(opt_v, "mutlist_pop_before_loop")?
+  let ba_ml = ranges.analyze_bounds_hints(f_ml)
+  if ba_ml.ba_in_bounds.len != 0 {
+    return .Err("Bug 4 FAIL: TMutList received bounds hint (${ba_ml.ba_in_bounds.len})!")
+  }
+
+  // 4. Dead `(5..<2).len` MUST NOT be dropped by DCE (pure or Mut) and MUST NOT be hoisted by LICM.
+  let f_rp = find_func(opt_v, "dead_desc_range_pure")?
+  let f_rm = find_func(opt_v, "dead_desc_range_mut")?
+  if count_op(f_rp, .FieldGet("len")) != 1 {
+    return .Err("Bug 5 FAIL: pure DCE dropped dead (5..<2).len!")
+  }
+  if count_op(f_rm, .FieldGet("len")) < 2 {
+    return .Err("Bug 5 FAIL: / Mut DCE dropped dead (5..<2).len!")
+  }
+  let f_zr = find_func(opt_v, "zero_trip_desc_range")?
+  if block_has_op(f_zr.blocks[0], .FieldGet("len")) {
+    return .Err("Bug 6 FAIL: LICM hoisted (5..<2).len into zero-trip preheader!")
+  }
+
+  // 5. `unrelated_closure_kept`: devirtualizing `used_fn` must NOT drop unrelated `_unused_fn`.
+  let f_cl = find_func(opt_v, "unrelated_closure_kept")?
+  let mut closures_left = 0
+  f_cl.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .ClosureMake(_) => { closures_left = closures_left + 1 },
+    _ => unit
+  }))
+  if closures_left != 1 {
+    return .Err("Bug 7 FAIL: expected exactly 1 unrelated ClosureMake preserved, got ${closures_left}")
+  }
+
+  // 6. `ir_smt_induct` MUST return Skipped("unsupported_range_len") on TRange.len!
+  let p_src = iv.program(unopt)
+  let f_rp_src = find_func(unopt, "dead_desc_range_pure")?
+  let pr_range = smt_induct.emit_func(p_src.schemas, f_rp_src, f_rp)
+  match (pr_range.kind, pr_range.obligation) {
+    (.Skipped("unsupported_range_len"), .None) => unit,
+    _ => return .Err("Bug 8 FAIL: expected Skipped(unsupported_range_len), got ${smt_induct.kind_to_string(pr_range.kind)}")
+  }
+
+  // 7. Runtime eval parity: p1=1, p2=1, p3=1, p4=1, z0=0, u1=1, c1=(-1+0+1)=0 => 11112.
+  let e1 = (await eval_str(unopt))?
+  let e2 = (await eval_str(opt_v))?
+  if e1 != "11112" || e2 != "11112" {
+    return .Err("Judge R1 eval parity mismatch: unopt=${e1}, opt=${e2}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_judge_r2_recover_stale_bool_and_cellset_unit() -> Result[Unit, String] / {IO, Mut, Async} {
+  // 1. RecoverEnter inside loop: increment i, panic inside recover, read bs.byte_at(i) in recovery path!
+  let rec_src = """
+    fn recover_in_loop(bs: Bytes) -> Int / {} {
+      let mut i = 0
+      let mut acc = 0
+      while i < bs.len {
+        let r = recover {
+          i = i + 1
+          panic("trip")
+        }
+        match r {
+          .Ok(_) => unit,
+          .Err(_) => {
+            if i < bs.len { acc = acc.wrapping_add(bs.byte_at(i)) }
+          }
+        }
+      }
+      acc
+    }
+    fn main() -> Int / {} = recover_in_loop(b"ab")
+  """
+  let unopt_rec = ir_source.lower("judge_r2_rec.keel", rec_src)?
+  let (opt_rec, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt_rec)?
+  let f_rec = find_func(opt_rec, "recover_in_loop")?
+  let ba_rec = ranges.analyze_bounds_hints(f_rec)
+  if ba_rec.ba_ivs.len != 0 || ba_rec.ba_in_bounds.len != 0 {
+    return .Err("Judge R2-1 FAIL: loop with RecoverEnter must not emit cell-IV or bounds hints")
+  }
+  if count_op(f_rec, .Binary("+")) != 1 {
+    return .Err("Judge R2-1 FAIL: loop with RecoverEnter rewrote checked `+`")
+  }
+  let e1 = (await eval_str(unopt_rec))?
+  let e2 = (await eval_str(opt_rec))?
+  if e1 != "98" || e2 != "98" {
+    return .Err("Judge R2-1 eval parity mismatch: unopt=${e1}, opt=${e2}")
+  }
+
+  // 2. R1 P0-2 dedicated negative test: loop-carried Boolean block param on loop header
+  //    (stale guard from previous iteration must NEVER prove current iteration's `i + 1` safe!).
+  let sp = diag.no_span()
+  let stale_fn = ir.Func(
+    "stale_bool_guard", [], [.TInt], .TInt, .Some([]), [], 0,
+    [
+      ir.Block(0, [(0, .TInt)], [
+        ir.Instr(1, .TInt, .Lit(.LInt(0)), [], sp),
+        ir.Instr(2, .TBool, .Lit(.LBool(false)), [], sp)
+      ], .Goto(ir.Edge(1, [1, 2]))),
+      ir.Block(1, [(3, .TInt), (4, .TBool)], [], .Branch(4, ir.Edge(2, []), ir.Edge(3, []))),
+      ir.Block(2, [], [
+        ir.Instr(5, .TInt, .Lit(.LInt(1)), [], sp),
+        ir.Instr(6, .TInt, .Binary("+"), [3, 5], sp),
+        ir.Instr(7, .TBool, .Binary("<"), [3, 0], sp)
+      ], .Goto(ir.Edge(1, [6, 7]))),
+      ir.Block(3, [], [], .Return(3))
+    ],
+    false
+  )
+  let (stale_after, rw_count) = ranges.rewrite_canonical_ivs(stale_fn)
+  let ba_stale = ranges.analyze_bounds_hints(stale_fn)
+  if rw_count != 0 || ba_stale.ba_ivs.len != 0 || count_op(stale_after, .Binary("+")) != 1 {
+    return .Err("Judge R2/R1-P0-2 FAIL: stale loop-carried bool guard rewrote `i + 1` (rw=${rw_count})")
+  }
+
+  // 3. Judge R2-2: canonical loop referencing CellSet's TUnit dst must not panic in ir_smt_induct.
+  let unit_loop = ir.Func(
+    "cellset_unit_use", [], [.TInt], .TInt, .Some([]), [], 0,
+    [
+      ir.Block(0, [(0, .TInt)], [
+        ir.Instr(1, .TInt, .Lit(.LInt(0)), [], sp),
+        ir.Instr(2, .TCell(.TInt), .CellNew, [1], sp)
+      ], .Goto(ir.Edge(1, []))),
+      ir.Block(1, [], [
+        ir.Instr(3, .TInt, .CellGet, [2], sp),
+        ir.Instr(4, .TBool, .Binary("<"), [3, 0], sp)
+      ], .Branch(4, ir.Edge(2, []), ir.Edge(3, []))),
+      ir.Block(2, [], [
+        ir.Instr(5, .TInt, .CellGet, [2], sp),
+        ir.Instr(6, .TInt, .Lit(.LInt(1)), [], sp),
+        ir.Instr(7, .TInt, .Binary("+"), [5, 6], sp),
+        ir.Instr(8, .TUnit, .CellSet, [2, 7], sp),
+        ir.Instr(9, .TUnit, .Lit(.LUnit), [], sp),
+        ir.Instr(10, .TBool, .Binary("=="), [8, 9], sp)
+      ], .Goto(ir.Edge(1, []))),
+      ir.Block(3, [], [
+        ir.Instr(11, .TInt, .CellGet, [2], sp)
+      ], .Return(11))
+    ],
+    false
+  )
+  let (unit_loop_opt, _) = ranges.rewrite_canonical_ivs(unit_loop)
+  let pr_u = smt_induct.emit_func([], unit_loop, unit_loop_opt)
+  match (pr_u.kind, pr_u.obligation) {
+    (.LoopInductiveExact, .Some(ob)) => {
+      match require_z3()? {
+        .Some(z3) => {
+          let res = ov_z3.verify_obligation(z3, ob, 15)?
+          match res.fr_status {
+            .Unsat => unit,
+            _ => return .Err("Judge R2-2 FAIL: expected Z3 UNSAT for cellset_unit_use")
+          }
+        },
+        .None => unit
+      }
+    },
+    _ => return .Err("Judge R2-2 FAIL: expected LoopInductiveExact for cellset_unit_use")
+  }
+  .Ok(unit)
+}

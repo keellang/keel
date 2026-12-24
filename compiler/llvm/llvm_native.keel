@@ -423,7 +423,16 @@ pub fn combine_universal_lipo(slices: List[String], output: String) -> Result[Un
 fn debug_flags(debug: Bool) -> List[String] / {} = if debug { ["-g"] } else { [] }
 fn opt_flag(debug: Bool) -> String / {} = if debug { "-O0" } else { "-O2" }
 fn obj_ext() -> String / IO = if windows() { ".obj" } else { ".o" }
-fn link_flags() -> List[String] / IO = if windows() { ["-lws2_32"] } else { ["-lm"] }
+pub fn linux_ld_tag() -> String / IO =
+  if io.platform().0 == "linux" {
+    match find_in_path("ld.lld") { .Some(_) => "lld", .None => "default" }
+  } else { "default" }
+
+fn linux_ld_flags() -> List[String] / IO =
+  if linux_ld_tag() == "lld" { ["-fuse-ld=lld"] } else { [] }
+
+fn link_flags() -> List[String] / IO =
+  if windows() { ["-lws2_32"] } else { join([linux_ld_flags(), ["-lm"]]) }
 
 fn ll_flags(opt: String, debug: Bool, extra: List[String]) -> List[String] / {} =
   join([[opt, "-Wno-override-module", "-Wno-unused-command-line-argument"], debug_flags(debug), extra])
@@ -575,10 +584,13 @@ while ($next -lt $count -or $active.Count -gt 0) {
   while ($next -lt $count -and $active.Count -lt $max) {
     $idx = $next
     $next = $next + 1
-    $rsp = '@' + (Join-Path $dir ('job_' + $idx + '.rsp'))
+    $rspArg = '@' + (Join-Path $dir ('job_' + $idx + '.rsp'))
+    if ($rspArg -match '[\s"]') {
+      $rspArg = '"' + ($rspArg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }
     $out = Join-Path $dir ('job_' + $idx + '.out')
     $err = Join-Path $dir ('job_' + $idx + '.err')
-    $p = Start-Process -FilePath $clang -ArgumentList @($rsp) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $p = Start-Process -FilePath $clang -ArgumentList @($rspArg) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
     $null = $p.Handle
     $null = $active.Add(@{ idx = $idx; proc = $p })
   }
@@ -718,7 +730,14 @@ pub fn run_parallel_commands(
     vi = vi + 1
   }
   let workers = if max_jobs < 1 { 1 } else if max_jobs > cmds.len { cmds.len } else { max_jobs }
-  if workers <= 1 || cmds.len <= 1 {
+  let mut any_env = false
+  let mut ei2 = 0
+  while ei2 < cmds.len && !any_env {
+    if cmds[ei2].2.len > 0 { any_env = true }
+    ei2 = ei2 + 1
+  }
+  let win_batched_serial = windows() && cmds.len > 1 && any_env
+  if (workers <= 1 && !win_batched_serial) || cmds.len <= 1 {
     let out = MutList[(Int, Bytes, Bytes)].new()
     let mut i = 0
     while i < cmds.len {
@@ -783,19 +802,29 @@ while ($next -lt $count -or $active.Count -gt 0) {
     $null = $active.Add(@{ idx = $idx; proc = $p; ot = $ot; et = $et; ofs = $ofs; efs = $efs })
   }
   if ($active.Count -gt 0) {
-    $done = $false
-    for ($k = $active.Count - 1; $k -ge 0; $k--) {
-      $item = $active[$k]
-      if ($item.proc.HasExited) {
-        $item.ot.Wait(); $item.et.Wait()
-        $item.ofs.Dispose(); $item.efs.Dispose()
-        [System.IO.File]::WriteAllText((Join-Path $dir ('job_' + $item.idx + '.rc')), $item.proc.ExitCode.ToString())
-        $item.proc.Dispose()
-        $active.RemoveAt($k)
-        $done = $true
+    if ($max -eq 1) {
+      $item = $active[0]
+      $item.proc.WaitForExit()
+      $item.ot.Wait(); $item.et.Wait()
+      $item.ofs.Dispose(); $item.efs.Dispose()
+      [System.IO.File]::WriteAllText((Join-Path $dir ('job_' + $item.idx + '.rc')), $item.proc.ExitCode.ToString())
+      $item.proc.Dispose()
+      $active.RemoveAt(0)
+    } else {
+      $done = $false
+      for ($k = $active.Count - 1; $k -ge 0; $k--) {
+        $item = $active[$k]
+        if ($item.proc.HasExited) {
+          $item.ot.Wait(); $item.et.Wait()
+          $item.ofs.Dispose(); $item.efs.Dispose()
+          [System.IO.File]::WriteAllText((Join-Path $dir ('job_' + $item.idx + '.rc')), $item.proc.ExitCode.ToString())
+          $item.proc.Dispose()
+          $active.RemoveAt($k)
+          $done = $true
+        }
       }
+      if (-not $done) { Start-Sleep -Milliseconds 5 }
     }
-    if (-not $done) { Start-Sleep -Milliseconds 5 }
   }
 }
 exit 0
@@ -920,7 +949,8 @@ pub fn link_objs(clang: String, obj_files: List[String], output: String,
 pub fn link_shared_objs(target_os: TargetOs, clang: String, obj_files: List[String], output: String,
                         opt: String, debug: Bool, extra_flags: List[String],
                         install_name_base: Option[String]) -> Result[Unit, String] / IO {
-  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
+  let ld: List[String] = if target_os == TargetOs.OsLinux { linux_ld_flags() } else { [] }
+  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags, ld,
                    obj_files.map(file_arg), ["-o", file_arg(output)],
                    shared_link_flags(target_os, output, install_name_base)])
   link(clang, args, "clang shared library link")
@@ -1039,14 +1069,20 @@ pub fn emit_executable_with_reuse(clang: Option[String], debug: Bool, opt_reuse:
                                   runtime_dir: String, output: String,
                                   v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
   let tool = find_clang(clang)?
-  let os = detect_target_os(tool)
-  validate_host_arch(os, arch)?
+  let opt_os: Option[TargetOs] = if arch == ArchSpec.ArchHost {
+    .None
+  } else {
+    let os = detect_target_os(tool)
+    validate_host_arch(os, arch)?
+    .Some(os)
+  }
   let files = collect_runtime_c_files(runtime_dir)?
   let dir = temp_dir(temp_root(), "keel-aot-")?
   defer { remove_tree(dir) }
   let ll = "${dir}/prog.ll"
   emit_verified_ll_file_with_reuse(ll, v, debug, opt_reuse, .ModeExe)?
   if arch == ArchSpec.ArchUniversal {
+    let os = match opt_os { .Some(o) => o, .None => panic("missing TargetOs for universal build") }
     return build_slices(Build(tool, os, runtime_dir, files, dir, ll, output, debug), arch, .None)
   }
   let args = join([["-std=c11"], ll_flags(opt_flag(debug), debug, arch_clang_flags(arch)),

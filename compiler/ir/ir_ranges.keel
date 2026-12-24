@@ -1,0 +1,806 @@
+package keel_compiler version "1.2.1"
+module ir.ir_ranges
+
+import module ir.ir
+import module ir.ir_rules as r
+
+// Canonical induction-variable (IV) range analysis and proven overflow-free
+// increment rewriting (`+ 1` -> `IntOp("wrapping_add")` on `0 <= i < limit <= INT64_MAX`).
+//
+// Also exports pure deterministic `analyze_bounds_hints(f)` for downstream backends.
+// `Index` and `StringOp("byte_at")` stay checked in IR; only proven hints are reported.
+
+pub record IvInfo(
+  iv_header: Int,
+  iv_cell: Option[Int],
+  iv_param: Option[Int],
+  iv_limit_id: Int,
+  iv_inc_dst: Int
+)
+
+pub record InBoundsHint(
+  ib_block: Int,
+  ib_instr_dst: Int,
+  ib_coll_id: Int,
+  ib_index_id: Int,
+  ib_len_id: Int
+)
+
+pub record BoundsAnalysis(
+  ba_func_name: String,
+  ba_ivs: List[IvInfo],
+  ba_in_bounds: List[InBoundsHint]
+)
+
+const INT64_MAX: Int = 9223372036854775807
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v,
+  .None => panic("missing definition in verified IR")
+}
+
+fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => r.append(cs.map(c => c.1), e),
+  .Return(_) => [],
+  .TailSelf(_) => [],
+  .Unreachable => []
+}
+
+fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
+  edges(b.term).for_each(e => out.push(e.label))
+  b.code.for_each(i => match i.op { .RecoverEnter(h) => out.push(h), _ => unit })
+}
+
+fn add_list[T](m: MutMap[Int, List[T]], k: Int, v: T) -> Unit / Mut {
+  let vs: List[T] = match m.get(k) { .Some(xs) => xs, .None => [] }
+  ignore(m.insert(k, r.append(vs, v)))
+}
+
+fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t))
+    post.push(id)
+  }
+}
+
+fn intersect(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need(rank.get(a)) > need(rank.get(b)) { a = need(dom.get(a)) }
+    else { b = need(dom.get(b)) }
+  }
+  a
+}
+
+record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], preds: MutMap[Int, List[Int]],
+  handlers: MutSet[Int], idom: MutMap[Int, Int])
+
+fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(blocks.insert(b.label, b)))
+  let post = MutList[Int].new()
+  dfs(blocks, MutSet[Int].new(), post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let preds = MutMap[Int, List[Int]].new()
+  let handlers = MutSet[Int].new()
+  let order = MutList[Int].new()
+  let mut k = post.len
+  while k > 0 {
+    k = k - 1
+    let id = post[k]
+    ignore(rank.insert(id, order.len))
+    order.push(id)
+    let b = need(blocks.get(id))
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit })
+    targets(b).for_each(t => add_list(preds, t, id))
+  }
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(f.entry, f.entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps = need(preds.get(id))
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect(rank, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if !dom.contains(id) || need(dom.get(id)) != parent {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  Cfg(blocks, order.snapshot(), preds, handlers, dom)
+}
+
+fn dominates(g: Cfg, a: Int, b: Int) -> Bool / {} {
+  let mut id = b
+  while id != a {
+    let p = need(g.idom.get(id))
+    if id == p { return false }
+    id = p
+  }
+  true
+}
+
+record NatLoop(header: Int, preheader: Int, blocks: List[Int], body_set: MutSet[Int])
+
+fn find_loops(f: ir.Func, g: Cfg) -> List[NatLoop] / Mut {
+  let backedges = MutMap[Int, List[Int]].new()
+  g.order.for_each(u => {
+    let b = need(g.blocks.get(u))
+    edges(b.term).for_each(e => if dominates(g, e.label, u) { add_list(backedges, e.label, u) })
+  })
+  let out = MutList[NatLoop].new()
+  g.order.for_each(h => {
+    if h != f.entry && !g.handlers.contains(h) {
+      match backedges.get(h) {
+        .None => unit,
+        .Some(srcs) => {
+          let body = MutSet[Int].new()
+          ignore(body.insert(h))
+          let stack = MutList[Int].new()
+          srcs.for_each(u => if body.insert(u) { stack.push(u) })
+          let mut sp = 0
+          while sp < stack.len {
+            let cur = stack[sp]
+            sp = sp + 1
+            let ps: List[Int] = match g.preds.get(cur) { .Some(xs) => xs, .None => [] }
+            ps.for_each(p => if body.insert(p) { stack.push(p) })
+          }
+          let lblocks = List[Int].build { b_out =>
+            g.order.for_each(id => if body.contains(id) { b_out.push(id) })
+          }
+          let mut single_entry = true
+          let mut lj = 0
+          while lj < lblocks.len && single_entry {
+            let id = lblocks[lj]
+            if id != h {
+              let ps: List[Int] = match g.preds.get(id) { .Some(xs) => xs, .None => [] }
+              let mut pk = 0
+              while pk < ps.len {
+                if !body.contains(ps[pk]) { single_entry = false; break }
+                pk = pk + 1
+              }
+            }
+            lj = lj + 1
+          }
+          if single_entry {
+            let hpreds: List[Int] = match g.preds.get(h) { .Some(xs) => xs, .None => [] }
+            let outside = List[Int].build { p_out =>
+              hpreds.for_each(p => if !body.contains(p) { p_out.push(p) })
+            }
+            if outside.len == 1 {
+              out.push(NatLoop(h, outside[0], lblocks, body))
+            }
+          }
+        }
+      }
+    }
+  })
+  out.snapshot()
+}
+
+fn int_lit(defs: MutMap[Int, ir.Instr], id: Int) -> Option[Int] / {} = match defs.get(id) {
+  .Some(i) => match i.op { .Lit(.LInt(n)) => .Some(n), _ => .None },
+  .None => .None
+}
+
+fn bool_lit(defs: MutMap[Int, ir.Instr], id: Int) -> Option[Bool] / {} = match defs.get(id) {
+  .Some(i) => match i.op { .Lit(.LBool(v)) => .Some(v), _ => .None },
+  .None => .None
+}
+
+fn is_builtin_len_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TList(_) => true, .TBytes => true, .TString => true, .TMap(_, _) => true, .TSet(_) => true,
+  .TMutList(_) => true, .TMutMap(_, _) => true, .TMutSet(_) => true,
+  _ => false
+}
+
+fn is_len_op(types: MutMap[Int, ir.IrTy], i: ir.Instr) -> Option[Int] / {} = match i.op {
+  .FieldGet("len") if i.args.len == 1 => match types.get(i.args[0]) {
+    .Some(t) if is_builtin_len_ty(t) => .Some(i.args[0]),
+    _ => .None
+  },
+  .StringOp("len") if i.args.len == 1 => .Some(i.args[0]),
+  .StringOp("byte_len") if i.args.len == 1 => .Some(i.args[0]),
+  .CollectionOp("len") if i.args.len == 1 => .Some(i.args[0]),
+  .BuilderOp("len") if i.args.len == 1 => .Some(i.args[0]),
+  .SliceOp("len") if i.args.len == 1 => .Some(i.args[0]),
+  _ => .None
+}
+
+fn is_non_neg(types: MutMap[Int, ir.IrTy], defs: MutMap[Int, ir.Instr], non_neg_cells: MutSet[Int],
+    non_neg_vals: MutSet[Int], id: Int, depth: Int) -> Bool / {} {
+  if non_neg_vals.contains(id) { return true }
+  if depth > 4 { return false }
+  match defs.get(id) {
+    .None => false,
+    .Some(i) => {
+      match is_len_op(types, i) { .Some(_) => return true, .None => unit }
+      match i.op {
+        .Lit(.LInt(n)) => n >= 0,
+        .CellGet if i.args.len == 1 => non_neg_cells.contains(i.args[0]),
+        .Binary("&") if i.args.len == 2 => {
+          let a = match int_lit(defs, i.args[0]) { .Some(n) => n >= 0, .None => false }
+          let b = match int_lit(defs, i.args[1]) { .Some(n) => n >= 0, .None => false }
+          a || b
+        },
+        .Binary("+") if i.args.len == 2 => {
+          let a = is_non_neg(types, defs, non_neg_cells, non_neg_vals, i.args[0], depth + 1)
+          let b = is_non_neg(types, defs, non_neg_cells, non_neg_vals, i.args[1], depth + 1)
+          // Note: checked `+` panics on signed overflow, so if both >= 0 and it returns, result >= 0.
+          a && b
+        },
+        _ => false
+      }
+    }
+  }
+}
+
+// Collect all Bool SSA values guaranteed to be true whenever execution reaches
+// `target_blk` inside `lp` from `lp.header` (handles both direct `Branch` and
+// short-circuit `&&` block-parameter merges).
+fn collect_true_guards(g: Cfg, defs: MutMap[Int, ir.Instr], def_blk: MutMap[Int, Int],
+    lp: NatLoop, target_blk: Int) -> List[Int] / Mut {
+  let seen_conds = MutSet[Int].new()
+  let out = MutList[Int].new()
+  let work_blks = MutList[Int].new()
+  let seen_blks = MutSet[Int].new()
+  work_blks.push(target_blk)
+  ignore(seen_blks.insert(target_blk))
+
+  let mut wi = 0
+  while wi < work_blks.len {
+    let cur = work_blks[wi]
+    wi = wi + 1
+    // Walk dominators of `cur` inside `lp`.
+    let mut child = cur
+    while child != lp.header && lp.body_set.contains(child) {
+      let parent = need(g.idom.get(child))
+      if !lp.body_set.contains(parent) { break }
+      let ps: List[Int] = match g.preds.get(child) { .Some(xs) => xs, .None => [] }
+      if ps.len == 1 && ps[0] == parent {
+        let pblk = need(g.blocks.get(parent))
+        match pblk.term {
+          .Branch(cond, yes, no) if yes.label != no.label && yes.label == child => {
+            if seen_conds.insert(cond) { out.push(cond) }
+            // If `cond` is a Bool block param of `parent`, allow short-circuit `&&` ONLY on
+            // strictly same-iteration intra-body forward merges (NEVER across loop headers or backedges).
+            if parent != lp.header {
+              let mut pj = 0
+              while pj < pblk.params.len {
+                if pblk.params[pj].0 == cond {
+                  let ppreds: List[Int] = match g.preds.get(parent) { .Some(xs) => xs, .None => [] }
+                  let mut has_backedge_or_outside = false
+                  let mut chk = 0
+                  while chk < ppreds.len {
+                    let s0 = ppreds[chk]
+                    if !lp.body_set.contains(s0) || dominates(g, parent, s0) {
+                      has_backedge_or_outside = true
+                      break
+                    }
+                    chk = chk + 1
+                  }
+                  if !has_backedge_or_outside {
+                    let live_edges = MutList[(Int, Int)].new()
+                    let mut pi = 0
+                    while pi < ppreds.len {
+                      let src_id = ppreds[pi]
+                      let sblk = need(g.blocks.get(src_id))
+                      let mut found_dead = false
+                      let mut passed_arg = -1
+                      let mut edge_count = 0
+                      match sblk.term {
+                        .Goto(e) if e.label == parent && pj < e.args.len => {
+                          edge_count = 1
+                          passed_arg = e.args[pj]
+                        },
+                        .Branch(bc, byes, bno) => {
+                          if byes.label == parent && pj < byes.args.len {
+                            edge_count = edge_count + 1
+                            passed_arg = byes.args[pj]
+                          }
+                          if bno.label == parent && pj < bno.args.len {
+                            edge_count = edge_count + 1
+                            passed_arg = bno.args[pj]
+                            if byes.label != parent && bno.args[pj] == bc { found_dead = true }
+                          }
+                        },
+                        _ => { edge_count = 2 }
+                      }
+                      if !found_dead {
+                        if edge_count != 1 {
+                          live_edges.push((-1, -1))
+                        } else {
+                          match bool_lit(defs, passed_arg) {
+                            .Some(false) => unit,
+                            _ => live_edges.push((src_id, passed_arg))
+                          }
+                        }
+                      }
+                      pi = pi + 1
+                    }
+                    if live_edges.len == 1 && live_edges[0].0 >= 0 {
+                      let (src_id, arg_id) = live_edges[0]
+                      if lp.body_set.contains(need(def_blk.get(arg_id))) && seen_conds.insert(arg_id) {
+                        out.push(arg_id)
+                      }
+                      if lp.body_set.contains(src_id) && seen_blks.insert(src_id) {
+                        work_blks.push(src_id)
+                      }
+                    }
+                  }
+                  break
+                }
+                pj = pj + 1
+              }
+            }
+          },
+          _ => unit
+        }
+      }
+      child = parent
+    }
+  }
+  out.snapshot()
+}
+
+// Check if `cond_id` is a strict upper-bound guard `iv < limit` (or `limit > iv`,
+// or `iv <= K` with `K < INT64_MAX`), returning `Some(limit_id)`.
+// `is_iv` matches either a specific SSA id or any pre-set `CellGet(cell_id)` in `lp`.
+fn is_iv_val(defs: MutMap[Int, ir.Instr], cell_opt: Option[Int], param_opt: Option[Int],
+    loop_set: MutSet[Int], def_blk: MutMap[Int, Int], x: Int) -> Bool / {} =
+  match (cell_opt, param_opt) {
+    (.Some(cid), _) => match defs.get(x) {
+      .Some(j) if j.op == ir.Opcode.CellGet && j.args.len == 1 && j.args[0] == cid =>
+        loop_set.contains(need(def_blk.get(x))),
+      _ => false
+    },
+    (.None, .Some(pid)) => x == pid,
+    _ => false
+  }
+
+fn match_upper_guard(defs: MutMap[Int, ir.Instr], cond_id: Int,
+    cell_opt: Option[Int], param_opt: Option[Int], loop_set: MutSet[Int],
+    def_blk: MutMap[Int, Int]) -> Option[Int] / {} {
+  let c = match defs.get(cond_id) { .Some(i) => i, .None => return .None }
+  if c.args.len != 2 { return .None }
+  match c.op {
+    .Binary("<") => if is_iv_val(defs, cell_opt, param_opt, loop_set, def_blk, c.args[0]) { .Some(c.args[1]) } else { .None },
+    .Binary(">") => if is_iv_val(defs, cell_opt, param_opt, loop_set, def_blk, c.args[1]) { .Some(c.args[0]) } else { .None },
+    .Binary("<=") => if is_iv_val(defs, cell_opt, param_opt, loop_set, def_blk, c.args[0]) {
+      match int_lit(defs, c.args[1]) {
+        .Some(k) if k < INT64_MAX => .Some(c.args[1]),
+        _ => .None
+      }
+    } else { .None },
+    .Binary(">=") => if is_iv_val(defs, cell_opt, param_opt, loop_set, def_blk, c.args[1]) {
+      match int_lit(defs, c.args[0]) {
+        .Some(k) if k < INT64_MAX => .Some(c.args[0]),
+        _ => .None
+      }
+    } else { .None },
+    _ => .None
+  }
+}
+
+// Check if `cell_id` escapes anywhere in `f` (used as anything other than
+// `args[0]` of `CellGet` or `CellSet`).
+fn cell_escapes(f: ir.Func, cell_id: Int) -> Bool / {} {
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ci = 0
+    while ci < b.code.len {
+      let i = b.code[ci]
+      let mut ai = 0
+      while ai < i.args.len {
+        if i.args[ai] == cell_id {
+          let ok = ai == 0 && (i.op == ir.Opcode.CellGet || i.op == ir.Opcode.CellSet)
+          if !ok { return true }
+        }
+        ai = ai + 1
+      }
+      ci = ci + 1
+    }
+    let es = edges(b.term)
+    let mut ei = 0
+    while ei < es.len {
+      if r.has(es[ei].args, cell_id) { return true }
+      ei = ei + 1
+    }
+    match b.term {
+      .Branch(c, _, _) if c == cell_id => return true,
+      .SwitchTag(v, _, _) if v == cell_id => return true,
+      .Return(v) if v == cell_id => return true,
+      .TailSelf(xs) if r.has(xs, cell_id) => return true,
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+// Check that no `CellGet(cell_id)` is reachable inside `lp \ {header}` after `set_blk[set_idx]`.
+fn cell_read_after_set_in_loop(g: Cfg, lp: NatLoop, cell_id: Int, set_blk: Int, set_idx: Int) -> Bool / Mut {
+  let sb = need(g.blocks.get(set_blk))
+  let mut ci = set_idx + 1
+  while ci < sb.code.len {
+    let i = sb.code[ci]
+    if i.op == ir.Opcode.CellGet && i.args.len == 1 && i.args[0] == cell_id { return true }
+    ci = ci + 1
+  }
+  let seen = MutSet[Int].new()
+  let work = MutList[Int].new()
+  edges(sb.term).for_each(e => {
+    if e.label != lp.header && lp.body_set.contains(e.label) && seen.insert(e.label) {
+      work.push(e.label)
+    }
+  })
+  let mut wi = 0
+  while wi < work.len {
+    let bid = work[wi]
+    wi = wi + 1
+    let b = need(g.blocks.get(bid))
+    let mut k = 0
+    while k < b.code.len {
+      let i = b.code[k]
+      if i.op == ir.Opcode.CellGet && i.args.len == 1 && i.args[0] == cell_id { return true }
+      k = k + 1
+    }
+    edges(b.term).for_each(e => {
+      if e.label != lp.header && lp.body_set.contains(e.label) && seen.insert(e.label) {
+        work.push(e.label)
+      }
+    })
+  }
+  false
+}
+
+fn is_cell_read_val(defs: MutMap[Int, ir.Instr], def_blk: MutMap[Int, Int],
+    lp: NatLoop, cell_id: Int, x: Int) -> Bool / {} = match defs.get(x) {
+  .Some(j) if j.op == ir.Opcode.CellGet && j.args.len == 1 && j.args[0] == cell_id =>
+    lp.body_set.contains(need(def_blk.get(x))),
+  _ => false
+}
+
+fn is_unit_add_of_cell(defs: MutMap[Int, ir.Instr], def_blk: MutMap[Int, Int],
+    lp: NatLoop, val_id: Int, cell_id: Int) -> Option[(Int, Bool)] / {} {
+  let inc = match defs.get(val_id) { .Some(i) => i, .None => return .None }
+  let is_checked = match inc.op { .Binary("+") => true, .IntOp("wrapping_add") => false, _ => return .None }
+  if inc.ty != ir.IrTy.TInt || inc.args.len != 2 { return .None }
+  let a = inc.args[0]
+  let b = inc.args[1]
+  if is_cell_read_val(defs, def_blk, lp, cell_id, a) && int_lit(defs, b) == .Some(1) {
+    return .Some((inc.dst, is_checked))
+  }
+  if is_cell_read_val(defs, def_blk, lp, cell_id, b) && int_lit(defs, a) == .Some(1) {
+    return .Some((inc.dst, is_checked))
+  }
+  .None
+}
+
+fn is_unit_add_of_param(defs: MutMap[Int, ir.Instr], val_id: Int, param_id: Int) -> Option[(Int, Bool)] / {} {
+  let inc = match defs.get(val_id) { .Some(i) => i, .None => return .None }
+  let is_checked = match inc.op { .Binary("+") => true, .IntOp("wrapping_add") => false, _ => return .None }
+  if inc.ty != ir.IrTy.TInt || inc.args.len != 2 { return .None }
+  if inc.args[0] == param_id && int_lit(defs, inc.args[1]) == .Some(1) { return .Some((inc.dst, is_checked)) }
+  if inc.args[1] == param_id && int_lit(defs, inc.args[0]) == .Some(1) { return .Some((inc.dst, is_checked)) }
+  .None
+}
+
+// Only immutable collections (`TBytes`, `TList`) may receive bounds hints;
+// mutable collections (`TMutList`) can shrink before or across loops.
+fn is_immutable_indexable(types: MutMap[Int, ir.IrTy], coll_id: Int) -> Bool / {} =
+  match types.get(coll_id) {
+    .Some(.TBytes) => true,
+    .Some(.TList(_)) => true,
+    _ => false
+  }
+
+fn loop_has_recover(g: Cfg, lp: NatLoop) -> Bool / {} {
+  let mut bi = 0
+  while bi < lp.blocks.len {
+    let b = need(g.blocks.get(lp.blocks[bi]))
+    let mut ci = 0
+    while ci < b.code.len {
+      match b.code[ci].op { .RecoverEnter(_) => return true, _ => unit }
+      ci = ci + 1
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+record InternalResult(ivs: List[IvInfo], rewrite_dsts: MutSet[Int], hints: List[InBoundsHint])
+
+fn analyze_internal(f: ir.Func) -> InternalResult / Mut {
+  let g = analyze_cfg(f)
+  let loops = find_loops(f, g)
+  let rewrite_dsts = MutSet[Int].new()
+  if loops.len == 0 { return InternalResult([], rewrite_dsts, []) }
+
+  let types = MutMap[Int, ir.IrTy].new()
+  let defs = MutMap[Int, ir.Instr].new()
+  let def_blk = MutMap[Int, Int].new()
+  let all_cell_sets = MutMap[Int, List[(Int, Int, Int)]].new() // cell_id -> [(blk, instr_idx, val_id)]
+
+  g.order.for_each(bid => {
+    let b = need(g.blocks.get(bid))
+    b.params.for_each(p => {
+      ignore(types.insert(p.0, p.1))
+      ignore(def_blk.insert(p.0, bid))
+    })
+    let mut ci = 0
+    while ci < b.code.len {
+      let i = b.code[ci]
+      ignore(types.insert(i.dst, i.ty))
+      ignore(defs.insert(i.dst, i))
+      ignore(def_blk.insert(i.dst, bid))
+      match i.op {
+        .CellSet if i.args.len == 2 => add_list(all_cell_sets, i.args[0], (bid, ci, i.args[1])),
+        _ => unit
+      }
+      ci = ci + 1
+    }
+  })
+
+  let non_neg_cells = MutSet[Int].new()
+  let non_neg_vals = MutSet[Int].new()
+  let ivs = MutList[IvInfo].new()
+  let hints = MutList[InBoundsHint].new()
+  let seen_hints = MutSet[Int].new()
+
+  // Process loops in outer-to-inner RPO order so outer non-negative IVs (like `i` in `j = i + 1`)
+  // propagate cleanly to inner loops!
+  let mut li = 0
+  while li < loops.len {
+    let lp = loops[li]
+    // Pattern 1: Cell-based canonical IVs (standard Keel `let mut i = 0; while i < n { ...; i = i + 1 }`).
+    // Conservatively skip cell-IV analysis for loops containing RecoverEnter (exceptional paths).
+    let seen_cells = MutSet[Int].new()
+    let loop_cells = MutList[Int].new()
+    if !loop_has_recover(g, lp) {
+      lp.blocks.for_each(bid => {
+        let b = need(g.blocks.get(bid))
+        b.code.for_each(i => match i.op {
+          .CellSet if i.args.len == 2 => if seen_cells.insert(i.args[0]) { loop_cells.push(i.args[0]) },
+          _ => unit
+        })
+      })
+    }
+    let mut ci = 0
+    while ci < loop_cells.len {
+      let cid = loop_cells[ci]
+      ci = ci + 1
+      match defs.get(cid) {
+        .Some(cdef) if cdef.op == ir.Opcode.CellNew && cdef.ty == ir.IrTy.TCell(.TInt) && cdef.args.len == 1 => {
+          let cblk = need(def_blk.get(cid))
+          if !lp.body_set.contains(cblk) && dominates(g, cblk, lp.header) && !cell_escapes(f, cid) {
+            let sets: List[(Int, Int, Int)] = match all_cell_sets.get(cid) { .Some(xs) => xs, .None => [] }
+            if sets.len == 1 {
+              let (set_blk, set_idx, set_val) = sets[0]
+              if lp.body_set.contains(set_blk) && !cell_read_after_set_in_loop(g, lp, cid, set_blk, set_idx) {
+                match is_unit_add_of_cell(defs, def_blk, lp, set_val, cid) {
+                  .Some((inc_dst, is_checked)) => {
+                    let inc_blk = need(def_blk.get(inc_dst))
+                    let init_non_neg = is_non_neg(types, defs, non_neg_cells, non_neg_vals, cdef.args[0], 0)
+                    // Require the `i < limit` guard to dominate `inc_dst`'s own definition block
+                    // inside the loop body (not merely `CellSet`), preventing hoisting a checked
+                    // overflow above the guard into `wrapping_add`!
+                    if init_non_neg && lp.body_set.contains(inc_blk) && inc_blk != lp.header {
+                      let guards = collect_true_guards(g, defs, def_blk, lp, inc_blk)
+                      let mut matched_limit: Option[Int] = .None
+                      let mut gi = 0
+                      while gi < guards.len {
+                        match match_upper_guard(defs, guards[gi], .Some(cid), .None, lp.body_set, def_blk) {
+                          .Some(lim) => { matched_limit = .Some(lim); break },
+                          .None => unit
+                        }
+                        gi = gi + 1
+                      }
+                      match matched_limit {
+                        .Some(lim_id) => {
+                          ignore(non_neg_cells.insert(cid))
+                          if is_checked { ignore(rewrite_dsts.insert(inc_dst)) }
+                          ivs.push(IvInfo(lp.header, .Some(cid), .None, lim_id, inc_dst))
+                          // Collect bounds hints for Index / byte_at using this IV on immutable collections ONLY.
+                          match defs.get(lim_id) {
+                            .Some(ldef) => match is_len_op(types, ldef) {
+                              .Some(coll_id) if is_immutable_indexable(types, coll_id) => {
+                                lp.blocks.for_each(bid => {
+                                  let b = need(g.blocks.get(bid))
+                                  let bguards = collect_true_guards(g, defs, def_blk, lp, bid)
+                                  let mut has_guard = false
+                                  let mut bg = 0
+                                  while bg < bguards.len {
+                                    match match_upper_guard(defs, bguards[bg], .Some(cid), .None, lp.body_set, def_blk) {
+                                      .Some(glim) if glim == lim_id => { has_guard = true; break },
+                                      _ => unit
+                                    }
+                                    bg = bg + 1
+                                  }
+                                  if has_guard {
+                                    let mut k = 0
+                                    while k < b.code.len {
+                                      let ins = b.code[k]
+                                      let is_idx_op = (ins.op == ir.Opcode.Index || ins.op == ir.Opcode.StringOp("byte_at")) &&
+                                        ins.args.len == 2 && ins.args[0] == coll_id
+                                      if is_idx_op && !(bid == set_blk && k > set_idx) {
+                                        let idx_id = ins.args[1]
+                                        let idx_ok = match defs.get(idx_id) {
+                                          .Some(rdef) => rdef.op == ir.Opcode.CellGet &&
+                                            rdef.args.len == 1 && rdef.args[0] == cid,
+                                          .None => false
+                                        }
+                                        if idx_ok && seen_hints.insert(ins.dst) {
+                                          hints.push(InBoundsHint(bid, ins.dst, coll_id, idx_id, lim_id))
+                                        }
+                                      }
+                                      k = k + 1
+                                    }
+                                  }
+                                })
+                              },
+                              _ => unit
+                            },
+                            .None => unit
+                          }
+                        },
+                        .None => unit
+                      }
+                    }
+                  },
+                  .None => unit
+                }
+              }
+            }
+          }
+        },
+        _ => unit
+      }
+    }
+
+    // Pattern 2: SSA block-parameter canonical IVs.
+    // Conservatively skip loops containing RecoverEnter (exceptional paths).
+    let hblk = need(g.blocks.get(lp.header))
+    if hblk.params.len > 0 && !loop_has_recover(g, lp) {
+      let pre_blk = need(g.blocks.get(lp.preheader))
+      let pre_args_opt: Option[List[Int]] = match pre_blk.term {
+        .Goto(e) if e.label == lp.header => .Some(e.args),
+        .Branch(_, yes, no) =>
+          if yes.label == lp.header && no.label != lp.header { .Some(yes.args) }
+          else if no.label == lp.header && yes.label != lp.header { .Some(no.args) }
+          else { .None },
+        _ => .None
+      }
+      let hpreds: List[Int] = match g.preds.get(lp.header) { .Some(xs) => xs, .None => [] }
+      let latch_blks = List[Int].build { out =>
+        hpreds.for_each(p => if lp.body_set.contains(p) { out.push(p) })
+      }
+      match pre_args_opt {
+        .Some(pre_args) if latch_blks.len == 1 => {
+          let latch_id = latch_blks[0]
+          let latch_blk = need(g.blocks.get(latch_id))
+          let latch_args_opt: Option[List[Int]] = match latch_blk.term {
+            .Goto(e) if e.label == lp.header => .Some(e.args),
+            _ => .None
+          }
+          match latch_args_opt {
+            .Some(latch_args) => {
+              let mut pi = 0
+              while pi < hblk.params.len {
+                let (pid, pty) = hblk.params[pi]
+                if pty == ir.IrTy.TInt && pi < pre_args.len && pi < latch_args.len {
+                  match is_unit_add_of_param(defs, latch_args[pi], pid) {
+                    .Some((inc_dst, is_checked)) => {
+                      let inc_blk = need(def_blk.get(inc_dst))
+                      if is_non_neg(types, defs, non_neg_cells, non_neg_vals, pre_args[pi], 0) &&
+                          lp.body_set.contains(inc_blk) && inc_blk != lp.header {
+                        let guards = collect_true_guards(g, defs, def_blk, lp, inc_blk)
+                        let mut gi = 0
+                        while gi < guards.len {
+                          match match_upper_guard(defs, guards[gi], .None, .Some(pid), lp.body_set, def_blk) {
+                            .Some(lim_id) => {
+                              ignore(non_neg_vals.insert(pid))
+                              if is_checked { ignore(rewrite_dsts.insert(inc_dst)) }
+                              ivs.push(IvInfo(lp.header, .None, .Some(pid), lim_id, inc_dst))
+                              // Collect bounds hints for Index / byte_at using this SSA block-param IV on immutable collections ONLY.
+                              match defs.get(lim_id) {
+                                .Some(ldef) => match is_len_op(types, ldef) {
+                                  .Some(coll_id) if is_immutable_indexable(types, coll_id) => {
+                                    lp.blocks.for_each(bid => {
+                                      let b = need(g.blocks.get(bid))
+                                      let bguards = collect_true_guards(g, defs, def_blk, lp, bid)
+                                      let mut has_guard = false
+                                      let mut bg = 0
+                                      while bg < bguards.len {
+                                        match match_upper_guard(defs, bguards[bg], .None, .Some(pid), lp.body_set, def_blk) {
+                                          .Some(glim) if glim == lim_id => { has_guard = true; break },
+                                          _ => unit
+                                        }
+                                        bg = bg + 1
+                                      }
+                                      if has_guard {
+                                        let mut k = 0
+                                        while k < b.code.len {
+                                          let ins = b.code[k]
+                                          let is_idx_op = (ins.op == ir.Opcode.Index || ins.op == ir.Opcode.StringOp("byte_at")) &&
+                                            ins.args.len == 2 && ins.args[0] == coll_id
+                                          if is_idx_op && ins.args[1] == pid && seen_hints.insert(ins.dst) {
+                                            hints.push(InBoundsHint(bid, ins.dst, coll_id, pid, lim_id))
+                                          }
+                                          k = k + 1
+                                        }
+                                      }
+                                    })
+                                  },
+                                  _ => unit
+                                },
+                                .None => unit
+                              }
+                              break
+                            },
+                            .None => unit
+                          }
+                          gi = gi + 1
+                        }
+                      }
+                    },
+                    .None => unit
+                  }
+                }
+                pi = pi + 1
+              }
+            },
+            .None => unit
+          }
+        },
+        _ => unit
+      }
+    }
+
+    li = li + 1
+  }
+
+  InternalResult(ivs.snapshot(), rewrite_dsts, hints.snapshot())
+}
+
+// Pure deterministic helper for downstream backends (invalidated if IR changes).
+pub fn analyze_bounds_hints(f: ir.Func) -> BoundsAnalysis / Mut {
+  let res = analyze_internal(f)
+  BoundsAnalysis(f.name, res.ivs, res.hints)
+}
+
+// Rewrites proven overflow-free canonical IV increments (`+ 1` on `0 <= i < limit <= INT64_MAX`)
+// in place to `IntOp("wrapping_add")` so all 4 backends drop overflow checks on canonical loops.
+pub fn rewrite_canonical_ivs(f: ir.Func) -> (ir.Func, Int) / Mut {
+  let res = analyze_internal(f)
+  if res.rewrite_dsts.len == 0 { return (f, 0) }
+  let mut count = 0
+  let blocks = f.blocks.map(b => {
+    let code = b.code.map(i => {
+      if res.rewrite_dsts.contains(i.dst) && i.op == ir.Opcode.Binary("+") {
+        count = count + 1
+        i.copy(op = .IntOp("wrapping_add"))
+      } else {
+        i
+      }
+    })
+    b.copy(code = code)
+  })
+  (f.copy(blocks = blocks), count)
+}
