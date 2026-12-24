@@ -1,0 +1,582 @@
+package keel_compiler version "1.2.1"
+module ir.ir_smt_induct
+
+import module ir.ir
+import module ir.ir_rules as r
+import module ir.ir_smt as smt
+import module ir.ir_validate
+
+// Inductive loop-equivalence obligation builder extending `ir_smt`.
+//
+// Soundness rules (fail-closed):
+// - Non-pure / Mut functions -> Skipped("mut_unsupported") / Skipped("impure_unsupported").
+// - Acyclic pure functions -> DagExact (delegating exact BV+FP encoding to `ir_smt`).
+// - Cyclic pure functions -> LoopInductiveExact ONLY for a verified canonical single-loop
+//   inductive counter shape (entry establishes invariant, step preserves invariant AND exact
+//   panic equivalence including MIN % -1 == 0, overflow, shift < 0 || >= 64, and exact exit
+//   equivalence). All other loops fail closed as Skipped("bounded_only") — NEVER emitting a
+//   bounded unrolling as an inductive proof!
+
+pub enum ProofKind { DagExact, LoopInductiveExact, Skipped(reason: String) }
+pub record Proof(func_name: String, kind: ProofKind, obligation: Option[smt.Obligation])
+
+pub fn kind_to_string(kind: ProofKind) -> String / {} = match kind {
+  .DagExact => "dag_exact",
+  .LoopInductiveExact => "loop_inductive_exact",
+  .Skipped(reason) => "skipped(${reason})"
+}
+
+fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v,
+  .None => panic("missing item in inductive SMT encoder")
+}
+
+fn is_pure(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+fn mut_effect(f: ir.Func) -> Bool / {} = r.has(f.effects, "Mut") || f.eff_params.len > 0 ||
+  match f.declared { .Some(es) => r.has(es, "Mut"), .None => false }
+
+fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => r.append(cs.map(c => c.1), e),
+  .Return(_) => [],
+  .TailSelf(_) => [],
+  .Unreachable => []
+}
+
+fn dfs_cycle(blocks: MutMap[Int, ir.Block], color: MutMap[Int, Int], id: Int) -> Bool / Mut {
+  ignore(color.insert(id, 1))
+  let b = match blocks.get(id) { .Some(x) => x, .None => return false }
+  match b.term { .TailSelf(_) => return true, _ => unit }
+  let es = edges(b.term)
+  let mut j = 0
+  while j < es.len {
+    let nxt = es[j].label
+    match color.get(nxt) {
+      .Some(1) => return true,
+      .Some(2) => unit,
+      _ => if dfs_cycle(blocks, color, nxt) { return true }
+    }
+    j = j + 1
+  }
+  ignore(color.insert(id, 2))
+  false
+}
+
+fn is_cyclic(f: ir.Func) -> Bool / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(blocks.insert(b.label, b)))
+  dfs_cycle(blocks, MutMap[Int, Int].new(), f.entry)
+}
+
+// Canonical single-loop extraction (supports non-escaping Cell-based counters
+// and single-block entry/header/body/exit loops over pure Int/Bool scalar ops).
+record CanonLoop(
+  entry_blk: ir.Block,
+  header_blk: ir.Block,
+  body_blk: ir.Block,
+  exit_blk: ir.Block,
+  cells: List[Int],
+  cell_tys: List[ir.IrTy],
+  counter_idx: Int
+)
+
+fn is_supported_scalar_ty(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TInt || t == ir.IrTy.TBool
+
+fn is_supported_loop_instr(i: ir.Instr) -> Bool / {} = match i.op {
+  .Lit(.LUnit) => true,
+  .Lit(.LInt(_)) => true,
+  .Lit(.LBool(_)) => true,
+  .CellNew => match i.ty { .TCell(t) => is_supported_scalar_ty(t), _ => false },
+  .CellGet => is_supported_scalar_ty(i.ty),
+  .CellSet => true,
+  .Unary(op) => op == "-" || op == "~" || op == "!",
+  .Binary(op) => r.has(["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>",
+    "==", "!=", "<", "<=", ">", ">=", "&&", "||"], op),
+  .IntOp(op) => r.has(["wrapping_neg", "wrapping_add", "wrapping_sub", "wrapping_mul",
+    "wrapping_div", "wrapping_rem", "wrapping_shl", "wrapping_shr", "wrapping_ushr",
+    "saturating_neg", "saturating_add", "saturating_sub", "saturating_mul", "saturating_div"], op),
+  .Panic => true,
+  _ => false
+}
+
+fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
+  if f.blocks.len != 4 { return .None }
+  if !is_supported_scalar_ty(f.ret) { return .None }
+  let mut pi = 0
+  while pi < f.params.len {
+    if !is_supported_scalar_ty(f.params[pi]) { return .None }
+    pi = pi + 1
+  }
+  let bmap = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let entry = match bmap.get(f.entry) { .Some(b) => b, .None => return .None }
+  let h_id = match entry.term {
+    .Goto(e) if e.args.len == 0 => e.label,
+    _ => return .None
+  }
+  if h_id == entry.label { return .None }
+  let header = match bmap.get(h_id) { .Some(b) => b, .None => return .None }
+  if header.params.len != 0 { return .None }
+  let (cond_id, body_id, exit_id) = match header.term {
+    .Branch(c, yes, no) if yes.args.len == 0 => (c, yes.label, no.label),
+    _ => return .None
+  }
+  if body_id == exit_id || body_id == h_id || exit_id == h_id || body_id == entry.label || exit_id == entry.label {
+    return .None
+  }
+  let body = match bmap.get(body_id) { .Some(b) => b, .None => return .None }
+  let exit_b = match bmap.get(exit_id) { .Some(b) => b, .None => return .None }
+  if body.params.len != 0 { return .None }
+  // Allow Unit-typed exit params (standard Keel `while` lowering passes `unit` to the exit block).
+  let mut ep = 0
+  while ep < exit_b.params.len {
+    if exit_b.params[ep].1 != ir.IrTy.TUnit { return .None }
+    ep = ep + 1
+  }
+  match body.term {
+    .Goto(e) if e.label == h_id && e.args.len == 0 => unit,
+    _ => return .None
+  }
+  match exit_b.term {
+    .Return(_) => unit,
+    _ => return .None
+  }
+
+  // Verify all instructions in all 4 blocks are supported scalar/cell ops,
+  // and cells are ONLY created in entry and never escape.
+  let all_blks = [entry, header, body, exit_b]
+  let cells = MutList[Int].new()
+  let cell_tys = MutList[ir.IrTy].new()
+  let cell_set = MutSet[Int].new()
+  let defs = MutMap[Int, ir.Instr].new()
+
+  let mut bi = 0
+  while bi < all_blks.len {
+    let b = all_blks[bi]
+    let mut ci = 0
+    while ci < b.code.len {
+      let ins = b.code[ci]
+      if !is_supported_loop_instr(ins) { return .None }
+      ignore(defs.insert(ins.dst, ins))
+      match ins.op {
+        .CellNew => {
+          if bi != 0 { return .None }
+          match ins.ty {
+            .TCell(inner) if is_supported_scalar_ty(inner) => {
+              cells.push(ins.dst)
+              cell_tys.push(inner)
+              ignore(cell_set.insert(ins.dst))
+            },
+            _ => return .None
+          }
+        },
+        .CellGet if ins.args.len == 1 => if !cell_set.contains(ins.args[0]) { return .None },
+        .CellSet if ins.args.len == 2 => {
+          if bi != 2 || !cell_set.contains(ins.args[0]) { return .None }
+        },
+        _ => {
+          let mut ai = 0
+          while ai < ins.args.len {
+            if cell_set.contains(ins.args[ai]) { return .None }
+            ai = ai + 1
+          }
+        }
+      }
+      ci = ci + 1
+    }
+    bi = bi + 1
+  }
+  if cells.len == 0 { return .None }
+
+  // Identify the counter cell guarded by `cell.get(c) < limit` in `header`.
+  let cond_ins = match defs.get(cond_id) { .Some(i) => i, .None => return .None }
+  let counter_cell = match cond_ins.op {
+    .Binary("<") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[0]) {
+      .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
+      _ => return .None
+    },
+    .Binary(">") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[1]) {
+      .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
+      _ => return .None
+    },
+    _ => return .None
+  }
+  let mut cidx = -1
+  let mut k = 0
+  while k < cells.len {
+    if cells[k] == counter_cell && cell_tys[k] == ir.IrTy.TInt { cidx = k; break }
+    k = k + 1
+  }
+  if cidx < 0 { return .None }
+  .Some(CanonLoop(entry, header, body, exit_b, cells.snapshot(), cell_tys.snapshot(), cidx))
+}
+
+fn decode(b: Bytes) -> String / {} = match b.to_string() { .Ok(s) => s, .Err(e) => panic(e) }
+
+fn hex64(n: Int) -> String / {} = decode(Bytes.build { out =>
+  let mut j = 16
+  while j > 0 {
+    j = j - 1
+    out.push_byte(b"0123456789abcdef"[(n >>> (4 * j)) & 15])
+  }
+})
+
+fn bv64(n: Int) -> String / {} = "#x${hex64(n)}"
+
+fn sort_str(t: ir.IrTy) -> String / {} = match t {
+  .TBool => "Bool",
+  .TUnit => "Int",
+  _ => "(_ BitVec 64)"
+}
+
+fn default_smt(t: ir.IrTy) -> String / {} = match t {
+  .TBool => "false",
+  .TUnit => "0",
+  _ => "#x0000000000000000"
+}
+
+fn bv_prelude() -> List[String] / {} = [
+  "(define-fun k_bvadd ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvadd x y))",
+  "(define-fun k_bvsub ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvsub x y))",
+  "(define-fun k_bvmul ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvmul x y))",
+  "(define-fun k_bvsdiv ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvsdiv x y))",
+  "(define-fun k_bvneg ((x (_ BitVec 64))) (_ BitVec 64) (bvneg x))",
+  "(define-fun k_bvnot ((x (_ BitVec 64))) (_ BitVec 64) (bvnot x))",
+  "(define-fun k_bvand ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvand x y))",
+  "(define-fun k_bvor ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvor x y))",
+  "(define-fun k_bvxor ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvxor x y))",
+  "(define-fun k_bvshl ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvshl x y))",
+  "(define-fun k_bvashr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvashr x y))",
+  "(define-fun k_bvlshr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvlshr x y))",
+  "(define-fun k_wshl ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvshl x (bvand y #x000000000000003f)))",
+  "(define-fun k_wshr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvashr x (bvand y #x000000000000003f)))",
+  "(define-fun k_wushr ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (bvlshr x (bvand y #x000000000000003f)))",
+  "(define-fun k_add_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsge (bvand (bvxor x (bvadd x y)) (bvxor y (bvadd x y))) #x0000000000000000))",
+  "(define-fun k_sub_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (bvsge (bvand (bvxor x y) (bvxor x (bvsub x y))) #x0000000000000000))",
+  "(define-fun k_mul_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (= ((_ sign_extend 64) (bvmul x y)) (bvmul ((_ sign_extend 64) x) ((_ sign_extend 64) y))))",
+  "(define-fun k_neg_ok ((x (_ BitVec 64))) Bool (distinct x #x8000000000000000))",
+  "(define-fun k_div_ok ((x (_ BitVec 64)) (y (_ BitVec 64))) Bool (and (distinct y #x0000000000000000) (not (and (= x #x8000000000000000) (= y #xffffffffffffffff)))))",
+  "(define-fun k_rem_ok ((y (_ BitVec 64))) Bool (distinct y #x0000000000000000))",
+  "(define-fun k_rem_val ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (and (= x #x8000000000000000) (= y #xffffffffffffffff)) #x0000000000000000 (bvsrem x y)))",
+  "(define-fun k_shift_ok ((n (_ BitVec 64))) Bool (bvult n #x0000000000000040))",
+  "(define-fun k_sat_add ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_add_ok x y) (bvadd x y) (ite (bvsge x #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_sub ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_sub_ok x y) (bvsub x y) (ite (bvsge x #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_mul ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (k_mul_ok x y) (bvmul x y) (ite (bvsge (bvxor x y) #x0000000000000000) #x7fffffffffffffff #x8000000000000000)))",
+  "(define-fun k_sat_neg ((x (_ BitVec 64))) (_ BitVec 64) (ite (= x #x8000000000000000) #x7fffffffffffffff (bvneg x)))",
+  "(define-fun k_sat_div ((x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64) (ite (and (= x #x8000000000000000) (= y #xffffffffffffffff)) #x7fffffffffffffff (bvsdiv x y)))"
+]
+
+record EncCtx(lines: MutList[String], spans: MutMap[String, Int], counter: MutList[Int])
+record BlkRes(ok: String, ptag: String, pspan: String, vals: MutMap[Int, String], cells: MutMap[Int, String])
+
+fn next_id(c: EncCtx, pfx: String) -> String / Mut {
+  let n = c.counter[0]
+  c.counter.set(0, n + 1)
+  "${pfx}_${n}"
+}
+
+fn bind_val(c: EncCtx, pfx: String, sort: String, expr: String) -> String / Mut {
+  let name = next_id(c, pfx)
+  c.lines.push("(declare-const ${name} ${sort})")
+  c.lines.push("(assert (= ${name} ${expr}))")
+  name
+}
+
+fn span_id(c: EncCtx, i: ir.Instr) -> String / Mut {
+  let key = "${i.at.source}:${i.at.start}:${i.at.stop}"
+  match c.spans.get(key) {
+    .Some(n) => n.to_string(),
+    .None => {
+      let n = c.spans.len + 1
+      ignore(c.spans.insert(key, n))
+      n.to_string()
+    }
+  }
+}
+
+fn encode_op(i: ir.Instr, xs: List[String]) -> (String, Option[(String, String)]) / {} = match i.op {
+  .Lit(.LUnit) => ("0", .None),
+  .Lit(.LInt(n)) => (bv64(n), .None),
+  .Lit(.LBool(b)) => (if b { "true" } else { "false" }, .None),
+  .Unary("-") => ("(k_bvneg ${xs[0]})", .Some(("(not (k_neg_ok ${xs[0]}))", "1"))),
+  .Unary("~") => ("(k_bvnot ${xs[0]})", .None),
+  .Unary("!") => ("(not ${xs[0]})", .None),
+  .Binary("+") => ("(k_bvadd ${xs[0]} ${xs[1]})", .Some(("(not (k_add_ok ${xs[0]} ${xs[1]}))", "1"))),
+  .Binary("-") => ("(k_bvsub ${xs[0]} ${xs[1]})", .Some(("(not (k_sub_ok ${xs[0]} ${xs[1]}))", "1"))),
+  .Binary("*") => ("(k_bvmul ${xs[0]} ${xs[1]})", .Some(("(not (k_mul_ok ${xs[0]} ${xs[1]}))", "1"))),
+  .Binary("/") => ("(k_bvsdiv ${xs[0]} ${xs[1]})",
+    .Some(("(not (k_div_ok ${xs[0]} ${xs[1]}))", "(ite (= ${xs[1]} #x0000000000000000) 2 1)"))),
+  .Binary("%") => ("(k_rem_val ${xs[0]} ${xs[1]})", .Some(("(not (k_rem_ok ${xs[1]}))", "2"))),
+  .Binary("&") => ("(k_bvand ${xs[0]} ${xs[1]})", .None),
+  .Binary("|") => ("(k_bvor ${xs[0]} ${xs[1]})", .None),
+  .Binary("^") => ("(k_bvxor ${xs[0]} ${xs[1]})", .None),
+  .Binary("<<") => ("(k_bvshl ${xs[0]} ${xs[1]})", .Some(("(not (k_shift_ok ${xs[1]}))", "3"))),
+  .Binary(">>") => ("(k_bvashr ${xs[0]} ${xs[1]})", .Some(("(not (k_shift_ok ${xs[1]}))", "3"))),
+  .Binary(">>>") => ("(k_bvlshr ${xs[0]} ${xs[1]})", .Some(("(not (k_shift_ok ${xs[1]}))", "3"))),
+  .Binary("==") => ("(= ${xs[0]} ${xs[1]})", .None),
+  .Binary("!=") => ("(distinct ${xs[0]} ${xs[1]})", .None),
+  .Binary("<") => ("(bvslt ${xs[0]} ${xs[1]})", .None),
+  .Binary("<=") => ("(bvsle ${xs[0]} ${xs[1]})", .None),
+  .Binary(">") => ("(bvsgt ${xs[0]} ${xs[1]})", .None),
+  .Binary(">=") => ("(bvsge ${xs[0]} ${xs[1]})", .None),
+  .Binary("&&") => ("(and ${xs[0]} ${xs[1]})", .None),
+  .Binary("||") => ("(or ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_neg") => ("(k_bvneg ${xs[0]})", .None),
+  .IntOp("wrapping_add") => ("(k_bvadd ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_sub") => ("(k_bvsub ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_mul") => ("(k_bvmul ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_div") => ("(k_bvsdiv ${xs[0]} ${xs[1]})", .Some(("(= ${xs[1]} #x0000000000000000)", "2"))),
+  .IntOp("wrapping_rem") => ("(k_rem_val ${xs[0]} ${xs[1]})", .Some(("(not (k_rem_ok ${xs[1]}))", "2"))),
+  .IntOp("wrapping_shl") => ("(k_wshl ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_shr") => ("(k_wshr ${xs[0]} ${xs[1]})", .None),
+  .IntOp("wrapping_ushr") => ("(k_wushr ${xs[0]} ${xs[1]})", .None),
+  .IntOp("saturating_neg") => ("(k_sat_neg ${xs[0]})", .None),
+  .IntOp("saturating_add") => ("(k_sat_add ${xs[0]} ${xs[1]})", .None),
+  .IntOp("saturating_sub") => ("(k_sat_sub ${xs[0]} ${xs[1]})", .None),
+  .IntOp("saturating_mul") => ("(k_sat_mul ${xs[0]} ${xs[1]})", .None),
+  .IntOp("saturating_div") => ("(k_sat_div ${xs[0]} ${xs[1]})", .Some(("(= ${xs[1]} #x0000000000000000)", "2"))),
+  .Panic => (default_smt(i.ty), .Some(("true", "5"))),
+  _ => panic("unsupported inductive op")
+}
+
+fn clone_map(src: MutMap[Int, String], keys: List[Int]) -> MutMap[Int, String] / Mut {
+  let out = MutMap[Int, String].new()
+  keys.for_each(k => match src.get(k) { .Some(v) => ignore(out.insert(k, v)), .None => unit })
+  out
+}
+
+fn run_block(c: EncCtx, pfx: String, b: ir.Block, init_vals: MutMap[Int, String],
+    init_cells: MutMap[Int, String], val_keys: MutList[Int], cell_keys: List[Int]) -> BlkRes / Mut {
+  let vals = clone_map(init_vals, val_keys.snapshot())
+  let cells = clone_map(init_cells, cell_keys)
+  let mut ok = "true"
+  let mut pt = "0"
+  let mut ps = "0"
+  let mut j = 0
+  while j < b.code.len {
+    let i = b.code[j]
+    match i.op {
+      .CellNew => {
+        ignore(cells.insert(i.dst, need(vals.get(i.args[0]))))
+      },
+      .CellGet => {
+        let v = need(cells.get(i.args[0]))
+        ignore(vals.insert(i.dst, v))
+        val_keys.push(i.dst)
+      },
+      .CellSet => {
+        ignore(cells.insert(i.args[0], need(vals.get(i.args[1]))))
+        ignore(vals.insert(i.dst, "0"))
+        val_keys.push(i.dst)
+      },
+      _ => {
+        let xs = i.args.map(a => need(vals.get(a)))
+        let (expr, fail_opt) = encode_op(i, xs)
+        let sym = bind_val(c, "${pfx}_v", sort_str(i.ty), expr)
+        ignore(vals.insert(i.dst, sym))
+        val_keys.push(i.dst)
+        match fail_opt {
+          .None => unit,
+          .Some((cond, fpt)) => {
+            let fired = bind_val(c, "${pfx}_pf", "Bool", "(and ${ok} ${cond})")
+            ok = bind_val(c, "${pfx}_ok", "Bool", "(and ${ok} (not ${fired}))")
+            pt = bind_val(c, "${pfx}_pt", "Int", "(ite ${fired} ${fpt} ${pt})")
+            ps = bind_val(c, "${pfx}_ps", "Int", "(ite ${fired} ${span_id(c, i)} ${ps})")
+          }
+        }
+      }
+    }
+    j = j + 1
+  }
+  BlkRes(ok, pt, ps, vals, cells)
+}
+
+fn same_outcome(a_ok: String, a_pt: String, a_ps: String,
+    b_ok: String, b_pt: String, b_ps: String) -> String / {} =
+  "(and (= ${a_ok} ${b_ok}) (=> (not ${a_ok}) (and (= ${a_pt} ${b_pt}) (= ${a_ps} ${b_ps}))))"
+
+fn and_all(xs: List[String]) -> String / {} = match xs.len {
+  0 => "true",
+  1 => xs[0],
+  _ => "(and ${xs.join(" ")})"
+}
+
+fn build_inductive_smt(src_f: ir.Func, dst_f: ir.Func, sl: CanonLoop, dl: CanonLoop) -> Option[String] / Mut {
+  if src_f.params != dst_f.params || src_f.ret != dst_f.ret { return .None }
+  if sl.entry_blk.params.len != dl.entry_blk.params.len { return .None }
+  if sl.cells.len != dl.cells.len || sl.cell_tys != dl.cell_tys || sl.counter_idx != dl.counter_idx {
+    return .None
+  }
+  let c = EncCtx(MutList[String].new(), MutMap[String, Int].new(), MutList[Int].new())
+  c.counter.push(0)
+  c.lines.push("; Keel inductive single-loop translation validation for ${src_f.name}")
+  c.lines.push("(set-logic ALL)")
+  bv_prelude().for_each(h => c.lines.push(h))
+
+  // Shared function parameters.
+  let s_entry_vals = MutMap[Int, String].new()
+  let d_entry_vals = MutMap[Int, String].new()
+  let s_vkeys = MutList[Int].new()
+  let d_vkeys = MutList[Int].new()
+  let mut pi = 0
+  while pi < sl.entry_blk.params.len {
+    let pname = "in_arg_${pi}"
+    c.lines.push("(declare-const ${pname} ${sort_str(sl.entry_blk.params[pi].1)})")
+    ignore(s_entry_vals.insert(sl.entry_blk.params[pi].0, pname))
+    ignore(d_entry_vals.insert(dl.entry_blk.params[pi].0, pname))
+    s_vkeys.push(sl.entry_blk.params[pi].0)
+    d_vkeys.push(dl.entry_blk.params[pi].0)
+    pi = pi + 1
+  }
+
+  // 1. Base case: run entry blocks and verify exact panic equivalence, equal initial cells,
+  //    and counter invariant (0 <= counter).
+  let s_ent = run_block(c, "src_ent", sl.entry_blk, s_entry_vals, MutMap[Int, String].new(), s_vkeys, sl.cells)
+  let d_ent = run_block(c, "dst_ent", dl.entry_blk, d_entry_vals, MutMap[Int, String].new(), d_vkeys, dl.cells)
+  let init_eqs = List[String].build { out =>
+    let mut k = 0
+    while k < sl.cells.len {
+      out.push("(= ${need(s_ent.cells.get(sl.cells[k]))} ${need(d_ent.cells.get(dl.cells[k]))})")
+      k = k + 1
+    }
+  }
+  let base_inv = "(bvsge ${need(s_ent.cells.get(sl.cells[sl.counter_idx]))} #x0000000000000000)"
+  let base_ok = "(and ${same_outcome(s_ent.ok, s_ent.ptag, s_ent.pspan, d_ent.ok, d_ent.ptag, d_ent.pspan)} (=> ${s_ent.ok} (and ${and_all(init_eqs)} ${base_inv})))"
+
+  // Arbitrary loop state satisfying Inv(s): 0 <= state[counter_idx].
+  let s_loop_cells = MutMap[Int, String].new()
+  let d_loop_cells = MutMap[Int, String].new()
+  let state_syms = MutList[String].new()
+  let mut ci = 0
+  while ci < sl.cells.len {
+    let sname = "state_${ci}"
+    c.lines.push("(declare-const ${sname} ${sort_str(sl.cell_tys[ci])})")
+    state_syms.push(sname)
+    ignore(s_loop_cells.insert(sl.cells[ci], sname))
+    ignore(d_loop_cells.insert(dl.cells[ci], sname))
+    ci = ci + 1
+  }
+  let state_inv = "(bvsge ${state_syms[sl.counter_idx]} #x0000000000000000)"
+
+  // 2. Inductive step: header + body under `state_inv` (and `s_ent.ok` so entry values are well-defined).
+  let s_hdr = run_block(c, "src_hdr", sl.header_blk, s_ent.vals, s_loop_cells, s_vkeys, sl.cells)
+  let d_hdr = run_block(c, "dst_hdr", dl.header_blk, d_ent.vals, d_loop_cells, d_vkeys, dl.cells)
+  let s_cond = match sl.header_blk.term { .Branch(cid, _, _) => need(s_hdr.vals.get(cid)), _ => return .None }
+  let d_cond = match dl.header_blk.term { .Branch(cid, _, _) => need(d_hdr.vals.get(cid)), _ => return .None }
+
+  let s_body = run_block(c, "src_body", sl.body_blk, s_hdr.vals, s_hdr.cells, s_vkeys, sl.cells)
+  let d_body = run_block(c, "dst_body", dl.body_blk, d_hdr.vals, d_hdr.cells, d_vkeys, dl.cells)
+  let next_eqs = List[String].build { out =>
+    let mut k = 0
+    while k < sl.cells.len {
+      out.push("(= ${need(s_body.cells.get(sl.cells[k]))} ${need(d_body.cells.get(dl.cells[k]))})")
+      k = k + 1
+    }
+  }
+  let next_inv = "(bvsge ${need(s_body.cells.get(sl.cells[sl.counter_idx]))} #x0000000000000000)"
+  let body_ok = "(and ${same_outcome(s_body.ok, s_body.ptag, s_body.pspan, d_body.ok, d_body.ptag, d_body.pspan)} (=> ${s_body.ok} (and ${and_all(next_eqs)} ${next_inv})))"
+  let hdr_ok = "(and ${same_outcome(s_hdr.ok, s_hdr.ptag, s_hdr.pspan, d_hdr.ok, d_hdr.ptag, d_hdr.pspan)} (=> ${s_hdr.ok} (= ${s_cond} ${d_cond})))"
+  let step_ok = "(=> (and ${s_ent.ok} ${state_inv}) (and ${hdr_ok} (=> (and ${s_hdr.ok} ${s_cond}) ${body_ok})))"
+
+  // 3. Exit case: when `!s_cond`, exit blocks agree on panic and return value.
+  let s_exit_init = clone_map(s_hdr.vals, s_vkeys.snapshot())
+  sl.exit_blk.params.for_each(p => { ignore(s_exit_init.insert(p.0, "0")); s_vkeys.push(p.0) })
+  let d_exit_init = clone_map(d_hdr.vals, d_vkeys.snapshot())
+  dl.exit_blk.params.for_each(p => { ignore(d_exit_init.insert(p.0, "0")); d_vkeys.push(p.0) })
+  let s_exit = run_block(c, "src_exit", sl.exit_blk, s_exit_init, s_hdr.cells, s_vkeys, sl.cells)
+  let d_exit = run_block(c, "dst_exit", dl.exit_blk, d_exit_init, d_hdr.cells, d_vkeys, dl.cells)
+  let s_ret = match sl.exit_blk.term { .Return(rid) => need(s_exit.vals.get(rid)), _ => return .None }
+  let d_ret = match dl.exit_blk.term { .Return(rid) => need(d_exit.vals.get(rid)), _ => return .None }
+  let exit_body_ok = "(and ${same_outcome(s_exit.ok, s_exit.ptag, s_exit.pspan, d_exit.ok, d_exit.ptag, d_exit.pspan)} (=> ${s_exit.ok} (= ${s_ret} ${d_ret})))"
+  let exit_ok = "(=> (and ${s_ent.ok} ${state_inv} ${s_hdr.ok} (not ${s_cond})) ${exit_body_ok})"
+
+  c.lines.push("(assert (not (and ${base_ok} ${step_ok} ${exit_ok})))")
+  c.lines.push("(check-sat)")
+  c.lines.push("")
+  .Some(c.lines.snapshot().join("\n"))
+}
+
+fn has_range_len(f: ir.Func) -> Bool / Mut {
+  let tys = MutMap[Int, ir.IrTy].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(tys.insert(p.0, p.1)))
+    b.code.for_each(i => ignore(tys.insert(i.dst, i.ty)))
+  })
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ci = 0
+    while ci < b.code.len {
+      let i = b.code[ci]
+      match i.op {
+        .FieldGet("len") if i.args.len == 1 => match tys.get(i.args[0]) {
+          .Some(.TRange) => return true,
+          _ => unit
+        },
+        _ => unit
+      }
+      ci = ci + 1
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+pub fn classify(src: ir.Func, dst: ir.Func) -> Proof / Mut {
+  if mut_effect(src) || mut_effect(dst) { return Proof(src.name, .Skipped("mut_unsupported"), .None) }
+  if !is_pure(src) || !is_pure(dst) { return Proof(src.name, .Skipped("impure_unsupported"), .None) }
+  if has_range_len(src) || has_range_len(dst) { return Proof(src.name, .Skipped("unsupported_range_len"), .None) }
+  if is_cyclic(src) || is_cyclic(dst) {
+    match (extract_canon_loop(src), extract_canon_loop(dst)) {
+      (.Some(sl), .Some(dl)) if sl.cells.len == dl.cells.len && sl.cell_tys == dl.cell_tys &&
+          sl.counter_idx == dl.counter_idx =>
+        return Proof(src.name, .LoopInductiveExact, .None),
+      _ => return Proof(src.name, .Skipped("bounded_only"), .None)
+    }
+  }
+  Proof(src.name, .DagExact, .None)
+}
+
+pub fn emit_func(schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func) -> Proof / Mut {
+  if mut_effect(src) || mut_effect(dst) { return Proof(src.name, .Skipped("mut_unsupported"), .None) }
+  if !is_pure(src) || !is_pure(dst) { return Proof(src.name, .Skipped("impure_unsupported"), .None) }
+  if has_range_len(src) || has_range_len(dst) { return Proof(src.name, .Skipped("unsupported_range_len"), .None) }
+  if !is_cyclic(src) && !is_cyclic(dst) {
+    let ob = smt.emit_exact_hint_obligation(schemas, src, dst)
+    return match ob.ob_kind {
+      .DagExact => Proof(src.name, .DagExact, .Some(ob)),
+      .Skipped(reason) => Proof(src.name, .Skipped(reason), .None),
+      _ => Proof(src.name, .Skipped("bounded_only"), .None)
+    }
+  }
+  match (extract_canon_loop(src), extract_canon_loop(dst)) {
+    (.Some(sl), .Some(dl)) => match build_inductive_smt(src, dst, sl, dl) {
+      .Some(smt2) => {
+        let ob = smt.Obligation(src.name, .LoopInductiveExact, .Some(smt2), .None)
+        Proof(src.name, .LoopInductiveExact, .Some(ob))
+      },
+      .None => Proof(src.name, .Skipped("bounded_only"), .None)
+    },
+    _ => Proof(src.name, .Skipped("bounded_only"), .None)
+  }
+}
+
+pub fn emit(src: ir_validate.Verified, dst: ir_validate.Verified) -> List[Proof] / Mut {
+  let a = ir_validate.program(src)
+  let b = ir_validate.program(dst)
+  let by_name = MutMap[String, ir.Func].new()
+  b.functions.for_each(g => ignore(by_name.insert(g.name, g)))
+  let out = MutList[Proof].new()
+  a.functions.for_each(f => {
+    match by_name.get(f.name) {
+      .Some(g) => out.push(emit_func(a.schemas, f, g)),
+      .None => out.push(Proof(f.name, .Skipped("missing_destination"), .None))
+    }
+  })
+  out.snapshot()
+}

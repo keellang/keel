@@ -3,6 +3,9 @@ module ir.ir_opt
 
 import module ir.ir
 import module ir.ir_aegraph as aegraph
+import module ir.ir_licm as licm
+import module ir.ir_opt_mut as opt_mut
+import module ir.ir_ranges as ranges
 import module ir.ir_rules as r
 import module ir.ir_text
 import module ir.ir_validate
@@ -21,9 +24,10 @@ const egraph_max_nodes: Int = 32
 
 pub record Stats(st_funcs_considered: Int, st_funcs_optimized: Int, st_const_folds: Int,
   st_algebraic_rewrites: Int, st_projection_forwards: Int, st_gvn_eliminations: Int,
-  st_cfg_simplifications: Int, st_dce_eliminations: Int, st_rounds: Int, st_egraph_rewrites: Int)
+  st_cfg_simplifications: Int, st_dce_eliminations: Int, st_rounds: Int, st_egraph_rewrites: Int,
+  st_mut_opts: Int, st_licm_hoists: Int, st_iv_wrapping_rewrites: Int)
 
-pub fn empty_stats() -> Stats / {} = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+pub fn empty_stats() -> Stats / {} = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 pub fn is_pure_func(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 &&
@@ -162,8 +166,12 @@ fn total(d: Facts, i: ir.Instr) -> Bool / {} = match i.op {
   .TupleMake => true, .TupleGet(_) => true, .Copy(_) => true, .Variant(_, _) => true,
   .TagIs(_) => true, .Payload(_) => true, .ListMake => true, .ClosureMake(_) => true,
   .Construct(n) => immutable_record(d, n),
-  .FieldGet(_) => match arg_ty(d, i) {
-    .TNominal(n, _) => immutable_record(d, n), .TRange => true, .TFailure => true, _ => false
+  .FieldGet(k) => match arg_ty(d, i) {
+    .TNominal(n, _) => immutable_record(d, n),
+    .TRange => r.has(["start", "stop", "inclusive"], k),
+    .TFailure => true,
+    .TBytes => k == "len", .TList(_) => k == "len", .TSet(_) => k == "len", .TMap(_, _) => k == "len",
+    _ => false
   },
   _ => false
 }
@@ -1047,6 +1055,38 @@ fn egraph(st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) ->
   out
 }
 
+fn optimize_mut_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
+  let (cur0, ms0) = opt_mut.optimize_func(c.enable_const_fold, c.enable_algebraic,
+    c.enable_projection, c.enable_gvn, c.enable_cfg_simplify, c.enable_dce, c.max_rounds, schemas, f)
+  let (cur1, hoists) = licm.run(schemas, cur0)
+  let (cur2, iv_rewrites) = ranges.rewrite_canonical_ivs(cur1)
+  let (cur3, ms1) = if hoists > 0 || iv_rewrites > 0 {
+    opt_mut.optimize_func(c.enable_const_fold, c.enable_algebraic,
+      c.enable_projection, c.enable_gvn, c.enable_cfg_simplify, c.enable_dce, 1, schemas, cur2)
+  } else {
+    (cur2, opt_mut.empty_mut_stats())
+  }
+  let final_f = opt_mut.recompute_self_tail(cur3.copy(blocks = compact_slots_if_sparse(cur3.blocks)))
+  let mut_changes = opt_mut.total_changes(ms0) + opt_mut.total_changes(ms1)
+  let changed = mut_changes > 0 || hoists > 0 || iv_rewrites > 0
+  let s = st[0]
+  st.set(0, s.copy(
+    st_funcs_considered = s.st_funcs_considered + 1,
+    st_funcs_optimized = s.st_funcs_optimized + (if changed { 1 } else { 0 }),
+    st_const_folds = s.st_const_folds + ms0.ms_const_folds + ms1.ms_const_folds,
+    st_algebraic_rewrites = s.st_algebraic_rewrites + ms0.ms_algebraic_rewrites + ms1.ms_algebraic_rewrites,
+    st_projection_forwards = s.st_projection_forwards + ms0.ms_projection_forwards + ms1.ms_projection_forwards,
+    st_gvn_eliminations = s.st_gvn_eliminations + ms0.ms_gvn_eliminations + ms1.ms_gvn_eliminations,
+    st_cfg_simplifications = s.st_cfg_simplifications + ms0.ms_cfg_simplifications + ms1.ms_cfg_simplifications,
+    st_dce_eliminations = s.st_dce_eliminations + ms0.ms_dce_eliminations + ms1.ms_dce_eliminations,
+    st_rounds = s.st_rounds + ms0.ms_rounds + ms1.ms_rounds,
+    st_mut_opts = s.st_mut_opts + mut_changes,
+    st_licm_hoists = s.st_licm_hoists + hoists,
+    st_iv_wrapping_rewrites = s.st_iv_wrapping_rewrites + iv_rewrites
+  ))
+  final_f
+}
+
 fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
   let mut cur = f
   let mut rounds = 0
@@ -1063,10 +1103,24 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
     changed = before != st[0]
     rounds = rounds + 1
   }
+  let (cur_licm, hoists) = licm.run(schemas, cur)
+  let (cur_iv, iv_rewrites) = ranges.rewrite_canonical_ivs(cur_licm)
+  cur = cur_iv
+  if hoists > 0 || iv_rewrites > 0 {
+    if c.enable_const_fold || c.enable_algebraic || c.enable_projection || c.enable_gvn {
+      cur = forward(c, st, schemas, cur)
+    }
+    if c.enable_cfg_simplify { cur = simplify_cfg(cur, st) }
+    if c.enable_dce { cur = dce(cur, schemas, st) }
+    rounds = rounds + 1
+  }
   cur = cur.copy(blocks = compact_slots_if_sparse(cur.blocks))
-  let end_stats = st[0]
-  let delta = if end_stats == start { 0 } else { 1 }
-  st.set(0, end_stats.copy(st_funcs_considered = start.st_funcs_considered + 1,
+  let mid_stats = st[0].copy(
+    st_licm_hoists = st[0].st_licm_hoists + hoists,
+    st_iv_wrapping_rewrites = st[0].st_iv_wrapping_rewrites + iv_rewrites
+  )
+  let delta = if mid_stats == start { 0 } else { 1 }
+  st.set(0, mid_stats.copy(st_funcs_considered = start.st_funcs_considered + 1,
     st_funcs_optimized = start.st_funcs_optimized + delta, st_rounds = start.st_rounds + rounds))
   let mut j = 0
   while j < cur.blocks.len {
@@ -1098,6 +1152,7 @@ pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[
   p.functions.for_each(f => {
     if !c.enabled { out.push(f) }
     else if is_pure_func(f) { out.push(optimize_func(c, st, p.schemas, f)) }
+    else if opt_mut.is_eligible(f) { out.push(optimize_mut_func(c, st, p.schemas, f)) }
     else { out.push(devirt_impure_func(c, st, f)) }
   })
   let result = ir_validate.validate_program(p.copy(functions = out.snapshot()))?
