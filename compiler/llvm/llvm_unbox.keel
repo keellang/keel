@@ -757,10 +757,9 @@ fn bump_def(defs: MutMap[Int, Int], slot: Int) -> Unit / Mut {
   ignore(defs.insert(slot, next))
 }
 
-fn collect_all_used_slots(f: ir.Func) -> Set[Int] / Mut {
+fn term_uses(f: ir.Func) -> MutSet[Int] / Mut {
   let used = MutSet[Int].new()
   f.blocks.for_each(b => {
-    b.code.for_each(ins => ins.args.for_each(a => ignore(used.insert(a))))
     match b.term {
       .Goto(edge) => edge.args.for_each(a => ignore(used.insert(a))),
       .Branch(v, yes, no) => {
@@ -778,7 +777,60 @@ fn collect_all_used_slots(f: ir.Func) -> Set[Int] / Mut {
       .Unreachable => unit
     }
   })
+  used
+}
+
+pub fn all_uses(f: ir.Func) -> Set[Int] / Mut {
+  let used = term_uses(f)
+  f.blocks.for_each(b => b.code.for_each(ins => ins.args.for_each(a => ignore(used.insert(a)))))
   used.snapshot()
+}
+
+// Edge arguments (including phi inputs), returns, tail calls, and every
+// operand other than a direct byte read disqualify the entire view.
+pub fn private_views(f: ir.Func, st: Map[Int, ir.IrTy]) -> (Set[Int], Set[Int]) / Mut {
+  let pops = MutSet[Int].new()
+  let views = MutSet[Int].new()
+  let defs = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_def(defs, p.0))
+    b.code.for_each(ins => {
+      bump_def(defs, ins.dst)
+      match ins.op {
+        .StringOp("bytes") if ins.args.len == 1 && ins.ty == ir.IrTy.TBytes &&
+          slot_is_in(st, ins.args[0], .TString) => ignore(views.insert(ins.dst)),
+        .CollectionOp("pop") if ins.args.len == 1 &&
+          (slot_is_in(st, ins.args[0], .TMutList(.TInt)) ||
+           slot_is_in(st, ins.args[0], .TMutList(.TFloat))) => ignore(pops.insert(ins.dst)),
+        _ => unit
+      }
+    })
+  })
+  if views.len == 0 && pops.len == 0 { return (views.snapshot(), pops.snapshot()) }
+  let escapes = term_uses(f)
+  f.blocks.for_each(b => b.code.for_each(ins => {
+    let projection = match ins.op {
+      .Payload(0) => ins.ty == ir.IrTy.TInt || ins.ty == ir.IrTy.TFloat,
+      .TagIs(tag) => tag == "Some" || tag == "None",
+      _ => false
+    }
+    ins.args.for_each(a => if pops.contains(a) && (!projection || ins.args.len != 1) { ignore(pops.remove(a)) })
+    let read = match ins.op {
+      .FieldGet("len") => ins.args.len == 1,
+      .StringOp("len") => ins.args.len == 1,
+      .CollectionOp("len") => ins.args.len == 1,
+      .Index => ins.args.len == 2,
+      .StringOp("byte_at") => ins.args.len == 2,
+      _ => false
+    }
+    ins.args.for_each(a => if views.contains(a) && (!read || ins.args[0] != a ||
+        ins.ty != ir.IrTy.TInt || !is_single_def(defs, a)) { ignore(views.remove(a)) })
+  }))
+  defs.entries().for_each(p => if escapes.contains(p.0) || p.1 != 1 {
+    ignore(views.remove(p.0))
+    ignore(pops.remove(p.0))
+  })
+  (views.snapshot(), pops.snapshot())
 }
 
 pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
@@ -899,11 +951,34 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
   })
   if !changed { return f }
   let f1 = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, pass1_blocks.snapshot(), f.self_tail)
-  let used = collect_all_used_slots(f1)
+  // Follow live definitions backwards from effects and terminators. A
+  // removed singleton list no longer keeps its show and evidence alive.
+  let used = term_uses(f1)
+  let candidates = MutMap[Int, List[Int]].new()
+  f1.blocks.for_each(b => b.code.for_each(ins => {
+    if is_single_def(defs, ins.dst) && is_peephole_removable(ins.op) {
+      ignore(candidates.insert(ins.dst, ins.args))
+    } else {
+      ins.args.for_each(a => ignore(used.insert(a)))
+    }
+  }))
+  let pending = MutList[Int].new()
+  candidates.entries().for_each(p => if used.contains(p.0) { pending.push(p.0) })
+  let mut pos = 0
+  while pos < pending.len {
+    match candidates.get(pending[pos]) {
+      .Some(args) => args.for_each(a => if !used.contains(a) {
+        ignore(used.insert(a))
+        pending.push(a)
+      }),
+      .None => unit
+    }
+    pos = pos + 1
+  }
   let final_blocks = f1.blocks.map(b => {
     let pcode = List[ir.Instr].build { out =>
       b.code.for_each(ins => {
-        if used.contains(ins.dst) || !is_single_def(defs, ins.dst) || !is_peephole_removable(ins.op) {
+        if used.contains(ins.dst) || !candidates.contains(ins.dst) {
           out.push(ins)
         }
       })
@@ -1313,30 +1388,6 @@ fn collect_cross_block_scalars(f: ir.Func, st: Map[Int, ir.IrTy],
                                unbox_suspends: Set[(Int, Int)]) -> List[(Int, ir.IrTy)] / Mut =
   collect_cross_block_slots(f, st, unbox_suspends, false)
 
-fn collect_used_slots(f: ir.Func) -> Set[Int] / Mut {
-  let used = MutSet[Int].new()
-  f.blocks.for_each(b => {
-    b.code.for_each(ins => ins.args.for_each(a => ignore(used.insert(a))))
-    match b.term {
-      .Goto(edge) => edge.args.for_each(a => ignore(used.insert(a))),
-      .Branch(v, yes, no) => {
-        ignore(used.insert(v))
-        yes.args.for_each(a => ignore(used.insert(a)))
-        no.args.for_each(a => ignore(used.insert(a)))
-      },
-      .SwitchTag(v, cases, fallback) => {
-        ignore(used.insert(v))
-        cases.for_each(c => c.1.args.for_each(a => ignore(used.insert(a))))
-        fallback.args.for_each(a => ignore(used.insert(a)))
-      },
-      .Return(v) => if f.ret != ir.IrTy.TUnit { ignore(used.insert(v)) },
-      .TailSelf(args) => args.for_each(a => ignore(used.insert(a))),
-      .Unreachable => unit
-    }
-  })
-  used.snapshot()
-}
-
 fn func_has_loop(f: ir.Func) -> Bool / Mut {
   if f.self_tail { return true }
   let idx_map = Map[Int, Int].build { m =>
@@ -1479,7 +1530,7 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
   if scalar_ops == 0 && local_cell_list.len == 0 {
     return UnboxPlan(.NoUnbox, [], empty_set, local_cells, local_cell_list, empty_set, false)
   }
-  let used_slots = collect_used_slots(f)
+  let used_slots = all_uses(f)
   let susp_set = unbox_suspends.snapshot()
   let alloc_scalars = collect_cross_block_scalars(f, st, susp_set)
   let alloc_scalar_set = Set[Int].build { s =>
@@ -1490,10 +1541,13 @@ pub fn plan_func_unbox(f: ir.Func, st: Map[Int, ir.IrTy], ctfe_reachable: Bool, 
     return UnboxPlan(.InPlaceUnbox, alloc_scalars, alloc_scalar_set, local_cells, local_cell_list, used_slots, false)
   }
   let has_loop = func_has_loop(f)
+  // Shared by symbol discovery and emission.
+  let within_budget = func_ir_size(f) <= 250 || scalar_ops * 2 >= rt_box_ops
   let want_companion =
-    fast_calls >= 2 ||
-    (calls_self && (scalar_ops >= 3 || local_cell_list.len > 0)) ||
-    (has_loop && (fast_calls > 0 || ((local_cell_list.len > 0 || scalar_ops >= 6) && scalar_ops >= rt_box_ops))) ||
+    (within_budget && (fast_calls >= 2 ||
+      (calls_self && (scalar_ops >= 3 || local_cell_list.len > 0)) ||
+      (has_loop && fast_calls > 0))) ||
+    (has_loop && (local_cell_list.len > 0 || scalar_ops >= 6) && scalar_ops >= rt_box_ops) ||
     (has_direct_call && !has_indirect_call && scalar_ops >= 6 && scalar_ops >= rt_box_ops) ||
     (local_cell_list.len >= 2 && scalar_ops >= rt_box_ops * 2)
   if !want_companion {

@@ -168,6 +168,7 @@ pub fn plan_fast_mut_fns(funcs: List[ir.Func], ctfe: Set[String],
         if p_ok {
           let st = unbox.slot_types(f)
           let cells = unbox.non_escaping_scalar_cells_with(f, st, false)
+          let live = unbox.all_uses(f)
           let mut entry_ps: List[(Int, ir.IrTy)] = []
           f.blocks.for_each(b => if b.label == f.entry { entry_ps = b.params })
           if entry_ps.len == f.params.len {
@@ -296,7 +297,7 @@ pub fn plan_fast_mut_fns(funcs: List[ir.Func], ctfe: Set[String],
                   },
                   .CollectionOp("pop") => {
                     has_mut = true
-                    if b_loop || a.len != 1 || !param_idx_of.contains(a[0]) ||
+                    if (b_loop && live.contains(ins.dst)) || a.len != 1 || !param_idx_of.contains(a[0]) ||
                        !(match defs.get(a[0]) { .Some(1) => true, _ => false }) {
                       ok = false
                     } else {
@@ -305,7 +306,9 @@ pub fn plan_fast_mut_fns(funcs: List[ir.Func], ctfe: Set[String],
                         (.Some(.TMutList(.TFloat)), .Some(.TFloat)) => true,
                         _ => false
                       }
-                      if pop_ok { max_nursery = max_nursery + 64 } else { ok = false }
+                      if !pop_ok { ok = false } else {
+                        if live.contains(ins.dst) { max_nursery = max_nursery + 64 }
+                      }
                     }
                   },
                   .TagIs(tag) => {
@@ -586,6 +589,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
   }
   let st = unbox.slot_types(f)
   let local_cells = unbox.non_escaping_scalar_cells_with(f, st, false)
+  let live = unbox.all_uses(f)
   let alloc_slots = collect_mut_alloc_slots(f, st)
   let alloc_set = Set[Int].build { s => alloc_slots.for_each(p => ignore(s.insert(p.0))) }
   let entry_params = match blks.get(f.entry) { .Some(ps) => ps, .None => panic("missing mut entry") }
@@ -881,7 +885,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
         .StringOp("len") => {
           let obj = mread(c, regs, a[0], .TBytes)
           let k = mfresh(c)
-          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
           let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else {
             body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n")
             "%mbl64.${k}"
@@ -892,19 +896,19 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           let obj = mread(c, regs, a[0], .TBytes)
           let idx = mread(c, regs, a[1], .TInt)
           let k = mfresh(c)
-          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
           let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else {
             body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n")
             "%mbl64.${k}"
           }
           body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mbld.${k}, label %mpan.${k}\nmpan.${k}:\n")
           emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
-          body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}, !tbaa !11\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}, !tbaa !11\n")
+          body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
           let idx_sz = if cfg.ptr_bits == 64 { idx } else {
             body.push("  %mbi32.${k} = trunc i64 ${idx} to i32\n")
             "%mbi32.${k}"
           }
-          body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1, !tbaa !12\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
+          body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1${meta.tbaa(m, 12)}\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
           mbind(c, regs, dst, .TInt, "%mb64.${k}")
         },
         .FieldGet("len") => {
@@ -913,19 +917,19 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           match rty {
             .TBytes => {
               let obj = mread(c, regs, a[0], .TBytes)
-              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else { body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n"); "%mbl64.${k}" }
               mbind(c, regs, dst, .TInt, len64)
             },
             .TMutList(_) => {
               let (_, lptr, _, _) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml cache") }
-              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
               mbind(c, regs, dst, .TInt, len64)
             },
             _ => {
               let obj = mread(c, regs, a[0], rty)
-              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
               mbind(c, regs, dst, .TInt, len64)
             }
@@ -938,7 +942,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
             .Some((_, lp, _, _)) => lp,
             .None => mread(c, regs, a[0], rty)
           }
-          body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+          body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
           let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
           mbind(c, regs, dst, .TInt, len64)
         },
@@ -948,7 +952,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           let fidx = match schema_fields.get((sname, fld)) { .Some(i) => i, .None => panic("missing fidx") }
           let obj = mread(c, regs, a[0], rty)
           let k = mfresh(c)
-          body.push("  %mfg.vp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 1\n  %mfg.rw.${k} = load i64, ptr %mfg.vp.${k}, align 8, !tbaa !16\n")
+          body.push("  %mfg.vp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 1\n  %mfg.rw.${k} = load i64, ptr %mfg.vp.${k}, align 8${meta.tbaa(m, 16)}\n")
           if ins.ty == ir.IrTy.TBytes {
             body.push("  %mfg.p.${k} = inttoptr i64 %mfg.rw.${k} to ptr\n")
             mbind(c, regs, dst, .TBytes, "%mfg.p.${k}")
@@ -965,7 +969,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           let vv = mread(c, regs, a[1], vty)
           let bits = emit_mut_scalar_bits(c, vty, vv)
           let k = mfresh(c)
-          body.push("  %mfs.fp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}\n  %mfs.vt.${k} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(vty)}, 0\n  %mfs.vv.${k} = insertvalue %KeelVal %mfs.vt.${k}, i64 ${bits}, 1\n  store %KeelVal %mfs.vv.${k}, ptr %mfs.fp.${k}, align 8, !tbaa !16\n")
+          body.push("  %mfs.fp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}\n  %mfs.vt.${k} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(vty)}, 0\n  %mfs.vv.${k} = insertvalue %KeelVal %mfs.vt.${k}, i64 ${bits}, 1\n  store %KeelVal %mfs.vv.${k}, ptr %mfs.fp.${k}, align 8${meta.tbaa(m, 16)}\n")
         },
         .Index => {
           let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing idx recv") }
@@ -974,24 +978,24 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           match rty {
             .TBytes => {
               let obj = mread(c, regs, a[0], .TBytes)
-              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else { body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n"); "%mbl64.${k}" }
               body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mbld.${k}, label %mpan.${k}\nmpan.${k}:\n")
               emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
-              body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}, !tbaa !11\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}, !tbaa !11\n")
+              body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}${meta.tbaa(m, 11)}\n")
               let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mbi32.${k} = trunc i64 ${idx} to i32\n"); "%mbi32.${k}" }
-              body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1, !tbaa !12\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
+              body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1${meta.tbaa(m, 12)}\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
               mbind(c, regs, dst, .TInt, "%mb64.${k}")
             },
             .TMutList(_) => {
               let (_, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
-              body.push("  %milp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %miln.${k} = load ${sz_ty}, ptr %milp.${k}, align ${ptr_align}, !tbaa !9\n")
+              body.push("  %milp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %miln.${k} = load ${sz_ty}, ptr %milp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%miln.${k}" } else { body.push("  %miln64.${k} = zext i32 %miln.${k} to i64\n"); "%miln64.${k}" }
               body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mild.${k}, label %mpan.${k}\nmpan.${k}:\n")
               emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
               body.push("mild.${k}:\n")
               let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mii32.${k} = trunc i64 ${idx} to i32\n"); "%mii32.${k}" }
-              body.push("  %miep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  %miw.${k} = load i64, ptr %miep.${k}, align 8, !tbaa !10\n")
+              body.push("  %miep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  %miw.${k} = load i64, ptr %miep.${k}, align 8${meta.tbaa(m, 10)}\n")
               if is_f64 {
                 body.push("  %mif.${k} = bitcast i64 %miw.${k} to double\n")
                 mbind(c, regs, dst, .TFloat, "%mif.${k}")
@@ -1002,13 +1006,13 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
             .TList(inner) => {
               let lptr = mread(c, regs, a[0], rty)
               let arity = match is_mut_class(inner, schema_kinds, schema_fields) { .Some((_, ar)) => ar, .None => 1 }
-              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mlln.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mlln.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
               let len64 = if cfg.ptr_bits == 64 { "%mlln.${k}" } else { body.push("  %mlln64.${k} = zext i32 %mlln.${k} to i64\n"); "%mlln64.${k}" }
               body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mld.${k}, label %mpan.${k}\nmpan.${k}:\n")
               emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
               body.push("mld.${k}:\n")
               let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mli32.${k} = trunc i64 ${idx} to i32\n"); "%mli32.${k}" }
-              body.push("  %mlap.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 2\n  %mla.${k} = load ptr, ptr %mlap.${k}, align ${ptr_align}, !tbaa !9\n  %mlep.${k} = getelementptr inbounds %KeelObjValArray, ptr %mla.${k}, i32 0, i32 2, ${sz_ty} ${idx_sz}, i32 1\n  %mlrw.${k} = load i64, ptr %mlep.${k}, align 8, !tbaa !14\n  %mlp.${k} = inttoptr i64 %mlrw.${k} to ptr\n  %mlnn.${k} = icmp ne ptr %mlp.${k}, null\n  br i1 %mlnn.${k}, label %mlk.${k}, label %mpan2.${k}\nmpan2.${k}:\n")
+              body.push("  %mlap.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 2\n  %mla.${k} = load ptr, ptr %mlap.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mlep.${k} = getelementptr inbounds %KeelObjValArray, ptr %mla.${k}, i32 0, i32 2, ${sz_ty} ${idx_sz}, i32 1\n  %mlrw.${k} = load i64, ptr %mlep.${k}, align 8${meta.tbaa(m, 14)}\n  %mlp.${k} = inttoptr i64 %mlrw.${k} to ptr\n  %mlnn.${k} = icmp ne ptr %mlp.${k}, null\n  br i1 %mlnn.${k}, label %mlk.${k}, label %mpan2.${k}\nmpan2.${k}:\n")
               emit_post_panic(c, m, reloc_spans, ins.at, "invalid verified IR: index")
               body.push("mlk.${k}:\n  %mlkp.${k} = getelementptr inbounds %KeelObjHdr, ptr %mlp.${k}, i32 0, i32 0\n  %mlkv.${k} = load i8, ptr %mlkp.${k}, align 1\n  %mlkm.${k} = icmp eq i8 %mlkv.${k}, ${abi.obj_class}\n  %mclp.${k} = getelementptr inbounds %KeelObjRecord, ptr %mlp.${k}, i32 0, i32 2\n  %mcln.${k} = load ${sz_ty}, ptr %mclp.${k}, align ${ptr_align}\n  %mclo.${k} = icmp uge ${sz_ty} %mcln.${k}, ${arity}\n  %mlok.${k} = and i1 %mlkm.${k}, %mclo.${k}\n  br i1 %mlok.${k}, label %mlgo.${k}, label %mpan2.${k}\nmlgo.${k}:\n")
               mbind(c, regs, dst, inner, "%mlp.${k}")
@@ -1023,13 +1027,13 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           let vv = mread(c, regs, a[2], et)
           let bits = emit_mut_scalar_bits(c, et, vv)
           let k = mfresh(c)
-          body.push("  %mslp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %msln.${k} = load ${sz_ty}, ptr %mslp.${k}, align ${ptr_align}, !tbaa !9\n")
+          body.push("  %mslp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %msln.${k} = load ${sz_ty}, ptr %mslp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n")
           let len64 = if cfg.ptr_bits == 64 { "%msln.${k}" } else { body.push("  %msln64.${k} = zext i32 %msln.${k} to i64\n"); "%msln64.${k}" }
           body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %msst.${k}, label %mpan.${k}\nmpan.${k}:\n")
           emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
           body.push("msst.${k}:\n")
           let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %msi32.${k} = trunc i64 ${idx} to i32\n"); "%msi32.${k}" }
-          body.push("  %msep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  store i64 ${bits}, ptr %msep.${k}, align 8, !tbaa !10\n  %msvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %msv.${k} = load i64, ptr %msvp.${k}, align 8, !tbaa !8\n  %msvn.${k} = add i64 %msv.${k}, 1\n  store i64 %msvn.${k}, ptr %msvp.${k}, align 8, !tbaa !8\n")
+          body.push("  %msep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  store i64 ${bits}, ptr %msep.${k}, align 8${meta.tbaa(m, 10)}\n  %msvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %msv.${k} = load i64, ptr %msvp.${k}, align 8${meta.tbaa(m, 8)}\n  %msvn.${k} = add i64 %msv.${k}, 1\n  store i64 %msvn.${k}, ptr %msvp.${k}, align 8${meta.tbaa(m, 8)}\n")
         },
         .CollectionOp("push") => {
           let (mlptr, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
@@ -1037,22 +1041,29 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           let vv = mread(c, regs, a[1], et)
           let bits = emit_mut_scalar_bits(c, et, vv)
           let k = mfresh(c)
-          body.push("  %mplp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpln.${k} = load ${sz_ty}, ptr %mplp.${k}, align ${ptr_align}, !tbaa !9\n  %mpep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mpln.${k}\n  store i64 ${bits}, ptr %mpep.${k}, align 8, !tbaa !10\n  %mpnx.${k} = add ${sz_ty} %mpln.${k}, 1\n  store ${sz_ty} %mpnx.${k}, ptr %mplp.${k}, align ${ptr_align}, !tbaa !9\n  %mpvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpv.${k} = load i64, ptr %mpvp.${k}, align 8, !tbaa !8\n  %mpvn.${k} = add i64 %mpv.${k}, 1\n  store i64 %mpvn.${k}, ptr %mpvp.${k}, align 8, !tbaa !8\n")
+          body.push("  %mplp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpln.${k} = load ${sz_ty}, ptr %mplp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mpln.${k}\n  store i64 ${bits}, ptr %mpep.${k}, align 8${meta.tbaa(m, 10)}\n  %mpnx.${k} = add ${sz_ty} %mpln.${k}, 1\n  store ${sz_ty} %mpnx.${k}, ptr %mplp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpv.${k} = load i64, ptr %mpvp.${k}, align 8${meta.tbaa(m, 8)}\n  %mpvn.${k} = add i64 %mpv.${k}, 1\n  store i64 %mpvn.${k}, ptr %mpvp.${k}, align 8${meta.tbaa(m, 8)}\n")
         },
         .CollectionOp("pop") => {
           let (mlptr, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
           let et = if is_f64 { ir.IrTy.TFloat } else { ir.IrTy.TInt }
-          let owner_sym = meta.intern_string(m, "Option")
-          let none_sym = meta.intern_string(m, "None")
-          let some_sym = meta.intern_string(m, "Some")
-          let hdr_bytes = if cfg.ptr_bits == 64 { 48 } else { 32 }
-          let k = mfresh(c)
-          body.push("  %mpolp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpoln.${k} = load ${sz_ty}, ptr %mpolp.${k}, align ${ptr_align}, !tbaa !9\n  %mpoe.${k} = icmp eq ${sz_ty} %mpoln.${k}, 0\n  br i1 %mpoe.${k}, label %mpon.${k}, label %mpos.${k}\nmpon.${k}:\n")
-          let nobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes)
-          body.push("  %mpono.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mpono.${k}, align ${ptr_align}\n  %mpont.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 2\n  store ptr ${none_sym}, ptr %mpont.${k}, align ${ptr_align}\n  %mponl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 3\n  store ${sz_ty} 0, ptr %mponl.${k}, align ${ptr_align}\n  br label %mpoj.${k}\nmpos.${k}:\n  %mponx.${k} = sub ${sz_ty} %mpoln.${k}, 1\n  store ${sz_ty} %mponx.${k}, ptr %mpolp.${k}, align ${ptr_align}, !tbaa !9\n  %mpovp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpov.${k} = load i64, ptr %mpovp.${k}, align 8, !tbaa !8\n  %mpovn.${k} = add i64 %mpov.${k}, 1\n  store i64 %mpovn.${k}, ptr %mpovp.${k}, align 8, !tbaa !8\n  %mpoep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mponx.${k}\n  %mpoel.${k} = load i64, ptr %mpoep.${k}, align 8, !tbaa !10\n")
-          let sobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes + 16)
-          body.push("  %mposo.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mposo.${k}, align ${ptr_align}\n  %mpost.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 2\n  store ptr ${some_sym}, ptr %mpost.${k}, align ${ptr_align}\n  %mposl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 3\n  store ${sz_ty} 1, ptr %mposl.${k}, align ${ptr_align}\n  %mpostp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 0\n  store i64 ${unbox.scalar_tag(et)}, ptr %mpostp.${k}, align 8\n  %mposvp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 1\n  store i64 %mpoel.${k}, ptr %mposvp.${k}, align 8\n  br label %mpoj.${k}\nmpoj.${k}:\n  %mpor.${k} = phi ptr [ ${nobj}, %mpon.${k} ], [ ${sobj}, %mpos.${k} ]\n")
-          mbind(c, regs, dst, ins.ty, "%mpor.${k}")
+          if !live.contains(dst) {
+            // All guards are pre-commit. Neither arm needs a nursery bump.
+            let k = mfresh(c)
+            body.push("  %mpolp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpoln.${k} = load ${sz_ty}, ptr %mpolp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpoe.${k} = icmp eq ${sz_ty} %mpoln.${k}, 0\n  br i1 %mpoe.${k}, label %mpoj.${k}, label %mpos.${k}\nmpos.${k}:\n")
+            body.push("  %mponx.${k} = sub ${sz_ty} %mpoln.${k}, 1\n  store ${sz_ty} %mponx.${k}, ptr %mpolp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpovp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpov.${k} = load i64, ptr %mpovp.${k}, align 8${meta.tbaa(m, 8)}\n  %mpovn.${k} = add i64 %mpov.${k}, 1\n  store i64 %mpovn.${k}, ptr %mpovp.${k}, align 8${meta.tbaa(m, 8)}\n  %mpoep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mponx.${k}\n  store i64 0, ptr %mpoep.${k}, align 8${meta.tbaa(m, 10)}\n  br label %mpoj.${k}\nmpoj.${k}:\n")
+          } else {
+            let owner_sym = meta.intern_string(m, "Option")
+            let none_sym = meta.intern_string(m, "None")
+            let some_sym = meta.intern_string(m, "Some")
+            let hdr_bytes = if cfg.ptr_bits == 64 { 48 } else { 32 }
+            let k = mfresh(c)
+            body.push("  %mpolp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpoln.${k} = load ${sz_ty}, ptr %mpolp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpoe.${k} = icmp eq ${sz_ty} %mpoln.${k}, 0\n  br i1 %mpoe.${k}, label %mpon.${k}, label %mpos.${k}\nmpon.${k}:\n")
+            let nobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes)
+            body.push("  %mpono.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mpono.${k}, align ${ptr_align}\n  %mpont.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 2\n  store ptr ${none_sym}, ptr %mpont.${k}, align ${ptr_align}\n  %mponl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 3\n  store ${sz_ty} 0, ptr %mponl.${k}, align ${ptr_align}\n  br label %mpoj.${k}\nmpos.${k}:\n  %mponx.${k} = sub ${sz_ty} %mpoln.${k}, 1\n  store ${sz_ty} %mponx.${k}, ptr %mpolp.${k}, align ${ptr_align}${meta.tbaa(m, 9)}\n  %mpovp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpov.${k} = load i64, ptr %mpovp.${k}, align 8${meta.tbaa(m, 8)}\n  %mpovn.${k} = add i64 %mpov.${k}, 1\n  store i64 %mpovn.${k}, ptr %mpovp.${k}, align 8${meta.tbaa(m, 8)}\n  %mpoep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mponx.${k}\n  %mpoel.${k} = load i64, ptr %mpoep.${k}, align 8${meta.tbaa(m, 10)}\n")
+            let sobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes + 16)
+            body.push("  %mposo.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mposo.${k}, align ${ptr_align}\n  %mpost.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 2\n  store ptr ${some_sym}, ptr %mpost.${k}, align ${ptr_align}\n  %mposl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 3\n  store ${sz_ty} 1, ptr %mposl.${k}, align ${ptr_align}\n  %mpostp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 0\n  store i64 ${unbox.scalar_tag(et)}, ptr %mpostp.${k}, align 8\n  %mposvp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 1\n  store i64 %mpoel.${k}, ptr %mposvp.${k}, align 8\n  br label %mpoj.${k}\nmpoj.${k}:\n  %mpor.${k} = phi ptr [ ${nobj}, %mpon.${k} ], [ ${sobj}, %mpos.${k} ]\n")
+            mbind(c, regs, dst, ins.ty, "%mpor.${k}")
+          }
         },
         .TagIs(tag) => {
           let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing tag_is recv") }

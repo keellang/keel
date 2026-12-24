@@ -15,16 +15,70 @@ pub record Glue(spans: List[diag.Span], step_syms: List[String], relocs: List[(S
 
 pub record FnMeta(fn_id: Int, name: String, param_slots: List[Int], slot_count: Int, entry_pc: Int)
 
+// IDs are assigned by the ordered lowering pass. The immutable render input
+// contains no intern table, resolver, debug state or other shared identity.
+pub record FunctionText(prefix: List[String], instructions: List[String], suffix: String)
+
+pub fn finish_function(m: Meta, out: MutList[String], head: MutList[String],
+                       body: MutList[String]) -> Unit / Mut {
+  let text = FunctionText(head.snapshot(), body.snapshot(), "}\n\n")
+  match m.pending {
+    .None => out.push(render_function(text)),
+    .Some(queue) => queue.push(text)
+  }
+}
+
+pub fn render_function(f: FunctionText) -> String / {} =
+  List[String].build { out =>
+    f.prefix.for_each(part => out.push(part))
+    f.instructions.for_each(part => out.push(part))
+    out.push(f.suffix)
+  }.join("")
+
+// Keep each fork bounded. The native par.map threshold is 64, including
+// empty lanes. Each occupied lane owns a contiguous range of function IDs.
+pub fn render_batch(batch: List[FunctionText], jobs: Int) -> List[String] / {} {
+  if jobs <= 1 || batch.len < 2 { return batch.map(f => render_function(f)) }
+  let width = if batch.len < jobs { batch.len } else { jobs }
+  let lanes = List[Int].build { out =>
+    let mut i = 0
+    while i < 64 { out.push(i); i = i + 1 }
+  }
+  let result = par.map(lanes, i => {
+    if i >= width { "" } else {
+      let lo = i * batch.len / width
+      let hi = (i + 1) * batch.len / width
+      batch[lo..<hi].map(f => render_function(f)).join("")
+    }
+  })
+  result[0..<width]
+}
+
+pub fn flush_functions(m: Meta, out: MutList[String]) -> Unit / Mut {
+  match m.pending {
+    .Some(queue) if queue.len > 0 => {
+      let batch = queue.snapshot()
+      while queue.len > 0 { ignore(queue.pop()) }
+      render_batch(batch, m.jobs).for_each(s => out.push(s))
+    },
+    _ => unit
+  }
+}
+
 // MutMap.entries() follows insertion order. The first encounter determines
 // both the symbol number and its position in the emitted constant pool.
 pub record Meta(
-  root: Option[List[String]], sources: MutMap[String, String],
+  jobs: Int, pending: Option[MutList[FunctionText]],
+  use_tbaa: Bool, root: Option[List[String]], sources: MutMap[String, String],
   strings: MutMap[Bytes, String],
   immortal_strs: MutMap[Bytes, String],
   spans: MutMap[(String, Int, Int, Int, Int), Int],
   slots: MutMap[List[Int], String], arrays: MutMap[List[String], String],
   schema_ids: MutMap[String, Int], const_ids: MutMap[String, Int], fn_ids: MutMap[String, Int]
 )
+
+pub fn tbaa(m: Meta, tag: Int) -> String / {} =
+  if m.use_tbaa { ", !tbaa !${tag}" } else { "" }
 
 fn decode(b: Bytes) -> String / {} = match b.to_string() {
   .Ok(s) => s, .Err(msg) => panic(msg)
@@ -144,7 +198,7 @@ pub fn intern_span(m: Meta, at: diag.Span) -> Int / Mut {
 }
 
 pub fn create_empty() -> Meta / Mut =
-  Meta(.None, MutMap[String, String].new(),
+  Meta(1, .None, true, .None, MutMap[String, String].new(),
     MutMap[Bytes, String].new(), MutMap[Bytes, String].new(),
     MutMap[(String, Int, Int, Int, Int), Int].new(),
     MutMap[List[Int], String].new(), MutMap[List[String], String].new(),
@@ -202,23 +256,35 @@ fn escape(b: Bytes) -> String / {} {
 
 pub fn escape_bytes(b: Bytes) -> String / {} = escape(b)
 
-pub fn emit_pools(out: MutList[String], m: Meta) -> Unit / Mut {
-  m.strings.entries().for_each(pair => {
-    let (b, sym) = pair
-    out.push("${sym} = private unnamed_addr constant [${b.len + 1} x i8] c\"${escape(b)}\", align 1\n")
-  })
-  m.slots.entries().for_each(pair => {
-    let (slots, sym) = pair
-    let items = slots.map(s => "i32 ${s}").join(", ")
-    out.push("${sym} = private unnamed_addr constant [${slots.len} x i32] [${items}], align 4\n")
-  })
-  m.arrays.entries().for_each(pair => {
-    let (syms, sym) = pair
-    let items = syms.map(s => "ptr ${s}").join(", ")
-    out.push("${sym} = private unnamed_addr constant [${syms.len} x ptr] [${items}], align 8\n")
-  })
-  out.push("\n")
-}
+// Snapshot interned names in insertion order. Byte escaping and constant
+// serialization are pure, so unit workers can do both without a Meta.
+pub record Pools(strings: List[(Bytes, String)], slots: List[(List[Int], String)],
+                 arrays: List[(List[String], String)])
+
+pub fn freeze_pools(m: Meta) -> Pools / {} =
+  Pools(m.strings.entries(), m.slots.entries(), m.arrays.entries())
+
+pub fn render_pools(p: Pools) -> String / {} =
+  List[String].build { out =>
+    p.strings.for_each(pair => {
+      let (b, sym) = pair
+      out.push("${sym} = private unnamed_addr constant [${b.len + 1} x i8] c\"${escape(b)}\", align 1\n")
+    })
+    p.slots.for_each(pair => {
+      let (slots, sym) = pair
+      let items = slots.map(s => "i32 ${s}").join(", ")
+      out.push("${sym} = private unnamed_addr constant [${slots.len} x i32] [${items}], align 4\n")
+    })
+    p.arrays.for_each(pair => {
+      let (syms, sym) = pair
+      let items = syms.map(s => "ptr ${s}").join(", ")
+      out.push("${sym} = private unnamed_addr constant [${syms.len} x ptr] [${items}], align 8\n")
+    })
+    out.push("\n")
+  }.join("")
+
+pub fn emit_pools(out: MutList[String], m: Meta) -> Unit / Mut =
+  out.push(render_pools(freeze_pools(m)))
 
 fn emit_table(out: MutList[String], name: String, ty: String, count: Int,
               fields: fn(Int) -> String / {}) -> String / Mut {

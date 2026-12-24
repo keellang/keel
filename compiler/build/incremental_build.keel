@@ -962,6 +962,18 @@ fn check_and_lower_graph_cached(
   .Ok((linked, kh, km, vr, sh, sm, pre_dig, unit_keys))
 }
 
+fn write_emitted_units(units: MutList[reloc.UnitText], paths: MutList[String],
+                       jobs: Int) -> Result[Unit, String] / {IO, Mut} {
+  let texts = reloc.emit_lazy_batch(units.snapshot(), jobs)
+  let mut i = 0
+  while i < texts.len {
+    io.write_file(paths[i], texts[i])?
+    i = i + 1
+  }
+  while units.len > 0 { ignore(units.pop()); ignore(paths.pop()) }
+  .Ok(unit)
+}
+
 fn build_cached_objs(
   policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
   hints_digest: String, debug: Bool, mode_tag: String, pre_dig: String, unit_keys: Map[String, (String, String)],
@@ -971,6 +983,10 @@ fn build_cached_objs(
 ) -> Result[(List[String], List[String], List[String], List[String], Int, Int, Bool, Int, Int, Int), String] / {IO, Mut} {
   let disabled = cache_disabled(policy)
   let writable = cache_writable(policy)
+  let emit_plan = plan.copy(lsp_tbaa = opt != "-O0" && !debug)
+  let emit_jobs = lc.resolve_jobs(jobs_override)
+  let to_emit = MutList[reloc.UnitText].new()
+  let emit_paths = MutList[String].new()
   let opt_ir_s = if opt_ir { "1" } else { "0" }
   let dbg_s = if debug { "1" } else { "0" }
   let mut obj_hits = 0
@@ -999,7 +1015,7 @@ fn build_cached_objs(
         let hints_part = if hints_digest == "" { "" } else { "\u{0000}hints:${hints_digest}" }
         blake.hash_string("keel-obj-v15\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${dbg_s}\u{0000}${mode_tag}\u{0000}${source_key}\u{0000}${u.lu_reloc_sym}\u{0000}${u.lu_fn_count}\u{0000}${u.lu_span_count}\u{0000}${u.lu_ctfe_sig}${hints_part}")
       } else {
-        let ll = reloc.emit_lazy_unit(plan, u)
+        let ll = reloc.emit_lazy_unit(emit_plan, u)
         cached_ll = .Some(ll)
         blake.hash_string("keel-obj-v1\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${ll}")
       }
@@ -1019,15 +1035,19 @@ fn build_cached_objs(
           .OwnerPrelude => { prelude_hit = false },
           .OwnerModule(_) => { obj_misses = obj_misses + 1 }
         }
-        let ll_text = match cached_ll {
-          .Some(s) => s,
-          .None => reloc.emit_lazy_unit(plan, u)
-        }
         let ll_path = bc.create_staging_path(policy, "keel-unit", ".ll")?
         let obj_path = bc.create_staging_path(policy, "keel-unit", bc.obj_ext())?
         temps.push(ll_path)
         temps.push(obj_path)
-        io.write_file(ll_path, ll_text)?
+        match cached_ll {
+          .Some(s) => io.write_file(ll_path, s)?,
+          .None => {
+            // IO, cache decisions and debug source reads stay on the driver.
+            to_emit.push(reloc.prepare_lazy_unit(emit_plan, u))
+            emit_paths.push(ll_path)
+            if to_emit.len >= emit_jobs { write_emitted_units(to_emit, emit_paths, emit_jobs)? }
+          }
+        }
         clang_invocations = clang_invocations + 1
         batch_jobs.push(("clang failed compiling ${ll_path}", lc.ll_compile_args(ll_path, obj_path, opt, debug, extra_flags)))
         unit_pending.push((i, obj_key, obj_path))
@@ -1036,6 +1056,7 @@ fn build_cached_objs(
     }
     i = i + 1
   }
+  write_emitted_units(to_emit, emit_paths, emit_jobs)?
   let rt_objs = MutList[String].new()
   let rt_obj_keys = MutList[String].new()
   let rt_pending = MutList[(Int, String, String, Bytes, String)].new()
