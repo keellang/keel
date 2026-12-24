@@ -260,6 +260,7 @@ void keel_rt_destroy(KeelRt *rt) {
     rt->old_slabs = NULL;
 
     keel_frame_pool_destroy(rt);
+    keel_wait_pool_destroy(rt);
     keel_reactor_destroy(rt);
     free(rt->stdin_buf);
     keel_host_release_locks(rt);
