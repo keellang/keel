@@ -675,8 +675,9 @@ fn analyze_internal(f: ir.Func) -> InternalResult / Mut {
     }
 
     // Pattern 2: SSA block-parameter canonical IVs.
+    // Conservatively skip loops containing RecoverEnter (exceptional paths).
     let hblk = need(g.blocks.get(lp.header))
-    if hblk.params.len > 0 {
+    if hblk.params.len > 0 && !loop_has_recover(g, lp) {
       let pre_blk = need(g.blocks.get(lp.preheader))
       let pre_args_opt: Option[List[Int]] = match pre_blk.term {
         .Goto(e) if e.label == lp.header => .Some(e.args),
@@ -717,6 +718,40 @@ fn analyze_internal(f: ir.Func) -> InternalResult / Mut {
                               ignore(non_neg_vals.insert(pid))
                               if is_checked { ignore(rewrite_dsts.insert(inc_dst)) }
                               ivs.push(IvInfo(lp.header, .None, .Some(pid), lim_id, inc_dst))
+                              // Collect bounds hints for Index / byte_at using this SSA block-param IV on immutable collections ONLY.
+                              match defs.get(lim_id) {
+                                .Some(ldef) => match is_len_op(types, ldef) {
+                                  .Some(coll_id) if is_immutable_indexable(types, coll_id) => {
+                                    lp.blocks.for_each(bid => {
+                                      let b = need(g.blocks.get(bid))
+                                      let bguards = collect_true_guards(g, defs, def_blk, lp, bid)
+                                      let mut has_guard = false
+                                      let mut bg = 0
+                                      while bg < bguards.len {
+                                        match match_upper_guard(defs, bguards[bg], .None, .Some(pid), lp.body_set, def_blk) {
+                                          .Some(glim) if glim == lim_id => { has_guard = true; break },
+                                          _ => unit
+                                        }
+                                        bg = bg + 1
+                                      }
+                                      if has_guard {
+                                        let mut k = 0
+                                        while k < b.code.len {
+                                          let ins = b.code[k]
+                                          let is_idx_op = (ins.op == ir.Opcode.Index || ins.op == ir.Opcode.StringOp("byte_at")) &&
+                                            ins.args.len == 2 && ins.args[0] == coll_id
+                                          if is_idx_op && ins.args[1] == pid && seen_hints.insert(ins.dst) {
+                                            hints.push(InBoundsHint(bid, ins.dst, coll_id, pid, lim_id))
+                                          }
+                                          k = k + 1
+                                        }
+                                      }
+                                    })
+                                  },
+                                  _ => unit
+                                },
+                                .None => unit
+                              }
                               break
                             },
                             .None => unit

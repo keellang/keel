@@ -1,0 +1,895 @@
+package keel_compiler version "1.2.1"
+module ir.ir_inline
+
+import module ir.ir
+import module ir.ir_builtin as builtin
+import module ir.ir_instantiate as inst
+import module ir.ir_rules as r
+import module support.diag
+
+pub record InlineStats(st_closures_inlined: Int, st_wrappers_specialized: Int,
+  st_helpers_inlined: Int, st_cells_promoted: Int)
+pub fn empty_stats() -> InlineStats / {} = InlineStats(0, 0, 0, 0)
+
+const max_spec_total: Int = 32; const max_spec_per_wrapper: Int = 8
+const max_spec_instrs: Int = 64; const max_spec_blocks: Int = 16
+const max_inline_rounds: Int = 3
+const max_closure_instrs: Int = 120; const max_closure_blocks: Int = 24
+const max_leaf_instrs: Int = 96; const max_leaf_blocks: Int = 16
+const max_tiny_instrs: Int = 16; const max_tiny_blocks: Int = 4
+const max_mut_sroa_instrs: Int = 96; const max_mut_sroa_blocks: Int = 32
+const max_caller_instrs: Int = 3200; const max_caller_blocks: Int = 320
+
+pub fn need[T](x: Option[T]) -> T / {} = match x {
+  .Some(v) => v, .None => panic("missing entry in ir_inline")
+}
+fn starts_with(s: String, p: Bytes) -> Bool / {} = s.bytes().len >= p.len && s.bytes()[0..<p.len] == p
+fn is_closure_name(n: String) -> Bool / {} = starts_with(n, b"$closure.")
+fn is_spec_name(n: String) -> Bool / {} = starts_with(n, b"$spec.")
+
+fn is_pure_func(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 && match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+fn all_mut_only(es: List[String]) -> Bool / {} { let mut i = 0; while i < es.len { if es[i] != "Mut" { return false }; i = i + 1 }; true }
+fn is_mut_only_func(f: ir.Func) -> Bool / {} =
+  f.eff_params.len == 0 && all_mut_only(f.effects) && match f.declared { .None => true, .Some(es) => all_mut_only(es) }
+fn is_sroa_ret_ty(t: ir.IrTy) -> Bool / {} = match t { .TTuple(_) => true, .TOption(_) => true, _ => false }
+fn has_scoped_or_cell_param(f: ir.Func) -> Bool / {} {
+  let mut i = 0
+  while i < f.params.len {
+    match f.params[i] { .TScopedMut(_) => return true, .TScopedView(_, _) => return true, .TScopedFn(_, _, _) => return true, .TCell(_) => return true, _ => unit }
+    i = i + 1
+  }
+  false
+}
+
+pub fn edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e], .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => r.append(cs.map(c => c.1), e),
+  .Return(_) => [], .TailSelf(_) => [], .Unreachable => []
+}
+pub fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
+  edges(b.term).for_each(e => out.push(e.label))
+  b.code.for_each(i => match i.op { .RecoverEnter(h) => out.push(h), _ => unit })
+}
+fn union_ints(xs: List[Int], ys: List[Int]) -> List[Int] / {} = List[Int].build { out =>
+  xs.for_each(x => out.push(x))
+  ys.for_each(y => if !r.has(xs, y) { out.push(y) })
+}
+pub fn recompute_self_tail(f: ir.Func) -> ir.Func / {} {
+  let mut j = 0; while j < f.blocks.len { match f.blocks[j].term { .TailSelf(_) => return f.copy(self_tail = true), _ => unit }; j = j + 1 }
+  f.copy(self_tail = false)
+}
+pub fn resolve_alias(m: MutMap[Int, Int], x: Int) -> Int / {} { let mut cur = x; while m.contains(cur) { cur = need(m.get(cur)) }; cur }
+pub fn apply_aliases(bs: List[ir.Block], m: MutMap[Int, Int]) -> List[ir.Block] / {} {
+  if m.len == 0 { return bs }
+  fn re(m: MutMap[Int, Int], e: ir.Edge) -> ir.Edge / {} = ir.Edge(e.label, e.args.map(x => resolve_alias(m, x)))
+  bs.map(b => b.copy(code = b.code.map(i => i.copy(args = i.args.map(x => resolve_alias(m, x)))),
+    term = match b.term {
+      .Goto(e) => .Goto(re(m, e)), .Branch(c, y, n) => .Branch(resolve_alias(m, c), re(m, y), re(m, n)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(resolve_alias(m, v), cs.map(p => (p.0, re(m, p.1))), re(m, fb)),
+      .Return(v) => .Return(resolve_alias(m, v)), .TailSelf(xs) => .TailSelf(xs.map(x => resolve_alias(m, x))),
+      .Unreachable => .Unreachable
+    }))
+}
+pub fn compact_slots_if_sparse(bs: List[ir.Block]) -> List[ir.Block] / Mut {
+  let mut def_count = 0; let mut max_id = -1
+  bs.for_each(b => {
+    b.params.for_each(p => { def_count = def_count + 1; if p.0 > max_id { max_id = p.0 } })
+    b.code.for_each(i => { def_count = def_count + 1; if i.dst > max_id { max_id = i.dst } })
+  })
+  let raw_dense = def_count * 16 + 4096
+  if max_id + 1 <= (if raw_dense > 1048576 { 1048576 } else { raw_dense }) { return bs }
+  let remap = MutMap[Int, Int].new(); let mut next = 0
+  bs.for_each(b => {
+    b.params.for_each(p => { ignore(remap.insert(p.0, next)); next = next + 1 })
+    b.code.for_each(i => { ignore(remap.insert(i.dst, next)); next = next + 1 })
+  })
+  fn rid(m: MutMap[Int, Int], x: Int) -> Int / {} = need(m.get(x))
+  fn redge(m: MutMap[Int, Int], e: ir.Edge) -> ir.Edge / {} = ir.Edge(e.label, e.args.map(x => rid(m, x)))
+  bs.map(b => b.copy(params = b.params.map(p => (rid(remap, p.0), p.1)),
+    code = b.code.map(i => i.copy(dst = rid(remap, i.dst), args = i.args.map(x => rid(remap, x)))),
+    term = match b.term {
+      .Goto(e) => .Goto(redge(remap, e)), .Branch(c, y, n) => .Branch(rid(remap, c), redge(remap, y), redge(remap, n)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(rid(remap, v), cs.map(c => (c.0, redge(remap, c.1))), redge(remap, fb)),
+      .Return(v) => .Return(rid(remap, v)), .TailSelf(xs) => .TailSelf(xs.map(x => rid(remap, x))), .Unreachable => .Unreachable
+    }))
+}
+
+// ---- ScopedMut handle aliasing & local ClosureMake devirtualization ----
+
+record LocalFacts(types: MutMap[Int, ir.IrTy], defs: MutMap[Int, ir.Instr], handles: MutMap[Int, List[Int]])
+
+fn compute_facts(f: ir.Func) -> LocalFacts / Mut {
+  let types = MutMap[Int, ir.IrTy].new()
+  let defs = MutMap[Int, ir.Instr].new()
+  let handles = MutMap[Int, List[Int]].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => {
+      ignore(types.insert(p.0, p.1))
+      if b.label == f.entry { match p.1 { .TScopedMut(_) => ignore(handles.insert(p.0, [p.0])), _ => unit } }
+    })
+    b.code.for_each(i => {
+      ignore(types.insert(i.dst, i.ty)); ignore(defs.insert(i.dst, i))
+      match i.op { .BuilderNew => ignore(handles.insert(i.dst, [i.dst])), _ => unit }
+    })
+  })
+  if handles.len > 0 {
+    let transfers = MutList[(Int, Int)].new()
+    let bmap = MutMap[Int, ir.Block].new()
+    f.blocks.for_each(b => {
+      ignore(bmap.insert(b.label, b))
+      b.code.for_each(i => match i.op { .ClosureMake(_) => i.args.for_each(s => transfers.push((s, i.dst))), _ => unit })
+    })
+    f.blocks.for_each(b => {
+      let es = match b.term { .TailSelf(xs) => [ir.Edge(f.entry, xs)], _ => edges(b.term) }
+      es.for_each(e => match bmap.get(e.label) {
+        .Some(dest) if dest.params.len == e.args.len => {
+          let mut m = 0
+          while m < e.args.len { transfers.push((e.args[m], dest.params[m].0)); m = m + 1 }
+        },
+        _ => unit
+      })
+    })
+    let mut changed = true
+    while changed {
+      changed = false
+      let ts = transfers.snapshot()
+      let mut k = 0
+      while k < ts.len {
+        match handles.get(ts[k].0) {
+          .Some(xs) => {
+            let ys: List[Int] = match handles.get(ts[k].1) { .Some(v) => v, .None => [] }
+            let joined = union_ints(ys, xs)
+            if joined.len > ys.len { ignore(handles.insert(ts[k].1, joined)); changed = true }
+          },
+          .None => unit
+        }
+        k = k + 1
+      }
+    }
+  }
+  LocalFacts(types, defs, handles)
+}
+
+fn has_scoped_mut_alias(d: LocalFacts, args: List[Int]) -> Bool / {} {
+  if d.handles.len == 0 { return false }
+  let mut j = 0
+  while j < args.len {
+    match d.types.get(args[j]) {
+      .Some(.TScopedMut(_)) => {
+        let lhs: List[Int] = match d.handles.get(args[j]) { .Some(xs) => xs, .None => [] }
+        let mut k = 0
+        while k < args.len {
+          if k != j {
+            let rhs: List[Int] = match d.handles.get(args[k]) { .Some(xs) => xs, .None => [] }
+            let mut z = 0
+            while z < lhs.len { if r.has(rhs, lhs[z]) { return true }; z = z + 1 }
+          }
+          k = k + 1
+        }
+      },
+      _ => unit
+    }
+    j = j + 1
+  }
+  false
+}
+
+fn has_any_scoped_mut_alias_in_func(f: ir.Func) -> Bool / Mut {
+  let d = compute_facts(f)
+  if d.handles.len == 0 { return false }
+  let mut bad = false
+  f.blocks.for_each(b => b.code.for_each(i => {
+    let excl = match i.op {
+      .CallDirect(_) => true, .CallIndirect => true, .CallWitness(_) => true, .ClosureMake(_) => true,
+      .MutexOp("with_lock") => true, .AsyncScope => true,
+      .CollectionOp("map") => true, .CollectionOp("for_each") => true, _ => false
+    }
+    if excl && has_scoped_mut_alias(d, i.args) { bad = true }
+  }))
+  bad
+}
+
+fn dce_dead_closures(f: ir.Func) -> ir.Func / Mut {
+  let used = MutSet[Int].new()
+  f.blocks.for_each(b => {
+    b.code.for_each(i => i.args.for_each(x => ignore(used.insert(x))))
+    edges(b.term).for_each(e => e.args.for_each(x => ignore(used.insert(x))))
+    match b.term {
+      .Branch(c, _, _) => ignore(used.insert(c)), .SwitchTag(v, _, _) => ignore(used.insert(v)),
+      .Return(v) => ignore(used.insert(v)), .TailSelf(xs) => xs.for_each(x => ignore(used.insert(x))), _ => unit
+    }
+  })
+  f.copy(blocks = f.blocks.map(b => b.copy(code = List[ir.Instr].build { out =>
+    b.code.for_each(i => match i.op { .ClosureMake(_) if !used.contains(i.dst) => unit, _ => out.push(i) })
+  })))
+}
+
+fn devirt_func(f: ir.Func) -> ir.Func / Mut {
+  let d = compute_facts(f)
+  let mut changed = false
+  let bs = f.blocks.map(b => b.copy(code = b.code.map(i => match i.op {
+    .CallIndirect if i.args.len >= 1 => match d.defs.get(i.args[0]) {
+      .Some(src) => match src.op {
+        .ClosureMake(callee) => {
+          let sig_ok: Option[(List[ir.IrTy], ir.IrTy)] = match src.ty {
+            .TFn(_, ps, ret, _) => .Some((ps, ret)), .TScopedFn(ps, ret, _) => .Some((ps, ret)), _ => .None
+          }
+          match sig_ok {
+            .Some((ps, ret)) => {
+              let mut ok = true
+              let call_tys = List[ir.IrTy].build { out =>
+                let mut k = 1
+                while k < i.args.len { match d.types.get(i.args[k]) { .Some(t) => out.push(t), .None => ok = false }; k = k + 1 }
+              }
+              if ok && r.same_types(call_tys, ps) && r.same_ty(i.ty, ret) {
+                let combined = List[Int].build { out =>
+                  src.args.for_each(c => out.push(c))
+                  let mut k = 1; while k < i.args.len { out.push(i.args[k]); k = k + 1 }
+                }
+                if !has_scoped_mut_alias(d, combined) { changed = true; i.copy(op = .CallDirect(callee), args = combined) } else { i }
+              } else { i }
+            },
+            .None => i
+          }
+        },
+        _ => i
+      },
+      .None => i
+    },
+    _ => i
+  })))
+  if !changed { return f }
+  dce_dead_closures(f.copy(blocks = bs))
+}
+
+// ---- Non-escaping Cell promotion (mem2reg) ----
+
+fn has_recover(f: ir.Func) -> Bool / {} {
+  let mut bad = false
+  f.blocks.for_each(b => b.code.for_each(i => match i.op { .RecoverEnter(_) => bad = true, _ => unit }))
+  bad
+}
+
+fn has_recover_or_async(f: ir.Func) -> Bool / {} {
+  let mut bad = false
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .RecoverEnter(_) => bad = true, .RecoverExit => bad = true,
+    .AsyncSpawn => bad = true, .AsyncAwait => bad = true, .AsyncScope => bad = true,
+    .AsyncIoOp(_) => bad = true, .ChannelOp(_) => bad = true, .TaskOp(_) => bad = true, _ => unit
+  }))
+  bad
+}
+
+fn func_has_tvars(f: ir.Func) -> Bool / {} {
+  let mut has_v = r.vars(f.ret).len > 0
+  f.params.for_each(t => if r.vars(t).len > 0 { has_v = true })
+  has_v
+}
+
+fn cell_escapes(f: ir.Func, cid: Int) -> Bool / {} {
+  let mut esc = false
+  f.blocks.for_each(b => {
+    b.code.for_each(i => if r.has(i.args, cid) {
+      let ok = match i.op {
+        .CellGet if i.args.len == 1 && i.args[0] == cid => true,
+        .CellSet if i.args.len == 2 && i.args[0] == cid && i.args[1] != cid => true,
+        _ => false
+      }
+      if !ok { esc = true }
+    })
+    edges(b.term).for_each(e => if r.has(e.args, cid) { esc = true })
+    match b.term {
+      .Branch(c, _, _) if c == cid => esc = true, .SwitchTag(v, _, _) if v == cid => esc = true,
+      .Return(v) if v == cid => esc = true, .TailSelf(xs) if r.has(xs, cid) => esc = true, _ => unit
+    }
+  })
+  esc
+}
+
+fn dfs_post(bmap: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) { targets(need(bmap.get(id))).for_each(t => dfs_post(bmap, seen, post, t)); post.push(id) }
+}
+
+fn compute_rpo(f: ir.Func) -> List[Int] / Mut {
+  let bmap = MutMap[Int, ir.Block].new(); f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let post = MutList[Int].new(); dfs_post(bmap, MutSet[Int].new(), post, f.entry)
+  List[Int].build { out => let mut k = post.len; while k > 0 { k = k - 1; out.push(post[k]) } }
+}
+
+fn promote_one_cell(f: ir.Func, cid: Int, elem_ty: ir.IrTy, def_lbl: Int, init_val: Int) -> ir.Func / Mut {
+  let mut max_id = 0
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if p.0 >= max_id { max_id = p.0 + 1 })
+    b.code.for_each(i => if i.dst >= max_id { max_id = i.dst + 1 })
+  })
+  let mut get_count = 0; let mut set_count = 0; let mut other_blk = false
+  let get_blks = MutList[Int].new(); let get_blk_set = MutSet[Int].new()
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .CellGet if i.args.len == 1 && i.args[0] == cid => {
+      get_count = get_count + 1; if b.label != def_lbl { other_blk = true }
+      if get_blk_set.insert(b.label) { get_blks.push(b.label) }
+    },
+    .CellSet if i.args.len == 2 && i.args[0] == cid => { set_count = set_count + 1; if b.label != def_lbl { other_blk = true } },
+    _ => unit
+  }))
+  let aliases = MutMap[Int, Int].new()
+  if get_count == 0 || set_count == 0 || !other_blk {
+    let bs = f.blocks.map(b => {
+      let mut cur = init_val
+      b.copy(code = List[ir.Instr].build { out =>
+        b.code.for_each(i => {
+          if i.dst == cid { unit }
+          else if i.op == ir.Opcode.CellGet && i.args.len == 1 && i.args[0] == cid { ignore(aliases.insert(i.dst, resolve_alias(aliases, cur))) }
+          else if i.op == ir.Opcode.CellSet && i.args.len == 2 && i.args[0] == cid { cur = resolve_alias(aliases, i.args[1]); out.push(i.copy(op = .Lit(.LUnit), args = [])) }
+          else { out.push(i) }
+        })
+      })
+    })
+    return f.copy(blocks = apply_aliases(bs, aliases))
+  }
+  let rpo = compute_rpo(f); let bmap = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let preds = MutMap[Int, List[Int]].new()
+  rpo.for_each(lbl => edges(need(bmap.get(lbl)).term).for_each(e => {
+    let old: List[Int] = match preds.get(e.label) { .Some(xs) => xs, .None => [] }
+    if !r.has(old, lbl) { ignore(preds.insert(e.label, r.append(old, lbl))) }
+  }))
+  let live = MutSet[Int].new()
+  let work = MutList[Int].new()
+  get_blks.snapshot().for_each(lbl => if live.insert(lbl) { work.push(lbl) })
+  let mut wi = 0
+  while wi < work.len {
+    let lbl = work[wi]; wi = wi + 1
+    if lbl != def_lbl {
+      let ps: List[Int] = match preds.get(lbl) { .Some(xs) => xs, .None => [] }
+      ps.for_each(p => if live.insert(p) { work.push(p) })
+    }
+  }
+  let join_param = MutMap[Int, Int].new()
+  rpo.for_each(lbl => if lbl != def_lbl && live.contains(lbl) {
+    let ps: List[Int] = match preds.get(lbl) { .Some(xs) => xs, .None => [] }
+    if ps.len > 1 { ignore(join_param.insert(lbl, max_id)); max_id = max_id + 1 }
+  })
+  let out_val = MutMap[Int, Int].new()
+  let updated = MutMap[Int, ir.Block].new()
+  rpo.for_each(lbl => {
+    let b = need(bmap.get(lbl))
+    if lbl != def_lbl && !live.contains(lbl) {
+      ignore(updated.insert(lbl, b.copy(code = b.code.map(i =>
+        if i.op == ir.Opcode.CellSet && i.args.len == 2 && i.args[0] == cid { i.copy(op = .Lit(.LUnit), args = []) } else { i }))))
+    } else {
+      let mut cur = if lbl == def_lbl { init_val } else {
+        match join_param.get(lbl) { .Some(pid) => pid, .None => need(out_val.get(need(preds.get(lbl))[0])) }
+      }
+      let next_params = match join_param.get(lbl) { .Some(pid) => r.append(b.params, (pid, elem_ty)), .None => b.params }
+      let code = List[ir.Instr].build { out =>
+        b.code.for_each(i => {
+          if i.dst == cid { cur = resolve_alias(aliases, init_val) }
+          else if i.op == ir.Opcode.CellGet && i.args.len == 1 && i.args[0] == cid {
+            ignore(aliases.insert(i.dst, resolve_alias(aliases, cur)))
+          } else if i.op == ir.Opcode.CellSet && i.args.len == 2 && i.args[0] == cid {
+            cur = resolve_alias(aliases, i.args[1]); out.push(i.copy(op = .Lit(.LUnit), args = []))
+          } else { out.push(i) }
+        })
+      }
+      ignore(out_val.insert(lbl, cur))
+      ignore(updated.insert(lbl, b.copy(params = next_params, code = code)))
+    }
+  })
+  fn pe(jp: MutMap[Int, Int], ov: MutMap[Int, Int], fl: Int, e: ir.Edge) -> ir.Edge / {} =
+    if jp.contains(e.label) { ir.Edge(e.label, r.append(e.args, need(ov.get(fl)))) } else { e }
+  let final_bs = f.blocks.map(orig => {
+    let b = match updated.get(orig.label) { .Some(x) => x, .None => orig }
+    let term: ir.Terminator = match b.term {
+      .Goto(e) => .Goto(pe(join_param, out_val, b.label, e)),
+      .Branch(c, y, n) => .Branch(c, pe(join_param, out_val, b.label, y), pe(join_param, out_val, b.label, n)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(v, cs.map(p => (p.0, pe(join_param, out_val, b.label, p.1))), pe(join_param, out_val, b.label, fb)),
+      other => other
+    }
+    b.copy(term = term)
+  })
+  f.copy(blocks = apply_aliases(final_bs, aliases))
+}
+
+pub fn promote_cells(f: ir.Func, filter: Option[MutSet[Int]]) -> (ir.Func, Int) / Mut {
+  if has_recover_or_async(f) || func_has_tvars(f) { return (f, 0) }
+  let candidates = MutList[(Int, ir.IrTy, Int)].new()
+  f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
+    (.CellNew, .TCell(et)) if i.args.len == 1 && r.storable(et) => {
+      let allowed = match filter { .None => true, .Some(s) => s.contains(i.dst) }
+      if allowed && !cell_escapes(f, i.dst) { candidates.push((i.dst, et, b.label)) }
+    },
+    _ => unit
+  }))
+  if candidates.len == 0 { return (f, 0) }
+  let mut cur = f
+  let mut count = 0
+  let cs = candidates.snapshot()
+  let mut k = 0
+  while k < cs.len {
+    let (cid, et, def_lbl) = cs[k]
+    let mut found_init = -1
+    cur.blocks.for_each(b => b.code.for_each(i => if i.dst == cid && i.args.len == 1 { found_init = i.args[0] }))
+    if found_init >= 0 { cur = promote_one_cell(cur, cid, et, def_lbl, found_init); count = count + 1 }
+    k = k + 1
+  }
+  (cur.copy(blocks = compact_slots_if_sparse(cur.blocks)), count)
+}
+
+// ---- Call graph, safety summaries & 3.3 scoped fn wrapper specialization ----
+
+record FnInfo(instrs: Int, blocks: Int, calls: Int, has_return: Bool, has_forbidden: Bool, callees: List[String])
+
+fn is_forbidden_op(op: ir.Opcode) -> Bool / {} = match op {
+  .DeferPush => true, .DeferRun => true, .RecoverEnter(_) => true, .RecoverExit => true,
+  .AsyncSpawn => true, .AsyncAwait => true, .AsyncScope => true, .AsyncIoOp(_) => true,
+  .ChannelOp(_) => true, .TaskOp(_) => true,
+  .MutexOp("with_lock") => true, .IoOp("file_lock") => true, .IoOp("file_unlock") => true,
+  _ => false
+}
+
+fn summarize_func(f: ir.Func) -> FnInfo / Mut {
+  let mut instrs = 0
+  let mut calls = 0
+  let mut has_ret = false
+  let mut forb = f.self_tail || builtin.may_suspend(f.effects) || builtin.may_suspend(inst.row(f))
+  let callees = MutList[String].new()
+  let seen = MutSet[String].new()
+  f.blocks.for_each(b => {
+    instrs = instrs + b.code.len
+    b.code.for_each(i => {
+      if is_forbidden_op(i.op) { forb = true }
+      match i.op {
+        .CallDirect(n) => { calls = calls + 1; if seen.insert(n) { callees.push(n) } },
+        .ClosureMake(n) => { if seen.insert(n) { callees.push(n) } },
+        .CallIndirect => { calls = calls + 1 }, .CallWitness(_) => { calls = calls + 1 }, _ => unit
+      }
+    })
+    match b.term { .Return(_) => { has_ret = true }, .TailSelf(_) => { forb = true }, _ => unit }
+  })
+  FnInfo(instrs, f.blocks.len, calls, has_ret, forb, callees.snapshot())
+}
+
+fn can_reach(infos: MutMap[String, FnInfo], start: String, goal: String) -> Bool / Mut {
+  let visited = MutSet[String].new()
+  let work = MutList[String].new()
+  match infos.get(start) {
+    .Some(inf) => inf.callees.for_each(c => if visited.insert(c) { work.push(c) }),
+    .None => return false
+  }
+  let mut idx = 0
+  while idx < work.len {
+    let cur = work[idx]; idx = idx + 1
+    if cur == goal { return true }
+    match infos.get(cur) { .Some(inf) => inf.callees.for_each(c => if visited.insert(c) { work.push(c) }), .None => unit }
+  }
+  false
+}
+
+fn count_refs(p: ir.Program) -> MutMap[String, Int] / Mut {
+  let refs = MutMap[String, Int].new()
+  fn bump_ref(m: MutMap[String, Int], name: String) -> Unit / Mut {
+    ignore(m.insert(name, match m.get(name) { .Some(v) => v + 1, .None => 1 }))
+  }
+  if p.entry_name != "" { bump_ref(refs, p.entry_name) }
+  p.consts.for_each(c => bump_ref(refs, c.1))
+  p.functions.for_each(f => f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .CallDirect(n) => bump_ref(refs, n), .ClosureMake(n) => bump_ref(refs, n), _ => unit
+  })))
+  refs
+}
+
+fn all_ty_vars_bound(f: ir.Func, binding: inst.Binding) -> Bool / {} {
+  let mut ok = true
+  fn chk(t: ir.IrTy, b: inst.Binding) -> Bool / {} {
+    let vs = r.vars(t)
+    let mut k = 0
+    while k < vs.len { if !b.types.contains(vs[k]) { return false }; k = k + 1 }
+    true
+  }
+  f.params.for_each(t => if !chk(t, binding) { ok = false })
+  if !chk(f.ret, binding) { ok = false }
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if !chk(p.1, binding) { ok = false })
+    b.code.for_each(i => if !chk(i.ty, binding) { ok = false })
+  })
+  ok
+}
+
+fn param_only_indirect_callee(f: ir.Func, pid: Int) -> Bool / {} {
+  let mut count = 0
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.code.for_each(i => if r.has(i.args, pid) {
+      match i.op {
+        .CallIndirect if i.args.len >= 1 && i.args[0] == pid => {
+          count = count + 1
+          let mut k = 1
+          while k < i.args.len { if i.args[k] == pid { ok = false }; k = k + 1 }
+        },
+        _ => { ok = false }
+      }
+    })
+    edges(b.term).for_each(e => if r.has(e.args, pid) { ok = false })
+    match b.term {
+      .Branch(c, _, _) if c == pid => ok = false, .SwitchTag(v, _, _) if v == pid => ok = false,
+      .Return(v) if v == pid => ok = false, .TailSelf(xs) if r.has(xs, pid) => ok = false, _ => unit
+    }
+  })
+  ok && count > 0
+}
+
+fn find_entry_block(f: ir.Func) -> ir.Block / {} {
+  let mut i = 0
+  while i < f.blocks.len { if f.blocks[i].label == f.entry { return f.blocks[i] }; i = i + 1 }
+  panic("missing entry block")
+}
+
+fn subst_bind(b: inst.Binding, t: ir.IrTy) -> ir.IrTy / {} = inst.subst(b.types, b.effects, t)
+
+fn build_specialized_wrapper(spec_name: String, wrapper: ir.Func, p_idx: Int, target_name: String,
+    cap_tys: List[ir.IrTy], binding: inst.Binding, new_effs: List[String]) -> Option[ir.Func] / Mut {
+  let entry = find_entry_block(wrapper)
+  if p_idx < 0 || p_idx >= entry.params.len { return .None }
+  let param_id = entry.params[p_idx].0
+  let mut max_id = 0
+  wrapper.blocks.for_each(b => {
+    b.params.for_each(p => if p.0 >= max_id { max_id = p.0 + 1 })
+    b.code.for_each(i => if i.dst >= max_id { max_id = i.dst + 1 })
+  })
+  let cids = List[Int].build { out =>
+    let mut ci = 0
+    while ci < cap_tys.len { out.push(max_id); max_id = max_id + 1; ci = ci + 1 }
+  }
+  let new_params = List[ir.IrTy].build { out =>
+    let mut k = 0
+    while k < wrapper.params.len {
+      if k == p_idx { cap_tys.for_each(ct => out.push(ct)) } else { out.push(subst_bind(binding, wrapper.params[k])) }
+      k = k + 1
+    }
+  }
+  let new_blocks = wrapper.blocks.map(b => {
+    let ps = if b.label == wrapper.entry {
+      List[(Int, ir.IrTy)].build { out =>
+        let mut k = 0
+        while k < b.params.len {
+          if k == p_idx {
+            let mut z = 0
+            while z < cids.len { out.push((cids[z], cap_tys[z])); z = z + 1 }
+          } else { out.push((b.params[k].0, subst_bind(binding, b.params[k].1))) }
+          k = k + 1
+        }
+      }
+    } else { b.params.map(p => (p.0, subst_bind(binding, p.1))) }
+    let code = b.code.map(i => match i.op {
+      .CallIndirect if i.args.len >= 1 && i.args[0] == param_id => {
+        let rest = List[Int].build { out =>
+          cids.for_each(c => out.push(c))
+          let mut k = 1
+          while k < i.args.len { out.push(i.args[k]); k = k + 1 }
+        }
+        i.copy(ty = subst_bind(binding, i.ty), op = .CallDirect(target_name), args = rest)
+      },
+      _ => i.copy(ty = subst_bind(binding, i.ty))
+    })
+    b.copy(params = ps, code = code)
+  })
+  let no_decl: Option[List[String]] = .None
+  let spec = ir.Func(spec_name, [], new_params, subst_bind(binding, wrapper.ret), no_decl,
+    r.norm_effs(new_effs), wrapper.entry, compact_slots_if_sparse(new_blocks), false)
+  if has_any_scoped_mut_alias_in_func(spec) { return .None }
+  .Some(spec)
+}
+
+fn specialize_wrappers(p: ir.Program, spec_targets: MutSet[String]) -> (ir.Program, Int) / Mut {
+  let fn_map = MutMap[String, ir.Func].new()
+  let infos = MutMap[String, FnInfo].new()
+  p.functions.for_each(f => { ignore(fn_map.insert(f.name, f)); ignore(infos.insert(f.name, summarize_func(f))) })
+  let added = MutList[ir.Func].new()
+  let per_wrapper = MutMap[String, Int].new()
+  let mut total_spec = 0
+  let out_funcs = MutList[ir.Func].new()
+  let mut fi = 0
+  while fi < p.functions.len {
+    let f = p.functions[fi]
+    let d = compute_facts(f)
+    let mut f_changed = false
+    let new_bs = f.blocks.map(b => b.copy(code = b.code.map(ins => {
+      if total_spec >= max_spec_total { return ins }
+      let wname = match ins.op { .CallDirect(n) => n, _ => return ins }
+      if wname == f.name { return ins }
+      let wrapper = match fn_map.get(wname) { .Some(w) => w, .None => return ins }
+      let winfo = need(infos.get(wname))
+      if winfo.has_forbidden || !winfo.has_return ||
+         winfo.instrs > max_spec_instrs || winfo.blocks > max_spec_blocks { return ins }
+      let wcount = match per_wrapper.get(wname) { .Some(c) => c, .None => 0 }
+      if wcount >= max_spec_per_wrapper || can_reach(infos, wname, wname) { return ins }
+      let entry = find_entry_block(wrapper)
+      if entry.params.len != ins.args.len { return ins }
+      let mut p_idx = -1
+      let mut clos_ins: Option[ir.Instr] = .None
+      let mut k = 0
+      while k < ins.args.len {
+        let is_fn = match wrapper.params[k] { .TScopedFn(_, _, _) => true, _ => false }
+        if is_fn {
+          match d.defs.get(ins.args[k]) {
+            .Some(di) => match di.op {
+              .ClosureMake(_) if param_only_indirect_callee(wrapper, entry.params[k].0) => {
+                p_idx = k; clos_ins = .Some(di); break
+              },
+              _ => unit
+            },
+            .None => unit
+          }
+        }
+        k = k + 1
+      }
+      if p_idx < 0 { return ins }
+      let cdef = need(clos_ins)
+      let target_name = match cdef.op { .ClosureMake(tn) => tn, _ => return ins }
+      let target_fn = match fn_map.get(target_name) { .Some(tf) => tf, .None => return ins }
+      let tinfo = need(infos.get(target_name))
+      if tinfo.has_forbidden || target_name == wname || can_reach(infos, target_name, wname) { return ins }
+      let actual_tys = List[ir.IrTy].build { out => ins.args.for_each(a => out.push(need(d.types.get(a)))) }
+      let binding = match inst.signature(wrapper, actual_tys, ins.ty) { .Ok(x) => x, .Err(_) => return ins }
+      if !all_ty_vars_bound(wrapper, binding) { return ins }
+      let cap_tys = List[ir.IrTy].build { out => cdef.args.for_each(a => out.push(need(d.types.get(a)))) }
+      let cb = match builtin.callback(cdef.ty) { .Ok(x) => x, .Err(_) => return ins }
+      let tbind = match inst.signature(target_fn, r.concat(cap_tys, cb.ps), cb.ret) { .Ok(x) => x, .Err(_) => return ins }
+      let combined_effs = r.norm_effs(r.concat(inst.subst_effs(binding.effects, wrapper.effects), inst.subst_effs(tbind.effects, inst.row(target_fn))))
+      if builtin.may_suspend(combined_effs) || !r.eff_sub(combined_effs, f.effects) { return ins }
+      let new_args = List[Int].build { out =>
+        let mut j = 0
+        while j < ins.args.len {
+          if j == p_idx { cdef.args.for_each(c => out.push(c)) } else { out.push(ins.args[j]) }
+          j = j + 1
+        }
+      }
+      if has_scoped_mut_alias(d, new_args) { return ins }
+      let mut sidx = total_spec
+      let mut sname = "$spec.${wname}.${sidx}"
+      while fn_map.contains(sname) { sidx = sidx + 1; sname = "$spec.${wname}.${sidx}" }
+      match build_specialized_wrapper(sname, wrapper, p_idx, target_name, cap_tys, binding, combined_effs) {
+        .None => ins,
+        .Some(spec_fn) => {
+          ignore(spec_targets.insert(target_name))
+          ignore(fn_map.insert(sname, spec_fn))
+          ignore(infos.insert(sname, summarize_func(spec_fn)))
+          added.push(spec_fn); ignore(per_wrapper.insert(wname, wcount + 1))
+          total_spec = total_spec + 1; f_changed = true
+          ins.copy(op = .CallDirect(sname), args = new_args)
+        }
+      }
+    })))
+    out_funcs.push(if f_changed { dce_dead_closures(devirt_func(f.copy(blocks = new_bs))) } else { f })
+    fi = fi + 1
+  }
+  added.snapshot().for_each(sf => out_funcs.push(sf))
+  (p.copy(functions = out_funcs.snapshot()), total_spec)
+}
+
+// ---- 3.1 Single-use closure & bounded small-helper inlining ----
+
+enum InlineKind { NoInline, SingleClosure, SmallHelper, MutSroaHelper }
+
+fn classify_inline(caller: ir.Func, callee: ir.Func, info: FnInfo, ref_count: Int,
+    cur_instrs: Int, cur_blocks: Int, spec_targets: MutSet[String]) -> InlineKind / {} {
+  if callee.name == caller.name || info.has_forbidden || !info.has_return { return .NoInline }
+  if cur_instrs + info.instrs > max_caller_instrs || cur_blocks + info.blocks > max_caller_blocks { return .NoInline }
+  let is_clos = is_closure_name(callee.name)
+  let is_sp = is_spec_name(callee.name)
+  if (is_sp || (is_clos && (has_scoped_or_cell_param(callee) || spec_targets.contains(callee.name)))) &&
+     ref_count == 1 && info.instrs <= max_closure_instrs && info.blocks <= max_closure_blocks {
+    return .SingleClosure
+  }
+  if !is_clos && !is_sp && is_pure_func(callee) && callee.params.len > 0 {
+    if (info.calls == 0 && info.instrs <= max_leaf_instrs && info.blocks <= max_leaf_blocks) ||
+       (info.instrs <= max_tiny_instrs && info.blocks <= max_tiny_blocks) { return .SmallHelper }
+  }
+  if !is_clos && !is_sp && ref_count == 1 && info.calls == 0 && is_mut_only_func(callee) &&
+     is_sroa_ret_ty(callee.ret) && info.instrs <= max_mut_sroa_instrs && info.blocks <= max_mut_sroa_blocks {
+    return .MutSroaHelper
+  }
+  .NoInline
+}
+
+fn try_splice_single_block(b: ir.Block, call_idx: Int, callee: ir.Func, binding: inst.Binding,
+    next_ssa: MutList[Int], d: LocalFacts) -> Option[ir.Block] / Mut {
+  if callee.blocks.len != 1 { return .None }
+  let cb = callee.blocks[0]
+  if cb.code.len == 0 { return .None }
+  let rv = match cb.term { .Return(v) => v, _ => return .None }
+  let last = cb.code[cb.code.len - 1]
+  let ins = b.code[call_idx]
+  if last.dst != rv || !r.same_ty(subst_bind(binding, last.ty), ins.ty) { return .None }
+  let id_map = MutMap[Int, Int].new()
+  let mut pk = 0
+  while pk < cb.params.len { ignore(id_map.insert(cb.params[pk].0, ins.args[pk])); pk = pk + 1 }
+  let mid = List[ir.Instr].build { out =>
+    let mut k = 0
+    while k < cb.code.len {
+      let ci = cb.code[k]
+      let ndst = if k + 1 == cb.code.len { ins.dst } else { let n = next_ssa[0]; next_ssa.set(0, n + 1); n }
+      let nty = subst_bind(binding, ci.ty)
+      ignore(id_map.insert(ci.dst, ndst)); ignore(d.types.insert(ndst, nty))
+      out.push(ir.Instr(ndst, nty, ci.op, ci.args.map(a => need(id_map.get(a))), ci.at))
+      k = k + 1
+    }
+  }
+  .Some(b.copy(code = r.concat(r.concat(b.code[0..<call_idx], mid), b.code[(call_idx + 1)..<b.code.len])))
+}
+
+fn splice_call(b: ir.Block, call_idx: Int, callee: ir.Func, binding: inst.Binding,
+    next_ssa: MutList[Int], next_lbl: MutList[Int]) -> (ir.Block, List[ir.Block], ir.Block) / Mut {
+  let ins = b.code[call_idx]
+  let cont_lbl = next_lbl[0]; next_lbl.set(0, cont_lbl + 1)
+  let mut entry_targeted = false
+  callee.blocks.for_each(cb => edges(cb.term).for_each(e => if e.label == callee.entry { entry_targeted = true }))
+  let lbl_map = MutMap[Int, Int].new()
+  let id_map = MutMap[Int, Int].new()
+  callee.blocks.for_each(cb => {
+    let nl = next_lbl[0]; next_lbl.set(0, nl + 1); ignore(lbl_map.insert(cb.label, nl))
+    if !entry_targeted && cb.label == callee.entry {
+      let mut pk = 0
+      while pk < cb.params.len { ignore(id_map.insert(cb.params[pk].0, ins.args[pk])); pk = pk + 1 }
+    } else {
+      cb.params.for_each(p => { let n = next_ssa[0]; next_ssa.set(0, n + 1); ignore(id_map.insert(p.0, n)) })
+    }
+    cb.code.for_each(ci => { let n = next_ssa[0]; next_ssa.set(0, n + 1); ignore(id_map.insert(ci.dst, n)) })
+  })
+  fn me(lm: MutMap[Int, Int], im: MutMap[Int, Int], e: ir.Edge) -> ir.Edge / {} =
+    ir.Edge(need(lm.get(e.label)), e.args.map(a => need(im.get(a))))
+  let cloned = callee.blocks.map(cb => ir.Block(
+    need(lbl_map.get(cb.label)),
+    if !entry_targeted && cb.label == callee.entry { [] } else { cb.params.map(p => (need(id_map.get(p.0)), subst_bind(binding, p.1))) },
+    cb.code.map(ci => ir.Instr(need(id_map.get(ci.dst)), subst_bind(binding, ci.ty), ci.op,
+      ci.args.map(a => need(id_map.get(a))), ci.at)),
+    match cb.term {
+      .Goto(e) => .Goto(me(lbl_map, id_map, e)),
+      .Branch(c, y, n) => .Branch(need(id_map.get(c)), me(lbl_map, id_map, y), me(lbl_map, id_map, n)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(need(id_map.get(v)), cs.map(p => (p.0, me(lbl_map, id_map, p.1))), me(lbl_map, id_map, fb)),
+      .Return(v) => .Goto(ir.Edge(cont_lbl, [need(id_map.get(v))])),
+      .Unreachable => .Unreachable,
+      .TailSelf(_) => panic("unexpected TailSelf in inlined callee")
+    }))
+  let entry_args: List[Int] = if !entry_targeted { [] } else { ins.args }
+  let prefix_blk = b.copy(code = b.code[0..<call_idx], term = .Goto(ir.Edge(need(lbl_map.get(callee.entry)), entry_args)))
+  let cont_blk = ir.Block(cont_lbl, [(ins.dst, ins.ty)], b.code[(call_idx + 1)..<b.code.len], b.term)
+  (prefix_blk, cloned, cont_blk)
+}
+
+fn inline_in_func(f: ir.Func, fn_map: MutMap[String, ir.Func], infos: MutMap[String, FnInfo],
+    refs: MutMap[String, Int], stats: MutList[InlineStats], unlocked_cells: MutSet[Int],
+    spec_targets: MutSet[String]) -> (ir.Func, Bool) / Mut {
+  if has_recover(f) { return (f, false) }
+  let d = compute_facts(f)
+  let next_ssa = MutList[Int].new(); next_ssa.push(0)
+  let next_lbl = MutList[Int].new(); next_lbl.push(0)
+  let mut cur_instrs = 0
+  let mut cur_blocks = f.blocks.len
+  f.blocks.for_each(b => {
+    if b.label >= next_lbl[0] { next_lbl.set(0, b.label + 1) }
+    b.params.for_each(p => if p.0 >= next_ssa[0] { next_ssa.set(0, p.0 + 1) })
+    b.code.for_each(i => if i.dst >= next_ssa[0] { next_ssa.set(0, i.dst + 1) })
+    cur_instrs = cur_instrs + b.code.len
+  })
+  let out_blocks = MutList[ir.Block].new()
+  let mut changed = false
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let mut cur_blk = f.blocks[bi]
+    let mut keep_scanning = true
+    while keep_scanning {
+      keep_scanning = false
+      let mut idx = 0
+      while idx < cur_blk.code.len {
+        let ins = cur_blk.code[idx]
+        let did = match ins.op {
+          .CallDirect(cname) => match fn_map.get(cname) {
+            .Some(callee) => {
+              let cinfo = need(infos.get(cname))
+              let rcnt = match refs.get(cname) { .Some(v) => v, .None => 0 }
+              let kind = classify_inline(f, callee, cinfo, rcnt, cur_instrs, cur_blocks, spec_targets)
+              match kind {
+                .NoInline => false,
+                _ => {
+                  let mut ok = !can_reach(infos, cname, f.name) && !can_reach(infos, cname, cname) && !has_scoped_mut_alias(d, ins.args)
+                  let arg_tys = List[ir.IrTy].build { out =>
+                    if ok { ins.args.for_each(a => match d.types.get(a) { .Some(t) => out.push(t), .None => { ok = false } }) }
+                  }
+                  if ok {
+                    match inst.signature(callee, arg_tys, ins.ty) {
+                      .Ok(binding) => {
+                        let inst_effs = inst.subst_effs(binding.effects, callee.effects)
+                        if all_ty_vars_bound(callee, binding) && !builtin.may_suspend(inst_effs) && r.eff_sub(inst_effs, f.effects) {
+                          match kind {
+                            .SingleClosure => ins.args.for_each(a => match d.types.get(a) {
+                              .Some(.TCell(_)) => ignore(unlocked_cells.insert(a)), _ => unit
+                            }),
+                            _ => unit
+                          }
+                          match try_splice_single_block(cur_blk, idx, callee, binding, next_ssa, d) {
+                            .Some(merged) => { cur_blk = merged; cur_instrs = cur_instrs + cinfo.instrs - 1 },
+                            .None => {
+                              let (pref, cloned, cont) = splice_call(cur_blk, idx, callee, binding, next_ssa, next_lbl)
+                              out_blocks.push(pref); cloned.for_each(cb => out_blocks.push(cb))
+                              cur_blk = cont; cur_instrs = cur_instrs + cinfo.instrs - 1; cur_blocks = cur_blocks + cinfo.blocks + 1
+                            }
+                          }
+                          changed = true
+                          let s0 = stats[0]
+                          stats.set(0, match kind {
+                            .SingleClosure => s0.copy(st_closures_inlined = s0.st_closures_inlined + 1),
+                            _ => s0.copy(st_helpers_inlined = s0.st_helpers_inlined + 1)
+                          })
+                          true
+                        } else { false }
+                      },
+                      .Err(_) => false
+                    }
+                  } else { false }
+                }
+              }
+            },
+            .None => false
+          },
+          _ => false
+        }
+        if did { keep_scanning = true; break }
+        idx = idx + 1
+      }
+    }
+    out_blocks.push(cur_blk); bi = bi + 1
+  }
+  if !changed { return (f, false) }
+  (devirt_func(recompute_self_tail(f.copy(blocks = compact_slots_if_sparse(out_blocks.snapshot())))), true)
+}
+
+fn prune_dead_specs(p: ir.Program) -> ir.Program / Mut {
+  let refs = count_refs(p)
+  let kept = List[ir.Func].build { out =>
+    p.functions.for_each(f => if !is_spec_name(f.name) || match refs.get(f.name) { .Some(v) => v > 0, .None => false } { out.push(f) })
+  }
+  if kept.len == p.functions.len { p } else { p.copy(functions = kept) }
+}
+
+pub fn run(p: ir.Program) -> (ir.Program, InlineStats) / Mut {
+  let stats = MutList[InlineStats].new(); stats.push(empty_stats())
+  let no_filter: Option[MutSet[Int]] = .None
+  let mut cur = p.copy(functions = p.functions.map(f => {
+    let dv = devirt_func(f)
+    if is_pure_func(dv) {
+      let (pf, nc) = promote_cells(dv, no_filter)
+      if nc > 0 { stats.set(0, stats[0].copy(st_cells_promoted = stats[0].st_cells_promoted + nc)) }
+      pf
+    } else { dv }
+  }))
+  let spec_targets = MutSet[String].new()
+  let (spec_prog, nspec) = specialize_wrappers(cur, spec_targets)
+  cur = spec_prog
+  if nspec > 0 { stats.set(0, stats[0].copy(st_wrappers_specialized = nspec)) }
+  let mut round = 0
+  while round < max_inline_rounds {
+    cur = prune_dead_specs(cur)
+    let fn_map = MutMap[String, ir.Func].new(); let infos = MutMap[String, FnInfo].new()
+    cur.functions.for_each(f => { ignore(fn_map.insert(f.name, f)); ignore(infos.insert(f.name, summarize_func(f))) })
+    let refs = count_refs(cur); let mut any_changed = false
+    let next_funcs = cur.functions.map(f => {
+      let unlocked = MutSet[Int].new()
+      let (nf, ch) = inline_in_func(f, fn_map, infos, refs, stats, unlocked, spec_targets)
+      if ch {
+        any_changed = true
+        let filter: Option[MutSet[Int]] = if is_pure_func(nf) { .None } else { .Some(unlocked) }
+        let (pf, nc) = promote_cells(nf, filter)
+        if nc > 0 { stats.set(0, stats[0].copy(st_cells_promoted = stats[0].st_cells_promoted + nc)) }
+        pf
+      } else { nf }
+    })
+    cur = cur.copy(functions = next_funcs)
+    if !any_changed { break }
+    round = round + 1
+  }
+  (prune_dead_specs(cur), stats[0])
+}

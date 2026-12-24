@@ -73,19 +73,27 @@ fn is_cyclic(f: ir.Func) -> Bool / Mut {
 }
 
 // Canonical single-loop extraction (supports non-escaping Cell-based counters
-// and single-block entry/header/body/exit loops over pure Int/Bool scalar ops).
+// AND SSA block-parameter loops promoted by `ir_inline.promote_cells`, over
+// single-block entry/header/body/exit loops with pure Int/Bool scalar ops).
 record CanonLoop(
   entry_blk: ir.Block,
   header_blk: ir.Block,
   body_blk: ir.Block,
   exit_blk: ir.Block,
-  cells: List[Int],
-  cell_tys: List[ir.IrTy],
+  is_ssa: Bool,
+  state_ids: List[Int],
+  state_tys: List[ir.IrTy],
+  init_args: List[Int],
+  next_args: List[Int],
+  exit_args: List[Int],
   counter_idx: Int
 )
 
 fn is_supported_scalar_ty(t: ir.IrTy) -> Bool / {} =
   t == ir.IrTy.TInt || t == ir.IrTy.TBool
+
+fn is_supported_exit_param_ty(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TUnit || is_supported_scalar_ty(t)
 
 fn is_supported_loop_instr(i: ir.Instr) -> Bool / {} = match i.op {
   .Lit(.LUnit) => true,
@@ -115,15 +123,16 @@ fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
   let bmap = MutMap[Int, ir.Block].new()
   f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
   let entry = match bmap.get(f.entry) { .Some(b) => b, .None => return .None }
-  let h_id = match entry.term {
-    .Goto(e) if e.args.len == 0 => e.label,
+  let (h_id, init_args) = match entry.term {
+    .Goto(e) => (e.label, e.args),
     _ => return .None
   }
   if h_id == entry.label { return .None }
   let header = match bmap.get(h_id) { .Some(b) => b, .None => return .None }
-  if header.params.len != 0 { return .None }
-  let (cond_id, body_id, exit_id) = match header.term {
-    .Branch(c, yes, no) if yes.args.len == 0 => (c, yes.label, no.label),
+  let is_ssa = header.params.len > 0
+  if init_args.len != header.params.len { return .None }
+  let (cond_id, body_id, exit_id, exit_args) = match header.term {
+    .Branch(c, yes, no) if yes.args.len == 0 => (c, yes.label, no.label, no.args),
     _ => return .None
   }
   if body_id == exit_id || body_id == h_id || exit_id == h_id || body_id == entry.label || exit_id == entry.label {
@@ -132,14 +141,14 @@ fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
   let body = match bmap.get(body_id) { .Some(b) => b, .None => return .None }
   let exit_b = match bmap.get(exit_id) { .Some(b) => b, .None => return .None }
   if body.params.len != 0 { return .None }
-  // Allow Unit-typed exit params (standard Keel `while` lowering passes `unit` to the exit block).
+  if exit_args.len != exit_b.params.len { return .None }
   let mut ep = 0
   while ep < exit_b.params.len {
-    if exit_b.params[ep].1 != ir.IrTy.TUnit { return .None }
+    if !is_supported_exit_param_ty(exit_b.params[ep].1) { return .None }
     ep = ep + 1
   }
-  match body.term {
-    .Goto(e) if e.label == h_id && e.args.len == 0 => unit,
+  let next_args = match body.term {
+    .Goto(e) if e.label == h_id && e.args.len == header.params.len => e.args,
     _ => return .None
   }
   match exit_b.term {
@@ -148,24 +157,35 @@ fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
   }
 
   // Verify all instructions in all 4 blocks are supported scalar/cell ops,
-  // and cells are ONLY created in entry and never escape.
+  // and track per-block availability + types for dominance-safe edge validation.
   let all_blks = [entry, header, body, exit_b]
   let cells = MutList[Int].new()
   let cell_tys = MutList[ir.IrTy].new()
   let cell_set = MutSet[Int].new()
   let defs = MutMap[Int, ir.Instr].new()
+  let entry_tys = MutMap[Int, ir.IrTy].new()
+  let hdr_tys = MutMap[Int, ir.IrTy].new()
+  let body_tys = MutMap[Int, ir.IrTy].new()
 
   let mut bi = 0
   while bi < all_blks.len {
     let b = all_blks[bi]
+    b.params.for_each(p => {
+      if bi == 0 { ignore(entry_tys.insert(p.0, p.1)) }
+      if bi <= 1 { ignore(hdr_tys.insert(p.0, p.1)) }
+      if bi <= 2 { ignore(body_tys.insert(p.0, p.1)) }
+    })
     let mut ci = 0
     while ci < b.code.len {
       let ins = b.code[ci]
       if !is_supported_loop_instr(ins) { return .None }
       ignore(defs.insert(ins.dst, ins))
+      if bi == 0 { ignore(entry_tys.insert(ins.dst, ins.ty)) }
+      if bi <= 1 { ignore(hdr_tys.insert(ins.dst, ins.ty)) }
+      if bi <= 2 { ignore(body_tys.insert(ins.dst, ins.ty)) }
       match ins.op {
         .CellNew => {
-          if bi != 0 { return .None }
+          if is_ssa || bi != 0 { return .None }
           match ins.ty {
             .TCell(inner) if is_supported_scalar_ty(inner) => {
               cells.push(ins.dst)
@@ -175,9 +195,9 @@ fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
             _ => return .None
           }
         },
-        .CellGet if ins.args.len == 1 => if !cell_set.contains(ins.args[0]) { return .None },
+        .CellGet if ins.args.len == 1 => if is_ssa || !cell_set.contains(ins.args[0]) { return .None },
         .CellSet if ins.args.len == 2 => {
-          if bi != 2 || !cell_set.contains(ins.args[0]) { return .None }
+          if is_ssa || bi != 2 || !cell_set.contains(ins.args[0]) { return .None }
         },
         _ => {
           let mut ai = 0
@@ -191,29 +211,72 @@ fn extract_canon_loop(f: ir.Func) -> Option[CanonLoop] / Mut {
     }
     bi = bi + 1
   }
-  if cells.len == 0 { return .None }
 
-  // Identify the counter cell guarded by `cell.get(c) < limit` in `header`.
-  let cond_ins = match defs.get(cond_id) { .Some(i) => i, .None => return .None }
-  let counter_cell = match cond_ins.op {
-    .Binary("<") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[0]) {
-      .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
-      _ => return .None
-    },
-    .Binary(">") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[1]) {
-      .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
-      _ => return .None
-    },
-    _ => return .None
+  let state_ids = MutList[Int].new()
+  let state_tys = MutList[ir.IrTy].new()
+  if is_ssa {
+    let mut hp = 0
+    while hp < header.params.len {
+      let (pid, pty) = header.params[hp]
+      if !is_supported_scalar_ty(pty) { return .None }
+      match (entry_tys.get(init_args[hp]), body_tys.get(next_args[hp])) {
+        (.Some(it), .Some(nt)) if it == pty && nt == pty => {
+          state_ids.push(pid)
+          state_tys.push(pty)
+        },
+        _ => return .None
+      }
+      hp = hp + 1
+    }
+  } else {
+    if cells.len == 0 { return .None }
+    let mut ck = 0
+    while ck < cells.len {
+      state_ids.push(cells[ck])
+      state_tys.push(cell_tys[ck])
+      ck = ck + 1
+    }
   }
+  let mut ea = 0
+  while ea < exit_args.len {
+    match hdr_tys.get(exit_args[ea]) {
+      .Some(et) if et == exit_b.params[ea].1 => unit,
+      _ => return .None
+    }
+    ea = ea + 1
+  }
+
+  // Identify the counter state variable guarded by `counter < limit` (or `limit > counter`) in `header`.
+  let cond_ins = match defs.get(cond_id) { .Some(i) => i, .None => return .None }
+  let counter_id = if is_ssa {
+    match cond_ins.op {
+      .Binary("<") if cond_ins.args.len == 2 => cond_ins.args[0],
+      .Binary(">") if cond_ins.args.len == 2 => cond_ins.args[1],
+      _ => return .None
+    }
+  } else {
+    match cond_ins.op {
+      .Binary("<") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[0]) {
+        .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
+        _ => return .None
+      },
+      .Binary(">") if cond_ins.args.len == 2 => match defs.get(cond_ins.args[1]) {
+        .Some(g) if g.op == ir.Opcode.CellGet && g.args.len == 1 => g.args[0],
+        _ => return .None
+      },
+      _ => return .None
+    }
+  }
+  let sids = state_ids.snapshot()
+  let stys = state_tys.snapshot()
   let mut cidx = -1
   let mut k = 0
-  while k < cells.len {
-    if cells[k] == counter_cell && cell_tys[k] == ir.IrTy.TInt { cidx = k; break }
+  while k < sids.len {
+    if sids[k] == counter_id && stys[k] == ir.IrTy.TInt { cidx = k; break }
     k = k + 1
   }
   if cidx < 0 { return .None }
-  .Some(CanonLoop(entry, header, body, exit_b, cells.snapshot(), cell_tys.snapshot(), cidx))
+  .Some(CanonLoop(entry, header, body, exit_b, is_ssa, sids, stys, init_args, next_args, exit_args, cidx))
 }
 
 fn decode(b: Bytes) -> String / {} = match b.to_string() { .Ok(s) => s, .Err(e) => panic(e) }
@@ -406,12 +469,23 @@ fn and_all(xs: List[String]) -> String / {} = match xs.len {
   _ => "(and ${xs.join(" ")})"
 }
 
+fn loop_cell_keys(lp: CanonLoop) -> List[Int] / {} =
+  if lp.is_ssa { [] } else { lp.state_ids }
+
+fn loop_init_sym(lp: CanonLoop, ent: BlkRes, k: Int) -> String / {} =
+  if lp.is_ssa { need(ent.vals.get(lp.init_args[k])) } else { need(ent.cells.get(lp.state_ids[k])) }
+
+fn loop_next_sym(lp: CanonLoop, body: BlkRes, k: Int) -> String / {} =
+  if lp.is_ssa { need(body.vals.get(lp.next_args[k])) } else { need(body.cells.get(lp.state_ids[k])) }
+
 fn build_inductive_smt(src_f: ir.Func, dst_f: ir.Func, sl: CanonLoop, dl: CanonLoop) -> Option[String] / Mut {
   if src_f.params != dst_f.params || src_f.ret != dst_f.ret { return .None }
   if sl.entry_blk.params.len != dl.entry_blk.params.len { return .None }
-  if sl.cells.len != dl.cells.len || sl.cell_tys != dl.cell_tys || sl.counter_idx != dl.counter_idx {
+  if sl.state_ids.len != dl.state_ids.len || sl.state_tys != dl.state_tys || sl.counter_idx != dl.counter_idx {
     return .None
   }
+  let s_ckeys = loop_cell_keys(sl)
+  let d_ckeys = loop_cell_keys(dl)
   let c = EncCtx(MutList[String].new(), MutMap[String, Int].new(), MutList[Int].new())
   c.counter.push(0)
   c.lines.push("; Keel inductive single-loop translation validation for ${src_f.name}")
@@ -434,62 +508,84 @@ fn build_inductive_smt(src_f: ir.Func, dst_f: ir.Func, sl: CanonLoop, dl: CanonL
     pi = pi + 1
   }
 
-  // 1. Base case: run entry blocks and verify exact panic equivalence, equal initial cells,
+  // 1. Base case: run entry blocks and verify exact panic equivalence, equal initial state,
   //    and counter invariant (0 <= counter).
-  let s_ent = run_block(c, "src_ent", sl.entry_blk, s_entry_vals, MutMap[Int, String].new(), s_vkeys, sl.cells)
-  let d_ent = run_block(c, "dst_ent", dl.entry_blk, d_entry_vals, MutMap[Int, String].new(), d_vkeys, dl.cells)
+  let s_ent = run_block(c, "src_ent", sl.entry_blk, s_entry_vals, MutMap[Int, String].new(), s_vkeys, s_ckeys)
+  let d_ent = run_block(c, "dst_ent", dl.entry_blk, d_entry_vals, MutMap[Int, String].new(), d_vkeys, d_ckeys)
   let init_eqs = List[String].build { out =>
     let mut k = 0
-    while k < sl.cells.len {
-      out.push("(= ${need(s_ent.cells.get(sl.cells[k]))} ${need(d_ent.cells.get(dl.cells[k]))})")
+    while k < sl.state_ids.len {
+      out.push("(= ${loop_init_sym(sl, s_ent, k)} ${loop_init_sym(dl, d_ent, k)})")
       k = k + 1
     }
   }
-  let base_inv = "(bvsge ${need(s_ent.cells.get(sl.cells[sl.counter_idx]))} #x0000000000000000)"
+  let base_inv = "(bvsge ${loop_init_sym(sl, s_ent, sl.counter_idx)} #x0000000000000000)"
   let base_ok = "(and ${same_outcome(s_ent.ok, s_ent.ptag, s_ent.pspan, d_ent.ok, d_ent.ptag, d_ent.pspan)} (=> ${s_ent.ok} (and ${and_all(init_eqs)} ${base_inv})))"
 
   // Arbitrary loop state satisfying Inv(s): 0 <= state[counter_idx].
   let s_loop_cells = MutMap[Int, String].new()
   let d_loop_cells = MutMap[Int, String].new()
+  let s_hdr_init = clone_map(s_ent.vals, s_vkeys.snapshot())
+  let d_hdr_init = clone_map(d_ent.vals, d_vkeys.snapshot())
   let state_syms = MutList[String].new()
   let mut ci = 0
-  while ci < sl.cells.len {
+  while ci < sl.state_ids.len {
     let sname = "state_${ci}"
-    c.lines.push("(declare-const ${sname} ${sort_str(sl.cell_tys[ci])})")
+    c.lines.push("(declare-const ${sname} ${sort_str(sl.state_tys[ci])})")
     state_syms.push(sname)
-    ignore(s_loop_cells.insert(sl.cells[ci], sname))
-    ignore(d_loop_cells.insert(dl.cells[ci], sname))
+    if sl.is_ssa {
+      ignore(s_hdr_init.insert(sl.state_ids[ci], sname))
+      s_vkeys.push(sl.state_ids[ci])
+    } else {
+      ignore(s_loop_cells.insert(sl.state_ids[ci], sname))
+    }
+    if dl.is_ssa {
+      ignore(d_hdr_init.insert(dl.state_ids[ci], sname))
+      d_vkeys.push(dl.state_ids[ci])
+    } else {
+      ignore(d_loop_cells.insert(dl.state_ids[ci], sname))
+    }
     ci = ci + 1
   }
   let state_inv = "(bvsge ${state_syms[sl.counter_idx]} #x0000000000000000)"
 
   // 2. Inductive step: header + body under `state_inv` (and `s_ent.ok` so entry values are well-defined).
-  let s_hdr = run_block(c, "src_hdr", sl.header_blk, s_ent.vals, s_loop_cells, s_vkeys, sl.cells)
-  let d_hdr = run_block(c, "dst_hdr", dl.header_blk, d_ent.vals, d_loop_cells, d_vkeys, dl.cells)
+  let s_hdr = run_block(c, "src_hdr", sl.header_blk, s_hdr_init, s_loop_cells, s_vkeys, s_ckeys)
+  let d_hdr = run_block(c, "dst_hdr", dl.header_blk, d_hdr_init, d_loop_cells, d_vkeys, d_ckeys)
   let s_cond = match sl.header_blk.term { .Branch(cid, _, _) => need(s_hdr.vals.get(cid)), _ => return .None }
   let d_cond = match dl.header_blk.term { .Branch(cid, _, _) => need(d_hdr.vals.get(cid)), _ => return .None }
 
-  let s_body = run_block(c, "src_body", sl.body_blk, s_hdr.vals, s_hdr.cells, s_vkeys, sl.cells)
-  let d_body = run_block(c, "dst_body", dl.body_blk, d_hdr.vals, d_hdr.cells, d_vkeys, dl.cells)
+  let s_body = run_block(c, "src_body", sl.body_blk, s_hdr.vals, s_hdr.cells, s_vkeys, s_ckeys)
+  let d_body = run_block(c, "dst_body", dl.body_blk, d_hdr.vals, d_hdr.cells, d_vkeys, d_ckeys)
   let next_eqs = List[String].build { out =>
     let mut k = 0
-    while k < sl.cells.len {
-      out.push("(= ${need(s_body.cells.get(sl.cells[k]))} ${need(d_body.cells.get(dl.cells[k]))})")
+    while k < sl.state_ids.len {
+      out.push("(= ${loop_next_sym(sl, s_body, k)} ${loop_next_sym(dl, d_body, k)})")
       k = k + 1
     }
   }
-  let next_inv = "(bvsge ${need(s_body.cells.get(sl.cells[sl.counter_idx]))} #x0000000000000000)"
+  let next_inv = "(bvsge ${loop_next_sym(sl, s_body, sl.counter_idx)} #x0000000000000000)"
   let body_ok = "(and ${same_outcome(s_body.ok, s_body.ptag, s_body.pspan, d_body.ok, d_body.ptag, d_body.pspan)} (=> ${s_body.ok} (and ${and_all(next_eqs)} ${next_inv})))"
   let hdr_ok = "(and ${same_outcome(s_hdr.ok, s_hdr.ptag, s_hdr.pspan, d_hdr.ok, d_hdr.ptag, d_hdr.pspan)} (=> ${s_hdr.ok} (= ${s_cond} ${d_cond})))"
   let step_ok = "(=> (and ${s_ent.ok} ${state_inv}) (and ${hdr_ok} (=> (and ${s_hdr.ok} ${s_cond}) ${body_ok})))"
 
   // 3. Exit case: when `!s_cond`, exit blocks agree on panic and return value.
   let s_exit_init = clone_map(s_hdr.vals, s_vkeys.snapshot())
-  sl.exit_blk.params.for_each(p => { ignore(s_exit_init.insert(p.0, "0")); s_vkeys.push(p.0) })
+  let mut se = 0
+  while se < sl.exit_blk.params.len {
+    ignore(s_exit_init.insert(sl.exit_blk.params[se].0, need(s_hdr.vals.get(sl.exit_args[se]))))
+    s_vkeys.push(sl.exit_blk.params[se].0)
+    se = se + 1
+  }
   let d_exit_init = clone_map(d_hdr.vals, d_vkeys.snapshot())
-  dl.exit_blk.params.for_each(p => { ignore(d_exit_init.insert(p.0, "0")); d_vkeys.push(p.0) })
-  let s_exit = run_block(c, "src_exit", sl.exit_blk, s_exit_init, s_hdr.cells, s_vkeys, sl.cells)
-  let d_exit = run_block(c, "dst_exit", dl.exit_blk, d_exit_init, d_hdr.cells, d_vkeys, dl.cells)
+  let mut de = 0
+  while de < dl.exit_blk.params.len {
+    ignore(d_exit_init.insert(dl.exit_blk.params[de].0, need(d_hdr.vals.get(dl.exit_args[de]))))
+    d_vkeys.push(dl.exit_blk.params[de].0)
+    de = de + 1
+  }
+  let s_exit = run_block(c, "src_exit", sl.exit_blk, s_exit_init, s_hdr.cells, s_vkeys, s_ckeys)
+  let d_exit = run_block(c, "dst_exit", dl.exit_blk, d_exit_init, d_hdr.cells, d_vkeys, d_ckeys)
   let s_ret = match sl.exit_blk.term { .Return(rid) => need(s_exit.vals.get(rid)), _ => return .None }
   let d_ret = match dl.exit_blk.term { .Return(rid) => need(d_exit.vals.get(rid)), _ => return .None }
   let exit_body_ok = "(and ${same_outcome(s_exit.ok, s_exit.ptag, s_exit.pspan, d_exit.ok, d_exit.ptag, d_exit.pspan)} (=> ${s_exit.ok} (= ${s_ret} ${d_ret})))"
@@ -533,7 +629,7 @@ pub fn classify(src: ir.Func, dst: ir.Func) -> Proof / Mut {
   if has_range_len(src) || has_range_len(dst) { return Proof(src.name, .Skipped("unsupported_range_len"), .None) }
   if is_cyclic(src) || is_cyclic(dst) {
     match (extract_canon_loop(src), extract_canon_loop(dst)) {
-      (.Some(sl), .Some(dl)) if sl.cells.len == dl.cells.len && sl.cell_tys == dl.cell_tys &&
+      (.Some(sl), .Some(dl)) if sl.state_ids.len == dl.state_ids.len && sl.state_tys == dl.state_tys &&
           sl.counter_idx == dl.counter_idx =>
         return Proof(src.name, .LoopInductiveExact, .None),
       _ => return Proof(src.name, .Skipped("bounded_only"), .None)

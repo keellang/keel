@@ -726,7 +726,8 @@ fn graph(f: ir.Func) -> Graph / Mut {
 
 record State(ok: String, ptag: String, pspan: String)
 record Incoming(guard: String, state: State, args: List[String])
-record Flow(c: Ctx, prefix: String, g: Graph, env: Env, entry: Int, limit: Int,
+record Flow(c: Ctx, prefix: String, g: Graph, env: Env, entry: Int, limit: Int, req_bound: Int,
+  inlines: MutMap[String, ir.Func], depth: Int, any_cyclic: MutList[Bool],
   incoming: MutMap[(Int, Int), List[Incoming]], fuel: MutList[String],
   panics: MutList[(String, String, String)], returns: MutList[(String, String)])
 record Outcome(fuel: String, ok: String, ptag: String, pspan: String, ret: String, cyclic: Bool)
@@ -805,20 +806,46 @@ fn encode_block(p: Flow, b: ir.Block, iter: Int, inputs: List[String]) -> Unit /
     let i = b.code[j]
     ignore(p.env.lits.remove(i.dst))
     ignore(p.env.closures.remove(i.dst))
-    let span = number(p.c.spans, "${i.at.source}:${i.at.start}:${i.at.stop}")
-    let expr = encode_instr(p.c, p.env, i)
-    let sym = bind(p.c, "v", sort(i.ty), expr.value)
-    ignore(p.env.values.insert(i.dst, sym))
-    match i.op { .Construct(_) => unit, .Copy(_) => unit, _ => eta(p.c, i.ty, sym) }
-    match expr.failure {
-      .None => unit,
-      .Some((cond, pt)) => {
-        may_panic = true
-        let fired = temp(p, "_pf", .Boolean, "(and ${cur.ok} ${cond})")
-        let ok = temp(p, "_ok", .Boolean, "(and ${cur.ok} (not ${fired}))")
-        let t = temp(p, "_pt", .Handle, "(ite ${fired} ${pt} ${cur.ptag})")
-        let s = temp(p, "_ps", .Handle, "(ite ${fired} ${span} ${cur.pspan})")
-        cur = State(ok, t, s)
+    let inl_callee: Option[ir.Func] = match i.op {
+      .CallDirect(cname) => p.inlines.get(cname),
+      _ => .None
+    }
+    match inl_callee {
+      .Some(callee) => {
+        let cxs = i.args.map(aid => need(p.env.values.get(aid)))
+        let inl_id = p.c.counter[0]
+        p.c.counter.set(0, inl_id + 1)
+        let out = encode_func_with(p.c, "${p.prefix}_i${inl_id}", p.req_bound, cxs, callee, p.inlines, p.depth + 1)
+        if out.cyclic { p.any_cyclic.set(0, true) }
+        ignore(p.env.values.insert(i.dst, out.ret))
+        eta(p.c, i.ty, out.ret)
+        if out.fuel != "false" { p.fuel.push("(and ${reach} ${cur.ok} ${out.fuel})") }
+        if out.ok != "true" {
+          may_panic = true
+          let fired = temp(p, "_pf", .Boolean, "(and ${cur.ok} (not ${out.ok}))")
+          let ok = temp(p, "_ok", .Boolean, "(and ${cur.ok} (not ${fired}))")
+          let t = temp(p, "_pt", .Handle, "(ite ${fired} ${out.ptag} ${cur.ptag})")
+          let s = temp(p, "_ps", .Handle, "(ite ${fired} ${out.pspan} ${cur.pspan})")
+          cur = State(ok, t, s)
+        }
+      },
+      .None => {
+        let span = number(p.c.spans, "${i.at.source}:${i.at.start}:${i.at.stop}")
+        let expr = encode_instr(p.c, p.env, i)
+        let sym = bind(p.c, "v", sort(i.ty), expr.value)
+        ignore(p.env.values.insert(i.dst, sym))
+        match i.op { .Construct(_) => unit, .Copy(_) => unit, _ => eta(p.c, i.ty, sym) }
+        match expr.failure {
+          .None => unit,
+          .Some((cond, pt)) => {
+            may_panic = true
+            let fired = temp(p, "_pf", .Boolean, "(and ${cur.ok} ${cond})")
+            let ok = temp(p, "_ok", .Boolean, "(and ${cur.ok} (not ${fired}))")
+            let t = temp(p, "_pt", .Handle, "(ite ${fired} ${pt} ${cur.ptag})")
+            let s = temp(p, "_ps", .Handle, "(ite ${fired} ${span} ${cur.pspan})")
+            cur = State(ok, t, s)
+          }
+        }
       }
     }
     j = j + 1
@@ -855,11 +882,12 @@ fn encode_block(p: Flow, b: ir.Block, iter: Int, inputs: List[String]) -> Unit /
     },
     .Return(x) => p.returns.push((live, need(p.env.values.get(x)))),
     .TailSelf(args) => send_edge(p, iter, id, state, live, ir.Edge(p.entry, args)),
-    .Unreachable => if !may_panic { p.panics.push((live, "6", "0")) }
+    .Unreachable => p.panics.push((live, "6", "0"))
   }
 }
 
-fn encode_func(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.Func) -> Outcome / Mut {
+fn encode_func_with(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.Func,
+    inlines: MutMap[String, ir.Func], depth: Int) -> Outcome / Mut {
   let g = graph(f)
   let env = Env(MutMap[Int, ir.IrTy].new(), MutMap[Int, String].new(),
     MutMap[Int, ir.Literal].new(), MutMap[Int, (String, List[String], List[Sort])].new())
@@ -868,7 +896,9 @@ fn encode_func(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.F
     b.code.for_each(i => ignore(env.types.insert(i.dst, i.ty)))
   })
   let limit = if g.cyclic && bound > 0 { bound } else { 0 }
-  let p = Flow(c, prefix, g, env, f.entry, limit, MutMap[(Int, Int), List[Incoming]].new(),
+  let any_cyclic = MutList[Bool].new()
+  any_cyclic.push(g.cyclic)
+  let p = Flow(c, prefix, g, env, f.entry, limit, bound, inlines, depth, any_cyclic, MutMap[(Int, Int), List[Incoming]].new(),
     MutList[String].new(), MutList[(String, String, String)].new(), MutList[(String, String)].new())
   let mut j = 0
   while j <= limit {
@@ -884,8 +914,11 @@ fn encode_func(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.F
   let pt = define(c, "${prefix}_final_ptag", .Handle, choose("0", exits.map(e => (e.0, e.1))))
   let ps = define(c, "${prefix}_final_pspan", .Handle, choose("0", exits.map(e => (e.0, e.2))))
   let ret = define(c, "${prefix}_final_ret", s, choose(default_val(c.euf, s), p.returns.snapshot()))
-  Outcome(fuel, ok, pt, ps, ret, g.cyclic)
+  Outcome(fuel, ok, pt, ps, ret, any_cyclic[0])
 }
+
+fn encode_func(c: Ctx, prefix: String, bound: Int, inputs: List[String], f: ir.Func) -> Outcome / Mut =
+  encode_func_with(c, prefix, bound, inputs, f, MutMap[String, ir.Func].new(), 0)
 
 fn distinct_lits(c: Ctx, prefix: String, count: Int) -> Unit / Mut {
   if count > 1 {
@@ -914,23 +947,27 @@ fn uses_fp(f: ir.Func) -> Bool / {} {
   false
 }
 
-fn build_mode(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func, bound: Int) -> (String, Bool) / Mut {
+fn build_mode_with(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func,
+    bound: Int, inlines: MutMap[String, ir.Func], extra_list: List[ir.Func]) -> (String, Bool) / Mut {
   let c = context(euf, schemas)
   collect(c, src)
   collect(c, dst)
+  extra_list.for_each(cf => collect(c, cf))
   let inputs = MutList[String].new()
   src.params.for_each(t => {
     let v = declare(c, "in_arg_${inputs.len}", sort(t))
     eta(c, t, v)
     inputs.push(v)
   })
-  let a = encode_func(c, "src", bound, inputs.snapshot(), src)
-  let b = encode_func(c, "dst", bound, inputs.snapshot(), dst)
+  let a = encode_func_with(c, "src", bound, inputs.snapshot(), src, inlines, 0)
+  let b = encode_func_with(c, "dst", bound, inputs.snapshot(), dst, inlines, 0)
   distinct_lits(c, "str_lit", c.strings.len)
   distinct_lits(c, "bytes_lit", c.blobs.len)
   let mode = if euf { "QF_UFLIA-EUF" } else { "Exact-BV-FP" }
   let logic = if euf { "QF_UFLIA" } else { "ALL" }
-  let helpers = if euf { euf_prelude() } else if uses_fp(src) || uses_fp(dst) {
+  let mut fp = uses_fp(src) || uses_fp(dst)
+  extra_list.for_each(cf => if uses_fp(cf) { fp = true })
+  let helpers = if euf { euf_prelude() } else if fp {
     r.concat(bv_prelude(), fp_prelude())
   } else { bv_prelude() }
   let same_panic = "(and (= ${a.ptag} ${b.ptag}) (= ${a.pspan} ${b.pspan}))"
@@ -949,6 +986,9 @@ fn build_mode(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: 
   }
   (lines.join("\n"), a.cyclic || b.cyclic)
 }
+
+fn build_mode(euf: Bool, schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func, bound: Int) -> (String, Bool) / Mut =
+  build_mode_with(euf, schemas, src, dst, bound, MutMap[String, ir.Func].new(), [])
 
 pub fn emit_func_obligation(schemas: List[(String, ir.Schema)], src: ir.Func, dst: ir.Func, loop_bound: Int) -> Obligation / Mut {
   match unsupported_reason(src) {
@@ -984,10 +1024,199 @@ pub fn emit_exact_hint_obligation(schemas: List[(String, ir.Schema)], src: ir.Fu
   Obligation(src.name, .DagExact, .Some(exact), .None)
 }
 
+const max_smt_inline_depth: Int = 4
+const max_smt_inline_instrs: Int = 512
+
+fn has_type_vars(f: ir.Func) -> Bool / {} {
+  if r.vars(f.ret).len > 0 { return true }
+  let mut j = 0
+  while j < f.params.len {
+    if r.vars(f.params[j]).len > 0 { return true }
+    j = j + 1
+  }
+  j = 0
+  while j < f.blocks.len {
+    let b = f.blocks[j]
+    let mut k = 0
+    while k < b.params.len {
+      if r.vars(b.params[k].1).len > 0 { return true }
+      k = k + 1
+    }
+    k = 0
+    while k < b.code.len {
+      if r.vars(b.code[k].ty).len > 0 { return true }
+      k = k + 1
+    }
+    j = j + 1
+  }
+  false
+}
+
+fn check_inline_expansion(f: ir.Func, inlines: MutMap[String, ir.Func],
+    depth: Int, mult: Int, budget: MutList[Int]) -> Option[String] / Mut {
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let code = f.blocks[bi].code
+    let mut ii = 0
+    while ii < code.len {
+      budget.set(0, budget[0] - mult)
+      if budget[0] < 0 { return .Some("inline expansion exceeds SMT instruction budget") }
+      match code[ii].op {
+        .CallDirect(cname) => match inlines.get(cname) {
+          .Some(cf) => {
+            if depth >= max_smt_inline_depth {
+              return .Some("inline expansion exceeds SMT depth limit ${max_smt_inline_depth}")
+            }
+            match check_inline_expansion(cf, inlines, depth + 1, mult, budget) {
+              .Some(err) => return .Some(err),
+              .None => unit
+            }
+          },
+          .None => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  .None
+}
+
+fn count_direct_calls(f: ir.Func) -> MutMap[String, Int] / Mut {
+  let m = MutMap[String, Int].new()
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .CallDirect(n) => ignore(m.insert(n, match m.get(n) { .Some(v) => v + 1, .None => 1 })),
+    _ => unit
+  }))
+  m
+}
+
+fn emit_program_func_obligation(schemas: List[(String, ir.Schema)], src_funcs: MutMap[String, ir.Func],
+    src: ir.Func, dst: ir.Func, loop_bound: Int) -> Obligation / Mut {
+  match unsupported_reason(src) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None), .None => unit
+  }
+  match unsupported_reason(dst) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None), .None => unit
+  }
+  let total_calls = count_direct_calls(src)
+  let dst_calls = count_direct_calls(dst)
+  let inlines = MutMap[String, ir.Func].new()
+  let extras = MutList[ir.Func].new()
+  let mut skip_reason: Option[String] = .None
+  // Deterministically collect inlined callees (transitively with multiplicity) and fail closed
+  // on partial expansion, cyclic callees, generic callees, or unsupported ops.
+  let seen = MutSet[String].new()
+  let work = MutList[String].new()
+  src.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .CallDirect(cname) if seen.insert(cname) => {
+      let sc = match total_calls.get(cname) { .Some(v) => v, .None => 0 }
+      let dc = match dst_calls.get(cname) { .Some(v) => v, .None => 0 }
+      if sc > dc {
+        if dc > 0 { skip_reason = .Some("partial_inline_expansion of ${cname}") }
+        else { work.push(cname) }
+      }
+    },
+    _ => unit
+  }))
+  let mut wi = 0
+  while wi < work.len && match skip_reason { .None => true, .Some(_) => false } {
+    let cname = work[wi]
+    wi = wi + 1
+    let mult = match total_calls.get(cname) { .Some(v) => v, .None => 1 }
+    match src_funcs.get(cname) {
+      .Some(cf) if opt.is_pure_func(cf) && !cf.self_tail => {
+        if has_type_vars(cf) {
+          skip_reason = .Some("inlined callee ${cname} uses generic type variables")
+        } else if graph(cf).cyclic {
+          skip_reason = .Some("inlined callee ${cname} is cyclic")
+        } else {
+          match unsupported_reason(cf) {
+            .None => {
+              ignore(inlines.insert(cname, cf))
+              extras.push(cf)
+              let sub_counts = count_direct_calls(cf)
+              let sub_seen = MutSet[String].new()
+              cf.blocks.for_each(cb => cb.code.for_each(ci => match ci.op {
+                .CallDirect(sub) if sub_seen.insert(sub) => {
+                  let add_n = mult * (match sub_counts.get(sub) { .Some(v) => v, .None => 0 })
+                  let prev_n = match total_calls.get(sub) { .Some(v) => v, .None => 0 }
+                  let next_n = prev_n + add_n
+                  ignore(total_calls.insert(sub, next_n))
+                  let dc = match dst_calls.get(sub) { .Some(v) => v, .None => 0 }
+                  if next_n > dc {
+                    if dc > 0 { skip_reason = .Some("partial_inline_expansion of ${sub}") }
+                    else if seen.insert(sub) { work.push(sub) }
+                  }
+                },
+                _ => unit
+              }))
+            },
+            .Some(why) => { skip_reason = .Some("inlined callee ${cname}: ${why}") }
+          }
+        }
+      },
+      _ => { skip_reason = .Some("interprocedural inlining of ${cname}") }
+    }
+  }
+  match skip_reason {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None),
+    .None => unit
+  }
+  if extras.len == 0 { return emit_func_obligation(schemas, src, dst, loop_bound) }
+  let bound = if loop_bound < 0 { 0 } else { loop_bound }
+  let src_mult = if graph(src).cyclic && bound > 0 { bound + 1 } else { 1 }
+  let dst_mult = if graph(dst).cyclic && bound > 0 { bound + 1 } else { 1 }
+  let src_budget = MutList[Int].new(); src_budget.push(max_smt_inline_instrs)
+  match check_inline_expansion(src, inlines, 0, src_mult, src_budget) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None),
+    .None => unit
+  }
+  let dst_budget = MutList[Int].new(); dst_budget.push(max_smt_inline_instrs)
+  match check_inline_expansion(dst, inlines, 0, dst_mult, dst_budget) {
+    .Some(reason) => return Obligation(src.name, .Skipped(reason), .None, .None),
+    .None => unit
+  }
+  let res_calls = MutMap[String, Int].new()
+  let res_names = MutList[String].new()
+  let res_seen = MutSet[String].new()
+  fn count_residual(f: ir.Func, inls: MutMap[String, ir.Func], out: MutMap[String, Int],
+      names: MutList[String], seen: MutSet[String]) -> Unit / Mut {
+    f.blocks.for_each(b => b.code.for_each(i => match i.op {
+      .CallDirect(cname) => match inls.get(cname) {
+        .Some(cf) => count_residual(cf, inls, out, names, seen),
+        .None => {
+          if seen.insert(cname) { names.push(cname) }
+          ignore(out.insert(cname, match out.get(cname) { .Some(v) => v + 1, .None => 1 }))
+        }
+      },
+      _ => unit
+    }))
+  }
+  count_residual(src, inlines, res_calls, res_names, res_seen)
+  let rns = res_names.snapshot()
+  let mut ri = 0
+  while ri < rns.len {
+    let rn = rns[ri]
+    let rc = match res_calls.get(rn) { .Some(v) => v, .None => 0 }
+    let dc = match dst_calls.get(rn) { .Some(v) => v, .None => 0 }
+    if rc > dc { return Obligation(src.name, .Skipped("partial_inline_expansion of ${rn}"), .None, .None) }
+    ri = ri + 1
+  }
+  let ex_list = extras.snapshot()
+  let (exact, cyclic) = build_mode_with(false, schemas, src, dst, bound, inlines, ex_list)
+  let (fast, _) = build_mode_with(true, schemas, src, dst, bound, inlines, ex_list)
+  let kind: ObligationKind = if cyclic { .BoundedLoop(bound) } else { .DagExact }
+  Obligation(src.name, kind, .Some(exact), .Some(fast))
+}
+
 pub fn emit_program_obligations(src: ir_validate.Verified, dst: ir_validate.Verified,
     loop_bound: Int, only_changed: Bool) -> List[Obligation] / Mut {
   let a = ir_validate.program(src)
   let b = ir_validate.program(dst)
+  let src_funcs = MutMap[String, ir.Func].new()
+  a.functions.for_each(f => ignore(src_funcs.insert(f.name, f)))
   let by_name = MutMap[String, ir.Func].new()
   b.functions.for_each(f => ignore(by_name.insert(f.name, f)))
   let out = MutList[Obligation].new()
@@ -995,7 +1224,7 @@ pub fn emit_program_obligations(src: ir_validate.Verified, dst: ir_validate.Veri
     if opt.is_pure_func(f) {
       match by_name.get(f.name) {
         .Some(g) if !only_changed || f != g =>
-          out.push(emit_func_obligation(a.schemas, f, g, loop_bound)),
+          out.push(emit_program_func_obligation(a.schemas, src_funcs, f, g, loop_bound)),
         _ => unit
       }
     }
