@@ -1,5 +1,6 @@
 import package keel_compiler module support.diag
 import package keel_compiler module ir.ir
+import package keel_compiler module pkg.text
 import package keel_compiler module ir.ir_inline as inl
 import package keel_compiler module ir.ir_opt
 import package keel_compiler module ir.ir_source
@@ -402,5 +403,172 @@ pub fn test_w5_judge_r2_smt_unreachable_soundness() -> Result[Unit, String] / {I
     i = i + 1
   }
   if !saw_sat { return .Err("R2#1 missing Sat result for target") }
+  .Ok(unit)
+}
+
+pub fn test_w6_inline_primitive_lists_and_mut_cleanup() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn heap_push(hk: MutList[Int], hv: MutList[Float], k: Int) -> Unit / Mut {",
+    "  hk.push(k + 1); hv.push(1.5)",
+    "}",
+    "fn frequent(xs: MutList[Int]) -> Unit / Mut { xs.push(0) }",
+    "fn push_float(xs: MutList[Float]) -> Unit / Mut { xs.push(2.5) }",
+    "fn main() -> Int / Mut {",
+    "  let hk = MutList[Int].new(); let hv = MutList[Float].new()",
+    "  heap_push(hk, hv, 10); heap_push(hk, hv, 20)",
+    "  push_float(hv)",
+    "  frequent(hk); frequent(hk); frequent(hk)",
+    "  hk[0] * hk[1] * hv.len",
+    "}"
+  ].join("\n")
+  let v = ir_source.lower("w6_lists.keel", src)?
+  let (p, _) = inl.run(iv.program(v))
+  let f = w5_find_fn(iv.validate_program(p)?, "main")?
+  if w5_count_call(f, "heap_push") != 0 || w5_count_call(f, "push_float") != 0 ||
+     w5_count_call(f, "frequent") != 3 {
+    return .Err("expected only the one- and two-reference list helpers to inline")
+  }
+  // k + 1 is constant only after substituting each call's argument.
+  let opt = ir_opt.optimize(ir_opt.default_config(), v)?
+  let main_fn = w5_find_fn(opt, "main")?
+  let mut adds = 0
+  main_fn.blocks.for_each(b => b.code.for_each(i => if i.op == ir.Opcode.Binary("+") { adds = adds + 1 }))
+  if adds != 0 { return .Err("post-inline Mut constant folding missed k + 1") }
+  if await w5_eval(v)? != "693" || await w5_eval(opt)? != "693" { return .Err("inlined list mutation mismatch") }
+  .Ok(unit)
+}
+
+pub fn test_w6_inline_bytes_in_mut_caller() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn put(b: scoped mut Bytes, x: Int) -> Unit / {} { b.push_byte(x & 255) }",
+    "fn main() -> Int / Mut {",
+    "  let xs = MutList[Int].new(); xs.push(42)",
+    "  let data = Bytes.build { b => put(b, xs[0]); put(b, 7) }",
+    "  data.byte_at(0) * 10 + data.byte_at(1)",
+    "}"
+  ].join("\n")
+  let v = ir_source.lower("w6_bytes.keel", src)?
+  let (p, st) = inl.run(iv.program(v))
+  let f = w5_find_fn(iv.validate_program(p)?, "main")?
+  if st.st_closures_inlined != 1 || w5_count_call(f, "put") != 0 || w5_count_op(f, "builder.push_byte") != 2 {
+    return .Err("expected the Bytes.build closure and both byte writes in main")
+  }
+  let opt = ir_opt.optimize(ir_opt.default_config(), v)?
+  if await w5_eval(opt)? != "427" { return .Err("byte builder writes reordered") }
+  .Ok(unit)
+}
+
+pub fn test_w6_inline_buffer_guards() -> Result[Unit, String] / Mut {
+  let src = [
+    "fn both(a: scoped mut Bytes, b: scoped mut Bytes) -> Unit / {} { a.push_byte(1); b.push_byte(2) }",
+    "fn log(xs: MutList[Int]) -> Unit / {Mut, IO} { xs.push(3); ignore(io.current_dir()) }",
+    "fn main() -> Int / {Mut, IO} {",
+    "  let xs = MutList[Int].new(); log(xs)",
+    "  let data = Bytes.build { a => ignore(Bytes.build { b => both(a, b) }) }",
+    "  data.len",
+    "}"
+  ].join("\n")
+  let p = iv.program(ir_source.lower("w6_guards.keel", src)?)
+  // Forge the alias after lowering, since the source checker rejects both(a, a).
+  let aliased = p.copy(functions = p.functions.map(f => f.copy(blocks = f.blocks.map(b =>
+    b.copy(code = b.code.map(i => match i.op {
+      .CallDirect("both") => i.copy(args = [i.args[0], i.args[0]]), _ => i
+    }))
+  ))))
+  let mut caller_name = ""
+  p.functions.for_each(f => if w5_count_call(f, "both") == 1 { caller_name = f.name })
+  if caller_name == "" { return .Err("missing target caller of both") }
+  let (out_alias, _) = inl.run(aliased)
+  let mut alias_in_caller = 0
+  out_alias.functions.for_each(f => if f.name == caller_name { alias_in_caller = w5_count_call(f, "both") })
+  if alias_in_caller != 1 {
+    return .Err("aliased scoped byte builders inlined inside target caller")
+  }
+  let (out_ok, _) = inl.run(p)
+  let mut still_in_caller = 0
+  out_ok.functions.for_each(f => if f.name == caller_name { still_in_caller = w5_count_call(f, "both") })
+  if still_in_caller != 0 { return .Err("unaliased scoped byte builders failed to inline") }
+  if w5_count_call(w5_find_fn(iv.validate_program(inl.run(p).0)?, "main")?, "log") != 1 {
+    return .Err("IO helper inlined")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w6_net_full_buffer_write() -> Result[Unit, String] / {IO, Mut} {
+  let src = match io.read_file("std/src/net.keel") {
+    .Ok(s) => s, .Err(_) => io.read_file("../../std/src/net.keel")?
+  }
+  // Lower the std module as a standalone fixture without its package and module headers.
+  let lines = text.split(src, 10)
+  let body = lines[2..<lines.len].join("\n").concat("\nfn main() -> Int / {} = 0")
+  let p = iv.program(ir_source.lower("net.keel", body)?)
+  let mut verified = false
+  p.functions.for_each(f => {
+    if f.params.len == 2 && f.params[1] == ir.IrTy.TBytes {
+      let mut data = -1
+      let mut total = -1
+      let zero_lits = MutSet[Int].new()
+      let eq_ops = MutMap[Int, (Int, Int)].new()
+      let by_lbl = MutMap[Int, ir.Block].new()
+      f.blocks.for_each(b => {
+        ignore(by_lbl.insert(b.label, b))
+        if b.label == f.entry {
+          data = b.params[1].0
+          b.code.for_each(ins => match ins.op {
+            .FieldGet("len") if ins.args.len == 1 && ins.args[0] == data => { total = ins.dst },
+            _ => unit
+          })
+        }
+        b.code.for_each(ins => match ins.op {
+          .Lit(.LInt(0)) => ignore(zero_lits.insert(ins.dst)),
+          .Binary("==") if ins.args.len == 2 => ignore(eq_ops.insert(ins.dst, (ins.args[0], ins.args[1]))),
+          _ => unit
+        })
+      })
+      // Match short-circuit `off == 0 && step_end == total`:
+      // b_off branches on (off == 0) to b_end and short-circuits false to b_cond;
+      // b_end computes (step_end == total) -> b_cond;
+      // b_cond branches true -> b_direct forwarding original `data` -> b_join feeding tcp_write.
+      f.blocks.for_each(b_off => match b_off.term {
+        .Branch(c1, y1, n1) => match eq_ops.get(c1) {
+          .Some((_, rhs1)) if zero_lits.contains(rhs1) && n1.args.len == 1 && n1.args[0] == c1 => {
+            match (by_lbl.get(y1.label), by_lbl.get(n1.label)) {
+              (.Some(b_end), .Some(b_cond)) if b_cond.params.len == 1 => match b_end.term {
+                .Goto(ge) if ge.label == b_cond.label && ge.args.len == 1 => match eq_ops.get(ge.args[0]) {
+                  .Some((_, rhs2)) if rhs2 == total => match b_cond.term {
+                    .Branch(c2, y2, _) if c2 == b_cond.params[0].0 => match by_lbl.get(y2.label) {
+                      .Some(b_dir) => match b_dir.term {
+                        .Goto(j) if j.args.len == 1 && j.args[0] == data => match by_lbl.get(j.label) {
+                          .Some(b_join) if b_join.params.len == 1 => {
+                            let chunk = b_join.params[0].0
+                            b_join.code.for_each(ins => match ins.op {
+                              .AsyncIoOp("tcp_write") if ins.args.len == 2 && ins.args[1] == chunk => { verified = true },
+                              _ => unit
+                            })
+                          },
+                          _ => unit
+                        },
+                        _ => unit
+                      },
+                      _ => unit
+                    },
+                    _ => unit
+                  },
+                  _ => unit
+                },
+                _ => unit
+              },
+              _ => unit
+            }
+          },
+          _ => unit
+        },
+        _ => unit
+      })
+    }
+  })
+  if !verified {
+    return .Err("expected write_all to gate direct Bytes forwarding on off==0 && step_end==total into tcp_write")
+  }
   .Ok(unit)
 }
