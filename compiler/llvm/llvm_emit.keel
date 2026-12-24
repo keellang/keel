@@ -1716,7 +1716,11 @@ fn emit_unbox_edge(e: Emitter, regs: MutMap[Int, String], edge: ir.Edge) -> Unit
       j = j + 1
     }
   }
-  e.body.push("  br label %ubb_${edge.label}\n")
+  match e.inl.fast_loop {
+    .Some(g) if edge.label == g.header => e.body.push("  br label %lg.head.${g.header}\n"),
+    .Some(g) if edge.label == g.body => e.body.push("  br label %lg.body.${g.header}\n"),
+    _ => e.body.push("  br label %ubb_${edge.label}\n")
+  }
 }
 
 fn emit_unbox_term(e: Emitter, f: ir.Func, regs: MutMap[Int, String], term: ir.Terminator) -> Unit / Mut = match term {
@@ -1766,6 +1770,23 @@ fn emit_unbox_term(e: Emitter, f: ir.Func, regs: MutMap[Int, String], term: ir.T
   .Unreachable => e.body.push("  unreachable\n")
 }
 
+fn emit_unbox_block(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan,
+                    bail_edges: MutList[(String, String)], bi: Int, label: String) -> Unit / Mut {
+  let b = f.blocks[bi]
+  e.cur_block = b.label
+  inl.clear_verified_noms(e.inl)
+  e.body.push("${label}:\n")
+  let regs = MutMap[Int, String].new()
+  let cell_regs = MutMap[Int, String].new()
+  let mut ii = 0
+  while ii < b.code.len {
+    e.cur_idx = ii
+    emit_unbox_instr(e, plan, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
+    ii = ii + 1
+  }
+  emit_unbox_term(e, f, regs, b.term)
+}
+
 fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: BlockInfo) -> Unit / Mut {
   plan.alloc_scalars.for_each(p => {
     e.body.push("  %us.${p.0} = alloca ${unbox.llvm_ty(p.1)}, align ${unbox.llvm_align(p.1)}\n  store ${unbox.llvm_ty(p.1)} ${unbox.zero_lit(p.1)}, ptr %us.${p.0}, align ${unbox.llvm_align(p.1)}\n")
@@ -1780,22 +1801,33 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
     }
   })
   e.body.push("  br label %ubb_${f.entry}\n")
+  let guards = inl.loop_guards(e.inl, f, plan)
+  let indices = Map[Int, Int].build { m =>
+    let mut i = 0
+    while i < f.blocks.len {
+      ignore(m.insert(f.blocks[i].label, i))
+      i = i + 1
+    }
+  }
   let bail_edges = MutList[(String, String)].new()
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
-    e.cur_block = b.label
-    inl.clear_verified_noms(e.inl)
-    e.body.push("ubb_${b.label}:\n")
-    let regs = MutMap[Int, String].new()
-    let cell_regs = MutMap[Int, String].new()
-    let mut ii = 0
-    while ii < b.code.len {
-      e.cur_idx = ii
-      emit_unbox_instr(e, plan, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
-      ii = ii + 1
+    match guards.get(b.label) {
+      .Some(g) => {
+        // All incoming edges enter the guard. The cloned backedge alone
+        // bypasses it. No call to the boxed function after a mutation.
+        e.body.push("ubb_${b.label}:\n")
+        inl.guard_header(e.inl, g)
+        e.inl.fast_loop = .Some(g)
+        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.head.${g.header}")
+        let body_idx = match indices.get(g.body) { .Some(n) => n, .None => panic("missing loop body") }
+        emit_unbox_block(e, f, plan, bail_edges, body_idx, "lg.body.${g.header}")
+        e.inl.fast_loop = .None
+        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.checked.${g.header}")
+      },
+      .None => emit_unbox_block(e, f, plan, bail_edges, bi, "ubb_${b.label}")
     }
-    emit_unbox_term(e, f, regs, b.term)
     bi = bi + 1
   }
   if bail_edges.len > 0 {
@@ -1874,7 +1906,11 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
   let (resume_pcs, total_next_pc) = unbox.plan_resume_pcs(f, st, ctfe_reachable)
   let plan = unbox.plan_func_unbox(f, st, ctfe_reachable, has_dbg, fast_fns, eff_const_lits, resume_pcs)
   let local_mutlists = unbox.non_escaping_typed_mutlists(f, st, ctfe_reachable, has_dbg)
-  let use_tbaa = !has_dbg
+  let use_tbaa = m.use_tbaa && !has_dbg
+  let (views, pops) = if has_dbg || ctfe_reachable {
+    (Set[Int].build { _ => unit }, Set[Int].build { _ => unit })
+  } else { unbox.private_views(f, st) }
+  let live = unbox.all_uses(f)
   let entry = match blks.get(f.entry) { .Some(b) => b, .None => panic("missing entry block in ${f.name}") }
   let rspans: Option[MutMap[(String, Int, Int, Int, Int), Int]] = match resolver {
     .None => .None,
@@ -1885,7 +1921,7 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
   match plan.mode {
     .InPlaceUnbox => {
       let body = MutList[String].new()
-      let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa)
+      let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa, views, pops, live)
       let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
                       resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
       emit_unbox_blocks(e, f, plan, entry)
@@ -1901,16 +1937,14 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
       fn_out.push("  br i1 %pc.ok, label %unbox_entry, label %invalid_pc\ninvalid_pc:\n  ret i32 ${abi.step_panicked}\nunbox_entry:\n")
       fn_out.push("  %slots.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 2\n")
       fn_out.push("  %slots = load ptr, ptr %slots.ptr, align ${cfg.ptr_bits / 8}\n")
-      fn_out.push(e.body.snapshot().join(""))
-      fn_out.push("}\n\n")
-      out.push(fn_out.snapshot().join(""))
+      meta.finish_function(m, out, fn_out, e.body)
       return (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), e.inl.used_reuse)
     },
     _ => unit
   }
 
   let body = MutList[String].new()
-  let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa)
+  let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa, views, pops, live)
   let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
                   resolver, scope, "", ctfe_reachable, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
   let spans = term_spans(f)
@@ -1973,14 +2007,12 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
     },
     _ => unit
   }
-  fn_out.push(e.body.snapshot().join(""))
-  fn_out.push("}\n\n")
-  out.push(fn_out.snapshot().join(""))
+  meta.finish_function(m, out, fn_out, e.body)
   let mut used_reuse = e.inl.used_reuse
   match plan.mode {
     .CompanionUnbox(_) => {
       let ubody = MutList[String].new()
-      let uinl = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, ubody, rspans, local_mutlists, use_tbaa)
+      let uinl = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, ubody, rspans, local_mutlists, use_tbaa, views, pops, live)
       let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, ubody, 0,
                        resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, uinl)
       emit_unbox_blocks(ue, f, plan, entry)
@@ -1993,9 +2025,7 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
       }
       u_out.push("  %slots.ptr = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 2\n")
       u_out.push("  %slots = load ptr, ptr %slots.ptr, align ${cfg.ptr_bits / 8}\n")
-      u_out.push(ue.body.snapshot().join(""))
-      u_out.push("}\n\n")
-      out.push(u_out.snapshot().join(""))
+      meta.finish_function(m, out, u_out, ue.body)
     },
     _ => unit
   }
@@ -2061,6 +2091,12 @@ pub fn emit_func_with(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
 // Intern while lowering, then place the complete constant pools before the
 // functions. Emit in program order throughout, independent of lookup tables.
 // INV-007/INV-014: LLVM emission accepts only sealed `ir_validate.Verified`.
+pub fn emit_program_bytes_with_jobs(cfg: abi.TargetConfig, v: validator.Verified, root: String, jobs: Int) -> Bytes / Mut {
+  let p = validator.program(v)
+  let m = meta.create_with_root(p, root).copy(jobs = jobs)
+  emit_bytes_with_reuse(cfg, p, m, .ModeExe, .None, false)
+}
+
 pub fn emit_program_bytes_with_root_and_reuse(cfg: abi.TargetConfig, v: validator.Verified, root: String, opt_reuse: Bool) -> Bytes / Mut {
   let p = validator.program(v)
   emit_bytes_with_reuse(cfg, p, meta.create_with_root(p, root), .ModeExe, .None, opt_reuse)
@@ -2132,19 +2168,24 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
     ),
     .None => unit
   })
+  // Assign pool IDs in function order. Only immutable LLVM fragments cross
+  // the fork, and the header is written after the final IDs are known.
+  let fm_meta = m.copy(pending = .Some(MutList[meta.FunctionText].new()))
   let mut any_reuse = false
   pfuncs.for_each(f => {
     let rplan = if opt_reuse { reuse.analyze_func(p.schemas, f) } else { reuse.empty_plan() }
-    let (fm, used_r) = emit_func_with_fast_mut(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, const_lits, rplan, skinds, schema_fields)
+    let (fm, used_r) = emit_func_with_fast_mut(code, cfg, fm_meta, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, const_lits, rplan, skinds, schema_fields)
     if used_r { any_reuse = true }
     fns.push(fm)
+    if fns.len % 128 == 0 { meta.flush_functions(fm_meta, code) }
   })
+  meta.flush_functions(fm_meta, code)
   let header = MutList[String].new()
   abi.emit_header_with_options(header, cfg, needs_scalar_intrinsics_funcs(pfuncs), any_reuse)
   meta.emit_globals_with(header, m, p, fns.snapshot(), cfg, mode, .None)
   ctbl.emit_const_int_globals(header, const_tbls, .None)
   ctbl.emit_immortal_string_globals(header, cfg, meta.immortal_string_entries(m))
-  match dbg { .Some(d) => dwarf.emit_metadata(code, d), .None => abi.emit_tbaa_metadata(code) }
+  match dbg { .Some(d) => dwarf.emit_metadata(code, d), .None => if m.use_tbaa { abi.emit_tbaa_metadata(code) } }
   let hdr_parts = header.snapshot()
   let code_parts = code.snapshot()
   Bytes.build { buf =>
