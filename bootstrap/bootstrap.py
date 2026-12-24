@@ -534,8 +534,18 @@ def shard_ir_file(ir_path, out_dir, num_shards):
     return shard_paths
 
 
-def compile_ir_sharded(clang, ir_path, obj_dir, workers, opt="-O1", shards=None):
+def _remaining_timeout(deadline):
+    if deadline is None:
+        return None
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise subprocess.TimeoutExpired("clang", 0)
+    return rem
+
+
+def compile_ir_sharded(clang, ir_path, obj_dir, workers, opt="-O1", shards=None, timeout=None):
     """Shard `ir_path` and compile all shards in parallel to object files."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     obj_dir = Path(obj_dir)
     shard_dir = obj_dir / "shards"
     num_shards = min(16, max(1, workers if shards is None else shards))
@@ -548,6 +558,7 @@ def compile_ir_sharded(clang, ir_path, obj_dir, workers, opt="-O1", shards=None)
         subprocess.run(
             [clang, opt, "-Wno-override-module", "-c", ll_file, "-o", obj],
             check=True,
+            timeout=_remaining_timeout(deadline),
         )
         return obj
 
@@ -562,12 +573,16 @@ def compile_ir_sharded(clang, ir_path, obj_dir, workers, opt="-O1", shards=None)
     return [obj_by_stem[ll.stem] for ll in shard_lls]
 
 
-def link(clang, ir, runtime, output, rt_objs=None, opt="-O1", jobs=1, shard=False, shards=None, obj_dir=None):
+def link(clang, ir, runtime, output, rt_objs=None, opt="-O1", jobs=1, shard=False, shards=None, obj_dir=None, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
     ld_flags = detect_lld_flag()
     ir_objs = None
     if shard and jobs > 1:
         target_obj_dir = Path(obj_dir) if obj_dir is not None else Path(output).parent / f".{Path(output).stem}_objs"
-        ir_objs = compile_ir_sharded(clang, ir, target_obj_dir, jobs, opt=opt, shards=shards)
+        ir_objs = compile_ir_sharded(
+            clang, ir, target_obj_dir, jobs, opt=opt, shards=shards,
+            timeout=_remaining_timeout(deadline),
+        )
     if rt_objs is None:
         sources = sorted(p for p in runtime.glob("keel_*.c") if p.name != "keel_cabi.c")
         if ir_objs is not None:
@@ -580,7 +595,7 @@ def link(clang, ir, runtime, output, rt_objs=None, opt="-O1", jobs=1, shard=Fals
         inputs = ir_objs if ir_objs is not None else [ir]
         cmd = [clang, opt, *ld_flags, "-Wno-override-module",
                *inputs, *rt_objs, "-lws2_32" if os.name == "nt" else "-lm", "-o", output]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=_remaining_timeout(deadline))
     return output
 
 
@@ -684,7 +699,7 @@ def main():
         stage1 = link(
             args.clang, ir, args.seeds_dir / "runtime_snapshot", work / ("stage1" + EXE),
             rt_objs=snap_objs, opt=args.stage1_opt,
-            jobs=workers, shard=(use_shard and args.stage1_opt != "-O0"),
+            jobs=workers, shard=use_shard,
             shards=args.shards, obj_dir=work / "s1_ir_objs",
         )
         t_s1_link = time.perf_counter() - t0

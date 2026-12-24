@@ -28,41 +28,68 @@ from host_jobs import resolve_jobs  # noqa: E402
 _TLS = threading.local()
 _PRINT_LOCK = threading.Lock()
 _MAX_WORKERS = 1
-_CPU_SEM = None
+_KEEL_TEST_JOBS = 1
+_BOOT_SHARD_JOBS = 1
+_CPU_COND = threading.Condition()
+_CPU_FREE = 1
+_CPU_MULTI_WAITERS = 0
 _STRESS_SEM = None
 
 
-def _init_scheduler(workers):
-    global _MAX_WORKERS, _CPU_SEM, _STRESS_SEM
+def _init_scheduler(workers, multi_suite=False):
+    global _MAX_WORKERS, _KEEL_TEST_JOBS, _BOOT_SHARD_JOBS, _CPU_FREE, _CPU_MULTI_WAITERS, _STRESS_SEM
     _MAX_WORKERS = max(1, workers)
+    _CPU_FREE = _MAX_WORKERS
+    _CPU_MULTI_WAITERS = 0
+    if multi_suite and _MAX_WORKERS > 1:
+        # Partition budget cleanly so critical-path bootstrap and keel test never oversubscribe.
+        _KEEL_TEST_JOBS = max(1, _MAX_WORKERS // 2)
+        _BOOT_SHARD_JOBS = max(1, _MAX_WORKERS - _KEEL_TEST_JOBS)
+    else:
+        _KEEL_TEST_JOBS = _MAX_WORKERS
+        _BOOT_SHARD_JOBS = _MAX_WORKERS
     if _MAX_WORKERS > 1:
-        _CPU_SEM = threading.BoundedSemaphore(_MAX_WORKERS)
         # Bound concurrent KEEL_GC_STRESS=1 sessions (1 on 4-core CI, 2 on 16-core local).
         stress_cap = max(1, min(2, _MAX_WORKERS // 2))
         _STRESS_SEM = threading.BoundedSemaphore(stress_cap)
     else:
-        _CPU_SEM = None
         _STRESS_SEM = None
 
 
-def run_with_permits(fn, stress=False):
+def run_with_permits(fn, stress=False, cpu_permits=1):
     """Acquire shared host-wide CPU (and optional stress) permits in fixed order."""
+    global _CPU_FREE, _CPU_MULTI_WAITERS
     if getattr(_TLS, "holding_permit", False):
         raise RuntimeError("nested run_with_permits detected: parent must not hold scheduler permits across nested work")
+    need = max(1, min(int(cpu_permits), _MAX_WORKERS))
     s_sem = _STRESS_SEM if stress else None
-    c_sem = _CPU_SEM
     if s_sem is not None:
         s_sem.acquire()
     try:
-        if c_sem is not None:
-            c_sem.acquire()
+        if _MAX_WORKERS > 1:
+            with _CPU_COND:
+                if need > 1:
+                    _CPU_MULTI_WAITERS += 1
+                    try:
+                        while _CPU_FREE < need:
+                            _CPU_COND.wait()
+                    finally:
+                        _CPU_MULTI_WAITERS -= 1
+                        if _CPU_MULTI_WAITERS == 0 and _CPU_FREE > 0:
+                            _CPU_COND.notify_all()
+                else:
+                    while _CPU_FREE < 1 or _CPU_MULTI_WAITERS > 0:
+                        _CPU_COND.wait()
+                _CPU_FREE -= need
         _TLS.holding_permit = True
         try:
             return fn()
         finally:
             _TLS.holding_permit = False
-            if c_sem is not None:
-                c_sem.release()
+            if _MAX_WORKERS > 1:
+                with _CPU_COND:
+                    _CPU_FREE += need
+                    _CPU_COND.notify_all()
     finally:
         if s_sem is not None:
             s_sem.release()
@@ -182,7 +209,7 @@ def make_env(extra=None):
     return env
 
 
-def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300, stress=False):
+def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300, stress=False, cpu_permits=1):
     kw = {"input": stdin_bytes} if stdin_bytes is not None else {"stdin": subprocess.DEVNULL}
     run_env = env if env is not None else make_env()
     is_stress = stress or run_env.get("KEEL_GC_STRESS") == "1"
@@ -197,6 +224,7 @@ def run_cmd(args, cwd=REPO, env=None, stdin_bytes=None, check=True, timeout=300,
             **kw,
         ),
         stress=is_stress,
+        cpu_permits=cpu_permits,
     )
     if check and res.returncode != 0:
         raise AssertionError(
@@ -794,12 +822,13 @@ def suite_keel_tests(keel):
         shared_cache = os.path.join(tmp, "bcache")
         uhome = os.path.join(tmp, "home")
         os.makedirs(uhome, exist_ok=True)
-        jobs = max(1, min(64, _MAX_WORKERS))
+        jobs = max(1, min(64, _KEEL_TEST_JOBS))
         res = run_cmd(
             [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
             cwd=REPO,
             env=make_env({"KEEL_HOME": uhome}),
             timeout=600,
+            cpu_permits=jobs,
         )
         out = res.stdout.decode("utf-8", "replace")
         assert "test result: ok." in out, f"unexpected test output for tests/self_hosted: {out}"
@@ -1973,7 +2002,24 @@ def suite_bootstrap_fixed_point(keel):
         rt_objs = res[1:]
         raw1 = open(ll1, "rb").read()
         assert len(raw1) > 1_000_000, f"unexpectedly small compiler LLVM IR: {len(raw1)} bytes"
-        run_cmd([clang, "-O1", "-Wno-override-module", ll1, *rt_objs, "-o", bin1, *LINK_LIBS])
+        shard_jobs = max(1, _BOOT_SHARD_JOBS)
+        if shard_jobs > 1:
+            import importlib.util
+            from pathlib import Path as _Path
+            _spec = importlib.util.spec_from_file_location("keel_bootstrap", os.path.join(REPO, "bootstrap/bootstrap.py"))
+            _boot = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_boot)
+            run_with_permits(
+                lambda: _boot.link(
+                    clang, _Path(ll1), _Path(rt_dir), _Path(bin1),
+                    rt_objs=[_Path(o) for o in rt_objs], opt="-O1",
+                    jobs=shard_jobs, shard=True, obj_dir=_Path(tmp) / "s1_ir_objs",
+                    timeout=300,
+                ),
+                cpu_permits=shard_jobs,
+            )
+        else:
+            run_cmd([clang, "-O1", "-Wno-override-module", ll1, *rt_objs, "-o", bin1, *LINK_LIBS])
         run_cmd([bin1, "--emit-llvm", ll2, "--project", comp], cwd=cwd_b)
         raw2 = open(ll2, "rb").read()
         h1 = hashlib.sha256(raw1).hexdigest()
@@ -2846,7 +2892,6 @@ def main():
         assert only_set, "--only was specified but empty"
 
     workers = resolve_jobs(args.jobs)
-    _init_scheduler(workers)
     t0 = time.time()
     suite_names = [
         "lint_and_invariants",
@@ -2870,6 +2915,7 @@ def main():
         suite_names = [n for n in suite_names if n in only_set]
         assert suite_names, "--only matched zero suites"
 
+    _init_scheduler(workers, multi_suite=(len(suite_names) > 1))
     _preload_suite_modules(suite_names)
 
     corpus_jobs = workers if len(suite_names) == 1 else 1
