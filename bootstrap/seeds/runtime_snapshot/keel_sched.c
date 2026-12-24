@@ -827,19 +827,15 @@ static void task_park_yield(KeelRt *rt, KeelObjTask *task, KeelVal resume_val) {
     KeelWaitToken *tok = keel_token_alloc(rt);
     if (!tok) abort();
     tok->kind = KEEL_WAIT_YIELD;
-    tok->refs = 1;
-    tok->waiting = false; /* Immediately woken into ready queue */
+    tok->refs = 2; /* active_wait and the queued resume, including cancellation */
+    tok->waiting = false;
     tok->runnable = true;
     tok->task = task;
     task->active_wait = tok;
 
-    KeelReadyAction act;
-    memset(&act, 0, sizeof(act));
-    act.kind = KEEL_ACT_RESUME;
-    act.task = task;
-    act.token = tok;
-    act.resume_val = resume_val;
-    keel_token_retain(tok);
+    KeelReadyAction act = {
+        .kind = KEEL_ACT_RESUME, .task = task, .token = tok, .resume_val = resume_val
+    };
     ready_push(rt, act);
 
     if (task->pending_cancel) {
@@ -1459,6 +1455,12 @@ static int32_t step_cont_table_op(KeelRt *rt, KeelFrame *f) {
             const char *op = f->cont_op;
             bool mutated = false;
 
+            if (t->shared && ((strcmp(op, "insert") == 0 && (t->is_map || !found)) ||
+                              (strcmp(op, "remove") == 0 && found))) {
+                t = keel_ops_table_detach(rt, t, &found);
+                u = keel_val_obj(&t->hdr);
+                f->hdr.slots[4] = found ? keel_val_obj(&found->hdr) : keel_val_unit();
+            }
             if (strcmp(op, "contains") == 0) {
                 f->hdr.result = keel_val_bool(found != NULL);
             } else if (strcmp(op, "get") == 0) {
@@ -1940,20 +1942,17 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
     size_t mark = rt->temp_root_count;
     size_t r_cur_fail = keel_gc_root_push(
         rt, interrupt_err ? keel_val_obj(&interrupt_err->hdr) : keel_val_unit());
-    size_t r_resume = keel_gc_root_push(rt, has_resume ? resume_val : keel_val_unit());
-
     rt->current_task = task;
-    if (rt->prof) {
-        keel_prof_task_resume(rt, task);
-    }
-
+    /* Deliver directly into the traced frame before any safepoint. A parked
+     * continuation owns its result and ignores the resume payload. */
     if (has_resume && task->top_frame != NULL) {
         KeelFrame *tf = task->top_frame;
         if (tf->kind == KEEL_FRAME_LLVM && tf->resume_dst >= 0) {
-            tf->hdr.slots[tf->resume_dst] = rt->temp_roots[r_resume];
+            tf->hdr.slots[tf->resume_dst] = resume_val;
             tf->resume_dst = -1;
         }
     }
+    if (rt->prof) keel_prof_task_resume(rt, task);
 
     while (task->top_frame != NULL && !rt->has_fatal) {
         KeelFrame *f = task->top_frame;
@@ -2106,37 +2105,20 @@ static void run_scheduler_until_done(KeelRt *rt) {
             keel_reactor_poll(rt, 0);
         }
         KeelReadyAction act = ready_pop(rt);
-        if (act.kind == KEEL_ACT_LAUNCH) {
-            bool run = (act.token && act.token->runnable && !act.task->done);
-            if (act.token) {
-                if (run) {
-                    act.token->waiting = false;
-                    act.token->runnable = false;
-                    if (act.task->active_wait == act.token) {
-                        act.task->active_wait = NULL;
-                        keel_token_release(act.token);
-                    }
-                }
-                keel_token_release(act.token);
-            }
+        if (act.kind == KEEL_ACT_LAUNCH || act.kind == KEEL_ACT_RESUME) {
+            bool run = act.token && act.token->runnable && !act.task->done;
             if (run) {
-                drive_task(rt, act.task, false, keel_val_unit(), NULL);
-            }
-        } else if (act.kind == KEEL_ACT_RESUME) {
-            bool run = (act.token && act.token->runnable && !act.task->done);
-            if (act.token) {
-                if (run) {
-                    act.token->waiting = false;
-                    act.token->runnable = false;
-                    if (act.task->active_wait == act.token) {
-                        act.task->active_wait = NULL;
-                        keel_token_release(act.token);
-                    }
+                act.token->waiting = false;
+                act.token->runnable = false;
+                if (act.task->active_wait == act.token) {
+                    act.task->active_wait = NULL;
+                    keel_token_release(act.token);
                 }
-                keel_token_release(act.token);
             }
+            if (act.token) keel_token_release(act.token);
             if (run) {
-                drive_task(rt, act.task, true, act.resume_val, NULL);
+                bool resume = act.kind == KEEL_ACT_RESUME;
+                drive_task(rt, act.task, resume, act.resume_val, NULL);
             }
         } else if (act.kind == KEEL_ACT_INTERRUPT) {
             if (!act.task->done) {
@@ -2422,6 +2404,37 @@ int32_t keel_rt_panic(KeelRt *rt, KeelFrame *frame, int32_t msg_slot, int32_t sp
     return KEEL_STEP_PANICKED;
 }
 
+/* The collector scans only mutex.val. Keep heap guards in that traced
+ * slot alongside the protected value. Arena guards must never escape. */
+static KeelObjGuard *mutex_guard(KeelRt *rt, KeelObjMutex *m) {
+    if (m->has_cached_guard) {
+        KeelObjValArray *pair = (KeelObjValArray *)keel_val_as_obj(m->val);
+        return (KeelObjGuard *)keel_val_as_obj(pair->items[1]);
+    }
+    KeelObjGuard *g;
+    /* Prefer the scoped bump allocation. A parallel worker must never
+     * publish an object from its private nursery into a shared mutex. */
+    if (rt->worker_id != 0 || (rt->stack_arena_base &&
+        sizeof(*g) <= rt->stack_arena_cap - rt->stack_arena_used)) {
+        g = (KeelObjGuard *)keel_gc_alloc_scoped(rt, KEEL_OBJ_GUARD, sizeof(*g));
+    } else {
+        /* Mutex objects are pinned. Publish the pair before allocating the guard. */
+        KeelObjValArray *pair = keel_alloc_val_array(rt, 2);
+        pair->items[0] = m->val;
+        keel_gc_write_barrier(rt, &pair->hdr, m->val);
+        m->val = keel_val_obj(&pair->hdr);
+        keel_gc_write_barrier(rt, &m->hdr, m->val);
+        g = (KeelObjGuard *)keel_gc_alloc_young(rt, KEEL_OBJ_GUARD, sizeof(*g));
+        pair = (KeelObjValArray *)keel_val_as_obj(m->val);
+        pair->items[1] = keel_val_obj(&g->hdr);
+        keel_gc_write_barrier(rt, &pair->hdr, pair->items[1]);
+        m->has_cached_guard = 1;
+    }
+    g->mutex = m;
+    keel_gc_write_barrier_obj(rt, &g->hdr, &m->hdr);
+    return g;
+}
+
 int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                          const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc) {
     if (strcmp(op, "new") == 0 && argc == 1) {
@@ -2430,6 +2443,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         m->val = v;
         m->locked = 0;
         m->poisoned = 0;
+        m->has_cached_guard = 0;
         m->owner_id = 0;
         mutex_init_os_lock(m);
         keel_gc_write_barrier(rt, &m->hdr, v);
@@ -2439,15 +2453,24 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
     if (strcmp(op, "get") == 0 && argc == 1) {
         KeelObjGuard *g = (KeelObjGuard *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!g || g->hdr.kind != KEEL_OBJ_GUARD) return keel_raise_fatal_span_id(rt, "invalid verified IR: Mutex.get", span_id);
-        frame->hdr.slots[dst] = g->mutex->val;
+        KeelVal value = g->mutex->val;
+        if (g->mutex->has_cached_guard)
+            value = ((KeelObjValArray *)keel_val_as_obj(value))->items[0];
+        frame->hdr.slots[dst] = value;
         return KEEL_OK;
     }
     if (strcmp(op, "set") == 0 && argc == 2) {
         KeelObjGuard *g = (KeelObjGuard *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!g || g->hdr.kind != KEEL_OBJ_GUARD) return keel_raise_fatal_span_id(rt, "invalid verified IR: Mutex.set", span_id);
         KeelVal v = frame->hdr.slots[args[1]];
-        g->mutex->val = v;
-        keel_gc_write_barrier(rt, &g->mutex->hdr, v);
+        if (g->mutex->has_cached_guard) {
+            KeelObjValArray *pair = (KeelObjValArray *)keel_val_as_obj(g->mutex->val);
+            pair->items[0] = v;
+            keel_gc_write_barrier(rt, &pair->hdr, v);
+        } else {
+            g->mutex->val = v;
+            keel_gc_write_barrier(rt, &g->mutex->hdr, v);
+        }
         frame->hdr.slots[dst] = keel_val_unit();
         return KEEL_OK;
     }
@@ -2470,14 +2493,9 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         par_atomic_store_u32(&m->owner_id, self_id);
         rt->held_mutex_count++;
 
-        /* The guard lives exactly as long as the CONT_MUTEX_LOCK frame below. */
         size_t guard_mark = rt->stack_arena_used;
-        KeelObjGuard *guard = (KeelObjGuard *)keel_gc_alloc_scoped(rt, KEEL_OBJ_GUARD, sizeof(KeelObjGuard));
-        /* Reload after possible GC */
-        m = (KeelObjMutex *)keel_val_as_obj(frame->hdr.slots[args[0]]);
+        KeelObjGuard *guard = mutex_guard(rt, m);
         cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
-        guard->mutex = m;
-        keel_gc_write_barrier_obj(rt, &guard->hdr, &m->hdr);
 
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
@@ -2488,7 +2506,9 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         keel_task_push_frame(rt->current_task, cf);
 
         KeelVal gv = keel_val_obj(&guard->hdr);
-        int32_t st = push_closure_call(rt, cf, cl, &gv, 1, frame->depth + 1, span_id, 1, -1);
+        int32_t st = cl->len == 0
+            ? keel_push_llvm_call(rt, cf, cl->fn_id, &gv, 1, frame->depth + 1, span_id, 1, -1)
+            : push_closure_call(rt, cf, cl, &gv, 1, frame->depth + 1, span_id, 1, -1);
         if (st == KEEL_STEP_PANICKED) {
             m = (KeelObjMutex *)keel_val_as_obj(cf->hdr.slots[0]);
             mutex_unlock_rt(rt, m, !rt->has_fatal);
@@ -2572,15 +2592,15 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
 
     if (strcmp(op, "recv") == 0 && argc == 1) {
         if (ch->msg_len > 0) {
-            KeelVal msg = ch->msg_buf->items[ch->msg_head];
-            ch->msg_buf->items[ch->msg_head] = keel_val_unit();
-            ch->msg_head = (ch->msg_head + 1) % ch->msg_buf->cap;
+            /* The pinned channel roots the message across allocation. */
+            KeelObjVariant *sv = keel_ops_alloc_unary(rt, "Option", "Some");
+            KeelObjValArray *buf = ch->msg_buf;
+            sv->items[0] = buf->items[ch->msg_head];
+            keel_gc_write_barrier(rt, &sv->hdr, sv->items[0]);
+            buf->items[ch->msg_head] = keel_val_unit();
+            if (++ch->msg_head == buf->cap) ch->msg_head = 0;
             ch->msg_len--;
-            size_t mark = rt->temp_root_count;
-            size_t r_m = keel_gc_root_push(rt, msg);
-            KeelObjVariant *sv = keel_alloc_variant1(rt, "Option", "Some", r_m);
             frame->hdr.slots[dst] = keel_val_obj(&sv->hdr);
-            keel_gc_root_pop(rt, mark);
             return KEEL_OK;
         }
         if (ch->closed) {
@@ -2648,7 +2668,7 @@ int32_t keel_rt_task_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
         if (span_id >= 0) frame->last_span = span_id;
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_TASK_JOIN, 1, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_TASK_JOIN, 1, frame->depth, span_id);
         cf->hdr.slots[0] = keel_val_obj(&target->hdr);
         keel_task_push_frame(rt->current_task, cf);
         return KEEL_STEP_SUSPENDED;
@@ -2672,7 +2692,7 @@ int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
         keel_gc_root_pop(rt, mark);
         return raise_fatal_fmt2(rt, "wrong number of arguments for ", desc->name, keel_get_span(rt, span_id));
     }
-    KeelFrame *entry_f = keel_frame_alloc(KEEL_FRAME_LLVM, desc->slot_count, 1, span_id);
+    KeelFrame *entry_f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, 1, span_id);
     entry_f->fn_id = cl->fn_id;
     entry_f->step_fn = desc->step;
     entry_f->hdr.pc = desc->entry_pc;
@@ -2722,7 +2742,7 @@ int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
     frame->hdr.pc = next_pc;
     frame->resume_dst = dst;
 
-    KeelFrame *sf = keel_frame_alloc(KEEL_FRAME_CONT_ASYNC_SCOPE, 5, frame->depth, span_id);
+    KeelFrame *sf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_ASYNC_SCOPE, 5, frame->depth, span_id);
     sf->hdr.slots[0] = rt->temp_roots[r_prev];
     sf->hdr.slots[1] = rt->temp_roots[r_cur];
     sf->cont_state = 0;
@@ -4223,7 +4243,7 @@ static bool run_single_fn_with_args(KeelRt *rt, int32_t fn_id, bool wrap_root_sc
     rt->root_task = root;
 
     if (wrap_root_scope) {
-        KeelFrame *sf = keel_frame_alloc(KEEL_FRAME_CONT_ASYNC_SCOPE, 5, 0, -1);
+        KeelFrame *sf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_ASYNC_SCOPE, 5, 0, -1);
         sf->hdr.slots[0] = keel_val_unit();
         sf->hdr.slots[1] = rt->temp_roots[r_sc];
         sf->cont_state = 0;
@@ -4231,7 +4251,7 @@ static bool run_single_fn_with_args(KeelRt *rt, int32_t fn_id, bool wrap_root_sc
         keel_task_push_frame(root, sf);
     }
 
-    KeelFrame *entry_f = keel_frame_alloc(KEEL_FRAME_LLVM, desc->slot_count, 1, -1);
+    KeelFrame *entry_f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, 1, -1);
     entry_f->fn_id = fn_id;
     entry_f->step_fn = desc->step;
     entry_f->hdr.pc = desc->entry_pc;
@@ -4349,14 +4369,14 @@ bool keel_sched_call_fn_vals(KeelRt *rt, int32_t fn_id, size_t arg_root_base, in
     KeelObjTask *root = task_create_rooted(rt, r_sc);
     rt->root_task = root;
 
-    KeelFrame *sf = keel_frame_alloc(KEEL_FRAME_CONT_ASYNC_SCOPE, 5, 0, -1);
+    KeelFrame *sf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_ASYNC_SCOPE, 5, 0, -1);
     sf->hdr.slots[0] = keel_val_unit();
     sf->hdr.slots[1] = rt->temp_roots[r_sc];
     sf->cont_state = 0;
     sf->resume_dst = 2;
     keel_task_push_frame(root, sf);
 
-    KeelFrame *entry_f = keel_frame_alloc(KEEL_FRAME_LLVM, desc->slot_count, 1, -1);
+    KeelFrame *entry_f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, 1, -1);
     entry_f->fn_id = fn_id;
     entry_f->step_fn = desc->step;
     entry_f->hdr.pc = desc->entry_pc;
@@ -4409,6 +4429,14 @@ void keel_sched_reset_call_state(KeelRt *rt) {
         t->active_prev = NULL;
         t->active_next = NULL;
         t->in_active_list = 0;
+        while (t->top_frame) {
+            KeelFrame *tf = t->top_frame;
+            if (tf->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
+                keel_mutex_unlock_abandoned((KeelObjMutex *)keel_val_as_obj(tf->hdr.slots[0]));
+            }
+            t->top_frame = tf->parent;
+            keel_frame_free_rt(rt, tf);
+        }
         keel_gc_free_task_aux(t);
         t = next;
     }
