@@ -1,0 +1,879 @@
+package keel_compiler version "1.2.1"
+module wasm.wasm_w5_opt
+
+import module support.wasm_bin as w
+import module ir.ir
+import module wasm.wasm_unbox_ops as uops
+
+// Wave 5 Phase 3D WASM Backend Optimizations (INV-002, INV-003, INV-065):
+// - General Layer B hot-loop outlining (e.g. nbody step loop: eliminates 100k JS<->WASM marshals)
+// - Pure non-deopting scalar diamond-to-select collapse (enables sqrt_nr inlining)
+// - Local Bytes.build closure devirtualization + RFC-3629 UTF-8 validation in Wasm 1.0 MVP
+// - Contiguous MutList copy / reverse / shift-left loop specialization with exact pre-loop deopt guards
+// - Intrablock & single-pred proven bounds-guard reuse + guarded +/-1 overflow elimination
+
+const fast_deopt_addr: Int = 28
+const i64_max: Int = 9223372036854775807
+
+pub const kind_str: Int = 24
+pub const kind_ok_str: Int = 25
+
+fn push_zero(out: MutList[w.Instr], vt: w.ValType) -> Unit / Mut {
+  out.push(match vt { .I64 => .I64Const(0), .F64 => .F64Const(0), .F32 => .F32Const(0), .I32 => .I32Const(0) })
+}
+
+fn emit_deopt(out: MutList[w.Instr], rvt: w.ValType) -> Unit / Mut {
+  out.push(.I32Const(fast_deopt_addr)); out.push(.I32Const(1)); out.push(.I32Store(w.MemArg(2, 0)))
+  push_zero(out, rvt); out.push(.Return)
+}
+
+fn find_bidx(f: ir.Func, lbl: Int) -> Int / {} {
+  let mut i = 0; while i < f.blocks.len { if f.blocks[i].label == lbl { return i }; i = i + 1 }; -1
+}
+
+fn mut_only_effs(es: List[String]) -> Bool / {} {
+  let mut i = 0; while i < es.len { if es[i] != "Mut" { return false }; i = i + 1 }; true
+}
+
+fn is_flat_class(schemas: Map[String, ir.Schema], sname: String, allow_by: Bool) -> Bool / {} =
+  match schemas.get(sname) {
+    .Some(sch) => match ir.schema_body(sch) {
+      .Class(fs) if fs.len > 0 => {
+        let mut i = 0
+        while i < fs.len {
+          let ok = match fs[i].field_ty { .TInt => true, .TFloat => true, .TBool => allow_by, .TBytes => allow_by, _ => false }
+          if !ok { return false }; i = i + 1
+        }
+        true
+      },
+      _ => false
+    },
+    .None => false
+  }
+
+fn is_outline_param_ty(schemas: Map[String, ir.Schema], ty: ir.IrTy) -> Bool / {} = match ty {
+  .TInt => true, .TFloat => true, .TBool => true, .TRune => true, .TUnit => true,
+  .TBytes => true, .TString => true, .TList(.TInt) => true, .TList(.TFloat) => true,
+  .TList(.TNominal(sn, args)) if args.len == 0 => is_flat_class(schemas, sn, false),
+  .TNominal(sn, args) if args.len == 0 => is_flat_class(schemas, sn, true),
+  _ => false
+}
+
+fn is_outline_callee_ok(schemas: Map[String, ir.Schema], f: ir.Func) -> Bool / {} {
+  if f.eff_params.len != 0 || !mut_only_effs(f.effects) { return false }
+  if !match f.declared { .None => true, .Some(es) => mut_only_effs(es) } { return false }
+  if !match f.ret { .TInt => true, .TFloat => true, .TBool => true, .TRune => true, .TUnit => true, _ => false } { return false }
+  let mut i = 0; while i < f.params.len { if !is_outline_param_ty(schemas, f.params[i]) { return false }; i = i + 1 }
+  true
+}
+
+fn max_ssa_and_lbl(f: ir.Func) -> (Int, Int) / {} {
+  let mut ms = 0; let mut ml = 0; let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; if b.label > ml { ml = b.label }
+    let mut pi = 0; while pi < b.params.len { if b.params[pi].0 > ms { ms = b.params[pi].0 }; pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]; if ins.dst > ms { ms = ins.dst }
+      let mut ai = 0; while ai < ins.args.len { if ins.args[ai] > ms { ms = ins.args[ai] }; ai = ai + 1 }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  (ms, ml)
+}
+
+fn block_targets(term: ir.Terminator) -> List[Int] / Mut {
+  let out = MutList[Int].new()
+  match term {
+    .Goto(e) => out.push(e.label), .Branch(_, y, n) => { out.push(y.label); out.push(n.label) },
+    .SwitchTag(_, cs, fb) => { let mut i = 0; while i < cs.len { out.push(cs[i].1.label); i = i + 1 }; out.push(fb.label) },
+    _ => unit
+  }
+  out.snapshot()
+}
+
+fn collect_edge_args(term: ir.Terminator, out: MutList[Int]) -> Unit / Mut {
+  let pa: fn(List[Int]) -> Unit / Mut = xs => { let mut i = 0; while i < xs.len { out.push(xs[i]); i = i + 1 } }
+  match term {
+    .Goto(e) => pa(e.args),
+    .Branch(c, y, n) => { out.push(c); pa(y.args); pa(n.args) },
+    .SwitchTag(v, cs, fb) => { out.push(v); let mut i = 0; while i < cs.len { pa(cs[i].1.args); i = i + 1 }; pa(fb.args) },
+    .Return(v) => out.push(v),
+    .TailSelf(xs) => pa(xs),
+    .Unreachable => unit
+  }
+}
+
+fn remap_term_ssas(term: ir.Terminator, rm: Map[Int, Int], exit_lbl: Int, new_exit: Int) -> ir.Terminator / {} {
+  let r: fn(Int) -> Int / {} = s => match rm.get(s) { .Some(v) => v, .None => s }
+  let empty_a: List[Int] = []
+  let re: fn(ir.Edge) -> ir.Edge / {} = e =>
+    if e.label == exit_lbl { ir.Edge(new_exit, empty_a) } else { ir.Edge(e.label, e.args.map(a => r(a))) }
+  match term {
+    .Goto(e) => .Goto(re(e)), .Branch(c, y, n) => .Branch(r(c), re(y), re(n)),
+    .SwitchTag(v, cs, fb) => .SwitchTag(r(v), cs.map(p => (p.0, re(p.1))), re(fb)),
+    .Return(v) => .Return(r(v)), .TailSelf(xs) => .TailSelf(xs.map(a => r(a))), .Unreachable => .Unreachable
+  }
+}
+
+fn try_outline_loop_side(
+  cur_f: ir.Func, hdr: ir.Block, body_start: Int, exit_lbl: Int,
+  preds: Map[Int, List[Int]], slot_tys: Map[Int, ir.IrTy], promo_cells: Map[Int, ir.IrTy],
+  schemas: Map[String, ir.Schema], fn_ids: Map[String, Int], prog_fns: List[ir.Func], lname: String
+) -> Option[(ir.Func, ir.Func)] / Mut {
+  if body_start == hdr.label || exit_lbl == hdr.label { return .None }
+  let in_loop = MutSet[Int].new()
+  ignore(in_loop.insert(hdr.label)); ignore(in_loop.insert(body_start))
+  let q = MutList[Int].new(); q.push(body_start)
+  let mut qh = 0
+  while qh < q.len {
+    let cidx = find_bidx(cur_f, q[qh]); qh = qh + 1
+    if cidx < 0 { return .None }
+    let cb = cur_f.blocks[cidx]
+    match cb.term { .Return(_) => return .None, .TailSelf(_) => return .None, .Unreachable => return .None, _ => unit }
+    let ts = block_targets(cb.term)
+    let mut ti = 0
+    while ti < ts.len {
+      let tl = ts[ti]
+      if tl != hdr.label && tl != exit_lbl && !in_loop.contains(tl) { ignore(in_loop.insert(tl)); q.push(tl) }
+      ti = ti + 1
+    }
+  }
+  let empty_i: List[Int] = []
+  let hdr_preds = match preds.get(hdr.label) { .Some(xs) => xs, .None => empty_i }
+  let mut has_back = false; let mut has_out_pred = false; let mut pi = 0
+  while pi < hdr_preds.len { if in_loop.contains(hdr_preds[pi]) { has_back = true } else { has_out_pred = true }; pi = pi + 1 }
+  if !has_back || !has_out_pred { return .None }
+    let mut qi = 0; while qi < q.len { let ps = match preds.get(q[qi]) { .Some(xs) => xs, .None => empty_i }; let mut k = 0; while k < ps.len { if !in_loop.contains(ps[k]) { return .None }; k = k + 1 }; qi = qi + 1 }
+  let lbs_m = MutList[ir.Block].new(); lbs_m.push(hdr)
+  qi = 0; while qi < q.len { lbs_m.push(cur_f.blocks[find_bidx(cur_f, q[qi])]); qi = qi + 1 }
+  let lbs = lbs_m.snapshot(); let def_in = MutSet[Int].new(); let mut li = 0
+  while li < lbs.len {
+    let lb = lbs[li]; let mut k = 0
+    while k < lb.params.len { ignore(def_in.insert(lb.params[k].0)); k = k + 1 }
+    k = 0; while k < lb.code.len { ignore(def_in.insert(lb.code[k].dst)); k = k + 1 }; li = li + 1
+  }
+  let mut has_lb_call = false
+  let used_in = MutList[Int].new(); let used_seen = MutSet[Int].new(); let written_cells = MutSet[Int].new()
+  let add_use: fn(Int) -> Unit / Mut = s => {
+    if !def_in.contains(s) && !used_seen.contains(s) { ignore(used_seen.insert(s)); used_in.push(s) }
+  }
+  li = 0
+  while li < lbs.len {
+    let lb = lbs[li]
+    let mut ii = 0
+    while ii < lb.code.len {
+      let ins = lb.code[ii]
+      let mut ai = 0; while ai < ins.args.len { add_use(ins.args[ai]); ai = ai + 1 }
+      match ins.op {
+        .Lit(.LUnit) => unit, .Lit(.LBool(_)) => unit, .Lit(.LInt(_)) => unit, .Lit(.LFloat(_)) => unit, .Lit(.LRune(_)) => unit,
+        .Unary(_) => unit, .Binary(_) => unit, .IntOp(_) => unit,
+        .CellGet => match promo_cells.get(ins.args[0]) { .Some(_) => unit, .None => return .None },
+        .CellSet => match promo_cells.get(ins.args[0]) { .Some(_) => ignore(written_cells.insert(ins.args[0])), .None => return .None },
+        .CallDirect(cn) => match fn_ids.get(cn) {
+          .Some(tid) if is_outline_callee_ok(schemas, prog_fns[tid]) => { has_lb_call = true },
+          _ => return .None
+        },
+        _ => return .None
+      }
+      ii = ii + 1
+    }
+    let targs = MutList[Int].new(); collect_edge_args(lb.term, targs)
+    let tas = targs.snapshot(); let mut tai = 0; while tai < tas.len { add_use(tas[tai]); tai = tai + 1 }
+    let exit_edge_ok: fn(ir.Edge) -> Bool / {} = e =>
+      e.label != exit_lbl || e.args.len == 0 || (e.args.len == 1 && match slot_tys.get(e.args[0]) { .Some(.TUnit) => true, _ => false })
+    match lb.term {
+      .Goto(e) if !exit_edge_ok(e) => return .None,
+      .Branch(_, y, n) if !exit_edge_ok(y) || !exit_edge_ok(n) => return .None,
+      .SwitchTag(_, cs, fb) => {
+        if !exit_edge_ok(fb) { return .None }
+        let mut ci = 0; while ci < cs.len { if !exit_edge_ok(cs[ci].1) { return .None }; ci = ci + 1 }
+      },
+      _ => unit
+    }
+    li = li + 1
+  }
+  if !has_lb_call { return .None }
+  let used_out = MutSet[Int].new()
+  let mut obi = 0
+  while obi < cur_f.blocks.len {
+    let ob = cur_f.blocks[obi]
+    if !in_loop.contains(ob.label) {
+      let mut oii = 0
+      while oii < ob.code.len {
+        let oins = ob.code[oii]
+        let mut oai = 0; while oai < oins.args.len { let a = oins.args[oai]; if def_in.contains(a) { return .None }; ignore(used_out.insert(a)); oai = oai + 1 }
+        oii = oii + 1
+      }
+      let ota = MutList[Int].new(); collect_edge_args(ob.term, ota)
+      let otas = ota.snapshot(); let mut oti = 0
+      while oti < otas.len { if def_in.contains(otas[oti]) { return .None }; ignore(used_out.insert(otas[oti])); oti = oti + 1 }
+    }
+    obi = obi + 1
+  }
+  let cap_vals = MutList[(Int, ir.IrTy)].new(); let cap_cells = MutList[(Int, ir.IrTy)].new(); let live_out = MutList[(Int, ir.IrTy)].new()
+  let uins = used_in.snapshot(); let mut ui = 0
+  while ui < uins.len {
+    let s = uins[ui]
+    match promo_cells.get(s) {
+      .Some(inner) if uops.is_scalar_ir_ty(inner) => {
+        cap_cells.push((s, inner))
+        if written_cells.contains(s) && used_out.contains(s) { live_out.push((s, inner)) }
+      },
+      _ => match slot_tys.get(s) {
+        .Some(ty) if is_outline_param_ty(schemas, ty) => cap_vals.push((s, ty)),
+        _ => return .None
+      }
+    }
+    ui = ui + 1
+  }
+  if live_out.len > 1 { return .None }
+  let cvals = cap_vals.snapshot(); let ccells = cap_cells.snapshot(); let locells = live_out.snapshot()
+  let (ms, ml) = max_ssa_and_lbl(cur_f)
+  let mut nxt_s = ms + 1; let entry_lbl = ml + 1; let ret_lbl = ml + 2
+  let l_params = MutList[ir.IrTy].new(); let entry_bp = MutList[(Int, ir.IrTy)].new(); let rm_m = MutMap[Int, Int].new()
+  let mut ci = 0; while ci < cvals.len { l_params.push(cvals[ci].1); entry_bp.push(cvals[ci]); ci = ci + 1 }
+  let entry_code = MutList[ir.Instr].new()
+  let span0 = if hdr.code.len > 0 { hdr.code[0].at } else { cur_f.blocks[0].code[0].at }
+  let local_cmap = MutMap[Int, Int].new(); ci = 0
+  while ci < ccells.len {
+    let (orig_c, inner) = ccells[ci]
+    let init_s = nxt_s; nxt_s = nxt_s + 1; let loc_c = nxt_s; nxt_s = nxt_s + 1
+    l_params.push(inner); entry_bp.push((init_s, inner))
+    entry_code.push(ir.Instr(loc_c, .TCell(inner), .CellNew, [init_s], span0))
+    ignore(rm_m.insert(orig_c, loc_c)); ignore(local_cmap.insert(orig_c, loc_c)); ci = ci + 1
+  }
+  let rm = rm_m.snapshot(); let out_blocks = MutList[ir.Block].new()
+  out_blocks.push(ir.Block(entry_lbl, entry_bp.snapshot(), entry_code.snapshot(), .Goto(ir.Edge(hdr.label, []))))
+  li = 0
+  while li < lbs.len {
+    let lb = lbs[li]
+    let ncode = lb.code.map(ins => ir.Instr(ins.dst, ins.ty, ins.op, ins.args.map(a => match rm.get(a) { .Some(v) => v, .None => a }), ins.at))
+    out_blocks.push(ir.Block(lb.label, lb.params, ncode, remap_term_ssas(lb.term, rm, exit_lbl, ret_lbl))); li = li + 1
+  }
+  let ret_ty = if locells.len == 1 { locells[0].1 } else { ir.IrTy.TUnit }
+  let ret_code = MutList[ir.Instr].new(); let ret_v = nxt_s; nxt_s = nxt_s + 1
+  if locells.len == 1 {
+    let lc = match local_cmap.get(locells[0].0) { .Some(v) => v, .None => locells[0].0 }
+    ret_code.push(ir.Instr(ret_v, ret_ty, .CellGet, [lc], span0))
+  } else { ret_code.push(ir.Instr(ret_v, .TUnit, .Lit(.LUnit), [], span0)) }
+  out_blocks.push(ir.Block(ret_lbl, [], ret_code.snapshot(), .Return(ret_v)))
+  let helper = ir.Func(lname, [], l_params.snapshot(), ret_ty, .Some(["Mut"]), ["Mut"], entry_lbl, out_blocks.snapshot(), false)
+  let mut cnxt = ms + 1; let call_args = MutList[Int].new(); let tramp = MutList[ir.Instr].new()
+  ci = 0; while ci < cvals.len { call_args.push(cvals[ci].0); ci = ci + 1 }
+  ci = 0; while ci < ccells.len { let g = cnxt; cnxt = cnxt + 1; tramp.push(ir.Instr(g, ccells[ci].1, .CellGet, [ccells[ci].0], span0)); call_args.push(g); ci = ci + 1 }
+  let cres = cnxt; cnxt = cnxt + 1; tramp.push(ir.Instr(cres, ret_ty, .CallDirect(lname), call_args.snapshot(), span0))
+  if locells.len == 1 { let sd = cnxt; cnxt = cnxt + 1; tramp.push(ir.Instr(sd, .TUnit, .CellSet, [locells[0].0, cres], span0)) }
+  let exit_idx = find_bidx(cur_f, exit_lbl)
+  let exit_args: List[Int] = if exit_idx >= 0 && cur_f.blocks[exit_idx].params.len == 1 {
+    let us = cnxt; cnxt = cnxt + 1; tramp.push(ir.Instr(us, .TUnit, .Lit(.LUnit), [], span0)); [us]
+  } else { [] }
+  let rebuilt = MutList[ir.Block].new(); let mut rbi = 0
+  while rbi < cur_f.blocks.len {
+    let rb = cur_f.blocks[rbi]
+    if rb.label == hdr.label { rebuilt.push(ir.Block(hdr.label, [], tramp.snapshot(), .Goto(ir.Edge(exit_lbl, exit_args)))) }
+    else if !in_loop.contains(rb.label) { rebuilt.push(rb) }
+    rbi = rbi + 1
+  }
+  .Some((ir.Func(cur_f.name, cur_f.eff_params, cur_f.params, cur_f.ret, cur_f.declared, cur_f.effects, cur_f.entry, rebuilt.snapshot(), cur_f.self_tail), helper))
+}
+
+pub fn outline_hot_loops(prog: ir.Program) -> ir.Program / Mut {
+  let fn_ids_m = MutMap[String, Int].new()
+  let mut fi = 0; while fi < prog.functions.len { ignore(fn_ids_m.insert(prog.functions[fi].name, fi)); fi = fi + 1 }
+  let fn_ids = fn_ids_m.snapshot()
+  let schemas_m = MutMap[String, ir.Schema].new()
+  let mut si = 0; while si < prog.schemas.len { ignore(schemas_m.insert(prog.schemas[si].0, prog.schemas[si].1)); si = si + 1 }
+  let schemas = schemas_m.snapshot()
+  let ctfe = uops.compute_ctfe_reachable(prog, fn_ids)
+  let new_fns = MutList[ir.Func].new(); let extra_fns = MutList[ir.Func].new(); let mut loop_seq = 0
+
+  fi = 0
+  while fi < prog.functions.len {
+    let mut cur_f = prog.functions[fi]
+    let is_ctfe = match ctfe.get(fi) { .Some(true) => true, _ => false }
+    if !is_ctfe && cur_f.blocks.len >= 3 {
+      let mut has_non_lb = false; let mut bchk = 0
+      while bchk < cur_f.blocks.len && !has_non_lb {
+        let bc = cur_f.blocks[bchk]; let mut ichk = 0
+        while ichk < bc.code.len && !has_non_lb {
+          match bc.code[ichk].op {
+            .Construct(_) => { has_non_lb = true }, .ListMake => { has_non_lb = true },
+            .IoOp(_) => { has_non_lb = true }, .ClosureMake(_) => { has_non_lb = true },
+            .CallDirect(cn) => match fn_ids.get(cn) {
+              .Some(tid) => if !is_outline_callee_ok(schemas, prog.functions[tid]) { has_non_lb = true },
+              .None => { has_non_lb = true }
+            },
+            _ => unit
+          }
+          ichk = ichk + 1
+        }
+        bchk = bchk + 1
+      }
+      if has_non_lb {
+        let slot_tys = uops.collect_slot_tys(cur_f)
+        let promo_cells = uops.non_escaping_scalar_cells(cur_f)
+        let preds_m = MutMap[Int, MutList[Int]].new()
+        let mut bi = 0; while bi < cur_f.blocks.len { ignore(preds_m.insert(cur_f.blocks[bi].label, MutList[Int].new())); bi = bi + 1 }
+        bi = 0
+        while bi < cur_f.blocks.len {
+          let b = cur_f.blocks[bi]; let ts = block_targets(b.term); let mut ti = 0
+          while ti < ts.len { match preds_m.get(ts[ti]) { .Some(ps) => ps.push(b.label), .None => unit }; ti = ti + 1 }
+          bi = bi + 1
+        }
+        let preds = Map[Int, List[Int]].build { m =>
+          let mut k = 0; while k < cur_f.blocks.len {
+            let l = cur_f.blocks[k].label
+            match preds_m.get(l) { .Some(ps) => ignore(m.insert(l, ps.snapshot())), .None => unit }
+            k = k + 1
+          }
+        }
+        let mut outlined = false
+        bi = 0
+        while bi < cur_f.blocks.len && !outlined {
+          let hdr = cur_f.blocks[bi]
+          let hdr_ts = block_targets(hdr.term)
+          if hdr.label != cur_f.entry && hdr.params.len == 0 && hdr_ts.len == 2 {
+            let mut side = 0
+            while side < 2 && !outlined {
+              match try_outline_loop_side(cur_f, hdr, hdr_ts[side], hdr_ts[1 - side], preds, slot_tys, promo_cells, schemas, fn_ids, prog.functions, "__w5_loop_${loop_seq}") {
+                .Some((nc, nh)) => { cur_f = nc; extra_fns.push(nh); loop_seq = loop_seq + 1; outlined = true },
+                .None => unit
+              }
+              side = side + 1
+            }
+          }
+          bi = bi + 1
+        }
+      }
+    }
+    new_fns.push(cur_f); fi = fi + 1
+  }
+  let extras = extra_fns.snapshot(); let mut ei = 0
+  while ei < extras.len { new_fns.push(extras[ei]); ei = ei + 1 }
+  ir.Program(prog.schemas, prog.consts, new_fns.snapshot(), prog.entry_name, prog.entry_mode, prog.cli_ret)
+}
+
+// ---- Pure non-deopting scalar diamond -> select collapse (enables sqrt_nr inlining) ----
+
+fn is_non_deopt_pure_op(ins: ir.Instr, slot_tys: Map[Int, ir.IrTy]) -> Bool / {} = match ins.op {
+  .Lit(.LFloat(_)) => true, .Lit(.LInt(_)) => true, .Lit(.LBool(_)) => true, .Lit(.LRune(_)) => true,
+  .Unary("-") => match slot_tys.get(ins.args[0]) { .Some(.TFloat) => true, _ => false },
+  .Unary("~") => match slot_tys.get(ins.args[0]) { .Some(.TInt) => true, _ => false },
+  .Unary("!") => match slot_tys.get(ins.args[0]) { .Some(.TBool) => true, _ => false },
+  .Binary(op) => match slot_tys.get(ins.args[0]) {
+    .Some(.TFloat) => op == "+" || op == "-" || op == "*" || op == "/" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+    .Some(.TInt) => op == "&" || op == "|" || op == "^" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+    .Some(.TBool) => op == "&&" || op == "||" || op == "==" || op == "!=",
+    _ => false
+  },
+  .IntOp(op) => op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" || op == "wrapping_neg" || op == "to_float" || op == "to_bits" || op == "from_bits",
+  _ => false
+}
+
+pub fn collapse_pure_diamonds(f: ir.Func) -> ir.Func / Mut {
+  if f.blocks.len < 4 { return f }
+  let slot_tys = uops.collect_slot_tys(f)
+  let pred_cnt = MutMap[Int, Int].new()
+  let bump: fn(Int) -> Unit / Mut = l => ignore(pred_cnt.insert(l, match pred_cnt.get(l) { .Some(n) => n + 1, .None => 1 }))
+  bump(f.entry)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let ts = block_targets(f.blocks[bi].term); let mut ti = 0; while ti < ts.len { bump(ts[ti]); ti = ti + 1 }
+    bi = bi + 1
+  }
+  let skip = MutSet[Int].new(); let out = MutList[ir.Block].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    if !skip.contains(b.label) {
+      let mut merged = false
+      match b.term {
+        .Branch(cond, ye, ne) if ye.args.len == 0 && ne.args.len == 0 && ye.label != ne.label => {
+          let yi = find_bidx(f, ye.label); let ni = find_bidx(f, ne.label)
+          let yc = match pred_cnt.get(ye.label) { .Some(n) => n, .None => 0 }
+          let nc = match pred_cnt.get(ne.label) { .Some(n) => n, .None => 0 }
+          if yi >= 0 && ni >= 0 && yc == 1 && nc == 1 {
+            let yb = f.blocks[yi]; let nb = f.blocks[ni]
+            if yb.params.len == 0 && nb.params.len == 0 && yb.code.len <= 4 && nb.code.len <= 4 {
+              match (yb.term, nb.term) {
+                (.Goto(my), .Goto(mn)) if my.label == mn.label && my.args.len == 1 && mn.args.len == 1 && my.label != b.label => {
+                  let mi = find_bidx(f, my.label)
+                  let mc = match pred_cnt.get(my.label) { .Some(n) => n, .None => 0 }
+                  if mi >= 0 && mc == 2 {
+                    let mb = f.blocks[mi]
+                    if mb.params.len == 1 && uops.is_scalar_ir_ty(mb.params[0].1) {
+                      let mut ok = true; let mut k = 0
+                      while k < yb.code.len { if !is_non_deopt_pure_op(yb.code[k], slot_tys) { ok = false }; k = k + 1 }
+                      k = 0; while k < nb.code.len { if !is_non_deopt_pure_op(nb.code[k], slot_tys) { ok = false }; k = k + 1 }
+                      if ok && (b.code.len > 0 || mb.code.len > 0 || yb.code.len > 0 || nb.code.len > 0) {
+                        let cl = MutList[ir.Instr].new()
+                        k = 0; while k < b.code.len { cl.push(b.code[k]); k = k + 1 }
+                        k = 0; while k < yb.code.len { cl.push(yb.code[k]); k = k + 1 }
+                        k = 0; while k < nb.code.len { cl.push(nb.code[k]); k = k + 1 }
+                        let sp = if b.code.len > 0 { b.code[b.code.len - 1].at } else if mb.code.len > 0 { mb.code[0].at } else if yb.code.len > 0 { yb.code[0].at } else { nb.code[0].at }
+                        cl.push(ir.Instr(mb.params[0].0, mb.params[0].1, .IntOp("__select"), [my.args[0], mn.args[0], cond], sp))
+                        k = 0; while k < mb.code.len { cl.push(mb.code[k]); k = k + 1 }
+                        ignore(skip.insert(yb.label)); ignore(skip.insert(nb.label)); ignore(skip.insert(mb.label))
+                        out.push(ir.Block(b.label, b.params, cl.snapshot(), mb.term)); merged = true
+                      }
+                    }
+                  }
+                },
+                _ => unit
+              }
+            }
+          }
+        },
+        _ => unit
+      }
+      if !merged { out.push(b) }
+    }
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, out.snapshot(), f.self_tail)
+}
+
+// ---- Local Bytes.build closure devirtualization (enables parse_str / hex64 in Layer B) ----
+
+pub fn devirt_bytes_builders(f: ir.Func, fn_ids: Map[String, Int]) -> ir.Func / Mut {
+  let uses = uops.count_ssa_uses(f, Map[Int, Bool].build { _ => unit })
+  let new_blks = MutList[ir.Block].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let clos_info = MutMap[Int, (String, List[Int])].new(); let dead = MutSet[Int].new()
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .ClosureMake(cn) => match (fn_ids.get(cn), uses.get(ins.dst)) {
+          (.Some(_), .Some(1)) => ignore(clos_info.insert(ins.dst, (cn, ins.args))),
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    let out_code = MutList[ir.Instr].new()
+    ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CallIndirect if ins.args.len >= 1 => match clos_info.get(ins.args[0]) {
+          .Some((cn, caps)) => {
+            ignore(dead.insert(ins.args[0]))
+            let fa = MutList[Int].new()
+            let mut k = 0; while k < caps.len { fa.push(caps[k]); k = k + 1 }
+            k = 1; while k < ins.args.len { fa.push(ins.args[k]); k = k + 1 }
+            out_code.push(ir.Instr(ins.dst, ins.ty, .CallDirect(cn), fa.snapshot(), ins.at))
+          },
+          .None => out_code.push(ins)
+        },
+        _ => out_code.push(ins)
+      }
+      ii = ii + 1
+    }
+    let filtered = MutList[ir.Instr].new(); let snap = out_code.snapshot()
+    ii = 0; while ii < snap.len { if !dead.contains(snap[ii].dst) { filtered.push(snap[ii]) }; ii = ii + 1 }
+    new_blks.push(ir.Block(b.label, b.params, filtered.snapshot(), b.term))
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, new_blks.snapshot(), f.self_tail)
+}
+
+// ---- Contiguous RLocalMutList array-loop specialization (copy / reverse / shift-left) ----
+
+pub fn specialize_array_loops(
+  f: ir.Func, local_ml: Map[Int, (Bool, Bool)], promo_cells: Map[Int, ir.IrTy]
+) -> ir.Func / Mut {
+  let is_uml: fn(Int) -> Option[Bool] / {} = s => match local_ml.get(s) { .Some((is_f, false)) => .Some(is_f), _ => .None }
+  let is_ic: fn(Int) -> Bool / {} = s => match promo_cells.get(s) { .Some(.TInt) => true, _ => false }
+  let known_k = MutMap[Int, Int].new(); let pred_cnt = MutMap[Int, Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0; while ii < b.code.len { match b.code[ii].op { .Lit(.LInt(v)) => ignore(known_k.insert(b.code[ii].dst, v)), _ => unit }; ii = ii + 1 }
+    let ts = block_targets(b.term); let mut ti = 0
+    while ti < ts.len { ignore(pred_cnt.insert(ts[ti], match pred_cnt.get(ts[ti]) { .Some(n) => n + 1, .None => 1 })); ti = ti + 1 }
+    bi = bi + 1
+  }
+  let dead_blks = MutSet[Int].new(); let repls = MutMap[Int, ir.Block].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let hdr = f.blocks[bi]
+    match hdr.term {
+      .Branch(cond, ye, ne) if ye.args.len == 0 && ne.args.len <= 1 && hdr.params.len == 0 => {
+        let body_i = find_bidx(f, ye.label)
+        let bc = match pred_cnt.get(ye.label) { .Some(n) => n, .None => 0 }
+        if body_i >= 0 && bc == 1 && ye.label != hdr.label {
+          let body = f.blocks[body_i]
+          let back_ok = match body.term { .Goto(ge) => ge.label == hdr.label && ge.args.len == 0, _ => false }
+          if back_ok && body.params.len == 0 {
+            let mut cmp_op = ""; let mut cmp_a = -1; let mut cmp_b = -1; let mut hdr_ok = true
+            let cell_h = MutMap[Int, Int].new(); let unit_h = MutSet[Int].new(); let mut hi = 0
+            while hi < hdr.code.len && hdr_ok {
+              let ins = hdr.code[hi]
+              match ins.op {
+                .Lit(.LUnit) if ne.args.len == 1 && ins.dst == ne.args[0] => ignore(unit_h.insert(ins.dst)),
+                .CellGet if ins.args.len == 1 && is_ic(ins.args[0]) => ignore(cell_h.insert(ins.dst, ins.args[0])),
+                .Binary(op) if ins.dst == cond && ins.args.len == 2 && (op == "<" || op == "<=") => { cmp_op = op; cmp_a = ins.args[0]; cmp_b = ins.args[1] },
+                _ => { hdr_ok = false }
+              }
+              hi = hi + 1
+            }
+            let ne_ok = hdr_ok && cmp_a >= 0 && (ne.args.len == 0 || unit_h.contains(ne.args[0]))
+            let add_ne_unit: fn(MutList[ir.Instr], ir.Instr) -> Unit / Mut = (cs, sp_ins) => {
+              if ne.args.len == 1 { cs.push(ir.Instr(ne.args[0], .TUnit, .Lit(.LUnit), [], sp_ins.at)) }
+            }
+            let b_cell = MutMap[Int, Int].new(); let b_idx = MutMap[Int, (Int, Int, Int)].new()
+            let b_add1 = MutMap[Int, Int].new(); let b_sub1 = MutMap[Int, Int].new()
+            let sets = MutList[(Int, Int, Int, Int)].new(); let csets = MutList[(Int, Int, Int)].new()
+            let mut pure_body = ne_ok; let mut idx_cnt = 0; let mut add1_cnt = 0; let mut sub1_cnt = 0
+            let mut first_set = 999999; let mut first_cset = 999999; let mut ii = 0
+            while ii < body.code.len && pure_body {
+              let ins = body.code[ii]
+              match ins.op {
+                .Lit(.LInt(_)) => unit, .Lit(.LUnit) => unit,
+                .CellGet if ins.args.len == 1 && is_ic(ins.args[0]) && ii < first_cset => ignore(b_cell.insert(ins.dst, ins.args[0])),
+                .Index if ins.args.len == 2 && ii < first_cset => { ignore(b_idx.insert(ins.dst, (ins.args[0], ins.args[1], ii))); idx_cnt = idx_cnt + 1 },
+                .CollectionOp("set") if ins.args.len == 3 && ii < first_cset => { if ii < first_set { first_set = ii }; sets.push((ins.args[0], ins.args[1], ins.args[2], ii)) },
+                .Binary("+") if ins.args.len == 2 => match known_k.get(ins.args[1]) { .Some(1) => { ignore(b_add1.insert(ins.dst, ins.args[0])); add1_cnt = add1_cnt + 1 }, _ => { pure_body = false } },
+                .Binary("-") if ins.args.len == 2 => match known_k.get(ins.args[1]) { .Some(1) => { ignore(b_sub1.insert(ins.dst, ins.args[0])); sub1_cnt = sub1_cnt + 1 }, _ => { pure_body = false } },
+                .CellSet if ins.args.len == 2 && is_ic(ins.args[0]) => { if ii < first_cset { first_cset = ii }; csets.push((ins.args[0], ins.args[1], ii)) },
+                _ => { pure_body = false }
+              }
+              ii = ii + 1
+            }
+            let co: fn(Int) -> Int / Mut = s => match b_cell.get(s) { .Some(c) => c, .None => -1 }
+            let hdr_defs = MutSet[Int].new(); let body_defs = MutSet[Int].new()
+            hi = 0; while hi < hdr.code.len { ignore(hdr_defs.insert(hdr.code[hi].dst)); hi = hi + 1 }
+            ii = 0; while ii < body.code.len { ignore(body_defs.insert(body.code[ii].dst)); ii = ii + 1 }
+    let mut ext_ok = pure_body; let mut obi = 0
+            while obi < f.blocks.len && ext_ok {
+              let ob = f.blocks[obi]
+              if ob.label != hdr.label && ob.label != body.label {
+                let mut oii = 0
+                while oii < ob.code.len && ext_ok {
+                  let oins = ob.code[oii]; let mut oai = 0; while oai < oins.args.len { if hdr_defs.contains(oins.args[oai]) || body_defs.contains(oins.args[oai]) { ext_ok = false }; oai = oai + 1 }; oii = oii + 1
+                }
+                let ota = MutList[Int].new(); collect_edge_args(ob.term, ota); let otas = ota.snapshot()
+                let mut oti = 0; while oti < otas.len { if hdr_defs.contains(otas[oti]) || body_defs.contains(otas[oti]) { ext_ok = false }; oti = oti + 1 }
+              }
+              obi = obi + 1
+            }
+            let empty_ins: List[ir.Instr] = []
+            let end_prefix: fn(Int, Int) -> Option[List[ir.Instr]] / {} = (es, ctr_c) =>
+              if !hdr_defs.contains(es) { .Some(empty_ins) }
+              else { match cell_h.get(es) { .Some(ec) if ec != ctr_c => .Some([ir.Instr(es, .TInt, .CellGet, [ec], hdr.code[0].at)]), _ => .None } }
+            let sets_s = sets.snapshot(); let csets_s = csets.snapshot()
+            let sp = if body.code.len > 0 { body.code[0].at } else { hdr.code[0].at }
+            if ext_ok && cmp_op == "<" && idx_cnt == 1 && sets_s.len == 1 && add1_cnt == 1 && sub1_cnt == 0 && csets_s.len == 1 {
+              let kc = match cell_h.get(cmp_a) { .Some(c) => c, .None => -1 }
+              let inc_ok = kc >= 0 && csets_s[0].0 == kc && match b_add1.get(csets_s[0].1) { .Some(x) => co(x) == kc, .None => false }
+              let (dst_ml, s_idx, s_val, _) = sets_s[0]
+              if inc_ok && co(s_idx) == kc {
+                match (b_idx.get(s_val), end_prefix(cmp_b, kc)) {
+                  (.Some((src_ml, r_idx, _)), .Some(pref)) if co(r_idx) == kc => match (is_uml(dst_ml), is_uml(src_ml)) {
+                    (.Some(df), .Some(sf)) if df == sf => {
+                      let cs = MutList[ir.Instr].new(); let mut pi = 0; while pi < pref.len { cs.push(pref[pi]); pi = pi + 1 }
+                      let op_i = ir.Instr(cond, .TUnit, .CollectionOp("__w5_ml_copy"), [dst_ml, src_ml, kc, cmp_b], sp)
+                      cs.push(op_i); add_ne_unit(cs, op_i)
+                      ignore(repls.insert(hdr.label, ir.Block(hdr.label, [], cs.snapshot(), .Goto(ne)))); ignore(dead_blks.insert(body.label))
+                    },
+                    _ => unit
+                  },
+                  _ => unit
+                }
+              }
+            }
+            if ext_ok && cmp_op == "<" && idx_cnt == 2 && sets_s.len == 2 && add1_cnt == 1 && sub1_cnt == 1 && csets_s.len == 2 {
+              let lo_c = match cell_h.get(cmp_a) { .Some(c) => c, .None => -1 }
+              let hi_c = match cell_h.get(cmp_b) { .Some(c) => c, .None => -1 }
+              if lo_c >= 0 && hi_c >= 0 && lo_c != hi_c {
+                let mut lo_inc = false; let mut hi_dec = false; let mut ci = 0
+                while ci < 2 {
+                  if csets_s[ci].0 == lo_c { match b_add1.get(csets_s[ci].1) { .Some(x) if co(x) == lo_c => { lo_inc = true }, _ => unit } }
+                  else if csets_s[ci].0 == hi_c { match b_sub1.get(csets_s[ci].1) { .Some(x) if co(x) == hi_c => { hi_dec = true }, _ => unit } }
+                  ci = ci + 1
+                }
+                let (a0, i0, v0, _) = sets_s[0]; let (a1, i1, v1, _) = sets_s[1]
+                if lo_inc && hi_dec && a0 == a1 && co(i0) == lo_c && co(i1) == hi_c {
+                  match (is_uml(a0), b_idx.get(v0), b_idx.get(v1)) {
+                    (.Some(_), .Some((r0, ri0, p0)), .Some((r1, ri1, p1))) if r0 == a0 && r1 == a0 && co(ri0) == hi_c && co(ri1) == lo_c && p0 < first_set && p1 < first_set => {
+                      let cs = MutList[ir.Instr].new()
+                      let op_i = ir.Instr(cond, .TUnit, .CollectionOp("__w5_ml_reverse"), [a0, lo_c, hi_c], sp)
+                      cs.push(op_i); add_ne_unit(cs, op_i)
+                      ignore(repls.insert(hdr.label, ir.Block(hdr.label, [], cs.snapshot(), .Goto(ne)))); ignore(dead_blks.insert(body.label))
+                    },
+                    _ => unit
+                  }
+                }
+              }
+            }
+            if ext_ok && cmp_op == "<=" && idx_cnt == 1 && sets_s.len == 1 && sub1_cnt == 0 && csets_s.len == 1 {
+              let mc = match cell_h.get(cmp_a) { .Some(c) => c, .None => -1 }
+              let inc_ok = mc >= 0 && csets_s[0].0 == mc && match b_add1.get(csets_s[0].1) { .Some(x) => co(x) == mc, .None => false }
+              let (arr_ml, s_idx, s_val, _) = sets_s[0]
+              if inc_ok && co(s_idx) == mc {
+                match (is_uml(arr_ml), b_idx.get(s_val), end_prefix(cmp_b, mc)) {
+                  (.Some(_), .Some((src_ml, r_idx, _)), .Some(pref)) if src_ml == arr_ml => match b_add1.get(r_idx) {
+                    .Some(x) if co(x) == mc && add1_cnt == (if r_idx == csets_s[0].1 { 1 } else { 2 }) => {
+                      let cs = MutList[ir.Instr].new(); let mut pi = 0; while pi < pref.len { cs.push(pref[pi]); pi = pi + 1 }
+                      let op_i = ir.Instr(cond, .TUnit, .CollectionOp("__w5_ml_shift_left"), [arr_ml, mc, cmp_b], sp)
+                      cs.push(op_i); add_ne_unit(cs, op_i)
+                      ignore(repls.insert(hdr.label, ir.Block(hdr.label, [], cs.snapshot(), .Goto(ne)))); ignore(dead_blks.insert(body.label))
+                    },
+                    _ => unit
+                  },
+                  _ => unit
+                }
+              }
+            }
+          }
+        }
+      },
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  let out = MutList[ir.Block].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    if !dead_blks.contains(b.label) { out.push(match repls.get(b.label) { .Some(rb) => rb, .None => b }) }
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, out.snapshot(), f.self_tail)
+}
+
+// ---- Proven bounds-guard reuse & guarded +/-1 overflow elimination ----
+
+pub fn analyze_redundant_guards(
+  f: ir.Func, promo_cells: Map[Int, ir.IrTy]
+) -> (Map[Int, Bool], Map[Int, Bool]) / Mut {
+  let skip_bounds = MutMap[Int, Bool].new(); let skip_ovf = MutMap[Int, Bool].new()
+  let known_k = MutMap[Int, Int].new(); let preds = MutMap[Int, MutList[Int]].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; ignore(preds.insert(b.label, MutList[Int].new()))
+    let mut ii = 0; while ii < b.code.len { match b.code[ii].op { .Lit(.LInt(v)) => ignore(known_k.insert(b.code[ii].dst, v)), _ => unit }; ii = ii + 1 }
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let ts = block_targets(b.term); let mut ti = 0
+    while ti < ts.len { match preds.get(ts[ti]) { .Some(ps) => ps.push(b.label), .None => unit }; ti = ti + 1 }
+    bi = bi + 1
+  }
+  let blk_proven = MutMap[Int, Set[String]].new()
+  let blk_br_lt = MutMap[Int, (Int, String)].new(); let blk_br_gt = MutMap[Int, (Int, String)].new()
+  let bounds_pair: fn(ir.Instr) -> Option[(Int, Int)] / {} = ins => match ins.op {
+    .Index if ins.args.len == 2 => .Some((ins.args[0], ins.args[1])),
+    .CollectionOp("set") if ins.args.len == 3 => .Some((ins.args[0], ins.args[1])),
+    .CollectionOp("byte_at") if ins.args.len == 2 => .Some((ins.args[0], ins.args[1])),
+    .StringOp("byte_at") if ins.args.len == 2 => .Some((ins.args[0], ins.args[1])),
+    _ => .None
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let cver = MutMap[Int, Int].new(); let ssa_cv = MutMap[Int, (Int, Int)].new()
+    let get_v: fn(Int) -> Int / Mut = c => match cver.get(c) { .Some(v) => v, .None => 0 }
+    let idx_k: fn(Int) -> String / Mut = idx_s => match known_k.get(idx_s) {
+      .Some(k) => "K:${k}",
+      .None => match ssa_cv.get(idx_s) { .Some((c, v)) => "C:${c}@${v}", .None => "S:${idx_s}" }
+    }
+    let mut prov_cur = MutSet[String].new(); let mut prov_live = MutList[(Int, Int, Int)].new()
+    let mut br_lt_cand = (-1, -1, -1); let mut br_gt_cand = (-1, -1, -1)
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CellGet if ins.args.len == 1 => match promo_cells.get(ins.args[0]) { .Some(.TInt) => ignore(ssa_cv.insert(ins.dst, (ins.args[0], get_v(ins.args[0])))), _ => unit },
+        .CellSet if ins.args.len == 2 => ignore(cver.insert(ins.args[0], get_v(ins.args[0]) + 1)),
+        .CollectionOp("push") => { prov_cur = MutSet[String].new(); prov_live = MutList[(Int, Int, Int)].new() },
+        .CollectionOp("pop") => { prov_cur = MutSet[String].new(); prov_live = MutList[(Int, Int, Int)].new() },
+        .CallDirect(_) => { prov_cur = MutSet[String].new(); prov_live = MutList[(Int, Int, Int)].new() },
+        _ => match bounds_pair(ins) {
+          .Some((coll, idx_s)) => {
+            let k = "${coll}:${idx_k(idx_s)}"
+            if prov_cur.contains(k) { ignore(skip_bounds.insert(ins.dst, true)) }
+            else { ignore(prov_cur.insert(k)); match ssa_cv.get(idx_s) { .Some((c, v)) => prov_live.push((coll, c, v)), .None => unit } }
+          },
+          .None => match b.term {
+            .Branch(cond, ye, ne) if ye.label != ne.label && ins.dst == cond && ins.args.len == 2 => {
+              let a0 = ins.args[0]; let cv = match ssa_cv.get(a0) { .Some((c, v)) => (a0, c, v), .None => (a0, -1, -1) }
+              match ins.op { .Binary("<") => { br_lt_cand = cv }, .Binary(">") => { br_gt_cand = cv }, _ => unit }
+            },
+            _ => unit
+          }
+        }
+      }
+      ii = ii + 1
+    }
+    let exp = MutSet[String].new(); let plc = prov_live.snapshot(); let mut pi = 0
+    while pi < plc.len { let (coll, c, v) = plc[pi]; if get_v(c) == v { ignore(exp.insert("${coll}:C:${c}@0")) }; pi = pi + 1 }
+    ignore(blk_proven.insert(b.label, exp.snapshot()))
+    match b.term {
+      .Branch(_, ye, ne) if ye.label != ne.label => {
+        if br_lt_cand.0 >= 0 {
+          if br_lt_cand.1 >= 0 && get_v(br_lt_cand.1) == br_lt_cand.2 { ignore(blk_br_lt.insert(b.label, (ye.label, "C:${br_lt_cand.1}@0"))) }
+          else if br_lt_cand.1 < 0 { ignore(blk_br_lt.insert(b.label, (ye.label, "S:${br_lt_cand.0}"))) }
+        }
+        if br_gt_cand.0 >= 0 {
+          if br_gt_cand.1 >= 0 && get_v(br_gt_cand.1) == br_gt_cand.2 { ignore(blk_br_gt.insert(b.label, (ye.label, "C:${br_gt_cand.1}@0"))) }
+          else if br_gt_cand.1 < 0 { ignore(blk_br_gt.insert(b.label, (ye.label, "S:${br_gt_cand.0}"))) }
+        }
+      },
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]; let empty_ps: List[Int] = []
+    let ps = match preds.get(b.label) { .Some(xs) => xs.snapshot(), .None => empty_ps }
+    if ps.len == 1 {
+      let pred_l = ps[0]; let p_prov = match blk_proven.get(pred_l) { .Some(s) => s, .None => Set[String].build { _ => unit } }
+      let lt_k = match blk_br_lt.get(pred_l) { .Some((yl, k)) if yl == b.label => k, _ => "" }
+      let gt_k = match blk_br_gt.get(pred_l) { .Some((yl, k)) if yl == b.label => k, _ => "" }
+      let cver = MutMap[Int, Int].new(); let ssa_cv = MutMap[Int, (Int, Int)].new()
+      let get_v: fn(Int) -> Int / Mut = c => match cver.get(c) { .Some(v) => v, .None => 0 }
+      let idx_k: fn(Int) -> String / Mut = idx_s => match known_k.get(idx_s) {
+        .Some(k) => "K:${k}", .None => match ssa_cv.get(idx_s) { .Some((c, v)) => "C:${c}@${v}", .None => "S:${idx_s}" }
+      }
+      let mut alive_b = true; let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match ins.op {
+          .CellGet if ins.args.len == 1 => match promo_cells.get(ins.args[0]) { .Some(.TInt) => ignore(ssa_cv.insert(ins.dst, (ins.args[0], get_v(ins.args[0])))), _ => unit },
+          .CellSet if ins.args.len == 2 => ignore(cver.insert(ins.args[0], get_v(ins.args[0]) + 1)),
+          .CollectionOp("push") => { alive_b = false }, .CollectionOp("pop") => { alive_b = false }, .CallDirect(_) => { alive_b = false },
+          .Binary("+") if lt_k != "" && ins.args.len == 2 => match known_k.get(ins.args[1]) { .Some(1) if idx_k(ins.args[0]) == lt_k => ignore(skip_ovf.insert(ins.dst, true)), _ => unit },
+          .Binary("-") if gt_k != "" && ins.args.len == 2 => match known_k.get(ins.args[1]) { .Some(1) if idx_k(ins.args[0]) == gt_k => ignore(skip_ovf.insert(ins.dst, true)), _ => unit },
+          _ => if alive_b { match bounds_pair(ins) { .Some((coll, idx_s)) if p_prov.contains("${coll}:${idx_k(idx_s)}") => ignore(skip_bounds.insert(ins.dst, true)), _ => unit } }
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  (skip_bounds.snapshot(), skip_ovf.snapshot())
+}
+
+// ---- Specialized Wasm 1.0 MVP emitters for contiguous MutList loops ----
+
+pub fn emit_ml_copy(
+  out: MutList[w.Instr], dst_ptr: Int, dst_len: Int, src_ptr: Int, src_len: Int,
+  k_loc: Int, end_load: fn() -> Unit / Mut, tmp_j1: Int, tmp_i1: Int, tmp_i2: Int, tmp_i3: Int, rvt: w.ValType
+) -> Unit / Mut {
+  end_load(); out.push(.LocalSet(tmp_j1))
+  out.push(.LocalGet(k_loc)); out.push(.LocalGet(tmp_j1)); out.push(.I64LtS)
+  let b = MutList[w.Instr].new()
+  b.push(.LocalGet(k_loc)); b.push(.I64Const(0)); b.push(.I64LtS)
+  b.push(.LocalGet(tmp_j1)); b.push(.LocalGet(src_len)); b.push(.I64ExtendI32U); b.push(.I64GtS); b.push(.I32Or)
+  b.push(.LocalGet(tmp_j1)); b.push(.LocalGet(dst_len)); b.push(.I64ExtendI32U); b.push(.I64GtS); b.push(.I32Or)
+  let db = MutList[w.Instr].new(); emit_deopt(db, rvt); b.push(.If(.BtEmpty, db.snapshot(), []))
+  b.push(.LocalGet(src_ptr)); b.push(.LocalGet(k_loc)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i1))
+  b.push(.LocalGet(dst_ptr)); b.push(.LocalGet(k_loc)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i2))
+  b.push(.LocalGet(src_ptr)); b.push(.LocalGet(tmp_j1)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i3))
+  let lp: List[w.Instr] = [
+    .LocalGet(tmp_i1), .LocalGet(tmp_i3), .I32GeU, .BrIf(1),
+    .LocalGet(tmp_i2), .LocalGet(tmp_i1), .I64Load(w.MemArg(3, 0)), .I64Store(w.MemArg(3, 0)),
+    .LocalGet(tmp_i1), .I32Const(8), .I32Add, .LocalSet(tmp_i1),
+    .LocalGet(tmp_i2), .I32Const(8), .I32Add, .LocalSet(tmp_i2), .Br(0)
+  ]
+  b.push(.Block(.BtEmpty, [.Loop(.BtEmpty, lp)]))
+  b.push(.LocalGet(tmp_j1)); b.push(.LocalSet(k_loc))
+  out.push(.If(.BtEmpty, b.snapshot(), []))
+}
+
+pub fn emit_ml_reverse(
+  out: MutList[w.Instr], arr_ptr: Int, arr_len: Int, lo_loc: Int, hi_loc: Int,
+  tmp_j1: Int, tmp_i1: Int, tmp_i2: Int, rvt: w.ValType
+) -> Unit / Mut {
+  out.push(.LocalGet(lo_loc)); out.push(.LocalGet(hi_loc)); out.push(.I64LtS)
+  let b = MutList[w.Instr].new()
+  b.push(.LocalGet(lo_loc)); b.push(.I64Const(0)); b.push(.I64LtS)
+  b.push(.LocalGet(hi_loc)); b.push(.LocalGet(arr_len)); b.push(.I64ExtendI32U); b.push(.I64GeU); b.push(.I32Or)
+  let db = MutList[w.Instr].new(); emit_deopt(db, rvt); b.push(.If(.BtEmpty, db.snapshot(), []))
+  b.push(.LocalGet(arr_ptr)); b.push(.LocalGet(lo_loc)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i1))
+  b.push(.LocalGet(arr_ptr)); b.push(.LocalGet(hi_loc)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i2))
+  let lp: List[w.Instr] = [
+    .LocalGet(tmp_i1), .LocalGet(tmp_i2), .I32GeU, .BrIf(1),
+    .LocalGet(tmp_i1), .I64Load(w.MemArg(3, 0)), .LocalSet(tmp_j1),
+    .LocalGet(tmp_i1), .LocalGet(tmp_i2), .I64Load(w.MemArg(3, 0)), .I64Store(w.MemArg(3, 0)),
+    .LocalGet(tmp_i2), .LocalGet(tmp_j1), .I64Store(w.MemArg(3, 0)),
+    .LocalGet(tmp_i1), .I32Const(8), .I32Add, .LocalSet(tmp_i1),
+    .LocalGet(tmp_i2), .I32Const(8), .I32Sub, .LocalSet(tmp_i2), .Br(0)
+  ]
+  b.push(.Block(.BtEmpty, [.Loop(.BtEmpty, lp)]))
+  b.push(.LocalGet(tmp_i1)); b.push(.LocalGet(arr_ptr)); b.push(.I32Sub); b.push(.I32Const(3)); b.push(.I32ShrU); b.push(.I64ExtendI32U); b.push(.LocalSet(lo_loc))
+  b.push(.LocalGet(tmp_i2)); b.push(.LocalGet(arr_ptr)); b.push(.I32Sub); b.push(.I32Const(3)); b.push(.I32ShrU); b.push(.I64ExtendI32U); b.push(.LocalSet(hi_loc))
+  out.push(.If(.BtEmpty, b.snapshot(), []))
+}
+
+pub fn emit_ml_shift_left(
+  out: MutList[w.Instr], arr_ptr: Int, arr_len: Int, m_loc: Int, idx_load: fn() -> Unit / Mut,
+  tmp_j1: Int, tmp_i1: Int, tmp_i2: Int, rvt: w.ValType
+) -> Unit / Mut {
+  idx_load(); out.push(.LocalSet(tmp_j1))
+  out.push(.LocalGet(m_loc)); out.push(.LocalGet(tmp_j1)); out.push(.I64LeS)
+  let b = MutList[w.Instr].new()
+  b.push(.LocalGet(m_loc)); b.push(.I64Const(0)); b.push(.I64LtS)
+  b.push(.LocalGet(tmp_j1)); b.push(.I64Const(i64_max)); b.push(.I64GeS); b.push(.I32Or)
+  let db0 = MutList[w.Instr].new(); emit_deopt(db0, rvt); b.push(.If(.BtEmpty, db0.snapshot(), []))
+  b.push(.LocalGet(tmp_j1)); b.push(.I64Const(1)); b.push(.I64Add); b.push(.LocalGet(arr_len)); b.push(.I64ExtendI32U); b.push(.I64GeU)
+  let db1 = MutList[w.Instr].new(); emit_deopt(db1, rvt); b.push(.If(.BtEmpty, db1.snapshot(), []))
+  b.push(.LocalGet(arr_ptr)); b.push(.LocalGet(m_loc)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i1))
+  b.push(.LocalGet(arr_ptr)); b.push(.LocalGet(tmp_j1)); b.push(.I32WrapI64); b.push(.I32Const(3)); b.push(.I32Shl); b.push(.I32Add); b.push(.LocalSet(tmp_i2))
+  let lp: List[w.Instr] = [
+    .LocalGet(tmp_i1), .LocalGet(tmp_i2), .I32GtU, .BrIf(1),
+    .LocalGet(tmp_i1), .LocalGet(tmp_i1), .I64Load(w.MemArg(3, 8)), .I64Store(w.MemArg(3, 0)),
+    .LocalGet(tmp_i1), .I32Const(8), .I32Add, .LocalSet(tmp_i1), .Br(0)
+  ]
+  b.push(.Block(.BtEmpty, [.Loop(.BtEmpty, lp)]))
+  b.push(.LocalGet(tmp_j1)); b.push(.I64Const(1)); b.push(.I64Add); b.push(.LocalSet(m_loc))
+  out.push(.If(.BtEmpty, b.snapshot(), []))
+}
+
+// ---- RFC-3629 strict UTF-8 validator in WebAssembly 1.0 MVP (deopts on invalid UTF-8) ----
+
+pub fn emit_utf8_validate(
+  out: MutList[w.Instr], ptr_loc: Int, len_loc: Int, i_loc: Int, b0_loc: Int, b1_loc: Int, rvt: w.ValType
+) -> Unit / Mut {
+  let check_cont: fn(MutList[w.Instr], Int) -> Unit / Mut = (dst, off) => {
+    dst.push(.LocalGet(ptr_loc)); dst.push(.LocalGet(i_loc)); dst.push(.I32Add); dst.push(.I32Load8U(w.MemArg(0, off)))
+    dst.push(.I32Const(0xC0)); dst.push(.I32And); dst.push(.I32Const(0x80)); dst.push(.I32Ne)
+    let db = MutList[w.Instr].new(); emit_deopt(db, rvt); dst.push(.If(.BtEmpty, db.snapshot(), []))
+  }
+  out.push(.I32Const(0)); out.push(.LocalSet(i_loc))
+  let lp = MutList[w.Instr].new()
+  let dbi = MutList[w.Instr].new(); emit_deopt(dbi, rvt); let deopt_s = dbi.snapshot()
+  lp.push(.LocalGet(i_loc)); lp.push(.LocalGet(len_loc)); lp.push(.I32GeU); lp.push(.BrIf(1))
+  lp.push(.LocalGet(ptr_loc)); lp.push(.LocalGet(i_loc)); lp.push(.I32Add); lp.push(.I32Load8U(w.MemArg(0, 0))); lp.push(.LocalTee(b0_loc))
+  lp.push(.I32Const(0x80)); lp.push(.I32LtU)
+  let ascii_b: List[w.Instr] = [.LocalGet(i_loc), .I32Const(1), .I32Add, .LocalSet(i_loc), .Br(1)]
+  let b2 = MutList[w.Instr].new()
+  b2.push(.LocalGet(len_loc)); b2.push(.LocalGet(i_loc)); b2.push(.I32Sub); b2.push(.I32Const(2)); b2.push(.I32LtU); b2.push(.If(.BtEmpty, deopt_s, []))
+  check_cont(b2, 1); b2.push(.LocalGet(i_loc)); b2.push(.I32Const(2)); b2.push(.I32Add); b2.push(.LocalSet(i_loc))
+  let b3 = MutList[w.Instr].new()
+  b3.push(.LocalGet(len_loc)); b3.push(.LocalGet(i_loc)); b3.push(.I32Sub); b3.push(.I32Const(3)); b3.push(.I32LtU); b3.push(.If(.BtEmpty, deopt_s, []))
+  b3.push(.LocalGet(ptr_loc)); b3.push(.LocalGet(i_loc)); b3.push(.I32Add); b3.push(.I32Load8U(w.MemArg(0, 1))); b3.push(.LocalSet(b1_loc))
+  b3.push(.LocalGet(b1_loc)); b3.push(.I32Const(0xC0)); b3.push(.I32And); b3.push(.I32Const(0x80)); b3.push(.I32Ne)
+  b3.push(.LocalGet(b0_loc)); b3.push(.I32Const(0xE0)); b3.push(.I32Eq); b3.push(.LocalGet(b1_loc)); b3.push(.I32Const(0xA0)); b3.push(.I32LtU); b3.push(.I32And); b3.push(.I32Or)
+  b3.push(.LocalGet(b0_loc)); b3.push(.I32Const(0xED)); b3.push(.I32Eq); b3.push(.LocalGet(b1_loc)); b3.push(.I32Const(0xA0)); b3.push(.I32GeU); b3.push(.I32And); b3.push(.I32Or)
+  b3.push(.If(.BtEmpty, deopt_s, [])); check_cont(b3, 2); b3.push(.LocalGet(i_loc)); b3.push(.I32Const(3)); b3.push(.I32Add); b3.push(.LocalSet(i_loc))
+  let b4 = MutList[w.Instr].new()
+  b4.push(.LocalGet(len_loc)); b4.push(.LocalGet(i_loc)); b4.push(.I32Sub); b4.push(.I32Const(4)); b4.push(.I32LtU); b4.push(.If(.BtEmpty, deopt_s, []))
+  b4.push(.LocalGet(ptr_loc)); b4.push(.LocalGet(i_loc)); b4.push(.I32Add); b4.push(.I32Load8U(w.MemArg(0, 1))); b4.push(.LocalSet(b1_loc))
+  b4.push(.LocalGet(b1_loc)); b4.push(.I32Const(0xC0)); b4.push(.I32And); b4.push(.I32Const(0x80)); b4.push(.I32Ne)
+  b4.push(.LocalGet(b0_loc)); b4.push(.I32Const(0xF0)); b4.push(.I32Eq); b4.push(.LocalGet(b1_loc)); b4.push(.I32Const(0x90)); b4.push(.I32LtU); b4.push(.I32And); b4.push(.I32Or)
+  b4.push(.LocalGet(b0_loc)); b4.push(.I32Const(0xF4)); b4.push(.I32Eq); b4.push(.LocalGet(b1_loc)); b4.push(.I32Const(0x90)); b4.push(.I32GeU); b4.push(.I32And); b4.push(.I32Or)
+  b4.push(.If(.BtEmpty, deopt_s, [])); check_cont(b4, 2); check_cont(b4, 3); b4.push(.LocalGet(i_loc)); b4.push(.I32Const(4)); b4.push(.I32Add); b4.push(.LocalSet(i_loc))
+  let b4w: List[w.Instr] = [.LocalGet(b0_loc), .I32Const(0xF0), .I32GeU, .LocalGet(b0_loc), .I32Const(0xF4), .I32LeU, .I32And, .If(.BtEmpty, b4.snapshot(), deopt_s)]
+  let b34: List[w.Instr] = [.LocalGet(b0_loc), .I32Const(0xE0), .I32GeU, .LocalGet(b0_loc), .I32Const(0xEF), .I32LeU, .I32And, .If(.BtEmpty, b3.snapshot(), b4w)]
+  let non_ascii: List[w.Instr] = [.LocalGet(b0_loc), .I32Const(0xC2), .I32GeU, .LocalGet(b0_loc), .I32Const(0xDF), .I32LeU, .I32And, .If(.BtEmpty, b2.snapshot(), b34)]
+  lp.push(.If(.BtEmpty, ascii_b, non_ascii)); lp.push(.Br(0))
+  out.push(.Block(.BtEmpty, [.Loop(.BtEmpty, lp.snapshot())]))
+}

@@ -292,6 +292,16 @@ function materializeWasmVariant(v, registerChildren = true) {
     if (t === 2) return i32[off >> 2] !== 0;
     if (t === 3) return makeRune(i32[off >> 2]);
     if (t === 4) return unit;
+    if (t === 6 || t === 7) {
+      const bp = i32[off >> 2] >>> 0;
+      const bl = i32[(off >> 2) + 1] >>> 0;
+      if (bl === 0) return t === 6 ? "" : bytes(emptyU8);
+      if (bp < rt.fastInitBase || bp + bl > bufLen) {
+        throw new Error("Keel WASM enum string/bytes field out of memory bounds");
+      }
+      if (t === 7) return bytes(rt.fastU8.slice(bp, bp + bl));
+      return decodeWasmUtf8(rt.fastU8, bp, bl);
+    }
     return wrapWasmEnum(rt, layout, i32[off >> 2], registerChildren);
   };
   if (n > 0) v.a0 = readField(0);
@@ -371,6 +381,8 @@ function parseFastEnumSpec(spec, schemas, schemaTypes) {
       else if (ch === "R") types[j] = 3;
       else if (ch === "U") types[j] = 4;
       else if (ch === "E") types[j] = 5;
+      else if (ch === "S") types[j] = 6;
+      else if (ch === "Y") types[j] = 7;
       else throw new Error("invalid Keel WASM enum field code: " + ch);
     }
     cases.push({ tag, types });
@@ -1439,6 +1451,22 @@ function countRunes(s) {
   return cnt;
 }
 
+function decodeWasmUtf8(u8, ptr, len) {
+  if (len === 0) return "";
+  if (len <= 256) {
+    let ascii = true;
+    const end = ptr + len;
+    for (let i = ptr; i < end; i++) {
+      if (u8[i] >= 0x80) { ascii = false; break; }
+    }
+    if (ascii) {
+      if (HAS_NODE_BUFFER) return Buffer.from(u8.buffer, ptr, len).toString("latin1");
+      return String.fromCharCode.apply(null, u8.subarray(ptr, end));
+    }
+  }
+  return utf8Decoder.decode(u8.subarray(ptr, ptr + len));
+}
+
 function bytesToStringFast(d) {
   const dlen = d.length;
   if (dlen === 0) return ok("");
@@ -2152,20 +2180,23 @@ const OP_BR_LT = 112;
 const OP_BR_EQ_K_EDGE = 113;
 const OP_LOCAL_CELL_ADD_K = 114;
 const OP_COLL_PUSH_BYTE_K = 115;
-const CELL_FWD_MODE = new Uint8Array(116);
+const OP_BR_LT_EDGE = 116;
+const OP_BR_GT_K = 117;
+const OP_SHOW_SCALAR = 118;
+const CELL_FWD_MODE = new Uint8Array(119);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
-  OP_BR_LE_K, OP_BR_LT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
+  OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
   OP_BIN_INT_ADD_K, OP_BIN_INT_SUB_K, OP_BIN_BIT_AND_K, OP_BIN_BIT_XOR_K,
   OP_BIN_LT_K, OP_BIN_LE_K, OP_BIN_GT_K, OP_BIN_GE_K, OP_BIN_EQ_K, OP_BIN_NE_K,
   OP_INT_WRAP_ADD_K, OP_INT_WRAP_SUB_K, OP_INT_WRAP_MUL_K,
   OP_FIELD_GET, OP_FIELD_LEN, OP_COLL_LEN, OP_PAYLOAD_0, OP_PAYLOAD_1, OP_PAYLOAD_2, OP_PAYLOAD,
-  OP_TUPLE_GET, OP_TAG_IS, OP_STR_RUNE_LEN, OP_STR_BYTES, OP_STR_TO_STRING,
+  OP_TUPLE_GET, OP_TAG_IS, OP_STR_RUNE_LEN, OP_STR_BYTES, OP_STR_TO_STRING, OP_SHOW_SCALAR,
   OP_INT_TO_FLOAT, OP_INT_TO_INT, OP_INT_TO_BITS, OP_UNARY, OP_LOCAL_CELL_NEW,
   OP_COLL_PUSH_BYTE_K, OP_VARIANT_1,
 ]) CELL_FWD_MODE[op] = 1;
 for (const op of [
-  OP_BR_LT,
+  OP_BR_LT, OP_BR_LT_EDGE,
   OP_BIN_INT_ADD, OP_BIN_INT_SUB, OP_BIN_INT_MUL, OP_BIN_DIV, OP_BIN_REM,
   OP_BIN_BIT_AND, OP_BIN_BIT_OR, OP_BIN_BIT_XOR, OP_BIN_SHL, OP_BIN_SHR, OP_BIN_USHR,
   OP_BIN_LT, OP_BIN_LE, OP_BIN_GT, OP_BIN_GE, OP_BIN_EQ, OP_BIN_NE,
@@ -2895,7 +2926,7 @@ class Runtime {
         const isRetEnum = typeof fRet === "string" && fRet.startsWith("E|");
         if (!Number.isInteger(ftIdx) || ftIdx < fnCount || ftIdx >= tableLen ||
             !Array.isArray(fParams) || fParams.length !== fn.params.length ||
-            (!isRetEnum && fRet !== "J" && fRet !== "D" && fRet !== "B" && fRet !== "R" && fRet !== "U") ||
+            (!isRetEnum && fRet !== "J" && fRet !== "D" && fRet !== "B" && fRet !== "R" && fRet !== "U" && fRet !== "S") ||
             typeof fMut !== "boolean") {
           throw new Error("invalid Keel WASM fast metadata");
         }
@@ -2983,11 +3014,19 @@ class Runtime {
             wasmArity += 1;
             return { k: 11 };
           }
+          if (sp === "S") {
+            wasmArity += 2;
+            return { k: 12 };
+          }
           throw new Error("invalid Keel WASM fast param spec: " + sp);
         });
         if (fFunc.length !== wasmArity) throw new Error("invalid Keel WASM fast table arity");
+        const isFastC1YJ = parsedParams.length === 1 && parsedParams[0].k === 10 &&
+          parsedParams[0].codes.length === 2 && parsedParams[0].codes[0] === 3 && parsedParams[0].codes[1] === 0 &&
+          retEnum === null && (fRet === "U" || fRet === "J" || fRet === "S");
         fastExec = {
           fn: fFunc, tableIdx: ftIdx, params: parsedParams, ret: fRet, retEnum, mutates: fMut, wasmArity,
+          isFastC1YJ, c1Owner: isFastC1YJ ? parsedParams[0].owner : null,
           argBuf: makePacked(wasmArity, 0), wbItems: [], wbPtr: [], wbIsF64: [], wbAllF64: [],
           wbClasses: [], wbClassPtrs: [], wbClassCodes: [],
           wbSbs: [], wbSbPtrs: [], wbSbInitUsed: [],
@@ -3184,6 +3223,7 @@ class Runtime {
             else if (imm === "byte_at") site.opId = OP_COLL_BYTE_AT;
             else if (imm === "len") site.opId = OP_COLL_LEN;
             else if (imm === "push_byte") site.opId = OP_COLL_PUSH_BYTE;
+            else if (imm === "push_string") site.opId = OP_STR_PUSH;
             else if (imm === "set_byte") site.opId = OP_COLL_SET_BYTE;
             else if (imm === "get") { site.opId = OP_COLL_GET_LIST; fn.usesEqHash = true; }
             else if (imm === "insert" || imm === "remove" || imm === "contains") {
@@ -3535,6 +3575,42 @@ class Runtime {
           dead[p1] = 1;
           continue;
         }
+        // Fuse Evidence_make("$Show") + Call_witness("show") -> OP_SHOW_SCALAR
+        if (rawOp[pc] === OP_EVIDENCE_MAKE && rawOp[p1] === OP_CALL_WITNESS &&
+            rawSite[pc] && rawSite[p1] && rawSite[p1].imm === "show" &&
+            rawA[p1] === rawD[pc] && useCount[rawD[pc]] === 1 &&
+            !this.functions.has(rawSite[pc].imm + ".show")) {
+          rawOp[pc] = OP_SHOW_SCALAR;
+          rawD[pc] = rawD[p1];
+          rawA[pc] = rawB[p1];
+          dead[p1] = 1;
+          continue;
+        }
+        // Fuse 1-element List_make([s]) + Collection_op("join") -> copy s
+        if (rawOp[pc] === OP_LIST_MAKE && rawOp[p1] === OP_COLL_SYNC &&
+            rawSite[pc] && rawSite[pc].argc === 1 && rawSite[p1] && rawSite[p1].imm === "join" &&
+            rawA[p1] === rawD[pc] && useCount[rawD[pc]] === 1) {
+          rawOp[pc] = OP_LOCAL_CELL_GET;
+          rawD[pc] = rawD[p1];
+          dead[p1] = 1;
+          continue;
+        }
+        if (rawOp[p1] === OP_LIT && !isTarget[p1]) {
+          const p2 = nextLiveSameBlock(p1 + 1);
+          if (p2 < n && rawOp[p2] === OP_TERM_BRANCH && rawA[p2] === rawD[pc] && useCount[rawD[pc]] === 1 &&
+              rawD[p1] !== rawD[pc] && rawD[p1] !== rawA[pc] && rawD[p1] !== rawB[pc]) {
+            const cmpOp = rawOp[pc];
+            if (cmpOp === OP_BIN_LT || cmpOp === OP_BIN_LE_K || cmpOp === OP_BIN_LT_K || cmpOp === OP_BIN_GT_K || cmpOp === OP_BIN_EQ_K || cmpOp === OP_TAG_IS) {
+              // Swap side-effect-free OP_LIT ahead of compare so compare + branch fuse!
+              const lD = rawD[p1], lA = rawA[p1], lB = rawB[p1], lAux = rawAux[p1], lBig = rawBig[p1], lSite = rawSite[p1];
+              rawOp[p1] = rawOp[pc]; rawD[p1] = rawD[pc]; rawA[p1] = rawA[pc]; rawB[p1] = rawB[pc];
+              rawAux[p1] = rawAux[pc]; rawBig[p1] = rawBig[pc]; rawSite[p1] = rawSite[pc];
+              rawOp[pc] = OP_LIT; rawD[pc] = lD; rawA[pc] = lA; rawB[pc] = lB;
+              rawAux[pc] = lAux; rawBig[pc] = lBig; rawSite[pc] = lSite;
+              continue;
+            }
+          }
+        }
         if (rawOp[p1] !== OP_TERM_BRANCH) continue;
         const dst = rawD[pc];
         if (rawA[p1] !== dst || useCount[dst] !== 1) continue;
@@ -3543,6 +3619,7 @@ class Runtime {
         if (eb === null) {
           if (op === OP_BIN_LE_K) rawOp[pc] = OP_BR_LE_K;
           else if (op === OP_BIN_LT_K) rawOp[pc] = OP_BR_LT_K;
+          else if (op === OP_BIN_GT_K) rawOp[pc] = OP_BR_GT_K;
           else if (op === OP_BIN_EQ_K) rawOp[pc] = OP_BR_EQ_K;
           else if (op === OP_TAG_IS) rawOp[pc] = OP_BR_TAG;
           else if (op === OP_BIN_LT) {
@@ -3559,6 +3636,10 @@ class Runtime {
           rawD[pc] = rawD[p1];
           rawB[pc] = rawB[p1];
           rawAux[pc] = eb;
+          dead[p1] = 1;
+        } else if (op === OP_BIN_LT) {
+          rawOp[pc] = OP_BR_LT_EDGE;
+          rawAux[pc] = [rawD[p1], rawB[p1], eb[0], eb[1]];
           dead[p1] = 1;
         }
       }
@@ -3647,10 +3728,12 @@ class Runtime {
       const op = rawOp[pc];
       let d = rawD[pc], a = rawA[pc], b = rawB[pc], ax = rawAux[pc];
       if (op === OP_TERM_GOTO) d = resolveT(d);
-      else if (op === OP_TERM_BRANCH || op === OP_BR_LE_K || op === OP_BR_LT_K || op === OP_BR_EQ_K || op === OP_BR_EQ_K_EDGE || op === OP_BR_TAG) {
+      else if (op === OP_TERM_BRANCH || op === OP_BR_LE_K || op === OP_BR_LT_K || op === OP_BR_GT_K || op === OP_BR_EQ_K || op === OP_BR_EQ_K_EDGE || op === OP_BR_TAG) {
         d = resolveT(d); b = resolveT(b);
       } else if (op === OP_BR_LT) {
         ax = [resolveT(ax[0]), resolveT(ax[1])];
+      } else if (op === OP_BR_LT_EDGE) {
+        ax = [resolveT(ax[0]), resolveT(ax[1]), ax[2], ax[3]];
       } else if (op === OP_TERM_SWITCH) {
         d = resolveT(d);
         for (let ci = 0; ci < ax.length; ci += 3) ax[ci + 2] = resolveT(ax[ci + 2]);
@@ -3740,11 +3823,54 @@ class Runtime {
 
   tryCallFast(fe, args, depth) {
     if (this.fastActive) return FAST_DEOPT_SENTINEL;
+    // Monomorphic fast path for 1-arg C|Owner|YJ (e.g. skip_ws, parse_int_val, parse_str).
+    if (fe.isFastC1YJ && this.fastReady && this.fastBuf === this.memory.buffer && this.fastBase + 65600 <= this.fastEnd) {
+      const a0 = args[0];
+      if (a0 && a0.k === "class" && a0.owner === fe.c1Owner) {
+        const vals = a0.vals;
+        if (vals.length === 2) {
+          const b0 = vals[0];
+          const v1 = vals[1];
+          if (b0 && b0.k === "bytes" && b0._wPtr !== 0 && b0._wRt === this && typeof v1 === "bigint") {
+            const cur = this.fastBase;
+            const i32 = this.fastI32;
+            const i64 = this.fastI64;
+            const off32 = cur >> 2;
+            i32[off32] = b0._wPtr;
+            i32[off32 + 1] = b0.data.length;
+            i64[(cur + 8) >> 3] = v1;
+            i32[7] = 0;
+            this.fastActive = true;
+            let raw;
+            try {
+              raw = fe.fn(cur, depth, cur + 16, this.fastEnd);
+            } finally {
+              this.fastActive = false;
+            }
+            if (i32[7] === 0) {
+              if (fe.mutates) vals[1] = i64[(cur + 8) >> 3];
+              if (fe.ret === "U") return unit;
+              if (fe.ret === "J") return raw;
+              const sLen = i32[4] >>> 0;
+              if (sLen === 0) return "";
+              const sPtr = raw >>> 0;
+              if (sPtr < this.fastInitBase || sPtr + sLen > this.fastBuf.byteLength) {
+                throw new Error("Keel WASM string return out of memory bounds");
+              }
+              return decodeWasmUtf8(this.fastU8, sPtr, sLen);
+            }
+            i32[7] = 0;
+            return FAST_DEOPT_SENTINEL;
+          }
+        }
+      }
+    }
     if (this.fastBase > 180 * 1024 * 1024) this.compactFastArena();
     const ps = fe.params;
     let extraBytes = 64;
     let seenObjs = null;
     let prevLcItems = null;
+    let prevClassObj = null;
     for (let i = 0; i < ps.length; i++) {
       const p = ps[i];
       if (p.k === 0) {
@@ -3786,7 +3912,7 @@ class Runtime {
           }
         }
         if (fe.mutates) {
-          if (!seenObjs && !prevLcItems && items.length <= 16) {
+          if (!seenObjs && !prevLcItems && !prevClassObj && items.length <= 16) {
             for (let j = 1; j < items.length; j++) {
               const x = items[j];
               for (let k = 0; k < j; k++) {
@@ -3797,6 +3923,7 @@ class Runtime {
           } else if (items.length > 0) {
             if (!seenObjs) {
               seenObjs = new Set();
+              if (prevClassObj) { seenObjs.add(prevClassObj); prevClassObj = null; }
               if (prevLcItems) {
                 for (let j = 0; j < prevLcItems.length; j++) seenObjs.add(prevLcItems[j]);
                 prevLcItems = null;
@@ -3819,6 +3946,29 @@ class Runtime {
         if (!a || a.k !== "class" || a.owner !== p.owner) return FAST_DEOPT_SENTINEL;
         const codes = p.codes, vals = a.vals;
         if (!Array.isArray(vals) || vals.length !== codes.length) return FAST_DEOPT_SENTINEL;
+        if (fe.mutates) {
+          if (!seenObjs && !prevLcItems) {
+            if (prevClassObj === null) {
+              prevClassObj = a;
+            } else if (prevClassObj === a) {
+              return FAST_DEOPT_SENTINEL;
+            } else {
+              seenObjs = new Set([prevClassObj, a]);
+              prevClassObj = null;
+            }
+          } else {
+            if (!seenObjs) {
+              seenObjs = new Set();
+              if (prevClassObj) { seenObjs.add(prevClassObj); prevClassObj = null; }
+              if (prevLcItems) {
+                for (let j = 0; j < prevLcItems.length; j++) seenObjs.add(prevLcItems[j]);
+                prevLcItems = null;
+              }
+            }
+            if (seenObjs.has(a)) return FAST_DEOPT_SENTINEL;
+            seenObjs.add(a);
+          }
+        }
         extraBytes += codes.length * 8;
         for (let k = 0; k < codes.length; k++) {
           const c = codes[k];
@@ -3835,6 +3985,10 @@ class Runtime {
         const a = args[i];
         if (!a || a.k !== "builder" || !a.value || a.value.k !== "byte_builder") return FAST_DEOPT_SENTINEL;
         extraBytes += 16 + ((a.value.used + 7) & ~7);
+      } else if (p.k === 12) {
+        const a = args[i];
+        if (typeof a !== "string") return FAST_DEOPT_SENTINEL;
+        extraBytes += ((a.length * 3 + 7) & ~7);
       }
     }
     const wantHeadroom = fe.retEnum !== null ? 4194304 : 65536;
@@ -4024,6 +4178,35 @@ class Runtime {
           wbSbCount++;
           break;
         }
+        case 12: {
+          const slen = a.length;
+          if (slen === 0) {
+            wasmArgs[ai++] = 0;
+            wasmArgs[ai++] = 0;
+          } else {
+            const ptr = cur;
+            let ascii = slen <= 256;
+            if (ascii) {
+              for (let j = 0; j < slen; j++) {
+                const ch = a.charCodeAt(j);
+                if (ch >= 0x80) { ascii = false; break; }
+                u8[ptr + j] = ch;
+              }
+            }
+            if (ascii) {
+              cur = (ptr + slen + 7) & ~7;
+              wasmArgs[ai++] = ptr;
+              wasmArgs[ai++] = slen;
+            } else {
+              const enc = utf8Encoder.encode(a);
+              u8.set(enc, ptr);
+              cur = (ptr + enc.length + 7) & ~7;
+              wasmArgs[ai++] = ptr;
+              wasmArgs[ai++] = enc.length;
+            }
+          }
+          break;
+        }
       }
     }
     const arenaPtr = (cur + 7) & ~7;
@@ -4131,8 +4314,53 @@ class Runtime {
       case "B": return raw !== 0;
       case "R": return makeRune(raw);
       case "U": return unit;
+      case "S": {
+        const sLen = wi32[4] >>> 0;
+        if (sLen === 0) return "";
+        const sPtr = raw >>> 0;
+        if (sPtr < this.fastInitBase || sPtr + sLen > this.fastBuf.byteLength) {
+          throw new Error("Keel WASM string return out of memory bounds");
+        }
+        return decodeWasmUtf8(wu8, sPtr, sLen);
+      }
       default: return FAST_DEOPT_SENTINEL;
     }
+  }
+
+  callFastC1YJ(fe, obj, depth) {
+    if (this.fastActive || !this.fastReady || this.fastBuf !== this.memory.buffer || this.fastBase + 65600 > this.fastEnd) {
+      return FAST_DEOPT_SENTINEL;
+    }
+    if (!obj || obj.k !== "class" || obj.owner !== fe.c1Owner) return FAST_DEOPT_SENTINEL;
+    const vals = obj.vals;
+    if (vals.length !== 2) return FAST_DEOPT_SENTINEL;
+    const b0 = vals[0], v1 = vals[1];
+    if (!b0 || b0.k !== "bytes" || b0._wPtr === 0 || b0._wRt !== this || typeof v1 !== "bigint") {
+      return FAST_DEOPT_SENTINEL;
+    }
+    const fcur = this.fastBase, fi32 = this.fastI32, fi64 = this.fastI64, o32 = fcur >> 2;
+    fi32[o32] = b0._wPtr;
+    fi32[o32 + 1] = b0.data.length;
+    fi64[(fcur + 8) >> 3] = v1;
+    fi32[7] = 0;
+    this.fastActive = true;
+    let fraw;
+    try { fraw = fe.fn(fcur, depth, fcur + 16, this.fastEnd); }
+    finally { this.fastActive = false; }
+    if (fi32[7] !== 0) {
+      fi32[7] = 0;
+      return FAST_DEOPT_SENTINEL;
+    }
+    if (fe.mutates) vals[1] = fi64[(fcur + 8) >> 3];
+    if (fe.ret === "U") return unit;
+    if (fe.ret === "J") return fraw;
+    const sLen = fi32[4] >>> 0;
+    if (sLen === 0) return "";
+    const sPtr = fraw >>> 0;
+    if (sPtr < this.fastInitBase || sPtr + sLen > this.fastBuf.byteLength) {
+      throw new Error("Keel WASM string return out of memory bounds");
+    }
+    return decodeWasmUtf8(this.fastU8, sPtr, sLen);
   }
 
   tryCallFastFromSlots(fe, slots, sargs, offset, nargs, depth) {
@@ -4511,6 +4739,7 @@ class Runtime {
               }
               case OP_BR_LE_K: pc = slots[a0] <= big[p >> 2] ? d : a1; continue;
               case OP_BR_LT_K: pc = slots[a0] < big[p >> 2] ? d : a1; continue;
+              case OP_BR_GT_K: pc = slots[a0] > big[p >> 2] ? d : a1; continue;
               case OP_BR_EQ_K: pc = slots[a0] === big[p >> 2] ? d : a1; continue;
               case OP_BR_EQ_K_EDGE: {
                 const eb = aux[p >> 2];
@@ -4524,8 +4753,23 @@ class Runtime {
                 continue;
               }
               case OP_BR_LT: {
-                const ts = aux[p >> 2];
-                pc = slots[a0] < slots[a1] ? ts[0] : ts[1];
+                const ts = aux[p >> 2], va = slots[a0], vb = slots[a1];
+                const lt = (typeof va === "bigint" && typeof vb === "bigint") || (typeof va === "number" && typeof vb === "number")
+                  ? va < vb : binary(sites[p >> 2].at, "<", va, vb);
+                pc = lt ? ts[0] : ts[1];
+                continue;
+              }
+              case OP_BR_LT_EDGE: {
+                const ts = aux[p >> 2], va = slots[a0], vb = slots[a1];
+                const lt = (typeof va === "bigint" && typeof vb === "bigint") || (typeof va === "number" && typeof vb === "number")
+                  ? va < vb : binary(sites[p >> 2].at, "<", va, vb);
+                if (lt) {
+                  if (ts[2] >= 0) applyEdge(slots, edges, ts[2], edgeTmp);
+                  pc = ts[0];
+                } else {
+                  if (ts[3] >= 0) applyEdge(slots, edges, ts[3], edgeTmp);
+                  pc = ts[1];
+                }
                 continue;
               }
               case OP_BR_TAG: pc = slots[a0].tag === aux[p >> 2] ? d : a1; continue;
@@ -4596,6 +4840,96 @@ class Runtime {
                 slots[d] = r; continue;
               }
               case OP_BIN_EQ_K: slots[d] = slots[a0] === big[p >> 2]; continue;
+              case OP_BIN_NE_K: slots[d] = slots[a0] !== big[p >> 2]; continue;
+              case OP_BIN_LT_K: slots[d] = slots[a0] < big[p >> 2]; continue;
+              case OP_BIN_LE_K: slots[d] = slots[a0] <= big[p >> 2]; continue;
+              case OP_BIN_GT_K: slots[d] = slots[a0] > big[p >> 2]; continue;
+              case OP_BIN_GE_K: slots[d] = slots[a0] >= big[p >> 2]; continue;
+              case OP_BIN_LT: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va < vb : binary(sites[p >> 2].at, "<", va, vb); continue; }
+              case OP_BIN_LE: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va <= vb : binary(sites[p >> 2].at, "<=", va, vb); continue; }
+              case OP_BIN_GT: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va > vb : binary(sites[p >> 2].at, ">", va, vb); continue; }
+              case OP_BIN_GE: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va >= vb : binary(sites[p >> 2].at, ">=", va, vb); continue; }
+              case OP_BIN_BIT_AND: slots[d] = slots[a0] & slots[a1]; continue;
+              case OP_BIN_BIT_OR: slots[d] = slots[a0] | slots[a1]; continue;
+              case OP_BIN_BIT_XOR: slots[d] = slots[a0] ^ slots[a1]; continue;
+              case OP_BIN_BIT_AND_K: slots[d] = slots[a0] & big[p >> 2]; continue;
+              case OP_BIN_BIT_XOR_K: slots[d] = slots[a0] ^ big[p >> 2]; continue;
+              case OP_VARIANT_1: { const vi = aux[p >> 2]; slots[d] = new Variant(vi.owner, vi.tag, 1, slots[a0], undefined, undefined, null); continue; }
+              case OP_VARIANT_2: { const vi = aux[p >> 2]; slots[d] = new Variant(vi.owner, vi.tag, 2, slots[a0], slots[a1], undefined, null); continue; }
+              case OP_VARIANT_3: { const vi = aux[p >> 2]; slots[d] = new Variant(vi.owner, vi.tag, 3, slots[a0], slots[a1], slots[vi.a2], null); continue; }
+              case OP_BUILDER_NEW: {
+                const site = sites[p >> 2];
+                slots[d] = { k: "builder", value: (site.argc > 0 ? slots[a0] : undefined) ?? (site.aux === "Bytes" ? newByteBuilder() : newCollection(site.aux)) };
+                continue;
+              }
+              case OP_BUILDER_FREEZE: {
+                const ba = slots[a0], bv = contents(ba);
+                ba.value = undefined;
+                slots[d] = bv.k === "byte_builder" ? freezeByteBuilder(bv) : bv;
+                continue;
+              }
+              case OP_STR_BYTES: slots[d] = stringToBytesFast(slots[a0]); continue;
+              case OP_STR_TO_STRING: slots[d] = bytesToStringFast(contents(slots[a0]).data); continue;
+              case OP_SHOW_SCALAR: {
+                const sv = slots[a0];
+                slots[d] = typeof sv === "bigint" ? sv.toString() : scalarString(sv);
+                continue;
+              }
+              case OP_COLL_NEW: slots[d] = newCollection(sites[p >> 2].ty); continue;
+              case OP_COLL_LEN: slots[d] = BigInt(length(contents(slots[a0]))); continue;
+              case OP_CLOSURE_MAKE: {
+                const site = sites[p >> 2], sargs = site.args, n = site.argc, caps = new Array(n);
+                for (let i = 0; i < n; i++) caps[i] = slots[sargs[i]];
+                slots[d] = closure(site.imm, caps);
+                continue;
+              }
+              case OP_LIST_MAKE: {
+                const site = sites[p >> 2], sargs = site.args, n = site.argc, items = new Array(n);
+                for (let i = 0; i < n; i++) items[i] = slots[sargs[i]];
+                slots[d] = list(items);
+                continue;
+              }
+              case OP_EVIDENCE_MAKE: {
+                const site = sites[p >> 2], sargs = site.args, n = site.argc, deps = new Array(n);
+                for (let i = 0; i < n; i++) deps[i] = slots[sargs[i]];
+                slots[d] = { k: "evidence", name: site.imm, deps };
+                continue;
+              }
+              case OP_CALL_WITNESS: {
+                const site = sites[p >> 2];
+                if (site.imm === "show" && !this.functions.has(slots[a0].name + ".show")) {
+                  slots[d] = scalarString(slots[a1]);
+                  continue;
+                }
+                cur.pc = pc;
+                this.vmSp = sp + 1;
+                slots[d] = this.execSlowSyncOp(op, site, slots, a0, a1, big[p >> 2], depth);
+                continue;
+              }
+              case OP_COLL_SYNC: {
+                const site = sites[p >> 2], sop = site.imm;
+                if (sop === "entries") {
+                  const ord = contents(slots[a0]).ordered;
+                  const out = new Array(ord.size);
+                  let ei = 0;
+                  for (const e of ord) out[ei++] = { k: "tuple", items: [e.key, e.item] };
+                  slots[d] = { k: "list", items: out };
+                  continue;
+                }
+                if (sop === "snapshot") {
+                  const v = contents(slots[a0]);
+                  slots[d] = v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
+                  continue;
+                }
+                if (sop === "join") {
+                  slots[d] = contents(slots[a0]).items.join(slots[a1]);
+                  continue;
+                }
+                cur.pc = pc;
+                this.vmSp = sp + 1;
+                slots[d] = this.execSlowSyncOp(op, site, slots, a0, a1, big[p >> 2], depth);
+                continue;
+              }
               case OP_INT_WRAP_ADD_K: slots[d] = BigInt.asIntN(64, slots[a0] + big[p >> 2]); continue;
               case OP_INT_WRAP_MUL_K: slots[d] = BigInt.asIntN(64, slots[a0] * big[p >> 2]); continue;
               case OP_INT_WRAP_ADD: slots[d] = BigInt.asIntN(64, slots[a0] + slots[a1]); continue;
@@ -4725,6 +5059,11 @@ class Runtime {
                 continue;
               }
               case OP_STR_RUNE_LEN: slots[d] = BigInt(countRunes(slots[a0])); continue;
+            case OP_SHOW_SCALAR: {
+              const sv = slots[a0];
+              slots[d] = typeof sv === "bigint" ? sv.toString() : scalarString(sv);
+              continue;
+            }
 
               case OP_CALL_DIRECT_VM: {
                 const ci = vcall[p >> 2];
@@ -4775,11 +5114,21 @@ class Runtime {
                 const nextDepth = depth + 1;
                 if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
                 const callee = site.aux;
+                const fe = callee.fastExec;
                 if (maxDepth > 260 && nextDepth < 256) {
-                  const fastRes = this.tryCallFastFromSlots(callee.fastExec, slots, site.args, 0, site.argc, nextDepth);
+                  const fastRes = fe.isFastC1YJ
+                    ? this.callFastC1YJ(fe, slots[a0], nextDepth)
+                    : this.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
                   if (fastRes !== FAST_DEOPT_SENTINEL) {
                     slots[d] = fastRes;
                     continue;
+                  }
+                  if (fe.isFastC1YJ) {
+                    const fastRes2 = this.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
+                    if (fastRes2 !== FAST_DEOPT_SENTINEL) {
+                      slots[d] = fastRes2;
+                      continue;
+                    }
                   }
                 }
                 cur.pc = pc;
@@ -4792,8 +5141,12 @@ class Runtime {
               case OP_CALL_INDIRECT: {
                 const site = sites[p >> 2];
                 const va = slots[a0];
-                const callee = this.functions.get(va.name);
-                if (!callee) diagnostic("E_RUNTIME", "unknown function " + va.name, "call", site.at);
+                let callee = va._fn;
+                if (callee === undefined) {
+                  callee = this.functions.get(va.name);
+                  if (!callee) diagnostic("E_RUNTIME", "unknown function " + va.name, "call", site.at);
+                  va._fn = callee;
+                }
                 const nextDepth = depth + 1;
                 if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
                 const caps = va.captures, capLen = caps.length, restLen = site.argc - 1, total = capLen + restLen;
@@ -4945,6 +5298,7 @@ class Runtime {
             }
             case OP_BR_LE_K: pc = slots[a0] <= big[p >> 2] ? d : a1; continue;
             case OP_BR_LT_K: pc = slots[a0] < big[p >> 2] ? d : a1; continue;
+            case OP_BR_GT_K: pc = slots[a0] > big[p >> 2] ? d : a1; continue;
             case OP_BR_EQ_K: pc = slots[a0] === big[p >> 2] ? d : a1; continue;
             case OP_BR_EQ_K_EDGE: {
               const eb = aux[p >> 2];
@@ -4958,8 +5312,23 @@ class Runtime {
               continue;
             }
             case OP_BR_LT: {
-              const ts = aux[p >> 2];
-              pc = slots[a0] < slots[a1] ? ts[0] : ts[1];
+              const ts = aux[p >> 2], va = slots[a0], vb = slots[a1];
+              const lt = (typeof va === "bigint" && typeof vb === "bigint") || (typeof va === "number" && typeof vb === "number")
+                ? va < vb : binary(sites[p >> 2].at, "<", va, vb);
+              pc = lt ? ts[0] : ts[1];
+              continue;
+            }
+            case OP_BR_LT_EDGE: {
+              const ts = aux[p >> 2], va = slots[a0], vb = slots[a1];
+              const lt = (typeof va === "bigint" && typeof vb === "bigint") || (typeof va === "number" && typeof vb === "number")
+                ? va < vb : binary(sites[p >> 2].at, "<", va, vb);
+              if (lt) {
+                if (ts[2] >= 0) applyEdge(slots, edges, ts[2], edgeTmp);
+                pc = ts[0];
+              } else {
+                if (ts[3] >= 0) applyEdge(slots, edges, ts[3], edgeTmp);
+                pc = ts[1];
+              }
               continue;
             }
             case OP_BR_TAG: pc = slots[a0].tag === aux[p >> 2] ? d : a1; continue;
@@ -5018,6 +5387,11 @@ class Runtime {
             case OP_INT_WRAP_SUB_K: slots[d] = BigInt.asIntN(64, slots[a0] - big[p >> 2]); continue;
             case OP_INT_WRAP_MUL_K: slots[d] = BigInt.asIntN(64, slots[a0] * big[p >> 2]); continue;
             case OP_STR_RUNE_LEN: slots[d] = BigInt(countRunes(slots[a0])); continue;
+            case OP_SHOW_SCALAR: {
+              const sv = slots[a0];
+              slots[d] = typeof sv === "bigint" ? sv.toString() : scalarString(sv);
+              continue;
+            }
             case OP_COLL_PUSH_BYTE_K: {
               const va = slots[a0];
               const v = va.k === "builder" ? va.value : contents(va);
