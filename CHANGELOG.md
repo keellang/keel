@@ -2,6 +2,31 @@
 
 All notable changes to Keel (Core language, self-hosted compiler, runtime, and bundled `std`) are documented in this file.
 
+## [1.3.0] - 2026-12-24
+
+Minor feature & performance release (`keel 1.3.0`, bundled `std 1.3.0`) delivering the **Wave 5 cross-target compiler & runtime optimizer (`INV-087`)** plus **Phase 1 & Phase 2 zero-seed-churn build, cache, test, and CI acceleration**, while preserving Native ABI v2, `KMI1`, `Wasm_abi v3`, `keel_gc_core.{h,c}`, `keel_rt.h`, and all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
+
+### Performance & Optimizer (`INV-087`, PRs `#44`–`#50`)
+- **Shared SSA IR Pipeline (PRs `#46`, `#49`, `#50`)**:
+  - Added `/ Mut` local optimization (`compiler/ir/ir_opt_mut.keel`), safe dominator LICM (`compiler/ir/ir_licm.keel`), canonical induction-variable `wrapping_add` & immutable `InBoundsHint` analysis (`compiler/ir/ir_ranges.keel`), and unbounded inductive SMT validation (`compiler/ir/ir_smt_induct.keel`).
+  - Added scoped closure/helper inlining + scalar cell promotion (`compiler/ir/ir_inline.keel`) with cross-target managed-backend regression guards (`1d2b1d5`), and `Tuple`/`Option`/`List` `get`/`pop` SROA (`compiler/ir/ir_sroa.keel`).
+- **Native LLVM & Tier 1 Runtime (PR `#48`, `keel-obj-v15`, refreshed 3-OS seeds `11e422a`)**:
+  - Added constant tables (`compiler/llvm/llvm_const_tbl.keel`), dense switch-to-select, preflight `/ Mut` `fastcc` (`compiler/llvm/llvm_fast_mut.keel`), immortal string constants, `push_int_str`, cold panic/deopt attributes, and `alwaysinline_ir_limit = 90`.
+  - Added wait-token/node freelists, QPC/high-resolution timer paths, empty-nursery `par_map` guard, and scalar `par_map` workers across `runtime/native/{keel_ops,keel_sched,keel_reactor,keel_gc}.c`.
+  - Benchmark geomean across all 11 workloads (`keellang/keel-benchmarks` Wave 5, `174/174 OK`, 0 parity mismatches): **Keel Native `1.212×` vs Wave 4** (`1.265×` `C Clang -O3`, `01_scalar_hash`: `23.32 → 7.79 ms`, `08_cpu_parallel_simd`: `0.57 → 0.31 ms`).
+- **CLR, WASM & JVM Backends (PRs `#44`, `#45`, `#47`)**:
+  - **CLR (`clr_w5_opt.keel`, `KeelClrRt.cs`)**: cross-call `FastListI64`, dominator BCE/overflow proofs, direct enum tag switch, and zero-`ContinueWith` async I/O (`1.036×` vs Wave 4, `1.306×` `.NET 11 JIT`).
+  - **WASM (`wasm_w5_opt.keel`, `keel_wasm_host.mjs`)**: loop outlining, pure diamond select, UTF-8/String Layer B, and specialized array loops under strict `Wasm_abi v3` (`1.081×` vs Wave 4, `1.642×` `Node V8 JS`; `05_nbody_f64`: `87.90 → 35.84 ms`).
+  - **JVM (`jvm_w5_opt.keel`, `KeelRt.java`)**: const table flattening, inline mux, hoisted primitive lists, `parMapI64`/`parMapF64`, and timer heap (`0.999×` vs Wave 4, `2.703×` `Java 25 HotSpot JIT`).
+
+### Build, Cache, Test & CI Acceleration (PRs `#43`, `#51`, `#52`)
+- **Phase 1 (`QW-1`..`QW-7`, PR `#43`)**: Fused single-body seed `verify()` with `CHECK_CRC64` and bidirectional `runtime_snapshot` drift checks, Stage 1 `-O0` bootstrap default, parallel 3-target XZ seed compression, batched Windows `keel test` launcher with `@$rsp` quoting, skipped redundant Windows `.ArchHost` `clang -dumpmachine`, suppressed discarded EUF SAT `(get-model)`, added `proofs.yml` `.vo` cache, enforced all 34 unique FV-4 diff fixtures, and enabled Linux `ld.lld` + 100% CI core cap.
+- **Phase 2A (`ARCH-2` + `ARCH-5`, PR `#51`)**: Added deterministic LPT byte-balanced parallel sharded LLVM IR compilation inside `bootstrap/bootstrap.py` (`--no-shard` / `--shards N`) preserving monolithic `seed-*.ll.xz` and `stage2.ll == stage3.ll` fixed-point convergence, plus verified cross-workflow Linux Stage 2 artifact reuse (`scripts/fetch_ci_stage2.py`, `checkout_tree_sha` pinning, hardened ZIP extraction) and `check_runtime_snapshot_drift` for external `--keel` in `proofs/fv4/run_diff.py`.
+- **Phase 2B (`ARCH-1` + `ARCH-3`, PR `#52`)**:
+  - Upgraded `KSIG1` → `KSIG2` (`keel-ksig-v2`) serializing minimal `CapDecls` and full `CallGraph` so witness-call modules hit cache without double-typechecking.
+  - Added single-copy `bc.put_obj` (`atomic_rename_keep_src`) and an early keyed `bin_ref` fast-path (`KEEL_BIN_REF_V1`, bypassed under `--verify-cache`), cutting warm `compiler/` rebuilds from `38.79s` to `3.61s` (`10.75×`) and cold builds from `272.76s` to `155.41s` (`1.75×`) on Windows 16T.
+  - Added cached `.ksig` per-file tests and unified single-binary `keel test` (strictly separating unit vs integration graphs with automatic per-file fallback), cutting Linux 4-vCPU CI `test_self_hosted.py` wall time from `404.91s` to `213.23s` (`1.90×`).
+
 ## [1.2.1] - 2026-12-24
 
 Patch release (`keel 1.2.1`, bundled `std 1.2.1`) preserving Native ABI v2, `KMI1`, `Wasm_abi v3`, `runtime/native/`, and all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
