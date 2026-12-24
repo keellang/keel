@@ -637,6 +637,12 @@ public final class KeelRt {
             if (kind == KIND_F64) { f64[idx] = v; return; }
             boxed().set(idx, new KFloat(Double.doubleToRawLongBits(v)));
         }
+        public boolean popDiscard() {
+            if (size() == 0) return false;
+            if (kind == KIND_OBJ) items.remove(items.size() - 1);
+            else --len;
+            return true;
+        }
         Object popObj() {
             if (kind == KIND_OBJ) return items.isEmpty() ? null : items.remove(items.size() - 1);
             if (len == 0) return null;
@@ -672,7 +678,8 @@ public final class KeelRt {
         }
     }
     static final class KTable {
-        final ArrayList<KEntry> ordered;
+        ArrayList<KEntry> ordered;
+        private boolean shared;
         KEntry[] buckets;
         KTable() {
             this.ordered = new ArrayList<KEntry>(4);
@@ -688,16 +695,35 @@ public final class KeelRt {
         private static int bucketIdx(long h, int mask) {
             return ((int) (h ^ (h >>> 32))) & mask;
         }
-        KTable copy() {
-            int n = ordered.size();
-            KTable out = new KTable(n);
-            for (int i = 0; i < n; i++) {
-                KEntry e = ordered.get(i);
+        private KTable(KTable src) {
+            ordered = src.ordered;
+            buckets = src.buckets;
+            shared = true;
+        }
+        KTable snapshot() {
+            shared = true;
+            return new KTable(this);
+        }
+        // Resizing rewires bucket chains. Detach the entries too, retaining the
+        // identity of the target within the new table without rehashing keys.
+        private KEntry writable(KEntry target) {
+            if (!shared) return target;
+            KTable out = new KTable(ordered.size());
+            KEntry replacement = null;
+            for (KEntry e : ordered) {
                 out.add(e.hash, e.key, e.item);
+                if (e == target) replacement = out.ordered.get(out.ordered.size() - 1);
             }
-            return out;
+            ordered = out.ordered;
+            buckets = out.buckets;
+            shared = false;
+            return replacement;
+        }
+        void replace(KEntry e, Object value) {
+            writable(e).item = value;
         }
         void add(long h, Object k, Object v) {
+            if (shared) writable(null);
             if (buckets == null) {
                 buckets = new KEntry[8];
             } else if (ordered.size() >= buckets.length) {
@@ -719,6 +745,7 @@ public final class KeelRt {
             ordered.add(e);
         }
         void remove(KEntry e) {
+            e = writable(e);
             if (buckets != null) {
                 int slot = bucketIdx(e.hash, buckets.length - 1);
                 KEntry prev = null;
@@ -810,8 +837,45 @@ public final class KeelRt {
         }
     }
     static final class KGuard { final KMutex mutex; KGuard(KMutex m) { this.mutex = m; } }
+    static final class LongRing {
+        private long[] data = new long[8];
+        private int head;
+        private int size;
+
+        void add(long v) {
+            if (size == data.length) {
+                long[] next = new long[size << 1];
+                System.arraycopy(data, head, next, 0, size - head);
+                System.arraycopy(data, 0, next, size - head, head);
+                head = 0;
+                data = next;
+            }
+            data[(head + size) & (data.length - 1)] = v;
+            size++;
+        }
+        long poll() {
+            long v = data[head];
+            head = (head + 1) & (data.length - 1);
+            size--;
+            return v;
+        }
+    }
     static final class KChannel {
-        final ArrayDeque<Object> msgs = new ArrayDeque<Object>();
+        static final Object NULL_MSG = new Object();
+        LongRing longs;
+        ArrayDeque<Object> msgs;
+
+        void send(Object val) {
+            if (msgs == null && val instanceof Long) {
+                if (longs == null) longs = new LongRing();
+                longs.add((Long) val);
+                return;
+            }
+            // Once a heterogeneous value arrives, all later messages follow it.
+            // Any remaining primitive prefix drains first.
+            if (msgs == null) msgs = new ArrayDeque<Object>();
+            msgs.addLast(val == null ? NULL_MSG : val);
+        }
         final IntRing readers = new IntRing();
         boolean closed;
     }
@@ -2359,17 +2423,22 @@ public final class KeelRt {
         if (!ch.readers.isEmpty()) {
             int reader = ch.readers.pollFirst();
             Fiber rf = rt.getFiber(reader);
-            rf.wokenVal = some(val);
+            rf.wokenVal = val instanceof Long ? someI64((Long) val) : some(val);
             rf.status = Fiber.WOKEN;
             rt.enqueue(reader);
         } else {
-            ch.msgs.addLast(val);
+            ch.send(val);
         }
         return handOk(rt, f, dst, nextPc, spanId, UNIT);
     }
     public static int channelRecv(KeelRt rt, Frame f, Object chObj, int dst, int nextPc, int spanId) {
         KChannel ch = (KChannel) chObj;
-        if (!ch.msgs.isEmpty()) return handOk(rt, f, dst, nextPc, spanId, some(ch.msgs.pollFirst()));
+        if (ch.longs != null && ch.longs.size != 0)
+            return handOk(rt, f, dst, nextPc, spanId, someI64(ch.longs.poll()));
+        if (ch.msgs != null && !ch.msgs.isEmpty()) {
+            Object mv = ch.msgs.pollFirst();
+            return handOk(rt, f, dst, nextPc, spanId, some(mv == KChannel.NULL_MSG ? null : mv));
+        }
         if (ch.closed) return handOk(rt, f, dst, nextPc, spanId, OPT_NONE);
         ch.readers.addLast(rt.currentFiber);
         Fiber cf = rt.getFiber(rt.currentFiber);
@@ -2500,13 +2569,14 @@ public final class KeelRt {
     private static int parMapI64(KeelRt rt, Frame f, KList list, int slot, int depth, int dst, int nextPc, int spanId) {
         int n = list.len;
         long[] in = list.i64;
-        long[] out = new long[n];
+        KList result = KList.newI64(n);
+        long[] out = result.i64;
         Dispatch disp = rt.dispatch;
-        int procs = Runtime.getRuntime().availableProcessors();
+        // The callback may already be a scalarized SIMD kernel. Amortize
+        // isolated worker state and submissions across a useful grain.
+        int chunks = Math.min(ForkJoinPool.getCommonPoolParallelism() + 1, n / 32);
         KFailure firstErr = null;
-        if (n >= 16 && procs > 1) {
-            int chunks = Math.min(procs, n / 4);
-            if (chunks < 2) chunks = 2;
+        if (chunks > 1) {
             ForkJoinPool pool = ForkJoinPool.commonPool();
             @SuppressWarnings("unchecked")
             ForkJoinTask<KFailure>[] tasks = (ForkJoinTask<KFailure>[]) new ForkJoinTask<?>[chunks - 1];
@@ -2529,7 +2599,8 @@ public final class KeelRt {
             firstErr = runParI64Chunk(new KeelRt(rt), disp, slot, in, out, 0, n, depth);
         }
         if (firstErr != null) return handErr(rt, f, dst, nextPc, spanId, firstErr);
-        return handOk(rt, f, dst, nextPc, spanId, listMakeI64(out));
+        result.len = n;
+        return handOk(rt, f, dst, nextPc, spanId, result);
     }
     private static KFailure runParF64Chunk(KeelRt worker, Dispatch disp, int slot, double[] in, double[] out, int start, int end, int depth) {
         for (int i = start; i < end; i++) {
@@ -3529,6 +3600,9 @@ public final class KeelRt {
         if ("empty".equals(op)) return EMPTY_KBYTES;
         if ("show".equals(op)) return scalarString(args[0]);
         Object recv = unwrapContents(args[0]);
+        if ("__utf8_view".equals(op)) return utf8View(recv);
+        if ("__utf8_len".equals(op)) return Long.valueOf(utf8Len(recv));
+        if ("__utf8_at".equals(op)) return Long.valueOf(utf8At(recv, (Long) args[1], spanId));
         if ("from_string".equals(op) || "bytes".equals(op)) {
             byte[] bs = KeelIo.encodeUtf8((String) recv);
             return new KBytes(bs, 0, bs.length);
@@ -3599,6 +3673,14 @@ public final class KeelRt {
     private Object collectionMember(int spanId, int depth, String op, Object[] args) {
         if (args.length == 0) return stringOp(spanId, op, args);
         Object rawRecv = args[0];
+        if ("__pop_discard".equals(op)) {
+            mutListPopDiscard(rawRecv);
+            return UNIT;
+        }
+        if ("__insert_discard".equals(op)) {
+            mapInsertDiscard(this, depth, spanId, rawRecv, args[1], args[2]);
+            return UNIT;
+        }
         Object recv = unwrapContents(rawRecv);
         if ("len".equals(op)) return Long.valueOf((long) colLen(recv));
         if (recv instanceof KList) {
@@ -3635,7 +3717,7 @@ public final class KeelRt {
         }
         if (recv instanceof KSet) {
             KTable t = ((KSet) recv).table;
-            if ("snapshot".equals(op)) return new KSet(t.copy());
+            if ("snapshot".equals(op)) return new KSet(t.snapshot());
             return tableOp(spanId, depth, rawRecv, t, false, op, args);
         }
         if (recv instanceof KMap) {
@@ -3648,7 +3730,7 @@ public final class KeelRt {
                 }
                 return new KList(out);
             }
-            if ("snapshot".equals(op)) return new KMap(t.copy());
+            if ("snapshot".equals(op)) return new KMap(t.snapshot());
             return tableOp(spanId, depth, rawRecv, t, true, op, args);
         }
         return stringOp(spanId, op, args);
@@ -3741,13 +3823,13 @@ public final class KeelRt {
         long h = hashValue(spanId, depth, FNV_OFFSET, key);
         KEntry found = tableLookup(spanId, depth, t, h, key);
         boolean present = found != null;
-        Object prev = present ? some(found.item) : none();
+        Object prev = isMap && present ? some(found.item) : none();
         if ("get".equals(op)) return prev;
         if ("contains".equals(op)) return Boolean.valueOf(present);
         if ("insert".equals(op)) {
             if (isMap) {
                 if (!present) t.add(h, key, args[2]);
-                else found.item = args[2];
+                else t.replace(found, args[2]);
                 bumpVersion(rawRecv);
                 return prev;
             }
@@ -4613,6 +4695,9 @@ public final class KeelRt {
         if (recv instanceof KMutable) { mutListAddObj(recv, val); return; }
         unwrapListBuilder(recv).pushObj(val);
     }
+    public static void mutListPopDiscard(Object recv) {
+        if (((KList) unwrapContents(recv)).popDiscard()) bumpVersion(recv);
+    }
     public static Object mutListPopObj(Object recv) {
         Object inner = unwrapContents(recv);
         KList l = (KList) inner;
@@ -4928,6 +5013,60 @@ public final class KeelRt {
     }
 
     public static Object strEmptyBytes() { return EMPTY_KBYTES; }
+    // Non-escaping reads use the original String for ASCII. For multibyte
+    // strings, cache the current code point's position for linear scans.
+    static final class Utf8View {
+        final String text;
+        final int length;
+        byte[] cachedBytes;
+        int bytePos;
+        int charPos;
+
+        Utf8View(String text, int length) {
+            this.text = text;
+            this.length = length;
+        }
+        long at(long index, int spanId) {
+            if (index < 0 || index >= length) panicOob(spanId);
+            if (cachedBytes != null) return cachedBytes[(int) index] & 255L;
+            if (index < bytePos) {
+                cachedBytes = KeelIo.encodeUtf8(text);
+                return cachedBytes[(int) index] & 255L;
+            }
+            while (true) {
+                int cp = text.codePointAt(charPos);
+                int width = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+                int offset = (int) index - bytePos;
+                if (offset < width) {
+                    if (width == 1) return cp;
+                    if (offset == 0) return (0xff << (8 - width) & 255) | (cp >>> (6 * (width - 1)));
+                    return 0x80 | ((cp >>> (6 * (width - offset - 1))) & 63);
+                }
+                bytePos += width;
+                charPos += Character.charCount(cp);
+            }
+        }
+    }
+    public static Object utf8View(Object source) {
+        String s = (String) unwrapContents(source);
+        int n = utf8ByteLen(s);
+        if (n < 0) return strToBytes(s); // preserve the encoder's malformed UTF-16 policy
+        return n == s.length() ? s : new Utf8View(s, n);
+    }
+    public static long utf8Len(Object view) {
+        if (view instanceof String) return ((String) view).length();
+        if (view instanceof Utf8View) return ((Utf8View) view).length;
+        return ((KBytes) view).len;
+    }
+    public static long utf8At(Object view, long index, int spanId) {
+        if (view instanceof String) {
+            String s = (String) view;
+            if (index < 0 || index >= s.length()) panicOob(spanId);
+            return s.charAt((int) index);
+        }
+        if (view instanceof Utf8View) return ((Utf8View) view).at(index, spanId);
+        return ((KBytes) view).getU8(index, spanId);
+    }
     public static Object strToBytes(Object sObj) {
         String s = (String) unwrapContents(sObj);
         int n = s.length();
@@ -5016,8 +5155,8 @@ public final class KeelRt {
     public static Object colSnapshot(Object recv) {
         Object c = unwrapContents(recv);
         if (c instanceof KList) return ((KList) c).copy();
-        if (c instanceof KSet) return new KSet(((KSet) c).table.copy());
-        return new KMap(((KMap) c).table.copy());
+        if (c instanceof KSet) return new KSet(((KSet) c).table.snapshot());
+        return new KMap(((KMap) c).table.snapshot());
     }
     public static Object mapEntries(Object recv) {
         KTable t = ((KMap) unwrapContents(recv)).table;
@@ -5030,12 +5169,18 @@ public final class KeelRt {
         return new KList(out);
     }
     public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
+        return mapInsert(rt, depth, spanId, rawRecv, key, val, true);
+    }
+    public static void mapInsertDiscard(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
+        mapInsert(rt, depth, spanId, rawRecv, key, val, false);
+    }
+    private static Object mapInsert(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val, boolean used) {
         KTable t = ((KMap) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
         KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        Object prev = found != null ? some(found.item) : OPT_NONE;
+        Object prev = used && found != null ? some(found.item) : OPT_NONE;
         if (found == null) t.add(h, key, val);
-        else found.item = val;
+        else t.replace(found, val);
         bumpVersion(rawRecv);
         return prev;
     }
