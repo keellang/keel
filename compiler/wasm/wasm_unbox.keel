@@ -9,6 +9,7 @@ import module wasm.wasm_unbox_simd as usimd
 import module wasm.wasm_unbox_cfg as ucfg
 import module wasm.wasm_unbox_enum as uenum
 import module wasm.wasm_unbox_buf as ubuf
+import module wasm.wasm_w5_opt as w5
 
 // Wave 2 + Wave 3 WASM Layer B (INV-075, INV-079): compiles eligible pure and
 // non-Async / Mut functions into native WebAssembly 1.0 machine code appended to
@@ -32,6 +33,7 @@ pub enum ParamKind {
   PR,
   PU,
   PBytes,
+  PString,
   PListI64,
   PListF64,
   PListClass(sname: String, field_spec: String, field_offsets: Map[String, Int], field_is_f64: Map[String, Bool], stride: Int),
@@ -48,6 +50,7 @@ pub enum RetKind {
   RB,
   RR,
   RU,
+  RString,
   RTupleJJ,
   REnum(ename: String, spec: String)
 }
@@ -134,40 +137,24 @@ fn is_host_callable(pks: List[ParamKind], rk: RetKind) -> Bool / {} {
 }
 
 fn returns_enum(r: RetKind) -> Bool / {} = match r { .REnum(_, _) => true, _ => false }
+fn returns_str(r: RetKind) -> Bool / {} = match r { .RString => true, _ => false }
 
 fn ret_spec(r: RetKind) -> String / {} = match r {
-  .RJ => "J",
-  .RD => "D",
-  .RB => "B",
-  .RR => "R",
-  .RU => "U",
-  .RTupleJJ => "JJ",
-  .REnum(_, spec) => spec
+  .RJ => "J", .RD => "D", .RB => "B", .RR => "R", .RU => "U",
+  .RString => "S", .RTupleJJ => "JJ", .REnum(_, spec) => spec
 }
 
 fn param_spec(p: ParamKind) -> String / {} = match p {
-  .PJ => "J",
-  .PD => "D",
-  .PB => "B",
-  .PR => "R",
-  .PU => "U",
-  .PBytes => "Y",
-  .PListI64 => "LI",
-  .PListF64 => "LF",
+  .PJ => "J", .PD => "D", .PB => "B", .PR => "R", .PU => "U",
+  .PBytes => "Y", .PString => "S", .PListI64 => "LI", .PListF64 => "LF",
   .PListClass(sname, fspec, _, _, _) => "LC|${sname}|${fspec}",
-  .PMutListI64 => "MLI",
-  .PMutListF64 => "MLF",
-  .PEnum(_, spec) => spec,
-  .PClass(info) => info.spec,
-  .PScopedBytes => "SB"
+  .PMutListI64 => "MLI", .PMutListF64 => "MLF",
+  .PEnum(_, spec) => spec, .PClass(info) => info.spec, .PScopedBytes => "SB"
 }
 
 fn ret_kind_of(flat_enums: Map[String, uenum.EnumLayout], t: ir.IrTy) -> Option[RetKind] / {} = match t {
-  .TInt => .Some(.RJ),
-  .TFloat => .Some(.RD),
-  .TBool => .Some(.RB),
-  .TRune => .Some(.RR),
-  .TUnit => .Some(.RU),
+  .TInt => .Some(.RJ), .TFloat => .Some(.RD), .TBool => .Some(.RB), .TRune => .Some(.RR), .TUnit => .Some(.RU),
+  .TString => .Some(.RString),
   .TTuple(ts) if ts.len == 2 && ts[0] == ir.IrTy.TInt && ts[1] == ir.IrTy.TInt => .Some(.RTupleJJ),
   .TNominal(nm, args) if args.len == 0 => match flat_enums.get(nm) {
     .Some(el) => .Some(.REnum(nm, el.spec)),
@@ -219,6 +206,7 @@ fn param_kind_of(schemas: Map[String, ir.Schema], flat_enums: Map[String, uenum.
   .TRune => .Some(.PR),
   .TUnit => .Some(.PU),
   .TBytes => .Some(.PBytes),
+  .TString => .Some(.PString),
   .TList(.TInt) => .Some(.PListI64),
   .TList(.TFloat) => .Some(.PListF64),
   .TMutList(.TInt) => .Some(.PMutListI64),
@@ -441,6 +429,7 @@ fn check_func_body(
     let ssa = entry_params[pi].0
     let k = match pks[pi] {
       .PBytes => 1,
+      .PString => w5.kind_str,
       .PListI64 => 2,
       .PListF64 => 3,
       .PListClass(_, _, _, _, _) => 4,
@@ -543,7 +532,7 @@ fn check_func_body(
             let ok = op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" ||
               op == "wrapping_neg" || op == "wrapping_shl" || op == "wrapping_shr" ||
               op == "wrapping_ushr" || op == "to_float" || op == "to_bits" || op == "from_bits" ||
-              op == "__rotr64" || op == "__rotl64"
+              op == "__rotr64" || op == "__rotl64" || op == "__select"
             if !ok { return false }
             ignore(kinds.insert(ins.dst, 0))
           },
@@ -572,6 +561,13 @@ fn check_func_body(
               .None if pass == 0 => unit,
               _ => return false
             }
+          },
+          .BuilderNew if ins.args.len == 0 && ins.ty == ir.IrTy.TScopedMut(.TBytes) =>
+            ignore(kinds.insert(ins.dst, ubuf.kind_scoped_bytes)),
+          .BuilderFreeze if ins.args.len == 1 => match kinds.get(ins.args[0]) {
+            .Some(k) if k == ubuf.kind_scoped_bytes => ignore(kinds.insert(ins.dst, 1)),
+            .None if pass == 0 => unit,
+            _ => return false
           },
           .BuilderOp(op) => match kinds.get(ins.args[0]) {
             .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 =>
@@ -602,6 +598,8 @@ fn check_func_body(
             .Some(1) if op == "byte_at" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
             .Some(1) if op == "__bytes_at_off" && ins.args.len == 3 => ignore(kinds.insert(ins.dst, 0)),
             .Some(1) if op == "__bytes_u64_le" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(1) if op == "to_string" && ins.args.len == 1 => ignore(kinds.insert(ins.dst, w5.kind_ok_str)),
+            .Some(k) if k == w5.kind_str && op == "bytes" && ins.args.len == 1 => ignore(kinds.insert(ins.dst, 1)),
             .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
             .None if pass == 0 => unit,
             _ => return false
@@ -631,7 +629,9 @@ fn check_func_body(
                   let mut ai = 0
                   while ai < ftys.len {
                     let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
-                    let want = match uenum.enum_owner_of(ftys[ai], flat_enums) { .Some(_) => uenum.kind_enum, .None => 0 }
+                    let want = if ftys[ai] == ir.IrTy.TString { w5.kind_str }
+                      else if ftys[ai] == ir.IrTy.TBytes { 1 }
+                      else { match uenum.enum_owner_of(ftys[ai], flat_enums) { .Some(_) => uenum.kind_enum, .None => 0 } }
                     if ak != want { return false }
                     ai = ai + 1
                   }
@@ -646,6 +646,7 @@ fn check_func_body(
             if ins.args.len != 1 || ins.ty != ir.IrTy.TBool { return false }
             match kinds.get(ins.args[0]) {
               .Some(k) if (k == 16 || k == 17) && (tg == "Some" || tg == "None") => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == w5.kind_ok_str && (tg == "Ok" || tg == "Err") => ignore(kinds.insert(ins.dst, 0)),
               .Some(k) if k == uenum.kind_enum => {
                 let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
                 match uenum.enum_owner_of(at, flat_enums) {
@@ -665,8 +666,11 @@ fn check_func_body(
             match kinds.get(ins.args[0]) {
               .Some(16) if idx == 0 && ins.ty == ir.IrTy.TInt => ignore(kinds.insert(ins.dst, 0)),
               .Some(17) if idx == 0 && ins.ty == ir.IrTy.TFloat => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == w5.kind_ok_str && idx == 0 && ins.ty == ir.IrTy.TString => ignore(kinds.insert(ins.dst, w5.kind_str)),
               .Some(k) if k == uenum.kind_enum => {
                 if is_scalar_ir_ty(ins.ty) || ins.ty == ir.IrTy.TUnit { ignore(kinds.insert(ins.dst, 0)) }
+                else if ins.ty == ir.IrTy.TString { ignore(kinds.insert(ins.dst, w5.kind_str)) }
+                else if ins.ty == ir.IrTy.TBytes { ignore(kinds.insert(ins.dst, 1)) }
                 else {
                   match uenum.enum_owner_of(ins.ty, flat_enums) {
                     .Some(_) => ignore(kinds.insert(ins.dst, uenum.kind_enum)),
@@ -752,6 +756,7 @@ fn check_func_body(
                           let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
                           let param_ok = match cpks[ai] {
                             .PBytes => ak == 1,
+                            .PString => ak == w5.kind_str,
                             .PListI64 => ak == 2,
                             .PListF64 => ak == 3,
                             .PListClass(_, _, _, _, _) => ak == 4,
@@ -767,7 +772,7 @@ fn check_func_body(
                         }
                       }
                       let crk = match rks_map.get(tid) { .Some(r) => r, .None => .RU }
-                      let dst_k = match crk { .RTupleJJ => 18, .REnum(_, _) => uenum.kind_enum, _ => 0 }
+                      let dst_k = match crk { .RTupleJJ => 18, .RString => w5.kind_str, .REnum(_, _) => uenum.kind_enum, _ => 0 }
                       ignore(kinds.insert(ins.dst, dst_k))
                     },
                     _ => return false
@@ -790,7 +795,7 @@ fn check_func_body(
           },
           .Return(v) => {
             let vk = match kinds.get(v) { .Some(k) => k, .None => -1 }
-            let want_k = match rk { .RTupleJJ => 18, .REnum(_, _) => uenum.kind_enum, _ => 0 }
+            let want_k = match rk { .RTupleJJ => 18, .RString => w5.kind_str, .REnum(_, _) => uenum.kind_enum, _ => 0 }
             if vk != want_k { return false }
           },
           .TailSelf(xs) => {
@@ -813,6 +818,9 @@ fn check_func_body(
                 if tg != "Some" && tg != "None" { return false }
                 ci = ci + 1
               }
+            } else if vk == w5.kind_ok_str {
+              let mut ci = 0
+              while ci < cs.len { if cs[ci].0 != "Ok" && cs[ci].0 != "Err" { return false }; ci = ci + 1 }
             } else if vk == uenum.kind_enum {
               let vt = match slot_tys.get(v) { .Some(t) => t, .None => ir.IrTy.TUnit }
               match uenum.enum_owner_of(vt, flat_enums) {
@@ -860,6 +868,8 @@ fn func_own_can_deopt(f: ir.Func, is_leaf: Bool) -> Bool / Mut {
         .CollectionNew => true,
         .Index => true,
         .CollectionOp(op) => op == "byte_at" || op == "push" || op == "set" || op == "push_byte",
+        .BuilderNew => true,
+        .BuilderFreeze => true,
         .BuilderOp(_) => true,
         .StringOp(_) => true,
         .SimdOp(sop) => usimd.simd_op_can_deopt(sop),
@@ -907,7 +917,7 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
     let f = prog.functions[fi]
     let is_ctfe = match ctfe.get(fi) { .Some(true) => true, _ => false }
     if !is_ctfe && is_pure_fn(f) {
-      match uops.prepare_inline_leaf(f, const_lits) {
+      match uops.prepare_inline_leaf(w5.collapse_pure_diamonds(f), const_lits) {
         .Some(ilf) => ignore(inline_m.insert(fi, ilf)),
         .None => match uops.prepare_mux_plan(f, const_lits) {
           .Some(mp) => ignore(mux_m.insert(fi, mp)),
@@ -943,11 +953,11 @@ pub fn plan_program(prog: ir.Program, base_table_idx: Int) -> FastPlan / Mut {
             pi = pi + 1
           }
           if ok {
-            let of = uops.optimize_func_for_unbox(f, fi, fn_ids, inline_funcs, const_lits)
+            let of0 = uops.optimize_func_for_unbox(w5.devirt_bytes_builders(f, fn_ids), fi, fn_ids, inline_funcs, const_lits)
             ignore(cand.insert(fi, true))
             ignore(pks_map_m.insert(fi, pks.snapshot()))
             ignore(rks_map_m.insert(fi, rk))
-            ignore(opt_funcs_m.insert(fi, of))
+            ignore(opt_funcs_m.insert(fi, of0))
           }
         },
         .None => unit
@@ -1145,17 +1155,18 @@ fn store_scalar(out: MutList[w.Instr], reps: Map[Int, SlotRep], ssa: Int) -> Uni
   }
 }
 
-fn emit_edge_copy(
-  out: MutList[w.Instr],
-  reps: Map[Int, SlotRep],
-  dsts: List[Int],
-  srcs: List[Int]
-) -> Unit / Mut {
+fn emit_edge_copy(out: MutList[w.Instr], reps: Map[Int, SlotRep], dsts: List[Int], srcs: List[Int]) -> Unit / Mut {
   let mut i = 0
   while i < srcs.len {
     match reps.get(srcs[i]) {
       .Some(.RI64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
       .Some(.RF64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
+      .Some(.RBytes(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+      .Some(.RListI64(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+      .Some(.RListF64(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+      .Some(.RListClass(p, l, _, _, _)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+      .Some(.RClassObj(p, _, _)) => out.push(.LocalGet(p)),
+      .Some(.RScopedBytes(d)) => out.push(.LocalGet(d)),
       _ => load_scalar(out, reps, srcs[i])
     }
     i = i + 1
@@ -1166,38 +1177,27 @@ fn emit_edge_copy(
     match reps.get(dsts[i]) {
       .Some(.RI64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
       .Some(.RF64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
+      .Some(.RBytes(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+      .Some(.RListI64(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+      .Some(.RListF64(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+      .Some(.RListClass(p, l, _, _, _)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+      .Some(.RClassObj(p, _, _)) => out.push(.LocalSet(p)),
+      .Some(.RScopedBytes(d)) => out.push(.LocalSet(d)),
       _ => store_scalar(out, reps, dsts[i])
     }
   }
 }
 
-fn emit_bounds_guard(
-  out: MutList[w.Instr],
-  idx_loc: Int,
-  len_loc: Int,
-  rvt: w.ValType
-) -> Unit / Mut {
-  out.push(.LocalGet(idx_loc))
-  out.push(.LocalGet(len_loc))
-  out.push(.I64ExtendI32U)
-  out.push(.I64GeU)
-  let deopt_b = MutList[w.Instr].new()
-  emit_deopt(deopt_b, rvt)
-  out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
+fn emit_bounds_guard(out: MutList[w.Instr], idx_loc: Int, len_loc: Int, rvt: w.ValType, skip: Bool) -> Unit / Mut {
+  if skip { return unit }
+  out.push(.LocalGet(idx_loc)); out.push(.LocalGet(len_loc)); out.push(.I64ExtendI32U); out.push(.I64GeU)
+  let deopt_b = MutList[w.Instr].new(); emit_deopt(deopt_b, rvt); out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
 }
 
-fn emit_bounds_const_guard(
-  out: MutList[w.Instr],
-  idx_loc: Int,
-  const_len: Int,
-  rvt: w.ValType
-) -> Unit / Mut {
-  out.push(.LocalGet(idx_loc))
-  out.push(.I64Const(const_len))
-  out.push(.I64GeU)
-  let deopt_b = MutList[w.Instr].new()
-  emit_deopt(deopt_b, rvt)
-  out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
+fn emit_bounds_const_guard(out: MutList[w.Instr], idx_loc: Int, const_len: Int, rvt: w.ValType, skip: Bool) -> Unit / Mut {
+  if skip { return unit }
+  out.push(.LocalGet(idx_loc)); out.push(.I64Const(const_len)); out.push(.I64GeU)
+  let deopt_b = MutList[w.Instr].new(); emit_deopt(deopt_b, rvt); out.push(.If(.BtEmpty, deopt_b.snapshot(), []))
 }
 
 pub fn emit_fast_func(
@@ -1209,21 +1209,22 @@ pub fn emit_fast_func(
   plan: FastPlan,
   ro_base: Int
 ) -> w.FuncBody / Mut {
-  let f = match plan.opt_funcs.get(fid) { .Some(of) => of, .None => raw_f }
+  let f0 = match plan.opt_funcs.get(fid) { .Some(of) => of, .None => raw_f }
   let empty_pks: List[ParamKind] = []
   let pks = match plan.param_kinds.get(fid) { .Some(xs) => xs, .None => empty_pks }
   let rk = match plan.ret_kinds.get(fid) { .Some(r) => r, .None => .RU }
   let rvt = ret_val_type(rk)
-  let sync_caller_arena = has_mutlist_param(pks) || returns_enum(rk) || has_scoped_bytes_param(pks)
+  let sync_caller_arena = has_mutlist_param(pks) || returns_enum(rk) || has_scoped_bytes_param(pks) || returns_str(rk)
   let is_leaf = match plan.non_recursive.get(fid) { .Some(true) => true, _ => false }
-  let slot_tys = uops.collect_slot_tys(f)
-  let promo_cells = uops.non_escaping_scalar_cells(f)
+  let promo_cells = uops.non_escaping_scalar_cells(f0)
   let dummy_cand = Map[Int, Bool].build { m =>
-    let mut k = 0
-    while k < plan.func_order.len { ignore(m.insert(plan.func_order[k], true)); k = k + 1 }
+    let mut k = 0; while k < plan.func_order.len { ignore(m.insert(plan.func_order[k], true)); k = k + 1 }
   }
-  let local_ml = analyze_local_mut_lists(f, fn_ids, dummy_cand, plan.param_kinds)
+  let local_ml = analyze_local_mut_lists(f0, fn_ids, dummy_cand, plan.param_kinds)
+  let f = w5.specialize_array_loops(f0, local_ml, promo_cells)
+  let slot_tys = uops.collect_slot_tys(f)
   let dead_strs = uops.panic_only_strings(f)
+  let (skip_bounds, skip_ovf) = w5.analyze_redundant_guards(f, promo_cells)
 
   // Detect MuxPlan calls and optional outer-block hoisting (strictly immutable non-cell SSAs).
   let ssa_def_bidx = MutMap[Int, Int].new()
@@ -1367,6 +1368,7 @@ pub fn emit_fast_func(
       .PClass(ci) => { ignore(reps_mut.insert(ssa, .RClassObj(p_cursor, ci.foffs, ci.fcodes))); p_cursor = p_cursor + 1 },
       .PScopedBytes => { ignore(reps_mut.insert(ssa, .RScopedBytes(p_cursor))); p_cursor = p_cursor + 1 },
       .PBytes => { ignore(reps_mut.insert(ssa, .RBytes(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
+      .PString => { ignore(reps_mut.insert(ssa, .RBytes(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
       .PListI64 => { ignore(reps_mut.insert(ssa, .RListI64(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
       .PListF64 => { ignore(reps_mut.insert(ssa, .RListF64(p_cursor, p_cursor + 1))); p_cursor = p_cursor + 2 },
       .PListClass(_, _, foffs, ff64, stride) => {
@@ -1443,16 +1445,16 @@ pub fn emit_fast_func(
               ignore(reps_mut.insert(ins.dst, .ROptScalar(alloc_loc(.I32), alloc_loc(vt), is_f)))
             },
             .TupleMake => ignore(reps_mut.insert(ins.dst, .RTuple2J(alloc_loc(.I64), alloc_loc(.I64)))),
+            .BuilderNew => ignore(reps_mut.insert(ins.dst, .RScopedBytes(alloc_loc(.I32)))),
+            .BuilderFreeze => ignore(reps_mut.insert(ins.dst, .RBytes(alloc_loc(.I32), alloc_loc(.I32)))),
+            .StringOp(op) if op == "bytes" || op == "to_string" => ignore(reps_mut.insert(ins.dst, .RBytes(alloc_loc(.I32), alloc_loc(.I32)))),
+            .Payload(_) if ins.ty == ir.IrTy.TString || ins.ty == ir.IrTy.TBytes => ignore(reps_mut.insert(ins.dst, .RBytes(alloc_loc(.I32), alloc_loc(.I32)))),
             .CallDirect(cname) => {
-              let is_tup = match fn_ids.get(cname) {
-                .Some(tid) => match plan.ret_kinds.get(tid) { .Some(.RTupleJJ) => true, _ => false },
-                .None => false
-              }
-              if is_tup {
-                ignore(reps_mut.insert(ins.dst, .RTuple2J(alloc_loc(.I64), alloc_loc(.I64))))
-              } else {
-                let vt = scalar_val_type(ins.ty)
-                ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt)))
+              let crk = match fn_ids.get(cname) { .Some(tid) => match plan.ret_kinds.get(tid) { .Some(r) => r, .None => .RU }, .None => .RU }
+              match crk {
+                .RTupleJJ => ignore(reps_mut.insert(ins.dst, .RTuple2J(alloc_loc(.I64), alloc_loc(.I64)))),
+                .RString => ignore(reps_mut.insert(ins.dst, .RBytes(alloc_loc(.I32), alloc_loc(.I32)))),
+                _ => { let vt = scalar_val_type(ins.ty); ignore(reps_mut.insert(ins.dst, .RScalar(alloc_loc(vt), vt))) }
               }
             },
             .FieldGet(_) => {
@@ -1580,12 +1582,14 @@ pub fn emit_fast_func(
               if op == "+" {
                 match reps.get(a1) {
                   .Some(.RConstI64(k)) if k > 0 => {
-                    load_scalar(out, reps, a0); out.push(.LocalTee(tmp_j1))
-                    out.push(.I64Const(i64_max - k)); out.push(.I64GtS)
-                    let db = MutList[w.Instr].new(); emit_deopt(db, rvt)
-                    out.push(.If(.BtEmpty, db.snapshot(), []))
-                    out.push(.LocalGet(tmp_j1)); out.push(.I64Const(k)); out.push(.I64Add)
-                    store_scalar(out, reps, ins.dst)
+                    let so = k == 1 && match skip_ovf.get(ins.dst) { .Some(true) => true, _ => false }
+                    if so { load_scalar(out, reps, a0); out.push(.I64Const(1)); out.push(.I64Add); store_scalar(out, reps, ins.dst) }
+                    else {
+                      load_scalar(out, reps, a0); out.push(.LocalTee(tmp_j1))
+                      out.push(.I64Const(i64_max - k)); out.push(.I64GtS)
+                      let db = MutList[w.Instr].new(); emit_deopt(db, rvt); out.push(.If(.BtEmpty, db.snapshot(), []))
+                      out.push(.LocalGet(tmp_j1)); out.push(.I64Const(k)); out.push(.I64Add); store_scalar(out, reps, ins.dst)
+                    }
                   },
                   _ => {
                     load_scalar(out, reps, a0); out.push(.LocalSet(tmp_j1))
@@ -1602,12 +1606,14 @@ pub fn emit_fast_func(
               } else if op == "-" {
                 match reps.get(a1) {
                   .Some(.RConstI64(k)) if k > 0 => {
-                    load_scalar(out, reps, a0); out.push(.LocalTee(tmp_j1))
-                    out.push(.I64Const(i64_min + k)); out.push(.I64LtS)
-                    let db = MutList[w.Instr].new(); emit_deopt(db, rvt)
-                    out.push(.If(.BtEmpty, db.snapshot(), []))
-                    out.push(.LocalGet(tmp_j1)); out.push(.I64Const(k)); out.push(.I64Sub)
-                    store_scalar(out, reps, ins.dst)
+                    let so = k == 1 && match skip_ovf.get(ins.dst) { .Some(true) => true, _ => false }
+                    if so { load_scalar(out, reps, a0); out.push(.I64Const(1)); out.push(.I64Sub); store_scalar(out, reps, ins.dst) }
+                    else {
+                      load_scalar(out, reps, a0); out.push(.LocalTee(tmp_j1))
+                      out.push(.I64Const(i64_min + k)); out.push(.I64LtS)
+                      let db = MutList[w.Instr].new(); emit_deopt(db, rvt); out.push(.If(.BtEmpty, db.snapshot(), []))
+                      out.push(.LocalGet(tmp_j1)); out.push(.I64Const(k)); out.push(.I64Sub); store_scalar(out, reps, ins.dst)
+                    }
                   },
                   _ => {
                     load_scalar(out, reps, a0); out.push(.LocalSet(tmp_j1))
@@ -1774,33 +1780,20 @@ pub fn emit_fast_func(
           }
         },
         .IntOp(op) => {
-          if op == "wrapping_add" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Add); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_sub" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Sub); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_mul" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Mul); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_neg" {
-            out.push(.I64Const(0)); load_scalar(out, reps, ins.args[0]); out.push(.I64Sub); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_shl" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Shl); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_shr" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64ShrS); store_scalar(out, reps, ins.dst)
-          } else if op == "wrapping_ushr" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64ShrU); store_scalar(out, reps, ins.dst)
-          } else if op == "__rotr64" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Rotr); store_scalar(out, reps, ins.dst)
-          } else if op == "__rotl64" {
-            load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Rotl); store_scalar(out, reps, ins.dst)
-          } else if op == "to_float" {
-            load_scalar(out, reps, ins.args[0]); out.push(.F64ConvertI64S); store_scalar(out, reps, ins.dst)
-          } else if op == "to_bits" {
-            load_scalar(out, reps, ins.args[0]); out.push(.I64ReinterpretF64); store_scalar(out, reps, ins.dst)
-          } else if op == "from_bits" {
-            load_scalar(out, reps, ins.args[0]); out.push(.F64ReinterpretI64); store_scalar(out, reps, ins.dst)
-          } else {
-            emit_deopt(out, rvt)
-          }
+          if op == "wrapping_add" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Add); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_sub" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Sub); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_mul" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Mul); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_neg" { out.push(.I64Const(0)); load_scalar(out, reps, ins.args[0]); out.push(.I64Sub); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_shl" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Shl); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_shr" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64ShrS); store_scalar(out, reps, ins.dst) }
+          else if op == "wrapping_ushr" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64ShrU); store_scalar(out, reps, ins.dst) }
+          else if op == "__rotr64" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Rotr); store_scalar(out, reps, ins.dst) }
+          else if op == "__rotl64" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); out.push(.I64Rotl); store_scalar(out, reps, ins.dst) }
+          else if op == "__select" { load_scalar(out, reps, ins.args[0]); load_scalar(out, reps, ins.args[1]); load_scalar(out, reps, ins.args[2]); out.push(.Select); store_scalar(out, reps, ins.dst) }
+          else if op == "to_float" { load_scalar(out, reps, ins.args[0]); out.push(.F64ConvertI64S); store_scalar(out, reps, ins.dst) }
+          else if op == "to_bits" { load_scalar(out, reps, ins.args[0]); out.push(.I64ReinterpretF64); store_scalar(out, reps, ins.dst) }
+          else if op == "from_bits" { load_scalar(out, reps, ins.args[0]); out.push(.F64ReinterpretI64); store_scalar(out, reps, ins.dst) }
+          else { emit_deopt(out, rvt) }
         },
         .CollectionNew => match reps.get(ins.dst) {
           .Some(.RLocalMutList(ploc, lloc, cloc, _)) => {
@@ -1820,86 +1813,88 @@ pub fn emit_fast_func(
           _ => emit_deopt(out, rvt)
         },
         .Index => {
+          let sb = match skip_bounds.get(ins.dst) { .Some(true) => true, _ => false }
           load_scalar(out, reps, ins.args[1])
           out.push(.LocalSet(tmp_j1))
           match reps.get(ins.args[0]) {
             .Some(.RBytes(ploc, lloc)) => {
-              emit_bounds_guard(out, tmp_j1, lloc, rvt)
-              out.push(.LocalGet(ploc))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
-              out.push(.I32Load8U(w.MemArg(0, 0)))
-              out.push(.I64ExtendI32U)
-              store_scalar(out, reps, ins.dst)
+              emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+              out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+              out.push(.I32Load8U(w.MemArg(0, 0))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst)
             },
             .Some(.RListI64(ploc, lloc)) => {
-              emit_bounds_guard(out, tmp_j1, lloc, rvt)
-              out.push(.LocalGet(ploc))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
-              out.push(.I64Load(w.MemArg(3, 0)))
-              store_scalar(out, reps, ins.dst)
+              emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+              out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+              out.push(.I64Load(w.MemArg(3, 0))); store_scalar(out, reps, ins.dst)
             },
             .Some(.RListF64(ploc, lloc)) => {
-              emit_bounds_guard(out, tmp_j1, lloc, rvt)
-              out.push(.LocalGet(ploc))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
-              out.push(.F64Load(w.MemArg(3, 0)))
-              store_scalar(out, reps, ins.dst)
+              emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+              out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+              out.push(.F64Load(w.MemArg(3, 0))); store_scalar(out, reps, ins.dst)
             },
             .Some(.RListClass(ploc, lloc, stride, _, _)) => {
-              emit_bounds_guard(out, tmp_j1, lloc, rvt)
+              emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
               match reps.get(ins.dst) {
                 .Some(.RClassElem(dloc, _, _)) => {
-                  out.push(.LocalGet(ploc))
-                  out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64)
-                  out.push(.I32Const(stride)); out.push(.I32Mul); out.push(.I32Add)
-                  out.push(.LocalSet(dloc))
+                  out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(stride)); out.push(.I32Mul); out.push(.I32Add); out.push(.LocalSet(dloc))
                 },
                 _ => emit_deopt(out, rvt)
               }
             },
             .Some(.RLocalMutList(ploc, lloc, _, is_f64)) => {
-              emit_bounds_guard(out, tmp_j1, lloc, rvt)
-              out.push(.LocalGet(ploc))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+              emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+              out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
               if is_f64 { out.push(.F64Load(w.MemArg(3, 0))) } else { out.push(.I64Load(w.MemArg(3, 0))) }
               store_scalar(out, reps, ins.dst)
             },
             .Some(.RBoxedMutList(dloc, is_f64)) => {
               out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.LocalSet(tmp_i1))
-              emit_bounds_guard(out, tmp_j1, tmp_i1, rvt)
+              emit_bounds_guard(out, tmp_j1, tmp_i1, rvt, sb)
               out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 0)))
               out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
               if is_f64 { out.push(.F64Load(w.MemArg(3, 0))) } else { out.push(.I64Load(w.MemArg(3, 0))) }
               store_scalar(out, reps, ins.dst)
             },
             .Some(.RStatic1D(rel, len)) => {
-              emit_bounds_const_guard(out, tmp_j1, len, rvt)
-              out.push(.I32Const(ro_base + rel))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
-              out.push(.I64Load(w.MemArg(3, 0)))
-              store_scalar(out, reps, ins.dst)
+              emit_bounds_const_guard(out, tmp_j1, len, rvt, sb)
+              out.push(.I32Const(ro_base + rel)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+              out.push(.I64Load(w.MemArg(3, 0))); store_scalar(out, reps, ins.dst)
             },
             .Some(.RStatic2D(rel, rows, cols)) => {
-              emit_bounds_const_guard(out, tmp_j1, rows, rvt)
+              emit_bounds_const_guard(out, tmp_j1, rows, rvt, sb)
               match reps.get(ins.dst) {
                 .Some(.RStaticRow(dloc, _)) => {
-                  out.push(.I32Const(ro_base + rel))
-                  out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64)
-                  out.push(.I32Const(cols * 8)); out.push(.I32Mul); out.push(.I32Add)
-                  out.push(.LocalSet(dloc))
+                  out.push(.I32Const(ro_base + rel)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(cols * 8)); out.push(.I32Mul); out.push(.I32Add); out.push(.LocalSet(dloc))
                 },
                 _ => emit_deopt(out, rvt)
               }
             },
             .Some(.RStaticRow(ploc, cols)) => {
-              emit_bounds_const_guard(out, tmp_j1, cols, rvt)
-              out.push(.LocalGet(ploc))
-              out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
-              out.push(.I64Load(w.MemArg(3, 0)))
-              store_scalar(out, reps, ins.dst)
+              emit_bounds_const_guard(out, tmp_j1, cols, rvt, sb)
+              out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+              out.push(.I64Load(w.MemArg(3, 0))); store_scalar(out, reps, ins.dst)
             },
             _ => emit_deopt(out, rvt)
           }
+        },
+        .BuilderNew => match reps.get(ins.dst) {
+          .Some(.RScopedBytes(dloc)) => {
+            out.push(.I32Const(16)); out.push(.LocalSet(tmp_i2))
+            emit_arena_alloc_check(out, arena_cur_loc, arena_end_loc, tmp_i2, rvt)
+            out.push(.LocalGet(arena_cur_loc)); out.push(.LocalSet(dloc))
+            out.push(.LocalGet(arena_cur_loc)); out.push(.I32Const(16)); out.push(.I32Add); out.push(.LocalSet(arena_cur_loc))
+            out.push(.LocalGet(dloc)); out.push(.I32Const(0)); out.push(.I32Store(w.MemArg(2, 0)))
+            out.push(.LocalGet(dloc)); out.push(.I32Const(0)); out.push(.I32Store(w.MemArg(2, 4)))
+            out.push(.LocalGet(dloc)); out.push(.I32Const(0)); out.push(.I32Store(w.MemArg(2, 8)))
+          },
+          _ => emit_deopt(out, rvt)
+        },
+        .BuilderFreeze => match (reps.get(ins.args[0]), reps.get(ins.dst)) {
+          (.Some(.RScopedBytes(dloc)), .Some(.RBytes(dp, dl))) => {
+            out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 0))); out.push(.LocalSet(dp))
+            out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.LocalSet(dl))
+          },
+          _ => emit_deopt(out, rvt)
         },
         .BuilderOp(op) => {
           if op == "push_byte" {
@@ -1937,15 +1932,13 @@ pub fn emit_fast_func(
               _ => emit_deopt(out, rvt)
             }
           } else if op == "byte_at" {
+            let sb = match skip_bounds.get(ins.dst) { .Some(true) => true, _ => false }
             load_scalar(out, reps, ins.args[1]); out.push(.LocalSet(tmp_j1))
             match reps.get(ins.args[0]) {
               .Some(.RBytes(ploc, lloc)) => {
-                emit_bounds_guard(out, tmp_j1, lloc, rvt)
-                out.push(.LocalGet(ploc))
-                out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
-                out.push(.I32Load8U(w.MemArg(0, 0)))
-                out.push(.I64ExtendI32U)
-                store_scalar(out, reps, ins.dst)
+                emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+                out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+                out.push(.I32Load8U(w.MemArg(0, 0))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst)
               },
               _ => emit_deopt(out, rvt)
             }
@@ -1995,25 +1988,43 @@ pub fn emit_fast_func(
               _ => emit_deopt(out, rvt)
             }
           } else if op == "set" {
+            let sb = match skip_bounds.get(ins.dst) { .Some(true) => true, _ => false }
             load_scalar(out, reps, ins.args[1]); out.push(.LocalSet(tmp_j1))
             match reps.get(ins.args[0]) {
               .Some(.RLocalMutList(ploc, lloc, _, is_f64)) => {
-                emit_bounds_guard(out, tmp_j1, lloc, rvt)
-                out.push(.LocalGet(ploc))
-                out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
+                emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+                out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
                 load_scalar(out, reps, ins.args[2])
                 if is_f64 { out.push(.F64Store(w.MemArg(3, 0))) } else { out.push(.I64Store(w.MemArg(3, 0))) }
                 out.push(.I32Const(0)); store_scalar(out, reps, ins.dst)
               },
               .Some(.RBoxedMutList(dloc, is_f64)) => {
                 out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 4))); out.push(.LocalSet(tmp_i1))
-                emit_bounds_guard(out, tmp_j1, tmp_i1, rvt)
+                emit_bounds_guard(out, tmp_j1, tmp_i1, rvt, sb)
                 out.push(.LocalGet(dloc)); out.push(.I32Load(w.MemArg(2, 0)))
                 out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Const(3)); out.push(.I32Shl); out.push(.I32Add)
                 load_scalar(out, reps, ins.args[2])
                 if is_f64 { out.push(.F64Store(w.MemArg(3, 0))) } else { out.push(.I64Store(w.MemArg(3, 0))) }
                 out.push(.I32Const(0)); store_scalar(out, reps, ins.dst)
               },
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "__w5_ml_copy" {
+            match (reps.get(ins.args[0]), reps.get(ins.args[1]), reps.get(ins.args[2])) {
+              (.Some(.RLocalMutList(dp, dl, _, _)), .Some(.RLocalMutList(sp, sl, _, _)), .Some(.RScalar(kl, _))) =>
+                w5.emit_ml_copy(out, dp, dl, sp, sl, kl, () => load_scalar(out, reps, ins.args[3]), tmp_j1, tmp_i1, tmp_i2, tmp_i3, rvt),
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "__w5_ml_reverse" {
+            match (reps.get(ins.args[0]), reps.get(ins.args[1]), reps.get(ins.args[2])) {
+              (.Some(.RLocalMutList(ap, al, _, _)), .Some(.RScalar(ll, _)), .Some(.RScalar(hl, _))) =>
+                w5.emit_ml_reverse(out, ap, al, ll, hl, tmp_j1, tmp_i1, tmp_i2, rvt),
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "__w5_ml_shift_left" {
+            match (reps.get(ins.args[0]), reps.get(ins.args[1])) {
+              (.Some(.RLocalMutList(ap, al, _, _)), .Some(.RScalar(ml, _))) =>
+                w5.emit_ml_shift_left(out, ap, al, ml, () => load_scalar(out, reps, ins.args[2]), tmp_j1, tmp_i1, tmp_i2, rvt),
               _ => emit_deopt(out, rvt)
             }
           } else if op == "pop" {
@@ -2056,15 +2067,26 @@ pub fn emit_fast_func(
         },
         .StringOp(op) => {
           if op == "byte_at" {
+            let sb = match skip_bounds.get(ins.dst) { .Some(true) => true, _ => false }
             load_scalar(out, reps, ins.args[1]); out.push(.LocalSet(tmp_j1))
             match reps.get(ins.args[0]) {
               .Some(.RBytes(ploc, lloc)) => {
-                emit_bounds_guard(out, tmp_j1, lloc, rvt)
-                out.push(.LocalGet(ploc))
-                out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
-                out.push(.I32Load8U(w.MemArg(0, 0)))
-                out.push(.I64ExtendI32U)
-                store_scalar(out, reps, ins.dst)
+                emit_bounds_guard(out, tmp_j1, lloc, rvt, sb)
+                out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+                out.push(.I32Load8U(w.MemArg(0, 0))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst)
+              },
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "bytes" {
+            match (reps.get(ins.args[0]), reps.get(ins.dst)) {
+              (.Some(.RBytes(sp, sl)), .Some(.RBytes(dp, dl))) => { out.push(.LocalGet(sp)); out.push(.LocalSet(dp)); out.push(.LocalGet(sl)); out.push(.LocalSet(dl)) },
+              _ => emit_deopt(out, rvt)
+            }
+          } else if op == "to_string" {
+            match (reps.get(ins.args[0]), reps.get(ins.dst)) {
+              (.Some(.RBytes(sp, sl)), .Some(.RBytes(dp, dl))) => {
+                w5.emit_utf8_validate(out, sp, sl, tmp_i1, tmp_i2, tmp_i3, rvt)
+                out.push(.LocalGet(sp)); out.push(.LocalSet(dp)); out.push(.LocalGet(sl)); out.push(.LocalSet(dl))
               },
               _ => emit_deopt(out, rvt)
             }
@@ -2073,15 +2095,11 @@ pub fn emit_fast_func(
               (.Some(.RBytes(ploc, lloc)), .Some(.RConstI64(k))) if k >= 0 => {
                 load_scalar(out, reps, ins.args[1]); out.push(.LocalTee(tmp_j1))
                 out.push(.I64Const(i64_max - k)); out.push(.I64GtS)
-                let db_ov = MutList[w.Instr].new(); emit_deopt(db_ov, rvt)
-                out.push(.If(.BtEmpty, db_ov.snapshot(), []))
+                let db_ov = MutList[w.Instr].new(); emit_deopt(db_ov, rvt); out.push(.If(.BtEmpty, db_ov.snapshot(), []))
                 out.push(.LocalGet(tmp_j1)); out.push(.I64Const(k)); out.push(.I64Add); out.push(.LocalSet(tmp_j1))
-                emit_bounds_guard(out, tmp_j1, lloc, rvt)
-                out.push(.LocalGet(ploc))
-                out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
-                out.push(.I32Load8U(w.MemArg(0, 0)))
-                out.push(.I64ExtendI32U)
-                store_scalar(out, reps, ins.dst)
+                emit_bounds_guard(out, tmp_j1, lloc, rvt, false)
+                out.push(.LocalGet(ploc)); out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+                out.push(.I32Load8U(w.MemArg(0, 0))); out.push(.I64ExtendI32U); store_scalar(out, reps, ins.dst)
               },
               _ => emit_deopt(out, rvt)
             }
@@ -2156,12 +2174,13 @@ pub fn emit_fast_func(
           _ => emit_deopt(out, rvt)
         },
         .Variant(nm, tg) => match plan.flat_enums.get(nm) {
-          .Some(el) => uenum.emit_variant(out, el, tg, ins.args, ins.dst, arena_cur_loc, arena_end_loc, tmp_i1, rvt, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s)),
+          .Some(el) => uenum.emit_variant(out, el, tg, ins.args, ins.dst, arena_cur_loc, arena_end_loc, tmp_i1, rvt, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s), s => match reps.get(s) { .Some(.RBytes(p, l)) => (p, l), _ => (0, 0) }),
           .None => emit_deopt(out, rvt)
         },
         .TagIs(tg) => match reps.get(ins.args[0]) {
           .Some(.ROptScalar(hloc, _, _)) if tg == "Some" => { out.push(.LocalGet(hloc)); store_scalar(out, reps, ins.dst) },
           .Some(.ROptScalar(hloc, _, _)) if tg == "None" => { out.push(.LocalGet(hloc)); out.push(.I32Eqz); store_scalar(out, reps, ins.dst) },
+          .Some(.RBytes(_, _)) => { out.push(.I32Const(if tg == "Ok" { 1 } else { 0 })); store_scalar(out, reps, ins.dst) },
           _ => {
             let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
             match uenum.enum_owner_of(at, plan.flat_enums) {
@@ -2174,11 +2193,12 @@ pub fn emit_fast_func(
           }
         },
         .Payload(idx) => match reps.get(ins.args[0]) {
-          .Some(.ROptScalar(_, vloc, _)) if idx == 0 => {
-            out.push(.LocalGet(vloc))
-            store_scalar(out, reps, ins.dst)
+          .Some(.ROptScalar(_, vloc, _)) if idx == 0 => { out.push(.LocalGet(vloc)); store_scalar(out, reps, ins.dst) },
+          .Some(.RBytes(sp, sl)) if idx == 0 => match reps.get(ins.dst) {
+            .Some(.RBytes(dp, dl)) => { out.push(.LocalGet(sp)); out.push(.LocalSet(dp)); out.push(.LocalGet(sl)); out.push(.LocalSet(dl)) },
+            _ => emit_deopt(out, rvt)
           },
-          _ => uenum.emit_payload(out, idx, ins.ty, ins.args[0], ins.dst, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s))
+          _ => uenum.emit_payload(out, idx, ins.ty, ins.args[0], ins.dst, s => load_scalar(out, reps, s), s => store_scalar(out, reps, s), s => match reps.get(s) { .Some(.RBytes(p, l)) => (p, l), _ => (0, 0) })
         },
         .TupleMake => match reps.get(ins.dst) {
           .Some(.RTuple2J(loc0, loc1)) => {
@@ -2284,17 +2304,17 @@ pub fn emit_fast_func(
               out.push(.Call(fast_func_base + ord))
               match reps.get(ins.dst) {
                 .Some(.RTuple2J(loc0, loc1)) => {
-                  out.push(.LocalSet(loc0))
-                  out.push(.I32Const(fast_ret2_addr))
-                  out.push(.I64Load(w.MemArg(3, 0)))
-                  out.push(.LocalSet(loc1))
+                  out.push(.LocalSet(loc0)); out.push(.I32Const(fast_ret2_addr)); out.push(.I64Load(w.MemArg(3, 0))); out.push(.LocalSet(loc1))
+                },
+                .Some(.RBytes(dp, dl)) => {
+                  out.push(.LocalSet(dp)); out.push(.I32Const(fast_ret2_addr)); out.push(.I32Load(w.MemArg(2, 0))); out.push(.LocalSet(dl))
                 },
                 _ => store_scalar(out, reps, ins.dst)
               }
               let empty_cpks: List[ParamKind] = []
               let cpks = match plan.param_kinds.get(tid) { .Some(xs) => xs, .None => empty_cpks }
               let crk = match plan.ret_kinds.get(tid) { .Some(r) => r, .None => .RU }
-              if has_mutlist_param(cpks) || returns_enum(crk) || has_scoped_bytes_param(cpks) {
+              if has_mutlist_param(cpks) || returns_enum(crk) || has_scoped_bytes_param(cpks) || returns_str(crk) {
                 out.push(.I32Const(fast_arena_cur_addr))
                 out.push(.I32Load(w.MemArg(2, 0)))
                 out.push(.LocalSet(arena_cur_loc))
@@ -2371,6 +2391,12 @@ pub fn emit_fast_func(
           out.push(.LocalGet(hloc))
           out.push(.If(.BtEmpty, yt.snapshot(), nt.snapshot()))
         },
+        .Some(.RBytes(_, _)) => {
+          let mut ok_e = fb; let mut ci = 0
+          while ci < cs.len { if cs[ci].0 == "Ok" { ok_e = cs[ci].1 }; ci = ci + 1 }
+          let tidx = find_block_idx(f, ok_e.label)
+          if in_loop { emit_edge_copy(out, reps, f.blocks[tidx].params.map(p => p.0), ok_e.args); emit_jmp(out, tidx, 0) }
+        },
         _ => {
           let vt = match slot_tys.get(val) { .Some(t) => t, .None => ir.IrTy.TUnit }
           match uenum.enum_owner_of(vt, plan.flat_enums) {
@@ -2401,18 +2427,19 @@ pub fn emit_fast_func(
         match rk {
           .RTupleJJ => match reps.get(v) {
             .Some(.RTuple2J(loc0, loc1)) => {
-              out.push(.I32Const(fast_ret2_addr))
-              out.push(.LocalGet(loc1))
-              out.push(.I64Store(w.MemArg(3, 0)))
-              out.push(.LocalGet(loc0))
-              out.push(.Return)
+              out.push(.I32Const(fast_ret2_addr)); out.push(.LocalGet(loc1)); out.push(.I64Store(w.MemArg(3, 0)))
+              out.push(.LocalGet(loc0)); out.push(.Return)
             },
             _ => emit_deopt(out, rvt)
           },
-          _ => {
-            load_scalar(out, reps, v)
-            out.push(.Return)
-          }
+          .RString => match reps.get(v) {
+            .Some(.RBytes(pl, ll)) => {
+              out.push(.I32Const(fast_ret2_addr)); out.push(.LocalGet(ll)); out.push(.I32Store(w.MemArg(2, 0)))
+              out.push(.LocalGet(pl)); out.push(.Return)
+            },
+            _ => emit_deopt(out, rvt)
+          },
+          _ => { load_scalar(out, reps, v); out.push(.Return) }
         }
       },
       .Unreachable => emit_deopt(out, rvt)
