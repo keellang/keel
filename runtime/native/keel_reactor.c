@@ -192,6 +192,8 @@ struct KeelReactor {
 #elif defined(KEEL_REACTOR_IOCP)
     bool wsa_started;
     HANDLE iocp;
+    HANDLE sleep_timer;
+    LARGE_INTEGER counter_freq;
     LPFN_ACCEPTEX fn_acceptex[2];
     LPFN_CONNECTEX fn_connectex[2];
     LPFN_GETACCEPTEXSOCKADDRS fn_getacceptaddrs[2];
@@ -215,17 +217,17 @@ struct KeelReactor {
     size_t active_waiters;
 };
 
-static uint64_t monotonic_ms(void) {
+static uint64_t monotonic_ms(const KeelReactor *r) {
 #ifdef _WIN32
-    LARGE_INTEGER freq_li;
     LARGE_INTEGER now;
-    if (QueryPerformanceFrequency(&freq_li) && freq_li.QuadPart > 0 && QueryPerformanceCounter(&now)) {
+    if (r->counter_freq.QuadPart > 0 && QueryPerformanceCounter(&now)) {
         uint64_t ticks = (uint64_t)now.QuadPart;
-        uint64_t freq = (uint64_t)freq_li.QuadPart;
+        uint64_t freq = (uint64_t)r->counter_freq.QuadPart;
         return (ticks / freq) * 1000ULL + ((ticks % freq) * 1000ULL) / freq;
     }
     return (uint64_t)GetTickCount64();
 #else
+    (void)r;
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
         return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
@@ -238,18 +240,12 @@ static uint64_t monotonic_ms(void) {
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-static void win_sleep_hires_ms(DWORD ms) {
-    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (t) {
+static void win_sleep_hires_ms(KeelReactor *r, DWORD ms) {
+    if (r->sleep_timer) {
         LARGE_INTEGER due;
         due.QuadPart = -((LONGLONG)ms * 10000LL);
-        if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
-            DWORD wrc = WaitForSingleObject(t, INFINITE);
-            CloseHandle(t);
-            if (wrc == WAIT_OBJECT_0) return;
-        } else {
-            CloseHandle(t);
-        }
+        if (SetWaitableTimer(r->sleep_timer, &due, 0, NULL, NULL, FALSE) &&
+            WaitForSingleObject(r->sleep_timer, INFINITE) == WAIT_OBJECT_0) return;
     }
     Sleep(ms);
 }
@@ -375,6 +371,10 @@ static KeelReactor *ensure_reactor(KeelRt *rt) {
         r->slots[i].fd = KEEL_INVALID_SOCK;
         r->slots[i].gen = 1;
     }
+#if defined(KEEL_REACTOR_IOCP)
+    if (!QueryPerformanceFrequency(&r->counter_freq)) r->counter_freq.QuadPart = 0;
+    r->sleep_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
     r->next_timer_seq = 1;
     rt->reactor = r;
     return r;
@@ -692,7 +692,11 @@ static void iocp_handle_completion(KeelRt *rt, KeelReactor *r, const OVERLAPPED_
     op->transferred = entry->dwNumberOfBytesTransferred;
     op->win_err = 0;
 
-    if (s && s->fd != KEEL_INVALID_SOCK) {
+    if (!s || s->fd == KEEL_INVALID_SOCK) {
+        op->win_err = (DWORD)WSA_OPERATION_ABORTED;
+    } else if (entry->Internal != 0) {
+        /* GQCSEx already supplies the successful byte count. Only failed
+         * NTSTATUS completions need the provider's exact Winsock mapping. */
         DWORD xfer = 0;
         DWORD wsa_flags = 0;
         if (!WSAGetOverlappedResult(s->fd, &op->ov, &xfer, FALSE, &wsa_flags)) {
@@ -701,8 +705,6 @@ static void iocp_handle_completion(KeelRt *rt, KeelReactor *r, const OVERLAPPED_
         } else {
             op->transferred = xfer;
         }
-    } else {
-        op->win_err = (DWORD)WSA_OPERATION_ABORTED;
     }
 
     if (op->win_err == 0 && s && s->fd != KEEL_INVALID_SOCK) {
@@ -1176,6 +1178,7 @@ void keel_reactor_destroy(KeelRt *rt) {
         free(fop);
     }
     r->free_ops_count = 0;
+    if (r->sleep_timer) CloseHandle(r->sleep_timer);
     if (r->iocp != NULL) {
         CloseHandle(r->iocp);
         r->iocp = NULL;
@@ -1192,7 +1195,7 @@ bool keel_reactor_has_waiters(const KeelRt *rt) {
 }
 
 static bool expire_due_timers(KeelRt *rt, KeelReactor *r) {
-    uint64_t now = monotonic_ms();
+    uint64_t now = monotonic_ms(r);
     bool fired = false;
     while (r->timer_len > 0 && r->timers[0]->timer_deadline_ms <= now) {
         KeelWaitToken *tok = r->timers[0];
@@ -1213,7 +1216,7 @@ void keel_reactor_poll(KeelRt *rt, int timeout_ms) {
     if (timeout_ms == 0 || fired || rt->ready_len > 0) {
         eff = 0;
     } else if (r->timer_len > 0) {
-        uint64_t now = monotonic_ms();
+        uint64_t now = monotonic_ms(r);
         uint64_t dl = r->timers[0]->timer_deadline_ms;
         uint64_t delta = (dl <= now) ? 0ULL : (dl - now);
         int clamped = (delta > (uint64_t)INT_MAX) ? INT_MAX : (int)delta;
@@ -1268,7 +1271,7 @@ void keel_reactor_poll(KeelRt *rt, int timeout_ms) {
             }
         }
     } else if (eff > 0) {
-        win_sleep_hires_ms((DWORD)eff);
+        win_sleep_hires_ms(r, (DWORD)eff);
     }
 #else
     size_t poll_count = 0;
@@ -2046,7 +2049,7 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
     KeelNetOpKind op = (KeelNetOpKind)f->cont_aux0;
     if (op == KEEL_NET_OP_SLEEP) {
         uint64_t dl = (uint64_t)f->cont_i64;
-        if (monotonic_ms() >= dl) {
+        if (monotonic_ms(r) >= dl) {
             f->hdr.result = make_result_ok_val(rt, keel_val_unit());
             return KEEL_STEP_DONE;
         }
@@ -2385,7 +2388,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_ACCEPT;
         cf->cont_i64 = (int64_t)(uintptr_t)iop;
         cf->hdr.slots[0] = keel_val_int(hid);
@@ -2402,7 +2405,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_ACCEPT;
         cf->hdr.slots[0] = keel_val_int(hid);
         keel_task_push_frame(rt->current_task, cf);
@@ -2441,7 +2444,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_CONNECT;
         cf->cont_i64 = (int64_t)(uintptr_t)iop;
         cf->hdr.slots[0] = keel_val_int(hid);
@@ -2489,7 +2492,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_CONNECT;
         cf->hdr.slots[0] = keel_val_int(hid);
         keel_task_push_frame(rt->current_task, cf);
@@ -2520,7 +2523,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_READ;
         cf->cont_i64 = (int64_t)(uintptr_t)iop;
         cf->hdr.slots[0] = keel_val_int(hid);
@@ -2538,7 +2541,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_READ;
         cf->hdr.slots[0] = keel_val_int(hid);
         cf->hdr.slots[1] = keel_val_int(max_b);
@@ -2569,7 +2572,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_WRITE;
         cf->cont_i64 = (int64_t)(uintptr_t)iop;
         cf->hdr.slots[0] = keel_val_int(hid);
@@ -2586,7 +2589,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_WRITE;
         cf->hdr.slots[0] = keel_val_int(hid);
         cf->hdr.slots[1] = frame->hdr.slots[args[1]]; /* GC-rooted slot */
@@ -2611,7 +2614,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
             keel_sched_park_yield(rt, rt->current_task, ok_u);
             return KEEL_STEP_SUSPENDED;
         }
-        uint64_t now = monotonic_ms();
+        uint64_t now = monotonic_ms(r);
         uint64_t u_ms = (uint64_t)ms;
         uint64_t dl = (UINT64_MAX - now < u_ms) ? UINT64_MAX : (now + u_ms);
         if (!park_on_timer(rt, r, dl)) {
@@ -2620,7 +2623,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
-        KeelFrame *cf = keel_frame_alloc(KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
+        KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_NET_IO, 3, frame->depth, span_id);
         cf->cont_aux0 = (int32_t)KEEL_NET_OP_SLEEP;
         cf->cont_i64 = (int64_t)dl;
         keel_task_push_frame(rt->current_task, cf);
