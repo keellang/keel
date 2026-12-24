@@ -217,6 +217,13 @@ struct KeelReactor {
 
 static uint64_t monotonic_ms(void) {
 #ifdef _WIN32
+    LARGE_INTEGER freq_li;
+    LARGE_INTEGER now;
+    if (QueryPerformanceFrequency(&freq_li) && freq_li.QuadPart > 0 && QueryPerformanceCounter(&now)) {
+        uint64_t ticks = (uint64_t)now.QuadPart;
+        uint64_t freq = (uint64_t)freq_li.QuadPart;
+        return (ticks / freq) * 1000ULL + ((ticks % freq) * 1000ULL) / freq;
+    }
     return (uint64_t)GetTickCount64();
 #else
     struct timespec ts;
@@ -226,6 +233,27 @@ static uint64_t monotonic_ms(void) {
     return 0;
 #endif
 }
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static void win_sleep_hires_ms(DWORD ms) {
+    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (t) {
+        LARGE_INTEGER due;
+        due.QuadPart = -((LONGLONG)ms * 10000LL);
+        if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
+            DWORD wrc = WaitForSingleObject(t, INFINITE);
+            CloseHandle(t);
+            if (wrc == WAIT_OBJECT_0) return;
+        } else {
+            CloseHandle(t);
+        }
+    }
+    Sleep(ms);
+}
+#endif
 
 #if !defined(KEEL_REACTOR_IOCP)
 static bool is_wouldblock_err(int err) {
@@ -1240,7 +1268,7 @@ void keel_reactor_poll(KeelRt *rt, int timeout_ms) {
             }
         }
     } else if (eff > 0) {
-        Sleep((DWORD)eff);
+        win_sleep_hires_ms((DWORD)eff);
     }
 #else
     size_t poll_count = 0;
@@ -1395,11 +1423,11 @@ static bool park_on_iocp_op(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
                             bool for_write, KeelIocpOp *op) {
     if (r->active_waiters >= KEEL_REACTOR_MAX_WAITERS) return false;
     KeelObjTask *task = rt->current_task;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
-    KeelWaitNode *node = (KeelWaitNode *)calloc(1, sizeof(KeelWaitNode));
+    KeelWaitToken *tok = keel_token_alloc(rt);
+    KeelWaitNode *node = keel_wait_node_alloc(rt);
     if (!tok || !node) {
-        free(tok);
-        free(node);
+        if (tok) { tok->refs = 1; keel_token_release(tok); }
+        keel_wait_node_free(node);
         return false;
     }
     tok->kind = for_write ? KEEL_WAIT_NET_WRITE : KEEL_WAIT_NET_READ;
@@ -1427,11 +1455,11 @@ static bool park_on_iocp_op(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
 static bool park_on_slot(KeelRt *rt, KeelReactor *r, uint32_t slot_idx, bool for_write) {
     if (r->active_waiters >= KEEL_REACTOR_MAX_WAITERS) return false;
     KeelObjTask *task = rt->current_task;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
-    KeelWaitNode *node = (KeelWaitNode *)calloc(1, sizeof(KeelWaitNode));
+    KeelWaitToken *tok = keel_token_alloc(rt);
+    KeelWaitNode *node = keel_wait_node_alloc(rt);
     if (!tok || !node) {
-        free(tok);
-        free(node);
+        if (tok) { tok->refs = 1; keel_token_release(tok); }
+        keel_wait_node_free(node);
         return false;
     }
     tok->kind = for_write ? KEEL_WAIT_NET_WRITE : KEEL_WAIT_NET_READ;
@@ -1465,7 +1493,7 @@ static bool park_on_timer(KeelRt *rt, KeelReactor *r, uint64_t deadline_ms) {
         return false;
     }
     KeelObjTask *task = rt->current_task;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
+    KeelWaitToken *tok = keel_token_alloc(rt);
     if (!tok) return false;
     tok->kind = KEEL_WAIT_TIMER;
     tok->refs = 1;
@@ -1479,7 +1507,7 @@ static bool park_on_timer(KeelRt *rt, KeelReactor *r, uint64_t deadline_ms) {
     tok->timer_heap_idx = SIZE_MAX;
 
     if (!timer_heap_push(r, tok)) {
-        free(tok);
+        keel_token_release(tok);
         return false;
     }
     r->active_waiters++;
