@@ -2378,7 +2378,161 @@ def suite_clr_backend(keel):
                 )
                 return 1
 
+            def _run_clr_w5_soundness():
+                w5_src = os.path.join(tmp, "w5_soundness.keel")
+                write_file(w5_src, """record FakeLen(len: Int)
+
+fn c1_user_len() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(10)
+  a.push(20)
+  let r = FakeLen(-1)
+  let idx = r.len
+  if idx < a.len { a[idx] } else { 0 }
+}
+
+fn c2_nine_cells() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(10)
+  a.push(20)
+  let mut c0 = 0
+  let mut c1 = 0
+  let mut c2 = 0
+  let mut c3 = 0
+  let mut c4 = 0
+  let mut c5 = 0
+  let mut c6 = 0
+  let mut c7 = 0
+  let mut c8 = 0
+  let mut step = 0
+  while step < 10 {
+    c8 = c7
+    c7 = c6
+    c6 = c5
+    c5 = c4
+    c4 = c3
+    c3 = c2
+    c2 = c1
+    c1 = c0
+    c0 = -1
+    step = step + 1
+  }
+  if c8 < a.len { a[c8] } else { 0 }
+}
+
+fn alias_pop_helper(x: MutList[Int], y: MutList[Int]) -> Int / Mut {
+  let v0 = x[0]
+  let _ = y.pop()
+  v0 + x[0]
+}
+
+fn c3_param_alias() -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(42)
+  alias_pop_helper(a, a)
+}
+
+fn c4_transitive_ne(x: Int, n: Int) -> Int / Mut {
+  let a = MutList[Int].new()
+  let mut i = 0
+  while i < n { a.push(i); i = i + 1 }
+  let mut idx = 100
+  if idx < x {
+    if x != n {
+      return a[idx]
+    }
+  }
+  0
+}
+
+fn c5_short_circuit_join(flag: Bool) -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(7)
+  let mut i = 0
+  let ok = flag && i < a.len
+  i = 100
+  if ok { a[i] } else { 0 }
+}
+
+fn c6_pop_hdr_write(n: Int) -> Int / Mut {
+  let a = MutList[Int].new()
+  let mut i = 0
+  while { let ok = i < n; i = 100; ok } {
+    a.push(1)
+    i = i + 1
+  }
+  let mut k = 0
+  if k < n {
+    k = n - 1
+    if k < n { return a[k] }
+  }
+  0
+}
+
+fn c7_sq_stale_write(n: Int) -> Int / {} {
+  let mut i = 2
+  let q = i * i
+  i = 9223372036854775807
+  if q <= n { i + 1 } else { 0 }
+}
+
+fn c8_entry_sw_overflow(x: Int, k: Int) -> Int / {} {
+  let v = match x {
+    0 => if k < 10 { 1 } else { return 0 },
+    1 => 2,
+    2 => 3,
+    3 => 4,
+    _ => 5
+  }
+  k + 1 + v
+}
+
+fn c9_stale_cmp_cellget() -> Int / {} {
+  let mut i = 0
+  let ok = i < 10
+  i = 9223372036854775807
+  let saved = i
+  if ok { i + 1 } else { saved }
+}
+
+fn c10_and_join_pop(flag: Bool) -> Int / Mut {
+  let a = MutList[Int].new()
+  a.push(99)
+  let ok = flag && 0 < a.len
+  let _ = a.pop()
+  if ok { a[0] } else { 0 }
+}
+
+fn main() -> String / Mut {
+  let r1 = match recover { c1_user_len() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r2 = match recover { c2_nine_cells() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r3 = match recover { c3_param_alias() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r4 = match recover { c4_transitive_ne(101, 1) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r5 = match recover { c5_short_circuit_join(true) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r6 = match recover { c6_pop_hdr_write(10) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r7 = match recover { c7_sq_stale_write(100) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r8 = match recover { c8_entry_sw_overflow(2, 9223372036854775807) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r9 = match recover { c9_stale_cmp_cellget() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let r10 = match recover { c10_and_join_pop(true) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10].join("|")
+}
+""")
+                want = (
+                    'value: "index out of bounds|index out of bounds|index out of bounds|'
+                    'index out of bounds|index out of bounds|index out of bounds|'
+                    'integer overflow|integer overflow|integer overflow|index out of bounds"\ntrace: []\n'
+                )
+                clr_r = run_cmd([keel, "--run-clr", "--file", w5_src], env=clr_env)
+                clr_out = clr_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                nat_r = run_cmd([keel, "--run-native", "--file", w5_src], env=clr_env)
+                nat_out = nat_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                assert clr_out == want and nat_out == want, (
+                    f"W5 soundness regression failed:\n  clr={clr_out!r}\n  nat={nat_out!r}\n  want={want!r}"
+                )
+                return 10
+
             tasks.append(_run_clr_dll)
+            tasks.append(_run_clr_w5_soundness)
             for cname, code_src, want_rc, want_err in (
                 ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
                 ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
