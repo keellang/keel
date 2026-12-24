@@ -109,6 +109,8 @@ def main():
         home.mkdir()
         env = keel_env(home)
 
+        boot = load_bootstrap_module()
+        boot.check_runtime_snapshot_drift(boot.SEEDS, boot.RUNTIME)
         if keel_bin is None:
             print("[keel-fv] building live self-hosted keel (Stage 1 -> Stage 2) for FV-4 diff...", flush=True)
             boot_dir = work / "boot"
