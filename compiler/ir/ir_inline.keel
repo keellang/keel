@@ -15,10 +15,12 @@ const max_spec_total: Int = 32; const max_spec_per_wrapper: Int = 8
 const max_spec_instrs: Int = 64; const max_spec_blocks: Int = 16
 const max_inline_rounds: Int = 3
 const max_closure_instrs: Int = 120; const max_closure_blocks: Int = 24
-const max_leaf_instrs: Int = 96; const max_leaf_blocks: Int = 16
+const max_leaf_instrs: Int = 32; const max_leaf_blocks: Int = 4
 const max_tiny_instrs: Int = 16; const max_tiny_blocks: Int = 4
 const max_mut_sroa_instrs: Int = 96; const max_mut_sroa_blocks: Int = 32
-const max_caller_instrs: Int = 3200; const max_caller_blocks: Int = 320
+const max_caller_instrs: Int = 1000; const max_caller_blocks: Int = 64
+const max_unsolicited_promote_cells: Int = 8
+const max_unsolicited_promote_blocks: Int = 32
 
 pub fn need[T](x: Option[T]) -> T / {} = match x {
   .Some(v) => v, .None => panic("missing entry in ir_inline")
@@ -393,17 +395,22 @@ fn promote_one_cell(f: ir.Func, cid: Int, elem_ty: ir.IrTy, def_lbl: Int, init_v
   f.copy(blocks = apply_aliases(final_bs, aliases))
 }
 
+fn is_simd_ty(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TU8x16 || t == ir.IrTy.TI32x4 || t == ir.IrTy.TI64x2 || t == ir.IrTy.TF64x2
+
 pub fn promote_cells(f: ir.Func, filter: Option[MutSet[Int]]) -> (ir.Func, Int) / Mut {
   if has_recover_or_async(f) || func_has_tvars(f) { return (f, 0) }
+  let unsolicited = match filter { .None => true, .Some(_) => false }
+  if unsolicited && f.blocks.len > max_unsolicited_promote_blocks { return (f, 0) }
   let candidates = MutList[(Int, ir.IrTy, Int)].new()
   f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
-    (.CellNew, .TCell(et)) if i.args.len == 1 && r.storable(et) => {
+    (.CellNew, .TCell(et)) if i.args.len == 1 && r.storable(et) && !is_simd_ty(et) => {
       let allowed = match filter { .None => true, .Some(s) => s.contains(i.dst) }
       if allowed && !cell_escapes(f, i.dst) { candidates.push((i.dst, et, b.label)) }
     },
     _ => unit
   }))
-  if candidates.len == 0 { return (f, 0) }
+  if candidates.len == 0 || (unsolicited && candidates.len > max_unsolicited_promote_cells) { return (f, 0) }
   let mut cur = f
   let mut count = 0
   let cs = candidates.snapshot()
@@ -420,7 +427,49 @@ pub fn promote_cells(f: ir.Func, filter: Option[MutSet[Int]]) -> (ir.Func, Int) 
 
 // ---- Call graph, safety summaries & 3.3 scoped fn wrapper specialization ----
 
-record FnInfo(instrs: Int, blocks: Int, calls: Int, has_return: Bool, has_forbidden: Bool, callees: List[String])
+record FnInfo(instrs: Int, blocks: Int, calls: Int, has_return: Bool, has_forbidden: Bool,
+  has_loop: Bool, has_builder: Bool, callees: List[String])
+
+fn has_cfg_cycle(f: ir.Func) -> Bool / Mut {
+  let bmap = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let color = MutMap[Int, Int].new()
+  let mut i = 0
+  while i < f.blocks.len {
+    let start = f.blocks[i].label
+    match color.get(start) {
+      .None => {
+        let stk = MutList[(Int, Int)].new()
+        ignore(color.insert(start, 1))
+        stk.push((start, 0))
+        while stk.len > 0 {
+          let top = stk[stk.len - 1]
+          let lbl = top.0
+          let ci = top.1
+          let ts: List[Int] = match bmap.get(lbl) { .Some(b) => targets(b), .None => [] }
+          if ci < ts.len {
+            stk.set(stk.len - 1, (lbl, ci + 1))
+            let nxt = ts[ci]
+            match color.get(nxt) {
+              .Some(1) => return true,
+              .Some(2) => unit,
+              _ => {
+                ignore(color.insert(nxt, 1))
+                stk.push((nxt, 0))
+              }
+            }
+          } else {
+            ignore(color.insert(lbl, 2))
+            ignore(stk.pop())
+          }
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  false
+}
 
 fn is_forbidden_op(op: ir.Opcode) -> Bool / {} = match op {
   .DeferPush => true, .DeferRun => true, .RecoverEnter(_) => true, .RecoverExit => true,
@@ -434,6 +483,7 @@ fn summarize_func(f: ir.Func) -> FnInfo / Mut {
   let mut instrs = 0
   let mut calls = 0
   let mut has_ret = false
+  let mut has_bldr = false
   let mut forb = f.self_tail || builtin.may_suspend(f.effects) || builtin.may_suspend(inst.row(f))
   let callees = MutList[String].new()
   let seen = MutSet[String].new()
@@ -442,6 +492,7 @@ fn summarize_func(f: ir.Func) -> FnInfo / Mut {
     b.code.for_each(i => {
       if is_forbidden_op(i.op) { forb = true }
       match i.op {
+        .BuilderNew => { has_bldr = true },
         .CallDirect(n) => { calls = calls + 1; if seen.insert(n) { callees.push(n) } },
         .ClosureMake(n) => { if seen.insert(n) { callees.push(n) } },
         .CallIndirect => { calls = calls + 1 }, .CallWitness(_) => { calls = calls + 1 }, _ => unit
@@ -449,7 +500,7 @@ fn summarize_func(f: ir.Func) -> FnInfo / Mut {
     })
     match b.term { .Return(_) => { has_ret = true }, .TailSelf(_) => { forb = true }, _ => unit }
   })
-  FnInfo(instrs, f.blocks.len, calls, has_ret, forb, callees.snapshot())
+  FnInfo(instrs, f.blocks.len, calls, has_ret, forb, has_cfg_cycle(f), has_bldr, callees.snapshot())
 }
 
 fn can_reach(infos: MutMap[String, FnInfo], start: String, goal: String) -> Bool / Mut {
@@ -674,17 +725,19 @@ fn specialize_wrappers(p: ir.Program, spec_targets: MutSet[String]) -> (ir.Progr
 
 enum InlineKind { NoInline, SingleClosure, SmallHelper, MutSroaHelper }
 
-fn classify_inline(caller: ir.Func, callee: ir.Func, info: FnInfo, ref_count: Int,
+fn classify_inline(caller: ir.Func, caller_has_builder: Bool, callee: ir.Func, info: FnInfo, ref_count: Int,
     cur_instrs: Int, cur_blocks: Int, spec_targets: MutSet[String]) -> InlineKind / {} {
   if callee.name == caller.name || info.has_forbidden || !info.has_return { return .NoInline }
   if cur_instrs + info.instrs > max_caller_instrs || cur_blocks + info.blocks > max_caller_blocks { return .NoInline }
+  let caller_step_only = (!is_pure_func(caller) && !is_mut_only_func(caller)) || caller_has_builder
   let is_clos = is_closure_name(callee.name)
   let is_sp = is_spec_name(callee.name)
   if (is_sp || (is_clos && (has_scoped_or_cell_param(callee) || spec_targets.contains(callee.name)))) &&
      ref_count == 1 && info.instrs <= max_closure_instrs && info.blocks <= max_closure_blocks {
+    if caller_step_only && info.has_loop { return .NoInline }
     return .SingleClosure
   }
-  if !is_clos && !is_sp && is_pure_func(callee) && callee.params.len > 0 {
+  if !is_clos && !is_sp && is_pure_func(callee) && callee.params.len > 0 && !caller_step_only && !info.has_loop {
     if (info.calls == 0 && info.instrs <= max_leaf_instrs && info.blocks <= max_leaf_blocks) ||
        (info.instrs <= max_tiny_instrs && info.blocks <= max_tiny_blocks) { return .SmallHelper }
   }
@@ -769,6 +822,7 @@ fn inline_in_func(f: ir.Func, fn_map: MutMap[String, ir.Func], infos: MutMap[Str
   let next_lbl = MutList[Int].new(); next_lbl.push(0)
   let mut cur_instrs = 0
   let mut cur_blocks = f.blocks.len
+  let mut cur_has_builder = need(infos.get(f.name)).has_builder
   f.blocks.for_each(b => {
     if b.label >= next_lbl[0] { next_lbl.set(0, b.label + 1) }
     b.params.for_each(p => if p.0 >= next_ssa[0] { next_ssa.set(0, p.0 + 1) })
@@ -791,7 +845,7 @@ fn inline_in_func(f: ir.Func, fn_map: MutMap[String, ir.Func], infos: MutMap[Str
             .Some(callee) => {
               let cinfo = need(infos.get(cname))
               let rcnt = match refs.get(cname) { .Some(v) => v, .None => 0 }
-              let kind = classify_inline(f, callee, cinfo, rcnt, cur_instrs, cur_blocks, spec_targets)
+              let kind = classify_inline(f, cur_has_builder, callee, cinfo, rcnt, cur_instrs, cur_blocks, spec_targets)
               match kind {
                 .NoInline => false,
                 _ => {
@@ -818,6 +872,7 @@ fn inline_in_func(f: ir.Func, fn_map: MutMap[String, ir.Func], infos: MutMap[Str
                               cur_blk = cont; cur_instrs = cur_instrs + cinfo.instrs - 1; cur_blocks = cur_blocks + cinfo.blocks + 1
                             }
                           }
+                          if cinfo.has_builder { cur_has_builder = true }
                           changed = true
                           let s0 = stats[0]
                           stats.set(0, match kind {
