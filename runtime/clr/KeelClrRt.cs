@@ -25,6 +25,8 @@ namespace Keel.Clr
     public delegate void InitFn(Rt rt);
     public delegate int StepFn(Frame f, Rt rt);
     public delegate Val FastFn(Rt rt, int depth, Val[] args);
+    public delegate long MapI64Fn(Rt rt, int depth, long value);
+    public delegate double MapF64Fn(Rt rt, int depth, double value);
 
     public struct Span
     {
@@ -101,7 +103,16 @@ namespace Keel.Clr
 
     public sealed class Table
     {
-        public List<Entry> Ordered = new List<Entry>();
+        public List<Entry> Ordered;
+        private bool _shared;
+
+        public Table() { Ordered = new List<Entry>(); }
+        private Table(Table source)
+        {
+            Ordered = source.Ordered;
+            Buckets = source.Buckets;
+            _shared = true;
+        }
         public Entry[] Buckets;
 
         [MethodImpl((MethodImplOptions)256)]
@@ -128,6 +139,7 @@ namespace Keel.Clr
 
         public void Add(long h, Val key, Val item)
         {
+            if (_shared) Detach(null);
             Entry[] b = Buckets;
             if (b == null)
             {
@@ -147,6 +159,7 @@ namespace Keel.Clr
 
         public void Remove(Entry target)
         {
+            if (_shared) target = Detach(target);
             Entry[] b = Buckets;
             if (b != null)
             {
@@ -178,21 +191,40 @@ namespace Keel.Clr
 
         public Table Clone()
         {
-            Table t = new Table();
-            int n = Ordered.Count;
+            _shared = true;
+            return new Table(this);
+        }
+
+        // Entries and their bucket links are shared too. Remap a lookup made
+        // before detaching by identity, preserving the original insertion order.
+        private Entry Detach(Entry target)
+        {
+            List<Entry> old = Ordered;
+            Table copy = new Table();
+            int n = old.Count;
             if (n > 0)
             {
                 int cap = 8;
                 while (cap < n) cap *= 2;
-                t.Buckets = new Entry[cap];
-                t.Ordered.Capacity = n;
-                for (int i = 0; i < n; i++)
-                {
-                    Entry e = Ordered[i];
-                    t.Add(e.Hash, e.Key, e.Item);
-                }
+                copy.Buckets = new Entry[cap];
+                copy.Ordered.Capacity = n;
             }
-            return t;
+            Entry replacement = null;
+            foreach (Entry e in old)
+            {
+                copy.Add(e.Hash, e.Key, e.Item);
+                if (e == target) replacement = copy.Ordered[copy.Ordered.Count - 1];
+            }
+            Ordered = copy.Ordered;
+            Buckets = copy.Buckets;
+            _shared = false;
+            return replacement;
+        }
+
+        internal void Replace(Entry target, Val item)
+        {
+            if (_shared) target = Detach(target);
+            target.Item = item;
         }
     }
 
@@ -283,6 +315,11 @@ namespace Keel.Clr
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PopDiscard()
+        {
+            if (Len != 0) Len--;
+        }
+
         public Val Pop()
         {
             int n = Len;
@@ -660,21 +697,29 @@ namespace Keel.Clr
         {
             return PKind == 0 ? ((List<Val>)Obj).Count : TagInt;
         }
-        public List<Val> EnsureBoxedList()
+        public List<Val> SnapshotBoxedList()
         {
-            if (PKind == 0) return (List<Val>)Obj;
+            byte pk = Volatile.Read(ref PKind);
+            object obj = Volatile.Read(ref Obj);
+            if (pk == 0) return (List<Val>)obj;
             int n = TagInt;
             List<Val> xs = new List<Val>(n);
-            if (PKind == 1)
+            if (pk == 1)
             {
-                long[] ia = (long[])Obj;
+                long[] ia = (long[])obj;
                 for (int i = 0; i < n; i++) xs.Add(MakeInt(ia[i]));
             }
             else
             {
-                double[] da = (double[])Obj;
+                double[] da = (double[])obj;
                 for (int i = 0; i < n; i++) xs.Add(ScalarOps.FloatFromBits(BitConverter.DoubleToInt64Bits(da[i])));
             }
+            return xs;
+        }
+        public List<Val> EnsureBoxedList()
+        {
+            if (PKind == 0) return (List<Val>)Obj;
+            List<Val> xs = SnapshotBoxedList();
             Obj = xs;
             PKind = 0;
             return xs;
@@ -1077,6 +1122,8 @@ namespace Keel.Clr
         public int MaxSlot;
         public StepFn Step;
         public FastFn Fast;
+        public MapI64Fn MapI64;
+        public MapF64Fn MapF64;
         public Val ZeroCapClosure;
         public List<int> EntryParamSlots = new List<int>();
         public List<string> Effects = new List<string>();
@@ -1544,7 +1591,7 @@ namespace Keel.Clr
                     }
                 case ValKind.List:
                     {
-                        List<Val> xs = v.EnsureBoxedList();
+                        List<Val> xs = v.SnapshotBoxedList();
                         return "[" + JoinValues(xs.ToArray()) + "]";
                     }
                 case ValKind.Set:
@@ -2340,7 +2387,7 @@ namespace Keel.Clr
                         for (int i = 0; i < n; i++) s = WriteInt(s, ia[i]);
                         return s;
                     }
-                    return SeqHashArr(rt, depth, at, h, 0x14, key.EnsureBoxedList(), out err);
+                    return SeqHashArr(rt, depth, at, h, 0x14, key.SnapshotBoxedList(), out err);
                 case ValKind.Variant:
                     {
                         string kOwner = key.VarOwner(), kTag = key.S;
@@ -2582,15 +2629,16 @@ namespace Keel.Clr
             Entry found = Lookup(rt, depth, at, t, h, key, out err);
             if (err != null) return null;
             bool present = found != null;
-            Val prev = present ? Val.Some(found.Item) : Val.NoneVal;
+            Val prev = present && op != "insert_discard" ? Val.Some(found.Item) : Val.NoneVal;
             switch (op)
             {
                 case "get": return prev;
                 case "contains": return Val.MakeBool(present);
+                case "insert_discard":
                 case "insert":
                     if (isMap)
                     {
-                        if (!present) t.Add(h, key, args[1]); else found.Item = args[1];
+                        if (!present) t.Add(h, key, args[1]); else t.Replace(found, args[1]);
                         changed = true;
                         return prev;
                     }
@@ -3237,6 +3285,10 @@ namespace Keel.Clr
         public readonly ManualResetEventSlim Signal = new ManualResetEventSlim(false);
         public int Waiting;
 
+        // Socket APIs require the token at submission. The scheduler submits
+        // one operation at a time and transfers this source only on suspension.
+        public CancellationTokenSource ReadyCts = new CancellationTokenSource();
+
         public long AddSocket(Socket s)
         {
             long h = Interlocked.Increment(ref _nextHandle);
@@ -3316,6 +3368,7 @@ namespace Keel.Clr
                 try { kv.Value.Dispose(); } catch { }
             }
             _sockets.Clear();
+            ReadyCts.Dispose();
             Signal.Dispose();
         }
     }
@@ -3688,6 +3741,15 @@ namespace Keel.Clr
             }
         }
 
+        private static Val ReadResult(byte[] buf, int n, bool pooled)
+        {
+            if (n == 0) return Val.Ok(Val.EmptyBytesVal);
+            if (!pooled && n == buf.Length) return Val.Ok(Val.MakeBytes(buf));
+            byte[] exact = GC.AllocateUninitializedArray<byte>(n);
+            Buffer.BlockCopy(buf, 0, exact, 0, n);
+            return Val.Ok(Val.MakeBytes(exact));
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ParkForIoWithCts(CancellationTokenSource cts, out int fid, out int gen)
         {
@@ -3761,7 +3823,7 @@ namespace Keel.Clr
             {
                 Socket ls;
                 if (!_net.TryGetSocket(xs[0].I, out ls)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
-                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationTokenSource cts = _net.ReadyCts;
                 CancellationToken ct = cts.Token;
                 ValueTask<Socket> vt;
                 try { vt = ls.AcceptAsync(ct); }
@@ -3773,12 +3835,13 @@ namespace Keel.Clr
                     IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
                     return SetVal(f, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
                 }
-                if (vt.IsFaulted)
+                if (vt.IsFaulted || vt.IsCanceled)
                 {
                     try { vt.GetAwaiter().GetResult(); }
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
+                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
                 ValueTaskAwaiter<Socket> aw = vt.GetAwaiter();
@@ -3786,7 +3849,6 @@ namespace Keel.Clr
                 {
                     Socket client;
                     try { client = aw.GetResult(); }
-                    catch (OperationCanceledException) { return; }
                     catch (Exception ex)
                     {
                         if (ct.IsCancellationRequested) return;
@@ -3813,7 +3875,7 @@ namespace Keel.Clr
                 try { ip = NetManager.ResolveIp(host); }
                 catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 Socket s = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationTokenSource cts = _net.ReadyCts;
                 CancellationToken ct = cts.Token;
                 ValueTask vt;
                 try { vt = s.ConnectAsync(new IPEndPoint(ip, (int)port), ct); }
@@ -3823,20 +3885,20 @@ namespace Keel.Clr
                     long ch = _net.AddSocket(s);
                     return SetVal(f, Val.Ok(Val.MakeInt(ch)));
                 }
-                if (vt.IsFaulted)
+                if (vt.IsFaulted || vt.IsCanceled)
                 {
                     try { s.Dispose(); } catch { }
                     try { vt.GetAwaiter().GetResult(); }
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
+                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
                 ValueTaskAwaiter aw = vt.GetAwaiter();
                 aw.UnsafeOnCompleted(() =>
                 {
                     try { aw.GetResult(); }
-                    catch (OperationCanceledException) { try { s.Dispose(); } catch { } return; }
                     catch (Exception ex)
                     {
                         try { s.Dispose(); } catch { }
@@ -3858,35 +3920,29 @@ namespace Keel.Clr
                 if (maxB < 0L) return SetVal(f, Val.Err(Val.MakeString("negative read length")));
                 if (maxB == 0L) return SetVal(f, Val.Ok(Val.EmptyBytesVal));
                 int cap = maxB > 1048576L ? 1048576 : (int)maxB;
-                bool usePool = cap > 4096;
+                bool usePool = cap >= 256;
                 byte[] buf = usePool ? ArrayPool<byte>.Shared.Rent(cap) : GC.AllocateUninitializedArray<byte>(cap);
-                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationTokenSource cts = _net.ReadyCts;
                 CancellationToken ct = cts.Token;
                 ValueTask<int> vt;
                 try { vt = sock.ReceiveAsync(new Memory<byte>(buf, 0, cap), SocketFlags.None, ct); }
                 catch (Exception ex) { if (usePool) ArrayPool<byte>.Shared.Return(buf); return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
-                if (vt.IsCompletedSuccessfully)
+                if (vt.IsCompleted)
                 {
-                    int n = vt.Result;
-                    Val res;
-                    if (n == 0) res = Val.Ok(Val.EmptyBytesVal);
-                    else if (!usePool && n == cap) res = Val.Ok(Val.MakeBytes(buf));
-                    else
+                    try
                     {
-                        byte[] exact = GC.AllocateUninitializedArray<byte>(n);
-                        Buffer.BlockCopy(buf, 0, exact, 0, n);
-                        res = Val.Ok(Val.MakeBytes(exact));
+                        int n;
+                        try { n = vt.GetAwaiter().GetResult(); }
+                        catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                        return SetVal(f, ReadResult(buf, n, usePool));
                     }
-                    if (usePool) ArrayPool<byte>.Shared.Return(buf);
-                    return SetVal(f, res);
-                }
-                if (vt.IsFaulted)
-                {
-                    if (usePool) ArrayPool<byte>.Shared.Return(buf);
-                    try { vt.GetAwaiter().GetResult(); }
-                    catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
+                    finally
+                    {
+                        if (usePool) ArrayPool<byte>.Shared.Return(buf);
+                    }
                 }
                 int fid, gen;
+                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
                 ValueTaskAwaiter<int> aw = vt.GetAwaiter();
@@ -3896,7 +3952,6 @@ namespace Keel.Clr
                     {
                         int n;
                         try { n = aw.GetResult(); }
-                        catch (OperationCanceledException) { return; }
                         catch (Exception ex)
                         {
                             if (ct.IsCancellationRequested) return;
@@ -3904,11 +3959,7 @@ namespace Keel.Clr
                             return;
                         }
                         if (ct.IsCancellationRequested) return;
-                        if (n == 0) { nm.Post(fid, gen, Val.Ok(Val.EmptyBytesVal)); return; }
-                        if (!usePool && n == cap) { nm.Post(fid, gen, Val.Ok(Val.MakeBytes(buf))); return; }
-                        byte[] exact = GC.AllocateUninitializedArray<byte>(n);
-                        Buffer.BlockCopy(buf, 0, exact, 0, n);
-                        nm.Post(fid, gen, Val.Ok(Val.MakeBytes(exact)));
+                        nm.Post(fid, gen, ReadResult(buf, n, usePool));
                     }
                     finally
                     {
@@ -3923,7 +3974,7 @@ namespace Keel.Clr
                 if (!_net.TryGetSocket(xs[0].I, out sock)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
                 byte[] raw = xs[1].RawBytes();
                 if (raw.Length == 0) return SetVal(f, Val.Ok(Val.MakeInt(0)));
-                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
+                CancellationTokenSource cts = _net.ReadyCts;
                 CancellationToken ct = cts.Token;
                 ValueTask<int> vt;
                 try { vt = sock.SendAsync(new ReadOnlyMemory<byte>(raw), SocketFlags.None, ct); }
@@ -3932,12 +3983,13 @@ namespace Keel.Clr
                 {
                     return SetVal(f, Val.Ok(Val.MakeInt(vt.Result)));
                 }
-                if (vt.IsFaulted)
+                if (vt.IsFaulted || vt.IsCanceled)
                 {
                     try { vt.GetAwaiter().GetResult(); }
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
+                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
                 NetManager nm = _net;
                 ValueTaskAwaiter<int> aw = vt.GetAwaiter();
@@ -3945,7 +3997,6 @@ namespace Keel.Clr
                 {
                     int n;
                     try { n = aw.GetResult(); }
-                    catch (OperationCanceledException) { return; }
                     catch (Exception ex)
                     {
                         if (ct.IsCancellationRequested) return;
@@ -4072,6 +4123,8 @@ namespace Keel.Clr
         }
 
         public void BindFast(FastFn fast) { _curFunc.Fast = fast; }
+        public void BindMapI64(MapI64Fn map) { _curFunc.MapI64 = map; }
+        public void BindMapF64(MapF64Fn map) { _curFunc.MapF64 = map; }
         public void AddFuncParamSlot(int slot) { _curFunc.EntryParamSlots.Add(slot); }
         public void AddFuncEffect(string eff) { _curFunc.Effects.Add(eff); }
 
@@ -4283,7 +4336,7 @@ namespace Keel.Clr
         private int StartIter(Frame f, Val recv, Val cb, bool mapping)
         {
             Val c = ColOps.Contents(recv);
-            List<Val> items = c.EnsureBoxedList();
+            List<Val> items = c.SnapshotBoxedList();
             int ver = recv.Kind == ValKind.Mutable ? ((MutCol)recv.Obj).Version : 0;
             IterationState it = new IterationState
             {
@@ -4720,6 +4773,40 @@ namespace Keel.Clr
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
+        private int MapPrimitive<T>(Frame f, T[] input, int len, Func<Rt, int, T, T> map)
+        {
+            int depth = f.Depth + 1;
+            T[] output = new T[len];
+            if (len < 16 || Environment.ProcessorCount == 1)
+            {
+                try
+                {
+                    for (int i = 0; i < len; i++) output[i] = map(this, depth, input[i]);
+                }
+                catch (GuestPanicException gp) { return PauseErr(gp.Failure); }
+            }
+            else
+            {
+                int workers = Math.Min(Environment.ProcessorCount, (len + 7) / 8);
+                int chunk = (len + workers - 1) / workers;
+                Failure[] errors = new Failure[workers];
+                Parallel.For(0, workers, w =>
+                {
+                    int lo = w * chunk;
+                    int hi = Math.Min(len, lo + chunk);
+                    Rt worker = new Rt(this);
+                    try
+                    {
+                        for (int i = lo; i < hi; i++) output[i] = map(worker, depth, input[i]);
+                    }
+                    catch (GuestPanicException gp) { errors[w] = gp.Failure; }
+                });
+                // Each chunk stops at its first panic. Report the lowest input index.
+                foreach (Failure error in errors) if (error != null) return PauseErr(error);
+            }
+            return SetVal(f, new Val { Kind = ValKind.List, PKind = (byte)(typeof(T) == typeof(long) ? 1 : 2), Obj = output, TagInt = len });
+        }
+
         private int ExecParMap(Frame f, Val listVal, Val cb, Span at)
         {
             if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256)
@@ -4728,6 +4815,10 @@ namespace Keel.Clr
                 Val c = ColOps.Contents(listVal);
                 int len = c.ListLen();
                 if (len == 0) return SetVal(f, Val.MakeList(new List<Val>(0)));
+                if (c.PKind == 1 && pfi.MapI64 != null)
+                    return MapPrimitive<long>(f, (long[])c.Obj, len, pfi.MapI64.Invoke);
+                if (c.PKind == 2 && pfi.MapF64 != null)
+                    return MapPrimitive<double>(f, (double[])c.Obj, len, pfi.MapF64.Invoke);
                 Val[] caps = cb.ClosureCaps();
                 int nextDepth = f.Depth + 1;
                 if (len >= 16 && Environment.ProcessorCount > 1)
@@ -4821,7 +4912,7 @@ namespace Keel.Clr
         [MethodImpl(MethodImplOptions.NoInlining)]
         private int ExecParReduce(Frame f, Val listVal, Val cb, Span at)
         {
-            List<Val> items = listVal.EnsureBoxedList();
+            List<Val> items = listVal.SnapshotBoxedList();
             if (items.Count == 0) return SetVal(f, Val.NoneVal);
             if (!_bounded && _maxDepth > 260 && f.Depth + 1 < 256 && items.Count >= 16)
             {
@@ -5736,12 +5827,18 @@ namespace Keel.Clr
         {
             Val c = ColOps.Contents(recv);
             if (c.Kind == ValKind.List) return (long)c.ListLen();
+            if (c.Kind == ValKind.Bytes && c.S != null) return c.TagInt;
             if (c.Kind == ValKind.Bytes || c.Kind == ValKind.Slice) return (long)c.RawBytes().Length;
             return ColOps.LengthOf(c);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetDirectI64(Rt rt, Val recv, long idx, int spanId)
         {
+            if (recv.S != null)
+            {
+                if ((ulong)idx >= (ulong)(uint)recv.TagInt) ThrowOob(rt, spanId);
+                return ViewByte(recv, (int)idx);
+            }
             byte[] raw = (byte[])recv.Obj;
             if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
             return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
@@ -5749,6 +5846,7 @@ namespace Keel.Clr
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetUncheckedI64(Val recv, long idx)
         {
+            if (recv.S != null) return ViewByte(recv, (int)idx);
             return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference((byte[])recv.Obj), (nint)idx);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -5786,6 +5884,47 @@ namespace Keel.Clr
             return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
         }
         [MethodImpl((MethodImplOptions)256)]
+        public static Val StrBytesView(Val s)
+        {
+            // Only emitted for local len/byte_at/index uses. Validate at the
+            // conversion site, just as StrictUtf8.GetBytes would.
+            int count = ScalarOps.StrictUtf8.GetByteCount(s.S);
+            return new Val { Kind = ValKind.Bytes, S = s.S, TagInt = count };
+        }
+
+        private static long ViewByte(Val view, int index)
+        {
+            string s = view.S;
+            if (view.TagInt == s.Length) return s[index];
+            byte[] cached = Volatile.Read(ref view.Obj) as byte[];
+            if (cached != null) return cached[index];
+            // Remember the last scalar boundary for sequential scans. A
+            // backwards read materializes and caches UTF-8 bytes once to stay O(n).
+            long cursor = Interlocked.Read(ref view.I);
+            int offset = (int)(cursor >> 32);
+            int pos = (int)cursor;
+            if (index < offset)
+            {
+                cached = ScalarOps.StrictUtf8.GetBytes(s);
+                Volatile.Write(ref view.Obj, cached);
+                return cached[index];
+            }
+            Span<byte> encoded = stackalloc byte[4];
+            while (true)
+            {
+                System.Text.Rune rune = System.Text.Rune.GetRuneAt(s, pos);
+                int width = rune.Utf8SequenceLength;
+                if (index - offset < width)
+                {
+                    Interlocked.Exchange(ref view.I, ((long)offset << 32) | (uint)pos);
+                    rune.EncodeToUtf8(encoded);
+                    return encoded[index - offset];
+                }
+                offset += width;
+                pos += rune.Utf16SequenceLength;
+            }
+        }
+
         public static Val StrToBytes(Val s) { return Val.MakeBytes(ScalarOps.StrictUtf8.GetBytes(s.S)); }
         [MethodImpl((MethodImplOptions)256)]
         public static long StrByteLenI64(Val v)
@@ -6098,6 +6237,24 @@ namespace Keel.Clr
             }
             ColOps.Contents(recv).ListPushVal(val);
         }
+        public static void MutListPopDiscard(Val recv)
+        {
+            MutCol m = (MutCol)recv.Obj;
+            Val c = m.Content;
+            if (c.PKind == 0)
+            {
+                List<Val> items = (List<Val>)c.Obj;
+                if (items.Count == 0) return;
+                items.RemoveAt(items.Count - 1); // also clears the reference
+            }
+            else
+            {
+                if (c.TagInt == 0) return;
+                c.TagInt--;
+            }
+            m.Version++;
+        }
+
         public static Val MutListPopVal(Val recv)
         {
             MutCol m = (MutCol)recv.Obj;
@@ -6181,7 +6338,7 @@ namespace Keel.Clr
             ColOps.Changed(recv);
             if (e == null) { t.Add(h, keyStr, item); return Val.NoneVal; }
             Val prev = Val.Some(e.Item);
-            e.Item = item;
+            t.Replace(e, item);
             return prev;
         }
         public static void MapInsertStrVoid(Val recv, Val keyStr, Val item)
@@ -6192,7 +6349,7 @@ namespace Keel.Clr
             Entry e = KeyOps.LookupStr(t, h, s);
             ColOps.Changed(recv);
             if (e == null) t.Add(h, keyStr, item);
-            else e.Item = item;
+            else t.Replace(e, item);
         }
         public static Val MapRemoveStr(Val recv, Val keyStr)
         {
@@ -6227,7 +6384,7 @@ namespace Keel.Clr
             ColOps.Changed(recv);
             if (e == null) { t.Add(h, Val.MakeInt(key), item); return Val.NoneVal; }
             Val prev = Val.Some(e.Item);
-            e.Item = item;
+            t.Replace(e, item);
             return prev;
         }
         public static void MapInsertI64Void(Val recv, long key, Val item)
@@ -6237,7 +6394,7 @@ namespace Keel.Clr
             Entry e = KeyOps.LookupI64(t, h, key);
             ColOps.Changed(recv);
             if (e == null) t.Add(h, Val.MakeInt(key), item);
-            else e.Item = item;
+            else t.Replace(e, item);
         }
         public static Val MapRemoveI64(Val recv, long key)
         {
