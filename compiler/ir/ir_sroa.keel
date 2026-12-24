@@ -1,0 +1,768 @@
+package keel_compiler version "1.2.1"
+module ir.ir_sroa
+
+import module ir.ir
+import module ir.ir_inline as inl
+import module ir.ir_rules as r
+import module support.diag
+
+pub record SroaStats(st_tuples_eliminated: Int, st_options_eliminated: Int,
+  st_list_gets_sroa: Int, st_mutlist_pops_sroa: Int)
+pub fn empty_stats() -> SroaStats / {} = SroaStats(0, 0, 0, 0)
+
+fn add_stats(a: SroaStats, b: SroaStats) -> SroaStats / {} = SroaStats(
+  a.st_tuples_eliminated + b.st_tuples_eliminated,
+  a.st_options_eliminated + b.st_options_eliminated,
+  a.st_list_gets_sroa + b.st_list_gets_sroa,
+  a.st_mutlist_pops_sroa + b.st_mutlist_pops_sroa)
+
+fn max_ssa_id(f: ir.Func) -> Int / {} {
+  let mut m = 0
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if p.0 >= m { m = p.0 + 1 })
+    b.code.for_each(i => if i.dst >= m { m = i.dst + 1 })
+  })
+  m
+}
+
+fn dfs_reach(bmap: MutMap[Int, ir.Block], seen: MutSet[Int], lbl: Int) -> Unit / Mut {
+  if seen.insert(lbl) { inl.targets(inl.need(bmap.get(lbl))).for_each(t => dfs_reach(bmap, seen, t)) }
+}
+
+fn prune_unreachable(f: ir.Func) -> ir.Func / Mut {
+  let bmap = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let seen = MutSet[Int].new()
+  dfs_reach(bmap, seen, f.entry)
+  if seen.len == f.blocks.len { return f }
+  f.copy(blocks = List[ir.Block].build { out =>
+    f.blocks.for_each(b => if seen.contains(b.label) { out.push(b) })
+  })
+}
+
+// ---- CFG dominators & predecessor counts ----
+
+record DomInfo(idom: MutMap[Int, Int], edge_preds: MutMap[Int, Int], handlers: MutSet[Int])
+
+fn dfs_post(bmap: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], lbl: Int) -> Unit / Mut {
+  if seen.insert(lbl) { inl.targets(inl.need(bmap.get(lbl))).for_each(t => dfs_post(bmap, seen, post, t)); post.push(lbl) }
+}
+
+fn intersect_dom(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if inl.need(rank.get(a)) > inl.need(rank.get(b)) { a = inl.need(dom.get(a)) } else { b = inl.need(dom.get(b)) }
+  }
+  a
+}
+
+fn compute_dom(f: ir.Func) -> DomInfo / Mut {
+  let bmap = MutMap[Int, ir.Block].new()
+  f.blocks.for_each(b => ignore(bmap.insert(b.label, b)))
+  let post = MutList[Int].new()
+  dfs_post(bmap, MutSet[Int].new(), post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let preds = MutMap[Int, List[Int]].new()
+  let edge_preds = MutMap[Int, Int].new()
+  let handlers = MutSet[Int].new()
+  let order = MutList[Int].new()
+  let mut k = post.len
+  while k > 0 {
+    k = k - 1
+    let id = post[k]
+    ignore(rank.insert(id, order.len)); order.push(id)
+    let b = inl.need(bmap.get(id))
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit })
+    inl.targets(b).for_each(t => {
+      let old: List[Int] = match preds.get(t) { .Some(xs) => xs, .None => [] }
+      ignore(preds.insert(t, r.append(old, id)))
+      ignore(edge_preds.insert(t, match edge_preds.get(t) { .Some(n) => n + 1, .None => 1 }))
+    })
+  }
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(f.entry, f.entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps = inl.need(preds.get(id))
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        if dom.contains(ps[j]) { parent = if parent < 0 { ps[j] } else { intersect_dom(rank, dom, ps[j], parent) } }
+        j = j + 1
+      }
+      if !dom.contains(id) || inl.need(dom.get(id)) != parent { ignore(dom.insert(id, parent)); changed = true }
+      k = k + 1
+    }
+  }
+  DomInfo(dom, edge_preds, handlers)
+}
+
+fn dominates(dom: MutMap[Int, Int], a: Int, b: Int) -> Bool / {} {
+  let mut id = b
+  while id != a {
+    match dom.get(id) { .None => return false, .Some(p) => { if id == p { return false }; id = p } }
+  }
+  true
+}
+
+// ---- Exhaustive escape predicates ----
+
+fn tuple_only_uses(f: ir.Func, tid: Int, arity: Int) -> Bool / {} {
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.code.for_each(i => if r.has(i.args, tid) {
+      match i.op {
+        .TupleGet(k) if i.args.len == 1 && i.args[0] == tid && k >= 0 && k < arity => unit,
+        _ => { ok = false }
+      }
+    })
+    inl.edges(b.term).for_each(e => if r.has(e.args, tid) { ok = false })
+    match b.term {
+      .Branch(c, _, _) if c == tid => ok = false, .SwitchTag(v, _, _) if v == tid => ok = false,
+      .Return(v) if v == tid => ok = false, .TailSelf(xs) if r.has(xs, tid) => ok = false, _ => unit
+    }
+  })
+  ok
+}
+
+fn option_only_uses(f: ir.Func, oid: Int) -> Bool / {} {
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.code.for_each(i => if r.has(i.args, oid) {
+      match i.op {
+        .TagIs(t) if i.args.len == 1 && i.args[0] == oid && (t == "Some" || t == "None") => unit,
+        .Payload(0) if i.args.len == 1 && i.args[0] == oid => unit,
+        _ => { ok = false }
+      }
+    })
+    inl.edges(b.term).for_each(e => if r.has(e.args, oid) { ok = false })
+    match b.term {
+      .Branch(c, _, _) if c == oid => ok = false, .SwitchTag(_, _, _) => unit,
+      .Return(v) if v == oid => ok = false, .TailSelf(xs) if r.has(xs, oid) => ok = false, _ => unit
+    }
+  })
+  ok
+}
+
+fn default_lit_for(t: ir.IrTy) -> Option[ir.Literal] / {} = match t {
+  .TInt => .Some(.LInt(0)), .TFloat => .Some(.LFloat(0)), .TBool => .Some(.LBool(false)),
+  .TUnit => .Some(.LUnit), .TRune => .Some(.LRune(0)), _ => .None
+}
+
+fn switch_option_edge(tag: String, cs: List[(String, ir.Edge)], fb: ir.Edge) -> ir.Edge / {} =
+  match r.assoc(cs, tag) { .Some(e) => e, .None => fb }
+
+// ---- Pattern 1: Non-escaping Tuple block-param & TupleMake -> TupleGet SROA ----
+
+fn sroa_tuple_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
+  let defs = MutMap[Int, ir.Instr].new()
+  let handlers = MutSet[Int].new()
+  let incoming = MutMap[Int, List[List[Int]]].new()
+  f.blocks.for_each(b => {
+    b.code.for_each(i => {
+      ignore(defs.insert(i.dst, i))
+      match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit }
+    })
+    inl.edges(b.term).for_each(e => {
+      let old: List[List[Int]] = match incoming.get(e.label) { .Some(xs) => xs, .None => [] }
+      ignore(incoming.insert(e.label, r.append(old, e.args)))
+    })
+  })
+  let mut target_blk = -1
+  let mut target_pidx = -1
+  let mut target_pid = -1
+  let mut target_items: List[ir.IrTy] = []
+  let mut bi = 0
+  while bi < f.blocks.len && target_blk < 0 {
+    let b = f.blocks[bi]
+    if b.label != f.entry && !handlers.contains(b.label) && b.params.len > 0 {
+      match incoming.get(b.label) {
+        .Some(es) if es.len > 0 => {
+          let mut pi = 0
+          while pi < b.params.len && target_blk < 0 {
+            let (pid, pty) = b.params[pi]
+            match pty {
+              .TTuple(items) if items.len >= 2 && tuple_only_uses(f, pid, items.len) => {
+                let mut all_tm = true
+                let mut ei = 0
+                while ei < es.len {
+                  match defs.get(es[ei][pi]) {
+                    .Some(di) if di.op == ir.Opcode.TupleMake && di.args.len == items.len => unit,
+                    _ => { all_tm = false; break }
+                  }
+                  ei = ei + 1
+                }
+                if all_tm { target_blk = b.label; target_pidx = pi; target_pid = pid; target_items = items }
+              },
+              _ => unit
+            }
+            pi = pi + 1
+          }
+        },
+        _ => unit
+      }
+    }
+    bi = bi + 1
+  }
+  if target_blk < 0 { return (f, false) }
+  let mut next_id = max_ssa_id(f)
+  let new_pids = List[Int].build { out =>
+    let mut k = 0
+    while k < target_items.len { out.push(next_id); next_id = next_id + 1; k = k + 1 }
+  }
+  let aliases = MutMap[Int, Int].new()
+  fn rw_edge(defs: MutMap[Int, ir.Instr], tlbl: Int, pidx: Int, e: ir.Edge) -> ir.Edge / {} {
+    if e.label != tlbl { return e }
+    let tm = inl.need(defs.get(e.args[pidx]))
+    ir.Edge(e.label, List[Int].build { out =>
+      let mut j = 0
+      while j < e.args.len {
+        if j == pidx { tm.args.for_each(a => out.push(a)) } else { out.push(e.args[j]) }
+        j = j + 1
+      }
+    })
+  }
+  let bs = f.blocks.map(b => {
+    let params = if b.label == target_blk {
+      List[(Int, ir.IrTy)].build { out =>
+        let mut j = 0
+        while j < b.params.len {
+          if j == target_pidx {
+            let mut k = 0
+            while k < new_pids.len { out.push((new_pids[k], target_items[k])); k = k + 1 }
+          } else { out.push(b.params[j]) }
+          j = j + 1
+        }
+      }
+    } else { b.params }
+    let code = List[ir.Instr].build { out =>
+      b.code.for_each(i => match i.op {
+        .TupleGet(k) if i.args.len == 1 && i.args[0] == target_pid => ignore(aliases.insert(i.dst, new_pids[k])),
+        _ => out.push(i)
+      })
+    }
+    let term: ir.Terminator = match b.term {
+      .Goto(e) => .Goto(rw_edge(defs, target_blk, target_pidx, e)),
+      .Branch(c, y, n) => .Branch(c, rw_edge(defs, target_blk, target_pidx, y), rw_edge(defs, target_blk, target_pidx, n)),
+      .SwitchTag(v, cs, fb) => .SwitchTag(v, cs.map(p => (p.0, rw_edge(defs, target_blk, target_pidx, p.1))), rw_edge(defs, target_blk, target_pidx, fb)),
+      other => other
+    }
+    b.copy(params = params, code = code, term = term)
+  })
+  (f.copy(blocks = inl.apply_aliases(bs, aliases)), true)
+}
+
+fn sroa_direct_tuples(f: ir.Func) -> (ir.Func, Int) / Mut {
+  let elim = MutMap[Int, List[Int]].new()
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .TupleMake if i.args.len >= 2 && tuple_only_uses(f, i.dst, i.args.len) => ignore(elim.insert(i.dst, i.args)),
+    _ => unit
+  }))
+  if elim.len == 0 { return (f, 0) }
+  let aliases = MutMap[Int, Int].new()
+  let bs = f.blocks.map(b => b.copy(code = List[ir.Instr].build { out =>
+    b.code.for_each(i => {
+      if elim.contains(i.dst) { unit }
+      else {
+        match i.op {
+          .TupleGet(k) if i.args.len == 1 && elim.contains(i.args[0]) =>
+            ignore(aliases.insert(i.dst, inl.resolve_alias(aliases, inl.need(elim.get(i.args[0]))[k]))),
+          _ => out.push(i)
+        }
+      }
+    })
+  }))
+  (f.copy(blocks = inl.apply_aliases(bs, aliases)), elim.len)
+}
+
+// ---- Pattern 2: Non-escaping Option Variant & block-param SROA ----
+
+fn sroa_option_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
+  let defs = MutMap[Int, ir.Instr].new()
+  let handlers = MutSet[Int].new()
+  let incoming = MutMap[Int, List[List[Int]]].new()
+  f.blocks.for_each(b => {
+    b.code.for_each(i => {
+      ignore(defs.insert(i.dst, i))
+      match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit }
+    })
+    inl.edges(b.term).for_each(e => {
+      let old: List[List[Int]] = match incoming.get(e.label) { .Some(xs) => xs, .None => [] }
+      ignore(incoming.insert(e.label, r.append(old, e.args)))
+    })
+  })
+  let mut target_blk = -1
+  let mut target_pidx = -1
+  let mut target_pid = -1
+  let mut elem_ty = ir.IrTy.TUnit
+  let mut all_some = true
+  let mut bi = 0
+  while bi < f.blocks.len && target_blk < 0 {
+    let b = f.blocks[bi]
+    if b.label != f.entry && !handlers.contains(b.label) && b.params.len > 0 {
+      match incoming.get(b.label) {
+        .Some(es) if es.len > 0 => {
+          let mut pi = 0
+          while pi < b.params.len && target_blk < 0 {
+            let (pid, pty) = b.params[pi]
+            match pty {
+              .TOption(et) if option_only_uses(f, pid) => {
+                let mut ok = true
+                let mut only_some = true
+                let mut ei = 0
+                while ei < es.len {
+                  match defs.get(es[ei][pi]) {
+                    .Some(di) => match di.op {
+                      .Variant("Option", "Some") if di.args.len == 1 => unit,
+                      .Variant("Option", "None") if di.args.len == 0 => { only_some = false },
+                      _ => { ok = false; break }
+                    },
+                    .None => { ok = false; break }
+                  }
+                  ei = ei + 1
+                }
+                if ok && (only_some || match default_lit_for(et) { .Some(_) => true, .None => false }) {
+                  target_blk = b.label; target_pidx = pi; target_pid = pid; elem_ty = et; all_some = only_some
+                }
+              },
+              _ => unit
+            }
+            pi = pi + 1
+          }
+        },
+        _ => unit
+      }
+    }
+    bi = bi + 1
+  }
+  if target_blk < 0 { return (f, false) }
+  let next_id = MutList[Int].new(); next_id.push(max_ssa_id(f))
+  fn alloc_id(nx: MutList[Int]) -> Int / Mut { let v = nx[0]; nx.set(0, v + 1); v }
+  let p_val = alloc_id(next_id)
+  let p_tag = if all_some { -1 } else { alloc_id(next_id) }
+  let aliases = MutMap[Int, Int].new()
+  let bs = f.blocks.map(b => {
+    let params = if b.label == target_blk {
+      List[(Int, ir.IrTy)].build { out =>
+        let mut j = 0
+        while j < b.params.len {
+          if j == target_pidx {
+            if !all_some { out.push((p_tag, .TBool)) }
+            out.push((p_val, elem_ty))
+          } else { out.push(b.params[j]) }
+          j = j + 1
+        }
+      }
+    } else { b.params }
+    let extra = MutList[ir.Instr].new()
+    fn patch_e(defs: MutMap[Int, ir.Instr], tlbl: Int, pidx: Int, only_some: Bool, et: ir.IrTy,
+        nx: MutList[Int], ex: MutList[ir.Instr], e: ir.Edge) -> ir.Edge / Mut {
+      if e.label != tlbl { return e }
+      let di = inl.need(defs.get(e.args[pidx]))
+      ir.Edge(e.label, List[Int].build { out =>
+        let mut j = 0
+        while j < e.args.len {
+          if j == pidx {
+            match di.op {
+              .Variant("Option", "Some") => {
+                if !only_some { let tid = alloc_id(nx); ex.push(ir.Instr(tid, .TBool, .Lit(.LBool(true)), [], di.at)); out.push(tid) }
+                out.push(di.args[0])
+              },
+              _ => {
+                let fid = alloc_id(nx); let did = alloc_id(nx)
+                ex.push(ir.Instr(fid, .TBool, .Lit(.LBool(false)), [], di.at))
+                ex.push(ir.Instr(did, et, .Lit(inl.need(default_lit_for(et))), [], di.at))
+                out.push(fid); out.push(did)
+              }
+            }
+          } else { out.push(e.args[j]) }
+          j = j + 1
+        }
+      })
+    }
+    let code_body = List[ir.Instr].build { out =>
+      b.code.for_each(i => if i.args.len == 1 && i.args[0] == target_pid {
+        match i.op {
+          .TagIs("Some") => if all_some { out.push(i.copy(op = .Lit(.LBool(true)), args = [])) } else { ignore(aliases.insert(i.dst, p_tag)) },
+          .TagIs("None") => if all_some { out.push(i.copy(op = .Lit(.LBool(false)), args = [])) } else { out.push(i.copy(op = .Unary("!"), args = [p_tag])) },
+          .Payload(0) => ignore(aliases.insert(i.dst, p_val)),
+          _ => out.push(i)
+        }
+      } else { out.push(i) })
+    }
+    let term: ir.Terminator = match b.term {
+      .Goto(e) => .Goto(patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, e)),
+      .Branch(c, y, n) => .Branch(c, patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, y),
+        patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, n)),
+      .SwitchTag(v, cs, fb) if v == target_pid => {
+        let se = patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, switch_option_edge("Some", cs, fb))
+        let ne = patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, switch_option_edge("None", cs, fb))
+        if all_some { .Goto(se) } else { .Branch(p_tag, se, ne) }
+      },
+      .SwitchTag(v, cs, fb) => .SwitchTag(v, cs.map(p => (p.0, patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, p.1))),
+        patch_e(defs, target_blk, target_pidx, all_some, elem_ty, next_id, extra, fb)),
+      other => other
+    }
+    b.copy(params = params, code = r.concat(code_body, extra.snapshot()), term = term)
+  })
+  (prune_unreachable(f.copy(blocks = inl.apply_aliases(bs, aliases))), true)
+}
+
+fn sroa_direct_options(f: ir.Func) -> (ir.Func, Int) / Mut {
+  let elim_tag = MutMap[Int, String].new()
+  let elim_val = MutMap[Int, Int].new()
+  f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
+    (.Variant("Option", "Some"), .TOption(_)) if i.args.len == 1 && option_only_uses(f, i.dst) => {
+      ignore(elim_tag.insert(i.dst, "Some")); ignore(elim_val.insert(i.dst, i.args[0]))
+    },
+    (.Variant("Option", "None"), .TOption(_)) if i.args.len == 0 && option_only_uses(f, i.dst) =>
+      ignore(elim_tag.insert(i.dst, "None")),
+    _ => unit
+  }))
+  if elim_tag.len == 0 { return (f, 0) }
+  let aliases = MutMap[Int, Int].new()
+  let mut cfg_changed = false
+  let bs = f.blocks.map(b => {
+    let code = List[ir.Instr].build { out =>
+      b.code.for_each(i => {
+        if elim_tag.contains(i.dst) { unit }
+        else if i.args.len == 1 && elim_tag.contains(i.args[0]) {
+          let tag = inl.need(elim_tag.get(i.args[0]))
+          match i.op {
+            .TagIs(t) => out.push(i.copy(op = .Lit(.LBool(t == tag)), args = [])),
+            .Payload(0) if tag == "Some" => ignore(aliases.insert(i.dst, inl.resolve_alias(aliases, inl.need(elim_val.get(i.args[0]))))),
+            _ => out.push(i)
+          }
+        } else { out.push(i) }
+      })
+    }
+    let term: ir.Terminator = match b.term {
+      .SwitchTag(v, cs, fb) if elim_tag.contains(v) => { cfg_changed = true; .Goto(switch_option_edge(inl.need(elim_tag.get(v)), cs, fb)) },
+      other => other
+    }
+    b.copy(code = code, term = term)
+  })
+  let res = f.copy(blocks = inl.apply_aliases(bs, aliases))
+  (if cfg_changed { prune_unreachable(res) } else { res }, elim_tag.len)
+}
+
+// ---- Pattern 3 & 4: List.get / MutList.get / MutList.pop immediate-match SROA ----
+
+fn immediate_option_match(b: ir.Block, opt_idx: Int, opt_id: Int) -> Option[(ir.Edge, ir.Edge, Bool)] / {} {
+  let mut tag_some_id = -1
+  let mut tag_none_id = -1
+  let mut k = opt_idx + 1
+  while k < b.code.len {
+    let i = b.code[k]
+    match i.op {
+      .TagIs("Some") if i.args.len == 1 && i.args[0] == opt_id => { tag_some_id = i.dst },
+      .TagIs("None") if i.args.len == 1 && i.args[0] == opt_id => { tag_none_id = i.dst },
+      _ => return .None
+    }
+    k = k + 1
+  }
+  match b.term {
+    .Branch(c, yes, no) if c == tag_some_id => .Some((yes, no, false)),
+    .Branch(c, yes, no) if c == tag_none_id => .Some((no, yes, false)),
+    .SwitchTag(v, cs, fb) if v == opt_id =>
+      .Some((switch_option_edge("Some", cs, fb), switch_option_edge("None", cs, fb), true)),
+    _ => .None
+  }
+}
+
+fn payloads_dominated_by(f: ir.Func, dom: MutMap[Int, Int], some_lbl: Int, opt_id: Int) -> (Bool, Bool) / {} {
+  let mut all_dom = true
+  let mut has_any = false
+  f.blocks.for_each(b => b.code.for_each(i => match i.op {
+    .Payload(0) if i.args.len == 1 && i.args[0] == opt_id => {
+      has_any = true; if !dominates(dom, some_lbl, b.label) { all_dom = false }
+    },
+    _ => unit
+  }))
+  (all_dom, has_any)
+}
+
+fn rewrite_imm_list_get(f: ir.Func, def_lbl: Int, ins: ir.Instr, lst: Int, idx: Int) -> ir.Func / Mut {
+  let mut nid = max_ssa_id(f)
+  let len_id = nid; nid = nid + 1; let zero_id = nid; nid = nid + 1
+  let ge_id = nid; nid = nid + 1; let lt_id = nid; nid = nid + 1
+  let inb_id = nid; nid = nid + 1
+  let opt_id = ins.dst; let at = ins.at
+  let aliases = MutMap[Int, Int].new()
+  let bs = f.blocks.map(b => {
+    let code = List[ir.Instr].build { out =>
+      b.code.for_each(i => {
+        if b.label == def_lbl && i.dst == opt_id {
+          out.push(ir.Instr(len_id, .TInt, .FieldGet("len"), [lst], at))
+          out.push(ir.Instr(zero_id, .TInt, .Lit(.LInt(0)), [], at))
+          out.push(ir.Instr(ge_id, .TBool, .Binary(">="), [idx, zero_id], at))
+          out.push(ir.Instr(lt_id, .TBool, .Binary("<"), [idx, len_id], at))
+          out.push(ir.Instr(inb_id, .TBool, .Binary("&&"), [ge_id, lt_id], at))
+        } else if i.args.len == 1 && i.args[0] == opt_id {
+          match i.op {
+            .TagIs("Some") => ignore(aliases.insert(i.dst, inb_id)),
+            .TagIs("None") => out.push(i.copy(op = .Unary("!"), args = [inb_id])),
+            .Payload(0) => out.push(i.copy(op = .Index, args = [lst, idx])),
+            _ => out.push(i)
+          }
+        } else { out.push(i) }
+      })
+    }
+    let term: ir.Terminator = match b.term {
+      .SwitchTag(v, cs, fb) if v == opt_id => .Branch(inb_id, switch_option_edge("Some", cs, fb), switch_option_edge("None", cs, fb)),
+      other => other
+    }
+    b.copy(code = code, term = term)
+  })
+  prune_unreachable(f.copy(blocks = inl.apply_aliases(bs, aliases)))
+}
+
+fn rewrite_mut_list_get(f: ir.Func, def_lbl: Int, ins: ir.Instr, lst: Int, idx: Int, et: ir.IrTy,
+    some_e: ir.Edge, none_e: ir.Edge, is_sw: Bool, has_pay: Bool) -> ir.Func / Mut {
+  let mut nid = max_ssa_id(f)
+  let len_id = nid; nid = nid + 1; let zero_id = nid; nid = nid + 1
+  let ge_id = nid; nid = nid + 1; let lt_id = nid; nid = nid + 1
+  let inb_id = nid; nid = nid + 1
+  let val_id = if has_pay { let v = nid; nid = nid + 1; v } else { -1 }
+  let opt_id = ins.dst; let at = ins.at
+  let aliases = MutMap[Int, Int].new()
+  let bs = f.blocks.map(b => {
+    let code = List[ir.Instr].build { out =>
+      if b.label == some_e.label && has_pay { out.push(ir.Instr(val_id, et, .Index, [lst, idx], at)) }
+      b.code.for_each(i => {
+        if b.label == def_lbl && i.dst == opt_id {
+          out.push(ir.Instr(len_id, .TInt, .FieldGet("len"), [lst], at))
+          out.push(ir.Instr(zero_id, .TInt, .Lit(.LInt(0)), [], at))
+          out.push(ir.Instr(ge_id, .TBool, .Binary(">="), [idx, zero_id], at))
+          out.push(ir.Instr(lt_id, .TBool, .Binary("<"), [idx, len_id], at))
+          out.push(ir.Instr(inb_id, .TBool, .Binary("&&"), [ge_id, lt_id], at))
+        } else if i.args.len == 1 && i.args[0] == opt_id {
+          match i.op {
+            .TagIs("Some") => ignore(aliases.insert(i.dst, inb_id)),
+            .TagIs("None") => out.push(i.copy(op = .Unary("!"), args = [inb_id])),
+            .Payload(0) => ignore(aliases.insert(i.dst, val_id)),
+            _ => out.push(i)
+          }
+        } else { out.push(i) }
+      })
+    }
+    let term: ir.Terminator = if b.label == def_lbl && is_sw { .Branch(inb_id, some_e, none_e) } else {
+      match b.term {
+        .SwitchTag(v, cs, fb) if v == opt_id => .Branch(inb_id, switch_option_edge("Some", cs, fb), switch_option_edge("None", cs, fb)),
+        other => other
+      }
+    }
+    b.copy(code = code, term = term)
+  })
+  prune_unreachable(f.copy(blocks = inl.apply_aliases(bs, aliases)))
+}
+
+fn rewrite_mut_list_pop(f: ir.Func, def_lbl: Int, ins: ir.Instr, ml: Int, et: ir.IrTy,
+    some_e: ir.Edge, none_e: ir.Edge, is_sw: Bool, has_pay: Bool) -> ir.Func / Mut {
+  let mut nid = max_ssa_id(f)
+  let len_id = nid; nid = nid + 1; let zero_id = nid; nid = nid + 1; let nonempty_id = nid; nid = nid + 1
+  let one_id = if has_pay { let v = nid; nid = nid + 1; v } else { -1 }
+  let last_id = if has_pay { let v = nid; nid = nid + 1; v } else { -1 }
+  let val_id = if has_pay { let v = nid; nid = nid + 1; v } else { -1 }
+  let dead_pop_id = nid; nid = nid + 1
+  let opt_id = ins.dst; let at = ins.at
+  let aliases = MutMap[Int, Int].new()
+  let bs = f.blocks.map(b => {
+    let code = List[ir.Instr].build { out =>
+      if b.label == some_e.label {
+        if has_pay {
+          out.push(ir.Instr(one_id, .TInt, .Lit(.LInt(1)), [], at))
+          out.push(ir.Instr(last_id, .TInt, .Binary("-"), [len_id, one_id], at))
+          out.push(ir.Instr(val_id, et, .Index, [ml, last_id], at))
+        }
+        out.push(ir.Instr(dead_pop_id, ins.ty, .CollectionOp("pop"), [ml], at))
+      }
+      b.code.for_each(i => {
+        if b.label == def_lbl && i.dst == opt_id {
+          out.push(ir.Instr(len_id, .TInt, .FieldGet("len"), [ml], at))
+          out.push(ir.Instr(zero_id, .TInt, .Lit(.LInt(0)), [], at))
+          out.push(ir.Instr(nonempty_id, .TBool, .Binary(">"), [len_id, zero_id], at))
+        } else if i.args.len == 1 && i.args[0] == opt_id {
+          match i.op {
+            .TagIs("Some") => ignore(aliases.insert(i.dst, nonempty_id)),
+            .TagIs("None") => out.push(i.copy(op = .Unary("!"), args = [nonempty_id])),
+            .Payload(0) => ignore(aliases.insert(i.dst, val_id)),
+            _ => out.push(i)
+          }
+        } else { out.push(i) }
+      })
+    }
+    let term: ir.Terminator = if b.label == def_lbl && is_sw { .Branch(nonempty_id, some_e, none_e) } else {
+      match b.term {
+        .SwitchTag(v, cs, fb) if v == opt_id => .Branch(nonempty_id, switch_option_edge("Some", cs, fb), switch_option_edge("None", cs, fb)),
+        other => other
+      }
+    }
+    b.copy(code = code, term = term)
+  })
+  prune_unreachable(f.copy(blocks = inl.apply_aliases(bs, aliases)))
+}
+
+fn sroa_one_list_get_or_pop(f: ir.Func) -> (ir.Func, Int, Int) / Mut {
+  let types = MutMap[Int, ir.IrTy].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(types.insert(p.0, p.1)))
+    b.code.for_each(i => ignore(types.insert(i.dst, i.ty)))
+  })
+  let dom_info = compute_dom(f)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match (ins.op, ins.ty) {
+        (.CollectionOp("get"), .TOption(et)) if ins.args.len == 2 && option_only_uses(f, ins.dst) => {
+          let lst = ins.args[0]; let idx = ins.args[1]
+          let is_imm = match types.get(lst) { .Some(.TList(t)) if r.same_ty(t, et) => true, _ => false }
+          let is_mut = match types.get(lst) { .Some(.TMutList(t)) if r.same_ty(t, et) => true, _ => false }
+          let idx_int = match types.get(idx) { .Some(.TInt) => true, _ => false }
+          if idx_int && is_imm { return (rewrite_imm_list_get(f, b.label, ins, lst, idx), 1, 0) }
+          if idx_int && is_mut {
+            match immediate_option_match(b, ii, ins.dst) {
+              .Some((some_e, none_e, is_sw)) => {
+                let slbl = some_e.label
+                let spreds = match dom_info.edge_preds.get(slbl) { .Some(n) => n, .None => 0 }
+                if spreds == 1 && slbl != f.entry && slbl != b.label && !dom_info.handlers.contains(slbl) {
+                  let (all_dom, has_pay) = payloads_dominated_by(f, dom_info.idom, slbl, ins.dst)
+                  if all_dom { return (rewrite_mut_list_get(f, b.label, ins, lst, idx, et, some_e, none_e, is_sw, has_pay), 1, 0) }
+                }
+              },
+              .None => unit
+            }
+          }
+        },
+        (.CollectionOp("pop"), .TOption(et)) if ins.args.len == 1 && option_only_uses(f, ins.dst) => {
+          let ml = ins.args[0]
+          let is_mut = match types.get(ml) { .Some(.TMutList(t)) if r.same_ty(t, et) => true, _ => false }
+          if is_mut {
+            match immediate_option_match(b, ii, ins.dst) {
+              .Some((some_e, none_e, is_sw)) => {
+                let slbl = some_e.label
+                let spreds = match dom_info.edge_preds.get(slbl) { .Some(n) => n, .None => 0 }
+                if spreds == 1 && slbl != f.entry && slbl != b.label && !dom_info.handlers.contains(slbl) {
+                  let (all_dom, has_pay) = payloads_dominated_by(f, dom_info.idom, slbl, ins.dst)
+                  if all_dom { return (rewrite_mut_list_pop(f, b.label, ins, ml, et, some_e, none_e, is_sw, has_pay), 0, 1) }
+                }
+              },
+              .None => unit
+            }
+          }
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  (f, 0, 0)
+}
+
+fn cleanup_branches(f: ir.Func) -> ir.Func / Mut {
+  let bmap = MutMap[Int, ir.Block].new()
+  let bool_lits = MutMap[Int, Bool].new()
+  let preds = MutMap[Int, Int].new()
+  let handlers = MutSet[Int].new()
+  let use_counts = MutMap[Int, Int].new()
+  fn bump_use(m: MutMap[Int, Int], x: Int) -> Unit / Mut {
+    ignore(m.insert(x, match m.get(x) { .Some(n) => n + 1, .None => 1 }))
+  }
+  f.blocks.for_each(b => {
+    ignore(bmap.insert(b.label, b))
+    b.code.for_each(i => {
+      i.args.for_each(x => bump_use(use_counts, x))
+      match i.op {
+        .Lit(.LBool(v)) => ignore(bool_lits.insert(i.dst, v)),
+        .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit
+      }
+    })
+    inl.edges(b.term).for_each(e => e.args.for_each(x => bump_use(use_counts, x)))
+    match b.term {
+      .Branch(c, _, _) => bump_use(use_counts, c),
+      .SwitchTag(v, _, _) => bump_use(use_counts, v),
+      .Return(v) => bump_use(use_counts, v),
+      .TailSelf(xs) => xs.for_each(x => bump_use(use_counts, x)),
+      _ => unit
+    }
+    inl.targets(b).for_each(t => ignore(preds.insert(t, match preds.get(t) { .Some(n) => n + 1, .None => 1 })))
+  })
+  let mut changed = false
+  let bs = f.blocks.map(b => match b.term {
+    .Branch(c, yes, no) => match bool_lits.get(c) {
+      .Some(v) => { changed = true; b.copy(term = .Goto(if v { yes } else { no })) },
+      .None => {
+        let next_no = if no.args.len == 0 && !handlers.contains(no.label) &&
+          match preds.get(no.label) { .Some(1) => true, _ => false } {
+          match bmap.get(no.label) {
+            .Some(nb) if nb.params.len == 0 && nb.code.len == 1 => {
+              let ni = nb.code[0]
+              match (ni.op, nb.term) {
+                (.Unary("!"), .Branch(nc, nyes, _)) if ni.args.len == 1 && ni.args[0] == c &&
+                  nc == ni.dst && match use_counts.get(ni.dst) { .Some(1) => true, _ => false } => {
+                  changed = true; nyes
+                },
+                _ => no
+              }
+            },
+            _ => no
+          }
+        } else { no }
+        b.copy(term = .Branch(c, yes, next_no))
+      }
+    },
+    _ => b
+  })
+  if !changed { return f }
+  prune_unreachable(f.copy(blocks = bs))
+}
+
+pub fn optimize_func(f: ir.Func) -> (ir.Func, SroaStats) / Mut {
+  let mut cur = f
+  let mut tuples = 0; let mut opts = 0; let mut gets = 0; let mut pops = 0
+  let mut round = 0
+  let mut any_changed = false
+  let mut changed = true
+  while changed && round < 16 {
+    changed = false
+    let (f1, tp_ch) = sroa_tuple_params(cur)
+    if tp_ch { cur = f1; changed = true; any_changed = true }
+    let (f2, nt) = sroa_direct_tuples(cur)
+    if nt > 0 { cur = f2; tuples = tuples + nt; changed = true; any_changed = true }
+    let (f3, op_ch) = sroa_option_params(cur)
+    if op_ch { cur = f3; changed = true; any_changed = true }
+    let (f4, no) = sroa_direct_options(cur)
+    if no > 0 { cur = f4; opts = opts + no; changed = true; any_changed = true }
+    let (f5, ng, np) = sroa_one_list_get_or_pop(cur)
+    if ng > 0 || np > 0 { cur = cleanup_branches(f5); gets = gets + ng; pops = pops + np; changed = true; any_changed = true }
+    else if changed { cur = cleanup_branches(cur) }
+    round = round + 1
+  }
+  if any_changed {
+    cur = inl.recompute_self_tail(cur.copy(blocks = inl.compact_slots_if_sparse(cur.blocks)))
+  }
+  (cur, SroaStats(tuples, opts, gets, pops))
+}
+
+pub fn run(p: ir.Program) -> (ir.Program, SroaStats) / Mut {
+  let mut total = empty_stats()
+  let out = List[ir.Func].build { fs =>
+    let mut i = 0
+    while i < p.functions.len {
+      let (nf, st) = optimize_func(p.functions[i])
+      total = add_stats(total, st)
+      fs.push(nf)
+      i = i + 1
+    }
+  }
+  (p.copy(functions = out), total)
+}
