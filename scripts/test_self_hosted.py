@@ -790,91 +790,26 @@ def suite_keel_tests(keel):
     proj_dir = os.path.join(REPO, "tests/self_hosted")
     src_dir = os.path.join(proj_dir, "src")
     test_files = sorted(f for f in os.listdir(src_dir) if f.endswith("_test.keel"))
-    if _MAX_WORKERS <= 1 or len(test_files) <= 1:
-        res = run_cmd([keel, "test", "--project", proj_dir], timeout=600)
+    with tempfile.TemporaryDirectory(prefix="keel_sh_unit_unified_") as tmp:
+        shared_cache = os.path.join(tmp, "bcache")
+        uhome = os.path.join(tmp, "home")
+        os.makedirs(uhome, exist_ok=True)
+        jobs = max(1, min(64, _MAX_WORKERS))
+        res = run_cmd(
+            [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
+            cwd=REPO,
+            env=make_env({"KEEL_HOME": uhome}),
+            timeout=600,
+        )
         out = res.stdout.decode("utf-8", "replace")
         assert "test result: ok." in out, f"unexpected test output for tests/self_hosted: {out}"
-        return 1
-
-    # Shard each *_test.keel into an isolated wrapper manifest sharing one atomic --build-cache.
-    # Warm the shared cache once on the broadest file (compiler_unit_test.keel) so all remaining
-    # shards hit warm compiler .kmi/.obj and runtime .obj entries in parallel without duplicate compiles.
-    compiler_path = toml_escape_path(os.path.join(REPO, "compiler"))
-    lib_src = open(os.path.join(src_dir, "lib.keel"), "r", encoding="utf-8").read()
-    manifest_text = (
-        '[package]\n'
-        'name = "keel_self_hosted_tests"\n'
-        'version = "1.0.0"\n'
-        'src_dir = "src"\n\n'
-        '[dependencies]\n'
-        f'keel_compiler = {{ path = "{compiler_path}" }}\n'
-        'std = { builtin = "std" }\n'
-    )
-    with tempfile.TemporaryDirectory(prefix="keel_sh_unit_shards_") as tmp:
-        shared_cache = os.path.join(tmp, "bcache")
-        # Pre-create all hex bucket dirs + tmp before fanout to eliminate any mkdir_p EEXIST race.
-        os.makedirs(os.path.join(shared_cache, "tmp"), exist_ok=True)
-        for bucket in ("kmi", "sigs", "objects", "runtime", "glue", "bins"):
-            bdir = os.path.join(shared_cache, bucket)
-            os.makedirs(bdir, exist_ok=True)
-            for hx in range(256):
-                os.makedirs(os.path.join(bdir, f"{hx:02x}"), exist_ok=True)
-
-        # Warm shared_cache ONCE with a synthetic shard importing the union of all keel_compiler/std
-        # modules referenced across all *_test.keel files. That ensures 100% read-only cache hits on
-        # shared compiler/runtime modules during parallel fanout (zero concurrent writers per key).
-        union_imports = []
-        seen_imports = set()
-        for fname in test_files:
-            with open(os.path.join(src_dir, fname), "r", encoding="utf-8") as fh:
-                for line in fh:
-                    s = line.strip()
-                    if s.startswith("import package ") and (" keel_compiler " in s or " std " in s):
-                        # Strip `as alias` so identical modules don't collide on alias names.
-                        base = s.split(" as ", 1)[0].strip()
-                        if base not in seen_imports:
-                            seen_imports.add(base)
-                            union_imports.append(base)
-        if union_imports:
-            warm_dir = os.path.join(tmp, "shard__warm_cache")
-            warm_home = os.path.join(tmp, "home__warm_cache")
-            os.makedirs(warm_home, exist_ok=True)
-            write_file(os.path.join(warm_dir, "keel.toml"), manifest_text)
-            write_file(os.path.join(warm_dir, "src", "lib.keel"), lib_src)
-            warm_lines = [f"{imp} as _w{idx}" for idx, imp in enumerate(union_imports)]
-            warm_src = "\n".join(warm_lines) + "\npub fn test_cache_warm() -> Result[Unit, String] / {} = .Ok(unit)\n"
-            write_file(os.path.join(warm_dir, "src", "warm_test.keel"), warm_src)
-            warm_res = run_cmd(
-                [keel, "test", "--build-cache", shared_cache, "--project", warm_dir],
-                cwd=REPO,
-                env=make_env({"KEEL_HOME": warm_home, "KEEL_JOBS": str(min(8, max(1, _MAX_WORKERS - 2)))}),
-                timeout=600,
-            )
-            assert "test result: ok." in warm_res.stdout.decode("utf-8", "replace"), "cache warmer failed"
-
-        def _run_shard(fname):
-            stem = fname[:-len(".keel")]
-            sdir = os.path.join(tmp, f"shard_{stem}")
-            shome = os.path.join(tmp, f"home_{stem}")
-            os.makedirs(shome, exist_ok=True)
-            write_file(os.path.join(sdir, "keel.toml"), manifest_text)
-            write_file(os.path.join(sdir, "src", "lib.keel"), lib_src)
-            shutil.copy2(os.path.join(src_dir, fname), os.path.join(sdir, "src", fname))
-            res = run_cmd(
-                [keel, "test", "--build-cache", shared_cache, "--project", sdir],
-                cwd=REPO,
-                env=make_env({"KEEL_HOME": shome, "KEEL_JOBS": "1"}),
-                timeout=600,
-            )
-            out = res.stdout.decode("utf-8", "replace")
-            assert "test result: ok." in out, f"unexpected test output for {fname}: {out}"
-            assert re.search(r"\b[1-9]\d* passed;", out), f"shard {fname} ran zero tests: {out}"
-            return 1
-
-        # Sort shards largest-first for LPT scheduling; every shard has its own KEEL_HOME and
-        # unique *_test.keel module key, while shared compiler/runtime objs are already warm.
-        ordered = sorted(test_files, key=lambda f: os.path.getsize(os.path.join(src_dir, f)), reverse=True)
-        parallel_call([lambda f=f: _run_shard(f) for f in ordered])
+        m = re.search(r"\b([1-9]\d*) passed;\s*0 failed;", out)
+        assert m, f"unified tests/self_hosted ran zero tests or had failures: {out}"
+        assert int(m.group(1)) >= len(test_files), (
+            f"expected >= {len(test_files)} passed tests across {len(test_files)} files, got {m.group(1)}: {out}"
+        )
+        missing_files = [fn for fn in test_files if f"PASS src/{fn}::" not in out]
+        assert not missing_files, f"test file(s) produced no passing tests: {missing_files}\n{out}"
     return 1
 
 
@@ -1500,8 +1435,8 @@ def _check_v09_p0_perf_and_cache(keel, tmp):
         env=make_env({"KEEL_BUILD_STATS_FILE": warm_stats_path}),
     )
     warm_stats = json.loads(open(warm_stats_path, "r", encoding="utf-8").read())
-    assert warm_stats["obj_hits"] >= 1 and warm_stats["rt_hits"] >= 1 and warm_stats["obj_misses"] == 0, (
-        f"expected warm cache hits: {warm_stats}"
+    assert warm_stats["bin_hit"] is True and warm_stats["clang_invocations"] == 0 and warm_stats["obj_misses"] == 0, (
+        f"expected warm early bin_ref cache hit: {warm_stats}"
     )
     checks += 1
 
@@ -1531,7 +1466,10 @@ def _check_v09_p0_perf_and_cache(keel, tmp):
     assert open(victim, "rb").read() != flipped, "expected corrupt object to be healed"
     checks += 1
 
-    # 3b. Truncated file caught by fast path (without --verify-cache)
+    # 3b. Truncated file caught by object fast path (without --verify-cache) when bin cache misses
+    bins_dir = os.path.join(cdir, "bins")
+    if os.path.isdir(bins_dir):
+        shutil.rmtree(bins_dir)
     with open(victim, "wb") as f:
         f.write(b"x")
     fp_stats_path = os.path.join(tmp, "fp_stats.json")
@@ -1628,16 +1566,18 @@ def _check_v09_p1_parallel_and_summaries(keel, tmp):
     assert out1 == "res=42", f"expected res=42, got {out1!r}"
     checks += 1
 
-    # 3. Zero-edit warm build hits KSIG1, KMI1, objects, runtime, glue, and cached binary (0 clang invocations)
+    # 3. Zero-edit warm build hits early keyed bin_ref fast-path (0 sig/kmi/obj misses, 0 clang invocations)
     st_warm = os.path.join(tmp, "p1_warm.json")
     run_cmd(
         [keel, "--emit-native", out_exe, "--build-cache", cdir, "--project", proj],
         env=make_env({"KEEL_BUILD_STATS_FILE": st_warm}),
     )
     warm = json.loads(open(st_warm, "r", encoding="utf-8").read())
-    assert warm["sig_hits"] >= 3 and warm["kmi_hits"] >= 4 and warm["obj_hits"] >= 4, f"expected sig/kmi/obj hits: {warm}"
-    assert warm["glue_hit"] is True and warm["bin_hit"] is True and warm["clang_invocations"] == 0, (
+    assert warm["bin_hit"] is True and warm["glue_hit"] is True and warm["clang_invocations"] == 0, (
         f"expected zero-edit binary cache hit: {warm}"
+    )
+    assert warm["sig_misses"] == 0 and warm["kmi_misses"] == 0 and warm["obj_misses"] == 0 and warm["rt_misses"] == 0, (
+        f"expected zero misses on early bin_ref hit: {warm}"
     )
     out2 = run_cmd([out_exe]).stdout.decode("utf-8").strip()
     assert out2 == "res=42", f"expected res=42 after cached bin install, got {out2!r}"

@@ -2,17 +2,23 @@ package keel_compiler version "1.2.1"
 module check.sig_codec
 
 import module support.blake256
+import module support.diag
+import module support.ordered_map
 import module syntax.ast
+import module check.annotations as ann
+import module check.cap
 import module check.types as t
 import module check.sig_types as s
 
 pub record ModuleSummary(
   ms_pub: s.PubSig,
   ms_internal: s.InternalSig,
-  ms_has_witness_calls: Bool
+  ms_has_witness_calls: Bool,
+  ms_cap_decls: Option[cap.CapDecls],
+  ms_call_graph: Option[cap.CallGraph]
 )
 
-const MAGIC: Bytes = b"KSIG1"
+const MAGIC: Bytes = b"KSIG2"
 const DIGEST_LEN: Int = 32
 const MAX_STR: Int = 16_777_216
 const MAX_LIST: Int = 262_144
@@ -303,7 +309,107 @@ fn put_internal_sig(out: scoped mut Bytes, isig: s.InternalSig) -> Result[Unit, 
   put_list(out, isig.is_trans_ifaces, put_iface)
 }
 
-pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, String] / {} {
+fn put_span(out: scoped mut Bytes, sp: diag.Span) -> Result[Unit, String] / {} {
+  put_str(out, sp.source)?
+  put_u32(out, sp.start)?
+  put_u32(out, sp.stop)?
+  put_u32(out, sp.line)?
+  put_u32(out, sp.col)
+}
+
+fn put_key(out: scoped mut Bytes, k: ann.Key) -> Result[Unit, String] / {} {
+  put_str(out, k.name)?
+  put_span(out, k.at)
+}
+
+fn put_full_tparam(out: scoped mut Bytes, tp: t.TParam) -> Result[Unit, String] / {} {
+  put_str(out, tp.tp_name)?
+  out.push_byte(match tp.tp_bound { .CapAny => 0, .CapSendable => 1, .CapData => 2, .CapEffect => 3 })
+  put_span(out, tp.tp_at)
+}
+
+fn put_evidence(out: scoped mut Bytes, ev: ann.Evidence, depth: Int) -> Result[Unit, String] / {} {
+  if depth > MAX_DEPTH { return .Err("KSIG2 evidence nesting limit exceeded") }
+  match ev {
+    .Lexical(k) => { out.push_byte(0); put_key(out, k) },
+    .Instance(iface, owner, args, children) => {
+      out.push_byte(1)
+      put_str(out, iface)?
+      put_str(out, owner)?
+      put_list(out, args, (o, p) => { put_str(o, p.0)?; put_ty(o, p.1, 0) })?
+      put_list(out, children, (o, c) => put_evidence(o, c, depth + 1))
+    }
+  }
+}
+
+fn put_tsub(out: scoped mut Bytes, m: Map[String, t.Ty]) -> Result[Unit, String] / {} =
+  put_list(out, ordered_map.sorted_map_entries(m), (o, p) => { put_str(o, p.0)?; put_ty(o, p.1, 0) })
+
+fn put_cap_method(out: scoped mut Bytes, m: (String, List[t.TParam])) -> Result[Unit, String] / {} {
+  put_str(out, m.0)?
+  put_list(out, m.1, put_full_tparam)
+}
+
+fn put_cap_decls(out: scoped mut Bytes, d: cap.CapDecls) -> Result[Unit, String] / {} {
+  put_list(out, d.cd_ifaces, (o, ci) => {
+    put_str(o, ci.ci_key)?
+    put_list(o, ci.ci_tparams, put_full_tparam)?
+    put_list(o, ci.ci_methods, put_cap_method)?
+    put_span(o, ci.ci_at)
+  })?
+  put_list(out, d.cd_nominals, (o, cn) => {
+    put_str(o, cn.cn_key)?
+    put_list(o, cn.cn_tparams, put_full_tparam)?
+    put_list(o, cn.cn_methods, put_cap_method)?
+    put_span(o, cn.cn_at)
+  })?
+  put_list(out, d.cd_witnesses, (o, cw) => {
+    put_str(o, cw.cw_key)?
+    put_iface_ref(o, cw.cw_iface)?
+    put_ty(o, cw.cw_target, 0)?
+    put_list(o, cw.cw_where, (o2, w) => { put_str(o2, w.0)?; put_req(o2, w.1)?; put_span(o2, w.2) })?
+    put_list(o, cw.cw_methods, put_cap_method)?
+    put_span(o, cw.cw_at)
+  })
+}
+
+fn put_call_graph(out: scoped mut Bytes, cg: cap.CallGraph) -> Result[Unit, String] / Mut {
+  put_list(out, cg.cg_edges.snapshot(), (o, e) => {
+    put_str(o, e.ce_src)?
+    put_str(o, e.ce_dst)?
+    put_tsub(o, e.ce_tsub)?
+    put_list(o, e.ce_ev, (o2, ev) => put_evidence(o2, ev, 0))?
+    put_bool(o, e.ce_is_local)
+    put_span(o, e.ce_at)
+  })?
+  put_list(out, cg.cg_wcalls.snapshot(), (o, wc) => {
+    put_str(o, wc.wc_src)?
+    match wc.wc_target {
+      .WCParam(k) => { o.push_byte(0); put_key(o, k)? },
+      .WCInstance(ev) => { o.push_byte(1); put_evidence(o, ev, 0)? }
+    }
+    put_str(o, wc.wc_meth)?
+    put_req(o, wc.wc_req)?
+    put_tsub(o, wc.wc_tsub)?
+    put_list(o, wc.wc_ev, (o2, ev) => put_evidence(o2, ev, 0))?
+    put_span(o, wc.wc_at)
+  })?
+  put_list(out, cg.cg_key_exec.snapshot(), (o, ke) => {
+    put_str(o, ke.src)?
+    o.push_byte(match ke.mode { .KEEq => 0, .KEHash => 1 })
+    put_ty(o, ke.ty, 0)?
+    put_span(o, ke.at)
+  })?
+  let wkeys = ordered_map.sorted_map_entries(Map[String, List[(ann.Key, t.Req)]].build { m =>
+    cg.cg_fn_wkeys.entries().for_each(p => ignore(m.insert(p.0, p.1)))
+  })
+  put_list(out, wkeys, (o, p) => {
+    put_str(o, p.0)?
+    put_list(o, p.1, (o2, kp) => { put_key(o2, kp.0)?; put_req(o2, kp.1) })
+  })
+}
+
+pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, String] / Mut {
   let mut err: Option[String] = .None
   let body = Bytes.build { out =>
     MAGIC.with_slice(0..<MAGIC.len) { v => out.push_slice(v) }
@@ -315,7 +421,31 @@ pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, Stri
           .Err(e) => { err = .Some(e) },
           .Ok(_) => match put_internal_sig(out, summary.ms_internal) {
             .Err(e) => { err = .Some(e) },
-            .Ok(_) => ()
+            .Ok(_) => {
+              match summary.ms_cap_decls {
+                .None => put_bool(out, false),
+                .Some(cd) => {
+                  put_bool(out, true)
+                  match put_cap_decls(out, cd) {
+                    .Err(e) => { err = .Some(e) },
+                    .Ok(_) => ()
+                  }
+                }
+              }
+              match err {
+                .Some(_) => (),
+                .None => match summary.ms_call_graph {
+                  .None => put_bool(out, false),
+                  .Some(cg) => {
+                    put_bool(out, true)
+                    match put_call_graph(out, cg) {
+                      .Err(e) => { err = .Some(e) },
+                      .Ok(_) => ()
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -627,19 +757,141 @@ fn get_internal_sig(r: Reader) -> Result[s.InternalSig, String] / Mut {
   .Ok(s.InternalSig(root, mpath, noms, ifaces, wits, exts, cons, fns, consts, n_im, e_im, tnoms, tifaces))
 }
 
+fn get_span(r: Reader) -> Result[diag.Span, String] / Mut {
+  let source = get_str(r)?
+  let start = get_u32(r)?
+  let stop = get_u32(r)?
+  let line = get_u32(r)?
+  let col = get_u32(r)?
+  .Ok(diag.Span(source, start, stop, line, col))
+}
+
+fn get_key(r: Reader) -> Result[ann.Key, String] / Mut {
+  let name = get_str(r)?
+  .Ok(ann.Key(name, get_span(r)?))
+}
+
+fn get_full_tparam(r: Reader) -> Result[t.TParam, String] / Mut {
+  let name = get_str(r)?
+  let b: t.CapBound = match get_u8(r)? {
+    0 => .CapAny, 1 => .CapSendable, 2 => .CapData, 3 => .CapEffect,
+    tag => return .Err("KSIG2 invalid cap_bound tag: ${tag}")
+  }
+  .Ok(t.TParam(name, b, get_span(r)?))
+}
+
+fn get_evidence(r: Reader, depth: Int) -> Result[ann.Evidence, String] / Mut {
+  if depth > MAX_DEPTH { return .Err("KSIG2 evidence nesting limit exceeded") }
+  match get_u8(r)? {
+    0 => .Ok(.Lexical(get_key(r)?)),
+    1 => {
+      let iface = get_str(r)?
+      let owner = get_str(r)?
+      let args = get_list(r, rd => { let k = get_str(rd)?; .Ok((k, get_ty(rd, 0)?)) })?
+      let children = get_list(r, rd => get_evidence(rd, depth + 1))?
+      .Ok(.Instance(iface, owner, args, children))
+    },
+    tag => .Err("KSIG2 invalid evidence tag: ${tag}")
+  }
+}
+
+fn get_tsub(r: Reader) -> Result[Map[String, t.Ty], String] / Mut {
+  let pairs = get_list(r, rd => { let k = get_str(rd)?; .Ok((k, get_ty(rd, 0)?)) })?
+  .Ok(Map[String, t.Ty].build { out => pairs.for_each(p => ignore(out.insert(p.0, p.1))) })
+}
+
+fn get_cap_method(r: Reader) -> Result[(String, List[t.TParam]), String] / Mut {
+  let name = get_str(r)?
+  .Ok((name, get_list(r, get_full_tparam)?))
+}
+
+fn get_cap_decls(r: Reader) -> Result[cap.CapDecls, String] / Mut {
+  let ifaces = get_list(r, rd => {
+    let k = get_str(rd)?
+    let tps = get_list(rd, get_full_tparam)?
+    let ms = get_list(rd, get_cap_method)?
+    .Ok(cap.CapIface(k, tps, ms, get_span(rd)?))
+  })?
+  let noms = get_list(r, rd => {
+    let k = get_str(rd)?
+    let tps = get_list(rd, get_full_tparam)?
+    let ms = get_list(rd, get_cap_method)?
+    .Ok(cap.CapNominal(k, tps, ms, get_span(rd)?))
+  })?
+  let wits = get_list(r, rd => {
+    let k = get_str(rd)?
+    let iface = get_iface_ref(rd)?
+    let target = get_ty(rd, 0)?
+    let wh = get_list(rd, rd2 => {
+      let n = get_str(rd2)?
+      let req = get_req(rd2)?
+      .Ok((n, req, get_span(rd2)?))
+    })?
+    let ms = get_list(rd, get_cap_method)?
+    .Ok(cap.CapWitness(k, iface, target, wh, ms, get_span(rd)?))
+  })?
+  .Ok(cap.CapDecls(ifaces, noms, wits))
+}
+
+fn get_call_graph(r: Reader) -> Result[cap.CallGraph, String] / Mut {
+  let cg = cap.create_call_graph()
+  let edges = get_list(r, rd => {
+    let src = get_str(rd)?
+    let dst = get_str(rd)?
+    let tsub = get_tsub(rd)?
+    let ev = get_list(rd, rd2 => get_evidence(rd2, 0))?
+    let is_local = get_bool(rd)?
+    .Ok(cap.CallEdge(src, dst, tsub, ev, is_local, get_span(rd)?))
+  })?
+  edges.for_each(e => cg.cg_edges.push(e))
+  let wcalls = get_list(r, rd => {
+    let src = get_str(rd)?
+    let target: cap.WCTarget = match get_u8(rd)? {
+      0 => .WCParam(get_key(rd)?),
+      1 => .WCInstance(get_evidence(rd, 0)?),
+      tag => return .Err("KSIG2 invalid wctarget tag: ${tag}")
+    }
+    let meth = get_str(rd)?
+    let req = get_req(rd)?
+    let tsub = get_tsub(rd)?
+    let ev = get_list(rd, rd2 => get_evidence(rd2, 0))?
+    .Ok(cap.WitnessCall(src, target, meth, req, tsub, ev, get_span(rd)?))
+  })?
+  wcalls.for_each(wc => cg.cg_wcalls.push(wc))
+  let kes = get_list(r, rd => {
+    let src = get_str(rd)?
+    let mode: cap.KeyExecMode = match get_u8(rd)? {
+      0 => .KEEq, 1 => .KEHash,
+      tag => return .Err("KSIG2 invalid key_exec mode tag: ${tag}")
+    }
+    let ty = get_ty(rd, 0)?
+    .Ok(cap.KeyExec(src, mode, ty, get_span(rd)?))
+  })?
+  kes.for_each(ke => cg.cg_key_exec.push(ke))
+  let wkeys = get_list(r, rd => {
+    let k = get_str(rd)?
+    let xs = get_list(rd, rd2 => { let key = get_key(rd2)?; .Ok((key, get_req(rd2)?)) })?
+    .Ok((k, xs))
+  })?
+  wkeys.for_each(p => ignore(cg.cg_fn_wkeys.insert(p.0, p.1)))
+  .Ok(cg)
+}
+
 pub fn decode(expected_key: String, raw: Bytes) -> Result[ModuleSummary, String] / Mut {
-  if raw.len < MAGIC.len + DIGEST_LEN { return .Err("KSIG1 input too short") }
-  if raw[0..<MAGIC.len] != MAGIC { return .Err("KSIG1 bad magic") }
+  if raw.len < MAGIC.len + DIGEST_LEN { return .Err("KSIG2 input too short") }
+  if raw[0..<MAGIC.len] != MAGIC { return .Err("KSIG2 bad magic") }
   let body_len = raw.len - DIGEST_LEN
   let body = raw[0..<body_len]
   let trailer = raw[body_len..<raw.len]
-  if digest32(body) != trailer { return .Err("KSIG1 checksum mismatch") }
+  if digest32(body) != trailer { return .Err("KSIG2 checksum mismatch") }
   let r = Reader(raw, MAGIC.len, body_len)
   let stored_key = get_str(r)?
-  if stored_key != expected_key { return .Err("KSIG1 key mismatch") }
+  if stored_key != expected_key { return .Err("KSIG2 key mismatch") }
   let has_wit = get_bool(r)?
   let ps = get_pub_sig(r, 0)?
   let isig = get_internal_sig(r)?
-  if r.pos != r.limit { return .Err("KSIG1 trailing bytes") }
-  .Ok(ModuleSummary(ps, isig, has_wit))
+  let cap_decls: Option[cap.CapDecls] = if get_bool(r)? { .Some(get_cap_decls(r)?) } else { .None }
+  let cg: Option[cap.CallGraph] = if get_bool(r)? { .Some(get_call_graph(r)?) } else { .None }
+  if r.pos != r.limit { return .Err("KSIG2 trailing bytes") }
+  .Ok(ModuleSummary(ps, isig, has_wit, cap_decls, cg))
 }

@@ -707,3 +707,92 @@ pub fn load_closure_for_file_with_overlays(project_root: String, file: String, s
   let kind = if is_unit { RootKind.RootTestUnit } else { RootKind.RootLib }
   load_project_internal(manifest_path, kind, std_dir, resolved, is_unit, .Some(file), .None, .None, .None, overlays)
 }
+
+fn build_batch_test_overlay(
+  pkg_name: String, pkg_ver: String, base_dir: String, files: List[String], is_integ: Bool
+) -> Result[(Map[String, String], List[(String, List[String])]), diag.Diag] / {IO, Mut} {
+  let cwd = paths.working_dir()?
+  let win = io.platform().0 == "windows"
+  let canon_base = paths.canonical(base_dir)
+  let root_disk = paths.canonical(paths.resolve(base_dir, "test_root.keel"))
+  if match io.metadata(root_disk) { .Ok(_) => true, .Err(_) => false } {
+    return .Err(diag.Diag("E_MODULE_PATH", "cannot synthesize batch test root: test_root.keel already exists", []))
+  }
+  let prefix = if canon_base.bytes()[canon_base.byte_len() - 1] == 47 { canon_base } else { canon_base.concat("/") }
+  let imports = MutList[String].new()
+  let mappings = MutList[(String, List[String])].new()
+  let mut i = 0
+  while i < files.len {
+    let rf = files[i]
+    let phys_file = paths.resolve(cwd, rf)
+    let canon_file = paths.canonical(phys_file)
+    if !starts_with_prefix(canon_file, prefix) {
+      let msg = if is_integ { "file is outside tests directory" } else { "file is outside src_dir" }
+      return .Err(diag.Diag("E_MODULE_PATH", msg, []))
+    }
+    if !ends_with_keel(canon_file) {
+      return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel module", []))
+    }
+    let pfb = phys_file.bytes()
+    let rel = text.decode(pfb[prefix.byte_len()..<pfb.len])
+    let mp = split_mod_rel(rel)?
+    imports.push("import module ${mp.join(".")} as _t${i}")
+    mappings.push((rf, mp))
+    i = i + 1
+  }
+  let src = List[String].build { out =>
+    out.push("package ${pkg_name} version \"${pkg_ver}\"")
+    out.push("module test_root")
+    imports.snapshot().for_each(ln => out.push(ln))
+    out.push("pub fn main() -> Unit / {} = unit")
+  }.join("\n").concat("\n")
+  let ov_key = if win { paths.lower(root_disk) } else { root_disk }
+  let overlays = Map[String, String].build { out => ignore(out.insert(ov_key, src)) }
+  .Ok((overlays, mappings.snapshot()))
+}
+
+pub fn load_test_unit_batch(
+  project_root: String, files: List[String], std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph]
+) -> Result[(Graph, List[(String, List[String])]), diag.Diag] / {IO, Mut} {
+  let manifest_path = match discover_workspace(project_root)? {
+    .Some(p) => p,
+    .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
+  }
+  let raw = match io.read_file(manifest_path) {
+    .Ok(s) => s,
+    .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${manifest_path}", []))
+  }
+  let base_m = manifest.parse(manifest_path, raw)?
+  let base_root = paths.parent(manifest_path)
+  let src_dir = paths.resolve(base_root, base_m.src_dir)
+  let (overlays, mappings) = build_batch_test_overlay(base_m.name, base_m.version, src_dir, files, false)?
+  let g = load_project_internal(
+    manifest_path, .RootTestUnit, std_dir, resolved, true,
+    .None, .None, .None, .None, overlays
+  )?
+  .Ok((g, mappings))
+}
+
+pub fn load_test_integration_batch(
+  project_root: String, files: List[String], std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph]
+) -> Result[(Graph, List[(String, List[String])]), diag.Diag] / {IO, Mut} {
+  let manifest_path = match discover_workspace(project_root)? {
+    .Some(p) => p,
+    .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
+  }
+  let raw = match io.read_file(manifest_path) {
+    .Ok(s) => s,
+    .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${manifest_path}", []))
+  }
+  let base_m = manifest.parse(manifest_path, raw)?
+  let base_root = paths.parent(manifest_path)
+  let synth = synthetic_test_manifest(base_root, base_m)
+  let (overlays, mappings) = build_batch_test_overlay(synth.0.pk_name, base_m.version, synth.1, files, true)?
+  let g = load_project_internal(
+    manifest_path, .RootTestIntegration, std_dir, resolved, true,
+    .None, .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays
+  )?
+  .Ok((g, mappings))
+}
