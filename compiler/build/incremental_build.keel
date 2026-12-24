@@ -213,10 +213,12 @@ pub fn clang_fingerprint(clang: String, opt: String, debug: Bool, extra_flags: L
     }
     ei = ei + 1
   }
+  let ld_tag = lc.linux_ld_tag()
   let raw = Bytes.build { buf =>
     push_raw(buf, (if debug { "clang-fp-v4-dbg\u{0000}" } else { "clang-fp-v4\u{0000}" }).bytes())
     push_raw(buf, "bin:${clang.byte_len()}:${clang}:size:${bin_size}\u{0000}".bytes())
     push_raw(buf, "opt:${opt.byte_len()}:${opt}\u{0000}".bytes())
+    push_raw(buf, "ld:${ld_tag}\u{0000}".bytes())
     extra_flags.for_each(f => push_raw(buf, "flag:${f.byte_len()}:${f}\u{0000}".bytes()))
     if debug { push_raw(buf, "cwd:${cwd}\u{0000}".bytes()) }
     push_raw(buf, "probe:${norm_out}\u{0000}${norm_err}\u{0000}".bytes())
@@ -601,10 +603,10 @@ fn cache_dir_of(policy: bc.Policy) -> Option[String] / {} = match policy {
 
 fn prewarm_dag_wave(
   policy: bc.Policy, lib_mode: Bool, g: graph.Graph, misses: List[Int], workers: Int
-) -> Unit / {IO, Mut} {
-  if workers <= 1 || misses.len < 2 || is_wave_worker() { return unit }
-  let cache_dir = match cache_dir_of(policy) { .Some(d) => d, .None => return unit }
-  let exe = match io.executable_path() { .Ok(p) => p, .Err(_) => return unit }
+) -> Int / {IO, Mut} {
+  if workers <= 1 || misses.len < 2 || is_wave_worker() { return 0 }
+  let cache_dir = match cache_dir_of(policy) { .Some(d) => d, .None => return 0 }
+  let exe = match io.executable_path() { .Ok(p) => p, .Err(_) => return 0 }
   let ws = g.mg_root_pkg.pk_root
   let mode_s = if lib_mode { "lib" } else { "bin" }
   let n_buckets = if workers < misses.len { workers } else { misses.len }
@@ -628,7 +630,25 @@ fn prewarm_dag_wave(
       b = b + 1
     }
   }
-  ignore(lc.run_parallel_commands(cmds, n_buckets))
+  match lc.run_parallel_commands(cmds, n_buckets) {
+    .Err(err) => {
+      ignore(io.eprintln("[keel-wave] warning: prewarm pool failed (${err}); falling back to serial check"))
+      cmds.len
+    },
+    .Ok(outcomes) => {
+      let mut failed = 0
+      let mut oi = 0
+      while oi < outcomes.len {
+        let (rc, _, _) = outcomes[oi]
+        if rc != 0 { failed = failed + 1 }
+        oi = oi + 1
+      }
+      if failed > 0 {
+        ignore(io.eprintln("[keel-wave] warning: ${failed}/${outcomes.len} wave worker(s) exited non-zero; falling back to serial check"))
+      }
+      failed
+    }
+  }
 }
 
 fn check_and_lower_graph_cached(
@@ -665,6 +685,8 @@ fn check_and_lower_graph_cached(
   let mut wi = 0
   while wi < waves.len {
     let wave = waves[wi]
+    let wave_keys = MutMap[Int, (String, String)].new()
+    let preloaded = MutMap[Int, (scodec.ModuleSummary, codec.Fragment)].new()
     if workers > 1 && cache_writable(policy) && wave.len >= 2 {
       let wave_misses = List[Int].build { out =>
         let mut k = 0
@@ -678,9 +700,21 @@ fn check_and_lower_graph_cached(
             }) {
               .Ok(kk) => {
                 let sk = blake.hash_string("keel-ksig-v1\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}")
+                ignore(wave_keys.insert(idx, (kk, sk)))
                 match bc.get_ksig(policy, sk) {
                   .None => out.push(idx),
-                  .Some(_) => match bc.get_kmi(policy, kk) { .None => out.push(idx), .Some(_) => unit }
+                  .Some(sraw) => match scodec.decode(sk, sraw) {
+                    .Ok(summary) => match bc.get_kmi(policy, kk) {
+                      .None => out.push(idx),
+                      .Some(kraw) => if !summary.ms_has_witness_calls {
+                        match codec.decode(kk, mu.mu_file, kraw) {
+                          .Ok(frag) => ignore(preloaded.insert(idx, (summary, frag))),
+                          .Err(_) => out.push(idx)
+                        }
+                      }
+                    },
+                    .Err(_) => out.push(idx)
+                  }
                 }
               },
               .Err(_) => unit
@@ -690,7 +724,7 @@ fn check_and_lower_graph_cached(
         }
       }
       if wave_misses.len >= 2 {
-        prewarm_dag_wave(policy, lib_mode, g, wave_misses, workers)
+        ignore(prewarm_dag_wave(policy, lib_mode, g, wave_misses, workers))
       }
     }
     let mut k = 0
@@ -700,31 +734,39 @@ fn check_and_lower_graph_cached(
       let mk = mod_id_key(mu.mu_id)
       let logical_id = logical_id_of_mod(mu.mu_id)
       let is_root = mk == root_key
-      let kmi_key = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
-        match digest_map.get(mod_id_key(dep)) {
-          .Some(pair) => pair,
-          .None => panic("missing dependency digest in cached project graph")
+      let (kmi_key, ksig_key) = match wave_keys.get(i) {
+        .Some(pair) => pair,
+        .None => {
+          let kk = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
+            match digest_map.get(mod_id_key(dep)) {
+              .Some(pair) => pair,
+              .None => panic("missing dependency digest in cached project graph")
+            }
+          }) {
+            .Ok(k2) => k2,
+            .Err(d) => return .Err(format_graph_diag(g, d))
+          }
+          (kk, blake.hash_string("keel-ksig-v1\u{0000}${kk}\u{0000}${mu.mu_id.md_pkg.pk_root}"))
         }
-      }) {
-        .Ok(k2) => k2,
-        .Err(d) => return .Err(format_graph_diag(g, d))
       }
       ignore(unit_keys_mut.insert(logical_id, (kmi_key, mu.mu_file)))
-      let ksig_key = blake.hash_string("keel-ksig-v1\u{0000}${kmi_key}\u{0000}${mu.mu_id.md_pkg.pk_root}")
       let mut hit_summary: Option[(scodec.ModuleSummary, codec.Fragment)] = .None
       if !is_root {
-        match bc.get_ksig(policy, ksig_key) {
-          .Some(sraw) => match scodec.decode(ksig_key, sraw) {
-            .Ok(summary) if !summary.ms_has_witness_calls => match bc.get_kmi(policy, kmi_key) {
-              .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
-                .Ok(frag) => { hit_summary = .Some((summary, frag)) },
-                .Err(_) => ()
+        match preloaded.get(i) {
+          .Some(pair) => { hit_summary = .Some(pair) },
+          .None => match bc.get_ksig(policy, ksig_key) {
+            .Some(sraw) => match scodec.decode(ksig_key, sraw) {
+              .Ok(summary) if !summary.ms_has_witness_calls => match bc.get_kmi(policy, kmi_key) {
+                .Some(kraw) => match codec.decode(kmi_key, mu.mu_file, kraw) {
+                  .Ok(frag) => { hit_summary = .Some((summary, frag)) },
+                  .Err(_) => ()
+                },
+                .None => ()
               },
-              .None => ()
+              _ => ()
             },
-            _ => ()
-          },
-          .None => ()
+            .None => ()
+          }
         }
       }
       match hit_summary {
@@ -1176,8 +1218,10 @@ pub fn build_checked_project_with_options_jobs(
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
   let opt_ir = match opt_ir_flag { .Some(b) => b, .None => false }
   let clang_bin = lc.find_clang(clang)?
-  let target_os = lc.detect_target_os(clang_bin)
-  lc.validate_host_arch(target_os, arch)?
+  if arch != lc.native.ArchSpec.ArchHost {
+    let target_os = lc.detect_target_os(clang_bin)
+    lc.validate_host_arch(target_os, arch)?
+  }
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
@@ -1242,8 +1286,10 @@ pub fn build_project_graph_with_options_jobs(
   let opt = match opt_flag { .Some(o) => o, .None => "-O0" }
   let opt_ir = match opt_ir_flag { .Some(b) => b, .None => false }
   let clang_bin = lc.find_clang(clang)?
-  let target_os = lc.detect_target_os(clang_bin)
-  lc.validate_host_arch(target_os, arch)?
+  if arch != lc.native.ArchSpec.ArchHost {
+    let target_os = lc.detect_target_os(clang_bin)
+    lc.validate_host_arch(target_os, arch)?
+  }
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
   let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
@@ -1672,8 +1718,10 @@ pub fn build_single_file_native_with_reuse(
   }
   let opt = match opt_flag { .Some(o) => o, .None => if debug { "-O0" } else { "-O2" } }
   let clang_bin = lc.find_clang(clang)?
-  let target_os = lc.detect_target_os(clang_bin)
-  lc.validate_host_arch(target_os, arch)?
+  if arch != lc.native.ArchSpec.ArchHost {
+    let target_os = lc.detect_target_os(clang_bin)
+    lc.validate_host_arch(target_os, arch)?
+  }
   let extra_flags = lc.arch_clang_flags(arch)
   let clang_fp = clang_fingerprint(clang_bin, opt, debug, extra_flags)?
   let headers_digest = runtime_headers_digest(runtime_dir)?

@@ -191,7 +191,7 @@ check-diff: $(FV4_EXTRACT_STAMP)
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp fv4/.extracted_build/ir_validate_oracle.mli fv4/.extracted_build/ir_validate_oracle.ml fv4/check_fv4_diff.ml "$$tmpdir/"; \
 	ocamlopt -w -33-34-39 -I "$$tmpdir" "$$tmpdir/ir_validate_oracle.mli" "$$tmpdir/ir_validate_oracle.ml" "$$tmpdir/check_fv4_diff.ml" -o "$$tmpdir/check_fv4_diff"; \
-	python3 fv4/run_diff.py --oracle-bin "$$tmpdir/check_fv4_diff" --jobs "$(if $(filter 1,$(JOBS)),1,4)"
+	python3 fv4/run_diff.py --oracle-bin "$$tmpdir/check_fv4_diff" --jobs "$(JOBS)"
 
 AUTO_PARALLEL := $(if $(filter -j% --jobserver-auth=%,$(MAKEFLAGS)),,1)
 ifeq ($(JOBS),1)
