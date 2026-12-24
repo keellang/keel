@@ -481,6 +481,7 @@ struct KeelWaitNode {
     KeelWaitToken *token;
     struct KeelWaitNode *prev;
     struct KeelWaitNode *next;
+    KeelRt *owner_rt;
 };
 
 struct KeelWaitToken {
@@ -499,17 +500,19 @@ struct KeelWaitToken {
     size_t timer_heap_idx;
     KeelWaitNode *node;       /* intrusive node in channel/task/reactor waiter list */
     void *reactor_op;         /* backend-owned async op (Windows IOCP OVERLAPPED op) */
+    KeelRt *owner_rt;         /* single-thread pool owner (NULL if non-pooled) */
+    struct KeelWaitToken *pool_next;
 };
 
 static inline void keel_token_retain(KeelWaitToken *tok) {
     if (tok) tok->refs++;
 }
 
-static inline void keel_token_release(KeelWaitToken *tok) {
-    if (tok && --tok->refs == 0) {
-        free(tok);
-    }
-}
+static inline void keel_token_release(KeelWaitToken *tok);
+static inline KeelWaitToken *keel_token_alloc(KeelRt *rt);
+static inline KeelWaitNode *keel_wait_node_alloc(KeelRt *rt);
+static inline void keel_wait_node_free(KeelWaitNode *n);
+void keel_wait_pool_destroy(KeelRt *rt);
 
 struct KeelObjChannel {
     KeelObjHdr hdr;
@@ -792,7 +795,70 @@ struct KeelRt {
     /* Per-KeelRt small-object old-gen slab pool (worker_id == 0 only, <= 256B) */
     KeelObjHdr *old_freelist[33];
     struct KeelOldSlabChunk *old_slabs;
+
+    /* Per-KeelRt WaitToken / WaitNode freelists (single-threaded owner only) */
+    KeelWaitToken *wait_token_pool;
+    uint32_t wait_token_pool_count;
+    KeelWaitNode *wait_node_pool;
+    uint32_t wait_node_pool_count;
 };
+
+static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
+    if (rt && rt->wait_token_pool) {
+        KeelWaitToken *tok = rt->wait_token_pool;
+        rt->wait_token_pool = tok->pool_next;
+        rt->wait_token_pool_count--;
+        memset(tok, 0, sizeof(*tok));
+        tok->owner_rt = rt;
+        return tok;
+    }
+    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
+    if (tok) tok->owner_rt = rt;
+    return tok;
+}
+
+static inline void keel_token_release(KeelWaitToken *tok) {
+    if (tok && --tok->refs == 0) {
+        KeelRt *rt = tok->owner_rt;
+        if (rt && rt->wait_token_pool_count < 1024u) {
+            tok->pool_next = rt->wait_token_pool;
+            rt->wait_token_pool = tok;
+            rt->wait_token_pool_count++;
+            return;
+        }
+        free(tok);
+    }
+}
+
+static inline KeelWaitNode *keel_wait_node_alloc(KeelRt *rt) {
+    if (rt && rt->wait_node_pool) {
+        KeelWaitNode *n = rt->wait_node_pool;
+        rt->wait_node_pool = n->next;
+        rt->wait_node_pool_count--;
+        n->token = NULL;
+        n->prev = NULL;
+        n->next = NULL;
+        n->owner_rt = rt;
+        return n;
+    }
+    KeelWaitNode *n = (KeelWaitNode *)calloc(1, sizeof(KeelWaitNode));
+    if (n) n->owner_rt = rt;
+    return n;
+}
+
+static inline void keel_wait_node_free(KeelWaitNode *n) {
+    if (!n) return;
+    KeelRt *rt = n->owner_rt;
+    if (rt && rt->wait_node_pool_count < 1024u) {
+        n->token = NULL;
+        n->prev = NULL;
+        n->next = rt->wait_node_pool;
+        rt->wait_node_pool = n;
+        rt->wait_node_pool_count++;
+        return;
+    }
+    free(n);
+}
 
 #define KEEL_OLD_SLAB_MAX_BYTES 256u
 #define KEEL_OLD_SLAB_CLASSES   33u

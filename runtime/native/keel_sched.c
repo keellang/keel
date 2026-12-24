@@ -306,6 +306,26 @@ void keel_frame_free_rt(KeelRt *rt, KeelFrame *f) {
     free(f);
 }
 
+void keel_wait_pool_destroy(KeelRt *rt) {
+    if (!rt) return;
+    KeelWaitToken *tk = rt->wait_token_pool;
+    while (tk) {
+        KeelWaitToken *next = tk->pool_next;
+        free(tk);
+        tk = next;
+    }
+    rt->wait_token_pool = NULL;
+    rt->wait_token_pool_count = 0;
+    KeelWaitNode *wn = rt->wait_node_pool;
+    while (wn) {
+        KeelWaitNode *next = wn->next;
+        free(wn);
+        wn = next;
+    }
+    rt->wait_node_pool = NULL;
+    rt->wait_node_pool_count = 0;
+}
+
 void keel_frame_pool_destroy(KeelRt *rt) {
     if (!rt) return;
     for (int32_t b = 0; b < 6; b++) {
@@ -606,7 +626,7 @@ void keel_token_unlink_waiter(KeelWaitToken *tok) {
         } else if (tok->kind == KEEL_WAIT_TASK && tok->target_task) {
             waiter_list_unlink(&tok->target_task->waiters_head, &tok->target_task->waiters_tail, tok->node);
         }
-        free(tok->node);
+        keel_wait_node_free(tok->node);
         tok->node = NULL;
     }
     tok->channel = NULL;
@@ -736,7 +756,7 @@ static void task_finish(KeelRt *rt, KeelObjTask *task, bool is_failure, KeelVal 
             tok->node = NULL;
             tok->target_task = NULL;
         }
-        free(n);
+        keel_wait_node_free(n);
         if (tok) token_wake(rt, tok, keel_val_unit());
     }
 }
@@ -784,7 +804,7 @@ static void task_cancel(KeelRt *rt, KeelObjTask *task, int32_t span_id) {
 }
 
 static void task_schedule_launch(KeelRt *rt, KeelObjTask *task) {
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
+    KeelWaitToken *tok = keel_token_alloc(rt);
     if (!tok) abort();
     tok->kind = KEEL_WAIT_LAUNCH;
     tok->refs = 1;
@@ -804,7 +824,7 @@ static void task_schedule_launch(KeelRt *rt, KeelObjTask *task) {
 
 static void task_park_yield(KeelRt *rt, KeelObjTask *task, KeelVal resume_val) {
     if (task == rt->current_task) rt->step_yielded = true;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
+    KeelWaitToken *tok = keel_token_alloc(rt);
     if (!tok) abort();
     tok->kind = KEEL_WAIT_YIELD;
     tok->refs = 1;
@@ -845,8 +865,8 @@ void keel_sched_park_token(KeelRt *rt, KeelObjTask *task, KeelWaitToken *tok) {
 
 static void task_park_channel(KeelRt *rt, KeelObjTask *task, KeelObjChannel *ch) {
     if (task == rt->current_task) rt->step_yielded = true;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
-    KeelWaitNode *node = (KeelWaitNode *)calloc(1, sizeof(KeelWaitNode));
+    KeelWaitToken *tok = keel_token_alloc(rt);
+    KeelWaitNode *node = keel_wait_node_alloc(rt);
     if (!tok || !node) abort();
     tok->kind = KEEL_WAIT_CHANNEL;
     tok->refs = 1;
@@ -868,8 +888,8 @@ static void task_park_channel(KeelRt *rt, KeelObjTask *task, KeelObjChannel *ch)
 
 static void task_park_task(KeelRt *rt, KeelObjTask *task, KeelObjTask *target) {
     if (task == rt->current_task) rt->step_yielded = true;
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
-    KeelWaitNode *node = (KeelWaitNode *)calloc(1, sizeof(KeelWaitNode));
+    KeelWaitToken *tok = keel_token_alloc(rt);
+    KeelWaitNode *node = keel_wait_node_alloc(rt);
     if (!tok || !node) abort();
     tok->kind = KEEL_WAIT_TASK;
     tok->refs = 1;
@@ -2530,7 +2550,7 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
                 tok->node = NULL;
                 tok->channel = NULL;
             }
-            free(n);
+            keel_wait_node_free(n);
             if (tok && tok->waiting) {
                 size_t mark = rt->temp_root_count;
                 size_t r_v = keel_gc_root_push(rt, frame->hdr.slots[args[1]]);
@@ -2587,7 +2607,7 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
                     tok->node = NULL;
                     tok->channel = NULL;
                 }
-                free(n);
+                keel_wait_node_free(n);
                 if (tok) token_wake(rt, tok, rt->temp_roots[r_none]);
             }
             keel_gc_root_pop(rt, mark);
@@ -2965,6 +2985,7 @@ static void par_pool_atexit_shutdown(void) {
     for (uint32_t s = 0; s < KEEL_MAX_PAR_WORKERS; s++) {
         KeelParSlotCache *sc = &g_par_slots[s];
         keel_frame_pool_destroy(&sc->rt);
+        keel_wait_pool_destroy(&sc->rt);
         free(sc->rt.ready_buf);
         free(sc->rt.nursery_base);
         free(sc->rt.remset);
@@ -3974,10 +3995,12 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
             size_t r_out = keel_gc_root_push(rt, keel_val_obj(&out_list->hdr));
 
             /* Pre-fork minor GC: empty parent nursery; all shared inputs are now KEEL_GC_OLD (reserved == 0) */
-            keel_gc_minor(rt);
-            l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
-            cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
-            out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
+            if (keel_rt_nursery_used(rt) > 0u || rt->remset_count > 0u) {
+                keel_gc_minor(rt);
+                l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
+                cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
+                out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
+            }
 
             for (uint32_t s = 0; s < W; s++) {
                 par_slot_prepare(&g_par_slots[s], s, rt, frame);
