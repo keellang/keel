@@ -184,6 +184,7 @@ KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap) {
 KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map) {
     KeelObjTable *t = (KeelObjTable *)keel_gc_alloc_young(rt, KEEL_OBJ_TABLE, sizeof(KeelObjTable));
     t->is_map = is_map ? 1 : 0;
+    t->shared = 0;
     t->len = 0;
     t->bucket_cap = 0;
     t->ord_head = NULL;
@@ -202,17 +203,32 @@ KeelObjVariant *keel_alloc_variant0(KeelRt *rt, const char *owner, const char *t
     return v;
 }
 
-KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root) {
+KeelObjVariant *keel_ops_alloc_unary(KeelRt *rt, const char *owner, const char *tag) {
     size_t sz = keel_flex_alloc_size(sizeof(KeelObjVariant), offsetof(KeelObjVariant, items),
                                      1, sizeof(KeelVal), 0);
     KeelObjVariant *v = (KeelObjVariant *)keel_gc_alloc_young(rt, KEEL_OBJ_VARIANT, sz);
     v->owner = owner;
     v->tag = tag;
     v->len = 1;
+    return v;
+}
+
+KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root) {
+    KeelObjVariant *v = keel_ops_alloc_unary(rt, owner, tag);
     KeelVal item = rt->temp_roots[val_root];
     v->items[0] = item;
     keel_gc_write_barrier(rt, &v->hdr, item);
     return v;
+}
+
+/* The destination is a traced slot. Once all inputs have been consumed,
+ * it can root the payload across allocation even when dst aliases an input. */
+static KeelVal box_slot(KeelRt *rt, KeelVal *slot, const char *owner, const char *tag, KeelVal item) {
+    *slot = item;
+    KeelObjVariant *v = keel_ops_alloc_unary(rt, owner, tag);
+    v->items[0] = *slot;
+    keel_gc_write_barrier(rt, &v->hdr, *slot);
+    return keel_val_obj(&v->hdr);
 }
 
 KeelObjFailure *keel_alloc_failure(KeelRt *rt, const char *primary, size_t primary_len, KeelSpan at) {
@@ -586,6 +602,52 @@ void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, si
     keel_gc_write_barrier_obj(rt, &t->buckets->hdr, &e->hdr);
 
     t->len++;
+}
+
+static void table_share(KeelRt *rt, KeelObjTable *dst, KeelObjTable *src) {
+    dst->len = src->len;
+    dst->bucket_cap = src->bucket_cap;
+    dst->ord_head = src->ord_head;
+    dst->ord_tail = src->ord_tail;
+    dst->buckets = src->buckets;
+    if (src->ord_head) keel_gc_write_barrier_obj(rt, &dst->hdr, &src->ord_head->hdr);
+    if (src->ord_tail) keel_gc_write_barrier_obj(rt, &dst->hdr, &src->ord_tail->hdr);
+    if (src->buckets) keel_gc_write_barrier_obj(rt, &dst->hdr, &src->buckets->hdr);
+}
+
+/* Buckets and order links both point into the entries. Rebuild both, using
+ * stored hashes so a write never invokes user Hash/Eq a second time. */
+KeelObjTable *keel_ops_table_detach(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry **found) {
+    size_t mark = rt->temp_root_count;
+    size_t r_table = keel_gc_root_push(rt, keel_val_obj(&t->hdr));
+    size_t r_found = keel_gc_root_push(rt, *found ? keel_val_obj(&(*found)->hdr) : keel_val_unit());
+    size_t r_cur = keel_gc_root_push(rt, keel_val_obj(&t->ord_head->hdr));
+    size_t cap = 16;
+    while (t->len >= cap - cap / 4) cap *= 2;
+    KeelObjTable *copy = keel_alloc_table(rt, t->is_map != 0);
+    size_t r_copy = keel_gc_root_push(rt, keel_val_obj(&copy->hdr));
+    table_rehash_rooted(rt, r_copy, cap);
+    size_t r_key = keel_gc_root_push(rt, keel_val_unit());
+    size_t r_item = keel_gc_root_push(rt, keel_val_unit());
+    while (keel_val_as_obj(rt->temp_roots[r_cur])) {
+        KeelObjTableEntry *e = (KeelObjTableEntry *)keel_val_as_obj(rt->temp_roots[r_cur]);
+        bool matched = &e->hdr == keel_val_as_obj(rt->temp_roots[r_found]);
+        rt->temp_roots[r_key] = e->key;
+        rt->temp_roots[r_item] = e->item;
+        rt->temp_roots[r_cur] = e->ord_next ? keel_val_obj(&e->ord_next->hdr) : keel_val_unit();
+        keel_table_add_entry_rooted(rt, r_copy, e->hash, r_key, r_item);
+        if (matched) {
+            copy = (KeelObjTable *)keel_val_as_obj(rt->temp_roots[r_copy]);
+            rt->temp_roots[r_found] = keel_val_obj(&copy->ord_tail->hdr);
+        }
+    }
+    t = (KeelObjTable *)keel_val_as_obj(rt->temp_roots[r_table]);
+    copy = (KeelObjTable *)keel_val_as_obj(rt->temp_roots[r_copy]);
+    table_share(rt, t, copy);
+    t->shared = 0;
+    *found = (KeelObjTableEntry *)keel_val_as_obj(rt->temp_roots[r_found]);
+    keel_gc_root_pop(rt, mark);
+    return t;
 }
 
 void keel_table_remove_entry(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry *e) {
@@ -1509,7 +1571,7 @@ static void byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count
     size_t cap = bb->buf ? bb->buf->cap : 0;
     if (total > cap) {
         size_t new_cap = cap * 2;
-        if (new_cap < 16) new_cap = 16;
+        if (new_cap < 64) new_cap = 64;
         if (new_cap < total) new_cap = total;
         KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, new_cap);
         bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[bb_root]);
@@ -2056,25 +2118,21 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
             return keel_raise_fatal_span_id(rt, "invalid verified IR: to_string", span_id);
         }
         const uint8_t *ptr = (buf && len > 0) ? (buf->data + start) : (const uint8_t *)"";
-        bool valid = utf8_is_valid(ptr, len);
-        size_t mark = rt->temp_root_count;
-        if (valid) {
+        if (utf8_is_valid(ptr, len)) {
             KeelObjString *str = keel_alloc_string(rt, NULL, len);
             if (len > 0) {
                 get_byte_view(frame->hdr.slots[args[0]], &buf, &start, &len);
                 memcpy(str->data, buf->data + start, len);
             }
-            str->data[len] = '\0';
-            size_t r_s = keel_gc_root_push(rt, keel_val_obj(&str->hdr));
-            KeelObjVariant *okv = keel_alloc_variant1(rt, "Result", "Ok", r_s);
-            frame->hdr.slots[dst] = keel_val_obj(&okv->hdr);
+            /* Never steal a slice's backing store. keel_alloc_string owns
+             * the trailing NUL and the ABI exposes the complete Result. */
+            KeelVal *out = &frame->hdr.slots[dst];
+            *out = box_slot(rt, out, "Result", "Ok", keel_val_obj(&str->hdr));
         } else {
             KeelObjString *err_msg = keel_alloc_string(rt, "invalid UTF-8", 13);
-            size_t r_e = keel_gc_root_push(rt, keel_val_obj(&err_msg->hdr));
-            KeelObjVariant *errv = keel_alloc_variant1(rt, "Result", "Err", r_e);
-            frame->hdr.slots[dst] = keel_val_obj(&errv->hdr);
+            KeelVal *out = &frame->hdr.slots[dst];
+            *out = box_slot(rt, out, "Result", "Err", keel_val_obj(&err_msg->hdr));
         }
-        keel_gc_root_pop(rt, mark);
         return KEEL_OK;
     }
     if (strcmp(op, "push_byte") == 0 && argc == 2) {
@@ -2917,46 +2975,25 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 keel_gc_write_barrier(rt, &tup->hdr, e->item);
                 rt->temp_roots[r_cur] = e->ord_next ? keel_val_obj(&e->ord_next->hdr) : keel_val_unit();
                 lst = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_list]);
-                if (idx < keel_list_arr_cap(lst) && lst->arr && lst->arr->kind == KEEL_OBJ_VAL_ARRAY) {
-                    KeelObjValArray *va = (KeelObjValArray *)lst->arr;
-                    va->items[idx++] = keel_val_obj(&tup->hdr);
-                    keel_gc_write_barrier_obj(rt, &va->hdr, &tup->hdr);
-                    lst->len = idx;
-                } else {
-                    size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
-                    keel_list_push_rooted(rt, r_list, r_tup);
-                    rt->temp_root_count = r_tup;
-                    idx++;
-                }
+                /* The exact-size boxed array is private until the list is published. */
+                KeelObjValArray *va = (KeelObjValArray *)lst->arr;
+                va->items[idx++] = keel_val_obj(&tup->hdr);
+                keel_gc_write_barrier_obj(rt, &va->hdr, &tup->hdr);
             }
+            lst->len = idx;
             frame->hdr.slots[dst] = rt->temp_roots[r_list];
             keel_gc_root_pop(rt, mark);
             return KEEL_OK;
         }
         if (strcmp(op, "snapshot") == 0 && argc == 1) {
-            size_t mark = rt->temp_root_count;
-            bool is_map = (t->is_map != 0);
-            size_t init_cap = t->bucket_cap;
-            KeelObjTable *copy = keel_alloc_table(rt, is_map);
-            size_t r_copy = keel_gc_root_push(rt, keel_val_obj(&copy->hdr));
-            if (init_cap > 0) {
-                table_rehash_rooted(rt, r_copy, init_cap);
-            }
+            KeelObjTable *copy = keel_alloc_table(rt, t->is_map != 0);
             u = keel_unwrap_contents(frame->hdr.slots[args[0]], &frozen);
             t = (KeelObjTable *)keel_val_as_obj(u);
-            size_t r_cur = keel_gc_root_push(rt, t->ord_head ? keel_val_obj(&t->ord_head->hdr) : keel_val_unit());
-            while (keel_val_as_obj(rt->temp_roots[r_cur]) != NULL) {
-                KeelObjTableEntry *e = (KeelObjTableEntry *)keel_val_as_obj(rt->temp_roots[r_cur]);
-                int64_t h = e->hash;
-                size_t inner_mark = rt->temp_root_count;
-                size_t r_k = keel_gc_root_push(rt, e->key);
-                size_t r_i = keel_gc_root_push(rt, e->item);
-                rt->temp_roots[r_cur] = e->ord_next ? keel_val_obj(&e->ord_next->hdr) : keel_val_unit();
-                keel_table_add_entry_rooted(rt, r_copy, h, r_k, r_i);
-                keel_gc_root_pop(rt, inner_mark);
+            if (t->len) {
+                table_share(rt, copy, t);
+                t->shared = copy->shared = 1;
             }
-            frame->hdr.slots[dst] = rt->temp_roots[r_copy];
-            keel_gc_root_pop(rt, mark);
+            frame->hdr.slots[dst] = keel_val_obj(&copy->hdr);
             return KEEL_OK;
         }
         if ((strcmp(op, "get") == 0 || strcmp(op, "contains") == 0 ||
@@ -2985,13 +3022,16 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                         if (!found) {
                             frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                         } else {
-                            size_t mark = rt->temp_root_count;
-                            size_t r_it = keel_gc_root_push(rt, found->item);
-                            KeelObjVariant *sv = keel_alloc_variant1(rt, "Option", "Some", r_it);
-                            frame->hdr.slots[dst] = keel_val_obj(&sv->hdr);
-                            keel_gc_root_pop(rt, mark);
+                            KeelVal *out = &frame->hdr.slots[dst];
+                            *out = box_slot(rt, out, "Option", "Some", found->item);
                         }
                         return KEEL_OK;
+                    }
+                    if (t->shared && ((strcmp(op, "insert") == 0 && (t->is_map || !found)) ||
+                                      (strcmp(op, "remove") == 0 && found))) {
+                        t = keel_ops_table_detach(rt, t, &found);
+                        u = keel_val_obj(&t->hdr);
+                        key = frame->hdr.slots[args[1]];
                     }
                     if (strcmp(op, "insert") == 0) {
                         if (!t->is_map) {
@@ -3009,24 +3049,23 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                             return KEEL_OK;
                         } else {
                             KeelVal new_val = (argc >= 3) ? frame->hdr.slots[args[2]] : keel_val_unit();
-                            size_t mark = rt->temp_root_count;
-                            KeelVal old_opt;
                             if (found) {
-                                size_t r_old = keel_gc_root_push(rt, found->item);
+                                KeelVal old = found->item;
                                 found->item = new_val;
                                 keel_gc_write_barrier(rt, &found->hdr, new_val);
-                                KeelObjVariant *sv = keel_alloc_variant1(rt, "Option", "Some", r_old);
-                                old_opt = keel_val_obj(&sv->hdr);
-                            } else {
-                                size_t r_t = keel_gc_root_push(rt, u);
-                                size_t r_k = keel_gc_root_push(rt, key);
-                                size_t r_v = keel_gc_root_push(rt, new_val);
-                                keel_table_add_entry_rooted(rt, r_t, h, r_k, r_v);
-                                old_opt = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
+                                bump_mut_version(frame->hdr.slots[args[0]]);
+                                KeelVal *out = &frame->hdr.slots[dst];
+                                *out = box_slot(rt, out, "Option", "Some", old);
+                                return KEEL_OK;
                             }
+                            size_t mark = rt->temp_root_count;
+                            size_t r_t = keel_gc_root_push(rt, u);
+                            size_t r_k = keel_gc_root_push(rt, key);
+                            size_t r_v = keel_gc_root_push(rt, new_val);
+                            keel_table_add_entry_rooted(rt, r_t, h, r_k, r_v);
                             keel_gc_root_pop(rt, mark);
                             bump_mut_version(frame->hdr.slots[args[0]]);
-                            frame->hdr.slots[dst] = old_opt;
+                            frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                             return KEEL_OK;
                         }
                     }
@@ -3040,15 +3079,12 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                         }
                         KeelVal old_item = found->item;
                         keel_table_remove_entry(rt, t, found);
-                        bump_mut_version(recv);
+                        bump_mut_version(frame->hdr.slots[args[0]]);
                         if (!is_map) {
                             frame->hdr.slots[dst] = keel_val_bool(true);
                         } else {
-                            size_t mark = rt->temp_root_count;
-                            size_t r_it = keel_gc_root_push(rt, old_item);
-                            KeelObjVariant *sv = keel_alloc_variant1(rt, "Option", "Some", r_it);
-                            frame->hdr.slots[dst] = keel_val_obj(&sv->hdr);
-                            keel_gc_root_pop(rt, mark);
+                            KeelVal *out = &frame->hdr.slots[dst];
+                            *out = box_slot(rt, out, "Option", "Some", old_item);
                         }
                         return KEEL_OK;
                     }
@@ -3360,6 +3396,100 @@ static int32_t finish_io_result(KeelRt *rt, KeelFrame *frame, int32_t dst, const
     return KEEL_OK;
 }
 
+#ifdef _WIN32
+static const char *file_read_error(DWORD code) {
+    switch (code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_DRIVE: return "missing";
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_PRIVILEGE_NOT_HELD: return "denied";
+    default: return "io error";
+    }
+}
+
+static int32_t read_file_bytes_win(KeelRt *rt, KeelFrame *frame, int32_t dst, KeelObjString *path) {
+    if (!path->len || memchr(path->data, '\0', path->len))
+        return finish_io_result(rt, frame, dst, "io error", IO_UNIT, NULL, 0);
+
+    wchar_t local[MAX_PATH];
+    wchar_t *wide = local;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path->data, -1, local, MAX_PATH)) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path->data, -1, NULL, 0);
+        if (!n) return finish_io_result(rt, frame, dst, "io error", IO_UNIT, NULL, 0);
+        wide = malloc((size_t)n * sizeof(*wide));
+        if (!wide || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path->data, -1, wide, n)) {
+            free(wide);
+            return finish_io_result(rt, frame, dst, "io error", IO_UNIT, NULL, 0);
+        }
+    }
+    HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    DWORD open_error = GetLastError();
+    if (wide != local) free(wide);
+    if (file == INVALID_HANDLE_VALUE)
+        return finish_io_result(rt, frame, dst, file_read_error(open_error), IO_UNIT, NULL, 0);
+
+    const char *error = NULL;
+    size_t mark = rt->temp_root_count;
+    size_t root = keel_gc_root_push(rt, keel_val_unit());
+    size_t len = 0, cap = 0;
+    const size_t limit = SIZE_MAX - sizeof(KeelObjByteBuf) - 7;
+    LARGE_INTEGER size;
+    bool is_pipe = (GetFileType(file) == FILE_TYPE_PIPE);
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
+        if ((uint64_t)size.QuadPart > limit) error = "io error";
+        else cap = (size_t)size.QuadPart;
+    }
+    KeelObjByteBuf *buf = NULL;
+    if (cap) {
+        buf = keel_alloc_byte_buf(rt, cap);
+        rt->temp_roots[root] = keel_val_obj(&buf->hdr);
+    }
+    /* A size is only a hint. Probe EOF before growing, including on pipes
+     * and zero-size files. A short successful read need not be the last. */
+    uint8_t extra[8192];
+    while (!error) {
+        size_t space = cap - len;
+        uint8_t *out = space ? buf->data + len : extra;
+        size_t want = space ? space : sizeof(extra);
+        if (want > 0x40000000u) want = 0x40000000u;
+        DWORD got = 0;
+        if (!ReadFile(file, out, (DWORD)want, &got, NULL)) {
+            DWORD code = GetLastError();
+            if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) break;
+            if (code != ERROR_MORE_DATA || !got) {
+                error = file_read_error(code);
+                break;
+            }
+        }
+        if (!got) { if (is_pipe) continue; break; }
+        if (!space) {
+            if (got > limit - len) { error = "io error"; break; }
+            cap = cap > limit / 2 ? limit : cap * 2;
+            if (cap < len + got) cap = len + got;
+            if (cap < sizeof(extra)) cap = sizeof(extra);
+            buf = keel_alloc_byte_buf(rt, cap);
+            KeelObjByteBuf *old = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[root]);
+            if (len) memcpy(buf->data, old->data, len);
+            memcpy(buf->data + len, extra, got);
+            rt->temp_roots[root] = keel_val_obj(&buf->hdr);
+        }
+        len += got;
+    }
+    if (!CloseHandle(file) && !error) error = file_read_error(GetLastError());
+    if (!error) {
+        KeelObjBytes *bytes = len ? keel_alloc_bytes_view(rt, root, 0, len)
+                                 : keel_alloc_bytes_copy(rt, NULL, 0);
+        rt->temp_roots[root] = keel_val_obj(&bytes->hdr);
+        frame->hdr.slots[dst] = keel_val_obj(&keel_alloc_variant1(rt, "Result", "Ok", root)->hdr);
+    }
+    keel_gc_root_pop(rt, mark);
+    return error ? finish_io_result(rt, frame, dst, error, IO_UNIT, NULL, 0) : KEEL_OK;
+}
+#endif
+
 /* A single OS read can return a partial header, or several frames. fread with
    a full buffer size would wait for more bytes on a still-open pipe. */
 static bool refill_stdin(KeelRt *rt) {
@@ -3480,6 +3610,15 @@ int32_t keel_rt_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
         return read_stdin_result(rt, frame, dst, IO_BYTES, count.payload);
     }
 
+#ifdef _WIN32
+    if (argc == 1 && strcmp(op, "read_file_bytes") == 0) {
+        KeelObjHdr *o = keel_val_as_obj(frame->hdr.slots[args[0]]);
+        if (!o || o->kind != KEEL_OBJ_STRING)
+            return keel_raise_fatal_span_id(rt, "invalid verified IR: Io_op", span_id);
+        return read_file_bytes_win(rt, frame, dst, (KeelObjString *)o);
+    }
+#endif
+    /* POSIX host dispatch already reads open/fstat/read into a rooted byte buffer. */
     bool os_handled = false;
     int32_t os_status = keel_host_os_op(rt, frame, dst, op, args, argc, span_id, &os_handled);
     if (os_handled) return os_status;

@@ -22,11 +22,12 @@ pub record SplitPlan(sp_units: List[UnitPlan], sp_glue_ll: String)
 pub record LazyUnit(lu_owner: link.Owner, lu_owner_key: String, lu_reloc_sym: String,
                     lu_fn_count: Int, lu_span_count: Int, lu_ctfe_sig: String, lu_funcs: List[ir.Func])
 pub record LazySplitPlan(lsp_units: List[LazyUnit], lsp_glue_ll: String,
-                         lsp_debug: Bool, lsp_opt_reuse: Bool, lsp_mode: meta.Mode,
+                         lsp_tbaa: Bool, lsp_debug: Bool, lsp_opt_reuse: Bool, lsp_mode: meta.Mode,
                          lsp_symbols: Map[String, String], lsp_ctfe: Set[String],
                          lsp_schemas: List[(String, ir.Schema)],
                          lsp_const_lits: Map[String, ir.Literal],
-                         lsp_const_tbls: ctbl.ConstIntTables)
+                         lsp_const_tbls: ctbl.ConstIntTables,
+                         lsp_fields: Map[(String, String), Int], lsp_kinds: Map[String, Int])
 
 fn owner_key(owner: link.Owner) -> String / {} = match owner {
   .OwnerPrelude => "prelude",
@@ -177,24 +178,30 @@ fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[i
   (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe, eff_const_lits, eff_const_tbls), funcs), entries, local)
 }
 
-pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
+// Each resolver, span table and pool belongs to exactly one unit. Resolve
+// debug sources before crossing the pure worker boundary.
+pub record UnitText(header: List[String], pools: meta.Pools, globals: List[String],
+                    functions: List[meta.FunctionText], suffix: List[String])
+
+pub fn prepare_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> UnitText / {IO, Mut} {
   let slots = MutMap[(String, String), Int].new()
   let entries = collect_unit_relocs(u.lu_funcs, slots)
   let vis = meta.visibility(p.lsp_mode)
   let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
   let dbg = emit.debug_context(p.lsp_debug, u.lu_funcs)
-  let m = meta.create_empty()
+  let functions = MutList[meta.FunctionText].new()
+  let m = meta.create_empty().copy(use_tbaa = p.lsp_tbaa, pending = .Some(functions))
   let code = MutList[String].new()
   let cfg = abi.native64()
   let eff_const_lits = if p.lsp_debug { Map[String, ir.Literal].build { _ => unit } } else { p.lsp_const_lits }
   let eff_const_tbls = if p.lsp_debug { ctbl.empty_const_tables() } else { p.lsp_const_tbls }
-  let eff_fields = if p.lsp_debug { Map[(String, String), Int].build { _ => unit } } else { unbox.schema_fields_of(p.lsp_schemas) }
+  let eff_fields = if p.lsp_debug { Map[(String, String), Int].build { _ => unit } } else { p.lsp_fields }
   let fast_fns = if p.lsp_debug {
     Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
     emit.plan_fast_fns_with(u.lu_funcs, p.lsp_ctfe, eff_const_lits, eff_const_tbls, eff_fields)
   }
-  let skinds = emit.schema_obj_kinds(p.lsp_schemas)
+  let skinds = p.lsp_kinds
   let fast_mut_fns = if p.lsp_debug {
     fmut.empty_fast_mut_map()
   } else {
@@ -232,6 +239,8 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
     if used_r { any_reuse = true }
     i = i + 1
   }
+  let prefix = code.snapshot()
+  let tail = MutList[String].new()
   // Emit fast_mut companions AFTER unit functions so `spans` is already populated with
   // every instruction's local span index (identical to `plan_unit_meta`).
   fi = 0
@@ -239,7 +248,7 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
     let f = u.lu_funcs[fi]
     match fast_mut_fns.get(f.name) {
       .Some(minfo) => fmut.emit_fast_mut_companion(
-        code, cfg, m, f, minfo, fast_fns, eff_const_lits, skinds, eff_fields,
+        tail, cfg, m, f, minfo, fast_fns, eff_const_lits, skinds, eff_fields,
         .Some(u.lu_reloc_sym), .Some(spans)
       ),
       .None => unit
@@ -249,13 +258,42 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
   let out = MutList[String].new()
   abi.emit_header_with_options(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs), any_reuse)
   out.push("@${u.lu_reloc_sym} = external ${vis} constant [${entries.len + 1} x i32], align 4\n\n")
-  meta.emit_pools(out, m)
+  let globals = MutList[String].new()
   let used_cids = ctbl.used_const_table_ids(u.lu_funcs, p.lsp_ctfe, eff_const_tbls)
-  ctbl.emit_const_int_globals(out, eff_const_tbls, .Some(used_cids))
-  ctbl.emit_immortal_string_globals(out, cfg, meta.immortal_string_entries(m))
-  code.snapshot().for_each(part => out.push(part))
-  match dbg { .Some(d) => dwarf.emit_metadata(out, d), .None => abi.emit_tbaa_metadata(out) }
-  out.snapshot().join("")
+  ctbl.emit_const_int_globals(globals, eff_const_tbls, .Some(used_cids))
+  ctbl.emit_immortal_string_globals(globals, cfg, meta.immortal_string_entries(m))
+  prefix.for_each(part => globals.push(part))
+  match dbg { .Some(d) => dwarf.emit_metadata(tail, d), .None => if m.use_tbaa { abi.emit_tbaa_metadata(tail) } }
+  UnitText(out.snapshot(), meta.freeze_pools(m), globals.snapshot(), functions.snapshot(), tail.snapshot())
+}
+
+fn render_unit(u: UnitText) -> String / {} =
+  List[String].build { out =>
+    u.header.for_each(line => out.push(line))
+    out.push(meta.render_pools(u.pools))
+    u.globals.for_each(line => out.push(line))
+    u.functions.for_each(f => out.push(meta.render_function(f)))
+    u.suffix.for_each(line => out.push(line))
+  }.join("")
+
+pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} =
+  render_unit(prepare_lazy_unit(p, u))
+
+pub fn emit_lazy_batch(units: List[UnitText], jobs: Int) -> List[String] / {} {
+  if jobs <= 1 || units.len < 2 { return units.map(u => render_unit(u)) }
+  let width = if units.len < jobs { units.len } else { jobs }
+  let lanes = List[Int].build { out =>
+    let mut i = 0
+    while i < 64 { out.push(i); i = i + 1 }
+  }
+  let result = par.map(lanes, i => {
+    if i >= width { List[String].build { _ => unit } } else {
+      let lo = i * units.len / width
+      let hi = (i + 1) * units.len / width
+      units[lo..<hi].map(u => render_unit(u))
+    }
+  })
+  List[String].build { out => result.for_each(chunk => chunk.for_each(s => out.push(s))) }
 }
 
 pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[String],
@@ -333,7 +371,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
   let sym_map = Map[String, String].build { sm =>
     symbols.entries().for_each(p => ignore(sm.insert(p.0, p.1)))
   }
-  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas, const_lits, const_tbls))
+  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), !debug, debug, opt_reuse, mode, sym_map, ctfe, program.schemas, const_lits, const_tbls, schema_fields, emit.schema_obj_kinds(program.schemas)))
 }
 
 pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} =

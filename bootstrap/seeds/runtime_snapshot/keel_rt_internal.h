@@ -384,6 +384,7 @@ typedef struct KeelObjTableEntry {
 typedef struct KeelObjTable {
     KeelObjHdr hdr;
     uint8_t is_map;
+    uint8_t shared; /* Snapshot shares buckets and order links until the next write. */
     size_t len;
     size_t bucket_cap;
     KeelObjTableEntry *ord_head;
@@ -437,6 +438,7 @@ typedef struct KeelObjMutex {
     KeelVal val;
     uint8_t locked;
     uint8_t poisoned;
+    uint8_t has_cached_guard; /* val holds a traced [value, guard] pair. */
     uint32_t owner_id;
     void *os_lock;
 } KeelObjMutex;
@@ -1024,12 +1026,15 @@ KeelObjList *keel_alloc_list_typed(KeelRt *rt, size_t initial_cap, KeelListElemK
 void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root);
 KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map);
 KeelObjVariant *keel_alloc_variant0(KeelRt *rt, const char *owner, const char *tag);
+/* Populate items[0] with a barrier before the next safepoint. */
+KeelObjVariant *keel_ops_alloc_unary(KeelRt *rt, const char *owner, const char *tag);
 KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root);
 KeelObjFailure *keel_alloc_failure(KeelRt *rt, const char *primary, size_t primary_len, KeelSpan at);
 KeelObjFailure *keel_failure_append(KeelRt *rt, size_t base_root, size_t extra_root);
 KeelObjFailure *keel_failure_from_messages(KeelRt *rt, size_t base_root, bool has_base, size_t child_fail_root);
 
 void keel_list_push_rooted(KeelRt *rt, size_t list_root, size_t val_root);
+KeelObjTable *keel_ops_table_detach(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry **found);
 void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, size_t key_root, size_t item_root);
 void keel_table_remove_entry(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry *e);
 KeelObjTableEntry *keel_table_bucket_head(const KeelObjTable *t, int64_t hash);
