@@ -90,8 +90,22 @@ fn check_smt2_impl(z3: String, smt2: String, timeout_sec: Int, fetch_model: Bool
       "unsat" => return .Ok(.Unsat),
       "sat" => {
         if !fetch_model { return .Ok(.Sat("")) }
-        let (_, model, _) = run_z3(z3, smt2.concat("\n(get-model)\n"), timeout_sec)?
-        return .Ok(.Sat(trim(model.to_string()?)))
+        match run_z3(z3, smt2.concat("\n(get-model)\n"), timeout_sec) {
+          .Ok((mcode, model, merr)) => {
+            if mcode != 0 { return .Ok(.Sat("")) }
+            let merr_s = match merr.to_string() { .Ok(s) => trim(s), .Err(_) => return .Ok(.Sat("")) }
+            if merr_s != "" { return .Ok(.Sat("")) }
+            let mtxt = match model.to_string() { .Ok(s) => trim(s), .Err(_) => return .Ok(.Sat("")) }
+            let mlines = List[String].build { out =>
+              text.split(mtxt, 10).for_each(ln => { let s = trim(ln); if s != "" { out.push(s) } })
+            }
+            if mlines.len > 0 && mlines[0] == "sat" {
+              return .Ok(.Sat(mtxt))
+            }
+            return .Ok(.Sat(""))
+          },
+          .Err(_) => return .Ok(.Sat(""))
+        }
       },
       "unknown" => return .Ok(.Unknown(lines.join(" "))),
       "timeout" => return .Ok(.Unknown("timeout")),
@@ -126,13 +140,152 @@ pub fn verify_obligation(z3: String, ob: smt.Obligation, timeout_sec: Int) -> Re
   .Ok(FnResult(name, kind, check_smt2(z3, exact, timeout_sec)?))
 }
 
+// The emitter supplies complete scripts. Share only identical leading helper
+// declarations. Function-specific declarations and axioms stay inside push/pop.
+fn starts(line: String, prefix: String) -> Bool / {} =
+  line.byte_len() >= prefix.byte_len() && line.bytes()[0..<prefix.byte_len()] == prefix.bytes()
+
+fn batch_script(queries: List[(Int, String)], logic: String) -> Option[String] / Mut {
+  let bodies = MutList[List[String]].new()
+  let header = "(set-logic ${logic})"
+  let mut common = 0
+  let mut i = 0
+  while i < queries.len {
+    let lines = text.split(queries[i].1, 10)
+    let mut last = lines.len
+    while last > 0 && lines[last - 1] == "" { last = last - 1 }
+    if last < 4 || lines[1] != header || lines[last - 1] != "(check-sat)" { return .None }
+    let body = lines[2..<(last - 1)]
+    if i == 0 {
+      while common < body.len && (starts(body[common], "(declare-fun k_") ||
+          starts(body[common], "(define-fun k_")) { common = common + 1 }
+    } else {
+      let mut n = 0
+      while n < common && n < body.len && body[n] == bodies[0][n] { n = n + 1 }
+      common = n
+    }
+    bodies.push(body)
+    i = i + 1
+  }
+  let parts = MutList[String].new()
+  parts.push(header)
+  parts.push(bodies[0][0..<common].join("\n"))
+  i = 0
+  while i < queries.len {
+    let body = bodies[i]
+    parts.push("(push 1)")
+    parts.push(body[common..<body.len].join("\n"))
+    parts.push("(echo \"keel-${queries[i].0}\")")
+    parts.push("(check-sat)")
+    parts.push("(pop 1)")
+    i = i + 1
+  }
+  .Some(parts.snapshot().join("\n").concat("\n"))
+}
+
+fn batch_replies(z3: String, queries: List[(Int, String)], logic: String,
+    timeout_sec: Int) -> Option[List[String]] / {IO, Mut} {
+  let script = match batch_script(queries, logic) { .Some(s) => s, .None => return .None }
+  let tmp = if io.platform().0 == "windows" { env("TEMP") } else { env("TMPDIR") }
+  let dir = if tmp == "" { "/tmp" } else { tmp }
+  let file = "${dir}/keel-z3-${io.pid()}-${io.monotonic_ns()}.smt2"
+  match io.create_file_excl(file, b"") { .Err(_) => return .None, .Ok(_) => unit }
+  defer { ignore(io.remove_file(file)) }
+  match io.write_file(file, script) { .Err(_) => return .None, .Ok(_) => unit }
+  let sec = if timeout_sec < 1 { 1 } else { timeout_sec }
+  let raw = match io.run_with(z3, ["-smt2", file], b"", [], .None, sec.saturating_mul(1000)) {
+    .Ok((0, stdout, stderr)) if stderr.len == 0 => stdout,
+    _ => return .None
+  }
+  let reply = match raw.to_string() { .Ok(s) => s, .Err(_) => return .None }
+  let lines = text.split(trim(reply), 10)
+  if lines.len != 2 * queries.len { return .None }
+  let statuses = MutList[String].new()
+  let mut i = 0
+  while i < queries.len {
+    if trim(lines[2 * i]) != "keel-${queries[i].0}" { return .None }
+    let status = trim(lines[2 * i + 1])
+    if status != "unsat" && status != "sat" && status != "unknown" { return .None }
+    statuses.push(status)
+    i = i + 1
+  }
+  .Some(statuses.snapshot())
+}
+
+// Commit results only after the entire frame validates, including singletons.
+fn solve_batch(z3: String, queries: List[(Int, String)], logic: String, timeout_sec: Int,
+    statuses: MutMap[Int, Z3Status]) -> Result[Unit, String] / {IO, Mut} {
+  if queries.len == 0 { return .Ok(unit) }
+  let exact = logic == "ALL"
+  let replies = match batch_replies(z3, queries, logic, timeout_sec) {
+    .Some(lines) => lines,
+    .None => {
+      if queries.len == 1 {
+        if exact { return .Err("invalid Z3 reply or solver failure for keel-${queries[0].0}") }
+        return .Ok(unit)
+      }
+      let mid = queries.len / 2
+      solve_batch(z3, queries[0..<mid], logic, timeout_sec, statuses)?
+      return solve_batch(z3, queries[mid..<queries.len], logic, timeout_sec, statuses)
+    }
+  }
+  let mut i = 0
+  while i < queries.len {
+    let (id, query) = queries[i]
+    if replies[i] == "unsat" {
+      ignore(statuses.insert(id, .Unsat))
+    } else if exact {
+      // A model is diagnostic only. A failed or contradictory retry cannot
+      // discharge a counterexample from the validated frame.
+      let st: Z3Status = if replies[i] == "unknown" { .Unknown("unknown") } else {
+        match check_smt2(z3, query, timeout_sec) {
+          .Ok(.Sat(model)) => .Sat(model),
+          _ => .Sat("")
+        }
+      }
+      ignore(statuses.insert(id, st))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
 pub fn verify_program(z3: String, src: ir_validate.Verified, dst: ir_validate.Verified,
     timeout_sec: Int, loop_bound: Int, only_changed: Bool) -> Result[List[FnResult], String] / {IO, Mut} {
   let obs = smt.emit_program_obligations(src, dst, loop_bound, only_changed)
-  let out = MutList[FnResult].new()
+  let fast = MutList[(Int, String)].new()
+  let results = MutMap[Int, Z3Status].new()
   let mut j = 0
   while j < obs.len {
-    out.push(verify_obligation(z3, obs[j], timeout_sec)?)
+    let ob = obs[j]
+    match (ob.ob_kind, ob.ob_smt2, ob.ob_smt2_euf) {
+      (.Skipped(reason), _, _) => ignore(results.insert(j, .Skipped(reason))),
+      (_, .None, _) => ignore(results.insert(j, .Skipped("no smt2 emitted"))),
+      (_, _, .Some(q)) => fast.push((j, q)),
+      _ => unit
+    }
+    j = j + 1
+  }
+  let limit = if timeout_sec < 5 { timeout_sec } else { 5 }
+  solve_batch(z3, fast.snapshot(), "QF_UFLIA", limit, results)?
+  // ir_smt owns the obligation strings. Materialize the ALL script only
+  // for exact-only obligations and queries the abstraction could not prove.
+  let exact = MutList[(Int, String)].new()
+  j = 0
+  while j < obs.len {
+    match results.get(j) {
+      .Some(.Unsat) => unit,
+      .Some(.Skipped(_)) => unit,
+      _ => match obs[j].ob_smt2 { .Some(q) => exact.push((j, q)), .None => unit }
+    }
+    j = j + 1
+  }
+  solve_batch(z3, exact.snapshot(), "ALL", timeout_sec, results)?
+  let out = MutList[FnResult].new()
+  j = 0
+  while j < obs.len {
+    let st = match results.get(j) { .Some(v) => v, .None => return .Err("missing solver result ${j}") }
+    out.push(FnResult(obs[j].ob_func_name, obs[j].ob_kind, st))
     j = j + 1
   }
   .Ok(out.snapshot())
