@@ -279,6 +279,70 @@ fn try_outline_loop_side(
   .Some((ir.Func(cur_f.name, cur_f.eff_params, cur_f.params, cur_f.ret, cur_f.declared, cur_f.effects, cur_f.entry, rebuilt.snapshot(), cur_f.self_tail), helper))
 }
 
+// After verification, a single length read needs only the UTF-8 length.
+// Count uses across the whole function, including terminators and edge arguments.
+fn fold_bytes_len(f: ir.Func) -> ir.Func / Mut {
+  let sources = MutMap[Int, (Int, Int)].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let code = f.blocks[bi].code
+    let mut i = 0
+    while i < code.len {
+      let ins = code[i]
+      match ins.op {
+        .StringOp("bytes") if ins.args.len == 1 => ignore(sources.insert(ins.dst, (ins.args[0], bi))),
+        _ => unit
+      }
+      i = i + 1
+    }
+    bi = bi + 1
+  }
+  if sources.len == 0 { return f }
+  let uses = uops.count_ssa_uses(f, Map[Int, Bool].build { _ => unit })
+  let folded = MutSet[Int].new()
+  let blocks = MutList[ir.Block].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut i = 0
+    while i < b.code.len {
+      let ins = b.code[i]
+      let is_len = match ins.op { .FieldGet("len") => true, .CollectionOp("len") => true, _ => false }
+      if is_len && ins.args.len == 1 {
+        match sources.get(ins.args[0]) {
+          .Some((_, def_bi)) if def_bi == bi => match uses.get(ins.args[0]) {
+            .Some(1) => ignore(folded.insert(ins.args[0])),
+            _ => unit
+          },
+          _ => unit
+        }
+      }
+      i = i + 1
+    }
+    bi = bi + 1
+  }
+  if folded.len == 0 { return f }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let code = MutList[ir.Instr].new()
+    let mut i = 0
+    while i < b.code.len {
+      let ins = b.code[i]
+      if ins.args.len == 1 && folded.contains(ins.args[0]) {
+        match sources.get(ins.args[0]) {
+          .Some((src, _)) => code.push(ir.Instr(ins.dst, ins.ty, .StringOp("byte_len"), [src], ins.at)),
+          .None => code.push(ins)
+        }
+      } else if !folded.contains(ins.dst) { code.push(ins) }
+      i = i + 1
+    }
+    blocks.push(ir.Block(b.label, b.params, code.snapshot(), b.term))
+    bi = bi + 1
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, blocks.snapshot(), f.self_tail)
+}
+
 pub fn outline_hot_loops(prog: ir.Program) -> ir.Program / Mut {
   let fn_ids_m = MutMap[String, Int].new()
   let mut fi = 0; while fi < prog.functions.len { ignore(fn_ids_m.insert(prog.functions[fi].name, fi)); fi = fi + 1 }
@@ -293,6 +357,7 @@ pub fn outline_hot_loops(prog: ir.Program) -> ir.Program / Mut {
   while fi < prog.functions.len {
     let mut cur_f = prog.functions[fi]
     let is_ctfe = match ctfe.get(fi) { .Some(true) => true, _ => false }
+    if !is_ctfe { cur_f = fold_bytes_len(cur_f) }
     if !is_ctfe && cur_f.blocks.len >= 3 {
       let mut has_non_lb = false; let mut bchk = 0
       while bchk < cur_f.blocks.len && !has_non_lb {
