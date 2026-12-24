@@ -2683,6 +2683,37 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 frame->hdr.slots[dst] = keel_val_unit();
                 return KEEL_OK;
             }
+            if (strcmp(op, "push_int_str") == 0) {
+                KeelVal iv = frame->hdr.slots[args[1]];
+                if (iv.tag != KEEL_VAL_INT) {
+                    return keel_raise_fatal_span_id(rt, "invalid verified IR: push_int_str", span_id);
+                }
+                char tmp[24];
+                int64_t n = iv.payload;
+                bool neg = n < 0;
+                uint64_t mag = neg ? (0ULL - (uint64_t)n) : (uint64_t)n;
+                char *p = tmp + sizeof(tmp);
+                do {
+                    *--p = (char)('0' + (mag % 10ULL));
+                    mag /= 10ULL;
+                } while (mag != 0ULL);
+                if (neg) *--p = '-';
+                size_t slen = (size_t)((tmp + sizeof(tmp)) - p);
+                if (bb->buf && slen <= bb->buf->cap - bb->used) {
+                    memcpy(bb->buf->data + bb->used, p, slen);
+                    bb->used += slen;
+                } else {
+                    size_t mark = rt->temp_root_count;
+                    size_t r_bb = keel_gc_root_push(rt, u);
+                    size_t off = 0;
+                    byte_builder_reserve_rooted(rt, r_bb, slen, &off);
+                    bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[r_bb]);
+                    memcpy(bb->buf->data + off, p, slen);
+                    keel_gc_root_pop(rt, mark);
+                }
+                frame->hdr.slots[dst] = keel_val_unit();
+                return KEEL_OK;
+            }
             if (strcmp(op, "push_byte") == 0) {
                 KeelVal bv = frame->hdr.slots[args[1]];
                 if (bv.tag != KEEL_VAL_INT) {
@@ -3562,4 +3593,32 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
         return KEEL_OK;
     }
     return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic_op", span_id);
+}
+
+/* Post-commit panic helper for preflight-guarded `/ Mut` fastcc leaves.
+ * Temporarily links a zero-slot synthetic KeelFrame for exact backtrace parity,
+ * sets pending_panic, and returns KEEL_STEP_PANICKED (2) with zero PC-0 replay. */
+int32_t keel_fast_mut_panic(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
+                            int32_t call_span_id, const char *msg, int32_t panic_span_id) {
+    if (!rt) return KEEL_STEP_PANICKED;
+    int32_t saved_caller_span = caller ? caller->last_span : -1;
+    if (caller && call_span_id >= 0) caller->last_span = call_span_id;
+    KeelObjTask *task = rt->current_task;
+    KeelFrame synth;
+    memset(&synth, 0, sizeof(synth));
+    synth.kind = KEEL_FRAME_LLVM;
+    synth.fn_id = fn_id;
+    synth.depth = caller ? (caller->depth + 1) : 1;
+    synth.last_span = (panic_span_id >= 0) ? panic_span_id : call_span_id;
+    synth.parent = caller;
+    KeelFrame *saved_top = task ? task->top_frame : NULL;
+    if (task && saved_top == caller) {
+        task->top_frame = &synth;
+    }
+    int32_t st = keel_raise_panic(rt, &synth, msg ? msg : "panic", synth.last_span);
+    if (task && task->top_frame == &synth) {
+        task->top_frame = saved_top;
+    }
+    if (caller) caller->last_span = saved_caller_span;
+    return st;
 }

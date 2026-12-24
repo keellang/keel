@@ -1,0 +1,1131 @@
+package keel_compiler version "1.2.1"
+module llvm.llvm_fast_mut
+
+import module support.diag
+import module ir.ir
+import module llvm.llvm_abi as abi
+import module llvm.llvm_meta as meta
+import module llvm.llvm_unbox as unbox
+
+// Wave 5 Preflight-Guarded `/ Mut` Typed `fastcc` Leaf Optimization.
+// Soundness invariant (NO PC-0 REPLAY AFTER ANY WRITE):
+//   - Status 0: normal completion, value in field 1.
+//   - Status 1: PRE-COMMIT preflight failure ONLY (before any heap mutation).
+//               Caller safely falls back to @keel_rt_call_direct.
+//   - Status 2: POST-COMMIT runtime panic via @keel_fast_mut_panic.
+//               Caller MUST propagate KEEL_STEP_PANICKED (2), NEVER replay!
+// INV-002: imports only support.*, ir.*, llvm.*.
+
+pub record FastMutFnInfo(
+  symbol: String,
+  param_tys: List[ir.IrTy],
+  ret_ty: ir.IrTy,
+  max_depth: Int,
+  max_nursery_bytes: Int,
+  push_counts: List[Int],
+  ir_size: Int,
+  has_loop: Bool
+)
+
+pub fn empty_fast_mut_map() -> Map[String, FastMutFnInfo] / {} =
+  Map[String, FastMutFnInfo].build { _ => unit }
+
+pub fn is_mut_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TInt => true, .TFloat => true, .TBool => true, .TRune => true,
+  _ => false
+}
+
+fn is_mut_option_scalar(ty: ir.IrTy) -> Option[ir.IrTy] / {} = match ty {
+  .TOption(et) if is_mut_scalar(et) => .Some(et),
+  .TNominal("Option", ts) if ts.len == 1 && is_mut_scalar(ts[0]) => .Some(ts[0]),
+  _ => .None
+}
+
+fn is_mut_class(ty: ir.IrTy, schema_kinds: Map[String, Int],
+                schema_fields: Map[(String, String), Int]) -> Option[(String, Int)] / {} = match ty {
+  .TNominal(sname, _) => match (schema_kinds.get(sname), schema_fields.get((sname, "$arity"))) {
+    (.Some(k), .Some(ar)) if k == abi.obj_class && ar > 0 => .Some((sname, ar)),
+    _ => .None
+  },
+  _ => .None
+}
+
+pub fn is_mut_ret_ty(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TUnit => true,
+  .TTuple(ts) if ts.len <= 8 => {
+    let mut ok = true
+    ts.for_each(t => if !is_mut_scalar(t) { ok = false })
+    ok
+  },
+  _ => is_mut_scalar(ty)
+}
+
+fn is_mut_param_ty(ty: ir.IrTy, schema_kinds: Map[String, Int],
+                   schema_fields: Map[(String, String), Int]) -> Bool / {} = match ty {
+  .TBytes => true,
+  .TMutList(.TInt) => true,
+  .TMutList(.TFloat) => true,
+  .TList(inner) => match is_mut_class(inner, schema_kinds, schema_fields) { .Some(_) => true, .None => false },
+  .TNominal(_, _) => match is_mut_class(ty, schema_kinds, schema_fields) { .Some(_) => true, .None => false },
+  _ => is_mut_scalar(ty)
+}
+
+fn is_mut_slot_ty(ty: ir.IrTy, schema_kinds: Map[String, Int],
+                  schema_fields: Map[(String, String), Int]) -> Bool / {} = match ty {
+  .TUnit => true,
+  .TNever => true,
+  .TTuple(_) => is_mut_ret_ty(ty),
+  _ => match is_mut_option_scalar(ty) {
+    .Some(_) => true,
+    .None => is_mut_param_ty(ty, schema_kinds, schema_fields)
+  }
+}
+
+pub fn mut_llvm_ty(ty: ir.IrTy) -> String / {} = match ty {
+  .TUnit => "i64",
+  _ if is_mut_scalar(ty) => unbox.llvm_ty(ty),
+  _ => "ptr"
+}
+
+fn mut_align(ptr_bits: Int, ty: ir.IrTy) -> Int / {} = match ty {
+  .TUnit => 8,
+  _ if is_mut_scalar(ty) => unbox.llvm_align(ty),
+  _ => ptr_bits / 8
+}
+
+pub fn mut_zero(ty: ir.IrTy) -> String / {} = match ty {
+  .TUnit => "0",
+  _ if is_mut_scalar(ty) => unbox.zero_lit(ty),
+  _ => "null"
+}
+
+pub fn is_mut_ref_ty(ty: ir.IrTy) -> Bool / {} = !is_mut_scalar(ty) && ty != ir.IrTy.TUnit
+
+pub fn is_fast_mut_call(st: Map[Int, ir.IrTy], ctfe_reachable: Bool,
+                        fast_mut_fns: Map[String, FastMutFnInfo],
+                        ins: ir.Instr) -> Option[FastMutFnInfo] / {} = match ins.op {
+  .CallDirect(name) if !ctfe_reachable => match fast_mut_fns.get(name) {
+    .Some(info) if ins.ty == info.ret_ty && unbox.fast_args_match(st, ins.args, info.param_tys) => .Some(info),
+    _ => .None
+  },
+  _ => .None
+}
+
+fn block_succs(b: ir.Block, entry: Int) -> List[Int] / {} = match b.term {
+  .Goto(e) => [e.label],
+  .Branch(_, y, n) => [y.label, n.label],
+  .SwitchTag(_, cs, fb) => List[Int].build { out =>
+    cs.for_each(c => out.push(c.1.label))
+    out.push(fb.label)
+  },
+  .TailSelf(_) => [entry],
+  _ => []
+}
+
+fn loop_blocks(f: ir.Func) -> MutSet[Int] / Mut {
+  let succs = MutMap[Int, List[Int]].new()
+  f.blocks.for_each(b => ignore(succs.insert(b.label, block_succs(b, f.entry))))
+  let in_loop = MutSet[Int].new()
+  f.blocks.for_each(b => {
+    let target = b.label
+    let seen = MutSet[Int].new()
+    let wl = MutList[Int].new()
+    match succs.get(target) {
+      .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
+      .None => unit
+    }
+    let mut wi = 0
+    while wi < wl.len && !in_loop.contains(target) {
+      let cur = wl[wi]
+      wi = wi + 1
+      if cur == target {
+        ignore(in_loop.insert(target))
+      } else {
+        match succs.get(cur) {
+          .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
+          .None => unit
+        }
+      }
+    }
+  })
+  in_loop
+}
+
+// Plan preflight-guarded `/ Mut` fastcc leaves.
+pub fn plan_fast_mut_fns(funcs: List[ir.Func], ctfe: Set[String],
+                         fast_fns: Map[String, unbox.FastFnInfo],
+                         const_lits: Map[String, ir.Literal],
+                         schema_kinds: Map[String, Int],
+                         schema_fields: Map[(String, String), Int]) -> Map[String, FastMutFnInfo] / Mut {
+  Map[String, FastMutFnInfo].build { out =>
+    let mut fi = 0
+    while fi < funcs.len {
+      let f = funcs[fi]
+      if !ctfe.contains(f.name) && !fast_fns.contains(f.name) && unbox.is_mut_only_fn(f) &&
+         !unbox.is_pure_fn(f) && is_mut_ret_ty(f.ret) && f.params.len > 0 {
+        let mut p_ok = true
+        f.params.for_each(p => if !is_mut_param_ty(p, schema_kinds, schema_fields) { p_ok = false })
+        if p_ok {
+          let st = unbox.slot_types(f)
+          let cells = unbox.non_escaping_scalar_cells_with(f, st, false)
+          let mut entry_ps: List[(Int, ir.IrTy)] = []
+          f.blocks.for_each(b => if b.label == f.entry { entry_ps = b.params })
+          if entry_ps.len == f.params.len {
+            let param_idx_of = Map[Int, Int].build { pm =>
+              let mut pi = 0
+              while pi < entry_ps.len {
+                ignore(pm.insert(entry_ps[pi].0, pi))
+                pi = pi + 1
+              }
+            }
+            let defs = MutMap[Int, Int].new()
+            f.blocks.for_each(b => {
+              b.params.for_each(p => {
+                let n = match defs.get(p.0) { .Some(v) => v + 1, .None => 1 }
+                ignore(defs.insert(p.0, n))
+              })
+              b.code.for_each(ins => {
+                let n = match defs.get(ins.dst) { .Some(v) => v + 1, .None => 1 }
+                ignore(defs.insert(ins.dst, n))
+              })
+            })
+            let in_loop = loop_blocks(f)
+            let push_cnts = MutList[Int].new()
+            let mut pi = 0
+            while pi < f.params.len { push_cnts.push(0); pi = pi + 1 }
+            let mut ok = true
+            let mut max_nursery = 0
+            let mut max_child_depth = 0
+            let mut ir_sz = 0
+            let mut has_mut = false
+            f.blocks.for_each(b => {
+              let b_loop = in_loop.contains(b.label)
+              b.params.for_each(p => if !is_mut_slot_ty(p.1, schema_kinds, schema_fields) { ok = false })
+              b.code.for_each(ins => {
+                ir_sz = ir_sz + 1
+                let a = ins.args
+                match ins.op {
+                  .Lit(v) => match v {
+                    .LUnit => unit, .LBool(_) => unit, .LInt(_) => unit, .LFloat(_) => unit, .LRune(_) => unit,
+                    _ => ok = false
+                  },
+                  .ConstGet(cname) => if !const_lits.contains(cname) || !is_mut_scalar(ins.ty) { ok = false },
+                  .Unary(_) => if !unbox.unbox_unary_ok(st, ins) { ok = false },
+                  .Binary(_) => if !unbox.unbox_binary_ok(st, ins) { ok = false },
+                  .IntOp(_) => if !unbox.unbox_int_op_ok(st, ins) { ok = false },
+                  .CellNew => if !cells.contains(ins.dst) { ok = false },
+                  .CellGet => if !(a.len == 1 && cells.contains(a[0])) { ok = false },
+                  .CellSet => if !(a.len == 2 && cells.contains(a[0])) { ok = false },
+                  .StringOp("byte_at") => if !(a.len == 2 && ins.ty == ir.IrTy.TInt &&
+                      unbox.slot_is_in(st, a[0], .TBytes) && unbox.slot_is_in(st, a[1], .TInt)) { ok = false },
+                  .StringOp("len") => if !(a.len == 1 && ins.ty == ir.IrTy.TInt &&
+                      unbox.slot_is_in(st, a[0], .TBytes)) { ok = false },
+                  .FieldGet("len") => if !(a.len == 1 && ins.ty == ir.IrTy.TInt && match st.get(a[0]) {
+                      .Some(.TBytes) => true,
+                      .Some(.TList(_)) => true,
+                      .Some(.TMutList(_)) => param_idx_of.contains(a[0]) && match defs.get(a[0]) { .Some(1) => true, _ => false },
+                      _ => false
+                    }) { ok = false },
+                  .FieldGet(fld) => {
+                    let rok = a.len == 1 && (is_mut_scalar(ins.ty) || ins.ty == ir.IrTy.TBytes) &&
+                      match st.get(a[0]) {
+                        .Some(rt) => match is_mut_class(rt, schema_kinds, schema_fields) {
+                          .Some((sname, _)) => schema_fields.contains((sname, fld)),
+                          .None => false
+                        },
+                        .None => false
+                      }
+                    if !rok { ok = false }
+                  },
+                  .FieldSet(fld) => {
+                    has_mut = true
+                    let wok = a.len == 2 && match (st.get(a[0]), st.get(a[1])) {
+                      (.Some(rt), .Some(vt)) if is_mut_scalar(vt) =>
+                        match is_mut_class(rt, schema_kinds, schema_fields) {
+                          .Some((sname, _)) => schema_fields.contains((sname, fld)),
+                          .None => false
+                        },
+                      _ => false
+                    }
+                    if !wok { ok = false }
+                  },
+                  .Index => {
+                    let iok = a.len == 2 && unbox.slot_is_in(st, a[1], .TInt) && match st.get(a[0]) {
+                      .Some(.TBytes) => ins.ty == ir.IrTy.TInt,
+                      .Some(.TMutList(.TInt)) => ins.ty == ir.IrTy.TInt && param_idx_of.contains(a[0]) && match defs.get(a[0]) { .Some(1) => true, _ => false },
+                      .Some(.TMutList(.TFloat)) => ins.ty == ir.IrTy.TFloat && param_idx_of.contains(a[0]) && match defs.get(a[0]) { .Some(1) => true, _ => false },
+                      .Some(.TList(inner)) => ins.ty == inner && param_idx_of.contains(a[0]) && match defs.get(a[0]) { .Some(1) => true, _ => false } &&
+                        match is_mut_class(inner, schema_kinds, schema_fields) { .Some(_) => true, .None => false },
+                      _ => false
+                    }
+                    if !iok { ok = false }
+                  },
+                  .CollectionOp("len") => if !(a.len == 1 && ins.ty == ir.IrTy.TInt && match st.get(a[0]) {
+                      .Some(.TList(_)) => true,
+                      .Some(.TMutList(_)) => param_idx_of.contains(a[0]) && match defs.get(a[0]) { .Some(1) => true, _ => false },
+                      _ => false
+                    }) { ok = false },
+                  .CollectionOp("set") => {
+                    has_mut = true
+                    let sok = a.len == 3 && unbox.slot_is_in(st, a[1], .TInt) && param_idx_of.contains(a[0]) &&
+                      match defs.get(a[0]) { .Some(1) => true, _ => false } &&
+                      match st.get(a[0]) {
+                        .Some(.TMutList(.TInt)) => unbox.slot_is_in(st, a[2], .TInt),
+                        .Some(.TMutList(.TFloat)) => unbox.slot_is_in(st, a[2], .TFloat),
+                        _ => false
+                      }
+                    if !sok { ok = false }
+                  },
+                  .CollectionOp("push") => {
+                    has_mut = true
+                    if b_loop {
+                      ok = false
+                    } else {
+                      match param_idx_of.get(a[0]) {
+                        .Some(pidx) if a.len == 2 && match defs.get(a[0]) { .Some(1) => true, _ => false } => {
+                          let pok = match st.get(a[0]) {
+                            .Some(.TMutList(.TInt)) => unbox.slot_is_in(st, a[1], .TInt),
+                            .Some(.TMutList(.TFloat)) => unbox.slot_is_in(st, a[1], .TFloat),
+                            _ => false
+                          }
+                          if pok { push_cnts.set(pidx, push_cnts[pidx] + 1) } else { ok = false }
+                        },
+                        _ => ok = false
+                      }
+                    }
+                  },
+                  .CollectionOp("pop") => {
+                    has_mut = true
+                    if b_loop || a.len != 1 || !param_idx_of.contains(a[0]) ||
+                       !(match defs.get(a[0]) { .Some(1) => true, _ => false }) {
+                      ok = false
+                    } else {
+                      let pop_ok = match (st.get(a[0]), is_mut_option_scalar(ins.ty)) {
+                        (.Some(.TMutList(.TInt)), .Some(.TInt)) => true,
+                        (.Some(.TMutList(.TFloat)), .Some(.TFloat)) => true,
+                        _ => false
+                      }
+                      if pop_ok { max_nursery = max_nursery + 64 } else { ok = false }
+                    }
+                  },
+                  .TagIs(tag) => {
+                    let tok = a.len == 1 && ins.ty == ir.IrTy.TBool && (tag == "Some" || tag == "None") &&
+                      match st.get(a[0]) { .Some(ot) => match is_mut_option_scalar(ot) { .Some(_) => true, .None => false }, .None => false }
+                    if !tok { ok = false }
+                  },
+                  .Payload(0) => {
+                    let pok = a.len == 1 && is_mut_scalar(ins.ty) &&
+                      match st.get(a[0]) { .Some(ot) => match is_mut_option_scalar(ot) { .Some(et) => et == ins.ty, .None => false }, .None => false }
+                    if !pok { ok = false }
+                  },
+                  .TupleMake => {
+                    if b_loop || a.len > 8 || !is_mut_ret_ty(ins.ty) {
+                      ok = false
+                    } else {
+                      a.for_each(s => match st.get(s) {
+                        .Some(t) if is_mut_scalar(t) => unit,
+                        _ => ok = false
+                      })
+                      max_nursery = max_nursery + 32 + a.len * 16
+                    }
+                  },
+                  .CallDirect(callee) => match fast_fns.get(callee) {
+                    .Some(cinfo) if !cinfo.can_deopt && !cinfo.allocates && !cinfo.is_self_rec &&
+                      ins.ty == cinfo.ret_ty && is_mut_scalar(cinfo.ret_ty) &&
+                      unbox.fast_args_match(st, a, cinfo.param_tys) => {
+                      let mut aok = true
+                      cinfo.param_tys.for_each(pt => if !is_mut_scalar(pt) { aok = false })
+                      if !aok { ok = false }
+                      else if cinfo.max_depth > max_child_depth { max_child_depth = cinfo.max_depth }
+                    },
+                    _ => ok = false
+                  },
+                  _ => ok = false
+                }
+              })
+              match b.term {
+                .Goto(_) => unit,
+                .Branch(_, _, _) => unit,
+                .Return(_) => unit,
+                .Unreachable => unit,
+                _ => ok = false
+              }
+            })
+            if ok && has_mut && max_nursery <= 1024 {
+              ignore(out.insert(f.name, FastMutFnInfo(
+                "keel_fast_mut_${fi}", f.params, f.ret, max_child_depth + 1,
+                max_nursery, push_cnts.snapshot(), ir_sz, in_loop.len > 0
+              )))
+            }
+          }
+        }
+      }
+      fi = fi + 1
+    }
+  }
+}
+
+// ---- Emitter for Preflight-Guarded `/ Mut` `fastcc` Leaves ----
+
+class MutCtx(
+  body: MutList[String],
+  blks: Map[Int, List[(Int, ir.IrTy)]],
+  st: Map[Int, ir.IrTy],
+  alloc_set: Set[Int],
+  local_cells: Map[Int, ir.IrTy],
+  ptr_bits: Int,
+  ret_llvm: String,
+  ret_zero: String,
+  mut tmp: Int
+)
+
+fn mfresh(c: MutCtx) -> Int / Mut {
+  let n = c.tmp
+  c.tmp = n + 1
+  n
+}
+
+fn mbind(c: MutCtx, regs: MutMap[Int, String], slot: Int, ty: ir.IrTy, val: String) -> Unit / Mut {
+  if ty == ir.IrTy.TUnit || ty == ir.IrTy.TNever { return unit }
+  ignore(regs.insert(slot, val))
+  if c.alloc_set.contains(slot) {
+    c.body.push("  store ${mut_llvm_ty(ty)} ${val}, ptr %ms.${slot}, align ${mut_align(c.ptr_bits, ty)}\n")
+  }
+}
+
+fn mread_nocache(c: MutCtx, regs: MutMap[Int, String], slot: Int, ty: ir.IrTy) -> String / Mut {
+  if ty == ir.IrTy.TUnit || unbox.slot_is_in(c.st, slot, .TNever) { return mut_zero(ty) }
+  match regs.get(slot) {
+    .Some(v) => v,
+    .None => {
+      let r = "%ml.${mfresh(c)}"
+      c.body.push("  ${r} = load ${mut_llvm_ty(ty)}, ptr %ms.${slot}, align ${mut_align(c.ptr_bits, ty)}\n")
+      r
+    }
+  }
+}
+
+fn mread(c: MutCtx, regs: MutMap[Int, String], slot: Int, ty: ir.IrTy) -> String / Mut {
+  if ty == ir.IrTy.TUnit || unbox.slot_is_in(c.st, slot, .TNever) { return mut_zero(ty) }
+  match regs.get(slot) {
+    .Some(v) => v,
+    .None => {
+      let r = "%ml.${mfresh(c)}"
+      c.body.push("  ${r} = load ${mut_llvm_ty(ty)}, ptr %ms.${slot}, align ${mut_align(c.ptr_bits, ty)}\n")
+      ignore(regs.insert(slot, r))
+      r
+    }
+  }
+}
+
+fn emit_mut_edge(c: MutCtx, regs: MutMap[Int, String], edge: ir.Edge) -> Unit / Mut {
+  let edst = match c.blks.get(edge.label) { .Some(ps) => ps, .None => panic("missing mut block") }
+  let vals = List[String].build { out =>
+    let mut i = 0
+    while i < edst.len {
+      let (dslot, dty) = edst[i]
+      if edge.args[i] != dslot && dty != ir.IrTy.TUnit && dty != ir.IrTy.TNever {
+        out.push(mread_nocache(c, regs, edge.args[i], dty))
+      } else {
+        out.push("")
+      }
+      i = i + 1
+    }
+  }
+  let mut j = 0
+  while j < edst.len {
+    let (dslot, dty) = edst[j]
+    if edge.args[j] != dslot && dty != ir.IrTy.TUnit && dty != ir.IrTy.TNever {
+      c.body.push("  store ${mut_llvm_ty(dty)} ${vals[j]}, ptr %ms.${dslot}, align ${mut_align(c.ptr_bits, dty)}\n")
+    }
+    j = j + 1
+  }
+  c.body.push("  br label %mbb_${edge.label}\n")
+}
+
+// Post-commit panic helper: invokes @keel_fast_mut_panic and returns status 2 (NEVER 1!).
+fn mut_span_operand(c: MutCtx, m: meta.Meta,
+                    reloc_spans: Option[MutMap[(String, Int, Int, Int, Int), Int]],
+                    at: diag.Span) -> String / Mut {
+  if at == diag.no_span() { return "0" }
+  match reloc_spans {
+    .None => "${meta.intern_span(m, at)}",
+    .Some(r) => match r.get((at.source, at.start, at.stop, at.line, at.col)) {
+      .Some(idx) => {
+        let k = mfresh(c)
+        c.body.push("  %msp.${k} = add i32 %keel.span_base, ${idx}\n")
+        "%msp.${k}"
+      },
+      .None => "0"
+    }
+  }
+}
+
+fn emit_post_panic(c: MutCtx, m: meta.Meta,
+                   reloc_spans: Option[MutMap[(String, Int, Int, Int, Int), Int]],
+                   at: diag.Span, msg: String) -> Unit / Mut {
+  let sp = mut_span_operand(c, m, reloc_spans, at)
+  let k = mfresh(c)
+  let msym = meta.intern_string(m, msg)
+  c.body.push("  %mpr.${k} = call i32 @keel_fast_mut_panic(ptr %rt, ptr %frame, i32 %mfn_id, i32 %mcall_sp, ptr ${msym}, i32 ${sp}) cold\n  ret { i32, ${c.ret_llvm} } { i32 2, ${c.ret_llvm} ${c.ret_zero} }\n")
+}
+
+fn emit_mut_nursery_bump(c: MutCtx, kind: Int, aligned_size: Int) -> String / Mut {
+  let k = mfresh(c)
+  let ptr_align = c.ptr_bits / 8
+  let sz_ty = "i${c.ptr_bits}"
+  c.body.push("  %mna.cp.${k} = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 0\n  %mna.c.${k} = load ptr, ptr %mna.cp.${k}, align ${ptr_align}\n  %mna.nx.${k} = getelementptr inbounds i8, ptr %mna.c.${k}, ${sz_ty} ${aligned_size}\n  store ptr %mna.nx.${k}, ptr %mna.cp.${k}, align ${ptr_align}\n  store %KeelObjHdr { i8 ${kind}, i8 0, i16 0, i32 0, ${sz_ty} ${aligned_size}, ptr null }, ptr %mna.c.${k}, align 8\n")
+  "%mna.c.${k}"
+}
+
+fn emit_mut_lit(c: MutCtx, regs: MutMap[Int, String], dst: Int, v: ir.Literal) -> Unit / Mut = match v {
+  .LInt(n) => mbind(c, regs, dst, .TInt, "${n}"),
+  .LBool(bv) => mbind(c, regs, dst, .TBool, if bv { "true" } else { "false" }),
+  .LRune(r) => mbind(c, regs, dst, .TRune, "${r}"),
+  .LFloat(fb) => {
+    let k = mfresh(c)
+    c.body.push("  %mlit.${k} = bitcast i64 ${fb} to double\n")
+    mbind(c, regs, dst, .TFloat, "%mlit.${k}")
+  },
+  .LUnit => unit,
+  _ => panic("unexpected literal in fast_mut")
+}
+
+fn emit_mut_scalar_bits(c: MutCtx, ty: ir.IrTy, val: String) -> String / Mut = match ty {
+  .TInt => val,
+  .TFloat => {
+    let k = mfresh(c)
+    c.body.push("  %mfb.${k} = bitcast double ${val} to i64\n")
+    "%mfb.${k}"
+  },
+  .TBool => {
+    let k = mfresh(c)
+    c.body.push("  %mbb.${k} = zext i1 ${val} to i64\n")
+    "%mbb.${k}"
+  },
+  .TRune => {
+    let k = mfresh(c)
+    c.body.push("  %mrb.${k} = zext i32 ${val} to i64\n")
+    "%mrb.${k}"
+  },
+  _ => panic("unexpected scalar bits type in fast_mut")
+}
+
+fn emit_mut_unbox_raw(c: MutCtx, ty: ir.IrTy, raw: String) -> String / Mut = match ty {
+  .TInt => raw,
+  .TFloat => {
+    let k = mfresh(c)
+    c.body.push("  %muf.${k} = bitcast i64 ${raw} to double\n")
+    "%muf.${k}"
+  },
+  .TBool => {
+    let k = mfresh(c)
+    c.body.push("  %mub.${k} = icmp ne i64 ${raw}, 0\n")
+    "%mub.${k}"
+  },
+  .TRune => {
+    let k = mfresh(c)
+    c.body.push("  %mur.${k} = trunc i64 ${raw} to i32\n")
+    "%mur.${k}"
+  },
+  _ => panic("unexpected unbox type in fast_mut")
+}
+
+fn collect_mut_alloc_slots(f: ir.Func, st: Map[Int, ir.IrTy]) -> List[(Int, ir.IrTy)] / Mut {
+  let need = MutSet[Int].new()
+  let order = MutList[(Int, ir.IrTy)].new()
+  let def_blk = MutMap[Int, Int].new()
+  let mark: fn(Int, ir.IrTy) -> Unit / Mut = (slot, ty) => {
+    if ty != ir.IrTy.TUnit && ty != ir.IrTy.TNever && !need.contains(slot) {
+      ignore(need.insert(slot))
+      order.push((slot, ty))
+    }
+  }
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    b.params.for_each(p => { mark(p.0, p.1); ignore(def_blk.insert(p.0, bi)) })
+    b.code.for_each(ins => ignore(def_blk.insert(ins.dst, bi)))
+    bi = bi + 1
+  }
+  let check_u: fn(Int, Int) -> Unit / Mut = (u, use_bi) => {
+    match (st.get(u), def_blk.get(u)) {
+      (.Some(ty), .Some(db)) if db != use_bi => mark(u, ty),
+      _ => unit
+    }
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    b.code.for_each(ins => ins.args.for_each(u => check_u(u, bi)))
+    match b.term {
+      .Goto(e) => e.args.for_each(u => check_u(u, bi)),
+      .Branch(v, y, n) => {
+        check_u(v, bi)
+        y.args.for_each(u => check_u(u, bi))
+        n.args.for_each(u => check_u(u, bi))
+      },
+      .Return(v) => check_u(v, bi),
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  order.snapshot()
+}
+
+pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta, f: ir.Func,
+                               info: FastMutFnInfo,
+                               fast_fns: Map[String, unbox.FastFnInfo],
+                               const_lits: Map[String, ir.Literal],
+                               schema_kinds: Map[String, Int],
+                               schema_fields: Map[(String, String), Int],
+                               reloc_sym: Option[String],
+                               reloc_spans: Option[MutMap[(String, Int, Int, Int, Int), Int]]) -> Unit / Mut {
+  let blks = Map[Int, List[(Int, ir.IrTy)]].build { m =>
+    f.blocks.for_each(b => ignore(m.insert(b.label, b.params)))
+  }
+  let st = unbox.slot_types(f)
+  let local_cells = unbox.non_escaping_scalar_cells_with(f, st, false)
+  let alloc_slots = collect_mut_alloc_slots(f, st)
+  let alloc_set = Set[Int].build { s => alloc_slots.for_each(p => ignore(s.insert(p.0))) }
+  let entry_params = match blks.get(f.entry) { .Some(ps) => ps, .None => panic("missing mut entry") }
+  let ret_llvm = mut_llvm_ty(info.ret_ty)
+  let ret_zero = mut_zero(info.ret_ty)
+  let ptr_align = cfg.ptr_bits / 8
+  let sz_ty = "i${cfg.ptr_bits}"
+  let tick_off = ptr_align * 2
+  let c = MutCtx(MutList[String].new(), blks, st, alloc_set, local_cells, cfg.ptr_bits, ret_llvm, ret_zero, 0)
+  let body = c.body
+  let p_decls = List[String].build { ps =>
+    ps.push("ptr %rt")
+    ps.push("ptr %frame")
+    ps.push("i32 %mfn_id")
+    ps.push("i32 %mcall_sp")
+    let mut i = 0
+    while i < entry_params.len {
+      ps.push("${mut_llvm_ty(entry_params[i].1)} %mp.${i}")
+      i = i + 1
+    }
+  }
+  let inline_attr = if !info.has_loop && info.ir_size <= 40 { " alwaysinline" } else { " inlinehint" }
+  body.push("define internal fastcc { i32, ${ret_llvm} } @${info.symbol}(${p_decls.join(", ")}) nounwind${inline_attr} {\nentry:\n")
+  match reloc_sym {
+    .Some(rs) => body.push("  %keel.span_base = load i32, ptr @${rs}, align 4\n"),
+    .None => unit
+  }
+  alloc_slots.for_each(p => {
+    body.push("  %ms.${p.0} = alloca ${mut_llvm_ty(p.1)}, align ${mut_align(cfg.ptr_bits, p.1)}\n")
+  })
+  local_cells.entries().for_each(p => {
+    body.push("  %mc.${p.0} = alloca ${unbox.llvm_ty(p.1)}, align ${unbox.llvm_align(p.1)}\n")
+  })
+
+  // === PRE-COMMIT PREFLIGHT BLOCK (ONLY place returning status 1!) ===
+  body.push("  %mpf.tp = getelementptr inbounds i8, ptr %rt, i32 ${tick_off}\n  %mpf.tf = load i8, ptr %mpf.tp, align 1\n  %mpf.t0 = icmp eq i8 %mpf.tf, 0\n  br i1 %mpf.t0, label %mpf.ok0, label %mpf.deopt\nmpf.deopt:\n  ret { i32, ${ret_llvm} } { i32 1, ${ret_llvm} ${ret_zero} }\nmpf.ok0:\n")
+  if info.max_nursery_bytes > 0 {
+    body.push("  %mpf.cp = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 0\n  %mpf.lp = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 1\n  %mpf.c = load ptr, ptr %mpf.cp, align ${ptr_align}\n  %mpf.l = load ptr, ptr %mpf.lp, align ${ptr_align}\n  %mpf.ci = ptrtoint ptr %mpf.c to ${sz_ty}\n  %mpf.li = ptrtoint ptr %mpf.l to ${sz_ty}\n  %mpf.rem = sub ${sz_ty} %mpf.li, %mpf.ci\n  %mpf.nok = icmp uge ${sz_ty} %mpf.rem, ${info.max_nursery_bytes}\n  br i1 %mpf.nok, label %mpf.okn, label %mpf.deopt\nmpf.okn:\n")
+  }
+  // Preflight every reference parameter and cache MutList list/arr pointers.
+  let ml_cache = MutMap[Int, (String, String, String, Bool)].new()
+  let mutlist_param_indices = MutList[Int].new()
+  let mut pi = 0
+  while pi < entry_params.len {
+    let (pslot, pty) = entry_params[pi]
+    let pval = "%mp.${pi}"
+    match pty {
+      .TNominal(sname, _) => {
+        let arity = match schema_fields.get((sname, "$arity")) { .Some(n) => n, .None => 1 }
+        body.push("  %mpf.nn.${pi} = icmp ne ptr ${pval}, null\n  br i1 %mpf.nn.${pi}, label %mpf.k.${pi}, label %mpf.deopt\nmpf.k.${pi}:\n  %mpf.kp.${pi} = getelementptr inbounds %KeelObjHdr, ptr ${pval}, i32 0, i32 0\n  %mpf.kv.${pi} = load i8, ptr %mpf.kp.${pi}, align 1\n  %mpf.km.${pi} = icmp eq i8 %mpf.kv.${pi}, ${abi.obj_class}\n  br i1 %mpf.km.${pi}, label %mpf.l.${pi}, label %mpf.deopt\nmpf.l.${pi}:\n  %mpf.lp.${pi} = getelementptr inbounds %KeelObjRecord, ptr ${pval}, i32 0, i32 2\n  %mpf.ln.${pi} = load ${sz_ty}, ptr %mpf.lp.${pi}, align ${ptr_align}\n  %mpf.lo.${pi} = icmp uge ${sz_ty} %mpf.ln.${pi}, ${arity}\n  br i1 %mpf.lo.${pi}, label %mpf.p.${pi}, label %mpf.deopt\nmpf.p.${pi}:\n")
+      },
+      .TMutList(et) => {
+        let is_f64 = et == ir.IrTy.TFloat
+        let want_ak = if is_f64 { abi.obj_f64_array } else { abi.obj_i64_array }
+        let pcnt = info.push_counts[pi]
+        mutlist_param_indices.push(pi)
+        body.push("  %mpf.nn.${pi} = icmp ne ptr ${pval}, null\n  br i1 %mpf.nn.${pi}, label %mpf.k.${pi}, label %mpf.deopt\nmpf.k.${pi}:\n  %mpf.kp.${pi} = getelementptr inbounds %KeelObjHdr, ptr ${pval}, i32 0, i32 0\n  %mpf.kv.${pi} = load i8, ptr %mpf.kp.${pi}, align 1\n  %mpf.km.${pi} = icmp eq i8 %mpf.kv.${pi}, ${abi.obj_mutable}\n  br i1 %mpf.km.${pi}, label %mpf.in.${pi}, label %mpf.deopt\nmpf.in.${pi}:\n  %mpf.itp.${pi} = getelementptr inbounds %KeelObjMutable, ptr ${pval}, i32 0, i32 1, i32 0\n  %mpf.itg.${pi} = load i64, ptr %mpf.itp.${pi}, align 8\n  %mpf.ivp.${pi} = getelementptr inbounds %KeelObjMutable, ptr ${pval}, i32 0, i32 1, i32 1\n  %mpf.irw.${pi} = load i64, ptr %mpf.ivp.${pi}, align 8\n  %mpf.io.${pi} = icmp eq i64 %mpf.itg.${pi}, ${abi.val_obj}\n  %mpf.inz.${pi} = icmp ne i64 %mpf.irw.${pi}, 0\n  %mpf.iok.${pi} = and i1 %mpf.io.${pi}, %mpf.inz.${pi}\n  br i1 %mpf.iok.${pi}, label %mpf.lk.${pi}, label %mpf.deopt\nmpf.lk.${pi}:\n  %mpf.lst.${pi} = inttoptr i64 %mpf.irw.${pi} to ptr\n  %mpf.lkp.${pi} = getelementptr inbounds %KeelObjHdr, ptr %mpf.lst.${pi}, i32 0, i32 0\n  %mpf.lkv.${pi} = load i8, ptr %mpf.lkp.${pi}, align 1\n  %mpf.lkm.${pi} = icmp eq i8 %mpf.lkv.${pi}, ${abi.obj_list}\n  br i1 %mpf.lkm.${pi}, label %mpf.ar.${pi}, label %mpf.deopt\nmpf.ar.${pi}:\n  %mpf.arp.${pi} = getelementptr inbounds %KeelObjList, ptr %mpf.lst.${pi}, i32 0, i32 2\n  %mpf.arr.${pi} = load ptr, ptr %mpf.arp.${pi}, align ${ptr_align}\n  %mpf.ann.${pi} = icmp ne ptr %mpf.arr.${pi}, null\n  br i1 %mpf.ann.${pi}, label %mpf.ak.${pi}, label %mpf.deopt\nmpf.ak.${pi}:\n  %mpf.akp.${pi} = getelementptr inbounds %KeelObjHdr, ptr %mpf.arr.${pi}, i32 0, i32 0\n  %mpf.akv.${pi} = load i8, ptr %mpf.akp.${pi}, align 1\n  %mpf.akm.${pi} = icmp eq i8 %mpf.akv.${pi}, ${want_ak}\n  br i1 %mpf.akm.${pi}, label %mpf.cp.${pi}, label %mpf.deopt\nmpf.cp.${pi}:\n")
+        if pcnt > 0 {
+          body.push("  %mpf.llp.${pi} = getelementptr inbounds %KeelObjList, ptr %mpf.lst.${pi}, i32 0, i32 1\n  %mpf.lln.${pi} = load ${sz_ty}, ptr %mpf.llp.${pi}, align ${ptr_align}\n  %mpf.acp.${pi} = getelementptr inbounds %KeelObjI64Array, ptr %mpf.arr.${pi}, i32 0, i32 1\n  %mpf.acp2.${pi} = load ${sz_ty}, ptr %mpf.acp.${pi}, align ${ptr_align}\n  %mpf.cge.${pi} = icmp uge ${sz_ty} %mpf.acp2.${pi}, ${pcnt}\n  %mpf.cmx.${pi} = sub ${sz_ty} %mpf.acp2.${pi}, ${pcnt}\n  %mpf.fit.${pi} = icmp ule ${sz_ty} %mpf.lln.${pi}, %mpf.cmx.${pi}\n  %mpf.pok.${pi} = and i1 %mpf.cge.${pi}, %mpf.fit.${pi}\n  br i1 %mpf.pok.${pi}, label %mpf.p.${pi}, label %mpf.deopt\nmpf.p.${pi}:\n")
+        } else {
+          body.push("  br label %mpf.p.${pi}\nmpf.p.${pi}:\n")
+        }
+        ignore(ml_cache.insert(pslot, (pval, "%mpf.lst.${pi}", "%mpf.arr.${pi}", is_f64)))
+      },
+      .TList(_) => {
+        body.push("  %mpf.nn.${pi} = icmp ne ptr ${pval}, null\n  br i1 %mpf.nn.${pi}, label %mpf.k.${pi}, label %mpf.deopt\nmpf.k.${pi}:\n  %mpf.kp.${pi} = getelementptr inbounds %KeelObjHdr, ptr ${pval}, i32 0, i32 0\n  %mpf.kv.${pi} = load i8, ptr %mpf.kp.${pi}, align 1\n  %mpf.km.${pi} = icmp eq i8 %mpf.kv.${pi}, ${abi.obj_list}\n  br i1 %mpf.km.${pi}, label %mpf.ar.${pi}, label %mpf.deopt\nmpf.ar.${pi}:\n  %mpf.arp.${pi} = getelementptr inbounds %KeelObjList, ptr ${pval}, i32 0, i32 2\n  %mpf.arr.${pi} = load ptr, ptr %mpf.arp.${pi}, align ${ptr_align}\n  %mpf.ann.${pi} = icmp ne ptr %mpf.arr.${pi}, null\n  br i1 %mpf.ann.${pi}, label %mpf.ak.${pi}, label %mpf.deopt\nmpf.ak.${pi}:\n  %mpf.akp.${pi} = getelementptr inbounds %KeelObjHdr, ptr %mpf.arr.${pi}, i32 0, i32 0\n  %mpf.akv.${pi} = load i8, ptr %mpf.akp.${pi}, align 1\n  %mpf.akm.${pi} = icmp eq i8 %mpf.akv.${pi}, ${abi.obj_val_array}\n  br i1 %mpf.akm.${pi}, label %mpf.p.${pi}, label %mpf.deopt\nmpf.p.${pi}:\n")
+      },
+      .TBytes => {
+        body.push("  %mpf.nn.${pi} = icmp ne ptr ${pval}, null\n  br i1 %mpf.nn.${pi}, label %mpf.k.${pi}, label %mpf.deopt\nmpf.k.${pi}:\n  %mpf.kp.${pi} = getelementptr inbounds %KeelObjHdr, ptr ${pval}, i32 0, i32 0\n  %mpf.kv.${pi} = load i8, ptr %mpf.kp.${pi}, align 1\n  %mpf.km.${pi} = icmp eq i8 %mpf.kv.${pi}, ${abi.obj_bytes}\n  br i1 %mpf.km.${pi}, label %mpf.p.${pi}, label %mpf.deopt\nmpf.p.${pi}:\n")
+      },
+      _ => unit
+    }
+    body.push("  store ${mut_llvm_ty(pty)} ${pval}, ptr %ms.${pslot}, align ${mut_align(cfg.ptr_bits, pty)}\n")
+    pi = pi + 1
+  }
+  // Pairwise non-aliasing check for MutList params.
+  let ml_ps = mutlist_param_indices.snapshot()
+  let mut ai = 0
+  while ai < ml_ps.len {
+    let mut aj = ai + 1
+    while aj < ml_ps.len {
+      let p1 = ml_ps[ai]
+      let p2 = ml_ps[aj]
+      body.push("  %mpf.na.${p1}.${p2} = icmp ne ptr %mp.${p1}, %mp.${p2}\n  br i1 %mpf.na.${p1}.${p2}, label %mpf.naok.${p1}.${p2}, label %mpf.deopt\nmpf.naok.${p1}.${p2}:\n")
+      aj = aj + 1
+    }
+    ai = ai + 1
+  }
+  body.push("  br label %mbb_${f.entry}\n")
+
+  // === BODY BLOCKS (AFTER PREFLIGHT: ZERO status-1 returns! Post-commit panics return 2!) ===
+  f.blocks.for_each(b => {
+    body.push("mbb_${b.label}:\n")
+    let regs = MutMap[Int, String].new()
+    let cell_regs = MutMap[Int, String].new()
+    let known_ints = MutMap[Int, Int].new()
+    b.code.for_each(ins => {
+      let dst = ins.dst
+      let a = ins.args
+      ignore(known_ints.remove(dst))
+      match ins.op {
+        .Lit(.LInt(v)) => ignore(known_ints.insert(dst, v)),
+        .ConstGet(cname) => match const_lits.get(cname) { .Some(.LInt(v)) => ignore(known_ints.insert(dst, v)), _ => unit },
+        _ => unit
+      }
+      match ins.op {
+        .Lit(v) => emit_mut_lit(c, regs, dst, v),
+        .ConstGet(cname) => match const_lits.get(cname) {
+          .Some(v) => emit_mut_lit(c, regs, dst, v),
+          .None => panic("missing const lit in fast_mut")
+        },
+        .CellNew => {
+          let et = match local_cells.get(dst) { .Some(t) => t, .None => panic("missing cell") }
+          let iv = mread(c, regs, a[0], et)
+          ignore(cell_regs.insert(dst, iv))
+          body.push("  store ${unbox.llvm_ty(et)} ${iv}, ptr %mc.${dst}, align ${unbox.llvm_align(et)}\n")
+        },
+        .CellGet => {
+          let cid = a[0]
+          let et = match local_cells.get(cid) { .Some(t) => t, .None => panic("missing cell") }
+          let cv = match cell_regs.get(cid) {
+            .Some(v) => v,
+            .None => {
+              let r = "%mcl.${mfresh(c)}"
+              body.push("  ${r} = load ${unbox.llvm_ty(et)}, ptr %mc.${cid}, align ${unbox.llvm_align(et)}\n")
+              ignore(cell_regs.insert(cid, r))
+              r
+            }
+          }
+          mbind(c, regs, dst, et, cv)
+        },
+        .CellSet => {
+          let cid = a[0]
+          let et = match local_cells.get(cid) { .Some(t) => t, .None => panic("missing cell") }
+          let nv = mread(c, regs, a[1], et)
+          ignore(cell_regs.insert(cid, nv))
+          body.push("  store ${unbox.llvm_ty(et)} ${nv}, ptr %mc.${cid}, align ${unbox.llvm_align(et)}\n")
+        },
+        .Unary(op) => {
+          let k = mfresh(c)
+          if op == "-" && ins.ty == ir.IrTy.TFloat {
+            let x = mread(c, regs, a[0], .TFloat)
+            body.push("  %mn.${k} = fneg double ${x}\n")
+            mbind(c, regs, dst, .TFloat, "%mn.${k}")
+          } else if op == "-" && ins.ty == ir.IrTy.TInt {
+            let x = mread(c, regs, a[0], .TInt)
+            body.push("  %mno.${k} = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 0, i64 ${x})\n  %mnv.${k} = extractvalue { i64, i1 } %mno.${k}, 0\n  %mnf.${k} = extractvalue { i64, i1 } %mno.${k}, 1\n  br i1 %mnf.${k}, label %mpan.${k}, label %mok.${k}\nmpan.${k}:\n")
+            emit_post_panic(c, m, reloc_spans, ins.at, "integer overflow")
+            body.push("mok.${k}:\n")
+            mbind(c, regs, dst, .TInt, "%mnv.${k}")
+          } else if op == "!" {
+            let x = mread(c, regs, a[0], .TBool)
+            body.push("  %mu.${k} = xor i1 ${x}, true\n")
+            mbind(c, regs, dst, .TBool, "%mu.${k}")
+          } else {
+            let x = mread(c, regs, a[0], .TInt)
+            body.push("  %mu.${k} = xor i64 ${x}, -1\n")
+            mbind(c, regs, dst, .TInt, "%mu.${k}")
+          }
+        },
+        .Binary(op) => {
+          let k = mfresh(c)
+          if unbox.two_slots_in(st, a, .TFloat) {
+            let x = mread(c, regs, a[0], .TFloat)
+            let y = mread(c, regs, a[1], .TFloat)
+            if ins.ty == ir.IrTy.TFloat {
+              let fi = match op { "+" => "fadd", "-" => "fsub", "*" => "fmul", _ => "fdiv" }
+              body.push("  %mfr.${k} = ${fi} double ${x}, ${y}\n")
+              mbind(c, regs, dst, .TFloat, "%mfr.${k}")
+            } else {
+              let fp = match op { "==" => "oeq", "!=" => "une", "<" => "olt", "<=" => "ole", ">" => "ogt", _ => "oge" }
+              body.push("  %mfc.${k} = fcmp ${fp} double ${x}, ${y}\n")
+              mbind(c, regs, dst, .TBool, "%mfc.${k}")
+            }
+          } else if unbox.two_slots_in(st, a, .TBool) {
+            let x = mread(c, regs, a[0], .TBool)
+            let y = mread(c, regs, a[1], .TBool)
+            if op == "&&" || op == "||" {
+              let pr = if op == "&&" { "and" } else { "or" }
+              body.push("  %mbb.${k} = ${pr} i1 ${x}, ${y}\n")
+              mbind(c, regs, dst, .TBool, "%mbb.${k}")
+            } else {
+              let pr = if op == "==" { "eq" } else { "ne" }
+              body.push("  %mbc.${k} = icmp ${pr} i1 ${x}, ${y}\n")
+              mbind(c, regs, dst, .TBool, "%mbc.${k}")
+            }
+          } else if unbox.two_slots_in(st, a, .TRune) {
+            let x = mread(c, regs, a[0], .TRune)
+            let y = mread(c, regs, a[1], .TRune)
+            let pr = match op { "==" => "eq", "!=" => "ne", "<" => "slt", "<=" => "sle", ">" => "sgt", _ => "sge" }
+            body.push("  %mrc.${k} = icmp ${pr} i32 ${x}, ${y}\n")
+            mbind(c, regs, dst, .TBool, "%mrc.${k}")
+          } else if unbox.two_slots_in(st, a, .TUnit) {
+            mbind(c, regs, dst, .TBool, if op == "==" { "true" } else { "false" })
+          } else {
+            let x = mread(c, regs, a[0], .TInt)
+            let y = mread(c, regs, a[1], .TInt)
+            if op == "+" || op == "-" || op == "*" {
+              let intr = if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }
+              body.push("  %mo.${k} = call { i64, i1 } @llvm.${intr}.with.overflow.i64(i64 ${x}, i64 ${y})\n  %mov.${k} = extractvalue { i64, i1 } %mo.${k}, 0\n  %mof.${k} = extractvalue { i64, i1 } %mo.${k}, 1\n  br i1 %mof.${k}, label %mpan.${k}, label %mok.${k}\nmpan.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "integer overflow")
+              body.push("mok.${k}:\n")
+              mbind(c, regs, dst, .TInt, "%mov.${k}")
+            } else if op == "/" {
+              body.push("  %mnz.${k} = icmp ne i64 ${y}, 0\n  br i1 %mnz.${k}, label %md2.${k}, label %mpz.${k}\nmpz.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "division by zero")
+              body.push("md2.${k}:\n  %mmn.${k} = icmp eq i64 ${x}, -9223372036854775808\n  %mn1.${k} = icmp eq i64 ${y}, -1\n  %mdv.${k} = and i1 %mmn.${k}, %mn1.${k}\n  br i1 %mdv.${k}, label %mpo.${k}, label %mok.${k}\nmpo.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "integer overflow")
+              body.push("mok.${k}:\n  %mq.${k} = sdiv i64 ${x}, ${y}\n")
+              mbind(c, regs, dst, .TInt, "%mq.${k}")
+            } else if op == "%" {
+              body.push("  %mnz.${k} = icmp ne i64 ${y}, 0\n  br i1 %mnz.${k}, label %mok.${k}, label %mpz.${k}\nmpz.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "division by zero")
+              body.push("mok.${k}:\n  %mmn.${k} = icmp eq i64 ${x}, -9223372036854775808\n  %mn1.${k} = icmp eq i64 ${y}, -1\n  %mdv.${k} = and i1 %mmn.${k}, %mn1.${k}\n  %msy.${k} = select i1 %mdv.${k}, i64 1, i64 ${y}\n  %mq.${k} = srem i64 ${x}, %msy.${k}\n")
+              mbind(c, regs, dst, .TInt, "%mq.${k}")
+            } else if op == "<<" || op == ">>" || op == ">>>" {
+              let inst = if op == "<<" { "shl" } else if op == ">>" { "ashr" } else { "lshr" }
+              let k_ok = match known_ints.get(a[1]) { .Some(n) => n >= 0 && n < 64, .None => false }
+              if k_ok {
+                body.push("  %msv.${k} = ${inst} i64 ${x}, ${y}\n")
+              } else {
+                body.push("  %msh.${k} = icmp ult i64 ${y}, 64\n  br i1 %msh.${k}, label %mok.${k}, label %mpan.${k}\nmpan.${k}:\n")
+                emit_post_panic(c, m, reloc_spans, ins.at, "shift count out of range")
+                body.push("mok.${k}:\n  %msv.${k} = ${inst} i64 ${x}, ${y}\n")
+              }
+              mbind(c, regs, dst, .TInt, "%msv.${k}")
+            } else if op == "&" || op == "|" || op == "^" {
+              let inst = if op == "&" { "and" } else if op == "|" { "or" } else { "xor" }
+              body.push("  %mbw.${k} = ${inst} i64 ${x}, ${y}\n")
+              mbind(c, regs, dst, .TInt, "%mbw.${k}")
+            } else {
+              let pr = match op { "==" => "eq", "!=" => "ne", "<" => "slt", "<=" => "sle", ">" => "sgt", _ => "sge" }
+              body.push("  %mic.${k} = icmp ${pr} i64 ${x}, ${y}\n")
+              mbind(c, regs, dst, .TBool, "%mic.${k}")
+            }
+          }
+        },
+        .IntOp(op) => {
+          let k = mfresh(c)
+          if op == "to_bits" {
+            let x = mread(c, regs, a[0], .TFloat)
+            body.push("  %mtb.${k} = bitcast double ${x} to i64\n")
+            mbind(c, regs, dst, .TInt, "%mtb.${k}")
+          } else if op == "to_int" {
+            let x = mread(c, regs, a[0], .TFloat)
+            body.push("  %mge.${k} = fcmp oge double ${x}, 0xC3E0000000000000\n  %mlt.${k} = fcmp olt double ${x}, 0x43E0000000000000\n  %mokc.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %mokc.${k}, label %mok.${k}, label %mpan.${k}\nmpan.${k}:\n")
+            emit_post_panic(c, m, reloc_spans, ins.at, "float to int out of range")
+            body.push("mok.${k}:\n  %mti.${k} = fptosi double ${x} to i64\n")
+            mbind(c, regs, dst, .TInt, "%mti.${k}")
+          } else {
+            let x = mread(c, regs, a[0], .TInt)
+            if op == "to_float" {
+              body.push("  %mi.${k} = sitofp i64 ${x} to double\n")
+              mbind(c, regs, dst, .TFloat, "%mi.${k}")
+            } else if op == "wrapping_neg" {
+              body.push("  %mn.${k} = sub i64 0, ${x}\n")
+              mbind(c, regs, dst, .TInt, "%mn.${k}")
+            } else if op == "saturating_neg" {
+              body.push("  %msm.${k} = icmp eq i64 ${x}, -9223372036854775808\n  %msn.${k} = sub i64 0, ${x}\n  %msr.${k} = select i1 %msm.${k}, i64 9223372036854775807, i64 %msn.${k}\n")
+              mbind(c, regs, dst, .TInt, "%msr.${k}")
+            } else {
+              let y = mread(c, regs, a[1], .TInt)
+              if op == "shl" || op == "shr" || op == "shr_unsigned" {
+                let inst = if op == "shl" { "shl" } else if op == "shr" { "ashr" } else { "lshr" }
+                body.push("  %msh.${k} = icmp ult i64 ${y}, 64\n  br i1 %msh.${k}, label %mok.${k}, label %mpan.${k}\nmpan.${k}:\n")
+                emit_post_panic(c, m, reloc_spans, ins.at, "shift count out of range")
+                body.push("mok.${k}:\n  %msv.${k} = ${inst} i64 ${x}, ${y}\n")
+                mbind(c, regs, dst, .TInt, "%msv.${k}")
+              } else if op == "rotl" || op == "rotr" {
+                let intr = if op == "rotl" { "fshl" } else { "fshr" }
+                body.push("  %mr.${k} = call i64 @llvm.${intr}.i64(i64 ${x}, i64 ${x}, i64 ${y})\n")
+                mbind(c, regs, dst, .TInt, "%mr.${k}")
+              } else if op == "saturating_add" || op == "saturating_sub" {
+                let intr = if op == "saturating_add" { "sadd" } else { "ssub" }
+                body.push("  %msa.${k} = call i64 @llvm.${intr}.sat.i64(i64 ${x}, i64 ${y})\n")
+                mbind(c, regs, dst, .TInt, "%msa.${k}")
+              } else {
+                let rhs = if op == "wrapping_shl" || op == "wrapping_shr" || op == "wrapping_ushr" {
+                  body.push("  %mm.${k} = and i64 ${y}, 63\n")
+                  "%mm.${k}"
+                } else { y }
+                let inst = match op {
+                  "wrapping_add" => "add", "wrapping_sub" => "sub", "wrapping_mul" => "mul",
+                  "bit_and" => "and", "bit_or" => "or", "bit_xor" => "xor",
+                  "wrapping_shl" => "shl", "wrapping_shr" => "ashr", _ => "lshr"
+                }
+                body.push("  %mw.${k} = ${inst} i64 ${x}, ${rhs}\n")
+                mbind(c, regs, dst, .TInt, "%mw.${k}")
+              }
+            }
+          }
+        },
+        .StringOp("len") => {
+          let obj = mread(c, regs, a[0], .TBytes)
+          let k = mfresh(c)
+          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+          let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else {
+            body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n")
+            "%mbl64.${k}"
+          }
+          mbind(c, regs, dst, .TInt, len64)
+        },
+        .StringOp("byte_at") => {
+          let obj = mread(c, regs, a[0], .TBytes)
+          let idx = mread(c, regs, a[1], .TInt)
+          let k = mfresh(c)
+          body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+          let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else {
+            body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n")
+            "%mbl64.${k}"
+          }
+          body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mbld.${k}, label %mpan.${k}\nmpan.${k}:\n")
+          emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
+          body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}, !tbaa !11\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}, !tbaa !11\n")
+          let idx_sz = if cfg.ptr_bits == 64 { idx } else {
+            body.push("  %mbi32.${k} = trunc i64 ${idx} to i32\n")
+            "%mbi32.${k}"
+          }
+          body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1, !tbaa !12\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
+          mbind(c, regs, dst, .TInt, "%mb64.${k}")
+        },
+        .FieldGet("len") => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing len recv") }
+          let k = mfresh(c)
+          match rty {
+            .TBytes => {
+              let obj = mread(c, regs, a[0], .TBytes)
+              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+              let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else { body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n"); "%mbl64.${k}" }
+              mbind(c, regs, dst, .TInt, len64)
+            },
+            .TMutList(_) => {
+              let (_, lptr, _, _) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml cache") }
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
+              mbind(c, regs, dst, .TInt, len64)
+            },
+            _ => {
+              let obj = mread(c, regs, a[0], rty)
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
+              mbind(c, regs, dst, .TInt, len64)
+            }
+          }
+        },
+        .CollectionOp("len") => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing len recv") }
+          let k = mfresh(c)
+          let lptr = match ml_cache.get(a[0]) {
+            .Some((_, lp, _, _)) => lp,
+            .None => mread(c, regs, a[0], rty)
+          }
+          body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mll.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+          let len64 = if cfg.ptr_bits == 64 { "%mll.${k}" } else { body.push("  %mll64.${k} = zext i32 %mll.${k} to i64\n"); "%mll64.${k}" }
+          mbind(c, regs, dst, .TInt, len64)
+        },
+        .FieldGet(fld) => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing field recv") }
+          let sname = match rty { .TNominal(n, _) => n, _ => panic("expected nominal") }
+          let fidx = match schema_fields.get((sname, fld)) { .Some(i) => i, .None => panic("missing fidx") }
+          let obj = mread(c, regs, a[0], rty)
+          let k = mfresh(c)
+          body.push("  %mfg.vp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}, i32 1\n  %mfg.rw.${k} = load i64, ptr %mfg.vp.${k}, align 8, !tbaa !16\n")
+          if ins.ty == ir.IrTy.TBytes {
+            body.push("  %mfg.p.${k} = inttoptr i64 %mfg.rw.${k} to ptr\n")
+            mbind(c, regs, dst, .TBytes, "%mfg.p.${k}")
+          } else {
+            mbind(c, regs, dst, ins.ty, emit_mut_unbox_raw(c, ins.ty, "%mfg.rw.${k}"))
+          }
+        },
+        .FieldSet(fld) => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing fieldset recv") }
+          let vty = match st.get(a[1]) { .Some(t) => t, .None => panic("missing fieldset val") }
+          let sname = match rty { .TNominal(n, _) => n, _ => panic("expected nominal") }
+          let fidx = match schema_fields.get((sname, fld)) { .Some(i) => i, .None => panic("missing fidx") }
+          let obj = mread(c, regs, a[0], rty)
+          let vv = mread(c, regs, a[1], vty)
+          let bits = emit_mut_scalar_bits(c, vty, vv)
+          let k = mfresh(c)
+          body.push("  %mfs.fp.${k} = getelementptr inbounds %KeelObjRecord, ptr ${obj}, i32 0, i32 3, i64 ${fidx}\n  %mfs.vt.${k} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(vty)}, 0\n  %mfs.vv.${k} = insertvalue %KeelVal %mfs.vt.${k}, i64 ${bits}, 1\n  store %KeelVal %mfs.vv.${k}, ptr %mfs.fp.${k}, align 8, !tbaa !16\n")
+        },
+        .Index => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing idx recv") }
+          let idx = mread(c, regs, a[1], .TInt)
+          let k = mfresh(c)
+          match rty {
+            .TBytes => {
+              let obj = mread(c, regs, a[0], .TBytes)
+              body.push("  %mblp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %mbl.${k} = load ${sz_ty}, ptr %mblp.${k}, align ${ptr_align}, !tbaa !11\n")
+              let len64 = if cfg.ptr_bits == 64 { "%mbl.${k}" } else { body.push("  %mbl64.${k} = zext i32 %mbl.${k} to i64\n"); "%mbl64.${k}" }
+              body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mbld.${k}, label %mpan.${k}\nmpan.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
+              body.push("mbld.${k}:\n  %mbp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %mbuf.${k} = load ptr, ptr %mbp.${k}, align ${ptr_align}, !tbaa !11\n  %mbsp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %mbst.${k} = load ${sz_ty}, ptr %mbsp.${k}, align ${ptr_align}, !tbaa !11\n")
+              let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mbi32.${k} = trunc i64 ${idx} to i32\n"); "%mbi32.${k}" }
+              body.push("  %mbpos.${k} = add ${sz_ty} %mbst.${k}, ${idx_sz}\n  %mbdp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %mbuf.${k}, i32 0, i32 2, ${sz_ty} %mbpos.${k}\n  %mbv.${k} = load i8, ptr %mbdp.${k}, align 1, !tbaa !12\n  %mb64.${k} = zext i8 %mbv.${k} to i64\n")
+              mbind(c, regs, dst, .TInt, "%mb64.${k}")
+            },
+            .TMutList(_) => {
+              let (_, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
+              body.push("  %milp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %miln.${k} = load ${sz_ty}, ptr %milp.${k}, align ${ptr_align}, !tbaa !9\n")
+              let len64 = if cfg.ptr_bits == 64 { "%miln.${k}" } else { body.push("  %miln64.${k} = zext i32 %miln.${k} to i64\n"); "%miln64.${k}" }
+              body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mild.${k}, label %mpan.${k}\nmpan.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
+              body.push("mild.${k}:\n")
+              let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mii32.${k} = trunc i64 ${idx} to i32\n"); "%mii32.${k}" }
+              body.push("  %miep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  %miw.${k} = load i64, ptr %miep.${k}, align 8, !tbaa !10\n")
+              if is_f64 {
+                body.push("  %mif.${k} = bitcast i64 %miw.${k} to double\n")
+                mbind(c, regs, dst, .TFloat, "%mif.${k}")
+              } else {
+                mbind(c, regs, dst, .TInt, "%miw.${k}")
+              }
+            },
+            .TList(inner) => {
+              let lptr = mread(c, regs, a[0], rty)
+              let arity = match is_mut_class(inner, schema_kinds, schema_fields) { .Some((_, ar)) => ar, .None => 1 }
+              body.push("  %mllp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mlln.${k} = load ${sz_ty}, ptr %mllp.${k}, align ${ptr_align}, !tbaa !9\n")
+              let len64 = if cfg.ptr_bits == 64 { "%mlln.${k}" } else { body.push("  %mlln64.${k} = zext i32 %mlln.${k} to i64\n"); "%mlln64.${k}" }
+              body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %mld.${k}, label %mpan.${k}\nmpan.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
+              body.push("mld.${k}:\n")
+              let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %mli32.${k} = trunc i64 ${idx} to i32\n"); "%mli32.${k}" }
+              body.push("  %mlap.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 2\n  %mla.${k} = load ptr, ptr %mlap.${k}, align ${ptr_align}, !tbaa !9\n  %mlep.${k} = getelementptr inbounds %KeelObjValArray, ptr %mla.${k}, i32 0, i32 2, ${sz_ty} ${idx_sz}, i32 1\n  %mlrw.${k} = load i64, ptr %mlep.${k}, align 8, !tbaa !14\n  %mlp.${k} = inttoptr i64 %mlrw.${k} to ptr\n  %mlnn.${k} = icmp ne ptr %mlp.${k}, null\n  br i1 %mlnn.${k}, label %mlk.${k}, label %mpan2.${k}\nmpan2.${k}:\n")
+              emit_post_panic(c, m, reloc_spans, ins.at, "invalid verified IR: index")
+              body.push("mlk.${k}:\n  %mlkp.${k} = getelementptr inbounds %KeelObjHdr, ptr %mlp.${k}, i32 0, i32 0\n  %mlkv.${k} = load i8, ptr %mlkp.${k}, align 1\n  %mlkm.${k} = icmp eq i8 %mlkv.${k}, ${abi.obj_class}\n  %mclp.${k} = getelementptr inbounds %KeelObjRecord, ptr %mlp.${k}, i32 0, i32 2\n  %mcln.${k} = load ${sz_ty}, ptr %mclp.${k}, align ${ptr_align}\n  %mclo.${k} = icmp uge ${sz_ty} %mcln.${k}, ${arity}\n  %mlok.${k} = and i1 %mlkm.${k}, %mclo.${k}\n  br i1 %mlok.${k}, label %mlgo.${k}, label %mpan2.${k}\nmlgo.${k}:\n")
+              mbind(c, regs, dst, inner, "%mlp.${k}")
+            },
+            _ => panic("unexpected index recv in fast_mut")
+          }
+        },
+        .CollectionOp("set") => {
+          let (mlptr, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
+          let idx = mread(c, regs, a[1], .TInt)
+          let et = if is_f64 { ir.IrTy.TFloat } else { ir.IrTy.TInt }
+          let vv = mread(c, regs, a[2], et)
+          let bits = emit_mut_scalar_bits(c, et, vv)
+          let k = mfresh(c)
+          body.push("  %mslp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %msln.${k} = load ${sz_ty}, ptr %mslp.${k}, align ${ptr_align}, !tbaa !9\n")
+          let len64 = if cfg.ptr_bits == 64 { "%msln.${k}" } else { body.push("  %msln64.${k} = zext i32 %msln.${k} to i64\n"); "%msln64.${k}" }
+          body.push("  %mge.${k} = icmp sge i64 ${idx}, 0\n  %mlt.${k} = icmp ult i64 ${idx}, ${len64}\n  %min.${k} = and i1 %mge.${k}, %mlt.${k}\n  br i1 %min.${k}, label %msst.${k}, label %mpan.${k}\nmpan.${k}:\n")
+          emit_post_panic(c, m, reloc_spans, ins.at, "index out of bounds")
+          body.push("msst.${k}:\n")
+          let idx_sz = if cfg.ptr_bits == 64 { idx } else { body.push("  %msi32.${k} = trunc i64 ${idx} to i32\n"); "%msi32.${k}" }
+          body.push("  %msep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} ${idx_sz}\n  store i64 ${bits}, ptr %msep.${k}, align 8, !tbaa !10\n  %msvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %msv.${k} = load i64, ptr %msvp.${k}, align 8, !tbaa !8\n  %msvn.${k} = add i64 %msv.${k}, 1\n  store i64 %msvn.${k}, ptr %msvp.${k}, align 8, !tbaa !8\n")
+        },
+        .CollectionOp("push") => {
+          let (mlptr, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
+          let et = if is_f64 { ir.IrTy.TFloat } else { ir.IrTy.TInt }
+          let vv = mread(c, regs, a[1], et)
+          let bits = emit_mut_scalar_bits(c, et, vv)
+          let k = mfresh(c)
+          body.push("  %mplp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpln.${k} = load ${sz_ty}, ptr %mplp.${k}, align ${ptr_align}, !tbaa !9\n  %mpep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mpln.${k}\n  store i64 ${bits}, ptr %mpep.${k}, align 8, !tbaa !10\n  %mpnx.${k} = add ${sz_ty} %mpln.${k}, 1\n  store ${sz_ty} %mpnx.${k}, ptr %mplp.${k}, align ${ptr_align}, !tbaa !9\n  %mpvp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpv.${k} = load i64, ptr %mpvp.${k}, align 8, !tbaa !8\n  %mpvn.${k} = add i64 %mpv.${k}, 1\n  store i64 %mpvn.${k}, ptr %mpvp.${k}, align 8, !tbaa !8\n")
+        },
+        .CollectionOp("pop") => {
+          let (mlptr, lptr, aptr, is_f64) = match ml_cache.get(a[0]) { .Some(x) => x, .None => panic("missing ml") }
+          let et = if is_f64 { ir.IrTy.TFloat } else { ir.IrTy.TInt }
+          let owner_sym = meta.intern_string(m, "Option")
+          let none_sym = meta.intern_string(m, "None")
+          let some_sym = meta.intern_string(m, "Some")
+          let hdr_bytes = if cfg.ptr_bits == 64 { 48 } else { 32 }
+          let k = mfresh(c)
+          body.push("  %mpolp.${k} = getelementptr inbounds %KeelObjList, ptr ${lptr}, i32 0, i32 1\n  %mpoln.${k} = load ${sz_ty}, ptr %mpolp.${k}, align ${ptr_align}, !tbaa !9\n  %mpoe.${k} = icmp eq ${sz_ty} %mpoln.${k}, 0\n  br i1 %mpoe.${k}, label %mpon.${k}, label %mpos.${k}\nmpon.${k}:\n")
+          let nobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes)
+          body.push("  %mpono.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mpono.${k}, align ${ptr_align}\n  %mpont.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 2\n  store ptr ${none_sym}, ptr %mpont.${k}, align ${ptr_align}\n  %mponl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${nobj}, i32 0, i32 3\n  store ${sz_ty} 0, ptr %mponl.${k}, align ${ptr_align}\n  br label %mpoj.${k}\nmpos.${k}:\n  %mponx.${k} = sub ${sz_ty} %mpoln.${k}, 1\n  store ${sz_ty} %mponx.${k}, ptr %mpolp.${k}, align ${ptr_align}, !tbaa !9\n  %mpovp.${k} = getelementptr inbounds %KeelObjMutable, ptr ${mlptr}, i32 0, i32 2\n  %mpov.${k} = load i64, ptr %mpovp.${k}, align 8, !tbaa !8\n  %mpovn.${k} = add i64 %mpov.${k}, 1\n  store i64 %mpovn.${k}, ptr %mpovp.${k}, align 8, !tbaa !8\n  %mpoep.${k} = getelementptr inbounds %KeelObjI64Array, ptr ${aptr}, i32 0, i32 2, ${sz_ty} %mponx.${k}\n  %mpoel.${k} = load i64, ptr %mpoep.${k}, align 8, !tbaa !10\n")
+          let sobj = emit_mut_nursery_bump(c, abi.obj_variant, hdr_bytes + 16)
+          body.push("  %mposo.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 1\n  store ptr ${owner_sym}, ptr %mposo.${k}, align ${ptr_align}\n  %mpost.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 2\n  store ptr ${some_sym}, ptr %mpost.${k}, align ${ptr_align}\n  %mposl.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 3\n  store ${sz_ty} 1, ptr %mposl.${k}, align ${ptr_align}\n  %mpostp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 0\n  store i64 ${unbox.scalar_tag(et)}, ptr %mpostp.${k}, align 8\n  %mposvp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${sobj}, i32 0, i32 4, i64 0, i32 1\n  store i64 %mpoel.${k}, ptr %mposvp.${k}, align 8\n  br label %mpoj.${k}\nmpoj.${k}:\n  %mpor.${k} = phi ptr [ ${nobj}, %mpon.${k} ], [ ${sobj}, %mpos.${k} ]\n")
+          mbind(c, regs, dst, ins.ty, "%mpor.${k}")
+        },
+        .TagIs(tag) => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing tag_is recv") }
+          let obj = mread(c, regs, a[0], rty)
+          let sym = meta.intern_string(m, tag)
+          let k = mfresh(c)
+          body.push("  %mti.tp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 2\n  %mti.tg.${k} = load ptr, ptr %mti.tp.${k}, align ${ptr_align}\n  %mti.eq.${k} = icmp eq ptr %mti.tg.${k}, ${sym}\n")
+          mbind(c, regs, dst, .TBool, "%mti.eq.${k}")
+        },
+        .Payload(0) => {
+          let rty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing payload recv") }
+          let obj = mread(c, regs, a[0], rty)
+          let k = mfresh(c)
+          body.push("  %mpl.vp.${k} = getelementptr inbounds %KeelObjVariant, ptr ${obj}, i32 0, i32 4, i64 0, i32 1\n  %mpl.rw.${k} = load i64, ptr %mpl.vp.${k}, align 8\n")
+          mbind(c, regs, dst, ins.ty, emit_mut_unbox_raw(c, ins.ty, "%mpl.rw.${k}"))
+        },
+        .TupleMake => {
+          let hdr_bytes = if cfg.ptr_bits == 64 { 32 } else { 24 }
+          let sz = hdr_bytes + a.len * 16
+          let obj = emit_mut_nursery_bump(c, abi.obj_tuple, sz)
+          let k = mfresh(c)
+          body.push("  %mtm.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1\n  store ${sz_ty} ${a.len}, ptr %mtm.lp.${k}, align ${ptr_align}\n")
+          let mut j = 0
+          while j < a.len {
+            let aty = match st.get(a[j]) { .Some(t) => t, .None => ir.IrTy.TInt }
+            let av = mread(c, regs, a[j], aty)
+            let bits = emit_mut_scalar_bits(c, aty, av)
+            body.push("  %mtm.tp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 0\n  store i64 ${unbox.scalar_tag(aty)}, ptr %mtm.tp.${k}.${j}, align 8\n  %mtm.vp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 1\n  store i64 ${bits}, ptr %mtm.vp.${k}.${j}, align 8\n")
+            j = j + 1
+          }
+          mbind(c, regs, dst, ins.ty, obj)
+        },
+        .CallDirect(callee) => {
+          let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee") }
+          let k = mfresh(c)
+          let cargs = List[String].build { ca =>
+            let mut i = 0
+            while i < a.len {
+              let pty = cinfo.param_tys[i]
+              ca.push("${unbox.llvm_ty(pty)} ${mread(c, regs, a[i], pty)}")
+              i = i + 1
+            }
+          }
+          let cret = unbox.llvm_ty(cinfo.ret_ty)
+          body.push("  %mc.r.${k} = call fastcc { i32, ${cret} } @${cinfo.symbol}(${cargs.join(", ")})\n  %mc.v.${k} = extractvalue { i32, ${cret} } %mc.r.${k}, 1\n")
+          mbind(c, regs, dst, cinfo.ret_ty, "%mc.v.${k}")
+        },
+        _ => panic("unexpected op in fast_mut")
+      }
+    })
+    match b.term {
+      .Goto(edge) => emit_mut_edge(c, regs, edge),
+      .Branch(v, yes, no) => {
+        let bv = mread(c, regs, v, .TBool)
+        let k = mfresh(c)
+        body.push("  br i1 ${bv}, label %myes.${k}, label %mno.${k}\nmyes.${k}:\n")
+        emit_mut_edge(c, regs, yes)
+        body.push("mno.${k}:\n")
+        emit_mut_edge(c, regs, no)
+      },
+      .Return(v) => {
+        if info.ret_ty == ir.IrTy.TUnit {
+          body.push("  ret { i32, i64 } { i32 0, i64 0 }\n")
+        } else {
+          let rv = mread(c, regs, v, info.ret_ty)
+          let k = mfresh(c)
+          body.push("  %mret.${k} = insertvalue { i32, ${ret_llvm} } { i32 0, ${ret_llvm} ${ret_zero} }, ${ret_llvm} ${rv}, 1\n  ret { i32, ${ret_llvm} } %mret.${k}\n")
+        }
+      },
+      .Unreachable => body.push("  unreachable\n"),
+      _ => panic("unexpected term in fast_mut")
+    }
+  })
+  body.push("}\n\n")
+  out.push(body.snapshot().join(""))
+}
