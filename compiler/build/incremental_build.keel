@@ -307,6 +307,15 @@ fn cache_writable(policy: bc.Policy) -> Bool / {} = match policy {
 pub fn lower_and_link_cached(
   policy: bc.Policy, lib_mode: Bool, cp: checker.CheckedProject
 ) -> Result[(link.Linked, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
+  lower_and_link_stamped(policy, lib_mode, cp, cache_stamp(policy)?)
+}
+
+fn cache_stamp(policy: bc.Policy) -> Result[String, String] / IO =
+  if cache_disabled(policy) { .Ok("") } else { bc.compiler_stamp() }
+
+fn lower_and_link_stamped(
+  policy: bc.Policy, lib_mode: Bool, cp: checker.CheckedProject, stamp: String
+) -> Result[(link.Linked, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
   let entry_name = if lib_mode { "" } else { cp.cp_entry_symbol }
   let entry_mode = if lib_mode { ir.EntryMode.EvalMode } else { ir_entry_mode(cp.cp_entry_mode) }
   let cli_ret: Option[ir.CliRet] = if lib_mode { .None } else {
@@ -324,7 +333,7 @@ pub fn lower_and_link_cached(
     let empty_keys = Map[String, (String, String)].build { _ => () }
     return .Ok((linked, 0, cp.cp_modules.len, 0, "", empty_keys))
   }
-  let stamp = bc.compiler_stamp()
+
   let pre_dig = link.prelude_digest()?
   let mu_map = Map[String, graph.ModUnit].build { out =>
     cp.cp_graph.mg_order.for_each(mu => ignore(out.insert(mod_id_key(mu.mu_id), mu)))
@@ -508,18 +517,33 @@ pub fn run_internal_wave_check(argv: List[String]) -> Result[Int, String] / {IO,
 pub fn run_internal_wave_check_with(
   argv: List[String], resolved: Option[rg.ResolvedGraph]
 ) -> Result[Int, String] / {IO, Mut} {
-  if argv.len != 4 { return .Err("usage: --internal-wave-check <ws> <lib|bin> <cache_dir> <indices>") }
+  if argv.len != 4 { return .Err("usage: --internal-wave-check <ws> <lib|bin|test-unit|test-integration> <cache_dir> <indices>") }
   let ws = argv[0]
   let lib_mode = argv[1] == "lib"
   let cache_dir = argv[2]
   let target_indices = parse_csv_ints(argv[3])
   if target_indices.len == 0 { return .Ok(0) }
   let policy = bc.resolve_policy(.Some(cache_dir), false, false)?
-  let g = match graph.load_project_with(ws, if lib_mode { .RootLib } else { .RootEntry }, .None, resolved) {
-    .Ok(v) => v,
-    .Err(_) => return .Ok(0)
+  let g = if argv[1] == "test-unit" || argv[1] == "test-integration" {
+    let manifest = match io.get_env("KEEL_WAVE_MANIFEST")? {
+      .Some(p) => p, .None => return .Err("missing wave test manifest")
+    }
+    let files = text.split(io.read_file(manifest)?, 0)
+    let batch = if argv[1] == "test-unit" {
+      graph.load_test_unit_batch(ws, files, .None, resolved)
+    } else {
+      graph.load_test_integration_batch(ws, files, .None, resolved)
+    }
+    match batch { .Ok(pair) => pair.0, .Err(_) => return .Ok(0) }
+  } else {
+    match graph.load_project_with(ws, if lib_mode { .RootLib } else { .RootEntry }, .None, resolved) {
+      .Ok(v) => v, .Err(_) => return .Ok(0)
+    }
   }
-  let stamp = bc.compiler_stamp()
+  let stamp = match io.get_env("KEEL_WAVE_STAMP")? {
+    .Some(key) if is_wave_worker() && bc.valid_hex_key(key) => key,
+    _ => bc.compiler_stamp()?
+  }
   let pre_dig = link.prelude_digest()?
   let base = match checker.prelude_catalog() {
     .Ok(v) => v,
@@ -603,13 +627,20 @@ fn cache_dir_of(policy: bc.Policy) -> Option[String] / {} = match policy {
 }
 
 fn prewarm_dag_wave(
-  policy: bc.Policy, lib_mode: Bool, g: graph.Graph, misses: List[Int], workers: Int
+  policy: bc.Policy, lib_mode: Bool, g: graph.Graph, misses: List[Int], workers: Int,
+  stamp: String, overlay: Option[(String, String, String)]
 ) -> Int / {IO, Mut} {
   if workers <= 1 || misses.len < 2 || is_wave_worker() { return 0 }
   let cache_dir = match cache_dir_of(policy) { .Some(d) => d, .None => return 0 }
   let exe = match io.executable_path() { .Ok(p) => p, .Err(_) => return 0 }
-  let ws = g.mg_root_pkg.pk_root
-  let mode_s = if lib_mode { "lib" } else { "bin" }
+  let wave_info: (String, String, Option[String]) = match overlay {
+    .Some((root, kind, file)) => (root, kind, .Some(file)),
+    .None => match g.mg_root_kind {
+      .RootTestUnit => return 0, .RootTestIntegration => return 0,
+      _ => (g.mg_root_pkg.pk_root, if lib_mode { "lib" } else { "bin" }, .None)
+    }
+  }
+  let (ws, mode_s, manifest) = wave_info
   let n_buckets = if workers < misses.len { workers } else { misses.len }
   let cmds = List[(String, List[String], List[(String, Option[String])])].build { out =>
     let mut b = 0
@@ -625,7 +656,8 @@ fn prewarm_dag_wave(
         out.push((
           exe,
           ["--internal-wave-check", ws, mode_s, cache_dir, idxs.join(",")],
-          [("KEEL_IN_WAVE_WORKER", .Some("1"))]
+          [("KEEL_IN_WAVE_WORKER", .Some("1")), ("KEEL_WAVE_MANIFEST", manifest),
+           ("KEEL_WAVE_STAMP", .Some(stamp))]
         ))
       }
       b = b + 1
@@ -653,7 +685,7 @@ fn prewarm_dag_wave(
 }
 
 fn check_and_lower_graph_cached_ex(
-  policy: bc.Policy, lib_mode: Bool, entry_override: Option[String], jobs_override: Option[Int], g: graph.Graph
+  policy: bc.Policy, lib_mode: Bool, entry_override: Option[String], jobs_override: Option[Int], g: graph.Graph, stamp: String, overlay: Option[(String, String, String)]
 ) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)], Map[String, (st.PubSig, st.InternalSig)]), String] / {IO, Mut} {
   let mode: cctx.EntryMode = if lib_mode { .EvalMode } else { .CliMode }
   if cache_disabled(policy) {
@@ -665,14 +697,13 @@ fn check_and_lower_graph_cached_ex(
       .Some(sym) => cp.copy(cp_entry_symbol = sym, cp_entry_mode = .EvalMode, cp_cli_ret = .None),
       .None => cp
     }
-    let (linked, kh, km, vr, pre_dig, unit_keys) = lower_and_link_cached(policy, lib_mode, cp2)?
+    let (linked, kh, km, vr, pre_dig, unit_keys) = lower_and_link_stamped(policy, lib_mode, cp2, stamp)?
     let sigs = Map[String, (st.PubSig, st.InternalSig)].build { out =>
       cp.cp_modules.for_each(cm => ignore(out.insert(mod_id_key(cm.cm_id), (cm.cm_pub_sig, cm.cm_internal_sig))))
     }
     return .Ok((linked, kh, km, vr, 0, g.mg_order.len, pre_dig, unit_keys, sigs))
   }
   let workers = lc.resolve_jobs(jobs_override)
-  let stamp = bc.compiler_stamp()
   let pre_dig = link.prelude_digest()?
   let base = match checker.prelude_catalog() {
     .Ok(v) => v,
@@ -733,7 +764,7 @@ fn check_and_lower_graph_cached_ex(
         }
       }
       if wave_misses.len >= 2 {
-        ignore(prewarm_dag_wave(policy, lib_mode, g, wave_misses, workers))
+        ignore(prewarm_dag_wave(policy, lib_mode, g, wave_misses, workers, stamp, overlay))
       }
     }
     let mut k = 0
@@ -924,10 +955,10 @@ fn check_and_lower_graph_cached_ex(
 }
 
 fn check_and_lower_graph_cached(
-  policy: bc.Policy, lib_mode: Bool, jobs_override: Option[Int], g: graph.Graph
+  policy: bc.Policy, lib_mode: Bool, jobs_override: Option[Int], g: graph.Graph, stamp: String
 ) -> Result[(link.Linked, Int, Int, Int, Int, Int, String, Map[String, (String, String)]), String] / {IO, Mut} {
   let (linked, kh, km, vr, sh, sm, pre_dig, unit_keys, _) =
-    check_and_lower_graph_cached_ex(policy, lib_mode, .None, jobs_override, g)?
+    check_and_lower_graph_cached_ex(policy, lib_mode, .None, jobs_override, g, stamp, .None)?
   .Ok((linked, kh, km, vr, sh, sm, pre_dig, unit_keys))
 }
 
@@ -1241,12 +1272,17 @@ fn compute_early_bin_key(
     ci = ci + 1
   }
   let raw = Bytes.build { buf =>
-    push_raw(buf, "keel-bin-early-v1\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${ver_s}\u{0000}${hints_hash}\u{0000}${strict_s}\u{0000}${reuse_s}\u{0000}${arch_tag(arch)}\u{0000}${headers_digest}\u{0000}${pre_dig}\u{0000}${root_kind_tag(g.mg_root_kind)}\u{0000}${mod_id_key(g.mg_root_mod)}\u{0000}${eo_s}\u{0000}".bytes())
+    push_raw(buf, "keel-bin-early-v2\u{0000}${stamp}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${opt_ir_s}\u{0000}${ver_s}\u{0000}${hints_hash}\u{0000}${strict_s}\u{0000}${reuse_s}\u{0000}${arch_tag(arch)}\u{0000}${headers_digest}\u{0000}${pre_dig}\u{0000}${root_kind_tag(g.mg_root_kind)}\u{0000}${mod_id_key(g.mg_root_mod)}\u{0000}${eo_s}\u{0000}".bytes())
     push_raw(buf, c_hashes.bytes())
     let mut mi = 0
     while mi < g.mg_order.len {
       let mu = g.mg_order[mi]
       push_raw(buf, "m:${mod_id_key(mu.mu_id)}:${blake.hash_string(mu.mu_source)}\u{0000}".bytes())
+      let mut di = 0
+      while di < mu.mu_deps.len {
+        push_raw(buf, "d:${mod_id_key(mu.mu_deps[di])}\u{0000}".bytes())
+        di = di + 1
+      }
       mi = mi + 1
     }
   }
@@ -1326,8 +1362,8 @@ pub fn build_checked_project_with_options_jobs(
   }
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
-  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
-  let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_cached(policy, false, cp)?
+  let stamp = cache_stamp(policy)?
+  let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_stamped(policy, false, cp, stamp)?
   finish_project_build(
     policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, jobs_override,
     headers_digest, runtime_dir, c_files, output, raw_linked,
@@ -1394,7 +1430,7 @@ pub fn build_project_graph_with_options_jobs(
   }
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
-  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
+  let stamp = cache_stamp(policy)?
   let mut early_bin_key: Option[String] = .None
   if !cache_disabled(policy) && !debug && !verify_cache && arch != lc.native.ArchSpec.ArchUniversal {
     let pre_dig0 = link.prelude_digest()?
@@ -1407,9 +1443,7 @@ pub fn build_project_graph_with_options_jobs(
     match early_bin_key {
       .Some(ek) => match bc.get_verified_bin_ref(policy, ek, verify_cache) {
         .Some(cached_bin) => if bc.install_cached_bin(cached_bin, output) {
-          let stats = Stats(0, 0, 0, 0, true, 0, 0, 0, 1, 0, 0, 0, true, true)
-          maybe_write_stats_file(stats)
-          return .Ok(stats)
+          return .Ok(record_early_bin_hit())
         },
         .None => ()
       },
@@ -1417,7 +1451,7 @@ pub fn build_project_graph_with_options_jobs(
     }
   }
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys) =
-    check_and_lower_graph_cached(policy, false, jobs_override, g)?
+    check_and_lower_graph_cached(policy, false, jobs_override, g, stamp)?
   finish_project_build_ex(
     policy, verify_cache, stamp, clang_bin, opt, opt_ir, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, jobs_override,
     headers_digest, runtime_dir, c_files, output, early_bin_key, raw_linked,
@@ -1437,24 +1471,60 @@ pub record CachedGraph(
   cg_sigs: Map[String, (st.PubSig, st.InternalSig)]
 )
 
+// Keep the ordered overlay alive across all dependency waves. The integration
+// package is synthetic, so its root cannot be used to resolve the workspace.
+pub fn check_test_batch(policy: bc.Policy, jobs: Option[Int], g: graph.Graph,
+    stamp: String, ws: String, integration: Bool, files: List[String]) -> Result[CachedGraph, String] / {IO, Mut} {
+  if !cache_writable(policy) || lc.resolve_jobs(jobs) <= 1 {
+    return check_test_graph_cached(policy, jobs, g, stamp, .None)
+  }
+  let manifest = match bc.create_staging_path(policy, "keel-wave", ".paths") {
+    .Ok(p) => p, .Err(_) => return check_test_graph_cached(policy, jobs, g, stamp, .None)
+  }
+  defer { ignore(io.remove_file(manifest)) }
+  match io.write_file(manifest, files.join("\u{0000}")) {
+    .Err(_) => return check_test_graph_cached(policy, jobs, g, stamp, .None),
+    .Ok(_) => unit
+  }
+  let kind = if integration { "test-integration" } else { "test-unit" }
+  check_test_graph_cached(policy, jobs, g, stamp, .Some((ws, kind, manifest)))
+}
+
+pub fn record_early_bin_hit() -> Stats / IO {
+  let stats = Stats(0, 0, 0, 0, true, 0, 0, 0, 1, 0, 0, 0, true, true)
+  maybe_write_stats_file(stats)
+  stats
+}
+
+pub fn test_batch_key(policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+    runtime_dir: String, g: graph.Graph, stamp: String, files: List[String]) -> Result[Option[String], String] / {IO, Mut} {
+  if cache_disabled(policy) || debug || verify_cache { return .Ok(.None) }
+  let clang_bin = lc.find_clang(.None)?
+  let fp = clang_fingerprint(clang_bin, "-O0", false, lc.arch_clang_flags(.ArchHost))?
+  let manifest = files.join("\u{0000}")
+  let identity = "test-batch-v1:${blake.hash_string(manifest)}"
+  compute_early_bin_key(stamp, fp, "-O0", false, false, .None, false, false, opt_reuse,
+    .ArchHost, runtime_headers_digest(runtime_dir)?, link.prelude_digest()?,
+    lc.collect_runtime_c_files(runtime_dir)?, g, .Some(identity))
+}
+
 pub fn check_test_graph_cached(
-  policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph
+  policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph, stamp: String, overlay: Option[(String, String, String)]
 ) -> Result[CachedGraph, String] / {IO, Mut} {
   let (linked, kh, km, vr, sh, sm, pre_dig, unit_keys, sigs) =
-    check_and_lower_graph_cached_ex(policy, true, .None, jobs_override, g)?
+    check_and_lower_graph_cached_ex(policy, true, .None, jobs_override, g, stamp, overlay)?
   .Ok(CachedGraph(linked, kh, km, vr, sh, sm, pre_dig, unit_keys, sigs))
 }
 
 pub fn build_cached_test_graph(
   policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
   jobs_override: Option[Int], runtime_dir: String, output: String,
-  g: graph.Graph, cg: CachedGraph, entry_override: Option[String]
+  g: graph.Graph, cg: CachedGraph, entry_override: Option[String], stamp: String, batch_key: Option[String]
 ) -> Result[Stats, String] / {IO, Mut} {
   let opt = "-O0"
   let clang_bin = lc.find_clang(.None)?
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
-  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
   let raw_linked = match entry_override {
     .None => cg.cg_linked,
     .Some(sym) => {
@@ -1463,8 +1533,9 @@ pub fn build_cached_test_graph(
       cg.cg_linked.copy(lk_verified = v2)
     }
   }
-  let mut early_bin_key: Option[String] = .None
-  if !cache_disabled(policy) && !debug && !verify_cache {
+  let mut early_bin_key: Option[String] = batch_key
+  let lookup_entry = match batch_key { .None => true, .Some(_) => false }
+  if lookup_entry && !cache_disabled(policy) && !debug && !verify_cache {
     let extra_flags = lc.arch_clang_flags(.ArchHost)
     let clang_fp0 = clang_fingerprint(clang_bin, opt, debug, extra_flags)?
     early_bin_key = compute_early_bin_key(
@@ -1501,9 +1572,9 @@ pub fn build_test_graph_with_options_jobs(
   let clang_bin = lc.find_clang(.None)?
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
-  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
+  let stamp = cache_stamp(policy)?
   let (raw_linked, kmi_hits, kmi_misses, verify_retries, sig_hits, sig_misses, pre_dig, unit_keys, sigs) =
-    check_and_lower_graph_cached_ex(policy, false, entry_override, jobs_override, g)?
+    check_and_lower_graph_cached_ex(policy, false, entry_override, jobs_override, g, stamp, .None)?
   let mut early_bin_key: Option[String] = .None
   if !cache_disabled(policy) && !debug && !verify_cache {
     let extra_flags = lc.arch_clang_flags(.ArchHost)
@@ -1525,7 +1596,7 @@ pub fn check_graph_sigs_cached(
   policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph
 ) -> Result[(link.Linked, Map[String, (st.PubSig, st.InternalSig)]), String] / {IO, Mut} {
   let (raw_linked, _, _, _, _, _, _, _, sigs) =
-    check_and_lower_graph_cached_ex(policy, false, .None, jobs_override, g)?
+    check_and_lower_graph_cached_ex(policy, false, .None, jobs_override, g, cache_stamp(policy)?, .None)?
   .Ok((raw_linked, sigs))
 }
 
@@ -1648,8 +1719,8 @@ pub fn build_checked_library_with_options(
   lc.validate_host_arch(target_os, arch)?
   let headers_digest = if cache_disabled(policy) { "" } else { runtime_headers_digest(runtime_dir)? }
   let c_files = lc.collect_runtime_c_files(runtime_dir)?
-  let stamp = if cache_disabled(policy) { "" } else { bc.compiler_stamp() }
-  let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_cached(policy, true, cp)?
+  let stamp = cache_stamp(policy)?
+  let (raw_linked, kmi_hits, kmi_misses, verify_retries, pre_dig, unit_keys) = lower_and_link_stamped(policy, true, cp, stamp)?
   let (linked, hints_digest) = apply_ir_opt(opt_ir, verify_opt, opt_hints, opt_hints_strict, raw_linked)?
   let manifest = match exports.collect(.TargetC, c_prefix, cp, linked.lk_verified) {
     .Ok(m) => m,

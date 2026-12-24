@@ -2,6 +2,7 @@ package keel_compiler version "1.3.0"
 module cli.cli_test
 
 import package std module path
+import module support.symbol
 import module cli.cli_args as a
 import module cli.runtime_json as json
 import module support.ordered_map as order
@@ -88,8 +89,7 @@ pub fn load_and_validate(ws: String, resolved: Option[rg.ResolvedGraph], p: Stri
 }
 
 fn passed(test: tc.TestCase, shown: String) -> Bool / {} {
-  let s = git.trim(shown)
-  test.tc_ret == tc.TestRet.TestUnit || s == "Result.Ok(())" || s == ".Ok(unit)" || s == ".Ok(())"
+  if test.tc_ret == tc.TestRet.TestUnit { shown == "unit" } else { shown == ".Ok(unit)" }
 }
 
 fn number(frame: json.Json, name: String) -> String / {} = match json.obj_int(frame, name) {
@@ -138,7 +138,7 @@ fn details(obj: json.Json, status: String, shown: String) -> String / {} {
   lines.join("\n  ")
 }
 
-fn parse_native_outcome(test: tc.TestCase, stdout: Bytes, stderr: Bytes) -> Option[String] / {} {
+fn parse_native_outcome(test: tc.TestCase, exit_code: Int, stdout: Bytes, stderr: Bytes) -> Option[String] / {} {
   let raw = match stdout.to_string() { .Ok(s) => s, .Err(_) => return .Some("invalid native runner JSON: invalid UTF-8") }
   let obj = match json.parse(raw) {
     .Ok(.Obj(fields)) => json.Json.Obj(fields),
@@ -152,15 +152,18 @@ fn parse_native_outcome(test: tc.TestCase, stdout: Bytes, stderr: Bytes) -> Opti
   }
   let status = a.value(json.obj_str(obj, "status"), "")
   let shown = a.value(json.obj_str(obj, "value"), "")
-  if status == "ok" && passed(test, shown) { return .None }
+  if status == "ok" && passed(test, shown) {
+    if exit_code != 0 { return .Some("native runner exited ${exit_code} after reporting success") }
+    return .None
+  }
   .Some(details(obj, status, shown))
 }
 
 fn native_failure(exe: String, test: tc.TestCase) -> Option[String] / IO {
-  let (_, stdout, stderr) = match lc.run_executable_json(exe, true, .Some(test.tc_symbol), [], .None) {
+  let (exit_code, stdout, stderr) = match lc.run_executable_json(exe, true, .Some(test.tc_symbol), [], .None) {
     .Ok(v) => v, .Err(e) => return .Some(e)
   }
-  parse_native_outcome(test, stdout, stderr)
+  parse_native_outcome(test, exit_code, stdout, stderr)
 }
 
 fn show_case(rel: String, test: tc.TestCase, failure: Option[String]) -> Result[Int, String] / IO {
@@ -228,6 +231,9 @@ fn find_mod_unit(g: graph.Graph, mod_path: List[String]) -> Option[graph.ModUnit
 fn dispatch_native_cases(
   exe: String, items: List[(String, tc.TestCase)], jobs: Option[Int]
 ) -> Result[Int, String] / {IO, Mut} {
+  // The native executable exposes one KEEL_RT_ENTRY per runtime. A language
+  // recover block cannot isolate process exit, environment or native crashes.
+  // Each outcome belongs to one index, so a failed case never replays earlier cases.
   let workers = lc.resolve_jobs(jobs)
   if items.len > 1 && (workers > 1 || io.platform().0 == "windows") {
     let cmds = List[(String, List[String], List[(String, Option[String])])].build { out =>
@@ -246,8 +252,8 @@ fn dispatch_native_cases(
     let mut count = 0
     let mut i = 0
     while i < items.len {
-      let (_, stdout, stderr) = outcomes[i]
-      count = count + show_case(items[i].0, items[i].1, parse_native_outcome(items[i].1, stdout, stderr))?
+      let (exit_code, stdout, stderr) = outcomes[i]
+      count = count + show_case(items[i].0, items[i].1, parse_native_outcome(items[i].1, exit_code, stdout, stderr))?
       i = i + 1
     }
     return .Ok(count)
@@ -264,14 +270,14 @@ fn dispatch_native_cases(
 fn run_native_cached_single(
   ws: String, resolved: Option[rg.ResolvedGraph], p: String, rel: String, integration: Bool,
   filter: Option[String], debug: Bool, opt_reuse: Bool, jobs: Option[Int],
-  policy: bc.Policy, verify_cache: Bool, runtime: String
+  policy: bc.Policy, verify_cache: Bool, runtime: String, stamp: String
 ) -> Result[(Int, Int, Int), String] / {IO, Mut} {
   let g = match a.report(if integration { graph.load_test_integration(ws, p, .None, resolved) }
                          else { graph.load_test_unit(ws, p, .None, resolved) }) {
     .Ok(v) => v,
     .Err(e) => { io.println("FAIL ${rel}\n  ${text.split(e, 10)[0]}")?; return .Ok((0, 1, 0)) }
   }
-  let cg = match build.check_test_graph_cached(policy, jobs, g) {
+  let cg = match build.check_test_graph_cached(policy, jobs, g, stamp, .None) {
     .Ok(v) => v,
     .Err(e) => { io.println("FAIL ${rel}\n  ${text.split(e, 10)[0]}")?; return .Ok((0, 1, 0)) }
   }
@@ -300,7 +306,7 @@ fn run_native_cached_single(
   let staged = bc.create_staging_path(policy, "keel-test", suffix)?
   let exe = paths.resolve(io.current_dir()?, staged)
   defer { bc.remove_exe_with_sidecars(staged) }
-  match build.build_cached_test_graph(policy, verify_cache, debug, opt_reuse, jobs, runtime, exe, g, cg, .Some(selected[0].1.tc_symbol)) {
+  match build.build_cached_test_graph(policy, verify_cache, debug, opt_reuse, jobs, runtime, exe, g, cg, .Some(selected[0].1.tc_symbol), stamp, .None) {
     .Err(e) => { io.println("FAIL ${rel}\n  compilation failed\n  ${e}")?; return .Ok((0, selected.len, filt)) },
     .Ok(_) => unit
   }
@@ -311,10 +317,69 @@ fn run_native_cached_single(
 // Compile a homogeneous group (all unit OR all integration tests — never mixed)
 // into a single native binary and dispatch every selected test case in parallel.
 // Returns .None to trigger per-file fallback if unified loading/checking/compiling fails.
+// One marker per ordered input, even for files with zero cases. Only the
+// validated name, entry symbol and return convention are needed for dispatch.
+fn case_row(test: tc.TestCase) -> String / {} {
+  let tag = if test.tc_ret == tc.TestRet.TestUnit { "U" } else { "R" }
+  "${tag}\u{0000}${test.tc_local_name}\u{0000}${test.tc_symbol}"
+}
+
+// Reconstruct the ordered manifest from the loaded source. Inferred or aliased
+// returns need the normal signature check before dispatch.
+fn decode_cases(raw: String, files: List[(String, String)], g: graph.Graph,
+    mappings: List[(String, List[String])]) -> Option[List[(String, tc.TestCase)]] / Mut {
+  let items = MutList[(String, tc.TestCase)].new()
+  let rows = text.split(raw, 10)
+  let mut row = 0
+  let mut i = 0
+  while i < mappings.len {
+    if row >= rows.len || rows[row] != "@" { return .None }
+    row = row + 1
+    let mu = match find_mod_unit(g, mappings[i].1) { .Some(m) => m, .None => return .None }
+    let id = mu.mu_id
+    let mut j = 0
+    while j < mu.mu_ast.f_decls.len {
+      match mu.mu_ast.f_decls[j] {
+        .DFn(f) => {
+          let name = f.fn_sig.sig_name
+          if name.byte_len() >= 5 && name.bytes()[0..<5] == b"test_" {
+            let ret: tc.TestRet = match f.fn_sig.sig_ret {
+              .Some(.TNamed(names, args, _)) if names.len == 1 && names[0] == "Unit" && args.len == 0 => .TestUnit,
+              .Some(.TNamed(names, _, _)) if names.len == 1 && names[0] == "Result" => .TestResultUnitString,
+              _ => return .None
+            }
+            let sym = symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_path, name)
+            let test = tc.TestCase(name, sym, ret, f.fn_at)
+            if row >= rows.len || rows[row] != case_row(test) { return .None }
+            items.push((files[i].1, test))
+            row = row + 1
+          }
+        },
+        _ => unit
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if row != rows.len || items.len == 0 { return .None }
+  .Some(items.snapshot())
+}
+
+fn run_selected_cases(exe: String, cases: List[(String, tc.TestCase)], filter: Option[String],
+    jobs: Option[Int]) -> Result[(Int, Int, Int), String] / {IO, Mut} {
+  let items = List[(String, tc.TestCase)].build { out =>
+    cases.for_each(item => if a.contains("${item.0}::${item.1.tc_local_name}", a.value(filter, "")) {
+      out.push(item)
+    })
+  }
+  let passed = if items.len == 0 { 0 } else { dispatch_native_cases(exe, items, jobs)? }
+  .Ok((passed, items.len - passed, cases.len - items.len))
+}
+
 fn try_run_native_unified_group(
   ws: String, resolved: Option[rg.ResolvedGraph], files: List[(String, String)], integration: Bool,
   filter: Option[String], debug: Bool, opt_reuse: Bool, jobs: Option[Int],
-  policy: bc.Policy, verify_cache: Bool, runtime: String
+  policy: bc.Policy, verify_cache: Bool, runtime: String, stamp: String
 ) -> Result[Option[(Int, Int, Int)], String] / {IO, Mut} {
   let paths_only = files.map(p => p.0)
   let (g, mappings) = match a.report(
@@ -324,18 +389,54 @@ fn try_run_native_unified_group(
     .Ok(v) => v,
     .Err(_) => return .Ok(.None)
   }
-  let cg = match build.check_test_graph_cached(policy, jobs, g) {
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let key: Option[String] = match build.test_batch_key(policy, verify_cache, debug, opt_reuse, runtime, g, stamp, paths_only) {
+    .Ok(k) => k, .Err(_) => .None
+  }
+  match key {
+    .Some(k) => match bc.get_verified_bin_ref(policy, k, false) {
+      .Some(bin) => match bc.read_test_cases(policy, k) {
+        .Some(raw) => match decode_cases(raw, files, g, mappings) {
+          .Some(all_cases) => {
+            let selected = List[(String, tc.TestCase)].build { out =>
+              all_cases.for_each(item => if a.contains("${item.0}::${item.1.tc_local_name}", a.value(filter, "")) {
+                out.push(item)
+              })
+            }
+            if selected.len == 0 {
+              ignore(build.record_early_bin_hit())
+              return .Ok(.Some((0, 0, all_cases.len)))
+            }
+            let staged = bc.create_staging_path(policy, "keel-test-batch", suffix)?
+            let exe = paths.resolve(io.current_dir()?, staged)
+            defer { bc.remove_exe_with_sidecars(staged) }
+            if bc.install_cached_bin(bin, exe) {
+              ignore(build.record_early_bin_hit())
+              let passed = dispatch_native_cases(exe, selected, jobs)?
+              return .Ok(.Some((passed, selected.len - passed, all_cases.len - selected.len)))
+            }
+          },
+          .None => unit
+        },
+        .None => unit
+      },
+      .None => unit
+    },
+    .None => unit
+  }
+  let cg = match build.check_test_batch(policy, jobs, g, stamp, ws, integration, paths_only) {
     .Ok(v) => v,
     .Err(_) => return .Ok(.None)
   }
   let rel_by_path = Map[String, String].build { out =>
     files.for_each(p => ignore(out.insert(p.0, p.1)))
   }
-  let mut total_filtered = 0
-  let selected = MutList[(String, tc.TestCase)].new()
+  let discovered = MutList[(String, tc.TestCase)].new()
+  let rows = MutList[String].new()
   let mut mi = 0
   while mi < mappings.len {
     let (fpath, mpath) = mappings[mi]
+    rows.push("@")
     let rel = a.value(rel_by_path.get(fpath), path.basename(fpath))
     let mu = match find_mod_unit(g, mpath) {
       .Some(m) => m,
@@ -356,27 +457,30 @@ fn try_run_native_unified_group(
     let mut ci = 0
     while ci < cases.len {
       let test = cases[ci]
-      if a.contains("${rel}::${test.tc_local_name}", a.value(filter, "")) {
-        selected.push((rel, test))
-      } else {
-        total_filtered = total_filtered + 1
-      }
+      discovered.push((rel, test))
+      rows.push(case_row(test))
       ci = ci + 1
     }
     mi = mi + 1
   }
-  let items = selected.snapshot()
-  if items.len == 0 { return .Ok(.Some((0, 0, total_filtered))) }
-  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let items = discovered.snapshot()
+  if items.len == 0 { return .Ok(.Some((0, 0, 0))) }
+  // KEEL_RT_ENTRY selects the case at launch. Keep the default entry stable
+  // across filters, including a first invocation with a narrow filter.
+  let mut matched = false
+  items.for_each(item => if a.contains("${item.0}::${item.1.tc_local_name}", a.value(filter, "")) { matched = true })
+  if !matched {
+    return .Ok(.Some((0, 0, items.len)))
+  }
   let staged = bc.create_staging_path(policy, "keel-test-batch", suffix)?
   let exe = paths.resolve(io.current_dir()?, staged)
   defer { bc.remove_exe_with_sidecars(staged) }
-  match build.build_cached_test_graph(policy, verify_cache, debug, opt_reuse, jobs, runtime, exe, g, cg, .Some(items[0].1.tc_symbol)) {
+  match build.build_cached_test_graph(policy, verify_cache, debug, opt_reuse, jobs, runtime, exe, g, cg, .Some(items[0].1.tc_symbol), stamp, key) {
     .Err(_) => return .Ok(.None),
     .Ok(_) => unit
   }
-  let passed_n = dispatch_native_cases(exe, items, jobs)?
-  .Ok(.Some((passed_n, items.len - passed_n, total_filtered)))
+  match key { .Some(k) => bc.write_test_cases(policy, k, rows.snapshot().join("\n")), .None => unit }
+  .Ok(.Some(run_selected_cases(exe, items, filter, jobs)?))
 }
 
 pub fn run_tests_with_jobs(ws: String, resolved: Option[rg.ResolvedGraph], engine: String,
@@ -387,6 +491,7 @@ pub fn run_tests_with_jobs(ws: String, resolved: Option[rg.ResolvedGraph], engin
   let mut failed = 0
   let mut filtered = 0
   if engine != "--eval" && engine != "--wasm" {
+    let stamp = match policy { .CacheDisabled => "", _ => bc.compiler_stamp()? }
     let unit_files = MutList[(String, String)].new()
     let integ_files = MutList[(String, String)].new()
     let mut fi = 0
@@ -404,7 +509,7 @@ pub fn run_tests_with_jobs(ws: String, resolved: Option[rg.ResolvedGraph], engin
       gi = gi + 1
       if grp.len == 0 { continue }
       let handled: Option[(Int, Int, Int)] = if grp.len >= 2 {
-        try_run_native_unified_group(ws, resolved, grp, integration, filter, debug, opt_reuse, jobs, policy, verify_cache, runtime)?
+        try_run_native_unified_group(ws, resolved, grp, integration, filter, debug, opt_reuse, jobs, policy, verify_cache, runtime, stamp)?
       } else {
         .None
       }
@@ -418,7 +523,7 @@ pub fn run_tests_with_jobs(ws: String, resolved: Option[rg.ResolvedGraph], engin
           let mut j = 0
           while j < grp.len {
             let (p, rel) = grp[j]
-            let (ok_n, fail_n, filt_n) = run_native_cached_single(ws, resolved, p, rel, integration, filter, debug, opt_reuse, jobs, policy, verify_cache, runtime)?
+            let (ok_n, fail_n, filt_n) = run_native_cached_single(ws, resolved, p, rel, integration, filter, debug, opt_reuse, jobs, policy, verify_cache, runtime, stamp)?
             success = success + ok_n
             failed = failed + fail_n
             filtered = filtered + filt_n
