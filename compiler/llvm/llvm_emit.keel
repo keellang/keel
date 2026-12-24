@@ -11,6 +11,8 @@ import module llvm.llvm_unbox as unbox
 import module llvm.llvm_simd as simd
 import module llvm.llvm_reuse as reuse
 import module llvm.llvm_inline as inl
+import module llvm.llvm_const_tbl as ctbl
+import module llvm.llvm_fast_mut as fmut
 
 fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
   let mut n = initial
@@ -249,10 +251,25 @@ pub fn collect_func_spans(f: ir.Func, ctfe_reachable: Bool,
                           spans: MutMap[(String, Int, Int, Int, Int), Int]) -> Unit / Mut =
   collect_func_spans_with_fast(f, ctfe_reachable, false, Map[String, unbox.FastFnInfo].build { _ => unit }, spans)
 
+pub fn plan_fast_fns_with(funcs: List[ir.Func], ctfe: Set[String],
+                          const_lits: Map[String, ir.Literal],
+                          const_tbls: ctbl.ConstIntTables,
+                          schema_fields: Map[(String, String), Int]) -> Map[String, unbox.FastFnInfo] / Mut =
+  unbox.plan_fast_fns_with(funcs, ctfe, const_lits, const_tbls, schema_fields)
+
 pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
                      const_lits: Map[String, ir.Literal],
                      schema_fields: Map[(String, String), Int]) -> Map[String, unbox.FastFnInfo] / Mut =
   unbox.plan_fast_fns(funcs, ctfe, const_lits, schema_fields)
+
+pub fn emit_fast_companion_with(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+                                f: ir.Func, info: unbox.FastFnInfo,
+                                fast_fns: Map[String, unbox.FastFnInfo],
+                                const_lits: Map[String, ir.Literal],
+                                const_tbls: ctbl.ConstIntTables,
+                                dense_fns: Map[String, ctbl.DenseSelectPlan],
+                                schema_fields: Map[(String, String), Int]) -> Unit / Mut =
+  unbox.emit_fast_companion_with(out, cfg, f, info, fast_fns, const_lits, const_tbls, dense_fns, schema_fields, s => meta.intern_string(m, s))
 
 pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
                            f: ir.Func, info: unbox.FastFnInfo,
@@ -287,6 +304,7 @@ class Emitter(
   mut loc: String,
   ctfe_reachable: Bool,
   fast_fns: Map[String, unbox.FastFnInfo],
+  fast_mut_fns: Map[String, fmut.FastMutFnInfo],
   unbox_callees: Map[String, unbox.UnboxCalleeInfo],
   const_lits: Map[String, ir.Literal],
   reuse_sites: Map[(Int, Int), reuse.ReuseKind],
@@ -389,7 +407,17 @@ fn literal(e: Emitter, dst: Int, value: ir.Literal) -> Unit / Mut = match value 
   .LInt(n) => scalar(e, dst, abi.val_int, n),
   .LFloat(bits) => scalar(e, dst, abi.val_float, bits),
   .LRune(r) => scalar(e, dst, abi.val_rune, r),
-  .LString(s) => sync(e, "lit_str", dst, ", ptr ${meta.intern_string(e.m, s)}, i32 ${s.bytes().len}"),
+  .LString(s) => {
+    let use_immortal = !e.ctfe_reachable && match e.scope { .None => true, .Some(_) => false }
+    if use_immortal {
+      let sym = meta.intern_immortal_string(e.m, s)
+      let k = fresh(e)
+      e.body.push("  %kstr.pi.${k} = ptrtoint ptr ${sym} to i64${e.loc}\n")
+      scalar_word(e, dst, abi.val_obj, "%kstr.pi.${k}")
+    } else {
+      sync(e, "lit_str", dst, ", ptr ${meta.intern_string(e.m, s)}, i32 ${s.bytes().len}")
+    }
+  },
   .LBytes(b) => sync(e, "lit_bytes", dst, ", ptr ${meta.intern_bytes(e.m, b)}, i32 ${b.len}")
 }
 
@@ -649,12 +677,17 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
   locate(e, ins.at)
   let inline = inline_instr(e, ins)
   let fast_hit = unbox.is_fast_call(e.slot_types, e.ctfe_reachable, e.fast_fns, ins)
-  let unbox_call_hit: Option[unbox.UnboxCalleeInfo] = match fast_hit {
+  let fast_mut_hit: Option[fmut.FastMutFnInfo] = match fast_hit {
     .Some(_) => .None,
-    .None => unbox.is_unbox_sync_call(e.slot_types, e.ctfe_reachable, e.unbox_callees, ins)
+    .None => fmut.is_fast_mut_call(e.slot_types, e.ctfe_reachable, e.fast_mut_fns, ins)
   }
+  let unbox_call_hit: Option[unbox.UnboxCalleeInfo] = match (fast_hit, fast_mut_hit) {
+    (.None, .None) => unbox.is_unbox_sync_call(e.slot_types, e.ctfe_reachable, e.unbox_callees, ins),
+    _ => .None
+  }
+  let has_fast_mut = match fast_mut_hit { .Some(_) => true, .None => false }
   let has_unbox_call = match unbox_call_hit { .Some(_) => true, .None => false }
-  let skip_tick = !e.ctfe_reachable && (has_unbox_call || unbox.elide_tick_for(e.slot_types, e.local_cells, e.fast_fns, ins))
+  let skip_tick = !e.ctfe_reachable && (has_fast_mut || has_unbox_call || unbox.elide_tick_for(e.slot_types, e.local_cells, e.fast_fns, ins))
   let pre_span: Option[String] = if skip_tick { .None } else { .Some(tick(e, ins.at)) }
   if inline {
     emit_scalar_inline(e, ins, pre_span)
@@ -716,6 +749,51 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
       let slow_span = match pre_span { .Some(s) => s, .None => tick(e, ins.at) }
       call_resumable(e, bi, ii, "call_direct", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", slow_span)
       e.body.push("  br label %fc.join.${k}${e.loc}\nfc.join.${k}:\n")
+      return unit
+    },
+    _ => unit
+  }
+  match (ins.op, fast_mut_hit) {
+    (.CallDirect(name), .Some(minfo)) => {
+      let a = ins.args
+      let dst = ins.dst
+      let k = fresh(e)
+      let fn_id_op = id_operand(e, .RelocFn(name))
+      let call_sp = span_operand(e, ins.at)
+      let cret = fmut.mut_llvm_ty(minfo.ret_ty)
+      e.body.push("  %fm.allow.${k} = call i32 @keel_fast_call_ok(ptr %rt, ptr %frame, i32 ${minfo.max_depth})${e.loc}\n  %fm.go.${k} = icmp ne i32 %fm.allow.${k}, 0${e.loc}\n  br i1 %fm.go.${k}, label %fm.try.${k}, label %fm.slow.${k}${e.loc}\nfm.try.${k}:\n")
+      let arg_strs = List[String].build { out =>
+        out.push("ptr %rt")
+        out.push("ptr %frame")
+        out.push("i32 ${fn_id_op}")
+        out.push("i32 ${call_sp}")
+        let mut i = 0
+        while i < a.len {
+          let pty = minfo.param_tys[i]
+          if fmut.is_mut_ref_ty(pty) {
+            out.push("ptr ${extract_fast_ref_ptr(e, a[i])}")
+          } else {
+            out.push("${unbox.llvm_ty(pty)} ${unbox_from_slot(e, a[i], pty)}")
+          }
+          i = i + 1
+        }
+      }
+      e.body.push("  %fm.res.${k} = call fastcc { i32, ${cret} } @${minfo.symbol}(${arg_strs.join(", ")})${e.loc}\n  %fm.st.${k} = extractvalue { i32, ${cret} } %fm.res.${k}, 0${e.loc}\n  switch i32 %fm.st.${k}, label %fm.pan.${k} [ i32 0, label %fm.ok.${k} i32 1, label %fm.slow.${k} ]${e.loc}\nfm.pan.${k}:\n  ret i32 %fm.st.${k}${e.loc}\nfm.ok.${k}:\n")
+      if minfo.ret_ty == ir.IrTy.TUnit {
+        scalar(e, dst, abi.val_unit, 0)
+      } else {
+        e.body.push("  %fm.val.${k} = extractvalue { i32, ${cret} } %fm.res.${k}, 1${e.loc}\n")
+        if fmut.is_mut_ref_ty(minfo.ret_ty) {
+          e.body.push("  %fm.pi.${k} = ptrtoint ptr %fm.val.${k} to i64${e.loc}\n")
+          scalar_word(e, dst, abi.val_obj, "%fm.pi.${k}")
+        } else {
+          box_scalar_to_slot(e, dst, minfo.ret_ty, "%fm.val.${k}")
+        }
+      }
+      e.body.push("  br label %fm.join.${k}${e.loc}\nfm.slow.${k}:\n")
+      let slow_span = match pre_span { .Some(s) => s, .None => tick(e, ins.at) }
+      call_resumable(e, bi, ii, "call_direct", dst, ", i32 ${fn_id_op}${slots(e, a)}", slow_span)
+      e.body.push("  br label %fm.join.${k}${e.loc}\nfm.join.${k}:\n")
       return unit
     },
     _ => unit
@@ -989,7 +1067,7 @@ fn unbox_rt_resumable(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, Strin
 
 fn unbox_panic_call(e: Emitter, op: String, slot: Int, operands: String) -> Unit / Mut {
   let k = fresh(e)
-  e.body.push("  %prc.${k} = call i32 @keel_rt_${op}(ptr %rt, ptr %frame, i32 ${slot}${operands})\n  ret i32 %prc.${k}\n")
+  e.body.push("  %prc.${k} = call i32 @keel_rt_${op}(ptr %rt, ptr %frame, i32 ${slot}${operands}) cold\n  ret i32 %prc.${k}\n")
 }
 
 fn emit_unbox_lit(e: Emitter, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
@@ -1343,7 +1421,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
       let pc = match e.resume_pcs.get((bi, ii)) {
         .Some(p) => p, .None => panic("missing resume_pc for fastcc deopt CallDirect")
       }
-      e.body.push("  %ufc.rc.${k} = call i32 @keel_rt_call_direct(ptr %rt, ptr %frame, i32 ${dst}, i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}, i32 ${sp}, i32 ${pc})\n  %ufc.dok.${k} = icmp eq i32 %ufc.rc.${k}, 0\n  br i1 %ufc.dok.${k}, label %ufc.dcont.${k}, label %ufc.dbail.${k}\nufc.dbail.${k}:\n  br label %suspend_bail\nufc.dcont.${k}:\n")
+      e.body.push("  %ufc.rc.${k} = call i32 @keel_rt_call_direct(ptr %rt, ptr %frame, i32 ${dst}, i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}, i32 ${sp}, i32 ${pc}) cold\n  %ufc.dok.${k} = icmp eq i32 %ufc.rc.${k}, 0\n  br i1 %ufc.dok.${k}, label %ufc.dcont.${k}, label %ufc.dbail.${k}\nufc.dbail.${k}:\n  br label %suspend_bail\nufc.dcont.${k}:\n")
       bail_edges.push(("%ufc.rc.${k}", "ufc.dbail.${k}"))
       if unbox.is_fast_ref_param(info.ret_ty) {
         e.body.push("  br label %ufc.join.${k}\nufc.join.${k}:\n")
@@ -1357,6 +1435,81 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     _ => unit
   }
   inl.clear_verified_noms(e.inl)
+  match (ins.op, fmut.is_fast_mut_call(e.slot_types, false, e.fast_mut_fns, ins)) {
+    (.CallDirect(name), .Some(minfo)) => {
+      let a = ins.args
+      let dst = ins.dst
+      let k = fresh(e)
+      let fn_id_op = id_operand(e, .RelocFn(name))
+      let call_sp = span_operand(e, ins.at)
+      let cret = fmut.mut_llvm_ty(minfo.ret_ty)
+      let pc = match e.resume_pcs.get((bi, ii)) {
+        .Some(p) => p, .None => panic("missing resume_pc for fast_mut CallDirect")
+      }
+      let svals = List[String].build { out =>
+        let mut i = 0
+        while i < a.len {
+          let pty = minfo.param_tys[i]
+          if fmut.is_mut_ref_ty(pty) { out.push("") } else { out.push(unbox_read(e, regs, a[i], pty)) }
+          i = i + 1
+        }
+      }
+      e.body.push("  %ufm.allow.${k} = call i32 @keel_fast_call_ok(ptr %rt, ptr %frame, i32 ${minfo.max_depth})\n  %ufm.go.${k} = icmp ne i32 %ufm.allow.${k}, 0\n  br i1 %ufm.go.${k}, label %ufm.try.${k}, label %ufm.slow.${k}\nufm.try.${k}:\n")
+      let arg_strs = List[String].build { out =>
+        out.push("ptr %rt")
+        out.push("ptr %frame")
+        out.push("i32 ${fn_id_op}")
+        out.push("i32 ${call_sp}")
+        let mut i = 0
+        while i < a.len {
+          let pty = minfo.param_tys[i]
+          if fmut.is_mut_ref_ty(pty) {
+            out.push("ptr ${extract_fast_ref_ptr(e, a[i])}")
+          } else {
+            out.push("${unbox.llvm_ty(pty)} ${svals[i]}")
+          }
+          i = i + 1
+        }
+      }
+      e.body.push("  %ufm.res.${k} = call fastcc { i32, ${cret} } @${minfo.symbol}(${arg_strs.join(", ")})\n  %ufm.st.${k} = extractvalue { i32, ${cret} } %ufm.res.${k}, 0\n  switch i32 %ufm.st.${k}, label %ufm.pan.${k} [ i32 0, label %ufm.ok.${k} i32 1, label %ufm.slow.${k} ]\nufm.pan.${k}:\n  br label %suspend_bail\nufm.ok.${k}:\n")
+      bail_edges.push(("%ufm.st.${k}", "ufm.pan.${k}"))
+      let mut f_uval = ""
+      if minfo.ret_ty == ir.IrTy.TUnit {
+        if plan.used_slots.contains(dst) { scalar(e, dst, abi.val_unit, 0) }
+      } else {
+        e.body.push("  %ufm.fval.${k} = extractvalue { i32, ${cret} } %ufm.res.${k}, 1\n")
+        if fmut.is_mut_ref_ty(minfo.ret_ty) {
+          e.body.push("  %ufm.pi.${k} = ptrtoint ptr %ufm.fval.${k} to i64\n")
+          scalar_word(e, dst, abi.val_obj, "%ufm.pi.${k}")
+        } else {
+          f_uval = "%ufm.fval.${k}"
+        }
+      }
+      e.body.push("  br label %ufm.join.${k}\nufm.slow.${k}:\n")
+      let seen_a = MutSet[Int].new()
+      let mut si = 0
+      while si < a.len {
+        let pty = minfo.param_tys[si]
+        if !fmut.is_mut_ref_ty(pty) && !seen_a.contains(a[si]) {
+          ignore(seen_a.insert(a[si]))
+          box_scalar_to_slot(e, a[si], pty, svals[si])
+        }
+        si = si + 1
+      }
+      let slow_sp = tick(e, ins.at)
+      e.body.push("  %ufm.src.${k} = call i32 @keel_rt_call_direct(ptr %rt, ptr %frame, i32 ${dst}, i32 ${fn_id_op}${slots(e, a)}, i32 ${slow_sp}, i32 ${pc}) cold\n  %ufm.sok.${k} = icmp eq i32 %ufm.src.${k}, 0\n  br i1 %ufm.sok.${k}, label %ufm.scont.${k}, label %ufm.sbail.${k}\nufm.sbail.${k}:\n  br label %suspend_bail\nufm.scont.${k}:\n")
+      bail_edges.push(("%ufm.src.${k}", "ufm.sbail.${k}"))
+      if fmut.is_mut_scalar(minfo.ret_ty) {
+        let s_uval = unbox_from_slot(e, dst, minfo.ret_ty)
+        e.body.push("  br label %ufm.join.${k}\nufm.join.${k}:\n  %ufm.val.${k} = phi ${cret} [ ${f_uval}, %ufm.ok.${k} ], [ ${s_uval}, %ufm.scont.${k} ]\n")
+        unbox_bind(e, plan, regs, dst, minfo.ret_ty, "%ufm.val.${k}")
+      } else {
+        e.body.push("  br label %ufm.join.${k}\nufm.join.${k}:\n")
+      }
+      return unit
+    },
+    _ => unit
+  }
   match (ins.op, unbox.is_unbox_sync_call(e.slot_types, false, e.unbox_callees, ins)) {
     (.CallDirect(name), .Some(uci)) => {
       let a = ins.args
@@ -1673,10 +1826,11 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   }
 }
 
-pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
              resolver: Option[UnitResolver], ctfe_reachable: Bool,
              fast_fns: Map[String, unbox.FastFnInfo],
+             fast_mut_fns: Map[String, fmut.FastMutFnInfo],
              unbox_callees: Map[String, unbox.UnboxCalleeInfo],
              const_lits: Map[String, ir.Literal],
              reuse_plan: reuse.FuncReusePlan,
@@ -1696,6 +1850,11 @@ pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig,
     Map[(String, String), Int].build { _ => unit }
   } else {
     schema_fields
+  }
+  let eff_fast_mut = if ctfe_reachable || has_dbg {
+    fmut.empty_fast_mut_map()
+  } else {
+    fast_mut_fns
   }
   let eff_unbox_callees = if ctfe_reachable || has_dbg {
     Map[String, unbox.UnboxCalleeInfo].build { _ => unit }
@@ -1728,7 +1887,7 @@ pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig,
       let body = MutList[String].new()
       let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa)
       let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
-                      resolver, .None, "", false, fast_fns, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
+                      resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
       emit_unbox_blocks(e, f, plan, entry)
       let fn_out = MutList[String].new()
       fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1753,7 +1912,7 @@ pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig,
   let body = MutList[String].new()
   let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa)
   let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
-                  resolver, scope, "", ctfe_reachable, fast_fns, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
+                  resolver, scope, "", ctfe_reachable, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st)
   let spans = term_spans(f)
   let mut bi = 0
   while bi < f.blocks.len {
@@ -1823,7 +1982,7 @@ pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig,
       let ubody = MutList[String].new()
       let uinl = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, ubody, rspans, local_mutlists, use_tbaa)
       let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, ubody, 0,
-                       resolver, .None, "", false, fast_fns, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, uinl)
+                       resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, uinl)
       emit_unbox_blocks(ue, f, plan, entry)
       if ue.inl.used_reuse { used_reuse = true }
       let u_out = MutList[String].new()
@@ -1843,6 +2002,19 @@ pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig,
 
   (meta.FnMeta(id, f.name, entry.params, compute_slot_count(f), entry.pc), used_reuse)
 }
+
+pub fn emit_func_with_unbox_callees(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
+             id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
+             resolver: Option[UnitResolver], ctfe_reachable: Bool,
+             fast_fns: Map[String, unbox.FastFnInfo],
+             unbox_callees: Map[String, unbox.UnboxCalleeInfo],
+             const_lits: Map[String, ir.Literal],
+             reuse_plan: reuse.FuncReusePlan,
+             schema_kinds: Map[String, Int],
+             schema_fields: Map[(String, String), Int]) -> (meta.FnMeta, Bool) / Mut =
+  emit_func_with_fast_mut(out, cfg, m, id, f, dbg, resolver, ctfe_reachable, fast_fns,
+                          fmut.empty_fast_mut_map(), unbox_callees, const_lits, reuse_plan,
+                          schema_kinds, schema_fields)
 
 pub fn emit_func_with_schema_fields(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
@@ -1924,33 +2096,54 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
     .None => unbox.plan_scalar_const_lits(p),
     .Some(_) => Map[String, ir.Literal].build { _ => unit }
   }
+  let const_tbls = match dbg {
+    .None => ctbl.collect_const_int_tables(p),
+    .Some(_) => ctbl.empty_const_tables()
+  }
   let schema_fields = match dbg {
     .None => unbox.schema_fields_of(p.schemas),
     .Some(_) => Map[(String, String), Int].build { _ => unit }
   }
   let fast_fns = match dbg {
-    .None => plan_fast_fns(pfuncs, ctfe, const_lits, schema_fields),
+    .None => plan_fast_fns_with(pfuncs, ctfe, const_lits, const_tbls, schema_fields),
     .Some(_) => Map[String, unbox.FastFnInfo].build { _ => unit }
+  }
+  let skinds = schema_obj_kinds(p.schemas)
+  let fast_mut_fns = match dbg {
+    .None => fmut.plan_fast_mut_fns(pfuncs, ctfe, fast_fns, const_lits, skinds, schema_fields),
+    .Some(_) => fmut.empty_fast_mut_map()
   }
   let unbox_callees = match dbg {
     .None => unbox.plan_unbox_callees(pfuncs, ctfe, fast_fns, const_lits, .None, compute_slot_count),
     .Some(_) => Map[String, unbox.UnboxCalleeInfo].build { _ => unit }
   }
+  let dense_fns = Map[String, ctbl.DenseSelectPlan].build { dm =>
+    pfuncs.for_each(f => if fast_fns.contains(f.name) {
+      match ctbl.detect_dense_scalar_select(f) { .Some(ds) => ignore(dm.insert(f.name, ds)), .None => unit }
+    })
+  }
   pfuncs.for_each(f => match fast_fns.get(f.name) {
-    .Some(info) => emit_fast_companion(code, cfg, m, f, info, fast_fns, const_lits, schema_fields),
+    .Some(info) => emit_fast_companion_with(code, cfg, m, f, info, fast_fns, const_lits, const_tbls, dense_fns, schema_fields),
     .None => unit
   })
-  let skinds = schema_obj_kinds(p.schemas)
+  pfuncs.for_each(f => match fast_mut_fns.get(f.name) {
+    .Some(minfo) => fmut.emit_fast_mut_companion(
+      code, cfg, m, f, minfo, fast_fns, const_lits, skinds, schema_fields, .None, .None
+    ),
+    .None => unit
+  })
   let mut any_reuse = false
   pfuncs.for_each(f => {
     let rplan = if opt_reuse { reuse.analyze_func(p.schemas, f) } else { reuse.empty_plan() }
-    let (fm, used_r) = emit_func_with_unbox_callees(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, unbox_callees, const_lits, rplan, skinds, schema_fields)
+    let (fm, used_r) = emit_func_with_fast_mut(code, cfg, m, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, const_lits, rplan, skinds, schema_fields)
     if used_r { any_reuse = true }
     fns.push(fm)
   })
   let header = MutList[String].new()
   abi.emit_header_with_options(header, cfg, needs_scalar_intrinsics_funcs(pfuncs), any_reuse)
   meta.emit_globals_with(header, m, p, fns.snapshot(), cfg, mode, .None)
+  ctbl.emit_const_int_globals(header, const_tbls, .None)
+  ctbl.emit_immortal_string_globals(header, cfg, meta.immortal_string_entries(m))
   match dbg { .Some(d) => dwarf.emit_metadata(code, d), .None => abi.emit_tbaa_metadata(code) }
   let hdr_parts = header.snapshot()
   let code_parts = code.snapshot()

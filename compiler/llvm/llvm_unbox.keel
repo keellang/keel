@@ -5,6 +5,7 @@ import module ir.ir
 import module ir.ir_rules as r
 import module llvm.llvm_abi as abi
 import module llvm.llvm_simd as simd
+import module llvm.llvm_const_tbl as ctbl
 
 pub record FastFnInfo(
   symbol: String,
@@ -48,7 +49,7 @@ pub record UnboxPlan(
 
 const max_fast_dag_depth: Int = 16
 const max_fast_rec_depth: Int = 128
-const alwaysinline_ir_limit: Int = 40
+const alwaysinline_ir_limit: Int = 90
 
 pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 &&
@@ -638,6 +639,7 @@ pub fn elide_tick_for(st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
                       fast_fns: Map[String, FastFnInfo], ins: ir.Instr) -> Bool / {} = match ins.op {
   .Lit(value) => match value {
     .LUnit => true, .LBool(_) => true, .LInt(_) => true, .LFloat(_) => true, .LRune(_) => true,
+    .LString(_) => true,
     _ => false
   },
   .ConstGet(_) => true,
@@ -849,6 +851,15 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
             .None => unit
           }
         },
+        .BuilderOp("push_string") if ins.args.len == 2 && slot_is_in(st, ins.args[0], .TScopedMut(.TBytes)) => {
+          match show_arg.get(ins.args[1]) {
+            .Some(orig_v) if slot_is_in(st, orig_v, .TInt) => {
+              ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("push_int_str"), [ins.args[0], orig_v], ins.at)
+              changed = true
+            },
+            _ => unit
+          }
+        },
         .FieldGet("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => match runes_src.get(ins.args[0]) {
           .Some(s0) => {
             ins = ir.Instr(ins.dst, ins.ty, .StringOp("rune_len"), [s0], ins.at)
@@ -958,32 +969,50 @@ fn fast_ref_read_ok(st: Map[Int, ir.IrTy], schema_fields: Map[(String, String), 
   _ => false
 }
 
+fn fast_const_tbl_op_ok(ctplan: ctbl.ConstTablePlan, st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .ConstGet(_) => ctplan.tbl1_ssas.contains(ins.dst) || ctplan.tbl2_ssas.contains(ins.dst),
+  .Index => ins.args.len == 2 && slot_is_in(st, ins.args[1], .TInt) &&
+    ((ctplan.tbl1_ssas.contains(ins.args[0]) && ins.ty == ir.IrTy.TInt) ||
+     (ctplan.tbl2_ssas.contains(ins.args[0]) && ctplan.row_ssas.contains(ins.dst)) ||
+     (ctplan.row_ssas.contains(ins.args[0]) && ins.ty == ir.IrTy.TInt)),
+  .FieldGet("len") => ins.args.len == 1 && ins.ty == ir.IrTy.TInt &&
+    (ctplan.tbl1_ssas.contains(ins.args[0]) || ctplan.tbl2_ssas.contains(ins.args[0]) ||
+     ctplan.row_ssas.contains(ins.args[0])),
+  .CollectionOp("len") => ins.args.len == 1 && ins.ty == ir.IrTy.TInt &&
+    (ctplan.tbl1_ssas.contains(ins.args[0]) || ctplan.tbl2_ssas.contains(ins.args[0]) ||
+     ctplan.row_ssas.contains(ins.args[0])),
+  _ => false
+}
+
 fn fast_candidate(f: ir.Func, st: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy],
                   ctfe: Set[String], unit_names: Set[String],
                   const_lits: Map[String, ir.Literal],
-                  schema_fields: Map[(String, String), Int]) -> Bool / {} {
+                  const_tbls: ctbl.ConstIntTables,
+                  schema_fields: Map[(String, String), Int]) -> Bool / Mut {
   if ctfe.contains(f.name) || !is_pure_fn(f) { return false }
   if !is_fast_param(f.ret) { return false }
   let mut p_ok = true
   f.params.for_each(p => if !is_fast_param(p) { p_ok = false })
   if !p_ok { return false }
+  let ctplan = ctbl.analyze_const_table_accesses(f, st, const_tbls)
   let mut ok = true
   f.blocks.for_each(b => {
-    b.params.for_each(p => if !is_fast_param(p.1) { ok = false })
+    b.params.for_each(p => if !(is_fast_param(p.1) || p.1 == ir.IrTy.TUnit) { ok = false })
     b.code.for_each(ins => match ins.op {
       .Lit(v) => match v {
         .LInt(_) => unit, .LFloat(_) => unit, .LBool(_) => unit, .LRune(_) => unit, .LUnit => unit,
         _ => ok = false
       },
-      .ConstGet(cname) => if !const_lits.contains(cname) || !is_fast_scalar(ins.ty) { ok = false },
+      .ConstGet(cname) => if !((const_lits.contains(cname) && is_fast_scalar(ins.ty)) ||
+                               fast_const_tbl_op_ok(ctplan, st, ins)) { ok = false },
       .Unary(_) => if !unbox_unary_ok(st, ins) { ok = false },
       .Binary(_) => if !unbox_binary_ok(st, ins) { ok = false },
       .IntOp(_) => if !unbox_int_op_ok(st, ins) { ok = false },
       .SimdOp(_) => if !simd.unbox_simd_op_ok(st, ins, false) { ok = false },
       .StringOp(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
-      .CollectionOp(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
-      .Index => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
-      .FieldGet(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
+      .CollectionOp(_) => if !(fast_ref_read_ok(st, schema_fields, ins) || fast_const_tbl_op_ok(ctplan, st, ins)) { ok = false },
+      .Index => if !(fast_ref_read_ok(st, schema_fields, ins) || fast_const_tbl_op_ok(ctplan, st, ins)) { ok = false },
+      .FieldGet(_) => if !(fast_ref_read_ok(st, schema_fields, ins) || fast_const_tbl_op_ok(ctplan, st, ins)) { ok = false },
       .TupleGet(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .TagIs(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
       .Payload(_) => if !fast_ref_read_ok(st, schema_fields, ins) { ok = false },
@@ -1093,9 +1122,10 @@ fn func_ir_size(f: ir.Func) -> Int / {} {
   n
 }
 
-pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
-                     const_lits: Map[String, ir.Literal],
-                     schema_fields: Map[(String, String), Int]) -> Map[String, FastFnInfo] / Mut {
+pub fn plan_fast_fns_with(funcs: List[ir.Func], ctfe: Set[String],
+                          const_lits: Map[String, ir.Literal],
+                          const_tbls: ctbl.ConstIntTables,
+                          schema_fields: Map[(String, String), Int]) -> Map[String, FastFnInfo] / Mut {
   let unit_names = Set[String].build { out => funcs.for_each(f => ignore(out.insert(f.name))) }
   let cand = MutSet[String].new()
   let st_by_name = MutMap[String, Map[Int, ir.IrTy]].new()
@@ -1104,7 +1134,7 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
     let f = funcs[idx]
     let st = slot_types(f)
     let cells = non_escaping_scalar_cells(f, st)
-    if fast_candidate(f, st, cells, ctfe, unit_names, const_lits, schema_fields) {
+    if fast_candidate(f, st, cells, ctfe, unit_names, const_lits, const_tbls, schema_fields) {
       ignore(cand.insert(f.name))
       ignore(st_by_name.insert(f.name, st))
     }
@@ -1153,10 +1183,11 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
         if all_callees_ok && max_child_dag + 1 <= max_fast_dag_depth {
           let dag_depth = max_child_dag + 1
           let stack_depth = max_child_stack + (if is_self_rec { max_fast_rec_depth } else { 1 })
-          let allocates = func_own_allocates(f) || child_alloc
-          let can_deopt = allocates || is_fast_ref_param(f.ret) || fast_can_deopt(f, st, const_lits, verified_info, is_self_rec)
-          let ir_sz = func_ir_size(f)
-          let has_loop = func_has_loop(f)
+          let is_dense = match ctbl.detect_dense_scalar_select(f) { .Some(_) => true, .None => false }
+          let allocates = if is_dense { false } else { func_own_allocates(f) || child_alloc }
+          let can_deopt = if is_dense { false } else { allocates || is_fast_ref_param(f.ret) || fast_can_deopt(f, st, const_lits, verified_info, is_self_rec) }
+          let ir_sz = if is_dense { 16 } else { func_ir_size(f) }
+          let has_loop = if is_dense { false } else { func_has_loop(f) }
           ignore(verified_dag.insert(f.name, dag_depth))
           ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, ir_sz, has_loop, is_self_rec, allocates)))
           progress = true
@@ -1177,6 +1208,11 @@ pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
     }
   }
 }
+
+pub fn plan_fast_fns(funcs: List[ir.Func], ctfe: Set[String],
+                     const_lits: Map[String, ir.Literal],
+                     schema_fields: Map[(String, String), Int]) -> Map[String, FastFnInfo] / Mut =
+  plan_fast_fns_with(funcs, ctfe, const_lits, ctbl.empty_const_tables(), schema_fields)
 
 fn collect_cross_block_slots(f: ir.Func, st: Map[Int, ir.IrTy],
                              unbox_suspends: Set[(Int, Int)],
@@ -1697,15 +1733,27 @@ fn emit_fast_nursery_alloc(c: FastCtx, kind: Int, aligned_size: Int) -> String /
   "%fnal.c.${k}"
 }
 
-pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Func, info: FastFnInfo,
-                           fast_fns: Map[String, FastFnInfo],
-                           const_lits: Map[String, ir.Literal],
-                           schema_fields: Map[(String, String), Int],
-                           intern_str: fn(String) -> String / Mut) -> Unit / Mut {
+pub fn emit_fast_companion_with(out: MutList[String], cfg: abi.TargetConfig, f: ir.Func, info: FastFnInfo,
+                                fast_fns: Map[String, FastFnInfo],
+                                const_lits: Map[String, ir.Literal],
+                                const_tbls: ctbl.ConstIntTables,
+                                dense_fns: Map[String, ctbl.DenseSelectPlan],
+                                schema_fields: Map[(String, String), Int],
+                                intern_str: fn(String) -> String / Mut) -> Unit / Mut {
+  match ctbl.detect_dense_scalar_select(f) {
+    .Some(ds) => {
+      ctbl.emit_dense_scalar_select(out, info.symbol, f.params.len, ds)
+      return unit
+    },
+    .None => unit
+  }
   let blks = Map[Int, List[(Int, ir.IrTy)]].build { m =>
     f.blocks.for_each(b => ignore(m.insert(b.label, b.params)))
   }
   let st = slot_types(f)
+  let ctplan = ctbl.analyze_const_table_accesses(f, st, const_tbls)
+  let u64plan = ctbl.detect_u64_le_loads(f, st)
+  let cdplan = ctbl.analyze_caller_dense_selects(f, dense_fns)
   let local_cells = non_escaping_scalar_cells(f, st)
   let empty_susp = Set[(Int, Int)].build { _ => unit }
   let alloc_slots = collect_cross_block_slots(f, st, empty_susp, true)
@@ -1734,6 +1782,9 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
   local_cells.entries().for_each(p => {
     body.push("  %fc_cell.${p.0} = alloca ${llvm_ty(p.1)}, align ${llvm_align(p.1)}\n")
   })
+  cdplan.tables.for_each(p => {
+    body.push("  %ds.tbl.${p.0} = alloca [${p.1} x i64], align 8\n")
+  })
   if info.is_self_rec {
     body.push("  %fd.ok = icmp ult i32 %fdepth, ${max_fast_rec_depth}\n  br i1 %fd.ok, label %fd.go, label %fd.deopt\nfd.deopt:\n${fast_deopt_ret(c)}fd.go:\n")
   }
@@ -1749,15 +1800,71 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
     let regs = MutMap[Int, String].new()
     let cell_regs = MutMap[Int, String].new()
     let known_ints = MutMap[Int, Int].new()
-    b.code.for_each(ins => {
+    let emit_cd_inits: fn(Int) -> Unit / Mut = at_idx => {
+      match cdplan.inits.get((b.label, at_idx)) {
+        .Some(inits) => inits.for_each(ci => {
+          let mut j = 0
+          while j < ci.vals.len {
+            let vop = match ci.vals[j] {
+              .DsvLit(n) => "${n}",
+              .DsvParam(pi) => fast_read(c, regs, ci.arg_slots[pi], .TInt)
+            }
+            let dk = fast_fresh(c)
+            body.push("  %dsi.p.${dk} = getelementptr inbounds [${ci.arr_len} x i64], ptr %ds.tbl.${ci.gid}, i64 0, i64 ${j}\n  store i64 ${vop}, ptr %dsi.p.${dk}, align 8\n")
+            j = j + 1
+          }
+        }),
+        .None => unit
+      }
+    }
+    emit_cd_inits(-1)
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
       let dst = ins.dst
       let a = ins.args
       record_known_int(known_ints, const_lits, ins)
-      match ins.op {
+      match cdplan.sites.get((b.label, ii)) {
+        .Some(cs) => {
+          let iv = fast_read(c, regs, cs.idx_slot, .TInt)
+          let dk = fast_fresh(c)
+          body.push("  %dsh.in.${dk} = icmp ult i64 ${iv}, ${cs.n_cases}\n  %dsh.cl.${dk} = select i1 %dsh.in.${dk}, i64 ${iv}, i64 ${cs.n_cases}\n  %dsh.lp.${dk} = getelementptr inbounds [${cs.arr_len} x i64], ptr %ds.tbl.${cs.gid}, i64 0, i64 %dsh.cl.${dk}\n  %dsh.v.${dk} = load i64, ptr %dsh.lp.${dk}, align 8\n")
+          fast_bind(c, regs, dst, .TInt, "%dsh.v.${dk}")
+        },
+        .None => if u64plan.skip_dsts.contains(dst) {
+        unit
+      } else {
+      match u64plan.loads.get(dst) {
+        .Some(ul) => {
+          let obj = fast_read(c, regs, ul.bytes_slot, .TBytes)
+          let off = fast_read(c, regs, ul.off_slot, .TInt)
+          emit_fast_kind_guard(c, obj, abi.obj_bytes)
+          let k = fast_fresh(c)
+          body.push("  %fu8lp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 3\n  %fu8l.${k} = load ${sz_ty}, ptr %fu8lp.${k}, align ${ptr_align}\n")
+          let len64 = if cfg.ptr_bits == 64 { "%fu8l.${k}" } else {
+            body.push("  %fu8l64.${k} = zext i32 %fu8l.${k} to i64\n")
+            "%fu8l64.${k}"
+          }
+          body.push("  %fu8l8.${k} = icmp sge i64 ${len64}, 8\n  %fu8ge.${k} = icmp sge i64 ${off}, 0\n  %fu8mx.${k} = sub i64 ${len64}, 8\n  %fu8le.${k} = icmp ule i64 ${off}, %fu8mx.${k}\n  %fu8a1.${k} = and i1 %fu8l8.${k}, %fu8ge.${k}\n  %fu8ok.${k} = and i1 %fu8a1.${k}, %fu8le.${k}\n  br i1 %fu8ok.${k}, label %fu8buf.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fu8buf.${k}:\n")
+          body.push("  %fu8bp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 1\n  %fu8b.${k} = load ptr, ptr %fu8bp.${k}, align ${ptr_align}\n  %fu8nn.${k} = icmp ne ptr %fu8b.${k}, null\n  br i1 %fu8nn.${k}, label %fu8ld.${k}, label %fdeopt2.${k}\nfdeopt2.${k}:\n${fast_deopt_ret(c)}fu8ld.${k}:\n")
+          body.push("  %fu8sp.${k} = getelementptr inbounds %KeelObjBytes, ptr ${obj}, i32 0, i32 2\n  %fu8st.${k} = load ${sz_ty}, ptr %fu8sp.${k}, align ${ptr_align}\n")
+          let off_sz = if cfg.ptr_bits == 64 { off } else {
+            body.push("  %fu8o32.${k} = trunc i64 ${off} to i32\n")
+            "%fu8o32.${k}"
+          }
+          body.push("  %fu8pos.${k} = add ${sz_ty} %fu8st.${k}, ${off_sz}\n  %fu8dp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %fu8b.${k}, i32 0, i32 2, ${sz_ty} %fu8pos.${k}\n")
+          let loaded = ctbl.emit_u64_le_bytes_load(body, k, sz_ty, "%fu8dp.${k}")
+          fast_bind(c, regs, dst, .TInt, loaded)
+        },
+        .None => match ins.op {
         .Lit(v) => emit_fast_lit(c, regs, dst, v),
-        .ConstGet(cname) => match const_lits.get(cname) {
-          .Some(v) => emit_fast_lit(c, regs, dst, v),
-          .None => panic("unexpected non-literal ConstGet in fast companion")
+        .ConstGet(cname) => if ctplan.tbl1_ssas.contains(dst) || ctplan.tbl2_ssas.contains(dst) {
+          unit
+        } else {
+          match const_lits.get(cname) {
+            .Some(v) => emit_fast_lit(c, regs, dst, v),
+            .None => panic("unexpected non-literal ConstGet in fast companion")
+          }
         },
         .CellNew => {
           let et = match local_cells.get(dst) { .Some(t) => t, .None => panic("missing local cell") }
@@ -1948,15 +2055,26 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
           fast_bind(c, regs, dst, .TInt, len64)
         },
         .CollectionOp("len") => {
-          let obj = fast_read(c, regs, a[0], match st.get(a[0]) { .Some(t) => t, .None => .TList(.TInt) })
-          emit_fast_kind_guard(c, obj, abi.obj_list)
-          let k = fast_fresh(c)
-          body.push("  %fllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %fll.${k} = load ${sz_ty}, ptr %fllp.${k}, align ${ptr_align}\n")
-          let len64 = if cfg.ptr_bits == 64 { "%fll.${k}" } else {
-            body.push("  %fll64.${k} = zext i32 %fll.${k} to i64\n")
-            "%fll64.${k}"
+          match ctplan.tbl1_ssas.get(a[0]) {
+            .Some((_, n)) => fast_bind(c, regs, dst, .TInt, "${n}"),
+            .None => match ctplan.tbl2_ssas.get(a[0]) {
+              .Some((_, r, _)) => fast_bind(c, regs, dst, .TInt, "${r}"),
+              .None => match ctplan.row_ssas.get(a[0]) {
+                .Some((_, _, cols)) => fast_bind(c, regs, dst, .TInt, "${cols}"),
+                .None => {
+                  let obj = fast_read(c, regs, a[0], match st.get(a[0]) { .Some(t) => t, .None => .TList(.TInt) })
+                  emit_fast_kind_guard(c, obj, abi.obj_list)
+                  let k = fast_fresh(c)
+                  body.push("  %fllp.${k} = getelementptr inbounds %KeelObjList, ptr ${obj}, i32 0, i32 1\n  %fll.${k} = load ${sz_ty}, ptr %fllp.${k}, align ${ptr_align}\n")
+                  let len64 = if cfg.ptr_bits == 64 { "%fll.${k}" } else {
+                    body.push("  %fll64.${k} = zext i32 %fll.${k} to i64\n")
+                    "%fll64.${k}"
+                  }
+                  fast_bind(c, regs, dst, .TInt, len64)
+                }
+              }
+            }
           }
-          fast_bind(c, regs, dst, .TInt, len64)
         },
         .StringOp("byte_at") => {
           let obj = fast_read(c, regs, a[0], .TBytes)
@@ -1979,9 +2097,29 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
           fast_bind(c, regs, dst, .TInt, "%fb64.${k}")
         },
         .Index => {
+          let idx = fast_read(c, regs, a[1], .TInt)
+          match ctplan.tbl1_ssas.get(a[0]) {
+            .Some((cid, n)) => {
+              let k = fast_fresh(c)
+              body.push("  %fct.ok.${k} = icmp ult i64 ${idx}, ${n}\n  br i1 %fct.ok.${k}, label %fct.ld.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fct.ld.${k}:\n  %fct.p.${k} = getelementptr inbounds [${n} x i64], ptr @.ctbl1.${cid}, i64 0, i64 ${idx}\n  %fct.v.${k} = load i64, ptr %fct.p.${k}, align 8\n")
+              fast_bind(c, regs, dst, .TInt, "%fct.v.${k}")
+            },
+            .None => match ctplan.tbl2_ssas.get(a[0]) {
+              .Some((cid, rows, cols)) => {
+                let k = fast_fresh(c)
+                body.push("  %fct.ok.${k} = icmp ult i64 ${idx}, ${rows}\n  br i1 %fct.ok.${k}, label %fct.ld.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fct.ld.${k}:\n  %fct.rp.${k} = getelementptr inbounds [${rows} x [${cols} x i64]], ptr @.ctbl2.${cid}, i64 0, i64 ${idx}\n")
+                fast_bind(c, regs, dst, ins.ty, "%fct.rp.${k}")
+              },
+              .None => match ctplan.row_ssas.get(a[0]) {
+                .Some((_, _, cols)) => {
+                  let rptr = fast_read(c, regs, a[0], .TList(.TInt))
+                  let k = fast_fresh(c)
+                  body.push("  %fct.ok.${k} = icmp ult i64 ${idx}, ${cols}\n  br i1 %fct.ok.${k}, label %fct.ld.${k}, label %fdeopt.${k}\nfdeopt.${k}:\n${fast_deopt_ret(c)}fct.ld.${k}:\n  %fct.p.${k} = getelementptr inbounds [${cols} x i64], ptr ${rptr}, i64 0, i64 ${idx}\n  %fct.v.${k} = load i64, ptr %fct.p.${k}, align 8\n")
+                  fast_bind(c, regs, dst, .TInt, "%fct.v.${k}")
+                },
+                .None => {
           let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing index recv type") }
           let obj = fast_read(c, regs, a[0], recv_ty)
-          let idx = fast_read(c, regs, a[1], .TInt)
           if recv_ty == ir.IrTy.TBytes {
             emit_fast_kind_guard(c, obj, abi.obj_bytes)
             let k = fast_fresh(c)
@@ -2024,11 +2162,23 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               fast_bind(c, regs, dst, .TInt, "%flw.${k}")
             }
           }
+                }
+              }
+            }
+          }
         },
         .FieldGet(field) => {
+          if field == "len" {
+            match ctplan.tbl1_ssas.get(a[0]) {
+              .Some((_, n)) => { fast_bind(c, regs, dst, .TInt, "${n}"); unit },
+              .None => match ctplan.tbl2_ssas.get(a[0]) {
+                .Some((_, r, _)) => { fast_bind(c, regs, dst, .TInt, "${r}"); unit },
+                .None => match ctplan.row_ssas.get(a[0]) {
+                  .Some((_, _, cols)) => { fast_bind(c, regs, dst, .TInt, "${cols}"); unit },
+                  .None => {
           let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing field recv type") }
           match recv_ty {
-            .TBytes if field == "len" => {
+            .TBytes => {
               let obj = fast_read(c, regs, a[0], .TBytes)
               emit_fast_kind_guard(c, obj, abi.obj_bytes)
               let k = fast_fresh(c)
@@ -2039,7 +2189,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               }
               fast_bind(c, regs, dst, .TInt, len64)
             },
-            .TList(_) if field == "len" => {
+            .TList(_) => {
               let obj = fast_read(c, regs, a[0], recv_ty)
               emit_fast_kind_guard(c, obj, abi.obj_list)
               let k = fast_fresh(c)
@@ -2050,6 +2200,15 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               }
               fast_bind(c, regs, dst, .TInt, len64)
             },
+            _ => panic("expected bytes/list for len")
+          }
+                  }
+                }
+              }
+            }
+          } else {
+          let recv_ty = match st.get(a[0]) { .Some(t) => t, .None => panic("missing field recv type") }
+          match recv_ty {
             .TNominal(sname, _) => {
               let fidx = match schema_fields.get((sname, field)) { .Some(i) => i, .None => panic("missing schema field") }
               let obj = fast_read(c, regs, a[0], recv_ty)
@@ -2083,6 +2242,7 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
               }
             },
             _ => panic("expected nominal")
+          }
           }
         },
         .TupleGet(idx) => {
@@ -2220,7 +2380,12 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
         },
         _ => panic("unexpected op in fast companion")
       }
-    })
+      }
+      }
+      }
+      emit_cd_inits(ii)
+      ii = ii + 1
+    }
     match b.term {
       .Goto(edge) => emit_fast_edge(c, regs, edge),
       .Branch(v, yes, no) => {
@@ -2264,3 +2429,11 @@ pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Fu
   body.push("}\n\n")
   out.push(body.snapshot().join(""))
 }
+
+pub fn emit_fast_companion(out: MutList[String], cfg: abi.TargetConfig, f: ir.Func, info: FastFnInfo,
+                           fast_fns: Map[String, FastFnInfo],
+                           const_lits: Map[String, ir.Literal],
+                           schema_fields: Map[(String, String), Int],
+                           intern_str: fn(String) -> String / Mut) -> Unit / Mut =
+  emit_fast_companion_with(out, cfg, f, info, fast_fns, const_lits, ctbl.empty_const_tables(),
+                           Map[String, ctbl.DenseSelectPlan].build { _ => unit }, schema_fields, intern_str)

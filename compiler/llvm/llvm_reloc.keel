@@ -10,6 +10,8 @@ import module llvm.llvm_meta as meta
 import module llvm.llvm_debug as dwarf
 import module llvm.llvm_unbox as unbox
 import module llvm.llvm_reuse as reuse
+import module llvm.llvm_const_tbl as ctbl
+import module llvm.llvm_fast_mut as fmut
 import module support.blake256
 import module support.diag
 
@@ -23,7 +25,8 @@ pub record LazySplitPlan(lsp_units: List[LazyUnit], lsp_glue_ll: String,
                          lsp_debug: Bool, lsp_opt_reuse: Bool, lsp_mode: meta.Mode,
                          lsp_symbols: Map[String, String], lsp_ctfe: Set[String],
                          lsp_schemas: List[(String, ir.Schema)],
-                         lsp_const_lits: Map[String, ir.Literal])
+                         lsp_const_lits: Map[String, ir.Literal],
+                         lsp_const_tbls: ctbl.ConstIntTables)
 
 fn owner_key(owner: link.Owner) -> String / {} = match owner {
   .OwnerPrelude => "prelude",
@@ -117,7 +120,8 @@ fn const_lit_sig(lit: ir.Literal) -> String / {} = match lit {
   _ => panic("unexpected non-scalar literal in unit_ctfe_sig")
 }
 
-fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String], const_lits: Map[String, ir.Literal]) -> String / Mut {
+fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String], const_lits: Map[String, ir.Literal],
+                 const_tbls: ctbl.ConstIntTables) -> String / Mut {
   let hits = List[String].build { out =>
     funcs.for_each(f => if ctfe.contains(f.name) { out.push(f.name) })
   }
@@ -137,24 +141,28 @@ fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String], const_lits: Map[String
       }))
     }
   })
-  let base = "unbox-ssa-v3+inline-containers-v1+inline-fields-v1+frame-variant-mut-unbox-v1+inline-push-v1+selfrec-fastcc-v1+wave3-sync-call-v1+fastcc-alloc-peephole-v1+simd-unbox-v1+abi-v2+wave4-ticks-local-mutlist-gc-retry-v1"
+  let base = "unbox-ssa-v3+inline-containers-v1+inline-fields-v1+frame-variant-mut-unbox-v1+inline-push-v1+selfrec-fastcc-v1+wave3-sync-call-v1+fastcc-alloc-peephole-v1+simd-unbox-v1+abi-v2+wave4-ticks-local-mutlist-gc-retry-v1+wave5-consttbl-densesel-u64le-kstr-fastmut-v3"
   let with_ctfe = if hits.len == 0 { base } else { "${base}:ctfe:${blake256.hash_string(hits.join("\u{0000}"))}" }
-  if c_hits.len == 0 { with_ctfe } else { "${with_ctfe}:cl:${blake256.hash_string(c_hits.snapshot().join("\u{0000}"))}" }
+  let with_cl = if c_hits.len == 0 { with_ctfe } else { "${with_ctfe}:cl:${blake256.hash_string(c_hits.snapshot().join("\u{0000}"))}" }
+  let tbl_sig = ctbl.const_table_sig_for_funcs(funcs, ctfe, const_tbls)
+  if tbl_sig == "" { with_cl } else { "${with_cl}:ct:${blake256.hash_string(tbl_sig)}" }
 }
 
 fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[ir.Func],
                   ctfe: Set[String], const_lits: Map[String, ir.Literal],
+                  const_tbls: ctbl.ConstIntTables,
                   schema_fields: Map[(String, String), Int]) -> (LazyUnit, List[emit.RelocRef], List[diag.Span]) / Mut {
   let key = owner_key(owner)
   let slots = MutMap[(String, String), Int].new()
   let entries = collect_unit_relocs(funcs, slots)
   let sym = reloc_symbol(mode, key, entries)
   let eff_const_lits = if debug { Map[String, ir.Literal].build { _ => unit } } else { const_lits }
+  let eff_const_tbls = if debug { ctbl.empty_const_tables() } else { const_tbls }
   let eff_fields = if debug { Map[(String, String), Int].build { _ => unit } } else { schema_fields }
   let fast_fns = if debug {
     Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
-    emit.plan_fast_fns(funcs, ctfe, eff_const_lits, eff_fields)
+    emit.plan_fast_fns_with(funcs, ctfe, eff_const_lits, eff_const_tbls, eff_fields)
   }
   let spans = MutMap[(String, Int, Int, Int, Int), Int].new()
   let mut i = 0
@@ -166,7 +174,7 @@ fn plan_unit_meta(debug: Bool, mode: meta.Mode, owner: link.Owner, funcs: List[i
     let (source, start, stop, line, col) = pair.0
     diag.Span(source, start, stop, line, col)
   })
-  (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe, eff_const_lits), funcs), entries, local)
+  (LazyUnit(owner, key, sym, funcs.len, local.len, unit_ctfe_sig(funcs, ctfe, eff_const_lits, eff_const_tbls), funcs), entries, local)
 }
 
 pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
@@ -179,27 +187,38 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
   let code = MutList[String].new()
   let cfg = abi.native64()
   let eff_const_lits = if p.lsp_debug { Map[String, ir.Literal].build { _ => unit } } else { p.lsp_const_lits }
+  let eff_const_tbls = if p.lsp_debug { ctbl.empty_const_tables() } else { p.lsp_const_tbls }
   let eff_fields = if p.lsp_debug { Map[(String, String), Int].build { _ => unit } } else { unbox.schema_fields_of(p.lsp_schemas) }
   let fast_fns = if p.lsp_debug {
     Map[String, unbox.FastFnInfo].build { _ => unit }
   } else {
-    emit.plan_fast_fns(u.lu_funcs, p.lsp_ctfe, eff_const_lits, eff_fields)
+    emit.plan_fast_fns_with(u.lu_funcs, p.lsp_ctfe, eff_const_lits, eff_const_tbls, eff_fields)
+  }
+  let skinds = emit.schema_obj_kinds(p.lsp_schemas)
+  let fast_mut_fns = if p.lsp_debug {
+    fmut.empty_fast_mut_map()
+  } else {
+    fmut.plan_fast_mut_fns(u.lu_funcs, p.lsp_ctfe, fast_fns, eff_const_lits, skinds, eff_fields)
   }
   let unbox_callees = if p.lsp_debug {
     Map[String, unbox.UnboxCalleeInfo].build { _ => unit }
   } else {
     unbox.plan_unbox_callees(u.lu_funcs, p.lsp_ctfe, fast_fns, eff_const_lits, .Some(p.lsp_symbols), emit.compute_slot_count)
   }
+  let dense_fns = Map[String, ctbl.DenseSelectPlan].build { dm =>
+    u.lu_funcs.for_each(f => if fast_fns.contains(f.name) {
+      match ctbl.detect_dense_scalar_select(f) { .Some(ds) => ignore(dm.insert(f.name, ds)), .None => unit }
+    })
+  }
   let mut fi = 0
   while fi < u.lu_funcs.len {
     let f = u.lu_funcs[fi]
     match fast_fns.get(f.name) {
-      .Some(info) => emit.emit_fast_companion(code, cfg, m, f, info, fast_fns, eff_const_lits, eff_fields),
+      .Some(info) => emit.emit_fast_companion_with(code, cfg, m, f, info, fast_fns, eff_const_lits, eff_const_tbls, dense_fns, eff_fields),
       .None => unit
     }
     fi = fi + 1
   }
-  let skinds = emit.schema_obj_kinds(p.lsp_schemas)
   let mut any_reuse = false
   let mut i = 0
   while i < u.lu_funcs.len {
@@ -209,14 +228,31 @@ pub fn emit_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> String / {IO, Mut} {
     }
     let resolver = emit.UnitResolver(vis, step, u.lu_reloc_sym, slots, spans)
     let rplan = if p.lsp_opt_reuse { reuse.analyze_func(p.lsp_schemas, f) } else { reuse.empty_plan() }
-    let (_, used_r) = emit.emit_func_with_unbox_callees(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, unbox_callees, eff_const_lits, rplan, skinds, eff_fields)
+    let (_, used_r) = emit.emit_func_with_fast_mut(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, eff_const_lits, rplan, skinds, eff_fields)
     if used_r { any_reuse = true }
     i = i + 1
+  }
+  // Emit fast_mut companions AFTER unit functions so `spans` is already populated with
+  // every instruction's local span index (identical to `plan_unit_meta`).
+  fi = 0
+  while fi < u.lu_funcs.len {
+    let f = u.lu_funcs[fi]
+    match fast_mut_fns.get(f.name) {
+      .Some(minfo) => fmut.emit_fast_mut_companion(
+        code, cfg, m, f, minfo, fast_fns, eff_const_lits, skinds, eff_fields,
+        .Some(u.lu_reloc_sym), .Some(spans)
+      ),
+      .None => unit
+    }
+    fi = fi + 1
   }
   let out = MutList[String].new()
   abi.emit_header_with_options(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs), any_reuse)
   out.push("@${u.lu_reloc_sym} = external ${vis} constant [${entries.len + 1} x i32], align 4\n\n")
   meta.emit_pools(out, m)
+  let used_cids = ctbl.used_const_table_ids(u.lu_funcs, p.lsp_ctfe, eff_const_tbls)
+  ctbl.emit_const_int_globals(out, eff_const_tbls, .Some(used_cids))
+  ctbl.emit_immortal_string_globals(out, cfg, meta.immortal_string_entries(m))
   code.snapshot().for_each(part => out.push(part))
   match dbg { .Some(d) => dwarf.emit_metadata(out, d), .None => abi.emit_tbaa_metadata(out) }
   out.snapshot().join("")
@@ -255,6 +291,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
     i = i + 1
   }
   let const_lits = unbox.plan_scalar_const_lits(program)
+  let const_tbls = ctbl.collect_const_int_tables(program)
   let schema_fields = unbox.schema_fields_of(program.schemas)
   let m = meta.create_exact(program)
   let spans = MutList[diag.Span].new()
@@ -268,7 +305,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
     match groups.get(owner_key(owner)) {
       .None => unit,
       .Some(group) => {
-        let (u, refs, local) = plan_unit_meta(debug, mode, owner, group.snapshot(), ctfe, const_lits, schema_fields)
+        let (u, refs, local) = plan_unit_meta(debug, mode, owner, group.snapshot(), ctfe, const_lits, const_tbls, schema_fields)
         let sym = u.lu_reloc_sym
         if seen.contains(sym) { return .Err("duplicate generated LLVM relocation symbol: ${sym}") }
         ignore(seen.insert(sym))
@@ -296,7 +333,7 @@ pub fn plan_lazy_with_reuse(debug: Bool, opt_reuse: Bool, lib_prefix: Option[Str
   let sym_map = Map[String, String].build { sm =>
     symbols.entries().for_each(p => ignore(sm.insert(p.0, p.1)))
   }
-  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas, const_lits))
+  .Ok(LazySplitPlan(units.snapshot(), out.snapshot().join(""), debug, opt_reuse, mode, sym_map, ctfe, program.schemas, const_lits, const_tbls))
 }
 
 pub fn plan_lazy(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Result[LazySplitPlan, String] / {IO, Mut} =

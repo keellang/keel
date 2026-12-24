@@ -1,0 +1,994 @@
+package keel_compiler version "1.2.1"
+module llvm.llvm_const_tbl
+
+import module ir.ir
+import module llvm.llvm_abi as abi
+import module llvm.llvm_meta as meta
+
+// Wave 5 Native/LLVM constant table lowering, dense scalar-selection lowering,
+// guarded 8-byte little-endian load detection, and immortal static string pool.
+// INV-002: imports only ir.* and llvm.*.
+// INV-017/INV-048: all emitted globals follow deterministic program/insertion order.
+
+pub record ConstIntTables(
+  tbl1_vals: Map[String, (Int, List[Int])],
+  tbl2_rows: Map[String, (Int, List[List[Int]], Int)],
+  order1: List[(Int, List[Int])],
+  order2: List[(Int, List[List[Int]])]
+)
+
+pub record ConstTablePlan(
+  tbl1_ssas: Map[Int, (Int, Int)],
+  tbl2_ssas: Map[Int, (Int, Int, Int)],
+  row_ssas: Map[Int, (Int, Int, Int)],
+  used_cids: List[Int]
+)
+
+pub enum DenseSelectVal {
+  DsvParam(idx: Int),
+  DsvLit(val: Int)
+}
+
+pub record DenseSelectPlan(
+  idx_param: Int,
+  cases: List[DenseSelectVal],
+  default_val: DenseSelectVal
+)
+
+pub record CallerDenseInit(
+  gid: Int,
+  arr_len: Int,
+  vals: List[DenseSelectVal],
+  arg_slots: List[Int]
+)
+
+pub record CallerDenseSite(
+  gid: Int,
+  n_cases: Int,
+  arr_len: Int,
+  idx_slot: Int
+)
+
+pub record CallerDensePlan(
+  tables: List[(Int, Int)],
+  inits: Map[(Int, Int), List[CallerDenseInit]],
+  sites: Map[(Int, Int), CallerDenseSite]
+)
+
+pub fn empty_caller_dense_plan() -> CallerDensePlan / {} =
+  CallerDensePlan(
+    [],
+    Map[(Int, Int), List[CallerDenseInit]].build { _ => unit },
+    Map[(Int, Int), CallerDenseSite].build { _ => unit }
+  )
+
+pub record U64LeLoad(
+  bytes_slot: Int,
+  off_slot: Int
+)
+
+pub record U64LePlan(
+  loads: Map[Int, U64LeLoad],
+  skip_dsts: Set[Int]
+)
+
+pub fn empty_const_tables() -> ConstIntTables / {} =
+  ConstIntTables(
+    Map[String, (Int, List[Int])].build { _ => unit },
+    Map[String, (Int, List[List[Int]], Int)].build { _ => unit },
+    [],
+    []
+  )
+
+pub fn empty_const_table_plan() -> ConstTablePlan / {} =
+  ConstTablePlan(
+    Map[Int, (Int, Int)].build { _ => unit },
+    Map[Int, (Int, Int, Int)].build { _ => unit },
+    Map[Int, (Int, Int, Int)].build { _ => unit },
+    []
+  )
+
+pub fn empty_u64_le_plan() -> U64LePlan / {} =
+  U64LePlan(
+    Map[Int, U64LeLoad].build { _ => unit },
+    Set[Int].build { _ => unit }
+  )
+
+fn is_pure_const_fn(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 && f.params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+// Collect verified immutable 1D List[Int] and rectangular 2D List[List[Int]]
+// constants in deterministic program order.
+pub fn collect_const_int_tables(p: ir.Program) -> ConstIntTables / Mut {
+  let fn_ids = Map[String, Int].build { out =>
+    let mut i = 0
+    while i < p.functions.len {
+      ignore(out.insert(p.functions[i].name, i))
+      i = i + 1
+    }
+  }
+  let tbl1_m = MutMap[String, (Int, List[Int])].new()
+  let tbl2_m = MutMap[String, (Int, List[List[Int]], Int)].new()
+  let ord1 = MutList[(Int, List[Int])].new()
+  let ord2 = MutList[(Int, List[List[Int]])].new()
+  let mut ci = 0
+  while ci < p.consts.len {
+    let (cname, init_fn) = p.consts[ci]
+    match fn_ids.get(init_fn) {
+      .Some(fid) => {
+        let f = p.functions[fid]
+        if is_pure_const_fn(f) && f.blocks.len == 1 {
+          let b = f.blocks[0]
+          if b.label == f.entry && b.params.len == 0 {
+            match b.term {
+              .Return(ret_s) => {
+                let int_lits = MutMap[Int, Int].new()
+                let int_lists = MutMap[Int, List[Int]].new()
+                let int_list2 = MutMap[Int, List[List[Int]]].new()
+                let mut ok = true
+                let mut ii = 0
+                while ii < b.code.len && ok {
+                  let ins = b.code[ii]
+                  match ins.op {
+                    .Lit(.LInt(v)) => ignore(int_lits.insert(ins.dst, v)),
+                    .ListMake if ins.ty == ir.IrTy.TList(.TInt) => {
+                      let row = MutList[Int].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && ok {
+                        match int_lits.get(ins.args[ai]) {
+                          .Some(v) => row.push(v),
+                          .None => { ok = false }
+                        }
+                        ai = ai + 1
+                      }
+                      if ok { ignore(int_lists.insert(ins.dst, row.snapshot())) }
+                    },
+                    .ListMake if ins.ty == ir.IrTy.TList(.TList(.TInt)) => {
+                      let rows = MutList[List[Int]].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && ok {
+                        match int_lists.get(ins.args[ai]) {
+                          .Some(r) => rows.push(r),
+                          .None => { ok = false }
+                        }
+                        ai = ai + 1
+                      }
+                      if ok { ignore(int_list2.insert(ins.dst, rows.snapshot())) }
+                    },
+                    _ => { ok = false }
+                  }
+                  ii = ii + 1
+                }
+                if ok {
+                  match int_list2.get(ret_s) {
+                    .Some(rows) if rows.len > 0 && rows.len <= 256 => {
+                      let uni = rows[0].len
+                      let mut rect = uni > 0 && uni <= 1024
+                      let mut ri = 1
+                      while ri < rows.len && rect {
+                        if rows[ri].len != uni { rect = false }
+                        ri = ri + 1
+                      }
+                      if rect {
+                        ignore(tbl2_m.insert(cname, (ci, rows, uni)))
+                        ord2.push((ci, rows))
+                      }
+                    },
+                    _ => match int_lists.get(ret_s) {
+                      .Some(vals) if vals.len > 0 && vals.len <= 1024 => {
+                        ignore(tbl1_m.insert(cname, (ci, vals)))
+                        ord1.push((ci, vals))
+                      },
+                      _ => unit
+                    }
+                  }
+                }
+              },
+              _ => unit
+            }
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  ConstIntTables(tbl1_m.snapshot(), tbl2_m.snapshot(), ord1.snapshot(), ord2.snapshot())
+}
+
+// Emit private unnamed_addr LLVM constant globals in deterministic program order.
+pub fn emit_const_int_globals(out: MutList[String], tbls: ConstIntTables,
+                              used_cids: Option[Set[Int]]) -> Unit / Mut {
+  let mut any = false
+  let mut i = 0
+  while i < tbls.order1.len {
+    let (cid, vals) = tbls.order1[i]
+    let keep = match used_cids { .None => true, .Some(s) => s.contains(cid) }
+    if keep {
+      let items = vals.map(v => "i64 ${v}").join(", ")
+      out.push("@.ctbl1.${cid} = private unnamed_addr constant [${vals.len} x i64] [${items}], align 8\n")
+      any = true
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < tbls.order2.len {
+    let (cid, rows) = tbls.order2[i]
+    let keep = match used_cids { .None => true, .Some(s) => s.contains(cid) }
+    if keep {
+      let cols = rows[0].len
+      let row_strs = rows.map(row => {
+        let items = row.map(v => "i64 ${v}").join(", ")
+        "[${cols} x i64] [${items}]"
+      }).join(", ")
+      out.push("@.ctbl2.${cid} = private unnamed_addr constant [${rows.len} x [${cols} x i64]] [${row_strs}], align 8\n")
+      any = true
+    }
+    i = i + 1
+  }
+  if any { out.push("\n") }
+}
+
+// Deterministic cache signature fragment for split-compilation units referencing const tables.
+pub fn const_table_sig_for_funcs(funcs: List[ir.Func], ctfe: Set[String],
+                                 tbls: ConstIntTables) -> String / Mut {
+  if tbls.order1.len == 0 && tbls.order2.len == 0 { return "" }
+  let seen = MutSet[String].new()
+  let parts = MutList[String].new()
+  funcs.for_each(f => {
+    if !ctfe.contains(f.name) {
+      f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+        .ConstGet(cname) if !seen.contains(cname) => {
+          match tbls.tbl1_vals.get(cname) {
+            .Some((cid, vals)) => {
+              ignore(seen.insert(cname))
+              let vs = vals.map(v => "${v}").join(",")
+              parts.push("t1:${cid}:${cname}=${vs}")
+            },
+            .None => match tbls.tbl2_rows.get(cname) {
+              .Some((cid, rows, cols)) => {
+                ignore(seen.insert(cname))
+                let rs = rows.map(r => r.map(v => "${v}").join(",")).join(";")
+                parts.push("t2:${cid}:${cname}:${cols}=${rs}")
+              },
+              .None => unit
+            }
+          }
+        },
+        _ => unit
+      }))
+    }
+  })
+  parts.snapshot().join("|")
+}
+
+// Collect the set of const table IDs actually referenced by a list of functions.
+pub fn used_const_table_ids(funcs: List[ir.Func], ctfe: Set[String],
+                            tbls: ConstIntTables) -> Set[Int] / Mut {
+  let out = MutSet[Int].new()
+  if tbls.order1.len == 0 && tbls.order2.len == 0 { return out.snapshot() }
+  funcs.for_each(f => {
+    if !ctfe.contains(f.name) {
+      f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+        .ConstGet(cname) => {
+          match tbls.tbl1_vals.get(cname) {
+            .Some((cid, _)) => ignore(out.insert(cid)),
+            .None => match tbls.tbl2_rows.get(cname) {
+              .Some((cid, _, _)) => ignore(out.insert(cid)),
+              .None => unit
+            }
+          }
+        },
+        _ => unit
+      }))
+    }
+  })
+  out.snapshot()
+}
+
+fn bump_count(m: MutMap[Int, Int], k: Int) -> Unit / Mut {
+  let next = match m.get(k) { .Some(n) => n + 1, .None => 1 }
+  ignore(m.insert(k, next))
+}
+
+fn is_one(m: MutMap[Int, Int], k: Int) -> Bool / {} = match m.get(k) {
+  .Some(1) => true, _ => false
+}
+
+fn slot_is(st: Map[Int, ir.IrTy], slot: Int, ty: ir.IrTy) -> Bool / {} = match st.get(slot) {
+  .Some(t) => t == ty, .None => false
+}
+
+// Identify non-escaping ConstGet reads of verified 1D/2D Int const tables and
+// non-escaping row slices `SIGMA[r]` within a function `f`.
+pub fn analyze_const_table_accesses(f: ir.Func, st: Map[Int, ir.IrTy],
+                                    tbls: ConstIntTables) -> ConstTablePlan / Mut {
+  if tbls.order1.len == 0 && tbls.order2.len == 0 { return empty_const_table_plan() }
+  let defs = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_count(defs, p.0))
+    b.code.for_each(ins => bump_count(defs, ins.dst))
+  })
+  let c1_raw = MutMap[Int, (Int, Int)].new()
+  let c2_raw = MutMap[Int, (Int, Int, Int)].new()
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .ConstGet(cname) if is_one(defs, ins.dst) => match tbls.tbl2_rows.get(cname) {
+      .Some((cid, rows, cols)) if ins.ty == ir.IrTy.TList(.TList(.TInt)) =>
+        ignore(c2_raw.insert(ins.dst, (cid, rows.len, cols))),
+      _ => match tbls.tbl1_vals.get(cname) {
+        .Some((cid, vals)) if ins.ty == ir.IrTy.TList(.TInt) =>
+          ignore(c1_raw.insert(ins.dst, (cid, vals.len))),
+        _ => unit
+      }
+    },
+    _ => unit
+  }))
+  if c1_raw.len == 0 && c2_raw.len == 0 { return empty_const_table_plan() }
+
+  let c1_esc = MutSet[Int].new()
+  let c2_esc = MutSet[Int].new()
+  let mark_c: fn(Int) -> Unit / Mut = s => {
+    if c1_raw.contains(s) { ignore(c1_esc.insert(s)) }
+    if c2_raw.contains(s) { ignore(c2_esc.insert(s)) }
+  }
+  let mark_term: fn(ir.Terminator, fn(Int) -> Unit / Mut) -> Unit / Mut = (t, mf) => match t {
+    .Goto(e) => e.args.for_each(mf),
+    .Branch(c, y, n) => { mf(c); y.args.for_each(mf); n.args.for_each(mf) },
+    .SwitchTag(v, cs, fb) => { mf(v); cs.for_each(c => c.1.args.for_each(mf)); fb.args.for_each(mf) },
+    .Return(v) => mf(v),
+    .TailSelf(xs) => xs.for_each(mf),
+    .Unreachable => unit
+  }
+  f.blocks.for_each(b => {
+    b.code.for_each(ins => {
+      let ok_use0 = match ins.op {
+        .Index if ins.args.len == 2 && slot_is(st, ins.args[1], .TInt) => true,
+        .FieldGet("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => true,
+        .CollectionOp("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => true,
+        _ => false
+      }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if !(ok_use0 && ai == 0) { mark_c(ins.args[ai]) }
+        ai = ai + 1
+      }
+    })
+    mark_term(b.term, mark_c)
+  })
+
+  let tbl1_ssas = MutMap[Int, (Int, Int)].new()
+  let tbl2_ssas = MutMap[Int, (Int, Int, Int)].new()
+  let row_raw = MutMap[Int, (Int, Int, Int)].new()
+  let used_set = MutSet[Int].new()
+  let used_list = MutList[Int].new()
+  f.blocks.for_each(b => b.code.for_each(ins => {
+    match c1_raw.get(ins.dst) {
+      .Some((cid, n)) if !c1_esc.contains(ins.dst) => {
+        ignore(tbl1_ssas.insert(ins.dst, (cid, n)))
+        if !used_set.contains(cid) { ignore(used_set.insert(cid)); used_list.push(cid) }
+      },
+      _ => unit
+    }
+    match c2_raw.get(ins.dst) {
+      .Some((cid, r, c)) if !c2_esc.contains(ins.dst) => {
+        ignore(tbl2_ssas.insert(ins.dst, (cid, r, c)))
+        if !used_set.contains(cid) { ignore(used_set.insert(cid)); used_list.push(cid) }
+      },
+      _ => unit
+    }
+    match ins.op {
+      .Index if ins.args.len == 2 && is_one(defs, ins.dst) && ins.ty == ir.IrTy.TList(.TInt) =>
+        match tbl2_ssas.get(ins.args[0]) {
+          .Some((cid, r, c)) => ignore(row_raw.insert(ins.dst, (cid, r, c))),
+          .None => unit
+        },
+      _ => unit
+    }
+  }))
+
+  let row_esc = MutSet[Int].new()
+  if row_raw.len > 0 {
+    let mark_r: fn(Int) -> Unit / Mut = s => {
+      if row_raw.contains(s) { ignore(row_esc.insert(s)) }
+    }
+    f.blocks.for_each(b => {
+      b.code.for_each(ins => {
+        let ok_row0 = match ins.op {
+          .Index if ins.args.len == 2 && slot_is(st, ins.args[1], .TInt) && ins.ty == ir.IrTy.TInt => true,
+          .FieldGet("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => true,
+          .CollectionOp("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => true,
+          _ => false
+        }
+        let mut ai = 0
+        while ai < ins.args.len {
+          if !(ok_row0 && ai == 0) { mark_r(ins.args[ai]) }
+          ai = ai + 1
+        }
+      })
+      mark_term(b.term, mark_r)
+    })
+  }
+
+  let row_ssas = MutMap[Int, (Int, Int, Int)].new()
+  f.blocks.for_each(b => b.code.for_each(ins => {
+    match row_raw.get(ins.dst) {
+      .Some(info) if !row_esc.contains(ins.dst) => ignore(row_ssas.insert(ins.dst, info)),
+      _ => unit
+    }
+  }))
+  ConstTablePlan(tbl1_ssas.snapshot(), tbl2_ssas.snapshot(), row_ssas.snapshot(), used_list.snapshot())
+}
+
+// ---- Dense Scalar-Selection Match Recognizer (`pick_word`) ----
+
+fn extract_arm_val(b: ir.Block, param_idx_by_slot: Map[Int, Int],
+                   join_lbl: Option[Int]) -> Option[(DenseSelectVal, Option[Int])] / {} {
+  if b.params.len != 0 { return .None }
+  let lit_val: Option[(Int, Int)] = if b.code.len == 0 {
+    .None
+  } else if b.code.len == 1 {
+    match b.code[0].op {
+      .Lit(.LInt(v)) => .Some((b.code[0].dst, v)),
+      _ => .None
+    }
+  } else {
+    return .None
+  }
+  let (slot, target_join): (Int, Option[Int]) = match b.term {
+    .Goto(e) if e.args.len == 1 => match join_lbl {
+      .None => (e.args[0], .Some(e.label)),
+      .Some(jl) if jl == e.label => (e.args[0], .Some(jl)),
+      _ => return .None
+    },
+    .Return(v) => match join_lbl {
+      .None => (v, .None),
+      .Some(_) => return .None
+    },
+    _ => return .None
+  }
+  match lit_val {
+    .Some((ldst, lv)) if ldst == slot => .Some((.DsvLit(lv), target_join)),
+    _ => match param_idx_by_slot.get(slot) {
+      .Some(pi) => .Some((.DsvParam(pi), target_join)),
+      .None => .None
+    }
+  }
+}
+
+// Recognizes pure functions selecting an Int from a contiguous 0..N-1 match
+// with an explicit fallback default arm (`_ => default_val`).
+// Exact semantics: negative or >= N indices select default_val.
+pub fn detect_dense_scalar_select(f: ir.Func) -> Option[DenseSelectPlan] / Mut {
+  if f.ret != ir.IrTy.TInt || f.params.len < 2 || f.blocks.len < 6 { return .None }
+  let mut all_int = true
+  f.params.for_each(p => if p != ir.IrTy.TInt { all_int = false })
+  if !all_int { return .None }
+  let blks = Map[Int, ir.Block].build { m =>
+    f.blocks.for_each(b => ignore(m.insert(b.label, b)))
+  }
+  let entry_b = match blks.get(f.entry) { .Some(b) => b, .None => return .None }
+  if entry_b.params.len != f.params.len { return .None }
+  let param_idx_by_slot = Map[Int, Int].build { m =>
+    let mut i = 0
+    while i < entry_b.params.len {
+      ignore(m.insert(entry_b.params[i].0, i))
+      i = i + 1
+    }
+  }
+  let mut idx_slot = -1
+  let mut idx_param = -1
+  let mut join_lbl: Option[Int] = .None
+  let case_map = MutMap[Int, DenseSelectVal].new()
+  let visited = MutSet[Int].new()
+  let mut cur_lbl = f.entry
+  let mut default_opt: Option[DenseSelectVal] = .None
+  let mut done = false
+  while !done {
+    if visited.contains(cur_lbl) { return .None }
+    ignore(visited.insert(cur_lbl))
+    let b = match blks.get(cur_lbl) { .Some(blk) => blk, .None => return .None }
+    if cur_lbl != f.entry && b.params.len != 0 { return .None }
+    if b.code.len == 2 {
+      let i0 = b.code[0]
+      let i1 = b.code[1]
+      let k_val = match i0.op { .Lit(.LInt(v)) => v, _ => return .None }
+      if k_val < 0 || k_val >= 256 { return .None }
+      let cand_slot = match i1.op {
+        .Binary("==") if i1.args.len == 2 && i1.ty == ir.IrTy.TBool =>
+          if i1.args[1] == i0.dst { i1.args[0] }
+          else if i1.args[0] == i0.dst { i1.args[1] }
+          else { return .None },
+        _ => return .None
+      }
+      if idx_slot == -1 {
+        match param_idx_by_slot.get(cand_slot) {
+          .Some(pi) => { idx_slot = cand_slot; idx_param = pi },
+          .None => return .None
+        }
+      } else if cand_slot != idx_slot {
+        return .None
+      }
+      let (yes_lbl, no_lbl) = match b.term {
+        .Branch(cv, ye, ne) if cv == i1.dst && ye.args.len == 0 && ne.args.len == 0 => (ye.label, ne.label),
+        _ => return .None
+      }
+      let yes_b = match blks.get(yes_lbl) { .Some(yb) => yb, .None => return .None }
+      match extract_arm_val(yes_b, param_idx_by_slot, join_lbl) {
+        .Some((val, next_join)) => {
+          if case_map.contains(k_val) { return .None }
+          ignore(case_map.insert(k_val, val))
+          join_lbl = next_join
+          cur_lbl = no_lbl
+        },
+        .None => return .None
+      }
+    } else {
+      match extract_arm_val(b, param_idx_by_slot, join_lbl) {
+        .Some((dval, next_join)) => {
+          join_lbl = next_join
+          default_opt = .Some(dval)
+          done = true
+        },
+        .None => return .None
+      }
+    }
+  }
+  let n = case_map.len
+  if n < 4 || n > 256 || idx_param < 0 { return .None }
+  let def_val = match default_opt { .Some(v) => v, .None => return .None }
+  match join_lbl {
+    .Some(jl) => match blks.get(jl) {
+      .Some(jb) if jb.params.len == 1 && jb.params[0].1 == ir.IrTy.TInt && jb.code.len == 0 =>
+        match jb.term {
+          .Return(rv) if rv == jb.params[0].0 => unit,
+          _ => return .None
+        },
+      _ => return .None
+    },
+    .None => unit
+  }
+  let cases = MutList[DenseSelectVal].new()
+  let mut k = 0
+  while k < n {
+    match case_map.get(k) {
+      .Some(v) => cases.push(v),
+      .None => return .None
+    }
+    k = k + 1
+  }
+  .Some(DenseSelectPlan(idx_param, cases.snapshot(), def_val))
+}
+
+fn dsv_operand(v: DenseSelectVal) -> String / {} = match v {
+  .DsvParam(i) => "%fp.${i}",
+  .DsvLit(n) => "${n}"
+}
+
+// Emit branchless stack-array indexed load with exact `_ => default` clamp:
+// idx in [0, N) selects cases[idx]; idx < 0 or idx >= N selects arr[N] = default.
+pub fn emit_dense_scalar_select(out: MutList[String], sym: String, param_count: Int,
+                                plan: DenseSelectPlan) -> Unit / Mut {
+  let n = plan.cases.len
+  let arr_len = n + 1
+  let p_decls = List[String].build { ps =>
+    let mut i = 0
+    while i < param_count {
+      ps.push("i64 %fp.${i}")
+      i = i + 1
+    }
+  }
+  let body = MutList[String].new()
+  body.push("define internal fastcc { i32, i64 } @${sym}(${p_decls.join(", ")}) nounwind alwaysinline {\nentry:\n")
+  body.push("  %ds.arr = alloca [${arr_len} x i64], align 8\n")
+  let mut k = 0
+  while k < n {
+    body.push("  %ds.p.${k} = getelementptr inbounds [${arr_len} x i64], ptr %ds.arr, i64 0, i64 ${k}\n")
+    body.push("  store i64 ${dsv_operand(plan.cases[k])}, ptr %ds.p.${k}, align 8\n")
+    k = k + 1
+  }
+  body.push("  %ds.p.def = getelementptr inbounds [${arr_len} x i64], ptr %ds.arr, i64 0, i64 ${n}\n")
+  body.push("  store i64 ${dsv_operand(plan.default_val)}, ptr %ds.p.def, align 8\n")
+  body.push("  %ds.in = icmp ult i64 %fp.${plan.idx_param}, ${n}\n")
+  body.push("  %ds.cl = select i1 %ds.in, i64 %fp.${plan.idx_param}, i64 ${n}\n")
+  body.push("  %ds.lp = getelementptr inbounds [${arr_len} x i64], ptr %ds.arr, i64 0, i64 %ds.cl\n")
+  body.push("  %ds.val = load i64, ptr %ds.lp, align 8\n")
+  body.push("  %ds.ret = insertvalue { i32, i64 } { i32 0, i64 0 }, i64 %ds.val, 1\n")
+  body.push("  ret { i32, i64 } %ds.ret\n}\n\n")
+  out.push(body.snapshot().join(""))
+}
+
+fn cfg_succs(b: ir.Block, entry: Int) -> List[Int] / {} = match b.term {
+  .Goto(e) => [e.label],
+  .Branch(_, y, n) => [y.label, n.label],
+  .SwitchTag(_, cs, fb) => List[Int].build { out =>
+    cs.for_each(c => out.push(c.1.label))
+    out.push(fb.label)
+  },
+  .TailSelf(_) => [entry],
+  _ => []
+}
+
+// True iff block `dom_lbl` dominates `target_lbl` in `f`:
+// no path from `f.entry` to `target_lbl` avoids `dom_lbl`.
+fn block_dominates(f: ir.Func, succs: Map[Int, List[Int]], dom_lbl: Int, target_lbl: Int) -> Bool / Mut {
+  if dom_lbl == target_lbl || dom_lbl == f.entry { return true }
+  if target_lbl == f.entry { return false }
+  let seen = MutSet[Int].new()
+  let wl = MutList[Int].new()
+  ignore(seen.insert(f.entry))
+  wl.push(f.entry)
+  let mut wi = 0
+  while wi < wl.len {
+    let cur = wl[wi]
+    wi = wi + 1
+    match succs.get(cur) {
+      .Some(ns) => {
+        let mut ni = 0
+        while ni < ns.len {
+          let nxt = ns[ni]
+          if nxt == target_lbl { return false }
+          if nxt != dom_lbl && !seen.contains(nxt) {
+            ignore(seen.insert(nxt))
+            wl.push(nxt)
+          }
+          ni = ni + 1
+        }
+      },
+      .None => unit
+    }
+  }
+  true
+}
+
+// Hoist shared [N+1 x i64] stack tables for repeated calls to a DenseSelectPlan
+// callee with identical value arguments (e.g. 16x pick_word(s_k, m0..m15) in BLAKE2b).
+pub fn analyze_caller_dense_selects(f: ir.Func,
+                                    dense_fns: Map[String, DenseSelectPlan]) -> CallerDensePlan / Mut {
+  if dense_fns.len == 0 { return empty_caller_dense_plan() }
+  let defs = MutMap[Int, Int].new()
+  let def_loc = MutMap[Int, (Int, Int)].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => {
+      bump_count(defs, p.0)
+      ignore(def_loc.insert(p.0, (b.label, -1)))
+    })
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      bump_count(defs, dst)
+      ignore(def_loc.insert(dst, (b.label, ii)))
+      ii = ii + 1
+    }
+  })
+
+  // Collect CallDirect sites matching dense_fns, preserving deterministic IR order.
+  let group_order = MutList[(String, List[Int])].new()
+  let group_sites = MutMap[(String, List[Int]), MutList[(Int, Int, Int)]].new()
+  let group_args = MutMap[(String, List[Int]), List[Int]].new()
+  let group_plan = MutMap[(String, List[Int]), DenseSelectPlan].new()
+  f.blocks.for_each(b => {
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CallDirect(callee) => match dense_fns.get(callee) {
+          .Some(plan) if ins.args.len > plan.idx_param && ins.ty == ir.IrTy.TInt => {
+            let val_key = List[Int].build { out =>
+              let mut ai = 0
+              while ai < ins.args.len {
+                if ai != plan.idx_param { out.push(ins.args[ai]) }
+                ai = ai + 1
+              }
+            }
+            let gk = (callee, val_key)
+            match group_sites.get(gk) {
+              .Some(lst) => lst.push((b.label, ii, ins.args[plan.idx_param])),
+              .None => {
+                let lst = MutList[(Int, Int, Int)].new()
+                lst.push((b.label, ii, ins.args[plan.idx_param]))
+                ignore(group_sites.insert(gk, lst))
+                ignore(group_args.insert(gk, ins.args))
+                ignore(group_plan.insert(gk, plan))
+                group_order.push(gk)
+              }
+            }
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+  })
+  if group_order.len == 0 { return empty_caller_dense_plan() }
+
+  let succs = Map[Int, List[Int]].build { m =>
+    f.blocks.for_each(b => ignore(m.insert(b.label, cfg_succs(b, f.entry))))
+  }
+  let tables = MutList[(Int, Int)].new()
+  let inits_m = MutMap[(Int, Int), MutList[CallerDenseInit]].new()
+  let sites_m = MutMap[(Int, Int), CallerDenseSite].new()
+
+  let mut gi = 0
+  while gi < group_order.len {
+    let gk = group_order[gi]
+    let sites: List[(Int, Int, Int)] = match group_sites.get(gk) { .Some(s) => s.snapshot(), .None => [] }
+    if sites.len >= 2 {
+      let plan = match group_plan.get(gk) { .Some(p) => p, .None => panic("missing dense plan") }
+      let rep_args: List[Int] = match group_args.get(gk) { .Some(a) => a, .None => [] }
+      let all_vals = List[DenseSelectVal].build { out =>
+        plan.cases.for_each(v => out.push(v))
+        out.push(plan.default_val)
+      }
+      // Verify every referenced arg slot is single-def and find the unique latest def block/idx
+      // that dominates all calls and is dominated by all other arg defs.
+      let mut ok = true
+      let req_locs = MutList[(Int, Int)].new()
+      let mut vi = 0
+      while vi < all_vals.len && ok {
+        match all_vals[vi] {
+          .DsvLit(_) => unit,
+          .DsvParam(pi) => {
+            if pi < 0 || pi >= rep_args.len || pi == plan.idx_param {
+              ok = false
+            } else {
+              let s = rep_args[pi]
+              if !is_one(defs, s) {
+                ok = false
+              } else {
+                match def_loc.get(s) {
+                  .Some(loc) => req_locs.push(loc),
+                  .None => { ok = false }
+                }
+              }
+            }
+          }
+        }
+        vi = vi + 1
+      }
+      if ok {
+        let locs = req_locs.snapshot()
+        // Pick the unique latest def (init_blk, init_idx) such that every other loc dominates it.
+        let mut init_blk = f.entry
+        let mut init_idx = -1
+        let mut li = 0
+        while li < locs.len {
+          let (lb, lx) = locs[li]
+          if lb == init_blk {
+            if lx > init_idx { init_idx = lx }
+          } else if block_dominates(f, succs, init_blk, lb) {
+            init_blk = lb
+            init_idx = lx
+          } else if !block_dominates(f, succs, lb, init_blk) {
+            ok = false
+          }
+          li = li + 1
+        }
+        if ok {
+          // Verify all other locs dominate init_blk (or precede init_idx in init_blk)
+          li = 0
+          while li < locs.len && ok {
+            let (lb, lx) = locs[li]
+            if lb == init_blk {
+              if lx > init_idx { ok = false }
+            } else if !block_dominates(f, succs, lb, init_blk) {
+              ok = false
+            }
+            li = li + 1
+          }
+        }
+        if ok {
+          // Verify init_blk dominates every call site (and precedes it if in same block)
+          let mut si = 0
+          while si < sites.len && ok {
+            let (sb, sx, _) = sites[si]
+            if sb == init_blk {
+              if sx <= init_idx { ok = false }
+            } else if !block_dominates(f, succs, init_blk, sb) {
+              ok = false
+            }
+            si = si + 1
+          }
+        }
+        if ok {
+          let gid = tables.len
+          let arr_len = plan.cases.len + 1
+          tables.push((gid, arr_len))
+          let init_item = CallerDenseInit(gid, arr_len, all_vals, rep_args)
+          let init_key = (init_blk, init_idx)
+          match inits_m.get(init_key) {
+            .Some(il) => il.push(init_item),
+            .None => {
+              let il = MutList[CallerDenseInit].new()
+              il.push(init_item)
+              ignore(inits_m.insert(init_key, il))
+            }
+          }
+          let mut si = 0
+          while si < sites.len {
+            let (sb, sx, idx_slot) = sites[si]
+            ignore(sites_m.insert((sb, sx), CallerDenseSite(gid, plan.cases.len, arr_len, idx_slot)))
+            si = si + 1
+          }
+        }
+      }
+    }
+    gi = gi + 1
+  }
+
+  let inits_out = Map[(Int, Int), List[CallerDenseInit]].build { m =>
+    inits_m.entries().for_each(p => ignore(m.insert(p.0, p.1.snapshot())))
+  }
+  CallerDensePlan(tables.snapshot(), inits_out, sites_m.snapshot())
+}
+
+// ---- Guarded Unaligned 8-Byte LE Load Detector (`read_u64_le`) ----
+
+// Detects an intrablock 8-byte little-endian shift-or idiom:
+//   b.byte_at(off) | (b.byte_at(off+1) << 8) | ... | (b.byte_at(off+7) << 56)
+// Requires every intermediate result to be single-def with global use count == 1.
+pub fn detect_u64_le_loads(f: ir.Func, st: Map[Int, ir.IrTy]) -> U64LePlan / Mut {
+  let defs = MutMap[Int, Int].new()
+  let uses = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_count(defs, p.0))
+    b.code.for_each(ins => {
+      bump_count(defs, ins.dst)
+      ins.args.for_each(a => bump_count(uses, a))
+    })
+    match b.term {
+      .Goto(e) => e.args.for_each(a => bump_count(uses, a)),
+      .Branch(v, y, n) => {
+        bump_count(uses, v)
+        y.args.for_each(a => bump_count(uses, a))
+        n.args.for_each(a => bump_count(uses, a))
+      },
+      .SwitchTag(v, cs, fb) => {
+        bump_count(uses, v)
+        cs.for_each(c => c.1.args.for_each(a => bump_count(uses, a)))
+        fb.args.for_each(a => bump_count(uses, a))
+      },
+      .Return(v) => bump_count(uses, v),
+      .TailSelf(xs) => xs.for_each(a => bump_count(uses, a)),
+      .Unreachable => unit
+    }
+  })
+
+  let loads = MutMap[Int, U64LeLoad].new()
+  let skip = MutSet[Int].new()
+
+  f.blocks.for_each(b => {
+    let lits = MutMap[Int, Int].new()
+    // off_plus[s] = (base_off, k, own_dsts)
+    let off_plus = MutMap[Int, (Int, Int)].new()
+    // shifted[s] = (bytes_slot, base_off, bit_mask, chain_dsts)
+    let shifted = MutMap[Int, (Int, Int, Int, List[Int])].new()
+    // raw_byte[s] = (bytes_slot, base_off, k, chain_dsts)
+    let raw_byte = MutMap[Int, (Int, Int, Int, List[Int])].new()
+
+    b.code.for_each(ins => {
+      let dst = ins.dst
+      let a = ins.args
+      if is_one(defs, dst) && ins.ty == ir.IrTy.TInt {
+        let is_add = match ins.op { .Binary("+") => true, .IntOp("wrapping_add") => true, _ => false }
+        let is_bat = match ins.op { .StringOp("byte_at") => true, .Index => true, _ => false }
+        let is_shl = match ins.op {
+          .Binary("<<") => true,
+          .IntOp(sop) => sop == "shl" || sop == "wrapping_shl",
+          _ => false
+        }
+        let is_bor = match ins.op { .Binary("|") => true, .IntOp("bit_or") => true, _ => false }
+        match ins.op {
+          .Lit(.LInt(v)) => ignore(lits.insert(dst, v)),
+          _ if is_add && a.len == 2 => {
+            match lits.get(a[1]) {
+              .Some(k) if k >= 1 && k <= 7 && is_one(defs, a[0]) => ignore(off_plus.insert(dst, (a[0], k))),
+              _ => match lits.get(a[0]) {
+                .Some(k) if k >= 1 && k <= 7 && is_one(defs, a[1]) => ignore(off_plus.insert(dst, (a[1], k))),
+                _ => unit
+              }
+            }
+          },
+          _ if is_bat && a.len == 2 && slot_is(st, a[0], .TBytes) && slot_is(st, a[1], .TInt) && is_one(defs, a[0]) => {
+            match off_plus.get(a[1]) {
+              .Some((base_off, k)) if is_one(uses, a[1]) =>
+                ignore(raw_byte.insert(dst, (a[0], base_off, k, [a[1], dst]))),
+              _ => if is_one(defs, a[1]) {
+                ignore(raw_byte.insert(dst, (a[0], a[1], 0, [dst])))
+                ignore(shifted.insert(dst, (a[0], a[1], 1, [dst])))
+              }
+            }
+          },
+          _ if is_shl && a.len == 2 => {
+            match (raw_byte.get(a[0]), lits.get(a[1])) {
+              (.Some((bs, base_off, k, rdsts)), .Some(sh)) if k >= 1 && k <= 7 && sh == k * 8 && is_one(uses, a[0]) => {
+                let chain = List[Int].build { out => rdsts.for_each(d => out.push(d)); out.push(dst) }
+                ignore(shifted.insert(dst, (bs, base_off, 1 << k, chain)))
+              },
+              _ => unit
+            }
+          },
+          _ if is_bor && a.len == 2 => {
+            match (shifted.get(a[0]), shifted.get(a[1])) {
+              (.Some((bs0, off0, m0, c0)), .Some((bs1, off1, m1, c1))) if bs0 == bs1 && off0 == off1 && (m0 & m1) == 0 && is_one(uses, a[0]) && is_one(uses, a[1]) => {
+                let merged_mask = m0 | m1
+                let chain = List[Int].build { out => c0.for_each(d => out.push(d)); c1.for_each(d => out.push(d)) }
+                if merged_mask == 255 {
+                  ignore(loads.insert(dst, U64LeLoad(bs0, off0)))
+                  chain.for_each(d => ignore(skip.insert(d)))
+                } else {
+                  let next_chain = List[Int].build { out => chain.for_each(d => out.push(d)); out.push(dst) }
+                  ignore(shifted.insert(dst, (bs0, off0, merged_mask, next_chain)))
+                }
+              },
+              _ => unit
+            }
+          },
+          _ => unit
+        }
+      }
+    })
+  })
+  U64LePlan(loads.snapshot(), skip.snapshot())
+}
+
+// Emit an endian-neutral 8-byte little-endian load from a pre-bounds-checked byte pointer.
+// LLVM -O2 folds these 8 contiguous loads + shifts + ors into a single unaligned 64-bit load
+// on LE targets (and a bswap load on BE targets) while keeping IR target-independent (INV-048).
+pub fn emit_u64_le_bytes_load(body: MutList[String], k: Int, sz_ty: String, base_ptr: String) -> String / Mut {
+  let mut acc = ""
+  let mut bi = 0
+  while bi < 8 {
+    let bp = if bi == 0 { base_ptr } else {
+      body.push("  %fu8p${bi}.${k} = getelementptr inbounds i8, ptr ${base_ptr}, ${sz_ty} ${bi}\n")
+      "%fu8p${bi}.${k}"
+    }
+    body.push("  %fu8b${bi}.${k} = load i8, ptr ${bp}, align 1\n")
+    body.push("  %fu8z${bi}.${k} = zext i8 %fu8b${bi}.${k} to i64\n")
+    let term = if bi == 0 {
+      "%fu8z0.${k}"
+    } else {
+      let sh = bi * 8
+      body.push("  %fu8s${bi}.${k} = shl i64 %fu8z${bi}.${k}, ${sh}\n")
+      "%fu8s${bi}.${k}"
+    }
+    acc = if bi == 0 {
+      term
+    } else {
+      body.push("  %fu8o${bi}.${k} = or i64 ${acc}, ${term}\n")
+      "%fu8o${bi}.${k}"
+    }
+    bi = bi + 1
+  }
+  acc
+}
+
+// ---- Immortal Static String Literal Pool ----
+
+// Emit static read-only KeelObjString globals with GC flags:
+//   KEEL_GC_OLD (1) | KEEL_GC_MARKED (2) | KEEL_GC_REMEMBERED (4) = 7
+// Never linked into rt->old_head; minor GC skips (OLD), major mark skips (MARKED),
+// write barrier skips (OLD), sweep never visits (not in old_head).
+pub fn emit_immortal_string_globals(out: MutList[String], cfg: abi.TargetConfig,
+                                    entries: List[(Bytes, String)]) -> Unit / Mut {
+  if entries.len == 0 { return unit }
+  let sz_ty = "i${cfg.ptr_bits}"
+  let hdr_plus_len = if cfg.ptr_bits == 64 { 32 } else { 20 }
+  let mut i = 0
+  while i < entries.len {
+    let (b, sym) = entries[i]
+    let blen = b.len
+    let raw_sz = hdr_plus_len + blen + 1
+    let aligned_sz = ((raw_sz + 7) / 8) * 8
+    let pad = aligned_sz - raw_sz
+    let esc = meta.escape_bytes(b)
+    if pad == 0 {
+      out.push("${sym} = private unnamed_addr constant { %KeelObjHdr, ${sz_ty}, [${blen + 1} x i8] } { %KeelObjHdr { i8 1, i8 7, i16 0, i32 0, ${sz_ty} ${aligned_sz}, ptr null }, ${sz_ty} ${blen}, [${blen + 1} x i8] c\"${esc}\" }, align 8\n")
+    } else {
+      out.push("${sym} = private unnamed_addr constant { %KeelObjHdr, ${sz_ty}, [${blen + 1} x i8], [${pad} x i8] } { %KeelObjHdr { i8 1, i8 7, i16 0, i32 0, ${sz_ty} ${aligned_sz}, ptr null }, ${sz_ty} ${blen}, [${blen + 1} x i8] c\"${esc}\", [${pad} x i8] zeroinitializer }, align 8\n")
+    }
+    i = i + 1
+  }
+  out.push("\n")
+}
