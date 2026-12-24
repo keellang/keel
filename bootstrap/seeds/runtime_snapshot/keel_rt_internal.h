@@ -1049,6 +1049,8 @@ KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_coun
 void keel_frame_free_rt(KeelRt *rt, KeelFrame *f);
 void keel_frame_pool_destroy(KeelRt *rt);
 int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth);
+int32_t keel_fast_mut_panic(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
+                            int32_t call_span_id, const char *msg, int32_t panic_span_id);
 int32_t keel_fast_minor_gc_retry(KeelRt *rt);
 KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                                 int32_t slot_count, int32_t entry_pc,
