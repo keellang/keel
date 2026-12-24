@@ -54,7 +54,7 @@ def build_live_keel(work: Path, jobs: int = 1) -> Path:
     snap_objs = boot.compile_runtime_objs(
         clang, boot.SEEDS / "runtime_snapshot", work / "rt_snap_objs", jobs=jobs, opt="-O0"
     )
-    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1, rt_objs=snap_objs, opt="-O0")
+    boot.link(clang, s1_ll, boot.SEEDS / "runtime_snapshot", stage1, rt_objs=snap_objs, opt="-O0", jobs=jobs, shard=(jobs > 1), obj_dir=work / "s1_ir_objs")
     if jobs > 1:
         with ThreadPoolExecutor(max_workers=1) as rt_pool:
             live_objs_fut = rt_pool.submit(
@@ -66,7 +66,7 @@ def build_live_keel(work: Path, jobs: int = 1) -> Path:
         s2_ll = boot.emit(stage1, work, 2)
         live_objs = boot.compile_runtime_objs(clang, boot.RUNTIME, work / "rt_live_objs", jobs=1, opt="-O0")
     stage2 = work / f"keel-stage2{EXE}"
-    boot.link(clang, s2_ll, boot.RUNTIME, stage2, rt_objs=live_objs, opt="-O0")
+    boot.link(clang, s2_ll, boot.RUNTIME, stage2, rt_objs=live_objs, opt="-O0", jobs=jobs, shard=(jobs > 1), obj_dir=work / "s2_ir_objs")
     return stage2
 
 
