@@ -881,7 +881,7 @@ function binary(at, op, a, b) {
 // Hash buckets use portable Keel hashes. Primitive keys (String/Int/Bool) use
 // a direct JS Map for O(1) lookup without UTF-8 encoding or BigInt FNV hashing,
 // computing e.hash lazily only if the Map/Set itself is hashed.
-const table = k => ({ k, ordered: new Set(), buckets: new Map(), prim: new Map() });
+const table = k => ({ k, ordered: new Set(), buckets: new Map(), prim: new Map(), shared: false, _entries: null });
 
 function isPrimKey(key) {
   const t = typeof key;
@@ -911,8 +911,8 @@ function addEntry(t, hash, key, item) {
   t.ordered.add(entry);
 }
 
-function tablePrimInsertDirect(recv, key, value) {
-  const t = recv.k === "builder" || recv.k === "mutable" ? recv.value : recv;
+function tablePrimInsertDirect(recv, key, value, discard = false) {
+  const t = writableTable(recv);
   const found = t.prim.get(key);
   if (t.k === "set") {
     if (found === undefined) {
@@ -927,13 +927,13 @@ function tablePrimInsertDirect(recv, key, value) {
     if (recv.k === "mutable") ++recv.version;
     return none;
   }
-  const prev = some(found.item);
+  const prev = discard ? unit : some(found.item);
   found.item = value;
   if (recv.k === "mutable") ++recv.version;
   return prev;
 }
 
-function tablePrimOp(t, op, key, value) {
+function tablePrimOp(t, op, key, value, discard = false) {
   const found = t.prim.get(key);
   switch (op) {
     case "get": return [found !== undefined ? some(found.item) : none, false];
@@ -950,7 +950,7 @@ function tablePrimOp(t, op, key, value) {
         addPrimEntry(t, key, value, null);
         return [none, true];
       }
-      const prev = some(found.item);
+      const prev = discard ? unit : some(found.item);
       found.item = value;
       return [prev, true];
     }
@@ -1193,11 +1193,11 @@ function equalFullSync(syncCall, key, a, b) {
   }
 }
 
-function* tableMember(call, t, op, key, value) {
-  if (isPrimKey(key)) return tablePrimOp(t, op, key, value);
+function* tableMember(call, t, op, key, value, discard = false) {
+  if (isPrimKey(key)) return tablePrimOp(t, op, key, value, discard);
   const hash = yield* hashValue(call, FNV_OFFSET, key);
   const found = yield* findEntry(call, t, hash, key);
-  const previous = found ? some(found.item) : none;
+  const previous = found && !discard ? some(found.item) : none;
   switch (op) {
     case "get": return [previous, false];
     case "contains": return [!!found, false];
@@ -1217,11 +1217,11 @@ function* tableMember(call, t, op, key, value) {
   }
 }
 
-function tableMemberSync(syncCall, t, op, key, value) {
-  if (isPrimKey(key)) return tablePrimOp(t, op, key, value);
+function tableMemberSync(syncCall, t, op, key, value, discard = false) {
+  if (isPrimKey(key)) return tablePrimOp(t, op, key, value, discard);
   const hash = hashValueSync(syncCall, FNV_OFFSET, key);
   const found = findEntrySync(syncCall, t, hash, key);
-  const previous = found ? some(found.item) : none;
+  const previous = found && !discard ? some(found.item) : none;
   switch (op) {
     case "get": return [previous, false];
     case "contains": return [!!found, false];
@@ -1239,6 +1239,12 @@ function tableMemberSync(syncCall, t, op, key, value) {
       return [t.k === "map" ? previous : !!found, !!found];
     default: return invalid(op);
   }
+}
+
+function newBuilder(seed, target) {
+  if (seed && (seed.k === "map" || seed.k === "set")) seed.shared = true;
+  const value = seed ?? (target === "Bytes" ? newByteBuilder() : newCollection(target));
+  return { k: "builder", value };
 }
 
 function newCollection(ty) {
@@ -1491,6 +1497,19 @@ function bytesToStringFast(d) {
   }
 }
 
+// Only length and checked byte reads can observe this VM-local representation.
+function stringByteView(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 128) return utf8Encoder.encode(s);
+  }
+  return s;
+}
+
+function byteViewAt(view, idx, at) {
+  if (idx < 0n || idx >= view.length) throw new Panic("index out of bounds", at);
+  return BYTE_BIG[typeof view === "string" ? view.charCodeAt(Number(idx)) : view[Number(idx)]];
+}
+
 function stringToBytesFast(a) {
   const len = a.length;
   if (len === 0) return bytes(emptyU8);
@@ -1606,16 +1625,45 @@ function stringOp(at, op, recv, b, c) {
   return unit;
 }
 
+function tableEntries(v) {
+  if (v._entries !== null) return v._entries;
+  const out = new Array(v.ordered.size);
+  let i = 0;
+  for (const e of v.ordered) out[i++] = tuple([e.key, e.item]);
+  return v._entries = list(out);
+}
+
 function snapshotTable(v) {
+  v.shared = true;
+  return v;
+}
+
+// Snapshots share the ordered entries until a writer needs its own entry objects.
+// Reuse the stored hashes so detaching never runs user equality or hash code.
+function writableTable(recv) {
+  const v = contents(recv);
+  if (!v.shared) {
+    v._entries = null;
+    return v;
+  }
   const copy = table(v.k);
   for (const e of v.ordered) {
     if (isPrimKey(e.key)) addPrimEntry(copy, e.key, e.item, e.hash);
     else addEntry(copy, e.hash, e.key, e.item);
   }
+  recv.value = copy;
   return copy;
 }
 
-function collectionMemberSync(at, syncCall, op, recv, b, c) {
+function popList(recv, discard) {
+  const items = contents(recv).items;
+  if (!items.length) return none;
+  const value = items.pop();
+  if (recv.k === "mutable") ++recv.version;
+  return discard ? unit : some(value);
+}
+
+function collectionMemberSync(at, syncCall, op, recv, b, c, discard = false) {
   const v = contents(recv);
   let result = unit, changed = false;
   switch (op) {
@@ -1641,14 +1689,9 @@ function collectionMemberSync(at, syncCall, op, recv, b, c) {
       if (op === "get" && v.k === "list") {
         return b >= 0n && b < v.items.length ? some(v.items[Number(b)]) : none;
       }
-      [result, changed] = tableMemberSync(syncCall, v, op, b, c);
+      [result, changed] = tableMemberSync(syncCall, op === "insert" || op === "remove" ? writableTable(recv) : v, op, b, c, discard);
       break;
-    case "entries": {
-      const out = new Array(v.ordered.size);
-      let idx = 0;
-      for (const e of v.ordered) out[idx++] = tuple([e.key, e.item]);
-      return list(out);
-    }
+    case "entries": return tableEntries(v);
     case "snapshot":
       return v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
     default: return stringOp(at, op, recv, b, c);
@@ -1657,7 +1700,7 @@ function collectionMemberSync(at, syncCall, op, recv, b, c) {
   return result;
 }
 
-function* collectionMember(at, call, op, args) {
+function* collectionMember(at, call, op, args, discard = false) {
   const [recv, b, c] = args;
   const v = contents(recv);
   let result = unit, changed = false;
@@ -1683,9 +1726,9 @@ function* collectionMember(at, call, op, args) {
       if (op === "get" && v.k === "list") {
         return b >= 0n && b < v.items.length ? some(v.items[Number(b)]) : none;
       }
-      [result, changed] = yield* tableMember(call, v, op, b, c);
+      [result, changed] = yield* tableMember(call, op === "insert" || op === "remove" ? writableTable(recv) : v, op, b, c, discard);
       break;
-    case "entries": return list(Array.from(v.ordered, e => tuple([e.key, e.item])));
+    case "entries": return tableEntries(v);
     case "snapshot":
       return v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
     default: return stringOp(at, op, recv, b, c);
@@ -1753,6 +1796,8 @@ class Scheduler {
   constructor() {
     this.ready = new Fifo();
     this.pendingAsync = 0;
+    this.vmTicks = 4096;
+    this.noImplicitYield = 0;
     this._waitResolve = null;
   }
 
@@ -1900,8 +1945,17 @@ class Scheduler {
   async runAsync(body) {
     const root = this.launch([], body);
     while (!root.outcome) {
+      // A ready task can keep requeueing itself while a timer or socket waits.
+      let turns = 64;
       while (!root.outcome && this.ready.length) {
         this._drainStep();
+        if (this.pendingAsync && --turns === 0 && !root.outcome && this.ready.length) {
+          await new Promise(resolve => {
+            if (typeof setImmediate === "function") setImmediate(resolve);
+            else setTimeout(resolve, 0);
+          });
+          turns = 64;
+        }
       }
       if (root.outcome) break;
       if (this.pendingAsync > 0) {
@@ -1973,7 +2027,7 @@ function* scope(at, task, body) {
   return value;
 }
 
-function* concurrency(at, call, op, imm, args) {
+function* concurrency(at, call, op, imm, args, scheduler = null) {
   const [a, b, c] = args;
   switch (op) {
     case "Atomic_op":
@@ -2003,12 +2057,14 @@ function* concurrency(at, call, op, imm, args) {
           if (a.poisoned) throw new Panic("mutex poisoned", at);
           if (a.locked) throw new Panic("mutex already locked", at);
           a.locked = true;
+          if (scheduler) scheduler.noImplicitYield++;
           try {
             return yield call(b.name, b.captures.concat([{ k: "guard", mutex: a }]));
           } catch (e) {
             if (e instanceof Panic) a.poisoned = true;
             throw e;
           } finally {
+            if (scheduler) scheduler.noImplicitYield--;
             a.locked = false;
           }
       }
@@ -2183,7 +2239,12 @@ const OP_COLL_PUSH_BYTE_K = 115;
 const OP_BR_LT_EDGE = 116;
 const OP_BR_GT_K = 117;
 const OP_SHOW_SCALAR = 118;
-const CELL_FWD_MODE = new Uint8Array(119);
+const OP_STR_BYTE_VIEW = 119;
+const OP_BYTE_VIEW_LEN = 120;
+const OP_BYTE_VIEW_AT = 121;
+const OP_GUARD_GET = 122;
+const OP_GUARD_SET = 123;
+const CELL_FWD_MODE = new Uint8Array(124);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
   OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
@@ -3251,6 +3312,13 @@ class Runtime {
             break;
           case "Io_op": site.opId = OP_IO_OP; break;
           case "Cell_new": site.opId = OP_CELL_NEW; break;
+          // Guard access cannot suspend. A with_lock callback using only
+          // get/set and synchronous calls can execute as one sync VM frame.
+          case "Mutex_op":
+            if (imm === "get") site.opId = OP_GUARD_GET;
+            else if (imm === "set") site.opId = OP_GUARD_SET;
+            else maySuspend = true;
+            break;
           case "Cell_get": site.opId = OP_CELL_GET; break;
           case "Cell_set": site.opId = OP_CELL_SET; break;
           case "Closure_make": {
@@ -3409,6 +3477,8 @@ class Runtime {
       for (let j = 0; j < dst.length; j++) edgeWritten[dst[j]] = 1;
     }
     const useCount = new Int32Array(slotCount);
+    // Non-negative counts become -1 only for proven non-escaping byte views.
+    const byteReads = new Int32Array(slotCount);
     const cellCand = new Uint8Array(slotCount);
     const cellBad = new Uint8Array(slotCount);
     const litDefCount = new Int32Array(slotCount);
@@ -3439,6 +3509,10 @@ class Runtime {
       } else {
         litDefCount[s.dst] = 2;
       }
+      if (s.opId === OP_FIELD_LEN || s.opId === OP_COLL_LEN || s.opId === OP_COLL_BYTE_AT ||
+          (s.opId === OP_INDEX && s.ty === "Int")) {
+        byteReads[s.a0]++;
+      }
       const sargs = s.args;
       for (let ai = 0; ai < sargs.length; ai++) {
         const arg = sargs[ai];
@@ -3460,6 +3534,16 @@ class Runtime {
     }
     const isConstBig = s => s >= 0 && litDefCount[s] === 1 && !edgeWritten[s];
 
+    // Uses include returns, control-flow edges and every argument position.
+    // A byte view must never reach a call, a slice or an escaping value.
+    if (!hasRecover) {
+      for (const site of sites) {
+        if (site?.opId === OP_STR_BYTES && !edgeWritten[site.dst] &&
+            byteReads[site.dst] > 0 && byteReads[site.dst] === useCount[site.dst]) {
+          byteReads[site.dst] = -1;
+        }
+      }
+    }
     const rawOp = new Int32Array(n);
     const rawD = new Int32Array(n);
     const rawA = new Int32Array(n);
@@ -3493,7 +3577,14 @@ class Runtime {
       let d = s.dst, a0 = s.a0, a1 = s.a1;
       let aux = s;
       let big = 0n;
-      if (opId === OP_LIT) {
+      if (opId === OP_COLL_POP) s.discard = !hasRecover && useCount[d] === 0;
+      if (opId === OP_STR_BYTES && byteReads[d] === -1) {
+        opId = OP_STR_BYTE_VIEW;
+      } else if (byteReads[a0] === -1 && (opId === OP_COLL_BYTE_AT || opId === OP_INDEX)) {
+        opId = OP_BYTE_VIEW_AT;
+      } else if (byteReads[a0] === -1 && (opId === OP_FIELD_LEN || opId === OP_COLL_LEN)) {
+        opId = OP_BYTE_VIEW_LEN;
+      } else if (opId === OP_LIT) {
         aux = s.aux;
       } else if (opId === OP_CELL_NEW && promoCell[s.dst]) {
         opId = OP_LOCAL_CELL_NEW;
@@ -3509,6 +3600,7 @@ class Runtime {
         aux = { owner: s.vOwner, tag: s.vTag, a2: s.a2 };
       } else if (opId === OP_COLL_SYNC && s.imm === "insert") {
         opId = OP_COLL_INSERT_PRIM;
+        s.discard = !hasRecover && useCount[d] === 0;
         aux = s;
       } else if (opId === OP_CALL_DIRECT && s.aux && s.argc === s.aux.params.length) {
         const callee = s.aux;
@@ -4490,6 +4582,8 @@ class Runtime {
       case OP_INT_TO_BITS: return floatBits64(a);
       case OP_INT_OTHER: return numberMember(at, site.imm, a, b);
       case OP_CELL_NEW: return { k: "cell", value: a };
+      case OP_GUARD_GET: return a.mutex.value;
+      case OP_GUARD_SET: a.mutex.value = b; return unit;
       case OP_CELL_GET: return a.value;
       case OP_CELL_SET: a.value = b; return unit;
       case OP_PAYLOAD: return variantItem(a, a1);
@@ -4513,7 +4607,7 @@ class Runtime {
         return v.k === "list" ? v.items[idx] : BYTE_BIG[v.data[idx]];
       }
       case OP_BUILDER_NEW:
-        return { k: "builder", value: (n > 0 ? a : undefined) ?? (site.aux === "Bytes" ? newByteBuilder() : newCollection(site.aux)) };
+        return newBuilder(n > 0 ? a : undefined, site.aux);
       case OP_BUILDER_FREEZE: {
         const value = contents(a);
         a.value = undefined;
@@ -4553,13 +4647,7 @@ class Runtime {
         return list(items);
       }
       case OP_COLL_NEW: return newCollection(site.ty);
-      case OP_COLL_POP: {
-        const v = contents(a);
-        if (v.items.length === 0) return none;
-        const r = some(v.items.pop());
-        if (a.k === "mutable") ++a.version;
-        return r;
-      }
+      case OP_COLL_POP: return popList(a, site.discard);
       case OP_COLL_SET: {
         const v = contents(a);
         if (b < 0n || b >= v.items.length) throw new Panic("index out of bounds", at);
@@ -4582,16 +4670,12 @@ class Runtime {
         const sop = site.imm;
         if ((sop === "insert" || sop === "contains" || sop === "remove") && isPrimKey(b)) {
           if (sop === "insert") return tablePrimInsertDirect(a, b, c);
-          const v = contents(a);
+          const v = sop === "contains" ? contents(a) : writableTable(a);
           const [r, changed] = tablePrimOp(v, sop, b, c);
           if (changed && a.k === "mutable") ++a.version;
           return r;
         }
-        if (sop === "entries") {
-          const v = contents(a), out = [];
-          for (const e of v.ordered) out.push(tuple([e.key, e.item]));
-          return list(out);
-        }
+        if (sop === "entries") return tableEntries(contents(a));
         if (sop === "snapshot") {
           const v = contents(a);
           return v.k === "list" ? list(v.items.slice()) : snapshotTable(v);
@@ -4604,8 +4688,8 @@ class Runtime {
       }
       case OP_COLL_INSERT_PRIM: {
         const c = n > 2 ? slots[site.a2] : undefined;
-        if (isPrimKey(b)) return tablePrimInsertDirect(a, b, c);
-        return collectionMemberSync(at, (nm, vs) => this.callSyncByName(depth + 1, at, nm, vs), "insert", a, b, c);
+        if (isPrimKey(b)) return tablePrimInsertDirect(a, b, c, site.discard);
+        return collectionMemberSync(at, (nm, vs) => this.callSyncByName(depth + 1, at, nm, vs), "insert", a, b, c, site.discard);
       }
       case OP_FIELD_LEN: return field(at, a, "len");
       case OP_STR_PUSH: pushStringFast(contents(a), b); return unit;
@@ -4818,6 +4902,8 @@ class Runtime {
               case OP_LIT: slots[d] = aux[p >> 2]; continue;
               case OP_LOCAL_CELL_NEW:
               case OP_LOCAL_CELL_GET: slots[d] = slots[a0]; continue;
+              case OP_GUARD_GET: slots[d] = slots[a0].mutex.value; continue;
+              case OP_GUARD_SET: slots[a0].mutex.value = slots[a1]; slots[d] = unit; continue;
               case OP_LOCAL_CELL_SET: slots[a0] = slots[a1]; slots[d] = unit; continue;
               case OP_LOCAL_CELL_ADD_K: {
                 const r = slots[a0] + big[p >> 2];
@@ -4859,7 +4945,7 @@ class Runtime {
               case OP_VARIANT_3: { const vi = aux[p >> 2]; slots[d] = new Variant(vi.owner, vi.tag, 3, slots[a0], slots[a1], slots[vi.a2], null); continue; }
               case OP_BUILDER_NEW: {
                 const site = sites[p >> 2];
-                slots[d] = { k: "builder", value: (site.argc > 0 ? slots[a0] : undefined) ?? (site.aux === "Bytes" ? newByteBuilder() : newCollection(site.aux)) };
+                slots[d] = newBuilder(site.argc > 0 ? slots[a0] : undefined, site.aux);
                 continue;
               }
               case OP_BUILDER_FREEZE: {
@@ -4909,11 +4995,7 @@ class Runtime {
               case OP_COLL_SYNC: {
                 const site = sites[p >> 2], sop = site.imm;
                 if (sop === "entries") {
-                  const ord = contents(slots[a0]).ordered;
-                  const out = new Array(ord.size);
-                  let ei = 0;
-                  for (const e of ord) out[ei++] = { k: "tuple", items: [e.key, e.item] };
-                  slots[d] = { k: "list", items: out };
+                  slots[d] = tableEntries(contents(slots[a0]));
                   continue;
                 }
                 if (sop === "snapshot") {
@@ -5016,7 +5098,7 @@ class Runtime {
                 const va = slots[a0], vb = slots[a1];
                 if (isPrimKey(vb)) {
                   const site = sites[p >> 2];
-                  slots[d] = tablePrimInsertDirect(va, vb, site.argc > 2 ? slots[site.a2] : undefined);
+                  slots[d] = tablePrimInsertDirect(va, vb, site.argc > 2 ? slots[site.a2] : undefined, site.discard);
                 } else {
                   cur.pc = pc;
                   this.vmSp = sp + 1;
@@ -5058,6 +5140,10 @@ class Runtime {
                 slots[d] = unit;
                 continue;
               }
+              case OP_COLL_POP: slots[d] = popList(slots[a0], sites[p >> 2].discard); continue;
+              case OP_STR_BYTE_VIEW: slots[d] = stringByteView(slots[a0]); continue;
+              case OP_BYTE_VIEW_LEN: slots[d] = BigInt(slots[a0].length); continue;
+              case OP_BYTE_VIEW_AT: slots[d] = byteViewAt(slots[a0], slots[a1], sites[p >> 2].at); continue;
               case OP_STR_RUNE_LEN: slots[d] = BigInt(countRunes(slots[a0])); continue;
             case OP_SHOW_SCALAR: {
               const sv = slots[a0];
@@ -5274,6 +5360,11 @@ class Runtime {
     outer: for (;;) {
       try {
         for (;;) {
+          // After IO wakes, its continuation is ready and no longer pending.
+          if (!this.scheduler.noImplicitYield && (this.scheduler.pendingAsync || this.scheduler.ready.length) && --this.scheduler.vmTicks === 0) {
+            this.scheduler.vmTicks = 4096;
+            yield yieldTurn;
+          }
           const p = pc;
           const op = code[p];
           const d = code[p + 1];
@@ -5355,6 +5446,8 @@ class Runtime {
             case OP_LIT: slots[d] = aux[p >> 2]; continue;
             case OP_LOCAL_CELL_NEW:
             case OP_LOCAL_CELL_GET: slots[d] = slots[a0]; continue;
+            case OP_GUARD_GET: slots[d] = slots[a0].mutex.value; continue;
+            case OP_GUARD_SET: slots[a0].mutex.value = slots[a1]; slots[d] = unit; continue;
             case OP_LOCAL_CELL_SET: slots[a0] = slots[a1]; slots[d] = unit; continue;
             case OP_LOCAL_CELL_ADD_K: {
               const r = slots[a0] + big[p >> 2];
@@ -5386,6 +5479,10 @@ class Runtime {
             case OP_INT_WRAP_ADD_K: slots[d] = BigInt.asIntN(64, slots[a0] + big[p >> 2]); continue;
             case OP_INT_WRAP_SUB_K: slots[d] = BigInt.asIntN(64, slots[a0] - big[p >> 2]); continue;
             case OP_INT_WRAP_MUL_K: slots[d] = BigInt.asIntN(64, slots[a0] * big[p >> 2]); continue;
+            case OP_COLL_POP: slots[d] = popList(slots[a0], sites[p >> 2].discard); continue;
+            case OP_STR_BYTE_VIEW: slots[d] = stringByteView(slots[a0]); continue;
+            case OP_BYTE_VIEW_LEN: slots[d] = BigInt(slots[a0].length); continue;
+            case OP_BYTE_VIEW_AT: slots[d] = byteViewAt(slots[a0], slots[a1], sites[p >> 2].at); continue;
             case OP_STR_RUNE_LEN: slots[d] = BigInt(countRunes(slots[a0])); continue;
             case OP_SHOW_SCALAR: {
               const sv = slots[a0];
@@ -5489,12 +5586,17 @@ class Runtime {
                 if (imm === "send") {
                   if (va.closed) throw new Panic("send on closed channel", site.at);
                   const vb = slots[a1];
-                  let delivered = false;
-                  for (const wake of va.readers) {
-                    va.readers.delete(wake);
-                    if (wake(some(vb))) { delivered = true; break; }
+                  if (!va.readers.size) {
+                    va.messages.push(vb);
+                  } else {
+                    const message = some(vb);
+                    let delivered = false;
+                    for (const wake of va.readers) {
+                      va.readers.delete(wake);
+                      if (wake(message)) { delivered = true; break; }
+                    }
+                    if (!delivered) va.messages.push(vb);
                   }
-                  if (!delivered) va.messages.push(vb);
                   slots[d] = unit;
                   continue;
                 }
@@ -5521,8 +5623,6 @@ class Runtime {
               }
               if (sop === "Mutex_op") {
                 const imm = site.imm, va = slots[a0];
-                if (imm === "get") { slots[d] = va.mutex.value; continue; }
-                if (imm === "set") { va.mutex.value = slots[a1]; slots[d] = unit; continue; }
                 if (imm === "new") { slots[d] = { k: "mutex", value: va, locked: false, poisoned: false }; continue; }
                 if (imm === "with_lock") {
                   if (va.poisoned) throw new Panic("mutex poisoned", site.at);
@@ -5532,9 +5632,12 @@ class Runtime {
                   if (cbFn && !cbFn.canSuspend) {
                     va.locked = true;
                     try {
-                      const guard = { k: "guard", mutex: va };
+                      const guard = va.guard ??= { k: "guard", mutex: va };
                       const cargs = cb.captures.length ? cb.captures.concat([guard]) : [guard];
-                      slots[d] = this.callSync(task, null, depth + 1, site.at, cbFn, cargs, cargs.length);
+                      if (!cbFn.termsDecoded) decodeFnTerms(this.stepDecoder, cbFn);
+                      slots[d] = cbFn.terms !== null && !cbFn.fastExec
+                        ? this.runSyncVM(depth + 1, site.at, cbFn, cargs, cargs.length)
+                        : this.callSync(task, null, depth + 1, site.at, cbFn, cargs, cargs.length);
                     } catch (e) {
                       if (e instanceof Panic) va.poisoned = true;
                       throw e;
@@ -5547,7 +5650,7 @@ class Runtime {
               }
               if (sop === "Builder_new") {
                 const va = site.argc > 0 ? slots[a0] : undefined;
-                slots[d] = { k: "builder", value: va ?? (site.aux === "Bytes" ? newByteBuilder() : newCollection(site.aux)) };
+                slots[d] = newBuilder(va, site.aux);
                 continue;
               }
               if (sop === "Builder_freeze") {
@@ -5605,11 +5708,14 @@ class Runtime {
             continue outer;
           }
           const cb = guard.cleanup;
+          this.scheduler.noImplicitYield++;
           try { yield this.call(task, null, depth, failure.at, cb.name, cb.captures); }
           catch (ce) {
             if (!(ce instanceof Panic)) throw ce;
             const messages = failure.suppressed.concat([[ce.message, ce.at]], ce.suppressed);
             failure = new Panic(failure.message, failure.at, messages);
+          } finally {
+            this.scheduler.noImplicitYield--;
           }
         }
         if (failure) throw failure;
@@ -5866,13 +5972,7 @@ class Runtime {
         if (a.k === "mutable") ++a.version;
         return unit;
       }
-      case OP_COLL_POP: {
-        const v = contents(a);
-        if (v.items.length === 0) return none;
-        const r = some(v.items.pop());
-        if (a.k === "mutable") ++a.version;
-        return r;
-      }
+      case OP_COLL_POP: return popList(a, site.discard);
       case OP_COLL_SET: {
         const v = contents(a);
         const len = v.items.length;
@@ -5894,7 +5994,7 @@ class Runtime {
           return collectionMemberSync(at, null, op, a, b, c);
         }
         if ((op === "insert" || op === "contains" || op === "remove") && isPrimKey(b)) {
-          const v = contents(a);
+          const v = op === "contains" ? contents(a) : writableTable(a);
           const [r, changed] = tablePrimOp(v, op, b, c);
           if (changed && a.k === "mutable") ++a.version;
           return r;
@@ -5929,8 +6029,7 @@ class Runtime {
       }
       case OP_BUILDER_NEW: {
         const target = site.aux;
-        const value = a ?? (target === "Bytes" ? newByteBuilder() : newCollection(target));
-        return { k: "builder", value };
+        return newBuilder(a, target);
       }
       case OP_BUILDER_FREEZE: {
         const value = contents(a);
@@ -5941,6 +6040,8 @@ class Runtime {
       case OP_STRING_OP:
         return stringOp(at, site.imm, a, b, c);
       case OP_CELL_NEW: return { k: "cell", value: a };
+      case OP_GUARD_GET: return a.mutex.value;
+      case OP_GUARD_SET: a.mutex.value = b; return unit;
       case OP_CELL_GET: return a.value;
       case OP_CELL_SET: a.value = b; return unit;
       case OP_CLOSURE_MAKE: {
@@ -6500,7 +6601,7 @@ class Runtime {
     }
   }
 
-  *instruction(f, { op, imm, at, ty }, args) {
+  *instruction(f, { op, imm, at, ty, discard }, args) {
     const [a, b, c] = args;
     const call = (name, vs) => this.call(f.task, f.budget, f.depth + 1, at, name, vs);
     switch (op) {
@@ -6558,11 +6659,10 @@ class Runtime {
         return v.k === "list" ? v.items[i] : BigInt(v.data[i]);
       }
       case "Collection_new": return newCollection(ty);
-      case "Collection_op": case "Builder_op": return yield* collectionMember(at, call, imm, args);
+      case "Collection_op": case "Builder_op": return yield* collectionMember(at, call, imm, args, discard);
       case "Builder_new": {
         const target = ty.slice("Scoped_mut:".length);
-        const value = a ?? (target === "Bytes" ? newByteBuilder() : newCollection(target));
-        return { k: "builder", value };
+        return newBuilder(a, target);
       }
       case "Builder_freeze": {
         const value = contents(a);
@@ -6591,7 +6691,12 @@ class Runtime {
       case "Defer_push": f.guards.push({ cleanup: a }); return unit;
       case "Defer_run": {
         const cb = f.guards.pop().cleanup;
-        yield this.call(f.task, f.budget, f.depth, at, cb.name, cb.captures);
+        this.scheduler.noImplicitYield++;
+        try {
+          yield this.call(f.task, f.budget, f.depth, at, cb.name, cb.captures);
+        } finally {
+          this.scheduler.noImplicitYield--;
+        }
         return unit;
       }
       case "Recover_enter": f.guards.push({ handler: imm }); return unit;
@@ -6600,7 +6705,7 @@ class Runtime {
       case "Trace": if (!f.budget) this.trace.push(a); return unit;
       case "Ref_eq": return a === b;
       case "Atomic_op": case "Mutex_op": case "Channel_op": case "Task_op":
-        return yield* concurrency(at, call, op, imm, args);
+        return yield* concurrency(at, call, op, imm, args, this.scheduler);
       case "Async_spawn": {
         const child = this.scheduler.launch(f.task.scope, task => this.call(task, f.budget, 1, at, a.name, a.captures));
         f.task.scope.push(child);
