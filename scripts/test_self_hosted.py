@@ -1060,12 +1060,47 @@ def suite_five_way_parity(keel):
             )
             return 4
 
+        def _check_wasm_sync_jit():
+            if not node:
+                return 0
+            jit_src = os.path.join(tmp, "wasm_sync_jit_edge.keel")
+            jit_wasm = os.path.join(tmp, "wasm_sync_jit_edge.wasm")
+            write_file(
+                jit_src,
+                "fn neg_sub(x: Int) -> Int / {} { let y = x - (-1); y - (-5) }\n"
+                "fn boom(n: Int) -> Int / {} = if n <= 0 { panic(\"jb\") } else { 1 + boom(n - 1) }\n"
+                "fn deep_rec(n: Int) -> Int / {} = if n <= 0 { 0 } else { 1 + deep_rec(n - 1) }\n"
+                "fn make_add(k: Int) -> fn(Int) -> Int / {} = { x => x + k }\n"
+                "fn call_ind(f: fn(Int) -> Int / {}, x: Int) -> Int / {} = f(x)\n"
+                "fn main() -> Int / Mut {\n"
+                "  let add5 = make_add(5)\n"
+                "  let mut s = 0\n"
+                "  let mut i = 0\n"
+                "  while i < 64 {\n"
+                "    s = s + neg_sub(i) + call_ind(add5, i)\n"
+                "    s = s + match recover { boom(4) } { .Ok(v) => v, .Err(_) => 7 }\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  let d = deep_rec(180)\n"
+                "  let db = match recover { boom(150) } { .Ok(v) => v, .Err(_) => 321 }\n"
+                "  s + d + db\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-wasm", jit_wasm, "--opt", "--no-cache", "--file", jit_src])
+            host = os.path.join(REPO, "runtime/keel_wasm_host.mjs")
+            r_jit = json.loads(run_cmd([node, host, jit_wasm]).stdout.decode("utf-8"))
+            r_no = json.loads(run_cmd([node, host, jit_wasm], env=make_env({"KEEL_WASM_NO_JIT": "1"})).stdout.decode("utf-8"))
+            assert r_jit["status"] == "ok" and r_no["status"] == "ok", f"WASM JIT status mismatch: {r_jit} vs {r_no}"
+            assert r_jit["value"] == r_no["value"], f"WASM JIT vs NO_JIT value mismatch: {r_jit} vs {r_no}"
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
             _check_fast_guard,
             _check_stdin_cap,
             _check_wasm_wave3_v8,
+            _check_wasm_sync_jit,
             _check_native_wave3_guards,
         ]
         checks += sum(parallel_call(tasks))
