@@ -5313,6 +5313,31 @@ public final class KeelRt {
     public static long simdUnpackHiI64(Object v) { return ((KSimd) v).hi; }
     public static double simdUnpackLoF64(Object v) { return Double.longBitsToDouble(((KSimd) v).lo); }
     public static double simdUnpackHiF64(Object v) { return Double.longBitsToDouble(((KSimd) v).hi); }
+    public static long simdU8x16Splat(long b) {
+        return (b & 0xffL) * 0x0101010101010101L;
+    }
+    public static long simdU8x16Add(long a, long b) {
+        long t = (a & 0x7f7f7f7f7f7f7f7fL) + (b & 0x7f7f7f7f7f7f7f7fL);
+        return t ^ ((a ^ b) & 0x8080808080808080L);
+    }
+    public static long simdU8x16Sub(long a, long b) {
+        long d = (a | 0x8080808080808080L) - (b & 0x7f7f7f7f7f7f7f7fL);
+        return d ^ ((a ^ ~b) & 0x8080808080808080L);
+    }
+    public static long simdU8x16SatAdd(long a, long b) {
+        long t = (a & 0x7f7f7f7f7f7f7f7fL) + (b & 0x7f7f7f7f7f7f7f7fL);
+        long s = a ^ b;
+        long ovf = ((a & b) | (s & t)) & 0x8080808080808080L;
+        return (t ^ (s & 0x8080808080808080L)) | ((ovf >>> 7) * 0xffL);
+    }
+    public static long simdU8x16SatSub(long a, long b) {
+        return ~simdU8x16SatAdd(~a, b);
+    }
+    public static long simdU8x16SumU64(long lo, long hi) {
+        long mf = 0x00ff00ff00ff00ffL;
+        long s0 = ((lo & mf) + ((lo >>> 8) & mf)) + ((hi & mf) + ((hi >>> 8) & mf));
+        return (s0 * 0x0001000100010001L) >>> 48;
+    }
     public static Object variant1(String owner, String tag, Object a0) {
         return KVariant.of1(owner, tag, a0);
     }
