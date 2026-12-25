@@ -665,102 +665,311 @@ public final class KeelRt {
             return new KList(new ArrayList<Object>(items));
         }
     }
-    static final class KEntry {
-        final long hash;
-        final Object key;
-        Object item;
-        KEntry next;
-        KEntry(long hash, Object key, Object item, KEntry next) {
-            this.hash = hash;
-            this.key = key;
-            this.item = item;
-            this.next = next;
-        }
-    }
+    private static final Object UNBOXED_I64 = new Object();
+
     static final class KTable {
-        ArrayList<KEntry> ordered;
+        private static final int INITIAL_CAP = 8;
+        int[] buckets;
+        long[] hashes;
+        long[] keyI64;
+        Object[] keys;
+        long[] itemI64;
+        Object[] items;
+        int[] bucketNext;
+        int[] orderPrev;
+        int[] orderNext;
+        int count;
+        int highWater;
+        int freeHead;
+        int orderHead;
+        int orderTail;
         private boolean shared;
-        KEntry[] buckets;
+
         KTable() {
-            this.ordered = new ArrayList<KEntry>(4);
+            this.freeHead = -1;
+            this.orderHead = -1;
+            this.orderTail = -1;
         }
+
         KTable(int cap) {
-            this.ordered = new ArrayList<KEntry>(cap > 4 ? cap : 4);
+            this.freeHead = -1;
+            this.orderHead = -1;
+            this.orderTail = -1;
             if (cap > 0) {
-                int bcap = 8;
-                while (bcap < cap) bcap <<= 1;
-                this.buckets = new KEntry[bcap];
+                int bcap = INITIAL_CAP;
+                while (bcap < cap) {
+                    if (bcap > (1 << 29)) throw new OutOfMemoryError("KTable capacity overflow");
+                    bcap <<= 1;
+                }
+                initArrays(bcap);
             }
         }
-        private static int bucketIdx(long h, int mask) {
+
+        private KTable(KTable src) {
+            this.buckets = src.buckets;
+            this.hashes = src.hashes;
+            this.keyI64 = src.keyI64;
+            this.keys = src.keys;
+            this.itemI64 = src.itemI64;
+            this.items = src.items;
+            this.bucketNext = src.bucketNext;
+            this.orderPrev = src.orderPrev;
+            this.orderNext = src.orderNext;
+            this.count = src.count;
+            this.highWater = src.highWater;
+            this.freeHead = src.freeHead;
+            this.orderHead = src.orderHead;
+            this.orderTail = src.orderTail;
+            this.shared = true;
+        }
+
+        private void initArrays(int bcap) {
+            int[] b = new int[bcap];
+            Arrays.fill(b, -1);
+            this.buckets = b;
+            this.hashes = new long[bcap];
+            this.keyI64 = null;
+            this.keys = new Object[bcap];
+            this.itemI64 = null;
+            this.items = new Object[bcap];
+            this.bucketNext = new int[bcap];
+            this.orderPrev = new int[bcap];
+            this.orderNext = new int[bcap];
+        }
+
+        static int bucketIdx(long h, int mask) {
             return ((int) (h ^ (h >>> 32))) & mask;
         }
-        private KTable(KTable src) {
-            ordered = src.ordered;
-            buckets = src.buckets;
-            shared = true;
+
+        Object keyAt(int slot) {
+            Object k = keys[slot];
+            return k == UNBOXED_I64 ? Long.valueOf(keyI64[slot]) : k;
         }
+
+        Object itemAt(int slot) {
+            Object v = items[slot];
+            return v == UNBOXED_I64 ? Long.valueOf(itemI64[slot]) : v;
+        }
+
+        Object someItemAt(int slot) {
+            Object v = items[slot];
+            return v == UNBOXED_I64 ? someI64(itemI64[slot]) : some(v);
+        }
+
         KTable snapshot() {
+            if (count == 0) return new KTable();
             shared = true;
             return new KTable(this);
         }
-        // Resizing rewires bucket chains. Detach the entries too, retaining the
-        // identity of the target within the new table without rehashing keys.
-        private KEntry writable(KEntry target) {
-            if (!shared) return target;
-            KTable out = new KTable(ordered.size());
-            KEntry replacement = null;
-            for (KEntry e : ordered) {
-                out.add(e.hash, e.key, e.item);
-                if (e == target) replacement = out.ordered.get(out.ordered.size() - 1);
-            }
-            ordered = out.ordered;
-            buckets = out.buckets;
+
+        private void clearEmpty() {
+            buckets = null;
+            hashes = null;
+            keyI64 = null;
+            keys = null;
+            itemI64 = null;
+            items = null;
+            bucketNext = null;
+            orderPrev = null;
+            orderNext = null;
+            count = 0;
+            highWater = 0;
+            freeHead = -1;
+            orderHead = -1;
+            orderTail = -1;
             shared = false;
-            return replacement;
         }
-        void replace(KEntry e, Object value) {
-            writable(e).item = value;
+
+        // Preserve slot indices across detach so looked-up slots remain valid.
+        private void detach() {
+            if (count == 0 || buckets == null) {
+                clearEmpty();
+                return;
+            }
+            int cap = hashes.length;
+            int hw = highWater;
+            int[] nb = buckets.clone();
+            long[] nh = new long[cap];
+            long[] nki = keyI64 != null ? new long[cap] : null;
+            Object[] nk = new Object[cap];
+            long[] nvi = itemI64 != null ? new long[cap] : null;
+            Object[] nv = new Object[cap];
+            int[] nbn = new int[cap];
+            int[] nop = new int[cap];
+            int[] non = new int[cap];
+            System.arraycopy(hashes, 0, nh, 0, hw);
+            if (nki != null) System.arraycopy(keyI64, 0, nki, 0, hw);
+            System.arraycopy(keys, 0, nk, 0, hw);
+            if (nvi != null) System.arraycopy(itemI64, 0, nvi, 0, hw);
+            System.arraycopy(items, 0, nv, 0, hw);
+            System.arraycopy(bucketNext, 0, nbn, 0, hw);
+            System.arraycopy(orderPrev, 0, nop, 0, hw);
+            System.arraycopy(orderNext, 0, non, 0, hw);
+            buckets = nb;
+            hashes = nh;
+            keyI64 = nki;
+            keys = nk;
+            itemI64 = nvi;
+            items = nv;
+            bucketNext = nbn;
+            orderPrev = nop;
+            orderNext = non;
+            shared = false;
         }
-        void add(long h, Object k, Object v) {
-            if (shared) writable(null);
-            if (buckets == null) {
-                buckets = new KEntry[8];
-            } else if (ordered.size() >= buckets.length) {
-                int newCap = buckets.length << 1;
-                KEntry[] ntab = new KEntry[newCap];
-                int nmask = newCap - 1;
-                int n = ordered.size();
-                for (int i = 0; i < n; i++) {
-                    KEntry cur = ordered.get(i);
-                    int bi = bucketIdx(cur.hash, nmask);
-                    cur.next = ntab[bi];
-                    ntab[bi] = cur;
+
+        // Rehash strictly by walking live insertion-order chain (orderHead -> orderNext),
+        // compacting live entries into [0..count) and clearing the free list.
+        private void rehashCompact(int newCap) {
+            int[] nb = new int[newCap];
+            Arrays.fill(nb, -1);
+            int mask = newCap - 1;
+            long[] oldH = hashes;
+            long[] oldKI = keyI64;
+            Object[] oldK = keys;
+            long[] oldVI = itemI64;
+            Object[] oldV = items;
+            int[] oldON = orderNext;
+            long[] nh = new long[newCap];
+            long[] nki = oldKI != null ? new long[newCap] : null;
+            Object[] nk = new Object[newCap];
+            long[] nvi = oldVI != null ? new long[newCap] : null;
+            Object[] nv = new Object[newCap];
+            int[] nbn = new int[newCap];
+            int[] nop = new int[newCap];
+            int[] non = new int[newCap];
+            int dst = 0;
+            for (int cur = orderHead; cur >= 0; cur = oldON[cur]) {
+                long h = oldH[cur];
+                nh[dst] = h;
+                if (nki != null) nki[dst] = oldKI[cur];
+                nk[dst] = oldK[cur];
+                if (nvi != null) nvi[dst] = oldVI[cur];
+                nv[dst] = oldV[cur];
+                int bi = bucketIdx(h, mask);
+                nbn[dst] = nb[bi];
+                nb[bi] = dst;
+                nop[dst] = dst - 1;
+                non[dst] = dst + 1;
+                dst++;
+            }
+            if (dst == 0) {
+                orderHead = -1;
+                orderTail = -1;
+            } else {
+                orderHead = 0;
+                orderTail = dst - 1;
+                non[dst - 1] = -1;
+            }
+            buckets = nb;
+            hashes = nh;
+            keyI64 = nki;
+            keys = nk;
+            itemI64 = nvi;
+            items = nv;
+            bucketNext = nbn;
+            orderPrev = nop;
+            orderNext = non;
+            highWater = dst;
+            freeHead = -1;
+            shared = false;
+        }
+
+        private void addRaw(long h, long ki, Object k, long vi, Object v) {
+            int[] b = buckets;
+            if (b == null) {
+                if (shared) clearEmpty();
+                initArrays(INITIAL_CAP);
+                b = buckets;
+            } else if (count >= b.length) {
+                if (b.length > (1 << 29)) throw new OutOfMemoryError("KTable capacity overflow");
+                rehashCompact(b.length << 1);
+                b = buckets;
+            } else if (shared) {
+                detach();
+                b = buckets;
+            }
+            int slot;
+            if (freeHead >= 0) {
+                slot = freeHead;
+                freeHead = bucketNext[slot];
+            } else {
+                slot = highWater++;
+            }
+            int bi = bucketIdx(h, b.length - 1);
+            hashes[slot] = h;
+            if (k == UNBOXED_I64) {
+                if (keyI64 == null) keyI64 = new long[b.length];
+                keyI64[slot] = ki;
+            }
+            keys[slot] = k;
+            if (v == UNBOXED_I64) {
+                if (itemI64 == null) itemI64 = new long[b.length];
+                itemI64[slot] = vi;
+            }
+            items[slot] = v;
+            bucketNext[slot] = b[bi];
+            b[bi] = slot;
+            int tail = orderTail;
+            orderPrev[slot] = tail;
+            orderNext[slot] = -1;
+            if (tail < 0) orderHead = slot;
+            else orderNext[tail] = slot;
+            orderTail = slot;
+            count++;
+        }
+
+        void add(long h, Object key, Object item) {
+            if (key instanceof Long) {
+                long ki = ((Long) key).longValue();
+                if (item instanceof Long) addRaw(h, ki, UNBOXED_I64, ((Long) item).longValue(), UNBOXED_I64);
+                else addRaw(h, ki, UNBOXED_I64, 0L, item);
+            } else if (item instanceof Long) {
+                addRaw(h, 0L, key, ((Long) item).longValue(), UNBOXED_I64);
+            } else {
+                addRaw(h, 0L, key, 0L, item);
+            }
+        }
+
+        void replaceAt(int slot, Object item) {
+            if (shared) detach();
+            if (item instanceof Long) {
+                if (itemI64 == null) itemI64 = new long[hashes.length];
+                itemI64[slot] = ((Long) item).longValue();
+                items[slot] = UNBOXED_I64;
+            } else {
+                if (itemI64 != null) itemI64[slot] = 0L;
+                items[slot] = item;
+            }
+        }
+
+        void removeAt(int slot) {
+            if (shared) detach();
+            int[] b = buckets;
+            int bi = bucketIdx(hashes[slot], b.length - 1);
+            int prev = -1;
+            for (int cur = b[bi]; cur >= 0; cur = bucketNext[cur]) {
+                if (cur == slot) {
+                    if (prev < 0) b[bi] = bucketNext[cur];
+                    else bucketNext[prev] = bucketNext[cur];
+                    break;
                 }
-                buckets = ntab;
+                prev = cur;
             }
-            int slot = bucketIdx(h, buckets.length - 1);
-            KEntry e = new KEntry(h, k, v, buckets[slot]);
-            buckets[slot] = e;
-            ordered.add(e);
-        }
-        void remove(KEntry e) {
-            e = writable(e);
-            if (buckets != null) {
-                int slot = bucketIdx(e.hash, buckets.length - 1);
-                KEntry prev = null;
-                for (KEntry cur = buckets[slot]; cur != null; cur = cur.next) {
-                    if (cur == e) {
-                        if (prev == null) buckets[slot] = cur.next;
-                        else prev.next = cur.next;
-                        break;
-                    }
-                    prev = cur;
-                }
-            }
-            for (int i = 0; i < ordered.size(); i++) {
-                if (ordered.get(i) == e) { ordered.remove(i); break; }
-            }
+            int op = orderPrev[slot];
+            int on = orderNext[slot];
+            if (op < 0) orderHead = on;
+            else orderNext[op] = on;
+            if (on < 0) orderTail = op;
+            else orderPrev[on] = op;
+            if (keyI64 != null) keyI64[slot] = 0L;
+            keys[slot] = null;
+            if (itemI64 != null) itemI64[slot] = 0L;
+            items[slot] = null;
+            orderPrev[slot] = -1;
+            orderNext[slot] = -1;
+            bucketNext[slot] = freeHead;
+            freeHead = slot;
+            count--;
         }
     }
     static final class KSet { final KTable table; KSet(KTable t) { this.table = t; } }
@@ -3655,8 +3864,8 @@ public final class KeelRt {
     }
     private static int colLen(Object c) {
         if (c instanceof KList) return ((KList) c).size();
-        if (c instanceof KSet) return ((KSet) c).table.ordered.size();
-        if (c instanceof KMap) return ((KMap) c).table.ordered.size();
+        if (c instanceof KSet) return ((KSet) c).table.count;
+        if (c instanceof KMap) return ((KMap) c).table.count;
         if (c instanceof KBytes) return ((KBytes) c).len;
         if (c instanceof KSlice) return ((KSlice) c).len;
         if (c instanceof KByteBuilder) return ((KByteBuilder) c).len;
@@ -3846,14 +4055,7 @@ public final class KeelRt {
         }
         if (recv instanceof KMap) {
             KTable t = ((KMap) recv).table;
-            if ("entries".equals(op)) {
-                ArrayList<Object> out = new ArrayList<Object>(t.ordered.size());
-                for (int i = 0; i < t.ordered.size(); i++) {
-                    KEntry e = t.ordered.get(i);
-                    out.add(new KTuple(e.key, e.item));
-                }
-                return new KList(out);
-            }
+            if ("entries".equals(op)) return tableEntries(t);
             if ("snapshot".equals(op)) return new KMap(t.snapshot());
             return tableOp(spanId, depth, rawRecv, t, true, op, args);
         }
@@ -3890,12 +4092,25 @@ public final class KeelRt {
     }
     private long tableHash(int spanId, int depth, long h, KTable t, boolean isMap) {
         long sum = 0L;
-        for (int i = 0; i < t.ordered.size(); i++) {
-            KEntry e = t.ordered.get(i);
-            long ent = isMap ? hashValue(spanId, depth, fnvWord(FNV_OFFSET, e.hash), e.item) : e.hash;
-            sum += ent;
+        if (t.count > 0) {
+            int[] on = t.orderNext;
+            long[] th = t.hashes;
+            Object[] tv = t.items;
+            long[] tvi = t.itemI64;
+            for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+                long eh = th[cur];
+                long ent;
+                if (isMap) {
+                    Object ev = tv[cur];
+                    long vh = fnvWord(FNV_OFFSET, eh);
+                    ent = ev == UNBOXED_I64 ? fnvWriteInt(vh, tvi[cur]) : hashValue(spanId, depth, vh, ev);
+                } else {
+                    ent = eh;
+                }
+                sum += ent;
+            }
         }
-        return fnvWord(fnvWord(fnvByte(h, isMap ? 0x16 : 0x15), (long) t.ordered.size()), sum);
+        return fnvWord(fnvWord(fnvByte(h, isMap ? 0x16 : 0x15), (long) t.count), sum);
     }
     private long nominalHash(int spanId, int depth, long h, String owner, Object key) {
         int fnId = funcByName.get(owner + ".hash").intValue();
@@ -3934,26 +4149,54 @@ public final class KeelRt {
         if (key instanceof KSet) return tableHash(spanId, depth, h, ((KSet) key).table, false);
         throw new IllegalStateException("value has no inherent Hashable");
     }
-    private KEntry tableLookup(int spanId, int depth, KTable t, long h, Object key) {
-        KEntry[] tab = t.buckets;
-        if (tab == null) return null;
-        for (KEntry e = tab[KTable.bucketIdx(h, tab.length - 1)]; e != null; e = e.next) {
-            if (e.hash == h && compareValue(spanId, depth, true, e.key, key)) return e;
+    private int tableLookupI64(int spanId, int depth, KTable t, long h, long kv) {
+        int[] tab = t.buckets;
+        if (tab == null) return -1;
+        long[] hashes = t.hashes;
+        long[] keyI64 = t.keyI64;
+        Object[] keys = t.keys;
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == UNBOXED_I64) {
+                    if (keyI64[cur] == kv) return cur;
+                } else if (compareValue(spanId, depth, true, ek, Long.valueOf(kv))) {
+                    return cur;
+                }
+            }
         }
-        return null;
+        return -1;
+    }
+    private int tableLookup(int spanId, int depth, KTable t, long h, Object key) {
+        if (key instanceof Long) return tableLookupI64(spanId, depth, t, h, ((Long) key).longValue());
+        int[] tab = t.buckets;
+        if (tab == null) return -1;
+        long[] hashes = t.hashes;
+        Object[] keys = t.keys;
+        long[] keyI64 = t.keyI64;
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                Object kObj = ek == UNBOXED_I64 ? Long.valueOf(keyI64[cur]) : ek;
+                if (compareValue(spanId, depth, true, kObj, key)) return cur;
+            }
+        }
+        return -1;
     }
     private Object tableOp(int spanId, int depth, Object rawRecv, KTable t, boolean isMap, String op, Object[] args) {
         Object key = args[1];
         long h = hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = tableLookup(spanId, depth, t, h, key);
-        boolean present = found != null;
-        Object prev = isMap && present ? some(found.item) : none();
+        int slot = tableLookup(spanId, depth, t, h, key);
+        boolean present = slot >= 0;
+        Object prev = isMap && present ? t.someItemAt(slot) : none();
         if ("get".equals(op)) return prev;
         if ("contains".equals(op)) return Boolean.valueOf(present);
         if ("insert".equals(op)) {
             if (isMap) {
                 if (!present) t.add(h, key, args[2]);
-                else t.replace(found, args[2]);
+                else t.replaceAt(slot, args[2]);
                 bumpVersion(rawRecv);
                 return prev;
             }
@@ -3965,7 +4208,7 @@ public final class KeelRt {
         }
         if ("remove".equals(op)) {
             if (present) {
-                t.remove(found);
+                t.removeAt(slot);
                 bumpVersion(rawRecv);
             }
             return isMap ? prev : Boolean.valueOf(present);
@@ -4058,12 +4301,31 @@ public final class KeelRt {
         return false;
     }
     private boolean tablesEq(int spanId, int depth, boolean asKey, boolean values, KTable x, KTable y) {
-        if (x.ordered.size() != y.ordered.size()) return false;
-        for (int i = 0; i < x.ordered.size(); i++) {
-            KEntry e = x.ordered.get(i);
-            KEntry o = tableLookup(spanId, depth, y, e.hash, e.key);
-            if (o == null) return false;
-            if (values && !compareValue(spanId, depth, asKey, e.item, o.item)) return false;
+        if (x.count != y.count) return false;
+        if (x.count == 0) return true;
+        int[] on = x.orderNext;
+        long[] xh = x.hashes;
+        Object[] xk = x.keys;
+        long[] xki = x.keyI64;
+        Object[] xv = x.items;
+        long[] xvi = x.itemI64;
+        for (int cur = x.orderHead; cur >= 0; cur = on[cur]) {
+            Object ek = xk[cur];
+            int o = ek == UNBOXED_I64
+                ? tableLookupI64(spanId, depth, y, xh[cur], xki[cur])
+                : tableLookup(spanId, depth, y, xh[cur], ek);
+            if (o < 0) return false;
+            if (values) {
+                Object ev = xv[cur];
+                Object ov = y.items[o];
+                if (ev == UNBOXED_I64 && ov == UNBOXED_I64) {
+                    if (xvi[cur] != y.itemI64[o]) return false;
+                } else {
+                    Object evObj = ev == UNBOXED_I64 ? Long.valueOf(xvi[cur]) : ev;
+                    Object ovObj = ov == UNBOXED_I64 ? Long.valueOf(y.itemI64[o]) : ov;
+                    if (!compareValue(spanId, depth, asKey, evObj, ovObj)) return false;
+                }
+            }
         }
         return true;
     }
@@ -4523,18 +4785,24 @@ public final class KeelRt {
             return sb.append(']').toString();
         }
         if (v instanceof KSet) {
-            ArrayList<KEntry> es = ((KSet) v).table.ordered;
+            KTable t = ((KSet) v).table;
             StringBuilder sb = new StringBuilder("Set[");
-            for (int i = 0; i < es.size(); i++) { if (i > 0) sb.append(", "); sb.append(showValue(es.get(i).key)); }
+            boolean first = true;
+            for (int cur = t.orderHead; cur >= 0; cur = t.orderNext[cur]) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(showValue(t.keyAt(cur)));
+            }
             return sb.append(']').toString();
         }
         if (v instanceof KMap) {
-            ArrayList<KEntry> es = ((KMap) v).table.ordered;
+            KTable t = ((KMap) v).table;
             StringBuilder sb = new StringBuilder("Map[");
-            for (int i = 0; i < es.size(); i++) {
-                if (i > 0) sb.append(", ");
-                KEntry e = es.get(i);
-                sb.append('(').append(showValue(e.key)).append(", ").append(showValue(e.item)).append(')');
+            boolean first = true;
+            for (int cur = t.orderHead; cur >= 0; cur = t.orderNext[cur]) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append('(').append(showValue(t.keyAt(cur))).append(", ").append(showValue(t.itemAt(cur))).append(')');
             }
             return sb.append(']').toString();
         }
@@ -5282,15 +5550,31 @@ public final class KeelRt {
         if (c instanceof KSet) return new KSet(((KSet) c).table.snapshot());
         return new KMap(((KMap) c).table.snapshot());
     }
-    public static Object mapEntries(Object recv) {
-        KTable t = ((KMap) unwrapContents(recv)).table;
-        int n = t.ordered.size();
+    private static Object tableEntries(KTable t) {
+        int n = t.count;
         ArrayList<Object> out = new ArrayList<Object>(n);
-        for (int i = 0; i < n; i++) {
-            KEntry e = t.ordered.get(i);
-            out.add(new KTuple(e.key, e.item));
+        if (n > 0) {
+            int[] on = t.orderNext;
+            Object[] tk = t.keys;
+            long[] tki = t.keyI64;
+            Object[] tv = t.items;
+            long[] tvi = t.itemI64;
+            for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+                Object ek = tk[cur];
+                Object ev = tv[cur];
+                if (ek == UNBOXED_I64 && ev == UNBOXED_I64) {
+                    out.add(KTuple.ofJJ(tki[cur], tvi[cur]));
+                } else {
+                    Object kObj = ek == UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
+                    Object vObj = ev == UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
+                    out.add(new KTuple(kObj, vObj));
+                }
+            }
         }
         return new KList(out);
+    }
+    public static Object mapEntries(Object recv) {
+        return tableEntries(((KMap) unwrapContents(recv)).table);
     }
     public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
         return mapInsert(rt, depth, spanId, rawRecv, key, val, true);
@@ -5301,18 +5585,18 @@ public final class KeelRt {
     private static Object mapInsert(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val, boolean used) {
         KTable t = ((KMap) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        Object prev = used && found != null ? some(found.item) : OPT_NONE;
-        if (found == null) t.add(h, key, val);
-        else t.replace(found, val);
+        int slot = rt.tableLookup(spanId, depth, t, h, key);
+        Object prev = used && slot >= 0 ? t.someItemAt(slot) : OPT_NONE;
+        if (slot < 0) t.add(h, key, val);
+        else t.replaceAt(slot, val);
         bumpVersion(rawRecv);
         return prev;
     }
     public static int setInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KTable t = ((KSet) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        if (found != null) return 0;
+        int slot = rt.tableLookup(spanId, depth, t, h, key);
+        if (slot >= 0) return 0;
         t.add(h, key, UNIT);
         bumpVersion(rawRecv);
         return 1;
@@ -5320,30 +5604,31 @@ public final class KeelRt {
     public static Object mapGetSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KTable t = ((KMap) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        return found != null ? some(found.item) : OPT_NONE;
+        int slot = rt.tableLookup(spanId, depth, t, h, key);
+        return slot >= 0 ? t.someItemAt(slot) : OPT_NONE;
     }
     public static int colContainsSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         Object c = unwrapContents(rawRecv);
         KTable t = c instanceof KSet ? ((KSet) c).table : ((KMap) c).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        return rt.tableLookup(spanId, depth, t, h, key) != null ? 1 : 0;
+        return rt.tableLookup(spanId, depth, t, h, key) >= 0 ? 1 : 0;
     }
     public static Object mapRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KTable t = ((KMap) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        if (found == null) return OPT_NONE;
-        t.remove(found);
+        int slot = rt.tableLookup(spanId, depth, t, h, key);
+        if (slot < 0) return OPT_NONE;
+        Object prev = t.someItemAt(slot);
+        t.removeAt(slot);
         bumpVersion(rawRecv);
-        return some(found.item);
+        return prev;
     }
     public static int setRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KTable t = ((KSet) unwrapContents(rawRecv)).table;
         long h = rt.hashValue(spanId, depth, FNV_OFFSET, key);
-        KEntry found = rt.tableLookup(spanId, depth, t, h, key);
-        if (found == null) return 0;
-        t.remove(found);
+        int slot = rt.tableLookup(spanId, depth, t, h, key);
+        if (slot < 0) return 0;
+        t.removeAt(slot);
         bumpVersion(rawRecv);
         return 1;
     }
