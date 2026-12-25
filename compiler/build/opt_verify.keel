@@ -3,9 +3,9 @@ module build.opt_verify
 
 import module ir.ir
 import module ir.ir_hints as hints
-import module ir.ir_opt as opt
 import module ir.ir_validate
 import module ir.ir_smt as smt
+import module ir.ir_smt_induct as induct
 import module pkg.text
 import module support.blake256 as blake
 
@@ -27,13 +27,179 @@ fn env(key: String) -> String / IO = match io.get_env(key) {
   .Ok(.Some(value)) => trim(value), _ => ""
 }
 
-fn executable(path: String, win: Bool) -> Bool / IO {
+fn is_pure_func(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+fn hex_lower(b: Int) -> Int / {} =
+  if b >= 65 && b <= 70 { b + 32 } else { b }
+
+fn hex_val(b: Int) -> Int / {} =
+  if b >= 48 && b <= 57 { b - 48 }
+  else if b >= 97 && b <= 102 { b - 87 }
+  else if b >= 65 && b <= 70 { b - 55 }
+  else { -1 }
+
+fn is_nan_hex16(bs: Bytes, start: Int) -> Bool / {} {
+  if start + 16 > bs.len { return false }
+  let mut i = 0
+  while i < 16 {
+    if hex_val(bs[start + i]) < 0 { return false }
+    i = i + 1
+  }
+  let h0 = hex_val(bs[start])
+  let h1 = hex_val(bs[start + 1])
+  let h2 = hex_val(bs[start + 2])
+  if (h0 & 7) != 7 || h1 != 15 || h2 != 15 { return false }
+  let mut k = 3
+  while k < 16 {
+    if hex_val(bs[start + k]) != 0 { return true }
+    k = k + 1
+  }
+  false
+}
+
+fn hex16_eq_ci(bs: Bytes, a: Int, b: Int) -> Bool / {} {
+  let mut i = 0
+  while i < 16 {
+    if hex_lower(bs[a + i]) != hex_lower(bs[b + i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn bytes_match_at(bs: Bytes, pos: Int, pat: Bytes) -> Bool / {} {
+  if pos + pat.len > bs.len { return false }
+  let mut i = 0
+  while i < pat.len {
+    if bs[pos + i] != pat[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_smt_delim(b: Int) -> Bool / {} =
+  space(b) || b == 40 || b == 41 || b == 59 || b == 34 || b == 124
+
+fn skip_ws_comments(bs: Bytes, pos: Int) -> Int / {} {
+  let mut p = pos
+  while p < bs.len {
+    if space(bs[p]) {
+      p = p + 1
+    } else if bs[p] == 59 {
+      while p < bs.len && bs[p] != 10 { p = p + 1 }
+    } else {
+      return p
+    }
+  }
+  p
+}
+
+fn skip_smt_string(bs: Bytes, pos: Int) -> Int / {} {
+  let mut p = pos + 1
+  while p < bs.len {
+    if bs[p] == 34 {
+      if p + 1 < bs.len && bs[p + 1] == 34 { p = p + 2 }
+      else { return p + 1 }
+    } else {
+      p = p + 1
+    }
+  }
+  p
+}
+
+fn skip_smt_quoted_sym(bs: Bytes, pos: Int) -> Int / {} {
+  let mut p = pos + 1
+  while p < bs.len && bs[p] != 124 { p = p + 1 }
+  if p < bs.len { p + 1 } else { p }
+}
+
+fn expect_ch(bs: Bytes, pos: Int, ch: Int) -> Int / {} {
+  let p = skip_ws_comments(bs, pos)
+  if p < bs.len && bs[p] == ch { p + 1 } else { -1 }
+}
+
+fn expect_kw(bs: Bytes, pos: Int, kw: Bytes) -> Int / {} {
+  let p = skip_ws_comments(bs, pos)
+  let stop = p + kw.len
+  if bytes_match_at(bs, p, kw) && (stop >= bs.len || is_smt_delim(bs[stop])) { stop } else { -1 }
+}
+
+fn expect_hex16(bs: Bytes, pos: Int) -> Int / {} {
+  let p = skip_ws_comments(bs, pos)
+  if p + 18 > bs.len || bs[p] != 35 || (bs[p + 1] != 120 && bs[p + 1] != 88) { return -1 }
+  let h = p + 2
+  if h + 16 < bs.len && !is_smt_delim(bs[h + 16]) { return -1 }
+  let mut i = 0
+  while i < 16 {
+    if hex_val(bs[h + i]) < 0 { return -1 }
+    i = i + 1
+  }
+  h
+}
+
+fn record_nan(bs: Bytes, hex_start: Int, first_nan: Int) -> Int / {} {
+  if !is_nan_hex16(bs, hex_start) { return first_nan }
+  if first_nan < 0 { return hex_start }
+  if !hex16_eq_ci(bs, first_nan, hex_start) { return -2 }
+  first_nan
+}
+
+// Defense-in-depth guard against ir_smt.keel's unguarded k_fp_to_bits axioms:
+// SMT-LIB2 collapses all IEEE-754 NaN bit-patterns to (_ NaN 11 53), so >= 2
+// distinct NaN axioms make the script UNSAT and vacuously accept any dst.
+// Whitespace/comment-aware token scan catches multiline, commented, nested
+// and/let, and reversed-equality encodings while ignoring strings/symbols.
+fn has_nan_axiom_conflict(smt2: String) -> Bool / {} {
+  let bs = smt2.bytes()
+  let mut first_nan = -1
+  let mut pos = 0
+  while pos < bs.len {
+    if bs[pos] == 59 {
+      pos = skip_ws_comments(bs, pos)
+    } else if bs[pos] == 34 {
+      pos = skip_smt_string(bs, pos)
+    } else if bs[pos] == 124 {
+      pos = skip_smt_quoted_sym(bs, pos)
+    } else if bs[pos] == 40 {
+      let p1 = expect_kw(bs, pos + 1, b"k_fp_to_bits")
+      let p2 = if p1 >= 0 { expect_ch(bs, p1, 40) } else { -1 }
+      let p3 = if p2 >= 0 { expect_ch(bs, p2, 40) } else { -1 }
+      let p4 = if p3 >= 0 { expect_kw(bs, p3, b"_") } else { -1 }
+      let p5 = if p4 >= 0 { expect_kw(bs, p4, b"to_fp") } else { -1 }
+      let p6 = if p5 >= 0 { expect_kw(bs, p5, b"11") } else { -1 }
+      let p7 = if p6 >= 0 { expect_kw(bs, p6, b"53") } else { -1 }
+      let p8 = if p7 >= 0 { expect_ch(bs, p7, 41) } else { -1 }
+      let ha = if p8 >= 0 { expect_hex16(bs, p8) } else { -1 }
+      let p9 = if ha >= 0 { expect_ch(bs, ha + 16, 41) } else { -1 }
+      let p10 = if p9 >= 0 { expect_ch(bs, p9, 41) } else { -1 }
+      if p10 >= 0 {
+        first_nan = record_nan(bs, ha, first_nan)
+        if first_nan == -2 { return true }
+        let hb = expect_hex16(bs, p10)
+        if hb >= 0 {
+          first_nan = record_nan(bs, hb, first_nan)
+          if first_nan == -2 { return true }
+          pos = hb + 16
+        } else {
+          pos = p10
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else {
+      pos = pos + 1
+    }
+  }
+  false
+}
+
+fn executable(path: String, win: Bool, probe: String) -> Bool / IO {
   let p = match io.realpath(path) { .Ok(file) => file, .Err(_) => return false }
   match io.metadata(p) { .Ok(("file", _)) => unit, _ => return false }
   if win { return true }
   // Metadata exposes the file kind and size only. Check execute access
   // without invoking a solver during PATH discovery.
-  let probe = match io.metadata("/bin/test") { .Ok(_) => "/bin/test", _ => "/usr/bin/test" }
   match io.run_with(probe, ["-x", p], b"", [], .None, 0) {
     .Ok((0, _, _)) => true, _ => false
   }
@@ -41,11 +207,14 @@ fn executable(path: String, win: Bool) -> Bool / IO {
 
 pub fn find_z3() -> Result[String, String] / IO {
   let win = io.platform().0 == "windows"
+  let probe = if win { "" } else {
+    match io.metadata("/bin/test") { .Ok(_) => "/bin/test", _ => "/usr/bin/test" }
+  }
   let primary = env("KEEL_Z3")
   let key = if primary != "" { "KEEL_Z3" } else { "KEEL_Z3_BIN" }
   let configured = if primary != "" { primary } else { env(key) }
   if configured != "" {
-    if executable(configured, win) { return .Ok(configured) }
+    if executable(configured, win, probe) { return .Ok(configured) }
     return .Err("${key} is not an executable file: ${configured}")
   }
   let dirs = text.split(env("PATH"), if win { 59 } else { 58 })
@@ -57,7 +226,7 @@ pub fn find_z3() -> Result[String, String] / IO {
       let mut k = 0
       while k < exts.len {
         let path = "${dir}/z3${exts[k]}"
-        if executable(path, win) { return .Ok(path) }
+        if executable(path, win, probe) { return .Ok(path) }
         k = k + 1
       }
     }
@@ -66,13 +235,15 @@ pub fn find_z3() -> Result[String, String] / IO {
   .Err("z3 executable not found in PATH (install z3 or set KEEL_Z3)")
 }
 
-fn run_z3(z3: String, query: String, timeout_sec: Int) -> Result[(Int, Bytes, Bytes), String] / IO {
+fn run_z3(z3: String, query: String, timeout_sec: Int, with_model: Bool) -> Result[(Int, Bytes, Bytes), String] / IO {
   let seconds = if timeout_sec < 1 { 1 } else { timeout_sec }
-  io.run_with(z3, ["-smt2", "-in"], query.bytes(), [], .None, seconds.saturating_mul(1000))
+  let args = if with_model { ["-smt2", "-in", "-model"] } else { ["-smt2", "-in"] }
+  io.run_with(z3, args, query.bytes(), [], .None, seconds.saturating_mul(1000))
 }
 
 fn check_smt2_impl(z3: String, smt2: String, timeout_sec: Int, fetch_model: Bool) -> Result[Z3Status, String] / IO {
-  let (code, raw, err) = match run_z3(z3, smt2, timeout_sec) {
+  if has_nan_axiom_conflict(smt2) { return .Ok(.Unknown("nan_axiom_conflict")) }
+  let (code, raw, err) = match run_z3(z3, smt2, timeout_sec, fetch_model) {
     .Err("timeout") => return .Ok(.Unknown("timeout")),
     .Err(e) => return .Err("could not run ${z3}: ${e}"),
     .Ok(result) => result
@@ -89,23 +260,8 @@ fn check_smt2_impl(z3: String, smt2: String, timeout_sec: Int, fetch_model: Bool
     match lines[0] {
       "unsat" => return .Ok(.Unsat),
       "sat" => {
-        if !fetch_model { return .Ok(.Sat("")) }
-        match run_z3(z3, smt2.concat("\n(get-model)\n"), timeout_sec) {
-          .Ok((mcode, model, merr)) => {
-            if mcode != 0 { return .Ok(.Sat("")) }
-            let merr_s = match merr.to_string() { .Ok(s) => trim(s), .Err(_) => return .Ok(.Sat("")) }
-            if merr_s != "" { return .Ok(.Sat("")) }
-            let mtxt = match model.to_string() { .Ok(s) => trim(s), .Err(_) => return .Ok(.Sat("")) }
-            let mlines = List[String].build { out =>
-              text.split(mtxt, 10).for_each(ln => { let s = trim(ln); if s != "" { out.push(s) } })
-            }
-            if mlines.len > 0 && mlines[0] == "sat" {
-              return .Ok(.Sat(mtxt))
-            }
-            return .Ok(.Sat(""))
-          },
-          .Err(_) => return .Ok(.Sat(""))
-        }
+        if !fetch_model || lines.len == 1 { return .Ok(.Sat("")) }
+        return .Ok(.Sat(stdout))
       },
       "unknown" => return .Ok(.Unknown(lines.join(" "))),
       "timeout" => return .Ok(.Unknown("timeout")),
@@ -127,6 +283,9 @@ pub fn verify_obligation(z3: String, ob: smt.Obligation, timeout_sec: Int) -> Re
   let exact = match ob.ob_smt2 {
     .Some(s) => s, .None => return .Ok(FnResult(name, kind, .Skipped("no smt2 emitted")))
   }
+  if has_nan_axiom_conflict(exact) {
+    return .Ok(FnResult(name, kind, .Unknown("nan_axiom_conflict")))
+  }
   match ob.ob_smt2_euf {
     .Some(fast) => {
       let limit = if timeout_sec < 5 { timeout_sec } else { 5 }
@@ -142,10 +301,12 @@ pub fn verify_obligation(z3: String, ob: smt.Obligation, timeout_sec: Int) -> Re
 
 // The emitter supplies complete scripts. Share only identical leading helper
 // declarations. Function-specific declarations and axioms stay inside push/pop.
+enum BatchOutcome { Replies(xs: List[String]), Timeout, BadScript, Failed }
+
 fn starts(line: String, prefix: String) -> Bool / {} =
   line.byte_len() >= prefix.byte_len() && line.bytes()[0..<prefix.byte_len()] == prefix.bytes()
 
-fn batch_script(queries: List[(Int, String)], logic: String) -> Option[String] / Mut {
+fn batch_script(queries: List[(Int, String)], logic: String, per_query_ms: Int) -> Option[String] / Mut {
   let bodies = MutList[List[String]].new()
   let header = "(set-logic ${logic})"
   let mut common = 0
@@ -174,9 +335,11 @@ fn batch_script(queries: List[(Int, String)], logic: String) -> Option[String] /
   while i < queries.len {
     let body = bodies[i]
     parts.push("(push 1)")
+    parts.push("(set-option :timeout ${per_query_ms})")
     parts.push(body[common..<body.len].join("\n"))
     parts.push("(echo \"keel-${queries[i].0}\")")
     parts.push("(check-sat)")
+    parts.push("(set-option :timeout 0)")
     parts.push("(pop 1)")
     i = i + 1
   }
@@ -184,32 +347,37 @@ fn batch_script(queries: List[(Int, String)], logic: String) -> Option[String] /
 }
 
 fn batch_replies(z3: String, queries: List[(Int, String)], logic: String,
-    timeout_sec: Int) -> Option[List[String]] / {IO, Mut} {
-  let script = match batch_script(queries, logic) { .Some(s) => s, .None => return .None }
+    timeout_sec: Int) -> BatchOutcome / {IO, Mut} {
+  let sec = if timeout_sec < 1 { 1 } else { timeout_sec }
+  let per_query_ms = sec.saturating_mul(1000)
+  let script = match batch_script(queries, logic, per_query_ms) { .Some(s) => s, .None => return .BadScript }
   let tmp = if io.platform().0 == "windows" { env("TEMP") } else { env("TMPDIR") }
   let dir = if tmp == "" { "/tmp" } else { tmp }
   let file = "${dir}/keel-z3-${io.pid()}-${io.monotonic_ns()}.smt2"
-  match io.create_file_excl(file, b"") { .Err(_) => return .None, .Ok(_) => unit }
+  match io.create_file_excl(file, b"") { .Err(_) => return .Failed, .Ok(_) => unit }
   defer { ignore(io.remove_file(file)) }
-  match io.write_file(file, script) { .Err(_) => return .None, .Ok(_) => unit }
-  let sec = if timeout_sec < 1 { 1 } else { timeout_sec }
-  let raw = match io.run_with(z3, ["-smt2", file], b"", [], .None, sec.saturating_mul(1000)) {
-    .Ok((0, stdout, stderr)) if stderr.len == 0 => stdout,
-    _ => return .None
+  match io.write_file(file, script) { .Err(_) => return .Failed, .Ok(_) => unit }
+  let cap = if per_query_ms > 60000 { per_query_ms } else { 60000 }
+  let raw_proc = per_query_ms.saturating_mul(queries.len)
+  let proc_ms = (if raw_proc > cap { cap } else { raw_proc }).saturating_add(2000)
+  let raw = match io.run_with(z3, ["-smt2", file], b"", [], .None, proc_ms) {
+    .Ok((0, stdout, _stderr)) => stdout,
+    .Err("timeout") => return .Timeout,
+    _ => return .Failed
   }
-  let reply = match raw.to_string() { .Ok(s) => s, .Err(_) => return .None }
+  let reply = match raw.to_string() { .Ok(s) => s, .Err(_) => return .Failed }
   let lines = text.split(trim(reply), 10)
-  if lines.len != 2 * queries.len { return .None }
+  if lines.len != 2 * queries.len { return .Failed }
   let statuses = MutList[String].new()
   let mut i = 0
   while i < queries.len {
-    if trim(lines[2 * i]) != "keel-${queries[i].0}" { return .None }
+    if trim(lines[2 * i]) != "keel-${queries[i].0}" { return .Failed }
     let status = trim(lines[2 * i + 1])
-    if status != "unsat" && status != "sat" && status != "unknown" { return .None }
+    if status != "unsat" && status != "sat" && status != "unknown" { return .Failed }
     statuses.push(status)
     i = i + 1
   }
-  .Some(statuses.snapshot())
+  .Replies(statuses.snapshot())
 }
 
 // Commit results only after the entire frame validates, including singletons.
@@ -217,21 +385,51 @@ fn solve_batch(z3: String, queries: List[(Int, String)], logic: String, timeout_
     statuses: MutMap[Int, Z3Status]) -> Result[Unit, String] / {IO, Mut} {
   if queries.len == 0 { return .Ok(unit) }
   let exact = logic == "ALL"
-  let replies = match batch_replies(z3, queries, logic, timeout_sec) {
-    .Some(lines) => lines,
-    .None => {
-      if queries.len == 1 {
-        if exact { return .Err("invalid Z3 reply or solver failure for keel-${queries[0].0}") }
+  let safe = if exact {
+    List[(Int, String)].build { out =>
+      queries.for_each(pair => {
+        if has_nan_axiom_conflict(pair.1) {
+          ignore(statuses.insert(pair.0, .Unknown("nan_axiom_conflict")))
+        } else {
+          out.push(pair)
+        }
+      })
+    }
+  } else { queries }
+  if safe.len == 0 { return .Ok(unit) }
+  let replies = match batch_replies(z3, safe, logic, timeout_sec) {
+    .Replies(lines) => lines,
+    .Timeout => {
+      if safe.len == 1 {
+        if exact { ignore(statuses.insert(safe[0].0, .Unknown("timeout"))) }
         return .Ok(unit)
       }
-      let mid = queries.len / 2
-      solve_batch(z3, queries[0..<mid], logic, timeout_sec, statuses)?
-      return solve_batch(z3, queries[mid..<queries.len], logic, timeout_sec, statuses)
+      let mid = safe.len / 2
+      solve_batch(z3, safe[0..<mid], logic, timeout_sec, statuses)?
+      return solve_batch(z3, safe[mid..<safe.len], logic, timeout_sec, statuses)
+    },
+    .BadScript => {
+      if safe.len == 1 {
+        if exact { ignore(statuses.insert(safe[0].0, check_smt2(z3, safe[0].1, timeout_sec)?)) }
+        return .Ok(unit)
+      }
+      let mid = safe.len / 2
+      solve_batch(z3, safe[0..<mid], logic, timeout_sec, statuses)?
+      return solve_batch(z3, safe[mid..<safe.len], logic, timeout_sec, statuses)
+    },
+    .Failed => {
+      if safe.len == 1 {
+        if exact { return .Err("invalid Z3 reply or solver failure for keel-${safe[0].0}") }
+        return .Ok(unit)
+      }
+      let mid = safe.len / 2
+      solve_batch(z3, safe[0..<mid], logic, timeout_sec, statuses)?
+      return solve_batch(z3, safe[mid..<safe.len], logic, timeout_sec, statuses)
     }
   }
   let mut i = 0
-  while i < queries.len {
-    let (id, query) = queries[i]
+  while i < safe.len {
+    let (id, query) = safe[i]
     if replies[i] == "unsat" {
       ignore(statuses.insert(id, .Unsat))
     } else if exact {
@@ -250,17 +448,57 @@ fn solve_batch(z3: String, queries: List[(Int, String)], logic: String, timeout_
   .Ok(unit)
 }
 
+fn try_induct_obligation(schemas: List[(String, ir.Schema)],
+    src_map: MutMap[String, ir.Func], dst_map: MutMap[String, ir.Func],
+    name: String) -> Option[smt.Obligation] / Mut {
+  match (src_map.get(name), dst_map.get(name)) {
+    (.Some(sf), .Some(df)) => {
+      let pr = induct.emit_func(schemas, sf, df)
+      match (pr.kind, pr.obligation) {
+        (.LoopInductiveExact, .Some(ind_ob)) => .Some(ind_ob),
+        _ => .None
+      }
+    },
+    _ => .None
+  }
+}
+
 pub fn verify_program(z3: String, src: ir_validate.Verified, dst: ir_validate.Verified,
     timeout_sec: Int, loop_bound: Int, only_changed: Bool) -> Result[List[FnResult], String] / {IO, Mut} {
-  let obs = smt.emit_program_obligations(src, dst, loop_bound, only_changed)
+  let src_prog = ir_validate.program(src)
+  let dst_prog = ir_validate.program(dst)
+  let src_map = MutMap[String, ir.Func].new()
+  src_prog.functions.for_each(f => ignore(src_map.insert(f.name, f)))
+  let dst_map = MutMap[String, ir.Func].new()
+  dst_prog.functions.for_each(f => ignore(dst_map.insert(f.name, f)))
+  let raw_obs = smt.emit_program_obligations(src, dst, loop_bound, only_changed)
+  let obs_mut = MutList[smt.Obligation].new()
+  let fallback_obs = MutMap[Int, smt.Obligation].new()
   let fast = MutList[(Int, String)].new()
   let results = MutMap[Int, Z3Status].new()
   let mut j = 0
-  while j < obs.len {
-    let ob = obs[j]
+  while j < raw_obs.len {
+    let orig = raw_obs[j]
+    let try_ind = match orig.ob_kind {
+      .BoundedLoop(_) => true,
+      .Skipped("uses local Cell mutation") => true,
+      _ => false
+    }
+    let ob = if try_ind {
+      match try_induct_obligation(src_prog.schemas, src_map, dst_map, orig.ob_func_name) {
+        .Some(ind_ob) => {
+          ignore(fallback_obs.insert(j, orig))
+          ind_ob
+        },
+        .None => orig
+      }
+    } else { orig }
+    obs_mut.push(ob)
     match (ob.ob_kind, ob.ob_smt2, ob.ob_smt2_euf) {
       (.Skipped(reason), _, _) => ignore(results.insert(j, .Skipped(reason))),
       (_, .None, _) => ignore(results.insert(j, .Skipped("no smt2 emitted"))),
+      (_, .Some(eq), _) if has_nan_axiom_conflict(eq) =>
+        ignore(results.insert(j, .Unknown("nan_axiom_conflict"))),
       (_, _, .Some(q)) => fast.push((j, q)),
       _ => unit
     }
@@ -272,20 +510,78 @@ pub fn verify_program(z3: String, src: ir_validate.Verified, dst: ir_validate.Ve
   // for exact-only obligations and queries the abstraction could not prove.
   let exact = MutList[(Int, String)].new()
   j = 0
-  while j < obs.len {
+  while j < obs_mut.len {
     match results.get(j) {
       .Some(.Unsat) => unit,
       .Some(.Skipped(_)) => unit,
-      _ => match obs[j].ob_smt2 { .Some(q) => exact.push((j, q)), .None => unit }
+      .Some(.Unknown("nan_axiom_conflict")) => unit,
+      _ => match obs_mut[j].ob_smt2 { .Some(q) => exact.push((j, q)), .None => unit }
     }
     j = j + 1
   }
   solve_batch(z3, exact.snapshot(), "ALL", timeout_sec, results)?
+  // If an inductive proof returned SAT, verify that src itself establishes the
+  // canonical 0 <= counter invariant; otherwise fall back to the original
+  // obligation (BoundedLoop / Skipped) instead of emitting a false positive.
+  let fb_exact = MutList[(Int, String)].new()
+  let fb_fast = MutList[(Int, String)].new()
+  let fb_entries = fallback_obs.entries()
+  let mut fi = 0
+  while fi < fb_entries.len {
+    let (idx, orig) = fb_entries[fi]
+    match results.get(idx) {
+      .Some(.Sat(_)) => {
+        let self_valid = match try_induct_obligation(src_prog.schemas, src_map, src_map, orig.ob_func_name) {
+          .Some(self_ob) => match self_ob.ob_smt2 {
+            .Some(sq) => match check_smt2_impl(z3, sq, timeout_sec, false) {
+              .Ok(.Unsat) => true,
+              _ => false
+            },
+            .None => false
+          },
+          .None => false
+        }
+        if !self_valid {
+          obs_mut.set(idx, orig)
+          match (orig.ob_kind, orig.ob_smt2, orig.ob_smt2_euf) {
+            (.Skipped(reason), _, _) => ignore(results.insert(idx, .Skipped(reason))),
+            (_, .None, _) => ignore(results.insert(idx, .Skipped("no smt2 emitted"))),
+            (_, .Some(eq), _) if has_nan_axiom_conflict(eq) =>
+              ignore(results.insert(idx, .Unknown("nan_axiom_conflict"))),
+            (_, _, .Some(fq)) => {
+              ignore(results.remove(idx))
+              fb_fast.push((idx, fq))
+            },
+            _ => ignore(results.remove(idx))
+          }
+        }
+      },
+      _ => unit
+    }
+    fi = fi + 1
+  }
+  if fb_fast.len > 0 {
+    solve_batch(z3, fb_fast.snapshot(), "QF_UFLIA", limit, results)?
+  }
+  fi = 0
+  while fi < fb_entries.len {
+    let (idx, orig) = fb_entries[fi]
+    if obs_mut[idx].ob_kind == orig.ob_kind {
+      match results.get(idx) {
+        .Some(_) => unit,
+        .None => match orig.ob_smt2 { .Some(eq) => fb_exact.push((idx, eq)), .None => unit }
+      }
+    }
+    fi = fi + 1
+  }
+  if fb_exact.len > 0 {
+    solve_batch(z3, fb_exact.snapshot(), "ALL", timeout_sec, results)?
+  }
   let out = MutList[FnResult].new()
   j = 0
-  while j < obs.len {
+  while j < obs_mut.len {
     let st = match results.get(j) { .Some(v) => v, .None => return .Err("missing solver result ${j}") }
-    out.push(FnResult(obs[j].ob_func_name, obs[j].ob_kind, st))
+    out.push(FnResult(obs_mut[j].ob_func_name, obs_mut[j].ob_kind, st))
     j = j + 1
   }
   .Ok(out.snapshot())
@@ -335,26 +631,51 @@ fn status_detail(st: Z3Status) -> String / {} = match st {
   .Skipped(reason) => "skipped (${reason})"
 }
 
+fn is_exact_kind(kind: smt.ObligationKind) -> Bool / {} = match kind {
+  .DagExact => true,
+  .LoopInductiveExact => true,
+  .BoundedLoop(_) => false,
+  .Skipped(_) => false
+}
+
+fn non_exact_reason(kind: smt.ObligationKind) -> String / {} = match kind {
+  .Skipped(r) => r,
+  .BoundedLoop(k) => "bounded loop (${k}) rejected in exact hint mode",
+  _ => "unsupported obligation kind"
+}
+
+fn resolve_exact_hint_obligation(schemas: List[(String, ir.Schema)],
+    src: ir.Func, dst: ir.Func) -> smt.Obligation / Mut {
+  let ob = smt.emit_exact_hint_obligation(schemas, src, dst)
+  match ob.ob_kind {
+    .Skipped("cyclic function requires inductive loop invariant") => {
+      let pr = induct.emit_func(schemas, src, dst)
+      match (pr.kind, pr.obligation) {
+        (.LoopInductiveExact, .Some(ind_ob)) => ind_ob,
+        (.Skipped(reason), _) => smt.Obligation(src.name, .Skipped(reason), .None, .None),
+        _ => ob
+      }
+    },
+    .Skipped("uses local Cell mutation") => {
+      let pr = induct.emit_func(schemas, src, dst)
+      match (pr.kind, pr.obligation) {
+        (.LoopInductiveExact, .Some(ind_ob)) => ind_ob,
+        _ => ob
+      }
+    },
+    _ => ob
+  }
+}
+
 // Exact-mode Z3 gate for untrusted optimization hints: accepts ONLY
 // (.DagExact | .LoopInductiveExact) + .Unsat; fails closed on .Skipped,
 // .BoundedLoop, .Sat, .Unknown, or missing/broken Z3.
 pub fn verify_hint_exact_detail(z3: String, schemas: List[(String, ir.Schema)],
     src: ir.Func, dst: ir.Func, timeout_sec: Int) -> Result[HintVerifyOutcome, String] / {IO, Mut} {
   if trim(z3) == "" { return .Err("E_OPT_HINTS: z3 executable path is empty") }
-  let ob = smt.emit_exact_hint_obligation(schemas, src, dst)
-  let exact_kind = match ob.ob_kind {
-    .DagExact => true,
-    .LoopInductiveExact => true,
-    .BoundedLoop(_) => false,
-    .Skipped(_) => false
-  }
-  if !exact_kind {
-    let reason = match ob.ob_kind {
-      .Skipped(r) => r,
-      .BoundedLoop(k) => "bounded loop (${k}) rejected in exact hint mode",
-      _ => "unsupported obligation kind"
-    }
-    return .Ok(HintVerifyOutcome(false, ob.ob_kind, .Skipped(reason)))
+  let ob = resolve_exact_hint_obligation(schemas, src, dst)
+  if !is_exact_kind(ob.ob_kind) {
+    return .Ok(HintVerifyOutcome(false, ob.ob_kind, .Skipped(non_exact_reason(ob.ob_kind))))
   }
   let res = verify_obligation(z3, ob, timeout_sec)?
   let accepted = match res.fr_status {
@@ -377,6 +698,16 @@ fn order_func_hints(xs: List[hints.OptHint]) -> List[hints.OptHint] / {} = List[
   xs.for_each(h => if hints.is_cfg_hint(h) { out.push(h) })
 }
 
+record FuncHintJob(
+  fhj_func_idx: Int,
+  fhj_cur: ir.Func,
+  fhj_hints: List[hints.OptHint],
+  fhj_next: Int,
+  fhj_done: Bool,
+  fhj_accepted: MutList[String],
+  fhj_err: Option[String]
+)
+
 pub fn apply_opt_hints_with_z3(z3: String, verified: ir_validate.Verified,
     hints_json: String, strict: Bool, timeout_sec: Int) -> Result[(ir_validate.Verified, HintApplyStats), String] / {IO, Mut} {
   let hf = hints.parse_hints_json(hints_json)?
@@ -398,8 +729,9 @@ pub fn apply_opt_hints_with_z3(z3: String, verified: ir_validate.Verified,
     i = i + 1
   }
   let seen_funcs = MutSet[String].new()
-  let accepted_keys = MutList[String].new()
   let out_funcs = MutList[ir.Func].new()
+  let jobs = MutList[FuncHintJob].new()
+  let mut first_impure_err: Option[(Int, String)] = .None
   let mut applied = 0
   let mut rejected = 0
   let mut stale = 0
@@ -407,49 +739,176 @@ pub fn apply_opt_hints_with_z3(z3: String, verified: ir_validate.Verified,
   while fi < p.functions.len {
     let f = p.functions[fi]
     ignore(seen_funcs.insert(f.name))
+    out_funcs.push(f)
     match by_func.get(f.name) {
-      .None => out_funcs.push(f),
+      .None => unit,
       .Some(raw_bucket) => {
         let ordered = order_func_hints(raw_bucket.snapshot())
-        if !opt.is_pure_func(f) {
+        if !is_pure_func(f) {
           rejected = rejected + ordered.len
           if strict {
-            return .Err("E_OPT_HINT_REJECTED: function ${f.name} is not pure (/ {})")
+            match first_impure_err {
+              .None => { first_impure_err = .Some((fi, "E_OPT_HINT_REJECTED: function ${f.name} is not pure (/ {})")) },
+              .Some(_) => unit
+            }
           }
-          out_funcs.push(f)
         } else {
-          let mut cur = f
-          let mut hi = 0
-          while hi < ordered.len {
-            let h = ordered[hi]
-            match hints.apply_hint_to_func(p.schemas, cur, h) {
-              .None => { stale = stale + 1 },
-              .Some(cand) => {
-                if cand == cur {
-                  stale = stale + 1
+          jobs.push(FuncHintJob(fi, f, ordered, 0, false, MutList[String].new(), .None))
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  // Batch independent hints across distinct functions one round at a time
+  // while preserving sequential per-function application, deterministic
+  // accepted digest order, and exact strict-mode first-error reporting.
+  let mut earliest_err_fi = match first_impure_err {
+    .Some((efi, _)) => efi,
+    .None => p.functions.len
+  }
+  let mut more = true
+  while more {
+    let batch_queries = MutList[(Int, String)].new()
+    let pending_cands = MutMap[Int, (hints.OptHint, ir.Func, smt.Obligation)].new()
+    let mut ji = 0
+    while ji < jobs.len {
+      let job = jobs[ji]
+      if !job.fhj_done && (!strict || job.fhj_func_idx < earliest_err_fi) {
+        let mut hi = job.fhj_next
+        let mut queued = false
+        let mut failed = false
+        while hi < job.fhj_hints.len && !queued && !failed {
+          let h = job.fhj_hints[hi]
+          match hints.apply_hint_to_func(p.schemas, job.fhj_cur, h) {
+            .None => {
+              stale = stale + 1
+              hi = hi + 1
+            },
+            .Some(cand) if cand == job.fhj_cur => {
+              stale = stale + 1
+              hi = hi + 1
+            },
+            .Some(cand) => {
+              let ob = resolve_exact_hint_obligation(p.schemas, job.fhj_cur, cand)
+              if !is_exact_kind(ob.ob_kind) {
+                rejected = rejected + 1
+                if strict {
+                  let kind_s = smt.kind_to_string(ob.ob_kind)
+                  let err = "E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(.Skipped(non_exact_reason(ob.ob_kind)))}"
+                  jobs.set(ji, job.copy(fhj_next = hi + 1, fhj_done = true, fhj_err = .Some(err)))
+                  if job.fhj_func_idx < earliest_err_fi { earliest_err_fi = job.fhj_func_idx }
+                  failed = true
                 } else {
-                  let res = verify_hint_exact_detail(z3, p.schemas, cur, cand, timeout_sec)?
-                  if res.hvo_accepted {
-                    cur = cand
-                    applied = applied + 1
-                    accepted_keys.push(hints.hint_key(h))
-                  } else {
+                  hi = hi + 1
+                }
+              } else {
+                match ob.ob_smt2 {
+                  .None => {
                     rejected = rejected + 1
                     if strict {
-                      let kind_s = smt.kind_to_string(res.hvo_kind)
-                      return .Err("E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(res.hvo_status)}")
+                      let kind_s = smt.kind_to_string(ob.ob_kind)
+                      let err = "E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(.Skipped("no smt2 emitted"))}"
+                      jobs.set(ji, job.copy(fhj_next = hi + 1, fhj_done = true, fhj_err = .Some(err)))
+                      if job.fhj_func_idx < earliest_err_fi { earliest_err_fi = job.fhj_func_idx }
+                      failed = true
+                    } else {
+                      hi = hi + 1
+                    }
+                  },
+                  .Some(exact_q) => {
+                    if has_nan_axiom_conflict(exact_q) {
+                      rejected = rejected + 1
+                      if strict {
+                        let kind_s = smt.kind_to_string(ob.ob_kind)
+                        let err = "E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(.Unknown("nan_axiom_conflict"))}"
+                        jobs.set(ji, job.copy(fhj_next = hi + 1, fhj_done = true, fhj_err = .Some(err)))
+                        if job.fhj_func_idx < earliest_err_fi { earliest_err_fi = job.fhj_func_idx }
+                        failed = true
+                      } else {
+                        hi = hi + 1
+                      }
+                    } else {
+                      batch_queries.push((ji, exact_q))
+                      ignore(pending_cands.insert(ji, (h, cand, ob)))
+                      jobs.set(ji, job.copy(fhj_next = hi + 1))
+                      queued = true
                     }
                   }
                 }
               }
             }
-            hi = hi + 1
           }
-          out_funcs.push(cur)
+        }
+        if !queued && !failed {
+          jobs.set(ji, job.copy(fhj_next = hi, fhj_done = true))
+          out_funcs.set(job.fhj_func_idx, job.fhj_cur)
         }
       }
+      ji = ji + 1
     }
-    fi = fi + 1
+    let bq = batch_queries.snapshot()
+    if bq.len == 0 {
+      more = false
+    } else {
+      let statuses = MutMap[Int, Z3Status].new()
+      solve_batch(z3, bq, "ALL", timeout_sec, statuses)?
+      let mut qi = 0
+      while qi < bq.len {
+        let ji = bq[qi].0
+        let job = jobs[ji]
+        let (h, cand, ob) = match pending_cands.get(ji) {
+          .Some(v) => v,
+          .None => return .Err("missing pending hint candidate ${ji}")
+        }
+        let st = match statuses.get(ji) {
+          .Some(v) => v,
+          .None => return .Err("missing solver result for hint ${hints.hint_key(h)}")
+        }
+        match st {
+          .Unsat => {
+            applied = applied + 1
+            job.fhj_accepted.push(hints.hint_key(h))
+            jobs.set(ji, job.copy(fhj_cur = cand))
+            out_funcs.set(job.fhj_func_idx, cand)
+          },
+          _ => {
+            rejected = rejected + 1
+            if strict {
+              let kind_s = smt.kind_to_string(ob.ob_kind)
+              let err = "E_OPT_HINT_REJECTED: ${hints.hint_key(h)} (${kind_s}): ${status_detail(st)}"
+              jobs.set(ji, job.copy(fhj_done = true, fhj_err = .Some(err)))
+              if job.fhj_func_idx < earliest_err_fi { earliest_err_fi = job.fhj_func_idx }
+            }
+          }
+        }
+        qi = qi + 1
+      }
+    }
+  }
+  if strict {
+    let mut ji = 0
+    while ji < jobs.len {
+      let job = jobs[ji]
+      match first_impure_err {
+        .Some((efi, eerr)) if efi < job.fhj_func_idx => return .Err(eerr),
+        _ => unit
+      }
+      match job.fhj_err {
+        .Some(err) => return .Err(err),
+        .None => unit
+      }
+      ji = ji + 1
+    }
+    match first_impure_err {
+      .Some((_, eerr)) => return .Err(eerr),
+      .None => unit
+    }
+  }
+  let accepted_keys = MutList[String].new()
+  let mut ji = 0
+  while ji < jobs.len {
+    jobs[ji].fhj_accepted.snapshot().for_each(k => accepted_keys.push(k))
+    ji = ji + 1
   }
   by_func.entries().for_each(pair => {
     if !seen_funcs.contains(pair.0) {
