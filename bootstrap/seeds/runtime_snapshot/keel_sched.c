@@ -2494,8 +2494,111 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         rt->held_mutex_count++;
 
         size_t guard_mark = rt->stack_arena_used;
+        uint32_t guard_epoch = rt->stack_arena_epoch;
         KeelObjGuard *guard = mutex_guard(rt, m);
         cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
+
+        /* Fast path: run synchronous closure without allocating KEEL_FRAME_CONT_MUTEX_LOCK
+         * or returning through the scheduler trampoline. Falls back by splicing cf on suspend/panic. */
+        if (rt->mod && cl->fn_id >= 0 && cl->fn_id < rt->mod->fn_count) {
+            const KeelFnDesc *desc = &rt->mod->fns[cl->fn_id];
+            if (desc->param_count > 0 && cl->len == (size_t)(desc->param_count - 1) &&
+                !rt->prof && !rt->ctfe_budget && !rt->has_fatal &&
+                rt->current_task && rt->current_task->top_frame == frame && frame->kind == KEEL_FRAME_LLVM &&
+                !rt->current_task->pending_panic && !rt->current_task->pending_cancel) {
+                int32_t cap_n = desc->param_count - 1;
+                size_t root_mark = rt->temp_root_count;
+                size_t rg = keel_gc_root_push(rt, keel_val_obj(&guard->hdr));
+                KeelFrame *callee = keel_fast_enter_sync(rt, frame, cl->fn_id, desc->slot_count,
+                                                         desc->entry_pc, desc->step, span_id, 0);
+                KeelObjGuard *g_cur = (KeelObjGuard *)keel_val_as_obj(rt->temp_roots[rg]);
+                keel_gc_root_pop(rt, root_mark);
+                if (callee) {
+                    cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
+                    for (int32_t i = 0; i < cap_n; i++) {
+                        callee->hdr.slots[desc->param_slots[i]] = cl->captures[i];
+                    }
+                    callee->hdr.slots[desc->param_slots[cap_n]] = keel_val_obj(&g_cur->hdr);
+                    int32_t st = callee->step_fn(rt, callee);
+                    rt->sync_call_depth--;
+                    KeelObjTask *task = rt->current_task;
+                    if (!rt->has_fatal && st == KEEL_STEP_DONE && task && task->top_frame == callee &&
+                        !task->pending_panic && !task->pending_cancel) {
+                        mutex_unlock_rt(rt, m, false);
+                        KeelVal res = callee->hdr.result;
+                        task->top_frame = callee->parent;
+                        if (guard_mark < rt->stack_arena_used) {
+                            keel_stack_arena_rewind(rt, guard_mark, guard_epoch);
+                        }
+                        if (callee->guards) {
+                            free(callee->guards);
+                            callee->guards = NULL;
+                            callee->guard_cap = 0;
+                        }
+                        int32_t b = callee->pool_bucket;
+                        if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
+                            callee->parent = rt->frame_pool[b];
+                            rt->frame_pool[b] = callee;
+                            rt->frame_pool_count[b]++;
+                        } else {
+                            free(callee);
+                        }
+                        if (dst >= 0) frame->hdr.slots[dst] = res;
+                        frame->resume_dst = -1;
+                        return KEEL_OK;
+                    }
+                    if (rt->has_fatal) {
+                        mutex_unlock_rt(rt, m, false);
+                        return KEEL_STEP_PANICKED;
+                    }
+                    /* Slow path (suspend, panic, cancel, or deferred unwind):
+                     * splice KEEL_FRAME_CONT_MUTEX_LOCK right above `frame` so
+                     * normal completion/unwinding owns unlock & poisoning. */
+                    frame->hdr.pc = next_pc;
+                    frame->resume_dst = dst;
+                    KeelFrame *cf = keel_frame_alloc_rt(rt, KEEL_FRAME_CONT_MUTEX_LOCK, 2, frame->depth, span_id);
+                    cf->arena_mark = guard_mark;
+                    cf->arena_epoch = guard_epoch;
+                    cf->resume_dst = 1;
+                    cf->hdr.slots[0] = keel_val_obj(&m->hdr);
+                    if (st == KEEL_STEP_DONE && task && task->top_frame == callee) {
+                        cf->hdr.slots[1] = callee->hdr.result;
+                        cf->parent = frame;
+                        task->top_frame = cf;
+                        if (callee->guards) {
+                            free(callee->guards);
+                            callee->guards = NULL;
+                            callee->guard_cap = 0;
+                        }
+                        int32_t b = callee->pool_bucket;
+                        if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
+                            callee->parent = rt->frame_pool[b];
+                            rt->frame_pool[b] = callee;
+                            rt->frame_pool_count[b]++;
+                        } else {
+                            free(callee);
+                        }
+                        return KEEL_STEP_SUSPENDED;
+                    }
+                    KeelFrame *child = task ? task->top_frame : NULL;
+                    while (child && child->parent != frame) child = child->parent;
+                    if (child) {
+                        cf->parent = frame;
+                        child->parent = cf;
+                    } else if (task) {
+                        cf->parent = task->top_frame;
+                        task->top_frame = cf;
+                    } else {
+                        mutex_unlock_rt(rt, m, st == KEEL_STEP_PANICKED);
+                        keel_frame_free_rt(rt, cf);
+                        return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
+                    }
+                    return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
+                }
+                guard = g_cur;
+                cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
+            }
+        }
 
         frame->hdr.pc = next_pc;
         frame->resume_dst = dst;
