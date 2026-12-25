@@ -34,7 +34,7 @@ pub record ConstTblUse(
   val_ranges: Map[Int, (Int, Int)]
 )
 pub record HoistedListSlots(arr_slot: Map[Int, Int], len_slot: Map[Int, Int], elem_ty: Map[Int, ir.IrTy])
-pub record FastParTable(i64_fns: List[(Int, String)], f64_fns: List[(Int, String)])
+pub record FastParTable(i64_fns: List[(Int, String)], f64_fns: List[(Int, String)], ii_i_fns: List[(Int, String)])
 
 fn visit_term_ssas(t: ir.Terminator, f: fn(Int) -> Unit / Mut) -> Unit / Mut {
   let walk: fn(List[Int]) -> Unit / Mut = xs => { let mut i = 0; while i < xs.len { f(xs[i]); i = i + 1 } }
@@ -700,22 +700,26 @@ fn is_pure_ir_fn(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 && match f.declared { .None => true, .Some(es) => es.len == 0 }
 
 pub fn collect_fast_par_fns(prog: ir.Program, eligible: Map[Int, String]) -> FastParTable / Mut {
-  let i64s = MutList[(Int, String)].new(); let f64s = MutList[(Int, String)].new()
+  let i64s = MutList[(Int, String)].new(); let f64s = MutList[(Int, String)].new(); let ii_is = MutList[(Int, String)].new()
   let mut fi = 0
   while fi < prog.functions.len {
     match eligible.get(fi) {
       .Some(owner) => {
         let f = prog.functions[fi]
-        if is_pure_ir_fn(f) && f.params.len == 1 {
-          if f.params[0] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && i64s.len < max_fast_par_fns { i64s.push((fi, owner)) }
-          else if f.params[0] == ir.IrTy.TFloat && f.ret == ir.IrTy.TFloat && f64s.len < max_fast_par_fns { f64s.push((fi, owner)) }
+        if is_pure_ir_fn(f) {
+          if f.params.len == 1 {
+            if f.params[0] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && i64s.len < max_fast_par_fns { i64s.push((fi, owner)) }
+            else if f.params[0] == ir.IrTy.TFloat && f.ret == ir.IrTy.TFloat && f64s.len < max_fast_par_fns { f64s.push((fi, owner)) }
+          } else if f.params.len == 2 && f.params[0] == ir.IrTy.TInt && f.params[1] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && ii_is.len < max_fast_par_fns {
+            ii_is.push((fi, owner))
+          }
         }
       },
       .None => unit
     }
     fi = fi + 1
   }
-  FastParTable(i64s.snapshot(), f64s.snapshot())
+  FastParTable(i64s.snapshot(), f64s.snapshot(), ii_is.snapshot())
 }
 
 fn emit_fast_par_one(p: cp.Pool, prog_cls: String, fns: List[(Int, String)], is_i64: Bool, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
@@ -751,6 +755,63 @@ fn emit_fast_par_one(p: cp.Pool, prog_cls: String, fns: List[(Int, String)], is_
 pub fn emit_fast_par_methods(p: cp.Pool, prog_cls: String, fpt: FastParTable, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
   emit_fast_par_one(p, prog_cls, fpt.i64_fns, true, methods)?
   emit_fast_par_one(p, prog_cls, fpt.f64_fns, false, methods)
+}
+
+pub fn emit_fast_ii_i_method(p: cp.Pool, prog_cls: String, fpt: FastParTable, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
+  let fns = fpt.ii_i_fns
+  if fns.len == 0 { return .Ok(unit) }
+  let c = jc.code()
+  let locals: List[jc.VerifTy] = [.VObj(prog_cls), .VInt, .VObj(uops.rt_cls), .VInt, .VLong, .VLong]
+  let stk: List[jc.VerifTy] = []
+  let lg = uops.LabelGen(100)
+  let def_lbl = uops.next_label(lg)
+  let case_lbls = fns.map(_ => uops.next_label(lg))
+  jc.iload(c, 1); jc.tableswitch(c, case_lbls, def_lbl)
+  let mut k = 0
+  while k < fns.len {
+    let (fid, owner) = fns[k]
+    jc.mark(c, case_lbls[k]); jc.frame_at(c, case_lbls[k], locals, stk)
+    jc.aload(c, 2); jc.iload(c, 3); jc.lload(c, 4); jc.lload(c, 6)
+    jc.invoke_static(c, p, owner, "u${fid}", "(L${uops.rt_cls};IJJ)J")
+    jc.lreturn(c)
+    k = k + 1
+  }
+  jc.mark(c, def_lbl); jc.frame_at(c, def_lbl, locals, stk)
+  jc.new_obj(c, p, "java/lang/IllegalStateException"); jc.op(c, 89)
+  jc.ldc_str(c, p, "bad fast ii_i slot")
+  jc.invoke_special(c, p, "java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V"); jc.op(c, 191)
+  methods.push(jc.build_method(c, jc.acc_public, "callFastII_I", "(IL${uops.rt_cls};IJJ)J", 8, 8)?)
+  .Ok(unit)
+}
+
+pub fn emit_call_indirect(ctx: uops.EmitCtx, ins: ir.Instr, span_id: Int) -> Unit / Mut {
+  let c = ctx.c; let p = ctx.p
+  if ins.ty == ir.IrTy.TInt && ins.args.len == 3 &&
+     (match ctx.slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }) &&
+     (match ctx.slot_tys.get(ins.args[2]) { .Some(.TInt) => true, _ => false }) {
+    jc.aload(c, 0)
+    uops.load_val_boxed(ctx, ins.args[0])
+    uops.load_val(ctx, ins.args[1])
+    uops.load_val(ctx, ins.args[2])
+    jc.push_int(c, p, span_id)
+    jc.iload(c, 1)
+    jc.op(c, 4)
+    jc.op(c, 96)
+    jc.invoke_static(c, p, uops.rt_cls, "callIndirectII_I", "(L${uops.rt_cls};${uops.obj_desc}JJII)J")
+    return unit
+  }
+  let extra = MutList[Int].new()
+  let mut k = 1
+  while k < ins.args.len { extra.push(ins.args[k]); k = k + 1 }
+  jc.aload(c, 0)
+  uops.load_val_boxed(ctx, ins.args[0])
+  uops.push_boxed_args(ctx, extra.snapshot())
+  jc.push_int(c, p, span_id)
+  jc.iload(c, 1)
+  jc.op(c, 4)
+  jc.op(c, 96)
+  jc.invoke_static(c, p, uops.rt_cls, "callIndirectSync", "(L${uops.rt_cls};${uops.obj_desc}${uops.obj_arr_desc}II)${uops.obj_desc}")
+  uops.unbox_to(c, p, ins.ty)
 }
 
 // ---- 5. Proven-safe loop-guarded x+1 / y-1 overflow elision (INV-065 exact) ----

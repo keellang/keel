@@ -39,6 +39,9 @@ public final class KeelRt {
         default double callFastF64(int slot, KeelRt rt, int depth, double x) {
             throw new UnsupportedOperationException("no fastF64 slot " + slot);
         }
+        default long callFastII_I(int slot, KeelRt rt, int depth, long a, long b) {
+            throw new UnsupportedOperationException("no fastII_I slot " + slot);
+        }
     }
 
     public static final int ST_CONTINUE = 0;
@@ -1276,6 +1279,7 @@ public final class KeelRt {
     FuncInfo[] funcArr;
     int[] fastI64Slot;
     int[] fastF64Slot;
+    int[] fastII_ISlot;
     final HashMap<String, Integer> funcByName;
     final HashMap<Integer, SpanInfo> spans;
     final ArrayList<String> constNames;
@@ -1411,6 +1415,7 @@ public final class KeelRt {
         this.funcArr = parent.funcArr;
         this.fastI64Slot = parent.fastI64Slot;
         this.fastF64Slot = parent.fastF64Slot;
+        this.fastII_ISlot = parent.fastII_ISlot;
         this.funcByName = parent.funcByName;
         this.spans = parent.spans;
         this.constNames = parent.constNames;
@@ -1525,12 +1530,29 @@ public final class KeelRt {
         }
         arr[fnId] = slot;
     }
+    public static void setFastII_I(KeelRt rt, int fnId, int slot) {
+        if (fnId < 0) return;
+        int[] arr = rt.fastII_ISlot;
+        if (arr == null || fnId >= arr.length) {
+            int ncap = arr == null ? 64 : arr.length << 1;
+            while (ncap <= fnId) ncap <<= 1;
+            int[] na = new int[ncap];
+            Arrays.fill(na, -1);
+            if (arr != null) System.arraycopy(arr, 0, na, 0, arr.length);
+            rt.fastII_ISlot = arr = na;
+        }
+        arr[fnId] = slot;
+    }
     private int getFastI64Slot(int fnId) {
         int[] arr = fastI64Slot;
         return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
     }
     private int getFastF64Slot(int fnId) {
         int[] arr = fastF64Slot;
+        return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
+    }
+    private int getFastII_ISlot(int fnId) {
+        int[] arr = fastII_ISlot;
         return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
     }
     public static void setEntry(KeelRt rt, int entryFnId, int entryMode, int cliRet) {
@@ -4853,6 +4875,16 @@ public final class KeelRt {
         KClosure cb = (KClosure) cloObj;
         Object[] callArgs = extraArgs.length == 0 ? cb.caps : concatArrays(cb.caps, extraArgs);
         return callSyncBridge(rt, cb.fnId, callArgs, spanId, depth);
+    }
+    public static long callIndirectII_I(KeelRt rt, Object cloObj, long a, long b, int spanId, int depth) {
+        if (cloObj instanceof KClosure) {
+            KClosure cb = (KClosure) cloObj;
+            if (cb.caps.length == 0 && !rt.bounded && rt.maxDepth > 260 && depth < 256) {
+                int slot = rt.getFastII_ISlot(cb.fnId);
+                if (slot >= 0) return rt.dispatch.callFastII_I(slot, rt, depth, a, b);
+            }
+        }
+        return unboxI64(callIndirectSync(rt, cloObj, new Object[] { boxI64(a), boxI64(b) }, spanId, depth));
     }
     public static Object callWitnessSync(KeelRt rt, int depth, int spanId, String method, Object[] args) {
         KEvidence ev = (KEvidence) args[0];
