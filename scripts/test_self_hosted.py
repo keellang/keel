@@ -479,6 +479,19 @@ def suite_lint():
     # Historical Stage 6 bootstrap assembly freshness
     run_cmd([sys.executable, os.path.join(REPO, "bootstrap/assemble.py"), "--check"])
     checks += 1
+
+    # Wave 7.5 static lint, architecture budget, portability & ratchet guards
+    import lint_guards  # noqa: E402
+    lg_report = lint_guards.run_all_guards(REPO)
+    for wf in lg_report.warnings:
+        print(f"[WARN] {wf.rule} {wf.location}: {wf.message}", flush=True)
+    if lg_report.errors:
+        raise AssertionError(
+            "lint_guards failed:\n" + "\n".join(
+                f"  [ERROR] {ef.rule} {ef.location}: {ef.message}" for ef in lg_report.errors
+            )
+        )
+    checks += lg_report.checks
     return checks
 
 
