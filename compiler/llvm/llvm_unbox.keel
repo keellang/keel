@@ -16,7 +16,8 @@ pub record FastFnInfo(
   ir_size: Int,
   has_loop: Bool,
   is_self_rec: Bool,
-  allocates: Bool
+  allocates: Bool,
+  rec_group: Int
 )
 
 pub record UnboxCalleeInfo(
@@ -1217,6 +1218,7 @@ pub fn plan_fast_fns_with(funcs: List[ir.Func], ctfe: Set[String],
   }
   let verified_dag = MutMap[String, Int].new()
   let verified_info = MutMap[String, FastFnInfo].new()
+  let mut next_gid = 1
   let mut progress = true
   while progress {
     progress = false
@@ -1233,17 +1235,11 @@ pub fn plan_fast_fns_with(funcs: List[ir.Func], ctfe: Set[String],
         f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
           .CallDirect(callee) => {
             if callee == f.name {
-              if ins.ty != f.ret || !fast_args_match(st, ins.args, f.params) {
-                all_callees_ok = false
-              } else {
-                is_self_rec = true
-              }
+              if ins.ty != f.ret || !fast_args_match(st, ins.args, f.params) { all_callees_ok = false } else { is_self_rec = true }
             } else {
               match (verified_dag.get(callee), verified_info.get(callee)) {
                 (.Some(cd), .Some(cinfo)) => {
-                  if ins.ty != cinfo.ret_ty || !fast_args_match(st, ins.args, cinfo.param_tys) {
-                    all_callees_ok = false
-                  } else {
+                  if ins.ty != cinfo.ret_ty || !fast_args_match(st, ins.args, cinfo.param_tys) { all_callees_ok = false } else {
                     if cd > max_child_dag { max_child_dag = cd }
                     if cinfo.max_depth > max_child_stack { max_child_stack = cinfo.max_depth }
                     if cinfo.allocates { child_alloc = true }
@@ -1256,19 +1252,32 @@ pub fn plan_fast_fns_with(funcs: List[ir.Func], ctfe: Set[String],
           _ => unit
         }))
         if all_callees_ok && max_child_dag + 1 <= max_fast_dag_depth {
-          let dag_depth = max_child_dag + 1
           let stack_depth = max_child_stack + (if is_self_rec { max_fast_rec_depth } else { 1 })
           let is_dense = match ctbl.detect_dense_scalar_select(f) { .Some(_) => true, .None => false }
           let allocates = if is_dense { false } else { func_own_allocates(f) || child_alloc }
           let can_deopt = if is_dense { false } else { allocates || is_fast_ref_param(f.ret) || fast_can_deopt(f, st, const_lits, verified_info, is_self_rec) }
-          let ir_sz = if is_dense { 16 } else { func_ir_size(f) }
-          let has_loop = if is_dense { false } else { func_has_loop(f) }
-          ignore(verified_dag.insert(f.name, dag_depth))
-          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, ir_sz, has_loop, is_self_rec, allocates)))
+          ignore(verified_dag.insert(f.name, max_child_dag + 1))
+          ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${i}", f.params, f.ret, stack_depth, can_deopt, if is_dense { 16 } else { func_ir_size(f) }, if is_dense { false } else { func_has_loop(f) }, is_self_rec, allocates, 0)))
           progress = true
         }
       }
       i = i + 1
+    }
+    if !progress {
+      let cflags = funcs.map(f => cand.contains(f.name))
+      let st_list = funcs.map(f => match st_by_name.get(f.name) { .Some(m) => m, .None => Map[Int, ir.IrTy].build { _ => unit } })
+      let vsigs = Map[String, (List[ir.IrTy], ir.IrTy, Int, Bool)].build { m =>
+        verified_info.entries().for_each(p => ignore(m.insert(p.0, (p.1.param_tys, p.1.ret_ty, p.1.max_depth, p.1.allocates))))
+      }
+      let added = ctbl.admit_mutual_sccs(funcs, cflags, st_list, verified_dag.snapshot(), vsigs, next_gid, max_fast_dag_depth)
+      added.for_each(t => {
+        let (fi, dag_d, ext_st, grp_alloc, gid) = t
+        let f = funcs[fi]
+        if gid >= next_gid { next_gid = gid + 1 }
+        ignore(verified_dag.insert(f.name, dag_d))
+        ignore(verified_info.insert(f.name, FastFnInfo("keel_fast_${fi}", f.params, f.ret, ext_st + max_fast_rec_depth, true, func_ir_size(f), true, true, grp_alloc, gid)))
+        progress = true
+      })
     }
   }
   Map[String, FastFnInfo].build { out =>
@@ -2416,12 +2425,10 @@ pub fn emit_fast_companion_with(out: MutList[String], cfg: abi.TargetConfig, f: 
               i = i + 1
             }
             if cinfo.is_self_rec {
-              if callee == f.name {
+              if callee == f.name || (info.rec_group > 0 && info.rec_group == cinfo.rec_group) {
                 body.push("  %fdn.${k} = add i32 %fdepth, 1\n")
                 ca.push("i32 %fdn.${k}")
-              } else {
-                ca.push("i32 0")
-              }
+              } else { ca.push("i32 0") }
             }
           }
           let cret = fast_param_llvm_ty(cinfo.ret_ty)
