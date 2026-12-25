@@ -1003,9 +1003,21 @@ static inline KeelObjHdr *keel_gc_alloc_scoped(KeelRt *rt, KeelObjKind kind, siz
     return keel_gc_alloc_scoped_slow(rt, kind, size);
 }
 
+/* Inline fast-path equivalent to keel_gc_write_barrier_obj (keel_gc.c) and
+ * keel_gc_core_write_barrier (keel_gc_core.c). Always delegates for workers
+ * (preserving worker ownership abort) and old->young unremembered edges. */
+static inline void keel_gc_wb_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child) {
+    if (rt->worker_id != 0 ||
+        (owner != NULL && child != NULL &&
+         (owner->flags & (KEEL_GC_OLD | KEEL_GC_REMEMBERED)) == KEEL_GC_OLD &&
+         !(child->flags & KEEL_GC_OLD))) {
+        keel_gc_write_barrier_obj(rt, owner, child);
+    }
+}
+
 static inline void keel_gc_write_barrier(KeelRt *rt, KeelObjHdr *owner, KeelVal child_val) {
     if (child_val.tag == KEEL_VAL_OBJ && child_val.payload != 0) {
-        keel_gc_write_barrier_obj(rt, owner, (KeelObjHdr *)(uintptr_t)child_val.payload);
+        keel_gc_wb_obj(rt, owner, (KeelObjHdr *)(uintptr_t)child_val.payload);
     }
 }
 

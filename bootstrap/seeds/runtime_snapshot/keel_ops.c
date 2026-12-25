@@ -562,7 +562,7 @@ static void table_rehash_rooted(KeelRt *rt, size_t table_root, size_t new_cap) {
 void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, size_t key_root, size_t item_root) {
     KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(rt->temp_roots[table_root]);
     if (t->bucket_cap == 0) {
-        table_rehash_rooted(rt, table_root, 16);
+        table_rehash_rooted(rt, table_root, 8);
         t = (KeelObjTable *)keel_val_as_obj(rt->temp_roots[table_root]);
     } else if ((t->len + 1) * 4 >= t->bucket_cap * 3) {
         table_rehash_rooted(rt, table_root, t->bucket_cap * 2);
@@ -584,22 +584,22 @@ void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, si
     keel_gc_write_barrier(rt, &e->hdr, key);
     keel_gc_write_barrier(rt, &e->hdr, item);
     if (t->ord_tail) {
-        keel_gc_write_barrier_obj(rt, &e->hdr, &t->ord_tail->hdr);
+        keel_gc_wb_obj(rt, &e->hdr, &t->ord_tail->hdr);
         t->ord_tail->ord_next = e;
-        keel_gc_write_barrier_obj(rt, &t->ord_tail->hdr, &e->hdr);
+        keel_gc_wb_obj(rt, &t->ord_tail->hdr, &e->hdr);
     } else {
         t->ord_head = e;
-        keel_gc_write_barrier_obj(rt, &t->hdr, &e->hdr);
+        keel_gc_wb_obj(rt, &t->hdr, &e->hdr);
     }
     t->ord_tail = e;
-    keel_gc_write_barrier_obj(rt, &t->hdr, &e->hdr);
+    keel_gc_wb_obj(rt, &t->hdr, &e->hdr);
 
     size_t idx = (size_t)((uint64_t)hash & (uint64_t)(t->bucket_cap - 1));
     KeelObjTableEntry *head = (KeelObjTableEntry *)keel_val_as_obj(t->buckets->items[idx]);
     e->bkt_next = head;
-    if (head) keel_gc_write_barrier_obj(rt, &e->hdr, &head->hdr);
+    if (head) keel_gc_wb_obj(rt, &e->hdr, &head->hdr);
     t->buckets->items[idx] = keel_val_obj(&e->hdr);
-    keel_gc_write_barrier_obj(rt, &t->buckets->hdr, &e->hdr);
+    keel_gc_wb_obj(rt, &t->buckets->hdr, &e->hdr);
 
     t->len++;
 }
@@ -2978,7 +2978,7 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
                 /* The exact-size boxed array is private until the list is published. */
                 KeelObjValArray *va = (KeelObjValArray *)lst->arr;
                 va->items[idx++] = keel_val_obj(&tup->hdr);
-                keel_gc_write_barrier_obj(rt, &va->hdr, &tup->hdr);
+                keel_gc_wb_obj(rt, &va->hdr, &tup->hdr);
             }
             lst->len = idx;
             frame->hdr.slots[dst] = rt->temp_roots[r_list];
