@@ -1161,6 +1161,32 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     return obj;
 }
 
+static void maybe_grow_worker_nursery(KeelRt *rt, size_t need_bytes) {
+    if (rt->worker_id == 0 || rt->gc_stress_enabled) return;
+    if (rt->nursery_cap >= rt->worker_nursery_max) return;
+    size_t target = rt->nursery_cap;
+    while (target < rt->worker_nursery_max && target / 2 < need_bytes) {
+        if (target > rt->worker_nursery_max / 2) {
+            target = rt->worker_nursery_max;
+            break;
+        }
+        target *= 2;
+    }
+    if (target == rt->nursery_cap && need_bytes <= rt->nursery_cap) {
+        target = (rt->nursery_cap > rt->worker_nursery_max / 2)
+            ? rt->worker_nursery_max
+            : rt->nursery_cap * 2;
+    }
+    if (target <= rt->nursery_cap) return;
+    uint8_t *nb = (uint8_t *)malloc(target);
+    if (!nb) abort();
+    free(rt->nursery_base);
+    rt->nursery_base = nb;
+    rt->nursery_cap = target;
+    rt->hdr.nursery_cur = nb;
+    keel_rt_sync_nursery_limit(rt);
+}
+
 KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
     size_t sz = 0;
     if (!keel_gc_checked_align8(size, &sz)) abort();
@@ -1170,11 +1196,18 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
         used = 0;
     }
     if (sz > rt->nursery_cap / 2) {
-        return keel_gc_alloc_old(rt, kind, sz);
+        if (rt->worker_id != 0 && !rt->gc_stress_enabled && sz <= rt->worker_nursery_max / 2) {
+            keel_gc_minor(rt);
+            used = 0;
+            maybe_grow_worker_nursery(rt, sz);
+        } else {
+            return keel_gc_alloc_old(rt, kind, sz);
+        }
     }
     if (sz > rt->nursery_cap - used) {
         keel_gc_minor(rt);
         used = 0;
+        maybe_grow_worker_nursery(rt, sz);
     }
     KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, used };
     KeelObjHdr *obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);

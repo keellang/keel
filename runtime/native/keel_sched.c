@@ -3105,11 +3105,16 @@ static void par_pool_release(void) {
 static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
                              const KeelRt *parent_rt, const KeelFrame *caller_frame) {
     KeelRt *wrt = &slot->rt;
-    if (!wrt->nursery_base || wrt->nursery_cap != parent_rt->nursery_cap) {
+    size_t max_cap = parent_rt->nursery_cap;
+    size_t init_cap = max_cap > KEEL_DEFAULT_WORKER_NURSERY_BYTES
+        ? KEEL_DEFAULT_WORKER_NURSERY_BYTES
+        : max_cap;
+    wrt->worker_nursery_max = max_cap;
+    if (!wrt->nursery_base || wrt->nursery_cap != init_cap) {
         free(wrt->nursery_base);
-        wrt->nursery_base = (uint8_t *)malloc(parent_rt->nursery_cap);
+        wrt->nursery_base = (uint8_t *)malloc(init_cap);
         if (!wrt->nursery_base) abort();
-        wrt->nursery_cap = parent_rt->nursery_cap;
+        wrt->nursery_cap = init_cap;
     }
     wrt->hdr.nursery_cur = wrt->nursery_base;
     wrt->mod = parent_rt->mod;
