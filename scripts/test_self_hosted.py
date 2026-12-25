@@ -1235,6 +1235,110 @@ def suite_five_way_parity(keel):
             assert r_jit["value"] == r_no["value"], f"chan quantum JIT vs NO_JIT mismatch: {r_jit} vs {r_no}"
             return 2
 
+        def _check_worker_nursery_growth():
+            wg_src = os.path.join(tmp, "worker_nursery_grow.keel")
+            wg_bin = os.path.join(tmp, "worker_nursery_grow" + EXE_EXT)
+            write_file(
+                wg_src,
+                "fn work(seed: Int) -> Int / {} {\n"
+                "  let bs = Bytes.build { out =>\n"
+                "    let mut i = 0\n"
+                "    while i < 300000 { out.push_byte((seed + i) & 255); i = i + 1 }\n"
+                "  }\n"
+                "  let xs = List[List[Int]].build { lb =>\n"
+                "    let mut i = 0\n"
+                "    while i < 1500 {\n"
+                "      lb.push([seed + i, bs.byte_at(i)])\n"
+                "      i = i + 1\n"
+                "    }\n"
+                "  }\n"
+                "  xs.len + bs.byte_at(299999)\n"
+                "}\n"
+                "fn main() -> Unit / IO {\n"
+                "  let seeds = [1, 2, 3, 4, 5, 6, 7, 8]\n"
+                "  let a = par.map(seeds, x => work(x))\n"
+                "  let b = par.map(seeds, x => work(x + 10))\n"
+                "  let mut s = 0\n"
+                "  let mut i = 0\n"
+                "  while i < a.len {\n"
+                "    s = s + match a.get(i) { .Some(v) => v, .None => 0 }\n"
+                "    s = s + match b.get(i) { .Some(v) => v, .None => 0 }\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  ignore(io.println(s.to_string()))\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-native", wg_bin, "--opt", "--no-cache", "--file", wg_src])
+            c1 = os.path.join(tmp, "wg_shadow")
+            c2 = os.path.join(tmp, "wg_small")
+            os.makedirs(c1, exist_ok=True)
+            os.makedirs(c2, exist_ok=True)
+            o1, o2 = parallel_call([
+                lambda: run_cmd([wg_bin], cwd=c1, env=make_env({"KEEL_GC_SHADOW_CHECK": "1", "KEEL_GC_STRESS": "0"})).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([wg_bin], cwd=c2, env=make_env({"KEEL_GC_SHADOW_CHECK": "1", "KEEL_GC_NURSERY_BYTES": "131072"})).stdout.decode("utf-8").strip(),
+            ])
+            assert o1 == o2 and o1 != "", f"worker nursery growth mismatch: {o1!r} vs {o2!r}"
+            return 2
+
+        def _check_loopguard_v2():
+            lg_src = os.path.join(tmp, "loopguard_v2.keel")
+            lg_bin = os.path.join(tmp, "loopguard_v2" + EXE_EXT)
+            write_file(
+                lg_src,
+                "fn merge_sum(n: Int) -> Int / Mut {\n"
+                "  let a = MutList[Int].new()\n"
+                "  let b = MutList[Int].new()\n"
+                "  let mut i = 0\n"
+                "  while i < n { a.push((i * 37 + 11) & 255); b.push(0); i = i + 1 }\n"
+                "  let mut w = 1\n"
+                "  while w < n {\n"
+                "    let mut left = 0\n"
+                "    while left < n {\n"
+                "      let mid = if left + w < n { left + w } else { n }\n"
+                "      let right = if left + w * 2 < n { left + w * 2 } else { n }\n"
+                "      let mut p = left\n"
+                "      let mut q = mid\n"
+                "      let mut dst = left\n"
+                "      while p < mid && q < right {\n"
+                "        if a[p] <= a[q] { b.set(dst, a[p]); p = p + 1 }\n"
+                "        else { b.set(dst, a[q]); q = q + 1 }\n"
+                "        dst = dst + 1\n"
+                "      }\n"
+                "      while p < mid { b.set(dst, a[p]); p = p + 1; dst = dst + 1 }\n"
+                "      while q < right { b.set(dst, a[q]); q = q + 1; dst = dst + 1 }\n"
+                "      let mut c = left\n"
+                "      while c < right { a.set(c, b[c]); c = c + 1 }\n"
+                "      left = left + w * 2\n"
+                "    }\n"
+                "    w = w * 2\n"
+                "  }\n"
+                "  let mut s = 0\n"
+                "  let mut k = 0\n"
+                "  while k < n { if k > 0 && a[k - 1] > a[k] { panic(\"unsorted\") }; s = s + a[k] * (k + 1); k = k + 1 }\n"
+                "  s\n"
+                "}\n"
+                "fn header_oob_trap() -> Int / Mut {\n"
+                "  let a = MutList[Int].new()\n"
+                "  a.push(10); a.push(20)\n"
+                "  let mut i = 0\n"
+                "  let mut acc = 0\n"
+                "  while i < 2 && a[i] >= 0 { acc = acc + a[i]; i = i + 1 }\n"
+                "  acc\n"
+                "}\n"
+                "fn main() -> Unit / {IO, Mut} {\n"
+                "  let r = merge_sum(0) + merge_sum(1) + merge_sum(2) + merge_sum(17) + header_oob_trap()\n"
+                "  ignore(io.println(r.to_string()))\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-native", lg_bin, "--opt", "--no-cache", "--file", lg_src])
+            o_nat = run_cmd([lg_bin]).stdout.decode("utf-8").strip()
+            ll_txt = run_cmd([keel, "--dump-llvm", "--opt", "--no-cache", "--file", lg_src]).stdout.decode("utf-8")
+            assert "lg.hoist." in ll_txt and "hoisted=1" in ll_txt and "add nsw i64" in ll_txt, "LoopGuard v2 did not hoist merge loop"
+            o_eval = run_cmd([keel, "--emit-native", lg_bin + ".noopt", "--no-opt", "--no-cache", "--file", lg_src])
+            o_ref = run_cmd([lg_bin + ".noopt"]).stdout.decode("utf-8").strip()
+            assert o_nat == o_ref and o_nat != "", f"LoopGuard v2 parity mismatch: {o_nat!r} vs {o_ref!r}"
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1245,6 +1349,8 @@ def suite_five_way_parity(keel):
             _check_wasm_async_jit,
             _check_wasm_chan_quantum,
             _check_native_wave3_guards,
+            _check_worker_nursery_growth,
+            _check_loopguard_v2,
         ]
         checks += sum(parallel_call(tasks))
     return checks

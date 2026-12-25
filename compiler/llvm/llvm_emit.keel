@@ -1201,14 +1201,20 @@ fn emit_unbox_scalar_op(e: Emitter, plan: unbox.UnboxPlan,
       let x = unbox_read(e, regs, a[0], .TInt)
       let y = unbox_read(e, regs, a[1], .TInt)
       if op == "+" || op == "-" || op == "*" {
-        let intr = if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }
-        e.body.push("  %uo.${k} = call { i64, i1 } @llvm.${intr}.with.overflow.i64(i64 ${x}, i64 ${y})\n  %uov.${k} = extractvalue { i64, i1 } %uo.${k}, 0\n  %uof.${k} = extractvalue { i64, i1 } %uo.${k}, 1\n  br i1 %uof.${k}, label %uocold.${k}, label %uofast.${k}\nuocold.${k}:\n")
-        box_scalar_to_slot(e, a[0], .TInt, x)
-        if a[1] != a[0] { box_scalar_to_slot(e, a[1], .TInt, y) }
-        let sp = tick(e, ins.at)
-        unbox_panic_call(e, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${a[1]}, i32 ${sp}, i32 -1")
-        e.body.push("uofast.${k}:\n")
-        unbox_bind(e, plan, regs, dst, .TInt, "%uov.${k}")
+        let safe_add = op == "+" && match e.inl.fast_loop { .Some(g) => g.safe_adds.contains(dst), .None => false }
+        if safe_add {
+          e.body.push("  %uov.${k} = add nsw i64 ${x}, ${y}\n")
+          unbox_bind(e, plan, regs, dst, .TInt, "%uov.${k}")
+        } else {
+          let intr = if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }
+          e.body.push("  %uo.${k} = call { i64, i1 } @llvm.${intr}.with.overflow.i64(i64 ${x}, i64 ${y})\n  %uov.${k} = extractvalue { i64, i1 } %uo.${k}, 0\n  %uof.${k} = extractvalue { i64, i1 } %uo.${k}, 1\n  br i1 %uof.${k}, label %uocold.${k}, label %uofast.${k}\nuocold.${k}:\n")
+          box_scalar_to_slot(e, a[0], .TInt, x)
+          if a[1] != a[0] { box_scalar_to_slot(e, a[1], .TInt, y) }
+          let sp = tick(e, ins.at)
+          unbox_panic_call(e, "binary", dst, ", ptr ${meta.intern_string(e.m, op)}, i32 ${a[0]}, i32 ${a[1]}, i32 ${sp}, i32 -1")
+          e.body.push("uofast.${k}:\n")
+          unbox_bind(e, plan, regs, dst, .TInt, "%uov.${k}")
+        }
       } else if op == "/" {
         e.body.push("  %unz.${k} = icmp ne i64 ${y}, 0\n  %umn.${k} = icmp eq i64 ${x}, -9223372036854775808\n  %un1.${k} = icmp eq i64 ${y}, -1\n  %udv.${k} = and i1 %umn.${k}, %un1.${k}\n  %udn.${k} = xor i1 %udv.${k}, true\n  %udo.${k} = and i1 %unz.${k}, %udn.${k}\n  br i1 %udo.${k}, label %udfast.${k}, label %udcold.${k}\nudcold.${k}:\n")
         box_scalar_to_slot(e, a[0], .TInt, x)
@@ -1718,7 +1724,7 @@ fn emit_unbox_edge(e: Emitter, regs: MutMap[Int, String], edge: ir.Edge) -> Unit
   }
   match e.inl.fast_loop {
     .Some(g) if edge.label == g.header => e.body.push("  br label %lg.head.${g.header}\n"),
-    .Some(g) if edge.label == g.body => e.body.push("  br label %lg.body.${g.header}\n"),
+    .Some(g) if g.region_blocks.contains(edge.label) => e.body.push("  br label %lg.b.${g.header}.${edge.label}\n"),
     _ => e.body.push("  br label %ubb_${edge.label}\n")
   }
 }
@@ -1818,13 +1824,30 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
         // All incoming edges enter the guard. The cloned backedge alone
         // bypasses it. No call to the boxed function after a mutation.
         e.body.push("ubb_${b.label}:\n")
-        inl.guard_header(e.inl, g)
-        e.inl.fast_loop = .Some(g)
-        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.head.${g.header}")
-        let body_idx = match indices.get(g.body) { .Some(n) => n, .None => panic("missing loop body") }
-        emit_unbox_block(e, f, plan, bail_edges, body_idx, "lg.body.${g.header}")
+        let g2 = inl.guard_header(e.inl, g)
+        e.inl.fast_loop = .Some(g2)
+        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.head.${g2.header}")
+        match g2.merge {
+          .Some(ml) => {
+            let ai = match indices.get(ml.and_block) { .Some(n) => n, .None => panic("missing merge and block") }
+            emit_unbox_block(e, f, plan, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
+            let ji = match indices.get(ml.join_block) { .Some(n) => n, .None => panic("missing merge join block") }
+            emit_unbox_block(e, f, plan, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
+            let mut mi = 0
+            while mi < ml.body_blocks.len {
+              let bl = ml.body_blocks[mi]
+              let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing merge body block") }
+              emit_unbox_block(e, f, plan, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+              mi = mi + 1
+            }
+          },
+          .None => {
+            let body_idx = match indices.get(g2.body) { .Some(n) => n, .None => panic("missing loop body") }
+            emit_unbox_block(e, f, plan, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
+          }
+        }
         e.inl.fast_loop = .None
-        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.checked.${g.header}")
+        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.checked.${g2.header}")
       },
       .None => emit_unbox_block(e, f, plan, bail_edges, bi, "ubb_${b.label}")
     }
