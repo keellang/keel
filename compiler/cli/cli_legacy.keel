@@ -318,10 +318,24 @@ pub fn evaluate(v: validate.Verified, args: List[String]) -> Result[Int, String]
   }
 }
 
+fn norm_slashes(s: String) -> String / {} = text.decode(Bytes.build { out =>
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    let c = raw[i]
+    out.push_byte(if c == 92 { 47 } else { c })
+    i = i + 1
+  }
+})
+
 fn wasm_host_js_path(f: Map[String, String]) -> Result[String, String] / {IO, Mut} {
   let cands = MutList[String].new()
+  let win = io.platform().0 == "windows"
   match runtime(f) {
-    .Ok(rt_dir) => cands.push(path.join(path.dirname(rt_dir), "keel_wasm_host.mjs")),
+    .Ok(rt_dir) => {
+      let norm = if win { norm_slashes(rt_dir) } else { rt_dir }
+      cands.push(path.join(path.dirname(norm), "keel_wasm_host.mjs"))
+    },
     .Err(_) => unit
   }
   cands.push(path.join("runtime", "keel_wasm_host.mjs"))
@@ -336,18 +350,38 @@ fn wasm_host_js_path(f: Map[String, String]) -> Result[String, String] / {IO, Mu
 fn emit_wasm_esm(r: Request) -> Result[Unit, String] / {IO, Mut} {
   let cp = checked(r, true)?
   let v = optimize(r.flags, source.lower_lib_project(cp)?)?
-  let base = path.basename(r.output)
+  let out_norm = if io.platform().0 == "windows" { norm_slashes(r.output) } else { r.output }
+  let base = path.basename(out_norm)
   let bb = base.bytes()
   let mut dot = bb.len
   while dot > 0 && bb[dot - 1] != 46 { dot = dot - 1 }
   let stem_base = if dot > 1 { text.decode(bb[0..<dot - 1]) } else { base }
-  let dir = path.dirname(r.output)
+  let dir = path.dirname(out_norm)
   let is_mjs = bb.len >= 4 && bb[bb.len - 4..<bb.len] == b".mjs"
   let wasm_filename = stem_base.concat(".wasm")
   let wasm_path = path.join(dir, wasm_filename)
   let dts_path = path.join(dir, stem_base.concat(if is_mjs { ".d.mts" } else { ".d.ts" }))
   let host_dst = path.join(dir, "keel_wasm_host.mjs")
   let host_src = wasm_host_js_path(r.flags)?
+  let host_src_dir = path.join(path.dirname(host_src), "wasm_host")
+  let host_dst_dir = path.join(dir, "wasm_host")
+  let host_entries = match io.read_dir(host_src_dir) {
+    .Ok(entries) => entries,
+    .Err(msg) => return .Err("WASM host module directory not found (${host_src_dir}): ${msg}")
+  }
+  let host_modules = MutList[(String, String)].new()
+  let mut hi = 0
+  while hi < host_entries.len {
+    let name = host_entries[hi]
+    let nb = name.bytes()
+    if nb.len >= 4 && nb[nb.len - 4..<nb.len] == b".mjs" {
+      host_modules.push((name, io.read_file(path.join(host_src_dir, name))?))
+    }
+    hi = hi + 1
+  }
+  if host_modules.len == 0 {
+    return .Err("WASM host module directory contains no .mjs files: ${host_src_dir}")
+  }
   let manifest = a.report(exports.collect(.TargetWasmEsm, stem_base, cp, v))?
   let wasm_bytes = wc.compile(v)?
   let mjs_text = wesm.emit_mjs(wasm_filename, manifest)
@@ -355,6 +389,20 @@ fn emit_wasm_esm(r: Request) -> Result[Unit, String] / {IO, Mut} {
   let host_text = io.read_file(host_src)?
   io.write_file_bytes(wasm_path, wasm_bytes)?
   io.write_file(host_dst, host_text)?
+  match io.create_dir(host_dst_dir) {
+    .Ok(_) => unit,
+    .Err("exists") => match io.read_dir(host_dst_dir) {
+      .Ok(_) => unit,
+      .Err(msg) => return .Err("WASM host output path is not a directory (${host_dst_dir}): ${msg}")
+    },
+    .Err(msg) => return .Err("failed to create WASM host directory (${host_dst_dir}): ${msg}")
+  }
+  let mut wi = 0
+  while wi < host_modules.len {
+    let (name, mod_text) = host_modules[wi]
+    io.write_file(path.join(host_dst_dir, name), mod_text)?
+    wi = wi + 1
+  }
   io.write_file(r.output, mjs_text)?
   io.write_file(dts_path, dts_text)
 }
