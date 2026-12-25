@@ -2739,9 +2739,61 @@ def suite_manifest_sync():
     assert m and "OK" in tail, tail
     return int(m.group(1))
 
+def _is_legacy_framework_csc(path_str):
+    norm = (path_str or "").replace("\\", "/").lower()
+    return "microsoft.net/framework" in norm and norm.endswith("/csc.exe")
+
+
+def _parse_dotnet_sdk_ver(ver):
+    core = (ver or "").strip().split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    major = int(parts[0])
+    minor = int(parts[1])
+    patch = int(parts[2]) if len(parts) == 3 else 0
+    is_stable = 0 if "-" in (ver or "") else 1
+    return (is_stable, major, minor, patch)
+
+
+def _find_roslyn_csc_for_dotnet(dotnet_bin, match_csc=None):
+    try:
+        res = subprocess.run(
+            [dotnet_bin, "--list-sdks"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False,
+        )
+    except OSError:
+        return None, None
+    if res.returncode != 0:
+        return None, None
+    match_norm = os.path.normcase(os.path.abspath(match_csc)) if match_csc else None
+    best_key = None
+    best_csc = None
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if " [" not in line or not line.endswith("]"):
+            continue
+        ver, rest = line.split(" [", 1)
+        sdk_dir = rest[:-1]
+        ver = ver.strip()
+        key = _parse_dotnet_sdk_ver(ver)
+        if not key:
+            continue
+        cand = os.path.join(sdk_dir, ver, "Roslyn", "bincore", "csc.dll")
+        if not os.path.isfile(cand):
+            continue
+        if match_norm and os.path.normcase(os.path.abspath(cand)) == match_norm:
+            return cand, key
+        if not match_norm and (best_key is None or key > best_key):
+            best_key = key
+            best_csc = cand
+    return best_csc, best_key
+
+
 def _find_clr_toolchain():
     is_win = os.name == "nt"
     exe_ext = ".exe" if is_win else ""
+    home_dir = os.environ.get("USERPROFILE" if is_win else "HOME", "").strip()
 
     def find_first(cands):
         for p in cands:
@@ -2749,24 +2801,66 @@ def _find_clr_toolchain():
                 return p
         return None
 
-    dotnet_cands = [os.environ.get("KEEL_DOTNET", "").strip()]
+    env_dotnet = os.environ.get("KEEL_DOTNET", "").strip()
+    dotnet_raw = [env_dotnet]
     dotnet_root = os.environ.get("DOTNET_ROOT", "").strip()
     if dotnet_root:
-        dotnet_cands.append(os.path.join(dotnet_root, "dotnet" + exe_ext))
-    dotnet_cands.append(shutil.which("dotnet"))
-    dotnet = find_first(dotnet_cands)
+        dotnet_raw.append(os.path.join(dotnet_root, "dotnet" + exe_ext))
+    dotnet_raw.append(shutil.which("dotnet"))
+    if home_dir:
+        dotnet_raw.append(os.path.join(home_dir, ".dotnet", "dotnet" + exe_ext))
+    if not is_win:
+        dotnet_raw.extend([
+            "/usr/local/share/dotnet/dotnet",
+            "/usr/share/dotnet/dotnet",
+            "/opt/homebrew/opt/dotnet/libexec/dotnet",
+            "/opt/homebrew/bin/dotnet",
+        ])
+    dotnet_cands = []
+    seen = set()
+    for cand in dotnet_raw:
+        if cand and os.path.isfile(cand):
+            norm = os.path.normcase(os.path.abspath(cand))
+            if norm not in seen:
+                seen.add(norm)
+                dotnet_cands.append(cand)
+
+    explicit_dotnet = env_dotnet if env_dotnet and os.path.isfile(env_dotnet) else None
+    search_dotnets = [explicit_dotnet] if explicit_dotnet else dotnet_cands
+    best_dotnet = explicit_dotnet or (dotnet_cands[0] if dotnet_cands else None)
+    best_csc = None
+    best_key = None
+    env_csc = os.environ.get("KEEL_CSC", "").strip()
+    if env_csc and os.path.isfile(env_csc) and not _is_legacy_framework_csc(env_csc):
+        best_csc = env_csc
+        if env_csc.lower().endswith(".dll"):
+            for cand_dotnet in search_dotnets:
+                owner_csc, _ = _find_roslyn_csc_for_dotnet(cand_dotnet, match_csc=env_csc)
+                if owner_csc:
+                    best_dotnet = cand_dotnet
+                    break
+    if best_csc is None:
+        for cand_dotnet in search_dotnets:
+            roslyn_csc, key = _find_roslyn_csc_for_dotnet(cand_dotnet)
+            if roslyn_csc and (best_key is None or key > best_key):
+                best_dotnet = cand_dotnet
+                best_csc = roslyn_csc
+                best_key = key
+    if best_csc is None:
+        which_csc = shutil.which("csc")
+        if which_csc and not _is_legacy_framework_csc(which_csc):
+            best_csc = which_csc
 
     ilasm_cands = [os.environ.get("KEEL_ILASM", "").strip(), shutil.which("ilasm")]
-    csc_cands = [os.environ.get("KEEL_CSC", "").strip(), shutil.which("csc")]
+    if home_dir:
+        ilasm_cands.append(os.path.join(home_dir, ".dotnet", "tools", "ilasm" + exe_ext))
     if is_win:
         win_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
         if win_dir:
             fw = os.path.join(win_dir, "Microsoft.NET", "Framework64", "v4.0.30319")
             ilasm_cands.append(os.path.join(fw, "ilasm.exe"))
-            csc_cands.append(os.path.join(fw, "csc.exe"))
     ilasm = find_first(ilasm_cands)
-    csc = find_first(csc_cands)
-    return dotnet, ilasm, csc
+    return best_dotnet, ilasm, best_csc
 
 
 def suite_clr_backend(keel):
@@ -3327,9 +3421,13 @@ fn main() -> String / Mut {
             ):
                 tasks.append(lambda cn=cname, cs=code_src, wr=want_rc, we=want_err: _run_clr_cli(cn, cs, wr, we))
         else:
+            if req_clr:
+                raise AssertionError("KEEL_REQUIRE_CLR=1 forbids skipping live CLR execution")
             print("[SKIP] live CLR execution (dotnet/ilasm/csc not all installed; IL emit + negative gates verified)", flush=True)
 
         checks += sum(parallel_call(tasks))
+        if req_clr and checks <= 1 + len(positives) + len(negatives):
+            raise AssertionError(f"KEEL_REQUIRE_CLR=1 but live CLR checks did not execute (checks={checks})")
     return checks
 
 
