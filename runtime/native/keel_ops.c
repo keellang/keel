@@ -2119,6 +2119,39 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         }
         const uint8_t *ptr = (buf && len > 0) ? (buf->data + start) : (const uint8_t *)"";
         if (utf8_is_valid(ptr, len)) {
+            const size_t rsz = (sizeof(KeelObjVariant) + sizeof(KeelVal) + 7u) & ~(size_t)7u;
+            if (len <= (SIZE_MAX - sizeof(KeelObjString) - 8u - rsz)) {
+                size_t ssz = (sizeof(KeelObjString) + len + 1u + 7u) & ~(size_t)7u;
+                uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+                uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+                if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= ssz + rsz) {
+                    uint8_t *cur = rt->hdr.nursery_cur;
+                    rt->hdr.nursery_cur = cur + ssz + rsz;
+                    KeelObjString *str = (KeelObjString *)cur;
+                    str->hdr.kind = KEEL_OBJ_STRING;
+                    str->hdr.flags = 0;
+                    str->hdr.reserved = 0;
+                    str->hdr.reserved2 = 0;
+                    str->hdr.obj_size = ssz;
+                    str->hdr.gc_next = NULL;
+                    str->len = len;
+                    if (len > 0) memcpy(str->data, ptr, len);
+                    str->data[len] = '\0';
+                    KeelObjVariant *res = (KeelObjVariant *)(cur + ssz);
+                    res->hdr.kind = KEEL_OBJ_VARIANT;
+                    res->hdr.flags = 0;
+                    res->hdr.reserved = 0;
+                    res->hdr.reserved2 = 0;
+                    res->hdr.obj_size = rsz;
+                    res->hdr.gc_next = NULL;
+                    res->owner = "Result";
+                    res->tag = "Ok";
+                    res->len = 1;
+                    res->items[0] = keel_val_obj(&str->hdr);
+                    frame->hdr.slots[dst] = keel_val_obj(&res->hdr);
+                    return KEEL_OK;
+                }
+            }
             KeelObjString *str = keel_alloc_string(rt, NULL, len);
             if (len > 0) {
                 get_byte_view(frame->hdr.slots[args[0]], &buf, &start, &len);
@@ -2956,6 +2989,61 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
         KeelObjTable *t = (KeelObjTable *)o;
         if (strcmp(op, "entries") == 0 && argc == 1 && t->is_map) {
             size_t n = t->len;
+            size_t tsz = (keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
+                                               2, sizeof(KeelVal), 0) + 7u) & ~(size_t)7u;
+            size_t lsz = (sizeof(KeelObjList) + 7u) & ~(size_t)7u;
+            if (n <= (SIZE_MAX - lsz - sizeof(KeelObjValArray) - 8u) / (sizeof(KeelVal) + tsz)) {
+                size_t vsz = (keel_flex_alloc_size(sizeof(KeelObjValArray), offsetof(KeelObjValArray, items),
+                                                   n, sizeof(KeelVal), 0) + 7u) & ~(size_t)7u;
+                size_t need = lsz + vsz + n * tsz;
+                uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+                uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+                if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= need) {
+                    uint8_t *cur = rt->hdr.nursery_cur;
+                    rt->hdr.nursery_cur = cur + need;
+                    KeelObjValArray *va = (KeelObjValArray *)cur;
+                    va->hdr.kind = KEEL_OBJ_VAL_ARRAY;
+                    va->hdr.flags = 0;
+                    va->hdr.reserved = 0;
+                    va->hdr.reserved2 = 0;
+                    va->hdr.obj_size = vsz;
+                    va->hdr.gc_next = NULL;
+                    va->cap = n;
+                    KeelObjList *lst = (KeelObjList *)(cur + vsz);
+                    lst->hdr.kind = KEEL_OBJ_LIST;
+                    lst->hdr.flags = 0;
+                    lst->hdr.reserved = 0;
+                    lst->hdr.reserved2 = 0;
+                    lst->hdr.obj_size = lsz;
+                    lst->hdr.gc_next = NULL;
+                    lst->len = n;
+                    lst->arr = &va->hdr;
+                    uint8_t *tcur = cur + vsz + lsz;
+                    KeelObjTableEntry *e = t->ord_head;
+                    size_t idx = 0;
+                    while (e != NULL && idx < n) {
+                        KeelObjTuple *tup = (KeelObjTuple *)tcur;
+                        tcur += tsz;
+                        tup->hdr.kind = KEEL_OBJ_TUPLE;
+                        tup->hdr.flags = 0;
+                        tup->hdr.reserved = 0;
+                        tup->hdr.reserved2 = 0;
+                        tup->hdr.obj_size = tsz;
+                        tup->hdr.gc_next = NULL;
+                        tup->len = 2;
+                        tup->items[0] = e->key;
+                        tup->items[1] = e->item;
+                        va->items[idx++] = keel_val_obj(&tup->hdr);
+                        e = e->ord_next;
+                    }
+                    if (e == NULL && idx == n) {
+                        frame->hdr.slots[dst] = keel_val_obj(&lst->hdr);
+                        return KEEL_OK;
+                    }
+                    /* Roll back whole reservation if order chain drifted from t->len. */
+                    rt->hdr.nursery_cur = cur;
+                }
+            }
             size_t mark = rt->temp_root_count;
             KeelObjList *lst = keel_alloc_list(rt, n);
             size_t r_list = keel_gc_root_push(rt, keel_val_obj(&lst->hdr));
@@ -2963,8 +3051,6 @@ int32_t keel_rt_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const c
             t = (KeelObjTable *)keel_val_as_obj(u);
             size_t r_cur = keel_gc_root_push(rt, t->ord_head ? keel_val_obj(&t->ord_head->hdr) : keel_val_unit());
             size_t idx = 0;
-            size_t tsz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
-                                              2, sizeof(KeelVal), 0);
             while (keel_val_as_obj(rt->temp_roots[r_cur]) != NULL) {
                 KeelObjTuple *tup = (KeelObjTuple *)keel_gc_alloc_young(rt, KEEL_OBJ_TUPLE, tsz);
                 KeelObjTableEntry *e = (KeelObjTableEntry *)keel_val_as_obj(rt->temp_roots[r_cur]);
