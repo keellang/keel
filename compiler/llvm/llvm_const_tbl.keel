@@ -992,3 +992,237 @@ pub fn emit_immortal_string_globals(out: MutList[String], cfg: abi.TargetConfig,
   }
   out.push("\n")
 }
+
+// ---- Closed Mutual-Recursion SCC Finder (Wave 6.5 W65-NAT-01) ----
+
+// Given candidate node count `n` and directed edges `adj[u]` (indices in 0..n-1)
+// restricted to currently-unverified candidates (`active[u] == true`), returns all
+// sink SCCs of size >= 2 whose outgoing edges stay strictly inside the SCC (no edge
+// leaves to an outside unverified candidate). Every caller-to-external-verified edge
+// is already checked by `llvm_unbox.plan_fast_fns_with`.
+pub fn find_sink_sccs(active: List[Bool], adj: List[List[Int]]) -> List[List[Int]] / Mut {
+  let n = active.len
+  let seen_scc = MutSet[Int].new()
+  let out = MutList[List[Int]].new()
+  let mut u = 0
+  while u < n {
+    if active[u] && !seen_scc.contains(u) {
+      let reach = MutSet[Int].new()
+      let q = MutList[Int].new()
+      ignore(reach.insert(u))
+      q.push(u)
+      let mut qi = 0
+      let mut closed = true
+      while qi < q.len && closed {
+        let cur = q[qi]
+        qi = qi + 1
+        let es = adj[cur]
+        let mut ei = 0
+        while ei < es.len {
+          let v = es[ei]
+          if v < 0 || v >= n || !active[v] {
+            closed = false
+          } else if !reach.contains(v) {
+            ignore(reach.insert(v))
+            q.push(v)
+          }
+          ei = ei + 1
+        }
+      }
+      if closed && q.len >= 2 {
+        // Verify every node in reach(u) can reach u (true SCC, not DAG root over an SCC).
+        let rev = MutSet[Int].new()
+        let rq = MutList[Int].new()
+        ignore(rev.insert(u))
+        rq.push(u)
+        let mut rqi = 0
+        while rqi < rq.len {
+          let tgt = rq[rqi]
+          rqi = rqi + 1
+          let mut w = 0
+          while w < q.len {
+            let src = q[w]
+            if !rev.contains(src) {
+              let ses = adj[src]
+              let mut si = 0
+              let mut hits = false
+              while si < ses.len && !hits {
+                if ses[si] == tgt { hits = true }
+                si = si + 1
+              }
+              if hits {
+                ignore(rev.insert(src))
+                rq.push(src)
+              }
+            }
+            w = w + 1
+          }
+        }
+        if rev.len == q.len {
+          let grp = q.snapshot()
+          grp.for_each(k => ignore(seen_scc.insert(k)))
+          out.push(grp)
+        }
+      }
+    }
+    u = u + 1
+  }
+  out.snapshot()
+}
+
+pub fn check_mutual_fast_calls_ok(
+  f: ir.Func,
+  st: Map[Int, ir.IrTy],
+  group_sigs: Map[String, (List[ir.IrTy], ir.IrTy)],
+  verified_dag: Map[String, Int],
+  verified_sigs: Map[String, (List[ir.IrTy], ir.IrTy, Int, Bool)]
+) -> Option[(Int, Int, Bool)] / Mut {
+  let mut ok = true
+  let mut max_ext_dag = 0
+  let mut max_ext_stack = 0
+  let mut ext_alloc = false
+  let mut bi = 0
+  while bi < f.blocks.len && ok {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len && ok {
+      let ins = b.code[ii]
+      match ins.op {
+        .CallDirect(callee) => {
+          match group_sigs.get(callee) {
+            .Some((ptys, rty)) => {
+              if ins.ty != rty || !fast_sigs_match(st, ins.args, ptys) { ok = false }
+            },
+            .None => match (verified_dag.get(callee), verified_sigs.get(callee)) {
+              (.Some(cd), .Some((ptys, rty, cst, calloc))) => {
+                if ins.ty != rty || !fast_sigs_match(st, ins.args, ptys) {
+                  ok = false
+                } else {
+                  if cd > max_ext_dag { max_ext_dag = cd }
+                  if cst > max_ext_stack { max_ext_stack = cst }
+                  if calloc { ext_alloc = true }
+                }
+              },
+              _ => ok = false
+            }
+          }
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  if ok { .Some((max_ext_dag, max_ext_stack, ext_alloc)) } else { .None }
+}
+
+fn fast_sigs_match(st: Map[Int, ir.IrTy], args: List[Int], ptys: List[ir.IrTy]) -> Bool / {} {
+  if args.len != ptys.len { return false }
+  let mut i = 0
+  while i < args.len {
+    match st.get(args[i]) {
+      .Some(t) => if t != ptys[i] { return false },
+      .None => return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+// Admit closed mutual-recursion SCCs (returning list of (fn_idx, max_ext_dag, max_ext_stack, group_alloc, group_id)).
+pub fn admit_mutual_sccs(
+  funcs: List[ir.Func],
+  cand_flags: List[Bool],
+  st_list: List[Map[Int, ir.IrTy]],
+  verified_dag: Map[String, Int],
+  verified_sigs: Map[String, (List[ir.IrTy], ir.IrTy, Int, Bool)],
+  next_gid: Int,
+  max_dag: Int
+) -> List[(Int, Int, Int, Bool, Int)] / Mut {
+  let n = funcs.len
+  let name_to_idx = MutMap[String, Int].new()
+  let mut i = 0
+  while i < n { ignore(name_to_idx.insert(funcs[i].name, i)); i = i + 1 }
+  let active = List[Bool].build { out =>
+    let mut k = 0
+    while k < n { out.push(cand_flags[k] && !verified_dag.contains(funcs[k].name)); k = k + 1 }
+  }
+  let adj = List[List[Int]].build { out =>
+    let mut k = 0
+    while k < n {
+      let es = MutList[Int].new()
+      if active[k] {
+        let f = funcs[k]
+        let mut bi = 0
+        while bi < f.blocks.len {
+          let b = f.blocks[bi]
+          let mut ii = 0
+          while ii < b.code.len {
+            match b.code[ii].op {
+              .CallDirect(callee) => if !verified_dag.contains(callee) {
+                match name_to_idx.get(callee) {
+                  .Some(ci) => es.push(ci),
+                  .None => es.push(-1)
+                }
+              },
+              _ => unit
+            }
+            ii = ii + 1
+          }
+          bi = bi + 1
+        }
+      }
+      out.push(es.snapshot())
+      k = k + 1
+    }
+  }
+  let sccs = find_sink_sccs(active, adj)
+  let admitted = MutList[(Int, Int, Int, Bool, Int)].new()
+  let mut gid = next_gid
+  let mut si = 0
+  while si < sccs.len {
+    let grp = sccs[si]
+    let gsigs = Map[String, (List[ir.IrTy], ir.IrTy)].build { m =>
+      grp.for_each(fi => ignore(m.insert(funcs[fi].name, (funcs[fi].params, funcs[fi].ret))))
+    }
+    let mut ok = true
+    let mut max_ext_dag = 0
+    let mut max_ext_stack = 0
+    let mut grp_alloc = false
+    let mut gi = 0
+    while gi < grp.len && ok {
+      let fi = grp[gi]
+      let f = funcs[fi]
+      // Check own allocations
+      let mut bi = 0
+      while bi < f.blocks.len {
+        let b = f.blocks[bi]
+        let mut ii = 0
+        while ii < b.code.len {
+          match b.code[ii].op {
+            .Variant(_, _) => grp_alloc = true,
+            .TupleMake => grp_alloc = true,
+            _ => unit
+          }
+          ii = ii + 1
+        }
+        bi = bi + 1
+      }
+      match check_mutual_fast_calls_ok(f, st_list[fi], gsigs, verified_dag, verified_sigs) {
+        .Some((ed, es, ea)) => {
+          if ed > max_ext_dag { max_ext_dag = ed }
+          if es > max_ext_stack { max_ext_stack = es }
+          if ea { grp_alloc = true }
+        },
+        .None => ok = false
+      }
+      gi = gi + 1
+    }
+    if ok && max_ext_dag + 1 <= max_dag {
+      grp.for_each(fi => admitted.push((fi, max_ext_dag + 1, max_ext_stack, grp_alloc, gid)))
+      gid = gid + 1
+    }
+    si = si + 1
+  }
+  admitted.snapshot()
+}
