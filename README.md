@@ -7,9 +7,9 @@
   <img src="assets/mascot.png" alt="Keel Albatross Mascot" height="88" />
 </p>
 
-# Keel v1.3.0
+# Keel v1.4.0
 
-**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std` 1.3.0), and **59 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
+**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std` 1.4.0), and **59 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
 
 - **Website & Live Playground:** [keellang.github.io](https://keellang.github.io) (powered by [keellang/keel-playground](https://github.com/keellang/keel-playground))
 - **Benchmarks (11 workloads × 3 OSes):** [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks)
@@ -42,7 +42,7 @@ This repository ships **only** the **Keel Core language, self-hosted compiler (`
 
 ## Install
 
-Prebuilt v1.3.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/keellang/keel/releases/tag/v1.3.0), or install via a package manager:
+Prebuilt v1.4.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/keellang/keel/releases/tag/v1.4.0), or install via a package manager:
 
 - **Homebrew (macOS Apple Silicon & Linux x86_64):**
   ```sh
@@ -69,7 +69,7 @@ Prebuilt v1.3.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases
 - [docs/invariants.md](docs/invariants.md) — compiler layers, complexity budgets, and guards (`INV-001`–`INV-087`).
 - [docs/adr/0001-native-abi-v2.md](docs/adr/0001-native-abi-v2.md) — Native ABI v2 (inline bump-pointer nursery & unboxed numeric arrays).
 - [proofs/TCB.md](proofs/TCB.md) — verification boundary for all 59 audited theorems (`FV-1`–`FV-4`, `cabi_check`).
-- [compiler/keel.toml](compiler/keel.toml) — self-hosted compiler manifest (`1.3.0`).
+- [compiler/keel.toml](compiler/keel.toml) — self-hosted compiler manifest (`1.4.0`).
 
 ## Build & Test
 
