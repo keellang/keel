@@ -1094,6 +1094,72 @@ def suite_five_way_parity(keel):
             assert r_jit["value"] == r_no["value"], f"WASM JIT vs NO_JIT value mismatch: {r_jit} vs {r_no}"
             return 2
 
+        def _check_wasm_async_jit():
+            if not node:
+                return 0
+            asrc = os.path.join(tmp, "wasm_async_jit_edge.keel")
+            awasm = os.path.join(tmp, "wasm_async_jit_edge.wasm")
+            write_file(
+                asrc,
+                "import package std\n"
+                "fn mix(x: Int) -> Int / {} { let mut z = x.wrapping_add(-7046029254386353131); z = (z ^ (z >>> 30)).wrapping_mul(-4658895280553007687); z ^ (z >>> 31) }\n"
+                "fn worker(ch: Channel[Int], mu: Mutex[Int], done: Atomic[Int], id: Int, n: Int) -> Int / {Async, Mut} {\n"
+                "  let mut i = 0\n"
+                "  let mut acc = 0\n"
+                "  while i < n {\n"
+                "    let v = mix(id * 1000 + i)\n"
+                "    await ch.send(v)\n"
+                "    if (i & 7) == 0 { mu.with_lock { g => g.set(g.get().wrapping_add(1)) } }\n"
+                "    acc = acc ^ (i * 3 + 1)\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  if done.fetch_add(1) + 1 == 2 { ch.close() }\n"
+                "  acc\n"
+                "}\n"
+                "fn main() -> Int / {Async, Mut} {\n"
+                "  let mut total = 0\n"
+                "  let mut r = 0\n"
+                "  while r < 4 {\n"
+                "    let ch = Channel[Int].new()\n"
+                "    let mu = Mutex[Int].new(0)\n"
+                "    let done = Atomic[Int].new(0)\n"
+                "    let p0 = await async.spawn { await worker(ch, mu, done, 0, 24) }\n"
+                "    let p1 = await async.spawn { await worker(ch, mu, done, 1, 24) }\n"
+                "    let mut rx = 0\n"
+                "    let mut open = true\n"
+                "    while open {\n"
+                "      match await ch.recv() {\n"
+                "        .Some(v) => { rx = rx ^ v },\n"
+                "        .None => { open = false }\n"
+                "      }\n"
+                "    }\n"
+                "    let a0 = match await p0.join() { .Ok(v) => v, .Err(f) => panic(f.primary) }\n"
+                "    let a1 = match await p1.join() { .Ok(v) => v, .Err(f) => panic(f.primary) }\n"
+                "    let mc = mu.with_lock { g => g.get() }\n"
+                "    let cv = match recover { await async.scope { _ => let _x = await async.spawn { defer { ignore(done.fetch_add(10)) }; let g = Channel[Int].new(); ignore(await g.recv()) }; panic(\"cx\") } } { .Ok(_) => 0, .Err(_) => done.load() }\n"
+                "    let eq_ok = if a0 == a1 { 1 } else { 2 }\n"
+                "    total = total ^ rx ^ a0 ^ a1 ^ mc ^ cv ^ eq_ok\n"
+                "    r = r + 1\n"
+                "  }\n"
+                "  total\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-wasm", awasm, "--opt", "--no-cache", "--file", asrc])
+            host = os.path.join(REPO, "runtime/keel_wasm_host.mjs")
+            r_jit_p = run_cmd([node, host, awasm], env=make_env({"KEEL_WASM_ASYNC_JIT_TRACE": "1"}))
+            r_no_p = run_cmd([node, host, awasm], env=make_env({"KEEL_WASM_NO_JIT": "1", "KEEL_WASM_ASYNC_JIT_TRACE": "1"}))
+            r_jit = json.loads(r_jit_p.stdout.decode("utf-8"))
+            r_no = json.loads(r_no_p.stdout.decode("utf-8"))
+            jit_err = r_jit_p.stderr.decode("utf-8", errors="replace")
+            no_err = r_no_p.stderr.decode("utf-8", errors="replace")
+            jit_hits = [ln.split("=", 1)[1] for ln in jit_err.splitlines() if ln.startswith("KEEL_ASYNC_JIT_HITS=")]
+            no_hits = [ln.split("=", 1)[1] for ln in no_err.splitlines() if ln.startswith("KEEL_ASYNC_JIT_HITS=")]
+            assert jit_hits and any("worker" in h for h in json.loads(jit_hits[-1])), f"expected worker to enter async JIT, got {jit_hits}"
+            assert no_hits and json.loads(no_hits[-1]) == [], f"expected zero async JIT hits with NO_JIT=1, got {no_hits}"
+            assert r_jit["status"] == "ok" and r_no["status"] == "ok", f"WASM Async JIT status mismatch: {r_jit} vs {r_no}"
+            assert r_jit["value"] == r_no["value"], f"WASM Async JIT vs NO_JIT mismatch: {r_jit} vs {r_no}"
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1101,6 +1167,7 @@ def suite_five_way_parity(keel):
             _check_stdin_cap,
             _check_wasm_wave3_v8,
             _check_wasm_sync_jit,
+            _check_wasm_async_jit,
             _check_native_wave3_guards,
         ]
         checks += sum(parallel_call(tasks))
