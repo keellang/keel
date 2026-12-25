@@ -4,6 +4,7 @@
 #define KEEL_STRESS_NURSERY_BYTES  (256u * 1024u)
 #define KEEL_DEFAULT_MAJOR_BYTES   (64u * 1024u * 1024u)
 #define KEEL_DEFAULT_STACK_ARENA_BYTES (256u * 1024u)
+#define KEEL_LARGE_OBJ_BYTES       (256u * 1024u)
 #define KEEL_MIN_HEAP_BYTES        1024u
 
 static size_t parse_env_size(const char *name, size_t fallback) {
@@ -159,6 +160,63 @@ void keel_gc_free_channel_aux(KeelObjChannel *ch) {
     ch->readers_tail = NULL;
 }
 
+static size_t old_large_bucket(size_t sz) {
+    size_t b = 0;
+    size_t x = (sz - 1u) >> 9;
+    while (x > 0 && b + 1u < KEEL_OLD_LARGE_BUCKETS) {
+        x >>= 1;
+        b++;
+    }
+    return b;
+}
+
+static size_t old_large_pool_limit(const KeelRt *rt) {
+    size_t base = rt->major_min_threshold;
+    if (base > KEEL_OLD_LARGE_POOL_CAP / 2u) return KEEL_OLD_LARGE_POOL_CAP;
+    return base * 2u;
+}
+
+static void old_large_pool_drain_list(KeelRt *rt, KeelObjHdr *cur) {
+    while (cur) {
+        KeelObjHdr *next = cur->gc_next;
+        rt->old_large_pool_bytes -= cur->obj_size;
+        free(cur);
+        cur = next;
+    }
+}
+
+static void old_large_pool_drain(KeelRt *rt) {
+    if (!rt) return;
+    for (size_t b = 0; b < KEEL_OLD_LARGE_BUCKETS; b++) {
+        rt->old_large_bucket_hits[b] = 0u;
+        KeelObjHdr *cur = rt->old_large_freelist[b];
+        if (cur) {
+            rt->old_large_freelist[b] = NULL;
+            old_large_pool_drain_list(rt, cur);
+        }
+    }
+}
+
+/* Bound each bucket's retained idle blocks to its hit count since the last
+ * major GC, preventing a single hit from pinning unrelated cached blocks. */
+static void old_large_pool_trim_unused(KeelRt *rt) {
+    if (!rt) return;
+    for (size_t b = 0; b < KEEL_OLD_LARGE_BUCKETS; b++) {
+        uint32_t keep = rt->old_large_bucket_hits[b];
+        rt->old_large_bucket_hits[b] = 0u;
+        KeelObjHdr **cursor = &rt->old_large_freelist[b];
+        while (*cursor && keep > 0u) {
+            cursor = &(*cursor)->gc_next;
+            keep--;
+        }
+        if (*cursor) {
+            KeelObjHdr *excess = *cursor;
+            *cursor = NULL;
+            old_large_pool_drain_list(rt, excess);
+        }
+    }
+}
+
 static KeelObjHdr *old_raw_alloc(KeelRt *rt, size_t sz, bool *from_slab) {
     if (rt && rt->worker_id == 0 && sz >= sizeof(KeelObjHdr) &&
         sz <= KEEL_OLD_SLAB_MAX_BYTES && (sz & 7u) == 0) {
@@ -173,6 +231,10 @@ static KeelObjHdr *old_raw_alloc(KeelRt *rt, size_t sz, bool *from_slab) {
         if (!chunk || sz > chunk->cap - chunk->used) {
             size_t hdr_sz = (sizeof(KeelOldSlabChunk) + 7u) & ~(size_t)7u;
             chunk = (KeelOldSlabChunk *)malloc(hdr_sz + KEEL_OLD_SLAB_CHUNK_SZ);
+            if (!chunk && rt->old_large_pool_bytes != 0) {
+                old_large_pool_drain(rt);
+                chunk = (KeelOldSlabChunk *)malloc(hdr_sz + KEEL_OLD_SLAB_CHUNK_SZ);
+            }
             if (!chunk) abort();
             chunk->next = rt->old_slabs;
             chunk->used = 0;
@@ -187,8 +249,30 @@ static KeelObjHdr *old_raw_alloc(KeelRt *rt, size_t sz, bool *from_slab) {
         *from_slab = true;
         return obj;
     }
+    if (rt && rt->worker_id == 0 && !rt->gc_stress_enabled &&
+        sz > KEEL_OLD_SLAB_MAX_BYTES && sz <= KEEL_OLD_LARGE_MAX_BYTES && (sz & 7u) == 0) {
+        size_t bkt = old_large_bucket(sz);
+        KeelObjHdr **prev = &rt->old_large_freelist[bkt];
+        for (int probe = 0; *prev && probe < 16; probe++, prev = &(*prev)->gc_next) {
+            KeelObjHdr *cand = *prev;
+            if (cand->obj_size == sz) {
+                *prev = cand->gc_next;
+                cand->gc_next = NULL;
+                rt->old_large_pool_bytes -= sz;
+                if (rt->old_large_bucket_hits[bkt] < UINT32_MAX) {
+                    rt->old_large_bucket_hits[bkt]++;
+                }
+                *from_slab = false;
+                return cand;
+            }
+        }
+    }
     *from_slab = false;
     KeelObjHdr *obj = (KeelObjHdr *)malloc(sz);
+    if (!obj && rt && rt->worker_id == 0 && rt->old_large_pool_bytes != 0) {
+        old_large_pool_drain(rt);
+        obj = (KeelObjHdr *)malloc(sz);
+    }
     if (!obj) abort();
     return obj;
 }
@@ -219,6 +303,26 @@ static void free_old_obj(KeelRt *rt, KeelObjHdr *obj) {
         obj->gc_next = rt->old_freelist[cls];
         rt->old_freelist[cls] = obj;
         return;
+    }
+    if (rt && rt->worker_id == 0 && !rt->gc_stress_enabled && obj->reserved2 == 0u) {
+        size_t sz = obj->obj_size;
+        size_t limit = old_large_pool_limit(rt);
+        if (sz > KEEL_OLD_SLAB_MAX_BYTES && sz <= KEEL_OLD_LARGE_MAX_BYTES &&
+            (sz & 7u) == 0 && rt->old_large_pool_bytes <= limit &&
+            sz <= limit - rt->old_large_pool_bytes) {
+            size_t bkt = old_large_bucket(sz);
+#ifdef KEEL_DEBUG_GC
+            if (sz > sizeof(KeelObjHdr)) {
+                memset((uint8_t *)obj + sizeof(KeelObjHdr), 0xDD, sz - sizeof(KeelObjHdr));
+            }
+#endif
+            obj->kind = 0xDEu;
+            obj->flags = 0xDEu;
+            obj->gc_next = rt->old_large_freelist[bkt];
+            rt->old_large_freelist[bkt] = obj;
+            rt->old_large_pool_bytes += sz;
+            return;
+        }
     }
     free(obj);
 }
@@ -258,6 +362,7 @@ void keel_rt_destroy(KeelRt *rt) {
         chunk = next;
     }
     rt->old_slabs = NULL;
+    old_large_pool_drain(rt);
 
     keel_frame_pool_destroy(rt);
     keel_wait_pool_destroy(rt);
@@ -402,7 +507,7 @@ static void end_trace(KeelRt *rt, const GcTrace *trace) {
     rt->old_bytes = trace->old.bytes;
 }
 
-static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *handle) {
+static inline void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *handle) {
     /* Stack-arena objects never move, are never marked or swept, and may be
      * stale (a dead slot after BuilderFreeze or a frame/scope rewind). Their
      * children are scanned by the linear arena walk in visit_roots instead. */
@@ -458,7 +563,7 @@ static void visit_ptr(GcTrace *trace, KeelObjHdr **slot, KeelGcCoreFatHandle *ha
     }
 }
 
-static void visit_val(GcTrace *trace, KeelVal *v) {
+static inline void visit_val(GcTrace *trace, KeelVal *v) {
     SCALAR(v->tag);
     if (v->tag == KEEL_VAL_OBJ) {
         KeelObjHdr *old_p = keel_val_as_obj(*v);
@@ -1101,6 +1206,8 @@ void keel_gc_major(KeelRt *rt) {
         visit_obj_children(&trace, obj);
     }
 
+    old_large_pool_trim_unused(rt);
+
     KeelObjHdr **cursor = &trace.old.head;
     while (*cursor) {
         int advance;
@@ -1140,7 +1247,15 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     }
     bool from_slab = false;
     KeelObjHdr *obj = old_raw_alloc(rt, sz, &from_slab);
-    memset(obj, 0, sz);
+#ifndef KEEL_DEBUG_GC
+    if (kind == KEEL_OBJ_BYTE_BUF && sz >= sizeof(KeelObjByteBuf)) {
+        /* Every KeelObjByteBuf allocator initializes [0, len) before exposure. */
+        memset(obj, 0, sizeof(KeelObjByteBuf));
+    } else
+#endif
+    {
+        memset(obj, 0, sz);
+    }
     obj->kind = (uint8_t)kind;
     obj->flags = KEEL_GC_OLD;
     obj->reserved = rt->worker_id;
@@ -1187,6 +1302,14 @@ static void maybe_grow_worker_nursery(KeelRt *rt, size_t need_bytes) {
     keel_rt_sync_nursery_limit(rt);
 }
 
+static inline bool is_large_leaf_kind(KeelObjKind kind) {
+    return kind == KEEL_OBJ_BYTE_BUF ||
+           kind == KEEL_OBJ_STRING ||
+           kind == KEEL_OBJ_RAW_BUF ||
+           kind == KEEL_OBJ_I64_ARRAY ||
+           kind == KEEL_OBJ_F64_ARRAY;
+}
+
 KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
     size_t sz = 0;
     if (!keel_gc_checked_align8(size, &sz)) abort();
@@ -1195,7 +1318,13 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
         keel_gc_minor(rt);
         used = 0;
     }
-    if (sz > rt->nursery_cap / 2) {
+    size_t large_limit = rt->nursery_cap / 2;
+    if (rt->worker_id == 0 && !rt->gc_stress_enabled &&
+        is_large_leaf_kind(kind) &&
+        rt->nursery_cap >= (4u * 1024u * 1024u) && large_limit > KEEL_LARGE_OBJ_BYTES) {
+        large_limit = KEEL_LARGE_OBJ_BYTES;
+    }
+    if (sz > large_limit) {
         if (rt->worker_id != 0 && !rt->gc_stress_enabled && sz <= rt->worker_nursery_max / 2) {
             keel_gc_minor(rt);
             used = 0;
