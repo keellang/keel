@@ -1,6 +1,7 @@
 package keel_compiler version "1.4.0"
 module jvm.jvm_compile
 
+import module support.blake256
 import module ir.ir_validate as validate
 import module jvm.jvm_bytes as jb
 import module jvm.jvm_emit as emit
@@ -25,6 +26,63 @@ fn env_val(key: String) -> String / IO = match io.get_env(key) {
   _ => ""
 }
 
+fn keel_home() -> String / IO {
+  let h = env_val("KEEL_HOME")
+  if h != "" { return h }
+  let u = env_val("USERPROFILE")
+  if u != "" { return u.concat("/.keel") }
+  let x = env_val("HOME")
+  if x != "" { return x.concat("/.keel") }
+  ".keel"
+}
+
+fn temp_base() -> String / IO {
+  let t1 = env_val("TEMP")
+  if t1 != "" { return t1 }
+  let t2 = env_val("TMPDIR")
+  if t2 != "" { return t2 }
+  "."
+}
+
+fn ensure_dir_step(prefix: String) -> Result[Unit, String] / IO {
+  match io.metadata(prefix) {
+    .Ok(("dir", _)) => return .Ok(()),
+    .Ok(_) => return .Err("not a directory: ${prefix}"),
+    .Err("missing") => unit,
+    .Err(e) => return .Err(e)
+  }
+  match io.create_dir(prefix) {
+    .Ok(_) => .Ok(()),
+    .Err("exists") => match io.metadata(prefix) {
+      .Ok(("dir", _)) => .Ok(()),
+      _ => .Err("not a directory: ${prefix}")
+    },
+    .Err(e) => .Err(e)
+  }
+}
+
+fn ensure_dir_all(path: String, win: Bool) -> Result[Unit, String] / IO {
+  let raw = path.bytes()
+  if raw.len == 0 { return .Err("empty directory path") }
+  let mut stop = raw.len
+  while stop > 1 && (raw[stop - 1] == 47 || (win && raw[stop - 1] == 92)) { stop = stop - 1 }
+  let mut i = 1
+  while i <= stop {
+    let at_end = i == stop
+    let is_sep = !at_end && (raw[i] == 47 || (win && raw[i] == 92))
+    if at_end || is_sep {
+      // Skip bare Windows drive letter prefix like "C:" or "C:\"
+      let skip_drive = win && ((i == 2 && raw[1] == 58) || (i == 3 && raw[1] == 58))
+      if !skip_drive {
+        let prefix = match raw[0..<i].to_string() { .Ok(s) => s, .Err(_) => return .Err("invalid utf-8 path") }
+        ensure_dir_step(prefix)?
+      }
+    }
+    i = i + 1
+  }
+  .Ok(())
+}
+
 fn parent(path: String, win: Bool) -> String / {} {
   let raw = path.bytes()
   let mut stop = raw.len
@@ -41,12 +99,17 @@ fn parent(path: String, win: Bool) -> String / {} {
   path
 }
 
+fn is_jvm_rt_dir(dir: String) -> Bool / IO =
+  is_file(dir.concat("/keel-rt.jar")) ||
+  is_file(dir.concat("/KeelRt.class")) ||
+  is_file(dir.concat("/KeelRt.java"))
+
 fn runtime_upwards(start: String, win: Bool) -> Option[String] / IO {
   let mut dir = start
   let mut depth = 0
   while depth < 8 {
     let cand = dir.concat("/runtime/jvm")
-    if is_file(cand.concat("/KeelRt.class")) { return .Some(cand) }
+    if is_jvm_rt_dir(cand) { return .Some(cand) }
     let next = parent(dir, win)
     if next == dir { break }
     dir = next
@@ -58,46 +121,337 @@ fn runtime_upwards(start: String, win: Bool) -> Option[String] / IO {
 pub fn default_runtime_dir() -> Result[String, String] / IO {
   let win = windows()
   let configured = env_val("KEEL_JVM_RUNTIME_DIR")
-  if configured != "" && is_file(configured.concat("/KeelRt.class")) { return .Ok(configured) }
+  if configured != "" && is_jvm_rt_dir(configured) { return .Ok(configured) }
   match io.executable_path() {
     .Ok(exe) => match runtime_upwards(parent(exe, win), win) { .Some(d) => return .Ok(d), .None => unit },
     .Err(_) => unit
   }
-  if is_file("runtime/jvm/KeelRt.class") { return .Ok("runtime/jvm") }
+  if is_jvm_rt_dir("runtime/jvm") { return .Ok("runtime/jvm") }
   match io.current_dir() {
     .Ok(cwd) => match runtime_upwards(cwd, win) { .Some(d) => return .Ok(d), .None => unit },
     .Err(_) => unit
   }
-  .Err("JVM runtime directory not found (expected runtime/jvm/KeelRt.class or KEEL_JVM_RUNTIME_DIR)")
+  .Err("JVM runtime directory not found (expected runtime/jvm/{keel-rt.jar,KeelRt.class,KeelRt.java} or KEEL_JVM_RUNTIME_DIR)")
 }
 
-fn ends_with_class(name: String) -> Bool / {} {
+fn ends_with_ext(name: String, ext: Bytes) -> Bool / {} {
   let b = name.bytes()
-  b.len >= 6 && b[b.len - 6..<b.len] == b".class"
+  b.len >= ext.len && b[b.len - ext.len..<b.len] == ext
+}
+
+fn str_less(a: String, b: String) -> Bool / {} {
+  let ba = a.bytes()
+  let bb = b.bytes()
+  let min_len = if ba.len < bb.len { ba.len } else { bb.len }
+  let mut i = 0
+  while i < min_len {
+    if ba[i] != bb[i] { return ba[i] < bb[i] }
+    i = i + 1
+  }
+  ba.len < bb.len
+}
+
+fn sort_strings(items: List[String]) -> List[String] / Mut {
+  let arr = MutList[String].new()
+  items.for_each(s => arr.push(s))
+  let mut i = 1
+  while i < arr.len {
+    let cur = arr[i]
+    let mut j = i - 1
+    while j >= 0 && str_less(cur, arr[j]) {
+      arr.set(j + 1, arr[j])
+      j = j - 1
+    }
+    arr.set(j + 1, cur)
+    i = i + 1
+  }
+  arr.snapshot()
+}
+
+fn read_le2(raw: Bytes, off: Int) -> Int / {} =
+  raw[off] | (raw[off + 1] << 8)
+
+fn read_le4(raw: Bytes, off: Int) -> Int / {} =
+  raw[off] | (raw[off + 1] << 8) | (raw[off + 2] << 16) | (raw[off + 3] << 24)
+
+fn read_store_jar_classes(raw: Bytes) -> Result[List[(String, Bytes)], String] / Mut {
+  if raw.len < 22 { return .Err("invalid keel-rt.jar: truncated archive") }
+  let min_pos = if raw.len > 65557 { raw.len - 65557 } else { 0 }
+  let mut eocd = -1
+  let mut pos = raw.len - 22
+  while pos >= min_pos {
+    if read_le4(raw, pos) == 0x06054b50 {
+      let cmt_len = read_le2(raw, pos + 20)
+      if pos + 22 + cmt_len == raw.len {
+        eocd = pos
+        break
+      }
+    }
+    pos = pos - 1
+  }
+  if eocd < 0 { return .Err("invalid keel-rt.jar: missing central directory") }
+  let count = read_le2(raw, eocd + 10)
+  let cd_size = read_le4(raw, eocd + 12)
+  let cd_off = read_le4(raw, eocd + 16)
+  if cd_off < 0 || cd_size < 0 || cd_off + cd_size > raw.len {
+    return .Err("invalid keel-rt.jar: central directory out of bounds")
+  }
+  let out = MutList[(String, Bytes)].new()
+  let mut has_rt = false
+  let mut cur = cd_off
+  let mut i = 0
+  while i < count {
+    if cur + 46 > raw.len || read_le4(raw, cur) != 0x02014b50 {
+      return .Err("invalid keel-rt.jar: corrupt central directory entry")
+    }
+    let method = read_le2(raw, cur + 10)
+    let comp_sz = read_le4(raw, cur + 20)
+    let uncomp_sz = read_le4(raw, cur + 24)
+    let name_len = read_le2(raw, cur + 28)
+    let extra_len = read_le2(raw, cur + 30)
+    let cmt_len = read_le2(raw, cur + 32)
+    let loc_off = read_le4(raw, cur + 42)
+    if cur + 46 + name_len + extra_len + cmt_len > raw.len {
+      return .Err("invalid keel-rt.jar: truncated entry name")
+    }
+    let name = match raw[cur + 46..<cur + 46 + name_len].to_string() {
+      .Ok(s) => s,
+      .Err(_) => return .Err("invalid keel-rt.jar: non-utf8 entry name")
+    }
+    if ends_with_ext(name, b".class") {
+      if method != 0 || comp_sz != uncomp_sz {
+        return .Err("unsupported compression method ${method} in keel-rt.jar entry ${name} (expected STORE)")
+      }
+      if loc_off < 0 || loc_off + 30 > raw.len || read_le4(raw, loc_off) != 0x04034b50 {
+        return .Err("invalid keel-rt.jar: corrupt local header for ${name}")
+      }
+      let l_name = read_le2(raw, loc_off + 26)
+      let l_extra = read_le2(raw, loc_off + 28)
+      let data_off = loc_off + 30 + l_name + l_extra
+      if data_off < 0 || data_off + comp_sz > raw.len {
+        return .Err("invalid keel-rt.jar: truncated payload for ${name}")
+      }
+      let payload = raw[data_off..<data_off + comp_sz]
+      if name == "KeelRt.class" { has_rt = true }
+      out.push((name, payload))
+    }
+    cur = cur + 46 + name_len + extra_len + cmt_len
+    i = i + 1
+  }
+  if !has_rt { return .Err("invalid keel-rt.jar: missing KeelRt.class") }
+  .Ok(out.snapshot())
+}
+
+fn find_tool(base_name: String) -> String / IO {
+  let win = windows()
+  let exe = if win { base_name.concat(".exe") } else { base_name }
+  let jh = env_val("JAVA_HOME")
+  if jh != "" {
+    let cand = jh.concat("/bin/").concat(exe)
+    if is_file(cand) { return cand }
+  }
+  exe
+}
+
+pub fn find_java() -> Result[String, String] / IO =
+  .Ok(find_tool("java"))
+
+fn java_release_hint() -> String / IO {
+  let jh = env_val("JAVA_HOME")
+  if jh == "" { return "" }
+  let rel = jh.concat("/release")
+  if !is_file(rel) { return "" }
+  match io.read_file_bytes(rel) {
+    .Ok(raw) => blake256.hash_bytes(raw),
+    .Err(_) => ""
+  }
+}
+
+fn cleanup_flat_dir(dir: String) -> Unit / IO {
+  match io.read_dir(dir) {
+    .Ok(entries) => {
+      let mut i = 0
+      while i < entries.len {
+        ignore(io.remove_file(dir.concat("/").concat(entries[i])))
+        i = i + 1
+      }
+    },
+    .Err(_) => unit
+  }
+  ignore(io.remove_dir(dir))
+}
+
+fn build_and_cache_rt_jar(rt_dir: String, java_names: List[String]) -> Result[Bytes, String] / {IO, Mut} {
+  let win = windows()
+  let sorted_java = sort_strings(java_names)
+  let javac_bin = find_tool("javac")
+  let key_parts = MutList[String].new()
+  key_parts.push("keel-jvm-rt-v1\n--release 21 -g:none\n")
+  key_parts.push(javac_bin)
+  key_parts.push("\n")
+  key_parts.push(java_release_hint())
+  key_parts.push("\n")
+  let src_paths = MutList[String].new()
+  let mut i = 0
+  while i < sorted_java.len {
+    let name = sorted_java[i]
+    let full = rt_dir.concat("/").concat(name)
+    let raw = io.read_file_bytes(full)?
+    key_parts.push(name)
+    key_parts.push("\n")
+    key_parts.push("${raw.len}\n")
+    key_parts.push(blake256.hash_bytes(raw))
+    key_parts.push("\n")
+    src_paths.push(full)
+    i = i + 1
+  }
+  let mut preimage = ""
+  let kp = key_parts.snapshot()
+  let mut ki = 0
+  while ki < kp.len {
+    preimage = preimage.concat(kp[ki])
+    ki = ki + 1
+  }
+  let key = blake256.hash_string(preimage)
+  let cache_dir = keel_home().concat("/cache/jvm/v1/").concat(key)
+  let cache_jar = cache_dir.concat("/keel-rt.jar")
+  if is_file(cache_jar) {
+    match io.read_file_bytes(cache_jar) {
+      .Ok(cached) => return .Ok(cached),
+      .Err(_) => unit
+    }
+  }
+
+  ensure_dir_all(cache_dir, win)?
+  let base = temp_base()
+  let mut attempt = 0
+  let mut tmp_out = ""
+  while attempt < 64 {
+    let cand = "${base}/keel_jvm_rt_${io.pid()}_${io.monotonic_ns()}_${attempt}"
+    match io.create_dir(cand) {
+      .Ok(_) => { tmp_out = cand; break },
+      .Err("exists") => { attempt = attempt + 1 },
+      .Err(e) => return .Err("failed to create temp javac dir ${cand}: ${e}")
+    }
+  }
+  if tmp_out == "" {
+    return .Err("failed to allocate unique temp javac dir under ${base}")
+  }
+
+  let cmd_args = List[String].build { out =>
+    out.push("--release")
+    out.push("21")
+    out.push("-g:none")
+    out.push("-d")
+    out.push(tmp_out)
+    src_paths.snapshot().for_each(p => out.push(p))
+  }
+  let res = io.run_with(javac_bin, cmd_args, b"", [], .None, 0)
+  match res {
+    .Err(e) => {
+      cleanup_flat_dir(tmp_out)
+      return .Err("could not run ${javac_bin}: ${e}")
+    },
+    .Ok((code, _, stderr_b)) => {
+      if code != 0 {
+        cleanup_flat_dir(tmp_out)
+        let msg = match stderr_b.to_string() { .Ok(s) => s, .Err(_) => "" }
+        return .Err("javac failed (exit ${code}) compiling ${rt_dir}: ${msg}")
+      }
+    }
+  }
+
+  let out_entries = match io.read_dir(tmp_out) {
+    .Ok(es) => sort_strings(es),
+    .Err(e) => {
+      cleanup_flat_dir(tmp_out)
+      return .Err(e)
+    }
+  }
+  let classes = MutList[(String, Bytes)].new()
+  let mut has_rt = false
+  let mut ci = 0
+  while ci < out_entries.len {
+    let name = out_entries[ci]
+    if ends_with_ext(name, b".class") {
+      match io.read_file_bytes(tmp_out.concat("/").concat(name)) {
+        .Ok(raw) => {
+          if name == "KeelRt.class" { has_rt = true }
+          classes.push((name, raw))
+        },
+        .Err(e) => {
+          cleanup_flat_dir(tmp_out)
+          return .Err(e)
+        }
+      }
+    }
+    ci = ci + 1
+  }
+  cleanup_flat_dir(tmp_out)
+  if !has_rt {
+    return .Err("javac did not produce KeelRt.class from ${rt_dir}")
+  }
+
+  let jar_bytes = jb.write_rt_jar(classes.snapshot())
+  let tmp_jar = "${cache_dir}/.tmp_${io.pid()}_${io.monotonic_ns()}.jar"
+  match io.create_file_excl(tmp_jar, jar_bytes) {
+    .Ok(_) => match io.rename(tmp_jar, cache_jar) {
+      .Ok(_) => unit,
+      .Err(_) => {
+        ignore(io.remove_file(tmp_jar))
+        if !is_file(cache_jar) {
+          return .Err("failed to publish cached ${cache_jar}")
+        }
+      }
+    },
+    .Err(_) => unit
+  }
+  .Ok(jar_bytes)
 }
 
 pub fn load_runtime_classes(rt_dir: String) -> Result[List[(String, Bytes)], String] / {IO, Mut} {
   if !is_dir(rt_dir) {
     return .Err("JVM runtime directory not found: ${rt_dir}")
   }
+  let jar_path = rt_dir.concat("/keel-rt.jar")
+  if is_file(jar_path) {
+    let raw = io.read_file_bytes(jar_path)?
+    return read_store_jar_classes(raw)
+  }
   let entries = io.read_dir(rt_dir)?
-  let out = MutList[(String, Bytes)].new()
-  let mut has_rt = false
+  let class_names = MutList[String].new()
+  let java_names = MutList[String].new()
+  let mut has_rt_class = false
+  let mut has_rt_java = false
   let mut i = 0
   while i < entries.len {
     let name = entries[i]
-    if ends_with_class(name) {
-      let full = rt_dir.concat("/").concat(name)
-      let raw = io.read_file_bytes(full)?
-      if name == "KeelRt.class" { has_rt = true }
-      out.push((name, raw))
+    if ends_with_ext(name, b".class") {
+      if name == "KeelRt.class" { has_rt_class = true }
+      class_names.push(name)
+    } else if ends_with_ext(name, b".java") {
+      if name == "KeelRt.java" { has_rt_java = true }
+      java_names.push(name)
     }
     i = i + 1
   }
-  if !has_rt {
-    return .Err("missing KeelRt.class in ${rt_dir}; run `javac --release 21 -g:none runtime/jvm/*.java`")
+  if has_rt_class {
+    let out = MutList[(String, Bytes)].new()
+    let sorted_cls = sort_strings(class_names.snapshot())
+    let mut ci = 0
+    while ci < sorted_cls.len {
+      let name = sorted_cls[ci]
+      let raw = io.read_file_bytes(rt_dir.concat("/").concat(name))?
+      out.push((name, raw))
+      ci = ci + 1
+    }
+    return .Ok(out.snapshot())
   }
-  .Ok(out.snapshot())
+  if has_rt_java {
+    let jar_bytes = build_and_cache_rt_jar(rt_dir, java_names.snapshot())?
+    return read_store_jar_classes(jar_bytes)
+  }
+  .Err("missing keel-rt.jar, KeelRt.class, or KeelRt.java in ${rt_dir}")
 }
 
 pub fn compile_classes(v: validate.Verified) -> Result[List[(String, Bytes)], String] / Mut =
@@ -115,17 +469,6 @@ pub fn compile_jar_with_rt(rt_dir: String, v: validate.Verified) -> Result[Bytes
 pub fn compile_jar(v: validate.Verified) -> Result[Bytes, String] / {IO, Mut} {
   let rt_dir = default_runtime_dir()?
   compile_jar_with_rt(rt_dir, v)
-}
-
-pub fn find_java() -> Result[String, String] / IO {
-  let win = windows()
-  let exe = if win { "java.exe" } else { "java" }
-  let jh = env_val("JAVA_HOME")
-  if jh != "" {
-    let cand = jh.concat("/bin/").concat(exe)
-    if is_file(cand) { return .Ok(cand) }
-  }
-  .Ok(exe)
 }
 
 pub fn run_jar(jar_path: String, args: List[String]) -> Result[Int, String] / IO {
@@ -158,11 +501,7 @@ pub fn run_jar(jar_path: String, args: List[String]) -> Result[Int, String] / IO
 
 pub fn run_verified(v: validate.Verified, args: List[String]) -> Result[Int, String] / {IO, Mut} {
   let jar_bytes = compile_jar(v)?
-  let tmp_base = env_val("TEMP")
-  let base = if tmp_base != "" { tmp_base } else {
-    let t2 = env_val("TMPDIR")
-    if t2 != "" { t2 } else { "." }
-  }
+  let base = temp_base()
   let mut attempt = 0
   let mut jar_path = ""
   while attempt < 64 {
