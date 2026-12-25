@@ -520,6 +520,56 @@ fn terminate(g: Graph, cur: Cursor, s: State, term: ir.Terminator) -> Result[Uni
   .Ok(unit)
 }
 
+fn is_local_unaliased_mutlist(f: ir.Func, id: Int) -> Bool / Mut {
+  let mut def_cnt = 0
+  let mut is_new = false
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if p.0 == id { def_cnt = def_cnt + 1; ok = false })
+    b.code.for_each(ins => {
+      if ins.dst == id {
+        def_cnt = def_cnt + 1
+        match (ins.op, ins.ty) {
+          (.CollectionNew, .TMutList(_)) => { is_new = true },
+          _ => { ok = false }
+        }
+      }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if ins.args[ai] == id {
+          let use_ok = ai == 0 && match ins.op {
+            .CollectionOp("push") => ins.args.len == 2,
+            .CollectionOp("len") => ins.args.len == 1,
+            .FieldGet("len") => ins.args.len == 1,
+            .Index => ins.args.len == 2,
+            .CollectionOp("get") => ins.args.len == 2,
+            _ => false
+          }
+          if !use_ok { ok = false }
+        }
+        ai = ai + 1
+      }
+    })
+    match b.term {
+      .Goto(e) => e.args.for_each(a => if a == id { ok = false }),
+      .Branch(c, y, n) => {
+        if c == id { ok = false }
+        y.args.for_each(a => if a == id { ok = false })
+        n.args.for_each(a => if a == id { ok = false })
+      },
+      .SwitchTag(v, cs, fb) => {
+        if v == id { ok = false }
+        cs.for_each(c => c.1.args.for_each(a => if a == id { ok = false }))
+        fb.args.for_each(a => if a == id { ok = false })
+      },
+      .Return(v) => if v == id { ok = false },
+      .TailSelf(xs) => xs.for_each(a => if a == id { ok = false }),
+      .Unreachable => unit
+    }
+  })
+  ok && is_new && def_cnt == 1
+}
+
 fn visit(g: Graph, b: ir.Block, s: State) -> Result[Unit, String] / Mut {
   let cur = cursor(s)
   let mut guards = s.guards
@@ -541,7 +591,14 @@ fn visit(g: Graph, b: ir.Block, s: State) -> Result[Unit, String] / Mut {
       },
       .None => inst.empty_effects()
     }
-    ir_effect.check(g.c.functions, g.f, i, args, es)?
+    let skip_local_mut = match i.op {
+      .CollectionOp("push") if args.len == 2 => match args[0] {
+        .TMutList(_) => !r.has(g.f.effects, "Mut") && is_local_unaliased_mutlist(g.f, i.args[0]),
+        _ => false
+      },
+      _ => false
+    }
+    if !skip_local_mut { ir_effect.check(g.c.functions, g.f, i, args, es)? }
     record_site(g, i, args)?
     match i.op {
       .Payload(k) => tags.payload(g.c.schemas_map, args[0], facts, i.args[0], k, i.ty)?,
