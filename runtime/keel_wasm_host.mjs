@@ -3121,6 +3121,10 @@ class Runtime {
             wasmArity += 2;
             return { k: 12 };
           }
+          if (sp === "MLI" || sp === "MLF") {
+            wasmArity += 1;
+            return { k: sp === "MLF" ? 14 : 13, isF64: sp === "MLF" };
+          }
           throw new Error("invalid Keel WASM fast param spec: " + sp);
         });
         if (fFunc.length !== wasmArity) throw new Error("invalid Keel WASM fast table arity");
@@ -3133,6 +3137,7 @@ class Runtime {
           argBuf: makePacked(wasmArity, 0), wbItems: [], wbPtr: [], wbIsF64: [], wbAllF64: [],
           wbClasses: [], wbClassPtrs: [], wbClassCodes: [],
           wbSbs: [], wbSbPtrs: [], wbSbInitUsed: [],
+          wbMls: [], wbMlPtrs: [], wbMlIsF64: [],
         };
       }
       const fnObj = {
@@ -4188,6 +4193,15 @@ class Runtime {
         const a = args[i];
         if (typeof a !== "string") return FAST_DEOPT_SENTINEL;
         extraBytes += ((a.length * 3 + 7) & ~7);
+      } else if (p.k === 13 || p.k === 14) {
+        const a = args[i];
+        if (!a || a.k !== "mutable" || !a.value || a.value.k !== "list") return FAST_DEOPT_SENTINEL;
+        const items = a.value.items;
+        const wantTy = p.k === 14 ? "number" : "bigint";
+        for (let j = 0; j < items.length; j++) {
+          if (typeof items[j] !== wantTy) return FAST_DEOPT_SENTINEL;
+        }
+        extraBytes += 23 + items.length * 8;
       }
     }
     const wantHeadroom = fe.retEnum !== null ? 4194304 : 65536;
@@ -4240,6 +4254,8 @@ class Runtime {
     let wbCount = 0;
     let wbClassCount = 0;
     let wbSbCount = 0;
+    let wbMlCount = 0;
+    let mlDescMap = null;
     const i32 = this.fastI32;
     const i64 = this.fastI64;
     const f64 = this.fastF64;
@@ -4406,6 +4422,50 @@ class Runtime {
           }
           break;
         }
+        case 13:
+        case 14: {
+          const ml = a.value;
+          if (mlDescMap && mlDescMap.has(ml)) {
+            const prior = mlDescMap.get(ml);
+            if (prior.isF64 !== p.isF64) return FAST_DEOPT_SENTINEL;
+            wasmArgs[ai++] = prior.dPtr;
+            break;
+          }
+          const items = ml.items;
+          const len = items.length;
+          cur = (cur + 7) & ~7;
+          const dPtr = cur;
+          cur = dPtr + 16;
+          if (len === 0) {
+            i32[dPtr >> 2] = 0;
+            i32[(dPtr >> 2) + 1] = 0;
+            i32[(dPtr >> 2) + 2] = 0;
+            i32[(dPtr >> 2) + 3] = 0;
+          } else {
+            const bPtr = cur;
+            let off = bPtr >> 3;
+            if (p.isF64) {
+              for (let j = 0; j < len; j++) f64[off + j] = items[j];
+            } else {
+              for (let j = 0; j < len; j++) i64[off + j] = items[j];
+            }
+            cur = bPtr + len * 8;
+            i32[dPtr >> 2] = bPtr;
+            i32[(dPtr >> 2) + 1] = len;
+            i32[(dPtr >> 2) + 2] = len;
+            i32[(dPtr >> 2) + 3] = 0;
+          }
+          if (ps.length > 1) {
+            if (!mlDescMap) mlDescMap = new Map();
+            mlDescMap.set(ml, { dPtr, isF64: p.isF64 });
+          }
+          wasmArgs[ai++] = dPtr;
+          fe.wbMls[wbMlCount] = ml;
+          fe.wbMlPtrs[wbMlCount] = dPtr;
+          fe.wbMlIsF64[wbMlCount] = p.isF64;
+          wbMlCount++;
+          break;
+        }
       }
     }
     const arenaPtr = (cur + 7) & ~7;
@@ -4427,7 +4487,7 @@ class Runtime {
         case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
         default: raw = ffn(...wasmArgs); break;
       }
-      if (this.fastI32[7] === 2 && fe.retEnum !== null && wbCount === 0 && wbClassCount === 0 && wbSbCount === 0) {
+      if (this.fastI32[7] === 2 && fe.retEnum !== null && wbCount === 0 && wbClassCount === 0 && wbSbCount === 0 && wbMlCount === 0) {
         this.fastI32[7] = 0;
         if (this.ensureFastMem((this.fastEnd - this.fastBase) + 16777216)) {
           wasmArgs[ai - 1] = this.fastEnd;
@@ -4501,6 +4561,28 @@ class Runtime {
       const outUsed = wi32[(dPtr >> 2) + 1] >>> 0;
       if (outUsed > initUsed) {
         appendBytes(bb, wu8.subarray(outPtr + initUsed, outPtr + outUsed));
+      }
+    }
+    for (let wi = 0; wi < wbMlCount; wi++) {
+      const ml = fe.wbMls[wi];
+      const dPtr = fe.wbMlPtrs[wi];
+      const isF64 = fe.wbMlIsF64[wi];
+      fe.wbMls[wi] = null;
+      if (wi32[(dPtr >> 2) + 3] === 0) continue;
+      const outPtr = wi32[dPtr >> 2] >>> 0;
+      const outLen = wi32[(dPtr >> 2) + 1] >>> 0;
+      if (outLen > 0 && (outPtr < this.fastInitBase || outPtr + outLen * 8 > this.fastBuf.byteLength)) {
+        throw new Error("Keel WASM MutList return out of memory bounds");
+      }
+      const items = ml.items;
+      items.length = outLen;
+      if (outLen > 0) {
+        const off = outPtr >> 3;
+        if (isF64) {
+          for (let j = 0; j < outLen; j++) items[j] = wf64[off + j];
+        } else {
+          for (let j = 0; j < outLen; j++) items[j] = wi64[off + j];
+        }
       }
     }
     if (fe.retEnum !== null) {

@@ -1364,6 +1364,110 @@ def suite_five_way_parity(keel):
             assert o1 == o2 and o1 != "", f"worker nursery growth mismatch: {o1!r} vs {o2!r}"
             return 2
 
+        def _check_par_skew_and_probe():
+            ps_src = os.path.join(tmp, "par_skew_probe.keel")
+            ps_bin = os.path.join(tmp, "par_skew_probe" + EXE_EXT)
+            write_file(
+                ps_src,
+                "fn burn(seed: Int, iters: Int) -> Int / {} {\n"
+                "  let mut z = seed.wrapping_add(-7046029254386353131)\n"
+                "  let mut i = 0\n"
+                "  while i < iters {\n"
+                "    z = (z ^ (z >>> 30)).wrapping_mul(-4658895280553007687)\n"
+                "    z = (z ^ (z >>> 27)).wrapping_mul(-7723592293110705685)\n"
+                "    z = z ^ (z >>> 31)\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  z\n"
+                "}\n"
+                "fn sum_list(xs: List[Int]) -> Int / {} {\n"
+                "  let mut s = 0\n"
+                "  let mut i = 0\n"
+                "  while i < xs.len {\n"
+                "    s = s.wrapping_add(xs[i])\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  s\n"
+                "}\n"
+                "fn main() -> Unit / IO {\n"
+                "  // 1. Front/middle/back skew + adaptive chunking\n"
+                "  let idxs = List[Int].build { b => let mut i = 0; while i < 256 { b.push(i); i = i + 1 } }\n"
+                "  let front = par.map(idxs, i => burn(i, if i < 4 { 4096 } else { 16 }))\n"
+                "  let mid = par.map(idxs, i => burn(i, if i >= 126 && i < 130 { 4096 } else { 16 }))\n"
+                "  let back = par.map(idxs, i => burn(i, if i >= 252 { 4096 } else { 16 }))\n"
+                "  let mut ref_f = 0\n"
+                "  let mut ref_m = 0\n"
+                "  let mut ref_b = 0\n"
+                "  let mut i = 0\n"
+                "  while i < 256 {\n"
+                "    ref_f = ref_f.wrapping_add(burn(i, if i < 4 { 4096 } else { 16 }))\n"
+                "    ref_m = ref_m.wrapping_add(burn(i, if i >= 126 && i < 130 { 4096 } else { 16 }))\n"
+                "    ref_b = ref_b.wrapping_add(burn(i, if i >= 252 { 4096 } else { 16 }))\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  assert_eq_int(sum_list(front), ref_f, \"front\")\n"
+                "  assert_eq_int(sum_list(mid), ref_m, \"mid\")\n"
+                "  assert_eq_int(sum_list(back), ref_b, \"back\")\n"
+                "  // 2. Small-n (16) heavy nested par.map + heap string return + mutex read in pure /{}\n"
+                "  let outer = List[Int].build { b => let mut k = 0; while k < 16 { b.push(k); k = k + 1 } }\n"
+                "  let inner = List[Int].build { b => let mut k = 0; while k < 64 { b.push(k); k = k + 1 } }\n"
+                "  let mtx = Mutex[Int].new(7)\n"
+                "  let nested = par.map(outer, g => {\n"
+                "    let bias = mtx.with_lock { m => m.get() }\n"
+                "    let part = par.map(inner, x => burn(g * 1000 + x, 512))\n"
+                "    let acc = match par.reduce(part, (a, b) => a.wrapping_add(b)) { .Some(v) => v, .None => 0 }\n"
+                "    \"g=${g}:${acc.wrapping_add(bias)}\"\n"
+                "  })\n"
+                "  let cheap = par.map(outer, g => \"c=${g + mtx.with_lock { m => m.get() }}\")\n"
+                "  assert_eq_str(cheap[0], \"c=7\", \"c0\")\n"
+                "  assert_eq_str(cheap[15], \"c=22\", \"c15\")\n"
+                "  // Verify cheap item 0 + nested heavy item 1 stays guarded and exact\n"
+                "  let asym = par.map(outer, g => {\n"
+                "    if g == 1 {\n"
+                "      let part = par.map(inner, x => burn(x, 64))\n"
+                "      match par.reduce(part, (a, b) => a.wrapping_add(b)) { .Some(v) => v, .None => 0 }\n"
+                "    } else { g }\n"
+                "  })\n"
+                "  assert_eq_int(asym[0], 0, \"asym0\")\n"
+                "  assert_eq_int(asym[15], 15, \"asym15\")\n"
+                "  let mut ref_g1 = 0\n"
+                "  let mut x1 = 0\n"
+                "  while x1 < 64 { ref_g1 = ref_g1.wrapping_add(burn(x1, 64)); x1 = x1 + 1 }\n"
+                "  assert_eq_int(asym[1], ref_g1, \"asym1\")\n"
+                "  // Verify nested[0] and nested[15] against direct sequential sum\n"
+                "  let mut ref_n0 = 0\n"
+                "  let mut ref_n15 = 0\n"
+                "  let mut j = 0\n"
+                "  while j < 64 {\n"
+                "    ref_n0 = ref_n0.wrapping_add(burn(j, 512))\n"
+                "    ref_n15 = ref_n15.wrapping_add(burn(15000 + j, 512))\n"
+                "    j = j + 1\n"
+                "  }\n"
+                "  assert_eq_str(nested[0], \"g=0:${ref_n0.wrapping_add(7)}\", \"n0\")\n"
+                "  assert_eq_str(nested[15], \"g=15:${ref_n15.wrapping_add(7)}\", \"n15\")\n"
+                "  // 3. Deterministic earliest panic on small-n probe (item 0 and items 3/9) and skewed big-n\n"
+                "  let p0 = match recover { par.map(outer, g => { if g == 0 || g == 5 { panic(\"s-p-\".concat(g.to_string())) }; burn(g, 16384) }).len } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  let p3 = match recover { par.map(outer, g => { if g == 3 || g == 9 { panic(\"s-p-\".concat(g.to_string())) }; burn(g, 16384) }).len } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  let p_cheap = match recover { par.map(outer, g => { if g == 4 || g == 11 { panic(\"c-p-\".concat(g.to_string())) }; g + 1 }).len } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  let p_skew = match recover { par.map(idxs, k => { if k == 2 || k == 199 { panic(\"b-p-\".concat(k.to_string())) }; burn(k, if k == 1 { 8192 } else { 16 }) }).len } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  assert_eq_str(p0, \"s-p-0\", \"p0\")\n"
+                "  assert_eq_str(p3, \"s-p-3\", \"p3\")\n"
+                "  assert_eq_str(p_cheap, \"c-p-4\", \"p_cheap\")\n"
+                "  assert_eq_str(p_skew, \"b-p-2\", \"p_skew\")\n"
+                "  ignore(io.println(\"${nested[15]}|${sum_list(front)}\"))\n"
+                "}\n"
+                "fn assert_eq_int(a: Int, b: Int, tag: String) -> Unit / {} { if a != b { panic(\"int-mismatch-\".concat(tag)) } }\n"
+                "fn assert_eq_str(a: String, b: String, tag: String) -> Unit / {} { if a != b { panic(\"str-mismatch-\".concat(tag)) } }\n",
+            )
+            run_cmd([keel, "--emit-native", ps_bin, "--opt", "--no-cache", "--file", ps_src])
+            o_def, o_thr, o_stress = parallel_call([
+                lambda: run_cmd([ps_bin], env=make_env({"KEEL_GC_SHADOW_CHECK": "1", "KEEL_GC_STRESS": "0"})).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([ps_bin], env=make_env({"KEEL_PAR_THRESHOLD": "100", "KEEL_GC_STRESS": "0"})).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([ps_bin], env=make_env({"KEEL_GC_STRESS": "1"})).stdout.decode("utf-8").strip(),
+            ])
+            assert o_def == o_thr == o_stress and o_def.startswith("g=15:"), f"par skew/probe mismatch: {o_def!r} / {o_thr!r} / {o_stress!r}"
+            return 3
+
         def _check_loopguard_v2():
             lg_src = os.path.join(tmp, "loopguard_v2.keel")
             lg_bin = os.path.join(tmp, "loopguard_v2" + EXE_EXT)
@@ -1434,6 +1538,7 @@ def suite_five_way_parity(keel):
             _check_wasm_chan_quantum,
             _check_native_wave3_guards,
             _check_worker_nursery_growth,
+            _check_par_skew_and_probe,
             _check_loopguard_v2,
         ]
         checks += sum(parallel_call(tasks))

@@ -3,6 +3,7 @@
 #endif
 
 #include "keel_rt_internal.h"
+#include <errno.h>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -11,6 +12,7 @@
 #elif !defined(__wasi__)
 #include <pthread.h>
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -2914,10 +2916,11 @@ int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
 
 #if !defined(__wasi__)
 
-#define KEEL_MAX_PAR_WORKERS       64u
-#define KEEL_DEFAULT_PAR_THRESHOLD 64u
-#define KEEL_PAR_WORKER_STACK_SIZE (2u * 1024u * 1024u)
-#define KEEL_PAR_MAX_REDUCE_LEAVES 64u
+#define KEEL_MAX_PAR_WORKERS        64u
+#define KEEL_DEFAULT_PAR_THRESHOLD  64u
+#define KEEL_PAR_PROBE_MIN_REM_NS   128000ull
+#define KEEL_PAR_WORKER_STACK_SIZE  (2u * 1024u * 1024u)
+#define KEEL_PAR_MAX_REDUCE_LEAVES  64u
 
 enum {
     PAR_RES_OK    = 0,
@@ -3064,16 +3067,45 @@ static uint32_t par_configured_threads(void) {
     return par_detect_hw_threads();
 }
 
-static size_t par_configured_threshold(void) {
+static int64_t par_now_ns(void) {
+#if defined(_WIN32)
+    static volatile LONGLONG cached_freq = 0;
+    LONGLONG f = InterlockedCompareExchange64(&cached_freq, 0, 0);
+    if (f == 0) {
+        LARGE_INTEGER qf;
+        if (!QueryPerformanceFrequency(&qf) || qf.QuadPart <= 0) return 0;
+        f = qf.QuadPart;
+        InterlockedCompareExchange64(&cached_freq, f, 0);
+    }
+    LARGE_INTEGER now;
+    if (!QueryPerformanceCounter(&now) || now.QuadPart <= 0) return 0;
+    uint64_t q = (uint64_t)now.QuadPart / (uint64_t)f;
+    uint64_t r = (uint64_t)now.QuadPart % (uint64_t)f;
+    return (int64_t)(q * 1000000000ULL + (r * 1000000000ULL) / (uint64_t)f);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
+#endif
+}
+
+static size_t par_configured_threshold_ex(bool *out_explicit) {
+    if (out_explicit) *out_explicit = false;
     const char *env = getenv("KEEL_PAR_THRESHOLD");
-    if (env && env[0]) {
+    if (env && env[0] >= '0' && env[0] <= '9') {
         char *end = NULL;
+        errno = 0;
         unsigned long long parsed = strtoull(env, &end, 10);
-        if (end && *end == '\0' && parsed >= 1ull) {
+        if (errno != ERANGE && end && *end == '\0' && parsed >= 1ull && parsed <= (unsigned long long)SIZE_MAX) {
+            if (out_explicit) *out_explicit = true;
             return (parsed < 2ull) ? 2u : (size_t)parsed;
         }
     }
     return KEEL_DEFAULT_PAR_THRESHOLD;
+}
+
+static size_t par_configured_threshold(void) {
+    return par_configured_threshold_ex(NULL);
 }
 
 static void par_pool_lock(void) {
@@ -3448,7 +3480,7 @@ typedef struct ParMapJobCtx {
     KeelObjList *list;
     KeelObjClosure *closure;
     size_t len;
-    size_t chunk_size;
+    uint32_t workers;
     int32_t caller_depth;
     int32_t span_id;
     size_t next_idx;
@@ -3460,17 +3492,24 @@ static void par_map_worker_fn(void *raw_ctx, uint32_t slot_idx) {
     KeelParSlotCache *slot = &g_par_slots[slot_idx];
     KeelRt *wrt = &slot->rt;
     KeelObjTask *w_task = NULL;
+    size_t my_chunk = 1u;
+    size_t tail_denom = (size_t)(ctx->workers ? ctx->workers : 1u) * 4u;
 
     for (;;) {
         size_t fail_bound = par_atomic_load_zu(&ctx->min_fail_idx);
         if (par_atomic_load_zu(&ctx->next_idx) >= fail_bound) break;
-        size_t start = par_atomic_fetch_add_zu(&ctx->next_idx, ctx->chunk_size);
+        size_t start = par_atomic_fetch_add_zu(&ctx->next_idx, my_chunk);
         if (start >= ctx->len || start >= fail_bound) break;
-        size_t stop = start + ctx->chunk_size;
+        size_t stop = start + my_chunk;
         if (stop > ctx->len) stop = ctx->len;
+        int64_t chunk_t0 = par_now_ns();
+        bool chunk_done = true;
 
         for (size_t idx = start; idx < stop; idx++) {
-            if (idx >= par_atomic_load_zu(&ctx->min_fail_idx)) break;
+            if (idx >= par_atomic_load_zu(&ctx->min_fail_idx)) {
+                chunk_done = false;
+                break;
+            }
 
             KeelObjTask *t = par_worker_ensure_task(wrt, &w_task);
             wrt->current_task = t;
@@ -3526,6 +3565,23 @@ static void par_map_worker_fn(void *raw_ctx, uint32_t slot_idx) {
                 break;
             }
             par_slot_record(slot, idx, t->outcome_val, PAR_RES_OK);
+        }
+
+        if (chunk_done && stop < ctx->len && chunk_t0 > 0) {
+            int64_t chunk_t1 = par_now_ns();
+            if (chunk_t1 > chunk_t0) {
+                int64_t dt = chunk_t1 - chunk_t0;
+                size_t rem_cap = (ctx->len - stop) / tail_denom;
+                if (rem_cap < 1u) rem_cap = 1u;
+                else if (rem_cap > 256u) rem_cap = 256u;
+                if (dt > 80000 && my_chunk > 1u) {
+                    my_chunk = 1u;
+                } else if (my_chunk > rem_cap) {
+                    my_chunk = rem_cap;
+                } else if (dt < 20000 && my_chunk < rem_cap) {
+                    my_chunk = (my_chunk <= rem_cap / 2u) ? (my_chunk * 2u) : rem_cap;
+                }
+            }
         }
     }
 
@@ -3636,11 +3692,11 @@ static void par_reduce_worker_fn(void *raw_ctx, uint32_t slot_idx) {
     par_worker_finish_heap(slot, w_task);
 }
 
-/* Evaluates cl(left_val, right_val) synchronously above base_frame on parent_rt
+/* Evaluates cl(args...) synchronously above base_frame on parent_rt
  * while keeping base_frame and its ancestors intact on current_task->top_frame. */
-static uint8_t par_eval_combine_above(KeelRt *rt, KeelFrame *base_frame,
-                                      size_t r_cb, size_t r_left, size_t r_right,
-                                      int32_t span_id, size_t r_out) {
+static uint8_t par_eval_call_above(KeelRt *rt, KeelFrame *base_frame,
+                                   size_t r_cb, const size_t *r_args, size_t argc,
+                                   int32_t span_id, size_t r_out) {
     KeelObjTask *task = rt->current_task;
     int32_t saved_pc = base_frame->hdr.pc;
     int32_t saved_resume_dst = base_frame->resume_dst;
@@ -3664,8 +3720,9 @@ static uint8_t par_eval_combine_above(KeelRt *rt, KeelFrame *base_frame,
     for (size_t i = 0; i < cl->len; i++) {
         callee->hdr.slots[desc->param_slots[i]] = cl->captures[i];
     }
-    callee->hdr.slots[desc->param_slots[cl->len]] = rt->temp_roots[r_left];
-    callee->hdr.slots[desc->param_slots[cl->len + 1u]] = rt->temp_roots[r_right];
+    for (size_t i = 0; i < argc; i++) {
+        callee->hdr.slots[desc->param_slots[cl->len + i]] = rt->temp_roots[r_args[i]];
+    }
 
     const KeelFrame *parent_llvm = base_frame;
     while (parent_llvm && parent_llvm->kind != KEEL_FRAME_LLVM) {
@@ -3784,6 +3841,13 @@ static uint8_t par_eval_combine_above(KeelRt *rt, KeelFrame *base_frame,
     return status;
 }
 
+static uint8_t par_eval_combine_above(KeelRt *rt, KeelFrame *base_frame,
+                                      size_t r_cb, size_t r_left, size_t r_right,
+                                      int32_t span_id, size_t r_out) {
+    size_t args[2] = { r_left, r_right };
+    return par_eval_call_above(rt, base_frame, r_cb, args, 2u, span_id, r_out);
+}
+
 static uint8_t par_eval_reduce_top_tree(KeelRt *rt, KeelFrame *base_frame,
                                         const ParReduceTreeNode *nodes, int32_t node_idx,
                                         size_t r_cb, size_t r_leaf_base,
@@ -3818,15 +3882,29 @@ static uint8_t par_eval_reduce_top_tree(KeelRt *rt, KeelFrame *base_frame,
     return cst;
 }
 
-static bool par_eligible(const KeelRt *rt, size_t list_len, uint32_t *out_nthreads) {
+static uint8_t par_eval_map_item_guarded(KeelRt *rt, KeelFrame *frame,
+                                         size_t r_cb, size_t r_arg,
+                                         int32_t span_id, size_t r_out) {
+    uint16_t prev_par_depth = rt->par_depth;
+    rt->par_depth = (uint16_t)(prev_par_depth + 1u);
+    uint8_t st = par_eval_call_above(rt, frame, r_cb, &r_arg, 1u, span_id, r_out);
+    rt->par_depth = prev_par_depth;
+    return st;
+}
+
+static bool par_eligible_base(const KeelRt *rt, uint32_t *out_nthreads) {
     if (!rt || rt->worker_id != 0 || rt->par_depth >= 1u) return false;
     if (rt->ctfe_budget != NULL || rt->prof != NULL) return false;
     if (rt->held_mutex_count > 0u || rt->current_task == NULL) return false;
-    if (list_len < par_configured_threshold()) return false;
     uint32_t nt = par_configured_threads();
     if (nt < 2u) return false;
     *out_nthreads = nt;
     return true;
+}
+
+static bool par_eligible(const KeelRt *rt, size_t list_len, uint32_t *out_nthreads) {
+    if (!par_eligible_base(rt, out_nthreads)) return false;
+    return list_len >= par_configured_threshold();
 }
 
 typedef struct ParMapFastScalarCtx {
@@ -3999,15 +4077,62 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
         cl && cl->hdr.kind == KEEL_OBJ_CLOSURE &&
         rt->mod && cl->fn_id >= 0 && cl->fn_id < rt->mod->fn_count &&
         (int32_t)cl->len + 1 == rt->mod->fns[cl->fn_id].param_count &&
-        par_eligible(rt, l->len, &nthreads)) {
+        par_eligible_base(rt, &nthreads)) {
         size_t n = l->len;
-        size_t max_w = n / 2u;
+        bool explicit_threshold = false;
+        size_t threshold = par_configured_threshold_ex(&explicit_threshold);
+        bool probed_item0 = false;
+        size_t probe_mark = rt->temp_root_count;
+        size_t r_probe_cb = 0;
+        size_t r_probe_res0 = 0;
+        bool want_pool = (n >= threshold);
+
+        if (!want_pool && !explicit_threshold && n >= 3u) {
+            /* Probe item 0 with par_depth incremented so small outer maps with expensive
+             * items (including nested par.map) parallelize once across all cores while
+             * cheap small maps stay sequential with zero thread wakeup. */
+            r_probe_cb = keel_gc_root_push(rt, frame->hdr.slots[cb_slot]);
+            size_t r_arg0 = keel_gc_root_push(rt, keel_list_get(l, 0u));
+            r_probe_res0 = keel_gc_root_push(rt, keel_val_unit());
+            int64_t t0 = par_now_ns();
+            uint8_t st0 = par_eval_map_item_guarded(rt, frame, r_probe_cb, r_arg0, span_id, r_probe_res0);
+            int64_t t1 = par_now_ns();
+
+            if (st0 != PAR_RES_OK) {
+                KeelObjFailure *fo = (KeelObjFailure *)keel_val_as_obj(rt->temp_roots[r_probe_res0]);
+                keel_gc_root_pop(rt, probe_mark);
+                if (st0 == PAR_RES_FATAL) {
+                    if (!rt->has_fatal) {
+                        rt->has_fatal = true;
+                        rt->fatal_failure = fo;
+                    }
+                } else {
+                    rt->current_task->pending_panic = fo;
+                    if (fo) keel_gc_write_barrier_obj(rt, &rt->current_task->hdr, &fo->hdr);
+                }
+                return KEEL_STEP_PANICKED;
+            }
+
+            probed_item0 = true;
+            l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
+            cl = (KeelObjClosure *)keel_val_as_obj(rt->temp_roots[r_probe_cb]);
+            int64_t elapsed = (t0 > 0 && t1 > t0) ? (t1 - t0) : 0;
+            uint64_t rem = (uint64_t)(n - 1u);
+            if (elapsed > 0 && rt->held_mutex_count == 0u &&
+                (uint64_t)elapsed >= (KEEL_PAR_PROBE_MIN_REM_NS + (rem - 1u)) / rem) {
+                want_pool = true;
+            }
+        }
+
+        size_t start_idx = probed_item0 ? 1u : 0u;
+        size_t max_w = probed_item0 ? (n - 1u) : (n / 2u);
         if (max_w < 2u) max_w = 2u;
         uint32_t req_w = (nthreads > max_w) ? (uint32_t)max_w : nthreads;
         uint32_t W = 0;
-        if (par_pool_acquire(req_w, &W)) {
+        if (want_pool && par_pool_acquire(req_w, &W)) {
             const KeelFnDesc *desc = &rt->mod->fns[cl->fn_id];
             bool try_fast_scalar =
+                !probed_item0 &&
                 !rt->gc_stress_enabled &&
                 cl->len == 0 &&
                 desc->param_count == 1 &&
@@ -4162,39 +4287,45 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
                 }
             }
 
-            size_t mark = rt->temp_root_count;
             KeelObjList *out_list = keel_alloc_list(rt, n);
             size_t r_out = keel_gc_root_push(rt, keel_val_obj(&out_list->hdr));
 
             /* Pre-fork minor GC: empty parent nursery; all shared inputs are now KEEL_GC_OLD (reserved == 0) */
             if (keel_rt_nursery_used(rt) > 0u || rt->remset_count > 0u) {
                 keel_gc_minor(rt);
-                l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
-                cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
-                out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
             }
+            l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
+            cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
+            out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
 
             for (uint32_t s = 0; s < W; s++) {
                 par_slot_prepare(&g_par_slots[s], s, rt, frame);
             }
 
-            size_t chunk = n / ((size_t)W * 4u);
-            if (chunk < 4u) chunk = 1u;
-            else if (chunk > 256u) chunk = 256u;
-
+            /* Start at 1 item so front/tail skew never clumps onto one worker,
+             * then adapt chunk size per worker to a ~20-80us target (capped at
+             * remaining / (W * 4) and 256) so tiny uniform maps keep low atomic
+             * contention while heavy items and P+E cores auto-balance. */
             ParMapJobCtx ctx = {
                 .list = l,
                 .closure = cl,
                 .len = n,
-                .chunk_size = chunk,
+                .workers = W,
                 .caller_depth = frame->depth,
                 .span_id = span_id,
-                .next_idx = 0,
+                .next_idx = start_idx,
                 .min_fail_idx = n
             };
 
             par_pool_execute(par_map_worker_fn, &ctx, W);
             par_splice_worker_heaps(rt, W);
+
+            if (probed_item0) {
+                KeelVal v0 = rt->temp_roots[r_probe_res0];
+                KeelObjValArray *ova = (KeelObjValArray *)out_list->arr;
+                ova->items[0] = v0;
+                keel_gc_write_barrier(rt, &ova->hdr, v0);
+            }
 
             size_t best_fail_idx = n;
             uint8_t best_fail_status = PAR_RES_OK;
@@ -4221,7 +4352,7 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
             par_pool_release();
 
             if (best_fail_idx < n) {
-                keel_gc_root_pop(rt, mark);
+                keel_gc_root_pop(rt, probe_mark);
                 if (best_fail_status == PAR_RES_FATAL) {
                     rt->has_fatal = true;
                     rt->fatal_failure = best_fail_obj;
@@ -4236,7 +4367,46 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
 
             out_list->len = n;
             frame->hdr.slots[dst] = keel_val_obj(&out_list->hdr);
-            keel_gc_root_pop(rt, mark);
+            keel_gc_root_pop(rt, probe_mark);
+            return KEEL_OK;
+        }
+        if (probed_item0) {
+            /* Item 0 already ran; finish 1..n-1 sequentially without re-evaluating index 0. */
+            KeelObjList *out_list = keel_alloc_list(rt, n);
+            size_t r_out = keel_gc_root_push(rt, keel_val_obj(&out_list->hdr));
+            size_t r_arg = keel_gc_root_push(rt, keel_val_unit());
+            KeelVal v0 = rt->temp_roots[r_probe_res0];
+            KeelObjValArray *ova = (KeelObjValArray *)out_list->arr;
+            ova->items[0] = v0;
+            keel_gc_write_barrier(rt, &ova->hdr, v0);
+            for (size_t idx = 1u; idx < n; idx++) {
+                l = (KeelObjList *)keel_val_as_obj(frame->hdr.slots[list_slot]);
+                rt->temp_roots[r_arg] = keel_list_get(l, idx);
+                uint8_t st = par_eval_map_item_guarded(rt, frame, r_probe_cb, r_arg, span_id, r_probe_res0);
+                if (st != PAR_RES_OK) {
+                    KeelObjFailure *fo = (KeelObjFailure *)keel_val_as_obj(rt->temp_roots[r_probe_res0]);
+                    keel_gc_root_pop(rt, probe_mark);
+                    if (st == PAR_RES_FATAL) {
+                        if (!rt->has_fatal) {
+                            rt->has_fatal = true;
+                            rt->fatal_failure = fo;
+                        }
+                    } else {
+                        rt->current_task->pending_panic = fo;
+                        if (fo) keel_gc_write_barrier_obj(rt, &rt->current_task->hdr, &fo->hdr);
+                    }
+                    return KEEL_STEP_PANICKED;
+                }
+                out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
+                KeelVal vi = rt->temp_roots[r_probe_res0];
+                ova = (KeelObjValArray *)out_list->arr;
+                ova->items[idx] = vi;
+                keel_gc_write_barrier(rt, &ova->hdr, vi);
+            }
+            out_list = (KeelObjList *)keel_val_as_obj(rt->temp_roots[r_out]);
+            out_list->len = n;
+            frame->hdr.slots[dst] = keel_val_obj(&out_list->hdr);
+            keel_gc_root_pop(rt, probe_mark);
             return KEEL_OK;
         }
     }
