@@ -906,11 +906,11 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
     .CellGet => sync(e, "cell_get", dst, ", i32 ${a[0]}"),
     .CellSet => sync(e, "cell_set", dst, ", i32 ${a[0]}, i32 ${a[1]}"),
     .ClosureMake(name) => match fdisp.thunk_sym_for(e.fast_fns, name) {
-      .Some(tsym) if !e.ctfe_reachable && a.len == 0 => call_sym(e, "keel_fast_closure_make_ii_i", dst, ", i32 ${id_operand(e, .RelocFn(name))}, ptr @${tsym}", .None),
+      .Some(tsym) if e.opt_pbb && !e.ctfe_reachable && a.len == 0 => call_sym(e, "keel_fast_closure_make_ii_i", dst, ", i32 ${id_operand(e, .RelocFn(name))}, ptr @${tsym}", .None),
       _ => sync(e, "closure_make", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}")
     },
     .CallDirect(name) => call_resumable(e, bi, ii, "call_direct", dst, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", span),
-    .CallIndirect => if !fdisp.try_emit_boxed_call_indirect_ii_i(e.inl, e.ctfe_reachable, e.resume_pcs, bi, ii, ins, span) {
+    .CallIndirect => if !(e.opt_pbb && fdisp.try_emit_boxed_call_indirect_ii_i(e.inl, e.ctfe_reachable, e.resume_pcs, bi, ii, ins, span)) {
       call_resumable(e, bi, ii, "call_indirect", dst, slots(e, a), span)
     },
     .EvidenceMake(owner) => sync(e, "evidence_make", dst, named_args(e, owner, a)),
@@ -1614,7 +1614,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     },
     _ => unit
   }
-  if fdisp.try_emit_unbox_call_indirect_ii_i(e.inl, plan, regs, bail_edges, e.resume_pcs, bi, ii, ins) { return unit }
+  if e.opt_pbb && fdisp.try_emit_unbox_call_indirect_ii_i(e.inl, plan, regs, bail_edges, e.resume_pcs, bi, ii, ins) { return unit }
   box_args_for_rt(e, regs, ins.args)
   let skip_tick = unbox.elide_tick_for(e.slot_types, e.local_cells, e.fast_fns, ins)
   let span = if skip_tick {
@@ -1683,7 +1683,7 @@ fn emit_unbox_instr(e: Emitter, plan: unbox.UnboxPlan,
     .CellGet => unbox_rt_call(e, plan, regs, bail_edges, "cell_get", dst, dty, ", i32 ${a[0]}", .None),
     .CellSet => unbox_rt_call(e, plan, regs, bail_edges, "cell_set", dst, dty, ", i32 ${a[0]}, i32 ${a[1]}", .None),
     .ClosureMake(name) => match fdisp.thunk_sym_for(e.fast_fns, name) {
-      .Some(tsym) if a.len == 0 => unbox_sym_call(e, plan, regs, bail_edges, "keel_fast_closure_make_ii_i", dst, dty, ", i32 ${id_operand(e, .RelocFn(name))}, ptr @${tsym}", .None),
+      .Some(tsym) if e.opt_pbb && a.len == 0 => unbox_sym_call(e, plan, regs, bail_edges, "keel_fast_closure_make_ii_i", dst, dty, ", i32 ${id_operand(e, .RelocFn(name))}, ptr @${tsym}", .None),
       _ => unbox_rt_call(e, plan, regs, bail_edges, "closure_make", dst, dty, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", .None)
     },
     .CallDirect(name) => unbox_rt_resumable(e, plan, regs, bail_edges, bi, ii, "call_direct", dst, dty, ", i32 ${id_operand(e, .RelocFn(name))}${slots(e, a)}", span),
@@ -2018,7 +2018,7 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   plan.local_cell_list.for_each(p => {
     e.body.push("  %uc.${p.0} = alloca ${unbox.llvm_ty(p.1)}, align ${unbox.llvm_align(p.1)}\n  store ${unbox.llvm_ty(p.1)} ${unbox.zero_lit(p.1)}, ptr %uc.${p.0}, align ${unbox.llvm_align(p.1)}\n")
   })
-  fdisp.emit_unbox_entry_alloca(e.inl, f)
+  if e.opt_pbb { fdisp.emit_unbox_entry_alloca(e.inl, f) }
   entry.typed_params.for_each(p => {
     if unbox.is_fast_scalar(p.1) {
       let iv = unbox_from_slot(e, p.0, p.1)
@@ -2122,7 +2122,7 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
              reuse_plan: reuse.FuncReusePlan,
              schema_kinds: Map[String, Int],
              schema_fields: Map[(String, String), Int],
-             opt_flag: Bool) -> (meta.FnMeta, Bool) / Mut {
+             fast_defers: Map[String, Int], opt_flag: Bool) -> (meta.FnMeta, Bool) / Mut {
   let (linkage, symbol) = match resolver {
     .None => ("internal", "keel_fn_${id}"),
     .Some(r) => (r.linkage, r.symbol)
@@ -2207,6 +2207,7 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
   let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
                   resolver, scope, "", ctfe_reachable, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st, opt_flag)
   let spans = term_spans(f)
+  let idefers = fdisp.plan_inline_defers(f, !opt_flag || ctfe_reachable || has_dbg)
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
@@ -2216,8 +2217,10 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
     let mut ii = 0
     while ii < b.code.len {
       e.cur_idx = ii
-      emit_instr(e, bi, ii, b.code[ii])
-      ii = ii + 1
+      match idefers.get((b.label, ii)) {
+        .Some((dname, dcap, ddst)) => { ignore(tick(e, b.code[ii].at)); fdisp.emit_fast_defer_push(e.inl, id_operand(e, .RelocFn(dname)), fast_defers, dname, dcap, ddst); ii = ii + 2 },
+        .None => { emit_instr(e, bi, ii, b.code[ii]); ii = ii + 1 }
+      }
     }
     let at = match spans.get(b.label) {
       .Some(sp) => sp, .None => diag.no_span()
@@ -2339,7 +2342,7 @@ pub fn emit_func_with_fast_mut(out: MutList[String], cfg: abi.TargetConfig, m: m
              schema_kinds: Map[String, Int],
              schema_fields: Map[(String, String), Int]) -> (meta.FnMeta, Bool) / Mut =
   emit_func_with_opt(out, cfg, m, id, f, dbg, resolver, ctfe_reachable, fast_fns,
-                     fast_mut_fns, unbox_callees, const_lits, reuse_plan, schema_kinds, schema_fields, false)
+                     fast_mut_fns, unbox_callees, const_lits, reuse_plan, schema_kinds, schema_fields, fdisp.empty_fast_defers(), false)
 
 pub fn emit_func_with_reuse(out: MutList[String], cfg: abi.TargetConfig, m: meta.Meta,
              id: Int, f: ir.Func, dbg: Option[dwarf.Debug],
@@ -2435,7 +2438,7 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
     .Some(info) => emit_fast_companion_with(code, cfg, m, f, info, fast_fns, const_lits, const_tbls, dense_fns, schema_fields),
     .None => unit
   })
-  fdisp.emit_ii_i_thunks(code, pfuncs, fast_fns, ctfe, has_dbg)
+  if opt_reuse { fdisp.emit_ii_i_thunks(code, pfuncs, fast_fns, ctfe, has_dbg) }
   pfuncs.for_each(f => match fast_mut_fns.get(f.name) {
     .Some(minfo) => fmut.emit_fast_mut_companion(
       code, cfg, m, f, minfo, fast_fns, const_lits, skinds, schema_fields, .None, .None
@@ -2445,10 +2448,11 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
   // Assign pool IDs in function order. Only immutable LLVM fragments cross
   // the fork, and the header is written after the final IDs are known.
   let fm_meta = m.copy(pending = .Some(MutList[meta.FunctionText].new()))
+  let fast_defers = fdisp.plan_fast_defers(pfuncs, !opt_reuse || has_dbg)
   let mut any_reuse = false
   pfuncs.for_each(f => {
     let rplan = if opt_reuse { reuse.analyze_func(p.schemas, f) } else { reuse.empty_plan() }
-    let (fm, used_r) = emit_func_with_opt(code, cfg, fm_meta, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, const_lits, rplan, skinds, schema_fields, opt_reuse)
+    let (fm, used_r) = emit_func_with_opt(code, cfg, fm_meta, fns.len, f, dbg, .None, ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, const_lits, rplan, skinds, schema_fields, fast_defers, opt_reuse)
     if used_r { any_reuse = true }
     fns.push(fm)
     if fns.len % 128 == 0 { meta.flush_functions(fm_meta, code) }
@@ -2456,7 +2460,7 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
   meta.flush_functions(fm_meta, code)
   let header = MutList[String].new()
   abi.emit_header_with_options(header, cfg, needs_scalar_intrinsics_funcs(pfuncs), any_reuse)
-  fdisp.emit_decls(header)
+  if opt_reuse { fdisp.emit_decls(header) }
   meta.emit_globals_with(header, m, p, fns.snapshot(), cfg, mode, .None)
   ctbl.emit_const_int_globals(header, const_tbls, .None)
   ctbl.emit_immortal_string_globals(header, cfg, meta.immortal_string_entries(m))

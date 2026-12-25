@@ -596,6 +596,15 @@ typedef enum KeelGuardKind {
     KEEL_GUARD_HANDLER = 1
 } KeelGuardKind;
 
+typedef enum KeelCleanupMode {
+    KEEL_CLEANUP_CLOSURE          = 0, /* g.cleanup is KeelObjClosure* */
+    KEEL_CLEANUP_DIRECT_0         = 1, /* g.handler_pc = fn_id, 0 caps */
+    KEEL_CLEANUP_DIRECT_1         = 2, /* g.handler_pc = fn_id, 1 cap in g.cleanup */
+    KEEL_CLEANUP_ATOMIC_FETCH_ADD = 3  /* 1 cap Atomic[Int] in g.cleanup, delta in g.fast_imm */
+} KeelCleanupMode;
+
+#define KEEL_FRAME_INLINE_GUARDS 2
+
 typedef struct KeelGuard {
     KeelGuardKind kind;
     int32_t handler_pc;
@@ -604,6 +613,7 @@ typedef struct KeelGuard {
     /* Stack-arena watermark at recover entry; epoch 0 = no rewind (INV-062). */
     size_t arena_mark;
     uint64_t arena_epoch;
+    int64_t fast_imm;
 } KeelGuard;
 
 struct KeelFrame {
@@ -636,6 +646,8 @@ struct KeelFrame {
     /* Stack-arena watermark at frame push; epoch 0 = no rewind on pop (INV-062). */
     size_t arena_mark;
     uint64_t arena_epoch;
+    /* Inline guard buffer avoids malloc/free for <= 2 defer/recover guards. */
+    KeelGuard inline_guards[KEEL_FRAME_INLINE_GUARDS];
 };
 
 _Static_assert(offsetof(KeelFrame, hdr) == 0, "KeelFrame.hdr must be at offset 0");
@@ -1180,6 +1192,8 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
 int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
                                     int32_t fn_id, void *fast_fn);
 const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame);
+int32_t keel_fast_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                             int32_t fn_id, int32_t mode, int32_t cap_slot, int64_t imm);
 void keel_task_push_frame(KeelObjTask *task, KeelFrame *f);
 int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                             const KeelVal *arg_vals, int32_t argc,

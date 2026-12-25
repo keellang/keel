@@ -1,10 +1,8 @@
 package keel_compiler version "1.4.0"
 module llvm.llvm_fast_dispatch
 
-import module support.diag
 import module ir.ir
 import module llvm.llvm_abi as abi
-import module llvm.llvm_meta as meta
 import module llvm.llvm_unbox as unbox
 import module llvm.llvm_inline as inl
 
@@ -20,6 +18,7 @@ pub fn emit_decls(out: MutList[String]) -> Unit / Mut {
   out.push([
     "declare i32 @keel_fast_closure_make_ii_i(ptr, ptr, i32, i32, ptr) nounwind",
     "declare ptr @keel_fast_ii_i_table(ptr, ptr) nounwind readonly willreturn",
+    "declare i32 @keel_fast_defer_push(ptr, ptr, i32, i32, i32, i32, i64) nounwind",
     ""
   ].join("\n"))
 }
@@ -166,4 +165,127 @@ pub fn try_emit_boxed_call_indirect_ii_i(
   inl.checked(c, "%fi.src.${k}", next_lbl)
   c.body.push("  br label %fi.join.${k}\nfi.join.${k}:\n")
   true
+}
+
+// ---- Part B: Lightweight / inline defer cleanup analysis & emission ----
+
+const cleanup_direct_0: Int = 1
+const cleanup_direct_1: Int = 2
+const cleanup_atomic_fetch_add: Int = 3
+
+pub fn empty_fast_defers() -> Map[String, Int] / {} =
+  Map[String, Int].build { _ => unit }
+
+fn match_atomic_fetch_add_defer(f: ir.Func) -> Option[Int] / Mut {
+  if f.params.len != 1 || f.params[0] != ir.IrTy.TAtomic(.TInt) || f.ret != ir.IrTy.TUnit || f.blocks.len != 1 {
+    return .None
+  }
+  let b = f.blocks[0]
+  if b.params.len != 1 { return .None }
+  let p0 = b.params[0].0
+  let lits = MutMap[Int, Int].new()
+  let mut found = false
+  let mut delta = 0
+  let mut ok = true
+  b.code.for_each(ins => match ins.op {
+    .Lit(.LInt(v)) if ins.dst != p0 => ignore(lits.insert(ins.dst, v)),
+    .Lit(.LUnit) if ins.dst != p0 => unit,
+    .AtomicOp("fetch_add") if !found && ins.dst != p0 && ins.args.len == 2 && ins.args[0] == p0 =>
+      match lits.get(ins.args[1]) {
+        .Some(d) => { found = true; delta = d },
+        .None => ok = false
+      },
+    _ => ok = false
+  })
+  if !ok || !found { return .None }
+  match b.term {
+    .Return(_) => .Some(delta),
+    _ => .None
+  }
+}
+
+pub fn plan_fast_defers(funcs: List[ir.Func], has_dbg: Bool) -> Map[String, Int] / Mut {
+  if has_dbg { return empty_fast_defers() }
+  Map[String, Int].build { out =>
+    funcs.for_each(f => match match_atomic_fetch_add_defer(f) {
+      .Some(delta) => ignore(out.insert(f.name, delta)),
+      .None => unit
+    })
+  }
+}
+
+fn bump_count(m: MutMap[Int, Int], slot: Int) -> Unit / Mut {
+  let next = match m.get(slot) { .Some(n) => n + 1, .None => 1 }
+  ignore(m.insert(slot, next))
+}
+
+pub fn plan_inline_defers(f: ir.Func, disabled: Bool) -> Map[(Int, Int), (String, Int, Int)] / Mut {
+  if disabled { return Map[(Int, Int), (String, Int, Int)].build { _ => unit } }
+  let mut has_defer = false
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .DeferPush => has_defer = true,
+    _ => unit
+  }))
+  if !has_defer { return Map[(Int, Int), (String, Int, Int)].build { _ => unit } }
+  let defs = MutMap[Int, Int].new()
+  let uses = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_count(defs, p.0))
+    b.code.for_each(ins => {
+      bump_count(defs, ins.dst)
+      ins.args.for_each(s => bump_count(uses, s))
+    })
+    match b.term {
+      .Goto(e) => e.args.for_each(s => bump_count(uses, s)),
+      .Branch(v, y, n) => {
+        bump_count(uses, v)
+        y.args.for_each(s => bump_count(uses, s))
+        n.args.for_each(s => bump_count(uses, s))
+      },
+      .SwitchTag(v, cs, fb) => {
+        bump_count(uses, v)
+        cs.for_each(p => p.1.args.for_each(s => bump_count(uses, s)))
+        fb.args.for_each(s => bump_count(uses, s))
+      },
+      .Return(v) => bump_count(uses, v),
+      .TailSelf(xs) => xs.for_each(s => bump_count(uses, s)),
+      .Unreachable => unit
+    }
+  })
+  Map[(Int, Int), (String, Int, Int)].build { out =>
+    f.blocks.for_each(b => {
+      let mut ii = 0
+      while ii + 1 < b.code.len {
+        let ins0 = b.code[ii]
+        let ins1 = b.code[ii + 1]
+        match (ins0.op, ins1.op) {
+          (.ClosureMake(name), .DeferPush) if ins0.args.len <= 1 && ins1.args.len == 1 &&
+              ins1.args[0] == ins0.dst && ins0.dst != ins1.dst &&
+              defs.get(ins0.dst) == .Some(1) && uses.get(ins0.dst) == .Some(1) => {
+            let cap_slot = if ins0.args.len == 1 { ins0.args[0] } else { -1 }
+            ignore(out.insert((b.label, ii), (name, cap_slot, ins1.dst)))
+            ii = ii + 2
+          },
+          _ => ii = ii + 1
+        }
+      }
+    })
+  }
+}
+
+pub fn emit_fast_defer_push(c: inl.InlineState, fn_id_op: String,
+                            fast_defers: Map[String, Int], name: String,
+                            cap_slot: Int, dst: Int) -> Unit / Mut {
+  inl.clear_verified_noms(c)
+  let (mode, imm) = if cap_slot < 0 {
+    (cleanup_direct_0, 0)
+  } else {
+    match fast_defers.get(name) {
+      .Some(delta) => (cleanup_atomic_fetch_add, delta),
+      .None => (cleanup_direct_1, 0)
+    }
+  }
+  let k = inl.fresh(c)
+  c.body.push("  %fdp.rc.${k} = call i32 @keel_fast_defer_push(ptr %rt, ptr %frame, i32 ${dst}, i32 ${fn_id_op}, i32 ${mode}, i32 ${cap_slot}, i64 ${imm})${c.loc}\n")
+  inl.checked(c, "%fdp.rc.${k}", "fdp.cont.${k}")
 }

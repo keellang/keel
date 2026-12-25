@@ -226,9 +226,17 @@ KeelFrame *keel_frame_alloc(KeelFrameKind kind, int32_t slot_count, int32_t dept
     return f;
 }
 
+static inline void frame_free_guards(KeelFrame *f) {
+    if (f->guards && f->guards != f->inline_guards) {
+        free(f->guards);
+    }
+    f->guards = NULL;
+    f->guard_cap = 0;
+}
+
 void keel_frame_free(KeelFrame *f) {
     if (!f) return;
-    free(f->guards);
+    frame_free_guards(f);
     free(f);
 }
 
@@ -293,11 +301,7 @@ void keel_frame_free_rt(KeelRt *rt, KeelFrame *f) {
     if (rt && f->arena_mark < rt->stack_arena_used) {
         keel_stack_arena_rewind(rt, f->arena_mark, f->arena_epoch);
     }
-    if (f->guards) {
-        free(f->guards);
-        f->guards = NULL;
-        f->guard_cap = 0;
-    }
+    frame_free_guards(f);
     int32_t b = f->pool_bucket;
     if (rt && b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
         f->parent = rt->frame_pool[b];
@@ -468,11 +472,7 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
         if (callee->arena_mark < rt->stack_arena_used) {
             keel_stack_arena_rewind(rt, callee->arena_mark, callee->arena_epoch);
         }
-        if (callee->guards) {
-            free(callee->guards);
-            callee->guards = NULL;
-            callee->guard_cap = 0;
-        }
+        frame_free_guards(callee);
         int32_t b = callee->pool_bucket;
         if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
             callee->parent = rt->frame_pool[b];
@@ -497,11 +497,23 @@ void keel_task_push_frame(KeelObjTask *task, KeelFrame *f) {
 
 static void frame_push_guard(KeelFrame *frame, KeelGuard g) {
     if (frame->guard_count == frame->guard_cap) {
-        int32_t new_cap = frame->guard_cap ? frame->guard_cap * 2 : 8;
-        KeelGuard *ng = (KeelGuard *)realloc(frame->guards, (size_t)new_cap * sizeof(KeelGuard));
-        if (!ng) abort();
-        frame->guards = ng;
-        frame->guard_cap = new_cap;
+        if (frame->guards == NULL) {
+            frame->guards = frame->inline_guards;
+            frame->guard_cap = KEEL_FRAME_INLINE_GUARDS;
+        } else {
+            int32_t new_cap = frame->guard_cap * 2;
+            KeelGuard *ng;
+            if (frame->guards == frame->inline_guards) {
+                ng = (KeelGuard *)malloc((size_t)new_cap * sizeof(KeelGuard));
+                if (!ng) abort();
+                memcpy(ng, frame->inline_guards, (size_t)frame->guard_count * sizeof(KeelGuard));
+            } else {
+                ng = (KeelGuard *)realloc(frame->guards, (size_t)new_cap * sizeof(KeelGuard));
+                if (!ng) abort();
+            }
+            frame->guards = ng;
+            frame->guard_cap = new_cap;
+        }
     }
     frame->guards[frame->guard_count++] = g;
 }
@@ -601,6 +613,39 @@ static int32_t push_closure_call(KeelRt *rt, KeelFrame *caller, KeelObjClosure *
     int32_t st = keel_push_llvm_call(rt, caller, cl->fn_id, combined, total, call_depth, span_id, resume_dst, next_pc);
     if (combined != stack_args) free(combined);
     return st;
+}
+
+static int32_t run_cleanup_guard(KeelRt *rt, KeelFrame *frame, KeelGuard g,
+                                 int32_t span_id, int32_t next_pc) {
+    if (g.handler_slot == KEEL_CLEANUP_ATOMIC_FETCH_ADD) {
+        if (!rt->prof && !rt->ticks_needed && !rt->has_fatal &&
+            g.cleanup.tag == KEEL_VAL_OBJ && g.cleanup.payload != 0) {
+            KeelObjAtomic *a = (KeelObjAtomic *)(uintptr_t)g.cleanup.payload;
+            if (a->hdr.kind == KEEL_OBJ_ATOMIC && a->val.tag == KEEL_VAL_INT) {
+                int64_t sum = 0;
+                if (keel_int_checked_add(a->val.payload, g.fast_imm, &sum)) {
+                    a->val.payload = sum;
+                    return KEEL_OK;
+                }
+            }
+        }
+        return keel_push_llvm_call(rt, frame, g.handler_pc, &g.cleanup, 1,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    if (g.handler_slot == KEEL_CLEANUP_DIRECT_0) {
+        return keel_push_llvm_call(rt, frame, g.handler_pc, NULL, 0,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    if (g.handler_slot == KEEL_CLEANUP_DIRECT_1) {
+        return keel_push_llvm_call(rt, frame, g.handler_pc, &g.cleanup, 1,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
+    if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
+        return keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", span_id);
+    }
+    /* Cleanup runs at SAME frame depth! */
+    return push_closure_call(rt, frame, cl, NULL, 0, frame->depth, span_id, -1, next_pc);
 }
 
 /* ============================================================================
@@ -2036,12 +2081,7 @@ static void drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
                 continue;
             }
             /* KEEL_GUARD_CLEANUP: run at SAME depth */
-            KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
-            if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
-                keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", f->last_span);
-                break;
-            }
-            int32_t st = push_closure_call(rt, f, cl, NULL, 0, f->depth, f->last_span, -1, -1);
+            int32_t st = run_cleanup_guard(rt, f, g, f->last_span, -1);
             if (st == KEEL_STEP_PANICKED) {
                 if (rt->has_fatal) break;
                 rt->temp_roots[r_cur_fail] = task->pending_panic
@@ -2367,10 +2407,27 @@ int32_t keel_rt_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb
     KeelGuard g;
     g.kind = KEEL_GUARD_CLEANUP;
     g.handler_pc = 0;
-    g.handler_slot = 0;
+    g.handler_slot = KEEL_CLEANUP_CLOSURE;
     g.cleanup = frame->hdr.slots[cb_slot];
     g.arena_mark = 0;
     g.arena_epoch = 0; /* cleanups never rewind the stack arena */
+    g.fast_imm = 0;
+    frame_push_guard(frame, g);
+    frame->hdr.slots[dst] = keel_val_unit();
+    return KEEL_OK;
+}
+
+int32_t keel_fast_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                             int32_t fn_id, int32_t mode, int32_t cap_slot, int64_t imm) {
+    (void)rt;
+    KeelGuard g;
+    g.kind = KEEL_GUARD_CLEANUP;
+    g.handler_pc = fn_id;
+    g.handler_slot = mode;
+    g.cleanup = (cap_slot >= 0) ? frame->hdr.slots[cap_slot] : keel_val_unit();
+    g.arena_mark = 0;
+    g.arena_epoch = 0;
+    g.fast_imm = imm;
     frame_push_guard(frame, g);
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;
@@ -2382,12 +2439,7 @@ int32_t keel_rt_defer_run(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t spa
     }
     KeelGuard g = frame->guards[--frame->guard_count];
     frame->hdr.slots[dst] = keel_val_unit();
-    KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
-    if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
-        return keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", span_id);
-    }
-    /* Cleanup runs at SAME frame depth! */
-    return push_closure_call(rt, frame, cl, NULL, 0, frame->depth, span_id, -1, next_pc);
+    return run_cleanup_guard(rt, frame, g, span_id, next_pc);
 }
 
 int32_t keel_rt_recover_enter(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t handler_pc, int32_t handler_slot) {
@@ -2398,6 +2450,7 @@ int32_t keel_rt_recover_enter(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t
     g.cleanup = keel_val_unit();
     g.arena_mark = rt->stack_arena_used;
     g.arena_epoch = rt->stack_arena_epoch;
+    g.fast_imm = 0;
     frame_push_guard(frame, g);
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;
@@ -2566,11 +2619,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
                         if (guard_mark < rt->stack_arena_used) {
                             keel_stack_arena_rewind(rt, guard_mark, guard_epoch);
                         }
-                        if (callee->guards) {
-                            free(callee->guards);
-                            callee->guards = NULL;
-                            callee->guard_cap = 0;
-                        }
+                        frame_free_guards(callee);
                         int32_t b = callee->pool_bucket;
                         if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
                             callee->parent = rt->frame_pool[b];
@@ -2601,11 +2650,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
                         cf->hdr.slots[1] = callee->hdr.result;
                         cf->parent = frame;
                         task->top_frame = cf;
-                        if (callee->guards) {
-                            free(callee->guards);
-                            callee->guards = NULL;
-                            callee->guard_cap = 0;
-                        }
+                        frame_free_guards(callee);
                         int32_t b = callee->pool_bucket;
                         if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
                             callee->parent = rt->frame_pool[b];
@@ -3816,12 +3861,7 @@ static uint8_t par_eval_call_above(KeelRt *rt, KeelFrame *base_frame,
                 f->unwinding_failure = NULL;
                 continue;
             }
-            KeelObjClosure *gcl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
-            if (!gcl || gcl->hdr.kind != KEEL_OBJ_CLOSURE) {
-                keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", f->last_span);
-                break;
-            }
-            int32_t gst = push_closure_call(rt, f, gcl, NULL, 0, f->depth, f->last_span, -1, -1);
+            int32_t gst = run_cleanup_guard(rt, f, g, f->last_span, -1);
             if (gst == KEEL_STEP_PANICKED) {
                 if (rt->has_fatal) break;
                 rt->temp_roots[r_cur_fail] = task->pending_panic
