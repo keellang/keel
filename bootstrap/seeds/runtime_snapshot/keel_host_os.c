@@ -46,6 +46,11 @@ extern char **environ;
 #define KEEL_PAR_DIR "KEEL_PAR_DIR"
 #define KEEL_PAR_COUNT "KEEL_PAR_COUNT"
 #define KEEL_PAR_JOBS "KEEL_PAR_JOBS"
+#define KEEL_HOST_DAG_POOL "KEEL_HOST_DAG_POOL"
+#define KEEL_DAG_POOL_EXE "KEEL_DAG_POOL_EXE"
+#define KEEL_DAG_POOL_PLAN "KEEL_DAG_POOL_PLAN"
+#define KEEL_DAG_POOL_CACHE "KEEL_DAG_POOL_CACHE"
+#define KEEL_DAG_POOL_JOBS "KEEL_DAG_POOL_JOBS"
 
 static bool is_reserved_env_name(const char *s, size_t len) {
     if (len < 8) return false;
@@ -516,6 +521,13 @@ typedef struct {
     char *par_count;
     char *par_jobs;
 #endif
+#ifndef __wasi__
+    bool dag_pool;
+    char *dag_exe;
+    char *dag_plan;
+    char *dag_cache;
+    char *dag_jobs;
+#endif
     KeelStrBuf output[2];
     int64_t code;
 } Process;
@@ -529,10 +541,16 @@ static void free_process_fields(Process *p) {
     free(p->par_count);
     free(p->par_jobs);
 #endif
+#ifndef __wasi__
+    free(p->dag_exe);
+    free(p->dag_plan);
+    free(p->dag_cache);
+    free(p->dag_jobs);
+#endif
     free_env(&p->env);
 }
 
-#ifdef _WIN32
+#ifndef __wasi__
 static bool capture_override_str(char **slot, KeelObjString *val) {
     free(*slot);
     *slot = NULL;
@@ -542,6 +560,18 @@ static bool capture_override_str(char **slot, KeelObjString *val) {
     memcpy(copy, val->data, val->len);
     copy[val->len] = '\0';
     *slot = copy;
+    return true;
+}
+
+static bool parse_strict_nonneg_i32(const char *s, int32_t *out) {
+    if (!s || !*s) return false;
+    uint64_t acc = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        acc = acc * 10u + (uint64_t)(*p - '0');
+        if (acc > (uint64_t)INT32_MAX) return false;
+    }
+    *out = (int32_t)acc;
     return true;
 }
 #endif
@@ -611,6 +641,44 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
 #endif
                 continue;
             }
+            if (key->len == sizeof(KEEL_HOST_DAG_POOL) - 1 &&
+                !memcmp(key->data, KEEL_HOST_DAG_POOL, key->len)) {
+                if (!optional_string(pair->items[1], &val)) return "io error";
+#ifndef __wasi__
+                p->dag_pool = val && val->len == 1 && val->data[0] == '1';
+#endif
+                continue;
+            }
+#ifndef __wasi__
+            if (key->len == sizeof(KEEL_DAG_POOL_EXE) - 1 &&
+                !memcmp(key->data, KEEL_DAG_POOL_EXE, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->dag_exe, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_DAG_POOL_PLAN) - 1 &&
+                !memcmp(key->data, KEEL_DAG_POOL_PLAN, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->dag_plan, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_DAG_POOL_CACHE) - 1 &&
+                !memcmp(key->data, KEEL_DAG_POOL_CACHE, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->dag_cache, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_DAG_POOL_JOBS) - 1 &&
+                !memcmp(key->data, KEEL_DAG_POOL_JOBS, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->dag_jobs, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+#endif
 #ifdef _WIN32
             if (key->len == sizeof(KEEL_PAR_CLANG) - 1 &&
                 !memcmp(key->data, KEEL_PAR_CLANG, key->len)) {
@@ -1169,18 +1237,6 @@ static void strip_batch_env(Environment *env) {
     }
 }
 
-static bool parse_strict_nonneg_i32(const char *s, int32_t *out) {
-    if (!s || !*s) return false;
-    uint64_t acc = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return false;
-        acc = acc * 10u + (uint64_t)(*p - '0');
-        if (acc > (uint64_t)INT32_MAX) return false;
-    }
-    *out = (int32_t)acc;
-    return true;
-}
-
 static char *normalize_batch_dir(const char *raw) {
     size_t len = strlen(raw);
     if (len == 0) return NULL;
@@ -1545,6 +1601,1134 @@ static const char *run_batch_rsp_win(Process *p) {
     }
     return error;
 }
+#endif
+
+#ifndef __wasi__
+typedef struct {
+    int32_t idx;
+    int32_t state;      /* 0 = todo, 1 = done, 2 = skip (root) */
+    int32_t priority;   /* dp_cp_priority */
+    int32_t rem_in_deg;
+    bool failed;
+    char ksig[65];
+    int32_t *deps;
+    int32_t dep_count;
+    int32_t *dependents;
+    int32_t dependent_count;
+} DagNode;
+
+typedef struct {
+    DagNode *nodes;
+    int32_t n;
+    int32_t todo_total;
+    int32_t finished_count;
+    int32_t *heap;
+    int32_t heap_len;
+    int32_t heap_cap;
+} DagState;
+
+static void dag_state_free(DagState *st) {
+    if (st->nodes) {
+        for (int32_t i = 0; i < st->n; i++) {
+            free(st->nodes[i].deps);
+            free(st->nodes[i].dependents);
+        }
+        free(st->nodes);
+    }
+    free(st->heap);
+    memset(st, 0, sizeof(*st));
+}
+
+static bool dag_is_hex64(const char *s) {
+    if (!s) return false;
+    for (size_t i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return s[64] == '\0';
+}
+
+static bool dag_heap_higher(const DagState *st, int32_t a, int32_t b) {
+    int32_t pa = st->nodes[a].priority;
+    int32_t pb = st->nodes[b].priority;
+    return pa > pb || (pa == pb && a < b);
+}
+
+static void dag_heap_push(DagState *st, int32_t idx) {
+    if (st->heap_len >= st->heap_cap) return;
+    int32_t pos = st->heap_len++;
+    st->heap[pos] = idx;
+    while (pos > 0) {
+        int32_t par = (pos - 1) / 2;
+        if (!dag_heap_higher(st, st->heap[pos], st->heap[par])) break;
+        int32_t tmp = st->heap[par];
+        st->heap[par] = st->heap[pos];
+        st->heap[pos] = tmp;
+        pos = par;
+    }
+}
+
+static int32_t dag_heap_pop(DagState *st) {
+    int32_t top = st->heap[0];
+    st->heap_len--;
+    if (st->heap_len > 0) {
+        st->heap[0] = st->heap[st->heap_len];
+        int32_t pos = 0;
+        for (;;) {
+            int32_t l = pos * 2 + 1;
+            int32_t r = l + 1;
+            int32_t best = pos;
+            if (l < st->heap_len && dag_heap_higher(st, st->heap[l], st->heap[best])) best = l;
+            if (r < st->heap_len && dag_heap_higher(st, st->heap[r], st->heap[best])) best = r;
+            if (best == pos) break;
+            int32_t tmp = st->heap[pos];
+            st->heap[pos] = st->heap[best];
+            st->heap[best] = tmp;
+            pos = best;
+        }
+    }
+    return top;
+}
+
+static bool dag_parse_int_csv(const char *tok, int32_t n, int32_t **out_arr, int32_t *out_cnt) {
+    *out_arr = NULL;
+    *out_cnt = 0;
+    if (!tok || !*tok) return false;
+    if (tok[0] == '-' && tok[1] == '\0') return true;
+    int32_t cnt = 1;
+    for (const char *p = tok; *p; p++) {
+        if (*p == ',') cnt++;
+    }
+    int32_t *arr = (int32_t *)malloc((size_t)cnt * sizeof(int32_t));
+    if (!arr) return false;
+    int32_t filled = 0;
+    const char *p = tok;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= 24) { free(arr); return false; }
+        char num[24];
+        memcpy(num, p, len);
+        num[len] = '\0';
+        int32_t v = 0;
+        if (!parse_strict_nonneg_i32(num, &v) || v >= n) { free(arr); return false; }
+        arr[filled++] = v;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    *out_arr = arr;
+    *out_cnt = filled;
+    return true;
+}
+
+static char *dag_read_file_text(const char *path) {
+    const size_t max_bytes = 64u * 1024u * 1024u;
+#ifdef _WIN32
+    wchar_t *wide = to_wide(path);
+    if (!wide) return NULL;
+    HANDLE h = CreateFileW(wide, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+#else
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+#endif
+    KeelStrBuf sb = {0};
+    bool ok = true;
+    char chunk[16384];
+    for (;;) {
+#ifdef _WIN32
+        DWORD got = 0;
+        if (!ReadFile(h, chunk, (DWORD)sizeof(chunk), &got, NULL)) { ok = false; break; }
+        if (got == 0) break;
+        size_t n = (size_t)got;
+#else
+        ssize_t got = read(fd, chunk, sizeof(chunk));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { ok = false; break; }
+        if (got == 0) break;
+        size_t n = (size_t)got;
+#endif
+        if (n > max_bytes - sb.len) { ok = false; break; }
+        keel_sb_append_mem(&sb, chunk, n);
+    }
+#ifdef _WIN32
+    CloseHandle(h);
+#else
+    close(fd);
+#endif
+    if (!ok) {
+        keel_sb_free(&sb);
+        return NULL;
+    }
+    if (!sb.data) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    return sb.data;
+}
+
+static char *dag_next_line(char **cursor) {
+    char *p = *cursor;
+    if (!p || !*p) return NULL;
+    char *nl = strchr(p, '\n');
+    if (nl) {
+        *nl = '\0';
+        if (nl > p && nl[-1] == '\r') nl[-1] = '\0';
+        *cursor = nl + 1;
+    } else {
+        size_t len = strlen(p);
+        if (len > 0 && p[len - 1] == '\r') p[len - 1] = '\0';
+        *cursor = p + len;
+    }
+    return p;
+}
+
+static bool dag_parse_plan(const char *plan_path, DagState *st) {
+    memset(st, 0, sizeof(*st));
+    char *text = dag_read_file_text(plan_path);
+    if (!text) return false;
+    char *cur = text;
+    char *l1 = dag_next_line(&cur);
+    char *l2 = dag_next_line(&cur);
+    char *l3 = dag_next_line(&cur);
+    char *l4 = dag_next_line(&cur);
+    int32_t n = 0;
+    if (!l1 || strcmp(l1, "KEEL_DAG_PLAN_V1") != 0 || !l2 || !l3 || !l4 ||
+        !parse_strict_nonneg_i32(l4, &n) || n > 1000000) {
+        free(text);
+        return false;
+    }
+    if (n == 0) {
+        free(text);
+        return true;
+    }
+    st->nodes = (DagNode *)calloc((size_t)n, sizeof(DagNode));
+    st->heap = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    if (!st->nodes || !st->heap) {
+        dag_state_free(st);
+        free(text);
+        return false;
+    }
+    st->n = n;
+    st->heap_cap = n;
+
+    for (int32_t i = 0; i < n; i++) {
+        char *ln = dag_next_line(&cur);
+        if (!ln) { dag_state_free(st); free(text); return false; }
+        char *toks[8];
+        int nt = 0;
+        char *p = ln;
+        while (nt < 8) {
+            if (!*p) break;
+            toks[nt++] = p;
+            char *sp = strchr(p, ' ');
+            if (!sp) break;
+            *sp = '\0';
+            p = sp + 1;
+        }
+        int32_t idx = 0, state = 0, prio = 0, in_deg = 0;
+        if (nt != 8 || strcmp(toks[0], "NODE") != 0 ||
+            !parse_strict_nonneg_i32(toks[1], &idx) || idx != i ||
+            !parse_strict_nonneg_i32(toks[2], &state) || state > 2 ||
+            !parse_strict_nonneg_i32(toks[3], &prio) ||
+            !parse_strict_nonneg_i32(toks[4], &in_deg)) {
+            dag_state_free(st);
+            free(text);
+            return false;
+        }
+        DagNode *nd = &st->nodes[i];
+        nd->idx = i;
+        nd->state = state;
+        nd->priority = prio;
+        if (state == 1) {
+            if (!dag_is_hex64(toks[5])) { dag_state_free(st); free(text); return false; }
+            memcpy(nd->ksig, toks[5], 65);
+        }
+        if (!dag_parse_int_csv(toks[6], n, &nd->deps, &nd->dep_count) ||
+            !dag_parse_int_csv(toks[7], n, &nd->dependents, &nd->dependent_count)) {
+            dag_state_free(st);
+            free(text);
+            return false;
+        }
+    }
+    free(text);
+
+    for (int32_t i = 0; i < n; i++) {
+        DagNode *nd = &st->nodes[i];
+        if (nd->state != 0) continue;
+        st->todo_total++;
+        int32_t rem = 0;
+        bool bad = false;
+        for (int32_t k = 0; k < nd->dep_count; k++) {
+            int32_t d = nd->deps[k];
+            if (st->nodes[d].state == 0) rem++;
+            else if (st->nodes[d].state != 1) bad = true;
+        }
+        if (bad) {
+            nd->failed = true;
+            st->finished_count++;
+        } else {
+            nd->rem_in_deg = rem;
+            if (rem == 0) dag_heap_push(st, i);
+        }
+    }
+    return true;
+}
+
+static bool dag_format_task(const DagState *st, int32_t idx, KeelStrBuf *sb) {
+    sb->len = 0;
+    const DagNode *nd = &st->nodes[idx];
+    char hdr[32];
+    int n = snprintf(hdr, sizeof(hdr), "%d\t", (int)idx);
+    if (n <= 0) return false;
+    keel_sb_append_mem(sb, hdr, (size_t)n);
+    if (nd->dep_count == 0) {
+        keel_sb_append_str(sb, "-\n");
+        return true;
+    }
+    for (int32_t k = 0; k < nd->dep_count; k++) {
+        int32_t d = nd->deps[k];
+        if (st->nodes[d].state != 1) return false;
+        if (k > 0) keel_sb_append_char(sb, ',');
+        char dpre[24];
+        int dn = snprintf(dpre, sizeof(dpre), "%d:", (int)d);
+        if (dn <= 0) return false;
+        keel_sb_append_mem(sb, dpre, (size_t)dn);
+        keel_sb_append_mem(sb, st->nodes[d].ksig, 64);
+    }
+    keel_sb_append_char(sb, '\n');
+    return true;
+}
+
+static void dag_on_fail(DagState *st, int32_t failed_idx) {
+    if (failed_idx < 0 || failed_idx >= st->n) return;
+    if (st->nodes[failed_idx].state != 0 || st->nodes[failed_idx].failed) return;
+    st->nodes[failed_idx].failed = true;
+    st->finished_count++;
+    int32_t *q = (int32_t *)malloc((size_t)st->n * sizeof(int32_t));
+    if (q) {
+        int32_t head = 0, tail = 0;
+        q[tail++] = failed_idx;
+        while (head < tail) {
+            int32_t u = q[head++];
+            const DagNode *un = &st->nodes[u];
+            for (int32_t k = 0; k < un->dependent_count; k++) {
+                int32_t c = un->dependents[k];
+                if (st->nodes[c].state == 0 && !st->nodes[c].failed) {
+                    st->nodes[c].failed = true;
+                    st->finished_count++;
+                    q[tail++] = c;
+                }
+            }
+        }
+        free(q);
+    } else {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int32_t i = 0; i < st->n; i++) {
+                if (st->nodes[i].state != 0 || st->nodes[i].failed) continue;
+                for (int32_t k = 0; k < st->nodes[i].dep_count; k++) {
+                    if (st->nodes[st->nodes[i].deps[k]].failed) {
+                        st->nodes[i].failed = true;
+                        st->finished_count++;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void dag_on_reply(DagState *st, int32_t expected_idx, const char *line) {
+    if (!line || strncmp(line, "OK ", 3) != 0) {
+        dag_on_fail(st, expected_idx);
+        return;
+    }
+    const char *p = line + 3;
+    const char *sp = strchr(p, ' ');
+    if (!sp || sp == p || (size_t)(sp - p) >= 24) {
+        dag_on_fail(st, expected_idx);
+        return;
+    }
+    char num[24];
+    memcpy(num, p, (size_t)(sp - p));
+    num[sp - p] = '\0';
+    int32_t got_idx = -1;
+    const char *ksig = sp + 1;
+    if (!parse_strict_nonneg_i32(num, &got_idx) || got_idx != expected_idx || !dag_is_hex64(ksig)) {
+        dag_on_fail(st, expected_idx);
+        return;
+    }
+    DagNode *nd = &st->nodes[expected_idx];
+    if (nd->state != 0 || nd->failed) return;
+    memcpy(nd->ksig, ksig, 65);
+    nd->state = 1;
+    st->finished_count++;
+    for (int32_t k = 0; k < nd->dependent_count; k++) {
+        int32_t c = nd->dependents[k];
+        if (st->nodes[c].state == 0 && !st->nodes[c].failed) {
+            st->nodes[c].rem_in_deg--;
+            if (st->nodes[c].rem_in_deg == 0) {
+                dag_heap_push(st, c);
+            }
+        }
+    }
+}
+
+static bool is_dag_excluded_env_key(const char *entry) {
+#ifdef _WIN32
+    return _strnicmp(entry, "KEEL_HOST_", 10) == 0 ||
+           _strnicmp(entry, "KEEL_DAG_POOL_", 14) == 0 ||
+           _strnicmp(entry, "KEEL_PAR_", 9) == 0;
+#else
+    return strncmp(entry, "KEEL_HOST_", 10) == 0 ||
+           strncmp(entry, "KEEL_DAG_POOL_", 14) == 0 ||
+           strncmp(entry, "KEEL_PAR_", 9) == 0;
+#endif
+}
+
+static bool prepare_dag_child_env(Environment *env) {
+    size_t i = 0;
+    while (i < env->len) {
+        if (is_dag_excluded_env_key(env->entries[i])) {
+            free(env->entries[i]);
+            env->entries[i] = env->entries[--env->len];
+            env->entries[env->len] = NULL;
+        } else {
+            i++;
+        }
+    }
+    return set_env(env, "KEEL_IN_WAVE_WORKER", 19, "1");
+}
+
+static void dag_fail_stderr(Process *p, int64_t code, const char *msg) {
+    keel_sb_append_str(&p->output[1], msg);
+    keel_sb_append_char(&p->output[1], '\n');
+    p->code = code;
+}
+
+#ifdef _WIN32
+typedef struct {
+    int worker_id;
+    bool is_eof;
+    char *line;
+} DagWinEvent;
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    HANDLE ev;
+    DagWinEvent *items;
+    size_t count;
+    size_t cap;
+} DagWinQueue;
+
+typedef struct {
+    int id;
+    HANDLE proc;
+    HANDLE h_in;
+    HANDLE h_out;
+    HANDLE thread;
+    bool in_job;
+    bool alive;
+    bool write_dead;
+    int32_t current_idx;
+    DagWinQueue *q;
+} DagWinWorker;
+
+static void dag_win_queue_push(DagWinQueue *q, int worker_id, bool is_eof, char *line) {
+    EnterCriticalSection(&q->cs);
+    if (q->count == q->cap) {
+        size_t ncap = q->cap ? q->cap * 2 : 64;
+        DagWinEvent *next = (DagWinEvent *)realloc(q->items, ncap * sizeof(DagWinEvent));
+        if (next) {
+            q->items = next;
+            q->cap = ncap;
+        } else {
+            free(line);
+            LeaveCriticalSection(&q->cs);
+            return;
+        }
+    }
+    q->items[q->count].worker_id = worker_id;
+    q->items[q->count].is_eof = is_eof;
+    q->items[q->count].line = line;
+    q->count++;
+    SetEvent(q->ev);
+    LeaveCriticalSection(&q->cs);
+}
+
+static DWORD WINAPI dag_win_reader_thread(void *arg) {
+    DagWinWorker *w = (DagWinWorker *)arg;
+    KeelStrBuf buf = {0};
+    char chunk[4096];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(w->h_out, chunk, (DWORD)sizeof(chunk), &got, NULL) || got == 0) {
+            break;
+        }
+        keel_sb_append_mem(&buf, chunk, (size_t)got);
+        size_t start = 0;
+        for (;;) {
+            const char *nl = (const char *)memchr(buf.data + start, '\n', buf.len - start);
+            if (!nl) break;
+            size_t line_len = (size_t)(nl - (buf.data + start));
+            size_t clean_len = (line_len > 0 && buf.data[start + line_len - 1] == '\r') ? line_len - 1 : line_len;
+            char *copy = (char *)malloc(clean_len + 1);
+            if (copy) {
+                if (clean_len > 0) memcpy(copy, buf.data + start, clean_len);
+                copy[clean_len] = '\0';
+                dag_win_queue_push(w->q, w->id, false, copy);
+            }
+            start = (size_t)(nl - buf.data) + 1;
+        }
+        if (start > 0) {
+            size_t rem = buf.len - start;
+            if (rem > 0) memmove(buf.data, buf.data + start, rem);
+            buf.len = rem;
+        }
+    }
+    keel_sb_free(&buf);
+    CloseHandle(w->h_out);
+    w->h_out = NULL;
+    dag_win_queue_push(w->q, w->id, true, NULL);
+    return 0;
+}
+
+static bool win_write_all_pipe(HANDLE h, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 0x40000000u) chunk = 0x40000000u;
+        DWORD written = 0;
+        if (!WriteFile(h, data + off, (DWORD)chunk, &written, NULL) || written == 0) return false;
+        off += (size_t)written;
+    }
+    return true;
+}
+
+static const char *run_dag_pool(Process *p) {
+    int32_t jobs = 0;
+    if (!p->dag_exe || !*p->dag_exe || !p->dag_plan || !*p->dag_plan ||
+        !p->dag_cache || !*p->dag_cache || !parse_strict_nonneg_i32(p->dag_jobs, &jobs) || jobs < 1) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: invalid pool arguments");
+        return NULL;
+    }
+    DagState st;
+    if (!dag_parse_plan(p->dag_plan, &st)) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: failed parsing dag.plan");
+        return NULL;
+    }
+    if (st.todo_total == 0 || st.heap_len == 0) {
+        dag_state_free(&st);
+        keel_sb_append_str(&p->output[0], "KEEL_DAG_POOL_OK\n");
+        p->code = 0;
+        return NULL;
+    }
+    int32_t num_workers = jobs;
+    if (num_workers > 64) num_workers = 64;
+    if (num_workers > st.todo_total) num_workers = st.todo_total;
+
+    char *resolve_argv[2] = { p->dag_exe, NULL };
+    Process rp = *p;
+    rp.argv = resolve_argv;
+    wchar_t *app = NULL;
+    const char *resolve_err = resolve_windows_program(&rp, &app);
+    if (resolve_err) {
+        dag_state_free(&st);
+        dag_fail_stderr(p, 127, "KEEL_HOST_DAG_POOL: could not resolve worker executable");
+        return NULL;
+    }
+
+    char *child_argv[6] = {
+        p->dag_exe, "--internal-wave-check", "dag-worker", p->dag_plan, p->dag_cache, NULL
+    };
+    wchar_t *cmd = command_line(child_argv);
+    if (!prepare_dag_child_env(&p->env)) {
+        dag_state_free(&st);
+        free(app);
+        free(cmd);
+        return "io error";
+    }
+    wchar_t *env = windows_env(&p->env);
+    wchar_t *cwd_wide = p->cwd ? to_wide(p->cwd) : NULL;
+    if (!cmd || !env || (p->cwd && !cwd_wide)) {
+        dag_state_free(&st);
+        free(app);
+        free(cmd);
+        free(env);
+        free(cwd_wide);
+        return "io error";
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE h_nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_buf = attr_size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size) : NULL;
+    DagWinQueue q = {0};
+    InitializeCriticalSection(&q.cs);
+    q.ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    DagWinWorker workers[64] = {0};
+    int32_t spawned = 0;
+    const char *error = NULL;
+    if (h_nul == INVALID_HANDLE_VALUE || !attr_buf || !q.ev) {
+        error = "io error";
+    }
+
+    for (int32_t i = 0; !error && i < num_workers; i++) {
+        HANDLE child_in = NULL, parent_in = NULL, child_out = NULL, parent_out = NULL;
+        if (!CreatePipe(&child_in, &parent_in, &sa, 65536) ||
+            !CreatePipe(&parent_out, &child_out, &sa, 65536) ||
+            !SetHandleInformation(parent_in, HANDLE_FLAG_INHERIT, 0) ||
+            !SetHandleInformation(parent_out, HANDLE_FLAG_INHERIT, 0)) {
+            if (child_in) CloseHandle(child_in);
+            if (parent_in) CloseHandle(parent_in);
+            if (child_out) CloseHandle(child_out);
+            if (parent_out) CloseHandle(parent_out);
+            error = "io error";
+            break;
+        }
+        HANDLE inherit_list[3] = { child_in, child_out, h_nul };
+        SIZE_T cur_size = attr_size;
+        BOOL attr_ok = InitializeProcThreadAttributeList(attr_buf, 1, 0, &cur_size);
+        if (attr_ok && !UpdateProcThreadAttribute(attr_buf, 0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_list, sizeof(inherit_list), NULL, NULL)) {
+            DeleteProcThreadAttributeList(attr_buf);
+            attr_ok = FALSE;
+        }
+        if (!attr_ok) {
+            CloseHandle(child_in); CloseHandle(parent_in);
+            CloseHandle(child_out); CloseHandle(parent_out);
+            error = "io error";
+            break;
+        }
+        STARTUPINFOEXW si = {0};
+        PROCESS_INFORMATION pi = {0};
+        si.StartupInfo.cb = sizeof(si);
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = child_in;
+        si.StartupInfo.hStdOutput = child_out;
+        si.StartupInfo.hStdError = h_nul;
+        si.lpAttributeList = attr_buf;
+        DWORD flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        if (job) flags |= CREATE_SUSPENDED;
+        BOOL started = CreateProcessW(app, cmd, NULL, NULL, TRUE, flags, env, cwd_wide, &si.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(attr_buf);
+        CloseHandle(child_in);
+        CloseHandle(child_out);
+        if (!started) {
+            CloseHandle(parent_in);
+            CloseHandle(parent_out);
+            error = "io error";
+            break;
+        }
+        bool in_job = false;
+        if (job) {
+            in_job = AssignProcessToJobObject(job, pi.hProcess) != FALSE;
+            if (ResumeThread(pi.hThread) == (DWORD)-1) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(parent_in);
+                CloseHandle(parent_out);
+                error = "io error";
+                break;
+            }
+        }
+        CloseHandle(pi.hThread);
+        DagWinWorker *w = &workers[spawned];
+        w->id = spawned;
+        w->proc = pi.hProcess;
+        w->h_in = parent_in;
+        w->h_out = parent_out;
+        w->in_job = in_job;
+        w->alive = true;
+        w->write_dead = false;
+        w->current_idx = -1;
+        w->q = &q;
+        w->thread = CreateThread(NULL, 0, dag_win_reader_thread, w, 0, NULL);
+        if (!w->thread) {
+            CloseHandle(w->h_in); w->h_in = NULL;
+            CloseHandle(w->h_out); w->h_out = NULL;
+            if (!in_job) TerminateProcess(w->proc, 1);
+            spawned++;
+            error = "io error";
+            break;
+        }
+        spawned++;
+    }
+
+    int32_t in_flight = 0;
+    int32_t alive_workers = spawned;
+    int64_t start_ns = monotonic_ns();
+    KeelStrBuf task_buf = {0};
+
+    while (!error && alive_workers > 0) {
+        for (int32_t i = 0; i < spawned && st.heap_len > 0; i++) {
+            DagWinWorker *w = &workers[i];
+            if (!w->alive || w->write_dead || w->current_idx >= 0) continue;
+            int32_t idx = dag_heap_pop(&st);
+            if (!dag_format_task(&st, idx, &task_buf)) {
+                dag_on_fail(&st, idx);
+                continue;
+            }
+            if (!win_write_all_pipe(w->h_in, task_buf.data, task_buf.len)) {
+                CloseHandle(w->h_in);
+                w->h_in = NULL;
+                w->write_dead = true;
+                bool any_usable = false;
+                for (int32_t u = 0; u < spawned; u++) {
+                    if (workers[u].alive && !workers[u].write_dead) { any_usable = true; break; }
+                }
+                if (any_usable) dag_heap_push(&st, idx);
+                else dag_on_fail(&st, idx);
+                continue;
+            }
+            w->current_idx = idx;
+            in_flight++;
+        }
+
+        int32_t usable = 0;
+        for (int32_t i = 0; i < spawned; i++) {
+            if (workers[i].alive && !workers[i].write_dead) usable++;
+        }
+        if (in_flight == 0 && (st.heap_len == 0 || usable == 0)) break;
+
+        DagWinEvent *batch = NULL;
+        size_t batch_cnt = 0;
+        EnterCriticalSection(&q.cs);
+        if (q.count == 0) {
+            LeaveCriticalSection(&q.cs);
+            DWORD wait_ms = INFINITE;
+            if (p->timeout_ms > 0) {
+                int64_t left = p->timeout_ms - (monotonic_ns() - start_ns) / 1000000;
+                if (left <= 0) { error = "timeout"; break; }
+                wait_ms = left >= INFINITE ? INFINITE - 1 : (DWORD)left;
+            }
+            DWORD wr = WaitForSingleObject(q.ev, wait_ms);
+            if (wr == WAIT_TIMEOUT) { error = "timeout"; break; }
+            if (wr != WAIT_OBJECT_0) { error = "io error"; break; }
+            EnterCriticalSection(&q.cs);
+        }
+        if (q.count > 0) {
+            batch = q.items;
+            batch_cnt = q.count;
+            q.items = NULL;
+            q.count = 0;
+            q.cap = 0;
+        }
+        LeaveCriticalSection(&q.cs);
+
+        for (size_t bi = 0; bi < batch_cnt; bi++) {
+            int wid = batch[bi].worker_id;
+            DagWinWorker *w = &workers[wid];
+            if (!batch[bi].is_eof) {
+                if (w->current_idx >= 0) {
+                    int32_t tid = w->current_idx;
+                    w->current_idx = -1;
+                    in_flight--;
+                    dag_on_reply(&st, tid, batch[bi].line);
+                }
+                free(batch[bi].line);
+            } else {
+                if (w->current_idx >= 0) {
+                    int32_t tid = w->current_idx;
+                    w->current_idx = -1;
+                    in_flight--;
+                    dag_on_fail(&st, tid);
+                }
+                if (w->alive) {
+                    w->alive = false;
+                    alive_workers--;
+                }
+                if (w->h_in) {
+                    CloseHandle(w->h_in);
+                    w->h_in = NULL;
+                }
+            }
+        }
+        free(batch);
+    }
+
+    keel_sb_free(&task_buf);
+    for (int32_t i = 0; i < spawned; i++) {
+        if (workers[i].h_in) {
+            CloseHandle(workers[i].h_in);
+            workers[i].h_in = NULL;
+        }
+    }
+    if (error) {
+        for (int32_t i = 0; i < spawned; i++) {
+            if (!workers[i].in_job && workers[i].proc) TerminateProcess(workers[i].proc, 1);
+        }
+        if (job) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    for (int32_t i = 0; i < spawned; i++) {
+        if (workers[i].thread) {
+            WaitForSingleObject(workers[i].thread, INFINITE);
+            CloseHandle(workers[i].thread);
+        }
+        if (workers[i].proc) {
+            WaitForSingleObject(workers[i].proc, INFINITE);
+            CloseHandle(workers[i].proc);
+        }
+    }
+    if (job) CloseHandle(job);
+    if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
+    free(attr_buf);
+    for (size_t i = 0; i < q.count; i++) free(q.items[i].line);
+    free(q.items);
+    if (q.ev) CloseHandle(q.ev);
+    DeleteCriticalSection(&q.cs);
+    free(app);
+    free(cmd);
+    free(env);
+    free(cwd_wide);
+    dag_state_free(&st);
+
+    if (!error) {
+        keel_sb_append_str(&p->output[0], "KEEL_DAG_POOL_OK\n");
+        p->code = 0;
+    }
+    return error;
+}
+#else
+typedef struct {
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    bool alive;
+    int32_t current_idx;
+    KeelStrBuf out_buf;
+    size_t out_off;
+    KeelStrBuf in_buf;
+} DagPosixWorker;
+
+static const char *run_dag_pool(Process *p) {
+    int32_t jobs = 0;
+    if (!p->dag_exe || !*p->dag_exe || !p->dag_plan || !*p->dag_plan ||
+        !p->dag_cache || !*p->dag_cache || !parse_strict_nonneg_i32(p->dag_jobs, &jobs) || jobs < 1) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: invalid pool arguments");
+        return NULL;
+    }
+    DagState st;
+    if (!dag_parse_plan(p->dag_plan, &st)) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: failed parsing dag.plan");
+        return NULL;
+    }
+    if (st.todo_total == 0 || st.heap_len == 0) {
+        dag_state_free(&st);
+        keel_sb_append_str(&p->output[0], "KEEL_DAG_POOL_OK\n");
+        p->code = 0;
+        return NULL;
+    }
+    int32_t num_workers = jobs;
+    if (num_workers > 64) num_workers = 64;
+    if (num_workers > st.todo_total) num_workers = st.todo_total;
+
+    char **candidates = NULL;
+    size_t cand_count = 0;
+    if (!build_exec_candidates(p->dag_exe, p->path, &candidates, &cand_count)) {
+        dag_state_free(&st);
+        return "io error";
+    }
+    if (!prepare_dag_child_env(&p->env)) {
+        free_exec_candidates(candidates, cand_count);
+        dag_state_free(&st);
+        return "io error";
+    }
+    int devnull_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull_fd < 0) {
+        free_exec_candidates(candidates, cand_count);
+        dag_state_free(&st);
+        return "io error";
+    }
+
+    char *child_argv[6] = {
+        p->dag_exe, "--internal-wave-check", "dag-worker", p->dag_plan, p->dag_cache, NULL
+    };
+    char *empty_env[] = { NULL };
+    char **envp = p->env.entries ? p->env.entries : empty_env;
+    bool direct = strchr(p->dag_exe, '/') != NULL;
+
+    DagPosixWorker workers[64];
+    memset(workers, 0, sizeof(workers));
+    for (int i = 0; i < 64; i++) {
+        workers[i].pid = -1;
+        workers[i].in_fd = -1;
+        workers[i].out_fd = -1;
+        workers[i].current_idx = -1;
+    }
+
+    int32_t spawned = 0;
+    const char *error = NULL;
+    for (int32_t i = 0; i < num_workers; i++) {
+        int to_c[2] = {-1, -1}, from_c[2] = {-1, -1}, err_p[2] = {-1, -1};
+        if (pipe(to_c) || pipe(from_c) || pipe(err_p)) {
+            close_fd(&to_c[0]); close_fd(&to_c[1]);
+            close_fd(&from_c[0]); close_fd(&from_c[1]);
+            close_fd(&err_p[0]); close_fd(&err_p[1]);
+            error = "io error";
+            break;
+        }
+        if (!lift_fd_above_2(&to_c[0]) || !lift_fd_above_2(&to_c[1]) ||
+            !lift_fd_above_2(&from_c[0]) || !lift_fd_above_2(&from_c[1]) ||
+            !lift_fd_above_2(&err_p[0]) || !lift_fd_above_2(&err_p[1]) ||
+            fcntl(to_c[0], F_SETFD, FD_CLOEXEC) || fcntl(to_c[1], F_SETFD, FD_CLOEXEC) ||
+            fcntl(from_c[0], F_SETFD, FD_CLOEXEC) || fcntl(from_c[1], F_SETFD, FD_CLOEXEC) ||
+            fcntl(err_p[0], F_SETFD, FD_CLOEXEC) || fcntl(err_p[1], F_SETFD, FD_CLOEXEC)) {
+            close_fd(&to_c[0]); close_fd(&to_c[1]);
+            close_fd(&from_c[0]); close_fd(&from_c[1]);
+            close_fd(&err_p[0]); close_fd(&err_p[1]);
+            error = "io error";
+            break;
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            close_fd(&to_c[0]); close_fd(&to_c[1]);
+            close_fd(&from_c[0]); close_fd(&from_c[1]);
+            close_fd(&err_p[0]); close_fd(&err_p[1]);
+            error = "io error";
+            break;
+        }
+        if (pid == 0) {
+            int e = ENOENT;
+            if (setpgid(0, 0) || signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
+                (p->cwd && chdir(p->cwd)) ||
+                dup2(to_c[0], 0) < 0 || dup2(from_c[1], 1) < 0 || dup2(devnull_fd, 2) < 0) {
+                e = errno;
+                goto child_fail;
+            }
+            for (size_t ci = 0; ci < cand_count; ci++) {
+                execve(candidates[ci], child_argv, envp);
+                if (direct) { e = errno; break; }
+                if (errno == ENOENT || errno == ENOTDIR) continue;
+                e = errno;
+                if (e != EACCES && e != EPERM) break;
+            }
+child_fail:
+            (void)write_all_errno(err_p[1], e);
+            _exit(127);
+        }
+        (void)setpgid(pid, pid);
+        close_fd(&to_c[0]);
+        close_fd(&from_c[1]);
+        close_fd(&err_p[1]);
+        int spawn_e = 0;
+        unsigned char *ep = (unsigned char *)&spawn_e;
+        size_t egot = 0;
+        while (egot < sizeof(spawn_e)) {
+            ssize_t r = read(err_p[0], ep + egot, sizeof(spawn_e) - egot);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            egot += (size_t)r;
+        }
+        close_fd(&err_p[0]);
+        if (egot > 0) {
+            close_fd(&to_c[1]);
+            close_fd(&from_c[0]);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            error = (egot == sizeof(spawn_e)) ? map_spawn_errno(spawn_e) : "io error";
+            break;
+        }
+        if (fcntl(to_c[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(from_c[0], F_SETFL, O_NONBLOCK) < 0) {
+            close_fd(&to_c[1]);
+            close_fd(&from_c[0]);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            error = "io error";
+            break;
+        }
+        workers[spawned].pid = pid;
+        workers[spawned].in_fd = to_c[1];
+        workers[spawned].out_fd = from_c[0];
+        workers[spawned].alive = true;
+        workers[spawned].current_idx = -1;
+        spawned++;
+    }
+    close_fd(&devnull_fd);
+
+    int32_t in_flight = 0;
+    int32_t alive_workers = spawned;
+    int64_t start_ns = monotonic_ns();
+
+    while (!error && alive_workers > 0) {
+        for (int32_t i = 0; i < spawned && st.heap_len > 0; i++) {
+            DagPosixWorker *w = &workers[i];
+            if (!w->alive || w->current_idx >= 0 || w->out_off < w->out_buf.len) continue;
+            int32_t idx = dag_heap_pop(&st);
+            if (!dag_format_task(&st, idx, &w->out_buf)) {
+                dag_on_fail(&st, idx);
+                continue;
+            }
+            w->out_off = 0;
+            w->current_idx = idx;
+            in_flight++;
+        }
+        if (in_flight == 0 && st.heap_len == 0) break;
+
+        struct pollfd pfds[128];
+        int pmap_worker[128];
+        bool pmap_is_write[128];
+        nfds_t nfds = 0;
+        for (int32_t i = 0; i < spawned; i++) {
+            DagPosixWorker *w = &workers[i];
+            if (!w->alive) continue;
+            if (w->out_fd >= 0) {
+                pfds[nfds] = (struct pollfd){ w->out_fd, POLLIN, 0 };
+                pmap_worker[nfds] = i;
+                pmap_is_write[nfds] = false;
+                nfds++;
+            }
+            if (w->in_fd >= 0 && w->out_off < w->out_buf.len) {
+                pfds[nfds] = (struct pollfd){ w->in_fd, POLLOUT, 0 };
+                pmap_worker[nfds] = i;
+                pmap_is_write[nfds] = true;
+                nfds++;
+            }
+        }
+        if (nfds == 0) break;
+
+        int timeout = -1;
+        if (p->timeout_ms > 0) {
+            int64_t left = p->timeout_ms - (monotonic_ns() - start_ns) / 1000000;
+            if (left <= 0) { error = "timeout"; break; }
+            timeout = left > INT_MAX ? INT_MAX : (int)left;
+        }
+        int ready = poll(pfds, nfds, timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) { error = "io error"; break; }
+        if (ready == 0) { error = "timeout"; break; }
+
+        for (nfds_t pi = 0; pi < nfds; pi++) {
+            if (!pfds[pi].revents) continue;
+            DagPosixWorker *w = &workers[pmap_worker[pi]];
+            if (!w->alive) continue;
+            if (pmap_is_write[pi]) {
+                size_t rem = w->out_buf.len - w->out_off;
+                ssize_t n = feed_pipe(w->in_fd, (const uint8_t *)(w->out_buf.data + w->out_off), rem);
+                if (n > 0) {
+                    w->out_off += (size_t)n;
+                    if (w->out_off == w->out_buf.len) {
+                        w->out_buf.len = 0;
+                        w->out_off = 0;
+                    }
+                } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                } else {
+                    if (w->current_idx >= 0) {
+                        int32_t tid = w->current_idx;
+                        w->current_idx = -1;
+                        in_flight--;
+                        dag_on_fail(&st, tid);
+                    }
+                    close_fd(&w->in_fd);
+                    close_fd(&w->out_fd);
+                    w->alive = false;
+                    alive_workers--;
+                }
+            } else {
+                char chunk[4096];
+                bool dead = false;
+                for (;;) {
+                    ssize_t n = read(w->out_fd, chunk, sizeof(chunk));
+                    if (n > 0) {
+                        keel_sb_append_mem(&w->in_buf, chunk, (size_t)n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                    dead = true;
+                    break;
+                }
+                size_t start = 0;
+                for (;;) {
+                    if (!w->in_buf.data || start >= w->in_buf.len) break;
+                    char *nl = (char *)memchr(w->in_buf.data + start, '\n', w->in_buf.len - start);
+                    if (!nl) break;
+                    *nl = '\0';
+                    if (nl > w->in_buf.data + start && nl[-1] == '\r') nl[-1] = '\0';
+                    if (w->current_idx >= 0) {
+                        int32_t tid = w->current_idx;
+                        w->current_idx = -1;
+                        in_flight--;
+                        dag_on_reply(&st, tid, w->in_buf.data + start);
+                    }
+                    start = (size_t)(nl - w->in_buf.data) + 1;
+                }
+                if (start > 0) {
+                    size_t rem = w->in_buf.len - start;
+                    if (rem > 0) memmove(w->in_buf.data, w->in_buf.data + start, rem);
+                    w->in_buf.len = rem;
+                }
+                if (dead) {
+                    if (w->current_idx >= 0) {
+                        int32_t tid = w->current_idx;
+                        w->current_idx = -1;
+                        in_flight--;
+                        dag_on_fail(&st, tid);
+                    }
+                    close_fd(&w->in_fd);
+                    close_fd(&w->out_fd);
+                    w->alive = false;
+                    alive_workers--;
+                }
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < spawned; i++) {
+        close_fd(&workers[i].in_fd);
+        close_fd(&workers[i].out_fd);
+        keel_sb_free(&workers[i].out_buf);
+        keel_sb_free(&workers[i].in_buf);
+    }
+    if (error) {
+        for (int32_t i = 0; i < spawned; i++) {
+            if (workers[i].pid > 0) {
+                (void)kill(-workers[i].pid, SIGKILL);
+                (void)kill(workers[i].pid, SIGKILL);
+            }
+        }
+    }
+    for (int32_t i = 0; i < spawned; i++) {
+        if (workers[i].pid > 0) {
+            while (waitpid(workers[i].pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    free_exec_candidates(candidates, cand_count);
+    dag_state_free(&st);
+
+    if (!error) {
+        keel_sb_append_str(&p->output[0], "KEEL_DAG_POOL_OK\n");
+        p->code = 0;
+    }
+    return error;
+}
+#endif
 #endif
 
 #ifndef __wasi__
@@ -2490,11 +3674,19 @@ int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
         Process p = {0};
         const char *error = prepare_process(&p, frame, args, argc == 6);
         if (!error) {
-#ifdef _WIN32
-            error = p.batch_rsp ? run_batch_rsp_win(&p) : run_process(&p);
-#else
-            error = run_process(&p);
+#ifndef __wasi__
+            if (p.dag_pool) {
+                error = run_dag_pool(&p);
+            } else
 #endif
+#ifdef _WIN32
+            if (p.batch_rsp) {
+                error = run_batch_rsp_win(&p);
+            } else
+#endif
+            {
+                error = run_process(&p);
+            }
         }
         free_process_fields(&p);
         size_t mark = rt->temp_root_count, result = 0;
