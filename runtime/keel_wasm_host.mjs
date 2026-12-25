@@ -2718,6 +2718,7 @@ class Runtime {
     this.fastInitBase = 0;
     this.liveEnumHandles = [];
     this.cachedBytes = [];
+    this.cachedMutLists = [];
   }
 
   registerLiveEnumHandle(v) {
@@ -3974,6 +3975,7 @@ class Runtime {
   refreshFastViews() {
     const buf = this.memory.buffer;
     this.fastBuf = buf;
+    this.fastEnd = buf.byteLength;
     this.fastU8 = new Uint8Array(buf);
     this.fastI32 = new Int32Array(buf);
     this.fastI64 = new BigInt64Array(buf);
@@ -4022,7 +4024,86 @@ class Runtime {
       }
       cbs.length = 0;
     }
+    const cmls = this.cachedMutLists;
+    if (cmls.length > 0) {
+      for (let i = 0; i < cmls.length; i++) {
+        const m = cmls[i].deref();
+        if (m !== undefined) {
+          if (m._wRt === this) {
+            m._wPtr = 0;
+            m._wCap = 0;
+            m._wLen = 0;
+            m._wVer = -1;
+            m._wRt = null;
+          }
+          if (m._wTracked === this) m._wTracked = null;
+        }
+      }
+      cmls.length = 0;
+    }
     this.fastBase = this.fastInitBase;
+  }
+
+  _copyMutListToMem(items, len, ptr, isF64) {
+    const off = ptr >> 3;
+    if (isF64) {
+      const f64 = this.fastF64;
+      for (let j = 0; j < len; j++) {
+        const v = items[j];
+        if (typeof v !== "number") return false;
+        f64[off + j] = v;
+      }
+    } else {
+      const i64 = this.fastI64;
+      for (let j = 0; j < len; j++) {
+        const v = items[j];
+        if (typeof v !== "bigint") return false;
+        i64[off + j] = v;
+      }
+    }
+    return true;
+  }
+
+  _preCacheMutList(a, items, len, isF64) {
+    const canReuse = a._wRt === this && a._wPtr !== 0 && a._wCap >= len;
+    const cap = canReuse ? a._wCap : (len >= 16 && len < 20971520 ? len + Math.min(Math.max(16, len >>> 2), 4096) : 0);
+    const canAlloc = !canReuse && cap > 0 && typeof WeakRef !== "undefined" &&
+      this.fastBase + cap * 8 + 65536 < 160 * 1024 * 1024;
+    if (canReuse || canAlloc) {
+      const ptr = canReuse ? a._wPtr : this.fastBase;
+      if (canReuse) a._wVer = -1;
+      if (!this._copyMutListToMem(items, len, ptr, isF64)) return false;
+      if (canAlloc) this.fastBase = ptr + cap * 8;
+      a._wRt = this;
+      a._wPtr = ptr;
+      a._wCap = cap;
+      a._wLen = len;
+      a._wVer = a.version;
+      a._wIsF64 = isF64;
+      if (a._wTracked !== this) {
+        a._wTracked = this;
+        this.cachedMutLists.push(new WeakRef(a));
+      }
+    } else if (a._wRt === this && a._wPtr !== 0) {
+      a._wPtr = 0; a._wCap = 0; a._wLen = 0; a._wVer = -1;
+    }
+    return true;
+  }
+
+  _clearFastWb(fe, wbCount, wbClassCount, wbSbCount, wbMlCount, invalidateMls) {
+    for (let wi = 0; wi < wbCount; wi++) fe.wbItems[wi] = null;
+    for (let wi = 0; wi < wbClassCount; wi++) fe.wbClasses[wi] = null;
+    for (let wi = 0; wi < wbSbCount; wi++) fe.wbSbs[wi] = null;
+    for (let wi = 0; wi < wbMlCount; wi++) {
+      const ma = fe.wbMls[wi];
+      fe.wbMls[wi] = null;
+      if (invalidateMls && ma && ma._wRt === this) {
+        ma._wPtr = 0;
+        ma._wLen = 0;
+        ma._wCap = 0;
+        ma._wVer = -1;
+      }
+    }
   }
 
   tryCallFast(fe, args, depth) {
@@ -4072,6 +4153,7 @@ class Runtime {
     if (this.fastBase > 180 * 1024 * 1024) this.compactFastArena();
     const ps = fe.params;
     let extraBytes = 64;
+    let needPreCache = false;
     let seenObjs = null;
     let prevLcItems = null;
     let prevClassObj = null;
@@ -4089,7 +4171,10 @@ class Runtime {
       } else if (p.k === 5) {
         const a = args[i];
         if (!a || a.k !== "bytes" || !(a.data instanceof Uint8Array)) return FAST_DEOPT_SENTINEL;
-        if (a._wPtr === 0 || a._wRt !== this) extraBytes += ((a.data.length + 7) & ~7);
+        if (a._wPtr === 0 || a._wRt !== this) {
+          extraBytes += ((a.data.length + 7) & ~7);
+          if (a.data.length >= 64) needPreCache = true;
+        }
       } else if (p.k === 6 || p.k === 7) {
         const a = args[i];
         if (!a || a.k !== "list") return FAST_DEOPT_SENTINEL;
@@ -4182,7 +4267,10 @@ class Runtime {
           else if (c === 2) { if (typeof v !== "boolean") return FAST_DEOPT_SENTINEL; }
           else {
             if (!v || v.k !== "bytes" || !(v.data instanceof Uint8Array)) return FAST_DEOPT_SENTINEL;
-            if (v._wPtr === 0 || v._wRt !== this) extraBytes += ((v.data.length + 7) & ~7);
+            if (v._wPtr === 0 || v._wRt !== this) {
+              extraBytes += ((v.data.length + 7) & ~7);
+              if (v.data.length >= 64) needPreCache = true;
+            }
           }
         }
       } else if (p.k === 11) {
@@ -4196,12 +4284,17 @@ class Runtime {
       } else if (p.k === 13 || p.k === 14) {
         const a = args[i];
         if (!a || a.k !== "mutable" || !a.value || a.value.k !== "list") return FAST_DEOPT_SENTINEL;
-        const items = a.value.items;
-        const wantTy = p.k === 14 ? "number" : "bigint";
-        for (let j = 0; j < items.length; j++) {
-          if (typeof items[j] !== wantTy) return FAST_DEOPT_SENTINEL;
+        const len = a.value.items.length;
+        if (a._wRt === this && a._wPtr !== 0 && a._wVer === a.version && a._wIsF64 === p.isF64 && a._wLen === len) {
+          extraBytes += 24;
+        } else if (a._wRt === this && a._wPtr !== 0 && a._wCap >= len) {
+          needPreCache = true;
+          extraBytes += 24;
+        } else {
+          if (len >= 16 || (a._wRt === this && a._wPtr !== 0)) needPreCache = true;
+          const cap = len >= 16 && len < 20971520 ? len + Math.min(Math.max(16, len >>> 2), 4096) : len;
+          extraBytes += 24 + cap * 8;
         }
-        extraBytes += 23 + items.length * 8;
       }
     }
     const wantHeadroom = fe.retEnum !== null ? 4194304 : 65536;
@@ -4211,39 +4304,48 @@ class Runtime {
         if (fe.retEnum === null || !this.ensureFastMem(extraBytes + 65536)) return FAST_DEOPT_SENTINEL;
       }
     }
-    // Pre-cache immutable Bytes >= 64 bytes at persistent fastBase (zero copy on repeat calls!).
+    // Pre-cache immutable Bytes >= 64 bytes and MutList[Int|Float] >= 16 elements at persistent fastBase.
     const u8 = this.fastU8;
-    for (let i = 0; i < ps.length; i++) {
-      const p = ps[i];
-      if (p.k === 5) {
-        const b = args[i];
-        if (b._wPtr === 0 || b._wRt !== this) {
-          const raw = b.data;
-          if (raw.length >= 64 && this.fastBase + raw.length + 65536 < 160 * 1024 * 1024) {
-            const ptr = this.fastBase;
-            u8.set(raw, ptr);
-            this.fastBase = (ptr + raw.length + 7) & ~7;
-            b._wPtr = ptr;
-            b._wRt = this;
-            if (typeof WeakRef !== "undefined") this.cachedBytes.push(new WeakRef(b));
+    if (needPreCache) {
+      for (let i = 0; i < ps.length; i++) {
+        const p = ps[i];
+        if (p.k === 5) {
+          const b = args[i];
+          if (b._wPtr === 0 || b._wRt !== this) {
+            const raw = b.data;
+            if (raw.length >= 64 && this.fastBase + raw.length + 65536 < 160 * 1024 * 1024) {
+              const ptr = this.fastBase;
+              u8.set(raw, ptr);
+              this.fastBase = (ptr + raw.length + 7) & ~7;
+              b._wPtr = ptr;
+              b._wRt = this;
+              if (typeof WeakRef !== "undefined") this.cachedBytes.push(new WeakRef(b));
+            }
           }
-        }
-      } else if (p.k === 10) {
-        const codes = p.codes, vals = args[i].vals;
-        for (let k = 0; k < codes.length; k++) {
-          if (codes[k] === 3) {
-            const b = vals[k];
-            if (b._wPtr === 0 || b._wRt !== this) {
-              const raw = b.data;
-              if (raw.length >= 64 && this.fastBase + raw.length + 65536 < 160 * 1024 * 1024) {
-                const ptr = this.fastBase;
-                u8.set(raw, ptr);
-                this.fastBase = (ptr + raw.length + 7) & ~7;
-                b._wPtr = ptr;
-                b._wRt = this;
-                if (typeof WeakRef !== "undefined") this.cachedBytes.push(new WeakRef(b));
+        } else if (p.k === 10) {
+          const codes = p.codes, vals = args[i].vals;
+          for (let k = 0; k < codes.length; k++) {
+            if (codes[k] === 3) {
+              const b = vals[k];
+              if (b._wPtr === 0 || b._wRt !== this) {
+                const raw = b.data;
+                if (raw.length >= 64 && this.fastBase + raw.length + 65536 < 160 * 1024 * 1024) {
+                  const ptr = this.fastBase;
+                  u8.set(raw, ptr);
+                  this.fastBase = (ptr + raw.length + 7) & ~7;
+                  b._wPtr = ptr;
+                  b._wRt = this;
+                  if (typeof WeakRef !== "undefined") this.cachedBytes.push(new WeakRef(b));
+                }
               }
             }
+          }
+        } else if (p.k === 13 || p.k === 14) {
+          const a = args[i];
+          const items = a.value.items;
+          const len = items.length;
+          if (!(a._wRt === this && a._wPtr !== 0 && a._wVer === a.version && a._wIsF64 === p.isF64 && a._wLen === len)) {
+            if (!this._preCacheMutList(a, items, len, p.isF64)) return FAST_DEOPT_SENTINEL;
           }
         }
       }
@@ -4424,30 +4526,45 @@ class Runtime {
         }
         case 13:
         case 14: {
-          const ml = a.value;
-          if (mlDescMap && mlDescMap.has(ml)) {
-            const prior = mlDescMap.get(ml);
-            if (prior.isF64 !== p.isF64) return FAST_DEOPT_SENTINEL;
-            wasmArgs[ai++] = prior.dPtr;
+          let priorIdx = -1;
+          if (wbMlCount > 0) {
+            if (mlDescMap !== null) {
+              const found = mlDescMap.get(a);
+              if (found !== undefined) priorIdx = found;
+            } else {
+              for (let k = 0; k < wbMlCount; k++) {
+                if (fe.wbMls[k] === a) { priorIdx = k; break; }
+              }
+            }
+          }
+          if (priorIdx >= 0) {
+            if (fe.wbMlIsF64[priorIdx] !== p.isF64) {
+              this._clearFastWb(fe, wbCount, wbClassCount, wbSbCount, wbMlCount, false);
+              return FAST_DEOPT_SENTINEL;
+            }
+            wasmArgs[ai++] = fe.wbMlPtrs[priorIdx];
             break;
           }
-          const items = ml.items;
+          const items = a.value.items;
           const len = items.length;
           cur = (cur + 7) & ~7;
           const dPtr = cur;
           cur = dPtr + 16;
-          if (len === 0) {
+          if (a._wRt === this && a._wPtr !== 0 && a._wVer === a.version && a._wIsF64 === p.isF64 && a._wLen === len) {
+            i32[dPtr >> 2] = a._wPtr;
+            i32[(dPtr >> 2) + 1] = len;
+            i32[(dPtr >> 2) + 2] = a._wCap;
+            i32[(dPtr >> 2) + 3] = 0;
+          } else if (len === 0) {
             i32[dPtr >> 2] = 0;
             i32[(dPtr >> 2) + 1] = 0;
             i32[(dPtr >> 2) + 2] = 0;
             i32[(dPtr >> 2) + 3] = 0;
           } else {
             const bPtr = cur;
-            let off = bPtr >> 3;
-            if (p.isF64) {
-              for (let j = 0; j < len; j++) f64[off + j] = items[j];
-            } else {
-              for (let j = 0; j < len; j++) i64[off + j] = items[j];
+            if (!this._copyMutListToMem(items, len, bPtr, p.isF64)) {
+              this._clearFastWb(fe, wbCount, wbClassCount, wbSbCount, wbMlCount, false);
+              return FAST_DEOPT_SENTINEL;
             }
             cur = bPtr + len * 8;
             i32[dPtr >> 2] = bPtr;
@@ -4455,12 +4572,15 @@ class Runtime {
             i32[(dPtr >> 2) + 2] = len;
             i32[(dPtr >> 2) + 3] = 0;
           }
-          if (ps.length > 1) {
-            if (!mlDescMap) mlDescMap = new Map();
-            mlDescMap.set(ml, { dPtr, isF64: p.isF64 });
+          if (mlDescMap !== null) {
+            mlDescMap.set(a, wbMlCount);
+          } else if (wbMlCount === 4) {
+            mlDescMap = new Map();
+            for (let k = 0; k < 4; k++) mlDescMap.set(fe.wbMls[k], k);
+            mlDescMap.set(a, 4);
           }
           wasmArgs[ai++] = dPtr;
-          fe.wbMls[wbMlCount] = ml;
+          fe.wbMls[wbMlCount] = a;
           fe.wbMlPtrs[wbMlCount] = dPtr;
           fe.wbMlIsF64[wbMlCount] = p.isF64;
           wbMlCount++;
@@ -4476,6 +4596,7 @@ class Runtime {
     this.fastI32[7] = 0;
     this.fastActive = true;
     let raw;
+    let fastOk = false;
     try {
       switch (ai) {
         case 3: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2]); break;
@@ -4487,6 +4608,7 @@ class Runtime {
         case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
         default: raw = ffn(...wasmArgs); break;
       }
+      if (this.fastBuf !== this.memory.buffer) this.refreshFastViews();
       if (this.fastI32[7] === 2 && fe.retEnum !== null && wbCount === 0 && wbClassCount === 0 && wbSbCount === 0 && wbMlCount === 0) {
         this.fastI32[7] = 0;
         if (this.ensureFastMem((this.fastEnd - this.fastBase) + 16777216)) {
@@ -4501,14 +4623,19 @@ class Runtime {
             case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
             default: raw = ffn(...wasmArgs); break;
           }
+          if (this.fastBuf !== this.memory.buffer) this.refreshFastViews();
         } else {
           this.fastI32[7] = 1;
         }
       }
+      fastOk = this.fastI32[7] === 0;
     } finally {
       this.fastActive = false;
+      if (!fastOk && (wbCount | wbClassCount | wbSbCount | wbMlCount) !== 0) {
+        this._clearFastWb(fe, wbCount, wbClassCount, wbSbCount, wbMlCount, true);
+      }
     }
-    if (this.fastI32[7] !== 0) {
+    if (!fastOk) {
       this.fastI32[7] = 0;
       return FAST_DEOPT_SENTINEL;
     }
@@ -4564,17 +4691,18 @@ class Runtime {
       }
     }
     for (let wi = 0; wi < wbMlCount; wi++) {
-      const ml = fe.wbMls[wi];
+      const ma = fe.wbMls[wi];
       const dPtr = fe.wbMlPtrs[wi];
       const isF64 = fe.wbMlIsF64[wi];
       fe.wbMls[wi] = null;
       if (wi32[(dPtr >> 2) + 3] === 0) continue;
       const outPtr = wi32[dPtr >> 2] >>> 0;
       const outLen = wi32[(dPtr >> 2) + 1] >>> 0;
-      if (outLen > 0 && (outPtr < this.fastInitBase || outPtr + outLen * 8 > this.fastBuf.byteLength)) {
+      const outCap = wi32[(dPtr >> 2) + 2] >>> 0;
+      if (outLen > 0 && ((outPtr & 7) !== 0 || outPtr < this.fastInitBase || outPtr + outLen * 8 > this.fastBuf.byteLength)) {
         throw new Error("Keel WASM MutList return out of memory bounds");
       }
-      const items = ml.items;
+      const items = ma.value.items;
       items.length = outLen;
       if (outLen > 0) {
         const off = outPtr >> 3;
@@ -4582,6 +4710,18 @@ class Runtime {
           for (let j = 0; j < outLen; j++) items[j] = wf64[off + j];
         } else {
           for (let j = 0; j < outLen; j++) items[j] = wi64[off + j];
+        }
+      }
+      const nv = ++ma.version;
+      if (ma._wRt === this && ma._wPtr !== 0) {
+        if (outPtr === ma._wPtr && outCap === ma._wCap && outLen <= outCap) {
+          ma._wLen = outLen;
+          ma._wVer = nv;
+        } else {
+          ma._wPtr = 0;
+          ma._wLen = 0;
+          ma._wCap = 0;
+          ma._wVer = -1;
         }
       }
     }
