@@ -1094,6 +1094,51 @@ def suite_five_way_parity(keel):
             assert r_jit["value"] == r_no["value"], f"WASM JIT vs NO_JIT value mismatch: {r_jit} vs {r_no}"
             return 2
 
+        def _check_worker_nursery_growth():
+            wg_src = os.path.join(tmp, "worker_nursery_grow.keel")
+            wg_bin = os.path.join(tmp, "worker_nursery_grow" + EXE_EXT)
+            write_file(
+                wg_src,
+                "fn work(seed: Int) -> Int / {} {\n"
+                "  let bs = Bytes.build { out =>\n"
+                "    let mut i = 0\n"
+                "    while i < 300000 { out.push_byte((seed + i) & 255); i = i + 1 }\n"
+                "  }\n"
+                "  let xs = List[List[Int]].build { lb =>\n"
+                "    let mut i = 0\n"
+                "    while i < 1500 {\n"
+                "      lb.push([seed + i, bs.byte_at(i)])\n"
+                "      i = i + 1\n"
+                "    }\n"
+                "  }\n"
+                "  xs.len + bs.byte_at(299999)\n"
+                "}\n"
+                "fn main() -> Unit / IO {\n"
+                "  let seeds = [1, 2, 3, 4, 5, 6, 7, 8]\n"
+                "  let a = par.map(seeds, x => work(x))\n"
+                "  let b = par.map(seeds, x => work(x + 10))\n"
+                "  let mut s = 0\n"
+                "  let mut i = 0\n"
+                "  while i < a.len {\n"
+                "    s = s + match a.get(i) { .Some(v) => v, .None => 0 }\n"
+                "    s = s + match b.get(i) { .Some(v) => v, .None => 0 }\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "  ignore(io.println(s.to_string()))\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-native", wg_bin, "--opt", "--no-cache", "--file", wg_src])
+            c1 = os.path.join(tmp, "wg_shadow")
+            c2 = os.path.join(tmp, "wg_small")
+            os.makedirs(c1, exist_ok=True)
+            os.makedirs(c2, exist_ok=True)
+            o1, o2 = parallel_call([
+                lambda: run_cmd([wg_bin], cwd=c1, env=make_env({"KEEL_GC_SHADOW_CHECK": "1", "KEEL_GC_STRESS": "0"})).stdout.decode("utf-8").strip(),
+                lambda: run_cmd([wg_bin], cwd=c2, env=make_env({"KEEL_GC_SHADOW_CHECK": "1", "KEEL_GC_NURSERY_BYTES": "131072"})).stdout.decode("utf-8").strip(),
+            ])
+            assert o1 == o2 and o1 != "", f"worker nursery growth mismatch: {o1!r} vs {o2!r}"
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1102,6 +1147,7 @@ def suite_five_way_parity(keel):
             _check_wasm_wave3_v8,
             _check_wasm_sync_jit,
             _check_native_wave3_guards,
+            _check_worker_nursery_growth,
         ]
         checks += sum(parallel_call(tasks))
     return checks

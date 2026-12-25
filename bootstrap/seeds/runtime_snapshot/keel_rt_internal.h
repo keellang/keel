@@ -679,6 +679,8 @@ typedef struct KeelOutputEvent {
     size_t len;
 } KeelOutputEvent;
 
+#define KEEL_DEFAULT_WORKER_NURSERY_BYTES (256u * 1024u)
+
 struct KeelRt {
     KeelRtHeader hdr; /* MUST BE OFFSET 0 (ABI v2 contract with LLVM IR) */
     uint8_t ticks_needed; /* 1 iff gc_stress_enabled || ctfe_budget != NULL (offset sizeof(KeelRtHeader)) */
@@ -739,6 +741,7 @@ struct KeelRt {
     /* Generational GC state (hdr.nursery_cur is the single bump-pointer source of truth) */
     uint8_t *nursery_base;
     size_t nursery_cap;
+    size_t worker_nursery_max;
 
     KeelObjHdr *old_head;
     size_t old_bytes;
