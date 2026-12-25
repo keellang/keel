@@ -1,0 +1,514 @@
+package keel_self_hosted_tests version "1.0.0"
+module w74_ir_absdiff_test
+
+import package std module path
+import package keel_compiler module pkg.mod_graph as graph
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_emit_meta as emit_meta
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module build.build_cache as bc
+import package keel_compiler module build.incremental_build as ibuild
+
+fn w74_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w74_has_sub(hay: String, needle: String) -> Bool / {} = match w74_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn w74_slice_after(hay: String, marker: String) -> String / {} = match w74_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w74_slice_before(hay: String, marker: String) -> String / {} = match w74_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w74_fn_slice(ll: String, name: String) -> String / {} =
+  w74_slice_before(w74_slice_after(ll, "; fn ${name}\n"), "\n}\n")
+
+fn w74_make_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_w74_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+fn w74_eval_str(v: iv.Verified) -> Result[String, String] / {IO, Mut, Async} {
+  let o = await ir_eval.eval_program(v)
+  match o.result {
+    .Ok(x) => .Ok(ev.show_value(x)),
+    .Err(f) => .Err("panic:${f.primary}@${f.at.line}:${f.at.col}")
+  }
+}
+
+pub fn test_w74_tier_a_sinking_tier_b_meta_and_negative_guards() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn k_cond_gt(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv {",
+    "      acc = acc.wrapping_add(av - bv)",
+    "    } else {",
+    "      acc = acc.wrapping_add(bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_ge(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av >= bv {",
+    "      acc = acc.wrapping_sub(av - bv)",
+    "    } else {",
+    "      acc = acc.wrapping_sub(bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_lt(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av < bv {",
+    "      acc = acc ^ (bv - av)",
+    "    } else {",
+    "      acc = acc ^ (av - bv)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_le(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 1",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av <= bv {",
+    "      acc = acc.wrapping_mul(bv - av)",
+    "    } else {",
+    "      acc = acc.wrapping_mul(av - bv)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn pure_cond_loop(a: List[Int], b: List[Int]) -> Int / {} {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < a.len {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv {",
+    "      acc = acc.wrapping_add(av - bv)",
+    "    } else {",
+    "      acc = acc.wrapping_add(bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "// Negative 1: acc-aliased arm mutates acc BETWEEN reading old acc and writing acc.",
+    "fn neg_acc_aliased_arm(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 10",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv {",
+    "      let old = acc",
+    "      acc = 999",
+    "      acc = old.wrapping_add(av - bv)",
+    "    } else {",
+    "      let old = acc",
+    "      acc = 888",
+    "      acc = old.wrapping_add(bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "// Negative 2: checked `+` tail can panic with arm-specific spans, must NOT sink.",
+    "fn neg_checked_add_tail(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv {",
+    "      acc = acc + (av - bv)",
+    "    } else {",
+    "      acc = acc + (bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "// Negative 3: inverted polarity (computes -|a-b| instead of |a-b|), must NOT match.",
+    "fn neg_inverted_polarity(av: Int, bv: Int) -> Int / Mut {",
+    "  if av > bv { bv - av } else { av - bv }",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let a = MutList[Int].new()",
+    "  let b = MutList[Int].new()",
+    "  a.push(10); b.push(3)",
+    "  a.push(2); b.push(9)",
+    "  a.push(5); b.push(5)",
+    "  let r1 = k_cond_gt(a, b, 3)",
+    "  let r2 = k_cond_ge(a, b, 3)",
+    "  let r3 = k_cond_lt(a, b, 3)",
+    "  let r4 = k_cond_le(a, b, 3)",
+    "  let r5 = pure_cond_loop([10, 2, 5], [3, 9, 5])",
+    "  let r6 = neg_acc_aliased_arm(a, b, 3)",
+    "  let r7 = neg_checked_add_tail(a, b, 3)",
+    "  let r8 = neg_inverted_polarity(10, 3)",
+    "  r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8",
+    "}"
+  ].join("\n")
+
+  let unopt = ir_source.lower("w74_meta.keel", src)?
+  let (opt_v, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  let (opt_v2, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if iv.digest(opt_v) != iv.digest(opt_v2) {
+    return .Err("Tier A optimizer is non-deterministic")
+  }
+
+  let e1 = (await w74_eval_str(unopt))?
+  let e2 = (await w74_eval_str(opt_v))?
+  if e1 != e2 {
+    return .Err("Tier A eval parity mismatch: unopt=${e1} vs opt=${e2}")
+  }
+
+  let pem = emit_meta.analyze_program(opt_v)
+  let pos_fns = ["k_cond_gt", "k_cond_ge", "k_cond_lt", "k_cond_le", "pure_cond_loop"]
+  let mut pi = 0
+  while pi < pos_fns.len {
+    let fname = pos_fns[pi]
+    match pem.pem_funcs.get(fname) {
+      .Some(fm) if fm.fem_diamonds.len == 1 => unit,
+      _ => return .Err("expected 1 CheckedAbsDiffDiamond in ${fname}")
+    }
+    pi = pi + 1
+  }
+  let neg_fns = ["neg_acc_aliased_arm", "neg_checked_add_tail", "neg_inverted_polarity"]
+  let mut ni = 0
+  while ni < neg_fns.len {
+    let fname = neg_fns[ni]
+    match pem.pem_funcs.get(fname) {
+      .None => unit,
+      .Some(fm) => return .Err("negative guard violated: ${fname} matched ${fm.fem_diamonds.len} diamonds")
+    }
+    ni = ni + 1
+  }
+
+  // Verify LLVM IR invariants (both default and opt_ro=true modes):
+  // - emits plain wrapping `sub i64 %icad.hi.` (NEVER `sub nsw`)
+  // - emits `icmp slt i64 %icad.diff.` overflow test
+  // - emits `%icad.sp.` span select in cold trap
+  // - eliminates `@llvm.ssub.with.overflow.i64` from `k_cond_gt`
+  let ll_std = lemit.emit_program(labi.native64(), opt_v)
+  let ll_ro = lemit.emit_program_with_root_and_reuse(labi.native64(), opt_v, "", true)
+  [ll_std, ll_ro].for_each(ll => {
+    let f_gt = w74_fn_slice(ll, "k_cond_gt")
+    if !w74_has_sub(f_gt, "; keel.ifconv_checked_abs_diff cmp=>") ||
+       !w74_has_sub(f_gt, " = sub i64 %icad.hi.") ||
+       w74_has_sub(f_gt, "sub nsw i64 %icad.hi.") ||
+       !w74_has_sub(f_gt, " = icmp slt i64 %icad.diff.") ||
+       !w74_has_sub(f_gt, " = select i1 ") ||
+       !w74_has_sub(f_gt, "%icad.sp.") ||
+       w74_has_sub(f_gt, "@llvm.ssub.with.overflow.i64") {
+      panic("LLVM ifconv invariant failed for k_cond_gt:\n${f_gt}")
+    }
+  })
+  .Ok(unit)
+}
+
+fn w74_abs_gt(a: Int, b: Int) -> Int / Mut {
+  if a > b {
+    a - b
+  } else {
+    b - a
+  }
+}
+
+fn w74_abs_ge(a: Int, b: Int) -> Int / Mut {
+  if a >= b {
+    a - b
+  } else {
+    b - a
+  }
+}
+
+fn w74_abs_lt(a: Int, b: Int) -> Int / Mut {
+  if a < b {
+    b - a
+  } else {
+    a - b
+  }
+}
+
+fn w74_abs_le(a: Int, b: Int) -> Int / Mut {
+  if a <= b {
+    b - a
+  } else {
+    a - b
+  }
+}
+
+fn w74_abs_loop(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    let av = a[i]
+    let bv = b[i]
+    if av > bv {
+      acc = acc.wrapping_add(av - bv)
+    } else {
+      acc = acc.wrapping_add(bv - av)
+    }
+    i = i + 1
+  }
+  acc
+}
+
+pub fn test_w74_int64_min_max_runtime_and_edge_cases() -> Result[Unit, String] / Mut {
+  let imin = -9223372036854775807 - 1
+  let imax = 9223372036854775807
+
+  // Non-trapping edge cases across all 4 predicates.
+  let ok_cases: List[(Int, Int, Int)] = [
+    (imin, imin, 0),
+    (imax, imax, 0),
+    (0, 0, 0),
+    (imax, 0, imax),
+    (0, imax, imax),
+    (-1, imin, imax),
+    (imin, -1, imax),
+    (10, -5, 15),
+    (-5, 10, 15),
+    (-10, -3, 7),
+    (-3, -10, 7)
+  ]
+  let mut i = 0
+  while i < ok_cases.len {
+    let (a, b, want) = ok_cases[i]
+    if w74_abs_gt(a, b) != want { return .Err("w74_abs_gt(${a}, ${b}) != ${want}") }
+    if w74_abs_ge(a, b) != want { return .Err("w74_abs_ge(${a}, ${b}) != ${want}") }
+    if w74_abs_lt(a, b) != want { return .Err("w74_abs_lt(${a}, ${b}) != ${want}") }
+    if w74_abs_le(a, b) != want { return .Err("w74_abs_le(${a}, ${b}) != ${want}") }
+    let la = MutList[Int].new(); la.push(a)
+    let lb = MutList[Int].new(); lb.push(b)
+    if w74_abs_loop(la, lb, 1) != want { return .Err("w74_abs_loop(${a}, ${b}) != ${want}") }
+    i = i + 1
+  }
+
+  // Trapping overflow edge cases across all 4 predicates and the MutList loop.
+  let trap_cases: List[(Int, Int)] = [
+    (0, imin),
+    (imin, 0),
+    (1, imin),
+    (imin, 1),
+    (imax, imin),
+    (imin, imax)
+  ]
+  let mut ti = 0
+  while ti < trap_cases.len {
+    let (a, b) = trap_cases[ti]
+    match recover { w74_abs_gt(a, b) } {
+      .Ok(v) => return .Err("expected overflow trap for w74_abs_gt(${a}, ${b}), got ${v}"),
+      .Err(f) => if !w74_has_sub(f.primary, "overflow") { return .Err("unexpected panic: ${f.primary}") }
+    }
+    match recover { w74_abs_ge(a, b) } {
+      .Ok(v) => return .Err("expected overflow trap for w74_abs_ge(${a}, ${b}), got ${v}"),
+      .Err(f) => if !w74_has_sub(f.primary, "overflow") { return .Err("unexpected panic: ${f.primary}") }
+    }
+    match recover { w74_abs_lt(a, b) } {
+      .Ok(v) => return .Err("expected overflow trap for w74_abs_lt(${a}, ${b}), got ${v}"),
+      .Err(f) => if !w74_has_sub(f.primary, "overflow") { return .Err("unexpected panic: ${f.primary}") }
+    }
+    match recover { w74_abs_le(a, b) } {
+      .Ok(v) => return .Err("expected overflow trap for w74_abs_le(${a}, ${b}), got ${v}"),
+      .Err(f) => if !w74_has_sub(f.primary, "overflow") { return .Err("unexpected panic: ${f.primary}") }
+    }
+    let la = MutList[Int].new(); la.push(a)
+    let lb = MutList[Int].new(); lb.push(b)
+    match recover { w74_abs_loop(la, lb, 1) } {
+      .Ok(v) => return .Err("expected overflow trap for w74_abs_loop(${a}, ${b}), got ${v}"),
+      .Err(f) => if !w74_has_sub(f.primary, "overflow") { return .Err("unexpected loop panic: ${f.primary}") }
+    }
+    ti = ti + 1
+  }
+  .Ok(unit)
+}
+
+pub fn test_w74_exact_span_diagnostics_monolithic_and_split() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Put `then` subtraction on line 9 and `else` subtraction on line 11 (for `>`),
+  // and for `<`: `then` subtraction on line 18, `else` subtraction on line 20.
+  let body_lines: List[String] = [
+    "fn run_gt(a: Int, b: Int) -> Int / Mut {",            // line 1
+    "  let xs = MutList[Int].new()",                       // line 2
+    "  let ys = MutList[Int].new()",                       // line 3
+    "  xs.push(a); ys.push(b)",                            // line 4
+    "  let mut i = 0; let mut acc = 0",                    // line 5
+    "  while i < 1 {",                                     // line 6
+    "    let av = xs[i]; let bv = ys[i]",                  // line 7
+    "    if av > bv {",                                    // line 8
+    "      acc = acc.wrapping_add(av - bv)",               // line 9  (span_then for >)
+    "    } else {",                                        // line 10
+    "      acc = acc.wrapping_add(bv - av)",               // line 11 (span_else for >)
+    "    }",                                               // line 12
+    "    i = i + 1",                                       // line 13
+    "  }",                                                 // line 14
+    "  acc",                                               // line 15
+    "}",                                                   // line 16
+    "fn run_lt(a: Int, b: Int) -> Int / Mut {",            // line 17
+    "  if a < b {",                                        // line 18
+    "    b - a",                                           // line 19 (span_then for <)
+    "  } else {",                                          // line 20
+    "    a - b",                                           // line 21 (span_else for <)
+    "  }",                                                 // line 22
+    "}"                                                    // line 23
+  ]
+  let base_src = body_lines.join("\n")
+  let rt_dir = lc.default_runtime_dir()?
+  let cases: List[(String, String, Int)] = [
+    ("gt_then_0_min", "fn main() -> Int / Mut { run_gt(0, -9223372036854775807 - 1) }", 9),
+    ("gt_else_min_0", "fn main() -> Int / Mut { run_gt(-9223372036854775807 - 1, 0) }", 11),
+    ("gt_then_max_min", "fn main() -> Int / Mut { run_gt(9223372036854775807, -9223372036854775807 - 1) }", 9),
+    ("lt_then_min_0", "fn main() -> Int / Mut { run_lt(-9223372036854775807 - 1, 0) }", 19),
+    ("lt_else_0_min", "fn main() -> Int / Mut { run_lt(0, -9223372036854775807 - 1) }", 21)
+  ]
+
+  // 1. Verify monolithic native JSON + ir_eval exact line-number parity on every trap arm!
+  let mut ci = 0
+  while ci < cases.len {
+    let (label, entry_fn, want_line) = cases[ci]
+    let full_src = "${base_src}\n${entry_fn}\n"
+    let raw_v = ir_source.lower("span_${label}.keel", full_src)?
+    let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+    let eval_out = await ir_eval.eval_program(opt_v)
+    match eval_out.result {
+      .Ok(v) => return .Err("${label}: expected ir_eval panic, got ${ev.show_value(v)}"),
+      .Err(f) => {
+        if !w74_has_sub(f.primary, "overflow") || f.at.line != want_line {
+          return .Err("${label}: ir_eval expected overflow at line ${want_line}, got ${f.primary} at line ${f.at.line}")
+        }
+      }
+    }
+    let nat_json = lc.run_native_json(.None, .None, .None, [], .None, rt_dir, opt_v)?
+    let want_frag = "\"line\":${want_line},"
+    if !w74_has_sub(nat_json, "\"status\":\"panic\"") ||
+       !w74_has_sub(nat_json, "integer overflow") ||
+       !w74_has_sub(nat_json, want_frag) {
+      return .Err("${label}: monolithic native JSON missing exact ${want_frag}: ${nat_json}")
+    }
+    ci = ci + 1
+  }
+
+  // 2. Verify split-unit `build_project_graph_with_reuse` (with `ro_mode=true`!) preserves exact span_then vs span_else!
+  let dir = w74_make_temp_dir("split_span")?
+  let ws = path.join(dir, "app")
+  let src_dir = path.join(ws, "src")
+  io.create_dir(ws)?
+  io.create_dir(src_dir)?
+  io.write_file(path.join(ws, "keel.toml"), "[package]\nname = \"w74_span_app\"\nversion = \"0.1.0\"\n")?
+  let split_code = [
+    "package w74_span_app version \"0.1.0\"",              // line 1
+    "module main",                                         // line 2
+    "fn run_gt(a: Int, b: Int) -> Int / Mut {",            // line 3
+    "  let xs = MutList[Int].new()",                       // line 4
+    "  let ys = MutList[Int].new()",                       // line 5
+    "  xs.push(a); ys.push(b)",                            // line 6
+    "  let mut i = 0; let mut acc = 0",                    // line 7
+    "  while i < 1 {",                                     // line 8
+    "    let av = xs[i]; let bv = ys[i]",                  // line 9
+    "    if av > bv {",                                    // line 10
+    "      acc = acc.wrapping_add(av - bv)",               // line 11 (span_then)
+    "    } else {",                                        // line 12
+    "      acc = acc.wrapping_add(bv - av)",               // line 13 (span_else)
+    "    }",                                               // line 14
+    "    i = i + 1",                                       // line 15
+    "  }",                                                 // line 16
+    "  acc",                                               // line 17
+    "}",                                                   // line 18
+    "pub fn main(args: List[String]) -> Int / Mut {",      // line 19
+    "  let imin = -9223372036854775807 - 1",               // line 20
+    "  let mode = match args.get(0) { .Some(s) => s, .None => \"ok\" }", // line 21
+    "  if mode == \"then\" { run_gt(0, imin) }",           // line 22
+    "  else if mode == \"else\" { run_gt(imin, 0) }",      // line 23
+    "  else { run_gt(imin, imin) }",                       // line 24
+    "}"                                                    // line 25
+  ].join("\n")
+  io.write_file(path.join(src_dir, "main.keel"), split_code)?
+  let g = match graph.load_project_with(ws, .RootEntry, .None, .None) {
+    .Ok(gr) => gr,
+    .Err(d) => { bc.remove_tree(dir); return .Err("load_project_with failed: ${d.message}") }
+  }
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "w74_span_app${suffix}")
+  let bres = ibuild.build_project_graph_with_reuse(
+    .CacheDisabled, false, .None, .Some("-O2"), .Some(true), false, false, false, .ArchHost, rt_dir, exe, g
+  )
+  match bres {
+    .Err(e) => { bc.remove_tree(dir); return .Err("split build failed: ${e}") },
+    .Ok(_) => unit
+  }
+  let (_, out_then_b, _) = lc.run_executable_json(exe, true, .None, ["then"], .None)?
+  let out_then = out_then_b.to_string()?
+  let (_, out_else_b, _) = lc.run_executable_json(exe, true, .None, ["else"], .None)?
+  let out_else = out_else_b.to_string()?
+  let (rc_ok, out_ok_b, _) = lc.run_executable_json(exe, true, .None, ["ok"], .None)?
+  let out_ok = out_ok_b.to_string()?
+  bc.remove_tree(dir)
+  if !w74_has_sub(out_then, "\"line\":11,") || !w74_has_sub(out_then, "integer overflow") {
+    return .Err("split-unit then trap expected line 11, got: ${out_then}")
+  }
+  if !w74_has_sub(out_else, "\"line\":13,") || !w74_has_sub(out_else, "integer overflow") {
+    return .Err("split-unit else trap expected line 13, got: ${out_else}")
+  }
+  if rc_ok != 0 || !w74_has_sub(out_ok, "\"status\":\"ok\"") || !w74_has_sub(out_ok, "\"value\":\"0\"") {
+    return .Err("split-unit (MIN, MIN) expected ok/0, got rc=${rc_ok}: ${out_ok}")
+  }
+  .Ok(unit)
+}

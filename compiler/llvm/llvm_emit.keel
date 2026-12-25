@@ -13,6 +13,7 @@ import module llvm.llvm_reuse as reuse
 import module llvm.llvm_inline as inl
 import module llvm.llvm_const_tbl as ctbl
 import module llvm.llvm_fast_mut as fmut
+import module llvm.llvm_ifconv as ifconv
 
 fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
   let mut n = initial
@@ -1730,9 +1731,10 @@ fn emit_unbox_edge(e: Emitter, regs: MutMap[Int, String], edge: ir.Edge) -> Unit
   }
 }
 
-fn emit_unbox_term(e: Emitter, f: ir.Func, regs: MutMap[Int, String], term: ir.Terminator) -> Unit / Mut = match term {
+fn emit_unbox_term(e: Emitter, f: ir.Func, ic: ifconv.IfConvPlan, regs: MutMap[Int, String], term: ir.Terminator) -> Unit / Mut = match term {
   .Goto(edge) => emit_unbox_edge(e, regs, edge),
   .Branch(v, yes, no) => {
+    if ifconv.try_emit_branch(e.inl, ic, regs, e.cur_block) { return unit }
     let cond = unbox_read(e, regs, v, .TBool)
     let k = fresh(e)
     e.body.push("  br i1 ${cond}, label %ubr_yes.${k}, label %ubr_no.${k}\nubr_yes.${k}:\n")
@@ -1977,7 +1979,7 @@ fn try_emit_push_byte_batch(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan,
   last_end
 }
 
-fn emit_unbox_block(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan,
+fn emit_unbox_block(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifconv.IfConvPlan,
                     bail_edges: MutList[(String, String)], bi: Int, label: String) -> Unit / Mut {
   let b = f.blocks[bi]
   e.cur_block = b.label
@@ -1996,7 +1998,7 @@ fn emit_unbox_block(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan,
     emit_unbox_instr(e, plan, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
     ii = ii + 1
   }
-  emit_unbox_term(e, f, regs, b.term)
+  emit_unbox_term(e, f, ic, regs, b.term)
 }
 
 fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: BlockInfo) -> Unit / Mut {
@@ -2014,6 +2016,7 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   })
   e.body.push("  br label %ubb_${f.entry}\n")
   let guards = inl.loop_guards(e.inl, f, plan)
+  let ic = ifconv.plan_func(f)
   let indices = Map[Int, Int].build { m =>
     let mut i = 0
     while i < f.blocks.len {
@@ -2025,6 +2028,7 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
   let mut bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
+    if ifconv.is_absorbed(ic, b.label) { bi = bi + 1; continue }
     match guards.get(b.label) {
       .Some(g) => {
         // All incoming edges enter the guard. The cloned backedge alone
@@ -2032,18 +2036,18 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
         e.body.push("ubb_${b.label}:\n")
         let g2 = inl.guard_header(e.inl, g)
         e.inl.fast_loop = .Some(g2)
-        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.head.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, bail_edges, bi, "lg.head.${g2.header}")
         match g2.merge {
           .Some(ml) => {
             let ai = match indices.get(ml.and_block) { .Some(n) => n, .None => panic("missing merge and block") }
-            emit_unbox_block(e, f, plan, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
+            emit_unbox_block(e, f, plan, ic, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
             let ji = match indices.get(ml.join_block) { .Some(n) => n, .None => panic("missing merge join block") }
-            emit_unbox_block(e, f, plan, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
+            emit_unbox_block(e, f, plan, ic, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
             let mut mi = 0
             while mi < ml.body_blocks.len {
               let bl = ml.body_blocks[mi]
               let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing merge body block") }
-              emit_unbox_block(e, f, plan, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+              emit_unbox_block(e, f, plan, ic, bail_edges, idx, "lg.b.${g2.header}.${bl}")
               mi = mi + 1
             }
           },
@@ -2051,21 +2055,21 @@ fn emit_unbox_blocks(e: Emitter, f: ir.Func, plan: unbox.UnboxPlan, entry: Block
             let mut ri = 0
             while ri < g2.region_list.len {
               let bl = g2.region_list[ri]
-              if bl != g2.header {
+              if bl != g2.header && !ifconv.is_absorbed(ic, bl) {
                 let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing ro loop block") }
-                emit_unbox_block(e, f, plan, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+                emit_unbox_block(e, f, plan, ic, bail_edges, idx, "lg.b.${g2.header}.${bl}")
               }
               ri = ri + 1
             }
           } else {
             let body_idx = match indices.get(g2.body) { .Some(n) => n, .None => panic("missing loop body") }
-            emit_unbox_block(e, f, plan, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
+            emit_unbox_block(e, f, plan, ic, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
           }
         }
         e.inl.fast_loop = .None
-        emit_unbox_block(e, f, plan, bail_edges, bi, "lg.checked.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, bail_edges, bi, "lg.checked.${g2.header}")
       },
-      .None => emit_unbox_block(e, f, plan, bail_edges, bi, "ubb_${b.label}")
+      .None => emit_unbox_block(e, f, plan, ic, bail_edges, bi, "ubb_${b.label}")
     }
     bi = bi + 1
   }
@@ -2154,7 +2158,10 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
   let entry = match blks.get(f.entry) { .Some(b) => b, .None => panic("missing entry block in ${f.name}") }
   let rspans: Option[MutMap[(String, Int, Int, Int, Int), Int]] = match resolver {
     .None => .None,
-    .Some(r) => .Some(r.spans)
+    .Some(r) => {
+      collect_func_spans_with_fast(f, ctfe_reachable, has_dbg, fast_fns, r.spans)
+      .Some(r.spans)
+    }
   }
 
   let unbox_sym = "keel_unbox_${id}"

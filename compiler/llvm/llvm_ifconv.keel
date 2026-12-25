@@ -1,0 +1,134 @@
+package keel_compiler version "1.4.0"
+module llvm.llvm_ifconv
+
+import module ir.ir
+import module ir.ir_emit_meta as em
+import module llvm.llvm_meta as meta
+import module llvm.llvm_unbox as unbox
+import module llvm.llvm_inline as inl
+
+// Branchless checked-abs-diff lowering for sealed CheckedAbsDiffDiamond metadata.
+// Emits plain wrapping `sub i64 %hi, %lo` (NEVER `sub nsw`) + `icmp slt i64 %diff, 0`
+// so signed overflow is exact across the entire Int64 domain including INT64_MIN/MAX,
+// with a cold trap block selecting exact source span (span_then vs span_else).
+
+pub record IfConvPlan(
+  ic_meta: em.FuncEmitMeta,
+  ic_join_params: Map[Int, List[(Int, ir.IrTy)]]
+)
+
+pub fn plan_func(f: ir.Func) -> IfConvPlan / Mut {
+  let fm = em.analyze_func(f)
+  let jp = Map[Int, List[(Int, ir.IrTy)]].build { out =>
+    f.blocks.for_each(b => ignore(out.insert(b.label, b.params)))
+  }
+  IfConvPlan(fm, jp)
+}
+
+pub fn is_absorbed(p: IfConvPlan, label: Int) -> Bool / {} =
+  p.ic_meta.fem_absorbed_blocks.contains(label)
+
+pub fn try_emit_branch(c: inl.InlineState, p: IfConvPlan,
+                       regs: MutMap[Int, String], block_label: Int) -> Bool / Mut {
+  let d = match p.ic_meta.fem_diamonds.get(block_label) {
+    .Some(v) => v,
+    .None => return false
+  }
+  let dst = match p.ic_join_params.get(d.join_bb) {
+    .Some(ps) => ps,
+    .None => panic("missing join params in llvm_ifconv")
+  }
+  let cond = inl.unbox_read(c, regs, d.cond_slot, .TBool)
+  let lhs = inl.unbox_read(c, regs, d.lhs_slot, .TInt)
+  let rhs = inl.unbox_read(c, regs, d.rhs_slot, .TInt)
+  let k = inl.fresh(c)
+  let tick_off = (c.cfg.ptr_bits / 8) * 2
+  let tbaa7 = if c.use_tbaa { ", !tbaa !7" } else { "" }
+
+  c.body.push("  ; keel.ifconv_checked_abs_diff cmp=${d.cmp_op}\n")
+  c.body.push("  %icad.hi.${k} = select i1 ${cond}, i64 ${lhs}, i64 ${rhs}\n")
+  c.body.push("  %icad.lo.${k} = select i1 ${cond}, i64 ${rhs}, i64 ${lhs}\n")
+  c.body.push("  %icad.diff.${k} = sub i64 %icad.hi.${k}, %icad.lo.${k}\n")
+  c.body.push("  %icad.ovf.${k} = icmp slt i64 %icad.diff.${k}, 0\n")
+  c.body.push("  br i1 %icad.ovf.${k}, label %icad.trap.${k}, label %icad.cont.${k}\n")
+
+  // Cold trap path: zero hot-path overhead, preserves exact span_then / span_else.
+  c.body.push("icad.trap.${k}:\n")
+  inl.box_scalar_to_slot(c, d.lhs_slot, .TInt, lhs)
+  if d.rhs_slot != d.lhs_slot {
+    inl.box_scalar_to_slot(c, d.rhs_slot, .TInt, rhs)
+  }
+  let sp_t = inl.span_operand(c, d.span_then)
+  let sp_e = inl.span_operand(c, d.span_else)
+  let sub_sym = meta.intern_string(c.m, "-")
+  c.body.push("  %icad.sp.${k} = select i1 ${cond}, i32 ${sp_t}, i32 ${sp_e}\n")
+  c.body.push("  %icad.a0.${k} = select i1 ${cond}, i32 ${d.lhs_slot}, i32 ${d.rhs_slot}\n")
+  c.body.push("  %icad.a1.${k} = select i1 ${cond}, i32 ${d.rhs_slot}, i32 ${d.lhs_slot}\n")
+  c.body.push("  %icad.dst.${k} = select i1 ${cond}, i32 ${d.then_dst}, i32 ${d.else_dst}\n")
+  c.body.push("  %icad.tkp.${k} = getelementptr inbounds i8, ptr %rt, i32 ${tick_off}\n")
+  c.body.push("  %icad.tkf.${k} = load i8, ptr %icad.tkp.${k}, align 1\n")
+  c.body.push("  %icad.tkg.${k} = icmp ne i8 %icad.tkf.${k}, 0\n")
+  c.body.push("  br i1 %icad.tkg.${k}, label %icad.tks.${k}, label %icad.call.${k}\n")
+  c.body.push("icad.tks.${k}:\n")
+  c.body.push("  %icad.tkrc.${k} = call i32 @keel_rt_tick(ptr %rt, ptr %frame, i32 %icad.sp.${k}) cold\n")
+  c.body.push("  %icad.tkok.${k} = icmp eq i32 %icad.tkrc.${k}, 0\n")
+  c.body.push("  br i1 %icad.tkok.${k}, label %icad.call.${k}, label %icad.tkb.${k}\n")
+  c.body.push("icad.tkb.${k}:\n")
+  c.body.push("  ret i32 %icad.tkrc.${k}\n")
+  c.body.push("icad.call.${k}:\n")
+  c.body.push("  %icad.prc.${k} = call i32 @keel_rt_binary(ptr %rt, ptr %frame, i32 %icad.dst.${k}, ptr ${sub_sym}, i32 %icad.a0.${k}, i32 %icad.a1.${k}, i32 %icad.sp.${k}, i32 -1) cold\n")
+  c.body.push("  ret i32 %icad.prc.${k}\n")
+
+  // Continuation block: parallel copy join params and jump to resolved join label.
+  c.body.push("icad.cont.${k}:\n")
+  let svals = List[String].build { out =>
+    let mut i = 0
+    while i < dst.len {
+      let (dslot, dty) = dst[i]
+      if i == d.join_diff_idx {
+        out.push("%icad.diff.${k}")
+      } else {
+        let at = d.then_edge_args[i]
+        let ae = d.else_edge_args[i]
+        if at == ae {
+          if at == dslot {
+            out.push("")
+          } else if unbox.is_fast_scalar(dty) {
+            out.push(inl.unbox_read(c, regs, at, dty))
+          } else {
+            c.body.push("  %icad.es.${k}.${i} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${at}\n")
+            c.body.push("  %icad.ev.${k}.${i} = load %KeelVal, ptr %icad.es.${k}.${i}, align 8${tbaa7}\n")
+            out.push("%icad.ev.${k}.${i}")
+          }
+        } else {
+          let vt = inl.unbox_read(c, regs, at, dty)
+          let ve = inl.unbox_read(c, regs, ae, dty)
+          let lty = unbox.llvm_ty(dty)
+          c.body.push("  %icad.sel.${k}.${i} = select i1 ${cond}, ${lty} ${vt}, ${lty} ${ve}\n")
+          out.push("%icad.sel.${k}.${i}")
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut j = 0
+  while j < dst.len {
+    let (dslot, dty) = dst[j]
+    let v = svals[j]
+    if v != "" {
+      if unbox.is_fast_scalar(dty) {
+        c.body.push("  store ${unbox.llvm_ty(dty)} ${v}, ptr %us.${dslot}, align ${unbox.llvm_align(dty)}\n")
+      } else {
+        c.body.push("  %icad.ed.${k}.${j} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dslot}\n")
+        c.body.push("  store %KeelVal ${v}, ptr %icad.ed.${k}.${j}, align 8${tbaa7}\n")
+      }
+    }
+    j = j + 1
+  }
+  match c.fast_loop {
+    .Some(g) if d.join_bb == g.header => c.body.push("  br label %lg.head.${g.header}\n"),
+    .Some(g) if g.region_blocks.contains(d.join_bb) => c.body.push("  br label %lg.b.${g.header}.${d.join_bb}\n"),
+    _ => c.body.push("  br label %ubb_${d.join_bb}\n")
+  }
+  true
+}

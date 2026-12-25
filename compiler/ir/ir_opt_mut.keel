@@ -861,6 +861,321 @@ fn dce_mut(f: ir.Func, schemas: List[(String, ir.Schema)], devirt_closures: MutS
   f.copy(blocks = bs)
 }
 
+fn is_total_sink_int_op(op: ir.Opcode) -> Bool / {} = match op {
+  .IntOp(s) => s == "wrapping_add" || s == "wrapping_sub" || s == "wrapping_mul",
+  .Binary(s) => s == "&" || s == "|" || s == "^",
+  _ => false
+}
+
+fn read_only_no_write(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true, .Unary(_) => true, .Binary(_) => true, .IntOp(_) => true,
+  .CellGet => true, .TupleGet(_) => true, .TagIs(_) => true, .Payload(_) => true,
+  .FieldGet(_) => true, .Index => true,
+  .StringOp(s) => s == "len" || s == "byte_len" || s == "byte_at",
+  .SimdOp(s) => !is_simd_barrier(s),
+  _ => false
+}
+
+fn bump_count(m: MutMap[Int, Int], k: Int) -> Unit / Mut {
+  let n = match m.get(k) { .Some(v) => v + 1, .None => 1 }
+  ignore(m.insert(k, n))
+}
+
+fn count_uses(bs: List[ir.Block]) -> MutMap[Int, Int] / Mut {
+  let uses = MutMap[Int, Int].new()
+  bs.for_each(b => {
+    b.code.for_each(i => i.args.for_each(x => bump_count(uses, x)))
+    edges(b.term).for_each(e => e.args.for_each(x => bump_count(uses, x)))
+    match b.term {
+      .Branch(c, _, _) => bump_count(uses, c),
+      .SwitchTag(x, _, _) => bump_count(uses, x),
+      .Return(x) => bump_count(uses, x),
+      .TailSelf(xs) => xs.for_each(x => bump_count(uses, x)),
+      .Goto(_) => unit, .Unreachable => unit
+    }
+  })
+  uses
+}
+
+fn count_incoming_edges(entry: Int, bs: List[ir.Block]) -> MutMap[Int, Int] / Mut {
+  let inc = MutMap[Int, Int].new()
+  bs.for_each(b => {
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => bump_count(inc, h), _ => unit })
+    edges(b.term).for_each(e => bump_count(inc, e.label))
+    match b.term { .TailSelf(_) => bump_count(inc, entry), _ => unit }
+  })
+  inc
+}
+
+fn next_ssa_id(f: ir.Func) -> Int / {} {
+  let mut fresh = 0
+  f.blocks.for_each(b => {
+    b.params.for_each(p => if p.0 >= fresh { fresh = p.0 + 1 })
+    b.code.for_each(i => if i.dst >= fresh { fresh = i.dst + 1 })
+  })
+  fresh
+}
+
+record CellArmTail(
+  cell: Int, op: ir.Opcode, get_pos: Int, g_idx: Int, x_arm: Int,
+  get_dst: Int, get_ins: ir.Instr, op_ins: ir.Instr, set_ins: ir.Instr
+)
+
+fn has_count(m: MutMap[Int, Int], k: Int, want: Int) -> Bool / {} = match m.get(k) {
+  .Some(v) => v == want,
+  .None => want == 0
+}
+
+fn is_ty_int(types: MutMap[Int, ir.IrTy], id: Int) -> Bool / {} = match types.get(id) {
+  .Some(.TInt) => true,
+  _ => false
+}
+
+fn is_ty_int_cell(types: MutMap[Int, ir.IrTy], id: Int) -> Bool / {} = match types.get(id) {
+  .Some(.TCell(.TInt)) => true,
+  _ => false
+}
+
+fn match_cell_arm_tail(d: Facts, uses: MutMap[Int, Int], b: ir.Block) -> Option[CellArmTail] / {} {
+  let n = b.code.len
+  if n < 3 { return .None }
+  let set_ins = b.code[n - 1]
+  let op_ins = b.code[n - 2]
+  if set_ins.op != ir.Opcode.CellSet || set_ins.args.len != 2 || set_ins.args[1] != op_ins.dst {
+    return .None
+  }
+  if !has_count(uses, set_ins.dst, 0) { return .None }
+  if !is_total_sink_int_op(op_ins.op) || op_ins.ty != ir.IrTy.TInt || op_ins.args.len != 2 ||
+     op_ins.args[0] == op_ins.args[1] || !has_count(uses, op_ins.dst, 1) {
+    return .None
+  }
+  let cell = set_ins.args[0]
+  if !is_ty_int_cell(d.types, cell) { return .None }
+  let a0 = op_ins.args[0]
+  let a1 = op_ins.args[1]
+  let mut k = n - 3
+  while k >= 0 {
+    let cur = b.code[k]
+    if cur.op == ir.Opcode.CellGet && cur.args.len == 1 && cur.args[0] == cell &&
+       cur.ty == ir.IrTy.TInt && (cur.dst == a0 || cur.dst == a1) {
+      if !has_count(uses, cur.dst, 1) { return .None }
+      let get_pos = if cur.dst == a0 { 0 } else { 1 }
+      let x_arm = if get_pos == 0 { a1 } else { a0 }
+      if !is_ty_int(d.types, x_arm) { return .None }
+      return .Some(CellArmTail(cell, op_ins.op, get_pos, k, x_arm, cur.dst, cur, op_ins, set_ins))
+    }
+    if !read_only_no_write(cur.op) { return .None }
+    k = k - 1
+  }
+  .None
+}
+
+fn strip_cell_tail(code: List[ir.Instr], g_idx: Int) -> List[ir.Instr] / {} = List[ir.Instr].build { out =>
+  let stop = code.len - 2
+  let mut i = 0
+  while i < stop {
+    if i != g_idx { out.push(code[i]) }
+    i = i + 1
+  }
+}
+
+fn sink_diamond_tails(schemas: List[(String, ir.Schema)], f: ir.Func, st: MutList[MutStats]) -> ir.Func / Mut {
+  let g = analyze_cfg(f)
+  let d = build_facts(schemas, f.entry, f.blocks)
+  let uses = count_uses(f.blocks)
+  let inc = count_incoming_edges(f.entry, f.blocks)
+  let def_blk = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(def_blk.insert(p.0, b.label)))
+    b.code.for_each(i => ignore(def_blk.insert(i.dst, b.label)))
+  })
+  let mut fresh = next_ssa_id(f)
+  let touched = MutSet[Int].new()
+  let mut changed = false
+  let mut oi = 0
+  while oi < g.order.len {
+    let hid = g.order[oi]
+    oi = oi + 1
+    if touched.contains(hid) { continue }
+    let hb = need(g.blocks.get(hid))
+    let (bb_t, bb_e) = match hb.term {
+      .Branch(_, et, ee) => (et.label, ee.label),
+      _ => continue
+    }
+    if bb_t == bb_e || bb_t == hid || bb_e == hid || bb_t == f.entry || bb_e == f.entry ||
+       g.handlers.contains(bb_t) || g.handlers.contains(bb_e) ||
+       touched.contains(bb_t) || touched.contains(bb_e) ||
+       !has_count(inc, bb_t, 1) || !has_count(inc, bb_e, 1) {
+      continue
+    }
+    let tb = need(g.blocks.get(bb_t))
+    let eb = need(g.blocks.get(bb_e))
+    let (jt, je) = match (tb.term, eb.term) {
+      (.Goto(a), .Goto(b)) if a.label == b.label => (a, b),
+      _ => continue
+    }
+    let bb_j = jt.label
+    if bb_j == f.entry || bb_j == hid || bb_j == bb_t || bb_j == bb_e ||
+       g.handlers.contains(bb_j) || touched.contains(bb_j) || !has_count(inc, bb_j, 2) {
+      continue
+    }
+    let jb = need(g.blocks.get(bb_j))
+    if jt.args.len != jb.params.len || je.args.len != jb.params.len { continue }
+    let (tt, te) = match (match_cell_arm_tail(d, uses, tb), match_cell_arm_tail(d, uses, eb)) {
+      (.Some(a), .Some(b)) => (a, b),
+      _ => continue
+    }
+    if tt.cell != te.cell || tt.op != te.op || tt.get_pos != te.get_pos { continue }
+    let cell_owner = match def_blk.get(tt.cell) { .Some(lbl) => lbl, .None => continue }
+    if cell_owner == bb_t || cell_owner == bb_e || !dominates(g, cell_owner, bb_j) { continue }
+    if tt.x_arm == tt.get_dst || te.x_arm == te.get_dst { continue }
+
+    let p_id = fresh
+    let get_id = fresh + 1
+    let op_id = fresh + 2
+    let set_id = fresh + 3
+    fresh = fresh + 4
+    let op_args = if tt.get_pos == 0 { [get_id, p_id] } else { [p_id, get_id] }
+    let sunk: List[ir.Instr] = [
+      ir.Instr(get_id, .TInt, .CellGet, [tt.cell], tt.get_ins.at),
+      ir.Instr(op_id, .TInt, tt.op, op_args, tt.op_ins.at),
+      ir.Instr(set_id, .TUnit, .CellSet, [tt.cell, op_id], tt.set_ins.at)
+    ]
+    ignore(g.blocks.insert(bb_t, tb.copy(
+      code = strip_cell_tail(tb.code, tt.g_idx),
+      term = .Goto(ir.Edge(bb_j, r.append(jt.args, tt.x_arm)))
+    )))
+    ignore(g.blocks.insert(bb_e, eb.copy(
+      code = strip_cell_tail(eb.code, te.g_idx),
+      term = .Goto(ir.Edge(bb_j, r.append(je.args, te.x_arm)))
+    )))
+    ignore(g.blocks.insert(bb_j, jb.copy(
+      params = r.append(jb.params, (p_id, .TInt)),
+      code = r.concat(sunk, jb.code)
+    )))
+    ignore(touched.insert(hid))
+    ignore(touched.insert(bb_t))
+    ignore(touched.insert(bb_e))
+    ignore(touched.insert(bb_j))
+    st.set(0, st[0].copy(ms_cfg_simplifications = st[0].ms_cfg_simplifications + 1))
+    changed = true
+  }
+  if !changed { f } else { f.copy(blocks = g.order.map(id => need(g.blocks.get(id)))) }
+}
+
+// Pure-function twin: sink identical total Int trailing binop `op(common, x_t|x_e)`
+// across a symmetric diamond into its exclusive 2-predecessor join block.
+pub fn sink_pure_diamond_tails(schemas: List[(String, ir.Schema)], f: ir.Func) -> (ir.Func, Int) / Mut {
+  let g = analyze_cfg(f)
+  let d = build_facts(schemas, f.entry, f.blocks)
+  let uses = count_uses(f.blocks)
+  let inc = count_incoming_edges(f.entry, f.blocks)
+  let def_blk = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(def_blk.insert(p.0, b.label)))
+    b.code.for_each(i => ignore(def_blk.insert(i.dst, b.label)))
+  })
+  let mut fresh = next_ssa_id(f)
+  let touched = MutSet[Int].new()
+  let mut count = 0
+  let mut oi = 0
+  while oi < g.order.len {
+    let hid = g.order[oi]
+    oi = oi + 1
+    if touched.contains(hid) { continue }
+    let hb = need(g.blocks.get(hid))
+    let (bb_t, bb_e) = match hb.term {
+      .Branch(_, et, ee) => (et.label, ee.label),
+      _ => continue
+    }
+    if bb_t == bb_e || bb_t == hid || bb_e == hid || bb_t == f.entry || bb_e == f.entry ||
+       g.handlers.contains(bb_t) || g.handlers.contains(bb_e) ||
+       touched.contains(bb_t) || touched.contains(bb_e) ||
+       !has_count(inc, bb_t, 1) || !has_count(inc, bb_e, 1) {
+      continue
+    }
+    let tb = need(g.blocks.get(bb_t))
+    let eb = need(g.blocks.get(bb_e))
+    if tb.code.len < 1 || eb.code.len < 1 { continue }
+    let (jt, je) = match (tb.term, eb.term) {
+      (.Goto(a), .Goto(b)) if a.label == b.label => (a, b),
+      _ => continue
+    }
+    let bb_j = jt.label
+    if bb_j == f.entry || bb_j == hid || bb_j == bb_t || bb_j == bb_e ||
+       g.handlers.contains(bb_j) || touched.contains(bb_j) || !has_count(inc, bb_j, 2) {
+      continue
+    }
+    let jb = need(g.blocks.get(bb_j))
+    if jt.args.len != jb.params.len || je.args.len != jb.params.len { continue }
+    let op_t = tb.code[tb.code.len - 1]
+    let op_e = eb.code[eb.code.len - 1]
+    if op_t.op != op_e.op || !is_total_sink_int_op(op_t.op) ||
+       op_t.ty != ir.IrTy.TInt || op_e.ty != ir.IrTy.TInt ||
+       op_t.args.len != 2 || op_e.args.len != 2 ||
+       !has_count(uses, op_t.dst, 1) || !has_count(uses, op_e.dst, 1) {
+      continue
+    }
+    let (c_pos, common, x_t, x_e) = if op_t.args[0] == op_e.args[0] {
+      (0, op_t.args[0], op_t.args[1], op_e.args[1])
+    } else if op_t.args[1] == op_e.args[1] {
+      (1, op_t.args[1], op_t.args[0], op_e.args[0])
+    } else {
+      continue
+    }
+    if !is_ty_int(d.types, common) || !is_ty_int(d.types, x_t) || !is_ty_int(d.types, x_e) {
+      continue
+    }
+    let c_owner = match def_blk.get(common) { .Some(lbl) => lbl, .None => continue }
+    if c_owner == bb_t || c_owner == bb_e || !dominates(g, c_owner, bb_j) { continue }
+    let mut p_idx = -1
+    let mut pi = 0
+    while pi < jb.params.len {
+      if jt.args[pi] == op_t.dst && je.args[pi] == op_e.dst && jb.params[pi].1 == ir.IrTy.TInt {
+        p_idx = pi
+        break
+      }
+      pi = pi + 1
+    }
+    if p_idx < 0 { continue }
+    let old_p = jb.params[p_idx].0
+    let p_new = fresh
+    fresh = fresh + 1
+    let new_jt_args = List[Int].build { out =>
+      let mut i = 0
+      while i < jt.args.len { out.push(if i == p_idx { x_t } else { jt.args[i] }); i = i + 1 }
+    }
+    let new_je_args = List[Int].build { out =>
+      let mut i = 0
+      while i < je.args.len { out.push(if i == p_idx { x_e } else { je.args[i] }); i = i + 1 }
+    }
+    let new_j_params = List[(Int, ir.IrTy)].build { out =>
+      let mut i = 0
+      while i < jb.params.len { out.push(if i == p_idx { (p_new, .TInt) } else { jb.params[i] }); i = i + 1 }
+    }
+    let sunk_args = if c_pos == 0 { [common, p_new] } else { [p_new, common] }
+    let sunk_ins = ir.Instr(old_p, .TInt, op_t.op, sunk_args, op_t.at)
+    ignore(g.blocks.insert(bb_t, tb.copy(
+      code = tb.code[0..<tb.code.len - 1],
+      term = .Goto(ir.Edge(bb_j, new_jt_args))
+    )))
+    ignore(g.blocks.insert(bb_e, eb.copy(
+      code = eb.code[0..<eb.code.len - 1],
+      term = .Goto(ir.Edge(bb_j, new_je_args))
+    )))
+    ignore(g.blocks.insert(bb_j, jb.copy(
+      params = new_j_params,
+      code = r.concat([sunk_ins], jb.code)
+    )))
+    ignore(touched.insert(hid))
+    ignore(touched.insert(bb_t))
+    ignore(touched.insert(bb_e))
+    ignore(touched.insert(bb_j))
+    count = count + 1
+  }
+  if count == 0 { (f, 0) } else { (f.copy(blocks = g.order.map(id => need(g.blocks.get(id)))), count) }
+}
+
 pub fn recompute_self_tail(f: ir.Func) -> ir.Func / {} {
   let mut j = 0
   while j < f.blocks.len {
@@ -882,7 +1197,10 @@ pub fn optimize_func(enable_fold: Bool, enable_alg: Bool, enable_proj: Bool,
     if enable_fold || enable_alg || enable_proj || enable_gvn {
       cur = local_forward(enable_fold, enable_alg, enable_proj, enable_gvn, enable_cfg, st, schemas, cur, devirt_closures)
     }
-    if enable_cfg { cur = simplify_cfg(cur, st) }
+    if enable_cfg {
+      cur = simplify_cfg(cur, st)
+      cur = sink_diamond_tails(schemas, cur, st)
+    }
     if enable_dce { cur = dce_mut(cur, schemas, devirt_closures, st) }
     changed = before != st[0]; rounds = rounds + 1
   }
