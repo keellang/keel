@@ -3608,7 +3608,7 @@ def suite_four_backend_opt_differential(keel):
                     return 1
 
                 sub = [
-                    lambda: _run_stdout("eval", [keel, opt_flag, "--no-cache", "--run-eval", "--file", src_path]),
+                    lambda: _run_stdout("eval", [keel, opt_flag, "--no-cache", "--file", src_path]),
                     lambda: _run_stdout("native", [keel, opt_flag, "--no-cache", "--run-native", "--file", src_path]),
                     lambda: _run_stdout("wasm_vm", [keel, opt_flag, "--no-cache", "--run-wasm", "--file", src_path]),
                     _run_v8,
