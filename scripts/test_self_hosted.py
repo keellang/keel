@@ -912,7 +912,8 @@ def suite_keel_tests(keel):
             [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
             cwd=REPO,
             env=make_env({"KEEL_HOME": uhome}),
-            timeout=600,
+            # Temporary headroom until Wave 7.2 removes wave subprocess re-parsing and -O0 dep builds.
+            timeout=900,
             cpu_permits=jobs,
         )
         out = res.stdout.decode("utf-8", "replace")
