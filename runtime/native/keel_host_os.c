@@ -39,6 +39,13 @@ extern char **environ;
      as `keel lsp`). Both are consumed by the host and never enter child env. */
 #define KEEL_HOST_INHERIT_STDIN "KEEL_HOST_INHERIT_STDIN"
 #define KEEL_HOST_INHERIT_STDIO "KEEL_HOST_INHERIT_STDIO"
+#define KEEL_HOST_EXE_STAT "KEEL_HOST_EXE_STAT"
+#define KEEL_HOST_EXE_BLAKE256 "KEEL_HOST_EXE_BLAKE256"
+#define KEEL_HOST_BATCH_RSP "KEEL_HOST_BATCH_RSP"
+#define KEEL_PAR_CLANG "KEEL_PAR_CLANG"
+#define KEEL_PAR_DIR "KEEL_PAR_DIR"
+#define KEEL_PAR_COUNT "KEEL_PAR_COUNT"
+#define KEEL_PAR_JOBS "KEEL_PAR_JOBS"
 
 static bool is_reserved_env_name(const char *s, size_t len) {
     if (len < 8) return false;
@@ -502,9 +509,42 @@ typedef struct {
     int64_t timeout_ms;
     bool inherit_stdin;
     bool inherit_stdio;
+#ifdef _WIN32
+    bool batch_rsp;
+    char *par_clang;
+    char *par_dir;
+    char *par_count;
+    char *par_jobs;
+#endif
     KeelStrBuf output[2];
     int64_t code;
 } Process;
+
+static void free_process_fields(Process *p) {
+    free(p->argv);
+    free(p->cwd);
+#ifdef _WIN32
+    free(p->par_clang);
+    free(p->par_dir);
+    free(p->par_count);
+    free(p->par_jobs);
+#endif
+    free_env(&p->env);
+}
+
+#ifdef _WIN32
+static bool capture_override_str(char **slot, KeelObjString *val) {
+    free(*slot);
+    *slot = NULL;
+    if (!val) return true;
+    char *copy = (char *)malloc(val->len + 1);
+    if (!copy) return false;
+    memcpy(copy, val->data, val->len);
+    copy[val->len] = '\0';
+    *slot = copy;
+    return true;
+}
+#endif
 
 /* All argument slots are live until the OS exchange finishes. No GC allocation
    or callback runs while argv and input borrow their backing storage. */
@@ -563,6 +603,44 @@ static const char *prepare_process(Process *p, KeelFrame *frame, const int32_t *
                 if (p->inherit_stdio) p->inherit_stdin = true;
                 continue;
             }
+            if (key->len == sizeof(KEEL_HOST_BATCH_RSP) - 1 &&
+                !memcmp(key->data, KEEL_HOST_BATCH_RSP, key->len)) {
+                if (!optional_string(pair->items[1], &val)) return "io error";
+#ifdef _WIN32
+                p->batch_rsp = val && val->len == 1 && val->data[0] == '1';
+#endif
+                continue;
+            }
+#ifdef _WIN32
+            if (key->len == sizeof(KEEL_PAR_CLANG) - 1 &&
+                !memcmp(key->data, KEEL_PAR_CLANG, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->par_clang, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_PAR_DIR) - 1 &&
+                !memcmp(key->data, KEEL_PAR_DIR, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->par_dir, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_PAR_COUNT) - 1 &&
+                !memcmp(key->data, KEEL_PAR_COUNT, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->par_count, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+            if (key->len == sizeof(KEEL_PAR_JOBS) - 1 &&
+                !memcmp(key->data, KEEL_PAR_JOBS, key->len)) {
+                if (!optional_string(pair->items[1], &val) ||
+                    !capture_override_str(&p->par_jobs, val)) return "io error";
+                if (!set_env(&p->env, key->data, key->len, val ? val->data : NULL)) return "io error";
+                continue;
+            }
+#endif
             if (!key->len || has_nul_str(key) || strchr(key->data, '=') ||
                 is_reserved_env_name(key->data, key->len)) continue;
             if (!optional_string(pair->items[1], &val) ||
@@ -1072,6 +1150,759 @@ done:
     free(env);
     return error;
 }
+
+static bool is_batch_excluded_env_key(const char *entry) {
+    return _strnicmp(entry, "KEEL_HOST_", 10) == 0 ||
+           _strnicmp(entry, "KEEL_PAR_", 9) == 0;
+}
+
+static void strip_batch_env(Environment *env) {
+    size_t i = 0;
+    while (i < env->len) {
+        if (is_batch_excluded_env_key(env->entries[i])) {
+            free(env->entries[i]);
+            env->entries[i] = env->entries[--env->len];
+            env->entries[env->len] = NULL;
+        } else {
+            i++;
+        }
+    }
+}
+
+static bool parse_strict_nonneg_i32(const char *s, int32_t *out) {
+    if (!s || !*s) return false;
+    uint64_t acc = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        acc = acc * 10u + (uint64_t)(*p - '0');
+        if (acc > (uint64_t)INT32_MAX) return false;
+    }
+    *out = (int32_t)acc;
+    return true;
+}
+
+static char *normalize_batch_dir(const char *raw) {
+    size_t len = strlen(raw);
+    if (len == 0) return NULL;
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return NULL;
+    for (size_t i = 0; i < len; i++) {
+        copy[i] = raw[i] == '/' ? '\\' : raw[i];
+    }
+    copy[len] = '\0';
+    while (len > 1 && copy[len - 1] == '\\' &&
+           !(len == 3 && copy[1] == ':')) {
+        copy[--len] = '\0';
+    }
+    return copy;
+}
+
+static char *format_job_path(const char *dir, int32_t idx, const char *ext) {
+    size_t dlen = strlen(dir);
+    bool need_sep = dlen > 0 && dir[dlen - 1] != '\\';
+    int n = snprintf(NULL, 0, "%s%sjob_%d.%s", dir, need_sep ? "\\" : "", (int)idx, ext);
+    if (n <= 0) return NULL;
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) return NULL;
+    snprintf(buf, (size_t)n + 1, "%s%sjob_%d.%s", dir, need_sep ? "\\" : "", (int)idx, ext);
+    return buf;
+}
+
+static bool write_all_win_file(const wchar_t *path, const char *data, size_t len) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 0x40000000u) chunk = 0x40000000u;
+        DWORD written = 0;
+        if (!WriteFile(h, data + off, (DWORD)chunk, &written, NULL) || written == 0) {
+            ok = false;
+            break;
+        }
+        off += (size_t)written;
+    }
+    if (!CloseHandle(h)) ok = false;
+    return ok;
+}
+
+static bool write_job_rc_win(const char *dir, int32_t idx, DWORD rc) {
+    char *rc_path = format_job_path(dir, idx, "rc");
+    if (!rc_path) return false;
+    wchar_t *rc_wide = to_wide(rc_path);
+    free(rc_path);
+    if (!rc_wide) return false;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%lu\n", (unsigned long)rc);
+    bool ok = n > 0 && write_all_win_file(rc_wide, buf, (size_t)n);
+    free(rc_wide);
+    return ok;
+}
+
+static void write_job_launch_failure_win(const char *dir, int32_t idx, const char *msg) {
+    char *err_path = format_job_path(dir, idx, "err");
+    if (err_path) {
+        wchar_t *err_wide = to_wide(err_path);
+        free(err_path);
+        if (err_wide) {
+            (void)write_all_win_file(err_wide, msg, strlen(msg));
+            free(err_wide);
+        }
+    }
+    (void)write_job_rc_win(dir, idx, 127u);
+}
+
+static void batch_fail_stderr(Process *p, int64_t code, const char *msg) {
+    keel_sb_append_str(&p->output[1], msg);
+    keel_sb_append_char(&p->output[1], '\n');
+    p->code = code;
+}
+
+typedef struct {
+    HANDLE proc;
+    int32_t idx;
+    bool in_job;
+} BatchSlot;
+
+static const char *run_batch_rsp_win(Process *p) {
+    int32_t count = 0;
+    int32_t jobs = 0;
+    if (!p->par_clang || !*p->par_clang) {
+        batch_fail_stderr(p, 1, "KEEL_HOST_BATCH_RSP: missing or empty KEEL_PAR_CLANG");
+        return NULL;
+    }
+    if (!p->par_dir || !*p->par_dir) {
+        batch_fail_stderr(p, 1, "KEEL_HOST_BATCH_RSP: missing or empty KEEL_PAR_DIR");
+        return NULL;
+    }
+    if (!parse_strict_nonneg_i32(p->par_count, &count)) {
+        batch_fail_stderr(p, 1, "KEEL_HOST_BATCH_RSP: invalid KEEL_PAR_COUNT");
+        return NULL;
+    }
+    if (!parse_strict_nonneg_i32(p->par_jobs, &jobs) || jobs < 1) {
+        batch_fail_stderr(p, 1, "KEEL_HOST_BATCH_RSP: invalid KEEL_PAR_JOBS");
+        return NULL;
+    }
+    if (count == 0) {
+        p->code = 0;
+        return NULL;
+    }
+    if (jobs > 64) jobs = 64;
+    if (jobs > count) jobs = count;
+
+    char *norm_dir = normalize_batch_dir(p->par_dir);
+    if (!norm_dir) return "io error";
+
+    char *resolve_argv[2] = { p->par_clang, NULL };
+    Process rp = *p;
+    rp.argv = resolve_argv;
+    wchar_t *app = NULL;
+    const char *resolve_err = resolve_windows_program(&rp, &app);
+    if (resolve_err) {
+        keel_sb_append_str(&p->output[1], "KEEL_HOST_BATCH_RSP: could not resolve KEEL_PAR_CLANG: ");
+        keel_sb_append_str(&p->output[1], resolve_err);
+        keel_sb_append_char(&p->output[1], '\n');
+        p->code = 127;
+        free(norm_dir);
+        return NULL;
+    }
+
+    strip_batch_env(&p->env);
+    wchar_t *env = windows_env(&p->env);
+    wchar_t *cwd_wide = p->cwd ? to_wide(p->cwd) : NULL;
+    if (!env || (p->cwd && !cwd_wide)) {
+        free(app);
+        free(env);
+        free(cwd_wide);
+        free(norm_dir);
+        return "io error";
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE h_nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_nul == INVALID_HANDLE_VALUE) {
+        free(app);
+        free(env);
+        free(cwd_wide);
+        free(norm_dir);
+        return win_error(GetLastError());
+    }
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_buf = attr_size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size) : NULL;
+    if (!attr_buf) {
+        if (job) CloseHandle(job);
+        CloseHandle(h_nul);
+        free(app);
+        free(env);
+        free(cwd_wide);
+        free(norm_dir);
+        return "io error";
+    }
+
+    BatchSlot slots[64] = {0};
+    HANDLE wait_handles[64] = {0};
+    DWORD active = 0;
+    int32_t next_idx = 0;
+    int64_t start = monotonic_ns();
+    const char *error = NULL;
+    bool batch_failed = false;
+
+    while (!error && (next_idx < count || active > 0)) {
+        while (next_idx < count && (int32_t)active < jobs) {
+            int32_t idx = next_idx++;
+            char *rsp_path = format_job_path(norm_dir, idx, "rsp");
+            char *out_path = format_job_path(norm_dir, idx, "out");
+            char *err_path = format_job_path(norm_dir, idx, "err");
+            if (!rsp_path || !out_path || !err_path) {
+                free(rsp_path);
+                free(out_path);
+                free(err_path);
+                error = "io error";
+                break;
+            }
+            size_t rsp_len = strlen(rsp_path);
+            char *rsp_arg = (char *)malloc(rsp_len + 2);
+            wchar_t *out_wide = to_wide(out_path);
+            wchar_t *err_wide = to_wide(err_path);
+            free(out_path);
+            free(err_path);
+            if (!rsp_arg || !out_wide || !err_wide) {
+                free(rsp_path);
+                free(rsp_arg);
+                free(out_wide);
+                free(err_wide);
+                error = "io error";
+                break;
+            }
+            rsp_arg[0] = '@';
+            memcpy(rsp_arg + 1, rsp_path, rsp_len + 1);
+            free(rsp_path);
+
+            char *child_argv[3] = { p->par_clang, rsp_arg, NULL };
+            wchar_t *cmd = command_line(child_argv);
+            free(rsp_arg);
+            if (!cmd) {
+                free(out_wide);
+                free(err_wide);
+                error = "io error";
+                break;
+            }
+
+            HANDLE h_out = CreateFileW(out_wide, GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD out_err = GetLastError();
+            HANDLE h_err = CreateFileW(err_wide, GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD err_err = GetLastError();
+            free(out_wide);
+            free(err_wide);
+            if (h_out == INVALID_HANDLE_VALUE || h_err == INVALID_HANDLE_VALUE) {
+                if (h_out != INVALID_HANDLE_VALUE) CloseHandle(h_out);
+                if (h_err != INVALID_HANDLE_VALUE) CloseHandle(h_err);
+                free(cmd);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "failed to open output/error file (win32 error %lu)\n",
+                         (unsigned long)(h_out == INVALID_HANDLE_VALUE ? out_err : err_err));
+                write_job_launch_failure_win(norm_dir, idx, msg);
+                continue;
+            }
+
+            HANDLE inherit_list[3] = { h_nul, h_out, h_err };
+            SIZE_T cur_size = attr_size;
+            BOOL attr_ok = InitializeProcThreadAttributeList(attr_buf, 1, 0, &cur_size);
+            if (attr_ok && !UpdateProcThreadAttribute(attr_buf, 0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_list, sizeof(inherit_list), NULL, NULL)) {
+                DeleteProcThreadAttributeList(attr_buf);
+                attr_ok = FALSE;
+            }
+            if (!attr_ok) {
+                CloseHandle(h_out);
+                CloseHandle(h_err);
+                free(cmd);
+                error = "io error";
+                break;
+            }
+
+            STARTUPINFOEXW si = {0};
+            PROCESS_INFORMATION pi = {0};
+            si.StartupInfo.cb = sizeof(si);
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = h_nul;
+            si.StartupInfo.hStdOutput = h_out;
+            si.StartupInfo.hStdError = h_err;
+            si.lpAttributeList = attr_buf;
+
+            DWORD flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+            if (job) flags |= CREATE_SUSPENDED;
+            BOOL started = CreateProcessW(app, cmd, NULL, NULL, TRUE, flags,
+                                          env, cwd_wide, &si.StartupInfo, &pi);
+            DWORD spawn_err = GetLastError();
+            DeleteProcThreadAttributeList(attr_buf);
+            CloseHandle(h_out);
+            CloseHandle(h_err);
+            free(cmd);
+
+            if (!started) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "CreateProcessW failed (win32 error %lu)\n",
+                         (unsigned long)spawn_err);
+                write_job_launch_failure_win(norm_dir, idx, msg);
+                continue;
+            }
+            bool in_job = false;
+            if (job) {
+                in_job = AssignProcessToJobObject(job, pi.hProcess) != FALSE;
+                if (ResumeThread(pi.hThread) == (DWORD)-1) {
+                    DWORD resume_err = GetLastError();
+                    TerminateProcess(pi.hProcess, 127);
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "ResumeThread failed (win32 error %lu)\n",
+                             (unsigned long)resume_err);
+                    write_job_launch_failure_win(norm_dir, idx, msg);
+                    continue;
+                }
+            }
+            CloseHandle(pi.hThread);
+            slots[active].proc = pi.hProcess;
+            slots[active].idx = idx;
+            slots[active].in_job = in_job;
+            wait_handles[active] = pi.hProcess;
+            active++;
+        }
+
+        if (error || active == 0) break;
+
+        DWORD wait_ms = INFINITE;
+        if (p->timeout_ms > 0) {
+            int64_t left = p->timeout_ms - (monotonic_ns() - start) / 1000000;
+            if (left <= 0) { error = "timeout"; break; }
+            wait_ms = left >= INFINITE ? INFINITE - 1 : (DWORD)left;
+        }
+        DWORD w = WaitForMultipleObjects(active, wait_handles, FALSE, wait_ms);
+        if (w == WAIT_TIMEOUT) { error = "timeout"; break; }
+        if (w < WAIT_OBJECT_0 || w >= WAIT_OBJECT_0 + active) { error = "io error"; break; }
+
+        DWORD k = w - WAIT_OBJECT_0;
+        DWORD rc = 1;
+        if (!GetExitCodeProcess(slots[k].proc, &rc)) rc = 1;
+        CloseHandle(slots[k].proc);
+        if (!write_job_rc_win(norm_dir, slots[k].idx, rc)) {
+            batch_failed = true;
+        }
+        active--;
+        slots[k] = slots[active];
+        wait_handles[k] = wait_handles[active];
+    }
+
+    if (error && active > 0) {
+        for (DWORD i = 0; i < active; i++) {
+            if (!slots[i].in_job) TerminateProcess(slots[i].proc, 1);
+        }
+        if (job) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    for (DWORD i = 0; i < active; i++) {
+        WaitForSingleObject(slots[i].proc, INFINITE);
+        CloseHandle(slots[i].proc);
+    }
+    if (job) CloseHandle(job);
+    free(attr_buf);
+    CloseHandle(h_nul);
+    free(app);
+    free(env);
+    free(cwd_wide);
+    free(norm_dir);
+
+    if (!error) {
+        if (batch_failed) {
+            batch_fail_stderr(p, 1, "KEEL_HOST_BATCH_RSP: failed writing job exit status file");
+        } else {
+            p->code = 0;
+        }
+    }
+    return error;
+}
+#endif
+
+#ifndef __wasi__
+/* RFC 7693 unkeyed BLAKE2b with 32-byte digest (matches compiler/support/blake256.keel). */
+static const uint64_t b2b_iv[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+    0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+    0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+};
+
+static const uint8_t b2b_sigma[10][16] = {
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
+    {14,10, 4, 8, 9,15,13, 6, 1,12, 0, 2,11, 7, 5, 3},
+    {11, 8,12, 0, 5, 2,15,13,10,14, 3, 6, 7, 1, 9, 4},
+    { 7, 9, 3, 1,13,12,11,14, 2, 6, 5,10, 4, 0,15, 8},
+    { 9, 0, 5, 7, 2, 4,10,15,14, 1,11,12, 6, 8, 3,13},
+    { 2,12, 6,10, 0,11, 8, 3, 4,13, 7, 5,15,14, 1, 9},
+    {12, 5, 1,15,14,13, 4,10, 0, 7, 6, 3, 9, 2, 8,11},
+    {13,11, 7,14,12, 1, 3, 9, 5, 0,15, 4, 8, 6, 2,10},
+    { 6,15,14, 9,11, 3, 0, 8,12, 2,13, 7, 1, 4,10, 5},
+    {10, 2, 8, 4, 7, 6, 1, 5,15,11, 9,14, 3,12,13, 0}
+};
+
+typedef struct {
+    uint64_t h[8];
+    uint64_t t0;
+    uint64_t t1;
+    uint8_t buf[128];
+    size_t buflen;
+} KeelBlake2b256;
+
+static uint64_t b2b_rotr64(uint64_t x, unsigned n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+static uint64_t b2b_load64_le(const uint8_t *p) {
+    return ((uint64_t)p[0]) |
+           ((uint64_t)p[1] << 8) |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+static void b2b_g(uint64_t v[16], int a, int b, int c, int d, uint64_t x, uint64_t y) {
+    v[a] = v[a] + v[b] + x;
+    v[d] = b2b_rotr64(v[d] ^ v[a], 32u);
+    v[c] = v[c] + v[d];
+    v[b] = b2b_rotr64(v[b] ^ v[c], 24u);
+    v[a] = v[a] + v[b] + y;
+    v[d] = b2b_rotr64(v[d] ^ v[a], 16u);
+    v[c] = v[c] + v[d];
+    v[b] = b2b_rotr64(v[b] ^ v[c], 63u);
+}
+
+static void b2b_init(KeelBlake2b256 *st) {
+    for (int i = 0; i < 8; i++) st->h[i] = b2b_iv[i];
+    st->h[0] ^= 0x01010020ULL; /* fanout=1, depth=1, keylen=0, outlen=32 */
+    st->t0 = 0;
+    st->t1 = 0;
+    st->buflen = 0;
+}
+
+static void b2b_add_counter(KeelBlake2b256 *st, uint64_t inc) {
+    st->t0 += inc;
+    if (st->t0 < inc) st->t1++;
+}
+
+static void b2b_compress(KeelBlake2b256 *st, const uint8_t block[128], uint64_t f0) {
+    uint64_t m[16];
+    uint64_t v[16];
+    for (int i = 0; i < 16; i++) m[i] = b2b_load64_le(block + i * 8);
+    for (int i = 0; i < 8; i++) v[i] = st->h[i];
+    for (int i = 0; i < 8; i++) v[i + 8] = b2b_iv[i];
+    v[12] ^= st->t0;
+    v[13] ^= st->t1;
+    v[14] ^= f0;
+    for (int r = 0; r < 12; r++) {
+        const uint8_t *s = b2b_sigma[r % 10];
+        b2b_g(v, 0, 4,  8, 12, m[s[ 0]], m[s[ 1]]);
+        b2b_g(v, 1, 5,  9, 13, m[s[ 2]], m[s[ 3]]);
+        b2b_g(v, 2, 6, 10, 14, m[s[ 4]], m[s[ 5]]);
+        b2b_g(v, 3, 7, 11, 15, m[s[ 6]], m[s[ 7]]);
+        b2b_g(v, 0, 5, 10, 15, m[s[ 8]], m[s[ 9]]);
+        b2b_g(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        b2b_g(v, 2, 7,  8, 13, m[s[12]], m[s[13]]);
+        b2b_g(v, 3, 4,  9, 14, m[s[14]], m[s[15]]);
+    }
+    for (int i = 0; i < 8; i++) st->h[i] ^= v[i] ^ v[i + 8];
+}
+
+static void b2b_update(KeelBlake2b256 *st, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        if (st->buflen == 128) {
+            b2b_add_counter(st, 128u);
+            b2b_compress(st, st->buf, 0);
+            st->buflen = 0;
+        }
+        size_t take = 128u - st->buflen;
+        if (take > len) take = len;
+        memcpy(st->buf + st->buflen, data, take);
+        st->buflen += take;
+        data += take;
+        len -= take;
+    }
+}
+
+static void b2b_final_hex(KeelBlake2b256 *st, char out_hex[65]) {
+    static const char digits[17] = "0123456789abcdef";
+    b2b_add_counter(st, (uint64_t)st->buflen);
+    if (st->buflen < 128u) memset(st->buf + st->buflen, 0, 128u - st->buflen);
+    b2b_compress(st, st->buf, UINT64_MAX);
+    for (int i = 0; i < 32; i++) {
+        uint8_t byte = (uint8_t)((st->h[i / 8] >> (8 * (i % 8))) & 0xffu);
+        out_hex[i * 2] = digits[byte >> 4];
+        out_hex[i * 2 + 1] = digits[byte & 0x0fu];
+    }
+    out_hex[64] = '\0';
+}
+
+#ifdef _WIN32
+static int64_t filetime_to_unix_ns(FILETIME ft) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
+    if (ticks >= EPOCH_DIFF) {
+        uint64_t rel = ticks - EPOCH_DIFF;
+        if (rel > (uint64_t)INT64_MAX / 100ULL) return INT64_MAX;
+        return (int64_t)(rel * 100ULL);
+    }
+    uint64_t rel = EPOCH_DIFF - ticks;
+    if (rel > (uint64_t)INT64_MAX / 100ULL) return INT64_MIN;
+    return -(int64_t)(rel * 100ULL);
+}
+
+static bool get_self_exe_path_win(wchar_t stack_buf[1024], wchar_t **out_path, bool *out_heap) {
+    *out_heap = false;
+    DWORD n = GetModuleFileNameW(NULL, stack_buf, 1024);
+    if (n > 0 && n < 1024) {
+        *out_path = stack_buf;
+        return true;
+    }
+    if (n == 0) return false;
+    wchar_t *heap = (wchar_t *)malloc(32768 * sizeof(wchar_t));
+    if (!heap) return false;
+    n = GetModuleFileNameW(NULL, heap, 32768);
+    if (n == 0 || n >= 32768) {
+        free(heap);
+        return false;
+    }
+    *out_path = heap;
+    *out_heap = true;
+    return true;
+}
+
+static bool get_exe_stat_string(char **out) {
+    *out = NULL;
+    wchar_t stack_buf[1024];
+    wchar_t *exe_w = NULL;
+    bool is_heap = false;
+    if (!get_self_exe_path_win(stack_buf, &exe_w, &is_heap)) return false;
+    HANDLE h = CreateFileW(exe_w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (is_heap) free(exe_w);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    BOOL ok = GetFileInformationByHandle(h, &fi);
+    CloseHandle(h);
+    char *exe_utf8 = ok ? to_utf8(exe_w) : NULL;
+    if (is_heap) free(exe_w);
+    if (!ok || !exe_utf8) {
+        free(exe_utf8);
+        return false;
+    }
+    unsigned long long pid = (unsigned long long)GetCurrentProcessId();
+    unsigned long long vol = (unsigned long long)fi.dwVolumeSerialNumber;
+    unsigned long long idx = ((unsigned long long)fi.nFileIndexHigh << 32) |
+                             (unsigned long long)fi.nFileIndexLow;
+    unsigned long long sz = ((unsigned long long)fi.nFileSizeHigh << 32) |
+                            (unsigned long long)fi.nFileSizeLow;
+    long long mtime_ns = (long long)filetime_to_unix_ns(fi.ftLastWriteTime);
+    long long ctime_ns = (long long)filetime_to_unix_ns(fi.ftCreationTime);
+    int n = snprintf(NULL, 0, "%llu:%s:%llu:%llu:%llu:%lld:%lld",
+                     pid, exe_utf8, vol, idx, sz, mtime_ns, ctime_ns);
+    if (n <= 0) { free(exe_utf8); return false; }
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { free(exe_utf8); return false; }
+    snprintf(buf, (size_t)n + 1, "%llu:%s:%llu:%llu:%llu:%lld:%lld",
+             pid, exe_utf8, vol, idx, sz, mtime_ns, ctime_ns);
+    free(exe_utf8);
+    *out = buf;
+    return true;
+}
+
+static INIT_ONCE keel_exe_hash_once = INIT_ONCE_STATIC_INIT;
+static char keel_exe_hash_buf[65];
+static BOOL keel_exe_hash_ok = FALSE;
+
+static BOOL CALLBACK compute_exe_blake256_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    wchar_t stack_buf[1024];
+    wchar_t *exe_w = NULL;
+    bool is_heap = false;
+    if (!get_self_exe_path_win(stack_buf, &exe_w, &is_heap)) return TRUE;
+    HANDLE h = CreateFileW(exe_w, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (is_heap) free(exe_w);
+    if (h == INVALID_HANDLE_VALUE) return TRUE;
+    uint8_t *io_buf = (uint8_t *)malloc(65536u);
+    if (!io_buf) { CloseHandle(h); return TRUE; }
+    KeelBlake2b256 st;
+    b2b_init(&st);
+    bool ok = true;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, io_buf, 65536u, &got, NULL)) { ok = false; break; }
+        if (got == 0) break;
+        b2b_update(&st, io_buf, (size_t)got);
+    }
+    free(io_buf);
+    CloseHandle(h);
+    if (ok) {
+        b2b_final_hex(&st, keel_exe_hash_buf);
+        keel_exe_hash_ok = TRUE;
+    }
+    return TRUE;
+}
+
+static const char *get_exe_blake256_hex(void) {
+    InitOnceExecuteOnce(&keel_exe_hash_once, compute_exe_blake256_cb, NULL, NULL);
+    return keel_exe_hash_ok ? keel_exe_hash_buf : NULL;
+}
+#else
+static bool read_self_exe_path_posix(char **out) {
+    *out = NULL;
+#ifdef __APPLE__
+    uint32_t sz = 0;
+    _NSGetExecutablePath(NULL, &sz);
+    if (sz == 0) return false;
+    char *buf = (char *)malloc(sz);
+    if (!buf) return false;
+    if (_NSGetExecutablePath(buf, &sz) != 0) {
+        free(buf);
+        return false;
+    }
+    *out = buf;
+    return true;
+#else
+    size_t cap = 1024;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) return false;
+        ssize_t n = readlink("/proc/self/exe", buf, cap);
+        if (n < 0) { free(buf); return false; }
+        if ((size_t)n < cap) {
+            buf[n] = '\0';
+            *out = buf;
+            return true;
+        }
+        free(buf);
+        if (cap >= 1024u * 1024u) return false;
+        cap *= 2u;
+    }
+#endif
+}
+
+static int64_t timespec_to_ns(struct timespec ts) {
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static bool get_exe_stat_string(char **out) {
+    *out = NULL;
+    char *exe_path = NULL;
+    if (!read_self_exe_path_posix(&exe_path)) return false;
+    if (!keel_utf8_is_valid((const uint8_t *)exe_path, strlen(exe_path))) {
+        free(exe_path);
+        return false;
+    }
+#ifdef __APPLE__
+    int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
+#else
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd < 0) { free(exe_path); return false; }
+    struct stat st;
+    int rc = fstat(fd, &st);
+    close(fd);
+    if (rc != 0) { free(exe_path); return false; }
+#ifdef __APPLE__
+    long long mtime_ns = (long long)timespec_to_ns(st.st_mtimespec);
+    long long ctime_ns = (long long)timespec_to_ns(st.st_ctimespec);
+#else
+    long long mtime_ns = (long long)timespec_to_ns(st.st_mtim);
+    long long ctime_ns = (long long)timespec_to_ns(st.st_ctim);
+#endif
+    unsigned long long pid = (unsigned long long)getpid();
+    unsigned long long dev = (unsigned long long)st.st_dev;
+    unsigned long long ino = (unsigned long long)st.st_ino;
+    unsigned long long sz = (unsigned long long)st.st_size;
+    int n = snprintf(NULL, 0, "%llu:%s:%llu:%llu:%llu:%lld:%lld",
+                     pid, exe_path, dev, ino, sz, mtime_ns, ctime_ns);
+    if (n <= 0) { free(exe_path); return false; }
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { free(exe_path); return false; }
+    snprintf(buf, (size_t)n + 1, "%llu:%s:%llu:%llu:%llu:%lld:%lld",
+             pid, exe_path, dev, ino, sz, mtime_ns, ctime_ns);
+    free(exe_path);
+    *out = buf;
+    return true;
+}
+
+static pthread_once_t keel_exe_hash_once = PTHREAD_ONCE_INIT;
+static char keel_exe_hash_buf[65];
+static bool keel_exe_hash_ok = false;
+
+static void compute_exe_blake256_once(void) {
+#ifdef __APPLE__
+    char *exe_path = NULL;
+    if (!read_self_exe_path_posix(&exe_path)) return;
+    int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
+    free(exe_path);
+#else
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd < 0) return;
+    uint8_t *io_buf = (uint8_t *)malloc(65536u);
+    if (!io_buf) { close(fd); return; }
+    KeelBlake2b256 st;
+    b2b_init(&st);
+    bool ok = true;
+    for (;;) {
+        ssize_t got = read(fd, io_buf, 65536u);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { ok = false; break; }
+        if (got == 0) break;
+        b2b_update(&st, io_buf, (size_t)got);
+    }
+    free(io_buf);
+    close(fd);
+    if (ok) {
+        b2b_final_hex(&st, keel_exe_hash_buf);
+        keel_exe_hash_ok = true;
+    }
+}
+
+static const char *get_exe_blake256_hex(void) {
+    pthread_once(&keel_exe_hash_once, compute_exe_blake256_once);
+    return keel_exe_hash_ok ? keel_exe_hash_buf : NULL;
+}
+#endif
 #endif
 
 #ifdef _WIN32
@@ -1379,6 +2210,43 @@ int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
         if (name->len == 0 || has_nul_str(name) || memchr(name->data, '=', name->len) != NULL) {
             return finish_result_rooted(rt, frame, dst, "io error", 0);
         }
+        if (name->len == sizeof(KEEL_HOST_EXE_STAT) - 1 &&
+            !memcmp(name->data, KEEL_HOST_EXE_STAT, name->len)) {
+#ifdef __wasi__
+            return finish_result_rooted(rt, frame, dst, "io error", 0);
+#else
+            char *stat_str = NULL;
+            if (!get_exe_stat_string(&stat_str)) {
+                return finish_result_rooted(rt, frame, dst, "io error", 0);
+            }
+            KeelObjString *vs = keel_alloc_string(rt, stat_str, strlen(stat_str));
+            free(stat_str);
+            size_t rv = keel_gc_root_push(rt, keel_val_obj(&vs->hdr));
+            KeelObjVariant *some = keel_alloc_variant1(rt, "Option", "Some", rv);
+            size_t rs = keel_gc_root_push(rt, keel_val_obj(&some->hdr));
+            int32_t st = finish_result_rooted(rt, frame, dst, NULL, rs);
+            keel_gc_root_pop(rt, mark);
+            return st;
+#endif
+        }
+        if (name->len == sizeof(KEEL_HOST_EXE_BLAKE256) - 1 &&
+            !memcmp(name->data, KEEL_HOST_EXE_BLAKE256, name->len)) {
+#ifdef __wasi__
+            return finish_result_rooted(rt, frame, dst, "io error", 0);
+#else
+            const char *hex = get_exe_blake256_hex();
+            if (!hex) {
+                return finish_result_rooted(rt, frame, dst, "io error", 0);
+            }
+            KeelObjString *vs = keel_alloc_string(rt, hex, 64u);
+            size_t rv = keel_gc_root_push(rt, keel_val_obj(&vs->hdr));
+            KeelObjVariant *some = keel_alloc_variant1(rt, "Option", "Some", rv);
+            size_t rs = keel_gc_root_push(rt, keel_val_obj(&some->hdr));
+            int32_t st = finish_result_rooted(rt, frame, dst, NULL, rs);
+            keel_gc_root_pop(rt, mark);
+            return st;
+#endif
+        }
         if (is_reserved_env_name(name->data, name->len)) {
             KeelObjVariant *none = keel_alloc_variant0(rt, "Option", "None");
             size_t r = keel_gc_root_push(rt, keel_val_obj(&none->hdr));
@@ -1621,10 +2489,14 @@ int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
     if ((strcmp(op, "run") == 0 && argc == 2) || (strcmp(op, "run_with") == 0 && argc == 6)) {
         Process p = {0};
         const char *error = prepare_process(&p, frame, args, argc == 6);
-        if (!error) error = run_process(&p);
-        free(p.argv);
-        free(p.cwd);
-        free_env(&p.env);
+        if (!error) {
+#ifdef _WIN32
+            error = p.batch_rsp ? run_batch_rsp_win(&p) : run_process(&p);
+#else
+            error = run_process(&p);
+#endif
+        }
+        free_process_fields(&p);
         size_t mark = rt->temp_root_count, result = 0;
         if (!error) {
             size_t roots[3];
