@@ -2539,7 +2539,7 @@ static void channel_push_msg(KeelRt *rt, KeelObjChannel *ch, size_t val_root) {
         keel_gc_write_barrier_obj(rt, &ch->hdr, &nb->hdr);
         cap = new_cap;
     }
-    size_t tail = (ch->msg_head + ch->msg_len) % cap;
+    size_t tail = (ch->msg_head + ch->msg_len) & (cap - 1);
     KeelVal val = rt->temp_roots[val_root];
     ch->msg_buf->items[tail] = val;
     keel_gc_write_barrier(rt, &ch->msg_buf->hdr, val);
@@ -2572,10 +2572,32 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
             }
             keel_wait_node_free(n);
             if (tok && tok->waiting) {
-                size_t mark = rt->temp_root_count;
-                size_t r_v = keel_gc_root_push(rt, frame->hdr.slots[args[1]]);
-                KeelVal wrapped = keel_val_obj(&keel_alloc_variant1(rt, "Option", "Some", r_v)->hdr);
-                keel_gc_root_pop(rt, mark);
+                KeelVal msg = frame->hdr.slots[args[1]];
+                KeelVal wrapped;
+                const size_t tsz = (keel_flex_alloc_size(sizeof(KeelObjVariant), offsetof(KeelObjVariant, items),
+                                                         1, sizeof(KeelVal), 0) + 7u) & ~(size_t)7u;
+                uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+                uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+                if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= tsz) {
+                    KeelObjVariant *sv = (KeelObjVariant *)rt->hdr.nursery_cur;
+                    rt->hdr.nursery_cur += tsz;
+                    sv->hdr.kind = KEEL_OBJ_VARIANT;
+                    sv->hdr.flags = 0;
+                    sv->hdr.reserved = 0;
+                    sv->hdr.reserved2 = 0;
+                    sv->hdr.obj_size = tsz;
+                    sv->hdr.gc_next = NULL;
+                    sv->owner = "Option";
+                    sv->tag = "Some";
+                    sv->len = 1;
+                    sv->items[0] = msg;
+                    wrapped = keel_val_obj(&sv->hdr);
+                } else {
+                    size_t mark = rt->temp_root_count;
+                    size_t r_v = keel_gc_root_push(rt, msg);
+                    wrapped = keel_val_obj(&keel_alloc_variant1(rt, "Option", "Some", r_v)->hdr);
+                    keel_gc_root_pop(rt, mark);
+                }
                 if (token_wake(rt, tok, wrapped)) {
                     frame->hdr.slots[dst] = keel_val_unit();
                     return KEEL_OK;
@@ -2593,12 +2615,34 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
     if (strcmp(op, "recv") == 0 && argc == 1) {
         if (ch->msg_len > 0) {
             /* The pinned channel roots the message across allocation. */
-            KeelObjVariant *sv = keel_ops_alloc_unary(rt, "Option", "Some");
             KeelObjValArray *buf = ch->msg_buf;
-            sv->items[0] = buf->items[ch->msg_head];
-            keel_gc_write_barrier(rt, &sv->hdr, sv->items[0]);
+            KeelVal msg = buf->items[ch->msg_head];
+            KeelObjVariant *sv;
+            const size_t tsz = (keel_flex_alloc_size(sizeof(KeelObjVariant), offsetof(KeelObjVariant, items),
+                                                     1, sizeof(KeelVal), 0) + 7u) & ~(size_t)7u;
+            uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+            uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+            if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= tsz) {
+                sv = (KeelObjVariant *)rt->hdr.nursery_cur;
+                rt->hdr.nursery_cur += tsz;
+                sv->hdr.kind = KEEL_OBJ_VARIANT;
+                sv->hdr.flags = 0;
+                sv->hdr.reserved = 0;
+                sv->hdr.reserved2 = 0;
+                sv->hdr.obj_size = tsz;
+                sv->hdr.gc_next = NULL;
+                sv->owner = "Option";
+                sv->tag = "Some";
+                sv->len = 1;
+                sv->items[0] = msg;
+            } else {
+                sv = keel_ops_alloc_unary(rt, "Option", "Some");
+                buf = ch->msg_buf;
+                sv->items[0] = buf->items[ch->msg_head];
+                keel_gc_write_barrier(rt, &sv->hdr, sv->items[0]);
+            }
             buf->items[ch->msg_head] = keel_val_unit();
-            if (++ch->msg_head == buf->cap) ch->msg_head = 0;
+            ch->msg_head = (ch->msg_head + 1) & (buf->cap - 1);
             ch->msg_len--;
             frame->hdr.slots[dst] = keel_val_obj(&sv->hdr);
             return KEEL_OK;
