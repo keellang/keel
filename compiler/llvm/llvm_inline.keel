@@ -26,7 +26,8 @@ pub class InlineState(
   pops: Set[Int],
   used_slots: Set[Int],
   mut fast_loop: Option[LoopGuard],
-  mut verified_variants: MutMap[Int, Int]
+  mut verified_variants: MutMap[Int, Int],
+  mut opt_ro: Bool
 )
 
 pub fn create_state_with(
@@ -44,7 +45,7 @@ pub fn create_state_with(
   used_slots: Set[Int]
 ) -> InlineState / Mut =
   InlineState(cfg, m, slot_types, schema_kinds, schema_fields, body, resolver_spans, 0, "", false,
-              MutMap[Int, (String, Int, Int)].new(), local_mutlists, use_tbaa, views, pops, used_slots, .None, MutMap[Int, Int].new())
+              MutMap[Int, (String, Int, Int)].new(), local_mutlists, use_tbaa, views, pops, used_slots, .None, MutMap[Int, Int].new(), false)
 
 pub fn create_state(
   cfg: abi.TargetConfig,
@@ -588,7 +589,8 @@ pub record LoopGuard(header: Int, body: Int, list_slots: List[Int],
                      counter_lists: List[Int], extra_bounds: List[(Int, Int)],
                      accesses: Set[Int], safe_adds: Set[Int],
                      region_blocks: Set[Int], region_list: List[Int],
-                     data_ptrs: Map[Int, String], merge: Option[MergeLoop])
+                     data_ptrs: Map[Int, String], merge: Option[MergeLoop],
+                     ro_mode: Bool, ro_lens: Map[Int, String])
 
 fn lg_add_unique(xs: MutList[Int], v: Int) -> Unit / Mut {
   let mut i = 0
@@ -873,7 +875,8 @@ fn loop_candidate(c: InlineState, plan: unbox.UnboxPlan, head: ir.Block, body: i
   .Some(LoopGuard(head.label, body.label, list_slots.snapshot(), counter, limit,
                   inclusive, stride_cell, counter_lists.snapshot(), extra_bounds.snapshot(),
                   accesses.snapshot(), safe_adds.snapshot(), region, region_list,
-                  Map[Int, String].build { _ => unit }, .None))
+                  Map[Int, String].build { _ => unit }, .None, false,
+                  Map[Int, String].build { _ => unit }))
 }
 
 fn lg_merge_candidate(c: InlineState, plan: unbox.UnboxPlan, blocks: Map[Int, ir.Block],
@@ -1102,12 +1105,120 @@ fn lg_merge_candidate(c: InlineState, plan: unbox.UnboxPlan, blocks: Map[Int, ir
                      q_lists.snapshot(), d_opt, dst_lists.snapshot())
   .Some(LoopGuard(head.label, body_entry, list_slots.snapshot(), p_cnt, p_lim, p_inc,
                   .None, p_lists.snapshot(), [], accesses.snapshot(), safe_adds.snapshot(),
-                  region, region_list, Map[Int, String].build { _ => unit }, .Some(ml)))
+                  region, region_list, Map[Int, String].build { _ => unit }, .Some(ml),
+                  false, Map[Int, String].build { _ => unit }))
+}
+
+fn lg_is_typed_ro_list(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TMutList(.TInt) => true,
+  .TMutList(.TFloat) => true,
+  .TList(.TInt) => true,
+  .TList(.TFloat) => true,
+  _ => false
+}
+
+fn lg_args_fast_scalar(c: InlineState, args: List[Int]) -> Bool / {} {
+  let mut i = 0
+  while i < args.len {
+    match c.slot_types.get(args[i]) {
+      .Some(t) => if !unbox.is_fast_scalar(t) { return false },
+      .None => return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn lg_ro_pure_op(c: InlineState, plan: unbox.UnboxPlan, ins: ir.Instr) -> Bool / {} = match ins.op {
+  .Lit(.LInt(_)) => true,
+  .Lit(.LFloat(_)) => true,
+  .Lit(.LBool(_)) => true,
+  .Lit(.LRune(_)) => true,
+  .Lit(.LUnit) => true,
+  .CellGet => plan.local_cells.contains(ins.args[0]),
+  .CellSet => plan.local_cells.contains(ins.args[0]),
+  .Unary(_) => unbox.is_fast_scalar(ins.ty) && lg_args_fast_scalar(c, ins.args),
+  .Binary(_) => unbox.is_fast_scalar(ins.ty) && lg_args_fast_scalar(c, ins.args),
+  .IntOp(_) => unbox.is_fast_scalar(ins.ty) && lg_args_fast_scalar(c, ins.args),
+  .Index => ins.args.len == 2 && unbox.slot_is_in(c.slot_types, ins.args[1], .TInt) &&
+    match c.slot_types.get(ins.args[0]) { .Some(t) => lg_is_typed_ro_list(t), .None => false },
+  _ => false
+}
+
+fn ro_loop_candidate(c: InlineState, plan: unbox.UnboxPlan, f: ir.Func,
+                     blocks: Map[Int, ir.Block], preds: Map[Int, List[Int]],
+                     defs: MutMap[Int, Int], doms: Map[Int, Set[Int]],
+                     def_block: Map[Int, Int], head: ir.Block) -> Option[LoopGuard] / Mut {
+  if head.params.len != 0 { return .None }
+  let hpreds = match preds.get(head.label) { .Some(ps) => ps, .None => return .None }
+  let back = MutList[Int].new()
+  hpreds.for_each(pl => match doms.get(pl) {
+    .Some(ds) => if ds.contains(head.label) { back.push(pl) },
+    .None => unit
+  })
+  if back.len == 0 { return .None }
+  let region_set = MutSet[Int].new()
+  let region_list = MutList[Int].new()
+  let stack = MutList[Int].new()
+  ignore(region_set.insert(head.label))
+  region_list.push(head.label)
+  back.snapshot().for_each(bl => if !region_set.contains(bl) {
+    ignore(region_set.insert(bl))
+    region_list.push(bl)
+    stack.push(bl)
+  })
+  while stack.len > 0 {
+    let cur = match stack.pop() { .Some(v) => v, .None => break }
+    match preds.get(cur) {
+      .Some(ps) => ps.for_each(pl => if !region_set.contains(pl) {
+        ignore(region_set.insert(pl))
+        region_list.push(pl)
+        stack.push(pl)
+      }),
+      .None => return .None
+    }
+  }
+  let list_slots = MutList[Int].new()
+  let mut safe = true
+  let rsnap = region_list.snapshot()
+  let rset = region_set.snapshot()
+  rsnap.for_each(bl => {
+    if !safe { return unit }
+    let b = match blocks.get(bl) { .Some(bx) => bx, .None => { safe = false; return unit } }
+    if bl != head.label {
+      match preds.get(bl) {
+        .Some(ps) => ps.for_each(pl => if !rset.contains(pl) { safe = false }),
+        .None => safe = false
+      }
+    }
+    match b.term {
+      .TailSelf(_) => safe = false,
+      .Return(_) => unit,
+      _ => unit
+    }
+    b.code.for_each(ins => {
+      if !safe || !lg_ro_pure_op(c, plan, ins) { safe = false; return unit }
+      match ins.op {
+        .Index => {
+          let r = ins.args[0]
+          if !lg_strictly_doms(doms, def_block, defs, head.label, r) { safe = false; return unit }
+          lg_add_unique(list_slots, r)
+        },
+        _ => unit
+      }
+    })
+  })
+  if !safe || list_slots.len == 0 { return .None }
+  // Ensure loop doesn't have an external exit targeting back into entry with uninitialized state (already ensured by single-entry).
+  ignore(f)
+  .Some(LoopGuard(head.label, head.label, list_slots.snapshot(), -1, -1, false, .None,
+                  [], [], Set[Int].build { _ => unit }, Set[Int].build { _ => unit },
+                  rset, rsnap, Map[Int, String].build { _ => unit }, .None,
+                  true, Map[Int, String].build { _ => unit }))
 }
 
 pub fn loop_guards(c: InlineState, f: ir.Func, plan: unbox.UnboxPlan) -> Map[Int, LoopGuard] / Mut {
   let out = MutMap[Int, LoopGuard].new()
-  if c.local_mutlists.len == 0 { return out.snapshot() }
   let defs = MutMap[Int, Int].new()
   let blocks_m = MutMap[Int, ir.Block].new()
   f.blocks.for_each(b => {
@@ -1120,15 +1231,21 @@ pub fn loop_guards(c: InlineState, f: ir.Func, plan: unbox.UnboxPlan) -> Map[Int
   let claimed = MutSet[Int].new()
   f.blocks.for_each(b => {
     if !claimed.contains(b.label) {
-      let cand: Option[LoopGuard] = match b.term {
-        .Branch(_, yes, _) => match blocks.get(yes.label) {
-          .Some(body) => match loop_candidate(c, plan, b, body, defs, doms, def_block) {
-            .Some(g) => .Some(g),
-            .None => lg_merge_candidate(c, plan, blocks, preds, defs, doms, def_block, b)
+      let mut cand: Option[LoopGuard] = if c.local_mutlists.len > 0 {
+        match b.term {
+          .Branch(_, yes, _) => match blocks.get(yes.label) {
+            .Some(body) => match loop_candidate(c, plan, b, body, defs, doms, def_block) {
+              .Some(g) => .Some(g),
+              .None => lg_merge_candidate(c, plan, blocks, preds, defs, doms, def_block, b)
+            },
+            .None => .None
           },
-          .None => .None
-        },
-        _ => .None
+          _ => .None
+        }
+      } else { .None }
+      match cand {
+        .None => if c.opt_ro { cand = ro_loop_candidate(c, plan, f, blocks, preds, defs, doms, def_block, b) },
+        .Some(_) => unit
       }
       match cand {
         .Some(g) => {
@@ -1163,10 +1280,37 @@ fn lg_emit_np(c: InlineState, k: Int, st_v: String, bd_v: String, inc: Bool, tag
 
 pub fn guard_header(c: InlineState, g: LoopGuard) -> LoopGuard / Mut {
   let k = fresh(c)
-  let lens = MutMap[Int, String].new()
-  let lps = MutMap[Int, String].new()
   let sz = "i${c.cfg.ptr_bits}"
   let align = c.cfg.ptr_bits / 8
+  if g.ro_mode {
+    let dps = MutMap[Int, String].new()
+    let rlens = MutMap[Int, String].new()
+    g.list_slots.for_each(slot => {
+      let lk = fresh(c)
+      let (is_mut, is_f64) = match c.slot_types.get(slot) {
+        .Some(.TMutList(.TFloat)) => (true, true),
+        .Some(.TMutList(.TInt)) => (true, false),
+        .Some(.TList(.TFloat)) => (false, true),
+        _ => (false, false)
+      }
+      let want_kind = if is_f64 { abi.obj_f64_array } else { abi.obj_i64_array }
+      let (lp, _) = emit_ic_unwrap_list(c, slot, is_mut, "ro.l.${lk}", "lg.checked.${g.header}")
+      c.body.push("ro.l.${lk}:\n  %ro.ap.${lk} = getelementptr inbounds %KeelObjList, ptr ${lp}, i32 0, i32 2\n  %ro.ar.${lk} = load ptr, ptr %ro.ap.${lk}, align ${align}${tbaa(c, 9)}\n  %ro.an.${lk} = icmp ne ptr %ro.ar.${lk}, null\n  br i1 %ro.an.${lk}, label %ro.ak.${lk}, label %lg.checked.${g.header}\nro.ak.${lk}:\n  %ro.kp.${lk} = getelementptr inbounds %KeelObjHdr, ptr %ro.ar.${lk}, i32 0, i32 0\n  %ro.kv.${lk} = load i8, ptr %ro.kp.${lk}, align 1\n  %ro.ko.${lk} = icmp eq i8 %ro.kv.${lk}, ${want_kind}\n  br i1 %ro.ko.${lk}, label %ro.ok.${lk}, label %lg.checked.${g.header}\nro.ok.${lk}:\n  %ro.lnp.${lk} = getelementptr inbounds %KeelObjList, ptr ${lp}, i32 0, i32 1\n  %ro.ln.${lk} = load ${sz}, ptr %ro.lnp.${lk}, align ${align}${tbaa(c, 9)}\n")
+      let len64 = if c.cfg.ptr_bits == 64 { "%ro.ln.${lk}" } else {
+        c.body.push("  %ro.l64.${lk} = zext i32 %ro.ln.${lk} to i64\n")
+        "%ro.l64.${lk}"
+      }
+      c.body.push("  %ro.dp.${lk} = getelementptr inbounds %KeelObjI64Array, ptr %ro.ar.${lk}, i32 0, i32 2, ${sz} 0\n")
+      ignore(dps.insert(slot, "%ro.dp.${lk}"))
+      ignore(rlens.insert(slot, len64))
+    })
+    c.body.push("  br label %lg.head.${g.header}\n")
+    return LoopGuard(g.header, g.body, g.list_slots, g.counter, g.limit, g.inclusive, g.stride,
+                     g.counter_lists, g.extra_bounds, g.accesses, g.safe_adds, g.region_blocks,
+                     g.region_list, dps.snapshot(), g.merge, true, rlens.snapshot())
+  }
+  let lens = MutMap[Int, String].new()
+  let lps = MutMap[Int, String].new()
   g.list_slots.for_each(slot => {
     let lk = fresh(c)
     let (lp, _) = emit_local_mutlist_lp(c, slot, lk)
@@ -1280,7 +1424,7 @@ pub fn guard_header(c: InlineState, g: LoopGuard) -> LoopGuard / Mut {
   c.body.push("  br label %lg.head.${g.header}\n")
   LoopGuard(g.header, g.body, g.list_slots, g.counter, g.limit, g.inclusive, g.stride,
             g.counter_lists, g.extra_bounds, g.accesses, g.safe_adds, g.region_blocks,
-            g.region_list, dps.snapshot(), g.merge)
+            g.region_list, dps.snapshot(), g.merge, false, Map[Int, String].build { _ => unit })
 }
 
 fn emit_local_mutlist_lp(c: InlineState, slot: Int, k: Int) -> (String, String) / Mut {
@@ -1317,6 +1461,41 @@ fn try_emit_inline_list_index(c: InlineState, plan_opt: Option[unbox.UnboxPlan],
   let sz_ty = "i${c.cfg.ptr_bits}"
   let k = fresh(c)
   let idx = emit_ic_read_i64(c, regs_opt, idx_slot)
+  let ro_hit: Option[(String, String)] = if is_typed {
+    match c.fast_loop {
+      .Some(g) => match (g.data_ptrs.get(lst_slot), g.ro_lens.get(lst_slot)) {
+        (.Some(dp), .Some(ln)) => .Some((dp, ln)),
+        _ => .None
+      },
+      .None => .None
+    }
+  } else { .None }
+  match ro_hit {
+    .Some((dp, ln)) => {
+      c.body.push("  ; keel.inline_ro_hoisted_index elem=${tag_label}\n")
+      c.body.push("  %li.inb.${k} = icmp ult i64 ${idx}, ${ln}${c.loc}\n  br i1 %li.inb.${k}, label %li.fast.${k}, label %li.oob.${k}${c.loc}\nli.oob.${k}:\n")
+      emit_ic_box_if_unbox(c, regs_opt, idx_slot, .TInt, idx)
+      let oob_sp = match pre_span { .Some(s) => s, .None => span_operand(c, ins.at) }
+      c.body.push("  %li.orc.${k} = call i32 @keel_rt_index(ptr %rt, ptr %frame, i32 ${ins.dst}, i32 ${lst_slot}, i32 ${idx_slot}, i32 ${oob_sp}) cold${c.loc}\n  %li.orz.${k} = icmp eq i32 %li.orc.${k}, 0${c.loc}\n  %li.orr.${k} = select i1 %li.orz.${k}, i32 ${abi.step_panicked}, i32 %li.orc.${k}${c.loc}\n  ret i32 %li.orr.${k}${c.loc}\nli.fast.${k}:\n")
+      let idx_sz = if c.cfg.ptr_bits == 64 { idx } else {
+        c.body.push("  %li.idx32.${k} = trunc i64 ${idx} to i32${c.loc}\n")
+        "%li.idx32.${k}"
+      }
+      c.body.push("  %li.ep.${k} = getelementptr inbounds i64, ptr ${dp}, ${sz_ty} ${idx_sz}${c.loc}\n  %li.w.${k} = load i64, ptr %li.ep.${k}, align 8${tbaa(c, 10)}${c.loc}\n")
+      match (plan_opt, regs_opt) {
+        (.Some(plan), .Some(regs)) => {
+          let fval = if is_f64 {
+            c.body.push("  %li.fv.${k} = bitcast i64 %li.w.${k} to double\n")
+            "%li.fv.${k}"
+          } else { "%li.w.${k}" }
+          unbox_bind(c, plan, regs, ins.dst, elem_ty, fval)
+        },
+        _ => scalar_word(c, ins.dst, if is_f64 { abi.val_float } else { abi.val_int }, "%li.w.${k}")
+      }
+      return true
+    },
+    .None => unit
+  }
   if is_mut && is_typed && c.local_mutlists.contains(lst_slot) {
     let proven = match c.fast_loop { .Some(g) => g.accesses.contains(ins.dst), .None => false }
     let hoisted_dp: Option[String] = if proven {
