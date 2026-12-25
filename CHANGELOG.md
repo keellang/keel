@@ -2,6 +2,33 @@
 
 All notable changes to Keel (Core language, self-hosted compiler, runtime, and bundled `std`) are documented in this file.
 
+## [1.4.0] - 2026-12-25
+
+Minor feature & performance release (`keel 1.4.0`, bundled `std 1.4.0`) delivering **Wave 6 cross-target compiler & runtime optimizations** and **Phase 3 build, test, Z3, and harness acceleration** (7 merged PRs: `#54`–`#59`, `#61`; `#60` superseded into `#61`), plus one consolidated 3-OS bootstrap seed refresh (`786e52b`, pinned at `aecfea4`). Preserves Native ABI v2, `KMI1`, `Wasm_abi v3` (7 imports / 4 exports), `keel_rt.h`, `keel_gc_core.{h,c}`, `keel_cabi_check.{h,c}`, and all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).
+
+### Performance & Optimizer (PRs `#56`–`#59`, `#61`)
+- **Shared IR & `std.net` (PR `#59`)**:
+  - Added zero-copy full-buffer `write_all` fast path (`std/src/net.keel`), bounded buffer-helper inlining (`compiler/ir/ir_inline.keel`), and post-SROA `optimize_mut_func` rerun (`compiler/ir/ir_opt.keel`, preserving FIP record `.Copy` aliasing), plus 4 regression tests in `tests/self_hosted/src/w5_inline_sroa_test.keel`.
+- **Native LLVM & C Runtime + 3-OS Seeds (PR `#61`, `49f432f`, `aecfea4`, `786e52b`)**:
+  - **LLVM (`compiler/llvm/*`, `incremental_build.keel`, `main.keel`)**: dead-dst scalar `pop`, reverse-use-count DCE, non-escaping UTF-8 `s.bytes()` views, guarded mutable loop versioning, safe `verified_variants`, `LazySplitPlan` schema-only caching, lockstep `CompanionUnbox` cap, `-O0` `!tbaa` gating, deterministic `par.map` emission, and parallel `bootstrap_emit -j`.
+  - **Native C Runtime (`runtime/native/{keel_ops,keel_sched,keel_reactor}.c`, `keel_rt_internal.h`)**: CoW `MutMap`/`MutSet` `snapshot()`, `ByteBuf` initial cap `16 -> 64`, fast Win32 `CreateFileW`/`ReadFile` (with `FILE_TYPE_PIPE` zero-byte loop fix), cached `KeelObjGuard`, pooled task frames (`keel_frame_alloc_rt`/`keel_frame_free_rt`), 9 pooled network continuations, IOCP skip redundant `WSAGetOverlappedResult`, cached `QueryPerformanceFrequency`, and reusable per-reactor `CreateWaitableTimerExW`.
+  - **Consolidated 3-OS Seeds (`786e52b`)**: Single refresh for `x86_64-linux`, `arm64-macos`, and `x86_64-windows` (`stage2.ll == stage3.ll`: `521,255,908` bytes, SHA-256 `166ec2cd5e2cfbc98bec5a09e94db225dc7f16983b82dbafdf88c3902c41b44e`), updating CI `--archive-commit` pins to `aecfea4f27b0c52e4134dee82e6e57a13de4d587`.
+- **CLR, JVM & WASM Backends (PRs `#56`–`#58`)**:
+  - **CLR (PR `#56`, `runtime/clr/KeelClrRt.cs`, `compiler/clr/*`)**: pooled `>= 256B` socket read buffers, lazy `CancellationTokenSource`, CoW `Table.Clone()`/`Detach()`, dead-dst `popDiscard`/insert, primitive `par.map`, non-mutating `SnapshotBoxedList()`, and UTF-8 byte views.
+  - **JVM (PR `#57`, `runtime/jvm/KeelRt.java` + 65 recompiled JDK 21 `.class`, `compiler/jvm/*`)**: `KList.popDiscard()`, unboxed `LongRing` channel (with `NULL_MSG` sentinel fix), CoW `KTable`/`KSet` `snapshot()`, dead-dst `insert`, reduced `parMapI64` overhead, and `Utf8View` byte views.
+  - **WASM (PR `#58`, `runtime/keel_wasm_host.mjs`, `compiler/wasm/{wasm_w5_opt,wasm_unbox}.keel`)**: inline uncontended channel/mutex fast paths, bounded host turns (`vmTicks = 4096`) guarded by `scheduler.noImplicitYield`, `Map._entries` cache, CoW `snapshot()`, dead-dst `pop`/`insert`, non-escaping UTF-8 views, and same-block `s.bytes().len` folding under strict `Wasm_abi v3`.
+
+### Build, Test, Z3 & Harness Acceleration (PRs `#54`–`#55`)
+- **Bootstrap & Harness (PR `#54`)**: Sharded `-O0` Stage 1 link (`bootstrap/bootstrap.py`) with monotonic `timeout=` forwarding, exact `Condition`-based CPU permit pool + sharded `ll1` compile in `scripts/test_self_hosted.py`, and sharded FV-4 fallback builds (`proofs/fv4/run_diff.py`).
+- **Incremental Build, `keel test` & Z3 (PR `#55`)**: Fixed cold `keel test` DAG prewarm overlay + `early_bin_key` v2 (`incremental_build.keel`), content-derived `keel-stamp-v3` (`build_cache.keel`), early binary cache check & deferred staging (`cli_test.keel`), and logic-grouped file-batched Z3 verification (`opt_verify.keel`), cutting unchanged warm `tests/self_hosted` runs from `65.17s` to `22.93s` (`2.84×`).
+
+### Wave 6 Benchmark Highlights (`keellang/keel-benchmarks` `v1.1.0`, `174/174 OK`, 0 Parity Mismatches)
+- Measured at `4875c6f` on Windows 11 / Ryzen 7 7800X3D (`--scale full --keel-vm-reps jit`, Run 2; Keel JVM/CLR ran `3+5=8` in-process iters vs Wave 5's `1+3=4`, Win32 `15.625 ms` CPU tick quantum):
+  - **Keel JVM**: `-24.2%` wall geomean (`28.46 → 21.58 ms`, `2.575× → 1.993×` C, `2.703× → 2.271×` Java 25) and **`-31.9%` total CPU/iter** (`1,964.8 → 1,337.9 ms`, below Java 25's `1,375.0 ms`).
+  - **Keel CLR**: **`-22.4%` total CPU/iter** (`1,437.5 → 1,115.2 ms`, matching `.NET 11 JIT` `1,117.2 ms` at `110%` vs `248%` avg CPU%); wall geomean `20.28 → 22.76 ms` (`1.835× → 2.101×` C).
+  - **Keel Native**: **Lowest total CPU/iter of all 15 full-suite targets** (`367.2 ms` vs C `539.1 ms`, Go `445.3 ms`, Rust `636.7 ms`); `18.0 MB` peak RSS GM (`07`: `12.27 → 8.73 ms`, `-28.9%`), with confirmed regressions on `01` (`7.79 → 10.94 ms`) and `09` (`24.32 → 31.03 ms`) tracked for Wave 6.1.
+  - **Keel WASM (V8)**: `-4.8%` CPU (`3,890.6 → 3,703.1 ms`), `05` `35.84 → 33.09 ms`, `06` `35.94 → 32.15 ms`, `11` `184.03 → 161.63 ms` (`78.42 → 80.65 ms` GM, `1.374×` Node V8).
+
 ## [1.3.0] - 2026-12-24
 
 Minor feature & performance release (`keel 1.3.0`, bundled `std 1.3.0`) delivering the **Wave 5 cross-target compiler & runtime optimizer (`INV-087`)** plus **Phase 1 & Phase 2 zero-seed-churn build, cache, test, and CI acceleration**, while preserving Native ABI v2, `KMI1`, `Wasm_abi v3`, `keel_gc_core.{h,c}`, `keel_rt.h`, and all **59 / 59 machine-checked Rocq/Iris/CompCert/VST proofs** (`Admitted = 0`).

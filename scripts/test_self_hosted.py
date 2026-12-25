@@ -472,8 +472,8 @@ def suite_lint():
     readme_text = open(os.path.join(REPO, "README.md"), "r", encoding="utf-8").read()
     cli_main_text = open(os.path.join(compiler_dir, "cli", "cli_main.keel"), "r", encoding="utf-8").read()
     assert "Keel v1.2" in spec_text, "version_spec mismatch"
-    assert "Keel v1.3.0" in readme_text, "version_readme mismatch"
-    assert "keel 1.3.0" in cli_main_text, "version_cli mismatch"
+    assert "Keel v1.4.0" in readme_text, "version_readme mismatch"
+    assert "keel 1.4.0" in cli_main_text, "version_cli mismatch"
     checks += 3
 
     # Historical Stage 6 bootstrap assembly freshness
@@ -2621,7 +2621,7 @@ def suite_plugins_and_parallel(keel):
 
         # 1. Version & --list
         vres = run_cmd([keel, "--version"], env=env)
-        assert vres.stdout.decode("utf-8").strip() == "keel 1.3.0", f"unexpected version: {vres.stdout!r}"
+        assert vres.stdout.decode("utf-8").strip() == "keel 1.4.0", f"unexpected version: {vres.stdout!r}"
         lres = run_cmd([keel, "--list"], env=env)
         lout = lres.stdout.decode("utf-8")
         assert "build\tbuiltin" in lout and "install\tbuiltin" in lout and "uninstall\tbuiltin" in lout
@@ -2660,7 +2660,7 @@ def suite_plugins_and_parallel(keel):
         l2 = run_cmd([keel, "--list"], env=env).stdout.decode("utf-8")
         assert "hello\t" in l2
         d1 = run_cmd([keel, "hello", "a", "b"], env=env)
-        assert d1.stdout.decode("utf-8").strip() == "hello:1.3.0:a,b"
+        assert d1.stdout.decode("utf-8").strip() == "hello:1.4.0:a,b"
         assert "hello-err" in d1.stderr.decode("utf-8")
         pkg_root = os.path.join(tmp, "pkg")
         pkg_bin = os.path.join(pkg_root, "bin")
@@ -2748,7 +2748,7 @@ def suite_plugins_and_parallel(keel):
         assert bad_sub.returncode != 0, "expected --subdir .. traversal to be rejected"
         run_cmd([keel, "install", "--git", gurl, "--tag", "v1.0.0", "--bin", "keel-ghello"], env=env)
         dg = run_cmd([keel, "ghello", "ok"], env=env)
-        assert dg.stdout.decode("utf-8").strip() == "hello:1.3.0:ok"
+        assert dg.stdout.decode("utf-8").strip() == "hello:1.4.0:ok"
         run_cmd([keel, "uninstall", "keel-ghello"], env=env)
         # Subdir materialization must ignore >16 MiB sibling blobs outside --subdir (e.g. bootstrap/seeds/*.xz).
         gsub_repo = os.path.join(tmp, "git_plugin_big_sibling")
@@ -2767,7 +2767,7 @@ def suite_plugins_and_parallel(keel):
             gsub_url = "file:///" + gsub_repo.replace("\\", "/")
         run_cmd([keel, "install", "--git", gsub_url, "--tag", "v1.0.0", "--subdir", "sub", "--bin", "keel-gsub"], env=env)
         ds = run_cmd([keel, "gsub", "ok"], env=env)
-        assert ds.stdout.decode("utf-8").strip() == "hello:1.3.0:ok"
+        assert ds.stdout.decode("utf-8").strip() == "hello:1.4.0:ok"
         run_cmd([keel, "uninstall", "keel-gsub"], env=env)
         checks += 4
 
