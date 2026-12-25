@@ -1,0 +1,1000 @@
+package keel_compiler version "1.4.0"
+module ir.ir_unbox_facts
+
+import module ir.ir
+import module ir.ir_cfg_facts as cfg
+
+// Shared read-only mid-end unbox analyses, effect predicates, escape proofs,
+// and pattern recognizers consumed across LLVM, WASM, JVM, and CLR backends.
+// INV-002: depends only on `ir.ir` and `ir.ir_cfg_facts` (fan-out = 2).
+// Policy flags keep every backend-specific divergence explicit and behavior-identical.
+
+pub record IntSwitchPlan(
+  scrut: Int,
+  cases: List[Int],
+  default_lbl: Int,
+  skip_blocks: Map[Int, Bool]
+)
+
+pub record MuxPlan(
+  scrut_idx: Int,
+  case_idxs: List[Int],
+  default_idx: Int
+)
+
+pub record ConstIntTables(
+  tbl1_vals: Map[String, (Int, List[Int])],
+  tbl2_rows: Map[String, (Int, List[List[Int]], Int)],
+  order1: List[(Int, List[Int])],
+  order2: List[(Int, List[List[Int]])]
+)
+
+// ---- Effect & scalar-type predicates (shared across all 4 backends) ----
+
+pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+pub fn mut_only(es: List[String]) -> Bool / {} {
+  let mut i = 0
+  while i < es.len {
+    if es[i] != "Mut" { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} =
+  f.eff_params.len == 0 && mut_only(f.effects) &&
+    match f.declared { .None => true, .Some(es) => mut_only(es) }
+
+pub fn is_scalar_ir_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TInt => true,
+  .TFloat => true,
+  .TBool => true,
+  .TRune => true,
+  _ => false
+}
+
+// ---- Basic IR lookup, SSA indexing, use counts, and alias rewriting ----
+
+pub fn collect_slot_tys(f: ir.Func) -> Map[Int, ir.IrTy] / Mut {
+  let tys = MutMap[Int, ir.IrTy].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len { ignore(tys.insert(b.params[pi].0, b.params[pi].1)); pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len { ignore(tys.insert(b.code[ii].dst, b.code[ii].ty)); ii = ii + 1 }
+    bi = bi + 1
+  }
+  tys.snapshot()
+}
+
+pub fn find_block_by_lbl(f: ir.Func, label: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return .Some(f.blocks[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn max_ssa_in_func(f: ir.Func) -> Int / {} {
+  let mut mx = 0
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      if b.params[pi].0 > mx { mx = b.params[pi].0 }
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ins.dst > mx { mx = ins.dst }
+      let mut ai = 0
+      while ai < ins.args.len {
+        if ins.args[ai] > mx { mx = ins.args[ai] }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  mx
+}
+
+pub fn count_ssa_uses(f: ir.Func, skip_blocks: Map[Int, Bool]) -> Map[Int, Int] / Mut {
+  let uses = MutMap[Int, Int].new()
+  let bump: fn(Int) -> Unit / Mut = id => {
+    let prev = match uses.get(id) { .Some(n) => n, .None => 0 }
+    ignore(uses.insert(id, prev + 1))
+  }
+  let bump_list: fn(List[Int]) -> Unit / Mut = xs => {
+    let mut k = 0
+    while k < xs.len { bump(xs[k]); k = k + 1 }
+  }
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        bump_list(b.code[ii].args)
+        ii = ii + 1
+      }
+      match b.term {
+        .Goto(e) => bump_list(e.args),
+        .Branch(c, y, n) => { bump(c); bump_list(y.args); bump_list(n.args) },
+        .SwitchTag(v, cs, fb) => {
+          bump(v)
+          let mut ci = 0
+          while ci < cs.len { bump_list(cs[ci].1.args); ci = ci + 1 }
+          bump_list(fb.args)
+        },
+        .Return(v) => bump(v),
+        .TailSelf(xs) => bump_list(xs),
+        .Unreachable => unit
+      }
+    }
+    bi = bi + 1
+  }
+  uses.snapshot()
+}
+
+pub fn resolve_alias_chain(aliases: Map[Int, Int], ssa: Int) -> Int / {} {
+  let mut cur = ssa
+  let mut steps = 0
+  while steps < 64 {
+    match aliases.get(cur) {
+      .Some(nxt) if nxt != cur => { cur = nxt; steps = steps + 1 },
+      _ => return cur
+    }
+  }
+  cur
+}
+
+pub fn rewrite_edge_aliases(e: ir.Edge, aliases: Map[Int, Int]) -> ir.Edge / {} =
+  ir.Edge(e.label, e.args.map(a => resolve_alias_chain(aliases, a)))
+
+// ---- Non-escaping scalar Cell & local MutList analyses ----
+
+pub fn non_escaping_scalar_cells(
+  f: ir.Func,
+  allow_ty: fn(ir.IrTy) -> Bool / {}
+) -> Map[Int, ir.IrTy] / Mut {
+  let cand = MutMap[Int, ir.IrTy].new()
+  let escaped = MutMap[Int, Bool].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CellNew => match ins.ty {
+          .TCell(inner) if allow_ty(inner) => ignore(cand.insert(ins.dst, inner)),
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let ok_first = match ins.op { .CellGet => true, .CellSet => true, _ => false }
+      let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        if !(ok_first && ai == 0) {
+          match cand.get(a) { .Some(_) => ignore(escaped.insert(a, true)), .None => unit }
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    let mark_edge: fn(List[Int]) -> Unit / Mut = xs => {
+      let mut k = 0
+      while k < xs.len {
+        match cand.get(xs[k]) { .Some(_) => ignore(escaped.insert(xs[k], true)), .None => unit }
+        k = k + 1
+      }
+    }
+    match b.term {
+      .Goto(e) => mark_edge(e.args),
+      .Branch(c, y, n) => { mark_edge([c]); mark_edge(y.args); mark_edge(n.args) },
+      .SwitchTag(v, cs, fb) => {
+        mark_edge([v])
+        let mut ci = 0
+        while ci < cs.len { mark_edge(cs[ci].1.args); ci = ci + 1 }
+        mark_edge(fb.args)
+      },
+      .Return(v) => mark_edge([v]),
+      .TailSelf(xs) => mark_edge(xs),
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+  let out = MutMap[Int, ir.IrTy].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match cand.get(dst) {
+        .Some(inner) => match escaped.get(dst) {
+          .None => ignore(out.insert(dst, inner)),
+          .Some(_) => unit
+        },
+        .None => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+pub fn non_escaping_local_mut_lists(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  require_single_def: Bool,
+  allow_jvm_fusion_ops: Bool,
+  require_loop_rw: Bool
+) -> Map[Int, ir.IrTy] / Mut {
+  let defs = MutMap[Int, Int].new()
+  if require_single_def {
+    let bump: fn(Int) -> Unit / Mut = s => {
+      let n = match defs.get(s) { .Some(k) => k, .None => 0 }
+      ignore(defs.insert(s, n + 1))
+    }
+    let mut dbi = 0
+    while dbi < f.blocks.len {
+      let b = f.blocks[dbi]
+      let mut pi = 0
+      while pi < b.params.len { bump(b.params[pi].0); pi = pi + 1 }
+      let mut ii = 0
+      while ii < b.code.len { bump(b.code[ii].dst); ii = ii + 1 }
+      dbi = dbi + 1
+    }
+  }
+  let cand = MutMap[Int, ir.IrTy].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CollectionNew => {
+          let single_ok = !require_single_def || match defs.get(ins.dst) { .Some(1) => true, _ => false }
+          if single_ok {
+            match ins.ty {
+              .TMutList(.TInt) => ignore(cand.insert(ins.dst, .TInt)),
+              .TMutList(.TFloat) => ignore(cand.insert(ins.dst, .TFloat)),
+              _ => unit
+            }
+          }
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  if cand.len == 0 { return Map[Int, ir.IrTy].build { _ => unit } }
+
+  let in_loop = if require_loop_rw { cfg.loop_blocks(f) } else { MutSet[Int].new() }
+  let loop_rw = MutSet[Int].new()
+  let escaped = MutMap[Int, Bool].new()
+  let mark_esc: fn(Int) -> Unit / Mut = ssa => {
+    match cand.get(ssa) { .Some(_) => ignore(escaped.insert(ssa, true)), .None => unit }
+  }
+  let esc_list: fn(List[Int]) -> Unit / Mut = xs => {
+    let mut k = 0
+    while k < xs.len { mark_esc(xs[k]); k = k + 1 }
+  }
+  let slot_is: fn(Int, ir.IrTy) -> Bool / {} = (s, ty) => match slot_tys.get(s) {
+    .Some(t) => t == ty,
+    .None => false
+  }
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let b_in_loop = require_loop_rw && in_loop.contains(b.label)
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let mut ai = 0
+      while ai < ins.args.len {
+        let a = ins.args[ai]
+        match cand.get(a) {
+          .Some(elem_ty) => {
+            let ok = if ai != 0 {
+              false
+            } else {
+              match ins.op {
+                .Index => ins.args.len == 2 && slot_is(ins.args[1], .TInt) && ins.ty == elem_ty,
+                .FieldGet("len") => ins.args.len == 1,
+                .CollectionOp("len") => ins.args.len == 1,
+                .CollectionOp("push") => ins.args.len == 2 && slot_is(ins.args[1], elem_ty),
+                .CollectionOp("set") => ins.args.len == 3 && slot_is(ins.args[1], .TInt) && slot_is(ins.args[2], elem_ty),
+                .CollectionOp("pop") => ins.args.len == 1,
+                .CollectionOp("get") => ins.args.len == 2 && slot_is(ins.args[1], .TInt),
+                .CollectionOp("snapshot") => ins.args.len == 1,
+                .CollectionOp("__list_has_idx") if allow_jvm_fusion_ops => ins.args.len == 2 && slot_is(ins.args[1], .TInt),
+                .CollectionOp("__list_nonempty") if allow_jvm_fusion_ops => ins.args.len == 1,
+                .CollectionOp("__pop_unchecked_i64") if allow_jvm_fusion_ops => ins.args.len == 1 && elem_ty == ir.IrTy.TInt,
+                _ => false
+              }
+            }
+            if !ok {
+              ignore(escaped.insert(a, true))
+            } else if b_in_loop {
+              match ins.op {
+                .Index => ignore(loop_rw.insert(a)),
+                .CollectionOp("set") => ignore(loop_rw.insert(a)),
+                _ => unit
+              }
+            }
+          },
+          .None => unit
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    match b.term {
+      .Goto(e) => esc_list(e.args),
+      .Branch(c, y, n) => { mark_esc(c); esc_list(y.args); esc_list(n.args) },
+      .SwitchTag(v, cs, fb) => {
+        mark_esc(v)
+        let mut ci = 0
+        while ci < cs.len { esc_list(cs[ci].1.args); ci = ci + 1 }
+        esc_list(fb.args)
+      },
+      .Return(v) => mark_esc(v),
+      .TailSelf(xs) => esc_list(xs),
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+
+  let out = MutMap[Int, ir.IrTy].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match cand.get(dst) {
+        .Some(inner) => match escaped.get(dst) {
+          .None if !require_loop_rw || loop_rw.contains(dst) => ignore(out.insert(dst, inner)),
+          _ => unit
+        },
+        .None => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+// ---- Inline-safe & pure-removable op classification (WASM / JVM / CLR) ----
+
+pub fn is_inline_safe_scalar_op(
+  ins: ir.Instr,
+  slot_tys: Map[Int, ir.IrTy],
+  has_const: fn(String) -> Bool / {},
+  strict_ops: Bool
+) -> Bool / {} {
+  if !is_scalar_ir_ty(ins.ty) { return false }
+  match ins.op {
+    .Lit(.LBool(_)) => true,
+    .Lit(.LInt(_)) => true,
+    .Lit(.LFloat(_)) => true,
+    .Lit(.LRune(_)) => true,
+    .ConstGet(cname) => has_const(cname),
+    .Unary(op) => {
+      if ins.args.len != 1 { return false }
+      if strict_ops {
+        match slot_tys.get(ins.args[0]) {
+          .Some(.TInt) => op == "-" || op == "~",
+          .Some(.TFloat) => op == "-",
+          .Some(.TBool) => op == "!",
+          _ => false
+        }
+      } else {
+        match slot_tys.get(ins.args[0]) { .Some(t) => is_scalar_ir_ty(t), .None => false }
+      }
+    },
+    .Binary(op) => {
+      if op == ".." || op == "..<" || ins.args.len != 2 { return false }
+      match slot_tys.get(ins.args[0]) { .Some(t) => is_scalar_ir_ty(t), .None => false }
+    },
+    .IntOp(op) =>
+      if strict_ops {
+        op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" ||
+        op == "wrapping_neg" || op == "wrapping_shl" || op == "wrapping_shr" ||
+        op == "wrapping_ushr" || op == "to_float" || op == "to_bits" || op == "from_bits" ||
+        op == "__rotr64" || op == "__rotl64" || op == "__select"
+      } else {
+        true
+      },
+    _ => false
+  }
+}
+
+pub fn is_pure_removable_core(
+  ins: ir.Instr,
+  slot_tys: Map[Int, ir.IrTy],
+  known_ints: Map[Int, Int],
+  has_const: fn(String) -> Bool / {}
+) -> Bool / {} = match ins.op {
+  .Lit(_) => true,
+  .ConstGet(cname) => has_const(cname),
+  .Unary(op) => {
+    let at0 = if ins.args.len >= 1 { match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit } } else { ir.IrTy.TUnit }
+    match (op, at0) {
+      ("!", .TBool) => true,
+      ("~", .TInt) => true,
+      ("-", .TFloat) => true,
+      _ => false
+    }
+  },
+  .Binary(op) => {
+    if ins.args.len != 2 { return false }
+    let at0 = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+    match at0 {
+      .TInt => {
+        if op == "&" || op == "|" || op == "^" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" {
+          true
+        } else if op == "<<" || op == ">>" || op == ">>>" {
+          match known_ints.get(ins.args[1]) {
+            .Some(k) => k >= 0 && k <= 63,
+            .None => false
+          }
+        } else {
+          false
+        }
+      },
+      .TFloat => op == "+" || op == "-" || op == "*" || op == "/" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+      .TBool => op == "&&" || op == "||" || op == "==" || op == "!=",
+      .TRune => op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+      _ => false
+    }
+  },
+  .IntOp(op) =>
+    op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" || op == "wrapping_neg" ||
+    op == "wrapping_shl" || op == "wrapping_shr" || op == "wrapping_ushr" ||
+    op == "to_float" || op == "to_bits" || op == "__rotr64" || op == "__rotl64",
+  .TupleMake => true,
+  _ => false
+}
+
+// Shared managed-backend (JVM + CLR) non-panicking pure removable op subset.
+pub fn is_pure_removable_managed_extra(ins: ir.Instr) -> Bool / {} = match ins.op {
+  .IntOp(op) =>
+    op == "saturating_add" || op == "saturating_sub" || op == "saturating_mul" || op == "saturating_neg" ||
+    op == "checked_add" || op == "checked_sub" || op == "checked_mul" || op == "checked_div" || op == "checked_rem" ||
+    op == "checked_shl" || op == "checked_shr" || op == "checked_ushr" || op == "checked_neg" ||
+    op == "to_string",
+  .StringOp(op) =>
+    op == "runes" || op == "rune_spans" || op == "bytes" || op == "from_string" ||
+    op == "byte_len" || op == "concat" || op == "empty" || op == "__rune_len" || op == "show",
+  .TagIs(_) => true,
+  .Variant(_, _) => true,
+  .ListMake => true,
+  .ClosureMake(_) => true,
+  .EvidenceMake(_) => true,
+  _ => false
+}
+
+// ---- Dense entry Int switch & inline MuxPlan recognition (WASM / JVM / CLR) ----
+
+pub fn detect_entry_int_switch(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  use_counts: Map[Int, Int],
+  count_recover_preds: Bool
+) -> Option[IntSwitchPlan] / Mut {
+  let preds = MutMap[Int, Int].new()
+  let bump_p: fn(Int) -> Unit / Mut = lbl => {
+    let n = match preds.get(lbl) { .Some(v) => v, .None => 0 }
+    ignore(preds.insert(lbl, n + 1))
+  }
+  bump_p(f.entry)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    match f.blocks[bi].term {
+      .Goto(e) => bump_p(e.label),
+      .Branch(_, y, n) => { bump_p(y.label); bump_p(n.label) },
+      .SwitchTag(_, cs, fb) => {
+        let mut ci = 0
+        while ci < cs.len { bump_p(cs[ci].1.label); ci = ci + 1 }
+        bump_p(fb.label)
+      },
+      .TailSelf(_) => bump_p(f.entry),
+      _ => unit
+    }
+    if count_recover_preds {
+      let mut rii = 0
+      while rii < f.blocks[bi].code.len {
+        match f.blocks[bi].code[rii].op { .RecoverEnter(hlbl) => bump_p(hlbl), _ => unit }
+        rii = rii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let cases = MutList[Int].new()
+  let skip = MutMap[Int, Bool].new()
+  let seen = MutMap[Int, Bool].new()
+  let mut cur_lbl = f.entry
+  let mut expected = 0
+  let mut scrut = -1
+
+  while true {
+    match seen.get(cur_lbl) { .Some(true) => break, _ => unit }
+    let b = match find_block_by_lbl(f, cur_lbl) { .Some(blk) => blk, .None => break }
+    if expected > 0 {
+      let pc = match preds.get(cur_lbl) { .Some(v) => v, .None => 0 }
+      if b.params.len != 0 || pc != 1 { break }
+    }
+    if b.code.len != 2 { break }
+    let i0 = b.code[0]
+    let i1 = b.code[1]
+    let k_ok = match i0.op { .Lit(.LInt(v)) => v == expected, _ => false }
+    if !k_ok { break }
+    let u0 = match use_counts.get(i0.dst) { .Some(n) => n, .None => 0 }
+    let u1 = match use_counts.get(i1.dst) { .Some(n) => n, .None => 0 }
+    if u0 != 1 || u1 != 1 { break }
+    let cand_scrut = match i1.op {
+      .Binary("==") if i1.args.len == 2 => {
+        if i1.args[1] == i0.dst { i1.args[0] }
+        else if i1.args[0] == i0.dst { i1.args[1] }
+        else { -1 }
+      },
+      _ => -1
+    }
+    if cand_scrut < 0 { break }
+    let is_int = match slot_tys.get(cand_scrut) { .Some(.TInt) => true, _ => false }
+    if !is_int { break }
+    if expected == 0 {
+      scrut = cand_scrut
+    } else if cand_scrut != scrut {
+      break
+    }
+    match b.term {
+      .Branch(cond, yes_e, no_e) if cond == i1.dst && yes_e.args.len == 0 && no_e.args.len == 0 => {
+        ignore(seen.insert(cur_lbl, true))
+        if expected > 0 { ignore(skip.insert(cur_lbl, true)) }
+        cases.push(yes_e.label)
+        cur_lbl = no_e.label
+        expected = expected + 1
+      },
+      _ => break
+    }
+  }
+
+  if cases.len < 4 || scrut < 0 { return .None }
+  .Some(IntSwitchPlan(scrut, cases.snapshot(), cur_lbl, skip.snapshot()))
+}
+
+pub fn prepare_mux_plan(
+  raw_f: ir.Func,
+  ret_ok: fn(ir.IrTy) -> Bool / {},
+  arm_ty_ok: fn(ir.IrTy, ir.IrTy) -> Bool / {},
+  opt_fn: fn(ir.Func) -> ir.Func / Mut,
+  count_recover_preds: Bool
+) -> Option[MuxPlan] / Mut {
+  if !ret_ok(raw_f.ret) || raw_f.params.len < 5 || raw_f.params.len > 33 { return .None }
+  let f = opt_fn(raw_f)
+  let eb = match find_block_by_lbl(f, f.entry) { .Some(b) => b, .None => return .None }
+  if eb.params.len != f.params.len { return .None }
+  let param_pos = MutMap[Int, Int].new()
+  let mut pi = 0
+  while pi < eb.params.len {
+    ignore(param_pos.insert(eb.params[pi].0, pi))
+    pi = pi + 1
+  }
+  let st = collect_slot_tys(f)
+  let empty_skip = Map[Int, Bool].build { _ => unit }
+  let uses0 = count_ssa_uses(f, empty_skip)
+  let sw = match detect_entry_int_switch(f, st, uses0, count_recover_preds) { .Some(s) => s, .None => return .None }
+  if sw.cases.len < 4 || sw.cases.len > 32 { return .None }
+  let scrut_idx = match param_pos.get(sw.scrut) { .Some(i) => i, .None => return .None }
+  if f.params[scrut_idx] != ir.IrTy.TInt { return .None }
+  let ppos = param_pos.snapshot()
+  let arm_pidx: fn(Int) -> Option[Int] / {} = lbl => match find_block_by_lbl(f, lbl) {
+    .Some(blk) if blk.params.len == 0 && blk.code.len == 0 => match blk.term {
+      .Return(rv) => match ppos.get(rv) {
+        .Some(idx) if arm_ty_ok(f.params[idx], f.ret) => .Some(idx),
+        _ => .None
+      },
+      _ => .None
+    },
+    _ => .None
+  }
+  let cidxs = MutList[Int].new()
+  let mut ci = 0
+  while ci < sw.cases.len {
+    match arm_pidx(sw.cases[ci]) {
+      .Some(idx) => cidxs.push(idx),
+      .None => return .None
+    }
+    ci = ci + 1
+  }
+  let def_idx = match arm_pidx(sw.default_lbl) { .Some(idx) => idx, .None => return .None }
+  .Some(MuxPlan(scrut_idx, cidxs.snapshot(), def_idx))
+}
+
+// ---- Program-level CTFE reachability, scalar consts, schemas, & const Int tables ----
+
+pub fn compute_ctfe_reachable(
+  prog: ir.Program,
+  fn_ids: Map[String, Int],
+  include_witness: Bool
+) -> Map[Int, Bool] / Mut {
+  let reach = MutMap[Int, Bool].new()
+  let q = MutList[Int].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    match fn_ids.get(prog.consts[ci].1) {
+      .Some(id) => match reach.get(id) {
+        .None => { ignore(reach.insert(id, true)); q.push(id) },
+        .Some(_) => unit
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  let mark_name: fn(String) -> Unit / Mut = name => match fn_ids.get(name) {
+    .Some(tid) => match reach.get(tid) {
+      .None => { ignore(reach.insert(tid, true)); q.push(tid) },
+      .Some(_) => unit
+    },
+    .None => unit
+  }
+  let mut head = 0
+  while head < q.len {
+    let fid = q[head]
+    head = head + 1
+    let f = prog.functions[fid]
+    let evs = MutList[String].new()
+    if include_witness {
+      let mut ebi = 0
+      while ebi < f.blocks.len {
+        let b = f.blocks[ebi]
+        let mut eii = 0
+        while eii < b.code.len {
+          match b.code[eii].op {
+            .EvidenceMake(ename) => evs.push(ename),
+            _ => unit
+          }
+          eii = eii + 1
+        }
+        ebi = ebi + 1
+      }
+    }
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        match b.code[ii].op {
+          .CallDirect(name) => mark_name(name),
+          .ClosureMake(name) => mark_name(name),
+          .CallWitness(mname) if include_witness => {
+            let mut ei = 0
+            while ei < evs.len {
+              mark_name(evs[ei].concat(".").concat(mname))
+              ei = ei + 1
+            }
+          },
+          _ => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+  }
+  reach.snapshot()
+}
+
+pub fn collect_scalar_const_info(
+  prog: ir.Program,
+  fn_ids: Map[String, Int]
+) -> (Map[String, ir.Literal], Map[String, Int]) / Mut {
+  let lits = MutMap[String, ir.Literal].new()
+  let ids = MutMap[String, Int].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let (cname, init_fn) = prog.consts[ci]
+    ignore(ids.insert(cname, ci))
+    match fn_ids.get(init_fn) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        if f.blocks.len == 1 && f.blocks[0].code.len == 1 {
+          let ins = f.blocks[0].code[0]
+          match f.blocks[0].term {
+            .Return(ret_s) if ret_s == ins.dst => match ins.op {
+              .Lit(.LInt(n)) => ignore(lits.insert(cname, .LInt(n))),
+              .Lit(.LFloat(bits)) => ignore(lits.insert(cname, .LFloat(bits))),
+              .Lit(.LBool(bv)) => ignore(lits.insert(cname, .LBool(bv))),
+              .Lit(.LRune(cp)) => ignore(lits.insert(cname, .LRune(cp))),
+              _ => unit
+            },
+            _ => unit
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  (lits.snapshot(), ids.snapshot())
+}
+
+pub fn build_schema_maps(
+  prog: ir.Program
+) -> (Map[String, Map[String, Int]], Map[String, Int], Map[String, Int]) / Mut {
+  let sfields = MutMap[String, Map[String, Int]].new()
+  let skinds = MutMap[String, Int].new()
+  let sids = MutMap[String, Int].new()
+  let mut i = 0
+  while i < prog.schemas.len {
+    let (sname, sch) = prog.schemas[i]
+    ignore(sids.insert(sname, i))
+    match ir.schema_body(sch) {
+      .Record(fs) => {
+        ignore(skinds.insert(sname, 0))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Class(fs) => {
+        ignore(skinds.insert(sname, 1))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Enum(_) => ignore(skinds.insert(sname, 2)),
+      .Poly(_, _) => ignore(skinds.insert(sname, 2))
+    }
+    i = i + 1
+  }
+  (sfields.snapshot(), skinds.snapshot(), sids.snapshot())
+}
+
+pub fn collect_const_int_tables(
+  prog: ir.Program,
+  fn_ids: Map[String, Int],
+  require_pure_entry: Bool,
+  require_rect_2d: Bool
+) -> ConstIntTables / Mut {
+  let tbl1_m = MutMap[String, (Int, List[Int])].new()
+  let tbl2_m = MutMap[String, (Int, List[List[Int]], Int)].new()
+  let ord1 = MutList[(Int, List[Int])].new()
+  let ord2 = MutList[(Int, List[List[Int]])].new()
+  let mut ci = 0
+  while ci < prog.consts.len {
+    let (cname, init_fn) = prog.consts[ci]
+    match fn_ids.get(init_fn) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        let fn_ok = f.blocks.len == 1 && (!require_pure_entry || (is_pure_fn(f) && f.params.len == 0))
+        if fn_ok {
+          let b = f.blocks[0]
+          let blk_ok = !require_pure_entry || (b.label == f.entry && b.params.len == 0)
+          if blk_ok {
+            match b.term {
+              .Return(ret_s) => {
+                let int_lits = MutMap[Int, Int].new()
+                let int_lists = MutMap[Int, List[Int]].new()
+                let int_list2 = MutMap[Int, List[List[Int]]].new()
+                let mut ok = true
+                let mut ii = 0
+                while ii < b.code.len && ok {
+                  let ins = b.code[ii]
+                  match ins.op {
+                    .Lit(.LInt(v)) => ignore(int_lits.insert(ins.dst, v)),
+                    .ListMake if ins.ty == ir.IrTy.TList(.TInt) => {
+                      let row = MutList[Int].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && ok {
+                        match int_lits.get(ins.args[ai]) {
+                          .Some(v) => row.push(v),
+                          .None => { ok = false }
+                        }
+                        ai = ai + 1
+                      }
+                      if ok { ignore(int_lists.insert(ins.dst, row.snapshot())) }
+                    },
+                    .ListMake if ins.ty == ir.IrTy.TList(.TList(.TInt)) => {
+                      let rows = MutList[List[Int]].new()
+                      let mut ai = 0
+                      while ai < ins.args.len && ok {
+                        match int_lists.get(ins.args[ai]) {
+                          .Some(r) => rows.push(r),
+                          .None => { ok = false }
+                        }
+                        ai = ai + 1
+                      }
+                      if ok { ignore(int_list2.insert(ins.dst, rows.snapshot())) }
+                    },
+                    _ => { ok = false }
+                  }
+                  ii = ii + 1
+                }
+                if ok {
+                  match int_list2.get(ret_s) {
+                    .Some(rows) if rows.len > 0 && rows.len <= 256 => {
+                      if require_rect_2d {
+                        let uni = rows[0].len
+                        let mut rect = uni > 0 && uni <= 1024
+                        let mut ri = 1
+                        while ri < rows.len && rect {
+                          if rows[ri].len != uni { rect = false }
+                          ri = ri + 1
+                        }
+                        if rect {
+                          ignore(tbl2_m.insert(cname, (ci, rows, uni)))
+                          ord2.push((ci, rows))
+                        }
+                      } else {
+                        let mut uni = rows[0].len
+                        let mut ri = 1
+                        while ri < rows.len {
+                          if rows[ri].len != uni { uni = -1 }
+                          ri = ri + 1
+                        }
+                        ignore(tbl2_m.insert(cname, (ci, rows, uni)))
+                        ord2.push((ci, rows))
+                      }
+                    },
+                    _ => match int_lists.get(ret_s) {
+                      .Some(vals) if vals.len > 0 && vals.len <= 1024 => {
+                        ignore(tbl1_m.insert(cname, (ci, vals)))
+                        ord1.push((ci, vals))
+                      },
+                      _ => unit
+                    }
+                  }
+                }
+              },
+              _ => unit
+            }
+          }
+        }
+      },
+      .None => unit
+    }
+    ci = ci + 1
+  }
+  ConstIntTables(tbl1_m.snapshot(), tbl2_m.snapshot(), ord1.snapshot(), ord2.snapshot())
+}
+
+// ---- Non-reentrant leaf & fusible branch condition predicates (JVM / CLR) ----
+
+pub fn is_direct_non_reentrant_collection_op(
+  op: String,
+  rty: ir.IrTy,
+  argc: Int,
+  allow_jvm_list_ops: Bool,
+  allow_clr_builder_ops: Bool
+) -> Bool / {} {
+  if (op == "len" || op == "snapshot") && argc == 1 { return true }
+  if op == "byte_at" && argc == 2 { return true }
+  if op == "entries" && argc == 1 {
+    return match rty { .TMap(_, _) => true, .TMutMap(_, _) => true, _ => false }
+  }
+  let is_list_like = match rty {
+    .TList(_) => true, .TMutList(_) => true, .TScopedMut(.TList(_)) => true, _ => false
+  }
+  if is_list_like {
+    if (op == "push" || op == "get" || op == "join") && argc == 2 { return true }
+    if allow_jvm_list_ops && (op == "__get_or_null" || op == "__list_has_idx") && argc == 2 { return true }
+    if op == "set" && argc == 3 { return true }
+    if op == "pop" && argc == 1 { return true }
+    if allow_jvm_list_ops && (op == "__pop_or_null" || op == "__list_nonempty" || op == "__pop_unchecked_i64") && argc == 1 { return true }
+  }
+  let is_byte_builder = match rty { .TScopedMut(.TBytes) => true, _ => false }
+  if is_byte_builder {
+    if (op == "push_byte" || op == "push_string" || op == "push_slice") && argc == 2 { return true }
+    if allow_clr_builder_ops && (op == "__push_byte_u8" || op == "__push_u64_le") && argc == 2 { return true }
+    if allow_clr_builder_ops && op == "__push_bytes8" && argc == 9 { return true }
+    if op == "set_byte" && argc == 3 { return true }
+  }
+  false
+}
+
+pub fn func_may_reenter_keel(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  skip_blocks: Map[Int, Bool],
+  call_direct_reenters: fn(ir.Instr, String) -> Bool / {},
+  defer_reenters: Bool,
+  allow_jvm_list_ops: Bool,
+  allow_clr_builder_ops: Bool
+) -> Bool / {} {
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let re = match ins.op {
+          .CallDirect(cname) => call_direct_reenters(ins, cname),
+          .CallIndirect => true,
+          .CallWitness(_) => true,
+          .DeferPush => defer_reenters,
+          .DeferRun => defer_reenters,
+          .Binary(op) if (op == "==" || op == "!=") && ins.args.len == 2 => {
+            let at0 = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            !is_scalar_ir_ty(at0)
+          },
+          .CollectionOp(op) => {
+            let rty = if ins.args.len >= 1 {
+              match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            } else { ir.IrTy.TUnit }
+            !is_direct_non_reentrant_collection_op(op, rty, ins.args.len, allow_jvm_list_ops, allow_clr_builder_ops)
+          },
+          .BuilderOp(op) => {
+            let rty = if ins.args.len >= 1 {
+              match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            } else { ir.IrTy.TUnit }
+            !is_direct_non_reentrant_collection_op(op, rty, ins.args.len, allow_jvm_list_ops, allow_clr_builder_ops)
+          },
+          _ => false
+        }
+        if re { return true }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+pub fn is_fusible_cond(
+  ins: ir.Instr,
+  slot_tys: Map[Int, ir.IrTy],
+  allow_float: Bool,
+  allow_null_check: Bool
+) -> Bool / {} = match ins.op {
+  .Unary("!") if ins.args.len == 1 => match slot_tys.get(ins.args[0]) {
+    .Some(.TBool) => true,
+    _ => false
+  },
+  .TagIs(_) => ins.args.len == 1,
+  .IntOp(op) if allow_null_check => (op == "__is_nonnull" || op == "__is_null") && ins.args.len == 1,
+  .Binary(op) if ins.args.len == 2 => {
+    let at0 = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+    match at0 {
+      .TInt => op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+      .TFloat if allow_float => op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+      .TBool => op == "==" || op == "!=",
+      .TRune => op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=",
+      _ => false
+    }
+  },
+  _ => false
+}

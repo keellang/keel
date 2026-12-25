@@ -3,31 +3,19 @@ module llvm.llvm_unbox_analysis
 
 import module ir.ir
 import module ir.ir_rules as r
+import module ir.ir_unbox_facts as uf
 import module llvm.llvm_abi as abi
 import module llvm.llvm_simd as simd
 import module llvm.llvm_const_tbl as ctbl
 
-pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
-  f.effects.len == 0 && f.eff_params.len == 0 &&
-    match f.declared { .None => true, .Some(es) => es.len == 0 }
+pub fn is_pure_fn(f: ir.Func) -> Bool / {} = uf.is_pure_fn(f)
 
-fn all_mut_effects(es: List[String]) -> Bool / {} {
-  let mut ok = true
-  es.for_each(e => if e != "Mut" { ok = false })
-  ok
-}
-
-pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} =
-  f.eff_params.len == 0 && all_mut_effects(f.effects) &&
-    match f.declared { .None => true, .Some(es) => all_mut_effects(es) }
+pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} = uf.is_mut_only_fn(f)
 
 pub fn is_unbox_eligible_fn(f: ir.Func) -> Bool / {} =
   is_pure_fn(f) || is_mut_only_fn(f)
 
-fn is_non_simd_scalar(ty: ir.IrTy) -> Bool / {} = match ty {
-  .TInt => true, .TFloat => true, .TBool => true, .TRune => true,
-  _ => false
-}
+fn is_non_simd_scalar(ty: ir.IrTy) -> Bool / {} = uf.is_scalar_ir_ty(ty)
 
 // Exhaustive match mirroring `emit_unbox_instr` in `llvm_emit.keel`.
 // Rejects guards, IO, Async, Atomics, Mutex, Channel, Task, and Trace so
@@ -319,46 +307,6 @@ pub fn eligible_local_cells(f: ir.Func, st: Map[Int, ir.IrTy],
   non_escaping_scalar_cells_with(f, st, is_pure_fn(f))
 }
 
-fn mutlist_block_succs(b: ir.Block, entry: Int) -> List[Int] / {} = match b.term {
-  .Goto(e) => [e.label],
-  .Branch(_, y, n) => [y.label, n.label],
-  .SwitchTag(_, cs, fb) => List[Int].build { out =>
-    cs.for_each(c => out.push(c.1.label))
-    out.push(fb.label)
-  },
-  .TailSelf(_) => [entry],
-  _ => []
-}
-
-fn mutlist_loop_blocks(f: ir.Func) -> MutSet[Int] / Mut {
-  let succs = MutMap[Int, List[Int]].new()
-  f.blocks.for_each(b => ignore(succs.insert(b.label, mutlist_block_succs(b, f.entry))))
-  let in_loop = MutSet[Int].new()
-  f.blocks.for_each(b => {
-    let target = b.label
-    let seen = MutSet[Int].new()
-    let wl = MutList[Int].new()
-    match succs.get(target) {
-      .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
-      .None => unit
-    }
-    let mut wi = 0
-    while wi < wl.len && !in_loop.contains(target) {
-      let cur = wl[wi]
-      wi = wi + 1
-      if cur == target {
-        ignore(in_loop.insert(target))
-      } else {
-        match succs.get(cur) {
-          .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
-          .None => unit
-        }
-      }
-    }
-  })
-  in_loop
-}
-
 // Local, uniquely-owned, non-escaping `MutList[Int]` / `MutList[Float]` created
 // via `CollectionNew` in `f`, never aliased/escaped/iterated, and indexed/set
 // inside a loop. Safe for:
@@ -370,81 +318,7 @@ pub fn non_escaping_typed_mutlists(f: ir.Func, st: Map[Int, ir.IrTy],
   if ctfe_reachable || has_dbg {
     return Map[Int, ir.IrTy].build { _ => unit }
   }
-  let defs = MutMap[Int, Int].new()
-  f.blocks.for_each(b => {
-    b.params.for_each(p => bump_def(defs, p.0))
-    b.code.for_each(ins => bump_def(defs, ins.dst))
-  })
-  let cand = MutMap[Int, ir.IrTy].new()
-  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
-    .CollectionNew if is_single_def(defs, ins.dst) => match ins.ty {
-      .TMutList(.TInt) => ignore(cand.insert(ins.dst, .TInt)),
-      .TMutList(.TFloat) => ignore(cand.insert(ins.dst, .TFloat)),
-      _ => unit
-    },
-    _ => unit
-  }))
-  if cand.len == 0 { return Map[Int, ir.IrTy].build { _ => unit } }
-  let in_loop = mutlist_loop_blocks(f)
-  let loop_rw = MutSet[Int].new()
-  f.blocks.for_each(b => {
-    let b_in_loop = in_loop.contains(b.label)
-    b.code.for_each(ins => {
-      let mut ai = 0
-      while ai < ins.args.len {
-        let s = ins.args[ai]
-        if ai == 0 {
-          match cand.get(s) {
-            .Some(et) => {
-              let ok = match ins.op {
-                .Index => ins.args.len == 2 && slot_is_in(st, ins.args[1], .TInt) && ins.ty == et,
-                .CollectionOp("set") => ins.args.len == 3 && slot_is_in(st, ins.args[1], .TInt) && slot_is_in(st, ins.args[2], et),
-                .CollectionOp("push") => ins.args.len == 2 && slot_is_in(st, ins.args[1], et),
-                .CollectionOp("pop") => ins.args.len == 1,
-                .CollectionOp("len") => ins.args.len == 1,
-                .FieldGet("len") => ins.args.len == 1,
-                .CollectionOp("get") => ins.args.len == 2 && slot_is_in(st, ins.args[1], .TInt),
-                .CollectionOp("snapshot") => ins.args.len == 1,
-                _ => false
-              }
-              if !ok {
-                ignore(cand.remove(s))
-              } else if b_in_loop {
-                match ins.op {
-                  .Index => ignore(loop_rw.insert(s)),
-                  .CollectionOp("set") => ignore(loop_rw.insert(s)),
-                  _ => unit
-                }
-              }
-            },
-            .None => unit
-          }
-        } else {
-          ignore(cand.remove(s))
-        }
-        ai = ai + 1
-      }
-    })
-    match b.term {
-      .Goto(edge) => edge.args.for_each(a => ignore(cand.remove(a))),
-      .Branch(v, yes, no) => {
-        ignore(cand.remove(v))
-        yes.args.for_each(a => ignore(cand.remove(a)))
-        no.args.for_each(a => ignore(cand.remove(a)))
-      },
-      .SwitchTag(v, cases, fallback) => {
-        ignore(cand.remove(v))
-        cases.for_each(c => c.1.args.for_each(a => ignore(cand.remove(a))))
-        fallback.args.for_each(a => ignore(cand.remove(a)))
-      },
-      .Return(v) => ignore(cand.remove(v)),
-      .TailSelf(args) => args.for_each(a => ignore(cand.remove(a))),
-      .Unreachable => unit
-    }
-  })
-  Map[Int, ir.IrTy].build { out =>
-    cand.entries().for_each(p => if loop_rw.contains(p.0) { ignore(out.insert(p.0, p.1)) })
-  }
+  uf.non_escaping_local_mut_lists(f, st, true, false, true)
 }
 
 pub fn is_list_slot(st: Map[Int, ir.IrTy], slot: Int) -> Bool / {} = match st.get(slot) {
