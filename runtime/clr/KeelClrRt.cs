@@ -15,6 +15,8 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,6 +27,9 @@ namespace Keel.Clr
     public delegate void InitFn(Rt rt);
     public delegate int StepFn(Frame f, Rt rt);
     public delegate Val FastFn(Rt rt, int depth, Val[] args);
+    public delegate Val Fast0_VFn(Rt rt, int depth);
+    public delegate Val FastV_VFn(Rt rt, int depth, Val a0);
+    public delegate long FastII_IFn(Rt rt, int depth, long a0, long a1);
     public delegate long MapI64Fn(Rt rt, int depth, long value);
     public delegate double MapF64Fn(Rt rt, int depth, double value);
 
@@ -85,108 +90,188 @@ namespace Keel.Clr
         public Box(T value) { Value = value; }
     }
 
-    public sealed class Entry
+    public struct TableNode
     {
         public long Hash;
+        public long KeyI64;
+        public long ItemI64;
         public Val Key;
         public Val Item;
-        public Entry Next;
+        public int BucketNext;
+        public int OrderPrev;
+        public int OrderNext;
 
-        public Entry(long hash, Val key, Val item, Entry next)
-        {
-            Hash = hash;
-            Key = key;
-            Item = item;
-            Next = next;
-        }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val KeyVal() { return Key ?? Val.MakeInt(KeyI64); }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val ItemVal() { return Item ?? Val.MakeInt(ItemI64); }
+        [MethodImpl((MethodImplOptions)256)]
+        public Val SomeItemVal() { return Item == null ? Val.SomeI64(ItemI64) : Val.Some(Item); }
     }
 
     public sealed class Table
     {
-        public List<Entry> Ordered;
+        public int[] Buckets;
+        public TableNode[] Nodes;
+        public int Count;
+        public int HighWater;
+        public int FreeHead;
+        public int OrderHead;
+        public int OrderTail;
         private bool _shared;
 
-        public Table() { Ordered = new List<Entry>(); }
+        [MethodImpl((MethodImplOptions)256)]
+        public Table()
+        {
+            FreeHead = -1;
+            OrderHead = -1;
+            OrderTail = -1;
+        }
+
         private Table(Table source)
         {
-            Ordered = source.Ordered;
             Buckets = source.Buckets;
+            Nodes = source.Nodes;
+            Count = source.Count;
+            HighWater = source.HighWater;
+            FreeHead = source.FreeHead;
+            OrderHead = source.OrderHead;
+            OrderTail = source.OrderTail;
             _shared = true;
         }
-        public Entry[] Buckets;
 
         [MethodImpl((MethodImplOptions)256)]
-        public Entry FirstInBucket(long h)
+        public int FirstInBucket(long h)
         {
-            Entry[] b = Buckets;
-            return b == null ? null : b[(int)h & (b.Length - 1)];
+            int[] b = Buckets;
+            return b == null ? -1 : b[(int)h & (b.Length - 1)];
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void InitStorage()
+        {
+            int[] b = new int[8];
+            Array.Fill(b, -1);
+            Buckets = b;
+            Nodes = new TableNode[8];
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private void Rehash(int newCap)
         {
-            Entry[] nb = new Entry[newCap];
+            int[] nb = new int[newCap];
+            Array.Fill(nb, -1);
             int mask = newCap - 1;
-            int n = Ordered.Count;
-            for (int i = 0; i < n; i++)
+            TableNode[] nodes = Nodes;
+            for (int cur = OrderHead; cur >= 0; cur = nodes[cur].OrderNext)
             {
-                Entry e = Ordered[i];
-                int idx = (int)e.Hash & mask;
-                e.Next = nb[idx];
-                nb[idx] = e;
+                int idx = (int)nodes[cur].Hash & mask;
+                nodes[cur].BucketNext = nb[idx];
+                nb[idx] = cur;
             }
             Buckets = nb;
         }
 
-        public void Add(long h, Val key, Val item)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowNodes()
         {
-            if (_shared) Detach(null);
-            Entry[] b = Buckets;
+            Array.Resize(ref Nodes, Nodes.Length * 2);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        private void AddRaw(long h, long keyI64, Val keyObj, long itemI64, Val itemObj)
+        {
+            if (_shared) Detach();
+            int[] b = Buckets;
             if (b == null)
             {
-                b = new Entry[8];
-                Buckets = b;
+                InitStorage();
+                b = Buckets;
             }
-            else if (Ordered.Count >= b.Length)
+            else if (Count >= b.Length)
             {
                 Rehash(b.Length * 2);
                 b = Buckets;
             }
-            int idx = (int)h & (b.Length - 1);
-            Entry e = new Entry(h, key, item, b[idx]);
-            b[idx] = e;
-            Ordered.Add(e);
+            int slot;
+            if (FreeHead >= 0)
+            {
+                slot = FreeHead;
+                FreeHead = Nodes[slot].BucketNext;
+            }
+            else
+            {
+                if (HighWater == Nodes.Length) GrowNodes();
+                slot = HighWater++;
+            }
+            int bIdx = (int)h & (b.Length - 1);
+            ref TableNode n = ref Nodes[slot];
+            n.Hash = h;
+            n.KeyI64 = keyI64;
+            n.Key = keyObj;
+            n.ItemI64 = itemI64;
+            n.Item = itemObj;
+            n.BucketNext = b[bIdx];
+            b[bIdx] = slot;
+            int tail = OrderTail;
+            n.OrderPrev = tail;
+            n.OrderNext = -1;
+            if (tail < 0) OrderHead = slot;
+            else Nodes[tail].OrderNext = slot;
+            OrderTail = slot;
+            Count++;
         }
 
-        public void Remove(Entry target)
+        [MethodImpl((MethodImplOptions)256)]
+        public void Add(long h, Val key, Val item)
         {
-            if (_shared) target = Detach(target);
-            Entry[] b = Buckets;
-            if (b != null)
+            bool kInt = key.Kind == ValKind.Int;
+            bool vInt = item.Kind == ValKind.Int;
+            AddRaw(h, kInt ? key.I : 0L, kInt ? null : key, vInt ? item.I : 0L, vInt ? null : item);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public void AddI64Val(long h, long key, Val item)
+        {
+            bool vInt = item.Kind == ValKind.Int;
+            AddRaw(h, key, null, vInt ? item.I : 0L, vInt ? null : item);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public void AddI64I64(long h, long key, long item)
+        {
+            AddRaw(h, key, null, item, null);
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        public void RemoveAt(int slot)
+        {
+            if (_shared) Detach();
+            int[] b = Buckets;
+            TableNode[] nodes = Nodes;
+            int bIdx = (int)nodes[slot].Hash & (b.Length - 1);
+            int prev = -1;
+            int cur = b[bIdx];
+            while (cur >= 0)
             {
-                int idx = (int)target.Hash & (b.Length - 1);
-                Entry prev = null;
-                Entry cur = b[idx];
-                while (cur != null)
+                if (cur == slot)
                 {
-                    if (object.ReferenceEquals(cur, target))
-                    {
-                        if (prev == null) b[idx] = cur.Next;
-                        else prev.Next = cur.Next;
-                        cur.Next = null;
-                        break;
-                    }
-                    prev = cur;
-                    cur = cur.Next;
-                }
-            }
-            for (int i = 0; i < Ordered.Count; i++)
-            {
-                if (object.ReferenceEquals(Ordered[i], target))
-                {
-                    Ordered.RemoveAt(i);
+                    if (prev < 0) b[bIdx] = nodes[cur].BucketNext;
+                    else nodes[prev].BucketNext = nodes[cur].BucketNext;
                     break;
                 }
+                prev = cur;
+                cur = nodes[cur].BucketNext;
             }
+            int op = nodes[slot].OrderPrev;
+            int on = nodes[slot].OrderNext;
+            if (op < 0) OrderHead = on; else nodes[op].OrderNext = on;
+            if (on < 0) OrderTail = op; else nodes[on].OrderPrev = op;
+            nodes[slot].Key = null;
+            nodes[slot].Item = null;
+            nodes[slot].BucketNext = FreeHead;
+            FreeHead = slot;
+            Count--;
         }
 
         public Table Clone()
@@ -195,36 +280,51 @@ namespace Keel.Clr
             return new Table(this);
         }
 
-        // Entries and their bucket links are shared too. Remap a lookup made
-        // before detaching by identity, preserving the original insertion order.
-        private Entry Detach(Entry target)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Detach()
         {
-            List<Entry> old = Ordered;
-            Table copy = new Table();
-            int n = old.Count;
-            if (n > 0)
+            if (Count == 0 || Buckets == null)
             {
-                int cap = 8;
-                while (cap < n) cap *= 2;
-                copy.Buckets = new Entry[cap];
-                copy.Ordered.Capacity = n;
+                Buckets = null;
+                Nodes = null;
+                HighWater = 0;
+                FreeHead = -1;
+                OrderHead = -1;
+                OrderTail = -1;
+                _shared = false;
+                return;
             }
-            Entry replacement = null;
-            foreach (Entry e in old)
-            {
-                copy.Add(e.Hash, e.Key, e.Item);
-                if (e == target) replacement = copy.Ordered[copy.Ordered.Count - 1];
-            }
-            Ordered = copy.Ordered;
-            Buckets = copy.Buckets;
+            Buckets = (int[])Buckets.Clone();
+            TableNode[] copyNodes = new TableNode[Nodes.Length];
+            Array.Copy(Nodes, 0, copyNodes, 0, HighWater);
+            Nodes = copyNodes;
             _shared = false;
-            return replacement;
         }
 
-        internal void Replace(Entry target, Val item)
+        [MethodImpl((MethodImplOptions)256)]
+        internal void ReplaceAt(int slot, Val item)
         {
-            if (_shared) target = Detach(target);
-            target.Item = item;
+            if (_shared) Detach();
+            ref TableNode n = ref Nodes[slot];
+            if (item.Kind == ValKind.Int)
+            {
+                n.ItemI64 = item.I;
+                n.Item = null;
+            }
+            else
+            {
+                n.Item = item;
+                n.ItemI64 = 0L;
+            }
+        }
+
+        [MethodImpl((MethodImplOptions)256)]
+        internal void ReplaceAtI64(int slot, long item)
+        {
+            if (_shared) Detach();
+            ref TableNode n = ref Nodes[slot];
+            n.ItemI64 = item;
+            n.Item = null;
         }
     }
 
@@ -248,6 +348,37 @@ namespace Keel.Clr
         public SimdF64x2(double lo, double hi) { V = Vector128.Create(lo, hi); }
         public double Lo { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(0); } }
         public double Hi { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { return V.GetElement(1); } }
+    }
+
+    public readonly struct SimdU8x16
+    {
+        public readonly Vector128<byte> V;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdU8x16(Vector128<byte> v) { V = v; }
+    }
+
+    public readonly struct SimdI32x4
+    {
+        public readonly Vector128<int> V;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SimdI32x4(Vector128<int> v) { V = v; }
+    }
+
+    public struct UnboxGuardSlot
+    {
+        public int Kind; // >0: 1-based handlerOrd; 0: Val closure in Val0; -1: 0-cap Fid; -2: 1-cap (Fid, Val0)
+        public int Fid;
+        public Val Val0;
+    }
+
+    public struct UnboxGuard
+    {
+        public int Count;
+        public UnboxGuardSlot S0;
+        public UnboxGuardSlot S1;
+        public UnboxGuardSlot S2;
+        public UnboxGuardSlot S3;
+        public UnboxGuardSlot[] Overflow;
     }
 
     public sealed class FastListI64
@@ -348,38 +479,90 @@ namespace Keel.Clr
 
     public sealed class ByteBuf
     {
+        [ThreadStatic]
+        private static byte[] _tlsScratch;
+
         public byte[] Data;
         public int Len;
+        public bool Frozen;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ByteBuf(int cap)
         {
-            Data = new byte[cap > 16 ? cap : 64];
+            byte[] s = _tlsScratch;
+            if (s != null && s.Length >= cap)
+            {
+                _tlsScratch = null;
+                Data = s;
+            }
+            else
+            {
+                Data = GC.AllocateUninitializedArray<byte>(cap > 4096 ? cap : 4096);
+            }
             Len = 0;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void Grow(int minCap)
+        public static void ThrowFrozen()
         {
-            int next = Data.Length * 2;
-            if (next < minCap) next = minCap;
-            byte[] nd = new byte[next];
-            if (Len > 0) Buffer.BlockCopy(Data, 0, nd, 0, Len);
-            Data = nd;
+            throw new InvalidOperationException("frozen builder");
         }
 
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private byte[] Grow(int minCap)
+        {
+            if (Frozen) ThrowFrozen();
+            int next = Data.Length * 2;
+            if (next < minCap) next = minCap;
+            byte[] nd = GC.AllocateUninitializedArray<byte>(next);
+            if (Len > 0) Buffer.BlockCopy(Data, 0, nd, 0, Len);
+            Data = nd;
+            return nd;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushByte(byte b)
         {
+            byte[] d = Data;
             int pos = Len;
-            if (pos == Data.Length) Grow(pos + 1);
-            Data[pos] = b;
+            if ((uint)pos >= (uint)d.Length) d = Grow(pos + 1);
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(d), (nint)(uint)pos) = b;
             Len = pos + 1;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushBytes8(byte b0, byte b1, byte b2, byte b3, byte b4, byte b5, byte b6, byte b7)
+        {
+            byte[] d = Data;
+            int pos = Len;
+            if ((uint)(pos + 8) > (uint)d.Length) d = Grow(pos + 8);
+            ref byte r = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(d), (nint)(uint)pos);
+            r = b0;
+            Unsafe.Add(ref r, 1) = b1;
+            Unsafe.Add(ref r, 2) = b2;
+            Unsafe.Add(ref r, 3) = b3;
+            Unsafe.Add(ref r, 4) = b4;
+            Unsafe.Add(ref r, 5) = b5;
+            Unsafe.Add(ref r, 6) = b6;
+            Unsafe.Add(ref r, 7) = b7;
+            Len = pos + 8;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushU64LE(long v)
+        {
+            byte[] d = Data;
+            int pos = Len;
+            if ((uint)(pos + 8) > (uint)d.Length) d = Grow(pos + 8);
+            long le = BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(d), (nint)(uint)pos), le);
+            Len = pos + 8;
         }
 
         public void PushString(string s)
         {
             int slen = s.Length;
-            if (slen == 0) return;
+            if (slen == 0) { if (Frozen) ThrowFrozen(); return; }
             int pos = Len;
             if (pos + slen > Data.Length) Grow(pos + slen);
             byte[] dst = Data;
@@ -418,7 +601,7 @@ namespace Keel.Clr
         public void PushBytes(byte[] src)
         {
             int n = src.Length;
-            if (n == 0) return;
+            if (n == 0) { if (Frozen) ThrowFrozen(); return; }
             if (Len + n > Data.Length) Grow(Len + n);
             Buffer.BlockCopy(src, 0, Data, Len, n);
             Len += n;
@@ -426,23 +609,35 @@ namespace Keel.Clr
 
         public byte[] Freeze()
         {
-            if (Len == 0) { Data = null; return Val.EmptyBytes; }
-            if (Len == Data.Length)
+            if (Frozen) ThrowFrozen();
+            byte[] d = Data;
+            int n = Len;
+            Frozen = true;
+            Data = Val.EmptyBytes;
+            Len = 0;
+            if (n == 0)
             {
-                byte[] exact = Data;
-                Data = null;
-                return exact;
+                if (d.Length <= 524288 && (_tlsScratch == null || d.Length > _tlsScratch.Length)) _tlsScratch = d;
+                return Val.EmptyBytes;
             }
-            byte[] res = new byte[Len];
-            Buffer.BlockCopy(Data, 0, res, 0, Len);
-            Data = null;
+            if (d.Length <= 524288 && (_tlsScratch == null || d.Length > _tlsScratch.Length))
+            {
+                byte[] copy = GC.AllocateUninitializedArray<byte>(n);
+                Buffer.BlockCopy(d, 0, copy, 0, n);
+                _tlsScratch = d;
+                return copy;
+            }
+            if (n == d.Length) return d;
+            byte[] res = GC.AllocateUninitializedArray<byte>(n);
+            Buffer.BlockCopy(d, 0, res, 0, n);
             return res;
         }
 
         public byte[] ToArrayCopy()
         {
+            if (Frozen) ThrowFrozen();
             if (Len == 0) return Val.EmptyBytes;
-            byte[] res = new byte[Len];
+            byte[] res = GC.AllocateUninitializedArray<byte>(Len);
             Buffer.BlockCopy(Data, 0, res, 0, Len);
             return res;
         }
@@ -1122,6 +1317,9 @@ namespace Keel.Clr
         public int MaxSlot;
         public StepFn Step;
         public FastFn Fast;
+        public Fast0_VFn Fast0_V;
+        public FastV_VFn FastV_V;
+        public FastII_IFn FastII_I;
         public MapI64Fn MapI64;
         public MapF64Fn MapF64;
         public Val ZeroCapClosure;
@@ -1597,15 +1795,20 @@ namespace Keel.Clr
                 case ValKind.Set:
                     {
                         Table t = (Table)v.Obj;
-                        Val[] ks = new Val[t.Ordered.Count];
-                        for (int i = 0; i < ks.Length; i++) ks[i] = t.Ordered[i].Key;
+                        Val[] ks = new Val[t.Count];
+                        TableNode[] nodes = t.Nodes;
+                        int k = 0;
+                        for (int cur = t.OrderHead; cur >= 0; cur = nodes[cur].OrderNext) ks[k++] = nodes[cur].KeyVal();
                         return "Set[" + JoinValues(ks) + "]";
                     }
                 case ValKind.Map:
                     {
                         Table t = (Table)v.Obj;
-                        Val[] es = new Val[t.Ordered.Count];
-                        for (int i = 0; i < es.Length; i++) es[i] = Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item);
+                        Val[] es = new Val[t.Count];
+                        TableNode[] nodes = t.Nodes;
+                        int k = 0;
+                        for (int cur = t.OrderHead; cur >= 0; cur = nodes[cur].OrderNext)
+                            es[k++] = Val.MakeTuple2(nodes[cur].KeyVal(), nodes[cur].ItemVal());
                         return "Map[" + JoinValues(es) + "]";
                     }
                 case ValKind.Class: return "<" + v.S + ">";
@@ -2440,14 +2643,17 @@ namespace Keel.Clr
         {
             err = null;
             long sum = 0;
-            for (int i = 0; i < t.Ordered.Count; i++)
+            TableNode[] nodes = t.Nodes;
+            for (int cur = t.OrderHead; cur >= 0; cur = nodes[cur].OrderNext)
             {
-                Entry e = t.Ordered[i];
-                long entry = isMap ? Hash(rt, depth, at, WriteWord(FnvOffset, e.Hash), e.Item, out err) : e.Hash;
+                ref TableNode e = ref nodes[cur];
+                long entry = isMap
+                    ? (e.Item == null ? WriteInt(WriteWord(FnvOffset, e.Hash), e.ItemI64) : Hash(rt, depth, at, WriteWord(FnvOffset, e.Hash), e.Item, out err))
+                    : e.Hash;
                 if (err != null) return 0;
                 sum = unchecked(sum + entry);
             }
-            return WriteWord(WriteWord(WriteByte(h, isMap ? 0x16 : 0x15), t.Ordered.Count), sum);
+            return WriteWord(WriteWord(WriteByte(h, isMap ? 0x16 : 0x15), t.Count), sum);
         }
 
         private static long NominalHash(Rt rt, int depth, Span at, long h, string owner, Val key, out Failure err)
@@ -2566,58 +2772,81 @@ namespace Keel.Clr
         private static bool TablesEq(Rt rt, int depth, Span at, bool asKey, bool values, Table x, Table y, out Failure err)
         {
             err = null;
-            if (x.Ordered.Count != y.Ordered.Count) return false;
-            for (int i = 0; i < x.Ordered.Count; i++)
+            if (x.Count != y.Count) return false;
+            TableNode[] xNodes = x.Nodes;
+            TableNode[] yNodes = y.Nodes;
+            for (int cur = x.OrderHead; cur >= 0; cur = xNodes[cur].OrderNext)
             {
-                Entry e = x.Ordered[i];
-                Entry other = Lookup(rt, depth, at, y, e.Hash, e.Key, out err);
+                ref TableNode e = ref xNodes[cur];
+                int other = e.Key == null
+                    ? LookupI64(y, e.Hash, e.KeyI64)
+                    : Lookup(rt, depth, at, y, e.Hash, e.Key, out err);
                 if (err != null) return false;
-                if (other == null) return false;
-                if (values && (!Compare(rt, depth, at, asKey, e.Item, other.Item, out err) || err != null)) return false;
+                if (other < 0) return false;
+                if (values)
+                {
+                    ref TableNode o = ref yNodes[other];
+                    if (e.Item == null || o.Item == null)
+                    {
+                        if (e.Item != null || o.Item != null || e.ItemI64 != o.ItemI64) return false;
+                    }
+                    else if (!Compare(rt, depth, at, asKey, e.Item, o.Item, out err) || err != null) return false;
+                }
             }
             return true;
         }
 
-        public static Entry Lookup(Rt rt, int depth, Span at, Table t, long h, Val key, out Failure err)
+        public static int Lookup(Rt rt, int depth, Span at, Table t, long h, Val key, out Failure err)
         {
             err = null;
-            Entry cur = t.FirstInBucket(h);
-            while (cur != null)
+            if (key.Kind == ValKind.Int) return LookupI64(t, h, key.I);
+            if (key.Kind == ValKind.String) return LookupStr(t, h, key.S);
+            int cur = t.FirstInBucket(h);
+            TableNode[] nodes = t.Nodes;
+            while (cur >= 0)
             {
-                if (cur.Hash == h)
+                ref TableNode n = ref nodes[cur];
+                if (n.Hash == h && n.Key != null)
                 {
-                    if (Compare(rt, depth, at, true, cur.Key, key, out err)) return cur;
-                    if (err != null) return null;
+                    if (Compare(rt, depth, at, true, n.Key, key, out err)) return cur;
+                    if (err != null) return -1;
                 }
-                cur = cur.Next;
+                cur = n.BucketNext;
             }
-            return null;
+            return -1;
         }
 
         [MethodImpl((MethodImplOptions)256)]
-        public static Entry LookupStr(Table t, long h, string s)
+        public static int LookupStr(Table t, long h, string s)
         {
-            Entry cur = t.FirstInBucket(h);
-            while (cur != null)
+            int[] b = t.Buckets;
+            if (b == null) return -1;
+            TableNode[] nodes = t.Nodes;
+            int cur = b[(int)h & (b.Length - 1)];
+            while (cur >= 0)
             {
-                if (cur.Hash == h && cur.Key.Kind == ValKind.String && string.Equals(cur.Key.S, s, StringComparison.Ordinal))
+                ref TableNode n = ref nodes[cur];
+                if (n.Hash == h && n.Key != null && n.Key.Kind == ValKind.String && string.Equals(n.Key.S, s, StringComparison.Ordinal))
                     return cur;
-                cur = cur.Next;
+                cur = n.BucketNext;
             }
-            return null;
+            return -1;
         }
 
         [MethodImpl((MethodImplOptions)256)]
-        public static Entry LookupI64(Table t, long h, long k)
+        public static int LookupI64(Table t, long h, long k)
         {
-            Entry cur = t.FirstInBucket(h);
-            while (cur != null)
+            int[] b = t.Buckets;
+            if (b == null) return -1;
+            TableNode[] nodes = t.Nodes;
+            int cur = b[(int)h & (b.Length - 1)];
+            while (cur >= 0)
             {
-                if (cur.Hash == h && cur.Key.Kind == ValKind.Int && cur.Key.I == k)
-                    return cur;
-                cur = cur.Next;
+                ref TableNode n = ref nodes[cur];
+                if (n.Key == null && n.KeyI64 == k) return cur;
+                cur = n.BucketNext;
             }
-            return null;
+            return -1;
         }
 
         public static Val Member(Rt rt, int depth, Span at, Table t, bool isMap, string op, Val[] args, out bool changed, out Failure err)
@@ -2626,10 +2855,10 @@ namespace Keel.Clr
             Val key = args[0];
             long h = Hash(rt, depth, at, FnvOffset, key, out err);
             if (err != null) return null;
-            Entry found = Lookup(rt, depth, at, t, h, key, out err);
+            int found = Lookup(rt, depth, at, t, h, key, out err);
             if (err != null) return null;
-            bool present = found != null;
-            Val prev = present && op != "insert_discard" ? Val.Some(found.Item) : Val.NoneVal;
+            bool present = found >= 0;
+            Val prev = present && op != "insert_discard" ? t.Nodes[found].SomeItemVal() : Val.NoneVal;
             switch (op)
             {
                 case "get": return prev;
@@ -2638,14 +2867,14 @@ namespace Keel.Clr
                 case "insert":
                     if (isMap)
                     {
-                        if (!present) t.Add(h, key, args[1]); else t.Replace(found, args[1]);
+                        if (!present) t.Add(h, key, args[1]); else t.ReplaceAt(found, args[1]);
                         changed = true;
                         return prev;
                     }
                     if (!present) { t.Add(h, key, Val.Unit); changed = true; }
                     return Val.MakeBool(!present);
                 case "remove":
-                    if (present) { t.Remove(found); changed = true; }
+                    if (present) { t.RemoveAt(found); changed = true; }
                     return isMap ? prev : Val.MakeBool(present);
                 default: throw new InvalidOperationException("invalid table op: " + op);
             }
@@ -2658,10 +2887,15 @@ namespace Keel.Clr
         public static Val Contents(Val recv)
         {
             if (recv.Kind == ValKind.Mutable) return ((MutCol)recv.Obj).Content;
+            if (recv.Kind == ValKind.ByteBuilder)
+            {
+                if (((ByteBuf)recv.Obj).Frozen) ByteBuf.ThrowFrozen();
+                return recv;
+            }
             if (recv.Kind == ValKind.Builder)
             {
                 Val v = ((Box<Val>)recv.Obj).Value;
-                if (v == null) throw new InvalidOperationException("frozen builder");
+                if (v == null) ByteBuf.ThrowFrozen();
                 return v;
             }
             return recv;
@@ -2690,7 +2924,7 @@ namespace Keel.Clr
         {
             switch (tyCode)
             {
-                case "builder_bytes": return Val.MakeBuilder(Val.MakeByteBuilder());
+                case "builder_bytes": return Val.MakeByteBuilder();
                 case "builder_list": return Val.MakeBuilder(Val.MakeList(new List<Val>()));
                 case "builder_list_i64": return Val.MakeBuilder(Val.MakeListI64(8));
                 case "builder_list_f64": return Val.MakeBuilder(Val.MakeListF64(8));
@@ -2703,9 +2937,11 @@ namespace Keel.Clr
 
         public static Val Freeze(Val recv)
         {
+            if (recv.Kind == ValKind.ByteBuilder)
+                return Val.MakeBytes(((ByteBuf)recv.Obj).Freeze());
             Box<Val> b = (Box<Val>)recv.Obj;
             Val x = b.Value;
-            if (x == null) throw new InvalidOperationException("frozen builder");
+            if (x == null) ByteBuf.ThrowFrozen();
             b.Value = null;
             if (x.Kind == ValKind.ByteBuilder) return Val.MakeBytes(((ByteBuf)x.Obj).Freeze());
             return x;
@@ -2726,7 +2962,7 @@ namespace Keel.Clr
             {
                 case ValKind.List: return x.ListLen();
                 case ValKind.Set:
-                case ValKind.Map: return ((Table)x.Obj).Ordered.Count;
+                case ValKind.Map: return ((Table)x.Obj).Count;
                 case ValKind.Bytes:
                 case ValKind.Slice: return x.RawBytes().Length;
                 case ValKind.ByteBuilder: return ((ByteBuf)x.Obj).Len;
@@ -3001,12 +3237,7 @@ namespace Keel.Clr
             if (c.Kind == ValKind.Map)
             {
                 Table t = (Table)c.Obj;
-                if (op == "entries")
-                {
-                    List<Val> es = new List<Val>(t.Ordered.Count);
-                    for (int i = 0; i < t.Ordered.Count; i++) es.Add(Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item));
-                    return Val.MakeList(es);
-                }
+                if (op == "entries") return Rt.MapEntriesFromTable(t);
                 if (op == "snapshot") return Val.MakeMap(t.Clone());
                 Val[] rest = SliceArgs(args);
                 bool ch;
@@ -4123,6 +4354,9 @@ namespace Keel.Clr
         }
 
         public void BindFast(FastFn fast) { _curFunc.Fast = fast; }
+        public void BindFast0_V(Fast0_VFn fn) { _curFunc.Fast0_V = fn; }
+        public void BindFastV_V(FastV_VFn fn) { _curFunc.FastV_V = fn; }
+        public void BindFastII_I(FastII_IFn fn) { _curFunc.FastII_I = fn; }
         public void BindMapI64(MapI64Fn map) { _curFunc.MapI64 = map; }
         public void BindMapF64(MapF64Fn map) { _curFunc.MapF64 = map; }
         public void AddFuncParamSlot(int slot) { _curFunc.EntryParamSlots.Add(slot); }
@@ -5554,6 +5788,29 @@ namespace Keel.Clr
                 return fi.Fast(rt, nextDepth, all);
             return CallSyncBridgeSlow(rt, fi.Name, all, spanId, nextDepth);
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long CallIndirect1I64_I64(Rt rt, int nextDepth, int spanId, Val cb, long a0)
+        {
+            ClosureData cd = (ClosureData)cb.Obj;
+            FuncInfo fi = cd.FastInfo ?? ResolveClosureFunc(rt, cb);
+            Val[] caps = cd.Caps;
+            if (!rt._bounded && rt._maxDepth > 260 && nextDepth < 256)
+            {
+                if (caps.Length == 0 && fi.MapI64 != null) return fi.MapI64(rt, nextDepth, a0);
+                if (caps.Length == 1 && caps[0].Kind == ValKind.Int && fi.FastII_I != null)
+                    return fi.FastII_I(rt, nextDepth, caps[0].I, a0);
+            }
+            return CallIndirect1(rt, nextDepth, spanId, cb, Val.MakeInt(a0)).I;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long CallIndirect2I64_I64(Rt rt, int nextDepth, int spanId, Val cb, long a0, long a1)
+        {
+            ClosureData cd = (ClosureData)cb.Obj;
+            FuncInfo fi = cd.FastInfo ?? ResolveClosureFunc(rt, cb);
+            if (cd.Caps.Length == 0 && !rt._bounded && rt._maxDepth > 260 && nextDepth < 256 && fi.FastII_I != null)
+                return fi.FastII_I(rt, nextDepth, a0, a1);
+            return CallIndirect2(rt, nextDepth, spanId, cb, Val.MakeInt(a0), Val.MakeInt(a1)).I;
+        }
         public static Val CallIndirect2(Rt rt, int nextDepth, int spanId, Val cb, Val a0, Val a1)
         {
             if (nextDepth > rt._maxDepth) ThrowStackOverflow(rt, spanId);
@@ -5852,6 +6109,16 @@ namespace Keel.Clr
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long BytesGetI64(Rt rt, Val recv, long idx, int spanId)
         {
+            if (recv.Kind == ValKind.ByteBuilder)
+            {
+                ByteBuf bb = (ByteBuf)recv.Obj;
+                if ((ulong)idx >= (ulong)(uint)bb.Len)
+                {
+                    if (bb.Frozen) ByteBuf.ThrowFrozen();
+                    ThrowOob(rt, spanId);
+                }
+                return (long)bb.Data[(int)idx];
+            }
             byte[] raw = ColOps.AsView(recv);
             if ((ulong)idx >= (ulong)(uint)raw.Length) ThrowOob(rt, spanId);
             return (long)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(raw), (nint)idx);
@@ -5998,39 +6265,63 @@ namespace Keel.Clr
             Buffer.BlockCopy(view, (int)lo, res, 0, len);
             return Val.MakeSlice(res);
         }
-        [MethodImpl((MethodImplOptions)256)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ByteBuf ByteBufOf(Val recv)
+        {
+            return (ByteBuf)(recv.Kind == ValKind.ByteBuilder ? recv.Obj : ColOps.Contents(recv).Obj);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushByte(Rt rt, Val recv, long b, int spanId)
         {
             if ((ulong)b > 255UL) ThrowByteRange(rt, spanId);
-            ((ByteBuf)ColOps.Contents(recv).Obj).PushByte((byte)b);
+            ((ByteBuf)recv.Obj).PushByte((byte)b);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ByteBufPushByteUnchecked(Val recv, long b)
+        {
+            ((ByteBuf)recv.Obj).PushByte((byte)b);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ByteBufPushU64LE(Val recv, long v)
+        {
+            ((ByteBuf)recv.Obj).PushU64LE(v);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ByteBufPushBytes8(Val recv, long b0, long b1, long b2, long b3, long b4, long b5, long b6, long b7)
+        {
+            ((ByteBuf)recv.Obj).PushBytes8((byte)b0, (byte)b1, (byte)b2, (byte)b3, (byte)b4, (byte)b5, (byte)b6, (byte)b7);
         }
         [MethodImpl((MethodImplOptions)256)]
         public static void ByteBufSetByte(Rt rt, Val recv, long idx, long b, int spanId)
         {
             if ((ulong)b > 255UL) ThrowByteRange(rt, spanId);
-            ByteBuf buf = (ByteBuf)ColOps.Contents(recv).Obj;
-            if ((ulong)idx >= (ulong)buf.Len) ThrowOob(rt, spanId);
+            ByteBuf buf = (ByteBuf)recv.Obj;
+            if ((ulong)idx >= (ulong)(uint)buf.Len)
+            {
+                if (buf.Frozen) ByteBuf.ThrowFrozen();
+                ThrowOob(rt, spanId);
+            }
             buf.Data[(int)idx] = (byte)b;
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushString(Val recv, Val s)
         {
-            ((ByteBuf)ColOps.Contents(recv).Obj).PushString(s.S);
+            ((ByteBuf)recv.Obj).PushString(s.S);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushLit(Val recv, string s)
         {
-            ((ByteBuf)ColOps.Contents(recv).Obj).PushString(s);
+            ((ByteBuf)recv.Obj).PushString(s);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushI64(Val recv, long v)
         {
-            ((ByteBuf)ColOps.Contents(recv).Obj).PushI64(v);
+            ((ByteBuf)recv.Obj).PushI64(v);
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ByteBufPushSlice(Val recv, Val sl)
         {
-            ((ByteBuf)ColOps.Contents(recv).Obj).PushBytes(ColOps.AsView(sl));
+            ((ByteBuf)recv.Obj).PushBytes(ColOps.AsView(sl));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -6045,8 +6336,56 @@ namespace Keel.Clr
             if ((ulong)idx >= (ulong)(uint)arr.Length) ThrowOob(rt, spanId);
             return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(arr), (nint)idx);
         }
+        private static readonly long[] EmptyI64Arr = new long[0];
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static FastListI64 FastListI64New() { return new FastListI64(); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long[] UnwrapI64List(Val recv, out int len)
+        {
+            Val c = recv.Kind == ValKind.Mutable ? ((MutCol)recv.Obj).Content : recv;
+            if (c.PKind == 1)
+            {
+                len = c.TagInt;
+                return (long[])c.Obj;
+            }
+            return UnwrapI64ListBoxed(c, out len);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static long[] UnwrapI64ListBoxed(Val c, out int len)
+        {
+            List<Val> xs = (List<Val>)c.Obj;
+            int n = xs.Count;
+            len = n;
+            if (n == 0) return EmptyI64Arr;
+            long[] arr = new long[n];
+            for (int i = 0; i < n; i++) arr[i] = xs[i].I;
+            return arr;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long[] FlArrOf(FastListI64 fl, out int len)
+        {
+            len = fl.Len;
+            return fl.Arr;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long FlArrGet(Rt rt, long[] arr, int len, long idx, int spanId)
+        {
+            if ((ulong)idx >= (ulong)(uint)len) ThrowOob(rt, spanId);
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(arr), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long FlArrGetUnchecked(long[] arr, long idx)
+        {
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(arr), (nint)idx);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val FlArrGetOpt(long[] arr, int len, long idx)
+        {
+            if ((ulong)idx >= (ulong)(uint)len) return Val.NoneVal;
+            return Val.SomeI64(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(arr), (nint)idx));
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long MutListGetI64(Rt rt, Val recv, long idx, int spanId)
@@ -6302,7 +6641,7 @@ namespace Keel.Clr
         {
             switch (kind)
             {
-                case 0: return Val.MakeBuilder(Val.MakeByteBuilder());
+                case 0: return Val.MakeByteBuilder();
                 case 1: return Val.MakeBuilder(Val.MakeList(new List<Val>()));
                 case 2: return Val.MakeBuilder(Val.MakeSet(new Table()));
                 case 3: return Val.MakeBuilder(Val.MakeMap(new Table()));
@@ -6319,26 +6658,26 @@ namespace Keel.Clr
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            Entry e = KeyOps.LookupStr(t, h, s);
-            return e == null ? Val.NoneVal : Val.Some(e.Item);
+            int slot = KeyOps.LookupStr(t, h, s);
+            return slot < 0 ? Val.NoneVal : t.Nodes[slot].SomeItemVal();
         }
         public static bool MapContainsStr(Val recv, Val keyStr)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            return KeyOps.LookupStr(t, h, s) != null;
+            return KeyOps.LookupStr(t, h, s) >= 0;
         }
         public static Val MapInsertStr(Val recv, Val keyStr, Val item)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            Entry e = KeyOps.LookupStr(t, h, s);
+            int slot = KeyOps.LookupStr(t, h, s);
             ColOps.Changed(recv);
-            if (e == null) { t.Add(h, keyStr, item); return Val.NoneVal; }
-            Val prev = Val.Some(e.Item);
-            t.Replace(e, item);
+            if (slot < 0) { t.Add(h, keyStr, item); return Val.NoneVal; }
+            Val prev = t.Nodes[slot].SomeItemVal();
+            t.ReplaceAt(slot, item);
             return prev;
         }
         public static void MapInsertStrVoid(Val recv, Val keyStr, Val item)
@@ -6346,64 +6685,91 @@ namespace Keel.Clr
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            Entry e = KeyOps.LookupStr(t, h, s);
+            int slot = KeyOps.LookupStr(t, h, s);
             ColOps.Changed(recv);
-            if (e == null) t.Add(h, keyStr, item);
-            else t.Replace(e, item);
+            if (slot < 0) t.Add(h, keyStr, item);
+            else t.ReplaceAt(slot, item);
         }
         public static Val MapRemoveStr(Val recv, Val keyStr)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            Entry e = KeyOps.LookupStr(t, h, s);
-            if (e == null) return Val.NoneVal;
-            Val prev = Val.Some(e.Item);
-            t.Remove(e);
+            int slot = KeyOps.LookupStr(t, h, s);
+            if (slot < 0) return Val.NoneVal;
+            Val prev = t.Nodes[slot].SomeItemVal();
+            t.RemoveAt(slot);
             ColOps.Changed(recv);
             return prev;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val MapGetI64(Val recv, long key)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            Entry e = KeyOps.LookupI64(t, h, key);
-            return e == null ? Val.NoneVal : Val.Some(e.Item);
+            int slot = KeyOps.LookupI64(t, h, key);
+            return slot < 0 ? Val.NoneVal : t.Nodes[slot].SomeItemVal();
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool MapContainsI64(Val recv, long key)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            return KeyOps.LookupI64(t, h, key) != null;
+            return KeyOps.LookupI64(t, h, key) >= 0;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val MapInsertI64(Val recv, long key, Val item)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            Entry e = KeyOps.LookupI64(t, h, key);
+            int slot = KeyOps.LookupI64(t, h, key);
             ColOps.Changed(recv);
-            if (e == null) { t.Add(h, Val.MakeInt(key), item); return Val.NoneVal; }
-            Val prev = Val.Some(e.Item);
-            t.Replace(e, item);
+            if (slot < 0) { t.AddI64Val(h, key, item); return Val.NoneVal; }
+            Val prev = t.Nodes[slot].SomeItemVal();
+            t.ReplaceAt(slot, item);
             return prev;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void MapInsertI64Void(Val recv, long key, Val item)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            Entry e = KeyOps.LookupI64(t, h, key);
+            int slot = KeyOps.LookupI64(t, h, key);
             ColOps.Changed(recv);
-            if (e == null) t.Add(h, Val.MakeInt(key), item);
-            else t.Replace(e, item);
+            if (slot < 0) t.AddI64Val(h, key, item);
+            else t.ReplaceAt(slot, item);
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val MapInsertI64I64(Val recv, long key, long item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            int slot = KeyOps.LookupI64(t, h, key);
+            ColOps.Changed(recv);
+            if (slot < 0) { t.AddI64I64(h, key, item); return Val.NoneVal; }
+            Val prev = t.Nodes[slot].SomeItemVal();
+            t.ReplaceAtI64(slot, item);
+            return prev;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void MapInsertI64I64Void(Val recv, long key, long item)
+        {
+            Table t = (Table)ColOps.Contents(recv).Obj;
+            long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
+            int slot = KeyOps.LookupI64(t, h, key);
+            ColOps.Changed(recv);
+            if (slot < 0) t.AddI64I64(h, key, item);
+            else t.ReplaceAtI64(slot, item);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val MapRemoveI64(Val recv, long key)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            Entry e = KeyOps.LookupI64(t, h, key);
-            if (e == null) return Val.NoneVal;
-            Val prev = Val.Some(e.Item);
-            t.Remove(e);
+            int slot = KeyOps.LookupI64(t, h, key);
+            if (slot < 0) return Val.NoneVal;
+            Val prev = t.Nodes[slot].SomeItemVal();
+            t.RemoveAt(slot);
             ColOps.Changed(recv);
             return prev;
         }
@@ -6412,14 +6778,14 @@ namespace Keel.Clr
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            return KeyOps.LookupStr(t, h, s) != null;
+            return KeyOps.LookupStr(t, h, s) >= 0;
         }
         public static bool SetInsertStr(Val recv, Val keyStr)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            if (KeyOps.LookupStr(t, h, s) != null) return false;
+            if (KeyOps.LookupStr(t, h, s) >= 0) return false;
             t.Add(h, keyStr, Val.Unit);
             ColOps.Changed(recv);
             return true;
@@ -6429,9 +6795,9 @@ namespace Keel.Clr
             Table t = (Table)ColOps.Contents(recv).Obj;
             string s = keyStr.S;
             long h = KeyOps.HashString(KeyOps.FnvOffset, s);
-            Entry e = KeyOps.LookupStr(t, h, s);
-            if (e == null) return false;
-            t.Remove(e);
+            int slot = KeyOps.LookupStr(t, h, s);
+            if (slot < 0) return false;
+            t.RemoveAt(slot);
             ColOps.Changed(recv);
             return true;
         }
@@ -6439,14 +6805,14 @@ namespace Keel.Clr
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            return KeyOps.LookupI64(t, h, key) != null;
+            return KeyOps.LookupI64(t, h, key) >= 0;
         }
         public static bool SetInsertI64(Val recv, long key)
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            if (KeyOps.LookupI64(t, h, key) != null) return false;
-            t.Add(h, Val.MakeInt(key), Val.Unit);
+            if (KeyOps.LookupI64(t, h, key) >= 0) return false;
+            t.AddI64Val(h, key, Val.Unit);
             ColOps.Changed(recv);
             return true;
         }
@@ -6454,19 +6820,29 @@ namespace Keel.Clr
         {
             Table t = (Table)ColOps.Contents(recv).Obj;
             long h = KeyOps.WriteInt(KeyOps.FnvOffset, key);
-            Entry e = KeyOps.LookupI64(t, h, key);
-            if (e == null) return false;
-            t.Remove(e);
+            int slot = KeyOps.LookupI64(t, h, key);
+            if (slot < 0) return false;
+            t.RemoveAt(slot);
             ColOps.Changed(recv);
             return true;
         }
+        internal static Val MapEntriesFromTable(Table t)
+        {
+            int n = t.Count;
+            List<Val> es = new List<Val>(n);
+            TableNode[] nodes = t.Nodes;
+            for (int cur = t.OrderHead; cur >= 0; cur = nodes[cur].OrderNext)
+            {
+                ref TableNode e = ref nodes[cur];
+                es.Add((e.Key == null && e.Item == null)
+                    ? Val.MakeTupleII(e.KeyI64, e.ItemI64)
+                    : Val.MakeTuple2(e.KeyVal(), e.ItemVal()));
+            }
+            return Val.MakeList(es);
+        }
         public static Val MapEntries(Val recv)
         {
-            Table t = (Table)ColOps.Contents(recv).Obj;
-            int n = t.Ordered.Count;
-            List<Val> es = new List<Val>(n);
-            for (int i = 0; i < n; i++) es.Add(Val.MakeTuple2(t.Ordered[i].Key, t.Ordered[i].Item));
-            return Val.MakeList(es);
+            return MapEntriesFromTable((Table)ColOps.Contents(recv).Obj);
         }
         public static Val TableSnapshot(Val recv)
         {
@@ -6531,7 +6907,447 @@ namespace Keel.Clr
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void MutexGuardSet(Val guard, Val v) { ((MutexObj)guard.Obj).Contents = v; }
 
-        // ---- Wave 4 Unboxed Vector128 SIMD helpers (I64x2 / F64x2) ----
+        // ---- Wave 6.5b Unboxed Atomic & Defer/Recover Guard helpers ----
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val AtomicNew(Val init) { return Val.MakeAtomic(init); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val AtomicLoadVal(Val a) { return ((Box<Val>)a.Obj).Value; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long AtomicLoadI64(Val a) { return ((Box<Val>)a.Obj).Value.I; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool AtomicLoadBool(Val a) { return ((Box<Val>)a.Obj).Value.B; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void AtomicStoreVal(Val a, Val v) { ((Box<Val>)a.Obj).Value = v; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long AtomicFetchAddI64(Rt rt, Val a, long delta, int spanId)
+        {
+            Box<Val> cell = (Box<Val>)a.Obj;
+            long oa = cell.Value.I;
+            long r = unchecked(oa + delta);
+            if (((oa ^ r) & (delta ^ r)) < 0L) ThrowOverflow(rt, spanId);
+            cell.Value = Val.MakeInt(r);
+            return oa;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val AtomicCompareExchange(Val a, Val expected, Val desired)
+        {
+            Box<Val> cell = (Box<Val>)a.Obj;
+            Val old = cell.Value;
+            bool eq = old.Kind == ValKind.Int ? (old.I == expected.I) : (old.B == expected.B);
+            if (!eq) return Val.Err(old);
+            cell.Value = desired;
+            return Val.Ok(old);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void PushGuardOverflow(ref UnboxGuard g, UnboxGuardSlot s)
+        {
+            int idx = g.Count - 4;
+            UnboxGuardSlot[] ov = g.Overflow;
+            if (ov == null) { ov = new UnboxGuardSlot[8]; g.Overflow = ov; }
+            else if (idx >= ov.Length) { Array.Resize(ref ov, ov.Length * 2); g.Overflow = ov; }
+            ov[idx] = s;
+            g.Count++;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void PushGuardSlot(ref UnboxGuard g, UnboxGuardSlot s)
+        {
+            int n = g.Count;
+            if (n == 0) { g.S0 = s; g.Count = 1; }
+            else if (n == 1) { g.S1 = s; g.Count = 2; }
+            else if (n == 2) { g.S2 = s; g.Count = 3; }
+            else if (n == 3) { g.S3 = s; g.Count = 4; }
+            else PushGuardOverflow(ref g, s);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static UnboxGuardSlot PopGuardSlot(ref UnboxGuard g)
+        {
+            int n = g.Count - 1;
+            g.Count = n;
+            if (n == 0) { UnboxGuardSlot r = g.S0; g.S0.Val0 = null; return r; }
+            if (n == 1) { UnboxGuardSlot r = g.S1; g.S1.Val0 = null; return r; }
+            if (n == 2) { UnboxGuardSlot r = g.S2; g.S2.Val0 = null; return r; }
+            if (n == 3) { UnboxGuardSlot r = g.S3; g.S3.Val0 = null; return r; }
+            UnboxGuardSlot ro = g.Overflow[n - 4];
+            g.Overflow[n - 4].Val0 = null;
+            return ro;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardPushDefer(ref UnboxGuard g, Val cb)
+        {
+            PushGuardSlot(ref g, new UnboxGuardSlot { Kind = 0, Val0 = cb });
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardPushDefer0(ref UnboxGuard g, int fid)
+        {
+            PushGuardSlot(ref g, new UnboxGuardSlot { Kind = -1, Fid = fid });
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardPushDefer1(ref UnboxGuard g, int fid, Val c0)
+        {
+            PushGuardSlot(ref g, new UnboxGuardSlot { Kind = -2, Fid = fid, Val0 = c0 });
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardPushHandler(ref UnboxGuard g, int handlerOrd)
+        {
+            PushGuardSlot(ref g, new UnboxGuardSlot { Kind = handlerOrd });
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardPopHandler(ref UnboxGuard g)
+        {
+            PopGuardSlot(ref g);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void InvokeDeferSlot(Rt rt, int depth, int spanId, UnboxGuardSlot s)
+        {
+            if (!rt._bounded && rt._maxDepth > 260 && depth < 256)
+            {
+                if (s.Kind == -2)
+                {
+                    FuncInfo fi = rt._funcArr[s.Fid];
+                    if (fi.FastV_V != null) { fi.FastV_V(rt, depth, s.Val0); return; }
+                    if (fi.Fast != null) { fi.Fast(rt, depth, new Val[] { s.Val0 }); return; }
+                }
+                else if (s.Kind == -1)
+                {
+                    FuncInfo fi = rt._funcArr[s.Fid];
+                    if (fi.Fast0_V != null) { fi.Fast0_V(rt, depth); return; }
+                    if (fi.Fast != null) { fi.Fast(rt, depth, Val.EmptyVals); return; }
+                }
+            }
+            Val cb = s.Kind == 0 ? s.Val0 : (s.Kind == -1 ? ClosureMakeIdx0(rt, s.Fid) : ClosureMakeIdx1(rt, s.Fid, s.Val0));
+            CallIndirect0(rt, depth, spanId, cb);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void UnboxGuardRunDefer(Rt rt, int depth, ref UnboxGuard g, int spanId)
+        {
+            UnboxGuardSlot s = PopGuardSlot(ref g);
+            InvokeDeferSlot(rt, depth, spanId, s);
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static int UnboxGuardUnwind(Rt rt, int depth, ref UnboxGuard g, GuestPanicException gp, out Val outFailure)
+        {
+            Failure combined = gp.Failure;
+            while (g.Count > 0)
+            {
+                UnboxGuardSlot s = PopGuardSlot(ref g);
+                if (s.Kind > 0)
+                {
+                    outFailure = Val.MakeFailure(combined);
+                    return s.Kind;
+                }
+                try
+                {
+                    InvokeDeferSlot(rt, depth, 0, s);
+                }
+                catch (GuestPanicException dgp)
+                {
+                    Failure err = dgp.Failure;
+                    List<SuppressedItem> sups = new List<SuppressedItem>(combined.Suppressed);
+                    sups.Add(new SuppressedItem(err.Primary, err.At));
+                    sups.AddRange(err.Suppressed);
+                    combined = new Failure(combined.Primary, sups, combined.At);
+                }
+            }
+            outFailure = null;
+            if (object.ReferenceEquals(combined, gp.Failure)) return 0;
+            throw new GuestPanicException(combined);
+        }
+
+        // ---- Wave 4 & 6.5b Unboxed Vector128 SIMD helpers (U8x16 / I32x4 / I64x2 / F64x2) ----
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val BoxU8x16(SimdU8x16 v)
+        {
+            Vector128<long> b = v.V.AsInt64();
+            long lo = b.GetElement(0), hi = b.GetElement(1);
+            if (!BitConverter.IsLittleEndian)
+            {
+                lo = BinaryPrimitives.ReverseEndianness(lo);
+                hi = BinaryPrimitives.ReverseEndianness(hi);
+            }
+            return Val.MakeSimd(0, lo, hi);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 UnboxU8x16(Val v)
+        {
+            long lo = v.I, hi = v.SimdHi();
+            if (!BitConverter.IsLittleEndian)
+            {
+                lo = BinaryPrimitives.ReverseEndianness(lo);
+                hi = BinaryPrimitives.ReverseEndianness(hi);
+            }
+            return new SimdU8x16(Vector128.Create(lo, hi).AsByte());
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Val BoxI32x4(SimdI32x4 v)
+        {
+            if (!BitConverter.IsLittleEndian)
+            {
+                long lo = ((long)v.V.GetElement(0) & 0xffffffffL) | (((long)v.V.GetElement(1) & 0xffffffffL) << 32);
+                long hi = ((long)v.V.GetElement(2) & 0xffffffffL) | (((long)v.V.GetElement(3) & 0xffffffffL) << 32);
+                return Val.MakeSimd(1, lo, hi);
+            }
+            Vector128<long> b = v.V.AsInt64();
+            return Val.MakeSimd(1, b.GetElement(0), b.GetElement(1));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 UnboxI32x4(Val v)
+        {
+            long lo = v.I, hi = v.SimdHi();
+            if (!BitConverter.IsLittleEndian)
+            {
+                return new SimdI32x4(Vector128.Create((int)lo, (int)(lo >> 32), (int)hi, (int)(hi >> 32)));
+            }
+            return new SimdI32x4(Vector128.Create(lo, hi).AsInt32());
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdU8x16ToI32x4(SimdU8x16 a) { return new SimdI32x4(a.V.AsInt32()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdU8x16ToI64x2(SimdU8x16 a) { return new SimdI64x2(a.V.AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdU8x16ToF64x2(SimdU8x16 a) { return new SimdF64x2(a.V.AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdI32x4ToU8x16(SimdI32x4 a) { return new SimdU8x16(a.V.AsByte()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI64x2 SimdI32x4ToI64x2(SimdI32x4 a) { return new SimdI64x2(a.V.AsInt64()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdF64x2 SimdI32x4ToF64x2(SimdI32x4 a) { return new SimdF64x2(a.V.AsDouble()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdI64x2ToU8x16(SimdI64x2 a) { return new SimdU8x16(a.V.AsByte()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI64x2ToI32x4(SimdI64x2 a) { return new SimdI32x4(a.V.AsInt32()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdF64x2ToU8x16(SimdF64x2 a) { return new SimdU8x16(a.V.AsByte()); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdF64x2ToI32x4(SimdF64x2 a) { return new SimdI32x4(a.V.AsInt32()); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16FromLanes(
+            long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7,
+            long a8, long a9, long a10, long a11, long a12, long a13, long a14, long a15)
+        {
+            return new SimdU8x16(Vector128.Create(
+                (byte)a0, (byte)a1, (byte)a2, (byte)a3, (byte)a4, (byte)a5, (byte)a6, (byte)a7,
+                (byte)a8, (byte)a9, (byte)a10, (byte)a11, (byte)a12, (byte)a13, (byte)a14, (byte)a15));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Splat(long a) { return new SimdU8x16(Vector128.Create((byte)a)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16LoadBytes(Rt rt, Val bsVal, long off, int spanId)
+        {
+            byte[] bs = (bsVal.Obj as byte[]) ?? ColOps.AsView(bsVal);
+            int len = bs.Length;
+            if (len < 16 || (ulong)off > (ulong)(uint)(len - 16)) ThrowOob(rt, spanId);
+            return new SimdU8x16(Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bs), (nint)off)));
+        }
+        public static Val SimdU8x16ToBytes(SimdU8x16 a)
+        {
+            byte[] bs = GC.AllocateUninitializedArray<byte>(16);
+            Unsafe.WriteUnaligned(ref MemoryMarshal.GetArrayDataReference(bs), a.V);
+            return Val.MakeBytes(bs);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Add(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V + b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Sub(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V - b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Mul(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V * b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16SatAdd(SimdU8x16 a, SimdU8x16 b)
+        {
+            if (Sse2.IsSupported) return new SimdU8x16(Sse2.AddSaturate(a.V, b.V));
+            if (AdvSimd.IsSupported) return new SimdU8x16(AdvSimd.AddSaturate(a.V, b.V));
+            return new SimdU8x16(Vector128.Min(a.V, ~b.V) + b.V);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16SatSub(SimdU8x16 a, SimdU8x16 b)
+        {
+            if (Sse2.IsSupported) return new SimdU8x16(Sse2.SubtractSaturate(a.V, b.V));
+            if (AdvSimd.IsSupported) return new SimdU8x16(AdvSimd.SubtractSaturate(a.V, b.V));
+            return new SimdU8x16(Vector128.Max(a.V, b.V) - b.V);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Min(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.Min(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Max(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.Max(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Not(SimdU8x16 a) { return new SimdU8x16(~a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16And(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V & b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Or(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V | b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Xor(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(a.V ^ b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Bitselect(SimdU8x16 m, SimdU8x16 a, SimdU8x16 b)
+        {
+            return new SimdU8x16(Vector128.ConditionalSelect(m.V, a.V, b.V));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Shl(SimdU8x16 a, long s)
+        {
+            int sh = (int)(s & 7L);
+            if (sh == 0) return a;
+            return new SimdU8x16(Vector128.ShiftLeft(a.V.AsUInt16(), sh).AsByte() & Vector128.Create((byte)(0xff << sh)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Shr(SimdU8x16 a, long s)
+        {
+            int sh = (int)(s & 7L);
+            if (sh == 0) return a;
+            return new SimdU8x16(Vector128.ShiftRightLogical(a.V.AsUInt16(), sh).AsByte() & Vector128.Create((byte)(0xff >> sh)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16EqMask(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.Equals(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16LtMask(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.LessThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16LeMask(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.LessThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16GtMask(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.GreaterThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16GeMask(SimdU8x16 a, SimdU8x16 b) { return new SimdU8x16(Vector128.GreaterThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdU8x16SumU64(SimdU8x16 a)
+        {
+            if (Sse2.IsSupported)
+            {
+                Vector128<long> q = Sse2.SumAbsoluteDifferences(a.V, Vector128<byte>.Zero).AsInt64();
+                return q.GetElement(0) + q.GetElement(1);
+            }
+            (Vector128<ushort> w0, Vector128<ushort> w1) = Vector128.Widen(a.V);
+            return (long)Vector128.Sum(w0 + w1);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdU8x16WrappingSum(SimdU8x16 a) { return SimdU8x16SumU64(a) & 0xffL; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdU8x16Extract(SimdU8x16 a, long idx) { return (long)a.V.GetElement((int)idx & 15); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdU8x16 SimdU8x16Replace(SimdU8x16 a, long idx, long v)
+        {
+            return new SimdU8x16(a.V.WithElement((int)idx & 15, (byte)v));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4FromLanes(long a0, long a1, long a2, long a3)
+        {
+            return new SimdI32x4(Vector128.Create((int)a0, (int)a1, (int)a2, (int)a3));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Splat(long a) { return new SimdI32x4(Vector128.Create((int)a)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4LoadBytes(Rt rt, Val bsVal, long off, int spanId)
+        {
+            Vector128<int> v = SimdU8x16LoadBytes(rt, bsVal, off, spanId).V.AsInt32();
+            if (!BitConverter.IsLittleEndian)
+            {
+                v = Vector128.Create(
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(0)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(1)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(2)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(3)));
+            }
+            return new SimdI32x4(v);
+        }
+        public static Val SimdI32x4ToBytes(SimdI32x4 a)
+        {
+            Vector128<int> v = a.V;
+            if (!BitConverter.IsLittleEndian)
+            {
+                v = Vector128.Create(
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(0)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(1)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(2)),
+                    BinaryPrimitives.ReverseEndianness(v.GetElement(3)));
+            }
+            return SimdU8x16ToBytes(new SimdU8x16(v.AsByte()));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Add(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V + b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Sub(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V - b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Mul(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V * b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Neg(SimdI32x4 a) { return new SimdI32x4(-a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4SatAdd(SimdI32x4 a, SimdI32x4 b)
+        {
+            (Vector128<long> alo, Vector128<long> ahi) = Vector128.Widen(a.V);
+            (Vector128<long> blo, Vector128<long> bhi) = Vector128.Widen(b.V);
+            Vector128<long> mn = Vector128.Create((long)int.MinValue), mx = Vector128.Create((long)int.MaxValue);
+            return new SimdI32x4(Vector128.Narrow(
+                Vector128.Min(Vector128.Max(alo + blo, mn), mx),
+                Vector128.Min(Vector128.Max(ahi + bhi, mn), mx)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4SatSub(SimdI32x4 a, SimdI32x4 b)
+        {
+            (Vector128<long> alo, Vector128<long> ahi) = Vector128.Widen(a.V);
+            (Vector128<long> blo, Vector128<long> bhi) = Vector128.Widen(b.V);
+            Vector128<long> mn = Vector128.Create((long)int.MinValue), mx = Vector128.Create((long)int.MaxValue);
+            return new SimdI32x4(Vector128.Narrow(
+                Vector128.Min(Vector128.Max(alo - blo, mn), mx),
+                Vector128.Min(Vector128.Max(ahi - bhi, mn), mx)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Min(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.Min(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Max(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.Max(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Not(SimdI32x4 a) { return new SimdI32x4(~a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4And(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V & b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Or(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V | b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Xor(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(a.V ^ b.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Bitselect(SimdI32x4 m, SimdI32x4 a, SimdI32x4 b)
+        {
+            return new SimdI32x4(Vector128.ConditionalSelect(m.V, a.V, b.V));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Shl(SimdI32x4 a, long s)
+        {
+            return new SimdI32x4(Vector128.ShiftLeft(a.V, (int)(s & 31L)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Shr(SimdI32x4 a, long s)
+        {
+            return new SimdI32x4(Vector128.ShiftRightArithmetic(a.V, (int)(s & 31L)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Ushr(SimdI32x4 a, long s)
+        {
+            return new SimdI32x4(Vector128.ShiftRightLogical(a.V, (int)(s & 31L)));
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4EqMask(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.Equals(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4LtMask(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.LessThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4LeMask(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.LessThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4GtMask(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.GreaterThan(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4GeMask(SimdI32x4 a, SimdI32x4 b) { return new SimdI32x4(Vector128.GreaterThanOrEqual(a.V, b.V)); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdI32x4WrappingSum(SimdI32x4 a) { return (long)Vector128.Sum(a.V); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdI32x4SumI64(SimdI32x4 a)
+        {
+            (Vector128<long> lo, Vector128<long> hi) = Vector128.Widen(a.V);
+            Vector128<long> s = lo + hi;
+            return s.GetElement(0) + s.GetElement(1);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long SimdI32x4Extract(SimdI32x4 a, long idx) { return (long)a.V.GetElement((int)idx & 3); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static SimdI32x4 SimdI32x4Replace(SimdI32x4 a, long idx, long v)
+        {
+            return new SimdI32x4(a.V.WithElement((int)idx & 3, (int)v));
+        }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Val BoxI64x2(SimdI64x2 v) { return Val.MakeSimd(2, v.Lo, v.Hi); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -88,8 +88,13 @@ fn opcode_supported(op: ir.Opcode) -> Bool / {} = match op {
   .CellSet => true,
   .ClosureMake(_) => true,
   .EvidenceMake(_) => true,
+  .DeferPush => true,
+  .DeferRun => true,
+  .RecoverEnter(_) => true,
+  .RecoverExit => true,
   .RefEq => true,
   .Panic => true,
+  .AtomicOp(_) => true,
   .MutexOp(m) => m == "get" || m == "set",
   .CallDirect(_) => true,
   .CallIndirect => true,
@@ -283,6 +288,8 @@ pub fn box_from(out: MutList[String], ir_ty: ir.IrTy) -> Unit / Mut {
     .TFloat => out.push("    call class ${vc} ${rt}::BoxF64(float64)"),
     .TBool => out.push("    call class ${vc} ${rt}::BoxBool(bool)"),
     .TRune => out.push("    call class ${vc} ${rt}::BoxRune(int32)"),
+    .TU8x16 => out.push("    call class ${vc} ${rt}::BoxU8x16(${abi.simd_u8x16_type})"),
+    .TI32x4 => out.push("    call class ${vc} ${rt}::BoxI32x4(${abi.simd_i32x4_type})"),
     .TI64x2 => out.push("    call class ${vc} ${rt}::BoxI64x2(${abi.simd_i64x2_type})"),
     .TF64x2 => out.push("    call class ${vc} ${rt}::BoxF64x2(${abi.simd_f64x2_type})"),
     _ => unit
@@ -297,6 +304,8 @@ pub fn unbox_to(out: MutList[String], ir_ty: ir.IrTy) -> Unit / Mut {
     .TFloat => out.push("    call float64 ${rt}::UnboxF64(class ${vc})"),
     .TBool => out.push("    call bool ${rt}::UnboxBool(class ${vc})"),
     .TRune => out.push("    call int32 ${rt}::UnboxRune(class ${vc})"),
+    .TU8x16 => out.push("    call ${abi.simd_u8x16_type} ${rt}::UnboxU8x16(class ${vc})"),
+    .TI32x4 => out.push("    call ${abi.simd_i32x4_type} ${rt}::UnboxI32x4(class ${vc})"),
     .TI64x2 => out.push("    call ${abi.simd_i64x2_type} ${rt}::UnboxI64x2(class ${vc})"),
     .TF64x2 => out.push("    call ${abi.simd_f64x2_type} ${rt}::UnboxF64x2(class ${vc})"),
     _ => unit
@@ -327,6 +336,14 @@ fn push_default_for(out: MutList[String], ty: uops.ClrTy) -> Unit / Mut {
     .F64 => out.push("    ldc.r8 0.0"),
     .Bool => out.push("    ldc.i4.0"),
     .I32 => out.push("    ldc.i4.0"),
+    .U8x16 => {
+      out.push("    ldc.i8 0")
+      out.push("    call ${abi.simd_u8x16_type} ${abi.rt_class}::SimdU8x16Splat(int64)")
+    },
+    .I32x4 => {
+      out.push("    ldc.i8 0")
+      out.push("    call ${abi.simd_i32x4_type} ${abi.rt_class}::SimdI32x4Splat(int64)")
+    },
     .I64x2 => {
       out.push("    ldc.i8 0"); out.push("    ldc.i8 0")
       out.push("    call ${abi.simd_i64x2_type} ${abi.rt_class}::SimdI64x2FromLanes(int64, int64)")
@@ -472,20 +489,6 @@ fn emit_fused_branch_false(
       }
     }
   }
-}
-
-fn is_map_like(t: ir.IrTy) -> Option[ir.IrTy] / {} = match t {
-  .TMap(kt, _) => .Some(kt),
-  .TMutMap(kt, _) => .Some(kt),
-  .TScopedMut(.TMap(kt, _)) => .Some(kt),
-  _ => .None
-}
-
-fn is_set_like(t: ir.IrTy) -> Option[ir.IrTy] / {} = match t {
-  .TSet(kt) => .Some(kt),
-  .TMutSet(kt) => .Some(kt),
-  .TScopedMut(.TSet(kt)) => .Some(kt),
-  _ => .None
 }
 
 pub fn emit_unbox_func(
@@ -686,6 +689,7 @@ fn emit_unbox_func_impl(
   let byte_views = w5.local_byte_views(f, slot_tys, skip_blocks, use_counts)
   let ct_plan = uopt.analyze_const_table_accesses(f, slot_tys, skip_blocks, use_counts, uplan.const_tbls)
   let hoisted_cd = uopt.find_hoisted_class_data(f, slot_tys, uplan.schema_kinds, skip_blocks)
+  let guard_pre = w5.scan_unbox_guards_pre(f, skip_blocks, use_counts, fn_ids)
   let override_tys_m = MutMap[Int, uops.ClrTy].new()
   let inline_dep_m = MutMap[Int, Int].new()
   let mut fl_pi = 0
@@ -704,6 +708,8 @@ fn emit_unbox_func_impl(
         match owned_mut_i64.get(d) { .Some(true) => ignore(override_tys_m.insert(d, .FastListI64)), _ => unit }
         match ct_plan.row_ssas.get(d) { .Some(_) => ignore(override_tys_m.insert(d, .I64Arr)), .None => unit }
         match ct_plan.elided_tbl_ssas.get(d) { .Some(true) => ignore(no_slot_m.insert(d, true)), _ => unit }
+        match guard_pre.elided_closures.get(d) { .Some(true) => ignore(no_slot_m.insert(d, true)), _ => unit }
+        match guard_pre.elided_deps.get(d) { .Some(cs) => ignore(inline_dep_m.insert(d, cs)), .None => unit }
         match ct_plan.inline_row_get.get(d) { .Some((rs, _)) => ignore(inline_dep_m.insert(d, rs)), .None => unit }
         match inline_i64_push_m.get(d) { .Some(ns) => ignore(inline_dep_m.insert(d, ns)), .None => unit }
         ii = ii + 1
@@ -769,103 +775,9 @@ fn emit_unbox_func_impl(
   }
   let fused_conds = fused_m.snapshot()
 
-  // Detect MuxPlan calls and optional outer-block hoisting (strictly immutable non-cell SSAs).
-  let ssa_def_lbl = MutMap[Int, Int].new()
-  bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut pi = 0
-    while pi < b.params.len { ignore(ssa_def_lbl.insert(b.params[pi].0, b.label)); pi = pi + 1 }
-    let mut ii = 0
-    while ii < b.code.len { ignore(ssa_def_lbl.insert(b.code[ii].dst, b.label)); ii = ii + 1 }
-    bi = bi + 1
-  }
-  let empty_ints: List[Int] = []
-  let mut max_mux_len = 0
-  let mut mux_calls = 0
-  let mut mux_same = true
-  let mut mux_shared_wv: List[Int] = empty_ints
-  let mux_call_blks = MutMap[Int, Bool].new()
-  bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
-    if !skipped {
-      let mut ii = 0
-      while ii < b.code.len {
-        let ins = b.code[ii]
-        if ins.ty == ir.IrTy.TInt {
-          match ins.op {
-            .CallDirect(cname) => match fn_ids.get(cname) {
-              .Some(tid) if tid != fid => match uplan.mux_funcs.get(tid) {
-                .Some(mp) => {
-                  let need = mp.case_idxs.len + 1
-                  if need > max_mux_len { max_mux_len = need }
-                  let wv = MutList[Int].new()
-                  let mut k = 0
-                  while k < mp.case_idxs.len { wv.push(ins.args[mp.case_idxs[k]]); k = k + 1 }
-                  wv.push(ins.args[mp.default_idx])
-                  let wvs = wv.snapshot()
-                  if mux_calls == 0 {
-                    mux_shared_wv = wvs
-                  } else if mux_same {
-                    if wvs.len != mux_shared_wv.len {
-                      mux_same = false
-                    } else {
-                      let mut q = 0
-                      while q < wvs.len {
-                        if wvs[q] != mux_shared_wv[q] { mux_same = false }
-                        q = q + 1
-                      }
-                    }
-                  }
-                  mux_calls = mux_calls + 1
-                  ignore(mux_call_blks.insert(b.label, true))
-                },
-                .None => unit
-              },
-              _ => unit
-            },
-            _ => unit
-          }
-        }
-        ii = ii + 1
-      }
-    }
-    bi = bi + 1
-  }
-  let mut hoist_mux_lbl = -1
-  let mut hoist_mux_vals: List[Int] = empty_ints
-  if mux_calls >= 2 && mux_same && mux_shared_wv.len > 0 {
-    let mut def_lbl = -2
-    let mut all_imm_same_blk = true
-    let mut k = 0
-    while k < mux_shared_wv.len {
-      let vssa = mux_shared_wv[k]
-      match promo_cells.get(vssa) {
-        .Some(_) => { all_imm_same_blk = false },
-        .None => match ssa_def_lbl.get(vssa) {
-          .Some(dl) => {
-            if def_lbl == -2 { def_lbl = dl }
-            else if dl != def_lbl { all_imm_same_blk = false }
-          },
-          .None => { all_imm_same_blk = false }
-        }
-      }
-      k = k + 1
-    }
-    if all_imm_same_blk && def_lbl >= 0 {
-      let in_def = match mux_call_blks.get(def_lbl) { .Some(true) => true, _ => false }
-      let term_ok = match blocks_by_lbl.get(def_lbl) {
-        .Some(db) => match db.term { .Return(_) => false, .Unreachable => false, _ => true },
-        .None => false
-      }
-      if !in_def && term_ok {
-        hoist_mux_lbl = def_lbl
-        hoist_mux_vals = mux_shared_wv
-      }
-    }
-  }
+  let (max_mux_len, hoist_mux_lbl, hoist_mux_vals) = uopt.analyze_mux_calls(
+    f, fid, fn_ids, uplan.mux_funcs, promo_cells, blocks_by_lbl, skip_blocks, guard_pre.has_guards
+  )
 
   let alloc = uops.alloc_unbox_locals(f, entry_pslots, slot_tys, promo_cells, skip_all, no_slot_ssas, fused_conds, inline_ranges, inline_joins, inline_dep_m.snapshot(), override_tys_m.snapshot(), hoisted_cd, use_counts, max_mux_len > 0)
   let loc_m = alloc.loc_m
@@ -877,6 +789,10 @@ fn emit_unbox_func_impl(
   let ctx = ValCtx(loc_m, slot_tys, inline_lits, unit_lits, ct_plan.inline_row_get)
   let rty = uops.clr_ty(f.ret)
   let is_leaf = match uplan.non_reentrant.get(fid) { .Some(true) => true, _ => false }
+  let base_after_mux = if mux_arr_slot >= 0 { mux_arr_slot + 1 } else { loc_tys.len }
+  let gplan = w5.plan_unbox_guards(f, guard_pre, skip_all, blocks_by_lbl, loc_m, rty, base_after_mux)
+  let base_after_guards = base_after_mux + gplan.extra_tys.len
+  let unw_lists = w5.plan_unwrapped_i64_lists(f, entry_pslots, slot_tys, skip_all, owned_mut_i64, is_leaf, base_after_guards)
   let mut mux_lbl_seq = 0
 
   let mut max_edge = f.params.len
@@ -921,6 +837,8 @@ fn emit_unbox_func_impl(
   if mux_arr_slot >= 0 {
     uopt.emit_mux_init(body, max_mux_len, mux_arr_slot, use_localloc_mux)
   }
+  w5.emit_unwrap_i64_lists_prologue(body, unw_lists, loc_m)
+  w5.emit_guard_try_prologue(body, gplan)
 
   let emitted_blks = MutList[ir.Block].new()
   bi = 0
@@ -931,16 +849,43 @@ fn emit_unbox_func_impl(
     bi = bi + 1
   }
   let ebs = emitted_blks.snapshot()
+  let fast_loops = w5.detect_fast_loops(
+    f, ebs, slot_tys, promo_cells, inline_lits, unw_lists, loc_m,
+    int_sw_opt, tsw_plans.by_head, gplan.has_guards, hoist_mux_lbl
+  )
   if ebs.len == 0 || ebs[0].label != f.entry {
     body.push("    br ".concat(ubb_lbl(f.entry)))
   }
 
+  let work_blks = MutList[(ir.Block, Int, Option[w5.FastLoop])].new()
   bi = 0
   while bi < ebs.len {
-    let b = ebs[bi]
-    let next_blk_lbl = if bi + 1 < ebs.len { ebs[bi + 1].label } else { -999999 }
-    body.push("  ".concat(ubb_lbl(b.label)).concat(":"))
-    if b.label == f.entry {
+    let nxt = if bi + 1 < ebs.len { ebs[bi + 1].label } else { -999999 }
+    work_blks.push((ebs[bi], nxt, .None))
+    bi = bi + 1
+  }
+  let mut fli = 0
+  while fli < fast_loops.loops.len {
+    let flp = fast_loops.loops[fli]
+    let mut lbi = 0
+    while lbi < flp.loop_blks.len {
+      let nxt_l = if lbi + 1 < flp.loop_blks.len { flp.loop_blks[lbi + 1].label } else { -999999 }
+      work_blks.push((flp.loop_blks[lbi], nxt_l, .Some(flp)))
+      lbi = lbi + 1
+    }
+    fli = fli + 1
+  }
+
+  let mut cur_bi = 0
+  while cur_bi < work_blks.len {
+    let (b, next_blk_lbl, flp_opt) = work_blks[cur_bi]
+    let is_fast_clone = match flp_opt { .Some(_) => true, .None => false }
+    let tgt_lbl: fn(Int) -> String / {} = l => match flp_opt {
+      .Some(flp) => match flp.lbl_set.get(l) { .Some(true) => w5.pfx_ubb_lbl(true, l), _ => ubb_lbl(l) },
+      .None => ubb_lbl(l)
+    }
+    body.push("  ".concat(w5.pfx_ubb_lbl(is_fast_clone, b.label)).concat(":"))
+    if !is_fast_clone && b.label == f.entry {
       let mut epi = 0
       while epi < entry_pslots.len {
         let ps = entry_pslots[epi]
@@ -955,7 +900,7 @@ fn emit_unbox_func_impl(
         epi = epi + 1
       }
     }
-    let is_sw_entry = match int_sw_opt { .Some(_) => b.label == f.entry, .None => false }
+    let is_sw_entry = !is_fast_clone && match int_sw_opt { .Some(_) => b.label == f.entry, .None => false }
 
     if is_sw_entry {
       let sw = match int_sw_opt { .Some(s) => s, .None => panic("missing int switch plan") }
@@ -1084,7 +1029,13 @@ fn emit_unbox_func_impl(
               let lt = match slot_tys.get(a0) { .Some(t) => t, .None => ir.IrTy.TUnit }
               match lt {
                 .TInt => {
-                  let is_safe_a = match proofs.safe_arith.get(ins.dst) { .Some(true) => true, _ => false }
+                  let is_safe_a = match proofs.safe_arith.get(ins.dst) {
+                    .Some(true) => true,
+                    _ => match flp_opt {
+                      .Some(flp) => match flp.fast_arith.get(ins.dst) { .Some(true) => true, _ => false },
+                      .None => false
+                    }
+                  }
                   if op == "+" {
                     if is_safe_a {
                       load_val(body, ctx, a0); load_val(body, ctx, a1); body.push("    add")
@@ -1469,25 +1420,30 @@ fn emit_unbox_func_impl(
                 },
                 .None => {
                   if name == "len" {
-                    let is_owned_fl = match owned_mut_i64.get(rslot) { .Some(true) => true, _ => false }
-                    if is_owned_fl {
-                      load_val(body, ctx, rslot)
-                      uopt.emit_owned_fl_len(body)
-                    } else {
-                      let is_col = match rty_f {
-                        .TBytes => true, .TScopedView("ByteSlice", _) => true, .TList(_) => true, .TMutList(_) => true,
-                        .TSet(_) => true, .TMutSet(_) => true, .TMap(_, _) => true, .TMutMap(_, _) => true,
-                        .TScopedMut(.TBytes) => true, .TScopedMut(.TList(_)) => true, .TScopedMut(.TSet(_)) => true, .TScopedMut(.TMap(_, _)) => true,
-                        _ => false
-                      }
-                      if is_col {
-                        load_val(body, ctx, rslot)
-                        body.push("    call int64 ${rt}::ColLenI64(class ${vc})")
-                      } else {
-                        body.push("    ldarg.0"); abi.push_i32(body, span_id); abi.push_str(body, name)
-                        load_val_boxed(body, ctx, rslot)
-                        body.push("    call class ${vc} ${rt}::FieldGetBoxed(class ${rt}, int32, string, class ${vc})")
-                        unbox_to(body, ins.ty)
+                    match unw_lists.by_ssa.get(rslot) {
+                      .Some((_, lloc)) => w5.emit_unwrapped_len(body, lloc),
+                      .None => {
+                        let is_owned_fl = match owned_mut_i64.get(rslot) { .Some(true) => true, _ => false }
+                        if is_owned_fl {
+                          load_val(body, ctx, rslot)
+                          uopt.emit_owned_fl_len(body)
+                        } else {
+                          let is_col = match rty_f {
+                            .TBytes => true, .TScopedView("ByteSlice", _) => true, .TList(_) => true, .TMutList(_) => true,
+                            .TSet(_) => true, .TMutSet(_) => true, .TMap(_, _) => true, .TMutMap(_, _) => true,
+                            .TScopedMut(.TBytes) => true, .TScopedMut(.TList(_)) => true, .TScopedMut(.TSet(_)) => true, .TScopedMut(.TMap(_, _)) => true,
+                            _ => false
+                          }
+                          if is_col {
+                            load_val(body, ctx, rslot)
+                            body.push("    call int64 ${rt}::ColLenI64(class ${vc})")
+                          } else {
+                            body.push("    ldarg.0"); abi.push_i32(body, span_id); abi.push_str(body, name)
+                            load_val_boxed(body, ctx, rslot)
+                            body.push("    call class ${vc} ${rt}::FieldGetBoxed(class ${rt}, int32, string, class ${vc})")
+                            unbox_to(body, ins.ty)
+                          }
+                        }
                       }
                     }
                   } else {
@@ -1613,54 +1569,63 @@ fn emit_unbox_func_impl(
                     .TInt => {
                       let is_owned_fl = match owned_mut_i64.get(rslot) { .Some(true) => true, _ => false }
                       let is_ub = match proofs.unchecked_idx.get(ins.dst) { .Some(true) => true, _ => false }
-                      if is_owned_fl {
-                        if is_ub {
+                      match unw_lists.by_ssa.get(rslot) {
+                        .Some((aloc, lloc)) => {
+                          let is_ub_u = is_ub || match flp_opt {
+                            .Some(flp) => match flp.fast_idx.get(ins.dst) { .Some(true) => true, _ => false },
+                            .None => false
+                          }
+                          w5.emit_unwrapped_get(body, aloc, lloc, is_ub_u, span_id, () => load_val(body, ctx, islot))
+                        },
+                        .None => if is_owned_fl {
+                          if is_ub {
+                            load_val(body, ctx, rslot); load_val(body, ctx, islot)
+                            w5.emit_owned_fl_get_unchecked(body)
+                          } else {
+                            load_val(body, ctx, rslot); body.push("    ldarg.0"); load_val(body, ctx, islot)
+                            uopt.emit_owned_fl_get(body, span_id)
+                          }
+                        } else if rty_i == ir.IrTy.TBytes && is_ub {
                           load_val(body, ctx, rslot); load_val(body, ctx, islot)
-                          w5.emit_owned_fl_get_unchecked(body)
+                          body.push("    call int64 ${rt}::BytesGetUncheckedI64(class ${vc}, int64)")
                         } else {
-                          load_val(body, ctx, rslot); body.push("    ldarg.0"); load_val(body, ctx, islot)
-                          uopt.emit_owned_fl_get(body, span_id)
-                        }
-                      } else if rty_i == ir.IrTy.TBytes && is_ub {
-                        load_val(body, ctx, rslot); load_val(body, ctx, islot)
-                        body.push("    call int64 ${rt}::BytesGetUncheckedI64(class ${vc}, int64)")
-                      } else {
-                        match ct_plan.tbl2_ssas.get(rslot) {
-                          .Some((cid, _)) => {
-                            body.push("    ldarg.0"); body.push("    ldsfld int64[][] KeelProgram::CTBL2_${cid}")
-                            load_val(body, ctx, islot); abi.push_i32(body, span_id)
-                            body.push("    call int64[] ${rt}::RowI64(class ${rt}, int64[][], int64, int32)")
-                          },
-                          .None => match ct_plan.tbl1_ssas.get(rslot) {
-                            .Some(cid) => {
-                              body.push("    ldarg.0"); body.push("    ldsfld int64[] KeelProgram::CTBL1_${cid}")
+                          match ct_plan.tbl2_ssas.get(rslot) {
+                            .Some((cid, _)) => {
+                              body.push("    ldarg.0"); body.push("    ldsfld int64[][] KeelProgram::CTBL2_${cid}")
                               load_val(body, ctx, islot); abi.push_i32(body, span_id)
-                              body.push("    call int64 ${rt}::ArrGetI64(class ${rt}, int64[], int64, int32)")
+                              body.push("    call int64[] ${rt}::RowI64(class ${rt}, int64[][], int64, int32)")
                             },
-                            .None => match ct_plan.row_ssas.get(rslot) {
-                              .Some((_, uni)) => match inline_lits.get(islot) {
-                                .Some(.SCInt(k)) if uni > 0 && k >= 0 && k < uni => {
-                                  load_val(body, ctx, rslot); abi.push_i32(body, k); body.push("    ldelem.i8")
-                                },
-                                _ => {
-                                  body.push("    ldarg.0"); load_val(body, ctx, rslot); load_val(body, ctx, islot); abi.push_i32(body, span_id)
-                                  body.push("    call int64 ${rt}::ArrGetI64(class ${rt}, int64[], int64, int32)")
-                                }
+                            .None => match ct_plan.tbl1_ssas.get(rslot) {
+                              .Some(cid) => {
+                                body.push("    ldarg.0"); body.push("    ldsfld int64[] KeelProgram::CTBL1_${cid}")
+                                load_val(body, ctx, islot); abi.push_i32(body, span_id)
+                                body.push("    call int64 ${rt}::ArrGetI64(class ${rt}, int64[], int64, int32)")
                               },
-                              .None => {
-                                body.push("    ldarg.0")
-                                load_val(body, ctx, rslot)
-                                load_val(body, ctx, islot)
-                                abi.push_i32(body, span_id)
-                                match rty_i {
-                                  .TBytes => body.push("    call int64 ${rt}::BytesGetDirectI64(class ${rt}, class ${vc}, int64, int32)"),
-                                  .TMutList(.TInt) if ins.ty == ir.IrTy.TInt => body.push("    call int64 ${rt}::MutListGetI64(class ${rt}, class ${vc}, int64, int32)"),
-                                  _ => match ins.ty {
-                                    .TInt => body.push("    call int64 ${rt}::ListGetI64(class ${rt}, class ${vc}, int64, int32)"),
-                                    .TFloat => body.push("    call float64 ${rt}::ListGetF64(class ${rt}, class ${vc}, int64, int32)"),
-                                    _ => {
-                                      body.push("    call class ${vc} ${rt}::ListGetVal(class ${rt}, class ${vc}, int64, int32)")
-                                      unbox_to(body, ins.ty)
+                              .None => match ct_plan.row_ssas.get(rslot) {
+                                .Some((_, uni)) => match inline_lits.get(islot) {
+                                  .Some(.SCInt(k)) if uni > 0 && k >= 0 && k < uni => {
+                                    load_val(body, ctx, rslot); abi.push_i32(body, k); body.push("    ldelem.i8")
+                                  },
+                                  _ => {
+                                    body.push("    ldarg.0"); load_val(body, ctx, rslot); load_val(body, ctx, islot); abi.push_i32(body, span_id)
+                                    body.push("    call int64 ${rt}::ArrGetI64(class ${rt}, int64[], int64, int32)")
+                                  }
+                                },
+                                .None => {
+                                  body.push("    ldarg.0")
+                                  load_val(body, ctx, rslot)
+                                  load_val(body, ctx, islot)
+                                  abi.push_i32(body, span_id)
+                                  match rty_i {
+                                    .TBytes => body.push("    call int64 ${rt}::BytesGetDirectI64(class ${rt}, class ${vc}, int64, int32)"),
+                                    .TMutList(.TInt) if ins.ty == ir.IrTy.TInt => body.push("    call int64 ${rt}::MutListGetI64(class ${rt}, class ${vc}, int64, int32)"),
+                                    _ => match ins.ty {
+                                      .TInt => body.push("    call int64 ${rt}::ListGetI64(class ${rt}, class ${vc}, int64, int32)"),
+                                      .TFloat => body.push("    call float64 ${rt}::ListGetF64(class ${rt}, class ${vc}, int64, int32)"),
+                                      _ => {
+                                        body.push("    call class ${vc} ${rt}::ListGetVal(class ${rt}, class ${vc}, int64, int32)")
+                                        unbox_to(body, ins.ty)
+                                      }
                                     }
                                   }
                                 }
@@ -1695,9 +1660,21 @@ fn emit_unbox_func_impl(
               let rty_c = match slot_tys.get(rslot) { .Some(t) => t, .None => ir.IrTy.TUnit }
               let is_owned_fl = match owned_mut_i64.get(rslot) { .Some(true) => true, _ => false }
               let is_list_c = match rty_c { .TList(_) => true, .TMutList(_) => true, .TScopedMut(.TList(_)) => true, _ => false }
-              let map_kt = is_map_like(rty_c)
-              let set_kt = is_set_like(rty_c)
-              if is_owned_fl {
+              let unw_hit = match unw_lists.by_ssa.get(rslot) {
+                .Some((aloc, lloc)) => {
+                  if op == "len" && ins.args.len == 1 {
+                    w5.emit_unwrapped_len(body, lloc)
+                    true
+                  } else if op == "get" && ins.args.len == 2 {
+                    w5.emit_unwrapped_get_opt(body, aloc, lloc, () => load_val(body, ctx, ins.args[1]))
+                    true
+                  } else { false }
+                },
+                .None => false
+              }
+              if unw_hit {
+                unit
+              } else if is_owned_fl {
                 if op == "len" && ins.args.len == 1 {
                   load_val(body, ctx, rslot); uopt.emit_owned_fl_len(body)
                 } else if op == "push" && ins.args.len == 2 {
@@ -1789,106 +1766,13 @@ fn emit_unbox_func_impl(
                 load_val(body, ctx, rslot)
                 body.push("    call class ${vc} ${rt}::ListSnapshot(class ${vc})")
               } else {
-                let mut handled = false
-                match map_kt {
-                  .Some(kt) => {
-                    if op == "entries" && ins.args.len == 1 {
-                      load_val(body, ctx, rslot)
-                      body.push("    call class ${vc} ${rt}::MapEntries(class ${vc})")
-                      handled = true
-                    } else if op == "snapshot" && ins.args.len == 1 {
-                      load_val(body, ctx, rslot)
-                      body.push("    call class ${vc} ${rt}::TableSnapshot(class ${vc})")
-                      handled = true
-                    } else if kt == ir.IrTy.TString {
-                      if op == "get" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call class ${vc} ${rt}::MapGetStr(class ${vc}, class ${vc})")
-                        handled = true
-                      } else if op == "contains" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::MapContainsStr(class ${vc}, class ${vc})")
-                        handled = true
-                      } else if op == "insert" && ins.args.len == 3 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
-                        if need_store {
-                          body.push("    call class ${vc} ${rt}::MapInsertStr(class ${vc}, class ${vc}, class ${vc})")
-                        } else {
-                          body.push("    call void ${rt}::MapInsertStrVoid(class ${vc}, class ${vc}, class ${vc})")
-                          void_done = true
-                        }
-                        handled = true
-                      } else if op == "remove" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call class ${vc} ${rt}::MapRemoveStr(class ${vc}, class ${vc})")
-                        handled = true
-                      }
-                    } else if kt == ir.IrTy.TInt {
-                      if op == "get" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call class ${vc} ${rt}::MapGetI64(class ${vc}, int64)")
-                        handled = true
-                      } else if op == "contains" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::MapContainsI64(class ${vc}, int64)")
-                        handled = true
-                      } else if op == "insert" && ins.args.len == 3 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
-                        if need_store {
-                          body.push("    call class ${vc} ${rt}::MapInsertI64(class ${vc}, int64, class ${vc})")
-                        } else {
-                          body.push("    call void ${rt}::MapInsertI64Void(class ${vc}, int64, class ${vc})")
-                          void_done = true
-                        }
-                        handled = true
-                      } else if op == "remove" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call class ${vc} ${rt}::MapRemoveI64(class ${vc}, int64)")
-                        handled = true
-                      }
-                    }
-                  },
-                  .None => match set_kt {
-                    .Some(kt) => {
-                      if op == "snapshot" && ins.args.len == 1 {
-                        load_val(body, ctx, rslot)
-                        body.push("    call class ${vc} ${rt}::TableSnapshot(class ${vc})")
-                        handled = true
-                      } else if kt == ir.IrTy.TString {
-                        if op == "contains" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetContainsStr(class ${vc}, class ${vc})")
-                          handled = true
-                        } else if op == "insert" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetInsertStr(class ${vc}, class ${vc})")
-                          handled = true
-                        } else if op == "remove" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetRemoveStr(class ${vc}, class ${vc})")
-                          handled = true
-                        }
-                      } else if kt == ir.IrTy.TInt {
-                        if op == "contains" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetContainsI64(class ${vc}, int64)")
-                          handled = true
-                        } else if op == "insert" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetInsertI64(class ${vc}, int64)")
-                          handled = true
-                        } else if op == "remove" && ins.args.len == 2 {
-                          load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                          body.push("    call bool ${rt}::SetRemoveI64(class ${vc}, int64)")
-                          handled = true
-                        }
-                      }
-                    },
-                    .None => unit
-                  }
-                }
+                let (handled, vd) = uopt.try_emit_table_op(
+                  body, op, rty_c, ins.args, slot_tys, need_store, true,
+                  s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s)
+                )
+                if vd { void_done = true }
                 if !handled {
-                  let discard = op == "insert" && !need_store && match is_map_like(rty_c) { .Some(_) => true, _ => false }
+                  let discard = op == "insert" && !need_store && match uopt.is_map_like(rty_c) { .Some(_) => true, _ => false }
                   body.push("    ldarg.0"); body.push("    ldarg.1"); abi.push_i32(body, span_id)
                   abi.push_str(body, if discard { "insert_discard" } else { op })
                   push_boxed_args(body, ctx, ins.args)
@@ -1929,6 +1813,20 @@ fn emit_unbox_func_impl(
                 body.push("    ldarg.0"); load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); abi.push_i32(body, span_id)
                 body.push("    call void ${rt}::ByteBufPushByte(class ${rt}, class ${vc}, int64, int32)")
                 void_done = finish_void()
+              } else if is_byte_b && op == "__push_byte_u8" && ins.args.len == 2 {
+                load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
+                body.push("    call void ${rt}::ByteBufPushByteUnchecked(class ${vc}, int64)")
+                void_done = finish_void()
+              } else if is_byte_b && op == "__push_u64_le" && ins.args.len == 2 {
+                load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
+                body.push("    call void ${rt}::ByteBufPushU64LE(class ${vc}, int64)")
+                void_done = finish_void()
+              } else if is_byte_b && op == "__push_bytes8" && ins.args.len == 9 {
+                load_val(body, ctx, rslot)
+                let mut bk = 1
+                while bk < 9 { load_val(body, ctx, ins.args[bk]); bk = bk + 1 }
+                body.push("    call void ${rt}::ByteBufPushBytes8(class ${vc}, int64, int64, int64, int64, int64, int64, int64, int64)")
+                void_done = finish_void()
               } else if is_byte_b && op == "set_byte" && ins.args.len == 3 {
                 body.push("    ldarg.0"); load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); load_val(body, ctx, ins.args[2]); abi.push_i32(body, span_id)
                 body.push("    call void ${rt}::ByteBufSetByte(class ${rt}, class ${vc}, int64, int64, int32)")
@@ -1959,92 +1857,13 @@ fn emit_unbox_func_impl(
                 body.push("    ldarg.0"); load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); abi.push_i32(body, span_id)
                 body.push("    call int64 ${rt}::BytesGetI64(class ${rt}, class ${vc}, int64, int32)")
               } else {
-                let mut handled = false
-                match is_map_like(rty_b) {
-                  .Some(.TString) => {
-                    if op == "insert" && ins.args.len == 3 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
-                      if need_store {
-                        body.push("    call class ${vc} ${rt}::MapInsertStr(class ${vc}, class ${vc}, class ${vc})")
-                      } else {
-                        body.push("    call void ${rt}::MapInsertStrVoid(class ${vc}, class ${vc}, class ${vc})")
-                        void_done = true
-                      }
-                      handled = true
-                    } else if op == "get" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call class ${vc} ${rt}::MapGetStr(class ${vc}, class ${vc})")
-                      handled = true
-                    } else if op == "contains" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call bool ${rt}::MapContainsStr(class ${vc}, class ${vc})")
-                      handled = true
-                    } else if op == "remove" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call class ${vc} ${rt}::MapRemoveStr(class ${vc}, class ${vc})")
-                      handled = true
-                    }
-                  },
-                  .Some(.TInt) => {
-                    if op == "insert" && ins.args.len == 3 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
-                      if need_store {
-                        body.push("    call class ${vc} ${rt}::MapInsertI64(class ${vc}, int64, class ${vc})")
-                      } else {
-                        body.push("    call void ${rt}::MapInsertI64Void(class ${vc}, int64, class ${vc})")
-                        void_done = true
-                      }
-                      handled = true
-                    } else if op == "get" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call class ${vc} ${rt}::MapGetI64(class ${vc}, int64)")
-                      handled = true
-                    } else if op == "contains" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call bool ${rt}::MapContainsI64(class ${vc}, int64)")
-                      handled = true
-                    } else if op == "remove" && ins.args.len == 2 {
-                      load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                      body.push("    call class ${vc} ${rt}::MapRemoveI64(class ${vc}, int64)")
-                      handled = true
-                    }
-                  },
-                  _ => match is_set_like(rty_b) {
-                    .Some(.TString) => {
-                      if op == "insert" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetInsertStr(class ${vc}, class ${vc})")
-                        handled = true
-                      } else if op == "contains" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetContainsStr(class ${vc}, class ${vc})")
-                        handled = true
-                      } else if op == "remove" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetRemoveStr(class ${vc}, class ${vc})")
-                        handled = true
-                      }
-                    },
-                    .Some(.TInt) => {
-                      if op == "insert" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetInsertI64(class ${vc}, int64)")
-                        handled = true
-                      } else if op == "contains" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetContainsI64(class ${vc}, int64)")
-                        handled = true
-                      } else if op == "remove" && ins.args.len == 2 {
-                        load_val(body, ctx, rslot); load_val(body, ctx, ins.args[1])
-                        body.push("    call bool ${rt}::SetRemoveI64(class ${vc}, int64)")
-                        handled = true
-                      }
-                    },
-                    _ => unit
-                  }
-                }
+                let (handled, vd) = uopt.try_emit_table_op(
+                  body, op, rty_b, ins.args, slot_tys, need_store, false,
+                  s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s)
+                )
+                if vd { void_done = true }
                 if !handled {
-                  let discard = op == "insert" && !need_store && match is_map_like(rty_b) { .Some(_) => true, _ => false }
+                  let discard = op == "insert" && !need_store && match uopt.is_map_like(rty_b) { .Some(_) => true, _ => false }
                   body.push("    ldarg.0"); body.push("    ldarg.1"); abi.push_i32(body, span_id)
                   abi.push_str(body, if discard { "insert_discard" } else { op })
                   push_boxed_args(body, ctx, ins.args)
@@ -2167,6 +1986,28 @@ fn emit_unbox_func_impl(
               let dty = match ty_m.get(ins.dst) { .Some(t) => t, .None => uops.clr_ty(ins.ty) }
               push_default_for(body, dty)
             },
+            .DeferPush => {
+              w5.emit_guard_op_w5(body, ins, span_id, gplan, s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s))
+              void_done = finish_void()
+            },
+            .DeferRun => {
+              w5.emit_guard_op_w5(body, ins, span_id, gplan, s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s))
+              void_done = finish_void()
+            },
+            .RecoverEnter(_) => {
+              w5.emit_guard_op_w5(body, ins, span_id, gplan, s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s))
+              void_done = finish_void()
+            },
+            .RecoverExit => {
+              w5.emit_guard_op_w5(body, ins, span_id, gplan, s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s))
+              void_done = finish_void()
+            },
+            .AtomicOp(aop) => {
+              void_done = w5.emit_atomic_op_w5(
+                body, aop, ins, span_id, need_store,
+                s => load_val(body, ctx, s), s => load_val_boxed(body, ctx, s), t => unbox_to(body, t)
+              )
+            },
             .MutexOp(mop) => {
               if mop == "get" {
                 load_val(body, ctx, ins.args[0])
@@ -2183,19 +2024,31 @@ fn emit_unbox_func_impl(
               body.push("    ldarg.1"); body.push("    ldc.i4.1"); body.push("    add")
               abi.push_i32(body, span_id)
               load_val(body, ctx, ins.args[0])
-              if ins.args.len == 1 {
-                body.push("    call class ${vc} ${rt}::CallIndirect0(class ${rt}, int32, int32, class ${vc})")
-              } else if ins.args.len == 2 {
-                load_val_boxed(body, ctx, ins.args[1])
-                body.push("    call class ${vc} ${rt}::CallIndirect1(class ${rt}, int32, int32, class ${vc}, class ${vc})")
-              } else if ins.args.len == 3 {
-                load_val_boxed(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
-                body.push("    call class ${vc} ${rt}::CallIndirect2(class ${rt}, int32, int32, class ${vc}, class ${vc}, class ${vc})")
+              let i1_fast = ins.args.len == 2 && ins.ty == ir.IrTy.TInt &&
+                match slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }
+              let i2_fast = ins.args.len == 3 && ins.ty == ir.IrTy.TInt &&
+                match (slot_tys.get(ins.args[1]), slot_tys.get(ins.args[2])) { (.Some(.TInt), .Some(.TInt)) => true, _ => false }
+              if i1_fast {
+                load_val(body, ctx, ins.args[1])
+                body.push("    call int64 ${rt}::CallIndirect1I64_I64(class ${rt}, int32, int32, class ${vc}, int64)")
+              } else if i2_fast {
+                load_val(body, ctx, ins.args[1]); load_val(body, ctx, ins.args[2])
+                body.push("    call int64 ${rt}::CallIndirect2I64_I64(class ${rt}, int32, int32, class ${vc}, int64, int64)")
               } else {
-                push_boxed_slice(body, ctx, ins.args, 1)
-                body.push("    call class ${vc} ${rt}::CallIndirectSync(class ${rt}, int32, int32, class ${vc}, class ${vc}[])")
+                if ins.args.len == 1 {
+                  body.push("    call class ${vc} ${rt}::CallIndirect0(class ${rt}, int32, int32, class ${vc})")
+                } else if ins.args.len == 2 {
+                  load_val_boxed(body, ctx, ins.args[1])
+                  body.push("    call class ${vc} ${rt}::CallIndirect1(class ${rt}, int32, int32, class ${vc}, class ${vc})")
+                } else if ins.args.len == 3 {
+                  load_val_boxed(body, ctx, ins.args[1]); load_val_boxed(body, ctx, ins.args[2])
+                  body.push("    call class ${vc} ${rt}::CallIndirect2(class ${rt}, int32, int32, class ${vc}, class ${vc}, class ${vc})")
+                } else {
+                  push_boxed_slice(body, ctx, ins.args, 1)
+                  body.push("    call class ${vc} ${rt}::CallIndirectSync(class ${rt}, int32, int32, class ${vc}, class ${vc}[])")
+                }
+                unbox_to(body, ins.ty)
               }
-              unbox_to(body, ins.ty)
             },
             .CallWitness(mname) => {
               body.push("    ldarg.0")
@@ -2331,37 +2184,48 @@ fn emit_unbox_func_impl(
           }
           if tsw.fallback.args.len > max_edge { max_edge = tsw.fallback.args.len }
           w5.emit_tag_switch_body(
-            body, bi, tsw.scrut, tsw.num_cases, tsw.cases, tsw.fallback, next_blk_lbl,
+            body, cur_bi, tsw.scrut, tsw.num_cases, tsw.cases, tsw.fallback, next_blk_lbl,
             s => load_val(body, ctx, s),
             e => emit_edge_copy(body, ctx, get_bparams(e.label), e.args)
           )
         },
         .None => match b.term {
         .Goto(edge) => {
-          if edge.args.len > max_edge { max_edge = edge.args.len }
-          emit_edge_copy(body, ctx, get_bparams(edge.label), edge.args)
-          if edge.label != next_blk_lbl {
-            body.push("    br ".concat(ubb_lbl(edge.label)))
+          let did_guard = if !is_fast_clone {
+            match fast_loops.by_pre.get(b.label) {
+              .Some(flp) => {
+                w5.emit_fast_loop_pre_guard(body, flp, s => load_val(body, ctx, s))
+                true
+              },
+              .None => false
+            }
+          } else { false }
+          if !did_guard {
+            if edge.args.len > max_edge { max_edge = edge.args.len }
+            emit_edge_copy(body, ctx, get_bparams(edge.label), edge.args)
+            if edge.label != next_blk_lbl {
+              body.push("    br ".concat(tgt_lbl(edge.label)))
+            }
           }
         },
         .Branch(cond, yes_e, no_e) => {
           if yes_e.args.len > max_edge { max_edge = yes_e.args.len }
           if no_e.args.len > max_edge { max_edge = no_e.args.len }
           if no_e.args.len == 0 {
-            emit_fused_branch_false(body, ctx, cond, fused_conds, uplan.enum_tags, ubb_lbl(no_e.label))
+            emit_fused_branch_false(body, ctx, cond, fused_conds, uplan.enum_tags, tgt_lbl(no_e.label))
             emit_edge_copy(body, ctx, get_bparams(yes_e.label), yes_e.args)
             if yes_e.label != next_blk_lbl {
-              body.push("    br ".concat(ubb_lbl(yes_e.label)))
+              body.push("    br ".concat(tgt_lbl(yes_e.label)))
             }
           } else {
-            let no_lbl = "UBRN_${bi}"
+            let no_lbl = if is_fast_clone { "FUBRN_${cur_bi}" } else { "UBRN_${cur_bi}" }
             emit_fused_branch_false(body, ctx, cond, fused_conds, uplan.enum_tags, no_lbl)
             emit_edge_copy(body, ctx, get_bparams(yes_e.label), yes_e.args)
-            body.push("    br ".concat(ubb_lbl(yes_e.label)))
+            body.push("    br ".concat(tgt_lbl(yes_e.label)))
             body.push("  ${no_lbl}:")
             emit_edge_copy(body, ctx, get_bparams(no_e.label), no_e.args)
             if no_e.label != next_blk_lbl {
-              body.push("    br ".concat(ubb_lbl(no_e.label)))
+              body.push("    br ".concat(tgt_lbl(no_e.label)))
             }
           }
         },
@@ -2371,14 +2235,19 @@ fn emit_unbox_func_impl(
           while ci < cases.len { if cases[ci].1.args.len > max_edge { max_edge = cases[ci].1.args.len }; ci = ci + 1 }
           let vty = match slot_tys.get(val) { .Some(t) => t, .None => ir.IrTy.TUnit }
           w5.emit_switch_tag_w5(
-            body, bi, val, vty, cases, fb, next_blk_lbl, uplan.enum_tags,
+            body, cur_bi, val, vty, cases, fb, next_blk_lbl, uplan.enum_tags,
             s => load_val(body, ctx, s),
             e => emit_edge_copy(body, ctx, get_bparams(e.label), e.args)
           )
         },
         .Return(val) => {
           load_val(body, ctx, val)
-          body.push("    ret")
+          if gplan.has_guards {
+            emit_stloc(body, gplan.ret_loc)
+            body.push("    leave U_RET")
+          } else {
+            body.push("    ret")
+          }
         },
         .TailSelf(args) => {
           if args.len > max_edge { max_edge = args.len }
@@ -2392,8 +2261,9 @@ fn emit_unbox_func_impl(
       }
       }
     }
-    bi = bi + 1
+    cur_bi = cur_bi + 1
   }
+  w5.emit_guard_try_epilogue(body, gplan)
 
   // Emit U_<fid> or UFL_<fid> method header, .maxstack, .locals init, and body.
   let is_ufl = fl_param_mask.len > 0
@@ -2407,9 +2277,9 @@ fn emit_unbox_func_impl(
   out.push("  // unboxed fast path for ".concat(f.name))
   out.push("  .method private hidebysig static ".concat(uops.il_ty_name(rty))
     .concat(" ${mname}(").concat(sig_p).concat(") cil managed").concat(agg_tok).concat(" {"))
-  let max_stk = 16 + max_edge
+  let max_stk = 24 + max_edge
   out.push("    .maxstack ${max_stk}")
-  if loc_tys.len > 0 || mux_arr_slot >= 0 {
+  if loc_tys.len > 0 || mux_arr_slot >= 0 || gplan.extra_tys.len > 0 || unw_lists.extra_tys.len > 0 {
     let decls = MutList[String].new()
     let mut li = 0
     while li < loc_tys.len {
@@ -2418,6 +2288,19 @@ fn emit_unbox_func_impl(
     }
     if mux_arr_slot >= 0 {
       decls.push("[${mux_arr_slot}] ".concat(if use_localloc_mux { "int64*" } else { "int64[]" }).concat(" vmux"))
+    }
+    let mut cur_slot = base_after_mux
+    let mut gli = 0
+    while gli < gplan.extra_tys.len {
+      decls.push("[${cur_slot}] ".concat(uops.il_ty_name(gplan.extra_tys[gli])).concat(" vg${gli}"))
+      cur_slot = cur_slot + 1
+      gli = gli + 1
+    }
+    let mut uli = 0
+    while uli < unw_lists.extra_tys.len {
+      decls.push("[${cur_slot}] ".concat(uops.il_ty_name(unw_lists.extra_tys[uli])).concat(" vu${uli}"))
+      cur_slot = cur_slot + 1
+      uli = uli + 1
     }
     out.push("    .locals init (".concat(decls.snapshot().join(", ")).concat(")"))
   }
