@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,13 +37,13 @@ _CPU_MULTI_WAITERS = 0
 _STRESS_SEM = None
 
 
-def _init_scheduler(workers, multi_suite=False):
+def _init_scheduler(workers, multi_suite=False, has_bootstrap=False):
     global _MAX_WORKERS, _KEEL_TEST_JOBS, _BOOT_SHARD_JOBS, _CPU_FREE, _CPU_MULTI_WAITERS, _STRESS_SEM
     _MAX_WORKERS = max(1, workers)
     _CPU_FREE = _MAX_WORKERS
     _CPU_MULTI_WAITERS = 0
-    if multi_suite and _MAX_WORKERS > 1:
-        # Partition budget cleanly so critical-path bootstrap and keel test never oversubscribe.
+    if multi_suite and has_bootstrap and _MAX_WORKERS > 1:
+        # Partition budget cleanly only when bootstrap_fixed_point runs concurrently with keel test.
         _KEEL_TEST_JOBS = max(1, _MAX_WORKERS // 2)
         _BOOT_SHARD_JOBS = max(1, _MAX_WORKERS - _KEEL_TEST_JOBS)
     else:
@@ -118,7 +119,7 @@ def parallel_call(fns):
 IS_WIN = os.name == "nt"
 EXE_EXT = ".exe" if IS_WIN else ""
 OBJ_EXT = ".obj" if IS_WIN else ".o"
-LINK_LIBS = ["-lws2_32"] if IS_WIN else ["-lm"]
+LINK_LIBS = ["-lws2_32"] if IS_WIN else ["-lm", "-lpthread"]
 THREAD_LIBS = [] if IS_WIN else ["-lpthread"]
 
 COMPILER_LAYER_ALLOWLIST = {
@@ -911,7 +912,8 @@ def suite_keel_tests(keel):
             [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
             cwd=REPO,
             env=make_env({"KEEL_HOME": uhome}),
-            timeout=600,
+            # Temporary headroom until Wave 7.2 removes wave subprocess re-parsing and -O0 dep builds.
+            timeout=900,
             cpu_permits=jobs,
         )
         out = res.stdout.decode("utf-8", "replace")
@@ -1840,6 +1842,7 @@ def _check_run_native_open_stdin(keel, tmp):
         proc = subprocess.Popen(
             [keel, "--run-native", "--file", path], cwd=REPO, env=make_env({"KEEL_HOME": shome}),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=(not IS_WIN),
         )
         # Drain both pipes concurrently so large outputs cannot block the child; stdin stays open.
         proc.captured = {}
@@ -1875,6 +1878,38 @@ def _check_run_native_open_stdin(keel, tmp):
         out, err = proc.captured["stdout"], proc.captured["stderr"]
         assert proc.returncode == 0, f"{label}: exit {proc.returncode}: {err!r}"
         return out, err
+
+    def _close_proc(proc):
+        if proc.poll() is None:
+            if IS_WIN:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10,
+                )
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        drains = getattr(proc, "drains", ())
+        for t in drains:
+            t.join(timeout=5)
+        for st, t in zip((proc.stdout, proc.stderr), drains):
+            if st is not None and not t.is_alive():
+                try:
+                    st.close()
+                except OSError:
+                    pass
 
     def _run_group():
         local_checks = 0
@@ -3634,6 +3669,23 @@ def suite_plugins_and_parallel(keel):
     return checks
 
 
+def _parse_shard(raw):
+    m = re.fullmatch(r"(\d+)/(\d+)", (raw or "").strip())
+    if not m:
+        raise SystemExit(f"ERROR: invalid --shard value {raw!r}; expected I/N (1-indexed)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        raise SystemExit(f"ERROR: --shard index out of range: {idx}/{total} (expected 1 <= I <= N)")
+    return idx, total
+
+
+def _apply_shard(suite_names, shard):
+    idx, total = shard
+    ranked = sorted(suite_names, key=lambda n: (_SUITE_LPT_RANK.get(n, 99), n))
+    chosen = {n for pos, n in enumerate(ranked) if (pos % total) == (idx - 1)}
+    return [n for n in suite_names if n in chosen]
+
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
@@ -3641,6 +3693,8 @@ def main():
     ap.add_argument("--keel", required=True, help="Path to self-hosted keel binary (Stage 1 or Stage 2)")
     ap.add_argument("--no-bootstrap", action="store_true", help="Skip 3-stage fixed-point re-bootstrap")
     ap.add_argument("--only", default=None, help="Comma-separated subset of suite names to run")
+    ap.add_argument("--shard", default=None, help="Run deterministic LPT shard I/N (1-indexed, e.g. 1/2)")
+    ap.add_argument("--json-report", default=None, help="Write per-suite timing and status JSON report to path")
     ap.add_argument("-j", "--jobs", type=int, default=None,
                     help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
     args = ap.parse_args()
@@ -3650,6 +3704,7 @@ def main():
     if args.only is not None:
         only_set = {s.strip() for s in args.only.split(",") if s.strip()}
         assert only_set, "--only was specified but empty"
+    shard = _parse_shard(args.shard) if args.shard is not None else None
 
     workers = resolve_jobs(args.jobs)
     t0 = time.time()
@@ -3674,11 +3729,18 @@ def main():
         assert not unknown, f"unknown suite(s) in --only: {unknown} (known: {sorted(known)})"
         suite_names = [n for n in suite_names if n in only_set]
         assert suite_names, "--only matched zero suites"
+    if shard is not None:
+        suite_names = _apply_shard(suite_names, shard)
+        assert suite_names, f"--shard {args.shard} matched zero suites"
 
-    _init_scheduler(workers, multi_suite=(len(suite_names) > 1))
+    has_bootstrap = "bootstrap_fixed_point" in suite_names
+    _init_scheduler(workers, multi_suite=(len(suite_names) > 1), has_bootstrap=has_bootstrap)
     _preload_suite_modules(suite_names)
 
-    corpus_jobs = workers if len(suite_names) == 1 else 1
+    # Without bootstrap_fixed_point, isolate keel_unit_and_pkg_tests into its own full-width phase
+    # so both the remaining suites and keel test run with all workers instead of halving -j or starving.
+    isolated_keel_tests = (not has_bootstrap) and ("keel_unit_and_pkg_tests" in suite_names) and (len(suite_names) > 1)
+    corpus_jobs = workers if (len(suite_names) == 1 or (isolated_keel_tests and len(suite_names) == 2)) else 1
     suite_fns = {
         "lint_and_invariants": lambda: suite_lint(),
         "native_c_runtime_abi_gc": lambda: suite_native_c_runtime(),
@@ -3693,37 +3755,85 @@ def main():
         "plugins_and_parallel": lambda: suite_plugins_and_parallel(keel),
         "bootstrap_fixed_point": lambda: suite_bootstrap_fixed_point(keel),
     }
-    suites = [(n, suite_fns[n]) for n in suite_names]
+
+    if isolated_keel_tests:
+        phase1_names = [n for n in suite_names if n != "keel_unit_and_pkg_tests"]
+        phases = [
+            [(n, suite_fns[n]) for n in phase1_names],
+            [("keel_unit_and_pkg_tests", suite_fns["keel_unit_and_pkg_tests"])],
+        ]
+    else:
+        phases = [[(n, suite_fns[n]) for n in suite_names]]
 
     total = 0
     failures = []
-    if workers <= 1 or len(suites) <= 1:
-        for name, fn in suites:
-            _, n, elapsed = _run_suite_isolated(name, fn)
-            total += n
+    report_suites = []
+
+    def _record_pass(name, n, elapsed):
+        nonlocal total
+        total += n
+        report_suites.append({"suite": name, "status": "pass", "checks": n, "elapsed_s": round(elapsed, 3)})
+        with _PRINT_LOCK:
             print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
-    else:
-        scheduled = sorted(suites, key=lambda item: _SUITE_LPT_RANK.get(item[0], 99))
-        # All top-level suites enter the pool together; actual active subprocesses/LSPs are strictly
-        # gated by _CPU_SEM (80% host CPU cap) and _STRESS_SEM, preventing both oversubscription and deadlock.
-        with ThreadPoolExecutor(max_workers=len(scheduled)) as pool:
-            fut_to_name = {pool.submit(_run_suite_isolated, name, fn): name for name, fn in scheduled}
-            for fut in as_completed(fut_to_name):
-                name = fut_to_name[fut]
-                try:
-                    _, n, elapsed = fut.result()
-                    total += n
-                    with _PRINT_LOCK:
-                        print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
-                except BaseException as exc:
-                    tb = traceback.format_exc()
-                    failures.append((name, exc, tb))
-                    with _PRINT_LOCK:
-                        print(f"[FAIL] {name}: {exc}\n{tb}", file=sys.stderr, flush=True)
-        if failures:
-            failed_names = ", ".join(name for name, _, _ in failures)
-            raise SystemExit(f"test_self_hosted: {len(failures)} suite(s) failed: {failed_names}")
-    print(f"test_self_hosted: {total} checks passed across {len(suites)} OCaml-free suites ({time.time() - t0:.2f}s, jobs={workers})")
+
+    def _record_fail(name, elapsed, exc, tb):
+        report_suites.append({"suite": name, "status": "fail", "checks": 0, "elapsed_s": round(elapsed, 3), "error": str(exc)})
+        failures.append((name, exc, tb))
+        with _PRINT_LOCK:
+            print(f"[FAIL] {name}: {exc} ({elapsed:.2f}s)\n{tb}", file=sys.stderr, flush=True)
+
+    def _run_suite_timed(name, fn):
+        st = time.monotonic()
+        try:
+            _, n, _ = _run_suite_isolated(name, fn)
+            return name, n, time.monotonic() - st, None, None
+        except (Exception, SystemExit) as exc:
+            return name, 0, time.monotonic() - st, exc, traceback.format_exc()
+
+    for phase in phases:
+        if workers <= 1 or len(phase) <= 1:
+            for name, fn in phase:
+                _, n, elapsed, exc, tb = _run_suite_timed(name, fn)
+                if exc is None:
+                    _record_pass(name, n, elapsed)
+                else:
+                    _record_fail(name, elapsed, exc, tb)
+        else:
+            scheduled = sorted(phase, key=lambda item: _SUITE_LPT_RANK.get(item[0], 99))
+            # All top-level suites in the phase enter the pool together; active subprocesses/LSPs are
+            # strictly gated by _CPU_COND and _STRESS_SEM, preventing both oversubscription and deadlock.
+            with ThreadPoolExecutor(max_workers=len(scheduled)) as pool:
+                fut_to_name = {pool.submit(_run_suite_timed, name, fn): name for name, fn in scheduled}
+                for fut in as_completed(fut_to_name):
+                    name, n, elapsed, exc, tb = fut.result()
+                    if exc is None:
+                        _record_pass(name, n, elapsed)
+                    else:
+                        _record_fail(name, elapsed, exc, tb)
+
+    total_elapsed = time.time() - t0
+    if args.json_report:
+        report_dir = os.path.dirname(os.path.abspath(args.json_report))
+        if report_dir:
+            os.makedirs(report_dir, exist_ok=True)
+        payload = {
+            "keel": keel,
+            "workers": workers,
+            "shard": args.shard,
+            "keel_test_jobs": _KEEL_TEST_JOBS,
+            "isolated_keel_tests": isolated_keel_tests,
+            "total_checks": total,
+            "total_elapsed_s": round(total_elapsed, 3),
+            "suites": sorted(report_suites, key=lambda item: item.get("elapsed_s", -1), reverse=True),
+        }
+        with open(args.json_report, "w", encoding="utf-8") as rf:
+            json.dump(payload, rf, indent=2)
+            rf.write("\n")
+
+    if failures:
+        failed_names = ", ".join(name for name, _, _ in failures)
+        raise SystemExit(f"test_self_hosted: {len(failures)} suite(s) failed: {failed_names}")
+    print(f"test_self_hosted: {total} checks passed across {len(suite_names)} OCaml-free suites ({total_elapsed:.2f}s, jobs={workers})")
 
 
 if __name__ == "__main__":

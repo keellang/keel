@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ARCHIVE_COMMIT: aecfea4f27b0c52e4134dee82e6e57a13de4d587
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,6 +29,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -56,7 +61,7 @@ jobs:
           KEEL_REQUIRE_Z3: "1"
         run: |
           set -euo pipefail
-          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out /tmp/keel-bootstrap/keel
+          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$ARCHIVE_COMMIT" --out /tmp/keel-bootstrap/keel
           HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
           mkdir -p /tmp/keel-stage2-artifact
@@ -77,43 +82,73 @@ jobs:
           KEEL_REQUIRE_NODE: "1"
           KEEL_REQUIRE_CLANG: "1"
           KEEL_REQUIRE_Z3: "1"
+          KEEL_REQUIRE_JVM: "1"
         run: |
           set -euo pipefail
-          python3 scripts/test_self_hosted.py --keel /tmp/keel-bootstrap/keel --no-bootstrap
+          python3 scripts/test_self_hosted.py --keel /tmp/keel-bootstrap/keel --no-bootstrap --json-report /tmp/keel-test-report.json
+      - name: Upload test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-linux-x64
+          path: /tmp/keel-test-report.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   bootstrap-macos-arm64:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Z3 and verify zero OCaml
         run: |
           set -euo pipefail
-          brew install z3
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            brew install z3
+          fi
           for forbidden in ocaml ocamlc ocamlopt dune opam; do
             if command -v "$forbidden" >/dev/null 2>&1; then
               echo "ERROR: forbidden OCaml toolchain binary found on PATH: $forbidden" >&2
               exit 1
             fi
           done
-      - name: Clean-machine macOS arm64 bootstrap and self-hosted suite
+      - name: Clean-machine macOS arm64 bootstrap and smoke/full suite
         env:
           KEEL_REQUIRE_NODE: "1"
           KEEL_REQUIRE_CLANG: "1"
-          KEEL_REQUIRE_Z3: "1"
+          KEEL_REQUIRE_Z3: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
         run: |
           set -euo pipefail
-          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out target/bootstrap/keel
-          python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap
+          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$ARCHIVE_COMMIT" --out target/bootstrap/keel
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap --json-report target/test-report-macos.json
+          else
+            python3 tests/differential/export_corpus.py --verify --keel target/bootstrap/keel
+            python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap \
+              --only lint_and_invariants,native_c_runtime_abi_gc,five_way_differential_parity,runtime_dir_precedence,package_manifest_sync \
+              --json-report target/test-report-macos.json
+          fi
+      - name: Upload macOS test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-macos-arm64
+          path: target/test-report-macos.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   bootstrap-windows-x64:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Verify clean Windows x64 bootstrap (Stage 1 -> Stage 2 -> Stage 3)
+        with:
+          persist-credentials: false
+      - name: Verify clean Windows x64 bootstrap (Stage 1 -> Stage 2 -> Stage 3) and smoke
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -122,7 +157,17 @@ jobs:
               throw "Forbidden OCaml tool found on PATH: $tool"
             }
           }
-          python bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out target/bootstrap/keel.exe
+          python bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$env:ARCHIVE_COMMIT" --out target/bootstrap/keel.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/differential/export_corpus.py --verify --keel target/bootstrap/keel.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_self_hosted.py --keel target/bootstrap/keel.exe --no-bootstrap --only native_c_runtime_abi_gc,runtime_dir_precedence,package_manifest_sync --json-report target/test-report-windows.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-windows-x64
+          path: target/test-report-windows.json
+          retention-days: 7
+          if-no-files-found: ignore
