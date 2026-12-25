@@ -900,6 +900,7 @@ static uint8_t par_eval_call_above(KeelRt *rt, KeelFrame *base_frame,
             }
             KeelGuard g = f->guards[--f->guard_count];
             if (g.kind == KEEL_GUARD_HANDLER) {
+                keel_stack_arena_rewind(rt, g.arena_mark, g.arena_epoch);
                 f->hdr.pc = g.handler_pc;
                 f->hdr.slots[g.handler_slot] = keel_val_obj(&f->unwinding_failure->hdr);
                 f->unwinding_failure = NULL;
