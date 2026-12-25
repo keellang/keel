@@ -1797,6 +1797,7 @@ class Scheduler {
     this.ready = new Fifo();
     this.pendingAsync = 0;
     this.vmTicks = 4096;
+    this.chanTicks = 8;
     this.noImplicitYield = 0;
     this._waitResolve = null;
   }
@@ -1912,6 +1913,7 @@ class Scheduler {
   }
 
   _drainStep() {
+    this.chanTicks = 8;
     const item = this.ready.take();
     if (typeof item === "function") {
       item();
@@ -2244,7 +2246,18 @@ const OP_BYTE_VIEW_LEN = 120;
 const OP_BYTE_VIEW_AT = 121;
 const OP_GUARD_GET = 122;
 const OP_GUARD_SET = 123;
-const CELL_FWD_MODE = new Uint8Array(124);
+const OP_ASYNC_AWAIT = 124;
+const OP_CHAN_NEW = 125;
+const OP_CHAN_SEND = 126;
+const OP_CHAN_RECV = 127;
+const OP_CHAN_CLOSE = 128;
+const OP_ATOMIC_NEW = 129;
+const OP_ATOMIC_FETCH_ADD = 130;
+const OP_ATOMIC_LOAD = 131;
+const OP_ATOMIC_STORE = 132;
+const OP_MUTEX_NEW = 133;
+const OP_MUTEX_WITH_LOCK = 134;
+const CELL_FWD_MODE = new Uint8Array(135);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
   OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
@@ -2294,6 +2307,7 @@ function initSyncJitEnv() {
     popList, stringByteView, byteViewAt, countRunes, scalarString,
     stringToBytesFast, bytesToStringFast, freezeByteBuilder, newBuilder,
     newCollection, tableEntries, snapshotTable, list, closure, diagnostic, makePacked, FAST_DEOPT_SENTINEL,
+    yieldTurn, park, Fifo, equalSync,
   };
   return SYNC_JIT_ENV;
 }
@@ -3340,7 +3354,29 @@ class Runtime {
           case "Mutex_op":
             if (imm === "get") site.opId = OP_GUARD_GET;
             else if (imm === "set") site.opId = OP_GUARD_SET;
-            else maySuspend = true;
+            else {
+              if (imm === "new") site.opId = OP_MUTEX_NEW;
+              else if (imm === "with_lock") site.opId = OP_MUTEX_WITH_LOCK;
+              maySuspend = true;
+            }
+            break;
+          case "Async_await":
+            site.opId = OP_ASYNC_AWAIT;
+            maySuspend = true;
+            break;
+          case "Channel_op":
+            if (imm === "send") site.opId = OP_CHAN_SEND;
+            else if (imm === "recv") site.opId = OP_CHAN_RECV;
+            else if (imm === "close") site.opId = OP_CHAN_CLOSE;
+            else if (imm === "new") site.opId = OP_CHAN_NEW;
+            maySuspend = true;
+            break;
+          case "Atomic_op":
+            if (imm === "fetch_add") site.opId = OP_ATOMIC_FETCH_ADD;
+            else if (imm === "load") site.opId = OP_ATOMIC_LOAD;
+            else if (imm === "store") site.opId = OP_ATOMIC_STORE;
+            else if (imm === "new") site.opId = OP_ATOMIC_NEW;
+            maySuspend = true;
             break;
           case "Cell_get": site.opId = OP_CELL_GET; break;
           case "Cell_set": site.opId = OP_CELL_SET; break;
@@ -3865,7 +3901,50 @@ class Runtime {
       siteArr[idx] = rawSite[pc];
       idx++;
     }
+    let chanAwait = null;
+    if (fn.canSuspend) {
+      let hasChan = false;
+      for (let cp = 0; cp + 7 < code.length; cp += 4) {
+        const cop = code[cp];
+        if ((cop === OP_CHAN_SEND || cop === OP_CHAN_RECV) &&
+            code[cp + 4] === OP_ASYNC_AWAIT && code[cp + 6] === code[cp + 1] &&
+            code[cp + 5] >= 0 && code[cp + 5] < fn.slotCount) {
+          hasChan = true;
+          break;
+        }
+      }
+      if (hasChan) {
+        const tgts = new Set();
+        tgts.add(pcMap[fn.entry]);
+        for (let tp = 0; tp < code.length; tp += 4) {
+          const top = code[tp], td = code[tp + 1], ta1 = code[tp + 3], tq = tp >> 2;
+          if (top === OP_TERM_GOTO) tgts.add(td);
+          else if (top === OP_TERM_BRANCH || top === OP_BR_LE_K || top === OP_BR_LT_K ||
+                   top === OP_BR_GT_K || top === OP_BR_EQ_K || top === OP_BR_EQ_K_EDGE ||
+                   top === OP_BR_TAG) { tgts.add(td); tgts.add(ta1); }
+          else if (top === OP_BR_LT || top === OP_BR_LT_EDGE) {
+            const ts = auxArr[tq];
+            tgts.add(ts[0]); tgts.add(ts[1]);
+          } else if (top === OP_TERM_SWITCH) {
+            const cs = auxArr[tq];
+            for (let ci = 0; ci < cs.length; ci += 3) tgts.add(cs[ci + 2]);
+            tgts.add(td);
+          }
+        }
+        chanAwait = new Uint8Array(code.length >> 2);
+        for (let cp = 0; cp + 7 < code.length; cp += 4) {
+          const cop = code[cp];
+          if ((cop === OP_CHAN_SEND || cop === OP_CHAN_RECV) &&
+              !tgts.has(cp + 4) && code[cp + 4] === OP_ASYNC_AWAIT &&
+              code[cp + 6] === code[cp + 1] &&
+              code[cp + 5] >= 0 && code[cp + 5] < fn.slotCount) {
+            chanAwait[cp >> 2] = 1;
+          }
+        }
+      }
+    }
     fn.vmCode = code;
+    fn.vmChanAwait = chanAwait;
     fn.vmAux = auxArr;
     fn.vmBig = bigArr;
     fn.vmCall = callArr;
@@ -5019,6 +5098,259 @@ class Runtime {
     return compiled;
   }
 
+  compileAsyncVmFn(fn) {
+    try {
+      return this._buildAsyncVmFn(fn);
+    } catch (_err) {
+      fn._asyncJit = null;
+      return null;
+    }
+  }
+
+  _buildAsyncVmFn(fn) {
+    if (process.env.KEEL_WASM_NO_JIT === "1") { fn._asyncJit = null; return null; }
+    initSyncJitEnv();
+    const code = fn.vmCode || this.ensureVmOps(fn);
+    const aux = fn.vmAux, big = fn.vmBig, vcall = fn.vmCall, sites = fn.vmSites, edges = fn.edges;
+    const len = code.length;
+    if (len === 0 || len > 16384 || (len & 3) !== 0) { fn._asyncJit = null; return null; }
+    const slotCount = fn.slotCount;
+    if (!Number.isInteger(slotCount) || slotCount < 0 || slotCount > 4096) { fn._asyncJit = null; return null; }
+    const params = fn.params;
+    const paramSet = new Set();
+    for (let i = 0; i < params.length; i++) {
+      const ps = params[i];
+      if (!Number.isInteger(ps) || ps < 0 || ps >= slotCount || paramSet.has(ps)) { fn._asyncJit = null; return null; }
+      paramSet.add(ps);
+    }
+    const validTarget = (t) => Number.isInteger(t) && t >= 0 && t < len && (t & 3) === 0;
+    const targets = new Set();
+    if (!validTarget(fn.vmEntry)) { fn._asyncJit = null; return null; }
+    targets.add(fn.vmEntry);
+    let needsDispatch = fn.vmEntry !== 0;
+    for (let p = 0; p < len; p += 4) {
+      const op = code[p], d = code[p + 1], a1 = code[p + 3], q = p >> 2;
+      if (op === OP_RECOVER_ENTER || op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH) { fn._asyncJit = null; return null; }
+      if (op === OP_TERM_GOTO) {
+        if (!validTarget(d)) { fn._asyncJit = null; return null; }
+        targets.add(d);
+        if (d !== p + 4) needsDispatch = true;
+      } else if (op === OP_TERM_BRANCH || op === OP_BR_LE_K || op === OP_BR_LT_K || op === OP_BR_GT_K ||
+                 op === OP_BR_EQ_K || op === OP_BR_EQ_K_EDGE || op === OP_BR_TAG) {
+        if (!validTarget(d) || !validTarget(a1)) { fn._asyncJit = null; return null; }
+        targets.add(d); targets.add(a1); needsDispatch = true;
+      } else if (op === OP_BR_LT || op === OP_BR_LT_EDGE) {
+        const ts = aux[q];
+        if (!validTarget(ts[0]) || !validTarget(ts[1])) { fn._asyncJit = null; return null; }
+        targets.add(ts[0]); targets.add(ts[1]); needsDispatch = true;
+      } else if (op === OP_TERM_SWITCH) {
+        const cs = aux[q];
+        for (let ci = 0; ci < cs.length; ci += 3) {
+          if (!validTarget(cs[ci + 2])) { fn._asyncJit = null; return null; }
+          targets.add(cs[ci + 2]);
+        }
+        if (!validTarget(d)) { fn._asyncJit = null; return null; }
+        targets.add(d); needsDispatch = true;
+      }
+    }
+    const usedSlots = new Set(paramSet);
+    const R = (idx) => {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= slotCount) throw new Error("invalid slot index");
+      usedSlots.add(idx);
+      return `r${idx}`;
+    };
+    let edgeCopies = 0;
+    const MAX_JIT_EDGE_COPIES = 16384;
+    const emitEdge = (edgeIdx) => {
+      if (edgeIdx < 0) return "";
+      const pair = edges[edgeIdx];
+      const dst = pair[0], src = pair[1], n = dst.length;
+      if (n === 0) return "";
+      edgeCopies += n;
+      if (edgeCopies > MAX_JIT_EDGE_COPIES) throw new Error("JIT edge expansion budget exceeded");
+      if (n === 1) return `${R(dst[0])}=${R(src[0])};`;
+      let tmp = "", assign = "";
+      for (let i = 0; i < n; i++) {
+        tmp += (i === 0 ? "const " : ",") + `_t${i}=${R(src[i])}`;
+        assign += `${R(dst[i])}=_t${i};`;
+      }
+      return `{${tmp};${assign}}`;
+    };
+    const needBig = (qi) => {
+      if (!big || typeof big[qi] !== "bigint") throw new Error("missing bigint immediate");
+      return `(${big[qi].toString()}n)`;
+    };
+    const bt = (targetPc, curPc) => targetPc <= curPc
+      ? `if(!rt.scheduler.noImplicitYield&&(rt.scheduler.pendingAsync||rt.scheduler.ready.count)&&--rt.scheduler.vmTicks<=0){rt.scheduler.vmTicks=4096;yield E.yieldTurn;}`
+      : "";
+    let needsProxy = false;
+    const emitInstrFallback = (q, d) => {
+      needsProxy = true;
+      const site = sites[q], n = site.argc;
+      const ca = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : "";
+      return `{const st=sites[${q}];_fp.at=st.at;${R(d)}=yield* rt.instruction(_fp,st,[${ca}]);}`;
+    };
+    const relExpr = (q, d, a0, a1, opSym) =>
+      `{const va=${R(a0)},vb=${R(a1)};${R(d)}=((typeof va==="bigint"&&typeof vb==="bigint")||(typeof va==="number"&&typeof vb==="number")?va${opSym}vb:E.binary(sites[${q}].at,${JSON.stringify(opSym)},va,vb));}`;
+    const decls = [];
+    const body = [];
+    let inCase = !needsDispatch;
+    if (needsDispatch) body.push(`let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+    for (let p = 0; p < len; p += 4) {
+      const op = code[p], d = code[p + 1], a0 = code[p + 2], a1 = code[p + 3], q = p >> 2;
+      if (needsDispatch && targets.has(p)) {
+        inCase = true;
+        body.push(`case ${p}:`);
+      } else if (!inCase) {
+        continue;
+      }
+      switch (op) {
+        case OP_TERM_GOTO: { const e = emitEdge(a0); body.push(e + (d === p + 4 ? "" : `${bt(d, p)}pc=${d};continue L;`)); break; }
+        case OP_TERM_BRANCH: { const eb = aux[q]; const e0 = eb !== null && eb[0] >= 0 ? emitEdge(eb[0]) : ""; const e1 = eb !== null && eb[1] >= 0 ? emitEdge(eb[1]) : ""; body.push(`if(${R(a0)}){${e0}${bt(d, p)}pc=${d};continue L;}else{${e1}${bt(a1, p)}pc=${a1};continue L;}`); break; }
+        case OP_BR_LE_K: body.push(`if(${R(a0)}<=${needBig(q)}){${bt(d, p)}pc=${d};continue L;}else{${bt(a1, p)}pc=${a1};continue L;}`); break;
+        case OP_BR_LT_K: body.push(`if(${R(a0)}<${needBig(q)}){${bt(d, p)}pc=${d};continue L;}else{${bt(a1, p)}pc=${a1};continue L;}`); break;
+        case OP_BR_GT_K: body.push(`if(${R(a0)}>${needBig(q)}){${bt(d, p)}pc=${d};continue L;}else{${bt(a1, p)}pc=${a1};continue L;}`); break;
+        case OP_BR_EQ_K: body.push(`if(${R(a0)}===${needBig(q)}){${bt(d, p)}pc=${d};continue L;}else{${bt(a1, p)}pc=${a1};continue L;}`); break;
+        case OP_BR_EQ_K_EDGE: { const eb = aux[q]; body.push(`if(${R(a0)}===${needBig(q)}){${emitEdge(eb[0])}${bt(d, p)}pc=${d};continue L;}else{${emitEdge(eb[1])}${bt(a1, p)}pc=${a1};continue L;}`); break; }
+        case OP_BR_LT: { const ts = aux[q]; body.push(`{const va=${R(a0)},vb=${R(a1)};if((typeof va==="bigint"&&typeof vb==="bigint")||(typeof va==="number"&&typeof vb==="number")?va<vb:E.binary(sites[${q}].at,"<",va,vb)){${bt(ts[0], p)}pc=${ts[0]};continue L;}else{${bt(ts[1], p)}pc=${ts[1]};continue L;}}`); break; }
+        case OP_BR_LT_EDGE: { const ts = aux[q]; body.push(`{const va=${R(a0)},vb=${R(a1)};if((typeof va==="bigint"&&typeof vb==="bigint")||(typeof va==="number"&&typeof vb==="number")?va<vb:E.binary(sites[${q}].at,"<",va,vb)){${emitEdge(ts[2])}${bt(ts[0], p)}pc=${ts[0]};continue L;}else{${emitEdge(ts[3])}${bt(ts[1], p)}pc=${ts[1]};continue L;}}`); break; }
+        case OP_BR_TAG: body.push(`if(${R(a0)}.tag===aux[${q}]){${bt(d, p)}pc=${d};continue L;}else{${bt(a1, p)}pc=${a1};continue L;}`); break;
+        case OP_TERM_SWITCH: { const cs = aux[q]; let sw = `switch(${R(a0)}.tag){`; for (let ci = 0; ci < cs.length; ci += 3) { sw += `case ${JSON.stringify(cs[ci])}:${emitEdge(cs[ci + 1])}${bt(cs[ci + 2], p)}pc=${cs[ci + 2]};continue L;`; } sw += `default:${emitEdge(a1)}${bt(d, p)}pc=${d};continue L;}`; body.push(sw); break; }
+        case OP_TERM_RETURN: body.push(`return ${R(a0)};`); break;
+        case OP_TERM_UNREACHABLE: body.push(`throw new Error("unreachable verified IR");`); break;
+        case OP_LIT: body.push(`${R(d)}=aux[${q}];`); break;
+        case OP_LOCAL_CELL_NEW:
+        case OP_LOCAL_CELL_GET: body.push(`${R(d)}=${R(a0)};`); break;
+        case OP_LOCAL_CELL_SET: body.push(`${R(a0)}=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_GUARD_GET: body.push(`${R(d)}=${R(a0)}.mutex.value;`); break;
+        case OP_GUARD_SET: body.push(`${R(a0)}.mutex.value=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_LOCAL_CELL_ADD_K: body.push(`{const r=${R(a0)}+${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(a0)}=r;${R(d)}=E.unit;}`); break;
+        case OP_CELL_NEW: body.push(`${R(d)}={k:"cell",value:${R(a0)}};`); break;
+        case OP_CELL_GET: body.push(`${R(d)}=${R(a0)}.value;`); break;
+        case OP_CELL_SET: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_PAYLOAD_0: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a0;}`); break;
+        case OP_PAYLOAD_1: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a1;}`); break;
+        case OP_PAYLOAD_2: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a2;}`); break;
+        case OP_PAYLOAD:
+          if (Number.isInteger(a1) && a1 >= 0 && a1 < 3) body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a${a1};}`);
+          else body.push(emitInstrFallback(q, d));
+          break;
+        case OP_TUPLE_GET: body.push(`${R(d)}=${R(a0)}.items[${a1}];`); break;
+        case OP_TAG_IS: body.push(`${R(d)}=${R(a0)}.tag===aux[${q}];`); break;
+        case OP_VARIANT_1: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,1,${R(a0)},undefined,undefined,null);}`); break;
+        case OP_VARIANT_2: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,2,${R(a0)},${R(a1)},undefined,null);}`); break;
+        case OP_VARIANT_3: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,3,${R(a0)},${R(a1)},${R(aux[q].a2)},null);}`); break;
+        case OP_BIN_INT_ADD: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va+vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va+vb;}`); break;
+        case OP_BIN_INT_SUB: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va-vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va-vb;}`); break;
+        case OP_BIN_INT_MUL: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va*vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va*vb;}`); break;
+        case OP_BIN_INT_ADD_K: body.push(`{const r=${R(a0)}+${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
+        case OP_BIN_INT_SUB_K: body.push(`{const r=${R(a0)}-${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
+        case OP_BIN_BIT_AND: body.push(`${R(d)}=${R(a0)}&${R(a1)};`); break;
+        case OP_BIN_BIT_OR: body.push(`${R(d)}=${R(a0)}|${R(a1)};`); break;
+        case OP_BIN_BIT_XOR: body.push(`${R(d)}=${R(a0)}^${R(a1)};`); break;
+        case OP_BIN_BIT_AND_K: body.push(`${R(d)}=${R(a0)}&${needBig(q)};`); break;
+        case OP_BIN_BIT_XOR_K: body.push(`${R(d)}=${R(a0)}^${needBig(q)};`); break;
+        case OP_BIN_LT_K: body.push(`${R(d)}=${R(a0)}<${needBig(q)};`); break;
+        case OP_BIN_LE_K: body.push(`${R(d)}=${R(a0)}<=${needBig(q)};`); break;
+        case OP_BIN_GT_K: body.push(`${R(d)}=${R(a0)}>${needBig(q)};`); break;
+        case OP_BIN_GE_K: body.push(`${R(d)}=${R(a0)}>=${needBig(q)};`); break;
+        case OP_BIN_EQ_K: body.push(`${R(d)}=${R(a0)}===${needBig(q)};`); break;
+        case OP_BIN_NE_K: body.push(`${R(d)}=${R(a0)}!==${needBig(q)};`); break;
+        case OP_BIN_LT: body.push(relExpr(q, d, a0, a1, "<")); break;
+        case OP_BIN_LE: body.push(relExpr(q, d, a0, a1, "<=")); break;
+        case OP_BIN_GT: body.push(relExpr(q, d, a0, a1, ">")); break;
+        case OP_BIN_GE: body.push(relExpr(q, d, a0, a1, ">=")); break;
+        case OP_BIN_EQ: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=_eq;else${emitInstrFallback(q, d)}}`); break;
+        case OP_BIN_NE: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=!_eq;else${emitInstrFallback(q, d)}}`); break;
+        case OP_INT_WRAP_ADD: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}+${R(a1)});`); break;
+        case OP_INT_WRAP_SUB: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${R(a1)});`); break;
+        case OP_INT_WRAP_MUL: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${R(a1)});`); break;
+        case OP_INT_WRAP_ADD_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}+${needBig(q)});`); break;
+        case OP_INT_WRAP_SUB_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${needBig(q)});`); break;
+        case OP_INT_WRAP_MUL_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${needBig(q)});`); break;
+        case OP_ASYNC_AWAIT: body.push(`yield E.yieldTurn;${R(d)}=${R(a0)};`); break;
+        case OP_ATOMIC_FETCH_ADD: body.push(`{const va=${R(a0)},old=va.value,r=old+${R(a1)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);va.value=r;${R(d)}=old;}`); break;
+        case OP_ATOMIC_LOAD: body.push(`${R(d)}=${R(a0)}.value;`); break;
+        case OP_ATOMIC_STORE: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_ATOMIC_NEW: body.push(`${R(d)}={k:"atomic",value:${R(a0)}};`); break;
+        case OP_CHAN_SEND: {
+          const fuseAwait = fn.vmChanAwait !== null && fn.vmChanAwait[q] === 1;
+          if (fuseAwait) {
+            body.push(`{const va=${R(a0)};if(va.closed)throw new E.Panic("send on closed channel",sites[${q}].at);const vb=${R(a1)};let _del=false;if(!va.readers.size)va.messages.push(vb);else{const msg=E.some(vb);for(const w of va.readers){va.readers.delete(w);if(w(msg)){_del=true;break;}}if(!_del)va.messages.push(vb);}${R(d)}=E.unit;if(_del||task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;${R(code[p + 5])}=${R(d)};}`);
+            p += 4;
+          } else {
+            body.push(`{const va=${R(a0)};if(va.closed)throw new E.Panic("send on closed channel",sites[${q}].at);const vb=${R(a1)};if(!va.readers.size)va.messages.push(vb);else{const msg=E.some(vb);let del=false;for(const w of va.readers){va.readers.delete(w);if(w(msg)){del=true;break;}}if(!del)va.messages.push(vb);}${R(d)}=E.unit;}`);
+          }
+          break;
+        }
+        case OP_CHAN_RECV: {
+          const fuseAwait = fn.vmChanAwait !== null && fn.vmChanAwait[q] === 1;
+          if (fuseAwait) {
+            const ad = code[p + 5];
+            body.push(`{const va=${R(a0)};if(va.messages.length){${R(d)}=E.some(va.messages.take());if(task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;}else if(va.closed){${R(d)}=E.none;if(task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;}else{${R(d)}=yield E.park(w=>{va.readers.add(w);return()=>va.readers.delete(w);});yield E.yieldTurn;}${R(ad)}=${R(d)};}`);
+            p += 4;
+          } else {
+            body.push(`{const va=${R(a0)};if(va.messages.length)${R(d)}=E.some(va.messages.take());else if(va.closed)${R(d)}=E.none;else ${R(d)}=yield E.park(w=>{va.readers.add(w);return()=>va.readers.delete(w);});}`);
+          }
+          break;
+        }
+        case OP_CHAN_CLOSE: body.push(`{const va=${R(a0)};va.closed=true;for(const w of va.readers)w(E.none);va.readers.clear();${R(d)}=E.unit;}`); break;
+        case OP_CHAN_NEW: body.push(`${R(d)}={k:"channel",messages:new E.Fifo(),readers:new Set(),closed:false};`); break;
+        case OP_MUTEX_NEW: body.push(`${R(d)}={k:"mutex",value:${R(a0)},locked:false,poisoned:false};`); break;
+        case OP_MUTEX_WITH_LOCK: {
+          body.push(`{const st=sites[${q}],va=${R(a0)};if(va.poisoned)throw new E.Panic("mutex poisoned",st.at);if(va.locked)throw new E.Panic("mutex already locked",st.at);const cb=${R(a1)},cf=rt.functions.get(cb.name);if(cf&&!cf.canSuspend){va.locked=true;try{const g=va.guard??={k:"guard",mutex:va},cs=cb.captures,cl=cs.length;const ca=cl===0?[g]:cl===1?[cs[0],g]:cl===2?[cs[0],cs[1],g]:cs.concat([g]);if(!cf.termsDecoded)rt.ensureSyncDecoded(cf);const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=cf.terms!==null&&!cf.fastExec?rt.runSyncVM(depth+1,st.at,cf,ca,cl+1):rt.callSync(task,null,depth+1,st.at,cf,ca,cl+1);}finally{rt.vmSp=_sp;}}catch(e){if(e instanceof E.Panic)va.poisoned=true;throw e;}finally{va.locked=false;}}else${emitInstrFallback(q, d)}}`);
+          break;
+        }
+        case OP_BUILDER_NEW: { const site = sites[q]; body.push(`${R(d)}=E.newBuilder(${site.argc > 0 ? R(a0) : "undefined"},sites[${q}].aux);`); break; }
+        case OP_BUILDER_FREEZE: body.push(`{const ba=${R(a0)},bv=E.contents(ba);ba.value=undefined;${R(d)}=bv.k==="byte_builder"?E.freezeByteBuilder(bv):bv;}`); break;
+        case OP_COLL_PUSH: body.push(`{const va=${R(a0)};E.contents(va).items.push(${R(a1)});if(va.k==="mutable")++va.version;${R(d)}=E.unit;}`); break;
+        case OP_COLL_POP: body.push(`${R(d)}=E.popList(${R(a0)},sites[${q}].discard);`); break;
+        case OP_COLL_PUSH_BYTE_K: body.push(`{const va=${R(a0)},v=va.k==="builder"?va.value:E.contents(va),u=v.used;if(u>=v.data.length)E.growByteBuilder(v,u+1);v.data[u]=${a1};v.used=u+1;${R(d)}=E.unit;}`); break;
+        case OP_STR_BYTE_VIEW: body.push(`${R(d)}=E.stringByteView(${R(a0)});`); break;
+        case OP_BYTE_VIEW_LEN: body.push(`${R(d)}=BigInt(${R(a0)}.length);`); break;
+        case OP_BYTE_VIEW_AT: body.push(`${R(d)}=E.byteViewAt(${R(a0)},${R(a1)},sites[${q}].at);`); break;
+        case OP_STR_RUNE_LEN: body.push(`${R(d)}=BigInt(E.countRunes(${R(a0)}));`); break;
+        case OP_SHOW_SCALAR: body.push(`{const sv=${R(a0)};${R(d)}=typeof sv==="bigint"?sv.toString():E.scalarString(sv);}`); break;
+        case OP_FIELD_LEN: body.push(`${R(d)}=E.field(sites[${q}].at,${R(a0)},"len");`); break;
+        case OP_FIELD_GET: decls.push(`let _sc${q}=null,_si${q}=0;`); body.push(`{const va=${R(a0)};if(va.schema===_sc${q}&&_sc${q}!==null)${R(d)}=va.vals[_si${q}];else{const st=sites[${q}],v=(va.k==="class"||va.k==="record")?va:E.contents(va);if(v.k==="class"||v.k==="record"){const ix=v.schema.indexMap.get(st.imm);if(va===v){_sc${q}=v.schema;_si${q}=ix;}${R(d)}=v.vals[ix];}else ${R(d)}=E.fieldOther(st.at,v,st.imm);}}`); break;
+        case OP_CLOSURE_MAKE: { const site = sites[q], n = site.argc, ca = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : ""; body.push(`${R(d)}=E.closure(sites[${q}].imm,[${ca}]);`); break; }
+        case OP_CALL_DIRECT_FAST: {
+          const site = sites[q], n = site.argc;
+          const argArr = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : "";
+          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=rt.callSync(task,null,nd,sites[${q}].at,cl,[${argArr}],${n});}finally{rt.vmSp=_sp;}}}`);
+          break;
+        }
+        case OP_CALL_DIRECT_VM: {
+          const ci = vcall[q], n = ci.argc, sargs = ci.args;
+          const passArgs = n > 0 ? Array.from({ length: n }, (_, i) => i === 0 ? R(a0) : i === 1 ? R(a1) : i === 2 ? R(ci.a2) : R(sargs[i])).join(",") : "";
+          const callSuffix = n > 0 ? `,${passArgs}` : "";
+          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",vcall[${q}].at);const cl=vcall[${q}].callee;let cj=nd<128?cl._jit:null;if(nd<128&&cj===undefined&&(cl._jitCalls=(cl._jitCalls||0)+1)>=32)cj=rt.compileSyncVmFn(cl);const _sp=rt.vmSp;if(cj){rt.vmSp=_sp+2;try{${R(d)}=cj(rt,nd,_sp+1${callSuffix});}finally{rt.vmSp=_sp;}}else{rt.vmSp=_sp+1;try{${R(d)}=rt.runSyncVM(nd,vcall[${q}].at,cl,[${passArgs}],${n},true);}finally{rt.vmSp=_sp;}}}`);
+          break;
+        }
+        default:
+          body.push(emitInstrFallback(q, d));
+          break;
+      }
+    }
+    if (needsDispatch) body.push(`}`);
+    const paramNames = params.map(ps => `r${ps}`);
+    const localNames = [];
+    for (const s of usedSlots) {
+      if (!paramSet.has(s)) localNames.push(`r${s}`);
+    }
+    const localDecl = localNames.length ? `let ${localNames.join(",")};` : "";
+    const proxyDecl = needsProxy ? `const _fp={fn,task,budget:null,depth,at:null,slots:[],guards:[]};` : "";
+    const sig = paramNames.length ? `rt,task,depth,${paramNames.join(",")}` : "rt,task,depth";
+    const srcCode = `"use strict";const aux=fn.vmAux,big=fn.vmBig,sites=fn.vmSites,vcall=fn.vmCall;${decls.join("")}return function*(${sig}){${localDecl}${proxyDecl}${body.join("")}};`;
+    const compiled = new Function("E", "fn", srcCode)(SYNC_JIT_ENV, fn);
+    fn._asyncJit = compiled;
+    return compiled;
+  }
+
+  ensureSyncDecoded(fn) {
+    if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
+  }
+
   runSyncVM(baseDepth, entryAt, entryFn, entryArgs, entryNargs, suppressJit = false) {
     const maxDepth = this.maxDepth;
     if (baseDepth > maxDepth) throw new Panic("stack overflow", entryAt);
@@ -5853,6 +6185,15 @@ class Runtime {
               } else slots[d] = va - vb;
               continue;
             }
+            case OP_BIN_INT_MUL: {
+              const va = slots[a0], vb = slots[a1];
+              if (typeof va === "bigint") {
+                const r = va * vb;
+                if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", sites[p >> 2].at);
+                slots[d] = r;
+              } else slots[d] = va * vb;
+              continue;
+            }
             case OP_BIN_BIT_AND: slots[d] = slots[a0] & slots[a1]; continue;
             case OP_BIN_BIT_OR: slots[d] = slots[a0] | slots[a1]; continue;
             case OP_BIN_BIT_XOR: slots[d] = slots[a0] ^ slots[a1]; continue;
@@ -5860,9 +6201,187 @@ class Runtime {
             case OP_BIN_LE: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va <= vb : binary(sites[p >> 2].at, "<=", va, vb); continue; }
             case OP_BIN_GT: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va > vb : binary(sites[p >> 2].at, ">", va, vb); continue; }
             case OP_BIN_GE: { const va = slots[a0], vb = slots[a1]; slots[d] = (typeof va === "bigint" || typeof va === "number") ? va >= vb : binary(sites[p >> 2].at, ">=", va, vb); continue; }
+            case OP_BIN_EQ: {
+              const eq = equalSync(slots[a0], slots[a1]);
+              if (eq !== null) { slots[d] = eq; continue; }
+              const site = sites[p >> 2], sargs = site.args, n = site.argc, callArgs = new Array(n);
+              for (let i = 0; i < n; i++) callArgs[i] = slots[sargs[i]];
+              fProxy.at = site.at;
+              slots[d] = yield* this.instruction(fProxy, site, callArgs);
+              continue;
+            }
+            case OP_BIN_NE: {
+              const eq = equalSync(slots[a0], slots[a1]);
+              if (eq !== null) { slots[d] = !eq; continue; }
+              const site = sites[p >> 2], sargs = site.args, n = site.argc, callArgs = new Array(n);
+              for (let i = 0; i < n; i++) callArgs[i] = slots[sargs[i]];
+              fProxy.at = site.at;
+              slots[d] = yield* this.instruction(fProxy, site, callArgs);
+              continue;
+            }
             case OP_INT_WRAP_ADD: slots[d] = BigInt.asIntN(64, slots[a0] + slots[a1]); continue;
             case OP_INT_WRAP_SUB: slots[d] = BigInt.asIntN(64, slots[a0] - slots[a1]); continue;
             case OP_INT_WRAP_MUL: slots[d] = BigInt.asIntN(64, slots[a0] * slots[a1]); continue;
+            case OP_ASYNC_AWAIT:
+              yield yieldTurn;
+              slots[d] = slots[a0];
+              continue;
+            case OP_ATOMIC_FETCH_ADD: {
+              const va = slots[a0], old = va.value, r = old + slots[a1];
+              if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", sites[p >> 2].at);
+              va.value = r;
+              slots[d] = old;
+              continue;
+            }
+            case OP_ATOMIC_LOAD: slots[d] = slots[a0].value; continue;
+            case OP_ATOMIC_STORE: slots[a0].value = slots[a1]; slots[d] = unit; continue;
+            case OP_ATOMIC_NEW: slots[d] = { k: "atomic", value: slots[a0] }; continue;
+            case OP_CHAN_SEND: {
+              const va = slots[a0];
+              if (va.closed) throw new Panic("send on closed channel", sites[p >> 2].at);
+              const vb = slots[a1];
+              let delivered = false;
+              if (!va.readers.size) {
+                va.messages.push(vb);
+              } else {
+                const message = some(vb);
+                for (const wake of va.readers) {
+                  va.readers.delete(wake);
+                  if (wake(message)) { delivered = true; break; }
+                }
+                if (!delivered) va.messages.push(vb);
+              }
+              slots[d] = unit;
+              if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                const ad = code[pc + 1];
+                pc += 4;
+                if (delivered || task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                  yield yieldTurn;
+                }
+                slots[ad] = slots[d];
+              }
+              continue;
+            }
+            case OP_CHAN_RECV: {
+              const va = slots[a0];
+              if (va.messages.length) {
+                slots[d] = some(va.messages.take());
+                if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                  const ad = code[pc + 1];
+                  pc += 4;
+                  if (task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                    yield yieldTurn;
+                  }
+                  slots[ad] = slots[d];
+                }
+                continue;
+              }
+              if (va.closed) {
+                slots[d] = none;
+                if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                  const ad = code[pc + 1];
+                  pc += 4;
+                  if (task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                    yield yieldTurn;
+                  }
+                  slots[ad] = slots[d];
+                }
+                continue;
+              }
+              slots[d] = yield park(wake => {
+                va.readers.add(wake);
+                return () => va.readers.delete(wake);
+              });
+              continue;
+            }
+            case OP_CHAN_CLOSE: {
+              const va = slots[a0];
+              va.closed = true;
+              for (const wake of va.readers) wake(none);
+              va.readers.clear();
+              slots[d] = unit;
+              continue;
+            }
+            case OP_CHAN_NEW:
+              slots[d] = { k: "channel", messages: new Fifo(), readers: new Set(), closed: false };
+              continue;
+            case OP_MUTEX_NEW:
+              slots[d] = { k: "mutex", value: slots[a0], locked: false, poisoned: false };
+              continue;
+            case OP_MUTEX_WITH_LOCK: {
+              const site = sites[p >> 2], va = slots[a0];
+              if (va.poisoned) throw new Panic("mutex poisoned", site.at);
+              if (va.locked) throw new Panic("mutex already locked", site.at);
+              const cb = slots[a1];
+              const cbFn = this.functions.get(cb.name);
+              if (cbFn && !cbFn.canSuspend) {
+                va.locked = true;
+                try {
+                  const guard = va.guard ??= { k: "guard", mutex: va };
+                  const caps = cb.captures, clen = caps.length;
+                  let cargs;
+                  if (clen === 0) cargs = [guard];
+                  else if (clen === 1) cargs = [caps[0], guard];
+                  else if (clen === 2) cargs = [caps[0], caps[1], guard];
+                  else cargs = caps.concat([guard]);
+                  if (!cbFn.termsDecoded) decodeFnTerms(this.stepDecoder, cbFn);
+                  slots[d] = cbFn.terms !== null && !cbFn.fastExec
+                    ? this.runSyncVM(depth + 1, site.at, cbFn, cargs, clen + 1)
+                    : this.callSync(task, null, depth + 1, site.at, cbFn, cargs, clen + 1);
+                } catch (e) {
+                  if (e instanceof Panic) va.poisoned = true;
+                  throw e;
+                } finally {
+                  va.locked = false;
+                }
+                continue;
+              }
+              const sargs = site.args, n = site.argc, callArgs = new Array(n);
+              for (let i = 0; i < n; i++) callArgs[i] = slots[sargs[i]];
+              fProxy.at = site.at;
+              slots[d] = yield* this.instruction(fProxy, site, callArgs);
+              continue;
+            }
+            case OP_BUILDER_NEW: {
+              const site = sites[p >> 2];
+              slots[d] = newBuilder(site.argc > 0 ? slots[a0] : undefined, site.aux);
+              continue;
+            }
+            case OP_BUILDER_FREEZE: {
+              const va = slots[a0], value = contents(va);
+              va.value = undefined;
+              slots[d] = value.k === "byte_builder" ? freezeByteBuilder(value) : value;
+              continue;
+            }
+            case OP_COLL_PUSH: {
+              const va = slots[a0];
+              contents(va).items.push(slots[a1]);
+              if (va.k === "mutable") ++va.version;
+              slots[d] = unit;
+              continue;
+            }
+            case OP_FIELD_GET: {
+              const site = sites[p >> 2], va = slots[a0];
+              const v = (va.k === "class" || va.k === "record") ? va : contents(va);
+              if (v.k === "class" || v.k === "record") {
+                let idx = site.icIdx;
+                if (site.icSchema !== v.schema) {
+                  idx = v.schema.indexMap.get(site.imm);
+                  site.icSchema = v.schema;
+                  site.icIdx = idx;
+                }
+                slots[d] = v.vals[idx];
+              } else {
+                slots[d] = fieldOther(site.at, v, site.imm);
+              }
+              continue;
+            }
+            case OP_CLOSURE_MAKE: {
+              const site = sites[p >> 2], sargs = site.args, n = site.argc, caps = new Array(n);
+              for (let i = 0; i < n; i++) caps[i] = slots[sargs[i]];
+              slots[d] = closure(site.imm, caps);
+              continue;
+            }
             case OP_CALL_DIRECT_FAST: {
               const site = aux[p >> 2];
               const nextDepth = depth + 1;
@@ -5891,131 +6410,6 @@ class Runtime {
             case OP_DEFER_PUSH: guards.push({ cleanup: slots[a0] }); slots[d] = unit; continue;
             default: {
               const site = sites[p >> 2];
-              const sop = site.op;
-              if (sop === "Async_await") {
-                yield yieldTurn;
-                slots[d] = slots[a0];
-                continue;
-              }
-              if (sop === "Atomic_op") {
-                const imm = site.imm, va = slots[a0];
-                if (imm === "fetch_add") {
-                  const old = va.value;
-                  va.value = intOp(site.at, null, "add", old, slots[a1]);
-                  slots[d] = old;
-                  continue;
-                }
-                if (imm === "load") { slots[d] = va.value; continue; }
-                if (imm === "store") { va.value = slots[a1]; slots[d] = unit; continue; }
-                if (imm === "new") { slots[d] = { k: "atomic", value: va }; continue; }
-              }
-              if (sop === "Channel_op") {
-                const imm = site.imm, va = slots[a0];
-                if (imm === "send") {
-                  if (va.closed) throw new Panic("send on closed channel", site.at);
-                  const vb = slots[a1];
-                  if (!va.readers.size) {
-                    va.messages.push(vb);
-                  } else {
-                    const message = some(vb);
-                    let delivered = false;
-                    for (const wake of va.readers) {
-                      va.readers.delete(wake);
-                      if (wake(message)) { delivered = true; break; }
-                    }
-                    if (!delivered) va.messages.push(vb);
-                  }
-                  slots[d] = unit;
-                  continue;
-                }
-                if (imm === "recv") {
-                  if (va.messages.length) { slots[d] = some(va.messages.take()); continue; }
-                  if (va.closed) { slots[d] = none; continue; }
-                  slots[d] = yield park(wake => {
-                    va.readers.add(wake);
-                    return () => va.readers.delete(wake);
-                  });
-                  continue;
-                }
-                if (imm === "close") {
-                  va.closed = true;
-                  for (const wake of va.readers) wake(none);
-                  va.readers.clear();
-                  slots[d] = unit;
-                  continue;
-                }
-                if (imm === "new") {
-                  slots[d] = { k: "channel", messages: new Fifo(), readers: new Set(), closed: false };
-                  continue;
-                }
-              }
-              if (sop === "Mutex_op") {
-                const imm = site.imm, va = slots[a0];
-                if (imm === "new") { slots[d] = { k: "mutex", value: va, locked: false, poisoned: false }; continue; }
-                if (imm === "with_lock") {
-                  if (va.poisoned) throw new Panic("mutex poisoned", site.at);
-                  if (va.locked) throw new Panic("mutex already locked", site.at);
-                  const cb = slots[a1];
-                  const cbFn = this.functions.get(cb.name);
-                  if (cbFn && !cbFn.canSuspend) {
-                    va.locked = true;
-                    try {
-                      const guard = va.guard ??= { k: "guard", mutex: va };
-                      const cargs = cb.captures.length ? cb.captures.concat([guard]) : [guard];
-                      if (!cbFn.termsDecoded) decodeFnTerms(this.stepDecoder, cbFn);
-                      slots[d] = cbFn.terms !== null && !cbFn.fastExec
-                        ? this.runSyncVM(depth + 1, site.at, cbFn, cargs, cargs.length)
-                        : this.callSync(task, null, depth + 1, site.at, cbFn, cargs, cargs.length);
-                    } catch (e) {
-                      if (e instanceof Panic) va.poisoned = true;
-                      throw e;
-                    } finally {
-                      va.locked = false;
-                    }
-                    continue;
-                  }
-                }
-              }
-              if (sop === "Builder_new") {
-                const va = site.argc > 0 ? slots[a0] : undefined;
-                slots[d] = newBuilder(va, site.aux);
-                continue;
-              }
-              if (sop === "Builder_freeze") {
-                const va = slots[a0], value = contents(va);
-                va.value = undefined;
-                slots[d] = value.k === "byte_builder" ? freezeByteBuilder(value) : value;
-                continue;
-              }
-              if (sop === "Collection_op" && site.imm === "push") {
-                const va = slots[a0];
-                contents(va).items.push(slots[a1]);
-                if (va.k === "mutable") ++va.version;
-                slots[d] = unit;
-                continue;
-              }
-              if (sop === "Field_get") {
-                const va = slots[a0];
-                const v = (va.k === "class" || va.k === "record") ? va : contents(va);
-                if (v.k === "class" || v.k === "record") {
-                  let idx = site.icIdx;
-                  if (site.icSchema !== v.schema) {
-                    idx = v.schema.indexMap.get(site.imm);
-                    site.icSchema = v.schema;
-                    site.icIdx = idx;
-                  }
-                  slots[d] = v.vals[idx];
-                } else {
-                  slots[d] = fieldOther(site.at, v, site.imm);
-                }
-                continue;
-              }
-              if (sop === "Closure_make") {
-                const sargs = site.args, n = site.argc, caps = new Array(n);
-                for (let i = 0; i < n; i++) caps[i] = slots[sargs[i]];
-                slots[d] = closure(site.imm, caps);
-                continue;
-              }
               const sargs = site.args, n = site.argc, callArgs = new Array(n);
               for (let i = 0; i < n; i++) callArgs[i] = slots[sargs[i]];
               fProxy.at = site.at;
@@ -6473,7 +6867,28 @@ class Runtime {
     }
     if (!budget) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
-      if (fn.terms !== null) return yield* this.runAsyncVM(task, depth, at, fn, args);
+      if (fn.terms !== null) {
+        if (depth < 128 && process.env.KEEL_WASM_NO_JIT !== "1") {
+          let aj = fn._asyncJit;
+          if (aj === undefined) {
+            const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
+            if (cnt >= 2) aj = this.compileAsyncVmFn(fn);
+          }
+          if (aj && args.length === fn.params.length) {
+            if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+              (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
+            }
+            const n = args.length;
+            if (n === 0) return yield* aj(this, task, depth);
+            if (n === 1) return yield* aj(this, task, depth, args[0]);
+            if (n === 2) return yield* aj(this, task, depth, args[0], args[1]);
+            if (n === 3) return yield* aj(this, task, depth, args[0], args[1], args[2]);
+            if (n === 4) return yield* aj(this, task, depth, args[0], args[1], args[2], args[3]);
+            return yield* aj(this, task, depth, ...args);
+          }
+        }
+        return yield* this.runAsyncVM(task, depth, at, fn, args);
+      }
     }
     const id = this.nextId++;
     const f = { fn, task, budget, depth, at, slots: [], pc: fn.entry, guards: [], pending: null, failure: null };
@@ -7792,6 +8207,10 @@ if (typeof process !== "undefined" && process.versions?.node) {
         if (process.env.KEEL_WASM_ENTRY) opts.entry = process.env.KEEL_WASM_ENTRY;
         if (process.env.KEEL_WASM_ARGS_JSON) opts.args = JSON.parse(process.env.KEEL_WASM_ARGS_JSON);
         const res = await runKeelWasm(new Uint8Array(bytes), opts);
+        if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+          const hits = Array.from(globalThis.__keelAsyncJitHits || []);
+          process.stderr.write("KEEL_ASYNC_JIT_HITS=" + JSON.stringify(hits) + "\n");
+        }
         process.stdout.write(JSON.stringify(res) + "\n");
       }
     }
