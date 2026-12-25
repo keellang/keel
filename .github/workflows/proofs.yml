@@ -7,19 +7,43 @@ on:
     paths:
       - 'proofs/**'
       - 'runtime/native/keel_gc_core.*'
+      - 'runtime/native/keel_cabi_check.*'
+      - 'compiler/ir/ir.keel'
+      - 'compiler/ir/ir_builtin.keel'
+      - 'compiler/ir/ir_effect.keel'
+      - 'compiler/ir/ir_rules.keel'
+      - 'compiler/ir/ir_tags.keel'
+      - 'compiler/ir/ir_instantiate.keel'
+      - 'compiler/ir/ir_codec.keel'
       - 'compiler/ir/ir_validate*.keel'
       - 'compiler/ir/ir_instruction.keel'
+      - 'compiler/check/builtin_io.keel'
+      - 'compiler/check/builtin_net.keel'
       - 'compiler/llvm/llvm_abi.keel'
       - 'bootstrap/seeds/provenance.json'
+      - 'scripts/fetch_ci_stage2.py'
+      - 'scripts/host_jobs.py'
       - '.github/workflows/proofs.yml'
   pull_request:
     paths:
       - 'proofs/**'
       - 'runtime/native/keel_gc_core.*'
+      - 'runtime/native/keel_cabi_check.*'
+      - 'compiler/ir/ir.keel'
+      - 'compiler/ir/ir_builtin.keel'
+      - 'compiler/ir/ir_effect.keel'
+      - 'compiler/ir/ir_rules.keel'
+      - 'compiler/ir/ir_tags.keel'
+      - 'compiler/ir/ir_instantiate.keel'
+      - 'compiler/ir/ir_codec.keel'
       - 'compiler/ir/ir_validate*.keel'
       - 'compiler/ir/ir_instruction.keel'
+      - 'compiler/check/builtin_io.keel'
+      - 'compiler/check/builtin_net.keel'
       - 'compiler/llvm/llvm_abi.keel'
       - 'bootstrap/seeds/provenance.json'
+      - 'scripts/fetch_ci_stage2.py'
+      - 'scripts/host_jobs.py'
       - '.github/workflows/proofs.yml'
   workflow_dispatch:
 
@@ -39,6 +63,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install system prerequisites
         run: |
@@ -76,15 +102,101 @@ jobs:
             proofs/**/*.vo
             proofs/fv4/.extracted_build
           key: keel-fv-vo-rocq-9.1.1-iris-4.5.0-compcert-3.17-vst-3.2beta-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('proofs/*.v', 'proofs/**/*.v', 'proofs/Makefile', 'runtime/native/keel_gc_core.*', 'runtime/native/keel_cabi_check.*') }}
+          restore-keys: |
+            keel-fv-vo-rocq-9.1.1-iris-4.5.0-compcert-3.17-vst-3.2beta-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Align restored .vo timestamps on exact cache hit
-        if: steps.cache-vo.outputs.cache-hit == 'true'
+      - name: Align restored .vo timestamps in topological dependency order
+        env:
+          CACHE_HIT: ${{ steps.cache-vo.outputs.cache-hit }}
         run: |
-          find proofs -path proofs/_opam -prune -o -name '*.vo' -exec touch -c {} +
-          if [ -f proofs/fv4/.extracted_build/stamp ]; then
-            sleep 1
-            touch proofs/fv4/.extracted_build/stamp
-          fi
+          python3 - <<'PY'
+          import hashlib, json, os, re, time
+          from pathlib import Path
+
+          proofs = Path("proofs")
+          mk_text = (proofs / "Makefile").read_text(encoding="utf-8")
+
+          def sha256(p: Path) -> str:
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          # Parse VFILES in exact topological build order from proofs/Makefile.
+          m = re.search(r"^VFILES\s*:=\s*(.*?)\n\n", mk_text, re.S | re.M)
+          assert m, "failed to parse VFILES from proofs/Makefile"
+          vfiles = [tok for tok in m.group(1).replace("\\\n", " ").split() if tok.endswith(".v")]
+
+          # Parse explicit .vo prerequisite edges.
+          deps = {}
+          for line in mk_text.splitlines():
+              dm = re.match(r"^([^\s:#]+\.vo)\s*:\s*(.*)$", line)
+              if dm:
+                  deps[dm.group(1)] = [d for d in dm.group(2).split() if d.endswith(".vo")]
+
+          em = re.search(r"^FV4_EXTRACT_DEPS\s*:=\s*(.*)$", mk_text, re.M)
+          extract_deps = em.group(1).split() if em else []
+
+          exact_hit = os.environ.get("CACHE_HIT") == "true"
+          manifest_path = proofs / "fv4/.extracted_build/vo_manifest.json"
+          manifest = {}
+          if manifest_path.is_file():
+              try:
+                  manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              except Exception:
+                  manifest = {}
+
+          makefile_ok = exact_hit or (manifest.get("Makefile") == sha256(proofs / "Makefile"))
+          valid_vos = set()
+          src_mtimes = [(proofs / "Makefile").stat().st_mtime]
+          for vf in vfiles:
+              vp = proofs / vf
+              if vp.is_file():
+                  src_mtimes.append(vp.stat().st_mtime)
+          ext_v = proofs / "fv4/extract_oracle.v"
+          if ext_v.is_file():
+              src_mtimes.append(ext_v.stat().st_mtime)
+          base_t = max(max(src_mtimes), time.time()) + 1.0
+
+          for idx, vf in enumerate(vfiles):
+              vo_rel = vf[:-2] + ".vo"
+              vo_path = proofs / vo_rel
+              if not vo_path.is_file():
+                  continue
+              if exact_hit:
+                  ok = True
+              elif makefile_ok:
+                  vp = proofs / vf
+                  ok = (
+                      vp.is_file()
+                      and manifest.get(vf) == sha256(vp)
+                      and all(d in valid_vos for d in deps.get(vo_rel, []))
+                  )
+              else:
+                  ok = False
+              if ok:
+                  t = base_t + idx * 0.01
+                  os.utime(vo_path, (t, t))
+                  valid_vos.add(vo_rel)
+              else:
+                  vo_path.unlink(missing_ok=True)
+
+          stamp = proofs / "fv4/.extracted_build/stamp"
+          if stamp.is_file():
+              extract_ok = exact_hit or (
+                  makefile_ok
+                  and ext_v.is_file()
+                  and manifest.get("fv4/extract_oracle.v") == sha256(ext_v)
+                  and all(
+                      (d in valid_vos) if d.endswith(".vo") else (manifest.get(d) == sha256(proofs / d))
+                      for d in extract_deps
+                  )
+              )
+              if extract_ok:
+                  t_stamp = base_t + len(vfiles) * 0.01 + 1.0
+                  os.utime(stamp, (t_stamp, t_stamp))
+              else:
+                  stamp.unlink(missing_ok=True)
+
+          print(f"[keel-fv] cache-vo align: exact_hit={exact_hit}, kept={len(valid_vos)}/{len(vfiles)} .vo files")
+          PY
 
       - name: Verify keel_gc_core and keel_cabi_check strict C11 compilation
         run: |
@@ -114,3 +226,20 @@ jobs:
           fi
           echo "Running proofs verify with -j${JOBS} (CI 100% CPU / 80% RAM cap)"
           make -C proofs -j"${JOBS}" JOBS="${JOBS}" verify
+          python3 - <<'PY'
+          import hashlib, json, re
+          from pathlib import Path
+
+          proofs = Path("proofs")
+          mk_text = (proofs / "Makefile").read_text(encoding="utf-8")
+          m = re.search(r"^VFILES\s*:=\s*(.*?)\n\n", mk_text, re.S | re.M)
+          vfiles = [tok for tok in m.group(1).replace("\\\n", " ").split() if tok.endswith(".v")]
+          manifest = {"Makefile": hashlib.sha256((proofs / "Makefile").read_bytes()).hexdigest()}
+          for rel in vfiles + ["fv4/extract_oracle.v"]:
+              p = proofs / rel
+              if p.is_file():
+                  manifest[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+          out = proofs / "fv4/.extracted_build/vo_manifest.json"
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
