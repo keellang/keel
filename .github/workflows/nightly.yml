@@ -1,0 +1,132 @@
+name: Nightly Verification
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARCHIVE_COMMIT: aecfea4f27b0c52e4134dee82e6e57a13de4d587
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  runtime-tsan-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Clang and Python
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang lld python3 ca-certificates
+          clang --version | head -n 2
+      - name: Run C runtime TSan suite
+        run: |
+          set -euo pipefail
+          python3 scripts/test_self_hosted.py --only native_c_runtime_tsan --json-report /tmp/keel-tsan-report.json
+      - name: Upload TSan timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-tsan-linux-x64
+          path: /tmp/keel-tsan-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  differential-4backend-opt-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache CoreCLR ilasm (Linux x64)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/keel-ilasm
+          key: keel-ilasm-linux-x64-10.0.16-8919e482f359
+      - name: Install CoreCLR ilasm wrapper (Linux x64)
+        env:
+          ILASM_VERSION: '10.0.16'
+          ILASM_SHA256: '8919e482f3590776f1c1c3d2e9d13712777a013bc10ba235b70f1769a1b8bc08'
+        run: |
+          set -euo pipefail
+          ILASM_DIR="$HOME/.cache/keel-ilasm"
+          if [ ! -x "$ILASM_DIR/ilasm-bin" ]; then
+            mkdir -p "$ILASM_DIR"
+            TMP_NUPKG="$(mktemp)"
+            trap 'rm -f "$TMP_NUPKG"' EXIT
+            curl -fsSL "https://api.nuget.org/v3-flatcontainer/runtime.linux-x64.microsoft.netcore.ilasm/${ILASM_VERSION}/runtime.linux-x64.microsoft.netcore.ilasm.${ILASM_VERSION}.nupkg" -o "$TMP_NUPKG"
+            echo "${ILASM_SHA256}  ${TMP_NUPKG}" | sha256sum -c -
+            python3 - "$TMP_NUPKG" "$ILASM_DIR/ilasm-bin" <<'PY'
+          import os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              data = zf.read("runtimes/linux-x64/native/ilasm")
+          with open(sys.argv[2], "wb") as out:
+              out.write(data)
+          os.chmod(sys.argv[2], 0o755)
+          PY
+          fi
+          sudo tee /usr/local/bin/ilasm >/dev/null <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              /NOLOGO|/QUIET|/DLL|/EXE|/OUTPUT=*) args+=("-\${a#/}") ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "${ILASM_DIR}/ilasm-bin" "\${args[@]}"
+          EOF
+          sudo chmod 0755 /usr/local/bin/ilasm
+          echo "KEEL_ILASM=/usr/local/bin/ilasm" >> "$GITHUB_ENV"
+      - name: Install native toolchain and enforce zero OCaml
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang lld python3 z3 git binutils ca-certificates
+          for forbidden in ocaml ocamlc ocamlopt dune opam; do
+            if command -v "$forbidden" >/dev/null 2>&1; then
+              echo "ERROR: forbidden OCaml toolchain binary found on PATH: $forbidden" >&2
+              exit 1
+            fi
+          done
+      - name: Bootstrap self-hosted Keel (zero OCaml)
+        run: |
+          set -euo pipefail
+          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$ARCHIVE_COMMIT" --out target/bootstrap/keel
+      - name: Run 4-backend (+ eval/node_v8) --no-opt vs --opt differential suite
+        env:
+          KEEL_REQUIRE_Z3: "1"
+          KEEL_REQUIRE_JVM: "1"
+          KEEL_REQUIRE_CLR: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --only four_backend_opt_differential --json-report /tmp/keel-diff-opt-report.json
+      - name: Upload differential timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-diff-opt-linux-x64
+          path: /tmp/keel-diff-opt-report.json
+          retention-days: 14
+          if-no-files-found: ignore

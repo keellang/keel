@@ -3532,6 +3532,97 @@ fn main() -> String / Mut {
     return checks
 
 
+def suite_four_backend_opt_differential(keel):
+    """Compare {eval, native, wasm_vm, node_v8, jvm, clr} x {--no-opt, --opt} across canonical corpus."""
+    checks = 0
+    node = shutil.which("node")
+    assert node, "node required for four_backend_opt_differential"
+    java = shutil.which("java")
+    javac = shutil.which("javac")
+    jvm_ready = bool(java and javac and _check_java_major(java, javac) >= 21)
+    if os.environ.get("KEEL_REQUIRE_JVM") == "1" and not jvm_ready:
+        raise AssertionError("KEEL_REQUIRE_JVM=1 but JDK >= 21 not found for four_backend_opt_differential")
+    dotnet, ilasm, csc = _find_clr_toolchain()
+    clr_ready = bool(dotnet and ilasm and csc)
+    req_clr = os.environ.get("KEEL_REQUIRE_CLR", "").strip() == "1"
+    if req_clr and not clr_ready:
+        raise AssertionError(
+            f"KEEL_REQUIRE_CLR=1 but CLR toolchain incomplete: dotnet={dotnet} ilasm={ilasm} csc={csc}"
+        )
+    clr_env = make_env({"KEEL_CLR_RUNTIME_DIR": os.path.join(REPO, "runtime", "clr")})
+    if dotnet:
+        clr_env["KEEL_DOTNET"] = dotnet
+    if ilasm:
+        clr_env["KEEL_ILASM"] = ilasm
+    if csc:
+        clr_env["KEEL_CSC"] = csc
+
+    if not jvm_ready:
+        print("[SKIP] four_backend_opt_differential: jvm (JDK >= 21 not installed)", flush=True)
+    if not clr_ready:
+        print("[SKIP] four_backend_opt_differential: clr (dotnet/ilasm/csc incomplete)", flush=True)
+
+    corpus_json = os.path.join(REPO, "tests/differential/corpus.json")
+    positives = json.loads(open(corpus_json, "r", encoding="utf-8").read())["canonical_eval"]
+    assert len(positives) == 12, f"unexpected corpus size: {len(positives)}"
+    node_script = (
+        'import fs from "node:fs"; '
+        'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+        'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
+        'console.log(JSON.stringify(r));'
+    )
+
+    with tempfile.TemporaryDirectory(prefix="keel_sh_diff_opt_") as tmp:
+        def _run_case(case):
+            name = case["name"]
+            want = case["stdout"].replace("\r\n", "\n")
+            cdir = os.path.join(tmp, name)
+            os.makedirs(cdir, exist_ok=True)
+            src_path = os.path.join(cdir, f"{name}.keel")
+            write_file(src_path, case["source"])
+            local_checks = 0
+            for opt_flag in ("--no-opt", "--opt"):
+                tag = "noopt" if opt_flag == "--no-opt" else "opt"
+                odir = os.path.join(cdir, tag)
+                os.makedirs(odir, exist_ok=True)
+                wasm_path = os.path.join(odir, f"{name}.wasm")
+
+                def _run_stdout(label, args, env=None):
+                    rdir = os.path.join(odir, label)
+                    os.makedirs(rdir, exist_ok=True)
+                    res = run_cmd(args, cwd=rdir, env=env)
+                    got = res.stdout.decode("utf-8").replace("\r\n", "\n")
+                    assert got == want, f"{name} [{opt_flag}] {label} mismatch:\nwant:\n{want}\ngot:\n{got}"
+                    return 1
+
+                def _run_v8():
+                    rdir = os.path.join(odir, "node_v8")
+                    os.makedirs(rdir, exist_ok=True)
+                    run_cmd([keel, opt_flag, "--no-cache", "--emit-wasm", wasm_path, "--file", src_path], cwd=rdir)
+                    v8 = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
+                    assert v8["status"] == "ok", f"{name} [{opt_flag}] node_v8 failed: {v8}"
+                    trace_str = ", ".join(json.dumps(t, ensure_ascii=False) for t in v8["trace"])
+                    got = f"value: {v8['value']}\ntrace: [{trace_str}]\n"
+                    assert got == want, f"{name} [{opt_flag}] node_v8 mismatch:\nwant:\n{want}\ngot:\n{got}"
+                    return 1
+
+                sub = [
+                    lambda: _run_stdout("eval", [keel, opt_flag, "--no-cache", "--run-eval", "--file", src_path]),
+                    lambda: _run_stdout("native", [keel, opt_flag, "--no-cache", "--run-native", "--file", src_path]),
+                    lambda: _run_stdout("wasm_vm", [keel, opt_flag, "--no-cache", "--run-wasm", "--file", src_path]),
+                    _run_v8,
+                ]
+                if jvm_ready:
+                    sub.append(lambda: _run_stdout("jvm", [keel, opt_flag, "--no-cache", "--run-jvm", "--file", src_path]))
+                if clr_ready:
+                    sub.append(lambda: _run_stdout("clr", [keel, opt_flag, "--no-cache", "--run-clr", "--file", src_path], env=clr_env))
+                local_checks += sum(parallel_call(sub))
+            return local_checks
+
+        checks += sum(parallel_call([lambda c=c: _run_case(c) for c in positives]))
+    return checks
+
+
 def suite_runtime_dir_precedence(keel):
     """INV-069: executable-relative runtime dir must beat ambient decoy CWD."""
     import zipfile
@@ -3910,6 +4001,7 @@ def main():
     opt_in_suites = {
         "native_c_runtime_asan",
         "native_c_runtime_tsan",
+        "four_backend_opt_differential",
     }
     keel_free_suites = {
         "lint_and_invariants",
@@ -3959,6 +4051,7 @@ def main():
         "native_c_runtime_abi_gc": lambda: suite_native_c_runtime(),
         "native_c_runtime_asan": lambda: _run_native_c_sanitized("asan"),
         "native_c_runtime_tsan": lambda: _run_native_c_sanitized("tsan"),
+        "four_backend_opt_differential": lambda: suite_four_backend_opt_differential(keel),
         "keel_unit_and_pkg_tests": lambda: suite_keel_tests(keel),
         "five_way_differential_parity": lambda: suite_five_way_parity(keel),
         "cli_pkg_opt_interop_host": lambda: suite_cli_pkg_opt_interop(keel),
