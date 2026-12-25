@@ -1160,6 +1160,81 @@ def suite_five_way_parity(keel):
             assert r_jit["value"] == r_no["value"], f"WASM Async JIT vs NO_JIT mismatch: {r_jit} vs {r_no}"
             return 2
 
+        def _check_wasm_chan_quantum():
+            if not node:
+                return 0
+            csrc = os.path.join(tmp, "wasm_chan_quantum.keel")
+            cwasm = os.path.join(tmp, "wasm_chan_quantum.wasm")
+            write_file(
+                csrc,
+                "import package std\n"
+                "fn sender(ch: Channel[Int], tr: Channel[Int], id: Int, n: Int) -> Unit / {Async, Mut} {\n"
+                "  let mut i = 0\n"
+                "  while i < n {\n"
+                "    await ch.send(id * 1000 + i)\n"
+                "    await tr.send(id)\n"
+                "    i = i + 1\n"
+                "  }\n"
+                "}\n"
+                "fn main() -> Int / {Async, Mut} {\n"
+                "  let ch = Channel[Int].new()\n"
+                "  let tr = Channel[Int].new()\n"
+                "  let t1 = await async.spawn { await sender(ch, tr, 1, 40) }\n"
+                "  let t2 = await async.spawn { await sender(ch, tr, 2, 40) }\n"
+                "  ignore(await t1.join())\n"
+                "  ignore(await t2.join())\n"
+                "  ch.close()\n"
+                "  tr.close()\n"
+                "  let mut switches = 0\n"
+                "  let mut prev = 0\n"
+                "  while true {\n"
+                "    match await tr.recv() {\n"
+                "      .Some(id) => { if prev != 0 && id != prev { switches = switches + 1 }; prev = id },\n"
+                "      .None => break\n"
+                "    }\n"
+                "  }\n"
+                "  if switches < 6 { panic(\"fairness starvation\") }\n"
+                "  let mut got = 0\n"
+                "  let mut sum = 0\n"
+                "  while true {\n"
+                "    match await ch.recv() { .Some(v) => { got = got + 1; sum = sum + v }, .None => break }\n"
+                "  }\n"
+                "  if got != 80 { panic(\"lost messages\") }\n"
+                "  let q = Channel[Int].new()\n"
+                "  let mut k = 0\n"
+                "  while k < 200 { await q.send(k); k = k + 1 }\n"
+                "  let steps = Atomic[Int].new(0)\n"
+                "  let defers = Atomic[Int].new(0)\n"
+                "  let _ = recover {\n"
+                "    await async.scope { _ =>\n"
+                "      let ct = await async.spawn {\n"
+                "        defer { ignore(defers.fetch_add(1)) }\n"
+                "        let mut j = 0\n"
+                "        while j < 200 {\n"
+                "          match await q.recv() { .Some(_) => ignore(steps.fetch_add(1)), .None => break }\n"
+                "          j = j + 1\n"
+                "        }\n"
+                "      }\n"
+                "      let yc = Channel[Int].new()\n"
+                "      await yc.send(1)\n"
+                "      ignore(await yc.recv())\n"
+                "      ct.cancel()\n"
+                "      ignore(await ct.join())\n"
+                "      0\n"
+                "    }\n"
+                "  }\n"
+                "  if defers.load() != 1 || steps.load() > 16 { panic(\"cancel bound violated\") }\n"
+                "  (sum & 65535) ^ (switches * 1000) ^ (steps.load() * 17) ^ defers.load()\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-wasm", cwasm, "--opt", "--no-cache", "--file", csrc])
+            host = os.path.join(REPO, "runtime/keel_wasm_host.mjs")
+            r_jit = json.loads(run_cmd([node, host, cwasm]).stdout.decode("utf-8"))
+            r_no = json.loads(run_cmd([node, host, cwasm], env=make_env({"KEEL_WASM_NO_JIT": "1"})).stdout.decode("utf-8"))
+            assert r_jit["status"] == "ok" and r_no["status"] == "ok", f"chan quantum status mismatch: {r_jit} vs {r_no}"
+            assert r_jit["value"] == r_no["value"], f"chan quantum JIT vs NO_JIT mismatch: {r_jit} vs {r_no}"
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1168,6 +1243,7 @@ def suite_five_way_parity(keel):
             _check_wasm_wave3_v8,
             _check_wasm_sync_jit,
             _check_wasm_async_jit,
+            _check_wasm_chan_quantum,
             _check_native_wave3_guards,
         ]
         checks += sum(parallel_call(tasks))

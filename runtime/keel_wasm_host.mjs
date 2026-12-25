@@ -1797,6 +1797,7 @@ class Scheduler {
     this.ready = new Fifo();
     this.pendingAsync = 0;
     this.vmTicks = 4096;
+    this.chanTicks = 8;
     this.noImplicitYield = 0;
     this._waitResolve = null;
   }
@@ -1912,6 +1913,7 @@ class Scheduler {
   }
 
   _drainStep() {
+    this.chanTicks = 8;
     const item = this.ready.take();
     if (typeof item === "function") {
       item();
@@ -3899,7 +3901,50 @@ class Runtime {
       siteArr[idx] = rawSite[pc];
       idx++;
     }
+    let chanAwait = null;
+    if (fn.canSuspend) {
+      let hasChan = false;
+      for (let cp = 0; cp + 7 < code.length; cp += 4) {
+        const cop = code[cp];
+        if ((cop === OP_CHAN_SEND || cop === OP_CHAN_RECV) &&
+            code[cp + 4] === OP_ASYNC_AWAIT && code[cp + 6] === code[cp + 1] &&
+            code[cp + 5] >= 0 && code[cp + 5] < fn.slotCount) {
+          hasChan = true;
+          break;
+        }
+      }
+      if (hasChan) {
+        const tgts = new Set();
+        tgts.add(pcMap[fn.entry]);
+        for (let tp = 0; tp < code.length; tp += 4) {
+          const top = code[tp], td = code[tp + 1], ta1 = code[tp + 3], tq = tp >> 2;
+          if (top === OP_TERM_GOTO) tgts.add(td);
+          else if (top === OP_TERM_BRANCH || top === OP_BR_LE_K || top === OP_BR_LT_K ||
+                   top === OP_BR_GT_K || top === OP_BR_EQ_K || top === OP_BR_EQ_K_EDGE ||
+                   top === OP_BR_TAG) { tgts.add(td); tgts.add(ta1); }
+          else if (top === OP_BR_LT || top === OP_BR_LT_EDGE) {
+            const ts = auxArr[tq];
+            tgts.add(ts[0]); tgts.add(ts[1]);
+          } else if (top === OP_TERM_SWITCH) {
+            const cs = auxArr[tq];
+            for (let ci = 0; ci < cs.length; ci += 3) tgts.add(cs[ci + 2]);
+            tgts.add(td);
+          }
+        }
+        chanAwait = new Uint8Array(code.length >> 2);
+        for (let cp = 0; cp + 7 < code.length; cp += 4) {
+          const cop = code[cp];
+          if ((cop === OP_CHAN_SEND || cop === OP_CHAN_RECV) &&
+              !tgts.has(cp + 4) && code[cp + 4] === OP_ASYNC_AWAIT &&
+              code[cp + 6] === code[cp + 1] &&
+              code[cp + 5] >= 0 && code[cp + 5] < fn.slotCount) {
+            chanAwait[cp >> 2] = 1;
+          }
+        }
+      }
+    }
     fn.vmCode = code;
+    fn.vmChanAwait = chanAwait;
     fn.vmAux = auxArr;
     fn.vmBig = bigArr;
     fn.vmCall = callArr;
@@ -5228,8 +5273,27 @@ class Runtime {
         case OP_ATOMIC_LOAD: body.push(`${R(d)}=${R(a0)}.value;`); break;
         case OP_ATOMIC_STORE: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
         case OP_ATOMIC_NEW: body.push(`${R(d)}={k:"atomic",value:${R(a0)}};`); break;
-        case OP_CHAN_SEND: body.push(`{const va=${R(a0)};if(va.closed)throw new E.Panic("send on closed channel",sites[${q}].at);const vb=${R(a1)};if(!va.readers.size)va.messages.push(vb);else{const msg=E.some(vb);let del=false;for(const w of va.readers){va.readers.delete(w);if(w(msg)){del=true;break;}}if(!del)va.messages.push(vb);}${R(d)}=E.unit;}`); break;
-        case OP_CHAN_RECV: body.push(`{const va=${R(a0)};if(va.messages.length)${R(d)}=E.some(va.messages.take());else if(va.closed)${R(d)}=E.none;else ${R(d)}=yield E.park(w=>{va.readers.add(w);return()=>va.readers.delete(w);});}`); break;
+        case OP_CHAN_SEND: {
+          const fuseAwait = fn.vmChanAwait !== null && fn.vmChanAwait[q] === 1;
+          if (fuseAwait) {
+            body.push(`{const va=${R(a0)};if(va.closed)throw new E.Panic("send on closed channel",sites[${q}].at);const vb=${R(a1)};let _del=false;if(!va.readers.size)va.messages.push(vb);else{const msg=E.some(vb);for(const w of va.readers){va.readers.delete(w);if(w(msg)){_del=true;break;}}if(!_del)va.messages.push(vb);}${R(d)}=E.unit;if(_del||task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;${R(code[p + 5])}=${R(d)};}`);
+            p += 4;
+          } else {
+            body.push(`{const va=${R(a0)};if(va.closed)throw new E.Panic("send on closed channel",sites[${q}].at);const vb=${R(a1)};if(!va.readers.size)va.messages.push(vb);else{const msg=E.some(vb);let del=false;for(const w of va.readers){va.readers.delete(w);if(w(msg)){del=true;break;}}if(!del)va.messages.push(vb);}${R(d)}=E.unit;}`);
+          }
+          break;
+        }
+        case OP_CHAN_RECV: {
+          const fuseAwait = fn.vmChanAwait !== null && fn.vmChanAwait[q] === 1;
+          if (fuseAwait) {
+            const ad = code[p + 5];
+            body.push(`{const va=${R(a0)};if(va.messages.length){${R(d)}=E.some(va.messages.take());if(task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;}else if(va.closed){${R(d)}=E.none;if(task.pending||rt.scheduler.pendingAsync>0||--rt.scheduler.chanTicks<=0)yield E.yieldTurn;}else{${R(d)}=yield E.park(w=>{va.readers.add(w);return()=>va.readers.delete(w);});yield E.yieldTurn;}${R(ad)}=${R(d)};}`);
+            p += 4;
+          } else {
+            body.push(`{const va=${R(a0)};if(va.messages.length)${R(d)}=E.some(va.messages.take());else if(va.closed)${R(d)}=E.none;else ${R(d)}=yield E.park(w=>{va.readers.add(w);return()=>va.readers.delete(w);});}`);
+          }
+          break;
+        }
         case OP_CHAN_CLOSE: body.push(`{const va=${R(a0)};va.closed=true;for(const w of va.readers)w(E.none);va.readers.clear();${R(d)}=E.unit;}`); break;
         case OP_CHAN_NEW: body.push(`${R(d)}={k:"channel",messages:new E.Fifo(),readers:new Set(),closed:false};`); break;
         case OP_MUTEX_NEW: body.push(`${R(d)}={k:"mutex",value:${R(a0)},locked:false,poisoned:false};`); break;
@@ -6176,11 +6240,11 @@ class Runtime {
               const va = slots[a0];
               if (va.closed) throw new Panic("send on closed channel", sites[p >> 2].at);
               const vb = slots[a1];
+              let delivered = false;
               if (!va.readers.size) {
                 va.messages.push(vb);
               } else {
                 const message = some(vb);
-                let delivered = false;
                 for (const wake of va.readers) {
                   va.readers.delete(wake);
                   if (wake(message)) { delivered = true; break; }
@@ -6188,12 +6252,42 @@ class Runtime {
                 if (!delivered) va.messages.push(vb);
               }
               slots[d] = unit;
+              if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                const ad = code[pc + 1];
+                pc += 4;
+                if (delivered || task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                  yield yieldTurn;
+                }
+                slots[ad] = slots[d];
+              }
               continue;
             }
             case OP_CHAN_RECV: {
               const va = slots[a0];
-              if (va.messages.length) { slots[d] = some(va.messages.take()); continue; }
-              if (va.closed) { slots[d] = none; continue; }
+              if (va.messages.length) {
+                slots[d] = some(va.messages.take());
+                if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                  const ad = code[pc + 1];
+                  pc += 4;
+                  if (task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                    yield yieldTurn;
+                  }
+                  slots[ad] = slots[d];
+                }
+                continue;
+              }
+              if (va.closed) {
+                slots[d] = none;
+                if (fn.vmChanAwait !== null && fn.vmChanAwait[p >> 2] === 1) {
+                  const ad = code[pc + 1];
+                  pc += 4;
+                  if (task.pending || this.scheduler.pendingAsync > 0 || --this.scheduler.chanTicks <= 0) {
+                    yield yieldTurn;
+                  }
+                  slots[ad] = slots[d];
+                }
+                continue;
+              }
               slots[d] = yield park(wake => {
                 va.readers.add(wake);
                 return () => va.readers.delete(wake);
