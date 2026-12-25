@@ -47,29 +47,48 @@ fn is_hex64(s: String) -> Bool / {} {
   true
 }
 
-fn is_uint_decimal(s: String) -> Bool / {} {
+fn is_le_decimal_str(s: String, max_s: String) -> Bool / {} {
   let b = s.bytes()
-  if b.len == 0 || b.len > 20 { return false }
+  let mb = max_s.bytes()
+  if b.len < mb.len { return true }
+  if b.len > mb.len { return false }
   let mut i = 0
   while i < b.len {
-    if b[i] < 48 || b[i] > 57 { return false }
+    if b[i] < mb[i] { return true }
+    if b[i] > mb[i] { return false }
     i = i + 1
   }
   true
 }
 
+fn is_uint_decimal(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 || b.len > 20 { return false }
+  if b.len > 1 && b[0] == 48 { return false }
+  let mut i = 0
+  while i < b.len {
+    if b[i] < 48 || b[i] > 57 { return false }
+    i = i + 1
+  }
+  is_le_decimal_str(s, "18446744073709551615")
+}
+
 fn is_int_decimal(s: String) -> Bool / {} {
   let b = s.bytes()
   if b.len == 0 { return false }
-  let start = if b[0] == 45 { 1 } else { 0 }
+  let neg = b[0] == 45
+  let start = if neg { 1 } else { 0 }
   let digits = b.len - start
-  if digits == 0 || digits > 20 { return false }
+  if digits == 0 || digits > 19 { return false }
+  if neg && b[start] == 48 { return false }
+  if digits > 1 && b[start] == 48 { return false }
   let mut i = start
   while i < b.len {
     if b[i] < 48 || b[i] > 57 { return false }
     i = i + 1
   }
-  true
+  let mag = text.decode(b[start..<b.len])
+  is_le_decimal_str(mag, if neg { "9223372036854775808" } else { "9223372036854775807" })
 }
 
 fn parse_nonneg_i64(s: String) -> Option[Int] / {} {
@@ -216,15 +235,19 @@ pub fn compiler_stamp_for(policy: Policy, verify_full: Bool) -> Result[String, S
     _ => ()
   }
 
-  // Cold path: only accept KEEL_HOST_EXE_BLAKE256 when KEEL_HOST_EXE_STAT verified
-  // this process's PID + executable identity (prevents ambient env spoofing on pre-PR2
-  // Stage 1 binaries and non-native eval/JVM/CLR/WASM hosts).
-  let host_digest_opt: Option[String] = match stat_opt {
-    .Some(_) => match io.get_env("KEEL_HOST_EXE_BLAKE256") {
-      .Ok(.Some(d)) if is_hex64(d) => .Some(d),
-      _ => .None
-    },
-    .None => .None
+  // Cold path: on verify_full (--verify-cache), always re-read and hash exe from disk.
+  // Otherwise only accept KEEL_HOST_EXE_BLAKE256 when KEEL_HOST_EXE_STAT verified
+  // this process's PID + executable identity.
+  let host_digest_opt: Option[String] = if verify_full {
+    .None
+  } else {
+    match stat_opt {
+      .Some(_) => match io.get_env("KEEL_HOST_EXE_BLAKE256") {
+        .Ok(.Some(d)) if is_hex64(d) => .Some(d),
+        _ => .None
+      },
+      .None => .None
+    }
   }
   let exe_digest = match host_digest_opt {
     .Some(d) => d,
@@ -567,6 +590,14 @@ pub fn put_ksig(policy: Policy, key: String, raw: Bytes) -> Unit / IO {
     .CacheReadWrite(root) => ignore(write_atomic(root, ksig_path(root, key), raw)),
     .CacheReadOnly(_) => (),
     .CacheDisabled => ()
+  }
+}
+
+pub fn quarantine_kmi(policy: Policy, key: String) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  match policy {
+    .CacheReadWrite(root) => remove_or_quarantine(root, kmi_path(root, key)),
+    _ => ()
   }
 }
 
@@ -1482,6 +1513,20 @@ pub fn file_extension(p: String) -> String / {} {
   ""
 }
 
+fn parse_csv_ints_strict(raw: String, max_n: Int) -> Option[List[Int]] / Mut {
+  let out = MutList[Int].new()
+  let toks = text.split(raw, 44)
+  let mut i = 0
+  while i < toks.len {
+    match parse_nonneg_int_opt(toks[i]) {
+      .Some(v) if v < max_n => out.push(v),
+      _ => return .None
+    }
+    i = i + 1
+  }
+  .Some(out.snapshot())
+}
+
 pub fn parse_dag_plan_raw(
   raw: String
 ) -> Option[(String, String, List[(String, String, String, List[String], String, String, List[Int])])] / Mut {
@@ -1491,6 +1536,13 @@ pub fn parse_dag_plan_raw(
   let pre_dig = trim(lines[2])
   let n = match parse_nonneg_int_opt(trim(lines[3])) { .Some(v) => v, .None => return .None }
   if lines.len < 4 + 2 * n { return .None }
+  let mut ni = 0
+  while ni < n {
+    let ntoks = text.split(trim(lines[4 + ni]), 32)
+    if ntoks.len != 8 || ntoks[0] != "NODE" { return .None }
+    match parse_nonneg_int_opt(ntoks[1]) { .Some(idx) if idx == ni => (), _ => return .None }
+    ni = ni + 1
+  }
   let mods = MutList[(String, String, String, List[String], String, String, List[Int])].new()
   let mut i = 0
   while i < n {
@@ -1504,7 +1556,9 @@ pub fn parse_dag_plan_raw(
     let mu_file = match unesc_plan_field(toks[6]) { .Some(v) => v, .None => return .None }
     let disk_file = match unesc_plan_field(toks[7]) { .Some(v) => v, .None => return .None }
     let mp: List[String] = if mp_s == "" { [] } else { text.split(mp_s, 46) }
-    let deps: List[Int] = if toks[8] == "-" { [] } else { parse_csv_ints(toks[8]) }
+    let deps: List[Int] = if toks[8] == "-" { [] } else {
+      match parse_csv_ints_strict(toks[8], n) { .Some(ds) => ds, .None => return .None }
+    }
     mods.push((pkg_name, pkg_ver, pkg_root, mp, mu_file, disk_file, deps))
     i = i + 1
   }

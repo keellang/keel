@@ -1714,6 +1714,7 @@ static bool dag_parse_int_csv(const char *tok, int32_t n, int32_t **out_arr, int
         if (!parse_strict_nonneg_i32(num, &v) || v >= n) { free(arr); return false; }
         arr[filled++] = v;
         if (!comma) break;
+        if (!comma[1]) { free(arr); return false; }
         p = comma + 1;
     }
     *out_arr = arr;
@@ -2027,6 +2028,7 @@ typedef struct {
     DagWinEvent *items;
     size_t count;
     size_t cap;
+    bool oom;
 } DagWinQueue;
 
 typedef struct {
@@ -2042,6 +2044,13 @@ typedef struct {
     DagWinQueue *q;
 } DagWinWorker;
 
+static void dag_win_queue_oom(DagWinQueue *q) {
+    EnterCriticalSection(&q->cs);
+    q->oom = true;
+    SetEvent(q->ev);
+    LeaveCriticalSection(&q->cs);
+}
+
 static void dag_win_queue_push(DagWinQueue *q, int worker_id, bool is_eof, char *line) {
     EnterCriticalSection(&q->cs);
     if (q->count == q->cap) {
@@ -2052,6 +2061,8 @@ static void dag_win_queue_push(DagWinQueue *q, int worker_id, bool is_eof, char 
             q->cap = ncap;
         } else {
             free(line);
+            q->oom = true;
+            SetEvent(q->ev);
             LeaveCriticalSection(&q->cs);
             return;
         }
@@ -2085,6 +2096,12 @@ static DWORD WINAPI dag_win_reader_thread(void *arg) {
                 if (clean_len > 0) memcpy(copy, buf.data + start, clean_len);
                 copy[clean_len] = '\0';
                 dag_win_queue_push(w->q, w->id, false, copy);
+            } else {
+                dag_win_queue_oom(w->q);
+                keel_sb_free(&buf);
+                CloseHandle(w->h_out);
+                w->h_out = NULL;
+                return 0;
             }
             start = (size_t)(nl - buf.data) + 1;
         }
@@ -2118,6 +2135,10 @@ static const char *run_dag_pool(Process *p) {
     if (!p->dag_exe || !*p->dag_exe || !p->dag_plan || !*p->dag_plan ||
         !p->dag_cache || !*p->dag_cache || !parse_strict_nonneg_i32(p->dag_jobs, &jobs) || jobs < 1) {
         dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: invalid pool arguments");
+        return NULL;
+    }
+    if (p->timeout_ms > 0) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: timeout_ms > 0 unsupported on Windows");
         return NULL;
     }
     DagState st;
@@ -2316,6 +2337,11 @@ static const char *run_dag_pool(Process *p) {
         DagWinEvent *batch = NULL;
         size_t batch_cnt = 0;
         EnterCriticalSection(&q.cs);
+        if (q.oom) {
+            LeaveCriticalSection(&q.cs);
+            error = "io error";
+            break;
+        }
         if (q.count == 0) {
             LeaveCriticalSection(&q.cs);
             DWORD wait_ms = INFINITE;
@@ -2328,6 +2354,11 @@ static const char *run_dag_pool(Process *p) {
             if (wr == WAIT_TIMEOUT) { error = "timeout"; break; }
             if (wr != WAIT_OBJECT_0) { error = "io error"; break; }
             EnterCriticalSection(&q.cs);
+            if (q.oom) {
+                LeaveCriticalSection(&q.cs);
+                error = "io error";
+                break;
+            }
         }
         if (q.count > 0) {
             batch = q.items;
@@ -2433,6 +2464,10 @@ static const char *run_dag_pool(Process *p) {
         dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: invalid pool arguments");
         return NULL;
     }
+    if (p->timeout_ms > 0) {
+        dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: timeout_ms > 0 unsupported on Windows");
+        return NULL;
+    }
     DagState st;
     if (!dag_parse_plan(p->dag_plan, &st)) {
         dag_fail_stderr(p, 1, "KEEL_HOST_DAG_POOL: failed parsing dag.plan");
@@ -2460,7 +2495,8 @@ static const char *run_dag_pool(Process *p) {
         return "io error";
     }
     int devnull_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (devnull_fd < 0) {
+    if (devnull_fd < 0 || !lift_fd_above_2(&devnull_fd)) {
+        close_fd(&devnull_fd);
         free_exec_candidates(candidates, cand_count);
         dag_state_free(&st);
         return "io error";
@@ -3621,8 +3657,22 @@ int32_t keel_host_os_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
         const char *err_tag = NULL;
         if (src->len == 0 || dst_p->len == 0 || has_nul_str(src) || has_nul_str(dst_p)) {
             err_tag = "io error";
-        } else if (rename(src->data, dst_p->data) != 0) {
-            err_tag = map_os_errno(errno);
+        } else {
+#ifdef _WIN32
+            wchar_t *src_w = to_wide(src->data);
+            wchar_t *dst_w = to_wide(dst_p->data);
+            if (!src_w || !dst_w) {
+                err_tag = "io error";
+            } else if (!MoveFileExW(src_w, dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                err_tag = win_error(GetLastError());
+            }
+            free(src_w);
+            free(dst_w);
+#else
+            if (rename(src->data, dst_p->data) != 0) {
+                err_tag = map_os_errno(errno);
+            }
+#endif
         }
         size_t mark = rt->temp_root_count;
         size_t r_u = keel_gc_root_push(rt, keel_val_unit());
