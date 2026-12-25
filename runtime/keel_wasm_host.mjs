@@ -474,10 +474,10 @@ function invalid(operation) {
   throw new Error("invalid verified IR: " + operation);
 }
 
-class Panic extends Error {
+class Panic {
   constructor(message, at, suppressed = []) {
-    super(message);
     this.k = "failure";
+    this.message = typeof message === "string" ? message : String(message ?? "");
     this.at = at;
     this.suppressed = suppressed;
   }
@@ -2262,7 +2262,12 @@ const OP_ATOMIC_LOAD = 131;
 const OP_ATOMIC_STORE = 132;
 const OP_MUTEX_NEW = 133;
 const OP_MUTEX_WITH_LOCK = 134;
-const CELL_FWD_MODE = new Uint8Array(135);
+const OP_ATOMIC_CAS = 135;
+const OP_DEFER_RUN = 136;
+const OP_ASYNC_SPAWN = 137;
+const OP_ASYNC_SCOPE = 138;
+const OP_COUNT = 139;
+const CELL_FWD_MODE = new Uint8Array(OP_COUNT);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
   OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
@@ -2312,7 +2317,7 @@ function initSyncJitEnv() {
     popList, stringByteView, byteViewAt, countRunes, scalarString,
     stringToBytesFast, bytesToStringFast, freezeByteBuilder, newBuilder,
     newCollection, tableEntries, snapshotTable, list, closure, diagnostic, makePacked, FAST_DEOPT_SENTINEL,
-    yieldTurn, park, Fifo, equalSync,
+    yieldTurn, park, Fifo, equalSync, ok, err,
   };
   return SYNC_JIT_ENV;
 }
@@ -3132,9 +3137,12 @@ class Runtime {
         const isFastC1YJ = parsedParams.length === 1 && parsedParams[0].k === 10 &&
           parsedParams[0].codes.length === 2 && parsedParams[0].codes[0] === 3 && parsedParams[0].codes[1] === 0 &&
           retEnum === null && (fRet === "U" || fRet === "J" || fRet === "S");
+        const isFastJ1J = parsedParams.length === 1 && parsedParams[0].k === 0 && retEnum === null && fRet === "J";
+        const isFastJ2J = parsedParams.length === 2 && parsedParams[0].k === 0 && parsedParams[1].k === 0 &&
+          retEnum === null && fRet === "J";
         fastExec = {
           fn: fFunc, tableIdx: ftIdx, params: parsedParams, ret: fRet, retEnum, mutates: fMut, wasmArity,
-          isFastC1YJ, c1Owner: isFastC1YJ ? parsedParams[0].owner : null,
+          isFastC1YJ, c1Owner: isFastC1YJ ? parsedParams[0].owner : null, isFastJ1J, isFastJ2J,
           argBuf: makePacked(wasmArity, 0), wbItems: [], wbPtr: [], wbIsF64: [], wbAllF64: [],
           wbClasses: [], wbClassPtrs: [], wbClassCodes: [],
           wbSbs: [], wbSbPtrs: [], wbSbInitUsed: [],
@@ -3387,7 +3395,8 @@ class Runtime {
             else if (imm === "load") site.opId = OP_ATOMIC_LOAD;
             else if (imm === "store") site.opId = OP_ATOMIC_STORE;
             else if (imm === "new") site.opId = OP_ATOMIC_NEW;
-            maySuspend = true;
+            else if (imm === "compare_exchange") site.opId = OP_ATOMIC_CAS;
+            else maySuspend = true;
             break;
           case "Cell_get": site.opId = OP_CELL_GET; break;
           case "Cell_set": site.opId = OP_CELL_SET; break;
@@ -3431,6 +3440,18 @@ class Runtime {
           case "Simd_op": site.opId = OP_SIMD_OP; break;
           case "Defer_push":
             site.opId = OP_DEFER_PUSH;
+            maySuspend = true;
+            break;
+          case "Defer_run":
+            site.opId = OP_DEFER_RUN;
+            maySuspend = true;
+            break;
+          case "Async_spawn":
+            site.opId = OP_ASYNC_SPAWN;
+            maySuspend = true;
+            break;
+          case "Async_scope":
+            site.opId = OP_ASYNC_SCOPE;
             maySuspend = true;
             break;
           default:
@@ -3571,7 +3592,17 @@ class Runtime {
         }
         continue;
       }
-      if (s.opId === OP_RECOVER_ENTER || s.opId === OP_DEFER_PUSH) hasRecover = true;
+      if (s.opId === OP_RECOVER_ENTER || s.opId === OP_RECOVER_EXIT ||
+          s.opId === OP_DEFER_PUSH || s.opId === OP_DEFER_RUN) {
+        hasRecover = true;
+        if (s.opId === OP_RECOVER_ENTER && Array.isArray(s.imm)) {
+          if (s.imm[0] >= 0 && s.imm[0] < n) isTarget[s.imm[0]] = 1;
+          if (s.imm[1] >= 0 && s.imm[1] < slotCount) {
+            edgeWritten[s.imm[1]] = 1;
+            cellBad[s.imm[1]] = 1;
+          }
+        }
+      }
       if (s.opId === OP_CELL_NEW) cellCand[s.dst] = 1;
       if (s.opId === OP_LIT && typeof s.aux === "bigint" && !edgeWritten[s.dst]) {
         litDefCount[s.dst]++;
@@ -3662,6 +3693,9 @@ class Runtime {
         opId = OP_LOCAL_CELL_GET;
       } else if (opId === OP_CELL_SET && promoCell[s.a0]) {
         opId = OP_LOCAL_CELL_SET;
+      } else if (opId === OP_RECOVER_ENTER) {
+        a0 = s.imm[0];
+        a1 = s.imm[1];
       } else if (opId === OP_PAYLOAD || opId === OP_TUPLE_GET) {
         a1 = s.imm;
       } else if (opId === OP_TAG_IS) {
@@ -3830,7 +3864,7 @@ class Runtime {
         const p1 = nextLiveSameBlock(pc + 1);
         if (p1 >= n) continue;
         const mode = CELL_FWD_MODE[rawOp[p1]];
-        if (mode === 0) continue;
+        if (!mode) continue;
         const cell = rawA[pc];
         if (mode === 1) {
           if (rawA[p1] === tmp) { rawA[p1] = cell; dead[pc] = 1; }
@@ -3899,6 +3933,8 @@ class Runtime {
       } else if (op === OP_TERM_SWITCH) {
         d = resolveT(d);
         for (let ci = 0; ci < ax.length; ci += 3) ax[ci + 2] = resolveT(ax[ci + 2]);
+      } else if (op === OP_RECOVER_ENTER) {
+        a = pcMap[a];
       }
       if (op === OP_FIELD_GET) { b = -1; ax = null; }
       const p = idx * 4;
@@ -3940,6 +3976,8 @@ class Runtime {
             const cs = auxArr[tq];
             for (let ci = 0; ci < cs.length; ci += 3) tgts.add(cs[ci + 2]);
             tgts.add(td);
+          } else if (top === OP_RECOVER_ENTER) {
+            tgts.add(code[tp + 2]);
           }
         }
         chanAwait = new Uint8Array(code.length >> 2);
@@ -4108,6 +4146,8 @@ class Runtime {
 
   tryCallFast(fe, args, depth) {
     if (this.fastActive) return FAST_DEOPT_SENTINEL;
+    if (fe.isFastJ1J) return this.callFastJ1J(fe, args[0], depth);
+    if (fe.isFastJ2J) return this.callFastJ2J(fe, args[0], args[1], depth);
     // Monomorphic fast path for 1-arg C|Owner|YJ (e.g. skip_ws, parse_int_val, parse_str).
     if (fe.isFastC1YJ && this.fastReady && this.fastBuf === this.memory.buffer && this.fastBase + 65600 <= this.fastEnd) {
       const a0 = args[0];
@@ -4784,6 +4824,52 @@ class Runtime {
     return decodeWasmUtf8(this.fastU8, sPtr, sLen);
   }
 
+  callFastJ1J(fe, a0, depth) {
+    if (this.fastActive || typeof a0 !== "bigint") return FAST_DEOPT_SENTINEL;
+    if (this.fastBase > 180 * 1024 * 1024) this.compactFastArena();
+    if (!this.fastReady || this.fastBuf !== this.memory.buffer || this.fastBase + 65600 > this.fastEnd) {
+      if (!this.ensureFastMem(65600)) return FAST_DEOPT_SENTINEL;
+    }
+    const fcur = (this.fastBase + 7) & ~7;
+    this.fastI32[7] = 0;
+    this.fastActive = true;
+    let raw;
+    try {
+      raw = fe.fn(a0, depth, fcur, this.fastEnd);
+    } finally {
+      this.fastActive = false;
+    }
+    if (this.fastBuf !== this.memory.buffer) this.refreshFastViews();
+    if (this.fastI32[7] !== 0) {
+      this.fastI32[7] = 0;
+      return FAST_DEOPT_SENTINEL;
+    }
+    return raw;
+  }
+
+  callFastJ2J(fe, a0, a1, depth) {
+    if (this.fastActive || typeof a0 !== "bigint" || typeof a1 !== "bigint") return FAST_DEOPT_SENTINEL;
+    if (this.fastBase > 180 * 1024 * 1024) this.compactFastArena();
+    if (!this.fastReady || this.fastBuf !== this.memory.buffer || this.fastBase + 65600 > this.fastEnd) {
+      if (!this.ensureFastMem(65600)) return FAST_DEOPT_SENTINEL;
+    }
+    const fcur = (this.fastBase + 7) & ~7;
+    this.fastI32[7] = 0;
+    this.fastActive = true;
+    let raw;
+    try {
+      raw = fe.fn(a0, a1, depth, fcur, this.fastEnd);
+    } finally {
+      this.fastActive = false;
+    }
+    if (this.fastBuf !== this.memory.buffer) this.refreshFastViews();
+    if (this.fastI32[7] !== 0) {
+      this.fastI32[7] = 0;
+      return FAST_DEOPT_SENTINEL;
+    }
+    return raw;
+  }
+
   tryCallFastFromSlots(fe, slots, sargs, offset, nargs, depth) {
     let fastArgs = this.fastSlotArgs;
     if (!fastArgs || fastArgs.length < nargs) {
@@ -5052,6 +5138,21 @@ class Runtime {
       case OP_REF_EQ: return a === b;
       case OP_PANIC: throw new Panic(a, at);
       case OP_TRACE: this.trace.push(a); return unit;
+      case OP_ATOMIC_NEW: return { k: "atomic", value: a };
+      case OP_ATOMIC_LOAD: return a.value;
+      case OP_ATOMIC_STORE: a.value = b; return unit;
+      case OP_ATOMIC_FETCH_ADD: {
+        const old = a.value, r = old + b;
+        if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", at);
+        a.value = r;
+        return old;
+      }
+      case OP_ATOMIC_CAS: {
+        const old = a.value;
+        if (old !== b) return err(old);
+        a.value = slots[site.a2];
+        return ok(old);
+      }
       case OP_SIMD_OP: {
         const sargs = site.args, args = new Array(n);
         for (let i = 0; i < n; i++) args[i] = slots[sargs[i]];
@@ -5118,7 +5219,8 @@ class Runtime {
     if (!validTarget(fn.vmEntry)) { fn._jit = null; return null; }
     targets.add(fn.vmEntry);
     let needsDispatch = fn.vmEntry !== 0;
-    const hasRecoverOrDefer = (op) => op === OP_RECOVER_ENTER || op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH;
+    const hasRecoverOrDefer = (op) =>
+      op === OP_RECOVER_ENTER || op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH || op === OP_DEFER_RUN;
     for (let p = 0; p < len; p += 4) {
       const op = code[p], d = code[p + 1], a1 = code[p + 3], q = p >> 2;
       if (hasRecoverOrDefer(op)) { fn._jit = null; return null; }
@@ -5223,6 +5325,11 @@ class Runtime {
         case OP_LOCAL_CELL_SET: body.push(`${R(a0)}=${R(a1)};${R(d)}=E.unit;`); break;
         case OP_GUARD_GET: body.push(`${R(d)}=${R(a0)}.mutex.value;`); break;
         case OP_GUARD_SET: body.push(`${R(a0)}.mutex.value=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_ATOMIC_NEW: body.push(`${R(d)}={k:"atomic",value:${R(a0)}};`); break;
+        case OP_ATOMIC_LOAD: body.push(`${R(d)}=${R(a0)}.value;`); break;
+        case OP_ATOMIC_STORE: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
+        case OP_ATOMIC_FETCH_ADD: body.push(`{const va=${R(a0)},old=va.value,r=old+${R(a1)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);va.value=r;${R(d)}=old;}`); break;
+        case OP_ATOMIC_CAS: body.push(`{const va=${R(a0)},old=va.value;if(old!==${R(a1)})${R(d)}=E.err(old);else{va.value=${R(sites[q].a2)};${R(d)}=E.ok(old);}}`); break;
         case OP_LOCAL_CELL_ADD_K: body.push(`{const r=${R(a0)}+${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(a0)}=r;${R(d)}=E.unit;}`); break;
         case OP_PAYLOAD_0: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a0;}`); break;
         case OP_PAYLOAD_1: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a1;}`); break;
@@ -5276,9 +5383,15 @@ class Runtime {
         case OP_FIELD_GET: decls.push(`let _sc${q}=null,_si${q}=0;`); body.push(`{const va=${R(a0)};if(va.schema===_sc${q}&&_sc${q}!==null)${R(d)}=va.vals[_si${q}];else{const st=sites[${q}],v=(va.k==="class"||va.k==="record")?va:E.contents(va);if(v.k==="class"||v.k==="record"){const ix=v.schema.indexMap.get(st.imm);if(va===v){_sc${q}=v.schema;_si${q}=ix;}${R(d)}=v.vals[ix];}else ${R(d)}=E.fieldOther(st.at,v,st.imm);}}`); break;
         case OP_FIELD_SET: decls.push(`let _fc${q}=null,_fi${q}=0;`); body.push(`{const va=${R(a0)},vb=${R(a1)};if(va.k==="class"){if(va.schema!==_fc${q}){_fi${q}=va.schema.indexMap.get(sites[${q}].imm);_fc${q}=va.schema;}va.vals[_fi${q}]=vb;}else{const rec=E.contents(va),ix=rec.schema.indexMap.get(sites[${q}].imm),vs=rec.vals.slice();vs[ix]=vb;va.value={k:rec.k,owner:rec.owner,schema:rec.schema,vals:vs};}${R(d)}=E.unit;}`); break;
         case OP_CALL_DIRECT_FAST: {
-          const site = sites[q], n = site.argc;
+          const site = sites[q], n = site.argc, fe = site.aux.fastExec;
           const argArr = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : "";
-          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;const ca=[${argArr}];try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,ca,${n});}finally{rt.vmSp=sv;}}}`);
+          if (fe.isFastJ1J) {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ1J(cl.fastExec,${R(a0)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)}],1);}finally{rt.vmSp=sv;}}}`);
+          } else if (fe.isFastJ2J) {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ2J(cl.fastExec,${R(a0)},${R(a1)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)},${R(a1)}],2);}finally{rt.vmSp=sv;}}}`);
+          } else {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;const ca=[${argArr}];try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,ca,${n});}finally{rt.vmSp=sv;}}}`);
+          }
           break;
         }
         case OP_CALL_DIRECT_VM: {
@@ -5355,10 +5468,22 @@ class Runtime {
     if (!validTarget(fn.vmEntry)) { fn._asyncJit = null; return null; }
     targets.add(fn.vmEntry);
     let needsDispatch = fn.vmEntry !== 0;
+    let hasGuards = false;
+    const recoverSlots = new Set();
     for (let p = 0; p < len; p += 4) {
-      const op = code[p], d = code[p + 1], a1 = code[p + 3], q = p >> 2;
-      if (op === OP_RECOVER_ENTER || op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH) { fn._asyncJit = null; return null; }
-      if (op === OP_TERM_GOTO) {
+      const op = code[p], d = code[p + 1], a0 = code[p + 2], a1 = code[p + 3], q = p >> 2;
+      if (op === OP_RECOVER_ENTER) {
+        if (!validTarget(a0) || !Number.isInteger(a1) || a1 < 0 || a1 >= slotCount) {
+          fn._asyncJit = null;
+          return null;
+        }
+        targets.add(a0);
+        recoverSlots.add(a1);
+        hasGuards = true;
+        needsDispatch = true;
+      } else if (op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH || op === OP_DEFER_RUN) {
+        hasGuards = true;
+      } else if (op === OP_TERM_GOTO) {
         if (!validTarget(d)) { fn._asyncJit = null; return null; }
         targets.add(d);
         if (d !== p + 4) needsDispatch = true;
@@ -5422,7 +5547,18 @@ class Runtime {
     const decls = [];
     const body = [];
     let inCase = !needsDispatch;
-    if (needsDispatch) body.push(`let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+    if (hasGuards) {
+      body.push(`const _g=[];`);
+      if (recoverSlots.size > 0) {
+        body.push(`let pc=${fn.vmEntry};O:for(;;){try{L:for(;;)switch(pc){`);
+      } else if (needsDispatch) {
+        body.push(`try{let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+      } else {
+        body.push(`try{`);
+      }
+    } else if (needsDispatch) {
+      body.push(`let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+    }
     for (let p = 0; p < len; p += 4) {
       const op = code[p], d = code[p + 1], a0 = code[p + 2], a1 = code[p + 3], q = p >> 2;
       if (needsDispatch && targets.has(p)) {
@@ -5487,8 +5623,17 @@ class Runtime {
         case OP_BIN_LE: body.push(relExpr(q, d, a0, a1, "<=")); break;
         case OP_BIN_GT: body.push(relExpr(q, d, a0, a1, ">")); break;
         case OP_BIN_GE: body.push(relExpr(q, d, a0, a1, ">=")); break;
-        case OP_BIN_EQ: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=_eq;else${emitInstrFallback(q, d)}}`); break;
-        case OP_BIN_NE: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=!_eq;else${emitInstrFallback(q, d)}}`); break;
+        case OP_BIN_EQ: body.push(`{const _va=${R(a0)},_vb=${R(a1)};if(typeof _va!=="object"||typeof _vb!=="object")${R(d)}=_va===_vb;else{const _eq=E.equalSync(_va,_vb);if(_eq!==null)${R(d)}=_eq;else${emitInstrFallback(q, d)}}}`); break;
+        case OP_BIN_NE: body.push(`{const _va=${R(a0)},_vb=${R(a1)};if(typeof _va!=="object"||typeof _vb!=="object")${R(d)}=_va!==_vb;else{const _eq=E.equalSync(_va,_vb);if(_eq!==null)${R(d)}=!_eq;else${emitInstrFallback(q, d)}}}`); break;
+        case OP_UNARY: {
+          const imm = sites[q].imm;
+          if (imm === "!") body.push(`${R(d)}=!${R(a0)};`);
+          else if (imm === "~") body.push(`${R(d)}=~${R(a0)};`);
+          else if (imm === "-") body.push(`{const _ua=${R(a0)};if(typeof _ua==="number")${R(d)}=-_ua;else{if(_ua===E.I64_MIN)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=-_ua;}}`);
+          else body.push(emitInstrFallback(q, d));
+          break;
+        }
+        case OP_PANIC: body.push(`throw new E.Panic(${R(a0)},sites[${q}].at);`); break;
         case OP_INT_WRAP_ADD: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}+${R(a1)});`); break;
         case OP_INT_WRAP_SUB: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${R(a1)});`); break;
         case OP_INT_WRAP_MUL: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${R(a1)});`); break;
@@ -5496,10 +5641,23 @@ class Runtime {
         case OP_INT_WRAP_SUB_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${needBig(q)});`); break;
         case OP_INT_WRAP_MUL_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${needBig(q)});`); break;
         case OP_ASYNC_AWAIT: body.push(`yield E.yieldTurn;${R(d)}=${R(a0)};`); break;
+        case OP_ASYNC_SPAWN: body.push(`${R(d)}=rt.spawnTask(task,sites[${q}].at,${R(a0)});`); break;
+        case OP_ASYNC_SCOPE: body.push(`${R(d)}=yield* rt.execAsyncScope(task,depth,sites[${q}].at,${R(a0)});`); break;
+        case OP_RECOVER_ENTER:
+          decls.push(`const _rh${q}={k:"recover",pc:${a0},slot:${a1}};`);
+          R(a1);
+          body.push(`_g.push(_rh${q});${R(d)}=E.unit;`);
+          break;
+        case OP_RECOVER_EXIT: body.push(`_g.pop();${R(d)}=E.unit;`); break;
+        case OP_DEFER_PUSH: body.push(`_g.push(${R(a0)});${R(d)}=E.unit;`); break;
+        case OP_DEFER_RUN:
+          body.push(`{const _cb=_g.pop();let _cf=_cb._fn;if(_cf===undefined)_cf=_cb._fn=rt.functions.get(_cb.name);rt.scheduler.noImplicitYield++;try{if(_cf&&!_cf.canSuspend){const _sp=rt.vmSp;rt.vmSp=_sp+1;try{rt.callSync(task,null,depth,sites[${q}].at,_cf,_cb.captures,_cb.captures.length);}finally{rt.vmSp=_sp;}}else yield rt.call(task,null,depth,sites[${q}].at,_cb.name,_cb.captures);}finally{rt.scheduler.noImplicitYield--;}${R(d)}=E.unit;}`);
+          break;
         case OP_ATOMIC_FETCH_ADD: body.push(`{const va=${R(a0)},old=va.value,r=old+${R(a1)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);va.value=r;${R(d)}=old;}`); break;
         case OP_ATOMIC_LOAD: body.push(`${R(d)}=${R(a0)}.value;`); break;
         case OP_ATOMIC_STORE: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
         case OP_ATOMIC_NEW: body.push(`${R(d)}={k:"atomic",value:${R(a0)}};`); break;
+        case OP_ATOMIC_CAS: body.push(`{const va=${R(a0)},old=va.value;if(old!==${R(a1)})${R(d)}=E.err(old);else{va.value=${R(sites[q].a2)};${R(d)}=E.ok(old);}}`); break;
         case OP_CHAN_SEND: {
           const fuseAwait = fn.vmChanAwait !== null && fn.vmChanAwait[q] === 1;
           if (fuseAwait) {
@@ -5542,9 +5700,15 @@ class Runtime {
         case OP_FIELD_GET: decls.push(`let _sc${q}=null,_si${q}=0;`); body.push(`{const va=${R(a0)};if(va.schema===_sc${q}&&_sc${q}!==null)${R(d)}=va.vals[_si${q}];else{const st=sites[${q}],v=(va.k==="class"||va.k==="record")?va:E.contents(va);if(v.k==="class"||v.k==="record"){const ix=v.schema.indexMap.get(st.imm);if(va===v){_sc${q}=v.schema;_si${q}=ix;}${R(d)}=v.vals[ix];}else ${R(d)}=E.fieldOther(st.at,v,st.imm);}}`); break;
         case OP_CLOSURE_MAKE: { const site = sites[q], n = site.argc, ca = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : ""; body.push(`${R(d)}=E.closure(sites[${q}].imm,[${ca}]);`); break; }
         case OP_CALL_DIRECT_FAST: {
-          const site = sites[q], n = site.argc;
+          const site = sites[q], n = site.argc, fe = site.aux.fastExec;
           const argArr = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : "";
-          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=rt.callSync(task,null,nd,sites[${q}].at,cl,[${argArr}],${n});}finally{rt.vmSp=_sp;}}}`);
+          if (fe.isFastJ1J) {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ1J(cl.fastExec,${R(a0)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=rt.callSync(task,null,nd,sites[${q}].at,cl,[${R(a0)}],1);}finally{rt.vmSp=_sp;}}}`);
+          } else if (fe.isFastJ2J) {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ2J(cl.fastExec,${R(a0)},${R(a1)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=rt.callSync(task,null,nd,sites[${q}].at,cl,[${R(a0)},${R(a1)}],2);}finally{rt.vmSp=_sp;}}}`);
+          } else {
+            body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{${R(d)}=rt.callSync(task,null,nd,sites[${q}].at,cl,[${argArr}],${n});}finally{rt.vmSp=_sp;}}}`);
+          }
           break;
         }
         case OP_CALL_DIRECT_VM: {
@@ -5559,7 +5723,19 @@ class Runtime {
           break;
       }
     }
-    if (needsDispatch) body.push(`}`);
+    if (needsDispatch) body.push(`default:throw new Error("invalid compiled VM program counter");}`);
+    if (hasGuards) {
+      let recBranch = "";
+      if (recoverSlots.size > 0) {
+        const rSlots = Array.from(recoverSlots);
+        const assignRec = rSlots.length === 1
+          ? `${R(rSlots[0])}=_fail;`
+          : rSlots.map((s, idx) => `${idx === 0 ? "if" : "else if"}(_gi.slot===${s})${R(s)}=_fail;`).join("");
+        recBranch = `if(_gi.k==="recover"){${assignRec}pc=_gi.pc;_fail=null;continue O;}`;
+      }
+      const closeOuter = recoverSlots.size > 0 ? "}" : "";
+      body.push(`}catch(_e){if(!(_e instanceof E.Panic))throw _e;let _fail=_e;while(_g.length>0){const _gi=_g.pop();${recBranch}let _cf=_gi._fn;if(_cf===undefined)_cf=_gi._fn=rt.functions.get(_gi.name);rt.scheduler.noImplicitYield++;try{if(_cf&&!_cf.canSuspend){const _sp=rt.vmSp;rt.vmSp=_sp+1;try{rt.callSync(task,null,depth,_fail.at,_cf,_gi.captures,_gi.captures.length);}finally{rt.vmSp=_sp;}}else yield rt.call(task,null,depth,_fail.at,_gi.name,_gi.captures);}catch(_ce){if(!(_ce instanceof E.Panic))throw _ce;_fail=new E.Panic(_fail.message,_fail.at,_fail.suppressed.concat([[_ce.message,_ce.at]],_ce.suppressed));}finally{rt.scheduler.noImplicitYield--;}}throw _fail;}${closeOuter}`);
+    }
     const paramNames = params.map(ps => `r${ps}`);
     const localNames = [];
     for (const s of usedSlots) {
@@ -6066,9 +6242,13 @@ class Runtime {
                 const callee = site.aux;
                 const fe = callee.fastExec;
                 if (maxDepth > 260 && nextDepth < 256) {
-                  const fastRes = fe.isFastC1YJ
-                    ? this.callFastC1YJ(fe, slots[a0], nextDepth)
-                    : this.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
+                  const fastRes = fe.isFastJ1J
+                    ? this.callFastJ1J(fe, slots[a0], nextDepth)
+                    : fe.isFastJ2J
+                      ? this.callFastJ2J(fe, slots[a0], slots[a1], nextDepth)
+                      : fe.isFastC1YJ
+                        ? this.callFastC1YJ(fe, slots[a0], nextDepth)
+                        : this.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
                   if (fastRes !== FAST_DEOPT_SENTINEL) {
                     slots[d] = fastRes;
                     continue;
@@ -6180,6 +6360,22 @@ class Runtime {
                 cur.guards.pop();
                 slots[d] = unit;
                 continue;
+              case OP_ATOMIC_NEW: slots[d] = { k: "atomic", value: slots[a0] }; continue;
+              case OP_ATOMIC_LOAD: slots[d] = slots[a0].value; continue;
+              case OP_ATOMIC_STORE: slots[a0].value = slots[a1]; slots[d] = unit; continue;
+              case OP_ATOMIC_FETCH_ADD: {
+                const va = slots[a0], old = va.value, r = old + slots[a1];
+                if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", sites[p >> 2].at);
+                va.value = r;
+                slots[d] = old;
+                continue;
+              }
+              case OP_ATOMIC_CAS: {
+                const va = slots[a0], old = va.value;
+                if (old !== slots[a1]) slots[d] = err(old);
+                else { va.value = slots[sites[p >> 2].a2]; slots[d] = ok(old); }
+                continue;
+              }
               default:
                 cur.pc = pc;
                 this.vmSp = sp + 1;
@@ -6463,6 +6659,18 @@ class Runtime {
             case OP_ATOMIC_LOAD: slots[d] = slots[a0].value; continue;
             case OP_ATOMIC_STORE: slots[a0].value = slots[a1]; slots[d] = unit; continue;
             case OP_ATOMIC_NEW: slots[d] = { k: "atomic", value: slots[a0] }; continue;
+            case OP_ATOMIC_CAS: {
+              const va = slots[a0], old = va.value;
+              if (old !== slots[a1]) slots[d] = err(old);
+              else { va.value = slots[sites[p >> 2].a2]; slots[d] = ok(old); }
+              continue;
+            }
+            case OP_ASYNC_SPAWN:
+              slots[d] = this.spawnTask(task, sites[p >> 2].at, slots[a0]);
+              continue;
+            case OP_ASYNC_SCOPE:
+              slots[d] = yield* this.execAsyncScope(task, depth, sites[p >> 2].at, slots[a0]);
+              continue;
             case OP_CHAN_SEND: {
               const va = slots[a0];
               if (va.closed) throw new Panic("send on closed channel", sites[p >> 2].at);
@@ -6615,7 +6823,12 @@ class Runtime {
               if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
               const callee = site.aux;
               if (maxDepth > 260 && nextDepth < 256) {
-                const fastRes = this.tryCallFastFromSlots(callee.fastExec, slots, site.args, 0, site.argc, nextDepth);
+                const fe = callee.fastExec;
+                const fastRes = fe.isFastJ1J
+                  ? this.callFastJ1J(fe, slots[a0], nextDepth)
+                  : fe.isFastJ2J
+                    ? this.callFastJ2J(fe, slots[a0], slots[a1], nextDepth)
+                    : this.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
                 if (fastRes !== FAST_DEOPT_SENTINEL) { slots[d] = fastRes; continue; }
               }
               const sargs = site.args, cargs = new Array(site.argc);
@@ -6635,6 +6848,17 @@ class Runtime {
             case OP_RECOVER_ENTER: guards.push({ handler: aux[p >> 2].imm }); slots[d] = unit; continue;
             case OP_RECOVER_EXIT: guards.pop(); slots[d] = unit; continue;
             case OP_DEFER_PUSH: guards.push({ cleanup: slots[a0] }); slots[d] = unit; continue;
+            case OP_DEFER_RUN: {
+              const cb = guards.pop().cleanup;
+              this.scheduler.noImplicitYield++;
+              try {
+                yield this.call(task, null, depth, sites[p >> 2].at, cb.name, cb.captures);
+              } finally {
+                this.scheduler.noImplicitYield--;
+              }
+              slots[d] = unit;
+              continue;
+            }
             default: {
               const site = sites[p >> 2];
               const sargs = site.args, n = site.argc, callArgs = new Array(n);
@@ -7016,6 +7240,21 @@ class Runtime {
       case OP_RECOVER_ENTER: frame.guards.push({ handler: site.imm }); return unit;
       case OP_RECOVER_EXIT: frame.guards.pop(); return unit;
       case OP_DEFER_PUSH: frame.guards.push({ cleanup: a }); return unit;
+      case OP_ATOMIC_NEW: return { k: "atomic", value: a };
+      case OP_ATOMIC_LOAD: return a.value;
+      case OP_ATOMIC_STORE: a.value = b; return unit;
+      case OP_ATOMIC_FETCH_ADD: {
+        const old = a.value, r = old + b;
+        if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", at);
+        a.value = r;
+        return old;
+      }
+      case OP_ATOMIC_CAS: {
+        const old = a.value;
+        if (old !== b) return err(old);
+        a.value = c;
+        return ok(old);
+      }
       case OP_SIMD_OP: {
         const args = new Array(n);
         for (let i = 0; i < n; i++) args[i] = slots[i < 8 ? scratch[i] : sargs[i]];
@@ -7074,6 +7313,88 @@ class Runtime {
     }
   }
 
+  spawnTask(parentTask, at, cb) {
+    const child = this.scheduler.launch(parentTask.scope, childTask => {
+      let fn = cb._fn;
+      if (fn === undefined) fn = cb._fn = this.functions.get(cb.name);
+      const caps = cb.captures;
+      if (fn && fn.canSuspend && 1 <= this.maxDepth && caps.length === fn.params.length && process.env.KEEL_WASM_NO_JIT !== "1") {
+        if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
+        if (fn.terms !== null) {
+          let aj = fn._asyncJit;
+          if (aj === undefined) {
+            const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
+          }
+          if (aj) {
+            if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+              (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
+            }
+            const n = caps.length;
+            if (n === 0) return aj(this, childTask, 1);
+            if (n === 1) return aj(this, childTask, 1, caps[0]);
+            if (n === 2) return aj(this, childTask, 1, caps[0], caps[1]);
+            if (n === 3) return aj(this, childTask, 1, caps[0], caps[1], caps[2]);
+            if (n === 4) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3]);
+            if (n === 5) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4]);
+            if (n === 6) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5]);
+            if (n === 7) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6]);
+            if (n === 8) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6], caps[7]);
+            return aj(this, childTask, 1, ...caps);
+          }
+        }
+      }
+      return this.call(childTask, null, 1, at, cb.name, caps);
+    });
+    parentTask.scope.push(child);
+    return child;
+  }
+
+  execAsyncScope(task, depth, at, cb) {
+    const nextDepth = depth + 1;
+    return scope(at, task, children => {
+      let fn = cb._fn;
+      if (fn === undefined) fn = cb._fn = this.functions.get(cb.name);
+      if (!fn) return this.call(task, null, nextDepth, at, cb.name, cb.captures);
+      const caps = cb.captures;
+      const capLen = caps.length;
+      const hasScopeArg = fn.params.length !== capLen;
+      const scopeObj = hasScopeArg ? { k: "scope", children } : undefined;
+      const total = hasScopeArg ? capLen + 1 : capLen;
+      if (fn.canSuspend && nextDepth < 128 && nextDepth <= this.maxDepth && total === fn.params.length && process.env.KEEL_WASM_NO_JIT !== "1") {
+        if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
+        if (fn.terms !== null) {
+          let aj = fn._asyncJit;
+          if (aj === undefined) {
+            const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
+          }
+          if (aj) {
+            if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+              (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
+            }
+            if (!hasScopeArg) {
+              if (capLen === 0) return aj(this, task, nextDepth);
+              if (capLen === 1) return aj(this, task, nextDepth, caps[0]);
+              if (capLen === 2) return aj(this, task, nextDepth, caps[0], caps[1]);
+              if (capLen === 3) return aj(this, task, nextDepth, caps[0], caps[1], caps[2]);
+              if (capLen === 4) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], caps[3]);
+              return aj(this, task, nextDepth, ...caps);
+            }
+            if (capLen === 0) return aj(this, task, nextDepth, scopeObj);
+            if (capLen === 1) return aj(this, task, nextDepth, caps[0], scopeObj);
+            if (capLen === 2) return aj(this, task, nextDepth, caps[0], caps[1], scopeObj);
+            if (capLen === 3) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], scopeObj);
+            if (capLen === 4) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], caps[3], scopeObj);
+            return aj(this, task, nextDepth, ...caps, scopeObj);
+          }
+        }
+      }
+      const cargs = hasScopeArg ? caps.concat([scopeObj]) : caps;
+      return this.call(task, null, nextDepth, at, cb.name, cargs);
+    });
+  }
+
   *call(task, budget, depth, at, name, args) {
     if (depth > (budget ? 64 : this.maxDepth)) {
       if (budget) diagnostic("E_CTFE", "constant evaluation call depth budget exceeded", "initializer", at);
@@ -7099,7 +7420,7 @@ class Runtime {
           let aj = fn._asyncJit;
           if (aj === undefined) {
             const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
-            if (cnt >= 2) aj = this.compileAsyncVmFn(fn);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
           }
           if (aj && args.length === fn.params.length) {
             if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
