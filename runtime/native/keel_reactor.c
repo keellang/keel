@@ -780,47 +780,48 @@ static bool reactor_update_interest(KeelReactor *r, uint32_t slot_idx) {
     if (want == cur) return true;
 
 #if defined(KEEL_REACTOR_KQUEUE)
+    /* Persistent edge-triggered (EV_CLEAR) lazy registration: register each
+       needed filter once on first wait, never EV_DELETE until close. */
     struct kevent changes[2];
     int n = 0;
+    uint8_t added = 0;
     if ((want & KEEL_NET_EV_READ) && !(cur & KEEL_NET_EV_READ)) {
-        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0,
+        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0,
                (void *)(uintptr_t)slot_idx);
-    } else if (!(want & KEEL_NET_EV_READ) && (cur & KEEL_NET_EV_READ)) {
-        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        added |= KEEL_NET_EV_READ;
     }
     if ((want & KEEL_NET_EV_WRITE) && !(cur & KEEL_NET_EV_WRITE)) {
-        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0,
+        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0,
                (void *)(uintptr_t)slot_idx);
-    } else if (!(want & KEEL_NET_EV_WRITE) && (cur & KEEL_NET_EV_WRITE)) {
-        EV_SET(&changes[n++], (uintptr_t)s->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        added |= KEEL_NET_EV_WRITE;
     }
     if (n > 0) {
         struct timespec zero = { 0, 0 };
         if (kevent(r->backend_fd, changes, n, NULL, 0, &zero) < 0) {
             return false;
         }
+        s->armed_mask = (uint8_t)(cur | added | KEEL_NET_EV_REGISTERED);
     }
-    s->armed_mask = want;
     return true;
 #elif defined(KEEL_REACTOR_EPOLL)
-    bool reg = (s->armed_mask & KEEL_NET_EV_REGISTERED) != 0;
-    if (want == 0) {
-        if (reg) {
-            (void)epoll_ctl(r->backend_fd, EPOLL_CTL_DEL, s->fd, NULL);
-        }
-        s->armed_mask = 0;
+    /* Persistent edge-triggered (EPOLLET) lazy registration: register once on
+       first wait (EAGAIN/EINPROGRESS), keep registered until close. Safe because
+       try_*_now() only returns 0 (parks) on EAGAIN/EWOULDBLOCK/EINPROGRESS, and
+       woken tasks always retry try_*_now() before re-parking. */
+    if (want == 0 || (s->armed_mask & KEEL_NET_EV_REGISTERED) != 0) {
         return true;
     }
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
-    if (want & KEEL_NET_EV_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
-    if (want & KEEL_NET_EV_WRITE) ev.events |= EPOLLOUT;
+    ev.events = (s->kind == KEEL_NET_LISTENER)
+                    ? (EPOLLIN | EPOLLRDHUP | EPOLLET)
+                    : (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
     ev.data.u32 = slot_idx;
-    int op = reg ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
-    if (epoll_ctl(r->backend_fd, op, s->fd, &ev) != 0) {
+    if (epoll_ctl(r->backend_fd, EPOLL_CTL_ADD, s->fd, &ev) != 0) {
         return false;
     }
-    s->armed_mask = (uint8_t)(want | KEEL_NET_EV_REGISTERED);
+    s->armed_mask = (uint8_t)(KEEL_NET_EV_REGISTERED | KEEL_NET_EV_READ |
+                              ((s->kind == KEEL_NET_LISTENER) ? 0u : KEEL_NET_EV_WRITE));
     return true;
 #else
     s->armed_mask = want;
@@ -1004,7 +1005,9 @@ void keel_reactor_unlink_waiter(KeelWaitToken *tok) {
             } else {
                 net_list_unlink(&s->write_head, &s->write_tail, tok->node);
             }
+#if !defined(KEEL_REACTOR_EPOLL) && !defined(KEEL_REACTOR_KQUEUE)
             reactor_update_interest(r, sidx);
+#endif
         }
         free(tok->node);
         tok->node = NULL;
