@@ -17,19 +17,33 @@ pub const kind_i64x2: Int = 19
 pub const kind_f64x2: Int = 20
 
 pub fn is_simd_unbox_ty(t: ir.IrTy) -> Bool / {} =
-  t == ir.IrTy.TI64x2 || t == ir.IrTy.TF64x2
+  t == ir.IrTy.TU8x16 || t == ir.IrTy.TI64x2 || t == ir.IrTy.TF64x2
 
 pub fn is_pure_simd_op(op: String) -> Bool / {} =
+  op != "u8x16.load_bytes" && op != "u8x16.load_slice" &&
   op != "i64x2.load_bytes" && op != "f64x2.load_bytes" &&
   op != "i64x2.load_slice" && op != "f64x2.load_slice"
 
 pub fn simd_op_can_deopt(op: String) -> Bool / {} =
-  op == "i64x2.load_bytes" || op == "f64x2.load_bytes"
+  op == "u8x16.load_bytes" || op == "i64x2.load_bytes" || op == "f64x2.load_bytes"
 
 pub fn check_simd_op(op: String, arg_kinds: List[Int], pass: Int) -> Option[Int] / {} {
   let n = arg_kinds.len
   let chk: fn(Int, Int) -> Bool / {} = (i, want) =>
     if pass == 0 { true } else { i < n && arg_kinds[i] == want }
+
+  if op == "u8x16.splat" {
+    return if n == 1 && chk(0, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "u8x16.load_bytes" {
+    return if n == 2 && chk(0, kind_bytes) && chk(1, 0) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "u8x16.sat_add" {
+    return if n == 2 && chk(0, kind_i64x2) && chk(1, kind_i64x2) { .Some(kind_i64x2) } else { .None }
+  }
+  if op == "u8x16.sum_u64" {
+    return if n == 1 && chk(0, kind_i64x2) { .Some(kind_scalar) } else { .None }
+  }
 
   if op == "i64x2.from_lanes" {
     return if n == 2 && chk(0, 0) && chk(1, 0) { .Some(kind_i64x2) } else { .None }
@@ -207,6 +221,73 @@ pub fn emit_simd_op(
   get_bytes: fn(Int) -> (Int, Int) / {},
   get_vec: fn(Int) -> (Int, Int) / {}
 ) -> Unit / Mut {
+  if op == "u8x16.splat" {
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[0])
+    out.push(.I64Const(255)); out.push(.I64And)
+    out.push(.I64Const(0x0101_0101_0101_0101)); out.push(.I64Mul)
+    out.push(.LocalTee(dlo)); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "u8x16.load_bytes" {
+    let (ploc, lloc) = get_bytes(args[0])
+    let (dlo, dhi) = get_vec(dst)
+    load_scalar(args[1]); out.push(.LocalSet(tmp_j1))
+    emit_load16_guard(out, tmp_j1, lloc, rvt)
+    out.push(.LocalGet(ploc))
+    out.push(.LocalGet(tmp_j1)); out.push(.I32WrapI64); out.push(.I32Add)
+    out.push(.LocalTee(tmp_i1))
+    out.push(.I64Load(w.MemArg(0, 0))); out.push(.LocalSet(dlo))
+    out.push(.LocalGet(tmp_i1)); out.push(.I64Load(w.MemArg(0, 8))); out.push(.LocalSet(dhi))
+    return unit
+  }
+  if op == "u8x16.sat_add" {
+    let (alo, ahi) = get_vec(args[0])
+    let (blo, bhi) = get_vec(args[1])
+    let (dlo, dhi) = get_vec(dst)
+    let lo_mask: Int = 0x7f7f_7f7f_7f7f_7f7f
+    let hi_mask: Int = -9187201950435737472 // 0x8080_8080_8080_8080
+    let emit_lane: fn(Int, Int, Int) -> Unit / Mut = (a, b, d) => {
+      // s = (a & 0x7f7f..) + (b & 0x7f7f..); t = (a ^ b) & 0x8080..
+      out.push(.LocalGet(a)); out.push(.I64Const(lo_mask)); out.push(.I64And)
+      out.push(.LocalGet(b)); out.push(.I64Const(lo_mask)); out.push(.I64And)
+      out.push(.I64Add); out.push(.LocalSet(tmp_j1))
+      // carry_hi = (((s & hi_mask) & t) | (a & b & hi_mask))
+      out.push(.LocalGet(tmp_j1)); out.push(.I64Const(hi_mask)); out.push(.I64And)
+      out.push(.LocalGet(a)); out.push(.LocalGet(b)); out.push(.I64Xor); out.push(.I64Const(hi_mask)); out.push(.I64And)
+      out.push(.I64And)
+      out.push(.LocalGet(a)); out.push(.LocalGet(b)); out.push(.I64And); out.push(.I64Const(hi_mask)); out.push(.I64And)
+      out.push(.I64Or)
+      // sat_mask = (carry_hi >> 7) * 255
+      out.push(.I64Const(7)); out.push(.I64ShrU); out.push(.I64Const(255)); out.push(.I64Mul)
+      // (s ^ ((a ^ b) & hi_mask)) | sat_mask
+      out.push(.LocalGet(tmp_j1))
+      out.push(.LocalGet(a)); out.push(.LocalGet(b)); out.push(.I64Xor); out.push(.I64Const(hi_mask)); out.push(.I64And)
+      out.push(.I64Xor)
+      out.push(.I64Or)
+      out.push(.LocalSet(d))
+    }
+    emit_lane(alo, blo, dlo)
+    emit_lane(ahi, bhi, dhi)
+    return unit
+  }
+  if op == "u8x16.sum_u64" {
+    let (alo, ahi) = get_vec(args[0])
+    let m16: Int = 0x00ff_00ff_00ff_00ff
+    let mul16: Int = 0x0001_0001_0001_0001
+    // Four lane-masked sums (max 4*255 = 1020 per 16-bit lane, no carry!) -> multiply -> >> 48
+    out.push(.LocalGet(alo)); out.push(.I64Const(m16)); out.push(.I64And)
+    out.push(.LocalGet(alo)); out.push(.I64Const(8)); out.push(.I64ShrU); out.push(.I64Const(m16)); out.push(.I64And)
+    out.push(.I64Add)
+    out.push(.LocalGet(ahi)); out.push(.I64Const(m16)); out.push(.I64And)
+    out.push(.I64Add)
+    out.push(.LocalGet(ahi)); out.push(.I64Const(8)); out.push(.I64ShrU); out.push(.I64Const(m16)); out.push(.I64And)
+    out.push(.I64Add)
+    out.push(.I64Const(mul16)); out.push(.I64Mul)
+    out.push(.I64Const(48)); out.push(.I64ShrU)
+    store_scalar(dst)
+    return unit
+  }
   if op == "i64x2.from_lanes" || op == "f64x2.from_lanes" {
     let (dlo, dhi) = get_vec(dst)
     load_scalar(args[0]); out.push(.LocalSet(dlo))
