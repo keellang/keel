@@ -123,7 +123,9 @@ Qed.
 Lemma max_list_ge (xs : list nat) (x : nat) : In x xs -> x <= max_list xs.
 Proof.
   induction xs as [|y ys IH]; simpl; intros Hin; [contradiction|].
-  destruct Hin as [<- | Hrest]; [lia | specialize (IH Hrest); lia].
+  destruct (Nat.leb y (max_list ys)) eqn:Hle;
+    [apply Nat.leb_le in Hle | apply Nat.leb_gt in Hle];
+    destruct Hin as [<- | Hrest]; [lia | specialize (IH Hrest); lia | lia | specialize (IH Hrest); lia].
 Qed.
 
 Lemma slot_in_def_lt_slot_count (f : ir_func) (v : value_id) :
@@ -266,39 +268,39 @@ Proof.
   - contradiction.
 Qed.
 
-Lemma step_instr_full_proj fns eparams defs scoped_ids unlock_map code d st gs tgs lks :
+Lemma step_instr_full_with_proj susp_sites fn_nm fns eparams defs scoped_ids unlock_map code d st gs tgs lks :
   let '(d1, st1, gs1, _, _) :=
-    fold_left (step_instr_full fns eparams defs scoped_ids unlock_map) code (d, st, gs, tgs, lks) in
+    fold_left (step_instr_full_with susp_sites fn_nm fns eparams defs scoped_ids unlock_map) code (d, st, gs, tgs, lks) in
   (d1, st1, gs1) =
-    fold_left (step_instr_state fns eparams defs scoped_ids) code (d, st, gs).
+    fold_left (step_instr_state_with susp_sites fn_nm fns eparams defs scoped_ids) code (d, st, gs).
 Proof.
   revert d st gs tgs lks.
   induction code as [|hd tl IH]; intros d st gs tgs lks; [reflexivity|].
   change (let '(d1, st1, gs1, _, _) :=
-            fold_left (step_instr_full fns eparams defs scoped_ids unlock_map) tl
-                      (step_instr_full fns eparams defs scoped_ids unlock_map (d, st, gs, tgs, lks) hd) in
+            fold_left (step_instr_full_with susp_sites fn_nm fns eparams defs scoped_ids unlock_map) tl
+                      (step_instr_full_with susp_sites fn_nm fns eparams defs scoped_ids unlock_map (d, st, gs, tgs, lks) hd) in
           (d1, st1, gs1) =
-            fold_left (step_instr_state fns eparams defs scoped_ids) tl
-                      (step_instr_state fns eparams defs scoped_ids (d, st, gs) hd)).
-  unfold step_instr_full at 2.
-  destruct (step_instr_state fns eparams defs scoped_ids (d, st, gs) hd) as [[d' st'] gs'].
+            fold_left (step_instr_state_with susp_sites fn_nm fns eparams defs scoped_ids) tl
+                      (step_instr_state_with susp_sites fn_nm fns eparams defs scoped_ids (d, st, gs) hd)).
+  unfold step_instr_full_with at 2.
+  destruct (step_instr_state_with susp_sites fn_nm fns eparams defs scoped_ids (d, st, gs) hd) as [[d' st'] gs'].
   exact (IH d' st' gs' (step_tags tgs hd) (step_locks unlock_map lks hd)).
 Qed.
 
-Lemma check_block_code_full_nth p f defs scoped_ids ev_origins unlock_map
+Lemma check_block_code_full_nth p f defs scoped_ids ev_origins unlock_map susp_sites
     defined stale guards facts locks code res idx i :
-  check_block_code_full p f defs scoped_ids ev_origins unlock_map
+  check_block_code_full p f defs scoped_ids ev_origins unlock_map susp_sites
                         defined stale guards facts locks code = inr res ->
   nth_error code idx = Some i ->
   let '(def_i, stale_i, guards_i, facts_i, locks_i) :=
-    fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
+    fold_left (step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
               (firstn idx code) (defined, stale, guards, facts, locks) in
   exists arg_tys,
     check_operands defs def_i stale_i i.(i_args) = inr arg_tys ∧
     check_instr_effects_and_typing p f ev_origins facts_i i arg_tys = inr tt ∧
-    (instr_may_suspend p.(p_functions) f.(fn_eff_params) defs i = true ->
+    (instr_may_suspend_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs i = true ->
        existsb guard_is_scoped_cleanup (step_guards scoped_ids guards_i i) = false) ∧
-    (instr_may_suspend p.(p_functions) f.(fn_eff_params) defs i = true ->
+    (instr_may_suspend_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs i = true ->
        locks_i = []).
 Proof.
   revert defined stale guards facts locks res idx.
@@ -319,19 +321,19 @@ Proof.
       * intros Hs. rewrite Hs in Hlock. simpl in Hlock.
         apply Nat.eqb_eq in Hlock. apply length_zero_iff_nil in Hlock. exact Hlock.
     + simpl.
-      destruct (step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
-                                (defined, stale, guards, facts, locks) hd)
+      destruct (step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
+                                     (defined, stale, guards, facts, locks) hd)
         as [[[[def1 stale1] guards1] facts1] locks1] eqn:Hst.
       eapply IH; eauto.
 Qed.
 
-Lemma check_block_code_full_end p f defs scoped_ids ev_origins unlock_map
+Lemma check_block_code_full_end p f defs scoped_ids ev_origins unlock_map susp_sites
     defined stale guards facts locks code def_end stale_end guards_end facts_end locks_end :
-  check_block_code_full p f defs scoped_ids ev_origins unlock_map
+  check_block_code_full p f defs scoped_ids ev_origins unlock_map susp_sites
                         defined stale guards facts locks code =
     inr (def_end, stale_end, guards_end, facts_end, locks_end) ->
   (def_end, stale_end, guards_end, facts_end, locks_end) =
-    fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
+    fold_left (step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
               code (defined, stale, guards, facts, locks).
 Proof.
   revert defined stale guards facts locks.
@@ -343,10 +345,17 @@ Proof.
     apply bind_res_inr in H3 as ([] & _ & H4).
     apply bind_res_inr in H4 as ([] & _ & Htl).
     simpl.
-    destruct (step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
-                              (defined, stale, guards, facts, locks) hd)
+    destruct (step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
+                                   (defined, stale, guards, facts, locks) hd)
       as [[[[def1 stale1] guards1] facts1] locks1].
     exact (IH _ _ _ _ _ Htl).
+Qed.
+
+Lemma instr_may_suspend_implies_with susp_sites fn_nm fns eparams defs i :
+  instr_may_suspend fns eparams defs i = true ->
+  instr_may_suspend_with susp_sites fn_nm fns eparams defs i = true.
+Proof.
+  unfold instr_may_suspend_with. intros H. rewrite H. reflexivity.
 Qed.
 
 Lemma in_nth_error {A : Type} (xs : list A) (x : A) :
@@ -362,6 +371,19 @@ Qed.
 (* Theorem 1: FV-4 SSA Well-Typedness, Dominance & Law 1 Return Soundness     *)
 (* -------------------------------------------------------------------------- *)
 
+Lemma ssa_bounds_Z :
+  Z.of_nat max_ssa_slot_count = 1048576%Z ∧
+  Z.of_nat max_block_label = 1000000000%Z.
+Proof.
+  assert (Hp256 : Z.of_nat ssa_p256 = 256%Z)
+    by (unfold ssa_p256; rewrite Nat2Z.inj_mul; reflexivity).
+  assert (Hp4096 : Z.of_nat ssa_p4096 = 4096%Z)
+    by (unfold ssa_p4096; rewrite Nat2Z.inj_mul, Hp256; reflexivity).
+  split.
+  - unfold max_ssa_slot_count. rewrite Nat2Z.inj_mul, Hp256, Hp4096. reflexivity.
+  - unfold max_block_label. rewrite !Nat2Z.inj_mul. reflexivity.
+Qed.
+
 Theorem fv4_ssa_typing_sound (p : ir_program) :
   validate_program p = inr tt ->
   NoDup (map fst p.(p_schemas)) ∧
@@ -373,7 +395,10 @@ Theorem fv4_ssa_typing_sound (p : ir_program) :
      storable_ty f.(fn_ret) = true ∧
      wf_ty_in p.(p_schemas) false f.(fn_ret) = true ∧
      (forall ty, In ty f.(fn_params) -> param_ty ty = true ∧ wf_ty_in p.(p_schemas) true ty = true) ∧
-     (forall v ty, In (v, ty) (func_defs f) -> wf_ty_in p.(p_schemas) true ty = true) ∧
+     (forall v ty, In (v, ty) (func_defs f) -> wf_ty_in p.(p_schemas) true ty = true ∧ v < max_ssa_slot_count) ∧
+     (forall b, In b f.(fn_blocks) -> b.(b_label) < max_block_label) ∧
+     fn_slot_count f <= ssa_dense_limit (length (func_defs f)) ∧
+     fn_slot_count f <= max_ssa_slot_count ∧
      (exists eb, lookup_block f.(fn_entry) f.(fn_blocks) = Some eb ∧
                  length eb.(b_params) = length f.(fn_params)) ∧
      (forall b, In b f.(fn_blocks) ->
@@ -383,6 +408,7 @@ Theorem fv4_ssa_typing_sound (p : ir_program) :
           check_block_code_full p f (func_defs f) (compute_scoped_origins f (func_defs f))
                                 (compute_evidence_origins f)
                                 (compute_unlock_guards p.(p_functions) f)
+                                (compute_witness_suspends p)
                                 bi.(bi_def) bi.(bi_stale) bi.(bi_guards)
                                 bi.(bi_tags) bi.(bi_locks)
                                 b.(b_code) =
@@ -412,17 +438,31 @@ Proof.
     apply bind_res_inr in Vf5 as ([] & _ & Vf6).
     apply bind_res_inr in Vf6 as ([] & _ & Vf7).
     apply bind_res_inr in Vf7 as ([] & _ & Vf8).
+    apply bind_res_inr in Vf8 as ([] & _ & Vf9).
+    apply bind_res_inr in Vf9 as ([] & Hlblrng & Vf10).
+    apply bind_res_inr in Vf10 as ([] & Hidrng & Vf11).
+    apply bind_res_inr in Vf11 as ([] & Hdense & Vf12).
+    apply bind_res_inr in Vf12 as ([] & _ & Vf13).
     destruct (lookup_block f.(fn_entry) f.(fn_blocks)) as [eb|] eqn:Heb; [|discriminate].
-    apply bind_res_inr in Vf8 as ([] & Hep & Hblks).
+    apply bind_res_inr in Vf13 as ([] & Hep & Hblks).
     apply check_cond_inr in Hbdup. apply nodup_nat_NoDup in Hbdup.
     apply check_cond_inr in Hddup. apply nodup_nat_NoDup in Hddup.
     apply check_cond_inr in Hret. apply andb_true_iff in Hret as [Hret_st Hret_wf].
     apply check_cond_inr in Hpars. rewrite forallb_forall in Hpars.
     apply check_cond_inr in Hdefwf. rewrite forallb_forall in Hdefwf.
+    apply check_cond_inr in Hlblrng. rewrite forallb_forall in Hlblrng.
+    apply check_cond_inr in Hidrng. rewrite forallb_forall in Hidrng.
+    apply check_cond_inr in Hdense. apply Nat.leb_le in Hdense.
     apply check_cond_inr in Hep.
     split_conj; try assumption.
     + intros ty Hty. apply andb_true_iff. apply Hpars; exact Hty.
-    + intros v ty Hvt. exact (Hdefwf (v, ty) Hvt).
+    + intros v ty Hvt. split.
+      * exact (Hdefwf (v, ty) Hvt).
+      * apply Nat.ltb_lt. exact (Hidrng (v, ty) Hvt).
+    + intros b Hb. apply Nat.ltb_lt. exact (Hlblrng b Hb).
+    + unfold ssa_dense_limit in Hdense.
+      destruct (Nat.leb (length (func_defs f) * 16 + ssa_p4096) max_ssa_slot_count) eqn:Hle;
+        [apply Nat.leb_le in Hle |]; lia.
     + exists eb. split; [reflexivity|].
       assert (Hlen_aux : forall xs ys, ty_list_eqb xs ys = true -> length xs = length ys).
       { induction xs as [|x r1 IHx]; destruct ys as [|y r2]; simpl; try discriminate; auto.
@@ -431,11 +471,13 @@ Proof.
     + intros b Hb.
       pose proof (check_all_inr _ _ Hblks b Hb) as Hcb.
       unfold check_block in Hcb.
-      destruct (assoc_nat b.(b_label) (compute_incoming p f (func_defs f)
+      destruct (assoc_nat b.(b_label) (compute_incoming_full p.(p_schemas) p.(p_functions)
+                                         (compute_witness_suspends p) f (func_defs f)
                                          (compute_scoped_origins f (func_defs f)))) as [bi|] eqn:Hbi;
         [|discriminate].
       apply bind_res_inr in Hcb as ([[[[def_end stale_end] guards_end] facts_end] locks_end] & Hcode & Hterm).
       exists bi, def_end, stale_end, guards_end, facts_end, locks_end.
+      unfold compute_incoming.
       split_conj; try reflexivity; assumption.
 Qed.
 
@@ -450,13 +492,15 @@ Theorem fv4_inv019_inv036_sound (p : ir_program) :
   (forall cname init_fn, In (cname, init_fn) p.(p_consts) ->
      exists f, In f p.(p_functions) ∧ f.(fn_name) = init_fn ∧
                f.(fn_params) = [] ∧ f.(fn_effects) = []) ∧
-  (* 2. INV-019: Every instruction's intrinsic & substituted direct-call effects lie inside
-        fn_effects; pure / {} functions execute zero IO/Async/Mut ops *)
+  (* 2. INV-019: Every instruction's effective intrinsic & substituted direct-call effects
+        lie inside fn_effects; pure / {} functions execute zero IO/Async/shared-Mut ops
+        (the sole Mut exemption being Wave 6.5 local unaliased TMutList push) *)
   (forall f b idx i,
      In f p.(p_functions) -> In b f.(fn_blocks) -> nth_error b.(b_code) idx = Some i ->
      exists arg_tys,
-       (forall e, In e (intrinsic_op_effects i.(i_op) arg_tys) -> In e f.(fn_effects)) ∧
-       (f.(fn_effects) = [] -> intrinsic_op_effects i.(i_op) arg_tys = []) ∧
+       (forall e, In e (effective_intrinsic_effects f i arg_tys) -> In e f.(fn_effects)) ∧
+       (f.(fn_effects) = [] ->
+          intrinsic_op_effects i.(i_op) arg_tys = [] ∨ skip_local_mut_effect f i arg_tys = true) ∧
        (forall callee_name, i.(i_op) = OpCallDirect callee_name ->
           exists callee bd,
             In callee p.(p_functions) ∧ callee.(fn_name) = callee_name ∧
@@ -467,12 +511,14 @@ Theorem fv4_inv019_inv036_sound (p : ir_program) :
               In e f.(fn_effects))) ∧
   (* 3. Non-vacuous Law 3: Relative to the EXACT deterministic CFG state
         `block_state_before p f b idx`, every operand is defined & non-stale,
-        and no suspending instruction runs while a scoped `defer` cleanup is active *)
+        and no suspending instruction (including suspending witness calls) runs
+        while a scoped `defer` cleanup is active *)
   (forall f b idx i,
      In f p.(p_functions) -> In b f.(fn_blocks) -> nth_error b.(b_code) idx = Some i ->
      let '(def_i, stale_i, guards_i) := block_state_before p f b idx in
      (forall v, In v i.(i_args) -> In v def_i ∧ ~ In v stale_i) ∧
-     (instr_may_suspend p.(p_functions) f.(fn_eff_params) (func_defs f) i = true ->
+     (instr_may_suspend_with (compute_witness_suspends p) f.(fn_name) p.(p_functions)
+                             f.(fn_eff_params) (func_defs f) i = true ->
         existsb guard_is_scoped_cleanup
                 (step_guards (compute_scoped_origins f (func_defs f)) guards_i i) = false)) ∧
   (* 4. INV-036: Non-expanding witness recursion *)
@@ -501,10 +547,11 @@ Proof.
     apply Nat.eqb_eq in He. apply length_zero_iff_nil in He.
     exists f; auto.
   - intros f b idx i Hf Hb Hnth.
-    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & Hblks).
+    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
     destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & _).
-    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
-    destruct (fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) (func_defs f)
+    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+    destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                           p.(p_functions) f.(fn_eff_params) (func_defs f)
                            (compute_scoped_origins f (func_defs f))
                            (compute_unlock_guards p.(p_functions) f))
                         (firstn idx b.(b_code))
@@ -518,8 +565,11 @@ Proof.
     pose proof (eff_subb_In _ _ Heff) as Heff_in.
     exists arg_tys. split_conj.
     + exact Heff_in.
-    + intros Hpure. destruct (intrinsic_op_effects i.(i_op) arg_tys) as [|e rest] eqn:Hie; [reflexivity|].
-      exfalso. pose proof (Heff_in e (or_introl eq_refl)). rewrite Hpure in H. contradiction.
+    + intros Hpure. unfold effective_intrinsic_effects in Heff_in.
+      destruct (skip_local_mut_effect f i arg_tys) eqn:Hskip.
+      * right. reflexivity.
+      * left. destruct (intrinsic_op_effects i.(i_op) arg_tys) as [|e rest] eqn:Hie; [reflexivity|].
+        exfalso. pose proof (Heff_in e (or_introl eq_refl)). rewrite Hpure in H. contradiction.
     + intros callee_name Hcd. rewrite Hcd in Hity2.
       destruct (lookup_func callee_name p.(p_functions)) as [callee|] eqn:Hlk; [|discriminate].
       apply lookup_func_In in Hlk as [Hcin Hcnm].
@@ -529,16 +579,18 @@ Proof.
       exists callee, bd. split_conj; try assumption.
       apply eff_subb_In; exact Hceff.
   - intros f b idx i Hf Hb Hnth.
-    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & Hblks).
+    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
     destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & _).
-    unfold block_state_before. rewrite Hbi.
-    pose proof (step_instr_full_proj p.(p_functions) f.(fn_eff_params) (func_defs f)
-                                     (compute_scoped_origins f (func_defs f))
-                                     (compute_unlock_guards p.(p_functions) f)
-                                     (firstn idx b.(b_code))
-                                     bi.(bi_def) bi.(bi_stale) bi.(bi_guards) bi.(bi_tags) bi.(bi_locks)) as Hproj.
-    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
-    destruct (fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) (func_defs f)
+    unfold block_state_before. unfold compute_incoming in Hbi. rewrite Hbi.
+    pose proof (step_instr_full_with_proj (compute_witness_suspends p) f.(fn_name)
+                                          p.(p_functions) f.(fn_eff_params) (func_defs f)
+                                          (compute_scoped_origins f (func_defs f))
+                                          (compute_unlock_guards p.(p_functions) f)
+                                          (firstn idx b.(b_code))
+                                          bi.(bi_def) bi.(bi_stale) bi.(bi_guards) bi.(bi_tags) bi.(bi_locks)) as Hproj.
+    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+    destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                           p.(p_functions) f.(fn_eff_params) (func_defs f)
                            (compute_scoped_origins f (func_defs f))
                            (compute_unlock_guards p.(p_functions) f))
                         (firstn idx b.(b_code))
@@ -578,7 +630,7 @@ Theorem fv4_root_map_and_barrier_sound (p : ir_program) :
 Proof.
   intros Hval f b Hf Hb.
   pose proof (fv4_ssa_typing_sound p Hval) as (_ & _ & _ & Hfns_ok).
-  destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & Hblks).
+  destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
   destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & Hterm).
   split_conj.
   - intros v ty Hp. apply slot_in_def_lt_slot_count. eapply block_param_in_def_slots; eauto.
@@ -586,8 +638,9 @@ Proof.
     + apply slot_in_def_lt_slot_count. eapply instr_dst_in_def_slots; eauto.
     + intros v Hv.
       destruct (in_nth_error b.(b_code) i Hi) as [idx Hnth].
-      pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
-      destruct (fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) (func_defs f)
+      pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+      destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                             p.(p_functions) f.(fn_eff_params) (func_defs f)
                              (compute_scoped_origins f (func_defs f))
                              (compute_unlock_guards p.(p_functions) f))
                           (firstn idx b.(b_code))
@@ -602,8 +655,9 @@ Proof.
     eapply assoc_func_defs_lt_slot_count; eauto.
   - intros i Hi Hmut.
     destruct (in_nth_error b.(b_code) i Hi) as [idx Hnth].
-    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
-    destruct (fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) (func_defs f)
+    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+    destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                           p.(p_functions) f.(fn_eff_params) (func_defs f)
                            (compute_scoped_origins f (func_defs f))
                            (compute_unlock_guards p.(p_functions) f))
                         (firstn idx b.(b_code))
@@ -685,7 +739,8 @@ Theorem fv4_v09a_closure_sound (p : ir_program) :
         check_operands (func_defs f) def_i stale_i i.(i_args) = inr [a; bt] ->
         require_cap p.(p_schemas) p.(p_functions) CapData a = inr tt ∧
         eq_keys_ok p.(p_schemas) p.(p_functions) a = inr tt) ∧
-     (instr_may_suspend p.(p_functions) f.(fn_eff_params) (func_defs f) i = true ->
+     (instr_may_suspend_with (compute_witness_suspends p) f.(fn_name) p.(p_functions)
+                             f.(fn_eff_params) (func_defs f) i = true ->
         locks_i = [])) ∧
   (* 6. Closed-ADT `TSwitchTag` case validity & unreachable-default exhaustiveness *)
   (forall f b s cs d,
@@ -727,11 +782,12 @@ Proof.
     + intros t Ht. exact (check_all_inr _ _ Hpar_c t Ht).
     + intros v t Hvt. exact (check_all_inr _ _ Hdef_c (v, t) Hvt).
   - intros f b idx i Hf Hb Hnth.
-    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & Hblks).
+    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
     destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & _).
-    unfold block_full_state_before. rewrite Hbi.
-    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
-    destruct (fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) (func_defs f)
+    unfold block_full_state_before. unfold compute_incoming in Hbi. rewrite Hbi.
+    pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+    destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                           p.(p_functions) f.(fn_eff_params) (func_defs f)
                            (compute_scoped_origins f (func_defs f))
                            (compute_unlock_guards p.(p_functions) f))
                         (firstn idx b.(b_code))
@@ -766,7 +822,7 @@ Proof.
         auto.
     + exact Hlock.
   - intros f b s cs d Hf Hb Hterm_eq.
-    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & Hblks).
+    destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
     destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & _ & Hterm).
     rewrite Hterm_eq in Hterm. simpl in Hterm.
     apply bind_res_inr in Hterm as (sty & Hs & H1').
@@ -782,4 +838,313 @@ Proof.
     + intros t Ht. unfold str_subb in Hsub. rewrite forallb_forall in Hsub.
       apply str_mem_In, Hsub, Ht.
     + intros Hstub. rewrite Hstub in Hexh. exact Hexh.
+Qed.
+
+(* -------------------------------------------------------------------------- *)
+(* Theorem 5 (Wave 7.1 / Wave 6.5): Auto-Transient Pure `TMutList` Non-Escape *)
+(*            & Safe Non-Aliasing Characterization                            *)
+(* -------------------------------------------------------------------------- *)
+
+Definition is_local_mutlist_allowed_use (ins : ir_instr) (ai : nat) : Prop :=
+  ai = 0 ∧
+  ((ins.(i_op) = OpCollectionOp "push" ∧ length ins.(i_args) = 2) ∨
+   (ins.(i_op) = OpCollectionOp "len" ∧ length ins.(i_args) = 1) ∨
+   (ins.(i_op) = OpFieldGet "len" ∧ length ins.(i_args) = 1) ∨
+   (ins.(i_op) = OpIndex ∧ length ins.(i_args) = 2) ∨
+   (ins.(i_op) = OpCollectionOp "get" ∧ length ins.(i_args) = 2)).
+
+Definition is_escaping_op (op : ir_opcode) : Prop :=
+  match op with
+  | OpCallDirect _ | OpCallIndirect | OpCallWitness _
+  | OpClosureMake _
+  | OpFieldSet _ | OpCellNew | OpCellSet
+  | OpConstruct _ | OpCopy _ | OpVariant _ _
+  | OpTupleMake | OpListMake
+  | OpBuilderNew | OpBuilderOp _ | OpBuilderFreeze
+  | OpMutexOp _ | OpChannelOp _ | OpRefEq
+  | OpParMap | OpParReduce | OpAsyncSpawn | OpAsyncScope => True
+  | OpCollectionOp name =>
+      name <> "push" ∧ name <> "len" ∧ name <> "get"
+  | _ => False
+  end.
+
+Lemma filter_length_0_none {A : Type} (P : A -> bool) (xs : list A) :
+  length (filter P xs) = 0 -> forall x, In x xs -> P x = false.
+Proof.
+  induction xs as [|a rest IH]; simpl; intros H x Hin; [contradiction|].
+  destruct (P a) eqn:Hpa; simpl in H; [discriminate|].
+  destruct Hin as [<- | Hrest]; [exact Hpa | exact (IH H x Hrest)].
+Qed.
+
+Lemma filter_length_1_unique {A : Type} (P : A -> bool) (xs : list A) :
+  length (filter P xs) = 1 ->
+  exists x, In x xs ∧ P x = true ∧ (forall y, In y xs -> P y = true -> y = x).
+Proof.
+  induction xs as [|a rest IH]; simpl; intros H; [discriminate|].
+  destruct (P a) eqn:Hpa; simpl in H.
+  - injection H as Hrest0.
+    exists a. split_conj; [left; reflexivity | exact Hpa |].
+    intros y [<- | Hy] Hpy; [reflexivity|].
+    pose proof (filter_length_0_none P rest Hrest0 y Hy). congruence.
+  - destruct (IH H) as (x & Hxin & Hpx & Huniq).
+    exists x. split_conj; [right; exact Hxin | exact Hpx |].
+    intros y [<- | Hy] Hpy; [congruence | exact (Huniq y Hy Hpy)].
+Qed.
+
+Lemma count_instr_defs_0_none (id : value_id) (bs : list ir_block) :
+  fold_right (fun b acc => acc + length (filter (fun ins => Nat.eqb ins.(i_dst) id) b.(b_code))) 0%nat bs = 0 ->
+  forall b ins, In b bs -> In ins b.(b_code) -> ins.(i_dst) <> id.
+Proof.
+  induction bs as [|hd tl IH]; simpl; intros H b ins Hb Hins; [contradiction|].
+  assert (Htl : fold_right (fun b0 acc => acc + length (filter (fun ins0 => Nat.eqb ins0.(i_dst) id) b0.(b_code))) 0%nat tl = 0) by lia.
+  assert (Hhd : length (filter (fun ins0 => Nat.eqb ins0.(i_dst) id) hd.(b_code)) = 0) by lia.
+  destruct Hb as [<- | Hbin].
+  - intros Heq. pose proof (filter_length_0_none _ _ Hhd ins Hins) as Hf.
+    simpl in Hf. rewrite Heq, Nat.eqb_refl in Hf. discriminate.
+  - exact (IH Htl b ins Hbin Hins).
+Qed.
+
+Lemma count_instr_defs_1_unique (id : value_id) (bs : list ir_block) :
+  fold_right (fun b acc => acc + length (filter (fun ins => Nat.eqb ins.(i_dst) id) b.(b_code))) 0%nat bs = 1 ->
+  exists b_def ins_def,
+    In b_def bs ∧ In ins_def b_def.(b_code) ∧ ins_def.(i_dst) = id ∧
+    (forall b' ins', In b' bs -> In ins' b'.(b_code) -> ins'.(i_dst) = id ->
+       ins' = ins_def ∧ b' = b_def).
+Proof.
+  induction bs as [|hd tl IH]; simpl; intros H; [discriminate|].
+  set (ctl := fold_right (fun b acc => acc + length (filter (fun ins => Nat.eqb ins.(i_dst) id) b.(b_code))) 0%nat tl) in *.
+  destruct (Nat.eq_dec ctl 0) as [Htl0 | Htl_nz].
+  - assert (Hhd1 : length (filter (fun ins => Nat.eqb ins.(i_dst) id) hd.(b_code)) = 1) by lia.
+    destruct (filter_length_1_unique _ _ Hhd1) as (ins_def & Hdef_in & Hdef_eq & Hdef_uniq).
+    apply Nat.eqb_eq in Hdef_eq.
+    exists hd, ins_def. split_conj; [left; reflexivity | exact Hdef_in | exact Hdef_eq |].
+    intros b' ins' [<- | Hbin] Hins' Hdst'.
+    + split; [|reflexivity]. apply Hdef_uniq; [exact Hins' | apply Nat.eqb_eq; exact Hdst'].
+    + exfalso. exact (count_instr_defs_0_none id tl Htl0 b' ins' Hbin Hins' Hdst').
+  - assert (Hhd0 : length (filter (fun ins => Nat.eqb ins.(i_dst) id) hd.(b_code)) = 0) by lia.
+    assert (Htl1 : ctl = 1) by lia.
+    destruct (IH Htl1) as (b_def & ins_def & Hb_in & Hi_in & Hdst & Huniq).
+    exists b_def, ins_def. split_conj; [right; exact Hb_in | exact Hi_in | exact Hdst |].
+    intros b' ins' [<- | Hbin] Hins' Hdst'.
+    + exfalso. pose proof (filter_length_0_none _ _ Hhd0 ins' Hins') as Hf.
+      simpl in Hf. rewrite Hdst', Nat.eqb_refl in Hf. discriminate.
+    + exact (Huniq b' ins' Hbin Hins' Hdst').
+Qed.
+
+Lemma local_mutlist_args_ok_from_nth (id : value_id) (ins : ir_instr) (base : nat) (xs : list value_id) :
+  local_mutlist_args_ok_from id ins base xs = true ->
+  forall k a, nth_error xs k = Some a ->
+  local_mutlist_arg_ok id ins (base + k) a = true.
+Proof.
+  revert base. induction xs as [|x rest IH]; intros base H k a Hnth; simpl in H.
+  - destruct k; discriminate.
+  - apply andb_true_iff in H as [Hx Hrest].
+    destruct k as [|k']; simpl in Hnth.
+    + injection Hnth as <-. rewrite Nat.add_0_r. exact Hx.
+    + replace (base + S k') with (S base + k') by lia.
+      exact (IH (S base) Hrest k' a Hnth).
+Qed.
+
+Lemma local_mutlist_use_ok_spec (id : value_id) (ins : ir_instr) :
+  local_mutlist_use_ok id ins = true ->
+  forall ai, nth_error ins.(i_args) ai = Some id ->
+  is_local_mutlist_allowed_use ins ai.
+Proof.
+  unfold local_mutlist_use_ok. intros H ai Hnth.
+  pose proof (local_mutlist_args_ok_from_nth id ins 0 ins.(i_args) H ai id Hnth) as Hok.
+  simpl in Hok. unfold local_mutlist_arg_ok in Hok.
+  rewrite Nat.eqb_refl in Hok.
+  apply andb_true_iff in Hok as [Hai Hop].
+  apply Nat.eqb_eq in Hai.
+  unfold is_local_mutlist_allowed_use. split; [exact Hai|].
+  destruct ins.(i_op) eqn:Heq; try discriminate.
+  - apply andb_true_iff in Hop as [Hfl Hlen].
+    apply str_eqb_eq in Hfl. apply Nat.eqb_eq in Hlen.
+    right; right; left; split; [f_equal; exact Hfl | exact Hlen].
+  - apply Nat.eqb_eq in Hop.
+    right; right; right; left; split; [reflexivity | exact Hop].
+  - destruct (str_eqb op "push") eqn:Hp.
+    + apply str_eqb_eq in Hp. apply Nat.eqb_eq in Hop.
+      left; split; [f_equal; exact Hp | exact Hop].
+    + destruct (str_eqb op "len") eqn:Hl.
+      * apply str_eqb_eq in Hl. apply Nat.eqb_eq in Hop.
+        right; left; split; [f_equal; exact Hl | exact Hop].
+      * destruct (str_eqb op "get") eqn:Hg; [|discriminate].
+        apply str_eqb_eq in Hg. apply Nat.eqb_eq in Hop.
+        right; right; right; right; split; [f_equal; exact Hg | exact Hop].
+Qed.
+
+Lemma in_combine_fst {A B : Type} (x : A) (y : B) (xs : list A) (ys : list B) :
+  In (x, y) (combine xs ys) -> In x xs.
+Proof.
+  revert ys. induction xs as [|a r1 IH]; intros [|b r2] H; simpl in H; try contradiction.
+  destruct H as [Heq | Hrest].
+  - injection Heq as -> _. left; reflexivity.
+  - right. eapply IH; exact Hrest.
+Qed.
+
+Theorem fv4_auto_transient_mutlist_non_escape_sound (p : ir_program) :
+  validate_program p = inr tt ->
+  forall f b idx i recv_id elem_id elem_ty,
+    In f p.(p_functions) ->
+    In b f.(fn_blocks) ->
+    nth_error b.(b_code) idx = Some i ->
+    ~ In "Mut" f.(fn_effects) ->
+    i.(i_op) = OpCollectionOp "push" ->
+    i.(i_args) = [recv_id; elem_id] ->
+    assoc_nat recv_id (func_defs f) = Some (TMutList elem_ty) ->
+    (* 0. Exempted strictly by `is_local_unaliased_mutlist` *)
+    is_local_unaliased_mutlist f recv_id = true ∧
+    (* 1. Never enters via any block parameter (function args or loop phis) *)
+    (forall b' v ty, In b' f.(fn_blocks) -> In (v, ty) b'.(b_params) -> v <> recv_id) ∧
+    (* 2. Unique local `OpCollectionNew` definition of `TMutList` type *)
+    (exists b_def ins_def et,
+       In b_def f.(fn_blocks) ∧
+       In ins_def b_def.(b_code) ∧
+       ins_def.(i_dst) = recv_id ∧
+       ins_def.(i_op) = OpCollectionNew ∧
+       ins_def.(i_ty) = TMutList et ∧
+       count_instr_defs recv_id f = 1 ∧
+       (forall b' ins',
+          In b' f.(fn_blocks) -> In ins' b'.(b_code) ->
+          ins'.(i_dst) = recv_id -> ins' = ins_def ∧ b' = b_def)) ∧
+    (* 3. Every instruction use is strictly receiver-position (`ai = 0`) of a local-only op *)
+    (forall b' ins' ai,
+       In b' f.(fn_blocks) -> In ins' b'.(b_code) ->
+       nth_error ins'.(i_args) ai = Some recv_id ->
+       is_local_mutlist_allowed_use ins' ai) ∧
+    (* 4. Zero escaping uses across calls, closures, stores, aggregates, builders, concurrency *)
+    (forall b' ins',
+       In b' f.(fn_blocks) -> In ins' b'.(b_code) ->
+       In recv_id ins'.(i_args) ->
+       ~ is_escaping_op ins'.(i_op)) ∧
+    (* 5. Zero terminator / return / tail-call / CFG-edge escapes *)
+    (forall b', In b' f.(fn_blocks) -> ~ In recv_id (term_slots b'.(b_term))) ∧
+    (* 6. Non-aliasing characterization: zero CFG edge or closure-capture alias transfers *)
+    (forall dst, ~ In (recv_id, dst) (func_edge_transfers f)) ∧
+    (forall dst, ~ In (recv_id, dst) (func_closure_transfers f)).
+Proof.
+  intros Hval f b idx i recv_id elem_id elem_ty Hf Hb Hnth Hnomut Hop Hargs Hrecv.
+  pose proof (fv4_ssa_typing_sound p Hval) as (_ & _ & _ & Hfns_ok).
+  destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
+  destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & _).
+  pose proof (check_block_code_full_nth _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Hcode Hnth) as Hstep.
+  destruct (fold_left (step_instr_full_with (compute_witness_suspends p) f.(fn_name)
+                         p.(p_functions) f.(fn_eff_params) (func_defs f)
+                         (compute_scoped_origins f (func_defs f))
+                         (compute_unlock_guards p.(p_functions) f))
+                      (firstn idx b.(b_code))
+                      (bi.(bi_def), bi.(bi_stale), bi.(bi_guards), bi.(bi_tags), bi.(bi_locks)))
+    as [[[[def_i stale_i] guards_i] facts_i] locks_i].
+  destruct Hstep as (arg_tys & Hops & Hity & _ & _).
+  rewrite Hargs in Hops. simpl in Hops.
+  apply bind_res_inr in Hops as (t0 & Hsc0 & Hops1).
+  apply bind_res_inr in Hops1 as (ts1 & Hops2 & Hnil).
+  injection Hnil as Harg_eq. subst arg_tys.
+  simpl in Hops2.
+  apply bind_res_inr in Hops2 as (t1 & Hsc1 & Hops3).
+  injection Hops3 as Hts1. subst ts1.
+  apply check_operand_spec in Hsc0 as (_ & _ & Hlk0).
+  rewrite Hrecv in Hlk0. injection Hlk0 as Ht0. subst t0.
+  unfold check_instr_effects_and_typing in Hity.
+  apply bind_res_inr in Hity as ([] & Heff & _).
+  apply check_cond_inr in Heff.
+  pose proof (eff_subb_In _ _ Heff) as Heff_in.
+  assert (Hlocal : is_local_unaliased_mutlist f recv_id = true).
+  { unfold effective_intrinsic_effects, skip_local_mut_effect in Heff_in.
+    rewrite Hop, Hargs in Heff_in.
+    assert (Hmut_f : str_mem "Mut" f.(fn_effects) = false).
+    { destruct (str_mem "Mut" f.(fn_effects)) eqn:Hm; [|reflexivity].
+      apply str_mem_In in Hm. contradiction. }
+    rewrite Hmut_f in Heff_in.
+    assert (Hpush_eq : str_eqb "push" "push" = true) by (apply str_eqb_eq; reflexivity).
+    rewrite Hpush_eq in Heff_in. simpl in Heff_in.
+    destruct (is_local_unaliased_mutlist f recv_id) eqn:Hloc; [reflexivity|].
+    exfalso. apply Hnomut. apply Heff_in.
+    simpl. left; reflexivity. }
+  pose proof Hlocal as Hloc_copy.
+  unfold is_local_unaliased_mutlist in Hloc_copy.
+  apply andb_true_iff in Hloc_copy as [Hnopar Hloc1].
+  apply andb_true_iff in Hloc1 as [Hinstrs Hloc2].
+  apply andb_true_iff in Hloc2 as [Hterms Hcnt].
+  rewrite forallb_forall in Hnopar, Hinstrs, Hterms.
+  apply Nat.eqb_eq in Hcnt.
+  assert (Huse_all : forall b' ins' ai,
+            In b' f.(fn_blocks) -> In ins' b'.(b_code) ->
+            nth_error ins'.(i_args) ai = Some recv_id ->
+            is_local_mutlist_allowed_use ins' ai).
+  { intros b' ins' ai Hb' Hins' Hn'.
+    pose proof (Hinstrs b' Hb') as Hbi'. rewrite forallb_forall in Hbi'.
+    pose proof (Hbi' ins' Hins') as Hio.
+    apply andb_true_iff in Hio as [_ Huok].
+    exact (local_mutlist_use_ok_spec recv_id ins' Huok ai Hn'). }
+  assert (Hterm_all : forall b', In b' f.(fn_blocks) -> ~ In recv_id (term_slots b'.(b_term))).
+  { intros b' Hb' Hin.
+    pose proof (Hterms b' Hb') as Htb. apply nat_mem_In in Hin.
+    rewrite Hin in Htb. discriminate. }
+  split_conj.
+  - exact Hlocal.
+  - intros b' v ty Hb' Hp Heq. subst v.
+    pose proof (Hnopar b' Hb') as Hnp.
+    assert (Hex : existsb (fun p0 => Nat.eqb (fst p0) recv_id) b'.(b_params) = true).
+    { apply existsb_exists. exists (recv_id, ty). split; [exact Hp | apply Nat.eqb_refl]. }
+    rewrite Hex in Hnp. discriminate.
+  - destruct (count_instr_defs_1_unique recv_id f.(fn_blocks) Hcnt)
+      as (b_def & ins_def & Hb_def & Hi_def & Hdst_def & Huniq).
+    pose proof (Hinstrs b_def Hb_def) as Hbd. rewrite forallb_forall in Hbd.
+    pose proof (Hbd ins_def Hi_def) as Hio.
+    apply andb_true_iff in Hio as [Hdok _].
+    unfold local_mutlist_def_ok in Hdok.
+    rewrite Hdst_def, Nat.eqb_refl in Hdok.
+    destruct ins_def.(i_op) eqn:Hdef_op; try discriminate.
+    destruct ins_def.(i_ty) eqn:Hdef_ty; try discriminate.
+    match type of Hdef_ty with
+    | _ = TMutList ?et => exists b_def, ins_def, et
+    end.
+    split_conj; auto.
+  - exact Huse_all.
+  - intros b' ins' Hb' Hins' Hin Hesc.
+    destruct (in_nth_error ins'.(i_args) recv_id Hin) as [ai Hai].
+    destruct (Huse_all b' ins' ai Hb' Hins' Hai) as [_ Hops_cases].
+    destruct Hops_cases as [[Ho _] | [[Ho _] | [[Ho _] | [[Ho _] | [Ho _]]]]];
+      rewrite Ho in Hesc; simpl in Hesc; try exact Hesc.
+    + destruct Hesc as [Hnp _]; exact (Hnp eq_refl).
+    + destruct Hesc as (_ & Hnl & _); exact (Hnl eq_refl).
+    + destruct Hesc as (_ & _ & Hng); exact (Hng eq_refl).
+  - exact Hterm_all.
+  - intros dst Hin.
+    unfold func_edge_transfers in Hin.
+    apply in_concat in Hin as (es & Hes_in & Hin_es).
+    apply in_map_iff in Hes_in as (b' & <- & Hb').
+    assert (Hadd : forall e, In (recv_id, dst)
+                     (match lookup_block (fst e) f.(fn_blocks) with
+                      | Some tb => combine (snd e) (map fst tb.(b_params))
+                      | None => []
+                      end) -> In recv_id (edge_slots e)).
+    { intros e He. destruct (lookup_block (fst e) f.(fn_blocks)); [|contradiction].
+      eapply in_combine_fst; exact He. }
+    apply (Hterm_all b' Hb').
+    destruct b'.(b_term) as [e | c e1 e2 | s cs d | r | vs | ] eqn:Ht; simpl in *; try contradiction.
+    + exact (Hadd e Hin_es).
+    + apply in_app_or in Hin_es as [H1 | H2]; right; apply in_or_app;
+        [left; exact (Hadd e1 H1) | right; exact (Hadd e2 H2)].
+    + apply in_app_or in Hin_es as [H1 | H2]; right; apply in_or_app.
+      * left. apply in_concat in H1 as (es2 & Hes2 & Hrec2).
+        apply in_map_iff in Hes2 as (c & <- & Hcin).
+        apply in_concat. exists (edge_slots (snd c)).
+        split; [apply in_map_iff; exists c; split; [reflexivity | exact Hcin] | exact (Hadd (snd c) Hrec2)].
+      * right; exact (Hadd d H2).
+    + exact (Hadd (f.(fn_entry), vs) Hin_es).
+  - intros dst Hin.
+    unfold func_closure_transfers in Hin.
+    apply in_concat in Hin as (es & Hes & Hin1).
+    apply in_map_iff in Hes as (b' & <- & Hb').
+    apply in_concat in Hin1 as (es2 & Hes2 & Hin2).
+    apply in_map_iff in Hes2 as (ins' & <- & Hins').
+    destruct ins'.(i_op) eqn:Hop'; try contradiction.
+    apply in_map_iff in Hin2 as (src & Hpair & Hsrc_in).
+    injection Hpair as Hsrc_eq _. subst src.
+    destruct (in_nth_error ins'.(i_args) recv_id Hsrc_in) as [ai Hai].
+    destruct (Huse_all b' ins' ai Hb' Hins' Hai) as [_ Hcases].
+    destruct Hcases as [[Ho _] | [[Ho _] | [[Ho _] | [[Ho _] | [Ho _]]]]]; congruence.
 Qed.
