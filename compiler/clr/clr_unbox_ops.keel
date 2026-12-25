@@ -19,11 +19,15 @@ pub enum ClrTy {
   Bool,
   I32,
   Val,
+  U8x16,
+  I32x4,
   I64x2,
   F64x2,
   FastListI64,
   I64Arr,
-  ClassData
+  ClassData,
+  UnboxGuard,
+  GuestPanic
 }
 
 pub enum ScalarConst {
@@ -51,6 +55,8 @@ pub fn clr_ty(t: ir.IrTy) -> ClrTy / {} = match t {
   .TFloat => .F64,
   .TBool => .Bool,
   .TRune => .I32,
+  .TU8x16 => .U8x16,
+  .TI32x4 => .I32x4,
   .TI64x2 => .I64x2,
   .TF64x2 => .F64x2,
   _ => .Val
@@ -62,11 +68,15 @@ pub fn il_ty_name(t: ClrTy) -> String / {} = match t {
   .Bool => "bool",
   .I32 => "int32",
   .Val => "class ".concat(abi.val_class),
+  .U8x16 => abi.simd_u8x16_type,
+  .I32x4 => abi.simd_i32x4_type,
   .I64x2 => abi.simd_i64x2_type,
   .F64x2 => abi.simd_f64x2_type,
   .FastListI64 => "class ".concat(abi.fast_list_i64_class),
   .I64Arr => "int64[]",
-  .ClassData => "class ".concat(abi.class_data_class)
+  .ClassData => "class ".concat(abi.class_data_class),
+  .UnboxGuard => abi.unbox_guard_type,
+  .GuestPanic => "class ".concat(abi.guest_panic_class)
 }
 
 pub fn is_scalar_ir_ty(t: ir.IrTy) -> Bool / {} = match t {
@@ -82,6 +92,8 @@ pub fn is_promotable_cell_ty(t: ir.IrTy) -> Bool / {} = match t {
   .TFloat => true,
   .TBool => true,
   .TRune => true,
+  .TU8x16 => true,
+  .TI32x4 => true,
   .TI64x2 => true,
   .TF64x2 => true,
   _ => false
@@ -556,6 +568,18 @@ pub fn optimize_func_for_unbox(
   let f1_raw = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, inlined_blocks.snapshot(), f.self_tail)
 
   // 1b. Intrablock non-escaping scalar cell forwarding + overwritten intermediate CellSet pruning.
+  // Disable overwritten intermediate CellSet pruning if RecoverEnter is present so mid-block panic sees prior writes.
+  let mut has_recover = false
+  bi = 0
+  while bi < f1_raw.blocks.len && !has_recover {
+    let rb = f1_raw.blocks[bi]
+    let mut rii = 0
+    while rii < rb.code.len {
+      match rb.code[rii].op { .RecoverEnter(_) => { has_recover = true }, _ => unit }
+      rii = rii + 1
+    }
+    bi = bi + 1
+  }
   let empty_skip = Map[Int, Bool].build { _ => unit }
   let promo0 = non_escaping_scalar_cells(f1_raw)
   let uses_pre = count_ssa_uses(f1_raw, empty_skip)
@@ -620,7 +644,7 @@ pub fn optimize_func_for_unbox(
           .Some(_) => {
             ignore(cur_cval.insert(margs[0], margs[1]))
             let u = match uses_pre.get(ins.dst) { .Some(n) => n, .None => 0 }
-            let overwritten = match last_cset.get(margs[0]) { .Some(li) => li > ii, .None => false }
+            let overwritten = !has_recover && match last_cset.get(margs[0]) { .Some(li) => li > ii, .None => false }
             if !(u == 0 && overwritten) {
               ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
             }
@@ -710,6 +734,14 @@ pub fn optimize_func_for_unbox(
     let const_adds = MutMap[Int, (Int, Int, Int)].new()
     let raw_b_off = MutMap[Int, (Int, Int, Int, Int)].new()
     let le_mask = MutMap[Int, (Int, Int, Int, List[Int])].new()
+    let u8_ssas = MutMap[Int, Bool].new()
+    let le_byte_lane = MutMap[Int, (Int, Int)].new()
+    let mut pend_recv = -1
+    let mut pend_pb = MutList[(Int, Int)].new()
+    let is_u8: fn(Int) -> Bool / Mut = s => match u8_ssas.get(s) {
+      .Some(true) => true,
+      _ => match known_ints.get(s) { .Some(v) => v >= 0 && v <= 255, .None => false }
+    }
     let pcode = MutList[ir.Instr].new()
     let has_idx: fn(List[Int], Int) -> Bool / {} = (xs, idx) => {
       let mut k = 0
@@ -825,6 +857,25 @@ pub fn optimize_func_for_unbox(
             _ => unit
           }
           match ins.op {
+            .Binary("&") => {
+              match known_ints.get(ins.args[1]) {
+                .Some(m) if m >= 0 && m <= 255 => {
+                  ignore(u8_ssas.insert(ins.dst, true))
+                  if m == 255 {
+                    match ushrs.get(ins.args[0]) {
+                      .Some((v_s, sh, _)) if (sh & 7) == 0 && sh >= 8 && sh <= 56 =>
+                        ignore(le_byte_lane.insert(ins.dst, (v_s, sh / 8))),
+                      .None => ignore(le_byte_lane.insert(ins.dst, (ins.args[0], 0))),
+                      _ => unit
+                    }
+                  }
+                },
+                _ => match known_ints.get(ins.args[0]) {
+                  .Some(m) if m >= 0 && m <= 255 => ignore(u8_ssas.insert(ins.dst, true)),
+                  _ => unit
+                }
+              }
+            },
             .Binary("+") => match uses1.get(ins.dst) {
               .Some(1) => match known_ints.get(ins.args[1]) {
                 .Some(off) if off >= 0 && off <= 1073741823 => ignore(const_adds.insert(ins.dst, (ins.args[0], ins.args[1], pcode.len))),
@@ -934,6 +985,73 @@ pub fn optimize_func_for_unbox(
         },
         _ => unit
       }
+      match ins.op {
+        .StringOp(sop) if sop == "byte_at" || sop == "__bytes_at_off" => ignore(u8_ssas.insert(ins.dst, true)),
+        .CollectionOp("byte_at") => ignore(u8_ssas.insert(ins.dst, true)),
+        .SliceOp("byte_at") => ignore(u8_ssas.insert(ins.dst, true)),
+        .Index if ins.args.len == 2 => match st_peep.get(ins.args[0]) {
+          .Some(.TBytes) => ignore(u8_ssas.insert(ins.dst, true)),
+          _ => unit
+        },
+        _ => unit
+      }
+      let mut handled_pb = false
+      match ins.op {
+        .BuilderOp("push_byte") if ins.args.len == 2 => {
+          let is_bb = match st_peep.get(ins.args[0]) { .Some(.TScopedMut(.TBytes)) => true, _ => false }
+          if is_bb && is_u8(ins.args[1]) {
+            handled_pb = true
+            let recv_b = ins.args[0]
+            let barg = ins.args[1]
+            if pend_pb.len > 0 && pend_recv != recv_b {
+              pend_pb = MutList[(Int, Int)].new()
+            }
+            pend_recv = recv_b
+            if pend_pb.len == 7 {
+              let b_args = [
+                pend_pb[0].1, pend_pb[1].1, pend_pb[2].1, pend_pb[3].1,
+                pend_pb[4].1, pend_pb[5].1, pend_pb[6].1, barg
+              ]
+              let mut pk = 0
+              while pk < 7 {
+                let pidx = pend_pb[pk].0
+                let old = pcode[pidx]
+                pcode.set(pidx, ir.Instr(old.dst, old.ty, .Lit(.LUnit), [], old.at))
+                pk = pk + 1
+              }
+              let mut le_v = -1
+              let mut all_le = true
+              let mut lk = 0
+              while lk < 8 {
+                match le_byte_lane.get(b_args[lk]) {
+                  .Some((vs, lane)) if lane == lk && (lk == 0 || vs == le_v) => { le_v = vs },
+                  _ => { all_le = false }
+                }
+                lk = lk + 1
+              }
+              if all_le && le_v >= 0 {
+                ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_u64_le"), [recv_b, le_v], ins.at)
+              } else {
+                ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_bytes8"), [
+                  recv_b, b_args[0], b_args[1], b_args[2], b_args[3], b_args[4], b_args[5], b_args[6], b_args[7]
+                ], ins.at)
+              }
+              pend_pb = MutList[(Int, Int)].new()
+            } else {
+              ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_byte_u8"), ins.args, ins.at)
+              pend_pb.push((pcode.len, barg))
+            }
+          }
+        },
+        _ => unit
+      }
+      if !handled_pb && pend_pb.len > 0 {
+        let pure_b = match ins.op {
+          .CellGet => true,
+          _ => is_pure_removable_op(ins, st_peep, known_ints.snapshot(), const_lits)
+        }
+        if !pure_b { pend_pb = MutList[(Int, Int)].new() }
+      }
       record_byte_lane(ins, pcode.len)
       pcode.push(ins)
       ii = ii + 1
@@ -978,6 +1096,11 @@ pub fn optimize_func_for_unbox(
         ignore(has_pred.insert(fb.label, true))
       },
       _ => unit
+    }
+    let mut rii = 0
+    while rii < b.code.len {
+      match b.code[rii].op { .RecoverEnter(hlbl) => ignore(has_pred.insert(hlbl, true)), _ => unit }
+      rii = rii + 1
     }
     threaded_blocks.push(ir.Block(b.label, b.params, b.code, nterm))
     bi = bi + 1
@@ -1091,6 +1214,11 @@ pub fn detect_entry_int_switch(
       },
       .TailSelf(_) => bump_p(f.entry),
       _ => unit
+    }
+    let mut rii = 0
+    while rii < f.blocks[bi].code.len {
+      match f.blocks[bi].code[rii].op { .RecoverEnter(hlbl) => bump_p(hlbl), _ => unit }
+      rii = rii + 1
     }
     bi = bi + 1
   }
@@ -1220,7 +1348,8 @@ fn is_direct_non_reentrant_collection_op(op: String, rty: ir.IrTy, argc: Int) ->
   }
   let is_byte_builder = match rty { .TScopedMut(.TBytes) => true, _ => false }
   if is_byte_builder {
-    if (op == "push_byte" || op == "push_string" || op == "push_slice") && argc == 2 { return true }
+    if (op == "push_byte" || op == "__push_byte_u8" || op == "__push_u64_le" || op == "push_string" || op == "push_slice") && argc == 2 { return true }
+    if op == "__push_bytes8" && argc == 9 { return true }
     if op == "set_byte" && argc == 3 { return true }
   }
   false
@@ -1257,6 +1386,8 @@ pub fn func_may_reenter_keel(
           },
           .CallIndirect => true,
           .CallWitness(_) => true,
+          .DeferPush => true,
+          .DeferRun => true,
           .Binary(op) if (op == "==" || op == "!=") && ins.args.len == 2 => {
             let at0 = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
             !is_scalar_ir_ty(at0)
@@ -1513,6 +1644,8 @@ pub fn alloc_unbox_locals(
   let pool_b = MutList[Int].new()
   let pool_i = MutList[Int].new()
   let pool_v = MutList[Int].new()
+  let pool_u1 = MutList[Int].new()
+  let pool_i4 = MutList[Int].new()
   let pool_i2 = MutList[Int].new()
   let pool_f2 = MutList[Int].new()
   let pool_ia = MutList[Int].new()
@@ -1527,6 +1660,8 @@ pub fn alloc_unbox_locals(
       let free_b = MutList[Int].new()
       let free_i = MutList[Int].new()
       let free_v = MutList[Int].new()
+      let free_u1 = MutList[Int].new()
+      let free_i4 = MutList[Int].new()
       let free_i2 = MutList[Int].new()
       let free_f2 = MutList[Int].new()
       let free_ia = MutList[Int].new()
@@ -1535,6 +1670,8 @@ pub fn alloc_unbox_locals(
       let mut pb = 0; while pb < pool_b.len { free_b.push(pool_b[pb]); pb = pb + 1 }
       let mut pii = 0; while pii < pool_i.len { free_i.push(pool_i[pii]); pii = pii + 1 }
       let mut pv = 0; while pv < pool_v.len { free_v.push(pool_v[pv]); pv = pv + 1 }
+      let mut pu1 = 0; while pu1 < pool_u1.len { free_u1.push(pool_u1[pu1]); pu1 = pu1 + 1 }
+      let mut pi4 = 0; while pi4 < pool_i4.len { free_i4.push(pool_i4[pi4]); pi4 = pi4 + 1 }
       let mut pi2 = 0; while pi2 < pool_i2.len { free_i2.push(pool_i2[pi2]); pi2 = pi2 + 1 }
       let mut pf2 = 0; while pf2 < pool_f2.len { free_f2.push(pool_f2[pf2]); pf2 = pf2 + 1 }
       let mut pia = 0; while pia < pool_ia.len { free_ia.push(pool_ia[pia]); pia = pia + 1 }
@@ -1576,6 +1713,14 @@ pub fn alloc_unbox_locals(
                   .Some(s) => s,
                   .None => { let s = loc_tys.len; loc_tys.push(.Val); pool_v.push(s); s }
                 },
+                .U8x16 => match free_u1.pop() {
+                  .Some(s) => s,
+                  .None => { let s = loc_tys.len; loc_tys.push(.U8x16); pool_u1.push(s); s }
+                },
+                .I32x4 => match free_i4.pop() {
+                  .Some(s) => s,
+                  .None => { let s = loc_tys.len; loc_tys.push(.I32x4); pool_i4.push(s); s }
+                },
                 .I64x2 => match free_i2.pop() {
                   .Some(s) => s,
                   .None => { let s = loc_tys.len; loc_tys.push(.I64x2); pool_i2.push(s); s }
@@ -1600,6 +1745,8 @@ pub fn alloc_unbox_locals(
                   .Bool => free_b.push(phys),
                   .I32 => free_i.push(phys),
                   .Val => free_v.push(phys),
+                  .U8x16 => free_u1.push(phys),
+                  .I32x4 => free_i4.push(phys),
                   .I64x2 => free_i2.push(phys),
                   .F64x2 => free_f2.push(phys),
                   .I64Arr => free_ia.push(phys),
@@ -1622,6 +1769,8 @@ pub fn alloc_unbox_locals(
               .Bool => free_b.push(lphys),
               .I32 => free_i.push(lphys),
               .Val => free_v.push(lphys),
+              .U8x16 => free_u1.push(lphys),
+              .I32x4 => free_i4.push(lphys),
               .I64x2 => free_i2.push(lphys),
               .F64x2 => free_f2.push(lphys),
               .I64Arr => free_ia.push(lphys),

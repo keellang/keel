@@ -1005,3 +1005,266 @@ pub fn emit_int_op(
   }
 }
 
+pub fn analyze_mux_calls(
+  f: ir.Func,
+  fid: Int,
+  fn_ids: Map[String, Int],
+  mux_funcs: Map[Int, uops.MuxPlan],
+  promo_cells: Map[Int, ir.IrTy],
+  blocks_by_lbl: Map[Int, ir.Block],
+  skip_blocks: Map[Int, Bool],
+  has_guards: Bool
+) -> (Int, Int, List[Int]) / Mut {
+  let ssa_def_lbl = MutMap[Int, Int].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len { ignore(ssa_def_lbl.insert(b.params[pi].0, b.label)); pi = pi + 1 }
+    let mut ii = 0
+    while ii < b.code.len { ignore(ssa_def_lbl.insert(b.code[ii].dst, b.label)); ii = ii + 1 }
+    bi = bi + 1
+  }
+  let empty_ints: List[Int] = []
+  let mut max_mux_len = 0
+  let mut mux_calls = 0
+  let mut mux_same = true
+  let mut mux_shared_wv: List[Int] = empty_ints
+  let mux_call_blks = MutMap[Int, Bool].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        if ins.ty == ir.IrTy.TInt {
+          match ins.op {
+            .CallDirect(cname) => match fn_ids.get(cname) {
+              .Some(tid) if tid != fid => match mux_funcs.get(tid) {
+                .Some(mp) => {
+                  let need = mp.case_idxs.len + 1
+                  if need > max_mux_len { max_mux_len = need }
+                  let wv = MutList[Int].new()
+                  let mut k = 0
+                  while k < mp.case_idxs.len { wv.push(ins.args[mp.case_idxs[k]]); k = k + 1 }
+                  wv.push(ins.args[mp.default_idx])
+                  let wvs = wv.snapshot()
+                  if mux_calls == 0 {
+                    mux_shared_wv = wvs
+                  } else if mux_same {
+                    if wvs.len != mux_shared_wv.len {
+                      mux_same = false
+                    } else {
+                      let mut q = 0
+                      while q < wvs.len {
+                        if wvs[q] != mux_shared_wv[q] { mux_same = false }
+                        q = q + 1
+                      }
+                    }
+                  }
+                  mux_calls = mux_calls + 1
+                  ignore(mux_call_blks.insert(b.label, true))
+                },
+                .None => unit
+              },
+              _ => unit
+            },
+            _ => unit
+          }
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+  let mut hoist_mux_lbl = -1
+  let mut hoist_mux_vals: List[Int] = empty_ints
+  if !has_guards && mux_calls >= 2 && mux_same && mux_shared_wv.len > 0 {
+    let mut def_lbl = -2
+    let mut all_imm_same_blk = true
+    let mut k = 0
+    while k < mux_shared_wv.len {
+      let vssa = mux_shared_wv[k]
+      match promo_cells.get(vssa) {
+        .Some(_) => { all_imm_same_blk = false },
+        .None => match ssa_def_lbl.get(vssa) {
+          .Some(dl) => {
+            if def_lbl == -2 { def_lbl = dl }
+            else if dl != def_lbl { all_imm_same_blk = false }
+          },
+          .None => { all_imm_same_blk = false }
+        }
+      }
+      k = k + 1
+    }
+    if all_imm_same_blk && def_lbl >= 0 {
+      let in_def = match mux_call_blks.get(def_lbl) { .Some(true) => true, _ => false }
+      let term_ok = match blocks_by_lbl.get(def_lbl) {
+        .Some(db) => match db.term { .Return(_) => false, .Unreachable => false, _ => true },
+        .None => false
+      }
+      if !in_def && term_ok {
+        hoist_mux_lbl = def_lbl
+        hoist_mux_vals = mux_shared_wv
+      }
+    }
+  }
+  (max_mux_len, hoist_mux_lbl, hoist_mux_vals)
+}
+
+pub fn is_map_like(t: ir.IrTy) -> Option[ir.IrTy] / {} = match t {
+  .TMap(kt, _) => .Some(kt),
+  .TMutMap(kt, _) => .Some(kt),
+  .TScopedMut(.TMap(kt, _)) => .Some(kt),
+  _ => .None
+}
+
+pub fn is_set_like(t: ir.IrTy) -> Option[ir.IrTy] / {} = match t {
+  .TSet(kt) => .Some(kt),
+  .TMutSet(kt) => .Some(kt),
+  .TScopedMut(.TSet(kt)) => .Some(kt),
+  _ => .None
+}
+
+pub fn try_emit_table_op(
+  body: MutList[String],
+  op: String,
+  rty: ir.IrTy,
+  args: List[Int],
+  slot_tys: Map[Int, ir.IrTy],
+  need_store: Bool,
+  allow_snap_entries: Bool,
+  load_v: fn(Int) -> Unit / Mut,
+  load_vb: fn(Int) -> Unit / Mut
+) -> (Bool, Bool) / Mut {
+  let rt = abi.rt_class
+  let vc = abi.val_class
+  let rslot = args[0]
+  match is_map_like(rty) {
+    .Some(kt) => {
+      if allow_snap_entries && op == "entries" && args.len == 1 {
+        load_v(rslot)
+        body.push("    call class ${vc} ${rt}::MapEntries(class ${vc})")
+        return (true, false)
+      }
+      if allow_snap_entries && op == "snapshot" && args.len == 1 {
+        load_v(rslot)
+        body.push("    call class ${vc} ${rt}::TableSnapshot(class ${vc})")
+        return (true, false)
+      }
+      if kt == ir.IrTy.TString {
+        if op == "get" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call class ${vc} ${rt}::MapGetStr(class ${vc}, class ${vc})")
+          return (true, false)
+        }
+        if op == "contains" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call bool ${rt}::MapContainsStr(class ${vc}, class ${vc})")
+          return (true, false)
+        }
+        if op == "insert" && args.len == 3 {
+          load_v(rslot); load_v(args[1]); load_vb(args[2])
+          if need_store {
+            body.push("    call class ${vc} ${rt}::MapInsertStr(class ${vc}, class ${vc}, class ${vc})")
+            return (true, false)
+          } else {
+            body.push("    call void ${rt}::MapInsertStrVoid(class ${vc}, class ${vc}, class ${vc})")
+            return (true, true)
+          }
+        }
+        if op == "remove" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call class ${vc} ${rt}::MapRemoveStr(class ${vc}, class ${vc})")
+          return (true, false)
+        }
+      } else if kt == ir.IrTy.TInt {
+        if op == "get" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call class ${vc} ${rt}::MapGetI64(class ${vc}, int64)")
+          return (true, false)
+        }
+        if op == "contains" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call bool ${rt}::MapContainsI64(class ${vc}, int64)")
+          return (true, false)
+        }
+        if op == "insert" && args.len == 3 {
+          let v_is_int = match slot_tys.get(args[2]) { .Some(.TInt) => true, _ => false }
+          load_v(rslot); load_v(args[1])
+          if v_is_int {
+            load_v(args[2])
+            if need_store {
+              body.push("    call class ${vc} ${rt}::MapInsertI64I64(class ${vc}, int64, int64)")
+              return (true, false)
+            } else {
+              body.push("    call void ${rt}::MapInsertI64I64Void(class ${vc}, int64, int64)")
+              return (true, true)
+            }
+          } else {
+            load_vb(args[2])
+            if need_store {
+              body.push("    call class ${vc} ${rt}::MapInsertI64(class ${vc}, int64, class ${vc})")
+              return (true, false)
+            } else {
+              body.push("    call void ${rt}::MapInsertI64Void(class ${vc}, int64, class ${vc})")
+              return (true, true)
+            }
+          }
+        }
+        if op == "remove" && args.len == 2 {
+          load_v(rslot); load_v(args[1])
+          body.push("    call class ${vc} ${rt}::MapRemoveI64(class ${vc}, int64)")
+          return (true, false)
+        }
+      }
+    },
+    .None => match is_set_like(rty) {
+      .Some(kt) => {
+        if allow_snap_entries && op == "snapshot" && args.len == 1 {
+          load_v(rslot)
+          body.push("    call class ${vc} ${rt}::TableSnapshot(class ${vc})")
+          return (true, false)
+        }
+        if kt == ir.IrTy.TString {
+          if op == "contains" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetContainsStr(class ${vc}, class ${vc})")
+            return (true, false)
+          }
+          if op == "insert" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetInsertStr(class ${vc}, class ${vc})")
+            return (true, false)
+          }
+          if op == "remove" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetRemoveStr(class ${vc}, class ${vc})")
+            return (true, false)
+          }
+        } else if kt == ir.IrTy.TInt {
+          if op == "contains" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetContainsI64(class ${vc}, int64)")
+            return (true, false)
+          }
+          if op == "insert" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetInsertI64(class ${vc}, int64)")
+            return (true, false)
+          }
+          if op == "remove" && args.len == 2 {
+            load_v(rslot); load_v(args[1])
+            body.push("    call bool ${rt}::SetRemoveI64(class ${vc}, int64)")
+            return (true, false)
+          }
+        }
+      },
+      .None => unit
+    }
+  }
+  (false, false)
+}
+

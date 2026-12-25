@@ -2807,8 +2807,295 @@ fn main() -> String / Mut {
                 )
                 return 10
 
+            def _run_clr_w65b_soundness():
+                w65b_src = os.path.join(tmp, "w65b_soundness.keel")
+                write_file(w65b_src, """fn fmt_entries(es: List[(Int, Int)]) -> String / {} {
+  let parts = List[String].build { out =>
+    let mut i = 0
+    while i < es.len {
+      let (k, v) = es[i]
+      out.push("${k}:${v}")
+      i = i + 1
+    }
+  }
+  parts.join(",")
+}
+
+fn s1_table_order_cow() -> String / Mut {
+  let m = MutMap[Int, Int].new()
+  let p0 = match m.insert(10, 100) { .Some(v) => v, .None => -1 }
+  ignore(m.insert(20, 200))
+  ignore(m.insert(30, 300))
+  ignore(m.insert(40, 400))
+  let p1 = match m.insert(20, 250) { .Some(v) => v, .None => -1 }
+  let r0 = match m.remove(30) { .Some(v) => v, .None => -1 }
+  ignore(m.insert(50, 500))
+  ignore(m.insert(30, 350))
+  let snap1 = m.snapshot()
+  ignore(m.remove(10))
+  ignore(m.insert(20, 999))
+  ignore(m.insert(60, 600))
+  let bm = Map[Int, Int].build { b =>
+    ignore(b.insert(1, 11))
+    ignore(b.insert(2, 22))
+    let prev = b.insert(1, 111)
+    match prev { .Some(x) => ignore(b.insert(3, x)), .None => unit }
+  }
+  let ms = MutSet[Int].new()
+  let mut k = 0
+  while k < 40 { ignore(ms.insert(k)); k = k + 1 }
+  k = 0
+  while k < 40 { if (k & 1) == 0 { ignore(ms.remove(k)) }; k = k + 1 }
+  let ssnap = ms.snapshot()
+  ignore(ms.insert(2))
+  "${p0}/${p1}/${r0}|"
+    .concat(fmt_entries(snap1.entries())).concat("|")
+    .concat(fmt_entries(m.entries())).concat("|")
+    .concat(fmt_entries(bm.entries())).concat("|")
+    .concat("${ssnap.len}/${ms.len}/${ssnap.contains(2)}/${ms.contains(2)}")
+}
+
+fn push_bad_byte(v: Int) -> Int / {} {
+  let bs = Bytes.build { b => b.push_byte(v) }
+  bs.len
+}
+
+fn s2_bytes_build() -> String / {} {
+  let w = 578437695752307201
+  let le = Bytes.build { b =>
+    b.push_byte(w & 255)
+    b.push_byte((w >>> 8) & 255)
+    b.push_byte((w >>> 16) & 255)
+    b.push_byte((w >>> 24) & 255)
+    b.push_byte((w >>> 32) & 255)
+    b.push_byte((w >>> 40) & 255)
+    b.push_byte((w >>> 48) & 255)
+    b.push_byte((w >>> 56) & 255)
+    b.push_byte((w >>> 4) & 15)
+  }
+  let be = Bytes.build { b =>
+    b.push_byte((w >>> 56) & 255)
+    b.push_byte((w >>> 48) & 255)
+    b.push_byte((w >>> 40) & 255)
+    b.push_byte((w >>> 32) & 255)
+    b.push_byte((w >>> 24) & 255)
+    b.push_byte((w >>> 16) & 255)
+    b.push_byte((w >>> 8) & 255)
+    b.push_byte(w & 255)
+  }
+  let outer = Bytes.build { ob =>
+    let mut i = 0
+    while i < 5000 { ob.push_byte(i & 255); i = i + 1 }
+    let inner = Bytes.build { ib =>
+      let mut j = 0
+      while j < 5000 { ib.push_byte((j * 3) & 255); j = j + 1 }
+    }
+    ob.push_byte(inner.byte_at(4999))
+  }
+  let e_hi = match recover { push_bad_byte(256) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e_lo = match recover { push_bad_byte(-1) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  "${le.byte_at(0)},${le.byte_at(7)},${le.byte_at(8)}|${be.byte_at(0)},${be.byte_at(7)}|${outer.len},${outer.byte_at(5000)}|${e_hi}|${e_lo}"
+}
+
+fn s3_simd_u8_i32() -> String / {} {
+  let u0 = U8x16.from_lanes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 250)
+  let u1 = U8x16.splat(10)
+  let us = u0.sat_add(u1).sat_sub(U8x16.splat(3))
+  let mut uacc = U8x16.splat(0)
+  let mut k = 0
+  while k < 4 {
+    uacc = uacc.add(U8x16.splat(k + 1))
+    k = k + 1
+  }
+  let um = u0.lt_mask(u1)
+  let ubs = um.bitselect(u0, u1).replace(0, 77)
+  let raw16 = ubs.to_bytes()
+  let ul = U8x16.load_bytes(raw16, 0)
+  let u_rt = ul.to_i32x4().to_i64x2().to_f64x2().to_u8x16()
+  let e_oob1 = match recover { U8x16.load_bytes(raw16, 1).sum_u64() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e_oob2 = match recover { U8x16.load_bytes(raw16, -1).sum_u64() } { .Err(f) => f.primary, .Ok(_) => "ok" }
+
+  let i0 = I32x4.from_lanes(-100, 200, -300, 2147483640)
+  let i1 = I32x4.splat(20)
+  let isat = i0.sat_add(i1).sat_sub(I32x4.from_lanes(5, 5, 2147483640, 0))
+  let ish = I32x4.from_lanes(-16, 32, -64, 128).shr(2).add(I32x4.splat(1).shl(3))
+  let iush = I32x4.from_lanes(-16, 32, -64, 128).ushr(28)
+  let im = i0.gt_mask(I32x4.splat(0))
+  let ibs = im.bitselect(i0, i0.neg()).replace(1, 42)
+  let i_rt = ibs.to_u8x16().to_f64x2().to_i64x2().to_i32x4()
+  "${us.sum_u64()}/${us.extract(15)}/${uacc.wrapping_sum()}/${u_rt.extract(0)}/${u_rt.sum_u64()}|"
+    .concat("${isat.sum_i64()}/${ish.sum_i64()}/${iush.sum_i64()}/${i_rt.extract(1)}/${i_rt.wrapping_sum()}|")
+    .concat("${e_oob1}|${e_oob2}")
+}
+
+fn fl_fwd(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc.wrapping_add(a[i].wrapping_add(b[i])); i = i + 1 }
+  acc
+}
+
+fn fl_rev(a: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = n - 1
+  let mut acc = 0
+  while i >= 0 { acc = acc.wrapping_mul(3).wrapping_add(a[i]); i = i - 1 }
+  acc
+}
+
+fn fl_stride2(a: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc.wrapping_add(a[i]); i = i + 2 }
+  acc
+}
+
+fn fl_offset(a: MutList[Int], lim: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < lim { acc = acc.wrapping_add(a[i + 1]); i = i + 1 }
+  acc
+}
+
+fn fl_cond(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    let av = a[i]
+    let bv = b[i]
+    if av > bv { acc = acc.wrapping_add(av - bv) } else { acc = acc.wrapping_add(bv - av) }
+    i = i + 1
+  }
+  acc
+}
+
+fn fl_2d(a: MutList[Int], base: Int, cols: Int) -> Int / Mut {
+  let mut c = 0
+  let mut acc = 0
+  while c < cols { acc = acc.wrapping_add(a[base + c]); c = c + 1 }
+  acc
+}
+
+fn fl_imm(xs: List[Int], q: Int) -> Int / {} {
+  let mut i = 0
+  let mut acc = xs.len * 1000
+  while i < xs.len { acc = acc + xs[i]; i = i + 1 }
+  match xs.get(q) { .Some(v) => acc + v, .None => acc - 1 }
+}
+
+fn s4_fast_loops() -> String / Mut {
+  let a = MutList[Int].new()
+  let b = MutList[Int].new()
+  let mut i = 0
+  while i < 6 { a.push((i + 1) * 10); b.push(i * 7); i = i + 1 }
+  let ok_vals = "${fl_fwd(a, b, 6)}/${fl_rev(a, 6)}/${fl_rev(a, 0)}/${fl_stride2(a, 6)}/${fl_offset(a, 5)}/${fl_cond(a, b, 6)}/${fl_2d(a, 2, 4)}/${fl_imm([3, 5, 7], 1)}/${fl_imm([], 0)}"
+  let e1 = match recover { fl_fwd(a, b, 7) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e2 = match recover { fl_rev(a, 7) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e3 = match recover { fl_offset(a, 6) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e4 = match recover { fl_2d(a, -1, 3) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let e5 = match recover { fl_2d(a, 4, 3) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let big_a = MutList[Int].new(); big_a.push(9223372036854775807)
+  let neg_b = MutList[Int].new(); neg_b.push(-5)
+  let e6 = match recover { fl_cond(big_a, neg_b, 1) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  ok_vals.concat("|").concat([e1, e2, e3, e4, e5, e6].join(","))
+}
+
+fn six_defers(log: Atomic[Int], boom: Bool) -> Int / Mut {
+  defer { ignore(log.fetch_add(1)) }
+  defer { ignore(log.fetch_add(10)) }
+  defer { ignore(log.fetch_add(100)) }
+  defer { ignore(log.fetch_add(1000)) }
+  let k = 10000
+  let m = 100000
+  defer { ignore(log.fetch_add(k)) }
+  defer { ignore(log.fetch_add(k + m - 10000)) }
+  if boom { panic("six_boom") }
+  77
+}
+
+fn defer_double_panic() -> Int / {} {
+  defer { panic("defer_err") }
+  panic("primary_err")
+}
+
+fn recover_intermediate_cell() -> String / {} {
+  let mut st = 1
+  let r = match recover {
+    st = 2
+    if st == 2 { panic("mid_panic") }
+    st = 3
+    st
+  } {
+    .Ok(v) => "ok:${v}",
+    .Err(f) => f.primary
+  }
+  "${st}:${r}"
+}
+
+fn s5_guards_atomics_dispatch() -> String / Mut {
+  let ai = Atomic[Int].new(10)
+  ai.store(20)
+  let old_fa = ai.fetch_add(5)
+  let cas1 = match ai.compare_exchange(25, 99) { .Ok(v) => "ok:${v}", .Err(v) => "err:${v}" }
+  let cas2 = match ai.compare_exchange(25, 111) { .Ok(v) => "ok:${v}", .Err(v) => "err:${v}" }
+  let ab = Atomic[Bool].new(false)
+  let bcas = match ab.compare_exchange(false, true) { .Ok(v) => v, .Err(v) => v }
+  let aov = Atomic[Int].new(9223372036854775807)
+  let e_aov = match recover { aov.fetch_add(1) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+
+  let dlog = Atomic[Int].new(0)
+  let d1 = six_defers(dlog, false)
+  let d2 = match recover { six_defers(dlog, true) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+  let dp = match recover { defer_double_panic() } {
+    .Err(f) => "${f.primary}:${f.suppressed.len}",
+    .Ok(_) => "ok"
+  }
+  let rc = recover_intermediate_cell()
+
+  let c0: fn(Int) -> Int / {} = x => x * 3 + 1
+  let bias = 17
+  let c1: fn(Int) -> Int / {} = x => x + bias
+  let b2 = 5
+  let c2: fn(Int) -> Int / {} = x => x * bias + b2
+  let fns1: List[fn(Int) -> Int / {}] = [c0, c1, c2]
+  let mut s1 = 0
+  let mut i = 0
+  while i < fns1.len { s1 = s1 + fns1[i](10); i = i + 1 }
+
+  let g0: fn(Int, Int) -> Int / {} = (x, y) => x - y
+  let g1: fn(Int, Int) -> Int / {} = (x, y) => x + y + bias
+  let g2: fn(Int, Int) -> Int / {} = (_, _) => panic("ind2_boom")
+  let fns2: List[fn(Int, Int) -> Int / {}] = [g0, g1, g2]
+  let v20 = fns2[0](30, 8)
+  let v21 = fns2[1](30, 8)
+  let v22 = match recover { fns2[2](1, 2) } { .Err(f) => f.primary, .Ok(_) => "ok" }
+
+  "${old_fa}/${ai.load()}/${cas1}/${cas2}/${bcas}/${ab.load()}/${e_aov}|"
+    .concat("${d1}/${d2}/${dlog.load()}/${dp}/${rc}|")
+    .concat("${s1}/${v20}/${v21}/${v22}")
+}
+
+fn main() -> String / Mut {
+  [
+    s1_table_order_cow(),
+    s2_bytes_build(),
+    s3_simd_u8_i32(),
+    s4_fast_loops(),
+    s5_guards_atomics_dispatch()
+  ].join(" || ")
+}
+""")
+                clr_r = run_cmd([keel, "--run-clr", "--file", w65b_src], env=clr_env)
+                clr_out = clr_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                nat_r = run_cmd([keel, "--run-native", "--file", w65b_src], env=clr_env)
+                nat_out = nat_r.stdout.decode("utf-8").replace("\r\n", "\n")
+                assert clr_out == nat_out and "six_boom" in clr_out and "primary_err:1" in clr_out and "2:mid_panic" in clr_out, (
+                    f"W65B soundness regression failed:\n  clr={clr_out!r}\n  nat={nat_out!r}"
+                )
+                return 5
+
             tasks.append(_run_clr_dll)
             tasks.append(_run_clr_w5_soundness)
+            tasks.append(_run_clr_w65b_soundness)
             for cname, code_src, want_rc, want_err in (
                 ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
                 ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
