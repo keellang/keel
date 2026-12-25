@@ -3284,49 +3284,66 @@ public final class KeelRt {
         throw new IllegalStateException("unary: " + op);
     }
     public static Object binary(int spanId, String op, Object a, Object b) {
+        if (a instanceof Long) {
+            return binaryLong(spanId, op, ((Long) a).longValue(), ((Long) b).longValue());
+        }
         if (a instanceof Boolean) {
             boolean x = ((Boolean) a).booleanValue();
             boolean y = ((Boolean) b).booleanValue();
             return Boolean.valueOf("&&".equals(op) ? (x && y) : (x || y));
         }
-        if (a instanceof Long) {
-            long x = ((Long) a).longValue();
-            long y = ((Long) b).longValue();
-            if ("+".equals(op)) return Long.valueOf(checkedAdd(spanId, "integer overflow", x, y));
-            if ("-".equals(op)) return Long.valueOf(checkedSub(spanId, "integer overflow", x, y));
-            if ("*".equals(op)) return Long.valueOf(checkedMul(spanId, "integer overflow", x, y));
-            if ("/".equals(op)) {
-                if (y == 0L) panicAt(spanId, "division by zero");
-                if (x == Long.MIN_VALUE && y == -1L) panicAt(spanId, "integer overflow");
-                return Long.valueOf(x / y);
+        return binaryOther(spanId, op, a, b);
+    }
+    private static Object binaryLong(int spanId, String op, long x, long y) {
+        if (op == null) return binaryLongSlow(spanId, op, x, y);
+        int len = op.length();
+        if (len == 1) {
+            switch (op.charAt(0)) {
+                case '<': return Boolean.valueOf(x < y);
+                case '>': return Boolean.valueOf(x > y);
+                case '+': return Long.valueOf(checkedAdd(spanId, "integer overflow", x, y));
+                case '-': return Long.valueOf(checkedSub(spanId, "integer overflow", x, y));
+                case '^': return Long.valueOf(x ^ y);
+                case '&': return Long.valueOf(x & y);
+                case '|': return Long.valueOf(x | y);
+                case '*': return Long.valueOf(checkedMul(spanId, "integer overflow", x, y));
+                default: return binaryLongSlow(spanId, op, x, y);
             }
-            if ("%".equals(op)) {
-                if (y == 0L) panicAt(spanId, "division by zero");
-                return Long.valueOf(x % y);
-            }
-            if ("|".equals(op)) return Long.valueOf(x | y);
-            if ("&".equals(op)) return Long.valueOf(x & y);
-            if ("^".equals(op)) return Long.valueOf(x ^ y);
-            if ("<<".equals(op)) {
-                if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
-                return Long.valueOf(x << y);
-            }
-            if (">>".equals(op)) {
-                if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
-                return Long.valueOf(x >> y);
-            }
-            if (">>>".equals(op)) {
-                if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
-                return Long.valueOf(x >>> y);
-            }
-            if ("..".equals(op)) return new KRange(x, y, true);
-            if ("..<".equals(op)) return new KRange(x, y, false);
-            if ("<".equals(op)) return Boolean.valueOf(x < y);
-            if ("<=".equals(op)) return Boolean.valueOf(x <= y);
-            if (">".equals(op)) return Boolean.valueOf(x > y);
-            if (">=".equals(op)) return Boolean.valueOf(x >= y);
-            throw new IllegalStateException("int binary: " + op);
         }
+        if (len == 2 && op.charAt(1) == '=') {
+            char c0 = op.charAt(0);
+            if (c0 == '<') return Boolean.valueOf(x <= y);
+            if (c0 == '>') return Boolean.valueOf(x >= y);
+        }
+        return binaryLongSlow(spanId, op, x, y);
+    }
+    private static Object binaryLongSlow(int spanId, String op, long x, long y) {
+        if ("/".equals(op)) {
+            if (y == 0L) panicAt(spanId, "division by zero");
+            if (x == Long.MIN_VALUE && y == -1L) panicAt(spanId, "integer overflow");
+            return Long.valueOf(x / y);
+        }
+        if ("%".equals(op)) {
+            if (y == 0L) panicAt(spanId, "division by zero");
+            return Long.valueOf(x % y);
+        }
+        if ("<<".equals(op)) {
+            if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
+            return Long.valueOf(x << y);
+        }
+        if (">>".equals(op)) {
+            if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
+            return Long.valueOf(x >> y);
+        }
+        if (">>>".equals(op)) {
+            if (y < 0L || y >= 64L) panicAt(spanId, "shift count out of range");
+            return Long.valueOf(x >>> y);
+        }
+        if ("..".equals(op)) return new KRange(x, y, true);
+        if ("..<".equals(op)) return new KRange(x, y, false);
+        throw new IllegalStateException("int binary: " + op);
+    }
+    private static Object binaryOther(int spanId, String op, Object a, Object b) {
         if (a instanceof KFloat) {
             long ab = ((KFloat) a).bits;
             long bb = ((KFloat) b).bits;
@@ -3344,27 +3361,36 @@ public final class KeelRt {
         return Boolean.valueOf(cmp >= 0);
     }
     public static Object intOp(int spanId, String op, Object[] args) {
-        if (args.length == 1) {
-            Object a = args[0];
-            if ("to_string".equals(op)) return scalarString(a);
-            if ("to_bits".equals(op)) return Long.valueOf(((KFloat) a).bits);
-            if ("to_int".equals(op)) {
-                long bits = ((KFloat) a).bits;
-                if (isNanBits(bits)) panicAt(spanId, "float to int out of range");
-                double f = Double.longBitsToDouble(bits);
-                double limit = 9223372036854775808.0;
-                if (f != f || f < -limit || f >= limit) panicAt(spanId, "float to int out of range");
-                return Long.valueOf((long) f);
-            }
-            long x = ((Long) a).longValue();
-            if ("to_float".equals(op)) return new KFloat(Double.doubleToRawLongBits((double) x));
-            if ("checked_neg".equals(op)) return x == Long.MIN_VALUE ? none() : some(Long.valueOf(-x));
-            if ("wrapping_neg".equals(op)) return Long.valueOf(-x);
-            if ("saturating_neg".equals(op)) return Long.valueOf(x == Long.MIN_VALUE ? Long.MAX_VALUE : -x);
-            throw new IllegalStateException("intOp1: " + op);
+        if (args.length != 1) {
+            long x = ((Long) args[0]).longValue();
+            long y = ((Long) args[1]).longValue();
+            if ("wrapping_add".equals(op)) return Long.valueOf(x + y);
+            if ("wrapping_sub".equals(op)) return Long.valueOf(x - y);
+            if ("wrapping_mul".equals(op)) return Long.valueOf(x * y);
+            return intOp2Slow(spanId, op, x, y);
         }
-        long x = ((Long) args[0]).longValue();
-        long y = ((Long) args[1]).longValue();
+        return intOp1Slow(spanId, op, args);
+    }
+    private static Object intOp1Slow(int spanId, String op, Object[] args) {
+        Object a = args[0];
+        if ("to_string".equals(op)) return scalarString(a);
+        if ("to_bits".equals(op)) return Long.valueOf(((KFloat) a).bits);
+        if ("to_int".equals(op)) {
+            long bits = ((KFloat) a).bits;
+            if (isNanBits(bits)) panicAt(spanId, "float to int out of range");
+            double f = Double.longBitsToDouble(bits);
+            double limit = 9223372036854775808.0;
+            if (f != f || f < -limit || f >= limit) panicAt(spanId, "float to int out of range");
+            return Long.valueOf((long) f);
+        }
+        long x = ((Long) a).longValue();
+        if ("to_float".equals(op)) return new KFloat(Double.doubleToRawLongBits((double) x));
+        if ("checked_neg".equals(op)) return x == Long.MIN_VALUE ? none() : some(Long.valueOf(-x));
+        if ("wrapping_neg".equals(op)) return Long.valueOf(-x);
+        if ("saturating_neg".equals(op)) return Long.valueOf(x == Long.MIN_VALUE ? Long.MAX_VALUE : -x);
+        throw new IllegalStateException("intOp1: " + op);
+    }
+    private static Object intOp2Slow(int spanId, String op, long x, long y) {
         if ("checked_add".equals(op)) {
             long r = x + y;
             return ((x ^ r) & (y ^ r)) < 0L ? none() : some(Long.valueOf(r));
@@ -3385,9 +3411,6 @@ public final class KeelRt {
         if ("checked_shl".equals(op)) return (y < 0L || y >= 64L) ? none() : some(Long.valueOf(x << y));
         if ("checked_shr".equals(op)) return (y < 0L || y >= 64L) ? none() : some(Long.valueOf(x >> y));
         if ("checked_ushr".equals(op)) return (y < 0L || y >= 64L) ? none() : some(Long.valueOf(x >>> y));
-        if ("wrapping_add".equals(op)) return Long.valueOf(x + y);
-        if ("wrapping_sub".equals(op)) return Long.valueOf(x - y);
-        if ("wrapping_mul".equals(op)) return Long.valueOf(x * y);
         if ("wrapping_div".equals(op)) {
             if (y == 0L) panicAt(spanId, "division by zero");
             return Long.valueOf(x / y);
@@ -3648,6 +3671,13 @@ public final class KeelRt {
         throw new IllegalStateException("stringOp: " + op);
     }
     public static Object index(int spanId, Object recvObj, Object sub) {
+        if (recvObj instanceof KList && sub instanceof Long) {
+            KList l = (KList) recvObj;
+            return l.getObj(checkIndex(spanId, l.size(), ((Long) sub).longValue()));
+        }
+        return indexSlow(spanId, recvObj, sub);
+    }
+    private static Object indexSlow(int spanId, Object recvObj, Object sub) {
         Object recv = unwrapContents(recvObj);
         if (recv instanceof KList) {
             KList l = (KList) recv;
