@@ -1466,6 +1466,11 @@ function decodeWasmUtf8(u8, ptr, len) {
       if (u8[i] >= 0x80) { ascii = false; break; }
     }
     if (ascii) {
+      if (len <= 16) {
+        let s = "";
+        for (let i = ptr; i < end; i++) s += String.fromCharCode(u8[i]);
+        return s;
+      }
       if (HAS_NODE_BUFFER) return Buffer.from(u8.buffer, ptr, len).toString("latin1");
       return String.fromCharCode.apply(null, u8.subarray(ptr, end));
     }
@@ -5063,7 +5068,7 @@ class Runtime {
         }
         case OP_TAG_IS: body.push(`${R(d)}=${R(a0)}.tag===sites[${q}].imm;`); break;
         case OP_UNARY: { const imm = sites[q].imm; if (imm === "!") body.push(`${R(d)}=!${R(a0)};`); else if (imm === "~") body.push(`${R(d)}=~${R(a0)};`); else body.push(emitSlow(op, q, d, a0, a1)); break; }
-        case OP_BIN_OTHER: { const imm = sites[q].imm; if (imm === "*" || imm === "+" || imm === "-" || imm === "&" || imm === "|" || imm === "^" || imm === "%") { body.push(`${R(d)}=E.binary(sites[${q}].at,${JSON.stringify(imm)},${R(a0)},${R(a1)});`); } else { body.push(emitSlow(op, q, d, a0, a1)); } break; }
+        case OP_BIN_OTHER: { const imm = sites[q].imm; if (imm === "&&") body.push(`${R(d)}=${R(a0)}&&${R(a1)};`); else if (imm === "||") body.push(`${R(d)}=${R(a0)}||${R(a1)};`); else if (imm === "*" || imm === "+" || imm === "-" || imm === "&" || imm === "|" || imm === "^" || imm === "%") { body.push(`${R(d)}=E.binary(sites[${q}].at,${JSON.stringify(imm)},${R(a0)},${R(a1)});`); } else { body.push(emitSlow(op, q, d, a0, a1)); } break; }
         case OP_INDEX:
           body.push(`{const _v=E.contents(${R(a0)}),_b=${R(a1)};if(typeof _b==="bigint"&&_v.k==="list"){if(_b<0n||_b>=_v.items.length)throw new E.Panic("index out of bounds",sites[${q}].at);${R(d)}=_v.items[Number(_b)];}else if(typeof _b==="bigint"&&_v.k==="bytes"){if(_b<0n||_b>=_v.data.length)throw new E.Panic("index out of bounds",sites[${q}].at);${R(d)}=E.BYTE_BIG[_v.data[Number(_b)]];}else${emitSlow(op, q, d, a0, a1)}}`);
           break;
