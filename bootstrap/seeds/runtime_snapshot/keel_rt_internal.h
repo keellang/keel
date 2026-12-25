@@ -421,6 +421,30 @@ typedef struct KeelObjClosure {
     KeelVal captures[];
 } KeelObjClosure;
 
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(KeelObjClosure, fn_id) == 24 &&
+               offsetof(KeelObjClosure, len) == 32 &&
+               offsetof(KeelObjClosure, captures) == 40,
+               "KeelObjClosure layout (64-bit)");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(offsetof(KeelObjClosure, fn_id) == 16 &&
+               offsetof(KeelObjClosure, len) == 20 &&
+               offsetof(KeelObjClosure, captures) == 24,
+               "KeelObjClosure layout (32-bit)");
+#endif
+
+#define KEEL_FAST_II_I_MAX_DEPTH 16
+
+typedef struct KeelFastFnTable {
+    int32_t count;     /* == rt->mod->fn_count (immutable once allocated) */
+    int32_t reserved;  /* 0; keeps fns[] 8-byte aligned on 64-bit and 32-bit */
+    void *fns[];       /* opaque fastcc { i32, i64 }(*)(i64, i64) pointers */
+} KeelFastFnTable;
+
+_Static_assert(offsetof(KeelFastFnTable, count) == 0 &&
+               offsetof(KeelFastFnTable, fns) == 8,
+               "KeelFastFnTable layout must match LLVM { i32, i32, [0 x ptr] }");
+
 typedef struct KeelObjEvidence {
     KeelObjHdr hdr;
     const char *owner;
@@ -816,6 +840,10 @@ struct KeelRt {
     uint32_t wait_token_pool_count;
     KeelWaitNode *wait_node_pool;
     uint32_t wait_node_pool_count;
+
+    /* Per-KeelRt fast indirect dispatch side table (owned when fast_ii_i_owned) */
+    KeelFastFnTable *fast_ii_i_tbl;
+    bool fast_ii_i_owned;
 };
 
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
@@ -1149,6 +1177,9 @@ KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                                 int32_t max_fast_depth);
 int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
                             int32_t st, int32_t resume_dst, int32_t next_pc);
+int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                    int32_t fn_id, void *fast_fn);
+const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame);
 void keel_task_push_frame(KeelObjTask *task, KeelFrame *f);
 int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                             const KeelVal *arg_vals, int32_t argc,

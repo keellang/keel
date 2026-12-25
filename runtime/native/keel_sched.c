@@ -340,6 +340,40 @@ void keel_frame_pool_destroy(KeelRt *rt) {
         rt->frame_pool[b] = NULL;
         rt->frame_pool_count[b] = 0;
     }
+    if (rt->fast_ii_i_owned && rt->fast_ii_i_tbl) {
+        free(rt->fast_ii_i_tbl);
+    }
+    rt->fast_ii_i_tbl = NULL;
+    rt->fast_ii_i_owned = false;
+}
+
+int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                    int32_t fn_id, void *fast_fn) {
+    if (rt && rt->worker_id == 0 && rt->mod && fast_fn != NULL &&
+        fn_id >= 0 && fn_id < rt->mod->fn_count) {
+        if (!rt->fast_ii_i_tbl) {
+            size_t n = (size_t)rt->mod->fn_count;
+            size_t sz = keel_flex_alloc_size(sizeof(KeelFastFnTable),
+                                             offsetof(KeelFastFnTable, fns),
+                                             n, sizeof(void *), 0);
+            KeelFastFnTable *tbl = (KeelFastFnTable *)calloc(1, sz);
+            if (!tbl) abort();
+            tbl->count = rt->mod->fn_count;
+            rt->fast_ii_i_tbl = tbl;
+            rt->fast_ii_i_owned = true;
+        }
+        if (rt->fast_ii_i_owned && fn_id < rt->fast_ii_i_tbl->count) {
+            rt->fast_ii_i_tbl->fns[fn_id] = fast_fn;
+        }
+    }
+    return keel_rt_closure_make(rt, frame, dst, fn_id, NULL, 0);
+}
+
+const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame) {
+    if (!rt || !frame || !rt->fast_ii_i_tbl) return NULL;
+    if (rt->prof != NULL || rt->ticks_needed != 0 || rt->has_fatal) return NULL;
+    if (frame->depth > rt->max_call_depth - KEEL_FAST_II_I_MAX_DEPTH) return NULL;
+    return rt->fast_ii_i_tbl;
 }
 
 int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth) {
@@ -3348,6 +3382,8 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
     wrt->par_depth = parent_rt->par_depth + 1u;
     wrt->held_mutex_count = 0;
     wrt->bt_parent_frame = caller_frame;
+    wrt->fast_ii_i_tbl = parent_rt->fast_ii_i_tbl;
+    wrt->fast_ii_i_owned = false;
     keel_rt_sync_nursery_limit(wrt);
     slot->result_count = 0;
 }
