@@ -798,7 +798,91 @@ def suite_native_c_runtime():
             ])
             return 2
 
-        checks += sum(parallel_call([_run_abi_v05, _run_cpp_linkage, _run_nm_surface, _run_gc_smoke]))
+        def _run_gc_large_pool():
+            lp_src = os.path.join(tmp, "test_gc_large_pool.c")
+            lp_bin = os.path.join(tmp, "test_gc_large_pool" + EXE_EXT)
+            write_file(
+                lp_src,
+                '#include "keel_rt_internal.h"\n'
+                '#include <stdio.h>\n'
+                '#include <stdlib.h>\n'
+                '#define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\\n", (msg)); return 1; } } while (0)\n'
+                'int main(void) {\n'
+                '    KeelRt *rt = keel_rt_create(NULL, 512, false);\n'
+                '    ASSERT(!rt->gc_stress_enabled && rt->nursery_cap == (32u * 1024u * 1024u), "explicit 32MiB nursery");\n'
+                '    KeelObjByteBuf *b256 = keel_alloc_byte_buf(rt, 262144u);\n'
+                '    ASSERT((b256->hdr.flags & KEEL_GC_OLD) != 0, "256KiB leaf byte buf pretenured");\n'
+                '    ASSERT(rt->gc_stats.old_direct_allocs == 1 && keel_rt_nursery_used(rt) == 0, "no nursery use for 256KiB leaf");\n'
+                '    uintptr_t b256_addr = (uintptr_t)b256;\n'
+                '    size_t b256_sz = b256->hdr.obj_size;\n'
+                '    KeelObjByteBuf *b128 = keel_alloc_byte_buf(rt, 131072u);\n'
+                '    ASSERT((b128->hdr.flags & KEEL_GC_OLD) == 0, "128KiB leaf stays in nursery");\n'
+                '    KeelObjValArray *va = keel_alloc_val_array(rt, 32768u);\n'
+                '    ASSERT((va->hdr.flags & KEEL_GC_OLD) == 0, "512KiB pointer-bearing ValArray stays in nursery");\n'
+                '    size_t mark = rt->temp_root_count;\n'
+                '    size_t r64 = keel_gc_root_push(rt, keel_val_obj(&keel_alloc_byte_buf(rt, 65536u)->hdr));\n'
+                '    keel_gc_minor(rt);\n'
+                '    KeelObjHdr *b64 = keel_val_as_obj(rt->temp_roots[r64]);\n'
+                '    ASSERT(b64 && (b64->flags & KEEL_GC_OLD) != 0, "64KiB promoted to old gen");\n'
+                '    size_t b64_sz = b64->obj_size;\n'
+                '    keel_gc_root_pop(rt, mark);\n'
+                '    /* Also allocate a distinct size in the same bucket (300KiB) to test exact-size matching + interior unlink. */\n'
+                '    KeelObjByteBuf *b300 = keel_alloc_byte_buf(rt, 307200u);\n'
+                '    uintptr_t b300_addr = (uintptr_t)b300;\n'
+                '    size_t b300_sz = b300->hdr.obj_size;\n'
+                '    keel_gc_major(rt);\n'
+                '    ASSERT(rt->old_large_pool_bytes == b64_sz + b256_sz + b300_sz, "all three dead large blocks pooled");\n'
+                '    /* Inspect bucket 10 head and deliberately request the OTHER size first to guarantee interior unlink. */\n'
+                '    KeelObjHdr *b10_head = rt->old_large_freelist[10];\n'
+                '    ASSERT(b10_head && b10_head->gc_next && !b10_head->gc_next->gc_next, "bucket 10 holds both 256KiB and 300KiB");\n'
+                '    if (b10_head->obj_size == b256_sz) {\n'
+                '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
+                '        ASSERT((uintptr_t)b300_2 == b300_addr, "interior 300KiB reused from bucket 10");\n'
+                '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 256KiB preserved after interior unlink");\n'
+                '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
+                '        ASSERT((uintptr_t)b256_2 == b256_addr, "remaining head 256KiB reused");\n'
+                '    } else {\n'
+                '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
+                '        ASSERT((uintptr_t)b256_2 == b256_addr, "interior 256KiB reused from bucket 10");\n'
+                '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 300KiB preserved after interior unlink");\n'
+                '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
+                '        ASSERT((uintptr_t)b300_2 == b300_addr, "remaining head 300KiB reused");\n'
+                '    }\n'
+                '    ASSERT(rt->old_large_pool_bytes == b64_sz, "remaining 64KiB block intact after bucket 10 reuse");\n'
+                '    /* Demand-bounded retention: sweep 3 x 256KiB + 300KiB, reuse only 1, verify exact upper & lower retention bounds. */\n'
+                '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
+                '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
+                '    keel_gc_major(rt);\n'
+                '    ASSERT(rt->old_large_pool_bytes == 3u * b256_sz + b300_sz, "unused 64KiB drained; 3x256KiB + 300KiB cached");\n'
+                '    KeelObjByteBuf *one_hit = keel_alloc_byte_buf(rt, 262144u);\n'
+                '    ASSERT(one_hit != NULL && rt->old_large_pool_bytes == 2u * b256_sz + b300_sz, "single hit removes exactly one 256KiB block");\n'
+                '    keel_gc_major(rt);\n'
+                '    /* Before sweep: 3 idle blocks remained with hits == 1 -> trimmed to 1 idle block, then 1 swept (256KiB). */\n'
+                '    ASSERT(rt->old_large_pool_bytes == 2u * b256_sz || rt->old_large_pool_bytes == b256_sz + b300_sz,\n'
+                '           "single hit retains exactly one idle block plus one swept block");\n'
+                '    keel_gc_major(rt);\n'
+                '    ASSERT(rt->old_large_pool_bytes == 0u, "idle bucket fully drained after 0-hit major GC");\n'
+                '    rt->gc_stress_enabled = true;\n'
+                '    keel_rt_sync_nursery_limit(rt);\n'
+                '    KeelObjHdr *old_s = keel_gc_alloc_old(rt, KEEL_OBJ_BYTE_BUF, 262176u);\n'
+                '    ASSERT(old_s != NULL, "direct old alloc in stress mode");\n'
+                '    keel_gc_major(rt);\n'
+                '    ASSERT(rt->old_large_pool_bytes == 0u, "stress mode bypasses large recycle pool");\n'
+                '    keel_rt_destroy(rt);\n'
+                '    return 0;\n'
+                '}\n',
+            )
+            run_cmd([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}",
+                     lp_src, *rt_objs, "-o", lp_bin, *LINK_LIBS])
+            lp_env = make_env({
+                "KEEL_GC_STRESS": "0",
+                "KEEL_GC_NURSERY_BYTES": str(32 * 1024 * 1024),
+                "KEEL_GC_MAJOR_BYTES": str(64 * 1024 * 1024),
+            })
+            run_cmd([lp_bin], cwd=tmp, env=lp_env)
+            return 1
+
+        checks += sum(parallel_call([_run_abi_v05, _run_cpp_linkage, _run_nm_surface, _run_gc_smoke, _run_gc_large_pool]))
 
     # 7. Golden KMI v1 hex fixture: exact 827 bytes, KMI1 magic, version=1, and valid BLAKE2b-256 trailer.
     golden_hex = open(os.path.join(REPO, "test/fixtures/golden_kmi_v1.hex"), "r", encoding="utf-8").read().strip()

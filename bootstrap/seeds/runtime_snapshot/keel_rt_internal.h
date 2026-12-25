@@ -680,6 +680,13 @@ typedef struct KeelOutputEvent {
 } KeelOutputEvent;
 
 #define KEEL_DEFAULT_WORKER_NURSERY_BYTES (256u * 1024u)
+#define KEEL_OLD_SLAB_MAX_BYTES           256u
+#define KEEL_OLD_SLAB_CLASSES             33u
+#define KEEL_OLD_SLAB_CHUNK_SZ            (64u * 1024u)
+#define KEEL_OLD_SLAB_TAG                 0x51AB0001u
+#define KEEL_OLD_LARGE_BUCKETS            15u
+#define KEEL_OLD_LARGE_MAX_BYTES          ((4u * 1024u * 1024u) + 4096u)
+#define KEEL_OLD_LARGE_POOL_CAP           (128u * 1024u * 1024u)
 
 struct KeelRt {
     KeelRtHeader hdr; /* MUST BE OFFSET 0 (ABI v2 contract with LLVM IR) */
@@ -797,9 +804,12 @@ struct KeelRt {
     size_t stack_arena_cap;
     uint64_t stack_arena_epoch;
 
-    /* Per-KeelRt small-object old-gen slab pool (worker_id == 0 only, <= 256B) */
-    KeelObjHdr *old_freelist[33];
+    /* Per-KeelRt old-gen small slab (<= 256B) & bounded large-block pool (worker_id == 0 only) */
+    KeelObjHdr *old_freelist[KEEL_OLD_SLAB_CLASSES];
     struct KeelOldSlabChunk *old_slabs;
+    KeelObjHdr *old_large_freelist[KEEL_OLD_LARGE_BUCKETS];
+    size_t old_large_pool_bytes;
+    uint32_t old_large_bucket_hits[KEEL_OLD_LARGE_BUCKETS];
 
     /* Per-KeelRt WaitToken / WaitNode freelists (single-threaded owner only) */
     KeelWaitToken *wait_token_pool;
@@ -864,11 +874,6 @@ static inline void keel_wait_node_free(KeelWaitNode *n) {
     }
     free(n);
 }
-
-#define KEEL_OLD_SLAB_MAX_BYTES 256u
-#define KEEL_OLD_SLAB_CLASSES   33u
-#define KEEL_OLD_SLAB_CHUNK_SZ  (64u * 1024u)
-#define KEEL_OLD_SLAB_TAG       0x51AB0001u
 
 typedef struct KeelOldSlabChunk {
     struct KeelOldSlabChunk *next;
