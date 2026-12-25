@@ -1,0 +1,622 @@
+package keel_compiler version "1.4.0"
+module jvm.jvm_unbox_plan
+
+import module ir.ir
+import module jvm.jvm_class as jc
+import module jvm.jvm_unbox_ops as uops
+import module jvm.jvm_unbox_opt as uopt
+import module jvm.jvm_w5_opt as w5
+
+// Planning analyses and physical local-slot allocation for direct unboxed JVM bytecode.
+
+const rt_cls: String = "KeelRt"
+const obj_cls: String = "java/lang/Object"
+
+pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
+  f.effects.len == 0 && f.eff_params.len == 0 &&
+    match f.declared { .None => true, .Some(es) => es.len == 0 }
+
+fn mut_only(es: List[String]) -> Bool / {} {
+  let mut ok = true
+  let mut i = 0
+  while i < es.len {
+    if es[i] != "Mut" { ok = false }
+    i = i + 1
+  }
+  ok
+}
+
+pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} =
+  f.eff_params.len == 0 && mut_only(f.effects) &&
+    match f.declared { .None => true, .Some(es) => mut_only(es) }
+
+pub fn opcode_supported(op: ir.Opcode) -> Bool / {} = match op {
+  .DeferPush => false,
+  .DeferRun => false,
+  .RecoverEnter(_) => false,
+  .RecoverExit => false,
+  .Trace => false,
+  .IoOp(_) => false,
+  .AsyncIoOp(_) => false,
+  .AtomicOp(_) => false,
+  .MutexOp(_) => false,
+  .ChannelOp(_) => false,
+  .TaskOp(_) => false,
+  .AsyncSpawn => false,
+  .AsyncAwait => false,
+  .AsyncScope => false,
+  .ParMap => false,
+  .ParReduce => false,
+  .CollectionOp(m) => m != "map" && m != "for_each",
+  .BuilderOp(m) => m != "map" && m != "for_each",
+  _ => true
+}
+
+pub fn compute_ctfe_reachable(prog: ir.Program, fn_ids: Map[String, Int]) -> Map[Int, Bool] / Mut {
+  let reach = MutMap[Int, Bool].new()
+  let q = MutList[Int].new()
+  let mut i = 0
+  while i < prog.consts.len {
+    match fn_ids.get(prog.consts[i].1) {
+      .Some(id) => match reach.get(id) {
+        .None => { ignore(reach.insert(id, true)); q.push(id) },
+        .Some(_) => unit
+      },
+      .None => unit
+    }
+    i = i + 1
+  }
+  let mut head = 0
+  while head < q.len {
+    let fid = q[head]
+    head = head + 1
+    let f = prog.functions[fid]
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        let target: Option[String] = match b.code[ii].op {
+          .CallDirect(n) => .Some(n),
+          .ClosureMake(n) => .Some(n),
+          _ => .None
+        }
+        match target {
+          .Some(n) => match fn_ids.get(n) {
+            .Some(tid) => match reach.get(tid) {
+              .None => { ignore(reach.insert(tid, true)); q.push(tid) },
+              .Some(_) => unit
+            },
+            .None => unit
+          },
+          .None => unit
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+  }
+  reach.snapshot()
+}
+
+pub fn collect_const_info(prog: ir.Program, fn_ids: Map[String, Int]) -> (Map[String, uops.ScalarConst], Map[String, Int]) / Mut {
+  let out = MutMap[String, uops.ScalarConst].new()
+  let cids = MutMap[String, Int].new()
+  let mut i = 0
+  while i < prog.consts.len {
+    let (cname, init_name) = prog.consts[i]
+    ignore(cids.insert(cname, i))
+    match fn_ids.get(init_name) {
+      .Some(fid) => {
+        let f = prog.functions[fid]
+        if f.blocks.len == 1 && f.blocks[0].code.len == 1 {
+          let ins = f.blocks[0].code[0]
+          match f.blocks[0].term {
+            .Return(rv) if rv == ins.dst => match ins.op {
+              .Lit(.LInt(v)) => ignore(out.insert(cname, .SCInt(v))),
+              .Lit(.LFloat(bits)) => ignore(out.insert(cname, .SCFloat(bits))),
+              .Lit(.LBool(b)) => ignore(out.insert(cname, .SCBool(b))),
+              .Lit(.LRune(cp_v)) => ignore(out.insert(cname, .SCRune(cp_v))),
+              _ => unit
+            },
+            _ => unit
+          }
+        }
+      },
+      .None => unit
+    }
+    i = i + 1
+  }
+  (out.snapshot(), cids.snapshot())
+}
+
+pub fn build_schema_maps(prog: ir.Program) -> (Map[String, Map[String, Int]], Map[String, Int], Map[String, Int]) / Mut {
+  let sfields = MutMap[String, Map[String, Int]].new()
+  let skinds = MutMap[String, Int].new()
+  let sids = MutMap[String, Int].new()
+  let mut i = 0
+  while i < prog.schemas.len {
+    let (sname, sch) = prog.schemas[i]
+    ignore(sids.insert(sname, i))
+    match ir.schema_body(sch) {
+      .Record(fs) => {
+        ignore(skinds.insert(sname, 0))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Class(fs) => {
+        ignore(skinds.insert(sname, 1))
+        let fm = MutMap[String, Int].new()
+        let mut fi = 0
+        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
+        ignore(sfields.insert(sname, fm.snapshot()))
+      },
+      .Enum(_) => ignore(skinds.insert(sname, 2)),
+      .Poly(_, _) => ignore(skinds.insert(sname, 2))
+    }
+    i = i + 1
+  }
+  (sfields.snapshot(), skinds.snapshot(), sids.snapshot())
+}
+
+pub fn collect_slot_tys(f: ir.Func) -> Map[Int, ir.IrTy] / Mut {
+  let tys = MutMap[Int, ir.IrTy].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      ignore(tys.insert(b.params[pi].0, b.params[pi].1))
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      ignore(tys.insert(ins.dst, ins.ty))
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  tys.snapshot()
+}
+
+pub fn build_desc(ptys: List[uops.JvmTy], rty: uops.JvmTy) -> String / Mut {
+  let sb = MutList[String].new()
+  sb.push("(L${rt_cls};I")
+  let mut i = 0
+  while i < ptys.len {
+    sb.push(uops.jvm_desc(ptys[i]))
+    i = i + 1
+  }
+  sb.push(")")
+  sb.push(uops.jvm_desc(rty))
+  sb.snapshot().join("")
+}
+
+pub fn find_block(f: ir.Func, label: Int) -> Option[ir.Block] / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return .Some(f.blocks[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn block_param_slots(f: ir.Func, label: Int) -> List[Int] / {} = match find_block(f, label) {
+  .Some(b) => b.params.map(p => p.0),
+  .None => []
+}
+
+pub fn count_func_instrs_and_locals(f: ir.Func) -> (Int, Int) / Mut {
+  let seen = MutMap[Int, Bool].new()
+  let mut instrs = 0
+  let mut locals = 2
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      let (s, ty) = b.params[pi]
+      match seen.get(s) {
+        .None => { ignore(seen.insert(s, true)); locals = locals + uops.slot_width(uops.jvm_ty(ty)) },
+        .Some(_) => unit
+      }
+      pi = pi + 1
+    }
+    instrs = instrs + b.code.len
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match seen.get(ins.dst) {
+        .None => {
+          ignore(seen.insert(ins.dst, true))
+          let w = match ins.ty {
+            .TCell(inner) if uops.is_scalar_ir_ty(inner) => uops.slot_width(uops.jvm_ty(inner)),
+            other => uops.slot_width(uops.jvm_ty(other))
+          }
+          locals = locals + w
+        },
+        .Some(_) => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  (instrs, locals)
+}
+
+
+pub fn non_escaping_local_mut_lists(f: ir.Func, slot_tys: Map[Int, ir.IrTy]) -> Map[Int, ir.IrTy] / Mut =
+  uopt.non_escaping_local_mut_lists(f, slot_tys)
+
+pub record LocalAlloc(
+  loc_map: Map[Int, Int],
+  ty_map: Map[Int, uops.JvmTy],
+  frame_locals: List[jc.VerifTy],
+  init_slots: List[(Int, uops.JvmTy)],
+  sw_tag_slot: Int,
+  mux_j_slot: Int,
+  loop_io_slot: Int,
+  hoisted: w5.HoistedListSlots,
+  next_phys: Int
+)
+
+pub fn alloc_unbox_locals(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  promo_cells: Map[Int, ir.IrTy],
+  local_mut_lists: Map[Int, ir.IrTy],
+  row_ssa_t2d: Map[Int, w5.ConstTable2D],
+  pinned_ssas: Map[Int, Bool],
+  skip_blocks: Map[Int, Bool],
+  skip_ins_dsts: Map[Int, Bool],
+  fused_conds: Map[Int, ir.Instr],
+  no_slot_ssas: Map[Int, Bool],
+  use_counts: Map[Int, Int],
+  need_mux_j: Bool,
+  need_loop_io: Bool,
+  kernel_io_ssas: Option[List[Int]]
+) -> LocalAlloc / Mut {
+  let def_blk = MutMap[Int, Int].new()
+  let mut has_switch_tag = false
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      match b.term {
+        .SwitchTag(_, cs, _) if cs.len > 0 => has_switch_tag = true,
+        _ => unit
+      }
+      let mut pi = 0
+      while pi < b.params.len { ignore(def_blk.insert(b.params[pi].0, -1)); pi = pi + 1 }
+      let mut ii = 0
+      while ii < b.code.len {
+        let dst = b.code[ii].dst
+        match promo_cells.get(dst) {
+          .Some(_) => ignore(def_blk.insert(dst, -1)),
+          .None => ignore(def_blk.insert(dst, bi))
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let escapes_blk = MutMap[Int, Bool].new()
+  let last_use = MutMap[Int, Int].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let cur_bi = bi
+    let b = f.blocks[cur_bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mark_use: fn(Int, Int) -> Unit / Mut = (ssa, pos) => {
+        match def_blk.get(ssa) {
+          .Some(db) if db == cur_bi => {
+            match last_use.get(ssa) {
+              .Some(prev) if prev >= pos => unit,
+              _ => ignore(last_use.insert(ssa, pos))
+            }
+          },
+          _ => ignore(escapes_blk.insert(ssa, true))
+        }
+      }
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        let is_skipped_ins = match skip_ins_dsts.get(ins.dst) { .Some(true) => true, _ => false }
+        let is_fused_ins = match fused_conds.get(ins.dst) { .Some(_) => true, _ => false }
+        let is_elided_lit = match no_slot_ssas.get(ins.dst) {
+          .Some(true) => match ins.op { .Lit(_) => true, .ConstGet(_) => true, _ => false },
+          _ => false
+        }
+        if !is_skipped_ins && !is_fused_ins && !is_elided_lit {
+          let mut ai = 0
+          while ai < ins.args.len { mark_use(ins.args[ai], ii); ai = ai + 1 }
+        }
+        ii = ii + 1
+      }
+      let tpos = b.code.len
+      let mark_list: fn(List[Int]) -> Unit / Mut = xs => {
+        let mut k = 0
+        while k < xs.len { mark_use(xs[k], tpos); k = k + 1 }
+      }
+      match b.term {
+        .Goto(e) => mark_list(e.args),
+        .Branch(cond, y, n) => {
+          match fused_conds.get(cond) {
+            .Some(fins) => mark_list(fins.args),
+            .None => mark_use(cond, tpos)
+          }
+          mark_list(y.args)
+          mark_list(n.args)
+        },
+        .SwitchTag(v, cs, fb) => {
+          mark_use(v, tpos)
+          let mut ci = 0
+          while ci < cs.len { mark_list(cs[ci].1.args); ci = ci + 1 }
+          mark_list(fb.args)
+        },
+        .Return(v) => mark_use(v, tpos),
+        .TailSelf(xs) => mark_list(xs),
+        .Unreachable => unit
+      }
+    }
+    bi = bi + 1
+  }
+
+  let loc_map = MutMap[Int, Int].new()
+  let ty_map = MutMap[Int, uops.JvmTy].new()
+  let frame_locals = MutList[jc.VerifTy].new()
+  let init_slots = MutList[(Int, uops.JvmTy)].new()
+  frame_locals.push(.VObj(rt_cls))
+  frame_locals.push(.VInt)
+  let mut next_phys = 2
+
+  match kernel_io_ssas {
+    .Some(kssas) => {
+      frame_locals.push(.VObj("[J"))
+      next_phys = 3
+      let mut ki = 0
+      while ki < kssas.len {
+        let ssa = kssas[ki]
+        match loc_map.get(ssa) {
+          .None => {
+            ignore(loc_map.insert(ssa, next_phys))
+            ignore(ty_map.insert(ssa, .J))
+            frame_locals.push(.VLong)
+            init_slots.push((next_phys, .J))
+            next_phys = next_phys + 2
+          },
+          .Some(_) => unit
+        }
+        ki = ki + 1
+      }
+    },
+    .None => {
+      let entry_pslots = block_param_slots(f, f.entry)
+      let mut pi = 0
+      while pi < entry_pslots.len {
+        let ssa = entry_pslots[pi]
+        let ir_t = match slot_tys.get(ssa) { .Some(t) => t, .None => f.params[pi] }
+        let jt = uops.jvm_ty(ir_t)
+        ignore(loc_map.insert(ssa, next_phys))
+        ignore(ty_map.insert(ssa, jt))
+        frame_locals.push(uops.verif_of(jt))
+        next_phys = next_phys + uops.slot_width(jt)
+        pi = pi + 1
+      }
+    }
+  }
+
+  let mut sw_tag_slot = -1
+  if has_switch_tag {
+    sw_tag_slot = next_phys
+    frame_locals.push(.VObj(obj_cls))
+    init_slots.push((sw_tag_slot, .O))
+    next_phys = next_phys + 1
+  }
+  let mut mux_j_slot = -1
+  if need_mux_j {
+    mux_j_slot = next_phys
+    frame_locals.push(.VObj("[J"))
+    next_phys = next_phys + 1
+  }
+  let mut loop_io_slot = -1
+  if need_loop_io {
+    loop_io_slot = next_phys
+    frame_locals.push(.VObj("[J"))
+    next_phys = next_phys + 1
+  }
+
+  let needs_slot: fn(Int) -> Bool / {} = ssa => {
+    match pinned_ssas.get(ssa) { .Some(true) => return true, _ => unit }
+    match promo_cells.get(ssa) { .Some(_) => return true, .None => unit }
+    match no_slot_ssas.get(ssa) { .Some(true) => return false, _ => unit }
+    match use_counts.get(ssa) { .Some(n) => n > 0, .None => false }
+  }
+
+  // Persistent locals: non-entry block params, promoted cells, pinned loop-IO SSAs, and cross-block SSA values.
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let mut k = 0
+      while k < b.params.len {
+        let (ssa, ir_t) = b.params[k]
+        match loc_map.get(ssa) {
+          .None => {
+            let jt = uops.jvm_ty(ir_t)
+            ignore(loc_map.insert(ssa, next_phys))
+            ignore(ty_map.insert(ssa, jt))
+            frame_locals.push(uops.verif_of(jt))
+            init_slots.push((next_phys, jt))
+            next_phys = next_phys + uops.slot_width(jt)
+          },
+          .Some(_) => unit
+        }
+        k = k + 1
+      }
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        if needs_slot(ins.dst) {
+          let is_pinned = match pinned_ssas.get(ins.dst) { .Some(true) => true, _ => false }
+          let is_local_ml = match local_mut_lists.get(ins.dst) { .Some(_) => true, .None => false }
+          let is_row_arr = match row_ssa_t2d.get(ins.dst) { .Some(_) => true, .None => false }
+          let is_persist = is_pinned || is_local_ml || is_row_arr || match promo_cells.get(ins.dst) {
+            .Some(_) => true,
+            .None => match escapes_blk.get(ins.dst) { .Some(true) => true, _ => false }
+          }
+          if is_persist {
+            match loc_map.get(ins.dst) {
+              .None => {
+                let jt = match promo_cells.get(ins.dst) {
+                  .Some(inner) => uops.jvm_ty(inner),
+                  .None => uops.jvm_ty(ins.ty)
+                }
+                ignore(loc_map.insert(ins.dst, next_phys))
+                ignore(ty_map.insert(ins.dst, jt))
+                frame_locals.push(if is_local_ml { .VObj(uopt.klist_cls) } else if is_row_arr { .VObj("[J") } else { uops.verif_of(jt) })
+                init_slots.push((next_phys, jt))
+                next_phys = next_phys + uops.slot_width(jt)
+              },
+              .Some(_) => unit
+            }
+          }
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let pool_j = MutList[Int].new()
+  let pool_d = MutList[Int].new()
+  let pool_i = MutList[Int].new()
+  let pool_o = MutList[Int].new()
+
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    if !skipped {
+      let free_j = MutList[Int].new()
+      let free_d = MutList[Int].new()
+      let free_i = MutList[Int].new()
+      let free_o = MutList[Int].new()
+      let mut pj = 0; while pj < pool_j.len { free_j.push(pool_j[pj]); pj = pj + 1 }
+      let mut pd = 0; while pd < pool_d.len { free_d.push(pool_d[pd]); pd = pd + 1 }
+      let mut pii = 0; while pii < pool_i.len { free_i.push(pool_i[pii]); pii = pii + 1 }
+      let mut po = 0; while po < pool_o.len { free_o.push(pool_o[po]); po = po + 1 }
+      let live = MutList[(Int, Int, uops.JvmTy, Int)].new()
+
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        if needs_slot(ins.dst) {
+          match loc_map.get(ins.dst) {
+            .None => {
+              let jt = uops.jvm_ty(ins.ty)
+              let phys = match jt {
+                .J => match free_j.pop() {
+                  .Some(s) => s,
+                  .None => {
+                    let s = next_phys
+                    next_phys = next_phys + 2
+                    frame_locals.push(.VLong)
+                    init_slots.push((s, .J))
+                    pool_j.push(s)
+                    s
+                  }
+                },
+                .D => match free_d.pop() {
+                  .Some(s) => s,
+                  .None => {
+                    let s = next_phys
+                    next_phys = next_phys + 2
+                    frame_locals.push(.VDouble)
+                    init_slots.push((s, .D))
+                    pool_d.push(s)
+                    s
+                  }
+                },
+                .I => match free_i.pop() {
+                  .Some(s) => s,
+                  .None => {
+                    let s = next_phys
+                    next_phys = next_phys + 1
+                    frame_locals.push(.VInt)
+                    init_slots.push((s, .I))
+                    pool_i.push(s)
+                    s
+                  }
+                },
+                .O => match free_o.pop() {
+                  .Some(s) => s,
+                  .None => {
+                    let s = next_phys
+                    next_phys = next_phys + 1
+                    frame_locals.push(.VObj(obj_cls))
+                    init_slots.push((s, .O))
+                    pool_o.push(s)
+                    s
+                  }
+                }
+              }
+              ignore(loc_map.insert(ins.dst, phys))
+              ignore(ty_map.insert(ins.dst, jt))
+              let lu = match last_use.get(ins.dst) { .Some(u) => u, .None => ii }
+              if lu <= ii {
+                match jt {
+                  .J => free_j.push(phys),
+                  .D => free_d.push(phys),
+                  .I => free_i.push(phys),
+                  .O => free_o.push(phys)
+                }
+              } else {
+                live.push((ins.dst, phys, jt, lu))
+              }
+            },
+            .Some(_) => unit
+          }
+        }
+        let mut li = 0
+        while li < live.len {
+          let (lssa, lphys, ljt, llu) = live[li]
+          if llu == ii {
+            match ljt {
+              .J => free_j.push(lphys),
+              .D => free_d.push(lphys),
+              .I => free_i.push(lphys),
+              .O => free_o.push(lphys)
+            }
+            live.set(li, (lssa, lphys, ljt, -1))
+          }
+          li = li + 1
+        }
+        ii = ii + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  let (hoisted, np2) = w5.alloc_hoisted_lists(f, local_mut_lists, no_slot_ssas, frame_locals, init_slots, next_phys)
+  next_phys = np2
+  let fl_snap = frame_locals.snapshot()
+  let mut phys_sum = 0
+  let mut fi_chk = 0
+  while fi_chk < fl_snap.len {
+    phys_sum = phys_sum + match fl_snap[fi_chk] { .VLong => 2, .VDouble => 2, _ => 1 }
+    fi_chk = fi_chk + 1
+  }
+  if phys_sum != next_phys {
+    panic("JVM unbox StackMapTable physical slot mismatch: ${phys_sum} != ${next_phys}")
+  }
+
+  LocalAlloc(loc_map.snapshot(), ty_map.snapshot(), fl_snap, init_slots.snapshot(), sw_tag_slot, mux_j_slot, loop_io_slot, hoisted, next_phys)
+}
