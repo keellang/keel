@@ -1264,6 +1264,7 @@ static void batch_fail_stderr(Process *p, int64_t code, const char *msg) {
 typedef struct {
     HANDLE proc;
     int32_t idx;
+    bool in_job;
 } BatchSlot;
 
 static const char *run_batch_rsp_win(Process *p) {
@@ -1466,8 +1467,9 @@ static const char *run_batch_rsp_win(Process *p) {
                 write_job_launch_failure_win(norm_dir, idx, msg);
                 continue;
             }
+            bool in_job = false;
             if (job) {
-                (void)AssignProcessToJobObject(job, pi.hProcess);
+                in_job = AssignProcessToJobObject(job, pi.hProcess) != FALSE;
                 if (ResumeThread(pi.hThread) == (DWORD)-1) {
                     DWORD resume_err = GetLastError();
                     TerminateProcess(pi.hProcess, 127);
@@ -1484,6 +1486,7 @@ static const char *run_batch_rsp_win(Process *p) {
             CloseHandle(pi.hThread);
             slots[active].proc = pi.hProcess;
             slots[active].idx = idx;
+            slots[active].in_job = in_job;
             wait_handles[active] = pi.hProcess;
             active++;
         }
@@ -1513,11 +1516,12 @@ static const char *run_batch_rsp_win(Process *p) {
     }
 
     if (error && active > 0) {
+        for (DWORD i = 0; i < active; i++) {
+            if (!slots[i].in_job) TerminateProcess(slots[i].proc, 1);
+        }
         if (job) {
             CloseHandle(job);
             job = NULL;
-        } else {
-            for (DWORD i = 0; i < active; i++) TerminateProcess(slots[i].proc, 1);
         }
     }
     for (DWORD i = 0; i < active; i++) {
