@@ -341,7 +341,7 @@ Definition is_fat_handle_ty (t : ir_ty) : bool :=
 (* -------------------------------------------------------------------------- *)
 
 Definition max_list (xs : list nat) : nat :=
-  fold_right Nat.max 0 xs.
+  fold_right (fun a b => if Nat.leb a b then b else a) 0 xs.
 
 Definition edge_slots (e : ir_edge) : list value_id := snd e.
 
