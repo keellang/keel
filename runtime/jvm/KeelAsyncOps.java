@@ -44,7 +44,7 @@ final class KeelAsyncOps {
                 try {
                     st = rt.dispatch.call(cb.fnId, rt, cf, 0);
                 } catch (KeelRt.GuestPanic gp) {
-                    if (cf.guards == null || cf.guards.isEmpty()) {
+                    if (cf.guardTop == 0) {
                         m.locked = false;
                         m.poisoned = true;
                         rt.recycleFrame(cf);
@@ -61,7 +61,7 @@ final class KeelAsyncOps {
                     rt.recycleFrame(cf);
                     return KeelSchedOps.handOk(rt, f, dst, nextPc, spanId, res);
                 }
-                if (st == KeelRt.ST_ERR && (cf.guards == null || cf.guards.isEmpty())) {
+                if (st == KeelRt.ST_ERR && cf.guardTop == 0) {
                     m.locked = false;
                     m.poisoned = true;
                     KeelRt.KFailure err = rt.errVal;
@@ -194,7 +194,7 @@ final class KeelAsyncOps {
             frame.pc = 0;
             frame.dst = -1;
             frame.spanId = spanId;
-            frame.guards = null;
+            frame.clearGuards();
             fslots[itemSlot] = list.getObj(i);
             int st;
             try {
@@ -321,7 +321,7 @@ final class KeelAsyncOps {
     public static int parMap(KeelRt rt, KeelRt.Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KeelRt.KList list = (KeelRt.KList) KeelColOps.unwrapContents(listObj);
         KeelRt.KClosure cb = (KeelRt.KClosure) cbObj;
-        if (!rt.bounded && !(listObj instanceof KeelRt.KMutable) && (f.guards == null || f.guards.isEmpty())) {
+        if (!rt.bounded && !(listObj instanceof KeelRt.KMutable) && f.guardTop == 0) {
             int n = list.size();
             if (n == 0) return KeelSchedOps.handOk(rt, f, dst, nextPc, spanId, new KeelRt.KList(new ArrayList<Object>(0)));
             int depth = f.depth + 1;
@@ -447,7 +447,7 @@ final class KeelAsyncOps {
     public static int parReduce(KeelRt rt, KeelRt.Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) {
         KeelRt.KList list = (KeelRt.KList) KeelColOps.unwrapContents(listObj);
         KeelRt.KClosure cb = (KeelRt.KClosure) cbObj;
-        if (!rt.bounded && !(listObj instanceof KeelRt.KMutable) && (f.guards == null || f.guards.isEmpty())) {
+        if (!rt.bounded && !(listObj instanceof KeelRt.KMutable) && f.guardTop == 0) {
             int n = list.size();
             if (n == 0) return KeelSchedOps.handOk(rt, f, dst, nextPc, spanId, KeelRt.OPT_NONE);
             if (n == 1) return KeelSchedOps.handOk(rt, f, dst, nextPc, spanId, KeelRt.some(list.getObj(0)));
@@ -629,25 +629,27 @@ final class KeelAsyncOps {
         return handle;
     }
     public static Object atomicOp(int spanId, String op, Object[] args) {
+        if ("fetch_add".equals(op)) {
+            KeelRt.KAtomic a = (KeelRt.KAtomic) args[0];
+            Object old = a.value;
+            long x = ((Long) old).longValue();
+            long y = ((Long) args[1]).longValue();
+            long sum = KeelScalarSimdOps.checkedAdd(spanId, "integer overflow", x, y);
+            a.value = Long.valueOf(sum);
+            return old;
+        }
+        if ("load".equals(op)) return ((KeelRt.KAtomic) args[0]).value;
+        if ("store".equals(op)) { ((KeelRt.KAtomic) args[0]).value = args[1]; return KeelRt.UNIT; }
         if ("new".equals(op)) return new KeelRt.KAtomic(args[0]);
-        KeelRt.KAtomic a = (KeelRt.KAtomic) args[0];
-        Object old = a.value;
-        if ("load".equals(op)) return old;
-        if ("store".equals(op)) { a.value = args[1]; return KeelRt.UNIT; }
         if ("compare_exchange".equals(op)) {
+            KeelRt.KAtomic a = (KeelRt.KAtomic) args[0];
+            Object old = a.value;
             boolean same = old instanceof Long
                 ? ((Long) old).longValue() == ((Long) args[1]).longValue()
                 : ((Boolean) old).booleanValue() == ((Boolean) args[1]).booleanValue();
             if (!same) return KeelRt.err(old);
             a.value = args[2];
             return KeelRt.ok(old);
-        }
-        if ("fetch_add".equals(op)) {
-            long x = ((Long) old).longValue();
-            long y = ((Long) args[1]).longValue();
-            long sum = KeelScalarSimdOps.checkedAdd(spanId, "integer overflow", x, y);
-            a.value = Long.valueOf(sum);
-            return old;
         }
         throw new IllegalStateException("atomicOp: " + op);
     }

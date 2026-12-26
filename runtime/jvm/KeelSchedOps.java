@@ -101,7 +101,7 @@ final class KeelSchedOps {
                     pollIo(rt);
                 }
                 if (rt.readySize == 0) {
-                    KeelRt.KFailure dl = new KeelRt.KFailure("async deadlock: no runnable tasks", new String[0], new int[0], rt.getGroup(0).spanId);
+                    KeelRt.KFailure dl = new KeelRt.KFailure("async deadlock: no runnable tasks", KeelRt.EMPTY_STRINGS, KeelRt.EMPTY_INTS, rt.getGroup(0).spanId);
                     if (rootFiber.status == KeelRt.Fiber.RUNNING || rootFiber.status == KeelRt.Fiber.INTERRUPTED) {
                         runFailed = true;
                         runErr = dl;
@@ -424,15 +424,88 @@ final class KeelSchedOps {
         }
     }
     static void unwindFrame(KeelRt rt, KeelRt.Frame f, KeelRt.KFailure err) {
-        if (f.guards == null || f.guards.isEmpty()) { rt.setCtrlExitErr(err); return; }
-        KeelRt.GuardEntry g = f.guards.pop();
-        if (g.cleanup != null) {
-            rt.setCtrlInvoke(g.cleanup.fnId, g.cleanup.caps, err.spanId, f.depth, new KeelRt.Cont(KeelRt.Cont.UNWIND, err));
+        ArrayList<KeelRt.Frame> stk = rt.curStack;
+        boolean canInline = !rt.bounded && rt.fatal == null && f.depth < 64 && f.depth <= rt.maxDepth && stk != null;
+        while (f.guardTop > 0) {
+            int gt = --f.guardTop;
+            KeelRt.KClosure cb = f.guardCleanups[gt];
+            f.guardCleanups[gt] = null;
+            if (cb == null) {
+                long h = f.guardHandlers[gt];
+                f.pc = (int) (h >>> 32);
+                f.dst = (int) h;
+                rt.setCtrlAcceptOk(err);
+                return;
+            }
+            if (canInline) {
+                KeelRt.FuncInfo fi = rt.getFunc(cb.fnId);
+                if (fi != null && cb.caps.length == fi.paramSlots.length) {
+                    KeelRt.Frame df = rt.borrowFrame(cb.fnId, f.depth, null, fi.slotCount, err.spanId);
+                    int[] pslots = fi.paramSlots;
+                    Object[] dslots = df.slots;
+                    Object[] caps = cb.caps;
+                    for (int i = 0; i < caps.length; i++) dslots[pslots[i]] = caps[i];
+                    stk.add(df);
+                    int st;
+                    try {
+                        st = rt.dispatch.call(cb.fnId, rt, df, 0);
+                        while (st == KeelRt.ST_CONTINUE && rt.fatal == null) {
+                            st = rt.dispatch.call(cb.fnId, rt, df, df.pc);
+                        }
+                    } catch (KeelRt.GuestPanic gp) {
+                        if (df.guardTop == 0) {
+                            stk.remove(stk.size() - 1);
+                            rt.recycleFrame(df);
+                            err = err.withSuppressed(gp.failure);
+                            continue;
+                        }
+                        df.after = new KeelRt.Cont(KeelRt.Cont.UNWIND, err);
+                        unwindFrame(rt, df, gp.failure);
+                        if (rt.ctrlKind == KeelRt.CTRL_EXIT_ERR && stk.get(stk.size() - 1) == df) {
+                            stk.remove(stk.size() - 1);
+                            rt.recycleFrame(df);
+                            err = err.withSuppressed(rt.ctrlErr);
+                            rt.ctrlErr = null;
+                            continue;
+                        }
+                        return;
+                    }
+                    if (st == KeelRt.ST_RETURN) {
+                        rt.retVal = null;
+                        stk.remove(stk.size() - 1);
+                        rt.recycleFrame(df);
+                        continue;
+                    }
+                    if (st == KeelRt.ST_ERR && df.guardTop == 0) {
+                        KeelRt.KFailure sec = rt.errVal;
+                        rt.errVal = null;
+                        stk.remove(stk.size() - 1);
+                        rt.recycleFrame(df);
+                        err = err.withSuppressed(sec);
+                        continue;
+                    }
+                    df.after = new KeelRt.Cont(KeelRt.Cont.UNWIND, err);
+                    if (st == KeelRt.ST_ERR) {
+                        KeelRt.KFailure sec = rt.errVal;
+                        rt.errVal = null;
+                        unwindFrame(rt, df, sec);
+                        if (rt.ctrlKind == KeelRt.CTRL_EXIT_ERR && stk.get(stk.size() - 1) == df) {
+                            stk.remove(stk.size() - 1);
+                            rt.recycleFrame(df);
+                            err = err.withSuppressed(rt.ctrlErr);
+                            rt.ctrlErr = null;
+                            continue;
+                        }
+                        return;
+                    }
+                    stepToCtrlFields(rt, st);
+                    return;
+                }
+            }
+            rt.setCtrlInvoke(cb.fnId, cb.caps, err.spanId, f.depth, new KeelRt.Cont(KeelRt.Cont.UNWIND, err));
             return;
         }
-        f.pc = g.handlerPc;
-        f.dst = g.handlerParamSlot;
-        rt.setCtrlAcceptOk(err);
+        rt.setCtrlExitErr(err);
     }
     static void resume(KeelRt rt, KeelRt.Frame f, KeelRt.Cont after, boolean failed, Object val, KeelRt.KFailure err) {
         switch (after.kind) {
@@ -515,16 +588,7 @@ final class KeelSchedOps {
         rt.setCtrlInvoke(rs.cb.fnId, KeelColOps.concatArgs2(rs.cb.caps, s.left, val), f.spanId, f.depth + 1, new KeelRt.Cont(KeelRt.Cont.REDUCE, rs));
     }
     static Object applyPure(KeelRt rt, int spanId, int depth, KeelRt.KClosure cb, Object[] args) {
-        ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>();
-        rt.setCtrlInvoke(cb.fnId, KeelColOps.concatArrays(cb.caps, args), spanId, depth + 1, KeelRt.Cont.CONT_STORE);
-        int resKind = drive(rt, stack);
-        Object resVal = rt.ctrlVal;
-        KeelRt.KFailure resErr = rt.ctrlErr;
-        rt.ctrlVal = null;
-        rt.ctrlErr = null;
-        if (resKind == KeelRt.CTRL_EXIT_OK) return resVal;
-        if (resKind == KeelRt.CTRL_EXIT_ERR) throw new KeelRt.GuestPanic(resErr);
-        throw new IllegalStateException("suspended pure callback");
+        return callSyncBridge(rt, cb.fnId, KeelColOps.concatArrays(cb.caps, args), spanId, depth + 1);
     }
     static void enqueue(KeelRt rt, int id) {
         KeelRt.Fiber f = rt.getFiber(id);
@@ -938,7 +1002,104 @@ final class KeelSchedOps {
         int initFn = rt.constInit.get(name).intValue();
         return handInvoke(rt, f, dst, nextPc, spanId, initFn, KeelRt.EMPTY_OBJS, f.depth + 1, new KeelRt.Cont(KeelRt.Cont.INIT, name));
     }
+    private static int finishInlineUnwind(KeelRt rt, ArrayList<KeelRt.Frame> stk, KeelRt.Frame f, KeelRt.Frame cf,
+                                          int dst, int nextPc, int spanId, KeelRt.KFailure err) {
+        f.dst = dst;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        unwindFrame(rt, cf, err);
+        if (rt.ctrlKind == KeelRt.CTRL_EXIT_ERR && stk.get(stk.size() - 1) == cf) {
+            KeelRt.KFailure unwound = rt.ctrlErr;
+            rt.ctrlErr = null;
+            stk.remove(stk.size() - 1);
+            rt.recycleFrame(cf);
+            if (f.guardTop > 0 && f.guardCleanups[f.guardTop - 1] == null) {
+                int gt = --f.guardTop;
+                long h = f.guardHandlers[gt];
+                f.pc = (int) (h >>> 32);
+                int hparam = (int) h;
+                if (hparam >= 0) f.slots[hparam] = unwound;
+                return KeelRt.ST_CONTINUE;
+            }
+            return handErr(rt, f, dst, nextPc, spanId, unwound);
+        }
+        return KeelRt.ST_STEP;
+    }
+    private static int handInlineErrToCaller(KeelRt rt, ArrayList<KeelRt.Frame> stk, KeelRt.Frame f, KeelRt.Frame cf,
+                                             int dst, int nextPc, int spanId, KeelRt.KFailure err, boolean checkRecover) {
+        if (cf.guardTop == 0) {
+            stk.remove(stk.size() - 1);
+            rt.recycleFrame(cf);
+            if (checkRecover && f.guardTop > 0 && f.guardCleanups[f.guardTop - 1] == null) {
+                int gt = --f.guardTop;
+                long h = f.guardHandlers[gt];
+                f.pc = (int) (h >>> 32);
+                f.spanId = spanId;
+                int hparam = (int) h;
+                if (hparam >= 0) f.slots[hparam] = err;
+                return KeelRt.ST_CONTINUE;
+            }
+            return handErr(rt, f, dst, nextPc, spanId, err);
+        }
+        return finishInlineUnwind(rt, stk, f, cf, dst, nextPc, spanId, err);
+    }
+    private static int callInlineSlow(KeelRt rt, ArrayList<KeelRt.Frame> stk, KeelRt.Frame f, KeelRt.Frame cf,
+                                      int fnId, int st, int dst, int nextPc, int spanId, boolean isCallDirect) {
+        if (st == KeelRt.ST_CONTINUE && rt.fatal == null) {
+            try {
+                do {
+                    st = rt.dispatch.call(fnId, rt, cf, cf.pc);
+                } while (st == KeelRt.ST_CONTINUE && rt.fatal == null);
+            } catch (KeelRt.GuestPanic gp) {
+                return handInlineErrToCaller(rt, stk, f, cf, dst, nextPc, spanId, gp.failure, isCallDirect);
+            }
+            if (st == KeelRt.ST_RETURN && rt.fatal == null) {
+                Object res = isCallDirect ? rt.retVal : KeelRt.UNIT;
+                rt.retVal = null;
+                stk.remove(stk.size() - 1);
+                rt.recycleFrame(cf);
+                return handOk(rt, f, dst, nextPc, spanId, res);
+            }
+        }
+        if (st == KeelRt.ST_ERR && rt.fatal == null) {
+            KeelRt.KFailure err = rt.errVal;
+            rt.errVal = null;
+            return handInlineErrToCaller(rt, stk, f, cf, dst, nextPc, spanId, err, isCallDirect);
+        }
+        f.dst = dst;
+        f.pc = nextPc;
+        f.spanId = spanId;
+        stepToCtrlFields(rt, st);
+        return KeelRt.ST_STEP;
+    }
     public static int callDirect(KeelRt rt, KeelRt.Frame f, int fnId, Object[] args, int dst, int nextPc, int spanId) {
+        ArrayList<KeelRt.Frame> stk = rt.curStack;
+        if (!rt.bounded && rt.fatal == null && f.depth < 64 && f.depth < rt.maxDepth && stk != null) {
+            KeelRt.FuncInfo fi = rt.getFunc(fnId);
+            if (fi != null && args.length == fi.paramSlots.length) {
+                KeelRt.Frame cf = rt.borrowFrame(fnId, f.depth + 1, KeelRt.Cont.CONT_STORE, fi.slotCount, spanId);
+                int[] pslots = fi.paramSlots;
+                Object[] cslots = cf.slots;
+                for (int i = 0; i < args.length; i++) cslots[pslots[i]] = args[i];
+                stk.add(cf);
+                int st;
+                try {
+                    do {
+                        st = rt.dispatch.call(fnId, rt, cf, cf.pc);
+                    } while (st == KeelRt.ST_CONTINUE && rt.fatal == null);
+                } catch (KeelRt.GuestPanic gp) {
+                    return handInlineErrToCaller(rt, stk, f, cf, dst, nextPc, spanId, gp.failure, true);
+                }
+                if (st == KeelRt.ST_RETURN && rt.fatal == null) {
+                    Object res = rt.retVal;
+                    rt.retVal = null;
+                    stk.remove(stk.size() - 1);
+                    rt.recycleFrame(cf);
+                    return handOk(rt, f, dst, nextPc, spanId, res);
+                }
+                return callInlineSlow(rt, stk, f, cf, fnId, st, dst, nextPc, spanId, true);
+            }
+        }
         return handInvoke(rt, f, dst, nextPc, spanId, fnId, args, f.depth + 1, KeelRt.Cont.CONT_STORE);
     }
     public static int callIndirect(KeelRt rt, KeelRt.Frame f, Object[] args, int dst, int nextPc, int spanId) {
@@ -971,8 +1132,35 @@ final class KeelSchedOps {
         return handOk(rt, f, dst, nextPc, spanId, Boolean.valueOf(eq == (positive != 0)));
     }
     public static int deferRun(KeelRt rt, KeelRt.Frame f, int dst, int nextPc, int spanId) {
-        KeelRt.GuardEntry g = f.guards.pop();
-        return handInvoke(rt, f, dst, nextPc, spanId, g.cleanup.fnId, g.cleanup.caps, f.depth, KeelRt.Cont.CONT_DISCARD);
+        int gt = --f.guardTop;
+        KeelRt.KClosure cb = f.guardCleanups[gt];
+        f.guardCleanups[gt] = null;
+        ArrayList<KeelRt.Frame> stk = rt.curStack;
+        if (!rt.bounded && rt.fatal == null && f.depth < 64 && f.depth <= rt.maxDepth && stk != null) {
+            KeelRt.FuncInfo fi = rt.getFunc(cb.fnId);
+            Object[] caps = cb.caps;
+            if (fi != null && caps.length == fi.paramSlots.length) {
+                KeelRt.Frame cf = rt.borrowFrame(cb.fnId, f.depth, KeelRt.Cont.CONT_DISCARD, fi.slotCount, spanId);
+                int[] pslots = fi.paramSlots;
+                Object[] cslots = cf.slots;
+                for (int i = 0; i < caps.length; i++) cslots[pslots[i]] = caps[i];
+                stk.add(cf);
+                int st;
+                try {
+                    st = rt.dispatch.call(cb.fnId, rt, cf, 0);
+                } catch (KeelRt.GuestPanic gp) {
+                    return handInlineErrToCaller(rt, stk, f, cf, dst, nextPc, spanId, gp.failure, false);
+                }
+                if (st == KeelRt.ST_RETURN && rt.fatal == null) {
+                    rt.retVal = null;
+                    stk.remove(stk.size() - 1);
+                    rt.recycleFrame(cf);
+                    return handOk(rt, f, dst, nextPc, spanId, KeelRt.UNIT);
+                }
+                return callInlineSlow(rt, stk, f, cf, cb.fnId, st, dst, nextPc, spanId, false);
+            }
+        }
+        return handInvoke(rt, f, dst, nextPc, spanId, cb.fnId, cb.caps, f.depth, KeelRt.Cont.CONT_DISCARD);
     }
     public static int collectionGet(KeelRt rt, KeelRt.Frame f, Object recv, Object idxObj, int dst, int nextPc, int spanId) {
         Object c = KeelColOps.unwrapContents(recv);
@@ -1014,7 +1202,7 @@ final class KeelSchedOps {
         return handOk(rt, f, dst, nextPc, spanId, res);
     }
     public static int canRunFast(KeelRt rt, KeelRt.Frame f) {
-        return (!rt.bounded && rt.maxDepth > 260 && (f.guards == null || f.guards.isEmpty()) && f.depth < 256) ? 1 : 0;
+        return (!rt.bounded && rt.maxDepth > 260 && f.guardTop == 0 && f.depth < 256) ? 1 : 0;
     }
     public static int canCallDirectFast(KeelRt rt, KeelRt.Frame f) {
         return (!rt.bounded && rt.maxDepth > 260 && f.depth < 255) ? 1 : 0;
@@ -1023,9 +1211,7 @@ final class KeelSchedOps {
     public static void checkDepth(KeelRt rt, int depth, int spanId) {
         if (depth > rt.maxDepth) KeelRt.panicAt(spanId, "stack overflow");
     }
-    public static Object callSyncBridge(KeelRt rt, int fnId, Object[] args, int spanId, int depth) {
-        ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>();
-        rt.setCtrlInvoke(fnId, args, spanId, depth, KeelRt.Cont.CONT_STORE);
+    private static Object finishSyncDrive(KeelRt rt, ArrayList<KeelRt.Frame> stack) {
         int resKind = drive(rt, stack);
         Object resVal = rt.ctrlVal;
         KeelRt.KFailure resErr = rt.ctrlErr;
@@ -1034,6 +1220,96 @@ final class KeelSchedOps {
         if (resKind == KeelRt.CTRL_EXIT_OK) return resVal;
         if (resKind == KeelRt.CTRL_EXIT_ERR) throw new KeelRt.GuestPanic(resErr);
         throw new IllegalStateException("suspended sync call");
+    }
+    private static Object callSyncBridgeSlow(KeelRt rt, int fnId, Object[] args, int spanId, int depth) {
+        ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>(4);
+        rt.setCtrlInvoke(fnId, args, spanId, depth, KeelRt.Cont.CONT_STORE);
+        return finishSyncDrive(rt, stack);
+    }
+    private static Object callSyncBridgeFinish(KeelRt rt, KeelRt.Frame cf, int fnId, int st, KeelRt.GuestPanic caught) {
+        if (caught != null) {
+            if (cf.guardTop == 0) {
+                rt.recycleFrame(cf);
+                throw caught;
+            }
+            ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>(4);
+            stack.add(cf);
+            unwindFrame(rt, cf, caught.failure);
+            return finishSyncDrive(rt, stack);
+        }
+        if (st == KeelRt.ST_CONTINUE && rt.fatal == null) {
+            ArrayList<KeelRt.Frame> prevStack = rt.curStack;
+            rt.curStack = null;
+            KeelRt.GuestPanic gp2 = null;
+            try {
+                do {
+                    st = rt.dispatch.call(fnId, rt, cf, cf.pc);
+                } while (st == KeelRt.ST_CONTINUE && rt.fatal == null);
+            } catch (KeelRt.GuestPanic gp) {
+                st = -1;
+                gp2 = gp;
+            } finally {
+                rt.curStack = prevStack;
+            }
+            if (gp2 != null) {
+                if (cf.guardTop == 0) {
+                    rt.recycleFrame(cf);
+                    throw gp2;
+                }
+                ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>(4);
+                stack.add(cf);
+                unwindFrame(rt, cf, gp2.failure);
+                return finishSyncDrive(rt, stack);
+            }
+            if (st == KeelRt.ST_RETURN && rt.fatal == null) {
+                Object res = rt.retVal;
+                rt.retVal = null;
+                rt.recycleFrame(cf);
+                return res;
+            }
+        }
+        if (st == KeelRt.ST_ERR && rt.fatal == null && cf.guardTop == 0) {
+            KeelRt.KFailure err = rt.errVal;
+            rt.errVal = null;
+            rt.recycleFrame(cf);
+            throw new KeelRt.GuestPanic(err);
+        }
+        ArrayList<KeelRt.Frame> stack = new ArrayList<KeelRt.Frame>(4);
+        stack.add(cf);
+        if (rt.fatal != null) rt.setCtrlExitErr(rt.fatal);
+        else stepToCtrlFields(rt, st);
+        return finishSyncDrive(rt, stack);
+    }
+    public static Object callSyncBridge(KeelRt rt, int fnId, Object[] args, int spanId, int depth) {
+        if (!rt.bounded && rt.fatal == null && depth <= rt.maxDepth) {
+            KeelRt.FuncInfo fi = rt.getFunc(fnId);
+            if (fi != null && args.length == fi.paramSlots.length) {
+                KeelRt.Frame cf = rt.borrowFrame(fnId, depth, KeelRt.Cont.CONT_STORE, fi.slotCount, spanId);
+                int[] pslots = fi.paramSlots;
+                Object[] cslots = cf.slots;
+                for (int i = 0; i < args.length; i++) cslots[pslots[i]] = args[i];
+                ArrayList<KeelRt.Frame> prevStack = rt.curStack;
+                rt.curStack = null;
+                int st;
+                KeelRt.GuestPanic caught = null;
+                try {
+                    st = rt.dispatch.call(fnId, rt, cf, 0);
+                } catch (KeelRt.GuestPanic gp) {
+                    st = -1;
+                    caught = gp;
+                } finally {
+                    rt.curStack = prevStack;
+                }
+                if (st == KeelRt.ST_RETURN && rt.fatal == null) {
+                    Object res = rt.retVal;
+                    rt.retVal = null;
+                    rt.recycleFrame(cf);
+                    return res;
+                }
+                return callSyncBridgeFinish(rt, cf, fnId, st, caught);
+            }
+        }
+        return callSyncBridgeSlow(rt, fnId, args, spanId, depth);
     }
     public static Object callIndirectSync(KeelRt rt, Object cloObj, Object[] extraArgs, int spanId, int depth) {
         KeelRt.KClosure cb = (KeelRt.KClosure) cloObj;
