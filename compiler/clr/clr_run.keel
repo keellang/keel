@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module clr.clr_run
 
 import package std module path
+import module support.blake256 as blake
 
 fn trim(s: String) -> String / {} {
   let bs = s.bytes()
@@ -613,40 +614,315 @@ fn rsp_quote(arg: String) -> String / {} {
   match out.to_string() { .Ok(s) => s, .Err(_) => arg }
 }
 
-fn compile_runtime_dll_for(
-  rt_dir: String,
-  out_dll: String,
-  target_dotnet: String,
-  target_ver: String
-) -> Result[Unit, String] / IO {
-  let src = native_path(path.join(to_slash(rt_dir), "KeelClrRt.cs"))
-  let dst = native_path(out_dll)
-  if !file_exists(src) { return .Err("missing CLR runtime source: ${src}") }
-  let (sdk_dotnet, csc_dll, sdk_root) = match find_roslyn_toolchain() {
-    .Some(t) => t,
-    .None => return .Err("CLR C# compiler missing: .NET SDK Roslyn csc.dll not found")
+fn str_lt(a: String, b: String) -> Bool / {} {
+  let ab = a.bytes()
+  let bb = b.bytes()
+  let lim = if ab.len < bb.len { ab.len } else { bb.len }
+  let mut i = 0
+  while i < lim {
+    if ab[i] != bb[i] { return ab[i] < bb[i] }
+    i = i + 1
   }
-  let refs = find_reference_dlls(sdk_root, target_dotnet, target_ver)?
-  let rsp_path = native_path(to_slash(out_dll).concat(".rsp"))
-  let lines = List[String].build { out =>
-    out.push("-nologo")
-    out.push("-target:library")
-    out.push("-optimize+")
-    out.push("-deterministic")
-    out.push("-langversion:latest")
-    out.push(rsp_quote("-out:".concat(dst)))
+  ab.len < bb.len
+}
+
+fn merge_sorted(a: List[String], b: List[String]) -> List[String] / {} {
+  List[String].build { out =>
     let mut i = 0
-    while i < refs.len {
-      out.push(rsp_quote("-r:".concat(refs[i])))
+    let mut j = 0
+    while i < a.len && j < b.len {
+      if !str_lt(b[j], a[i]) {
+        out.push(a[i])
+        i = i + 1
+      } else {
+        out.push(b[j])
+        j = j + 1
+      }
+    }
+    while i < a.len { out.push(a[i]); i = i + 1 }
+    while j < b.len { out.push(b[j]); j = j + 1 }
+  }
+}
+
+fn merge_sort_range(xs: List[String], lo: Int, hi: Int) -> List[String] / {} {
+  let len = hi - lo
+  if len <= 0 { return [] }
+  if len == 1 { return [xs[lo]] }
+  let mid = lo + len / 2
+  merge_sorted(merge_sort_range(xs, lo, mid), merge_sort_range(xs, mid, hi))
+}
+
+fn sort_strings(xs: List[String]) -> List[String] / {} =
+  merge_sort_range(xs, 0, xs.len)
+
+fn is_win_drive_root(s: String) -> Bool / {} {
+  let b = s.bytes()
+  b.len == 3 && b[1] == 58 && b[2] == 47
+}
+
+fn parent_dir(s: String) -> String / {} {
+  let norm = to_slash(s)
+  if is_win_drive_root(norm) { return norm }
+  let d = path.dirname(norm)
+  let db = d.bytes()
+  if db.len == 2 && db[1] == 58 { return d.concat("/") }
+  d
+}
+
+fn mkdir_p(dir: String) -> Result[Unit, String] / IO {
+  let norm = to_slash(dir)
+  if norm == "" || norm == "." || norm == "/" || is_win_drive_root(norm) {
+    return .Ok(unit)
+  }
+  if dir_exists(norm) { return .Ok(unit) }
+  let p = parent_dir(norm)
+  if p != norm && p != "" { mkdir_p(p)? }
+  match io.create_dir(native_path(norm)) {
+    .Ok(_) => .Ok(unit),
+    .Err(msg) => if dir_exists(norm) { .Ok(unit) } else { .Err("cannot create CLR cache dir ${norm}: ${msg}") }
+  }
+}
+
+fn resolve_clr_cache_dir() -> String / IO {
+  match env_opt("KEEL_HOME") {
+    .Some(kh) => return path.join(to_slash(kh), "cache/clr/v1"),
+    .None => unit
+  }
+  let home_opt: Option[String] = match env_opt("HOME") {
+    .Some(h) => .Some(h),
+    .None => if io.platform().0 == "windows" { env_opt("USERPROFILE") } else { .None }
+  }
+  match home_opt {
+    .Some(h) => return path.join(to_slash(h), ".keel/cache/clr/v1"),
+    .None => unit
+  }
+  let tmp_opt: Option[String] = match env_opt("TMP") {
+    .Some(t) => .Some(t),
+    .None => env_opt("TEMP")
+  }
+  match tmp_opt {
+    .Some(t) => path.join(to_slash(t), "keel_clr_cache_v1"),
+    .None => "/tmp/keel_clr_cache_v1"
+  }
+}
+
+pub fn collect_runtime_sources(rt_dir: String) -> Result[List[String], String] / IO {
+  let rt_s = to_slash(rt_dir)
+  let marker = native_path(path.join(rt_s, "KeelClrRt.cs"))
+  if !file_exists(marker) { return .Err("missing CLR runtime source: ${marker}") }
+  let entries = io.read_dir(native_path(rt_s))?
+  let cs = List[String].build { out =>
+    let mut i = 0
+    while i < entries.len {
+      let name = entries[i]
+      if ends_with(ascii_lower(name), ".cs") && file_exists(native_path(path.join(rt_s, name))) {
+        out.push(name)
+      }
       i = i + 1
     }
-    out.push(rsp_quote(src))
+  }
+  if cs.len == 0 { return .Err("no .cs files found in CLR runtime dir: ${rt_dir}") }
+  .Ok(sort_strings(cs))
+}
+
+fn file_size_str(p: String) -> String / IO = match io.metadata(p) {
+  .Ok((_, sz)) => sz.to_string(),
+  .Err(_) => ""
+}
+
+fn compute_runtime_cache_key(
+  src_names: List[String],
+  src_bytes: List[Bytes],
+  sdk_dotnet: String,
+  csc_dll: String,
+  csc_size: String,
+  target_dotnet: String,
+  target_ver: String,
+  refs: List[String],
+  ref_sizes: List[String],
+  flags: List[String]
+) -> String / {} {
+  let raw = Bytes.build { buf =>
+    buf.push_string("keel-clr-rt-dll-v1")
+    buf.push_byte(0)
+    buf.push_string(sdk_dotnet)
+    buf.push_byte(0)
+    buf.push_string(csc_dll)
+    buf.push_byte(0)
+    buf.push_string(csc_size)
+    buf.push_byte(0)
+    buf.push_string(target_dotnet)
+    buf.push_byte(0)
+    buf.push_string(target_ver)
+    buf.push_byte(0)
+    buf.push_string(flags.len.to_string())
+    buf.push_byte(0)
+    let mut fi = 0
+    while fi < flags.len {
+      buf.push_string(flags[fi])
+      buf.push_byte(0)
+      fi = fi + 1
+    }
+    buf.push_string(refs.len.to_string())
+    buf.push_byte(0)
+    let mut ri = 0
+    while ri < refs.len {
+      buf.push_string(refs[ri])
+      buf.push_byte(0)
+      buf.push_string(ref_sizes[ri])
+      buf.push_byte(0)
+      ri = ri + 1
+    }
+    buf.push_string(src_names.len.to_string())
+    buf.push_byte(0)
+    let mut si = 0
+    while si < src_names.len {
+      let name = src_names[si]
+      let data = src_bytes[si]
+      buf.push_string(name)
+      buf.push_byte(0)
+      buf.push_string(data.len.to_string())
+      buf.push_byte(0)
+      data.with_slice(0..<data.len) { v => buf.push_slice(v) }
+      buf.push_byte(0)
+      si = si + 1
+    }
+  }
+  blake.hash_bytes(raw)
+}
+
+fn atomic_write_bytes(dst: String, data: Bytes) -> Result[Unit, String] / IO {
+  let dst_n = native_path(dst)
+  let staged = dst_n.concat(".tmp_").concat(io.pid().to_string()).concat("_").concat(io.monotonic_ns().to_string())
+  match io.write_file_bytes(staged, data) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("failed staging CLR runtime dll ${staged}: ${e}")
+  }
+  match io.rename(staged, dst_n) {
+    .Ok(_) => .Ok(unit),
+    .Err(e) => {
+      if io.platform().0 == "windows" {
+        ignore(io.remove_file(dst_n))
+        match io.rename(staged, dst_n) {
+          .Ok(_) => return .Ok(unit),
+          .Err(_) => unit
+        }
+      }
+      ignore(io.remove_file(staged))
+      .Err("failed installing CLR runtime dll ${dst_n}: ${e}")
+    }
+  }
+}
+
+fn compile_runtime_dll_uncached(
+  rt_dir: String,
+  src_names: List[String],
+  out_dll: String,
+  sdk_dotnet: String,
+  csc_dll: String,
+  refs: List[String],
+  flags: List[String]
+) -> Result[Unit, String] / IO {
+  let rt_s = to_slash(rt_dir)
+  let dst = native_path(out_dll)
+  let rsp_path = native_path(to_slash(out_dll).concat(".rsp"))
+  let lines = List[String].build { out =>
+    let mut fi = 0
+    while fi < flags.len {
+      out.push(flags[fi])
+      fi = fi + 1
+    }
+    out.push(rsp_quote("-out:".concat(dst)))
+    let mut ri = 0
+    while ri < refs.len {
+      out.push(rsp_quote("-r:".concat(refs[ri])))
+      ri = ri + 1
+    }
+    let mut si = 0
+    while si < src_names.len {
+      out.push(rsp_quote(native_path(path.join(rt_s, src_names[si]))))
+      si = si + 1
+    }
   }
   io.write_file(rsp_path, lines.join("\n").concat("\n"))?
   let res = io.run(sdk_dotnet, ["exec", native_path(csc_dll), "@".concat(rsp_path)])
   ignore(io.remove_file(rsp_path))
   let (code, out, err) = res?
   if code != 0 { return .Err("roslyn csc failed: ".concat(decode_err(out, err, "exit ${code}"))) }
+  .Ok(unit)
+}
+
+fn compile_runtime_dll_for(
+  rt_dir: String,
+  out_dll: String,
+  target_dotnet: String,
+  target_ver: String
+) -> Result[Unit, String] / IO {
+  let src_names = collect_runtime_sources(rt_dir)?
+  let (sdk_dotnet, csc_dll, sdk_root) = match find_roslyn_toolchain() {
+    .Some(t) => t,
+    .None => return .Err("CLR C# compiler missing: .NET SDK Roslyn csc.dll not found")
+  }
+  let refs = sort_strings(find_reference_dlls(sdk_root, target_dotnet, target_ver)?)
+  let flags = ["-nologo", "-target:library", "-optimize+", "-deterministic", "-langversion:latest"]
+  let rt_s = to_slash(rt_dir)
+  let mut read_err: Option[String] = .None
+  let src_bytes = List[Bytes].build { out =>
+    let mut i = 0
+    while i < src_names.len {
+      let sp = native_path(path.join(rt_s, src_names[i]))
+      match io.read_file_bytes(sp) {
+        .Ok(b) => out.push(b),
+        .Err(e) => { read_err = .Some("failed reading CLR runtime source ${sp}: ${e}"); break }
+      }
+      i = i + 1
+    }
+  }
+  match read_err { .Some(e) => return .Err(e), .None => unit }
+  let csc_size = file_size_str(csc_dll)
+  let ref_sizes = List[String].build { out =>
+    let mut i = 0
+    while i < refs.len {
+      out.push(file_size_str(refs[i]))
+      i = i + 1
+    }
+  }
+  let key = compute_runtime_cache_key(
+    src_names, src_bytes, sdk_dotnet, csc_dll, csc_size, target_dotnet, target_ver, refs, ref_sizes, flags
+  )
+  let dst = native_path(out_dll)
+  let cache_root = resolve_clr_cache_dir()
+  let cache_dir = path.join(cache_root, key)
+  mkdir_p(cache_dir)?
+  let cached_dll = native_path(path.join(cache_dir, "KeelClrRt.dll"))
+  if !file_exists(cached_dll) {
+    // Compile inside a unique subdir with exact basename `KeelClrRt.dll` because
+    // Roslyn derives the embedded .NET assembly identity from the `-out:` filename.
+    let tmp_dir = path.join(cache_dir, "tmp_".concat(io.pid().to_string()).concat("_").concat(io.monotonic_ns().to_string()))
+    mkdir_p(tmp_dir)?
+    let tmp_dll = native_path(path.join(tmp_dir, "KeelClrRt.dll"))
+    match compile_runtime_dll_uncached(rt_dir, src_names, tmp_dll, sdk_dotnet, csc_dll, refs, flags) {
+      .Err(e) => {
+        ignore(io.remove_file(tmp_dll))
+        ignore(io.remove_dir(native_path(tmp_dir)))
+        return .Err(e)
+      },
+      .Ok(_) => unit
+    }
+    match io.rename(tmp_dll, cached_dll) {
+      .Ok(_) => unit,
+      .Err(e) => {
+        ignore(io.remove_file(tmp_dll))
+        ignore(io.remove_dir(native_path(tmp_dir)))
+        if !file_exists(cached_dll) { return .Err("failed caching KeelClrRt.dll: ${e}") }
+      }
+    }
+    ignore(io.remove_dir(native_path(tmp_dir)))
+  }
+  if ascii_lower(to_slash(cached_dll)) != ascii_lower(to_slash(dst)) {
+    let dll_bytes = io.read_file_bytes(cached_dll)?
+    atomic_write_bytes(dst, dll_bytes)?
+  }
   .Ok(unit)
 }
 
