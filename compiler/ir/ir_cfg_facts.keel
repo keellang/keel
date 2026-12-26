@@ -1,0 +1,248 @@
+package keel_compiler version "1.4.0"
+module ir.ir_cfg_facts
+
+import module ir.ir
+
+// Target-independent CFG successor, loop-membership, and Cooper-Harvey-Kennedy
+// dominator helpers shared across IR optimization passes and all four backends
+// (LLVM, WASM, JVM, CLR). INV-002: depends only on `ir.ir` (fan-out = 1).
+
+fn need_int(v: Option[Int]) -> Int / {} = match v {
+  .Some(x) => x,
+  .None => panic("ir_cfg_facts: missing CFG node")
+}
+
+// Normal CFG successor block labels, including `TailSelf -> entry`.
+pub fn block_succs(b: ir.Block, entry: Int) -> List[Int] / {} = match b.term {
+  .Goto(e) => [e.label],
+  .Branch(_, y, n) => [y.label, n.label],
+  .SwitchTag(_, cs, fb) => List[Int].build { out =>
+    cs.for_each(c => out.push(c.1.label))
+    out.push(fb.label)
+  },
+  .TailSelf(_) => [entry],
+  _ => []
+}
+
+// Normal CFG successor block labels excluding `TailSelf`.
+pub fn block_succs_no_tail(b: ir.Block) -> List[Int] / {} = match b.term {
+  .Goto(e) => [e.label],
+  .Branch(_, y, n) => [y.label, n.label],
+  .SwitchTag(_, cs, fb) => List[Int].build { out =>
+    cs.for_each(c => out.push(c.1.label))
+    out.push(fb.label)
+  },
+  _ => []
+}
+
+// Labels of blocks that lie on at least one directed CFG cycle (including `TailSelf -> entry`).
+pub fn loop_blocks(f: ir.Func) -> MutSet[Int] / Mut {
+  let succs = MutMap[Int, List[Int]].new()
+  f.blocks.for_each(b => ignore(succs.insert(b.label, block_succs(b, f.entry))))
+  let in_loop = MutSet[Int].new()
+  f.blocks.for_each(b => {
+    let target = b.label
+    let seen = MutSet[Int].new()
+    let wl = MutList[Int].new()
+    match succs.get(target) {
+      .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
+      .None => unit
+    }
+    let mut wi = 0
+    while wi < wl.len && !in_loop.contains(target) {
+      let cur = wl[wi]
+      wi = wi + 1
+      if cur == target {
+        ignore(in_loop.insert(target))
+      } else {
+        match succs.get(cur) {
+          .Some(ns) => ns.for_each(n => if !seen.contains(n) { ignore(seen.insert(n)); wl.push(n) }),
+          .None => unit
+        }
+      }
+    }
+  })
+  in_loop
+}
+
+// Cooper-Harvey-Kennedy immediate-dominator intersection on dense RPO indices `0..n-1` (entry = 0).
+pub fn intersect_idom_rpo(idom: MutList[Int], a0: Int, b0: Int) -> Int / {} {
+  let mut a = a0
+  let mut b = b0
+  while a != b {
+    while a > b { a = idom[a] }
+    while b > a { b = idom[b] }
+  }
+  a
+}
+
+// Compute immediate dominators on dense reachable RPO indices `0..n-1` (entry = 0).
+pub fn compute_idom_rpo(preds: List[List[Int]], n: Int) -> List[Int] / Mut {
+  if n <= 0 { return [] }
+  let idom = MutList[Int].new()
+  idom.push(0)
+  let mut i = 1
+  while i < n { idom.push(-1); i = i + 1 }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut b = 1
+    while b < n {
+      let ps = preds[b]
+      let mut new_idom = -1
+      let mut pi = 0
+      while pi < ps.len {
+        let p = ps[pi]
+        if idom[p] >= 0 {
+          new_idom = if new_idom < 0 { p } else { intersect_idom_rpo(idom, p, new_idom) }
+        }
+        pi = pi + 1
+      }
+      if new_idom >= 0 && new_idom != idom[b] {
+        idom.set(b, new_idom)
+        changed = true
+      }
+      b = b + 1
+    }
+  }
+  idom.snapshot()
+}
+
+// True iff RPO node `a` dominates RPO node `b` under a valid dense RPO `idom` tree (entry = 0).
+pub fn dominates_rpo(idom: List[Int], a: Int, b: Int) -> Bool / {} {
+  let mut cur = b
+  while cur > a {
+    cur = idom[cur]
+  }
+  cur == a
+}
+
+// Cooper-Harvey-Kennedy intersection on label-keyed `Map` RPO ranks and `MutMap` idom table.
+pub fn intersect_dom_map(rpo_idx: Map[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need_int(rpo_idx.get(a)) > need_int(rpo_idx.get(b)) {
+      a = need_int(dom.get(a))
+    } else {
+      b = need_int(dom.get(b))
+    }
+  }
+  a
+}
+
+// Compute label-keyed immediate dominator map from RPO `order`, `rpo_idx`, and `all_preds`.
+pub fn compute_idom_map(
+  entry: Int,
+  order: List[Int],
+  rpo_idx: Map[Int, Int],
+  all_preds: Map[Int, List[Int]]
+) -> Map[Int, Int] / Mut {
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(entry, entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps: List[Int] = match all_preds.get(id) { .Some(xs) => xs, .None => [] }
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect_dom_map(rpo_idx, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if parent >= 0 && (!dom.contains(id) || need_int(dom.get(id)) != parent) {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  Map[Int, Int].build { out =>
+    order.for_each(id => match dom.get(id) {
+      .Some(p) => ignore(out.insert(id, p)),
+      .None => unit
+    })
+  }
+}
+
+// True iff reachable label `a` dominates reachable label `b` in `idom` (false if either absent).
+pub fn dominates_map(idom: Map[Int, Int], a: Int, b: Int) -> Bool / {} {
+  if !idom.contains(a) || !idom.contains(b) { return false }
+  let mut cur = b
+  while cur != a {
+    let p = need_int(idom.get(cur))
+    if cur == p { return false }
+    cur = p
+  }
+  true
+}
+
+// Cooper-Harvey-Kennedy intersection on `MutMap`-keyed RPO ranks and idom table.
+pub fn intersect_dom_mut(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    if need_int(rank.get(a)) > need_int(rank.get(b)) {
+      a = need_int(dom.get(a))
+    } else {
+      b = need_int(dom.get(b))
+    }
+  }
+  a
+}
+
+// Compute `MutMap` immediate dominators from RPO `order`, `rank`, and `preds`.
+pub fn compute_idom_mut(
+  entry: Int,
+  order: List[Int],
+  rank: MutMap[Int, Int],
+  preds: MutMap[Int, List[Int]]
+) -> MutMap[Int, Int] / Mut {
+  let dom = MutMap[Int, Int].new()
+  ignore(dom.insert(entry, entry))
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut k = 1
+    while k < order.len {
+      let id = order[k]
+      let ps: List[Int] = match preds.get(id) { .Some(xs) => xs, .None => [] }
+      let mut parent = -1
+      let mut j = 0
+      while j < ps.len {
+        let p = ps[j]
+        if dom.contains(p) {
+          parent = if parent < 0 { p } else { intersect_dom_mut(rank, dom, p, parent) }
+        }
+        j = j + 1
+      }
+      if parent >= 0 && (!dom.contains(id) || need_int(dom.get(id)) != parent) {
+        ignore(dom.insert(id, parent))
+        changed = true
+      }
+      k = k + 1
+    }
+  }
+  dom
+}
+
+// True iff label `a` dominates label `b` in a `MutMap` immediate-dominator table.
+pub fn dominates_mut(dom: MutMap[Int, Int], a: Int, b: Int) -> Bool / {} {
+  let mut id = b
+  while id != a {
+    match dom.get(id) {
+      .None => return false,
+      .Some(p) => {
+        if id == p { return false }
+        id = p
+      }
+    }
+  }
+  true
+}

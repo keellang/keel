@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module jvm.jvm_unbox_plan
 
 import module ir.ir
+import module ir.ir_unbox_facts as uf
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox_ops as uops
 import module jvm.jvm_unbox_opt as uopt
@@ -12,23 +13,9 @@ import module jvm.jvm_w5_opt as w5
 const rt_cls: String = "KeelRt"
 const obj_cls: String = "java/lang/Object"
 
-pub fn is_pure_fn(f: ir.Func) -> Bool / {} =
-  f.effects.len == 0 && f.eff_params.len == 0 &&
-    match f.declared { .None => true, .Some(es) => es.len == 0 }
+pub fn is_pure_fn(f: ir.Func) -> Bool / {} = uf.is_pure_fn(f)
 
-fn mut_only(es: List[String]) -> Bool / {} {
-  let mut ok = true
-  let mut i = 0
-  while i < es.len {
-    if es[i] != "Mut" { ok = false }
-    i = i + 1
-  }
-  ok
-}
-
-pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} =
-  f.eff_params.len == 0 && mut_only(f.effects) &&
-    match f.declared { .None => true, .Some(es) => mut_only(es) }
+pub fn is_mut_only_fn(f: ir.Func) -> Bool / {} = uf.is_mut_only_fn(f)
 
 pub fn opcode_supported(op: ir.Opcode) -> Bool / {} = match op {
   .DeferPush => false,
@@ -52,135 +39,28 @@ pub fn opcode_supported(op: ir.Opcode) -> Bool / {} = match op {
   _ => true
 }
 
-pub fn compute_ctfe_reachable(prog: ir.Program, fn_ids: Map[String, Int]) -> Map[Int, Bool] / Mut {
-  let reach = MutMap[Int, Bool].new()
-  let q = MutList[Int].new()
-  let mut i = 0
-  while i < prog.consts.len {
-    match fn_ids.get(prog.consts[i].1) {
-      .Some(id) => match reach.get(id) {
-        .None => { ignore(reach.insert(id, true)); q.push(id) },
-        .Some(_) => unit
-      },
-      .None => unit
-    }
-    i = i + 1
-  }
-  let mut head = 0
-  while head < q.len {
-    let fid = q[head]
-    head = head + 1
-    let f = prog.functions[fid]
-    let mut bi = 0
-    while bi < f.blocks.len {
-      let b = f.blocks[bi]
-      let mut ii = 0
-      while ii < b.code.len {
-        let target: Option[String] = match b.code[ii].op {
-          .CallDirect(n) => .Some(n),
-          .ClosureMake(n) => .Some(n),
-          _ => .None
-        }
-        match target {
-          .Some(n) => match fn_ids.get(n) {
-            .Some(tid) => match reach.get(tid) {
-              .None => { ignore(reach.insert(tid, true)); q.push(tid) },
-              .Some(_) => unit
-            },
-            .None => unit
-          },
-          .None => unit
-        }
-        ii = ii + 1
-      }
-      bi = bi + 1
-    }
-  }
-  reach.snapshot()
-}
+pub fn compute_ctfe_reachable(prog: ir.Program, fn_ids: Map[String, Int]) -> Map[Int, Bool] / Mut =
+  uf.compute_ctfe_reachable(prog, fn_ids, false)
 
 pub fn collect_const_info(prog: ir.Program, fn_ids: Map[String, Int]) -> (Map[String, uops.ScalarConst], Map[String, Int]) / Mut {
-  let out = MutMap[String, uops.ScalarConst].new()
-  let cids = MutMap[String, Int].new()
-  let mut i = 0
-  while i < prog.consts.len {
-    let (cname, init_name) = prog.consts[i]
-    ignore(cids.insert(cname, i))
-    match fn_ids.get(init_name) {
-      .Some(fid) => {
-        let f = prog.functions[fid]
-        if f.blocks.len == 1 && f.blocks[0].code.len == 1 {
-          let ins = f.blocks[0].code[0]
-          match f.blocks[0].term {
-            .Return(rv) if rv == ins.dst => match ins.op {
-              .Lit(.LInt(v)) => ignore(out.insert(cname, .SCInt(v))),
-              .Lit(.LFloat(bits)) => ignore(out.insert(cname, .SCFloat(bits))),
-              .Lit(.LBool(b)) => ignore(out.insert(cname, .SCBool(b))),
-              .Lit(.LRune(cp_v)) => ignore(out.insert(cname, .SCRune(cp_v))),
-              _ => unit
-            },
-            _ => unit
-          }
-        }
-      },
-      .None => unit
-    }
-    i = i + 1
+  let (raw_lits, cids) = uf.collect_scalar_const_info(prog, fn_ids)
+  let out = Map[String, uops.ScalarConst].build { m =>
+    raw_lits.entries().for_each(p => match p.1 {
+      .LInt(v) => ignore(m.insert(p.0, .SCInt(v))),
+      .LFloat(bits) => ignore(m.insert(p.0, .SCFloat(bits))),
+      .LBool(b) => ignore(m.insert(p.0, .SCBool(b))),
+      .LRune(cp_v) => ignore(m.insert(p.0, .SCRune(cp_v))),
+      _ => unit
+    })
   }
-  (out.snapshot(), cids.snapshot())
+  (out, cids)
 }
 
-pub fn build_schema_maps(prog: ir.Program) -> (Map[String, Map[String, Int]], Map[String, Int], Map[String, Int]) / Mut {
-  let sfields = MutMap[String, Map[String, Int]].new()
-  let skinds = MutMap[String, Int].new()
-  let sids = MutMap[String, Int].new()
-  let mut i = 0
-  while i < prog.schemas.len {
-    let (sname, sch) = prog.schemas[i]
-    ignore(sids.insert(sname, i))
-    match ir.schema_body(sch) {
-      .Record(fs) => {
-        ignore(skinds.insert(sname, 0))
-        let fm = MutMap[String, Int].new()
-        let mut fi = 0
-        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
-        ignore(sfields.insert(sname, fm.snapshot()))
-      },
-      .Class(fs) => {
-        ignore(skinds.insert(sname, 1))
-        let fm = MutMap[String, Int].new()
-        let mut fi = 0
-        while fi < fs.len { ignore(fm.insert(fs[fi].field, fi)); fi = fi + 1 }
-        ignore(sfields.insert(sname, fm.snapshot()))
-      },
-      .Enum(_) => ignore(skinds.insert(sname, 2)),
-      .Poly(_, _) => ignore(skinds.insert(sname, 2))
-    }
-    i = i + 1
-  }
-  (sfields.snapshot(), skinds.snapshot(), sids.snapshot())
-}
+pub fn build_schema_maps(prog: ir.Program) -> (Map[String, Map[String, Int]], Map[String, Int], Map[String, Int]) / Mut =
+  uf.build_schema_maps(prog)
 
-pub fn collect_slot_tys(f: ir.Func) -> Map[Int, ir.IrTy] / Mut {
-  let tys = MutMap[Int, ir.IrTy].new()
-  let mut bi = 0
-  while bi < f.blocks.len {
-    let b = f.blocks[bi]
-    let mut pi = 0
-    while pi < b.params.len {
-      ignore(tys.insert(b.params[pi].0, b.params[pi].1))
-      pi = pi + 1
-    }
-    let mut ii = 0
-    while ii < b.code.len {
-      let ins = b.code[ii]
-      ignore(tys.insert(ins.dst, ins.ty))
-      ii = ii + 1
-    }
-    bi = bi + 1
-  }
-  tys.snapshot()
-}
+pub fn collect_slot_tys(f: ir.Func) -> Map[Int, ir.IrTy] / Mut =
+  uf.collect_slot_tys(f)
 
 pub fn build_desc(ptys: List[uops.JvmTy], rty: uops.JvmTy) -> String / Mut {
   let sb = MutList[String].new()
@@ -195,14 +75,8 @@ pub fn build_desc(ptys: List[uops.JvmTy], rty: uops.JvmTy) -> String / Mut {
   sb.snapshot().join("")
 }
 
-pub fn find_block(f: ir.Func, label: Int) -> Option[ir.Block] / {} {
-  let mut i = 0
-  while i < f.blocks.len {
-    if f.blocks[i].label == label { return .Some(f.blocks[i]) }
-    i = i + 1
-  }
-  .None
-}
+pub fn find_block(f: ir.Func, label: Int) -> Option[ir.Block] / {} =
+  uf.find_block_by_lbl(f, label)
 
 pub fn block_param_slots(f: ir.Func, label: Int) -> List[Int] / {} = match find_block(f, label) {
   .Some(b) => b.params.map(p => p.0),
