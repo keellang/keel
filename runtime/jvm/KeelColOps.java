@@ -852,18 +852,24 @@ final class KeelColOps {
             }
         }
     }
-    public static Object utf8View(Object source) {
-        String s = (String) unwrapContents(source);
+    static Object utf8ViewLarge(String s) {
         int n = utf8ByteLen(s);
-        if (n < 0) return strToBytes(s); // preserve the encoder's malformed UTF-16 policy
+        if (n < 0) return KeelIo.encodeUtf8(s);
         return n == s.length() ? s : new Utf8View(s, n);
     }
-    public static long utf8Len(Object view) {
+    public static Object utf8View(Object source) {
+        String s = (String) unwrapContents(source);
+        return s.length() <= 256 ? KeelIo.encodeUtf8(s) : utf8ViewLarge(s);
+    }
+    static long utf8LenSlow(Object view) {
         if (view instanceof String) return ((String) view).length();
         if (view instanceof Utf8View) return ((Utf8View) view).length;
         return ((KeelRt.KBytes) view).len;
     }
-    public static long utf8At(Object view, long index, int spanId) {
+    public static long utf8Len(Object view) {
+        return view instanceof byte[] ? (long) ((byte[]) view).length : utf8LenSlow(view);
+    }
+    static long utf8AtSlow(Object view, long index, int spanId) {
         if (view instanceof String) {
             String s = (String) view;
             if (index < 0 || index >= s.length()) KeelRt.panicOob(spanId);
@@ -871,6 +877,14 @@ final class KeelColOps {
         }
         if (view instanceof Utf8View) return ((Utf8View) view).at(index, spanId);
         return ((KeelRt.KBytes) view).getU8(index, spanId);
+    }
+    public static long utf8At(Object view, long index, int spanId) {
+        if (view instanceof byte[]) {
+            byte[] b = (byte[]) view;
+            if (index < 0L || index >= (long) b.length) KeelRt.panicOob(spanId);
+            return (long) (b[(int) index] & 0xff);
+        }
+        return utf8AtSlow(view, index, spanId);
     }
     public static Object strToBytes(Object sObj) {
         String s = (String) unwrapContents(sObj);
@@ -900,12 +914,20 @@ final class KeelColOps {
     }
     public static long strRuneLen(Object sObj) {
         String s = (String) sObj;
-        if (utf8ByteLen(s) < 0) return (long) runesOf(s, false).size();
         int n = s.length();
         long count = 0L;
         for (int i = 0; i < n; i++) {
             char c = s.charAt(i);
-            if (c >= 0xd800 && c <= 0xdbff) i++;
+            if (c >= 0xd800) {
+                if (c <= 0xdbff) {
+                    if (i + 1 >= n) return (long) runesOf(s, false).size();
+                    char lo = s.charAt(i + 1);
+                    if (lo < 0xdc00 || lo > 0xdfff) return (long) runesOf(s, false).size();
+                    i++;
+                } else if (c <= 0xdfff) {
+                    return (long) runesOf(s, false).size();
+                }
+            }
             count++;
         }
         return count;
@@ -951,20 +973,40 @@ final class KeelColOps {
         int n = t.count;
         ArrayList<Object> out = new ArrayList<Object>(n);
         if (n > 0) {
-            int[] on = t.orderNext;
             Object[] tk = t.keys;
             long[] tki = t.keyI64;
-            Object[] tv = t.items;
             long[] tvi = t.itemI64;
-            for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
-                Object ek = tk[cur];
-                Object ev = tv[cur];
-                if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
-                    out.add(KeelRt.KTuple.ofJJ(tki[cur], tvi[cur]));
+            if (t.buckets == null) {
+                if (tki == null && tvi == null) {
+                    for (int i = 0; i < n; i++) {
+                        out.add(new KeelRt.KTuple(tk[i], tk[i + KeelRt.KTable.SMALL_CAP]));
+                    }
                 } else {
-                    Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
-                    Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
-                    out.add(new KeelRt.KTuple(kObj, vObj));
+                    for (int i = 0; i < n; i++) {
+                        Object ek = tk[i];
+                        Object ev = tk[i + KeelRt.KTable.SMALL_CAP];
+                        if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
+                            out.add(KeelRt.KTuple.ofJJ(tki[i], tvi[i]));
+                        } else {
+                            Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[i]) : ek;
+                            Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[i]) : ev;
+                            out.add(new KeelRt.KTuple(kObj, vObj));
+                        }
+                    }
+                }
+            } else {
+                int[] on = t.orderNext;
+                Object[] tv = t.items;
+                for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+                    Object ek = tk[cur];
+                    Object ev = tv[cur];
+                    if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
+                        out.add(KeelRt.KTuple.ofJJ(tki[cur], tvi[cur]));
+                    } else {
+                        Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
+                        Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
+                        out.add(new KeelRt.KTuple(kObj, vObj));
+                    }
                 }
             }
         }
