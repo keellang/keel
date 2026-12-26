@@ -1,0 +1,168 @@
+package std version "1.4.0"
+module rand
+
+// Deterministic SplitMix64 + explicit stateful Xoshiro256** PRNG.
+// Zero hidden global mutable state; explicit / Mut and / IO effects.
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+const POW2_NEG53: Float = F64x2.from_bits(I64x2.splat(0x3ca0_0000_0000_0000)).extract(0)
+
+// Pure functional SplitMix64 step returning (value, next_state).
+pub fn splitmix64(state: Int) -> (Int, Int) / {} {
+  let next = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+  let mut z = next
+  z = (z ^ (z >>> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+  z = (z ^ (z >>> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+  z = z ^ (z >>> 31)
+  (z, next)
+}
+
+fn rotl64(x: Int, k: Int) -> Int / {} =
+  x.wrapping_shl(k) | x.wrapping_ushr(64 - k)
+
+// Unsigned 64-bit less-than over signed 64-bit Int bit patterns.
+fn u64_lt(a: Int, b: Int) -> Bool / {} =
+  (a ^ INT_MIN) < (b ^ INT_MIN)
+
+// Unsigned 64-bit remainder n % d (d != 0) over signed 64-bit Int bit patterns.
+fn u64_rem(n: Int, d: Int) -> Int / {} {
+  if d < 0 {
+    return if u64_lt(n, d) { n } else { n.wrapping_sub(d) }
+  }
+  if n >= 0 {
+    return n % d
+  }
+  let q = ((n >>> 1) / d) << 1
+  let mut r = n.wrapping_sub(q.wrapping_mul(d))
+  if !u64_lt(r, d) {
+    r = r.wrapping_sub(d)
+  }
+  r
+}
+
+pub class Rng(mut s0: Int, mut s1: Int, mut s2: Int, mut s3: Int) {
+  // Canonical Xoshiro256** 64-bit output step.
+  pub fn next_u64(self) -> Int / Mut {
+    let result = rotl64(self.s1.wrapping_mul(5), 7).wrapping_mul(9)
+    let t = self.s1.wrapping_shl(17)
+    self.s2 = self.s2 ^ self.s0
+    self.s3 = self.s3 ^ self.s1
+    self.s1 = self.s1 ^ self.s2
+    self.s0 = self.s0 ^ self.s3
+    self.s2 = self.s2 ^ t
+    self.s3 = rotl64(self.s3, 45)
+    result
+  }
+
+  pub fn next_bool(self) -> Bool / Mut =
+    (self.next_u64() >>> 63) != 0
+
+  // Uniform Float in [0.0, 1.0) using exact 53-bit mantissa.
+  pub fn next_f64(self) -> Float / Mut =
+    (self.next_u64() >>> 11).to_float() * POW2_NEG53
+
+  // Unbiased unsigned offset in [0, bound) where bound != 0 (interpreted as u64).
+  fn next_bounded_u64(self, bound: Int) -> Int / Mut {
+    if bound == 1 {
+      return 0
+    }
+    // threshold = (2^64) % bound = (-bound mod 2^64) % bound
+    let threshold = u64_rem(0.wrapping_sub(bound), bound)
+    loop {
+      let x = self.next_u64()
+      if !u64_lt(x, threshold) {
+        return u64_rem(x, bound)
+      }
+    }
+  }
+
+  // Unbiased integer in [lo, hi); errors if lo >= hi.
+  pub fn range(self, lo: Int, hi: Int) -> Result[Int, String] / Mut {
+    if lo >= hi {
+      return .Err("rand.range: expected lo < hi")
+    }
+    let span = hi.wrapping_sub(lo)
+    .Ok(lo.wrapping_add(self.next_bounded_u64(span)))
+  }
+
+  // Unbiased integer in [lo, hi]; errors if lo > hi.
+  pub fn range_inclusive(self, lo: Int, hi: Int) -> Result[Int, String] / Mut {
+    if lo > hi {
+      return .Err("rand.range_inclusive: expected lo <= hi")
+    }
+    if lo == INT_MIN && hi == INT_MAX {
+      return .Ok(self.next_u64())
+    }
+    let span = hi.wrapping_sub(lo).wrapping_add(1)
+    .Ok(lo.wrapping_add(self.next_bounded_u64(span)))
+  }
+
+  // In-place Fisher-Yates shuffle.
+  pub fn shuffle[T](self, xs: MutList[T]) -> Unit / Mut {
+    let mut i = xs.len - 1
+    while i > 0 {
+      let j = self.next_bounded_u64(i + 1)
+      if j != i {
+        match (xs.get(i), xs.get(j)) {
+          (.Some(a), .Some(b)) => {
+            xs.set(i, b)
+            xs.set(j, a)
+          },
+          _ => unit
+        }
+      }
+      i = i - 1
+    }
+  }
+
+  // Uniform random element selection from immutable List.
+  pub fn choose[T](self, xs: List[T]) -> Option[T] / Mut {
+    if xs.len == 0 {
+      return .None
+    }
+    let idx = self.next_bounded_u64(xs.len)
+    xs.get(idx)
+  }
+
+  // Generates n pseudo-random bytes (little-endian 8-byte chunks per next_u64).
+  pub fn fill_bytes(self, n: Int) -> Result[Bytes, String] / Mut {
+    if n < 0 {
+      return .Err("rand.fill_bytes: length must be non-negative")
+    }
+    let out = Bytes.build { b =>
+      let mut rem = n
+      while rem > 0 {
+        let mut word = self.next_u64()
+        let take = if rem < 8 { rem } else { 8 }
+        let mut k = 0
+        while k < take {
+          b.push_byte(word & 0xff)
+          word = word >>> 8
+          k = k + 1
+        }
+        rem = rem - take
+      }
+    }
+    .Ok(out)
+  }
+}
+
+pub fn from_seed(seed: Int) -> Rng / {} {
+  let (v0, st1) = splitmix64(seed)
+  let (v1, st2) = splitmix64(st1)
+  let (v2, st3) = splitmix64(st2)
+  let (v3, _) = splitmix64(st3)
+  if (v0 | v1 | v2 | v3) == 0 {
+    return Rng(0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 1)
+  }
+  Rng(v0, v1, v2, v3)
+}
+
+pub fn from_entropy() -> Rng / IO {
+  let ns = io.monotonic_ns()
+  let p = io.pid()
+  let (m0, st) = splitmix64(ns ^ p.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+  let (m1, _) = splitmix64(st ^ p)
+  from_seed(m0 ^ m1)
+}
