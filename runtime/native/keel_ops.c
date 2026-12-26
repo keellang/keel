@@ -1097,6 +1097,26 @@ static inline size_t keel_ascii_prefix_len(const uint8_t *data, size_t len) {
     return i;
 }
 
+static inline size_t keel_utf8_rune_count(const uint8_t *data, size_t len) {
+    /* Every KeelObjString ingress boundary enforces strict RFC 3629 UTF-8, so
+     * rune count equals the count of non-continuation bytes ((b & 0xC0) != 0x80). */
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    size_t count = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        uint64_t non_cont = (~w | (w << 1)) & 0x8080808080808080ULL;
+        count += (size_t)(((non_cont >> 7) * 0x0101010101010101ULL) >> 56);
+        i += 8;
+    }
+    while (i < len) {
+        if ((data[i] & 0xC0u) != 0x80u) count++;
+        i++;
+    }
+    return count;
+}
+
 static bool utf8_is_valid(const uint8_t *data, size_t len) {
     if (len == 0) return true;
     if (!data) return keel_cabi_check_utf8(data, len) != 0;
@@ -2030,19 +2050,7 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
     if (op[0] == 'r' && argc == 1 && strcmp(op, "rune_len") == 0) {
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: rune_len", span_id);
-        size_t slen = s->len;
-        const uint8_t *raw = (const uint8_t *)s->data;
-        size_t ascii = keel_ascii_prefix_len(raw, slen);
-        size_t rune_count = ascii;
-        if (ascii < slen) {
-            size_t off = ascii;
-            while (off < slen) {
-                int64_t dummy = 0;
-                off += utf8_decode_one(raw, slen, off, &dummy);
-                rune_count++;
-            }
-        }
-        frame->hdr.slots[dst] = keel_val_int((int64_t)rune_count);
+        frame->hdr.slots[dst] = keel_val_int((int64_t)keel_utf8_rune_count((const uint8_t *)s->data, s->len));
         return KEEL_OK;
     }
     if (op[0] == 'r' && argc == 1 && (strcmp(op, "runes") == 0 || strcmp(op, "rune_spans") == 0)) {
