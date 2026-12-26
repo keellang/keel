@@ -38,7 +38,7 @@ typedef enum KeelObjKind {
     KEEL_OBJ_RECORD       = 12,
     KEEL_OBJ_CLASS        = 13,
     KEEL_OBJ_LIST         = 14,
-    KEEL_OBJ_TABLE_ENTRY  = 15,
+    KEEL_OBJ_TABLE_ENTRY  = 15, /* reserved (legacy linked-entry kind) */
     KEEL_OBJ_TABLE        = 16,
     KEEL_OBJ_MUTABLE      = 17,
     KEEL_OBJ_BUILDER      = 18,
@@ -376,26 +376,152 @@ static inline KeelVal keel_list_get(const KeelObjList *l, size_t idx) {
     return ((const KeelObjValArray *)l->arr)->items[idx];
 }
 
-typedef struct KeelObjTableEntry {
-    KeelObjHdr hdr;
+#define KEEL_TABLE_EMPTY_IDX    UINT32_MAX
+#define KEEL_TABLE_CTRL_EMPTY   0x00u
+#define KEEL_TABLE_CTRL_TOMB    0x01u
+#define KEEL_TABLE_CTRL_FULL    0x80u
+
+#define KEEL_TABLE_SHARED_META  0x01u
+#define KEEL_TABLE_SHARED_KEYS  0x02u
+#define KEEL_TABLE_SHARED_ITEMS 0x04u
+#define KEEL_TABLE_SHARED_ALL   (KEEL_TABLE_SHARED_META | KEEL_TABLE_SHARED_KEYS | KEEL_TABLE_SHARED_ITEMS)
+
+typedef struct KeelTableSlotMeta {
     int64_t hash;
-    KeelVal key;
-    KeelVal item;
-    struct KeelObjTableEntry *ord_prev;
-    struct KeelObjTableEntry *ord_next;
-    struct KeelObjTableEntry *bkt_next;
-} KeelObjTableEntry;
+    uint32_t ord_prev;
+    uint32_t ord_next;
+} KeelTableSlotMeta;
+
+_Static_assert(sizeof(KeelTableSlotMeta) == 16 &&
+               offsetof(KeelTableSlotMeta, hash) == 0 &&
+               offsetof(KeelTableSlotMeta, ord_prev) == 8 &&
+               offsetof(KeelTableSlotMeta, ord_next) == 12,
+               "KeelTableSlotMeta must be 16 bytes");
 
 typedef struct KeelObjTable {
     KeelObjHdr hdr;
     uint8_t is_map;
-    uint8_t shared; /* Snapshot shares buckets and order links until the next write. */
-    size_t len;
-    size_t bucket_cap;
-    KeelObjTableEntry *ord_head;
-    KeelObjTableEntry *ord_tail;
-    KeelObjValArray *buckets; /* elements are KEEL_VAL_OBJ(KeelObjTableEntry*) or KEEL_VAL_UNIT */
+    uint8_t shared;        /* Bitmask: SHARED_META | SHARED_KEYS | SHARED_ITEMS */
+    uint8_t key_kind;      /* KEEL_LIST_ELEM_VAL (0) or KEEL_LIST_ELEM_I64 (1) */
+    uint8_t item_kind;     /* KEEL_LIST_ELEM_VAL (0) or KEEL_LIST_ELEM_I64 (1) */
+    uint32_t bcap;         /* Hash bucket count: 0 or power of 2 >= 8 */
+    uint32_t bused;        /* Occupied + tombstone buckets (strictly < bcap when bcap > 0) */
+    uint32_t ecap;         /* Entry array capacity (0 when empty; >= 6 once allocated) */
+    uint32_t eused;        /* High-water mark of dense entry slots [0, eused) */
+    uint32_t free_head;    /* Head of intrusive free-entry list via slot_meta.ord_next, or EMPTY_IDX */
+    uint32_t ord_head;     /* Insertion-order head entry index, or EMPTY_IDX */
+    uint32_t ord_tail;     /* Insertion-order tail entry index, or EMPTY_IDX */
+    uint32_t len;          /* Live entry count */
+    KeelObjRawBuf *meta;   /* Packed: slot_meta[ecap](16B), bslots[bcap](4B), ctrls[bcap](1B) */
+    KeelObjHdr *keys;      /* NULL, KEEL_OBJ_VAL_ARRAY, or KEEL_OBJ_I64_ARRAY (cap == ecap) */
+    KeelObjHdr *items;     /* NULL (Set or empty), KEEL_OBJ_VAL_ARRAY, or KEEL_OBJ_I64_ARRAY (cap == ecap) */
 } KeelObjTable;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(KeelObjTable, is_map) == 24 &&
+               offsetof(KeelObjTable, shared) == 25 &&
+               offsetof(KeelObjTable, key_kind) == 26 &&
+               offsetof(KeelObjTable, item_kind) == 27 &&
+               offsetof(KeelObjTable, bcap) == 28 &&
+               offsetof(KeelObjTable, bused) == 32 &&
+               offsetof(KeelObjTable, ecap) == 36 &&
+               offsetof(KeelObjTable, eused) == 40 &&
+               offsetof(KeelObjTable, free_head) == 44 &&
+               offsetof(KeelObjTable, ord_head) == 48 &&
+               offsetof(KeelObjTable, ord_tail) == 52 &&
+               offsetof(KeelObjTable, len) == 56 &&
+               offsetof(KeelObjTable, meta) == 64 &&
+               offsetof(KeelObjTable, keys) == 72 &&
+               offsetof(KeelObjTable, items) == 80 &&
+               sizeof(KeelObjTable) == 88,
+               "KeelObjTable compact indexed layout (64-bit)");
+_Static_assert(offsetof(KeelObjRawBuf, data) == 32, "KeelObjRawBuf.data @ 32 (64-bit)");
+_Static_assert(offsetof(KeelObjValArray, items) == 32, "KeelObjValArray.items @ 32 (64-bit)");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(offsetof(KeelObjTable, is_map) == 16 &&
+               offsetof(KeelObjTable, shared) == 17 &&
+               offsetof(KeelObjTable, key_kind) == 18 &&
+               offsetof(KeelObjTable, item_kind) == 19 &&
+               offsetof(KeelObjTable, bcap) == 20 &&
+               offsetof(KeelObjTable, bused) == 24 &&
+               offsetof(KeelObjTable, ecap) == 28 &&
+               offsetof(KeelObjTable, eused) == 32 &&
+               offsetof(KeelObjTable, free_head) == 36 &&
+               offsetof(KeelObjTable, ord_head) == 40 &&
+               offsetof(KeelObjTable, ord_tail) == 44 &&
+               offsetof(KeelObjTable, len) == 48 &&
+               offsetof(KeelObjTable, meta) == 52 &&
+               offsetof(KeelObjTable, keys) == 56 &&
+               offsetof(KeelObjTable, items) == 60 &&
+               sizeof(KeelObjTable) == 64,
+               "KeelObjTable compact indexed layout (32-bit)");
+_Static_assert(offsetof(KeelObjRawBuf, data) == 20, "KeelObjRawBuf.data @ 20 (32-bit)");
+_Static_assert(offsetof(KeelObjValArray, items) == 24, "KeelObjValArray.items @ 24 (32-bit)");
+#endif
+
+static inline size_t keel_table_meta_bytes(uint32_t ecap, uint32_t bcap) {
+    return (size_t)ecap * 16u + (size_t)bcap * 5u;
+}
+
+static inline uint32_t *keel_table_bslots(const KeelObjTable *t) {
+    return (uint32_t *)(void *)(t->meta->data + (size_t)t->ecap * 16u);
+}
+
+static inline uint8_t *keel_table_ctrls(const KeelObjTable *t) {
+    return t->meta->data + (size_t)t->ecap * 16u + (size_t)t->bcap * 4u;
+}
+
+static inline int64_t keel_table_hash_get(const KeelObjTable *t, uint32_t slot) {
+    int64_t h = 0;
+    memcpy(&h, t->meta->data + (size_t)slot * 16u, sizeof(int64_t));
+    return h;
+}
+
+static inline void keel_table_hash_set(const KeelObjTable *t, uint32_t slot, int64_t h) {
+    memcpy(t->meta->data + (size_t)slot * 16u, &h, sizeof(int64_t));
+}
+
+static inline uint32_t keel_table_ord_prev_get(const KeelObjTable *t, uint32_t slot) {
+    return *(const uint32_t *)(const void *)(t->meta->data + (size_t)slot * 16u + 8u);
+}
+
+static inline void keel_table_ord_prev_set(const KeelObjTable *t, uint32_t slot, uint32_t v) {
+    *(uint32_t *)(void *)(t->meta->data + (size_t)slot * 16u + 8u) = v;
+}
+
+static inline uint32_t keel_table_ord_next_get(const KeelObjTable *t, uint32_t slot) {
+    return *(const uint32_t *)(const void *)(t->meta->data + (size_t)slot * 16u + 12u);
+}
+
+static inline void keel_table_ord_next_set(const KeelObjTable *t, uint32_t slot, uint32_t v) {
+    *(uint32_t *)(void *)(t->meta->data + (size_t)slot * 16u + 12u) = v;
+}
+
+static inline KeelVal keel_table_key_get(const KeelObjTable *t, uint32_t slot) {
+    if (t->key_kind == KEEL_LIST_ELEM_I64) {
+        return keel_val_int(((const KeelObjI64Array *)t->keys)->items[slot]);
+    }
+    return ((const KeelObjValArray *)t->keys)->items[slot];
+}
+
+static inline KeelVal keel_table_item_get(const KeelObjTable *t, uint32_t slot) {
+    if (t->item_kind == KEEL_LIST_ELEM_I64) {
+        return keel_val_int(((const KeelObjI64Array *)t->items)->items[slot]);
+    }
+    return ((const KeelObjValArray *)t->items)->items[slot];
+}
+
+static inline uint64_t keel_table_mix_hash(int64_t h) {
+    uint64_t x = (uint64_t)h;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static inline uint8_t keel_table_ctrl_tag(uint64_t mixed) {
+    return (uint8_t)(KEEL_TABLE_CTRL_FULL | (uint8_t)(mixed >> 57));
+}
 
 typedef struct KeelObjMutable {
     KeelObjHdr hdr;
@@ -1075,6 +1201,11 @@ static inline void keel_gc_wb_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *chi
     }
 }
 
+static inline bool keel_gc_owner_needs_wb(const KeelRt *rt, const KeelObjHdr *owner) {
+    return rt->worker_id != 0 ||
+           (owner != NULL && (owner->flags & (KEEL_GC_OLD | KEEL_GC_REMEMBERED)) == KEEL_GC_OLD);
+}
+
 static inline void keel_gc_write_barrier(KeelRt *rt, KeelObjHdr *owner, KeelVal child_val) {
     if (child_val.tag == KEEL_VAL_OBJ && child_val.payload != 0) {
         keel_gc_wb_obj(rt, owner, (KeelObjHdr *)(uintptr_t)child_val.payload);
@@ -1111,11 +1242,25 @@ KeelObjFailure *keel_failure_from_messages(KeelRt *rt, size_t base_root, bool ha
 void keel_list_widen_to_val_rooted(KeelRt *rt, size_t list_root, size_t min_cap);
 void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root);
 void keel_list_push_rooted(KeelRt *rt, size_t list_root, size_t val_root);
+static inline void keel_bump_mut_version(KeelVal recv) {
+    KeelObjHdr *o = keel_val_as_obj(recv);
+    if (o && o->kind == KEEL_OBJ_MUTABLE) {
+        ((KeelObjMutable *)o)->version++;
+    }
+}
+
 void keel_table_share(KeelRt *rt, KeelObjTable *dst, KeelObjTable *src);
-KeelObjTable *keel_ops_table_detach(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry **found);
-void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, size_t key_root, size_t item_root);
-void keel_table_remove_entry(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry *e);
-KeelObjTableEntry *keel_table_bucket_head(const KeelObjTable *t, int64_t hash);
+KeelObjTable *keel_table_detach_parts(KeelRt *rt, KeelObjTable *t, uint8_t parts);
+void keel_table_set_item_rooted(KeelRt *rt, size_t table_root, uint32_t slot, size_t val_root);
+void keel_table_insert_new_rooted(KeelRt *rt, size_t table_root, int64_t hash,
+                                  size_t key_root, size_t item_root, uint32_t hint_bidx);
+void keel_table_remove_entry(KeelObjTable *t, uint32_t bidx, uint32_t slot);
+int64_t keel_table_canonical_key_hash(const KeelObjTable *t, uint32_t slot);
+int keel_table_find_sync(const KeelRt *rt, const KeelObjTable *t, int64_t hash, KeelVal key,
+                         uint32_t *out_bidx, uint32_t *out_slot, uint32_t *out_ins_bidx);
+int32_t keel_table_collection_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
+                                 const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc,
+                                 KeelObjTable *t, bool *handled);
 
 #define KEEL_FNV_OFFSET ((int64_t)0xcbf29ce484222325ULL)
 #define KEEL_FNV_PRIME  ((int64_t)0x100000001b3ULL)

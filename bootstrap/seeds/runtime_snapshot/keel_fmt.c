@@ -293,18 +293,20 @@ void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v) {
         case KEEL_OBJ_TABLE: {
             KeelObjTable *t = (KeelObjTable *)o;
             keel_sb_append_str(sb, t->is_map ? "Map[" : "Set[");
-            bool first = true;
-            for (KeelObjTableEntry *e = t->ord_head; e != NULL; e = e->ord_next) {
-                if (!first) keel_sb_append_str(sb, ", ");
-                first = false;
-                if (t->is_map) {
-                    keel_sb_append_char(sb, '(');
-                    keel_sb_show_value(rt, sb, e->key);
-                    keel_sb_append_str(sb, ", ");
-                    keel_sb_show_value(rt, sb, e->item);
-                    keel_sb_append_char(sb, ')');
-                } else {
-                    keel_sb_show_value(rt, sb, e->key);
+            if (t->meta) {
+                bool first = true;
+                for (uint32_t cur = t->ord_head; cur != KEEL_TABLE_EMPTY_IDX; cur = keel_table_ord_next_get(t, cur)) {
+                    if (!first) keel_sb_append_str(sb, ", ");
+                    first = false;
+                    if (t->is_map) {
+                        keel_sb_append_char(sb, '(');
+                        keel_sb_show_value(rt, sb, keel_table_key_get(t, cur));
+                        keel_sb_append_str(sb, ", ");
+                        keel_sb_show_value(rt, sb, keel_table_item_get(t, cur));
+                        keel_sb_append_char(sb, ')');
+                    } else {
+                        keel_sb_show_value(rt, sb, keel_table_key_get(t, cur));
+                    }
                 }
             }
             keel_sb_append_char(sb, ']');
