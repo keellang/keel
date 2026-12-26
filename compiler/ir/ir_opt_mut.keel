@@ -9,7 +9,8 @@ import module support.float_fmt
 // Effect-aware local optimization for non-Async / Mut functions:
 // - Exact Keel Int64/Float64 constant folding (preserves -0.0/NaN; never folds panicking ops)
 // - Total algebraic identities + safe projection/closure devirtualization
-// - Block-local mutation-segmented GVN (flushed on EVERY barrier; never moves ops across barriers)
+// - Fine-grained 3-namespace GVN (dom-scoped pure/immutable values, block-local alias-aware CellGet,
+//   and single-predecessor field-keyed mutable FieldGet; never moves ops across traps or barriers)
 // - CFG simplification preserving RecoverEnter/DeferPush/DeferRun cleanup edges and self_tail
 // - Total non-allocating DCE (never drops effectful, allocating, or potentially panicking ops)
 
@@ -63,7 +64,8 @@ fn targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
 }
 
 record Facts(schemas: List[(String, ir.Schema)], types: MutMap[Int, ir.IrTy],
-  defs: MutMap[Int, ir.Instr], handles: MutMap[Int, List[Int]])
+  defs: MutMap[Int, ir.Instr], handles: MutMap[Int, List[Int]],
+  fresh_cells: MutSet[Int], entry_param_cells: MutSet[Int], non_escaping_cells: MutSet[Int])
 
 fn union_ints(xs: List[Int], ys: List[Int]) -> List[Int] / {} = List[Int].build { out =>
   xs.for_each(x => out.push(x))
@@ -71,18 +73,56 @@ fn union_ints(xs: List[Int], ys: List[Int]) -> List[Int] / {} = List[Int].build 
 }
 
 fn build_facts(schemas: List[(String, ir.Schema)], entry: Int, blocks: List[ir.Block]) -> Facts / Mut {
-  let d = Facts(schemas, MutMap[Int, ir.IrTy].new(), MutMap[Int, ir.Instr].new(), MutMap[Int, List[Int]].new())
+  let d = Facts(schemas, MutMap[Int, ir.IrTy].new(), MutMap[Int, ir.Instr].new(),
+    MutMap[Int, List[Int]].new(), MutSet[Int].new(), MutSet[Int].new(), MutSet[Int].new())
   blocks.for_each(b => {
     b.params.for_each(p => {
       ignore(d.types.insert(p.0, p.1))
-      if b.label == entry { match p.1 { .TScopedMut(_) => ignore(d.handles.insert(p.0, [p.0])), _ => unit } }
+      if b.label == entry {
+        match p.1 {
+          .TScopedMut(_) => ignore(d.handles.insert(p.0, [p.0])),
+          .TCell(_) => ignore(d.entry_param_cells.insert(p.0)),
+          _ => unit
+        }
+      }
     })
     b.code.for_each(i => {
       ignore(d.types.insert(i.dst, i.ty))
       ignore(d.defs.insert(i.dst, i))
-      match i.op { .BuilderNew => ignore(d.handles.insert(i.dst, [i.dst])), _ => unit }
+      match i.op {
+        .BuilderNew => ignore(d.handles.insert(i.dst, [i.dst])),
+        .CellNew => {
+          ignore(d.fresh_cells.insert(i.dst))
+          ignore(d.non_escaping_cells.insert(i.dst))
+        },
+        _ => unit
+      }
     })
   })
+  if d.non_escaping_cells.len > 0 {
+    blocks.for_each(b => {
+      b.code.for_each(i => {
+        let mut ai = 0
+        while ai < i.args.len {
+          let a = i.args[ai]
+          if d.non_escaping_cells.contains(a) {
+            let ok = (i.op == ir.Opcode.CellGet && i.args.len == 1 && ai == 0) ||
+              (i.op == ir.Opcode.CellSet && i.args.len == 2 && ai == 0 && i.args[1] != a)
+            if !ok { ignore(d.non_escaping_cells.remove(a)) }
+          }
+          ai = ai + 1
+        }
+      })
+      edges(b.term).for_each(e => e.args.for_each(a => ignore(d.non_escaping_cells.remove(a))))
+      match b.term {
+        .Branch(c, _, _) => ignore(d.non_escaping_cells.remove(c)),
+        .SwitchTag(v, _, _) => ignore(d.non_escaping_cells.remove(v)),
+        .Return(v) => ignore(d.non_escaping_cells.remove(v)),
+        .TailSelf(xs) => xs.for_each(a => ignore(d.non_escaping_cells.remove(a))),
+        .Goto(_) => unit, .Unreachable => unit
+      }
+    })
+  }
   if d.handles.len > 0 {
     let transfers = MutList[(Int, Int)].new()
     let bmap = MutMap[Int, ir.Block].new()
@@ -172,9 +212,38 @@ fn total_non_alloc(d: Facts, i: ir.Instr) -> Bool / {} = match i.op {
   _ => false
 }
 
-// Block-local GVN barrier check: flushes GVN on calls, writes, allocations, traps,
-// defer/recover, suspension, concurrency, IO, or unknown opcodes.
-fn is_gvn_barrier(d: Facts, i: ir.Instr) -> Bool / {} = !total_non_alloc(d, i)
+fn is_immutable_field(schemas: List[(String, ir.Schema)], t: ir.IrTy, field: String) -> Bool / {} =
+  match t {
+    .TBytes => field == "len",
+    .TList(_) => field == "len",
+    .TSet(_) => field == "len",
+    .TMap(_, _) => field == "len",
+    .TRange => r.has(["start", "stop", "inclusive"], field),
+    .TFailure => true,
+    .TNominal(n, _) => match r.assoc(schemas, n) {
+      .Some(s) => match ir.schema_body(s) {
+        .Record(_) => true,
+        .Class(fs) => {
+          let mut j = 0
+          while j < fs.len {
+            if fs[j].field == field { return !fs[j].mutable_field }
+            j = j + 1
+          }
+          false
+        },
+        _ => false
+      },
+      .None => false
+    },
+    _ => false
+  }
+
+fn is_immutable_const_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true,
+  .TString => true, .TBytes => true, .TList(_) => true, .TSet(_) => true, .TMap(_, _) => true,
+  .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
+  _ => false
+}
 
 fn key(op: ir.Opcode, ty: ir.IrTy, args: List[Int]) -> String / {} {
   let name = ir_text.opcode(op)
@@ -182,30 +251,191 @@ fn key(op: ir.Opcode, ty: ir.IrTy, args: List[Int]) -> String / {} {
   "${name.bytes().len}:${name}:${ir_text.ty(ty)}:${ids}"
 }
 
-fn mut_gvn_key(d: Facts, i: ir.Instr) -> Option[String] / {} {
-  if is_gvn_barrier(d, i) { return .None }
-  match i.op { .Lit(_) => return .None, _ => unit }
+// Namespace A: pure / immutable values (dominator-tree scoped; never invalidated
+// by heap/cell writes or calls; cleared only at RecoverEnter barrier blocks).
+fn pure_gvn_key(d: Facts, i: ir.Instr) -> Option[String] / {} {
+  if r.scoped_ty(i.ty) || r.evidence(i.ty) { return .None }
+  match i.ty { .TCell(_) => return .None, _ => unit }
   let mut comm = false
   let mut ty = i.ty
   match i.op {
+    .ConstGet(_) => if !is_immutable_const_ty(i.ty) { return .None },
+    .Unary(_) => unit,
     .Binary(op) => {
+      if op == ".." || op == "..<" { return .None }
       ty = arg_ty(d, i)
       let eq = op == "==" || op == "!="
       if eq && !scalar(ty) { return .None }
-      comm = (ty == ir.IrTy.TInt && r.has(["&", "|", "^"], op)) ||
+      comm = (ty == ir.IrTy.TInt && r.has(["+", "*", "&", "|", "^"], op)) ||
         (ty == ir.IrTy.TBool && (op == "&&" || op == "||")) ||
         (eq && scalar(ty) && ty != ir.IrTy.TUnit && ty != ir.IrTy.TFloat && ty != ir.IrTy.TF64x2)
     },
     .IntOp(op) => {
+      if !r.has(["wrapping_neg", "wrapping_add", "wrapping_sub", "wrapping_mul",
+          "wrapping_div", "wrapping_rem", "wrapping_shl", "wrapping_shr", "wrapping_ushr",
+          "saturating_neg", "saturating_add", "saturating_sub", "saturating_mul",
+          "saturating_div", "to_float", "to_bits", "to_int"], op) { return .None }
       comm = r.has(["wrapping_add", "wrapping_mul", "saturating_add", "saturating_mul"], op)
     },
-    _ => unit
+    .StringOp(op) => if op != "byte_len" && op != "len" && op != "byte_at" { return .None },
+    .CollectionOp("len") if i.args.len == 1 => match arg_ty(d, i) {
+      .TList(_) => unit, .TSet(_) => unit, .TMap(_, _) => unit, _ => return .None
+    },
+    .Index if i.args.len == 2 && need(d.types.get(i.args[1])) == ir.IrTy.TInt => match arg_ty(d, i) {
+      .TBytes => unit, .TList(_) => unit, _ => return .None
+    },
+    .FieldGet(k) if i.args.len == 1 => if !is_immutable_field(d.schemas, arg_ty(d, i), k) { return .None },
+    .SimdOp(op) => if is_simd_barrier(op) { return .None },
+    .TupleGet(_) => unit, .TagIs(_) => unit, .Payload(_) => unit,
+    _ => return .None
   }
   let args = i.args
   if comm && args.len == 2 && args[0] > args[1] {
     return .Some(key(i.op, ty, [args[1], args[0]]))
   }
   .Some(key(i.op, ty, args))
+}
+
+// Namespace C: mutable FieldGet(f) and mutable collection/builder .len.
+fn mut_field_gvn_key(d: Facts, i: ir.Instr) -> Option[(Int, String)] / {} {
+  if r.scoped_ty(i.ty) || r.evidence(i.ty) { return .None }
+  match i.op {
+    .FieldGet(k) if i.args.len == 1 => {
+      let rt = arg_ty(d, i)
+      if is_immutable_field(d.schemas, rt, k) { return .None }
+      match rt {
+        .TNominal(_, _) => .Some((i.args[0], k)),
+        .TScopedMut(.TNominal(_, _)) => .Some((i.args[0], k)),
+        .TMutList(_) if k == "len" => .Some((i.args[0], "len")),
+        .TMutSet(_) if k == "len" => .Some((i.args[0], "len")),
+        .TMutMap(_, _) if k == "len" => .Some((i.args[0], "len")),
+        .TScopedMut(_) if k == "len" => .Some((i.args[0], "len")),
+        _ => .None
+      }
+    },
+    .CollectionOp("len") if i.args.len == 1 => match arg_ty(d, i) {
+      .TMutList(_) => .Some((i.args[0], "len")),
+      .TMutSet(_) => .Some((i.args[0], "len")),
+      .TMutMap(_, _) => .Some((i.args[0], "len")),
+      _ => .None
+    },
+    .BuilderOp("len") if i.args.len == 1 => match arg_ty(d, i) {
+      .TScopedMut(_) => .Some((i.args[0], "len")),
+      _ => .None
+    },
+    _ => .None
+  }
+}
+
+fn is_showable_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true, .TString => true,
+  .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
+  _ => false
+}
+
+fn preserves_escaping_cell(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true, .ConstGet(_) => true, .Unary(_) => true, .Binary(_) => true,
+  .IntOp(_) => true, .StringOp(_) => true, .SimdOp(_) => true,
+  .TupleMake => true, .TupleGet(_) => true, .Construct(_) => true, .Copy(_) => true,
+  .FieldGet(_) => true, .FieldSet(_) => true, .Variant(_, _) => true, .TagIs(_) => true,
+  .Payload(_) => true, .ListMake => true, .Index => true, .CollectionNew => true,
+  .CollectionOp(m) => r.has(["len", "get", "set", "push", "pop", "insert", "remove", "contains", "entries", "snapshot", "join"], m),
+  .BuilderNew => true,
+  .BuilderOp(m) => r.has(["len", "push_byte", "push_string", "push_slice", "set_byte", "pop", "get", "push", "set", "contains", "insert", "remove", "entries"], m),
+  .BuilderFreeze => true,
+  .SliceBorrow => true, .SliceOp(_) => true,
+  .CellNew => true, .CellGet => true, .CellSet => true,
+  .ClosureMake(_) => true, .EvidenceMake(_) => true,
+  .DeferPush => true, .RecoverEnter(_) => true, .RecoverExit => true,
+  .Panic => true, .Trace => true, .RefEq => true,
+  .AtomicOp(_) => true, .MutexOp(m) => m == "new" || m == "get" || m == "set",
+  _ => false
+}
+
+fn preserves_gvn_field(op: ir.Opcode) -> Bool / {} = match op {
+  .Lit(_) => true, .ConstGet(_) => true, .Unary(_) => true, .Binary(_) => true,
+  .IntOp(_) => true, .StringOp(_) => true, .SimdOp(_) => true,
+  .TupleMake => true, .TupleGet(_) => true, .Construct(_) => true, .Copy(_) => true,
+  .FieldGet(_) => true, .Variant(_, _) => true, .TagIs(_) => true, .Payload(_) => true,
+  .ListMake => true, .Index => true, .CollectionNew => true,
+  .BuilderNew => true, .SliceBorrow => true, .SliceOp(_) => true,
+  .CellNew => true, .CellGet => true, .CellSet => true,
+  .ClosureMake(_) => true, .EvidenceMake(_) => true,
+  .DeferPush => true, .RecoverEnter(_) => true, .RecoverExit => true,
+  .Panic => true, .Trace => true, .RefEq => true,
+  _ => false
+}
+
+fn invalidate_gvn_cell(d: Facts, m: MutMap[Int, Int], cur: ir.Instr) -> Unit / Mut {
+  match cur.op {
+    .CellSet if cur.args.len == 2 => {
+      let c = cur.args[0]
+      let v = cur.args[1]
+      if m.len > 0 {
+        if d.fresh_cells.contains(c) {
+          m.entries().for_each(p => {
+            let k = p.0
+            if k == c || (!d.fresh_cells.contains(k) && !d.entry_param_cells.contains(k)) {
+              ignore(m.remove(k))
+            }
+          })
+        } else if d.entry_param_cells.contains(c) {
+          m.entries().for_each(p => {
+            if !d.fresh_cells.contains(p.0) { ignore(m.remove(p.0)) }
+          })
+        } else {
+          m.entries().for_each(p => {
+            if !d.non_escaping_cells.contains(p.0) { ignore(m.remove(p.0)) }
+          })
+        }
+      }
+      ignore(m.insert(c, v))
+    },
+    _ if !preserves_escaping_cell(cur.op) => {
+      if m.len > 0 {
+        m.entries().for_each(p => {
+          if !d.non_escaping_cells.contains(p.0) { ignore(m.remove(p.0)) }
+        })
+      }
+    },
+    _ => unit
+  }
+}
+
+fn invalidate_field_name(m: MutMap[(Int, String), Int], name: String) -> Unit / Mut {
+  if m.len == 0 { return unit }
+  m.entries().for_each(p => if p.0.1 == name { ignore(m.remove(p.0)) })
+}
+
+fn clear_field_map(m: MutMap[(Int, String), Int]) -> Unit / Mut {
+  if m.len == 0 { return unit }
+  m.entries().for_each(p => ignore(m.remove(p.0)))
+}
+
+fn clone_field_map(src: MutMap[(Int, String), Int]) -> MutMap[(Int, String), Int] / Mut {
+  let out = MutMap[(Int, String), Int].new()
+  src.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+  out
+}
+
+fn invalidate_gvn_field(m: MutMap[(Int, String), Int], cur: ir.Instr) -> Unit / Mut {
+  match cur.op {
+    .FieldSet(f) if cur.args.len == 2 => invalidate_field_name(m, f),
+    .CollectionOp(op) => {
+      if r.has(["len", "get", "set", "contains", "entries", "snapshot", "join"], op) { unit }
+      else if r.has(["push", "pop", "insert", "remove"], op) {
+        invalidate_field_name(m, "len")
+      } else { clear_field_map(m) }
+    },
+    .BuilderOp(op) => {
+      if r.has(["len", "set_byte", "set", "get", "contains", "entries"], op) { unit }
+      else if r.has(["push_byte", "push_string", "push_slice", "push", "pop", "insert", "remove"], op) {
+        invalidate_field_name(m, "len")
+      } else { clear_field_map(m) }
+    },
+    _ if preserves_gvn_field(cur.op) => unit,
+    _ => clear_field_map(m)
+  }
 }
 
 fn lit(d: Facts, id: Int) -> Option[ir.Literal] / {} = match d.defs.get(id) {
@@ -326,6 +556,7 @@ fn fold_one(op: ir.Opcode, v: ir.Literal) -> Rewrite / {} = match (op, v) {
   (.IntOp("to_string"), _) => show_literal(v), (.StringOp("show"), _) => show_literal(v),
   (.StringOp("byte_len"), .LString(s)) => literal(.LInt(s.bytes().len)),
   (.StringOp("len"), .LBytes(b)) => literal(.LInt(b.len)),
+  (.FieldGet("len"), .LBytes(b)) => literal(.LInt(b.len)),
   (.StringOp("bytes"), .LString(s)) => literal(.LBytes(s.bytes())),
   (.StringOp("from_string"), .LString(s)) => literal(.LBytes(s.bytes())),
   _ => .Keep
@@ -472,8 +703,106 @@ fn try_devirt_closure(d: Facts, i: ir.Instr) -> Rewrite / {} {
   .Replace(.CallDirect(callee), combined)
 }
 
+fn try_string_peephole(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  match i.op {
+    .CallWitness("show") if i.args.len == 2 && i.ty == ir.IrTy.TString => {
+      match d.defs.get(i.args[0]) {
+        .Some(ev) if ev.op == ir.Opcode.EvidenceMake("$Show") && ev.args.len == 0 => {
+          let vt = need(d.types.get(i.args[1]))
+          if vt == ir.IrTy.TString { return .Alias(i.args[1]) }
+          if is_showable_ty(vt) {
+            match lit(d, i.args[1]) {
+              .Some(v) => return show_literal(v),
+              .None => unit
+            }
+          }
+        },
+        _ => unit
+      }
+    },
+    .CollectionOp("join") if i.args.len == 2 && i.ty == ir.IrTy.TString => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if src.op == ir.Opcode.ListMake => {
+          if src.args.len == 0 { return literal(.LString("")) }
+          if src.args.len == 1 && need(d.types.get(src.args[0])) == ir.IrTy.TString { return .Alias(src.args[0]) }
+          match lit(d, i.args[1]) {
+            .Some(.LString(sep)) => {
+              let mut all_lit = true
+              let parts = List[String].build { out =>
+                let mut k = 0
+                while k < src.args.len {
+                  match lit(d, src.args[k]) {
+                    .Some(.LString(s)) => out.push(s),
+                    _ => { all_lit = false; break }
+                  }
+                  k = k + 1
+                }
+              }
+              if all_lit { return literal(.LString(parts.join(sep))) }
+              if src.args.len == 2 && sep == "" &&
+                 need(d.types.get(src.args[0])) == ir.IrTy.TString &&
+                 need(d.types.get(src.args[1])) == ir.IrTy.TString {
+                return .Replace(.StringOp("concat"), [src.args[0], src.args[1]])
+              }
+            },
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+    },
+    .StringOp("len") if i.args.len == 1 && i.ty == ir.IrTy.TInt => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if (src.op == ir.Opcode.StringOp("bytes") || src.op == ir.Opcode.StringOp("from_string")) &&
+          src.args.len == 1 && need(d.types.get(src.args[0])) == ir.IrTy.TString =>
+          return .Replace(.StringOp("byte_len"), [src.args[0]]),
+        _ => unit
+      }
+    },
+    .FieldGet("len") if i.args.len == 1 && i.ty == ir.IrTy.TInt => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if (src.op == ir.Opcode.StringOp("bytes") || src.op == ir.Opcode.StringOp("from_string")) &&
+          src.args.len == 1 && need(d.types.get(src.args[0])) == ir.IrTy.TString =>
+          return .Replace(.StringOp("byte_len"), [src.args[0]]),
+        .Some(src) if src.op == ir.Opcode.ListMake => return literal(.LInt(src.args.len)),
+        .Some(src) if src.op == ir.Opcode.StringOp("runes") && src.args.len == 1 => {
+          match lit(d, src.args[0]) {
+            .Some(.LString(s)) => return literal(.LInt(s.runes().len)),
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+    },
+    .CollectionOp("len") if i.args.len == 1 && i.ty == ir.IrTy.TInt => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if src.op == ir.Opcode.ListMake => return literal(.LInt(src.args.len)),
+        .Some(src) if src.op == ir.Opcode.StringOp("runes") && src.args.len == 1 => {
+          match lit(d, src.args[0]) {
+            .Some(.LString(s)) => return literal(.LInt(s.runes().len)),
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+    },
+    _ => unit
+  }
+  .Keep
+}
+
 fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
-  match i.op { .CallIndirect => return try_devirt_closure(d, i), _ => unit }
+  match i.op {
+    .CallIndirect => return try_devirt_closure(d, i),
+    .CallWitness(_) => return try_string_peephole(d, i),
+    .CollectionOp(_) => return try_string_peephole(d, i),
+    .StringOp("len") => return try_string_peephole(d, i),
+    .FieldGet("len") => {
+      let sp = try_string_peephole(d, i)
+      match sp { .Keep => unit, _ => return sp }
+    },
+    _ => unit
+  }
   if i.args.len != 1 { return .Keep }
   let src = match d.defs.get(i.args[0]) { .Some(j) => j, .None => return .Keep }
   match (i.op, src.op) {
@@ -501,7 +830,8 @@ fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
   }
 }
 
-record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], handlers: MutSet[Int], idom: MutMap[Int, Int])
+record Cfg(blocks: MutMap[Int, ir.Block], order: List[Int], preds: MutMap[Int, List[Int]],
+  handlers: MutSet[Int], barrier: MutSet[Int], idom: MutMap[Int, Int], children: MutMap[Int, List[Int]])
 
 fn add_list[T](m: MutMap[Int, List[T]], k: Int, v: T) -> Unit / Mut {
   let vs: List[T] = match m.get(k) { .Some(xs) => xs, .None => [] }
@@ -510,6 +840,10 @@ fn add_list[T](m: MutMap[Int, List[T]], k: Int, v: T) -> Unit / Mut {
 
 fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
   if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t)); post.push(id) }
+}
+
+fn reach(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => reach(blocks, seen, t)) }
 }
 
 fn intersect(rank: MutMap[Int, Int], dom: MutMap[Int, Int], x: Int, y: Int) -> Int / {} {
@@ -550,7 +884,12 @@ fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
       k = k + 1
     }
   }
-  Cfg(blocks, order.snapshot(), handlers, dom)
+  let ids = order.snapshot()
+  let children = MutMap[Int, List[Int]].new()
+  ids.for_each(id => if id != f.entry { add_list(children, need(dom.get(id)), id) })
+  let barrier = MutSet[Int].new()
+  ids.for_each(id => if handlers.contains(id) { reach(blocks, barrier, id) })
+  Cfg(blocks, ids, preds, handlers, barrier, dom, children)
 }
 
 fn dominates(g: Cfg, a: Int, b: Int) -> Bool / {} {
@@ -748,6 +1087,154 @@ fn fold_term(d: Facts, s: Subst, enable_fold: Bool, enable_alg: Bool, enable_cfg
   t
 }
 
+record MutForward(
+  enable_fold: Bool, enable_alg: Bool, enable_proj: Bool, enable_gvn: Bool, enable_cfg: Bool,
+  entry: Int, st: MutList[MutStats], d: Facts, g: Cfg, s: Subst,
+  gvn_pure: MutMap[String, Int], fresh: MutList[Int], devirt_closures: MutSet[Int]
+)
+
+fn visit_dom_mut(raw: MutForward, bid: Int, in_field: MutMap[(Int, String), Int]) -> Unit / Mut {
+  let at_barrier = raw.g.barrier.contains(bid)
+  let p = if at_barrier { raw.copy(gvn_pure = MutMap[String, Int].new()) } else { raw }
+  let gvn_cell = MutMap[Int, Int].new()
+  let gvn_field = if at_barrier { MutMap[(Int, String), Int].new() } else { in_field }
+  let pure_keys = MutList[String].new()
+  let b = need(p.g.blocks.get(bid))
+  let out = MutList[ir.Instr].new()
+  let mut ci = 0
+  while ci < b.code.len {
+    let raw_i = b.code[ci]
+    let i = raw_i.copy(args = raw_i.args.map(x => resolve(p.s, x)))
+    let mut rw: Rewrite = .Keep
+    let mut kind = 0
+    if p.enable_fold {
+      rw = try_const_fold(p.d, i)
+      match rw { .Keep => unit, _ => { kind = 1 } }
+    }
+    if kind == 0 && p.enable_alg {
+      rw = try_algebraic(p.d, i)
+      match rw { .Keep => unit, _ => { kind = 2 } }
+    }
+    if kind == 0 && p.enable_proj {
+      rw = try_projection(p.d, i)
+      match rw {
+        .Keep => unit,
+        _ => {
+          kind = 3
+          if i.args.len >= 1 {
+            match i.op {
+              .CallIndirect => ignore(p.devirt_closures.insert(i.args[0])),
+              .CallWitness(_) => ignore(p.devirt_closures.insert(i.args[0])),
+              .CollectionOp(_) => ignore(p.devirt_closures.insert(i.args[0])),
+              .StringOp("len") => ignore(p.devirt_closures.insert(i.args[0])),
+              .FieldGet("len") => ignore(p.devirt_closures.insert(i.args[0])),
+              _ => unit
+            }
+          }
+        }
+      }
+    }
+    if kind == 1 { p.st.set(0, p.st[0].copy(ms_const_folds = p.st[0].ms_const_folds + 1)) }
+    else if kind == 2 { p.st.set(0, p.st[0].copy(ms_algebraic_rewrites = p.st[0].ms_algebraic_rewrites + 1)) }
+    else if kind == 3 { p.st.set(0, p.st[0].copy(ms_projection_forwards = p.st[0].ms_projection_forwards + 1)) }
+
+    let mut emitted = true
+    let cur = match rw {
+      .Keep => i,
+      .Alias(x) => {
+        ignore(p.s.ids.insert(i.dst, resolve(p.s, x)))
+        ignore(p.d.defs.remove(i.dst))
+        emitted = false
+        i
+      },
+      .Replace(op, xs) => i.copy(op = op, args = xs.map(x => resolve(p.s, x))),
+      .Checked(.None) => i.copy(op = .Variant("Option", "None"), args = []),
+      .Checked(.Some(n)) => {
+        let x = p.fresh[0]
+        p.fresh.set(0, x + 1)
+        let v = ir.Instr(x, .TInt, .Lit(.LInt(n)), [], i.at)
+        ignore(p.d.types.insert(x, v.ty))
+        ignore(p.d.defs.insert(x, v))
+        out.push(v)
+        i.copy(op = .Variant("Option", "Some"), args = [x])
+      }
+    }
+    if emitted {
+      let mut gvn_hit = false
+      if p.enable_gvn {
+        match pure_gvn_key(p.d, cur) {
+          .Some(k) => match p.gvn_pure.get(k) {
+            .Some(prev_id) => {
+              let pr = resolve(p.s, prev_id)
+              ignore(p.s.ids.insert(cur.dst, pr))
+              ignore(p.d.defs.remove(cur.dst))
+              p.st.set(0, p.st[0].copy(ms_gvn_eliminations = p.st[0].ms_gvn_eliminations + 1))
+              gvn_hit = true
+            },
+            .None => { ignore(p.gvn_pure.insert(k, cur.dst)); pure_keys.push(k) }
+          },
+          .None => match cur.op {
+            .CellGet if cur.args.len == 1 => {
+              let cid = cur.args[0]
+              match gvn_cell.get(cid) {
+                .Some(prev_id) => {
+                  let pr = resolve(p.s, prev_id)
+                  if r.same_ty(need(p.d.types.get(pr)), cur.ty) {
+                    ignore(p.s.ids.insert(cur.dst, pr))
+                    ignore(p.d.defs.remove(cur.dst))
+                    p.st.set(0, p.st[0].copy(ms_gvn_eliminations = p.st[0].ms_gvn_eliminations + 1))
+                    gvn_hit = true
+                  } else { ignore(gvn_cell.insert(cid, cur.dst)) }
+                },
+                .None => ignore(gvn_cell.insert(cid, cur.dst))
+              }
+            },
+            _ => match mut_field_gvn_key(p.d, cur) {
+              .Some(fk) => match gvn_field.get(fk) {
+                .Some(prev_id) => {
+                  let pr = resolve(p.s, prev_id)
+                  if r.same_ty(need(p.d.types.get(pr)), cur.ty) {
+                    ignore(p.s.ids.insert(cur.dst, pr))
+                    ignore(p.d.defs.remove(cur.dst))
+                    p.st.set(0, p.st[0].copy(ms_gvn_eliminations = p.st[0].ms_gvn_eliminations + 1))
+                    gvn_hit = true
+                  } else { ignore(gvn_field.insert(fk, cur.dst)) }
+                },
+                .None => ignore(gvn_field.insert(fk, cur.dst))
+              },
+              .None => unit
+            }
+          }
+        }
+      }
+      if !gvn_hit {
+        if p.enable_gvn {
+          invalidate_gvn_cell(p.d, gvn_cell, cur)
+          invalidate_gvn_field(gvn_field, cur)
+        }
+        ignore(p.d.defs.insert(cur.dst, cur))
+        out.push(cur)
+      }
+    }
+    ci = ci + 1
+  }
+  let t = fold_term(p.d, p.s, p.enable_fold, p.enable_alg, p.enable_cfg, p.st, subst_term(p.s, b.term))
+  ignore(p.g.blocks.insert(bid, b.copy(code = out.snapshot(), term = t)))
+  match p.g.children.get(bid) {
+    .Some(xs) => xs.for_each(ch => {
+      let child_field = if p.enable_gvn && !p.g.barrier.contains(ch) && ch != p.entry {
+        match p.g.preds.get(ch) {
+          .Some(ps) if ps.len == 1 && ps[0] == bid => clone_field_map(gvn_field),
+          _ => MutMap[(Int, String), Int].new()
+        }
+      } else { MutMap[(Int, String), Int].new() }
+      visit_dom_mut(p, ch, child_field)
+    }),
+    .None => unit
+  }
+  pure_keys.snapshot().for_each(k => ignore(p.gvn_pure.remove(k)))
+}
+
 fn local_forward(enable_fold: Bool, enable_alg: Bool, enable_proj: Bool,
     enable_gvn: Bool, enable_cfg: Bool, st: MutList[MutStats],
     schemas: List[(String, ir.Schema)], f: ir.Func, devirt_closures: MutSet[Int]) -> ir.Func / Mut {
@@ -760,85 +1247,9 @@ fn local_forward(enable_fold: Bool, enable_alg: Bool, enable_proj: Bool,
     b.params.for_each(x => if x.0 >= fresh[0] { fresh.set(0, x.0 + 1) })
     b.code.for_each(i => if i.dst >= fresh[0] { fresh.set(0, i.dst + 1) })
   })
-  let mut bi = 0
-  while bi < g.order.len {
-    let bid = g.order[bi]
-    let b = need(g.blocks.get(bid))
-    // Strictly block-local GVN: start EVERY block with a fresh empty map.
-    let mut gvn = MutMap[String, Int].new()
-    let out = MutList[ir.Instr].new()
-    let mut ci = 0
-    while ci < b.code.len {
-      let raw = b.code[ci]
-      let i = raw.copy(args = raw.args.map(x => resolve(s, x)))
-      let mut rw: Rewrite = .Keep
-      let mut kind = 0 // 1=fold, 2=alg, 3=proj
-      if enable_fold {
-        rw = try_const_fold(d, i)
-        match rw { .Keep => unit, _ => { kind = 1 } }
-      }
-      if kind == 0 && enable_alg {
-        rw = try_algebraic(d, i)
-        match rw { .Keep => unit, _ => { kind = 2 } }
-      }
-      if kind == 0 && enable_proj {
-        rw = try_projection(d, i)
-        match rw {
-          .Keep => unit,
-          _ => {
-            kind = 3
-            match i.op { .CallIndirect if i.args.len >= 1 => ignore(devirt_closures.insert(i.args[0])), _ => unit }
-          }
-        }
-      }
-      if kind == 1 { st.set(0, st[0].copy(ms_const_folds = st[0].ms_const_folds + 1)) }
-      else if kind == 2 { st.set(0, st[0].copy(ms_algebraic_rewrites = st[0].ms_algebraic_rewrites + 1)) }
-      else if kind == 3 { st.set(0, st[0].copy(ms_projection_forwards = st[0].ms_projection_forwards + 1)) }
-
-      let mut emitted = true
-      let cur = match rw {
-        .Keep => i,
-        .Alias(x) => {
-          ignore(s.ids.insert(i.dst, resolve(s, x)))
-          ignore(d.defs.remove(i.dst))
-          emitted = false
-          i
-        },
-        .Replace(op, xs) => i.copy(op = op, args = xs.map(x => resolve(s, x))),
-        .Checked(.None) => i.copy(op = .Variant("Option", "None"), args = []),
-        .Checked(.Some(n)) => {
-          let x = fresh[0]
-          fresh.set(0, x + 1)
-          let v = ir.Instr(x, .TInt, .Lit(.LInt(n)), [], i.at)
-          ignore(d.types.insert(x, v.ty))
-          ignore(d.defs.insert(x, v))
-          out.push(v)
-          i.copy(op = .Variant("Option", "Some"), args = [x])
-        }
-      }
-      if emitted {
-        if is_gvn_barrier(d, cur) {
-          // Barrier flushes the entire block-local GVN map immediately.
-          gvn = MutMap[String, Int].new(); ignore(d.defs.insert(cur.dst, cur)); out.push(cur)
-        } else if enable_gvn {
-          match mut_gvn_key(d, cur) {
-            .None => { ignore(d.defs.insert(cur.dst, cur)); out.push(cur) },
-            .Some(k) => match gvn.get(k) {
-              .Some(prev_id) => {
-                ignore(s.ids.insert(cur.dst, prev_id)); ignore(d.defs.remove(cur.dst))
-                st.set(0, st[0].copy(ms_gvn_eliminations = st[0].ms_gvn_eliminations + 1))
-              },
-              .None => { ignore(gvn.insert(k, cur.dst)); ignore(d.defs.insert(cur.dst, cur)); out.push(cur) }
-            }
-          }
-        } else { ignore(d.defs.insert(cur.dst, cur)); out.push(cur) }
-      }
-      ci = ci + 1
-    }
-    let t = fold_term(d, s, enable_fold, enable_alg, enable_cfg, st, subst_term(s, b.term))
-    ignore(g.blocks.insert(bid, b.copy(code = out.snapshot(), term = t)))
-    bi = bi + 1
-  }
+  let ctx = MutForward(enable_fold, enable_alg, enable_proj, enable_gvn, enable_cfg,
+    f.entry, st, d, g, s, MutMap[String, Int].new(), fresh, devirt_closures)
+  visit_dom_mut(ctx, f.entry, MutMap[(Int, String), Int].new())
   f.copy(blocks = apply_subst(s, g.order.map(id => need(g.blocks.get(id)))))
 }
 
@@ -849,8 +1260,16 @@ fn dce_mut(f: ir.Func, schemas: List[(String, ir.Schema)], devirt_closures: MutS
     bs.for_each(b => {
       let code = MutList[ir.Instr].new()
       b.code.for_each(i => {
-        let drop_cl = devirt_closures.contains(i.dst) && match i.op { .ClosureMake(_) => true, _ => false }
-        if !uses.contains(i.dst) && (total_non_alloc(d, i) || drop_cl) {
+        let drop_dead = devirt_closures.contains(i.dst) && match i.op {
+          .ClosureMake(_) => true,
+          .EvidenceMake(_) => true,
+          .ListMake => true,
+          .StringOp("bytes") => true,
+          .StringOp("from_string") => true,
+          .StringOp("runes") => true,
+          _ => false
+        }
+        if !uses.contains(i.dst) && (total_non_alloc(d, i) || drop_dead) {
           st.set(0, st[0].copy(ms_dce_eliminations = st[0].ms_dce_eliminations + 1))
         } else { code.push(i) }
       })
