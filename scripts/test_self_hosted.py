@@ -480,6 +480,19 @@ def suite_lint():
     # Historical Stage 6 bootstrap assembly freshness
     run_cmd([sys.executable, os.path.join(REPO, "bootstrap/assemble.py"), "--check"])
     checks += 1
+
+    # Wave 7.5 static lint, architecture budget, portability & ratchet guards
+    import lint_guards  # noqa: E402
+    lg_report = lint_guards.run_all_guards(REPO)
+    for wf in lg_report.warnings:
+        print(f"[WARN] {wf.rule} {wf.location}: {wf.message}", flush=True)
+    if lg_report.errors:
+        raise AssertionError(
+            "lint_guards failed:\n" + "\n".join(
+                f"  [ERROR] {ef.rule} {ef.location}: {ef.message}" for ef in lg_report.errors
+            )
+        )
+    checks += lg_report.checks
     return checks
 
 
@@ -1249,6 +1262,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_sync_jit():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             jit_src = os.path.join(tmp, "wasm_sync_jit_edge.keel")
             jit_wasm = os.path.join(tmp, "wasm_sync_jit_edge.wasm")
@@ -1283,6 +1298,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_async_jit():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             asrc = os.path.join(tmp, "wasm_async_jit_edge.keel")
             awasm = os.path.join(tmp, "wasm_async_jit_edge.wasm")
@@ -1349,6 +1366,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_chan_quantum():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             csrc = os.path.join(tmp, "wasm_chan_quantum.keel")
             cwasm = os.path.join(tmp, "wasm_chan_quantum.wasm")
@@ -1632,6 +1651,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_mutlist_slab():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             test_script = os.path.join(REPO, "runtime/test_wasm_mutlist_slab.mjs")
             run_cmd([node, test_script, "--keel", keel])
@@ -1639,6 +1660,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_async_pipeline():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             test_script = os.path.join(REPO, "runtime/test_wasm_async_pipeline.mjs")
             run_cmd([node, test_script, "--keel", keel])
