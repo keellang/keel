@@ -1,0 +1,194 @@
+package keel_json version "0.1.0"
+module writer
+
+import module parser
+import package std module algo
+import package std module math
+
+fn hex_lower(n: Int) -> Int / {} =
+  if n < 10 { 48 + n } else { 87 + n }
+
+fn write_escaped_string(out: scoped mut Bytes, s: String) -> Unit / {} {
+  out.push_byte(34)
+  let raw = s.bytes()
+  let mut seg_start = 0
+  let mut i = 0
+  while i < raw.len {
+    let b = raw.byte_at(i)
+    if b == 34 || b == 92 || b < 0x20 {
+      if i > seg_start {
+        raw.with_slice(seg_start..<i) { sl => out.push_slice(sl) }
+      }
+      if b == 34 { out.push_string("\\\"") }
+      else if b == 92 { out.push_string("\\\\") }
+      else if b == 8 { out.push_string("\\b") }
+      else if b == 12 { out.push_string("\\f") }
+      else if b == 10 { out.push_string("\\n") }
+      else if b == 13 { out.push_string("\\r") }
+      else if b == 9 { out.push_string("\\t") }
+      else {
+        out.push_string("\\u00")
+        out.push_byte(hex_lower((b >>> 4) & 0x0F))
+        out.push_byte(hex_lower(b & 0x0F))
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  if seg_start < raw.len {
+    raw.with_slice(seg_start..<raw.len) { sl => out.push_slice(sl) }
+  }
+  out.push_byte(34)
+}
+
+pub fn escape_string(s: String) -> String / {} {
+  let out = Bytes.build { b => write_escaped_string(b, s) }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => "\"\""
+  }
+}
+
+fn write_indent(out: scoped mut Bytes, spaces: Int) -> Unit / {} {
+  let mut i = 0
+  while i < spaces {
+    out.push_byte(32)
+    i = i + 1
+  }
+}
+
+fn write_finite_float(out: scoped mut Bytes, f: Float) -> Unit / {} {
+  let s = f.to_string()
+  let sb = s.bytes()
+  out.push_string(s)
+  // Keel's Float.to_string() emits a trailing dot for integer-valued floats
+  // (e.g. "0.", "-0.", "1."), which RFC 8259 forbids; append "0" to produce "0.0".
+  if sb.len > 0 && sb.byte_at(sb.len - 1) == 46 {
+    out.push_byte(48)
+  }
+}
+
+fn sort_entries(fields: Map[String, parser.Json]) -> List[(String, parser.Json)] / {} =
+  algo.sort_by(fields.entries(), (a, b) => if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 })
+
+fn write_json(out: scoped mut Bytes, j: parser.Json, pretty: Bool, indent: Int,
+              depth: Int, strict: Bool) -> Result[Unit, String] / {} {
+  match j {
+    .Null => {
+      out.push_string("null")
+      .Ok(unit)
+    },
+    .Bool(v) => {
+      out.push_string(if v { "true" } else { "false" })
+      .Ok(unit)
+    },
+    .Int(v) => {
+      out.push_string(v.to_string())
+      .Ok(unit)
+    },
+    .Float(f) => {
+      if !math.is_finite(f) {
+        if strict {
+          return .Err("cannot serialize non-finite float in strict JSON")
+        }
+        out.push_string("null")
+        return .Ok(unit)
+      }
+      write_finite_float(out, f)
+      .Ok(unit)
+    },
+    .Str(s) => {
+      write_escaped_string(out, s)
+      .Ok(unit)
+    },
+    .Arr(items) => {
+      if items.len == 0 {
+        out.push_string("[]")
+        return .Ok(unit)
+      }
+      out.push_byte(91)
+      let child_depth = depth + 1
+      let mut i = 0
+      while i < items.len {
+        if i > 0 { out.push_byte(44) }
+        if pretty {
+          out.push_byte(10)
+          write_indent(out, child_depth * indent)
+        }
+        write_json(out, items[i], pretty, indent, child_depth, strict)?
+        i = i + 1
+      }
+      if pretty {
+        out.push_byte(10)
+        write_indent(out, depth * indent)
+      }
+      out.push_byte(93)
+      .Ok(unit)
+    },
+    .Obj(fields) => {
+      if fields.len == 0 {
+        out.push_string("{}")
+        return .Ok(unit)
+      }
+      out.push_byte(123)
+      let sorted = sort_entries(fields)
+      let child_depth = depth + 1
+      let mut i = 0
+      while i < sorted.len {
+        if i > 0 { out.push_byte(44) }
+        if pretty {
+          out.push_byte(10)
+          write_indent(out, child_depth * indent)
+        }
+        let entry = sorted[i]
+        write_escaped_string(out, entry.0)
+        if pretty {
+          out.push_string(": ")
+        } else {
+          out.push_byte(58)
+        }
+        write_json(out, entry.1, pretty, indent, child_depth, strict)?
+        i = i + 1
+      }
+      if pretty {
+        out.push_byte(10)
+        write_indent(out, depth * indent)
+      }
+      out.push_byte(125)
+      .Ok(unit)
+    }
+  }
+}
+
+fn stringify_impl(j: parser.Json, pretty: Bool, indent: Int, strict: Bool) -> Result[String, String] / {} {
+  let clamped_indent = if indent < 0 { 0 } else { indent }
+  let mut err_msg: Option[String] = .None
+  let raw = Bytes.build { out =>
+    match write_json(out, j, pretty, clamped_indent, 0, strict) {
+      .Ok(_) => unit,
+      .Err(m) => { err_msg = .Some(m) }
+    }
+  }
+  match err_msg {
+    .Some(m) => .Err(m),
+    .None => raw.to_string()
+  }
+}
+
+pub fn stringify(j: parser.Json) -> String / {} =
+  match stringify_impl(j, false, 0, false) {
+    .Ok(s) => s,
+    .Err(_) => "null"
+  }
+
+pub fn stringify_strict(j: parser.Json) -> Result[String, String] / {} =
+  stringify_impl(j, false, 0, true)
+
+pub fn stringify_pretty(j: parser.Json, indent: Int) -> String / {} =
+  match stringify_impl(j, true, indent, false) {
+    .Ok(s) => s,
+    .Err(_) => "null"
+  }
+
+pub fn stringify_pretty_strict(j: parser.Json, indent: Int) -> Result[String, String] / {} =
+  stringify_impl(j, true, indent, true)
