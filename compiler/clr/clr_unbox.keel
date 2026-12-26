@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module clr.clr_unbox
 
 import module ir.ir
+import module ir.ir_emit_meta as em
 import module clr.clr_abi as abi
 import module clr.clr_meta as meta
 import module clr.clr_unbox_ops as uops
@@ -542,6 +543,24 @@ fn emit_unbox_func_impl(
   let gplan = w5.plan_unbox_guards(f, guard_pre, skip_all, blocks_by_lbl, loc_m, rty, base_after_mux)
   let base_after_guards = base_after_mux + gplan.extra_tys.len
   let unw_lists = w5.plan_unwrapped_i64_lists(f, entry_pslots, slot_tys, skip_all, owned_mut_i64, is_leaf, base_after_guards)
+  let raw_ifconv = em.analyze_func(f)
+  let is_ifconv_bad: fn(Int) -> Bool / {} = lbl =>
+    (match skip_all.get(lbl) { .Some(true) => true, _ => false }) ||
+    (match int_sw_opt { .Some(_) => lbl == f.entry, .None => false }) ||
+    (match tsw_plans.by_head.get(lbl) { .Some(_) => true, .None => false })
+  let active_diamonds = MutMap[Int, em.CheckedAbsDiffDiamond].new()
+  let active_absorbed = MutSet[Int].new()
+  raw_ifconv.fem_diamonds.entries().for_each(p => {
+    let d = p.1
+    if !is_ifconv_bad(d.head_bb) && !is_ifconv_bad(d.then_bb) && !is_ifconv_bad(d.else_bb) && !is_ifconv_bad(d.join_bb) {
+      ignore(active_diamonds.insert(d.head_bb, d))
+      ignore(active_absorbed.insert(d.then_bb))
+      ignore(active_absorbed.insert(d.else_bb))
+    }
+  })
+  let has_ifconv = active_diamonds.len > 0
+  let ic_w_loc = base_after_guards + unw_lists.extra_tys.len
+  let ic_ad_loc = ic_w_loc + 1
   let data_env = uemit.DataEmitEnv(
     ctx, uplan.const_lits, uplan.const_ids, uplan.schema_fields, uplan.schema_kinds,
     uplan.schema_ids, uplan.enum_tags, cd_slots, owned_mut_i64, byte_views,
@@ -633,6 +652,10 @@ fn emit_unbox_func_impl(
   let mut cur_bi = 0
   while cur_bi < work_blks.len {
     let (b, next_blk_lbl, flp_opt) = work_blks[cur_bi]
+    if active_absorbed.contains(b.label) {
+      cur_bi = cur_bi + 1
+      continue
+    }
     let is_fast_clone = match flp_opt { .Some(_) => true, .None => false }
     let tgt_lbl: fn(Int) -> String / {} = l => match flp_opt {
       .Some(flp) => match flp.lbl_set.get(l) { .Some(true) => w5.pfx_ubb_lbl(true, l), _ => uemit.ubb_lbl(l) },
@@ -991,7 +1014,14 @@ fn emit_unbox_func_impl(
             }
           }
         },
-        .Branch(cond, yes_e, no_e) => {
+        .Branch(cond, yes_e, no_e) => match active_diamonds.get(b.label) {
+          .Some(d) => {
+            if d.then_edge_args.len > max_edge { max_edge = d.then_edge_args.len }
+            let sp_t = meta.intern_span(st, src_map, d.span_then)
+            let sp_e = meta.intern_span(st, src_map, d.span_else)
+            uemit.emit_checked_abs_diff_diamond(body, ctx, d, ic_w_loc, ic_ad_loc, sp_t, sp_e, get_bparams(d.join_bb), tgt_lbl(d.join_bb), cur_bi)
+          },
+          .None => {
           if yes_e.args.len > max_edge { max_edge = yes_e.args.len }
           if no_e.args.len > max_edge { max_edge = no_e.args.len }
           if no_e.args.len == 0 {
@@ -1010,6 +1040,7 @@ fn emit_unbox_func_impl(
             if no_e.label != next_blk_lbl {
               body.push("    br ".concat(tgt_lbl(no_e.label)))
             }
+          }
           }
         },
         .SwitchTag(val, cases, fb) => {
@@ -1062,7 +1093,7 @@ fn emit_unbox_func_impl(
     .concat(" ${mname}(").concat(sig_p).concat(") cil managed").concat(agg_tok).concat(" {"))
   let max_stk = 24 + max_edge
   out.push("    .maxstack ${max_stk}")
-  if loc_tys.len > 0 || mux_arr_slot >= 0 || gplan.extra_tys.len > 0 || unw_lists.extra_tys.len > 0 {
+  if loc_tys.len > 0 || mux_arr_slot >= 0 || gplan.extra_tys.len > 0 || unw_lists.extra_tys.len > 0 || has_ifconv {
     let decls = MutList[String].new()
     let mut li = 0
     while li < loc_tys.len {
@@ -1084,6 +1115,10 @@ fn emit_unbox_func_impl(
       decls.push("[${cur_slot}] ".concat(uops.il_ty_name(unw_lists.extra_tys[uli])).concat(" vu${uli}"))
       cur_slot = cur_slot + 1
       uli = uli + 1
+    }
+    if has_ifconv {
+      decls.push("[${cur_slot}] int64 vicw")
+      decls.push("[${cur_slot + 1}] int64 vicad")
     }
     out.push("    .locals init (".concat(decls.snapshot().join(", ")).concat(")"))
   }
