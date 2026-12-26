@@ -3087,7 +3087,7 @@ static int32_t fn_w10_scoped_closure(KeelRt *rt, KeelFrame *frame) {
     uint64_t young_before = rt->gc_stats.young_allocs;
     uint64_t arena_before = rt->gc_stats.stack_arena_allocs;
     int32_t caps[2] = { 0, 1 };
-    CHECK(keel_rt_closure_make_scoped(rt, frame, 2, 0, caps, 2) == KEEL_OK, "closure_make_scoped");
+    CHECK(keel_fast_closure_make_scoped(rt, frame, 2, 0, caps, 2) == KEEL_OK, "closure_make_scoped");
     KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[2]);
     CHECK(cl && cl->hdr.kind == KEEL_OBJ_CLOSURE && cl->len == 2, "scoped closure header");
     CHECK(keel_stack_arena_contains(rt, cl), "scoped closure allocated in stack arena");

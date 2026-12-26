@@ -1426,8 +1426,8 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
                             int32_t st, int32_t resume_dst, int32_t next_pc);
 int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
                                     int32_t fn_id, void *fast_fn);
-int32_t keel_rt_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst,
-                                    int32_t fn_id, const int32_t *args, int32_t argc);
+int32_t keel_fast_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                      int32_t fn_id, const int32_t *args, int32_t argc);
 const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame);
 int32_t keel_fast_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst,
                              int32_t fn_id, int32_t mode, int32_t cap_slot, int64_t imm);

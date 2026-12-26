@@ -1308,8 +1308,8 @@ int32_t keel_rt_closure_make(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t 
     return KEEL_OK;
 }
 
-int32_t keel_rt_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t fn_id,
-                                    const int32_t *args, int32_t argc) {
+int32_t keel_fast_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t fn_id,
+                                      const int32_t *args, int32_t argc) {
     size_t n = (size_t)(argc > 0 ? argc : 0);
     size_t sz = keel_flex_alloc_size(sizeof(KeelObjClosure), offsetof(KeelObjClosure, captures),
                                      n, sizeof(KeelVal), 0);
