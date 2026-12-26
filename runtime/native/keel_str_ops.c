@@ -30,10 +30,11 @@ static size_t utf8_decode_one(const uint8_t *data, size_t len, size_t off, int64
 
 void keel_byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count, size_t *out_off) {
     KeelObjByteBuilder *bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[bb_root]);
+    if (count > SIZE_MAX - bb->used) abort();
     size_t total = bb->used + count;
     size_t cap = bb->buf ? bb->buf->cap : 0;
     if (total > cap) {
-        size_t new_cap = cap * 2;
+        size_t new_cap = (cap > SIZE_MAX / 2) ? total : cap * 2;
         if (new_cap < 64) new_cap = 64;
         if (new_cap < total) new_cap = total;
         KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, new_cap);

@@ -59,10 +59,13 @@ void keel_sb_free(KeelStrBuf *sb) {
 }
 
 static void sb_reserve(KeelStrBuf *sb, size_t extra) {
+    if (extra > SIZE_MAX - sb->len || sb->len + extra >= SIZE_MAX) abort();
     size_t need = sb->len + extra + 1;
     if (need <= sb->cap) return;
-    size_t new_cap = sb->cap ? sb->cap * 2 : 64;
-    while (new_cap < need) new_cap *= 2;
+    size_t new_cap = sb->cap ? ((sb->cap > SIZE_MAX / 2) ? need : sb->cap * 2) : 64;
+    while (new_cap < need) {
+        new_cap = (new_cap > SIZE_MAX / 2) ? need : new_cap * 2;
+    }
     char *nb = (char *)realloc(sb->data, new_cap);
     if (!nb) abort();
     sb->data = nb;

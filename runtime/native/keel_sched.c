@@ -1231,7 +1231,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         rt->held_mutex_count++;
 
         size_t guard_mark = rt->stack_arena_used;
-        uint32_t guard_epoch = rt->stack_arena_epoch;
+        uint64_t guard_epoch = rt->stack_arena_epoch;
         KeelObjGuard *guard = mutex_guard(rt, m);
         cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[args[1]]);
 
