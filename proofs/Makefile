@@ -34,6 +34,7 @@ VFILES := \
 	fv4/ir_validate_calls.v \
 	fv4/ir_validate_spec.v \
 	fv4/ir_validate_soundness.v \
+	fv4/backend_guards_soundness.v \
 	cabi_check/keel_cabi_check_clight.v \
 	cabi_check/cabi_check_specs.v \
 	cabi_check/verif_cabi_check.v \
@@ -75,7 +76,7 @@ fv4/ir_validate_soundness.vo: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_valid
 cabi_check/cabi_check_specs.vo: cabi_check/keel_cabi_check_clight.vo
 cabi_check/verif_cabi_check.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
 cabi_check/verif_cabi_module.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
-theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv2/csl_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
+theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv2/csl_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo fv4/backend_guards_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
 
 check-clight-gc:
 	@set -e; \
@@ -150,6 +151,7 @@ check-coqchk-rec: all
 	  KeelProofs.fv4.ir_validate_calls \
 	  KeelProofs.fv4.ir_validate_spec \
 	  KeelProofs.fv4.ir_validate_soundness \
+	  KeelProofs.fv4.backend_guards_soundness \
 	  KeelProofs.cabi_check.keel_cabi_check_clight
 
 check-coqchk-norec: all

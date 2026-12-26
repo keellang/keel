@@ -38,8 +38,8 @@ Definition callback_effects (t : ir_ty) : list string :=
   | _ => []
   end.
 
-Definition may_suspend_eff (eff_params : list string) (e : string) : bool :=
-  orb (str_eqb e "Async") (str_mem e eff_params).
+Definition may_suspend_eff (_eff_params : list string) (e : string) : bool :=
+  orb (str_eqb e "Async") (is_eff_var e).
 
 Fixpoint collect_eff_bindings (eparams : list string) (ps args : list ir_ty)
     : list (string * list string) :=
@@ -396,19 +396,228 @@ Definition step_locks (unlock_map : list (value_id * value_id))
   | _, _ => locks
   end.
 
-Definition step_instr_state (fns : list ir_func) (caller_eparams : list string)
+(* -------------------------------------------------------------------------- *)
+(* Wave 6.5 Auto-Transient Local Unaliased MutList & Dense SSA Slot Bounds    *)
+(* -------------------------------------------------------------------------- *)
+
+Definition ssa_p256 : nat := (16 * 16)%nat.
+Definition ssa_p4096 : nat := (16 * ssa_p256)%nat.
+Definition max_ssa_slot_count : nat := (ssa_p256 * ssa_p4096)%nat. (* 1,048,576 *)
+Definition max_block_label : nat := (1000 * (1000 * 1000))%nat. (* 1,000,000,000 *)
+
+Definition ssa_dense_limit (num_defs : nat) : nat :=
+  let cand := (num_defs * 16 + ssa_p4096)%nat in
+  if Nat.leb cand max_ssa_slot_count then cand else max_ssa_slot_count.
+
+Definition has_tail_self (f : ir_func) : bool :=
+  existsb (fun b => match b.(b_term) with TTailSelf _ => true | _ => false end) f.(fn_blocks).
+
+Definition local_mutlist_arg_ok (id : value_id) (ins : ir_instr) (idx : nat) (a : value_id) : bool :=
+  if Nat.eqb a id then
+    andb (Nat.eqb idx 0)
+      (match ins.(i_op) with
+       | OpCollectionOp op =>
+           if str_eqb op "push" then Nat.eqb (length ins.(i_args)) 2
+           else if str_eqb op "len" then Nat.eqb (length ins.(i_args)) 1
+           else if str_eqb op "get" then Nat.eqb (length ins.(i_args)) 2
+           else false
+       | OpFieldGet fld =>
+           andb (str_eqb fld "len") (Nat.eqb (length ins.(i_args)) 1)
+       | OpIndex => Nat.eqb (length ins.(i_args)) 2
+       | _ => false
+       end)
+  else true.
+
+Fixpoint local_mutlist_args_ok_from (id : value_id) (ins : ir_instr)
+    (idx : nat) (xs : list value_id) : bool :=
+  match xs with
+  | [] => true
+  | a :: rest =>
+      andb (local_mutlist_arg_ok id ins idx a)
+           (local_mutlist_args_ok_from id ins (S idx) rest)
+  end.
+
+Definition local_mutlist_use_ok (id : value_id) (ins : ir_instr) : bool :=
+  local_mutlist_args_ok_from id ins 0 ins.(i_args).
+
+Definition local_mutlist_def_ok (id : value_id) (ins : ir_instr) : bool :=
+  if Nat.eqb ins.(i_dst) id then
+    match ins.(i_op), ins.(i_ty) with
+    | OpCollectionNew, TMutList _ => true
+    | _, _ => false
+    end
+  else true.
+
+Definition count_instr_defs (id : value_id) (f : ir_func) : nat :=
+  fold_right
+    (fun b acc =>
+       acc + length (filter (fun ins => Nat.eqb ins.(i_dst) id) b.(b_code)))
+    0%nat f.(fn_blocks).
+
+(* Exact mirror of `compiler/ir/ir_validate_cfg.keel:is_local_unaliased_mutlist` *)
+Definition is_local_unaliased_mutlist (f : ir_func) (id : value_id) : bool :=
+  andb (forallb (fun b => negb (existsb (fun p => Nat.eqb (fst p) id) b.(b_params))) f.(fn_blocks))
+    (andb (forallb (fun b => forallb (fun ins => andb (local_mutlist_def_ok id ins)
+                                                      (local_mutlist_use_ok id ins)) b.(b_code)) f.(fn_blocks))
+      (andb (forallb (fun b => negb (nat_mem id (term_slots b.(b_term)))) f.(fn_blocks))
+            (Nat.eqb (count_instr_defs id f) 1))).
+
+Definition skip_local_mut_effect (f : ir_func) (i : ir_instr) (arg_tys : list ir_ty) : bool :=
+  match i.(i_op), i.(i_args), arg_tys with
+  | OpCollectionOp op, [recv_id; _], [TMutList _; _] =>
+      andb (str_eqb op "push")
+           (andb (negb (str_mem "Mut" f.(fn_effects)))
+                 (is_local_unaliased_mutlist f recv_id))
+  | _, _, _ => false
+  end.
+
+Definition effective_intrinsic_effects (f : ir_func) (i : ir_instr) (arg_tys : list ir_ty)
+    : list string :=
+  if skip_local_mut_effect f i arg_tys then []
+  else intrinsic_op_effects i.(i_op) arg_tys.
+
+Definition build_ev_graph_env (p : ir_program) : ev_graph_env :=
+  fold_left
+    (fun env f =>
+       let defs := func_defs f in
+       let xfers := func_edge_transfers f in
+       let toks := compute_func_tokens f xfers defs in
+       fold_left
+         (fun env_b b =>
+            let env_i :=
+              fold_left
+                (fun cur i =>
+                   let sk := (f.(fn_name), i.(i_dst)) in
+                   match i.(i_op) with
+                   | OpEvidenceMake owner =>
+                       let deps := map (fun id => match assoc_nat id defs with Some t => t | None => TUnit end) i.(i_args) in
+                       let origins := map (fun id => lookup_site_tokens id toks) i.(i_args) in
+                       mkEvGraphEnv ((sk, mkEvSiteDef owner deps origins) :: cur.(ege_sites))
+                                    cur.(ege_results) cur.(ege_returns)
+                   | OpCallDirect callee =>
+                       if is_evidence_ty i.(i_ty) then
+                         let srcs := map (fun id => lookup_site_tokens id toks) i.(i_args) in
+                         mkEvGraphEnv cur.(ege_sites)
+                                      ((sk, mkEvCallResult callee srcs) :: cur.(ege_results))
+                                      cur.(ege_returns)
+                       else cur
+                   | _ => cur
+                   end) b.(b_code) env_b in
+            match b.(b_term) with
+            | TReturn rv =>
+                match assoc_nat rv defs with
+                | Some (TEvidence _) =>
+                    let prev := match assoc_str f.(fn_name) env_i.(ege_returns) with Some xs => xs | None => [] end in
+                    let next := ev_token_union prev (lookup_site_tokens rv toks) in
+                    mkEvGraphEnv env_i.(ege_sites) env_i.(ege_results)
+                                 (upsert_str f.(fn_name) next env_i.(ege_returns))
+                | _ => env_i
+                end
+            | _ => env_i
+            end) f.(fn_blocks) env) p.(p_functions) (mkEvGraphEnv [] [] []).
+
+Definition witness_site_may_suspend (fns : list ir_func) (env : ev_graph_env)
+    (method : string) (req_args : list ir_ty) (req_res : ir_ty) (sk : site_key) : bool :=
+  match assoc_site sk env.(ege_sites) with
+  | None => false
+  | Some sdef =>
+      let target := String.append sdef.(esd_owner) (String.append "." method) in
+      match lookup_func target fns with
+      | None => false
+      | Some tf =>
+          match inst_signature tf (sdef.(esd_deps) ++ req_args) req_res with
+          | inr bd =>
+              existsb (may_suspend_eff []) (subst_effs bd.(bd_effects) (func_declared_row tf))
+          | inl _ => false
+          end
+      end
+  end.
+
+Definition compute_witness_suspends (p : ir_program) : list site_key :=
+  let env := build_ev_graph_env p in
+  let fuel := S (4 * (length env.(ege_sites) + length env.(ege_results) + length p.(p_functions))) in
+  concat
+    (map (fun f =>
+            let defs := func_defs f in
+            let toks := compute_func_tokens f (func_edge_transfers f) defs in
+            concat
+              (map (fun b =>
+                      concat
+                        (map (fun i =>
+                                match i.(i_op), i.(i_args) with
+                                | OpCallWitness meth, ev_id :: rest =>
+                                    match ev_expand fuel env [] (lookup_site_tokens ev_id toks) with
+                                    | inr resolved =>
+                                        let arg_tys :=
+                                          map (fun id => match assoc_nat id defs with Some t => t | None => TUnit end) rest in
+                                        let susp :=
+                                          existsb
+                                            (fun tok =>
+                                               match tok with
+                                               | EvSite sfn sid =>
+                                                   witness_site_may_suspend p.(p_functions) env meth arg_tys i.(i_ty) (sfn, sid)
+                                               | _ => false
+                                               end) resolved in
+                                        if susp then [(f.(fn_name), i.(i_dst))] else []
+                                    | inl _ => []
+                                    end
+                                | _, _ => []
+                                end) b.(b_code))) f.(fn_blocks))) p.(p_functions)).
+
+Definition instr_may_suspend_with (susp_sites : list site_key) (fn_nm : string)
+    (fns : list ir_func) (caller_eparams : list string)
+    (defs : list (value_id * ir_ty)) (i : ir_instr) : bool :=
+  if instr_may_suspend fns caller_eparams defs i then true
+  else
+    match i.(i_op) with
+    | OpCallWitness _ => existsb (site_key_eqb (fn_nm, i.(i_dst))) susp_sites
+    | _ => false
+    end.
+
+Definition step_instr_state_with (susp_sites : list site_key) (fn_nm : string)
+    (fns : list ir_func) (caller_eparams : list string)
     (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
     (st : list value_id * list value_id * list ir_guard) (i : ir_instr)
     : list value_id * list value_id * list ir_guard :=
   let '(d, stale, guards) := st in
   let guards1 := step_guards scoped_ids guards i in
   let stale1 :=
-    if instr_may_suspend fns caller_eparams defs i
+    if instr_may_suspend_with susp_sites fn_nm fns caller_eparams defs i
     then mark_scoped_stale defs scoped_ids d stale
     else stale in
   let stale2 := nat_remove i.(i_dst) stale1 in
   let d1 := nat_add i.(i_dst) d in
   (d1, stale2, guards1).
+
+Definition step_instr_full_with (susp_sites : list site_key) (fn_nm : string)
+    (fns : list ir_func) (caller_eparams : list string)
+    (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
+    (unlock_map : list (value_id * value_id))
+    (st : list value_id * list value_id * list ir_guard * tag_facts * list value_id)
+    (i : ir_instr)
+    : list value_id * list value_id * list ir_guard * tag_facts * list value_id :=
+  let '(d, stale, guards, facts, locks) := st in
+  let '(d1, stale1, guards1) :=
+    step_instr_state_with susp_sites fn_nm fns caller_eparams defs scoped_ids (d, stale, guards) i in
+  (d1, stale1, guards1, step_tags facts i, step_locks unlock_map locks i).
+
+Fixpoint arrive_handlers_on_suspend (f : ir_func) (d st : list value_id)
+    (gs : list ir_guard) (tgs : tag_facts) (lks : list value_id)
+    (inc : incoming_map) (ch : bool) : incoming_map * bool :=
+  match gs with
+  | [] => (inc, ch)
+  | GHandler hlbl :: rest =>
+      let '(inc1, ch1) := arrive_edge f hlbl d st rest tgs lks inc in
+      arrive_handlers_on_suspend f d st rest tgs lks inc1 (orb ch ch1)
+  | GCleanup _ :: rest =>
+      arrive_handlers_on_suspend f d st rest tgs lks inc ch
+  end.
+
+Definition step_instr_state (fns : list ir_func) (caller_eparams : list string)
+    (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
+    (st : list value_id * list value_id * list ir_guard) (i : ir_instr)
+    : list value_id * list value_id * list ir_guard :=
+  step_instr_state_with [] "" fns caller_eparams defs scoped_ids st i.
 
 Definition step_instr_full (fns : list ir_func) (caller_eparams : list string)
     (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
@@ -416,9 +625,7 @@ Definition step_instr_full (fns : list ir_func) (caller_eparams : list string)
     (st : list value_id * list value_id * list ir_guard * tag_facts * list value_id)
     (i : ir_instr)
     : list value_id * list value_id * list ir_guard * tag_facts * list value_id :=
-  let '(d, stale, guards, facts, locks) := st in
-  let '(d1, stale1, guards1) := step_instr_state fns caller_eparams defs scoped_ids (d, stale, guards) i in
-  (d1, stale1, guards1, step_tags facts i, step_locks unlock_map locks i).
+  step_instr_full_with [] "" fns caller_eparams defs scoped_ids unlock_map st i.
 
 Definition edge_tags_for (f : ir_func) (lbl : nat) (args : list value_id)
     (facts : tag_facts) : tag_facts :=
@@ -428,6 +635,7 @@ Definition edge_tags_for (f : ir_func) (lbl : nat) (args : list value_id)
   end.
 
 Definition step_block_flow (schemas : list (string * ir_schema)) (fns : list ir_func)
+    (susp_sites : list site_key)
     (f : ir_func) (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
     (preds : list (value_id * (value_id * string)))
     (unlock_map : list (value_id * value_id))
@@ -438,17 +646,25 @@ Definition step_block_flow (schemas : list (string * ir_schema)) (fns : list ir_
       let '(def_end, stale_end, guards_end, tags_end, locks_end, inc_rec, ch_rec) :=
         fold_left
           (fun '(d, st, gs, tgs, lks, inc_cur, ch_cur) i =>
+             let tgs_next := step_tags tgs i in
              let '(inc1, ch1) :=
                match i.(i_op) with
                | OpRecoverEnter hlbl =>
-                   let '(inc2, ch2) := arrive_edge f hlbl d st gs tgs lks inc_cur in
+                   let '(inc2, ch2) := arrive_edge f hlbl d st gs tgs_next lks inc_cur in
                    (inc2, orb ch_cur ch2)
                | _ => (inc_cur, ch_cur)
                end in
+             let gs_next := step_guards scoped_ids gs i in
+             let susp := instr_may_suspend_with susp_sites f.(fn_name) fns f.(fn_eff_params) defs i in
+             let '(inc2, ch2) :=
+               if susp then
+                 let st_susp := mark_scoped_stale defs scoped_ids d st in
+                 arrive_handlers_on_suspend f d st_susp gs_next tgs_next lks inc1 ch1
+               else (inc1, ch1) in
              let '(d1, st1, gs1, tgs1, lks1) :=
-               step_instr_full fns f.(fn_eff_params) defs scoped_ids unlock_map
-                               (d, st, gs, tgs, lks) i in
-             (d1, st1, gs1, tgs1, lks1, inc1, ch1))
+               step_instr_full_with susp_sites f.(fn_name) fns f.(fn_eff_params) defs scoped_ids unlock_map
+                                    (d, st, gs, tgs, lks) i in
+             (d1, st1, gs1, tgs1, lks1, inc2, ch2))
           b.(b_code) (bi.(bi_def), bi.(bi_stale), bi.(bi_guards), bi.(bi_tags), bi.(bi_locks), inc, false) in
       let push_edge (acc : incoming_map * bool) (e : ir_edge) (tgs : tag_facts) (lks : list value_id) :=
         let '(m, ch) := acc in
@@ -504,6 +720,7 @@ Definition step_block_flow (schemas : list (string * ir_schema)) (fns : list ir_
   end.
 
 Fixpoint compute_flow_loop (fuel : nat) (schemas : list (string * ir_schema)) (fns : list ir_func)
+    (susp_sites : list site_key)
     (f : ir_func) (defs : list (value_id * ir_ty)) (scoped_ids : list value_id)
     (preds : list (value_id * (value_id * string)))
     (unlock_map : list (value_id * value_id))
@@ -514,33 +731,35 @@ Fixpoint compute_flow_loop (fuel : nat) (schemas : list (string * ir_schema)) (f
       let '(inc', changed) :=
         fold_left
           (fun '(m, ch) b =>
-             let '(m1, ch1) := step_block_flow schemas fns f defs scoped_ids preds unlock_map b m in
+             let '(m1, ch1) := step_block_flow schemas fns susp_sites f defs scoped_ids preds unlock_map b m in
              (m1, orb ch ch1))
           f.(fn_blocks) (inc, false) in
-      if changed then compute_flow_loop fuel' schemas fns f defs scoped_ids preds unlock_map inc' else inc'
+      if changed then compute_flow_loop fuel' schemas fns susp_sites f defs scoped_ids preds unlock_map inc' else inc'
   end.
 
 Definition compute_incoming_full (schemas : list (string * ir_schema)) (fns : list ir_func)
+    (susp_sites : list site_key)
     (f : ir_func) (defs : list (value_id * ir_ty)) (scoped_ids : list value_id) : incoming_map :=
   let preds := compute_tag_predicates f in
   let unlock_map := compute_unlock_guards fns f in
   let '(inc0, _) := arrive_edge f f.(fn_entry) [] [] [] [] [] [] in
   let fuel := S (length f.(fn_blocks) * (S (length defs + length preds))) in
-  compute_flow_loop fuel schemas fns f defs scoped_ids preds unlock_map inc0.
+  compute_flow_loop fuel schemas fns susp_sites f defs scoped_ids preds unlock_map inc0.
 
 Definition compute_incoming (p : ir_program) (f : ir_func)
     (defs : list (value_id * ir_ty)) (scoped_ids : list value_id) : incoming_map :=
-  compute_incoming_full p.(p_schemas) p.(p_functions) f defs scoped_ids.
+  compute_incoming_full p.(p_schemas) p.(p_functions) (compute_witness_suspends p) f defs scoped_ids.
 
 Definition block_state_before (p : ir_program) (f : ir_func) (b : ir_block) (idx : nat)
     : list value_id * list value_id * list ir_guard :=
   let defs := func_defs f in
   let scoped_ids := compute_scoped_origins f defs in
-  let inc := compute_incoming p f defs scoped_ids in
+  let susp_sites := compute_witness_suspends p in
+  let inc := compute_incoming_full p.(p_schemas) p.(p_functions) susp_sites f defs scoped_ids in
   match assoc_nat b.(b_label) inc with
   | None => ([], [], [])
   | Some bi =>
-      fold_left (step_instr_state p.(p_functions) f.(fn_eff_params) defs scoped_ids)
+      fold_left (step_instr_state_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids)
                 (firstn idx b.(b_code))
                 (bi.(bi_def), bi.(bi_stale), bi.(bi_guards))
   end.
@@ -550,11 +769,12 @@ Definition block_full_state_before (p : ir_program) (f : ir_func) (b : ir_block)
   let defs := func_defs f in
   let scoped_ids := compute_scoped_origins f defs in
   let unlock_map := compute_unlock_guards p.(p_functions) f in
-  let inc := compute_incoming p f defs scoped_ids in
+  let susp_sites := compute_witness_suspends p in
+  let inc := compute_incoming_full p.(p_schemas) p.(p_functions) susp_sites f defs scoped_ids in
   match assoc_nat b.(b_label) inc with
   | None => ([], [], [], [], [])
   | Some bi =>
-      fold_left (step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
+      fold_left (step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map)
                 (firstn idx b.(b_code))
                 (bi.(bi_def), bi.(bi_stale), bi.(bi_guards), bi.(bi_tags), bi.(bi_locks))
   end.
@@ -668,8 +888,9 @@ Definition check_builtin_result (r : sum string ir_ty) (target : ir_ty) : sum st
 Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
     (ev_origins : list value_id) (facts : tag_facts) (i : ir_instr) (arg_tys : list ir_ty)
     : sum string unit :=
-  (* 1. INV-019: Intrinsic opcode effects must be allowed by function effects *)
-  bind_res (check_cond (eff_subb (intrinsic_op_effects i.(i_op) arg_tys) f.(fn_effects))
+  (* 1. INV-019: Intrinsic opcode effects must be allowed by function effects
+        (with Wave 6.5 auto-transient exemption for local unaliased TMutList push) *)
+  bind_res (check_cond (eff_subb (effective_intrinsic_effects f i arg_tys) f.(fn_effects))
                        "INV-019: instruction effect exceeds function effect row") (fun _ =>
   (* 2. FV-3a bridge: every mutable heap store lowers to a write-barriered helper *)
   bind_res (check_cond (implb (is_mut_store_op i.(i_op))
@@ -722,20 +943,43 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
   | OpCollectionNew =>
       check_builtin_result (check_collection_new p.(p_schemas) p.(p_functions) i.(i_ty) arg_tys) i.(i_ty)
   | OpCollectionOp op =>
-      check_builtin_result (check_collection_op p.(p_schemas) p.(p_functions) op arg_tys) i.(i_ty)
+      bind_res (check_builtin_result (check_collection_op p.(p_schemas) p.(p_functions) op arg_tys) i.(i_ty)) (fun _ =>
+      if orb (str_eqb op "map") (str_eqb op "for_each") then
+        match arg_tys with
+        | [_; cb] =>
+            check_cond (eff_subb (non_poly_effs f.(fn_eff_params) (callback_effects cb)) f.(fn_effects))
+                       "INV-019: collection callback effect exceeds caller effect row"
+        | _ => inr tt
+        end
+      else inr tt)
   | OpBuilderOp op =>
       check_builtin_result (check_builder_op p.(p_schemas) p.(p_functions) op arg_tys) i.(i_ty)
   | OpSliceBorrow => check_builtin_result (check_slice_borrow arg_tys) i.(i_ty)
   | OpSliceOp op => check_builtin_result (check_slice_op op arg_tys) i.(i_ty)
   | OpAtomicOp op => check_builtin_result (check_atomic_op op i.(i_ty) arg_tys) i.(i_ty)
   | OpMutexOp op =>
-      check_builtin_result (check_mutex_op p.(p_schemas) p.(p_functions) f.(fn_eff_params) op i.(i_ty) arg_tys) i.(i_ty)
+      bind_res (check_builtin_result (check_mutex_op p.(p_schemas) p.(p_functions) f.(fn_eff_params) op i.(i_ty) arg_tys) i.(i_ty)) (fun _ =>
+      if str_eqb op "with_lock" then
+        match arg_tys with
+        | [_; cb] =>
+            check_cond (eff_subb (non_poly_effs f.(fn_eff_params) (callback_effects cb)) f.(fn_effects))
+                       "INV-019: mutex with_lock callback effect exceeds caller effect row"
+        | _ => inr tt
+        end
+      else inr tt)
   | OpChannelOp op =>
       check_builtin_result (check_channel_op p.(p_schemas) p.(p_functions) op i.(i_ty) arg_tys) i.(i_ty)
   | OpTaskOp op => check_builtin_result (check_task_op op arg_tys) i.(i_ty)
   | OpAsyncSpawn =>
       check_builtin_result (check_async_spawn p.(p_schemas) p.(p_functions) arg_tys) i.(i_ty)
-  | OpAsyncScope => check_builtin_result (check_async_scope arg_tys) i.(i_ty)
+  | OpAsyncScope =>
+      bind_res (check_builtin_result (check_async_scope arg_tys) i.(i_ty)) (fun _ =>
+      match arg_tys with
+      | [cb] =>
+          check_cond (eff_subb (non_poly_effs f.(fn_eff_params) (callback_effects cb)) f.(fn_effects))
+                     "INV-019: async.scope callback effect exceeds caller effect row"
+      | _ => inr tt
+      end)
   | OpParMap =>
       check_builtin_result (check_par_map p.(p_schemas) p.(p_functions) arg_tys) i.(i_ty)
   | OpParReduce =>
@@ -747,7 +991,8 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
       | _ => inl "trace expects 1 arg"
       end
   | OpTupleMake =>
-      check_cond (andb (2 <=? length arg_tys)%nat (ir_ty_eqb i.(i_ty) (TTuple arg_tys)))
+      check_cond (andb (2 <=? length arg_tys)%nat
+                       (andb (forallb storable_ty arg_tys) (ir_ty_eqb i.(i_ty) (TTuple arg_tys))))
                  "tuple_make type mismatch"
   | OpTupleGet idx =>
       match arg_tys with
@@ -900,17 +1145,21 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
   | OpListMake =>
       match i.(i_ty) with
       | TList elem =>
-          check_cond (forallb (fun a => ir_ty_fits a elem) arg_tys) "list_make element type mismatch"
+          check_cond (andb (forallb storable_ty arg_tys)
+                           (forallb (fun a => ir_ty_fits a elem) arg_tys))
+                     "list_make element type mismatch"
       | _ => inl "list_make requires List result type"
       end
   | OpCellNew =>
-      match arg_tys with
-      | [t] => check_cond (andb (storable_ty t) (ir_ty_eqb i.(i_ty) (TCell t))) "cell_new type mismatch"
-      | _ => inl "cell_new expects 1 arg"
+      match arg_tys, i.(i_ty) with
+      | [a0], TCell t =>
+          check_cond (andb (storable_ty a0) (andb (storable_ty t) (ir_ty_fits a0 t)))
+                     "cell_new type mismatch"
+      | _, _ => inl "cell_new expects 1 storable arg and TCell result"
       end
   | OpCellGet =>
       match arg_tys with
-      | [TCell t] => check_cond (ir_ty_eqb i.(i_ty) t) "cell_get type mismatch"
+      | [TCell t] => check_cond (ir_ty_fits t i.(i_ty)) "cell_get type mismatch"
       | _ => inl "cell_get expects Cell arg"
       end
   | OpCellSet =>
@@ -976,6 +1225,7 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
       | _, _ => inl "call.witness requires Evidence first operand"
       end
   | OpRecoverEnter hlbl =>
+      bind_res (check_cond (Nat.eqb (length arg_tys) 0) "recover_enter expects 0 args") (fun _ =>
       match lookup_block hlbl f.(fn_blocks) with
       | Some hb =>
           match hb.(b_params) with
@@ -983,7 +1233,7 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
           | _ => inl "recover handler block must take single Failure parameter"
           end
       | None => inl "unknown recover handler block"
-      end
+      end)
   | OpRecoverExit | OpDeferRun =>
       check_cond (andb (Nat.eqb (length arg_tys) 0) (ir_ty_eqb i.(i_ty) TUnit))
                  "guard op expects 0 args and Unit result"
@@ -1029,6 +1279,7 @@ Definition check_guard_transition (guards : list ir_guard) (i : ir_instr) : sum 
 Fixpoint check_block_code_full (p : ir_program) (f : ir_func)
     (defs : list (value_id * ir_ty)) (scoped_ids ev_origins : list value_id)
     (unlock_map : list (value_id * value_id))
+    (susp_sites : list site_key)
     (defined stale : list value_id) (guards : list ir_guard)
     (facts : tag_facts) (locks : list value_id)
     (code : list ir_instr)
@@ -1039,16 +1290,16 @@ Fixpoint check_block_code_full (p : ir_program) (f : ir_func)
       bind_res (check_operands defs defined stale i.(i_args)) (fun arg_tys =>
       bind_res (check_instr_effects_and_typing p f ev_origins facts i arg_tys) (fun _ =>
       bind_res (check_guard_transition guards i) (fun _ =>
-      let susp := instr_may_suspend p.(p_functions) f.(fn_eff_params) defs i in
+      let susp := instr_may_suspend_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs i in
       let guards1 := step_guards scoped_ids guards i in
       bind_res (check_cond (implb susp (negb (existsb guard_is_scoped_cleanup guards1)))
                            "Law 3: cannot suspend while a defer cleanup holds a scoped handle") (fun _ =>
       bind_res (check_cond (implb susp (Nat.eqb (length locks) 0))
                            "raw file_lock cannot cross suspension point unguarded") (fun _ =>
       let '(def1, stale1, guards_next, facts1, locks1) :=
-        step_instr_full p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
-                        (defined, stale, guards, facts, locks) i in
-      check_block_code_full p f defs scoped_ids ev_origins unlock_map
+        step_instr_full_with susp_sites f.(fn_name) p.(p_functions) f.(fn_eff_params) defs scoped_ids unlock_map
+                             (defined, stale, guards, facts, locks) i in
+      check_block_code_full p f defs scoped_ids ev_origins unlock_map susp_sites
                             def1 stale1 guards_next facts1 locks1 rest)))))
   end.
 
@@ -1057,7 +1308,8 @@ Definition check_block_code (p : ir_program) (f : ir_func)
     (defined stale : list value_id) (guards : list ir_guard)
     (code : list ir_instr) : sum string (list value_id * list value_id * list ir_guard) :=
   let unlock_map := compute_unlock_guards p.(p_functions) f in
-  bind_res (check_block_code_full p f defs scoped_ids ev_origins unlock_map
+  let susp_sites := compute_witness_suspends p in
+  bind_res (check_block_code_full p f defs scoped_ids ev_origins unlock_map susp_sites
                                   defined stale guards [] [] code)
            (fun '(d, s, g, _, _) => inr (d, s, g)).
 
@@ -1113,12 +1365,13 @@ Definition check_term_in (schemas : list (string * ir_schema)) (f : ir_func)
 
 Definition check_block (p : ir_program) (f : ir_func)
     (defs : list (value_id * ir_ty)) (scoped_ids ev_origins : list value_id)
+    (susp_sites : list site_key)
     (inc : incoming_map) (b : ir_block) : sum string unit :=
   let unlock_map := compute_unlock_guards p.(p_functions) f in
   match assoc_nat b.(b_label) inc with
   | None => inl "unreachable block"
   | Some bi =>
-      bind_res (check_block_code_full p f defs scoped_ids ev_origins unlock_map
+      bind_res (check_block_code_full p f defs scoped_ids ev_origins unlock_map susp_sites
                                       bi.(bi_def) bi.(bi_stale) bi.(bi_guards)
                                       bi.(bi_tags) bi.(bi_locks) b.(b_code))
         (fun '(def_end, stale_end, guards_end, _, _) =>
@@ -1138,6 +1391,16 @@ Definition validate_func (p : ir_program) (f : ir_func) : sum string unit :=
   bind_res (wf_ty_caps p.(p_schemas) p.(p_functions) f.(fn_ret)) (fun _ =>
   bind_res (check_all (wf_ty_caps p.(p_schemas) p.(p_functions)) f.(fn_params)) (fun _ =>
   bind_res (check_all (fun d => wf_ty_caps p.(p_schemas) p.(p_functions) (snd d)) defs) (fun _ =>
+  bind_res (check_cond (eff_subb f.(fn_effects) (func_declared_row f))
+                       "inferred effects exceed the declared row") (fun _ =>
+  bind_res (check_cond (forallb (fun b => Nat.ltb b.(b_label) max_block_label) f.(fn_blocks))
+                       "block label out of range") (fun _ =>
+  bind_res (check_cond (forallb (fun d => Nat.ltb (fst d) max_ssa_slot_count) defs)
+                       "SSA value id out of range") (fun _ =>
+  bind_res (check_cond (Nat.leb (fn_slot_count f) (ssa_dense_limit (length defs)))
+                       "sparse SSA slot_count exceeds dense bound") (fun _ =>
+  bind_res (check_cond (Bool.eqb (has_tail_self f) f.(fn_self_tail))
+                       "incorrect self-tail metadata") (fun _ =>
   match lookup_block f.(fn_entry) f.(fn_blocks) with
   | None => inl "missing entry block"
   | Some eb =>
@@ -1145,53 +1408,14 @@ Definition validate_func (p : ir_program) (f : ir_func) : sum string unit :=
                            "entry block parameters differ from function signature") (fun _ =>
       let scoped_ids := compute_scoped_origins f defs in
       let ev_origins := compute_evidence_origins f in
-      let inc := compute_incoming p f defs scoped_ids in
-      check_all (check_block p f defs scoped_ids ev_origins inc) f.(fn_blocks))
-  end)))))))).
+      let susp_sites := compute_witness_suspends p in
+      let inc := compute_incoming_full p.(p_schemas) p.(p_functions) susp_sites f defs scoped_ids in
+      check_all (check_block p f defs scoped_ids ev_origins susp_sites inc) f.(fn_blocks))
+  end))))))))))))).
 
 (* -------------------------------------------------------------------------- *)
 (* Cross-Function Evidence Provenance Graph & Witness Coherence (INV-036)     *)
 (* -------------------------------------------------------------------------- *)
-
-Definition build_ev_graph_env (p : ir_program) : ev_graph_env :=
-  fold_left
-    (fun env f =>
-       let defs := func_defs f in
-       let xfers := func_edge_transfers f in
-       let toks := compute_func_tokens f xfers defs in
-       fold_left
-         (fun env_b b =>
-            let env_i :=
-              fold_left
-                (fun cur i =>
-                   let sk := (f.(fn_name), i.(i_dst)) in
-                   match i.(i_op) with
-                   | OpEvidenceMake owner =>
-                       let deps := map (fun id => match assoc_nat id defs with Some t => t | None => TUnit end) i.(i_args) in
-                       let origins := map (fun id => lookup_site_tokens id toks) i.(i_args) in
-                       mkEvGraphEnv ((sk, mkEvSiteDef owner deps origins) :: cur.(ege_sites))
-                                    cur.(ege_results) cur.(ege_returns)
-                   | OpCallDirect callee =>
-                       if is_evidence_ty i.(i_ty) then
-                         let srcs := map (fun id => lookup_site_tokens id toks) i.(i_args) in
-                         mkEvGraphEnv cur.(ege_sites)
-                                      ((sk, mkEvCallResult callee srcs) :: cur.(ege_results))
-                                      cur.(ege_returns)
-                       else cur
-                   | _ => cur
-                   end) b.(b_code) env_b in
-            match b.(b_term) with
-            | TReturn rv =>
-                match assoc_nat rv defs with
-                | Some (TEvidence _) =>
-                    let prev := match assoc_str f.(fn_name) env_i.(ege_returns) with Some xs => xs | None => [] end in
-                    let next := ev_token_union prev (lookup_site_tokens rv toks) in
-                    mkEvGraphEnv env_i.(ege_sites) env_i.(ege_results)
-                                 (upsert_str f.(fn_name) next env_i.(ege_returns))
-                | _ => env_i
-                end
-            | _ => env_i
-            end) f.(fn_blocks) env) p.(p_functions) (mkEvGraphEnv [] [] []).
 
 Definition check_witness_coherence (p : ir_program) : sum string unit :=
   let env := build_ev_graph_env p in
