@@ -67,9 +67,14 @@ namespace Keel.Clr
             }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileW(string lpFileName);
+
+        private static readonly bool IsWindows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+
         private static void WriteAllBytesFast(string path, ReadOnlySpan<byte> data)
         {
-            using (SafeFileHandle h = File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.None))
+            using (SafeFileHandle h = File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.None, data.Length))
             {
                 if (data.Length > 0) RandomAccess.Write(h, data, 0);
             }
@@ -180,6 +185,17 @@ namespace Keel.Clr
                         Directory.Delete(xs[0].S);
                         return Val.Ok(Val.Unit);
                     case "remove_file":
+                        if (IsWindows)
+                        {
+                            if (!DeleteFileW(xs[0].S))
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                if (err == 2 || err == 3) return Val.Err(Val.MakeString("missing"));
+                                if (err == 5) return Val.Err(Val.MakeString(Directory.Exists(xs[0].S) ? "missing" : "denied"));
+                                return Val.Err(Val.MakeString("io error"));
+                            }
+                            return Val.Ok(Val.Unit);
+                        }
                         if (!File.Exists(xs[0].S)) return Val.Err(Val.MakeString("missing"));
                         File.Delete(xs[0].S);
                         return Val.Ok(Val.Unit);
@@ -216,17 +232,269 @@ namespace Keel.Clr
         public NetCompletion(int fid, int gen, Val res) { FiberId = fid; Gen = gen; Result = res; }
     }
 
+    internal sealed class IoWaitState
+    {
+        public NetManager Nm;
+        public int FiberId;
+        public int Gen;
+        public CancellationToken Ct;
+        public byte Op; // 1=accept, 2=connect, 3=read, 4=write
+        public Socket Sock;
+        public byte[] Buf;
+        public bool UsePool;
+        public ValueTaskAwaiter VtAw;
+        public ValueTaskAwaiter<int> IntAw;
+        public ValueTaskAwaiter<Socket> SockAw;
+        public readonly Action Callback;
+
+        public IoWaitState()
+        {
+            Callback = OnComplete;
+        }
+
+        private void OnComplete()
+        {
+            NetManager nm = Nm;
+            int fid = FiberId;
+            int gen = Gen;
+            CancellationToken ct = Ct;
+            byte op = Op;
+            Socket sock = Sock;
+            byte[] buf = Buf;
+            bool usePool = UsePool;
+            ValueTaskAwaiter vtAw = VtAw;
+            ValueTaskAwaiter<int> intAw = IntAw;
+            ValueTaskAwaiter<Socket> sockAw = SockAw;
+
+            Nm = null;
+            Ct = default;
+            Op = 0;
+            Sock = null;
+            Buf = null;
+            UsePool = false;
+            VtAw = default;
+            IntAw = default;
+            SockAw = default;
+
+            if (op == 3)
+            {
+                Val res = null;
+                try
+                {
+                    int n;
+                    try { n = intAw.GetResult(); }
+                    catch (Exception ex)
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        res = Val.Err(Val.MakeString(ex.Message));
+                        nm.Post(fid, gen, res);
+                        return;
+                    }
+                    if (ct.IsCancellationRequested) return;
+                    res = Rt.ReadResult(buf, n, usePool);
+                }
+                finally
+                {
+                    if (usePool && buf != null) ArrayPool<byte>.Shared.Return(buf);
+                }
+                nm.Post(fid, gen, res);
+                return;
+            }
+            if (op == 4)
+            {
+                int n;
+                try { n = intAw.GetResult(); }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                    return;
+                }
+                if (ct.IsCancellationRequested) return;
+                nm.Post(fid, gen, Val.OkInt(n));
+                return;
+            }
+            if (op == 1)
+            {
+                Socket client;
+                try { client = sockAw.GetResult(); }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                    return;
+                }
+                if (ct.IsCancellationRequested)
+                {
+                    if (client != null) { try { client.Dispose(); } catch { } }
+                    return;
+                }
+                client.Blocking = false;
+                long ch = nm.AddSocket(client);
+                IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
+                nm.Post(fid, gen, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
+                return;
+            }
+            if (op == 2)
+            {
+                try { vtAw.GetResult(); }
+                catch (Exception ex)
+                {
+                    try { sock.Dispose(); } catch { }
+                    if (ct.IsCancellationRequested) return;
+                    nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
+                    return;
+                }
+                if (ct.IsCancellationRequested) { try { sock.Dispose(); } catch { } return; }
+                sock.Blocking = false;
+                long ch = nm.AddSocket(sock);
+                nm.Post(fid, gen, Val.Ok(Val.MakeInt(ch)));
+                return;
+            }
+        }
+    }
+
     internal sealed class NetManager : IDisposable
     {
+        private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        private const uint TIMER_ALL_ACCESS = 0x001F0003;
+        private const uint WAIT_FAILED = 0xFFFFFFFF;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr lpTimerAttributes, string lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, bool fResume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForMultipleObjects(uint nCount, IntPtr[] lpHandles, bool bWaitAll, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        internal static readonly bool IsWindows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+
         private readonly ConcurrentDictionary<long, Socket> _sockets = new ConcurrentDictionary<long, Socket>();
         private long _nextHandle = 0;
         public readonly ConcurrentQueue<NetCompletion> Completions = new ConcurrentQueue<NetCompletion>();
         public readonly ManualResetEventSlim Signal = new ManualResetEventSlim(false);
         public int Waiting;
 
+        private SafeWaitHandle _hiResTimer;
+        private bool _hiResTimerChecked;
+        private IntPtr[] _waitHandles;
+
         // Socket APIs require the token at submission. The scheduler submits
         // one operation at a time and transfers this source only on suspension.
         public CancellationTokenSource ReadyCts = new CancellationTokenSource();
+        private readonly Stack<CancellationTokenSource> _ctsPool = new Stack<CancellationTokenSource>();
+
+        private bool EnsureHiResTimer()
+        {
+            if (!_hiResTimerChecked)
+            {
+                _hiResTimerChecked = true;
+                if (IsWindows)
+                {
+                    try
+                    {
+                        SafeWaitHandle h = CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                        if (h != null && !h.IsInvalid) _hiResTimer = h;
+                        else h?.Dispose();
+                    }
+                    catch { _hiResTimer = null; }
+                }
+            }
+            return _hiResTimer != null && !_hiResTimer.IsInvalid;
+        }
+
+        public void WaitSignalOrTimer(long remTicks)
+        {
+            if (IsWindows && EnsureHiResTimer())
+            {
+                double ticksTo100ns = 10_000_000.0 / Stopwatch.Frequency;
+                long due100ns = -Math.Max(1L, (long)Math.Ceiling(remTicks * ticksTo100ns));
+                if (SetWaitableTimer(_hiResTimer, ref due100ns, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    WaitHandle sigWh = Signal.WaitHandle;
+                    if (_waitHandles == null)
+                        _waitHandles = new IntPtr[2];
+                    bool sigRef = false, timerRef = false;
+                    SafeWaitHandle sigSafe = sigWh.SafeWaitHandle;
+                    try
+                    {
+                        sigSafe.DangerousAddRef(ref sigRef);
+                        _hiResTimer.DangerousAddRef(ref timerRef);
+                        _waitHandles[0] = sigSafe.DangerousGetHandle();
+                        _waitHandles[1] = _hiResTimer.DangerousGetHandle();
+                        if (WaitForMultipleObjects(2, _waitHandles, false, 0xFFFFFFFF) != WAIT_FAILED)
+                            return;
+                    }
+                    finally
+                    {
+                        if (timerRef) _hiResTimer.DangerousRelease();
+                        if (sigRef) sigSafe.DangerousRelease();
+                    }
+                }
+            }
+            double remMs = remTicks / Scheduler.TicksPerMs;
+            int waitMs = remMs >= (double)int.MaxValue ? int.MaxValue : Math.Max(1, (int)Math.Ceiling(remMs));
+            Signal.Wait(waitMs);
+        }
+
+        public static void SleepTimerTicks(long remTicks, ref SafeWaitHandle timer)
+        {
+            if (IsWindows)
+            {
+                if (timer == null || timer.IsInvalid)
+                {
+                    try
+                    {
+                        SafeWaitHandle h = CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                        if (h != null && !h.IsInvalid) timer = h;
+                        else h?.Dispose();
+                    }
+                    catch { timer = null; }
+                }
+                if (timer != null && !timer.IsInvalid)
+                {
+                    double ticksTo100ns = 10_000_000.0 / Stopwatch.Frequency;
+                    long due100ns = -Math.Max(1L, (long)Math.Ceiling(remTicks * ticksTo100ns));
+                    if (SetWaitableTimer(timer, ref due100ns, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    {
+                        bool addRef = false;
+                        try
+                        {
+                            timer.DangerousAddRef(ref addRef);
+                            if (WaitForSingleObject(timer.DangerousGetHandle(), 0xFFFFFFFF) != WAIT_FAILED)
+                                return;
+                        }
+                        finally
+                        {
+                            if (addRef) timer.DangerousRelease();
+                        }
+                    }
+                }
+            }
+            double remMs = remTicks / Scheduler.TicksPerMs;
+            int waitMs = remMs >= (double)int.MaxValue ? int.MaxValue : Math.Max(1, (int)Math.Ceiling(remMs));
+            Thread.Sleep(waitMs);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public CancellationTokenSource RentCts()
+        {
+            if (_ctsPool.Count > 0) return _ctsPool.Pop();
+            return new CancellationTokenSource();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReturnCts(CancellationTokenSource cts)
+        {
+            if (cts == null) return;
+            if (cts.TryReset()) _ctsPool.Push(cts);
+            else { try { cts.Dispose(); } catch { } }
+        }
 
         public long AddSocket(Socket s)
         {
@@ -307,7 +575,9 @@ namespace Keel.Clr
                 try { kv.Value.Dispose(); } catch { }
             }
             _sockets.Clear();
+            while (_ctsPool.Count > 0) { try { _ctsPool.Pop().Dispose(); } catch { } }
             ReadyCts.Dispose();
+            if (_hiResTimer != null) { _hiResTimer.Dispose(); _hiResTimer = null; }
             Signal.Dispose();
         }
     }
@@ -317,6 +587,7 @@ namespace Keel.Clr
     {
         private void DrainNetCompletions()
         {
+            _sched.DrainTimers();
             if (_net == null) return;
             NetCompletion c;
             while (_net.Completions.TryDequeue(out c))
@@ -324,13 +595,16 @@ namespace Keel.Clr
                 Fiber tf;
                 if (_sched.TryGetFiber(c.FiberId, out tf) && tf.Status == FiberStatus.WaitingIo && tf.Generation == c.Gen)
                 {
+                    CancellationTokenSource cts = tf.IoCts;
+                    tf.IoCts = null;
+                    if (cts != null) _net.ReturnCts(cts);
                     _sched.PendingIo--;
                     _sched.WakeReader(c.FiberId, c.Result);
                 }
             }
         }
 
-        private static Val ReadResult(byte[] buf, int n, bool pooled)
+        internal static Val ReadResult(byte[] buf, int n, bool pooled)
         {
             if (n == 0) return Val.Ok(Val.EmptyBytesVal);
             if (!pooled && n == buf.Length) return Val.Ok(Val.MakeBytes(buf));
@@ -352,6 +626,20 @@ namespace Keel.Clr
             _ctrl = CtrlKind.Parked;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private IoWaitState PrepareIoWait(int fid, int gen, CancellationToken ct, byte op)
+        {
+            Fiber cur = _sched.Fibers[fid];
+            IoWaitState ws = cur.IoWait;
+            if (ws == null) { ws = new IoWaitState(); cur.IoWait = ws; }
+            ws.Nm = _net;
+            ws.FiberId = fid;
+            ws.Gen = gen;
+            ws.Ct = ct;
+            ws.Op = op;
+            return ws;
+        }
+
         private static string UnwrapTaskErr(AggregateException ae)
         {
             if (ae == null) return "io error";
@@ -363,34 +651,23 @@ namespace Keel.Clr
         {
             Failure cancel = _sched.TakeCancel();
             if (cancel != null) return PauseErr(cancel);
-            if (_net == null) _net = new NetManager();
             if (aux == "sleep_ms")
             {
                 long ms = xs[0].I;
                 if (ms < 0L) return SetVal(f, Val.Err(Val.MakeString("negative sleep duration")));
                 if (ms == 0L)
                 {
-                    _sched.Fibers[_sched.Current].WokenVal = Val.Ok(Val.Unit);
+                    _sched.Fibers[_sched.Current].WokenVal = Val.OkUnit;
                     _sched.Suspend(FiberStatus.Woken);
                     _ctrl = CtrlKind.Parked;
                     return 1;
                 }
-                CancellationTokenSource cts = _sched.Fibers[_sched.Current].RentCts();
-                CancellationToken ct = cts.Token;
                 int fid, gen;
-                ParkForIoWithCts(cts, out fid, out gen);
-                int delayMs = ms > (long)int.MaxValue ? int.MaxValue : (int)ms;
-                NetManager nm = _net;
-                TaskAwaiter daw = Task.Delay(delayMs, ct).GetAwaiter();
-                daw.UnsafeOnCompleted(() =>
-                {
-                    try { daw.GetResult(); }
-                    catch (OperationCanceledException) { return; }
-                    catch { return; }
-                    if (!ct.IsCancellationRequested) nm.Post(fid, gen, Val.Ok(Val.Unit));
-                });
+                ParkForIoWithCts(null, out fid, out gen);
+                _sched.PushTimer(ms, fid, gen);
                 return 1;
             }
+            if (_net == null) _net = new NetManager();
             if (aux == "tcp_listen")
             {
                 string host = xs[0].S;
@@ -420,6 +697,7 @@ namespace Keel.Clr
                 if (vt.IsCompletedSuccessfully)
                 {
                     Socket client = vt.Result;
+                    client.Blocking = false;
                     long ch = _net.AddSocket(client);
                     IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
                     return SetVal(f, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
@@ -430,29 +708,12 @@ namespace Keel.Clr
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
-                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
+                _net.ReadyCts = _net.RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
-                NetManager nm = _net;
+                IoWaitState ws = PrepareIoWait(fid, gen, ct, 1);
                 ValueTaskAwaiter<Socket> aw = vt.GetAwaiter();
-                aw.UnsafeOnCompleted(() =>
-                {
-                    Socket client;
-                    try { client = aw.GetResult(); }
-                    catch (Exception ex)
-                    {
-                        if (ct.IsCancellationRequested) return;
-                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
-                        return;
-                    }
-                    if (ct.IsCancellationRequested)
-                    {
-                        if (client != null) { try { client.Dispose(); } catch { } }
-                        return;
-                    }
-                    long ch = nm.AddSocket(client);
-                    IPEndPoint rep = (IPEndPoint)client.RemoteEndPoint;
-                    nm.Post(fid, gen, Val.Ok(Val.MakeTuple3(Val.MakeInt(ch), Val.MakeString(rep.Address.ToString()), Val.MakeInt(rep.Port))));
-                });
+                ws.SockAw = aw;
+                aw.UnsafeOnCompleted(ws.Callback);
                 return 1;
             }
             if (aux == "tcp_connect")
@@ -471,6 +732,7 @@ namespace Keel.Clr
                 catch (Exception ex) { try { s.Dispose(); } catch { } return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 if (vt.IsCompletedSuccessfully)
                 {
+                    s.Blocking = false;
                     long ch = _net.AddSocket(s);
                     return SetVal(f, Val.Ok(Val.MakeInt(ch)));
                 }
@@ -481,24 +743,13 @@ namespace Keel.Clr
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
-                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
+                _net.ReadyCts = _net.RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
-                NetManager nm = _net;
+                IoWaitState ws = PrepareIoWait(fid, gen, ct, 2);
+                ws.Sock = s;
                 ValueTaskAwaiter aw = vt.GetAwaiter();
-                aw.UnsafeOnCompleted(() =>
-                {
-                    try { aw.GetResult(); }
-                    catch (Exception ex)
-                    {
-                        try { s.Dispose(); } catch { }
-                        if (ct.IsCancellationRequested) return;
-                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
-                        return;
-                    }
-                    if (ct.IsCancellationRequested) { try { s.Dispose(); } catch { } return; }
-                    long ch = nm.AddSocket(s);
-                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(ch)));
-                });
+                ws.VtAw = aw;
+                aw.UnsafeOnCompleted(ws.Callback);
                 return 1;
             }
             if (aux == "tcp_read")
@@ -531,30 +782,14 @@ namespace Keel.Clr
                     }
                 }
                 int fid, gen;
-                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
+                _net.ReadyCts = _net.RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
-                NetManager nm = _net;
+                IoWaitState ws = PrepareIoWait(fid, gen, ct, 3);
+                ws.Buf = buf;
+                ws.UsePool = usePool;
                 ValueTaskAwaiter<int> aw = vt.GetAwaiter();
-                aw.UnsafeOnCompleted(() =>
-                {
-                    try
-                    {
-                        int n;
-                        try { n = aw.GetResult(); }
-                        catch (Exception ex)
-                        {
-                            if (ct.IsCancellationRequested) return;
-                            nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
-                            return;
-                        }
-                        if (ct.IsCancellationRequested) return;
-                        nm.Post(fid, gen, ReadResult(buf, n, usePool));
-                    }
-                    finally
-                    {
-                        if (usePool) ArrayPool<byte>.Shared.Return(buf);
-                    }
-                });
+                ws.IntAw = aw;
+                aw.UnsafeOnCompleted(ws.Callback);
                 return 1;
             }
             if (aux == "tcp_write")
@@ -562,7 +797,17 @@ namespace Keel.Clr
                 Socket sock;
                 if (!_net.TryGetSocket(xs[0].I, out sock)) return SetVal(f, Val.Err(Val.MakeString("invalid handle")));
                 byte[] raw = xs[1].RawBytes();
-                if (raw.Length == 0) return SetVal(f, Val.Ok(Val.MakeInt(0)));
+                if (raw.Length == 0) return SetVal(f, Val.OkInt(0));
+                SocketError se;
+                int syncSent = sock.Send(raw.AsSpan(), SocketFlags.None, out se);
+                if (se == SocketError.Success)
+                {
+                    return SetVal(f, Val.OkInt(syncSent));
+                }
+                if (se != SocketError.WouldBlock)
+                {
+                    return SetVal(f, Val.Err(Val.MakeString(new SocketException((int)se).Message)));
+                }
                 CancellationTokenSource cts = _net.ReadyCts;
                 CancellationToken ct = cts.Token;
                 ValueTask<int> vt;
@@ -570,7 +815,7 @@ namespace Keel.Clr
                 catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 if (vt.IsCompletedSuccessfully)
                 {
-                    return SetVal(f, Val.Ok(Val.MakeInt(vt.Result)));
+                    return SetVal(f, Val.OkInt(vt.Result));
                 }
                 if (vt.IsFaulted || vt.IsCanceled)
                 {
@@ -578,23 +823,12 @@ namespace Keel.Clr
                     catch (Exception ex) { return SetVal(f, Val.Err(Val.MakeString(ex.Message))); }
                 }
                 int fid, gen;
-                _net.ReadyCts = _sched.Fibers[_sched.Current].RentCts();
+                _net.ReadyCts = _net.RentCts();
                 ParkForIoWithCts(cts, out fid, out gen);
-                NetManager nm = _net;
+                IoWaitState ws = PrepareIoWait(fid, gen, ct, 4);
                 ValueTaskAwaiter<int> aw = vt.GetAwaiter();
-                aw.UnsafeOnCompleted(() =>
-                {
-                    int n;
-                    try { n = aw.GetResult(); }
-                    catch (Exception ex)
-                    {
-                        if (ct.IsCancellationRequested) return;
-                        nm.Post(fid, gen, Val.Err(Val.MakeString(ex.Message)));
-                        return;
-                    }
-                    if (ct.IsCancellationRequested) return;
-                    nm.Post(fid, gen, Val.Ok(Val.MakeInt(n)));
-                });
+                ws.IntAw = aw;
+                aw.UnsafeOnCompleted(ws.Callback);
                 return 1;
             }
             return SetVal(f, Val.Err(Val.MakeString("unsupported")));

@@ -64,6 +64,7 @@ namespace Keel.Clr
         private readonly List<string> _traceLog = new List<string>();
         private Scheduler _sched = new Scheduler(Span.None);
         private NetManager _net;
+        private SafeWaitHandle _sleepTimer;
         private readonly Stack<Frame> _framePool = new Stack<Frame>(64);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -678,15 +679,20 @@ namespace Keel.Clr
                         if (aux == "send")
                         {
                             if (ch.Closed) return PauseErr(Failure.Simple(at, "send on closed channel"));
-                            if (ch.Readers.Count > 0) _sched.WakeReader(ch.Readers.Dequeue(), Val.Some(xs[1]));
-                            else ch.Messages.Enqueue(xs[1]);
+                            Val msg = xs[1];
+                            IntRing readers = ch.Readers;
+                            if (readers != null && readers.Count > 0)
+                                _sched.WakeReader(readers.Dequeue(), msg.Kind == ValKind.Int ? Val.SomeI64(msg.I) : Val.Some(msg));
+                            else
+                                ch.SendBuffered(msg);
                             return SetVal(f, Val.Unit);
                         }
                         if (aux == "recv")
                         {
-                            if (ch.Messages.Count > 0) return SetVal(f, Val.Some(ch.Messages.Dequeue()));
+                            Val recv = ch.TryRecv();
+                            if (recv != null) return SetVal(f, recv);
                             if (ch.Closed) return SetVal(f, Val.NoneVal);
-                            ch.Readers.Enqueue(_sched.Current);
+                            ch.EnqueueReader(_sched.Current);
                             _sched.Fibers[_sched.Current].RecvCh = ch;
                             _sched.Suspend(FiberStatus.Receiving);
                             _ctrl = CtrlKind.Parked;
@@ -695,7 +701,11 @@ namespace Keel.Clr
                         if (aux == "close")
                         {
                             ch.Closed = true;
-                            while (ch.Readers.Count > 0) _sched.WakeReader(ch.Readers.Dequeue(), Val.NoneVal);
+                            IntRing readers = ch.Readers;
+                            if (readers != null)
+                            {
+                                while (readers.Count > 0) _sched.WakeReader(readers.Dequeue(), Val.NoneVal);
+                            }
                             return SetVal(f, Val.Unit);
                         }
                         throw new InvalidOperationException("invalid channel op: " + aux);
@@ -710,7 +720,7 @@ namespace Keel.Clr
                                 t.Joined = true;
                                 return SetVal(f, t.Ok ? Val.Ok(t.Value) : Val.Err(Val.MakeFailure(t.Error)));
                             }
-                            _sched.Fibers[t.Id].Waiters.Enqueue(_sched.Current);
+                            _sched.Fibers[t.Id].EnqueueWaiter(_sched.Current);
                             _sched.Fibers[_sched.Current].JoinTarget = t;
                             _sched.Suspend(FiberStatus.Joining);
                             _ctrl = CtrlKind.Parked;
@@ -954,8 +964,13 @@ namespace Keel.Clr
             ChannelObj ch = (ChannelObj)f.Slots[a0].Obj;
             if (ch.Closed) return rt.StepErrAt(f, nextPc, dst, spanId, "send on closed channel");
             Val msg = f.Slots[a1];
-            if (ch.Readers.Count > 0) rt._sched.WakeReader(ch.Readers.Dequeue(), Val.Some(msg));
-            else ch.Messages.Enqueue(msg);
+            IntRing readers = ch.Readers;
+            if (readers != null && readers.Count > 0)
+                rt._sched.WakeReader(readers.Dequeue(), msg.Kind == ValKind.Int ? Val.SomeI64(msg.I) : Val.Some(msg));
+            else if (ch.Messages == null && msg.Kind == ValKind.Int)
+                ch.EnqueueLong(msg.I);
+            else
+                ch.SendBuffered(msg);
             f.Slots[dst] = Val.Unit;
             return 0;
         }
@@ -964,7 +979,8 @@ namespace Keel.Clr
         {
             if (rt._bounded && rt.StepBoundedSlow(f, nextPc, dst, spanId) != 0) return 1;
             ChannelObj ch = (ChannelObj)f.Slots[a0].Obj;
-            if (ch.Messages.Count > 0) { f.Slots[dst] = Val.Some(ch.Messages.Dequeue()); return 0; }
+            if (ch.LongCount > 0) { f.Slots[dst] = Val.SomeI64(ch.DequeueLong()); return 0; }
+            if (ch.Messages != null && ch.Messages.Count > 0) { f.Slots[dst] = Val.Some(ch.Messages.Dequeue()); return 0; }
             if (ch.Closed) { f.Slots[dst] = Val.NoneVal; return 0; }
             return rt.StepChanRecvPark(f, dst, ch, nextPc, spanId);
         }
@@ -974,7 +990,7 @@ namespace Keel.Clr
             f.Pc = nextPc;
             f.Dst = dst;
             f.At = SpanAt(spanId);
-            ch.Readers.Enqueue(_sched.Current);
+            ch.EnqueueReader(_sched.Current);
             _sched.Fibers[_sched.Current].RecvCh = ch;
             _sched.Suspend(FiberStatus.Receiving);
             _ctrl = CtrlKind.Parked;
@@ -999,7 +1015,7 @@ namespace Keel.Clr
             f.Pc = nextPc;
             f.Dst = dst;
             f.At = SpanAt(spanId);
-            _sched.Fibers[t.Id].Waiters.Enqueue(_sched.Current);
+            _sched.Fibers[t.Id].EnqueueWaiter(_sched.Current);
             _sched.Fibers[_sched.Current].JoinTarget = t;
             _sched.Suspend(FiberStatus.Joining);
             _ctrl = CtrlKind.Parked;
@@ -1371,20 +1387,48 @@ namespace Keel.Clr
                         return root.Task.Ok;
                     }
                     if (_sched.PendingIo > 0) DrainNetCompletions();
-                    if (_sched.Ready.Count == 0 && _sched.PendingIo > 0 && _net != null)
+                    if (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
                     {
                         while (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
                         {
-                            _net.Signal.Reset();
-                            Volatile.Write(ref _net.Waiting, 1);
-                            Thread.MemoryBarrier();
-                            DrainNetCompletions();
-                            if (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
+                            long remTicks;
+                            bool hasTimer = _sched.TryNextTimerWaitTicks(out remTicks);
+                            if (hasTimer && remTicks <= 0L)
                             {
-                                _net.Signal.Wait();
-                                DrainNetCompletions();
+                                _sched.DrainTimers();
+                                continue;
                             }
-                            Volatile.Write(ref _net.Waiting, 0);
+                            if (_net != null)
+                            {
+                                _net.Signal.Reset();
+                                Volatile.Write(ref _net.Waiting, 1);
+                                Thread.MemoryBarrier();
+                                DrainNetCompletions();
+                                if (_sched.Ready.Count == 0 && _sched.PendingIo > 0)
+                                {
+                                    hasTimer = _sched.TryNextTimerWaitTicks(out remTicks);
+                                    if (hasTimer)
+                                    {
+                                        if (remTicks > 0L)
+                                            _net.WaitSignalOrTimer(remTicks);
+                                    }
+                                    else
+                                    {
+                                        _net.Signal.Wait();
+                                    }
+                                    DrainNetCompletions();
+                                }
+                                Volatile.Write(ref _net.Waiting, 0);
+                            }
+                            else if (hasTimer)
+                            {
+                                NetManager.SleepTimerTicks(remTicks, ref _sleepTimer);
+                                _sched.DrainTimers();
+                            }
+                            else
+                            {
+                                break;
+                            }
                         }
                     }
                     if (_sched.Ready.Count == 0)
@@ -1475,6 +1519,7 @@ namespace Keel.Clr
             finally
             {
                 if (rt._net != null) { rt._net.Dispose(); rt._net = null; }
+                if (rt._sleepTimer != null) { rt._sleepTimer.Dispose(); rt._sleepTimer = null; }
             }
             if (fatalMsg != null)
             {
