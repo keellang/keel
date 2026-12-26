@@ -42,6 +42,165 @@ pub fn module_id(cm: checker.CheckedModule) -> String / {} {
 pub fn lower_module(cm: checker.CheckedModule) -> Result[codec.Fragment, String] / Mut =
   fragment(module_id(cm).concat("."), true, cm.cm_checked)
 
+fn owner_id_key(o: Owner) -> String / {} = match o {
+  .OwnerPrelude => "P",
+  .OwnerModule(id) => "M:${id}"
+}
+
+fn mark_fn(fn_map: Map[String, ir.Func], live: MutSet[String], work: MutList[String], name: String) -> Unit / Mut {
+  if fn_map.contains(name) && live.insert(name) { work.push(name) }
+}
+
+fn mark_key_methods(fn_map: Map[String, ir.Func], live: MutSet[String], work: MutList[String], owner: String) -> Unit / Mut {
+  mark_fn(fn_map, live, work, "${owner}.eq")
+  mark_fn(fn_map, live, work, "${owner}.hash")
+}
+
+fn scan_ty_keys(fn_map: Map[String, ir.Func], live: MutSet[String], work: MutList[String],
+                t: ir.IrTy, in_key: Bool, mark_all: Bool) -> Unit / Mut {
+  match t {
+    .TOption(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TList(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TMutList(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TAtomic(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TMutex(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TChannel(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TTask(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TScopedMut(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TCell(x) => scan_ty_keys(fn_map, live, work, x, in_key, mark_all),
+    .TResult(a, b) => {
+      scan_ty_keys(fn_map, live, work, a, in_key, mark_all)
+      scan_ty_keys(fn_map, live, work, b, in_key, mark_all)
+    },
+    .TTuple(xs) => xs.for_each(x => scan_ty_keys(fn_map, live, work, x, in_key, mark_all)),
+    .TSet(k) => scan_ty_keys(fn_map, live, work, k, true, mark_all),
+    .TMutSet(k) => scan_ty_keys(fn_map, live, work, k, true, mark_all),
+    .TMap(k, v) => {
+      scan_ty_keys(fn_map, live, work, k, true, mark_all)
+      scan_ty_keys(fn_map, live, work, v, in_key, mark_all)
+    },
+    .TMutMap(k, v) => {
+      scan_ty_keys(fn_map, live, work, k, true, mark_all)
+      scan_ty_keys(fn_map, live, work, v, in_key, mark_all)
+    },
+    .TNominal(n, args) => {
+      if in_key || mark_all { mark_key_methods(fn_map, live, work, n) }
+      let arg_key = in_key || args.len > 0
+      args.for_each(x => scan_ty_keys(fn_map, live, work, x, arg_key, mark_all))
+    },
+    .TScopedView(_, args) => args.for_each(x => scan_ty_keys(fn_map, live, work, x, in_key, mark_all)),
+    .TFn(_, ps, ret, _) => {
+      ps.for_each(x => scan_ty_keys(fn_map, live, work, x, in_key, mark_all))
+      scan_ty_keys(fn_map, live, work, ret, in_key, mark_all)
+    },
+    .TScopedFn(ps, ret, _) => {
+      ps.for_each(x => scan_ty_keys(fn_map, live, work, x, in_key, mark_all))
+      scan_ty_keys(fn_map, live, work, ret, in_key, mark_all)
+    },
+    _ => unit
+  }
+}
+
+fn scan_schema_keys(fn_map: Map[String, ir.Func], live: MutSet[String], work: MutList[String], s: ir.Schema) -> Unit / Mut {
+  match ir.schema_body(s) {
+    .Record(fs) => fs.for_each(fl => scan_ty_keys(fn_map, live, work, fl.field_ty, false, false)),
+    .Class(fs) => fs.for_each(fl => scan_ty_keys(fn_map, live, work, fl.field_ty, false, false)),
+    .Enum(cs) => cs.for_each(c => c.1.for_each(fl => scan_ty_keys(fn_map, live, work, fl.field_ty, false, false))),
+    .Poly(_, _) => unit
+  }
+}
+
+fn prune_unreachable(v0: validate.Verified, owners: Map[String, Owner], order: List[Owner]) -> Result[Linked, String] / Mut {
+  let p = validate.program(v0)
+  if p.entry_mode != ir.EntryMode.CliMode || p.entry_name == "" {
+    return .Ok(Linked(v0, owners, order))
+  }
+  let fn_map = Map[String, ir.Func].build { out =>
+    p.functions.for_each(f => ignore(out.insert(f.name, f)))
+  }
+  if !fn_map.contains(p.entry_name) {
+    return .Ok(Linked(v0, owners, order))
+  }
+  let const_map = Map[String, String].build { out =>
+    p.consts.for_each(c => ignore(out.insert(c.0, c.1)))
+  }
+  let live = MutSet[String].new()
+  let work = MutList[String].new()
+  mark_fn(fn_map, live, work, p.entry_name)
+  p.consts.for_each(c => mark_fn(fn_map, live, work, c.1))
+  p.schemas.for_each(pair => scan_schema_keys(fn_map, live, work, pair.1))
+  let ev_owners = MutSet[String].new()
+  let ev_owner_list = MutList[String].new()
+  let wit_methods = MutSet[String].new()
+  let wit_method_list = MutList[String].new()
+  let mut wi = 0
+  while wi < work.len {
+    let fname = work[wi]
+    wi = wi + 1
+    match fn_map.get(fname) {
+      .None => unit,
+      .Some(f) => {
+        f.params.for_each(t => scan_ty_keys(fn_map, live, work, t, false, true))
+        scan_ty_keys(fn_map, live, work, f.ret, false, true)
+        f.blocks.for_each(b => {
+          b.params.for_each(bp => scan_ty_keys(fn_map, live, work, bp.1, false, true))
+          b.code.for_each(ins => {
+            scan_ty_keys(fn_map, live, work, ins.ty, false, true)
+            match ins.op {
+              .CallDirect(name) => mark_fn(fn_map, live, work, name),
+              .ClosureMake(name) => mark_fn(fn_map, live, work, name),
+              .ConstGet(cname) => match const_map.get(cname) {
+                .Some(init_fn) => mark_fn(fn_map, live, work, init_fn),
+                .None => unit
+              },
+              .EvidenceMake(owner) => if ev_owners.insert(owner) {
+                ev_owner_list.push(owner)
+                let mut mi = 0
+                while mi < wit_method_list.len {
+                  mark_fn(fn_map, live, work, "${owner}.${wit_method_list[mi]}")
+                  mi = mi + 1
+                }
+              },
+              .CallWitness(method) => if wit_methods.insert(method) {
+                wit_method_list.push(method)
+                let mut oi = 0
+                while oi < ev_owner_list.len {
+                  mark_fn(fn_map, live, work, "${ev_owner_list[oi]}.${method}")
+                  oi = oi + 1
+                }
+              },
+              .Construct(name) => mark_key_methods(fn_map, live, work, name),
+              .Variant(owner, _) => mark_key_methods(fn_map, live, work, owner),
+              _ => unit
+            }
+          })
+        })
+      }
+    }
+  }
+  if live.len == p.functions.len {
+    return .Ok(Linked(v0, owners, order))
+  }
+  let kept_fns = List[ir.Func].build { out =>
+    p.functions.for_each(f => if live.contains(f.name) { out.push(f) })
+  }
+  let live_owners = MutSet[String].new()
+  let kept_owners = Map[String, Owner].build { out =>
+    kept_fns.for_each(f => match owners.get(f.name) {
+      .Some(o) => {
+        ignore(out.insert(f.name, o))
+        ignore(live_owners.insert(owner_id_key(o)))
+      },
+      .None => unit
+    })
+  }
+  let kept_order = List[Owner].build { out =>
+    order.for_each(o => if live_owners.contains(owner_id_key(o)) { out.push(o) })
+  }
+  let v1 = validate.validate_program(p.copy(functions = kept_fns))?
+  .Ok(Linked(v1, kept_owners, kept_order))
+}
+
 // Prelude definitions are shadowed by local definitions. Other duplicate
 // definitions remain visible to the verifier. Keep const initializers in order.
 pub fn link_modules(entry_name: String, mode: ir.EntryMode, ret: Option[ir.CliRet],
@@ -85,7 +244,7 @@ pub fn link_modules(entry_name: String, mode: ir.EntryMode, ret: Option[ir.CliRe
     mods.for_each(m => if m.1.frag_functions.len > 0 { out.push(.OwnerModule(m.0)) })
   }
   let v = validate.validate_program(ir.Program(schemas, consts, functions, entry_name, mode, ret))?
-  .Ok(Linked(v, owners, order))
+  prune_unreachable(v, owners, order)
 }
 
 pub fn link_fragments(entry_name: String, mode: ir.EntryMode, ret: Option[ir.CliRet],
@@ -106,7 +265,60 @@ pub fn fn_owner(linked: Linked, name: String) -> Result[Owner, String] / {} =
     .Some(owner) => .Ok(owner), .None => .Err("unknown linked IR function owner: ${name}")
   }
 
-pub fn optimize(linked: Linked) -> Result[Linked, String] / Mut {
-  let v = opt.optimize(opt.default_config(), linked.lk_verified)?
-  .Ok(linked.copy(lk_verified = v))
+fn resolve_spec_owner(owners: Map[String, Owner], name: String) -> Owner / {} {
+  let b = name.bytes()
+  if b.len > 6 && b[0..<6] == b"$spec." {
+    let mut dot = b.len - 1
+    while dot > 6 && b[dot] != 46 { dot = dot - 1 }
+    if dot > 6 {
+      match b[6..<dot].to_string() {
+        .Ok(wname) => match owners.get(wname) {
+          .Some(o) => return o,
+          .None => return resolve_spec_owner(owners, wname)
+        },
+        .Err(_) => unit
+      }
+    }
+  }
+  .OwnerPrelude
 }
+
+fn register_opt_owners(linked: Linked, v: validate.Verified) -> Linked / Mut {
+  let p = validate.program(v)
+  let mut missing = false
+  let mut i = 0
+  while i < p.functions.len {
+    if !linked.lk_fn_owners.contains(p.functions[i].name) {
+      missing = true
+      break
+    }
+    i = i + 1
+  }
+  if !missing { return linked.copy(lk_verified = v) }
+  let seen_owners = MutSet[String].new()
+  let next_owners = MutList[Owner].new()
+  linked.lk_owners.for_each(o => {
+    ignore(seen_owners.insert(owner_id_key(o)))
+    next_owners.push(o)
+  })
+  let next_map = Map[String, Owner].build { out =>
+    linked.lk_fn_owners.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    p.functions.for_each(f => {
+      if !linked.lk_fn_owners.contains(f.name) {
+        let owner = resolve_spec_owner(linked.lk_fn_owners, f.name)
+        ignore(out.insert(f.name, owner))
+        if seen_owners.insert(owner_id_key(owner)) { next_owners.push(owner) }
+      }
+    })
+  }
+  Linked(v, next_map, next_owners.snapshot())
+}
+
+pub fn optimize_with_egraph(egraph: Bool, linked: Linked) -> Result[Linked, String] / Mut {
+  let cfg = if egraph { opt.egraph_config() } else { opt.default_config() }
+  let v = opt.optimize(cfg, linked.lk_verified)?
+  .Ok(register_opt_owners(linked, v))
+}
+
+pub fn optimize(linked: Linked) -> Result[Linked, String] / Mut =
+  optimize_with_egraph(false, linked)

@@ -21,6 +21,15 @@ pub record Graph(mg_root_pkg: PkgId, mg_root_mod: ModId,
                  mg_root_kind: RootKind, mg_order: List[ModUnit])
 pub record Targets(has_lib: Bool, has_bin: Bool, lib_file: String, entry_file: String)
 
+pub record DagPlan(
+  dp_deps: List[List[Int]],
+  dp_dependents: List[List[Int]],
+  dp_in_degree: List[Int],
+  dp_depth: List[Int],
+  dp_weight: List[Int],
+  dp_cp_priority: List[Int]
+)
+
 pub fn canonical_path(p: String) -> Result[String, diag.Diag] / IO {
   let cwd = paths.working_dir()?
   .Ok(paths.canonical(paths.resolve(cwd, p)))
@@ -411,9 +420,189 @@ pub fn parse_module(file: String, raw: Bytes) -> Result[(String, ast.File), diag
   }
 }
 
+record ModReq(
+  mr_id: ModId,
+  mr_disp_ov: Option[String],
+  mr_disk_ov: Option[String],
+  mr_alt_pkg: Option[String]
+)
+
+record ParsedMod(
+  pm_file: String,
+  pm_source: String,
+  pm_ast: ast.File,
+  pm_imports: List[ast.ImportDecl]
+)
+
+fn req_cache_key(id: ModId, disp_ov: Option[String], disk_ov: Option[String]) -> String / {} {
+  let base = "${id.md_pkg.pk_root}/${id.md_path.join(".")}"
+  match disp_ov {
+    .None => match disk_ov {
+      .None => base,
+      .Some(df) => "${base}\nd:${df}"
+    },
+    .Some(f) => match disk_ov {
+      .None => "${base}\nf:${f}",
+      .Some(df) => "${base}\nf:${f}\nd:${df}"
+    }
+  }
+}
+
+fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String],
+                   disk_override: Option[String]) -> Result[(String, Bytes), diag.Diag] / IO {
+  let pkg = lookup(catalog.packages, id.md_pkg)
+  let file = match display_override {
+    .Some(f) => f,
+    .None => paths.display(pkg.root, pkg.info.src_dir, id.md_path, catalog.win)
+  }
+  let disk_file = match disk_override {
+    .Some(df) => df,
+    .None => path.join(pkg.src, id.md_path.join("/").concat(".keel"))
+  }
+  let canon_disk = paths.canonical(paths.resolve(pkg.root, disk_file))
+  let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
+  let raw = match catalog.overlays.get(ov_key) {
+    .Some(text_ov) => text_ov.bytes(),
+    .None => match disk_override {
+      .Some(df) => match io.read_file_bytes(df) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
+      },
+      .None => paths.read_module(pkg.src, id.md_path, file, catalog.win)?
+    }
+  }
+  .Ok((file, raw))
+}
+
+fn parse_raw_entry(file: String, raw: Bytes) -> Result[ParsedMod, diag.Diag] / {} {
+  let (source, tree) = parse_module(file, raw)?
+  let imps = collect_imports(tree)
+  .Ok(ParsedMod(file, source, tree, imps))
+}
+
+fn parse_padded_slot(slot: Option[(String, Bytes)]) -> Option[Result[ParsedMod, diag.Diag]] / {} =
+  match slot {
+    .Some((file, raw)) => .Some(parse_raw_entry(file, raw)),
+    .None => .None
+  }
+
+// Dispatch pure lexing + parsing + import collection across worker threads via par.map.
+// Native par.map parallelizes immediately at len >= 64; for 2 <= len < 64 with non-trivial
+// byte volume, pad to 64 lanes so a small item-0 module never suppresses multi-core fork.
+fn parse_frontier_batch(items: List[(String, Bytes)], total_bytes: Int) -> List[Result[ParsedMod, diag.Diag]] / {} {
+  let n = items.len
+  if n == 0 { return [] }
+  if n == 1 || (n < 64 && total_bytes < 4096) {
+    return items.map(pair => parse_raw_entry(pair.0, pair.1))
+  }
+  if n >= 64 {
+    return par.map(items, pair => parse_raw_entry(pair.0, pair.1))
+  }
+  let padded = List[Option[(String, Bytes)]].build { out =>
+    let mut i = 0
+    while i < n { out.push(.Some(items[i])); i = i + 1 }
+    while i < 64 { out.push(.None); i = i + 1 }
+  }
+  let mapped = par.map(padded, slot => parse_padded_slot(slot))
+  List[Result[ParsedMod, diag.Diag]].build { out =>
+    let mut i = 0
+    while i < n {
+      match mapped[i] {
+        .Some(res) => out.push(res),
+        .None => panic("missing parallel parse slot")
+      }
+      i = i + 1
+    }
+  }
+}
+
+// Phase 1: BFS frontier prefetch. Main thread reads raw Bytes (/ IO, honoring synthetic
+// overlays before disk), then dispatches pure par.map parsing per frontier. Both successes
+// and diagnostics are cached by exact request key so Phase 2 DFS preserves exact error
+// precedence, cycle routes, Windows casing checks, and postorder mg_order.
+fn prefetch_modules(catalog: Catalog, root_req: ModReq) -> Map[String, Result[ParsedMod, diag.Diag]] / IO =
+  Map[String, Result[ParsedMod, diag.Diag]].build { cache =>
+    ignore(Map[String, Bool].build { seen =>
+      let root_ckey = req_cache_key(root_req.mr_id, root_req.mr_disp_ov, root_req.mr_disk_ov)
+      ignore(seen.insert(root_ckey, true))
+      let mut frontier: List[ModReq] = [root_req]
+      while frontier.len > 0 {
+        let mut total_bytes = 0
+        let read_outcomes = List[(String, ModReq, Result[(String, Bytes), diag.Diag])].build { out =>
+          let mut i = 0
+          while i < frontier.len {
+            let req = frontier[i]
+            let ckey = req_cache_key(req.mr_id, req.mr_disp_ov, req.mr_disk_ov)
+            let r = read_module_raw(catalog, req.mr_id, req.mr_disp_ov, req.mr_disk_ov)
+            match r {
+              .Ok((_, raw)) => total_bytes = total_bytes + raw.len,
+              .Err(_) => ()
+            }
+            out.push((ckey, req, r))
+            i = i + 1
+          }
+        }
+        let parse_inputs = List[(String, Bytes)].build { out =>
+          let mut i = 0
+          while i < read_outcomes.len {
+            match read_outcomes[i].2 {
+              .Ok(pair) => out.push(pair),
+              .Err(_) => ()
+            }
+            i = i + 1
+          }
+        }
+        let parsed_batch = parse_frontier_batch(parse_inputs, total_bytes)
+        let mut pi = 0
+        frontier = List[ModReq].build { next =>
+          let mut i = 0
+          while i < read_outcomes.len {
+            let (ckey, req, r) = read_outcomes[i]
+            match r {
+              .Err(d) => ignore(cache.insert(ckey, .Err(d))),
+              .Ok(_) => {
+                let pres = parsed_batch[pi]
+                pi = pi + 1
+                ignore(cache.insert(ckey, pres))
+                match pres {
+                  .Err(_) => (),
+                  .Ok(pm) => match validate_headers(pm.pm_ast, req.mr_id, req.mr_alt_pkg) {
+                    .Err(_) => (),
+                    .Ok(_) => {
+                      let pkg = lookup(catalog.packages, req.mr_id.md_pkg)
+                      let mut j = 0
+                      while j < pm.pm_imports.len {
+                        match imported_id(catalog, pkg, pm.pm_imports[j]) {
+                          .Err(_) => (),
+                          .Ok(child) => {
+                            let child_ckey = req_cache_key(child, .None, .None)
+                            match seen.get(child_ckey) {
+                              .Some(_) => (),
+                              .None => {
+                                ignore(seen.insert(child_ckey, true))
+                                next.push(ModReq(child, .None, .None, .None))
+                              }
+                            }
+                          }
+                        }
+                        j = j + 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            i = i + 1
+          }
+        }
+      }
+    })
+  }
+
 // Map iteration is insertion-ordered. Finishing a node after its imports
 // gives the same depth-first postorder as Stage 0's reversed accumulator.
-fn visit(catalog: Catalog, id: ModId, display_override: Option[String],
+fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag]],
+         id: ModId, display_override: Option[String],
          disk_override: Option[String], alt_pkg_name: Option[String],
          done: scoped mut Map[String, ModUnit],
          active: scoped mut List[(String, String)]) -> Result[Unit, diag.Diag] / IO {
@@ -440,37 +629,24 @@ fn visit(catalog: Catalog, id: ModId, display_override: Option[String],
     .None => ()
   }
   let pkg = lookup(catalog.packages, id.md_pkg)
-  let file = match display_override {
-    .Some(f) => f,
-    .None => paths.display(pkg.root, pkg.info.src_dir, id.md_path, catalog.win)
-  }
-  let disk_file = match disk_override {
-    .Some(df) => df,
-    .None => path.join(pkg.src, id.md_path.join("/").concat(".keel"))
-  }
-  let canon_disk = paths.canonical(paths.resolve(pkg.root, disk_file))
-  let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
-  let raw = match catalog.overlays.get(ov_key) {
-    .Some(text_ov) => text_ov.bytes(),
-    .None => match disk_override {
-      .Some(df) => match io.read_file_bytes(df) {
-        .Ok(b) => b,
-        .Err(_) => return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
-      },
-      .None => paths.read_module(pkg.src, id.md_path, file, catalog.win)?
+  let ckey = req_cache_key(id, display_override, disk_override)
+  let pm = match parsed_cache.get(ckey) {
+    .Some(res) => res?,
+    .None => {
+      let (f, raw) = read_module_raw(catalog, id, display_override, disk_override)?
+      parse_raw_entry(f, raw)?
     }
   }
-  let (source, tree) = parse_module(file, raw)?
-  validate_headers(tree, id, alt_pkg_name)?
+  validate_headers(pm.pm_ast, id, alt_pkg_name)?
   active.push((key, name))
-  let imports = collect_imports(tree)
+  let imports = pm.pm_imports
   let mut failure: Option[diag.Diag] = .None
   let edges = List[ModId].build { out =>
     let mut i = 0
     while i < imports.len {
       match imported_id(catalog, pkg, imports[i]) {
         .Err(d) => { failure = .Some(d); break },
-        .Ok(child) => match visit(catalog, child, .None, .None, .None, done, active) {
+        .Ok(child) => match visit(catalog, parsed_cache, child, .None, .None, .None, done, active) {
           .Err(d) => { failure = .Some(d); break },
           .Ok(_) => out.push(child)
         }
@@ -482,7 +658,7 @@ fn visit(catalog: Catalog, id: ModId, display_override: Option[String],
   match failure {
     .Some(d) => .Err(d),
     .None => {
-      ignore(done.insert(index, ModUnit(id, file, source, tree, edges)))
+      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, pm.pm_ast, edges)))
       .Ok(unit)
     }
   }
@@ -601,9 +777,10 @@ fn load_project_internal(
   let catalog = Catalog(packages, io.platform().0 == "windows", overlays)
   let mut status: Result[Unit, diag.Diag] = .Ok(unit)
   let alt_name: Option[String] = if is_integ { orig_pkg_name } else { .None }
+  let parsed_cache = prefetch_modules(catalog, ModReq(id, disp_ov, disk_ov, alt_name))
   let modules = Map[String, ModUnit].build { done =>
     ignore(List[(String, String)].build { active =>
-      status = visit(catalog, id, disp_ov, disk_ov, alt_name, done, active)
+      status = visit(catalog, parsed_cache, id, disp_ov, disk_ov, alt_name, done, active)
     })
   }
   status?
@@ -795,4 +972,177 @@ pub fn load_test_integration_batch(
     .None, .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays
   )?
   .Ok((g, mappings))
+}
+
+fn dag_mod_key(id: ModId) -> String / {} =
+  "${id.md_pkg.pk_root.byte_len()}:${id.md_pkg.pk_root}|${id.md_pkg.pk_name.byte_len()}:${id.md_pkg.pk_name}@${id.md_pkg.pk_version}::${id.md_path.join(".")}"
+
+pub fn analyze_dag(g: Graph) -> DagPlan / Mut {
+  let n = g.mg_order.len
+  if n == 0 {
+    return DagPlan([], [], [], [], [], [])
+  }
+  let idx_by_mod = MutMap[String, Int].new()
+  let weights = MutList[Int].new()
+  let dependents_mut = MutList[MutList[Int]].new()
+  let depth_mut = MutList[Int].new()
+  let cp_mut = MutList[Int].new()
+  let mut i = 0
+  while i < n {
+    let mu = g.mg_order[i]
+    ignore(idx_by_mod.insert(dag_mod_key(mu.mu_id), i))
+    weights.push(mu.mu_source.byte_len())
+    dependents_mut.push(MutList[Int].new())
+    depth_mut.push(0)
+    cp_mut.push(0)
+    i = i + 1
+  }
+
+  let deps_mut = MutList[List[Int]].new()
+  let in_deg_mut = MutList[Int].new()
+  let mut is_postorder = true
+  i = 0
+  while i < n {
+    let raw_deps = g.mg_order[i].mu_deps
+    let seen = MutSet[Int].new()
+    let dedup = MutList[Int].new()
+    let mut k = 0
+    while k < raw_deps.len {
+      match idx_by_mod.get(dag_mod_key(raw_deps[k])) {
+        .None => (),
+        .Some(d) => {
+          if d != i && seen.insert(d) {
+            if d > i { is_postorder = false }
+            dedup.push(d)
+            dependents_mut[d].push(i)
+          }
+        }
+      }
+      k = k + 1
+    }
+    let ds = dedup.snapshot()
+    deps_mut.push(ds)
+    in_deg_mut.push(ds.len)
+    i = i + 1
+  }
+
+  let dp_deps = deps_mut.snapshot()
+  let dp_dependents = List[List[Int]].build { out =>
+    let mut idx = 0
+    while idx < n {
+      out.push(dependents_mut[idx].snapshot())
+      idx = idx + 1
+    }
+  }
+  let dp_in_degree = in_deg_mut.snapshot()
+  let dp_weight = weights.snapshot()
+
+  if is_postorder {
+    // Single forward pass for dp_depth (dp_in_degree already populated).
+    let mut f = 0
+    while f < n {
+      let ds = dp_deps[f]
+      let mut max_d = -1
+      let mut j = 0
+      while j < ds.len {
+        let dd = depth_mut[ds[j]]
+        if dd > max_d { max_d = dd }
+        j = j + 1
+      }
+      depth_mut.set(f, if max_d < 0 { 0 } else { 1 + max_d })
+      f = f + 1
+    }
+    // Single reverse pass for bottom-level critical-path priority.
+    let mut r = n - 1
+    while r >= 0 {
+      let cs = dp_dependents[r]
+      let mut max_cp = 0
+      let mut j = 0
+      while j < cs.len {
+        let cc = cp_mut[cs[j]]
+        if cc > max_cp { max_cp = cc }
+        j = j + 1
+      }
+      cp_mut.set(r, dp_weight[r] + max_cp)
+      r = r - 1
+    }
+  } else {
+    // Defensive Kahn topological ordering if caller supplied non-postorder mg_order.
+    let rem = MutList[Int].new()
+    let topo = MutList[Int].new()
+    let queued = MutList[Bool].new()
+    let mut t = 0
+    while t < n {
+      let deg = dp_in_degree[t]
+      rem.push(deg)
+      if deg == 0 {
+        topo.push(t)
+        queued.push(true)
+      } else {
+        queued.push(false)
+      }
+      t = t + 1
+    }
+    let mut head = 0
+    while head < topo.len {
+      let u = topo[head]
+      head = head + 1
+      let cs = dp_dependents[u]
+      let mut ci = 0
+      while ci < cs.len {
+        let c = cs[ci]
+        let next_deg = rem[c] - 1
+        rem.set(c, next_deg)
+        if next_deg == 0 && !queued[c] {
+          topo.push(c)
+          queued.set(c, true)
+        }
+        ci = ci + 1
+      }
+    }
+    if topo.len < n {
+      let mut k = 0
+      while k < n {
+        if !queued[k] { topo.push(k) }
+        k = k + 1
+      }
+    }
+    let mut f = 0
+    while f < topo.len {
+      let idx = topo[f]
+      let ds = dp_deps[idx]
+      let mut max_d = -1
+      let mut j = 0
+      while j < ds.len {
+        let dd = depth_mut[ds[j]]
+        if dd > max_d { max_d = dd }
+        j = j + 1
+      }
+      depth_mut.set(idx, if max_d < 0 { 0 } else { 1 + max_d })
+      f = f + 1
+    }
+    let mut r = topo.len - 1
+    while r >= 0 {
+      let idx = topo[r]
+      let cs = dp_dependents[idx]
+      let mut max_cp = 0
+      let mut j = 0
+      while j < cs.len {
+        let cc = cp_mut[cs[j]]
+        if cc > max_cp { max_cp = cc }
+        j = j + 1
+      }
+      cp_mut.set(idx, dp_weight[idx] + max_cp)
+      r = r - 1
+    }
+  }
+
+  DagPlan(
+    dp_deps,
+    dp_dependents,
+    dp_in_degree,
+    depth_mut.snapshot(),
+    dp_weight,
+    cp_mut.snapshot()
+  )
 }

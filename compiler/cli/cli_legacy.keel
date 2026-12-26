@@ -16,6 +16,7 @@ import module pkg_host.pkg_manager as pm
 import module pkg_host.pkg_cache as cache
 import module check.checker
 import module ir.ir_source as source
+import module ir.ir_link as link
 import module ir.ir_validate as validate
 import module ir.ir_dump
 import module ir.ir_json
@@ -31,12 +32,13 @@ import module jvm.jvm_compile as jc
 import module llvm.llvm_compile as lc
 import module llvm.llvm_abi as abi
 import module llvm.llvm_cabi as cabi
+import module llvm.llvm_reloc as reloc
 import module clr.clr_compile as clrc
 import module build.incremental_build as build
 import module build.build_cache as bc
 import module build.opt_verify
 
-pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-jvm PATH|--emit-clr PATH|--emit-llvm PATH|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-jvm|--run-clr|--run-native] [--release] [--opt|--no-opt] [--opt-egraph] [--verify-opt] [--opt-hints PATH] [--verify-opt-hints-strict] [--verify-cache] [--c-prefix PREFIX] [--arch arm64|x86_64|universal] [-g|--debug] [-j N|--jobs N] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] [--clr-runtime-dir PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
+pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-jvm PATH|--emit-clr PATH|--emit-llvm PATH|--emit-llvm-units DIR|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-jvm|--run-clr|--run-native] [--release] [--opt|--no-opt] [--opt-egraph] [--verify-opt] [--opt-hints PATH] [--verify-opt-hints-strict] [--verify-cache] [--c-prefix PREFIX] [--arch arm64|x86_64|universal] [-g|--debug] [-j N|--jobs N] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] [--clr-runtime-dir PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
 
 record Request(flags: Map[String, String], input: String, arg: String, action: String,
                output: String, arch: lc.native.ArchSpec, args: List[String])
@@ -117,7 +119,7 @@ fn ascii_lower(s: String) -> String / {} = text.decode(Bytes.build { out =>
 
 fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   let (args, user) = a.split(argv)
-  let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-native", "--emit-clr", "--emit-static",
+  let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-llvm-units", "--emit-native", "--emit-clr", "--emit-static",
     "--emit-shared", "--emit-header", "--c-prefix", "--arch", "--runtime-dir", "--clr-runtime-dir", "--target",
     "--build-cache", "--emit-wasm", "--emit-wasm-esm", "--emit-jvm", "--opt-hints", "--jobs"]
   let switches = ["--lock", "--fetch", "--update", "--locked", "--offline", "--frozen", "--no-cache", "--verify-cache",
@@ -162,9 +164,12 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   let native = act == "--emit-native"
   let lib = library_action(act)
   let pkg_act = package_action(act)
-  let llvm = act == "--emit-llvm" || act == "--dump-llvm"
+  let llvm = act == "--emit-llvm" || act == "--emit-llvm-units" || act == "--dump-llvm"
+  if act == "--emit-llvm-units" && git.trim(a.value(f.get(act), "")) == "" {
+    return .Err("--emit-llvm-units requires a non-empty directory path")
+  }
   if f.contains("--debug") && !lib && !native && !llvm && act != "--run-native" {
-    return .Err("-g/--debug requires --dump-llvm, --emit-llvm, --emit-native, --emit-shared, --emit-static, or --run-native")
+    return .Err("-g/--debug requires --dump-llvm, --emit-llvm, --emit-llvm-units, --emit-native, --emit-shared, --emit-static, or --run-native")
   }
   if f.contains("--c-prefix") && !lib && act != "--emit-header" {
     return .Err("--c-prefix requires --emit-shared, --emit-static, or --emit-header")
@@ -182,7 +187,7 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   }
   if input == "" { return .Err(usage) }
   if pkg_act && input != "--project" { return .Err("--lock/--fetch/--update require --project PATH") }
-  if (pkg_act || lib || act == "--emit-header" || act == "--emit-wasm-esm" || act == "--dump-api-json" || act == "--dump-ir-json") && user.len > 0 {
+  if (pkg_act || lib || act == "--emit-header" || act == "--emit-wasm-esm" || act == "--emit-llvm-units" || act == "--dump-api-json" || act == "--dump-ir-json") && user.len > 0 {
     return .Err("this mode does not accept application arguments after --")
   }
   if pkg_act && (f.contains("--no-cache") || f.contains("--build-cache")) {
@@ -197,7 +202,8 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   match f.get("--target") {
     .Some(t) => {
       if t != "native" && t != "wasm32-wasip1" { return .Err("unsupported LLVM target: ${t} (expected native or wasm32-wasip1)") }
-      if !native && !llvm { return .Err("--target requires --emit-native, --emit-llvm, or --dump-llvm") }
+      if !native && !llvm { return .Err("--target requires --emit-native, --emit-llvm, --emit-llvm-units, or --dump-llvm") }
+      if t != "native" && act == "--emit-llvm-units" { return .Err("--emit-llvm-units requires a native target") }
       if t != "native" && f.contains("--arch") { return .Err("--arch requires a native target") }
     },
     .None => unit
@@ -277,7 +283,7 @@ fn emit_library(r: Request) -> Result[Unit, String] / {IO, Mut} {
   let manifest = if r.action == "--emit-header" {
     a.report(exports.collect(.TargetC, name, cp, source.lower_lib_project(cp)?))?
   } else if r.input == "--project" {
-    build.build_checked_library_with_options(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--verify-opt"),
+    build.build_checked_library_with_egraph(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--opt-egraph"), f.contains("--verify-opt"),
       f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, r.arch, kind, name, runtime(f)?, r.output, cp)?.0
   } else {
     let v = optimize(f, source.lower_lib_project(cp)?)?
@@ -385,6 +391,78 @@ pub fn run_wasm_verified(v: validate.Verified, args: List[String], cli_mode: Boo
   }
 }
 
+fn single_file_linked(v: validate.Verified) -> link.Linked / {} {
+  let p = validate.program(v)
+  let owners = Map[String, link.Owner].build { out =>
+    p.functions.for_each(f => ignore(out.insert(f.name, .OwnerPrelude)))
+  }
+  let order: List[link.Owner] = if p.functions.len > 0 { [.OwnerPrelude] } else { [] }
+  link.Linked(v, owners, order)
+}
+
+fn flush_emitted_units(dir: String, emit_jobs: Int, to_emit: MutList[reloc.UnitText],
+                       batch_meta: MutList[(String, String, Int)],
+                       manifest: MutList[String]) -> Result[Unit, String] / {IO, Mut} {
+  if to_emit.len == 0 { return .Ok(unit) }
+  let texts = reloc.emit_lazy_batch(to_emit.snapshot(), emit_jobs)
+  let mut k = 0
+  while k < texts.len {
+    let (fname, okey, fcnt) = batch_meta[k]
+    io.write_file_bytes(path.join(dir, fname), texts[k].bytes())?
+    manifest.push(reloc.manifest_line(fname, okey, fcnt, texts[k]))
+    k = k + 1
+  }
+  while to_emit.len > 0 { ignore(to_emit.pop()); ignore(batch_meta.pop()) }
+  .Ok(unit)
+}
+
+fn emit_llvm_units(r: Request) -> Result[Unit, String] / {IO, Mut} {
+  let f = r.flags
+  let debug = f.contains("--debug")
+  let opt_reuse = reuse_enabled(f)
+  let emit_jobs = lc.resolve_jobs(jobs(f)?)
+  let raw_linked = if r.input == "--project" {
+    let cp = checked(r, false)?
+    let (lk, _, _, _, _, _) = build.lower_and_link_cached(policy(f)?, false, cp)?
+    lk
+  } else {
+    let (p, s) = single(r)?
+    single_file_linked(source.lower(p, s)?)
+  }
+  let mut cur = raw_linked
+  match f.get("--opt-hints") {
+    .Some(hp) => {
+      let strict = f.contains("--verify-opt-hints-strict")
+      let (hinted, _) = opt_verify.apply_opt_hints_file(cur.lk_verified, hp, strict, 15)?
+      cur = cur.copy(lk_verified = hinted)
+    },
+    .None => unit
+  }
+  if enabled(f) {
+    let src = cur.lk_verified
+    cur = link.optimize_with_egraph(f.contains("--opt-egraph"), cur)?
+    if f.contains("--verify-opt") { ignore(opt_verify.verify_strict(src, cur.lk_verified, 10, 8)?) }
+  }
+  let plan = reloc.plan_lazy_with_reuse(debug, opt_reuse, .None, cur)?
+  bc.mkdir_p(r.output)?
+  let manifest = MutList[String].new()
+  io.write_file_bytes(path.join(r.output, "glue.ll"), plan.lsp_glue_ll.bytes())?
+  manifest.push(reloc.manifest_line("glue.ll", "glue", 0, plan.lsp_glue_ll))
+  let to_emit = MutList[reloc.UnitText].new()
+  let batch_meta = MutList[(String, String, Int)].new()
+  let mut i = 0
+  while i < plan.lsp_units.len {
+    let u = plan.lsp_units[i]
+    to_emit.push(reloc.prepare_lazy_unit(plan, u))
+    batch_meta.push((reloc.unit_filename(i), u.lu_owner_key, u.lu_fn_count))
+    if to_emit.len >= emit_jobs { flush_emitted_units(r.output, emit_jobs, to_emit, batch_meta, manifest)? }
+    i = i + 1
+  }
+  flush_emitted_units(r.output, emit_jobs, to_emit, batch_meta, manifest)?
+  let manifest_txt = manifest.snapshot().join("\n").concat("\n")
+  io.write_file_bytes(path.join(r.output, "manifest.txt"), manifest_txt.bytes())
+}
+
 fn dump(s: String) -> Result[Unit, String] / IO {
   let b = s.bytes()
   if b.len == 0 || b[b.len - 1] == 10 { return io.write_stdout_bytes(b) }
@@ -449,37 +527,42 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
       "--run-wasm" => return run_wasm_verified(v, r.args, r.input == "--project"),
       _ => unit
     }
+  } else if act == "--emit-llvm-units" {
+    emit_llvm_units(r)?
   } else if !cross && r.input == "--project" && (act == "--emit-native" || act == "--run-native") {
     let g = load_graph(r, false)?
     let opt_reuse = reuse_enabled(f)
     let j = jobs(f)?
     if act == "--run-native" {
-      return .Ok(build.run_project_graph_live_with_options_jobs(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
+      return .Ok(build.run_project_graph_live_with_egraph(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--opt-egraph"), verify,
         f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, j, r.args, runtime(f)?, g)?.0)
     }
-    ignore(build.build_project_graph_with_options_jobs(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), verify,
+    ignore(build.build_project_graph_with_egraph(policy(f)?, verify_cache(f), .None, opt_level(f), .Some(enabled(f)), f.contains("--opt-egraph"), verify,
       f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, opt_reuse, r.arch, j, runtime(f)?, r.output, g)?)
   } else {
     let v = lower(r)?
     let cfg = if cross { abi.wasm32_wasi() } else { abi.native64() }
     let opt_reuse = reuse_enabled(f)
-    fn emit_ll() -> String / {IO, Mut} {
+    let emit_jobs = lc.resolve_jobs(jobs(f)?)
+    fn emit_ll_bytes() -> Bytes / {IO, Mut} {
       if cross && !debug {
         let root = match io.current_dir() { .Ok(d) => d, .Err(_) => "" }
-        lc.emit.emit_program_with_root_and_reuse(cfg, v, root, opt_reuse)
+        lc.emit.emit_program_bytes_with_root_and_reuse_jobs(cfg, v, root, opt_reuse, emit_jobs)
       } else {
-        lc.emit.emit_program_with_reuse_options(cfg, v, debug, opt_reuse, .ModeExe)
+        lc.emit.emit_program_bytes_with_reuse_options_jobs(cfg, v, debug, opt_reuse, .ModeExe, emit_jobs)
       }
+    }
+    fn emit_ll() -> String / {IO, Mut} = match emit_ll_bytes().to_string() {
+      .Ok(s) => s, .Err(e) => panic(e)
     }
     match act {
       "" => return await evaluate(v, r.args),
       "--dump-ir" => dump(ir_dump.dump_program(validate.program(v)))?,
       "--dump-ir-json" => dump(ir_json.program_with_status(validate.program(v), true))?,
       "--dump-llvm" => dump(emit_ll())?,
-      "--emit-llvm" => io.write_file(r.output, emit_ll())?,
+      "--emit-llvm" => io.write_file_bytes(r.output, emit_ll_bytes())?,
       "--emit-native" if cross => {
-        let ll = emit_ll()
-        lc.native.compile_native_bytes(cfg, ll.bytes(), r.output, f.get("--runtime-dir"))?
+        lc.native.compile_native_bytes(cfg, emit_ll_bytes(), r.output, f.get("--runtime-dir"))?
       },
       "--emit-native" => ignore(build.build_single_file_native_with_reuse(
         policy(f)?, verify_cache(f), .None, opt_level(f), debug, opt_reuse, r.arch, runtime(f)?, r.output, v
