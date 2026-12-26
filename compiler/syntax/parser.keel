@@ -3,6 +3,7 @@ module syntax.parser
 
 import module support.diag
 import module syntax.ast
+import module syntax.comp
 import module syntax.lexer
 
 // Only the cursor is mutable. Every token stream, including the contents of
@@ -761,6 +762,84 @@ fn match_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
   .Ok(ast.Expr(.EMatch(scrut, arms), through(start, end_at)))
 }
 
+fn skip_nl(s: scoped mut Cursor) -> Unit / {} {
+  while peek(s, 0).kind == lexer.TokKind.Newline { ignore(advance(s)) }
+}
+
+fn is_map_comp_start(s: scoped mut Cursor) -> Bool / {} {
+  let mut i = 1
+  while peek(s, i).kind == lexer.TokKind.Newline { i = i + 1 }
+  match peek(s, i).kind {
+    .Eof => return false,
+    .Sym(op) if op == "}" || op == ";" => return false,
+    .Id(w) if w == "let" || w == "fn" || w == "import" || w == "defer" || w == "use" => return false,
+    .Id("unsafe") if peek(s, i + 1).kind == lexer.TokKind.Id("fn") => return false,
+    _ => unit
+  }
+  let mut depth = 0
+  loop {
+    match peek(s, i).kind {
+      .Eof => return false,
+      .Newline if depth == 0 => return false,
+      .Sym(op) => {
+        if op == "(" || op == "[" || op == "{" {
+          depth = depth + 1
+        } else if op == ")" || op == "]" || op == "}" {
+          if depth == 0 { return false }
+          depth = depth - 1
+        } else if depth == 0 && op == ":" {
+          return true
+        } else if depth == 0 && op == ";" {
+          return false
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+}
+
+fn comp_clauses(s: scoped mut Cursor, allow_nl: Bool) -> Result[List[comp.Clause], diag.Diag] / {} {
+  if allow_nl { skip_nl(s) }
+  if !kw(s, "for") { return .Err(error(s, "expected keyword 'for'")) }
+  collect[comp.Clause](() => {
+    if allow_nl { skip_nl(s) }
+    if !kw(s, "for") { return .Ok(.None) }
+    let clause_start = advance(s).at
+    let pat = pattern(s)?
+    ignore(expect_kw(s, "in")?)
+    let iter = item_expr(s)?
+    let mut cond: Option[ast.Expr] = .None
+    loop {
+      let saved = s.pos
+      if allow_nl { skip_nl(s) }
+      if !eat_kw(s, "if") {
+        s.pos = saved
+        break
+      }
+      let next_cond = item_expr(s)?
+      cond = match cond {
+        .None => .Some(next_cond),
+        .Some(prev) => .Some(ast.Expr(.EBinary("&&", prev, next_cond), through(prev.at, next_cond.at)))
+      }
+    }
+    .Ok(.Some(comp.Clause(pat, iter, cond, through(clause_start, peek(s, -1).at))))
+  })
+}
+
+fn map_comp(s: scoped mut Cursor, start: diag.Span) -> Result[ast.Expr, diag.Diag] / {} {
+  ignore(expect(s, "{")?)
+  skip_nl(s)
+  let key = item_expr(s)?
+  ignore(expect(s, ":")?)
+  skip_nl(s)
+  let val = item_expr(s)?
+  let clauses = comp_clauses(s, true)?
+  skip_nl(s)
+  let end_at = expect(s, "}")?
+  .Ok(comp.desugar_map(key, val, clauses, through(start, end_at)))
+}
+
 fn atom(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
   let token = peek(s, 0)
   let start = token.at
@@ -778,7 +857,10 @@ fn atom(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
     .Some(value) => { ignore(advance(s)); return .Ok(ast.Expr(.ELit(value), start)) },
     .None => unit
   }
-  if sym(s, "{") { return block(s) }
+  if sym(s, "{") {
+    if is_map_comp_start(s) { return map_comp(s, start) }
+    return block(s)
+  }
   if kw(s, "if") { return if_expr(s) }
   if kw(s, "match") { return match_expr(s) }
   if eat(s, "(") {
@@ -792,7 +874,16 @@ fn atom(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
     return .Ok(ast.Expr(node, through(start, end_at)))
   }
   if eat(s, "[") {
-    let items = comma(s, "]", false, item_expr)?
+    if sym(s, "]") { return .Ok(ast.Expr(.EList([]), through(start, advance(s).at))) }
+    let first = item_expr(s)?
+    if kw(s, "for") {
+      let clauses = comp_clauses(s, false)?
+      let end_at = expect(s, "]")?
+      return .Ok(comp.desugar_list(first, clauses, through(start, end_at)))
+    }
+    let items: List[ast.Expr] = if eat(s, ",") {
+      prepend(first, comma(s, "]", false, item_expr)?)
+    } else { [first] }
     let end_at = expect(s, "]")?
     return .Ok(ast.Expr(.EList(items), through(start, end_at)))
   }
