@@ -1,0 +1,596 @@
+package std version "1.4.0"
+module time
+
+// Pure immutable time & civil calendar library following TC39 Temporal,
+// Rust std::time / jiff, and NodaTime design principles:
+// - No mutable Date objects
+// - 1-indexed calendar months (1..12) and days (1..31)
+// - No implicit local timezone conversions
+// - Overflow-checked arithmetic throughout
+
+const I64_MIN: Int = -9223372036854775807 - 1
+const I64_MAX: Int = 9223372036854775807
+
+pub const NANOS_PER_MICRO: Int = 1_000
+pub const NANOS_PER_MILLI: Int = 1_000_000
+pub const NANOS_PER_SEC: Int = 1_000_000_000
+pub const NANOS_PER_MIN: Int = 60_000_000_000
+pub const NANOS_PER_HOUR: Int = 3_600_000_000_000
+pub const NANOS_PER_DAY: Int = 86_400_000_000_000
+pub const SECS_PER_DAY: Int = 86_400
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+fn floor_div(a: Int, b: Int) -> Int / {} {
+  let q = a / b
+  let r = a % b
+  if r < 0 { q - 1 } else { q }
+}
+
+fn floor_mod(a: Int, b: Int) -> Int / {} {
+  let r = a % b
+  if r < 0 { r + b } else { r }
+}
+
+fn push_padded_uint(out: scoped mut Bytes, value: Int, width: Int) -> Unit / {} {
+  let mut pow = 1
+  let mut w = 1
+  while w < width {
+    pow = pow * 10
+    w = w + 1
+  }
+  let mut rem = value
+  while pow >= 1 {
+    let digit = rem / pow
+    out.push_byte(48 + digit)
+    rem = rem % pow
+    pow = pow / 10
+  }
+}
+
+fn push_uint_decimal(out: scoped mut Bytes, value: Int) -> Unit / {} {
+  if value == 0 {
+    out.push_byte(48)
+    return unit
+  }
+  let digits = Bytes.build { b =>
+    let mut x = value
+    while x > 0 {
+      b.push_byte(48 + (x % 10))
+      x = x / 10
+    }
+  }
+  let mut i = digits.len - 1
+  while i >= 0 {
+    out.push_byte(digits.byte_at(i))
+    i = i - 1
+  }
+}
+
+fn push_trimmed_frac(out: scoped mut Bytes, rem: Int, width: Int) -> Unit / {} {
+  if rem == 0 {
+    return unit
+  }
+  let full = Bytes.build { b =>
+    push_padded_uint(b, rem, width)
+  }
+  let mut stop = full.len
+  while stop > 0 && full.byte_at(stop - 1) == 48 {
+    stop = stop - 1
+  }
+  out.push_byte(46)
+  let mut i = 0
+  while i < stop {
+    out.push_byte(full.byte_at(i))
+    i = i + 1
+  }
+}
+
+fn bytes_to_ascii_string(b: Bytes) -> String / {} {
+  match b.to_string() {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+}
+
+fn parse_uint_digits(raw: Bytes, start: Int, count: Int) -> Result[Int, String] / {} {
+  if start < 0 || count <= 0 || start > raw.len - count {
+    return .Err("unexpected end of input while parsing digits")
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < count {
+    let c = raw.byte_at(start + i)
+    if c < 48 || c > 57 {
+      return .Err("expected ASCII digit at byte offset ${start + i}")
+    }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  .Ok(acc)
+}
+
+// Howard Hinnant's O(1) proleptic Gregorian calendar conversion.
+// 1970-01-01 maps to epoch day 0; 1969-12-31 maps to -1.
+fn days_from_civil(year: Int, month: Int, day: Int) -> Int / {} {
+  let y = if month <= 2 { year - 1 } else { year }
+  let era = floor_div(y, 400)
+  let yoe = y - era * 400
+  let mp = if month > 2 { month - 3 } else { month + 9 }
+  let doy = (153 * mp + 2) / 5 + day - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: Int) -> PlainDate / {} {
+  let z = days + 719468
+  let era = floor_div(z, 146097)
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  let year = if m <= 2 { y + 1 } else { y }
+  PlainDate(year, m, d)
+}
+
+// ============================================================================
+// Duration
+// ============================================================================
+
+pub record Duration(nanos: Int) {
+  pub fn as_nanos(self) -> Int / {} = self.nanos
+
+  pub fn as_micros(self) -> Int / {} = self.nanos / NANOS_PER_MICRO
+
+  pub fn as_millis(self) -> Int / {} = self.nanos / NANOS_PER_MILLI
+
+  pub fn as_secs(self) -> Int / {} = self.nanos / NANOS_PER_SEC
+
+  pub fn as_secs_f64(self) -> Float / {} = self.nanos.to_float() / 1_000_000_000.0
+
+  pub fn is_zero(self) -> Bool / {} = self.nanos == 0
+
+  pub fn is_negative(self) -> Bool / {} = self.nanos < 0
+
+  pub fn abs(self) -> Result[Duration, String] / {} {
+    if self.nanos >= 0 {
+      return .Ok(self)
+    }
+    match self.nanos.checked_neg() {
+      .Some(v) => .Ok(Duration(v)),
+      .None => .Err("duration overflow in abs")
+    }
+  }
+
+  pub fn checked_add(self, other: Duration) -> Option[Duration] / {} {
+    match self.nanos.checked_add(other.nanos) {
+      .Some(v) => .Some(Duration(v)),
+      .None => .None
+    }
+  }
+
+  pub fn checked_sub(self, other: Duration) -> Option[Duration] / {} {
+    match self.nanos.checked_sub(other.nanos) {
+      .Some(v) => .Some(Duration(v)),
+      .None => .None
+    }
+  }
+
+  pub fn checked_mul(self, factor: Int) -> Option[Duration] / {} {
+    match self.nanos.checked_mul(factor) {
+      .Some(v) => .Some(Duration(v)),
+      .None => .None
+    }
+  }
+
+  pub fn format_human(self) -> String / {} {
+    if self.nanos == 0 {
+      return "0s"
+    }
+    let neg = self.nanos < 0
+    // Decompose via signed division first so I64_MIN never overflows.
+    let secs = if neg { -(self.nanos / NANOS_PER_SEC) } else { self.nanos / NANOS_PER_SEC }
+    let sub_ns = if neg { -(self.nanos % NANOS_PER_SEC) } else { self.nanos % NANOS_PER_SEC }
+    let out = Bytes.build { b =>
+      if neg {
+        b.push_byte(45)
+      }
+      if secs == 0 {
+        if sub_ns < NANOS_PER_MICRO {
+          push_uint_decimal(b, sub_ns)
+          b.push_string("ns")
+        } else if sub_ns < NANOS_PER_MILLI {
+          push_uint_decimal(b, sub_ns / NANOS_PER_MICRO)
+          push_trimmed_frac(b, sub_ns % NANOS_PER_MICRO, 3)
+          b.push_string("us")
+        } else {
+          push_uint_decimal(b, sub_ns / NANOS_PER_MILLI)
+          push_trimmed_frac(b, sub_ns % NANOS_PER_MILLI, 6)
+          b.push_string("ms")
+        }
+      } else if secs < 60 {
+        push_uint_decimal(b, secs)
+        push_trimmed_frac(b, sub_ns, 9)
+        b.push_byte(115)
+      } else {
+        let hours = secs / 3600
+        let mins = (secs % 3600) / 60
+        let rem_s = secs % 60
+        if hours > 0 {
+          push_uint_decimal(b, hours)
+          b.push_byte(104)
+        }
+        if mins > 0 {
+          push_uint_decimal(b, mins)
+          b.push_byte(109)
+        }
+        if rem_s > 0 || sub_ns > 0 {
+          push_uint_decimal(b, rem_s)
+          push_trimmed_frac(b, sub_ns, 9)
+          b.push_byte(115)
+        }
+      }
+    }
+    bytes_to_ascii_string(out)
+  }
+}
+
+pub const ZERO: Duration = Duration(0)
+
+pub fn from_nanos(nanos: Int) -> Duration / {} = Duration(nanos)
+
+fn scale_duration(amount: Int, factor: Int, unit_name: String) -> Result[Duration, String] / {} {
+  match amount.checked_mul(factor) {
+    .Some(ns) => .Ok(Duration(ns)),
+    .None => .Err("duration overflow converting ${amount} ${unit_name} to nanoseconds")
+  }
+}
+
+pub fn from_micros(us: Int) -> Result[Duration, String] / {} = scale_duration(us, NANOS_PER_MICRO, "microseconds")
+
+pub fn from_millis(ms: Int) -> Result[Duration, String] / {} = scale_duration(ms, NANOS_PER_MILLI, "milliseconds")
+
+pub fn from_secs(secs: Int) -> Result[Duration, String] / {} = scale_duration(secs, NANOS_PER_SEC, "seconds")
+
+pub fn from_mins(mins: Int) -> Result[Duration, String] / {} = scale_duration(mins, NANOS_PER_MIN, "minutes")
+
+pub fn from_hours(hours: Int) -> Result[Duration, String] / {} = scale_duration(hours, NANOS_PER_HOUR, "hours")
+
+pub fn from_days(days: Int) -> Result[Duration, String] / {} = scale_duration(days, NANOS_PER_DAY, "days")
+
+// ============================================================================
+// Instant (Monotonic Clock) & Async Sleep
+// ============================================================================
+
+pub record Instant(mono_ns: Int) {
+  pub fn elapsed(self) -> Duration / IO {
+    let cur = io.monotonic_ns()
+    match cur.checked_sub(self.mono_ns) {
+      .Some(diff) => if diff < 0 { ZERO } else { Duration(diff) },
+      .None => Duration(I64_MAX)
+    }
+  }
+
+  pub fn duration_since(self, earlier: Instant) -> Option[Duration] / {} {
+    if self.mono_ns < earlier.mono_ns {
+      return .None
+    }
+    match self.mono_ns.checked_sub(earlier.mono_ns) {
+      .Some(diff) => .Some(Duration(diff)),
+      .None => .None
+    }
+  }
+
+  pub fn checked_add(self, d: Duration) -> Option[Instant] / {} {
+    match self.mono_ns.checked_add(d.nanos) {
+      .Some(v) => .Some(Instant(v)),
+      .None => .None
+    }
+  }
+
+  pub fn checked_sub(self, d: Duration) -> Option[Instant] / {} {
+    match self.mono_ns.checked_sub(d.nanos) {
+      .Some(v) => .Some(Instant(v)),
+      .None => .None
+    }
+  }
+}
+
+pub fn now() -> Instant / IO = Instant(io.monotonic_ns())
+
+pub fn sleep_ms(ms: Int) -> Result[Unit, String] / {IO, Async} {
+  await net.sleep_ms(ms)
+}
+
+pub fn sleep(d: Duration) -> Result[Unit, String] / {IO, Async} {
+  if d.nanos < 0 {
+    return .Err("sleep duration must be non-negative")
+  }
+  if d.nanos == 0 {
+    return await net.sleep_ms(0)
+  }
+  let mut ms = d.nanos / NANOS_PER_MILLI
+  if d.nanos % NANOS_PER_MILLI > 0 {
+    ms = ms + 1
+  }
+  await net.sleep_ms(ms)
+}
+
+// ============================================================================
+// PlainDate (Proleptic Gregorian, 1-indexed months 1..12)
+// ============================================================================
+
+pub fn is_leap_year(year: Int) -> Bool / {} {
+  (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn days_in_month(year: Int, month: Int) -> Result[Int, String] / {} {
+  match month {
+    1 => .Ok(31),
+    2 => .Ok(if is_leap_year(year) { 29 } else { 28 }),
+    3 => .Ok(31),
+    4 => .Ok(30),
+    5 => .Ok(31),
+    6 => .Ok(30),
+    7 => .Ok(31),
+    8 => .Ok(31),
+    9 => .Ok(30),
+    10 => .Ok(31),
+    11 => .Ok(30),
+    12 => .Ok(31),
+    _ => .Err("month out of range 1..12: ${month}")
+  }
+}
+
+fn month_day_offset(month: Int) -> Int / {} {
+  match month {
+    1 => 0,
+    2 => 31,
+    3 => 59,
+    4 => 90,
+    5 => 120,
+    6 => 151,
+    7 => 181,
+    8 => 212,
+    9 => 243,
+    10 => 273,
+    11 => 304,
+    _ => 334
+  }
+}
+
+pub record PlainDate(year: Int, month: Int, day: Int) {
+  // ISO-8601 day of week: 1 = Monday .. 7 = Sunday.
+  pub fn day_of_week(self) -> Int / {} {
+    let days = self.to_epoch_days()
+    floor_mod(days + 3, 7) + 1
+  }
+
+  // Ordinal day of year: 1..365 (or 1..366 in leap years).
+  pub fn day_of_year(self) -> Int / {} {
+    let leap = if self.month > 2 && is_leap_year(self.year) { 1 } else { 0 }
+    month_day_offset(self.month) + leap + self.day
+  }
+
+  // Days since Unix epoch 1970-01-01 (negative for earlier dates).
+  pub fn to_epoch_days(self) -> Int / {} = days_from_civil(self.year, self.month, self.day)
+
+  pub fn add_days(self, days: Int) -> PlainDate / {} = civil_from_days(self.to_epoch_days() + days)
+
+  // Signed day difference: self - other (positive if self is later than other).
+  pub fn diff_days(self, other: PlainDate) -> Int / {} = self.to_epoch_days() - other.to_epoch_days()
+
+  pub fn format_iso(self) -> String / {} {
+    let out = Bytes.build { b =>
+      if self.year < 0 {
+        b.push_byte(45)
+        let abs_y = -self.year
+        if abs_y <= 9999 {
+          push_padded_uint(b, abs_y, 4)
+        } else {
+          push_uint_decimal(b, abs_y)
+        }
+      } else if self.year <= 9999 {
+        push_padded_uint(b, self.year, 4)
+      } else {
+        push_uint_decimal(b, self.year)
+      }
+      b.push_byte(45)
+      push_padded_uint(b, self.month, 2)
+      b.push_byte(45)
+      push_padded_uint(b, self.day, 2)
+    }
+    bytes_to_ascii_string(out)
+  }
+}
+
+pub fn plain_date(year: Int, month: Int, day: Int) -> Result[PlainDate, String] / {} {
+  let max_day = days_in_month(year, month)?
+  if day < 1 || day > max_day {
+    return .Err("day ${day} out of range 1..${max_day} for ${year}-${month}")
+  }
+  .Ok(PlainDate(year, month, day))
+}
+
+pub fn from_epoch_days(days: Int) -> PlainDate / {} = civil_from_days(days)
+
+pub fn parse_iso_date(s: String) -> Result[PlainDate, String] / {} {
+  let raw = s.bytes()
+  if raw.len != 10 {
+    return .Err("invalid ISO date '${s}': expected YYYY-MM-DD")
+  }
+  if raw.byte_at(4) != 45 || raw.byte_at(7) != 45 {
+    return .Err("invalid ISO date '${s}': expected '-' separators")
+  }
+  let year = parse_uint_digits(raw, 0, 4)?
+  let month = parse_uint_digits(raw, 5, 2)?
+  let day = parse_uint_digits(raw, 8, 2)?
+  plain_date(year, month, day)
+}
+
+// ============================================================================
+// PlainTime (Wall-clock time without date or timezone)
+// ============================================================================
+
+pub record PlainTime(hour: Int, minute: Int, second: Int, nanosecond: Int) {
+  pub fn to_nanos_since_midnight(self) -> Int / {} {
+    self.hour * NANOS_PER_HOUR +
+      self.minute * NANOS_PER_MIN +
+      self.second * NANOS_PER_SEC +
+      self.nanosecond
+  }
+
+  pub fn format_iso(self) -> String / {} {
+    let out = Bytes.build { b =>
+      push_padded_uint(b, self.hour, 2)
+      b.push_byte(58)
+      push_padded_uint(b, self.minute, 2)
+      b.push_byte(58)
+      push_padded_uint(b, self.second, 2)
+      push_trimmed_frac(b, self.nanosecond, 9)
+    }
+    bytes_to_ascii_string(out)
+  }
+}
+
+pub fn plain_time(hour: Int, minute: Int, second: Int, nanosecond: Int) -> Result[PlainTime, String] / {} {
+  if hour < 0 || hour > 23 {
+    return .Err("hour out of range 0..23: ${hour}")
+  }
+  if minute < 0 || minute > 59 {
+    return .Err("minute out of range 0..59: ${minute}")
+  }
+  if second < 0 || second > 59 {
+    return .Err("second out of range 0..59: ${second}")
+  }
+  if nanosecond < 0 || nanosecond >= NANOS_PER_SEC {
+    return .Err("nanosecond out of range 0..999999999: ${nanosecond}")
+  }
+  .Ok(PlainTime(hour, minute, second, nanosecond))
+}
+
+pub fn from_nanos_since_midnight(nanos: Int) -> Result[PlainTime, String] / {} {
+  if nanos < 0 || nanos >= NANOS_PER_DAY {
+    return .Err("nanos since midnight out of range 0..86399999999999: ${nanos}")
+  }
+  let hour = nanos / NANOS_PER_HOUR
+  let rem_h = nanos % NANOS_PER_HOUR
+  let minute = rem_h / NANOS_PER_MIN
+  let rem_m = rem_h % NANOS_PER_MIN
+  let second = rem_m / NANOS_PER_SEC
+  let nanosecond = rem_m % NANOS_PER_SEC
+  .Ok(PlainTime(hour, minute, second, nanosecond))
+}
+
+pub fn parse_iso_time(s: String) -> Result[PlainTime, String] / {} {
+  let raw = s.bytes()
+  if raw.len < 8 {
+    return .Err("invalid ISO time '${s}': expected HH:MM:SS[.fffffffff]")
+  }
+  if raw.byte_at(2) != 58 || raw.byte_at(5) != 58 {
+    return .Err("invalid ISO time '${s}': expected ':' separators")
+  }
+  let hour = parse_uint_digits(raw, 0, 2)?
+  let minute = parse_uint_digits(raw, 3, 2)?
+  let second = parse_uint_digits(raw, 6, 2)?
+  let mut nanosecond = 0
+  if raw.len > 8 {
+    if raw.byte_at(8) != 46 {
+      return .Err("invalid ISO time '${s}': expected '.' before fractional seconds")
+    }
+    let frac_len = raw.len - 9
+    if frac_len < 1 || frac_len > 9 {
+      return .Err("invalid ISO time '${s}': fractional seconds must be 1..9 digits")
+    }
+    let mut frac = parse_uint_digits(raw, 9, frac_len)?
+    let mut pad = 9 - frac_len
+    while pad > 0 {
+      frac = frac * 10
+      pad = pad - 1
+    }
+    nanosecond = frac
+  }
+  plain_time(hour, minute, second, nanosecond)
+}
+
+// ============================================================================
+// PlainDateTime (Civil date + wall-clock time, no implicit timezone)
+// ============================================================================
+
+pub record PlainDateTime(date: PlainDate, time: PlainTime) {
+  pub fn to_unix_secs(self) -> Int / {} {
+    self.date.to_epoch_days() * SECS_PER_DAY +
+      self.time.hour * 3600 +
+      self.time.minute * 60 +
+      self.time.second
+  }
+
+  pub fn add_duration(self, d: Duration) -> Result[PlainDateTime, String] / {} {
+    let delta_days = floor_div(d.nanos, NANOS_PER_DAY)
+    let delta_ns = floor_mod(d.nanos, NANOS_PER_DAY)
+    let cur_ns = self.time.to_nanos_since_midnight()
+    let sum_ns = cur_ns + delta_ns
+    let carry = if sum_ns >= NANOS_PER_DAY { 1 } else { 0 }
+    let final_ns = sum_ns - carry * NANOS_PER_DAY
+    let base_days = self.date.to_epoch_days()
+    let step1 = match base_days.checked_add(delta_days) {
+      .Some(v) => v,
+      .None => return .Err("datetime overflow adding duration")
+    }
+    let new_days = match step1.checked_add(carry) {
+      .Some(v) => v,
+      .None => return .Err("datetime overflow adding duration")
+    }
+    let new_time = from_nanos_since_midnight(final_ns)?
+    .Ok(PlainDateTime(from_epoch_days(new_days), new_time))
+  }
+
+  pub fn format_iso(self) -> String / {} {
+    "${self.date.format_iso()}T${self.time.format_iso()}"
+  }
+}
+
+pub fn plain_datetime(date: PlainDate, time: PlainTime) -> Result[PlainDateTime, String] / {} {
+  let valid_date = plain_date(date.year, date.month, date.day)?
+  let valid_time = plain_time(time.hour, time.minute, time.second, time.nanosecond)?
+  .Ok(PlainDateTime(valid_date, valid_time))
+}
+
+pub fn from_unix_secs(secs: Int) -> PlainDateTime / {} {
+  let days = floor_div(secs, SECS_PER_DAY)
+  let rem = floor_mod(secs, SECS_PER_DAY)
+  let hour = rem / 3600
+  let minute = (rem % 3600) / 60
+  let second = rem % 60
+  PlainDateTime(from_epoch_days(days), PlainTime(hour, minute, second, 0))
+}
+
+pub fn parse_iso_datetime(s: String) -> Result[PlainDateTime, String] / {} {
+  let raw = s.bytes()
+  if raw.len < 19 {
+    return .Err("invalid ISO datetime '${s}': expected YYYY-MM-DDTHH:MM:SS[.fffffffff][Z]")
+  }
+  let end = if raw.byte_at(raw.len - 1) == 90 { raw.len - 1 } else { raw.len }
+  if end < 19 {
+    return .Err("invalid ISO datetime '${s}': expected YYYY-MM-DDTHH:MM:SS[.fffffffff][Z]")
+  }
+  if raw.byte_at(10) != 84 {
+    return .Err("invalid ISO datetime '${s}': expected 'T' separator at index 10")
+  }
+  let date_str = match raw[0..<10].to_string() {
+    .Ok(v) => v,
+    .Err(_) => return .Err("invalid UTF-8 in ISO datetime")
+  }
+  let time_str = match raw[11..<end].to_string() {
+    .Ok(v) => v,
+    .Err(_) => return .Err("invalid UTF-8 in ISO datetime")
+  }
+  let d = parse_iso_date(date_str)?
+  let t = parse_iso_time(time_str)?
+  .Ok(PlainDateTime(d, t))
+}

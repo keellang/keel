@@ -1,0 +1,749 @@
+package std version "1.4.0"
+module url
+
+/* ============================================================================
+ * Character Classification & Byte Helpers (RFC 3986)
+ * ============================================================================ */
+
+fn is_alpha(c: Int) -> Bool / {} =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+fn is_digit(c: Int) -> Bool / {} =
+  c >= 48 && c <= 57
+
+fn is_hex_digit(c: Int) -> Bool / {} =
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+fn hex_val(c: Int) -> Int / {} {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  -1
+}
+
+// RFC 3986 §2.3 unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+fn is_unreserved(c: Int) -> Bool / {} =
+  is_alpha(c) || is_digit(c) || c == 45 || c == 46 || c == 95 || c == 126
+
+// RFC 3986 §2.2 sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+fn is_sub_delim(c: Int) -> Bool / {} =
+  c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 ||
+  c == 42 || c == 43 || c == 44 || c == 59 || c == 61
+
+fn is_scheme_rest(c: Int) -> Bool / {} =
+  is_alpha(c) || is_digit(c) || c == 43 || c == 45 || c == 46
+
+fn is_pchar_plain(c: Int) -> Bool / {} =
+  is_unreserved(c) || is_sub_delim(c) || c == 58 || c == 64
+
+fn is_userinfo_plain(c: Int) -> Bool / {} =
+  is_unreserved(c) || is_sub_delim(c) || c == 58
+
+fn is_reg_name_plain(c: Int) -> Bool / {} =
+  is_unreserved(c) || is_sub_delim(c)
+
+fn slice_bytes(raw: Bytes, start: Int, stop: Int) -> Bytes / {} {
+  if start >= stop || start < 0 || stop > raw.len {
+    return Bytes.empty()
+  }
+  if start == 0 && stop == raw.len {
+    return raw
+  }
+  raw[start..<stop]
+}
+
+fn slice_to_string(raw: Bytes, start: Int, stop: Int) -> Result[String, String] / {} =
+  slice_bytes(raw, start, stop).to_string()
+
+fn lower_ascii_slice(raw: Bytes, start: Int, stop: Int) -> Result[String, String] / {} {
+  let mut has_upper = false
+  let mut i = start
+  while i < stop {
+    let c = raw.byte_at(i)
+    if c >= 65 && c <= 90 {
+      has_upper = true
+      break
+    }
+    i = i + 1
+  }
+  if !has_upper {
+    return slice_to_string(raw, start, stop)
+  }
+  let out = Bytes.build { b =>
+    let mut k = start
+    while k < stop {
+      let c = raw.byte_at(k)
+      if c >= 65 && c <= 90 {
+        b.push_byte(c + 32)
+      } else {
+        b.push_byte(c)
+      }
+      k = k + 1
+    }
+  }
+  out.to_string()
+}
+
+fn find_byte(raw: Bytes, from: Int, stop: Int, needle: Int) -> Int / {} {
+  let mut i = from
+  while i < stop {
+    if raw.byte_at(i) == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn str_has_byte(s: String, needle: Int) -> Bool / {} {
+  let raw = s.bytes()
+  find_byte(raw, 0, raw.len, needle) >= 0
+}
+
+fn starts_with_byte(s: String, needle: Int) -> Bool / {} {
+  let raw = s.bytes()
+  raw.len > 0 && raw.byte_at(0) == needle
+}
+
+/* ============================================================================
+ * Percent-Encoding & Query Codec
+ * ============================================================================ */
+
+pub fn percent_encode(s: String) -> String / {} {
+  let raw = s.bytes()
+  let hex = b"0123456789ABCDEF"
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if is_unreserved(c) {
+        b.push_byte(c)
+      } else {
+        b.push_byte(37)
+        b.push_byte(hex.byte_at((c >>> 4) & 0x0f))
+        b.push_byte(hex.byte_at(c & 0x0f))
+      }
+      i = i + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => ""
+  }
+}
+
+fn percent_decode_range(
+  raw: Bytes,
+  start: Int,
+  stop: Int,
+  plus_as_space: Bool
+) -> Result[String, String] / {} {
+  let mut err_opt: Option[String] = .None
+  let out = Bytes.build { b =>
+    let mut i = start
+    while i < stop {
+      let c = raw.byte_at(i)
+      if plus_as_space && c == 43 {
+        b.push_byte(32)
+        i = i + 1
+      } else if c == 37 {
+        if i + 2 >= stop {
+          err_opt = .Some("incomplete percent-encoding")
+          break
+        }
+        let hi = hex_val(raw.byte_at(i + 1))
+        let lo = hex_val(raw.byte_at(i + 2))
+        if hi < 0 || lo < 0 {
+          err_opt = .Some("invalid percent-encoding hex digit")
+          break
+        }
+        b.push_byte(hi * 16 + lo)
+        i = i + 3
+      } else {
+        b.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => .Err(e),
+    .None => out.to_string()
+  }
+}
+
+pub fn percent_decode(s: String) -> Result[String, String] / {} {
+  let raw = s.bytes()
+  percent_decode_range(raw, 0, raw.len, false)
+}
+
+pub fn encode_query(pairs: List[(String, String)]) -> String / {} {
+  if pairs.len == 0 {
+    return ""
+  }
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < pairs.len {
+      if i > 0 {
+        b.push_byte(38)
+      }
+      let p = pairs[i]
+      b.push_string(percent_encode(p.0))
+      b.push_byte(61)
+      b.push_string(percent_encode(p.1))
+      i = i + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => ""
+  }
+}
+
+pub fn decode_query(q: String) -> Result[List[(String, String)], String] / {} {
+  let raw = q.bytes()
+  if raw.len == 0 {
+    return .Ok([])
+  }
+  let mut err_opt: Option[String] = .None
+  let pairs = List[(String, String)].build { out =>
+    let mut pos = 0
+    while pos < raw.len {
+      let amp = find_byte(raw, pos, raw.len, 38)
+      let seg_end = if amp < 0 { raw.len } else { amp }
+      if seg_end > pos {
+        let eq = find_byte(raw, pos, seg_end, 61)
+        if eq < 0 {
+          match percent_decode_range(raw, pos, seg_end, true) {
+            .Ok(k) => out.push((k, "")),
+            .Err(e) => {
+              err_opt = .Some(e)
+              break
+            }
+          }
+        } else {
+          let k = match percent_decode_range(raw, pos, eq, true) {
+            .Ok(v) => v,
+            .Err(e) => {
+              err_opt = .Some(e)
+              break
+            }
+          }
+          let v = match percent_decode_range(raw, eq + 1, seg_end, true) {
+            .Ok(val) => val,
+            .Err(e) => {
+              err_opt = .Some(e)
+              break
+            }
+          }
+          out.push((k, v))
+        }
+      }
+      if amp < 0 {
+        break
+      }
+      pos = amp + 1
+    }
+  }
+  match err_opt {
+    .Some(e) => .Err(e),
+    .None => .Ok(pairs)
+  }
+}
+
+/* ============================================================================
+ * RFC 3986 §5.2.4 remove_dot_segments
+ * ============================================================================ */
+
+pub fn normalize_path(path: String) -> String / {} {
+  let raw = path.bytes()
+  let n = raw.len
+  if n == 0 {
+    return ""
+  }
+  let segs = List[String].build { out =>
+    let mut pos = 0
+    while pos < n {
+      let rem = n - pos
+      // Rule A: remove leading "../" or "./"
+      if rem >= 3 && raw.byte_at(pos) == 46 && raw.byte_at(pos + 1) == 46 && raw.byte_at(pos + 2) == 47 {
+        pos = pos + 3
+        continue
+      }
+      if rem >= 2 && raw.byte_at(pos) == 46 && raw.byte_at(pos + 1) == 47 {
+        pos = pos + 2
+        continue
+      }
+      // Rule B: replace leading "/./" or exact "/." with "/"
+      if rem >= 3 && raw.byte_at(pos) == 47 && raw.byte_at(pos + 1) == 46 && raw.byte_at(pos + 2) == 47 {
+        pos = pos + 2
+        continue
+      }
+      if rem == 2 && raw.byte_at(pos) == 47 && raw.byte_at(pos + 1) == 46 {
+        out.push("/")
+        pos = n
+        continue
+      }
+      // Rule C: replace leading "/../" or exact "/.." with "/" and pop last output segment
+      if rem >= 4 && raw.byte_at(pos) == 47 && raw.byte_at(pos + 1) == 46 &&
+         raw.byte_at(pos + 2) == 46 && raw.byte_at(pos + 3) == 47 {
+        ignore(out.pop())
+        pos = pos + 3
+        continue
+      }
+      if rem == 3 && raw.byte_at(pos) == 47 && raw.byte_at(pos + 1) == 46 && raw.byte_at(pos + 2) == 46 {
+        ignore(out.pop())
+        out.push("/")
+        pos = n
+        continue
+      }
+      // Rule D: remove exact "." or ".."
+      if (rem == 1 && raw.byte_at(pos) == 46) ||
+         (rem == 2 && raw.byte_at(pos) == 46 && raw.byte_at(pos + 1) == 46) {
+        pos = n
+        continue
+      }
+      // Rule E: move first path segment (including optional leading "/") to output
+      let seg_start = pos
+      if raw.byte_at(pos) == 47 {
+        pos = pos + 1
+      }
+      while pos < n && raw.byte_at(pos) != 47 {
+        pos = pos + 1
+      }
+      match slice_to_string(raw, seg_start, pos) {
+        .Ok(seg) => out.push(seg),
+        .Err(_) => unit
+      }
+    }
+  }
+  segs.join("")
+}
+
+/* ============================================================================
+ * RFC 3986 Authority / Host / IPv6 / Port Validation
+ * ============================================================================ */
+
+fn validate_pct_seq(raw: Bytes, start: Int, stop: Int, allow_plain: scoped fn(Int) -> Bool / {}) -> Bool / {} {
+  let mut i = start
+  while i < stop {
+    let c = raw.byte_at(i)
+    if c == 37 {
+      if i + 2 >= stop || !is_hex_digit(raw.byte_at(i + 1)) || !is_hex_digit(raw.byte_at(i + 2)) {
+        return false
+      }
+      i = i + 3
+    } else if allow_plain(c) {
+      i = i + 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn validate_ipv4_range(raw: Bytes, start: Int, stop: Int) -> Bool / {} {
+  let mut pos = start
+  let mut octets = 0
+  while octets < 4 {
+    if pos >= stop {
+      return false
+    }
+    let d_start = pos
+    let mut val = 0
+    while pos < stop && is_digit(raw.byte_at(pos)) {
+      val = val * 10 + (raw.byte_at(pos) - 48)
+      if val > 255 {
+        return false
+      }
+      pos = pos + 1
+    }
+    let d_len = pos - d_start
+    if d_len == 0 || d_len > 3 {
+      return false
+    }
+    if d_len > 1 && raw.byte_at(d_start) == 48 {
+      return false
+    }
+    octets = octets + 1
+    if octets < 4 {
+      if pos >= stop || raw.byte_at(pos) != 46 {
+        return false
+      }
+      pos = pos + 1
+    }
+  }
+  pos == stop
+}
+
+fn validate_ipv6_range(raw: Bytes, start: Int, stop: Int) -> Bool / {} {
+  if start >= stop {
+    return false
+  }
+  // IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+  let first = raw.byte_at(start)
+  if first == 118 || first == 86 {
+    let mut i = start + 1
+    let mut hex_count = 0
+    while i < stop && is_hex_digit(raw.byte_at(i)) {
+      hex_count = hex_count + 1
+      i = i + 1
+    }
+    if hex_count == 0 || i >= stop || raw.byte_at(i) != 46 {
+      return false
+    }
+    i = i + 1
+    if i >= stop {
+      return false
+    }
+    while i < stop {
+      let c = raw.byte_at(i)
+      if !(is_unreserved(c) || is_sub_delim(c) || c == 58) {
+        return false
+      }
+      i = i + 1
+    }
+    return true
+  }
+
+  let mut pos = start
+  let mut groups = 0
+  let mut has_compress = false
+
+  if pos + 1 < stop && raw.byte_at(pos) == 58 && raw.byte_at(pos + 1) == 58 {
+    has_compress = true
+    pos = pos + 2
+    if pos == stop {
+      return true
+    }
+    if raw.byte_at(pos) == 58 {
+      return false
+    }
+  } else if raw.byte_at(pos) == 58 {
+    return false
+  }
+
+  while pos < stop {
+    let seg_start = pos
+    while pos < stop && raw.byte_at(pos) != 58 {
+      pos = pos + 1
+    }
+    let seg_len = pos - seg_start
+    if seg_len == 0 {
+      return false
+    }
+    // Check for embedded IPv4 suffix (only valid as final segment)
+    if find_byte(raw, seg_start, pos, 46) >= 0 {
+      if pos != stop || !validate_ipv4_range(raw, seg_start, pos) {
+        return false
+      }
+      groups = groups + 2
+      break
+    }
+    if seg_len > 4 {
+      return false
+    }
+    let mut k = seg_start
+    while k < pos {
+      if !is_hex_digit(raw.byte_at(k)) {
+        return false
+      }
+      k = k + 1
+    }
+    groups = groups + 1
+    if groups > 8 {
+      return false
+    }
+    if pos == stop {
+      break
+    }
+    // Consume ':'
+    pos = pos + 1
+    if pos == stop {
+      // Trailing single ':' is invalid
+      return false
+    }
+    if raw.byte_at(pos) == 58 {
+      if has_compress {
+        return false
+      }
+      has_compress = true
+      pos = pos + 1
+      if pos < stop && raw.byte_at(pos) == 58 {
+        return false
+      }
+    }
+  }
+
+  if has_compress {
+    groups < 8
+  } else {
+    groups == 8
+  }
+}
+
+fn parse_port_range(raw: Bytes, start: Int, stop: Int) -> Result[Option[Int], String] / {} {
+  if start == stop {
+    return .Ok(.None)
+  }
+  let mut acc = 0
+  let mut i = start
+  while i < stop {
+    let c = raw.byte_at(i)
+    if !is_digit(c) {
+      return .Err("invalid URL port")
+    }
+    acc = acc * 10 + (c - 48)
+    if acc > 65535 {
+      return .Err("URL port out of range 0..65535")
+    }
+    i = i + 1
+  }
+  .Ok(.Some(acc))
+}
+
+fn parse_authority(
+  raw: Bytes,
+  start: Int,
+  stop: Int
+) -> Result[(Option[String], String, Option[Int]), String] / {} {
+  let at_pos = find_byte(raw, start, stop, 64)
+  let mut host_start = start
+  let userinfo: Option[String] = if at_pos >= 0 {
+    // Reject second unencoded '@' inside authority
+    if find_byte(raw, at_pos + 1, stop, 64) >= 0 {
+      return .Err("invalid '@' in URL authority")
+    }
+    if !validate_pct_seq(raw, start, at_pos, is_userinfo_plain) {
+      return .Err("invalid URL userinfo")
+    }
+    let ui = slice_to_string(raw, start, at_pos)?
+    host_start = at_pos + 1
+    .Some(ui)
+  } else {
+    .None
+  }
+
+  if host_start == stop {
+    match userinfo {
+      .Some(_) => return .Err("URL authority has userinfo without host"),
+      .None => return .Ok((.None, "", .None))
+    }
+  }
+
+  if raw.byte_at(host_start) == 91 {
+    // Bracketed IP-literal: "[" ( IPv6address / IPvFuture ) "]"
+    let close = find_byte(raw, host_start + 1, stop, 93)
+    if close < 0 {
+      return .Err("unclosed '[' in IPv6 host")
+    }
+    if !validate_ipv6_range(raw, host_start + 1, close) {
+      return .Err("invalid IPv6 literal in URL host")
+    }
+    let host = lower_ascii_slice(raw, host_start, close + 1)?
+    let after = close + 1
+    let port: Option[Int] = if after == stop {
+      .None
+    } else if raw.byte_at(after) == 58 {
+      parse_port_range(raw, after + 1, stop)?
+    } else {
+      return .Err("unexpected characters after IPv6 literal")
+    }
+    return .Ok((userinfo, host, port))
+  }
+
+  // Regular host (reg-name / IPv4) with optional ":port"
+  let colon = find_byte(raw, host_start, stop, 58)
+  let host_end = if colon < 0 { stop } else { colon }
+  if host_end == host_start {
+    return .Err("empty host before port")
+  }
+  if !validate_pct_seq(raw, host_start, host_end, is_reg_name_plain) {
+    return .Err("invalid characters in URL host")
+  }
+  let host = lower_ascii_slice(raw, host_start, host_end)?
+  let port: Option[Int] = if colon < 0 {
+    .None
+  } else {
+    parse_port_range(raw, colon + 1, stop)?
+  }
+  .Ok((userinfo, host, port))
+}
+
+fn has_illegal_uri_bytes(raw: Bytes) -> Bool / {} {
+  let mut i = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    // RFC 3986 forbids CTLs (0x00..0x1F, 0x7F), space (0x20), and non-ASCII bytes.
+    if c <= 32 || c >= 127 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/* ============================================================================
+ * Url Record & Parser (Strict RFC 3986)
+ * ============================================================================ */
+
+pub record Url(
+  scheme: String,
+  userinfo: Option[String],
+  host: String,
+  port: Option[Int],
+  path: String,
+  query: Option[String],
+  fragment: Option[String]
+) {
+  pub fn to_string(self) -> String / {} {
+    let has_auth = self.host != "" ||
+      (match self.userinfo { .Some(_) => true, .None => false }) ||
+      (match self.port { .Some(_) => true, .None => false }) ||
+      (self.scheme == "file" && starts_with_byte(self.path, 47))
+    let out = Bytes.build { b =>
+      b.push_string(self.scheme)
+      b.push_byte(58)
+      if has_auth {
+        b.push_string("//")
+        match self.userinfo {
+          .Some(ui) => {
+            b.push_string(ui)
+            b.push_byte(64)
+          },
+          .None => unit
+        }
+        if str_has_byte(self.host, 58) && !starts_with_byte(self.host, 91) {
+          b.push_byte(91)
+          b.push_string(self.host)
+          b.push_byte(93)
+        } else {
+          b.push_string(self.host)
+        }
+        match self.port {
+          .Some(p) => {
+            b.push_byte(58)
+            b.push_string(p.to_string())
+          },
+          .None => unit
+        }
+        if self.path != "" && !starts_with_byte(self.path, 47) {
+          b.push_byte(47)
+        }
+      }
+      b.push_string(self.path)
+      match self.query {
+        .Some(q) => {
+          b.push_byte(63)
+          b.push_string(q)
+        },
+        .None => unit
+      }
+      match self.fragment {
+        .Some(f) => {
+          b.push_byte(35)
+          b.push_string(f)
+        },
+        .None => unit
+      }
+    }
+    match out.to_string() {
+      .Ok(t) => t,
+      .Err(_) => ""
+    }
+  }
+
+  pub fn query_pairs(self) -> Result[List[(String, String)], String] / {} =
+    match self.query {
+      .None => .Ok([]),
+      .Some(q) => decode_query(q)
+    }
+
+  pub fn with_query(self, pairs: List[(String, String)]) -> Url / {} {
+    if pairs.len == 0 {
+      return self.copy(query = .None)
+    }
+    self.copy(query = .Some(encode_query(pairs)))
+  }
+
+  pub fn with_fragment(self, frag: Option[String]) -> Url / {} =
+    self.copy(fragment = frag)
+}
+
+pub fn parse(raw: String) -> Result[Url, String] / {} {
+  let bytes = raw.bytes()
+  let n = bytes.len
+  if n == 0 {
+    return .Err("empty URL")
+  }
+  if has_illegal_uri_bytes(bytes) {
+    return .Err("URL contains whitespace, control, or non-ASCII bytes")
+  }
+
+  // 1. Parse and validate scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+  let mut colon = -1
+  let mut i = 0
+  while i < n {
+    let c = bytes.byte_at(i)
+    if c == 58 {
+      colon = i
+      break
+    }
+    if c == 47 || c == 63 || c == 35 {
+      break
+    }
+    i = i + 1
+  }
+  if colon <= 0 {
+    return .Err("missing URL scheme")
+  }
+  if !is_alpha(bytes.byte_at(0)) {
+    return .Err("URL scheme must start with an ASCII letter")
+  }
+  let mut si = 1
+  while si < colon {
+    if !is_scheme_rest(bytes.byte_at(si)) {
+      return .Err("invalid character in URL scheme")
+    }
+    si = si + 1
+  }
+  let scheme = lower_ascii_slice(bytes, 0, colon)?
+
+  // 2. Split #fragment and ?query
+  let rest_start = colon + 1
+  let hash_pos = find_byte(bytes, rest_start, n, 35)
+  let before_frag = if hash_pos < 0 { n } else { hash_pos }
+  let fragment: Option[String] = if hash_pos < 0 {
+    .None
+  } else {
+    .Some(slice_to_string(bytes, hash_pos + 1, n)?)
+  }
+
+  let q_pos = find_byte(bytes, rest_start, before_frag, 63)
+  let hier_end = if q_pos < 0 { before_frag } else { q_pos }
+  let query: Option[String] = if q_pos < 0 {
+    .None
+  } else {
+    .Some(slice_to_string(bytes, q_pos + 1, before_frag)?)
+  }
+
+  // 3. Parse hier-part: "//" authority path-abempty | path
+  let mut userinfo: Option[String] = .None
+  let mut host = ""
+  let mut port: Option[Int] = .None
+  let mut path_start = rest_start
+
+  if rest_start + 1 < hier_end &&
+     bytes.byte_at(rest_start) == 47 && bytes.byte_at(rest_start + 1) == 47 {
+    let auth_start = rest_start + 2
+    let slash = find_byte(bytes, auth_start, hier_end, 47)
+    let auth_end = if slash < 0 { hier_end } else { slash }
+    let (ui, h, p) = parse_authority(bytes, auth_start, auth_end)?
+    userinfo = ui
+    host = h
+    port = p
+    path_start = auth_end
+  }
+
+  let path = slice_to_string(bytes, path_start, hier_end)?
+  .Ok(Url(scheme, userinfo, host, port, path, query, fragment))
+}

@@ -1,0 +1,464 @@
+package keel_compiler version "1.4.0"
+module syntax.comp
+
+import module support.diag
+import module syntax.ast
+
+pub record Clause(
+  pat: ast.Pattern,
+  iter: ast.Expr,
+  cond: Option[ast.Expr],
+  at: diag.Span
+)
+
+record State(
+  source: String,
+  tag: String,
+  line: Int,
+  col: Int,
+  next_id: Int,
+  need_if: Bool,
+  need_compact: Bool,
+  need_flat: Bool,
+  need_flat_opt: Bool
+)
+
+fn sp(st: scoped mut State) -> diag.Span / {} {
+  let id = st.next_id
+  st.next_id = id + 1
+  diag.Span(st.source, id, id, st.line, st.col)
+}
+
+fn ex(st: scoped mut State, node: ast.ExprNode) -> ast.Expr / {} =
+  ast.Expr(node, sp(st))
+
+fn var_ex(st: scoped mut State, name: String) -> ast.Expr / {} =
+  ex(st, .EVar(name))
+
+fn int_ex(st: scoped mut State, n: Int) -> ast.Expr / {} =
+  ex(st, .ELit(.LInt(n)))
+
+fn unit_ex(st: scoped mut State) -> ast.Expr / {} =
+  ex(st, .ELit(.LUnit))
+
+fn named_ty(st: scoped mut State, name: String, args: List[ast.Typ]) -> ast.Typ / {} =
+  .TNamed([name], args, sp(st))
+
+fn call_ex(st: scoped mut State, callee: ast.Expr, args: List[ast.Expr]) -> ast.Expr / {} {
+  let arg_list = List[ast.Arg].build { out =>
+    let mut i = 0
+    while i < args.len {
+      out.push(.ArgExpr(args[i]))
+      i = i + 1
+    }
+  }
+  ex(st, .ECall(callee, [], arg_list))
+}
+
+fn method_call(st: scoped mut State, recv: ast.Expr, name: String, args: List[ast.Expr]) -> ast.Expr / {} {
+  let fld = ex(st, .EField(recv, name))
+  call_ex(st, fld, args)
+}
+
+fn let_stmt(st: scoped mut State, mutable: Bool, name: String, init: ast.Expr) -> ast.Stmt / {} {
+  let pat = ast.Pattern(.PatVar(name), sp(st))
+  .SLet(mutable, pat, .None, init, sp(st))
+}
+
+fn let_pat_stmt(st: scoped mut State, pat: ast.Pattern, init: ast.Expr) -> ast.Stmt / {} =
+  .SLet(false, pat, .None, init, sp(st))
+
+fn incr_stmt(st: scoped mut State, name: String) -> ast.Stmt / {} {
+  let lhs = var_ex(st, name)
+  let cur = var_ex(st, name)
+  let one = int_ex(st, 1)
+  let rhs = ex(st, .EBinary("+", cur, one))
+  let asgn = ex(st, .EAssign(lhs, rhs))
+  .SExpr(asgn)
+}
+
+fn container_build(st: scoped mut State, container: String, targs: List[ast.Typ],
+                   out_name: String, body: List[ast.Stmt]) -> ast.Expr / {} {
+  let cvar = var_ex(st, container)
+  let base = ex(st, .ECall(cvar, targs, []))
+  let build_fn = ex(st, .EField(base, "build"))
+  let out_sp = sp(st)
+  let blk = ex(st, .EBlock(body))
+  let lam = ex(st, .ELambda([(out_name, out_sp)], blk))
+  call_ex(st, build_fn, [lam])
+}
+
+fn range_list(st: scoped mut State, lo: ast.Expr, hi: ast.Expr, inclusive: Bool, idx: Int) -> ast.Expr / {} {
+  let tag = st.tag
+  let out_name = "__cr_${tag}_${idx}"
+  let i_name = "__ci_${tag}_${idx}"
+  let end_name = "__ce_${tag}_${idx}"
+  let cmp = if inclusive { "<=" } else { "<" }
+  let iv1 = var_ex(st, i_name)
+  let ev1 = var_ex(st, end_name)
+  let cond = ex(st, .EBinary(cmp, iv1, ev1))
+  let ov1 = var_ex(st, out_name)
+  let iv2 = var_ex(st, i_name)
+  let push_ex = method_call(st, ov1, "push", [iv2])
+  let inc = incr_stmt(st, i_name)
+  let loop_body = ex(st, .EBlock([.SExpr(push_ex), inc]))
+  let wh = ex(st, .EWhile(cond, loop_body))
+  let s1 = let_stmt(st, true, i_name, lo)
+  let s2 = let_stmt(st, false, end_name, hi)
+  let int_t = named_ty(st, "Int", [])
+  container_build(st, "List", [int_t], out_name, [s1, s2, .SExpr(wh)])
+}
+
+fn map_clause(st: scoped mut State, c: Clause, idx: Int, body: ast.Expr) -> ast.Expr / {} {
+  let tag = st.tag
+  let elem_name = "__cel_${tag}_${idx}"
+  match c.iter.node {
+    .EBinary(op, lo, hi) if op == "..<" || op == ".." => {
+      let xs = range_list(st, lo, hi, op == "..", idx)
+      let ev = var_ex(st, elem_name)
+      let bind = let_pat_stmt(st, c.pat, ev)
+      let lam_body = ex(st, .EBlock([bind, .SExpr(body)]))
+      let p_sp = sp(st)
+      let lam = ex(st, .ELambda([(elem_name, p_sp)], lam_body))
+      method_call(st, xs, "map", [lam])
+    },
+    _ => {
+      let src_name = "__csrc_${tag}_${idx}"
+      let sv1 = var_ex(st, src_name)
+      let len_ex = ex(st, .EField(sv1, "len"))
+      let zero = int_ex(st, 0)
+      let indices = range_list(st, zero, len_ex, false, idx)
+      let sv2 = var_ex(st, src_name)
+      let ev = var_ex(st, elem_name)
+      let indexed = ex(st, .EIndex(sv2, ev))
+      let bind = let_pat_stmt(st, c.pat, indexed)
+      let lam_body = ex(st, .EBlock([bind, .SExpr(body)]))
+      let p_sp = sp(st)
+      let lam = ex(st, .ELambda([(elem_name, p_sp)], lam_body))
+      let mapped = method_call(st, indices, "map", [lam])
+      let bind_src = let_stmt(st, false, src_name, c.iter)
+      ex(st, .EBlock([bind_src, .SExpr(mapped)]))
+    }
+  }
+}
+
+fn if_name(tag: String) -> String / {} = "__comp_if_${tag}"
+fn compact_name(tag: String) -> String / {} = "__comp_compact_${tag}"
+fn flat_name(tag: String) -> String / {} = "__comp_flat_${tag}"
+fn flat_opt_name(tag: String) -> String / {} = "__comp_flat_opt_${tag}"
+fn map_name(tag: String) -> String / {} = "__comp_map_${tag}"
+
+fn wrap_if(st: scoped mut State, cond: ast.Expr, thunk_body: ast.Expr) -> ast.Expr / {} {
+  st.need_if = true
+  let name = if_name(st.tag)
+  let thunk = ex(st, .ELambda([], thunk_body))
+  let fn_var = var_ex(st, name)
+  call_ex(st, fn_var, [cond, thunk])
+}
+
+fn lower_clauses(st: scoped mut State, clauses: List[Clause], idx: Int, leaf: ast.Expr) -> ast.Expr / {} {
+  let c = clauses[idx]
+  let is_last = idx + 1 == clauses.len
+  let tag = st.tag
+  if is_last {
+    match c.cond {
+      .None => map_clause(st, c, idx, leaf),
+      .Some(cond) => {
+        st.need_compact = true
+        let guarded = wrap_if(st, cond, leaf)
+        let mapped = map_clause(st, c, idx, guarded)
+        let fn_var = var_ex(st, compact_name(tag))
+        call_ex(st, fn_var, [mapped])
+      }
+    }
+  } else {
+    let inner = lower_clauses(st, clauses, idx + 1, leaf)
+    match c.cond {
+      .None => {
+        st.need_flat = true
+        let mapped = map_clause(st, c, idx, inner)
+        let fn_var = var_ex(st, flat_name(tag))
+        call_ex(st, fn_var, [mapped])
+      },
+      .Some(cond) => {
+        st.need_flat_opt = true
+        let guarded = wrap_if(st, cond, inner)
+        let mapped = map_clause(st, c, idx, guarded)
+        let fn_var = var_ex(st, flat_opt_name(tag))
+        call_ex(st, fn_var, [mapped])
+      }
+    }
+  }
+}
+
+fn make_if_helper(st: scoped mut State) -> ast.Stmt / {} {
+  let tag = st.tag
+  let t_name = "__CT${tag}"
+  let e_name = "__CE${tag}"
+  let fn_name = if_name(tag)
+  let t_var = named_ty(st, t_name, [])
+  let e_sp = sp(st)
+  let f_ty = ast.ParamTyp.PTScopedFn([], t_var, .Some([.EffVar(e_name)]), [(e_name, e_sp)], sp(st))
+  let t_ret = named_ty(st, t_name, [])
+  let ret_ty = named_ty(st, "Option", [t_ret])
+  let sig_e_sp = sp(st)
+  let bool_ty = named_ty(st, "Bool", [])
+  let fn_sp = sp(st)
+  let tp1 = ast.TypeParam(t_name, .BoundAny, sp(st))
+  let tp2 = ast.TypeParam(e_name, .BoundEffect, sp(st))
+  let p1 = ast.Param.PVal("__c", .PTValue(bool_ty), sp(st))
+  let p2 = ast.Param.PVal("__f", f_ty, sp(st))
+  let sig_sp = sp(st)
+  let sig = ast.FnSig(.Internal, false, fn_name, fn_sp, [tp1, tp2], false, [p1, p2],
+                      .Some(ret_ty), [], .Some([.EffVar(e_name)]), [(e_name, sig_e_sp)], sig_sp)
+  let fvar = var_ex(st, "__f")
+  let call_f = call_ex(st, fvar, [])
+  let some_ex = ex(st, .EVariant([], "Some", .Some([call_f])))
+  let some_br = ex(st, .EBlock([.SExpr(some_ex)]))
+  let none_ex = ex(st, .EVariant([], "None", .None))
+  let none_br = ex(st, .EBlock([.SExpr(none_ex)]))
+  let cvar = var_ex(st, "__c")
+  let if_ex = ex(st, .EIf(cvar, some_br, .Some(none_br)))
+  let body = ex(st, .EBlock([.SExpr(if_ex)]))
+  .SLocalFn(ast.FnDecl(sig, body, sp(st)))
+}
+
+fn push_loop(st: scoped mut State, list_name: String, out_name: String, idx_name: String) -> List[ast.Stmt] / {} {
+  let iv1 = var_ex(st, idx_name)
+  let lv1 = var_ex(st, list_name)
+  let len_ex = ex(st, .EField(lv1, "len"))
+  let cond = ex(st, .EBinary("<", iv1, len_ex))
+  let lv2 = var_ex(st, list_name)
+  let iv2 = var_ex(st, idx_name)
+  let item = ex(st, .EIndex(lv2, iv2))
+  let ov = var_ex(st, out_name)
+  let push_ex = method_call(st, ov, "push", [item])
+  let inc = incr_stmt(st, idx_name)
+  let loop_body = ex(st, .EBlock([.SExpr(push_ex), inc]))
+  let zero = int_ex(st, 0)
+  let init = let_stmt(st, true, idx_name, zero)
+  let wh = ex(st, .EWhile(cond, loop_body))
+  [init, .SExpr(wh)]
+}
+
+fn make_compact_helper(st: scoped mut State) -> ast.Stmt / {} {
+  let tag = st.tag
+  let t_name = "__CT${tag}"
+  let fn_name = compact_name(tag)
+  let t1 = named_ty(st, t_name, [])
+  let opt_t = named_ty(st, "Option", [t1])
+  let param_ty = named_ty(st, "List", [opt_t])
+  let t2 = named_ty(st, t_name, [])
+  let ret_ty = named_ty(st, "List", [t2])
+  let fn_sp = sp(st)
+  let tp = ast.TypeParam(t_name, .BoundAny, sp(st))
+  let p1 = ast.Param.PVal("__cs", .PTValue(param_ty), sp(st))
+  let sig = ast.FnSig(.Internal, false, fn_name, fn_sp, [tp], false, [p1],
+                      .Some(ret_ty), [], .Some([]), [], sp(st))
+  let iv1 = var_ex(st, "__ci")
+  let csv1 = var_ex(st, "__cs")
+  let len_ex = ex(st, .EField(csv1, "len"))
+  let cond = ex(st, .EBinary("<", iv1, len_ex))
+  let csv2 = var_ex(st, "__cs")
+  let iv2 = var_ex(st, "__ci")
+  let scrut = ex(st, .EIndex(csv2, iv2))
+  let cv_pat = ast.Pattern(.PatVar("__cv"), sp(st))
+  let some_pat = ast.Pattern(.PatCtor([], "Some", [cv_pat]), sp(st))
+  let cov = var_ex(st, "__co")
+  let cvv = var_ex(st, "__cv")
+  let push_ex = method_call(st, cov, "push", [cvv])
+  let some_arm = ast.MatchArm(some_pat, .None, push_ex, sp(st))
+  let none_pat = ast.Pattern(.PatCtor([], "None", []), sp(st))
+  let u_ex = unit_ex(st)
+  let none_arm = ast.MatchArm(none_pat, .None, u_ex, sp(st))
+  let m_ex = ex(st, .EMatch(scrut, [some_arm, none_arm]))
+  let inc = incr_stmt(st, "__ci")
+  let loop_body = ex(st, .EBlock([.SExpr(m_ex), inc]))
+  let zero = int_ex(st, 0)
+  let init = let_stmt(st, true, "__ci", zero)
+  let wh = ex(st, .EWhile(cond, loop_body))
+  let t3 = named_ty(st, t_name, [])
+  let build = container_build(st, "List", [t3], "__co", [init, .SExpr(wh)])
+  let fn_body = ex(st, .EBlock([.SExpr(build)]))
+  .SLocalFn(ast.FnDecl(sig, fn_body, sp(st)))
+}
+
+fn make_flat_helper(st: scoped mut State) -> ast.Stmt / {} {
+  let tag = st.tag
+  let t_name = "__CT${tag}"
+  let fn_name = flat_name(tag)
+  let t1 = named_ty(st, t_name, [])
+  let inner_t = named_ty(st, "List", [t1])
+  let param_ty = named_ty(st, "List", [inner_t])
+  let t2 = named_ty(st, t_name, [])
+  let ret_ty = named_ty(st, "List", [t2])
+  let fn_sp = sp(st)
+  let tp = ast.TypeParam(t_name, .BoundAny, sp(st))
+  let p1 = ast.Param.PVal("__cs", .PTValue(param_ty), sp(st))
+  let sig = ast.FnSig(.Internal, false, fn_name, fn_sp, [tp], false, [p1],
+                      .Some(ret_ty), [], .Some([]), [], sp(st))
+  let iv1 = var_ex(st, "__ci")
+  let csv1 = var_ex(st, "__cs")
+  let len_ex = ex(st, .EField(csv1, "len"))
+  let cond = ex(st, .EBinary("<", iv1, len_ex))
+  let csv2 = var_ex(st, "__cs")
+  let iv2 = var_ex(st, "__ci")
+  let sub_ex = ex(st, .EIndex(csv2, iv2))
+  let sub_let = let_stmt(st, false, "__sub", sub_ex)
+  let inner_stmts = push_loop(st, "__sub", "__co", "__cj")
+  let inc = incr_stmt(st, "__ci")
+  let body_stmts = List[ast.Stmt].build { out =>
+    out.push(sub_let)
+    let mut k = 0
+    while k < inner_stmts.len { out.push(inner_stmts[k]); k = k + 1 }
+    out.push(inc)
+  }
+  let loop_body = ex(st, .EBlock(body_stmts))
+  let zero = int_ex(st, 0)
+  let init = let_stmt(st, true, "__ci", zero)
+  let wh = ex(st, .EWhile(cond, loop_body))
+  let t3 = named_ty(st, t_name, [])
+  let build = container_build(st, "List", [t3], "__co", [init, .SExpr(wh)])
+  let fn_body = ex(st, .EBlock([.SExpr(build)]))
+  .SLocalFn(ast.FnDecl(sig, fn_body, sp(st)))
+}
+
+fn make_flat_opt_helper(st: scoped mut State) -> ast.Stmt / {} {
+  let tag = st.tag
+  let t_name = "__CT${tag}"
+  let fn_name = flat_opt_name(tag)
+  let t1 = named_ty(st, t_name, [])
+  let inner_list = named_ty(st, "List", [t1])
+  let opt_inner = named_ty(st, "Option", [inner_list])
+  let param_ty = named_ty(st, "List", [opt_inner])
+  let t2 = named_ty(st, t_name, [])
+  let ret_ty = named_ty(st, "List", [t2])
+  let fn_sp = sp(st)
+  let tp = ast.TypeParam(t_name, .BoundAny, sp(st))
+  let p1 = ast.Param.PVal("__cs", .PTValue(param_ty), sp(st))
+  let sig = ast.FnSig(.Internal, false, fn_name, fn_sp, [tp], false, [p1],
+                      .Some(ret_ty), [], .Some([]), [], sp(st))
+  let iv1 = var_ex(st, "__ci")
+  let csv1 = var_ex(st, "__cs")
+  let len_ex = ex(st, .EField(csv1, "len"))
+  let cond = ex(st, .EBinary("<", iv1, len_ex))
+  let csv2 = var_ex(st, "__cs")
+  let iv2 = var_ex(st, "__ci")
+  let scrut = ex(st, .EIndex(csv2, iv2))
+  let sub_pat = ast.Pattern(.PatVar("__sub"), sp(st))
+  let some_pat = ast.Pattern(.PatCtor([], "Some", [sub_pat]), sp(st))
+  let inner_stmts = push_loop(st, "__sub", "__co", "__cj")
+  let some_body = ex(st, .EBlock(inner_stmts))
+  let some_arm = ast.MatchArm(some_pat, .None, some_body, sp(st))
+  let none_pat = ast.Pattern(.PatCtor([], "None", []), sp(st))
+  let u_ex = unit_ex(st)
+  let none_arm = ast.MatchArm(none_pat, .None, u_ex, sp(st))
+  let m_ex = ex(st, .EMatch(scrut, [some_arm, none_arm]))
+  let inc = incr_stmt(st, "__ci")
+  let loop_body = ex(st, .EBlock([.SExpr(m_ex), inc]))
+  let zero = int_ex(st, 0)
+  let init = let_stmt(st, true, "__ci", zero)
+  let wh = ex(st, .EWhile(cond, loop_body))
+  let t3 = named_ty(st, t_name, [])
+  let build = container_build(st, "List", [t3], "__co", [init, .SExpr(wh)])
+  let fn_body = ex(st, .EBlock([.SExpr(build)]))
+  .SLocalFn(ast.FnDecl(sig, fn_body, sp(st)))
+}
+
+fn make_map_helper(st: scoped mut State) -> ast.Stmt / {} {
+  let tag = st.tag
+  let k_name = "__CK${tag}"
+  let v_name = "__CV${tag}"
+  let fn_name = map_name(tag)
+  let kt1 = named_ty(st, k_name, [])
+  let vt1 = named_ty(st, v_name, [])
+  let pair_ty = ast.Typ.TTuple([kt1, vt1], sp(st))
+  let param_ty = named_ty(st, "List", [pair_ty])
+  let kt2 = named_ty(st, k_name, [])
+  let vt2 = named_ty(st, v_name, [])
+  let ret_ty = named_ty(st, "Map", [kt2, vt2])
+  let fn_sp = sp(st)
+  let tp1 = ast.TypeParam(k_name, .BoundAny, sp(st))
+  let tp2 = ast.TypeParam(v_name, .BoundAny, sp(st))
+  let p1 = ast.Param.PVal("__cs", .PTValue(param_ty), sp(st))
+  let sig = ast.FnSig(.Internal, false, fn_name, fn_sp, [tp1, tp2], false, [p1],
+                      .Some(ret_ty), [], .Some([]), [], sp(st))
+  let iv1 = var_ex(st, "__ci")
+  let csv1 = var_ex(st, "__cs")
+  let len_ex = ex(st, .EField(csv1, "len"))
+  let cond = ex(st, .EBinary("<", iv1, len_ex))
+  let csv2 = var_ex(st, "__cs")
+  let iv2 = var_ex(st, "__ci")
+  let elem = ex(st, .EIndex(csv2, iv2))
+  let cv_let = let_stmt(st, false, "__cv", elem)
+  let cv0 = var_ex(st, "__cv")
+  let k_ex = ex(st, .ETupleProj(cv0, 0))
+  let cv1 = var_ex(st, "__cv")
+  let v_ex = ex(st, .ETupleProj(cv1, 1))
+  let cov = var_ex(st, "__co")
+  let ins = method_call(st, cov, "insert", [k_ex, v_ex])
+  let ign_fn = var_ex(st, "ignore")
+  let ign = call_ex(st, ign_fn, [ins])
+  let inc = incr_stmt(st, "__ci")
+  let loop_body = ex(st, .EBlock([cv_let, .SExpr(ign), inc]))
+  let zero = int_ex(st, 0)
+  let init = let_stmt(st, true, "__ci", zero)
+  let wh = ex(st, .EWhile(cond, loop_body))
+  let kt3 = named_ty(st, k_name, [])
+  let vt3 = named_ty(st, v_name, [])
+  let build = container_build(st, "Map", [kt3, vt3], "__co", [init, .SExpr(wh)])
+  let fn_body = ex(st, .EBlock([.SExpr(build)]))
+  .SLocalFn(ast.FnDecl(sig, fn_body, sp(st)))
+}
+
+fn finish(st: scoped mut State, result: ast.Expr, add_map: Bool, outer: diag.Span) -> ast.Expr / {} {
+  let tag = st.tag
+  let final_expr = if add_map {
+    let mvar = var_ex(st, map_name(tag))
+    call_ex(st, mvar, [result])
+  } else { result }
+  if !st.need_if && !st.need_compact && !st.need_flat && !st.need_flat_opt && !add_map {
+    return ast.Expr(final_expr.node, outer)
+  }
+  let mut stmts: List[ast.Stmt] = []
+  if st.need_if { stmts = [make_if_helper(st)] }
+  let compact_opt: Option[ast.Stmt] = if st.need_compact { .Some(make_compact_helper(st)) } else { .None }
+  let flat_opt: Option[ast.Stmt] = if st.need_flat { .Some(make_flat_helper(st)) } else { .None }
+  let flat_opt_opt: Option[ast.Stmt] = if st.need_flat_opt { .Some(make_flat_opt_helper(st)) } else { .None }
+  let map_opt: Option[ast.Stmt] = if add_map { .Some(make_map_helper(st)) } else { .None }
+  let all = List[ast.Stmt].build { out =>
+    if stmts.len > 0 { out.push(stmts[0]) }
+    match compact_opt { .Some(s) => out.push(s), .None => unit }
+    match flat_opt { .Some(s) => out.push(s), .None => unit }
+    match flat_opt_opt { .Some(s) => out.push(s), .None => unit }
+    match map_opt { .Some(s) => out.push(s), .None => unit }
+    out.push(.SExpr(final_expr))
+  }
+  ast.Expr(.EBlock(all), outer)
+}
+
+fn run_build(outer: diag.Span, build: scoped fn(scoped mut State) -> ast.Expr / {}) -> ast.Expr / {} {
+  let tag = outer.start.to_string()
+  let src = "<comp:${outer.source}:${tag}>"
+  let mut result: Option[ast.Expr] = .None
+  ignore(State.build(State(src, tag, outer.line, outer.col, 1, false, false, false, false)) { st =>
+    result = .Some(build(st))
+  })
+  match result {
+    .Some(e) => e,
+    .None => panic("comp state builder did not run")
+  }
+}
+
+pub fn desugar_list(body: ast.Expr, clauses: List[Clause], outer: diag.Span) -> ast.Expr / {} =
+  run_build(outer, st => {
+    let lowered = lower_clauses(st, clauses, 0, body)
+    finish(st, lowered, false, outer)
+  })
+
+pub fn desugar_map(key: ast.Expr, val: ast.Expr, clauses: List[Clause], outer: diag.Span) -> ast.Expr / {} =
+  run_build(outer, st => {
+    let pair = ex(st, .ETuple([key, val]))
+    let lowered = lower_clauses(st, clauses, 0, pair)
+    finish(st, lowered, true, outer)
+  })
