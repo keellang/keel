@@ -3080,6 +3080,108 @@ static void test_abi_v2_inline_nursery_and_unboxed_arrays(void) {
     keel_rt_destroy(rt_list);
 }
 
+static int32_t fn_w10_scoped_closure(KeelRt *rt, KeelFrame *frame) {
+    KeelObjString *s_cap = keel_alloc_string(rt, "scoped-cap", 10);
+    frame->hdr.slots[0] = keel_val_obj(&s_cap->hdr);
+    CHECK(keel_rt_builder_new(rt, frame, 1, KEEL_LAYOUT_LIST, 0, 0) == KEEL_OK, "builder cap");
+    uint64_t young_before = rt->gc_stats.young_allocs;
+    uint64_t arena_before = rt->gc_stats.stack_arena_allocs;
+    int32_t caps[2] = { 0, 1 };
+    CHECK(keel_fast_closure_make_scoped(rt, frame, 2, 0, caps, 2) == KEEL_OK, "closure_make_scoped");
+    KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[2]);
+    CHECK(cl && cl->hdr.kind == KEEL_OBJ_CLOSURE && cl->len == 2, "scoped closure header");
+    CHECK(keel_stack_arena_contains(rt, cl), "scoped closure allocated in stack arena");
+    CHECK(rt->gc_stats.young_allocs == young_before &&
+          rt->gc_stats.stack_arena_allocs == arena_before + 1,
+          "scoped closure does zero young allocations");
+    /* Minor GC must trace & forward captured young string inside the stack-arena closure. */
+    frame->hdr.slots[0] = keel_val_unit();
+    keel_gc_minor(rt);
+    KeelObjClosure *cl_after = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[2]);
+    CHECK(cl_after == cl && keel_stack_arena_contains(rt, cl_after), "stack-arena closure never moves");
+    KeelObjString *s_after = (KeelObjString *)keel_val_as_obj(cl_after->captures[0]);
+    CHECK(s_after && s_after->hdr.kind == KEEL_OBJ_STRING && (s_after->hdr.flags & KEEL_GC_OLD) &&
+          s_after->len == 10 && memcmp(s_after->data, "scoped-cap", 10) == 0,
+          "captured young string forwarded through stack-arena closure root walk");
+    /* Compaction preserves live closure & its arena builder, then reclaims once dead. */
+    size_t used_live = rt->stack_arena_used;
+    keel_gc_compact_top_frame_arena(rt);
+    CHECK(rt->stack_arena_used == used_live, "compaction preserves live scoped closure + builder");
+    frame->hdr.slots[1] = keel_val_unit();
+    frame->hdr.slots[2] = keel_val_unit();
+    keel_gc_compact_top_frame_arena(rt);
+    CHECK(rt->stack_arena_used == frame->arena_mark, "compaction reclaims dead scoped closure + builder");
+    frame->hdr.result = keel_val_int(1);
+    return KEEL_STEP_DONE;
+}
+
+static void test_w10_arena_policy_and_scoped_closures(void) {
+    /* 1. Scoped closure stack-arena allocation (INV-062 Phase 1b) */
+    static const KeelFnDesc fns[] = {
+        { "main", fn_w10_scoped_closure, 0, NULL, 8, 0 }
+    };
+    static const KeelModule mod = {
+        KEEL_NATIVE_ABI_VERSION, 0, NULL, 0, NULL, 0, NULL, 1, fns
+    };
+    KeelRt *rt = keel_rt_create(&mod, 512, true);
+    KeelVal val = keel_val_unit();
+    KeelObjFailure *fail = NULL;
+    CHECK(keel_rt_run_entry(rt, "main", &val, &fail) && val.payload == 1,
+          "scoped closure stack-arena suite succeeded");
+    CHECK(rt->stack_arena_used == 0, "task exit rewinds scoped closure arena");
+    keel_rt_destroy(rt);
+
+    /* 2. Policy-based monotonic bump-chunk heap arena (KEEL_GC_POLICY=arena) */
+    KeelRt *art = keel_rt_create(&mod, 512, true);
+    if (!art->gc_stress_enabled) {
+        free(art->nursery_base);
+        art->nursery_cap = 4096u;
+        art->nursery_base = (uint8_t *)malloc(art->nursery_cap);
+        CHECK(art->nursery_base != NULL, "small arena nursery");
+        art->hdr.nursery_cur = art->nursery_base;
+        keel_rt_sync_nursery_limit(art);
+        art->gc_policy_arena = true;
+        art->arena_total_bytes = art->nursery_cap;
+        art->arena_max_bytes = 0;
+
+        KeelObjString *first = keel_alloc_string(art, "first-chunk", 11);
+        size_t r_first = keel_gc_root_push(art, keel_val_obj(&first->hdr));
+        /* Allocate > 32 KB across multiple retired chunks without triggering minor GC. */
+        for (int i = 0; i < 400; i++) {
+            KeelObjString *tmp = keel_alloc_string(art, "0123456789abcdef0123456789abcdef", 32);
+            CHECK(tmp != NULL, "arena alloc");
+        }
+        CHECK(art->gc_stats.minor_gcs == 0 && art->gc_stats.major_gcs == 0,
+              "arena policy runs zero minor/major GCs while growing chunks");
+        CHECK(art->gc_stats.arena_chunks_allocated >= 2 && art->arena_chunks != NULL,
+              "arena policy retired and grew multiple chunks");
+        KeelObjString *first_now = (KeelObjString *)keel_val_as_obj(art->temp_roots[r_first]);
+        CHECK(first_now == first && first_now->len == 11 &&
+              memcmp(first_now->data, "first-chunk", 11) == 0,
+              "object in retired chunk remains intact without moving");
+        /* Explicit minor GC (e.g. par.map quiescence) evacuates live objects and frees retired chunks. */
+        keel_gc_minor(art);
+        CHECK(art->arena_chunks == NULL && art->arena_chunk_count == 0,
+              "minor GC frees retired arena chunks after evacuating live objects");
+        KeelObjString *first_prom = (KeelObjString *)keel_val_as_obj(art->temp_roots[r_first]);
+        CHECK(first_prom && (first_prom->hdr.flags & KEEL_GC_OLD) &&
+              first_prom->len == 11 && memcmp(first_prom->data, "first-chunk", 11) == 0,
+              "live object from retired chunk promoted cleanly on minor GC");
+        keel_gc_root_pop(art, r_first);
+
+        /* Soft cap KEEL_GC_ARENA_MAX_BYTES triggers clean GC fallback instead of exceeding cap. */
+        art->arena_max_bytes = art->nursery_cap;
+        uint64_t m_before = art->gc_stats.minor_gcs;
+        for (int i = 0; i < 2000; i++) {
+            KeelObjString *tmp = keel_alloc_string(art, "cap-fallback-test-string-payload", 32);
+            CHECK(tmp != NULL, "capped arena alloc");
+        }
+        CHECK(art->gc_stats.minor_gcs > m_before,
+              "arena soft cap falls back cleanly to minor GC");
+    }
+    keel_rt_destroy(art);
+}
+
 int main(int argc, char **argv) {
     /* If invoked with --cli-test, exercise keel_rt_main directly with remaining flags */
     if (argc >= 2 && strcmp(argv[1], "--cli-test") == 0) {
@@ -3113,6 +3215,7 @@ int main(int argc, char **argv) {
     test_fip_reuse_gc_torture();
     test_disentangled_par_multicore();
     test_abi_v2_inline_nursery_and_unboxed_arrays();
+    test_w10_arena_policy_and_scoped_closures();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;

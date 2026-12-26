@@ -4,6 +4,7 @@
 #define KEEL_STRESS_NURSERY_BYTES  (256u * 1024u)
 #define KEEL_DEFAULT_MAJOR_BYTES   (64u * 1024u * 1024u)
 #define KEEL_DEFAULT_STACK_ARENA_BYTES (256u * 1024u)
+#define KEEL_ARENA_MAX_CHUNK_BYTES     (64u * 1024u * 1024u)
 #define KEEL_LARGE_OBJ_BYTES       (256u * 1024u)
 #define KEEL_MIN_HEAP_BYTES        1024u
 
@@ -90,6 +91,19 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
 
     rt->major_min_threshold = parse_env_size("KEEL_GC_MAJOR_BYTES", KEEL_DEFAULT_MAJOR_BYTES);
     rt->major_threshold = rt->major_min_threshold;
+
+    /* Policy-based heap arena (KEEL_GC_POLICY=arena, optional KEEL_GC_ARENA_MAX_BYTES).
+     * KEEL_GC_STRESS=1 always forces generational GC to exercise moving-GC invariants. */
+    rt->arena_total_bytes = rt->nursery_cap;
+    rt->gc_stats.arena_bytes_reserved = rt->nursery_cap;
+    const char *gc_policy = getenv("KEEL_GC_POLICY");
+    if (!rt->gc_stress_enabled && gc_policy && strcmp(gc_policy, "arena") == 0) {
+        rt->gc_policy_arena = true;
+        const char *arena_max_env = getenv("KEEL_GC_ARENA_MAX_BYTES");
+        if (arena_max_env && arena_max_env[0] != '\0' && strcmp(arena_max_env, "0") != 0) {
+            rt->arena_max_bytes = parse_env_size("KEEL_GC_ARENA_MAX_BYTES", 0);
+        }
+    }
 
     /* INV-062: KEEL_GC_STACK_ARENA=0 disables the scoped stack arena (A/B runs). */
     rt->stack_arena_epoch = 1;
@@ -333,6 +347,62 @@ static void free_old_obj(KeelRt *rt, KeelObjHdr *obj) {
     free(obj);
 }
 
+static void arena_free_retired_chunks(KeelRt *rt) {
+    if (!rt) return;
+    KeelArenaChunk *c = rt->arena_chunks;
+    while (c) {
+        KeelArenaChunk *next = c->next;
+        free(c->base);
+        free(c);
+        c = next;
+    }
+    rt->arena_chunks = NULL;
+    rt->arena_chunk_count = 0;
+    rt->arena_total_bytes = rt->nursery_cap;
+}
+
+bool keel_gc_arena_grow(KeelRt *rt, size_t min_bytes) {
+    if (!rt || !rt->gc_policy_arena || rt->worker_id != 0 || rt->gc_stress_enabled) {
+        return false;
+    }
+    size_t next_cap = rt->nursery_cap;
+    if (next_cap < KEEL_ARENA_MAX_CHUNK_BYTES) {
+        size_t doubled = (next_cap <= SIZE_MAX / 2u) ? (next_cap * 2u) : KEEL_ARENA_MAX_CHUNK_BYTES;
+        next_cap = doubled > KEEL_ARENA_MAX_CHUNK_BYTES ? KEEL_ARENA_MAX_CHUNK_BYTES : doubled;
+    }
+    if (min_bytes > next_cap) {
+        size_t aligned = 0;
+        if (!keel_gc_checked_align8(min_bytes, &aligned)) return false;
+        next_cap = aligned;
+    }
+    if (rt->arena_max_bytes > 0 &&
+        (next_cap > rt->arena_max_bytes || rt->arena_total_bytes > rt->arena_max_bytes - next_cap)) {
+        return false;
+    }
+    KeelArenaChunk *node = (KeelArenaChunk *)malloc(sizeof(KeelArenaChunk));
+    if (!node) return false;
+    uint8_t *next_base = (uint8_t *)malloc(next_cap);
+    if (!next_base) {
+        free(node);
+        return false;
+    }
+    node->base = rt->nursery_base;
+    node->cap = rt->nursery_cap;
+    node->next = rt->arena_chunks;
+    rt->arena_chunks = node;
+    rt->arena_chunk_count++;
+    rt->nursery_base = next_base;
+    rt->nursery_cap = next_cap;
+    rt->hdr.nursery_cur = next_base;
+    keel_rt_sync_nursery_limit(rt);
+    rt->arena_total_bytes += next_cap;
+    rt->gc_stats.arena_chunks_allocated++;
+    if (rt->arena_total_bytes > rt->gc_stats.arena_bytes_reserved) {
+        rt->gc_stats.arena_bytes_reserved = rt->arena_total_bytes;
+    }
+    return true;
+}
+
 void keel_rt_destroy(KeelRt *rt) {
     if (!rt) return;
     if (rt->prof) {
@@ -375,6 +445,7 @@ void keel_rt_destroy(KeelRt *rt) {
     keel_reactor_destroy(rt);
     free(rt->stdin_buf);
     keel_host_release_locks(rt);
+    arena_free_retired_chunks(rt);
     free(rt->nursery_base);
     free(rt->stack_arena_base);
     free(rt->bb_scratch);
@@ -428,6 +499,12 @@ void keel_gc_print_stats(const KeelRt *rt, FILE *out) {
             rt->gc_stats.stack_arena_bytes,
             rt->gc_stats.stack_arena_fallbacks,
             rt->gc_stats.peak_stack_arena_bytes);
+    if (rt->gc_policy_arena || rt->gc_stats.arena_chunks_allocated > 0) {
+        fprintf(out,
+                " policy=arena arena_chunks=%" PRIu64 " arena_bytes=%" PRIu64,
+                rt->gc_stats.arena_chunks_allocated,
+                rt->gc_stats.arena_bytes_reserved);
+    }
     fputc('\n', out);
 }
 
@@ -1172,6 +1249,10 @@ static void keel_gc_minor_only(KeelRt *rt) {
         KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, keel_rt_nursery_used(rt) };
         keel_gc_core_poison_nursery(&arena, 0xDEu);
     }
+    /* Any retired arena chunks have had all live objects evacuated to old gen. */
+    if (rt->arena_chunks != NULL) {
+        arena_free_retired_chunks(rt);
+    }
     rt->hdr.nursery_cur = rt->nursery_base;
     keel_rt_sync_nursery_limit(rt);
     rt->gc_stats.minor_gcs++;
@@ -1262,7 +1343,15 @@ KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size) {
     size_t sz = 0;
     if (!keel_gc_checked_align8(size, &sz)) abort();
     if (rt->old_bytes >= rt->major_threshold) {
-        keel_gc_major(rt);
+        bool defer_major = rt->gc_policy_arena && rt->worker_id == 0 && !rt->gc_stress_enabled &&
+            (rt->arena_max_bytes == 0 ||
+             (rt->old_bytes <= rt->arena_max_bytes &&
+              rt->arena_total_bytes <= rt->arena_max_bytes - rt->old_bytes));
+        if (defer_major) {
+            rt->major_threshold = (rt->old_bytes <= SIZE_MAX / 2u) ? (rt->old_bytes * 2u) : SIZE_MAX;
+        } else {
+            keel_gc_major(rt);
+        }
     }
     bool from_slab = false;
     KeelObjHdr *obj = old_raw_alloc(rt, sz, &from_slab);
@@ -1353,9 +1442,14 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
         }
     }
     if (sz > rt->nursery_cap - used) {
-        keel_gc_minor(rt);
-        used = 0;
-        maybe_grow_worker_nursery(rt, sz);
+        if (rt->gc_policy_arena && rt->worker_id == 0 && !rt->gc_stress_enabled &&
+            keel_gc_arena_grow(rt, sz)) {
+            used = 0;
+        } else {
+            keel_gc_minor(rt);
+            used = 0;
+            maybe_grow_worker_nursery(rt, sz);
+        }
     }
     KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, used };
     KeelObjHdr *obj = NULL;
