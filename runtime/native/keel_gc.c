@@ -93,6 +93,7 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
 
     /* INV-062: KEEL_GC_STACK_ARENA=0 disables the scoped stack arena (A/B runs). */
     rt->stack_arena_epoch = 1;
+    rt->bb_scratch_owner_arena_off = SIZE_MAX;
     const char *arena_env = getenv("KEEL_GC_STACK_ARENA");
     if (!(arena_env && strcmp(arena_env, "0") == 0)) {
         size_t cap = parse_env_size("KEEL_GC_STACK_ARENA_BYTES", KEEL_DEFAULT_STACK_ARENA_BYTES);
@@ -376,6 +377,11 @@ void keel_rt_destroy(KeelRt *rt) {
     keel_host_release_locks(rt);
     free(rt->nursery_base);
     free(rt->stack_arena_base);
+    free(rt->bb_scratch);
+    rt->bb_scratch = NULL;
+    rt->bb_scratch_cap = 0;
+    rt->bb_scratch_owner = NULL;
+    rt->bb_scratch_owner_arena_off = SIZE_MAX;
     free(rt->remset);
     free(rt->worklist);
     free(rt->temp_roots);
@@ -681,6 +687,12 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
     }
     case KEEL_OBJ_BYTE_BUILDER: {
         KeelObjByteBuilder *o = (KeelObjByteBuilder *)obj;
+        if (o->buf != NULL && o->buf == trace->rt->bb_scratch) {
+            SCALAR(0);
+            SCALAR(o->used);
+            CONTENTS(o->buf->data, o->used);
+            break;
+        }
         visit_buffer(trace, &o->buf, 0, o->used);
         break;
     }
@@ -996,7 +1008,7 @@ static void shadow_add_node(KeelRt *rt, ShadowGraph *g, size_t parent, KeelObjHd
     ShadowNode *node = &g->nodes[g->node_count++];
     *node = (ShadowNode){ .obj = obj, .kind = obj ? obj->kind : 0, .digest = KEEL_FNV_OFFSET,
                           .first = g->edge_count, .parent = parent };
-    GcTrace trace = { .worker_id = rt->worker_id, .shadow = g,
+    GcTrace trace = { .rt = rt, .worker_id = rt->worker_id, .shadow = g,
                       .arena_lo = (uintptr_t)rt->stack_arena_base,
                       .arena_cap = rt->stack_arena_cap };
     if (obj) {
@@ -1344,9 +1356,27 @@ KeelObjHdr *keel_gc_alloc_young(KeelRt *rt, KeelObjKind kind, size_t size) {
         maybe_grow_worker_nursery(rt, sz);
     }
     KeelGcCoreArena arena = { rt->nursery_base, rt->nursery_cap, used };
-    KeelObjHdr *obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);
-    if (!obj) abort();
-    obj->reserved = rt->worker_id;
+    KeelObjHdr *obj = NULL;
+#ifndef KEEL_DEBUG_GC
+    if (kind == KEEL_OBJ_BYTE_BUF && !rt->gc_stress_enabled && sz >= sizeof(KeelObjByteBuf)) {
+        /* Every KeelObjByteBuf allocator initializes [0, len) before exposure. */
+        KeelObjByteBuf *bb = (KeelObjByteBuf *)(rt->nursery_base + used);
+        obj = &bb->hdr;
+        obj->kind = (uint8_t)kind;
+        obj->flags = 0;
+        obj->reserved = rt->worker_id;
+        obj->reserved2 = 0;
+        obj->obj_size = sz;
+        obj->gc_next = NULL;
+        bb->cap = 0;
+        arena.used = used + sz;
+    } else
+#endif
+    {
+        obj = keel_gc_core_nursery_alloc(&arena, (uint8_t)kind, sz);
+        if (!obj) abort();
+        obj->reserved = rt->worker_id;
+    }
     rt->hdr.nursery_cur = rt->nursery_base + arena.used;
     keel_rt_sync_nursery_limit(rt);
     if (arena.used > rt->gc_stats.peak_nursery_bytes) {
@@ -1424,6 +1454,80 @@ void keel_gc_compact_top_frame_arena(KeelRt *rt) {
         if (!arena_val_keep_end(rt, min_off, rt->temp_roots[i], &keep)) return;
     }
     keel_stack_arena_release(rt, keep);
+}
+
+#define KEEL_BB_SCRATCH_INIT_CAP   256u
+#define KEEL_BB_SCRATCH_MAX_RETAIN (4u * 1024u * 1024u)
+
+KeelObjByteBuf *keel_bb_scratch_acquire(KeelRt *rt, KeelObjByteBuilder *bb) {
+    if (!rt || !bb || rt->gc_stress_enabled || rt->bb_scratch_owner != NULL) return NULL;
+    if (!keel_stack_arena_contains(rt, bb)) return NULL;
+    if (!rt->bb_scratch) {
+        size_t sz = keel_flex_alloc_size(sizeof(KeelObjByteBuf), offsetof(KeelObjByteBuf, data),
+                                         KEEL_BB_SCRATCH_INIT_CAP, 1, 0);
+        size_t aligned = 0;
+        if (!keel_gc_checked_align8(sz, &aligned)) abort();
+        KeelObjByteBuf *nb = (KeelObjByteBuf *)malloc(aligned);
+        if (!nb) return NULL;
+        nb->hdr.kind = KEEL_OBJ_BYTE_BUF;
+        nb->hdr.flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+        nb->hdr.reserved = rt->worker_id;
+        nb->hdr.reserved2 = 0;
+        nb->hdr.obj_size = aligned;
+        nb->hdr.gc_next = NULL;
+        nb->cap = KEEL_BB_SCRATCH_INIT_CAP;
+        rt->bb_scratch = nb;
+        rt->bb_scratch_cap = KEEL_BB_SCRATCH_INIT_CAP;
+    }
+    rt->bb_scratch_owner = bb;
+    rt->bb_scratch_owner_arena_off = (size_t)((const uint8_t *)bb - rt->stack_arena_base);
+    return rt->bb_scratch;
+}
+
+KeelObjByteBuf *keel_bb_scratch_grow(KeelRt *rt, KeelObjByteBuilder *bb, size_t new_cap) {
+    size_t sz = keel_flex_alloc_size(sizeof(KeelObjByteBuf), offsetof(KeelObjByteBuf, data),
+                                     new_cap, 1, 0);
+    size_t aligned = 0;
+    if (!keel_gc_checked_align8(sz, &aligned)) abort();
+    KeelObjByteBuf *nb = (KeelObjByteBuf *)realloc(rt->bb_scratch, aligned);
+    if (!nb) abort();
+    nb->hdr.kind = KEEL_OBJ_BYTE_BUF;
+    nb->hdr.flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+    nb->hdr.reserved = rt->worker_id;
+    nb->hdr.reserved2 = 0;
+    nb->hdr.obj_size = aligned;
+    nb->hdr.gc_next = NULL;
+    nb->cap = new_cap;
+    rt->bb_scratch = nb;
+    rt->bb_scratch_cap = new_cap;
+    bb->buf = nb;
+    return nb;
+}
+
+KeelObjByteBuf *keel_bb_scratch_detach(KeelRt *rt, KeelObjByteBuilder *bb) {
+    if (!rt || !bb || !bb->buf || bb->buf != rt->bb_scratch) return bb ? bb->buf : NULL;
+    size_t used = bb->used;
+    size_t mark = rt->temp_root_count;
+    size_t r_bb = keel_gc_root_push(rt, keel_val_obj(&bb->hdr));
+    KeelObjByteBuf *nb = NULL;
+    if (used > 0) {
+        nb = keel_alloc_byte_buf(rt, used);
+        memcpy(nb->data, rt->bb_scratch->data, used);
+    }
+    bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[r_bb]);
+    bb->buf = nb;
+    if (nb) keel_gc_write_barrier_obj(rt, &bb->hdr, &nb->hdr);
+    if (rt->bb_scratch_cap > KEEL_BB_SCRATCH_MAX_RETAIN) {
+        free(rt->bb_scratch);
+        rt->bb_scratch = NULL;
+        rt->bb_scratch_cap = 0;
+    }
+    if (rt->bb_scratch_owner == bb) {
+        rt->bb_scratch_owner = NULL;
+        rt->bb_scratch_owner_arena_off = SIZE_MAX;
+    }
+    keel_gc_root_pop(rt, mark);
+    return nb;
 }
 
 KeelObjHdr *keel_gc_alloc_scoped_slow(KeelRt *rt, KeelObjKind kind, size_t size) {
