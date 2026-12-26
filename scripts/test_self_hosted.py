@@ -1534,6 +1534,13 @@ def suite_five_way_parity(keel):
             run_cmd([node, test_script, "--keel", keel])
             return 2
 
+        def _check_wasm_async_pipeline():
+            if not node:
+                return 0
+            test_script = os.path.join(REPO, "runtime/test_wasm_async_pipeline.mjs")
+            run_cmd([node, test_script, "--keel", keel])
+            return 2
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1544,6 +1551,7 @@ def suite_five_way_parity(keel):
             _check_wasm_async_jit,
             _check_wasm_chan_quantum,
             _check_wasm_mutlist_slab,
+            _check_wasm_async_pipeline,
             _check_native_wave3_guards,
             _check_worker_nursery_growth,
             _check_par_skew_and_probe,
