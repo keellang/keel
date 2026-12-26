@@ -1,6 +1,7 @@
 // Keel WebAssembly host step decoder, JIT environment wiring, and synchronous register VM execution.
 import {
   FAST_DEOPT_SENTINEL, I64_MAX, I64_MIN, BYTE_BIG, floatBits64, makePacked,
+  fnvByte, fnvInt64, fnvTagInt64,
   unit, list, tuple, closure, invalid, Panic, diagnostic,
   OP_LIT, OP_CONST_GET, OP_UNARY,
   OP_BIN_INT_ADD, OP_BIN_INT_SUB, OP_BIN_INT_MUL, OP_BIN_DIV, OP_BIN_REM,
@@ -35,13 +36,14 @@ import {
   OP_GUARD_GET, OP_GUARD_SET,
   OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
   OP_DEFER_RUN,
+  OP_BIN_SHL_K, OP_BIN_SHR_K, OP_BIN_USHR_K,
   NEED_GEN, TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN, TERM_UNREACHABLE,
 } from "./abi.mjs";
 import {
   Variant, materializeWasmVariant, variantItem, none, some, ok, err,
   intResult, scalarString, simdOp, numberMember, binary,
-  isPrimKey, tablePrimGetFromContents, tablePrimContainsDirect,
-  tablePrimRemoveDirect, tablePrimInsertDirect, tablePrimOp,
+  isPrimKey, tablePrimGetFromContents, tablePrimGetUnboxed, tablePrimContainsDirect,
+  tablePrimRemoveDirect, tablePrimRemoveUnboxed, tablePrimInsertDirect, tablePrimOp, tableNonPrimOp, writeData,
   hashValueSync, equalFullSync, tableMemberSync,
   newBuilder, newCollection, contents, length, index, equalSync,
   fieldOther, field, slice, appendBytes,
@@ -50,7 +52,7 @@ import {
   stringToBytesFast, pushStringFast, stringOp,
   tableEntries, snapshotTable, writableTable, popList, collectionMemberSync,
 } from "./values_collections.mjs";
-import { tryCallFast, callFastC1YJ, callFastJ1J, callFastJ2J } from "./fast_exec.mjs";
+import { tryCallFast, callFastC1YJ, callFastC1YJ_U, callFastC1YJ_J, callFastC1YJ_S, callFastJ1J, callFastJ2J } from "./fast_exec.mjs";
 import { Fifo, park, yieldTurn } from "./scheduler_async.mjs";
 
 function ensureJitSlots(rt, sp, n) {
@@ -63,20 +65,52 @@ function ensureJitSlots(rt, sp, n) {
   }
   return f.slots;
 }
+function callSlowOp(rt, sp, op, site, slots, a0, a1, bigVal, depth) {
+  const sv = rt.vmSp;
+  rt.vmSp = sp + 1;
+  try {
+    return execSlowSyncOp(rt, op, site, slots, a0, a1, bigVal, depth);
+  } finally {
+    rt.vmSp = sv;
+  }
+}
+
+function callVmFallback(rt, sp, nd, at, cl, ca, n) {
+  const sv = rt.vmSp;
+  rt.vmSp = sp + 1;
+  try {
+    return rt.runSyncVM(nd, at, cl, ca, n, true);
+  } finally {
+    rt.vmSp = sv;
+  }
+}
+
+function callSyncFallback(rt, sp, nd, at, cl, ca, n) {
+  const sv = rt.vmSp;
+  rt.vmSp = sp + 1;
+  try {
+    return rt.callSync(null, null, nd, at, cl, ca, n);
+  } finally {
+    rt.vmSp = sv;
+  }
+}
+
 let SYNC_JIT_ENV = null;
 function initSyncJitEnv() {
   if (SYNC_JIT_ENV) return SYNC_JIT_ENV;
   SYNC_JIT_ENV = {
     ensureJitSlots, unit, some, none, Panic, BYTE_BIG, I64_MIN, I64_MAX,
+    fnvByte, fnvInt64, fnvTagInt64, writeData,
     binary, contents, length, field, fieldOther, materializeWasmVariant,
-    Variant, tablePrimGetFromContents, tablePrimContainsDirect,
-    tablePrimRemoveDirect, tablePrimInsertDirect, isPrimKey,
+    Variant, tablePrimGetFromContents, tablePrimGetUnboxed, tablePrimContainsDirect,
+    tablePrimRemoveDirect, tablePrimRemoveUnboxed, tablePrimInsertDirect, tableNonPrimOp, isPrimKey,
     growByteBuilder, pushStringFast, appendBytes, slice, tuple,
     popList, stringByteView, byteViewAt, countRunes, scalarString,
     stringToBytesFast, bytesToStringFast, freezeByteBuilder, newBuilder,
     newCollection, tableEntries, snapshotTable, list, closure, diagnostic, makePacked, FAST_DEOPT_SENTINEL,
     yieldTurn, park, Fifo, equalSync, ok, err,
-    tryCallFast, callFastC1YJ, callFastJ1J, callFastJ2J, execSlowSyncOp,
+    tryCallFast, callFastC1YJ, callFastC1YJ_U, callFastC1YJ_J, callFastC1YJ_S, callFastJ1J, callFastJ2J, execSlowSyncOp,
+    callSlowOp, callVmFallback, callSyncFallback,
   };
   return SYNC_JIT_ENV;
 }
@@ -498,6 +532,9 @@ export function execSlowSyncOp(rt, op, site, slots, a0, a1, bigVal, depth) {
     case OP_BIN_USHR:
       if (b < 0n || b > 63n) throw new Panic("shift count out of range", at);
       return BigInt.asIntN(64, BigInt.asUintN(64, a) >> b);
+    case OP_BIN_SHL_K: return BigInt.asIntN(64, a << bigVal);
+    case OP_BIN_SHR_K: return BigInt.asIntN(64, a >> bigVal);
+    case OP_BIN_USHR_K: return BigInt.asIntN(64, BigInt.asUintN(64, a) >> bigVal);
     case OP_BIN_EQ: {
       const eq = equalSync(a, b);
       return eq !== null ? eq : equalFullSync((nm, vs) => rt.callSyncByName(depth + 1, at, nm, vs), false, a, b);
@@ -993,6 +1030,9 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               slots[d] = BigInt.asIntN(64, BigInt.asUintN(64, slots[a0]) >> vb);
               continue;
             }
+            case OP_BIN_SHL_K: slots[d] = BigInt.asIntN(64, slots[a0] << big[p >> 2]); continue;
+            case OP_BIN_SHR_K: slots[d] = BigInt.asIntN(64, slots[a0] >> big[p >> 2]); continue;
+            case OP_BIN_USHR_K: slots[d] = BigInt.asIntN(64, BigInt.asUintN(64, slots[a0]) >> big[p >> 2]); continue;
 
             case OP_FIELD_LEN: {
               const va = slots[a0];
@@ -1494,6 +1534,9 @@ export function execSyncOp(rt, frame, site, scratch) {
     case OP_BIN_USHR:
       if (b < 0n || b > 63n) throw new Panic("shift count out of range", at);
       return BigInt.asIntN(64, BigInt.asUintN(64, a) >> b);
+    case OP_BIN_SHL_K: return BigInt.asIntN(64, a << bigVal);
+    case OP_BIN_SHR_K: return BigInt.asIntN(64, a >> bigVal);
+    case OP_BIN_USHR_K: return BigInt.asIntN(64, BigInt.asUintN(64, a) >> bigVal);
     case OP_BIN_LT:
       if (typeof a === "bigint" || typeof a === "number") return a < b;
       return binary(at, "<", a, b);

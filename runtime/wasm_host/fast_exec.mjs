@@ -957,33 +957,65 @@ export function tryCallFast(rt, fe, args, depth) {
   }
 }
 
-export function callFastC1YJ(rt, fe, obj, depth) {
+function prepFastC1YJ(rt, fe, obj) {
   if (rt.fastActive || !rt.fastReady || rt.fastBuf.byteLength === 0 || rt.fastBase + 65600 > rt.fastEnd) {
-    return FAST_DEOPT_SENTINEL;
+    return null;
   }
-  if (!obj || obj.k !== "class" || obj.owner !== fe.c1Owner) return FAST_DEOPT_SENTINEL;
+  if (!obj) return null;
+  const sc = obj.schema;
+  if (sc === undefined || sc !== fe._c1Schema) {
+    if (obj.k !== "class" || obj.owner !== fe.c1Owner || obj.vals.length !== 2) return null;
+    fe._c1Schema = sc;
+  }
   const vals = obj.vals;
-  if (vals.length !== 2) return FAST_DEOPT_SENTINEL;
   const b0 = vals[0], v1 = vals[1];
-  if (!b0 || b0.k !== "bytes" || b0._wPtr === 0 || b0._wRt !== rt || typeof v1 !== "bigint") {
-    return FAST_DEOPT_SENTINEL;
+  if (!b0 || b0._wPtr === 0 || b0._wRt !== rt || b0.k !== "bytes" || typeof v1 !== "bigint") {
+    return null;
   }
-  const fcur = rt.fastBase, fi32 = rt.fastI32, fi64 = rt.fastI64, o32 = fcur >> 2;
+  const fcur = rt.fastBase, fi32 = rt.fastI32, o32 = fcur >> 2;
   fi32[o32] = b0._wPtr;
   fi32[o32 + 1] = b0.data.length;
-  fi64[(fcur + 8) >> 3] = v1;
+  rt.fastI64[(fcur + 8) >> 3] = v1;
   fi32[7] = 0;
+  return vals;
+}
+
+export function callFastC1YJ_U(rt, fe, obj, depth) {
+  const vals = prepFastC1YJ(rt, fe, obj);
+  if (vals === null) return FAST_DEOPT_SENTINEL;
+  const fcur = rt.fastBase;
+  rt.fastActive = true;
+  try { fe.fn(fcur, depth, fcur + 16, rt.fastEnd); }
+  finally { rt.fastActive = false; }
+  if (rt.fastI32[7] !== 0) { rt.fastI32[7] = 0; return FAST_DEOPT_SENTINEL; }
+  if (fe.mutates) vals[1] = rt.fastI64[(fcur + 8) >> 3];
+  return unit;
+}
+
+export function callFastC1YJ_J(rt, fe, obj, depth) {
+  const vals = prepFastC1YJ(rt, fe, obj);
+  if (vals === null) return FAST_DEOPT_SENTINEL;
+  const fcur = rt.fastBase;
   rt.fastActive = true;
   let fraw;
   try { fraw = fe.fn(fcur, depth, fcur + 16, rt.fastEnd); }
   finally { rt.fastActive = false; }
-  if (fi32[7] !== 0) {
-    fi32[7] = 0;
-    return FAST_DEOPT_SENTINEL;
-  }
-  if (fe.mutates) vals[1] = fi64[(fcur + 8) >> 3];
-  if (fe.ret === "U") return unit;
-  if (fe.ret === "J") return fraw;
+  if (rt.fastI32[7] !== 0) { rt.fastI32[7] = 0; return FAST_DEOPT_SENTINEL; }
+  if (fe.mutates) vals[1] = rt.fastI64[(fcur + 8) >> 3];
+  return fraw;
+}
+
+export function callFastC1YJ_S(rt, fe, obj, depth) {
+  const vals = prepFastC1YJ(rt, fe, obj);
+  if (vals === null) return FAST_DEOPT_SENTINEL;
+  const fcur = rt.fastBase;
+  rt.fastActive = true;
+  let fraw;
+  try { fraw = fe.fn(fcur, depth, fcur + 16, rt.fastEnd); }
+  finally { rt.fastActive = false; }
+  const fi32 = rt.fastI32;
+  if (fi32[7] !== 0) { fi32[7] = 0; return FAST_DEOPT_SENTINEL; }
+  if (fe.mutates) vals[1] = rt.fastI64[(fcur + 8) >> 3];
   const sLen = fi32[4] >>> 0;
   if (sLen === 0) return "";
   const sPtr = fraw >>> 0;
@@ -991,6 +1023,12 @@ export function callFastC1YJ(rt, fe, obj, depth) {
     throw new Error("Keel WASM string return out of memory bounds");
   }
   return decodeWasmUtf8(rt.fastU8, sPtr, sLen);
+}
+
+export function callFastC1YJ(rt, fe, obj, depth) {
+  if (fe.ret === "U") return callFastC1YJ_U(rt, fe, obj, depth);
+  if (fe.ret === "J") return callFastC1YJ_J(rt, fe, obj, depth);
+  return callFastC1YJ_S(rt, fe, obj, depth);
 }
 
 export function callFastJ1J(rt, fe, a0, depth) {

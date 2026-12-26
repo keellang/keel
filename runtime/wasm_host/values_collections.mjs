@@ -3,7 +3,7 @@ import {
   I64_MAX, I64_MIN, FNV_OFFSET,
   utf8Encoder, utf8Decoder,
   bytesEqual, bytesCompare, ocamlEscapeBytes, ocamlFloatString,
-  fnvByte, fnvInt64,
+  fnvByte, fnvInt64, fnvTagInt64, fnvWriteBytes, fnvWriteAscii,
   scratchF64Dv, scratchSimdDvB, scratchSimdBufOut, scratchSimdDvOut,
   emptyU8, BYTE_BIG, makeRune,
   floatBits64, bits64ToFloat,
@@ -652,13 +652,25 @@ function binary(at, op, a, b) {
 // If a non-primitive key is ever inserted, promoteTableToMixed upgrades in place.
 const OVERLAY_MIN_BASE = 256;
 const OVERLAY_MAX_DELTA = 512;
-const table = k => ({ k, ordered: null, buckets: null, prim: new Map(), shared: false, _entries: null, _base: null, _size: 0 });
+class Table {
+  constructor(k, prim, base = null, size = 0) {
+    this.k = k;
+    this.ordered = null;
+    this.buckets = null;
+    this.prim = prim;
+    this.shared = false;
+    this._entries = null;
+    this._base = base;
+    this._size = size;
+  }
+}
+const table = k => new Table(k, new Map());
 const tableSize = v => v.ordered === null ? (v._base === null ? v.prim.size : v._size) : v.ordered.size;
 
 function flattenOverlay(v) {
   const flat = new Map(v._base.prim);
   for (const [k, item] of v.prim) flat.set(k, item);
-  return { k: v.k, ordered: null, buckets: null, prim: flat, shared: false, _entries: null, _base: null, _size: 0 };
+  return new Table(v.k, flat);
 }
 
 function primMap(v) {
@@ -726,13 +738,43 @@ function tablePrimGetFromContents(t, key) {
   return none;
 }
 
+function tablePrimGetUnboxed(t, key) {
+  const found = t.prim.get(key);
+  if (found !== undefined) return t.ordered === null ? found : found.item;
+  const base = t._base;
+  return base !== null ? base.prim.get(key) : undefined;
+}
+
 function tablePrimContainsDirect(recv, key) {
-  const t = contents(recv);
+  const t = recv.k === "mutable" ? recv.value : (recv.k === "map" || recv.k === "set" ? recv : contents(recv));
   if (t.prim.has(key)) return true;
   return t._base !== null && t._base.prim.has(key);
 }
 
 function tablePrimRemoveDirect(recv, key, discard = false) {
+  const fv = recv.value;
+  if (fv !== undefined && !fv.shared && fv.ordered === null && fv._base === null) {
+    if (fv.k === "map") {
+      if (discard) {
+        if (!fv.prim.delete(key)) return none;
+        fv._entries = null;
+        if (recv.k === "mutable") ++recv.version;
+        return unit;
+      }
+      const old = fv.prim.get(key);
+      if (old === undefined) return none;
+      fv.prim.delete(key);
+      fv._entries = null;
+      if (recv.k === "mutable") ++recv.version;
+      return some(old);
+    }
+    if (fv.k === "set") {
+      if (!fv.prim.delete(key)) return false;
+      fv._entries = null;
+      if (recv.k === "mutable") ++recv.version;
+      return true;
+    }
+  }
   const v = contents(recv);
   const inBase = v._base !== null && v._base.prim.has(key);
   if (!v.prim.has(key) && !inBase) return v.k === "map" ? none : false;
@@ -751,7 +793,58 @@ function tablePrimRemoveDirect(recv, key, discard = false) {
   return t.k === "map" ? (discard ? unit : some(found.item)) : true;
 }
 
+function tablePrimRemoveUnboxed(recv, key) {
+  const fv = recv.value;
+  if (fv !== undefined && !fv.shared && fv.ordered === null && fv._base === null && fv.k === "map") {
+    const old = fv.prim.get(key);
+    if (old === undefined) return undefined;
+    fv.prim.delete(key);
+    fv._entries = null;
+    if (recv.k === "mutable") ++recv.version;
+    return old;
+  }
+  const v = contents(recv);
+  const inBase = v._base !== null && v._base.prim.has(key);
+  if (!v.prim.has(key) && !inBase) return undefined;
+  const t = writableTable(recv, inBase);
+  if (t.ordered === null) {
+    const old = t.prim.get(key);
+    t.prim.delete(key);
+    if (t._base !== null) t._size--;
+    if (recv.k === "mutable") ++recv.version;
+    return old;
+  }
+  const found = t.prim.get(key);
+  t.ordered.delete(found);
+  t.prim.delete(key);
+  if (recv.k === "mutable") ++recv.version;
+  return found.item;
+}
+
 function tablePrimInsertDirect(recv, key, value, discard = false) {
+  const fv = recv.value;
+  if (fv !== undefined && !fv.shared && fv.ordered === null && fv._base === null) {
+    if (fv.k === "map") {
+      if (discard) {
+        fv.prim.set(key, value);
+        fv._entries = null;
+        if (recv.k === "mutable") ++recv.version;
+        return unit;
+      }
+      const found = fv.prim.get(key);
+      fv.prim.set(key, value);
+      fv._entries = null;
+      if (recv.k === "mutable") ++recv.version;
+      return found === undefined ? none : some(found);
+    }
+    if (fv.k === "set") {
+      if (fv.prim.has(key)) return false;
+      fv.prim.set(key, unit);
+      fv._entries = null;
+      if (recv.k === "mutable") ++recv.version;
+      return true;
+    }
+  }
   let t = writableTable(recv, false);
   if (t.ordered === null) {
     if (t._base !== null) {
@@ -781,24 +874,23 @@ function tablePrimInsertDirect(recv, key, value, discard = false) {
         return t.k === "set" ? true : none;
       }
     }
-    const found = t.prim.get(key);
     if (t.k === "set") {
-      if (found === undefined) {
+      if (!t.prim.has(key)) {
         t.prim.set(key, unit);
         if (recv.k === "mutable") ++recv.version;
         return true;
       }
       return false;
     }
-    if (found === undefined) {
+    if (discard) {
       t.prim.set(key, value);
       if (recv.k === "mutable") ++recv.version;
-      return none;
+      return unit;
     }
-    const prev = discard ? unit : some(found);
+    const found = t.prim.get(key);
     t.prim.set(key, value);
     if (recv.k === "mutable") ++recv.version;
-    return prev;
+    return found === undefined ? none : some(found);
   }
   const found = t.prim.get(key);
   if (t.k === "set") {
@@ -880,21 +972,15 @@ function tablePrimOp(t, op, key, value, discard = false) {
 }
 
 function writeData(h, tag, data) {
-  h = fnvInt64(fnvByte(h, tag), BigInt(data.length));
-  for (let i = 0; i < data.length; i++) h = fnvByte(h, data[i]);
-  return h;
+  return fnvWriteBytes(h, tag, data);
 }
 
 function writeStringUtf8Hash(h, s) {
   const n = s.length;
-  let allAscii = true;
   for (let i = 0; i < n; i++) {
-    if (s.charCodeAt(i) >= 0x80) { allAscii = false; break; }
+    if (s.charCodeAt(i) >= 0x80) return fnvWriteBytes(h, 0x53, n <= 64 ? encodeUtf8Short(s) : utf8Encoder.encode(s));
   }
-  if (!allAscii) return writeData(h, 0x53, utf8Encoder.encode(s));
-  let out = fnvInt64(fnvByte(h, 0x53), BigInt(n));
-  for (let i = 0; i < n; i++) out = fnvByte(out, s.charCodeAt(i));
-  return out;
+  return fnvWriteAscii(h, 0x53, s);
 }
 
 function* hashValue(call, h, v) {
@@ -950,15 +1036,212 @@ function* hashValue(call, h, v) {
   }
 }
 
-function hashValueSync(syncCall, h, v) {
+function callSync2Direct(rt, sp, depth, at, sc, owner, suffix, a0, a1) {
+  let fnObj;
+  if (sc !== undefined) {
+    const prop = suffix === ".eq" ? "_eqFn" : "_hashFn";
+    fnObj = sc[prop];
+    if (fnObj === undefined) fnObj = sc[prop] = rt.functions.get(owner + suffix) ?? null;
+  } else {
+    fnObj = rt.functions.get(owner + suffix) ?? null;
+  }
+  if (!fnObj) return rt.callSyncByName(depth + 1, at, owner + suffix, [a0, a1]);
+  const nd = depth + 1;
+  if (nd > rt.maxDepth) throw new Panic("stack overflow", at);
+  if (!fnObj.canSuspend && nd < 128) {
+    let cj = fnObj._jit;
+    if (cj === undefined) {
+      if (!fnObj.vmCode) rt.ensureVmOps(fnObj);
+      if ((fnObj._jitCalls = (fnObj._jitCalls || 0) + 1) >= (fnObj.hasLoop ? 1 : 32)) {
+        cj = rt.compileSyncVmFn(fnObj);
+      }
+    }
+    if (cj) return cj(rt, nd, sp + 1, a0, a1);
+  }
+  const sv = rt.vmSp;
+  rt.vmSp = sp + 1;
+  try { return rt.callSync(null, null, nd, at, fnObj, [a0, a1], 2); }
+  finally { rt.vmSp = sv; }
+}
+
+function hashValueRt(rt, sp, depth, at, h, v) {
   switch (typeof v) {
-    case "bigint": return fnvInt64(fnvByte(h, 3), v);
+    case "bigint": return fnvTagInt64(h, 3, v);
     case "boolean": return fnvByte(fnvByte(h, 2), Number(v));
     case "string": return writeStringUtf8Hash(h, v);
   }
   switch (v.k) {
     case "unit": return fnvByte(h, 1);
-    case "rune": return fnvInt64(fnvByte(h, 5), BigInt(v.value));
+    case "rune": return fnvTagInt64(h, 5, BigInt(v.value));
+    case "bytes": return writeData(h, 0x42, v.data);
+    case "simd":
+      if (v.kind === 3) return invalid("value has no inherent Hashable");
+      return fnvInt64(fnvInt64(fnvByte(h, 0x30 + v.kind), v.lo), v.hi);
+    case "tuple": case "list": {
+      const items = v.items;
+      h = fnvTagInt64(h, v.k === "tuple" ? 0x18 : 0x14, BigInt(items.length));
+      for (let i = 0; i < items.length; i++) h = hashValueRt(rt, sp, depth, at, h, items[i]);
+      return h;
+    }
+    case "variant":
+      if (v.owner === "Option") {
+        if (v.tag === "None") return fnvByte(h, 0x10);
+        return hashValueRt(rt, sp, depth, at, fnvByte(h, 0x11), v.a0);
+      }
+      if (v.owner === "Result") {
+        return hashValueRt(rt, sp, depth, at, fnvByte(h, v.tag === "Ok" ? 0x12 : 0x13), v.a0);
+      }
+    case "record": {
+      const state = { k: "hash", value: h };
+      callSync2Direct(rt, sp, depth, at, v.schema, v.owner, ".hash", v, state);
+      return state.value;
+    }
+    case "set": case "map": {
+      let sum = 0n;
+      if (v.ordered === null) {
+        const pm = primMap(v);
+        for (const [k, item] of pm) {
+          const eh = primKeyHash(k);
+          sum += v.k === "set" ? eh : hashValueRt(rt, sp, depth, at, fnvInt64(FNV_OFFSET, eh), item);
+        }
+        h = fnvTagInt64(h, v.k === "set" ? 0x15 : 0x16, BigInt(pm.size));
+        return fnvInt64(h, sum);
+      }
+      for (const e of v.ordered) {
+        const eh = entryHash(e);
+        sum += v.k === "set" ? eh : hashValueRt(rt, sp, depth, at, fnvInt64(FNV_OFFSET, eh), e.item);
+      }
+      h = fnvTagInt64(h, v.k === "set" ? 0x15 : 0x16, BigInt(v.ordered.size));
+      return fnvInt64(h, sum);
+    }
+    default: return invalid("value has no inherent Hashable");
+  }
+}
+
+function equalFullRt(rt, sp, depth, at, key, a, b) {
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (a.k !== b.k) return false;
+  switch (a.k) {
+    case "unit": return true;
+    case "rune": return a.value === b.value;
+    case "bytes": return bytesEqual(a.data, b.data);
+    case "simd":
+      if (a.kind !== b.kind) return false;
+      if (a.kind === 3) return bits64ToFloat(a.lo) === bits64ToFloat(b.lo) && bits64ToFloat(a.hi) === bits64ToFloat(b.hi);
+      return a.lo === b.lo && a.hi === b.hi;
+    case "range": return a.start === b.start && a.stop === b.stop && a.inclusive === b.inclusive;
+    case "failure":
+      return a.message === b.message && a.suppressed.length === b.suppressed.length &&
+        a.suppressed.every(([message], i) => message === b.suppressed[i][0]);
+    case "record": case "variant":
+      if (a.owner !== b.owner) return false;
+      if (key && a.owner !== "Option" && a.owner !== "Result") {
+        return callSync2Direct(rt, sp, depth, at, a.schema, a.owner, ".eq", a, b);
+      }
+      if (a.k === "record") {
+        const av = a.vals, bv = b.vals;
+        for (let i = 0; i < av.length; i++) if (!equalFullRt(rt, sp, depth, at, key, av[i], bv[i])) return false;
+        return true;
+      }
+      if (a.tag !== b.tag || a.len !== b.len) return false;
+      if (a.len === 0) return true;
+      if (a._wLayout !== null) materializeWasmVariant(a);
+      if (b._wLayout !== null) materializeWasmVariant(b);
+      if (!equalFullRt(rt, sp, depth, at, key, a.a0, b.a0)) return false;
+      if (a.len === 1) return true;
+      if (!equalFullRt(rt, sp, depth, at, key, a.a1, b.a1)) return false;
+      if (a.len === 2) return true;
+      if (!equalFullRt(rt, sp, depth, at, key, a.a2, b.a2)) return false;
+      if (a.len === 3) return true;
+      for (let i = 0; i < a.rest.length; ++i) if (!equalFullRt(rt, sp, depth, at, key, a.rest[i], b.rest[i])) return false;
+      return true;
+    case "list": case "tuple": {
+      const ai = a.items, bi = b.items;
+      if (ai.length !== bi.length) return false;
+      for (let i = 0; i < ai.length; ++i) if (!equalFullRt(rt, sp, depth, at, key, ai[i], bi[i])) return false;
+      return true;
+    }
+    case "map": case "set": {
+      if (tableSize(a) !== tableSize(b)) return false;
+      const bPrim = b.ordered === null, bBase = b._base;
+      const lookupB = k => {
+        const hit = b.prim.get(k);
+        if (hit !== undefined) return bPrim ? hit : hit.item;
+        return bBase !== null ? bBase.prim.get(k) : undefined;
+      };
+      if (a.ordered === null) {
+        for (const [k, item] of primMap(a)) {
+          const other = lookupB(k);
+          if (other === undefined) return false;
+          if (a.k === "map" && !equalFullRt(rt, sp, depth, at, key, item, other)) return false;
+        }
+        return true;
+      }
+      for (const e of a.ordered) {
+        if (isPrimKey(e.key)) {
+          const other = lookupB(e.key);
+          if (other === undefined) return false;
+          if (a.k === "map" && !equalFullRt(rt, sp, depth, at, key, e.item, other)) return false;
+        } else {
+          const other = findEntryRt(rt, sp, depth, at, b, entryHash(e), e.key);
+          if (!other || (a.k === "map" && !equalFullRt(rt, sp, depth, at, key, e.item, other.item))) return false;
+        }
+      }
+      return true;
+    }
+    default: return false;
+  }
+}
+
+function findEntryRt(rt, sp, depth, at, t, hash, key) {
+  if (t.buckets === null) return undefined;
+  const bucket = t.buckets.get(hash);
+  if (!bucket) return undefined;
+  for (let i = 0; i < bucket.length; i++) {
+    const e = bucket[i];
+    if (equalFullRt(rt, sp, depth, at, true, e.key, key)) return e;
+  }
+  return undefined;
+}
+
+function tableNonPrimOp(rt, sp, depth, at, op, recv, key, value, discard, unbox) {
+  const isMut = op === "insert" || op === "remove";
+  const t = isMut ? writableTable(recv) : (recv.k === "mutable" ? recv.value : (recv.k === "map" || recv.k === "set" ? recv : contents(recv)));
+  const hash = hashValueRt(rt, sp, depth, at, FNV_OFFSET, key);
+  const found = findEntryRt(rt, sp, depth, at, t, hash, key);
+  if (op === "get") {
+    if (unbox) return found ? found.item : undefined;
+    return found ? some(found.item) : none;
+  }
+  if (op === "contains") return !!found;
+  if (op === "insert") {
+    const prev = found && !discard ? some(found.item) : (discard ? unit : none);
+    if (!found) addEntry(t, hash, key, value ?? unit);
+    else if (t.k === "map") found.item = value;
+    if ((t.k === "map" || !found) && recv.k === "mutable") ++recv.version;
+    return t.k === "map" ? prev : !found;
+  }
+  // remove
+  if (found) {
+    t.ordered.delete(found);
+    const bucket = t.buckets.get(hash);
+    bucket.splice(bucket.indexOf(found), 1);
+    if (!bucket.length) t.buckets.delete(hash);
+    if (recv.k === "mutable") ++recv.version;
+  }
+  if (unbox) return found ? found.item : undefined;
+  return t.k === "map" ? (found ? (discard ? unit : some(found.item)) : none) : !!found;
+}
+
+function hashValueSync(syncCall, h, v) {
+  switch (typeof v) {
+    case "bigint": return fnvTagInt64(h, 3, v);
+    case "boolean": return fnvByte(fnvByte(h, 2), Number(v));
+    case "string": return writeStringUtf8Hash(h, v);
+  }
+  switch (v.k) {
+    case "unit": return fnvByte(h, 1);
+    case "rune": return fnvTagInt64(h, 5, BigInt(v.value));
     case "bytes": return writeData(h, 0x42, v.data);
     case "simd":
       if (v.kind === 3) return invalid("value has no inherent Hashable");
@@ -1432,14 +1715,94 @@ function asByte(at, n) {
 
 function countRunes(s) {
   const len = s.length;
-  let cnt = 0;
+  let cnt = len;
   for (let i = 0; i < len; i++) {
     if ((s.charCodeAt(i) & 0xfc00) === 0xd800 && i + 1 < len && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      cnt--;
       i++;
     }
-    cnt++;
   }
   return cnt;
+}
+
+function decodeUtf8Short(u8, ptr, len) {
+  const end = ptr + len;
+  const codes = [];
+  let i = ptr;
+  while (i < end) {
+    const b0 = u8[i++];
+    if (b0 < 0x80) {
+      codes.push(b0);
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i >= end) return null;
+      const b1 = u8[i++];
+      if ((b1 & 0xc0) !== 0x80) return null;
+      codes.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 1 >= end) return null;
+      const b1 = u8[i++], b2 = u8[i++];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return null;
+      if ((b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 >= 0xa0)) return null;
+      codes.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 2 >= end) return null;
+      const b1 = u8[i++], b2 = u8[i++], b3 = u8[i++];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return null;
+      if ((b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 >= 0x90)) return null;
+      const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+      codes.push(0xd800 | (cp >> 10), 0xdc00 | (cp & 0x3ff));
+    } else {
+      return null;
+    }
+  }
+  return String.fromCharCode.apply(null, codes);
+}
+
+function encodeUtf8Short(s) {
+  const slen = s.length;
+  const out = new Uint8Array(slen * 3);
+  let pos = 0;
+  for (let i = 0; i < slen; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) {
+      out[pos++] = c;
+    } else if (c < 0x800) {
+      out[pos++] = 0xc0 | (c >> 6);
+      out[pos++] = 0x80 | (c & 0x3f);
+    } else if ((c & 0xfc00) === 0xd800) {
+      if (i + 1 >= slen) return utf8Encoder.encode(s);
+      const lo = s.charCodeAt(i + 1);
+      if ((lo & 0xfc00) !== 0xdc00) return utf8Encoder.encode(s);
+      i++;
+      const cp = ((c - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+      out[pos++] = 0xf0 | (cp >> 18);
+      out[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+      out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+      out[pos++] = 0x80 | (cp & 0x3f);
+    } else if ((c & 0xfc00) === 0xdc00) {
+      return utf8Encoder.encode(s);
+    } else {
+      out[pos++] = 0xe0 | (c >> 12);
+      out[pos++] = 0x80 | ((c >> 6) & 0x3f);
+      out[pos++] = 0x80 | (c & 0x3f);
+    }
+  }
+  return out.subarray(0, pos);
+}
+
+function decodeAsciiShort(u8, ptr, len) {
+  switch (len) {
+    case 1: return String.fromCharCode(u8[ptr]);
+    case 2: return String.fromCharCode(u8[ptr], u8[ptr + 1]);
+    case 3: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2]);
+    case 4: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2], u8[ptr + 3]);
+    case 5: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2], u8[ptr + 3], u8[ptr + 4]);
+    case 6: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2], u8[ptr + 3], u8[ptr + 4], u8[ptr + 5]);
+    case 7: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2], u8[ptr + 3], u8[ptr + 4], u8[ptr + 5], u8[ptr + 6]);
+    case 8: return String.fromCharCode(u8[ptr], u8[ptr + 1], u8[ptr + 2], u8[ptr + 3], u8[ptr + 4], u8[ptr + 5], u8[ptr + 6], u8[ptr + 7]);
+  }
+  if (HAS_NODE_BUFFER) return Buffer.from(u8.buffer, u8.byteOffset + ptr, len).toString("latin1");
+  return String.fromCharCode.apply(null, u8.subarray(ptr, ptr + len));
 }
 
 function decodeWasmUtf8(u8, ptr, len) {
@@ -1450,14 +1813,10 @@ function decodeWasmUtf8(u8, ptr, len) {
     for (let i = ptr; i < end; i++) {
       if (u8[i] >= 0x80) { ascii = false; break; }
     }
-    if (ascii) {
-      if (len <= 32) {
-        let s = "";
-        for (let i = ptr; i < end; i++) s += String.fromCharCode(u8[i]);
-        return s;
-      }
-      if (HAS_NODE_BUFFER) return Buffer.from(u8.buffer, ptr, len).toString("latin1");
-      return String.fromCharCode.apply(null, u8.subarray(ptr, end));
+    if (ascii) return decodeAsciiShort(u8, ptr, len);
+    if (len <= 64) {
+      const s = decodeUtf8Short(u8, ptr, len);
+      if (s !== null) return s;
     }
   }
   return utf8Decoder.decode(u8.subarray(ptr, ptr + len));
@@ -1471,18 +1830,11 @@ function bytesToStringFast(d) {
     for (let i = 0; i < dlen; i++) {
       if (d[i] >= 0x80) { ascii = false; break; }
     }
-    if (ascii) {
-      if (dlen <= 32) {
-        if (dlen === 1) return ok(String.fromCharCode(d[0]));
-        if (dlen === 2) return ok(String.fromCharCode(d[0], d[1]));
-        if (dlen === 3) return ok(String.fromCharCode(d[0], d[1], d[2]));
-        if (dlen === 4) return ok(String.fromCharCode(d[0], d[1], d[2], d[3]));
-        let s = "";
-        for (let i = 0; i < dlen; i++) s += String.fromCharCode(d[i]);
-        return ok(s);
-      }
-      if (HAS_NODE_BUFFER) return ok(Buffer.from(d.buffer, d.byteOffset, dlen).toString("latin1"));
-      return ok(String.fromCharCode.apply(null, d));
+    if (ascii) return ok(decodeAsciiShort(d, 0, dlen));
+    if (dlen <= 64) {
+      const s = decodeUtf8Short(d, 0, dlen);
+      if (s !== null) return ok(s);
+      return err("invalid UTF-8");
     }
   }
   try { return ok(utf8Decoder.decode(d)); }
@@ -1494,8 +1846,9 @@ function bytesToStringFast(d) {
 
 // Only length and checked byte reads can observe this VM-local representation.
 function stringByteView(s) {
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) >= 128) return utf8Encoder.encode(s);
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    if (s.charCodeAt(i) >= 128) return len <= 64 ? encodeUtf8Short(s) : utf8Encoder.encode(s);
   }
   return s;
 }
@@ -1517,6 +1870,7 @@ function stringToBytesFast(a) {
       out[i] = ch;
     }
     if (ascii) return bytes(out);
+    if (len <= 64) return bytes(encodeUtf8Short(a));
   }
   return bytes(utf8Encoder.encode(a));
 }
@@ -1529,15 +1883,51 @@ function pushStringFast(bb, s) {
     const need = used + slen;
     if (need > bb.data.length) growByteBuilder(bb, need);
     const dst = bb.data;
-    let ascii = true;
-    for (let i = 0; i < slen; i++) {
+    let i = 0;
+    for (; i < slen; i++) {
       const ch = s.charCodeAt(i);
-      if (ch >= 0x80) { ascii = false; break; }
+      if (ch >= 0x80) break;
       dst[used + i] = ch;
     }
-    if (ascii) {
+    if (i === slen) {
       bb.used = need;
       return;
+    }
+    if (slen <= 64) {
+      const maxNeed = used + i + (slen - i) * 3;
+      if (maxNeed > bb.data.length) growByteBuilder(bb, maxNeed);
+      const buf = bb.data;
+      let pos = used + i;
+      let okFast = true;
+      for (let j = i; j < slen; j++) {
+        const c = s.charCodeAt(j);
+        if (c < 0x80) {
+          buf[pos++] = c;
+        } else if (c < 0x800) {
+          buf[pos++] = 0xc0 | (c >> 6);
+          buf[pos++] = 0x80 | (c & 0x3f);
+        } else if ((c & 0xfc00) === 0xd800) {
+          if (j + 1 >= slen) { okFast = false; break; }
+          const lo = s.charCodeAt(j + 1);
+          if ((lo & 0xfc00) !== 0xdc00) { okFast = false; break; }
+          j++;
+          const cp = ((c - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+          buf[pos++] = 0xf0 | (cp >> 18);
+          buf[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+          buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+          buf[pos++] = 0x80 | (cp & 0x3f);
+        } else if ((c & 0xfc00) === 0xdc00) {
+          okFast = false; break;
+        } else {
+          buf[pos++] = 0xe0 | (c >> 12);
+          buf[pos++] = 0x80 | ((c >> 6) & 0x3f);
+          buf[pos++] = 0x80 | (c & 0x3f);
+        }
+      }
+      if (okFast) {
+        bb.used = pos;
+        return;
+      }
     }
   }
   appendBytes(bb, utf8Encoder.encode(s));
@@ -1613,7 +2003,7 @@ function stringOp(at, op, recv, b, c) {
     }
     case "push_string": pushStringFast(a, b); break;
     case "push_slice": appendBytes(a, b.data); break;
-    case "write_int": a.value = fnvInt64(fnvByte(a.value, 3), b); break;
+    case "write_int": a.value = fnvTagInt64(a.value, 3, b); break;
     case "write_bytes": a.value = writeData(a.value, 0x42, b.data); break;
     default: return invalid(op);
   }
@@ -1626,7 +2016,7 @@ function tableEntries(v) {
     const pm = primMap(v);
     const out = new Array(pm.size);
     let i = 0;
-    for (const [k, item] of pm) out[i++] = tuple([k, item]);
+    for (const pair of pm) out[i++] = { k: "tuple", items: pair };
     return v._entries = list(out);
   }
   const out = new Array(v.ordered.size);
@@ -1658,23 +2048,23 @@ function writableTable(recv, wantFlat = true) {
     if (wantFlat) {
       const copy = v._base !== null
         ? flattenOverlay(v)
-        : { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: null, _size: 0 };
+        : new Table(v.k, new Map(v.prim));
       recv.value = copy;
       return copy;
     }
     if (v._base === null && v.prim.size >= OVERLAY_MIN_BASE) {
-      const copy = { k: v.k, ordered: null, buckets: null, prim: new Map(), shared: false, _entries: null, _base: v, _size: v.prim.size };
+      const copy = new Table(v.k, new Map(), v, v.prim.size);
       recv.value = copy;
       return copy;
     }
     if (v._base !== null && v.prim.size < OVERLAY_MAX_DELTA && v.prim.size * 2 < v._base.prim.size) {
-      const copy = { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: v._base, _size: v._size };
+      const copy = new Table(v.k, new Map(v.prim), v._base, v._size);
       recv.value = copy;
       return copy;
     }
     const copy = v._base !== null
       ? flattenOverlay(v)
-      : { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: null, _size: 0 };
+      : new Table(v.k, new Map(v.prim));
     recv.value = copy;
     return copy;
   }
@@ -1785,10 +2175,11 @@ export {
   none, some, ok, err, simd, showSimd,
   show, literal, intResult, intOp, scalarString, simdOp, numberMember, binary,
   table, tableSize, isPrimKey, primKeyHash, entryHash, addPrimEntry, addEntry,
-  tablePrimGetFromContents, tablePrimContainsDirect, tablePrimRemoveDirect,
-  tablePrimInsertDirect, tablePrimOp, writeData,
-  hashValue, hashValueSync, findEntry, findEntrySync,
-  equal, equalFullSync, tableMember, tableMemberSync,
+  tablePrimGetFromContents, tablePrimGetUnboxed, tablePrimContainsDirect,
+  tablePrimRemoveDirect, tablePrimRemoveUnboxed,
+  tablePrimInsertDirect, tablePrimOp, tableNonPrimOp, writeData,
+  hashValue, hashValueSync, hashValueRt, findEntry, findEntrySync,
+  equal, equalFullSync, equalFullRt, tableMember, tableMemberSync,
   newBuilder, newCollection, contents, length, index, equalSync,
   fieldOther, field, byteView, slice,
   newByteBuilder, growByteBuilder, freezeByteBuilder, appendBytes, asByte,
