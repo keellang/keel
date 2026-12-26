@@ -158,6 +158,8 @@ class TestLintGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
             _write(r, "runtime/native/keel_sched.c", "int x = pthread_create(&t, 0, f, 0);\n")
+            _write(r, "runtime/native/keel_par.c", "int x = pthread_create(&t, 0, f, 0);\n")
+            _write(r, "runtime/native/keel_host_os.c", "HANDLE h = CreateThread(0, 0, f, 0, 0, 0);\n")
             _write(r, "runtime/native/keel_reactor.c", "int x = pthread_create(&t, 0, f, 0);\n")
             rep = lg.GuardReport()
             lg.check_runtime_thread_boundary(r, rep)
@@ -250,8 +252,13 @@ class TestLintGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
             _write(r, "runtime/keel_wasm_host.mjs", (
-                "export class KeelPanicError extends Error {}\n"
+                'import { KeelPanicError } from "./wasm_host/abi.mjs";\n'
+                "export { KeelPanicError };\n"
                 "setTimeout(fn, Math.min(ms, 2147483647));\n"
+            ))
+            _write(r, "runtime/wasm_host/abi.mjs", (
+                "class KeelPanicError extends Error {}\n"
+                "export { KeelPanicError };\n"
             ))
             rep = lg.GuardReport()
             lg.check_wasm_host_anti_patterns(r, rep)
@@ -260,24 +267,35 @@ class TestLintGuards(unittest.TestCase):
             _write(r, "runtime/keel_wasm_host.mjs", (
                 "class CancelToken extends Error {}\n"
                 "const a = sargs.map(x => x);\n"
+            ))
+            _write(r, "runtime/wasm_host/abi.mjs", (
+                "export class InternalPanic extends Error {}\n"
+            ))
+            _write(r, "runtime/wasm_host/jit_vm.mjs", (
                 "const b = params.map(x => x);\n"
                 "setTimeout(fn, 3000000000);\n"
             ))
             rep2 = lg.GuardReport()
             lg.check_wasm_host_anti_patterns(r, rep2)
-            self.assertEqual(len(_rules_with(rep2, "LG-015")), 4)
+            self.assertEqual(len(_rules_with(rep2, "LG-015")), 5)
 
     def test_lg016_jvm_clr_msbuild_tmpdll(self):
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
             _write(r, "runtime/jvm/KeelRt.java", (
                 "class KTable {\n"
+                "  void ok() { ordered.remove(ordered.size() - 1); }\n"
                 "  void del1() { ordered.remove(i); }\n"
-                "  void del2() { ordered.remove(j); }\n"
                 "}\n"
             ))
-            _write(r, "runtime/clr/KeelClrRt.cs", (
-                "class Table {\n"
+            _write(r, "runtime/jvm/KeelColOps.java", (
+                "final class KeelColOps {\n"
+                "  void del2() { items.remove(j); }\n"
+                "}\n"
+            ))
+            _write(r, "runtime/clr/KeelTable.cs", (
+                "public sealed class Table\n"
+                "{\n"
                 "  void Ok() { items.RemoveAt(items.Count - 1); }\n"
                 "  void Bad() { items.RemoveAt(idx); }\n"
                 "}\n"
@@ -286,26 +304,42 @@ class TestLintGuards(unittest.TestCase):
             _write(r, "compiler/clr/x.keel", 'let cmd = "/out:KeelClrRt.tmp.dll"\n')
             rep = lg.GuardReport()
             lg.check_jvm_clr_anti_patterns(r, rep)
-            self.assertEqual(len(_rules_with(rep, "LG-016")), 4)
+            self.assertEqual(len(_rules_with(rep, "LG-016")), 5)
 
     def test_lg017_ci_and_release_hygiene(self):
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
             _write(r, ".github/workflows/ci.yml", (
                 "jobs:\n"
-                "  new-linux:\n"
+                "  asan-only-ok:\n"
+                "    steps:\n"
+                "      - run: python3 scripts/test_self_hosted.py --only native_c_runtime_asan\n"
+                "  smoke-win-ok:\n"
+                "    steps:\n"
+                "      - run: python scripts/test_self_hosted.py --keel k --no-bootstrap --only native_c_runtime_abi_gc,runtime_dir_precedence,package_manifest_sync\n"
+                "  only-node-missing:\n"
+                "    steps:\n"
+                "      - run: python3 scripts/test_self_hosted.py --keel k --only five_way_differential_parity\n"
+                "  bootstrap-linux-x64:\n"
                 "    steps:\n"
                 "      - uses: actions/setup-java@v4\n"
                 "      - run: apt install dotnet-sdk-10.0\n"
                 "      - run: python3 scripts/test_self_hosted.py --keel k\n"
             ))
+            _write(r, ".github/workflows/release.yml", "jobs:\n  build:\n    steps:\n      - run: echo pkg\n")
             _write(r, "proofs/Makefile", "verify:\n\tpython3 check.py --jobs 4\n")
             _write(r, "scripts/test_self_hosted.py", "def _new_check():\n  if not node:\n    return 0\n")
             _write(r, ".gitattributes", "compiler/**/*.keel text eol=lf\n")
             rep = lg.GuardReport()
             lg.check_ci_and_release_hygiene(r, rep)
             errs = _rules_with(rep, "LG-017")
-            self.assertGreaterEqual(len(errs), 7)
+            locs = {e.location for e in errs}
+            self.assertNotIn(".github/workflows/ci.yml:asan-only-ok", locs)
+            self.assertNotIn(".github/workflows/ci.yml:smoke-win-ok", locs)
+            self.assertIn(".github/workflows/ci.yml:only-node-missing", locs)
+            self.assertIn(".github/workflows/ci.yml:bootstrap-linux-x64", locs)
+            self.assertIn(".github/workflows/release.yml", locs)
+            self.assertGreaterEqual(len(errs), 9)
 
     def test_lg018_python_subprocess_safety(self):
         with tempfile.TemporaryDirectory() as td:
@@ -411,6 +445,14 @@ class TestLintGuards(unittest.TestCase):
             self.assertGreaterEqual(len(_rules_with(rep_m, "LG-007")), 1)
             self.assertGreaterEqual(len(_rules_with(rep_m, "LG-017")), 2)
             self.assertGreaterEqual(len(_rules_with(rep_m, "LG-018")), 2)
+
+    def test_tightened_wave7_baselines(self):
+        self.assertEqual(len(lg.BASELINES["bool_param_mismatch_fingerprints"]), 0)
+        self.assertEqual(len(lg.BASELINES["wasm_error_classes"]), 0)
+        self.assertEqual(len(lg.BASELINES["jvm_ktable_remove_fingerprints"]), 0)
+        self.assertEqual(lg.BASELINES["ci_missing_jvm_require_jobs"], frozenset())
+        self.assertEqual(len(lg.BASELINES["silent_skip_fingerprints"]), 0)
+        self.assertFalse(lg.BASELINES["release_missing_corpus_verify"])
 
     def test_live_repo_zero_errors(self):
         report = lg.run_all_guards(REPO_ROOT)

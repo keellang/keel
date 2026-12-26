@@ -1262,6 +1262,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_sync_jit():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             jit_src = os.path.join(tmp, "wasm_sync_jit_edge.keel")
             jit_wasm = os.path.join(tmp, "wasm_sync_jit_edge.wasm")
@@ -1296,6 +1298,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_async_jit():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             asrc = os.path.join(tmp, "wasm_async_jit_edge.keel")
             awasm = os.path.join(tmp, "wasm_async_jit_edge.wasm")
@@ -1362,6 +1366,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_chan_quantum():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             csrc = os.path.join(tmp, "wasm_chan_quantum.keel")
             cwasm = os.path.join(tmp, "wasm_chan_quantum.wasm")
@@ -1645,6 +1651,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_mutlist_slab():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             test_script = os.path.join(REPO, "runtime/test_wasm_mutlist_slab.mjs")
             run_cmd([node, test_script, "--keel", keel])
@@ -1652,6 +1660,8 @@ def suite_five_way_parity(keel):
 
         def _check_wasm_async_pipeline():
             if not node:
+                if os.environ.get("KEEL_REQUIRE_NODE") == "1":
+                    raise AssertionError("node required when KEEL_REQUIRE_NODE=1")
                 return 0
             test_script = os.path.join(REPO, "runtime/test_wasm_async_pipeline.mjs")
             run_cmd([node, test_script, "--keel", keel])

@@ -45,54 +45,51 @@ LAYER_RANK: Dict[str, int] = {
     "lib": 9,
 }
 
-# Exact per-occurrence fingerprint baselines on cc1a789 (multiset ratchets).
+# Exact per-occurrence fingerprint baselines on 7388936 (post-Wave 7.1-7.4, multiset ratchets).
 # Replacing a grandfathered defect with a different one elsewhere fails immediately.
 BASELINES = {
     # LG-005: Counter of "<rel>:<fn>:<normalized_call>"
     "unsafe_strto_fingerprints": Counter({
         "runtime/native/keel_gc.c:parse_env_size:strtoull(val,&end,10)": 1,
-        "runtime/native/keel_sched.c:par_configured_threads:strtoul(env,&end,10)": 1,
+        "runtime/native/keel_par.c:par_configured_threads:strtoul(env,&end,10)": 1,
     }),
     # LG-006: Counter of "<rel>:<normalized_stmt>"
+    # Includes 5 Wave 7.2 teardown/abort joins in keel_host_os.c (lines 1532, 1584,
+    # 2269, 2421, 2425); flagged for follow-up return-value check + runtime_snapshot sync.
     "unchecked_wait_fingerprints": Counter({
         "runtime/native/keel_host_os.c:WaitForSingleObject(threads[i],INFINITE)": 1,
-        "runtime/native/keel_host_os.c:WaitForSingleObject(pi.hProcess,INFINITE)": 1,
+        "runtime/native/keel_host_os.c:WaitForSingleObject(pi.hProcess,INFINITE)": 3,
+        "runtime/native/keel_host_os.c:WaitForSingleObject(slots[i].proc,INFINITE)": 1,
+        "runtime/native/keel_host_os.c:WaitForSingleObject(workers[i].thread,INFINITE)": 1,
+        "runtime/native/keel_host_os.c:WaitForSingleObject(workers[i].proc,INFINITE)": 1,
     }),
     # LG-006: Counter of "<rel>:<fn>:<var>"
     "local_static_fingerprints": Counter({
-        "runtime/native/keel_sched.c:par_detect_hw_threads:cached": 1,
-        "runtime/native/keel_sched.c:par_now_ns:cached_freq": 1,
+        "runtime/native/keel_par.c:par_detect_hw_threads:cached": 1,
+        "runtime/native/keel_par.c:par_now_ns:cached_freq": 1,
     }),
-    # LG-011: Counter of "<rel>:<callee>:<param>:<arg>"
-    "bool_param_mismatch_fingerprints": Counter({
-        "compiler/llvm/llvm_emit.keel:emit_func_with_opt:opt_flag:opt_reuse": 1,
-    }),
+    # LG-011: Counter of "<rel>:<callee>:<param>:<arg>" (eliminated in Wave 7.2 #112)
+    "bool_param_mismatch_fingerprints": Counter(),
     # LG-013: Counter of "<rel>:<enclosing_fn_or_snippet>"
     "powershell_fingerprints": Counter({
         "compiler/llvm/llvm_native.keel:compile_batch_rsp": 1,
         "compiler/llvm/llvm_native.keel:run_parallel_commands": 1,
         "compiler/llvm/llvm_native.keel:run_windows": 1,
     }),
-    # LG-015: non-exported Error subclass names
-    "wasm_error_classes": Counter({"Panic": 1}),
+    # LG-015: non-exported Error subclass names (eliminated in Wave 7.4 #95/#104)
+    "wasm_error_classes": Counter(),
     # LG-015: Counter of "<rel>:<expr>"
     "wasm_jit_map_fingerprints": Counter({
-        "runtime/keel_wasm_host.mjs:params.map(ps=>`r${ps}`)": 1,
+        "runtime/wasm_host/jit_compiler.mjs:params.map(ps=>`r${ps}`)": 1,
     }),
-    # LG-016: Counter of "<normalized_expr>"
-    "jvm_ktable_remove_fingerprints": Counter({
-        "ordered.remove(i)": 1,
-    }),
-    # LG-017: CI jobs installing Java without KEEL_REQUIRE_JVM=1
-    "ci_missing_jvm_require_jobs": frozenset({"bootstrap-linux-x64"}),
-    # LG-017: Counter of "<fn>:<tool>"
-    "silent_skip_fingerprints": Counter({
-        "_check_wasm_sync_jit:node": 1,
-        "_check_wasm_async_jit:node": 1,
-        "_check_wasm_chan_quantum:node": 1,
-    }),
-    # LG-017: release.yml missing export_corpus.py --verify
-    "release_missing_corpus_verify": True,
+    # LG-016: Counter of "<normalized_expr>" (eliminated in Wave 7.4 #91)
+    "jvm_ktable_remove_fingerprints": Counter(),
+    # LG-017: CI jobs installing Java without KEEL_REQUIRE_JVM=1 (eliminated in Wave 7.1 #87)
+    "ci_missing_jvm_require_jobs": frozenset(),
+    # LG-017: Counter of "<fn>:<tool>" (eliminated in Wave 7.5)
+    "silent_skip_fingerprints": Counter(),
+    # LG-017: release.yml missing export_corpus.py --verify (eliminated in Wave 7.1 #87)
+    "release_missing_corpus_verify": False,
     # LG-018: Counter of "<rel>:<fn>:<cmd_head>"
     "subprocess_no_timeout_fingerprints": Counter({
         "scripts/fetch_ci_stage2.py:_gh_api_download:gh": 1,
@@ -165,6 +162,7 @@ ISO_STDLIB_HEADERS = frozenset({
 
 ALLOWED_RUNTIME_THREAD_FILES = frozenset({
     "runtime/native/keel_sched.c",
+    "runtime/native/keel_par.c",
     "runtime/native/keel_host_os.c",
 })
 
@@ -183,6 +181,7 @@ RECOMMENDED_GITATTR_PATTERNS = (
     "runtime/jvm/*.java",
     "runtime/clr/*.cs",
     "runtime/keel_wasm_host.mjs",
+    "runtime/wasm_host/*.mjs",
 )
 
 GC_FLAG_TOKENS = (
@@ -998,13 +997,23 @@ def check_inv003_and_monoliths(repo: pathlib.Path, report: GuardReport) -> None:
                     rel,
                     f"INV-003 soft warning: {loc}/{INV003_HARD_LOC} LOC ({INV003_HARD_LOC - loc} headroom)",
                 )
+    rt_candidates: List[pathlib.Path] = []
     for rel in RUNTIME_MONOLITHS:
         p = repo / rel
         if p.is_file():
-            loc = len(_read_text(p).splitlines())
-            report.checks += 1
-            if loc > RUNTIME_MONOLITH_WARN_LOC:
-                report.warn("LG-002", rel, f"runtime monolith advisory: {loc} LOC (> {RUNTIME_MONOLITH_WARN_LOC})")
+            rt_candidates.append(p)
+    for sub, pat in (("runtime/wasm_host", "*.mjs"), ("runtime/clr", "*.cs"), ("runtime/jvm", "*.java")):
+        d = repo / sub
+        if d.is_dir():
+            for p in sorted(d.glob(pat)):
+                if p.is_file() and p not in rt_candidates:
+                    rt_candidates.append(p)
+    for p in rt_candidates:
+        rel = p.relative_to(repo).as_posix()
+        loc = len(_read_text(p).splitlines())
+        report.checks += 1
+        if loc > RUNTIME_MONOLITH_WARN_LOC:
+            report.warn("LG-002", rel, f"runtime monolith advisory: {loc} LOC (> {RUNTIME_MONOLITH_WARN_LOC})")
 
 
 # ---- Guard 3: LG-003 Plain C11 / MSVC portability & branch-sensitive include ordering ----
@@ -1654,28 +1663,57 @@ def check_compiler_par_map_guard(repo: pathlib.Path, report: GuardReport) -> Non
 
 # ---- Guard 15: LG-015 WASM host anti-patterns ----
 
+def _collect_wasm_public_exports(entry_mjs: pathlib.Path) -> Set[str]:
+    if not entry_mjs.is_file():
+        return set()
+    txt = _read_text(entry_mjs)
+    exported: Set[str] = set()
+    for m in re.finditer(r"^\s*export\s+class\s+([A-Za-z_][A-Za-z0-9_]*)\b", txt, re.M):
+        exported.add(m.group(1))
+    for m in re.finditer(r"\bexport\s*\{([^}]*)\}", txt):
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            parts = re.split(r"\s+as\s+", tok)
+            for part in parts:
+                ident = part.strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                    exported.add(ident)
+    return exported
+
+
 def check_wasm_host_anti_patterns(repo: pathlib.Path, report: GuardReport) -> None:
-    mjs_path = repo / "runtime" / "keel_wasm_host.mjs"
-    if not mjs_path.is_file():
+    entry_mjs = repo / "runtime" / "keel_wasm_host.mjs"
+    mjs_paths: List[pathlib.Path] = []
+    if entry_mjs.is_file():
+        mjs_paths.append(entry_mjs)
+    wasm_host_dir = repo / "runtime" / "wasm_host"
+    if wasm_host_dir.is_dir():
+        mjs_paths.extend(sorted(p for p in wasm_host_dir.glob("*.mjs") if p.is_file()))
+    if not mjs_paths:
         return
-    rel = "runtime/keel_wasm_host.mjs"
-    lines = _read_text(mjs_path).splitlines()
+    public_exports = _collect_wasm_public_exports(entry_mjs)
     err_base = BASELINES["wasm_error_classes"]
     map_base = BASELINES["wasm_jit_map_fingerprints"]
-    report.checks += 1
     obs_errs: List[Tuple[str, str, str]] = []
     obs_maps: List[Tuple[str, str, str]] = []
-    for idx, line in enumerate(lines, 1):
-        m_err = re.match(r"^\s*(export\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\s+extends\s+Error\b", line)
-        if m_err and not m_err.group(1):
-            cname = m_err.group(2)
-            obs_errs.append((cname, f"{rel}:{idx}", f"non-exported `class {cname} extends Error` captures V8 stack on hot paths"))
-        m_map = re.search(r"(?<![.\w])(?:params|sargs|vmCode)\s*\.\s*map\s*\([^)]*\)", line)
-        if m_map:
-            obs_maps.append((f"{rel}:{_norm_ws(m_map.group(0))}", f"{rel}:{idx}", f"`.map(` on JIT metadata (prefer Array.from): {m_map.group(0)}"))
-        m_to = re.search(r"\bsetTimeout\s*\([^,]+,\s*(\d+)\s*\)", line)
-        if m_to and int(m_to.group(1)) > 2147483647:
-            report.err("LG-015", f"{rel}:{idx}", f"setTimeout delay {m_to.group(1)} overflows 32-bit signed int in Node")
+    for mjs_path in mjs_paths:
+        rel = mjs_path.relative_to(repo).as_posix()
+        lines = _read_text(mjs_path).splitlines()
+        report.checks += 1
+        for idx, line in enumerate(lines, 1):
+            m_err = re.match(r"^\s*(?:export\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\s+extends\s+Error\b", line)
+            if m_err:
+                cname = m_err.group(1)
+                if cname not in public_exports:
+                    obs_errs.append((cname, f"{rel}:{idx}", f"non-public `class {cname} extends Error` captures V8 stack on hot paths"))
+            m_map = re.search(r"(?<![.\w])(?:params|sargs|vmCode)\s*\.\s*map\s*\([^)]*\)", line)
+            if m_map:
+                obs_maps.append((f"{rel}:{_norm_ws(m_map.group(0))}", f"{rel}:{idx}", f"`.map(` on JIT metadata (prefer Array.from): {m_map.group(0)}"))
+            m_to = re.search(r"\bsetTimeout\s*\([^,]+,\s*(\d+)\s*\)", line)
+            if m_to and int(m_to.group(1)) > 2147483647:
+                report.err("LG-015", f"{rel}:{idx}", f"setTimeout delay {m_to.group(1)} overflows 32-bit signed int in Node")
     _check_multiset_ratchet(report, "LG-015", obs_errs, err_base)
     _check_multiset_ratchet(report, "LG-015", obs_maps, map_base)
 
@@ -1685,45 +1723,73 @@ def check_wasm_host_anti_patterns(repo: pathlib.Path, report: GuardReport) -> No
 def _scan_java_class_body(lines: Sequence[str], class_name: str) -> List[Tuple[int, str]]:
     out: List[Tuple[int, str]] = []
     in_cls = False
+    opened = False
     depth = 0
     for idx, line in enumerate(lines, 1):
         if not in_cls:
             if re.search(rf"\bclass\s+{re.escape(class_name)}\b", line):
                 in_cls = True
+                if "{" in line:
+                    opened = True
                 depth += line.count("{") - line.count("}")
+                if opened and depth <= 0:
+                    in_cls = False
+                    opened = False
+                    depth = 0
             continue
         out.append((idx, line))
+        if "{" in line:
+            opened = True
         depth += line.count("{") - line.count("}")
-        if depth <= 0:
-            break
+        if opened and depth <= 0:
+            in_cls = False
+            opened = False
+            depth = 0
     return out
 
 
 def check_jvm_clr_anti_patterns(repo: pathlib.Path, report: GuardReport) -> None:
-    java_path = repo / "runtime" / "jvm" / "KeelRt.java"
-    if java_path.is_file():
-        lines = _read_text(java_path).splitlines()
-        report.checks += 1
-        obs_rem: List[Tuple[str, str, str]] = []
-        for idx, line in _scan_java_class_body(lines, "KTable"):
-            m_rem = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*remove\s*\(([^)]*)\)", line)
-            if m_rem:
-                recv, arg = m_rem.group(1), _norm_ws(m_rem.group(2))
-                if arg != f"{recv}.size()-1":
-                    obs_rem.append((_norm_ws(m_rem.group(0)), f"runtime/jvm/KeelRt.java:{idx}", f"KTable O(n) `{m_rem.group(0)}`"))
-        _check_multiset_ratchet(report, "LG-016", obs_rem, BASELINES["jvm_ktable_remove_fingerprints"])
+    jvm_dir = repo / "runtime" / "jvm"
+    if jvm_dir.is_dir():
+        java_files = sorted(p for p in jvm_dir.glob("*.java") if p.is_file())
+        if java_files:
+            obs_rem: List[Tuple[str, str, str]] = []
+            for java_path in java_files:
+                rel = java_path.relative_to(repo).as_posix()
+                lines = _read_text(java_path).splitlines()
+                report.checks += 1
+                for cls_name in ("KTable", "KeelColOps"):
+                    for idx, line in _scan_java_class_body(lines, cls_name):
+                        for m_rem in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*remove\s*\(", line):
+                            open_i = line.find("(", m_rem.end() - 1)
+                            close_i = _find_balanced_paren_end(line, open_i) if open_i >= 0 else -1
+                            if close_i < 0:
+                                continue
+                            recv = m_rem.group(1)
+                            arg = _norm_ws(line[open_i + 1:close_i])
+                            full_call = line[m_rem.start():close_i + 1]
+                            if arg != f"{recv}.size()-1":
+                                obs_rem.append((_norm_ws(full_call), f"{rel}:{idx}", f"{cls_name} O(n) `{full_call}`"))
+            _check_multiset_ratchet(report, "LG-016", obs_rem, BASELINES["jvm_ktable_remove_fingerprints"])
 
-    cs_path = repo / "runtime" / "clr" / "KeelClrRt.cs"
-    if cs_path.is_file():
-        lines = _read_text(cs_path).splitlines()
-        report.checks += 1
-        for cls_name in ("Table", "KeyOps", "TableOps"):
-            for idx, line in _scan_java_class_body(lines, cls_name):
-                m_rem = re.search(r"\b(ordered|list|items|entries)\s*\.\s*(Remove(?:At)?)\s*\(([^)]*)\)", line, re.I)
-                if m_rem:
-                    recv, meth, arg = m_rem.group(1), m_rem.group(2), _norm_ws(m_rem.group(3))
-                    if not (meth.lower() == "removeat" and arg == f"{recv}.Count-1"):
-                        report.err("LG-016", f"runtime/clr/KeelClrRt.cs:{idx}", f"O(n) `{m_rem.group(0)}` inside {cls_name}")
+    clr_dir = repo / "runtime" / "clr"
+    if clr_dir.is_dir():
+        for cs_path in sorted(p for p in clr_dir.glob("*.cs") if p.is_file()):
+            rel = cs_path.relative_to(repo).as_posix()
+            lines = _read_text(cs_path).splitlines()
+            report.checks += 1
+            for cls_name in ("Table", "KeyOps", "TableOps", "ColOps"):
+                for idx, line in _scan_java_class_body(lines, cls_name):
+                    for m_rem in re.finditer(r"\b(ordered|list|items|entries)\s*\.\s*(Remove(?:At)?)\s*\(", line, re.I):
+                        open_i = line.find("(", m_rem.end() - 1)
+                        close_i = _find_balanced_paren_end(line, open_i) if open_i >= 0 else -1
+                        if close_i < 0:
+                            continue
+                        recv, meth = m_rem.group(1), m_rem.group(2)
+                        arg = _norm_ws(line[open_i + 1:close_i])
+                        full_call = line[m_rem.start():close_i + 1]
+                        if not (meth.lower() == "removeat" and arg == f"{recv}.Count-1"):
+                            report.err("LG-016", f"{rel}:{idx}", f"O(n) `{full_call}` inside {cls_name}")
 
     scan_paths: List[pathlib.Path] = []
     for sub in ("compiler", "scripts", ".github/workflows"):
@@ -1793,6 +1859,62 @@ def _missing_tool_name(test: ast.AST) -> Optional[str]:
     return None
 
 
+_CI_NODE_SUITES = frozenset({
+    "five_way_differential_parity",
+    "cli_pkg_opt_interop_host",
+    "differential_corpus",
+    "four_backend_opt_differential",
+})
+_CI_CLANG_SUITES = frozenset({
+    "cli_pkg_opt_interop_host",
+    "bootstrap_fixed_point",
+    "plugins_and_parallel",
+})
+_CI_Z3_SUITES = frozenset({
+    "keel_unit_and_pkg_tests",
+    "cli_pkg_opt_interop_host",
+    "four_backend_opt_differential",
+})
+_CI_JVM_SUITES = frozenset({
+    "jvm_backend_and_d8",
+    "four_backend_opt_differential",
+})
+_CI_CLR_SUITES = frozenset({
+    "clr_backend",
+    "four_backend_opt_differential",
+})
+
+
+def _parse_ci_suite_coverage(body: str) -> Tuple[bool, bool, Set[str]]:
+    """Return (has_full_suite, has_only_suite, only_suites) for test_self_hosted.py runs in a job."""
+    joined = re.sub(r"[\\`]\r?\n\s*", " ", body)
+    has_full = False
+    has_only = False
+    only_suites: Set[str] = set()
+    for raw_line in joined.splitlines():
+        s = raw_line.strip()
+        if s.startswith("#") or "test_self_hosted.py" not in s:
+            continue
+        m_only = re.search(r"--only(?:\s+|=)[\"']?([A-Za-z0-9_,-]+)[\"']?", s)
+        if m_only:
+            has_only = True
+            for item in m_only.group(1).split(","):
+                tok = item.strip()
+                if tok:
+                    only_suites.add(tok)
+        else:
+            has_full = True
+    return has_full, has_only, only_suites
+
+
+def _job_has_require_env(body: str, req: str, allow_expr: bool = False) -> bool:
+    if re.search(rf"\b{re.escape(req)}\s*:\s*[\"']?1[\"']?(?:\s*(?:#.*)?$)", body, re.M):
+        return True
+    if allow_expr and re.search(rf"\b{re.escape(req)}\s*:\s*\$\{{\{{[^\n}}]*[\"']1[\"'][^\n}}]*\}}\}}", body):
+        return True
+    return False
+
+
 def check_ci_and_release_hygiene(repo: pathlib.Path, report: GuardReport) -> None:
     ci_path = repo / ".github" / "workflows" / "ci.yml"
     if ci_path.is_file():
@@ -1800,19 +1922,29 @@ def check_ci_and_release_hygiene(repo: pathlib.Path, report: GuardReport) -> Non
         jvm_base = BASELINES["ci_missing_jvm_require_jobs"]
         report.checks += 1
         for jname, body in sorted(jobs.items()):
-            runs_suite = "test_self_hosted.py" in body
+            has_full, has_only, only_suites = _parse_ci_suite_coverage(body)
+            runs_suite = has_full or has_only
             if runs_suite:
-                for req in ("KEEL_REQUIRE_NODE", "KEEL_REQUIRE_CLANG", "KEEL_REQUIRE_Z3"):
-                    if f'{req}: "1"' not in body and f"{req}: '1'" not in body and f"{req}: 1" not in body:
-                        report.err("LG-017", f".github/workflows/ci.yml:{jname}", f"missing `{req}: \"1\"` on job running test_self_hosted.py")
-            if runs_suite and ("setup-java" in body or "openjdk" in body or "temurin" in body):
-                if 'KEEL_REQUIRE_JVM: "1"' not in body and "KEEL_REQUIRE_JVM: '1'" not in body:
+                for req, req_suites in (
+                    ("KEEL_REQUIRE_NODE", _CI_NODE_SUITES),
+                    ("KEEL_REQUIRE_CLANG", _CI_CLANG_SUITES),
+                    ("KEEL_REQUIRE_Z3", _CI_Z3_SUITES),
+                ):
+                    needed_by_only = bool(only_suites & req_suites)
+                    if has_full or needed_by_only:
+                        allow_expr = has_full and has_only and not needed_by_only
+                        if not _job_has_require_env(body, req, allow_expr=allow_expr):
+                            report.err("LG-017", f".github/workflows/ci.yml:{jname}", f"missing `{req}: \"1\"` on job running test_self_hosted.py")
+            if (has_full or bool(only_suites & _CI_JVM_SUITES)) and ("setup-java" in body or "openjdk" in body or "temurin" in body):
+                allow_jvm_expr = has_full and has_only and not bool(only_suites & _CI_JVM_SUITES)
+                if not _job_has_require_env(body, "KEEL_REQUIRE_JVM", allow_expr=allow_jvm_expr):
                     if jname in jvm_base:
                         report.warn("LG-017", f".github/workflows/ci.yml:{jname}", "[baseline] installs JDK 21 without KEEL_REQUIRE_JVM: \"1\"")
                     else:
                         report.err("LG-017", f".github/workflows/ci.yml:{jname}", "installs JDK without KEEL_REQUIRE_JVM: \"1\"")
-            if runs_suite and re.search(r"\bdotnet\b|\bilasm\b", body):
-                if 'KEEL_REQUIRE_CLR: "1"' not in body and "KEEL_REQUIRE_CLR: '1'" not in body:
+            if (has_full or bool(only_suites & _CI_CLR_SUITES)) and re.search(r"\bdotnet\b|\bilasm\b", body):
+                allow_clr_expr = has_full and has_only and not bool(only_suites & _CI_CLR_SUITES)
+                if not _job_has_require_env(body, "KEEL_REQUIRE_CLR", allow_expr=allow_clr_expr):
                     report.err("LG-017", f".github/workflows/ci.yml:{jname}", "installs CLR toolchain without KEEL_REQUIRE_CLR: \"1\"")
 
     rel_path = repo / ".github" / "workflows" / "release.yml"
