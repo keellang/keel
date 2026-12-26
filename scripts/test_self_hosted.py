@@ -2734,16 +2734,7 @@ def suite_jvm_backend(keel):
     assert _check_java_major(java, javac) >= 21, f"JDK >= 21 required for JVM backend (found {javac})"
     rt_dir = os.path.join(REPO, "runtime", "jvm")
     java_srcs = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".java"))
-    rt_classes = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".class"))
-    assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.class")), "missing runtime/jvm sources or KeelRt.class"
-    # JDK 21 (major 65) + Android API 34 compatibility check: exact classfile magic/major <= 65 and no hard-linked VirtualThread API
-    for cf in rt_classes:
-        raw = open(cf, "rb").read()
-        assert raw[:4] == b"\xca\xfe\xba\xbe", f"invalid classfile magic in {cf}"
-        major = int.from_bytes(raw[6:8], "big")
-        assert major == 65, f"expected JDK 21 classfile major 65 in {cf}, got {major}"
-        assert b"ofVirtual" not in raw or b"MethodHandles" in raw, f"hard-linked Thread.ofVirtual() in {cf}"
-        checks += 1
+    assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.java")), "missing runtime/jvm Java sources"
     with tempfile.TemporaryDirectory(prefix="keel_jvm_suite_") as tmp:
         corpus = json.loads(open(os.path.join(REPO, "tests/differential/corpus.json"), "r", encoding="utf-8").read())
         d8 = _find_d8()
@@ -2751,12 +2742,22 @@ def suite_jvm_backend(keel):
         if not d8 and os.environ.get("KEEL_REQUIRE_D8") == "1":
             raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
 
-        # 1. Verify runtime/jvm/*.java compiles cleanly targeting JDK 21 (classfile v65)
+        # 1. Verify runtime/jvm/*.java compiles cleanly targeting JDK 21 (classfile v65, no hard-linked Thread.ofVirtual)
         def _check_javac():
             rt_out = os.path.join(tmp, "rt_out")
             os.makedirs(rt_out, exist_ok=True)
             run_cmd([javac, "--release", "21", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
-            return 1
+            rt_classes = sorted(os.path.join(rt_out, f) for f in os.listdir(rt_out) if f.endswith(".class"))
+            assert os.path.isfile(os.path.join(rt_out, "KeelRt.class")), "javac produced no KeelRt.class"
+            local_checks = 0
+            for cf in rt_classes:
+                raw = open(cf, "rb").read()
+                assert raw[:4] == b"\xca\xfe\xba\xbe", f"invalid classfile magic in {cf}"
+                major = int.from_bytes(raw[6:8], "big")
+                assert major == 65, f"expected JDK 21 classfile major 65 in {cf}, got {major}"
+                assert b"ofVirtual" not in raw or b"MethodHandles" in raw, f"hard-linked Thread.ofVirtual() in {cf}"
+                local_checks += 1
+            return 1 + local_checks
 
         # 2. Full 32-case differential corpus parity + Android 14 (API 34) ART D8 compatibility per isolated case dir
         def _run_pos(case):
@@ -3636,7 +3637,7 @@ def suite_runtime_dir_precedence(keel):
         shutil.copy2(keel, fake_keel)
         shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(fake_root, "runtime", "native"))
         jvm_src = os.path.join(REPO, "runtime", "jvm")
-        has_jvm = os.path.isfile(os.path.join(jvm_src, "KeelRt.class"))
+        has_jvm = any(os.path.isfile(os.path.join(jvm_src, f)) for f in ("keel-rt.jar", "KeelRt.class", "KeelRt.java"))
         if has_jvm:
             shutil.copytree(jvm_src, os.path.join(fake_root, "runtime", "jvm"))
 
@@ -3646,12 +3647,16 @@ def suite_runtime_dir_precedence(keel):
         os.makedirs(os.path.join(decoy, "runtime", "jvm"), exist_ok=True)
         with open(os.path.join(decoy, "runtime", "jvm", "KeelRt.class"), "wb") as f:
             f.write(b"NOT_A_CLASS")
+        with open(os.path.join(decoy, "runtime", "jvm", "keel-rt.jar"), "wb") as f:
+            f.write(b"NOT_A_JAR")
+        write_file(os.path.join(decoy, "runtime", "jvm", "KeelRt.java"), "not valid java\n")
         src = os.path.join(decoy, "main.keel")
         write_file(src, "fn main() -> Int = 42\n")
 
         env = make_env()
         env.pop("KEEL_RUNTIME_DIR", None)
         env.pop("KEEL_JVM_RUNTIME_DIR", None)
+        env["KEEL_HOME"] = os.path.join(tmp, "keel_home")
 
         native_out = os.path.join(decoy, "out" + EXE_EXT)
         run_cmd([fake_keel, "--no-cache", "--emit-native", native_out, "--file", src], cwd=decoy, env=env)
