@@ -940,7 +940,7 @@ static uint8_t par_eval_call_above(KeelRt *rt, KeelFrame *base_frame,
                 task->top_frame->hdr.slots[task->top_frame->resume_dst] = res;
                 task->top_frame->resume_dst = -1;
             }
-        } else if (st == KEEL_STEP_PANICKED) {
+        } else if (st == KEEL_STEP_PANICKED || (st == KEEL_STEP_SUSPENDED && task->pending_panic != NULL)) {
             KeelObjFailure *pf = task->pending_panic;
             task->pending_panic = NULL;
             if (!pf) pf = keel_alloc_failure(rt, "panic", 5, keel_no_span());

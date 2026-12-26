@@ -1,0 +1,243 @@
+package keel_self_hosted_tests version "1.0.0"
+module w7f_unbox_suspend_bail_test
+
+import package std module path
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module build.build_cache as bc
+
+fn sb_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn sb_has_sub(hay: String, needle: String) -> Bool / {} = match sb_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn sb_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_w7f_sb_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+pub fn test_w7f_unbox_suspend_bail_spills_on_callee_recover() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn inner_recover_mut(x: Int) -> Int / Mut {",
+    "  match recover {",
+    "    if x > 0 { panic(\"boom_mut\") }",
+    "    0",
+    "  } {",
+    "    .Err(_) => 10,",
+    "    .Ok(v) => v",
+    "  }",
+    "}",
+    "fn inner_recover_pure(x: Int) -> Int / {} {",
+    "  match recover {",
+    "    if x > 0 { panic(\"boom_pure\") }",
+    "    0",
+    "  } {",
+    "    .Err(_) => 7,",
+    "    .Ok(v) => v",
+    "  }",
+    "}",
+    "fn caller_mut_cells(a: Int) -> Int / Mut {",
+    "  let mut acc = a + 5",
+    "  let mut i = 0",
+    "  let mut s = 0",
+    "  while i < 3 {",
+    "    acc = acc + 1",
+    "    let r = inner_recover_mut(1)",
+    "    s = s + acc + r",
+    "    i = i + 1",
+    "  }",
+    "  s",
+    "}",
+    "fn caller_pure_ssa(a: Int) -> Int / {} {",
+    "  let mut acc = a + 10",
+    "  let mut i = 0",
+    "  while i < 4 {",
+    "    let r = inner_recover_pure(1)",
+    "    acc = acc + r + i",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn mid_unbox(a: Int) -> Int / Mut {",
+    "  let mut x = a * 2",
+    "  let r = inner_recover_mut(1)",
+    "  x = x + r",
+    "  x",
+    "}",
+    "fn outer_unbox(a: Int) -> Int / Mut {",
+    "  let mut y = a + 3",
+    "  let m = mid_unbox(y)",
+    "  y + m",
+    "}",
+    "fn caller_indirect(a: Int, f: fn(Int) -> Int / {}) -> Int / {} {",
+    "  let mut acc = a + 20",
+    "  let mut i = 0",
+    "  while i < 3 {",
+    "    acc = acc + f(1) + i",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn par_worker(x: Int) -> Int / {} {",
+    "  let mut acc = x + 10",
+    "  let r = inner_recover_pure(1)",
+    "  acc + r",
+    "}",
+    "fn uncaught_mid(a: Int) -> Int / Mut {",
+    "  let mut x = a + 1",
+    "  if x > 0 { panic(\"escaped_unbox\") }",
+    "  x",
+    "}",
+    "fn uncaught_outer(a: Int) -> Int / Mut {",
+    "  let mut y = a + 2",
+    "  y + uncaught_mid(y)",
+    "}",
+    "fn map_entries_recover(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut idx = 0",
+    "  let mut total = 0",
+    "  while idx < es.len {",
+    "    let p = es[idx]",
+    "    let k = p.0",
+    "    let v = p.1",
+    "    let r = inner_recover_mut(1)",
+    "    total = total + k.byte_len() + v + r",
+    "    idx = idx + 1",
+    "  }",
+    "  total",
+    "}",
+    "fn main() -> Unit / {IO, Mut, Async} {",
+    "  let c1 = caller_mut_cells(100)",
+    "  let c2 = caller_pure_ssa(50)",
+    "  let c3 = outer_unbox(40)",
+    "  let c4 = caller_indirect(10, x => inner_recover_pure(x))",
+    "  let p_small = par.map([1, 2, 3, 4], x => par_worker(x))",
+    "  let mut s5 = 0",
+    "  let mut i5 = 0",
+    "  while i5 < p_small.len { s5 = s5 + p_small[i5]; i5 = i5 + 1 }",
+    "  let big = List[Int].build { out =>",
+    "    let mut k = 0",
+    "    while k < 64 { out.push(k); k = k + 1 }",
+    "  }",
+    "  let p_big = par.map(big, x => par_worker(x))",
+    "  let mut s6 = 0",
+    "  let mut i6 = 0",
+    "  while i6 < p_big.len { s6 = s6 + p_big[i6]; i6 = i6 + 1 }",
+    "  let mu = Mutex[Int].new(5)",
+    "  let m_ok = mu.with_lock { g =>",
+    "    let v = g.get() + inner_recover_mut(1)",
+    "    g.set(v)",
+    "    v",
+    "  }",
+    "  let m_after = mu.with_lock { g => g.get() }",
+    "  let m_poison_ok = match recover { mu.with_lock { g => { g.set(99); panic(\"mu_boom\") } } } {",
+    "    .Err(f) => f.primary == \"mu_boom\",",
+    "    .Ok(_) => false",
+    "  }",
+    "  let m_is_poisoned = match recover { mu.with_lock { g => g.get() } } {",
+    "    .Err(f) => f.primary == \"mutex poisoned\",",
+    "    .Ok(_) => false",
+    "  }",
+    "  let esc = match recover { uncaught_outer(5) } {",
+    "    .Err(f) => f.primary,",
+    "    .Ok(_) => \"none\"",
+    "  }",
+    "  let mp = Map[String, Int].build { b =>",
+    "    ignore(b.insert(\"a\", 5))",
+    "    ignore(b.insert(\"bb\", 15))",
+    "    ignore(b.insert(\"ccc\", 25))",
+    "  }",
+    "  let c_map = map_entries_recover(mp)",
+    "  ignore(io.println(\"\${c1}|\${c2}|\${c3}|\${c4}|\${s5}|\${s6}|\${m_ok}|\${m_after}|\${m_poison_ok}|\${m_is_poisoned}|\${esc}|\${c_map}\"))",
+    "}"
+  ].join("\n")
+
+  let raw_v = ir_source.lower("w7f_sb.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let ll_raw = lemit.emit_program(labi.native64(), raw_v)
+  let ll_opt = lemit.emit_program(labi.native64(), opt_v)
+
+  // Ensure both unoptimized and optimized IR emit unboxed suspend_bail paths,
+  // and that map_entries_recover actually fuses Map.entries() (exercising
+  // emit_suspend_restore across callee recover).
+  if !sb_has_sub(ll_raw, "suspend_bail:") || !sb_has_sub(ll_opt, "suspend_bail:") {
+    return .Err("expected unboxed suspend_bail blocks in both raw and opt IR")
+  }
+  if !sb_has_sub(ll_opt, "keel.map_entries_fuse_step") {
+    return .Err("expected map_entries_recover to fuse Map.entries() in opt IR")
+  }
+
+  // Expected:
+  //   c1 = (106+10) + (107+10) + (108+10) = 351
+  //   c2 = 60 + (7+0) + (7+1) + (7+2) + (7+3) = 94
+  //   c3 = y=43, mid=(86+10)=96, 43+96 = 139
+  //   c4 = 30 + (7+0) + (7+1) + (7+2) = 54
+  //   s5 = sum_{x=1..4}(x+17) = 18+19+20+21 = 78
+  //   s6 = sum_{x=0..63}(x+17) = 64*63/2 + 64*17 = 2016 + 1088 = 3104
+  //   m_ok = 15, m_after = 15, m_poison_ok = true, m_is_poisoned = true, esc = escaped_unbox
+  //   c_map = (1+5+10) + (2+15+10) + (3+25+10) = 16 + 27 + 38 = 81
+  let want = "351|94|139|54|78|3104|15|15|true|true|escaped_unbox|81"
+  let ev_out = await ir_eval.eval_program(opt_v)
+  match ev_out.result {
+    .Ok(_) => unit,
+    .Err(f) => return .Err("ir_eval unexpected panic: ${f.primary}")
+  }
+
+  let dir = sb_temp_dir("repro")?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let rt_dir = lc.default_runtime_dir()?
+  let variants = [("raw", raw_v), ("opt", opt_v)]
+  let mut vi = 0
+  while vi < variants.len {
+    let (tag, prog) = variants[vi]
+    let exe = path.join(dir, "w7f_sb_${tag}${suffix}")
+    match lc.emit_executable(.None, false, .ArchHost, rt_dir, exe, prog) {
+      .Err(e) => { bc.remove_tree(dir); return .Err("emit_executable(${tag}) failed: ${e}") },
+      .Ok(_) => unit
+    }
+    let (rc1, out1_b, err1_b) = lc.run_executable_args(exe, [], .None, [])?
+    let out1 = out1_b.to_string()?
+    let (rc2, out2_b, err2_b) = lc.run_executable_args(exe, [], .None, [("KEEL_GC_STRESS", "1")])?
+    let out2 = out2_b.to_string()?
+    if rc1 != 0 || !sb_has_sub(out1, want) {
+      bc.remove_tree(dir)
+      return .Err("native(${tag}) mismatch: rc=${rc1} want=${want} got=${out1} err=${err1_b.to_string()?}")
+    }
+    if rc2 != 0 || !sb_has_sub(out2, want) {
+      bc.remove_tree(dir)
+      return .Err("KEEL_GC_STRESS(${tag}) mismatch: rc=${rc2} want=${want} got=${out2} err=${err2_b.to_string()?}")
+    }
+    vi = vi + 1
+  }
+  bc.remove_tree(dir)
+  .Ok(unit)
+}
