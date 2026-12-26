@@ -503,13 +503,16 @@ pub fn test_w6_net_full_buffer_write() -> Result[Unit, String] / {IO, Mut} {
   let body = lines[2..<lines.len].join("\n").concat("\nfn main() -> Int / {} = 0")
   let p = iv.program(ir_source.lower("net.keel", body)?)
   let mut verified = false
+  let mut has_cell_new = false
   p.functions.for_each(f => {
     if f.params.len == 2 && f.params[1] == ir.IrTy.TBytes {
       let mut data = -1
       let mut total = -1
-      let zero_lits = MutSet[Int].new()
-      let eq_ops = MutMap[Int, (Int, Int)].new()
+      let chunk_lits = MutSet[Int].new()
+      let le_ops = MutMap[Int, (Int, Int)].new()
       let by_lbl = MutMap[Int, ir.Block].new()
+      let mut fn_has_tcp_write = false
+      let mut fn_has_cell = false
       f.blocks.for_each(b => {
         ignore(by_lbl.insert(b.label, b))
         if b.label == f.entry {
@@ -520,46 +523,26 @@ pub fn test_w6_net_full_buffer_write() -> Result[Unit, String] / {IO, Mut} {
           })
         }
         b.code.for_each(ins => match ins.op {
-          .Lit(.LInt(0)) => ignore(zero_lits.insert(ins.dst)),
-          .Binary("==") if ins.args.len == 2 => ignore(eq_ops.insert(ins.dst, (ins.args[0], ins.args[1]))),
+          .Lit(.LInt(65536)) => ignore(chunk_lits.insert(ins.dst)),
+          .Binary("<=") if ins.args.len == 2 => ignore(le_ops.insert(ins.dst, (ins.args[0], ins.args[1]))),
+          .AsyncIoOp("tcp_write") => { fn_has_tcp_write = true },
+          .CellNew => { fn_has_cell = true },
           _ => unit
         })
       })
-      // Match short-circuit `off == 0 && step_end == total`:
-      // b_off branches on (off == 0) to b_end and short-circuits false to b_cond;
-      // b_end computes (step_end == total) -> b_cond;
-      // b_cond branches true -> b_direct forwarding original `data` -> b_join feeding tcp_write.
-      f.blocks.for_each(b_off => match b_off.term {
-        .Branch(c1, y1, n1) => match eq_ops.get(c1) {
-          .Some((_, rhs1)) if zero_lits.contains(rhs1) && n1.args.len == 1 && n1.args[0] == c1 => {
-            match (by_lbl.get(y1.label), by_lbl.get(n1.label)) {
-              (.Some(b_end), .Some(b_cond)) if b_cond.params.len == 1 => match b_end.term {
-                .Goto(ge) if ge.label == b_cond.label && ge.args.len == 1 => match eq_ops.get(ge.args[0]) {
-                  .Some((_, rhs2)) if rhs2 == total => match b_cond.term {
-                    .Branch(c2, y2, _) if c2 == b_cond.params[0].0 => match by_lbl.get(y2.label) {
-                      .Some(b_dir) => match b_dir.term {
-                        .Goto(j) if j.args.len == 1 && j.args[0] == data => match by_lbl.get(j.label) {
-                          .Some(b_join) if b_join.params.len == 1 => {
-                            let chunk = b_join.params[0].0
-                            b_join.code.for_each(ins => match ins.op {
-                              .AsyncIoOp("tcp_write") if ins.args.len == 2 && ins.args[1] == chunk => { verified = true },
-                              _ => unit
-                            })
-                          },
-                          _ => unit
-                        },
-                        _ => unit
-                      },
-                      _ => unit
-                    },
-                    _ => unit
-                  },
-                  _ => unit
-                },
-                _ => unit
+      // Match single-shot fast path `if total <= 65536 { await net.tcp_write(self.handle, data)? ... }`:
+      // b_le branches true on (total <= 65536) directly to b_fast forwarding original `data` to tcp_write.
+      f.blocks.for_each(b_le => match b_le.term {
+        .Branch(c1, y1, _) => match le_ops.get(c1) {
+          .Some((lhs1, rhs1)) if lhs1 == total && chunk_lits.contains(rhs1) => match by_lbl.get(y1.label) {
+            .Some(b_fast) => b_fast.code.for_each(ins => match ins.op {
+              .AsyncIoOp("tcp_write") if ins.args.len == 2 && ins.args[1] == data => {
+                verified = true
+                if fn_has_tcp_write && fn_has_cell { has_cell_new = true }
               },
               _ => unit
-            }
+            }),
+            _ => unit
           },
           _ => unit
         },
@@ -568,7 +551,10 @@ pub fn test_w6_net_full_buffer_write() -> Result[Unit, String] / {IO, Mut} {
     }
   })
   if !verified {
-    return .Err("expected write_all to gate direct Bytes forwarding on off==0 && step_end==total into tcp_write")
+    return .Err("expected write_all to gate direct Bytes forwarding on total<=65536 into tcp_write")
+  }
+  if has_cell_new {
+    return .Err("expected write_all fast path to avoid CellNew allocation")
   }
   .Ok(unit)
 }
