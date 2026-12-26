@@ -87,6 +87,8 @@ public final class KeelRt {
     public static final Object UNIT = new KUnit();
     static final byte[] EMPTY_BYTES = new byte[0];
     static final KBytes EMPTY_KBYTES = new KBytes(EMPTY_BYTES, 0, 0);
+    private static final int MAX_TLS_BYTE_BUF = 524288;
+    private static final ThreadLocal<byte[]> TLS_BYTE_BUF = new ThreadLocal<byte[]>();
     static final Object[] EMPTY_OBJS = new Object[0];
     public static final KVariant OPT_NONE = new KVar0("Option", "None");
     private static final int ZERO_VARIANT_CACHE_MAX = 1024;
@@ -154,13 +156,23 @@ public final class KeelRt {
         }
     }
     static final class KByteBuilder {
-        byte[] buf = new byte[16];
+        byte[] buf;
         int len = 0;
+        KByteBuilder() {
+            byte[] t = TLS_BYTE_BUF.get();
+            if (t != null) {
+                TLS_BYTE_BUF.set(null);
+                this.buf = t;
+            } else {
+                this.buf = new byte[16];
+            }
+        }
         void ensure(int extra) {
+            if (buf.length - len >= extra) return;
             int need = len + extra;
-            if (need <= buf.length) return;
+            if (need < 0) throw new OutOfMemoryError("byte builder overflow");
             int cap = buf.length * 2;
-            if (cap < need) cap = need;
+            if (cap < 0 || cap < need) cap = need;
             buf = Arrays.copyOf(buf, cap);
         }
         private void growPush(byte b) { ensure(1); buf[len++] = b; }
@@ -179,6 +191,21 @@ public final class KeelRt {
             len += n;
         }
         KBytes freezeBytes() { return new KBytes(Arrays.copyOf(buf, len), 0, len); }
+        KBytes takeBytes() {
+            byte[] b = buf;
+            int n = len;
+            buf = EMPTY_BYTES;
+            len = 0;
+            if (b.length > 0 && b.length <= MAX_TLS_BYTE_BUF) {
+                byte[] cur = TLS_BYTE_BUF.get();
+                if (cur == null || b.length > cur.length) {
+                    TLS_BYTE_BUF.set(b);
+                    return n == 0 ? EMPTY_KBYTES : new KBytes(Arrays.copyOf(b, n), 0, n);
+                }
+            }
+            if (n == 0) return EMPTY_KBYTES;
+            return new KBytes(n == b.length ? b : Arrays.copyOf(b, n), 0, n);
+        }
     }
     static final class KSimd {
         final int kind; // 0=U8x16, 1=I32x4, 2=I64x2, 3=F64x2
@@ -3377,7 +3404,7 @@ public final class KeelRt {
         Object x = b.inner;
         b.frozen = true;
         b.inner = null;
-        return x instanceof KByteBuilder ? ((KByteBuilder) x).freezeBytes() : x;
+        return x instanceof KByteBuilder ? ((KByteBuilder) x).takeBytes() : x;
     }
     public static Object sliceBorrow(int spanId, Object recv, Object rangeObj) {
         KBytes view = asView(recv);
@@ -5423,6 +5450,44 @@ public final class KeelRt {
     public static void byteBuilderPushByte(Object bObj, long byteVal, int spanId) {
         if ((byteVal & ~255L) != 0L) panicByteRange(spanId);
         unwrapByteBuilder(bObj).fastPush((byte) byteVal);
+    }
+    public static void checkByteRange(long byteVal, int spanId) {
+        if ((byteVal & ~255L) != 0L) panicByteRange(spanId);
+    }
+    public static void byteBuilderPushU64LE(Object bObj, long word) {
+        KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        LE_LONG.set(a, i, word);
+        bb.len = i + 8;
+    }
+    public static boolean byteBuilderTryPush8(
+        Object bObj,
+        long b0, long b1, long b2, long b3,
+        long b4, long b5, long b6, long b7
+    ) {
+        if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & ~255L) != 0L) return false;
+        KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        a[i] = (byte) b0;
+        a[i + 1] = (byte) b1;
+        a[i + 2] = (byte) b2;
+        a[i + 3] = (byte) b3;
+        a[i + 4] = (byte) b4;
+        a[i + 5] = (byte) b5;
+        a[i + 6] = (byte) b6;
+        a[i + 7] = (byte) b7;
+        bb.len = i + 8;
+        return true;
     }
     public static void byteBuilderSetByte(Object bObj, long idx, long byteVal, int spanId) {
         KBuilder b = (KBuilder) bObj;
