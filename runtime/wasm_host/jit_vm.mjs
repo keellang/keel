@@ -1099,11 +1099,6 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
             case OP_BYTE_VIEW_LEN: slots[d] = BigInt(slots[a0].length); continue;
             case OP_BYTE_VIEW_AT: slots[d] = byteViewAt(slots[a0], slots[a1], sites[p >> 2].at); continue;
             case OP_STR_RUNE_LEN: slots[d] = BigInt(countRunes(slots[a0])); continue;
-          case OP_SHOW_SCALAR: {
-            const sv = slots[a0];
-            slots[d] = typeof sv === "bigint" ? sv.toString() : scalarString(sv);
-            continue;
-          }
 
             case OP_CALL_DIRECT_VM: {
               const ci = vcall[p >> 2];

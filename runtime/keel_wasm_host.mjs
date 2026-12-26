@@ -550,14 +550,14 @@ class Runtime {
     if (!budget) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null) {
-        if (depth < 128 && process.env.KEEL_WASM_NO_JIT !== "1") {
+        if (depth < 128 && (typeof process === "undefined" || !process.env || process.env.KEEL_WASM_NO_JIT !== "1")) {
           let aj = fn._asyncJit;
           if (aj === undefined) {
             const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
             if (cnt >= 2) aj = this.compileAsyncVmFn(fn);
           }
           if (aj && args.length === fn.params.length) {
-            if (process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+            if (typeof process !== "undefined" && process.env && process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
               (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
             }
             const n = args.length;
