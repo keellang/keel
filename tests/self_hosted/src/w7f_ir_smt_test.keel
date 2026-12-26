@@ -1,0 +1,210 @@
+package keel_self_hosted_tests version "1.0.0"
+module w7f_ir_smt_test
+
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_smt as smt
+import package keel_compiler module build.opt_verify as ov_z3
+
+fn has_sub(s: String, sub: String) -> Bool / {} {
+  let a = s.bytes()
+  let b = sub.bytes()
+  if b.len == 0 { return true }
+  if b.len > a.len { return false }
+  let mut i = 0
+  while i + b.len <= a.len {
+    if a[i..<(i + b.len)] == b { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn require_z3() -> Result[Option[String], String] / IO {
+  let req = match io.get_env("KEEL_REQUIRE_Z3") { .Ok(.Some("1")) => true, _ => false }
+  match ov_z3.find_z3() {
+    .Ok(p) => .Ok(.Some(p)),
+    .Err(e) => if req { .Err("KEEL_REQUIRE_Z3=1 but ${e}") } else { .Ok(.None) }
+  }
+}
+
+fn mk_fn(name: String, params: List[ir.IrTy], ret: ir.IrTy, blocks: List[ir.Block]) -> ir.Func / {} =
+  ir.Func(name, [], params, ret, .Some([]), [], 0, blocks, false)
+
+fn mk_ins(dst: Int, ty: ir.IrTy, op: ir.Opcode, args: List[Int]) -> ir.Instr / {} =
+  ir.Instr(dst, ty, op, args, diag.no_span())
+
+fn check_z3_status(z3: String, ob: smt.Obligation, expect_unsat: Bool, label: String) -> Result[Unit, String] / IO {
+  let smt2 = match ob.ob_smt2 {
+    .Some(s) => s,
+    .None => return .Err("${label}: expected ob_smt2, got ${smt.kind_to_string(ob.ob_kind)}")
+  }
+  let status = ov_z3.check_smt2(z3, smt2, 15)?
+  match (expect_unsat, status) {
+    (true, .Unsat) => .Ok(unit),
+    (false, .Sat(_)) => .Ok(unit),
+    _ => .Err("${label}: unexpected Z3 result (expect_unsat=${expect_unsat})")
+  }
+}
+
+pub fn test_w7f_ir_smt_nan_bytes_len_and_edge_lits() -> Result[Unit, String] / {IO, Mut} {
+  let z3_opt = require_z3()?
+  let sp = diag.no_span()
+
+  // 1a. Two distinct NaN literals must NOT emit contradictory k_fp_to_bits axioms.
+  let nan_a = 0x7ff8_0000_0000_0001
+  let nan_b = -0x0007_ffff_ffff_ffff // 0xfff8_0000_0000_0001
+  let nan_src = mk_fn("nan_pair", [], .TInt, [
+    ir.Block(0, [], [
+      mk_ins(1, .TFloat, .Lit(.LFloat(nan_a)), []),
+      mk_ins(2, .TFloat, .Lit(.LFloat(nan_b)), []),
+      mk_ins(3, .TInt, .Lit(.LInt(42)), [])
+    ], .Return(3))
+  ])
+  let nan_dst = mk_fn("nan_pair", [], .TInt, [
+    ir.Block(0, [], [mk_ins(1, .TInt, .Lit(.LInt(99)), [])], .Return(1))
+  ])
+  let nan_ob = smt.emit_func_obligation([], nan_src, nan_dst, 0)
+  match nan_ob.ob_smt2 {
+    .Some(s) => if has_sub(s, "k_fp_to_bits") {
+      return .Err("NaN literals must not emit k_fp_to_bits axioms")
+    },
+    .None => return .Err("nan_pair missing ob_smt2")
+  }
+
+  // 1b. Unary("-") NaN fold must also fail closed (Sat), never vacuous Unsat.
+  let neg_nan_src = mk_fn("neg_nan", [], .TInt, [
+    ir.Block(0, [], [
+      mk_ins(1, .TFloat, .Lit(.LFloat(nan_a)), []),
+      mk_ins(2, .TFloat, .Unary("-"), [1]),
+      mk_ins(3, .TFloat, .Lit(.LFloat(nan_b)), []),
+      mk_ins(4, .TInt, .Lit(.LInt(42)), [])
+    ], .Return(4))
+  ])
+  let neg_nan_ob = smt.emit_func_obligation([], neg_nan_src, nan_dst, 0)
+
+  // 1c. Positive control: finite float literal 1.5 retains k_fp_to_bits axiom.
+  let fin_bits = 0x3ff8_0000_0000_0000
+  let fin_src = mk_fn("fin_bits", [], .TInt, [
+    ir.Block(0, [], [
+      mk_ins(1, .TFloat, .Lit(.LFloat(fin_bits)), []),
+      mk_ins(2, .TInt, .IntOp("to_bits"), [1])
+    ], .Return(2))
+  ])
+  let fin_dst = mk_fn("fin_bits", [], .TInt, [
+    ir.Block(0, [], [mk_ins(1, .TInt, .Lit(.LInt(fin_bits)), [])], .Return(1))
+  ])
+  let fin_ob = smt.emit_func_obligation([], fin_src, fin_dst, 0)
+  match fin_ob.ob_smt2 {
+    .Some(s) => if !has_sub(s, "k_fp_to_bits") {
+      return .Err("finite float literal must keep k_fp_to_bits axiom")
+    },
+    .None => return .Err("fin_bits missing ob_smt2")
+  }
+
+  // 2. FieldGet("len") on TBytes must bridge to k_bytes_len.
+  let bytes_src = mk_fn("bytes_len", [], .TInt, [
+    ir.Block(0, [], [
+      mk_ins(1, .TBytes, .Lit(.LBytes(b"hello")), []),
+      mk_ins(2, .TInt, .FieldGet("len"), [1])
+    ], .Return(2))
+  ])
+  let bytes_ok = mk_fn("bytes_len", [], .TInt, [
+    ir.Block(0, [], [mk_ins(1, .TInt, .Lit(.LInt(5)), [])], .Return(1))
+  ])
+  let bytes_bad = mk_fn("bytes_len", [], .TInt, [
+    ir.Block(0, [], [mk_ins(1, .TInt, .Lit(.LInt(6)), [])], .Return(1))
+  ])
+  let bytes_ok_ob = smt.emit_func_obligation([], bytes_src, bytes_ok, 0)
+  let bytes_bad_ob = smt.emit_func_obligation([], bytes_src, bytes_bad, 0)
+  match bytes_ok_ob.ob_smt2 {
+    .Some(s) => if !has_sub(s, "k_bytes_len") {
+      return .Err("TBytes FieldGet(\"len\") must emit k_bytes_len")
+    },
+    .None => return .Err("bytes_len missing ob_smt2")
+  }
+
+  // 3a. env.lits propagation across CFG diamond when all incoming edges agree.
+  let edge_ok_src = mk_fn("edge_lit_ok", [.TBool], .TString, [
+    ir.Block(0, [(1, .TBool)], [
+      mk_ins(2, .TString, .Lit(.LString("foo")), [])
+    ], .Branch(1, ir.Edge(1, []), ir.Edge(2, []))),
+    ir.Block(1, [], [], .Goto(ir.Edge(3, [2]))),
+    ir.Block(2, [], [], .Goto(ir.Edge(3, [2]))),
+    ir.Block(3, [(3, .TString)], [
+      mk_ins(4, .TString, .Lit(.LString("bar")), []),
+      mk_ins(5, .TString, .StringOp("concat"), [3, 4])
+    ], .Return(5))
+  ])
+  let edge_dst = mk_fn("edge_lit_ok", [.TBool], .TString, [
+    ir.Block(0, [(1, .TBool)], [
+      mk_ins(2, .TString, .Lit(.LString("foobar")), [])
+    ], .Return(2))
+  ])
+  let edge_ok_ob = smt.emit_func_obligation([], edge_ok_src, edge_dst, 0)
+
+  // 3b. Disagreeing literals across edges must NOT propagate.
+  let edge_disagree_src = mk_fn("edge_lit_bad", [.TBool], .TString, [
+    ir.Block(0, [(1, .TBool)], [
+      mk_ins(2, .TString, .Lit(.LString("foo")), []),
+      mk_ins(3, .TString, .Lit(.LString("baz")), [])
+    ], .Branch(1, ir.Edge(1, []), ir.Edge(2, []))),
+    ir.Block(1, [], [], .Goto(ir.Edge(3, [2]))),
+    ir.Block(2, [], [], .Goto(ir.Edge(3, [3]))),
+    ir.Block(3, [(4, .TString)], [
+      mk_ins(5, .TString, .Lit(.LString("bar")), []),
+      mk_ins(6, .TString, .StringOp("concat"), [4, 5])
+    ], .Return(6))
+  ])
+  let edge_disagree_ob = smt.emit_func_obligation([], edge_disagree_src, edge_dst, 0)
+
+  // 3c. Mixed literal and runtime param across edges must NOT propagate.
+  let edge_mixed_src = mk_fn("edge_lit_mix", [.TBool, .TString], .TString, [
+    ir.Block(0, [(1, .TBool), (2, .TString)], [
+      mk_ins(3, .TString, .Lit(.LString("foo")), [])
+    ], .Branch(1, ir.Edge(1, []), ir.Edge(2, []))),
+    ir.Block(1, [], [], .Goto(ir.Edge(3, [3]))),
+    ir.Block(2, [], [], .Goto(ir.Edge(3, [2]))),
+    ir.Block(3, [(4, .TString)], [
+      mk_ins(5, .TString, .Lit(.LString("bar")), []),
+      mk_ins(6, .TString, .StringOp("concat"), [4, 5])
+    ], .Return(6))
+  ])
+  let edge_mixed_dst = mk_fn("edge_lit_mix", [.TBool, .TString], .TString, [
+    ir.Block(0, [(1, .TBool), (2, .TString)], [
+      mk_ins(3, .TString, .Lit(.LString("foobar")), [])
+    ], .Return(3))
+  ])
+  let edge_mixed_ob = smt.emit_func_obligation([], edge_mixed_src, edge_mixed_dst, 0)
+
+  // 3d. Loop back-edge with a different literal must overwrite/clear header env.lits.
+  let loop_src = mk_fn("loop_lit", [.TBool], .TString, [
+    ir.Block(0, [(1, .TBool)], [
+      ir.Instr(2, .TString, .Lit(.LString("foo")), [], sp)
+    ], .Goto(ir.Edge(1, [2, 1]))),
+    ir.Block(1, [(3, .TString), (4, .TBool)], [
+      mk_ins(5, .TString, .Lit(.LString("baz")), []),
+      mk_ins(6, .TBool, .Lit(.LBool(false)), [])
+    ], .Branch(4, ir.Edge(1, [5, 6]), ir.Edge(2, [3]))),
+    ir.Block(2, [(7, .TString)], [
+      mk_ins(8, .TString, .Lit(.LString("bar")), []),
+      mk_ins(9, .TString, .StringOp("concat"), [7, 8])
+    ], .Return(9))
+  ])
+  let loop_ob = smt.emit_func_obligation([], loop_src, edge_dst, 2)
+
+  match z3_opt {
+    .None => .Ok(unit),
+    .Some(z3) => {
+      check_z3_status(z3, nan_ob, false, "nan_pair_unsound_dst")?
+      check_z3_status(z3, neg_nan_ob, false, "neg_nan_unsound_dst")?
+      check_z3_status(z3, fin_ob, true, "fin_bits_roundtrip")?
+      check_z3_status(z3, bytes_ok_ob, true, "bytes_len_5")?
+      check_z3_status(z3, bytes_bad_ob, false, "bytes_len_6_unsound")?
+      check_z3_status(z3, edge_ok_ob, true, "edge_lit_agree")?
+      check_z3_status(z3, edge_disagree_ob, false, "edge_lit_disagree")?
+      check_z3_status(z3, edge_mixed_ob, false, "edge_lit_mixed")?
+      check_z3_status(z3, loop_ob, false, "loop_lit_backedge")?
+      .Ok(unit)
+    }
+  }
+}

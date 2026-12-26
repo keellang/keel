@@ -232,6 +232,9 @@ fn string_lit(c: Ctx, b: Bytes, blob: Bool) -> String / Mut {
   name
 }
 
+fn nan_bits(bits: Int) -> Bool / {} =
+  ((bits >>> 52) & 2047) == 2047 && (bits & 0x000f_ffff_ffff_ffff) != 0
+
 fn literal(c: Ctx, v: ir.Literal) -> String / Mut = match v {
   .LUnit => "0", .LBool(b) => truth(b), .LInt(n) => bv(c.euf, n),
   .LRune(n) => if c.euf { (n & 0xffff_ffff).to_string() } else { "#x${hex(n, 8)}" },
@@ -239,7 +242,9 @@ fn literal(c: Ctx, v: ir.Literal) -> String / Mut = match v {
   .LFloat(bits) => {
     let n = bv(c.euf, bits)
     let fp = if c.euf { n } else { "((_ to_fp 11 53) ${n})" }
-    equal(c, uf(c, "k_fp_to_bits", [fp], [.Fp64], .Bv64), n)
+    if !nan_bits(bits) {
+      equal(c, uf(c, "k_fp_to_bits", [fp], [.Fp64], .Bv64), n)
+    }
     fp
   }
 }
@@ -650,7 +655,13 @@ fn encode_instr(c: Ctx, env: Env, i: ir.Instr) -> Expr / Mut {
     .TupleGet(k) => pure_expr(project(c, "k_tuple_get_${k}_${tag(s)}", xs[0], s)),
     .Construct(n) => construct(c, n, xs, ss),
     .Copy(ks) => copy_record(c, owner(env, i.args[0], "anon"), need(env.types.get(i.args[0])), ks, xs, ss),
-    .FieldGet(k) => pure_expr(field(c, owner(env, i.args[0], "builtin"), k, xs[0], s)),
+    .FieldGet(k) => {
+      if k == "len" && need(env.types.get(i.args[0])) == ir.IrTy.TBytes && s == .Bv64 {
+        pure_expr(project(c, "k_bytes_len", xs[0], .Bv64))
+      } else {
+        pure_expr(field(c, owner(env, i.args[0], "builtin"), k, xs[0], s))
+      }
+    },
     .Variant(n, t) => pure_expr(variant(c, "var", n, t, xs, ss)),
     .TagIs(t) => pure_expr(project(c, "k_tag_is_${ident(t)}", xs[0], .Boolean)),
     .Payload(k) => pure_expr(project(c, "k_payload_${k}_${tag(s)}", xs[0], s)),
@@ -725,7 +736,7 @@ fn graph(f: ir.Func) -> Graph / Mut {
 }
 
 record State(ok: String, ptag: String, pspan: String)
-record Incoming(guard: String, state: State, args: List[String])
+record Incoming(guard: String, state: State, args: List[String], arg_lits: List[Option[ir.Literal]])
 record Flow(c: Ctx, prefix: String, g: Graph, env: Env, entry: Int, limit: Int, req_bound: Int,
   inlines: MutMap[String, ir.Func], depth: Int, any_cyclic: MutList[Bool],
   incoming: MutMap[(Int, Int), List[Incoming]], fuel: MutList[String],
@@ -770,10 +781,42 @@ fn arrive(p: Flow, b: ir.Block, initial: Bool, inputs: List[String], es: List[In
     let (id, t) = b.params[j]
     let s = sort(t)
     let k = j
-    let expr = choose(default_val(p.c.euf, s), es.map(e => (e.guard, e.args[k])))
+    let mut common: Option[ir.Literal] = .None
+    let mut first_arg: Option[String] = .None
+    let mut same_arg = true
+    let mut agree = true
+    let mut ei = 0
+    while ei < es.len && agree {
+      if es[ei].guard != "false" {
+        match es[ei].arg_lits[k] {
+          .None => { agree = false },
+          .Some(lit) => match common {
+            .None => {
+              common = .Some(lit)
+              first_arg = .Some(es[ei].args[k])
+            },
+            .Some(prev) => {
+              if prev != lit { agree = false }
+              else if match first_arg { .Some(fa) => es[ei].args[k] != fa, .None => true } {
+                same_arg = false
+              }
+            }
+          }
+        }
+      }
+      ei = ei + 1
+    }
+    let expr = match (common, first_arg) {
+      (.Some(_), .Some(fa)) if agree && same_arg => fa,
+      _ => choose(default_val(p.c.euf, s), es.map(e => (e.guard, e.args[k])))
+    }
     ignore(p.env.values.insert(id, temp(p, "_p", s, expr)))
     ignore(p.env.lits.remove(id))
     ignore(p.env.closures.remove(id))
+    match common {
+      .Some(lit) if agree && same_arg => ignore(p.env.lits.insert(id, lit)),
+      _ => unit
+    }
     j = j + 1
   }
   (reach, State(ok, pt, ps))
@@ -787,8 +830,9 @@ fn send_edge(p: Flow, iter: Int, id: Int, state: State, guard: String, e: ir.Edg
   } else {
     let key = (next, e.label)
     let args = e.args.map(x => need(p.env.values.get(x)))
+    let arg_lits = e.args.map(x => p.env.lits.get(x))
     let es: List[Incoming] = match p.incoming.get(key) { .Some(xs) => xs, .None => [] }
-    ignore(p.incoming.insert(key, r.append(es, Incoming(guard, state, args))))
+    ignore(p.incoming.insert(key, r.append(es, Incoming(guard, state, args, arg_lits))))
   }
 }
 
