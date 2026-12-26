@@ -1023,17 +1023,21 @@ public final class KeelRt {
             itemI64[slot] = vi;
         }
 
+        private void addSmall(long h, long ki, Object k, long vi, Object v) {
+            if (hashes == null || shared) ensureSmallWritable();
+            int slot = count;
+            hashes[slot] = h;
+            if (k == UNBOXED_I64) putKeyI64(slot, ki, SMALL_CAP);
+            keys[slot] = k;
+            if (v == UNBOXED_I64) putItemI64(slot, vi, SMALL_CAP);
+            keys[slot + SMALL_CAP] = v;
+            count = slot + 1;
+        }
+
         private void addRaw(long h, long ki, Object k, long vi, Object v) {
             int[] b = buckets;
             if (b == null && count < SMALL_CAP) {
-                if (hashes == null || shared) ensureSmallWritable();
-                int slot = count;
-                hashes[slot] = h;
-                if (k == UNBOXED_I64) putKeyI64(slot, ki, SMALL_CAP);
-                keys[slot] = k;
-                if (v == UNBOXED_I64) putItemI64(slot, vi, SMALL_CAP);
-                keys[slot + SMALL_CAP] = v;
-                count = slot + 1;
+                addSmall(h, ki, k, vi, v);
                 return;
             }
             if (b == null || count >= b.length || shared) b = ensureHashedWritable(b);
@@ -1069,19 +1073,20 @@ public final class KeelRt {
             }
         }
 
-        void replaceAt(int slot, Object item) {
-            if (buckets == null) {
-                if (shared) detachSmall();
-                if (item instanceof Long) {
-                    if (itemI64 == null) itemI64 = new long[SMALL_CAP];
-                    itemI64[slot] = ((Long) item).longValue();
-                    keys[slot + SMALL_CAP] = UNBOXED_I64;
-                } else {
-                    if (itemI64 != null) itemI64[slot] = 0L;
-                    keys[slot + SMALL_CAP] = item;
-                }
-                return;
+        private void replaceAtSmall(int slot, Object item) {
+            if (shared) detachSmall();
+            if (item instanceof Long) {
+                if (itemI64 == null) itemI64 = new long[SMALL_CAP];
+                itemI64[slot] = ((Long) item).longValue();
+                keys[slot + SMALL_CAP] = UNBOXED_I64;
+            } else {
+                if (itemI64 != null) itemI64[slot] = 0L;
+                keys[slot + SMALL_CAP] = item;
             }
+        }
+
+        void replaceAt(int slot, Object item) {
+            if (buckets == null) { replaceAtSmall(slot, item); return; }
             if (shared) detach();
             if (item instanceof Long) {
                 if (itemI64 == null) itemI64 = new long[hashes.length];
@@ -1093,25 +1098,26 @@ public final class KeelRt {
             }
         }
 
-        void removeAt(int slot) {
-            if (buckets == null) {
-                if (shared) detachSmall();
-                int last = count - 1;
-                for (int i = slot; i < last; i++) {
-                    hashes[i] = hashes[i + 1];
-                    keys[i] = keys[i + 1];
-                    keys[i + SMALL_CAP] = keys[i + 1 + SMALL_CAP];
-                    if (keyI64 != null) keyI64[i] = keyI64[i + 1];
-                    if (itemI64 != null) itemI64[i] = itemI64[i + 1];
-                }
-                hashes[last] = 0L;
-                keys[last] = null;
-                keys[last + SMALL_CAP] = null;
-                if (keyI64 != null) keyI64[last] = 0L;
-                if (itemI64 != null) itemI64[last] = 0L;
-                count = last;
-                return;
+        private void removeAtSmall(int slot) {
+            if (shared) detachSmall();
+            int last = count - 1;
+            for (int i = slot; i < last; i++) {
+                hashes[i] = hashes[i + 1];
+                keys[i] = keys[i + 1];
+                keys[i + SMALL_CAP] = keys[i + 1 + SMALL_CAP];
+                if (keyI64 != null) keyI64[i] = keyI64[i + 1];
+                if (itemI64 != null) itemI64[i] = itemI64[i + 1];
             }
+            hashes[last] = 0L;
+            keys[last] = null;
+            keys[last + SMALL_CAP] = null;
+            if (keyI64 != null) keyI64[last] = 0L;
+            if (itemI64 != null) itemI64[last] = 0L;
+            count = last;
+        }
+
+        void removeAt(int slot) {
+            if (buckets == null) { removeAtSmall(slot); return; }
             if (shared) detach();
             int[] b = buckets;
             int bi = bucketIdx(hashes[slot], b.length - 1);
