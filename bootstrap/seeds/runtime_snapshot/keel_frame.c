@@ -443,6 +443,11 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
         if (next_pc >= 0) caller->hdr.pc = next_pc;
         caller->resume_dst = resume_dst;
     }
+    if (st == KEEL_STEP_PANICKED && task && task->pending_panic != NULL) {
+        /* Signal caller to spill unboxed state before drive_task unwinds callee;
+         * callee may catch the panic via `recover` and resume caller at `next_pc`. */
+        return KEEL_STEP_SUSPENDED;
+    }
     return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
 }
 
@@ -526,6 +531,9 @@ int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                 caller->resume_dst = -1;
             }
             return KEEL_OK;
+        }
+        if (st == KEEL_STEP_PANICKED && task && task->pending_panic != NULL) {
+            return KEEL_STEP_SUSPENDED;
         }
         return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
     }

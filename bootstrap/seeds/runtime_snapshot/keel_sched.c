@@ -750,6 +750,14 @@ void keel_sched_drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
                 return;
             }
         } else if (st == KEEL_STEP_SUSPENDED) {
+            if (task->pending_panic != NULL) {
+                /* Synchronous callee raised a recoverable panic and returned
+                 * KEEL_STEP_SUSPENDED so unboxed callers spill before unwinding. */
+                KeelObjFailure *pf = task->pending_panic;
+                task->pending_panic = NULL;
+                rt->temp_roots[r_cur_fail] = keel_val_obj(&pf->hdr);
+                continue;
+            }
             if (task->top_frame == f || task->active_wait != NULL || rt->step_yielded) {
                 /* Task parked, self-cancelled, or yielded; return to scheduler loop */
                 if (rt->prof) keel_prof_task_pause(rt);
@@ -930,6 +938,9 @@ int32_t keel_rt_call_direct(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t f
                         frame->resume_dst = -1;
                     }
                     return KEEL_OK;
+                }
+                if (st == KEEL_STEP_PANICKED && task && task->pending_panic != NULL) {
+                    return KEEL_STEP_SUSPENDED;
                 }
                 return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
             }
@@ -1341,6 +1352,9 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
                         mutex_unlock_rt(rt, m, st == KEEL_STEP_PANICKED);
                         keel_frame_free_rt(rt, cf);
                         return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
+                    }
+                    if (st == KEEL_STEP_PANICKED && task && task->pending_panic != NULL) {
+                        return KEEL_STEP_SUSPENDED;
                     }
                     return (st == KEEL_STEP_DONE) ? KEEL_STEP_SUSPENDED : st;
                 }
