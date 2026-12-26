@@ -1,0 +1,488 @@
+package keel_regex version "0.1.0"
+module parser
+
+// Regex AST and recursive-descent parser for a clean RE2 / Rust `regex` subset.
+// Pure functional parsing (/ {}) over decoded Unicode code points.
+
+pub const MAX_CODEPOINT: Int = 1114111
+const MAX_NESTING: Int = 128
+const MAX_QUANTIFIER: Int = 1000
+
+pub record Utf8Input(cps: List[Int], offsets: List[Int])
+
+pub fn decode_utf8(s: String) -> Utf8Input / {} {
+  let raw = s.bytes()
+  let n = raw.len
+  let mut offsets: List[Int] = []
+  let cps = List[Int].build { cp_out =>
+    offsets = List[Int].build { off_out =>
+      let mut i = 0
+      while i < n {
+        off_out.push(i)
+        let b0 = raw.byte_at(i)
+        if b0 < 128 {
+          cp_out.push(b0)
+          i = i + 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+          let b1 = raw.byte_at(i + 1)
+          let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+          cp_out.push(cp)
+          i = i + 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+          let b1 = raw.byte_at(i + 1)
+          let b2 = raw.byte_at(i + 2)
+          let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+          cp_out.push(cp)
+          i = i + 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+          let b1 = raw.byte_at(i + 1)
+          let b2 = raw.byte_at(i + 2)
+          let b3 = raw.byte_at(i + 3)
+          let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+          cp_out.push(cp)
+          i = i + 4
+        } else {
+          cp_out.push(0xFFFD)
+          i = i + 1
+        }
+      }
+      off_out.push(n)
+    }
+  }
+  Utf8Input(cps, offsets)
+}
+
+pub fn slice_bytes_str(raw: Bytes, start: Int, stop: Int) -> String / {} {
+  if start >= stop || start < 0 || stop > raw.len {
+    return ""
+  }
+  match raw[start..<stop].to_string() {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+}
+
+pub enum AnchorKind {
+  StartText,
+  EndText,
+  WordBound,
+  NotWordBound
+}
+
+pub enum Expr {
+  Empty,
+  Literal(cp: Int),
+  AnyNotNl,
+  Class(negated: Bool, ranges: List[(Int, Int)]),
+  Anchor(kind: AnchorKind),
+  Concat(items: List[Expr]),
+  Alt(branches: List[Expr]),
+  Repeat(inner: Expr, min: Int, max: Option[Int], greedy: Bool),
+  Group(index: Int, inner: Expr)
+}
+
+pub record ParsedPattern(expr: Expr, num_groups: Int)
+
+record State(cps: List[Int], pos: Int, groups: Int)
+
+enum ClassAtom {
+  Single(cp: Int),
+  Multi(ranges: List[(Int, Int)])
+}
+
+fn is_ascii_digit(cp: Int) -> Bool / {} = cp >= 48 && cp <= 57
+
+fn is_ascii_alnum(cp: Int) -> Bool / {} =
+  (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+
+fn is_quantifier_start(cp: Int) -> Bool / {} =
+  cp == 42 || cp == 43 || cp == 63 || cp == 123
+
+fn shorthand_ranges(cp: Int) -> Option[List[(Int, Int)]] / {} = match cp {
+  100 => .Some([(48, 57)]), // \d
+  68 => .Some([(0, 47), (58, MAX_CODEPOINT)]), // \D
+  119 => .Some([(48, 57), (65, 90), (95, 95), (97, 122)]), // \w
+  87 => .Some([(0, 47), (58, 64), (91, 94), (96, 96), (123, MAX_CODEPOINT)]), // \W
+  115 => .Some([(9, 13), (32, 32)]), // \s
+  83 => .Some([(0, 8), (14, 31), (33, MAX_CODEPOINT)]), // \S
+  _ => .None
+}
+
+fn control_escape(cp: Int) -> Option[Int] / {} = match cp {
+  110 => .Some(10), // \n
+  114 => .Some(13), // \r
+  116 => .Some(9),  // \t
+  102 => .Some(12), // \f
+  118 => .Some(11), // \v
+  48 => .Some(0),   // \0
+  _ => .None
+}
+
+fn is_escapable_punct(cp: Int) -> Bool / {} =
+  (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) ||
+  (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+
+fn parse_escape_outside(st: State) -> Result[(Expr, State), String] / {} {
+  let esc_pos = st.pos
+  let next_pos = st.pos + 1
+  if next_pos >= st.cps.len {
+    return .Err("trailing backslash in pattern at position ${esc_pos}")
+  }
+  let c = st.cps[next_pos]
+  let st2 = st.copy(pos = next_pos + 1)
+  if c == 98 {
+    return .Ok((.Anchor(.WordBound), st2))
+  }
+  if c == 66 {
+    return .Ok((.Anchor(.NotWordBound), st2))
+  }
+  match shorthand_ranges(c) {
+    .Some(ranges) => return .Ok((.Class(false, ranges), st2)),
+    .None => unit
+  }
+  match control_escape(c) {
+    .Some(lit) => return .Ok((.Literal(lit), st2)),
+    .None => unit
+  }
+  if is_escapable_punct(c) {
+    return .Ok((.Literal(c), st2))
+  }
+  if is_ascii_alnum(c) {
+    return .Err("unsupported escape sequence at position ${esc_pos}")
+  }
+  .Ok((.Literal(c), st2))
+}
+
+fn parse_class_atom(st: State) -> Result[(ClassAtom, State), String] / {} {
+  let c = st.cps[st.pos]
+  if c != 92 {
+    return .Ok((.Single(c), st.copy(pos = st.pos + 1)))
+  }
+  let esc_pos = st.pos
+  let next_pos = st.pos + 1
+  if next_pos >= st.cps.len {
+    return .Err("trailing backslash inside character class at position ${esc_pos}")
+  }
+  let ec = st.cps[next_pos]
+  let st2 = st.copy(pos = next_pos + 1)
+  match shorthand_ranges(ec) {
+    .Some(ranges) => return .Ok((.Multi(ranges), st2)),
+    .None => unit
+  }
+  if ec == 98 {
+    return .Ok((.Single(8), st2)) // \b backspace inside [...]
+  }
+  match control_escape(ec) {
+    .Some(lit) => return .Ok((.Single(lit), st2)),
+    .None => unit
+  }
+  if is_escapable_punct(ec) {
+    return .Ok((.Single(ec), st2))
+  }
+  if is_ascii_alnum(ec) {
+    return .Err("unsupported escape sequence inside character class at position ${esc_pos}")
+  }
+  .Ok((.Single(ec), st2))
+}
+
+fn parse_char_class(st: State) -> Result[(Expr, State), String] / {} {
+  let open_pos = st.pos
+  let mut cur = st.copy(pos = st.pos + 1)
+  let mut negated = false
+  if cur.pos < cur.cps.len && cur.cps[cur.pos] == 94 {
+    negated = true
+    cur = cur.copy(pos = cur.pos + 1)
+  }
+  if cur.pos >= cur.cps.len {
+    return .Err("unclosed character class '[' at position ${open_pos}")
+  }
+  let mut err: Option[String] = .None
+  let mut first = true
+  let mut closed = false
+  let ranges = List[(Int, Int)].build { out =>
+    while cur.pos < cur.cps.len {
+      if !first && cur.cps[cur.pos] == 93 {
+        cur = cur.copy(pos = cur.pos + 1)
+        closed = true
+        break
+      }
+      first = false
+      let lhs = match parse_class_atom(cur) {
+        .Ok(pair) => {
+          cur = pair.1
+          pair.0
+        },
+        .Err(msg) => {
+          err = .Some(msg)
+          break
+        }
+      }
+      if cur.pos + 1 < cur.cps.len && cur.cps[cur.pos] == 45 && cur.cps[cur.pos + 1] != 93 {
+        let dash_pos = cur.pos
+        cur = cur.copy(pos = cur.pos + 1)
+        let rhs = match parse_class_atom(cur) {
+          .Ok(pair) => {
+            cur = pair.1
+            pair.0
+          },
+          .Err(msg) => {
+            err = .Some(msg)
+            break
+          }
+        }
+        match (lhs, rhs) {
+          (.Single(lo), .Single(hi)) => {
+            if lo > hi {
+              err = .Some("invalid character range: start > end at position ${dash_pos}")
+              break
+            }
+            out.push((lo, hi))
+          },
+          _ => {
+            err = .Some("invalid character range involving shorthand class at position ${dash_pos}")
+            break
+          }
+        }
+      } else {
+        match lhs {
+          .Single(cp) => out.push((cp, cp)),
+          .Multi(rs) => {
+            let mut k = 0
+            while k < rs.len {
+              out.push(rs[k])
+              k = k + 1
+            }
+          }
+        }
+      }
+    }
+  }
+  match err {
+    .Some(msg) => return .Err(msg),
+    .None => unit
+  }
+  if !closed {
+    return .Err("unclosed character class '[' at position ${open_pos}")
+  }
+  .Ok((.Class(negated, ranges), cur))
+}
+
+fn parse_uint(cps: List[Int], start: Int) -> Option[(Int, Int)] / {} {
+  let mut i = start
+  let mut acc = 0
+  let mut digits = 0
+  while i < cps.len && is_ascii_digit(cps[i]) {
+    digits = digits + 1
+    if acc <= MAX_QUANTIFIER + 1 {
+      acc = acc * 10 + (cps[i] - 48)
+    }
+    i = i + 1
+  }
+  if digits == 0 {
+    return .None
+  }
+  .Some((acc, i))
+}
+
+fn parse_brace_quantifier(st: State) -> Result[(Int, Option[Int], State), String] / {} {
+  let open_pos = st.pos
+  let after_open = open_pos + 1
+  let (min_val, pos1) = match parse_uint(st.cps, after_open) {
+    .Some(pair) => pair,
+    .None => return .Err("invalid quantifier '{...}' at position ${open_pos}")
+  }
+  if min_val > MAX_QUANTIFIER {
+    return .Err("quantifier bound ${min_val} exceeds maximum (${MAX_QUANTIFIER}) at position ${open_pos}")
+  }
+  if pos1 >= st.cps.len {
+    return .Err("unclosed quantifier '{' at position ${open_pos}")
+  }
+  let sep = st.cps[pos1]
+  if sep == 125 {
+    return .Ok((min_val, .Some(min_val), st.copy(pos = pos1 + 1)))
+  }
+  if sep != 44 {
+    return .Err("invalid quantifier '{...}' at position ${open_pos}")
+  }
+  let pos2 = pos1 + 1
+  if pos2 >= st.cps.len {
+    return .Err("unclosed quantifier '{' at position ${open_pos}")
+  }
+  if st.cps[pos2] == 125 {
+    return .Ok((min_val, .None, st.copy(pos = pos2 + 1)))
+  }
+  let (max_val, pos3) = match parse_uint(st.cps, pos2) {
+    .Some(pair) => pair,
+    .None => return .Err("invalid quantifier upper bound at position ${open_pos}")
+  }
+  if pos3 >= st.cps.len || st.cps[pos3] != 125 {
+    return .Err("unclosed quantifier '{' at position ${open_pos}")
+  }
+  if max_val > MAX_QUANTIFIER {
+    return .Err("quantifier bound ${max_val} exceeds maximum (${MAX_QUANTIFIER}) at position ${open_pos}")
+  }
+  if min_val > max_val {
+    return .Err("invalid quantifier range {${min_val},${max_val}}: min > max at position ${open_pos}")
+  }
+  .Ok((min_val, .Some(max_val), st.copy(pos = pos3 + 1)))
+}
+
+fn parse_atom(st: State, depth: Int) -> Result[(Expr, State), String] / {} {
+  let c = st.cps[st.pos]
+  if c == 40 {
+    // '('
+    if depth >= MAX_NESTING {
+      return .Err("pattern nesting exceeds maximum depth (${MAX_NESTING})")
+    }
+    let open_pos = st.pos
+    let p1 = open_pos + 1
+    if p1 < st.cps.len && st.cps[p1] == 63 {
+      // '(?...'
+      if p1 + 1 < st.cps.len && st.cps[p1 + 1] == 58 {
+        // '(?:...)' non-capturing group
+        let (inner, st2) = parse_alt(st.copy(pos = p1 + 2), depth + 1)?
+        if st2.pos >= st2.cps.len || st2.cps[st2.pos] != 41 {
+          return .Err("unclosed group '(' at position ${open_pos}")
+        }
+        return .Ok((inner, st2.copy(pos = st2.pos + 1)))
+      }
+      return .Err("unsupported group syntax '(?...' at position ${open_pos}")
+    }
+    let group_idx = st.groups + 1
+    let (inner, st2) = parse_alt(State(st.cps, p1, group_idx), depth + 1)?
+    if st2.pos >= st2.cps.len || st2.cps[st2.pos] != 41 {
+      return .Err("unclosed group '(' at position ${open_pos}")
+    }
+    return .Ok((.Group(group_idx, inner), st2.copy(pos = st2.pos + 1)))
+  }
+  if c == 91 {
+    return parse_char_class(st)
+  }
+  if c == 46 {
+    return .Ok((.AnyNotNl, st.copy(pos = st.pos + 1)))
+  }
+  if c == 94 {
+    return .Ok((.Anchor(.StartText), st.copy(pos = st.pos + 1)))
+  }
+  if c == 36 {
+    return .Ok((.Anchor(.EndText), st.copy(pos = st.pos + 1)))
+  }
+  if c == 92 {
+    return parse_escape_outside(st)
+  }
+  .Ok((.Literal(c), st.copy(pos = st.pos + 1)))
+}
+
+fn parse_quantified(st: State, depth: Int) -> Result[(Expr, State), String] / {} {
+  let c0 = st.cps[st.pos]
+  if is_quantifier_start(c0) {
+    return .Err("nothing to repeat at position ${st.pos}")
+  }
+  let (atom, st1) = parse_atom(st, depth)?
+  if st1.pos >= st1.cps.len {
+    return .Ok((atom, st1))
+  }
+  let q = st1.cps[st1.pos]
+  if !is_quantifier_start(q) {
+    return .Ok((atom, st1))
+  }
+  match atom {
+    .Anchor(_) => return .Err("cannot apply quantifier to anchor at position ${st1.pos}"),
+    _ => unit
+  }
+  let (min_val, max_opt, st2): (Int, Option[Int], State) = if q == 42 {
+    (0, .None, st1.copy(pos = st1.pos + 1))
+  } else if q == 43 {
+    (1, .None, st1.copy(pos = st1.pos + 1))
+  } else if q == 63 {
+    (0, .Some(1), st1.copy(pos = st1.pos + 1))
+  } else {
+    parse_brace_quantifier(st1)?
+  }
+  let mut greedy = true
+  let mut st3 = st2
+  if st3.pos < st3.cps.len && st3.cps[st3.pos] == 63 {
+    greedy = false
+    st3 = st3.copy(pos = st3.pos + 1)
+  }
+  if st3.pos < st3.cps.len && is_quantifier_start(st3.cps[st3.pos]) {
+    return .Err("unexpected nested quantifier at position ${st3.pos}")
+  }
+  .Ok((.Repeat(atom, min_val, max_opt, greedy), st3))
+}
+
+fn parse_concat(st: State, depth: Int) -> Result[(Expr, State), String] / {} {
+  let mut cur = st
+  let mut err: Option[String] = .None
+  let items = List[Expr].build { out =>
+    while cur.pos < cur.cps.len {
+      let c = cur.cps[cur.pos]
+      if c == 124 || c == 41 {
+        break
+      }
+      match parse_quantified(cur, depth) {
+        .Ok(pair) => {
+          out.push(pair.0)
+          cur = pair.1
+        },
+        .Err(msg) => {
+          err = .Some(msg)
+          break
+        }
+      }
+    }
+  }
+  match err {
+    .Some(msg) => return .Err(msg),
+    .None => unit
+  }
+  if items.len == 0 {
+    return .Ok((.Empty, cur))
+  }
+  if items.len == 1 {
+    return .Ok((items[0], cur))
+  }
+  .Ok((.Concat(items), cur))
+}
+
+fn parse_alt(st: State, depth: Int) -> Result[(Expr, State), String] / {} {
+  let (first, st1) = parse_concat(st, depth)?
+  if st1.pos >= st1.cps.len || st1.cps[st1.pos] != 124 {
+    return .Ok((first, st1))
+  }
+  let mut cur = st1
+  let mut err: Option[String] = .None
+  let branches = List[Expr].build { out =>
+    out.push(first)
+    while cur.pos < cur.cps.len && cur.cps[cur.pos] == 124 {
+      cur = cur.copy(pos = cur.pos + 1)
+      match parse_concat(cur, depth) {
+        .Ok(pair) => {
+          out.push(pair.0)
+          cur = pair.1
+        },
+        .Err(msg) => {
+          err = .Some(msg)
+          break
+        }
+      }
+    }
+  }
+  match err {
+    .Some(msg) => return .Err(msg),
+    .None => unit
+  }
+  .Ok((.Alt(branches), cur))
+}
+
+pub fn parse(pattern: String) -> Result[ParsedPattern, String] / {} {
+  let input = decode_utf8(pattern)
+  let (expr, st) = parse_alt(State(input.cps, 0, 0), 0)?
+  if st.pos < st.cps.len {
+    if st.cps[st.pos] == 41 {
+      return .Err("unmatched ')' at position ${st.pos}")
+    }
+    return .Err("unexpected character at position ${st.pos}")
+  }
+  .Ok(ParsedPattern(expr, st.groups))
+}
