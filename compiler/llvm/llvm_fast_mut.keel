@@ -25,7 +25,8 @@ pub record FastMutFnInfo(
   max_nursery_bytes: Int,
   push_counts: List[Int],
   ir_size: Int,
-  has_loop: Bool
+  has_loop: Bool,
+  unboxed_pair_i64: Bool
 )
 
 pub fn empty_fast_mut_map() -> Map[String, FastMutFnInfo] / {} =
@@ -319,10 +320,63 @@ pub fn plan_fast_mut_fns(funcs: List[ir.Func], ctfe: Set[String],
                 _ => ok = false
               }
             })
+            let is_pair_i64_ret = match f.ret {
+              .TTuple(ts) => ts.len == 2 && ts[0] == ir.IrTy.TInt && ts[1] == ir.IrTy.TInt,
+              _ => false
+            }
+            let use_counts = MutMap[Int, Int].new()
+            let ret_tuple_defs = MutMap[Int, ir.Instr].new()
+            let ret_slots = MutSet[Int].new()
+            f.blocks.for_each(b => {
+              b.code.for_each(ins => {
+                ins.args.for_each(a => {
+                  let uc = match use_counts.get(a) { .Some(v) => v + 1, .None => 1 }
+                  ignore(use_counts.insert(a, uc))
+                })
+                match ins.op {
+                  .TupleMake => ignore(ret_tuple_defs.insert(ins.dst, ins)),
+                  _ => unit
+                }
+              })
+              match b.term {
+                .Return(rv) => {
+                  ignore(ret_slots.insert(rv))
+                  let uc = match use_counts.get(rv) { .Some(v) => v + 1, .None => 1 }
+                  ignore(use_counts.insert(rv, uc))
+                },
+                .Branch(bv, y, n) => {
+                  let uc = match use_counts.get(bv) { .Some(v) => v + 1, .None => 1 }
+                  ignore(use_counts.insert(bv, uc))
+                  y.args.for_each(a => { let c = match use_counts.get(a) { .Some(v) => v + 1, .None => 1 }; ignore(use_counts.insert(a, c)) })
+                  n.args.for_each(a => { let c = match use_counts.get(a) { .Some(v) => v + 1, .None => 1 }; ignore(use_counts.insert(a, c)) })
+                },
+                .Goto(e) => e.args.for_each(a => { let c = match use_counts.get(a) { .Some(v) => v + 1, .None => 1 }; ignore(use_counts.insert(a, c)) }),
+                _ => unit
+              }
+            })
+            let mut unboxed_pair = is_pair_i64_ret && ret_slots.len > 0
+            if unboxed_pair {
+              f.blocks.for_each(b => match b.term {
+                .Return(rv) => {
+                  if defs.get(rv) != .Some(1) || use_counts.get(rv) != .Some(1) {
+                    unboxed_pair = false
+                  } else {
+                    match ret_tuple_defs.get(rv) {
+                      .Some(tins) if tins.args.len == 2 &&
+                        unbox.slot_is_in(st, tins.args[0], .TInt) &&
+                        unbox.slot_is_in(st, tins.args[1], .TInt) => unit,
+                      _ => unboxed_pair = false
+                    }
+                  }
+                },
+                _ => unit
+              })
+            }
             if ok && has_mut && max_nursery <= 1024 {
+              let eff_nursery = if unboxed_pair && max_nursery >= 64 { max_nursery - 64 } else { max_nursery }
               ignore(out.insert(f.name, FastMutFnInfo(
                 "keel_fast_mut_${fi}", f.params, f.ret, max_child_depth + 1,
-                max_nursery, push_cnts.snapshot(), ir_sz, in_loop.len > 0
+                eff_nursery, push_cnts.snapshot(), ir_sz, in_loop.len > 0, unboxed_pair
               )))
             }
           }
@@ -344,6 +398,9 @@ class MutCtx(
   ptr_bits: Int,
   ret_llvm: String,
   ret_zero: String,
+  ret_agg: String,
+  ret_pan: String,
+  ret_deopt: String,
   mut tmp: Int
 )
 
@@ -435,7 +492,7 @@ fn emit_post_panic(c: MutCtx, m: meta.Meta,
   let sp = mut_span_operand(c, m, reloc_spans, at)
   let k = mfresh(c)
   let msym = meta.intern_string(m, msg)
-  c.body.push("  %mpr.${k} = call i32 @keel_fast_mut_panic(ptr %rt, ptr %frame, i32 %mfn_id, i32 %mcall_sp, ptr ${msym}, i32 ${sp}) cold\n  ret { i32, ${c.ret_llvm} } { i32 2, ${c.ret_llvm} ${c.ret_zero} }\n")
+  c.body.push("  %mpr.${k} = call i32 @keel_fast_mut_panic(ptr %rt, ptr %frame, i32 %mfn_id, i32 %mcall_sp, ptr ${msym}, i32 ${sp}) cold\n  ret ${c.ret_agg} ${c.ret_pan}\n")
 }
 
 fn emit_mut_nursery_bump(c: MutCtx, kind: Int, aligned_size: Int) -> String / Mut {
@@ -560,10 +617,13 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
   let entry_params = match blks.get(f.entry) { .Some(ps) => ps, .None => panic("missing mut entry") }
   let ret_llvm = mut_llvm_ty(info.ret_ty)
   let ret_zero = mut_zero(info.ret_ty)
+  let ret_agg = if info.unboxed_pair_i64 { "{ i32, i64, i64 }" } else { "{ i32, ${ret_llvm} }" }
+  let ret_deopt = if info.unboxed_pair_i64 { "{ i32 1, i64 0, i64 0 }" } else { "{ i32 1, ${ret_llvm} ${ret_zero} }" }
+  let ret_pan = if info.unboxed_pair_i64 { "{ i32 2, i64 0, i64 0 }" } else { "{ i32 2, ${ret_llvm} ${ret_zero} }" }
   let ptr_align = cfg.ptr_bits / 8
   let sz_ty = "i${cfg.ptr_bits}"
   let tick_off = ptr_align * 2
-  let c = MutCtx(MutList[String].new(), blks, st, alloc_set, local_cells, cfg.ptr_bits, ret_llvm, ret_zero, 0)
+  let c = MutCtx(MutList[String].new(), blks, st, alloc_set, local_cells, cfg.ptr_bits, ret_llvm, ret_zero, ret_agg, ret_pan, ret_deopt, 0)
   let body = c.body
   let p_decls = List[String].build { ps =>
     ps.push("ptr %rt")
@@ -577,7 +637,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
     }
   }
   let inline_attr = if !info.has_loop && info.ir_size <= 40 { " alwaysinline" } else { " inlinehint" }
-  body.push("define internal fastcc { i32, ${ret_llvm} } @${info.symbol}(${p_decls.join(", ")}) nounwind${inline_attr} {\nentry:\n")
+  body.push("define internal fastcc ${ret_agg} @${info.symbol}(${p_decls.join(", ")}) nounwind${inline_attr} {\nentry:\n")
   match reloc_sym {
     .Some(rs) => body.push("  %keel.span_base = load i32, ptr @${rs}, align 4\n"),
     .None => unit
@@ -590,7 +650,7 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
   })
 
   // === PRE-COMMIT PREFLIGHT BLOCK (ONLY place returning status 1!) ===
-  body.push("  %mpf.tp = getelementptr inbounds i8, ptr %rt, i32 ${tick_off}\n  %mpf.tf = load i8, ptr %mpf.tp, align 1\n  %mpf.t0 = icmp eq i8 %mpf.tf, 0\n  br i1 %mpf.t0, label %mpf.ok0, label %mpf.deopt\nmpf.deopt:\n  ret { i32, ${ret_llvm} } { i32 1, ${ret_llvm} ${ret_zero} }\nmpf.ok0:\n")
+  body.push("  %mpf.tp = getelementptr inbounds i8, ptr %rt, i32 ${tick_off}\n  %mpf.tf = load i8, ptr %mpf.tp, align 1\n  %mpf.t0 = icmp eq i8 %mpf.tf, 0\n  br i1 %mpf.t0, label %mpf.ok0, label %mpf.deopt\nmpf.deopt:\n  ret ${ret_agg} ${ret_deopt}\nmpf.ok0:\n")
   if info.max_nursery_bytes > 0 {
     body.push("  %mpf.cp = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 0\n  %mpf.lp = getelementptr inbounds %KeelRtHdr, ptr %rt, i32 0, i32 1\n  %mpf.c = load ptr, ptr %mpf.cp, align ${ptr_align}\n  %mpf.l = load ptr, ptr %mpf.lp, align ${ptr_align}\n  %mpf.ci = ptrtoint ptr %mpf.c to ${sz_ty}\n  %mpf.li = ptrtoint ptr %mpf.l to ${sz_ty}\n  %mpf.rem = sub ${sz_ty} %mpf.li, %mpf.ci\n  %mpf.nok = icmp uge ${sz_ty} %mpf.rem, ${info.max_nursery_bytes}\n  br i1 %mpf.nok, label %mpf.okn, label %mpf.deopt\nmpf.okn:\n")
   }
@@ -646,6 +706,11 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
   body.push("  br label %mbb_${f.entry}\n")
 
   // === BODY BLOCKS (AFTER PREFLIGHT: ZERO status-1 returns! Post-commit panics return 2!) ===
+  let pair_vals = MutMap[Int, (String, String)].new()
+  let ret_tup_slots = MutSet[Int].new()
+  if info.unboxed_pair_i64 {
+    f.blocks.for_each(b => match b.term { .Return(rv) => ignore(ret_tup_slots.insert(rv)), _ => unit })
+  }
   f.blocks.for_each(b => {
     body.push("mbb_${b.label}:\n")
     let regs = MutMap[Int, String].new()
@@ -1046,20 +1111,26 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
           mbind(c, regs, dst, ins.ty, emit_mut_unbox_raw(c, ins.ty, "%mpl.rw.${k}"))
         },
         .TupleMake => {
-          let hdr_bytes = if cfg.ptr_bits == 64 { 32 } else { 24 }
-          let sz = hdr_bytes + a.len * 16
-          let obj = emit_mut_nursery_bump(c, abi.obj_tuple, sz)
-          let k = mfresh(c)
-          body.push("  %mtm.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1\n  store ${sz_ty} ${a.len}, ptr %mtm.lp.${k}, align ${ptr_align}\n")
-          let mut j = 0
-          while j < a.len {
-            let aty = match st.get(a[j]) { .Some(t) => t, .None => ir.IrTy.TInt }
-            let av = mread(c, regs, a[j], aty)
-            let bits = emit_mut_scalar_bits(c, aty, av)
-            body.push("  %mtm.tp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 0\n  store i64 ${unbox.scalar_tag(aty)}, ptr %mtm.tp.${k}.${j}, align 8\n  %mtm.vp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 1\n  store i64 ${bits}, ptr %mtm.vp.${k}.${j}, align 8\n")
-            j = j + 1
+          if info.unboxed_pair_i64 && ret_tup_slots.contains(dst) && a.len == 2 {
+            let v0 = mread(c, regs, a[0], .TInt)
+            let v1 = mread(c, regs, a[1], .TInt)
+            ignore(pair_vals.insert(dst, (v0, v1)))
+          } else {
+            let hdr_bytes = if cfg.ptr_bits == 64 { 32 } else { 24 }
+            let sz = hdr_bytes + a.len * 16
+            let obj = emit_mut_nursery_bump(c, abi.obj_tuple, sz)
+            let k = mfresh(c)
+            body.push("  %mtm.lp.${k} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 1\n  store ${sz_ty} ${a.len}, ptr %mtm.lp.${k}, align ${ptr_align}\n")
+            let mut j = 0
+            while j < a.len {
+              let aty = match st.get(a[j]) { .Some(t) => t, .None => ir.IrTy.TInt }
+              let av = mread(c, regs, a[j], aty)
+              let bits = emit_mut_scalar_bits(c, aty, av)
+              body.push("  %mtm.tp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 0\n  store i64 ${unbox.scalar_tag(aty)}, ptr %mtm.tp.${k}.${j}, align 8\n  %mtm.vp.${k}.${j} = getelementptr inbounds %KeelObjTuple, ptr ${obj}, i32 0, i32 2, i64 ${j}, i32 1\n  store i64 ${bits}, ptr %mtm.vp.${k}.${j}, align 8\n")
+              j = j + 1
+            }
+            mbind(c, regs, dst, ins.ty, obj)
           }
-          mbind(c, regs, dst, ins.ty, obj)
         },
         .CallDirect(callee) => {
           let cinfo = match fast_fns.get(callee) { .Some(ci) => ci, .None => panic("missing fast callee") }
@@ -1090,7 +1161,11 @@ pub fn emit_fast_mut_companion(out: MutList[String], cfg: abi.TargetConfig, m: m
         emit_mut_edge(c, regs, no)
       },
       .Return(v) => {
-        if info.ret_ty == ir.IrTy.TUnit {
+        if info.unboxed_pair_i64 {
+          let (p0, p1) = match pair_vals.get(v) { .Some(p) => p, .None => panic("missing unboxed pair return value") }
+          let k = mfresh(c)
+          body.push("  %mret0.${k} = insertvalue { i32, i64, i64 } { i32 0, i64 0, i64 0 }, i64 ${p0}, 1\n  %mret1.${k} = insertvalue { i32, i64, i64 } %mret0.${k}, i64 ${p1}, 2\n  ret { i32, i64, i64 } %mret1.${k}\n")
+        } else if info.ret_ty == ir.IrTy.TUnit {
           body.push("  ret { i32, i64 } { i32 0, i64 0 }\n")
         } else {
           let rv = mread(c, regs, v, info.ret_ty)
