@@ -826,7 +826,15 @@ typedef struct KeelGcStats {
     uint64_t stack_arena_bytes;
     uint64_t stack_arena_fallbacks;
     uint64_t peak_stack_arena_bytes;
+    uint64_t arena_chunks_allocated;
+    uint64_t arena_bytes_reserved;
 } KeelGcStats;
+
+typedef struct KeelArenaChunk {
+    struct KeelArenaChunk *next;
+    uint8_t *base;
+    size_t cap;
+} KeelArenaChunk;
 
 typedef enum KeelConstState {
     KEEL_CONST_UNINIT = 0,
@@ -993,6 +1001,13 @@ struct KeelRt {
     size_t bb_scratch_cap;
     KeelObjByteBuilder *bb_scratch_owner;
     size_t bb_scratch_owner_arena_off; /* offset in stack_arena_base, or SIZE_MAX if none */
+
+    /* Policy-based monotonic bump-chunk heap arena (KEEL_GC_POLICY=arena). */
+    bool gc_policy_arena;
+    KeelArenaChunk *arena_chunks;
+    size_t arena_chunk_count;
+    size_t arena_total_bytes;
+    size_t arena_max_bytes;
 };
 
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
@@ -1117,6 +1132,7 @@ void keel_gc_compact_top_frame_arena(KeelRt *rt);
 KeelObjHdr *keel_gc_alloc_old(KeelRt *rt, KeelObjKind kind, size_t size);
 void keel_gc_minor(KeelRt *rt);
 void keel_gc_evacuate_nursery(KeelRt *rt);
+bool keel_gc_arena_grow(KeelRt *rt, size_t min_bytes);
 void keel_gc_major(KeelRt *rt);
 void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child);
 void keel_gc_free_task_aux(KeelObjTask *task);
@@ -1410,6 +1426,8 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
                             int32_t st, int32_t resume_dst, int32_t next_pc);
 int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
                                     int32_t fn_id, void *fast_fn);
+int32_t keel_rt_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                    int32_t fn_id, const int32_t *args, int32_t argc);
 const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame);
 int32_t keel_fast_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst,
                              int32_t fn_id, int32_t mode, int32_t cap_slot, int64_t imm);

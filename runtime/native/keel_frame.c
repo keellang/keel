@@ -350,6 +350,9 @@ int32_t keel_fast_minor_gc_retry(KeelRt *rt) {
     }
     size_t used_before = keel_rt_nursery_used(rt);
     if (used_before == 0) return 0;
+    if (rt->gc_policy_arena && keel_gc_arena_grow(rt, 0)) {
+        return (rt->hdr.nursery_limit > rt->hdr.nursery_cur) ? 1 : 0;
+    }
     keel_gc_minor(rt);
     size_t used_after = keel_rt_nursery_used(rt);
     return (used_after < used_before && rt->hdr.nursery_limit > rt->hdr.nursery_cur) ? 1 : 0;

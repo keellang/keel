@@ -1308,6 +1308,23 @@ int32_t keel_rt_closure_make(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t 
     return KEEL_OK;
 }
 
+int32_t keel_rt_closure_make_scoped(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t fn_id,
+                                    const int32_t *args, int32_t argc) {
+    size_t n = (size_t)(argc > 0 ? argc : 0);
+    size_t sz = keel_flex_alloc_size(sizeof(KeelObjClosure), offsetof(KeelObjClosure, captures),
+                                     n, sizeof(KeelVal), 0);
+    KeelObjClosure *cl = (KeelObjClosure *)keel_gc_alloc_scoped(rt, KEEL_OBJ_CLOSURE, sz);
+    cl->fn_id = fn_id;
+    cl->len = n;
+    for (size_t i = 0; i < n; i++) {
+        KeelVal v = frame->hdr.slots[args[i]];
+        cl->captures[i] = v;
+        keel_gc_write_barrier(rt, &cl->hdr, v);
+    }
+    frame->hdr.slots[dst] = keel_val_obj(&cl->hdr);
+    return KEEL_OK;
+}
+
 int32_t keel_rt_evidence_make(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *owner,
                               const int32_t *args, int32_t argc) {
     size_t n = (size_t)(argc > 0 ? argc : 0);
