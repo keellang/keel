@@ -21,10 +21,10 @@ def normalized_ir(args, work):
         compiler = work / ("stage1" + EXE)
         subprocess.run([args.stage0_ocaml.resolve(), "--emit-native", compiler,
                         "--project", ROOT / "compiler", "--no-cache"],
-                       cwd=work, env=clean_env(work), check=True)
+                       cwd=work, env=clean_env(work), check=True, timeout=600)
     else:
         compiler = args.keel.resolve()
-    version = subprocess.check_output([compiler, "--version"], text=True).strip()
+    version = subprocess.check_output([compiler, "--version"], text=True, encoding="utf-8", timeout=30).strip()
     second = emit(compiler, work, 2)
     stage2 = link("clang", second, RUNTIME, work / ("stage2" + EXE))
     third = emit(stage2, work, 3)
@@ -66,17 +66,17 @@ def generate(args):
     out = args.out_dir.parent.resolve() / args.out_dir.name
     _ensure_no_symlinks(out)
     commit = args.archive_commit or subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8", timeout=30).strip()
     if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("--archive-commit requires a full commit SHA")
     subprocess.run(
         ["git", "rev-parse", "--verify", f"{commit}^{{commit}}"],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30,
     )
     if args.archive_commit:
         tree_diff = subprocess.check_output(
             ["git", "diff", "--name-only", commit, "HEAD", "--", "compiler", "runtime/native", "std"],
-            cwd=ROOT, text=True,
+            cwd=ROOT, text=True, encoding="utf-8", timeout=30,
         ).strip()
         if tree_diff:
             raise ValueError(
@@ -85,7 +85,7 @@ def generate(args):
     if not args.allow_dirty:
         dirty = subprocess.check_output(
             ["git", "status", "--porcelain", "--", "compiler", "runtime/native", "std"],
-            cwd=ROOT, text=True,
+            cwd=ROOT, text=True, encoding="utf-8", timeout=30,
         ).strip()
         if dirty:
             raise ValueError("compiler/, std/, or runtime/native/ has uncommitted modifications (pass --allow-dirty for local smoke tests)")
@@ -98,7 +98,7 @@ def generate(args):
         | {f"runtime_snapshot/{name}" for name in files}
     )
     _check_dest(out, expected_rel)
-    llvm = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
+    llvm = subprocess.check_output(["clang", "--version"], text=True, encoding="utf-8", timeout=30).splitlines()[0]
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp).resolve()
         version, body = normalized_ir(args, tmp_path)

@@ -1144,7 +1144,7 @@ static inline size_t keel_utf8_rune_count(const uint8_t *data, size_t len) {
     if (!data || len == 0) return 0;
     size_t i = 0;
     size_t count = 0;
-    while (i + 8 <= len) {
+    while (len - i >= 8) {
         uint64_t w = 0;
         memcpy(&w, data + i, 8);
         uint64_t non_cont = (~w | (w << 1)) & 0x8080808080808080ULL;
