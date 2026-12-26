@@ -1,0 +1,1025 @@
+package keel_toml version "0.1.0"
+module parser
+
+import package std module str as s
+import package std module math as m
+
+pub enum RawValue {
+  RStr(value: String),
+  RInt(value: Int),
+  RFloat(value: Float),
+  RBool(value: Bool),
+  RArray(items: List[RawValue]),
+  RTable(entries: Map[String, RawValue])
+}
+
+enum TableState {
+  Root,
+  Explicit,
+  Implicit,
+  Dotted,
+  Inline,
+  ArrayElem
+}
+
+enum Node {
+  NStr(value: String),
+  NInt(value: Int),
+  NFloat(value: Float),
+  NBool(value: Bool),
+  NArray(items: List[Node], is_aot: Bool),
+  NTable(entries: Map[String, Node], state: TableState)
+}
+
+const MAX_DEPTH: Int = 64
+
+fn empty_node_map() -> Map[String, Node] / {} = Map[String, Node].build { _ => unit }
+
+fn map_put[V](src: Map[String, V], k: String, v: V) -> Map[String, V] / {} =
+  Map[String, V].build { out =>
+    src.entries().for_each(pair => ignore(out.insert(pair.0, pair.1)))
+    ignore(out.insert(k, v))
+  }
+
+fn list_push[T](xs: List[T], item: T) -> List[T] / {} =
+  List[T].build { out =>
+    let mut i = 0
+    while i < xs.len {
+      out.push(xs[i])
+      i = i + 1
+    }
+    out.push(item)
+  }
+
+fn list_replace_last[T](xs: List[T], item: T) -> List[T] / {} =
+  List[T].build { out =>
+    let mut i = 0
+    while i + 1 < xs.len {
+      out.push(xs[i])
+      i = i + 1
+    }
+    out.push(item)
+  }
+
+fn is_ws(b: Int) -> Bool / {} = b == 32 || b == 9
+
+fn is_bare_key_char(b: Int) -> Bool / {} =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+
+fn is_digit(b: Int) -> Bool / {} = b >= 48 && b <= 57
+
+fn is_hex_digit(b: Int) -> Bool / {} =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+fn is_oct_digit(b: Int) -> Bool / {} = b >= 48 && b <= 55
+
+fn is_bin_digit(b: Int) -> Bool / {} = b == 48 || b == 49
+
+fn hex_val(b: Int) -> Int / {} {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  -1
+}
+
+fn is_disallowed_ctrl(b: Int) -> Bool / {} =
+  (b >= 0 && b <= 8) || (b >= 10 && b <= 31) || b == 127
+
+fn is_disallowed_ml_ctrl(b: Int) -> Bool / {} =
+  (b >= 0 && b <= 8) || b == 11 || b == 12 || (b >= 14 && b <= 31) || b == 127
+
+fn skip_ws(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len && is_ws(raw.byte_at(i)) {
+    i = i + 1
+  }
+  i
+}
+
+fn skip_comment(raw: Bytes, start: Int, line: Int) -> Result[Int, String] / {} {
+  let mut i = start + 1
+  while i < raw.len {
+    let b = raw.byte_at(i)
+    if b == 10 {
+      return .Ok(i)
+    }
+    if b == 13 {
+      if i + 1 < raw.len && raw.byte_at(i + 1) == 10 {
+        return .Ok(i)
+      }
+      return .Err("line ${line}: bare CR in comment")
+    }
+    if is_disallowed_ctrl(b) {
+      return .Err("line ${line}: control character in comment")
+    }
+    i = i + 1
+  }
+  .Ok(i)
+}
+
+fn skip_ws_and_newlines(raw: Bytes, start: Int, start_line: Int) -> Result[(Int, Int), String] / {} {
+  let mut i = start
+  let mut line = start_line
+  while i < raw.len {
+    let b = raw.byte_at(i)
+    if is_ws(b) {
+      i = i + 1
+    } else if b == 35 {
+      i = skip_comment(raw, i, line)?
+    } else if b == 10 {
+      i = i + 1
+      line = line + 1
+    } else if b == 13 {
+      if i + 1 < raw.len && raw.byte_at(i + 1) == 10 {
+        i = i + 2
+        line = line + 1
+      } else {
+        return .Err("line ${line}: bare CR is not allowed")
+      }
+    } else {
+      break
+    }
+  }
+  .Ok((i, line))
+}
+
+fn consume_line_end(raw: Bytes, start: Int, line: Int) -> Result[(Int, Int), String] / {} {
+  let mut i = skip_ws(raw, start)
+  if i < raw.len && raw.byte_at(i) == 35 {
+    i = skip_comment(raw, i, line)?
+  }
+  if i >= raw.len {
+    return .Ok((i, line))
+  }
+  let b = raw.byte_at(i)
+  if b == 10 {
+    return .Ok((i + 1, line + 1))
+  }
+  if b == 13 {
+    if i + 1 < raw.len && raw.byte_at(i + 1) == 10 {
+      return .Ok((i + 2, line + 1))
+    }
+    return .Err("line ${line}: bare CR is not allowed")
+  }
+  .Err("line ${line}: expected newline or comment after expression")
+}
+
+fn push_utf8_scalar(out: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp < 128 {
+    out.push_byte(cp)
+  } else if cp < 2048 {
+    out.push_byte(192 | (cp >> 6))
+    out.push_byte(128 | (cp & 63))
+  } else if cp < 65536 {
+    out.push_byte(224 | (cp >> 12))
+    out.push_byte(128 | ((cp >> 6) & 63))
+    out.push_byte(128 | (cp & 63))
+  } else {
+    out.push_byte(240 | (cp >> 18))
+    out.push_byte(128 | ((cp >> 12) & 63))
+    out.push_byte(128 | ((cp >> 6) & 63))
+    out.push_byte(128 | (cp & 63))
+  }
+}
+
+fn parse_unicode_escape(raw: Bytes, pos: Int, count: Int, line: Int) -> Result[(Int, Int), String] / {} {
+  if pos + count > raw.len {
+    return .Err("line ${line}: truncated unicode escape")
+  }
+  let mut cp = 0
+  let mut k = 0
+  while k < count {
+    let d = hex_val(raw.byte_at(pos + k))
+    if d < 0 {
+      return .Err("line ${line}: invalid hex digit in unicode escape")
+    }
+    cp = (cp << 4) | d
+    k = k + 1
+  }
+  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+    return .Err("line ${line}: invalid unicode scalar value in escape")
+  }
+  .Ok((cp, pos + count))
+}
+
+fn parse_escape_seq(raw: Bytes, pos: Int, line: Int, out: scoped mut Bytes) -> Result[Int, String] / {} {
+  if pos >= raw.len {
+    return .Err("line ${line}: unterminated escape sequence")
+  }
+  let esc = raw.byte_at(pos)
+  if esc == 98 { out.push_byte(8); return .Ok(pos + 1) }
+  if esc == 116 { out.push_byte(9); return .Ok(pos + 1) }
+  if esc == 110 { out.push_byte(10); return .Ok(pos + 1) }
+  if esc == 102 { out.push_byte(12); return .Ok(pos + 1) }
+  if esc == 114 { out.push_byte(13); return .Ok(pos + 1) }
+  if esc == 34 { out.push_byte(34); return .Ok(pos + 1) }
+  if esc == 92 { out.push_byte(92); return .Ok(pos + 1) }
+  if esc == 117 {
+    let (cp, next) = parse_unicode_escape(raw, pos + 1, 4, line)?
+    push_utf8_scalar(out, cp)
+    return .Ok(next)
+  }
+  if esc == 85 {
+    let (cp, next) = parse_unicode_escape(raw, pos + 1, 8, line)?
+    push_utf8_scalar(out, cp)
+    return .Ok(next)
+  }
+  .Err("line ${line}: invalid escape sequence in string")
+}
+
+fn parse_basic_string(raw: Bytes, start: Int, line: Int) -> Result[(String, Int), String] / {} {
+  let mut i = start + 1
+  let mut closed = false
+  let mut err_opt: Option[String] = .None
+  let buf = Bytes.build { out =>
+    while i < raw.len {
+      let b = raw.byte_at(i)
+      if b == 34 {
+        i = i + 1
+        closed = true
+        break
+      }
+      if b == 92 {
+        match parse_escape_seq(raw, i + 1, line, out) {
+          .Ok(next) => { i = next },
+          .Err(e) => {
+            err_opt = .Some(e)
+            break
+          }
+        }
+      } else if is_disallowed_ctrl(b) {
+        err_opt = .Some("line ${line}: unescaped control character in basic string")
+        break
+      } else {
+        out.push_byte(b)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if !closed {
+    return .Err("line ${line}: unterminated basic string")
+  }
+  let txt = buf.to_string()?
+  .Ok((txt, i))
+}
+
+fn parse_ml_basic_string(raw: Bytes, start: Int, start_line: Int) -> Result[(String, Int, Int), String] / {} {
+  let mut i = start + 3
+  let mut line = start_line
+  if i < raw.len && raw.byte_at(i) == 10 {
+    i = i + 1
+    line = line + 1
+  } else if i + 1 < raw.len && raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10 {
+    i = i + 2
+    line = line + 1
+  }
+  let mut closed = false
+  let mut err_opt: Option[String] = .None
+  let buf = Bytes.build { out =>
+    while i < raw.len {
+      let b = raw.byte_at(i)
+      if b == 34 {
+        let mut q = 0
+        while i + q < raw.len && raw.byte_at(i + q) == 34 {
+          q = q + 1
+        }
+        if q < 3 {
+          let mut k = 0
+          while k < q { out.push_byte(34); k = k + 1 }
+          i = i + q
+        } else if q <= 5 {
+          let mut k = 0
+          while k < q - 3 { out.push_byte(34); k = k + 1 }
+          i = i + q
+          closed = true
+          break
+        } else {
+          err_opt = .Some("line ${line}: too many consecutive quotes in multiline basic string")
+          break
+        }
+      } else if b == 92 {
+        let mut j = i + 1
+        while j < raw.len && is_ws(raw.byte_at(j)) {
+          j = j + 1
+        }
+        if j < raw.len && (raw.byte_at(j) == 10 || (raw.byte_at(j) == 13 && j + 1 < raw.len && raw.byte_at(j + 1) == 10)) {
+          if raw.byte_at(j) == 13 { j = j + 2 } else { j = j + 1 }
+          line = line + 1
+          while j < raw.len {
+            let c = raw.byte_at(j)
+            if is_ws(c) {
+              j = j + 1
+            } else if c == 10 {
+              j = j + 1
+              line = line + 1
+            } else if c == 13 && j + 1 < raw.len && raw.byte_at(j + 1) == 10 {
+              j = j + 2
+              line = line + 1
+            } else {
+              break
+            }
+          }
+          i = j
+        } else {
+          match parse_escape_seq(raw, i + 1, line, out) {
+            .Ok(next) => { i = next },
+            .Err(e) => {
+              err_opt = .Some(e)
+              break
+            }
+          }
+        }
+      } else if b == 13 {
+        if i + 1 < raw.len && raw.byte_at(i + 1) == 10 {
+          out.push_byte(13)
+          out.push_byte(10)
+          i = i + 2
+          line = line + 1
+        } else {
+          err_opt = .Some("line ${line}: bare CR in multiline basic string")
+          break
+        }
+      } else if b == 10 {
+        out.push_byte(10)
+        i = i + 1
+        line = line + 1
+      } else if is_disallowed_ml_ctrl(b) {
+        err_opt = .Some("line ${line}: unescaped control character in multiline basic string")
+        break
+      } else {
+        out.push_byte(b)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if !closed {
+    return .Err("line ${start_line}: unterminated multiline basic string")
+  }
+  let txt = buf.to_string()?
+  .Ok((txt, i, line))
+}
+
+fn parse_literal_string(raw: Bytes, start: Int, line: Int) -> Result[(String, Int), String] / {} {
+  let mut i = start + 1
+  while i < raw.len {
+    let b = raw.byte_at(i)
+    if b == 39 {
+      let txt = if i == start + 1 { "" } else { raw[start + 1..<i].to_string()? }
+      return .Ok((txt, i + 1))
+    }
+    if is_disallowed_ctrl(b) {
+      return .Err("line ${line}: control character in literal string")
+    }
+    i = i + 1
+  }
+  .Err("line ${line}: unterminated literal string")
+}
+
+fn parse_ml_literal_string(raw: Bytes, start: Int, start_line: Int) -> Result[(String, Int, Int), String] / {} {
+  let mut i = start + 3
+  let mut line = start_line
+  if i < raw.len && raw.byte_at(i) == 10 {
+    i = i + 1
+    line = line + 1
+  } else if i + 1 < raw.len && raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10 {
+    i = i + 2
+    line = line + 1
+  }
+  let mut closed = false
+  let mut err_opt: Option[String] = .None
+  let buf = Bytes.build { out =>
+    while i < raw.len {
+      let b = raw.byte_at(i)
+      if b == 39 {
+        let mut q = 0
+        while i + q < raw.len && raw.byte_at(i + q) == 39 {
+          q = q + 1
+        }
+        if q < 3 {
+          let mut k = 0
+          while k < q { out.push_byte(39); k = k + 1 }
+          i = i + q
+        } else if q <= 5 {
+          let mut k = 0
+          while k < q - 3 { out.push_byte(39); k = k + 1 }
+          i = i + q
+          closed = true
+          break
+        } else {
+          err_opt = .Some("line ${line}: too many consecutive quotes in multiline literal string")
+          break
+        }
+      } else if b == 13 {
+        if i + 1 < raw.len && raw.byte_at(i + 1) == 10 {
+          out.push_byte(13)
+          out.push_byte(10)
+          i = i + 2
+          line = line + 1
+        } else {
+          err_opt = .Some("line ${line}: bare CR in multiline literal string")
+          break
+        }
+      } else if b == 10 {
+        out.push_byte(10)
+        i = i + 1
+        line = line + 1
+      } else if is_disallowed_ml_ctrl(b) {
+        err_opt = .Some("line ${line}: control character in multiline literal string")
+        break
+      } else {
+        out.push_byte(b)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if !closed {
+    return .Err("line ${start_line}: unterminated multiline literal string")
+  }
+  let txt = buf.to_string()?
+  .Ok((txt, i, line))
+}
+
+fn parse_key_segment(raw: Bytes, start: Int, line: Int) -> Result[(String, Int), String] / {} {
+  if start >= raw.len {
+    return .Err("line ${line}: expected key")
+  }
+  let b = raw.byte_at(start)
+  if b == 34 {
+    if start + 2 < raw.len && raw.byte_at(start + 1) == 34 && raw.byte_at(start + 2) == 34 {
+      return .Err("line ${line}: multiline string cannot be used as a key")
+    }
+    return parse_basic_string(raw, start, line)
+  }
+  if b == 39 {
+    if start + 2 < raw.len && raw.byte_at(start + 1) == 39 && raw.byte_at(start + 2) == 39 {
+      return .Err("line ${line}: multiline string cannot be used as a key")
+    }
+    return parse_literal_string(raw, start, line)
+  }
+  let mut i = start
+  while i < raw.len && is_bare_key_char(raw.byte_at(i)) {
+    i = i + 1
+  }
+  if i == start {
+    return .Err("line ${line}: invalid key character")
+  }
+  let key = raw[start..<i].to_string()?
+  .Ok((key, i))
+}
+
+fn parse_dotted_key(raw: Bytes, start: Int, line: Int) -> Result[(List[String], Int), String] / {} {
+  let mut i = skip_ws(raw, start)
+  let mut err_opt: Option[String] = .None
+  let parts = List[String].build { out =>
+    loop {
+      match parse_key_segment(raw, i, line) {
+        .Err(e) => {
+          err_opt = .Some(e)
+          break
+        },
+        .Ok((seg, next)) => {
+          out.push(seg)
+          i = skip_ws(raw, next)
+          if i < raw.len && raw.byte_at(i) == 46 {
+            i = skip_ws(raw, i + 1)
+          } else {
+            break
+          }
+        }
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => .Err(e),
+    .None => .Ok((parts, i))
+  }
+}
+
+fn strip_radix_digits(raw: Bytes, start: Int, stop: Int, radix: Int, line: Int) -> Result[String, String] / {} {
+  if start >= stop {
+    return .Err("line ${line}: missing digits in prefixed integer")
+  }
+  let mut prev_us = false
+  let mut err_opt: Option[String] = .None
+  let buf = Bytes.build { out =>
+    let mut i = start
+    while i < stop {
+      let b = raw.byte_at(i)
+      if b == 95 {
+        if i == start || i + 1 == stop || prev_us {
+          err_opt = .Some("line ${line}: misplaced underscore in integer")
+          break
+        }
+        prev_us = true
+      } else {
+        let valid = if radix == 16 { is_hex_digit(b) }
+                    else if radix == 8 { is_oct_digit(b) }
+                    else { is_bin_digit(b) }
+        if !valid {
+          err_opt = .Some("line ${line}: invalid digit in integer literal")
+          break
+        }
+        prev_us = false
+        out.push_byte(b)
+      }
+      i = i + 1
+    }
+  }
+  match err_opt {
+    .Some(e) => .Err(e),
+    .None => buf.to_string()
+  }
+}
+
+fn parse_number_or_bool(raw: Bytes, start: Int, line: Int) -> Result[(Node, Int), String] / {} {
+  let mut end = start
+  while end < raw.len {
+    let b = raw.byte_at(end)
+    if is_ws(b) || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125 {
+      break
+    }
+    end = end + 1
+  }
+  if end == start {
+    return .Err("line ${line}: expected value")
+  }
+  let tok = raw[start..<end].to_string()?
+  if tok == "true" { return .Ok((.NBool(true), end)) }
+  if tok == "false" { return .Ok((.NBool(false), end)) }
+  if tok == "inf" || tok == "+inf" { return .Ok((.NFloat(m.INF), end)) }
+  if tok == "-inf" { return .Ok((.NFloat(m.NEG_INF), end)) }
+  if tok == "nan" || tok == "+nan" { return .Ok((.NFloat(m.NAN), end)) }
+  if tok == "-nan" { return .Ok((.NFloat(m.copysign(m.NAN, -1.0)), end)) }
+
+  let tb = tok.bytes()
+  if tb.len >= 2 && tb.byte_at(0) == 48 {
+    let p = tb.byte_at(1)
+    if p == 120 {
+      let digits = strip_radix_digits(tb, 2, tb.len, 16, line)?
+      let v = s.parse_int_radix(digits, 16)?
+      return .Ok((.NInt(v), end))
+    }
+    if p == 111 {
+      let digits = strip_radix_digits(tb, 2, tb.len, 8, line)?
+      let v = s.parse_int_radix(digits, 8)?
+      return .Ok((.NInt(v), end))
+    }
+    if p == 98 {
+      let digits = strip_radix_digits(tb, 2, tb.len, 2, line)?
+      let v = s.parse_int_radix(digits, 2)?
+      return .Ok((.NInt(v), end))
+    }
+  }
+
+  let mut i = 0
+  let mut neg = false
+  if tb.byte_at(0) == 45 {
+    neg = true
+    i = 1
+  } else if tb.byte_at(0) == 43 {
+    i = 1
+  }
+  if i >= tb.len || !is_digit(tb.byte_at(i)) {
+    return .Err("line ${line}: invalid value '${tok}'")
+  }
+
+  let mut is_float = false
+  let mut err_opt: Option[String] = .None
+  let clean = Bytes.build { out =>
+    if neg { out.push_byte(45) }
+    if tb.byte_at(i) == 48 {
+      out.push_byte(48)
+      i = i + 1
+      if i < tb.len && (is_digit(tb.byte_at(i)) || tb.byte_at(i) == 95) {
+        err_opt = .Some("line ${line}: leading zeros are not allowed in '${tok}'")
+        return unit
+      }
+    } else {
+      let mut prev_us = false
+      while i < tb.len {
+        let b = tb.byte_at(i)
+        if is_digit(b) {
+          out.push_byte(b)
+          prev_us = false
+          i = i + 1
+        } else if b == 95 {
+          if prev_us || i + 1 >= tb.len || !is_digit(tb.byte_at(i + 1)) {
+            err_opt = .Some("line ${line}: misplaced underscore in '${tok}'")
+            return unit
+          }
+          prev_us = true
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    }
+    if i < tb.len && tb.byte_at(i) == 46 {
+      is_float = true
+      out.push_byte(46)
+      i = i + 1
+      if i >= tb.len || !is_digit(tb.byte_at(i)) {
+        err_opt = .Some("line ${line}: missing fractional digits in '${tok}'")
+        return unit
+      }
+      let mut prev_us = false
+      while i < tb.len {
+        let b = tb.byte_at(i)
+        if is_digit(b) {
+          out.push_byte(b)
+          prev_us = false
+          i = i + 1
+        } else if b == 95 {
+          if prev_us || i + 1 >= tb.len || !is_digit(tb.byte_at(i + 1)) {
+            err_opt = .Some("line ${line}: misplaced underscore in fraction of '${tok}'")
+            return unit
+          }
+          prev_us = true
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    }
+    if i < tb.len && (tb.byte_at(i) == 101 || tb.byte_at(i) == 69) {
+      is_float = true
+      out.push_byte(101)
+      i = i + 1
+      if i < tb.len && (tb.byte_at(i) == 43 || tb.byte_at(i) == 45) {
+        out.push_byte(tb.byte_at(i))
+        i = i + 1
+      }
+      if i >= tb.len || !is_digit(tb.byte_at(i)) {
+        err_opt = .Some("line ${line}: missing exponent digits in '${tok}'")
+        return unit
+      }
+      let mut prev_us = false
+      while i < tb.len {
+        let b = tb.byte_at(i)
+        if is_digit(b) {
+          out.push_byte(b)
+          prev_us = false
+          i = i + 1
+        } else if b == 95 {
+          if prev_us || i + 1 >= tb.len || !is_digit(tb.byte_at(i + 1)) {
+            err_opt = .Some("line ${line}: misplaced underscore in exponent of '${tok}'")
+            return unit
+          }
+          prev_us = true
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    }
+    if i != tb.len {
+      err_opt = .Some("line ${line}: invalid number literal '${tok}'")
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  let clean_str = clean.to_string()?
+  if is_float {
+    let fv = s.parse_float(clean_str)?
+    let final_f = if neg && fv == 0.0 { m.copysign(0.0, -1.0) } else { fv }
+    return .Ok((.NFloat(final_f), end))
+  }
+  let iv = s.parse_int(clean_str)?
+  .Ok((.NInt(iv), end))
+}
+
+fn seal_inline(node: Node) -> Node / {} = match node {
+  .NTable(entries, _) => {
+    let sealed = Map[String, Node].build { out =>
+      entries.entries().for_each(pair => ignore(out.insert(pair.0, seal_inline(pair.1))))
+    }
+    .NTable(sealed, .Inline)
+  },
+  .NArray(items, is_aot) => .NArray(items.map(it => seal_inline(it)), is_aot),
+  _ => node
+}
+
+fn insert_dotted_key(table: Node, keys: List[String], idx: Int, val: Node, line: Int) -> Result[Node, String] / {} {
+  match table {
+    .NTable(entries, state) => {
+      let key = keys[idx]
+      if idx + 1 == keys.len {
+        if entries.contains(key) {
+          return .Err("line ${line}: duplicate key '${key}'")
+        }
+        return .Ok(.NTable(map_put(entries, key, val), state))
+      }
+      let next_child = match entries.get(key) {
+        .None => insert_dotted_key(.NTable(empty_node_map(), .Dotted), keys, idx + 1, val, line)?,
+        .Some(.NTable(sub, .Dotted)) => insert_dotted_key(.NTable(sub, .Dotted), keys, idx + 1, val, line)?,
+        .Some(.NTable(sub, .Implicit)) => insert_dotted_key(.NTable(sub, .Dotted), keys, idx + 1, val, line)?,
+        .Some(.NTable(_, .Explicit)) => return .Err("line ${line}: cannot extend table '${key}' via dotted key"),
+        .Some(.NTable(_, .Inline)) => return .Err("line ${line}: cannot extend inline table '${key}'"),
+        .Some(.NTable(_, .ArrayElem)) => return .Err("line ${line}: cannot extend array table '${key}' via dotted key"),
+        .Some(.NTable(_, .Root)) => return .Err("line ${line}: invalid root table state"),
+        .Some(_) => return .Err("line ${line}: key '${key}' is not a table")
+      }
+      .Ok(.NTable(map_put(entries, key, next_child), state))
+    },
+    _ => .Err("line ${line}: target is not a table")
+  }
+}
+
+fn parse_array(raw: Bytes, start: Int, start_line: Int, depth: Int) -> Result[(Node, Int, Int), String] / {} {
+  let (pos0, line0) = skip_ws_and_newlines(raw, start + 1, start_line)?
+  let mut i = pos0
+  let mut line = line0
+  if i < raw.len && raw.byte_at(i) == 93 {
+    return .Ok((.NArray([], false), i + 1, line))
+  }
+  let mut err_opt: Option[String] = .None
+  let items = List[Node].build { out =>
+    loop {
+      match skip_ws_and_newlines(raw, i, line) {
+        .Err(e) => { err_opt = .Some(e); break },
+        .Ok((p, ln)) => { i = p; line = ln }
+      }
+      if i >= raw.len {
+        err_opt = .Some("line ${start_line}: unterminated array")
+        break
+      }
+      if raw.byte_at(i) == 93 {
+        i = i + 1
+        break
+      }
+      match parse_value(raw, i, line, depth + 1) {
+        .Err(e) => { err_opt = .Some(e); break },
+        .Ok((v, next_i, next_line)) => {
+          out.push(v)
+          match skip_ws_and_newlines(raw, next_i, next_line) {
+            .Err(e) => { err_opt = .Some(e); break },
+            .Ok((p, ln)) => { i = p; line = ln }
+          }
+          if i >= raw.len {
+            err_opt = .Some("line ${start_line}: unterminated array")
+            break
+          }
+          let sep = raw.byte_at(i)
+          if sep == 44 {
+            i = i + 1
+          } else if sep == 93 {
+            i = i + 1
+            break
+          } else {
+            err_opt = .Some("line ${line}: expected ',' or ']' in array")
+            break
+          }
+        }
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => .Err(e),
+    .None => .Ok((.NArray(items, false), i, line))
+  }
+}
+
+fn parse_inline_table(raw: Bytes, start: Int, line: Int, depth: Int) -> Result[(Node, Int, Int), String] / {} {
+  let mut i = skip_ws(raw, start + 1)
+  if i < raw.len && raw.byte_at(i) == 125 {
+    return .Ok((.NTable(empty_node_map(), .Inline), i + 1, line))
+  }
+  let mut tbl: Node = .NTable(empty_node_map(), .Inline)
+  loop {
+    i = skip_ws(raw, i)
+    if i >= raw.len {
+      return .Err("line ${line}: unterminated inline table")
+    }
+    if raw.byte_at(i) == 10 || raw.byte_at(i) == 13 {
+      return .Err("line ${line}: newlines are not allowed inside inline tables")
+    }
+    let (keys, after_k) = parse_dotted_key(raw, i, line)?
+    let eq = skip_ws(raw, after_k)
+    if eq >= raw.len || raw.byte_at(eq) != 61 {
+      return .Err("line ${line}: expected '=' in inline table")
+    }
+    let val_start = skip_ws(raw, eq + 1)
+    if val_start < raw.len && (raw.byte_at(val_start) == 10 || raw.byte_at(val_start) == 13) {
+      return .Err("line ${line}: newlines are not allowed inside inline tables")
+    }
+    let (val, after_v, end_line) = parse_value(raw, val_start, line, depth + 1)?
+    if end_line != line {
+      return .Err("line ${line}: multiline values are not allowed inside inline tables")
+    }
+    tbl = insert_dotted_key(tbl, keys, 0, val, line)?
+    i = skip_ws(raw, after_v)
+    if i >= raw.len {
+      return .Err("line ${line}: unterminated inline table")
+    }
+    let sep = raw.byte_at(i)
+    if sep == 125 {
+      return .Ok((seal_inline(tbl), i + 1, line))
+    }
+    if sep == 44 {
+      i = skip_ws(raw, i + 1)
+      if i < raw.len && raw.byte_at(i) == 125 {
+        return .Err("line ${line}: trailing comma is not allowed in inline table")
+      }
+    } else {
+      return .Err("line ${line}: expected ',' or '}' in inline table")
+    }
+  }
+}
+
+fn parse_value(raw: Bytes, start: Int, line: Int, depth: Int) -> Result[(Node, Int, Int), String] / {} {
+  if depth > MAX_DEPTH {
+    return .Err("line ${line}: maximum nesting depth exceeded")
+  }
+  let i = skip_ws(raw, start)
+  if i >= raw.len {
+    return .Err("line ${line}: expected value")
+  }
+  let b = raw.byte_at(i)
+  if b == 34 {
+    if i + 2 < raw.len && raw.byte_at(i + 1) == 34 && raw.byte_at(i + 2) == 34 {
+      let (s_val, next, next_line) = parse_ml_basic_string(raw, i, line)?
+      return .Ok((.NStr(s_val), next, next_line))
+    }
+    let (s_val, next) = parse_basic_string(raw, i, line)?
+    return .Ok((.NStr(s_val), next, line))
+  }
+  if b == 39 {
+    if i + 2 < raw.len && raw.byte_at(i + 1) == 39 && raw.byte_at(i + 2) == 39 {
+      let (s_val, next, next_line) = parse_ml_literal_string(raw, i, line)?
+      return .Ok((.NStr(s_val), next, next_line))
+    }
+    let (s_val, next) = parse_literal_string(raw, i, line)?
+    return .Ok((.NStr(s_val), next, line))
+  }
+  if b == 91 {
+    return parse_array(raw, i, line, depth)
+  }
+  if b == 123 {
+    return parse_inline_table(raw, i, line, depth)
+  }
+  let (v, next) = parse_number_or_bool(raw, i, line)?
+  .Ok((v, next, line))
+}
+
+fn ensure_table_header(node: Node, path: List[String], idx: Int, line: Int) -> Result[Node, String] / {} {
+  match node {
+    .NTable(entries, state) => {
+      let key = path[idx]
+      if idx + 1 == path.len {
+        let updated = match entries.get(key) {
+          .None => .NTable(empty_node_map(), .Explicit),
+          .Some(.NTable(sub, .Implicit)) => .NTable(sub, .Explicit),
+          .Some(.NTable(_, .Explicit)) => return .Err("line ${line}: duplicate table '[${path.join(".")}]'"),
+          .Some(.NTable(_, .Dotted)) => return .Err("line ${line}: cannot reopen dotted table '[${path.join(".")}]'"),
+          .Some(.NTable(_, .Inline)) => return .Err("line ${line}: cannot redefine inline table '[${path.join(".")}]'"),
+          .Some(.NTable(_, .ArrayElem)) => return .Err("line ${line}: cannot redefine array table '[${path.join(".")}]'"),
+          .Some(.NTable(_, .Root)) => return .Err("line ${line}: invalid root table"),
+          .Some(_) => return .Err("line ${line}: key '${key}' is not a table")
+        }
+        return .Ok(.NTable(map_put(entries, key, updated), state))
+      }
+      let next_child = match entries.get(key) {
+        .None => ensure_table_header(.NTable(empty_node_map(), .Implicit), path, idx + 1, line)?,
+        .Some(.NTable(_, .Inline)) => return .Err("line ${line}: cannot extend inline table '${key}'"),
+        .Some(.NTable(sub, sub_state)) => ensure_table_header(.NTable(sub, sub_state), path, idx + 1, line)?,
+        .Some(.NArray(items, true)) if items.len > 0 => {
+          let last_up = ensure_table_header(items[items.len - 1], path, idx + 1, line)?
+          .NArray(list_replace_last(items, last_up), true)
+        },
+        .Some(_) => return .Err("line ${line}: '${key}' is not a table")
+      }
+      .Ok(.NTable(map_put(entries, key, next_child), state))
+    },
+    _ => .Err("line ${line}: target is not a table")
+  }
+}
+
+fn ensure_aot_header(node: Node, path: List[String], idx: Int, line: Int) -> Result[Node, String] / {} {
+  match node {
+    .NTable(entries, state) => {
+      let key = path[idx]
+      if idx + 1 == path.len {
+        let updated = match entries.get(key) {
+          .None => .NArray([.NTable(empty_node_map(), .ArrayElem)], true),
+          .Some(.NArray(items, true)) => .NArray(list_push(items, .NTable(empty_node_map(), .ArrayElem)), true),
+          .Some(.NArray(_, false)) => return .Err("line ${line}: cannot append to static array '[[${path.join(".")}]]'"),
+          .Some(_) => return .Err("line ${line}: cannot redefine '${key}' as array of tables")
+        }
+        return .Ok(.NTable(map_put(entries, key, updated), state))
+      }
+      let next_child = match entries.get(key) {
+        .None => ensure_aot_header(.NTable(empty_node_map(), .Implicit), path, idx + 1, line)?,
+        .Some(.NTable(_, .Inline)) => return .Err("line ${line}: cannot extend inline table '${key}'"),
+        .Some(.NTable(sub, sub_state)) => ensure_aot_header(.NTable(sub, sub_state), path, idx + 1, line)?,
+        .Some(.NArray(items, true)) if items.len > 0 => {
+          let last_up = ensure_aot_header(items[items.len - 1], path, idx + 1, line)?
+          .NArray(list_replace_last(items, last_up), true)
+        },
+        .Some(_) => return .Err("line ${line}: '${key}' is not a table")
+      }
+      .Ok(.NTable(map_put(entries, key, next_child), state))
+    },
+    _ => .Err("line ${line}: target is not a table")
+  }
+}
+
+fn insert_at_path(node: Node, table_path: List[String], idx: Int, key_path: List[String], val: Node, line: Int) -> Result[Node, String] / {} {
+  if idx == table_path.len {
+    return insert_dotted_key(node, key_path, 0, val, line)
+  }
+  match node {
+    .NTable(entries, state) => {
+      let seg = table_path[idx]
+      let next_child = match entries.get(seg) {
+        .Some(.NTable(sub, sub_state)) => insert_at_path(.NTable(sub, sub_state), table_path, idx + 1, key_path, val, line)?,
+        .Some(.NArray(items, true)) if items.len > 0 => {
+          let last_up = insert_at_path(items[items.len - 1], table_path, idx + 1, key_path, val, line)?
+          .NArray(list_replace_last(items, last_up), true)
+        },
+        _ => return .Err("line ${line}: internal table path missing '${seg}'")
+      }
+      .Ok(.NTable(map_put(entries, seg, next_child), state))
+    },
+    _ => .Err("line ${line}: internal target is not a table")
+  }
+}
+
+fn node_to_raw(node: Node) -> RawValue / {} = match node {
+  .NStr(v) => .RStr(v),
+  .NInt(v) => .RInt(v),
+  .NFloat(v) => .RFloat(v),
+  .NBool(v) => .RBool(v),
+  .NArray(items, _) => .RArray(items.map(it => node_to_raw(it))),
+  .NTable(entries, _) => .RTable(Map[String, RawValue].build { out =>
+    entries.entries().for_each(pair => ignore(out.insert(pair.0, node_to_raw(pair.1))))
+  })
+}
+
+pub fn parse_raw(input: String) -> Result[RawValue, String] / {} {
+  let raw = input.bytes()
+  let mut root: Node = .NTable(empty_node_map(), .Root)
+  let mut cur_path: List[String] = []
+  let mut pos = 0
+  let mut line = 1
+
+  loop {
+    let (p0, ln0) = skip_ws_and_newlines(raw, pos, line)?
+    pos = p0
+    line = ln0
+    if pos >= raw.len {
+      break
+    }
+    let b = raw.byte_at(pos)
+    if b == 91 {
+      if pos + 1 < raw.len && raw.byte_at(pos + 1) == 91 {
+        let (path, after_k) = parse_dotted_key(raw, pos + 2, line)?
+        let close = skip_ws(raw, after_k)
+        if close + 1 >= raw.len || raw.byte_at(close) != 93 || raw.byte_at(close + 1) != 93 {
+          return .Err("line ${line}: expected ']]' to close array of tables header")
+        }
+        root = ensure_aot_header(root, path, 0, line)?
+        cur_path = path
+        let (np, nln) = consume_line_end(raw, close + 2, line)?
+        pos = np
+        line = nln
+      } else {
+        let (path, after_k) = parse_dotted_key(raw, pos + 1, line)?
+        let close = skip_ws(raw, after_k)
+        if close >= raw.len || raw.byte_at(close) != 93 {
+          return .Err("line ${line}: expected ']' to close table header")
+        }
+        root = ensure_table_header(root, path, 0, line)?
+        cur_path = path
+        let (np, nln) = consume_line_end(raw, close + 1, line)?
+        pos = np
+        line = nln
+      }
+    } else {
+      let (keys, after_k) = parse_dotted_key(raw, pos, line)?
+      let eq = skip_ws(raw, after_k)
+      if eq >= raw.len || raw.byte_at(eq) != 61 {
+        return .Err("line ${line}: expected '=' after key")
+      }
+      let (val, after_v, end_line) = parse_value(raw, eq + 1, line, 0)?
+      root = insert_at_path(root, cur_path, 0, keys, val, line)?
+      let (np, nln) = consume_line_end(raw, after_v, end_line)?
+      pos = np
+      line = nln
+    }
+  }
+  .Ok(node_to_raw(root))
+}
