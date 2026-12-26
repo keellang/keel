@@ -164,11 +164,19 @@ KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map) {
     KeelObjTable *t = (KeelObjTable *)keel_gc_alloc_young(rt, KEEL_OBJ_TABLE, sizeof(KeelObjTable));
     t->is_map = is_map ? 1 : 0;
     t->shared = 0;
+    t->key_kind = KEEL_LIST_ELEM_VAL;
+    t->item_kind = KEEL_LIST_ELEM_VAL;
+    t->bcap = 0;
+    t->bused = 0;
+    t->ecap = 0;
+    t->eused = 0;
+    t->free_head = KEEL_TABLE_EMPTY_IDX;
+    t->ord_head = KEEL_TABLE_EMPTY_IDX;
+    t->ord_tail = KEEL_TABLE_EMPTY_IDX;
     t->len = 0;
-    t->bucket_cap = 0;
-    t->ord_head = NULL;
-    t->ord_tail = NULL;
-    t->buckets = NULL;
+    t->meta = NULL;
+    t->keys = NULL;
+    t->items = NULL;
     return t;
 }
 

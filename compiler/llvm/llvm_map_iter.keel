@@ -10,16 +10,17 @@ import module llvm.llvm_inline as inl
 
 // Zero-allocation `map.entries()` loop fusion for immutable TMap in unboxed LLVM IR.
 // Replaces `collection.entries(m)` + `len` + `index(list, i)` + `tuple.get 0/1`
-// with direct `KeelObjTable.ord_head -> KeelObjTableEntry.ord_next` traversal using
-// opaque-ptr byte offsets matching runtime/native/keel_rt_internal.h:379-397
+// with direct SoA `KeelObjTable.ord_head -> meta.next[slot]` + `vals.items[2*slot..2*slot+1]`
+// traversal using opaque-ptr byte offsets matching runtime/native/keel_rt_internal.h
 // (sizeof(KeelObjHdr) == 24 on 64-bit, 16 on 32-bit; zero llvm_abi header changes).
 //
 // GC safety:
-//   - The active `KeelObjTableEntry*` cursor is stored as a tagged `%KeelVal`
-//     (`KEEL_VAL_OBJ`) directly inside the GC-rooted frame slot `slots[entries_dst]`.
-//     `keel_gc.c` traces `KEEL_OBJ_TABLE_ENTRY` (key, item, ord_prev, ord_next, bkt_next).
+//   - The active `uint32_t` slot cursor lives in stack alloca `%mi.cur.<id>` (not a GC pointer).
+//   - `slots[map_slot]` remains GC-rooted across the loop; each fused step reloads the
+//     current `KeelObjTable*`, `meta`, and `vals` pointers from `slots[map_slot]`, so minor GC
+//     forwarding of `table`, `meta`, or `vals` is automatically observed.
 //   - `key` and `item` are copied into their own GC-rooted frame slots (and unboxed
-//     if scalar) at the fused `Index` before advancing `slots[entries_dst]` to `ord_next`.
+//     if scalar) at the fused `Index` before advancing `%mi.cur.<id>` to `next[slot]`.
 //   - On cooperative preemption (`suspend_spill`), if `%mi.act` is true, we invoke
 //     `@keel_rt_collection_op(..., "entries", [map_slot], ...)` so `@keel_fn_<id>`
 //     resumes with the exact `KeelObjList` it expects.
@@ -720,7 +721,7 @@ pub fn plan_func(f: ir.Func, slot_types: Map[Int, ir.IrTy], local_cells: Map[Int
 
 pub fn emit_entry_allocas(c: inl.InlineState, mp: MapIterPlan) -> Unit / Mut {
   mp.mp_sites.for_each(s => {
-    c.body.push("  %mi.len.${s.mi_entries_dst} = alloca i64, align 8\n  store i64 0, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.act.${s.mi_entries_dst} = alloca i1, align 1\n  store i1 false, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
+    c.body.push("  %mi.len.${s.mi_entries_dst} = alloca i64, align 8\n  store i64 0, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.cur.${s.mi_entries_dst} = alloca i32, align 4\n  store i32 -1, ptr %mi.cur.${s.mi_entries_dst}, align 4\n  %mi.act.${s.mi_entries_dst} = alloca i1, align 1\n  store i1 false, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
   })
 }
 
@@ -763,22 +764,15 @@ pub fn try_emit_instr(
     .Some(s) => {
       let sp = get_sp()
       let k = inl.fresh(c)
-      let ptr_sz = c.cfg.ptr_bits / 8
-      let sz_ty = "i${c.cfg.ptr_bits}"
       let hdr_sz = if c.cfg.ptr_bits == 64 { 24 } else { 16 }
-      let off_len = hdr_sz + ptr_sz
-      let off_ord_head = hdr_sz + 3 * ptr_sz
+      let off_ord_head = hdr_sz + 24
+      let off_len = hdr_sz + 32
       let t_tag = inl.load_word(c, s.mi_map_slot, 0)
       let t_raw = inl.load_word(c, s.mi_map_slot, 1)
       c.body.push("  ; keel.map_entries_fuse_init\n")
       c.body.push("  %mi.to.${k} = icmp eq i64 ${t_tag}, ${abi.val_obj}\n  %mi.tp.${k} = inttoptr i64 ${t_raw} to ptr\n  %mi.nn.${k} = icmp ne ptr %mi.tp.${k}, null\n  %mi.g0.${k} = and i1 %mi.to.${k}, %mi.nn.${k}\n  br i1 %mi.g0.${k}, label %mi.k.${k}, label %mi.bad.${k}\nmi.k.${k}:\n  %mi.kp.${k} = getelementptr inbounds %KeelObjHdr, ptr %mi.tp.${k}, i32 0, i32 0\n  %mi.kv.${k} = load i8, ptr %mi.kp.${k}, align 1\n  %mi.km.${k} = icmp eq i8 %mi.kv.${k}, ${obj_table_kind}\n  %mi.imp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${hdr_sz}\n  %mi.imv.${k} = load i8, ptr %mi.imp.${k}, align 1\n  %mi.imm.${k} = icmp ne i8 %mi.imv.${k}, 0\n  %mi.g1.${k} = and i1 %mi.km.${k}, %mi.imm.${k}\n  br i1 %mi.g1.${k}, label %mi.go.${k}, label %mi.bad.${k}\nmi.bad.${k}:\n")
       emit_cold_panic(c, ins.dst, "invalid verified IR: map entries", sp)
-      c.body.push("mi.go.${k}:\n  %mi.lp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_len}\n  %mi.lv.${k} = load ${sz_ty}, ptr %mi.lp.${k}, align ${ptr_sz}\n")
-      let len64 = if c.cfg.ptr_bits == 64 { "%mi.lv.${k}" } else {
-        c.body.push("  %mi.l64.${k} = zext i32 %mi.lv.${k} to i64\n")
-        "%mi.l64.${k}"
-      }
-      c.body.push("  store i64 ${len64}, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.hp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_ord_head}\n  %mi.hv.${k} = load ptr, ptr %mi.hp.${k}, align ${ptr_sz}\n  %mi.hn.${k} = icmp ne ptr %mi.hv.${k}, null\n  %mi.hr.${k} = ptrtoint ptr %mi.hv.${k} to i64\n  %mi.ht.${k} = select i1 %mi.hn.${k}, i64 ${abi.val_obj}, i64 ${abi.val_unit}\n  %mi.hw.${k} = select i1 %mi.hn.${k}, i64 %mi.hr.${k}, i64 0\n  %mi.p0.${k} = insertvalue %KeelVal poison, i64 %mi.ht.${k}, 0\n  %mi.p1.${k} = insertvalue %KeelVal %mi.p0.${k}, i64 %mi.hw.${k}, 1\n  %mi.cs.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${s.mi_entries_dst}\n  store %KeelVal %mi.p1.${k}, ptr %mi.cs.${k}, align 8\n  store i1 true, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
+      c.body.push("mi.go.${k}:\n  %mi.lp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_len}\n  %mi.lv.${k} = load i32, ptr %mi.lp.${k}, align 4\n  %mi.l64.${k} = zext i32 %mi.lv.${k} to i64\n  store i64 %mi.l64.${k}, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.hp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_ord_head}\n  %mi.hv.${k} = load i32, ptr %mi.hp.${k}, align 4\n  store i32 %mi.hv.${k}, ptr %mi.cur.${s.mi_entries_dst}, align 4\n  store i1 true, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
       return true
     },
     .None => unit
@@ -798,25 +792,29 @@ pub fn try_emit_instr(
       let k = inl.fresh(c)
       let ptr_sz = c.cfg.ptr_bits / 8
       let hdr_sz = if c.cfg.ptr_bits == 64 { 24 } else { 16 }
-      let off_key = hdr_sz + 8
-      let off_item = hdr_sz + 24
-      let off_ord_next = hdr_sz + 40 + ptr_sz
-      let e_tag = inl.load_word(c, s.mi_entries_dst, 0)
-      let e_raw = inl.load_word(c, s.mi_entries_dst, 1)
+      let off_key_kind = hdr_sz + 2
+      let off_item_kind = hdr_sz + 3
+      let off_meta = if c.cfg.ptr_bits == 64 { 64 } else { 52 }
+      let off_keys = if c.cfg.ptr_bits == 64 { 72 } else { 56 }
+      let off_items = if c.cfg.ptr_bits == 64 { 80 } else { 60 }
+      let off_raw_data = hdr_sz + ptr_sz
+      let off_arr_items = hdr_sz + 8
       c.body.push("  ; keel.map_entries_fuse_step\n")
-      c.body.push("  %mi.eo.${k} = icmp eq i64 ${e_tag}, ${abi.val_obj}\n  %mi.ep.${k} = inttoptr i64 ${e_raw} to ptr\n  %mi.en.${k} = icmp ne ptr %mi.ep.${k}, null\n  %mi.eg.${k} = and i1 %mi.eo.${k}, %mi.en.${k}\n  br i1 %mi.eg.${k}, label %mi.step.${k}, label %mi.ebad.${k}\nmi.ebad.${k}:\n")
+      c.body.push("  %mi.cu.${k} = load i32, ptr %mi.cur.${s.mi_entries_dst}, align 4\n  %mi.eg.${k} = icmp ne i32 %mi.cu.${k}, -1\n  br i1 %mi.eg.${k}, label %mi.step.${k}, label %mi.ebad.${k}\nmi.ebad.${k}:\n")
       emit_cold_panic(c, ins.dst, "invalid verified IR: map iter", sp)
       c.body.push("mi.step.${k}:\n")
+      let t_raw = inl.load_word(c, s.mi_map_slot, 1)
+      c.body.push("  %mi.tp.${k} = inttoptr i64 ${t_raw} to ptr\n  %mi.c64.${k} = zext i32 %mi.cu.${k} to i64\n")
       let mut need_k = false
       let mut need_v = false
       s.mi_extracts.for_each(te => { if te.te_elem == 0 { need_k = true } else { need_v = true } })
       if need_k {
-        c.body.push("  %mi.kp.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_key}\n  %mi.kv.${k} = load %KeelVal, ptr %mi.kp.${k}, align 8\n")
+        c.body.push("  %mi.kkp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_key_kind}\n  %mi.kk.${k} = load i8, ptr %mi.kkp.${k}, align 1\n  %mi.ki64.${k} = icmp eq i8 %mi.kk.${k}, 1\n  %mi.kpp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_keys}\n  %mi.karr.${k} = load ptr, ptr %mi.kpp.${k}, align ${ptr_sz}\n  %mi.kit.${k} = getelementptr inbounds i8, ptr %mi.karr.${k}, i32 ${off_arr_items}\n  br i1 %mi.ki64.${k}, label %mi.ki.${k}, label %mi.kb.${k}\nmi.ki.${k}:\n  %mi.kip.${k} = getelementptr inbounds i64, ptr %mi.kit.${k}, i64 %mi.c64.${k}\n  %mi.kiv.${k} = load i64, ptr %mi.kip.${k}, align 8\n  %mi.ki0.${k} = insertvalue %KeelVal poison, i64 ${abi.val_int}, 0\n  %mi.ki1.${k} = insertvalue %KeelVal %mi.ki0.${k}, i64 %mi.kiv.${k}, 1\n  br label %mi.km.${k}\nmi.kb.${k}:\n  %mi.kbp.${k} = getelementptr inbounds %KeelVal, ptr %mi.kit.${k}, i64 %mi.c64.${k}\n  %mi.kbv.${k} = load %KeelVal, ptr %mi.kbp.${k}, align 8\n  br label %mi.km.${k}\nmi.km.${k}:\n  %mi.kv.${k} = phi %KeelVal [ %mi.ki1.${k}, %mi.ki.${k} ], [ %mi.kbv.${k}, %mi.kb.${k} ]\n")
       }
       if need_v {
-        c.body.push("  %mi.vp.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_item}\n  %mi.vv.${k} = load %KeelVal, ptr %mi.vp.${k}, align 8\n")
+        c.body.push("  %mi.vkp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_item_kind}\n  %mi.vk.${k} = load i8, ptr %mi.vkp.${k}, align 1\n  %mi.vi64.${k} = icmp eq i8 %mi.vk.${k}, 1\n  %mi.vpp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_items}\n  %mi.varr.${k} = load ptr, ptr %mi.vpp.${k}, align ${ptr_sz}\n  %mi.vit.${k} = getelementptr inbounds i8, ptr %mi.varr.${k}, i32 ${off_arr_items}\n  br i1 %mi.vi64.${k}, label %mi.vi.${k}, label %mi.vb.${k}\nmi.vi.${k}:\n  %mi.vip.${k} = getelementptr inbounds i64, ptr %mi.vit.${k}, i64 %mi.c64.${k}\n  %mi.viv.${k} = load i64, ptr %mi.vip.${k}, align 8\n  %mi.vi0.${k} = insertvalue %KeelVal poison, i64 ${abi.val_int}, 0\n  %mi.vi1.${k} = insertvalue %KeelVal %mi.vi0.${k}, i64 %mi.viv.${k}, 1\n  br label %mi.vm.${k}\nmi.vb.${k}:\n  %mi.vbp.${k} = getelementptr inbounds %KeelVal, ptr %mi.vit.${k}, i64 %mi.c64.${k}\n  %mi.vbv.${k} = load %KeelVal, ptr %mi.vbp.${k}, align 8\n  br label %mi.vm.${k}\nmi.vm.${k}:\n  %mi.vv.${k} = phi %KeelVal [ %mi.vi1.${k}, %mi.vi.${k} ], [ %mi.vbv.${k}, %mi.vb.${k} ]\n")
       }
-      c.body.push("  %mi.np.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_ord_next}\n  %mi.nv.${k} = load ptr, ptr %mi.np.${k}, align ${ptr_sz}\n  %mi.nn.${k} = icmp ne ptr %mi.nv.${k}, null\n  %mi.nr.${k} = ptrtoint ptr %mi.nv.${k} to i64\n  %mi.nt.${k} = select i1 %mi.nn.${k}, i64 ${abi.val_obj}, i64 ${abi.val_unit}\n  %mi.nw.${k} = select i1 %mi.nn.${k}, i64 %mi.nr.${k}, i64 0\n  %mi.u0.${k} = insertvalue %KeelVal poison, i64 %mi.nt.${k}, 0\n  %mi.u1.${k} = insertvalue %KeelVal %mi.u0.${k}, i64 %mi.nw.${k}, 1\n  %mi.us.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${s.mi_entries_dst}\n  store %KeelVal %mi.u1.${k}, ptr %mi.us.${k}, align 8\n")
+      c.body.push("  %mi.mp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_meta}\n  %mi.m.${k} = load ptr, ptr %mi.mp.${k}, align ${ptr_sz}\n  %mi.md.${k} = getelementptr inbounds i8, ptr %mi.m.${k}, i32 ${off_raw_data}\n  %mi.so.${k} = shl nuw i64 %mi.c64.${k}, 4\n  %mi.no.${k} = add nuw i64 %mi.so.${k}, 12\n  %mi.np.${k} = getelementptr inbounds i8, ptr %mi.md.${k}, i64 %mi.no.${k}\n  %mi.nv.${k} = load i32, ptr %mi.np.${k}, align 4\n  store i32 %mi.nv.${k}, ptr %mi.cur.${s.mi_entries_dst}, align 4\n")
       let mut ei = 0
       while ei < s.mi_extracts.len {
         let te = s.mi_extracts[ei]

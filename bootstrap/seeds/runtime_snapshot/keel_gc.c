@@ -770,24 +770,26 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         VISIT_OBJ(KeelObjHdr, o->arr);
         break;
     }
-    case KEEL_OBJ_TABLE_ENTRY: {
-        KeelObjTableEntry *o = (KeelObjTableEntry *)obj;
-        SCALAR(o->hash);
-        visit_val(trace, &o->key);
-        visit_val(trace, &o->item);
-        VISIT_OBJ(KeelObjTableEntry, o->ord_prev);
-        VISIT_OBJ(KeelObjTableEntry, o->ord_next);
-        VISIT_OBJ(KeelObjTableEntry, o->bkt_next);
+    case KEEL_OBJ_TABLE_ENTRY:
+        /* Legacy kind (15); never allocated by the flat SoA table runtime. */
         break;
-    }
     case KEEL_OBJ_TABLE: {
         KeelObjTable *o = (KeelObjTable *)obj;
         SCALAR(o->is_map);
+        SCALAR(o->shared);
+        SCALAR(o->key_kind);
+        SCALAR(o->item_kind);
+        SCALAR(o->bcap);
+        SCALAR(o->bused);
+        SCALAR(o->ecap);
+        SCALAR(o->eused);
+        SCALAR(o->free_head);
+        SCALAR(o->ord_head);
+        SCALAR(o->ord_tail);
         SCALAR(o->len);
-        SCALAR(o->bucket_cap);
-        VISIT_OBJ(KeelObjTableEntry, o->ord_head);
-        VISIT_OBJ(KeelObjTableEntry, o->ord_tail);
-        VISIT_OBJ(KeelObjValArray, o->buckets);
+        VISIT_OBJ(KeelObjRawBuf, o->meta);
+        VISIT_OBJ(KeelObjHdr, o->keys);
+        VISIT_OBJ(KeelObjHdr, o->items);
         break;
     }
     case KEEL_OBJ_MUTABLE: {

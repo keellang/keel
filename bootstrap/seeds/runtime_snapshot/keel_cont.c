@@ -203,13 +203,15 @@ int32_t keel_cont_step_hash(KeelRt *rt, KeelFrame *f) {
                 KeelObjTable *t = (KeelObjTable *)o;
                 if (!t->is_map) {
                     uint64_t sum = 0;
-                    for (KeelObjTableEntry *e = t->ord_head; e != NULL; e = e->ord_next) {
-                        sum += (uint64_t)e->hash;
+                    if (t->meta) {
+                        for (uint32_t cur = t->ord_head; cur != KEEL_TABLE_EMPTY_IDX; cur = keel_table_ord_next_get(t, cur)) {
+                            sum += (uint64_t)keel_table_canonical_key_hash(t, cur);
+                        }
                     }
                     int64_t acc = keel_fnv_word(keel_fnv_byte(h, 0x15), (int64_t)t->len);
                     return cont_finish_hash(f, keel_fnv_word(acc, (int64_t)sum));
                 }
-                f->hdr.slots[2] = t->ord_head ? keel_val_obj(&t->ord_head->hdr) : keel_val_unit();
+                f->hdr.slots[2] = keel_val_int(t->ord_head == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)t->ord_head);
                 f->hdr.slots[3] = keel_val_int(0);
                 f->cont_aux0 = 0;
                 f->cont_state = 2;
@@ -248,23 +250,26 @@ int32_t keel_cont_step_hash(KeelRt *rt, KeelFrame *f) {
                 f->hdr.slots[3] = keel_val_int((int64_t)sum);
                 f->cont_aux0 = 0;
             }
-            KeelObjTableEntry *e = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[2]);
-            if (!e) {
-                KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
+            KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
+            int64_t cur_i = f->hdr.slots[2].payload;
+            if (cur_i < 0) {
                 int64_t acc = keel_fnv_word(keel_fnv_byte(f->hdr.slots[1].payload, 0x16), (int64_t)t->len);
                 return cont_finish_hash(f, keel_fnv_word(acc, f->hdr.slots[3].payload));
             }
-            f->hdr.slots[2] = e->ord_next ? keel_val_obj(&e->ord_next->hdr) : keel_val_unit();
-            int64_t e0 = keel_fnv_word(KEEL_FNV_OFFSET, e->hash);
+            uint32_t cur = (uint32_t)cur_i;
+            uint32_t nxt = keel_table_ord_next_get(t, cur);
+            f->hdr.slots[2] = keel_val_int(nxt == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)nxt);
+            int64_t e0 = keel_fnv_word(KEEL_FNV_OFFSET, keel_table_canonical_key_hash(t, cur));
+            KeelVal item = keel_table_item_get(t, cur);
             int64_t eh = 0;
-            if (keel_try_hash_sync(e0, e->item, &eh, 0)) {
+            if (keel_try_hash_sync(e0, item, &eh, 0)) {
                 uint64_t sum = (uint64_t)f->hdr.slots[3].payload + (uint64_t)eh;
                 f->hdr.slots[3] = keel_val_int((int64_t)sum);
                 continue;
             }
             f->cont_aux0 = 1;
             size_t mark = rt->temp_root_count;
-            size_t r_it = keel_gc_root_push(rt, e->item);
+            size_t r_it = keel_gc_root_push(rt, item);
             int32_t st = keel_start_cont_hash(rt, f, 4, -1, f->last_span, r_it, e0, 0, false);
             keel_gc_root_pop(rt, mark);
             return st;
@@ -349,7 +354,8 @@ int32_t keel_cont_step_equal(KeelRt *rt, KeelFrame *f) {
                 KeelObjTable *ta = (KeelObjTable *)oa;
                 KeelObjTable *tb = (KeelObjTable *)ob;
                 if (ta->is_map != tb->is_map || ta->len != tb->len) return cont_finish_eq(f, false);
-                f->hdr.slots[2] = ta->ord_head ? keel_val_obj(&ta->ord_head->hdr) : keel_val_unit();
+                if (ta->len == 0) return cont_finish_eq(f, true);
+                f->hdr.slots[2] = keel_val_int(ta->ord_head == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)ta->ord_head);
                 f->cont_state = 2;
                 continue;
             }
@@ -387,68 +393,95 @@ int32_t keel_cont_step_equal(KeelRt *rt, KeelFrame *f) {
         }
 
         if (f->cont_state == 2) {
-            KeelObjTableEntry *ea = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[2]);
-            if (!ea) return cont_finish_eq(f, true);
+            int64_t cur_a_i = f->hdr.slots[2].payload;
+            if (cur_a_i < 0) return cont_finish_eq(f, true);
+            KeelObjTable *ta = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
             KeelObjTable *tb = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[1]);
-            KeelObjTableEntry *bkt = keel_table_bucket_head(tb, ea->hash);
-            if (!bkt) return cont_finish_eq(f, false);
-            f->hdr.slots[4] = keel_val_obj(&bkt->hdr);
+            if (tb->bcap == 0) return cont_finish_eq(f, false);
+            int64_t h = keel_table_hash_get(ta, (uint32_t)cur_a_i);
+            uint64_t mixed = keel_table_mix_hash(h);
+            uint32_t start = (uint32_t)(mixed & (uint64_t)(tb->bcap - 1u));
+            f->hdr.slots[4] = keel_val_int((int64_t)start);
             f->cont_state = 3;
             continue;
         }
 
         if (f->cont_state == 3) {
-            KeelObjTableEntry *be = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[4]);
-            if (!be) return cont_finish_eq(f, false);
-            KeelObjTableEntry *ea = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[2]);
-            if (be->hash != ea->hash) {
-                f->hdr.slots[4] = be->bkt_next ? keel_val_obj(&be->bkt_next->hdr) : keel_val_unit();
-                continue;
+            KeelObjTable *ta = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
+            KeelObjTable *tb = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[1]);
+            uint32_t cur_a = (uint32_t)f->hdr.slots[2].payload;
+            uint32_t b_idx = (uint32_t)f->hdr.slots[4].payload;
+            uint32_t mask_b = tb->bcap - 1u;
+            int64_t h = keel_table_hash_get(ta, cur_a);
+            uint8_t tag = keel_table_ctrl_tag(keel_table_mix_hash(h));
+            const uint8_t *ctrls_b = keel_table_ctrls(tb);
+            const uint32_t *bslots_b = keel_table_bslots(tb);
+
+            for (;;) {
+                uint8_t c = ctrls_b[b_idx];
+                if (c == KEEL_TABLE_CTRL_EMPTY) {
+                    return cont_finish_eq(f, false);
+                }
+                if (c == tag) {
+                    uint32_t sb = bslots_b[b_idx];
+                    if (keel_table_hash_get(tb, sb) == h) {
+                        KeelVal kb = keel_table_key_get(tb, sb);
+                        KeelVal ka = keel_table_key_get(ta, cur_a);
+                        int kr = keel_try_equal_sync(rt, true, kb, ka, 0);
+                        if (kr > 0) {
+                            f->hdr.slots[4] = keel_val_int((int64_t)b_idx);
+                            f->hdr.slots[3] = keel_val_bool(true);
+                            f->cont_state = 5;
+                            break;
+                        }
+                        if (kr < 0) {
+                            f->hdr.slots[4] = keel_val_int((int64_t)b_idx);
+                            f->cont_state = 5;
+                            size_t mark = rt->temp_root_count;
+                            size_t ra = keel_gc_root_push(rt, kb);
+                            size_t rb = keel_gc_root_push(rt, ka);
+                            int32_t st = keel_start_cont_equal(rt, f, 3, -1, f->last_span, true, false, ra, rb);
+                            keel_gc_root_pop(rt, mark);
+                            return st;
+                        }
+                    }
+                }
+                b_idx = (b_idx + 1u) & mask_b;
             }
-            int kr = keel_try_equal_sync(rt, true, be->key, ea->key, 0);
-            if (kr == 0) {
-                f->hdr.slots[4] = be->bkt_next ? keel_val_obj(&be->bkt_next->hdr) : keel_val_unit();
-                continue;
-            }
-            if (kr > 0) {
-                f->hdr.slots[3] = keel_val_bool(true);
-                f->cont_state = 5;
-                continue;
-            }
-            f->cont_state = 5;
-            size_t mark = rt->temp_root_count;
-            size_t ra = keel_gc_root_push(rt, be->key);
-            size_t rb = keel_gc_root_push(rt, ea->key);
-            int32_t st = keel_start_cont_equal(rt, f, 3, -1, f->last_span, true, false, ra, rb);
-            keel_gc_root_pop(rt, mark);
-            return st;
+            continue;
         }
 
         if (f->cont_state == 5) {
-            KeelObjTableEntry *be = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[4]);
-            KeelObjTableEntry *ea = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[2]);
+            KeelObjTable *ta = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
+            KeelObjTable *tb = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[1]);
+            uint32_t cur_a = (uint32_t)f->hdr.slots[2].payload;
+            uint32_t b_idx = (uint32_t)f->hdr.slots[4].payload;
             if (f->hdr.slots[3].payload == 0) {
-                f->hdr.slots[4] = be->bkt_next ? keel_val_obj(&be->bkt_next->hdr) : keel_val_unit();
+                f->hdr.slots[4] = keel_val_int((int64_t)((b_idx + 1u) & (tb->bcap - 1u)));
                 f->cont_state = 3;
                 continue;
             }
-            KeelObjTable *ta = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
             if (!ta->is_map) {
-                f->hdr.slots[2] = ea->ord_next ? keel_val_obj(&ea->ord_next->hdr) : keel_val_unit();
+                uint32_t nxt = keel_table_ord_next_get(ta, cur_a);
+                f->hdr.slots[2] = keel_val_int(nxt == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)nxt);
                 f->cont_state = 2;
                 continue;
             }
-            int vr = keel_try_equal_sync(rt, key_mode, ea->item, be->item, 0);
+            uint32_t sb = keel_table_bslots(tb)[b_idx];
+            KeelVal va = keel_table_item_get(ta, cur_a);
+            KeelVal vb = keel_table_item_get(tb, sb);
+            int vr = keel_try_equal_sync(rt, key_mode, va, vb, 0);
             if (vr == 0) return cont_finish_eq(f, false);
             if (vr > 0) {
-                f->hdr.slots[2] = ea->ord_next ? keel_val_obj(&ea->ord_next->hdr) : keel_val_unit();
+                uint32_t nxt = keel_table_ord_next_get(ta, cur_a);
+                f->hdr.slots[2] = keel_val_int(nxt == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)nxt);
                 f->cont_state = 2;
                 continue;
             }
             f->cont_state = 6;
             size_t mark = rt->temp_root_count;
-            size_t ra = keel_gc_root_push(rt, ea->item);
-            size_t rb = keel_gc_root_push(rt, be->item);
+            size_t ra = keel_gc_root_push(rt, va);
+            size_t rb = keel_gc_root_push(rt, vb);
             int32_t st = keel_start_cont_equal(rt, f, 3, -1, f->last_span, key_mode, false, ra, rb);
             keel_gc_root_pop(rt, mark);
             return st;
@@ -456,8 +489,10 @@ int32_t keel_cont_step_equal(KeelRt *rt, KeelFrame *f) {
 
         if (f->cont_state == 6) {
             if (f->hdr.slots[3].payload == 0) return cont_finish_eq(f, false);
-            KeelObjTableEntry *ea = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[2]);
-            f->hdr.slots[2] = ea->ord_next ? keel_val_obj(&ea->ord_next->hdr) : keel_val_unit();
+            KeelObjTable *ta = (KeelObjTable *)keel_val_as_obj(f->hdr.slots[0]);
+            uint32_t cur_a = (uint32_t)f->hdr.slots[2].payload;
+            uint32_t nxt = keel_table_ord_next_get(ta, cur_a);
+            f->hdr.slots[2] = keel_val_int(nxt == KEEL_TABLE_EMPTY_IDX ? -1 : (int64_t)nxt);
             f->cont_state = 2;
             continue;
         }
@@ -494,48 +529,77 @@ int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f) {
         if (f->cont_state == 1) {
             bool frozen = false;
             KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(keel_unwrap_contents(f->hdr.slots[0], &frozen));
+            if (!t || t->bcap == 0) {
+                f->hdr.slots[4] = keel_val_int(-1);
+                f->cont_i64 = -1;
+                f->cont_state = 4;
+                continue;
+            }
             int64_t h = f->hdr.slots[3].payload;
-            KeelObjTableEntry *head = keel_table_bucket_head(t, h);
-            f->hdr.slots[4] = head ? keel_val_obj(&head->hdr) : keel_val_unit();
+            uint64_t mixed = keel_table_mix_hash(h);
+            uint32_t start = (uint32_t)(mixed & (uint64_t)(t->bcap - 1u));
+            f->hdr.slots[4] = keel_val_int((int64_t)start);
+            f->cont_i64 = -1;
             f->cont_state = 2;
             continue;
         }
 
         if (f->cont_state == 2) {
-            KeelObjTableEntry *cur = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[4]);
-            if (!cur) {
-                f->cont_state = 4; /* Not found */
-                continue;
+            bool frozen = false;
+            KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(keel_unwrap_contents(f->hdr.slots[0], &frozen));
+            uint32_t bidx = (uint32_t)f->hdr.slots[4].payload;
+            uint32_t mask = t->bcap - 1u;
+            int64_t h = f->hdr.slots[3].payload;
+            uint8_t tag = keel_table_ctrl_tag(keel_table_mix_hash(h));
+            const uint8_t *ctrls = keel_table_ctrls(t);
+            const uint32_t *bslots = keel_table_bslots(t);
+
+            for (;;) {
+                uint8_t c = ctrls[bidx];
+                if (c == KEEL_TABLE_CTRL_EMPTY) {
+                    f->hdr.slots[4] = keel_val_int(-1); /* Not found */
+                    if (f->cont_i64 < 0) f->cont_i64 = (int64_t)bidx;
+                    f->cont_state = 4;
+                    break;
+                }
+                if (c == KEEL_TABLE_CTRL_TOMB) {
+                    if (f->cont_i64 < 0) f->cont_i64 = (int64_t)bidx;
+                } else if (c == tag) {
+                    uint32_t slot = bslots[bidx];
+                    if (keel_table_hash_get(t, slot) == h) {
+                        KeelVal cur_key = keel_table_key_get(t, slot);
+                        int eq = keel_try_equal_sync(rt, true, cur_key, f->hdr.slots[1], 0);
+                        if (eq > 0) {
+                            f->hdr.slots[4] = keel_val_int((int64_t)bidx); /* Found bidx in slot[4] */
+                            f->cont_state = 4;
+                            break;
+                        }
+                        if (eq < 0) {
+                            f->hdr.slots[4] = keel_val_int((int64_t)bidx);
+                            f->cont_state = 3;
+                            size_t mark = rt->temp_root_count;
+                            size_t ra = keel_gc_root_push(rt, cur_key);
+                            size_t rb = keel_gc_root_push(rt, f->hdr.slots[1]);
+                            int32_t st = keel_start_cont_equal(rt, f, 5, -1, f->last_span, true, false, ra, rb);
+                            keel_gc_root_pop(rt, mark);
+                            return st;
+                        }
+                    }
+                }
+                bidx = (bidx + 1u) & mask;
             }
-            if (cur->hash != f->hdr.slots[3].payload) {
-                f->hdr.slots[4] = cur->bkt_next ? keel_val_obj(&cur->bkt_next->hdr) : keel_val_unit();
-                continue;
-            }
-            int eq = keel_try_equal_sync(rt, true, cur->key, f->hdr.slots[1], 0);
-            if (eq == 0) {
-                f->hdr.slots[4] = cur->bkt_next ? keel_val_obj(&cur->bkt_next->hdr) : keel_val_unit();
-                continue;
-            }
-            if (eq > 0) {
-                f->cont_state = 4; /* Found in slot[4] */
-                continue;
-            }
-            f->cont_state = 3;
-            size_t mark = rt->temp_root_count;
-            size_t ra = keel_gc_root_push(rt, cur->key);
-            size_t rb = keel_gc_root_push(rt, f->hdr.slots[1]);
-            int32_t st = keel_start_cont_equal(rt, f, 5, -1, f->last_span, true, false, ra, rb);
-            keel_gc_root_pop(rt, mark);
-            return st;
+            continue;
         }
 
         if (f->cont_state == 3) {
             if (f->hdr.slots[5].payload != 0) {
-                f->cont_state = 4; /* Found in slot[4] */
+                f->cont_state = 4; /* Found bidx in slot[4] */
                 continue;
             }
-            KeelObjTableEntry *cur = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[4]);
-            f->hdr.slots[4] = cur->bkt_next ? keel_val_obj(&cur->bkt_next->hdr) : keel_val_unit();
+            bool frozen = false;
+            KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(keel_unwrap_contents(f->hdr.slots[0], &frozen));
+            uint32_t bidx = (uint32_t)f->hdr.slots[4].payload;
+            f->hdr.slots[4] = keel_val_int((int64_t)((bidx + 1u) & (t->bcap - 1u)));
             f->cont_state = 2;
             continue;
         }
@@ -545,54 +609,52 @@ int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f) {
             KeelVal recv = f->hdr.slots[0];
             KeelVal u = keel_unwrap_contents(recv, &frozen);
             KeelObjTable *t = (KeelObjTable *)keel_val_as_obj(u);
-            KeelObjTableEntry *found = (KeelObjTableEntry *)keel_val_as_obj(f->hdr.slots[4]);
+            int64_t found_i = f->hdr.slots[4].payload;
+            bool has_found = (found_i >= 0);
+            uint32_t found_bidx = has_found ? (uint32_t)found_i : KEEL_TABLE_EMPTY_IDX;
+            uint32_t found_slot = has_found ? keel_table_bslots(t)[found_bidx] : KEEL_TABLE_EMPTY_IDX;
+            uint32_t hint_bidx = (f->cont_i64 >= 0) ? (uint32_t)f->cont_i64 : KEEL_TABLE_EMPTY_IDX;
             int64_t h = f->hdr.slots[3].payload;
             const char *op = f->cont_op;
             bool mutated = false;
 
-            if (t->shared && ((strcmp(op, "insert") == 0 && (t->is_map || !found)) ||
-                              (strcmp(op, "remove") == 0 && found))) {
-                t = keel_ops_table_detach(rt, t, &found);
-                u = keel_val_obj(&t->hdr);
-                f->hdr.slots[4] = found ? keel_val_obj(&found->hdr) : keel_val_unit();
-            }
             if (strcmp(op, "contains") == 0) {
-                f->hdr.result = keel_val_bool(found != NULL);
+                f->hdr.result = keel_val_bool(has_found);
             } else if (strcmp(op, "get") == 0) {
-                if (!found) {
+                if (!has_found) {
                     f->hdr.result = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                 } else {
                     size_t mark = rt->temp_root_count;
-                    size_t r_it = keel_gc_root_push(rt, found->item);
+                    size_t r_it = keel_gc_root_push(rt, keel_table_item_get(t, found_slot));
                     f->hdr.result = keel_val_obj(&keel_alloc_variant1(rt, "Option", "Some", r_it)->hdr);
                     keel_gc_root_pop(rt, mark);
                 }
             } else if (strcmp(op, "insert") == 0) {
                 if (!t->is_map) {
-                    bool fresh = (found == NULL);
+                    bool fresh = !has_found;
                     if (fresh) {
                         size_t mark = rt->temp_root_count;
                         size_t r_t = keel_gc_root_push(rt, u);
                         size_t r_k = keel_gc_root_push(rt, f->hdr.slots[1]);
                         size_t r_u = keel_gc_root_push(rt, keel_val_unit());
-                        keel_table_add_entry_rooted(rt, r_t, h, r_k, r_u);
+                        keel_table_insert_new_rooted(rt, r_t, h, r_k, r_u, hint_bidx);
                         keel_gc_root_pop(rt, mark);
                         mutated = true;
                     }
                     f->hdr.result = keel_val_bool(fresh);
                 } else {
                     size_t mark = rt->temp_root_count;
-                    if (found) {
-                        size_t r_old = keel_gc_root_push(rt, found->item);
-                        KeelVal nv = f->hdr.slots[2];
-                        found->item = nv;
-                        keel_gc_write_barrier(rt, &found->hdr, nv);
+                    if (has_found) {
+                        size_t r_t = keel_gc_root_push(rt, u);
+                        size_t r_v = keel_gc_root_push(rt, f->hdr.slots[2]);
+                        size_t r_old = keel_gc_root_push(rt, keel_table_item_get(t, found_slot));
+                        keel_table_set_item_rooted(rt, r_t, found_slot, r_v);
                         f->hdr.result = keel_val_obj(&keel_alloc_variant1(rt, "Option", "Some", r_old)->hdr);
                     } else {
                         size_t r_t = keel_gc_root_push(rt, u);
                         size_t r_k = keel_gc_root_push(rt, f->hdr.slots[1]);
                         size_t r_v = keel_gc_root_push(rt, f->hdr.slots[2]);
-                        keel_table_add_entry_rooted(rt, r_t, h, r_k, r_v);
+                        keel_table_insert_new_rooted(rt, r_t, h, r_k, r_v, hint_bidx);
                         f->hdr.result = keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr);
                     }
                     keel_gc_root_pop(rt, mark);
@@ -600,13 +662,16 @@ int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f) {
                 }
             } else if (strcmp(op, "remove") == 0) {
                 bool is_map = (t->is_map != 0);
-                if (!found) {
+                if (!has_found) {
                     f->hdr.result = is_map
                         ? keel_val_obj(&keel_alloc_variant0(rt, "Option", "None")->hdr)
                         : keel_val_bool(false);
                 } else {
-                    KeelVal old_it = found->item;
-                    keel_table_remove_entry(rt, t, found);
+                    if (t->shared) {
+                        t = keel_table_detach_parts(rt, t, KEEL_TABLE_SHARED_ALL);
+                    }
+                    KeelVal old_it = is_map ? keel_table_item_get(t, found_slot) : keel_val_unit();
+                    keel_table_remove_entry(t, found_bidx, found_slot);
                     mutated = true;
                     if (!is_map) {
                         f->hdr.result = keel_val_bool(true);
@@ -619,8 +684,7 @@ int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f) {
                 }
             }
             if (mutated) {
-                KeelObjHdr *ro = keel_val_as_obj(f->hdr.slots[0]);
-                if (ro && ro->kind == KEEL_OBJ_MUTABLE) ((KeelObjMutable *)ro)->version++;
+                keel_bump_mut_version(f->hdr.slots[0]);
             }
             return KEEL_STEP_DONE;
         }
