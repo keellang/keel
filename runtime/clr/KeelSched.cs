@@ -33,11 +33,142 @@ namespace Keel.Clr
         public MutexObj(Val contents) { Contents = contents; }
     }
 
+    internal sealed class IntRing
+    {
+        private int[] _data = new int[4];
+        private int _head;
+        public int Count;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Enqueue(int v)
+        {
+            if (Count == _data.Length) Grow();
+            _data[(_head + Count) & (_data.Length - 1)] = v;
+            Count++;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int Dequeue()
+        {
+            int v = _data[_head];
+            _head = (_head + 1) & (_data.Length - 1);
+            Count--;
+            return v;
+        }
+
+        public void Remove(int id)
+        {
+            int n = Count;
+            if (n == 0) return;
+            int mask = _data.Length - 1;
+            int write = 0;
+            for (int i = 0; i < n; i++)
+            {
+                int x = _data[(_head + i) & mask];
+                if (x != id)
+                {
+                    _data[(_head + write) & mask] = x;
+                    write++;
+                }
+            }
+            Count = write;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Grow()
+        {
+            int oldCap = _data.Length;
+            int[] next = new int[oldCap * 2];
+            int mask = oldCap - 1;
+            for (int i = 0; i < Count; i++)
+                next[i] = _data[(_head + i) & mask];
+            _data = next;
+            _head = 0;
+        }
+    }
+
     public sealed class ChannelObj
     {
-        public Queue<Val> Messages = new Queue<Val>();
-        public Queue<int> Readers = new Queue<int>();
+        public long[] Longs;
+        public int LongHead;
+        public int LongCount;
+        public Queue<Val> Messages;
+        internal IntRing Readers;
         public bool Closed;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void EnqueueLong(long v)
+        {
+            long[] arr = Longs;
+            if (arr == null || LongCount == arr.Length) arr = GrowLongs();
+            arr[(LongHead + LongCount) & (arr.Length - 1)] = v;
+            LongCount++;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public long DequeueLong()
+        {
+            long[] arr = Longs;
+            long v = arr[LongHead];
+            LongHead = (LongHead + 1) & (arr.Length - 1);
+            LongCount--;
+            return v;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private long[] GrowLongs()
+        {
+            if (Longs == null)
+            {
+                Longs = new long[8];
+                LongHead = 0;
+                return Longs;
+            }
+            int oldCap = Longs.Length;
+            long[] next = new long[oldCap * 2];
+            int tail = LongHead + LongCount;
+            if (tail <= oldCap)
+            {
+                Array.Copy(Longs, LongHead, next, 0, LongCount);
+            }
+            else
+            {
+                int first = oldCap - LongHead;
+                Array.Copy(Longs, LongHead, next, 0, first);
+                Array.Copy(Longs, 0, next, first, LongCount - first);
+            }
+            Longs = next;
+            LongHead = 0;
+            return next;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void EnqueueReader(int fid)
+        {
+            IntRing r = Readers;
+            if (r == null) { r = new IntRing(); Readers = r; }
+            r.Enqueue(fid);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SendBuffered(Val msg)
+        {
+            if (Messages == null && msg.Kind == ValKind.Int)
+            {
+                EnqueueLong(msg.I);
+                return;
+            }
+            if (Messages == null) Messages = new Queue<Val>();
+            Messages.Enqueue(msg);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Val TryRecv()
+        {
+            if (LongCount > 0) return Val.SomeI64(DequeueLong());
+            if (Messages != null && Messages.Count > 0) return Val.Some(Messages.Dequeue());
+            return null;
+        }
     }
 
     public sealed class TaskObj
@@ -187,7 +318,7 @@ namespace Keel.Clr
         public TaskObj Task;
         public FiberStatus Status;
         public int Group;
-        public Queue<int> Waiters = new Queue<int>();
+        public IntRing Waiters;
         public Failure Pending;
         public int Generation;
         public Span FreshAt;
@@ -198,19 +329,17 @@ namespace Keel.Clr
         public DrainState Drain;
         public int DrainChild;
         public CancellationTokenSource IoCts;
+        public IoWaitState IoWait;
         public Failure InterruptReason;
         public DrainState InterruptDrain;
         public Stack<Frame> Stack = new Stack<Frame>();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public CancellationTokenSource RentCts()
+        public void EnqueueWaiter(int id)
         {
-            CancellationTokenSource cts = IoCts;
-            if (cts != null && cts.TryReset()) return cts;
-            if (cts != null) { try { cts.Dispose(); } catch { } }
-            cts = new CancellationTokenSource();
-            IoCts = cts;
-            return cts;
+            IntRing w = Waiters;
+            if (w == null) { w = new IntRing(); Waiters = w; }
+            w.Enqueue(id);
         }
     }
 
@@ -224,6 +353,10 @@ namespace Keel.Clr
 
     internal sealed class Scheduler
     {
+        internal static readonly double TicksPerMs = Stopwatch.Frequency / 1000.0;
+        internal static readonly long MaxTimerDelayTicks = long.MaxValue / 4L;
+        internal static readonly long MaxTimerDelayMs = (long)(MaxTimerDelayTicks / TicksPerMs);
+
         public int Current;
         public Fiber[] Fibers = new Fiber[32];
         public int NextFiber = 1;
@@ -231,6 +364,134 @@ namespace Keel.Clr
         public int NextGroup = 1;
         public Queue<QueueItem> Ready = new Queue<QueueItem>();
         public int PendingIo;
+
+        private long[] _timerDeadlines;
+        private int[] _timerSeqs;
+        private int[] _timerFids;
+        private int[] _timerGens;
+        public int TimerSize;
+        private int _nextTimerSeq;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool TimerLess(long dlA, int seqA, long dlB, int seqB)
+        {
+            long diff = unchecked(dlA - dlB);
+            return diff < 0L || (diff == 0L && unchecked(seqA - seqB) < 0);
+        }
+
+        public void PushTimer(long ms, int fid, int gen)
+        {
+            long delayTicks;
+            if (ms >= MaxTimerDelayMs) delayTicks = MaxTimerDelayTicks;
+            else delayTicks = (long)Math.Ceiling(ms * TicksPerMs);
+            long deadline = unchecked(Stopwatch.GetTimestamp() + delayTicks);
+            int seq = _nextTimerSeq++;
+            if (_timerDeadlines == null)
+            {
+                _timerDeadlines = new long[16];
+                _timerSeqs = new int[16];
+                _timerFids = new int[16];
+                _timerGens = new int[16];
+            }
+            else if (TimerSize == _timerDeadlines.Length)
+            {
+                int ncap = _timerDeadlines.Length << 1;
+                Array.Resize(ref _timerDeadlines, ncap);
+                Array.Resize(ref _timerSeqs, ncap);
+                Array.Resize(ref _timerFids, ncap);
+                Array.Resize(ref _timerGens, ncap);
+            }
+            int i = TimerSize++;
+            while (i > 0)
+            {
+                int p = (i - 1) >> 1;
+                if (!TimerLess(deadline, seq, _timerDeadlines[p], _timerSeqs[p])) break;
+                _timerDeadlines[i] = _timerDeadlines[p];
+                _timerSeqs[i] = _timerSeqs[p];
+                _timerFids[i] = _timerFids[p];
+                _timerGens[i] = _timerGens[p];
+                i = p;
+            }
+            _timerDeadlines[i] = deadline;
+            _timerSeqs[i] = seq;
+            _timerFids[i] = fid;
+            _timerGens[i] = gen;
+        }
+
+        private void PopTimer()
+        {
+            int n = --TimerSize;
+            if (n <= 0) return;
+            long dl = _timerDeadlines[n];
+            int seq = _timerSeqs[n];
+            int fid = _timerFids[n];
+            int gen = _timerGens[n];
+            int i = 0;
+            int half = n >> 1;
+            while (i < half)
+            {
+                int c = (i << 1) + 1;
+                int r = c + 1;
+                if (r < n && TimerLess(_timerDeadlines[r], _timerSeqs[r], _timerDeadlines[c], _timerSeqs[c])) c = r;
+                if (!TimerLess(_timerDeadlines[c], _timerSeqs[c], dl, seq)) break;
+                _timerDeadlines[i] = _timerDeadlines[c];
+                _timerSeqs[i] = _timerSeqs[c];
+                _timerFids[i] = _timerFids[c];
+                _timerGens[i] = _timerGens[c];
+                i = c;
+            }
+            _timerDeadlines[i] = dl;
+            _timerSeqs[i] = seq;
+            _timerFids[i] = fid;
+            _timerGens[i] = gen;
+        }
+
+        public void DrainTimers()
+        {
+            if (TimerSize == 0) return;
+            long now = Stopwatch.GetTimestamp();
+            while (TimerSize > 0)
+            {
+                int fid = _timerFids[0];
+                int gen = _timerGens[0];
+                Fiber f;
+                if (!TryGetFiber(fid, out f) || f.Status != FiberStatus.WaitingIo || f.Generation != gen)
+                {
+                    PopTimer();
+                    continue;
+                }
+                if (unchecked(_timerDeadlines[0] - now) <= 0L)
+                {
+                    PopTimer();
+                    PendingIo--;
+                    WakeReader(fid, Val.OkUnit);
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryNextTimerWaitTicks(out long remTicks)
+        {
+            while (TimerSize > 0)
+            {
+                int fid = _timerFids[0];
+                int gen = _timerGens[0];
+                Fiber f;
+                if (!TryGetFiber(fid, out f) || f.Status != FiberStatus.WaitingIo || f.Generation != gen)
+                {
+                    PopTimer();
+                    continue;
+                }
+                remTicks = unchecked(_timerDeadlines[0] - Stopwatch.GetTimestamp());
+                return true;
+            }
+            remTicks = 0L;
+            return false;
+        }
 
         public Scheduler(Span at)
         {
@@ -305,16 +566,6 @@ namespace Keel.Clr
             Ready.Enqueue(new QueueItem(id, t.Generation));
         }
 
-        private static void Unregister(Queue<int> q, int id)
-        {
-            int n = q.Count;
-            for (int i = 0; i < n; i++)
-            {
-                int x = q.Dequeue();
-                if (x != id) q.Enqueue(x);
-            }
-        }
-
         public Val Spawn(Span at, Val cb)
         {
             int id = NextFiber++;
@@ -340,7 +591,11 @@ namespace Keel.Clr
             t.Task.Value = v;
             t.Task.Error = err;
             t.Status = FiberStatus.Finished;
-            while (t.Waiters.Count > 0) Enqueue(t.Waiters.Dequeue());
+            IntRing w = t.Waiters;
+            if (w != null)
+            {
+                while (w.Count > 0) Enqueue(w.Dequeue());
+            }
         }
 
         public void Interrupt(int id, Failure reason)
@@ -355,16 +610,19 @@ namespace Keel.Clr
                 return;
             }
             DrainState d = null;
-            if (t.Status == FiberStatus.Receiving) Unregister(t.RecvCh.Readers, id);
+            if (t.Status == FiberStatus.Receiving)
+            {
+                if (t.RecvCh.Readers != null) t.RecvCh.Readers.Remove(id);
+            }
             else if (t.Status == FiberStatus.Joining)
             {
                 Fiber tf;
-                if (TryGetFiber(t.JoinTarget.Id, out tf)) Unregister(tf.Waiters, id);
+                if (TryGetFiber(t.JoinTarget.Id, out tf) && tf.Waiters != null) tf.Waiters.Remove(id);
             }
             else if (t.Status == FiberStatus.Draining)
             {
                 Fiber cf;
-                if (TryGetFiber(t.DrainChild, out cf)) Unregister(cf.Waiters, id);
+                if (TryGetFiber(t.DrainChild, out cf) && cf.Waiters != null) cf.Waiters.Remove(id);
                 d = t.Drain;
             }
             else if (t.Status == FiberStatus.WaitingIo)
@@ -372,6 +630,7 @@ namespace Keel.Clr
                 PendingIo--;
                 CancellationTokenSource cts = t.IoCts;
                 t.IoCts = null;
+                t.IoWait = null;
                 if (cts != null) { try { cts.Cancel(); } catch { } }
             }
             t.Status = FiberStatus.Interrupted;
@@ -463,7 +722,7 @@ namespace Keel.Clr
                 }
                 else
                 {
-                    child.Waiters.Enqueue(Current);
+                    child.EnqueueWaiter(Current);
                     owner.Drain = d;
                     owner.DrainChild = cid;
                     Suspend(FiberStatus.Draining);

@@ -474,13 +474,28 @@ namespace Keel.Clr
         public static readonly Val EmptyBytesVal = new Val { Kind = ValKind.Bytes, Obj = EmptyBytes };
         public static readonly Val NoneVal = new Val { Kind = ValKind.Variant, PKind = 9, S = "None", Obj = "Option", TagInt = 1 };
         public static readonly Val OkEmptyStr = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = EmptyStr, TagInt = 1 };
+        public static readonly Val OkUnit = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = Unit, TagInt = 1 };
         private static readonly Val[] IntCache = InitIntCache();
+        private static readonly Val[] OkIntCache = InitOkIntCache();
+        private static readonly Val[] SomeI64Cache = InitSomeI64Cache();
         private static readonly Val[] AsciiRunes = InitAsciiRunes();
 
         private static Val[] InitIntCache()
         {
             Val[] c = new Val[384];
             for (int i = 0; i < 384; i++) c[i] = new Val { Kind = ValKind.Int, I = (long)(i - 128) };
+            return c;
+        }
+        private static Val[] InitOkIntCache()
+        {
+            Val[] c = new Val[256];
+            for (int i = 0; i < 256; i++) c[i] = new Val { Kind = ValKind.Variant, PKind = 1, S = "Ok", Obj = "Result", V0 = IntCache[i + 128], TagInt = 1 };
+            return c;
+        }
+        private static Val[] InitSomeI64Cache()
+        {
+            Val[] c = new Val[64];
+            for (int i = 0; i < 64; i++) c[i] = new Val { Kind = ValKind.Variant, PKind = 2, S = "Some", Obj = "Option", I = (long)i, TagInt = 2 };
             return c;
         }
         private static Val[] InitAsciiRunes()
@@ -711,9 +726,19 @@ namespace Keel.Clr
         [MethodImpl((MethodImplOptions)256)]
         public static Val Some(Val x) { return MakeVariant1Tag("Option", "Some", 2, x); }
         [MethodImpl((MethodImplOptions)256)]
-        public static Val SomeI64(long x) { return MakeVariant1I64Tag("Option", "Some", 2, x); }
+        public static Val SomeI64(long x)
+        {
+            if ((ulong)x < 64UL) return SomeI64Cache[(int)x];
+            return MakeVariant1I64Tag("Option", "Some", 2, x);
+        }
         [MethodImpl((MethodImplOptions)256)]
         public static Val Ok(Val x) { return MakeVariant1Tag("Result", "Ok", 1, x); }
+        [MethodImpl((MethodImplOptions)256)]
+        public static Val OkInt(long x)
+        {
+            if ((ulong)x < 256UL) return OkIntCache[(int)x];
+            return MakeVariant1Tag("Result", "Ok", 1, MakeInt(x));
+        }
         [MethodImpl((MethodImplOptions)256)]
         public static Val Err(Val x) { return MakeVariant1Tag("Result", "Err", 2, x); }
         [MethodImpl((MethodImplOptions)256)]
