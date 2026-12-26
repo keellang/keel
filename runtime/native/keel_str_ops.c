@@ -37,13 +37,17 @@ void keel_byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count, 
         size_t new_cap = (cap > SIZE_MAX / 2) ? total : cap * 2;
         if (new_cap < 64) new_cap = 64;
         if (new_cap < total) new_cap = total;
-        KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, new_cap);
-        bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[bb_root]);
-        if (bb->buf && bb->used > 0) {
-            memcpy(nb->data, bb->buf->data, bb->used);
+        if (bb->buf != NULL && bb->buf == rt->bb_scratch && bb == rt->bb_scratch_owner) {
+            (void)keel_bb_scratch_grow(rt, bb, new_cap);
+        } else {
+            KeelObjByteBuf *nb = keel_alloc_byte_buf(rt, new_cap);
+            bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[bb_root]);
+            if (bb->buf && bb->used > 0) {
+                memcpy(nb->data, bb->buf->data, bb->used);
+            }
+            bb->buf = nb;
+            keel_gc_write_barrier_obj(rt, &bb->hdr, &nb->hdr);
         }
-        bb->buf = nb;
-        keel_gc_write_barrier_obj(rt, &bb->hdr, &nb->hdr);
     }
     *out_off = bb->used;
     bb->used = total;
@@ -345,7 +349,11 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
             keel_byte_builder_reserve_rooted(rt, r_bb, slen, &off);
             KeelObjByteBuilder *bb = (KeelObjByteBuilder *)keel_val_as_obj(rt->temp_roots[r_bb]);
             keel_get_byte_view(frame->hdr.slots[args[1]], &sbuf, &sstart, &slen);
-            memcpy(bb->buf->data + off, sbuf->data + sstart, slen);
+            if (sbuf == bb->buf) {
+                memmove(bb->buf->data + off, sbuf->data + sstart, slen);
+            } else {
+                memcpy(bb->buf->data + off, sbuf->data + sstart, slen);
+            }
             keel_gc_root_pop(rt, mark);
         }
         frame->hdr.slots[dst] = keel_val_unit();
@@ -367,6 +375,14 @@ int32_t keel_rt_slice_borrow(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t 
     size_t start = 0, len = 0;
     if (!keel_ops_check_bounds(vlen, rg->start, rg->stop, rg->inclusive != 0, &start, &len)) {
         return keel_raise_panic(rt, frame, "slice range out of bounds", span_id);
+    }
+    if (buf != NULL && buf == rt->bb_scratch) {
+        bool frozen = false;
+        KeelVal u = keel_unwrap_contents(frame->hdr.slots[recv_slot], &frozen);
+        KeelObjHdr *uo = keel_val_as_obj(u);
+        if (!frozen && uo && uo->kind == KEEL_OBJ_BYTE_BUILDER) {
+            buf = keel_bb_scratch_detach(rt, (KeelObjByteBuilder *)uo);
+        }
     }
     size_t mark = rt->temp_root_count;
     size_t r_buf = keel_gc_root_push(rt, buf ? keel_val_obj(&buf->hdr) : keel_val_unit());

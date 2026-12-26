@@ -10,6 +10,7 @@ import module llvm.llvm_fast_mut as fmut
 import module llvm.llvm_ifconv as ifconv
 import module llvm.llvm_map_iter as miter
 import module llvm.llvm_fast_dispatch as fdisp
+import module llvm.llvm_loop_opt as lopt
 
 pub class UnboxEmitter(
   cfg: abi.TargetConfig,
@@ -824,7 +825,320 @@ fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan, mi: miter.MapIterPla
   }
 }
 
-fn emit_unbox_edge(e: UnboxEmitter, regs: MutMap[Int, String], edge: ir.Edge) -> Unit / Mut {
+record BbLoopCache(
+  hdr: Int,
+  bslot: Int,
+  region: Set[Int]
+)
+
+fn bbc_term_targets(t: ir.Terminator) -> List[Int] / {} = match t {
+  .Goto(e) => [e.label],
+  .Branch(_, y, n) => [y.label, n.label],
+  .SwitchTag(_, cs, fb) => List[Int].build { out =>
+    cs.for_each(p => out.push(p.1.label))
+    out.push(fb.label)
+  },
+  _ => []
+}
+
+fn bbc_term_edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, y, n) => [y, n],
+  .SwitchTag(_, cs, fb) => List[ir.Edge].build { out =>
+    cs.for_each(p => out.push(p.1))
+    out.push(fb)
+  },
+  _ => []
+}
+
+fn bbc_is_safe_ins(st: Map[Int, ir.IrTy], const_lits: Map[String, ir.Literal],
+                   ins: ir.Instr, bslot: Int) -> Bool / {} {
+  if ins.dst == bslot { return false }
+  let is_pure = match ins.op {
+    .BuilderOp("push_byte") => return ins.args.len == 2 && ins.args[0] == bslot &&
+      unbox.slot_is_in(st, ins.args[1], .TInt),
+    .Lit(v) => match v {
+      .LUnit => true, .LBool(_) => true, .LInt(_) => true, .LFloat(_) => true, .LRune(_) => true,
+      _ => false
+    },
+    .Unary(_) => unbox.unbox_unary_ok(st, ins),
+    .Binary(_) => unbox.unbox_binary_ok(st, ins) && !unbox.is_simd_binary_eq(st, ins),
+    .IntOp(_) => unbox.unbox_int_op_ok(st, ins),
+    .ConstGet(name) => const_lits.contains(name),
+    _ => false
+  }
+  if !is_pure { return false }
+  let mut i = 0
+  while i < ins.args.len {
+    if ins.args[i] == bslot { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn bbc_collect_natural_loop(hdr: Int, backedges: List[Int], preds: MutMap[Int, MutList[Int]]) -> (Set[Int], List[Int]) / Mut {
+  let region = MutSet[Int].new()
+  let rlist = MutList[Int].new()
+  ignore(region.insert(hdr))
+  rlist.push(hdr)
+  let work = MutList[Int].new()
+  let mut bi = 0
+  while bi < backedges.len {
+    let u = backedges[bi]
+    if region.insert(u) { rlist.push(u); work.push(u) }
+    bi = bi + 1
+  }
+  let mut wi = 0
+  while wi < work.len {
+    let cur = work[wi]
+    wi = wi + 1
+    match preds.get(cur) {
+      .Some(ps) => {
+        let mut pi = 0
+        while pi < ps.len {
+          let p = ps[pi]
+          if region.insert(p) { rlist.push(p); work.push(p) }
+          pi = pi + 1
+        }
+      },
+      .None => unit
+    }
+  }
+  (region.snapshot(), rlist.snapshot())
+}
+
+fn plan_bb_loops(e: UnboxEmitter, f: ir.Func, guards: Map[Int, lopt.LoopGuard],
+                 ic: ifconv.IfConvPlan) -> (Map[Int, BbLoopCache], Map[Int, BbLoopCache]) / Mut {
+  let empty_h = Map[Int, BbLoopCache].build { _ => unit }
+  let empty_b = Map[Int, BbLoopCache].build { _ => unit }
+  if !e.opt_pbb { return (empty_h, empty_b) }
+  let blk_map = MutMap[Int, ir.Block].new()
+  let preds = MutMap[Int, MutList[Int]].new()
+  let succs = MutMap[Int, MutList[Int]].new()
+  let mut i = 0
+  while i < f.blocks.len {
+    let b = f.blocks[i]
+    ignore(blk_map.insert(b.label, b))
+    ignore(preds.insert(b.label, MutList[Int].new()))
+    ignore(succs.insert(b.label, MutList[Int].new()))
+    i = i + 1
+  }
+  i = 0
+  while i < f.blocks.len {
+    let b = f.blocks[i]
+    let ts = bbc_term_targets(b.term)
+    let mut ti = 0
+    while ti < ts.len {
+      let t = ts[ti]
+      match succs.get(b.label) { .Some(xs) => xs.push(t), .None => unit }
+      match preds.get(t) { .Some(xs) => xs.push(b.label), .None => unit }
+      ti = ti + 1
+    }
+    i = i + 1
+  }
+  let by_hdr = MutMap[Int, BbLoopCache].new()
+  let by_blk = MutMap[Int, BbLoopCache].new()
+  let claimed = MutSet[Int].new()
+  i = 0
+  while i < f.blocks.len {
+    let hdr = f.blocks[i].label
+    if guards.contains(hdr) || ifconv.is_absorbed(ic, hdr) || claimed.contains(hdr) {
+      i = i + 1
+      continue
+    }
+    // Simple backedge check: predecessors with label >= hdr (standard RPO loop layout).
+    let back = MutList[Int].new()
+    let mut has_outside = false
+    match preds.get(hdr) {
+      .Some(ps) => {
+        let mut pi = 0
+        while pi < ps.len {
+          let p = ps[pi]
+          if p >= hdr { back.push(p) } else { has_outside = true }
+          pi = pi + 1
+        }
+      },
+      .None => unit
+    }
+    if back.len == 0 || !has_outside || hdr == f.entry {
+      i = i + 1
+      continue
+    }
+    let (region, rlist) = bbc_collect_natural_loop(hdr, back.snapshot(), preds)
+    let mut ok = true
+    let mut bslot = -1
+    let mut has_push = false
+    let mut ri = 0
+    while ri < rlist.len && ok {
+      let lbl = rlist[ri]
+      if claimed.contains(lbl) || ifconv.is_absorbed(ic, lbl) { ok = false; break }
+      if lbl != hdr {
+        match preds.get(lbl) {
+          .Some(ps) => {
+            let mut pi = 0
+            while pi < ps.len {
+              if !region.contains(ps[pi]) { ok = false; break }
+              pi = pi + 1
+            }
+          },
+          .None => unit
+        }
+      }
+      if !ok { break }
+      match blk_map.get(lbl) {
+        .None => ok = false,
+        .Some(b) => {
+          let mut ii = 0
+          while ii < b.code.len && ok {
+            let ins = b.code[ii]
+            match ins.op {
+              .BuilderOp("push_byte") => {
+                if ins.args.len != 2 || !unbox.slot_is_in(e.slot_types, ins.args[0], .TScopedMut(.TBytes)) ||
+                   !unbox.slot_is_in(e.slot_types, ins.args[1], .TInt) {
+                  ok = false
+                } else if bslot < 0 {
+                  bslot = ins.args[0]
+                  has_push = true
+                } else if bslot != ins.args[0] {
+                  ok = false
+                }
+              },
+              _ => if bslot >= 0 && !bbc_is_safe_ins(e.slot_types, e.const_lits, ins, bslot) {
+                ok = false
+              }
+            }
+            ii = ii + 1
+          }
+          if ok && bslot >= 0 {
+            let es = bbc_term_edges(b.term)
+            let mut ei = 0
+            while ei < es.len && ok {
+              let ed = es[ei]
+              let dparams = block_typed_params(e, ed.label)
+              let mut di = 0
+              while di < dparams.len {
+                if dparams[di].0 == bslot { ok = false }
+                di = di + 1
+              }
+              ei = ei + 1
+            }
+          }
+        }
+      }
+      ri = ri + 1
+    }
+    // Second pass: ensure earlier blocks before bslot was discovered are also safe.
+    if ok && has_push && bslot >= 0 {
+      ri = 0
+      while ri < rlist.len && ok {
+        match blk_map.get(rlist[ri]) {
+          .None => ok = false,
+          .Some(b) => {
+            let mut ii = 0
+            while ii < b.code.len && ok {
+              if !bbc_is_safe_ins(e.slot_types, e.const_lits, b.code[ii], bslot) { ok = false }
+              ii = ii + 1
+            }
+            let es = bbc_term_edges(b.term)
+            let mut ei = 0
+            while ei < es.len && ok {
+              let dparams = block_typed_params(e, es[ei].label)
+              let mut di = 0
+              while di < dparams.len {
+                if dparams[di].0 == bslot { ok = false }
+                di = di + 1
+              }
+              ei = ei + 1
+            }
+          }
+        }
+        ri = ri + 1
+      }
+    }
+    if ok && has_push && bslot >= 0 {
+      let info = BbLoopCache(hdr, bslot, region)
+      ignore(by_hdr.insert(hdr, info))
+      ri = 0
+      while ri < rlist.len {
+        let lbl = rlist[ri]
+        ignore(claimed.insert(lbl))
+        ignore(by_blk.insert(lbl, info))
+        ri = ri + 1
+      }
+    }
+    i = i + 1
+  }
+  (by_hdr.snapshot(), by_blk.snapshot())
+}
+
+fn emit_bbc_reload(e: UnboxEmitter, h: Int, bslot: Int) -> Unit / Mut {
+  let k = fresh(e)
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let ptr_align = e.cfg.ptr_bits / 8
+  e.body.push("  store ptr null, ptr %bbc.bf.${h}, align ${ptr_align}\n  store ${sz_ty} 0, ptr %bbc.c.${h}, align ${ptr_align}\n  store ${sz_ty} 0, ptr %bbc.u.${h}, align ${ptr_align}\n  store ptr null, ptr %bbc.up.${h}, align ${ptr_align}\n")
+  e.body.push("  %bbcr.tp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 0\n  %bbcr.tg.${k} = load i64, ptr %bbcr.tp.${k}, align 8${tbaa(e, 7)}\n  %bbcr.rp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 1\n  %bbcr.rw.${k} = load i64, ptr %bbcr.rp.${k}, align 8${tbaa(e, 7)}\n  %bbcr.o0.${k} = icmp eq i64 %bbcr.tg.${k}, ${abi.val_obj}\n  %bbcr.nz0.${k} = icmp ne i64 %bbcr.rw.${k}, 0\n  %bbcr.ok0.${k} = and i1 %bbcr.o0.${k}, %bbcr.nz0.${k}\n  br i1 %bbcr.ok0.${k}, label %bbcr.bk.${k}, label %bbcr.done.${k}\nbbcr.bk.${k}:\n")
+  e.body.push("  %bbcr.bd.${k} = inttoptr i64 %bbcr.rw.${k} to ptr\n  %bbcr.kp0.${k} = getelementptr inbounds %KeelObjHdr, ptr %bbcr.bd.${k}, i32 0, i32 0\n  %bbcr.kv0.${k} = load i8, ptr %bbcr.kp0.${k}, align 1\n  %bbcr.m0.${k} = icmp eq i8 %bbcr.kv0.${k}, ${abi.obj_builder}\n  br i1 %bbcr.m0.${k}, label %bbcr.frz.${k}, label %bbcr.done.${k}\nbbcr.frz.${k}:\n")
+  e.body.push("  %bbcr.fp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %bbcr.bd.${k}, i32 0, i32 1\n  %bbcr.fv.${k} = load i8, ptr %bbcr.fp.${k}, align 1\n  %bbcr.nf.${k} = icmp eq i8 %bbcr.fv.${k}, 0\n  br i1 %bbcr.nf.${k}, label %bbcr.in.${k}, label %bbcr.done.${k}\nbbcr.in.${k}:\n")
+  e.body.push("  %bbcr.itp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %bbcr.bd.${k}, i32 0, i32 3, i32 0\n  %bbcr.itg.${k} = load i64, ptr %bbcr.itp.${k}, align 8\n  %bbcr.ivp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %bbcr.bd.${k}, i32 0, i32 3, i32 1\n  %bbcr.irw.${k} = load i64, ptr %bbcr.ivp.${k}, align 8\n  %bbcr.io.${k} = icmp eq i64 %bbcr.itg.${k}, ${abi.val_obj}\n  %bbcr.inz.${k} = icmp ne i64 %bbcr.irw.${k}, 0\n  %bbcr.iok.${k} = and i1 %bbcr.io.${k}, %bbcr.inz.${k}\n  br i1 %bbcr.iok.${k}, label %bbcr.bbk.${k}, label %bbcr.done.${k}\nbbcr.bbk.${k}:\n")
+  e.body.push("  %bbcr.bb.${k} = inttoptr i64 %bbcr.irw.${k} to ptr\n  %bbcr.kp1.${k} = getelementptr inbounds %KeelObjHdr, ptr %bbcr.bb.${k}, i32 0, i32 0\n  %bbcr.kv1.${k} = load i8, ptr %bbcr.kp1.${k}, align 1\n  %bbcr.m1.${k} = icmp eq i8 %bbcr.kv1.${k}, ${abi.obj_byte_builder}\n  br i1 %bbcr.m1.${k}, label %bbcr.buf.${k}, label %bbcr.done.${k}\nbbcr.buf.${k}:\n")
+  e.body.push("  %bbcr.bfp.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %bbcr.bb.${k}, i32 0, i32 1\n  %bbcr.bf.${k} = load ptr, ptr %bbcr.bfp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %bbcr.bnn.${k} = icmp ne ptr %bbcr.bf.${k}, null\n  br i1 %bbcr.bnn.${k}, label %bbcr.ok.${k}, label %bbcr.done.${k}\nbbcr.ok.${k}:\n")
+  e.body.push("  %bbcr.up.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %bbcr.bb.${k}, i32 0, i32 2\n  %bbcr.u.${k} = load ${sz_ty}, ptr %bbcr.up.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %bbcr.cp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %bbcr.bf.${k}, i32 0, i32 1\n  %bbcr.c.${k} = load ${sz_ty}, ptr %bbcr.cp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  store ptr %bbcr.bf.${k}, ptr %bbc.bf.${h}, align ${ptr_align}\n  store ${sz_ty} %bbcr.c.${k}, ptr %bbc.c.${h}, align ${ptr_align}\n  store ${sz_ty} %bbcr.u.${k}, ptr %bbc.u.${h}, align ${ptr_align}\n  store ptr %bbcr.up.${k}, ptr %bbc.up.${h}, align ${ptr_align}\n  br label %bbcr.done.${k}\nbbcr.done.${k}:\n")
+}
+
+fn pbb_is_rshift(op: ir.Opcode) -> Bool / {} = match op {
+  .Binary(">>>") => true,
+  .Binary(">>") => true,
+  .IntOp("wrapping_ushr") => true,
+  .IntOp("wrapping_shr") => true,
+  _ => false
+}
+
+fn match_le_u64_push_batch(defs: MutMap[Int, ir.Instr], lit_ints: MutMap[Int, Int],
+                           push_vals: MutList[Int]) -> Option[Int] / Mut {
+  if push_vals.len != 8 { return .None }
+  let mut base_src = -1
+  let mut i = 0
+  while i < 8 {
+    let pv = push_vals[i]
+    let inner = match defs.get(pv) {
+      .Some(ins) => match ins.op {
+        .Binary("&") if ins.args.len == 2 => {
+          let a0 = ins.args[0]
+          let a1 = ins.args[1]
+          let l0 = match lit_ints.get(a0) { .Some(v) => v == 255, .None => false }
+          let l1 = match lit_ints.get(a1) { .Some(v) => v == 255, .None => false }
+          if l1 { a0 } else if l0 { a1 } else { return .None }
+        },
+        _ => return .None
+      },
+      .None => return .None
+    }
+    if i == 0 {
+      base_src = match defs.get(inner) {
+        .Some(ins) if pbb_is_rshift(ins.op) && ins.args.len == 2 =>
+          match lit_ints.get(ins.args[1]) {
+            .Some(sh) if sh == 0 => ins.args[0],
+            _ => inner
+          },
+        _ => inner
+      }
+    } else {
+      let want_sh = i * 8
+      match defs.get(inner) {
+        .Some(ins) if pbb_is_rshift(ins.op) && ins.args.len == 2 && ins.args[0] == base_src =>
+          match lit_ints.get(ins.args[1]) {
+            .Some(sh) if sh == want_sh => unit,
+            _ => return .None
+          },
+        _ => return .None
+      }
+    }
+    i = i + 1
+  }
+  .Some(base_src)
+}
+
+fn emit_unbox_edge(e: UnboxEmitter, regs: MutMap[Int, String], edge: ir.Edge, bbc: Option[BbLoopCache]) -> Unit / Mut {
   let dst = block_typed_params(e, edge.label)
   if dst.len != edge.args.len { panic("mismatched edge arity") }
   if dst.len > 0 {
@@ -863,35 +1177,38 @@ fn emit_unbox_edge(e: UnboxEmitter, regs: MutMap[Int, String], edge: ir.Edge) ->
   match e.inl.fast_loop {
     .Some(g) if edge.label == g.header => e.body.push("  br label %lg.head.${g.header}\n"),
     .Some(g) if g.region_blocks.contains(edge.label) => e.body.push("  br label %lg.b.${g.header}.${edge.label}\n"),
-    _ => e.body.push("  br label %ubb_${edge.label}\n")
+    _ => match bbc {
+      .Some(info) if edge.label == info.hdr => e.body.push("  br label %bbc.h.${info.hdr}\n"),
+      _ => e.body.push("  br label %ubb_${edge.label}\n")
+    }
   }
 }
 
-fn emit_unbox_term(e: UnboxEmitter, f: ir.Func, ic: ifconv.IfConvPlan, regs: MutMap[Int, String], term: ir.Terminator) -> Unit / Mut = match term {
-  .Goto(edge) => emit_unbox_edge(e, regs, edge),
+fn emit_unbox_term(e: UnboxEmitter, f: ir.Func, ic: ifconv.IfConvPlan, regs: MutMap[Int, String], term: ir.Terminator, bbc: Option[BbLoopCache]) -> Unit / Mut = match term {
+  .Goto(edge) => emit_unbox_edge(e, regs, edge, bbc),
   .Branch(v, yes, no) => {
     if ifconv.try_emit_branch(e.inl, ic, regs, e.cur_block) { return unit }
     let cond = unbox_read(e, regs, v, .TBool)
     let k = fresh(e)
     e.body.push("  br i1 ${cond}, label %ubr_yes.${k}, label %ubr_no.${k}\nubr_yes.${k}:\n")
-    emit_unbox_edge(e, regs, yes)
+    emit_unbox_edge(e, regs, yes, bbc)
     e.body.push("ubr_no.${k}:\n")
-    emit_unbox_edge(e, regs, no)
+    emit_unbox_edge(e, regs, no, bbc)
   },
   .SwitchTag(v, cases, fallback) => {
     if cases.len == 0 {
-      emit_unbox_edge(e, regs, fallback)
+      emit_unbox_edge(e, regs, fallback, bbc)
     } else {
       let k = fresh(e)
       let tag_ptr = inl.emit_inline_switch_tag_head(e.inl, v, k)
       cases.for_each(c => {
         let ck = fresh(e)
         inl.emit_inline_switch_tag_arm_check(e.inl, v, tag_ptr, c.0, ck)
-        emit_unbox_edge(e, regs, c.1)
+        emit_unbox_edge(e, regs, c.1, bbc)
         e.body.push("sw.next.${ck}:\n")
       })
       e.body.push("  br label %sw.fb.${k}\nsw.fb.${k}:\n")
-      emit_unbox_edge(e, regs, fallback)
+      emit_unbox_edge(e, regs, fallback, bbc)
     }
   },
   .Return(v) => {
@@ -911,7 +1228,7 @@ fn emit_unbox_term(e: UnboxEmitter, f: ir.Func, ic: ifconv.IfConvPlan, regs: Mut
       e.body.push("  %urs.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${v}\n  %urv.${k} = load %KeelVal, ptr %urs.${k}, align 8\n  %urd.${k} = getelementptr inbounds %KeelFrame, ptr %frame, i32 0, i32 3\n  store %KeelVal %urv.${k}, ptr %urd.${k}, align 8\n  ret i32 ${abi.step_done}\n")
     }
   },
-  .TailSelf(args) => emit_unbox_edge(e, regs, ir.Edge(f.entry, args)),
+  .TailSelf(args) => emit_unbox_edge(e, regs, ir.Edge(f.entry, args), bbc),
   .Unreachable => e.body.push("  unreachable\n")
 }
 
@@ -959,7 +1276,8 @@ fn pbb_is_pure_int(ins: ir.Instr, bslot: Int, lit_ints: MutMap[Int, Int]) -> Boo
 
 fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, mi: miter.MapIterPlan,
                             regs: MutMap[Int, String], cell_regs: MutMap[Int, String],
-                            bail_edges: MutList[(String, String)], bi: Int, start: Int) -> Int / Mut {
+                            bail_edges: MutList[(String, String)], bi: Int, start: Int,
+                            bbc: Option[BbLoopCache]) -> Int / Mut {
   if !e.opt_pbb { return start }
   let b = f.blocks[bi]
   let first = b.code[start]
@@ -970,6 +1288,7 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
     _ => return start
   }
   let lit_ints = MutMap[Int, Int].new()
+  let defs = MutMap[Int, ir.Instr].new()
   let mut j = start
   let mut last_end = start
   let mut push_cnt = 0
@@ -987,6 +1306,7 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
         last_end = j
       },
       _ if pbb_is_pure_int(ins, bslot, lit_ints) => {
+        ignore(defs.insert(ins.dst, ins))
         ignore(defined.insert(ins.dst))
         j = j + 1
       },
@@ -1027,23 +1347,48 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
   }
   if has_escape { return start }
 
-  // Read push_byte #0 value before branching (keeps fast_regs clean).
   let k = fresh(e)
   let sz_ty = "i${e.cfg.ptr_bits}"
   let ptr_align = e.cfg.ptr_bits / 8
+  // Include pure defs/lits earlier in the same block so push_vals[0] (`v & 255`) matches.
+  let match_lits = MutMap[Int, Int].new()
+  let match_defs = MutMap[Int, ir.Instr].new()
+  let mut pi_pre = 0
+  while pi_pre < start {
+    let pins = b.code[pi_pre]
+    match pins.op {
+      .Lit(.LInt(v)) => ignore(match_lits.insert(pins.dst, v)),
+      _ => ignore(match_defs.insert(pins.dst, pins))
+    }
+    pi_pre = pi_pre + 1
+  }
+  lit_ints.entries().for_each(p => ignore(match_lits.insert(p.0, p.1)))
+  defs.entries().for_each(p => ignore(match_defs.insert(p.0, p.1)))
+  let le_u64 = match_le_u64_push_batch(match_defs, match_lits, push_vals)
+  let bbc_h = match bbc {
+    .Some(info) if info.bslot == bslot => info.hdr,
+    _ => -1
+  }
   let vals_map = MutMap[Int, String].new()
-  let mut pv0 = unbox_read(e, regs, push_vals[0], .TInt)
+  let pv0 = match le_u64 {
+    .Some(_) => "",
+    .None => unbox_read(e, regs, push_vals[0], .TInt)
+  }
   e.body.push("  ; keel.push_byte_batch count=${push_cnt}\n")
-  // Unwrap builder -> frozen==0 -> byte_builder -> buf != null -> used <= cap && cap - used >= push_cnt
-  let tag_p = "  %pbb.tp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 0\n  %pbb.tg.${k} = load i64, ptr %pbb.tp.${k}, align 8${tbaa(e, 7)}\n"
-  let raw_p = "  %pbb.rp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 1\n  %pbb.rw.${k} = load i64, ptr %pbb.rp.${k}, align 8${tbaa(e, 7)}\n"
-  e.body.push("${tag_p}${raw_p}  %pbb.o0.${k} = icmp eq i64 %pbb.tg.${k}, ${abi.val_obj}\n  %pbb.nz0.${k} = icmp ne i64 %pbb.rw.${k}, 0\n  %pbb.ok0.${k} = and i1 %pbb.o0.${k}, %pbb.nz0.${k}\n  br i1 %pbb.ok0.${k}, label %pbb.bk.${k}, label %pbb.slow.${k}\npbb.bk.${k}:\n")
-  e.body.push("  %pbb.bd.${k} = inttoptr i64 %pbb.rw.${k} to ptr\n  %pbb.kp0.${k} = getelementptr inbounds %KeelObjHdr, ptr %pbb.bd.${k}, i32 0, i32 0\n  %pbb.kv0.${k} = load i8, ptr %pbb.kp0.${k}, align 1\n  %pbb.m0.${k} = icmp eq i8 %pbb.kv0.${k}, ${abi.obj_builder}\n  br i1 %pbb.m0.${k}, label %pbb.frz.${k}, label %pbb.slow.${k}\npbb.frz.${k}:\n")
-  e.body.push("  %pbb.fp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 1\n  %pbb.fv.${k} = load i8, ptr %pbb.fp.${k}, align 1\n  %pbb.nf.${k} = icmp eq i8 %pbb.fv.${k}, 0\n  br i1 %pbb.nf.${k}, label %pbb.in.${k}, label %pbb.slow.${k}\npbb.in.${k}:\n")
-  e.body.push("  %pbb.itp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 3, i32 0\n  %pbb.itg.${k} = load i64, ptr %pbb.itp.${k}, align 8\n  %pbb.ivp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 3, i32 1\n  %pbb.irw.${k} = load i64, ptr %pbb.ivp.${k}, align 8\n  %pbb.io.${k} = icmp eq i64 %pbb.itg.${k}, ${abi.val_obj}\n  %pbb.inz.${k} = icmp ne i64 %pbb.irw.${k}, 0\n  %pbb.iok.${k} = and i1 %pbb.io.${k}, %pbb.inz.${k}\n  br i1 %pbb.iok.${k}, label %pbb.bbk.${k}, label %pbb.slow.${k}\npbb.bbk.${k}:\n")
-  e.body.push("  %pbb.bb.${k} = inttoptr i64 %pbb.irw.${k} to ptr\n  %pbb.kp1.${k} = getelementptr inbounds %KeelObjHdr, ptr %pbb.bb.${k}, i32 0, i32 0\n  %pbb.kv1.${k} = load i8, ptr %pbb.kp1.${k}, align 1\n  %pbb.m1.${k} = icmp eq i8 %pbb.kv1.${k}, ${abi.obj_byte_builder}\n  br i1 %pbb.m1.${k}, label %pbb.buf.${k}, label %pbb.slow.${k}\npbb.buf.${k}:\n")
-  e.body.push("  %pbb.bfp.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %pbb.bb.${k}, i32 0, i32 1\n  %pbb.bf.${k} = load ptr, ptr %pbb.bfp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.bnn.${k} = icmp ne ptr %pbb.bf.${k}, null\n  br i1 %pbb.bnn.${k}, label %pbb.cap.${k}, label %pbb.slow.${k}\npbb.cap.${k}:\n")
-  e.body.push("  %pbb.up.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %pbb.bb.${k}, i32 0, i32 2\n  %pbb.u.${k} = load ${sz_ty}, ptr %pbb.up.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.cp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %pbb.bf.${k}, i32 0, i32 1\n  %pbb.c.${k} = load ${sz_ty}, ptr %pbb.cp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.le.${k} = icmp ule ${sz_ty} %pbb.u.${k}, %pbb.c.${k}\n  %pbb.rem.${k} = sub ${sz_ty} %pbb.c.${k}, %pbb.u.${k}\n  %pbb.ge.${k} = icmp uge ${sz_ty} %pbb.rem.${k}, ${push_cnt}\n  %pbb.fit.${k} = and i1 %pbb.le.${k}, %pbb.ge.${k}\n  br i1 %pbb.fit.${k}, label %pbb.chk.${k}, label %pbb.slow.${k}\npbb.chk.${k}:\n")
+  if bbc_h >= 0 {
+    e.body.push("  %pbb.u.${k} = load ${sz_ty}, ptr %bbc.u.${bbc_h}, align ${ptr_align}\n  %pbb.c.${k} = load ${sz_ty}, ptr %bbc.c.${bbc_h}, align ${ptr_align}\n  %pbb.le.${k} = icmp ule ${sz_ty} %pbb.u.${k}, %pbb.c.${k}\n  %pbb.rem.${k} = sub ${sz_ty} %pbb.c.${k}, %pbb.u.${k}\n  %pbb.ge.${k} = icmp uge ${sz_ty} %pbb.rem.${k}, ${push_cnt}\n  %pbb.fit.${k} = and i1 %pbb.le.${k}, %pbb.ge.${k}\n  br i1 %pbb.fit.${k}, label %pbb.chk.${k}, label %pbb.slow.${k}\npbb.chk.${k}:\n  %pbb.bf.${k} = load ptr, ptr %bbc.bf.${bbc_h}, align ${ptr_align}\n  %pbb.up.${k} = load ptr, ptr %bbc.up.${bbc_h}, align ${ptr_align}\n")
+  } else {
+    // Unwrap builder -> frozen==0 -> byte_builder -> buf != null -> used <= cap && cap - used >= push_cnt
+    let tag_p = "  %pbb.tp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 0\n  %pbb.tg.${k} = load i64, ptr %pbb.tp.${k}, align 8${tbaa(e, 7)}\n"
+    let raw_p = "  %pbb.rp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${bslot}, i32 1\n  %pbb.rw.${k} = load i64, ptr %pbb.rp.${k}, align 8${tbaa(e, 7)}\n"
+    e.body.push("${tag_p}${raw_p}  %pbb.o0.${k} = icmp eq i64 %pbb.tg.${k}, ${abi.val_obj}\n  %pbb.nz0.${k} = icmp ne i64 %pbb.rw.${k}, 0\n  %pbb.ok0.${k} = and i1 %pbb.o0.${k}, %pbb.nz0.${k}\n  br i1 %pbb.ok0.${k}, label %pbb.bk.${k}, label %pbb.slow.${k}\npbb.bk.${k}:\n")
+    e.body.push("  %pbb.bd.${k} = inttoptr i64 %pbb.rw.${k} to ptr\n  %pbb.kp0.${k} = getelementptr inbounds %KeelObjHdr, ptr %pbb.bd.${k}, i32 0, i32 0\n  %pbb.kv0.${k} = load i8, ptr %pbb.kp0.${k}, align 1\n  %pbb.m0.${k} = icmp eq i8 %pbb.kv0.${k}, ${abi.obj_builder}\n  br i1 %pbb.m0.${k}, label %pbb.frz.${k}, label %pbb.slow.${k}\npbb.frz.${k}:\n")
+    e.body.push("  %pbb.fp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 1\n  %pbb.fv.${k} = load i8, ptr %pbb.fp.${k}, align 1\n  %pbb.nf.${k} = icmp eq i8 %pbb.fv.${k}, 0\n  br i1 %pbb.nf.${k}, label %pbb.in.${k}, label %pbb.slow.${k}\npbb.in.${k}:\n")
+    e.body.push("  %pbb.itp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 3, i32 0\n  %pbb.itg.${k} = load i64, ptr %pbb.itp.${k}, align 8\n  %pbb.ivp.${k} = getelementptr inbounds %KeelObjBuilder, ptr %pbb.bd.${k}, i32 0, i32 3, i32 1\n  %pbb.irw.${k} = load i64, ptr %pbb.ivp.${k}, align 8\n  %pbb.io.${k} = icmp eq i64 %pbb.itg.${k}, ${abi.val_obj}\n  %pbb.inz.${k} = icmp ne i64 %pbb.irw.${k}, 0\n  %pbb.iok.${k} = and i1 %pbb.io.${k}, %pbb.inz.${k}\n  br i1 %pbb.iok.${k}, label %pbb.bbk.${k}, label %pbb.slow.${k}\npbb.bbk.${k}:\n")
+    e.body.push("  %pbb.bb.${k} = inttoptr i64 %pbb.irw.${k} to ptr\n  %pbb.kp1.${k} = getelementptr inbounds %KeelObjHdr, ptr %pbb.bb.${k}, i32 0, i32 0\n  %pbb.kv1.${k} = load i8, ptr %pbb.kp1.${k}, align 1\n  %pbb.m1.${k} = icmp eq i8 %pbb.kv1.${k}, ${abi.obj_byte_builder}\n  br i1 %pbb.m1.${k}, label %pbb.buf.${k}, label %pbb.slow.${k}\npbb.buf.${k}:\n")
+    e.body.push("  %pbb.bfp.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %pbb.bb.${k}, i32 0, i32 1\n  %pbb.bf.${k} = load ptr, ptr %pbb.bfp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.bnn.${k} = icmp ne ptr %pbb.bf.${k}, null\n  br i1 %pbb.bnn.${k}, label %pbb.cap.${k}, label %pbb.slow.${k}\npbb.cap.${k}:\n")
+    e.body.push("  %pbb.up.${k} = getelementptr inbounds %KeelObjByteBuilder, ptr %pbb.bb.${k}, i32 0, i32 2\n  %pbb.u.${k} = load ${sz_ty}, ptr %pbb.up.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.cp.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %pbb.bf.${k}, i32 0, i32 1\n  %pbb.c.${k} = load ${sz_ty}, ptr %pbb.cp.${k}, align ${ptr_align}${tbaa(e, 11)}\n  %pbb.le.${k} = icmp ule ${sz_ty} %pbb.u.${k}, %pbb.c.${k}\n  %pbb.rem.${k} = sub ${sz_ty} %pbb.c.${k}, %pbb.u.${k}\n  %pbb.ge.${k} = icmp uge ${sz_ty} %pbb.rem.${k}, ${push_cnt}\n  %pbb.fit.${k} = and i1 %pbb.le.${k}, %pbb.ge.${k}\n  br i1 %pbb.fit.${k}, label %pbb.chk.${k}, label %pbb.slow.${k}\npbb.chk.${k}:\n")
+  }
   // Compute all pure byte expressions in SSA before any store (isolated chk_regs prevents leaking defs into slow_regs).
   let chk_regs = MutMap[Int, String].new()
   regs.entries().for_each(p => ignore(chk_regs.insert(p.0, p.1)))
@@ -1058,12 +1403,17 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
     let ins = b.code[ei]
     match ins.op {
       .BuilderOp("push_byte") => {
-        let bv = if ei == start { pv0 } else { read_val(ins.args[1]) }
-        out_vals.push(bv)
-        if ei != start {
-          let ok = fresh(e)
-          e.body.push("  %pbb.or.${ok} = or i64 ${or_acc}, ${bv}\n")
-          or_acc = "%pbb.or.${ok}"
+        match le_u64 {
+          .Some(_) => unit,
+          .None => {
+            let bv = if ei == start { pv0 } else { read_val(ins.args[1]) }
+            out_vals.push(bv)
+            if ei != start {
+              let ok = fresh(e)
+              e.body.push("  %pbb.or.${ok} = or i64 ${or_acc}, ${bv}\n")
+              or_acc = "%pbb.or.${ok}"
+            }
+          }
         }
       },
       .Lit(.LInt(v)) => ignore(vals_map.insert(ins.dst, "${v}")),
@@ -1094,15 +1444,71 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
     }
     ei = ei + 1
   }
-  e.body.push("  %pbb.rng.${k} = icmp ule i64 ${or_acc}, 255\n  br i1 %pbb.rng.${k}, label %pbb.fast.${k}, label %pbb.slow.${k}\npbb.fast.${k}:\n")
-  let mut bi_out = 0
-  while bi_out < out_vals.len {
-    let ov = out_vals[bi_out]
-    let bk = fresh(e)
-    e.body.push("  %pbb.b8.${bk} = trunc i64 ${ov} to i8\n  %pbb.idx.${bk} = add ${sz_ty} %pbb.u.${k}, ${bi_out}\n  %pbb.dp.${bk} = getelementptr inbounds %KeelObjByteBuf, ptr %pbb.bf.${k}, i32 0, i32 2, ${sz_ty} %pbb.idx.${bk}\n  store i8 %pbb.b8.${bk}, ptr %pbb.dp.${bk}, align 1${tbaa(e, 12)}\n")
-    bi_out = bi_out + 1
+  match le_u64 {
+    .Some(base_src) => {
+      // 8-byte LE store from a single base i64 (v & 255 .. (v >>> 56) & 255).
+      // Provably in [0, 255] so no range branch is needed. On LE targets we emit
+      // an explicit `store i64` because InstCombine can simplify `(z ^ (z >> 31)) >> 40`
+      // to `z >> 40`, preventing DAGCombiner from merging 8 `store i8`s into one `movq`.
+      let base_val = read_val(base_src)
+      e.body.push("  %pbb.dp0.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %pbb.bf.${k}, i32 0, i32 2, ${sz_ty} %pbb.u.${k}\n")
+      let is_be = match e.cfg.triple {
+        .Some(t) => {
+          let tb = t.bytes()
+          let has_p: fn(String) -> Bool / {} = p => {
+            let pb = p.bytes()
+            if tb.len < pb.len { return false }
+            let mut pi = 0
+            while pi < pb.len {
+              if tb.byte_at(pi) != pb.byte_at(pi) { return false }
+              pi = pi + 1
+            }
+            true
+          }
+          has_p("powerpc64-") || has_p("s390x") || has_p("mips-") || has_p("sparc") || has_p("m68k")
+        },
+        .None => false
+      }
+      if !is_be {
+        e.body.push("  store i64 ${base_val}, ptr %pbb.dp0.${k}, align 1${tbaa(e, 12)}\n")
+      } else {
+        let mut li = 0
+        while li < 8 {
+          let sv = if li == 0 {
+            base_val
+          } else {
+            let sh = li * 8
+            e.body.push("  %pbb.lsh.${li}.${k} = lshr i64 ${base_val}, ${sh}\n")
+            "%pbb.lsh.${li}.${k}"
+          }
+          e.body.push("  %pbb.lb8.${li}.${k} = trunc i64 ${sv} to i8\n")
+          let dp = if li == 0 {
+            "%pbb.dp0.${k}"
+          } else {
+            e.body.push("  %pbb.ldp.${li}.${k} = getelementptr inbounds i8, ptr %pbb.dp0.${k}, ${sz_ty} ${li}\n")
+            "%pbb.ldp.${li}.${k}"
+          }
+          e.body.push("  store i8 %pbb.lb8.${li}.${k}, ptr ${dp}, align 1${tbaa(e, 12)}\n")
+          li = li + 1
+        }
+      }
+    },
+    .None => {
+      e.body.push("  %pbb.rng.${k} = icmp ule i64 ${or_acc}, 255\n  br i1 %pbb.rng.${k}, label %pbb.fast.${k}, label %pbb.slow.${k}\npbb.fast.${k}:\n")
+      let mut bi_out = 0
+      while bi_out < out_vals.len {
+        let ov = out_vals[bi_out]
+        let bk = fresh(e)
+        e.body.push("  %pbb.b8.${bk} = trunc i64 ${ov} to i8\n  %pbb.idx.${bk} = add ${sz_ty} %pbb.u.${k}, ${bi_out}\n  %pbb.dp.${bk} = getelementptr inbounds %KeelObjByteBuf, ptr %pbb.bf.${k}, i32 0, i32 2, ${sz_ty} %pbb.idx.${bk}\n  store i8 %pbb.b8.${bk}, ptr %pbb.dp.${bk}, align 1${tbaa(e, 12)}\n")
+        bi_out = bi_out + 1
+      }
+    }
   }
-  e.body.push("  %pbb.unx.${k} = add ${sz_ty} %pbb.u.${k}, ${push_cnt}\n  store ${sz_ty} %pbb.unx.${k}, ptr %pbb.up.${k}, align ${ptr_align}${tbaa(e, 11)}\n  br label %pbb.join.${k}\npbb.slow.${k}:\n")
+  e.body.push("  %pbb.unx.${k} = add ${sz_ty} %pbb.u.${k}, ${push_cnt}\n  store ${sz_ty} %pbb.unx.${k}, ptr %pbb.up.${k}, align ${ptr_align}${tbaa(e, 11)}\n")
+  if bbc_h >= 0 {
+    e.body.push("  store ${sz_ty} %pbb.unx.${k}, ptr %bbc.u.${bbc_h}, align ${ptr_align}\n")
+  }
+  e.body.push("  br label %pbb.join.${k}\npbb.slow.${k}:\n")
   let slow_regs = MutMap[Int, String].new()
   regs.entries().for_each(p => ignore(slow_regs.insert(p.0, p.1)))
   let mut si = start
@@ -1111,12 +1517,15 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, 
     emit_unbox_instr(e, plan, mi, slow_regs, cell_regs, bail_edges, bi, si, b.code[si])
     si = si + 1
   }
+  if bbc_h >= 0 {
+    emit_bbc_reload(e, bbc_h, bslot)
+  }
   e.body.push("  br label %pbb.join.${k}\npbb.join.${k}:\n")
   last_end
 }
 
 fn emit_unbox_block(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifconv.IfConvPlan, mi: miter.MapIterPlan,
-                    bail_edges: MutList[(String, String)], bi: Int, label: String) -> Unit / Mut {
+                    bail_edges: MutList[(String, String)], bi: Int, label: String, bbc: Option[BbLoopCache]) -> Unit / Mut {
   let b = f.blocks[bi]
   e.cur_block = b.label
   inl.clear_verified_noms(e.inl)
@@ -1127,7 +1536,7 @@ fn emit_unbox_block(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifco
   let mut ii = 0
   while ii < b.code.len {
     e.cur_idx = ii
-    let next_ii = try_emit_push_byte_batch(e, f, plan, mi, regs, cell_regs, bail_edges, bi, ii)
+    let next_ii = try_emit_push_byte_batch(e, f, plan, mi, regs, cell_regs, bail_edges, bi, ii, bbc)
     if next_ii > ii {
       ii = next_ii
       continue
@@ -1135,7 +1544,7 @@ fn emit_unbox_block(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifco
     emit_unbox_instr(e, plan, mi, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
     ii = ii + 1
   }
-  emit_unbox_term(e, f, ic, regs, b.term)
+  emit_unbox_term(e, f, ic, regs, b.term, bbc)
 }
 
 pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, entry_params: List[(Int, ir.IrTy)]) -> Unit / Mut {
@@ -1148,6 +1557,15 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
   let mi = miter.plan_func(f, e.slot_types, e.local_cells)
   miter.emit_entry_allocas(e.inl, mi)
   if e.opt_fdisp { fdisp.emit_unbox_entry_alloca(e.inl, f) }
+  let guards = inl.loop_guards(e.inl, f, plan)
+  let ic = ifconv.plan_func(f)
+  let (bbc_by_hdr, bbc_by_blk) = plan_bb_loops(e, f, guards, ic)
+  let sz_ty = "i${e.cfg.ptr_bits}"
+  let ptr_align = e.cfg.ptr_bits / 8
+  bbc_by_hdr.entries().for_each(p => {
+    let h = p.0
+    e.body.push("  %bbc.bf.${h} = alloca ptr, align ${ptr_align}\n  %bbc.c.${h} = alloca ${sz_ty}, align ${ptr_align}\n  %bbc.u.${h} = alloca ${sz_ty}, align ${ptr_align}\n  %bbc.up.${h} = alloca ptr, align ${ptr_align}\n  store ptr null, ptr %bbc.bf.${h}, align ${ptr_align}\n  store ${sz_ty} 0, ptr %bbc.c.${h}, align ${ptr_align}\n  store ${sz_ty} 0, ptr %bbc.u.${h}, align ${ptr_align}\n  store ptr null, ptr %bbc.up.${h}, align ${ptr_align}\n")
+  })
   entry_params.for_each(p => {
     if unbox.is_fast_scalar(p.1) {
       let iv = unbox_from_slot(e, p.0, p.1)
@@ -1155,8 +1573,6 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
     }
   })
   e.body.push("  br label %ubb_${f.entry}\n")
-  let guards = inl.loop_guards(e.inl, f, plan)
-  let ic = ifconv.plan_func(f)
   let indices = Map[Int, Int].build { m =>
     let mut i = 0
     while i < f.blocks.len {
@@ -1176,18 +1592,18 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
         e.body.push("ubb_${b.label}:\n")
         let g2 = inl.guard_header(e.inl, g)
         e.inl.fast_loop = .Some(g2)
-        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.head.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.head.${g2.header}", .None)
         match g2.merge {
           .Some(ml) => {
             let ai = match indices.get(ml.and_block) { .Some(n) => n, .None => panic("missing merge and block") }
-            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}", .None)
             let ji = match indices.get(ml.join_block) { .Some(n) => n, .None => panic("missing merge join block") }
-            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}", .None)
             let mut mi_bi = 0
             while mi_bi < ml.body_blocks.len {
               let bl = ml.body_blocks[mi_bi]
               let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing merge body block") }
-              emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+              emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}", .None)
               mi_bi = mi_bi + 1
             }
           },
@@ -1197,19 +1613,27 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
               let bl = g2.region_list[ri]
               if bl != g2.header && !ifconv.is_absorbed(ic, bl) {
                 let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing ro loop block") }
-                emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+                emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}", .None)
               }
               ri = ri + 1
             }
           } else {
             let body_idx = match indices.get(g2.body) { .Some(n) => n, .None => panic("missing loop body") }
-            emit_unbox_block(e, f, plan, ic, mi, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}", .None)
           }
         }
         e.inl.fast_loop = .None
-        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.checked.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.checked.${g2.header}", .None)
       },
-      .None => emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "ubb_${b.label}")
+      .None => match bbc_by_hdr.get(b.label) {
+        .Some(info) => {
+          e.body.push("ubb_${b.label}:\n")
+          emit_bbc_reload(e, info.hdr, info.bslot)
+          e.body.push("  br label %bbc.h.${info.hdr}\n")
+          emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "bbc.h.${info.hdr}", .Some(info))
+        },
+        .None => emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "ubb_${b.label}", bbc_by_blk.get(b.label))
+      }
     }
     bi = bi + 1
   }

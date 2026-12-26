@@ -833,6 +833,14 @@ int32_t keel_rt_index(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t recv_sl
             if (!keel_ops_check_bounds(vlen, rg->start, rg->stop, rg->inclusive != 0, &start, &len)) {
                 return keel_raise_panic(rt, frame, "slice range out of bounds", span_id);
             }
+            if (buf != NULL && buf == rt->bb_scratch) {
+                bool frozen = false;
+                KeelVal u = keel_unwrap_contents(frame->hdr.slots[recv_slot], &frozen);
+                KeelObjHdr *uo = keel_val_as_obj(u);
+                if (!frozen && uo && uo->kind == KEEL_OBJ_BYTE_BUILDER) {
+                    buf = keel_bb_scratch_detach(rt, (KeelObjByteBuilder *)uo);
+                }
+            }
             size_t mark = rt->temp_root_count;
             size_t r_buf = keel_gc_root_push(rt, buf ? keel_val_obj(&buf->hdr) : keel_val_unit());
             KeelObjBytes *nb = keel_alloc_bytes_view(rt, r_buf, vstart + start, len);
@@ -1380,7 +1388,7 @@ int32_t keel_rt_builder_new(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t l
          * a fresh heap KeelObjBytes. Its ByteBuf stays on the GC heap. */
         KeelObjByteBuilder *bb = (KeelObjByteBuilder *)keel_gc_alloc_scoped(
             rt, KEEL_OBJ_BYTE_BUILDER, sizeof(KeelObjByteBuilder));
-        bb->buf = NULL;
+        bb->buf = keel_bb_scratch_acquire(rt, bb);
         bb->used = 0;
         inner = keel_val_obj(&bb->hdr);
     } else {
@@ -1416,6 +1424,23 @@ int32_t keel_rt_builder_freeze(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_
          * ByteBuilder still sitting in the stack arena never promotes a dead buf. */
         bb->buf = NULL;
         bb->used = 0;
+        if (buf != NULL && buf == rt->bb_scratch) {
+            KeelObjByteBuf *final_buf = NULL;
+            if (used > 0) {
+                final_buf = keel_alloc_byte_buf(rt, used);
+                memcpy(final_buf->data, rt->bb_scratch->data, used);
+            }
+            if (rt->bb_scratch_cap > (4u * 1024u * 1024u)) {
+                free(rt->bb_scratch);
+                rt->bb_scratch = NULL;
+                rt->bb_scratch_cap = 0;
+            }
+            if (rt->bb_scratch_owner == bb) {
+                rt->bb_scratch_owner = NULL;
+                rt->bb_scratch_owner_arena_off = SIZE_MAX;
+            }
+            buf = final_buf;
+        }
         size_t mark = rt->temp_root_count;
         size_t r_buf = keel_gc_root_push(rt, buf ? keel_val_obj(&buf->hdr) : keel_val_unit());
         KeelObjBytes *res = keel_alloc_bytes_view(rt, r_buf, 0, used);

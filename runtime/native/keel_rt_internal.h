@@ -861,6 +861,12 @@ struct KeelRt {
     /* Per-KeelRt fast indirect dispatch side table (owned when fast_ii_i_owned) */
     KeelFastFnTable *fast_ii_i_tbl;
     bool fast_ii_i_owned;
+
+    /* Per-KeelRt reusable scratch buffer for Bytes.build (C-heap, non-GC, isolated per worker). */
+    KeelObjByteBuf *bb_scratch;
+    size_t bb_scratch_cap;
+    KeelObjByteBuilder *bb_scratch_owner;
+    size_t bb_scratch_owner_arena_off; /* offset in stack_arena_base, or SIZE_MAX if none */
 };
 
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
@@ -1017,6 +1023,10 @@ static inline bool keel_stack_arena_contains(const KeelRt *rt, const void *p) {
  * released bytes so a use-after-rewind fails loudly. */
 static inline void keel_stack_arena_release(KeelRt *rt, size_t mark) {
     if (mark >= rt->stack_arena_used) return;
+    if (rt->bb_scratch_owner != NULL && mark <= rt->bb_scratch_owner_arena_off) {
+        rt->bb_scratch_owner = NULL;
+        rt->bb_scratch_owner_arena_off = SIZE_MAX;
+    }
     if (rt->gc_stress_enabled) {
         memset(rt->stack_arena_base + mark, 0xDE, rt->stack_arena_used - mark);
     }
@@ -1166,6 +1176,9 @@ bool keel_ops_obj_length(KeelVal unwrapped, size_t *out_len);
 bool keel_ops_check_bounds(size_t length, int64_t first, int64_t last, bool inclusive,
                            size_t *out_start, size_t *out_len);
 void keel_byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count, size_t *out_off);
+KeelObjByteBuf *keel_bb_scratch_acquire(KeelRt *rt, KeelObjByteBuilder *bb);
+KeelObjByteBuf *keel_bb_scratch_grow(KeelRt *rt, KeelObjByteBuilder *bb, size_t new_cap);
+KeelObjByteBuf *keel_bb_scratch_detach(KeelRt *rt, KeelObjByteBuilder *bb);
 
 /* String builder for show_value and JSON */
 typedef struct KeelStrBuf {
