@@ -20,6 +20,9 @@ pub const BIN_REF_HEADER: String = "KEEL_BIN_REF_V1"
 pub fn obj_ext() -> String / IO =
   if io.platform().0 == "windows" { ".obj" } else { ".o" }
 
+pub fn rt_archive_ext() -> String / IO =
+  if io.platform().0 == "windows" { ".lib" } else { ".a" }
+
 pub fn env_verify_cache() -> Bool / IO = match io.get_env("KEEL_VERIFY_CACHE") {
   .Ok(.Some(v)) => {
     let low = paths.lower(trim(v))
@@ -31,11 +34,260 @@ pub fn env_verify_cache() -> Bool / IO = match io.get_env("KEEL_VERIFY_CACHE") {
 pub fn should_verify_cache(cli_flag: Bool) -> Bool / IO =
   cli_flag || env_verify_cache()
 
-pub fn compiler_stamp() -> Result[String, String] / IO {
-  let exe = io.executable_path()?
-  let digest = blake.hash_bytes(io.read_file_bytes(exe)?)
-  .Ok(blake.hash_string("keel-stamp-v3:${digest}"))
+fn is_hex64(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len != 64 { return false }
+  let mut i = 0
+  while i < 64 {
+    let c = b[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok { return false }
+    i = i + 1
+  }
+  true
 }
+
+fn is_le_decimal_str(s: String, max_s: String) -> Bool / {} {
+  let b = s.bytes()
+  let mb = max_s.bytes()
+  if b.len < mb.len { return true }
+  if b.len > mb.len { return false }
+  let mut i = 0
+  while i < b.len {
+    if b[i] < mb[i] { return true }
+    if b[i] > mb[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_uint_decimal(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 || b.len > 20 { return false }
+  if b.len > 1 && b[0] == 48 { return false }
+  let mut i = 0
+  while i < b.len {
+    if b[i] < 48 || b[i] > 57 { return false }
+    i = i + 1
+  }
+  is_le_decimal_str(s, "18446744073709551615")
+}
+
+fn is_int_decimal(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 { return false }
+  let neg = b[0] == 45
+  let start = if neg { 1 } else { 0 }
+  let digits = b.len - start
+  if digits == 0 || digits > 19 { return false }
+  if neg && b[start] == 48 { return false }
+  if digits > 1 && b[start] == 48 { return false }
+  let mut i = start
+  while i < b.len {
+    if b[i] < 48 || b[i] > 57 { return false }
+    i = i + 1
+  }
+  let mag = text.decode(b[start..<b.len])
+  is_le_decimal_str(mag, if neg { "9223372036854775808" } else { "9223372036854775807" })
+}
+
+fn parse_nonneg_i64(s: String) -> Option[Int] / {} {
+  let b = s.bytes()
+  if b.len == 0 || b.len > 19 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .None }
+    let d = c - 48
+    if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+      return .None
+    }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+// Strictly parses "<pid>:<exe>:<dev_or_vol>:<ino_or_fileidx>:<size>:<mtime_ns>:<ctime_ns>"
+// by splitting <pid> from the left and the 5 numeric colon-separated fields from the right,
+// so Windows drive letters ("C:\...") or colons inside paths never break parsing.
+// Returns the persistent stat_key "<exe>:<dev_or_vol>:<ino_or_fileidx>:<size>:<mtime_ns>:<ctime_ns>".
+pub fn parse_exe_stat_key(
+  raw_stat: String, expected_pid: Int, expected_exe: String, expected_size: Option[Int]
+) -> Option[String] / {} {
+  let b = raw_stat.bytes()
+  if b.len == 0 { return .None }
+  let mut idx = 0
+  while idx < b.len {
+    let c = b[idx]
+    if c == 0 || c == 10 || c == 13 { return .None }
+    idx = idx + 1
+  }
+  let mut first_colon = -1
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 58 { first_colon = i; break }
+    i = i + 1
+  }
+  if first_colon <= 0 { return .None }
+  let pid_str = text.decode(b[0..<first_colon])
+  if !is_uint_decimal(pid_str) || pid_str != "${expected_pid}" { return .None }
+
+  let mut c5 = -1
+  let mut c4 = -1
+  let mut c3 = -1
+  let mut c2 = -1
+  let mut c1 = -1
+  let mut found = 0
+  let mut r = b.len - 1
+  while r > first_colon {
+    if b[r] == 58 {
+      if found == 0 { c5 = r }
+      else if found == 1 { c4 = r }
+      else if found == 2 { c3 = r }
+      else if found == 3 { c2 = r }
+      else if found == 4 { c1 = r; found = 5; break }
+      found = found + 1
+    }
+    r = r - 1
+  }
+  if found < 5 || c1 <= first_colon + 1 { return .None }
+  let exe_str = text.decode(b[(first_colon + 1)..<c1])
+  if exe_str != expected_exe { return .None }
+  let dev_str = text.decode(b[(c1 + 1)..<c2])
+  let ino_str = text.decode(b[(c2 + 1)..<c3])
+  let size_str = text.decode(b[(c3 + 1)..<c4])
+  let mtime_str = text.decode(b[(c4 + 1)..<c5])
+  let ctime_str = text.decode(b[(c5 + 1)..<b.len])
+  if !is_uint_decimal(dev_str) || !is_uint_decimal(ino_str) { return .None }
+  if !is_int_decimal(mtime_str) || !is_int_decimal(ctime_str) { return .None }
+  let parsed_sz = match parse_nonneg_i64(size_str) {
+    .Some(sz) => sz,
+    .None => return .None
+  }
+  match expected_size {
+    .Some(esz) if esz != parsed_sz => return .None,
+    _ => ()
+  }
+  .Some(text.decode(b[(first_colon + 1)..<b.len]))
+}
+
+fn exe_file_size_opt(exe: String) -> Option[Int] / IO = match io.metadata(exe) {
+  .Ok(("file", sz)) => .Some(sz),
+  .Ok(("symlink", _)) => match io.realpath(exe) {
+    .Ok(real) => match io.metadata(real) { .Ok(("file", sz)) => .Some(sz), _ => .None },
+    .Err(_) => .None
+  },
+  _ => .None
+}
+
+fn stamp_cache_path(root: String, stat_key: String) -> String / {} =
+  path.join(path.join(root, "stamps"), "${blake.hash_string(stat_key)}.stamp")
+
+fn parse_stamp_entry(expected_stat_key: String, raw_bytes: Bytes) -> Option[String] / {} {
+  let txt = match raw_bytes.to_string() {
+    .Ok(s) => s,
+    .Err(_) => return .None
+  }
+  let b = txt.bytes()
+  let end = if b.len > 0 && b[b.len - 1] == 10 {
+    if b.len > 1 && b[b.len - 2] == 13 { b.len - 2 } else { b.len - 1 }
+  } else { b.len }
+  let body = text.decode(b[0..<end])
+  let lines = text.split(body, 10)
+  if lines.len != 2 { return .None }
+  let line1 = lines[0]
+  let lb1 = line1.bytes()
+  let clean_line1 = if lb1.len > 0 && lb1[lb1.len - 1] == 13 {
+    text.decode(lb1[0..<(lb1.len - 1)])
+  } else { line1 }
+  if clean_line1 != expected_stat_key { return .None }
+  let stamp_hex = lines[1]
+  if !is_hex64(stamp_hex) { return .None }
+  .Some(stamp_hex)
+}
+
+pub fn compiler_stamp_for(policy: Policy, verify_full: Bool) -> Result[String, String] / IO {
+  let exe = io.executable_path()?
+  let cur_pid = io.pid()
+  let sz_opt = exe_file_size_opt(exe)
+  let stat_opt: Option[String] = match io.get_env("KEEL_HOST_EXE_STAT") {
+    .Ok(.Some(raw_stat)) => parse_exe_stat_key(raw_stat, cur_pid, exe, sz_opt),
+    _ => .None
+  }
+  let cache_loc: Option[(String, Bool)] = match policy {
+    .CacheReadWrite(root) => .Some((root, true)),
+    .CacheReadOnly(root) => .Some((root, false)),
+    .CacheDisabled => .None
+  }
+  match (stat_opt, cache_loc) {
+    (.Some(stat_key), .Some((root, writable))) if !verify_full => {
+      let spath = stamp_cache_path(root, stat_key)
+      match read_bytes_opt(spath) {
+        .Some(raw) => match parse_stamp_entry(stat_key, raw) {
+          .Some(stamp_hex) => return .Ok(stamp_hex),
+          .None => if writable { remove_or_quarantine(root, spath) }
+        },
+        .None => ()
+      }
+    },
+    _ => ()
+  }
+
+  // Cold path: on verify_full (--verify-cache), always re-read and hash exe from disk.
+  // Otherwise only accept KEEL_HOST_EXE_BLAKE256 when KEEL_HOST_EXE_STAT verified
+  // this process's PID + executable identity.
+  let host_digest_opt: Option[String] = if verify_full {
+    .None
+  } else {
+    match stat_opt {
+      .Some(_) => match io.get_env("KEEL_HOST_EXE_BLAKE256") {
+        .Ok(.Some(d)) if is_hex64(d) => .Some(d),
+        _ => .None
+      },
+      .None => .None
+    }
+  }
+  let exe_digest = match host_digest_opt {
+    .Some(d) => d,
+    .None => blake.hash_bytes(io.read_file_bytes(exe)?)
+  }
+  let stamp_hex = blake.hash_string("keel-stamp-v3:${exe_digest}")
+
+  match (stat_opt, policy) {
+    (.Some(stat_key), .CacheReadWrite(root)) => {
+      let spath = stamp_cache_path(root, stat_key)
+      let need_write = if verify_full {
+        match read_bytes_opt(spath) {
+          .Some(existing) => match parse_stamp_entry(stat_key, existing) {
+            .Some(old_hex) => old_hex != stamp_hex,
+            .None => true
+          },
+          .None => true
+        }
+      } else {
+        true
+      }
+      if need_write {
+        if exists(spath) { remove_or_quarantine(root, spath) }
+        let payload = "${stat_key}\n${stamp_hex}\n".bytes()
+        ignore(write_atomic(root, spath, payload))
+      }
+    },
+    _ => ()
+  }
+  .Ok(stamp_hex)
+}
+
+fn stamp_default_policy() -> Policy / IO =
+  match resolve_policy(.None, false, false) {
+    .Ok(p) => p,
+    .Err(_) => .CacheDisabled
+  }
+
+pub fn compiler_stamp() -> Result[String, String] / IO =
+  compiler_stamp_for(stamp_default_policy(), env_verify_cache())
 
 fn trim(s: String) -> String / {} {
   let b = s.bytes()
@@ -251,6 +503,11 @@ fn obj_paths(root: String, bucket: ObjBucket, key: String) -> (String, String) /
   (path.join(dir, "${key}${obj_ext()}"), path.join(dir, "${key}.meta"))
 }
 
+fn rt_archive_paths(root: String, key: String) -> (String, String) / IO {
+  let dir = shard_dir(path.join(root, "runtime"), key)
+  (path.join(dir, "${key}${rt_archive_ext()}"), path.join(dir, "${key}.meta"))
+}
+
 fn read_bytes_opt(p: String) -> Option[Bytes] / IO {
   if !is_file(p) { return .None }
   match io.read_file_bytes(p) {
@@ -333,6 +590,22 @@ pub fn put_ksig(policy: Policy, key: String, raw: Bytes) -> Unit / IO {
     .CacheReadWrite(root) => ignore(write_atomic(root, ksig_path(root, key), raw)),
     .CacheReadOnly(_) => (),
     .CacheDisabled => ()
+  }
+}
+
+pub fn quarantine_kmi(policy: Policy, key: String) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  match policy {
+    .CacheReadWrite(root) => remove_or_quarantine(root, kmi_path(root, key)),
+    _ => ()
+  }
+}
+
+pub fn quarantine_ksig(policy: Policy, key: String) -> Unit / IO {
+  if !valid_hex_key(key) { return () }
+  match policy {
+    .CacheReadWrite(root) => remove_or_quarantine(root, ksig_path(root, key)),
+    _ => ()
   }
 }
 
@@ -459,6 +732,68 @@ pub fn put_obj(policy: Policy, bucket: ObjBucket, key: String, staged_path: Stri
   // succeeds; without .meta, subsequent cache lookups will safely miss and republish.
   ignore(write_atomic(root, meta_path, meta.bytes()))
   .Some(obj_path)
+}
+
+pub fn get_verified_rt_archive(policy: Policy, key: String, verify_full: Bool) -> Option[String] / IO {
+  if !valid_hex_key(key) { return .None }
+  let (root, writable) = match policy {
+    .CacheDisabled => return .None,
+    .CacheReadWrite(r) => (r, true),
+    .CacheReadOnly(r) => (r, false)
+  }
+  let (arc_path, meta_path) = rt_archive_paths(root, key)
+  let meta_raw = match read_bytes_opt(meta_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let meta_text = match meta_raw.to_string() {
+    .Ok(s) => s,
+    .Err(_) => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, arc_path)
+      }
+      return .None
+    }
+  }
+  match parse_obj_meta(key, meta_text) {
+    .None => {
+      if writable {
+        remove_or_quarantine(root, meta_path)
+        remove_or_quarantine(root, arc_path)
+      }
+      .None
+    },
+    .Some((sz, dig)) => {
+      if verify_obj_file(arc_path, sz, dig, verify_full) { .Some(arc_path) }
+      else {
+        if writable {
+          remove_or_quarantine(root, meta_path)
+          remove_or_quarantine(root, arc_path)
+        }
+        .None
+      }
+    }
+  }
+}
+
+pub fn put_rt_archive(policy: Policy, key: String, staged_path: String) -> Option[String] / IO {
+  if !valid_hex_key(key) { return .None }
+  let root = match policy {
+    .CacheReadWrite(r) => r,
+    _ => return .None
+  }
+  let raw = match read_bytes_opt(staged_path) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  let size = raw.len
+  let digest_hex = blake.hash_bytes(raw)
+  let (arc_path, meta_path) = rt_archive_paths(root, key)
+  if !publish_staged_file(root, staged_path, arc_path, raw) { return .None }
+  let meta = "${OBJ_META_HEADER}\n${key}\n${size}\n${digest_hex}\n"
+  ignore(write_atomic(root, meta_path, meta.bytes()))
+  .Some(arc_path)
 }
 
 pub fn get_verified_bin(policy: Policy, key: String, verify_full: Bool) -> Option[String] / IO {
@@ -721,61 +1056,97 @@ fn dir_size(p: String) -> Int / IO {
   }
 }
 
+fn normalize_archive_stem(raw_stem: String) -> String / {} {
+  let b = raw_stem.bytes()
+  if b.len > 3 && b[0..<3] == b"lib" {
+    let rest = text.decode(b[3..<b.len])
+    if valid_hex_key(rest) { return rest }
+  }
+  raw_stem
+}
+
+fn obj_entry_stem(name: String) -> Option[String] / {} {
+  let fb = name.bytes()
+  if fb.len > 5 && fb[(fb.len - 5)..<fb.len] == b".meta" {
+    .Some(text.decode(fb[0..<(fb.len - 5)]))
+  } else if fb.len > 4 && fb[(fb.len - 4)..<fb.len] == b".obj" {
+    .Some(text.decode(fb[0..<(fb.len - 4)]))
+  } else if fb.len > 4 && fb[(fb.len - 4)..<fb.len] == b".lib" {
+    .Some(text.decode(fb[0..<(fb.len - 4)]))
+  } else if fb.len > 2 && fb[(fb.len - 2)..<fb.len] == b".o" {
+    .Some(text.decode(fb[0..<(fb.len - 2)]))
+  } else if fb.len > 2 && fb[(fb.len - 2)..<fb.len] == b".a" {
+    .Some(normalize_archive_stem(text.decode(fb[0..<(fb.len - 2)])))
+  } else {
+    .None
+  }
+}
+
+fn collect_obj_files_in_dir(sd: String, files: List[String], out: MutList[GcEntry]) -> Unit / {IO, Mut} {
+  let seen = MutSet[String].new()
+  let claimed = MutSet[String].new()
+  let mut fi = 0
+  while fi < files.len {
+    let name = files[fi]
+    match obj_entry_stem(name) {
+      .Some(k) => {
+        if seen.insert(k) {
+          let group = MutList[String].new()
+          let mut total = 0
+          let cands = if valid_hex_key(k) {
+            ["${k}.obj", "${k}.o", "${k}.lib", "${k}.a", "lib${k}.a", "${k}.meta"]
+          } else {
+            ["${k}.obj", "${k}.o", "${k}.lib", "${k}.a", "${k}.meta"]
+          }
+          let mut ci = 0
+          while ci < cands.len {
+            let cname = cands[ci]
+            let cp = path.join(sd, cname)
+            match io.metadata(cp) {
+              .Ok(("file", sz)) => {
+                if claimed.insert(cname) {
+                  group.push(cp)
+                  total = total + sz
+                }
+              },
+              _ => ()
+            }
+            ci = ci + 1
+          }
+          if group.len > 0 { out.push(GcEntry(group.snapshot(), total, false)) }
+        }
+      },
+      .None => {
+        if claimed.insert(name) {
+          let cp = path.join(sd, name)
+          match io.metadata(cp) {
+            .Ok(("file", sz)) => out.push(GcEntry([cp], sz, false)),
+            _ => ()
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+}
+
 fn collect_obj_bucket(dir: String, out: MutList[GcEntry]) -> Unit / {IO, Mut} {
   if !is_dir(dir) { return () }
   let shards = match io.read_dir(dir) { .Ok(es) => es, .Err(_) => return () }
+  let direct_files = MutList[String].new()
   let mut si = 0
   while si < shards.len {
     let sd = path.join(dir, shards[si])
     if is_dir(sd) {
       let files: List[String] = match io.read_dir(sd) { .Ok(es) => es, .Err(_) => [] }
-      let seen = MutSet[String].new()
-      let mut fi = 0
-      while fi < files.len {
-        let name = files[fi]
-        let fb = name.bytes()
-        let stem: Option[String] = if fb.len > 5 && fb[(fb.len - 5)..<fb.len] == b".meta" {
-          .Some(text.decode(fb[0..<(fb.len - 5)]))
-        } else if fb.len > 4 && fb[(fb.len - 4)..<fb.len] == b".obj" {
-          .Some(text.decode(fb[0..<(fb.len - 4)]))
-        } else if fb.len > 2 && fb[(fb.len - 2)..<fb.len] == b".o" {
-          .Some(text.decode(fb[0..<(fb.len - 2)]))
-        } else {
-          .None
-        }
-        match stem {
-          .Some(k) => {
-            if seen.insert(k) {
-              let group = MutList[String].new()
-              let mut total = 0
-              let cands = ["${k}.obj", "${k}.o", "${k}.meta"]
-              let mut ci = 0
-              while ci < cands.len {
-                let cp = path.join(sd, cands[ci])
-                match io.metadata(cp) {
-                  .Ok(("file", sz)) => {
-                    group.push(cp)
-                    total = total + sz
-                  },
-                  _ => ()
-                }
-                ci = ci + 1
-              }
-              if group.len > 0 { out.push(GcEntry(group.snapshot(), total, false)) }
-            }
-          },
-          .None => {
-            let cp = path.join(sd, name)
-            match io.metadata(cp) {
-              .Ok(("file", sz)) => out.push(GcEntry([cp], sz, false)),
-              _ => ()
-            }
-          }
-        }
-        fi = fi + 1
-      }
+      collect_obj_files_in_dir(sd, files, out)
+    } else {
+      direct_files.push(shards[si])
     }
     si = si + 1
+  }
+  if direct_files.len > 0 {
+    collect_obj_files_in_dir(dir, direct_files.snapshot(), out)
   }
 }
 
@@ -843,6 +1214,7 @@ pub fn gc_cache(build_root: Option[String], git_root: Option[String],
       collect_flat_files(path.join(root, "bins"), entries)
       collect_flat_files(path.join(root, "sigs"), entries)
       collect_flat_files(path.join(root, "kmi"), entries)
+      collect_flat_files(path.join(root, "stamps"), entries)
     },
     _ => ()
   }
@@ -897,4 +1269,352 @@ pub fn gc_cache(build_root: Option[String], git_root: Option[String],
     remaining = remaining - e.size
   }
   GcReport(tmp_removed, entries_removed, bytes_freed, remaining)
+}
+
+pub fn starts_with(s: String, prefix: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = prefix.bytes()
+  sb.len >= pb.len && sb[0..<pb.len] == pb
+}
+
+pub fn ends_with(s: String, suffix: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = suffix.bytes()
+  sb.len >= pb.len && sb[(sb.len - pb.len)..<sb.len] == pb
+}
+
+pub fn split_shell_tokens(line: String) -> List[String] / Mut {
+  let b = line.bytes()
+  let out = MutList[String].new()
+  let mut i = 0
+  while i < b.len {
+    while i < b.len && b[i] == 32 { i = i + 1 }
+    if i >= b.len { break }
+    let tok = Bytes.build { buf =>
+      let mut in_q = false
+      while i < b.len {
+        let c = b[i]
+        if in_q {
+          if c == 92 && i + 1 < b.len {
+            buf.push_byte(c)
+            buf.push_byte(b[i + 1])
+            i = i + 2
+          } else if c == 34 {
+            buf.push_byte(c)
+            in_q = false
+            i = i + 1
+          } else {
+            buf.push_byte(c)
+            i = i + 1
+          }
+        } else if c == 32 {
+          break
+        } else if c == 34 {
+          buf.push_byte(c)
+          in_q = true
+          i = i + 1
+        } else {
+          buf.push_byte(c)
+          i = i + 1
+        }
+      }
+    }
+    out.push(text.decode(tok))
+  }
+  out.snapshot()
+}
+
+fn is_cwd_token(tok: String) -> Bool / {} {
+  let tb = tok.bytes()
+  let unq = if tb.len >= 2 && tb[0] == 34 && tb[tb.len - 1] == 34 {
+    text.decode(tb[1..<(tb.len - 1)])
+  } else { tok }
+  starts_with(unq, "-fdebug-compilation-dir=") || starts_with(unq, "-fcoverage-compilation-dir=")
+}
+
+pub fn strip_cwd_flags(raw: String) -> String / Mut {
+  let lines = text.split(raw, 10)
+  let out = MutList[String].new()
+  let mut i = 0
+  while i < lines.len {
+    let toks = split_shell_tokens(lines[i])
+    let kept = List[String].build { k =>
+      toks.for_each(t => if !is_cwd_token(t) { k.push(t) })
+    }
+    out.push(kept.join(" "))
+    i = i + 1
+  }
+  out.snapshot().join("\n")
+}
+
+fn hex_char(n: Int) -> Int / {} = if n < 10 { 48 + n } else { 65 + (n - 10) }
+
+fn hex_val(c: Int) -> Int / {} =
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { 10 + (c - 65) }
+  else if c >= 97 && c <= 102 { 10 + (c - 97) }
+  else { -1 }
+
+pub fn esc_plan_field(s: String) -> String / {} {
+  let b = s.bytes()
+  text.decode(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      if c == 37 || c == 32 || c == 9 || c == 10 || c == 13 {
+        out.push_byte(37)
+        out.push_byte(hex_char((c >> 4) & 15))
+        out.push_byte(hex_char(c & 15))
+      } else {
+        out.push_byte(c)
+      }
+      i = i + 1
+    }
+  })
+}
+
+pub fn unesc_plan_field(s: String) -> Option[String] / {} {
+  let b = s.bytes()
+  let mut ok = true
+  let raw = Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      if b[i] == 37 {
+        if i + 2 >= b.len { ok = false; break }
+        let hi = hex_val(b[i + 1])
+        let lo = hex_val(b[i + 2])
+        if hi < 0 || lo < 0 { ok = false; break }
+        out.push_byte((hi << 4) | lo)
+        i = i + 3
+      } else {
+        out.push_byte(b[i])
+        i = i + 1
+      }
+    }
+  }
+  if !ok { return .None }
+  match raw.to_string() { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn parse_nonneg_int_opt(s: String) -> Option[Int] / {} {
+  let b = s.bytes()
+  if b.len == 0 || b.len > 10 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+pub fn parse_csv_ints(raw: String) -> List[Int] / {} = List[Int].build { out =>
+  text.split(raw, 44).for_each(tok => match parse_nonneg_int_opt(tok) {
+    .Some(n) => out.push(n),
+    .None => ()
+  })
+}
+
+pub fn env_no_rt_cache() -> Bool / IO = match io.get_env("KEEL_NO_RT_CACHE") {
+  .Ok(.Some(v)) => {
+    let low = paths.lower(trim(v))
+    low == "1" || low == "true" || low == "yes" || low == "on"
+  },
+  _ => false
+}
+
+pub fn effective_rt_policy(policy: Policy) -> Policy / IO = match policy {
+  .CacheReadWrite(r) => .CacheReadWrite(r),
+  .CacheReadOnly(r) => .CacheReadOnly(r),
+  .CacheDisabled => {
+    if env_no_rt_cache() { .CacheDisabled }
+    else {
+      match default_cache_dir_opt() {
+        .Some(dir) => match resolve_policy(.Some(dir), false, false) {
+          .Ok(p) => p,
+          .Err(_) => .CacheDisabled
+        },
+        .None => .CacheDisabled
+      }
+    }
+  }
+}
+
+pub fn archiver_tool_id(ar_path: String, is_msvc: Bool) -> String / IO {
+  let sz = match io.metadata(ar_path) {
+    .Ok(("file", n)) => "${n}",
+    .Ok(("symlink", _)) => match io.realpath(ar_path) {
+      .Ok(real) => match io.metadata(real) { .Ok(("file", n)) => "${n}", _ => "unknown" },
+      .Err(_) => "unknown"
+    },
+    _ => "unknown"
+  }
+  let m = if is_msvc { "1" } else { "0" }
+  "${ar_path.byte_len()}:${ar_path}:${sz}:${m}"
+}
+
+pub fn sort_batch_jobs_lpt(
+  jobs: List[(Int, Int, String, List[String])]
+) -> List[(Int, Int, String, List[String])] / {} {
+  if jobs.len < 2 { return jobs }
+  let mid = jobs.len / 2
+  let left = sort_batch_jobs_lpt(jobs[0..<mid])
+  let right = sort_batch_jobs_lpt(jobs[mid..<jobs.len])
+  List[(Int, Int, String, List[String])].build { out =>
+    let mut i = 0
+    let mut j = 0
+    while i < left.len || j < right.len {
+      let take_left = if j == right.len { true }
+        else if i == left.len { false }
+        else { left[i].0 > right[j].0 || (left[i].0 == right[j].0 && left[i].1 <= right[j].1) }
+      if take_left { out.push(left[i]); i = i + 1 }
+      else { out.push(right[j]); j = j + 1 }
+    }
+  }
+}
+
+pub fn trim_str(s: String) -> String / {} = trim(s)
+pub fn path_is_dir(p: String) -> Bool / IO = is_dir(p)
+pub fn path_is_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn maybe_write_stats_json(payload: String) -> Unit / IO {
+  match io.get_env("KEEL_BUILD_STATS_FILE") {
+    .Ok(.Some(p)) => {
+      let t = trim(p)
+      if t != "" { ignore(io.write_file(t, payload)) }
+    },
+    _ => ()
+  }
+}
+
+pub fn concat_strings(a: List[String], b: List[String]) -> List[String] / {} =
+  List[String].build { out =>
+    a.for_each(x => out.push(x))
+    b.for_each(x => out.push(x))
+  }
+
+pub fn file_extension(p: String) -> String / {} {
+  let base = path.basename(p)
+  let b = base.bytes()
+  let mut i = b.len - 1
+  while i > 0 {
+    if b[i] == 46 { return text.decode(b[i..<b.len]) }
+    i = i - 1
+  }
+  ""
+}
+
+fn parse_csv_ints_strict(raw: String, max_n: Int) -> Option[List[Int]] / Mut {
+  let out = MutList[Int].new()
+  let toks = text.split(raw, 44)
+  let mut i = 0
+  while i < toks.len {
+    match parse_nonneg_int_opt(toks[i]) {
+      .Some(v) if v < max_n => out.push(v),
+      _ => return .None
+    }
+    i = i + 1
+  }
+  .Some(out.snapshot())
+}
+
+pub fn parse_dag_plan_raw(
+  raw: String
+) -> Option[(String, String, List[(String, String, String, List[String], String, String, List[Int])])] / Mut {
+  let lines = text.split(raw, 10)
+  if lines.len < 4 || trim(lines[0]) != "KEEL_DAG_PLAN_V1" { return .None }
+  let stamp = trim(lines[1])
+  let pre_dig = trim(lines[2])
+  let n = match parse_nonneg_int_opt(trim(lines[3])) { .Some(v) => v, .None => return .None }
+  if lines.len < 4 + 2 * n { return .None }
+  let mut ni = 0
+  while ni < n {
+    let ntoks = text.split(trim(lines[4 + ni]), 32)
+    if ntoks.len != 8 || ntoks[0] != "NODE" { return .None }
+    match parse_nonneg_int_opt(ntoks[1]) { .Some(idx) if idx == ni => (), _ => return .None }
+    ni = ni + 1
+  }
+  let mods = MutList[(String, String, String, List[String], String, String, List[Int])].new()
+  let mut i = 0
+  while i < n {
+    let toks = text.split(trim(lines[4 + n + i]), 32)
+    if toks.len != 9 || toks[0] != "MOD" { return .None }
+    match parse_nonneg_int_opt(toks[1]) { .Some(idx) if idx == i => (), _ => return .None }
+    let pkg_name = match unesc_plan_field(toks[2]) { .Some(v) => v, .None => return .None }
+    let pkg_ver = match unesc_plan_field(toks[3]) { .Some(v) => v, .None => return .None }
+    let pkg_root = match unesc_plan_field(toks[4]) { .Some(v) => v, .None => return .None }
+    let mp_s = match unesc_plan_field(toks[5]) { .Some(v) => v, .None => return .None }
+    let mu_file = match unesc_plan_field(toks[6]) { .Some(v) => v, .None => return .None }
+    let disk_file = match unesc_plan_field(toks[7]) { .Some(v) => v, .None => return .None }
+    let mp: List[String] = if mp_s == "" { [] } else { text.split(mp_s, 46) }
+    let deps: List[Int] = if toks[8] == "-" { [] } else {
+      match parse_csv_ints_strict(toks[8], n) { .Some(ds) => ds, .None => return .None }
+    }
+    mods.push((pkg_name, pkg_ver, pkg_root, mp, mu_file, disk_file, deps))
+    i = i + 1
+  }
+  .Some((stamp, pre_dig, mods.snapshot()))
+}
+
+fn push_bytes(buf: scoped mut Bytes, data: Bytes) -> Unit / {} =
+  data.with_slice(0..<data.len) { v => buf.push_slice(v) }
+
+pub fn compute_rt_archive_key(
+  clang_fp: String, opt: String, debug: Bool, arch_tag: String,
+  ar_tool_id: String, headers_digest: String, c_entries: List[(String, Bytes)]
+) -> String / {IO, Mut} {
+  let dbg_s = if debug { "1" } else { "0" }
+  let hdr_tag = if debug { "keel-rtlib-v1-dbg" } else { "keel-rtlib-v1" }
+  let c_parts = MutList[String].new()
+  let mut i = 0
+  while i < c_entries.len {
+    let (cf, cb) = c_entries[i]
+    let name_id = if debug {
+      match io.realpath(cf) { .Ok(r) => r, .Err(_) => cf }
+    } else { path.basename(cf) }
+    c_parts.push("${name_id.byte_len()}:${name_id}:${blake.hash_bytes(cb)}\u{0000}")
+    i = i + 1
+  }
+  let parts = c_parts.snapshot()
+  blake.hash_bytes(Bytes.build { buf =>
+    push_bytes(buf, "${hdr_tag}\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${dbg_s}\u{0000}${arch_tag}\u{0000}${ar_tool_id}\u{0000}${headers_digest}\u{0000}".bytes())
+    parts.for_each(p => push_bytes(buf, p.bytes()))
+  })
+}
+
+pub fn clang_fp_digest(
+  clang: String, bin_size: String, opt: String, debug: Bool, ld_tag: String,
+  extra_flags: List[String], cwd: String, norm_out: String, norm_err: String,
+  env_vars: List[String]
+) -> String / {IO, Mut} {
+  let env_parts = MutList[String].new()
+  let mut ei = 0
+  while ei < env_vars.len {
+    let k = env_vars[ei]
+    match io.get_env(k) {
+      .Ok(.Some(v)) => env_parts.push("env:${k}=${v.byte_len()}:${v}\u{0000}"),
+      _ => env_parts.push("env:${k}=NONE\u{0000}")
+    }
+    ei = ei + 1
+  }
+  blake.hash_bytes(Bytes.build { buf =>
+    push_bytes(buf, (if debug { "clang-fp-v5-dbg\u{0000}" } else { "clang-fp-v5\u{0000}" }).bytes())
+    push_bytes(buf, "bin:${clang.byte_len()}:${clang}:size:${bin_size}\u{0000}".bytes())
+    push_bytes(buf, "opt:${opt.byte_len()}:${opt}\u{0000}".bytes())
+    push_bytes(buf, "ld:${ld_tag}\u{0000}".bytes())
+    extra_flags.for_each(f => push_bytes(buf, "flag:${f.byte_len()}:${f}\u{0000}".bytes()))
+    if debug { push_bytes(buf, "cwd:${cwd}\u{0000}".bytes()) }
+    push_bytes(buf, "probe:${norm_out}\u{0000}${norm_err}\u{0000}".bytes())
+    let mut k = 0
+    while k < env_parts.len { push_bytes(buf, env_parts[k].bytes()); k = k + 1 }
+  })
 }

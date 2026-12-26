@@ -487,4 +487,95 @@ let () =
                b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpInt (cl "bogus"); i_args = [] } ];
                b_term = A.TReturn 0 } ] ]);
 
-  Printf.printf "[keel-fv] standalone FV-4 oracle checks PASSED (%d checks: Z64 + valid + slot_count + 34 malformed cases).\n%!" !passes
+  (* Wave 6.5 / Wave 7.1 parity checks (3ai..3aq) *)
+  (* 3ai. Positive: auto-transient local unaliased TMutList push in pure / {} function *)
+  expect_ok "valid_auto_transient_mutlist_push"
+    (mk_prog
+       [ mk_fn "main" ~effects:[] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TMutList A.TInt; i_op = A.OpCollectionNew; i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 42)); i_args = [] };
+                   { A.i_dst = 2; i_ty = A.TUnit; i_op = A.OpCollectionOp (cl "push"); i_args = [ 0; 1 ] };
+                   { A.i_dst = 3; i_ty = A.TInt; i_op = A.OpFieldGet (cl "len"); i_args = [ 0 ] };
+                   { A.i_dst = 4; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] };
+                   { A.i_dst = 5; i_ty = A.TInt; i_op = A.OpIndex; i_args = [ 0; 4 ] } ];
+               b_term = A.TReturn 5 } ] ]);
+  (* 3aj. Positive: OpCellNew with storable subtype fitting TCell inner type *)
+  expect_ok "valid_cell_new_subtype_fits"
+    (mk_prog
+       [ mk_fn "main" ~effects:[] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TOption A.TNever;
+                     i_op = A.OpVariant (cl "Option", cl "None"); i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TCell (A.TOption A.TInt);
+                     i_op = A.OpCellNew; i_args = [ 0 ] };
+                   { A.i_dst = 2; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 7)); i_args = [] } ];
+               b_term = A.TReturn 2 } ] ]);
+  (* 3ak. Negative: escaping TMutList returned from pure / {} function rejected *)
+  expect_err_sub "bad_escaping_mutlist_return" "effect"
+    (mk_prog
+       [ mk_fn "main" ~effects:[] ~ret:(A.TMutList A.TInt)
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TMutList A.TInt; i_op = A.OpCollectionNew; i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 1)); i_args = [] };
+                   { A.i_dst = 2; i_ty = A.TUnit; i_op = A.OpCollectionOp (cl "push"); i_args = [ 0; 1 ] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3al. Negative: escaping TMutList passed to direct call in pure / {} function rejected *)
+  expect_err_sub "bad_escaping_mutlist_call" "effect"
+    (mk_prog
+       [ mk_fn "sink" ~params:[ A.TMutList A.TInt ] ~effects:[] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [ (0, A.TMutList A.TInt) ];
+               b_code = [ { A.i_dst = 1; i_ty = A.TInt; i_op = A.OpFieldGet (cl "len"); i_args = [ 0 ] } ];
+               b_term = A.TReturn 1 } ];
+         mk_fn "main" ~effects:[] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TMutList A.TInt; i_op = A.OpCollectionNew; i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 1)); i_args = [] };
+                   { A.i_dst = 2; i_ty = A.TUnit; i_op = A.OpCollectionOp (cl "push"); i_args = [ 0; 1 ] };
+                   { A.i_dst = 3; i_ty = A.TInt; i_op = A.OpCallDirect (cl "sink"); i_args = [ 0 ] } ];
+               b_term = A.TReturn 3 } ] ]);
+  (* 3am. Negative: TMutList with snapshot in pure / {} function rejected *)
+  expect_err_sub "bad_escaping_mutlist_snapshot" "effect"
+    (mk_prog
+       [ mk_fn "main" ~effects:[] ~ret:(A.TList A.TInt)
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TMutList A.TInt; i_op = A.OpCollectionNew; i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 1)); i_args = [] };
+                   { A.i_dst = 2; i_ty = A.TUnit; i_op = A.OpCollectionOp (cl "push"); i_args = [ 0; 1 ] };
+                   { A.i_dst = 3; i_ty = A.TList A.TInt; i_op = A.OpCollectionOp (cl "snapshot"); i_args = [ 0 ] } ];
+               b_term = A.TReturn 3 } ] ]);
+  (* 3an. Negative: OpIndex on [TMutList(_); TRange] rejected *)
+  expect_err_sub "bad_index_mutlist_range" "index"
+    (mk_prog
+       [ mk_fn "main" ~params:[ A.TMutList A.TInt; A.TRange ] ~ret:(A.TMutList A.TInt)
+           [ { A.b_label = 0; b_params = [ (0, A.TMutList A.TInt); (1, A.TRange) ];
+               b_code = [ { A.i_dst = 2; i_ty = A.TMutList A.TInt; i_op = A.OpIndex; i_args = [ 0; 1 ] } ];
+               b_term = A.TReturn 2 } ] ]);
+  (* 3ao. Negative: sparse SSA slot_count exceeding dense bound rejected *)
+  expect_err_sub "bad_sparse_ssa_slot_count" "sparse SSA slot_count"
+    (mk_prog
+       [ mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 5000; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 5000 } ] ]);
+  (* 3ap. Negative: SSA value id >= max_ssa_slot_count (1048576) rejected *)
+  expect_err_sub "bad_ssa_id_range" "SSA value id out of range"
+    (mk_prog
+       [ mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 1048576; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 1048576 } ] ]);
+  (* 3aq. Negative: block label >= 1000000000 rejected *)
+  expect_err_sub "bad_block_label_range" "block label out of range"
+    (mk_prog
+       [ mk_fn "main" ~entry:1000000000 ~ret:A.TInt
+           [ { A.b_label = 1000000000; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+
+  Printf.printf "[keel-fv] standalone FV-4 oracle checks PASSED (%d checks: Z64 + 3 valid + slot_count + 41 malformed cases).\n%!" !passes

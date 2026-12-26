@@ -290,6 +290,11 @@ typedef struct KeelBtFrame {
     KeelSpan at;         /* Call site or panic site span (at.source is static, non-GC) */
 } KeelBtFrame;
 
+#define KEEL_BT_HEAD       64u
+#define KEEL_BT_TAIL       16u
+#define KEEL_BT_MAX        (KEEL_BT_HEAD + KEEL_BT_TAIL)
+#define KEEL_BT_WALK_LIMIT 1024u
+
 _Static_assert(offsetof(KeelObjRawBuf, data) % _Alignof(KeelBtFrame) == 0,
                "KeelObjRawBuf.data must be aligned for KeelBtFrame");
 
@@ -1066,8 +1071,7 @@ static inline void keel_gc_write_barrier(KeelRt *rt, KeelObjHdr *owner, KeelVal 
     }
 }
 
-/* keel_ops.c — Allocators, helpers, hashing, equality, formatting */
-bool keel_utf8_is_valid(const uint8_t *data, size_t len);
+/* keel_alloc.c — Spans & heap object allocators */
 KeelSpan keel_get_span(const KeelRt *rt, int32_t span_id);
 KeelSpan keel_no_span(void);
 
@@ -1083,17 +1087,21 @@ KeelObjI64Array *keel_alloc_i64_array(KeelRt *rt, size_t cap);
 KeelObjF64Array *keel_alloc_f64_array(KeelRt *rt, size_t cap);
 KeelObjList *keel_alloc_list(KeelRt *rt, size_t initial_cap);
 KeelObjList *keel_alloc_list_typed(KeelRt *rt, size_t initial_cap, KeelListElemKind elem_kind);
-void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root);
 KeelObjTable *keel_alloc_table(KeelRt *rt, bool is_map);
 KeelObjVariant *keel_alloc_variant0(KeelRt *rt, const char *owner, const char *tag);
 /* Populate items[0] with a barrier before the next safepoint. */
 KeelObjVariant *keel_ops_alloc_unary(KeelRt *rt, const char *owner, const char *tag);
 KeelObjVariant *keel_alloc_variant1(KeelRt *rt, const char *owner, const char *tag, size_t val_root);
+KeelVal keel_ops_box_slot(KeelRt *rt, KeelVal *slot, const char *owner, const char *tag, KeelVal item);
 KeelObjFailure *keel_alloc_failure(KeelRt *rt, const char *primary, size_t primary_len, KeelSpan at);
 KeelObjFailure *keel_failure_append(KeelRt *rt, size_t base_root, size_t extra_root);
 KeelObjFailure *keel_failure_from_messages(KeelRt *rt, size_t base_root, bool has_base, size_t child_fail_root);
 
+/* keel_hash_col.c — List & hash table ops, FNV-1a hashing, sync equality */
+void keel_list_widen_to_val_rooted(KeelRt *rt, size_t list_root, size_t min_cap);
+void keel_list_set_rooted(KeelRt *rt, size_t list_root, size_t idx, size_t val_root);
 void keel_list_push_rooted(KeelRt *rt, size_t list_root, size_t val_root);
+void keel_table_share(KeelRt *rt, KeelObjTable *dst, KeelObjTable *src);
 KeelObjTable *keel_ops_table_detach(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry **found);
 void keel_table_add_entry_rooted(KeelRt *rt, size_t table_root, int64_t hash, size_t key_root, size_t item_root);
 void keel_table_remove_entry(KeelRt *rt, KeelObjTable *t, KeelObjTableEntry *e);
@@ -1109,12 +1117,55 @@ int64_t keel_fnv_write_bytes(int64_t h, uint8_t tag, const uint8_t *data, size_t
 bool keel_try_hash_sync(int64_t h, KeelVal v, int64_t *out_h, int depth);
 int keel_try_equal_sync(const KeelRt *rt, bool key_mode, KeelVal a, KeelVal b, int depth);
 
+/* keel_ops.c — Checked Int64 arithmetic & fast-mut panic */
 bool keel_int_checked_add(int64_t a, int64_t b, int64_t *out);
 bool keel_int_checked_sub(int64_t a, int64_t b, int64_t *out);
 bool keel_int_checked_mul(int64_t a, int64_t b, int64_t *out);
+
+/* keel_fmt.c & keel_str_ops.c — UTF-8, string builder, formatting, byte views */
+static inline size_t keel_ascii_prefix_len(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0ULL) break;
+        i += 8;
+    }
+    while (i < len && data[i] < 0x80u) {
+        i++;
+    }
+    return i;
+}
+
+static inline size_t keel_utf8_rune_count(const uint8_t *data, size_t len) {
+    /* Every KeelObjString ingress boundary enforces strict RFC 3629 UTF-8, so
+     * rune count equals the count of non-continuation bytes ((b & 0xC0) != 0x80). */
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    size_t count = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        uint64_t non_cont = (~w | (w << 1)) & 0x8080808080808080ULL;
+        count += (size_t)(((non_cont >> 7) * 0x0101010101010101ULL) >> 56);
+        i += 8;
+    }
+    while (i < len) {
+        if ((data[i] & 0xC0u) != 0x80u) count++;
+        i++;
+    }
+    return count;
+}
+
+bool keel_utf8_is_valid(const uint8_t *data, size_t len);
 KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out);
 KeelVal keel_unwrap_contents(KeelVal v, bool *frozen_err);
 bool keel_get_byte_view(KeelVal raw, KeelObjByteBuf **out_buf, size_t *out_start, size_t *out_len);
+bool keel_ops_obj_length(KeelVal unwrapped, size_t *out_len);
+bool keel_ops_check_bounds(size_t length, int64_t first, int64_t last, bool inclusive,
+                           size_t *out_start, size_t *out_len);
+void keel_byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count, size_t *out_off);
 
 /* String builder for show_value and JSON */
 typedef struct KeelStrBuf {
@@ -1133,14 +1184,16 @@ void keel_sb_append_json_str(KeelStrBuf *sb, const char *s, size_t len);
 void keel_sb_append_json_latin1(KeelStrBuf *sb, const char *s, size_t len);
 void keel_sb_show_value(const KeelRt *rt, KeelStrBuf *sb, KeelVal v);
 
-/* keel_sched.c — Scheduler, panics, frame management, continuations */
-void keel_token_unlink_waiter(KeelWaitToken *tok);
+/* keel_frame.c — Panics, backtraces, frame pool, synchronous call helpers */
 int32_t keel_find_fn_by_name(const KeelRt *rt, const char *name);
 void keel_capture_backtrace_from(KeelRt *rt, size_t fail_root, const KeelFrame *top_frame, KeelSpan top_span);
 int32_t keel_raise_panic(KeelRt *rt, KeelFrame *frame, const char *msg, int32_t span_id);
 int32_t keel_raise_panic_span(KeelRt *rt, const char *msg, KeelSpan at);
 int32_t keel_raise_fatal(KeelRt *rt, const char *msg, KeelSpan at);
 int32_t keel_raise_fatal_span_id(KeelRt *rt, const char *msg, int32_t span_id);
+int32_t keel_raise_fatal_fmt2(KeelRt *rt, const char *prefix, const char *name, KeelSpan at);
+char *keel_format_owner_method(const char *owner, const char *method,
+                               char *stack_buf, size_t stack_cap);
 
 /* keel_prof.c — Symbol display & low-overhead runtime profiler */
 typedef enum KeelProfFormat {
@@ -1174,6 +1227,14 @@ void keel_prof_gc_end(KeelRt *rt, KeelFrame *saved_active, bool is_major, uint64
                       uint64_t metric_objs, uint64_t metric_bytes);
 void keel_prof_record_alloc(KeelRt *rt, size_t bytes);
 
+static inline void keel_frame_free_guards(KeelFrame *f) {
+    if (f->guards && f->guards != f->inline_guards) {
+        free(f->guards);
+    }
+    f->guards = NULL;
+    f->guard_cap = 0;
+}
+
 KeelFrame *keel_frame_alloc(KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
 void keel_frame_free(KeelFrame *f);
 KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
@@ -1199,7 +1260,14 @@ int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                             const KeelVal *arg_vals, int32_t argc,
                             int32_t call_depth, int32_t span_id,
                             int32_t resume_dst, int32_t next_pc);
+int32_t keel_push_closure_call(KeelRt *rt, KeelFrame *caller, KeelObjClosure *cl,
+                               const KeelVal *extra_args, int32_t extra_argc,
+                               int32_t call_depth, int32_t span_id,
+                               int32_t resume_dst, int32_t next_pc);
+int32_t keel_run_cleanup_guard(KeelRt *rt, KeelFrame *frame, KeelGuard g,
+                               int32_t span_id, int32_t next_pc);
 
+/* keel_cont.c — Continuation starters & step implementations */
 int32_t keel_start_cont_equal(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
                               int32_t span_id, bool key_mode, bool negate,
                               size_t a_root, size_t b_root);
@@ -1214,8 +1282,26 @@ int32_t keel_start_cont_list_iter(KeelRt *rt, KeelFrame *caller, int32_t dst, in
                                   size_t recv_root, size_t cb_root);
 int32_t keel_start_cont_par_reduce(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,
                                    int32_t span_id, size_t list_root, size_t cb_root);
+int32_t keel_cont_step_hash(KeelRt *rt, KeelFrame *f);
+int32_t keel_cont_step_equal(KeelRt *rt, KeelFrame *f);
+int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f);
+int32_t keel_cont_step_list_iter(KeelRt *rt, KeelFrame *f);
+int32_t keel_cont_step_par_reduce(KeelRt *rt, KeelFrame *f);
 
-/* Public test hooks for test_gc_smoke.c */
+/* keel_sched.c — Cooperative task scheduler & task helpers */
+void keel_token_unlink_waiter(KeelWaitToken *tok);
+void keel_sched_task_active_add(KeelRt *rt, KeelObjTask *t);
+void keel_sched_task_active_remove(KeelRt *rt, KeelObjTask *t);
+KeelObjScope *keel_sched_alloc_scope(KeelRt *rt);
+KeelObjTask *keel_sched_task_create_rooted(KeelRt *rt, size_t scope_root);
+void keel_sched_task_schedule_launch(KeelRt *rt, KeelObjTask *task);
+int32_t keel_sched_cont_step(KeelRt *rt, KeelFrame *f);
+bool keel_sched_cont_on_panic(KeelRt *rt, KeelObjTask *task, KeelFrame *f, size_t r_cur_fail);
+void keel_sched_drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
+                           KeelVal resume_val, KeelObjFailure *interrupt_err);
+void keel_sched_run_until_done(KeelRt *rt);
+
+/* keel_main.c — Public test hooks for test_gc_smoke.c */
 bool keel_rt_run_entry(KeelRt *rt, const char *entry_name, KeelVal *out_val, KeelObjFailure **out_fail);
 bool keel_rt_run_entry_args(KeelRt *rt, const char *entry_name, int user_argc, char **user_argv,
                             KeelVal *out_val, KeelObjFailure **out_fail);

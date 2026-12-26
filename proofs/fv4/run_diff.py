@@ -5,7 +5,7 @@ Produces checksum-valid KMI1 fixtures via the isolated `proofs/fv4/kmi_producer`
 Keel package (reusing `ir_lower`/`ir_codec` with prelude) for:
   - all 12 canonical eval fixtures in `tests/differential/corpus.json`
   - frozen golden KMI1 fixture `test/fixtures/golden_kmi_v1.hex`
-  - 21 checksum-valid mutations (2 valid boundary/lock-defer cases + 19 malformed cases)
+  - 27 checksum-valid mutations (4 valid boundary/lock-defer/auto-transient/cell-subtype cases + 23 malformed cases)
 
 For every KMI1 fixture, runs:
   1. `keel --kmi-validate-bytes <kmi>` (parsing JSON `ok`)
@@ -157,7 +157,7 @@ def main():
         # 2. Frozen golden KMI1 fixture (includes Int64.min_int, -0.0, NaN)
         fixtures.append(("golden:kmi_v1", True, GOLDEN_KMI_PATH))
 
-        # 3. Checksum-valid mutated KMI1 fixtures (must cover all 21 mutations -> 34 total unique cases)
+        # 3. Checksum-valid mutated KMI1 fixtures (must cover all 27 mutations -> 40 total unique cases)
         run([producer_bin, "emit-mutations", mut_dir], env=env)
         mutations = []
         for line in (mut_dir / "mutations.tsv").read_text(encoding="utf-8").splitlines():
@@ -168,13 +168,13 @@ def main():
             if not mpath.is_file():
                 raise RuntimeError(f"missing emitted mutation fixture {mpath}")
             mutations.append((f"mutation:{mname}", expected_s == "true", mpath))
-        if len(mutations) != 21:
-            raise RuntimeError(f"expected 21 mutation fixtures in mutations.tsv, found {len(mutations)}")
+        if len(mutations) != 27:
+            raise RuntimeError(f"expected 27 mutation fixtures in mutations.tsv, found {len(mutations)}")
         fixtures.extend(mutations)
         labels = [label for label, _, _ in fixtures]
-        if len(fixtures) != 34 or len(set(labels)) != 34:
+        if len(fixtures) != 40 or len(set(labels)) != 40:
             raise RuntimeError(
-                f"expected 34 unique FV-4 diff fixtures (12 canonical + 1 golden + 21 mutations), "
+                f"expected 40 unique FV-4 diff fixtures (12 canonical + 1 golden + 27 mutations), "
                 f"got {len(fixtures)} ({len(set(labels))} unique)"
             )
 
