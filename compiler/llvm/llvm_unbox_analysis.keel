@@ -398,6 +398,189 @@ fn bump_def(defs: MutMap[Int, Int], slot: Int) -> Unit / Mut {
   ignore(defs.insert(slot, next))
 }
 
+fn slot_use_counts(f: ir.Func) -> MutMap[Int, Int] / Mut {
+  let uses = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.code.for_each(ins => ins.args.for_each(a => bump_def(uses, a)))
+    match b.term {
+      .Goto(edge) => edge.args.for_each(a => bump_def(uses, a)),
+      .Branch(v, yes, no) => {
+        bump_def(uses, v)
+        yes.args.for_each(a => bump_def(uses, a))
+        no.args.for_each(a => bump_def(uses, a))
+      },
+      .SwitchTag(v, cases, fallback) => {
+        bump_def(uses, v)
+        cases.for_each(c => c.1.args.for_each(a => bump_def(uses, a)))
+        fallback.args.for_each(a => bump_def(uses, a))
+      },
+      .Return(v) => bump_def(uses, v),
+      .TailSelf(args) => args.for_each(a => bump_def(uses, a)),
+      .Unreachable => unit
+    }
+  })
+  uses
+}
+
+fn is_result_str_str(ty: ir.IrTy) -> Bool / {} = match ty {
+  .TResult(.TString, .TString) => true,
+  .TNominal("Result", ts) => ts.len == 2 && ts[0] == ir.IrTy.TString && ts[1] == ir.IrTy.TString,
+  _ => false
+}
+
+fn fts_block_exclusive(lbl: Int, entry: Int, touched: MutSet[Int],
+                       rec_handlers: MutSet[Int], preds: MutMap[Int, Int]) -> Bool / {} =
+  lbl != entry && !touched.contains(lbl) && !rec_handlers.contains(lbl) && preds.get(lbl) == .Some(1)
+
+fn fts_match_err_arm(ec_blk: ir.Block, f_dst: Int, b_lbl: Int, ok_lbl: Int,
+                     entry: Int, blocks: MutMap[Int, ir.Block], preds: MutMap[Int, Int],
+                     uses: MutMap[Int, Int], touched: MutSet[Int],
+                     rec_handlers: MutSet[Int]) -> Option[(Int, Int, ir.Instr)] / {} {
+  if ec_blk.params.len != 0 || ec_blk.code.len != 1 { return .None }
+  let et_ins = ec_blk.code[0]
+  match et_ins.op {
+    .TagIs("Err") if et_ins.args.len == 1 && et_ins.args[0] == f_dst && uses.get(et_ins.dst) == .Some(1) => unit,
+    _ => return .None
+  }
+  let (err_lbl, un_lbl) = match ec_blk.term {
+    .Branch(ev, err_e, un_e) if ev == et_ins.dst && err_e.args.len == 0 && un_e.args.len == 0 => (err_e.label, un_e.label),
+    _ => return .None
+  }
+  if err_lbl == un_lbl || err_lbl == b_lbl || err_lbl == ok_lbl || err_lbl == ec_blk.label { return .None }
+  if un_lbl == b_lbl || un_lbl == ok_lbl || un_lbl == ec_blk.label { return .None }
+  if !fts_block_exclusive(err_lbl, entry, touched, rec_handlers, preds) { return .None }
+  if !fts_block_exclusive(un_lbl, entry, touched, rec_handlers, preds) { return .None }
+  let err_blk = match blocks.get(err_lbl) { .Some(bx) => bx, .None => return .None }
+  let un_blk = match blocks.get(un_lbl) { .Some(bx) => bx, .None => return .None }
+  if err_blk.params.len != 0 || un_blk.params.len != 0 || err_blk.code.len != 2 || un_blk.code.len != 0 { return .None }
+  match (err_blk.term, un_blk.term) {
+    (.Unreachable, .Unreachable) => unit,
+    _ => return .None
+  }
+  let ep_ins = err_blk.code[0]
+  let pan_ins = err_blk.code[1]
+  match (ep_ins.op, pan_ins.op) {
+    (.Payload(0), .Panic) if ep_ins.args.len == 1 && ep_ins.args[0] == f_dst &&
+      ep_ins.ty == ir.IrTy.TString && uses.get(ep_ins.dst) == .Some(1) &&
+      pan_ins.args.len == 1 && pan_ins.args[0] == ep_ins.dst => .Some((err_lbl, un_lbl, pan_ins)),
+    _ => .None
+  }
+}
+
+fn fuse_freeze_to_string_unwrap(f: ir.Func) -> ir.Func / Mut {
+  let mut has_fts = false
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .StringOp("freeze_to_string") => has_fts = true,
+    _ => unit
+  }))
+  if !has_fts { return f }
+  let blocks = MutMap[Int, ir.Block].new()
+  let preds = MutMap[Int, Int].new()
+  let defs = MutMap[Int, Int].new()
+  let rec_handlers = MutSet[Int].new()
+  f.blocks.for_each(b => {
+    ignore(blocks.insert(b.label, b))
+    b.params.for_each(p => bump_def(defs, p.0))
+    b.code.for_each(ins => {
+      bump_def(defs, ins.dst)
+      match ins.op {
+        .RecoverEnter(lbl) => ignore(rec_handlers.insert(lbl)),
+        _ => unit
+      }
+    })
+    match b.term {
+      .Goto(e) => bump_def(preds, e.label),
+      .Branch(_, y, n) => { bump_def(preds, y.label); bump_def(preds, n.label) },
+      .SwitchTag(_, cs, fb) => {
+        cs.for_each(c => bump_def(preds, c.1.label))
+        bump_def(preds, fb.label)
+      },
+      .TailSelf(_) => bump_def(preds, f.entry),
+      .Return(_) => unit,
+      .Unreachable => unit
+    }
+  })
+  let uses = slot_use_counts(f)
+  let touched = MutSet[Int].new()
+  let dropped = MutSet[Int].new()
+  let ok_trimmed = MutSet[Int].new()
+  let new_head_ins = MutMap[Int, (ir.Instr, Int)].new()
+  let mut any = false
+  f.blocks.for_each(b => {
+    if touched.contains(b.label) || b.code.len < 2 { return unit }
+    let n = b.code.len
+    let f_ins = b.code[n - 2]
+    let t_ins = b.code[n - 1]
+    let b_slot = match f_ins.op {
+      .StringOp("freeze_to_string") if f_ins.args.len == 1 && is_single_def(defs, f_ins.dst) &&
+        uses.get(f_ins.dst) == .Some(4) => f_ins.args[0],
+      _ => return unit
+    }
+    match t_ins.op {
+      .TagIs("Ok") if t_ins.args.len == 1 && t_ins.args[0] == f_ins.dst &&
+        uses.get(t_ins.dst) == .Some(1) => unit,
+      _ => return unit
+    }
+    let (ok_lbl, ec_lbl) = match b.term {
+      .Branch(v, ok_e, ec_e) if v == t_ins.dst && ok_e.args.len == 0 && ec_e.args.len == 0 &&
+        ok_e.label != b.label && ec_e.label != b.label && ok_e.label != ec_e.label => (ok_e.label, ec_e.label),
+      _ => return unit
+    }
+    if !fts_block_exclusive(ok_lbl, f.entry, touched, rec_handlers, preds) { return unit }
+    if !fts_block_exclusive(ec_lbl, f.entry, touched, rec_handlers, preds) { return unit }
+    let ok_blk = match blocks.get(ok_lbl) { .Some(bx) => bx, .None => return unit }
+    let ec_blk = match blocks.get(ec_lbl) { .Some(bx) => bx, .None => return unit }
+    if ok_blk.params.len != 0 || ok_blk.code.len < 1 { return unit }
+    let s_ins = ok_blk.code[0]
+    match s_ins.op {
+      .Payload(0) if s_ins.args.len == 1 && s_ins.args[0] == f_ins.dst &&
+        s_ins.ty == ir.IrTy.TString && is_single_def(defs, s_ins.dst) => unit,
+      _ => return unit
+    }
+    let (err_lbl, un_lbl, pan_ins) = match fts_match_err_arm(ec_blk, f_ins.dst, b.label, ok_lbl, f.entry, blocks, preds, uses, touched, rec_handlers) {
+      .Some(t) => t,
+      .None => return unit
+    }
+    let fused = ir.Instr(s_ins.dst, ir.IrTy.TString, .StringOp("freeze_to_string_unwrap"), [b_slot], pan_ins.at)
+    ignore(touched.insert(b.label))
+    ignore(touched.insert(ok_lbl))
+    ignore(touched.insert(ec_lbl))
+    ignore(touched.insert(err_lbl))
+    ignore(touched.insert(un_lbl))
+    ignore(dropped.insert(ec_lbl))
+    ignore(dropped.insert(err_lbl))
+    ignore(dropped.insert(un_lbl))
+    ignore(ok_trimmed.insert(ok_lbl))
+    ignore(new_head_ins.insert(b.label, (fused, ok_lbl)))
+    any = true
+  })
+  if !any { return f }
+  let out_blocks = List[ir.Block].build { out =>
+    f.blocks.for_each(b => {
+      if dropped.contains(b.label) { return unit }
+      match new_head_ins.get(b.label) {
+        .Some((fused, ok_lbl)) => {
+          let code = List[ir.Instr].build { cs =>
+            let mut i = 0
+            while i < b.code.len - 2 {
+              cs.push(b.code[i])
+              i = i + 1
+            }
+            cs.push(fused)
+          }
+          out.push(ir.Block(b.label, b.params, code, .Goto(ir.Edge(ok_lbl, []))))
+        },
+        .None => if ok_trimmed.contains(b.label) {
+          out.push(ir.Block(b.label, b.params, b.code[1..<b.code.len], b.term))
+        } else {
+          out.push(b)
+        }
+      }
+    })
+  }
+  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, out_blocks, f.self_tail)
+}
+
 fn term_uses(f: ir.Func) -> MutSet[Int] / Mut {
   let used = MutSet[Int].new()
   f.blocks.for_each(b => {
@@ -481,6 +664,7 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
     b.params.for_each(p => bump_def(defs, p.0))
     b.code.for_each(ins => bump_def(defs, ins.dst))
   })
+  let use_counts = slot_use_counts(f)
   let mut changed = false
   let pass1_blocks = MutList[ir.Block].new()
   f.blocks.for_each(b => {
@@ -489,8 +673,17 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
     let show_arg = MutMap[Int, Int].new()
     let str_list1 = MutMap[Int, Int].new()
     let runes_src = MutMap[Int, Int].new()
+    let indirect_builders = MutSet[Int].new()
+    let mut freeze_dst = -1
+    let mut freeze_b = -1
+    let mut freeze_didx = -1
+    let skip_dcode = MutSet[Int].new()
     let dcode = MutList[ir.Instr].new()
     b.code.for_each(orig => {
+      match orig.op {
+        .CallIndirect => orig.args.for_each(a => ignore(indirect_builders.insert(a))),
+        _ => unit
+      }
       let mut ins = orig
       match ins.op {
         .CallIndirect if ins.args.len >= 1 => match closures.get(ins.args[0]) {
@@ -553,6 +746,16 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
             _ => unit
           }
         },
+        .StringOp("to_string") if ins.args.len == 1 && is_result_str_str(ins.ty) => {
+          if freeze_dst >= 0 && ins.args[0] == freeze_dst {
+            ins = ir.Instr(ins.dst, ins.ty, .StringOp("freeze_to_string"), [freeze_b], ins.at)
+            ignore(skip_dcode.insert(freeze_didx))
+            freeze_dst = -1
+            freeze_b = -1
+            freeze_didx = -1
+            changed = true
+          }
+        },
         .FieldGet("len") if ins.args.len == 1 && ins.ty == ir.IrTy.TInt => match runes_src.get(ins.args[0]) {
           .Some(s0) => {
             ins = ir.Instr(ins.dst, ins.ty, .StringOp("rune_len"), [s0], ins.at)
@@ -568,6 +771,32 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
           .None => unit
         },
         _ => unit
+      }
+      // Keep pending BuilderFreeze tracking strictly fail-closed: only fuse
+      // when IR optimization already devirtualized/inlined the Bytes.build
+      // callback (preserving non-`--opt` Wave-5 seed convergence), and only
+      // allow pure side-effect-free Lit instructions before `to_string`.
+      match ins.op {
+        .Lit(_) => unit,
+        .BuilderFreeze => {
+          freeze_dst = -1
+          freeze_b = -1
+          freeze_didx = -1
+          if ins.args.len == 1 && ins.ty == ir.IrTy.TBytes &&
+             slot_is_in(st, ins.args[0], .TScopedMut(.TBytes)) &&
+             !indirect_builders.contains(ins.args[0]) &&
+             is_single_def(defs, ins.dst) && is_single_def(defs, ins.args[0]) &&
+             use_counts.get(ins.dst) == .Some(1) {
+            freeze_dst = ins.dst
+            freeze_b = ins.args[0]
+            freeze_didx = dcode.len
+          }
+        },
+        _ => {
+          freeze_dst = -1
+          freeze_b = -1
+          freeze_didx = -1
+        }
       }
       if is_single_def(defs, ins.dst) {
         let mut args_single = true
@@ -588,7 +817,18 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
       }
       dcode.push(ins)
     })
-    pass1_blocks.push(ir.Block(b.label, b.params, dcode.snapshot(), b.term))
+    let blk_code = if skip_dcode.len == 0 {
+      dcode.snapshot()
+    } else {
+      List[ir.Instr].build { out =>
+        let mut idx = 0
+        while idx < dcode.len {
+          if !skip_dcode.contains(idx) { out.push(dcode[idx]) }
+          idx = idx + 1
+        }
+      }
+    }
+    pass1_blocks.push(ir.Block(b.label, b.params, blk_code, b.term))
   })
   if !changed { return f }
   let f1 = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, pass1_blocks.snapshot(), f.self_tail)
@@ -626,7 +866,8 @@ pub fn peephole_func(f: ir.Func) -> ir.Func / Mut {
     }
     ir.Block(b.label, b.params, pcode, b.term)
   })
-  ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, final_blocks, f.self_tail)
+  let f2 = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, final_blocks, f.self_tail)
+  fuse_freeze_to_string_unwrap(f2)
 }
 
 pub fn peephole_funcs(funcs: List[ir.Func], ctfe: Set[String], debug: Bool) -> List[ir.Func] / Mut {

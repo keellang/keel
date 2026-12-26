@@ -53,9 +53,152 @@ void keel_byte_builder_reserve_rooted(KeelRt *rt, size_t bb_root, size_t count, 
     bb->used = total;
 }
 
+static void bb_scratch_release_after_freeze(KeelRt *rt, KeelObjByteBuilder *bb) {
+    if (rt->bb_scratch_cap > (4u * 1024u * 1024u)) {
+        free(rt->bb_scratch);
+        rt->bb_scratch = NULL;
+        rt->bb_scratch_cap = 0;
+    }
+    if (rt->bb_scratch_owner == bb) {
+        rt->bb_scratch_owner = NULL;
+        rt->bb_scratch_owner_arena_off = SIZE_MAX;
+    }
+}
+
+static int32_t str_op_freeze_to_string(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                       int32_t builder_slot, bool unwrap, int32_t span_id) {
+    KeelObjBuilder *b = (KeelObjBuilder *)keel_val_as_obj(frame->hdr.slots[builder_slot]);
+    if (!b || b->hdr.kind != KEEL_OBJ_BUILDER || b->frozen) {
+        return keel_raise_fatal_span_id(rt, "invalid verified IR: freeze_to_string", span_id);
+    }
+    KeelVal inner = b->inner;
+    b->frozen = 1;
+    b->inner = keel_val_unit();
+    KeelObjHdr *io = keel_val_as_obj(inner);
+    if (!io || io->kind != KEEL_OBJ_BYTE_BUILDER) {
+        return keel_raise_fatal_span_id(rt, "invalid verified IR: freeze_to_string", span_id);
+    }
+    KeelObjByteBuilder *bb = (KeelObjByteBuilder *)io;
+    size_t len = bb->used;
+    KeelObjByteBuf *buf = bb->buf;
+    /* Drop the buffer edge before any allocation may trigger GC, so a frozen
+     * ByteBuilder still sitting in the stack arena never promotes a dead buf. */
+    bb->buf = NULL;
+    bb->used = 0;
+    bool was_scratch = (buf != NULL && buf == rt->bb_scratch);
+    const uint8_t *ptr = (buf && len > 0) ? buf->data : (const uint8_t *)"";
+
+    if (keel_utf8_is_valid(ptr, len)) {
+        if (unwrap) {
+            if (len <= (SIZE_MAX - sizeof(KeelObjString) - 8u)) {
+                size_t ssz = (sizeof(KeelObjString) + len + 1u + 7u) & ~(size_t)7u;
+                uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+                uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+                if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= ssz) {
+                    uint8_t *cur = rt->hdr.nursery_cur;
+                    rt->hdr.nursery_cur = cur + ssz;
+                    KeelObjString *str = (KeelObjString *)cur;
+                    str->hdr.kind = KEEL_OBJ_STRING;
+                    str->hdr.flags = 0;
+                    str->hdr.reserved = 0;
+                    str->hdr.reserved2 = 0;
+                    str->hdr.obj_size = ssz;
+                    str->hdr.gc_next = NULL;
+                    str->len = len;
+                    if (len > 0) memcpy(str->data, ptr, len);
+                    str->data[len] = '\0';
+                    if (was_scratch) bb_scratch_release_after_freeze(rt, bb);
+                    frame->hdr.slots[builder_slot] = keel_val_unit();
+                    frame->hdr.slots[dst] = keel_val_obj(&str->hdr);
+                    return KEEL_OK;
+                }
+            }
+        } else {
+            const size_t rsz = (sizeof(KeelObjVariant) + sizeof(KeelVal) + 7u) & ~(size_t)7u;
+            if (len <= (SIZE_MAX - sizeof(KeelObjString) - 8u - rsz)) {
+                size_t ssz = (sizeof(KeelObjString) + len + 1u + 7u) & ~(size_t)7u;
+                uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+                uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+                if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= ssz + rsz) {
+                    uint8_t *cur = rt->hdr.nursery_cur;
+                    rt->hdr.nursery_cur = cur + ssz + rsz;
+                    KeelObjString *str = (KeelObjString *)cur;
+                    str->hdr.kind = KEEL_OBJ_STRING;
+                    str->hdr.flags = 0;
+                    str->hdr.reserved = 0;
+                    str->hdr.reserved2 = 0;
+                    str->hdr.obj_size = ssz;
+                    str->hdr.gc_next = NULL;
+                    str->len = len;
+                    if (len > 0) memcpy(str->data, ptr, len);
+                    str->data[len] = '\0';
+                    KeelObjVariant *res = (KeelObjVariant *)(cur + ssz);
+                    res->hdr.kind = KEEL_OBJ_VARIANT;
+                    res->hdr.flags = 0;
+                    res->hdr.reserved = 0;
+                    res->hdr.reserved2 = 0;
+                    res->hdr.obj_size = rsz;
+                    res->hdr.gc_next = NULL;
+                    res->owner = "Result";
+                    res->tag = "Ok";
+                    res->len = 1;
+                    res->items[0] = keel_val_obj(&str->hdr);
+                    if (was_scratch) bb_scratch_release_after_freeze(rt, bb);
+                    frame->hdr.slots[builder_slot] = keel_val_unit();
+                    frame->hdr.slots[dst] = keel_val_obj(&res->hdr);
+                    return KEEL_OK;
+                }
+            }
+        }
+        size_t mark = rt->temp_root_count;
+        size_t r_buf = 0;
+        if (!was_scratch && buf != NULL && len > 0) {
+            r_buf = keel_gc_root_push(rt, keel_val_obj(&buf->hdr));
+        }
+        KeelObjString *str = keel_alloc_string(rt, NULL, len);
+        if (len > 0) {
+            if (was_scratch) {
+                memcpy(str->data, rt->bb_scratch->data, len);
+            } else {
+                buf = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[r_buf]);
+                memcpy(str->data, buf->data, len);
+            }
+        }
+        str->data[len] = '\0';
+        keel_gc_root_pop(rt, mark);
+        if (was_scratch) bb_scratch_release_after_freeze(rt, bb);
+        frame->hdr.slots[builder_slot] = keel_val_unit();
+        if (unwrap) {
+            frame->hdr.slots[dst] = keel_val_obj(&str->hdr);
+        } else {
+            KeelVal *out = &frame->hdr.slots[dst];
+            *out = keel_ops_box_slot(rt, out, "Result", "Ok", keel_val_obj(&str->hdr));
+        }
+        return KEEL_OK;
+    }
+
+    if (was_scratch) bb_scratch_release_after_freeze(rt, bb);
+    frame->hdr.slots[builder_slot] = keel_val_unit();
+    if (unwrap) {
+        return keel_raise_panic(rt, frame, "invalid UTF-8", span_id);
+    }
+    KeelObjString *err_msg = keel_alloc_string(rt, "invalid UTF-8", 13);
+    KeelVal *out = &frame->hdr.slots[dst];
+    *out = keel_ops_box_slot(rt, out, "Result", "Err", keel_val_obj(&err_msg->hdr));
+    return KEEL_OK;
+}
+
 int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                        const int32_t *args, int32_t argc, int32_t span_id) {
     /* Hot-path fast dispatch for tight byte/string loops */
+    if (op[0] == 'f' && argc == 1) {
+        if (strcmp(op, "freeze_to_string_unwrap") == 0) {
+            return str_op_freeze_to_string(rt, frame, dst, args[0], true, span_id);
+        }
+        if (strcmp(op, "freeze_to_string") == 0) {
+            return str_op_freeze_to_string(rt, frame, dst, args[0], false, span_id);
+        }
+    }
     if (op[0] == 'b' && argc == 2 && strcmp(op, "byte_at") == 0) {
         KeelObjByteBuf *buf = NULL;
         size_t start = 0, len = 0;
