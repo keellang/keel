@@ -1,0 +1,450 @@
+package std version "1.4.0"
+module codec
+
+// Pure Keel binary & text codecs:
+// - Hex encoding/decoding (strict lowercase/uppercase)
+// - RFC 4648 Base64 & Base64URL (strict canonical padding & zero trailing bits)
+// - Bounds-checked little-endian & big-endian u16/u32/u64 binary readers/writers
+// - Unsigned LEB128 varints (uvarint) & ZigZag signed LEB128 varints (svarint)
+
+// ============================================================================
+// Hex Encoding / Decoding
+// ============================================================================
+
+fn hex_nibble_lower(n: Int) -> Int / {} {
+  if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn hex_nibble_upper(n: Int) -> Int / {} {
+  if n < 10 { 48 + n } else { 55 + n }
+}
+
+fn hex_decode_char(c: Int) -> Int / {} {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  -1
+}
+
+fn hex_encode_impl(data: Bytes, upper: Bool) -> String / {} {
+  if data.len == 0 {
+    return ""
+  }
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < data.len {
+      let v = data.byte_at(i)
+      let hi = (v >>> 4) & 0x0f
+      let lo = v & 0x0f
+      if upper {
+        b.push_byte(hex_nibble_upper(hi))
+        b.push_byte(hex_nibble_upper(lo))
+      } else {
+        b.push_byte(hex_nibble_lower(hi))
+        b.push_byte(hex_nibble_lower(lo))
+      }
+      i = i + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+}
+
+pub fn hex_encode(data: Bytes) -> String / {} = hex_encode_impl(data, false)
+
+pub fn hex_encode_upper(data: Bytes) -> String / {} = hex_encode_impl(data, true)
+
+pub fn hex_decode(s: String) -> Result[Bytes, String] / {} {
+  let raw = s.bytes()
+  if raw.len % 2 != 0 {
+    return .Err("hex string must have even length, got ${raw.len}")
+  }
+  if raw.len == 0 {
+    return .Ok(Bytes.empty())
+  }
+  let mut err_msg: Option[String] = .None
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let hi = hex_decode_char(raw.byte_at(i))
+      if hi < 0 {
+        err_msg = .Some("invalid hex character at byte offset ${i}")
+        return unit
+      }
+      let lo = hex_decode_char(raw.byte_at(i + 1))
+      if lo < 0 {
+        err_msg = .Some("invalid hex character at byte offset ${i + 1}")
+        return unit
+      }
+      b.push_byte((hi << 4) | lo)
+      i = i + 2
+    }
+  }
+  match err_msg {
+    .Some(msg) => .Err(msg),
+    .None => .Ok(out)
+  }
+}
+
+// ============================================================================
+// Base64 & Base64URL (RFC 4648 strict canonical)
+// ============================================================================
+
+fn b64_encode_sextet(v: Int, url_safe: Bool) -> Int / {} {
+  if v < 26 { return 65 + v }
+  if v < 52 { return 97 + (v - 26) }
+  if v < 62 { return 48 + (v - 52) }
+  if v == 62 { return if url_safe { 45 } else { 43 } }
+  if url_safe { 95 } else { 47 }
+}
+
+fn b64_decode_char(c: Int, url_safe: Bool) -> Int / {} {
+  if c >= 65 && c <= 90 { return c - 65 }
+  if c >= 97 && c <= 122 { return c - 71 }
+  if c >= 48 && c <= 57 { return c + 4 }
+  if url_safe {
+    if c == 45 { return 62 }
+    if c == 95 { return 63 }
+  } else {
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+  }
+  -1
+}
+
+fn b64_encode_impl(data: Bytes, url_safe: Bool, pad: Bool) -> String / {} {
+  let n = data.len
+  if n == 0 {
+    return ""
+  }
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i + 3 <= n {
+      let b0 = data.byte_at(i)
+      let b1 = data.byte_at(i + 1)
+      let b2 = data.byte_at(i + 2)
+      b.push_byte(b64_encode_sextet(b0 >>> 2, url_safe))
+      b.push_byte(b64_encode_sextet(((b0 & 0x03) << 4) | (b1 >>> 4), url_safe))
+      b.push_byte(b64_encode_sextet(((b1 & 0x0f) << 2) | (b2 >>> 6), url_safe))
+      b.push_byte(b64_encode_sextet(b2 & 0x3f, url_safe))
+      i = i + 3
+    }
+    let rem = n - i
+    if rem == 1 {
+      let b0 = data.byte_at(i)
+      b.push_byte(b64_encode_sextet(b0 >>> 2, url_safe))
+      b.push_byte(b64_encode_sextet((b0 & 0x03) << 4, url_safe))
+      if pad {
+        b.push_byte(61)
+        b.push_byte(61)
+      }
+    } else if rem == 2 {
+      let b0 = data.byte_at(i)
+      let b1 = data.byte_at(i + 1)
+      b.push_byte(b64_encode_sextet(b0 >>> 2, url_safe))
+      b.push_byte(b64_encode_sextet(((b0 & 0x03) << 4) | (b1 >>> 4), url_safe))
+      b.push_byte(b64_encode_sextet((b1 & 0x0f) << 2, url_safe))
+      if pad {
+        b.push_byte(61)
+      }
+    }
+  }
+  match out.to_string() {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+}
+
+fn b64_decode_impl(s: String, url_safe: Bool, require_pad: Bool) -> Result[Bytes, String] / {} {
+  let raw = s.bytes()
+  let n = raw.len
+  if n == 0 {
+    return .Ok(Bytes.empty())
+  }
+  let mut pad_count = 0
+  if raw.byte_at(n - 1) == 61 {
+    pad_count = 1
+    if n >= 2 && raw.byte_at(n - 2) == 61 {
+      pad_count = 2
+    }
+  }
+  if require_pad {
+    if n % 4 != 0 {
+      return .Err("base64 input length must be a multiple of 4, got ${n}")
+    }
+  } else {
+    if pad_count > 0 && n % 4 != 0 {
+      return .Err("padded base64url input length must be a multiple of 4, got ${n}")
+    }
+    if n % 4 == 1 {
+      return .Err("invalid base64url length ${n} (mod 4 == 1)")
+    }
+  }
+  let data_len = n - pad_count
+  let full_end = (data_len / 4) * 4
+  let rem = data_len - full_end
+  if rem == 1 {
+    return .Err("invalid base64 padding")
+  }
+  if pad_count == 2 && rem != 2 {
+    return .Err("invalid base64 padding")
+  }
+  if pad_count == 1 && rem != 3 {
+    return .Err("invalid base64 padding")
+  }
+  let mut err_msg: Option[String] = .None
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < full_end {
+      let v0 = b64_decode_char(raw.byte_at(i), url_safe)
+      let v1 = b64_decode_char(raw.byte_at(i + 1), url_safe)
+      let v2 = b64_decode_char(raw.byte_at(i + 2), url_safe)
+      let v3 = b64_decode_char(raw.byte_at(i + 3), url_safe)
+      if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+        err_msg = .Some("invalid base64 character in quantum at offset ${i}")
+        return unit
+      }
+      b.push_byte((v0 << 2) | (v1 >>> 4))
+      b.push_byte(((v1 & 0x0f) << 4) | (v2 >>> 2))
+      b.push_byte(((v2 & 0x03) << 6) | v3)
+      i = i + 4
+    }
+    if rem == 2 {
+      let v0 = b64_decode_char(raw.byte_at(full_end), url_safe)
+      let v1 = b64_decode_char(raw.byte_at(full_end + 1), url_safe)
+      if v0 < 0 || v1 < 0 {
+        err_msg = .Some("invalid base64 character at final quantum")
+        return unit
+      }
+      if (v1 & 0x0f) != 0 {
+        err_msg = .Some("non-zero trailing unused bits in base64")
+        return unit
+      }
+      b.push_byte((v0 << 2) | (v1 >>> 4))
+    } else if rem == 3 {
+      let v0 = b64_decode_char(raw.byte_at(full_end), url_safe)
+      let v1 = b64_decode_char(raw.byte_at(full_end + 1), url_safe)
+      let v2 = b64_decode_char(raw.byte_at(full_end + 2), url_safe)
+      if v0 < 0 || v1 < 0 || v2 < 0 {
+        err_msg = .Some("invalid base64 character at final quantum")
+        return unit
+      }
+      if (v2 & 0x03) != 0 {
+        err_msg = .Some("non-zero trailing unused bits in base64")
+        return unit
+      }
+      b.push_byte((v0 << 2) | (v1 >>> 4))
+      b.push_byte(((v1 & 0x0f) << 4) | (v2 >>> 2))
+    }
+  }
+  match err_msg {
+    .Some(msg) => .Err(msg),
+    .None => .Ok(out)
+  }
+}
+
+pub fn base64_encode(data: Bytes) -> String / {} = b64_encode_impl(data, false, true)
+
+pub fn base64_decode(s: String) -> Result[Bytes, String] / {} = b64_decode_impl(s, false, true)
+
+pub fn base64url_encode(data: Bytes) -> String / {} = b64_encode_impl(data, true, true)
+
+pub fn base64url_encode_nopad(data: Bytes) -> String / {} = b64_encode_impl(data, true, false)
+
+pub fn base64url_decode(s: String) -> Result[Bytes, String] / {} = b64_decode_impl(s, true, false)
+
+// ============================================================================
+// Binary Endian Readers & Writers (u16 / u32 / u64, LE & BE)
+// ============================================================================
+
+fn check_read_bounds(data: Bytes, off: Int, width: Int) -> Result[Unit, String] / {} {
+  if off < 0 || off > data.len - width {
+    return .Err("binary read out of bounds: offset ${off}, width ${width}, len ${data.len}")
+  }
+  .Ok(unit)
+}
+
+pub fn read_u16_le(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 2)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  .Ok(b0 | (b1 << 8))
+}
+
+pub fn read_u16_be(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 2)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  .Ok((b0 << 8) | b1)
+}
+
+pub fn read_u32_le(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 4)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  let b2 = data.byte_at(off + 2)
+  let b3 = data.byte_at(off + 3)
+  .Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+pub fn read_u32_be(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 4)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  let b2 = data.byte_at(off + 2)
+  let b3 = data.byte_at(off + 3)
+  .Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+pub fn read_u64_le(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 8)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  let b2 = data.byte_at(off + 2)
+  let b3 = data.byte_at(off + 3)
+  let b4 = data.byte_at(off + 4)
+  let b5 = data.byte_at(off + 5)
+  let b6 = data.byte_at(off + 6)
+  let b7 = data.byte_at(off + 7)
+  .Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56))
+}
+
+pub fn read_u64_be(data: Bytes, off: Int) -> Result[Int, String] / {} {
+  check_read_bounds(data, off, 8)?
+  let b0 = data.byte_at(off)
+  let b1 = data.byte_at(off + 1)
+  let b2 = data.byte_at(off + 2)
+  let b3 = data.byte_at(off + 3)
+  let b4 = data.byte_at(off + 4)
+  let b5 = data.byte_at(off + 5)
+  let b6 = data.byte_at(off + 6)
+  let b7 = data.byte_at(off + 7)
+  .Ok((b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7)
+}
+
+pub fn write_u16_le(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte(v & 0xff)
+  out.push_byte((v >>> 8) & 0xff)
+}
+
+pub fn write_u16_be(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte((v >>> 8) & 0xff)
+  out.push_byte(v & 0xff)
+}
+
+pub fn write_u32_le(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte(v & 0xff)
+  out.push_byte((v >>> 8) & 0xff)
+  out.push_byte((v >>> 16) & 0xff)
+  out.push_byte((v >>> 24) & 0xff)
+}
+
+pub fn write_u32_be(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte((v >>> 24) & 0xff)
+  out.push_byte((v >>> 16) & 0xff)
+  out.push_byte((v >>> 8) & 0xff)
+  out.push_byte(v & 0xff)
+}
+
+pub fn write_u64_le(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte(v & 0xff)
+  out.push_byte((v >>> 8) & 0xff)
+  out.push_byte((v >>> 16) & 0xff)
+  out.push_byte((v >>> 24) & 0xff)
+  out.push_byte((v >>> 32) & 0xff)
+  out.push_byte((v >>> 40) & 0xff)
+  out.push_byte((v >>> 48) & 0xff)
+  out.push_byte((v >>> 56) & 0xff)
+}
+
+pub fn write_u64_be(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  out.push_byte((v >>> 56) & 0xff)
+  out.push_byte((v >>> 48) & 0xff)
+  out.push_byte((v >>> 40) & 0xff)
+  out.push_byte((v >>> 32) & 0xff)
+  out.push_byte((v >>> 24) & 0xff)
+  out.push_byte((v >>> 16) & 0xff)
+  out.push_byte((v >>> 8) & 0xff)
+  out.push_byte(v & 0xff)
+}
+
+// ============================================================================
+// Varint (LEB128 Unsigned + ZigZag Signed)
+// ============================================================================
+
+fn encode_raw_u64_leb128(out: scoped mut Bytes, bits: Int) -> Unit / {} {
+  let mut u = bits
+  while (u >>> 7) != 0 {
+    out.push_byte((u & 0x7f) | 0x80)
+    u = u >>> 7
+  }
+  out.push_byte(u & 0x7f)
+}
+
+fn decode_raw_u64_leb128(data: Bytes, off: Int) -> Result[(Int, Int), String] / {} {
+  if off < 0 || off >= data.len {
+    return .Err("varint read out of bounds: offset ${off}, len ${data.len}")
+  }
+  let mut i = off
+  let mut shift = 0
+  let mut acc = 0
+  while i < data.len {
+    let b = data.byte_at(i)
+    i = i + 1
+    if shift == 63 {
+      if b > 1 {
+        return .Err("varint overflow: 10th byte exceeds 64-bit unsigned range")
+      }
+      return .Ok((acc | (b << 63), i))
+    }
+    acc = acc | ((b & 0x7f) << shift)
+    if (b & 0x80) == 0 {
+      return .Ok((acc, i))
+    }
+    shift = shift + 7
+  }
+  .Err("truncated varint at end of buffer")
+}
+
+pub fn encode_uvarint(out: scoped mut Bytes, v: Int) -> Result[Unit, String] / {} {
+  if v < 0 {
+    return .Err("uvarint cannot encode negative value: ${v}")
+  }
+  encode_raw_u64_leb128(out, v)
+  .Ok(unit)
+}
+
+pub fn decode_uvarint(data: Bytes, off: Int) -> Result[(Int, Int), String] / {} {
+  if off < 0 || off >= data.len {
+    return .Err("uvarint read out of bounds: offset ${off}, len ${data.len}")
+  }
+  let mut i = off
+  let mut shift = 0
+  let mut acc = 0
+  while i < data.len {
+    let b = data.byte_at(i)
+    i = i + 1
+    if shift >= 63 {
+      return .Err("uvarint overflow: exceeds signed 63-bit non-negative Int range")
+    }
+    acc = acc | ((b & 0x7f) << shift)
+    if (b & 0x80) == 0 {
+      return .Ok((acc, i))
+    }
+    shift = shift + 7
+  }
+  .Err("truncated uvarint at end of buffer")
+}
+
+pub fn encode_svarint(out: scoped mut Bytes, v: Int) -> Unit / {} {
+  let zigzag = (v << 1) ^ (v >> 63)
+  encode_raw_u64_leb128(out, zigzag)
+}
+
+pub fn decode_svarint(data: Bytes, off: Int) -> Result[(Int, Int), String] / {} {
+  let (u, next_off) = decode_raw_u64_leb128(data, off)?
+  let v = (u >>> 1) ^ -(u & 1)
+  .Ok((v, next_off))
+}
