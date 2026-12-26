@@ -653,7 +653,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target/bootstrap" / ("keel" + EXE))
     parser.add_argument("--require-no-ocaml", action="store_true")
     parser.add_argument("--archive-commit", help="Expected provenance archive_commit SHA")
-    parser.add_argument("--stage1-opt", choices=["-O0", "-O1"], default="-O0",
+    parser.add_argument("--stage1-opt", choices=["-O0", "-O1"], default="-O1",
                         help="Clang optimization level for Stage 1 seed compiler (Stage 2 remains -O1)")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--skip-stage3", action="store_true")

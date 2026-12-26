@@ -17,7 +17,10 @@ const HOST_PATH = path.join(__dirname, "keel_wasm_host.mjs");
 
 // Load Runtime/newCollection/FAST_DEOPT_SENTINEL without expanding keel_wasm_host.mjs's public ESM exports.
 async function loadHostInternals() {
-  const src = fs.readFileSync(HOST_PATH, "utf8");
+  const wasmHostUrl = pathToFileURL(path.join(__dirname, "wasm_host")).href;
+  const src = fs
+    .readFileSync(HOST_PATH, "utf8")
+    .replaceAll('from "./wasm_host/', `from "${wasmHostUrl}/`);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "keel-ml-slab-"));
   const modPath = path.join(tmpDir, "host_internal.mjs");
   const wrapped =

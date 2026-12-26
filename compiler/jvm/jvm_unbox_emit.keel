@@ -1,0 +1,913 @@
+package keel_compiler version "1.4.0"
+module jvm.jvm_unbox_emit
+
+import module ir.ir
+import module jvm.jvm_cp as cp
+import module jvm.jvm_class as jc
+import module jvm.jvm_unbox_ops as uops
+import module jvm.jvm_unbox_simd as usimd
+import module jvm.jvm_unbox_opt as uopt
+import module jvm.jvm_w5_opt as w5
+
+// Single-instruction emitter and IR pre-pass for direct unboxed JVM bytecode.
+
+const rt_cls: String = "KeelRt"
+const obj_desc: String = "Ljava/lang/Object;"
+const str_desc: String = "Ljava/lang/String;"
+const obj_arr_desc: String = "[Ljava/lang/Object;"
+
+pub fn prepare_func_ir(
+  f: ir.Func,
+  fi: Int,
+  fn_ids: Map[String, Int],
+  inline_funcs: Map[Int, ir.Func],
+  const_lits: Map[String, uops.ScalarConst]
+) -> ir.Func / Mut {
+  let simd_f = usimd.scalarize_simd_func(f, const_lits)
+  let opt_f0 = uopt.fuse_option_get_pop(simd_f)
+  uops.optimize_func_for_unbox(opt_f0, fi, fn_ids, inline_funcs, const_lits)
+}
+
+pub record InstrEmitEnv(
+  ctx: uops.EmitCtx,
+  c: jc.Code,
+  p: cp.Pool,
+  fn_id: Int,
+  fn_ids: Map[String, Int],
+  slot_tys: Map[Int, ir.IrTy],
+  inline_lits: Map[Int, uops.ScalarConst],
+  safe_step_ops: Map[Int, Int],
+  local_mut_lists: Map[Int, ir.IrTy],
+  promo_cells: Map[Int, ir.IrTy],
+  pinned_ssas: Map[Int, Bool],
+  use_counts: Map[Int, Int],
+  stack_carry: Map[Int, Bool],
+  ctu: w5.ConstTblUse,
+  hoisted: w5.HoistedListSlots,
+  loc_m: Map[Int, Int],
+  ty_m: Map[Int, uops.JvmTy],
+  lg: uops.LabelGen,
+  flocs: List[jc.VerifTy],
+  wide: Bool,
+  direct_io_mux_off: Int,
+  mux_j_slot: Int,
+  eligible: Map[Int, String],
+  descs: Map[Int, String],
+  param_tys: Map[Int, List[uops.JvmTy]],
+  ret_tys: Map[Int, uops.JvmTy],
+  const_lits: Map[String, uops.ScalarConst],
+  const_ids: Map[String, Int],
+  schema_fields: Map[String, Map[String, Int]],
+  schema_kinds: Map[String, Int],
+  schema_ids: Map[String, Int],
+  mux_funcs: Map[Int, uops.MuxPlan]
+)
+
+pub fn emit_unbox_instr(
+  env: InstrEmitEnv,
+  ins: ir.Instr,
+  span_id: Int,
+  is_used: Bool,
+  is_promo_def: Bool,
+  is_carried: Bool,
+  cached_mux_vals_in: List[Int],
+  max_edge_in: Int
+) -> Result[(List[Int], Int), String] / Mut {
+  let mut cached_mux_vals = cached_mux_vals_in
+  let mut me = max_edge_in
+          let mut void_done = false
+
+          match ins.op {
+            .Lit(.LUnit) => jc.getstatic(env.c, env.p, rt_cls, "UNIT", obj_desc),
+            .Lit(.LBool(bv)) => jc.push_int(env.c, env.p, if bv { 1 } else { 0 }),
+            .Lit(.LInt(nv)) => jc.push_long(env.c, env.p, nv),
+            .Lit(.LFloat(bits)) => jc.push_double(env.c, env.p, bits),
+            .Lit(.LRune(cp_v)) => jc.push_int(env.c, env.p, cp_v),
+            .Lit(.LString(sv)) => uops.push_string_literal(env.c, env.p, sv),
+            .Lit(.LBytes(bs)) => uops.push_bytes_literal(env.c, env.p, bs),
+            .ConstGet(cname) => match env.const_lits.get(cname) {
+              .Some(sc) => uops.push_scalar_const(env.c, env.p, sc),
+              .None => {
+                jc.aload(env.c, 0)
+                match env.const_ids.get(cname) {
+                  .Some(cid) => {
+                    jc.push_int(env.c, env.p, cid)
+                    jc.invoke_static(env.c, env.p, rt_cls, "constGetIdx", "(L${rt_cls};I)${obj_desc}")
+                  },
+                  .None => {
+                    uops.push_string_literal(env.c, env.p, cname)
+                    jc.push_int(env.c, env.p, span_id)
+                    jc.invoke_static(env.c, env.p, rt_cls, "constGetSync", "(L${rt_cls};${str_desc}I)${obj_desc}")
+                  }
+                }
+                uops.unbox_to(env.c, env.p, ins.ty)
+              }
+            },
+            .Unary(op) => {
+              let a0 = ins.args[0]
+              let at0 = match env.slot_tys.get(a0) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              match (op, at0) {
+                ("!", .TBool) => {
+                  uops.load_val(env.ctx, a0)
+                  jc.op(env.c, 4)
+                  jc.op(env.c, 130)
+                },
+                ("~", .TInt) => {
+                  uops.load_val(env.ctx, a0)
+                  jc.push_long(env.c, env.p, -1)
+                  jc.op(env.c, 131)
+                },
+                ("-", .TInt) => {
+                  uops.load_val(env.ctx, a0)
+                  jc.push_int(env.c, env.p, span_id)
+                  jc.invoke_static(env.c, env.p, rt_cls, "negI64", "(JI)J")
+                },
+                ("-", .TFloat) => {
+                  uops.load_val(env.ctx, a0)
+                  jc.op(env.c, 119)
+                },
+                _ => {
+                  jc.push_int(env.c, env.p, span_id)
+                  uops.push_string_literal(env.c, env.p, op)
+                  uops.load_val_boxed(env.ctx, a0)
+                  jc.invoke_static(env.c, env.p, rt_cls, "unary", "(I${str_desc}${obj_desc})${obj_desc}")
+                  uops.unbox_to(env.c, env.p, ins.ty)
+                }
+              }
+            },
+            .Binary(op) => {
+              let a0 = ins.args[0]
+              let a1 = ins.args[1]
+              let at0 = match env.slot_tys.get(a0) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              match at0 {
+                .TInt => {
+                  if op == "+" {
+                    match env.safe_step_ops.get(ins.dst) {
+                      .Some(1) => { uops.load_val(env.ctx, a0); jc.op(env.c, 10); jc.op(env.c, 97) }, // lconst_1; ladd
+                      _ => match env.inline_lits.get(a1) {
+                        .Some(.SCInt(k)) if k >= 0 && k <= 2147483647 => {
+                          uops.load_val(env.ctx, a0)
+                          jc.push_int(env.c, env.p, k)
+                          jc.push_int(env.c, env.p, span_id)
+                          jc.invoke_static(env.c, env.p, rt_cls, "addPosI64", "(JII)J")
+                        },
+                        _ => {
+                          uops.load_comm_pair(env.ctx, a0, a1)
+                          jc.push_int(env.c, env.p, span_id)
+                          jc.invoke_static(env.c, env.p, rt_cls, "addI64", "(JJI)J")
+                        }
+                      }
+                    }
+                  } else if op == "-" {
+                    match env.safe_step_ops.get(ins.dst) {
+                      .Some(2) => { uops.load_val(env.ctx, a0); jc.op(env.c, 10); jc.op(env.c, 101) }, // lconst_1; lsub
+                      _ => {
+                        uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id)
+                        jc.invoke_static(env.c, env.p, rt_cls, "subI64", "(JJI)J")
+                      }
+                    }
+                  } else if op == "*" {
+                    uops.load_comm_pair(env.ctx, a0, a1)
+                    jc.push_int(env.c, env.p, span_id)
+                    jc.invoke_static(env.c, env.p, rt_cls, "mulI64", "(JJI)J")
+                  } else if op == "/" {
+                    match env.inline_lits.get(a1) {
+                      .Some(.SCInt(k)) if k != 0 && k != -1 => {
+                        uops.load_val(env.ctx, a0); jc.push_long(env.c, env.p, k); jc.op(env.c, 109) // ldiv
+                      },
+                      _ => {
+                        uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id)
+                        jc.invoke_static(env.c, env.p, rt_cls, "divI64", "(JJI)J")
+                      }
+                    }
+                  } else if op == "%" {
+                    match env.inline_lits.get(a1) {
+                      .Some(.SCInt(k)) if k != 0 => {
+                        uops.load_val(env.ctx, a0); jc.push_long(env.c, env.p, k); jc.op(env.c, 113) // lrem
+                      },
+                      _ => {
+                        uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id)
+                        jc.invoke_static(env.c, env.p, rt_cls, "remI64", "(JJI)J")
+                      }
+                    }
+                  } else if op == "&" {
+                    uops.load_comm_pair(env.ctx, a0, a1); jc.op(env.c, 127)
+                  } else if op == "|" {
+                    uops.load_comm_pair(env.ctx, a0, a1); jc.op(env.c, 129)
+                  } else if op == "^" {
+                    uops.load_comm_pair(env.ctx, a0, a1); jc.op(env.c, 131)
+                  } else if op == "<<" {
+                    uops.load_val(env.ctx, a0)
+                    match env.inline_lits.get(a1) {
+                      .Some(.SCInt(k)) if k >= 0 && k <= 63 => { jc.push_int(env.c, env.p, k); jc.op(env.c, 121) },
+                      _ => { uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id); jc.invoke_static(env.c, env.p, rt_cls, "shlI64", "(JJI)J") }
+                    }
+                  } else if op == ">>" {
+                    uops.load_val(env.ctx, a0)
+                    match env.inline_lits.get(a1) {
+                      .Some(.SCInt(k)) if k >= 0 && k <= 63 => { jc.push_int(env.c, env.p, k); jc.op(env.c, 123) },
+                      _ => { uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id); jc.invoke_static(env.c, env.p, rt_cls, "shrI64", "(JJI)J") }
+                    }
+                  } else if op == ">>>" {
+                    uops.load_val(env.ctx, a0)
+                    match env.inline_lits.get(a1) {
+                      .Some(.SCInt(k)) if k >= 0 && k <= 63 => { jc.push_int(env.c, env.p, k); jc.op(env.c, 125) },
+                      _ => { uops.load_val(env.ctx, a1); jc.push_int(env.c, env.p, span_id); jc.invoke_static(env.c, env.p, rt_cls, "ushrI64", "(JJI)J") }
+                    }
+                  } else if op == ".." || op == "..<" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.push_int(env.c, env.p, if op == ".." { 1 } else { 0 })
+                    jc.invoke_static(env.c, env.p, rt_cls, "makeRange", "(JJI)${obj_desc}")
+                  } else if op == "<" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else if op == "<=" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.op(env.c, 4); jc.op(env.c, 100); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else if op == ">" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.op(env.c, 116); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else if op == ">=" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.op(env.c, 2); jc.op(env.c, 130); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else if op == "==" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.op(env.c, 89); jc.op(env.c, 116); jc.op(env.c, 128); jc.op(env.c, 2); jc.op(env.c, 130); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else if op == "!=" {
+                    uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1)
+                    jc.op(env.c, 148); jc.op(env.c, 89); jc.op(env.c, 116); jc.op(env.c, 128); jc.push_int(env.c, env.p, 31); jc.op(env.c, 124)
+                  } else {
+                    jc.push_int(env.c, env.p, span_id)
+                    uops.push_string_literal(env.c, env.p, op)
+                    uops.load_val_boxed(env.ctx, a0)
+                    uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "binary", "(I${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                },
+                .TFloat => {
+                  if op == "+" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 99) }
+                  else if op == "-" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 103) }
+                  else if op == "*" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 107) }
+                  else if op == "/" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 111) }
+                  else if op == "<" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 152); uops.emit_cmp_bool(env.c, 155, env.lg, env.flocs, env.wide) }
+                  else if op == "<=" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 152); uops.emit_cmp_bool(env.c, 158, env.lg, env.flocs, env.wide) }
+                  else if op == ">" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 151); uops.emit_cmp_bool(env.c, 157, env.lg, env.flocs, env.wide) }
+                  else if op == ">=" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 151); uops.emit_cmp_bool(env.c, 156, env.lg, env.flocs, env.wide) }
+                  else if op == "==" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 151); uops.emit_cmp_bool(env.c, 153, env.lg, env.flocs, env.wide) }
+                  else if op == "!=" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); jc.op(env.c, 151); uops.emit_cmp_bool(env.c, 154, env.lg, env.flocs, env.wide) }
+                  else {
+                    jc.push_int(env.c, env.p, span_id)
+                    uops.push_string_literal(env.c, env.p, op)
+                    uops.load_val_boxed(env.ctx, a0)
+                    uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "binary", "(I${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                },
+                .TBool => {
+                  if op == "&&" { uops.load_comm_pair(env.ctx, a0, a1); jc.op(env.c, 126) }
+                  else if op == "||" { uops.load_comm_pair(env.ctx, a0, a1); jc.op(env.c, 128) }
+                  else if op == "==" { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); uops.emit_cmp_bool(env.c, 159, env.lg, env.flocs, env.wide) }
+                  else { uops.load_val(env.ctx, a0); uops.load_val(env.ctx, a1); uops.emit_cmp_bool(env.c, 160, env.lg, env.flocs, env.wide) }
+                },
+                .TRune => {
+                  uops.load_val(env.ctx, a0)
+                  uops.load_val(env.ctx, a1)
+                  if op == "<" { uops.emit_cmp_bool(env.c, 161, env.lg, env.flocs, env.wide) }
+                  else if op == "<=" { uops.emit_cmp_bool(env.c, 164, env.lg, env.flocs, env.wide) }
+                  else if op == ">" { uops.emit_cmp_bool(env.c, 163, env.lg, env.flocs, env.wide) }
+                  else if op == ">=" { uops.emit_cmp_bool(env.c, 162, env.lg, env.flocs, env.wide) }
+                  else if op == "==" { uops.emit_cmp_bool(env.c, 159, env.lg, env.flocs, env.wide) }
+                  else { uops.emit_cmp_bool(env.c, 160, env.lg, env.flocs, env.wide) }
+                },
+                .TString => {
+                  if op == "<" || op == "<=" || op == ">" || op == ">=" {
+                    uops.load_val(env.ctx, a0)
+                    uops.load_val(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "strCmp", "(${obj_desc}${obj_desc})I")
+                    let bop = if op == "<" { 155 } else if op == "<=" { 158 } else if op == ">" { 157 } else { 156 }
+                    uops.emit_cmp_bool(env.c, bop, env.lg, env.flocs, env.wide)
+                  } else if op == "==" || op == "!=" {
+                    jc.aload(env.c, 0); jc.iload(env.c, 1); jc.push_int(env.c, env.p, span_id)
+                    uops.load_val_boxed(env.ctx, a0); uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "eqSync", "(L${rt_cls};II${obj_desc}${obj_desc})I")
+                    if op == "!=" { jc.op(env.c, 4); jc.op(env.c, 130) }
+                  } else {
+                    jc.push_int(env.c, env.p, span_id)
+                    uops.push_string_literal(env.c, env.p, op)
+                    uops.load_val_boxed(env.ctx, a0); uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "binary", "(I${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                },
+                _ => {
+                  if op == "==" || op == "!=" {
+                    jc.aload(env.c, 0); jc.iload(env.c, 1); jc.push_int(env.c, env.p, span_id)
+                    uops.load_val_boxed(env.ctx, a0); uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "eqSync", "(L${rt_cls};II${obj_desc}${obj_desc})I")
+                    if op == "!=" { jc.op(env.c, 4); jc.op(env.c, 130) }
+                  } else {
+                    jc.push_int(env.c, env.p, span_id)
+                    uops.push_string_literal(env.c, env.p, op)
+                    uops.load_val_boxed(env.ctx, a0); uops.load_val_boxed(env.ctx, a1)
+                    jc.invoke_static(env.c, env.p, rt_cls, "binary", "(I${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                }
+              }
+            },
+            .IntOp(op) => {
+              if op == "__is_nonnull" {
+                uops.load_val(env.ctx, ins.args[0])
+                uops.emit_cmp_bool(env.c, 199, env.lg, env.flocs, env.wide)
+              } else if op == "__is_null" {
+                uops.load_val(env.ctx, ins.args[0])
+                uops.emit_cmp_bool(env.c, 198, env.lg, env.flocs, env.wide)
+              } else if !usimd.emit_simd_int_op(env.ctx, op, ins, span_id) {
+                uops.emit_int_op(env.ctx, op, ins, span_id)
+              }
+            },
+            .StringOp(op) => { void_done = uops.emit_string_op(env.ctx, op, ins, span_id, is_used) },
+            .SliceOp(op) => { void_done = uops.emit_slice_op(env.ctx, op, ins, span_id, is_used) },
+            .SimdOp(op) => {
+              jc.push_int(env.c, env.p, span_id)
+              uops.push_string_literal(env.c, env.p, op)
+              uops.push_boxed_args(env.ctx, ins.args)
+              jc.invoke_static(env.c, env.p, rt_cls, "simdOp", "(I${str_desc}${obj_arr_desc})${obj_desc}")
+              uops.unbox_to(env.c, env.p, ins.ty)
+            },
+            .TupleMake => {
+              if ins.args.len == 2 {
+                let t0 = match env.slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                let t1 = match env.slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                if t0 == ir.IrTy.TInt && t1 == ir.IrTy.TInt {
+                  uops.load_val(env.ctx, ins.args[0])
+                  uops.load_val(env.ctx, ins.args[1])
+                  jc.invoke_static(env.c, env.p, rt_cls, "tupleMakeJJ", "(JJ)${obj_desc}")
+                } else {
+                  uops.load_val_boxed(env.ctx, ins.args[0])
+                  uops.load_val_boxed(env.ctx, ins.args[1])
+                  jc.invoke_static(env.c, env.p, rt_cls, "tupleMake2", "(${obj_desc}${obj_desc})${obj_desc}")
+                }
+              } else {
+                uops.push_boxed_args(env.ctx, ins.args)
+                jc.invoke_static(env.c, env.p, rt_cls, "tupleMake", "(${obj_arr_desc})${obj_desc}")
+              }
+            },
+            .TupleGet(idx) => {
+              uops.load_val(env.ctx, ins.args[0])
+              jc.push_int(env.c, env.p, idx)
+              match ins.ty {
+                .TInt => jc.invoke_static(env.c, env.p, rt_cls, "tupleGetI64", "(${obj_desc}I)J"),
+                .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "tupleGetF64", "(${obj_desc}I)D"),
+                _ => {
+                  jc.invoke_static(env.c, env.p, rt_cls, "tupleGet", "(${obj_desc}I)${obj_desc}")
+                  uops.unbox_to(env.c, env.p, ins.ty)
+                }
+              }
+            },
+            .Construct(name) => {
+              jc.aload(env.c, 0)
+              match env.schema_ids.get(name) {
+                .Some(sid) => {
+                  jc.push_int(env.c, env.p, sid)
+                  if ins.args.len == 1 {
+                    uops.load_val_boxed(env.ctx, ins.args[0])
+                    jc.invoke_static(env.c, env.p, rt_cls, "constructIdx1", "(L${rt_cls};I${obj_desc})${obj_desc}")
+                  } else if ins.args.len == 2 {
+                    uops.load_val_boxed(env.ctx, ins.args[0])
+                    uops.load_val_boxed(env.ctx, ins.args[1])
+                    jc.invoke_static(env.c, env.p, rt_cls, "constructIdx2", "(L${rt_cls};I${obj_desc}${obj_desc})${obj_desc}")
+                  } else if ins.args.len == 3 {
+                    uops.load_val_boxed(env.ctx, ins.args[0])
+                    uops.load_val_boxed(env.ctx, ins.args[1])
+                    uops.load_val_boxed(env.ctx, ins.args[2])
+                    jc.invoke_static(env.c, env.p, rt_cls, "constructIdx3", "(L${rt_cls};I${obj_desc}${obj_desc}${obj_desc})${obj_desc}")
+                  } else {
+                    uops.push_boxed_args(env.ctx, ins.args)
+                    jc.invoke_static(env.c, env.p, rt_cls, "constructIdx", "(L${rt_cls};I${obj_arr_desc})${obj_desc}")
+                  }
+                },
+                .None => {
+                  uops.push_string_literal(env.c, env.p, name)
+                  uops.push_boxed_args(env.ctx, ins.args)
+                  jc.invoke_static(env.c, env.p, rt_cls, "construct", "(L${rt_cls};${str_desc}${obj_arr_desc})${obj_desc}")
+                }
+              }
+            },
+            .FieldGet(name) => {
+              let rslot = ins.args[0]
+              let rty = match env.slot_tys.get(rslot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              let idx_info: Option[(Int, Int)] = match rty {
+                .TNominal(sname, _) => match env.schema_fields.get(sname) {
+                  .Some(fm) => match fm.get(name) {
+                    .Some(fidx) => {
+                      let sk = match env.schema_kinds.get(sname) { .Some(k) => k, .None => -1 }
+                      .Some((fidx, sk))
+                    },
+                    .None => .None
+                  },
+                  .None => .None
+                },
+                _ => .None
+              }
+              match idx_info {
+                .Some((fidx, sk)) => {
+                  uops.load_val(env.ctx, rslot)
+                  jc.push_int(env.c, env.p, fidx)
+                  if sk == 0 {
+                    match ins.ty {
+                      .TInt => jc.invoke_static(env.c, env.p, rt_cls, "recordGetI64", "(${obj_desc}I)J"),
+                      .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "recordGetF64", "(${obj_desc}I)D"),
+                      _ => {
+                        jc.invoke_static(env.c, env.p, rt_cls, "recordGetObj", "(${obj_desc}I)${obj_desc}")
+                        uops.unbox_to(env.c, env.p, ins.ty)
+                      }
+                    }
+                  } else if sk == 1 {
+                    match ins.ty {
+                      .TInt => jc.invoke_static(env.c, env.p, rt_cls, "classGetI64", "(${obj_desc}I)J"),
+                      .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "classGetF64", "(${obj_desc}I)D"),
+                      _ => {
+                        jc.invoke_static(env.c, env.p, rt_cls, "classGetObj", "(${obj_desc}I)${obj_desc}")
+                        uops.unbox_to(env.c, env.p, ins.ty)
+                      }
+                    }
+                  } else {
+                    match ins.ty {
+                      .TInt => jc.invoke_static(env.c, env.p, rt_cls, "fieldGetIdxI64", "(${obj_desc}I)J"),
+                      .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "fieldGetIdxF64", "(${obj_desc}I)D"),
+                      _ => {
+                        jc.invoke_static(env.c, env.p, rt_cls, "fieldGetIdx", "(${obj_desc}I)${obj_desc}")
+                        uops.unbox_to(env.c, env.p, ins.ty)
+                      }
+                    }
+                  }
+                },
+                .None => {
+                  let is_len_col = name == "len" && match rty {
+                    .TList(_) => true, .TMutList(_) => true, .TBytes => true, .TScopedView(_, _) => true, _ => false
+                  }
+                  if is_len_col {
+                    if !w5.emit_const_tbl_len(env.ctx, env.ctu, rslot) && !w5.emit_hoisted_len(env.ctx, env.hoisted, rslot) {
+                      uops.load_val(env.ctx, rslot)
+                      match env.local_mut_lists.get(rslot) {
+                        .Some(et) => jc.invoke_static(env.c, env.p, rt_cls, if et == ir.IrTy.TInt { "klistI64Len" } else { "klistF64Len" }, "(${uopt.klist_desc})J"),
+                        .None => match rty {
+                          .TBytes => jc.invoke_static(env.c, env.p, rt_cls, "kbytesLenI64", "(${obj_desc})J"),
+                          .TList(_) => jc.invoke_static(env.c, env.p, rt_cls, "klistLenI64", "(${obj_desc})J"),
+                          .TMutList(_) => jc.invoke_static(env.c, env.p, rt_cls, "mutListLenI64", "(${obj_desc})J"),
+                          _ => jc.invoke_static(env.c, env.p, rt_cls, "colLenI64", "(${obj_desc})J")
+                        }
+                      }
+                    }
+                  } else {
+                    jc.push_int(env.c, env.p, span_id)
+                    uops.push_string_literal(env.c, env.p, name)
+                    uops.load_val_boxed(env.ctx, rslot)
+                    jc.invoke_static(env.c, env.p, rt_cls, "fieldGet", "(I${str_desc}${obj_desc})${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                }
+              }
+            },
+            .FieldSet(name) => {
+              let rslot = ins.args[0]
+              let vslot = ins.args[1]
+              let rty = match env.slot_tys.get(rslot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              let vty = match env.slot_tys.get(vslot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              let class_idx: Option[Int] = match rty {
+                .TNominal(sname, _) => match env.schema_kinds.get(sname) {
+                  .Some(1) => match env.schema_fields.get(sname) {
+                    .Some(fm) => fm.get(name),
+                    .None => .None
+                  },
+                  _ => .None
+                },
+                _ => .None
+              }
+              match class_idx {
+                .Some(fidx) => {
+                  uops.load_val(env.ctx, rslot)
+                  jc.push_int(env.c, env.p, fidx)
+                  match vty {
+                    .TInt => {
+                      uops.load_val(env.ctx, vslot)
+                      jc.invoke_static(env.c, env.p, rt_cls, "classSetI64", "(${obj_desc}IJ)V")
+                    },
+                    .TFloat => {
+                      uops.load_val(env.ctx, vslot)
+                      jc.invoke_static(env.c, env.p, rt_cls, "classSetF64", "(${obj_desc}ID)V")
+                    },
+                    _ => {
+                      uops.load_val_boxed(env.ctx, vslot)
+                      jc.invoke_static(env.c, env.p, rt_cls, "classSetObj", "(${obj_desc}I${obj_desc})V")
+                    }
+                  }
+                  if is_used { jc.getstatic(env.c, env.p, rt_cls, "UNIT", obj_desc) } else { void_done = true }
+                },
+                .None => {
+                  uops.push_string_literal(env.c, env.p, name)
+                  uops.load_val_boxed(env.ctx, rslot)
+                  uops.load_val_boxed(env.ctx, vslot)
+                  jc.invoke_static(env.c, env.p, rt_cls, "fieldSet", "(${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                }
+              }
+            },
+            .Copy(names) => {
+              uops.push_str_array(env.c, env.p, names)
+              uops.push_boxed_args(env.ctx, ins.args)
+              jc.invoke_static(env.c, env.p, rt_cls, "copyRecord", "([${str_desc}${obj_arr_desc})${obj_desc}")
+            },
+            .Variant(owner, tag) => {
+              if ins.args.len == 0 {
+                if owner == "Option" && tag == "None" {
+                  jc.getstatic(env.c, env.p, rt_cls, "OPT_NONE", "LKeelRt$KVariant;")
+                } else {
+                  uops.push_string_literal(env.c, env.p, owner)
+                  uops.push_string_literal(env.c, env.p, tag)
+                  uops.push_string_literal(env.c, env.p, "${owner}\u{0}${tag}")
+                  jc.invoke_static(env.c, env.p, rt_cls, "variant0Key", "(${str_desc}${str_desc}${str_desc})${obj_desc}")
+                }
+              } else {
+                uops.push_string_literal(env.c, env.p, owner)
+                uops.push_string_literal(env.c, env.p, tag)
+                if ins.args.len == 1 {
+                  let t0 = match env.slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                  match t0 {
+                    .TInt => {
+                      uops.load_val(env.ctx, ins.args[0])
+                      jc.invoke_static(env.c, env.p, rt_cls, "variant1I64", "(${str_desc}${str_desc}J)${obj_desc}")
+                    },
+                    .TFloat => {
+                      uops.load_val(env.ctx, ins.args[0])
+                      jc.invoke_static(env.c, env.p, rt_cls, "variant1F64", "(${str_desc}${str_desc}D)${obj_desc}")
+                    },
+                    _ => {
+                      uops.load_val_boxed(env.ctx, ins.args[0])
+                      jc.invoke_static(env.c, env.p, rt_cls, "variant1", "(${str_desc}${str_desc}${obj_desc})${obj_desc}")
+                    }
+                  }
+                } else if ins.args.len == 2 {
+                  uops.load_val_boxed(env.ctx, ins.args[0])
+                  uops.load_val_boxed(env.ctx, ins.args[1])
+                  jc.invoke_static(env.c, env.p, rt_cls, "variant2", "(${str_desc}${str_desc}${obj_desc}${obj_desc})${obj_desc}")
+                } else if ins.args.len == 3 {
+                  let t0 = match env.slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                  let t1 = match env.slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                  let t2 = match env.slot_tys.get(ins.args[2]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                  if !uops.is_scalar_ir_ty(t0) && !uops.is_scalar_ir_ty(t1) && t2 == ir.IrTy.TInt {
+                    uops.load_val(env.ctx, ins.args[0])
+                    uops.load_val(env.ctx, ins.args[1])
+                    uops.load_val(env.ctx, ins.args[2])
+                    jc.invoke_static(env.c, env.p, rt_cls, "variantOOJ", "(${str_desc}${str_desc}${obj_desc}${obj_desc}J)${obj_desc}")
+                  } else {
+                    uops.load_val_boxed(env.ctx, ins.args[0])
+                    uops.load_val_boxed(env.ctx, ins.args[1])
+                    uops.load_val_boxed(env.ctx, ins.args[2])
+                    jc.invoke_static(env.c, env.p, rt_cls, "variant3", "(${str_desc}${str_desc}${obj_desc}${obj_desc}${obj_desc})${obj_desc}")
+                  }
+                } else {
+                  uops.push_boxed_args(env.ctx, ins.args)
+                  jc.invoke_static(env.c, env.p, rt_cls, "variant", "(${str_desc}${str_desc}${obj_arr_desc})${obj_desc}")
+                }
+              }
+            },
+            .TagIs(tag) => {
+              uops.load_val(env.ctx, ins.args[0])
+              uops.push_string_literal(env.c, env.p, tag)
+              jc.invoke_static(env.c, env.p, rt_cls, "tagIsBool", "(${obj_desc}${str_desc})I")
+            },
+            .Payload(idx) => {
+              uops.load_val(env.ctx, ins.args[0])
+              jc.push_int(env.c, env.p, idx)
+              match ins.ty {
+                .TInt => jc.invoke_static(env.c, env.p, rt_cls, "payloadI64", "(${obj_desc}I)J"),
+                .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "payloadF64", "(${obj_desc}I)D"),
+                .TBool => jc.invoke_static(env.c, env.p, rt_cls, "payloadBool", "(${obj_desc}I)I"),
+                .TRune => jc.invoke_static(env.c, env.p, rt_cls, "payloadRune", "(${obj_desc}I)I"),
+                _ => jc.invoke_static(env.c, env.p, rt_cls, "payload", "(${obj_desc}I)${obj_desc}")
+              }
+            },
+            .ListMake => match ins.ty {
+              .TList(.TInt) => {
+                jc.push_int(env.c, env.p, ins.args.len)
+                jc.newarray_long(env.c)
+                let mut k = 0
+                while k < ins.args.len {
+                  jc.op(env.c, 89)
+                  jc.push_int(env.c, env.p, k)
+                  uops.load_val(env.ctx, ins.args[k])
+                  jc.op(env.c, 80)
+                  k = k + 1
+                }
+                jc.invoke_static(env.c, env.p, rt_cls, "listMakeI64", "([J)${obj_desc}")
+              },
+              .TList(.TFloat) => {
+                jc.push_int(env.c, env.p, ins.args.len)
+                jc.newarray_double(env.c)
+                let mut k = 0
+                while k < ins.args.len {
+                  jc.op(env.c, 89)
+                  jc.push_int(env.c, env.p, k)
+                  uops.load_val(env.ctx, ins.args[k])
+                  jc.op(env.c, 82)
+                  k = k + 1
+                }
+                jc.invoke_static(env.c, env.p, rt_cls, "listMakeF64", "([D)${obj_desc}")
+              },
+              _ => {
+                uops.push_boxed_args(env.ctx, ins.args)
+                jc.invoke_static(env.c, env.p, rt_cls, "listMake", "(${obj_arr_desc})${obj_desc}")
+              }
+            },
+            .Index => {
+              let rslot = ins.args[0]
+              let islot = ins.args[1]
+              let rty = match env.slot_tys.get(rslot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              let ity = match env.slot_tys.get(islot) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              match ity {
+                .TInt => if !w5.emit_const_tbl_index(env.ctx, env.ctu, ins, span_id, env.lg, env.flocs) && !w5.emit_hoisted_index(env.ctx, env.hoisted, rslot, islot, span_id, env.lg, env.flocs) {
+                  uops.load_val(env.ctx, rslot)
+                  let const_idx_opt: Option[Int] = match rty {
+                    .TList(_) => match env.inline_lits.get(islot) {
+                      .Some(.SCInt(k)) if k >= 0 && k <= 2147483647 => .Some(k),
+                      _ => .None
+                    },
+                    _ => .None
+                  }
+                  match const_idx_opt {
+                    .Some(kidx) if ins.ty != ir.IrTy.TFloat => {
+                      jc.push_int(env.c, env.p, kidx)
+                      jc.push_int(env.c, env.p, span_id)
+                      match ins.ty {
+                        .TInt => jc.invoke_static(env.c, env.p, rt_cls, "klistGetAtI64", "(${obj_desc}II)J"),
+                        _ => {
+                          jc.invoke_static(env.c, env.p, rt_cls, "klistGetAtObj", "(${obj_desc}II)${obj_desc}")
+                          uops.unbox_to(env.c, env.p, ins.ty)
+                        }
+                      }
+                    },
+                    _ => {
+                      uops.load_val(env.ctx, islot)
+                      jc.push_int(env.c, env.p, span_id)
+                      match rty {
+                        .TBytes => jc.invoke_static(env.c, env.p, rt_cls, "kbytesGetI64", "(${obj_desc}JI)J"),
+                        .TList(_) => match ins.ty {
+                          .TInt => jc.invoke_static(env.c, env.p, rt_cls, "klistGetI64", "(${obj_desc}JI)J"),
+                          .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "klistGetF64", "(${obj_desc}JI)D"),
+                          _ => {
+                            jc.invoke_static(env.c, env.p, rt_cls, "klistGetObj", "(${obj_desc}JI)${obj_desc}")
+                            uops.unbox_to(env.c, env.p, ins.ty)
+                          }
+                        },
+                        .TMutList(_) => match env.local_mut_lists.get(rslot) {
+                          .Some(.TInt) => jc.invoke_static(env.c, env.p, rt_cls, "klistI64Get", "(${uopt.klist_desc}JI)J"),
+                          .Some(.TFloat) => jc.invoke_static(env.c, env.p, rt_cls, "klistF64Get", "(${uopt.klist_desc}JI)D"),
+                          _ => match ins.ty {
+                            .TInt => jc.invoke_static(env.c, env.p, rt_cls, "mutListGetI64", "(${obj_desc}JI)J"),
+                            .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "mutListGetF64", "(${obj_desc}JI)D"),
+                            _ => {
+                              jc.invoke_static(env.c, env.p, rt_cls, "mutListGetObj", "(${obj_desc}JI)${obj_desc}")
+                              uops.unbox_to(env.c, env.p, ins.ty)
+                            }
+                          }
+                        },
+                        _ => match ins.ty {
+                          .TInt => jc.invoke_static(env.c, env.p, rt_cls, "listGetI64", "(${obj_desc}JI)J"),
+                          .TFloat => jc.invoke_static(env.c, env.p, rt_cls, "listGetF64", "(${obj_desc}JI)D"),
+                          _ => {
+                            jc.invoke_static(env.c, env.p, rt_cls, "listGetObj", "(${obj_desc}JI)${obj_desc}")
+                            uops.unbox_to(env.c, env.p, ins.ty)
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                _ => {
+                  jc.push_int(env.c, env.p, span_id)
+                  uops.load_val_boxed(env.ctx, rslot)
+                  uops.load_val_boxed(env.ctx, islot)
+                  jc.invoke_static(env.c, env.p, rt_cls, "index", "(I${obj_desc}${obj_desc})${obj_desc}")
+                  uops.unbox_to(env.c, env.p, ins.ty)
+                }
+              }
+            },
+            .CollectionNew => match env.local_mut_lists.get(ins.dst) {
+              .Some(.TInt) => {
+                jc.invoke_static(env.c, env.p, rt_cls, "localListNewI64", "()${uopt.klist_desc}")
+                w5.emit_hoisted_sync_after_new(env.ctx, env.hoisted, ins.dst)
+              },
+              .Some(.TFloat) => {
+                jc.invoke_static(env.c, env.p, rt_cls, "localListNewF64", "()${uopt.klist_desc}")
+                w5.emit_hoisted_sync_after_new(env.ctx, env.hoisted, ins.dst)
+              },
+              _ => {
+                jc.push_int(env.c, env.p, uops.collection_kind_unbox(ins.ty))
+                jc.invoke_static(env.c, env.p, rt_cls, "collectionNew", "(I)${obj_desc}")
+              }
+            },
+            .CollectionOp(op) => {
+              let lml_res: Option[Bool] = if ins.args.len >= 1 {
+                if op == "len" && w5.emit_const_tbl_len(env.ctx, env.ctu, ins.args[0]) { .Some(false) }
+                else {
+                  match w5.emit_hoisted_op(env.ctx, env.hoisted, op, ins, span_id, is_used, env.lg, env.flocs) {
+                    .Some(vdh) => .Some(vdh),
+                    .None => match env.local_mut_lists.get(ins.args[0]) {
+                      .Some(et) => uopt.emit_local_mut_list_op(env.ctx, op, ins, et, span_id, is_used),
+                      .None => .None
+                    }
+                  }
+                }
+              } else { .None }
+              void_done = match lml_res {
+                .Some(vd) => vd,
+                .None => match uopt.emit_opt_fusion_op(env.ctx, op, ins) {
+                  .Some(vd2) => vd2,
+                  .None => uops.emit_collection_or_builder_op(env.ctx, op, ins, span_id, is_used)
+                }
+              }
+            },
+            .BuilderNew => {
+              let bk = uops.builder_kind(ins.ty)
+              if ins.args.len == 0 && bk != 4 {
+                jc.push_int(env.c, env.p, bk)
+                jc.invoke_static(env.c, env.p, rt_cls, "builderNewSimple", "(I)${obj_desc}")
+              } else {
+                jc.push_int(env.c, env.p, bk)
+                uops.push_boxed_args(env.ctx, ins.args)
+                jc.invoke_static(env.c, env.p, rt_cls, "builderNew", "(I${obj_arr_desc})${obj_desc}")
+              }
+            },
+            .BuilderOp(op) => {
+              void_done = uops.emit_collection_or_builder_op(env.ctx, op, ins, span_id, is_used)
+            },
+            .BuilderFreeze => {
+              uops.load_val(env.ctx, ins.args[0])
+              jc.invoke_static(env.c, env.p, rt_cls, "builderFreeze", "(${obj_desc})${obj_desc}")
+            },
+            .SliceBorrow => {
+              jc.push_int(env.c, env.p, span_id)
+              uops.load_val_boxed(env.ctx, ins.args[0])
+              uops.load_val_boxed(env.ctx, ins.args[1])
+              jc.invoke_static(env.c, env.p, rt_cls, "sliceBorrow", "(I${obj_desc}${obj_desc})${obj_desc}")
+            },
+            .CellNew => match env.promo_cells.get(ins.dst) {
+              .Some(_) => uops.load_val(env.ctx, ins.args[0]),
+              .None => {
+                uops.load_val_boxed(env.ctx, ins.args[0])
+                jc.invoke_static(env.c, env.p, rt_cls, "cellNew", "(${obj_desc})${obj_desc}")
+              }
+            },
+            .CellGet => match env.promo_cells.get(ins.args[0]) {
+              .Some(_) => uops.load_val(env.ctx, ins.args[0]),
+              .None => {
+                uops.load_val(env.ctx, ins.args[0])
+                jc.invoke_static(env.c, env.p, rt_cls, "cellGet", "(${obj_desc})${obj_desc}")
+                uops.unbox_to(env.c, env.p, ins.ty)
+              }
+            },
+            .CellSet => match env.promo_cells.get(ins.args[0]) {
+              .Some(inner) => {
+                uops.load_val(env.ctx, ins.args[1])
+                let cslot = uops.require_slot(env.loc_m, ins.args[0])
+                uops.store_local(env.c, cslot, uops.jvm_ty(inner))
+                if is_used { jc.getstatic(env.c, env.p, rt_cls, "UNIT", obj_desc) } else { void_done = true }
+              },
+              .None => {
+                uops.load_val(env.ctx, ins.args[0])
+                uops.load_val_boxed(env.ctx, ins.args[1])
+                jc.invoke_static(env.c, env.p, rt_cls, "cellSet", "(${obj_desc}${obj_desc})${obj_desc}")
+              }
+            },
+            .ClosureMake(name) => {
+              let tid = match env.fn_ids.get(name) { .Some(id) => id, .None => return .Err("unknown closure ${name}") }
+              jc.push_int(env.c, env.p, tid)
+              uops.push_boxed_args(env.ctx, ins.args)
+              jc.invoke_static(env.c, env.p, rt_cls, "closureMake", "(I${obj_arr_desc})${obj_desc}")
+            },
+            .EvidenceMake(name) => {
+              uops.push_string_literal(env.c, env.p, name)
+              uops.push_boxed_args(env.ctx, ins.args)
+              jc.invoke_static(env.c, env.p, rt_cls, "evidenceMake", "(${str_desc}${obj_arr_desc})${obj_desc}")
+            },
+            .RefEq => {
+              uops.load_val_boxed(env.ctx, ins.args[0])
+              uops.load_val_boxed(env.ctx, ins.args[1])
+              jc.invoke_static(env.c, env.p, rt_cls, "refEq", "(${obj_desc}${obj_desc})${obj_desc}")
+              uops.unbox_to(env.c, env.p, .TBool)
+            },
+            .Panic => {
+              jc.push_int(env.c, env.p, span_id)
+              uops.load_val_boxed(env.ctx, ins.args[0])
+              jc.invoke_static(env.c, env.p, rt_cls, "panicMsg", "(I${obj_desc})V")
+              jc.getstatic(env.c, env.p, rt_cls, "UNIT", obj_desc)
+              uops.unbox_to(env.c, env.p, ins.ty)
+            },
+            .CallDirect(name) => {
+              if ins.args.len > me { me = ins.args.len }
+              let tid = match env.fn_ids.get(name) { .Some(id) => id, .None => return .Err("unknown fn ${name}") }
+              let mux_opt: Option[uops.MuxPlan] = if tid != env.fn_id && (env.mux_j_slot >= 0 || env.direct_io_mux_off >= 0) && ins.ty == ir.IrTy.TInt {
+                match env.mux_funcs.get(tid) {
+                  .Some(mp) if ins.args.len > mp.scrut_idx => .Some(mp),
+                  _ => .None
+                }
+              } else {
+                .None
+              }
+              match mux_opt {
+                .Some(mp) => {
+                  if env.direct_io_mux_off >= 0 {
+                    jc.aload(env.c, 2)
+                    w5.emit_mux_idx_checked(env.ctx, env.ctu, ins.args[mp.scrut_idx], mp.case_idxs.len, env.direct_io_mux_off, env.lg, env.flocs)
+                    jc.op(env.c, 47) // laload
+                  } else {
+                    cached_mux_vals = w5.emit_inline_mux_w5(env.ctx, env.ctu, mp, ins, env.mux_j_slot, cached_mux_vals, env.lg, env.flocs)
+                  }
+                },
+                .None => match env.eligible.get(tid) {
+                  .Some(owner_cls) => {
+                    // Callee depth <= 256 < rt.maxDepth is guaranteed by canRunFast (maxDepth > 260)
+                    // and caller's depth >= 256 bridge prologue, so checkDepth is redundant here.
+                    let cdesc = match env.descs.get(tid) { .Some(d) => d, .None => "" }
+                    let empty_ptys: List[uops.JvmTy] = []
+                    let cptys = match env.param_tys.get(tid) { .Some(ps) => ps, .None => empty_ptys }
+                    let crty: uops.JvmTy = match env.ret_tys.get(tid) { .Some(rt_t) => rt_t, .None => uops.JvmTy.O }
+                    jc.aload(env.c, 0)
+                    jc.iload(env.c, 1)
+                    jc.op(env.c, 4)
+                    jc.op(env.c, 96)
+                    let mut ai = 0
+                    while ai < ins.args.len {
+                      let arg_ssa = ins.args[ai]
+                      let callee_pty: uops.JvmTy = if ai < cptys.len { cptys[ai] } else { uops.JvmTy.O }
+                      let caller_pty: uops.JvmTy = match env.slot_tys.get(arg_ssa) { .Some(t) => uops.jvm_ty(t), .None => uops.JvmTy.O }
+                      if callee_pty == uops.JvmTy.O && caller_pty != uops.JvmTy.O {
+                        uops.load_val_boxed(env.ctx, arg_ssa)
+                      } else {
+                        uops.load_val(env.ctx, arg_ssa)
+                      }
+                      ai = ai + 1
+                    }
+                    jc.invoke_static(env.c, env.p, owner_cls, "u${tid}", cdesc)
+                    if crty == uops.JvmTy.O && uops.jvm_ty(ins.ty) != uops.JvmTy.O {
+                      uops.unbox_to(env.c, env.p, ins.ty)
+                    }
+                  },
+                  .None => {
+                    jc.aload(env.c, 0)
+                    jc.push_int(env.c, env.p, tid)
+                    uops.push_boxed_args(env.ctx, ins.args)
+                    jc.push_int(env.c, env.p, span_id)
+                    jc.iload(env.c, 1)
+                    jc.op(env.c, 4)
+                    jc.op(env.c, 96)
+                    jc.invoke_static(env.c, env.p, rt_cls, "callSyncBridge", "(L${rt_cls};I${obj_arr_desc}II)${obj_desc}")
+                    uops.unbox_to(env.c, env.p, ins.ty)
+                  }
+                }
+              }
+            },
+            .CallIndirect => {
+              if ins.args.len > me { me = ins.args.len }
+              let extra = MutList[Int].new()
+              let mut k = 1
+              while k < ins.args.len { extra.push(ins.args[k]); k = k + 1 }
+              jc.aload(env.c, 0)
+              uops.load_val_boxed(env.ctx, ins.args[0])
+              uops.push_boxed_args(env.ctx, extra.snapshot())
+              jc.push_int(env.c, env.p, span_id)
+              jc.iload(env.c, 1)
+              jc.op(env.c, 4)
+              jc.op(env.c, 96)
+              jc.invoke_static(env.c, env.p, rt_cls, "callIndirectSync", "(L${rt_cls};${obj_desc}${obj_arr_desc}II)${obj_desc}")
+              uops.unbox_to(env.c, env.p, ins.ty)
+            },
+            .CallWitness(method) => {
+              if ins.args.len > me { me = ins.args.len }
+              jc.aload(env.c, 0)
+              jc.iload(env.c, 1)
+              jc.push_int(env.c, env.p, span_id)
+              uops.push_string_literal(env.c, env.p, method)
+              uops.push_boxed_args(env.ctx, ins.args)
+              jc.invoke_static(env.c, env.p, rt_cls, "callWitnessSync", "(L${rt_cls};II${str_desc}${obj_arr_desc})${obj_desc}")
+              uops.unbox_to(env.c, env.p, ins.ty)
+            },
+            _ => return .Err("unsupported op in JVM unbox")
+          }
+
+          if !void_done {
+            if is_carried {
+              env.ctx.carried_ssa = ins.dst
+            } else if is_used || is_promo_def || (match env.pinned_ssas.get(ins.dst) { .Some(true) => true, _ => false }) {
+              let dslot = uops.require_slot(env.loc_m, ins.dst)
+              let dty = match env.ty_m.get(ins.dst) { .Some(t) => t, .None => uops.jvm_ty(ins.ty) }
+              uops.store_local(env.c, dslot, dty)
+            } else {
+              uops.pop_ty(env.c, uops.jvm_ty(ins.ty))
+            }
+          }
+  .Ok((cached_mux_vals, me))
+}

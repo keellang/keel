@@ -22,7 +22,10 @@ const HOST_PATH = path.join(__dirname, "keel_wasm_host.mjs");
 
 // Load internal classes without expanding keel_wasm_host.mjs's public ESM exports.
 async function loadHostInternals() {
-  const src = fs.readFileSync(HOST_PATH, "utf8");
+  const wasmHostUrl = pathToFileURL(path.join(__dirname, "wasm_host")).href;
+  const src = fs
+    .readFileSync(HOST_PATH, "utf8")
+    .replaceAll('from "./wasm_host/', `from "${wasmHostUrl}/`);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "keel-async-pipe-"));
   const modPath = path.join(tmpDir, "host_internal.mjs");
   const wrapped =
@@ -633,8 +636,6 @@ fn main() -> (Int, Int, Int, Bool, String, String, String, Int, String) / {Async
     const esmOutDir = path.join(tmpDir, "esm_out");
     const esmModPath = path.join(esmOutDir, "esm_panic_lib.mjs");
     fs.mkdirSync(esmOutDir, { recursive: true });
-    // Copy current keel_wasm_host.mjs next to emitted ESM wrapper so `./keel_wasm_host.mjs` resolves to our host.
-    fs.copyFileSync(HOST_PATH, path.join(esmOutDir, "keel_wasm_host.mjs"));
     fs.writeFileSync(
       esmSrcPath,
       `
@@ -654,7 +655,14 @@ pub fn panic_with_suppressed(msg: String) -> Int / {} {
       "utf8"
     );
     execFileSync(keelBin, ["--emit-wasm-esm", esmModPath, "--opt", "--no-cache", "--file", esmSrcPath], {
+      cwd: path.resolve(__dirname, ".."),
       stdio: "pipe",
+    });
+    // Overlay current keel_wasm_host.mjs + wasm_host/*.mjs next to emitted ESM wrapper so `./keel_wasm_host.mjs` resolves to our host.
+    fs.copyFileSync(HOST_PATH, path.join(esmOutDir, "keel_wasm_host.mjs"));
+    fs.cpSync(path.join(__dirname, "wasm_host"), path.join(esmOutDir, "wasm_host"), {
+      recursive: true,
+      force: true,
     });
     const esmMod = await import(pathToFileURL(esmModPath).href);
     const inst = await esmMod.instantiate();
