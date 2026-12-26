@@ -33,10 +33,11 @@ import {
   OP_LOCAL_CELL_ADD_K, OP_COLL_PUSH_BYTE_K, OP_BR_LT_EDGE,
   OP_SHOW_SCALAR, OP_STR_BYTE_VIEW, OP_BYTE_VIEW_LEN, OP_BYTE_VIEW_AT,
   OP_GUARD_GET, OP_GUARD_SET,
+  OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
   NEED_GEN, TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN, TERM_UNREACHABLE,
 } from "./abi.mjs";
 import {
-  Variant, materializeWasmVariant, variantItem, none, some,
+  Variant, materializeWasmVariant, variantItem, none, some, ok, err,
   intResult, scalarString, simdOp, numberMember, binary,
   isPrimKey, tablePrimInsertDirect, tablePrimOp,
   hashValueSync, equalFullSync, tableMemberSync,
@@ -69,7 +70,7 @@ function initSyncJitEnv() {
     popList, stringByteView, byteViewAt, countRunes, scalarString,
     stringToBytesFast, bytesToStringFast, freezeByteBuilder, newBuilder,
     newCollection, tableEntries, snapshotTable, list, closure, diagnostic, makePacked, FAST_DEOPT_SENTINEL,
-    yieldTurn, park, Fifo, equalSync,
+    yieldTurn, park, Fifo, equalSync, ok, err,
   };
   return SYNC_JIT_ENV;
 }
@@ -657,6 +658,21 @@ export function execSlowSyncOp(rt, op, site, slots, a0, a1, bigVal, depth) {
     case OP_REF_EQ: return a === b;
     case OP_PANIC: throw new Panic(a, at);
     case OP_TRACE: rt.trace.push(a); return unit;
+    case OP_ATOMIC_NEW: return { k: "atomic", value: a };
+    case OP_ATOMIC_LOAD: return a.value;
+    case OP_ATOMIC_STORE: a.value = b; return unit;
+    case OP_ATOMIC_FETCH_ADD: {
+      const old = a.value, r = old + b;
+      if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", at);
+      a.value = r;
+      return old;
+    }
+    case OP_ATOMIC_CAS: {
+      const old = a.value;
+      if (old !== b) return err(old);
+      a.value = slots[site.a2];
+      return ok(old);
+    }
     case OP_SIMD_OP: {
       const sargs = site.args, args = new Array(n);
       for (let i = 0; i < n; i++) args[i] = slots[sargs[i]];
@@ -1174,9 +1190,13 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               const callee = site.aux;
               const fe = callee.fastExec;
               if (maxDepth > 260 && nextDepth < 256) {
-                const fastRes = fe.isFastC1YJ
-                  ? rt.callFastC1YJ(fe, slots[a0], nextDepth)
-                  : rt.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
+                const fastRes = fe.isFastJ1J
+                  ? rt.callFastJ1J(fe, slots[a0], nextDepth)
+                  : fe.isFastJ2J
+                    ? rt.callFastJ2J(fe, slots[a0], slots[a1], nextDepth)
+                    : fe.isFastC1YJ
+                      ? rt.callFastC1YJ(fe, slots[a0], nextDepth)
+                      : rt.tryCallFastFromSlots(fe, slots, site.args, 0, site.argc, nextDepth);
                 if (fastRes !== FAST_DEOPT_SENTINEL) {
                   slots[d] = fastRes;
                   continue;
@@ -1288,6 +1308,22 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               cur.guards.pop();
               slots[d] = unit;
               continue;
+            case OP_ATOMIC_NEW: slots[d] = { k: "atomic", value: slots[a0] }; continue;
+            case OP_ATOMIC_LOAD: slots[d] = slots[a0].value; continue;
+            case OP_ATOMIC_STORE: slots[a0].value = slots[a1]; slots[d] = unit; continue;
+            case OP_ATOMIC_FETCH_ADD: {
+              const va = slots[a0], old = va.value, r = old + slots[a1];
+              if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", sites[p >> 2].at);
+              va.value = r;
+              slots[d] = old;
+              continue;
+            }
+            case OP_ATOMIC_CAS: {
+              const va = slots[a0], old = va.value;
+              if (old !== slots[a1]) slots[d] = err(old);
+              else { va.value = slots[sites[p >> 2].a2]; slots[d] = ok(old); }
+              continue;
+            }
             default:
               cur.pc = pc;
               rt.vmSp = sp + 1;
@@ -1621,6 +1657,21 @@ export function execSyncOp(rt, frame, site, scratch) {
     case OP_RECOVER_ENTER: frame.guards.push({ handler: site.imm }); return unit;
     case OP_RECOVER_EXIT: frame.guards.pop(); return unit;
     case OP_DEFER_PUSH: frame.guards.push({ cleanup: a }); return unit;
+    case OP_ATOMIC_NEW: return { k: "atomic", value: a };
+    case OP_ATOMIC_LOAD: return a.value;
+    case OP_ATOMIC_STORE: a.value = b; return unit;
+    case OP_ATOMIC_FETCH_ADD: {
+      const old = a.value, r = old + b;
+      if (r < I64_MIN || r > I64_MAX) throw new Panic("integer overflow", at);
+      a.value = r;
+      return old;
+    }
+    case OP_ATOMIC_CAS: {
+      const old = a.value;
+      if (old !== b) return err(old);
+      a.value = c;
+      return ok(old);
+    }
     case OP_SIMD_OP: {
       const args = new Array(n);
       for (let i = 0; i < n; i++) args[i] = slots[i < 8 ? scratch[i] : sargs[i]];

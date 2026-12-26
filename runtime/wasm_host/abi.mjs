@@ -231,10 +231,10 @@ function invalid(operation) {
   throw new Error("invalid verified IR: " + operation);
 }
 
-class Panic extends Error {
+class Panic {
   constructor(message, at, suppressed = []) {
-    super(message);
     this.k = "failure";
+    this.message = typeof message === "string" ? message : String(message ?? "");
     this.at = at;
     this.suppressed = suppressed;
   }
@@ -383,7 +383,12 @@ const OP_ATOMIC_LOAD = 131;
 const OP_ATOMIC_STORE = 132;
 const OP_MUTEX_NEW = 133;
 const OP_MUTEX_WITH_LOCK = 134;
-const CELL_FWD_MODE = new Uint8Array(135);
+const OP_ATOMIC_CAS = 135;
+const OP_DEFER_RUN = 136;
+const OP_ASYNC_SPAWN = 137;
+const OP_ASYNC_SCOPE = 138;
+const OP_COUNT = 139;
+const CELL_FWD_MODE = new Uint8Array(OP_COUNT);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
   OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
@@ -568,8 +573,9 @@ export {
   OP_SHOW_SCALAR, OP_STR_BYTE_VIEW, OP_BYTE_VIEW_LEN, OP_BYTE_VIEW_AT,
   OP_GUARD_GET, OP_GUARD_SET, OP_ASYNC_AWAIT,
   OP_CHAN_NEW, OP_CHAN_SEND, OP_CHAN_RECV, OP_CHAN_CLOSE,
-  OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE,
+  OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
   OP_MUTEX_NEW, OP_MUTEX_WITH_LOCK,
+  OP_DEFER_RUN, OP_ASYNC_SPAWN, OP_ASYNC_SCOPE, OP_COUNT,
   CELL_FWD_MODE, NEED_GEN,
   TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN, TERM_UNREACHABLE,
   KeelPanicError, marshalJsToKeel, marshalKeelScalarToJs, marshalKeelRetToJs,

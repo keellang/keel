@@ -21,7 +21,8 @@ import {
 } from "./wasm_host/wasi_io.mjs";
 import {
   parseFastMetadata, refreshFastViews, ensureFastMem, compactFastArena,
-  tryCallFast, callFastC1YJ, tryCallFastFromSlots, tryCallFastWithPrefix,
+  tryCallFast, callFastC1YJ, callFastJ1J, callFastJ2J,
+  tryCallFastFromSlots, tryCallFastWithPrefix,
   execParMap, execParReduce,
 } from "./wasm_host/fast_exec.mjs";
 import {
@@ -97,6 +98,7 @@ class Runtime {
     this.fastInitBase = 0;
     this.liveEnumHandles = [];
     this.cachedBytes = [];
+    this.cachedMutLists = [];
   }
 
   registerLiveEnumHandle(v) {
@@ -407,6 +409,8 @@ class Runtime {
   compactFastArena() { compactFastArena(this); }
   tryCallFast(fe, args, depth) { return tryCallFast(this, fe, args, depth); }
   callFastC1YJ(fe, obj, depth) { return callFastC1YJ(this, fe, obj, depth); }
+  callFastJ1J(fe, a0, depth) { return callFastJ1J(this, fe, a0, depth); }
+  callFastJ2J(fe, a0, a1, depth) { return callFastJ2J(this, fe, a0, a1, depth); }
   tryCallFastFromSlots(fe, slots, sargs, offset, nargs, depth) { return tryCallFastFromSlots(this, fe, slots, sargs, offset, nargs, depth); }
   tryCallFastWithPrefix(fe, prefix, slots, sargs, offset, restLen, depth) { return tryCallFastWithPrefix(this, fe, prefix, slots, sargs, offset, restLen, depth); }
 
@@ -529,6 +533,90 @@ class Runtime {
     }
   }
 
+  spawnTask(parentTask, at, cb) {
+    const child = this.scheduler.launch(parentTask.scope, childTask => {
+      let fn = cb._fn;
+      if (fn === undefined) fn = cb._fn = this.functions.get(cb.name);
+      const caps = cb.captures;
+      if (fn && fn.canSuspend && 1 <= this.maxDepth && caps.length === fn.params.length &&
+          (typeof process === "undefined" || !process.env || process.env.KEEL_WASM_NO_JIT !== "1")) {
+        if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
+        if (fn.terms !== null) {
+          let aj = fn._asyncJit;
+          if (aj === undefined) {
+            const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
+          }
+          if (aj) {
+            if (typeof process !== "undefined" && process.env && process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+              (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
+            }
+            const n = caps.length;
+            if (n === 0) return aj(this, childTask, 1);
+            if (n === 1) return aj(this, childTask, 1, caps[0]);
+            if (n === 2) return aj(this, childTask, 1, caps[0], caps[1]);
+            if (n === 3) return aj(this, childTask, 1, caps[0], caps[1], caps[2]);
+            if (n === 4) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3]);
+            if (n === 5) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4]);
+            if (n === 6) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5]);
+            if (n === 7) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6]);
+            if (n === 8) return aj(this, childTask, 1, caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6], caps[7]);
+            return aj(this, childTask, 1, ...caps);
+          }
+        }
+      }
+      return this.call(childTask, null, 1, at, cb.name, caps);
+    });
+    parentTask.scope.push(child);
+    return child;
+  }
+
+  execAsyncScope(task, depth, at, cb) {
+    const nextDepth = depth + 1;
+    return scope(at, task, children => {
+      let fn = cb._fn;
+      if (fn === undefined) fn = cb._fn = this.functions.get(cb.name);
+      if (!fn) return this.call(task, null, nextDepth, at, cb.name, cb.captures);
+      const caps = cb.captures;
+      const capLen = caps.length;
+      const hasScopeArg = fn.params.length !== capLen;
+      const scopeObj = hasScopeArg ? { k: "scope", children } : undefined;
+      const total = hasScopeArg ? capLen + 1 : capLen;
+      if (fn.canSuspend && nextDepth < 128 && nextDepth <= this.maxDepth && total === fn.params.length &&
+          (typeof process === "undefined" || !process.env || process.env.KEEL_WASM_NO_JIT !== "1")) {
+        if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
+        if (fn.terms !== null) {
+          let aj = fn._asyncJit;
+          if (aj === undefined) {
+            const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
+          }
+          if (aj) {
+            if (typeof process !== "undefined" && process.env && process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
+              (globalThis.__keelAsyncJitHits ??= new Set()).add(fn.name);
+            }
+            if (!hasScopeArg) {
+              if (capLen === 0) return aj(this, task, nextDepth);
+              if (capLen === 1) return aj(this, task, nextDepth, caps[0]);
+              if (capLen === 2) return aj(this, task, nextDepth, caps[0], caps[1]);
+              if (capLen === 3) return aj(this, task, nextDepth, caps[0], caps[1], caps[2]);
+              if (capLen === 4) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], caps[3]);
+              return aj(this, task, nextDepth, ...caps);
+            }
+            if (capLen === 0) return aj(this, task, nextDepth, scopeObj);
+            if (capLen === 1) return aj(this, task, nextDepth, caps[0], scopeObj);
+            if (capLen === 2) return aj(this, task, nextDepth, caps[0], caps[1], scopeObj);
+            if (capLen === 3) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], scopeObj);
+            if (capLen === 4) return aj(this, task, nextDepth, caps[0], caps[1], caps[2], caps[3], scopeObj);
+            return aj(this, task, nextDepth, ...caps, scopeObj);
+          }
+        }
+      }
+      const cargs = hasScopeArg ? caps.concat([scopeObj]) : caps;
+      return this.call(task, null, nextDepth, at, cb.name, cargs);
+    });
+  }
+
   *call(task, budget, depth, at, name, args) {
     if (depth > (budget ? 64 : this.maxDepth)) {
       if (budget) diagnostic("E_CTFE", "constant evaluation call depth budget exceeded", "initializer", at);
@@ -554,7 +642,7 @@ class Runtime {
           let aj = fn._asyncJit;
           if (aj === undefined) {
             const cnt = (fn._asyncJitCalls = (fn._asyncJitCalls || 0) + 1);
-            if (cnt >= 2) aj = this.compileAsyncVmFn(fn);
+            if (cnt >= 2 || !fn.accepts_cli_args) aj = this.compileAsyncVmFn(fn);
           }
           if (aj && args.length === fn.params.length) {
             if (typeof process !== "undefined" && process.env && process.env.KEEL_WASM_ASYNC_JIT_TRACE === "1") {
