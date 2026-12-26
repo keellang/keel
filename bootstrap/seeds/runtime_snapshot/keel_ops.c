@@ -1097,6 +1097,26 @@ static inline size_t keel_ascii_prefix_len(const uint8_t *data, size_t len) {
     return i;
 }
 
+static inline size_t keel_utf8_rune_count(const uint8_t *data, size_t len) {
+    /* Every KeelObjString ingress boundary enforces strict RFC 3629 UTF-8, so
+     * rune count equals the count of non-continuation bytes ((b & 0xC0) != 0x80). */
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    size_t count = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        uint64_t non_cont = (~w | (w << 1)) & 0x8080808080808080ULL;
+        count += (size_t)(((non_cont >> 7) * 0x0101010101010101ULL) >> 56);
+        i += 8;
+    }
+    while (i < len) {
+        if ((data[i] & 0xC0u) != 0x80u) count++;
+        i++;
+    }
+    return count;
+}
+
 static bool utf8_is_valid(const uint8_t *data, size_t len) {
     if (len == 0) return true;
     if (!data) return keel_cabi_check_utf8(data, len) != 0;
@@ -2030,19 +2050,7 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
     if (op[0] == 'r' && argc == 1 && strcmp(op, "rune_len") == 0) {
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: rune_len", span_id);
-        size_t slen = s->len;
-        const uint8_t *raw = (const uint8_t *)s->data;
-        size_t ascii = keel_ascii_prefix_len(raw, slen);
-        size_t rune_count = ascii;
-        if (ascii < slen) {
-            size_t off = ascii;
-            while (off < slen) {
-                int64_t dummy = 0;
-                off += utf8_decode_one(raw, slen, off, &dummy);
-                rune_count++;
-            }
-        }
-        frame->hdr.slots[dst] = keel_val_int((int64_t)rune_count);
+        frame->hdr.slots[dst] = keel_val_int((int64_t)keel_utf8_rune_count((const uint8_t *)s->data, s->len));
         return KEEL_OK;
     }
     if (op[0] == 'r' && argc == 1 && (strcmp(op, "runes") == 0 || strcmp(op, "rune_spans") == 0)) {
@@ -3760,7 +3768,7 @@ int32_t keel_rt_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
 
 int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                           const int32_t *args, int32_t argc, int32_t span_id) {
-    if (strcmp(op, "new") == 0 && argc == 1) {
+    if (op[0] == 'n' && strcmp(op, "new") == 0 && argc == 1) {
         KeelObjAtomic *a = (KeelObjAtomic *)keel_gc_alloc_young(rt, KEEL_OBJ_ATOMIC, sizeof(KeelObjAtomic));
         KeelVal v = frame->hdr.slots[args[0]];
         a->val = v;
@@ -3773,49 +3781,61 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
     if (!a || a->hdr.kind != KEEL_OBJ_ATOMIC) {
         return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic_op", span_id);
     }
-    if (strcmp(op, "load") == 0 && argc == 1) {
-        frame->hdr.slots[dst] = a->val;
-        return KEEL_OK;
-    }
-    if (strcmp(op, "store") == 0 && argc == 2) {
-        KeelVal v = frame->hdr.slots[args[1]];
-        a->val = v;
-        keel_gc_write_barrier(rt, &a->hdr, v);
-        frame->hdr.slots[dst] = keel_val_unit();
-        return KEEL_OK;
-    }
-    if (strcmp(op, "compare_exchange") == 0 && argc == 3) {
-        KeelVal old = a->val;
-        KeelVal expected = frame->hdr.slots[args[1]];
-        KeelVal next = frame->hdr.slots[args[2]];
-        bool equal = (keel_try_equal_sync(rt, false, old, expected, 0) > 0);
-        size_t mark = rt->temp_root_count;
-        size_t r_old = keel_gc_root_push(rt, old);
-        if (equal) {
-            a->val = next;
-            keel_gc_write_barrier(rt, &a->hdr, next);
-            KeelObjVariant *okv = keel_alloc_variant1(rt, "Result", "Ok", r_old);
-            frame->hdr.slots[dst] = keel_val_obj(&okv->hdr);
-        } else {
-            KeelObjVariant *errv = keel_alloc_variant1(rt, "Result", "Err", r_old);
-            frame->hdr.slots[dst] = keel_val_obj(&errv->hdr);
+    switch (op[0]) {
+    case 'f':
+        if (strcmp(op, "fetch_add") == 0 && argc == 2) {
+            KeelVal delta = frame->hdr.slots[args[1]];
+            if (a->val.tag != KEEL_VAL_INT || delta.tag != KEEL_VAL_INT) {
+                return keel_raise_fatal_span_id(rt, "invalid verified IR: fetch_add", span_id);
+            }
+            int64_t old = a->val.payload;
+            int64_t sum = 0;
+            if (!keel_int_checked_add(old, delta.payload, &sum)) {
+                return keel_raise_panic(rt, frame, "integer overflow", span_id);
+            }
+            a->val = keel_val_int(sum);
+            frame->hdr.slots[dst] = keel_val_int(old);
+            return KEEL_OK;
         }
-        keel_gc_root_pop(rt, mark);
-        return KEEL_OK;
-    }
-    if (strcmp(op, "fetch_add") == 0 && argc == 2) {
-        KeelVal delta = frame->hdr.slots[args[1]];
-        if (a->val.tag != KEEL_VAL_INT || delta.tag != KEEL_VAL_INT) {
-            return keel_raise_fatal_span_id(rt, "invalid verified IR: fetch_add", span_id);
+        break;
+    case 'l':
+        if (strcmp(op, "load") == 0 && argc == 1) {
+            frame->hdr.slots[dst] = a->val;
+            return KEEL_OK;
         }
-        int64_t old = a->val.payload;
-        int64_t sum = 0;
-        if (!keel_int_checked_add(old, delta.payload, &sum)) {
-            return keel_raise_panic(rt, frame, "integer overflow", span_id);
+        break;
+    case 's':
+        if (strcmp(op, "store") == 0 && argc == 2) {
+            KeelVal v = frame->hdr.slots[args[1]];
+            a->val = v;
+            keel_gc_write_barrier(rt, &a->hdr, v);
+            frame->hdr.slots[dst] = keel_val_unit();
+            return KEEL_OK;
         }
-        a->val = keel_val_int(sum);
-        frame->hdr.slots[dst] = keel_val_int(old);
-        return KEEL_OK;
+        break;
+    case 'c':
+        if (strcmp(op, "compare_exchange") == 0 && argc == 3) {
+            KeelVal old = a->val;
+            KeelVal expected = frame->hdr.slots[args[1]];
+            KeelVal next = frame->hdr.slots[args[2]];
+            bool equal = (keel_try_equal_sync(rt, false, old, expected, 0) > 0);
+            size_t mark = rt->temp_root_count;
+            size_t r_old = keel_gc_root_push(rt, old);
+            if (equal) {
+                a->val = next;
+                keel_gc_write_barrier(rt, &a->hdr, next);
+                KeelObjVariant *okv = keel_alloc_variant1(rt, "Result", "Ok", r_old);
+                frame->hdr.slots[dst] = keel_val_obj(&okv->hdr);
+            } else {
+                KeelObjVariant *errv = keel_alloc_variant1(rt, "Result", "Err", r_old);
+                frame->hdr.slots[dst] = keel_val_obj(&errv->hdr);
+            }
+            keel_gc_root_pop(rt, mark);
+            return KEEL_OK;
+        }
+        break;
+    default:
+        break;
     }
     return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic_op", span_id);
 }
