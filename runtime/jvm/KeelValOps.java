@@ -152,13 +152,35 @@ final class KeelValOps {
         String vt = ((KeelRt.KVariant) v).tag;
         return Boolean.valueOf(vt == tag || vt.equals(tag));
     }
-    static long fnvByte(long h, int b) { return (h ^ (long) (b & 0xff)) * KeelRt.FNV_PRIME; }
+    static final long FNV_P = KeelRt.FNV_PRIME;
+    static final long FNV_P2 = FNV_P * FNV_P;
+    static final long FNV_P4 = FNV_P2 * FNV_P2;
+    static final long FNV_P6 = FNV_P4 * FNV_P2;
+    static final long FNV_P7 = FNV_P6 * FNV_P;
+    static final long FNV_P8 = FNV_P4 * FNV_P4;
+    static final long FNV_INT_TAG = (KeelRt.FNV_OFFSET ^ 3L) * FNV_P;
+    static long fnvByte(long h, int b) { return (h ^ (long) (b & 0xff)) * FNV_P; }
     static long fnvWord(long h, long n) {
-        long s = h;
-        for (int sh = 0; sh < 64; sh += 8) s = fnvByte(s, (int) (n >>> sh));
-        return s;
+        long hi = n >>> 8;
+        if (hi == 0L) return (h ^ n) * FNV_P8;
+        long s = (h ^ (n & 0xffL)) * FNV_P;
+        long hi2 = hi >>> 8;
+        if (hi2 == 0L) return (s ^ hi) * FNV_P7;
+        return fnvWordWide(s, hi);
+    }
+    private static long fnvWordWide(long s, long hi) {
+        s = (s ^ (hi & 0xffL)) * FNV_P;
+        s = (s ^ ((hi >>> 8) & 0xffL)) * FNV_P;
+        s = (s ^ ((hi >>> 16) & 0xffL)) * FNV_P;
+        long top = hi >>> 24;
+        if (top == 0L) return s * FNV_P4;
+        s = (s ^ (top & 0xffL)) * FNV_P;
+        s = (s ^ ((top >>> 8) & 0xffL)) * FNV_P;
+        s = (s ^ ((top >>> 16) & 0xffL)) * FNV_P;
+        return (s ^ (top >>> 24)) * FNV_P;
     }
     static long fnvWriteInt(long h, long n) { return fnvWord(fnvByte(h, 3), n); }
+    static long fnvIntKey(long n) { return fnvWord(FNV_INT_TAG, n); }
     static long fnvWriteBytes(long h, int tag, byte[] data, int off, int len) {
         long s = fnvWord(fnvByte(h, tag), (long) len);
         for (int i = 0; i < len; i++) s = fnvByte(s, data[off + i] & 0xff);
@@ -218,8 +240,22 @@ final class KeelValOps {
         }
         return fnvWord(fnvWord(fnvByte(h, isMap ? 0x16 : 0x15), (long) n), sum);
     }
-    static long nominalHash(KeelRt rt, int spanId, int depth, long h, String owner, Object key) {
+    static int resolveNominalHashFn(KeelRt rt, String owner) {
+        if (owner == rt.lastHashOwner) return rt.lastHashFnId;
         int fnId = rt.funcByName.get(owner + ".hash").intValue();
+        rt.lastHashOwner = owner;
+        rt.lastHashFnId = fnId;
+        return fnId;
+    }
+    static int resolveNominalEqFn(KeelRt rt, String owner) {
+        if (owner == rt.lastEqOwner) return rt.lastEqFnId;
+        int fnId = rt.funcByName.get(owner + ".eq").intValue();
+        rt.lastEqOwner = owner;
+        rt.lastEqFnId = fnId;
+        return fnId;
+    }
+    static long nominalHash(KeelRt rt, int spanId, int depth, long h, String owner, Object key) {
+        int fnId = resolveNominalHashFn(rt, owner);
         KeelRt.KHashState hs = new KeelRt.KHashState(h);
         KeelSchedOps.callSyncBridge(rt, fnId, new Object[] { key, hs }, spanId, depth + 1);
         return hs.hash;
@@ -227,6 +263,9 @@ final class KeelValOps {
     static long hashValue(KeelRt rt, int spanId, int depth, long h, Object key) {
         if (key instanceof String) return KeelColOps.fnvHashString(h, (String) key);
         if (key instanceof Long) return fnvWriteInt(h, ((Long) key).longValue());
+        return hashValueSlow(rt, spanId, depth, h, key);
+    }
+    static long hashValueSlow(KeelRt rt, int spanId, int depth, long h, Object key) {
         if (key == KeelRt.UNIT) return fnvByte(h, 1);
         if (key instanceof Boolean) return fnvByte(fnvByte(h, 2), ((Boolean) key).booleanValue() ? 1 : 0);
         if (key instanceof KeelRt.KRune) return fnvWord(fnvByte(h, 5), (long) ((KeelRt.KRune) key).code);
@@ -273,6 +312,25 @@ final class KeelValOps {
         }
         return -1;
     }
+    private static int tableLookupI64Slow(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv, int cur) {
+        long[] hashes = t.hashes;
+        long[] keyI64 = t.keyI64;
+        Object[] keys = t.keys;
+        int[] nexts = t.bucketNext;
+        Long boxed = null;
+        for (; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == KeelRt.UNBOXED_I64) {
+                    if (keyI64[cur] == kv) return cur;
+                } else {
+                    if (boxed == null) boxed = Long.valueOf(kv);
+                    if (compareValue(rt, spanId, depth, true, ek, boxed)) return cur;
+                }
+            }
+        }
+        return -1;
+    }
     static int tableLookupI64(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv) {
         int[] tab = t.buckets;
         if (tab == null) return tableLookupI64Small(rt, spanId, depth, t, h, kv);
@@ -282,31 +340,47 @@ final class KeelValOps {
         int[] nexts = t.bucketNext;
         for (int cur = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
             if (hashes[cur] == h) {
-                Object ek = keys[cur];
-                if (ek == KeelRt.UNBOXED_I64) {
+                if (keys[cur] == KeelRt.UNBOXED_I64) {
                     if (keyI64[cur] == kv) return cur;
-                } else if (compareValue(rt, spanId, depth, true, ek, Long.valueOf(kv))) {
-                    return cur;
+                } else {
+                    return tableLookupI64Slow(rt, spanId, depth, t, h, kv, cur);
                 }
             }
         }
         return -1;
     }
-    private static int tableLookupSmall(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+    private static int tableLookupStrSmall(KeelRt.KTable t, long h, String sk) {
         int n = t.count;
         if (n == 0) return -1;
         long[] hashes = t.hashes;
         Object[] keys = t.keys;
-        if (key instanceof String) {
-            String sk = (String) key;
-            for (int cur = 0; cur < n; cur++) {
-                if (hashes[cur] == h) {
-                    Object ek = keys[cur];
-                    if (ek == sk || (ek instanceof String && sk.equals(ek))) return cur;
-                }
+        for (int cur = 0; cur < n; cur++) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == sk || sk.equals(ek)) return cur;
             }
-            return -1;
         }
+        return -1;
+    }
+    static int tableLookupStr(KeelRt.KTable t, long h, String sk) {
+        int[] tab = t.buckets;
+        if (tab == null) return tableLookupStrSmall(t, h, sk);
+        long[] hashes = t.hashes;
+        Object[] keys = t.keys;
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == sk || sk.equals(ek)) return cur;
+            }
+        }
+        return -1;
+    }
+    private static int tableLookupObjSmall(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+        int n = t.count;
+        if (n == 0) return -1;
+        long[] hashes = t.hashes;
+        Object[] keys = t.keys;
         long[] keyI64 = t.keyI64;
         for (int cur = 0; cur < n; cur++) {
             if (hashes[cur] == h) {
@@ -317,26 +391,14 @@ final class KeelValOps {
         }
         return -1;
     }
-    static int tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
-        if (key instanceof Long) return tableLookupI64(rt, spanId, depth, t, h, ((Long) key).longValue());
+    static int tableLookupObj(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
         int[] tab = t.buckets;
-        if (tab == null) return tableLookupSmall(rt, spanId, depth, t, h, key);
+        if (tab == null) return tableLookupObjSmall(rt, spanId, depth, t, h, key);
         long[] hashes = t.hashes;
         Object[] keys = t.keys;
-        int[] nexts = t.bucketNext;
-        int head = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)];
-        if (key instanceof String) {
-            String sk = (String) key;
-            for (int cur = head; cur >= 0; cur = nexts[cur]) {
-                if (hashes[cur] == h) {
-                    Object ek = keys[cur];
-                    if (ek == sk || (ek instanceof String && sk.equals(ek))) return cur;
-                }
-            }
-            return -1;
-        }
         long[] keyI64 = t.keyI64;
-        for (int cur = head; cur >= 0; cur = nexts[cur]) {
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
             if (hashes[cur] == h) {
                 Object ek = keys[cur];
                 Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(keyI64[cur]) : ek;
@@ -344,6 +406,11 @@ final class KeelValOps {
             }
         }
         return -1;
+    }
+    static int tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+        if (key instanceof Long) return tableLookupI64(rt, spanId, depth, t, h, ((Long) key).longValue());
+        if (key instanceof String) return tableLookupStr(t, h, (String) key);
+        return tableLookupObj(rt, spanId, depth, t, h, key);
     }
     static Object tableOp(KeelRt rt, int spanId, int depth, Object rawRecv, KeelRt.KTable t, boolean isMap, String op, Object[] args) {
         Object key = args[1];
@@ -431,7 +498,7 @@ final class KeelValOps {
             if (x == y && !asKey && x.arity == 0) return true;
             if (!x.owner.equals(y.owner)) return false;
             if (asKey && !"Option".equals(x.owner) && !"Result".equals(x.owner)) {
-                int fnId = rt.funcByName.get(x.owner + ".eq").intValue();
+                int fnId = resolveNominalEqFn(rt, x.owner);
                 return ((Boolean) KeelSchedOps.callSyncBridge(rt, fnId, new Object[] { a, b }, spanId, depth + 1)).booleanValue();
             }
             if (!x.tag.equals(y.tag) || x.arity != y.arity) return false;
@@ -449,7 +516,7 @@ final class KeelValOps {
             KeelRt.KRecord x = (KeelRt.KRecord) a; KeelRt.KRecord y = (KeelRt.KRecord) b;
             if (!x.owner.equals(y.owner)) return false;
             if (asKey) {
-                int fnId = rt.funcByName.get(x.owner + ".eq").intValue();
+                int fnId = resolveNominalEqFn(rt, x.owner);
                 return ((Boolean) KeelSchedOps.callSyncBridge(rt, fnId, new Object[] { a, b }, spanId, depth + 1)).booleanValue();
             }
             if (x.fields.length != y.fields.length) return false;
