@@ -1,0 +1,291 @@
+package keel_compiler version "1.4.0"
+module llvm.llvm_fast_dispatch
+
+import module ir.ir
+import module llvm.llvm_abi as abi
+import module llvm.llvm_unbox as unbox
+import module llvm.llvm_inline as inl
+
+// Fast indirect dispatch for zero-capture pure (Int, Int) -> Int closures via a
+// per-KeelRt side table (`KeelFastFnTable`), keeping `KeelObjClosure` and
+// `KeelFnDesc` (and frozen `keel_rt.h`) completely untouched.
+// INV-002: imports only support.*, ir.*, llvm.* (<= 6 imports, 0 SCCs).
+
+const obj_closure: Int = 20
+const fast_ii_i_max_depth: Int = 16
+
+pub fn emit_decls(out: MutList[String]) -> Unit / Mut {
+  out.push([
+    "declare i32 @keel_fast_closure_make_ii_i(ptr, ptr, i32, i32, ptr) nounwind",
+    "declare ptr @keel_fast_ii_i_table(ptr, ptr) nounwind readonly willreturn",
+    "declare i32 @keel_fast_defer_push(ptr, ptr, i32, i32, i32, i32, i64) nounwind",
+    ""
+  ].join("\n"))
+}
+
+pub fn is_fast_ii_i_info(info: unbox.FastFnInfo) -> Bool / {} =
+  !info.allocates && !info.is_self_rec && info.rec_group == 0 &&
+  info.max_depth <= fast_ii_i_max_depth &&
+  info.param_tys.len == 2 &&
+  info.param_tys[0] == ir.IrTy.TInt &&
+  info.param_tys[1] == ir.IrTy.TInt &&
+  info.ret_ty == ir.IrTy.TInt
+
+pub fn thunk_sym_for(fast_fns: Map[String, unbox.FastFnInfo], name: String) -> Option[String] / {} =
+  match fast_fns.get(name) {
+    .Some(info) if is_fast_ii_i_info(info) => .Some("${info.symbol}_ii_i"),
+    _ => .None
+  }
+
+// Emit non-alwaysinline fastcc wrappers ONLY for eligible (Int, Int) -> Int
+// functions actually referenced by a zero-capture ClosureMake in a non-CTFE function.
+pub fn emit_ii_i_thunks(out: MutList[String], funcs: List[ir.Func],
+                        fast_fns: Map[String, unbox.FastFnInfo],
+                        ctfe: Set[String], has_dbg: Bool) -> Unit / Mut {
+  if has_dbg { return unit }
+  let used = MutSet[String].new()
+  funcs.for_each(f => if !ctfe.contains(f.name) {
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .ClosureMake(name) if ins.args.len == 0 => match fast_fns.get(name) {
+        .Some(info) if is_fast_ii_i_info(info) => ignore(used.insert(name)),
+        _ => unit
+      },
+      _ => unit
+    }))
+  })
+  if used.len == 0 { return unit }
+  funcs.for_each(f => if used.contains(f.name) {
+    match fast_fns.get(f.name) {
+      .Some(info) => {
+        out.push("define internal fastcc { i32, i64 } @${info.symbol}_ii_i(i64 %a, i64 %b) nounwind {\nentry:\n  %r = call fastcc { i32, i64 } @${info.symbol}(i64 %a, i64 %b)\n  ret { i32, i64 } %r\n}\n\n")
+      },
+      .None => unit
+    }
+  })
+}
+
+pub fn is_fast_ii_i_call(st: Map[Int, ir.IrTy], ins: ir.Instr) -> Bool / {} = match ins.op {
+  .CallIndirect => ins.ty == ir.IrTy.TInt && ins.args.len == 3 &&
+    unbox.slot_is_in(st, ins.args[1], .TInt) &&
+    unbox.slot_is_in(st, ins.args[2], .TInt) &&
+    match st.get(ins.args[0]) { .Some(.TNever) => false, .Some(_) => true, .None => false },
+  _ => false
+}
+
+pub fn has_fast_ii_i_call(f: ir.Func, st: Map[Int, ir.IrTy]) -> Bool / {} {
+  let mut found = false
+  f.blocks.for_each(b => b.code.for_each(ins => if is_fast_ii_i_call(st, ins) { found = true }))
+  found
+}
+
+pub fn emit_unbox_entry_alloca(c: inl.InlineState, f: ir.Func) -> Unit / Mut {
+  if has_fast_ii_i_call(f, c.slot_types) {
+    let ptr_align = c.cfg.ptr_bits / 8
+    c.body.push("  %fast_ii_tbl = alloca ptr, align ${ptr_align}\n  store ptr null, ptr %fast_ii_tbl, align ${ptr_align}\n")
+  }
+}
+
+fn emit_closure_lookup_and_call(c: inl.InlineState, k: Int, tbl_reg: String,
+                                clo_slot: Int, a0: String, a1: String,
+                                slow_lbl: String, done_lbl: String) -> String / Mut {
+  let sz_ty = "i${c.cfg.ptr_bits}"
+  let ptr_align = c.cfg.ptr_bits / 8
+  let tbaa7 = if c.use_tbaa { ", !tbaa !7" } else { "" }
+  let clo_ty = "{ %KeelObjHdr, i32, ${sz_ty} }"
+  let tbl_ty = "{ i32, i32, [0 x ptr] }"
+  c.body.push("  %fi.tok.${k} = icmp ne ptr ${tbl_reg}, null${c.loc}\n  br i1 %fi.tok.${k}, label %fi.clo.${k}, label %${slow_lbl}${c.loc}\nfi.clo.${k}:\n")
+  c.body.push("  %fi.ctp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${clo_slot}, i32 0${c.loc}\n  %fi.ctg.${k} = load i64, ptr %fi.ctp.${k}, align 8${tbaa7}${c.loc}\n")
+  c.body.push("  %fi.cvp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${clo_slot}, i32 1${c.loc}\n  %fi.cpay.${k} = load i64, ptr %fi.cvp.${k}, align 8${tbaa7}${c.loc}\n")
+  c.body.push("  %fi.iso.${k} = icmp eq i64 %fi.ctg.${k}, ${abi.val_obj}${c.loc}\n  %fi.nz.${k} = icmp ne i64 %fi.cpay.${k}, 0${c.loc}\n  %fi.co.${k} = and i1 %fi.iso.${k}, %fi.nz.${k}${c.loc}\n  br i1 %fi.co.${k}, label %fi.hdr.${k}, label %${slow_lbl}${c.loc}\nfi.hdr.${k}:\n")
+  c.body.push("  %fi.cl.${k} = inttoptr i64 %fi.cpay.${k} to ptr${c.loc}\n  %fi.kp.${k} = getelementptr inbounds %KeelObjHdr, ptr %fi.cl.${k}, i32 0, i32 0${c.loc}\n  %fi.kv.${k} = load i8, ptr %fi.kp.${k}, align 1${c.loc}\n  %fi.kok.${k} = icmp eq i8 %fi.kv.${k}, ${obj_closure}${c.loc}\n  br i1 %fi.kok.${k}, label %fi.chk.${k}, label %${slow_lbl}${c.loc}\nfi.chk.${k}:\n")
+  c.body.push("  %fi.lp.${k} = getelementptr inbounds ${clo_ty}, ptr %fi.cl.${k}, i32 0, i32 2${c.loc}\n  %fi.len.${k} = load ${sz_ty}, ptr %fi.lp.${k}, align ${ptr_align}${c.loc}\n  %fi.zcap.${k} = icmp eq ${sz_ty} %fi.len.${k}, 0${c.loc}\n  br i1 %fi.zcap.${k}, label %fi.fid.${k}, label %${slow_lbl}${c.loc}\nfi.fid.${k}:\n")
+  c.body.push("  %fi.fp.${k} = getelementptr inbounds ${clo_ty}, ptr %fi.cl.${k}, i32 0, i32 1${c.loc}\n  %fi.id.${k} = load i32, ptr %fi.fp.${k}, align 4${c.loc}\n  %fi.cnt.${k} = load i32, ptr ${tbl_reg}, align 4${c.loc}\n  %fi.inb.${k} = icmp ult i32 %fi.id.${k}, %fi.cnt.${k}${c.loc}\n  br i1 %fi.inb.${k}, label %fi.ld.${k}, label %${slow_lbl}${c.loc}\nfi.ld.${k}:\n")
+  let idx_reg = if c.cfg.ptr_bits == 64 {
+    c.body.push("  %fi.idx.${k} = zext i32 %fi.id.${k} to i64${c.loc}\n")
+    "%fi.idx.${k}"
+  } else {
+    "%fi.id.${k}"
+  }
+  c.body.push("  %fi.ep.${k} = getelementptr inbounds ${tbl_ty}, ptr ${tbl_reg}, i32 0, i32 2, ${sz_ty} ${idx_reg}${c.loc}\n  %fi.fn.${k} = load ptr, ptr %fi.ep.${k}, align ${ptr_align}${c.loc}\n  %fi.fok.${k} = icmp ne ptr %fi.fn.${k}, null${c.loc}\n  br i1 %fi.fok.${k}, label %fi.call.${k}, label %${slow_lbl}${c.loc}\nfi.call.${k}:\n")
+  c.body.push("  %fi.res.${k} = call fastcc { i32, i64 } %fi.fn.${k}(i64 ${a0}, i64 ${a1}) nounwind readonly${c.loc}\n  %fi.st.${k} = extractvalue { i32, i64 } %fi.res.${k}, 0${c.loc}\n  %fi.ok.${k} = icmp eq i32 %fi.st.${k}, 0${c.loc}\n  br i1 %fi.ok.${k}, label %${done_lbl}, label %${slow_lbl}${c.loc}\n${done_lbl}:\n  %fi.fval.${k} = extractvalue { i32, i64 } %fi.res.${k}, 1${c.loc}\n")
+  "%fi.fval.${k}"
+}
+
+pub fn try_emit_unbox_call_indirect_ii_i(
+  c: inl.InlineState, plan: unbox.UnboxPlan, regs: MutMap[Int, String],
+  bail_edges: MutList[(String, String)], resume_pcs: Map[(Int, Int), Int],
+  bi: Int, ii: Int, ins: ir.Instr
+) -> Bool / Mut {
+  if !is_fast_ii_i_call(c.slot_types, ins) { return false }
+  let a = ins.args
+  let dst = ins.dst
+  let a0 = inl.unbox_read(c, regs, a[1], .TInt)
+  let a1 = inl.unbox_read(c, regs, a[2], .TInt)
+  let k = inl.fresh(c)
+  let ptr_align = c.cfg.ptr_bits / 8
+  let tick_off = ptr_align * 2
+  let tbaa7 = if c.use_tbaa { ", !tbaa !7" } else { "" }
+  inl.clear_verified_noms(c)
+  c.body.push("  ; keel.fast_call_indirect_ii_i\n")
+  c.body.push("  %fi.t0.${k} = load ptr, ptr %fast_ii_tbl, align ${ptr_align}\n  %fi.tn.${k} = icmp ne ptr %fi.t0.${k}, null\n  br i1 %fi.tn.${k}, label %fi.have.${k}, label %fi.init.${k}\nfi.init.${k}:\n  %fi.tf.${k} = call ptr @keel_fast_ii_i_table(ptr %rt, ptr %frame) cold\n  store ptr %fi.tf.${k}, ptr %fast_ii_tbl, align ${ptr_align}\n  br label %fi.have.${k}\nfi.have.${k}:\n  %fi.tbl.${k} = load ptr, ptr %fast_ii_tbl, align ${ptr_align}\n")
+  let fval = emit_closure_lookup_and_call(c, k, "%fi.tbl.${k}", a[0], a0, a1, "fi.slow.${k}", "fi.done.${k}")
+  c.body.push("  br label %fi.join.${k}\nfi.slow.${k}:\n")
+  inl.box_scalar_to_slot(c, a[1], .TInt, a0)
+  if a[2] != a[1] {
+    inl.box_scalar_to_slot(c, a[2], .TInt, a1)
+  }
+  let sp = inl.span_operand(c, ins.at)
+  let pc = match resume_pcs.get((bi, ii)) { .Some(p) => p, .None => -1 }
+  c.body.push("  %fi.tkp.${k} = getelementptr inbounds i8, ptr %rt, i32 ${tick_off}\n  %fi.tkf.${k} = load i8, ptr %fi.tkp.${k}, align 1\n  %fi.tkg.${k} = icmp ne i8 %fi.tkf.${k}, 0\n  br i1 %fi.tkg.${k}, label %fi.tks.${k}, label %fi.sc.${k}\nfi.tks.${k}:\n  %fi.tkrc.${k} = call i32 @keel_rt_tick(ptr %rt, ptr %frame, i32 ${sp}) cold\n  %fi.tkok.${k} = icmp eq i32 %fi.tkrc.${k}, 0\n  br i1 %fi.tkok.${k}, label %fi.sc.${k}, label %fi.tkb.${k}\nfi.tkb.${k}:\n  ret i32 %fi.tkrc.${k}\nfi.sc.${k}:\n")
+  c.body.push("  %fi.src.${k} = call i32 @keel_rt_call_indirect(ptr %rt, ptr %frame, i32 ${dst}${inl.slots(c, a)}, i32 ${sp}, i32 ${pc}) cold\n  %fi.sok.${k} = icmp eq i32 %fi.src.${k}, 0\n  br i1 %fi.sok.${k}, label %fi.scont.${k}, label %fi.sbail.${k}\nfi.sbail.${k}:\n  br label %suspend_bail\nfi.scont.${k}:\n  %fi.svp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${dst}, i32 1\n  %fi.sv.${k} = load i64, ptr %fi.svp.${k}, align 8${tbaa7}\n  br label %fi.join.${k}\nfi.join.${k}:\n  %fi.out.${k} = phi i64 [ ${fval}, %fi.done.${k} ], [ %fi.sv.${k}, %fi.scont.${k} ]\n")
+  bail_edges.push(("%fi.src.${k}", "fi.sbail.${k}"))
+  inl.unbox_bind(c, plan, regs, dst, .TInt, "%fi.out.${k}")
+  true
+}
+
+pub fn try_emit_boxed_call_indirect_ii_i(
+  c: inl.InlineState, ctfe_reachable: Bool, resume_pcs: Map[(Int, Int), Int],
+  bi: Int, ii: Int, ins: ir.Instr, span: String
+) -> Bool / Mut {
+  if ctfe_reachable || c.loc != "" || !is_fast_ii_i_call(c.slot_types, ins) { return false }
+  let a = ins.args
+  let dst = ins.dst
+  let k = inl.fresh(c)
+  let a0 = inl.unbox_from_slot(c, a[1], .TInt)
+  let a1 = inl.unbox_from_slot(c, a[2], .TInt)
+  c.body.push("  ; keel.boxed_fast_call_indirect_ii_i\n  %fi.tbl.${k} = call ptr @keel_fast_ii_i_table(ptr %rt, ptr %frame)\n")
+  let fval = emit_closure_lookup_and_call(c, k, "%fi.tbl.${k}", a[0], a0, a1, "fi.slow.${k}", "fi.done.${k}")
+  inl.scalar_word(c, dst, abi.val_int, fval)
+  c.body.push("  br label %fi.join.${k}\nfi.slow.${k}:\n")
+  let (pc, next_lbl) = match resume_pcs.get((bi, ii)) {
+    .Some(p) => (p, "resume_${p}"),
+    .None => (-1, "fi.scont.${k}")
+  }
+  c.body.push("  %fi.src.${k} = call i32 @keel_rt_call_indirect(ptr %rt, ptr %frame, i32 ${dst}${inl.slots(c, a)}, i32 ${span}, i32 ${pc}) cold\n")
+  inl.checked(c, "%fi.src.${k}", next_lbl)
+  c.body.push("  br label %fi.join.${k}\nfi.join.${k}:\n")
+  true
+}
+
+// ---- Part B: Lightweight / inline defer cleanup analysis & emission ----
+
+const cleanup_direct_0: Int = 1
+const cleanup_direct_1: Int = 2
+const cleanup_atomic_fetch_add: Int = 3
+
+pub fn empty_fast_defers() -> Map[String, Int] / {} =
+  Map[String, Int].build { _ => unit }
+
+fn match_atomic_fetch_add_defer(f: ir.Func) -> Option[Int] / Mut {
+  if f.params.len != 1 || f.params[0] != ir.IrTy.TAtomic(.TInt) || f.ret != ir.IrTy.TUnit || f.blocks.len != 1 {
+    return .None
+  }
+  let b = f.blocks[0]
+  if b.params.len != 1 { return .None }
+  let p0 = b.params[0].0
+  let lits = MutMap[Int, Int].new()
+  let mut found = false
+  let mut delta = 0
+  let mut ok = true
+  b.code.for_each(ins => match ins.op {
+    .Lit(.LInt(v)) if ins.dst != p0 => ignore(lits.insert(ins.dst, v)),
+    .Lit(.LUnit) if ins.dst != p0 => unit,
+    .AtomicOp("fetch_add") if !found && ins.dst != p0 && ins.args.len == 2 && ins.args[0] == p0 =>
+      match lits.get(ins.args[1]) {
+        .Some(d) => { found = true; delta = d },
+        .None => ok = false
+      },
+    _ => ok = false
+  })
+  if !ok || !found { return .None }
+  match b.term {
+    .Return(_) => .Some(delta),
+    _ => .None
+  }
+}
+
+pub fn plan_fast_defers(funcs: List[ir.Func], has_dbg: Bool) -> Map[String, Int] / Mut {
+  if has_dbg { return empty_fast_defers() }
+  Map[String, Int].build { out =>
+    funcs.for_each(f => match match_atomic_fetch_add_defer(f) {
+      .Some(delta) => ignore(out.insert(f.name, delta)),
+      .None => unit
+    })
+  }
+}
+
+fn bump_count(m: MutMap[Int, Int], slot: Int) -> Unit / Mut {
+  let next = match m.get(slot) { .Some(n) => n + 1, .None => 1 }
+  ignore(m.insert(slot, next))
+}
+
+pub fn plan_inline_defers(f: ir.Func, disabled: Bool) -> Map[(Int, Int), (String, Int, Int)] / Mut {
+  if disabled { return Map[(Int, Int), (String, Int, Int)].build { _ => unit } }
+  let mut has_defer = false
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .DeferPush => has_defer = true,
+    _ => unit
+  }))
+  if !has_defer { return Map[(Int, Int), (String, Int, Int)].build { _ => unit } }
+  let defs = MutMap[Int, Int].new()
+  let uses = MutMap[Int, Int].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => bump_count(defs, p.0))
+    b.code.for_each(ins => {
+      bump_count(defs, ins.dst)
+      ins.args.for_each(s => bump_count(uses, s))
+    })
+    match b.term {
+      .Goto(e) => e.args.for_each(s => bump_count(uses, s)),
+      .Branch(v, y, n) => {
+        bump_count(uses, v)
+        y.args.for_each(s => bump_count(uses, s))
+        n.args.for_each(s => bump_count(uses, s))
+      },
+      .SwitchTag(v, cs, fb) => {
+        bump_count(uses, v)
+        cs.for_each(p => p.1.args.for_each(s => bump_count(uses, s)))
+        fb.args.for_each(s => bump_count(uses, s))
+      },
+      .Return(v) => bump_count(uses, v),
+      .TailSelf(xs) => xs.for_each(s => bump_count(uses, s)),
+      .Unreachable => unit
+    }
+  })
+  Map[(Int, Int), (String, Int, Int)].build { out =>
+    f.blocks.for_each(b => {
+      let mut ii = 0
+      while ii + 1 < b.code.len {
+        let ins0 = b.code[ii]
+        let ins1 = b.code[ii + 1]
+        match (ins0.op, ins1.op) {
+          (.ClosureMake(name), .DeferPush) if ins0.args.len <= 1 && ins1.args.len == 1 &&
+              ins1.args[0] == ins0.dst && ins0.dst != ins1.dst &&
+              defs.get(ins0.dst) == .Some(1) && uses.get(ins0.dst) == .Some(1) => {
+            let cap_slot = if ins0.args.len == 1 { ins0.args[0] } else { -1 }
+            ignore(out.insert((b.label, ii), (name, cap_slot, ins1.dst)))
+            ii = ii + 2
+          },
+          _ => ii = ii + 1
+        }
+      }
+    })
+  }
+}
+
+pub fn emit_fast_defer_push(c: inl.InlineState, fn_id_op: String,
+                            fast_defers: Map[String, Int], name: String,
+                            cap_slot: Int, dst: Int) -> Unit / Mut {
+  inl.clear_verified_noms(c)
+  let (mode, imm) = if cap_slot < 0 {
+    (cleanup_direct_0, 0)
+  } else {
+    match fast_defers.get(name) {
+      .Some(delta) => (cleanup_atomic_fetch_add, delta),
+      .None => (cleanup_direct_1, 0)
+    }
+  }
+  let k = inl.fresh(c)
+  c.body.push("  %fdp.rc.${k} = call i32 @keel_fast_defer_push(ptr %rt, ptr %frame, i32 ${dst}, i32 ${fn_id_op}, i32 ${mode}, i32 ${cap_slot}, i64 ${imm})${c.loc}\n")
+  inl.checked(c, "%fdp.rc.${k}", "fdp.cont.${k}")
+}

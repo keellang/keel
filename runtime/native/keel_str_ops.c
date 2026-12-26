@@ -139,19 +139,7 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
     if (op[0] == 'r' && argc == 1 && strcmp(op, "rune_len") == 0) {
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: rune_len", span_id);
-        size_t slen = s->len;
-        const uint8_t *raw = (const uint8_t *)s->data;
-        size_t ascii = keel_ascii_prefix_len(raw, slen);
-        size_t rune_count = ascii;
-        if (ascii < slen) {
-            size_t off = ascii;
-            while (off < slen) {
-                int64_t dummy = 0;
-                off += utf8_decode_one(raw, slen, off, &dummy);
-                rune_count++;
-            }
-        }
-        frame->hdr.slots[dst] = keel_val_int((int64_t)rune_count);
+        frame->hdr.slots[dst] = keel_val_int((int64_t)keel_utf8_rune_count((const uint8_t *)s->data, s->len));
         return KEEL_OK;
     }
     if (op[0] == 'r' && argc == 1 && (strcmp(op, "runes") == 0 || strcmp(op, "rune_spans") == 0)) {

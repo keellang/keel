@@ -1,0 +1,383 @@
+package keel_self_hosted_tests version "1.0.0"
+module w74_native_fast_dispatch_test
+
+import package std module path
+import package keel_compiler module pkg.mod_graph as graph
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module build.build_cache as bc
+import package keel_compiler module build.incremental_build as ibuild
+
+fn fd_has_sub(hay: String, needle: String) -> Bool / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  if nb.len > hb.len { return false }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn fd_make_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_w74_fd_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+fn fd_eval_ok(v: iv.Verified) -> Result[String, String] / {IO, Mut, Async} {
+  let o = await ir_eval.eval_program(v)
+  match o.result {
+    .Ok(x) => .Ok(ev.show_value(x)),
+    .Err(f) => .Err("eval panicked: ${f.primary}@${f.at.line}")
+  }
+}
+
+fn fd_run_monolithic_fast_json(rt_dir: String, tag: String, v: iv.Verified) -> Result[String, String] / {IO, Mut} {
+  let ll = lemit.emit_program_with_reuse_options(labi.native64(), v, false, true, .ModeExe)
+  let dir = fd_make_temp_dir(tag)?
+  defer { bc.remove_tree(dir) }
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "${tag}${suffix}")
+  lc.native.compile_native(labi.native64(), ll, exe, .Some(rt_dir))?
+  let (_, out_b, _) = lc.run_executable_json(exe, true, .None, [], .None)?
+  out_b.to_string()
+}
+
+pub fn test_w74_fast_dispatch_ir_markers_and_debug_guard() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn mega(n: Int) -> Int / {} {",
+    "  let f0: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b.wrapping_mul(3))",
+    "  let f1: fn(Int, Int) -> Int / {} = (a, b) => (a ^ b).wrapping_mul(5)",
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f0, f1]",
+    "  let mut acc = 7",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    let f = tbl[i & 1]",
+    "    acc = f(acc, i)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn clean_atom(c: Atomic[Int]) -> Int / Mut {",
+    "  defer { ignore(c.fetch_add(1)) }",
+    "  42",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let c = Atomic[Int].new(0)",
+    "  mega(20).wrapping_add(clean_atom(c)).wrapping_add(c.load())",
+    "}"
+  ].join("\n")
+  let raw_v = ir_source.lower("fd_markers.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let ll = lemit.emit_program_with_reuse_options(labi.native64(), opt_v, false, true, .ModeExe)
+  if !fd_has_sub(ll, "call i32 @keel_fast_closure_make_ii_i(") {
+    return .Err("expected @keel_fast_closure_make_ii_i in release LLVM IR")
+  }
+  if !fd_has_sub(ll, "call ptr @keel_fast_ii_i_table(") {
+    return .Err("expected @keel_fast_ii_i_table in release LLVM IR")
+  }
+  if !fd_has_sub(ll, "; keel.fast_call_indirect_ii_i") {
+    return .Err("expected fast_call_indirect_ii_i marker in release LLVM IR")
+  }
+  if !fd_has_sub(ll, "_ii_i(i64 %a, i64 %b) nounwind") {
+    return .Err("expected _ii_i wrapper thunk in release LLVM IR")
+  }
+  if !fd_has_sub(ll, "call i32 @keel_fast_defer_push(") {
+    return .Err("expected @keel_fast_defer_push in release LLVM IR")
+  }
+  // Debug mode must disable fast dispatch thunks and fused fast defer push.
+  let dbg_ll = lemit.emit_program_with_reuse_options(labi.native64(), opt_v, true, true, .ModeExe)
+  if fd_has_sub(dbg_ll, "_ii_i(i64 %a, i64 %b)") {
+    return .Err("debug LLVM IR must not emit _ii_i thunks")
+  }
+  if fd_has_sub(dbg_ll, "call i32 @keel_fast_defer_push(") {
+    return .Err("debug LLVM IR must not emit @keel_fast_defer_push")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w74_fast_dispatch_runtime_semantics_and_par_map() -> Result[Unit, String] / {IO, Mut, Async} {
+  let rt_dir = lc.default_runtime_dir()?
+  let src = [
+    "fn mega_unbox(n: Int, bias: Int) -> Int / {} {",
+    "  let f0: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b.wrapping_mul(3))",
+    "  let f1: fn(Int, Int) -> Int / {} = (a, b) => (a ^ b).wrapping_mul(5).wrapping_add(1)",
+    "  let f2: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_sub(b).wrapping_add(a >>> 3)",
+    "  let f3: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b).wrapping_add(bias)", // capturing fallback!
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f0, f1, f2, f3]",
+    "  let mut acc = 17",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    let f = tbl[i & 3]",
+    "    acc = f(acc, i)",
+    "    // Same-slot aliasing check: f(x, x)",
+    "    if (i & 7) == 0 { acc = acc.wrapping_add(f(i, i)) }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn mega_boxed_gc(n: Int) -> Int / Mut {",
+    "  let f0: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_mul(7) ^ b",
+    "  let f1: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b.wrapping_mul(11))",
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f0, f1]",
+    "  let mut acc = 3",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    // Force young allocations between closure creation and indirect call",
+    "    let trash = [i, i + 1, i + 2, i + 3]",
+    "    let f = tbl[(i + trash.len) & 1]",
+    "    acc = f(acc, i)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn test_panics_and_recover() -> Int / Mut {",
+    "  let f_ovf: fn(Int, Int) -> Int / {} = (a, b) => a + b",
+    "  let f_div: fn(Int, Int) -> Int / {} = (a, b) => a / b",
+    "  let f_pan: fn(Int, Int) -> Int / {} = (a, b) => if a == b { panic(\"boom_ii_i\") } else { a.wrapping_add(b) }",
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f_ovf, f_div, f_pan]",
+    "  let mut score = 0",
+    "  let f0 = tbl[0]",
+    "  match recover { f0(9223372036854775807, 1) } {",
+    "    .Ok(_) => unit,",
+    "    .Err(err) => if err.primary == \"integer overflow\" { score = score + 1 }",
+    "  }",
+    "  let f1 = tbl[1]",
+    "  match recover { f1(10, 0) } {",
+    "    .Ok(_) => unit,",
+    "    .Err(err) => if err.primary == \"division by zero\" { score = score + 2 }",
+    "  }",
+    "  let f2 = tbl[2]",
+    "  match recover { f2(9, 9) } {",
+    "    .Ok(_) => unit,",
+    "    .Err(err) => if err.primary == \"boom_ii_i\" { score = score + 4 }",
+    "  }",
+    "  // Fast path still healthy right after recovered panics:",
+    "  if f2(10, 20) == 30 { score = score + 8 }",
+    "  score",
+    "}",
+    "fn test_defer_lifo_and_spill() -> Int / Mut {",
+    "  let log = MutList[Int].new()",
+    "  let c = Atomic[Int].new(10)",
+    "  // 5 nested defers force inline_guards[2] spill -> heap realloc -> cleanup",
+    "  fn inner(log: MutList[Int], c: Atomic[Int], do_panic: Bool) -> Int / Mut {",
+    "    defer { log.push(1) }",
+    "    defer { ignore(c.fetch_add(5)) }",
+    "    defer { log.push(2) }",
+    "    defer { ignore(c.fetch_add(-2)) }",
+    "    defer { let _z = 1 + 1 }", // 0-capture defer (DIRECT_0)
+    "    if do_panic { panic(\"inner_fail\") }",
+    "    99",
+    "  }",
+    "  let r1 = inner(log, c, false)",
+    "  let mut r2 = 0",
+    "  match recover { inner(log, c, true) } {",
+    "    .Ok(_) => unit,",
+    "    .Err(err) => if err.primary == \"inner_fail\" { r2 = 1 }",
+    "  }",
+    "  // LIFO check: [2, 1, 2, 1], counter: 10 + (-2 + 5) * 2 = 16",
+    "  let lifo_ok = if log.len == 4 && log[0] == 2 && log[1] == 1 && log[2] == 2 && log[3] == 1 { 1 } else { 0 }",
+    "  r1.wrapping_mul(1000).wrapping_add(r2.wrapping_mul(100)).wrapping_add(lifo_ok.wrapping_mul(10)).wrapping_add(c.load())",
+    "}",
+    "fn test_atomic_defer_overflow_recover() -> Int / Mut {",
+    "  let c = Atomic[Int].new(9223372036854775807)",
+    "  fn bump(c: Atomic[Int]) -> Int / Mut {",
+    "    defer { ignore(c.fetch_add(1)) }",
+    "    7",
+    "  }",
+    "  match recover { bump(c) } {",
+    "    .Ok(_) => 0,",
+    "    .Err(err) => if err.primary == \"integer overflow\" && c.load() == 9223372036854775807 { 1 } else { 0 }",
+    "  }",
+    "}",
+    "fn par_f0(a: Int, b: Int) -> Int / {} = a.wrapping_add(b.wrapping_mul(3))",
+    "fn par_f1(a: Int, b: Int) -> Int / {} = (a ^ b).wrapping_add(7)",
+    "fn test_par_map_worker_safety() -> Int / {} {",
+    "  // Register par_f0/par_f1 on parent_rt->fast_ii_i_tbl before par.map spawns workers",
+    "  let pre: List[Sendable fn(Int, Int) -> Int / {}] = [par_f0, par_f1]",
+    "  let warm = pre[0](1, 2).wrapping_add(pre[1](3, 4))",
+    "  let xs = List[Int].build { out =>",
+    "    let mut i = 0",
+    "    while i < 128 { out.push(i); i = i + 1 }",
+    "  }",
+    "  let ys = par.map(xs, x => {",
+    "    let g: fn(Int, Int) -> Int / {} = (p, q) => p.wrapping_mul(2).wrapping_add(q)",
+    "    let f = pre[x & 1]",
+    "    f(x, x + 1).wrapping_add(g(x, 5))",
+    "  })",
+    "  let mut sum = warm",
+    "  let mut i = 0",
+    "  while i < ys.len { sum = sum.wrapping_add(ys[i]); i = i + 1 }",
+    "  sum",
+    "}",
+    "fn main() -> (Int, Int, Int, Int, Int, Int) / Mut {",
+    "  (mega_unbox(200, 13), mega_boxed_gc(200), test_panics_and_recover(), test_defer_lifo_and_spill(), test_atomic_defer_overflow_recover(), test_par_map_worker_safety())",
+    "}"
+  ].join("\n")
+  let raw_v = ir_source.lower("fd_sem.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let eval_val = await fd_eval_ok(opt_v)?
+  let nat_json = fd_run_monolithic_fast_json(rt_dir, "fd_sem", opt_v)?
+  let want = "\"value\":\"${eval_val}\""
+  if !fd_has_sub(nat_json, "\"status\":\"ok\"") || !fd_has_sub(nat_json, want) {
+    return .Err("monolithic native mismatch vs ir_eval: want ${want}, got ${nat_json}")
+  }
+  // Verify depth guard fallback near native default max_call_depth=512:
+  let depth_src = [
+    "fn deep_rec(d: Int, f: fn(Int, Int) -> Int / {}) -> Int / {} {",
+    "  if d <= 0 { f(10, 20) } else { deep_rec(d - 1, f).wrapping_add(1) }",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let f: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b)",
+    "  let ok_v = deep_rec(498, f)",
+    "  let mut ovf_ok = 0",
+    "  match recover { deep_rec(600, f) } {",
+    "    .Ok(_) => unit,",
+    "    .Err(err) => if err.primary == \"stack overflow\" { ovf_ok = 1 }",
+    "  }",
+    "  ok_v.wrapping_mul(10).wrapping_add(ovf_ok)",
+    "}"
+  ].join("\n")
+  let dv = ir_opt.optimize(ir_opt.default_config(), ir_source.lower("fd_depth.keel", depth_src)?)?
+  let djson = fd_run_monolithic_fast_json(rt_dir, "fd_depth", dv)?
+  if !fd_has_sub(djson, "\"status\":\"ok\"") || !fd_has_sub(djson, "\"value\":\"5281\"") {
+    return .Err("depth guard fallback expected 5281, got: ${djson}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w74_fast_dispatch_exact_panic_span_and_suppressed_defer() -> Result[Unit, String] / {IO, Mut, Async} {
+  let rt_dir = lc.default_runtime_dir()?
+  // 1. Exact span_id when panicking inside a fast-eligible (Int, Int) -> Int closure
+  let span_src = [
+    "fn main() -> Int / {} {",                                            // line 1
+    "  let f0: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b)",   // line 2
+    "  let f1: fn(Int, Int) -> Int / {} = (a, b) => {",                   // line 3
+    "    a + b",                                                          // line 4 (overflow span!)
+    "  }",                                                                // line 5
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f0, f1]",               // line 6
+    "  let g = tbl[1]",                                                   // line 7
+    "  g(9223372036854775807, 1)",                                        // line 8
+    "}"                                                                   // line 9
+  ].join("\n")
+  let v1 = ir_opt.optimize(ir_opt.default_config(), ir_source.lower("fd_span.keel", span_src)?)?
+  let j1 = fd_run_monolithic_fast_json(rt_dir, "fd_span", v1)?
+  if !fd_has_sub(j1, "\"status\":\"panic\"") || !fd_has_sub(j1, "integer overflow") || !fd_has_sub(j1, "\"line\":4,") {
+    return .Err("fast closure panic expected line 4 overflow, got: ${j1}")
+  }
+
+  // 2. Suppressed panic chaining when Atomic[Int] fast defer overflows during panic unwind!
+  let sup_src = [
+    "fn work(c: Atomic[Int]) -> Int / Mut {",                             // line 1
+    "  defer { ignore(c.fetch_add(1)) }",                                 // line 2 (suppressed overflow!)
+    "  panic(\"primary_err\")",                                           // line 3
+    "}",                                                                  // line 4
+    "fn main() -> Int / Mut {",                                           // line 5
+    "  let c = Atomic[Int].new(9223372036854775807)",                     // line 6
+    "  work(c)",                                                          // line 7
+    "}"                                                                   // line 8
+  ].join("\n")
+  let v2 = ir_opt.optimize(ir_opt.default_config(), ir_source.lower("fd_sup.keel", sup_src)?)?
+  let j2 = fd_run_monolithic_fast_json(rt_dir, "fd_sup", v2)?
+  if !fd_has_sub(j2, "\"primary\":\"primary_err\"") ||
+     !fd_has_sub(j2, "\"suppressed\":[[\"integer overflow\"") {
+    return .Err("atomic fast defer overflow during unwind missing suppressed chain: ${j2}")
+  }
+
+  // 2b. Suppressed panic chaining for panicking 0-cap and 1-cap fast defers (DIRECT_0 / DIRECT_1)
+  let sup_src2 = [
+    "fn work2(c: Atomic[Int]) -> Int / Mut {",
+    "  defer { ignore(c.fetch_add(10)) }",
+    "  defer { panic(\"sec_d0\") }",
+    "  defer { ignore(c.load()); panic(\"sec_d1\") }",
+    "  panic(\"pri_d\")",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let c = Atomic[Int].new(0)",
+    "  work2(c)",
+    "}"
+  ].join("\n")
+  let v2b = ir_opt.optimize(ir_opt.default_config(), ir_source.lower("fd_sup2.keel", sup_src2)?)?
+  let j2b = fd_run_monolithic_fast_json(rt_dir, "fd_sup2", v2b)?
+  if !fd_has_sub(j2b, "\"primary\":\"pri_d\"") ||
+     !fd_has_sub(j2b, "\"sec_d1\"") ||
+     !fd_has_sub(j2b, "\"sec_d0\"") {
+    return .Err("direct fast defer suppressed panic chain mismatch: ${j2b}")
+  }
+
+  // 3. Split-unit (`llvm_reloc`) build + run exercising both fast indirect dispatch & fast defer!
+  let dir = fd_make_temp_dir("split")?
+  let ws = path.join(dir, "app")
+  let src_dir = path.join(ws, "src")
+  io.create_dir(ws)?
+  io.create_dir(src_dir)?
+  io.write_file(path.join(ws, "keel.toml"), "[package]\nname = \"w74_fd_app\"\nversion = \"0.1.0\"\n")?
+  let split_src = [
+    "package w74_fd_app version \"0.1.0\"",
+    "module main",
+    "fn work(c: Atomic[Int], boom: Bool) -> Int / Mut {",
+    "  defer { ignore(c.fetch_add(1)) }",
+    "  if boom { panic(\"split_boom\") }",
+    "  11",
+    "}",
+    "fn run_mega(n: Int) -> Int / {} {",
+    "  let f0: fn(Int, Int) -> Int / {} = (a, b) => a.wrapping_add(b.wrapping_mul(3))",
+    "  let f1: fn(Int, Int) -> Int / {} = (a, b) => (a ^ b).wrapping_add(1)",
+    "  let tbl: List[fn(Int, Int) -> Int / {}] = [f0, f1]",
+    "  let mut acc = 5",
+    "  let mut i = 0",
+    "  while i < n { let f = tbl[i & 1]; acc = f(acc, i); i = i + 1 }",
+    "  acc",
+    "}",
+    "pub fn main() -> Int / Mut {",
+    "  let c = Atomic[Int].new(0)",
+    "  let a = run_mega(100)",
+    "  let b = work(c, false)",
+    "  let mut p = 0",
+    "  match recover { work(c, true) } { .Ok(_) => unit, .Err(_) => p = 1 }",
+    "  a.wrapping_add(b).wrapping_add(c.load().wrapping_mul(100)).wrapping_add(p)",
+    "}"
+  ].join("\n")
+  io.write_file(path.join(src_dir, "main.keel"), split_src)?
+  let g = match graph.load_project_with(ws, .RootEntry, .None, .None) {
+    .Ok(gr) => gr,
+    .Err(d) => { bc.remove_tree(dir); return .Err("load_project_with failed: ${d.message}") }
+  }
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "w74_fd_app${suffix}")
+  let bres = ibuild.build_project_graph_with_reuse(
+    .CacheDisabled, false, .None, .Some("-O2"), .Some(true), false, false, false, .ArchHost, rt_dir, exe, g
+  )
+  match bres {
+    .Err(e) => { bc.remove_tree(dir); return .Err("split build failed: ${e}") },
+    .Ok(_) => unit
+  }
+  let (rc, out_b, _) = lc.run_executable_json(exe, true, .None, [], .None)?
+  let out_s = out_b.to_string()?
+  bc.remove_tree(dir)
+  if rc != 0 || !fd_has_sub(out_s, "\"status\":\"ok\"") {
+    return .Err("split-unit execution failed rc=${rc}: ${out_s}")
+  }
+  .Ok(unit)
+}

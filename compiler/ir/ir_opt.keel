@@ -152,6 +152,12 @@ fn arg_ty(d: Facts, i: ir.Instr) -> ir.IrTy / {} = need(d.types.get(i.args[0]))
 fn immutable_record(d: Facts, name: String) -> Bool / {} =
   match record_fields_opt(d.schemas, name) { .Some(_) => true, .None => false }
 
+fn is_showable_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true, .TString => true,
+  .TU8x16 => true, .TI32x4 => true, .TI64x2 => true, .TF64x2 => true,
+  _ => false
+}
+
 fn total(d: Facts, i: ir.Instr) -> Bool / {} = match i.op {
   .Lit(_) => true,
   .Unary(op) => op == "~" || op == "!" || (op == "-" && arg_ty(d, i) == ir.IrTy.TFloat),
@@ -163,10 +169,11 @@ fn total(d: Facts, i: ir.Instr) -> Bool / {} = match i.op {
     "wrapping_neg", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_shl",
     "wrapping_shr", "wrapping_ushr", "saturating_neg", "saturating_add", "saturating_sub",
     "saturating_mul", "to_float", "to_bits", "to_string"], op),
-  .StringOp(op) => r.has(["empty", "from_string", "bytes", "byte_len", "concat", "len", "show", "to_string"], op),
+  .StringOp(op) => r.has(["empty", "from_string", "bytes", "byte_len", "runes", "concat", "len", "show", "to_string"], op),
   .SimdOp(op) => !is_simd_load(op),
   .TupleMake => true, .TupleGet(_) => true, .Copy(_) => true, .Variant(_, _) => true,
   .TagIs(_) => true, .Payload(_) => true, .ListMake => true, .ClosureMake(_) => true,
+  .EvidenceMake(_) => true,
   .Construct(n) => immutable_record(d, n),
   .FieldGet(k) => match arg_ty(d, i) {
     .TNominal(n, _) => immutable_record(d, n),
@@ -204,6 +211,7 @@ fn gvn_key(d: Facts, i: ir.Instr) -> Option[String] / {} {
     .Lit(_) => return .None,
     .ListMake => return .None,
     .ClosureMake(_) => return .None,
+    .EvidenceMake(_) => return .None,
     _ => { if !total(d, i) { return .None } }
   }
   let args = i.args
@@ -542,8 +550,75 @@ fn try_projection_rest(d: Facts, i: ir.Instr) -> Rewrite / {} {
   .Keep
 }
 
+fn try_string_peephole(d: Facts, i: ir.Instr) -> Rewrite / {} {
+  match i.op {
+    .CallWitness("show") if i.args.len == 2 && i.ty == ir.IrTy.TString => {
+      match d.defs.get(i.args[0]) {
+        .Some(ev) if ev.op == ir.Opcode.EvidenceMake("$Show") && ev.args.len == 0 => {
+          let vt = need(d.types.get(i.args[1]))
+          if vt == ir.IrTy.TString { return .Alias(i.args[1]) }
+          if is_showable_ty(vt) {
+            match lit(d, i.args[1]) {
+              .Some(v) => return show_literal(v),
+              .None => unit
+            }
+          }
+        },
+        _ => unit
+      }
+    },
+    .CollectionOp("join") if i.args.len == 2 && i.ty == ir.IrTy.TString => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if src.op == ir.Opcode.ListMake => {
+          if src.args.len == 0 { return literal(.LString("")) }
+          if src.args.len == 1 && need(d.types.get(src.args[0])) == ir.IrTy.TString { return .Alias(src.args[0]) }
+          match lit(d, i.args[1]) {
+            .Some(.LString(sep)) => {
+              let mut all_lit = true
+              let parts = List[String].build { out =>
+                let mut k = 0
+                while k < src.args.len {
+                  match lit(d, src.args[k]) {
+                    .Some(.LString(s)) => out.push(s),
+                    _ => { all_lit = false; break }
+                  }
+                  k = k + 1
+                }
+              }
+              if all_lit { return literal(.LString(parts.join(sep))) }
+              if src.args.len == 2 && sep == "" &&
+                 need(d.types.get(src.args[0])) == ir.IrTy.TString &&
+                 need(d.types.get(src.args[1])) == ir.IrTy.TString {
+                return .Replace(.StringOp("concat"), [src.args[0], src.args[1]])
+              }
+            },
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+    },
+    .CollectionOp("len") if i.args.len == 1 && i.ty == ir.IrTy.TInt => {
+      match d.defs.get(i.args[0]) {
+        .Some(src) if src.op == ir.Opcode.ListMake => return literal(.LInt(src.args.len)),
+        .Some(src) if src.op == ir.Opcode.StringOp("runes") && src.args.len == 1 => {
+          match lit(d, src.args[0]) {
+            .Some(.LString(s)) => return literal(.LInt(s.runes().len)),
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+    },
+    _ => unit
+  }
+  .Keep
+}
+
 fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} = match i.op {
   .CallIndirect => try_devirt_closure(d, i),
+  .CallWitness(_) => try_string_peephole(d, i),
+  .CollectionOp(_) => try_string_peephole(d, i),
   _ => try_projection_rest(d, i)
 }
 
@@ -996,10 +1071,7 @@ fn compact_slots_if_sparse(bs: List[ir.Block]) -> List[ir.Block] / Mut {
     b.params.for_each(p => { def_count = def_count + 1; if p.0 > max_id { max_id = p.0 } })
     b.code.for_each(i => { def_count = def_count + 1; if i.dst > max_id { max_id = i.dst } })
   })
-  let slot_count = max_id + 1
-  let raw_dense = def_count * 16 + 4096
-  let dense_limit = if raw_dense > 1048576 { 1048576 } else { raw_dense }
-  if slot_count <= dense_limit { return bs }
+  if max_id + 1 <= def_count { return bs }
   let remap = MutMap[Int, Int].new()
   let mut next = 0
   bs.for_each(b => {
@@ -1100,7 +1172,14 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
     if c.enable_const_fold || c.enable_algebraic || c.enable_projection || c.enable_gvn {
       cur = forward(c, st, schemas, cur)
     }
-    if c.enable_cfg_simplify { cur = simplify_cfg(cur, st) }
+    if c.enable_cfg_simplify {
+      cur = simplify_cfg(cur, st)
+      let (sunk_f, sunk_n) = opt_mut.sink_pure_diamond_tails(schemas, cur)
+      if sunk_n > 0 {
+        cur = sunk_f
+        st.set(0, st[0].copy(st_cfg_simplifications = st[0].st_cfg_simplifications + sunk_n))
+      }
+    }
     if c.enable_dce { cur = dce(cur, schemas, st) }
     changed = before != st[0]
     rounds = rounds + 1
@@ -1112,7 +1191,14 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
     if c.enable_const_fold || c.enable_algebraic || c.enable_projection || c.enable_gvn {
       cur = forward(c, st, schemas, cur)
     }
-    if c.enable_cfg_simplify { cur = simplify_cfg(cur, st) }
+    if c.enable_cfg_simplify {
+      cur = simplify_cfg(cur, st)
+      let (sunk_f, sunk_n) = opt_mut.sink_pure_diamond_tails(schemas, cur)
+      if sunk_n > 0 {
+        cur = sunk_f
+        st.set(0, st[0].copy(st_cfg_simplifications = st[0].st_cfg_simplifications + sunk_n))
+      }
+    }
     if c.enable_dce { cur = dce(cur, schemas, st) }
     rounds = rounds + 1
   }
@@ -1174,7 +1260,7 @@ pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[
           let cfg = if has_copy { c.copy(enable_projection = false, enable_cfg_simplify = false) } else { c }
           optimize_mut_func(cfg, st, sroa_p.schemas, f)
         }
-        else { f }
+        else { f.copy(blocks = compact_slots_if_sparse(f.blocks)) }
       })
       sroa_p.copy(functions = post)
     } else { sroa_p }

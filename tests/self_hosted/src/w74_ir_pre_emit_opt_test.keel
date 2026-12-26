@@ -1,0 +1,405 @@
+package keel_self_hosted_tests version "1.0.0"
+module w74_ir_pre_emit_opt_test
+
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn w74p_eval_str(v: iv.Verified) -> Result[String, String] / {IO, Mut, Async} {
+  let o = await ir_eval.eval_program(v)
+  match o.result {
+    .Ok(x) => .Ok(ev.show_value(x)),
+    .Err(f) => .Err("panic:${f.primary}@${f.at.line}:${f.at.col}")
+  }
+}
+
+fn w74p_find_fn(p: ir.Program, name: String) -> Option[ir.Func] / {} {
+  let mut i = 0
+  while i < p.functions.len {
+    if p.functions[i].name == name { return .Some(p.functions[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w74p_count_op(f: ir.Func, want: ir.Opcode) -> Int / {} {
+  let mut n = 0
+  f.blocks.for_each(b => b.code.for_each(i => if i.op == want { n = n + 1 }))
+  n
+}
+
+fn w74p_has_prefix(s: String, prefix: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = prefix.bytes()
+  sb.len >= pb.len && sb[0..<pb.len] == pb
+}
+
+fn w74p_check_opt(tag: String, src: String) -> Result[(iv.Verified, iv.Verified), String] / {IO, Mut, Async} {
+  let unopt = ir_source.lower("${tag}.keel", src)?
+  let (opt1, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  let (opt2, _) = ir_opt.optimize_with_stats(ir_opt.default_config(), unopt)?
+  if iv.digest(opt1) != iv.digest(opt2) {
+    return .Err("${tag}: optimizer is non-deterministic")
+  }
+  let e1 = (await w74p_eval_str(unopt))?
+  let e2 = (await w74p_eval_str(opt1))?
+  if e1 != e2 {
+    return .Err("${tag}: eval parity mismatch unopt=${e1} vs opt=${e2}")
+  }
+  .Ok((unopt, opt1))
+}
+
+// 1. Unconditional SSA slot compaction: every function after opt has max_id + 1 == def_count.
+pub fn test_w74_pre_emit_slot_compaction() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "record Pair(a: Int, b: Int)",
+    "fn mk_pair(x: Int, y: Int) -> Pair / {} = Pair(x + 1, y + 2)",
+    "fn pure_dense(x: Int) -> Int / {} {",
+    "  let p1 = mk_pair(x, x + 3)",
+    "  let p2 = mk_pair(p1.a, p1.b)",
+    "  let unused = p2.a * 7 + 11",
+    "  p2.a + p2.b",
+    "}",
+    "fn mut_dense(n: Int) -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let p = mk_pair(i, acc)",
+    "    let dead = p.a + 1234",
+    "    xs.push(p.a)",
+    "    acc = acc + p.b",
+    "    i = i + 1",
+    "  }",
+    "  acc + xs.len",
+    "}",
+    "fn io_dense(x: Int) -> Int / IO {",
+    "  let f: fn(Int) -> Int / {} = y => y + x",
+    "  let r = f(10)",
+    "  r",
+    "}",
+    "fn main() -> Int / {IO, Mut} {",
+    "  pure_dense(5) + mut_dense(4) + io_dense(3)",
+    "}"
+  ].join("\n")
+
+  let (_, opt_v) = (await w74p_check_opt("w74_compact", src))?
+  let prog = iv.program(opt_v)
+  let mut fi = 0
+  while fi < prog.functions.len {
+    let f = prog.functions[fi]
+    let mut def_count = 0
+    let mut max_id = -1
+    f.blocks.for_each(b => {
+      b.params.for_each(p => { def_count = def_count + 1; if p.0 > max_id { max_id = p.0 } })
+      b.code.for_each(i => { def_count = def_count + 1; if i.dst > max_id { max_id = i.dst } })
+    })
+    if max_id + 1 > def_count {
+      return .Err("sparse slots remaining in ${f.name}: max_id+1=${max_id + 1} > def_count=${def_count}")
+    }
+    fi = fi + 1
+  }
+  .Ok(unit)
+}
+
+// 2. Fine-grained 3-namespace GVN soundness + positive eliminations in ir_opt_mut.
+pub fn test_w74_pre_emit_gvn_three_namespaces_and_aliasing() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "class Box(mut x: Int, mut y: Int)",
+    "class Cursor(src: Bytes, mut pos: Int)",
+    "fn bump_box(b: Box) -> Unit / Mut { b.x = b.x + 100 }",
+    "fn invoke_mut(f: scoped fn() -> Unit / Mut) -> Unit / Mut { f() }",
+    "// Negative guard: aliased FieldSet on b.x MUST invalidate cached a.x.",
+    "fn alias_field_write(a: Box, b: Box) -> Int / Mut {",
+    "  let first = a.x",
+    "  b.x = 99",
+    "  let second = a.x",
+    "  first + second",
+    "}",
+    "// Negative guard: CallDirect MUST invalidate mutable FieldGet.",
+    "fn call_invalidates_mut_field(a: Box) -> Int / Mut {",
+    "  let first = a.x",
+    "  bump_box(a)",
+    "  let second = a.x",
+    "  first + second",
+    "}",
+    "// Positive: disjoint FieldSet(y) preserves cached FieldGet(x).",
+    "fn disjoint_field_preserves(a: Box) -> Int / Mut {",
+    "  let first = a.x",
+    "  a.y = 77",
+    "  let second = a.x",
+    "  first + second",
+    "}",
+    "// Positive: immutable Class field c.src & c.src.len survive FieldSet(pos), BuilderOp, and calls.",
+    "fn immutable_class_field_gvn(c: Cursor, b: Box, idx: Int) -> Int / Mut {",
+    "  let n1 = c.src.len",
+    "  let b0 = c.src[idx]",
+    "  c.pos = c.pos + 1",
+    "  bump_box(b)",
+    "  let built = Bytes.build { out =>",
+    "    let p1 = c.pos",
+    "    out.push_byte(65)",
+    "    let p2 = c.pos",
+    "    out.push_byte(p1 + p2)",
+    "  }",
+    "  let n2 = c.src.len",
+    "  let b1 = c.src[idx]",
+    "  n1 + n2 + b0 + b1 + built.len + c.pos",
+    "}",
+    "// Positive: single-predecessor edge inheritance preserves c.pos across BuilderOp + branch.",
+    "fn single_pred_field_inherit(c: Cursor) -> Int / Mut {",
+    "  let mut acc = 0",
+    "  let built = Bytes.build { out =>",
+    "    let p0 = c.pos",
+    "    out.push_byte(66)",
+    "    if p0 < c.src.len {",
+    "      let p1 = c.pos",
+    "      acc = p0 + p1",
+    "    } else {",
+    "      acc = -1",
+    "    }",
+    "  }",
+    "  acc + built.len",
+    "}",
+    "// Negative + positive for Namespace B (Cell): escaping cell reloads after call; local cell survives.",
+    "fn cell_escape_and_local(b: Box) -> Int / Mut {",
+    "  let mut escaped = 10",
+    "  let mut local_c = 5",
+    "  let e1 = escaped",
+    "  let l1 = local_c",
+    "  invoke_mut(() => { escaped = escaped + 40 })",
+    "  bump_box(b)",
+    "  let e2 = escaped",
+    "  let l2 = local_c",
+    "  e1 + e2 + l1 + l2",
+    "}",
+    "// Negative guard: RecoverEnter handler barrier must not reuse pre-panic GVN across panic.",
+    "fn recover_barrier_mut(x: Int, y: Int, b: Box) -> Int / Mut {",
+    "  b.x = 1",
+    "  let r = recover {",
+    "    b.x = 2",
+    "    x + y",
+    "  }",
+    "  let base = match r { .Ok(v) => v, .Err(_) => b.x }",
+    "  let r2 = recover { x + y }",
+    "  let tail = match r2 { .Ok(v) => v, .Err(_) => 7 }",
+    "  base + tail",
+    "}",
+    "fn main() -> Int / Mut {",
+    "  let b1 = Box(10, 0)",
+    "  let r_alias = alias_field_write(b1, b1)",
+    "  let b2 = Box(5, 0)",
+    "  let r_call = call_invalidates_mut_field(b2)",
+    "  let b3 = Box(12, 0)",
+    "  let r_disj = disjoint_field_preserves(b3)",
+    "  let cur = Cursor(b\"hello\", 1)",
+    "  let r_imm = immutable_class_field_gvn(cur, b3, 0)",
+    "  let r_pred = single_pred_field_inherit(cur)",
+    "  let r_cell = cell_escape_and_local(b3)",
+    "  let r_rec_ok = recover_barrier_mut(3, 4, Box(0, 0))",
+    "  let r_rec_ov = recover_barrier_mut(9223372036854775807, 1, Box(0, 0))",
+    "  r_alias + r_call + r_disj + r_imm + r_pred + r_cell + r_rec_ok + r_rec_ov",
+    "}"
+  ].join("\n")
+
+  let (_, opt_v) = (await w74p_check_opt("w74_gvn3", src))?
+  let prog = iv.program(opt_v)
+
+  // Verify alias_field_write did NOT eliminate the second FieldGet("x").
+  match w74p_find_fn(prog, "alias_field_write") {
+    .Some(f) => if w74p_count_op(f, .FieldGet("x")) < 2 {
+      return .Err("soundness bug: alias_field_write eliminated aliased FieldGet(x)")
+    },
+    .None => return .Err("missing alias_field_write")
+  }
+  // Verify disjoint_field_preserves eliminated the second FieldGet("x").
+  match w74p_find_fn(prog, "disjoint_field_preserves") {
+    .Some(f) => {
+      let gx = w74p_count_op(f, .FieldGet("x"))
+      if gx != 1 {
+        return .Err("expected 1 FieldGet(x) in disjoint_field_preserves, got ${gx}")
+      }
+    },
+    .None => return .Err("missing disjoint_field_preserves")
+  }
+  // Verify immutable_class_field_gvn keeps only 1 FieldGet("src") and 1 Index across mutations/calls.
+  match w74p_find_fn(prog, "immutable_class_field_gvn") {
+    .Some(f) => {
+      let n_src = w74p_count_op(f, .FieldGet("src"))
+      let n_idx = w74p_count_op(f, .Index)
+      if n_src != 1 || n_idx != 1 {
+        return .Err("expected 1 FieldGet(src) and 1 Index in immutable_class_field_gvn, got src=${n_src} idx=${n_idx}")
+      }
+    },
+    .None => return .Err("missing immutable_class_field_gvn")
+  }
+  // Verify single_pred_field_inherit eliminated the second FieldGet("pos") across push_byte + branch.
+  match w74p_find_fn(prog, "single_pred_field_inherit") {
+    .Some(f) => {
+      let n_pos = w74p_count_op(f, .FieldGet("pos"))
+      if n_pos != 1 {
+        return .Err("expected 1 FieldGet(pos) in single_pred_field_inherit, got ${n_pos}")
+      }
+    },
+    .None => return .Err("missing single_pred_field_inherit")
+  }
+  .Ok(unit)
+}
+
+// 3. Shared $Show / join / bytes().len / runes().len peepholes + WASM OP_SHOW_SCALAR guard.
+pub fn test_w74_pre_emit_string_show_join_len_peepholes() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "fn pure_folds(a: String, b: String) -> String / {} {",
+    "  let ok_lit = \"ok\"",
+    "  let s1 = \"\${42}_\${true}_\${ok_lit}\"",
+    "  let empty: List[String] = []",
+    "  let s2 = empty.join(\",\")",
+    "  let s3 = [a].join(\",\")",
+    "  let s4 = [\"x\", \"y\", \"z\"].join(\"-\")",
+    "  let s5 = [a, b].join(\"\")",
+    "  s1.concat(\"|\").concat(s2).concat(\"|\").concat(s3).concat(\"|\").concat(s4).concat(\"|\").concat(s5)",
+    "}",
+    "fn mut_len_folds(s: String) -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  xs.push(s.bytes().len)",
+    "  xs.push(b\"hello\".len)",
+    "  xs.push(\"雪🚀a\".runes().len)",
+    "  let j2 = [s, \"!\"].join(\"\")",
+    "  xs[0] + xs[1] + xs[2] + j2.bytes().len",
+    "}",
+    "// Negative guard: dynamic Int $Show must keep CallWitness(show) (not StringOp(show)) for WASM OP_SHOW_SCALAR.",
+    "fn show_dyn_int(n: Int) -> String / {} = \"v=\${n}\"",
+    "fn main() -> String / Mut {",
+    "  let a = pure_folds(\"hi\", \"there\")",
+    "  let n = mut_len_folds(\"abc\")",
+    "  let d = show_dyn_int(n)",
+    "  \"\${a}#\${d}\"",
+    "}"
+  ].join("\n")
+
+  let (_, opt_v) = (await w74p_check_opt("w74_str_peep", src))?
+  let prog = iv.program(opt_v)
+
+  match w74p_find_fn(prog, "pure_folds") {
+    .Some(f) => {
+      if w74p_count_op(f, .CallWitness("show")) != 0 {
+        return .Err("pure_folds still has CallWitness(show) on literals/strings")
+      }
+      if w74p_count_op(f, .CollectionOp("join")) != 0 {
+        return .Err("pure_folds still has CollectionOp(join) on foldable lists")
+      }
+      if w74p_count_op(f, .StringOp("concat")) == 0 {
+        return .Err("pure_folds expected [a, b].join(\"\") to lower to StringOp(concat)")
+      }
+    },
+    .None => return .Err("missing pure_folds")
+  }
+  match w74p_find_fn(prog, "mut_len_folds") {
+    .Some(f) => {
+      if w74p_count_op(f, .StringOp("bytes")) != 0 {
+        return .Err("mut_len_folds did not eliminate dead StringOp(bytes)")
+      }
+      if w74p_count_op(f, .StringOp("runes")) != 0 {
+        return .Err("mut_len_folds did not eliminate dead StringOp(runes)")
+      }
+      if w74p_count_op(f, .StringOp("byte_len")) == 0 {
+        return .Err("mut_len_folds expected s.bytes().len to rewrite to StringOp(byte_len)")
+      }
+      if w74p_count_op(f, .CollectionOp("join")) != 0 {
+        return .Err("mut_len_folds still has CollectionOp(join)")
+      }
+    },
+    .None => return .Err("missing mut_len_folds")
+  }
+  match w74p_find_fn(prog, "show_dyn_int") {
+    .Some(f) => {
+      let cw = w74p_count_op(f, .CallWitness("show"))
+      let so = w74p_count_op(f, .StringOp("show"))
+      if cw != 1 || so != 0 {
+        return .Err("show_dyn_int violated WASM OP_SHOW_SCALAR guard: CallWitness=${cw} StringOp=${so}")
+      }
+    },
+    .None => return .Err("missing show_dyn_int")
+  }
+  .Ok(unit)
+}
+
+// 4. Single-use pure leaf closure inlining in / Mut callers + pure/multi-ref guards.
+pub fn test_w74_pre_emit_single_use_pure_leaf_closure_inline() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = [
+    "// Single-use pure leaf closure in / Mut caller: devirtualized and inlined.",
+    "fn mut_single_use_leaf(k: Int, v: Int) -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  let add_k: fn(Int) -> Int / {} = x => x + k",
+    "  xs.push(add_k(v))",
+    "  xs[0]",
+    "}",
+    "// Pure caller keeps CallDirect so ir_smt (--verify-opt) stays exact.",
+    "fn pure_single_use_leaf(k: Int, v: Int) -> Int / {} {",
+    "  let add_k: fn(Int) -> Int / {} = x => x + k",
+    "  add_k(v)",
+    "}",
+    "// Multi-ref closure (ref_count >= 2): must NOT be inlined.",
+    "fn make_adder(k: Int) -> fn(Int) -> Int / {} = x => x + k",
+    "fn call_multi_ref(n: Int) -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  let f1 = make_adder(3)",
+    "  let f2 = make_adder(7)",
+    "  xs.push(f1(n) + f2(n))",
+    "  xs[0]",
+    "}",
+    "fn main() -> Int / Mut = mut_single_use_leaf(10, 32) + pure_single_use_leaf(1, 2) + call_multi_ref(5)"
+  ].join("\n")
+
+  let (_, opt_v) = (await w74p_check_opt("w74_clos_inline", src))?
+  let prog = iv.program(opt_v)
+
+  // mut_single_use_leaf must have NO CallDirect or CallIndirect left (closure fully inlined!).
+  match w74p_find_fn(prog, "mut_single_use_leaf") {
+    .Some(f) => {
+      let mut calls = 0
+      f.blocks.for_each(b => b.code.for_each(i => match i.op {
+        .CallDirect(_) => { calls = calls + 1 },
+        .CallIndirect => { calls = calls + 1 },
+        _ => unit
+      }))
+      if calls != 0 {
+        return .Err("mut_single_use_leaf expected 0 calls after pure leaf closure inlining, got ${calls}")
+      }
+    },
+    .None => return .Err("missing mut_single_use_leaf")
+  }
+  // pure_single_use_leaf must stay devirtualized to CallDirect("$closure...") for Z3 --verify-opt parity.
+  match w74p_find_fn(prog, "pure_single_use_leaf") {
+    .Some(f) => {
+      let mut dir_clos = 0
+      f.blocks.for_each(b => b.code.for_each(i => match i.op {
+        .CallDirect(n) if w74p_has_prefix(n, "$closure.") => { dir_clos = dir_clos + 1 },
+        _ => unit
+      }))
+      if dir_clos != 1 {
+        return .Err("pure_single_use_leaf expected 1 devirtualized CallDirect($closure.*), got ${dir_clos}")
+      }
+    },
+    .None => return .Err("missing pure_single_use_leaf")
+  }
+  // call_multi_ref must keep its multi-ref $closure.* calls (NOT inlined because ref_count >= 2).
+  match w74p_find_fn(prog, "call_multi_ref") {
+    .Some(f) => {
+      let mut clos_calls = 0
+      f.blocks.for_each(b => b.code.for_each(i => match i.op {
+        .CallDirect(n) if w74p_has_prefix(n, "$closure.") => { clos_calls = clos_calls + 1 },
+        .CallIndirect => { clos_calls = clos_calls + 1 },
+        _ => unit
+      }))
+      if clos_calls < 2 {
+        return .Err("call_multi_ref expected >= 2 non-inlined closure calls, got ${clos_calls}")
+      }
+    },
+    .None => return .Err("missing call_multi_ref")
+  }
+  .Ok(unit)
+}

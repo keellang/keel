@@ -426,6 +426,30 @@ typedef struct KeelObjClosure {
     KeelVal captures[];
 } KeelObjClosure;
 
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(KeelObjClosure, fn_id) == 24 &&
+               offsetof(KeelObjClosure, len) == 32 &&
+               offsetof(KeelObjClosure, captures) == 40,
+               "KeelObjClosure layout (64-bit)");
+#elif UINTPTR_MAX == UINT32_MAX
+_Static_assert(offsetof(KeelObjClosure, fn_id) == 16 &&
+               offsetof(KeelObjClosure, len) == 20 &&
+               offsetof(KeelObjClosure, captures) == 24,
+               "KeelObjClosure layout (32-bit)");
+#endif
+
+#define KEEL_FAST_II_I_MAX_DEPTH 16
+
+typedef struct KeelFastFnTable {
+    int32_t count;     /* == rt->mod->fn_count (immutable once allocated) */
+    int32_t reserved;  /* 0; keeps fns[] 8-byte aligned on 64-bit and 32-bit */
+    void *fns[];       /* opaque fastcc { i32, i64 }(*)(i64, i64) pointers */
+} KeelFastFnTable;
+
+_Static_assert(offsetof(KeelFastFnTable, count) == 0 &&
+               offsetof(KeelFastFnTable, fns) == 8,
+               "KeelFastFnTable layout must match LLVM { i32, i32, [0 x ptr] }");
+
 typedef struct KeelObjEvidence {
     KeelObjHdr hdr;
     const char *owner;
@@ -577,6 +601,15 @@ typedef enum KeelGuardKind {
     KEEL_GUARD_HANDLER = 1
 } KeelGuardKind;
 
+typedef enum KeelCleanupMode {
+    KEEL_CLEANUP_CLOSURE          = 0, /* g.cleanup is KeelObjClosure* */
+    KEEL_CLEANUP_DIRECT_0         = 1, /* g.handler_pc = fn_id, 0 caps */
+    KEEL_CLEANUP_DIRECT_1         = 2, /* g.handler_pc = fn_id, 1 cap in g.cleanup */
+    KEEL_CLEANUP_ATOMIC_FETCH_ADD = 3  /* 1 cap Atomic[Int] in g.cleanup, delta in g.fast_imm */
+} KeelCleanupMode;
+
+#define KEEL_FRAME_INLINE_GUARDS 2
+
 typedef struct KeelGuard {
     KeelGuardKind kind;
     int32_t handler_pc;
@@ -585,6 +618,7 @@ typedef struct KeelGuard {
     /* Stack-arena watermark at recover entry; epoch 0 = no rewind (INV-062). */
     size_t arena_mark;
     uint64_t arena_epoch;
+    int64_t fast_imm;
 } KeelGuard;
 
 struct KeelFrame {
@@ -617,6 +651,8 @@ struct KeelFrame {
     /* Stack-arena watermark at frame push; epoch 0 = no rewind on pop (INV-062). */
     size_t arena_mark;
     uint64_t arena_epoch;
+    /* Inline guard buffer avoids malloc/free for <= 2 defer/recover guards. */
+    KeelGuard inline_guards[KEEL_FRAME_INLINE_GUARDS];
 };
 
 _Static_assert(offsetof(KeelFrame, hdr) == 0, "KeelFrame.hdr must be at offset 0");
@@ -821,6 +857,10 @@ struct KeelRt {
     uint32_t wait_token_pool_count;
     KeelWaitNode *wait_node_pool;
     uint32_t wait_node_pool_count;
+
+    /* Per-KeelRt fast indirect dispatch side table (owned when fast_ii_i_owned) */
+    KeelFastFnTable *fast_ii_i_tbl;
+    bool fast_ii_i_owned;
 };
 
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
@@ -1098,6 +1138,26 @@ static inline size_t keel_ascii_prefix_len(const uint8_t *data, size_t len) {
     return i;
 }
 
+static inline size_t keel_utf8_rune_count(const uint8_t *data, size_t len) {
+    /* Every KeelObjString ingress boundary enforces strict RFC 3629 UTF-8, so
+     * rune count equals the count of non-continuation bytes ((b & 0xC0) != 0x80). */
+    if (!data || len == 0) return 0;
+    size_t i = 0;
+    size_t count = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8);
+        uint64_t non_cont = (~w | (w << 1)) & 0x8080808080808080ULL;
+        count += (size_t)(((non_cont >> 7) * 0x0101010101010101ULL) >> 56);
+        i += 8;
+    }
+    while (i < len) {
+        if ((data[i] & 0xC0u) != 0x80u) count++;
+        i++;
+    }
+    return count;
+}
+
 bool keel_utf8_is_valid(const uint8_t *data, size_t len);
 KeelVal keel_scalar_string_val(KeelRt *rt, KeelVal v, bool *ok_out);
 KeelVal keel_unwrap_contents(KeelVal v, bool *frozen_err);
@@ -1167,6 +1227,14 @@ void keel_prof_gc_end(KeelRt *rt, KeelFrame *saved_active, bool is_major, uint64
                       uint64_t metric_objs, uint64_t metric_bytes);
 void keel_prof_record_alloc(KeelRt *rt, size_t bytes);
 
+static inline void keel_frame_free_guards(KeelFrame *f) {
+    if (f->guards && f->guards != f->inline_guards) {
+        free(f->guards);
+    }
+    f->guards = NULL;
+    f->guard_cap = 0;
+}
+
 KeelFrame *keel_frame_alloc(KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
 void keel_frame_free(KeelFrame *f);
 KeelFrame *keel_frame_alloc_rt(KeelRt *rt, KeelFrameKind kind, int32_t slot_count, int32_t depth, int32_t last_span);
@@ -1182,6 +1250,11 @@ KeelFrame *keel_fast_enter_sync(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                                 int32_t max_fast_depth);
 int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
                             int32_t st, int32_t resume_dst, int32_t next_pc);
+int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                    int32_t fn_id, void *fast_fn);
+const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame);
+int32_t keel_fast_defer_push(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                             int32_t fn_id, int32_t mode, int32_t cap_slot, int64_t imm);
 void keel_task_push_frame(KeelObjTask *task, KeelFrame *f);
 int32_t keel_push_llvm_call(KeelRt *rt, KeelFrame *caller, int32_t fn_id,
                             const KeelVal *arg_vals, int32_t argc,
@@ -1191,6 +1264,8 @@ int32_t keel_push_closure_call(KeelRt *rt, KeelFrame *caller, KeelObjClosure *cl
                                const KeelVal *extra_args, int32_t extra_argc,
                                int32_t call_depth, int32_t span_id,
                                int32_t resume_dst, int32_t next_pc);
+int32_t keel_run_cleanup_guard(KeelRt *rt, KeelFrame *frame, KeelGuard g,
+                               int32_t span_id, int32_t next_pc);
 
 /* keel_cont.c — Continuation starters & step implementations */
 int32_t keel_start_cont_equal(KeelRt *rt, KeelFrame *caller, int32_t dst, int32_t next_pc,

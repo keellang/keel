@@ -473,6 +473,8 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
     wrt->par_depth = parent_rt->par_depth + 1u;
     wrt->held_mutex_count = 0;
     wrt->bt_parent_frame = caller_frame;
+    wrt->fast_ii_i_tbl = parent_rt->fast_ii_i_tbl;
+    wrt->fast_ii_i_owned = false;
     keel_rt_sync_nursery_limit(wrt);
     slot->result_count = 0;
 }
@@ -597,6 +599,7 @@ static void par_reset_slots_post_harvest(uint32_t total_workers) {
     for (uint32_t s = 0; s < total_workers; s++) {
         g_par_slots[s].rt.temp_root_count = 0;
         g_par_slots[s].rt.bt_parent_frame = NULL;
+        g_par_slots[s].rt.fast_ii_i_tbl = NULL;
         g_par_slots[s].result_count = 0;
     }
 }
@@ -906,12 +909,7 @@ static uint8_t par_eval_call_above(KeelRt *rt, KeelFrame *base_frame,
                 f->unwinding_failure = NULL;
                 continue;
             }
-            KeelObjClosure *gcl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
-            if (!gcl || gcl->hdr.kind != KEEL_OBJ_CLOSURE) {
-                keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", f->last_span);
-                break;
-            }
-            int32_t gst = keel_push_closure_call(rt, f, gcl, NULL, 0, f->depth, f->last_span, -1, -1);
+            int32_t gst = keel_run_cleanup_guard(rt, f, g, f->last_span, -1);
             if (gst == KEEL_STEP_PANICKED) {
                 if (rt->has_fatal) break;
                 rt->temp_roots[r_cur_fail] = task->pending_panic

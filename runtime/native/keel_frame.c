@@ -192,7 +192,7 @@ KeelFrame *keel_frame_alloc(KeelFrameKind kind, int32_t slot_count, int32_t dept
 
 void keel_frame_free(KeelFrame *f) {
     if (!f) return;
-    free(f->guards);
+    keel_frame_free_guards(f);
     free(f);
 }
 
@@ -257,11 +257,7 @@ void keel_frame_free_rt(KeelRt *rt, KeelFrame *f) {
     if (rt && f->arena_mark < rt->stack_arena_used) {
         keel_stack_arena_rewind(rt, f->arena_mark, f->arena_epoch);
     }
-    if (f->guards) {
-        free(f->guards);
-        f->guards = NULL;
-        f->guard_cap = 0;
-    }
+    keel_frame_free_guards(f);
     int32_t b = f->pool_bucket;
     if (rt && b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
         f->parent = rt->frame_pool[b];
@@ -304,6 +300,40 @@ void keel_frame_pool_destroy(KeelRt *rt) {
         rt->frame_pool[b] = NULL;
         rt->frame_pool_count[b] = 0;
     }
+    if (rt->fast_ii_i_owned && rt->fast_ii_i_tbl) {
+        free(rt->fast_ii_i_tbl);
+    }
+    rt->fast_ii_i_tbl = NULL;
+    rt->fast_ii_i_owned = false;
+}
+
+int32_t keel_fast_closure_make_ii_i(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                                    int32_t fn_id, void *fast_fn) {
+    if (rt && rt->worker_id == 0 && rt->mod && fast_fn != NULL &&
+        fn_id >= 0 && fn_id < rt->mod->fn_count) {
+        if (!rt->fast_ii_i_tbl) {
+            size_t n = (size_t)rt->mod->fn_count;
+            size_t sz = keel_flex_alloc_size(sizeof(KeelFastFnTable),
+                                             offsetof(KeelFastFnTable, fns),
+                                             n, sizeof(void *), 0);
+            KeelFastFnTable *tbl = (KeelFastFnTable *)calloc(1, sz);
+            if (!tbl) abort();
+            tbl->count = rt->mod->fn_count;
+            rt->fast_ii_i_tbl = tbl;
+            rt->fast_ii_i_owned = true;
+        }
+        if (rt->fast_ii_i_owned && fn_id < rt->fast_ii_i_tbl->count) {
+            rt->fast_ii_i_tbl->fns[fn_id] = fast_fn;
+        }
+    }
+    return keel_rt_closure_make(rt, frame, dst, fn_id, NULL, 0);
+}
+
+const void *keel_fast_ii_i_table(const KeelRt *rt, const KeelFrame *frame) {
+    if (!rt || !frame || !rt->fast_ii_i_tbl) return NULL;
+    if (rt->prof != NULL || rt->ticks_needed != 0 || rt->has_fatal) return NULL;
+    if (frame->depth > rt->max_call_depth - KEEL_FAST_II_I_MAX_DEPTH) return NULL;
+    return rt->fast_ii_i_tbl;
 }
 
 int32_t keel_fast_call_ok(const KeelRt *rt, const KeelFrame *frame, int32_t max_dag_depth) {
@@ -398,11 +428,7 @@ int32_t keel_fast_exit_sync(KeelRt *rt, KeelFrame *caller, KeelFrame *callee,
         if (callee->arena_mark < rt->stack_arena_used) {
             keel_stack_arena_rewind(rt, callee->arena_mark, callee->arena_epoch);
         }
-        if (callee->guards) {
-            free(callee->guards);
-            callee->guards = NULL;
-            callee->guard_cap = 0;
-        }
+        keel_frame_free_guards(callee);
         int32_t b = callee->pool_bucket;
         if (b >= 0 && b < 6 && rt->frame_pool_count[b] < 64u) {
             callee->parent = rt->frame_pool[b];
@@ -520,4 +546,37 @@ int32_t keel_push_closure_call(KeelRt *rt, KeelFrame *caller, KeelObjClosure *cl
     int32_t st = keel_push_llvm_call(rt, caller, cl->fn_id, combined, total, call_depth, span_id, resume_dst, next_pc);
     if (combined != stack_args) free(combined);
     return st;
+}
+
+int32_t keel_run_cleanup_guard(KeelRt *rt, KeelFrame *frame, KeelGuard g,
+                               int32_t span_id, int32_t next_pc) {
+    if (g.handler_slot == KEEL_CLEANUP_ATOMIC_FETCH_ADD) {
+        if (!rt->prof && !rt->ticks_needed && !rt->has_fatal &&
+            g.cleanup.tag == KEEL_VAL_OBJ && g.cleanup.payload != 0) {
+            KeelObjAtomic *a = (KeelObjAtomic *)(uintptr_t)g.cleanup.payload;
+            if (a->hdr.kind == KEEL_OBJ_ATOMIC && a->val.tag == KEEL_VAL_INT) {
+                int64_t sum = 0;
+                if (keel_int_checked_add(a->val.payload, g.fast_imm, &sum)) {
+                    a->val.payload = sum;
+                    return KEEL_OK;
+                }
+            }
+        }
+        return keel_push_llvm_call(rt, frame, g.handler_pc, &g.cleanup, 1,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    if (g.handler_slot == KEEL_CLEANUP_DIRECT_0) {
+        return keel_push_llvm_call(rt, frame, g.handler_pc, NULL, 0,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    if (g.handler_slot == KEEL_CLEANUP_DIRECT_1) {
+        return keel_push_llvm_call(rt, frame, g.handler_pc, &g.cleanup, 1,
+                                   frame->depth, span_id, -1, next_pc);
+    }
+    KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(g.cleanup);
+    if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
+        return keel_raise_fatal_span_id(rt, "invalid verified IR: expected cleanup closure", span_id);
+    }
+    /* Cleanup runs at SAME frame depth! */
+    return keel_push_closure_call(rt, frame, cl, NULL, 0, frame->depth, span_id, -1, next_pc);
 }
