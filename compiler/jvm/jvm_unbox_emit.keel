@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module jvm.jvm_unbox_emit
 
 import module ir.ir
+import module ir.ir_emit_meta as em
 import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox_ops as uops
@@ -904,4 +905,155 @@ pub fn emit_unbox_instr(
             }
           }
   .Ok((cached_mux_vals, me))
+}
+
+// Branchless CheckedAbsDiffDiamond lowering for JVM bytecode.
+// Exact two's-complement identity (Z3 QF_BV proven over all i64 pairs):
+//   w = lhs - rhs; m = w >> 63; ad = (w ^ m) - m;
+//   ov = (((lhs ^ rhs) & (lhs ^ w)) | ad) < 0
+// Cold trap selects exact source span (lhs > rhs => span_then, else span_else).
+pub fn emit_checked_abs_diff_diamond(
+  ctx: uops.EmitCtx,
+  d: em.CheckedAbsDiffDiamond,
+  ic_w_slot: Int,
+  ic_ad_slot: Int,
+  span_then_id: Int,
+  span_else_id: Int,
+  join_pslots: List[Int],
+  join_lbl: Int,
+  next_blk_lbl: Int,
+  wide: Bool,
+  lg: uops.LabelGen,
+  flocs: List[jc.VerifTy]
+) -> Unit / Mut {
+  let c = ctx.c
+  let p = ctx.p
+  let empty_stk: List[jc.VerifTy] = []
+  let cont_lbl = uops.next_label(lg)
+  let trap_then_lbl = uops.next_label(lg)
+  ctx.carried_ssa = -1
+
+  // w = lhs - rhs (wrapping lsub)
+  uops.load_val(ctx, d.lhs_slot)
+  uops.load_val(ctx, d.rhs_slot)
+  jc.op(c, 101) // lsub
+  jc.lstore(c, ic_w_slot)
+
+  // ad = (w ^ (w >> 63)) - (w >> 63)
+  jc.lload(c, ic_w_slot)
+  jc.lload(c, ic_w_slot)
+  jc.push_int(c, p, 63)
+  jc.op(c, 123) // lshr
+  jc.op(c, 131) // lxor
+  jc.lload(c, ic_w_slot)
+  jc.push_int(c, p, 63)
+  jc.op(c, 123) // lshr
+  jc.op(c, 101) // lsub
+  jc.lstore(c, ic_ad_slot)
+
+  // ov = (((lhs ^ rhs) & (lhs ^ w)) | ad) < 0
+  uops.load_val(ctx, d.lhs_slot)
+  uops.load_val(ctx, d.rhs_slot)
+  jc.op(c, 131) // lxor
+  uops.load_val(ctx, d.lhs_slot)
+  jc.lload(c, ic_w_slot)
+  jc.op(c, 131) // lxor
+  jc.op(c, 127) // land
+  jc.lload(c, ic_ad_slot)
+  jc.op(c, 129) // lor
+  jc.op(c, 9)   // lconst_0
+  jc.op(c, 148) // lcmp
+  jc.cond_branch(c, 156, cont_lbl, wide, uops.next_label(lg), flocs) // ifge cont_lbl
+
+  // Cold trap path: lhs > rhs iff cond on every overflowing pair.
+  uops.load_val(ctx, d.lhs_slot)
+  uops.load_val(ctx, d.rhs_slot)
+  jc.op(c, 148) // lcmp
+  jc.cond_branch(c, 157, trap_then_lbl, wide, uops.next_label(lg), flocs) // ifgt trap_then_lbl
+  uops.load_val(ctx, d.rhs_slot)
+  uops.load_val(ctx, d.lhs_slot)
+  jc.push_int(c, p, span_else_id)
+  jc.invoke_static(c, p, rt_cls, "subI64", "(JJI)J")
+  jc.pop2(c)
+  jc.jump(c, cont_lbl, wide)
+
+  jc.mark(c, trap_then_lbl)
+  jc.frame_at(c, trap_then_lbl, flocs, empty_stk)
+  uops.load_val(ctx, d.lhs_slot)
+  uops.load_val(ctx, d.rhs_slot)
+  jc.push_int(c, p, span_then_id)
+  jc.invoke_static(c, p, rt_cls, "subI64", "(JJI)J")
+  jc.pop2(c)
+
+  jc.mark(c, cont_lbl)
+  jc.frame_at(c, cont_lbl, flocs, empty_stk)
+  let mut has_sel = false
+  let mut si = 0
+  while si < join_pslots.len {
+    if si != d.join_diff_idx && d.then_edge_args[si] != d.else_edge_args[si] {
+      has_sel = true
+      break
+    }
+    si = si + 1
+  }
+  if !has_sel {
+    let mut pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx {
+        jc.lload(c, ic_ad_slot)
+      } else {
+        uops.load_val(ctx, d.then_edge_args[pi])
+      }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      let dslot = uops.require_slot(ctx.loc_m, join_pslots[pi])
+      let dty = match ctx.ty_m.get(join_pslots[pi]) { .Some(t) => t, .None => uops.JvmTy.O }
+      uops.store_local(c, dslot, dty)
+    }
+  } else {
+    let sel_then = uops.next_label(lg)
+    let sel_done = uops.next_label(lg)
+    let strict_gt = d.cmp_op == ">" || d.cmp_op == "<"
+    uops.load_val(ctx, d.lhs_slot)
+    uops.load_val(ctx, d.rhs_slot)
+    jc.op(c, 148) // lcmp
+    jc.cond_branch(c, if strict_gt { 157 } else { 156 }, sel_then, wide, uops.next_label(lg), flocs)
+    let mut pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx { jc.lload(c, ic_ad_slot) }
+      else { uops.load_val(ctx, d.else_edge_args[pi]) }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      let dslot = uops.require_slot(ctx.loc_m, join_pslots[pi])
+      let dty = match ctx.ty_m.get(join_pslots[pi]) { .Some(t) => t, .None => uops.JvmTy.O }
+      uops.store_local(c, dslot, dty)
+    }
+    jc.jump(c, sel_done, wide)
+    jc.mark(c, sel_then)
+    jc.frame_at(c, sel_then, flocs, empty_stk)
+    pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx { jc.lload(c, ic_ad_slot) }
+      else { uops.load_val(ctx, d.then_edge_args[pi]) }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      let dslot = uops.require_slot(ctx.loc_m, join_pslots[pi])
+      let dty = match ctx.ty_m.get(join_pslots[pi]) { .Some(t) => t, .None => uops.JvmTy.O }
+      uops.store_local(c, dslot, dty)
+    }
+    jc.mark(c, sel_done)
+    jc.frame_at(c, sel_done, flocs, empty_stk)
+  }
+  if d.join_bb != next_blk_lbl {
+    jc.jump(c, join_lbl, wide)
+  }
 }

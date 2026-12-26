@@ -3,6 +3,7 @@ module wasm.wasm_unbox_emit
 
 import module support.wasm_bin as w
 import module ir.ir
+import module ir.ir_emit_meta as em
 import module wasm.wasm_unbox_ops as uops
 import module wasm.wasm_unbox_simd as usimd
 import module wasm.wasm_unbox_enum as uenum
@@ -91,6 +92,7 @@ pub record FuncEmitState(
   tmp_i2: Int,
   tmp_i3: Int,
   reps: Map[Int, SlotRep],
+  ifconv: em.FuncEmitMeta,
   entry_idx: Int,
   entry_params: List[(Int, ir.IrTy)]
 )
@@ -485,12 +487,13 @@ pub fn prepare_func_emit(
     rpass = rpass + 1
   }
   let reps = reps_mut.snapshot()
+  let ifconv = em.analyze_func(f)
   FuncEmitState(
     f, fid, fast_func_base, fn_ids, ep, ro_base, rvt, ret_code, sync_caller_arena,
     is_leaf, slot_tys, skip_bounds, skip_ovf, h_mux_bidx, h_mux_vals, max_mux_len,
     depth_loc, arena_ptr_loc, arena_end_loc, total_params, locals, pc_loc,
     arena_cur_loc, mux_base_loc, tmp_j1, tmp_j2, tmp_jr, tmp_d1, tmp_d2,
-    tmp_i1, tmp_i2, tmp_i3, reps, entry_idx, entry_params
+    tmp_i1, tmp_i2, tmp_i3, reps, ifconv, entry_idx, entry_params
   )
 }
 
@@ -525,6 +528,9 @@ pub fn emit_block(
   emit_jmp: fn(MutList[w.Instr], Int, Int) -> Unit / Mut
 ) -> List[w.Instr] / Mut {
     let b = st.f.blocks[b_idx]
+    if st.ifconv.fem_absorbed_blocks.contains(b.label) {
+      return [.Unreachable]
+    }
     let out = MutList[w.Instr].new()
     let mut ii = 0
     while ii < b.code.len {
@@ -1354,18 +1360,103 @@ pub fn emit_block(
         }
       },
       .Branch(cond, yes_e, no_e) => {
-        let yidx = find_block_idx(st.f, yes_e.label)
-        let nidx = find_block_idx(st.f, no_e.label)
-        let yt = MutList[w.Instr].new()
-        let nt = MutList[w.Instr].new()
-        if in_loop {
-          emit_edge_copy(yt, st.reps, st.f.blocks[yidx].params.map(p => p.0), yes_e.args)
-          emit_jmp(yt, yidx, 1)
-          emit_edge_copy(nt, st.reps, st.f.blocks[nidx].params.map(p => p.0), no_e.args)
-          emit_jmp(nt, nidx, 1)
+        match st.ifconv.fem_diamonds.get(b.label) {
+          .Some(d) if in_loop => {
+            // Exact two's-complement branchless checked-abs-diff (Z3 QF_BV proven over all i64 pairs):
+            //   w = lhs - rhs; m = w >> 63; ad = (w ^ m) - m;
+            //   ov = (((lhs ^ rhs) & (lhs ^ w)) | ad) < 0  => deopt to v3 step machine (exact spans).
+            let m_loc = alloc_state_loc(st, .I64)
+            let ad_loc = alloc_state_loc(st, .I64)
+            load_scalar(out, st.reps, d.lhs_slot); out.push(.LocalSet(st.tmp_j1))
+            load_scalar(out, st.reps, d.rhs_slot); out.push(.LocalSet(st.tmp_j2))
+            out.push(.LocalGet(st.tmp_j1)); out.push(.LocalGet(st.tmp_j2)); out.push(.I64Sub); out.push(.LocalSet(st.tmp_jr))
+            out.push(.LocalGet(st.tmp_jr)); out.push(.I64Const(63)); out.push(.I64ShrS); out.push(.LocalSet(m_loc))
+            out.push(.LocalGet(st.tmp_jr)); out.push(.LocalGet(m_loc)); out.push(.I64Xor)
+            out.push(.LocalGet(m_loc)); out.push(.I64Sub); out.push(.LocalSet(ad_loc))
+            out.push(.LocalGet(st.tmp_j1)); out.push(.LocalGet(st.tmp_j2)); out.push(.I64Xor)
+            out.push(.LocalGet(st.tmp_j1)); out.push(.LocalGet(st.tmp_jr)); out.push(.I64Xor)
+            out.push(.I64And); out.push(.LocalGet(ad_loc)); out.push(.I64Or)
+            out.push(.I64Const(0)); out.push(.I64LtS)
+            let db = MutList[w.Instr].new(); emit_deopt(db, st.rvt)
+            out.push(.If(.BtEmpty, db.snapshot(), []))
+
+            let jidx = find_block_idx(st.f, d.join_bb)
+            let jdsts = st.f.blocks[jidx].params.map(p => p.0)
+            let mut need_cond = false
+            let mut ci = 0
+            while ci < jdsts.len {
+              if ci != d.join_diff_idx && d.then_edge_args[ci] != d.else_edge_args[ci] {
+                need_cond = true
+                break
+              }
+              ci = ci + 1
+            }
+            if need_cond {
+              let strict_gt = d.cmp_op == ">" || d.cmp_op == "<"
+              out.push(.LocalGet(st.tmp_j1)); out.push(.LocalGet(st.tmp_j2))
+              out.push(if strict_gt { .I64GtS } else { .I64GeS })
+              out.push(.LocalSet(st.tmp_i1))
+            }
+            let mut pi = 0
+            while pi < jdsts.len {
+              if pi == d.join_diff_idx {
+                out.push(.LocalGet(ad_loc))
+              } else {
+                let at = d.then_edge_args[pi]
+                let ae = d.else_edge_args[pi]
+                if at != ae {
+                  load_scalar(out, st.reps, at)
+                  load_scalar(out, st.reps, ae)
+                  out.push(.LocalGet(st.tmp_i1))
+                  out.push(.Select)
+                } else {
+                  match st.reps.get(at) {
+                    .Some(.RI64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
+                    .Some(.RF64x2(lo, hi)) => { out.push(.LocalGet(lo)); out.push(.LocalGet(hi)) },
+                    .Some(.RBytes(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+                    .Some(.RListI64(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+                    .Some(.RListF64(p, l)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+                    .Some(.RListClass(p, l, _, _, _)) => { out.push(.LocalGet(p)); out.push(.LocalGet(l)) },
+                    .Some(.RClassObj(p, _, _)) => out.push(.LocalGet(p)),
+                    .Some(.RScopedBytes(ds)) => out.push(.LocalGet(ds)),
+                    _ => load_scalar(out, st.reps, at)
+                  }
+                }
+              }
+              pi = pi + 1
+            }
+            pi = jdsts.len
+            while pi > 0 {
+              pi = pi - 1
+              match st.reps.get(jdsts[pi]) {
+                .Some(.RI64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
+                .Some(.RF64x2(lo, hi)) => { out.push(.LocalSet(hi)); out.push(.LocalSet(lo)) },
+                .Some(.RBytes(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+                .Some(.RListI64(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+                .Some(.RListF64(p, l)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+                .Some(.RListClass(p, l, _, _, _)) => { out.push(.LocalSet(l)); out.push(.LocalSet(p)) },
+                .Some(.RClassObj(p, _, _)) => out.push(.LocalSet(p)),
+                .Some(.RScopedBytes(ds)) => out.push(.LocalSet(ds)),
+                _ => store_scalar(out, st.reps, jdsts[pi])
+              }
+            }
+            emit_jmp(out, jidx, 0)
+          },
+          _ => {
+            let yidx = find_block_idx(st.f, yes_e.label)
+            let nidx = find_block_idx(st.f, no_e.label)
+            let yt = MutList[w.Instr].new()
+            let nt = MutList[w.Instr].new()
+            if in_loop {
+              emit_edge_copy(yt, st.reps, st.f.blocks[yidx].params.map(p => p.0), yes_e.args)
+              emit_jmp(yt, yidx, 1)
+              emit_edge_copy(nt, st.reps, st.f.blocks[nidx].params.map(p => p.0), no_e.args)
+              emit_jmp(nt, nidx, 1)
+            }
+            load_scalar(out, st.reps, cond)
+            out.push(.If(.BtEmpty, yt.snapshot(), nt.snapshot()))
+          }
         }
-        load_scalar(out, st.reps, cond)
-        out.push(.If(.BtEmpty, yt.snapshot(), nt.snapshot()))
       },
       .SwitchTag(val, cs, fb) => match st.reps.get(val) {
         .Some(.ROptScalar(hloc, _, _)) => {

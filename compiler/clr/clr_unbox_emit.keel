@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module clr.clr_unbox_emit
 
 import module ir.ir
+import module ir.ir_emit_meta as em
 import module clr.clr_abi as abi
 import module clr.clr_unbox_ops as uops
 import module clr.clr_unbox_opt as uopt
@@ -1315,4 +1316,136 @@ pub fn try_emit_data_instr(
   let (h_nom, vd_nom) = try_emit_nominal_agg(body, env, ins, span_id, need_store)
   if h_nom { return (true, vd_nom) }
   try_emit_col_builder_slice(body, env, ins, span_id, need_store, flp_opt)
+}
+
+// Branchless CheckedAbsDiffDiamond lowering for CIL.
+// Exact two's-complement identity (Z3 QF_BV proven over all i64 pairs):
+//   w = lhs - rhs; m = w >> 63; ad = (w ^ m) - m;
+//   ov = (((lhs ^ rhs) & (lhs ^ w)) | ad) < 0
+// Cold trap selects exact source span (lhs > rhs => span_then, else span_else).
+pub fn emit_checked_abs_diff_diamond(
+  body: MutList[String],
+  ctx: ValCtx,
+  d: em.CheckedAbsDiffDiamond,
+  ic_w_loc: Int,
+  ic_ad_loc: Int,
+  span_then_id: Int,
+  span_else_id: Int,
+  join_pslots: List[Int],
+  join_lbl: String,
+  lbl_id: Int
+) -> Unit / Mut {
+  let rt = abi.rt_class
+  let cont_lbl = "ICAD_C_${lbl_id}"
+  let trap_then_lbl = "ICAD_T_${lbl_id}"
+
+  // w = lhs - rhs (wrapping sub)
+  load_val(body, ctx, d.lhs_slot)
+  load_val(body, ctx, d.rhs_slot)
+  body.push("    sub")
+  emit_stloc(body, ic_w_loc)
+
+  // ad = (w ^ (w >> 63)) - (w >> 63)
+  emit_ldloc(body, ic_w_loc)
+  emit_ldloc(body, ic_w_loc)
+  abi.push_i32(body, 63)
+  body.push("    shr")
+  body.push("    xor")
+  emit_ldloc(body, ic_w_loc)
+  abi.push_i32(body, 63)
+  body.push("    shr")
+  body.push("    sub")
+  emit_stloc(body, ic_ad_loc)
+
+  // ov = (((lhs ^ rhs) & (lhs ^ w)) | ad) < 0
+  load_val(body, ctx, d.lhs_slot)
+  load_val(body, ctx, d.rhs_slot)
+  body.push("    xor")
+  load_val(body, ctx, d.lhs_slot)
+  emit_ldloc(body, ic_w_loc)
+  body.push("    xor")
+  body.push("    and")
+  emit_ldloc(body, ic_ad_loc)
+  body.push("    or")
+  body.push("    ldc.i8 0")
+  body.push("    bge ${cont_lbl}")
+
+  // Cold trap path: lhs > rhs iff cond on every overflowing pair.
+  load_val(body, ctx, d.lhs_slot)
+  load_val(body, ctx, d.rhs_slot)
+  body.push("    bgt ${trap_then_lbl}")
+  body.push("    ldarg.0")
+  load_val(body, ctx, d.rhs_slot)
+  load_val(body, ctx, d.lhs_slot)
+  abi.push_i32(body, span_else_id)
+  body.push("    call int64 ${rt}::SubI64(class ${rt}, int64, int64, int32)")
+  body.push("    pop")
+  body.push("    br ${cont_lbl}")
+  body.push("  ${trap_then_lbl}:")
+  body.push("    ldarg.0")
+  load_val(body, ctx, d.lhs_slot)
+  load_val(body, ctx, d.rhs_slot)
+  abi.push_i32(body, span_then_id)
+  body.push("    call int64 ${rt}::SubI64(class ${rt}, int64, int64, int32)")
+  body.push("    pop")
+
+  body.push("  ${cont_lbl}:")
+  let mut has_sel = false
+  let mut si = 0
+  while si < join_pslots.len {
+    if si != d.join_diff_idx && d.then_edge_args[si] != d.else_edge_args[si] {
+      has_sel = true
+      break
+    }
+    si = si + 1
+  }
+  if !has_sel {
+    let mut pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx {
+        emit_ldloc(body, ic_ad_loc)
+      } else {
+        load_val(body, ctx, d.then_edge_args[pi])
+      }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      emit_stloc(body, uops.require_slot(ctx.loc_m, join_pslots[pi]))
+    }
+  } else {
+    let sel_then = "ICAD_ST_${lbl_id}"
+    let sel_done = "ICAD_SD_${lbl_id}"
+    let strict_gt = d.cmp_op == ">" || d.cmp_op == "<"
+    load_val(body, ctx, d.lhs_slot)
+    load_val(body, ctx, d.rhs_slot)
+    body.push(if strict_gt { "    bgt ${sel_then}" } else { "    bge ${sel_then}" })
+    let mut pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx { emit_ldloc(body, ic_ad_loc) }
+      else { load_val(body, ctx, d.else_edge_args[pi]) }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      emit_stloc(body, uops.require_slot(ctx.loc_m, join_pslots[pi]))
+    }
+    body.push("    br ${sel_done}")
+    body.push("  ${sel_then}:")
+    pi = 0
+    while pi < join_pslots.len {
+      if pi == d.join_diff_idx { emit_ldloc(body, ic_ad_loc) }
+      else { load_val(body, ctx, d.then_edge_args[pi]) }
+      pi = pi + 1
+    }
+    pi = join_pslots.len
+    while pi > 0 {
+      pi = pi - 1
+      emit_stloc(body, uops.require_slot(ctx.loc_m, join_pslots[pi]))
+    }
+    body.push("  ${sel_done}:")
+  }
+  body.push("    br ${join_lbl}")
 }

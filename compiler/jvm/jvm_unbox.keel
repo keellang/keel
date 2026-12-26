@@ -3,6 +3,7 @@ module jvm.jvm_unbox
 
 import module support.diag
 import module ir.ir
+import module ir.ir_emit_meta as em
 import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox_ops as uops
@@ -504,7 +505,29 @@ fn emit_unbox_func_named(
   }
   let kernel_io_opt: Option[List[Int]] = match role { .LoopKernel(_, _, _, _) => .Some(kernel_io_m.snapshot()), _ => .None }
   let pbb_plans = w5.plan_func_push_bytes(f, slot_tys, no_slot_ssas, stack_carry, inline_lits, use_counts)
-  let alloc = uplan.alloc_unbox_locals(f, slot_tys, promo_cells, local_mut_lists, ctu.row_ssa_t2d, pinned_ssas, skip_blocks, skip_ins_snap, fused_conds, no_slot_ssas, use_counts, max_mux_j_len > 0 && direct_io_mux_off < 0, loop_io_len > 0, kernel_io_opt, pbb_plans)
+  let raw_ifconv = em.analyze_func(f)
+  let is_role_stub: fn(Int) -> Bool / {} = lbl => match role {
+    .FastWithSlowTail(sl, _, _) => lbl == sl,
+    .OuterWithLoopKernel(hl, el, _, _, _, _, _) => lbl == hl || lbl == el,
+    .LoopKernel(wl, el, _, _) => lbl == wl || lbl == el,
+    _ => false
+  }
+  let is_ifconv_bad: fn(Int) -> Bool / {} = lbl =>
+    (match skip_blocks.get(lbl) { .Some(true) => true, _ => false }) ||
+    (match int_sw_opt { .Some(_) => lbl == f.entry, .None => false }) ||
+    is_role_stub(lbl)
+  let active_diamonds = MutMap[Int, em.CheckedAbsDiffDiamond].new()
+  let active_absorbed = MutSet[Int].new()
+  raw_ifconv.fem_diamonds.entries().for_each(p => {
+    let d = p.1
+    if !is_ifconv_bad(d.head_bb) && !is_ifconv_bad(d.then_bb) && !is_ifconv_bad(d.else_bb) && !is_ifconv_bad(d.join_bb) {
+      ignore(active_diamonds.insert(d.head_bb, d))
+      ignore(active_absorbed.insert(d.then_bb))
+      ignore(active_absorbed.insert(d.else_bb))
+    }
+  })
+  let has_ifconv = active_diamonds.len > 0
+  let alloc = uplan.alloc_unbox_locals(f, slot_tys, promo_cells, local_mut_lists, ctu.row_ssa_t2d, pinned_ssas, skip_blocks, skip_ins_snap, fused_conds, no_slot_ssas, use_counts, max_mux_j_len > 0 && direct_io_mux_off < 0, loop_io_len > 0, has_ifconv, kernel_io_opt, pbb_plans)
   let loc_m = alloc.loc_map
   let ty_m = alloc.ty_map
   let flocs = alloc.frame_locals
@@ -564,7 +587,7 @@ fn emit_unbox_func_named(
   bi = 0
   while bi < f.blocks.len {
     let b = f.blocks[bi]
-    let skipped = match skip_blocks.get(b.label) { .Some(true) => true, _ => false }
+    let skipped = (match skip_blocks.get(b.label) { .Some(true) => true, _ => false }) || active_absorbed.contains(b.label)
     if !skipped {
       emitted_blocks.push(b)
       ignore(block_asm.insert(b.label, uops.next_label(lg)))
@@ -800,7 +823,15 @@ fn emit_unbox_func_named(
             jc.jump(c, tlbl, wide)
           }
         },
-        .Branch(cond, yes_e, no_e) => {
+        .Branch(cond, yes_e, no_e) => match active_diamonds.get(b.label) {
+          .Some(d) => {
+            if d.then_edge_args.len > max_edge { max_edge = d.then_edge_args.len }
+            let jlbl = match block_asm.get(d.join_bb) { .Some(v) => v, .None => return .Err("missing absdiff join") }
+            let sp_t = intern_span(st, d.span_then)
+            let sp_e = intern_span(st, d.span_else)
+            uemit.emit_checked_abs_diff_diamond(ctx, d, alloc.ic_w_slot, alloc.ic_ad_slot, sp_t, sp_e, uplan.block_param_slots(f, d.join_bb), jlbl, next_blk_lbl, wide, lg, flocs)
+          },
+          .None => {
           if yes_e.args.len > max_edge { max_edge = yes_e.args.len }
           if no_e.args.len > max_edge { max_edge = no_e.args.len }
           let ylbl = match block_asm.get(yes_e.label) { .Some(v) => v, .None => return .Err("missing branch yes") }
@@ -826,6 +857,7 @@ fn emit_unbox_func_named(
             if no_e.label != next_blk_lbl {
               jc.jump(c, nlbl, wide)
             }
+          }
           }
         },
         .SwitchTag(val, cases, fb) => {

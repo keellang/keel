@@ -1044,6 +1044,155 @@ def suite_keel_tests(keel):
 
 # ---- 4. 4-Way In-Repo Differential Parity (Ir_eval, Wasm_vm, Node V8, Native LLVM; Playground WASI lives in keellang/keel-playground) ----
 
+_ABSDIFF_OK_SRC = """fn gt_span(a: Int, b: Int) -> Int / Mut {
+  if a > b {
+    a - b
+  } else {
+    b - a
+  }
+}
+
+fn ge_span(a: Int, b: Int) -> Int / Mut {
+  if a >= b {
+    a - b
+  } else {
+    b - a
+  }
+}
+
+fn lt_span(a: Int, b: Int) -> Int / Mut {
+  if a < b {
+    b - a
+  } else {
+    a - b
+  }
+}
+
+fn le_span(a: Int, b: Int) -> Int / Mut {
+  if a <= b {
+    b - a
+  } else {
+    a - b
+  }
+}
+
+fn multi_sel(a: Int, b: Int) -> (Int, Int) / Mut {
+  let mut tag = 0
+  let d = if a >= b {
+    tag = 10
+    a - b
+  } else {
+    tag = 20
+    b - a
+  }
+  (d, tag)
+}
+
+fn pure_diamond(xs: List[Int], ys: List[Int]) -> Int / {} {
+  let mut i = 0
+  let mut acc = 0
+  while i < xs.len {
+    let av = xs[i]
+    let bv = ys[i]
+    if av > bv {
+      acc = acc.wrapping_add(av - bv)
+    } else {
+      acc = acc.wrapping_add(bv - av)
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn k_cond(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    let av = a[i]
+    let bv = b[i]
+    if av > bv {
+      acc = acc.wrapping_add(av - bv)
+    } else {
+      acc = acc.wrapping_add(bv - av)
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn main() -> String / Mut {
+  let imin = -9223372036854775807 - 1
+  let imax = 9223372036854775807
+  let r1 = match recover { gt_span(0, imin) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r2 = match recover { gt_span(imin, 0) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r3 = match recover { gt_span(imax, imin) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r4 = match recover { lt_span(imin, 0) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r5 = match recover { lt_span(0, imin) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r6 = match recover { ge_span(0, imin) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let r7 = match recover { le_span(0, imin) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let m1 = multi_sel(-1, imin)
+  let m2 = multi_sel(imin, -1)
+  let m3 = multi_sel(5, 5)
+  let z1 = gt_span(imin, imin)
+  let z2 = ge_span(imax, imax)
+  let z3 = lt_span(-1, imin)
+  let z4 = le_span(imin, -1)
+  let pd = pure_diamond([10, 2, imin, -1], [3, 9, imin, imin])
+  let a = MutList[Int].new(); a.push(10); a.push(2); a.push(imin); a.push(-1)
+  let b = MutList[Int].new(); b.push(3); b.push(9); b.push(imin); b.push(imin)
+  let lc = k_cond(a, b, 4)
+  let ba = MutList[Int].new(); ba.push(0)
+  let bb = MutList[Int].new(); bb.push(imin)
+  let ltrap = match recover { k_cond(ba, bb, 1) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  let ltrap2 = match recover { k_cond(bb, ba, 1) } { .Err(f) => f.primary, .Ok(v) => "ok:${v}" }
+  "${r1}|${r2}|${r3}|${r4}|${r5}|${r6}|${r7}|${m1.0}:${m1.1}|${m2.0}:${m2.1}|${m3.0}:${m3.1}|${z1},${z2},${z3},${z4}|${pd}|${lc}|${ltrap}|${ltrap2}"
+}
+"""
+
+_ABSDIFF_WANT_OK = (
+    'value: "integer overflow|integer overflow|integer overflow|integer overflow|'
+    'integer overflow|integer overflow|integer overflow|9223372036854775807:10|'
+    '9223372036854775807:20|0:10|0,0,9223372036854775807,9223372036854775807|'
+    '-9223372036854775795|-9223372036854775795|integer overflow|integer overflow"\n'
+    'trace: []'
+)
+
+_ABSDIFF_SPAN_BASE = """fn gt_s(a: Int, b: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < 1 {
+    if a > b {
+      acc = acc.wrapping_add(a - b)
+    } else {
+      acc = acc.wrapping_add(b - a)
+    }
+    i = i + 1
+  }
+  acc
+}
+fn lt_s(a: Int, b: Int) -> Int / Mut {
+  let mut i = 0
+  let mut acc = 0
+  while i < 1 {
+    if a < b {
+      acc = acc.wrapping_add(b - a)
+    } else {
+      acc = acc.wrapping_add(a - b)
+    }
+    i = i + 1
+  }
+  acc
+}
+"""
+
+_ABSDIFF_SPAN_CASES = (
+    ("gt_then", "gt_s(0, -9223372036854775807 - 1)", 6),
+    ("gt_else", "gt_s(-9223372036854775807 - 1, 0)", 8),
+    ("lt_then", "lt_s(-9223372036854775807 - 1, 0)", 19),
+    ("lt_else", "lt_s(0, -9223372036854775807 - 1)", 21),
+)
+
+
 def suite_five_way_parity(keel):
     checks = 0
     node = shutil.which("node")
@@ -1667,6 +1816,50 @@ def suite_five_way_parity(keel):
             run_cmd([node, test_script, "--keel", keel])
             return 2
 
+        def _check_absdiff_diamond():
+            adir = os.path.join(tmp, "absdiff_diamond")
+            os.makedirs(adir, exist_ok=True)
+            ok_src = os.path.join(adir, "ok.keel")
+            ok_wasm = os.path.join(adir, "ok.wasm")
+            write_file(ok_src, _ABSDIFF_OK_SRC)
+            ev_o = run_cmd([keel, "--opt", "--file", ok_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            vm_o = run_cmd([keel, "--opt", "--run-wasm", "--file", ok_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            nat_o = run_cmd([keel, "--opt", "--run-native", "--file", ok_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            run_cmd([keel, "--opt", "--emit-wasm", ok_wasm, "--file", ok_src])
+            v8_o = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, ok_wasm]).stdout.decode("utf-8"))
+            v8_str = f"value: {v8_o['value']}\ntrace: []"
+            assert ev_o == _ABSDIFF_WANT_OK and vm_o == _ABSDIFF_WANT_OK and nat_o == _ABSDIFF_WANT_OK and v8_str == _ABSDIFF_WANT_OK, (
+                f"CheckedAbsDiffDiamond parity mismatch:\n  ev={ev_o!r}\n  vm={vm_o!r}\n  nat={nat_o!r}\n  v8={v8_str!r}"
+            )
+            je = make_env({"KEEL_RT_JSON": "1"})
+            for cname, call_expr, want_line in _ABSDIFF_SPAN_CASES:
+                sp = os.path.join(adir, f"{cname}.keel")
+                wp = os.path.join(adir, f"{cname}.wasm")
+                write_file(sp, f"{_ABSDIFF_SPAN_BASE}fn main() -> Int / Mut {{ {call_expr} }}\n")
+                run_cmd([keel, "--opt", "--emit-wasm", wp, "--file", sp])
+                v8_p = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wp]).stdout.decode("utf-8"))
+                assert (
+                    v8_p.get("status") == "panic"
+                    and "integer overflow" in v8_p.get("failure", {}).get("primary", "")
+                    and v8_p.get("failure", {}).get("at", {}).get("line") == want_line
+                ), f"WASM V8 CheckedAbsDiffDiamond span mismatch on {cname}: {v8_p}"
+                ev_p = run_cmd([keel, "--opt", "--file", sp], check=False)
+                ev_msg = (ev_p.stderr + ev_p.stdout).decode("utf-8", "replace")
+                assert ev_p.returncode != 0 and "integer overflow" in ev_msg, (
+                    f"eval CheckedAbsDiffDiamond trap mismatch on {cname}: rc={ev_p.returncode} msg={ev_msg!r}"
+                )
+                vm_p = run_cmd([keel, "--opt", "--run-wasm", "--file", sp], check=False)
+                vm_msg = (vm_p.stderr + vm_p.stdout).decode("utf-8", "replace")
+                assert vm_p.returncode != 0 and "integer overflow" in vm_msg, (
+                    f"wasm_vm CheckedAbsDiffDiamond trap mismatch on {cname}: rc={vm_p.returncode} msg={vm_msg!r}"
+                )
+                nat_p = run_cmd([keel, "--opt", "--run-native", "--file", sp], env=je, check=False)
+                nat_msg = (nat_p.stderr + nat_p.stdout).decode("utf-8", "replace")
+                assert "integer overflow" in nat_msg and f".keel:{want_line}:" in nat_msg, (
+                    f"native CheckedAbsDiffDiamond span mismatch on {cname}: rc={nat_p.returncode} msg={nat_msg!r}"
+                )
+            return 5
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1682,6 +1875,7 @@ def suite_five_way_parity(keel):
             _check_worker_nursery_growth,
             _check_par_skew_and_probe,
             _check_loopguard_v2,
+            _check_absdiff_diamond,
         ]
         checks += sum(parallel_call(tasks))
     return checks
@@ -2864,11 +3058,34 @@ def suite_jvm_backend(keel):
             assert bad_flag.returncode != 0, "expected --emit-jvm + --run-jvm conflict to fail"
             return 2
 
+        def _run_absdiff_diamond_jvm():
+            adir = os.path.join(tmp, "absdiff_diamond_jvm")
+            os.makedirs(adir, exist_ok=True)
+            ok_src = os.path.join(adir, "ok.keel")
+            ok_jar = os.path.join(adir, "ok.jar")
+            write_file(ok_src, _ABSDIFF_OK_SRC)
+            run_cmd([keel, "--opt", "--emit-jvm", ok_jar, "--file", ok_src])
+            jr = run_cmd([java, "-Xverify:all", "-jar", ok_jar])
+            got = jr.stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            assert got == _ABSDIFF_WANT_OK, f"JVM CheckedAbsDiffDiamond mismatch:\nwant={_ABSDIFF_WANT_OK!r}\ngot={got!r}"
+            for cname, call_expr, _ in _ABSDIFF_SPAN_CASES:
+                sp = os.path.join(adir, f"{cname}.keel")
+                jp = os.path.join(adir, f"{cname}.jar")
+                write_file(sp, f"{_ABSDIFF_SPAN_BASE}fn main() -> Int / Mut {{ {call_expr} }}\n")
+                run_cmd([keel, "--opt", "--emit-jvm", jp, "--file", sp])
+                tr = run_cmd([java, "-Xverify:all", "-jar", jp], check=False)
+                msg = (tr.stderr + tr.stdout).decode("utf-8", "replace")
+                assert tr.returncode != 0 and "integer overflow" in msg, (
+                    f"JVM CheckedAbsDiffDiamond trap mismatch on {cname}: rc={tr.returncode} msg={msg!r}"
+                )
+            return 5
+
         tasks = [
             _check_javac,
             *[lambda c=c: _run_pos(c) for c in corpus["canonical_eval"]],
             *[lambda c=c: _run_neg(c) for c in corpus["negative_diagnostics"]],
             _run_cli_and_conflict,
+            _run_absdiff_diamond_jvm,
         ]
         checks += sum(parallel_call(tasks))
     return checks
@@ -3552,9 +3769,39 @@ fn main() -> String / Mut {
                 )
                 return 5
 
+            def _run_clr_absdiff_diamond():
+                adir = os.path.join(tmp, "absdiff_diamond_clr")
+                os.makedirs(adir, exist_ok=True)
+                ok_src = os.path.join(adir, "ok.keel")
+                ok_dll = os.path.join(adir, "ok.dll")
+                write_file(ok_src, _ABSDIFF_OK_SRC)
+                run_cmd([keel, "--opt", "--emit-clr", ok_dll, "--file", ok_src], env=clr_env)
+                cr = run_cmd([dotnet, ok_dll], env=clr_env)
+                got = cr.stdout.decode("utf-8").replace("\r\n", "\n").strip()
+                assert got == _ABSDIFF_WANT_OK, f"CLR CheckedAbsDiffDiamond mismatch:\nwant={_ABSDIFF_WANT_OK!r}\ngot={got!r}"
+                for cname, call_expr, _ in _ABSDIFF_SPAN_CASES:
+                    sp = os.path.join(adir, f"{cname}.keel")
+                    dp = os.path.join(adir, f"{cname}.dll")
+                    ip = os.path.join(adir, f"{cname}.il")
+                    write_file(sp, f"{_ABSDIFF_SPAN_BASE}fn main() -> Int / Mut {{ {call_expr} }}\n")
+                    run_cmd([keel, "--opt", "--emit-clr", dp, "--file", sp], env=clr_env)
+                    il_txt = open(ip, "r", encoding="utf-8").read()
+                    assert "ICAD_T_" in il_txt, f"CLR IL did not emit ICAD diamond for {cname}"
+                    m_sub = re.findall(r"ldc\.i4(?:\.s\s+|\s+|\.)(\d+)\s+call int64 \[KeelClrRt\]Keel\.Clr\.Rt::SubI64", il_txt)
+                    assert len(m_sub) >= 2 and m_sub[-1] != m_sub[-2], (
+                        f"CLR IL missing distinct SubI64 span IDs for {cname}: {m_sub}"
+                    )
+                    tr = run_cmd([dotnet, dp], env=clr_env, check=False)
+                    msg = (tr.stderr + tr.stdout).decode("utf-8", "replace")
+                    assert tr.returncode != 0 and "integer overflow" in msg, (
+                        f"CLR CheckedAbsDiffDiamond trap mismatch on {cname}: rc={tr.returncode} msg={msg!r}"
+                    )
+                return 5
+
             tasks.append(_run_clr_dll)
             tasks.append(_run_clr_w5_soundness)
             tasks.append(_run_clr_w65b_soundness)
+            tasks.append(_run_clr_absdiff_diamond)
             for cname, code_src, want_rc, want_err in (
                 ("cli_zero", 'fn main(args: List[String]) -> Int = if args.len == 2 { 0 } else { 9 }\n', 0, ""),
                 ("cli_seven", 'fn main(args: List[String]) -> Int = 7\n', 7, ""),
