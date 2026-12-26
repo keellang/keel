@@ -1,0 +1,691 @@
+package keel_compiler version "1.4.0"
+module syntax.attrs
+
+import module support.diag
+import module syntax.ast
+
+pub record CfgEnv(
+  cfg_os: String,
+  cfg_arch: String,
+  cfg_target: String,
+  cfg_features: List[String],
+  cfg_flags: List[String]
+)
+
+pub enum CfgPred {
+  CfgAlways,
+  CfgNever,
+  CfgFlag(name: String),
+  CfgKeyVal(key: String, value: String),
+  CfgAll(preds: List[CfgPred]),
+  CfgAny(preds: List[CfgPred]),
+  CfgNot(pred: CfgPred)
+}
+
+pub enum DeriveTrait {
+  DeriveEq,
+  DeriveHashable,
+  DeriveShow,
+  DeriveLenses
+}
+
+pub enum Attr {
+  ACfg(pred: CfgPred, at: diag.Span),
+  ADerive(traits: List[(DeriveTrait, diag.Span)], at: diag.Span)
+}
+
+fn has_str(xs: List[String], target: String) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == target { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn add_unique(base: List[String], extra: List[String]) -> List[String] / {} {
+  if extra.len == 0 { return base }
+  List[String].build { out =>
+    base.for_each(x => out.push(x))
+    extra.for_each(x => if !has_str(base, x) { out.push(x) })
+  }
+}
+
+pub fn norm_arch(arch: String) -> String / {} =
+  if arch == "aarch64" { "arm64" } else { arch }
+
+pub fn make_cfg_env(os: String, arch: String, target: String,
+                    features: List[String], flags: List[String]) -> CfgEnv / {} =
+  CfgEnv(os, norm_arch(arch), target, features, flags)
+
+pub fn default_cfg_env() -> CfgEnv / {} =
+  make_cfg_env("", "", "native", [], [])
+
+pub fn host_cfg_env() -> CfgEnv / IO {
+  let (os, arch) = io.platform()
+  make_cfg_env(os, arch, "native", [], [])
+}
+
+fn trim_ascii(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut lo = 0
+  while lo < b.len && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+  let mut hi = b.len
+  while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+  match b[lo..<hi].to_string() {
+    .Ok(res) => res,
+    .Err(_) => ""
+  }
+}
+
+fn split_byte(s: String, delim: Int) -> List[String] / {} {
+  let b = s.bytes()
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i < b.len {
+      if b[i] == delim {
+        match b[start..<i].to_string() { .Ok(part) => out.push(part), .Err(_) => unit }
+        start = i + 1
+      }
+      i = i + 1
+    }
+    match b[start..<b.len].to_string() { .Ok(part) => out.push(part), .Err(_) => unit }
+  }
+}
+
+fn find_byte(b: Bytes, target: Int) -> Int / {} {
+  let mut i = 0
+  while i < b.len {
+    if b[i] == target { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn unquote(s: String) -> String / {} {
+  let b = s.bytes()
+  if b.len >= 2 && b[0] == 34 && b[b.len - 1] == 34 {
+    match b[1..<b.len - 1].to_string() {
+      .Ok(inner) => inner,
+      .Err(_) => s
+    }
+  } else { s }
+}
+
+pub fn with_cfg_specs(base: CfgEnv, specs: List[String]) -> Result[CfgEnv, String] / {} {
+  let mut os = base.cfg_os
+  let mut arch = base.cfg_arch
+  let mut target = base.cfg_target
+  let mut err_msg = ""
+  let added_feats = List[String].build { feats =>
+    let _ = List[String].build { _ => unit }
+    let mut i = 0
+    while i < specs.len && err_msg == "" {
+      let parts = split_byte(specs[i], 44)
+      let mut j = 0
+      while j < parts.len && err_msg == "" {
+        let item = trim_ascii(parts[j])
+        if item != "" {
+          let b = item.bytes()
+          let eq = find_byte(b, 61)
+          if eq >= 0 {
+            let k = match b[0..<eq].to_string() { .Ok(s) => trim_ascii(s), .Err(_) => "" }
+            let v = match b[eq + 1..<b.len].to_string() { .Ok(s) => unquote(trim_ascii(s)), .Err(_) => "" }
+            if v == "" {
+              err_msg = "invalid --cfg value '${item}': expected non-empty value"
+            } else if k == "os" {
+              os = v
+            } else if k == "arch" {
+              arch = norm_arch(v)
+            } else if k == "target" {
+              target = v
+              if v == "wasm32-wasip1" && os == base.cfg_os {
+                os = "wasi"
+                arch = "wasm32"
+              }
+            } else if k == "feature" {
+              feats.push(v)
+            } else {
+              err_msg = "unknown --cfg key '${k}' (expected os, arch, target, or feature)"
+            }
+          } else {
+            feats.push(item)
+          }
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  if err_msg != "" { return .Err(err_msg) }
+  let flag_list = List[String].build { out =>
+    let mut i = 0
+    while i < specs.len {
+      let parts = split_byte(specs[i], 44)
+      let mut j = 0
+      while j < parts.len {
+        let item = trim_ascii(parts[j])
+        if item != "" && find_byte(item.bytes(), 61) < 0 { out.push(item) }
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  .Ok(make_cfg_env(os, arch, target, add_unique(base.cfg_features, added_feats), add_unique(base.cfg_flags, flag_list)))
+}
+
+pub fn with_flag(env: CfgEnv, flag: String) -> CfgEnv / {} =
+  env.copy(cfg_flags = add_unique(env.cfg_flags, [flag]))
+
+pub fn with_feature(env: CfgEnv, feat: String) -> CfgEnv / {} =
+  env.copy(cfg_features = add_unique(env.cfg_features, [feat]))
+
+pub fn valid_cfg_key(key: String) -> Bool / {} =
+  key == "os" || key == "arch" || key == "target" || key == "feature"
+
+pub fn parse_derive_name(name: String, at: diag.Span) -> Result[DeriveTrait, diag.Diag] / {} =
+  match name {
+    "Eq" => .Ok(.DeriveEq),
+    "Hashable" => .Ok(.DeriveHashable),
+    "Show" => .Ok(.DeriveShow),
+    "Lenses" => .Ok(.DeriveLenses),
+    _ => .Err(diag.make_diag("E_PARSE",
+      "unknown derive trait '${name}' (expected Eq, Hashable, Show, or Lenses)", [("derive", at)]))
+  }
+
+pub fn eval_cfg(pred: CfgPred, env: CfgEnv) -> Bool / {} = match pred {
+  .CfgAlways => true,
+  .CfgNever => false,
+  .CfgFlag(name) => has_str(env.cfg_flags, name) || has_str(env.cfg_features, name),
+  .CfgKeyVal(key, value) => match key {
+    "os" => env.cfg_os == value,
+    "arch" => env.cfg_arch == norm_arch(value),
+    "target" => env.cfg_target == value,
+    "feature" => has_str(env.cfg_features, value) || has_str(env.cfg_flags, value),
+    _ => false
+  },
+  .CfgAll(preds) => {
+    let mut i = 0
+    while i < preds.len {
+      if !eval_cfg(preds[i], env) { return false }
+      i = i + 1
+    }
+    true
+  },
+  .CfgAny(preds) => {
+    let mut i = 0
+    while i < preds.len {
+      if eval_cfg(preds[i], env) { return true }
+      i = i + 1
+    }
+    false
+  },
+  .CfgNot(inner) => !eval_cfg(inner, env)
+}
+
+pub fn eval_attrs_cfg(attrs: List[Attr], env: CfgEnv) -> Bool / {} {
+  let mut i = 0
+  while i < attrs.len {
+    match attrs[i] {
+      .ACfg(pred, _) => if !eval_cfg(pred, env) { return false },
+      .ADerive(_, _) => unit
+    }
+    i = i + 1
+  }
+  true
+}
+
+// ---- Synthetic AST builder with collision-free spans ----
+
+record SpanGen(source: String, line: Int, next: Int)
+
+fn fresh(g: scoped mut SpanGen) -> diag.Span / {} {
+  let id = g.next
+  g.next = id + 1
+  diag.Span(g.source, id, id + 1, g.line, id)
+}
+
+fn respan_param_typ(g: scoped mut SpanGen, pt: ast.ParamTyp) -> ast.ParamTyp / {} = match pt {
+  .PTValue(t) => .PTValue(respan_typ(g, t)),
+  .PTScoped(m, t, _) => .PTScoped(m, respan_typ(g, t), fresh(g)),
+  .PTScopedFn(ps, ret, effs, spans, _) =>
+    .PTScopedFn(ps.map(p => respan_param_typ(g, p)), respan_typ(g, ret), effs, spans, fresh(g))
+}
+
+fn respan_typ(g: scoped mut SpanGen, t: ast.Typ) -> ast.Typ / {} = match t {
+  .TTuple(items, _) => .TTuple(items.map(x => respan_typ(g, x)), fresh(g)),
+  .TNamed(path, args, _) => .TNamed(path, args.map(x => respan_typ(g, x)), fresh(g)),
+  .TFn(sendable, ps, ret, effs, spans, _) =>
+    .TFn(sendable, ps.map(p => respan_param_typ(g, p)), respan_typ(g, ret), effs, spans, fresh(g))
+}
+
+fn self_typ(g: scoped mut SpanGen, name: String, tparams: List[ast.TypeParam]) -> ast.Typ / {} {
+  let args = tparams.map(tp => ast.Typ.TNamed([tp.tp_name], [], fresh(g)))
+  .TNamed([name], args, fresh(g))
+}
+
+fn named_typ(g: scoped mut SpanGen, name: String) -> ast.Typ / {} = .TNamed([name], [], fresh(g))
+fn evar(g: scoped mut SpanGen, name: String) -> ast.Expr / {} = ast.Expr(.EVar(name), fresh(g))
+fn efield(g: scoped mut SpanGen, base: ast.Expr, name: String) -> ast.Expr / {} =
+  ast.Expr(.EField(base, name), fresh(g))
+fn elit_str(g: scoped mut SpanGen, text: String) -> ast.Expr / {} = ast.Expr(.ELit(.LString(text)), fresh(g))
+fn elit_int(g: scoped mut SpanGen, n: Int) -> ast.Expr / {} = ast.Expr(.ELit(.LInt(n)), fresh(g))
+fn elit_bool(g: scoped mut SpanGen, b: Bool) -> ast.Expr / {} = ast.Expr(.ELit(.LBool(b)), fresh(g))
+fn elit_unit(g: scoped mut SpanGen) -> ast.Expr / {} = ast.Expr(.ELit(.LUnit), fresh(g))
+
+fn fnv_tag(name: String) -> Int / {} {
+  let b = name.bytes()
+  let mut h = 2166136261
+  let mut i = 0
+  while i < b.len {
+    h = (h ^ b[i]).wrapping_mul(16777619) & 0x7fff_ffff
+    i = i + 1
+  }
+  h
+}
+
+fn has_iface(conforms: List[ast.IfaceRef], name: String) -> Bool / {} {
+  let mut i = 0
+  while i < conforms.len {
+    let ir = conforms[i]
+    if ir.ir_path.len == 1 && ir.ir_path[0] == name && ir.ir_args.len == 0 { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn add_iface(g: scoped mut SpanGen, conforms: List[ast.IfaceRef], name: String) -> List[ast.IfaceRef] / {} {
+  if has_iface(conforms, name) { return conforms }
+  List[ast.IfaceRef].build { out =>
+    conforms.for_each(ir => out.push(ir))
+    out.push(ast.IfaceRef([name], [], fresh(g)))
+  }
+}
+
+fn pure_method(g: scoped mut SpanGen, vis: ast.Vis, name: String, params: List[ast.Param],
+               ret: ast.Typ, body: ast.Expr) -> ast.FnDecl / {} {
+  let sig = ast.FnSig(vis, false, name, fresh(g), [], true, params, .Some(ret), [], .Some([]), [], fresh(g))
+  ast.FnDecl(sig, body, fresh(g))
+}
+
+fn eq_chain(g: scoped mut SpanGen, pairs: List[(ast.Expr, ast.Expr)]) -> ast.Expr / {} {
+  if pairs.len == 0 { return elit_bool(g, true) }
+  let mut acc = ast.Expr(.EBinary("==", pairs[0].0, pairs[0].1), fresh(g))
+  let mut i = 1
+  while i < pairs.len {
+    let cmp = ast.Expr(.EBinary("==", pairs[i].0, pairs[i].1), fresh(g))
+    acc = ast.Expr(.EBinary("&&", acc, cmp), fresh(g))
+    i = i + 1
+  }
+  acc
+}
+
+fn derive_hash_helper(g: scoped mut SpanGen) -> ast.Stmt / {} {
+  let tp = ast.TypeParam("__T", .BoundAny, fresh(g))
+  let p_val = ast.Param.PVal("__v", .PTValue(named_typ(g, "__T")), fresh(g))
+  let p_state = ast.Param.PVal("__s", .PTScoped(false, named_typ(g, "HashState"), fresh(g)), fresh(g))
+  let req = ast.Requirement(ast.IfaceRef(["Hashable"], [], fresh(g)), named_typ(g, "__T"), fresh(g))
+  let p_using = ast.Param.PUsing("__h", req, fresh(g))
+  let sig = ast.FnSig(.Internal, false, "__derive_hash", fresh(g), [tp], false,
+                      [p_val, p_state, p_using], .Some(named_typ(g, "Unit")), [], .Some([]), [], fresh(g))
+  let recv = evar(g, "__h")
+  let callee = efield(g, recv, "hash")
+  let body = ast.Expr(.ECall(callee, [], [.ArgExpr(evar(g, "__v")), .ArgExpr(evar(g, "__s"))]), fresh(g))
+  .SLocalFn(ast.FnDecl(sig, body, fresh(g)))
+}
+
+fn call_write_int(g: scoped mut SpanGen, n: Int) -> ast.Expr / {} {
+  let recv = evar(g, "state")
+  let callee = efield(g, recv, "write_int")
+  ast.Expr(.ECall(callee, [], [.ArgExpr(elit_int(g, n))]), fresh(g))
+}
+
+fn call_derive_hash(g: scoped mut SpanGen, value: ast.Expr) -> ast.Expr / {} =
+  ast.Expr(.ECall(evar(g, "__derive_hash"), [], [.ArgExpr(value), .ArgExpr(evar(g, "state"))]), fresh(g))
+
+fn show_fields_expr(g: scoped mut SpanGen, head: String, items: List[(String, ast.Expr)], empty_parens: Bool) -> ast.Expr / {} {
+  if items.len == 0 {
+    return elit_str(g, if empty_parens { "${head}()" } else { head })
+  }
+  let parts = List[ast.Expr].build { out =>
+    let mut i = 0
+    while i < items.len {
+      let (fname, expr) = items[i]
+      let sep = if i == 0 { "${head}(" } else { ", " }
+      let label = if fname != "" { "${sep}${fname} = " } else { sep }
+      out.push(elit_str(g, label))
+      out.push(ast.Expr(.EShow(expr), fresh(g)))
+      i = i + 1
+    }
+    out.push(elit_str(g, ")"))
+  }
+  ast.Expr(.ETemplate(parts), fresh(g))
+}
+
+fn gen_record_eq(g: scoped mut SpanGen, name: String, tparams: List[ast.TypeParam],
+                 fields: List[ast.FieldDecl]) -> ast.FnDecl / {} {
+  let other_p = ast.Param.PVal("other", .PTValue(self_typ(g, name, tparams)), fresh(g))
+  let pairs = fields.map(f => {
+    let ls = evar(g, "self")
+    let lf = efield(g, ls, f.f_name)
+    let rs = evar(g, "other")
+    let rf = efield(g, rs, f.f_name)
+    (lf, rf)
+  })
+  let ret = named_typ(g, "Bool")
+  let body = eq_chain(g, pairs)
+  pure_method(g, .Public, "eq", [other_p], ret, body)
+}
+
+fn gen_record_hash(g: scoped mut SpanGen, name: String, fields: List[ast.FieldDecl]) -> ast.FnDecl / {} {
+  let state_p = ast.Param.PVal("state", .PTScoped(false, named_typ(g, "HashState"), fresh(g)), fresh(g))
+  let stmts = List[ast.Stmt].build { out =>
+    if fields.len > 0 { out.push(derive_hash_helper(g)) }
+    out.push(.SExpr(call_write_int(g, fnv_tag(name))))
+    fields.for_each(f => {
+      let s = evar(g, "self")
+      let fv = efield(g, s, f.f_name)
+      out.push(.SExpr(call_derive_hash(g, fv)))
+    })
+  }
+  let ret = named_typ(g, "Unit")
+  let body = ast.Expr(.EBlock(stmts), fresh(g))
+  pure_method(g, .Public, "hash", [state_p], ret, body)
+}
+
+fn gen_record_show(g: scoped mut SpanGen, name: String, fields: List[ast.FieldDecl]) -> ast.FnDecl / {} {
+  let items = fields.map(f => {
+    let s = evar(g, "self")
+    (f.f_name, efield(g, s, f.f_name))
+  })
+  let ret = named_typ(g, "String")
+  let body = show_fields_expr(g, name, items, true)
+  pure_method(g, .Public, "show", [], ret, body)
+}
+
+fn gen_record_lenses(g: scoped mut SpanGen, vis: ast.Vis, name: String, tparams: List[ast.TypeParam],
+                     fields: List[ast.FieldDecl]) -> List[ast.FnDecl] / {} =
+  List[ast.FnDecl].build { out =>
+    fields.for_each(f => {
+      let s0 = evar(g, "self")
+      let get_body = efield(g, s0, f.f_name)
+      let get_ret = respan_typ(g, f.f_typ)
+      out.push(pure_method(g, vis, "get_${f.f_name}", [], get_ret, get_body))
+
+      let val_p = ast.Param.PVal("value", .PTValue(respan_typ(g, f.f_typ)), fresh(g))
+      let set_body = ast.Expr(.ECopy(evar(g, "self"), [(f.f_name, evar(g, "value"), fresh(g))]), fresh(g))
+      let set_ret = self_typ(g, name, tparams)
+      out.push(pure_method(g, vis, "set_${f.f_name}", [val_p], set_ret, set_body))
+
+      let cb_ty = ast.ParamTyp.PTScopedFn([.PTValue(respan_typ(g, f.f_typ))], respan_typ(g, f.f_typ), .Some([]), [], fresh(g))
+      let mod_p = ast.Param.PVal("update", cb_ty, fresh(g))
+      let s1 = evar(g, "self")
+      let cur = efield(g, s1, f.f_name)
+      let applied = ast.Expr(.ECall(evar(g, "update"), [], [.ArgExpr(cur)]), fresh(g))
+      let mod_body = ast.Expr(.ECopy(evar(g, "self"), [(f.f_name, applied, fresh(g))]), fresh(g))
+      let mod_ret = self_typ(g, name, tparams)
+      out.push(pure_method(g, vis, "modify_${f.f_name}", [mod_p], mod_ret, mod_body))
+    })
+  }
+
+fn ctor_pat(g: scoped mut SpanGen, tag: String, names: List[String]) -> ast.Pattern / {} {
+  let args = names.map(n => ast.Pattern(.PatVar(n), fresh(g)))
+  ast.Pattern(.PatCtor([], tag, args), fresh(g))
+}
+
+fn gen_enum_eq(g: scoped mut SpanGen, name: String, tparams: List[ast.TypeParam],
+               cases: List[ast.EnumCase]) -> ast.FnDecl / {} {
+  let other_p = ast.Param.PVal("other", .PTValue(self_typ(g, name, tparams)), fresh(g))
+  let body = if cases.len == 0 {
+    elit_bool(g, true)
+  } else {
+    let arms = List[ast.MatchArm].build { out =>
+      let mut ci = 0
+      while ci < cases.len {
+        let c = cases[ci]
+        let lnames = List[String].build { ls =>
+          let mut fi = 0
+          while fi < c.ec_fields.len { ls.push("__l${fi}"); fi = fi + 1 }
+        }
+        let rnames = List[String].build { rs =>
+          let mut fi = 0
+          while fi < c.ec_fields.len { rs.push("__r${fi}"); fi = fi + 1 }
+        }
+        let pat = ast.Pattern(.PatTuple([ctor_pat(g, c.ec_name, lnames), ctor_pat(g, c.ec_name, rnames)]), fresh(g))
+        let pairs = List[(ast.Expr, ast.Expr)].build { ps =>
+          let mut fi = 0
+          while fi < c.ec_fields.len {
+            ps.push((evar(g, lnames[fi]), evar(g, rnames[fi])))
+            fi = fi + 1
+          }
+        }
+        out.push(ast.MatchArm(pat, .None, eq_chain(g, pairs), fresh(g)))
+        ci = ci + 1
+      }
+      if cases.len > 1 {
+        let wild = ast.Pattern(.PatTuple([ast.Pattern(.PatWild, fresh(g)), ast.Pattern(.PatWild, fresh(g))]), fresh(g))
+        out.push(ast.MatchArm(wild, .None, elit_bool(g, false), fresh(g)))
+      }
+    }
+    let scrut = ast.Expr(.ETuple([evar(g, "self"), evar(g, "other")]), fresh(g))
+    ast.Expr(.EMatch(scrut, arms), fresh(g))
+  }
+  let ret = named_typ(g, "Bool")
+  pure_method(g, .Public, "eq", [other_p], ret, body)
+}
+
+fn gen_enum_hash(g: scoped mut SpanGen, name: String, cases: List[ast.EnumCase]) -> ast.FnDecl / {} {
+  let state_p = ast.Param.PVal("state", .PTScoped(false, named_typ(g, "HashState"), fresh(g)), fresh(g))
+  let mut has_fields = false
+  cases.for_each(c => if c.ec_fields.len > 0 { has_fields = true })
+  let stmts = List[ast.Stmt].build { out =>
+    if has_fields { out.push(derive_hash_helper(g)) }
+    out.push(.SExpr(call_write_int(g, fnv_tag(name))))
+    if cases.len > 0 {
+      let arms = List[ast.MatchArm].build { aout =>
+        let mut ci = 0
+        while ci < cases.len {
+          let c = cases[ci]
+          let fnames = List[String].build { fs =>
+            let mut fi = 0
+            while fi < c.ec_fields.len { fs.push("__f${fi}"); fi = fi + 1 }
+          }
+          let pat = ctor_pat(g, c.ec_name, fnames)
+          let arm_body = if fnames.len == 0 {
+            call_write_int(g, ci)
+          } else {
+            let bstmts = List[ast.Stmt].build { bout =>
+              bout.push(.SExpr(call_write_int(g, ci)))
+              fnames.for_each(fnm => {
+                let fv = evar(g, fnm)
+                bout.push(.SExpr(call_derive_hash(g, fv)))
+              })
+            }
+            ast.Expr(.EBlock(bstmts), fresh(g))
+          }
+          aout.push(ast.MatchArm(pat, .None, arm_body, fresh(g)))
+          ci = ci + 1
+        }
+      }
+      out.push(.SExpr(ast.Expr(.EMatch(evar(g, "self"), arms), fresh(g))))
+    } else {
+      out.push(.SExpr(elit_unit(g)))
+    }
+  }
+  let ret = named_typ(g, "Unit")
+  let body = ast.Expr(.EBlock(stmts), fresh(g))
+  pure_method(g, .Public, "hash", [state_p], ret, body)
+}
+
+fn gen_enum_show(g: scoped mut SpanGen, cases: List[ast.EnumCase]) -> ast.FnDecl / {} {
+  let body = if cases.len == 0 {
+    elit_str(g, "")
+  } else {
+    let arms = List[ast.MatchArm].build { out =>
+      let mut ci = 0
+      while ci < cases.len {
+        let c = cases[ci]
+        let fnames = List[String].build { fs =>
+          let mut fi = 0
+          while fi < c.ec_fields.len { fs.push("__f${fi}"); fi = fi + 1 }
+        }
+        let pat = ctor_pat(g, c.ec_name, fnames)
+        let items = List[(String, ast.Expr)].build { iout =>
+          let mut fi = 0
+          while fi < c.ec_fields.len {
+            iout.push((c.ec_fields[fi].f_name, evar(g, fnames[fi])))
+            fi = fi + 1
+          }
+        }
+        out.push(ast.MatchArm(pat, .None, show_fields_expr(g, c.ec_name, items, false), fresh(g)))
+        ci = ci + 1
+      }
+    }
+    ast.Expr(.EMatch(evar(g, "self"), arms), fresh(g))
+  }
+  let ret = named_typ(g, "String")
+  pure_method(g, .Public, "show", [], ret, body)
+}
+
+fn trait_name(tr: DeriveTrait) -> String / {} = match tr {
+  .DeriveEq => "Eq",
+  .DeriveHashable => "Hashable",
+  .DeriveShow => "Show",
+  .DeriveLenses => "Lenses"
+}
+
+fn no_err(e: Option[diag.Diag]) -> Bool / {} = match e { .None => true, .Some(_) => false }
+
+fn collect_derives(attrs: List[Attr]) -> Result[List[(DeriveTrait, diag.Span)], diag.Diag] / {} {
+  let mut err: Option[diag.Diag] = .None
+  let items = List[(DeriveTrait, diag.Span)].build { out =>
+    let mut seen_eq = false
+    let mut seen_hash = false
+    let mut seen_show = false
+    let mut seen_lenses = false
+    let mut i = 0
+    while i < attrs.len && no_err(err) {
+      match attrs[i] {
+        .ACfg(_, _) => unit,
+        .ADerive(ts, _) => {
+          let mut j = 0
+          while j < ts.len && no_err(err) {
+            let (tr, at) = ts[j]
+            let dup = match tr {
+              .DeriveEq => { let d = seen_eq; seen_eq = true; d },
+              .DeriveHashable => { let d = seen_hash; seen_hash = true; d },
+              .DeriveShow => { let d = seen_show; seen_show = true; d },
+              .DeriveLenses => { let d = seen_lenses; seen_lenses = true; d }
+            }
+            if dup {
+              err = .Some(diag.make_diag("E_PARSE", "duplicate derive trait '${trait_name(tr)}'", [("derive", at)]))
+            } else {
+              out.push((tr, at))
+            }
+            j = j + 1
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(items)
+  }
+}
+
+pub fn apply_derives(decl: ast.Decl, attrs: List[Attr]) -> Result[ast.Decl, diag.Diag] / {} {
+  let derives = collect_derives(attrs)?
+  if derives.len == 0 { return .Ok(decl) }
+  match decl {
+    .DRecord(vis, op, name, name_at, tparams, fields, conforms, methods, at) => {
+      let line = if at.line > 0 { at.line } else { 1 }
+      let mut out_conforms = conforms
+      let extra = List[ast.FnDecl].build { mout =>
+        ignore(SpanGen.build(SpanGen("${at.source}@derive:${name}:${at.start}", line, 1)) { g =>
+          derives.for_each(pair => match pair.0 {
+            .DeriveEq => {
+              out_conforms = add_iface(g, out_conforms, "Eq")
+              mout.push(gen_record_eq(g, name, tparams, fields))
+            },
+            .DeriveHashable => {
+              out_conforms = add_iface(g, out_conforms, "Hashable")
+              mout.push(gen_record_hash(g, name, fields))
+            },
+            .DeriveShow => {
+              out_conforms = add_iface(g, out_conforms, "Show")
+              mout.push(gen_record_show(g, name, fields))
+            },
+            .DeriveLenses => {
+              gen_record_lenses(g, vis, name, tparams, fields).for_each(m => mout.push(m))
+            }
+          })
+        })
+      }
+      let all_methods = List[ast.FnDecl].build { out =>
+        methods.for_each(m => out.push(m))
+        extra.for_each(m => out.push(m))
+      }
+      .Ok(.DRecord(vis, op, name, name_at, tparams, fields, out_conforms, all_methods, at))
+    },
+    .DEnum(vis, op, name, name_at, tparams, conforms, cases, methods, at) => {
+      let mut lens_err: Option[diag.Diag] = .None
+      derives.for_each(pair => match pair.0 {
+        .DeriveLenses if no_err(lens_err) =>
+          lens_err = .Some(diag.make_diag("E_PARSE",
+            "#[derive(Lenses)] is only valid on record declarations", [("derive", pair.1)])),
+        _ => unit
+      })
+      match lens_err { .Some(d) => return .Err(d), .None => unit }
+      let line = if at.line > 0 { at.line } else { 1 }
+      let mut out_conforms = conforms
+      let extra = List[ast.FnDecl].build { mout =>
+        ignore(SpanGen.build(SpanGen("${at.source}@derive:${name}:${at.start}", line, 1)) { g =>
+          derives.for_each(pair => match pair.0 {
+            .DeriveEq => {
+              out_conforms = add_iface(g, out_conforms, "Eq")
+              mout.push(gen_enum_eq(g, name, tparams, cases))
+            },
+            .DeriveHashable => {
+              out_conforms = add_iface(g, out_conforms, "Hashable")
+              mout.push(gen_enum_hash(g, name, cases))
+            },
+            .DeriveShow => {
+              out_conforms = add_iface(g, out_conforms, "Show")
+              mout.push(gen_enum_show(g, cases))
+            },
+            .DeriveLenses => unit
+          })
+        })
+      }
+      let all_methods = List[ast.FnDecl].build { out =>
+        methods.for_each(m => out.push(m))
+        extra.for_each(m => out.push(m))
+      }
+      .Ok(.DEnum(vis, op, name, name_at, tparams, out_conforms, cases, all_methods, at))
+    },
+    _ => .Err(diag.make_diag("E_PARSE",
+      "#[derive(...)] is only valid on record or enum declarations", [("derive", derives[0].1)]))
+  }
+}
+
+pub fn filter_cfg(items: List[(List[Attr], ast.Decl)], env: CfgEnv) -> Result[List[ast.Decl], diag.Diag] / {} {
+  let mut err: Option[diag.Diag] = .None
+  let kept = List[ast.Decl].build { out =>
+    let mut i = 0
+    while i < items.len && no_err(err) {
+      let (attrs, decl) = items[i]
+      match apply_derives(decl, attrs) {
+        .Err(d) => err = .Some(d),
+        .Ok(expanded) => if eval_attrs_cfg(attrs, env) { out.push(expanded) }
+      }
+      i = i + 1
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(kept)
+  }
+}

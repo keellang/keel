@@ -3,6 +3,7 @@ module syntax.parser
 
 import module support.diag
 import module syntax.ast
+import module syntax.attrs
 import module syntax.lexer
 
 // Only the cursor is mutable. Every token stream, including the contents of
@@ -978,7 +979,83 @@ fn decl(s: scoped mut Cursor) -> Result[ast.Decl, diag.Diag] / {} {
   }
 }
 
-fn file_body(s: scoped mut Cursor) -> Result[ast.File, diag.Diag] / {} {
+fn cfg_pred(s: scoped mut Cursor) -> Result[attrs.CfgPred, diag.Diag] / {} {
+  let (name, at) = match peek(s, 0).kind {
+    .Id(w) => (w, advance(s).at),
+    _ => return .Err(error(s, "expected cfg predicate"))
+  }
+  if eat(s, "(") {
+    if name == "all" {
+      let items = comma(s, ")", false, cfg_pred)?
+      ignore(expect(s, ")")?)
+      return .Ok(.CfgAll(items))
+    }
+    if name == "any" {
+      let items = comma(s, ")", false, cfg_pred)?
+      ignore(expect(s, ")")?)
+      return .Ok(.CfgAny(items))
+    }
+    if name == "not" {
+      if sym(s, ")") { return .Err(error(s, "cfg 'not(...)' expects 1 predicate")) }
+      let inner = cfg_pred(s)?
+      if !sym(s, ")") { return .Err(error(s, "cfg 'not(...)' expects exactly 1 predicate")) }
+      ignore(advance(s))
+      return .Ok(.CfgNot(inner))
+    }
+    return .Err(diag.make_diag("E_PARSE", "unknown cfg combinator '${name}' (expected all, any, or not)", [("cfg", at)]))
+  }
+  if eat(s, "=") {
+    if !attrs.valid_cfg_key(name) {
+      return .Err(diag.make_diag("E_PARSE",
+        "unknown cfg key '${name}' (expected os, arch, target, or feature)", [("cfg", at)]))
+    }
+    let val = match peek(s, 0).kind {
+      .Str(v) => { ignore(advance(s)); v },
+      _ => return .Err(error(s, "expected string literal after '${name} =' in #[cfg(...)]"))
+    }
+    return .Ok(.CfgKeyVal(name, val))
+  }
+  if name == "always" || name == "true" { return .Ok(.CfgAlways) }
+  if name == "never" || name == "false" { return .Ok(.CfgNever) }
+  .Ok(.CfgFlag(name))
+}
+
+fn parse_attr(s: scoped mut Cursor) -> Result[attrs.Attr, diag.Diag] / {} {
+  let start = expect(s, "#")?
+  ignore(expect(s, "[")?)
+  let (name, name_at) = member(s)?
+  if name == "cfg" {
+    ignore(expect(s, "(")?)
+    if sym(s, ")") { return .Err(error(s, "#[cfg(...)] requires a predicate")) }
+    let pred = cfg_pred(s)?
+    ignore(expect(s, ")")?)
+    let end_at = expect(s, "]")?
+    return .Ok(.ACfg(pred, through(start, end_at)))
+  }
+  if name == "derive" {
+    ignore(expect(s, "(")?)
+    if sym(s, ")") { return .Err(error(s, "#[derive(...)] requires at least one trait name")) }
+    let traits = comma[(attrs.DeriveTrait, diag.Span)](s, ")", true, cur => {
+      let (tr_name, tr_at) = ident(cur)?
+      let tr = attrs.parse_derive_name(tr_name, tr_at)?
+      .Ok((tr, tr_at))
+    })?
+    ignore(expect(s, ")")?)
+    let end_at = expect(s, "]")?
+    return .Ok(.ADerive(traits, through(start, end_at)))
+  }
+  .Err(diag.make_diag("E_PARSE", "unknown attribute '${name}' (expected 'cfg' or 'derive')", [("attr", name_at)]))
+}
+
+fn leading_attrs(s: scoped mut Cursor) -> Result[List[attrs.Attr], diag.Diag] / {} =
+  collect[attrs.Attr](() => {
+    if !sym(s, "#") { return .Ok(.None) }
+    let a = parse_attr(s)?
+    ignore(gap(s))
+    .Ok(.Some(a))
+  })
+
+fn file_body(s: scoped mut Cursor, env: attrs.CfgEnv) -> Result[ast.File, diag.Diag] / {} {
   ignore(gap(s))
   let package_header: Option[ast.PackageHeader] = if kw(s, "package") {
     let start = advance(s).at
@@ -1000,11 +1077,37 @@ fn file_body(s: scoped mut Cursor) -> Result[ast.File, diag.Diag] / {} {
     ignore(gap(s))
     .Ok(.Some(imp))
   })?
-  let decls = collect[ast.Decl](() => {
-    ignore(gap(s))
-    if peek(s, 0).kind == lexer.TokKind.Eof { return .Ok(.None) }
-    .Ok(.Some(decl(s)?))
-  })?
+  let mut err: Option[diag.Diag] = .None
+  let decls = List[ast.Decl].build { out =>
+    loop {
+      ignore(gap(s))
+      if peek(s, 0).kind == lexer.TokKind.Eof { break }
+      let lead = match leading_attrs(s) {
+        .Ok(xs) => xs,
+        .Err(d) => { err = .Some(d); break }
+      }
+      if lead.len > 0 && peek(s, 0).kind == lexer.TokKind.Eof {
+        err = .Some(error(s, "expected top-level declaration after attribute"))
+        break
+      }
+      let d = match decl(s) {
+        .Ok(item) => item,
+        .Err(diag_err) => { err = .Some(diag_err); break }
+      }
+      if lead.len == 0 {
+        out.push(d)
+      } else {
+        match attrs.apply_derives(d, lead) {
+          .Err(diag_err) => { err = .Some(diag_err); break },
+          .Ok(expanded) => if attrs.eval_attrs_cfg(lead, env) { out.push(expanded) }
+        }
+      }
+    }
+  }
+  match err {
+    .Some(d) => return .Err(d),
+    .None => unit
+  }
   .Ok(ast.File(package_header, module_path, imports, decls))
 }
 
@@ -1020,8 +1123,14 @@ fn parse_stream[T](tokens: List[lexer.Token], parse: scoped fn(scoped mut Cursor
 }
 
 // Accept the folded, EOF-terminated token stream from syntax.lexer.
+pub fn parse_tokens_with_cfg(tokens: List[lexer.Token], env: attrs.CfgEnv) -> Result[ast.File, diag.Diag] / {} =
+  parse_stream(tokens, s => file_body(s, env))
+
+pub fn parse_file_with_cfg(source: String, text: String, env: attrs.CfgEnv) -> Result[ast.File, diag.Diag] / {} =
+  parse_tokens_with_cfg(lexer.lex(source, text)?, env)
+
 pub fn parse_tokens(tokens: List[lexer.Token]) -> Result[ast.File, diag.Diag] / {} =
-  parse_stream(tokens, file_body)
+  parse_tokens_with_cfg(tokens, attrs.default_cfg_env())
 
 pub fn parse_file(source: String, text: String) -> Result[ast.File, diag.Diag] / {} =
-  parse_tokens(lexer.lex(source, text)?)
+  parse_file_with_cfg(source, text, attrs.default_cfg_env())

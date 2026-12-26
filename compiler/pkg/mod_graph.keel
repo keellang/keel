@@ -4,6 +4,7 @@ module pkg.mod_graph
 import package std module path
 import module support.diag
 import module syntax.ast
+import module syntax.attrs
 import module syntax.lexer
 import module syntax.parser
 import module pkg.manifest
@@ -92,13 +93,17 @@ pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, 
   .Ok(Targets(has_lib, has_bin, lib_file, entry_file))
 }
 
-pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} {
+pub fn single_file_with_cfg(source: String, text: String, root_kind: RootKind,
+                            env: attrs.CfgEnv) -> Result[Graph, diag.Diag] / {} {
   let (dir, stem) = paths.single(source)
   let pkg = PkgId("<single>", "0.0.0", dir)
   let id = ModId(pkg, [stem])
-  let file = parser.parse_file(source, text)?
+  let file = parser.parse_file_with_cfg(source, text, env)?
   .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [])]))
 }
+
+pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} =
+  single_file_with_cfg(source, text, root_kind, attrs.default_cfg_env())
 
 fn add_import(out: scoped mut List[ast.ImportDecl], imp: ast.ImportDecl) -> Unit / {} =
   match imp.imp_kind {
@@ -194,7 +199,7 @@ pub fn collect_imports(file: ast.File) -> List[ast.ImportDecl] / {} =
 
 record Package(id: PkgId, root: String, src: String, info: manifest.Manifest,
                children: Map[String, PkgId])
-record Catalog(packages: Map[String, Package], win: Bool, overlays: Map[String, String])
+record Catalog(packages: Map[String, Package], win: Bool, overlays: Map[String, String], cfg_env: attrs.CfgEnv)
 
 fn label(pkg: PkgId) -> String / {} = "${pkg.pk_name}@${pkg.pk_version}"
 
@@ -412,12 +417,23 @@ fn imported_id(catalog: Catalog, pkg: Package, imp: ast.ImportDecl) -> Result[Mo
 
 // Avoid decoding before lexing. Otherwise an invalid source byte turns
 // into a file error and loses its token location.
-pub fn parse_module(file: String, raw: Bytes) -> Result[(String, ast.File), diag.Diag] / {} {
-  let tree = parser.parse_tokens(lexer.lex_bytes(file, raw)?)?
+pub fn parse_module_with_cfg(file: String, raw: Bytes, env: attrs.CfgEnv) -> Result[(String, ast.File), diag.Diag] / {} {
+  let tree = parser.parse_tokens_with_cfg(lexer.lex_bytes(file, raw)?, env)?
   match raw.to_string() {
     .Ok(text) => .Ok((text, tree)),
     .Err(msg) => .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
   }
+}
+
+pub fn parse_module(file: String, raw: Bytes) -> Result[(String, ast.File), diag.Diag] / {} =
+  parse_module_with_cfg(file, raw, attrs.default_cfg_env())
+
+pub fn parse_module_host(file: String, raw: Bytes) -> Result[(String, ast.File), diag.Diag] / IO =
+  parse_module_with_cfg(file, raw, attrs.host_cfg_env())
+
+pub fn parse_module_host_cfg(file: String, raw: Bytes, is_test: Bool) -> Result[(String, ast.File), diag.Diag] / IO {
+  let env = attrs.host_cfg_env()
+  parse_module_with_cfg(file, raw, if is_test { attrs.with_flag(env, "test") } else { env })
 }
 
 record ModReq(
@@ -474,36 +490,37 @@ fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String]
   .Ok((file, raw))
 }
 
-fn parse_raw_entry(file: String, raw: Bytes) -> Result[ParsedMod, diag.Diag] / {} {
-  let (source, tree) = parse_module(file, raw)?
+fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv) -> Result[ParsedMod, diag.Diag] / {} {
+  let (source, tree) = parse_module_with_cfg(file, raw, env)?
   let imps = collect_imports(tree)
   .Ok(ParsedMod(file, source, tree, imps))
 }
 
-fn parse_padded_slot(slot: Option[(String, Bytes)]) -> Option[Result[ParsedMod, diag.Diag]] / {} =
+fn parse_padded_slot(slot: Option[(String, Bytes)], env: attrs.CfgEnv) -> Option[Result[ParsedMod, diag.Diag]] / {} =
   match slot {
-    .Some((file, raw)) => .Some(parse_raw_entry(file, raw)),
+    .Some((file, raw)) => .Some(parse_raw_entry(file, raw, env)),
     .None => .None
   }
 
 // Dispatch pure lexing + parsing + import collection across worker threads via par.map.
 // Native par.map parallelizes immediately at len >= 64; for 2 <= len < 64 with non-trivial
 // byte volume, pad to 64 lanes so a small item-0 module never suppresses multi-core fork.
-fn parse_frontier_batch(items: List[(String, Bytes)], total_bytes: Int) -> List[Result[ParsedMod, diag.Diag]] / {} {
+fn parse_frontier_batch(items: List[(String, Bytes)], total_bytes: Int,
+                        env: attrs.CfgEnv) -> List[Result[ParsedMod, diag.Diag]] / {} {
   let n = items.len
   if n == 0 { return [] }
   if n == 1 || (n < 64 && total_bytes < 4096) {
-    return items.map(pair => parse_raw_entry(pair.0, pair.1))
+    return items.map(pair => parse_raw_entry(pair.0, pair.1, env))
   }
   if n >= 64 {
-    return par.map(items, pair => parse_raw_entry(pair.0, pair.1))
+    return par.map(items, pair => parse_raw_entry(pair.0, pair.1, env))
   }
   let padded = List[Option[(String, Bytes)]].build { out =>
     let mut i = 0
     while i < n { out.push(.Some(items[i])); i = i + 1 }
     while i < 64 { out.push(.None); i = i + 1 }
   }
-  let mapped = par.map(padded, slot => parse_padded_slot(slot))
+  let mapped = par.map(padded, slot => parse_padded_slot(slot, env))
   List[Result[ParsedMod, diag.Diag]].build { out =>
     let mut i = 0
     while i < n {
@@ -552,7 +569,7 @@ fn prefetch_modules(catalog: Catalog, root_req: ModReq) -> Map[String, Result[Pa
             i = i + 1
           }
         }
-        let parsed_batch = parse_frontier_batch(parse_inputs, total_bytes)
+        let parsed_batch = parse_frontier_batch(parse_inputs, total_bytes, catalog.cfg_env)
         let mut pi = 0
         frontier = List[ModReq].build { next =>
           let mut i = 0
@@ -634,7 +651,7 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
     .Some(res) => res?,
     .None => {
       let (f, raw) = read_module_raw(catalog, id, display_override, disk_override)?
-      parse_raw_entry(f, raw)?
+      parse_raw_entry(f, raw, catalog.cfg_env)?
     }
   }
   validate_headers(pm.pm_ast, id, alt_pkg_name)?
@@ -716,7 +733,7 @@ fn load_project_internal(
   resolved: Option[rg.ResolvedGraph], allow_dev_deps: Bool,
   root_file: Option[String], root_override: Option[(PkgId, String, manifest.Manifest)],
   orig_pkg_name: Option[String], orig_pkg_root_key: Option[String],
-  overlays: Map[String, String]
+  overlays: Map[String, String], cfg_env_opt: Option[attrs.CfgEnv]
 ) -> Result[Graph, diag.Diag] / IO {
   let cwd = paths.working_dir()?
   let file = paths.manifest_file(paths.resolve(cwd, project_root), false)
@@ -774,7 +791,16 @@ fn load_project_internal(
     }
   }
   let id = ModId(root, parts)
-  let catalog = Catalog(packages, io.platform().0 == "windows", overlays)
+  let base_cfg = match cfg_env_opt {
+    .Some(env) => env,
+    .None => attrs.host_cfg_env()
+  }
+  let effective_cfg = match root_kind {
+    .RootTestUnit => attrs.with_flag(base_cfg, "test"),
+    .RootTestIntegration => attrs.with_flag(base_cfg, "test"),
+    _ => base_cfg
+  }
+  let catalog = Catalog(packages, io.platform().0 == "windows", overlays, effective_cfg)
   let mut status: Result[Unit, diag.Diag] = .Ok(unit)
   let alt_name: Option[String] = if is_integ { orig_pkg_name } else { .None }
   let parsed_cache = prefetch_modules(catalog, ModReq(id, disp_ov, disk_ov, alt_name))
@@ -789,12 +815,18 @@ fn load_project_internal(
 
 pub fn load_project(project_root: String, root_kind: RootKind,
                     std_dir: Option[String]) -> Result[Graph, diag.Diag] / IO =
-  load_project_internal(project_root, root_kind, std_dir, .None, false, .None, .None, .None, .None, Map[String, String].build { _ => unit })
+  load_project_internal(project_root, root_kind, std_dir, .None, false, .None, .None, .None, .None, Map[String, String].build { _ => unit }, .None)
 
 pub fn load_project_with(project_root: String, root_kind: RootKind,
                          std_dir: Option[String],
                          resolved: Option[rg.ResolvedGraph]) -> Result[Graph, diag.Diag] / IO =
-  load_project_internal(project_root, root_kind, std_dir, resolved, false, .None, .None, .None, .None, Map[String, String].build { _ => unit })
+  load_project_internal(project_root, root_kind, std_dir, resolved, false, .None, .None, .None, .None, Map[String, String].build { _ => unit }, .None)
+
+pub fn load_project_with_cfg(project_root: String, root_kind: RootKind,
+                             std_dir: Option[String],
+                             resolved: Option[rg.ResolvedGraph],
+                             cfg_env: attrs.CfgEnv) -> Result[Graph, diag.Diag] / IO =
+  load_project_internal(project_root, root_kind, std_dir, resolved, false, .None, .None, .None, .None, Map[String, String].build { _ => unit }, .Some(cfg_env))
 
 fn synthetic_test_manifest(base_root: String, base: manifest.Manifest) -> (PkgId, String, manifest.Manifest) / IO {
   let tests_root = paths.resolve(base_root, "tests")
@@ -827,7 +859,7 @@ pub fn load_test_unit(project_root: String, file: String, std_dir: Option[String
     .Some(p) => p,
     .None => return .Err(diag.Diag("E_MANIFEST", "no keel.toml found", []))
   }
-  load_project_internal(manifest_path, .RootTestUnit, std_dir, resolved, true, .Some(file), .None, .None, .None, Map[String, String].build { _ => unit })
+  load_project_internal(manifest_path, .RootTestUnit, std_dir, resolved, true, .Some(file), .None, .None, .None, Map[String, String].build { _ => unit }, .None)
 }
 
 pub fn load_test_integration(project_root: String, file: String, std_dir: Option[String],
@@ -850,7 +882,7 @@ fn load_test_integration_with_overlays(project_root: String, file: String, std_d
   let synth = synthetic_test_manifest(base_root, base_m)
   load_project_internal(
     manifest_path, .RootTestIntegration, std_dir, resolved, true,
-    .Some(file), .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays
+    .Some(file), .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays, .None
   )
 }
 
@@ -882,7 +914,7 @@ pub fn load_closure_for_file_with_overlays(project_root: String, file: String, s
   }
   let is_unit = starts_with_prefix(canon_file, src_pfx) && ends_with_test_keel(path.basename(canon_file))
   let kind = if is_unit { RootKind.RootTestUnit } else { RootKind.RootLib }
-  load_project_internal(manifest_path, kind, std_dir, resolved, is_unit, .Some(file), .None, .None, .None, overlays)
+  load_project_internal(manifest_path, kind, std_dir, resolved, is_unit, .Some(file), .None, .None, .None, overlays, .None)
 }
 
 fn build_batch_test_overlay(
@@ -946,7 +978,7 @@ pub fn load_test_unit_batch(
   let (overlays, mappings) = build_batch_test_overlay(base_m.name, base_m.version, src_dir, files, false)?
   let g = load_project_internal(
     manifest_path, .RootTestUnit, std_dir, resolved, true,
-    .None, .None, .None, .None, overlays
+    .None, .None, .None, .None, overlays, .None
   )?
   .Ok((g, mappings))
 }
@@ -969,7 +1001,7 @@ pub fn load_test_integration_batch(
   let (overlays, mappings) = build_batch_test_overlay(synth.0.pk_name, base_m.version, synth.1, files, true)?
   let g = load_project_internal(
     manifest_path, .RootTestIntegration, std_dir, resolved, true,
-    .None, .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays
+    .None, .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)), overlays, .None
   )?
   .Ok((g, mappings))
 }

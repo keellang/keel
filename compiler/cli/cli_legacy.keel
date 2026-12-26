@@ -8,6 +8,11 @@ import module cli.cli_pkg as pkg
 import module cli.cli_test as tests
 import module cli.cli_plugin
 import module support.diag
+import module syntax.attrs
+import module syntax.desugar
+import module syntax.dump as syntax_dump
+import module syntax.lexer
+import module syntax.parser
 import module pkg.mod_graph as graph
 import module pkg.paths
 import module pkg.text
@@ -16,6 +21,7 @@ import module pkg_host.pkg_manager as pm
 import module pkg_host.pkg_cache as cache
 import module check.checker
 import module ir.ir_source as source
+import module ir.ir_lower
 import module ir.ir_link as link
 import module ir.ir_validate as validate
 import module ir.ir_dump
@@ -121,7 +127,7 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   let (args, user) = a.split(argv)
   let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-llvm-units", "--emit-native", "--emit-clr", "--emit-static",
     "--emit-shared", "--emit-header", "--c-prefix", "--arch", "--runtime-dir", "--clr-runtime-dir", "--target",
-    "--build-cache", "--emit-wasm", "--emit-wasm-esm", "--emit-jvm", "--opt-hints", "--jobs"]
+    "--build-cache", "--emit-wasm", "--emit-wasm-esm", "--emit-jvm", "--opt-hints", "--jobs", "--cfg"]
   let switches = ["--lock", "--fetch", "--update", "--locked", "--offline", "--frozen", "--no-cache", "--verify-cache",
     "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--dump-tokens", "--dump-ast", "--dump-desugar",
     "--dump-ir", "--dump-ir-json", "--dump-api-json", "--dump-llvm", "--run-native", "--run-wasm", "--run-jvm", "--run-clr", "--dump-wat", "--lsp"]
@@ -143,7 +149,7 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
         if git.trim(v) == "" { return .Err("${k} requires a non-empty path") }
       },
       _ if a.member(["--locked", "--offline", "--frozen", "--no-cache", "--verify-cache", "--release", "--debug", "--opt", "--no-opt",
-      "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--arch", "--c-prefix", "--runtime-dir", "--clr-runtime-dir", "--target", "--jobs"], k) => unit,
+      "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--arch", "--c-prefix", "--runtime-dir", "--clr-runtime-dir", "--target", "--jobs", "--cfg"], k) => unit,
       _ => {
         if act != "" { return .Err("conflicting options") }
         act = k
@@ -216,15 +222,34 @@ fn single(r: Request) -> Result[(String, String), String] / IO {
   .Ok((r.arg, io.read_file(r.arg)?))
 }
 
+fn request_cfg_env(r: Request) -> Result[attrs.CfgEnv, String] / IO {
+  let target_ov: Option[String] = match r.flags.get("--target") {
+    .Some(t) => .Some(t),
+    .None => match r.action {
+      "--emit-wasm" => .Some("wasm32-wasip1"),
+      "--emit-wasm-esm" => .Some("wasm32-wasip1"),
+      "--run-wasm" => .Some("wasm32-wasip1"),
+      "--dump-wat" => .Some("wasm32-wasip1"),
+      "--emit-jvm" => .Some("jvm"),
+      "--run-jvm" => .Some("jvm"),
+      "--emit-clr" => .Some("clr"),
+      "--run-clr" => .Some("clr"),
+      _ => .None
+    }
+  }
+  a.cfg_env(r.flags, target_ov)
+}
+
 fn load_graph(r: Request, lib: Bool) -> Result[graph.Graph, String] / {IO, Mut} {
   let kind = if lib { graph.RootKind.RootLib } else { graph.RootKind.RootEntry }
+  let env = request_cfg_env(r)?
   if r.input != "--project" {
     let (p, s) = single(r)?
-    return a.report(graph.single_file(p, s, kind))
+    return a.report(graph.single_file_with_cfg(p, s, kind, env))
   }
   let ws = a.report(pm.resolve_workspace_root(r.arg))?
   let resolved = a.report(pm.load_resolved_graph(a.mode(r.flags), a.allow_local_git(), cache.resolve_cache_root, ws))?
-  a.report(graph.load_project_with(r.arg, kind, .None, resolved))
+  a.report(graph.load_project_with_cfg(r.arg, kind, .None, resolved, env))
 }
 
 fn checked(r: Request, lib: Bool) -> Result[checker.CheckedProject, String] / {IO, Mut} {
@@ -252,12 +277,29 @@ fn root_source(r: Request) -> Result[(String, String), String] / {IO, Mut} {
   .Err("missing root module in project graph")
 }
 
+fn lower_single_with_cfg(r: Request) -> Result[validate.Verified, String] / {IO, Mut} {
+  let (p, s) = single(r)?
+  let env = request_cfg_env(r)?
+  let parsed = match parser.parse_file_with_cfg(p, s, env) {
+    .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+  }
+  let lowered = match desugar.desugar_file(parsed) {
+    .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+  }
+  let chk = match checker.check_desugared(lowered) {
+    .Ok(c) => c, .Err(d) => return .Err(link.diagnostics([d]))
+  }
+  match ir_lower.lower_checked(chk) {
+    .Ok(prog) => validate.validate_program(prog),
+    .Err(ds) => .Err(link.diagnostics(ds))
+  }
+}
+
 fn lower(r: Request) -> Result[validate.Verified, String] / {IO, Mut} {
   let raw = if r.input == "--project" || r.action == "--emit-native" {
     source.lower_project(checked(r, false)?)?
   } else {
-    let (p, s) = single(r)?
-    source.lower(p, s)?
+    lower_single_with_cfg(r)?
   }
   optimize(r.flags, raw)
 }
@@ -529,8 +571,22 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
     emit_library(r)?
   } else if act == "--dump-tokens" || act == "--dump-ast" || act == "--dump-desugar" {
     let (p, s) = root_source(r)?
-    let phase: source.Phase = match act { "--dump-tokens" => .Tokens, "--dump-ast" => .Ast, _ => .Desugar }
-    dump(source.dump(p, phase, s)?)?
+    if act == "--dump-tokens" {
+      dump(source.dump(p, .Tokens, s)?)?
+    } else {
+      let env = request_cfg_env(r)?
+      let parsed = match parser.parse_file_with_cfg(p, s, env) {
+        .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+      }
+      if act == "--dump-ast" {
+        dump(syntax_dump.dump_file(parsed))?
+      } else {
+        let lowered = match desugar.desugar_file(parsed) {
+          .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+        }
+        dump(syntax_dump.dump_file(lowered))?
+      }
+    }
   } else if act == "--dump-api-json" {
     let is_lib = if r.input == "--project" {
       let m = a.load(r.arg)?
