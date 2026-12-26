@@ -1026,7 +1026,8 @@ def suite_keel_tests(keel):
             [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
             cwd=REPO,
             env=make_env({"KEEL_HOME": uhome}),
-            timeout=480,
+            # Observed 377-490s on 4-vCPU ubuntu-24.04 runners (-j 4); keep ~1.5x headroom.
+            timeout=720,
             cpu_permits=jobs,
         )
         out = res.stdout.decode("utf-8", "replace")
