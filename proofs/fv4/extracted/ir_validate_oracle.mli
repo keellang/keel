@@ -239,6 +239,8 @@ module KeelIrAst :
 
   val fn_blocks : ir_func -> ir_block list
 
+  val fn_self_tail : ir_func -> bool
+
   type ir_entry_mode =
   | EvalMode
   | CliMode
@@ -287,6 +289,10 @@ module KeelIrAst :
   val is_scoped_ty : ir_ty -> bool
 
   val max_list : int list -> int
+
+  val edge_slots : ir_edge -> value_id list
+
+  val term_slots : ir_term -> value_id list
 
   val block_def_slots : ir_block -> value_id list
 
@@ -536,6 +542,8 @@ val is_number_ty : KeelIrAst.ir_ty -> bool
 val callback_sig :
   KeelIrAst.ir_ty -> ((KeelIrAst.ir_ty list * KeelIrAst.ir_ty) * char list
   list) option
+
+val is_eff_var_name : char list -> bool
 
 val check_may_suspend_effs : char list list -> char list list -> bool
 
@@ -846,15 +854,63 @@ val step_locks :
   (KeelIrAst.value_id * KeelIrAst.value_id) list -> KeelIrAst.value_id list
   -> KeelIrAst.ir_instr -> KeelIrAst.value_id list
 
-val step_instr_state :
-  KeelIrAst.ir_func list -> char list list ->
+val ssa_p256 : int
+
+val ssa_p4096 : int
+
+val max_ssa_slot_count : int
+
+val max_block_label : int
+
+val ssa_dense_limit : int -> int
+
+val has_tail_self : KeelIrAst.ir_func -> bool
+
+val local_mutlist_arg_ok :
+  KeelIrAst.value_id -> KeelIrAst.ir_instr -> int -> KeelIrAst.value_id ->
+  bool
+
+val local_mutlist_args_ok_from :
+  KeelIrAst.value_id -> KeelIrAst.ir_instr -> int -> KeelIrAst.value_id list
+  -> bool
+
+val local_mutlist_use_ok : KeelIrAst.value_id -> KeelIrAst.ir_instr -> bool
+
+val local_mutlist_def_ok : KeelIrAst.value_id -> KeelIrAst.ir_instr -> bool
+
+val count_instr_defs : KeelIrAst.value_id -> KeelIrAst.ir_func -> int
+
+val is_local_unaliased_mutlist :
+  KeelIrAst.ir_func -> KeelIrAst.value_id -> bool
+
+val skip_local_mut_effect :
+  KeelIrAst.ir_func -> KeelIrAst.ir_instr -> KeelIrAst.ir_ty list -> bool
+
+val effective_intrinsic_effects :
+  KeelIrAst.ir_func -> KeelIrAst.ir_instr -> KeelIrAst.ir_ty list ->
+  char list list
+
+val build_ev_graph_env : KeelIrAst.ir_program -> ev_graph_env
+
+val witness_site_may_suspend :
+  KeelIrAst.ir_func list -> ev_graph_env -> char list -> KeelIrAst.ir_ty list
+  -> KeelIrAst.ir_ty -> site_key -> bool
+
+val compute_witness_suspends : KeelIrAst.ir_program -> site_key list
+
+val instr_may_suspend_with :
+  site_key list -> char list -> KeelIrAst.ir_func list -> char list list ->
+  (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.ir_instr -> bool
+
+val step_instr_state_with :
+  site_key list -> char list -> KeelIrAst.ir_func list -> char list list ->
   (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   ((KeelIrAst.value_id list * KeelIrAst.value_id list) * ir_guard list) ->
   KeelIrAst.ir_instr -> (KeelIrAst.value_id list * KeelIrAst.value_id
   list) * ir_guard list
 
-val step_instr_full :
-  KeelIrAst.ir_func list -> char list list ->
+val step_instr_full_with :
+  site_key list -> char list -> KeelIrAst.ir_func list -> char list list ->
   (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   (KeelIrAst.value_id * KeelIrAst.value_id) list -> ((((KeelIrAst.value_id
   list * KeelIrAst.value_id list) * ir_guard
@@ -862,33 +918,34 @@ val step_instr_full :
   (((KeelIrAst.value_id list * KeelIrAst.value_id list) * ir_guard
   list) * tag_facts) * KeelIrAst.value_id list
 
+val arrive_handlers_on_suspend :
+  KeelIrAst.ir_func -> KeelIrAst.value_id list -> KeelIrAst.value_id list ->
+  ir_guard list -> tag_facts -> KeelIrAst.value_id list -> incoming_map ->
+  bool -> incoming_map * bool
+
 val edge_tags_for :
   KeelIrAst.ir_func -> int -> KeelIrAst.value_id list -> tag_facts ->
   tag_facts
 
 val step_block_flow :
   (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
-  KeelIrAst.ir_func -> (KeelIrAst.value_id * KeelIrAst.ir_ty) list ->
-  KeelIrAst.value_id list ->
+  site_key list -> KeelIrAst.ir_func ->
+  (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   (KeelIrAst.value_id * (KeelIrAst.value_id * char list)) list ->
   (KeelIrAst.value_id * KeelIrAst.value_id) list -> KeelIrAst.ir_block ->
   incoming_map -> incoming_map * bool
 
 val compute_flow_loop :
   int -> (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
-  KeelIrAst.ir_func -> (KeelIrAst.value_id * KeelIrAst.ir_ty) list ->
-  KeelIrAst.value_id list ->
+  site_key list -> KeelIrAst.ir_func ->
+  (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   (KeelIrAst.value_id * (KeelIrAst.value_id * char list)) list ->
   (KeelIrAst.value_id * KeelIrAst.value_id) list -> incoming_map ->
   incoming_map
 
 val compute_incoming_full :
   (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
-  KeelIrAst.ir_func -> (KeelIrAst.value_id * KeelIrAst.ir_ty) list ->
-  KeelIrAst.value_id list -> incoming_map
-
-val compute_incoming :
-  KeelIrAst.ir_program -> KeelIrAst.ir_func ->
+  site_key list -> KeelIrAst.ir_func ->
   (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   incoming_map
 
@@ -937,9 +994,9 @@ val check_block_code_full :
   KeelIrAst.ir_program -> KeelIrAst.ir_func ->
   (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
   KeelIrAst.value_id list -> (KeelIrAst.value_id * KeelIrAst.value_id) list
-  -> KeelIrAst.value_id list -> KeelIrAst.value_id list -> ir_guard list ->
-  tag_facts -> KeelIrAst.value_id list -> KeelIrAst.ir_instr list ->
-  (char list, (((KeelIrAst.value_id list * KeelIrAst.value_id
+  -> site_key list -> KeelIrAst.value_id list -> KeelIrAst.value_id list ->
+  ir_guard list -> tag_facts -> KeelIrAst.value_id list -> KeelIrAst.ir_instr
+  list -> (char list, (((KeelIrAst.value_id list * KeelIrAst.value_id
   list) * ir_guard list) * tag_facts) * KeelIrAst.value_id list) sum
 
 val is_unreachable_stub : KeelIrAst.ir_func -> int -> bool
@@ -953,13 +1010,11 @@ val check_term_in :
 val check_block :
   KeelIrAst.ir_program -> KeelIrAst.ir_func ->
   (KeelIrAst.value_id * KeelIrAst.ir_ty) list -> KeelIrAst.value_id list ->
-  KeelIrAst.value_id list -> incoming_map -> KeelIrAst.ir_block ->
-  (char list, unit) sum
+  KeelIrAst.value_id list -> site_key list -> incoming_map ->
+  KeelIrAst.ir_block -> (char list, unit) sum
 
 val validate_func :
   KeelIrAst.ir_program -> KeelIrAst.ir_func -> (char list, unit) sum
-
-val build_ev_graph_env : KeelIrAst.ir_program -> ev_graph_env
 
 val check_witness_coherence : KeelIrAst.ir_program -> (char list, unit) sum
 

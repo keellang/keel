@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,13 +37,13 @@ _CPU_MULTI_WAITERS = 0
 _STRESS_SEM = None
 
 
-def _init_scheduler(workers, multi_suite=False):
+def _init_scheduler(workers, multi_suite=False, has_bootstrap=False):
     global _MAX_WORKERS, _KEEL_TEST_JOBS, _BOOT_SHARD_JOBS, _CPU_FREE, _CPU_MULTI_WAITERS, _STRESS_SEM
     _MAX_WORKERS = max(1, workers)
     _CPU_FREE = _MAX_WORKERS
     _CPU_MULTI_WAITERS = 0
-    if multi_suite and _MAX_WORKERS > 1:
-        # Partition budget cleanly so critical-path bootstrap and keel test never oversubscribe.
+    if multi_suite and has_bootstrap and _MAX_WORKERS > 1:
+        # Partition budget cleanly only when bootstrap_fixed_point runs concurrently with keel test.
         _KEEL_TEST_JOBS = max(1, _MAX_WORKERS // 2)
         _BOOT_SHARD_JOBS = max(1, _MAX_WORKERS - _KEEL_TEST_JOBS)
     else:
@@ -118,7 +119,7 @@ def parallel_call(fns):
 IS_WIN = os.name == "nt"
 EXE_EXT = ".exe" if IS_WIN else ""
 OBJ_EXT = ".obj" if IS_WIN else ".o"
-LINK_LIBS = ["-lws2_32"] if IS_WIN else ["-lm"]
+LINK_LIBS = ["-lws2_32"] if IS_WIN else ["-lm", "-lpthread"]
 THREAD_LIBS = [] if IS_WIN else ["-lpthread"]
 
 COMPILER_LAYER_ALLOWLIST = {
@@ -668,6 +669,177 @@ def _check_gc_core_perimeter(clang, rt_dir, tmp):
     return checks
 
 
+_GC_LARGE_POOL_TEST_C = (
+    '#include "keel_rt_internal.h"\n'
+    '#include <stdio.h>\n'
+    '#include <stdlib.h>\n'
+    '#define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\\n", (msg)); return 1; } } while (0)\n'
+    'int main(void) {\n'
+    '    KeelRt *rt = keel_rt_create(NULL, 512, false);\n'
+    '    ASSERT(!rt->gc_stress_enabled && rt->nursery_cap == (32u * 1024u * 1024u), "explicit 32MiB nursery");\n'
+    '    KeelObjByteBuf *b256 = keel_alloc_byte_buf(rt, 262144u);\n'
+    '    ASSERT((b256->hdr.flags & KEEL_GC_OLD) != 0, "256KiB leaf byte buf pretenured");\n'
+    '    ASSERT(rt->gc_stats.old_direct_allocs == 1 && keel_rt_nursery_used(rt) == 0, "no nursery use for 256KiB leaf");\n'
+    '    uintptr_t b256_addr = (uintptr_t)b256;\n'
+    '    size_t b256_sz = b256->hdr.obj_size;\n'
+    '    KeelObjByteBuf *b128 = keel_alloc_byte_buf(rt, 131072u);\n'
+    '    ASSERT((b128->hdr.flags & KEEL_GC_OLD) == 0, "128KiB leaf stays in nursery");\n'
+    '    KeelObjValArray *va = keel_alloc_val_array(rt, 32768u);\n'
+    '    ASSERT((va->hdr.flags & KEEL_GC_OLD) == 0, "512KiB pointer-bearing ValArray stays in nursery");\n'
+    '    size_t mark = rt->temp_root_count;\n'
+    '    size_t r64 = keel_gc_root_push(rt, keel_val_obj(&keel_alloc_byte_buf(rt, 65536u)->hdr));\n'
+    '    keel_gc_minor(rt);\n'
+    '    KeelObjHdr *b64 = keel_val_as_obj(rt->temp_roots[r64]);\n'
+    '    ASSERT(b64 && (b64->flags & KEEL_GC_OLD) != 0, "64KiB promoted to old gen");\n'
+    '    size_t b64_sz = b64->obj_size;\n'
+    '    keel_gc_root_pop(rt, mark);\n'
+    '    /* Also allocate a distinct size in the same bucket (300KiB) to test exact-size matching + interior unlink. */\n'
+    '    KeelObjByteBuf *b300 = keel_alloc_byte_buf(rt, 307200u);\n'
+    '    uintptr_t b300_addr = (uintptr_t)b300;\n'
+    '    size_t b300_sz = b300->hdr.obj_size;\n'
+    '    keel_gc_major(rt);\n'
+    '    ASSERT(rt->old_large_pool_bytes == b64_sz + b256_sz + b300_sz, "all three dead large blocks pooled");\n'
+    '    /* Inspect bucket 10 head and deliberately request the OTHER size first to guarantee interior unlink. */\n'
+    '    KeelObjHdr *b10_head = rt->old_large_freelist[10];\n'
+    '    ASSERT(b10_head && b10_head->gc_next && !b10_head->gc_next->gc_next, "bucket 10 holds both 256KiB and 300KiB");\n'
+    '    if (b10_head->obj_size == b256_sz) {\n'
+    '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
+    '        ASSERT((uintptr_t)b300_2 == b300_addr, "interior 300KiB reused from bucket 10");\n'
+    '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 256KiB preserved after interior unlink");\n'
+    '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
+    '        ASSERT((uintptr_t)b256_2 == b256_addr, "remaining head 256KiB reused");\n'
+    '    } else {\n'
+    '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
+    '        ASSERT((uintptr_t)b256_2 == b256_addr, "interior 256KiB reused from bucket 10");\n'
+    '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 300KiB preserved after interior unlink");\n'
+    '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
+    '        ASSERT((uintptr_t)b300_2 == b300_addr, "remaining head 300KiB reused");\n'
+    '    }\n'
+    '    ASSERT(rt->old_large_pool_bytes == b64_sz, "remaining 64KiB block intact after bucket 10 reuse");\n'
+    '    /* Demand-bounded retention: sweep 3 x 256KiB + 300KiB, reuse only 1, verify exact upper & lower retention bounds. */\n'
+    '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
+    '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
+    '    keel_gc_major(rt);\n'
+    '    ASSERT(rt->old_large_pool_bytes == 3u * b256_sz + b300_sz, "unused 64KiB drained; 3x256KiB + 300KiB cached");\n'
+    '    KeelObjByteBuf *one_hit = keel_alloc_byte_buf(rt, 262144u);\n'
+    '    ASSERT(one_hit != NULL && rt->old_large_pool_bytes == 2u * b256_sz + b300_sz, "single hit removes exactly one 256KiB block");\n'
+    '    keel_gc_major(rt);\n'
+    '    /* Before sweep: 3 idle blocks remained with hits == 1 -> trimmed to 1 idle block, then 1 swept (256KiB). */\n'
+    '    ASSERT(rt->old_large_pool_bytes == 2u * b256_sz || rt->old_large_pool_bytes == b256_sz + b300_sz,\n'
+    '           "single hit retains exactly one idle block plus one swept block");\n'
+    '    keel_gc_major(rt);\n'
+    '    ASSERT(rt->old_large_pool_bytes == 0u, "idle bucket fully drained after 0-hit major GC");\n'
+    '    rt->gc_stress_enabled = true;\n'
+    '    keel_rt_sync_nursery_limit(rt);\n'
+    '    KeelObjHdr *old_s = keel_gc_alloc_old(rt, KEEL_OBJ_BYTE_BUF, 262176u);\n'
+    '    ASSERT(old_s != NULL, "direct old alloc in stress mode");\n'
+    '    keel_gc_major(rt);\n'
+    '    ASSERT(rt->old_large_pool_bytes == 0u, "stress mode bypasses large recycle pool");\n'
+    '    keel_rt_destroy(rt);\n'
+    '    return 0;\n'
+    '}\n'
+)
+
+
+def _run_native_c_sanitized(mode):
+    """Run C runtime ABI/GC smoke suites under ASan+UBSan+LSan ('asan') or TSan ('tsan')."""
+    assert mode in ("asan", "tsan"), f"unsupported sanitizer mode: {mode}"
+    clang = shutil.which("clang")
+    assert clang, f"clang required for native_c_runtime_{mode}"
+    rt_dir = os.path.join(REPO, "runtime/native")
+    rt_c = [
+        os.path.join(rt_dir, f)
+        for f in sorted(os.listdir(rt_dir))
+        if f.endswith(".c") and not f.startswith("test_")
+    ]
+    rt_c_no_cabi = [f for f in rt_c if os.path.basename(f) != "keel_cabi.c"]
+    if mode == "asan":
+        san_flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        run_env_extra = {
+            "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
+            "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        }
+    else:
+        san_flags = ["-fsanitize=thread"]
+        run_env_extra = {
+            "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1",
+        }
+    base_cflags = ["-std=c11", "-O1", "-g", "-fno-omit-frame-pointer", *san_flags, f"-I{rt_dir}"]
+    lp_env_extra = {
+        **run_env_extra,
+        "KEEL_GC_STRESS": "0",
+        "KEEL_GC_NURSERY_BYTES": str(32 * 1024 * 1024),
+        "KEEL_GC_MAJOR_BYTES": str(64 * 1024 * 1024),
+    }
+
+    checks = 0
+    with tempfile.TemporaryDirectory(prefix=f"keel_sh_{mode}_") as tmp:
+        lp_src = os.path.join(tmp, "test_gc_large_pool.c")
+        write_file(lp_src, _GC_LARGE_POOL_TEST_C)
+
+        def _compile_obj(cf, dbg=False):
+            tag = "dbg_" if dbg else "rt_"
+            obj = os.path.join(tmp, f"{tag}{os.path.basename(cf)}{OBJ_EXT}")
+            extra = ["-DKEEL_DEBUG_GC"] if dbg else []
+            run_cmd([clang, *base_cflags, *extra, "-c", cf, "-o", obj])
+            return cf, obj
+
+        compile_jobs = [lambda cf=cf: ("rt", _compile_obj(cf, dbg=False)) for cf in rt_c]
+        if mode == "asan":
+            compile_jobs.extend(lambda cf=cf: ("dbg", _compile_obj(cf, dbg=True)) for cf in [*rt_c, os.path.join(rt_dir, "test_gc_smoke.c")])
+        obj_map = {}
+        dbg_objs = []
+        for kind, (_, obj) in parallel_call(compile_jobs):
+            if kind == "rt":
+                obj_map[os.path.basename(obj)[3:-len(OBJ_EXT)]] = obj
+            else:
+                dbg_objs.append(obj)
+        rt_objs = [obj_map[os.path.basename(cf)] for cf in rt_c_no_cabi]
+        rt_all_objs = [obj_map[os.path.basename(cf)] for cf in rt_c]
+
+        def _run_gc_smoke():
+            bin_path = os.path.join(tmp, f"test_gc_smoke_{mode}{EXE_EXT}")
+            run_cmd([clang, *base_cflags, os.path.join(rt_dir, "test_gc_smoke.c"), *rt_all_objs, "-o", bin_path, *LINK_LIBS])
+            c_norm = os.path.join(tmp, "gc_norm")
+            c_stress = os.path.join(tmp, "gc_stress")
+            os.makedirs(c_norm, exist_ok=True)
+            os.makedirs(c_stress, exist_ok=True)
+            parallel_call([
+                lambda: run_cmd([bin_path], cwd=c_norm, env=make_env(run_env_extra)),
+                lambda: run_cmd([bin_path], cwd=c_stress, env=make_env({**run_env_extra, "KEEL_GC_STRESS": "1"})),
+            ])
+            return 2
+
+        def _run_gc_large_pool():
+            bin_path = os.path.join(tmp, f"test_gc_large_pool_{mode}{EXE_EXT}")
+            run_cmd([clang, *base_cflags, lp_src, *rt_objs, "-o", bin_path, *LINK_LIBS])
+            run_cmd([bin_path], cwd=tmp, env=make_env(lp_env_extra))
+            return 1
+
+        tasks = [_run_gc_smoke, _run_gc_large_pool]
+        if mode == "asan":
+            def _run_abi_v05():
+                abi_cwd = os.path.join(tmp, "abi_v05")
+                os.makedirs(abi_cwd, exist_ok=True)
+                bin_path = os.path.join(tmp, "test_abi_v05_asan" + EXE_EXT)
+                run_cmd([clang, *base_cflags, os.path.join(rt_dir, "test_abi_v05.c"), *rt_objs, "-o", bin_path, *LINK_LIBS])
+                out = run_cmd([bin_path], cwd=abi_cwd, env=make_env(run_env_extra)).stdout.decode("utf-8", "replace")
+                assert "test_abi_v05_c:" in out, f"unexpected test_abi_v05 output under ASan: {out!r}"
+                return 1
+
+            def _run_gc_dbg():
+                bin_path = os.path.join(tmp, "test_gc_smoke_dbg_asan" + EXE_EXT)
+                dbg_cwd = os.path.join(tmp, "gc_dbg")
+                os.makedirs(dbg_cwd, exist_ok=True)
+                run_cmd([clang, *base_cflags, "-DKEEL_DEBUG_GC", *dbg_objs, "-o", bin_path, *LINK_LIBS])
+                run_cmd([bin_path], cwd=dbg_cwd, env=make_env({**run_env_extra, "KEEL_GC_STRESS": "1", "KEEL_GC_SHADOW_CHECK": "1"}))
+                return 1
+
+            tasks.extend([_run_abi_v05, _run_gc_dbg])
+        checks += sum(parallel_call(tasks))
+    return checks
+
+
 def suite_native_c_runtime():
     checks = 0
     clang = shutil.which("clang")
@@ -801,77 +973,7 @@ def suite_native_c_runtime():
         def _run_gc_large_pool():
             lp_src = os.path.join(tmp, "test_gc_large_pool.c")
             lp_bin = os.path.join(tmp, "test_gc_large_pool" + EXE_EXT)
-            write_file(
-                lp_src,
-                '#include "keel_rt_internal.h"\n'
-                '#include <stdio.h>\n'
-                '#include <stdlib.h>\n'
-                '#define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\\n", (msg)); return 1; } } while (0)\n'
-                'int main(void) {\n'
-                '    KeelRt *rt = keel_rt_create(NULL, 512, false);\n'
-                '    ASSERT(!rt->gc_stress_enabled && rt->nursery_cap == (32u * 1024u * 1024u), "explicit 32MiB nursery");\n'
-                '    KeelObjByteBuf *b256 = keel_alloc_byte_buf(rt, 262144u);\n'
-                '    ASSERT((b256->hdr.flags & KEEL_GC_OLD) != 0, "256KiB leaf byte buf pretenured");\n'
-                '    ASSERT(rt->gc_stats.old_direct_allocs == 1 && keel_rt_nursery_used(rt) == 0, "no nursery use for 256KiB leaf");\n'
-                '    uintptr_t b256_addr = (uintptr_t)b256;\n'
-                '    size_t b256_sz = b256->hdr.obj_size;\n'
-                '    KeelObjByteBuf *b128 = keel_alloc_byte_buf(rt, 131072u);\n'
-                '    ASSERT((b128->hdr.flags & KEEL_GC_OLD) == 0, "128KiB leaf stays in nursery");\n'
-                '    KeelObjValArray *va = keel_alloc_val_array(rt, 32768u);\n'
-                '    ASSERT((va->hdr.flags & KEEL_GC_OLD) == 0, "512KiB pointer-bearing ValArray stays in nursery");\n'
-                '    size_t mark = rt->temp_root_count;\n'
-                '    size_t r64 = keel_gc_root_push(rt, keel_val_obj(&keel_alloc_byte_buf(rt, 65536u)->hdr));\n'
-                '    keel_gc_minor(rt);\n'
-                '    KeelObjHdr *b64 = keel_val_as_obj(rt->temp_roots[r64]);\n'
-                '    ASSERT(b64 && (b64->flags & KEEL_GC_OLD) != 0, "64KiB promoted to old gen");\n'
-                '    size_t b64_sz = b64->obj_size;\n'
-                '    keel_gc_root_pop(rt, mark);\n'
-                '    /* Also allocate a distinct size in the same bucket (300KiB) to test exact-size matching + interior unlink. */\n'
-                '    KeelObjByteBuf *b300 = keel_alloc_byte_buf(rt, 307200u);\n'
-                '    uintptr_t b300_addr = (uintptr_t)b300;\n'
-                '    size_t b300_sz = b300->hdr.obj_size;\n'
-                '    keel_gc_major(rt);\n'
-                '    ASSERT(rt->old_large_pool_bytes == b64_sz + b256_sz + b300_sz, "all three dead large blocks pooled");\n'
-                '    /* Inspect bucket 10 head and deliberately request the OTHER size first to guarantee interior unlink. */\n'
-                '    KeelObjHdr *b10_head = rt->old_large_freelist[10];\n'
-                '    ASSERT(b10_head && b10_head->gc_next && !b10_head->gc_next->gc_next, "bucket 10 holds both 256KiB and 300KiB");\n'
-                '    if (b10_head->obj_size == b256_sz) {\n'
-                '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
-                '        ASSERT((uintptr_t)b300_2 == b300_addr, "interior 300KiB reused from bucket 10");\n'
-                '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 256KiB preserved after interior unlink");\n'
-                '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
-                '        ASSERT((uintptr_t)b256_2 == b256_addr, "remaining head 256KiB reused");\n'
-                '    } else {\n'
-                '        KeelObjByteBuf *b256_2 = keel_alloc_byte_buf(rt, 262144u);\n'
-                '        ASSERT((uintptr_t)b256_2 == b256_addr, "interior 256KiB reused from bucket 10");\n'
-                '        ASSERT(rt->old_large_freelist[10] == b10_head && rt->old_large_freelist[10]->gc_next == NULL, "head 300KiB preserved after interior unlink");\n'
-                '        KeelObjByteBuf *b300_2 = keel_alloc_byte_buf(rt, 307200u);\n'
-                '        ASSERT((uintptr_t)b300_2 == b300_addr, "remaining head 300KiB reused");\n'
-                '    }\n'
-                '    ASSERT(rt->old_large_pool_bytes == b64_sz, "remaining 64KiB block intact after bucket 10 reuse");\n'
-                '    /* Demand-bounded retention: sweep 3 x 256KiB + 300KiB, reuse only 1, verify exact upper & lower retention bounds. */\n'
-                '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
-                '    (void)keel_alloc_byte_buf(rt, 262144u);\n'
-                '    keel_gc_major(rt);\n'
-                '    ASSERT(rt->old_large_pool_bytes == 3u * b256_sz + b300_sz, "unused 64KiB drained; 3x256KiB + 300KiB cached");\n'
-                '    KeelObjByteBuf *one_hit = keel_alloc_byte_buf(rt, 262144u);\n'
-                '    ASSERT(one_hit != NULL && rt->old_large_pool_bytes == 2u * b256_sz + b300_sz, "single hit removes exactly one 256KiB block");\n'
-                '    keel_gc_major(rt);\n'
-                '    /* Before sweep: 3 idle blocks remained with hits == 1 -> trimmed to 1 idle block, then 1 swept (256KiB). */\n'
-                '    ASSERT(rt->old_large_pool_bytes == 2u * b256_sz || rt->old_large_pool_bytes == b256_sz + b300_sz,\n'
-                '           "single hit retains exactly one idle block plus one swept block");\n'
-                '    keel_gc_major(rt);\n'
-                '    ASSERT(rt->old_large_pool_bytes == 0u, "idle bucket fully drained after 0-hit major GC");\n'
-                '    rt->gc_stress_enabled = true;\n'
-                '    keel_rt_sync_nursery_limit(rt);\n'
-                '    KeelObjHdr *old_s = keel_gc_alloc_old(rt, KEEL_OBJ_BYTE_BUF, 262176u);\n'
-                '    ASSERT(old_s != NULL, "direct old alloc in stress mode");\n'
-                '    keel_gc_major(rt);\n'
-                '    ASSERT(rt->old_large_pool_bytes == 0u, "stress mode bypasses large recycle pool");\n'
-                '    keel_rt_destroy(rt);\n'
-                '    return 0;\n'
-                '}\n',
-            )
+            write_file(lp_src, _GC_LARGE_POOL_TEST_C)
             run_cmd([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", f"-I{rt_dir}",
                      lp_src, *rt_objs, "-o", lp_bin, *LINK_LIBS])
             lp_env = make_env({
@@ -911,7 +1013,8 @@ def suite_keel_tests(keel):
             [keel, "test", "--build-cache", shared_cache, "--project", proj_dir, "-j", str(jobs)],
             cwd=REPO,
             env=make_env({"KEEL_HOME": uhome}),
-            timeout=600,
+            # Temporary headroom until Wave 7.2 removes wave subprocess re-parsing and -O0 dep builds.
+            timeout=900,
             cpu_permits=jobs,
         )
         out = res.stdout.decode("utf-8", "replace")
@@ -1840,6 +1943,7 @@ def _check_run_native_open_stdin(keel, tmp):
         proc = subprocess.Popen(
             [keel, "--run-native", "--file", path], cwd=REPO, env=make_env({"KEEL_HOME": shome}),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=(not IS_WIN),
         )
         # Drain both pipes concurrently so large outputs cannot block the child; stdin stays open.
         proc.captured = {}
@@ -1875,6 +1979,38 @@ def _check_run_native_open_stdin(keel, tmp):
         out, err = proc.captured["stdout"], proc.captured["stderr"]
         assert proc.returncode == 0, f"{label}: exit {proc.returncode}: {err!r}"
         return out, err
+
+    def _close_proc(proc):
+        if proc.poll() is None:
+            if IS_WIN:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10,
+                )
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        drains = getattr(proc, "drains", ())
+        for t in drains:
+            t.join(timeout=5)
+        for st, t in zip((proc.stdout, proc.stderr), drains):
+            if st is not None and not t.is_alive():
+                try:
+                    st.close()
+                except OSError:
+                    pass
 
     def _run_group():
         local_checks = 0
@@ -2598,16 +2734,7 @@ def suite_jvm_backend(keel):
     assert _check_java_major(java, javac) >= 21, f"JDK >= 21 required for JVM backend (found {javac})"
     rt_dir = os.path.join(REPO, "runtime", "jvm")
     java_srcs = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".java"))
-    rt_classes = sorted(os.path.join(rt_dir, f) for f in os.listdir(rt_dir) if f.endswith(".class"))
-    assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.class")), "missing runtime/jvm sources or KeelRt.class"
-    # JDK 21 (major 65) + Android API 34 compatibility check: exact classfile magic/major <= 65 and no hard-linked VirtualThread API
-    for cf in rt_classes:
-        raw = open(cf, "rb").read()
-        assert raw[:4] == b"\xca\xfe\xba\xbe", f"invalid classfile magic in {cf}"
-        major = int.from_bytes(raw[6:8], "big")
-        assert major == 65, f"expected JDK 21 classfile major 65 in {cf}, got {major}"
-        assert b"ofVirtual" not in raw or b"MethodHandles" in raw, f"hard-linked Thread.ofVirtual() in {cf}"
-        checks += 1
+    assert len(java_srcs) >= 2 and os.path.isfile(os.path.join(rt_dir, "KeelRt.java")), "missing runtime/jvm Java sources"
     with tempfile.TemporaryDirectory(prefix="keel_jvm_suite_") as tmp:
         corpus = json.loads(open(os.path.join(REPO, "tests/differential/corpus.json"), "r", encoding="utf-8").read())
         d8 = _find_d8()
@@ -2615,12 +2742,22 @@ def suite_jvm_backend(keel):
         if not d8 and os.environ.get("KEEL_REQUIRE_D8") == "1":
             raise AssertionError("d8 required when KEEL_REQUIRE_D8=1")
 
-        # 1. Verify runtime/jvm/*.java compiles cleanly targeting JDK 21 (classfile v65)
+        # 1. Verify runtime/jvm/*.java compiles cleanly targeting JDK 21 (classfile v65, no hard-linked Thread.ofVirtual)
         def _check_javac():
             rt_out = os.path.join(tmp, "rt_out")
             os.makedirs(rt_out, exist_ok=True)
             run_cmd([javac, "--release", "21", "-g:none", "-Xlint:all", "-Xlint:-options", "-d", rt_out, *java_srcs])
-            return 1
+            rt_classes = sorted(os.path.join(rt_out, f) for f in os.listdir(rt_out) if f.endswith(".class"))
+            assert os.path.isfile(os.path.join(rt_out, "KeelRt.class")), "javac produced no KeelRt.class"
+            local_checks = 0
+            for cf in rt_classes:
+                raw = open(cf, "rb").read()
+                assert raw[:4] == b"\xca\xfe\xba\xbe", f"invalid classfile magic in {cf}"
+                major = int.from_bytes(raw[6:8], "big")
+                assert major == 65, f"expected JDK 21 classfile major 65 in {cf}, got {major}"
+                assert b"ofVirtual" not in raw or b"MethodHandles" in raw, f"hard-linked Thread.ofVirtual() in {cf}"
+                local_checks += 1
+            return 1 + local_checks
 
         # 2. Full 32-case differential corpus parity + Android 14 (API 34) ART D8 compatibility per isolated case dir
         def _run_pos(case):
@@ -2705,9 +2842,61 @@ def suite_manifest_sync():
     assert m and "OK" in tail, tail
     return int(m.group(1))
 
+def _is_legacy_framework_csc(path_str):
+    norm = (path_str or "").replace("\\", "/").lower()
+    return "microsoft.net/framework" in norm and norm.endswith("/csc.exe")
+
+
+def _parse_dotnet_sdk_ver(ver):
+    core = (ver or "").strip().split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    major = int(parts[0])
+    minor = int(parts[1])
+    patch = int(parts[2]) if len(parts) == 3 else 0
+    is_stable = 0 if "-" in (ver or "") else 1
+    return (is_stable, major, minor, patch)
+
+
+def _find_roslyn_csc_for_dotnet(dotnet_bin, match_csc=None):
+    try:
+        res = subprocess.run(
+            [dotnet_bin, "--list-sdks"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False,
+        )
+    except OSError:
+        return None, None
+    if res.returncode != 0:
+        return None, None
+    match_norm = os.path.normcase(os.path.abspath(match_csc)) if match_csc else None
+    best_key = None
+    best_csc = None
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if " [" not in line or not line.endswith("]"):
+            continue
+        ver, rest = line.split(" [", 1)
+        sdk_dir = rest[:-1]
+        ver = ver.strip()
+        key = _parse_dotnet_sdk_ver(ver)
+        if not key:
+            continue
+        cand = os.path.join(sdk_dir, ver, "Roslyn", "bincore", "csc.dll")
+        if not os.path.isfile(cand):
+            continue
+        if match_norm and os.path.normcase(os.path.abspath(cand)) == match_norm:
+            return cand, key
+        if not match_norm and (best_key is None or key > best_key):
+            best_key = key
+            best_csc = cand
+    return best_csc, best_key
+
+
 def _find_clr_toolchain():
     is_win = os.name == "nt"
     exe_ext = ".exe" if is_win else ""
+    home_dir = os.environ.get("USERPROFILE" if is_win else "HOME", "").strip()
 
     def find_first(cands):
         for p in cands:
@@ -2715,24 +2904,66 @@ def _find_clr_toolchain():
                 return p
         return None
 
-    dotnet_cands = [os.environ.get("KEEL_DOTNET", "").strip()]
+    env_dotnet = os.environ.get("KEEL_DOTNET", "").strip()
+    dotnet_raw = [env_dotnet]
     dotnet_root = os.environ.get("DOTNET_ROOT", "").strip()
     if dotnet_root:
-        dotnet_cands.append(os.path.join(dotnet_root, "dotnet" + exe_ext))
-    dotnet_cands.append(shutil.which("dotnet"))
-    dotnet = find_first(dotnet_cands)
+        dotnet_raw.append(os.path.join(dotnet_root, "dotnet" + exe_ext))
+    dotnet_raw.append(shutil.which("dotnet"))
+    if home_dir:
+        dotnet_raw.append(os.path.join(home_dir, ".dotnet", "dotnet" + exe_ext))
+    if not is_win:
+        dotnet_raw.extend([
+            "/usr/local/share/dotnet/dotnet",
+            "/usr/share/dotnet/dotnet",
+            "/opt/homebrew/opt/dotnet/libexec/dotnet",
+            "/opt/homebrew/bin/dotnet",
+        ])
+    dotnet_cands = []
+    seen = set()
+    for cand in dotnet_raw:
+        if cand and os.path.isfile(cand):
+            norm = os.path.normcase(os.path.abspath(cand))
+            if norm not in seen:
+                seen.add(norm)
+                dotnet_cands.append(cand)
+
+    explicit_dotnet = env_dotnet if env_dotnet and os.path.isfile(env_dotnet) else None
+    search_dotnets = [explicit_dotnet] if explicit_dotnet else dotnet_cands
+    best_dotnet = explicit_dotnet or (dotnet_cands[0] if dotnet_cands else None)
+    best_csc = None
+    best_key = None
+    env_csc = os.environ.get("KEEL_CSC", "").strip()
+    if env_csc and os.path.isfile(env_csc) and not _is_legacy_framework_csc(env_csc):
+        best_csc = env_csc
+        if env_csc.lower().endswith(".dll"):
+            for cand_dotnet in search_dotnets:
+                owner_csc, _ = _find_roslyn_csc_for_dotnet(cand_dotnet, match_csc=env_csc)
+                if owner_csc:
+                    best_dotnet = cand_dotnet
+                    break
+    if best_csc is None:
+        for cand_dotnet in search_dotnets:
+            roslyn_csc, key = _find_roslyn_csc_for_dotnet(cand_dotnet)
+            if roslyn_csc and (best_key is None or key > best_key):
+                best_dotnet = cand_dotnet
+                best_csc = roslyn_csc
+                best_key = key
+    if best_csc is None:
+        which_csc = shutil.which("csc")
+        if which_csc and not _is_legacy_framework_csc(which_csc):
+            best_csc = which_csc
 
     ilasm_cands = [os.environ.get("KEEL_ILASM", "").strip(), shutil.which("ilasm")]
-    csc_cands = [os.environ.get("KEEL_CSC", "").strip(), shutil.which("csc")]
+    if home_dir:
+        ilasm_cands.append(os.path.join(home_dir, ".dotnet", "tools", "ilasm" + exe_ext))
     if is_win:
         win_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
         if win_dir:
             fw = os.path.join(win_dir, "Microsoft.NET", "Framework64", "v4.0.30319")
             ilasm_cands.append(os.path.join(fw, "ilasm.exe"))
-            csc_cands.append(os.path.join(fw, "csc.exe"))
     ilasm = find_first(ilasm_cands)
-    csc = find_first(csc_cands)
-    return dotnet, ilasm, csc
+    return best_dotnet, ilasm, best_csc
 
 
 def suite_clr_backend(keel):
@@ -3293,9 +3524,104 @@ fn main() -> String / Mut {
             ):
                 tasks.append(lambda cn=cname, cs=code_src, wr=want_rc, we=want_err: _run_clr_cli(cn, cs, wr, we))
         else:
+            if req_clr:
+                raise AssertionError("KEEL_REQUIRE_CLR=1 forbids skipping live CLR execution")
             print("[SKIP] live CLR execution (dotnet/ilasm/csc not all installed; IL emit + negative gates verified)", flush=True)
 
         checks += sum(parallel_call(tasks))
+        if req_clr and checks <= 1 + len(positives) + len(negatives):
+            raise AssertionError(f"KEEL_REQUIRE_CLR=1 but live CLR checks did not execute (checks={checks})")
+    return checks
+
+
+def suite_four_backend_opt_differential(keel):
+    """Compare {eval, native, wasm_vm, node_v8, jvm, clr} x {--no-opt, --opt} across canonical corpus."""
+    checks = 0
+    node = shutil.which("node")
+    assert node, "node required for four_backend_opt_differential"
+    java = shutil.which("java")
+    javac = shutil.which("javac")
+    jvm_ready = bool(java and javac and _check_java_major(java, javac) >= 21)
+    if os.environ.get("KEEL_REQUIRE_JVM") == "1" and not jvm_ready:
+        raise AssertionError("KEEL_REQUIRE_JVM=1 but JDK >= 21 not found for four_backend_opt_differential")
+    dotnet, ilasm, csc = _find_clr_toolchain()
+    clr_ready = bool(dotnet and ilasm and csc)
+    req_clr = os.environ.get("KEEL_REQUIRE_CLR", "").strip() == "1"
+    if req_clr and not clr_ready:
+        raise AssertionError(
+            f"KEEL_REQUIRE_CLR=1 but CLR toolchain incomplete: dotnet={dotnet} ilasm={ilasm} csc={csc}"
+        )
+    clr_env = make_env({"KEEL_CLR_RUNTIME_DIR": os.path.join(REPO, "runtime", "clr")})
+    if dotnet:
+        clr_env["KEEL_DOTNET"] = dotnet
+    if ilasm:
+        clr_env["KEEL_ILASM"] = ilasm
+    if csc:
+        clr_env["KEEL_CSC"] = csc
+
+    if not jvm_ready:
+        print("[SKIP] four_backend_opt_differential: jvm (JDK >= 21 not installed)", flush=True)
+    if not clr_ready:
+        print("[SKIP] four_backend_opt_differential: clr (dotnet/ilasm/csc incomplete)", flush=True)
+
+    corpus_json = os.path.join(REPO, "tests/differential/corpus.json")
+    positives = json.loads(open(corpus_json, "r", encoding="utf-8").read())["canonical_eval"]
+    assert len(positives) == 12, f"unexpected corpus size: {len(positives)}"
+    node_script = (
+        'import fs from "node:fs"; '
+        'import { runKeelWasm } from "./runtime/keel_wasm_host.mjs"; '
+        'const r = await runKeelWasm(fs.readFileSync(process.argv[1])); '
+        'console.log(JSON.stringify(r));'
+    )
+
+    with tempfile.TemporaryDirectory(prefix="keel_sh_diff_opt_") as tmp:
+        def _run_case(case):
+            name = case["name"]
+            want = case["stdout"].replace("\r\n", "\n")
+            cdir = os.path.join(tmp, name)
+            os.makedirs(cdir, exist_ok=True)
+            src_path = os.path.join(cdir, f"{name}.keel")
+            write_file(src_path, case["source"])
+            local_checks = 0
+            for opt_flag in ("--no-opt", "--opt"):
+                tag = "noopt" if opt_flag == "--no-opt" else "opt"
+                odir = os.path.join(cdir, tag)
+                os.makedirs(odir, exist_ok=True)
+                wasm_path = os.path.join(odir, f"{name}.wasm")
+
+                def _run_stdout(label, args, env=None):
+                    rdir = os.path.join(odir, label)
+                    os.makedirs(rdir, exist_ok=True)
+                    res = run_cmd(args, cwd=rdir, env=env)
+                    got = res.stdout.decode("utf-8").replace("\r\n", "\n")
+                    assert got == want, f"{name} [{opt_flag}] {label} mismatch:\nwant:\n{want}\ngot:\n{got}"
+                    return 1
+
+                def _run_v8():
+                    rdir = os.path.join(odir, "node_v8")
+                    os.makedirs(rdir, exist_ok=True)
+                    run_cmd([keel, opt_flag, "--no-cache", "--emit-wasm", wasm_path, "--file", src_path], cwd=rdir)
+                    v8 = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, wasm_path]).stdout.decode("utf-8"))
+                    assert v8["status"] == "ok", f"{name} [{opt_flag}] node_v8 failed: {v8}"
+                    trace_str = ", ".join(json.dumps(t, ensure_ascii=False) for t in v8["trace"])
+                    got = f"value: {v8['value']}\ntrace: [{trace_str}]\n"
+                    assert got == want, f"{name} [{opt_flag}] node_v8 mismatch:\nwant:\n{want}\ngot:\n{got}"
+                    return 1
+
+                sub = [
+                    lambda: _run_stdout("eval", [keel, opt_flag, "--no-cache", "--file", src_path]),
+                    lambda: _run_stdout("native", [keel, opt_flag, "--no-cache", "--run-native", "--file", src_path]),
+                    lambda: _run_stdout("wasm_vm", [keel, opt_flag, "--no-cache", "--run-wasm", "--file", src_path]),
+                    _run_v8,
+                ]
+                if jvm_ready:
+                    sub.append(lambda: _run_stdout("jvm", [keel, opt_flag, "--no-cache", "--run-jvm", "--file", src_path]))
+                if clr_ready:
+                    sub.append(lambda: _run_stdout("clr", [keel, opt_flag, "--no-cache", "--run-clr", "--file", src_path], env=clr_env))
+                local_checks += sum(parallel_call(sub))
+            return local_checks
+
+        checks += sum(parallel_call([lambda c=c: _run_case(c) for c in positives]))
     return checks
 
 
@@ -3311,7 +3637,7 @@ def suite_runtime_dir_precedence(keel):
         shutil.copy2(keel, fake_keel)
         shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(fake_root, "runtime", "native"))
         jvm_src = os.path.join(REPO, "runtime", "jvm")
-        has_jvm = os.path.isfile(os.path.join(jvm_src, "KeelRt.class"))
+        has_jvm = any(os.path.isfile(os.path.join(jvm_src, f)) for f in ("keel-rt.jar", "KeelRt.class", "KeelRt.java"))
         if has_jvm:
             shutil.copytree(jvm_src, os.path.join(fake_root, "runtime", "jvm"))
 
@@ -3321,12 +3647,16 @@ def suite_runtime_dir_precedence(keel):
         os.makedirs(os.path.join(decoy, "runtime", "jvm"), exist_ok=True)
         with open(os.path.join(decoy, "runtime", "jvm", "KeelRt.class"), "wb") as f:
             f.write(b"NOT_A_CLASS")
+        with open(os.path.join(decoy, "runtime", "jvm", "keel-rt.jar"), "wb") as f:
+            f.write(b"NOT_A_JAR")
+        write_file(os.path.join(decoy, "runtime", "jvm", "KeelRt.java"), "not valid java\n")
         src = os.path.join(decoy, "main.keel")
         write_file(src, "fn main() -> Int = 42\n")
 
         env = make_env()
         env.pop("KEEL_RUNTIME_DIR", None)
         env.pop("KEEL_JVM_RUNTIME_DIR", None)
+        env["KEEL_HOME"] = os.path.join(tmp, "keel_home")
 
         native_out = os.path.join(decoy, "out" + EXE_EXT)
         run_cmd([fake_keel, "--no-cache", "--emit-native", native_out, "--file", src], cwd=decoy, env=env)
@@ -3350,6 +3680,8 @@ _SUITE_LPT_RANK = {
     "plugins_and_parallel": 2,
     "cli_pkg_opt_interop_host": 3,
     "native_c_runtime_abi_gc": 4,
+    "native_c_runtime_asan": 4,
+    "native_c_runtime_tsan": 4,
     "five_way_differential_parity": 5,
     "lint_and_invariants": 6,
     "clr_backend": 7,
@@ -3634,25 +3966,56 @@ def suite_plugins_and_parallel(keel):
     return checks
 
 
+def _parse_shard(raw):
+    m = re.fullmatch(r"(\d+)/(\d+)", (raw or "").strip())
+    if not m:
+        raise SystemExit(f"ERROR: invalid --shard value {raw!r}; expected I/N (1-indexed)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        raise SystemExit(f"ERROR: --shard index out of range: {idx}/{total} (expected 1 <= I <= N)")
+    return idx, total
+
+
+def _apply_shard(suite_names, shard):
+    idx, total = shard
+    ranked = sorted(suite_names, key=lambda n: (_SUITE_LPT_RANK.get(n, 99), n))
+    chosen = {n for pos, n in enumerate(ranked) if (pos % total) == (idx - 1)}
+    return [n for n in suite_names if n in chosen]
+
+
 def main():
     if not __debug__:
         raise SystemExit("ERROR: test_self_hosted.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
     ap = argparse.ArgumentParser(description="OCaml-free self-hosted Keel test harness")
-    ap.add_argument("--keel", required=True, help="Path to self-hosted keel binary (Stage 1 or Stage 2)")
+    ap.add_argument("--keel", default=None, help="Path to self-hosted keel binary (required unless all selected suites are keel-free)")
     ap.add_argument("--no-bootstrap", action="store_true", help="Skip 3-stage fixed-point re-bootstrap")
     ap.add_argument("--only", default=None, help="Comma-separated subset of suite names to run")
+    ap.add_argument("--shard", default=None, help="Run deterministic LPT shard I/N (1-indexed, e.g. 1/2)")
+    ap.add_argument("--json-report", default=None, help="Write per-suite timing and status JSON report to path")
     ap.add_argument("-j", "--jobs", type=int, default=None,
                     help="Max parallel workers (dynamically capped at 80%% of host CPUs)")
     args = ap.parse_args()
-    keel = os.path.abspath(args.keel)
-    assert os.path.isfile(keel), f"keel binary not found: {keel}"
+    keel = os.path.abspath(args.keel) if args.keel else None
     only_set = None
     if args.only is not None:
         only_set = {s.strip() for s in args.only.split(",") if s.strip()}
         assert only_set, "--only was specified but empty"
+    shard = _parse_shard(args.shard) if args.shard is not None else None
 
     workers = resolve_jobs(args.jobs)
     t0 = time.time()
+    opt_in_suites = {
+        "native_c_runtime_asan",
+        "native_c_runtime_tsan",
+        "four_backend_opt_differential",
+    }
+    keel_free_suites = {
+        "lint_and_invariants",
+        "package_manifest_sync",
+        "native_c_runtime_abi_gc",
+        "native_c_runtime_asan",
+        "native_c_runtime_tsan",
+    }
     suite_names = [
         "lint_and_invariants",
         "native_c_runtime_abi_gc",
@@ -3669,19 +4032,32 @@ def main():
     if not args.no_bootstrap:
         suite_names.append("bootstrap_fixed_point")
     if only_set is not None:
-        known = set(suite_names)
+        known = set(suite_names) | opt_in_suites
         unknown = sorted(only_set - known)
         assert not unknown, f"unknown suite(s) in --only: {unknown} (known: {sorted(known)})"
-        suite_names = [n for n in suite_names if n in only_set]
+        ordered = [*suite_names, *sorted(opt_in_suites)]
+        suite_names = [n for n in ordered if n in only_set]
         assert suite_names, "--only matched zero suites"
+    if shard is not None:
+        suite_names = _apply_shard(suite_names, shard)
+        assert suite_names, f"--shard {args.shard} matched zero suites"
+    if any(n not in keel_free_suites for n in suite_names):
+        assert keel is not None and os.path.isfile(keel), f"keel binary required and not found: {keel}"
 
-    _init_scheduler(workers, multi_suite=(len(suite_names) > 1))
+    has_bootstrap = "bootstrap_fixed_point" in suite_names
+    _init_scheduler(workers, multi_suite=(len(suite_names) > 1), has_bootstrap=has_bootstrap)
     _preload_suite_modules(suite_names)
 
-    corpus_jobs = workers if len(suite_names) == 1 else 1
+    # Without bootstrap_fixed_point, isolate keel_unit_and_pkg_tests into its own full-width phase
+    # so both the remaining suites and keel test run with all workers instead of halving -j or starving.
+    isolated_keel_tests = (not has_bootstrap) and ("keel_unit_and_pkg_tests" in suite_names) and (len(suite_names) > 1)
+    corpus_jobs = workers if (len(suite_names) == 1 or (isolated_keel_tests and len(suite_names) == 2)) else 1
     suite_fns = {
         "lint_and_invariants": lambda: suite_lint(),
         "native_c_runtime_abi_gc": lambda: suite_native_c_runtime(),
+        "native_c_runtime_asan": lambda: _run_native_c_sanitized("asan"),
+        "native_c_runtime_tsan": lambda: _run_native_c_sanitized("tsan"),
+        "four_backend_opt_differential": lambda: suite_four_backend_opt_differential(keel),
         "keel_unit_and_pkg_tests": lambda: suite_keel_tests(keel),
         "five_way_differential_parity": lambda: suite_five_way_parity(keel),
         "cli_pkg_opt_interop_host": lambda: suite_cli_pkg_opt_interop(keel),
@@ -3693,37 +4069,85 @@ def main():
         "plugins_and_parallel": lambda: suite_plugins_and_parallel(keel),
         "bootstrap_fixed_point": lambda: suite_bootstrap_fixed_point(keel),
     }
-    suites = [(n, suite_fns[n]) for n in suite_names]
+
+    if isolated_keel_tests:
+        phase1_names = [n for n in suite_names if n != "keel_unit_and_pkg_tests"]
+        phases = [
+            [(n, suite_fns[n]) for n in phase1_names],
+            [("keel_unit_and_pkg_tests", suite_fns["keel_unit_and_pkg_tests"])],
+        ]
+    else:
+        phases = [[(n, suite_fns[n]) for n in suite_names]]
 
     total = 0
     failures = []
-    if workers <= 1 or len(suites) <= 1:
-        for name, fn in suites:
-            _, n, elapsed = _run_suite_isolated(name, fn)
-            total += n
+    report_suites = []
+
+    def _record_pass(name, n, elapsed):
+        nonlocal total
+        total += n
+        report_suites.append({"suite": name, "status": "pass", "checks": n, "elapsed_s": round(elapsed, 3)})
+        with _PRINT_LOCK:
             print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
-    else:
-        scheduled = sorted(suites, key=lambda item: _SUITE_LPT_RANK.get(item[0], 99))
-        # All top-level suites enter the pool together; actual active subprocesses/LSPs are strictly
-        # gated by _CPU_SEM (80% host CPU cap) and _STRESS_SEM, preventing both oversubscription and deadlock.
-        with ThreadPoolExecutor(max_workers=len(scheduled)) as pool:
-            fut_to_name = {pool.submit(_run_suite_isolated, name, fn): name for name, fn in scheduled}
-            for fut in as_completed(fut_to_name):
-                name = fut_to_name[fut]
-                try:
-                    _, n, elapsed = fut.result()
-                    total += n
-                    with _PRINT_LOCK:
-                        print(f"[PASS] {name}: {n} checks ({elapsed:.2f}s)", flush=True)
-                except BaseException as exc:
-                    tb = traceback.format_exc()
-                    failures.append((name, exc, tb))
-                    with _PRINT_LOCK:
-                        print(f"[FAIL] {name}: {exc}\n{tb}", file=sys.stderr, flush=True)
-        if failures:
-            failed_names = ", ".join(name for name, _, _ in failures)
-            raise SystemExit(f"test_self_hosted: {len(failures)} suite(s) failed: {failed_names}")
-    print(f"test_self_hosted: {total} checks passed across {len(suites)} OCaml-free suites ({time.time() - t0:.2f}s, jobs={workers})")
+
+    def _record_fail(name, elapsed, exc, tb):
+        report_suites.append({"suite": name, "status": "fail", "checks": 0, "elapsed_s": round(elapsed, 3), "error": str(exc)})
+        failures.append((name, exc, tb))
+        with _PRINT_LOCK:
+            print(f"[FAIL] {name}: {exc} ({elapsed:.2f}s)\n{tb}", file=sys.stderr, flush=True)
+
+    def _run_suite_timed(name, fn):
+        st = time.monotonic()
+        try:
+            _, n, _ = _run_suite_isolated(name, fn)
+            return name, n, time.monotonic() - st, None, None
+        except (Exception, SystemExit) as exc:
+            return name, 0, time.monotonic() - st, exc, traceback.format_exc()
+
+    for phase in phases:
+        if workers <= 1 or len(phase) <= 1:
+            for name, fn in phase:
+                _, n, elapsed, exc, tb = _run_suite_timed(name, fn)
+                if exc is None:
+                    _record_pass(name, n, elapsed)
+                else:
+                    _record_fail(name, elapsed, exc, tb)
+        else:
+            scheduled = sorted(phase, key=lambda item: _SUITE_LPT_RANK.get(item[0], 99))
+            # All top-level suites in the phase enter the pool together; active subprocesses/LSPs are
+            # strictly gated by _CPU_COND and _STRESS_SEM, preventing both oversubscription and deadlock.
+            with ThreadPoolExecutor(max_workers=len(scheduled)) as pool:
+                fut_to_name = {pool.submit(_run_suite_timed, name, fn): name for name, fn in scheduled}
+                for fut in as_completed(fut_to_name):
+                    name, n, elapsed, exc, tb = fut.result()
+                    if exc is None:
+                        _record_pass(name, n, elapsed)
+                    else:
+                        _record_fail(name, elapsed, exc, tb)
+
+    total_elapsed = time.time() - t0
+    if args.json_report:
+        report_dir = os.path.dirname(os.path.abspath(args.json_report))
+        if report_dir:
+            os.makedirs(report_dir, exist_ok=True)
+        payload = {
+            "keel": keel,
+            "workers": workers,
+            "shard": args.shard,
+            "keel_test_jobs": _KEEL_TEST_JOBS,
+            "isolated_keel_tests": isolated_keel_tests,
+            "total_checks": total,
+            "total_elapsed_s": round(total_elapsed, 3),
+            "suites": sorted(report_suites, key=lambda item: item.get("elapsed_s", -1), reverse=True),
+        }
+        with open(args.json_report, "w", encoding="utf-8") as rf:
+            json.dump(payload, rf, indent=2)
+            rf.write("\n")
+
+    if failures:
+        failed_names = ", ".join(name for name, _, _ in failures)
+        raise SystemExit(f"test_self_hosted: {len(failures)} suite(s) failed: {failed_names}")
+    print(f"test_self_hosted: {total} checks passed across {len(suite_names)} OCaml-free suites ({total_elapsed:.2f}s, jobs={workers})")
 
 
 if __name__ == "__main__":

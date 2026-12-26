@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ARCHIVE_COMMIT: 847e2de1d738c9df7965aee2cfc7bb354ab9d53d
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,10 +29,60 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache CoreCLR ilasm (Linux x64)
+        id: cache-ilasm
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/keel-ilasm
+          key: keel-ilasm-linux-x64-10.0.16-8919e482f359
+      - name: Install CoreCLR ilasm wrapper (Linux x64)
+        env:
+          ILASM_VERSION: '10.0.16'
+          ILASM_SHA256: '8919e482f3590776f1c1c3d2e9d13712777a013bc10ba235b70f1769a1b8bc08'
+        run: |
+          set -euo pipefail
+          ILASM_DIR="$HOME/.cache/keel-ilasm"
+          if [ ! -x "$ILASM_DIR/ilasm-bin" ]; then
+            mkdir -p "$ILASM_DIR"
+            TMP_NUPKG="$(mktemp)"
+            trap 'rm -f "$TMP_NUPKG"' EXIT
+            curl -fsSL "https://api.nuget.org/v3-flatcontainer/runtime.linux-x64.microsoft.netcore.ilasm/${ILASM_VERSION}/runtime.linux-x64.microsoft.netcore.ilasm.${ILASM_VERSION}.nupkg" -o "$TMP_NUPKG"
+            echo "${ILASM_SHA256}  ${TMP_NUPKG}" | sha256sum -c -
+            python3 - "$TMP_NUPKG" "$ILASM_DIR/ilasm-bin" <<'PY'
+          import os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              data = zf.read("runtimes/linux-x64/native/ilasm")
+          with open(sys.argv[2], "wb") as out:
+              out.write(data)
+          os.chmod(sys.argv[2], 0o755)
+          PY
+          fi
+          # CoreCLR ilasm on Linux treats /NOLOGO etc. as input file paths; normalize leading / flags to -.
+          sudo tee /usr/local/bin/ilasm >/dev/null <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              /NOLOGO|/QUIET|/DLL|/EXE|/OUTPUT=*) args+=("-\${a#/}") ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "${ILASM_DIR}/ilasm-bin" "\${args[@]}"
+          EOF
+          sudo chmod 0755 /usr/local/bin/ilasm
+          echo "KEEL_ILASM=/usr/local/bin/ilasm" >> "$GITHUB_ENV"
+          dotnet --list-sdks
+          command -v ilasm
       - name: Install toolchain and enforce zero OCaml
         run: |
           set -euo pipefail
@@ -56,7 +109,7 @@ jobs:
           KEEL_REQUIRE_Z3: "1"
         run: |
           set -euo pipefail
-          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out /tmp/keel-bootstrap/keel
+          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$ARCHIVE_COMMIT" --out /tmp/keel-bootstrap/keel
           HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
           mkdir -p /tmp/keel-stage2-artifact
@@ -77,43 +130,101 @@ jobs:
           KEEL_REQUIRE_NODE: "1"
           KEEL_REQUIRE_CLANG: "1"
           KEEL_REQUIRE_Z3: "1"
+          KEEL_REQUIRE_JVM: "1"
+          KEEL_REQUIRE_CLR: "1"
         run: |
           set -euo pipefail
-          python3 scripts/test_self_hosted.py --keel /tmp/keel-bootstrap/keel --no-bootstrap
+          python3 scripts/test_self_hosted.py --keel /tmp/keel-bootstrap/keel --no-bootstrap --json-report /tmp/keel-test-report.json
+      - name: Upload test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-linux-x64
+          path: /tmp/keel-test-report.json
+          retention-days: 7
+          if-no-files-found: ignore
 
-  bootstrap-macos-arm64:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
-    runs-on: macos-15
-    timeout-minutes: 30
+  runtime-sanitizers-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Clang and Python
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang lld python3 ca-certificates
+          clang --version | head -n 2
+      - name: Run C runtime ASan + UBSan + LSan suite
+        run: |
+          set -euo pipefail
+          python3 scripts/test_self_hosted.py --only native_c_runtime_asan --json-report /tmp/keel-asan-report.json
+      - name: Upload ASan/UBSan timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-asan-linux-x64
+          path: /tmp/keel-asan-report.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  bootstrap-macos-arm64:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Z3 and verify zero OCaml
         run: |
           set -euo pipefail
-          brew install z3
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            brew install z3
+          fi
           for forbidden in ocaml ocamlc ocamlopt dune opam; do
             if command -v "$forbidden" >/dev/null 2>&1; then
               echo "ERROR: forbidden OCaml toolchain binary found on PATH: $forbidden" >&2
               exit 1
             fi
           done
-      - name: Clean-machine macOS arm64 bootstrap and self-hosted suite
+      - name: Clean-machine macOS arm64 bootstrap and smoke/full suite
         env:
           KEEL_REQUIRE_NODE: "1"
           KEEL_REQUIRE_CLANG: "1"
-          KEEL_REQUIRE_Z3: "1"
+          KEEL_REQUIRE_Z3: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
         run: |
           set -euo pipefail
-          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out target/bootstrap/keel
-          python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap
+          python3 bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$ARCHIVE_COMMIT" --out target/bootstrap/keel
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap --json-report target/test-report-macos.json
+          else
+            python3 tests/differential/export_corpus.py --verify --keel target/bootstrap/keel
+            python3 scripts/test_self_hosted.py --keel target/bootstrap/keel --no-bootstrap \
+              --only lint_and_invariants,native_c_runtime_abi_gc,five_way_differential_parity,runtime_dir_precedence,package_manifest_sync \
+              --json-report target/test-report-macos.json
+          fi
+      - name: Upload macOS test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-macos-arm64
+          path: target/test-report-macos.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   bootstrap-windows-x64:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.cross_os_cloud == true)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Verify clean Windows x64 bootstrap (Stage 1 -> Stage 2 -> Stage 3)
+        with:
+          persist-credentials: false
+      - name: Verify clean Windows x64 bootstrap (Stage 1 -> Stage 2 -> Stage 3) and smoke
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -122,7 +233,17 @@ jobs:
               throw "Forbidden OCaml tool found on PATH: $tool"
             }
           }
-          python bootstrap/bootstrap.py --require-no-ocaml --archive-commit aecfea4f27b0c52e4134dee82e6e57a13de4d587 --out target/bootstrap/keel.exe
+          python bootstrap/bootstrap.py --require-no-ocaml --archive-commit "$env:ARCHIVE_COMMIT" --out target/bootstrap/keel.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/differential/export_corpus.py --verify --keel target/bootstrap/keel.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_self_hosted.py --keel target/bootstrap/keel.exe --no-bootstrap --only native_c_runtime_abi_gc,runtime_dir_precedence,package_manifest_sync --json-report target/test-report-windows.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-windows-x64
+          path: target/test-report-windows.json
+          retention-days: 7
+          if-no-files-found: ignore

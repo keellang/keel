@@ -1,0 +1,897 @@
+package keel_compiler version "1.4.0"
+module ir.ir_unbox_opt
+
+import module ir.ir
+import module ir.ir_unbox_facts as uf
+
+// Shared IR-to-IR unbox specialization transforms consumed across the WASM,
+// JVM, and CLR unbox pipelines (bounded pure scalar leaf normalization and
+// intrablock devirt / inlining / cell forwarding / peephole / DCE pipeline).
+// INV-002: depends only on `ir.ir` and `ir.ir_unbox_facts` (fan-out = 2).
+// Policy flags keep every backend-specific divergence explicit and behavior-identical.
+
+pub record UnboxOptPolicy(
+  do_devirt: Bool,
+  devirt_check_fn_id: Bool,
+  max_inlined_instrs: Int,
+  guard_recover_cellset: Bool,
+  fuse_runes_len: Bool,
+  fuse_slice_byte_at: Bool,
+  bytes_at_off_op: String,
+  bytes_u64_le_op: String,
+  le64_exact_lane_list: Bool,
+  batch_push_byte: Bool,
+  preserve_recover_preds: Bool
+)
+
+// Normalize a single-block pure scalar leaf (with optional scalar Cell forwarding)
+// for bounded inline expansion across WASM, JVM, and CLR.
+pub fn prepare_inline_leaf(
+  f: ir.Func,
+  has_const: fn(String) -> Bool / {},
+  max_raw_code: Int,
+  max_norm_code: Int,
+  strict_ops: Bool
+) -> Option[ir.Func] / Mut {
+  if !uf.is_scalar_ir_ty(f.ret) || f.blocks.len != 1 { return .None }
+  let b = f.blocks[0]
+  if b.label != f.entry || b.params.len != f.params.len || b.code.len < 1 || b.code.len > max_raw_code {
+    return .None
+  }
+  let ret_raw = match b.term { .Return(rv) => rv, _ => return .None }
+  let slot_tys = MutMap[Int, ir.IrTy].new()
+  let mut pi = 0
+  while pi < b.params.len {
+    ignore(slot_tys.insert(b.params[pi].0, b.params[pi].1))
+    pi = pi + 1
+  }
+  let mut ii = 0
+  while ii < b.code.len {
+    ignore(slot_tys.insert(b.code[ii].dst, b.code[ii].ty))
+    ii = ii + 1
+  }
+  let st_snap = slot_tys.snapshot()
+
+  // Forward single-block scalar CellNew/CellGet/CellSet to pure SSA aliases (e.g. xorshift64).
+  let cell_cur = MutMap[Int, Int].new()
+  let ssa_alias = MutMap[Int, Int].new()
+  let resolve_ssa: fn(Int) -> Int / Mut = id => match ssa_alias.get(id) { .Some(a) => a, .None => id }
+  let norm = MutList[ir.Instr].new()
+
+  ii = 0
+  while ii < b.code.len {
+    let ins = b.code[ii]
+    match ins.op {
+      .CellNew => match ins.ty {
+        .TCell(inner) if uf.is_scalar_ir_ty(inner) && ins.args.len == 1 => {
+          ignore(cell_cur.insert(ins.dst, resolve_ssa(ins.args[0])))
+        },
+        _ => return .None
+      },
+      .CellGet => {
+        if ins.args.len != 1 { return .None }
+        match cell_cur.get(ins.args[0]) {
+          .Some(cur) => ignore(ssa_alias.insert(ins.dst, cur)),
+          .None => return .None
+        }
+      },
+      .CellSet => {
+        if ins.args.len != 2 { return .None }
+        match cell_cur.get(ins.args[0]) {
+          .Some(_) => ignore(cell_cur.insert(ins.args[0], resolve_ssa(ins.args[1]))),
+          .None => return .None
+        }
+      },
+      _ => {
+        let mapped_args = ins.args.map(a => resolve_ssa(a))
+        // Ensure no cell itself escaped as an operand of another op.
+        let mut ai = 0
+        while ai < mapped_args.len {
+          match cell_cur.get(mapped_args[ai]) { .Some(_) => return .None, .None => unit }
+          ai = ai + 1
+        }
+        let nins = ir.Instr(ins.dst, ins.ty, ins.op, mapped_args, ins.at)
+        if !uf.is_inline_safe_scalar_op(nins, st_snap, has_const, strict_ops) { return .None }
+        norm.push(nins)
+      }
+    }
+    ii = ii + 1
+  }
+
+  let final_ret = resolve_ssa(ret_raw)
+  match cell_cur.get(final_ret) { .Some(_) => return .None, .None => unit }
+  let code_snap = norm.snapshot()
+  if code_snap.len < 1 || code_snap.len > max_norm_code { return .None }
+  if code_snap[code_snap.len - 1].dst != final_ret { return .None }
+  let nb = ir.Block(b.label, b.params, code_snap, .Return(final_ret))
+  .Some(ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, [nb], false))
+}
+
+// Parameterized unbox IR specialization pipeline shared by WASM, JVM, and CLR.
+pub fn optimize_func_for_unbox(
+  f: ir.Func,
+  fn_id: Int,
+  fn_ids: Map[String, Int],
+  inline_funcs: Map[Int, ir.Func],
+  get_const_int: fn(String) -> Option[Int] / {},
+  allow_cell_ty: fn(ir.IrTy) -> Bool / {},
+  is_pure_op: fn(ir.Instr, Map[Int, ir.IrTy], Map[Int, Int]) -> Bool / {},
+  policy: UnboxOptPolicy
+) -> ir.Func / Mut {
+  // 0. Optional intrablock devirtualization (JVM / CLR).
+  let f0 = if policy.do_devirt {
+    let devirt_blocks = MutList[ir.Block].new()
+    let mut dbi = 0
+    while dbi < f.blocks.len {
+      let b = f.blocks[dbi]
+      let closures = MutMap[Int, (String, List[Int])].new()
+      let show_evs = MutMap[Int, Bool].new()
+      let str_list1 = MutMap[Int, Int].new()
+      let dcode = MutList[ir.Instr].new()
+      let mut ii = 0
+      while ii < b.code.len {
+        let mut ins = b.code[ii]
+        match ins.op {
+          .ClosureMake(cname) => ignore(closures.insert(ins.dst, (cname, ins.args))),
+          .EvidenceMake(ename) if ename == "$Show" && ins.args.len == 0 => ignore(show_evs.insert(ins.dst, true)),
+          .ListMake if ins.args.len == 1 && ins.ty == ir.IrTy.TList(.TString) => ignore(str_list1.insert(ins.dst, ins.args[0])),
+          .CallIndirect if ins.args.len >= 1 => match closures.get(ins.args[0]) {
+            .Some((cname, caps)) => {
+              let target_ok = !policy.devirt_check_fn_id || match fn_ids.get(cname) { .Some(_) => true, .None => false }
+              if target_ok {
+                let cargs = MutList[Int].new()
+                let mut k = 0
+                while k < caps.len { cargs.push(caps[k]); k = k + 1 }
+                k = 1
+                while k < ins.args.len { cargs.push(ins.args[k]); k = k + 1 }
+                ins = ir.Instr(ins.dst, ins.ty, .CallDirect(cname), cargs.snapshot(), ins.at)
+              }
+            },
+            .None => unit
+          },
+          .CallWitness(m) if m == "show" && ins.args.len == 2 => match show_evs.get(ins.args[0]) {
+            .Some(true) => {
+              ins = ir.Instr(ins.dst, ins.ty, .StringOp("show"), [ins.args[1]], ins.at)
+            },
+            _ => unit
+          },
+          .CollectionOp(m) if m == "join" && ins.args.len == 2 => match str_list1.get(ins.args[0]) {
+            .Some(s0) => {
+              ins = ir.Instr(ins.dst, ins.ty, .StringOp("show"), [s0], ins.at)
+            },
+            .None => unit
+          },
+          _ => unit
+        }
+        dcode.push(ins)
+        ii = ii + 1
+      }
+      devirt_blocks.push(ir.Block(b.label, b.params, dcode.snapshot(), b.term))
+      dbi = dbi + 1
+    }
+    ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, devirt_blocks.snapshot(), f.self_tail)
+  } else {
+    f
+  }
+
+  // 1. Inline tiny non-recursive pure leaf calls within instruction budget.
+  let mut next_ssa = uf.max_ssa_in_func(f0) + 1
+  let mut total_instrs = 0
+  let mut bi = 0
+  while bi < f0.blocks.len { total_instrs = total_instrs + f0.blocks[bi].code.len; bi = bi + 1 }
+
+  let inlined_blocks = MutList[ir.Block].new()
+  bi = 0
+  while bi < f0.blocks.len {
+    let b = f0.blocks[bi]
+    let out_code = MutList[ir.Instr].new()
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let mut did_inline = false
+      match ins.op {
+        .CallDirect(cname) => match fn_ids.get(cname) {
+          .Some(tid) if tid != fn_id => match inline_funcs.get(tid) {
+            .Some(cf) => {
+              let cb = cf.blocks[0]
+              if cb.params.len == ins.args.len && total_instrs + cb.code.len <= policy.max_inlined_instrs {
+                let remap = MutMap[Int, Int].new()
+                let mut pi = 0
+                while pi < cb.params.len {
+                  ignore(remap.insert(cb.params[pi].0, ins.args[pi]))
+                  pi = pi + 1
+                }
+                let ret_id = match cb.term { .Return(rv) => rv, _ => -1 }
+                let mut ci = 0
+                while ci < cb.code.len {
+                  let cins = cb.code[ci]
+                  let cargs = cins.args.map(a => match remap.get(a) { .Some(m) => m, .None => a })
+                  let cdst = if ci == cb.code.len - 1 && cins.dst == ret_id {
+                    ins.dst
+                  } else {
+                    let nid = next_ssa
+                    next_ssa = next_ssa + 1
+                    nid
+                  }
+                  ignore(remap.insert(cins.dst, cdst))
+                  out_code.push(ir.Instr(cdst, cins.ty, cins.op, cargs, ins.at))
+                  ci = ci + 1
+                }
+                total_instrs = total_instrs + cb.code.len - 1
+                did_inline = true
+              }
+            },
+            .None => unit
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+      if !did_inline { out_code.push(ins) }
+      ii = ii + 1
+    }
+    inlined_blocks.push(ir.Block(b.label, b.params, out_code.snapshot(), b.term))
+    bi = bi + 1
+  }
+  let f1_raw = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, inlined_blocks.snapshot(), f.self_tail)
+
+  // 1b. Intrablock non-escaping scalar cell forwarding + overwritten intermediate CellSet pruning.
+  let mut has_recover = false
+  if policy.guard_recover_cellset {
+    bi = 0
+    while bi < f1_raw.blocks.len && !has_recover {
+      let rb = f1_raw.blocks[bi]
+      let mut rii = 0
+      while rii < rb.code.len {
+        match rb.code[rii].op { .RecoverEnter(_) => { has_recover = true }, _ => unit }
+        rii = rii + 1
+      }
+      bi = bi + 1
+    }
+  }
+  let empty_skip = Map[Int, Bool].build { _ => unit }
+  let promo0 = uf.non_escaping_scalar_cells(f1_raw, allow_cell_ty)
+  let uses_pre = uf.count_ssa_uses(f1_raw, empty_skip)
+  let cell_aliases_m = MutMap[Int, Int].new()
+  let mut has_cell_alias = false
+  let cell_blocks1 = MutList[ir.Block].new()
+  bi = 0
+  while bi < f1_raw.blocks.len {
+    let b = f1_raw.blocks[bi]
+    let last_cset = MutMap[Int, Int].new()
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CellSet if ins.args.len == 2 => match promo0.get(ins.args[0]) {
+          .Some(_) => ignore(last_cset.insert(ins.args[0], ii)),
+          .None => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    let cur_cval = MutMap[Int, Int].new()
+    let ccode = MutList[ir.Instr].new()
+    let res_local: fn(Int) -> Int / Mut = id => {
+      let mut cur = id
+      let mut st = 0
+      while st < 64 {
+        match cell_aliases_m.get(cur) {
+          .Some(nxt) if nxt != cur => { cur = nxt; st = st + 1 },
+          _ => return cur
+        }
+      }
+      cur
+    }
+    ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let margs = ins.args.map(a => res_local(a))
+      match ins.op {
+        .CellNew if margs.len == 1 => match promo0.get(ins.dst) {
+          .Some(_) => {
+            ignore(cur_cval.insert(ins.dst, margs[0]))
+            ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+          },
+          .None => ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+        },
+        .CellGet if margs.len == 1 => match promo0.get(margs[0]) {
+          .Some(_) => match cur_cval.get(margs[0]) {
+            .Some(v) => {
+              ignore(cell_aliases_m.insert(ins.dst, v))
+              has_cell_alias = true
+            },
+            .None => {
+              ignore(cur_cval.insert(margs[0], ins.dst))
+              ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+            }
+          },
+          .None => ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+        },
+        .CellSet if margs.len == 2 => match promo0.get(margs[0]) {
+          .Some(_) => {
+            ignore(cur_cval.insert(margs[0], margs[1]))
+            let u = match uses_pre.get(ins.dst) { .Some(n) => n, .None => 0 }
+            let overwritten = !has_recover && match last_cset.get(margs[0]) { .Some(li) => li > ii, .None => false }
+            if !(u == 0 && overwritten) {
+              ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+            }
+          },
+          .None => ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+        },
+        _ => ccode.push(ir.Instr(ins.dst, ins.ty, ins.op, margs, ins.at))
+      }
+      ii = ii + 1
+    }
+    cell_blocks1.push(ir.Block(b.label, b.params, ccode.snapshot(), b.term))
+    bi = bi + 1
+  }
+  let f1 = if has_cell_alias {
+    let aliases = cell_aliases_m.snapshot()
+    let cbs = cell_blocks1.snapshot()
+    let fixed = MutList[ir.Block].new()
+    bi = 0
+    while bi < cbs.len {
+      let b = cbs[bi]
+      let fcode = b.code.map(ins => ir.Instr(ins.dst, ins.ty, ins.op, ins.args.map(a => uf.resolve_alias_chain(aliases, a)), ins.at))
+      let fterm: ir.Terminator = match b.term {
+        .Goto(e) => .Goto(uf.rewrite_edge_aliases(e, aliases)),
+        .Branch(c, y, n) => .Branch(uf.resolve_alias_chain(aliases, c), uf.rewrite_edge_aliases(y, aliases), uf.rewrite_edge_aliases(n, aliases)),
+        .SwitchTag(v, cs, fb) => .SwitchTag(
+          uf.resolve_alias_chain(aliases, v),
+          cs.map(pair => (pair.0, uf.rewrite_edge_aliases(pair.1, aliases))),
+          uf.rewrite_edge_aliases(fb, aliases)
+        ),
+        .Return(v) => .Return(uf.resolve_alias_chain(aliases, v)),
+        .TailSelf(xs) => .TailSelf(xs.map(a => uf.resolve_alias_chain(aliases, a))),
+        .Unreachable => .Unreachable
+      }
+      fixed.push(ir.Block(b.label, b.params, fcode, fterm))
+      bi = bi + 1
+    }
+    ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, fixed.snapshot(), f.self_tail)
+  } else {
+    ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, cell_blocks1.snapshot(), f.self_tail)
+  }
+
+  // 2. Collect SSA types + known Int constants + initial use counts.
+  let uses1 = uf.count_ssa_uses(f1, empty_skip)
+  let slot_tys_m = MutMap[Int, ir.IrTy].new()
+  let known_ints = MutMap[Int, Int].new()
+  let runes_src = MutMap[Int, Int].new()
+  bi = 0
+  while bi < f1.blocks.len {
+    let b = f1.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      ignore(slot_tys_m.insert(b.params[pi].0, b.params[pi].1))
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      ignore(slot_tys_m.insert(ins.dst, ins.ty))
+      match ins.op {
+        .Lit(.LInt(v)) => ignore(known_ints.insert(ins.dst, v)),
+        .ConstGet(cname) => match get_const_int(cname) {
+          .Some(v) => ignore(known_ints.insert(ins.dst, v)),
+          .None => unit
+        },
+        .StringOp("runes") if policy.fuse_runes_len && ins.args.len == 1 => {
+          match uses1.get(ins.dst) {
+            .Some(1) => ignore(runes_src.insert(ins.dst, ins.args[0])),
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+
+  // 3. Intrablock overflow-safe constant fold + rotate collapse + byte_at/LE64/runes/push_byte fusion.
+  let st_peep = slot_tys_m.snapshot()
+  let peep_blocks = MutList[ir.Block].new()
+  bi = 0
+  while bi < f1.blocks.len {
+    let b = f1.blocks[bi]
+    let ushrs = MutMap[Int, (Int, Int, Int)].new()
+    let shls = MutMap[Int, (Int, Int, Int)].new()
+    let const_adds = MutMap[Int, (Int, Int, Int)].new()
+    let raw_b_off = MutMap[Int, (Int, Int, Int, Int)].new()
+    let le_mask = MutMap[Int, (Int, Int, Int, List[Int])].new()
+    let u8_ssas = MutMap[Int, Bool].new()
+    let le_byte_lane = MutMap[Int, (Int, Int)].new()
+    let mut pend_recv = -1
+    let mut pend_pb = MutList[(Int, Int)].new()
+    let is_u8: fn(Int) -> Bool / Mut = s => match u8_ssas.get(s) {
+      .Some(true) => true,
+      _ => match known_ints.get(s) { .Some(v) => v >= 0 && v <= 255, .None => false }
+    }
+    let pcode = MutList[ir.Instr].new()
+    let has_idx: fn(List[Int], Int) -> Bool / {} = (xs, idx) => {
+      let mut k = 0
+      while k < xs.len { if xs[k] == idx { return true }; k = k + 1 }
+      false
+    }
+    let min_idx: fn(List[Int]) -> Int / {} = xs => {
+      let mut m = xs[0]
+      let mut k = 1
+      while k < xs.len { if xs[k] < m { m = xs[k] }; k = k + 1 }
+      m
+    }
+    let concat_idxs: fn(List[Int], List[Int]) -> List[Int] / Mut = (a, b_ls) => List[Int].build { out =>
+      let mut k = 0
+      while k < a.len { out.push(a[k]); k = k + 1 }
+      k = 0
+      while k < b_ls.len { out.push(b_ls[k]); k = k + 1 }
+    }
+    let record_byte_lane: fn(ir.Instr, Int) -> Unit / Mut = (cur_ins, pidx) => {
+      match uses1.get(cur_ins.dst) {
+        .Some(1) => match cur_ins.op {
+          .StringOp("byte_at") if cur_ins.args.len == 2 => {
+            let r = cur_ins.args[0]
+            match st_peep.get(r) {
+              .Some(.TBytes) => {
+                ignore(raw_b_off.insert(cur_ins.dst, (r, cur_ins.args[1], 0, pidx)))
+                ignore(le_mask.insert(cur_ins.dst, (r, cur_ins.args[1], 1, [pidx])))
+              },
+              _ => unit
+            }
+          },
+          .CollectionOp("byte_at") if cur_ins.args.len == 2 => {
+            let r = cur_ins.args[0]
+            match st_peep.get(r) {
+              .Some(.TBytes) => {
+                ignore(raw_b_off.insert(cur_ins.dst, (r, cur_ins.args[1], 0, pidx)))
+                ignore(le_mask.insert(cur_ins.dst, (r, cur_ins.args[1], 1, [pidx])))
+              },
+              _ => unit
+            }
+          },
+          .StringOp(sop) if sop == policy.bytes_at_off_op && cur_ins.args.len == 3 => match known_ints.get(cur_ins.args[2]) {
+            .Some(k) if k >= 1 && k <= 7 => {
+              ignore(raw_b_off.insert(cur_ins.dst, (cur_ins.args[0], cur_ins.args[1], k, pidx)))
+            },
+            _ => unit
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+    }
+    let try_fuse_byte_at: fn(ir.Instr) -> Option[ir.Instr] / Mut = cur => {
+      if cur.args.len != 2 { return .None }
+      let recv = cur.args[0]
+      let is_bytes = match st_peep.get(recv) { .Some(.TBytes) => true, _ => false }
+      if !is_bytes { return .None }
+      match const_adds.get(cur.args[1]) {
+        .Some((base_ssa, off_ssa, pidx)) => {
+          let ki_now = known_ints.snapshot()
+          let mut pure_between = true
+          let mut j = pidx + 1
+          while j < pcode.len {
+            if !is_pure_op(pcode[j], st_peep, ki_now) { pure_between = false }
+            j = j + 1
+          }
+          if pure_between {
+            let old = pcode[pidx]
+            pcode.set(pidx, ir.Instr(old.dst, .TInt, .Lit(.LInt(0)), [], old.at))
+            .Some(ir.Instr(cur.dst, .TInt, .StringOp(policy.bytes_at_off_op), [recv, base_ssa, off_ssa], cur.at))
+          } else {
+            .None
+          }
+        },
+        .None => .None
+      }
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let mut ins = b.code[ii]
+      match ins.op {
+        .Binary(op) if ins.ty == ir.IrTy.TInt && ins.args.len == 2 => {
+          let a0 = ins.args[0]
+          let a1 = ins.args[1]
+          match (known_ints.get(a0), known_ints.get(a1)) {
+            (.Some(v0), .Some(v1)) => {
+              if op == "+" {
+                let r = v0.wrapping_add(v1)
+                if ((v0 ^ r) & (v1 ^ r)) >= 0 {
+                  ins = ir.Instr(ins.dst, .TInt, .Lit(.LInt(r)), [], ins.at)
+                  ignore(known_ints.insert(ins.dst, r))
+                }
+              } else if op == "-" {
+                let r = v0.wrapping_sub(v1)
+                if ((v0 ^ v1) & (v0 ^ r)) >= 0 {
+                  ins = ir.Instr(ins.dst, .TInt, .Lit(.LInt(r)), [], ins.at)
+                  ignore(known_ints.insert(ins.dst, r))
+                }
+              } else if op == "^" {
+                let r = v0 ^ v1
+                ins = ir.Instr(ins.dst, .TInt, .Lit(.LInt(r)), [], ins.at)
+                ignore(known_ints.insert(ins.dst, r))
+              } else if op == "|" {
+                let r = v0 | v1
+                ins = ir.Instr(ins.dst, .TInt, .Lit(.LInt(r)), [], ins.at)
+                ignore(known_ints.insert(ins.dst, r))
+              } else if op == "&" {
+                let r = v0 & v1
+                ins = ir.Instr(ins.dst, .TInt, .Lit(.LInt(r)), [], ins.at)
+                ignore(known_ints.insert(ins.dst, r))
+              }
+            },
+            _ => unit
+          }
+          match ins.op {
+            .Binary("&") if policy.batch_push_byte => {
+              match known_ints.get(ins.args[1]) {
+                .Some(m) if m >= 0 && m <= 255 => {
+                  ignore(u8_ssas.insert(ins.dst, true))
+                  if m == 255 {
+                    match ushrs.get(ins.args[0]) {
+                      .Some((v_s, sh, _)) if (sh & 7) == 0 && sh >= 8 && sh <= 56 =>
+                        ignore(le_byte_lane.insert(ins.dst, (v_s, sh / 8))),
+                      .None => ignore(le_byte_lane.insert(ins.dst, (ins.args[0], 0))),
+                      _ => unit
+                    }
+                  }
+                },
+                _ => match known_ints.get(ins.args[0]) {
+                  .Some(m) if m >= 0 && m <= 255 => ignore(u8_ssas.insert(ins.dst, true)),
+                  _ => unit
+                }
+              }
+            },
+            .Binary("+") => match uses1.get(ins.dst) {
+              .Some(1) => match known_ints.get(ins.args[1]) {
+                .Some(off) if off >= 0 && off <= 1073741823 => ignore(const_adds.insert(ins.dst, (ins.args[0], ins.args[1], pcode.len))),
+                _ => match known_ints.get(ins.args[0]) {
+                  .Some(off) if off >= 0 && off <= 1073741823 => ignore(const_adds.insert(ins.dst, (ins.args[1], ins.args[0], pcode.len))),
+                  _ => unit
+                }
+              },
+              _ => unit
+            },
+            _ => unit
+          }
+          match ins.op {
+            .Binary(">>>") => match known_ints.get(ins.args[1]) {
+              .Some(k) if k >= 1 && k <= 63 => ignore(ushrs.insert(ins.dst, (ins.args[0], k, ins.args[1]))),
+              _ => unit
+            },
+            .Binary("<<") => {
+              match known_ints.get(ins.args[1]) {
+                .Some(k) if k >= 1 && k <= 63 => {
+                  ignore(shls.insert(ins.dst, (ins.args[0], k, ins.args[1])))
+                  match uses1.get(ins.dst) {
+                    .Some(1) => match raw_b_off.get(ins.args[0]) {
+                      .Some((r, base_s, lk, pidx)) if lk >= 1 && lk <= 7 && k == lk * 8 => {
+                        ignore(le_mask.insert(ins.dst, (r, base_s, 1 << lk, [pidx])))
+                      },
+                      _ => unit
+                    },
+                    _ => unit
+                  }
+                },
+                _ => unit
+              }
+            },
+            .Binary(bop) if bop == "|" || bop == "^" => {
+              let lhs = ins.args[0]
+              let rhs = ins.args[1]
+              match (ushrs.get(lhs), shls.get(rhs)) {
+                (.Some((ux, k1, k1_ssa)), .Some((sx, k2, _))) if ux == sx && k1 + k2 == 64 => {
+                  ins = ir.Instr(ins.dst, .TInt, .IntOp("__rotr64"), [ux, k1_ssa], ins.at)
+                },
+                _ => match (shls.get(lhs), ushrs.get(rhs)) {
+                  (.Some((sx, k1, k1_ssa)), .Some((ux, k2, _))) if sx == ux && k1 + k2 == 64 => {
+                    ins = ir.Instr(ins.dst, .TInt, .IntOp("__rotl64"), [sx, k1_ssa], ins.at)
+                  },
+                  _ => match (le_mask.get(lhs), le_mask.get(rhs)) {
+                    (.Some((r1, b1, m1, ps1)), .Some((r2, b2, m2, ps2))) if r1 == r2 && b1 == b2 && (m1 & m2) == 0 => {
+                      let m = m1 | m2
+                      if policy.le64_exact_lane_list {
+                        let pidxs = concat_idxs(ps1, ps2)
+                        if m == 255 && pidxs.len == 8 {
+                          let sp = min_idx(pidxs)
+                          let ki_now = known_ints.snapshot()
+                          let mut safe_seq = true
+                          let mut j = sp
+                          while j < pcode.len {
+                            let pj = pcode[j]
+                            let own_lane = has_idx(pidxs, j)
+                            if !own_lane && !is_pure_op(pj, st_peep, ki_now) {
+                              safe_seq = false
+                            }
+                            j = j + 1
+                          }
+                          if safe_seq {
+                            let mut li = 0
+                            while li < pidxs.len {
+                              let idx_j = pidxs[li]
+                              let pj = pcode[idx_j]
+                              pcode.set(idx_j, ir.Instr(pj.dst, .TInt, .Lit(.LInt(0)), [], pj.at))
+                              li = li + 1
+                            }
+                            ins = ir.Instr(ins.dst, .TInt, .StringOp(policy.bytes_u64_le_op), [r1, b1], ins.at)
+                          }
+                        } else {
+                          match uses1.get(ins.dst) {
+                            .Some(1) => ignore(le_mask.insert(ins.dst, (r1, b1, m, pidxs))),
+                            _ => unit
+                          }
+                        }
+                      } else {
+                        let p1 = ps1[0]
+                        let p2 = ps2[0]
+                        let sp = if p1 < p2 { p1 } else { p2 }
+                        if m == 255 {
+                          let ki_now = known_ints.snapshot()
+                          let mut safe_seq = true
+                          let mut j = sp
+                          while j < pcode.len {
+                            let pj = pcode[j]
+                            let own_lane = match raw_b_off.get(pj.dst) {
+                              .Some((rr, bb, _, lidx)) => rr == r1 && bb == b1 && lidx == j,
+                              .None => false
+                            }
+                            if !own_lane && !is_pure_op(pj, st_peep, ki_now) {
+                              safe_seq = false
+                            }
+                            j = j + 1
+                          }
+                          if safe_seq {
+                            j = sp
+                            while j < pcode.len {
+                              let pj = pcode[j]
+                              let own_lane = match raw_b_off.get(pj.dst) {
+                                .Some((rr, bb, _, lidx)) => rr == r1 && bb == b1 && lidx == j,
+                                .None => false
+                              }
+                              if own_lane {
+                                pcode.set(j, ir.Instr(pj.dst, .TInt, .Lit(.LInt(0)), [], pj.at))
+                              }
+                              j = j + 1
+                            }
+                            ins = ir.Instr(ins.dst, .TInt, .StringOp(policy.bytes_u64_le_op), [r1, b1], ins.at)
+                          }
+                        } else {
+                          match uses1.get(ins.dst) {
+                            .Some(1) => ignore(le_mask.insert(ins.dst, (r1, b1, m, [sp]))),
+                            _ => unit
+                          }
+                        }
+                      }
+                    },
+                    _ => unit
+                  }
+                }
+              }
+            },
+            _ => unit
+          }
+        },
+        .StringOp("byte_at") => match try_fuse_byte_at(ins) {
+          .Some(fused) => { ins = fused },
+          .None => unit
+        },
+        .CollectionOp("byte_at") => match try_fuse_byte_at(ins) {
+          .Some(fused) => { ins = fused },
+          .None => unit
+        },
+        .SliceOp("byte_at") if policy.fuse_slice_byte_at => match try_fuse_byte_at(ins) {
+          .Some(fused) => { ins = fused },
+          .None => unit
+        },
+        .FieldGet("len") if policy.fuse_runes_len && ins.args.len == 1 => match runes_src.get(ins.args[0]) {
+          .Some(str_ssa) => { ins = ir.Instr(ins.dst, .TInt, .StringOp("__rune_len"), [str_ssa], ins.at) },
+          .None => unit
+        },
+        .CollectionOp("len") if policy.fuse_runes_len && ins.args.len == 1 => match runes_src.get(ins.args[0]) {
+          .Some(str_ssa) => { ins = ir.Instr(ins.dst, .TInt, .StringOp("__rune_len"), [str_ssa], ins.at) },
+          .None => unit
+        },
+        _ => unit
+      }
+      if policy.batch_push_byte {
+        match ins.op {
+          .StringOp(sop) if sop == "byte_at" || sop == policy.bytes_at_off_op => ignore(u8_ssas.insert(ins.dst, true)),
+          .CollectionOp("byte_at") => ignore(u8_ssas.insert(ins.dst, true)),
+          .SliceOp("byte_at") => ignore(u8_ssas.insert(ins.dst, true)),
+          .Index if ins.args.len == 2 => match st_peep.get(ins.args[0]) {
+            .Some(.TBytes) => ignore(u8_ssas.insert(ins.dst, true)),
+            _ => unit
+          },
+          _ => unit
+        }
+        let mut handled_pb = false
+        match ins.op {
+          .BuilderOp("push_byte") if ins.args.len == 2 => {
+            let is_bb = match st_peep.get(ins.args[0]) { .Some(.TScopedMut(.TBytes)) => true, _ => false }
+            if is_bb && is_u8(ins.args[1]) {
+              handled_pb = true
+              let recv_b = ins.args[0]
+              let barg = ins.args[1]
+              if pend_pb.len > 0 && pend_recv != recv_b {
+                pend_pb = MutList[(Int, Int)].new()
+              }
+              pend_recv = recv_b
+              if pend_pb.len == 7 {
+                let b_args = [
+                  pend_pb[0].1, pend_pb[1].1, pend_pb[2].1, pend_pb[3].1,
+                  pend_pb[4].1, pend_pb[5].1, pend_pb[6].1, barg
+                ]
+                let mut pk = 0
+                while pk < 7 {
+                  let pidx = pend_pb[pk].0
+                  let old = pcode[pidx]
+                  pcode.set(pidx, ir.Instr(old.dst, old.ty, .Lit(.LUnit), [], old.at))
+                  pk = pk + 1
+                }
+                let mut le_v = -1
+                let mut all_le = true
+                let mut lk = 0
+                while lk < 8 {
+                  match le_byte_lane.get(b_args[lk]) {
+                    .Some((vs, lane)) if lane == lk && (lk == 0 || vs == le_v) => { le_v = vs },
+                    _ => { all_le = false }
+                  }
+                  lk = lk + 1
+                }
+                if all_le && le_v >= 0 {
+                  ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_u64_le"), [recv_b, le_v], ins.at)
+                } else {
+                  ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_bytes8"), [
+                    recv_b, b_args[0], b_args[1], b_args[2], b_args[3], b_args[4], b_args[5], b_args[6], b_args[7]
+                  ], ins.at)
+                }
+                pend_pb = MutList[(Int, Int)].new()
+              } else {
+                ins = ir.Instr(ins.dst, ins.ty, .BuilderOp("__push_byte_u8"), ins.args, ins.at)
+                pend_pb.push((pcode.len, barg))
+              }
+            }
+          },
+          _ => unit
+        }
+        if !handled_pb && pend_pb.len > 0 {
+          let pure_b = match ins.op {
+            .CellGet => true,
+            _ => is_pure_op(ins, st_peep, known_ints.snapshot())
+          }
+          if !pure_b { pend_pb = MutList[(Int, Int)].new() }
+        }
+      }
+      record_byte_lane(ins, pcode.len)
+      pcode.push(ins)
+      ii = ii + 1
+    }
+    peep_blocks.push(ir.Block(b.label, b.params, pcode.snapshot(), b.term))
+    bi = bi + 1
+  }
+
+  // 4. Tail return-threading: rewrite `goto ret_blk(v)` -> `return v` when `ret_blk(p)` is `return p`.
+  let ret_trampolines = MutMap[Int, Bool].new()
+  let pbs = peep_blocks.snapshot()
+  bi = 0
+  while bi < pbs.len {
+    let b = pbs[bi]
+    if b.label != f1.entry && b.params.len == 1 && b.code.len == 0 {
+      match b.term {
+        .Return(rv) if rv == b.params[0].0 => ignore(ret_trampolines.insert(b.label, true)),
+        _ => unit
+      }
+    }
+    bi = bi + 1
+  }
+  let threaded_blocks = MutList[ir.Block].new()
+  let has_pred = MutMap[Int, Bool].new()
+  ignore(has_pred.insert(f1.entry, true))
+  bi = 0
+  while bi < pbs.len {
+    let b = pbs[bi]
+    let nterm = match b.term {
+      .Goto(e) if e.args.len == 1 => match ret_trampolines.get(e.label) {
+        .Some(true) => ir.Terminator.Return(e.args[0]),
+        _ => b.term
+      },
+      _ => b.term
+    }
+    match nterm {
+      .Goto(e) => ignore(has_pred.insert(e.label, true)),
+      .Branch(_, y, n) => { ignore(has_pred.insert(y.label, true)); ignore(has_pred.insert(n.label, true)) },
+      .SwitchTag(_, cs, fb) => {
+        let mut ci = 0
+        while ci < cs.len { ignore(has_pred.insert(cs[ci].1.label, true)); ci = ci + 1 }
+        ignore(has_pred.insert(fb.label, true))
+      },
+      _ => unit
+    }
+    if policy.preserve_recover_preds {
+      let mut rii = 0
+      while rii < b.code.len {
+        match b.code[rii].op { .RecoverEnter(hlbl) => ignore(has_pred.insert(hlbl, true)), _ => unit }
+        rii = rii + 1
+      }
+    }
+    threaded_blocks.push(ir.Block(b.label, b.params, b.code, nterm))
+    bi = bi + 1
+  }
+  let live_blocks = MutList[ir.Block].new()
+  let tbs = threaded_blocks.snapshot()
+  bi = 0
+  while bi < tbs.len {
+    let b = tbs[bi]
+    match ret_trampolines.get(b.label) {
+      .Some(true) => match has_pred.get(b.label) {
+        .Some(true) => live_blocks.push(b),
+        _ => unit
+      },
+      _ => live_blocks.push(b)
+    }
+    bi = bi + 1
+  }
+
+  // 5. Reverse-order dead pure non-panicking instruction pruning.
+  let st_final = slot_tys_m.snapshot()
+  let ki_final = known_ints.snapshot()
+  let mut cur_fn = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, live_blocks.snapshot(), f.self_tail)
+  let mut pass = 0
+  while pass < 4 {
+    let u0 = uf.count_ssa_uses(cur_fn, empty_skip)
+    let dyn_u = MutMap[Int, Int].new()
+    let mut bi_u = 0
+    while bi_u < cur_fn.blocks.len {
+      let bu = cur_fn.blocks[bi_u]
+      let mut pi_u = 0
+      while pi_u < bu.params.len {
+        let pid = bu.params[pi_u].0
+        match u0.get(pid) { .Some(n) => ignore(dyn_u.insert(pid, n)), .None => unit }
+        pi_u = pi_u + 1
+      }
+      let mut ii_u = 0
+      while ii_u < bu.code.len {
+        let did = bu.code[ii_u].dst
+        match u0.get(did) { .Some(n) => ignore(dyn_u.insert(did, n)), .None => unit }
+        ii_u = ii_u + 1
+      }
+      bi_u = bi_u + 1
+    }
+    let mut removed = false
+    let next_blks = MutList[ir.Block].new()
+    bi = 0
+    while bi < cur_fn.blocks.len {
+      let b = cur_fn.blocks[bi]
+      let rev_kept = MutList[ir.Instr].new()
+      let mut ii = b.code.len - 1
+      while ii >= 0 {
+        let ins = b.code[ii]
+        let dead = match dyn_u.get(ins.dst) { .None => true, .Some(n) => n <= 0 }
+        if dead && is_pure_op(ins, st_final, ki_final) {
+          removed = true
+          let mut ai = 0
+          while ai < ins.args.len {
+            let aid = ins.args[ai]
+            let prev = match dyn_u.get(aid) { .Some(n) => n, .None => 0 }
+            ignore(dyn_u.insert(aid, prev - 1))
+            ai = ai + 1
+          }
+        } else {
+          rev_kept.push(ins)
+        }
+        ii = ii - 1
+      }
+      let kept = MutList[ir.Instr].new()
+      let mut ri = rev_kept.len - 1
+      while ri >= 0 { kept.push(rev_kept[ri]); ri = ri - 1 }
+      next_blks.push(ir.Block(b.label, b.params, kept.snapshot(), b.term))
+      bi = bi + 1
+    }
+    cur_fn = ir.Func(f.name, f.eff_params, f.params, f.ret, f.declared, f.effects, f.entry, next_blks.snapshot(), f.self_tail)
+    if !removed { break }
+    pass = pass + 1
+  }
+  cur_fn
+}
