@@ -39,13 +39,24 @@ pub record MergeLoop(and_block: Int, join_block: Int, body_blocks: List[Int],
                      q_counter: Int, q_limit: Int, q_inclusive: Bool,
                      q_lists: List[Int], dst_counter: Option[Int], dst_lists: List[Int])
 
+pub record RoBounds(
+  counter: Int,
+  limit_slot: Option[Int],
+  limit_lit: Int,
+  inclusive: Bool,
+  step: Int,
+  max_offsets: List[(Int, Int)],
+  affine_bases: List[(Int, Int)]
+)
+
 pub record LoopGuard(header: Int, body: Int, list_slots: List[Int],
                      counter: Int, limit: Int, inclusive: Bool, stride: Option[Int],
                      counter_lists: List[Int], extra_bounds: List[(Int, Int)],
                      accesses: Set[Int], safe_adds: Set[Int],
                      region_blocks: Set[Int], region_list: List[Int],
                      data_ptrs: Map[Int, String], merge: Option[MergeLoop],
-                     ro_mode: Bool, ro_lens: Map[Int, String])
+                     ro_mode: Bool, ro_lens: Map[Int, String],
+                     ro_bounds: Option[RoBounds])
 
 fn lg_add_unique(xs: MutList[Int], v: Int) -> Unit / Mut {
   let mut i = 0
@@ -322,7 +333,7 @@ fn loop_candidate(c: LoopOptCtx, plan: unbox.UnboxPlan, head: ir.Block, body: ir
                   inclusive, stride_cell, counter_lists.snapshot(), extra_bounds.snapshot(),
                   accesses.snapshot(), safe_adds.snapshot(), region, region_list,
                   Map[Int, String].build { _ => unit }, .None, false,
-                  Map[Int, String].build { _ => unit }))
+                  Map[Int, String].build { _ => unit }, .None))
 }
 
 fn lg_merge_candidate(c: LoopOptCtx, plan: unbox.UnboxPlan, blocks: Map[Int, ir.Block],
@@ -552,7 +563,7 @@ fn lg_merge_candidate(c: LoopOptCtx, plan: unbox.UnboxPlan, blocks: Map[Int, ir.
   .Some(LoopGuard(head.label, body_entry, list_slots.snapshot(), p_cnt, p_lim, p_inc,
                   .None, p_lists.snapshot(), [], accesses.snapshot(), safe_adds.snapshot(),
                   region, region_list, Map[Int, String].build { _ => unit }, .Some(ml),
-                  false, Map[Int, String].build { _ => unit }))
+                  false, Map[Int, String].build { _ => unit }, .None))
 }
 
 fn lg_is_typed_ro_list(ty: ir.IrTy) -> Bool / {} = match ty {
@@ -589,6 +600,290 @@ fn lg_ro_pure_op(c: LoopOptCtx, plan: unbox.UnboxPlan, ins: ir.Instr) -> Bool / 
   .Index => ins.args.len == 2 && unbox.slot_is_in(c.slot_types, ins.args[1], .TInt) &&
     match c.slot_types.get(ins.args[0]) { .Some(t) => lg_is_typed_ro_list(t), .None => false },
   _ => false
+}
+
+fn ro_try_prove_bounds(c: LoopOptCtx, plan: unbox.UnboxPlan, f: ir.Func,
+                       blocks: Map[Int, ir.Block], defs: MutMap[Int, Int],
+                       doms: Map[Int, Set[Int]], def_block: Map[Int, Int],
+                       head: ir.Block, rset: Set[Int], rsnap: List[Int]) -> Option[(RoBounds, Set[Int], Set[Int])] / Mut {
+  if rsnap.len < 2 || rsnap.len > 10 || head.params.len != 0 { return .None }
+  if head.code.len < 2 || head.code.len > 3 { return .None }
+  let get = head.code[0]
+  match get.op { .CellGet => unit, _ => return .None }
+  let counter = get.args[0]
+  if !plan.local_cells.contains(counter) || !lg_strictly_doms(doms, def_block, defs, head.label, counter) ||
+      !unbox.slot_is_in(c.slot_types, get.dst, .TInt) { return .None }
+  let mut lim_lit_slot = -1
+  let mut lim_lit_val = 0
+  let cmp = if head.code.len == 2 {
+    head.code[1]
+  } else {
+    match head.code[1].op {
+      .Lit(.LInt(lv)) if defs.get(head.code[1].dst) == .Some(1) => {
+        lim_lit_slot = head.code[1].dst
+        lim_lit_val = lv
+      },
+      _ => return .None
+    }
+    head.code[2]
+  }
+  let (is_rev, inclusive) = match cmp.op {
+    .Binary("<") => (false, false),
+    .Binary("<=") => (false, true),
+    .Binary(">") => (true, false),
+    .Binary(">=") => (true, true),
+    _ => return .None
+  }
+  if cmp.args.len != 2 || cmp.args[0] != get.dst { return .None }
+  let lim_arg = cmp.args[1]
+  let limit_slot: Option[Int] = if lim_arg == lim_lit_slot {
+    .None
+  } else if plan.alloc_scalar_set.contains(lim_arg) && unbox.slot_is_in(c.slot_types, lim_arg, .TInt) &&
+            lg_strictly_doms(doms, def_block, defs, head.label, lim_arg) {
+    .Some(lim_arg)
+  } else {
+    return .None
+  }
+  let body_entry = match head.term {
+    .Branch(v, y, n) if v == cmp.dst && y.args.len == 0 && n.args.len == 0 &&
+      rset.contains(y.label) && y.label != head.label && !rset.contains(n.label) => y.label,
+    _ => return .None
+  }
+  // Collect all single-def literal ints across the function (constants may live in preheader or earlier blocks).
+  let lit_ints = MutMap[Int, Int].new()
+  f.blocks.for_each(fb => fb.code.for_each(ins => match ins.op {
+    .Lit(.LInt(v)) if defs.get(ins.dst) == .Some(1) => ignore(lit_ints.insert(ins.dst, v)),
+    _ => unit
+  }))
+  let cnt_gets = MutSet[Int].new()
+  // idx_expr[dst] = (is_base_slot, slot_or_offset)
+  let idx_expr = MutMap[Int, (Bool, Int)].new()
+  // step_expr[dst] = signed_step
+  let step_expr = MutMap[Int, Int].new()
+  let accesses = MutSet[Int].new()
+  let safe_adds = MutSet[Int].new()
+  let max_off_m = MutMap[Int, Int].new()
+  let affine_bases = MutList[(Int, Int)].new()
+  let mut common_step = 0
+  let mut step_set = false
+  let mut ok = true
+  // Pass 1: collect all counter CellGets and validate single-def body blocks.
+  let mut bi = 0
+  while bi < rsnap.len && ok {
+    let bl = rsnap[bi]
+    bi = bi + 1
+    if bl != head.label {
+      match blocks.get(bl) {
+        .Some(b) if b.params.len == 0 => {
+          b.code.for_each(ins => {
+            if !ok { return unit }
+            if defs.get(ins.dst) != .Some(1) { ok = false; return unit }
+            match ins.op {
+              .CellGet => {
+                if ins.args[0] == counter && ins.ty == ir.IrTy.TInt {
+                  ignore(cnt_gets.insert(ins.dst))
+                }
+              },
+              _ => unit
+            }
+          })
+        },
+        _ => ok = false
+      }
+    }
+  }
+  // Pass 2: collect index and step expressions (independent of block iteration order).
+  bi = 0
+  while bi < rsnap.len && ok {
+    let bl = rsnap[bi]
+    bi = bi + 1
+    if bl != head.label {
+      match blocks.get(bl) {
+        .Some(b) => {
+          b.code.for_each(ins => {
+            if !ok { return unit }
+            match ins.op {
+              .Binary("+") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                let a0 = ins.args[0]
+                let a1 = ins.args[1]
+                let c0 = cnt_gets.contains(a0)
+                let c1 = cnt_gets.contains(a1)
+                if c0 && !c1 {
+                  match lit_ints.get(a1) {
+                    .Some(ov) if ov >= 0 && ov <= 1048576 => {
+                      ignore(idx_expr.insert(ins.dst, (false, ov)))
+                      if ov > 0 { ignore(step_expr.insert(ins.dst, ov)) }
+                    },
+                    _ => if plan.alloc_scalar_set.contains(a1) && unbox.slot_is_in(c.slot_types, a1, .TInt) &&
+                            lg_strictly_doms(doms, def_block, defs, head.label, a1) {
+                      ignore(idx_expr.insert(ins.dst, (true, a1)))
+                    }
+                  }
+                } else if c1 && !c0 {
+                  match lit_ints.get(a0) {
+                    .Some(ov) if ov >= 0 && ov <= 1048576 => {
+                      ignore(idx_expr.insert(ins.dst, (false, ov)))
+                      if ov > 0 { ignore(step_expr.insert(ins.dst, ov)) }
+                    },
+                    _ => if plan.alloc_scalar_set.contains(a0) && unbox.slot_is_in(c.slot_types, a0, .TInt) &&
+                            lg_strictly_doms(doms, def_block, defs, head.label, a0) {
+                      ignore(idx_expr.insert(ins.dst, (true, a0)))
+                    }
+                  }
+                }
+              },
+              .IntOp("wrapping_add") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                let a0 = ins.args[0]
+                let a1 = ins.args[1]
+                let c0 = cnt_gets.contains(a0)
+                let c1 = cnt_gets.contains(a1)
+                if c0 && !c1 {
+                  match lit_ints.get(a1) {
+                    .Some(ov) if ov > 0 && ov <= 1048576 => ignore(step_expr.insert(ins.dst, ov)),
+                    _ => unit
+                  }
+                } else if c1 && !c0 {
+                  match lit_ints.get(a0) {
+                    .Some(ov) if ov > 0 && ov <= 1048576 => ignore(step_expr.insert(ins.dst, ov)),
+                    _ => unit
+                  }
+                }
+              },
+              .Binary("-") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                if cnt_gets.contains(ins.args[0]) {
+                  match lit_ints.get(ins.args[1]) {
+                    .Some(ov) if ov > 0 && ov <= 1048576 => {
+                      ignore(step_expr.insert(ins.dst, 0 - ov))
+                    },
+                    _ => unit
+                  }
+                }
+              },
+              .IntOp("wrapping_sub") if ins.args.len == 2 && ins.ty == ir.IrTy.TInt => {
+                if cnt_gets.contains(ins.args[0]) {
+                  match lit_ints.get(ins.args[1]) {
+                    .Some(ov) if ov > 0 && ov <= 1048576 => {
+                      ignore(step_expr.insert(ins.dst, 0 - ov))
+                    },
+                    _ => unit
+                  }
+                }
+              },
+              _ => unit
+            }
+          })
+        },
+        .None => ok = false
+      }
+    }
+  }
+  // Pass 3: collect CellSet counter steps and Index accesses (independent of block iteration order).
+  bi = 0
+  while bi < rsnap.len && ok {
+    let bl = rsnap[bi]
+    bi = bi + 1
+    if bl != head.label {
+      match blocks.get(bl) {
+        .Some(b) => {
+          b.code.for_each(ins => {
+            if !ok { return unit }
+            match ins.op {
+              .CellSet => {
+                if ins.args[0] == counter {
+                  match step_expr.get(ins.args[1]) {
+                    .Some(st) if (!is_rev && st > 0) || (is_rev && st < 0) => {
+                      if !step_set { common_step = st; step_set = true }
+                      else if common_step != st { ok = false }
+                      ignore(safe_adds.insert(ins.args[1]))
+                    },
+                    _ => ok = false
+                  }
+                }
+              },
+              .Index => {
+                let r = ins.args[0]
+                let ix = ins.args[1]
+                if cnt_gets.contains(ix) {
+                  ignore(accesses.insert(ins.dst))
+                  let prev = match max_off_m.get(r) { .Some(v) => v, .None => 0 }
+                  ignore(max_off_m.insert(r, prev))
+                } else {
+                  match idx_expr.get(ix) {
+                    .Some((false, ov)) => {
+                      ignore(accesses.insert(ins.dst))
+                      ignore(safe_adds.insert(ix))
+                      let prev = match max_off_m.get(r) { .Some(v) => v, .None => 0 }
+                      if ov > prev { ignore(max_off_m.insert(r, ov)) }
+                    },
+                    .Some((true, bslot)) => {
+                      ignore(accesses.insert(ins.dst))
+                      ignore(safe_adds.insert(ix))
+                      lg_add_unique_pair(affine_bases, bslot, r)
+                    },
+                    .None => unit
+                  }
+                }
+              },
+              _ => unit
+            }
+          })
+        },
+        .None => ok = false
+      }
+    }
+  }
+  if !ok || !step_set || accesses.len == 0 { return .None }
+  // Bounded DAG check on body: acyclic, every path updates counter exactly once,
+  // and no proven Index reads counter after counter is updated on that path.
+  let mut paths = 0
+  let dfs = MutList[(Int, Int, List[Int])].new()
+  dfs.push((body_entry, 0, []))
+  let mut di = 0
+  while di < dfs.len && ok {
+    let (lbl, dc, on_path) = dfs[di]
+    di = di + 1
+    let mut seen = false
+    on_path.for_each(x => if x == lbl { seen = true })
+    if seen { ok = false; break }
+    let mut nc = dc
+    match blocks.get(lbl) {
+      .Some(b) => {
+        b.code.for_each(ins => match ins.op {
+          .Index => if accesses.contains(ins.dst) && nc > 0 { ok = false },
+          .CellSet => if ins.args[0] == counter { nc = nc + 1; if nc > 1 { ok = false } },
+          _ => unit
+        })
+        let nxt_path = MutList[Int].new()
+        on_path.for_each(x => nxt_path.push(x))
+        nxt_path.push(lbl)
+        let snap_p = nxt_path.snapshot()
+        let succs: List[Int] = match b.term {
+          .Goto(e) if e.args.len == 0 => [e.label],
+          .Branch(_, y, n) if y.args.len == 0 && n.args.len == 0 => [y.label, n.label],
+          _ => { ok = false; [] }
+        }
+        succs.for_each(s => {
+          if s == head.label {
+            paths = paths + 1
+            if paths > 16 || nc != 1 { ok = false }
+          } else if !rset.contains(s) {
+            ok = false
+          } else if dfs.len > 64 {
+            ok = false
+          } else {
+            dfs.push((s, nc, snap_p))
+          }
+        })
+      },
+      .None => ok = false
+    }
+  }
+  if !ok || paths == 0 { return .None }
+  let max_offs = MutList[(Int, Int)].new()
+  max_off_m.entries().for_each(p => max_offs.push((p.0, p.1)))
+  let rb = RoBounds(counter, limit_slot, lim_lit_val, inclusive, common_step,
+                    max_offs.snapshot(), affine_bases.snapshot())
+  .Some((rb, accesses.snapshot(), safe_adds.snapshot()))
 }
 
 fn ro_loop_candidate(c: LoopOptCtx, plan: unbox.UnboxPlan, f: ir.Func,
@@ -657,10 +952,15 @@ fn ro_loop_candidate(c: LoopOptCtx, plan: unbox.UnboxPlan, f: ir.Func,
   if !safe || list_slots.len == 0 { return .None }
   // Ensure loop doesn't have an external exit targeting back into entry with uninitialized state (already ensured by single-entry).
   ignore(f)
+  let (rb_opt, accs, sadds): (Option[RoBounds], Set[Int], Set[Int]) =
+    match ro_try_prove_bounds(c, plan, f, blocks, defs, doms, def_block, head, rset, rsnap) {
+      .Some((rb, ac, sa)) => (.Some(rb), ac, sa),
+      .None => (.None, Set[Int].build { _ => unit }, Set[Int].build { _ => unit })
+    }
   .Some(LoopGuard(head.label, head.label, list_slots.snapshot(), -1, -1, false, .None,
-                  [], [], Set[Int].build { _ => unit }, Set[Int].build { _ => unit },
+                  [], [], accs, sadds,
                   rset, rsnap, Map[Int, String].build { _ => unit }, .None,
-                  true, Map[Int, String].build { _ => unit }))
+                  true, Map[Int, String].build { _ => unit }, rb_opt))
 }
 
 pub fn loop_guards(c: LoopOptCtx, f: ir.Func, plan: unbox.UnboxPlan) -> Map[Int, LoopGuard] / Mut {
@@ -752,10 +1052,103 @@ pub fn guard_header(c: GuardEmitCtx, g: LoopGuard) -> LoopGuard / Mut {
       ignore(dps.insert(slot, "%ro.dp.${lk}"))
       ignore(rlens.insert(slot, len64))
     })
-    c.body.push("  br label %lg.head.${g.header}\n")
+    match g.ro_bounds {
+      .Some(rb) => {
+        c.body.push("  %rob.st.${k} = load i64, ptr %uc.${rb.counter}, align 8\n")
+        let bv = match rb.limit_slot {
+          .Some(ls) => {
+            c.body.push("  %rob.lm.${k} = load i64, ptr %us.${ls}, align 8\n")
+            "%rob.lm.${k}"
+          },
+          .None => "${rb.limit_lit}"
+        }
+        let mut rcond = "%rob.snn.${k}"
+        c.body.push("  %rob.snn.${k} = icmp sge i64 %rob.st.${k}, 0\n")
+        if rb.step > 0 {
+          let max_safe_lm = 9223372036854775807 - rb.step
+          let pos_cmp = if rb.inclusive { "sle" } else { "slt" }
+          c.body.push("  %rob.pos.${k} = icmp ${pos_cmp} i64 %rob.st.${k}, ${bv}\n")
+          rcond = lg_cstep(c, k, rcond, "%rob.pos.${k}", "rpp")
+          c.body.push("  %rob.nov.${k} = icmp sle i64 ${bv}, ${max_safe_lm}\n")
+          rcond = lg_cstep(c, k, rcond, "%rob.nov.${k}", "rnv")
+          let mut mi = 0
+          while mi < rb.max_offsets.len {
+            let (slot, off) = rb.max_offsets[mi]
+            let n = match rlens.get(slot) { .Some(v) => v, .None => panic("missing ro list len") }
+            if off == 0 {
+              let fcmp = if rb.inclusive { "slt" } else { "sle" }
+              c.body.push("  %rob.mf.${k}.${mi} = icmp ${fcmp} i64 ${bv}, ${n}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mf.${k}.${mi}", "rmf${mi}")
+            } else {
+              let lcmp = if rb.inclusive { "sgt" } else { "sge" }
+              let fcmp = if rb.inclusive { "slt" } else { "sle" }
+              c.body.push("  %rob.mo.${k}.${mi} = icmp ${lcmp} i64 ${n}, ${off}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mo.${k}.${mi}", "rmo${mi}")
+              c.body.push("  %rob.mr.${k}.${mi} = sub i64 ${n}, ${off}\n")
+              c.body.push("  %rob.mf.${k}.${mi} = icmp ${fcmp} i64 ${bv}, %rob.mr.${k}.${mi}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mf.${k}.${mi}", "rmf${mi}")
+            }
+            mi = mi + 1
+          }
+          let mut ai = 0
+          while ai < rb.affine_bases.len {
+            let (bslot, slot) = rb.affine_bases[ai]
+            let n = match rlens.get(slot) { .Some(v) => v, .None => panic("missing ro affine len") }
+            let fcmp = if rb.inclusive { "slt" } else { "sle" }
+            c.body.push("  %rob.ab.${k}.${ai} = load i64, ptr %us.${bslot}, align 8\n")
+            c.body.push("  %rob.abn.${k}.${ai} = icmp sge i64 %rob.ab.${k}.${ai}, 0\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abn.${k}.${ai}", "rabn${ai}")
+            c.body.push("  %rob.abl.${k}.${ai} = icmp sle i64 %rob.ab.${k}.${ai}, ${n}\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abl.${k}.${ai}", "rabl${ai}")
+            c.body.push("  %rob.abr.${k}.${ai} = sub i64 ${n}, %rob.ab.${k}.${ai}\n")
+            c.body.push("  %rob.abf.${k}.${ai} = icmp ${fcmp} i64 ${bv}, %rob.abr.${k}.${ai}\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abf.${k}.${ai}", "rabf${ai}")
+            ai = ai + 1
+          }
+        } else {
+          let pos_cmp = if rb.inclusive { "sge" } else { "sgt" }
+          c.body.push("  %rob.bnn.${k} = icmp sge i64 ${bv}, 0\n")
+          rcond = lg_cstep(c, k, rcond, "%rob.bnn.${k}", "rbn")
+          c.body.push("  %rob.pos.${k} = icmp ${pos_cmp} i64 %rob.st.${k}, ${bv}\n")
+          rcond = lg_cstep(c, k, rcond, "%rob.pos.${k}", "rpp")
+          let mut mi = 0
+          while mi < rb.max_offsets.len {
+            let (slot, off) = rb.max_offsets[mi]
+            let n = match rlens.get(slot) { .Some(v) => v, .None => panic("missing ro list len") }
+            if off == 0 {
+              c.body.push("  %rob.mf.${k}.${mi} = icmp slt i64 %rob.st.${k}, ${n}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mf.${k}.${mi}", "rmf${mi}")
+            } else {
+              c.body.push("  %rob.mo.${k}.${mi} = icmp sgt i64 ${n}, ${off}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mo.${k}.${mi}", "rmo${mi}")
+              c.body.push("  %rob.mr.${k}.${mi} = sub i64 ${n}, ${off}\n")
+              c.body.push("  %rob.mf.${k}.${mi} = icmp slt i64 %rob.st.${k}, %rob.mr.${k}.${mi}\n")
+              rcond = lg_cstep(c, k, rcond, "%rob.mf.${k}.${mi}", "rmf${mi}")
+            }
+            mi = mi + 1
+          }
+          let mut ai = 0
+          while ai < rb.affine_bases.len {
+            let (bslot, slot) = rb.affine_bases[ai]
+            let n = match rlens.get(slot) { .Some(v) => v, .None => panic("missing ro affine len") }
+            c.body.push("  %rob.ab.${k}.${ai} = load i64, ptr %us.${bslot}, align 8\n")
+            c.body.push("  %rob.abn.${k}.${ai} = icmp sge i64 %rob.ab.${k}.${ai}, 0\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abn.${k}.${ai}", "rabn${ai}")
+            c.body.push("  %rob.abl.${k}.${ai} = icmp slt i64 %rob.ab.${k}.${ai}, ${n}\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abl.${k}.${ai}", "rabl${ai}")
+            c.body.push("  %rob.abr.${k}.${ai} = sub i64 ${n}, %rob.ab.${k}.${ai}\n")
+            c.body.push("  %rob.abf.${k}.${ai} = icmp slt i64 %rob.st.${k}, %rob.abr.${k}.${ai}\n")
+            rcond = lg_cstep(c, k, rcond, "%rob.abf.${k}.${ai}", "rabf${ai}")
+            ai = ai + 1
+          }
+        }
+        c.body.push("  br i1 ${rcond}, label %lg.head.${g.header}, label %lg.checked.${g.header}\n")
+      },
+      .None => c.body.push("  br label %lg.head.${g.header}\n")
+    }
     return LoopGuard(g.header, g.body, g.list_slots, g.counter, g.limit, g.inclusive, g.stride,
                      g.counter_lists, g.extra_bounds, g.accesses, g.safe_adds, g.region_blocks,
-                     g.region_list, dps.snapshot(), g.merge, true, rlens.snapshot())
+                     g.region_list, dps.snapshot(), g.merge, true, rlens.snapshot(), g.ro_bounds)
   }
   let lens = MutMap[Int, String].new()
   let lps = MutMap[Int, String].new()
@@ -873,5 +1266,5 @@ pub fn guard_header(c: GuardEmitCtx, g: LoopGuard) -> LoopGuard / Mut {
   c.body.push("  br label %lg.head.${g.header}\n")
   LoopGuard(g.header, g.body, g.list_slots, g.counter, g.limit, g.inclusive, g.stride,
             g.counter_lists, g.extra_bounds, g.accesses, g.safe_adds, g.region_blocks,
-            g.region_list, dps.snapshot(), g.merge, false, Map[Int, String].build { _ => unit })
+            g.region_list, dps.snapshot(), g.merge, false, Map[Int, String].build { _ => unit }, .None)
 }
