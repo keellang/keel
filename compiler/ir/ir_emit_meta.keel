@@ -1,0 +1,241 @@
+package keel_compiler version "1.4.0"
+module ir.ir_emit_meta
+
+import module support.diag
+import module ir.ir
+import module ir.ir_validate as validator
+
+// Read-only post-validation emission metadata (Tier B).
+// Recognizes sealed FV-4 checked-abs-diff diamonds without adding any IR opcode:
+//   head_bb: cond = Binary(cmp_op, x, y); Branch(cond, then_bb(), else_bb())
+//   then_bb: d_t = Binary("-", lhs, rhs); Goto(join_bb(..., d_t, ...))
+//   else_bb: d_e = Binary("-", rhs, lhs); Goto(join_bb(..., d_e, ...))
+//   join_bb(..., diff: Int, ...): exact 2 predecessors (then_bb, else_bb)
+// where cmp_op in {">", ">=", "<", "<="}, lhs/rhs follow exact comparison polarity
+// so that `cond == true => lhs >= rhs` (then computes `lhs - rhs`) and
+// `cond == false => rhs >= lhs` (else computes `rhs - lhs`).
+
+pub record CheckedAbsDiffDiamond(
+  head_bb: Int,
+  then_bb: Int,
+  else_bb: Int,
+  join_bb: Int,
+  cond_slot: Int,
+  cmp_op: String,
+  lhs_slot: Int,
+  rhs_slot: Int,
+  then_dst: Int,
+  else_dst: Int,
+  span_then: diag.Span,
+  span_else: diag.Span,
+  join_diff_param: Int,
+  join_diff_idx: Int,
+  then_edge_args: List[Int],
+  else_edge_args: List[Int]
+)
+
+pub record FuncEmitMeta(
+  fem_diamonds: Map[Int, CheckedAbsDiffDiamond],
+  fem_absorbed_blocks: Set[Int]
+)
+
+pub record ProgramEmitMeta(
+  pem_funcs: Map[String, FuncEmitMeta]
+)
+
+pub fn empty_func_meta() -> FuncEmitMeta / {} =
+  FuncEmitMeta(Map[Int, CheckedAbsDiffDiamond].build { _ => unit }, Set[Int].build { _ => unit })
+
+fn is_abs_diff_cmp(op: String) -> Bool / {} =
+  op == ">" || op == ">=" || op == "<" || op == "<="
+
+fn is_select_scalar(t: ir.IrTy) -> Bool / {} =
+  t == ir.IrTy.TInt || t == ir.IrTy.TFloat || t == ir.IrTy.TBool || t == ir.IrTy.TRune
+
+fn bump(m: MutMap[Int, Int], k: Int) -> Unit / Mut {
+  let n = match m.get(k) { .Some(v) => v + 1, .None => 1 }
+  ignore(m.insert(k, n))
+}
+
+fn has_count(m: MutMap[Int, Int], k: Int, want: Int) -> Bool / {} = match m.get(k) {
+  .Some(v) => v == want,
+  .None => want == 0
+}
+
+fn is_ty_int(types: MutMap[Int, ir.IrTy], id: Int) -> Bool / {} = match types.get(id) {
+  .Some(.TInt) => true,
+  _ => false
+}
+
+fn record_edge_uses(e: ir.Edge, uses: MutMap[Int, Int]) -> Unit / Mut {
+  e.args.for_each(a => bump(uses, a))
+}
+
+pub fn analyze_func(f: ir.Func) -> FuncEmitMeta / Mut {
+  let blocks = MutMap[Int, ir.Block].new()
+  let types = MutMap[Int, ir.IrTy].new()
+  let def_instr = MutMap[Int, ir.Instr].new()
+  let def_count = MutMap[Int, Int].new()
+  let in_edges = MutMap[Int, Int].new()
+  let handlers = MutSet[Int].new()
+  let uses = MutMap[Int, Int].new()
+
+  f.blocks.for_each(b => {
+    ignore(blocks.insert(b.label, b))
+    b.params.for_each(p => {
+      ignore(types.insert(p.0, p.1))
+      bump(def_count, p.0)
+    })
+    b.code.for_each(ins => {
+      ignore(types.insert(ins.dst, ins.ty))
+      ignore(def_instr.insert(ins.dst, ins))
+      bump(def_count, ins.dst)
+      ins.args.for_each(a => bump(uses, a))
+      match ins.op {
+        .RecoverEnter(h) => {
+          ignore(handlers.insert(h))
+          bump(in_edges, h)
+        },
+        _ => unit
+      }
+    })
+    match b.term {
+      .Goto(e) => {
+        bump(in_edges, e.label)
+        record_edge_uses(e, uses)
+      },
+      .Branch(c, y, n) => {
+        bump(uses, c)
+        bump(in_edges, y.label)
+        bump(in_edges, n.label)
+        record_edge_uses(y, uses)
+        record_edge_uses(n, uses)
+      },
+      .SwitchTag(v, cs, fb) => {
+        bump(uses, v)
+        cs.for_each(p => {
+          bump(in_edges, p.1.label)
+          record_edge_uses(p.1, uses)
+        })
+        bump(in_edges, fb.label)
+        record_edge_uses(fb, uses)
+      },
+      .Return(v) => bump(uses, v),
+      .TailSelf(xs) => {
+        bump(in_edges, f.entry)
+        xs.for_each(a => bump(uses, a))
+      },
+      .Unreachable => unit
+    }
+  })
+
+  let diamonds = MutMap[Int, CheckedAbsDiffDiamond].new()
+  let absorbed = MutSet[Int].new()
+
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let head = f.blocks[bi]
+    bi = bi + 1
+    let (cond_slot, then_lbl, else_lbl) = match head.term {
+      .Branch(c, y, n) if y.args.len == 0 && n.args.len == 0 => (c, y.label, n.label),
+      _ => continue
+    }
+    if then_lbl == else_lbl || then_lbl == head.label || else_lbl == head.label ||
+       then_lbl == f.entry || else_lbl == f.entry ||
+       handlers.contains(then_lbl) || handlers.contains(else_lbl) ||
+       absorbed.contains(head.label) || absorbed.contains(then_lbl) || absorbed.contains(else_lbl) {
+      continue
+    }
+    if !has_count(in_edges, then_lbl, 1) || !has_count(in_edges, else_lbl, 1) { continue }
+    if !has_count(def_count, cond_slot, 1) { continue }
+    let cmp_ins = match def_instr.get(cond_slot) { .Some(i) => i, .None => continue }
+    let cmp_op = match cmp_ins.op {
+      .Binary(op) if is_abs_diff_cmp(op) && cmp_ins.ty == ir.IrTy.TBool && cmp_ins.args.len == 2 => op,
+      _ => continue
+    }
+    let cmp_a = cmp_ins.args[0]
+    let cmp_b = cmp_ins.args[1]
+    if cmp_a == cmp_b ||
+       !is_ty_int(types, cmp_a) || !is_ty_int(types, cmp_b) ||
+       !has_count(def_count, cmp_a, 1) || !has_count(def_count, cmp_b, 1) {
+      continue
+    }
+    let (lhs_slot, rhs_slot) = if cmp_op == ">" || cmp_op == ">=" {
+      (cmp_a, cmp_b)
+    } else {
+      (cmp_b, cmp_a)
+    }
+    let then_b = match blocks.get(then_lbl) { .Some(b) => b, .None => continue }
+    let else_b = match blocks.get(else_lbl) { .Some(b) => b, .None => continue }
+    if then_b.params.len != 0 || else_b.params.len != 0 ||
+       then_b.code.len != 1 || else_b.code.len != 1 {
+      continue
+    }
+    let t_ins = then_b.code[0]
+    let e_ins = else_b.code[0]
+    if t_ins.op != ir.Opcode.Binary("-") || t_ins.ty != ir.IrTy.TInt || t_ins.args.len != 2 ||
+       t_ins.args[0] != lhs_slot || t_ins.args[1] != rhs_slot ||
+       e_ins.op != ir.Opcode.Binary("-") || e_ins.ty != ir.IrTy.TInt || e_ins.args.len != 2 ||
+       e_ins.args[0] != rhs_slot || e_ins.args[1] != lhs_slot {
+      continue
+    }
+    if !has_count(uses, t_ins.dst, 1) || !has_count(uses, e_ins.dst, 1) ||
+       !has_count(def_count, t_ins.dst, 1) || !has_count(def_count, e_ins.dst, 1) {
+      continue
+    }
+    let (jt, je) = match (then_b.term, else_b.term) {
+      (.Goto(a), .Goto(b)) if a.label == b.label => (a, b),
+      _ => continue
+    }
+    let join_lbl = jt.label
+    if join_lbl == f.entry || join_lbl == head.label || join_lbl == then_lbl ||
+       join_lbl == else_lbl || handlers.contains(join_lbl) ||
+       !has_count(in_edges, join_lbl, 2) {
+      continue
+    }
+    let join_b = match blocks.get(join_lbl) { .Some(b) => b, .None => continue }
+    if join_b.params.len == 0 || jt.args.len != join_b.params.len || je.args.len != join_b.params.len {
+      continue
+    }
+    let mut diff_idx = -1
+    let mut params_ok = true
+    let mut pi = 0
+    while pi < join_b.params.len && params_ok {
+      let at = jt.args[pi]
+      let ae = je.args[pi]
+      let pty = join_b.params[pi].1
+      if at == t_ins.dst && ae == e_ins.dst && pty == ir.IrTy.TInt && diff_idx < 0 {
+        diff_idx = pi
+      } else if at == t_ins.dst || at == e_ins.dst || ae == t_ins.dst || ae == e_ins.dst {
+        params_ok = false
+      } else if at != ae && !is_select_scalar(pty) {
+        params_ok = false
+      }
+      pi = pi + 1
+    }
+    if !params_ok || diff_idx < 0 { continue }
+    ignore(diamonds.insert(head.label, CheckedAbsDiffDiamond(
+      head.label, then_lbl, else_lbl, join_lbl, cond_slot, cmp_op,
+      lhs_slot, rhs_slot, t_ins.dst, e_ins.dst, t_ins.at, e_ins.at,
+      join_b.params[diff_idx].0, diff_idx, jt.args, je.args
+    )))
+    ignore(absorbed.insert(then_lbl))
+    ignore(absorbed.insert(else_lbl))
+  }
+
+  let dm = Map[Int, CheckedAbsDiffDiamond].build { out =>
+    diamonds.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+  }
+  FuncEmitMeta(dm, absorbed.snapshot())
+}
+
+pub fn analyze_program(v: validator.Verified) -> ProgramEmitMeta / Mut {
+  let p = validator.program(v)
+  let fm = Map[String, FuncEmitMeta].build { out =>
+    p.functions.for_each(f => {
+      let m = analyze_func(f)
+      if m.fem_diamonds.len > 0 { ignore(out.insert(f.name, m)) }
+    })
+  }
+  ProgramEmitMeta(fm)
+}

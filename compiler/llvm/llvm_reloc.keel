@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module llvm.llvm_reloc
 
 import module ir.ir
+import module ir.ir_codec as codec
 import module ir.ir_link as link
 import module ir.ir_validate as validator
 import module llvm.llvm_abi as abi
@@ -12,6 +13,7 @@ import module llvm.llvm_unbox as unbox
 import module llvm.llvm_reuse as reuse
 import module llvm.llvm_const_tbl as ctbl
 import module llvm.llvm_fast_mut as fmut
+import module llvm.llvm_fast_dispatch as fdisp
 import module support.blake256
 import module support.diag
 
@@ -142,7 +144,7 @@ fn unit_ctfe_sig(funcs: List[ir.Func], ctfe: Set[String], const_lits: Map[String
       }))
     }
   })
-  let base = "unbox-ssa-v3+inline-containers-v1+inline-fields-v1+frame-variant-mut-unbox-v1+inline-push-v1+selfrec-fastcc-v1+wave3-sync-call-v1+fastcc-alloc-peephole-v1+simd-unbox-v1+abi-v2+wave4-ticks-local-mutlist-gc-retry-v1+wave5-consttbl-densesel-u64le-kstr-fastmut-v3"
+  let base = "unbox-ssa-v3+inline-containers-v1+inline-fields-v1+frame-variant-mut-unbox-v1+inline-push-v1+selfrec-fastcc-v1+wave3-sync-call-v1+fastcc-alloc-peephole-v1+simd-unbox-v1+abi-v2+wave4-ticks-local-mutlist-gc-retry-v1+wave5-consttbl-densesel-u64le-kstr-fastmut-v3+w74-fast-dispatch-v2"
   let with_ctfe = if hits.len == 0 { base } else { "${base}:ctfe:${blake256.hash_string(hits.join("\u{0000}"))}" }
   let with_cl = if c_hits.len == 0 { with_ctfe } else { "${with_ctfe}:cl:${blake256.hash_string(c_hits.snapshot().join("\u{0000}"))}" }
   let tbl_sig = ctbl.const_table_sig_for_funcs(funcs, ctfe, const_tbls)
@@ -226,6 +228,8 @@ pub fn prepare_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> UnitText / {IO, Mut} 
     }
     fi = fi + 1
   }
+  if p.lsp_tbaa { fdisp.emit_ii_i_thunks(code, u.lu_funcs, fast_fns, p.lsp_ctfe, p.lsp_debug) }
+  let fast_defers = fdisp.plan_fast_defers(u.lu_funcs, !p.lsp_tbaa || p.lsp_debug)
   let mut any_reuse = false
   let mut i = 0
   while i < u.lu_funcs.len {
@@ -235,7 +239,7 @@ pub fn prepare_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> UnitText / {IO, Mut} 
     }
     let resolver = emit.UnitResolver(vis, step, u.lu_reloc_sym, slots, spans)
     let rplan = if p.lsp_opt_reuse { reuse.analyze_func(p.lsp_schemas, f) } else { reuse.empty_plan() }
-    let (_, used_r) = emit.emit_func_with_opt(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, eff_const_lits, rplan, skinds, eff_fields, p.lsp_tbaa)
+    let (_, used_r) = emit.emit_func_with_opt(code, cfg, m, i, f, dbg, .Some(resolver), p.lsp_ctfe.contains(f.name), fast_fns, fast_mut_fns, unbox_callees, eff_const_lits, rplan, skinds, eff_fields, fast_defers, p.lsp_tbaa, p.lsp_tbaa)
     if used_r { any_reuse = true }
     i = i + 1
   }
@@ -257,6 +261,7 @@ pub fn prepare_lazy_unit(p: LazySplitPlan, u: LazyUnit) -> UnitText / {IO, Mut} 
   }
   let out = MutList[String].new()
   abi.emit_header_with_options(out, cfg, unit_needs_scalar_intrinsics(u.lu_funcs), any_reuse)
+  if p.lsp_tbaa { fdisp.emit_decls(out) }
   out.push("@${u.lu_reloc_sym} = external ${vis} constant [${entries.len + 1} x i32], align 4\n\n")
   let globals = MutList[String].new()
   let used_cids = ctbl.used_const_table_ids(u.lu_funcs, p.lsp_ctfe, eff_const_tbls)
@@ -381,4 +386,25 @@ pub fn plan(debug: Bool, lib_prefix: Option[String], linked: link.Linked) -> Res
   let lp = plan_lazy(debug, lib_prefix, linked)?
   let units = lp.lsp_units.map(u => UnitPlan(u.lu_owner, u.lu_owner_key, u.lu_reloc_sym, emit_lazy_unit(lp, u), u.lu_fn_count))
   .Ok(SplitPlan(units, lp.lsp_glue_ll))
+}
+
+pub fn hash_unit_ir(funcs: List[ir.Func]) -> String / {} {
+  let frag = codec.Fragment([], [], funcs, .None)
+  match codec.encode("unit-ir-v1", "", frag) {
+    .Ok(raw) => blake256.hash_bytes(raw),
+    .Err(e) => panic("hash_unit_ir encode failed: ${e}")
+  }
+}
+
+pub fn unit_filename(index: Int) -> String / {} {
+  let tag = if index < 10 { "000${index}" }
+            else if index < 100 { "00${index}" }
+            else if index < 1000 { "0${index}" }
+            else { "${index}" }
+  "unit_${tag}.ll"
+}
+
+pub fn manifest_line(filename: String, owner_key: String, fn_count: Int, text: String) -> String / {} {
+  let raw = text.bytes()
+  "${filename}\t${raw.len}\tblake256:${blake256.hash_bytes(raw)}\t${fn_count}\t${owner_key}"
 }

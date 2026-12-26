@@ -1,0 +1,667 @@
+package keel_compiler version "1.4.0"
+module wasm.wasm_unbox_check
+
+import module ir.ir
+import module wasm.wasm_unbox_ops as uops
+import module wasm.wasm_unbox_simd as usimd
+import module wasm.wasm_unbox_enum as uenum
+import module wasm.wasm_unbox_buf as ubuf
+import module wasm.wasm_w5_opt as w5
+
+// Eligibility, escape, and deopt analyses for WASM Layer B native unboxing.
+
+pub fn abs_param_kind(tag: Int) -> Int / {} = match tag {
+  1 => 1,
+  2 => w5.kind_str,
+  3 => 2,
+  4 => 3,
+  5 => 4,
+  6 => 12,
+  7 => 13,
+  8 => uenum.kind_enum,
+  9 => ubuf.kind_class_obj,
+  10 => ubuf.kind_scoped_bytes,
+  _ => 0
+}
+
+pub fn abs_ret_kind(tag: Int) -> Int / {} = match tag {
+  1 => w5.kind_str,
+  2 => 18,
+  3 => uenum.kind_enum,
+  _ => 0
+}
+
+pub fn prepare_inline_leaf(f: ir.Func, const_lits: Map[String, ir.Literal]) -> Option[ir.Func] / Mut =
+  uops.prepare_inline_leaf(w5.collapse_pure_diamonds(f), const_lits)
+
+pub fn optimize_candidate_ir(
+  f: ir.Func,
+  fi: Int,
+  fn_ids: Map[String, Int],
+  inline_funcs: Map[Int, ir.Func],
+  const_lits: Map[String, ir.Literal]
+) -> ir.Func / Mut =
+  uops.optimize_func_for_unbox(w5.devirt_bytes_builders(f, fn_ids), fi, fn_ids, inline_funcs, const_lits)
+
+fn is_scalar_ir_ty(t: ir.IrTy) -> Bool / {} = uops.is_scalar_ir_ty(t)
+
+// Maps dst -> (is_f64, needs_boxed_desc) for local MutList[Int|Float] created by CollectionNew.
+pub fn analyze_local_mut_lists(
+  f: ir.Func,
+  fn_ids: Map[String, Int],
+  cand_set: Map[Int, Bool],
+  pks_codes: Map[Int, List[Int]]
+) -> Map[Int, (Bool, Bool)] / Mut {
+  let cand = MutMap[Int, Bool].new()
+  let escaped = MutMap[Int, Bool].new()
+  let boxed = MutMap[Int, Bool].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CollectionNew => match ins.ty {
+          .TMutList(.TInt) => ignore(cand.insert(ins.dst, false)),
+          .TMutList(.TFloat) => ignore(cand.insert(ins.dst, true)),
+          _ => unit
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      match ins.op {
+        .CallDirect(cname) => {
+          let empty_pks: List[Int] = []
+          let callee_ok = match fn_ids.get(cname) {
+            .Some(tid) => match cand_set.get(tid) { .Some(true) => tid, _ => -1 },
+            .None => -1
+          }
+          let cpks = if callee_ok >= 0 {
+            match pks_codes.get(callee_ok) { .Some(xs) => xs, .None => empty_pks }
+          } else { empty_pks }
+          let mut ai = 0
+          while ai < ins.args.len {
+            let a = ins.args[ai]
+            match cand.get(a) {
+              .Some(is_f) => {
+                let ok_param = if callee_ok >= 0 && ai < cpks.len {
+                  match cpks[ai] {
+                    12 => !is_f,
+                    13 => is_f,
+                    _ => false
+                  }
+                } else { false }
+                if ok_param {
+                  ignore(boxed.insert(a, true))
+                } else {
+                  ignore(escaped.insert(a, true))
+                }
+              },
+              .None => unit
+            }
+            ai = ai + 1
+          }
+        },
+        _ => {
+          let ok_first = match ins.op {
+            .Index => true,
+            .FieldGet(m) => m == "len",
+            .CollectionOp(m) => m == "push" || m == "set" || m == "pop" || m == "len",
+            _ => false
+          }
+          let mut ai = 0
+          while ai < ins.args.len {
+            let a = ins.args[ai]
+            if !(ok_first && ai == 0) {
+              match cand.get(a) { .Some(_) => ignore(escaped.insert(a, true)), .None => unit }
+            }
+            ai = ai + 1
+          }
+        }
+      }
+      ii = ii + 1
+    }
+    let mark_e: fn(List[Int]) -> Unit / Mut = xs => {
+      let mut k = 0
+      while k < xs.len {
+        match cand.get(xs[k]) { .Some(_) => ignore(escaped.insert(xs[k], true)), .None => unit }
+        k = k + 1
+      }
+    }
+    match b.term {
+      .Goto(e) => mark_e(e.args),
+      .Branch(c, y, n) => { mark_e([c]); mark_e(y.args); mark_e(n.args) },
+      .SwitchTag(v, cs, fb) => {
+        mark_e([v])
+        let mut ci = 0
+        while ci < cs.len { mark_e(cs[ci].1.args); ci = ci + 1 }
+        mark_e(fb.args)
+      },
+      .Return(v) => mark_e([v]),
+      .TailSelf(xs) => mark_e(xs),
+      .Unreachable => unit
+    }
+    bi = bi + 1
+  }
+  let out = MutMap[Int, (Bool, Bool)].new()
+  bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let dst = b.code[ii].dst
+      match cand.get(dst) {
+        .Some(is_f64) => match escaped.get(dst) {
+          .None => {
+            let need_b = match boxed.get(dst) { .Some(true) => true, _ => false }
+            ignore(out.insert(dst, (is_f64, need_b)))
+          },
+          .Some(_) => unit
+        },
+        .None => unit
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+
+fn find_block_idx(f: ir.Func, label: Int) -> Int / {} {
+  let mut i = 0
+  while i < f.blocks.len {
+    if f.blocks[i].label == label { return i }
+    i = i + 1
+  }
+  0
+}
+
+fn is_mut_list_kind(k: Int) -> Bool / {} =
+  k == 6 || k == 7 || k == 12 || k == 13
+
+fn is_len_kind(k: Int) -> Bool / {} =
+  (k >= 1 && k <= 10 && k != 5) || k == 12 || k == 13
+
+
+pub fn check_func_body(
+  f: ir.Func,
+  fid: Int,
+  pks: List[Int],
+  rk_kind: Int,
+  fn_ids: Map[String, Int],
+  cand_set: Map[Int, Bool],
+  pks_map: Map[Int, List[Int]],
+  rks_map: Map[Int, Int],
+  mux_funcs: Map[Int, uops.MuxPlan],
+  const_lits: Map[String, ir.Literal],
+  s1d: Map[String, uops.Static1D],
+  s2d: Map[String, uops.Static2D],
+  flat_enums: Map[String, uenum.EnumLayout]
+) -> Bool / Mut {
+  let slot_tys = uops.collect_slot_tys(f)
+  let promo_cells = uops.non_escaping_scalar_cells(f)
+  let local_ml = analyze_local_mut_lists(f, fn_ids, cand_set, pks_map)
+  let dead_strs = uops.panic_only_strings(f)
+
+  // Abstract representation kind for each SSA id:
+  // 0=scalar, 1=bytes, 2=list_i64, 3=list_f64, 4=list_class, 5=class_elem,
+  // 6=local_ml_i64, 7=local_ml_f64, 8=static_1d, 9=static_2d, 10=static_row,
+  // 11=dead_str, 12=boxed_ml_i64, 13=boxed_ml_f64, 16=opt_i64, 17=opt_f64, 18=tuple_jj
+  let kinds = MutMap[Int, Int].new()
+  let entry_idx = find_block_idx(f, f.entry)
+  let entry_params = f.blocks[entry_idx].params
+  let mut pi = 0
+  while pi < entry_params.len {
+    let ssa = entry_params[pi].0
+    let k = pks[pi]
+    ignore(kinds.insert(ssa, k))
+    pi = pi + 1
+  }
+  let mut bi = 0
+  while bi < f.blocks.len {
+    if bi != entry_idx {
+      let ps = f.blocks[bi].params
+      let mut k = 0
+      while k < ps.len {
+        let (ssa, ty) = ps[k]
+        if is_scalar_ir_ty(ty) || ty == ir.IrTy.TUnit {
+          ignore(kinds.insert(ssa, 0))
+        } else if ty == ir.IrTy.TI64x2 || ty == ir.IrTy.TU8x16 {
+          ignore(kinds.insert(ssa, usimd.kind_i64x2))
+        } else if ty == ir.IrTy.TF64x2 {
+          ignore(kinds.insert(ssa, usimd.kind_f64x2))
+        } else {
+          match uenum.enum_owner_of(ty, flat_enums) {
+            .Some(_) => ignore(kinds.insert(ssa, uenum.kind_enum)),
+            .None => return false
+          }
+        }
+        k = k + 1
+      }
+    }
+    bi = bi + 1
+  }
+
+  // Multi-pass kind propagation for arbitrary topological block ordering (non-entry block params are all kind 0).
+  let mut pass = 0
+  while pass < 2 {
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut ii = 0
+      while ii < b.code.len {
+        let ins = b.code[ii]
+        match ins.op {
+          .Lit(lit) => match lit {
+            .LUnit => ignore(kinds.insert(ins.dst, 0)),
+            .LBool(_) => ignore(kinds.insert(ins.dst, 0)),
+            .LInt(_) => ignore(kinds.insert(ins.dst, 0)),
+            .LFloat(_) => ignore(kinds.insert(ins.dst, 0)),
+            .LRune(_) => ignore(kinds.insert(ins.dst, 0)),
+            .LString(_) => match dead_strs.get(ins.dst) {
+              .Some(true) => ignore(kinds.insert(ins.dst, 11)),
+              _ => return false
+            },
+            _ => return false
+          },
+          .ConstGet(name) => match const_lits.get(name) {
+            .Some(_) => ignore(kinds.insert(ins.dst, 0)),
+            .None => match s1d.get(name) {
+              .Some(_) => ignore(kinds.insert(ins.dst, 8)),
+              .None => match s2d.get(name) {
+                .Some(_) => ignore(kinds.insert(ins.dst, 9)),
+                .None => return false
+              }
+            }
+          },
+          .Unary(op) => {
+            let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            let ok = match at {
+              .TInt => op == "-" || op == "~",
+              .TFloat => op == "-",
+              .TBool => op == "!",
+              _ => false
+            }
+            if !ok { return false }
+            ignore(kinds.insert(ins.dst, 0))
+          },
+          .Binary(op) => {
+            let lt = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            let ok = match lt {
+              .TInt => op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+                op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" ||
+                op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=",
+              .TFloat => op == "+" || op == "-" || op == "*" || op == "/" ||
+                op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=",
+              .TBool => op == "==" || op == "!=" || op == "&&" || op == "||",
+              .TRune => op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=",
+              .TI64x2 => op == "==" || op == "!=",
+              .TF64x2 => op == "==" || op == "!=",
+              _ => false
+            }
+            if !ok { return false }
+            ignore(kinds.insert(ins.dst, 0))
+          },
+          .IntOp(op) => {
+            let ok = op == "wrapping_add" || op == "wrapping_sub" || op == "wrapping_mul" ||
+              op == "wrapping_neg" || op == "wrapping_shl" || op == "wrapping_shr" ||
+              op == "wrapping_ushr" || op == "to_float" || op == "to_bits" || op == "from_bits" ||
+              op == "__rotr64" || op == "__rotl64" || op == "__select"
+            if !ok { return false }
+            ignore(kinds.insert(ins.dst, 0))
+          },
+          .CollectionNew => match local_ml.get(ins.dst) {
+            .Some((false, false)) => ignore(kinds.insert(ins.dst, 6)),
+            .Some((true, false)) => ignore(kinds.insert(ins.dst, 7)),
+            .Some((false, true)) => ignore(kinds.insert(ins.dst, 12)),
+            .Some((true, true)) => ignore(kinds.insert(ins.dst, 13)),
+            .None => return false
+          },
+          .Index => {
+            let ity = match slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+            if ity != ir.IrTy.TInt { return false }
+            match kinds.get(ins.args[0]) {
+              .Some(1) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(2) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(3) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(4) => ignore(kinds.insert(ins.dst, 5)),
+              .Some(6) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(7) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(8) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(9) => ignore(kinds.insert(ins.dst, 10)),
+              .Some(10) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(12) => ignore(kinds.insert(ins.dst, 0)),
+              .Some(13) => ignore(kinds.insert(ins.dst, 0)),
+              .None if pass == 0 => unit,
+              _ => return false
+            }
+          },
+          .BuilderNew if ins.args.len == 0 && ins.ty == ir.IrTy.TScopedMut(.TBytes) =>
+            ignore(kinds.insert(ins.dst, ubuf.kind_scoped_bytes)),
+          .BuilderFreeze if ins.args.len == 1 => match kinds.get(ins.args[0]) {
+            .Some(k) if k == ubuf.kind_scoped_bytes => ignore(kinds.insert(ins.dst, 1)),
+            .None if pass == 0 => unit,
+            _ => return false
+          },
+          .BuilderOp(op) => match kinds.get(ins.args[0]) {
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 =>
+              ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "len" && ins.args.len == 1 =>
+              ignore(kinds.insert(ins.dst, 0)),
+            .None if pass == 0 => unit,
+            _ => return false
+          },
+          .CollectionOp(op) => {
+            match kinds.get(ins.args[0]) {
+              .Some(k) if op == "len" && ins.args.len == 1 && (is_len_kind(k) || k == ubuf.kind_scoped_bytes) =>
+                ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 =>
+                ignore(kinds.insert(ins.dst, 0)),
+              .Some(1) if op == "byte_at" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if is_mut_list_kind(k) && ((op == "push" && ins.args.len == 2) || (op == "set" && ins.args.len == 3)) =>
+                ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if (k == 6 || k == 12) && op == "pop" && ins.args.len == 1 =>
+                ignore(kinds.insert(ins.dst, 16)),
+              .Some(k) if (k == 7 || k == 13) && op == "pop" && ins.args.len == 1 =>
+                ignore(kinds.insert(ins.dst, 17)),
+              .None if pass == 0 => unit,
+              _ => return false
+            }
+          },
+          .StringOp(op) => match kinds.get(ins.args[0]) {
+            .Some(1) if op == "byte_at" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(1) if op == "__bytes_at_off" && ins.args.len == 3 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(1) if op == "__bytes_u64_le" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(1) if op == "to_string" && ins.args.len == 1 => ignore(kinds.insert(ins.dst, w5.kind_ok_str)),
+            .Some(k) if k == w5.kind_str && op == "byte_len" && ins.args.len == 1 => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == w5.kind_str && op == "bytes" && ins.args.len == 1 => ignore(kinds.insert(ins.dst, 1)),
+            .Some(k) if k == ubuf.kind_scoped_bytes && op == "push_byte" && ins.args.len == 2 => ignore(kinds.insert(ins.dst, 0)),
+            .None if pass == 0 => unit,
+            _ => return false
+          },
+          .FieldGet(name) => match kinds.get(ins.args[0]) {
+            .Some(5) => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_class_obj =>
+              ignore(kinds.insert(ins.dst, if ins.ty == ir.IrTy.TBytes { 1 } else { 0 })),
+            .Some(k) if name == "len" && (is_len_kind(k) || k == ubuf.kind_scoped_bytes) => ignore(kinds.insert(ins.dst, 0)),
+            .None if pass == 0 => unit,
+            _ => return false
+          },
+          .FieldSet(_) => match kinds.get(ins.args[0]) {
+            .Some(5) => ignore(kinds.insert(ins.dst, 0)),
+            .Some(k) if k == ubuf.kind_class_obj => {
+              let vt = match slot_tys.get(ins.args[1]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              if vt == ir.IrTy.TInt || vt == ir.IrTy.TFloat || vt == ir.IrTy.TBool { ignore(kinds.insert(ins.dst, 0)) }
+              else { return false }
+            },
+            .None if pass == 0 => unit,
+            _ => return false
+          },
+          .Variant(nm, tg) => match flat_enums.get(nm) {
+            .Some(el) => match el.case_tys.get(tg) {
+              .Some(ftys) if ftys.len == ins.args.len => {
+                if pass == 1 {
+                  let mut ai = 0
+                  while ai < ftys.len {
+                    let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
+                    let want = if ftys[ai] == ir.IrTy.TString { w5.kind_str }
+                      else if ftys[ai] == ir.IrTy.TBytes { 1 }
+                      else { match uenum.enum_owner_of(ftys[ai], flat_enums) { .Some(_) => uenum.kind_enum, .None => 0 } }
+                    if ak != want { return false }
+                    ai = ai + 1
+                  }
+                }
+                ignore(kinds.insert(ins.dst, uenum.kind_enum))
+              },
+              _ => return false
+            },
+            .None => return false
+          },
+          .TagIs(tg) => {
+            if ins.args.len != 1 || ins.ty != ir.IrTy.TBool { return false }
+            match kinds.get(ins.args[0]) {
+              .Some(k) if (k == 16 || k == 17) && (tg == "Some" || tg == "None") => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == w5.kind_ok_str && (tg == "Ok" || tg == "Err") => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == uenum.kind_enum => {
+                let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+                match uenum.enum_owner_of(at, flat_enums) {
+                  .Some(nm) => match flat_enums.get(nm) {
+                    .Some(el) => match el.tag_idx.get(tg) { .Some(_) => ignore(kinds.insert(ins.dst, 0)), .None => return false },
+                    .None => return false
+                  },
+                  .None => return false
+                }
+              },
+              .None if pass == 0 => unit,
+              _ => return false
+            }
+          },
+          .Payload(idx) => {
+            if ins.args.len != 1 { return false }
+            match kinds.get(ins.args[0]) {
+              .Some(16) if idx == 0 && ins.ty == ir.IrTy.TInt => ignore(kinds.insert(ins.dst, 0)),
+              .Some(17) if idx == 0 && ins.ty == ir.IrTy.TFloat => ignore(kinds.insert(ins.dst, 0)),
+              .Some(k) if k == w5.kind_ok_str && idx == 0 && ins.ty == ir.IrTy.TString => ignore(kinds.insert(ins.dst, w5.kind_str)),
+              .Some(k) if k == uenum.kind_enum => {
+                if is_scalar_ir_ty(ins.ty) || ins.ty == ir.IrTy.TUnit { ignore(kinds.insert(ins.dst, 0)) }
+                else if ins.ty == ir.IrTy.TString { ignore(kinds.insert(ins.dst, w5.kind_str)) }
+                else if ins.ty == ir.IrTy.TBytes { ignore(kinds.insert(ins.dst, 1)) }
+                else {
+                  match uenum.enum_owner_of(ins.ty, flat_enums) {
+                    .Some(_) => ignore(kinds.insert(ins.dst, uenum.kind_enum)),
+                    .None => return false
+                  }
+                }
+              },
+              .None if pass == 0 => unit,
+              _ => return false
+            }
+          },
+          .TupleMake => {
+            if ins.args.len != 2 { return false }
+            match ins.ty {
+              .TTuple(ts) if ts.len == 2 && ts[0] == ir.IrTy.TInt && ts[1] == ir.IrTy.TInt => {
+                if pass == 1 {
+                  let k0 = match kinds.get(ins.args[0]) { .Some(v) => v, .None => -1 }
+                  let k1 = match kinds.get(ins.args[1]) { .Some(v) => v, .None => -1 }
+                  if k0 != 0 || k1 != 0 { return false }
+                }
+                ignore(kinds.insert(ins.dst, 18))
+              },
+              _ => return false
+            }
+          },
+          .TupleGet(idx) => {
+            if (idx != 0 && idx != 1) || ins.args.len != 1 || ins.ty != ir.IrTy.TInt { return false }
+            match kinds.get(ins.args[0]) {
+              .Some(18) => ignore(kinds.insert(ins.dst, 0)),
+              .None if pass == 0 => unit,
+              _ => return false
+            }
+          },
+          .CellNew => match promo_cells.get(ins.dst) {
+            .Some(.TI64x2) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TU8x16) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TF64x2) => ignore(kinds.insert(ins.dst, usimd.kind_f64x2)),
+            .Some(_) => ignore(kinds.insert(ins.dst, 0)),
+            .None => return false
+          },
+          .CellGet => match promo_cells.get(ins.args[0]) {
+            .Some(.TI64x2) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TU8x16) => ignore(kinds.insert(ins.dst, usimd.kind_i64x2)),
+            .Some(.TF64x2) => ignore(kinds.insert(ins.dst, usimd.kind_f64x2)),
+            .Some(_) => ignore(kinds.insert(ins.dst, 0)),
+            .None => return false
+          },
+          .CellSet => match promo_cells.get(ins.args[0]) {
+            .Some(_) => ignore(kinds.insert(ins.dst, 0)),
+            .None => return false
+          },
+          .SimdOp(sop) => {
+            let aks = ins.args.map(a => match kinds.get(a) { .Some(v) => v, .None => -1 })
+            match usimd.check_simd_op(sop, aks, pass) {
+              .Some(dk) => ignore(kinds.insert(ins.dst, dk)),
+              .None => return false
+            }
+          },
+          .Panic => ignore(kinds.insert(ins.dst, 0)),
+          .CallDirect(name) => {
+            match fn_ids.get(name) {
+              .Some(tid) => {
+                let is_mux = if ins.ty == ir.IrTy.TInt && tid != fid {
+                  match mux_funcs.get(tid) { .Some(_) => true, .None => false }
+                } else { false }
+                if is_mux {
+                  if pass == 1 {
+                    let mut ai = 0
+                    while ai < ins.args.len {
+                      let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
+                      if ak != 0 { return false }
+                      ai = ai + 1
+                    }
+                  }
+                  ignore(kinds.insert(ins.dst, 0))
+                } else {
+                  match cand_set.get(tid) {
+                    .Some(true) => {
+                      let empty_cpks: List[Int] = []
+                      let cpks = match pks_map.get(tid) { .Some(xs) => xs, .None => empty_cpks }
+                      if cpks.len != ins.args.len { return false }
+                      if pass == 1 {
+                        let mut ai = 0
+                        while ai < ins.args.len {
+                          let ak = match kinds.get(ins.args[ai]) { .Some(v) => v, .None => -1 }
+                          let param_ok = ak == cpks[ai]
+                          if !param_ok { return false }
+                          ai = ai + 1
+                        }
+                      }
+                      let dst_k = match rks_map.get(tid) { .Some(k) => k, .None => 0 }
+                      ignore(kinds.insert(ins.dst, dst_k))
+                    },
+                    _ => return false
+                  }
+                }
+              },
+              .None => return false
+            }
+          },
+          _ => return false
+        }
+        ii = ii + 1
+      }
+      if pass == 1 {
+        match b.term {
+          .Goto(_) => unit,
+          .Branch(c, _, _) => {
+            let ck = match kinds.get(c) { .Some(v) => v, .None => -1 }
+            if ck != 0 { return false }
+          },
+          .Return(v) => {
+            let vk = match kinds.get(v) { .Some(k) => k, .None => -1 }
+            let want_k = rk_kind
+            if vk != want_k { return false }
+          },
+          .TailSelf(xs) => {
+            if xs.len != entry_params.len { return false }
+            let mut ti = 0
+            while ti < xs.len {
+              let xk = match kinds.get(xs[ti]) { .Some(k) => k, .None => -1 }
+              let pk = match kinds.get(entry_params[ti].0) { .Some(k) => k, .None => -2 }
+              if xk != pk { return false }
+              ti = ti + 1
+            }
+          },
+          .Unreachable => unit,
+          .SwitchTag(v, cs, _) => {
+            let vk = match kinds.get(v) { .Some(k) => k, .None => -1 }
+            if vk == 16 || vk == 17 {
+              let mut ci = 0
+              while ci < cs.len {
+                let tg = cs[ci].0
+                if tg != "Some" && tg != "None" { return false }
+                ci = ci + 1
+              }
+            } else if vk == w5.kind_ok_str {
+              let mut ci = 0
+              while ci < cs.len { if cs[ci].0 != "Ok" && cs[ci].0 != "Err" { return false }; ci = ci + 1 }
+            } else if vk == uenum.kind_enum {
+              let vt = match slot_tys.get(v) { .Some(t) => t, .None => ir.IrTy.TUnit }
+              match uenum.enum_owner_of(vt, flat_enums) {
+                .Some(nm) => match flat_enums.get(nm) {
+                  .Some(el) => {
+                    let mut ci = 0
+                    while ci < cs.len {
+                      match el.tag_idx.get(cs[ci].0) { .Some(_) => unit, .None => return false }
+                      ci = ci + 1
+                    }
+                  },
+                  .None => return false
+                },
+                .None => return false
+              }
+            } else { return false }
+          }
+        }
+      }
+      bi = bi + 1
+    }
+    pass = pass + 1
+  }
+  true
+}
+
+
+pub fn func_own_can_deopt(f: ir.Func, is_leaf: Bool) -> Bool / Mut {
+  if !is_leaf { return true }
+  let slot_tys = uops.collect_slot_tys(f)
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      let may = match ins.op {
+        .Unary(op) => {
+          let at = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+          at == ir.IrTy.TInt && op == "-"
+        },
+        .Binary(op) => {
+          let lt = match slot_tys.get(ins.args[0]) { .Some(t) => t, .None => ir.IrTy.TUnit }
+          lt == ir.IrTy.TInt && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<<" || op == ">>" || op == ">>>")
+        },
+        .CollectionNew => true,
+        .Index => true,
+        .CollectionOp(op) => op == "byte_at" || op == "push" || op == "set" || op == "push_byte",
+        .BuilderNew => true,
+        .BuilderFreeze => true,
+        .BuilderOp(_) => true,
+        .StringOp(_) => true,
+        .SimdOp(sop) => usimd.simd_op_can_deopt(sop),
+        .Variant(_, _) => true,
+        .Panic => true,
+        .CallDirect(_) => true,
+        _ => false
+      }
+      if may { return true }
+      ii = ii + 1
+    }
+    match b.term {
+      .Unreachable => return true,
+      _ => unit
+    }
+    bi = bi + 1
+  }
+  false
+}

@@ -473,4 +473,70 @@ Inductive gc_step : gc_state -> gc_state -> Prop :=
 | GcStepMajor s :
     gc_step s (major_gc s).
 
+(* -------------------------------------------------------------------------- *)
+(* Wave 6.5 Extensions: Leaf Pretenuring & Large-Block Freelist Pool          *)
+(* (Models `runtime/native/keel_gc.c` without modifying `keel_gc_core.{h,c}`) *)
+(* -------------------------------------------------------------------------- *)
+
+Definition is_leaf_fields (fields : list gc_val) : Prop :=
+  Forall (fun v => val_loc v = None) fields.
+
+(* Direct old-gen allocation for large scalar-only leaf objects
+   (`KEEL_OBJ_BYTE_BUF`, `KEEL_OBJ_STRING`, `KEEL_OBJ_RAW_BUF`,
+    `KEEL_OBJ_I64_ARRAY`, `KEEL_OBJ_F64_ARRAY`): zero pointer fields,
+   `KEEL_GC_OLD = true`, disjoint from nursery and prior old live graph. *)
+Definition alloc_old_leaf_step (s : gc_state) (l : loc) (kind : nat)
+    (fields : list gc_val) (s' : gc_state) : Prop :=
+  l ∉ dom s.(gc_nursery) ∪ dom s.(gc_old) ∧
+  is_leaf_fields fields ∧
+  let obj := mkGcObj kind true false false None fields in
+  let frames' :=
+    match s.(gc_frames) with
+    | [] => [[GVObj l]]
+    | fr :: rest => (GVObj l :: fr) :: rest
+    end in
+  s' = mkGcState s.(gc_nursery) (<[l := obj]> s.(gc_old)) s.(gc_remset) frames' s.(gc_poisoned).
+
+Definition KEEL_POISON_BYTE : nat := 222%nat. (* 0xDE *)
+
+Record pool_block : Type := mkPoolBlock {
+  pb_loc   : loc;
+  pb_size  : nat;
+  pb_kind  : nat;
+  pb_flags : nat;
+}.
+
+Definition pool_total_bytes (pool : list pool_block) : nat :=
+  fold_right (fun pb acc => pb.(pb_size) + acc) 0%nat pool.
+
+Definition pool_block_wf (s : gc_state) (pb : pool_block) : Prop :=
+  pb.(pb_kind) = KEEL_POISON_BYTE ∧
+  pb.(pb_flags) = KEEL_POISON_BYTE ∧
+  (pb.(pb_size) > 0)%nat ∧
+  (pb.(pb_size) mod 8 = 0)%nat ∧
+  pb.(pb_loc) ∉ dom s.(gc_nursery) ∪ dom s.(gc_old).
+
+Definition large_pool_wf (s : gc_state) (pool : list pool_block) : Prop :=
+  NoDup (map pb_loc pool) ∧
+  Forall (pool_block_wf s) pool.
+
+Definition pool_push_swept (l : loc) (sz : nat) (pool : list pool_block) : list pool_block :=
+  mkPoolBlock l sz KEEL_POISON_BYTE KEEL_POISON_BYTE :: pool.
+
+Fixpoint pool_alloc_exact (req_sz : nat) (pool : list pool_block)
+    : option pool_block * list pool_block :=
+  match pool with
+  | [] => (None, [])
+  | pb :: rest =>
+      if decide (pb.(pb_size) = req_sz) then (Some pb, rest)
+      else
+        let '(res, rest') := pool_alloc_exact req_sz rest in
+        (res, pb :: rest')
+  end.
+
+Definition pool_trim (keep : nat) (pool : list pool_block) : list pool_block :=
+  firstn keep pool.
+
+Definition pool_drain (_ : list pool_block) : list pool_block := [].
+
 End KeelGcModel.

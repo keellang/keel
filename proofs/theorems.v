@@ -8,7 +8,7 @@ From KeelProofs.fv1 Require Export soundness.
 From KeelProofs.fv2 Require Export csl_soundness.
 From KeelProofs.fv3a Require Export gc_soundness.
 From KeelProofs.fv3b Require Export gc_refinement.
-From KeelProofs.fv4 Require Export ir_validate_soundness.
+From KeelProofs.fv4 Require Export ir_validate_soundness backend_guards_soundness.
 From KeelProofs.cabi_check Require Export verif_cabi_check verif_cabi_module.
 
 (* M1 — Iris sanity & 4-part C11 GC blocker spike (VST 3.2beta + CompCert 3.17) *)
@@ -37,12 +37,17 @@ Definition m3_fv3a_major_gc_soundness := fv3a_major_gc_soundness.
 Definition m3_fv3a_gc_lifecycle_soundness := fv3a_gc_lifecycle_soundness.
 Definition m3_fv3a_iris_gc_trace_soundness := @fv3a_iris_gc_trace_soundness.
 Definition v2_fv3a_scalar_only_array_gc_sound := fv3a_scalar_only_array_gc_sound.
+Definition w71_fv3a_leaf_pretenuring_sound := fv3a_leaf_pretenuring_sound.
+Definition w71_fv3a_large_block_pool_sound := fv3a_large_block_pool_sound.
 
-(* M3 — FV-4: Rocq Ir_validate Soundness & FV-3a Root-Map / Write-Barrier Bridge *)
+(* M3 + Wave 7.1 — FV-4: Rocq Ir_validate Soundness, Auto-Transient Non-Escape & Backend Guards *)
 Definition m3_fv4_ssa_typing_sound := fv4_ssa_typing_sound.
 Definition m3_fv4_inv019_inv036_sound := fv4_inv019_inv036_sound.
 Definition m3_fv4_root_map_and_barrier_sound := fv4_root_map_and_barrier_sound.
 Definition v09a_fv4_closure_sound := fv4_v09a_closure_sound.
+Definition w71_fv4_auto_transient_mutlist_non_escape_sound := fv4_auto_transient_mutlist_non_escape_sound.
+Definition w71_loop_guard_v2_bounds_and_nsw_sound := fv4_loop_guard_v2_bounds_and_nsw_sound.
+Definition w71_push_byte_batch_or_guard_sound := fv4_push_byte_batch_or_guard_sound.
 
 (* M4 — FV-2: Iris 4.5.0 Concurrent Separation Logic (CSL) Soundness *)
 Definition m4_fv2_atomic_mutex_race_freedom := fv2_atomic_mutex_race_freedom.
