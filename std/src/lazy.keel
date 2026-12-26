@@ -1,0 +1,407 @@
+package std version "1.4.0"
+module lazy
+
+// Deferred memoized computation (Lazy[T]) and pure immutable lazy streams (Seq[T]).
+
+// ============================================================================
+// Lazy[T]: single-evaluation memoized thunk
+// ============================================================================
+
+pub class Lazy[T](mut computed: Bool, mut cached: Option[T], thunk: fn() -> T / Mut) {
+  pub fn force(self) -> T / Mut {
+    if self.computed {
+      match self.cached {
+        .Some(v) => return v,
+        .None => unit
+      }
+    }
+    let th = self.thunk
+    let v = th()
+    self.cached = .Some(v)
+    self.computed = true
+    v
+  }
+
+  pub fn is_evaluated(self) -> Bool / {} = self.computed
+
+  pub fn peek(self) -> Option[T] / {} =
+    if self.computed { self.cached } else { .None }
+
+  pub fn map[U](self, f: fn(T) -> U / Mut) -> Lazy[U] / {} {
+    let src = self
+    Lazy[U](false, .None, () => f(src.force()))
+  }
+
+  pub fn flat_map[U](self, f: fn(T) -> Lazy[U] / Mut) -> Lazy[U] / {} {
+    let src = self
+    Lazy[U](false, .None, () => f(src.force()).force())
+  }
+}
+
+pub fn lazy_of[T](thunk: fn() -> T / Mut) -> Lazy[T] / {} =
+  Lazy[T](false, .None, thunk)
+
+pub fn lazy_value[T](v: T) -> Lazy[T] / {} =
+  Lazy[T](true, .Some(v), () => v)
+
+// ============================================================================
+// Seq[T]: pure (/ {}) immutable lazy stream
+// ============================================================================
+
+pub enum SeqStep[T] {
+  Done,
+  Yield(head: T, tail: fn() -> SeqStep[T] / {})
+}
+
+fn empty_step[T]() -> SeqStep[T] / {} = SeqStep.Done
+
+fn list_step[T](xs: List[T], idx: Int) -> SeqStep[T] / {} {
+  if idx >= xs.len {
+    return SeqStep.Done
+  }
+  let v = xs[idx]
+  SeqStep.Yield(v, () => list_step[T](xs, idx + 1))
+}
+
+fn range_step(cur: Int, stop: Int) -> SeqStep[Int] / {} {
+  if cur >= stop {
+    return SeqStep.Done
+  }
+  SeqStep.Yield(cur, () => range_step(cur + 1, stop))
+}
+
+fn from_step(cur: Int) -> SeqStep[Int] / {} =
+  SeqStep.Yield(cur, () => from_step(cur + 1))
+
+fn repeat_step[T](x: T) -> SeqStep[T] / {} =
+  SeqStep.Yield(x, () => repeat_step[T](x))
+
+fn iterate_step[T](cur: T, step: fn(T) -> T / {}) -> SeqStep[T] / {} =
+  SeqStep.Yield(cur, () => iterate_step[T](step(cur), step))
+
+fn unfold_step[S, T](state: S, step: fn(S) -> Option[(T, S)] / {}) -> SeqStep[T] / {} =
+  match step(state) {
+    .None => SeqStep.Done,
+    .Some(pair) => SeqStep.Yield(pair.0, () => unfold_step[S, T](pair.1, step))
+  }
+
+fn map_step[T, U](src: fn() -> SeqStep[T] / {}, f: fn(T) -> U / {}) -> SeqStep[U] / {} =
+  match src() {
+    .Done => SeqStep.Done,
+    .Yield(h, t) => SeqStep.Yield(f(h), () => map_step[T, U](t, f))
+  }
+
+fn filter_step[T](src: fn() -> SeqStep[T] / {}, pred: fn(T) -> Bool / {}) -> SeqStep[T] / {} {
+  let mut cur = src
+  loop {
+    match cur() {
+      .Done => return SeqStep.Done,
+      .Yield(h, t) => {
+        if pred(h) {
+          return SeqStep.Yield(h, () => filter_step[T](t, pred))
+        }
+        cur = t
+      }
+    }
+  }
+}
+
+fn flat_map_step[T, U](
+  outer: fn() -> SeqStep[T] / {},
+  inner: fn() -> SeqStep[U] / {},
+  f: fn(T) -> Seq[U] / {}
+) -> SeqStep[U] / {} {
+  let mut cur_outer = outer
+  let mut cur_inner = inner
+  loop {
+    match cur_inner() {
+      .Yield(u, rest_inner) => {
+        let next_outer = cur_outer
+        return SeqStep.Yield(u, () => flat_map_step[T, U](next_outer, rest_inner, f))
+      },
+      .Done => match cur_outer() {
+        .Done => return SeqStep.Done,
+        .Yield(t, rest_outer) => {
+          cur_outer = rest_outer
+          cur_inner = f(t).next
+        }
+      }
+    }
+  }
+}
+
+fn take_step[T](src: fn() -> SeqStep[T] / {}, rem: Int) -> SeqStep[T] / {} {
+  if rem <= 0 {
+    return SeqStep.Done
+  }
+  match src() {
+    .Done => SeqStep.Done,
+    .Yield(h, t) => SeqStep.Yield(h, () => take_step[T](t, rem - 1))
+  }
+}
+
+fn take_while_step[T](src: fn() -> SeqStep[T] / {}, pred: fn(T) -> Bool / {}) -> SeqStep[T] / {} =
+  match src() {
+    .Done => SeqStep.Done,
+    .Yield(h, t) => {
+      if pred(h) {
+        SeqStep.Yield(h, () => take_while_step[T](t, pred))
+      } else {
+        SeqStep.Done
+      }
+    }
+  }
+
+fn drop_step[T](src: fn() -> SeqStep[T] / {}, n: Int) -> SeqStep[T] / {} {
+  let mut cur = src
+  let mut rem = n
+  while rem > 0 {
+    match cur() {
+      .Done => return SeqStep.Done,
+      .Yield(_, t) => {
+        cur = t
+        rem = rem - 1
+      }
+    }
+  }
+  cur()
+}
+
+fn drop_while_step[T](src: fn() -> SeqStep[T] / {}, pred: fn(T) -> Bool / {}) -> SeqStep[T] / {} {
+  let mut cur = src
+  loop {
+    match cur() {
+      .Done => return SeqStep.Done,
+      .Yield(h, t) => {
+        if !pred(h) {
+          return SeqStep.Yield(h, t)
+        }
+        cur = t
+      }
+    }
+  }
+}
+
+fn zip_step[T, U](left: fn() -> SeqStep[T] / {}, right: fn() -> SeqStep[U] / {}) -> SeqStep[(T, U)] / {} =
+  match left() {
+    .Done => SeqStep.Done,
+    .Yield(a, ta) => match right() {
+      .Done => SeqStep.Done,
+      .Yield(b, tb) => SeqStep.Yield((a, b), () => zip_step[T, U](ta, tb))
+    }
+  }
+
+fn enumerate_step[T](src: fn() -> SeqStep[T] / {}, idx: Int) -> SeqStep[(Int, T)] / {} =
+  match src() {
+    .Done => SeqStep.Done,
+    .Yield(h, t) => SeqStep.Yield((idx, h), () => enumerate_step[T](t, idx + 1))
+  }
+
+fn chain_step[T](first: fn() -> SeqStep[T] / {}, second: fn() -> SeqStep[T] / {}) -> SeqStep[T] / {} =
+  match first() {
+    .Done => second(),
+    .Yield(h, t) => SeqStep.Yield(h, () => chain_step[T](t, second))
+  }
+
+pub record Seq[T](next: fn() -> SeqStep[T] / {}) {
+  // --- Lazy transformations (pure / {}) ---
+
+  pub fn map[U](self, f: fn(T) -> U / {}) -> Seq[U] / {} {
+    let src = self.next
+    Seq[U](() => map_step[T, U](src, f))
+  }
+
+  pub fn filter(self, pred: fn(T) -> Bool / {}) -> Seq[T] / {} {
+    let src = self.next
+    Seq[T](() => filter_step[T](src, pred))
+  }
+
+  pub fn flat_map[U](self, f: fn(T) -> Seq[U] / {}) -> Seq[U] / {} {
+    let src = self.next
+    Seq[U](() => flat_map_step[T, U](src, () => empty_step[U](), f))
+  }
+
+  pub fn take(self, n: Int) -> Seq[T] / {} {
+    let src = self.next
+    Seq[T](() => take_step[T](src, n))
+  }
+
+  pub fn take_while(self, pred: fn(T) -> Bool / {}) -> Seq[T] / {} {
+    let src = self.next
+    Seq[T](() => take_while_step[T](src, pred))
+  }
+
+  pub fn drop(self, n: Int) -> Seq[T] / {} {
+    let src = self.next
+    Seq[T](() => drop_step[T](src, n))
+  }
+
+  pub fn drop_while(self, pred: fn(T) -> Bool / {}) -> Seq[T] / {} {
+    let src = self.next
+    Seq[T](() => drop_while_step[T](src, pred))
+  }
+
+  pub fn zip[U](self, other: Seq[U]) -> Seq[(T, U)] / {} {
+    let a = self.next
+    let b = other.next
+    Seq[(T, U)](() => zip_step[T, U](a, b))
+  }
+
+  pub fn enumerate(self) -> Seq[(Int, T)] / {} {
+    let src = self.next
+    Seq[(Int, T)](() => enumerate_step[T](src, 0))
+  }
+
+  pub fn chain(self, other: Seq[T]) -> Seq[T] / {} {
+    let a = self.next
+    let b = other.next
+    Seq[T](() => chain_step[T](a, b))
+  }
+
+  // --- Strict consumers ---
+
+  pub fn to_list(self) -> List[T] / {} = List[T].build { out =>
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => break,
+        .Yield(h, t) => {
+          out.push(h)
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn fold[Acc](self, init: Acc, f: scoped fn(Acc, T) -> Acc / {}) -> Acc / {} {
+    let mut acc = init
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return acc,
+        .Yield(h, t) => {
+          acc = f(acc, h)
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn find(self, pred: scoped fn(T) -> Bool / {}) -> Option[T] / {} {
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return .None,
+        .Yield(h, t) => {
+          if pred(h) { return .Some(h) }
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn any(self, pred: scoped fn(T) -> Bool / {}) -> Bool / {} {
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return false,
+        .Yield(h, t) => {
+          if pred(h) { return true }
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn all(self, pred: scoped fn(T) -> Bool / {}) -> Bool / {} {
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return true,
+        .Yield(h, t) => {
+          if !pred(h) { return false }
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn count(self) -> Int / {} {
+    let mut n = 0
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return n,
+        .Yield(_, t) => {
+          n = n + 1
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn head(self) -> Option[T] / {} {
+    let src = self.next
+    match src() {
+      .Done => .None,
+      .Yield(h, _) => .Some(h)
+    }
+  }
+
+  pub fn nth(self, index: Int) -> Option[T] / {} {
+    if index < 0 { return .None }
+    let mut i = 0
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return .None,
+        .Yield(h, t) => {
+          if i == index { return .Some(h) }
+          i = i + 1
+          cur = t
+        }
+      }
+    }
+  }
+
+  pub fn for_each[e: Effect](self, f: fn(T) -> Unit / e) -> Unit / e {
+    let mut cur = self.next
+    loop {
+      match cur() {
+        .Done => return unit,
+        .Yield(h, t) => {
+          f(h)
+          cur = t
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Seq Constructors (pure / {})
+// ============================================================================
+
+pub fn seq_empty[T]() -> Seq[T] / {} =
+  Seq[T](() => empty_step[T]())
+
+pub fn seq_singleton[T](x: T) -> Seq[T] / {} =
+  Seq[T](() => SeqStep.Yield(x, () => empty_step[T]()))
+
+pub fn seq_of_list[T](xs: List[T]) -> Seq[T] / {} =
+  Seq[T](() => list_step[T](xs, 0))
+
+pub fn seq_range(start: Int, stop: Int) -> Seq[Int] / {} =
+  Seq[Int](() => range_step(start, stop))
+
+pub fn seq_from(start: Int) -> Seq[Int] / {} =
+  Seq[Int](() => from_step(start))
+
+pub fn seq_repeat[T](x: T) -> Seq[T] / {} =
+  Seq[T](() => repeat_step[T](x))
+
+pub fn seq_iterate[T](seed: T, step: fn(T) -> T / {}) -> Seq[T] / {} =
+  Seq[T](() => iterate_step[T](seed, step))
+
+pub fn seq_unfold[S, T](seed: S, step: fn(S) -> Option[(T, S)] / {}) -> Seq[T] / {} =
+  Seq[T](() => unfold_step[S, T](seed, step))
