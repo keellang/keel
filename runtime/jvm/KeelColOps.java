@@ -139,6 +139,16 @@ final class KeelColOps {
         return bytes;
     }
     static long fnvHashString(long h, String s) {
+        int n = s.length();
+        long acc = KeelValOps.fnvWord(KeelValOps.fnvByte(h, 0x53), (long) n);
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x80) return fnvHashStringUtf8(h, s);
+            acc = KeelValOps.fnvByte(acc, c);
+        }
+        return acc;
+    }
+    private static long fnvHashStringUtf8(long h, String s) {
         int ulen = utf8ByteLen(s);
         if (ulen < 0) {
             byte[] bs = KeelIo.encodeUtf8(s);

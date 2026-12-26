@@ -255,26 +255,27 @@ final class KeelValOps {
         if (key instanceof KeelRt.KSet) return tableHash(rt, spanId, depth, h, ((KeelRt.KSet) key).table, false);
         throw new IllegalStateException("value has no inherent Hashable");
     }
-    static int tableLookupI64(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv) {
-        int[] tab = t.buckets;
-        if (tab == null) {
-            int n = t.count;
-            if (n == 0) return -1;
-            long[] hashes = t.hashes;
-            long[] keyI64 = t.keyI64;
-            Object[] keys = t.keys;
-            for (int cur = 0; cur < n; cur++) {
-                if (hashes[cur] == h) {
-                    Object ek = keys[cur];
-                    if (ek == KeelRt.UNBOXED_I64) {
-                        if (keyI64[cur] == kv) return cur;
-                    } else if (compareValue(rt, spanId, depth, true, ek, Long.valueOf(kv))) {
-                        return cur;
-                    }
+    private static int tableLookupI64Small(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv) {
+        int n = t.count;
+        if (n == 0) return -1;
+        long[] hashes = t.hashes;
+        long[] keyI64 = t.keyI64;
+        Object[] keys = t.keys;
+        for (int cur = 0; cur < n; cur++) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == KeelRt.UNBOXED_I64) {
+                    if (keyI64[cur] == kv) return cur;
+                } else if (compareValue(rt, spanId, depth, true, ek, Long.valueOf(kv))) {
+                    return cur;
                 }
             }
-            return -1;
         }
+        return -1;
+    }
+    static int tableLookupI64(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv) {
+        int[] tab = t.buckets;
+        if (tab == null) return tableLookupI64Small(rt, spanId, depth, t, h, kv);
         long[] hashes = t.hashes;
         long[] keyI64 = t.keyI64;
         Object[] keys = t.keys;
@@ -291,34 +292,35 @@ final class KeelValOps {
         }
         return -1;
     }
-    static int tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
-        if (key instanceof Long) return tableLookupI64(rt, spanId, depth, t, h, ((Long) key).longValue());
-        int[] tab = t.buckets;
-        if (tab == null) {
-            int n = t.count;
-            if (n == 0) return -1;
-            long[] hashes = t.hashes;
-            Object[] keys = t.keys;
-            if (key instanceof String) {
-                String sk = (String) key;
-                for (int cur = 0; cur < n; cur++) {
-                    if (hashes[cur] == h) {
-                        Object ek = keys[cur];
-                        if (ek == sk || (ek instanceof String && sk.equals(ek))) return cur;
-                    }
-                }
-                return -1;
-            }
-            long[] keyI64 = t.keyI64;
+    private static int tableLookupSmall(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+        int n = t.count;
+        if (n == 0) return -1;
+        long[] hashes = t.hashes;
+        Object[] keys = t.keys;
+        if (key instanceof String) {
+            String sk = (String) key;
             for (int cur = 0; cur < n; cur++) {
                 if (hashes[cur] == h) {
                     Object ek = keys[cur];
-                    Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(keyI64[cur]) : ek;
-                    if (compareValue(rt, spanId, depth, true, kObj, key)) return cur;
+                    if (ek == sk || (ek instanceof String && sk.equals(ek))) return cur;
                 }
             }
             return -1;
         }
+        long[] keyI64 = t.keyI64;
+        for (int cur = 0; cur < n; cur++) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(keyI64[cur]) : ek;
+                if (compareValue(rt, spanId, depth, true, kObj, key)) return cur;
+            }
+        }
+        return -1;
+    }
+    static int tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+        if (key instanceof Long) return tableLookupI64(rt, spanId, depth, t, h, ((Long) key).longValue());
+        int[] tab = t.buckets;
+        if (tab == null) return tableLookupSmall(rt, spanId, depth, t, h, key);
         long[] hashes = t.hashes;
         Object[] keys = t.keys;
         int[] nexts = t.bucketNext;
