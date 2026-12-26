@@ -124,6 +124,11 @@ pub fn default_runtime_dir() -> Result[String, String] / IO {
 pub fn collect_runtime_c_files(runtime_dir: String) -> Result[List[String], String] / IO =
   runtime_sources(runtime_dir, false)
 
+// Native executables omit keel_cabi.c (ModeLib-only C ABI entrypoints) while
+// keeping keel_cabi_check.c (used by keel_ops.c UTF-8 validation).
+pub fn runtime_sources_for_exe(runtime_dir: String) -> Result[List[String], String] / IO =
+  runtime_sources(runtime_dir, true)
+
 fn runtime_sources(dir: String, wasi: Bool) -> Result[List[String], String] / IO {
   match io.realpath(dir) {
     .Ok(path) => match io.metadata(path) {
@@ -393,19 +398,67 @@ fn staging_dir(output: String, prefix: String) -> Result[String, String] / IO {
   temp_dir(if dir == output { "." } else { dir }, prefix)
 }
 
-pub fn create_static_archive_atomic(target_os: TargetOs, output: String,
-                                    obj_files: List[String]) -> Result[Unit, String] / IO {
-  let win = target_os == TargetOs.OsWindowsMsvc || target_os == TargetOs.OsWindowsGnu
-  let names = if win { ["llvm-ar", "ar", "lib"] } else { ["ar", "llvm-ar"] }
-  let ar = find_tool(names, "archiver not found in PATH (expected ar or llvm-ar)")?
+fn is_msvc_lib_tool(ar_tool: String) -> Bool / {} {
+  let base = ascii(basename(ar_tool), false)
+  base == "lib" || base == "lib.exe"
+}
+
+fn archiver_candidates(win: Bool) -> List[String] / {} =
+  if win { ["llvm-ar", "ar", "lib"] } else { ["ar", "llvm-ar"] }
+
+// Probe sibling llvm-ar next to clang_bin before falling back to PATH.
+// Returns (archiver_path, is_msvc_lib).
+pub fn find_archiver_for_clang(clang_bin: String) -> Result[(String, Bool), String] / IO {
+  let win = windows()
+  let resolved = if parent(clang_bin, win) == clang_bin {
+    match find_in_path(clang_bin) { .Some(p) => p, .None => clang_bin }
+  } else {
+    clang_bin
+  }
+  let clang_dir = parent(resolved, win)
+  if clang_dir != resolved {
+    if win {
+      let exe_sib = "${clang_dir}/llvm-ar.exe"
+      if is_file(exe_sib) { return .Ok((exe_sib, false)) }
+    }
+    let sib = "${clang_dir}/llvm-ar"
+    if is_file(sib) { return .Ok((sib, false)) }
+  }
+  let ar = find_tool(archiver_candidates(win), "archiver not found in PATH (expected ar or llvm-ar)")?
+  .Ok((ar, is_msvc_lib_tool(ar)))
+}
+
+fn create_static_archive_atomic_with_ar(target_os: TargetOs, ar: String, output: String,
+                                        obj_files: List[String]) -> Result[Unit, String] / IO {
   let dir = staging_dir(output, ".keel-ar-")?
   defer { remove_tree(dir) }
   let tmp = "${dir}/archive.tmp"
   let (tool, args) = archive_plan(target_os, ar, file_arg(tmp), obj_files.map(file_arg))
   checked_tool(tool, args, "${tool} failed creating static archive")?
   match io.rename(tmp, output) {
-    .Ok(_) => .Ok(unit), .Err(e) => .Err("failed replacing static archive ${output}: ${e}")
+    .Ok(_) => .Ok(unit),
+    .Err(e) => .Err("failed replacing static archive ${output}: ${e}")
   }
+}
+
+pub fn create_static_archive_atomic(target_os: TargetOs, output: String,
+                                    obj_files: List[String]) -> Result[Unit, String] / IO {
+  let win = target_os == TargetOs.OsWindowsMsvc || target_os == TargetOs.OsWindowsGnu
+  let ar = match find_clang(.None) {
+    .Ok(clang_bin) => match find_archiver_for_clang(clang_bin) {
+      .Ok((tool, _)) => tool,
+      .Err(_) => find_tool(archiver_candidates(win), "archiver not found in PATH (expected ar or llvm-ar)")?
+    },
+    .Err(_) => find_tool(archiver_candidates(win), "archiver not found in PATH (expected ar or llvm-ar)")?
+  }
+  create_static_archive_atomic_with_ar(target_os, ar, output, obj_files)
+}
+
+pub fn archive_rt_objects_atomic(clang_bin: String, objs: List[String],
+                                 out_archive: String) -> Result[Unit, String] / IO {
+  let (ar, _) = find_archiver_for_clang(clang_bin)?
+  let os: TargetOs = if windows() { .OsWindowsMsvc } else { .OsLinux }
+  create_static_archive_atomic_with_ar(os, ar, out_archive, objs)
 }
 
 pub fn combine_universal_lipo(slices: List[String], output: String) -> Result[Unit, String] / IO {
@@ -569,7 +622,8 @@ pub fn compile_batch_rsp(clang: String, jobs: List[(String, List[String])],
     ("KEEL_PAR_CLANG", .Some(clang)),
     ("KEEL_PAR_DIR", .Some(dir)),
     ("KEEL_PAR_COUNT", .Some("${jobs.len}")),
-    ("KEEL_PAR_JOBS", .Some("${workers}"))
+    ("KEEL_PAR_JOBS", .Some("${workers}")),
+    ("KEEL_HOST_BATCH_RSP", .Some("1"))
   ]
   if windows() {
     let script = r#"
@@ -897,6 +951,32 @@ wait
   .Ok(results.snapshot())
 }
 
+// Persistent dynamic DAG worker pool via KEEL_HOST_DAG_POOL=1 in keel_host_os.c.
+// Returns Ok(true) when the native coordinator ran ("KEEL_DAG_POOL_OK" on stdout),
+// or Ok(false) on older Stage 1 hosts without KEEL_HOST_DAG_POOL for graceful fallback.
+pub fn run_dag_worker_pool(exe: String, plan_file: String, cache_dir: String,
+                           max_jobs: Int) -> Result[Bool, String] / IO {
+  let workers = clamp_jobs(max_jobs)
+  let overrides = [
+    ("KEEL_HOST_DAG_POOL", .Some("1")),
+    ("KEEL_DAG_POOL_EXE", .Some(exe)),
+    ("KEEL_DAG_POOL_PLAN", .Some(plan_file)),
+    ("KEEL_DAG_POOL_CACHE", .Some(cache_dir)),
+    ("KEEL_DAG_POOL_JOBS", .Some("${workers}"))
+  ]
+  let (prog, argv): (String, List[String]) = if windows() {
+    ("cmd.exe", ["/d", "/c", "exit 0"])
+  } else {
+    ("/bin/true", [])
+  }
+  let (code, stdout, _) = io.run_with(prog, argv, b"", overrides, .None, 0)?
+  if code != 0 { return .Ok(false) }
+  match stdout.to_string() {
+    .Ok(s) => .Ok(contains(s, b"KEEL_DAG_POOL_OK")),
+    .Err(_) => .Ok(false)
+  }
+}
+
 fn quote_rsp_arg(arg: String) -> String / {} {
   let b = arg.bytes()
   path_text(Bytes.build { out =>
@@ -944,6 +1024,14 @@ pub fn link_objs(clang: String, obj_files: List[String], output: String,
   let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
                    obj_files.map(file_arg), ["-o", file_arg(output)], link_flags()])
   link(clang, args, "clang")
+}
+
+// Link executable with rt_archive placed after glue_obj and unit_objs and before system libs.
+pub fn link_exe_with_rt_archive(clang: String, glue_obj: String, unit_objs: List[String],
+                                rt_archive: String, output: String, opt: String,
+                                debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
+  let objs = join([[glue_obj], unit_objs, [rt_archive]])
+  link_objs(clang, objs, output, opt, debug, extra_flags)
 }
 
 pub fn link_shared_objs(target_os: TargetOs, clang: String, obj_files: List[String], output: String,
