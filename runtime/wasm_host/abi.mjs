@@ -205,6 +205,32 @@ function fnvInt64(h, n) {
   return BigInt.asIntN(64, (acc ^ (u >> 56n)) * FNV_PRIME);
 }
 
+function fnvTagInt64(h, tag, n) {
+  const u = BigInt.asUintN(64, n);
+  let acc = BigInt.asIntN(64, (h ^ BYTE_BIG[tag & 0xff]) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ (u & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 8n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 16n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 24n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 32n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 40n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 48n) & 0xffn)) * FNV_PRIME);
+  return BigInt.asIntN(64, (acc ^ (u >> 56n)) * FNV_PRIME);
+}
+
+function fnvWriteBytes(h, tag, data) {
+  let acc = fnvTagInt64(h, tag, BigInt(data.length));
+  for (let i = 0; i < data.length; i++) acc = BigInt.asIntN(64, (acc ^ BYTE_BIG[data[i]]) * FNV_PRIME);
+  return acc;
+}
+
+function fnvWriteAscii(h, tag, s) {
+  const len = s.length;
+  let acc = fnvTagInt64(h, tag, BigInt(len));
+  for (let i = 0; i < len; i++) acc = BigInt.asIntN(64, (acc ^ BYTE_BIG[s.charCodeAt(i)]) * FNV_PRIME);
+  return acc;
+}
+
 function floatBits64(f) {
   scratchF64Dv.setFloat64(0, f, true);
   return scratchF64Dv.getBigInt64(0, true);
@@ -390,12 +416,16 @@ const OP_ATOMIC_CAS = 135;
 const OP_DEFER_RUN = 136;
 const OP_ASYNC_SPAWN = 137;
 const OP_ASYNC_SCOPE = 138;
-const OP_COUNT = 139;
+const OP_BIN_SHL_K = 139;
+const OP_BIN_SHR_K = 140;
+const OP_BIN_USHR_K = 141;
+const OP_COUNT = 142;
 const CELL_FWD_MODE = new Uint8Array(OP_COUNT);
 for (const op of [
   OP_TERM_BRANCH, OP_TERM_SWITCH, OP_TERM_RETURN,
   OP_BR_LE_K, OP_BR_LT_K, OP_BR_GT_K, OP_BR_EQ_K, OP_BR_EQ_K_EDGE, OP_BR_TAG,
   OP_BIN_INT_ADD_K, OP_BIN_INT_SUB_K, OP_BIN_BIT_AND_K, OP_BIN_BIT_XOR_K,
+  OP_BIN_SHL_K, OP_BIN_SHR_K, OP_BIN_USHR_K,
   OP_BIN_LT_K, OP_BIN_LE_K, OP_BIN_GT_K, OP_BIN_GE_K, OP_BIN_EQ_K, OP_BIN_NE_K,
   OP_INT_WRAP_ADD_K, OP_INT_WRAP_SUB_K, OP_INT_WRAP_MUL_K,
   OP_FIELD_GET, OP_FIELD_LEN, OP_COLL_LEN, OP_PAYLOAD_0, OP_PAYLOAD_1, OP_PAYLOAD_2, OP_PAYLOAD,
@@ -537,7 +567,7 @@ export {
   MAX_STDIN_LINE_BYTES, MAX_STDIN_BYTES, MAX_META_BYTES, MAX_JSON_DEPTH,
   checkJsonDepth, isWellFormedUtf16, writeAllSync, binaryString, rawLinuxEnv,
   bytesEqual, bytesCompare, ocamlEscapeBytes, ocamlFloatString,
-  fnvByte, fnvInt64,
+  fnvByte, fnvInt64, fnvTagInt64, fnvWriteBytes, fnvWriteAscii,
   scratchF64Buf, scratchF64Dv, scratchSimdBufB, scratchSimdDvB,
   scratchSimdBufOut, scratchSimdDvOut,
   emptyU8, BYTE_BIG, ASCII_RUNES, makeRune,
@@ -578,7 +608,8 @@ export {
   OP_CHAN_NEW, OP_CHAN_SEND, OP_CHAN_RECV, OP_CHAN_CLOSE,
   OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
   OP_MUTEX_NEW, OP_MUTEX_WITH_LOCK,
-  OP_DEFER_RUN, OP_ASYNC_SPAWN, OP_ASYNC_SCOPE, OP_COUNT,
+  OP_DEFER_RUN, OP_ASYNC_SPAWN, OP_ASYNC_SCOPE,
+  OP_BIN_SHL_K, OP_BIN_SHR_K, OP_BIN_USHR_K, OP_COUNT,
   CELL_FWD_MODE, NEED_GEN,
   TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN, TERM_UNREACHABLE,
   KeelPanicError, marshalJsToKeel, marshalKeelScalarToJs, marshalKeelRetToJs,
