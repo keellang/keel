@@ -1,0 +1,348 @@
+package keel_regex version "0.1.0"
+module lib
+
+import module parser
+import module vm
+
+// Public API for `keel_regex`: linear-time O(N * M), ReDoS-free regular
+// expression engine built on Thompson NFA + PikeVM simulation.
+
+pub record Match(start: Int, stop: Int, text: String)
+
+pub record Captures(groups: List[Option[Match]]) {
+  pub fn len(self) -> Int / {} = self.groups.len
+
+  pub fn get(self, idx: Int) -> Option[Match] / {} {
+    if idx < 0 || idx >= self.groups.len {
+      return .None
+    }
+    self.groups[idx]
+  }
+}
+
+pub record Regex(pattern: String, prog: vm.Program) {
+  pub fn as_str(self) -> String / {} = self.pattern
+  pub fn group_count(self) -> Int / {} = self.prog.num_groups
+  pub fn is_match(self, text: String) -> Bool / {} = is_match(self, text)
+  pub fn find(self, text: String) -> Option[Match] / {} = find(self, text)
+  pub fn find_all(self, text: String) -> List[Match] / {} = find_all(self, text)
+  pub fn captures(self, text: String) -> Option[Captures] / {} = captures(self, text)
+  pub fn replace(self, text: String, replacement: String) -> String / {} = replace(self, text, replacement)
+  pub fn replace_all(self, text: String, replacement: String) -> String / {} = replace_all(self, text, replacement)
+  pub fn split(self, text: String) -> List[String] / {} = split(self, text)
+}
+
+pub fn compile(pattern: String) -> Result[Regex, String] / {} {
+  let parsed = parser.parse(pattern)?
+  let prog = vm.compile_ast(parsed)?
+  .Ok(Regex(pattern, prog))
+}
+
+fn make_match(raw: Bytes, offsets: List[Int], r_start: Int, r_stop: Int) -> Match / {} {
+  let b_start = offsets[r_start]
+  let b_stop = offsets[r_stop]
+  Match(b_start, b_stop, parser.slice_bytes_str(raw, b_start, b_stop))
+}
+
+fn slots_to_captures(raw: Bytes, offsets: List[Int], slots: List[Int]) -> Captures / {} {
+  let count = slots.len / 2
+  let groups = List[Option[Match]].build { out =>
+    let mut g = 0
+    while g < count {
+      let s = slots[g * 2]
+      let e = slots[g * 2 + 1]
+      if s >= 0 && e >= s {
+        out.push(.Some(make_match(raw, offsets, s, e)))
+      } else {
+        out.push(.None)
+      }
+      g = g + 1
+    }
+  }
+  Captures(groups)
+}
+
+pub fn is_match(re: Regex, text: String) -> Bool / {} {
+  let input = parser.decode_utf8(text)
+  match vm.exec_from(re.prog, input.cps, 0, false) {
+    .Some(_) => true,
+    .None => false
+  }
+}
+
+pub fn find(re: Regex, text: String) -> Option[Match] / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  match vm.exec_from(re.prog, input.cps, 0, false) {
+    .None => .None,
+    .Some(slots) => .Some(make_match(raw, input.offsets, slots[0], slots[1]))
+  }
+}
+
+pub fn find_all(re: Regex, text: String) -> List[Match] / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  let cps = input.cps
+  let offsets = input.offsets
+  List[Match].build { out =>
+    let mut pos = 0
+    while pos <= cps.len {
+      match vm.exec_from(re.prog, cps, pos, false) {
+        .None => break,
+        .Some(slots) => {
+          let r_start = slots[0]
+          let r_stop = slots[1]
+          out.push(make_match(raw, offsets, r_start, r_stop))
+          if r_stop == r_start {
+            pos = r_stop + 1
+          } else {
+            pos = r_stop
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn captures(re: Regex, text: String) -> Option[Captures] / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  match vm.exec_from(re.prog, input.cps, 0, true) {
+    .None => .None,
+    .Some(slots) => .Some(slots_to_captures(raw, input.offsets, slots))
+  }
+}
+
+fn has_dollar(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    if raw.byte_at(i) == 36 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn push_group(out: scoped mut Bytes, raw: Bytes, offsets: List[Int], slots: List[Int], idx: Int) -> Unit / {} {
+  let pos = idx * 2
+  if idx < 0 || pos + 1 >= slots.len {
+    return unit
+  }
+  let s = slots[pos]
+  let e = slots[pos + 1]
+  if s >= 0 && e > s {
+    let b_start = offsets[s]
+    let b_stop = offsets[e]
+    raw.with_slice(b_start..<b_stop) { sl => out.push_slice(sl) }
+  }
+}
+
+fn expand_replacement(
+  out: scoped mut Bytes,
+  rep: String,
+  raw: Bytes,
+  offsets: List[Int],
+  slots: List[Int]
+) -> Unit / {} {
+  let rb = rep.bytes()
+  let n = rb.len
+  let mut i = 0
+  while i < n {
+    let b = rb.byte_at(i)
+    if b != 36 {
+      out.push_byte(b)
+      i = i + 1
+      continue
+    }
+    if i + 1 >= n {
+      out.push_byte(36)
+      i = i + 1
+      continue
+    }
+    let nxt = rb.byte_at(i + 1)
+    if nxt == 36 {
+      out.push_byte(36)
+      i = i + 2
+      continue
+    }
+    if nxt >= 48 && nxt <= 57 {
+      let mut j = i + 1
+      let mut idx = 0
+      while j < n && rb.byte_at(j) >= 48 && rb.byte_at(j) <= 57 {
+        if idx < 1000000 {
+          idx = idx * 10 + (rb.byte_at(j) - 48)
+        }
+        j = j + 1
+      }
+      push_group(out, raw, offsets, slots, idx)
+      i = j
+      continue
+    }
+    if nxt == 123 {
+      let mut j = i + 2
+      let mut idx = 0
+      let mut digits = 0
+      while j < n && rb.byte_at(j) >= 48 && rb.byte_at(j) <= 57 {
+        digits = digits + 1
+        if idx < 1000000 {
+          idx = idx * 10 + (rb.byte_at(j) - 48)
+        }
+        j = j + 1
+      }
+      if digits > 0 && j < n && rb.byte_at(j) == 125 {
+        push_group(out, raw, offsets, slots, idx)
+        i = j + 1
+        continue
+      }
+    }
+    out.push_byte(36)
+    i = i + 1
+  }
+}
+
+pub fn replace(re: Regex, text: String, replacement: String) -> String / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  let needs_caps = has_dollar(replacement)
+  match vm.exec_from(re.prog, input.cps, 0, needs_caps) {
+    .None => text,
+    .Some(slots) => {
+      let b_start = input.offsets[slots[0]]
+      let b_stop = input.offsets[slots[1]]
+      let out = Bytes.build { b =>
+        if b_start > 0 {
+          raw.with_slice(0..<b_start) { sl => b.push_slice(sl) }
+        }
+        if needs_caps {
+          expand_replacement(b, replacement, raw, input.offsets, slots)
+        } else {
+          b.push_string(replacement)
+        }
+        if b_stop < raw.len {
+          raw.with_slice(b_stop..<raw.len) { sl => b.push_slice(sl) }
+        }
+      }
+      match out.to_string() {
+        .Ok(s) => s,
+        .Err(_) => text
+      }
+    }
+  }
+}
+
+pub fn replace_all(re: Regex, text: String, replacement: String) -> String / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  let cps = input.cps
+  let offsets = input.offsets
+  let needs_caps = has_dollar(replacement)
+  let mut changed = false
+  let out = Bytes.build { b =>
+    let mut pos = 0
+    let mut last_byte = 0
+    while pos <= cps.len {
+      match vm.exec_from(re.prog, cps, pos, needs_caps) {
+        .None => break,
+        .Some(slots) => {
+          changed = true
+          let r_start = slots[0]
+          let r_stop = slots[1]
+          let b_start = offsets[r_start]
+          let b_stop = offsets[r_stop]
+          if b_start > last_byte {
+            raw.with_slice(last_byte..<b_start) { sl => b.push_slice(sl) }
+          }
+          if needs_caps {
+            expand_replacement(b, replacement, raw, offsets, slots)
+          } else {
+            b.push_string(replacement)
+          }
+          last_byte = b_stop
+          if r_stop == r_start {
+            pos = r_stop + 1
+          } else {
+            pos = r_stop
+          }
+        }
+      }
+    }
+    if changed && last_byte < raw.len {
+      raw.with_slice(last_byte..<raw.len) { sl => b.push_slice(sl) }
+    }
+  }
+  if !changed {
+    return text
+  }
+  match out.to_string() {
+    .Ok(s) => s,
+    .Err(_) => text
+  }
+}
+
+pub fn split(re: Regex, text: String) -> List[String] / {} {
+  let raw = text.bytes()
+  let input = parser.decode_utf8(text)
+  let cps = input.cps
+  let offsets = input.offsets
+  List[String].build { out =>
+    let mut pos = 0
+    let mut last_byte = 0
+    while pos <= cps.len {
+      match vm.exec_from(re.prog, cps, pos, false) {
+        .None => break,
+        .Some(slots) => {
+          let r_start = slots[0]
+          let r_stop = slots[1]
+          let b_start = offsets[r_start]
+          let b_stop = offsets[r_stop]
+          out.push(parser.slice_bytes_str(raw, last_byte, b_start))
+          last_byte = b_stop
+          if r_stop == r_start {
+            pos = r_stop + 1
+          } else {
+            pos = r_stop
+          }
+        }
+      }
+    }
+    out.push(parser.slice_bytes_str(raw, last_byte, raw.len))
+  }
+}
+
+fn is_meta_byte(b: Int) -> Bool / {} =
+  b == 92 || b == 46 || b == 43 || b == 42 || b == 63 ||
+  b == 40 || b == 41 || b == 124 || b == 91 || b == 93 ||
+  b == 123 || b == 125 || b == 94 || b == 36
+
+pub fn escape(literal: String) -> String / {} {
+  let raw = literal.bytes()
+  let mut has_meta = false
+  let mut i = 0
+  while i < raw.len {
+    if is_meta_byte(raw.byte_at(i)) {
+      has_meta = true
+      break
+    }
+    i = i + 1
+  }
+  if !has_meta {
+    return literal
+  }
+  let out = Bytes.build { b =>
+    let mut j = 0
+    while j < raw.len {
+      let c = raw.byte_at(j)
+      if is_meta_byte(c) {
+        b.push_byte(92)
+      }
+      b.push_byte(c)
+      j = j + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(s) => s,
+    .Err(_) => literal
+  }
+}
