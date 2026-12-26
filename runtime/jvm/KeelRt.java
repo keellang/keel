@@ -694,6 +694,11 @@ public final class KeelRt {
         static final int SMALL_CAP = 4;
         private static final int INITIAL_CAP = 8;
         private static final int PROMOTE_CAP = 16;
+        private static final byte SHARED_META = 1;
+        private static final byte SHARED_ITEMS = 2;
+        private static final byte SHARED_ITEM_I64 = 4;
+        private static final byte SHARED_ALL = 7;
+        private static final byte FLAG_REORDERED = 8;
         int[] buckets;
         long[] hashes;
         long[] keyI64;
@@ -708,7 +713,7 @@ public final class KeelRt {
         int freeHead;
         int orderHead;
         int orderTail;
-        private boolean shared;
+        private byte sharedFlags;
 
         KTable() {
             this.freeHead = -1;
@@ -723,7 +728,7 @@ public final class KeelRt {
             if (cap > SMALL_CAP) {
                 int bcap = INITIAL_CAP;
                 while (bcap < cap) {
-                    if (bcap > (1 << 29)) throw new OutOfMemoryError("KTable capacity overflow");
+                    if (bcap > (1 << 28)) throw new OutOfMemoryError("KTable capacity overflow");
                     bcap <<= 1;
                 }
                 initArrays(bcap);
@@ -748,11 +753,11 @@ public final class KeelRt {
             this.freeHead = src.freeHead;
             this.orderHead = src.orderHead;
             this.orderTail = src.orderTail;
-            this.shared = true;
+            this.sharedFlags = (byte) (src.sharedFlags | SHARED_ALL);
         }
 
         private void initArrays(int bcap) {
-            int[] b = new int[bcap];
+            int[] b = new int[bcap << 1];
             Arrays.fill(b, -1);
             this.buckets = b;
             this.hashes = new long[bcap];
@@ -798,7 +803,7 @@ public final class KeelRt {
 
         KTable snapshot() {
             if (count == 0) return new KTable();
-            shared = true;
+            sharedFlags |= SHARED_ALL;
             return new KTable(this);
         }
 
@@ -817,7 +822,7 @@ public final class KeelRt {
             freeHead = -1;
             orderHead = -1;
             orderTail = -1;
-            shared = false;
+            sharedFlags = 0;
         }
 
         private void detachSmall() {
@@ -845,13 +850,13 @@ public final class KeelRt {
             keys = nk;
             keyI64 = nki;
             itemI64 = nvi;
-            shared = false;
+            sharedFlags = 0;
         }
 
         private void promoteSmall() {
             int newCap = PROMOTE_CAP;
-            int mask = newCap - 1;
-            int[] nb = new int[newCap];
+            int[] nb = new int[newCap << 1];
+            int mask = nb.length - 1;
             Arrays.fill(nb, -1);
             long[] oldH = hashes;
             Object[] oldK = keys;
@@ -892,7 +897,7 @@ public final class KeelRt {
             orderTail = SMALL_CAP - 1;
             highWater = SMALL_CAP;
             freeHead = -1;
-            shared = false;
+            sharedFlags = 0;
         }
 
         // Preserve slot indices across detach so looked-up slots remain valid.
@@ -903,41 +908,92 @@ public final class KeelRt {
             }
             int cap = hashes.length;
             int hw = highWater;
-            int[] nb = buckets.clone();
-            long[] nh = new long[cap];
-            long[] nki = keyI64 != null ? new long[cap] : null;
-            Object[] nk = new Object[cap];
-            long[] nvi = itemI64 != null ? new long[cap] : null;
+            byte sf = sharedFlags;
+            if ((sf & SHARED_META) != 0) {
+                int[] nb = buckets.clone();
+                long[] nh = new long[cap];
+                long[] nki = keyI64 != null ? new long[cap] : null;
+                Object[] nk = new Object[cap];
+                int[] nbn = new int[cap];
+                int[] nop = new int[cap];
+                int[] non = new int[cap];
+                System.arraycopy(hashes, 0, nh, 0, hw);
+                if (nki != null) System.arraycopy(keyI64, 0, nki, 0, hw);
+                System.arraycopy(keys, 0, nk, 0, hw);
+                System.arraycopy(bucketNext, 0, nbn, 0, hw);
+                System.arraycopy(orderPrev, 0, nop, 0, hw);
+                System.arraycopy(orderNext, 0, non, 0, hw);
+                buckets = nb;
+                hashes = nh;
+                keyI64 = nki;
+                keys = nk;
+                bucketNext = nbn;
+                orderPrev = nop;
+                orderNext = non;
+            }
+            if ((sf & SHARED_ITEMS) != 0) {
+                Object[] nv = new Object[cap];
+                System.arraycopy(items, 0, nv, 0, hw);
+                items = nv;
+            }
+            if ((sf & SHARED_ITEM_I64) != 0 && itemI64 != null) {
+                long[] nvi = new long[cap];
+                System.arraycopy(itemI64, 0, nvi, 0, hw);
+                itemI64 = nvi;
+            }
+            sharedFlags &= ~SHARED_ALL;
+        }
+
+        private void detachItems() {
+            int cap = hashes.length;
             Object[] nv = new Object[cap];
-            int[] nbn = new int[cap];
-            int[] nop = new int[cap];
-            int[] non = new int[cap];
-            System.arraycopy(hashes, 0, nh, 0, hw);
-            if (nki != null) System.arraycopy(keyI64, 0, nki, 0, hw);
-            System.arraycopy(keys, 0, nk, 0, hw);
-            if (nvi != null) System.arraycopy(itemI64, 0, nvi, 0, hw);
-            System.arraycopy(items, 0, nv, 0, hw);
-            System.arraycopy(bucketNext, 0, nbn, 0, hw);
-            System.arraycopy(orderPrev, 0, nop, 0, hw);
-            System.arraycopy(orderNext, 0, non, 0, hw);
+            System.arraycopy(items, 0, nv, 0, highWater);
+            items = nv;
+            sharedFlags &= ~SHARED_ITEMS;
+        }
+
+        private void detachItemI64() {
+            int cap = hashes.length;
+            long[] nvi = new long[cap];
+            if (itemI64 != null) System.arraycopy(itemI64, 0, nvi, 0, highWater);
+            itemI64 = nvi;
+            sharedFlags &= ~SHARED_ITEM_I64;
+        }
+
+        private void rehashCompact(int newCap) {
+            if ((sharedFlags & FLAG_REORDERED) != 0) {
+                rehashCompactReordered(newCap);
+                return;
+            }
+            int n = count;
+            int[] nb = new int[newCap << 1];
+            Arrays.fill(nb, -1);
+            int mask = nb.length - 1;
+            long[] nh = Arrays.copyOf(hashes, newCap);
+            int[] nbn = new int[newCap];
+            for (int i = 0; i < n; i++) {
+                int bi = bucketIdx(nh[i], mask);
+                nbn[i] = nb[bi];
+                nb[bi] = i;
+            }
             buckets = nb;
             hashes = nh;
-            keyI64 = nki;
-            keys = nk;
-            itemI64 = nvi;
-            items = nv;
+            if (keyI64 != null) keyI64 = Arrays.copyOf(keyI64, newCap);
+            keys = Arrays.copyOf(keys, newCap);
+            if (itemI64 != null) itemI64 = Arrays.copyOf(itemI64, newCap);
+            items = Arrays.copyOf(items, newCap);
             bucketNext = nbn;
-            orderPrev = nop;
-            orderNext = non;
-            shared = false;
+            orderPrev = Arrays.copyOf(orderPrev, newCap);
+            orderNext = Arrays.copyOf(orderNext, newCap);
+            sharedFlags = 0;
         }
 
         // Rehash strictly by walking live insertion-order chain (orderHead -> orderNext),
         // compacting live entries into [0..count) and clearing the free list.
-        private void rehashCompact(int newCap) {
-            int[] nb = new int[newCap];
+        private void rehashCompactReordered(int newCap) {
+            int[] nb = new int[newCap << 1];
             Arrays.fill(nb, -1);
-            int mask = newCap - 1;
+            int mask = nb.length - 1;
             long[] oldH = hashes;
             long[] oldKI = keyI64;
             Object[] oldK = keys;
@@ -986,15 +1042,15 @@ public final class KeelRt {
             orderNext = non;
             highWater = dst;
             freeHead = -1;
-            shared = false;
+            sharedFlags = 0;
         }
 
         private void ensureSmallWritable() {
-            if (hashes == null || (shared && count == 0)) {
-                if (shared) clearEmpty();
+            if (hashes == null || ((sharedFlags & SHARED_ALL) != 0 && count == 0)) {
+                if ((sharedFlags & SHARED_ALL) != 0) clearEmpty();
                 hashes = new long[SMALL_CAP];
                 keys = new Object[SMALL_CAP << 1];
-            } else if (shared) {
+            } else if ((sharedFlags & SHARED_ALL) != 0) {
                 detachSmall();
             }
         }
@@ -1004,12 +1060,13 @@ public final class KeelRt {
                 promoteSmall();
                 return buckets;
             }
-            if (count >= b.length) {
-                if (b.length > (1 << 29)) throw new OutOfMemoryError("KTable capacity overflow");
-                rehashCompact(b.length << 1);
+            int cap = hashes.length;
+            if (count >= cap) {
+                if (cap > (1 << 28)) throw new OutOfMemoryError("KTable capacity overflow");
+                rehashCompact(cap << 1);
                 return buckets;
             }
-            detach();
+            if ((sharedFlags & SHARED_ALL) != 0) detach();
             return buckets;
         }
 
@@ -1023,32 +1080,66 @@ public final class KeelRt {
             itemI64[slot] = vi;
         }
 
-        private void addSmall(long h, long ki, Object k, long vi, Object v) {
-            if (hashes == null || shared) ensureSmallWritable();
-            int slot = count;
-            hashes[slot] = h;
-            if (k == UNBOXED_I64) putKeyI64(slot, ki, SMALL_CAP);
-            keys[slot] = k;
-            if (v == UNBOXED_I64) putItemI64(slot, vi, SMALL_CAP);
-            keys[slot + SMALL_CAP] = v;
-            count = slot + 1;
-        }
-
-        private void addRaw(long h, long ki, Object k, long vi, Object v) {
-            int[] b = buckets;
-            if (b == null && count < SMALL_CAP) {
-                addSmall(h, ki, k, vi, v);
+        private void addSmallOrPromote(long h, long ki, Object k, long vi, Object v) {
+            if (count < SMALL_CAP) {
+                if (hashes == null || (sharedFlags & SHARED_ALL) != 0) ensureSmallWritable();
+                int slot = count;
+                hashes[slot] = h;
+                if (k == UNBOXED_I64) putKeyI64(slot, ki, SMALL_CAP);
+                keys[slot] = k;
+                if (v == UNBOXED_I64) putItemI64(slot, vi, SMALL_CAP);
+                keys[slot + SMALL_CAP] = v;
+                count = slot + 1;
                 return;
             }
-            if (b == null || count >= b.length || shared) b = ensureHashedWritable(b);
+            promoteSmall();
+            addRaw(h, ki, k, vi, v);
+        }
+
+        void addI64I64(long h, long ki, long vi) {
+            int[] b = buckets;
+            long[] kiArr = keyI64;
+            long[] viArr = itemI64;
+            if (b == null || count >= hashes.length || (sharedFlags & SHARED_ALL) != 0 || kiArr == null || viArr == null) {
+                addRaw(h, ki, UNBOXED_I64, vi, UNBOXED_I64);
+                return;
+            }
             int slot = freeHead;
             if (slot >= 0) freeHead = bucketNext[slot];
             else slot = highWater++;
             int bi = bucketIdx(h, b.length - 1);
             hashes[slot] = h;
-            if (k == UNBOXED_I64) putKeyI64(slot, ki, b.length);
+            kiArr[slot] = ki;
+            keys[slot] = UNBOXED_I64;
+            viArr[slot] = vi;
+            items[slot] = UNBOXED_I64;
+            bucketNext[slot] = b[bi];
+            b[bi] = slot;
+            int tail = orderTail;
+            orderPrev[slot] = tail;
+            orderNext[slot] = -1;
+            if (tail < 0) orderHead = slot;
+            else orderNext[tail] = slot;
+            orderTail = slot;
+            count++;
+        }
+
+        void addRaw(long h, long ki, Object k, long vi, Object v) {
+            int[] b = buckets;
+            if (b == null) {
+                addSmallOrPromote(h, ki, k, vi, v);
+                return;
+            }
+            if (count >= hashes.length || (sharedFlags & SHARED_ALL) != 0) b = ensureHashedWritable(b);
+            int slot = freeHead;
+            if (slot >= 0) freeHead = bucketNext[slot];
+            else slot = highWater++;
+            int cap = hashes.length;
+            int bi = bucketIdx(h, b.length - 1);
+            hashes[slot] = h;
+            if (k == UNBOXED_I64) putKeyI64(slot, ki, cap);
             keys[slot] = k;
-            if (v == UNBOXED_I64) putItemI64(slot, vi, b.length);
+            if (v == UNBOXED_I64) putItemI64(slot, vi, cap);
             items[slot] = v;
             bucketNext[slot] = b[bi];
             b[bi] = slot;
@@ -1064,7 +1155,7 @@ public final class KeelRt {
         void add(long h, Object key, Object item) {
             if (key instanceof Long) {
                 long ki = ((Long) key).longValue();
-                if (item instanceof Long) addRaw(h, ki, UNBOXED_I64, ((Long) item).longValue(), UNBOXED_I64);
+                if (item instanceof Long) addI64I64(h, ki, ((Long) item).longValue());
                 else addRaw(h, ki, UNBOXED_I64, 0L, item);
             } else if (item instanceof Long) {
                 addRaw(h, 0L, key, ((Long) item).longValue(), UNBOXED_I64);
@@ -1073,8 +1164,15 @@ public final class KeelRt {
             }
         }
 
+        private void replaceAtSmallI64(int slot, long vi) {
+            if ((sharedFlags & SHARED_ALL) != 0) detachSmall();
+            if (itemI64 == null) itemI64 = new long[SMALL_CAP];
+            itemI64[slot] = vi;
+            keys[slot + SMALL_CAP] = UNBOXED_I64;
+        }
+
         private void replaceAtSmall(int slot, Object item) {
-            if (shared) detachSmall();
+            if ((sharedFlags & SHARED_ALL) != 0) detachSmall();
             if (item instanceof Long) {
                 if (itemI64 == null) itemI64 = new long[SMALL_CAP];
                 itemI64[slot] = ((Long) item).longValue();
@@ -1085,21 +1183,26 @@ public final class KeelRt {
             }
         }
 
-        void replaceAt(int slot, Object item) {
-            if (buckets == null) { replaceAtSmall(slot, item); return; }
-            if (shared) detach();
-            if (item instanceof Long) {
-                if (itemI64 == null) itemI64 = new long[hashes.length];
-                itemI64[slot] = ((Long) item).longValue();
+        void replaceAtI64(int slot, long vi) {
+            if (buckets == null) { replaceAtSmallI64(slot, vi); return; }
+            if ((sharedFlags & SHARED_ITEM_I64) != 0 || itemI64 == null) detachItemI64();
+            itemI64[slot] = vi;
+            if (items[slot] != UNBOXED_I64) {
+                if ((sharedFlags & SHARED_ITEMS) != 0) detachItems();
                 items[slot] = UNBOXED_I64;
-            } else {
-                if (itemI64 != null) itemI64[slot] = 0L;
-                items[slot] = item;
             }
         }
 
+        void replaceAt(int slot, Object item) {
+            if (item instanceof Long) { replaceAtI64(slot, ((Long) item).longValue()); return; }
+            if (buckets == null) { replaceAtSmall(slot, item); return; }
+            if ((sharedFlags & SHARED_ITEMS) != 0) detachItems();
+            items[slot] = item;
+            if (itemI64 != null && (sharedFlags & SHARED_ITEM_I64) == 0) itemI64[slot] = 0L;
+        }
+
         private void removeAtSmall(int slot) {
-            if (shared) detachSmall();
+            if ((sharedFlags & SHARED_ALL) != 0) detachSmall();
             int last = count - 1;
             for (int i = slot; i < last; i++) {
                 hashes[i] = hashes[i + 1];
@@ -1118,7 +1221,8 @@ public final class KeelRt {
 
         void removeAt(int slot) {
             if (buckets == null) { removeAtSmall(slot); return; }
-            if (shared) detach();
+            if ((sharedFlags & SHARED_ALL) != 0) detach();
+            sharedFlags |= FLAG_REORDERED;
             int[] b = buckets;
             int bi = bucketIdx(hashes[slot], b.length - 1);
             int prev = -1;
@@ -1526,6 +1630,10 @@ public final class KeelRt {
     int fuel;
     int maxDepth;
     KFailure fatal;
+    String lastHashOwner;
+    int lastHashFnId;
+    String lastEqOwner;
+    int lastEqFnId;
     Frame borrowFrame(int fnId, int depth, Cont after, int slotCount, int spanId) {
         if (slotCount < FRAME_BY_SIZE_LEN) {
             Frame f = frameBySize[slotCount];
@@ -2076,12 +2184,12 @@ public final class KeelRt {
     public static Object listJoin(Object recv, Object sepObj) { return KeelColOps.listJoin(recv, sepObj); }
     public static Object colSnapshot(Object recv) { Object c = recv instanceof KMutable ? ((KMutable) recv).content : KeelColOps.unwrapContents(recv); return c instanceof KMap ? new KMap(((KMap) c).table.snapshot()) : (c instanceof KList ? ((KList) c).copy() : new KSet(((KSet) c).table.snapshot())); }
     public static Object mapEntries(Object recv) { Object c = recv instanceof KMap ? recv : KeelColOps.unwrapContents(recv); return KeelColOps.tableEntries(((KMap) c).table); }
-    public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) { KTable t = ((KMap) KeelColOps.unwrapContents(rawRecv)).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key); Object prev = slot >= 0 ? t.someItemAt(slot) : OPT_NONE; if (slot < 0) t.add(h, key, val); else t.replaceAt(slot, val); if (rawRecv instanceof KMutable) ((KMutable) rawRecv).version++; return prev; }
-    public static void mapInsertDiscard(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) { KTable t = ((KMap) KeelColOps.unwrapContents(rawRecv)).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key); if (slot < 0) t.add(h, key, val); else t.replaceAt(slot, val); if (rawRecv instanceof KMutable) ((KMutable) rawRecv).version++; }
+    public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) { if (key instanceof Long) return KeelColOps.mapInsertSyncI64(rt, depth, spanId, rawRecv, ((Long) key).longValue(), val); if (key instanceof String) return KeelColOps.mapInsertSyncStr(rawRecv, (String) key, val); return KeelColOps.mapInsertSyncObj(rt, depth, spanId, rawRecv, key, val); }
+    public static void mapInsertDiscard(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) { if (key instanceof Long) { KeelColOps.mapInsertDiscardI64(rt, depth, spanId, rawRecv, ((Long) key).longValue(), val); return; } if (key instanceof String) { KeelColOps.mapInsertDiscardStr(rawRecv, (String) key, val); return; } KeelColOps.mapInsertDiscardObj(rt, depth, spanId, rawRecv, key, val); }
     public static int setInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { KTable t = ((KSet) KeelColOps.unwrapContents(rawRecv)).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); if (KeelValOps.tableLookup(rt, spanId, depth, t, h, key) >= 0) return 0; t.add(h, key, UNIT); if (rawRecv instanceof KMutable) ((KMutable) rawRecv).version++; return 1; }
-    public static Object mapGetSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { KTable t = ((KMap) KeelColOps.unwrapContents(rawRecv)).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key); return slot >= 0 ? t.someItemAt(slot) : OPT_NONE; }
+    public static Object mapGetSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { if (key instanceof Long) return KeelColOps.mapGetI64(rt, depth, spanId, rawRecv, ((Long) key).longValue()); if (key instanceof String) return KeelColOps.mapGetStr(rawRecv, (String) key); return KeelColOps.mapGetObj(rt, depth, spanId, rawRecv, key); }
     public static int colContainsSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { Object c = KeelColOps.unwrapContents(rawRecv); KTable t = c instanceof KSet ? ((KSet) c).table : ((KMap) c).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); return KeelValOps.tableLookup(rt, spanId, depth, t, h, key) >= 0 ? 1 : 0; }
-    public static Object mapRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { KTable t = ((KMap) KeelColOps.unwrapContents(rawRecv)).table; long h = KeelValOps.hashValue(rt, spanId, depth, FNV_OFFSET, key); int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key); if (slot < 0) return OPT_NONE; Object prev = t.someItemAt(slot); t.removeAt(slot); if (rawRecv instanceof KMutable) ((KMutable) rawRecv).version++; return prev; }
+    public static Object mapRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { if (key instanceof Long) return KeelColOps.mapRemoveI64(rt, depth, spanId, rawRecv, ((Long) key).longValue()); if (key instanceof String) return KeelColOps.mapRemoveStr(rawRecv, (String) key); return KeelColOps.mapRemoveObj(rt, depth, spanId, rawRecv, key); }
     public static int setRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) { return KeelColOps.setRemoveSync(rt, depth, spanId, rawRecv, key); }
     public static long wrappingDivI64(long x, long y, int spanId) { return KeelScalarSimdOps.wrappingDivI64(x, y, spanId); }
     public static long wrappingRemI64(long x, long y, int spanId) { return KeelScalarSimdOps.wrappingRemI64(x, y, spanId); }

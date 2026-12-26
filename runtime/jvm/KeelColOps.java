@@ -140,21 +140,22 @@ final class KeelColOps {
     }
     static long fnvHashString(long h, String s) {
         int n = s.length();
-        long acc = KeelValOps.fnvWord(KeelValOps.fnvByte(h, 0x53), (long) n);
+        long th = (h ^ 0x53L) * KeelValOps.FNV_P;
+        long acc = (n < 256) ? (th ^ (long) n) * KeelValOps.FNV_P8 : KeelValOps.fnvWord(th, (long) n);
         for (int i = 0; i < n; i++) {
             char c = s.charAt(i);
-            if (c >= 0x80) return fnvHashStringUtf8(h, s);
-            acc = KeelValOps.fnvByte(acc, c);
+            if (c >= 0x80) return fnvHashStringUtf8(h, th, s);
+            acc = (acc ^ (long) c) * KeelValOps.FNV_P;
         }
         return acc;
     }
-    private static long fnvHashStringUtf8(long h, String s) {
+    private static long fnvHashStringUtf8(long h, long th, String s) {
         int ulen = utf8ByteLen(s);
         if (ulen < 0) {
             byte[] bs = KeelIo.encodeUtf8(s);
             return KeelValOps.fnvWriteBytes(h, 0x53, bs, 0, bs.length);
         }
-        long acc = KeelValOps.fnvWord(KeelValOps.fnvByte(h, 0x53), (long) ulen);
+        long acc = KeelValOps.fnvWord(th, (long) ulen);
         int n = s.length();
         for (int i = 0; i < n; i++) {
             char c = s.charAt(i);
@@ -979,45 +980,49 @@ final class KeelColOps {
         if (c instanceof KeelRt.KSet) return new KeelRt.KSet(((KeelRt.KSet) c).table.snapshot());
         return new KeelRt.KMap(((KeelRt.KMap) c).table.snapshot());
     }
+    private static Object tableEntriesSmall(KeelRt.KTable t, int n) {
+        ArrayList<Object> out = new ArrayList<Object>(n);
+        Object[] tk = t.keys;
+        long[] tki = t.keyI64;
+        long[] tvi = t.itemI64;
+        if (tki == null && tvi == null) {
+            for (int i = 0; i < n; i++) {
+                out.add(new KeelRt.KTuple(tk[i], tk[i + KeelRt.KTable.SMALL_CAP]));
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                Object ek = tk[i];
+                Object ev = tk[i + KeelRt.KTable.SMALL_CAP];
+                if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
+                    out.add(KeelRt.KTuple.ofJJ(tki[i], tvi[i]));
+                } else {
+                    Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[i]) : ek;
+                    Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[i]) : ev;
+                    out.add(new KeelRt.KTuple(kObj, vObj));
+                }
+            }
+        }
+        return new KeelRt.KList(out);
+    }
     static Object tableEntries(KeelRt.KTable t) {
         int n = t.count;
+        if (n == 0) return new KeelRt.KList(new ArrayList<Object>(0));
+        if (t.buckets == null) return tableEntriesSmall(t, n);
         ArrayList<Object> out = new ArrayList<Object>(n);
-        if (n > 0) {
-            Object[] tk = t.keys;
-            long[] tki = t.keyI64;
-            long[] tvi = t.itemI64;
-            if (t.buckets == null) {
-                if (tki == null && tvi == null) {
-                    for (int i = 0; i < n; i++) {
-                        out.add(new KeelRt.KTuple(tk[i], tk[i + KeelRt.KTable.SMALL_CAP]));
-                    }
-                } else {
-                    for (int i = 0; i < n; i++) {
-                        Object ek = tk[i];
-                        Object ev = tk[i + KeelRt.KTable.SMALL_CAP];
-                        if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
-                            out.add(KeelRt.KTuple.ofJJ(tki[i], tvi[i]));
-                        } else {
-                            Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[i]) : ek;
-                            Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[i]) : ev;
-                            out.add(new KeelRt.KTuple(kObj, vObj));
-                        }
-                    }
-                }
+        Object[] tk = t.keys;
+        long[] tki = t.keyI64;
+        long[] tvi = t.itemI64;
+        int[] on = t.orderNext;
+        Object[] tv = t.items;
+        for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+            Object ek = tk[cur];
+            Object ev = tv[cur];
+            if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
+                out.add(KeelRt.KTuple.ofJJ(tki[cur], tvi[cur]));
             } else {
-                int[] on = t.orderNext;
-                Object[] tv = t.items;
-                for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
-                    Object ek = tk[cur];
-                    Object ev = tv[cur];
-                    if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
-                        out.add(KeelRt.KTuple.ofJJ(tki[cur], tvi[cur]));
-                    } else {
-                        Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
-                        Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
-                        out.add(new KeelRt.KTuple(kObj, vObj));
-                    }
-                }
+                Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
+                Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
+                out.add(new KeelRt.KTuple(kObj, vObj));
             }
         }
         return new KeelRt.KList(out);
@@ -1025,21 +1030,142 @@ final class KeelColOps {
     public static Object mapEntries(Object recv) {
         return tableEntries(((KeelRt.KMap) unwrapContents(recv)).table);
     }
+    static KeelRt.KTable unwrapMap(Object rawRecv) {
+        if (rawRecv instanceof KeelRt.KMutable) return ((KeelRt.KMap) ((KeelRt.KMutable) rawRecv).content).table;
+        if (rawRecv instanceof KeelRt.KMap) return ((KeelRt.KMap) rawRecv).table;
+        return ((KeelRt.KMap) unwrapContents(rawRecv)).table;
+    }
+    static void mapInsertDiscardI64(KeelRt rt, int depth, int spanId, Object rawRecv, long kv, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.fnvIntKey(kv);
+        int slot = KeelValOps.tableLookupI64(rt, spanId, depth, t, h, kv);
+        if (slot < 0) {
+            if (val instanceof Long) t.addI64I64(h, kv, ((Long) val).longValue());
+            else t.addRaw(h, kv, KeelRt.UNBOXED_I64, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+    }
+    static void mapInsertDiscardStr(Object rawRecv, String sk, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = fnvHashString(KeelRt.FNV_OFFSET, sk);
+        int slot = KeelValOps.tableLookupStr(t, h, sk);
+        if (slot < 0) {
+            if (val instanceof Long) t.addRaw(h, 0L, sk, ((Long) val).longValue(), KeelRt.UNBOXED_I64);
+            else t.addRaw(h, 0L, sk, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+    }
+    static void mapInsertDiscardObj(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.hashValueSlow(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
+        int slot = KeelValOps.tableLookupObj(rt, spanId, depth, t, h, key);
+        if (slot < 0) {
+            if (val instanceof Long) t.addRaw(h, 0L, key, ((Long) val).longValue(), KeelRt.UNBOXED_I64);
+            else t.addRaw(h, 0L, key, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+    }
+    static Object mapGetI64(KeelRt rt, int depth, int spanId, Object rawRecv, long kv) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.fnvIntKey(kv);
+        int slot = KeelValOps.tableLookupI64(rt, spanId, depth, t, h, kv);
+        return slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+    }
+    static Object mapGetStr(Object rawRecv, String sk) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = fnvHashString(KeelRt.FNV_OFFSET, sk);
+        int slot = KeelValOps.tableLookupStr(t, h, sk);
+        return slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+    }
+    static Object mapGetObj(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.hashValueSlow(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
+        int slot = KeelValOps.tableLookupObj(rt, spanId, depth, t, h, key);
+        return slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+    }
+    static Object mapRemoveI64(KeelRt rt, int depth, int spanId, Object rawRecv, long kv) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.fnvIntKey(kv);
+        int slot = KeelValOps.tableLookupI64(rt, spanId, depth, t, h, kv);
+        if (slot < 0) return KeelRt.OPT_NONE;
+        Object prev = t.someItemAt(slot);
+        t.removeAt(slot);
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
+    static Object mapRemoveStr(Object rawRecv, String sk) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = fnvHashString(KeelRt.FNV_OFFSET, sk);
+        int slot = KeelValOps.tableLookupStr(t, h, sk);
+        if (slot < 0) return KeelRt.OPT_NONE;
+        Object prev = t.someItemAt(slot);
+        t.removeAt(slot);
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
+    static Object mapRemoveObj(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.hashValueSlow(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
+        int slot = KeelValOps.tableLookupObj(rt, spanId, depth, t, h, key);
+        if (slot < 0) return KeelRt.OPT_NONE;
+        Object prev = t.someItemAt(slot);
+        t.removeAt(slot);
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
+    static Object mapInsertSyncI64(KeelRt rt, int depth, int spanId, Object rawRecv, long kv, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.fnvIntKey(kv);
+        int slot = KeelValOps.tableLookupI64(rt, spanId, depth, t, h, kv);
+        Object prev = slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+        if (slot < 0) {
+            if (val instanceof Long) t.addI64I64(h, kv, ((Long) val).longValue());
+            else t.addRaw(h, kv, KeelRt.UNBOXED_I64, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
+    static Object mapInsertSyncStr(Object rawRecv, String sk, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = fnvHashString(KeelRt.FNV_OFFSET, sk);
+        int slot = KeelValOps.tableLookupStr(t, h, sk);
+        Object prev = slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+        if (slot < 0) {
+            if (val instanceof Long) t.addRaw(h, 0L, sk, ((Long) val).longValue(), KeelRt.UNBOXED_I64);
+            else t.addRaw(h, 0L, sk, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
+    static Object mapInsertSyncObj(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
+        KeelRt.KTable t = unwrapMap(rawRecv);
+        long h = KeelValOps.hashValueSlow(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
+        int slot = KeelValOps.tableLookupObj(rt, spanId, depth, t, h, key);
+        Object prev = slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+        if (slot < 0) {
+            if (val instanceof Long) t.addRaw(h, 0L, key, ((Long) val).longValue(), KeelRt.UNBOXED_I64);
+            else t.addRaw(h, 0L, key, 0L, val);
+        } else {
+            t.replaceAt(slot, val);
+        }
+        if (rawRecv instanceof KeelRt.KMutable) ((KeelRt.KMutable) rawRecv).version++;
+        return prev;
+    }
     public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
-        return mapInsert(rt, depth, spanId, rawRecv, key, val, true);
+        return KeelRt.mapInsertSync(rt, depth, spanId, rawRecv, key, val);
     }
     public static void mapInsertDiscard(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
-        mapInsert(rt, depth, spanId, rawRecv, key, val, false);
-    }
-    static Object mapInsert(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val, boolean used) {
-        KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
-        long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        Object prev = used && slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
-        if (slot < 0) t.add(h, key, val);
-        else t.replaceAt(slot, val);
-        bumpVersion(rawRecv);
-        return prev;
+        KeelRt.mapInsertDiscard(rt, depth, spanId, rawRecv, key, val);
     }
     public static int setInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KSet) unwrapContents(rawRecv)).table;
@@ -1051,10 +1177,7 @@ final class KeelColOps {
         return 1;
     }
     public static Object mapGetSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
-        KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
-        long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        return slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+        return KeelRt.mapGetSync(rt, depth, spanId, rawRecv, key);
     }
     public static int colContainsSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         Object c = unwrapContents(rawRecv);
@@ -1063,14 +1186,7 @@ final class KeelColOps {
         return KeelValOps.tableLookup(rt, spanId, depth, t, h, key) >= 0 ? 1 : 0;
     }
     public static Object mapRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
-        KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
-        long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        if (slot < 0) return KeelRt.OPT_NONE;
-        Object prev = t.someItemAt(slot);
-        t.removeAt(slot);
-        bumpVersion(rawRecv);
-        return prev;
+        return KeelRt.mapRemoveSync(rt, depth, spanId, rawRecv, key);
     }
     public static int setRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KSet) unwrapContents(rawRecv)).table;
