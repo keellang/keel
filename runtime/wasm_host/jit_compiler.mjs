@@ -539,6 +539,8 @@ export function ensureVmOps(rt, fn) {
       opId = OP_COLL_INSERT_PRIM;
       s.discard = !hasRecover && useCount[d] === 0;
       aux = s;
+    } else if (opId === OP_COLL_SYNC && s.imm === "remove") {
+      s.discard = !hasRecover && useCount[d] === 0;
     } else if (opId === OP_CALL_DIRECT && s.aux && s.argc === s.aux.params.length) {
       const callee = s.aux;
       if (callee.fastExec) {
@@ -825,6 +827,26 @@ export function ensureVmOps(rt, fn) {
       }
     }
   }
+  let hasLoop = false;
+  for (let lp = 0; lp < code.length; lp += 4) {
+    const lop = code[lp], ld = code[lp + 1], la1 = code[lp + 3], lq = lp >> 2;
+    if (lop === OP_TERM_GOTO) { if (ld <= lp) { hasLoop = true; break; } }
+    else if (lop === OP_TERM_BRANCH || lop === OP_BR_LE_K || lop === OP_BR_LT_K ||
+             lop === OP_BR_GT_K || lop === OP_BR_EQ_K || lop === OP_BR_EQ_K_EDGE ||
+             lop === OP_BR_TAG) { if (ld <= lp || la1 <= lp) { hasLoop = true; break; } }
+    else if (lop === OP_BR_LT || lop === OP_BR_LT_EDGE) {
+      const ts = auxArr[lq];
+      if (ts[0] <= lp || ts[1] <= lp) { hasLoop = true; break; }
+    } else if (lop === OP_TERM_SWITCH) {
+      if (ld <= lp) { hasLoop = true; break; }
+      const cs = auxArr[lq];
+      for (let ci = 0; ci < cs.length; ci += 3) {
+        if (cs[ci + 2] <= lp) { hasLoop = true; break; }
+      }
+      if (hasLoop) break;
+    }
+  }
+  fn.hasLoop = hasLoop;
   fn.vmCode = code;
   fn.vmChanAwait = chanAwait;
   fn.vmAux = auxArr;
@@ -938,7 +960,7 @@ export function buildSyncVmFn(rt, fn) {
     }
     let prep = `if(!_s)_s=E.ensureJitSlots(rt,sp,${slotCount});`;
     for (const k of sync) prep += `_s[${k}]=${R(k)};`;
-    return `{${prep}const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.execSlowSyncOp(${op},sites[${q}],_s,${a0},${a1},big[${q}],depth);}finally{rt.vmSp=sv;}}`;
+    return `{${prep}const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=E.execSlowSyncOp(rt,${op},sites[${q}],_s,${a0},${a1},big[${q}],depth);}finally{rt.vmSp=sv;}}`;
   };
   const relExpr = (q, d, a0, a1, opSym) =>
     `{const va=${R(a0)},vb=${R(a1)};${R(d)}=((typeof va==="bigint"&&typeof vb==="bigint")||(typeof va==="number"&&typeof vb==="number")?va${opSym}vb:E.binary(sites[${q}].at,${JSON.stringify(opSym)},va,vb));}`;
@@ -984,6 +1006,8 @@ export function buildSyncVmFn(rt, fn) {
       case OP_PAYLOAD_1: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a1;}`); break;
       case OP_PAYLOAD_2: body.push(`{const va=${R(a0)};if(va._wLayout!==null)E.materializeWasmVariant(va);${R(d)}=va.a2;}`); break;
       case OP_TUPLE_GET: body.push(`${R(d)}=${R(a0)}.items[${a1}];`); break;
+      case OP_BIN_INT_ADD: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va+vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va+vb;}`); break;
+      case OP_BIN_INT_SUB: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va-vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va-vb;}`); break;
       case OP_BIN_INT_ADD_K: body.push(`{const r=${R(a0)}+${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
       case OP_BIN_INT_SUB_K: body.push(`{const r=${R(a0)}-${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
       case OP_BIN_EQ_K: body.push(`${R(d)}=${R(a0)}===${needBig(q)};`); break;
@@ -1001,10 +1025,27 @@ export function buildSyncVmFn(rt, fn) {
       case OP_BIN_BIT_XOR: body.push(`${R(d)}=${R(a0)}^${R(a1)};`); break;
       case OP_BIN_BIT_AND_K: body.push(`${R(d)}=${R(a0)}&${needBig(q)};`); break;
       case OP_BIN_BIT_XOR_K: body.push(`${R(d)}=${R(a0)}^${needBig(q)};`); break;
+      case OP_BIN_EQ: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=_eq;else${emitSlow(op, q, d, a0, a1)}}`); break;
+      case OP_BIN_NE: body.push(`{const _eq=E.equalSync(${R(a0)},${R(a1)});if(_eq!==null)${R(d)}=!_eq;else${emitSlow(op, q, d, a0, a1)}}`); break;
       case OP_INT_WRAP_ADD_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}+${needBig(q)});`); break;
+      case OP_INT_WRAP_SUB_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${needBig(q)});`); break;
       case OP_INT_WRAP_MUL_K: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${needBig(q)});`); break;
       case OP_INT_WRAP_ADD: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}+${R(a1)});`); break;
+      case OP_INT_WRAP_SUB: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}-${R(a1)});`); break;
+      case OP_INT_WRAP_MUL: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}*${R(a1)});`); break;
+      case OP_INT_WRAP_SHL: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}<<(${R(a1)}&63n));`); break;
+      case OP_INT_WRAP_SHR: body.push(`${R(d)}=BigInt.asIntN(64,${R(a0)}>>(${R(a1)}&63n));`); break;
+      case OP_INT_WRAP_USHR: body.push(`${R(d)}=BigInt.asIntN(64,BigInt.asUintN(64,${R(a0)})>>(${R(a1)}&63n));`); break;
+      case OP_BIN_SHL: body.push(`{const vb=${R(a1)};if(vb<0n||vb>63n)throw new E.Panic("shift count out of range",sites[${q}].at);${R(d)}=BigInt.asIntN(64,${R(a0)}<<vb);}`); break;
+      case OP_BIN_SHR: body.push(`{const vb=${R(a1)};if(vb<0n||vb>63n)throw new E.Panic("shift count out of range",sites[${q}].at);${R(d)}=BigInt.asIntN(64,${R(a0)}>>vb);}`); break;
       case OP_BIN_USHR: body.push(`{const vb=${R(a1)};if(vb<0n||vb>63n)throw new E.Panic("shift count out of range",sites[${q}].at);${R(d)}=BigInt.asIntN(64,BigInt.asUintN(64,${R(a0)})>>vb);}`); break;
+      case OP_CELL_NEW: body.push(`${R(d)}={k:"cell",value:${R(a0)}};`); break;
+      case OP_CELL_GET: body.push(`${R(d)}=${R(a0)}.value;`); break;
+      case OP_CELL_SET: body.push(`${R(a0)}.value=${R(a1)};${R(d)}=E.unit;`); break;
+      case OP_TUPLE_MAKE: { const elems = Array.from(sites[q].args, (sl) => R(sl)).join(","); body.push(`${R(d)}=E.tuple([${elems}]);`); break; }
+      case OP_CONSTRUCT: { const elems = Array.from(sites[q].args, (sl) => R(sl)).join(","); body.push(`{const sc=sites[${q}].aux;${R(d)}={k:sc.kind,owner:sc.name,schema:sc,vals:[${elems}]};}`); break; }
+      case OP_SLICE_BORROW: body.push(`${R(d)}=E.slice(sites[${q}].at,E.contents(${R(a0)}),${R(a1)},true);`); break;
+      case OP_STRING_OP: { const sop = sites[q].imm; if (sop === "concat") body.push(`${R(d)}=${R(a0)}+${R(a1)};`); else if (sop === "push_slice") body.push(`{E.appendBytes(E.contents(${R(a0)}),${R(a1)}.data);${R(d)}=E.unit;}`); else body.push(emitSlow(op, q, d, a0, a1)); break; }
       case OP_VARIANT_1: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,1,${R(a0)},undefined,undefined,null);}`); break;
       case OP_VARIANT_2: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,2,${R(a0)},${R(a1)},undefined,null);}`); break;
       case OP_VARIANT_3: body.push(`{const vi=aux[${q}];${R(d)}=new E.Variant(vi.owner,vi.tag,3,${R(a0)},${R(a1)},${R(aux[q].a2)},null);}`); break;
@@ -1025,21 +1066,21 @@ export function buildSyncVmFn(rt, fn) {
       case OP_COLL_PUSH_BYTE_K: body.push(`{const va=${R(a0)},v=va.k==="builder"?va.value:E.contents(va),u=v.used;if(u>=v.data.length)E.growByteBuilder(v,u+1);v.data[u]=${a1};v.used=u+1;${R(d)}=E.unit;}`); break;
       case OP_STR_PUSH: body.push(`{const va=${R(a0)};E.pushStringFast(va.k==="builder"?va.value:E.contents(va),${R(a1)});${R(d)}=E.unit;}`); break;
       case OP_COLL_BYTE_AT: body.push(`{const va=${R(a0)},vb=${R(a1)},v=va.k==="bytes"?va:E.contents(va),ln=v.k==="byte_builder"?v.used:v.data.length;if(vb<0n||vb>=ln)throw new E.Panic("index out of bounds",sites[${q}].at);${R(d)}=E.BYTE_BIG[v.data[Number(vb)]];}`); break;
-      case OP_COLL_GET_LIST: body.push(`{const va=${R(a0)},vb=${R(a1)},v=va.k==="list"?va:E.contents(va);if(v.k==="list")${R(d)}=vb>=0n&&vb<v.items.length?E.some(v.items[Number(vb)]):E.none;else${emitSlow(op, q, d, a0, a1)}}`); break;
+      case OP_COLL_GET_LIST: body.push(`{const va=${R(a0)},vb=${R(a1)},v=va.k==="list"?va:E.contents(va);if(v.k==="list")${R(d)}=vb>=0n&&vb<v.items.length?E.some(v.items[Number(vb)]):E.none;else if(E.isPrimKey(vb))${R(d)}=E.tablePrimGetFromContents(v,vb);else${emitSlow(op, q, d, a0, a1)}}`); break;
       case OP_COLL_INSERT_PRIM: { const site = sites[q]; const valExpr = site.argc > 2 ? R(site.a2) : "undefined"; body.push(`{const va=${R(a0)},vb=${R(a1)};if(E.isPrimKey(vb))${R(d)}=E.tablePrimInsertDirect(va,vb,${valExpr},${!!site.discard});else${emitSlow(op, q, d, a0, a1)}}`); break; }
-      case OP_COLL_SYNC: { const sop = sites[q].imm; if (sop === "entries") body.push(`${R(d)}=E.tableEntries(E.contents(${R(a0)}));`); else if (sop === "snapshot") body.push(`{const v=E.contents(${R(a0)});${R(d)}=v.k==="list"?E.list(v.items.slice()):E.snapshotTable(v);}`); else if (sop === "join") body.push(`${R(d)}=E.contents(${R(a0)}).items.join(${R(a1)});`); else body.push(emitSlow(op, q, d, a0, a1)); break; }
-      case OP_FIELD_LEN: body.push(`{const va=${R(a0)},k=va.k;let nl;if(k==="bytes")nl=va.data.length;else if(k==="list")nl=va.items.length;else if(k==="map"||k==="set")nl=va.ordered.size;else{${R(d)}=E.field(sites[${q}].at,va,"len");nl=-1;}if(nl>=0)${R(d)}=nl<256?E.BYTE_BIG[nl]:BigInt(nl);}`); break;
+      case OP_COLL_SYNC: { const site = sites[q], sop = site.imm; if (sop === "entries") body.push(`${R(d)}=E.tableEntries(E.contents(${R(a0)}));`); else if (sop === "snapshot") body.push(`{const v=E.contents(${R(a0)});${R(d)}=v.k==="list"?E.list(v.items.slice()):E.snapshotTable(v);}`); else if (sop === "join") body.push(`${R(d)}=E.contents(${R(a0)}).items.join(${R(a1)});`); else if (sop === "remove") body.push(`{const va=${R(a0)},vb=${R(a1)};if(E.isPrimKey(vb))${R(d)}=E.tablePrimRemoveDirect(va,vb,${!!site.discard});else${emitSlow(op, q, d, a0, a1)}}`); else if (sop === "contains") body.push(`{const va=${R(a0)},vb=${R(a1)};if(E.isPrimKey(vb))${R(d)}=E.tablePrimContainsDirect(va,vb);else${emitSlow(op, q, d, a0, a1)}}`); else body.push(emitSlow(op, q, d, a0, a1)); break; }
+      case OP_FIELD_LEN: body.push(`{const va=${R(a0)},k=va.k;let nl;if(k==="bytes")nl=va.data.length;else if(k==="list")nl=va.items.length;else if(k==="map"||k==="set")nl=va.ordered===null?(va._base===null?va.prim.size:va._size):va.ordered.size;else{${R(d)}=E.field(sites[${q}].at,va,"len");nl=-1;}if(nl>=0)${R(d)}=nl<256?E.BYTE_BIG[nl]:BigInt(nl);}`); break;
       case OP_FIELD_GET: decls.push(`let _sc${q}=null,_si${q}=0;`); body.push(`{const va=${R(a0)};if(va.schema===_sc${q}&&_sc${q}!==null)${R(d)}=va.vals[_si${q}];else{const st=sites[${q}],v=(va.k==="class"||va.k==="record")?va:E.contents(va);if(v.k==="class"||v.k==="record"){const ix=v.schema.indexMap.get(st.imm);if(va===v){_sc${q}=v.schema;_si${q}=ix;}${R(d)}=v.vals[ix];}else ${R(d)}=E.fieldOther(st.at,v,st.imm);}}`); break;
       case OP_FIELD_SET: decls.push(`let _fc${q}=null,_fi${q}=0;`); body.push(`{const va=${R(a0)},vb=${R(a1)};if(va.k==="class"){if(va.schema!==_fc${q}){_fi${q}=va.schema.indexMap.get(sites[${q}].imm);_fc${q}=va.schema;}va.vals[_fi${q}]=vb;}else{const rec=E.contents(va),ix=rec.schema.indexMap.get(sites[${q}].imm),vs=rec.vals.slice();vs[ix]=vb;va.value={k:rec.k,owner:rec.owner,schema:rec.schema,vals:vs};}${R(d)}=E.unit;}`); break;
       case OP_CALL_DIRECT_FAST: {
         const site = sites[q], n = site.argc, fe = site.aux.fastExec;
         const argArr = n > 0 ? Array.from({ length: n }, (_, i) => R(site.args[i])).join(",") : "";
         if (fe.isFastJ1J) {
-          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ1J(cl.fastExec,${R(a0)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)}],1);}finally{rt.vmSp=sv;}}}`);
+          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?E.callFastJ1J(rt,cl.fastExec,${R(a0)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)}],1);}finally{rt.vmSp=sv;}}}`);
         } else if (fe.isFastJ2J) {
-          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?rt.callFastJ2J(cl.fastExec,${R(a0)},${R(a1)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)},${R(a1)}],2);}finally{rt.vmSp=sv;}}}`);
+          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,_fr=(rt.maxDepth>260&&nd<256)?E.callFastJ2J(rt,cl.fastExec,${R(a0)},${R(a1)},nd):E.FAST_DEOPT_SENTINEL;if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,[${R(a0)},${R(a1)}],2);}finally{rt.vmSp=sv;}}}`);
         } else {
-          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?rt.callFastC1YJ(fe,${n > 0 ? R(a0) : "undefined"},nd):rt.tryCallFast(fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=rt.tryCallFast(fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;const ca=[${argArr}];try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,ca,${n});}finally{rt.vmSp=sv;}}}`);
+          body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",sites[${q}].at);const cl=sites[${q}].aux,fe=cl.fastExec;let _fr=E.FAST_DEOPT_SENTINEL;if(rt.maxDepth>260&&nd<256){_fr=fe.isFastC1YJ?E.callFastC1YJ(rt,fe,${n > 0 ? R(a0) : "undefined"},nd):E.tryCallFast(rt,fe,[${argArr}],nd);if(_fr===E.FAST_DEOPT_SENTINEL&&fe.isFastC1YJ)_fr=E.tryCallFast(rt,fe,[${argArr}],nd);}if(_fr!==E.FAST_DEOPT_SENTINEL)${R(d)}=_fr;else{const sv=rt.vmSp;rt.vmSp=sp+1;const ca=[${argArr}];try{${R(d)}=rt.callSync(null,null,nd,sites[${q}].at,cl,ca,${n});}finally{rt.vmSp=sv;}}}`);
         }
         break;
       }
@@ -1047,7 +1088,7 @@ export function buildSyncVmFn(rt, fn) {
         const ci = vcall[q], n = ci.argc, sargs = ci.args;
         const passArgs = n > 0 ? Array.from({ length: n }, (_, i) => i === 0 ? R(a0) : i === 1 ? R(a1) : i === 2 ? R(ci.a2) : R(sargs[i])).join(",") : "";
         const callSuffix = n > 0 ? `,${passArgs}` : "";
-        body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",vcall[${q}].at);const cl=vcall[${q}].callee;let cj=nd<128?cl._jit:null;if(nd<128&&cj===undefined&&(cl._jitCalls=(cl._jitCalls||0)+1)>=32)cj=rt.compileSyncVmFn(cl);const sv=rt.vmSp;if(cj){rt.vmSp=sp+2;try{${R(d)}=cj(rt,nd,sp+1${callSuffix});}finally{rt.vmSp=sv;}}else{rt.vmSp=sp+1;const ca=[${passArgs}];try{${R(d)}=rt.runSyncVM(nd,vcall[${q}].at,cl,ca,${n},true);}finally{rt.vmSp=sv;}}}`);
+        body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",vcall[${q}].at);const cl=vcall[${q}].callee;let cj=nd<128?cl._jit:null;if(nd<128&&cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}const sv=rt.vmSp;if(cj){rt.vmSp=sp+2;try{${R(d)}=cj(rt,nd,sp+1${callSuffix});}finally{rt.vmSp=sv;}}else{rt.vmSp=sp+1;const ca=[${passArgs}];try{${R(d)}=rt.runSyncVM(nd,vcall[${q}].at,cl,ca,${n},true);}finally{rt.vmSp=sv;}}}`);
         break;
       }
       case OP_TAG_IS: body.push(`${R(d)}=${R(a0)}.tag===sites[${q}].imm;`); break;
@@ -1066,7 +1107,7 @@ export function buildSyncVmFn(rt, fn) {
         for (let i = 0; i < restLen; i++) restList.push(R(sargs[1 + i]));
         const restComma = restLen > 0 ? `,${restList.join(",")}` : "";
         const copyCa = restList.map((expr, i) => `ca[cln+${i}]=${expr};`).join("");
-        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=rt.tryCallFast(cl.fastExec,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined&&(cl._jitCalls=(cl._jitCalls||0)+1)>=32)cj=rt.compileSyncVmFn(cl);if(cj){const sv=rt.vmSp;rt.vmSp=sp+2;try{if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});}finally{rt.vmSp=sv;}_done=true;}}if(!_done){const sv=rt.vmSp;rt.vmSp=sp+1;const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}try{${R(d)}=rt.callSync(null,null,nd,st.at,cl,ca,tot);}finally{rt.vmSp=sv;}}}`);
+        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=E.tryCallFast(rt,cl.fastExec,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}if(cj){const sv=rt.vmSp;rt.vmSp=sp+2;try{if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});}finally{rt.vmSp=sv;}_done=true;}}if(!_done){const sv=rt.vmSp;rt.vmSp=sp+1;const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}try{${R(d)}=rt.callSync(null,null,nd,st.at,cl,ca,tot);}finally{rt.vmSp=sv;}}}`);
         break;
       }
       default: body.push(emitSlow(op, q, d, a0, a1)); break;
@@ -1255,6 +1296,8 @@ export function buildAsyncVmFn(rt, fn) {
       case OP_BIN_INT_ADD: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va+vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va+vb;}`); break;
       case OP_BIN_INT_SUB: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va-vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va-vb;}`); break;
       case OP_BIN_INT_MUL: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va*vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va*vb;}`); break;
+      case OP_BIN_INT_ADD: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va+vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va+vb;}`); break;
+      case OP_BIN_INT_SUB: body.push(`{const va=${R(a0)},vb=${R(a1)};if(typeof va==="bigint"){const r=va-vb;if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}else ${R(d)}=va-vb;}`); break;
       case OP_BIN_INT_ADD_K: body.push(`{const r=${R(a0)}+${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
       case OP_BIN_INT_SUB_K: body.push(`{const r=${R(a0)}-${needBig(q)};if(r<E.I64_MIN||r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=r;}`); break;
       case OP_BIN_BIT_AND: body.push(`${R(d)}=${R(a0)}&${R(a1)};`); break;
@@ -1364,7 +1407,7 @@ export function buildAsyncVmFn(rt, fn) {
         const ci = vcall[q], n = ci.argc, sargs = ci.args;
         const passArgs = n > 0 ? Array.from({ length: n }, (_, i) => i === 0 ? R(a0) : i === 1 ? R(a1) : i === 2 ? R(ci.a2) : R(sargs[i])).join(",") : "";
         const callSuffix = n > 0 ? `,${passArgs}` : "";
-        body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",vcall[${q}].at);const cl=vcall[${q}].callee;let cj=nd<128?cl._jit:null;if(nd<128&&cj===undefined&&(cl._jitCalls=(cl._jitCalls||0)+1)>=32)cj=rt.compileSyncVmFn(cl);const _sp=rt.vmSp;if(cj){rt.vmSp=_sp+2;try{${R(d)}=cj(rt,nd,_sp+1${callSuffix});}finally{rt.vmSp=_sp;}}else{rt.vmSp=_sp+1;try{${R(d)}=rt.runSyncVM(nd,vcall[${q}].at,cl,[${passArgs}],${n},true);}finally{rt.vmSp=_sp;}}}`);
+        body.push(`{const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",vcall[${q}].at);const cl=vcall[${q}].callee;let cj=nd<128?cl._jit:null;if(nd<128&&cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}const _sp=rt.vmSp;if(cj){rt.vmSp=_sp+2;try{${R(d)}=cj(rt,nd,_sp+1${callSuffix});}finally{rt.vmSp=_sp;}}else{rt.vmSp=_sp+1;try{${R(d)}=rt.runSyncVM(nd,vcall[${q}].at,cl,[${passArgs}],${n},true);}finally{rt.vmSp=_sp;}}}`);
         break;
       }
       default:

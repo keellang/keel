@@ -116,6 +116,14 @@ export function parseFastMetadata(rt, fn, metadata, exports, tableLen) {
       throw new Error("invalid Keel WASM fast param spec: " + sp);
     });
     if (fFunc.length !== wasmArity) throw new Error("invalid Keel WASM fast table arity");
+    const isFastYJ = parsedParams.length === 1 && parsedParams[0].k === 5 &&
+      fRet === "J" && fFunc.length === 5;
+    const isFastYJJ = parsedParams.length === 2 && parsedParams[0].k === 5 &&
+      parsedParams[1].k === 0 && fRet === "J" && fFunc.length === 6;
+    const isFastYJJJ = parsedParams.length === 3 && parsedParams[0].k === 5 &&
+      parsedParams[1].k === 0 && parsedParams[2].k === 0 && fRet === "J" && fFunc.length === 7;
+    const isFastYJJJJ = parsedParams.length === 4 && parsedParams[0].k === 5 &&
+      parsedParams[1].k === 0 && parsedParams[2].k === 0 && parsedParams[3].k === 0 && fRet === "J" && fFunc.length === 8;
     const isFastC1YJ = parsedParams.length === 1 && parsedParams[0].k === 10 &&
       parsedParams[0].codes.length === 2 && parsedParams[0].codes[0] === 3 && parsedParams[0].codes[1] === 0 &&
       retEnum === null && (fRet === "U" || fRet === "J" || fRet === "S");
@@ -124,7 +132,11 @@ export function parseFastMetadata(rt, fn, metadata, exports, tableLen) {
       retEnum === null && fRet === "J";
     fastExec = {
       fn: fFunc, tableIdx: ftIdx, params: parsedParams, ret: fRet, retEnum, mutates: fMut, wasmArity,
-      isFastC1YJ, c1Owner: isFastC1YJ ? parsedParams[0].owner : null, isFastJ1J, isFastJ2J,
+      isFastC1YJ,
+      isFastYJ,
+      isFastYJJ,
+      isFastYJJJ,
+      isFastYJJJJ, c1Owner: isFastC1YJ ? parsedParams[0].owner : null, isFastJ1J, isFastJ2J,
       argBuf: makePacked(wasmArity, 0), wbItems: [], wbPtr: [], wbIsF64: [], wbAllF64: [],
       wbClasses: [], wbClassPtrs: [], wbClassCodes: [],
       wbSbs: [], wbSbPtrs: [], wbSbInitUsed: [],
@@ -272,8 +284,41 @@ export function tryCallFast(rt, fe, args, depth) {
   if (rt.fastActive) return FAST_DEOPT_SENTINEL;
   if (fe.isFastJ1J) return callFastJ1J(rt, fe, args[0], depth);
   if (fe.isFastJ2J) return callFastJ2J(rt, fe, args[0], args[1], depth);
+  if ((fe.isFastYJJJJ || fe.isFastYJJJ || fe.isFastYJJ || fe.isFastYJ) &&
+      rt.fastReady && rt.fastBuf.byteLength !== 0 && rt.fastBase + 65600 <= rt.fastEnd) {
+    const b0 = args[0];
+    if (b0 && b0.k === "bytes" && b0._wPtr !== 0 && b0._wRt === rt) {
+      const i32 = rt.fastI32;
+      i32[7] = 0;
+      rt.fastActive = true;
+      let raw;
+      try {
+        if (fe.isFastYJJJJ) {
+          const a1 = args[1], a2 = args[2], a3 = args[3];
+          if (typeof a1 !== "bigint" || typeof a2 !== "bigint" || typeof a3 !== "bigint") return FAST_DEOPT_SENTINEL;
+          raw = fe.fn(b0._wPtr, b0.data.length, a1, a2, a3, depth, rt.fastBase, rt.fastEnd);
+        } else if (fe.isFastYJJJ) {
+          const a1 = args[1], a2 = args[2];
+          if (typeof a1 !== "bigint" || typeof a2 !== "bigint") return FAST_DEOPT_SENTINEL;
+          raw = fe.fn(b0._wPtr, b0.data.length, a1, a2, depth, rt.fastBase, rt.fastEnd);
+        } else if (fe.isFastYJJ) {
+          const a1 = args[1];
+          if (typeof a1 !== "bigint") return FAST_DEOPT_SENTINEL;
+          raw = fe.fn(b0._wPtr, b0.data.length, a1, depth, rt.fastBase, rt.fastEnd);
+        } else {
+          raw = fe.fn(b0._wPtr, b0.data.length, depth, rt.fastBase, rt.fastEnd);
+        }
+      } finally {
+        rt.fastActive = false;
+      }
+      if (rt.fastBuf.byteLength === 0) refreshFastViews(rt);
+      if (rt.fastI32[7] === 0) return raw;
+      rt.fastI32[7] = 0;
+      return FAST_DEOPT_SENTINEL;
+    }
+  }
   // Monomorphic fast path for 1-arg C|Owner|YJ (e.g. skip_ws, parse_int_val, parse_str).
-  if (fe.isFastC1YJ && rt.fastReady && rt.fastBuf === rt.memory.buffer && rt.fastBase + 65600 <= rt.fastEnd) {
+  if (fe.isFastC1YJ && rt.fastReady && rt.fastBuf.byteLength !== 0 && rt.fastBase + 65600 <= rt.fastEnd) {
     const a0 = args[0];
     if (a0 && a0.k === "class" && a0.owner === fe.c1Owner) {
       const vals = a0.vals;
@@ -463,7 +508,7 @@ export function tryCallFast(rt, fe, args, depth) {
   }
   const wantHeadroom = fe.retEnum !== null ? 4194304 : 65536;
   const needTotal = extraBytes + wantHeadroom;
-  if (!rt.fastReady || rt.fastBase + needTotal > rt.fastEnd || rt.fastBuf !== rt.memory.buffer) {
+  if (!rt.fastReady || rt.fastBase + needTotal > rt.fastEnd || rt.fastBuf.byteLength === 0) {
     if (!ensureFastMem(rt, needTotal)) {
       if (fe.retEnum === null || !ensureFastMem(rt, extraBytes + 65536)) return FAST_DEOPT_SENTINEL;
     }
@@ -772,7 +817,7 @@ export function tryCallFast(rt, fe, args, depth) {
       case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
       default: raw = ffn(...wasmArgs); break;
     }
-    if (rt.fastBuf !== rt.memory.buffer) refreshFastViews(rt);
+    if (rt.fastBuf.byteLength === 0) refreshFastViews(rt);
     if (rt.fastI32[7] === 2 && fe.retEnum !== null && wbCount === 0 && wbClassCount === 0 && wbSbCount === 0 && wbMlCount === 0) {
       rt.fastI32[7] = 0;
       if (ensureFastMem(rt, (rt.fastEnd - rt.fastBase) + 16777216)) {
@@ -787,7 +832,7 @@ export function tryCallFast(rt, fe, args, depth) {
           case 9: raw = ffn(wasmArgs[0], wasmArgs[1], wasmArgs[2], wasmArgs[3], wasmArgs[4], wasmArgs[5], wasmArgs[6], wasmArgs[7], wasmArgs[8]); break;
           default: raw = ffn(...wasmArgs); break;
         }
-        if (rt.fastBuf !== rt.memory.buffer) refreshFastViews(rt);
+        if (rt.fastBuf.byteLength === 0) refreshFastViews(rt);
       } else {
         rt.fastI32[7] = 1;
       }
@@ -913,7 +958,7 @@ export function tryCallFast(rt, fe, args, depth) {
 }
 
 export function callFastC1YJ(rt, fe, obj, depth) {
-  if (rt.fastActive || !rt.fastReady || rt.fastBuf !== rt.memory.buffer || rt.fastBase + 65600 > rt.fastEnd) {
+  if (rt.fastActive || !rt.fastReady || rt.fastBuf.byteLength === 0 || rt.fastBase + 65600 > rt.fastEnd) {
     return FAST_DEOPT_SENTINEL;
   }
   if (!obj || obj.k !== "class" || obj.owner !== fe.c1Owner) return FAST_DEOPT_SENTINEL;
@@ -951,7 +996,7 @@ export function callFastC1YJ(rt, fe, obj, depth) {
 export function callFastJ1J(rt, fe, a0, depth) {
   if (rt.fastActive || typeof a0 !== "bigint") return FAST_DEOPT_SENTINEL;
   if (rt.fastBase > 180 * 1024 * 1024) compactFastArena(rt);
-  if (!rt.fastReady || rt.fastBuf !== rt.memory.buffer || rt.fastBase + 65600 > rt.fastEnd) {
+  if (!rt.fastReady || rt.fastBuf.byteLength === 0 || rt.fastBase + 65600 > rt.fastEnd) {
     if (!ensureFastMem(rt, 65600)) return FAST_DEOPT_SENTINEL;
   }
   const fcur = (rt.fastBase + 7) & ~7;
@@ -963,7 +1008,7 @@ export function callFastJ1J(rt, fe, a0, depth) {
   } finally {
     rt.fastActive = false;
   }
-  if (rt.fastBuf !== rt.memory.buffer) refreshFastViews(rt);
+  if (rt.fastBuf.byteLength === 0) refreshFastViews(rt);
   if (rt.fastI32[7] !== 0) {
     rt.fastI32[7] = 0;
     return FAST_DEOPT_SENTINEL;
@@ -974,7 +1019,7 @@ export function callFastJ1J(rt, fe, a0, depth) {
 export function callFastJ2J(rt, fe, a0, a1, depth) {
   if (rt.fastActive || typeof a0 !== "bigint" || typeof a1 !== "bigint") return FAST_DEOPT_SENTINEL;
   if (rt.fastBase > 180 * 1024 * 1024) compactFastArena(rt);
-  if (!rt.fastReady || rt.fastBuf !== rt.memory.buffer || rt.fastBase + 65600 > rt.fastEnd) {
+  if (!rt.fastReady || rt.fastBuf.byteLength === 0 || rt.fastBase + 65600 > rt.fastEnd) {
     if (!ensureFastMem(rt, 65600)) return FAST_DEOPT_SENTINEL;
   }
   const fcur = (rt.fastBase + 7) & ~7;
@@ -986,7 +1031,7 @@ export function callFastJ2J(rt, fe, a0, a1, depth) {
   } finally {
     rt.fastActive = false;
   }
-  if (rt.fastBuf !== rt.memory.buffer) refreshFastViews(rt);
+  if (rt.fastBuf.byteLength === 0) refreshFastViews(rt);
   if (rt.fastI32[7] !== 0) {
     rt.fastI32[7] = 0;
     return FAST_DEOPT_SENTINEL;
