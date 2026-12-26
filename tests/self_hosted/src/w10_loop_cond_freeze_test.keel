@@ -1,0 +1,292 @@
+package keel_self_hosted_tests version "1.0.0"
+module w10_loop_cond_freeze_test
+
+import package std module path
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module build.build_cache as bc
+
+fn w10_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w10_has_sub(hay: String, needle: String) -> Bool / {} = match w10_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn w10_count_sub(hay: String, needle: String) -> Int / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 || nb.len > hb.len { return 0 }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  let mut n = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb {
+      n = n + 1
+      i = i + nb.len
+    } else {
+      i = i + 1
+    }
+  }
+  n
+}
+
+fn w10_slice_from(hay: String, idx: Int) -> String / {} =
+  match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay }
+
+fn w10_slice_until(hay: String, marker: String) -> String / {} = match w10_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w10_fn_slice(ll: String, name: String) -> Result[String, String] / {} {
+  let marker = "; fn ${name}\n"
+  let start = match w10_find_sub(ll, marker) { .Some(i) => i, .None => return .Err("missing fn ${name}") }
+  let wslice = w10_slice_until(w10_slice_from(ll, start), "\n}\n")
+  match w10_find_sub(wslice, "@keel_unbox_") {
+    .None => .Ok(wslice),
+    .Some(ustart) => {
+      let after = w10_slice_from(wslice, ustart)
+      let sym = w10_slice_until(after, "(")
+      let def_marker = "define internal fastcc i32 ${sym}("
+      match w10_find_sub(ll, def_marker) {
+        .Some(dstart) => .Ok(wslice.concat("\n").concat(w10_slice_until(w10_slice_from(ll, dstart), "\n}\n"))),
+        .None => .Ok(wslice)
+      }
+    }
+  }
+}
+
+fn w10_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_w10_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+pub fn test_w10_ro_bounds_k_conditional() -> Result[Unit, String] / {IO, Mut} {
+  let src = [
+    "fn k_conditional(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv {",
+    "      acc = acc.wrapping_add(av - bv)",
+    "    } else {",
+    "      acc = acc.wrapping_add(bv - av)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_unit(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if (av & 1) == 0 {",
+    "      acc = acc.wrapping_add(av)",
+    "    } else {",
+    "      acc = acc.wrapping_sub(bv)",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_neg_start(a: MutList[Int], b: MutList[Int], start: Int, n: Int) -> Int / Mut {",
+    "  let mut i = start",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    let av = a[i]",
+    "    let bv = b[i]",
+    "    if av > bv { acc = acc.wrapping_add(av) } else { acc = acc.wrapping_add(bv) }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn k_cond_post_inc(a: MutList[Int], b: MutList[Int], n: Int) -> Int / Mut {",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < n {",
+    "    if (i & 1) == 0 {",
+    "      i = i + 1",
+    "      acc = acc.wrapping_add(a[i])",
+    "    } else {",
+    "      acc = acc.wrapping_add(b[i])",
+    "      i = i + 1",
+    "    }",
+    "  }",
+    "  acc",
+    "}",
+    "fn main() -> Unit / {IO, Mut} {",
+    "  let a = MutList[Int].new()",
+    "  let b = MutList[Int].new()",
+    "  a.push(10); a.push(3); a.push(8); a.push(1)",
+    "  b.push(4); b.push(9); b.push(8); b.push(7)",
+    "  let ok1 = k_conditional(a, b, 4)",
+    "  let ok2 = k_conditional(a, b, 0)",
+    "  let ok3 = k_conditional(a, b, -5)",
+    "  let ok4 = k_cond_unit(a, b, 4)",
+    "  let oob1 = match recover { k_conditional(a, b, 5) } { .Ok(_) => \"no_panic\", .Err(f) => f.primary }",
+    "  let oob2 = match recover { k_cond_unit(a, b, 5) } { .Ok(_) => \"no_panic\", .Err(f) => f.primary }",
+    "  let oob3 = match recover { k_cond_neg_start(a, b, -1, 2) } { .Ok(_) => \"no_panic\", .Err(f) => f.primary }",
+    "  let ok5 = k_cond_post_inc(a, b, 3)",
+    "  ignore(io.println(\"\${ok1}|\${ok2}|\${ok3}|\${ok4}|\${oob1}|\${oob2}|\${oob3}|\${ok5}\"))",
+    "}"
+  ].join("\n")
+
+  let raw_v = ir_source.lower("w10_ro_cond.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let ll_opt = lemit.emit_program(labi.native64(), opt_v)
+
+  let kc_opt = w10_fn_slice(ll_opt, "k_conditional")?
+  let ku_opt = w10_fn_slice(ll_opt, "k_cond_unit")?
+  let kp_opt = w10_fn_slice(ll_opt, "k_cond_post_inc")?
+
+  if !w10_has_sub(kc_opt, "%rob.st.") || w10_count_sub(kc_opt, "; keel.inline_ro_hoisted_index elem=i64 proven=1") != 2 {
+    return .Err("expected k_conditional to prove RoBounds on both a[i] and b[i]")
+  }
+  if !w10_has_sub(ku_opt, "%rob.st.") || w10_count_sub(ku_opt, "; keel.inline_ro_hoisted_index elem=i64 proven=1") != 2 {
+    return .Err("expected k_cond_unit (Unit-param join) to prove RoBounds on both a[i] and b[i]")
+  }
+  if w10_has_sub(kp_opt, "%rob.st.") || w10_has_sub(kp_opt, "proven=1") {
+    return .Err("negative guard violated: k_cond_post_inc must NOT prove RoBounds")
+  }
+
+  let dir = w10_temp_dir("ro_cond")?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "w10_ro_cond${suffix}")
+  let rt_dir = lc.default_runtime_dir()?
+  match lc.emit_executable(.None, false, .ArchHost, rt_dir, exe, opt_v) {
+    .Err(e) => { bc.remove_tree(dir); return .Err("emit_executable failed: ${e}") },
+    .Ok(_) => unit
+  }
+  // ok1 = |10-4|+|3-9|+|8-8|+|1-7| = 6+6+0+6 = 18
+  // ok4 = +10 -9 +8 -7 = 2
+  // ok5 = a[1](3) + b[1](9) + a[3](1) = 13
+  let want = "18|0|0|2|index out of bounds|index out of bounds|index out of bounds|13"
+  let (rc1, out1_b, err1_b) = lc.run_executable_args(exe, [], .None, [])?
+  let out1 = out1_b.to_string()?
+  let (rc2, out2_b, err2_b) = lc.run_executable_args(exe, [], .None, [("KEEL_GC_STRESS", "1")])?
+  let out2 = out2_b.to_string()?
+  bc.remove_tree(dir)
+  if rc1 != 0 || !w10_has_sub(out1, want) {
+    return .Err("native mismatch: rc=${rc1} out=${out1} err=${err1_b.to_string()?}")
+  }
+  if rc2 != 0 || !w10_has_sub(out2, want) {
+    return .Err("KEEL_GC_STRESS mismatch: rc=${rc2} out=${out2} err=${err2_b.to_string()?}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_w10_builder_freeze_to_string() -> Result[Unit, String] / {IO, Mut} {
+  let src = [
+    "fn build_unwrap_str(tag: Int) -> String / {} {",
+    "  let raw = Bytes.build { out =>",
+    "    if tag == 0 { unit }",
+    "    else if tag == 1 { out.push_string(\"hello_雪_🚀\") }",
+    "    else { out.push_byte(0xFF); out.push_byte(0xFE) }",
+    "  }",
+    "  match raw.to_string() { .Ok(s) => s, .Err(e) => panic(e) }",
+    "}",
+    "fn build_result_str(valid: Bool) -> Result[String, String] / {} {",
+    "  let raw = Bytes.build { out =>",
+    "    if valid { out.push_string(\"ok_αβ\") } else { out.push_byte(0xC0); out.push_byte(0xAF) }",
+    "  }",
+    "  raw.to_string()",
+    "}",
+    "fn build_multi_use() -> (Int, String) / {} {",
+    "  let raw = Bytes.build { out => out.push_string(\"keep\") }",
+    "  let n = raw.len",
+    "  let s = match raw.to_string() { .Ok(v) => v, .Err(e) => panic(e) }",
+    "  (n, s)",
+    "}",
+    "fn main() -> Unit / {IO, Mut} {",
+    "  let e0 = build_unwrap_str(0)",
+    "  let s1 = build_unwrap_str(1)",
+    "  let p1 = match recover { build_unwrap_str(2) } { .Ok(_) => \"no_panic\", .Err(f) => f.primary }",
+    "  let s2 = build_unwrap_str(1)",
+    "  let r1 = match build_result_str(true) { .Ok(v) => v, .Err(e) => e }",
+    "  let r2 = match build_result_str(false) { .Ok(v) => v, .Err(e) => e }",
+    "  let r3 = match build_result_str(true) { .Ok(v) => v, .Err(e) => e }",
+    "  let (mn, ms) = build_multi_use()",
+    "  ignore(io.println(\"\${e0.byte_len()}|\${s1}|\${p1}|\${s2}|\${r1}|\${r2}|\${r3}|\${mn}:\${ms}\"))",
+    "}"
+  ].join("\n")
+
+  let raw_v = ir_source.lower("w10_freeze_str.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let ll = lemit.emit_program(labi.native64(), opt_v)
+  let ll_raw = lemit.emit_program(labi.native64(), raw_v)
+
+  if w10_has_sub(ll_raw, "freeze_to_string") {
+    return .Err("expected unoptimized (non-`--opt`) LLVM IR to omit freeze_to_string for seed convergence")
+  }
+  if !w10_has_sub(ll, "freeze_to_string_unwrap\\00") {
+    return .Err("expected freeze_to_string_unwrap string constant in LLVM IR")
+  }
+  if !w10_has_sub(ll, "freeze_to_string\\00") {
+    return .Err("expected freeze_to_string string constant in LLVM IR")
+  }
+  let fu = w10_fn_slice(ll, "build_unwrap_str")?
+  let fr = w10_fn_slice(ll, "build_result_str")?
+  let fm = w10_fn_slice(ll, "build_multi_use")?
+  if w10_has_sub(fu, "@keel_rt_builder_freeze") {
+    return .Err("expected build_unwrap_str to fuse away @keel_rt_builder_freeze")
+  }
+  if w10_has_sub(fr, "@keel_rt_builder_freeze") {
+    return .Err("expected build_result_str to fuse away @keel_rt_builder_freeze")
+  }
+  if !w10_has_sub(fm, "@keel_rt_builder_freeze") {
+    return .Err("negative guard violated: build_multi_use must keep @keel_rt_builder_freeze")
+  }
+
+  let dir = w10_temp_dir("freeze_str")?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "w10_freeze_str${suffix}")
+  let rt_dir = lc.default_runtime_dir()?
+  match lc.emit_executable(.None, false, .ArchHost, rt_dir, exe, opt_v) {
+    .Err(e) => { bc.remove_tree(dir); return .Err("emit_executable failed: ${e}") },
+    .Ok(_) => unit
+  }
+  let want = "0|hello_雪_🚀|invalid UTF-8|hello_雪_🚀|ok_αβ|invalid UTF-8|ok_αβ|4:keep"
+  let (rc1, out1_b, err1_b) = lc.run_executable_args(exe, [], .None, [])?
+  let out1 = out1_b.to_string()?
+  let (rc2, out2_b, err2_b) = lc.run_executable_args(exe, [], .None, [("KEEL_GC_STRESS", "1")])?
+  let out2 = out2_b.to_string()?
+  bc.remove_tree(dir)
+  if rc1 != 0 || !w10_has_sub(out1, want) {
+    return .Err("native mismatch: rc=${rc1} out=${out1} err=${err1_b.to_string()?}")
+  }
+  if rc2 != 0 || !w10_has_sub(out2, want) {
+    return .Err("KEEL_GC_STRESS mismatch: rc=${rc2} out=${out2} err=${err2_b.to_string()?}")
+  }
+  .Ok(unit)
+}
