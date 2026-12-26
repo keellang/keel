@@ -1040,6 +1040,16 @@ final class KeelSchedOps {
         Object[] callArgs = extraArgs.length == 0 ? cb.caps : KeelColOps.concatArrays(cb.caps, extraArgs);
         return callSyncBridge(rt, cb.fnId, callArgs, spanId, depth);
     }
+    public static long callIndirectII_I(KeelRt rt, Object cloObj, long a, long b, int spanId, int depth) {
+        if (cloObj instanceof KeelRt.KClosure) {
+            KeelRt.KClosure cb = (KeelRt.KClosure) cloObj;
+            if (cb.caps.length == 0 && !rt.bounded && rt.maxDepth > 260 && depth < 256) {
+                int slot = rt.getFastII_ISlot(cb.fnId);
+                if (slot >= 0) return rt.dispatch.callFastII_I(slot, rt, depth, a, b);
+            }
+        }
+        return KeelRt.unboxI64(callIndirectSync(rt, cloObj, new Object[] { KeelRt.boxI64(a), KeelRt.boxI64(b) }, spanId, depth));
+    }
     public static Object callWitnessSync(KeelRt rt, int depth, int spanId, String method, Object[] args) {
         KeelRt.KEvidence ev = (KeelRt.KEvidence) args[0];
         String target = ev.name + "." + method;

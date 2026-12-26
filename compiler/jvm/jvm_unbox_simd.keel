@@ -7,8 +7,9 @@ import module jvm.jvm_cp as cp
 import module jvm.jvm_class as jc
 import module jvm.jvm_unbox_ops as uops
 
-// Wave 4 2-lane SIMD scalarization pass (`I64x2` -> `(long, long)`, `F64x2` -> `(double, double)`).
-// Rewrites non-escaping `I64x2`/`F64x2` SSA values and `TCell(TI64x2)`/`TCell(TF64x2)` cells
+// Wave 4/7.4 SIMD scalarization pass (`U8x16` -> SWAR `(long, long)`, `I64x2` -> `(long, long)`,
+// `F64x2` -> `(double, double)`).
+// Rewrites non-escaping `U8x16`/`I64x2`/`F64x2` SSA values and their `TCell(...)` cells
 // directly at IR level into scalar `TInt`/`TFloat` pairs so standard unbox cell promotion,
 // constant folding, stack-top carry, and HotSpot C2 register allocation eliminate 100% of
 // `KSimd`/`KCell`/`Object[]` allocations while preserving exact `eval_simd.keel` semantics.
@@ -47,6 +48,7 @@ fn max_ssa_simd(f: ir.Func) -> Int / {} {
 }
 
 fn is_vec2_ty(t: ir.IrTy) -> Bool / {} = match t {
+  .TU8x16 => true,
   .TI64x2 => true,
   .TF64x2 => true,
   _ => false
@@ -60,6 +62,14 @@ fn lane_ty_of(t: ir.IrTy) -> ir.IrTy / {} = match t {
 
 fn is_supported_vec2_producer(op: ir.Opcode, ty: ir.IrTy, argc: Int) -> Bool / {} = match op {
   .SimdOp(name) => match ty {
+    .TU8x16 =>
+      (name == "u8x16.splat" && argc == 1) ||
+      ((name == "u8x16.add" || name == "u8x16.sub" ||
+        name == "u8x16.sat_add" || name == "u8x16.sat_sub" ||
+        name == "u8x16.and" || name == "u8x16.or" || name == "u8x16.xor" ||
+        name == "u8x16.load_bytes" || name == "u8x16.load_slice") && argc == 2) ||
+      (name == "u8x16.not" && argc == 1) ||
+      (name == "u8x16.bitselect" && argc == 3),
     .TI64x2 =>
       (name == "i64x2.from_lanes" && argc == 2) ||
       (name == "i64x2.splat" && argc == 1) ||
@@ -94,10 +104,14 @@ fn is_supported_vec2_producer(op: ir.Opcode, ty: ir.IrTy, argc: Int) -> Bool / {
 fn is_supported_vec2_consumer(op: ir.Opcode, argc: Int, arg_idx: Int) -> Bool / {} = match op {
   .SimdOp(name) => {
     if name == "i64x2.extract" || name == "f64x2.extract" { return argc == 2 && arg_idx == 0 }
-    if name == "i64x2.wrapping_sum" || name == "f64x2.sum" { return argc == 1 && arg_idx == 0 }
+    if name == "i64x2.wrapping_sum" || name == "f64x2.sum" || name == "u8x16.sum_u64" || name == "u8x16.wrapping_sum" {
+      return argc == 1 && arg_idx == 0
+    }
     if name == "i64x2.shl" || name == "i64x2.shr" || name == "i64x2.ushr" { return argc == 2 && arg_idx == 0 }
     if name == "i64x2.replace" || name == "f64x2.replace" { return argc == 3 && arg_idx == 0 }
-    if name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" ||
+    if name == "u8x16.add" || name == "u8x16.sub" || name == "u8x16.sat_add" || name == "u8x16.sat_sub" ||
+       name == "u8x16.and" || name == "u8x16.or" || name == "u8x16.xor" ||
+       name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" ||
        name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" ||
        name == "i64x2.eq_mask" || name == "i64x2.lt_mask" || name == "i64x2.le_mask" ||
        name == "i64x2.gt_mask" || name == "i64x2.ge_mask" ||
@@ -108,13 +122,13 @@ fn is_supported_vec2_consumer(op: ir.Opcode, argc: Int, arg_idx: Int) -> Bool / 
        name == "f64x2.gt_mask" || name == "f64x2.ge_mask" {
       return argc == 2
     }
-    if name == "i64x2.neg" || name == "i64x2.not" ||
+    if name == "u8x16.not" || name == "i64x2.neg" || name == "i64x2.not" ||
        name == "f64x2.neg" || name == "f64x2.abs" || name == "f64x2.sqrt" || name == "f64x2.not" ||
        name == "f64x2.to_bits" || name == "f64x2.to_i64x2" ||
        name == "f64x2.from_bits" || name == "i64x2.to_f64x2" {
       return argc == 1 && arg_idx == 0
     }
-    if name == "i64x2.bitselect" || name == "f64x2.bitselect" { return argc == 3 }
+    if name == "u8x16.bitselect" || name == "i64x2.bitselect" || name == "f64x2.bitselect" { return argc == 3 }
     false
   },
   _ => false
@@ -152,7 +166,7 @@ pub fn scalarize_simd_func(f: ir.Func, const_lits: Map[String, uops.ScalarConst]
 
   let slot_tys_m = MutMap[Int, ir.IrTy].new()
   let known_ints = MutMap[Int, Int].new()
-  let cand_ty = MutMap[Int, ir.IrTy].new() // ssa -> TI64x2 | TF64x2 | TCell(TI64x2) | TCell(TF64x2)
+  let cand_ty = MutMap[Int, ir.IrTy].new() // ssa -> TU8x16 | TI64x2 | TF64x2 | TCell(...)
   let alive = MutMap[Int, Bool].new()
 
   bi = 0
@@ -348,30 +362,43 @@ pub fn scalarize_simd_func(f: ir.Func, const_lits: Map[String, uops.ScalarConst]
             } else if name == "i64x2.splat" || name == "f64x2.splat" {
               ignore(aliases_m.insert(dlo, ins.args[0]))
               ignore(aliases_m.insert(dhi, ins.args[0]))
+            } else if name == "u8x16.splat" {
+              out.push(ir.Instr(dlo, .TInt, .IntOp("__u8x16_splat"), [ins.args[0]], at))
+              ignore(aliases_m.insert(dhi, dlo))
+            } else if name == "u8x16.add" || name == "u8x16.sub" || name == "u8x16.sat_add" || name == "u8x16.sat_sub" {
+              let iop = if name == "u8x16.add" { "__u8x16_add" }
+                else if name == "u8x16.sub" { "__u8x16_sub" }
+                else if name == "u8x16.sat_add" { "__u8x16_sat_add" } else { "__u8x16_sat_sub" }
+              let (alo, ahi) = get_lanes(ins.args[0], .TU8x16, at)
+              let (blo, bhi) = get_lanes(ins.args[1], .TU8x16, at)
+              out.push(ir.Instr(dlo, .TInt, .IntOp(iop), [alo, blo], at))
+              out.push(ir.Instr(dhi, .TInt, .IntOp(iop), [ahi, bhi], at))
             } else if name == "i64x2.add" || name == "i64x2.sub" || name == "i64x2.mul" {
               let iop = if name == "i64x2.add" { "wrapping_add" } else if name == "i64x2.sub" { "wrapping_sub" } else { "wrapping_mul" }
               let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
               let (blo, bhi) = get_lanes(ins.args[1], .TI64x2, at)
               out.push(ir.Instr(dlo, .TInt, .IntOp(iop), [alo, blo], at))
               out.push(ir.Instr(dhi, .TInt, .IntOp(iop), [ahi, bhi], at))
-            } else if name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" {
-              let bop = if name == "i64x2.and" { "&" } else if name == "i64x2.or" { "|" } else { "^" }
-              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
-              let (blo, bhi) = get_lanes(ins.args[1], .TI64x2, at)
+            } else if name == "i64x2.and" || name == "i64x2.or" || name == "i64x2.xor" ||
+                      name == "u8x16.and" || name == "u8x16.or" || name == "u8x16.xor" {
+              let bop = if name == "i64x2.and" || name == "u8x16.and" { "&" }
+                else if name == "i64x2.or" || name == "u8x16.or" { "|" } else { "^" }
+              let (alo, ahi) = get_lanes(ins.args[0], ins.ty, at)
+              let (blo, bhi) = get_lanes(ins.args[1], ins.ty, at)
               out.push(ir.Instr(dlo, .TInt, .Binary(bop), [alo, blo], at))
               out.push(ir.Instr(dhi, .TInt, .Binary(bop), [ahi, bhi], at))
             } else if name == "i64x2.neg" {
               let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
               out.push(ir.Instr(dlo, .TInt, .IntOp("wrapping_neg"), [alo], at))
               out.push(ir.Instr(dhi, .TInt, .IntOp("wrapping_neg"), [ahi], at))
-            } else if name == "i64x2.not" {
-              let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
+            } else if name == "i64x2.not" || name == "u8x16.not" {
+              let (alo, ahi) = get_lanes(ins.args[0], ins.ty, at)
               out.push(ir.Instr(dlo, .TInt, .Unary("~"), [alo], at))
               out.push(ir.Instr(dhi, .TInt, .Unary("~"), [ahi], at))
-            } else if name == "i64x2.bitselect" {
-              let (mlo, mhi) = get_lanes(ins.args[0], .TI64x2, at)
-              let (alo, ahi) = get_lanes(ins.args[1], .TI64x2, at)
-              let (blo, bhi) = get_lanes(ins.args[2], .TI64x2, at)
+            } else if name == "i64x2.bitselect" || name == "u8x16.bitselect" {
+              let (mlo, mhi) = get_lanes(ins.args[0], ins.ty, at)
+              let (alo, ahi) = get_lanes(ins.args[1], ins.ty, at)
+              let (blo, bhi) = get_lanes(ins.args[2], ins.ty, at)
               let t1 = fresh(); let nm1 = fresh(); let t2 = fresh()
               out.push(ir.Instr(t1, .TInt, .Binary("&"), [mlo, alo], at))
               out.push(ir.Instr(nm1, .TInt, .Unary("~"), [mlo], at))
@@ -410,7 +437,8 @@ pub fn scalarize_simd_func(f: ir.Func, const_lits: Map[String, uops.ScalarConst]
                   out.push(ir.Instr(dhi, .TInt, .IntOp("__simd_sel_i64"), [ahi, ins.args[2], ins.args[1]], at))
                 }
               }
-            } else if name == "i64x2.load_bytes" || name == "i64x2.load_slice" {
+            } else if name == "i64x2.load_bytes" || name == "i64x2.load_slice" ||
+                      name == "u8x16.load_bytes" || name == "u8x16.load_slice" {
               out.push(ir.Instr(dlo, .TInt, .IntOp("__simd_load_lo_i64"), [ins.args[0], ins.args[1]], at))
               out.push(ir.Instr(dhi, .TInt, .IntOp("__simd_load_hi_i64"), [ins.args[0], ins.args[1]], at))
             } else if name == "f64x2.to_bits" || name == "f64x2.to_i64x2" {
@@ -548,6 +576,17 @@ pub fn scalarize_simd_func(f: ir.Func, const_lits: Map[String, uops.ScalarConst]
               .None => out.push(ir.Instr(ins.dst, .TFloat, .IntOp("__simd_sel_f64"), [alo, ahi, ins.args[1]], at))
             }
           },
+          .SimdOp("u8x16.sum_u64") if ins.args.len == 1 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TU8x16, at)
+            out.push(ir.Instr(ins.dst, .TInt, .IntOp("__u8x16_sum_u64"), [alo, ahi], at))
+          },
+          .SimdOp("u8x16.wrapping_sum") if ins.args.len == 1 && is_alive(ins.args[0]) => {
+            let (alo, ahi) = get_lanes(ins.args[0], .TU8x16, at)
+            let s0 = fresh(); let m = fresh()
+            out.push(ir.Instr(s0, .TInt, .IntOp("__u8x16_sum_u64"), [alo, ahi], at))
+            out.push(ir.Instr(m, .TInt, .Lit(.LInt(255)), [], at))
+            out.push(ir.Instr(ins.dst, .TInt, .Binary("&"), [s0, m], at))
+          },
           .SimdOp("i64x2.wrapping_sum") if ins.args.len == 1 && is_alive(ins.args[0]) => {
             let (alo, ahi) = get_lanes(ins.args[0], .TI64x2, at)
             out.push(ir.Instr(ins.dst, .TInt, .IntOp("wrapping_add"), [alo, ahi], at))
@@ -663,6 +702,36 @@ pub fn emit_simd_int_op(ctx: uops.EmitCtx, op: String, ins: ir.Instr, span_id: I
   if op == "__simd_hi_f64" {
     uops.load_val(ctx, ins.args[0])
     jc.invoke_static(c, p, uops.rt_cls, "simdUnpackHiF64", "(${uops.obj_desc})D")
+    return true
+  }
+  if op == "__u8x16_splat" {
+    uops.load_val(ctx, ins.args[0])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16Splat", "(J)J")
+    return true
+  }
+  if op == "__u8x16_add" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16Add", "(JJ)J")
+    return true
+  }
+  if op == "__u8x16_sub" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16Sub", "(JJ)J")
+    return true
+  }
+  if op == "__u8x16_sat_add" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16SatAdd", "(JJ)J")
+    return true
+  }
+  if op == "__u8x16_sat_sub" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16SatSub", "(JJ)J")
+    return true
+  }
+  if op == "__u8x16_sum_u64" {
+    uops.load_val(ctx, ins.args[0]); uops.load_val(ctx, ins.args[1])
+    jc.invoke_static(c, p, uops.rt_cls, "simdU8x16SumU64", "(JJ)J")
     return true
   }
   false

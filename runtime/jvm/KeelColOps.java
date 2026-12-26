@@ -93,7 +93,7 @@ final class KeelColOps {
         Object x = b.inner;
         b.frozen = true;
         b.inner = null;
-        return x instanceof KeelRt.KByteBuilder ? ((KeelRt.KByteBuilder) x).freezeBytes() : x;
+        return x instanceof KeelRt.KByteBuilder ? ((KeelRt.KByteBuilder) x).takeBytes() : x;
     }
     public static Object sliceBorrow(int spanId, Object recv, Object rangeObj) {
         KeelRt.KBytes view = asView(recv);
@@ -231,8 +231,8 @@ final class KeelColOps {
     }
     static int colLen(Object c) {
         if (c instanceof KeelRt.KList) return ((KeelRt.KList) c).size();
-        if (c instanceof KeelRt.KSet) return ((KeelRt.KSet) c).table.ordered.size();
-        if (c instanceof KeelRt.KMap) return ((KeelRt.KMap) c).table.ordered.size();
+        if (c instanceof KeelRt.KSet) return ((KeelRt.KSet) c).table.count;
+        if (c instanceof KeelRt.KMap) return ((KeelRt.KMap) c).table.count;
         if (c instanceof KeelRt.KBytes) return ((KeelRt.KBytes) c).len;
         if (c instanceof KeelRt.KSlice) return ((KeelRt.KSlice) c).len;
         if (c instanceof KeelRt.KByteBuilder) return ((KeelRt.KByteBuilder) c).len;
@@ -422,14 +422,7 @@ final class KeelColOps {
         }
         if (recv instanceof KeelRt.KMap) {
             KeelRt.KTable t = ((KeelRt.KMap) recv).table;
-            if ("entries".equals(op)) {
-                ArrayList<Object> out = new ArrayList<Object>(t.ordered.size());
-                for (int i = 0; i < t.ordered.size(); i++) {
-                    KeelRt.KEntry e = t.ordered.get(i);
-                    out.add(new KeelRt.KTuple(e.key, e.item));
-                }
-                return new KeelRt.KList(out);
-            }
+            if ("entries".equals(op)) return tableEntries(t);
             if ("snapshot".equals(op)) return new KeelRt.KMap(t.snapshot());
             return KeelValOps.tableOp(rt, spanId, depth, rawRecv, t, true, op, args);
         }
@@ -752,6 +745,44 @@ final class KeelColOps {
         if ((byteVal & ~255L) != 0L) KeelRt.panicByteRange(spanId);
         unwrapByteBuilder(bObj).fastPush((byte) byteVal);
     }
+    public static void checkByteRange(long byteVal, int spanId) {
+        if ((byteVal & ~255L) != 0L) KeelRt.panicByteRange(spanId);
+    }
+    public static void byteBuilderPushU64LE(Object bObj, long word) {
+        KeelRt.KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        KeelRt.LE_LONG.set(a, i, word);
+        bb.len = i + 8;
+    }
+    public static boolean byteBuilderTryPush8(
+        Object bObj,
+        long b0, long b1, long b2, long b3,
+        long b4, long b5, long b6, long b7
+    ) {
+        if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & ~255L) != 0L) return false;
+        KeelRt.KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        a[i] = (byte) b0;
+        a[i + 1] = (byte) b1;
+        a[i + 2] = (byte) b2;
+        a[i + 3] = (byte) b3;
+        a[i + 4] = (byte) b4;
+        a[i + 5] = (byte) b5;
+        a[i + 6] = (byte) b6;
+        a[i + 7] = (byte) b7;
+        bb.len = i + 8;
+        return true;
+    }
     public static void byteBuilderSetByte(Object bObj, long idx, long byteVal, int spanId) {
         KeelRt.KBuilder b = (KeelRt.KBuilder) bObj;
         if (b.frozen) throw new IllegalStateException("frozen builder");
@@ -916,15 +947,31 @@ final class KeelColOps {
         if (c instanceof KeelRt.KSet) return new KeelRt.KSet(((KeelRt.KSet) c).table.snapshot());
         return new KeelRt.KMap(((KeelRt.KMap) c).table.snapshot());
     }
-    public static Object mapEntries(Object recv) {
-        KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(recv)).table;
-        int n = t.ordered.size();
+    static Object tableEntries(KeelRt.KTable t) {
+        int n = t.count;
         ArrayList<Object> out = new ArrayList<Object>(n);
-        for (int i = 0; i < n; i++) {
-            KeelRt.KEntry e = t.ordered.get(i);
-            out.add(new KeelRt.KTuple(e.key, e.item));
+        if (n > 0) {
+            int[] on = t.orderNext;
+            Object[] tk = t.keys;
+            long[] tki = t.keyI64;
+            Object[] tv = t.items;
+            long[] tvi = t.itemI64;
+            for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+                Object ek = tk[cur];
+                Object ev = tv[cur];
+                if (ek == KeelRt.UNBOXED_I64 && ev == KeelRt.UNBOXED_I64) {
+                    out.add(KeelRt.KTuple.ofJJ(tki[cur], tvi[cur]));
+                } else {
+                    Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(tki[cur]) : ek;
+                    Object vObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(tvi[cur]) : ev;
+                    out.add(new KeelRt.KTuple(kObj, vObj));
+                }
+            }
         }
         return new KeelRt.KList(out);
+    }
+    public static Object mapEntries(Object recv) {
+        return tableEntries(((KeelRt.KMap) unwrapContents(recv)).table);
     }
     public static Object mapInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val) {
         return mapInsert(rt, depth, spanId, rawRecv, key, val, true);
@@ -935,18 +982,18 @@ final class KeelColOps {
     static Object mapInsert(KeelRt rt, int depth, int spanId, Object rawRecv, Object key, Object val, boolean used) {
         KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        Object prev = used && found != null ? KeelRt.some(found.item) : KeelRt.OPT_NONE;
-        if (found == null) t.add(h, key, val);
-        else t.replace(found, val);
+        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
+        Object prev = used && slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
+        if (slot < 0) t.add(h, key, val);
+        else t.replaceAt(slot, val);
         bumpVersion(rawRecv);
         return prev;
     }
     public static int setInsertSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KSet) unwrapContents(rawRecv)).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        if (found != null) return 0;
+        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
+        if (slot >= 0) return 0;
         t.add(h, key, KeelRt.UNIT);
         bumpVersion(rawRecv);
         return 1;
@@ -954,30 +1001,31 @@ final class KeelColOps {
     public static Object mapGetSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        return found != null ? KeelRt.some(found.item) : KeelRt.OPT_NONE;
+        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
+        return slot >= 0 ? t.someItemAt(slot) : KeelRt.OPT_NONE;
     }
     public static int colContainsSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         Object c = unwrapContents(rawRecv);
         KeelRt.KTable t = c instanceof KeelRt.KSet ? ((KeelRt.KSet) c).table : ((KeelRt.KMap) c).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        return KeelValOps.tableLookup(rt, spanId, depth, t, h, key) != null ? 1 : 0;
+        return KeelValOps.tableLookup(rt, spanId, depth, t, h, key) >= 0 ? 1 : 0;
     }
     public static Object mapRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KMap) unwrapContents(rawRecv)).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        if (found == null) return KeelRt.OPT_NONE;
-        t.remove(found);
+        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
+        if (slot < 0) return KeelRt.OPT_NONE;
+        Object prev = t.someItemAt(slot);
+        t.removeAt(slot);
         bumpVersion(rawRecv);
-        return KeelRt.some(found.item);
+        return prev;
     }
     public static int setRemoveSync(KeelRt rt, int depth, int spanId, Object rawRecv, Object key) {
         KeelRt.KTable t = ((KeelRt.KSet) unwrapContents(rawRecv)).table;
         long h = KeelValOps.hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
-        if (found == null) return 0;
-        t.remove(found);
+        int slot = KeelValOps.tableLookup(rt, spanId, depth, t, h, key);
+        if (slot < 0) return 0;
+        t.removeAt(slot);
         bumpVersion(rawRecv);
         return 1;
     }

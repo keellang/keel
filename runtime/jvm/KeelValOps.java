@@ -127,12 +127,25 @@ final class KeelValOps {
     }
     static long tableHash(KeelRt rt, int spanId, int depth, long h, KeelRt.KTable t, boolean isMap) {
         long sum = 0L;
-        for (int i = 0; i < t.ordered.size(); i++) {
-            KeelRt.KEntry e = t.ordered.get(i);
-            long ent = isMap ? hashValue(rt, spanId, depth, fnvWord(KeelRt.FNV_OFFSET, e.hash), e.item) : e.hash;
-            sum += ent;
+        if (t.count > 0) {
+            int[] on = t.orderNext;
+            long[] th = t.hashes;
+            Object[] tv = t.items;
+            long[] tvi = t.itemI64;
+            for (int cur = t.orderHead; cur >= 0; cur = on[cur]) {
+                long eh = th[cur];
+                long ent;
+                if (isMap) {
+                    Object ev = tv[cur];
+                    long vh = fnvWord(KeelRt.FNV_OFFSET, eh);
+                    ent = ev == KeelRt.UNBOXED_I64 ? fnvWriteInt(vh, tvi[cur]) : hashValue(rt, spanId, depth, vh, ev);
+                } else {
+                    ent = eh;
+                }
+                sum += ent;
+            }
         }
-        return fnvWord(fnvWord(fnvByte(h, isMap ? 0x16 : 0x15), (long) t.ordered.size()), sum);
+        return fnvWord(fnvWord(fnvByte(h, isMap ? 0x16 : 0x15), (long) t.count), sum);
     }
     static long nominalHash(KeelRt rt, int spanId, int depth, long h, String owner, Object key) {
         int fnId = rt.funcByName.get(owner + ".hash").intValue();
@@ -171,26 +184,54 @@ final class KeelValOps {
         if (key instanceof KeelRt.KSet) return tableHash(rt, spanId, depth, h, ((KeelRt.KSet) key).table, false);
         throw new IllegalStateException("value has no inherent Hashable");
     }
-    static KeelRt.KEntry tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
-        KeelRt.KEntry[] tab = t.buckets;
-        if (tab == null) return null;
-        for (KeelRt.KEntry e = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; e != null; e = e.next) {
-            if (e.hash == h && compareValue(rt, spanId, depth, true, e.key, key)) return e;
+    static int tableLookupI64(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, long kv) {
+        int[] tab = t.buckets;
+        if (tab == null) return -1;
+        long[] hashes = t.hashes;
+        long[] keyI64 = t.keyI64;
+        Object[] keys = t.keys;
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                if (ek == KeelRt.UNBOXED_I64) {
+                    if (keyI64[cur] == kv) return cur;
+                } else if (compareValue(rt, spanId, depth, true, ek, Long.valueOf(kv))) {
+                    return cur;
+                }
+            }
         }
-        return null;
+        return -1;
+    }
+    static int tableLookup(KeelRt rt, int spanId, int depth, KeelRt.KTable t, long h, Object key) {
+        if (key instanceof Long) return tableLookupI64(rt, spanId, depth, t, h, ((Long) key).longValue());
+        int[] tab = t.buckets;
+        if (tab == null) return -1;
+        long[] hashes = t.hashes;
+        Object[] keys = t.keys;
+        long[] keyI64 = t.keyI64;
+        int[] nexts = t.bucketNext;
+        for (int cur = tab[KeelRt.KTable.bucketIdx(h, tab.length - 1)]; cur >= 0; cur = nexts[cur]) {
+            if (hashes[cur] == h) {
+                Object ek = keys[cur];
+                Object kObj = ek == KeelRt.UNBOXED_I64 ? Long.valueOf(keyI64[cur]) : ek;
+                if (compareValue(rt, spanId, depth, true, kObj, key)) return cur;
+            }
+        }
+        return -1;
     }
     static Object tableOp(KeelRt rt, int spanId, int depth, Object rawRecv, KeelRt.KTable t, boolean isMap, String op, Object[] args) {
         Object key = args[1];
         long h = hashValue(rt, spanId, depth, KeelRt.FNV_OFFSET, key);
-        KeelRt.KEntry found = tableLookup(rt, spanId, depth, t, h, key);
-        boolean present = found != null;
-        Object prev = isMap && present ? KeelRt.some(found.item) : KeelRt.none();
+        int slot = tableLookup(rt, spanId, depth, t, h, key);
+        boolean present = slot >= 0;
+        Object prev = isMap && present ? t.someItemAt(slot) : KeelRt.none();
         if ("get".equals(op)) return prev;
         if ("contains".equals(op)) return Boolean.valueOf(present);
         if ("insert".equals(op)) {
             if (isMap) {
                 if (!present) t.add(h, key, args[2]);
-                else t.replace(found, args[2]);
+                else t.replaceAt(slot, args[2]);
                 KeelColOps.bumpVersion(rawRecv);
                 return prev;
             }
@@ -202,7 +243,7 @@ final class KeelValOps {
         }
         if ("remove".equals(op)) {
             if (present) {
-                t.remove(found);
+                t.removeAt(slot);
                 KeelColOps.bumpVersion(rawRecv);
             }
             return isMap ? prev : Boolean.valueOf(present);
@@ -295,12 +336,31 @@ final class KeelValOps {
         return false;
     }
     static boolean tablesEq(KeelRt rt, int spanId, int depth, boolean asKey, boolean values, KeelRt.KTable x, KeelRt.KTable y) {
-        if (x.ordered.size() != y.ordered.size()) return false;
-        for (int i = 0; i < x.ordered.size(); i++) {
-            KeelRt.KEntry e = x.ordered.get(i);
-            KeelRt.KEntry o = tableLookup(rt, spanId, depth, y, e.hash, e.key);
-            if (o == null) return false;
-            if (values && !compareValue(rt, spanId, depth, asKey, e.item, o.item)) return false;
+        if (x.count != y.count) return false;
+        if (x.count == 0) return true;
+        int[] on = x.orderNext;
+        long[] xh = x.hashes;
+        Object[] xk = x.keys;
+        long[] xki = x.keyI64;
+        Object[] xv = x.items;
+        long[] xvi = x.itemI64;
+        for (int cur = x.orderHead; cur >= 0; cur = on[cur]) {
+            Object ek = xk[cur];
+            int o = ek == KeelRt.UNBOXED_I64
+                ? tableLookupI64(rt, spanId, depth, y, xh[cur], xki[cur])
+                : tableLookup(rt, spanId, depth, y, xh[cur], ek);
+            if (o < 0) return false;
+            if (values) {
+                Object ev = xv[cur];
+                Object ov = y.items[o];
+                if (ev == KeelRt.UNBOXED_I64 && ov == KeelRt.UNBOXED_I64) {
+                    if (xvi[cur] != y.itemI64[o]) return false;
+                } else {
+                    Object evObj = ev == KeelRt.UNBOXED_I64 ? Long.valueOf(xvi[cur]) : ev;
+                    Object ovObj = ov == KeelRt.UNBOXED_I64 ? Long.valueOf(y.itemI64[o]) : ov;
+                    if (!compareValue(rt, spanId, depth, asKey, evObj, ovObj)) return false;
+                }
+            }
         }
         return true;
     }
@@ -483,18 +543,24 @@ final class KeelValOps {
             return sb.append(']').toString();
         }
         if (v instanceof KeelRt.KSet) {
-            ArrayList<KeelRt.KEntry> es = ((KeelRt.KSet) v).table.ordered;
+            KeelRt.KTable t = ((KeelRt.KSet) v).table;
             StringBuilder sb = new StringBuilder("Set[");
-            for (int i = 0; i < es.size(); i++) { if (i > 0) sb.append(", "); sb.append(showValue(rt, es.get(i).key)); }
+            boolean first = true;
+            for (int cur = t.orderHead; cur >= 0; cur = t.orderNext[cur]) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(showValue(rt, t.keyAt(cur)));
+            }
             return sb.append(']').toString();
         }
         if (v instanceof KeelRt.KMap) {
-            ArrayList<KeelRt.KEntry> es = ((KeelRt.KMap) v).table.ordered;
+            KeelRt.KTable t = ((KeelRt.KMap) v).table;
             StringBuilder sb = new StringBuilder("Map[");
-            for (int i = 0; i < es.size(); i++) {
-                if (i > 0) sb.append(", ");
-                KeelRt.KEntry e = es.get(i);
-                sb.append('(').append(showValue(rt, e.key)).append(", ").append(showValue(rt, e.item)).append(')');
+            boolean first = true;
+            for (int cur = t.orderHead; cur >= 0; cur = t.orderNext[cur]) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append('(').append(showValue(rt, t.keyAt(cur))).append(", ").append(showValue(rt, t.itemAt(cur))).append(')');
             }
             return sb.append(']').toString();
         }
