@@ -10,9 +10,14 @@
 static size_t parse_env_size(const char *name, size_t fallback) {
     const char *val = getenv(name);
     if (!val || !val[0]) return fallback;
+    unsigned char c0 = (unsigned char)val[0];
+    if (c0 < '0' || c0 > '9') return fallback;
+    errno = 0;
     char *end = NULL;
     unsigned long long parsed = strtoull(val, &end, 10);
-    if (!end || *end != '\0' || parsed == 0) return fallback;
+    if (errno != 0 || !end || *end != '\0' || parsed == 0 || parsed > (unsigned long long)SIZE_MAX) {
+        return fallback;
+    }
     if (parsed < KEEL_MIN_HEAP_BYTES) return KEEL_MIN_HEAP_BYTES;
     return (size_t)parsed;
 }

@@ -241,6 +241,7 @@ def _gh_api_download(endpoint: str, dest: Path) -> None:
             check=True,
             stdout=dst,
             stderr=subprocess.PIPE,
+            timeout=120,
         )
 
 

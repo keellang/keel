@@ -89,7 +89,7 @@ def host_mem_gb():
             pass
     elif sys.platform == "darwin":
         try:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=5)
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, encoding="utf-8", timeout=5)
             total_bytes = int(out.strip())
         except (OSError, ValueError, subprocess.SubprocessError):
             pass

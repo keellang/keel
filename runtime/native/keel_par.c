@@ -182,11 +182,15 @@ static uint32_t par_detect_hw_threads(void) {
 static uint32_t par_configured_threads(void) {
     const char *env = getenv("KEEL_PAR_THREADS");
     if (env && env[0]) {
-        char *end = NULL;
-        unsigned long parsed = strtoul(env, &end, 10);
-        if (end && *end == '\0' && parsed >= 1ul) {
-            if (parsed > KEEL_MAX_PAR_WORKERS) return KEEL_MAX_PAR_WORKERS;
-            return (uint32_t)parsed;
+        unsigned char c0 = (unsigned char)env[0];
+        if (c0 >= '0' && c0 <= '9') {
+            errno = 0;
+            char *end = NULL;
+            unsigned long parsed = strtoul(env, &end, 10);
+            if (errno == 0 && end && *end == '\0' && parsed >= 1ul) {
+                if (parsed > KEEL_MAX_PAR_WORKERS) return KEEL_MAX_PAR_WORKERS;
+                return (uint32_t)parsed;
+            }
         }
     }
     return par_detect_hw_threads();

@@ -447,12 +447,16 @@ class TestLintGuards(unittest.TestCase):
             self.assertGreaterEqual(len(_rules_with(rep_m, "LG-018")), 2)
 
     def test_tightened_wave7_baselines(self):
+        self.assertEqual(len(lg.BASELINES["unsafe_strto_fingerprints"]), 0)
+        self.assertEqual(len(lg.BASELINES["unchecked_wait_fingerprints"]), 0)
         self.assertEqual(len(lg.BASELINES["bool_param_mismatch_fingerprints"]), 0)
         self.assertEqual(len(lg.BASELINES["wasm_error_classes"]), 0)
         self.assertEqual(len(lg.BASELINES["jvm_ktable_remove_fingerprints"]), 0)
         self.assertEqual(lg.BASELINES["ci_missing_jvm_require_jobs"], frozenset())
         self.assertEqual(len(lg.BASELINES["silent_skip_fingerprints"]), 0)
         self.assertFalse(lg.BASELINES["release_missing_corpus_verify"])
+        self.assertEqual(len(lg.BASELINES["subprocess_no_timeout_fingerprints"]), 0)
+        self.assertEqual(len(lg.BASELINES["subprocess_no_encoding_fingerprints"]), 0)
 
     def test_live_repo_zero_errors(self):
         report = lg.run_all_guards(REPO_ROOT)

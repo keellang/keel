@@ -1202,12 +1202,14 @@ done:
     }
     for (int i = 0; i < 3; i++) {
         if (!threads[i]) continue;
-        WaitForSingleObject(threads[i], INFINITE);
+        DWORD tw = WaitForSingleObject(threads[i], INFINITE);
+        if (tw != WAIT_OBJECT_0) abort();
         CloseHandle(threads[i]);
     }
     if (pi.hThread) CloseHandle(pi.hThread);
     if (pi.hProcess) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD pw = WaitForSingleObject(pi.hProcess, INFINITE);
+        if (pw != WAIT_OBJECT_0 && !error) error = "io error";
         CloseHandle(pi.hProcess);
     }
     if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
@@ -1529,13 +1531,15 @@ static const char *run_batch_rsp_win(Process *p) {
                 if (ResumeThread(pi.hThread) == (DWORD)-1) {
                     DWORD resume_err = GetLastError();
                     TerminateProcess(pi.hProcess, 127);
-                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    DWORD pw = WaitForSingleObject(pi.hProcess, INFINITE);
+                    if (pw != WAIT_OBJECT_0 && !error) error = "io error";
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
                     char msg[128];
                     snprintf(msg, sizeof(msg), "ResumeThread failed (win32 error %lu)\n",
                              (unsigned long)resume_err);
                     write_job_launch_failure_win(norm_dir, idx, msg);
+                    if (error) break;
                     continue;
                 }
             }
@@ -1581,7 +1585,8 @@ static const char *run_batch_rsp_win(Process *p) {
         }
     }
     for (DWORD i = 0; i < active; i++) {
-        WaitForSingleObject(slots[i].proc, INFINITE);
+        DWORD pw = WaitForSingleObject(slots[i].proc, INFINITE);
+        if (pw != WAIT_OBJECT_0 && !error) error = "io error";
         CloseHandle(slots[i].proc);
     }
     if (job) CloseHandle(job);
@@ -2266,7 +2271,8 @@ static const char *run_dag_pool(Process *p) {
             in_job = AssignProcessToJobObject(job, pi.hProcess) != FALSE;
             if (ResumeThread(pi.hThread) == (DWORD)-1) {
                 TerminateProcess(pi.hProcess, 1);
-                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD pw = WaitForSingleObject(pi.hProcess, INFINITE);
+                if (pw != WAIT_OBJECT_0) error = "io error";
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 CloseHandle(parent_in);
@@ -2418,11 +2424,13 @@ static const char *run_dag_pool(Process *p) {
     }
     for (int32_t i = 0; i < spawned; i++) {
         if (workers[i].thread) {
-            WaitForSingleObject(workers[i].thread, INFINITE);
+            DWORD tw = WaitForSingleObject(workers[i].thread, INFINITE);
+            if (tw != WAIT_OBJECT_0) abort();
             CloseHandle(workers[i].thread);
         }
         if (workers[i].proc) {
-            WaitForSingleObject(workers[i].proc, INFINITE);
+            DWORD pw = WaitForSingleObject(workers[i].proc, INFINITE);
+            if (pw != WAIT_OBJECT_0 && !error) error = "io error";
             CloseHandle(workers[i].proc);
         }
     }

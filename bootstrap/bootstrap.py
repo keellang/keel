@@ -221,7 +221,7 @@ def emit(binary, work, stage):
     cwd.mkdir()
     output = cwd / f"stage{stage}.ll"
     subprocess.run([binary, "--emit-llvm", output, "--project", ROOT / "compiler"],
-                   cwd=cwd, env=clean_env(cwd), check=True)
+                   cwd=cwd, env=clean_env(cwd), check=True, timeout=600)
     if not output.stat().st_size:
         raise ValueError(f"{output} is empty")
     return output
@@ -240,7 +240,7 @@ def compile_runtime_objs(clang, runtime, obj_dir, jobs=None, opt="-O1"):
 
     def _compile_one(src):
         obj = obj_dir / (src.stem + OBJ)
-        subprocess.run([clang, "-std=c11", opt, f"-I{runtime}", "-c", src, "-o", obj], check=True)
+        subprocess.run([clang, "-std=c11", opt, f"-I{runtime}", "-c", src, "-o", obj], check=True, timeout=300)
         return obj
 
     if workers <= 1:
@@ -754,5 +754,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, lzma.LZMAError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, lzma.LZMAError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         sys.exit(f"bootstrap failed: {error}")

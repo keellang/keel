@@ -48,21 +48,10 @@ LAYER_RANK: Dict[str, int] = {
 # Exact per-occurrence fingerprint baselines on 7388936 (post-Wave 7.1-7.4, multiset ratchets).
 # Replacing a grandfathered defect with a different one elsewhere fails immediately.
 BASELINES = {
-    # LG-005: Counter of "<rel>:<fn>:<normalized_call>"
-    "unsafe_strto_fingerprints": Counter({
-        "runtime/native/keel_gc.c:parse_env_size:strtoull(val,&end,10)": 1,
-        "runtime/native/keel_par.c:par_configured_threads:strtoul(env,&end,10)": 1,
-    }),
-    # LG-006: Counter of "<rel>:<normalized_stmt>"
-    # Includes 5 Wave 7.2 teardown/abort joins in keel_host_os.c (lines 1532, 1584,
-    # 2269, 2421, 2425); flagged for follow-up return-value check + runtime_snapshot sync.
-    "unchecked_wait_fingerprints": Counter({
-        "runtime/native/keel_host_os.c:WaitForSingleObject(threads[i],INFINITE)": 1,
-        "runtime/native/keel_host_os.c:WaitForSingleObject(pi.hProcess,INFINITE)": 3,
-        "runtime/native/keel_host_os.c:WaitForSingleObject(slots[i].proc,INFINITE)": 1,
-        "runtime/native/keel_host_os.c:WaitForSingleObject(workers[i].thread,INFINITE)": 1,
-        "runtime/native/keel_host_os.c:WaitForSingleObject(workers[i].proc,INFINITE)": 1,
-    }),
+    # LG-005: Counter of "<rel>:<fn>:<normalized_call>" (eliminated in Wave 7 Follow-up A)
+    "unsafe_strto_fingerprints": Counter(),
+    # LG-006: Counter of "<rel>:<normalized_stmt>" (eliminated in Wave 7 Follow-up A)
+    "unchecked_wait_fingerprints": Counter(),
     # LG-006: Counter of "<rel>:<fn>:<var>"
     "local_static_fingerprints": Counter({
         "runtime/native/keel_par.c:par_detect_hw_threads:cached": 1,
@@ -90,21 +79,10 @@ BASELINES = {
     "silent_skip_fingerprints": Counter(),
     # LG-017: release.yml missing export_corpus.py --verify (eliminated in Wave 7.1 #87)
     "release_missing_corpus_verify": False,
-    # LG-018: Counter of "<rel>:<fn>:<cmd_head>"
-    "subprocess_no_timeout_fingerprints": Counter({
-        "scripts/fetch_ci_stage2.py:_gh_api_download:gh": 1,
-        "bootstrap/bootstrap.py:emit:binary": 1,
-        "bootstrap/bootstrap.py:_compile_one:clang": 1,
-        "bootstrap/generate_seeds.py:normalized_ir:args.stage0_ocaml.resolve()": 1,
-        "bootstrap/generate_seeds.py:generate:git": 1,
-    }),
-    # LG-018: Counter of "<rel>:<fn>:<cmd_head>"
-    "subprocess_no_encoding_fingerprints": Counter({
-        "scripts/host_jobs.py:host_mem_gb:sysctl": 1,
-        "bootstrap/generate_seeds.py:normalized_ir:compiler": 1,
-        "bootstrap/generate_seeds.py:generate:git": 3,
-        "bootstrap/generate_seeds.py:generate:clang": 1,
-    }),
+    # LG-018: Counter of "<rel>:<fn>:<cmd_head>" (eliminated in Wave 7 Follow-up A)
+    "subprocess_no_timeout_fingerprints": Counter(),
+    # LG-018: Counter of "<rel>:<fn>:<cmd_head>" (eliminated in Wave 7 Follow-up A)
+    "subprocess_no_encoding_fingerprints": Counter(),
 }
 
 POSIX_ONLY_HEADERS = frozenset({
