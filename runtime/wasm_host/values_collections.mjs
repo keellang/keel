@@ -287,8 +287,8 @@ function show(v) {
     }
     case "class": return "<" + v.owner + ">";
     case "list": return "[" + items(v.items) + "]";
-    case "set": return "Set[" + items(Array.from(v.ordered, e => e.key)) + "]";
-    case "map": return "Map[" + items(Array.from(v.ordered, e => tuple([e.key, e.item]))) + "]";
+    case "set": return "Set[" + items(v.ordered === null ? Array.from(primMap(v).keys()) : Array.from(v.ordered, e => e.key)) + "]";
+    case "map": return "Map[" + items(v.ordered === null ? Array.from(primMap(v), ([k, item]) => tuple([k, item])) : Array.from(v.ordered, e => tuple([e.key, e.item]))) + "]";
     case "closure": return "<fn " + v.name + ">";
     case "evidence": return "<witness " + v.name + ">";
     case "mutable": return "<mutable collection>";
@@ -645,9 +645,45 @@ function binary(at, op, a, b) {
 }
 
 // Hash buckets use portable Keel hashes. Primitive keys (String/Int/Bool) use
-// a direct JS Map for O(1) lookup without UTF-8 encoding or BigInt FNV hashing,
-// computing e.hash lazily only if the Map/Set itself is hashed.
-const table = k => ({ k, ordered: new Set(), buckets: new Map(), prim: new Map(), shared: false, _entries: null });
+// a direct JS Map for O(1) lookup without UTF-8 encoding or BigInt FNV hashing.
+// While ordered === null, the table holds only primitive keys and stores
+// key -> item directly in prim (preserving JS Map insertion order with zero
+// wrapper entry objects, zero Set overhead, and native Map CoW clone).
+// If a non-primitive key is ever inserted, promoteTableToMixed upgrades in place.
+const OVERLAY_MIN_BASE = 256;
+const OVERLAY_MAX_DELTA = 512;
+const table = k => ({ k, ordered: null, buckets: null, prim: new Map(), shared: false, _entries: null, _base: null, _size: 0 });
+const tableSize = v => v.ordered === null ? (v._base === null ? v.prim.size : v._size) : v.ordered.size;
+
+function flattenOverlay(v) {
+  const flat = new Map(v._base.prim);
+  for (const [k, item] of v.prim) flat.set(k, item);
+  return { k: v.k, ordered: null, buckets: null, prim: flat, shared: false, _entries: null, _base: null, _size: 0 };
+}
+
+function primMap(v) {
+  if (v._base === null) return v.prim;
+  const flat = new Map(v._base.prim);
+  for (const [k, item] of v.prim) flat.set(k, item);
+  return flat;
+}
+
+function promoteTableToMixed(t) {
+  if (t._base !== null) {
+    t.prim = primMap(t);
+    t._base = null;
+    t._size = 0;
+  }
+  const ordered = new Set();
+  const buckets = new Map();
+  for (const [k, item] of t.prim) {
+    const entry = { hash: null, key: k, item };
+    t.prim.set(k, entry);
+    ordered.add(entry);
+  }
+  t.ordered = ordered;
+  t.buckets = buckets;
+}
 
 function isPrimKey(key) {
   const t = typeof key;
@@ -671,14 +707,99 @@ function addPrimEntry(t, key, item, hash = null) {
 }
 
 function addEntry(t, hash, key, item) {
+  if (t.ordered === null) promoteTableToMixed(t);
   const entry = { hash, key, item };
-  if (!t.buckets.has(hash)) t.buckets.set(hash, []);
-  t.buckets.get(hash).unshift(entry);
+  let bucket = t.buckets.get(hash);
+  if (!bucket) { bucket = []; t.buckets.set(hash, bucket); }
+  bucket.unshift(entry);
   t.ordered.add(entry);
 }
 
+function tablePrimGetFromContents(t, key) {
+  const found = t.prim.get(key);
+  if (found !== undefined) return some(t.ordered === null ? found : found.item);
+  const base = t._base;
+  if (base !== null) {
+    const bf = base.prim.get(key);
+    if (bf !== undefined) return some(bf);
+  }
+  return none;
+}
+
+function tablePrimContainsDirect(recv, key) {
+  const t = contents(recv);
+  if (t.prim.has(key)) return true;
+  return t._base !== null && t._base.prim.has(key);
+}
+
+function tablePrimRemoveDirect(recv, key, discard = false) {
+  const v = contents(recv);
+  const inBase = v._base !== null && v._base.prim.has(key);
+  if (!v.prim.has(key) && !inBase) return v.k === "map" ? none : false;
+  const t = writableTable(recv, inBase);
+  if (t.ordered === null) {
+    const old = t.prim.get(key);
+    t.prim.delete(key);
+    if (t._base !== null) t._size--;
+    if (recv.k === "mutable") ++recv.version;
+    return t.k === "map" ? (discard ? unit : some(old)) : true;
+  }
+  const found = t.prim.get(key);
+  t.ordered.delete(found);
+  t.prim.delete(key);
+  if (recv.k === "mutable") ++recv.version;
+  return t.k === "map" ? (discard ? unit : some(found.item)) : true;
+}
+
 function tablePrimInsertDirect(recv, key, value, discard = false) {
-  const t = writableTable(recv);
+  let t = writableTable(recv, false);
+  if (t.ordered === null) {
+    if (t._base !== null) {
+      if (t.prim.size >= OVERLAY_MAX_DELTA) {
+        t = flattenOverlay(t);
+        recv.value = t;
+      } else {
+        const found = t.prim.get(key);
+        if (found !== undefined) {
+          if (t.k === "set") return false;
+          const prev = discard ? unit : some(found);
+          t.prim.set(key, value);
+          if (recv.k === "mutable") ++recv.version;
+          return prev;
+        }
+        const bfound = t._base.prim.get(key);
+        if (bfound !== undefined) {
+          if (t.k === "set") return false;
+          const prev = discard ? unit : some(bfound);
+          t.prim.set(key, value);
+          if (recv.k === "mutable") ++recv.version;
+          return prev;
+        }
+        t.prim.set(key, t.k === "set" ? unit : value);
+        t._size++;
+        if (recv.k === "mutable") ++recv.version;
+        return t.k === "set" ? true : none;
+      }
+    }
+    const found = t.prim.get(key);
+    if (t.k === "set") {
+      if (found === undefined) {
+        t.prim.set(key, unit);
+        if (recv.k === "mutable") ++recv.version;
+        return true;
+      }
+      return false;
+    }
+    if (found === undefined) {
+      t.prim.set(key, value);
+      if (recv.k === "mutable") ++recv.version;
+      return none;
+    }
+    const prev = discard ? unit : some(found);
+    t.prim.set(key, value);
+    if (recv.k === "mutable") ++recv.version;
+    return prev;
+  }
   const found = t.prim.get(key);
   if (t.k === "set") {
     if (found === undefined) {
@@ -701,6 +822,34 @@ function tablePrimInsertDirect(recv, key, value, discard = false) {
 
 function tablePrimOp(t, op, key, value, discard = false) {
   const found = t.prim.get(key);
+  if (t.ordered === null) {
+    switch (op) {
+      case "get": return [found !== undefined ? some(found) : none, false];
+      case "contains": return [found !== undefined, false];
+      case "insert": {
+        if (t.k === "set") {
+          if (found === undefined) {
+            t.prim.set(key, unit);
+            return [true, true];
+          }
+          return [false, false];
+        }
+        if (found === undefined) {
+          t.prim.set(key, value);
+          return [none, true];
+        }
+        const prev = discard ? unit : some(found);
+        t.prim.set(key, value);
+        return [prev, true];
+      }
+      case "remove": {
+        if (found === undefined) return [t.k === "map" ? none : false, false];
+        t.prim.delete(key);
+        return [t.k === "map" ? (discard ? unit : some(found)) : true, true];
+      }
+      default: return invalid(op);
+    }
+  }
   switch (op) {
     case "get": return [found !== undefined ? some(found.item) : none, false];
     case "contains": return [found !== undefined, false];
@@ -724,7 +873,7 @@ function tablePrimOp(t, op, key, value, discard = false) {
       if (found === undefined) return [t.k === "map" ? none : false, false];
       t.ordered.delete(found);
       t.prim.delete(key);
-      return [t.k === "map" ? some(found.item) : true, true];
+      return [t.k === "map" ? (discard ? unit : some(found.item)) : true, true];
     }
     default: return invalid(op);
   }
@@ -769,6 +918,15 @@ function* hashValue(call, h, v) {
     }
     case "set": case "map": {
       let sum = 0n;
+      if (v.ordered === null) {
+        const pm = primMap(v);
+        for (const [k, item] of pm) {
+          const eh = primKeyHash(k);
+          sum += v.k === "set" ? eh : yield* hashValue(call, fnvInt64(FNV_OFFSET, eh), item);
+        }
+        h = fnvInt64(fnvByte(h, v.k === "set" ? 0x15 : 0x16), BigInt(pm.size));
+        return fnvInt64(h, sum);
+      }
       for (const e of v.ordered) {
         const eh = entryHash(e);
         sum += v.k === "set" ? eh : yield* hashValue(call, fnvInt64(FNV_OFFSET, eh), e.item);
@@ -813,6 +971,15 @@ function hashValueSync(syncCall, h, v) {
     }
     case "set": case "map": {
       let sum = 0n;
+      if (v.ordered === null) {
+        const pm = primMap(v);
+        for (const [k, item] of pm) {
+          const eh = primKeyHash(k);
+          sum += v.k === "set" ? eh : hashValueSync(syncCall, fnvInt64(FNV_OFFSET, eh), item);
+        }
+        h = fnvInt64(fnvByte(h, v.k === "set" ? 0x15 : 0x16), BigInt(pm.size));
+        return fnvInt64(h, sum);
+      }
       for (const e of v.ordered) {
         const eh = entryHash(e);
         sum += v.k === "set" ? eh : hashValueSync(syncCall, fnvInt64(FNV_OFFSET, eh), e.item);
@@ -825,12 +992,16 @@ function hashValueSync(syncCall, h, v) {
 }
 
 function* findEntry(call, t, hash, key) {
-  for (const e of t.buckets.get(hash) || []) {
+  if (t.buckets === null) return undefined;
+  const bucket = t.buckets.get(hash);
+  if (!bucket) return undefined;
+  for (const e of bucket) {
     if (yield* equal(call, true, e.key, key)) return e;
   }
 }
 
 function findEntrySync(syncCall, t, hash, key) {
+  if (t.buckets === null) return undefined;
   const bucket = t.buckets.get(hash);
   if (!bucket) return undefined;
   for (let i = 0; i < bucket.length; i++) {
@@ -888,15 +1059,35 @@ function* equal(call, key, a, b) {
         if (!(yield* equal(call, key, a.items[i], b.items[i]))) return false;
       }
       return true;
-    case "map": case "set":
-      if (a.ordered.size !== b.ordered.size) return false;
+    case "map": case "set": {
+      if (tableSize(a) !== tableSize(b)) return false;
+      const bPrim = b.ordered === null;
+      const bBase = b._base;
+      const lookupB = k => {
+        const hit = b.prim.get(k);
+        if (hit !== undefined) return bPrim ? hit : hit.item;
+        return bBase !== null ? bBase.prim.get(k) : undefined;
+      };
+      if (a.ordered === null) {
+        for (const [k, item] of primMap(a)) {
+          const other = lookupB(k);
+          if (other === undefined) return false;
+          if (a.k === "map" && !(yield* equal(call, key, item, other))) return false;
+        }
+        return true;
+      }
       for (const e of a.ordered) {
-        const other = isPrimKey(e.key)
-          ? b.prim.get(e.key)
-          : yield* findEntry(call, b, entryHash(e), e.key);
-        if (!other || (a.k === "map" && !(yield* equal(call, key, e.item, other.item)))) return false;
+        if (isPrimKey(e.key)) {
+          const other = lookupB(e.key);
+          if (other === undefined) return false;
+          if (a.k === "map" && !(yield* equal(call, key, e.item, other))) return false;
+        } else {
+          const other = yield* findEntry(call, b, entryHash(e), e.key);
+          if (!other || (a.k === "map" && !(yield* equal(call, key, e.item, other.item)))) return false;
+        }
       }
       return true;
+    }
     default: return false;
   }
 }
@@ -946,15 +1137,35 @@ function equalFullSync(syncCall, key, a, b) {
         if (!equalFullSync(syncCall, key, a.items[i], b.items[i])) return false;
       }
       return true;
-    case "map": case "set":
-      if (a.ordered.size !== b.ordered.size) return false;
+    case "map": case "set": {
+      if (tableSize(a) !== tableSize(b)) return false;
+      const bPrim = b.ordered === null;
+      const bBase = b._base;
+      const lookupB = k => {
+        const hit = b.prim.get(k);
+        if (hit !== undefined) return bPrim ? hit : hit.item;
+        return bBase !== null ? bBase.prim.get(k) : undefined;
+      };
+      if (a.ordered === null) {
+        for (const [k, item] of primMap(a)) {
+          const other = lookupB(k);
+          if (other === undefined) return false;
+          if (a.k === "map" && !equalFullSync(syncCall, key, item, other)) return false;
+        }
+        return true;
+      }
       for (const e of a.ordered) {
-        const other = isPrimKey(e.key)
-          ? b.prim.get(e.key)
-          : findEntrySync(syncCall, b, entryHash(e), e.key);
-        if (!other || (a.k === "map" && !equalFullSync(syncCall, key, e.item, other.item))) return false;
+        if (isPrimKey(e.key)) {
+          const other = lookupB(e.key);
+          if (other === undefined) return false;
+          if (a.k === "map" && !equalFullSync(syncCall, key, e.item, other)) return false;
+        } else {
+          const other = findEntrySync(syncCall, b, entryHash(e), e.key);
+          if (!other || (a.k === "map" && !equalFullSync(syncCall, key, e.item, other.item))) return false;
+        }
       }
       return true;
+    }
     default: return false;
   }
 }
@@ -1033,7 +1244,7 @@ function contents(v) {
 function length(v) {
   switch (v.k) {
     case "list": return v.items.length;
-    case "map": case "set": return v.ordered.size;
+    case "map": case "set": return v.ordered === null ? (v._base === null ? v.prim.size : v._size) : v.ordered.size;
     case "bytes": case "slice": return v.data.length;
     case "byte_builder": return v.used;
     default: return invalid("len");
@@ -1129,10 +1340,10 @@ function byteView(v) {
 
 function slice(at, v, r, borrow) {
   const len = length(v);
-  if (r.start < 0n || r.start > r.stop || r.stop + BigInt(r.inclusive) > len) {
+  if (r.start < 0n || r.start > r.stop || (r.inclusive ? r.stop >= len : r.stop > len)) {
     throw new Panic("slice range out of bounds", at);
   }
-  const lo = Number(r.start), hi = Number(r.stop) + Number(r.inclusive);
+  const lo = Number(r.start), hi = Number(r.stop) + (r.inclusive ? 1 : 0);
   if (v.k === "list") return list(v.items.slice(lo, hi));
   if (v.k === "byte_builder") v.borrowed = true;
   return { k: borrow ? "slice" : "bytes", data: byteView(v).subarray(lo, hi) };
@@ -1211,10 +1422,8 @@ function countRunes(s) {
   const len = s.length;
   let cnt = 0;
   for (let i = 0; i < len; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const lo = s.charCodeAt(i + 1);
-      if (lo >= 0xdc00 && lo <= 0xdfff) i++;
+    if ((s.charCodeAt(i) & 0xfc00) === 0xd800 && i + 1 < len && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      i++;
     }
     cnt++;
   }
@@ -1230,7 +1439,7 @@ function decodeWasmUtf8(u8, ptr, len) {
       if (u8[i] >= 0x80) { ascii = false; break; }
     }
     if (ascii) {
-      if (len <= 16) {
+      if (len <= 32) {
         let s = "";
         for (let i = ptr; i < end; i++) s += String.fromCharCode(u8[i]);
         return s;
@@ -1251,11 +1460,16 @@ function bytesToStringFast(d) {
       if (d[i] >= 0x80) { ascii = false; break; }
     }
     if (ascii) {
+      if (dlen <= 32) {
+        if (dlen === 1) return ok(String.fromCharCode(d[0]));
+        if (dlen === 2) return ok(String.fromCharCode(d[0], d[1]));
+        if (dlen === 3) return ok(String.fromCharCode(d[0], d[1], d[2]));
+        if (dlen === 4) return ok(String.fromCharCode(d[0], d[1], d[2], d[3]));
+        let s = "";
+        for (let i = 0; i < dlen; i++) s += String.fromCharCode(d[i]);
+        return ok(s);
+      }
       if (HAS_NODE_BUFFER) return ok(Buffer.from(d.buffer, d.byteOffset, dlen).toString("latin1"));
-      if (dlen === 1) return ok(String.fromCharCode(d[0]));
-      if (dlen === 2) return ok(String.fromCharCode(d[0], d[1]));
-      if (dlen === 3) return ok(String.fromCharCode(d[0], d[1], d[2]));
-      if (dlen === 4) return ok(String.fromCharCode(d[0], d[1], d[2], d[3]));
       return ok(String.fromCharCode.apply(null, d));
     }
   }
@@ -1396,6 +1610,13 @@ function stringOp(at, op, recv, b, c) {
 
 function tableEntries(v) {
   if (v._entries !== null) return v._entries;
+  if (v.ordered === null) {
+    const pm = primMap(v);
+    const out = new Array(pm.size);
+    let i = 0;
+    for (const [k, item] of pm) out[i++] = tuple([k, item]);
+    return v._entries = list(out);
+  }
   const out = new Array(v.ordered.size);
   let i = 0;
   for (const e of v.ordered) out[i++] = tuple([e.key, e.item]);
@@ -1407,15 +1628,47 @@ function snapshotTable(v) {
   return v;
 }
 
-// Snapshots share the ordered entries until a writer needs its own entry objects.
-// Reuse the stored hashes so detaching never runs user equality or hash code.
-function writableTable(recv) {
+// Snapshots share the table until a writer needs its own copy.
+// Primitive-only tables clone V8's OrderedHashMap directly via new Map(v.prim).
+// Mixed tables reuse stored hashes so detaching never runs user equality or hash code.
+function writableTable(recv, wantFlat = true) {
   const v = contents(recv);
   if (!v.shared) {
+    if (wantFlat && v._base !== null) {
+      const copy = flattenOverlay(v);
+      recv.value = copy;
+      return copy;
+    }
     v._entries = null;
     return v;
   }
+  if (v.ordered === null) {
+    if (wantFlat) {
+      const copy = v._base !== null
+        ? flattenOverlay(v)
+        : { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: null, _size: 0 };
+      recv.value = copy;
+      return copy;
+    }
+    if (v._base === null && v.prim.size >= OVERLAY_MIN_BASE) {
+      const copy = { k: v.k, ordered: null, buckets: null, prim: new Map(), shared: false, _entries: null, _base: v, _size: v.prim.size };
+      recv.value = copy;
+      return copy;
+    }
+    if (v._base !== null && v.prim.size < OVERLAY_MAX_DELTA && v.prim.size * 2 < v._base.prim.size) {
+      const copy = { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: v._base, _size: v._size };
+      recv.value = copy;
+      return copy;
+    }
+    const copy = v._base !== null
+      ? flattenOverlay(v)
+      : { k: v.k, ordered: null, buckets: null, prim: new Map(v.prim), shared: false, _entries: null, _base: null, _size: 0 };
+    recv.value = copy;
+    return copy;
+  }
   const copy = table(v.k);
+  copy.ordered = new Set();
+  copy.buckets = new Map();
   for (const e of v.ordered) {
     if (isPrimKey(e.key)) addPrimEntry(copy, e.key, e.item, e.hash);
     else addEntry(copy, e.hash, e.key, e.item);
@@ -1519,7 +1772,8 @@ export {
   variant0, variant, variantItem,
   none, some, ok, err, simd, showSimd,
   show, literal, intResult, intOp, scalarString, simdOp, numberMember, binary,
-  table, isPrimKey, primKeyHash, entryHash, addPrimEntry, addEntry,
+  table, tableSize, isPrimKey, primKeyHash, entryHash, addPrimEntry, addEntry,
+  tablePrimGetFromContents, tablePrimContainsDirect, tablePrimRemoveDirect,
   tablePrimInsertDirect, tablePrimOp, writeData,
   hashValue, hashValueSync, findEntry, findEntrySync,
   equal, equalFullSync, tableMember, tableMemberSync,

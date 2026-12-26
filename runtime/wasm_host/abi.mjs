@@ -178,19 +178,6 @@ function ocamlFloatString(f) {
   return `${sign}${mantissa.slice(0, exp10 + 1)}.${mantissa.slice(exp10 + 1)}`;
 }
 
-function fnvByte(h, b) {
-  return BigInt.asIntN(64, (h ^ BigInt(b & 0xff)) * FNV_PRIME);
-}
-
-function fnvInt64(h, n) {
-  let acc = h;
-  const u = BigInt.asUintN(64, n);
-  for (let i = 0; i < 8; i++) {
-    acc = fnvByte(acc, Number((u >> BigInt(i * 8)) & 0xffn));
-  }
-  return acc;
-}
-
 const scratchF64Buf = new ArrayBuffer(16);
 const scratchF64Dv = new DataView(scratchF64Buf);
 const scratchSimdBufB = new ArrayBuffer(16);
@@ -201,6 +188,22 @@ const emptyU8 = new Uint8Array(0);
 const BYTE_BIG = Array.from({ length: 256 }, (_, i) => BigInt(i));
 const ASCII_RUNES = Array.from({ length: 128 }, (_, i) => Object.freeze({ k: "rune", value: i }));
 const makeRune = value => (value >= 0 && value < 128) ? ASCII_RUNES[value] : { k: "rune", value };
+
+function fnvByte(h, b) {
+  return BigInt.asIntN(64, (h ^ BYTE_BIG[b & 0xff]) * FNV_PRIME);
+}
+
+function fnvInt64(h, n) {
+  const u = BigInt.asUintN(64, n);
+  let acc = BigInt.asIntN(64, (h ^ (u & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 8n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 16n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 24n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 32n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 40n) & 0xffn)) * FNV_PRIME);
+  acc = BigInt.asIntN(64, (acc ^ ((u >> 48n) & 0xffn)) * FNV_PRIME);
+  return BigInt.asIntN(64, (acc ^ (u >> 56n)) * FNV_PRIME);
+}
 
 function floatBits64(f) {
   scratchF64Dv.setFloat64(0, f, true);

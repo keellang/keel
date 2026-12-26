@@ -39,15 +39,17 @@ import {
 import {
   Variant, materializeWasmVariant, variantItem, none, some, ok, err,
   intResult, scalarString, simdOp, numberMember, binary,
-  isPrimKey, tablePrimInsertDirect, tablePrimOp,
+  isPrimKey, tablePrimGetFromContents, tablePrimContainsDirect,
+  tablePrimRemoveDirect, tablePrimInsertDirect, tablePrimOp,
   hashValueSync, equalFullSync, tableMemberSync,
   newBuilder, newCollection, contents, length, index, equalSync,
-  fieldOther, field, slice,
+  fieldOther, field, slice, appendBytes,
   growByteBuilder, freezeByteBuilder, asByte,
   countRunes, bytesToStringFast, stringByteView, byteViewAt,
   stringToBytesFast, pushStringFast, stringOp,
   tableEntries, snapshotTable, writableTable, popList, collectionMemberSync,
 } from "./values_collections.mjs";
+import { tryCallFast, callFastC1YJ, callFastJ1J, callFastJ2J } from "./fast_exec.mjs";
 import { Fifo, park, yieldTurn } from "./scheduler_async.mjs";
 
 function ensureJitSlots(rt, sp, n) {
@@ -66,11 +68,14 @@ function initSyncJitEnv() {
   SYNC_JIT_ENV = {
     ensureJitSlots, unit, some, none, Panic, BYTE_BIG, I64_MIN, I64_MAX,
     binary, contents, length, field, fieldOther, materializeWasmVariant,
-    Variant, tablePrimInsertDirect, isPrimKey, growByteBuilder, pushStringFast,
+    Variant, tablePrimGetFromContents, tablePrimContainsDirect,
+    tablePrimRemoveDirect, tablePrimInsertDirect, isPrimKey,
+    growByteBuilder, pushStringFast, appendBytes, slice, tuple,
     popList, stringByteView, byteViewAt, countRunes, scalarString,
     stringToBytesFast, bytesToStringFast, freezeByteBuilder, newBuilder,
     newCollection, tableEntries, snapshotTable, list, closure, diagnostic, makePacked, FAST_DEOPT_SENTINEL,
     yieldTurn, park, Fifo, equalSync, ok, err,
+    tryCallFast, callFastC1YJ, callFastJ1J, callFastJ2J, execSlowSyncOp,
   };
   return SYNC_JIT_ENV;
 }
@@ -593,10 +598,7 @@ export function execSlowSyncOp(rt, op, site, slots, a0, a1, bigVal, depth) {
     case OP_COLL_GET_LIST: {
       const v = contents(a);
       if (v.k === "list") return b >= 0n && b < v.items.length ? some(v.items[Number(b)]) : none;
-      if (isPrimKey(b)) {
-        const found = v.prim.get(b);
-        return found !== undefined ? some(found.item) : none;
-      }
+      if (isPrimKey(b)) return tablePrimGetFromContents(v, b);
       const [r] = tableMemberSync((nm, vs) => rt.callSyncByName(depth + 1, at, nm, vs), v, "get", b, undefined);
       return r;
     }
@@ -604,11 +606,9 @@ export function execSlowSyncOp(rt, op, site, slots, a0, a1, bigVal, depth) {
       const c = n > 2 ? slots[site.a2] : undefined;
       const sop = site.imm;
       if ((sop === "insert" || sop === "contains" || sop === "remove") && isPrimKey(b)) {
-        if (sop === "insert") return tablePrimInsertDirect(a, b, c);
-        const v = sop === "contains" ? contents(a) : writableTable(a);
-        const [r, changed] = tablePrimOp(v, sop, b, c);
-        if (changed && a.k === "mutable") ++a.version;
-        return r;
+        if (sop === "insert") return tablePrimInsertDirect(a, b, c, site.discard);
+        if (sop === "contains") return tablePrimContainsDirect(a, b);
+        return tablePrimRemoveDirect(a, b, site.discard);
       }
       if (sop === "entries") return tableEntries(contents(a));
       if (sop === "snapshot") {
@@ -721,8 +721,9 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
   if (!suppressJit && baseDepth < 128) {
     let jit = fn._jit;
     if (jit === undefined) {
+      if (!fn.vmCode) rt.ensureVmOps(fn);
       const cnt = (fn._jitCalls = (fn._jitCalls || 0) + 1);
-      if (cnt >= 32) jit = rt.compileSyncVmFn(fn);
+      if (cnt >= (fn.hasLoop ? 1 : 32)) jit = rt.compileSyncVmFn(fn);
     }
     if (jit) {
       rt.vmSp = sp + 1;
@@ -998,7 +999,7 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               let nlen;
               if (k === "bytes") nlen = va.data.length;
               else if (k === "list") nlen = va.items.length;
-              else if (k === "map" || k === "set") nlen = va.ordered.size;
+              else if (k === "map" || k === "set") nlen = va.ordered === null ? (va._base === null ? va.prim.size : va._size) : va.ordered.size;
               else {
                 slots[d] = field(sites[p >> 2].at, va, "len");
                 continue;
@@ -1124,8 +1125,11 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               const n = ci.argc;
               if (!suppressJit && nextDepth < 128) {
                 let cj = callee._jit;
-                if (cj === undefined && (callee._jitCalls = (callee._jitCalls || 0) + 1) >= 32) {
-                  cj = rt.compileSyncVmFn(callee);
+                if (cj === undefined) {
+                  if (!callee.vmCode) rt.ensureVmOps(callee);
+                  if ((callee._jitCalls = (callee._jitCalls || 0) + 1) >= (callee.hasLoop ? 1 : 32)) {
+                    cj = rt.compileSyncVmFn(callee);
+                  }
                 }
                 if (cj) {
                   const nsp = sp + 1, sv = rt.vmSp;
@@ -1235,8 +1239,11 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               }
               if (!suppressJit && nextDepth < 128 && !callee.canSuspend) {
                 let cj = callee._jit;
-                if (cj === undefined && (callee._jitCalls = (callee._jitCalls || 0) + 1) >= 32) {
-                  cj = rt.compileSyncVmFn(callee);
+                if (cj === undefined) {
+                  if (!callee.vmCode) rt.ensureVmOps(callee);
+                  if ((callee._jitCalls = (callee._jitCalls || 0) + 1) >= (callee.hasLoop ? 1 : 32)) {
+                    cj = rt.compileSyncVmFn(callee);
+                  }
                 }
                 if (cj) {
                   const nsp = sp + 1, sv = rt.vmSp, sargs = site.args;
