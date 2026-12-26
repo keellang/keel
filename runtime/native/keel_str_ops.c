@@ -96,6 +96,59 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
         KeelObjString *s = (KeelObjString *)keel_val_as_obj(frame->hdr.slots[args[0]]);
         if (!s || s->hdr.kind != KEEL_OBJ_STRING) return keel_raise_fatal_span_id(rt, "invalid verified IR: bytes", span_id);
         size_t len = s->len;
+        const size_t bsz = (sizeof(KeelObjBytes) + 7u) & ~(size_t)7u;
+        if (len == 0) {
+            uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+            uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+            if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= bsz) {
+                uint8_t *cur = rt->hdr.nursery_cur;
+                rt->hdr.nursery_cur = cur + bsz;
+                KeelObjBytes *b = (KeelObjBytes *)cur;
+                b->hdr.kind = KEEL_OBJ_BYTES;
+                b->hdr.flags = 0;
+                b->hdr.reserved = 0;
+                b->hdr.reserved2 = 0;
+                b->hdr.obj_size = bsz;
+                b->hdr.gc_next = NULL;
+                b->buf = NULL;
+                b->start = 0;
+                b->len = 0;
+                frame->hdr.slots[dst] = keel_val_obj(&b->hdr);
+                return KEEL_OK;
+            }
+        } else if (len <= (SIZE_MAX - offsetof(KeelObjByteBuf, data) - 7u - bsz)) {
+            size_t bufsz = (offsetof(KeelObjByteBuf, data) + len + 7u) & ~(size_t)7u;
+            if (bufsz < ((sizeof(KeelObjByteBuf) + 7u) & ~(size_t)7u)) {
+                bufsz = (sizeof(KeelObjByteBuf) + 7u) & ~(size_t)7u;
+            }
+            uintptr_t ncur = (uintptr_t)rt->hdr.nursery_cur;
+            uintptr_t nlim = (uintptr_t)rt->hdr.nursery_limit;
+            if (ncur != 0 && nlim > ncur && (size_t)(nlim - ncur) >= bufsz + bsz) {
+                uint8_t *cur = rt->hdr.nursery_cur;
+                rt->hdr.nursery_cur = cur + bufsz + bsz;
+                KeelObjByteBuf *buf = (KeelObjByteBuf *)cur;
+                buf->hdr.kind = KEEL_OBJ_BYTE_BUF;
+                buf->hdr.flags = 0;
+                buf->hdr.reserved = 0;
+                buf->hdr.reserved2 = 0;
+                buf->hdr.obj_size = bufsz;
+                buf->hdr.gc_next = NULL;
+                buf->cap = len;
+                memcpy(buf->data, s->data, len);
+                KeelObjBytes *b = (KeelObjBytes *)(cur + bufsz);
+                b->hdr.kind = KEEL_OBJ_BYTES;
+                b->hdr.flags = 0;
+                b->hdr.reserved = 0;
+                b->hdr.reserved2 = 0;
+                b->hdr.obj_size = bsz;
+                b->hdr.gc_next = NULL;
+                b->buf = buf;
+                b->start = 0;
+                b->len = len;
+                frame->hdr.slots[dst] = keel_val_obj(&b->hdr);
+                return KEEL_OK;
+            }
+        }
         size_t mark = rt->temp_root_count;
         KeelObjByteBuf *buf = NULL;
         size_t r_buf = 0;
@@ -110,6 +163,8 @@ int32_t keel_rt_str_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op
             buf = (KeelObjByteBuf *)keel_val_as_obj(rt->temp_roots[r_buf]);
             b->buf = buf;
             keel_gc_write_barrier_obj(rt, &b->hdr, &buf->hdr);
+        } else {
+            b->buf = NULL;
         }
         b->start = 0;
         b->len = len;
