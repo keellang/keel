@@ -1,0 +1,835 @@
+package keel_compiler version "1.4.0"
+module llvm.llvm_map_iter
+
+import module ir.ir
+import module ir.ir_cfg_facts as cfg
+import module llvm.llvm_abi as abi
+import module llvm.llvm_meta as meta
+import module llvm.llvm_unbox as unbox
+import module llvm.llvm_inline as inl
+
+// Zero-allocation `map.entries()` loop fusion for immutable TMap in unboxed LLVM IR.
+// Replaces `collection.entries(m)` + `len` + `index(list, i)` + `tuple.get 0/1`
+// with direct `KeelObjTable.ord_head -> KeelObjTableEntry.ord_next` traversal using
+// opaque-ptr byte offsets matching runtime/native/keel_rt_internal.h:379-397
+// (sizeof(KeelObjHdr) == 24 on 64-bit, 16 on 32-bit; zero llvm_abi header changes).
+//
+// GC safety:
+//   - The active `KeelObjTableEntry*` cursor is stored as a tagged `%KeelVal`
+//     (`KEEL_VAL_OBJ`) directly inside the GC-rooted frame slot `slots[entries_dst]`.
+//     `keel_gc.c` traces `KEEL_OBJ_TABLE_ENTRY` (key, item, ord_prev, ord_next, bkt_next).
+//   - `key` and `item` are copied into their own GC-rooted frame slots (and unboxed
+//     if scalar) at the fused `Index` before advancing `slots[entries_dst]` to `ord_next`.
+//   - On cooperative preemption (`suspend_spill`), if `%mi.act` is true, we invoke
+//     `@keel_rt_collection_op(..., "entries", [map_slot], ...)` so `@keel_fn_<id>`
+//     resumes with the exact `KeelObjList` it expects.
+
+const obj_table_kind: Int = 16
+
+pub record TupleExtract(
+  te_dst: Int,
+  te_elem: Int,
+  te_ty: ir.IrTy
+)
+
+pub record MapIterSite(
+  mi_entries_dst: Int,
+  mi_map_slot: Int,
+  mi_idx_dst: Int,
+  mi_idx_blk: Int,
+  mi_exit_blk: Int,
+  mi_extracts: List[TupleExtract]
+)
+
+pub record MapIterPlan(
+  mp_sites: List[MapIterSite],
+  mp_by_entries: Map[Int, MapIterSite],
+  mp_len_to_entries: Map[Int, Int],
+  mp_by_idx: Map[Int, MapIterSite],
+  mp_skip_tgs: Set[Int],
+  mp_exit_clears: Map[Int, List[Int]]
+)
+
+fn empty_plan() -> MapIterPlan / Mut =
+  MapIterPlan(
+    [],
+    Map[Int, MapIterSite].build { _ => unit },
+    Map[Int, Int].build { _ => unit },
+    Map[Int, MapIterSite].build { _ => unit },
+    Set[Int].build { _ => unit },
+    Map[Int, List[Int]].build { _ => unit }
+  )
+
+fn term_edges(t: ir.Terminator) -> List[ir.Edge] / {} = match t {
+  .Goto(e) => [e],
+  .Branch(_, a, b) => [a, b],
+  .SwitchTag(_, cs, e) => List[ir.Edge].build { out =>
+    cs.for_each(p => out.push(p.1))
+    out.push(e)
+  },
+  _ => []
+}
+
+fn block_targets(b: ir.Block) -> List[Int] / {} = List[Int].build { out =>
+  term_edges(b.term).for_each(e => out.push(e.label))
+  b.code.for_each(i => match i.op { .RecoverEnter(h) => out.push(h), _ => unit })
+}
+
+fn push_int_list(m: MutMap[Int, List[Int]], k: Int, v: Int) -> Unit / Mut {
+  let next = match m.get(k) {
+    .Some(xs) => List[Int].build { out => xs.for_each(x => out.push(x)); out.push(v) },
+    .None => [v]
+  }
+  ignore(m.insert(k, next))
+}
+
+fn dfs_post(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
+  if seen.insert(id) {
+    match blocks.get(id) {
+      .Some(b) => block_targets(b).for_each(t => dfs_post(blocks, seen, post, t)),
+      .None => unit
+    }
+    post.push(id)
+  }
+}
+
+fn bump_use(uses: MutMap[Int, List[(Int, Int, Bool)]], ssa: Int, blk: Int, idx: Int, is_term: Bool) -> Unit / Mut {
+  let entry = (blk, idx, is_term)
+  let next = match uses.get(ssa) {
+    .Some(xs) => List[(Int, Int, Bool)].build { out => xs.for_each(x => out.push(x)); out.push(entry) },
+    .None => [entry]
+  }
+  ignore(uses.insert(ssa, next))
+}
+
+fn is_zero_lit(defs: MutMap[Int, ir.Instr], ssa: Int) -> Bool / {} = match defs.get(ssa) {
+  .Some(i) => match i.op { .Lit(.LInt(0)) => true, _ => false },
+  .None => false
+}
+
+fn is_one_lit(defs: MutMap[Int, ir.Instr], ssa: Int) -> Bool / {} = match defs.get(ssa) {
+  .Some(i) => match i.op { .Lit(.LInt(1)) => true, _ => false },
+  .None => false
+}
+
+fn is_cell_get_of(defs: MutMap[Int, ir.Instr], ssa: Int, cid: Int) -> Bool / {} = match defs.get(ssa) {
+  .Some(i) => i.op == ir.Opcode.CellGet && i.args.len == 1 && i.args[0] == cid,
+  .None => false
+}
+
+fn is_inc_of_param(defs: MutMap[Int, ir.Instr], ssa: Int, pid: Int) -> Bool / {} = match defs.get(ssa) {
+  .Some(i) => {
+    let is_add = i.op == ir.Opcode.IntOp("wrapping_add") || i.op == ir.Opcode.Binary("+")
+    is_add && i.args.len == 2 && (
+      (i.args[0] == pid && is_one_lit(defs, i.args[1])) ||
+      (i.args[1] == pid && is_one_lit(defs, i.args[0]))
+    )
+  },
+  .None => false
+}
+
+fn inc_cell_read_ssa(defs: MutMap[Int, ir.Instr], ssa: Int, cid: Int) -> Option[Int] / {} = match defs.get(ssa) {
+  .Some(i) => {
+    let is_add = i.op == ir.Opcode.IntOp("wrapping_add") || i.op == ir.Opcode.Binary("+")
+    if !is_add || i.args.len != 2 { return .None }
+    if is_cell_get_of(defs, i.args[0], cid) && is_one_lit(defs, i.args[1]) { .Some(i.args[0]) }
+    else if is_cell_get_of(defs, i.args[1], cid) && is_one_lit(defs, i.args[0]) { .Some(i.args[1]) }
+    else { .None }
+  },
+  .None => .None
+}
+
+fn is_len_ins(ins: ir.Instr, list_ssa: Int) -> Bool / {} =
+  ins.args.len == 1 && ins.args[0] == list_ssa && (
+    ins.op == ir.Opcode.FieldGet("len") || ins.op == ir.Opcode.CollectionOp("len")
+  )
+
+fn is_single_goto_to(b: ir.Block, target: Int) -> Bool / {} = match b.term {
+  .Goto(e) => e.label == target,
+  _ => false
+}
+
+fn def_pos_in_blk(b: ir.Block, ssa: Int) -> Int / {} {
+  let mut i = 0
+  while i < b.code.len {
+    if b.code[i].dst == ssa { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn is_fresh_cell_read(
+  blocks: MutMap[Int, ir.Block],
+  body: MutSet[Int],
+  idom: MutMap[Int, Int],
+  defs: MutMap[Int, ir.Instr],
+  def_blk: MutMap[Int, Int],
+  cid: Int,
+  read_ssa: Int,
+  use_blk: Int,
+  use_pos: Int,
+  set_blk: Int,
+  set_pos: Int
+) -> Bool / {} {
+  if !is_cell_get_of(defs, read_ssa, cid) { return false }
+  let rblk = match def_blk.get(read_ssa) { .Some(b) => b, .None => return false }
+  if !body.contains(rblk) || !cfg.dominates_mut(idom, rblk, use_blk) { return false }
+  let rpos = match blocks.get(rblk) { .Some(b) => def_pos_in_blk(b, read_ssa), .None => return false }
+  if rpos < 0 { return false }
+  if rblk == use_blk && rpos >= use_pos { return false }
+  if rblk == set_blk && rpos >= set_pos { return false }
+  if use_blk == set_blk && use_pos > set_pos { return false }
+  true
+}
+
+fn is_no_suspend_between(ins: ir.Instr, local_cells: Map[Int, ir.IrTy], slot_types: Map[Int, ir.IrTy]) -> Bool / {} = match ins.op {
+  .Lit(_) => true,
+  .CellGet => ins.args.len == 1 && local_cells.contains(ins.args[0]),
+  .TupleGet(_) => true,
+  .IntOp(_) => unbox.unbox_int_op_ok(slot_types, ins),
+  .Binary(_) => unbox.unbox_binary_ok(slot_types, ins) && !unbox.is_simd_binary_eq(slot_types, ins),
+  .Unary(_) => unbox.unbox_unary_ok(slot_types, ins),
+  _ => false
+}
+
+fn is_in_range_guard(
+  blocks: MutMap[Int, ir.Block],
+  body: MutSet[Int],
+  idom: MutMap[Int, Int],
+  defs: MutMap[Int, ir.Instr],
+  def_blk: MutMap[Int, Int],
+  cond_ssa: Int,
+  g_lbl: Int,
+  cid: Int,
+  pid: Int,
+  set_blk: Int,
+  set_pos: Int,
+  len_ssas: MutSet[Int]
+) -> Bool / {} {
+  match defs.get(cond_ssa) {
+    .Some(ci) if ci.op == ir.Opcode.Binary("&&") && ci.args.len == 2 => {
+      let a = defs.get(ci.args[0])
+      let b = defs.get(ci.args[1])
+      match (a, b) {
+        (.Some(ia), .Some(ib)) => {
+          if ia.op != ir.Opcode.Binary(">=") || ia.args.len != 2 ||
+             ib.op != ir.Opcode.Binary("<") || ib.args.len != 2 {
+            return false
+          }
+          let iv_ok = if cid >= 0 {
+            let gpos = match blocks.get(g_lbl) { .Some(gb) => gb.code.len, .None => return false }
+            is_fresh_cell_read(blocks, body, idom, defs, def_blk, cid, ia.args[0], g_lbl, gpos, set_blk, set_pos)
+          } else {
+            ia.args[0] == pid
+          }
+          iv_ok && is_zero_lit(defs, ia.args[1]) &&
+          ib.args[0] == ia.args[0] && len_ssas.contains(ib.args[1])
+        },
+        _ => false
+      }
+    },
+    _ => false
+  }
+}
+
+fn edge_args_to(t: ir.Terminator, target: Int) -> Option[List[Int]] / {} = match t {
+  .Goto(e) if e.label == target => .Some(e.args),
+  .Branch(_, y, n) =>
+    if y.label == target && n.label != target { .Some(y.args) }
+    else if n.label == target && y.label != target { .Some(n.args) }
+    else { .None },
+  _ => .None
+}
+
+fn can_reach_self_before(
+  blocks: MutMap[Int, ir.Block],
+  body: MutSet[Int],
+  target: Int,
+  stop_header: Int
+) -> Bool / Mut {
+  let seen = MutSet[Int].new()
+  let stack = MutList[Int].new()
+  match blocks.get(target) {
+    .Some(tb) => term_edges(tb.term).for_each(e => {
+      if e.label != stop_header && body.contains(e.label) { stack.push(e.label) }
+    }),
+    .None => return false
+  }
+  let mut sp = 0
+  while sp < stack.len {
+    let cur = stack[sp]
+    sp = sp + 1
+    if cur == target { return true }
+    if cur == stop_header || !seen.insert(cur) { continue }
+    match blocks.get(cur) {
+      .Some(b) => term_edges(b.term).for_each(e => {
+        if e.label != stop_header && body.contains(e.label) { stack.push(e.label) }
+      }),
+      .None => unit
+    }
+  }
+  false
+}
+
+fn reaches_latch_bypassing(
+  blocks: MutMap[Int, ir.Block],
+  body: MutSet[Int],
+  header: Int,
+  start: Int,
+  target: Int,
+  latch: Int
+) -> Bool / Mut {
+  let seen = MutSet[Int].new()
+  let stack = MutList[Int].new()
+  stack.push(start)
+  let mut sp = 0
+  while sp < stack.len {
+    let cur = stack[sp]
+    sp = sp + 1
+    if cur == target { continue }
+    if cur == latch || cur == header { return true }
+    if !seen.insert(cur) { continue }
+    match blocks.get(cur) {
+      .Some(b) => {
+        term_edges(b.term).for_each(e => {
+          if body.contains(e.label) || e.label == header {
+            stack.push(e.label)
+          }
+        })
+      },
+      .None => unit
+    }
+  }
+  false
+}
+
+pub fn plan_func(f: ir.Func, slot_types: Map[Int, ir.IrTy], local_cells: Map[Int, ir.IrTy]) -> MapIterPlan / Mut {
+  let mut any_entries = false
+  let mut bi0 = 0
+  while bi0 < f.blocks.len && !any_entries {
+    let b0 = f.blocks[bi0]
+    let mut ii0 = 0
+    while ii0 < b0.code.len {
+      match b0.code[ii0].op {
+        .CollectionOp("entries") => { any_entries = true; break },
+        _ => unit
+      }
+      ii0 = ii0 + 1
+    }
+    bi0 = bi0 + 1
+  }
+  if !any_entries { return empty_plan() }
+
+  let blocks = MutMap[Int, ir.Block].new()
+  let defs = MutMap[Int, ir.Instr].new()
+  let def_blk = MutMap[Int, Int].new()
+  let uses = MutMap[Int, List[(Int, Int, Bool)]].new()
+  let cell_sets = MutMap[Int, List[(Int, Int, ir.Instr)]].new()
+  f.blocks.for_each(b => {
+    ignore(blocks.insert(b.label, b))
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      ignore(defs.insert(ins.dst, ins))
+      ignore(def_blk.insert(ins.dst, b.label))
+      let mut ai = 0
+      while ai < ins.args.len {
+        bump_use(uses, ins.args[ai], b.label, ii, false)
+        ai = ai + 1
+      }
+      match ins.op {
+        .CellSet if ins.args.len == 2 => {
+          let prev = match cell_sets.get(ins.args[0]) {
+            .Some(xs) => List[(Int, Int, ir.Instr)].build { out => xs.for_each(x => out.push(x)); out.push((b.label, ii, ins)) },
+            .None => [(b.label, ii, ins)]
+          }
+          ignore(cell_sets.insert(ins.args[0], prev))
+        },
+        _ => unit
+      }
+      ii = ii + 1
+    }
+    match b.term {
+      .Goto(e) => e.args.for_each(a => bump_use(uses, a, b.label, -1, true)),
+      .Branch(c, y, n) => {
+        bump_use(uses, c, b.label, -1, true)
+        y.args.for_each(a => bump_use(uses, a, b.label, -1, true))
+        n.args.for_each(a => bump_use(uses, a, b.label, -1, true))
+      },
+      .SwitchTag(v, cs, fb) => {
+        bump_use(uses, v, b.label, -1, true)
+        cs.for_each(p => p.1.args.for_each(a => bump_use(uses, a, b.label, -1, true)))
+        fb.args.for_each(a => bump_use(uses, a, b.label, -1, true))
+      },
+      .Return(v) => bump_use(uses, v, b.label, -1, true),
+      .TailSelf(xs) => xs.for_each(a => bump_use(uses, a, b.label, -1, true)),
+      .Unreachable => unit
+    }
+  })
+
+  let post = MutList[Int].new()
+  dfs_post(blocks, MutSet[Int].new(), post, f.entry)
+  let rank = MutMap[Int, Int].new()
+  let preds = MutMap[Int, List[Int]].new()
+  let handlers = MutSet[Int].new()
+  let order = MutList[Int].new()
+  let mut k = post.len
+  while k > 0 {
+    k = k - 1
+    let id = post[k]
+    ignore(rank.insert(id, order.len))
+    order.push(id)
+    let b = match blocks.get(id) { .Some(v) => v, .None => continue }
+    b.code.for_each(i => match i.op { .RecoverEnter(h) => ignore(handlers.insert(h)), _ => unit })
+    block_targets(b).for_each(t => push_int_list(preds, t, id))
+  }
+  let ids = order.snapshot()
+  let idom = cfg.compute_idom_mut(f.entry, ids, rank, preds)
+
+  // Find natural loops (single header, single latch, single preheader, no RecoverEnter).
+  let loop_by_header = MutMap[Int, (MutSet[Int], Int, Int)].new()
+  ids.for_each(u => {
+    let b = match blocks.get(u) { .Some(v) => v, .None => return unit }
+    term_edges(b.term).for_each(e => {
+      if e.label != f.entry && !handlers.contains(e.label) && cfg.dominates_mut(idom, e.label, u) {
+        let h = e.label
+        let body = MutSet[Int].new()
+        ignore(body.insert(h))
+        let stk = MutList[Int].new()
+        if body.insert(u) { stk.push(u) }
+        let mut sp = 0
+        while sp < stk.len {
+          let cur = stk[sp]
+          sp = sp + 1
+          let ps: List[Int] = match preds.get(cur) { .Some(xs) => xs, .None => [] }
+          ps.for_each(p => if body.insert(p) { stk.push(p) })
+        }
+        let hpreds: List[Int] = match preds.get(h) { .Some(xs) => xs, .None => [] }
+        let mut in_cnt = 0
+        let mut out_cnt = 0
+        let mut pre = -1
+        let mut latch = -1
+        hpreds.for_each(p => {
+          if body.contains(p) { in_cnt = in_cnt + 1; latch = p }
+          else { out_cnt = out_cnt + 1; pre = p }
+        })
+        let mut ok = in_cnt == 1 && out_cnt == 1 && !loop_by_header.contains(h)
+        ids.for_each(bid => {
+          if ok && body.contains(bid) {
+            if handlers.contains(bid) { ok = false }
+            let bb = match blocks.get(bid) { .Some(v) => v, .None => return unit }
+            bb.code.for_each(ins => match ins.op { .RecoverEnter(_) => { ok = false }, _ => unit })
+            if bid != h {
+              let ps: List[Int] = match preds.get(bid) { .Some(xs) => xs, .None => [] }
+              ps.for_each(p => if !body.contains(p) { ok = false })
+            }
+          }
+        })
+        if ok {
+          ignore(loop_by_header.insert(h, (body, pre, latch)))
+        }
+      }
+    })
+  })
+
+  let sites = MutList[MapIterSite].new()
+  let by_entries = MutMap[Int, MapIterSite].new()
+  let len_to_entries = MutMap[Int, Int].new()
+  let by_idx = MutMap[Int, MapIterSite].new()
+  let skip_tgs = MutSet[Int].new()
+  let exit_clears = MutMap[Int, List[Int]].new()
+
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let eb = f.blocks[bi]
+    bi = bi + 1
+    let mut ei = 0
+    while ei < eb.code.len {
+      let eins = eb.code[ei]
+      ei = ei + 1
+      let map_slot = match eins.op {
+        .CollectionOp("entries") if eins.args.len == 1 => eins.args[0],
+        _ => continue
+      }
+      // Strictly immutable TMap only (never MutMap, whose snapshot semantics forbid live iteration).
+      match slot_types.get(map_slot) {
+        .Some(.TMap(_, _)) => unit,
+        _ => continue
+      }
+      let l_dst = eins.dst
+      let l_uses: List[(Int, Int, Bool)] = match uses.get(l_dst) { .Some(xs) => xs, .None => continue }
+      let len_ssas = MutSet[Int].new()
+      let len_list = MutList[Int].new()
+      let len_blks = MutList[Int].new()
+      let mut idx_use_cnt = 0
+      let mut idx_blk = -1
+      let mut idx_pos = -1
+      let mut uses_ok = true
+      let mut ui = 0
+      while ui < l_uses.len && uses_ok {
+        let (ublk, upos, is_term) = l_uses[ui]
+        ui = ui + 1
+        if is_term { uses_ok = false; break }
+        let ub = match blocks.get(ublk) { .Some(v) => v, .None => { uses_ok = false; break } }
+        let uins = ub.code[upos]
+        if is_len_ins(uins, l_dst) && cfg.dominates_mut(idom, eb.label, ublk) {
+          if len_ssas.insert(uins.dst) { len_list.push(uins.dst) }
+          len_blks.push(ublk)
+        } else if uins.op == ir.Opcode.Index && uins.args.len == 2 && uins.args[0] == l_dst {
+          idx_use_cnt = idx_use_cnt + 1
+          idx_blk = ublk
+          idx_pos = upos
+        } else {
+          uses_ok = false
+        }
+      }
+      if !uses_ok || len_ssas.len == 0 || idx_use_cnt != 1 { continue }
+
+      let ib = match blocks.get(idx_blk) { .Some(v) => v, .None => continue }
+      let iins = ib.code[idx_pos]
+      let idx_arg = iins.args[1]
+      let mut cid = -1
+      let mut pid = -1
+      let mut found_loop = false
+      let mut lp_header = -1
+      let mut lp_exit = -1
+      let mut lp_yes = -1
+      let mut lp_latch = -1
+      let mut lp_set_pos = -1
+      let mut lp_body = MutSet[Int].new()
+
+      // Case A: promoted local scalar cell IV (`cell.new(0)` + single latch `cell.set(c + 1)`).
+      match defs.get(idx_arg) {
+        .Some(ri) if ri.op == ir.Opcode.CellGet && ri.args.len == 1 && local_cells.contains(ri.args[0]) => {
+          let cand_cid = ri.args[0]
+          let cinit_opt: Option[ir.Instr] = match defs.get(cand_cid) {
+            .Some(ci) if ci.op == ir.Opcode.CellNew && ci.args.len == 1 && is_zero_lit(defs, ci.args[0]) => .Some(ci),
+            _ => .None
+          }
+          match cinit_opt {
+            .Some(cinit) => {
+              let cinit_blk = match def_blk.get(cinit.dst) { .Some(b) => b, .None => -1 }
+              let csets: List[(Int, Int, ir.Instr)] = match cell_sets.get(cand_cid) { .Some(xs) => xs, .None => [] }
+              if cinit_blk == eb.label && csets.len == 1 {
+                let (set_blk, set_pos, set_ins) = csets[0]
+                let sb_opt = blocks.get(set_blk)
+                match inc_cell_read_ssa(defs, set_ins.args[1], cand_cid) {
+                  .Some(inc_read) => {
+                    let inc_use_blk = match def_blk.get(set_ins.args[1]) { .Some(b) => b, .None => -1 }
+                    let inc_use_pos = match blocks.get(inc_use_blk) { .Some(ub) => def_pos_in_blk(ub, set_ins.args[1]), .None => -1 }
+                    ids.for_each(h => {
+                      if found_loop { return unit }
+                      match loop_by_header.get(h) {
+                        .None => unit,
+                        .Some((body, pre, latch)) => {
+                          if eb.label != pre || latch != set_blk || !body.contains(idx_blk) { return unit }
+                          if body.contains(eb.label) { return unit }
+                          match sb_opt {
+                            .Some(sb) if is_single_goto_to(sb, h) => unit,
+                            _ => return unit
+                          }
+                          if !is_fresh_cell_read(blocks, body, idom, defs, def_blk, cand_cid, idx_arg, idx_blk, idx_pos, set_blk, set_pos) { return unit }
+                          if idx_blk == set_blk && idx_pos >= set_pos { return unit }
+                          if inc_use_blk < 0 || inc_use_pos < 0 ||
+                             !is_fresh_cell_read(blocks, body, idom, defs, def_blk, cand_cid, inc_read, inc_use_blk, inc_use_pos, set_blk, set_pos) {
+                            return unit
+                          }
+                          let hb = match blocks.get(h) { .Some(v) => v, .None => return unit }
+                          match hb.term {
+                            .Branch(cond, yes, no) if yes.label != no.label && body.contains(yes.label) && !body.contains(no.label) => {
+                              match defs.get(cond) {
+                                .Some(ci) if ci.op == ir.Opcode.Binary("<") && ci.args.len == 2 &&
+                                             len_ssas.contains(ci.args[1]) => {
+                                  let cmp_blk = match def_blk.get(cond) { .Some(b) => b, .None => return unit }
+                                  let cmp_pos = match blocks.get(cmp_blk) { .Some(cb) => def_pos_in_blk(cb, cond), .None => return unit }
+                                  if cmp_blk == h && cmp_pos >= 0 &&
+                                     is_fresh_cell_read(blocks, body, idom, defs, def_blk, cand_cid, ci.args[0], cmp_blk, cmp_pos, set_blk, set_pos) {
+                                    found_loop = true
+                                    cid = cand_cid
+                                    lp_header = h
+                                    lp_exit = no.label
+                                    lp_yes = yes.label
+                                    lp_latch = latch
+                                    lp_set_pos = set_pos
+                                    lp_body = body
+                                  }
+                                },
+                                _ => unit
+                              }
+                            },
+                            _ => unit
+                          }
+                        }
+                      }
+                    })
+                  },
+                  .None => unit
+                }
+              }
+            },
+            .None => unit
+          }
+        },
+        _ => unit
+      }
+
+      // Case B: SSA block-parameter IV (`h(i: Int)` with `pre -> h(0)` and `latch -> h(i + 1)`).
+      if !found_loop {
+        ids.for_each(h => {
+          if found_loop { return unit }
+          match loop_by_header.get(h) {
+            .None => unit,
+            .Some((body, pre, latch)) => {
+              if eb.label != pre || !body.contains(idx_blk) || body.contains(eb.label) { return unit }
+              let hb = match blocks.get(h) { .Some(v) => v, .None => return unit }
+              let mut hpi = -1
+              let mut pj = 0
+              while pj < hb.params.len {
+                if hb.params[pj].0 == idx_arg && hb.params[pj].1 == ir.IrTy.TInt {
+                  hpi = pj
+                  break
+                }
+                pj = pj + 1
+              }
+              if hpi < 0 { return unit }
+              let pb = match blocks.get(pre) { .Some(v) => v, .None => return unit }
+              let lb = match blocks.get(latch) { .Some(v) => v, .None => return unit }
+              let pre_ok = match edge_args_to(pb.term, h) {
+                .Some(xs) if hpi < xs.len => is_zero_lit(defs, xs[hpi]),
+                _ => false
+              }
+              let latch_ok = match edge_args_to(lb.term, h) {
+                .Some(xs) if hpi < xs.len => is_inc_of_param(defs, xs[hpi], idx_arg),
+                _ => false
+              }
+              if !pre_ok || !latch_ok { return unit }
+              match hb.term {
+                .Branch(cond, yes, no) if yes.label != no.label && body.contains(yes.label) && !body.contains(no.label) => {
+                  match defs.get(cond) {
+                    .Some(ci) if ci.op == ir.Opcode.Binary("<") && ci.args.len == 2 &&
+                                 ci.args[0] == idx_arg && len_ssas.contains(ci.args[1]) => {
+                      found_loop = true
+                      pid = idx_arg
+                      lp_header = h
+                      lp_exit = no.label
+                      lp_yes = yes.label
+                      lp_latch = latch
+                      lp_body = body
+                    },
+                    _ => unit
+                  }
+                },
+                _ => unit
+              }
+            }
+          }
+        })
+      }
+      if !found_loop { continue }
+
+      // Ensure `idx_blk` executes EXACTLY once per iteration (either dominates latch directly,
+      // or is the `yes` arm of a redundant `0 <= i && i < len` guard whose `no` arm is an empty goto latch).
+      let mut once_ok = false
+      if !reaches_latch_bypassing(blocks, lp_body, lp_header, lp_yes, idx_blk, lp_latch) {
+        once_ok = true
+      } else {
+        let ips: List[Int] = match preds.get(idx_blk) { .Some(xs) => xs, .None => [] }
+        if ips.len == 1 {
+          let g_lbl = ips[0]
+          if lp_body.contains(g_lbl) && !reaches_latch_bypassing(blocks, lp_body, lp_header, lp_yes, g_lbl, lp_latch) {
+            let gb = match blocks.get(g_lbl) { .Some(v) => v, .None => continue }
+            match gb.term {
+              .Branch(gcond, gyes, gno) if gyes.label == idx_blk && is_in_range_guard(blocks, lp_body, idom, defs, def_blk, gcond, g_lbl, cid, pid, lp_latch, lp_set_pos, len_ssas) => {
+                let dead_b = match blocks.get(gno.label) { .Some(v) => v, .None => continue }
+                let dead_ok = dead_b.code.len == 0 && match dead_b.term {
+                  .Goto(de) if de.label == lp_latch && de.args.len == 0 => true,
+                  _ => false
+                }
+                if dead_ok && !reaches_latch_bypassing(blocks, lp_body, lp_header, idx_blk, lp_latch, lp_header) {
+                  once_ok = true
+                }
+              },
+              _ => unit
+            }
+          }
+        }
+      }
+      if !once_ok { continue }
+      if idx_blk == lp_header || can_reach_self_before(blocks, lp_body, idx_blk, lp_header) { continue }
+
+      // All uses of `pair = index(l_dst, i)` must be TupleGet(0/1) in `idx_blk` strictly after
+      // `idx_pos`, with zero suspending calls/ticks/safepoints between `idx_pos` and the last TupleGet.
+      let p_dst = iins.dst
+      let p_uses: List[(Int, Int, Bool)] = match uses.get(p_dst) { .Some(xs) => xs, .None => continue }
+      let extracts = MutList[TupleExtract].new()
+      let mut p_ok = p_uses.len > 0
+      let mut max_ppos = idx_pos
+      let mut pi = 0
+      while pi < p_uses.len && p_ok {
+        let (pblk, ppos, is_term) = p_uses[pi]
+        pi = pi + 1
+        if is_term || pblk != idx_blk || ppos <= idx_pos { p_ok = false; break }
+        if ppos > max_ppos { max_ppos = ppos }
+        let pins = ib.code[ppos]
+        match pins.op {
+          .TupleGet(elem) if (elem == 0 || elem == 1) && pins.args.len == 1 && pins.args[0] == p_dst => {
+            extracts.push(TupleExtract(pins.dst, elem, pins.ty))
+          },
+          _ => { p_ok = false }
+        }
+      }
+      if p_ok {
+        let mut bi_chk = idx_pos + 1
+        while bi_chk < max_ppos && p_ok {
+          if !is_no_suspend_between(ib.code[bi_chk], local_cells, slot_types) {
+            p_ok = false
+            break
+          }
+          bi_chk = bi_chk + 1
+        }
+      }
+      if !p_ok { continue }
+
+      let site = MapIterSite(l_dst, map_slot, p_dst, idx_blk, lp_exit, extracts.snapshot())
+      sites.push(site)
+      ignore(by_entries.insert(l_dst, site))
+      len_list.snapshot().for_each(ls => ignore(len_to_entries.insert(ls, l_dst)))
+      ignore(by_idx.insert(p_dst, site))
+      extracts.snapshot().for_each(te => ignore(skip_tgs.insert(te.te_dst)))
+      let mut all_len_in_loop = true
+      len_blks.snapshot().for_each(lb => {
+        if lb != eb.label && !lp_body.contains(lb) { all_len_in_loop = false }
+      })
+      let ex_preds: List[Int] = match preds.get(lp_exit) { .Some(xs) => xs, .None => [] }
+      if all_len_in_loop && ex_preds.len == 1 && ex_preds[0] == lp_header {
+        push_int_list(exit_clears, lp_exit, l_dst)
+      }
+    }
+  }
+
+  if sites.len == 0 { return empty_plan() }
+  MapIterPlan(
+    sites.snapshot(),
+    by_entries.snapshot(),
+    len_to_entries.snapshot(),
+    by_idx.snapshot(),
+    skip_tgs.snapshot(),
+    exit_clears.snapshot()
+  )
+}
+
+pub fn emit_entry_allocas(c: inl.InlineState, mp: MapIterPlan) -> Unit / Mut {
+  mp.mp_sites.for_each(s => {
+    c.body.push("  %mi.len.${s.mi_entries_dst} = alloca i64, align 8\n  store i64 0, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.act.${s.mi_entries_dst} = alloca i1, align 1\n  store i1 false, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
+  })
+}
+
+pub fn emit_exit_clears(c: inl.InlineState, mp: MapIterPlan, blk_lbl: Int) -> Unit / Mut {
+  match mp.mp_exit_clears.get(blk_lbl) {
+    .Some(ids) => ids.for_each(id => c.body.push("  store i1 false, ptr %mi.act.${id}, align 1\n")),
+    .None => unit
+  }
+}
+
+pub fn emit_suspend_restore(c: inl.InlineState, mp: MapIterPlan) -> Unit / Mut {
+  mp.mp_sites.for_each(s => {
+    let k = inl.fresh(c)
+    let args_sym = meta.intern_slots(c.m, [s.mi_map_slot])
+    let ent_sym = meta.intern_string(c.m, "entries")
+    c.body.push("  %mir.a.${k} = load i1, ptr %mi.act.${s.mi_entries_dst}, align 1\n  br i1 %mir.a.${k}, label %mir.go.${k}, label %mir.ok.${k}\nmir.go.${k}:\n  %mir.rc.${k} = call i32 @keel_rt_collection_op(ptr %rt, ptr %frame, i32 ${s.mi_entries_dst}, ptr ${ent_sym}, ptr ${args_sym}, i32 1, i32 0, i32 0) cold\n  store i1 false, ptr %mi.act.${s.mi_entries_dst}, align 1\n  %mir.z.${k} = icmp eq i32 %mir.rc.${k}, 0\n  br i1 %mir.z.${k}, label %mir.ok.${k}, label %mir.err.${k}\nmir.err.${k}:\n  ret i32 %mir.rc.${k}\nmir.ok.${k}:\n")
+  })
+}
+
+pub fn is_skipped_tg(mp: MapIterPlan, dst: Int) -> Bool / {} =
+  mp.mp_skip_tgs.contains(dst)
+
+fn emit_cold_panic(c: inl.InlineState, dst: Int, msg: String, sp: String) -> Unit / Mut {
+  let k = inl.fresh(c)
+  let sym = meta.intern_string(c.m, msg)
+  c.body.push("  %mip.s.${k} = call i32 @keel_rt_lit_str(ptr %rt, ptr %frame, i32 ${dst}, ptr ${sym}, i32 ${msg.bytes().len}) cold\n  %mip.p.${k} = call i32 @keel_rt_panic(ptr %rt, ptr %frame, i32 ${dst}, i32 ${sp}) cold\n  ret i32 %mip.p.${k}\n")
+}
+
+pub fn try_emit_instr(
+  c: inl.InlineState,
+  mp: MapIterPlan,
+  plan: unbox.UnboxPlan,
+  regs: MutMap[Int, String],
+  ins: ir.Instr,
+  get_sp: fn() -> String / Mut
+) -> Bool / Mut {
+  if mp.mp_sites.len == 0 { return false }
+  if mp.mp_skip_tgs.contains(ins.dst) { return true }
+  match mp.mp_by_entries.get(ins.dst) {
+    .Some(s) => {
+      let sp = get_sp()
+      let k = inl.fresh(c)
+      let ptr_sz = c.cfg.ptr_bits / 8
+      let sz_ty = "i${c.cfg.ptr_bits}"
+      let hdr_sz = if c.cfg.ptr_bits == 64 { 24 } else { 16 }
+      let off_len = hdr_sz + ptr_sz
+      let off_ord_head = hdr_sz + 3 * ptr_sz
+      let t_tag = inl.load_word(c, s.mi_map_slot, 0)
+      let t_raw = inl.load_word(c, s.mi_map_slot, 1)
+      c.body.push("  ; keel.map_entries_fuse_init\n")
+      c.body.push("  %mi.to.${k} = icmp eq i64 ${t_tag}, ${abi.val_obj}\n  %mi.tp.${k} = inttoptr i64 ${t_raw} to ptr\n  %mi.nn.${k} = icmp ne ptr %mi.tp.${k}, null\n  %mi.g0.${k} = and i1 %mi.to.${k}, %mi.nn.${k}\n  br i1 %mi.g0.${k}, label %mi.k.${k}, label %mi.bad.${k}\nmi.k.${k}:\n  %mi.kp.${k} = getelementptr inbounds %KeelObjHdr, ptr %mi.tp.${k}, i32 0, i32 0\n  %mi.kv.${k} = load i8, ptr %mi.kp.${k}, align 1\n  %mi.km.${k} = icmp eq i8 %mi.kv.${k}, ${obj_table_kind}\n  %mi.imp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${hdr_sz}\n  %mi.imv.${k} = load i8, ptr %mi.imp.${k}, align 1\n  %mi.imm.${k} = icmp ne i8 %mi.imv.${k}, 0\n  %mi.g1.${k} = and i1 %mi.km.${k}, %mi.imm.${k}\n  br i1 %mi.g1.${k}, label %mi.go.${k}, label %mi.bad.${k}\nmi.bad.${k}:\n")
+      emit_cold_panic(c, ins.dst, "invalid verified IR: map entries", sp)
+      c.body.push("mi.go.${k}:\n  %mi.lp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_len}\n  %mi.lv.${k} = load ${sz_ty}, ptr %mi.lp.${k}, align ${ptr_sz}\n")
+      let len64 = if c.cfg.ptr_bits == 64 { "%mi.lv.${k}" } else {
+        c.body.push("  %mi.l64.${k} = zext i32 %mi.lv.${k} to i64\n")
+        "%mi.l64.${k}"
+      }
+      c.body.push("  store i64 ${len64}, ptr %mi.len.${s.mi_entries_dst}, align 8\n  %mi.hp.${k} = getelementptr inbounds i8, ptr %mi.tp.${k}, i32 ${off_ord_head}\n  %mi.hv.${k} = load ptr, ptr %mi.hp.${k}, align ${ptr_sz}\n  %mi.hn.${k} = icmp ne ptr %mi.hv.${k}, null\n  %mi.hr.${k} = ptrtoint ptr %mi.hv.${k} to i64\n  %mi.ht.${k} = select i1 %mi.hn.${k}, i64 ${abi.val_obj}, i64 ${abi.val_unit}\n  %mi.hw.${k} = select i1 %mi.hn.${k}, i64 %mi.hr.${k}, i64 0\n  %mi.p0.${k} = insertvalue %KeelVal poison, i64 %mi.ht.${k}, 0\n  %mi.p1.${k} = insertvalue %KeelVal %mi.p0.${k}, i64 %mi.hw.${k}, 1\n  %mi.cs.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${s.mi_entries_dst}\n  store %KeelVal %mi.p1.${k}, ptr %mi.cs.${k}, align 8\n  store i1 true, ptr %mi.act.${s.mi_entries_dst}, align 1\n")
+      return true
+    },
+    .None => unit
+  }
+  match mp.mp_len_to_entries.get(ins.dst) {
+    .Some(ent_dst) => {
+      let k = inl.fresh(c)
+      c.body.push("  %mi.rl.${k} = load i64, ptr %mi.len.${ent_dst}, align 8\n")
+      inl.unbox_bind(c, plan, regs, ins.dst, .TInt, "%mi.rl.${k}")
+      return true
+    },
+    .None => unit
+  }
+  match mp.mp_by_idx.get(ins.dst) {
+    .Some(s) => {
+      let sp = get_sp()
+      let k = inl.fresh(c)
+      let ptr_sz = c.cfg.ptr_bits / 8
+      let hdr_sz = if c.cfg.ptr_bits == 64 { 24 } else { 16 }
+      let off_key = hdr_sz + 8
+      let off_item = hdr_sz + 24
+      let off_ord_next = hdr_sz + 40 + ptr_sz
+      let e_tag = inl.load_word(c, s.mi_entries_dst, 0)
+      let e_raw = inl.load_word(c, s.mi_entries_dst, 1)
+      c.body.push("  ; keel.map_entries_fuse_step\n")
+      c.body.push("  %mi.eo.${k} = icmp eq i64 ${e_tag}, ${abi.val_obj}\n  %mi.ep.${k} = inttoptr i64 ${e_raw} to ptr\n  %mi.en.${k} = icmp ne ptr %mi.ep.${k}, null\n  %mi.eg.${k} = and i1 %mi.eo.${k}, %mi.en.${k}\n  br i1 %mi.eg.${k}, label %mi.step.${k}, label %mi.ebad.${k}\nmi.ebad.${k}:\n")
+      emit_cold_panic(c, ins.dst, "invalid verified IR: map iter", sp)
+      c.body.push("mi.step.${k}:\n")
+      let mut need_k = false
+      let mut need_v = false
+      s.mi_extracts.for_each(te => { if te.te_elem == 0 { need_k = true } else { need_v = true } })
+      if need_k {
+        c.body.push("  %mi.kp.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_key}\n  %mi.kv.${k} = load %KeelVal, ptr %mi.kp.${k}, align 8\n")
+      }
+      if need_v {
+        c.body.push("  %mi.vp.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_item}\n  %mi.vv.${k} = load %KeelVal, ptr %mi.vp.${k}, align 8\n")
+      }
+      c.body.push("  %mi.np.${k} = getelementptr inbounds i8, ptr %mi.ep.${k}, i32 ${off_ord_next}\n  %mi.nv.${k} = load ptr, ptr %mi.np.${k}, align ${ptr_sz}\n  %mi.nn.${k} = icmp ne ptr %mi.nv.${k}, null\n  %mi.nr.${k} = ptrtoint ptr %mi.nv.${k} to i64\n  %mi.nt.${k} = select i1 %mi.nn.${k}, i64 ${abi.val_obj}, i64 ${abi.val_unit}\n  %mi.nw.${k} = select i1 %mi.nn.${k}, i64 %mi.nr.${k}, i64 0\n  %mi.u0.${k} = insertvalue %KeelVal poison, i64 %mi.nt.${k}, 0\n  %mi.u1.${k} = insertvalue %KeelVal %mi.u0.${k}, i64 %mi.nw.${k}, 1\n  %mi.us.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${s.mi_entries_dst}\n  store %KeelVal %mi.u1.${k}, ptr %mi.us.${k}, align 8\n")
+      let mut ei = 0
+      while ei < s.mi_extracts.len {
+        let te = s.mi_extracts[ei]
+        let vref = if te.te_elem == 0 { "%mi.kv.${k}" } else { "%mi.vv.${k}" }
+        c.body.push("  %mi.ds.${k}.${ei} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${te.te_dst}\n  store %KeelVal ${vref}, ptr %mi.ds.${k}.${ei}, align 8\n")
+        if unbox.is_fast_scalar(te.te_ty) {
+          let uv = inl.unbox_from_slot(c, te.te_dst, te.te_ty)
+          inl.unbox_bind(c, plan, regs, te.te_dst, te.te_ty, uv)
+        }
+        ei = ei + 1
+      }
+      return true
+    },
+    .None => false
+  }
+}

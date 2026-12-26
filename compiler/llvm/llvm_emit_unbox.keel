@@ -8,6 +8,7 @@ import module llvm.llvm_simd as simd
 import module llvm.llvm_inline as inl
 import module llvm.llvm_fast_mut as fmut
 import module llvm.llvm_ifconv as ifconv
+import module llvm.llvm_map_iter as miter
 import module llvm.llvm_fast_dispatch as fdisp
 
 pub class UnboxEmitter(
@@ -471,10 +472,15 @@ fn emit_unbox_scalar_op(e: UnboxEmitter, plan: unbox.UnboxPlan,
   }
 }
 
-fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan,
+fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan, mi: miter.MapIterPlan,
                     regs: MutMap[Int, String], cell_regs: MutMap[Int, String],
                     bail_edges: MutList[(String, String)],
                     bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
+  if miter.is_skipped_tg(mi, ins.dst) { return unit }
+  if mi.mp_sites.len > 0 && miter.try_emit_instr(e.inl, mi, plan, regs, ins, () => span_ins(e, ins)) {
+    inl.invalidate_nom_slot(e.inl, ins.dst)
+    return unit
+  }
   if inline_instr(e, ins) || unbox.is_simd_binary_eq(e.slot_types, ins) || simd.unbox_simd_op_ok(e.slot_types, ins, true) {
     emit_unbox_scalar_op(e, plan, regs, cell_regs, ins)
     if simd.is_simd_ty(ins.ty) {
@@ -951,7 +957,7 @@ fn pbb_is_pure_int(ins: ir.Instr, bslot: Int, lit_ints: MutMap[Int, Int]) -> Boo
   }
 }
 
-fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan,
+fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, mi: miter.MapIterPlan,
                             regs: MutMap[Int, String], cell_regs: MutMap[Int, String],
                             bail_edges: MutList[(String, String)], bi: Int, start: Int) -> Int / Mut {
   if !e.opt_pbb { return start }
@@ -1102,30 +1108,31 @@ fn try_emit_push_byte_batch(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan,
   let mut si = start
   while si < last_end {
     e.cur_idx = si
-    emit_unbox_instr(e, plan, slow_regs, cell_regs, bail_edges, bi, si, b.code[si])
+    emit_unbox_instr(e, plan, mi, slow_regs, cell_regs, bail_edges, bi, si, b.code[si])
     si = si + 1
   }
   e.body.push("  br label %pbb.join.${k}\npbb.join.${k}:\n")
   last_end
 }
 
-fn emit_unbox_block(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifconv.IfConvPlan,
+fn emit_unbox_block(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ic: ifconv.IfConvPlan, mi: miter.MapIterPlan,
                     bail_edges: MutList[(String, String)], bi: Int, label: String) -> Unit / Mut {
   let b = f.blocks[bi]
   e.cur_block = b.label
   inl.clear_verified_noms(e.inl)
   e.body.push("${label}:\n")
+  miter.emit_exit_clears(e.inl, mi, b.label)
   let regs = MutMap[Int, String].new()
   let cell_regs = MutMap[Int, String].new()
   let mut ii = 0
   while ii < b.code.len {
     e.cur_idx = ii
-    let next_ii = try_emit_push_byte_batch(e, f, plan, regs, cell_regs, bail_edges, bi, ii)
+    let next_ii = try_emit_push_byte_batch(e, f, plan, mi, regs, cell_regs, bail_edges, bi, ii)
     if next_ii > ii {
       ii = next_ii
       continue
     }
-    emit_unbox_instr(e, plan, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
+    emit_unbox_instr(e, plan, mi, regs, cell_regs, bail_edges, bi, ii, b.code[ii])
     ii = ii + 1
   }
   emit_unbox_term(e, f, ic, regs, b.term)
@@ -1138,6 +1145,8 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
   plan.local_cell_list.for_each(p => {
     e.body.push("  %uc.${p.0} = alloca ${unbox.llvm_ty(p.1)}, align ${unbox.llvm_align(p.1)}\n  store ${unbox.llvm_ty(p.1)} ${unbox.zero_lit(p.1)}, ptr %uc.${p.0}, align ${unbox.llvm_align(p.1)}\n")
   })
+  let mi = miter.plan_func(f, e.slot_types, e.local_cells)
+  miter.emit_entry_allocas(e.inl, mi)
   if e.opt_fdisp { fdisp.emit_unbox_entry_alloca(e.inl, f) }
   entry_params.for_each(p => {
     if unbox.is_fast_scalar(p.1) {
@@ -1167,19 +1176,19 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
         e.body.push("ubb_${b.label}:\n")
         let g2 = inl.guard_header(e.inl, g)
         e.inl.fast_loop = .Some(g2)
-        emit_unbox_block(e, f, plan, ic, bail_edges, bi, "lg.head.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.head.${g2.header}")
         match g2.merge {
           .Some(ml) => {
             let ai = match indices.get(ml.and_block) { .Some(n) => n, .None => panic("missing merge and block") }
-            emit_unbox_block(e, f, plan, ic, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ai, "lg.b.${g2.header}.${ml.and_block}")
             let ji = match indices.get(ml.join_block) { .Some(n) => n, .None => panic("missing merge join block") }
-            emit_unbox_block(e, f, plan, ic, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
-            let mut mi = 0
-            while mi < ml.body_blocks.len {
-              let bl = ml.body_blocks[mi]
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, ji, "lg.b.${g2.header}.${ml.join_block}")
+            let mut mi_bi = 0
+            while mi_bi < ml.body_blocks.len {
+              let bl = ml.body_blocks[mi_bi]
               let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing merge body block") }
-              emit_unbox_block(e, f, plan, ic, bail_edges, idx, "lg.b.${g2.header}.${bl}")
-              mi = mi + 1
+              emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+              mi_bi = mi_bi + 1
             }
           },
           .None => if g2.ro_mode {
@@ -1188,19 +1197,19 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
               let bl = g2.region_list[ri]
               if bl != g2.header && !ifconv.is_absorbed(ic, bl) {
                 let idx = match indices.get(bl) { .Some(n) => n, .None => panic("missing ro loop block") }
-                emit_unbox_block(e, f, plan, ic, bail_edges, idx, "lg.b.${g2.header}.${bl}")
+                emit_unbox_block(e, f, plan, ic, mi, bail_edges, idx, "lg.b.${g2.header}.${bl}")
               }
               ri = ri + 1
             }
           } else {
             let body_idx = match indices.get(g2.body) { .Some(n) => n, .None => panic("missing loop body") }
-            emit_unbox_block(e, f, plan, ic, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
+            emit_unbox_block(e, f, plan, ic, mi, bail_edges, body_idx, "lg.b.${g2.header}.${g2.body}")
           }
         }
         e.inl.fast_loop = .None
-        emit_unbox_block(e, f, plan, ic, bail_edges, bi, "lg.checked.${g2.header}")
+        emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "lg.checked.${g2.header}")
       },
-      .None => emit_unbox_block(e, f, plan, ic, bail_edges, bi, "ubb_${b.label}")
+      .None => emit_unbox_block(e, f, plan, ic, mi, bail_edges, bi, "ubb_${b.label}")
     }
     bi = bi + 1
   }
@@ -1228,6 +1237,7 @@ pub fn emit_unbox_blocks(e: UnboxEmitter, f: ir.Func, plan: unbox.UnboxPlan, ent
       e.body.push("  %sp.c.${k} = load ${unbox.llvm_ty(p.1)}, ptr %uc.${p.0}, align ${unbox.llvm_align(p.1)}\n")
       box_scalar_to_slot(e, p.0, p.1, "%sp.c.${k}")
     })
+    miter.emit_suspend_restore(e.inl, mi)
     e.body.push("  br label %suspend_ret\nsuspend_ret:\n  ret i32 %bail.rc\n")
   }
 }

@@ -1,0 +1,351 @@
+package keel_self_hosted_tests version "1.0.0"
+module w74b_map_iter_test
+
+import package std module path
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module llvm.llvm_abi as labi
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module llvm.llvm_emit as lemit
+import package keel_compiler module build.build_cache as bc
+
+fn w74b_find_sub(hay: String, needle: String) -> Option[Int] / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return .Some(0) }
+  if nb.len > hb.len { return .None }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn w74b_has_sub(hay: String, needle: String) -> Bool / {} = match w74b_find_sub(hay, needle) {
+  .Some(_) => true, .None => false
+}
+
+fn w74b_count_sub(hay: String, needle: String) -> Int / {} {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 || nb.len > hb.len { return 0 }
+  let stop = hb.len - nb.len
+  let mut i = 0
+  let mut n = 0
+  while i <= stop {
+    if hb[i..<(i + nb.len)] == nb {
+      n = n + 1
+      i = i + nb.len
+    } else {
+      i = i + 1
+    }
+  }
+  n
+}
+
+fn w74b_slice_from(hay: String, idx: Int) -> String / {} =
+  match hay.bytes()[idx..<hay.bytes().len].to_string() { .Ok(s) => s, .Err(_) => hay }
+
+fn w74b_slice_until(hay: String, marker: String) -> String / {} = match w74b_find_sub(hay, marker) {
+  .Some(idx) => match hay.bytes()[0..<idx].to_string() { .Ok(s) => s, .Err(_) => hay },
+  .None => hay
+}
+
+fn w74b_try_fn_unbox_slice(ll: String, name: String) -> Option[String] / {} {
+  let marker = "; fn ${name}\n"
+  let start = match w74b_find_sub(ll, marker) { .Some(i) => i, .None => return .None }
+  let wslice = w74b_slice_until(w74b_slice_from(ll, start), "\n}\n")
+  match w74b_find_sub(wslice, "@keel_unbox_") {
+    .None => .Some(wslice),
+    .Some(ustart) => {
+      let after = w74b_slice_from(wslice, ustart)
+      let sym = w74b_slice_until(after, "(")
+      let def_marker = "define internal fastcc i32 ${sym}("
+      match w74b_find_sub(ll, def_marker) {
+        .Some(dstart) => .Some(wslice.concat("\n").concat(w74b_slice_until(w74b_slice_from(ll, dstart), "\n}\n"))),
+        .None => .Some(wslice)
+      }
+    }
+  }
+}
+
+fn w74b_fn_unbox_slice(ll: String, name: String) -> Result[String, String] / {} =
+  match w74b_try_fn_unbox_slice(ll, name) {
+    .Some(s) => .Ok(s),
+    .None => .Err("missing @keel_unbox definition for ${name}")
+  }
+
+fn w74b_temp_dir(tag: String) -> Result[String, String] / IO {
+  let base = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base, "keel_w74b_${tag}_${io.pid()}_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  .Ok(dir)
+}
+
+pub fn test_w74b_map_entries_fusion_ir_and_gc_stress() -> Result[Unit, String] / {IO, Mut} {
+  let src = [
+    "fn sum_m_pure(m: Map[String, Int]) -> Int / {} {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    let p = es[i]",
+    "    acc = acc.wrapping_add(p.1)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn sum_int_map(m: Map[Int, Int]) -> Int / Mut {",
+    "  let mut acc = 0",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  while i < es.len {",
+    "    let p = es[i]",
+    "    acc = acc.wrapping_add(p.0 * 31 + p.1)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn sum_str_map_gc(m: Map[String, String], depth: Int) -> Int / Mut {",
+    "  if depth <= 0 { return 0 }",
+    "  let mut acc = 0",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  while i < es.len {",
+    "    let p = es[i]",
+    "    let tmp = \"prefix_\${p.0}_\${p.1}_\${depth}_\${i}\"",
+    "    acc = acc.wrapping_add(tmp.bytes().len)",
+    "    if i == 0 && depth > 1 {",
+    "      acc = acc.wrapping_add(sum_str_map_gc(m, depth - 1))",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn mut_map_snapshot() -> String / Mut {",
+    "  let mm = MutMap[String, Int].new()",
+    "  ignore(mm.insert(\"a\", 1))",
+    "  ignore(mm.insert(\"b\", 2))",
+    "  let es = mm.entries()",
+    "  let out = MutList[String].new()",
+    "  let mut i = 0",
+    "  while i < es.len {",
+    "    let p = es[i]",
+    "    ignore(mm.insert(\"c_\${i}\", i + 10))",
+    "    out.push(\"\${p.0}:\${p.1}\")",
+    "    i = i + 1",
+    "  }",
+    "  \"\${out.snapshot().join(\",\")}|\${mm.len}\"",
+    "}",
+    "fn cond_iter_map(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    if i % 2 == 0 {",
+    "      let p = es[i]",
+    "      acc = acc + p.1",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn take_len(xs: List[(String, Int)]) -> Int / {} = xs.len",
+    "fn escaping_entries(m: Map[String, Int]) -> Int / {} = take_len(m.entries())",
+    "fn hoisted_entries(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut r = 0",
+    "  let mut acc = 0",
+    "  while r < 2 {",
+    "    let mut i = 0",
+    "    while i < es.len {",
+    "      let p = es[i]",
+    "      acc = acc.wrapping_add(p.1)",
+    "      i = i + 1",
+    "    }",
+    "    r = r + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn nested_reenter(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    let mut j = 0",
+    "    while j < 2 {",
+    "      let p = es[i]",
+    "      acc = acc.wrapping_add(p.1)",
+    "      j = j + 1",
+    "    }",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn post_inc_index(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    let idx = i",
+    "    i = i + 1",
+    "    let p = es[idx]",
+    "    acc = acc.wrapping_add(p.1)",
+    "  }",
+    "  acc",
+    "}",
+    "fn stale_preheader_iv(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let first = i",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    let p = es[first]",
+    "    acc = acc.wrapping_add(p.1)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn heavy_pure_sum(m: Map[Int, Int], reps: Int) -> Int / {} {",
+    "  let mut r = 0",
+    "  let mut acc = 0",
+    "  while r < reps {",
+    "    let es = m.entries()",
+    "    let mut i = 0",
+    "    while i < es.len {",
+    "      let p = es[i]",
+    "      let pk = p.0",
+    "      let pv = p.1",
+    "      let _burn = \"x_\${r}_\${i}_\${pk}\"",
+    "      acc = acc.wrapping_add(pv)",
+    "      i = i + 1",
+    "    }",
+    "    r = r + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn boxed_bump(n: Int) -> Int / Mut {",
+    "  let xs = MutList[Int].new()",
+    "  xs.push(n)",
+    "  xs[0] + 1",
+    "}",
+    "fn deep_wrap(d: Int, m: Map[String, Int]) -> Int / Mut {",
+    "  if d > 0 {",
+    "    let xs = MutList[Int].new()",
+    "    xs.push(d)",
+    "    return deep_wrap(d - 1, m) + (xs[0] - d)",
+    "  }",
+    "  suspend_mid_iter(m)",
+    "}",
+    "fn suspend_mid_iter(m: Map[String, Int]) -> Int / Mut {",
+    "  let es = m.entries()",
+    "  let mut i = 0",
+    "  let mut acc = 0",
+    "  while i < es.len {",
+    "    let p = es[i]",
+    "    let pv = p.1",
+    "    if i == 1 {",
+    "      acc = acc.wrapping_add(boxed_bump(599))",
+    "    }",
+    "    acc = acc.wrapping_add(pv)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn main() -> Unit / {IO, Mut, Async} {",
+    "  let e0 = Map[Int, Int].build { _ => unit }",
+    "  let m1 = Map[Int, Int].build { mm => ignore(mm.insert(7, 13)) }",
+    "  let m5 = Map[Int, Int].build { mm =>",
+    "    ignore(mm.insert(1, 10))",
+    "    ignore(mm.insert(2, 20))",
+    "    ignore(mm.insert(3, 30))",
+    "    ignore(mm.insert(4, 40))",
+    "    ignore(mm.insert(5, 50))",
+    "  }",
+    "  let ms = Map[String, String].build { mm =>",
+    "    ignore(mm.insert(\"k1\", \"val_one\"))",
+    "    ignore(mm.insert(\"k2\", \"val_two\"))",
+    "    ignore(mm.insert(\"k3\", \"val_three\"))",
+    "  }",
+    "  let mc = Map[String, Int].build { mm =>",
+    "    ignore(mm.insert(\"a\", 1))",
+    "    ignore(mm.insert(\"b\", 2))",
+    "    ignore(mm.insert(\"c\", 4))",
+    "    ignore(mm.insert(\"d\", 8))",
+    "  }",
+    "  let r_async = await async.scope {",
+    "    let t1 = await async.spawn { heavy_pure_sum(m5, 400) }",
+    "    let t2 = await async.spawn { heavy_pure_sum(m5, 400) }",
+    "    let v1 = match await t1.join() { .Ok(v) => v, .Err(f) => panic(f.primary) }",
+    "    let v2 = match await t2.join() { .Ok(v) => v, .Err(f) => panic(f.primary) }",
+    "    v1 + v2",
+    "  }",
+    "  ignore(io.println(\"\${sum_m_pure(mc)}|\${sum_int_map(e0)}|\${sum_int_map(m1)}|\${sum_int_map(m5)}|\${sum_str_map_gc(ms, 8)}|\${mut_map_snapshot()}|\${cond_iter_map(mc)}|\${escaping_entries(mc)}|\${hoisted_entries(mc)}|\${nested_reenter(mc)}|\${post_inc_index(mc)}|\${stale_preheader_iv(mc)}|\${deep_wrap(52, mc)}|\${r_async}\"))",
+    "}"
+  ].join("\n")
+
+  let raw_v = ir_source.lower("w74b_mi.keel", src)?
+  let opt_v = ir_opt.optimize(ir_opt.default_config(), raw_v)?
+  let ll = lemit.emit_program(labi.native64(), opt_v)
+
+  let pos_fns = ["sum_m_pure", "sum_int_map", "sum_str_map_gc", "heavy_pure_sum", "suspend_mid_iter"]
+  let neg_fns = ["mut_map_snapshot", "cond_iter_map", "escaping_entries", "hoisted_entries", "nested_reenter", "post_inc_index", "stale_preheader_iv"]
+  let mut pi = 0
+  while pi < pos_fns.len {
+    let fname = pos_fns[pi]
+    let fslice = w74b_fn_unbox_slice(ll, fname)?
+    if !w74b_has_sub(fslice, "keel.map_entries_fuse_init") || !w74b_has_sub(fslice, "keel.map_entries_fuse_step") {
+      return .Err("expected map.entries fusion inside ${fname}")
+    }
+    pi = pi + 1
+  }
+  let mut ni = 0
+  while ni < neg_fns.len {
+    let fname = neg_fns[ni]
+    match w74b_try_fn_unbox_slice(ll, fname) {
+      .Some(fslice) if w74b_has_sub(fslice, "keel.map_entries_fuse_init") =>
+        return .Err("negative guard violated: ${fname} unexpectedly fused"),
+      _ => unit
+    }
+    ni = ni + 1
+  }
+  let n_init = w74b_count_sub(ll, "keel.map_entries_fuse_init")
+  let n_step = w74b_count_sub(ll, "keel.map_entries_fuse_step")
+  if n_init != 5 || n_step != 5 {
+    return .Err("expected 5 fused map.entries sites total, got init=${n_init} step=${n_step}")
+  }
+
+  let dir = w74b_temp_dir("mi")?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "w74b_mi${suffix}")
+  let rt_dir = lc.default_runtime_dir()?
+  match lc.emit_executable(.None, false, .ArchHost, rt_dir, exe, opt_v) {
+    .Err(e) => { bc.remove_tree(dir); return .Err("emit_executable failed: ${e}") },
+    .Ok(_) => unit
+  }
+  let want = "15|0|230|615|520|a:1,b:2|4|5|4|30|30|15|4|615|120000"
+  let (rc1, out1_b, err1_b) = lc.run_executable_args(exe, [], .None, [])?
+  let out1 = out1_b.to_string()?
+  let (rc2, out2_b, err2_b) = lc.run_executable_args(exe, [], .None, [("KEEL_GC_STRESS", "1")])?
+  let out2 = out2_b.to_string()?
+  bc.remove_tree(dir)
+  if rc1 != 0 || !w74b_has_sub(out1, want) {
+    return .Err("native mismatch: rc=${rc1} out=${out1} err=${err1_b.to_string()?}")
+  }
+  if rc2 != 0 || !w74b_has_sub(out2, want) {
+    return .Err("KEEL_GC_STRESS mismatch: rc=${rc2} out=${out2} err=${err2_b.to_string()?}")
+  }
+  .Ok(unit)
+}
