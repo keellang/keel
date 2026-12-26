@@ -693,7 +693,7 @@ function isPrimKey(key) {
 function primKeyHash(v) {
   if (typeof v === "bigint") return fnvInt64(fnvByte(FNV_OFFSET, 3), v);
   if (typeof v === "boolean") return fnvByte(fnvByte(FNV_OFFSET, 2), Number(v));
-  return writeData(FNV_OFFSET, 0x53, utf8Encoder.encode(v));
+  return writeStringUtf8Hash(FNV_OFFSET, v);
 }
 
 function entryHash(e) {
@@ -881,15 +881,27 @@ function tablePrimOp(t, op, key, value, discard = false) {
 
 function writeData(h, tag, data) {
   h = fnvInt64(fnvByte(h, tag), BigInt(data.length));
-  for (const b of data) h = fnvByte(h, b);
+  for (let i = 0; i < data.length; i++) h = fnvByte(h, data[i]);
   return h;
+}
+
+function writeStringUtf8Hash(h, s) {
+  const n = s.length;
+  let allAscii = true;
+  for (let i = 0; i < n; i++) {
+    if (s.charCodeAt(i) >= 0x80) { allAscii = false; break; }
+  }
+  if (!allAscii) return writeData(h, 0x53, utf8Encoder.encode(s));
+  let out = fnvInt64(fnvByte(h, 0x53), BigInt(n));
+  for (let i = 0; i < n; i++) out = fnvByte(out, s.charCodeAt(i));
+  return out;
 }
 
 function* hashValue(call, h, v) {
   switch (typeof v) {
     case "bigint": return fnvInt64(fnvByte(h, 3), v);
     case "boolean": return fnvByte(fnvByte(h, 2), Number(v));
-    case "string": return writeData(h, 0x53, utf8Encoder.encode(v));
+    case "string": return writeStringUtf8Hash(h, v);
   }
   switch (v.k) {
     case "unit": return fnvByte(h, 1);
@@ -942,7 +954,7 @@ function hashValueSync(syncCall, h, v) {
   switch (typeof v) {
     case "bigint": return fnvInt64(fnvByte(h, 3), v);
     case "boolean": return fnvByte(fnvByte(h, 2), Number(v));
-    case "string": return writeData(h, 0x53, utf8Encoder.encode(v));
+    case "string": return writeStringUtf8Hash(h, v);
   }
   switch (v.k) {
     case "unit": return fnvByte(h, 1);

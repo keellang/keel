@@ -273,11 +273,11 @@ export function compileSites(rt) {
         case "Simd_op": site.opId = OP_SIMD_OP; break;
         case "Defer_push":
           site.opId = OP_DEFER_PUSH;
-          maySuspend = true;
+          fn.usesClosures = true;
           break;
         case "Defer_run":
           site.opId = OP_DEFER_RUN;
-          maySuspend = true;
+          fn.usesClosures = true;
           break;
         case "Async_spawn":
           site.opId = OP_ASYNC_SPAWN;
@@ -890,12 +890,22 @@ export function buildSyncVmFn(rt, fn) {
   if (!validTarget(fn.vmEntry)) { fn._jit = null; return null; }
   targets.add(fn.vmEntry);
   let needsDispatch = fn.vmEntry !== 0;
-  const hasRecoverOrDefer = (op) =>
-    op === OP_RECOVER_ENTER || op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH || op === OP_DEFER_RUN;
+  let hasGuards = false;
+  const recoverSlots = new Set();
   for (let p = 0; p < len; p += 4) {
-    const op = code[p], d = code[p + 1], a1 = code[p + 3], q = p >> 2;
-    if (hasRecoverOrDefer(op)) { fn._jit = null; return null; }
-    if (op === OP_TERM_GOTO) {
+    const op = code[p], d = code[p + 1], a0 = code[p + 2], a1 = code[p + 3], q = p >> 2;
+    if (op === OP_RECOVER_ENTER) {
+      if (!validTarget(a0) || !Number.isInteger(a1) || a1 < 0 || a1 >= slotCount) {
+        fn._jit = null;
+        return null;
+      }
+      targets.add(a0);
+      recoverSlots.add(a1);
+      hasGuards = true;
+      needsDispatch = true;
+    } else if (op === OP_RECOVER_EXIT || op === OP_DEFER_PUSH || op === OP_DEFER_RUN) {
+      hasGuards = true;
+    } else if (op === OP_TERM_GOTO) {
       if (!validTarget(d)) { fn._jit = null; return null; }
       targets.add(d);
       if (d !== p + 4) needsDispatch = true;
@@ -967,7 +977,18 @@ export function buildSyncVmFn(rt, fn) {
   const decls = [];
   const body = [];
   let inCase = !needsDispatch;
-  if (needsDispatch) body.push(`let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+  if (hasGuards) {
+    body.push(`const _g=[];`);
+    if (recoverSlots.size > 0) {
+      body.push(`let pc=${fn.vmEntry};O:for(;;){try{L:for(;;)switch(pc){`);
+    } else if (needsDispatch) {
+      body.push(`try{let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+    } else {
+      body.push(`try{`);
+    }
+  } else if (needsDispatch) {
+    body.push(`let pc=${fn.vmEntry};L:for(;;)switch(pc){`);
+  }
   for (let p = 0; p < len; p += 4) {
     const op = code[p], d = code[p + 1], a0 = code[p + 2], a1 = code[p + 3], q = p >> 2;
     if (needsDispatch && targets.has(p)) {
@@ -1101,13 +1122,28 @@ export function buildSyncVmFn(rt, fn) {
       case OP_CLOSURE_MAKE: { const caps = Array.from(sites[q].args, (sl) => R(sl)).join(","); body.push(`${R(d)}=E.closure(sites[${q}].imm,[${caps}]);`); break; }
       case OP_BIN_REM: body.push(`{const _a=${R(a0)},_b=${R(a1)};if(typeof _a==="bigint"){if(_b===0n)throw new E.Panic("division by zero",sites[${q}].at);const _r=_a%_b;if(_r<E.I64_MIN||_r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=_r;}else ${R(d)}=_a%_b;}`); break;
       case OP_BIN_INT_MUL: body.push(`{const _a=${R(a0)},_b=${R(a1)};if(typeof _a==="bigint"){const _r=_a*_b;if(_r<E.I64_MIN||_r>E.I64_MAX)throw new E.Panic("integer overflow",sites[${q}].at);${R(d)}=_r;}else ${R(d)}=_a*_b;}`); break;
+      case OP_RECOVER_ENTER:
+        decls.push(`const _rh${q}={k:"recover",pc:${a0},slot:${a1}};`);
+        R(a1);
+        body.push(`_g.push(_rh${q});${R(d)}=E.unit;`);
+        break;
+      case OP_RECOVER_EXIT: body.push(`_g.pop();${R(d)}=E.unit;`); break;
+      case OP_DEFER_PUSH: body.push(`_g.push(${R(a0)});${R(d)}=E.unit;`); break;
+      case OP_DEFER_RUN:
+        body.push(`{const _cb=_g.pop();let _cf=_cb._fn;if(_cf===undefined)_cf=_cb._fn=rt.functions.get(_cb.name);if(!_cf||_cf.canSuspend)throw new Error("unexpected suspending defer in sync JIT");rt.scheduler.noImplicitYield++;const _sv=rt.vmSp,_caps=_cb.captures,_cln=_caps.length;try{let _cj=depth<128?_cf._jit:null;if(depth<128&&_cj===undefined){if(!_cf.vmCode)rt.ensureVmOps(_cf);if((_cf._jitCalls=(_cf._jitCalls||0)+1)>=(_cf.hasLoop?1:32))_cj=rt.compileSyncVmFn(_cf);}if(_cj){rt.vmSp=sp+2;if(_cln===0)_cj(rt,depth,sp+1);else if(_cln===1)_cj(rt,depth,sp+1,_caps[0]);else if(_cln===2)_cj(rt,depth,sp+1,_caps[0],_caps[1]);else _cj(rt,depth,sp+1,..._caps);}else{rt.vmSp=sp+1;rt.callSync(null,null,depth,sites[${q}].at,_cf,_caps,_cln);}}finally{rt.vmSp=_sv;rt.scheduler.noImplicitYield--;}${R(d)}=E.unit;}`);
+        break;
       case OP_CALL_INDIRECT: {
         const site = sites[q], sargs = site.args, restLen = site.argc - 1;
         const restList = [];
         for (let i = 0; i < restLen; i++) restList.push(R(sargs[1 + i]));
         const restComma = restLen > 0 ? `,${restList.join(",")}` : "";
         const copyCa = restList.map((expr, i) => `ca[cln+${i}]=${expr};`).join("");
-        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=E.tryCallFast(rt,cl.fastExec,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}if(cj){const sv=rt.vmSp;rt.vmSp=sp+2;try{if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});}finally{rt.vmSp=sv;}_done=true;}}if(!_done){const sv=rt.vmSp;rt.vmSp=sp+1;const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}try{${R(d)}=rt.callSync(null,null,nd,st.at,cl,ca,tot);}finally{rt.vmSp=sv;}}}`);
+        const directFast = restLen === 1
+          ? `if(cln===0&&fe.isFastJ1J){const _fr=E.callFastJ1J(rt,fe,${restList[0]},nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}else `
+          : (restLen === 2
+            ? `if(cln===0&&fe.isFastJ2J){const _fr=E.callFastJ2J(rt,fe,${restList[0]},${restList[1]},nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}else `
+            : "");
+        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const fe=cl.fastExec;${directFast}{const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=E.tryCallFast(rt,fe,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}if(cj){const sv=rt.vmSp;rt.vmSp=sp+2;try{if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});}finally{rt.vmSp=sv;}_done=true;}}if(!_done){const sv=rt.vmSp;rt.vmSp=sp+1;const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}try{${R(d)}=rt.callSync(null,null,nd,st.at,cl,ca,tot);}finally{rt.vmSp=sv;}}}`);
         break;
       }
       default: body.push(emitSlow(op, q, d, a0, a1)); break;
@@ -1115,6 +1151,18 @@ export function buildSyncVmFn(rt, fn) {
   }
   if (needsDispatch) body.push(`default:throw new Error("invalid compiled VM program counter");}`);
   else body.push(`throw new Error("compiled VM fell off end");`);
+  if (hasGuards) {
+    let recBranch = "";
+    if (recoverSlots.size > 0) {
+      const rSlots = Array.from(recoverSlots);
+      const assignRec = rSlots.length === 1
+        ? `${R(rSlots[0])}=_fail;`
+        : rSlots.map((s, idx) => `${idx === 0 ? "if" : "else if"}(_gi.slot===${s})${R(s)}=_fail;`).join("");
+      recBranch = `if(_gi.k==="recover"){${assignRec}pc=_gi.pc;_fail=null;continue O;}`;
+    }
+    const closeOuter = recoverSlots.size > 0 ? "}" : "";
+    body.push(`}catch(_e){if(!(_e instanceof E.Panic))throw _e;let _fail=_e;while(_g.length>0){const _gi=_g.pop();${recBranch}let _cf=_gi._fn;if(_cf===undefined)_cf=_gi._fn=rt.functions.get(_gi.name);if(!_cf||_cf.canSuspend)throw new Error("unexpected suspending defer in sync JIT");rt.scheduler.noImplicitYield++;try{const _sp=rt.vmSp;rt.vmSp=_sp+1;try{rt.callSync(null,null,depth,_fail.at,_cf,_gi.captures,_gi.captures.length);}finally{rt.vmSp=_sp;}}catch(_ce){if(!(_ce instanceof E.Panic))throw _ce;_fail=new E.Panic(_fail.message,_fail.at,_fail.suppressed.concat([[_ce.message,_ce.at]],_ce.suppressed));}finally{rt.scheduler.noImplicitYield--;}}throw _fail;}${closeOuter}`);
+  }
   const paramNames = Array.from(params, (ps) => `r${ps}`);
   const localNames = [];
   for (const k of usedSlots) {

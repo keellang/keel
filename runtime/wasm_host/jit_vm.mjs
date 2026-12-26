@@ -34,6 +34,7 @@ import {
   OP_SHOW_SCALAR, OP_STR_BYTE_VIEW, OP_BYTE_VIEW_LEN, OP_BYTE_VIEW_AT,
   OP_GUARD_GET, OP_GUARD_SET,
   OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
+  OP_DEFER_RUN,
   NEED_GEN, TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN, TERM_UNREACHABLE,
 } from "./abi.mjs";
 import {
@@ -1315,6 +1316,29 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
               cur.guards.pop();
               slots[d] = unit;
               continue;
+            case OP_DEFER_PUSH:
+              if (!cur.guards) cur.guards = [];
+              cur.guards.push({ cleanup: slots[a0] });
+              slots[d] = unit;
+              continue;
+            case OP_DEFER_RUN: {
+              const cb = cur.guards.pop().cleanup;
+              let cf = cb._fn;
+              if (cf === undefined) cf = cb._fn = rt.functions.get(cb.name);
+              if (!cf || cf.canSuspend) throw new Error("unexpected suspending defer in runSyncVM");
+              rt.scheduler.noImplicitYield++;
+              const sv = rt.vmSp;
+              cur.pc = pc;
+              rt.vmSp = sp + 1;
+              try {
+                rt.callSync(null, null, depth, sites[p >> 2].at, cf, cb.captures, cb.captures.length);
+              } finally {
+                rt.vmSp = sv;
+                rt.scheduler.noImplicitYield--;
+              }
+              slots[d] = unit;
+              continue;
+            }
             case OP_ATOMIC_NEW: slots[d] = { k: "atomic", value: slots[a0] }; continue;
             case OP_ATOMIC_LOAD: slots[d] = slots[a0].value; continue;
             case OP_ATOMIC_STORE: slots[a0].value = slots[a1]; slots[d] = unit; continue;
@@ -1340,10 +1364,30 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
         }
       } catch (err) {
         if (!(err instanceof Panic)) throw err;
+        let fail = err;
         while (sp >= spBase) {
           const f = vmStack[sp];
-          if (f.guards && f.guards.length > 0) {
-            const handler = f.guards.pop();
+          while (f.guards && f.guards.length > 0) {
+            const g = f.guards.pop();
+            if (!Array.isArray(g)) {
+              const cb = g.cleanup;
+              let cf = cb._fn;
+              if (cf === undefined) cf = cb._fn = rt.functions.get(cb.name);
+              if (!cf || cf.canSuspend) throw new Error("unexpected suspending defer in runSyncVM");
+              rt.scheduler.noImplicitYield++;
+              const sv = rt.vmSp;
+              rt.vmSp = sp + 1;
+              try {
+                rt.callSync(null, null, depth, fail.at, cf, cb.captures, cb.captures.length);
+              } catch (ce) {
+                if (!(ce instanceof Panic)) throw ce;
+                fail = new Panic(fail.message, fail.at, fail.suppressed.concat([[ce.message, ce.at]], ce.suppressed));
+              } finally {
+                rt.vmSp = sv;
+                rt.scheduler.noImplicitYield--;
+              }
+              continue;
+            }
             cur = f;
             fn = f.fn;
             code = fn.vmCode;
@@ -1354,8 +1398,8 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
             sites = fn.vmSites;
             edges = fn.edges;
             slots = f.slots;
-            slots[handler[1]] = err;
-            pc = handler[0] * 4;
+            slots[g[1]] = fail;
+            pc = g[0] * 4;
             f.pc = pc;
             rt.vmSp = sp + 1;
             continue outer;
@@ -1364,7 +1408,7 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
           sp--;
           depth--;
         }
-        throw err;
+        throw fail;
       }
     }
   } finally {
