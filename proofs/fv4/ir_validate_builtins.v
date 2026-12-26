@@ -32,8 +32,11 @@ Definition check_callback_sig (actual : list ir_ty) (expected : list ir_ty)
     (ret : ir_ty) (res : ir_ty) : bool :=
   andb (ty_list_fits actual expected) (ir_ty_fits ret res).
 
-Definition check_may_suspend_effs (eff_params : list string) (es : list string) : bool :=
-  existsb (fun e => orb (str_eqb e "Async") (str_mem e eff_params)) es.
+Definition is_eff_var_name (s : string) : bool :=
+  negb (orb (str_eqb s "IO") (orb (str_eqb s "Mut") (str_eqb s "Async"))).
+
+Definition check_may_suspend_effs (_eff_params : list string) (es : list string) : bool :=
+  existsb (fun e => orb (str_eqb e "Async") (is_eff_var_name e)) es.
 
 (* Exact mirror of `compiler/check/builtin_io.keel:lookup` *)
 Definition lookup_builtin_io (op : string) : option (list ir_ty * ir_ty) :=
@@ -279,7 +282,6 @@ Definition check_index_op (args : list ir_ty) : sum string ir_ty :=
   match args with
   | [TList x; TInt] | [TMutList x; TInt] => inr x
   | [TList x; TRange] => inr (TList x)
-  | [TMutList x; TRange] => inr (TMutList x)
   | [TBytes; TInt] => inr TInt
   | [TBytes; TRange] => inr TBytes
   | _ => inl "invalid index operands"
