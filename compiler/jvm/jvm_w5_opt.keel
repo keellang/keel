@@ -34,7 +34,7 @@ pub record ConstTblUse(
   val_ranges: Map[Int, (Int, Int)]
 )
 pub record HoistedListSlots(arr_slot: Map[Int, Int], len_slot: Map[Int, Int], elem_ty: Map[Int, ir.IrTy])
-pub record FastParTable(i64_fns: List[(Int, String)], f64_fns: List[(Int, String)])
+pub record FastParTable(i64_fns: List[(Int, String)], f64_fns: List[(Int, String)], ii_i_fns: List[(Int, String)])
 
 fn visit_term_ssas(t: ir.Terminator, f: fn(Int) -> Unit / Mut) -> Unit / Mut {
   let walk: fn(List[Int]) -> Unit / Mut = xs => { let mut i = 0; while i < xs.len { f(xs[i]); i = i + 1 } }
@@ -700,22 +700,26 @@ fn is_pure_ir_fn(f: ir.Func) -> Bool / {} =
   f.effects.len == 0 && f.eff_params.len == 0 && match f.declared { .None => true, .Some(es) => es.len == 0 }
 
 pub fn collect_fast_par_fns(prog: ir.Program, eligible: Map[Int, String]) -> FastParTable / Mut {
-  let i64s = MutList[(Int, String)].new(); let f64s = MutList[(Int, String)].new()
+  let i64s = MutList[(Int, String)].new(); let f64s = MutList[(Int, String)].new(); let ii_is = MutList[(Int, String)].new()
   let mut fi = 0
   while fi < prog.functions.len {
     match eligible.get(fi) {
       .Some(owner) => {
         let f = prog.functions[fi]
-        if is_pure_ir_fn(f) && f.params.len == 1 {
-          if f.params[0] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && i64s.len < max_fast_par_fns { i64s.push((fi, owner)) }
-          else if f.params[0] == ir.IrTy.TFloat && f.ret == ir.IrTy.TFloat && f64s.len < max_fast_par_fns { f64s.push((fi, owner)) }
+        if is_pure_ir_fn(f) {
+          if f.params.len == 1 {
+            if f.params[0] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && i64s.len < max_fast_par_fns { i64s.push((fi, owner)) }
+            else if f.params[0] == ir.IrTy.TFloat && f.ret == ir.IrTy.TFloat && f64s.len < max_fast_par_fns { f64s.push((fi, owner)) }
+          } else if f.params.len == 2 && f.params[0] == ir.IrTy.TInt && f.params[1] == ir.IrTy.TInt && f.ret == ir.IrTy.TInt && ii_is.len < max_fast_par_fns {
+            ii_is.push((fi, owner))
+          }
         }
       },
       .None => unit
     }
     fi = fi + 1
   }
-  FastParTable(i64s.snapshot(), f64s.snapshot())
+  FastParTable(i64s.snapshot(), f64s.snapshot(), ii_is.snapshot())
 }
 
 fn emit_fast_par_one(p: cp.Pool, prog_cls: String, fns: List[(Int, String)], is_i64: Bool, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
@@ -751,6 +755,63 @@ fn emit_fast_par_one(p: cp.Pool, prog_cls: String, fns: List[(Int, String)], is_
 pub fn emit_fast_par_methods(p: cp.Pool, prog_cls: String, fpt: FastParTable, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
   emit_fast_par_one(p, prog_cls, fpt.i64_fns, true, methods)?
   emit_fast_par_one(p, prog_cls, fpt.f64_fns, false, methods)
+}
+
+pub fn emit_fast_ii_i_method(p: cp.Pool, prog_cls: String, fpt: FastParTable, methods: MutList[jc.MethodDef]) -> Result[Unit, String] / Mut {
+  let fns = fpt.ii_i_fns
+  if fns.len == 0 { return .Ok(unit) }
+  let c = jc.code()
+  let locals: List[jc.VerifTy] = [.VObj(prog_cls), .VInt, .VObj(uops.rt_cls), .VInt, .VLong, .VLong]
+  let stk: List[jc.VerifTy] = []
+  let lg = uops.LabelGen(100)
+  let def_lbl = uops.next_label(lg)
+  let case_lbls = fns.map(_ => uops.next_label(lg))
+  jc.iload(c, 1); jc.tableswitch(c, case_lbls, def_lbl)
+  let mut k = 0
+  while k < fns.len {
+    let (fid, owner) = fns[k]
+    jc.mark(c, case_lbls[k]); jc.frame_at(c, case_lbls[k], locals, stk)
+    jc.aload(c, 2); jc.iload(c, 3); jc.lload(c, 4); jc.lload(c, 6)
+    jc.invoke_static(c, p, owner, "u${fid}", "(L${uops.rt_cls};IJJ)J")
+    jc.lreturn(c)
+    k = k + 1
+  }
+  jc.mark(c, def_lbl); jc.frame_at(c, def_lbl, locals, stk)
+  jc.new_obj(c, p, "java/lang/IllegalStateException"); jc.op(c, 89)
+  jc.ldc_str(c, p, "bad fast ii_i slot")
+  jc.invoke_special(c, p, "java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V"); jc.op(c, 191)
+  methods.push(jc.build_method(c, jc.acc_public, "callFastII_I", "(IL${uops.rt_cls};IJJ)J", 8, 8)?)
+  .Ok(unit)
+}
+
+pub fn emit_call_indirect(ctx: uops.EmitCtx, ins: ir.Instr, span_id: Int) -> Unit / Mut {
+  let c = ctx.c; let p = ctx.p
+  if ins.ty == ir.IrTy.TInt && ins.args.len == 3 &&
+     (match ctx.slot_tys.get(ins.args[1]) { .Some(.TInt) => true, _ => false }) &&
+     (match ctx.slot_tys.get(ins.args[2]) { .Some(.TInt) => true, _ => false }) {
+    jc.aload(c, 0)
+    uops.load_val_boxed(ctx, ins.args[0])
+    uops.load_val(ctx, ins.args[1])
+    uops.load_val(ctx, ins.args[2])
+    jc.push_int(c, p, span_id)
+    jc.iload(c, 1)
+    jc.op(c, 4)
+    jc.op(c, 96)
+    jc.invoke_static(c, p, uops.rt_cls, "callIndirectII_I", "(L${uops.rt_cls};${uops.obj_desc}JJII)J")
+    return unit
+  }
+  let extra = MutList[Int].new()
+  let mut k = 1
+  while k < ins.args.len { extra.push(ins.args[k]); k = k + 1 }
+  jc.aload(c, 0)
+  uops.load_val_boxed(ctx, ins.args[0])
+  uops.push_boxed_args(ctx, extra.snapshot())
+  jc.push_int(c, p, span_id)
+  jc.iload(c, 1)
+  jc.op(c, 4)
+  jc.op(c, 96)
+  jc.invoke_static(c, p, uops.rt_cls, "callIndirectSync", "(L${uops.rt_cls};${uops.obj_desc}${uops.obj_arr_desc}II)${uops.obj_desc}")
+  uops.unbox_to(c, p, ins.ty)
 }
 
 // ---- 5. Proven-safe loop-guarded x+1 / y-1 overflow elision (INV-065 exact) ----
@@ -861,4 +922,303 @@ pub fn collect_safe_step_ops(
     bi = bi + 1
   }
   safe.snapshot()
+}
+
+// ---- 6. Batched 8-byte push_byte runs for ByteBuilder ----
+// Matches 8 BuilderOp("push_byte") ops on the same builder SSA separated only by
+// pure non-panicking TInt ops, leaving pure ops and stack-carry intact. Preserves
+// exact per-byte span_id and unmutated builder length if any byte is out of 0..255.
+// Callers in jvm_unbox always keep max_stk >= 20 (1 obj + 8 longs = 17 stack slots).
+
+pub record PushByteBatch(bslot: Int, vals: List[Int], word_ssa: Int, spans: MutList[Int])
+pub record PushBytePlan(skip: Map[Int, PushByteBatch], emit: Map[Int, PushByteBatch], batches: List[(Int, PushByteBatch)])
+
+fn pbb_is_pure_int(
+  ins: ir.Instr,
+  bslot: Int,
+  lit_ints: MutMap[Int, Int],
+  inline_lits: Map[Int, uops.ScalarConst]
+) -> Bool / Mut {
+  if ins.ty != ir.IrTy.TInt || ins.dst == bslot { return false }
+  let mut k = 0
+  while k < ins.args.len {
+    if ins.args[k] == bslot { return false }
+    k = k + 1
+  }
+  let shift_ok: fn(Int) -> Bool / Mut = s => match lit_ints.get(s) {
+    .Some(sh) => sh >= 0 && sh < 64,
+    .None => match inline_lits.get(s) {
+      .Some(.SCInt(sh)) => sh >= 0 && sh < 64,
+      _ => false
+    }
+  }
+  match ins.op {
+    .Lit(.LInt(v)) => { ignore(lit_ints.insert(ins.dst, v)); true },
+    .ConstGet(_) => match inline_lits.get(ins.dst) {
+      .Some(.SCInt(v)) => { ignore(lit_ints.insert(ins.dst, v)); true },
+      _ => false
+    },
+    .Binary("&") => ins.args.len == 2,
+    .Binary("|") => ins.args.len == 2,
+    .Binary("^") => ins.args.len == 2,
+    .Binary("<<") => ins.args.len == 2 && shift_ok(ins.args[1]),
+    .Binary(">>") => ins.args.len == 2 && shift_ok(ins.args[1]),
+    .Binary(">>>") => ins.args.len == 2 && shift_ok(ins.args[1]),
+    .IntOp("wrapping_add") => ins.args.len == 2,
+    .IntOp("wrapping_sub") => ins.args.len == 2,
+    .IntOp("wrapping_mul") => ins.args.len == 2,
+    .IntOp("wrapping_shl") => ins.args.len == 2,
+    .IntOp("wrapping_shr") => ins.args.len == 2,
+    .IntOp("wrapping_ushr") => ins.args.len == 2,
+    _ => false
+  }
+}
+
+fn pbb_ssa_available(
+  ssa: Int,
+  no_slot_ssas: Map[Int, Bool],
+  stack_carry: Map[Int, Bool],
+  inline_lits: Map[Int, uops.ScalarConst]
+) -> Bool / {} {
+  let carried = match stack_carry.get(ssa) { .Some(true) => true, _ => false }
+  if carried { return false }
+  let elided = match no_slot_ssas.get(ssa) { .Some(true) => true, _ => false }
+  if !elided { return true }
+  match inline_lits.get(ssa) { .Some(_) => true, .None => false }
+}
+
+fn match_u64_le_word(
+  defs: Map[Int, ir.Instr],
+  lits: Map[Int, Int],
+  inline_lits: Map[Int, uops.ScalarConst],
+  vals: List[Int],
+  no_slot_ssas: Map[Int, Bool],
+  stack_carry: Map[Int, Bool]
+) -> Int / {} {
+  if vals.len != 8 { return -1 }
+  let get_lit: fn(Int) -> Option[Int] / {} = s => match lits.get(s) {
+    .Some(v) => .Some(v),
+    .None => match inline_lits.get(s) {
+      .Some(.SCInt(v)) => .Some(v),
+      _ => .None
+    }
+  }
+  let extract_byte: fn(Int, Int) -> Int / {} = (s, want_shift) => {
+    let mut inner = s
+    let mut masked = false
+    match defs.get(s) {
+      .Some(ins) => match ins.op {
+        .Binary("&") if ins.args.len == 2 => {
+          let l0 = get_lit(ins.args[0])
+          let l1 = get_lit(ins.args[1])
+          if (match l1 { .Some(255) => true, _ => false }) { inner = ins.args[0]; masked = true }
+          else if (match l0 { .Some(255) => true, _ => false }) { inner = ins.args[1]; masked = true }
+        },
+        _ => unit
+      },
+      .None => unit
+    }
+    if want_shift == 0 {
+      if masked { return inner }
+      return -1
+    }
+    match defs.get(inner) {
+      .Some(sh) => match sh.op {
+        .Binary(op) if (op == ">>>" || op == ">>") && sh.args.len == 2 => {
+          let ok_mask = masked || (want_shift == 56 && op == ">>>")
+          if ok_mask && (match get_lit(sh.args[1]) { .Some(k) => k == want_shift, _ => false }) {
+            sh.args[0]
+          } else { -1 }
+        },
+        _ => -1
+      },
+      .None => -1
+    }
+  }
+  let base = extract_byte(vals[0], 0)
+  if base < 0 { return -1 }
+  if !pbb_ssa_available(base, no_slot_ssas, stack_carry, inline_lits) { return -1 }
+  let mut k = 1
+  while k < 8 {
+    if extract_byte(vals[k], k * 8) != base { return -1 }
+    k = k + 1
+  }
+  base
+}
+
+pub fn plan_push_byte_batches(
+  code: List[ir.Instr],
+  slot_tys: Map[Int, ir.IrTy],
+  no_slot_ssas: Map[Int, Bool],
+  stack_carry: Map[Int, Bool],
+  inline_lits: Map[Int, uops.ScalarConst],
+  use_counts: Map[Int, Int]
+) -> PushBytePlan / Mut {
+  let skip_m = MutMap[Int, PushByteBatch].new()
+  let emit_m = MutMap[Int, PushByteBatch].new()
+  let batches_l = MutList[(Int, PushByteBatch)].new()
+  let defs_m = MutMap[Int, ir.Instr].new()
+  let lits_m = MutMap[Int, Int].new()
+  let mut di = 0
+  while di < code.len {
+    let d_ins = code[di]
+    ignore(defs_m.insert(d_ins.dst, d_ins))
+    match d_ins.op {
+      .Lit(.LInt(v)) => ignore(lits_m.insert(d_ins.dst, v)),
+      _ => unit
+    }
+    di = di + 1
+  }
+  let defs = defs_m.snapshot()
+  let lits = lits_m.snapshot()
+  let is_byte_b: fn(Int) -> Bool / {} = s => match slot_tys.get(s) {
+    .Some(.TScopedMut(.TBytes)) => true, _ => false
+  }
+  let is_int_s: fn(Int) -> Bool / {} = s => match slot_tys.get(s) {
+    .Some(.TInt) => true, _ => false
+  }
+  let can_push: fn(ir.Instr, Int) -> Bool / {} = (ins, bslot) => match ins.op {
+    .BuilderOp("push_byte") if ins.args.len == 2 && ins.args[0] == bslot && ins.ty == ir.IrTy.TUnit &&
+      is_int_s(ins.args[1]) &&
+      (match use_counts.get(ins.dst) { .Some(n) => n == 0, .None => true }) &&
+      (match no_slot_ssas.get(ins.dst) { .Some(true) => false, _ => true }) &&
+      pbb_ssa_available(ins.args[1], no_slot_ssas, stack_carry, inline_lits) => true,
+    _ => false
+  }
+  let mut i = 0
+  while i < code.len {
+    let first = code[i]
+    let bslot = match first.op {
+      .BuilderOp("push_byte") if first.args.len == 2 && is_byte_b(first.args[0]) &&
+        (match no_slot_ssas.get(first.args[0]) { .Some(true) => false, _ => true }) &&
+        (match stack_carry.get(first.args[0]) { .Some(true) => false, _ => true }) => first.args[0],
+      _ => { i = i + 1; continue }
+    }
+    if !can_push(first, bslot) { i = i + 1; continue }
+    let lit_ints = MutMap[Int, Int].new()
+    let idxs = MutList[Int].new()
+    let vals = MutList[Int].new()
+    idxs.push(i)
+    vals.push(first.args[1])
+    let mut j = i + 1
+    while j < code.len && idxs.len < 8 {
+      let ins = code[j]
+      if can_push(ins, bslot) {
+        idxs.push(j)
+        vals.push(ins.args[1])
+        j = j + 1
+      } else if pbb_is_pure_int(ins, bslot, lit_ints, inline_lits) {
+        j = j + 1
+      } else {
+        break
+      }
+    }
+    if idxs.len == 8 {
+      let vs = vals.snapshot()
+      let w_ssa = match_u64_le_word(defs, lits, inline_lits, vs, no_slot_ssas, stack_carry)
+      let batch = PushByteBatch(bslot, vs, w_ssa, MutList[Int].new())
+      let mut k = 0
+      while k < 7 { ignore(skip_m.insert(idxs[k], batch)); k = k + 1 }
+      ignore(emit_m.insert(idxs[7], batch))
+      batches_l.push((idxs[7], batch))
+      i = idxs[7] + 1
+    } else {
+      i = if idxs.len > 1 { idxs[idxs.len - 1] + 1 } else { i + 1 }
+    }
+  }
+  PushBytePlan(skip_m.snapshot(), emit_m.snapshot(), batches_l.snapshot())
+}
+
+pub fn plan_func_push_bytes(
+  f: ir.Func,
+  slot_tys: Map[Int, ir.IrTy],
+  no_slot_ssas: Map[Int, Bool],
+  stack_carry: Map[Int, Bool],
+  inline_lits: Map[Int, uops.ScalarConst],
+  use_counts: Map[Int, Int]
+) -> Map[Int, PushBytePlan] / Mut {
+  let out = MutMap[Int, PushBytePlan].new()
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let p = plan_push_byte_batches(b.code, slot_tys, no_slot_ssas, stack_carry, inline_lits, use_counts)
+    if p.batches.len > 0 { ignore(out.insert(b.label, p)) }
+    bi = bi + 1
+  }
+  out.snapshot()
+}
+
+pub fn pbb_for_block(plans: Map[Int, PushBytePlan], lbl: Int) -> PushBytePlan / {} =
+  match plans.get(lbl) {
+    .Some(p) => p,
+    .None => PushBytePlan(
+      Map[Int, PushByteBatch].build { _ => unit },
+      Map[Int, PushByteBatch].build { _ => unit },
+      []
+    )
+  }
+
+pub fn mark_pbb_uses(plans: Map[Int, PushBytePlan], lbl: Int, mark_use: fn(Int, Int) -> Unit / Mut) -> Unit / Mut {
+  match plans.get(lbl) {
+    .Some(p) => {
+      let mut i = 0
+      while i < p.batches.len {
+        let (emit_idx, batch) = p.batches[i]
+        mark_use(batch.bslot, emit_idx)
+        if batch.word_ssa >= 0 {
+          mark_use(batch.word_ssa, emit_idx)
+        } else {
+          let mut k = 0
+          while k < batch.vals.len { mark_use(batch.vals[k], emit_idx); k = k + 1 }
+        }
+        i = i + 1
+      }
+    },
+    .None => unit
+  }
+}
+
+pub fn emit_batched_push_byte(
+  ctx: uops.EmitCtx,
+  pbb: PushBytePlan,
+  ii: Int,
+  span_id: Int,
+  lg: uops.LabelGen,
+  flocs: List[jc.VerifTy]
+) -> Option[Bool] / Mut {
+  match pbb.skip.get(ii) {
+    .Some(batch) => {
+      batch.spans.push(span_id)
+      return .Some(true)
+    },
+    .None => unit
+  }
+  let batch = match pbb.emit.get(ii) {
+    .Some(b) => b,
+    .None => return .None
+  }
+  batch.spans.push(span_id)
+  let c = ctx.c; let p = ctx.p
+  uops.load_val(ctx, batch.bslot)
+  if batch.word_ssa >= 0 {
+    uops.load_val(ctx, batch.word_ssa)
+    jc.invoke_static(c, p, uops.rt_cls, "byteBuilderPushU64LE", "(${uops.obj_desc}J)V")
+    return .Some(true)
+  }
+  let mut k = 0
+  while k < 8 { uops.load_val(ctx, batch.vals[k]); k = k + 1 }
+  jc.invoke_static(c, p, uops.rt_cls, "byteBuilderTryPush8", "(${uops.obj_desc}JJJJJJJJ)Z")
+  let ok_lbl = uops.next_label(lg)
+  jc.branch(c, 154, ok_lbl)
+  k = 0
+  while k < 8 {
+    uops.load_val(ctx, batch.vals[k])
+    jc.push_int(c, p, batch.spans[k])
+    jc.invoke_static(c, p, uops.rt_cls, "checkByteRange", "(JI)V")
+    k = k + 1
+  }
+  jc.mark(c, ok_lbl)
+  let empty_stk: List[jc.VerifTy] = []
+  jc.frame_at(c, ok_lbl, flocs, empty_stk)
+  .Some(true)
 }

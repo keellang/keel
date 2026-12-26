@@ -39,6 +39,9 @@ public final class KeelRt {
         default double callFastF64(int slot, KeelRt rt, int depth, double x) {
             throw new UnsupportedOperationException("no fastF64 slot " + slot);
         }
+        default long callFastII_I(int slot, KeelRt rt, int depth, long a, long b) {
+            throw new UnsupportedOperationException("no fastII_I slot " + slot);
+        }
     }
 
     public static final int ST_CONTINUE = 0;
@@ -84,6 +87,8 @@ public final class KeelRt {
     public static final Object UNIT = new KUnit();
     static final byte[] EMPTY_BYTES = new byte[0];
     static final KBytes EMPTY_KBYTES = new KBytes(EMPTY_BYTES, 0, 0);
+    private static final int MAX_TLS_BYTE_BUF = 524288;
+    private static final ThreadLocal<byte[]> TLS_BYTE_BUF = new ThreadLocal<byte[]>();
     static final Object[] EMPTY_OBJS = new Object[0];
     public static final KVariant OPT_NONE = new KVar0("Option", "None");
     private static final int ZERO_VARIANT_CACHE_MAX = 1024;
@@ -151,13 +156,23 @@ public final class KeelRt {
         }
     }
     static final class KByteBuilder {
-        byte[] buf = new byte[16];
+        byte[] buf;
         int len = 0;
+        KByteBuilder() {
+            byte[] t = TLS_BYTE_BUF.get();
+            if (t != null) {
+                TLS_BYTE_BUF.set(null);
+                this.buf = t;
+            } else {
+                this.buf = new byte[16];
+            }
+        }
         void ensure(int extra) {
+            if (buf.length - len >= extra) return;
             int need = len + extra;
-            if (need <= buf.length) return;
+            if (need < 0) throw new OutOfMemoryError("byte builder overflow");
             int cap = buf.length * 2;
-            if (cap < need) cap = need;
+            if (cap < 0 || cap < need) cap = need;
             buf = Arrays.copyOf(buf, cap);
         }
         private void growPush(byte b) { ensure(1); buf[len++] = b; }
@@ -176,6 +191,21 @@ public final class KeelRt {
             len += n;
         }
         KBytes freezeBytes() { return new KBytes(Arrays.copyOf(buf, len), 0, len); }
+        KBytes takeBytes() {
+            byte[] b = buf;
+            int n = len;
+            buf = EMPTY_BYTES;
+            len = 0;
+            if (b.length > 0 && b.length <= MAX_TLS_BYTE_BUF) {
+                byte[] cur = TLS_BYTE_BUF.get();
+                if (cur == null || b.length > cur.length) {
+                    TLS_BYTE_BUF.set(b);
+                    return n == 0 ? EMPTY_KBYTES : new KBytes(Arrays.copyOf(b, n), 0, n);
+                }
+            }
+            if (n == 0) return EMPTY_KBYTES;
+            return new KBytes(n == b.length ? b : Arrays.copyOf(b, n), 0, n);
+        }
     }
     static final class KSimd {
         final int kind; // 0=U8x16, 1=I32x4, 2=I64x2, 3=F64x2
@@ -1276,6 +1306,7 @@ public final class KeelRt {
     FuncInfo[] funcArr;
     int[] fastI64Slot;
     int[] fastF64Slot;
+    int[] fastII_ISlot;
     final HashMap<String, Integer> funcByName;
     final HashMap<Integer, SpanInfo> spans;
     final ArrayList<String> constNames;
@@ -1411,6 +1442,7 @@ public final class KeelRt {
         this.funcArr = parent.funcArr;
         this.fastI64Slot = parent.fastI64Slot;
         this.fastF64Slot = parent.fastF64Slot;
+        this.fastII_ISlot = parent.fastII_ISlot;
         this.funcByName = parent.funcByName;
         this.spans = parent.spans;
         this.constNames = parent.constNames;
@@ -1525,12 +1557,29 @@ public final class KeelRt {
         }
         arr[fnId] = slot;
     }
+    public static void setFastII_I(KeelRt rt, int fnId, int slot) {
+        if (fnId < 0) return;
+        int[] arr = rt.fastII_ISlot;
+        if (arr == null || fnId >= arr.length) {
+            int ncap = arr == null ? 64 : arr.length << 1;
+            while (ncap <= fnId) ncap <<= 1;
+            int[] na = new int[ncap];
+            Arrays.fill(na, -1);
+            if (arr != null) System.arraycopy(arr, 0, na, 0, arr.length);
+            rt.fastII_ISlot = arr = na;
+        }
+        arr[fnId] = slot;
+    }
     private int getFastI64Slot(int fnId) {
         int[] arr = fastI64Slot;
         return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
     }
     private int getFastF64Slot(int fnId) {
         int[] arr = fastF64Slot;
+        return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
+    }
+    private int getFastII_ISlot(int fnId) {
+        int[] arr = fastII_ISlot;
         return (arr != null && fnId >= 0 && fnId < arr.length) ? arr[fnId] : -1;
     }
     public static void setEntry(KeelRt rt, int entryFnId, int entryMode, int cliRet) {
@@ -3355,7 +3404,7 @@ public final class KeelRt {
         Object x = b.inner;
         b.frozen = true;
         b.inner = null;
-        return x instanceof KByteBuilder ? ((KByteBuilder) x).freezeBytes() : x;
+        return x instanceof KByteBuilder ? ((KByteBuilder) x).takeBytes() : x;
     }
     public static Object sliceBorrow(int spanId, Object recv, Object rangeObj) {
         KBytes view = asView(recv);
@@ -4854,6 +4903,16 @@ public final class KeelRt {
         Object[] callArgs = extraArgs.length == 0 ? cb.caps : concatArrays(cb.caps, extraArgs);
         return callSyncBridge(rt, cb.fnId, callArgs, spanId, depth);
     }
+    public static long callIndirectII_I(KeelRt rt, Object cloObj, long a, long b, int spanId, int depth) {
+        if (cloObj instanceof KClosure) {
+            KClosure cb = (KClosure) cloObj;
+            if (cb.caps.length == 0 && !rt.bounded && rt.maxDepth > 260 && depth < 256) {
+                int slot = rt.getFastII_ISlot(cb.fnId);
+                if (slot >= 0) return rt.dispatch.callFastII_I(slot, rt, depth, a, b);
+            }
+        }
+        return unboxI64(callIndirectSync(rt, cloObj, new Object[] { boxI64(a), boxI64(b) }, spanId, depth));
+    }
     public static Object callWitnessSync(KeelRt rt, int depth, int spanId, String method, Object[] args) {
         KEvidence ev = (KEvidence) args[0];
         String target = ev.name + "." + method;
@@ -5313,6 +5372,31 @@ public final class KeelRt {
     public static long simdUnpackHiI64(Object v) { return ((KSimd) v).hi; }
     public static double simdUnpackLoF64(Object v) { return Double.longBitsToDouble(((KSimd) v).lo); }
     public static double simdUnpackHiF64(Object v) { return Double.longBitsToDouble(((KSimd) v).hi); }
+    public static long simdU8x16Splat(long b) {
+        return (b & 0xffL) * 0x0101010101010101L;
+    }
+    public static long simdU8x16Add(long a, long b) {
+        long t = (a & 0x7f7f7f7f7f7f7f7fL) + (b & 0x7f7f7f7f7f7f7f7fL);
+        return t ^ ((a ^ b) & 0x8080808080808080L);
+    }
+    public static long simdU8x16Sub(long a, long b) {
+        long d = (a | 0x8080808080808080L) - (b & 0x7f7f7f7f7f7f7f7fL);
+        return d ^ ((a ^ ~b) & 0x8080808080808080L);
+    }
+    public static long simdU8x16SatAdd(long a, long b) {
+        long t = (a & 0x7f7f7f7f7f7f7f7fL) + (b & 0x7f7f7f7f7f7f7f7fL);
+        long s = a ^ b;
+        long ovf = ((a & b) | (s & t)) & 0x8080808080808080L;
+        return (t ^ (s & 0x8080808080808080L)) | ((ovf >>> 7) * 0xffL);
+    }
+    public static long simdU8x16SatSub(long a, long b) {
+        return ~simdU8x16SatAdd(~a, b);
+    }
+    public static long simdU8x16SumU64(long lo, long hi) {
+        long mf = 0x00ff00ff00ff00ffL;
+        long s0 = ((lo & mf) + ((lo >>> 8) & mf)) + ((hi & mf) + ((hi >>> 8) & mf));
+        return (s0 * 0x0001000100010001L) >>> 48;
+    }
     public static Object variant1(String owner, String tag, Object a0) {
         return KVariant.of1(owner, tag, a0);
     }
@@ -5366,6 +5450,44 @@ public final class KeelRt {
     public static void byteBuilderPushByte(Object bObj, long byteVal, int spanId) {
         if ((byteVal & ~255L) != 0L) panicByteRange(spanId);
         unwrapByteBuilder(bObj).fastPush((byte) byteVal);
+    }
+    public static void checkByteRange(long byteVal, int spanId) {
+        if ((byteVal & ~255L) != 0L) panicByteRange(spanId);
+    }
+    public static void byteBuilderPushU64LE(Object bObj, long word) {
+        KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        LE_LONG.set(a, i, word);
+        bb.len = i + 8;
+    }
+    public static boolean byteBuilderTryPush8(
+        Object bObj,
+        long b0, long b1, long b2, long b3,
+        long b4, long b5, long b6, long b7
+    ) {
+        if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & ~255L) != 0L) return false;
+        KByteBuilder bb = unwrapByteBuilder(bObj);
+        int i = bb.len;
+        byte[] a = bb.buf;
+        if (i > a.length - 8) {
+            bb.ensure(8);
+            a = bb.buf;
+        }
+        a[i] = (byte) b0;
+        a[i + 1] = (byte) b1;
+        a[i + 2] = (byte) b2;
+        a[i + 3] = (byte) b3;
+        a[i + 4] = (byte) b4;
+        a[i + 5] = (byte) b5;
+        a[i + 6] = (byte) b6;
+        a[i + 7] = (byte) b7;
+        bb.len = i + 8;
+        return true;
     }
     public static void byteBuilderSetByte(Object bObj, long idx, long byteVal, int spanId) {
         KBuilder b = (KBuilder) bObj;
