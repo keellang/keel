@@ -1,0 +1,180 @@
+package keel_compiler version "1.4.0"
+module llvm.llvm_extern
+
+import module ir.ir
+import module llvm.llvm_abi as abi
+import module llvm.llvm_inline as inl
+import module llvm.llvm_meta as meta
+
+pub fn llvm_param_tys(t: ir.IrTy) -> List[String] / {} = match t {
+  .TBool => ["i8"],
+  .TInt => ["i64"],
+  .TFloat => ["double"],
+  .TRune => ["i32"],
+  .TString => ["ptr", "i64"],
+  .TBytes => ["ptr", "i64"],
+  _ => panic("non-FFI-safe extern parameter type")
+}
+
+pub fn llvm_ret_ty(t: ir.IrTy) -> String / {} = match t {
+  .TUnit => "void",
+  .TBool => "i8",
+  .TInt => "i64",
+  .TFloat => "double",
+  .TRune => "i32",
+  _ => panic("non-FFI-safe extern return type")
+}
+
+fn slot_ty(slot_types: Map[Int, ir.IrTy], slot: Int) -> ir.IrTy / {} =
+  match slot_types.get(slot) {
+    .Some(t) => t,
+    .None => panic("missing slot type for extern call operand %${slot}")
+  }
+
+pub fn emit_extern_decls(out: MutList[String], cfg: abi.TargetConfig, funcs: List[ir.Func]) -> Unit / Mut {
+  let seen = MutSet[String].new()
+  let decls = MutList[String].new()
+  let mut fi = 0
+  while fi < funcs.len {
+    let f = funcs[fi]
+    let st = MutMap[Int, ir.IrTy].new()
+    f.blocks.for_each(b => {
+      b.params.for_each(p => ignore(st.insert(p.0, p.1)))
+      b.code.for_each(ins => ignore(st.insert(ins.dst, ins.ty)))
+    })
+    f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+      .ExternCall("C", sym) if seen.insert(sym) => {
+        let params = List[String].build { ps =>
+          ins.args.for_each(arg => match st.get(arg) {
+            .Some(ty) => llvm_param_tys(ty).for_each(lt => ps.push(lt)),
+            .None => panic("missing operand type for extern \"C\" ${sym}")
+          })
+        }
+        decls.push("declare ${llvm_ret_ty(ins.ty)} @${sym}(${params.join(", ")})\n")
+      },
+      _ => unit
+    }))
+    fi = fi + 1
+  }
+  if decls.len > 0 {
+    out.push("%KeelObjString = type { %KeelObjHdr, i${cfg.ptr_bits}, [0 x i8] }\n")
+    decls.snapshot().for_each(d => out.push(d))
+    out.push("\n")
+  }
+}
+
+fn load_payload(body: MutList[String], loc: String, k: Int, slot: Int) -> String / Mut {
+  body.push("  %ext.pp.${k} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${slot}, i32 1${loc}\n")
+  body.push("  %ext.pv.${k} = load i64, ptr %ext.pp.${k}, align 8${loc}\n")
+  "%ext.pv.${k}"
+}
+
+fn push_arg(inl_st: inl.InlineState, body: MutList[String], cfg: abi.TargetConfig,
+            loc: String, slot: Int, ty: ir.IrTy, out: MutList[String]) -> Unit / Mut {
+  let k = inl.fresh(inl_st)
+  let sz_ty = "i${cfg.ptr_bits}"
+  let ptr_align = cfg.ptr_bits / 8
+  let pv = load_payload(body, loc, k, slot)
+  match ty {
+    .TBool => {
+      body.push("  %ext.b1.${k} = icmp ne i64 ${pv}, 0${loc}\n  %ext.b8.${k} = zext i1 %ext.b1.${k} to i8${loc}\n")
+      out.push("i8 %ext.b8.${k}")
+    },
+    .TInt => out.push("i64 ${pv}"),
+    .TFloat => {
+      body.push("  %ext.f.${k} = bitcast i64 ${pv} to double${loc}\n")
+      out.push("double %ext.f.${k}")
+    },
+    .TRune => {
+      body.push("  %ext.r.${k} = trunc i64 ${pv} to i32${loc}\n")
+      out.push("i32 %ext.r.${k}")
+    },
+    .TString => {
+      body.push("  %ext.so.${k} = inttoptr i64 ${pv} to ptr${loc}\n  br label %ext.sck.${k}${loc}\next.sck.${k}:\n")
+      body.push("  %ext.sn.${k} = icmp ne ptr %ext.so.${k}, null${loc}\n  br i1 %ext.sn.${k}, label %ext.sok.${k}, label %ext.sjoin.${k}${loc}\next.sok.${k}:\n")
+      body.push("  %ext.slp.${k} = getelementptr inbounds %KeelObjString, ptr %ext.so.${k}, i32 0, i32 1${loc}\n")
+      body.push("  %ext.sl.${k} = load ${sz_ty}, ptr %ext.slp.${k}, align ${ptr_align}${loc}\n")
+      let len64 = if cfg.ptr_bits == 64 { "%ext.sl.${k}" } else {
+        body.push("  %ext.sl64.${k} = zext ${sz_ty} %ext.sl.${k} to i64${loc}\n")
+        "%ext.sl64.${k}"
+      }
+      body.push("  %ext.sd.${k} = getelementptr inbounds %KeelObjString, ptr %ext.so.${k}, i32 0, i32 2, i64 0${loc}\n  br label %ext.sjoin.${k}${loc}\next.sjoin.${k}:\n")
+      body.push("  %ext.sp.${k} = phi ptr [ null, %ext.sck.${k} ], [ %ext.sd.${k}, %ext.sok.${k} ]${loc}\n")
+      body.push("  %ext.slen.${k} = phi i64 [ 0, %ext.sck.${k} ], [ ${len64}, %ext.sok.${k} ]${loc}\n")
+      out.push("ptr %ext.sp.${k}")
+      out.push("i64 %ext.slen.${k}")
+    },
+    .TBytes => {
+      body.push("  %ext.bo.${k} = inttoptr i64 ${pv} to ptr${loc}\n  br label %ext.bck.${k}${loc}\next.bck.${k}:\n")
+      body.push("  %ext.bn.${k} = icmp ne ptr %ext.bo.${k}, null${loc}\n  br i1 %ext.bn.${k}, label %ext.bh.${k}, label %ext.bjoin.${k}${loc}\next.bh.${k}:\n")
+      body.push("  %ext.bbp.${k} = getelementptr inbounds %KeelObjBytes, ptr %ext.bo.${k}, i32 0, i32 1${loc}\n  %ext.bb.${k} = load ptr, ptr %ext.bbp.${k}, align ${ptr_align}${loc}\n")
+      body.push("  %ext.bsp.${k} = getelementptr inbounds %KeelObjBytes, ptr %ext.bo.${k}, i32 0, i32 2${loc}\n  %ext.bs.${k} = load ${sz_ty}, ptr %ext.bsp.${k}, align ${ptr_align}${loc}\n")
+      body.push("  %ext.blp.${k} = getelementptr inbounds %KeelObjBytes, ptr %ext.bo.${k}, i32 0, i32 3${loc}\n  %ext.bl.${k} = load ${sz_ty}, ptr %ext.blp.${k}, align ${ptr_align}${loc}\n")
+      body.push("  %ext.bbok.${k} = icmp ne ptr %ext.bb.${k}, null${loc}\n  %ext.blok.${k} = icmp ne ${sz_ty} %ext.bl.${k}, 0${loc}\n  %ext.bg.${k} = and i1 %ext.bbok.${k}, %ext.blok.${k}${loc}\n  br i1 %ext.bg.${k}, label %ext.bok.${k}, label %ext.bjoin.${k}${loc}\next.bok.${k}:\n")
+      body.push("  %ext.bbase.${k} = getelementptr inbounds %KeelObjByteBuf, ptr %ext.bb.${k}, i32 0, i32 2, i64 0${loc}\n  %ext.bptr.${k} = getelementptr inbounds i8, ptr %ext.bbase.${k}, ${sz_ty} %ext.bs.${k}${loc}\n")
+      let len64 = if cfg.ptr_bits == 64 { "%ext.bl.${k}" } else {
+        body.push("  %ext.bl64.${k} = zext ${sz_ty} %ext.bl.${k} to i64${loc}\n")
+        "%ext.bl64.${k}"
+      }
+      body.push("  br label %ext.bjoin.${k}${loc}\next.bjoin.${k}:\n")
+      body.push("  %ext.bp.${k} = phi ptr [ null, %ext.bck.${k} ], [ null, %ext.bh.${k} ], [ %ext.bptr.${k}, %ext.bok.${k} ]${loc}\n")
+      body.push("  %ext.blen.${k} = phi i64 [ 0, %ext.bck.${k} ], [ 0, %ext.bh.${k} ], [ ${len64}, %ext.bok.${k} ]${loc}\n")
+      out.push("ptr %ext.bp.${k}")
+      out.push("i64 %ext.blen.${k}")
+    },
+    _ => panic("non-FFI-safe extern parameter type")
+  }
+}
+
+pub fn emit_extern_call(inl_st: inl.InlineState, cfg: abi.TargetConfig, m: meta.Meta,
+                        slot_types: Map[Int, ir.IrTy], dst: Int, dst_ty: ir.IrTy,
+                        abi_name: String, sym: String, args: List[Int], span: String) -> Unit / Mut {
+  if abi_name != "C" { panic("unsupported extern ABI '${abi_name}'") }
+  let body = inl_st.body
+  let loc = inl_st.loc
+  let llvm_args = MutList[String].new()
+  let mut i = 0
+  while i < args.len {
+    push_arg(inl_st, body, cfg, loc, args[i], slot_ty(slot_types, args[i]), llvm_args)
+    i = i + 1
+  }
+  let k = inl.fresh(inl_st)
+  let arg_list = llvm_args.snapshot().join(", ")
+  match dst_ty {
+    .TUnit => {
+      body.push("  call void @${sym}(${arg_list})${loc}\n")
+      inl.scalar(inl_st, dst, abi.val_unit, 0)
+    },
+    .TBool => {
+      body.push("  %ext.res.${k} = call i8 @${sym}(${arg_list})${loc}\n")
+      body.push("  %ext.rb1.${k} = icmp ne i8 %ext.res.${k}, 0${loc}\n  %ext.rb64.${k} = zext i1 %ext.rb1.${k} to i64${loc}\n")
+      inl.scalar_word(inl_st, dst, abi.val_bool, "%ext.rb64.${k}")
+    },
+    .TInt => {
+      body.push("  %ext.res.${k} = call i64 @${sym}(${arg_list})${loc}\n")
+      inl.scalar_word(inl_st, dst, abi.val_int, "%ext.res.${k}")
+    },
+    .TFloat => {
+      body.push("  %ext.res.${k} = call double @${sym}(${arg_list})${loc}\n")
+      body.push("  %ext.rf64.${k} = bitcast double %ext.res.${k} to i64${loc}\n")
+      inl.scalar_word(inl_st, dst, abi.val_float, "%ext.rf64.${k}")
+    },
+    .TRune => {
+      let msg = "extern C returned invalid Rune scalar"
+      let msg_sym = meta.intern_string(m, msg)
+      body.push("  %ext.res.${k} = call i32 @${sym}(${arg_list})${loc}\n")
+      body.push("  %ext.rhi.${k} = icmp ule i32 %ext.res.${k}, 1114111${loc}\n")
+      body.push("  %ext.rslo.${k} = icmp ult i32 %ext.res.${k}, 55296${loc}\n")
+      body.push("  %ext.rshi.${k} = icmp ugt i32 %ext.res.${k}, 57343${loc}\n")
+      body.push("  %ext.rns.${k} = or i1 %ext.rslo.${k}, %ext.rshi.${k}${loc}\n")
+      body.push("  %ext.rok.${k} = and i1 %ext.rhi.${k}, %ext.rns.${k}${loc}\n")
+      body.push("  br i1 %ext.rok.${k}, label %ext.rgood.${k}, label %ext.rbad.${k}${loc}\next.rbad.${k}:\n")
+      body.push("  %ext.rmrc.${k} = call i32 @keel_rt_lit_str(ptr %rt, ptr %frame, i32 ${dst}, ptr ${msg_sym}, i32 ${msg.byte_len()}) cold${loc}\n")
+      inl.checked(inl_st, "%ext.rmrc.${k}", "ext.rp.${k}")
+      body.push("  %ext.rprc.${k} = call i32 @keel_rt_panic(ptr %rt, ptr %frame, i32 ${dst}, i32 ${span}) cold${loc}\n  ret i32 %ext.rprc.${k}${loc}\next.rgood.${k}:\n")
+      body.push("  %ext.r64.${k} = zext i32 %ext.res.${k} to i64${loc}\n")
+      inl.scalar_word(inl_st, dst, abi.val_rune, "%ext.r64.${k}")
+    },
+    _ => panic("non-FFI-safe extern return type")
+  }
+}

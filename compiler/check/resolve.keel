@@ -644,10 +644,115 @@ fn lower_interface(base: LowerCtx, vis: ast.Vis, name: String, params: List[ast.
   .Ok(t.IfaceDecl(vis, name, tps, ms, at))
 }
 
+fn c_ident_char(b: Int, first: Bool) -> Bool / {} =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (!first && b >= 48 && b <= 57)
+
+fn has_prefix(s: String, pfx: Bytes) -> Bool / {} =
+  s.byte_len() >= pfx.len && s.bytes()[0..<pfx.len] == pfx
+
+pub fn valid_extern_symbol(name: String) -> Result[Unit, String] / {} {
+  let b = name.bytes()
+  if b.len == 0 || !c_ident_char(b[0], true) {
+    return .Err("extern symbol '${name}' must be a non-empty ASCII C identifier")
+  }
+  let mut i = 1
+  while i < b.len {
+    if !c_ident_char(b[i], false) {
+      return .Err("extern symbol '${name}' contains non-C-identifier character")
+    }
+    i = i + 1
+  }
+  if name == "main" || has_prefix(name, b"keel_") || has_prefix(name, b"__keel_") || has_prefix(name, b"llvm_") {
+    return .Err("extern symbol '${name}' collides with a reserved runtime symbol")
+  }
+  .Ok(unit)
+}
+
+fn is_ffi_param_ty(ty: t.Ty) -> Bool / {} = match ty {
+  .TBool => true, .TInt => true, .TFloat => true, .TRune => true, .TString => true, .TBytes => true,
+  _ => false
+}
+
+fn is_ffi_ret_ty(ty: t.Ty) -> Bool / {} = match ty {
+  .TUnit => true, .TBool => true, .TInt => true, .TFloat => true, .TRune => true,
+  _ => false
+}
+
+pub fn validate_extern_sig(fs: t.FnSig, abi: String) -> Result[Unit, diag.Diag] / {} {
+  let at = fs.fs_at
+  if abi != "C" {
+    return .Err(error("E_FFI_ABI", "unsupported extern ABI '${abi}' (expected \"C\")", "extern", at))
+  }
+  if !fs.fs_unsafe {
+    return .Err(error("E_UNSAFE", "extern \"C\" function '${fs.fs_name}' must be unsafe", "extern", at))
+  }
+  match valid_extern_symbol(fs.fs_name) {
+    .Ok(_) => unit,
+    .Err(msg) => return .Err(error("E_FFI_SYMBOL", msg, "extern", at))
+  }
+  if fs.fs_has_self || fs.fs_tparams.len > 0 || fs.fs_where.len > 0 {
+    return .Err(error("E_FFI_TYPE", "extern \"C\" function '${fs.fs_name}' cannot be generic, have where clauses, or take self", "extern", at))
+  }
+  let mut i = 0
+  while i < fs.fs_params.len {
+    match fs.fs_params[i] {
+      .FPUsing(name, _, pat) =>
+        return .Err(error("E_FFI_TYPE", "extern \"C\" parameter '${name}' cannot be an implicit using witness", "extern", pat)),
+      .FPVal(name, .PVal(ty), pat) => {
+        if !is_ffi_param_ty(ty) {
+          return .Err(error("E_FFI_TYPE",
+            "extern \"C\" parameter '${name}' has non-FFI-safe type ${t.show_ty(ty)} (allowed: Bool, Int, Float, Rune, String, Bytes)",
+            "extern", pat))
+        }
+      },
+      .FPVal(name, pt, pat) =>
+        return .Err(error("E_FFI_TYPE",
+          "extern \"C\" parameter '${name}' cannot use scoped type ${t.show_param_ty(pt)}", "extern", pat))
+    }
+    i = i + 1
+  }
+  match fs.fs_ret {
+    .None => return .Err(error("E_FFI_TYPE", "extern \"C\" function '${fs.fs_name}' requires an explicit return type", "extern", at)),
+    .Some(ret) => if !is_ffi_ret_ty(ret) {
+      let extra = if ret == t.Ty.TString || ret == t.Ty.TBytes { " (no allocator ownership contract for direct buffer return)" } else { "" }
+      return .Err(error("E_FFI_TYPE",
+        "extern \"C\" return type ${t.show_ty(ret)} is not FFI-safe${extra} (allowed: Unit, Bool, Int, Float, Rune)",
+        "extern", at))
+    }
+  }
+  match fs.fs_effs {
+    .None => return .Err(error("E_FFI_EFFECT",
+      "extern \"C\" function '${fs.fs_name}' requires an explicit effect row containing IO (e.g. '/ IO' or '/ {IO, Mut}')",
+      "extern", at)),
+    .Some(row) => {
+      let mut has_io = false
+      let mut j = 0
+      while j < row.items.len {
+        match row.items[j] {
+          .EffIo => has_io = true,
+          .EffMut => unit,
+          .EffAsync => return .Err(error("E_FFI_EFFECT",
+            "extern \"C\" function '${fs.fs_name}' cannot declare Async effect", "extern", at)),
+          .EffVar(v) => return .Err(error("E_FFI_EFFECT",
+            "extern \"C\" function '${fs.fs_name}' cannot declare effect variable '${v}'", "extern", at))
+        }
+        j = j + 1
+      }
+      if !has_io {
+        return .Err(error("E_FFI_EFFECT",
+          "extern \"C\" function '${fs.fs_name}' must include IO in its effect row (e.g. '/ IO' or '/ {IO, Mut}')",
+          "extern", at))
+      }
+    }
+  }
+  .Ok(unit)
+}
+
 fn collect_decls(ctx: LowerCtx, decls: List[ast.Decl], base: Option[t.Catalog],
                  nominals: scoped mut Map[String, t.NominalDecl], ifaces: scoped mut Map[String, t.IfaceDecl],
                  witnesses: scoped mut Map[String, t.WitnessDecl], extensions: scoped mut Map[String, t.ExtDecl],
-                 fns: scoped mut Map[String, (t.FnSig, ast.Expr)], consts: scoped mut Map[String, t.ConstDecl]) -> Result[Unit, diag.Diag] / {} {
+                 fns: scoped mut Map[String, (t.FnSig, ast.Expr)], consts: scoped mut Map[String, t.ConstDecl],
+                 externs: scoped mut Map[String, String]) -> Result[Unit, diag.Diag] / {} {
   match base {
     .None => prelude_ifaces().entries().for_each(pair => ignore(ifaces.insert(pair.0, pair.1))),
     .Some(cat) => {
@@ -665,6 +770,22 @@ fn collect_decls(ctx: LowerCtx, decls: List[ast.Decl], base: Option[t.Catalog],
           return .Err(error("E_DUPLICATE", "duplicate function ${sig.fs_name}", "fn", f.fn_at))
         }
         ignore(fns.insert(sig.fs_name, (sig, f.fn_body)))
+      },
+      .DExtern(raw_sig, abi, at) => {
+        match raw_sig.sig_effects {
+          .None => return .Err(error("E_FFI_EFFECT",
+            "extern \"C\" function '${raw_sig.sig_name}' requires an explicit effect row containing IO (e.g. '/ IO' or '/ {IO, Mut}')",
+            "extern", at)),
+          .Some(_) => ()
+        }
+        let forced = raw_sig.copy(sig_unsafe = true)
+        let sig = lower_fn_sig(ctx, false, true, forced)?
+        validate_extern_sig(sig, abi)?
+        if fns.contains(sig.fs_name) {
+          return .Err(error("E_DUPLICATE", "duplicate function ${sig.fs_name}", "extern", at))
+        }
+        ignore(fns.insert(sig.fs_name, (sig, ast.Expr(.ELit(.LUnit), at))))
+        ignore(externs.insert(sig.fs_name, abi))
       },
       .DConst(vis, name, _, typ, init, at) => {
         if consts.contains(name) { return .Err(error("E_DUPLICATE", "duplicate const ${name}", "const", at)) }
@@ -744,6 +865,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
   let mut extensions = empty[t.ExtDecl]()
   let mut fns = empty[(t.FnSig, ast.Expr)]()
   let mut consts = empty[t.ConstDecl]()
+  let mut externs = empty[String]()
   let mut result: Result[Unit, diag.Diag] = .Ok(unit)
   let nominals = Map[String, t.NominalDecl].build { ns =>
     ifaces = Map[String, t.IfaceDecl].build { ids =>
@@ -751,7 +873,9 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
         extensions = Map[String, t.ExtDecl].build { es =>
           fns = Map[String, (t.FnSig, ast.Expr)].build { fs =>
             consts = Map[String, t.ConstDecl].build { cs =>
-              result = collect_decls(ctx, decls, shared, ns, ids, ws, es, fs, cs)
+              externs = Map[String, String].build { exs =>
+                result = collect_decls(ctx, decls, shared, ns, ids, ws, es, fs, cs, exs)
+              }
             }
           }
         }
@@ -776,7 +900,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
   let cat = t.Catalog(lowered, nominals, ifaces, witnesses, extensions, cds, fns, consts,
                       ext_imports(lowered.f_imports), locals, identity(nominals), identity(ifaces),
                       identity(fns), identity(consts), identity(witnesses), identity(extensions),
-                      identity(cds), empty[Map[String, Unit]](), empty[String]())
+                      identity(cds), empty[Map[String, Unit]](), empty[String](), externs)
   ignore(validate_catalog(cat)?)
   .Ok(cat)
 }
