@@ -95,6 +95,81 @@ pub fn function_body(ctx: x.Ctx, local: Bool, fs: t.FnSig, body: ast.Expr) -> Re
   .Ok(result)
 }
 
+fn check_script_tail_expr(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty,
+                          wrap: x.Cell[Bool]) -> Result[t.Ty, diag.Diag] / Mut {
+  let clean = ctx.copy(script_tail_wrap = .None)
+  match e.node {
+    .EBlock(inner_stmts) => {
+      let ty = block(clean.copy(script_tail_wrap = .Some(wrap)), inner_stmts, .Some(entry_ret), .None)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EUnsafe(inner) => {
+      let ty = check_script_tail_expr(clean.copy(in_unsafe = true), inner, entry_ret, wrap)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EVariant(_, _, _) => x.value(clean, e, .Some(entry_ret)),
+    _ => {
+      let ty = x.value(clean, e, .None)?
+      if ty == t.Ty.TUnit {
+        wrap.value = true
+        return .Ok(.TUnit)
+      }
+      if t.ty_fits(ty, entry_ret) { return .Ok(ty) }
+      .Err(x.error("E_TYPE",
+        "script top-level tail expression must have type Unit or ${t.show_ty(entry_ret)}, got ${t.show_ty(ty)}",
+        "expr", e.at))
+    }
+  }
+}
+
+pub fn script_entry_body(ctx: x.Ctx, fs: t.FnSig, body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let entry_ret = t.Ty.TResult(.TUnit, .TString)
+  let mut env = ctx.env
+  let mut pi = 0
+  while pi < fs.fs_params.len {
+    match fs.fs_params[pi] {
+      .FPVal(n, pt, sp) => env = x.env_put(env, n, x.param(pt, 0, sp, 0)),
+      .FPUsing(n, req, sp) => env = x.env_put(env, n, x.Binding(.Witness(req), 0, sp))
+    }
+    pi = pi + 1
+  }
+  let eff = x.Cell(t.EffRow([]))
+  let wrap = x.Cell(false)
+  let sub = ctx.copy(bounds = x.empty[t.CapBound](), sig_keys = x.empty[Unit](), owners = [],
+    env = env, depth = 0, escape = [], scoped_bounds = [], in_unsafe = false,
+    in_loop = false, breaks = .None, track = .None, recovered = .None, sync = .None,
+    defers = x.Cell[List[diag.Span]]([]), saw = .None, epoch = x.Cell(0),
+    active = [], target = .Declared(entry_ret), eff = eff, in_ctfe = false,
+    script_entry_bindings = x.empty[diag.Span](), script_tail_wrap = .None)
+  if !ctx.discovery { cap.record_fn_wkeys(ctx.graph, ctx.current, fs) }
+  cap.validate_fn_sig(x.caps(sub), fs, n => x.infer(sub, n))?
+  ignore(check_script_tail_expr(sub, body, entry_ret, wrap)?)
+  let bkey = a.expr_key(body)
+  if wrap.value {
+    ignore(ctx.notes.script_unit_wrap.insert(bkey, unit))
+  } else {
+    ignore(ctx.notes.script_unit_wrap.remove(bkey))
+  }
+  let key = a.span_key(fs.fs_at)
+  ignore(ctx.notes.returns.insert(key, entry_ret))
+  let inferred = t.normalize_effs(eff.value.items)
+  ignore(ctx.notes.effects.insert(bkey, inferred))
+  match fs.fs_effs {
+    .Some(row) => {
+      if !t.eff_fits(inferred, row) {
+        return .Err(x.error("E_EFFECT",
+          "function '${fs.fs_name}' has body effects ${t.show_effs(inferred)} exceeding declared ${t.show_effs(row)}", "fn", fs.fs_at))
+      }
+    },
+    .None => unit
+  }
+  .Ok(entry_ret)
+}
+
 fn pattern(ctx: x.Ctx, ty: t.Ty, pat: ast.Pattern, mutable: Bool) -> Result[(Map[String, x.Binding], c.Coverage), diag.Diag] / Mut {
   let (raw, shape) = c.check_pattern(ctx.cat, name => x.unshadowed(ctx, name),
     (name, nd, rec_flag, prefix, tag, at) => ns.pattern_prefix_matches(ctx.cat, ctx.qual, ctx.macro_envs, name, nd, rec_flag, prefix, tag, at),
@@ -285,10 +360,12 @@ enum Step {
 }
 pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
     tail: Option[fn(x.Ctx, ast.Expr) -> Result[Unit, diag.Diag] / Mut]) -> Result[t.Ty, diag.Diag] / Mut {
+  let tail_wrap = ctx.script_tail_wrap
+  let clean_ctx = ctx.copy(script_tail_wrap = .None)
   let locals = MutMap[(String, Int, Int, Int, Int), Pending].new()
-  let outer = ctx.infer_result
-  let base = headers(ctx, stmts)?
-  let mut scope = base.copy(defers = x.Cell(ctx.defers.value),
+  let outer = clean_ctx.infer_result
+  let base = headers(clean_ctx, stmts)?
+  let mut scope = base.copy(defers = x.Cell(clean_ctx.defers.value),
     infer_result = fs => match locals.get(a.span_key(fs.fs_at)) {
       .Some(p) => force(p, fs), .None => outer(fs)
     })
@@ -342,7 +419,11 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
         let sub = if dead { x.isolated(here) } else { here }
         match tail {
           .Some(f) if last => { f(sub, e)?; t.Ty.TUnit },
-          _ => x.value(sub, e, if last && !dead { expected } else { .None })?
+          _ => match tail_wrap {
+            .Some(flag) if last && !dead =>
+              check_script_tail_expr(sub, e, x.fallback(expected, t.Ty.TResult(.TUnit, .TString)), flag)?,
+            _ => x.value(sub, e, if last && !dead { expected } else { .None })?
+          }
         }
       },
       .Let(binding) => check_let(binding, dead, false)?,
@@ -361,6 +442,10 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
     }
     if !dead { previous = ty }
     i = i + 1
+  }
+  match tail_wrap {
+    .Some(flag) if previous == t.Ty.TUnit => flag.value = true,
+    _ => unit
   }
   .Ok(previous)
 }
