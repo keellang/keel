@@ -76,7 +76,7 @@ Prebuilt v1.4.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases
 
 - [docs/spec.md](docs/spec.md) — Keel v1.2 5-Axis Core language specification.
 - [docs/roadmap.md](docs/roadmap.md) — release history, self-hosted compiler layers, and post-1.0 milestones.
-- [docs/invariants.md](docs/invariants.md) — compiler layers, complexity budgets, and guards (`INV-001`–`INV-089`).
+- [docs/invariants.md](docs/invariants.md) — compiler layers, complexity budgets, and guards (`INV-001`–`INV-090`).
 - [docs/adr/0001-native-abi-v2.md](docs/adr/0001-native-abi-v2.md) — Native ABI v2 (inline bump-pointer nursery & unboxed numeric arrays).
 - [proofs/TCB.md](proofs/TCB.md) — verification boundary for all 64 audited theorems (`FV-1`–`FV-4`, `cabi_check`).
 - [compiler/keel.toml](compiler/keel.toml) — self-hosted compiler manifest (`1.4.0`).

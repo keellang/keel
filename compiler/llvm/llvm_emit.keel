@@ -23,7 +23,17 @@ fn slot_bound(initial: Int, slots: List[Int]) -> Int / {} {
 
 const max_emit_slot_count: Int = 1048576
 
-pub fn compute_slot_count(f: ir.Func) -> Int / {} {
+fn has_any_scratch(f: ir.Func) -> Bool / {} {
+  let mut found = false
+  f.blocks.for_each(b => b.code.for_each(ins => match ins.op {
+    .AnyBox(_, _) => found = true,
+    .AnyCast(_, _) => found = true,
+    _ => unit
+  }))
+  found
+}
+
+fn compute_raw_slot_count(f: ir.Func) -> Int / {} {
   let mut count = 0
   f.blocks.for_each(b => {
     b.params.for_each(p => { if p.0 >= count { count = p.0 + 1 } })
@@ -48,6 +58,12 @@ pub fn compute_slot_count(f: ir.Func) -> Int / {} {
       .Unreachable => unit
     }
   })
+  count
+}
+
+pub fn compute_slot_count(f: ir.Func) -> Int / {} {
+  let raw = compute_raw_slot_count(f)
+  let count = if has_any_scratch(f) { raw + 3 } else { raw }
   if count > max_emit_slot_count {
     panic("SSA slot_count ${count} exceeds limit ${max_emit_slot_count} in ${f.name}")
   }
@@ -315,7 +331,8 @@ class Emitter(
   inl: inl.InlineState,
   opt_pbb: Bool,
   opt_fdisp: Bool,
-  is_sync: Bool
+  is_sync: Bool,
+  any_scratch: Int
 )
 
 fn is_sync_fn(f: ir.Func) -> Bool / {} {
@@ -860,6 +877,36 @@ fn emit_instr(e: Emitter, bi: Int, ii: Int, ins: ir.Instr) -> Unit / Mut {
       sync(e, "tuple_make", dst, slots(e, a))
     },
     .TupleGet(i) => sync(e, "tuple_get", dst, ", i32 ${a[0]}, i32 ${i}"),
+    .AnyBox(tid, tname) => {
+      let t0 = e.any_scratch
+      let t1 = t0 + 1
+      let t2 = t0 + 2
+      scalar(e, t0, abi.val_int, tid)
+      literal(e, t1, .LString(tname))
+      sync(e, "construct", t2, ", i32 ${id_operand(e, .RelocSchema("TypeInfo"))}${slots(e, [t0, t1])}")
+      sync(e, "tuple_make", dst, slots(e, [t2, a[0]]))
+    },
+    .AnyTypeInfo => sync(e, "tuple_get", dst, ", i32 ${a[0]}, i32 0"),
+    .AnyCast(tid, tname) => {
+      let t0 = e.any_scratch
+      let t1 = t0 + 1
+      let t2 = t0 + 2
+      let k = fresh(e)
+      sync(e, "tuple_get", t0, ", i32 ${a[0]}, i32 0")
+      sync(e, "field_get", t1, ", i32 ${t0}, ptr ${meta.intern_string(e.m, "id")}, i32 ${span}")
+      let got_id = load_word(e, t1, 1)
+      e.body.push("  %ac.id.${k} = icmp eq i64 ${got_id}, ${tid}${e.loc}\n  br i1 %ac.id.${k}, label %ac.name.${k}, label %ac.none.${k}${e.loc}\nac.name.${k}:\n")
+      sync(e, "field_get", t1, ", i32 ${t0}, ptr ${meta.intern_string(e.m, "name")}, i32 ${span}")
+      literal(e, t2, .LString(tname))
+      sync(e, "binary", t1, ", ptr ${meta.intern_string(e.m, "==")}, i32 ${t1}, i32 ${t2}, i32 ${span}, i32 -1")
+      let eq_bit = load_word(e, t1, 1)
+      e.body.push("  %ac.nm.${k} = icmp ne i64 ${eq_bit}, 0${e.loc}\n  br i1 %ac.nm.${k}, label %ac.some.${k}, label %ac.none.${k}${e.loc}\nac.some.${k}:\n")
+      sync(e, "tuple_get", t2, ", i32 ${a[0]}, i32 1")
+      sync(e, "variant", dst, ", ptr ${meta.intern_string(e.m, "Option")}${named_args(e, "Some", [t2])}")
+      e.body.push("  br label %ac.done.${k}${e.loc}\nac.none.${k}:\n")
+      sync(e, "variant", dst, ", ptr ${meta.intern_string(e.m, "Option")}${named_args(e, "None", [])}")
+      e.body.push("  br label %ac.done.${k}${e.loc}\nac.done.${k}:\n")
+    },
     .Construct(name) => if !emit_inline_construct(e, dst, name, a) {
       sync(e, "construct", dst, ", i32 ${id_operand(e, .RelocSchema(name))}${slots(e, a)}")
     },
@@ -1110,7 +1157,7 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
       let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa, views, pops, live)
       inl_st.opt_ro = opt_flag
       let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
-                      resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st, opt_flag, opt_fdisp, is_sync_fn(f))
+                      resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st, opt_flag, opt_fdisp, is_sync_fn(f), compute_raw_slot_count(f))
       emit_unbox_blocks(e, f, plan, entry)
       let fn_out = MutList[String].new()
       fn_out.push("; fn ${f.name}\ndefine ${linkage} i32 @${symbol}(ptr %rt, ptr %frame) {\nentry:\n")
@@ -1133,7 +1180,7 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
   let body = MutList[String].new()
   let inl_st = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, body, rspans, local_mutlists, use_tbaa, views, pops, live)
   let e = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, body, 0,
-                  resolver, scope, "", ctfe_reachable, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st, opt_flag, opt_fdisp, is_sync_fn(f))
+                  resolver, scope, "", ctfe_reachable, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, inl_st, opt_flag, opt_fdisp, is_sync_fn(f), compute_raw_slot_count(f))
   let spans = term_spans(f)
   let idefers = fdisp.plan_inline_defers(f, !opt_fdisp || ctfe_reachable || has_dbg)
   let mut bi = 0
@@ -1205,7 +1252,7 @@ pub fn emit_func_with_opt(out: MutList[String], cfg: abi.TargetConfig, m: meta.M
       let uinl = inl.create_state_with(cfg, m, st, schema_kinds, eff_schema_fields, ubody, rspans, local_mutlists, use_tbaa, views, pops, live)
       uinl.opt_ro = opt_flag
       let ue = Emitter(cfg, m, blks, st, plan.local_cells, resume_pcs, ubody, 0,
-                       resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, uinl, opt_flag, opt_fdisp, is_sync_fn(f))
+                       resolver, .None, "", false, fast_fns, eff_fast_mut, eff_unbox_callees, eff_const_lits, reuse_plan.sites, schema_kinds, 0, 0, uinl, opt_flag, opt_fdisp, is_sync_fn(f), compute_raw_slot_count(f))
       emit_unbox_blocks(ue, f, plan, entry)
       if ue.inl.used_reuse { used_reuse = true }
       let u_out = MutList[String].new()
@@ -1367,6 +1414,8 @@ fn emit_bytes_with_reuse(cfg: abi.TargetConfig, p: ir.Program, m: meta.Meta, mod
     })
   }
   let opt_fast = m.use_tbaa && !has_dbg
+  // Keep `opt_fdisp` gated on `opt_reuse` to preserve 3-stage convergence from
+  // the archived bootstrap seed (see commits 6f0797a / f661487).
   let opt_fdisp = opt_reuse && !has_dbg
   pfuncs.for_each(f => match fast_fns.get(f.name) {
     .Some(info) => emit_fast_companion_with(code, cfg, m, f, info, fast_fns, const_lits, const_tbls, dense_fns, schema_fields),
