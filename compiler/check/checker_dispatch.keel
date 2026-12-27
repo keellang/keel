@@ -4,6 +4,7 @@ module check.checker_dispatch
 import module support.diag
 import module support.symbol
 import module syntax.ast
+import module syntax.macros
 import module pkg.text
 import module check.types as t
 import module check.annotations as a
@@ -106,18 +107,22 @@ fn bounce(ctx: x.Ctx, tag: String, arg: ast.Expr) -> Result[t.Ty, diag.Diag] / M
 }
 
 pub fn variant(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span, prefix: List[String],
-               tag: String, args: Option[List[ast.Expr]]) -> Result[t.Ty, diag.Diag] / Mut {
+               tag: String, args: Option[List[ast.Expr]]) -> Result[t.Ty, diag.Diag] / Mut =
+  variant_at(ctx, node, expected, at, at, prefix, tag, args)
+
+fn variant_at(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span, prefix_at: diag.Span,
+              prefix: List[String], tag: String, args: Option[List[ast.Expr]]) -> Result[t.Ty, diag.Diag] / Mut {
   let target: Option[t.Ty] = match (expected, args) {
     (.Some(.TFn(_, _, ret, _)), .None) => .Some(ret), _ => expected
   }
   let builtin = if prefix.len == 0 {
     match target { .Some(.TNominal(_, _)) => false, _ => true }
-  } else { prefix.len == 1 && x.unshadowed(ctx, prefix[0]) }
+  } else { prefix.len == 1 && x.unshadowed_at(ctx, prefix[0], prefix_at) }
   if builtin && (((prefix.len == 0 || prefix[0] == "Option") && (tag == "Some" || tag == "None")) ||
                  ((prefix.len == 0 || prefix[0] == "Result") && (tag == "Ok" || tag == "Err"))) {
     return builtin_variant(ctx, at, tag, expected, target, args)
   }
-  let keys = ns.variant_candidate_keys(ctx.cat, ctx.qual, target, at, prefix)?
+  let keys = ns.variant_candidate_keys(ctx.cat, ctx.qual, ctx.macro_envs, target, prefix_at, prefix)?
   let matches = List[(String, t.NominalDecl, t.EnumCaseInfo)].build { out =>
     keys.for_each(key => match ctx.cat.cat_nominals.get(key) {
       .Some(nd) => match nd.nd_kind {
@@ -161,6 +166,27 @@ pub fn variant(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span
   .Ok(ret)
 }
 
+fn local_nominal_at(ctx: x.Ctx, name: String, at: diag.Span) -> Option[String] / {} {
+  let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, at)
+  match ns.free_target_symbol(ctx.macro_envs, at, name) {
+    .Some((sym, _)) => {
+      if sym != "" {
+        if q.contains(name) || ctx.cat.cat_consts.contains(sym) { return .None }
+        if ctx.cat.cat_nominals.contains(sym) { return .Some(sym) }
+        if name == "Bounce" || name == "TypeInfo" { return .Some(name) }
+        return .None
+      }
+      if q.contains(name) || ctx.cat.cat_local_consts.contains(name) { return .None }
+      return ctx.cat.cat_local_nominals.get(name)
+    },
+    .None => unit
+  }
+  if x.env_contains(ctx.env, name) || ctx.qual.contains(name) || ctx.cat.cat_local_consts.contains(name) {
+    return .None
+  }
+  ctx.cat.cat_local_nominals.get(name)
+}
+
 fn local_nominal(ctx: x.Ctx, name: String) -> Option[String] / {} {
   if x.env_contains(ctx.env, name) || ctx.qual.contains(name) || ctx.cat.cat_local_consts.contains(name) {
     return .None
@@ -173,16 +199,32 @@ fn is_enum(ctx: x.Ctx, key: String) -> Bool / {} = match ctx.cat.cat_nominals.ge
   .None => false
 }
 
-fn builtin_enum(ctx: x.Ctx, name: String) -> Bool / {} =
-  (name == "Option" || name == "Result") && x.unshadowed(ctx, name)
+fn builtin_enum_at(ctx: x.Ctx, name: String, at: diag.Span) -> Bool / {} =
+  (name == "Option" || name == "Result") && x.unshadowed_at(ctx, name, at)
 
-fn enum_owner(ctx: x.Ctx, name: String) -> Bool / {} =
-  builtin_enum(ctx, name) || match local_nominal(ctx, name) {
+fn enum_owner_at(ctx: x.Ctx, name: String, at: diag.Span) -> Bool / {} =
+  builtin_enum_at(ctx, name, at) || match local_nominal_at(ctx, name, at) {
     .Some(key) => is_enum(ctx, key), .None => false
   }
 
-fn chain(ctx: x.Ctx, e: ast.Expr) -> Option[ns.QualChainResolution] / {} =
-  ns.qual_chain_for_expr(k => x.env_contains(ctx.env, k), ctx.qual, e)
+fn chain_root_span(e: ast.Expr) -> Option[diag.Span] / {} {
+  let mut cur = e
+  loop {
+    match cur.node {
+      .EVar(_) => return .Some(cur.at),
+      .EField(base, _) => cur = base,
+      _ => return .None
+    }
+  }
+}
+
+fn chain(ctx: x.Ctx, e: ast.Expr) -> Option[ns.QualChainResolution] / {} {
+  let (free_root, q) = match chain_root_span(e) {
+    .Some(sp) => (macros.is_free_ref(sp), ns.qual_for_at(ctx.qual, ctx.macro_envs, sp)),
+    .None => (false, ctx.qual)
+  }
+  ns.qual_chain_for_expr(k => !free_root && x.env_contains(ctx.env, k), q, e)
+}
 
 fn field_on(ctx: x.Ctx, at: diag.Span, pt: t.ParamTy, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
   match pt {
@@ -204,9 +246,9 @@ fn field_on(ctx: x.Ctx, at: diag.Span, pt: t.ParamTy, name: String) -> Result[t.
   .Err(x.error("E_FIELD", "unknown field '${name}' on ${t.show_param_ty(pt)}", "field", at))
 }
 
-fn enum_field(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty], prefix: List[String],
-              tag: String) -> Result[t.ParamTy, diag.Diag] / Mut {
-  let ty = variant(ctx, e, expected, e.at, prefix, tag, .None)?
+fn enum_field_at(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty], prefix_at: diag.Span,
+                 prefix: List[String], tag: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  let ty = variant_at(ctx, e, expected, e.at, prefix_at, prefix, tag, .None)?
   ignore(ctx.notes.variants.insert(a.expr_key(e), tag))
   .Ok(.PVal(ty))
 }
@@ -214,7 +256,7 @@ fn enum_field(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty], prefix: List[Stri
 pub fn field(ctx: x.Ctx, e: ast.Expr, recv: ast.Expr, name: String,
              expected: Option[t.Ty]) -> Result[t.ParamTy, diag.Diag] / Mut {
   match recv.node {
-    .EVar(owner) if enum_owner(ctx, owner) => return enum_field(ctx, e, expected, [owner], name),
+    .EVar(owner) if enum_owner_at(ctx, owner, recv.at) => return enum_field_at(ctx, e, expected, recv.at, [owner], name),
     _ => unit
   }
   match chain(ctx, e) {
@@ -222,7 +264,8 @@ pub fn field(ctx: x.Ctx, e: ast.Expr, recv: ast.Expr, name: String,
       let candidate = match view.iv_nominals.get(owner) {
         .Some(key) => is_enum(ctx, key), .None => view.iv_private.contains(owner)
       }
-      if candidate { return enum_field(ctx, e, expected, x.concat(text.split(path, 46), [owner]), rest[0]) }
+      let root_at = x.fallback(chain_root_span(e), e.at)
+      if candidate { return enum_field_at(ctx, e, expected, root_at, x.concat(text.split(path, 46), [owner]), rest[0]) }
     },
     .Some(.QNamespace(path, _)) =>
       return .Err(x.error("E_UNBOUND", "module namespace '${path}' cannot be used as a value", "ident", e.at)),
@@ -290,21 +333,23 @@ fn field_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr,
                recv: ast.Expr, name: String) -> Result[IndexResult, diag.Diag] / Mut {
   match recv.node {
     .EVar(owner) => {
-      if owner == "io" && name == "with_file_lock" && x.unshadowed(ctx, owner) {
+      if owner == "io" && name == "with_file_lock" && x.unshadowed_at(ctx, owner, recv.at) {
         return generic_index(ctx, site, base, idx)
       }
-      match witness_binding(ctx, owner) {
-        .Some((_, req)) => {
-          match ctx.cat.cat_ifaces.get(req.req_iface.ir_name) {
-            .Some(iface) => match iface.id_methods.get(name) {
-              .Some(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
-              _ => unit
-            },
-            .None => unit
-          }
-          return .Ok(.Ordinary)
-        },
-        .None => unit
+      if !macros.is_free_ref(recv.at) {
+        match witness_binding(ctx, owner) {
+          .Some((_, req)) => {
+            match ctx.cat.cat_ifaces.get(req.req_iface.ir_name) {
+              .Some(iface) => match iface.id_methods.get(name) {
+                .Some(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
+                _ => unit
+              },
+              .None => unit
+            }
+            return .Ok(.Ordinary)
+          },
+          .None => unit
+        }
       }
     },
     _ => unit
@@ -319,7 +364,7 @@ fn field_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr,
     _ => unit
   }
   match recv.node {
-    .EVar(owner) if enum_owner(ctx, owner) => return .Ok(.Ordinary), _ => unit
+    .EVar(owner) if enum_owner_at(ctx, owner, recv.at) => return .Ok(.Ordinary), _ => unit
   }
   let pt = x.expr(ctx, recv, .None)?
   match (resolve.builtin_member(ctx.cat, pt, name), pt) {
@@ -343,15 +388,32 @@ fn field_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr,
 fn try_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr) -> Result[IndexResult, diag.Diag] / Mut =
   match base.node {
     .EVar(name) => {
-      if (name == "tryCast" || name == "type_of") && x.unshadowed(ctx, name) {
+      if (name == "tryCast" || name == "type_of") && x.unshadowed_at(ctx, name, base.at) {
         return generic_index(ctx, site, base, idx)
       }
-      match x.env_get(ctx.env, name) {
-        .Some(b) => match b.kind {
-          .Local(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
-          _ => return .Ok(.Ordinary)
+      if !macros.is_free_ref(base.at) {
+        match x.env_get(ctx.env, name) {
+          .Some(b) => match b.kind {
+            .Local(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
+            _ => return .Ok(.Ordinary)
+          },
+          .None => unit
+        }
+      }
+      match ns.free_target_symbol(ctx.macro_envs, base.at, name) {
+        .Some((sym, _)) if sym != "" => {
+          let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, base.at)
+          if q.contains(name) || ctx.cat.cat_consts.contains(sym) { return .Ok(.Ordinary) }
+          let fkey: Option[String] = if ctx.cat.cat_fns.contains(sym) {
+            .Some(sym)
+          } else if name == "trampoline" && ctx.cat.cat_fns.contains("trampoline") {
+            .Some("trampoline")
+          } else { .None }
+          let nkey: Option[String] = if ctx.cat.cat_nominals.contains(sym) { .Some(sym) } else { .None }
+          if generic_name(ctx, fkey, nkey) { return generic_index(ctx, site, base, idx) }
+          return .Ok(.Ordinary)
         },
-        .None => unit
+        _ => unit
       }
       if !ctx.cat.cat_local_consts.contains(name) &&
          generic_name(ctx, ctx.cat.cat_local_fns.get(name), ctx.cat.cat_local_nominals.get(name)) {
@@ -615,7 +677,8 @@ fn qualified(ctx: x.Ctx, site: call.Site, callee: ast.Expr, target: ns.QualChain
         }
       }
       let prefix = x.concat(text.split(path, 46), [owner])
-      variant(ctx, callee, site.expected, site.at, prefix, rest[0], .Some(expr_args(site)?))
+      let root_at = x.fallback(chain_root_span(callee), site.at)
+      variant_at(ctx, callee, site.expected, site.at, root_at, prefix, rest[0], .Some(expr_args(site)?))
     },
     .QMember(path, view, name) => {
       let label = "${path}.${name}"
@@ -644,6 +707,9 @@ fn hash_key(pt: t.ParamTy) -> Option[t.Ty] / {} = match pt {
 fn method_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, recv: ast.Expr,
                name: String) -> Result[t.Ty, diag.Diag] / Mut {
   let pt = x.expr(ctx, recv, .None)?
+  if pt == t.ParamTy.PVal(.TAny) && name == "type_info" {
+    x.mark_erased_any(ctx, site.at)?
+  }
   match resolve.builtin_member(ctx.cat, pt, name) {
     .Some(.BMMethod(params, ret, row, dangerous)) => {
       let epoch: Option[(Int, diag.Span)] = match pt {
@@ -705,21 +771,26 @@ fn method_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, recv: ast.Expr,
 fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
               recv: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
   if name == "build" || name == "new" {
-    match c.builtin_container_targs(n => x.unshadowed(ctx, n), recv, name)? {
+    let base_at = match recv.node {
+      .ECall(f, _, _) => f.at,
+      .EIndex(f, _) => f.at,
+      _ => recv.at
+    }
+    match c.builtin_container_targs(n => x.unshadowed_at(ctx, n, base_at), recv, name)? {
       .Some((owner, types)) => return container(ctx, site, recv, name, owner, types),
       .None => unit
     }
   }
   match recv.node {
     .EVar(owner) => {
-      match local_nominal(ctx, owner) {
+      match local_nominal_at(ctx, owner, recv.at) {
         .Some(key) if name == "build" => return builder(ctx, site, callee, key, owner),
-        .Some(_) => return variant(ctx, callee, site.expected, site.at, [owner], name, .Some(expr_args(site)?)),
+        .Some(_) => return variant_at(ctx, callee, site.expected, site.at, recv.at, [owner], name, .Some(expr_args(site)?)),
         .None => unit
       }
-      if x.unshadowed(ctx, owner) {
+      if x.unshadowed_at(ctx, owner, recv.at) {
         if owner == "Option" || owner == "Result" {
-          return variant(ctx, callee, site.expected, site.at, [owner], name, .Some(expr_args(site)?))
+          return variant_at(ctx, callee, site.expected, site.at, recv.at, [owner], name, .Some(expr_args(site)?))
         }
         if owner == "Bytes" && (name == "build" || name == "empty" || name == "from_string") {
           return bytes_call(ctx, site, name)
@@ -750,11 +821,15 @@ fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
     },
     _ => unit
   }
-  if ns.is_qual_call_target(k => x.env_contains(ctx.env, k), ctx.qual, callee) {
+  let (free_root, call_qual) = match chain_root_span(callee) {
+    .Some(sp) => (macros.is_free_ref(sp), ns.qual_for_at(ctx.qual, ctx.macro_envs, sp)),
+    .None => (false, ctx.qual)
+  }
+  if ns.is_qual_call_target(k => !free_root && x.env_contains(ctx.env, k), call_qual, callee) {
     return qualified(ctx, site, callee, x.get(chain(ctx, callee)))
   }
   match recv.node {
-    .EVar(owner) => match witness_binding(ctx, owner) {
+    .EVar(owner) if !macros.is_free_ref(recv.at) => match witness_binding(ctx, owner) {
       .Some((b, req)) => {
         x.note_use(ctx, owner, b)
         let (sub, fs) = c.resolve_witness_method(ctx.cat, site.at, req, name)?
@@ -772,11 +847,14 @@ fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
 fn ensure_concrete_any_ty(at: diag.Span, what: String, ty: t.Ty) -> Result[Unit, diag.Diag] / {} =
   if t.has_tvar(ty) {
     .Err(x.error("E_TYPE",
-      "${what} requires a concrete type without uninstantiated type parameters, got ${t.show_ty(ty)}",
+      "${what} requires a concrete type without uninstantiated type or effect parameters, got ${t.show_ty(ty)}",
       "type", at))
   } else { .Ok(unit) }
 
 fn any_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  if name != "type_of" {
+    x.mark_erased_any(ctx, site.at)?
+  }
   if name == "any" {
     let xs = expr_args(site)?
     if xs.len != 1 { return .Err(arity(site, "any expects 1 argument")) }
@@ -816,21 +894,45 @@ fn any_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Resu
 }
 
 fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
-  if (name == "trace" || name == "panic" || name == "ignore" || name == "ref_eq") && x.unshadowed(ctx, name) {
+  if (name == "trace" || name == "panic" || name == "ignore" || name == "ref_eq") && x.unshadowed_at(ctx, name, callee.at) {
     return global(ctx, site, name)
   }
-  match x.env_get(ctx.env, name) {
-    .Some(b) => match b.kind {
-      .Local(fs) => {
-        x.note_use(ctx, name, b)
-        x.check_local(ctx, fs, b.at, site.at)?
-        let opt = call.defaults().copy(key = .Some(x.local_key(ctx, fs)), local = true,
-                                        init = cap.outer_id_tsub(ctx.bounds, fs.fs_tparams))
-        return call.named(ctx, site, opt, fs)
-      },
-      _ => return callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
+  match ns.free_target_symbol(ctx.macro_envs, callee.at, name) {
+    .None => {
+      match x.env_get(ctx.env, name) {
+        .Some(b) => match b.kind {
+          .Local(fs) => {
+            x.note_use(ctx, name, b)
+            x.check_local(ctx, fs, b.at, site.at)?
+            let lkey = x.local_key(ctx, fs)
+            let opt = call.defaults().copy(key = .Some(lkey), local = true,
+                                            init = cap.outer_id_tsub(ctx.bounds, fs.fs_tparams))
+            return call.named(ctx, site, opt, fs)
+          },
+          _ => return callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
+        },
+        .None => unit
+      }
     },
-    .None => unit
+    .Some((sym, is_priv)) if sym != "" => {
+      let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, callee.at)
+      if !q.contains(name) {
+        if ctx.cat.cat_fns.contains(sym) { return named(ctx, site, callee, sym) }
+        if ctx.cat.cat_nominals.contains(sym) { return construct(ctx, site, callee, sym, name) }
+        if ctx.cat.cat_consts.contains(sym) { return callback(ctx, site, callee, x.constant(ctx, callee, sym)?) }
+        if is_priv {
+          return .Err(x.error("E_PRIVATE", "'${name}' is internal", "call", site.at))
+        }
+        if name == "trampoline" && ctx.cat.cat_fns.contains("trampoline") {
+          return named(ctx, site, callee, "trampoline")
+        }
+      }
+      if (name == "any" || name == "tryCast" || name == "type_info" || name == "type_of") && x.unshadowed_at(ctx, name, callee.at) {
+        return any_call(ctx, site, callee, name)
+      }
+      return .Err(unknown(site, name))
+    },
+    .Some(_) => unit
   }
   match ctx.cat.cat_local_fns.get(name) {
     .Some(key) => return named(ctx, site, callee, key), .None => unit
@@ -839,7 +941,7 @@ fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> R
     .Some(key) => return construct(ctx, site, callee, key, name),
     .None => unit
   }
-  if (name == "any" || name == "tryCast" || name == "type_info" || name == "type_of") && x.unshadowed(ctx, name) {
+  if (name == "any" || name == "tryCast" || name == "type_info" || name == "type_of") && x.unshadowed_at(ctx, name, callee.at) {
     return any_call(ctx, site, callee, name)
   }
   .Err(unknown(site, name))

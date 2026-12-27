@@ -3,6 +3,7 @@ module check.checker_ctx
 
 import module support.diag
 import module syntax.ast
+import module syntax.macros
 import module check.annotations as a
 import module check.types as t
 import module check.cap
@@ -167,7 +168,7 @@ pub record Ctx(
   block: fn(Ctx, List[ast.Stmt], Option[t.Ty], Option[fn(Ctx, ast.Expr) -> Result[Unit, diag.Diag] / Mut]) -> Result[t.Ty, diag.Diag] / Mut,
   notes: a.Annotations, logs: List[(Int, MutList[a.Key])], call: Option[ast.Expr],
   cat: t.Catalog, known: Map[String, Unit], bounds: Map[String, t.CapBound],
-  env: Env, qual: Map[String, ns.ImportedView],
+  env: Env, qual: Map[String, ns.ImportedView], macro_envs: Map[String, ns.MacroModInfo],
   imports: List[(ast.ImportDecl, (String, ns.ImportedView))],
   exts: List[(String, Option[String], Map[String, Unit])],
   depth: Int, escape: List[(Int, Bool)], scoped_bounds: List[(Int, Int)],
@@ -182,7 +183,7 @@ pub record Ctx(
   inferred_keys: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]], sig_keys: Map[String, Unit],
   owners: List[(diag.Span, Map[String, Unit])], current: Option[String], graph: cap.CallGraph,
   prefix: String, changed: Cell[Bool], last: Bool, provisional: Bool,
-  pending: Option[Provisional], counter: Cell[Int]
+  pending: Option[Provisional], counter: Cell[Int], in_ctfe: Bool
 )
 
 pub fn isolated(ctx: Ctx) -> Ctx / {} {
@@ -215,14 +216,43 @@ pub fn bound(ctx: Ctx, at: diag.Span, b: t.CapBound, ty: t.Ty) -> Result[Unit, d
   cap.check_bound(caps(ctx), at, b, ty, n => infer(ctx, n))
 pub fn lower(ctx: Ctx) -> resolve.LowerCtx / {} =
   resolve.LowerCtx(ctx.bounds, .None, ctx.known,
-    .Some((p, at) => ns.resolve_nominal_in_scope(ctx.cat, ctx.qual, p, at)),
-    .Some((p, at) => ns.resolve_iface_in_scope(ctx.cat, ctx.qual, p, at)),
+    .Some((p, at) => ns.resolve_nominal_in_scope(ctx.cat, ctx.qual, ctx.macro_envs, p, at)),
+    .Some((p, at) => ns.resolve_iface_in_scope(ctx.cat, ctx.qual, ctx.macro_envs, p, at)),
     .Some((k, count, at) => m.check_iface_arity(ctx.cat, k, count, at)),
-    .Some((p, ty, at) => ns.expand_constraint_in_scope(ctx.cat, ctx.qual, p, ty, at)))
+    .Some((p, ty, at) => ns.expand_constraint_in_scope(ctx.cat, ctx.qual, ctx.macro_envs, p, ty, at)))
 
 pub fn unshadowed(ctx: Ctx, name: String) -> Bool / {} =
   !env_contains(ctx.env, name) && !ctx.qual.contains(name) && !ctx.cat.cat_local_consts.contains(name) &&
     !ctx.cat.cat_local_nominals.contains(name) && !ctx.cat.cat_local_fns.contains(name)
+
+pub fn unshadowed_at(ctx: Ctx, name: String, at: diag.Span) -> Bool / {} {
+  let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, at)
+  match ns.free_target_symbol(ctx.macro_envs, at, name) {
+    .None => unshadowed(ctx, name),
+    .Some(("", _)) =>
+      !q.contains(name) && !ctx.cat.cat_local_consts.contains(name) &&
+      !ctx.cat.cat_local_nominals.contains(name) && !ctx.cat.cat_local_fns.contains(name),
+    .Some((sym, is_priv)) =>
+      !is_priv && !q.contains(name) &&
+      !ctx.cat.cat_fns.contains(sym) && !ctx.cat.cat_consts.contains(sym) &&
+      !ctx.cat.cat_nominals.contains(sym)
+  }
+}
+
+pub fn mark_erased_any(ctx: Ctx, at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  if ctx.in_ctfe {
+    return .Err(error("E_CTFE", "dynamic erasure ('Any') is not allowed in const CTFE", "const", at))
+  }
+  if !ctx.discovery && !ctx.provisional {
+    match ctx.current {
+      .Some(src) => if !ctx.notes.erased_fns.contains(src) {
+        ignore(ctx.notes.erased_fns.insert(src, at))
+      },
+      .None => unit
+    }
+  }
+  .Ok(unit)
+}
 
 pub fn result(ctx: Ctx, fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut = match fs.fs_ret {
   .Some(ty) => .Ok(ty), .None => { let force = ctx.infer_result; force(fs) }
@@ -371,7 +401,7 @@ fn lexical(ctx: Ctx, name: String) -> Option[(t.Req, diag.Span)] / {} = match en
 }
 
 pub fn resolve_witness(ctx: Ctx, at: diag.Span, req: t.Req, supplied: Option[(String, List[t.Ty], diag.Span)]) -> Result[a.Evidence, diag.Diag] / Mut =
-  c.resolve_witness(caps(ctx), need => infer(ctx, need), ctx.qual, name => lexical(ctx, name),
+  c.resolve_witness(caps(ctx), need => infer(ctx, need), ctx.qual, ctx.macro_envs, name => lexical(ctx, name),
     wanted => List[a.Key].build { out =>
       let entries = env_sorted_entries(ctx.env)
       let mut i = entries.len
@@ -387,6 +417,11 @@ pub fn resolve_witness(ctx: Ctx, at: diag.Span, req: t.Req, supplied: Option[(St
 
 pub fn constant(ctx: Ctx, e: ast.Expr, key: String) -> Result[t.ParamTy, diag.Diag] / Mut {
   ignore(ctx.notes.refs.insert(a.expr_key(e), .RefConst(key)))
+  match ctx.current {
+    .Some(src) if !ctx.discovery && !ctx.provisional =>
+      cap.record_call_edge(ctx.graph, src, "$const.${key}", empty[t.Ty](), [], false, e.at),
+    _ => unit
+  }
   let decl = get(ctx.cat.cat_consts.get(key))
   let infer_const = ctx.const_type
   match decl.ct_ty { .Some(ty) => .Ok(.PVal(ty)), .None => .Ok(.PVal(infer_const(decl)?)) }
@@ -406,7 +441,7 @@ pub fn function_value(ctx: Ctx, e: ast.Expr, name: String, key: String, local: B
   let ev = evidence.snapshot()
   if ev.len > 0 { ignore(ctx.notes.arguments.insert(id, ev)) }
   match ctx.current {
-    .Some(src) if !ctx.discovery && (local || ev.len > 0) => {
+    .Some(src) if !ctx.discovery && !ctx.provisional => {
       let sub = if local { cap.outer_id_tsub(ctx.bounds, fs.fs_tparams) } else { empty[t.Ty]() }
       cap.record_call_edge(ctx.graph, src, key, sub, ev, local, e.at)
     },
@@ -416,6 +451,55 @@ pub fn function_value(ctx: Ctx, e: ast.Expr, name: String, key: String, local: B
 }
 
 pub fn lookup(ctx: Ctx, e: ast.Expr, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  match ns.free_target_symbol(ctx.macro_envs, e.at, name) {
+    .Some((sym, is_priv)) => {
+      let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, e.at)
+      if name == "self" {
+        match env_get(ctx.env, "self") {
+          .Some(sb) if sb.depth == 0 => match sb.kind {
+            .Val(_, false) => unit,
+            _ => {
+              if sym != "" && !q.contains(name) && ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+              if sym != "" && !q.contains(name) && ctx.cat.cat_fns.contains(sym) {
+                return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+              }
+              return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+            }
+          },
+          _ => {
+            if sym != "" && !q.contains(name) && ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+            if sym != "" && !q.contains(name) && ctx.cat.cat_fns.contains(sym) {
+              return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+            }
+            return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+          }
+        }
+      } else if sym != "" {
+        if !q.contains(name) {
+          if ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+          if ctx.cat.cat_fns.contains(sym) {
+            return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+          }
+          if is_priv {
+            return .Err(error("E_PRIVATE", "'${name}' is internal", "ident", e.at))
+          }
+          if name == "trampoline" && ctx.cat.cat_fns.contains("trampoline") {
+            return function_value(ctx, e, name, "trampoline", false, get(ctx.cat.cat_fns.get("trampoline")).0)
+          }
+        }
+        return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+      } else {
+        match ctx.cat.cat_local_consts.get(name) {
+          .Some(k) => return constant(ctx, e, k), .None => unit
+        }
+        match ctx.cat.cat_local_fns.get(name) {
+          .Some(k) => return function_value(ctx, e, name, k, false, get(ctx.cat.cat_fns.get(k)).0),
+          .None => return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+        }
+      }
+    },
+    .None => unit
+  }
   let b = match env_get(ctx.env, name) {
     .Some(raw) => force(raw)?,
     .None => {

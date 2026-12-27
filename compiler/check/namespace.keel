@@ -5,6 +5,7 @@ import module support.diag
 import module support.ordered_map
 import module support.symbol
 import module syntax.ast
+import module syntax.macros
 import module check.types
 
 pub record ImportedView(
@@ -14,6 +15,46 @@ pub record ImportedView(
   iv_consts: Map[String, String], iv_private: Map[String, Unit],
   iv_ext_private_methods: Map[String, Map[String, Unit]], iv_submodules: Map[String, ImportedView]
 )
+
+pub record MacroModInfo(
+  mmi_pkg_name: String,
+  mmi_pkg_version: String,
+  mmi_mod_path: List[String],
+  mmi_qual: Map[String, ImportedView],
+  mmi_private: Map[String, Unit]
+)
+
+pub fn empty_macro_envs() -> Map[String, MacroModInfo] / {} =
+  Map[String, MacroModInfo].build { _ => unit }
+
+pub fn qual_for_at(qual_env: Map[String, ImportedView],
+                   macro_envs: Map[String, MacroModInfo],
+                   at: diag.Span) -> Map[String, ImportedView] / {} =
+  match macros.free_ref_env_mod(at) {
+    .None => qual_env,
+    .Some("") => qual_env,
+    .Some(def_mod) => match macro_envs.get(def_mod) {
+      .Some(info) => info.mmi_qual,
+      .None => Map[String, ImportedView].build { _ => unit }
+    }
+  }
+
+pub fn free_target_symbol(macro_envs: Map[String, MacroModInfo],
+                          at: diag.Span, name: String) -> Option[(String, Bool)] / {} =
+  match macros.free_ref_env_mod(at) {
+    .None => .None,
+    .Some("") => .Some(("", false)),
+    .Some(def_mod) => match macro_envs.get(def_mod) {
+      .Some(info) => .Some((
+        symbol.symbol_key(info.mmi_pkg_name, info.mmi_pkg_version, info.mmi_mod_path, name),
+        info.mmi_private.contains(name)
+      )),
+      .None => match macros.free_ref_symbol(at, name) {
+        .Some(sym) => .Some((sym, false)),
+        .None => .None
+      }
+    }
+  }
 
 pub fn split_last[T](xs: List[T]) -> Option[(List[T], T)] / {} {
   if xs.len == 0 { return .None }
@@ -169,9 +210,42 @@ pub fn resolve_ext_import(cat: types.Catalog, qual_env: Map[String, ImportedView
   .Ok((key, member, hidden))
 }
 
+fn view_matches_sym(view: ImportedView, sym: String, name: String) -> Bool / {} =
+  symbol.symbol_key(view.iv_pkg_name, view.iv_pkg_version, view.iv_mod_path, name) == sym
+
+fn find_private_in_view(view: ImportedView, sym: String, name: String) -> Bool / {} {
+  if view_matches_sym(view, sym, name) && !view.iv_same_pkg && view.iv_private.contains(name) {
+    return true
+  }
+  let subs = view.iv_submodules.entries()
+  let mut i = 0
+  while i < subs.len {
+    if find_private_in_view(subs[i].1, sym, name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn is_private_in_def_mod(qual_env: Map[String, ImportedView], at: diag.Span, name: String) -> Bool / {} {
+  let sym = match macros.free_ref_symbol(at, name) {
+    .Some(s) if s != "" => s,
+    _ => return false
+  }
+  let roots = qual_env.entries()
+  let mut i = 0
+  while i < roots.len {
+    if find_private_in_view(roots[i].1, sym, name) { return true }
+    i = i + 1
+  }
+  false
+}
+
 // Module qualifiers are resolved before selecting the type or interface namespace.
-fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView], path: List[String],
-                 at: diag.Span, kind: String, members: scoped fn(ImportedView) -> Map[String, String] / {}) -> Result[String, diag.Diag] / {} {
+fn resolve_named(locals: Map[String, String], is_builtin: scoped fn(String) -> Bool / {},
+                 has_global: scoped fn(String) -> Bool / {},
+                 qual_env: Map[String, ImportedView], macro_envs: Map[String, MacroModInfo],
+                 path: List[String], at: diag.Span, kind: String,
+                 members: scoped fn(ImportedView) -> Map[String, String] / {}) -> Result[String, diag.Diag] / {} {
   let whole = path.join(".")
   let unknown = diag.Diag("E_TYPE", "unknown qualified ${kind} ${whole}", [(kind, at)])
   let (prefix, name) = match split_last(path) {
@@ -179,12 +253,22 @@ fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView
     .Some(pair) => pair
   }
   if prefix.len == 0 {
+    match free_target_symbol(macro_envs, at, name) {
+      .Some((sym, is_priv)) if sym != "" => {
+        if has_global(sym) { return .Ok(sym) }
+        if is_priv { return .Err(diag.Diag("E_PRIVATE", "${kind} '${name}' is internal", [(kind, at)])) }
+        if is_builtin(name) { return .Ok(name) }
+        return .Err(diag.Diag("E_TYPE", "unknown ${kind} ${name}", [(kind, at)]))
+      },
+      _ => unit
+    }
     return match locals.get(name) {
       .Some(key) => .Ok(key),
       .None => .Err(diag.Diag("E_TYPE", "unknown ${kind} ${name}", [(kind, at)]))
     }
   }
-  match resolve_view(qual_env, prefix) {
+  let q = qual_for_at(qual_env, macro_envs, at)
+  match resolve_view(q, prefix) {
     .None => .Err(unknown),
     .Some(view) => match members(view).get(name) {
       .Some(key) => .Ok(key),
@@ -198,12 +282,16 @@ fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView
 }
 
 pub fn resolve_nominal_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                                macro_envs: Map[String, MacroModInfo],
                                 path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
-  resolve_named(cat.cat_local_nominals, qual_env, path, at, "type", view => view.iv_nominals)
+  resolve_named(cat.cat_local_nominals, n => n == "Bounce" || n == "TypeInfo",
+                k => cat.cat_nominals.contains(k), qual_env, macro_envs, path, at, "type", view => view.iv_nominals)
 
 pub fn resolve_iface_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              macro_envs: Map[String, MacroModInfo],
                               path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
-  resolve_named(cat.cat_local_ifaces, qual_env, path, at, "interface", view => view.iv_ifaces)
+  resolve_named(cat.cat_local_ifaces, n => n == "Eq" || n == "Hashable" || n == "Show",
+                k => cat.cat_ifaces.contains(k), qual_env, macro_envs, path, at, "interface", view => view.iv_ifaces)
 
 pub fn subst_constraint(cd: types.ConstraintDecl, subj: types.Ty) -> List[types.Req] / {} {
   let tsub = Map[String, types.Ty].build { out => ignore(out.insert(cd.cd_param, subj)) }
@@ -212,13 +300,21 @@ pub fn subst_constraint(cd: types.ConstraintDecl, subj: types.Ty) -> List[types.
 }
 
 pub fn expand_constraint_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                                  macro_envs: Map[String, MacroModInfo],
                                   path: List[String], subj: types.Ty, at: diag.Span) -> Result[Option[List[types.Req]], diag.Diag] / {} {
   let (prefix, name) = match split_last(path) {
     .None => return .Ok(.None),
     .Some(pair) => pair
   }
-  let key = if prefix.len == 0 { cat.cat_local_constraints.get(name) } else {
-    match resolve_view(qual_env, prefix) {
+  let key: Option[String] = if prefix.len == 0 {
+    match free_target_symbol(macro_envs, at, name) {
+      .Some((sym, _)) if sym != "" =>
+        if cat.cat_constraints.contains(sym) { .Some(sym) } else { .None },
+      _ => cat.cat_local_constraints.get(name)
+    }
+  } else {
+    let q = qual_for_at(qual_env, macro_envs, at)
+    match resolve_view(q, prefix) {
       .None => return .Ok(.None),
       .Some(view) => {
         let found = view.iv_constraints.get(name)
@@ -257,6 +353,7 @@ fn witness_path(name: String) -> List[String] / {} {
 }
 
 pub fn resolve_witness_key(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                           macro_envs: Map[String, MacroModInfo],
                            wname: String, at: diag.Span) -> Result[String, diag.Diag] / {} {
   let unknown = diag.Diag("E_UNBOUND", "unknown witness '${wname}'", [("witness", at)])
   let (prefix, name) = match split_last(witness_path(wname)) {
@@ -264,12 +361,21 @@ pub fn resolve_witness_key(cat: types.Catalog, qual_env: Map[String, ImportedVie
     .Some(pair) => pair
   }
   if prefix.len == 0 {
+    match free_target_symbol(macro_envs, at, name) {
+      .Some((sym, is_priv)) if sym != "" => {
+        if cat.cat_witnesses.contains(sym) { return .Ok(sym) }
+        if is_priv { return .Err(diag.Diag("E_PRIVATE", "witness '${wname}' is internal", [("witness", at)])) }
+        return .Err(unknown)
+      },
+      _ => unit
+    }
     return match cat.cat_local_witnesses.get(name) {
       .Some(key) => .Ok(key),
       .None => .Err(unknown)
     }
   }
-  match resolve_view(qual_env, prefix) {
+  let q = qual_for_at(qual_env, macro_envs, at)
+  match resolve_view(q, prefix) {
     .None => .Err(unknown),
     .Some(view) => match view.iv_witnesses.get(name) {
       .Some(key) => .Ok(key),
@@ -281,6 +387,7 @@ pub fn resolve_witness_key(cat: types.Catalog, qual_env: Map[String, ImportedVie
 }
 
 pub fn pattern_prefix_matches(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              macro_envs: Map[String, MacroModInfo],
                               name: String, nd_name: String, is_record: Bool,
                               pc_prefix: List[String], pc_tag: String, at: diag.Span) -> Result[Bool, diag.Diag] / {} {
   let (prefix, ename) = if is_record {
@@ -292,8 +399,20 @@ pub fn pattern_prefix_matches(cat: types.Catalog, qual_env: Map[String, Imported
       .Some(pair) => pair
     }
   }
-  if prefix.len == 0 { return .Ok(cat.cat_local_nominals.get(ename) == .Some(name)) }
-  match resolve_view(qual_env, prefix) {
+  if prefix.len == 0 {
+    match free_target_symbol(macro_envs, at, ename) {
+      .Some((sym, is_priv)) if sym != "" => {
+        if cat.cat_nominals.contains(sym) { return .Ok(sym == name) }
+        if is_priv { return .Err(diag.Diag("E_PRIVATE", "type '${ename}' is internal", [("pattern", at)])) }
+        if ename == "Bounce" || ename == "TypeInfo" { return .Ok(ename == name) }
+        return .Ok(false)
+      },
+      _ => unit
+    }
+    return .Ok(cat.cat_local_nominals.get(ename) == .Some(name))
+  }
+  let q = qual_for_at(qual_env, macro_envs, at)
+  match resolve_view(q, prefix) {
     .None => .Ok(false),
     .Some(view) => match view.iv_nominals.get(ename) {
       .Some(key) => .Ok(key == name),
@@ -305,20 +424,53 @@ pub fn pattern_prefix_matches(cat: types.Catalog, qual_env: Map[String, Imported
 }
 
 pub fn variant_candidate_keys(cat: types.Catalog, qual_env: Map[String, ImportedView],
+                              macro_envs: Map[String, MacroModInfo],
                               expected_enum: Option[types.Ty], at: diag.Span, prefix: List[String]) -> Result[List[String], diag.Diag] / {} = match split_last(prefix) {
   .None => match expected_enum {
     .Some(.TNominal(name, _)) => .Ok([name]),
-    _ => {
-      let names = Map[String, Unit].build { out =>
-        cat.cat_local_nominals.entries().for_each(pair => ignore(out.insert(pair.1, unit)))
+    _ => match macros.free_ref_env_mod(at) {
+      .Some(def_mod) if def_mod != "" => {
+        let names = Map[String, Unit].build { out =>
+          ignore(out.insert("Bounce", unit))
+          match macro_envs.get(def_mod) {
+            .Some(info) => {
+              let mod_pfx = symbol.symbol_key(info.mmi_pkg_name, info.mmi_pkg_version, info.mmi_mod_path, "")
+              cat.cat_nominals.entries().for_each(pair => {
+                let comps = symbol.symbol_components(pair.0)
+                if comps.len >= 4 &&
+                   symbol.symbol_key(comps[0], comps[1], comps[2..<(comps.len - 1)], "") == mod_pfx &&
+                   !info.mmi_private.contains(comps[comps.len - 1]) {
+                  ignore(out.insert(pair.0, unit))
+                }
+              })
+            },
+            .None => unit
+          }
+        }
+        .Ok(ordered_map.sorted_set_items(names))
+      },
+      _ => {
+        let names = Map[String, Unit].build { out =>
+          cat.cat_local_nominals.entries().for_each(pair => ignore(out.insert(pair.1, unit)))
+        }
+        .Ok(ordered_map.sorted_set_items(names))
       }
-      .Ok(ordered_map.sorted_set_items(names))
     }
   },
   .Some((qual, name)) => if qual.len == 0 {
+    match free_target_symbol(macro_envs, at, name) {
+      .Some((sym, is_priv)) if sym != "" => {
+        if cat.cat_nominals.contains(sym) { return .Ok([sym]) }
+        if is_priv { return .Err(diag.Diag("E_PRIVATE", "enum '${name}' is internal", [("variant", at)])) }
+        if name == "Bounce" { return .Ok(["Bounce"]) }
+        return .Ok([])
+      },
+      _ => unit
+    }
     match cat.cat_local_nominals.get(name) { .None => .Ok([]), .Some(key) => .Ok([key]) }
   } else {
-    match resolve_view(qual_env, qual) {
+    let q = qual_for_at(qual_env, macro_envs, at)
+    match resolve_view(q, qual) {
       .None => .Ok([]),
       .Some(view) => match view.iv_nominals.get(name) {
         .Some(key) => .Ok([key]),

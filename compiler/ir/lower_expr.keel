@@ -13,6 +13,7 @@ import module ir.lower_context as lc
 import module ir.lower_types as lt
 import module support.diag
 import module syntax.ast
+import module syntax.macros
 
 fn callable(ty: ir.IrTy) -> (List[ir.IrTy], ir.IrTy, List[String]) / {} = match ty {
   .TFn(_, ps, ret, es) => (ps, ret, es),
@@ -470,11 +471,25 @@ fn unshadowed(c: lc.Ctx, n: String) -> Bool / {} {
     !cat.cat_local_consts.contains(n) && !cat.cat_local_nominals.contains(n)
 }
 
+fn unshadowed_at(c: lc.Ctx, n: String, at: diag.Span) -> Bool / {} {
+  if macros.is_free_ref(at) {
+    match macros.free_ref_symbol(at, n) {
+      .Some(sym) if sym != "" => return !c.p.cat.cat_fns.contains(sym) &&
+        !c.p.cat.cat_consts.contains(sym) && !c.p.cat.cat_nominals.contains(sym),
+      _ => unit
+    }
+    let cat = c.p.cat
+    return !cat.cat_local_fns.contains(n) && !cat.cat_local_consts.contains(n) &&
+      !cat.cat_local_nominals.contains(n)
+  }
+  unshadowed(c, n)
+}
+
 fn direct_net(c: lc.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
   .ETry(item) => direct_net(c, item),
   .ECall(callee, _, _) => match callee.node {
     .EField(base, name) => match base.node {
-      .EVar("net") if unshadowed(c, "net") => match builtin_net.lookup_async(name) {
+      .EVar("net") if unshadowed_at(c, "net", base.at) => match builtin_net.lookup_async(name) {
         .Some(_) => true,
         .None => false
       },
@@ -502,12 +517,13 @@ fn generic_index(c: lc.Ctx, e: ast.Expr) -> Bool / Mut {
   }
   match e.node {
     .EVar(n) => {
-      if unshadowed(c, n) && (n == "tryCast" || n == "type_of") { return true }
+      if unshadowed_at(c, n, e.at) && (n == "tryCast" || n == "type_of") { return true }
+      if macros.is_free_ref(e.at) { return false }
       match c.env.names.get(n) { .Some(.Local(_)) => true, _ => false }
     },
     .EField(base, member) => match base.node {
       .EVar("io") if member == "with_file_lock" => c.p.notes.arguments.contains(id),
-      .EVar(n) => match witness_id(c, n) { .Some(_) => true, .None => false },
+      .EVar(n) if !macros.is_free_ref(base.at) => match witness_id(c, n) { .Some(_) => true, .None => false },
       _ => false
     },
     _ => false
@@ -564,7 +580,9 @@ fn builder(site: Call) -> Result[Int, cfg.Flow] / Mut {
 
 fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
   let c = site.c
-  if unshadowed(c, n) {
+  let free = macros.is_free_ref(site.callee.at)
+  let unsh = unshadowed_at(c, n, site.callee.at)
+  if unsh {
     match n {
       "trace" => return intrinsic(site, .Trace),
       "panic" => return intrinsic(site, .Panic),
@@ -576,7 +594,8 @@ fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
       _ => unit
     }
   }
-  match c.env.names.get(n) {
+  let lex: Option[lc.Binding] = if free { .None } else { c.env.names.get(n) }
+  match lex {
     .Some(.Local(key)) => {
       let id = a.binding_key(key)
       let (_, body) = x.get(c.p.notes.locals.get(id))
@@ -585,14 +604,22 @@ fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
     },
     .Some(.Value(_, _)) => indirect(site),
     .None if c.p.cat.cat_fns.contains(n) => direct(site, n, operands(site)?),
-    .None if unshadowed(c, n) && n == "any" => {
-      let val_id = sub(c, site.args[0])?
+    .None if unsh && n == "any" => {
+      let raw_id = sub(c, site.args[0])?
       let val_ty = lc.expr_ty(c, site.args[0])
-      if val_ty == ir.IrTy.TAny { return .Ok(val_id) }
+      if val_ty == ir.IrTy.TAny { return .Ok(raw_id) }
+      let actual_ty = x.get(c.b.def_tys.get(raw_id))
+      let val_id = if rules.same_ty(actual_ty, val_ty) {
+        raw_id
+      } else {
+        let widen = cfg.target(c.b, [val_ty])
+        cfg.goto_target(c.b, widen, [raw_id])
+        cfg.result(c.b, widen)?
+      }
       let (tid, tname) = rules.canonical_ir_type_info(val_ty)
       .Ok(lc.emit(c, site.at, .TAny, .AnyBox(tid, tname), [val_id]))
     },
-    .None if unshadowed(c, n) && n == "tryCast" => {
+    .None if unsh && n == "tryCast" => {
       let boxed_id = sub(c, site.args[0])?
       let target_ty = match site.ty {
         .TOption(t) => t,
@@ -604,7 +631,7 @@ fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
       let (tid, tname) = rules.canonical_ir_type_info(target_ty)
       .Ok(lc.emit(c, site.at, site.ty, .AnyCast(tid, tname), [boxed_id]))
     },
-    .None if unshadowed(c, n) && n == "type_info" => {
+    .None if unsh && n == "type_info" => {
       let boxed_id = sub(c, site.args[0])?
       .Ok(lc.emit(c, site.at, .TNominal("TypeInfo", []), .AnyTypeInfo, [boxed_id]))
     },
@@ -612,36 +639,38 @@ fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
   }
 }
 
-fn applied_owner(e: ast.Expr) -> Option[String] / {} {
+fn applied_owner(e: ast.Expr) -> Option[(String, diag.Span)] / {} {
   let base = match e.node {
     .ECall(f, _, args) if args.len == 0 => f,
     .EIndex(f, _) => f,
     _ => return .None
   }
-  match base.node { .EVar(n) => .Some(n), _ => .None }
+  match base.node { .EVar(n) => .Some((n, base.at)), _ => .None }
 }
 
 fn field_call(site: Call, recv: ast.Expr, member: String) -> Result[Int, cfg.Flow] / Mut {
   let c = site.c
   match recv.node {
     .EVar(n) => {
-      let nominal = c.p.cat.cat_nominals.contains(n) && !c.env.names.contains(n) &&
+      let free = macros.is_free_ref(recv.at)
+      let unsh = unshadowed_at(c, n, recv.at)
+      let nominal = c.p.cat.cat_nominals.contains(n) && (free || !c.env.names.contains(n)) &&
         !c.p.cat.cat_local_consts.contains(n)
-      if n == "Bytes" && unshadowed(c, n) {
+      if n == "Bytes" && unsh {
         if member == "empty" || member == "from_string" { return intrinsic(site, .StringOp(member)) }
         if member == "build" { return builder(site) }
       }
-      if unshadowed(c, n) && (n == "U8x16" || n == "I32x4" || n == "I64x2" || n == "F64x2") {
+      if unsh && (n == "U8x16" || n == "I32x4" || n == "I64x2" || n == "F64x2") {
         let prefix = match n {
           "U8x16" => "u8x16", "I32x4" => "i32x4", "I64x2" => "i64x2", _ => "f64x2"
         }
         return intrinsic(site, .SimdOp("${prefix}.${member}"))
       }
       if nominal && member == "build" { return builder(site) }
-      if nominal || ((n == "Option" || n == "Result") && unshadowed(c, n)) {
+      if nominal || ((n == "Option" || n == "Result") && unsh) {
         return intrinsic(site, .Variant(n, member))
       }
-      if unshadowed(c, n) {
+      if unsh {
         match n {
           "io" if member == "with_file_lock" => {
             let args = values(c, site.args)?
@@ -665,13 +694,15 @@ fn field_call(site: Call, recv: ast.Expr, member: String) -> Result[Int, cfg.Flo
           _ => unit
         }
       }
-      match witness_id(c, n) {
-        .Some(w) => return .Ok(lc.emit(c, site.at, site.ty, .CallWitness(member), x.concat([w], operands(site)?))),
-        .None => unit
+      if !free {
+        match witness_id(c, n) {
+          .Some(w) => return .Ok(lc.emit(c, site.at, site.ty, .CallWitness(member), x.concat([w], operands(site)?))),
+          .None => unit
+        }
       }
     },
     _ => match applied_owner(recv) {
-      .Some(n) if unshadowed(c, n) => {
+      .Some((n, owner_at)) if unshadowed_at(c, n, owner_at) => {
         if member == "build" && (n == "List" || n == "Set" || n == "Map") {
           return builder(site)
         }
@@ -743,8 +774,18 @@ fn call(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, callee: ast.Expr, arguments: List[a
   }
 }
 
-fn variable(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, n: String) -> Result[Int, cfg.Flow] / Mut =
-  match c.env.names.get(n) {
+fn variable(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, n: String) -> Result[Int, cfg.Flow] / Mut {
+  match c.p.notes.refs.get(a.expr_key(e)) {
+    .Some(.RefConst(k)) => return .Ok(lc.emit(c, e.at, ty, .ConstGet(k), [])),
+    .Some(.RefFn(k)) => return function_value(c, e, ty, k, []),
+    _ => unit
+  }
+  let lex: Option[lc.Binding] = if macros.is_free_ref(e.at) && n != "self" {
+    .None
+  } else {
+    c.env.names.get(n)
+  }
+  match lex {
     .Some(.Value(id, .TCell(_))) => .Ok(lc.emit(c, e.at, ty, .CellGet, [id])),
     .Some(.Value(id, _)) => .Ok(id),
     .Some(.Local(key)) => {
@@ -752,13 +793,12 @@ fn variable(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, n: String) -> Result[Int, cfg.F
       let (_, body) = x.get(c.p.notes.locals.get(id))
       function_value(c, e, ty, x.get(c.p.local_names.get(id)), captured(c, lc.capture_keys(c.p, body))?)
     },
-    .None => match c.p.notes.refs.get(a.expr_key(e)) {
-      .Some(.RefConst(k)) => .Ok(lc.emit(c, e.at, ty, .ConstGet(k), [])),
-      .Some(.RefFn(k)) => function_value(c, e, ty, k, []),
-      _ if c.p.cat.cat_consts.contains(n) => .Ok(lc.emit(c, e.at, ty, .ConstGet(n), [])),
-      _ => function_value(c, e, ty, n, [])
+    .None => {
+      if c.p.cat.cat_consts.contains(n) { return .Ok(lc.emit(c, e.at, ty, .ConstGet(n), [])) }
+      function_value(c, e, ty, n, [])
     }
   }
+}
 
 fn field(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, recv: ast.Expr, name: String) -> Result[Int, cfg.Flow] / Mut {
   let id = a.expr_key(e)

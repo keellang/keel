@@ -18,13 +18,39 @@ pub record ModuleSummary(
   ms_call_graph: Option[cap.CallGraph]
 )
 
-const MAGIC: Bytes = b"KSIG2"
+const MAGIC: Bytes = b"KSIG3"
 const DIGEST_LEN: Int = 32
 const MAX_STR: Int = 16_777_216
 const MAX_LIST: Int = 262_144
 const MAX_DEPTH: Int = 128
 
 fn nibble(b: Int) -> Int / {} = if b <= 57 { b - 48 } else { b - 87 }
+fn hex_byte(n: Int) -> Int / {} = if n < 10 { n + 48 } else { n + 87 }
+
+fn hex_encode(data: Bytes) -> String / {} {
+  let raw = Bytes.build { out =>
+    let mut i = 0
+    while i < data.len {
+      let v = data[i]
+      out.push_byte(hex_byte((v >>> 4) & 15))
+      out.push_byte(hex_byte(v & 15))
+      i = i + 1
+    }
+  }
+  match raw.to_string() { .Ok(s) => s, .Err(_) => "" }
+}
+
+fn hex_decode(hex: String) -> Result[Bytes, String] / {} {
+  let b = hex.bytes()
+  if (b.len & 1) != 0 { return .Err("odd hex length") }
+  .Ok(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      out.push_byte((nibble(b[i]) << 4) | nibble(b[i + 1]))
+      i = i + 2
+    }
+  })
+}
 
 fn digest32(data: Bytes) -> Bytes / {} {
   let hex = blake256.hash_bytes(data).bytes()
@@ -407,7 +433,9 @@ fn put_call_graph(out: scoped mut Bytes, cg: cap.CallGraph) -> Result[Unit, Stri
   put_list(out, wkeys, (o, p) => {
     put_str(o, p.0)?
     put_list(o, p.1, (o2, kp) => { put_key(o2, kp.0)?; put_req(o2, kp.1) })
-  })
+  })?
+  put_list(out, cg.cg_erased.snapshot(), (o, p) => { put_str(o, p.0)?; put_span(o, p.1) })?
+  put_list(out, cg.cg_consts.snapshot(), (o, c) => { put_str(o, c.0)?; put_str(o, c.1)?; put_span(o, c.2) })
 }
 
 pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, String] / Mut {
@@ -876,6 +904,14 @@ fn get_call_graph(r: Reader) -> Result[cap.CallGraph, String] / Mut {
     .Ok((k, xs))
   })?
   wkeys.for_each(p => ignore(cg.cg_fn_wkeys.insert(p.0, p.1)))
+  let erased = get_list(r, rd => { let k = get_str(rd)?; .Ok((k, get_span(rd)?)) })?
+  erased.for_each(p => cg.cg_erased.push(p))
+  let consts = get_list(r, rd => {
+    let k = get_str(rd)?
+    let n = get_str(rd)?
+    .Ok((k, n, get_span(rd)?))
+  })?
+  consts.for_each(c => cg.cg_consts.push(c))
   .Ok(cg)
 }
 
@@ -896,4 +932,117 @@ pub fn decode(expected_key: String, raw: Bytes) -> Result[ModuleSummary, String]
   let cg: Option[cap.CallGraph] = if get_bool(r)? { .Some(get_call_graph(r)?) } else { .None }
   if r.pos != r.limit { return .Err("KSIG2 trailing bytes") }
   .Ok(ModuleSummary(ps, isig, has_wit, cap_decls, cg))
+}
+
+pub record MacroEnvEntry(
+  mee_mod_sym: String,
+  mee_def_sym: String,
+  mee_aliases: List[(String, String)]
+)
+
+pub fn strip_pub_sig_macro_env(ps: s.PubSig) -> s.PubSig / {} {
+  let clean_priv = List[String].build { out =>
+    ps.ps_private_names.for_each(n => {
+      let b = n.bytes()
+      if !(b.len >= 9 && b[0..<9] == b"$mac_env:") { out.push(n) }
+    })
+  }
+  let clean_subs = ps.ps_submodules.map(sub => (sub.0, strip_pub_sig_macro_env(sub.1)))
+  ps.copy(ps_private_names = clean_priv, ps_submodules = clean_subs)
+}
+
+pub fn strip_internal_sig_macro_meta(isig: s.InternalSig) -> s.InternalSig / {} {
+  let clean_cons = List[s.SigConstraint].build { out =>
+    isig.is_constraints.for_each(c => {
+      if c.sc_key != "$mac_meta" { out.push(c) }
+    })
+  }
+  isig.copy(is_constraints = clean_cons)
+}
+
+fn put_alias_pair(out: scoped mut Bytes, p: (String, String)) -> Result[Unit, String] / {} {
+  put_str(out, p.0)?
+  put_str(out, p.1)
+}
+
+fn put_macro_env_entry(out: scoped mut Bytes, e: MacroEnvEntry) -> Result[Unit, String] / {} {
+  put_str(out, e.mee_mod_sym)?
+  put_str(out, e.mee_def_sym)?
+  put_list(out, e.mee_aliases, put_alias_pair)
+}
+
+fn get_macro_env_entry(r: Reader) -> Result[MacroEnvEntry, String] / Mut {
+  let msym = get_str(r)?
+  let dsym = get_str(r)?
+  let aliases = get_list(r, rd => {
+    let a = get_str(rd)?
+    .Ok((a, get_str(rd)?))
+  })?
+  .Ok(MacroEnvEntry(msym, dsym, aliases))
+}
+
+pub fn encode_macro_pub_meta(entries: List[MacroEnvEntry], sigs: List[s.PubSig]) -> Result[String, String] / {} {
+  let mut err: Option[String] = .None
+  let raw = Bytes.build { out =>
+    match put_list(out, entries, put_macro_env_entry) {
+      .Err(e) => err = .Some(e),
+      .Ok(_) => match put_list(out, sigs, (o, ps) => put_pub_sig(o, strip_pub_sig_macro_env(ps), 0)) {
+        .Err(e) => err = .Some(e),
+        .Ok(_) => unit
+      }
+    }
+  }
+  match err {
+    .Some(e) => .Err(e),
+    .None => {
+      let hex = hex_encode(raw)
+      if hex.byte_len() + 9 > MAX_STR {
+        .Err("macro environment metadata exceeds KSIG string limit (${MAX_STR} bytes)")
+      } else {
+        .Ok(hex)
+      }
+    }
+  }
+}
+
+pub fn decode_macro_pub_meta(hex: String) -> Result[(List[MacroEnvEntry], List[s.PubSig]), String] / Mut {
+  let raw = hex_decode(hex)?
+  let r = Reader(raw, 0, raw.len)
+  let entries = get_list(r, get_macro_env_entry)?
+  let sigs = get_list(r, rd => get_pub_sig(rd, 0))?
+  if r.pos != r.limit { return .Err("KSIG3 trailing bytes in $mac_env") }
+  .Ok((entries, sigs))
+}
+
+pub fn encode_internal_meta(erased: List[String], siblings: List[s.InternalSig]) -> Result[String, String] / {} {
+  let mut err: Option[String] = .None
+  let raw = Bytes.build { out =>
+    match put_list(out, erased, put_str) {
+      .Err(e) => err = .Some(e),
+      .Ok(_) => match put_list(out, siblings, (o, isig) => put_internal_sig(o, strip_internal_sig_macro_meta(isig))) {
+        .Err(e) => err = .Some(e),
+        .Ok(_) => unit
+      }
+    }
+  }
+  match err {
+    .Some(e) => .Err(e),
+    .None => {
+      let hex = hex_encode(raw)
+      if hex.byte_len() > MAX_STR {
+        .Err("internal macro metadata exceeds KSIG string limit (${MAX_STR} bytes)")
+      } else {
+        .Ok(hex)
+      }
+    }
+  }
+}
+
+pub fn decode_internal_meta(hex: String) -> Result[(List[String], List[s.InternalSig]), String] / Mut {
+  let raw = hex_decode(hex)?
+  let r = Reader(raw, 0, raw.len)
+  let erased = get_list(r, get_str)?
+  let sibs = get_list(r, get_internal_sig)?
+  if r.pos != r.limit { return .Err("KSIG3 trailing bytes in $mac_meta") }
+  .Ok((erased, sibs))
 }

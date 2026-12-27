@@ -411,15 +411,34 @@ fn promote_one_cell(f: ir.Func, cid: Int, elem_ty: ir.IrTy, def_lbl: Int, init_v
 fn is_simd_ty(t: ir.IrTy) -> Bool / {} =
   t == ir.IrTy.TU8x16 || t == ir.IrTy.TI32x4 || t == ir.IrTy.TI64x2 || t == ir.IrTy.TF64x2
 
+fn cell_writes_exact_ty(f: ir.Func, types: MutMap[Int, ir.IrTy], cid: Int, et: ir.IrTy) -> Bool / {} {
+  let mut exact = true
+  f.blocks.for_each(b => b.code.for_each(i => {
+    if i.dst == cid && i.args.len == 1 {
+      if !r.same_ty(need(types.get(i.args[0])), et) { exact = false }
+    } else if i.op == ir.Opcode.CellSet && i.args.len == 2 && i.args[0] == cid {
+      if !r.same_ty(need(types.get(i.args[1])), et) { exact = false }
+    }
+  }))
+  exact
+}
+
 pub fn promote_cells(f: ir.Func, filter: Option[MutSet[Int]]) -> (ir.Func, Int) / Mut {
   if has_recover_or_async(f) || func_has_tvars(f) { return (f, 0) }
   let unsolicited = match filter { .None => true, .Some(_) => false }
   if unsolicited && f.blocks.len > max_unsolicited_promote_blocks { return (f, 0) }
+  let types = MutMap[Int, ir.IrTy].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(types.insert(p.0, p.1)))
+    b.code.for_each(i => ignore(types.insert(i.dst, i.ty)))
+  })
   let candidates = MutList[(Int, ir.IrTy, Int)].new()
   f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
     (.CellNew, .TCell(et)) if i.args.len == 1 && r.storable(et) && !is_simd_ty(et) => {
       let allowed = match filter { .None => true, .Some(s) => s.contains(i.dst) }
-      if allowed && !cell_escapes(f, i.dst) { candidates.push((i.dst, et, b.label)) }
+      if allowed && !cell_escapes(f, i.dst) && cell_writes_exact_ty(f, types, i.dst, et) {
+        candidates.push((i.dst, et, b.label))
+      }
     },
     _ => unit
   }))
@@ -794,6 +813,11 @@ fn try_splice_single_block(b: ir.Block, call_idx: Int, callee: ir.Func, binding:
   let last = cb.code[cb.code.len - 1]
   let ins = b.code[call_idx]
   if last.dst != rv || !r.same_ty(subst_bind(binding, last.ty), ins.ty) { return .None }
+  let mut pk0 = 0
+  while pk0 < cb.params.len {
+    if !r.same_ty(need(d.types.get(ins.args[pk0])), subst_bind(binding, cb.params[pk0].1)) { return .None }
+    pk0 = pk0 + 1
+  }
   let id_map = MutMap[Int, Int].new()
   let mut pk = 0
   while pk < cb.params.len { ignore(id_map.insert(cb.params[pk].0, ins.args[pk])); pk = pk + 1 }
@@ -812,16 +836,23 @@ fn try_splice_single_block(b: ir.Block, call_idx: Int, callee: ir.Func, binding:
 }
 
 fn splice_call(b: ir.Block, call_idx: Int, callee: ir.Func, binding: inst.Binding,
-    next_ssa: MutList[Int], next_lbl: MutList[Int]) -> (ir.Block, List[ir.Block], ir.Block) / Mut {
+    next_ssa: MutList[Int], next_lbl: MutList[Int], d: LocalFacts) -> (ir.Block, List[ir.Block], ir.Block) / Mut {
   let ins = b.code[call_idx]
   let cont_lbl = next_lbl[0]; next_lbl.set(0, cont_lbl + 1)
   let mut entry_targeted = false
   callee.blocks.for_each(cb => edges(cb.term).for_each(e => if e.label == callee.entry { entry_targeted = true }))
+  let mut exact_args = true
+  let mut pk0 = 0
+  while pk0 < callee.params.len {
+    if !r.same_ty(need(d.types.get(ins.args[pk0])), subst_bind(binding, callee.params[pk0])) { exact_args = false }
+    pk0 = pk0 + 1
+  }
+  let keep_entry_params = entry_targeted || !exact_args
   let lbl_map = MutMap[Int, Int].new()
   let id_map = MutMap[Int, Int].new()
   callee.blocks.for_each(cb => {
     let nl = next_lbl[0]; next_lbl.set(0, nl + 1); ignore(lbl_map.insert(cb.label, nl))
-    if !entry_targeted && cb.label == callee.entry {
+    if !keep_entry_params && cb.label == callee.entry {
       let mut pk = 0
       while pk < cb.params.len { ignore(id_map.insert(cb.params[pk].0, ins.args[pk])); pk = pk + 1 }
     } else {
@@ -833,7 +864,7 @@ fn splice_call(b: ir.Block, call_idx: Int, callee: ir.Func, binding: inst.Bindin
     ir.Edge(need(lm.get(e.label)), e.args.map(a => need(im.get(a))))
   let cloned = callee.blocks.map(cb => ir.Block(
     need(lbl_map.get(cb.label)),
-    if !entry_targeted && cb.label == callee.entry { [] } else { cb.params.map(p => (need(id_map.get(p.0)), subst_bind(binding, p.1))) },
+    if !keep_entry_params && cb.label == callee.entry { [] } else { cb.params.map(p => (need(id_map.get(p.0)), subst_bind(binding, p.1))) },
     cb.code.map(ci => ir.Instr(need(id_map.get(ci.dst)), subst_bind(binding, ci.ty), ci.op,
       ci.args.map(a => need(id_map.get(a))), ci.at)),
     match cb.term {
@@ -844,7 +875,7 @@ fn splice_call(b: ir.Block, call_idx: Int, callee: ir.Func, binding: inst.Bindin
       .Unreachable => .Unreachable,
       .TailSelf(_) => panic("unexpected TailSelf in inlined callee")
     }))
-  let entry_args: List[Int] = if !entry_targeted { [] } else { ins.args }
+  let entry_args: List[Int] = if !keep_entry_params { [] } else { ins.args }
   let prefix_blk = b.copy(code = b.code[0..<call_idx], term = .Goto(ir.Edge(need(lbl_map.get(callee.entry)), entry_args)))
   let cont_blk = ir.Block(cont_lbl, [(ins.dst, ins.ty)], b.code[(call_idx + 1)..<b.code.len], b.term)
   (prefix_blk, cloned, cont_blk)
@@ -904,7 +935,7 @@ fn inline_in_func(f: ir.Func, fn_map: MutMap[String, ir.Func], infos: MutMap[Str
                           match try_splice_single_block(cur_blk, idx, callee, binding, next_ssa, d) {
                             .Some(merged) => { cur_blk = merged; cur_instrs = cur_instrs + cinfo.instrs - 1 },
                             .None => {
-                              let (pref, cloned, cont) = splice_call(cur_blk, idx, callee, binding, next_ssa, next_lbl)
+                              let (pref, cloned, cont) = splice_call(cur_blk, idx, callee, binding, next_ssa, next_lbl, d)
                               out_blocks.push(pref); cloned.for_each(cb => out_blocks.push(cb))
                               cur_blk = cont; cur_instrs = cur_instrs + cinfo.instrs - 1; cur_blocks = cur_blocks + cinfo.blocks + 1
                             }

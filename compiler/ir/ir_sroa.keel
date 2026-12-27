@@ -102,12 +102,21 @@ fn dominates(dom: MutMap[Int, Int], a: Int, b: Int) -> Bool / {} = cfg.dominates
 
 // ---- Exhaustive escape predicates ----
 
-fn tuple_only_uses(f: ir.Func, tid: Int, arity: Int) -> Bool / {} {
+fn collect_types(f: ir.Func) -> MutMap[Int, ir.IrTy] / Mut {
+  let types = MutMap[Int, ir.IrTy].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(types.insert(p.0, p.1)))
+    b.code.for_each(i => ignore(types.insert(i.dst, i.ty)))
+  })
+  types
+}
+
+fn tuple_only_uses_exact(f: ir.Func, tid: Int, items: List[ir.IrTy]) -> Bool / {} {
   let mut ok = true
   f.blocks.for_each(b => {
     b.code.for_each(i => if r.has(i.args, tid) {
       match i.op {
-        .TupleGet(k) if i.args.len == 1 && i.args[0] == tid && k >= 0 && k < arity => unit,
+        .TupleGet(k) if i.args.len == 1 && i.args[0] == tid && k >= 0 && k < items.len && r.same_ty(items[k], i.ty) => unit,
         _ => { ok = false }
       }
     })
@@ -139,6 +148,25 @@ fn option_only_uses(f: ir.Func, oid: Int) -> Bool / {} {
   ok
 }
 
+fn option_only_uses_exact(f: ir.Func, oid: Int, elem_ty: ir.IrTy) -> Bool / {} {
+  let mut ok = true
+  f.blocks.for_each(b => {
+    b.code.for_each(i => if r.has(i.args, oid) {
+      match i.op {
+        .TagIs(t) if i.args.len == 1 && i.args[0] == oid && (t == "Some" || t == "None") => unit,
+        .Payload(0) if i.args.len == 1 && i.args[0] == oid && r.same_ty(elem_ty, i.ty) => unit,
+        _ => { ok = false }
+      }
+    })
+    inl.edges(b.term).for_each(e => if r.has(e.args, oid) { ok = false })
+    match b.term {
+      .Branch(c, _, _) if c == oid => ok = false, .SwitchTag(_, _, _) => unit,
+      .Return(v) if v == oid => ok = false, .TailSelf(xs) if r.has(xs, oid) => ok = false, _ => unit
+    }
+  })
+  ok
+}
+
 fn default_lit_for(t: ir.IrTy) -> Option[ir.Literal] / {} = match t {
   .TInt => .Some(.LInt(0)), .TFloat => .Some(.LFloat(0)), .TBool => .Some(.LBool(false)),
   .TUnit => .Some(.LUnit), .TRune => .Some(.LRune(0)), _ => .None
@@ -150,6 +178,7 @@ fn switch_option_edge(tag: String, cs: List[(String, ir.Edge)], fb: ir.Edge) -> 
 // ---- Pattern 1: Non-escaping Tuple block-param & TupleMake -> TupleGet SROA ----
 
 fn sroa_tuple_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
+  let types = collect_types(f)
   let defs = MutMap[Int, ir.Instr].new()
   let handlers = MutSet[Int].new()
   let incoming = MutMap[Int, List[List[Int]]].new()
@@ -177,12 +206,19 @@ fn sroa_tuple_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
           while pi < b.params.len && target_blk < 0 {
             let (pid, pty) = b.params[pi]
             match pty {
-              .TTuple(items) if items.len >= 2 && tuple_only_uses(f, pid, items.len) => {
+              .TTuple(items) if items.len >= 2 && tuple_only_uses_exact(f, pid, items) => {
                 let mut all_tm = true
                 let mut ei = 0
                 while ei < es.len {
                   match defs.get(es[ei][pi]) {
-                    .Some(di) if di.op == ir.Opcode.TupleMake && di.args.len == items.len => unit,
+                    .Some(di) if di.op == ir.Opcode.TupleMake && di.args.len == items.len => {
+                      let mut ki = 0
+                      while ki < items.len {
+                        if !r.same_ty(inl.need(types.get(di.args[ki])), items[ki]) { all_tm = false; break }
+                        ki = ki + 1
+                      }
+                      if !all_tm { break }
+                    },
                     _ => { all_tm = false; break }
                   }
                   ei = ei + 1
@@ -248,9 +284,18 @@ fn sroa_tuple_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
 }
 
 fn sroa_direct_tuples(f: ir.Func) -> (ir.Func, Int) / Mut {
+  let types = collect_types(f)
   let elim = MutMap[Int, List[Int]].new()
-  f.blocks.for_each(b => b.code.for_each(i => match i.op {
-    .TupleMake if i.args.len >= 2 && tuple_only_uses(f, i.dst, i.args.len) => ignore(elim.insert(i.dst, i.args)),
+  f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
+    (.TupleMake, .TTuple(items)) if i.args.len >= 2 && i.args.len == items.len && tuple_only_uses_exact(f, i.dst, items) => {
+      let mut exact = true
+      let mut k = 0
+      while k < items.len {
+        if !r.same_ty(inl.need(types.get(i.args[k])), items[k]) { exact = false; break }
+        k = k + 1
+      }
+      if exact { ignore(elim.insert(i.dst, i.args)) }
+    },
     _ => unit
   }))
   if elim.len == 0 { return (f, 0) }
@@ -273,6 +318,7 @@ fn sroa_direct_tuples(f: ir.Func) -> (ir.Func, Int) / Mut {
 // ---- Pattern 2: Non-escaping Option Variant & block-param SROA ----
 
 fn sroa_option_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
+  let types = collect_types(f)
   let defs = MutMap[Int, ir.Instr].new()
   let handlers = MutSet[Int].new()
   let incoming = MutMap[Int, List[List[Int]]].new()
@@ -301,14 +347,14 @@ fn sroa_option_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
           while pi < b.params.len && target_blk < 0 {
             let (pid, pty) = b.params[pi]
             match pty {
-              .TOption(et) if option_only_uses(f, pid) => {
+              .TOption(et) if option_only_uses_exact(f, pid, et) => {
                 let mut ok = true
                 let mut only_some = true
                 let mut ei = 0
                 while ei < es.len {
                   match defs.get(es[ei][pi]) {
                     .Some(di) => match di.op {
-                      .Variant("Option", "Some") if di.args.len == 1 => unit,
+                      .Variant("Option", "Some") if di.args.len == 1 && r.same_ty(inl.need(types.get(di.args[0])), et) => unit,
                       .Variant("Option", "None") if di.args.len == 0 => { only_some = false },
                       _ => { ok = false; break }
                     },
@@ -404,10 +450,12 @@ fn sroa_option_params(f: ir.Func) -> (ir.Func, Bool) / Mut {
 }
 
 fn sroa_direct_options(f: ir.Func) -> (ir.Func, Int) / Mut {
+  let types = collect_types(f)
   let elim_tag = MutMap[Int, String].new()
   let elim_val = MutMap[Int, Int].new()
   f.blocks.for_each(b => b.code.for_each(i => match (i.op, i.ty) {
-    (.Variant("Option", "Some"), .TOption(_)) if i.args.len == 1 && option_only_uses(f, i.dst) => {
+    (.Variant("Option", "Some"), .TOption(et)) if i.args.len == 1 &&
+      r.same_ty(inl.need(types.get(i.args[0])), et) && option_only_uses_exact(f, i.dst, et) => {
       ignore(elim_tag.insert(i.dst, "Some")); ignore(elim_val.insert(i.dst, i.args[0]))
     },
     (.Variant("Option", "None"), .TOption(_)) if i.args.len == 0 && option_only_uses(f, i.dst) =>
