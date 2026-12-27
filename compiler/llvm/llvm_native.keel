@@ -79,46 +79,216 @@ pub fn link_cli_args(s: LinkSpec) -> Result[List[String], String] / {} {
   })
 }
 
-pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO {
-  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
-  validate_link_spec(s)?
+fn is_obj_lib_path(s: String) -> Bool / {} {
+  let low = ascii(s, false)
+  has_ext(low, b".o") || has_ext(low, b".obj")
+}
+
+pub fn static_archive_link_objs(cli_links: LinkSpec, all_links: LinkSpec) -> Result[List[String], String] / IO {
+  validate_link_spec(cli_links)?
+  validate_link_spec(all_links)?
+  if cli_links.ls_dirs.len > 0 {
+    return .Err("--link-search is not supported with --emit-static; pass object files (.o/.obj) via --link-lib")
+  }
+  let mut ci = 0
+  while ci < cli_links.ls_libs.len {
+    let item = cli_links.ls_libs[ci]
+    if !is_obj_lib_path(item) {
+      return .Err("--emit-static only supports object files (.o/.obj) in --link-lib (got '${item}')")
+    }
+    ci = ci + 1
+  }
   let mut i = 0
-  let dir_hashes = List[(String, String)].build { out =>
-    while i < s.ls_libs.len {
-      let l = s.ls_libs[i]
-      if is_direct_lib_path(l) {
-        match io.read_file_bytes(l) {
-          .Ok(data) => out.push((l, blake256.hash_bytes(data))),
-          .Err(_) => out.push((l, "missing"))
-        }
-      } else {
-        let mut j = 0
-        let mut found = ""
-        while j < s.ls_dirs.len && found == "" {
-          let d = s.ls_dirs[j]
-          let cands = ["${d}/lib${l}.a", "${d}/${l}.lib", "${d}/lib${l}.so", "${d}/lib${l}.dylib", "${d}/${l}.dll"]
-          let mut k = 0
-          while k < cands.len && found == "" {
-            match io.read_file_bytes(cands[k]) {
-              .Ok(data) => found = "${cands[k]}:${blake256.hash_bytes(data)}",
-              .Err(_) => ()
-            }
-            k = k + 1
-          }
-          j = j + 1
-        }
-        out.push((l, found))
+  while i < all_links.ls_libs.len {
+    let item = all_links.ls_libs[i]
+    if is_obj_lib_path(item) && !is_file(item) {
+      return .Err("object file not found for --emit-static: ${item}")
+    }
+    i = i + 1
+  }
+  .Ok(List[String].build { out =>
+    all_links.ls_libs.for_each(item => {
+      if is_obj_lib_path(item) { out.push(item) }
+    })
+  })
+}
+
+pub const uncacheable_link_digest: String = "UNCACHEABLE"
+
+fn target_os_tag(os: TargetOs) -> String / {} = match os {
+  .OsDarwin => "darwin",
+  .OsLinux => "linux",
+  .OsWindowsMsvc => "windows-msvc",
+  .OsWindowsGnu => "windows-gnu"
+}
+
+fn link_search_candidates(os: TargetOs, d: String, l: String) -> List[String] / {} = match os {
+  .OsLinux => ["${d}/lib${l}.so", "${d}/lib${l}.a"],
+  .OsDarwin => ["${d}/lib${l}.dylib", "${d}/lib${l}.tbd", "${d}/lib${l}.a"],
+  .OsWindowsMsvc => ["${d}/${l}.lib"],
+  .OsWindowsGnu => [
+    "${d}/lib${l}.dll.a", "${d}/${l}.dll.a", "${d}/lib${l}.a",
+    "${d}/${l}.lib", "${d}/lib${l}.lib", "${d}/lib${l}.dll", "${d}/${l}.dll"
+  ]
+}
+
+fn split_env_dirs(raw: String, sep: Int, empty_is_dot: Bool) -> List[String] / {} {
+  let b = raw.bytes()
+  if b.len == 0 { return [] }
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= b.len {
+      if i == b.len || b[i] == sep {
+        if i > start { out.push(path_text(b[start..<i])) }
+        else if empty_is_dot { out.push(".") }
+        start = i + 1
       }
       i = i + 1
     }
   }
+}
+
+fn ambient_link_dirs(os: TargetOs) -> List[String] / IO = match os {
+  .OsWindowsMsvc => split_env_dirs(env("LIB"), 59, false),
+  .OsWindowsGnu => split_env_dirs(env("LIBRARY_PATH"), 59, false),
+  .OsLinux => split_env_dirs(env("LIBRARY_PATH"), 58, true),
+  .OsDarwin => split_env_dirs(env("LIBRARY_PATH"), 58, true)
+}
+
+fn magic4_be(data: Bytes) -> Int / {} =
+  (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]
+
+fn is_pe_binary(data: Bytes) -> Bool / {} {
+  if data.len < 64 || data[0] != 0x4d || data[1] != 0x5a { return false }
+  let pe = data[60] | (data[61] << 8) | (data[62] << 16) | (data[63] << 24)
+  pe >= 0 && pe + 4 <= data.len &&
+    data[pe] == 0x50 && data[pe + 1] == 0x45 && data[pe + 2] == 0 && data[pe + 3] == 0
+}
+
+fn is_coff_obj(data: Bytes) -> Bool / {} {
+  if data.len < 20 { return false }
+  let m16 = data[0] | (data[1] << 8)
+  if m16 == 0 && data[2] == 0xff && data[3] == 0xff { return true }
+  let valid_machine = m16 == 0x8664 || m16 == 0xaa64 || m16 == 0x014c || m16 == 0x01c4 || m16 == 0x01c0
+  if !valid_machine { return false }
+  let nsec = data[2] | (data[3] << 8)
+  let sym_off = data[8] | (data[9] << 8) | (data[10] << 16) | (data[11] << 24)
+  let opt_sz = data[16] | (data[17] << 8)
+  opt_sz == 0 && 20 + nsec * 40 <= data.len && (sym_off == 0 || (sym_off >= 20 && sym_off <= data.len))
+}
+
+fn is_macho_or_bitcode(data: Bytes) -> Bool / {} {
+  if data.len < 4 { return false }
+  let m = magic4_be(data)
+  m == 0xfeedface || m == 0xcefaedfe ||
+  m == 0xfeedfacf || m == 0xcffaedfe ||
+  m == 0xcafebabe || m == 0xbebafeca ||
+  m == 0xcafebabf || m == 0xbfbafeca ||
+  m == 0x4243c0de || m == 0xdec0170b
+}
+
+fn is_self_contained_binary_lib(os: TargetOs, path: String, data: Bytes) -> Bool / {} {
+  if data.len >= 8 && data[0..<8] == b"!<thin>\n" { return false }
+  if data.len >= 8 && data[0..<8] == b"!<arch>\n" { return true }
+  if data.len >= 4 && magic4_be(data) == 0x7f454c46 { return true }
+  if is_macho_or_bitcode(data) { return true }
+  let is_win = os == TargetOs.OsWindowsMsvc || os == TargetOs.OsWindowsGnu
+  if is_win && (is_pe_binary(data) || is_coff_obj(data)) { return true }
+  if os == TargetOs.OsDarwin && has_ext(ascii(path, false), b".tbd") &&
+     data.len >= 13 && data[0..<13] == b"--- !tapi-tbd" {
+    return true
+  }
+  false
+}
+
+fn is_external_ref_lib(os: TargetOs, path: String, data: Bytes) -> Bool / {} =
+  !is_self_contained_binary_lib(os, path, data)
+
+fn resolve_one_lib_digest(os: TargetOs, search_dirs: List[String], l: String) -> Option[String] / IO {
+  if is_direct_lib_path(l) {
+    return match io.read_file_bytes(l) {
+      .Ok(data) => if is_external_ref_lib(os, l, data) { .None } else { .Some("${l}:${blake256.hash_bytes(data)}") },
+      .Err(_) => .None
+    }
+  }
+  let mut j = 0
+  while j < search_dirs.len {
+    let cands = link_search_candidates(os, search_dirs[j], l)
+    let mut k = 0
+    while k < cands.len {
+      match io.read_file_bytes(cands[k]) {
+        .Ok(data) => {
+          if is_external_ref_lib(os, cands[k], data) { return .None }
+          return .Some("${cands[k]}:${blake256.hash_bytes(data)}")
+        },
+        .Err(_) => ()
+      }
+      k = k + 1
+    }
+    j = j + 1
+  }
+  .None
+}
+
+pub fn link_spec_digest_for_os(os: TargetOs, s: LinkSpec) -> Result[String, String] / IO {
+  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
+  validate_link_spec(s)?
+  let search_dirs: List[String] = if s.ls_libs.len == 0 { [] } else { join([s.ls_dirs, ambient_link_dirs(os)]) }
+  let resolved = List[Option[(String, String)]].build { out =>
+    let mut i = 0
+    while i < s.ls_libs.len {
+      let l = s.ls_libs[i]
+      match resolve_one_lib_digest(os, search_dirs, l) {
+        .Some(h) => out.push(.Some((l, h))),
+        .None => out.push(.None)
+      }
+      i = i + 1
+    }
+  }
+  let mut ri = 0
+  while ri < resolved.len {
+    match resolved[ri] {
+      .None => return .Ok(uncacheable_link_digest),
+      .Some(_) => ()
+    }
+    ri = ri + 1
+  }
   .Ok(blake256.hash_bytes(Bytes.build { buf =>
-    buf.push_string("link-v1")
+    buf.push_string("link-v3:${target_os_tag(os)}")
     buf.push_byte(0)
     s.ls_dirs.for_each(d => { buf.push_string("L:${d}"); buf.push_byte(0) })
-    dir_hashes.for_each(p => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) })
+    resolved.for_each(opt_p => match opt_p {
+      .Some(p) => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) },
+      .None => ()
+    })
   }))
 }
+
+pub fn link_spec_digest_for_clang(clang: Option[String], s: LinkSpec) -> Result[String, String] / IO {
+  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
+  let os: TargetOs = if !windows() {
+    if io.platform().0 == "macos" { .OsDarwin } else { .OsLinux }
+  } else {
+    let mut need_probe = false
+    let mut i = 0
+    while i < s.ls_libs.len && !need_probe {
+      if !is_direct_lib_path(s.ls_libs[i]) { need_probe = true }
+      i = i + 1
+    }
+    if !need_probe { .OsWindowsMsvc }
+    else {
+      match clang {
+        .Some(c) if c != "" => detect_target_os(c),
+        _ => match find_clang(.None) { .Ok(c) => detect_target_os(c), .Err(_) => .OsWindowsMsvc }
+      }
+    }
+  }
+  link_spec_digest_for_os(os, s)
+}
+
+pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO =
+  link_spec_digest_for_clang(.None, s)
 
 pub fn emit_ll_bytes(path: String, data: Bytes) -> Result[Unit, String] / IO =
   match io.write_file_bytes(path, data) {
@@ -1122,7 +1292,7 @@ pub fn link_ll_and_objs_with_links(clang: String, ll_path: String, obj_files: Li
                                    opt: String, debug: Bool, extra_flags: List[String],
                                    links: LinkSpec) -> Result[Unit, String] / IO {
   let largs = link_cli_args(links)?
-  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], largs, obj_files.map(file_arg),
+  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], obj_files.map(file_arg), largs,
                    ["-o", file_arg(output)], link_flags()])
   link(clang, args, "clang")
 }
@@ -1267,7 +1437,7 @@ fn compile_slice(b: Build, arch: ArchSpec, tag: String, output: String,
     .None => link(b.clang, join([[opt], debug_flags(b.debug), af, first, largs, rt, ["-o", file_arg(output)], link_flags()]), "clang (${tag})"),
     .Some(lib) => match lib.kind {
       .LibShared => link_shared_objs_with_links(b.target_os, b.clang, objs, output, opt, b.debug, af, .Some(basename(b.output)), b.links),
-      .LibStatic => create_static_archive_atomic(b.target_os, output, objs)
+      .LibStatic => create_static_archive_atomic(b.target_os, output, join([objs, static_archive_link_objs(b.links, b.links)?]))
     }
   }
 }
@@ -1327,7 +1497,11 @@ pub fn emit_library_with_reuse_links(clang: Option[String], debug: Bool, opt_reu
                                      kind: LibKind, runtime_dir: String, output: String,
                                      manifest: exports.ExportManifest, links: LinkSpec,
                                      v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
-  ignore(link_cli_args(links)?)
+  if kind == LibKind.LibStatic {
+    ignore(static_archive_link_objs(links, links)?)
+  } else {
+    ignore(link_cli_args(links)?)
+  }
   let tool = find_clang(clang)?
   let os = detect_target_os(tool)
   validate_host_arch(os, arch)?

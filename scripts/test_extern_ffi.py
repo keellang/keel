@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -390,6 +391,46 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         assert p_out2 == "proj=42:2", f"project cache invalidation failed: {p_out2!r}"
         checks += 1
 
+        # Project --no-cache build places unit objects before user archives (GNU ld left-to-right link order).
+        proj_nc_exe = os.path.join(tmp, "ffi_proj_nocache" + EXE_EXT)
+        _run([keel, "build", "--project", proj, "--no-cache", "-o", proj_nc_exe], env=env)
+        p_out_nc = _run([proj_nc_exe], env=env).stdout.decode("utf-8").strip()
+        assert p_out_nc == "proj=42:2", f"project --no-cache build mismatch: {p_out_nc!r}"
+        checks += 1
+
+        # Target-specific linker selection cache invalidation:
+        # - On Linux/macOS: adding libffihelper.{so,dylib} beside unchanged libffihelper.a
+        #   must invalidate the cache because `-lffihelper` prefers the shared library.
+        # - On Windows MSVC: updating ffihelper.lib beside an unchanged decoy libffihelper.a
+        #   must invalidate the cache because `-lffihelper` selects ffihelper.lib.
+        triple = _run([clang, "-dumpmachine"]).stdout.decode("utf-8", "replace").strip().lower()
+        if not IS_WIN:
+            sh_ext = ".dylib" if sys.platform == "darwin" else ".so"
+            sh_path = os.path.join(p_native, f"libffihelper{sh_ext}")
+            sh_c = os.path.join(tmp, "ffi_helper_sh.c")
+            _write(sh_c, C_HELPER_TEMPLATE.replace("%VERSION%", "3"))
+            sh_flags = ["-dynamiclib", f"-Wl,-install_name,{sh_path}"] if sys.platform == "darwin" else ["-shared"]
+            _run([clang, "-std=c11", "-O2", "-fPIC", *sh_flags, sh_c, "-o", sh_path])
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            ld_env = dict(env)
+            if sys.platform != "darwin":
+                prev_ld = ld_env.get("LD_LIBRARY_PATH", "")
+                ld_env["LD_LIBRARY_PATH"] = f"{p_native}:{prev_ld}" if prev_ld else p_native
+            p_out3 = _run([proj_exe], env=ld_env).stdout.decode("utf-8").strip()
+            os.remove(sh_path)
+            assert p_out3 == "proj=42:3", f"adding shared lib beside unchanged archive did not invalidate cache: {p_out3!r}"
+            checks += 1
+        elif "msvc" in triple:
+            decoy_a = os.path.join(p_native, "libffihelper.a")
+            shutil.copy2(p_a, decoy_a)
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            _build_helper_archive(clang, ar, p_c, p_o, p_a, version=3)
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            p_out3 = _run([proj_exe], env=env).stdout.decode("utf-8").strip()
+            os.remove(decoy_a)
+            assert p_out3 == "proj=42:3", f"decoy libffihelper.a masked ffihelper.lib update on MSVC: {p_out3!r}"
+            checks += 1
+
         # keel test picks up [native] automatically.
         t_out = _run([keel, "test", "--project", proj, "--build-cache", cache_dir], env=env).stdout.decode("utf-8")
         assert "1 passed; 0 failed" in t_out, f"keel test failed:\n{t_out}"
@@ -401,6 +442,222 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         hdr_txt = open(hdr_out, "r", encoding="utf-8").read()
         assert "ffip_add_two" in hdr_txt and "ffi_add_i64" not in hdr_txt, f"unexpected header:\n{hdr_txt}"
         checks += 1
+
+        # --emit-static includes supplied .o/.obj via --link-lib and rejects unsupported link flags.
+        st_src = os.path.join(tmp, "static_ffi.keel")
+        _write(
+            st_src,
+            'extern "C" fn ffi_add_i64(a: Int, b: Int) -> Int / IO\n'
+            'pub fn call_ext_add(a: Int, b: Int) -> Int / IO = unsafe { ffi_add_i64(a, b) }\n',
+        )
+        st_a = os.path.join(tmp, "libstffi" + (".lib" if ("windows" in triple and "msvc" in triple) else ".a"))
+        st_h = os.path.join(tmp, "stffi.h")
+        _expect_fail(
+            keel,
+            ["--file", st_src, "--emit-static", st_a, "--runtime-dir", rt, "--link-lib", "ffihelper"],
+            "--emit-static only supports object files",
+            env=env,
+            label="static_reject_libname",
+        )
+        _expect_fail(
+            keel,
+            ["--file", st_src, "--emit-static", st_a, "--runtime-dir", rt, "--link-search", lib_dir],
+            "--link-search is not supported with --emit-static",
+            env=env,
+            label="static_reject_linksearch",
+        )
+        checks += 2
+
+        _run([
+            keel, "--file", st_src, "--emit-static", st_a, "--emit-header", st_h,
+            "--c-prefix", "stffi", "--runtime-dir", rt, "--link-lib", obj_path,
+        ], env=env)
+        host_c = os.path.join(tmp, "stffi_host.c")
+        _write(
+            host_c,
+            '#include <stdio.h>\n#include "stffi.h"\n'
+            'int main(void) {\n'
+            '  stffi_instance *inst = NULL;\n'
+            '  KeelCabiBytes err = { NULL, 0 };\n'
+            '  if (stffi_create(&inst, &err) != KEEL_CABI_OK) return 1;\n'
+            '  int64_t r = 0;\n'
+            '  int32_t rc = stffi_call_ext_add(inst, 17, 25, &r);\n'
+            '  stffi_destroy(inst);\n'
+            '  if (rc != KEEL_CABI_OK) return 2;\n'
+            '  printf("%lld\\n", (long long)r);\n'
+            '  return r == 42 ? 0 : 3;\n'
+            '}\n',
+        )
+        host_bin = os.path.join(tmp, "stffi_host" + EXE_EXT)
+        sys_libs = ["-lws2_32"] if IS_WIN else ["-lm", "-lpthread"]
+        _run([clang, "-std=c11", "-DSTFFI_STATIC", f"-I{tmp}", host_c, st_a, "-o", host_bin, *sys_libs], env=env)
+        st_out = _run([host_bin], env=env).stdout.decode("utf-8").strip()
+        assert st_out == "42", f"--emit-static with --link-lib helper.o failed: {st_out!r}"
+        checks += 1
+
+        # 9. Ambient LIBRARY_PATH / LIB cache invalidation (without explicit lib_dirs / --link-search),
+        #    using a relative directory name with verbatim leading/trailing spaces so whitespace trimming would miss.
+        amb_rel = "  amb_lib" if IS_WIN else "amb_lib "
+        amb_dir = os.path.join(tmp, amb_rel)
+        os.makedirs(amb_dir, exist_ok=True)
+        amb_c = os.path.join(amb_dir, "ffi_amb.c")
+        amb_o = os.path.join(amb_dir, "ffi_amb" + OBJ_EXT)
+        amb_a = os.path.join(amb_dir, _archive_name(clang, "ffiamb"))
+        _build_helper_archive(clang, ar, amb_c, amb_o, amb_a, version=10)
+        amb_proj = os.path.join(tmp, "amb_proj")
+        os.makedirs(os.path.join(amb_proj, "src"), exist_ok=True)
+        _write(
+            os.path.join(amb_proj, "keel.toml"),
+            '[package]\nname = "amb_proj"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n\n'
+            '[dependencies]\nstd = { builtin = "std" }\n\n'
+            '[native]\nlibs = ["ffiamb"]\n',
+        )
+        _write(
+            os.path.join(amb_proj, "src", "main.keel"),
+            'package amb_proj version "0.1.0"\nmodule main\n'
+            'extern "C" fn ffi_version() -> Int / IO\n'
+            'pub fn main(args: List[String]) -> Result[Unit, String] / IO {\n'
+            '  unsafe { io.println("amb=${ffi_version()}") }\n'
+            '}\n',
+        )
+        amb_stats = os.path.join(tmp, "amb_stats.json")
+        amb_env = dict(env)
+        amb_env["KEEL_BUILD_STATS_FILE"] = amb_stats
+        amb_env.setdefault("KEEL_RUNTIME_DIR", os.path.join(REPO, "runtime", "native"))
+        amb_env.setdefault("KEEL_STD_DIR", os.path.join(REPO, "std"))
+        if "windows" in triple and "msvc" in triple:
+            prev_lib = amb_env.get("LIB", "")
+            if prev_lib:
+                amb_env["LIB"] = f"{amb_rel};{prev_lib}"
+            else:
+                probe_c = os.path.join(tmp, "sdk_probe.c")
+                _write(probe_c, "int main(void){return 0;}\n")
+                pr = _run([clang, "-###", probe_c], env=env, check=False)
+                pr_err = pr.stderr.decode("utf-8", "replace")
+                sdk_lps = [m.group(1).replace("\\\\", "\\") for m in re.finditer(r'"-libpath:([^"]+)"', pr_err)]
+                amb_env["LIB"] = ";".join([amb_rel, *sdk_lps])
+        else:
+            sep = ";" if IS_WIN else ":"
+            prev_lp = amb_env.get("LIBRARY_PATH", "")
+            amb_env["LIBRARY_PATH"] = f"{amb_rel}{sep}{prev_lp}" if prev_lp else amb_rel
+        amb_exe = os.path.join(tmp, "amb_proj_bin" + EXE_EXT)
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
+        amb_out1 = _run([amb_exe], env=amb_env).stdout.decode("utf-8").strip()
+        assert amb_out1 == "amb=10", f"ambient v10 mismatch: {amb_out1!r}"
+        # Repeat unchanged build MUST hit binary cache (proving verbatim whitespace segment resolved to amb_a).
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
+        st_warm = json.loads(open(amb_stats, "r", encoding="utf-8").read())
+        assert st_warm["bin_hit"] is True, f"expected bin_hit=True on verbatim whitespace LIBRARY_PATH/LIB, got {st_warm}"
+        # Rebuild archive in-place inside unchanged LIBRARY_PATH/LIB directory -> cache MUST invalidate.
+        _build_helper_archive(clang, ar, amb_c, amb_o, amb_a, version=20)
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
+        st_inval = json.loads(open(amb_stats, "r", encoding="utf-8").read())
+        assert st_inval["bin_hit"] is False, f"expected bin_hit=False after archive update, got {st_inval}"
+        amb_out2 = _run([amb_exe], env=amb_env).stdout.decode("utf-8").strip()
+        assert amb_out2 == "amb=20", f"ambient LIBRARY_PATH/LIB cache invalidation failed: {amb_out2!r}"
+        checks += 3
+
+        # 10. GNU thin archive (!<thin>\n): rebuilding referenced .o without changing archive bytes MUST NOT serve stale binary.
+        thin_dir = os.path.join(tmp, "thin_lib")
+        os.makedirs(thin_dir, exist_ok=True)
+        thin_c = os.path.join(thin_dir, "ffi_thin.c")
+        thin_o = os.path.join(thin_dir, "ffi_thin" + OBJ_EXT)
+        thin_a = os.path.join(thin_dir, _archive_name(clang, "ffithin"))
+        _write(thin_c, C_HELPER_TEMPLATE.replace("%VERSION%", "101"))
+        _run([clang, "-std=c11", "-O2", "-c", thin_c, "-o", thin_o])
+        ar_thin = _run([ar, "rcsT", thin_a, thin_o], check=False)
+        if ar_thin.returncode == 0 and os.path.isfile(thin_a) and open(thin_a, "rb").read(8) == b"!<thin>\n":
+            probe_m = os.path.join(thin_dir, "thin_probe.c")
+            probe_exe = os.path.join(thin_dir, "thin_probe" + EXE_EXT)
+            _write(probe_m, "long long ffi_version(void); int main(void){return (int)ffi_version();}\n")
+            ld_thin = _run([clang, probe_m, thin_a, "-o", probe_exe], check=False)
+            if ld_thin.returncode == 0:
+                thin_proj = os.path.join(tmp, "thin_proj")
+                os.makedirs(os.path.join(thin_proj, "src"), exist_ok=True)
+                thin_dir_toml = thin_dir.replace("\\", "/")
+                _write(
+                    os.path.join(thin_proj, "keel.toml"),
+                    '[package]\nname = "thin_proj"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n\n'
+                    '[dependencies]\nstd = { builtin = "std" }\n\n'
+                    f'[native]\nlib_dirs = ["{thin_dir_toml}"]\nlibs = ["ffithin"]\n',
+                )
+                _write(
+                    os.path.join(thin_proj, "src", "main.keel"),
+                    'package thin_proj version "0.1.0"\nmodule main\n'
+                    'extern "C" fn ffi_version() -> Int / IO\n'
+                    'pub fn main(args: List[String]) -> Result[Unit, String] / IO {\n'
+                    '  unsafe { io.println("thin=${ffi_version()}") }\n'
+                    '}\n',
+                )
+                thin_exe = os.path.join(tmp, "thin_proj_bin" + EXE_EXT)
+                _run([keel, "build", "--project", thin_proj, "--build-cache", cache_dir, "-o", thin_exe], env=env)
+                thin_out1 = _run([thin_exe], env=env).stdout.decode("utf-8").strip()
+                assert thin_out1 == "thin=101", f"thin archive v101 mismatch: {thin_out1!r}"
+                thin_bytes_before = open(thin_a, "rb").read()
+                # Recompile ONLY thin_o in-place without touching thin_a at all!
+                _write(thin_c, C_HELPER_TEMPLATE.replace("%VERSION%", "202"))
+                _run([clang, "-std=c11", "-O2", "-c", thin_c, "-o", thin_o])
+                assert open(thin_a, "rb").read() == thin_bytes_before
+                _run([keel, "build", "--project", thin_proj, "--build-cache", cache_dir, "-o", thin_exe], env=env)
+                thin_out2 = _run([thin_exe], env=env).stdout.decode("utf-8").strip()
+                assert thin_out2 == "thin=202", f"thin archive member update served stale binary: {thin_out2!r}"
+                checks += 2
+
+        # 11. Suffix-independent binary magic check:
+        #     - Direct binary object (.o/.obj) hits cache when unchanged and invalidates when recompiled.
+        #     - Direct `/path/to/libffiscript.so.1` GNU ld linker script (`INPUT(...)`, non-.so/.a suffix)
+        #       is detected by non-binary magic and never serves a stale cached binary when target .a updates.
+        obj_proj = os.path.join(tmp, "obj_magic_proj")
+        os.makedirs(os.path.join(obj_proj, "src"), exist_ok=True)
+        _write(
+            os.path.join(obj_proj, "keel.toml"),
+            '[package]\nname = "obj_magic_proj"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n\n'
+            '[dependencies]\nstd = { builtin = "std" }\n',
+        )
+        _write(
+            os.path.join(obj_proj, "src", "main.keel"),
+            'package obj_magic_proj version "0.1.0"\nmodule main\n'
+            'extern "C" fn ffi_version() -> Int / IO\n'
+            'pub fn main(args: List[String]) -> Result[Unit, String] / IO {\n'
+            '  unsafe { io.println("obj=${ffi_version()}") }\n'
+            '}\n',
+        )
+        om_c = os.path.join(tmp, "ffi_om.c")
+        om_o = os.path.join(tmp, "ffi_om" + OBJ_EXT)
+        _write(om_c, C_HELPER_TEMPLATE.replace("%VERSION%", "301"))
+        _run([clang, "-std=c11", "-O2", "-c", om_c, "-o", om_o])
+        om_stats = os.path.join(tmp, "om_stats.json")
+        om_env = dict(env, KEEL_BUILD_STATS_FILE=om_stats)
+        om_exe = os.path.join(tmp, "om_bin" + EXE_EXT)
+        _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", om_o, "-o", om_exe], env=om_env)
+        assert _run([om_exe], env=env).stdout.decode("utf-8").strip() == "obj=301"
+        _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", om_o, "-o", om_exe], env=om_env)
+        assert json.loads(open(om_stats, "r", encoding="utf-8").read())["bin_hit"] is True
+        checks += 2
+
+        lds_dir = os.path.join(tmp, "lds_lib")
+        os.makedirs(lds_dir, exist_ok=True)
+        lds_c = os.path.join(lds_dir, "ffi_lds.c")
+        lds_o = os.path.join(lds_dir, "ffi_lds" + OBJ_EXT)
+        lds_a = os.path.join(lds_dir, _archive_name(clang, "ffilds_impl"))
+        _build_helper_archive(clang, ar, lds_c, lds_o, lds_a, version=301)
+        lds_so1 = os.path.join(lds_dir, "libffiscript.so.1")
+        lds_a_posix = lds_a.replace("\\", "/")
+        _write(lds_so1, f'INPUT("{lds_a_posix}")\n')
+        lds_probe_c = os.path.join(lds_dir, "lds_probe.c")
+        lds_probe_exe = os.path.join(lds_dir, "lds_probe" + EXE_EXT)
+        _write(lds_probe_c, "long long ffi_version(void); int main(void){return (int)ffi_version();}\n")
+        if _run([clang, lds_probe_c, lds_so1, "-o", lds_probe_exe], check=False).returncode == 0:
+            lds_exe = os.path.join(tmp, "lds_bin" + EXE_EXT)
+            _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", lds_so1, "-o", lds_exe], env=om_env)
+            assert _run([lds_exe], env=env).stdout.decode("utf-8").strip() == "obj=301"
+            lds_script_before = open(lds_so1, "rb").read()
+            _build_helper_archive(clang, ar, lds_c, lds_o, lds_a, version=402)
+            assert open(lds_so1, "rb").read() == lds_script_before
+            _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", lds_so1, "-o", lds_exe], env=om_env)
+            assert json.loads(open(om_stats, "r", encoding="utf-8").read())["bin_hit"] is False
+            assert _run([lds_exe], env=env).stdout.decode("utf-8").strip() == "obj=402"
+            checks += 2
 
         # Conflicting extern signatures across modules rejected by ir_validate.
         bad_proj = os.path.join(tmp, "bad_conflict_proj")

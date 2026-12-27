@@ -215,10 +215,74 @@ pub fn test_aegraph_z3_translation_validation() -> Result[Unit, String] / {IO, M
   .Ok(unit)
 }
 
+fn strip_cr(s: String) -> String / {} {
+  let b = s.bytes()
+  let out = Bytes.build { buf =>
+    let mut i = 0
+    while i < b.len {
+      if b[i] != 13 { buf.push_byte(b[i]) }
+      i = i + 1
+    }
+  }
+  match out.to_string() { .Ok(v) => v, .Err(e) => panic(e) }
+}
+
+fn count_bytes_sub(haystack: Bytes, needle: Bytes) -> Int / {} {
+  if needle.len == 0 { return 0 }
+  let mut hits = 0
+  let mut i = 0
+  while i + needle.len <= haystack.len {
+    if haystack[i..<(i + needle.len)] == needle {
+      hits = hits + 1
+      i = i + needle.len
+    } else {
+      i = i + 1
+    }
+  }
+  hits
+}
+
+fn find_bytes_sub(haystack: Bytes, needle: Bytes, from: Int) -> Int / {} {
+  if needle.len == 0 { return from }
+  let mut i = if from < 0 { 0 } else { from }
+  while i + needle.len <= haystack.len {
+    if haystack[i..<(i + needle.len)] == needle { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn enclosing_llvm_fn(ll_b: Bytes, marker_pos: Int) -> Bytes / {} {
+  let def_tok = b"\ndefine "
+  let mut start = 0
+  let mut i = 0
+  while i + def_tok.len <= marker_pos {
+    if ll_b[i..<(i + def_tok.len)] == def_tok { start = i + 1 }
+    i = i + 1
+  }
+  let end_tok = b"\n}\n"
+  let end_pos = find_bytes_sub(ll_b, end_tok, marker_pos)
+  let stop = if end_pos >= 0 { end_pos + end_tok.len } else { ll_b.len }
+  ll_b[start..<stop]
+}
+
+fn native_tmp_base() -> String / IO =
+  if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+
 pub fn test_aegraph_bbc_unbatched_push_byte_parity() -> Result[Unit, String] / {IO, Async, Mut} {
-  // Reproduces `01_scalar_hash::make_buffer`: e-graph deduplicates `literal 8()`
-  // between the second `push_byte` and `i = i + 8`, forcing byte 0 onto the
-  // unbatched inline `push_byte` path inside a `bbc` loop before bytes 1..7 batch.
+  // Reproduces `01_scalar_hash::make_buffer`: e-graph deduplicates escaping
+  // `literal 8()` between the second `push_byte` and `i = i + 8` while still
+  // fusing all 8 pushes into one `push_byte_batch count=8`.
   let src = [
     "fn make_buf(size: Int) -> Bytes / {} {",
     "  Bytes.build { b =>",
@@ -269,18 +333,7 @@ pub fn test_aegraph_bbc_unbatched_push_byte_parity() -> Result[Unit, String] / {
     return .Err("expected 8-byte push_byte_batch fusion under --opt-egraph")
   }
 
-  let base_dir = if io.platform().0 == "windows" {
-    match io.get_env("TEMP") {
-      .Ok(.Some(t)) if t != "" => t,
-      _ => "."
-    }
-  } else {
-    match io.get_env("TMPDIR") {
-      .Ok(.Some(t)) if t != "" => t,
-      _ => "/tmp"
-    }
-  }
-  let dir = path.join(base_dir, "aegraph_bbc_${io.monotonic_ns()}")
+  let dir = path.join(native_tmp_base(), "aegraph_bbc_${io.monotonic_ns()}")
   io.create_dir(dir)?
   let rt_cache = path.join(dir, "rt_cache")
   io.create_dir(rt_cache)?
@@ -302,19 +355,113 @@ pub fn test_aegraph_bbc_unbatched_push_byte_parity() -> Result[Unit, String] / {
   }
   let (rc_base, out_base_b, _) = lc.run_executable_args(exe_base, [], .None, [])?
   let (rc_eg, out_eg_b, _) = lc.run_executable_args(exe_eg, [], .None, [])?
-  let out_base = out_base_b.to_string()?
-  let out_eg = out_eg_b.to_string()?
-  let want = "value: ${ev_raw}"
-  let mut matched = false
-  let ob = out_base.bytes()
-  let wb = want.bytes()
-  let mut si = 0
-  while si + wb.len <= ob.len {
-    if ob[si..<(si + wb.len)] == wb { matched = true }
-    si = si + 1
+  let out_base = strip_cr(out_base_b.to_string()?)
+  let out_eg = strip_cr(out_eg_b.to_string()?)
+  let want = "value: ${ev_raw}\ntrace: []\n"
+  if rc_base != 0 || rc_eg != 0 || out_base != want || out_eg != want {
+    return .Err("native parity mismatch: want=${want} base_rc=${rc_base} eg_rc=${rc_eg} base=${out_base} egraph=${out_eg}")
   }
-  if rc_base != 0 || rc_eg != 0 || out_base != out_eg || !matched {
-    return .Err("native parity mismatch: eval=${ev_raw} base_rc=${rc_base} eg_rc=${rc_eg} base=${out_base} egraph=${out_eg}")
+  .Ok(unit)
+}
+
+pub fn test_aegraph_bbc_mixed_scalar_and_batched_push_byte() -> Result[Unit, String] / {IO, Async, Mut} {
+  // Forces push 0 onto the unbatched inline `push_byte` path inside a `bbc`
+  // loop via an escaping non-literal `next_s` (carried on the loop backedge),
+  // exercising `emit_bbc_reload` at `llvm_emit_unbox.keel:1684` across multiple
+  // ByteBuilder capacity reallocations before pushes 1..4 fuse as `count=4`.
+  let src = [
+    "fn make_mixed_buf(rounds: Int) -> Bytes / {} {",
+    "  Bytes.build { b =>",
+    "    let mut s = 0x123456789abcdef0",
+    "    let mut i = 0",
+    "    while i < rounds {",
+    "      b.push_byte(s & 255)",
+    "      let next_s = s.wrapping_add(-7046029254386353131) ^ i.wrapping_mul(131)",
+    "      b.push_byte(next_s & 255)",
+    "      b.push_byte((next_s >>> 8) & 255)",
+    "      b.push_byte((next_s >>> 16) & 255)",
+    "      b.push_byte((next_s >>> 24) & 255)",
+    "      s = next_s",
+    "      i = i + 1",
+    "    }",
+    "  }",
+    "}",
+    "fn hex_nibble(n: Int) -> Int / {} = if n < 10 { 48 + n } else { 87 + n }",
+    "fn to_hex(buf: Bytes) -> String / {} {",
+    "  let raw = Bytes.build { out =>",
+    "    let mut i = 0",
+    "    while i < buf.len {",
+    "      let v = buf.byte_at(i)",
+    "      out.push_byte(hex_nibble((v >>> 4) & 15))",
+    "      out.push_byte(hex_nibble(v & 15))",
+    "      i = i + 1",
+    "    }",
+    "  }",
+    "  match raw.to_string() { .Ok(s) => s, .Err(e) => panic(e) }",
+    "}",
+    "fn main() -> String / {} = to_hex(make_mixed_buf(200))"
+  ].join("\n")
+  let unopt = ir_source.lower("eg_bbc_mixed.keel", src)?
+  let (base_v, _) = optimized(ir_opt.default_config(), unopt)?
+  let (eg_v, _) = optimized(ir_opt.egraph_config(), unopt)?
+  let ev_unopt = await run(unopt)
+  let ev_base = await run(base_v)
+  let ev_eg = await run(eg_v)
+  if ev_unopt != ev_base || ev_base != ev_eg {
+    return .Err("mixed bbc eval parity mismatch: unopt=${ev_unopt} base=${ev_base} egraph=${ev_eg}")
+  }
+  let eg_ll = lemit.emit_program_with_reuse(labi.native64(), eg_v, false)
+  let ll_b = eg_ll.bytes()
+  let batch_global = find_bytes_sub(ll_b, b"; keel.push_byte_batch count=4", 0)
+  if batch_global < 0 {
+    return .Err("expected 4-byte push_byte_batch after unbatched push_byte in make_mixed_buf")
+  }
+  let fn_b = enclosing_llvm_fn(ll_b, batch_global)
+  if count_bytes_sub(fn_b, b"%bbc.bf.") == 0 {
+    return .Err("expected BbLoopCache (%bbc.bf.) inside make_mixed_buf builder body")
+  }
+  let pos_scalar = find_bytes_sub(fn_b, b"; keel.inline_byte_builder_push_byte", 0)
+  let pos_batch = find_bytes_sub(fn_b, b"; keel.push_byte_batch count=4", 0)
+  if pos_scalar < 0 || pos_batch <= pos_scalar {
+    return .Err("expected inline scalar push_byte before push_byte_batch count=4 in target function")
+  }
+  let mid_reloads = count_bytes_sub(fn_b[pos_scalar..<pos_batch], b" = load i64, ptr %bbcr.tp.")
+  let total_reloads = count_bytes_sub(fn_b, b" = load i64, ptr %bbcr.tp.")
+  if mid_reloads != 1 || total_reloads < 3 {
+    return .Err("expected distinct unbatched reload between scalar push_byte and batch (mid=${mid_reloads}, total=${total_reloads})")
+  }
+
+  let dir = path.join(native_tmp_base(), "aegraph_bbc_mixed_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  let rt_cache = path.join(dir, "rt_cache")
+  io.create_dir(rt_cache)?
+  defer { bc.remove_tree(dir) }
+  let policy = bc.Policy.CacheReadWrite(rt_cache)
+  let rt_dir = lc.default_runtime_dir()?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe_base = path.join(dir, "base_mixed${suffix}")
+  let exe_eg = path.join(dir, "egraph_mixed${suffix}")
+  ignore(ibuild.build_single_file_native_with_reuse(
+    policy, false, .None, .Some("-O2"), false, false, .ArchHost, rt_dir, exe_base, base_v
+  )?)
+  ignore(ibuild.build_single_file_native_with_reuse(
+    policy, false, .None, .Some("-O2"), false, false, .ArchHost, rt_dir, exe_eg, eg_v
+  )?)
+  let ev_raw = match (await ir_eval.eval_program(unopt)).result {
+    .Ok(x) => ev.show_value(x),
+    .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  // 200 rounds * 5 bytes = 1,000 bytes -> 2,000 hex chars + 2 surrounding quotes = 2,002 bytes.
+  if ev_raw.byte_len() != 2002 {
+    return .Err("expected 2002-byte quoted hex buffer representation, got len=${ev_raw.byte_len()}")
+  }
+  let (rc_base, out_base_b, _) = lc.run_executable_args(exe_base, [], .None, [])?
+  let (rc_eg, out_eg_b, _) = lc.run_executable_args(exe_eg, [], .None, [])?
+  let out_base = strip_cr(out_base_b.to_string()?)
+  let out_eg = strip_cr(out_eg_b.to_string()?)
+  let want = "value: ${ev_raw}\ntrace: []\n"
+  if rc_base != 0 || rc_eg != 0 || out_base != want || out_eg != want {
+    return .Err("mixed bbc native buffer mismatch: base_rc=${rc_base} eg_rc=${rc_eg}")
   }
   .Ok(unit)
 }
