@@ -280,36 +280,16 @@ fn preserve_template_word(tmpl: List[lexer.Token], idx: Int, top_delim: String) 
       nxt < tmpl.len && (is_sym(tmpl[nxt], ":") || has_ident_colon_at(tmpl, nxt)),
     "for" => {
       let prev_ok = prev >= 0 && (
-        is_lit_tok(tmpl[prev]) ||
-        is_sym(tmpl[prev], ")") || is_sym(tmpl[prev], "]") || is_sym(tmpl[prev], "}") || is_sym(tmpl[prev], "?") ||
+        is_sym(tmpl[prev], "]") ||
         (is_id(tmpl[prev]) && !RESERVED_WORDS.contains(tok_id(tmpl[prev])) &&
          tok_id(tmpl[prev]) != "mut" && tok_id(tmpl[prev]) != "scoped" &&
          tok_id(tmpl[prev]) != "for" && tok_id(tmpl[prev]) != "in")
       )
       let nxt_ok = nxt < tmpl.len && (
-        is_lit_tok(tmpl[nxt]) || is_kw(tmpl[nxt], "fn") ||
-        is_sym(tmpl[nxt], "(") || is_sym(tmpl[nxt], ".") || is_sym(tmpl[nxt], "-") || is_sym(tmpl[nxt], "$") ||
+        is_kw(tmpl[nxt], "fn") || is_sym(tmpl[nxt], "(") || is_sym(tmpl[nxt], "$") ||
         (is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt])))
       )
       prev_ok && nxt_ok
-    },
-    "in" => {
-      let delim_ok = top_delim == "[" || top_delim == "{"
-      let prev_ok = prev >= 0 && (
-        is_lit_tok(tmpl[prev]) || is_sym(tmpl[prev], ")") ||
-        (is_id(tmpl[prev]) && !RESERVED_WORDS.contains(tok_id(tmpl[prev])) &&
-         tok_id(tmpl[prev]) != "for" && tok_id(tmpl[prev]) != "mut")
-      )
-      let nxt_ok = nxt < tmpl.len && (
-        is_lit_tok(tmpl[nxt]) ||
-        is_kw(tmpl[nxt], "if") || is_kw(tmpl[nxt], "match") ||
-        is_kw(tmpl[nxt], "unsafe") || is_kw(tmpl[nxt], "recover") || is_kw(tmpl[nxt], "loop") ||
-        is_sym(tmpl[nxt], "(") || is_sym(tmpl[nxt], "[") || is_sym(tmpl[nxt], "{") ||
-        is_sym(tmpl[nxt], ".") || is_sym(tmpl[nxt], "-") || is_sym(tmpl[nxt], "!") ||
-        is_sym(tmpl[nxt], "~") || is_sym(tmpl[nxt], "$") ||
-        (is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt])))
-      )
-      delim_ok && prev_ok && nxt_ok
     },
     "module" => prev >= 0 && (is_kw(tmpl[prev], "import") || is_str_tok(tmpl[prev])) && is_in_import_stmt(tmpl, idx),
     "package" => prev >= 0 && is_kw(tmpl[prev], "import"),
@@ -1390,6 +1370,31 @@ fn next_non_nl(tokens: List[lexer.Token], start: Int) -> Int / {} {
   i
 }
 
+fn for_clause_in_idx(tmpl: List[lexer.Token], idx: Int) -> Int / {} {
+  let prev = prev_non_nl(tmpl, idx - 1)
+  if prev >= 0 && (is_kw(tmpl[prev], "let") || is_kw(tmpl[prev], "mut") ||
+                   is_kw(tmpl[prev], "fn") || is_sym(tmpl[prev], ".")) { return -1 }
+  let mut k = idx + 1
+  if k >= tmpl.len { return -1 }
+  if is_sym(tmpl[k], "(") {
+    match find_matching(tmpl, k, "(", ")") { .Ok(c) => k = c + 1, .Err(_) => return -1 }
+  } else if is_lit_tok(tmpl[k]) {
+    k = k + 1
+  } else if (is_sym(tmpl[k], "-") && k + 1 < tmpl.len && is_lit_tok(tmpl[k + 1])) ||
+            (is_sym(tmpl[k], "$") && k + 1 < tmpl.len && is_id(tmpl[k + 1])) {
+    k = k + 2
+  } else {
+    if is_sym(tmpl[k], ".") { k = k + 1 }
+    if k >= tmpl.len || !is_id(tmpl[k]) || RESERVED_WORDS.contains(tok_id(tmpl[k])) { return -1 }
+    k = k + 1
+    while k + 1 < tmpl.len && is_sym(tmpl[k], ".") && is_id(tmpl[k + 1]) && !RESERVED_WORDS.contains(tok_id(tmpl[k + 1])) { k = k + 2 }
+    if k < tmpl.len && is_sym(tmpl[k], "(") {
+      match find_matching(tmpl, k, "(", ")") { .Ok(c) => k = c + 1, .Err(_) => return -1 }
+    }
+  }
+  if k < tmpl.len && is_kw(tmpl[k], "in") { k } else { -1 }
+}
+
 fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroDef,
                args: List[List[ETok]], hyg_id: Int, call_at: diag.Span,
                tmpl: List[lexer.Token], depth: Int, is_embedded: Bool,
@@ -1399,6 +1404,7 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
     let _ = List[String].build { delims =>
       let mut attr_depth = 0
       let mut raw_mac_until = -1
+      let mut for_in_idx = -1
       let mut i = 0
       while i < tmpl.len && no_err(err) {
         let t = tmpl[i]
@@ -1504,11 +1510,14 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
           match delims.get(top_idx) { .Some(d) => d, .None => "" }
         } else { "" }
         let stamped_at = stamp_template_span(t.at, def, hyg_id, call_at)
-        let keep_raw = attr_depth > 0 || i <= raw_mac_until
+        let for_hit = if attr_depth == 0 && i > for_in_idx && is_kw(t, "for") { for_clause_in_idx(tmpl, i) } else { -1 }
+        if for_hit >= 0 { for_in_idx = for_hit }
+        let keep_loop_kw = for_hit >= 0 || i == for_in_idx
+        let keep_raw = attr_depth > 0 || i <= raw_mac_until || keep_loop_kw
         let mut emb_parts: List[List[ETok]] = []
         let kind: lexer.TokKind = match t.kind {
           .Id(name) =>
-            if keep_raw || preserve_template_word(tmpl, i, cur_top_delim) { t.kind }
+            if keep_raw || (i > for_in_idx && preserve_template_word(tmpl, i, cur_top_delim)) { t.kind }
             else { .Id(tag_id(name, hyg_id)) },
           .Template(parts) => {
             let mut new_parts: List[lexer.StringPart] = []
