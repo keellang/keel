@@ -1,0 +1,439 @@
+import package keel_compiler module check.checker
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_text
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+import package keel_compiler module wasm.wasm_compile
+import package keel_compiler module wasm.wasm_runtime
+import package keel_compiler module llvm.llvm_abi
+import package keel_compiler module llvm.llvm_emit
+
+fn has_sub(haystack: String, needle: String) -> Bool / {} {
+  let hb = haystack.bytes()
+  let nb = needle.bytes()
+  if nb.len == 0 { return true }
+  let mut i = 0
+  while i + nb.len <= hb.len {
+    if hb[i..<(i + nb.len)] == nb { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn eval_and_wasm(name: String, src: String) -> Result[(String, List[String], String), String] / {IO, Mut, Async} {
+  let verified = match ir_source.lower(name, src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("lower failed for ${name}: ${e}")
+  }
+  let ir_dump = ir_text.dump_program(iv.program(verified))
+  let ev_res = await ir_eval.eval_program(verified)
+  let (ev_val, ev_trace) = match ev_res.result {
+    .Ok(val) => (ev.show_value(val), ev_res.trace_log),
+    .Err(f) => return .Err("eval trapped for ${name}: ${f.primary}")
+  }
+  let wasm_bytes = match wasm_compile.compile(verified) {
+    .Ok(b) => b,
+    .Err(e) => return .Err("wasm compile failed for ${name}: ${e}")
+  }
+  let (w_val, w_trace) = match wasm_runtime.run_bytes(wasm_bytes, .None, [], true) {
+    .RunOk(val, tr, _) => (val, tr),
+    .RunPanic(f, _, _) => return .Err("wasm_vm trapped for ${name}: ${f.primary}")
+  }
+  if ev_val != w_val {
+    return .Err("eval/wasm value mismatch for ${name}: eval=${ev_val}, wasm=${w_val}")
+  }
+  if ev_trace != w_trace {
+    return .Err("eval/wasm trace mismatch for ${name}")
+  }
+  .Ok((ev_val, ev_trace, ir_dump))
+}
+
+fn expect_panic_both(name: String, src: String, want_sub: String) -> Result[Unit, String] / {IO, Mut, Async} {
+  let verified = match ir_source.lower(name, src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("lower failed for ${name}: ${e}")
+  }
+  let ev_res = await ir_eval.eval_program(verified)
+  match ev_res.result {
+    .Ok(v) => return .Err("expected eval panic for ${name}, got ${ev.show_value(v)}"),
+    .Err(f) => if !has_sub(f.primary, want_sub) {
+      return .Err("unexpected eval panic for ${name}: ${f.primary} (wanted ${want_sub})")
+    }
+  }
+  let wasm_bytes = match wasm_compile.compile(verified) {
+    .Ok(b) => b,
+    .Err(e) => return .Err("wasm compile failed for ${name}: ${e}")
+  }
+  match wasm_runtime.run_bytes(wasm_bytes, .None, [], true) {
+    .RunOk(v, _, _) => .Err("expected wasm panic for ${name}, got ${v}"),
+    .RunPanic(f, _, _) => if !has_sub(f.primary, want_sub) {
+      .Err("unexpected wasm panic for ${name}: ${f.primary} (wanted ${want_sub})")
+    } else { .Ok(unit) }
+  }
+}
+
+fn expect_reject(name: String, src: String, code: String) -> Result[Unit, String] / {IO, Mut, Async} {
+  match ir_source.lower(name, src) {
+    .Ok(_) => .Err("expected ${code} for ${name}, but lowering succeeded"),
+    .Err(msg) => if !has_sub(msg, code) {
+      .Err("expected ${code} for ${name}, got: ${msg}")
+    } else { .Ok(unit) }
+  }
+}
+
+pub fn test_tier1_mockable_capability() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    effect Console {
+      fn read_line() -> String
+      fn print(msg: String) -> Unit
+    }
+
+    fn greet(c: scoped Console) -> String / {} {
+      let name = c.read_line()
+      c.print("hi \${name}")
+      ["a", "b"].for_each { item => c.print(item) }
+      name
+    }
+
+    fn greet_mut(c: scoped Console / Mut) -> String / Mut {
+      let s = c.read_line()
+      c.print(s)
+      s
+    }
+
+    fn emit_poly[e: Effect](c: scoped Console / e, msg: String) -> Unit / e =
+      c.print(msg)
+
+    const CTFE_MOCK: String = handle Console with {
+      fn read_line() => "ctfe",
+      fn print(msg) => unit
+    } { c =>
+      c.print("ignored")
+      c.read_line()
+    }
+
+    fn main() -> (String, List[String], String, List[String], String) / Mut {
+      let mut name_out = ""
+      let logs = List[String].build { out =>
+        name_out = handle Console with {
+          fn read_line() => "keel",
+          fn print(msg) => out.push(msg)
+        } { c =>
+          greet(c)
+        }
+      }
+      let mlogs = MutList[String].new()
+      let poly_res = handle Console with {
+        fn read_line() => "poly",
+        fn print(msg) => mlogs.push(msg)
+      } { c =>
+        let s = greet_mut(c)
+        emit_poly(c, "ep")
+        s
+      }
+      (name_out, logs, poly_res, mlogs.snapshot(), CTFE_MOCK)
+    }
+  """
+  let (val, _, ir_dump) = await eval_and_wasm("tier1_mock.keel", src)?
+  if has_sub(ir_dump, "eff.prompt") || has_sub(ir_dump, "eff.perform") {
+    return .Err("expected zero eff.prompt/eff.perform in Tier 1 IR")
+  }
+  let expected = "(\"keel\", [\"hi keel\", \"a\", \"b\"], \"poly\", [\"poly\", \"ep\"], \"ctfe\")"
+  if val != expected {
+    return .Err("tier1_mock mismatch: got ${val}, expected ${expected}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_tier1_tail_resumptive_ctl() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    effect Yield[T] {
+      fn yield(x: T) -> Unit
+    }
+
+    fn emit_values(y: scoped Yield[Int]) -> Unit / {} {
+      y.yield(10)
+      y.yield(-5)
+      y.yield(20)
+      y.yield(30)
+    }
+
+    fn main() -> List[Int] / {} {
+      List[Int].build { acc =>
+        handle Yield[Int] with {
+          ctl yield(x, k) => {
+            if x > 0 {
+              acc.push(x)
+              k(unit)
+            } else {
+              k(unit)
+            }
+          }
+        } { y =>
+          emit_values(y)
+        }
+      }
+    }
+  """
+  let (val, _, ir_dump) = await eval_and_wasm("tier1_tail_ctl.keel", src)?
+  if has_sub(ir_dump, "eff.prompt") || has_sub(ir_dump, "eff.perform") {
+    return .Err("expected tail-resumptive ctl fast path to avoid eff.prompt/eff.perform")
+  }
+  if val != "[10, 20, 30]" {
+    return .Err("tier1_tail_ctl mismatch: got ${val}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_tier2_abortive_cancel_and_tunneling() -> Result[Unit, String] / {IO, Mut, Async} {
+  let src = """
+    effect Cancel[E] {
+      fn cancel(err: E) -> Never
+    }
+
+    fn check_pos(c: scoped Cancel[String], n: Int) -> Int / IO {
+      defer { trace("check_defer") }
+      if n <= 0 { c.cancel("neg") }
+      n
+    }
+
+    fn nested_tunnel(c_outer: scoped Cancel[String]) -> Result[Int, String] / IO {
+      defer { trace("outer_defer") }
+      handle Cancel[String] with {
+        ctl cancel(err) => {
+          trace("inner_caught:\${err}")
+          .Err("inner:\${err}")
+        }
+      } { c_inner =>
+        defer { trace("inner_defer") }
+        let _ = recover { c_outer.cancel("tunnel") }
+        trace("unreachable")
+        .Ok(c_inner.cancel("never"))
+      }
+    }
+
+    fn main() -> (Result[Int, String], Result[Int, String], Bool) / IO {
+      let r1: Result[Int, String] = handle Cancel[String] with {
+        ctl cancel(err) => .Err(err)
+      } { c =>
+        .Ok(check_pos(c, -1))
+      }
+      let r2: Result[Int, String] = handle Cancel[String] with {
+        ctl cancel(err) => .Err("outer:\${err}")
+      } { c =>
+        nested_tunnel(c)
+      }
+      let user_panic_ok = match recover {
+        handle Cancel[String] with {
+          ctl cancel(err) => .Err(err)
+        } { _ => {
+          panic("ordinary")
+          .Ok(0)
+        }}
+      } {
+        .Err(f) => f.primary == "ordinary",
+        .Ok(_) => false
+      }
+      (r1, r2, user_panic_ok)
+    }
+  """
+  let (val, tr, ir_dump) = await eval_and_wasm("tier2_cancel.keel", src)?
+  if has_sub(ir_dump, "eff.prompt") || has_sub(ir_dump, "eff.perform") {
+    return .Err("expected Tier 2 abortive ctl to avoid eff.prompt/eff.perform")
+  }
+  let want_val = "(.Err(\"neg\"), .Err(\"outer:tunnel\"), true)"
+  if val != want_val {
+    return .Err("tier2_cancel value mismatch: got ${val}, want ${want_val}")
+  }
+  let want_tr = ["check_defer", "inner_defer", "outer_defer"]
+  if tr != want_tr {
+    return .Err("tier2_cancel trace mismatch: got ${tr.join(",")}, want ${want_tr.join(",")}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_tier3_resumable_control_eval_and_wasm() -> Result[Unit, String] / {IO, Mut, Async} {
+  let postorder_src = """
+    effect Yield[T] {
+      fn yield(x: T) -> Unit
+    }
+    fn emit_three(y: scoped Yield[Int]) -> Unit / {} {
+      [1, 2, 3].for_each { x => y.yield(x) }
+    }
+    fn main() -> List[Int] / {} {
+      List[Int].build { acc =>
+        handle Yield[Int] with {
+          ctl yield(x, k) => {
+            let r = k(unit)
+            acc.push(x)
+            r
+          }
+        } { y =>
+          emit_three(y)
+        }
+      }
+    }
+  """
+  let (post_val, _, post_ir) = await eval_and_wasm("tier3_postorder.keel", postorder_src)?
+  if !has_sub(post_ir, "eff.prompt") || !has_sub(post_ir, "eff.perform") {
+    return .Err("expected eff.prompt/eff.perform in Tier 3 IR")
+  }
+  if post_val != "[3, 2, 1]" {
+    return .Err("tier3 postorder mismatch: got ${post_val}")
+  }
+
+  let transform_src = """
+    effect Yield[T] {
+      fn yield(x: T) -> Unit
+    }
+    fn main() -> Int / {} {
+      handle Yield[Int] with {
+        ctl yield(x, k) => x + k(unit)
+      } { y =>
+        y.yield(10)
+        y.yield(20)
+        y.yield(30)
+        1
+      }
+    }
+  """
+  let (tr_val, _, _) = await eval_and_wasm("tier3_transform.keel", transform_src)?
+  if tr_val != "61" {
+    return .Err("tier3 transform mismatch: got ${tr_val}")
+  }
+
+  let drop_defer_src = """
+    effect Yield[T] {
+      fn yield(x: T) -> Unit
+    }
+    fn run_gen(y: scoped Yield[Int]) -> Int / IO {
+      defer { trace("gen_defer") }
+      y.yield(10)
+      y.yield(-1)
+      trace("unreachable")
+      999
+    }
+    fn main() -> Int / IO {
+      handle Yield[Int] with {
+        ctl yield(x, k) => {
+          if x < 0 {
+            trace("abort:\${x}")
+            -x
+          } else {
+            x + k(unit)
+          }
+        }
+      } { y =>
+        run_gen(y)
+      }
+    }
+  """
+  let (drop_val, drop_tr, _) = await eval_and_wasm("tier3_drop_defer.keel", drop_defer_src)?
+  if drop_val != "11" {
+    return .Err("tier3 drop_defer mismatch: got ${drop_val}, want 11")
+  }
+  if drop_tr != ["abort:-1", "gen_defer"] {
+    return .Err("tier3 drop_defer trace mismatch: got ${drop_tr.join(",")}")
+  }
+
+  let double_resume_src = """
+    effect Choose {
+      fn flip() -> Bool
+    }
+    fn main() -> Int / {} {
+      handle Choose with {
+        ctl flip(k) => k(true) + k(false)
+      } { c =>
+        if c.flip() { 10 } else { 20 }
+      }
+    }
+  """
+  await expect_panic_both("tier3_double_resume.keel", double_resume_src, "continuation already resumed")?
+  .Ok(unit)
+}
+
+pub fn test_lexical_effects_negative_matrix() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Contextual keywords remain usable as ordinary variable names.
+  let (ctx_val, _, _) = await eval_and_wasm("contextual_kw.keel",
+    "fn main() -> Int / {} {\n  let effect = 19\n  let handle = 23\n  effect + handle\n}\n")?
+  if ctx_val != "42" { return .Err("contextual keyword test returned ${ctx_val}") }
+
+  // Law 1: capability cannot escape via return or closure.
+  await expect_reject("neg_escape_ret.keel",
+    "effect E { fn op() -> Unit }\nfn f(c: scoped E) -> Int / {} { c }\n", "E_SCOPED")?
+  await expect_reject("neg_escape_lam.keel",
+    "effect E { fn op() -> Unit }\nfn main() -> fn() -> Unit / {} {\n  handle E with { fn op() => unit } { c => () => c.op() }\n}\n", "E_CAPTURE")?
+  await expect_reject("neg_escape_k.keel",
+    "effect E { fn op() -> Unit }\nfn main() -> Int / {} {\n  handle E with { ctl op(k) => { let f: fn() -> Int / {} = () => k(unit); f() } } { c => { c.op(); 1 } }\n}\n", "E_CAPTURE")?
+
+  // Law 3: capability cannot cross await; handler arm cannot perform Async.
+  await expect_reject("neg_scoped_async.keel",
+    "effect E { fn op() -> Unit }\nfn f(c: scoped E) -> Unit / {IO, Async} {\n  ignore(await net.sleep_ms(0))\n  c.op()\n}\n", "E_SCOPED_ASYNC")?
+  await expect_reject("neg_arm_async.keel",
+    "effect E { fn op() -> Unit }\nfn main() -> Unit / {IO, Async} {\n  handle E with { fn op() => { ignore(await net.sleep_ms(0)); unit } } { c => c.op() }\n}\n", "E_EFFECT")?
+
+  // Effect soundness: / Mut handler capability cannot be passed to pure parameter.
+  await expect_reject("neg_eff_leak.keel",
+    "effect Log { fn log(s: String) -> Unit }\nfn pure_use(l: scoped Log) -> Unit / {} = l.log(\"x\")\nfn main() -> Unit / Mut {\n  let m = MutList[String].new()\n  handle Log with { fn log(s) => m.push(s) } { l => pure_use(l) }\n}\n", "E_SCOPED")?
+  // Law 3: polymorphic effect row [e: Effect] may suspend, so holding `c` across it fails E_SCOPED_ASYNC.
+  await expect_reject("neg_poly_law3.keel",
+    "effect Console { fn read() -> String; fn print(s: String) -> Unit }\nfn bad[e: Effect](c: scoped Console / e) -> Unit / e {\n  let s = c.read()\n  c.print(s)\n}\n", "E_SCOPED_ASYNC")?
+
+  // Exhaustiveness, duplicates, unknown op, arity, non-effect handle, bare op read.
+  await expect_reject("neg_missing_arm.keel",
+    "effect E { fn a() -> Unit; fn b() -> Unit }\nfn main() -> Unit / {} = handle E with { fn a() => unit } { c => c.a() }\n", "E_EXHAUSTIVE")?
+  await expect_reject("neg_dup_arm.keel",
+    "effect E { fn a() -> Unit }\nfn main() -> Unit / {} = handle E with { fn a() => unit, fn a() => unit } { c => c.a() }\n", "E_DUPLICATE")?
+  await expect_reject("neg_unknown_arm.keel",
+    "effect E { fn a() -> Unit }\nfn main() -> Unit / {} = handle E with { fn a() => unit, fn z() => unit } { c => c.a() }\n", "E_FIELD")?
+  await expect_reject("neg_arm_arity.keel",
+    "effect E { fn a(x: Int) -> Int }\nfn main() -> Int / {} = handle E with { fn a() => 1 } { c => c.a(1) }\n", "E_ARITY")?
+  await expect_reject("neg_non_eff_handle.keel",
+    "record R(x: Int)\nfn main() -> Int / {} = handle R with { fn x() => 1 } { r => 1 }\n", "E_TYPE")?
+  await expect_reject("neg_scoped_int.keel",
+    "fn f(x: scoped Int) -> Unit / {} = unit\n", "E_SCOPED")?
+  await expect_reject("neg_bare_op.keel",
+    "effect E { fn a() -> Unit }\nfn main() -> Unit / {} { handle E with { fn a() => unit } { c => { let _ = c.a; unit } } }\n", "E_TYPE")?
+
+  .Ok(unit)
+}
+
+pub fn test_tier3_llvm_backend_rejects_cleanly() -> Result[Unit, String] / {IO, Mut, Async} {
+  let tier12_src = """
+    effect Console { fn read() -> Int }
+    effect Cancel[E] { fn cancel(e: E) -> Never }
+    fn main() -> Result[Int, String] / {} {
+      handle Cancel[String] with { ctl cancel(e) => .Err(e) } { c =>
+        let x = handle Console with { fn read() => 42 } { io_c => io_c.read() }
+        if x < 0 { c.cancel("bad") }
+        .Ok(x)
+      }
+    }
+  """
+  let v12 = match ir_source.lower("llvm_t12.keel", tier12_src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("tier12 lower failed: ${e}")
+  }
+  let ll = llvm_emit.emit_program(llvm_abi.native64(), v12)
+  if !has_sub(ll, "define") {
+    return .Err("expected valid LLVM IR output for Tier 1+2")
+  }
+
+  let tier3_src = """
+    effect Yield[T] { fn yield(x: T) -> Unit }
+    fn main() -> Int / {} {
+      handle Yield[Int] with { ctl yield(x, k) => x + k(unit) } { y => { y.yield(1); 2 } }
+    }
+  """
+  let v3 = match ir_source.lower("llvm_t3.keel", tier3_src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("tier3 lower failed: ${e}")
+  }
+  match recover { llvm_emit.emit_program(llvm_abi.native64(), v3) } {
+    .Ok(_) => .Err("expected LLVM backend to reject Tier 3 non-tail-resumptive handler"),
+    .Err(f) => if has_sub(f.primary, "non-tail-resumptive") { .Ok(unit) } else {
+      .Err("unexpected LLVM rejection message: ${f.primary}")
+    }
+  }
+}

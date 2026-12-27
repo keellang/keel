@@ -99,6 +99,9 @@ class Runtime {
     this.liveEnumHandles = [];
     this.cachedBytes = [];
     this.cachedMutLists = [];
+    this.hasEffOps = false;
+    this.inEffPrompt = 0;
+    this.nextEffTag = 1;
   }
 
   registerLiveEnumHandle(v) {
@@ -235,7 +238,7 @@ class Runtime {
       throw new Error("invalid Keel WASM metadata");
     }
     this.defaultEntry = typeof metadata.entry === "string" && metadata.entry.length > 0 ? metadata.entry : "main";
-    let hasIoOp = false, hasAsyncIoOp = false, hasParOp = false, hasFast = false;
+    let hasIoOp = false, hasAsyncIoOp = false, hasParOp = false, hasFast = false, hasEffOps = false;
     for (let fi = 0; fi < metadata.functions.length; fi++) {
       const mfn = metadata.functions[fi];
       if (mfn?.fast != null) hasFast = true;
@@ -245,9 +248,11 @@ class Runtime {
           if (op === "Io_op") hasIoOp = true;
           else if (op === "Async_io_op") hasAsyncIoOp = true;
           else if (op === "Par_map" || op === "Par_reduce") hasParOp = true;
+          else if (op === "Eff_prompt" || op === "Eff_perform") hasEffOps = true;
         }
       }
     }
+    this.hasEffOps = hasEffOps;
     const isNode = typeof process !== "undefined" && !!process.versions?.node;
     if (isNode && (hasIoOp || hasAsyncIoOp)) {
       this.fs = await import("node:fs").catch(() => null);
@@ -435,11 +440,11 @@ class Runtime {
       throw new Panic("stack overflow", at);
     }
     if (nargs !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + fn.name, "call", at);
-    if (!budget && fn.fastExec && this.maxDepth > 260 && depth < 256) {
+    if (!budget && !this.hasEffOps && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
     }
-    if (!budget && !fn.canSuspend) {
+    if (!budget && !this.hasEffOps && !fn.canSuspend) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null) return this.runSyncVM(depth, at, fn, args, nargs);
     }
@@ -625,17 +630,17 @@ class Runtime {
     const fn = this.functions.get(name);
     if (!fn) diagnostic("E_RUNTIME", "unknown function " + name, "call", at);
     if (args.length !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + name, "call", at);
-    if (!budget && fn.fastExec && this.maxDepth > 260 && depth < 256) {
+    if (!budget && !this.hasEffOps && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
     }
-    if (!budget && !fn.canSuspend) {
+    if (!budget && !this.hasEffOps && !fn.canSuspend) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null || this.syncDepth < 160) {
         return this.callSync(task, budget, depth, at, fn, args, args.length);
       }
     }
-    if (!budget) {
+    if (!budget && !this.hasEffOps) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null) {
         if (depth < 128 && (typeof process === "undefined" || !process.env || process.env.KEEL_WASM_NO_JIT !== "1")) {
@@ -731,7 +736,9 @@ class Runtime {
 
   *instruction(f, { op, imm, at, ty, discard }, args) {
     const [a, b, c] = args;
-    const call = (name, vs) => this.call(f.task, f.budget, f.depth + 1, at, name, vs);
+    const call = (name, vs) => this.inEffPrompt > 0
+      ? { __eff: "call", name, args: vs, depth: f.depth + 1, at }
+      : this.call(f.task, f.budget, f.depth + 1, at, name, vs);
     switch (op) {
       case "Literal": return literal(imm);
       case "Const_get":
@@ -803,7 +810,14 @@ class Runtime {
       case "Cell_set": a.value = b; return unit;
       case "Closure_make": return closure(imm, args);
       case "Call_direct": return yield call(imm, args);
-      case "Call_indirect": return yield call(a.name, a.captures.concat(args.slice(1)));
+      case "Call_indirect":
+        if (a && a.k === "cont") return yield { __eff: "resume", cont: a, arg: args[1], at };
+        return yield call(a.name, a.captures.concat(args.slice(1)));
+      case "Eff_prompt":
+        if (this.inEffPrompt > 0) return yield { __eff: "prompt", body: a, handlers: args.slice(1), at };
+        return this.runEffPrompt(f.task, f.budget, f.depth, at, a, args.slice(1));
+      case "Eff_perform":
+        return yield { __eff: "perform", tag: a, opIdx: imm, args: args.slice(1), at };
       case "Evidence_make": return { k: "evidence", name: imm, deps: args };
       case "Call_witness": {
         const name = a.name + "." + imm;
@@ -819,6 +833,10 @@ class Runtime {
       case "Defer_push": f.guards.push({ cleanup: a }); return unit;
       case "Defer_run": {
         const cb = f.guards.pop().cleanup;
+        if (this.inEffPrompt > 0) {
+          yield { __eff: "call", name: cb.name, args: cb.captures, depth: f.depth, at };
+          return unit;
+        }
         this.scheduler.noImplicitYield++;
         try {
           yield this.call(f.task, f.budget, f.depth, at, cb.name, cb.captures);
@@ -848,6 +866,289 @@ class Runtime {
       case "Par_map": return yield* this.execParMap(f, at, call, a, b);
       case "Par_reduce": return yield* this.execParReduce(f, at, call, a, b);
       default: return invalid(op);
+    }
+  }
+
+  runEffPrompt(task, budget, baseDepth, entryAt, bodyCb, initHandlers) {
+    const rt = this;
+    const makeWasmFrame = (name, args, depth, at, after) => {
+      if (depth > (budget ? 64 : rt.maxDepth)) {
+        if (budget) diagnostic("E_CTFE", "constant evaluation call depth budget exceeded", "initializer", at);
+        throw new Panic("stack overflow", at);
+      }
+      const fn = rt.functions.get(name);
+      if (!fn) diagnostic("E_RUNTIME", "unknown function " + name, "call", at);
+      if (args.length !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + name, "call", at);
+      const id = rt.nextId++;
+      const f = { fn, task, budget, depth, at, slots: [], pc: fn.entry, guards: [], pending: null, failure: null, result: undefined };
+      fn.params.forEach((slot, i) => { f.slots[slot] = args[i]; });
+      rt.frames[id] = f;
+      rt.frameCount++;
+      return { kind: "wasm", id, fn, f, after };
+    };
+    const popEffGuard = (fr, tag) => {
+      for (let i = fr.f.guards.length - 1; i >= 0; i--) {
+        if (fr.f.guards[i].effTag === tag) {
+          const hs = fr.f.guards[i].effHandlers;
+          fr.f.guards.splice(i, 1);
+          return hs;
+        }
+      }
+      invalid("missing lexical effect prompt guard");
+    };
+    const collectDropDefers = frames => {
+      const cbs = [];
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i].kind !== "wasm") continue;
+        const gs = frames[i].f.guards;
+        for (let j = gs.length - 1; j >= 0; j--) {
+          if (gs[j].cleanup) cbs.push(gs[j].cleanup);
+        }
+      }
+      return cbs;
+    };
+    const releaseFrame = fr => {
+      if (fr.kind === "wasm" && rt.frames[fr.id] !== undefined) {
+        rt.frames[fr.id] = undefined;
+        rt.frameCount--;
+      }
+    };
+    const mergeErr = (prev, err) => {
+      if (!prev) return err;
+      return new Panic(prev.message, prev.at, prev.suppressed.concat([[err.message, err.at]], err.suppressed));
+    };
+    const rootTag = rt.nextEffTag++;
+    const rootCaller = { kind: "root", f: { guards: [{ effTag: rootTag, effHandlers: initHandlers }] } };
+    const stack = [
+      rootCaller,
+      makeWasmFrame(bodyCb.name, bodyCb.captures.concat([BigInt(rootTag)]), baseDepth + 1, entryAt, { k: "promptExit", tag: rootTag, dst: -1 }),
+    ];
+    let pendingVal = undefined;
+    let pendingErr = null;
+    let hasResume = false;
+    rt.inEffPrompt++;
+    try {
+      for (;;) {
+        if (stack.length <= 1) {
+          if (pendingErr) throw pendingErr;
+          return pendingVal;
+        }
+        const top = stack[stack.length - 1];
+        let stepRes = null;
+        if (pendingErr) {
+          const err = pendingErr;
+          pendingErr = null;
+          if (top.kind === "wasm") {
+            let handled = false;
+            while (top.f.guards.length) {
+              const g = top.f.guards.pop();
+              if (g.handler) {
+                top.f.pc = g.handler[0];
+                top.f.slots[g.handler[1]] = err;
+                handled = true;
+                break;
+              }
+              if (g.cleanup) {
+                stack.push(makeWasmFrame(g.cleanup.name, g.cleanup.captures, top.f.depth, err.at, { k: "unwind", primary: err }));
+                handled = true;
+                break;
+              }
+            }
+            if (handled) continue;
+          } else if (top.kind === "gen") {
+            try {
+              const gs = top.gen.throw(err);
+              if (gs.done) {
+                stepRes = { kind: "ok", val: gs.value };
+              } else if (gs.value && gs.value.__eff) {
+                stepRes = { kind: "eff", desc: gs.value, dst: -1 };
+              } else if (gs.value && typeof gs.value.next === "function") {
+                stack.push({ kind: "gen", gen: gs.value, after: { k: "genNext" } });
+                continue;
+              } else {
+                stepRes = { kind: "ok", val: gs.value };
+              }
+            } catch (e) {
+              if (!(e instanceof Panic)) throw e;
+              stepRes = { kind: "err", err: e };
+            }
+          }
+          if (!stepRes) stepRes = { kind: "err", err };
+        } else if (top.kind === "wasm") {
+          if (hasResume && top.f.pending) {
+            const p = top.f.pending;
+            hasResume = false;
+            try {
+              const gs = p.iterator.next(pendingVal);
+              if (gs.done) {
+                top.f.pending = null;
+                top.f.slots[p.dst] = gs.value;
+              } else if (gs.value && gs.value.__eff) {
+                top.f.pending = { dst: p.dst, iterator: p.iterator };
+                stepRes = { kind: "eff", desc: gs.value, dst: p.dst };
+              } else if (gs.value && typeof gs.value.next === "function") {
+                top.f.pending = { dst: p.dst, iterator: p.iterator };
+                stack.push({ kind: "gen", gen: gs.value, after: { k: "genNext" } });
+                continue;
+              } else {
+                top.f.pending = { dst: p.dst, iterator: p.iterator };
+                pendingVal = gs.value;
+                hasResume = true;
+                continue;
+              }
+            } catch (e) {
+              top.f.pending = null;
+              if (!(e instanceof Panic)) throw e;
+              pendingErr = e;
+              continue;
+            }
+          } else if (hasResume) {
+            hasResume = false;
+          }
+          if (!stepRes) {
+            const status = top.fn.step(top.id);
+            if (status === DONE) {
+              stepRes = { kind: "ok", val: top.f.result };
+            } else if (status === SUSPENDED && top.f.pending) {
+              const { dst, iterator, step } = top.f.pending;
+              if (step.done) {
+                top.f.pending = null;
+                top.f.slots[dst] = step.value;
+                continue;
+              }
+              if (step.value && step.value.__eff) {
+                top.f.pending = { dst, iterator };
+                stepRes = { kind: "eff", desc: step.value, dst };
+              } else if (step.value && typeof step.value.next === "function") {
+                top.f.pending = { dst, iterator };
+                stack.push({ kind: "gen", gen: step.value, after: { k: "genNext" } });
+                continue;
+              } else {
+                top.f.pending = { dst, iterator };
+                pendingVal = step.value;
+                hasResume = true;
+                continue;
+              }
+            } else if (top.f.failure && (status === SUSPENDED || status === PANICKED)) {
+              const err = top.f.failure;
+              top.f.failure = null;
+              pendingErr = err;
+              continue;
+            } else {
+              throw new Error("Keel ABI: step status does not match frame state");
+            }
+          }
+        } else if (top.kind === "gen") {
+          try {
+            const gs = hasResume ? top.gen.next(pendingVal) : top.gen.next();
+            hasResume = false;
+            if (gs.done) {
+              stepRes = { kind: "ok", val: gs.value };
+            } else if (gs.value && gs.value.__eff) {
+              stepRes = { kind: "eff", desc: gs.value, dst: -1 };
+            } else if (gs.value && typeof gs.value.next === "function") {
+              stack.push({ kind: "gen", gen: gs.value, after: { k: "genNext" } });
+              continue;
+            } else {
+              pendingVal = gs.value;
+              hasResume = true;
+              continue;
+            }
+          } catch (e) {
+            hasResume = false;
+            if (!(e instanceof Panic)) throw e;
+            stepRes = { kind: "err", err: e };
+          }
+        }
+        if (stepRes.kind === "eff") {
+          const d = stepRes.desc;
+          if (d.__eff === "call") {
+            stack.push(makeWasmFrame(d.name, d.args, d.depth, d.at, { k: "store", dst: stepRes.dst }));
+          } else if (d.__eff === "prompt") {
+            const tag = rt.nextEffTag++;
+            top.f.guards.push({ effTag: tag, effHandlers: d.handlers });
+            stack.push(makeWasmFrame(d.body.name, d.body.captures.concat([BigInt(tag)]), top.f.depth + 1, d.at, { k: "promptExit", tag, dst: stepRes.dst }));
+          } else if (d.__eff === "resume") {
+            const c = d.cont;
+            if (c.used) {
+              pendingErr = new Panic("continuation already resumed", d.at);
+            } else if (c.frames.length === 0) {
+              pendingErr = new Panic("empty continuation", d.at);
+            } else {
+              c.used = true;
+              top.f.guards.push({ effTag: c.tag, effHandlers: c.handlers });
+              c.frames[0].after = { k: "contExit", tag: c.tag, dst: stepRes.dst };
+              for (let i = 0; i < c.frames.length; i++) stack.push(c.frames[i]);
+              pendingVal = d.arg;
+              hasResume = true;
+            }
+          } else if (d.__eff === "perform") {
+            let pIdx = -1;
+            for (let i = stack.length - 1; i >= 0; i--) {
+              const gs = stack[i].f?.guards;
+              if (!gs) continue;
+              for (let j = gs.length - 1; j >= 0; j--) {
+                if (gs[j].effTag === Number(d.tag)) { pIdx = i; break; }
+              }
+              if (pIdx >= 0) break;
+            }
+            if (pIdx < 0) {
+              pendingErr = new Panic("missing lexical effect handler", d.at);
+            } else {
+              const promptFr = stack[pIdx];
+              const handlers = popEffGuard(promptFr, Number(d.tag));
+              const origDst = stack[pIdx + 1].after?.dst ?? -1;
+              const captured = stack.splice(pIdx + 1);
+              const cont = { k: "cont", tag: Number(d.tag), handlers, frames: captured, used: false };
+              const hcb = handlers[d.opIdx];
+              const hDepth = promptFr.kind === "root" ? baseDepth + 1 : promptFr.f.depth + 1;
+              stack.push(makeWasmFrame(hcb.name, hcb.captures.concat(d.args, [cont]), hDepth, d.at, { k: "handlerExit", cont, dst: origDst }));
+            }
+          }
+          continue;
+        }
+        const done = stack.pop();
+        releaseFrame(done);
+        const after = done.after;
+        if (after.k === "unwind") {
+          pendingErr = stepRes.kind === "err" ? mergeErr(after.primary, stepRes.err) : after.primary;
+        } else if (after.k === "dropDefers") {
+          const nextErr = stepRes.kind === "err" ? mergeErr(after.err, stepRes.err) : after.err;
+          if (after.idx < after.cbs.length) {
+            const cb = after.cbs[after.idx];
+            const dDepth = stack[stack.length - 1].kind === "root" ? baseDepth : stack[stack.length - 1].f.depth;
+            stack.push(makeWasmFrame(cb.name, cb.captures, dDepth, entryAt, { k: "dropDefers", cbs: after.cbs, idx: after.idx + 1, err: nextErr, val: after.val, dst: after.dst }));
+          } else if (nextErr) {
+            pendingErr = nextErr;
+          } else {
+            pendingVal = after.val;
+            hasResume = true;
+          }
+        } else if (after.k === "handlerExit") {
+          if (!after.cont.used) {
+            after.cont.used = true;
+            const cbs = collectDropDefers(after.cont.frames);
+            for (const cf of after.cont.frames) releaseFrame(cf);
+            if (cbs.length > 0) {
+              const cb = cbs[0];
+              const dDepth = stack[stack.length - 1].kind === "root" ? baseDepth : stack[stack.length - 1].f.depth;
+              stack.push(makeWasmFrame(cb.name, cb.captures, dDepth, entryAt, { k: "dropDefers", cbs, idx: 1, err: stepRes.kind === "err" ? stepRes.err : null, val: stepRes.kind === "ok" ? stepRes.val : undefined, dst: after.dst }));
+              continue;
+            }
+          }
+          if (stepRes.kind === "err") pendingErr = stepRes.err;
+          else { pendingVal = stepRes.val; hasResume = true; }
+        } else {
+          if (after.k === "promptExit" || after.k === "contExit") {
+            popEffGuard(stack[stack.length - 1], after.tag);
+          }
+          if (stepRes.kind === "err") pendingErr = stepRes.err;
+          else { pendingVal = stepRes.val; hasResume = true; }
+        }
+      }
+    } finally {
+      rt.inEffPrompt--;
+      if (rt.frameCount === 0) { rt.frames.length = 0; rt.nextId = 1; }
     }
   }
 

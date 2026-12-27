@@ -1,0 +1,487 @@
+package keel_compiler version "1.4.0"
+module check.checker_eff
+
+import module support.diag
+import module support.symbol
+import module syntax.ast
+import module check.annotations as a
+import module check.types as t
+import module check.resolve
+import module check.conformance as c
+import module check.checker_ctx as x
+import module check.checker_call as call
+
+fn pat_binds(p: ast.Pattern, name: String) -> Bool / {} = match p.pat_node {
+  .PatWild => false,
+  .PatVar(n) => n == name,
+  .PatLit(_) => false,
+  .PatTuple(xs) => {
+    let mut i = 0
+    while i < xs.len { if pat_binds(xs[i], name) { return true }; i = i + 1 }
+    false
+  },
+  .PatCtor(_, _, xs) => {
+    let mut i = 0
+    while i < xs.len { if pat_binds(xs[i], name) { return true }; i = i + 1 }
+    false
+  }
+}
+
+fn params_bind(ps: List[(String, diag.Span)], name: String) -> Bool / {} {
+  let mut i = 0
+  while i < ps.len { if ps[i].0 == name { return true }; i = i + 1 }
+  false
+}
+
+fn uses_in_stmts(name: String, stmts: List[ast.Stmt]) -> Bool / {} {
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLet(_, pat, _, init, _) => {
+        if uses_var(name, init) { return true }
+        if pat_binds(pat, name) { return false }
+      },
+      .SLocalFn(f) => {
+        if f.fn_sig.sig_name == name { return false }
+        if uses_var(name, f.fn_body) { return true }
+      },
+      .SImport(_) => unit,
+      .SDefer(body, _) => if uses_var(name, body) { return true },
+      .SUse(n, rhs, _) => {
+        if uses_var(name, rhs) { return true }
+        if n == name { return false }
+      },
+      .SExpr(e) => if uses_var(name, e) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn uses_var(name: String, e: ast.Expr) -> Bool / {} = match e.node {
+  .ELit(_) => false,
+  .EContinue => false,
+  .EVar(n) => n == name,
+  .ETuple(xs) => any_uses(name, xs),
+  .ETemplate(xs) => any_uses(name, xs),
+  .EList(xs) => any_uses(name, xs),
+  .EShow(x) => uses_var(name, x),
+  .ETupleProj(x, _) => uses_var(name, x),
+  .EUnary(_, x) => uses_var(name, x),
+  .EAwait(x) => uses_var(name, x),
+  .ETry(x) => uses_var(name, x),
+  .EField(x, _) => uses_var(name, x),
+  .EUnsafe(x) => uses_var(name, x),
+  .ERecover(x) => uses_var(name, x),
+  .ELoop(x) => uses_var(name, x),
+  .EVariant(_, _, args) => match args { .Some(xs) => any_uses(name, xs), .None => false },
+  .EBinary(_, a, b) => uses_var(name, a) || uses_var(name, b),
+  .EAssign(a, b) => uses_var(name, a) || uses_var(name, b),
+  .EIndex(a, b) => uses_var(name, a) || uses_var(name, b),
+  .ECall(callee, _, args) => {
+    if uses_var(name, callee) { return true }
+    let mut i = 0
+    while i < args.len {
+      match args[i] { .ArgExpr(arg) => if uses_var(name, arg) { return true }, .ArgUsing(_, _, _) => unit }
+      i = i + 1
+    }
+    false
+  },
+  .ECopy(base, upds) => {
+    if uses_var(name, base) { return true }
+    let mut i = 0
+    while i < upds.len { if uses_var(name, upds[i].1) { return true }; i = i + 1 }
+    false
+  },
+  .ETrailing(tgt, ps, body) => uses_var(name, tgt) || (!params_bind(ps, name) && uses_in_stmts(name, body)),
+  .ELambda(ps, body) => !params_bind(ps, name) && uses_var(name, body),
+  .EBlock(stmts) => uses_in_stmts(name, stmts),
+  .EIf(c, yes, no) => uses_var(name, c) || uses_var(name, yes) || match no { .Some(x) => uses_var(name, x), .None => false },
+  .EWhile(c, body) => uses_var(name, c) || uses_var(name, body),
+  .EBreak(p) => match p { .Some(x) => uses_var(name, x), .None => false },
+  .EReturn(p) => match p { .Some(x) => uses_var(name, x), .None => false },
+  .EMatch(scrut, arms) => {
+    if uses_var(name, scrut) { return true }
+    let mut i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      let g = match arm.arm_guard { .Some(x) => uses_var(name, x), .None => false }
+      if g || (!pat_binds(arm.arm_pat, name) && uses_var(name, arm.arm_body)) { return true }
+      i = i + 1
+    }
+    false
+  },
+  .EHandle(_, arms, cap, _, body) => {
+    let mut i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      if !params_bind(arm.ha_params, name) && uses_var(name, arm.ha_body) { return true }
+      i = i + 1
+    }
+    cap != name && uses_var(name, body)
+  }
+}
+
+fn any_uses(name: String, xs: List[ast.Expr]) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len { if uses_var(name, xs[i]) { return true }; i = i + 1 }
+  false
+}
+
+// Conservative tail-resumptive check (Ma et al., OOPSLA 2024 §4.2):
+// returns (valid, called_on_every_path).
+fn tail_calls_only(k: String, e: ast.Expr) -> (Bool, Bool) / {} = match e.node {
+  .ECall(callee, targs, args) => match callee.node {
+    .EVar(n) if n == k && targs.len == 0 && args.len == 1 => match args[0] {
+      .ArgExpr(v) => (!uses_var(k, v), true),
+      .ArgUsing(_, _, _) => (false, false)
+    },
+    _ => (!uses_var(k, e), false)
+  },
+  .EBlock(stmts) => {
+    let mut i = 0
+    while i + 1 < stmts.len {
+      match stmts[i] {
+        .SLet(_, pat, _, init, _) => {
+          if uses_var(k, init) { return (false, false) }
+          if pat_binds(pat, k) { return (true, false) }
+        },
+        .SLocalFn(f) => {
+          if f.fn_sig.sig_name == k { return (true, false) }
+          if uses_var(k, f.fn_body) { return (false, false) }
+        },
+        .SImport(_) => unit,
+        .SDefer(body, _) => if uses_var(k, body) { return (false, false) },
+        .SUse(n, rhs, _) => {
+          if uses_var(k, rhs) { return (false, false) }
+          if n == k { return (true, false) }
+        },
+        .SExpr(x) => if uses_var(k, x) { return (false, false) }
+      }
+      i = i + 1
+    }
+    if stmts.len == 0 { return (true, false) }
+    match stmts[stmts.len - 1] {
+      .SExpr(x) => tail_calls_only(k, x),
+      .SLet(_, _, _, init, _) => (!uses_var(k, init), false),
+      .SDefer(body, _) => (!uses_var(k, body), false),
+      .SLocalFn(f) => (!uses_var(k, f.fn_body), false),
+      .SUse(_, rhs, _) => (!uses_var(k, rhs), false),
+      .SImport(_) => (true, false)
+    }
+  },
+  .EIf(cond, yes, .Some(no)) => {
+    if uses_var(k, cond) { return (false, false) }
+    let (v1, c1) = tail_calls_only(k, yes)
+    let (v2, c2) = tail_calls_only(k, no)
+    (v1 && v2, c1 && c2)
+  },
+  .EMatch(scrut, arms) => {
+    if uses_var(k, scrut) || arms.len == 0 { return (!uses_var(k, e), false) }
+    let mut all_called = true
+    let mut i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      let g_uses = match arm.arm_guard { .Some(g) => uses_var(k, g), .None => false }
+      if g_uses || pat_binds(arm.arm_pat, k) {
+        if g_uses { return (false, false) }
+        all_called = false
+      } else {
+        let (ok, called) = tail_calls_only(k, arm.arm_body)
+        if !ok { return (false, false) }
+        if !called { all_called = false }
+      }
+      i = i + 1
+    }
+    (true, all_called)
+  },
+  .EReturn(.Some(v)) => tail_calls_only(k, v),
+  _ => (!uses_var(k, e), false)
+}
+
+fn op_index(order: List[String], name: String) -> Int / {} {
+  let mut i = 0
+  while i < order.len {
+    if order[i] == name { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn subst_op_sig(tsub: Map[String, t.Ty], esub: Map[String, t.EffRow], fs: t.FnSig,
+                at: diag.Span) -> Result[(List[t.Ty], t.Ty), diag.Diag] / {} {
+  let mut err: Option[diag.Diag] = .None
+  let ps = List[t.Ty].build { out =>
+    let mut i = 0
+    while i < fs.fs_params.len {
+      match fs.fs_params[i] {
+        .FPVal(_, .PVal(ty), _) => out.push(t.subst_ty(tsub, esub, ty)),
+        _ => {
+          err = .Some(x.error("E_SCOPED", "effect operation parameters must be first-class values in this prototype", "op", at))
+          break
+        }
+      }
+      i = i + 1
+    }
+  }
+  match err { .Some(d) => return .Err(d), .None => unit }
+  let ret = match fs.fs_ret {
+    .Some(ty) => t.subst_ty(tsub, esub, ty),
+    .None => return .Err(x.error("E_TYPE", "effect operation requires an explicit return type", "op", at))
+  }
+  .Ok((ps, ret))
+}
+
+fn bind_params(env: x.Env, depth: Int, names: List[(String, diag.Span)], tys: List[t.Ty]) -> x.Env / {} {
+  let mut cur = env
+  let mut i = 0
+  while i < names.len {
+    cur = x.env_put(cur, names[i].0, x.Binding(.Val(tys[i], false), depth, names[i].1))
+    i = i + 1
+  }
+  cur
+}
+
+fn check_arm_body(ctx: x.Ctx, env: x.Env, body: ast.Expr, expected: Option[t.Ty],
+                  at: diag.Span) -> Result[(t.Ty, t.EffRow), diag.Diag] / Mut {
+  let eff = x.Cell(t.EffRow([]))
+  let sub = ctx.copy(env = env, depth = ctx.depth + 1,
+    scoped_bounds = x.concat([(ctx.depth + 1, ctx.epoch.value)], ctx.scoped_bounds),
+    in_loop = false, breaks = .None, track = .None, recovered = .None, sync = .None,
+    defers = x.Cell[List[diag.Span]]([]), saw = .None, epoch = x.Cell(ctx.epoch.value),
+    target = match expected { .Some(ty) => .Declared(ty), .None => .Inferring(x.Cell[t.Ty](.TNever), x.Cell[List[(t.Ty, diag.Span)]]([]), .None) },
+    eff = eff)
+  let ty = x.with_captures(ctx, body, tracked => x.value(sub.copy(logs = tracked.logs), body, expected))?
+  let row = t.normalize_effs(eff.value.items)
+  if t.eff_has_concrete_async(row) {
+    return .Err(x.error("E_EFFECT", "effect handler arm cannot perform Async", "arm", at))
+  }
+  ignore(ctx.notes.effects.insert(a.expr_key(body), row))
+  .Ok((ty, row))
+}
+
+pub fn check_handle(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty], at: diag.Span,
+    eff_ref: ast.IfaceRef, arms: List[ast.HandlerArm], cap_name: String, cap_at: diag.Span,
+    body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let eff_raw = eff_ref.ir_path.join(".")
+  let (eff_name, ed) = match ctx.cat.cat_effects.get(eff_raw) {
+    .Some(d) => (eff_raw, d),
+    .None => {
+      let mut found: Option[(String, t.EffectDecl)] = .None
+      if eff_ref.ir_path.len == 1 {
+        let entries = ctx.cat.cat_effects.entries()
+        let mut ei = 0
+        while ei < entries.len {
+          if entries[ei].1.ed_name == eff_ref.ir_path[0] {
+            found = .Some(entries[ei])
+            break
+          }
+          ei = ei + 1
+        }
+      }
+      match found {
+        .Some(pair) => pair,
+        .None => return .Err(x.error("E_TYPE", "'${eff_raw}' is not a declared effect", "handle", eff_ref.ir_at))
+      }
+    }
+  }
+  if eff_ref.ir_args.len != ed.ed_tparams.len {
+    return .Err(x.error("E_ARITY",
+      "effect '${eff_name}' expects ${ed.ed_tparams.len} type argument(s), got ${eff_ref.ir_args.len}",
+      "handle", eff_ref.ir_at))
+  }
+  let lower = x.lower(ctx)
+  let lowered_args = MutList[t.Ty].new()
+  let mut ai = 0
+  while ai < eff_ref.ir_args.len {
+    let ty = resolve.lower_ty(lower, eff_ref.ir_args[ai])?
+    x.bound(ctx, ast.typ_span(eff_ref.ir_args[ai]), ed.ed_tparams[ai].tp_bound, ty)?
+    lowered_args.push(ty)
+    ai = ai + 1
+  }
+  let eff_args = lowered_args.snapshot()
+  let tsub = Map[String, t.Ty].build { out =>
+    let mut i = 0
+    while i < ed.ed_tparams.len {
+      ignore(out.insert(ed.ed_tparams[i].tp_name, eff_args[i]))
+      i = i + 1
+    }
+  }
+  let empty_esub = x.empty[t.EffRow]()
+
+  // Validate arm uniqueness, names, arity, and classify into Tiers 1/2/3.
+  let seen = MutSet[String].new()
+  let arm_infos = MutList[a.EffArmInfo].new()
+  let mut is_prompt = false
+  let mut has_abort = false
+  let mut i = 0
+  while i < arms.len {
+    let arm = arms[i]
+    if !seen.insert(arm.ha_name) {
+      return .Err(x.error("E_DUPLICATE", "duplicate handler arm '${arm.ha_name}' for effect '${eff_name}'", "arm", arm.ha_name_at))
+    }
+    let idx = op_index(ed.ed_op_order, arm.ha_name)
+    if idx < 0 {
+      return .Err(x.error("E_FIELD", "unknown operation '${arm.ha_name}' on effect '${eff_name}'", "arm", arm.ha_name_at))
+    }
+    let op_sig = x.get(ed.ed_ops.get(arm.ha_name))
+    let (param_tys, ret_ty) = subst_op_sig(tsub, empty_esub, op_sig, arm.ha_name_at)?
+    if !arm.ha_is_ctl {
+      if arm.ha_params.len != param_tys.len {
+        return .Err(x.error("E_ARITY",
+          "fn arm '${arm.ha_name}' expects ${param_tys.len} parameter(s), got ${arm.ha_params.len}",
+          "arm", arm.ha_at))
+      }
+      arm_infos.push(a.EffArmInfo(arm.ha_name, idx, .ModeDirect, param_tys, ret_ty, .None))
+    } else if arm.ha_params.len == param_tys.len {
+      has_abort = true
+      arm_infos.push(a.EffArmInfo(arm.ha_name, idx, .ModeAbort, param_tys, ret_ty, .None))
+    } else if arm.ha_params.len == param_tys.len + 1 {
+      let k_pair = arm.ha_params[arm.ha_params.len - 1]
+      if !uses_var(k_pair.0, arm.ha_body) {
+        has_abort = true
+        arm_infos.push(a.EffArmInfo(arm.ha_name, idx, .ModeAbort, param_tys, ret_ty, .Some(k_pair)))
+      } else {
+        let (ok, called) = tail_calls_only(k_pair.0, arm.ha_body)
+        if ok && called {
+          arm_infos.push(a.EffArmInfo(arm.ha_name, idx, .ModeTailCtl, param_tys, ret_ty, .Some(k_pair)))
+        } else {
+          is_prompt = true
+          arm_infos.push(a.EffArmInfo(arm.ha_name, idx, .ModeControl, param_tys, ret_ty, .Some(k_pair)))
+        }
+      }
+    } else {
+      return .Err(x.error("E_ARITY",
+        "ctl arm '${arm.ha_name}' expects ${param_tys.len} or ${param_tys.len + 1} parameter(s), got ${arm.ha_params.len}",
+        "arm", arm.ha_at))
+    }
+    i = i + 1
+  }
+  let mut oi = 0
+  while oi < ed.ed_op_order.len {
+    let op_name = ed.ed_op_order[oi]
+    if !seen.contains(op_name) {
+      return .Err(x.error("E_EXHAUSTIVE", "missing handler arm for effect operation '${eff_name}.${op_name}'", "handle", at))
+    }
+    oi = oi + 1
+  }
+
+  let infos = arm_infos.snapshot()
+  let mut cap_effs = t.EffRow([])
+  let mut all_effs = t.EffRow([])
+
+  // Tier 1 arms (fn / TailCtl) run directly inside cap.op(...), so check them
+  // first to infer the capability's exact effect row before checking `body`.
+  i = 0
+  while i < arms.len {
+    let arm = arms[i]
+    let info = infos[i]
+    match info.eai_mode {
+      .ModeDirect => {
+        let env = bind_params(ctx.env, ctx.depth + 1, arm.ha_params, info.eai_param_tys)
+        let (_, row) = check_arm_body(ctx, env, arm.ha_body, .Some(info.eai_ret_ty), arm.ha_at)?
+        cap_effs = t.eff_union(cap_effs, row)
+        all_effs = t.eff_union(all_effs, row)
+      },
+      .ModeTailCtl => {
+        let k_pair = x.get(info.eai_k_name)
+        let val_params = arm.ha_params[0..<info.eai_param_tys.len]
+        let mut env = bind_params(ctx.env, ctx.depth + 1, val_params, info.eai_param_tys)
+        let k_ty = t.ParamTy.PScopedFn([.PVal(info.eai_ret_ty)], info.eai_ret_ty, t.EffRow([]))
+        env = x.env_put(env, k_pair.0, x.Binding(.Scoped(k_ty, ctx.epoch.value), ctx.depth + 1, k_pair.1))
+        let (_, row) = check_arm_body(ctx, env, arm.ha_body, .Some(info.eai_ret_ty), arm.ha_at)?
+        cap_effs = t.eff_union(cap_effs, row)
+        all_effs = t.eff_union(all_effs, row)
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+
+  // Bind the lexical capability as a second-class ScopedView obeying Laws 1-3.
+  // For Tier 1/2 (inline body), bind at ctx.depth so outer Tier 3 handlers capture it.
+  // For Tier 3 (lifted body_fn), bind at ctx.depth + 1 so body_fn captures outer handles (depth <= ctx.depth)
+  // without capturing its own capability parameter.
+  let cap_pt = t.ParamTy.PScopedView(.SVEffCap(eff_name, eff_args, cap_effs))
+  let body_depth = if is_prompt { ctx.depth + 1 } else { ctx.depth }
+  let body_env = x.env_put(ctx.env, cap_name, x.Binding(.Scoped(cap_pt, ctx.epoch.value), body_depth, cap_at))
+  let body_eff = x.Cell(t.EffRow([]))
+  let body_ctx = ctx.copy(env = body_env, depth = body_depth, eff = body_eff,
+    scoped_bounds = if is_prompt { x.concat([(ctx.depth + 1, ctx.epoch.value)], ctx.scoped_bounds) } else { ctx.scoped_bounds })
+  let body_ty = x.with_captures(ctx, body, tracked => x.value(body_ctx.copy(logs = tracked.logs), body, expected))?
+  let body_row = t.normalize_effs(body_eff.value.items)
+  if is_prompt && t.eff_has_concrete_async(body_row) {
+    return .Err(x.error("E_SCOPED_ASYNC", "non-tail-resumptive effect handler body cannot perform Async", "handle", at))
+  }
+  ignore(ctx.notes.effects.insert(a.expr_key(body), body_row))
+  all_effs = t.eff_union(all_effs, body_row)
+
+  // Check Tier 2 (Abort) and Tier 3 (Control) arms against handler result type.
+  let mut res_ty = match expected { .Some(ty) => ty, .None => body_ty }
+  i = 0
+  while i < arms.len {
+    let arm = arms[i]
+    let info = infos[i]
+    match info.eai_mode {
+      .ModeAbort => {
+        let val_params = arm.ha_params[0..<info.eai_param_tys.len]
+        let env = bind_params(ctx.env, ctx.depth + 1, val_params, info.eai_param_tys)
+        let arm_hint: Option[t.Ty] = if res_ty == t.Ty.TNever { expected } else { .Some(res_ty) }
+        let (aty, row) = check_arm_body(ctx, env, arm.ha_body, arm_hint, arm.ha_at)?
+        res_ty = match t.join_ty(res_ty, aty) {
+          .Some(j) => j,
+          .None => return .Err(x.error("E_TYPE",
+            "handler arm '${arm.ha_name}' returns ${t.show_ty(aty)}, incompatible with ${t.show_ty(res_ty)}",
+            "arm", arm.ha_at))
+        }
+        all_effs = t.eff_union(all_effs, row)
+      },
+      .ModeControl => {
+        let k_pair = x.get(info.eai_k_name)
+        let val_params = arm.ha_params[0..<info.eai_param_tys.len]
+        let mut env = bind_params(ctx.env, ctx.depth + 1, val_params, info.eai_param_tys)
+        let k_ret: t.Ty = if res_ty == t.Ty.TNever { .TUnit } else { res_ty }
+        let k_ty = t.ParamTy.PScopedFn([.PVal(info.eai_ret_ty)], k_ret, t.EffRow([]))
+        env = x.env_put(env, k_pair.0, x.Binding(.Scoped(k_ty, ctx.epoch.value), ctx.depth + 1, k_pair.1))
+        let arm_hint: Option[t.Ty] = if res_ty == t.Ty.TNever { expected } else { .Some(res_ty) }
+        let (aty, row) = check_arm_body(ctx, env, arm.ha_body, arm_hint, arm.ha_at)?
+        res_ty = match t.join_ty(res_ty, aty) {
+          .Some(j) => j,
+          .None => return .Err(x.error("E_TYPE",
+            "handler arm '${arm.ha_name}' returns ${t.show_ty(aty)}, incompatible with ${t.show_ty(res_ty)}",
+            "arm", arm.ha_at))
+        }
+        all_effs = t.eff_union(all_effs, row)
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+
+  x.add(ctx, at, all_effs)?
+  ignore(ctx.notes.eff_handles.insert(a.expr_key(e),
+    a.EffHandleInfo(eff_name, eff_args, cap_effs, ed.ed_op_order, infos, is_prompt, has_abort && !is_prompt, res_ty)))
+  .Ok(res_ty)
+}
+
+pub fn check_eff_op_call(ctx: x.Ctx, site: call.Site, recv_at: diag.Span,
+    eff_key: String, eff_args: List[t.Ty], eff_row: t.EffRow, op_name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  let ed = match ctx.cat.cat_effects.get(eff_key) {
+    .Some(d) => d,
+    .None => return .Err(x.error("E_TYPE", "unknown effect '${symbol.display_name(eff_key)}'", "call", site.at))
+  }
+  let op_sig = match ed.ed_ops.get(op_name) {
+    .Some(s) => s,
+    .None => return .Err(x.error("E_FIELD", "unknown operation '${op_name}' on effect '${symbol.display_name(eff_key)}'", "call", site.at))
+  }
+  let tsub = Map[String, t.Ty].build { out =>
+    let mut i = 0
+    while i < ed.ed_tparams.len {
+      ignore(out.insert(ed.ed_tparams[i].tp_name, eff_args[i]))
+      i = i + 1
+    }
+  }
+  let (param_tys, ret_ty) = subst_op_sig(tsub, x.empty[t.EffRow](), op_sig, site.at)?
+  let opt = call.defaults().copy(recv = .Some((ctx.epoch.value, recv_at)))
+  call.check(ctx, site, opt, [], param_tys.map(p => t.ParamTy.PVal(p)), ret_ty, eff_row, false)
+}

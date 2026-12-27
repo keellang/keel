@@ -132,11 +132,12 @@ pub record LowerCtx(
   resolve_nominal: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
   resolve_iface: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
   check_iface_arity: Option[fn(String, Int, diag.Span) -> Result[Unit, diag.Diag] / {}],
-  expand_constraint: Option[fn(List[String], t.Ty, diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {}]
+  expand_constraint: Option[fn(List[String], t.Ty, diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {}],
+  resolve_effect: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}]
 )
 
 pub fn local_ctx(known_nominals: Map[String, Unit]) -> LowerCtx / {} =
-  LowerCtx(empty[t.CapBound](), .None, known_nominals, .None, .None, .None, .None)
+  LowerCtx(empty[t.CapBound](), .None, known_nominals, .None, .None, .None, .None, .None)
 
 fn nested_effs(ctx: LowerCtx, at: diag.Span, spans: List[(String, diag.Span)],
                tags: Option[List[ast.EffectTag]]) -> Result[t.EffRow, diag.Diag] / {} = match tags {
@@ -246,11 +247,26 @@ pub fn lower_param_ty(ctx: LowerCtx, pt: ast.ParamTyp) -> Result[t.ParamTy, diag
         if path[0] == "ByteSlice" && args.len == 0 { return .Ok(.PScopedView(.SVByteSlice)) }
         if path[0] == "HashState" && args.len == 0 { return .Ok(.PScopedView(.SVHashState)) }
         if path[0] == "MutexGuard" && args.len == 1 { return .Ok(.PScopedView(.SVMutexGuard(lower_ty(ctx, args[0])?))) }
+        let lowered = traverse(args, a => lower_ty(ctx, a))?
+        let eff_key = match ctx.resolve_effect {
+          .Some(res) => res(path, at)?,
+          .None => path[0]
+        }
+        return .Ok(.PScopedView(.SVEffCap(eff_key, lowered, t.EffRow([]))))
       },
       _ => unit
     }
     .Err(error("E_SCOPED",
-      "read-only 'scoped' accepts ByteSlice, MutexGuard[S], or HashState (use 'scoped mut T' for builders)", "scoped", at))
+      "read-only 'scoped' accepts ByteSlice, MutexGuard[S], HashState, or an effect declaration", "scoped", at))
+  },
+  .PTScopedEff(path, args, tags, spans, at) => {
+    let effs = nested_effs(ctx, at, spans, tags)?
+    let lowered = traverse(args, a => lower_ty(ctx, a))?
+    let eff_key = match ctx.resolve_effect {
+      .Some(res) => res(path, at)?,
+      .None => path.join(".")
+    }
+    .Ok(.PScopedView(.SVEffCap(eff_key, lowered, effs)))
   },
   .PTScopedFn(params, ret, tags, spans, at) => {
     let effs = nested_effs(ctx, at, spans, tags)?
@@ -635,10 +651,48 @@ fn lower_interface(base: LowerCtx, vis: ast.Vis, name: String, params: List[ast.
   .Ok(t.IfaceDecl(vis, name, tps, ms, at))
 }
 
+fn lower_effect(base: LowerCtx, vis: ast.Vis, name: String, params: List[ast.TypeParam],
+                ops: List[ast.FnSig], at: diag.Span) -> Result[t.EffectDecl, diag.Diag] / {} {
+  let tps = lower_tparams(false, params)?
+  let ctx = base.copy(tparams = tparam_bound_map(tps))
+  let mut err: Option[diag.Diag] = .None
+  let mut op_map = empty[t.FnSig]()
+  let order = List[String].build { ord =>
+    op_map = Map[String, t.FnSig].build { out =>
+      let mut i = 0
+      while i < ops.len {
+        let s = ops[i]
+        if out.contains(s.sig_name) {
+          err = .Some(error("E_DUPLICATE", "duplicate effect operation '${s.sig_name}'", "op", s.sig_at))
+          break
+        }
+        match s.sig_ret {
+          .None => {
+            err = .Some(error("E_TYPE", "effect operation '${s.sig_name}' requires an explicit return type", "op", s.sig_at))
+            break
+          },
+          .Some(_) => unit
+        }
+        match lower_fn_sig(ctx, false, false, s) {
+          .Ok(fs) => {
+            ignore(out.insert(fs.fs_name, fs))
+            ord.push(fs.fs_name)
+          },
+          .Err(d) => { err = .Some(d); break }
+        }
+        i = i + 1
+      }
+    }
+  }
+  match err { .Some(d) => return .Err(d), .None => unit }
+  .Ok(t.EffectDecl(vis, name, tps, op_map, order, at))
+}
+
 fn collect_decls(ctx: LowerCtx, decls: List[ast.Decl], base: Option[t.Catalog],
                  nominals: scoped mut Map[String, t.NominalDecl], ifaces: scoped mut Map[String, t.IfaceDecl],
                  witnesses: scoped mut Map[String, t.WitnessDecl], extensions: scoped mut Map[String, t.ExtDecl],
-                 fns: scoped mut Map[String, (t.FnSig, ast.Expr)], consts: scoped mut Map[String, t.ConstDecl]) -> Result[Unit, diag.Diag] / {} {
+                 fns: scoped mut Map[String, (t.FnSig, ast.Expr)], consts: scoped mut Map[String, t.ConstDecl],
+                 effects: scoped mut Map[String, t.EffectDecl]) -> Result[Unit, diag.Diag] / {} {
   match base {
     .None => prelude_ifaces().entries().for_each(pair => ignore(ifaces.insert(pair.0, pair.1))),
     .Some(cat) => {
@@ -678,6 +732,11 @@ fn collect_decls(ctx: LowerCtx, decls: List[ast.Decl], base: Option[t.Catalog],
         if ifaces.contains(name) { return .Err(error("E_DUPLICATE", "duplicate interface ${name}", "interface", at)) }
         let id = lower_interface(ctx, vis, name, params, methods, at)?
         ignore(ifaces.insert(name, id))
+      },
+      .DEffect(vis, name, _, params, ops, at) => {
+        if effects.contains(name) { return .Err(error("E_DUPLICATE", "duplicate effect ${name}", "effect", at)) }
+        let ed = lower_effect(ctx, vis, name, params, ops, at)?
+        ignore(effects.insert(name, ed))
       },
       .DWitness(vis, name, _, params, ir, target, wh, methods, at) => {
         if witnesses.contains(name) { return .Err(error("E_DUPLICATE", "duplicate witness ${name}", "witness", at)) }
@@ -735,6 +794,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
   let mut extensions = empty[t.ExtDecl]()
   let mut fns = empty[(t.FnSig, ast.Expr)]()
   let mut consts = empty[t.ConstDecl]()
+  let mut effects = empty[t.EffectDecl]()
   let mut result: Result[Unit, diag.Diag] = .Ok(unit)
   let nominals = Map[String, t.NominalDecl].build { ns =>
     ifaces = Map[String, t.IfaceDecl].build { ids =>
@@ -742,7 +802,9 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
         extensions = Map[String, t.ExtDecl].build { es =>
           fns = Map[String, (t.FnSig, ast.Expr)].build { fs =>
             consts = Map[String, t.ConstDecl].build { cs =>
-              result = collect_decls(ctx, decls, shared, ns, ids, ws, es, fs, cs)
+              effects = Map[String, t.EffectDecl].build { efs =>
+                result = collect_decls(ctx, decls, shared, ns, ids, ws, es, fs, cs, efs)
+              }
             }
           }
         }
@@ -756,6 +818,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
     add_names(out, witnesses)
     add_names(out, extensions)
     add_names(out, cds)
+    add_names(out, effects)
     match shared {
       .None => add_names(out, fns),
       .Some(cat) => fns.entries().for_each(p => {
@@ -767,7 +830,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
   let cat = t.Catalog(lowered, nominals, ifaces, witnesses, extensions, cds, fns, consts,
                       ext_imports(lowered.f_imports), locals, identity(nominals), identity(ifaces),
                       identity(fns), identity(consts), identity(witnesses), identity(extensions),
-                      identity(cds), empty[Map[String, Unit]](), empty[String]())
+                      identity(cds), empty[Map[String, Unit]](), empty[String](), effects)
   ignore(validate_catalog(cat)?)
   .Ok(cat)
 }
@@ -842,6 +905,10 @@ fn validate_catalog(cat: t.Catalog) -> Result[Unit, diag.Diag] / {} {
   ignore(each(values(cat.cat_ifaces), id => {
     let tp = tparam_bound_map(id.id_tparams)
     each(values(id.id_methods), fs => validate_signature(cat, tp, true, fs))
+  })?)
+  ignore(each(values(cat.cat_effects), ed => {
+    let tp = tparam_bound_map(ed.ed_tparams)
+    each(values(ed.ed_ops), fs => validate_signature(cat, tp, false, fs))
   })?)
   ignore(each(values(cat.cat_witnesses), wd => {
     let tp = tparam_bound_map(wd.wd_tparams)

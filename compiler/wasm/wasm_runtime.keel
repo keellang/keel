@@ -23,7 +23,7 @@ pub enum CliRunResult {
   CliPanic(failure: v.WasmFailure, trace: List[String])
 }
 
-enum Guard { Cleanup(cb: v.Value), Handler(pc: Int, slot: Int) }
+enum Guard { Cleanup(cb: v.Value), Handler(pc: Int, slot: Int), EffHandler(tag: Int, handlers: List[v.Value]) }
 
 record Iteration(
   recv: v.Value,
@@ -44,8 +44,14 @@ enum Continuation {
   Unlock(guard: v.Value, dst: Int),
   ScopeExit(dst: Int),
   NextItem(it: Iteration, index: Int, dst: Int),
-  ReduceResume(ctx: ReduceCtx, dst: Int)
+  ReduceResume(ctx: ReduceCtx, dst: Int),
+  EffPromptExit(tag: Int, dst: Int),
+  EffContExit(tag: Int, dst: Int),
+  EffHandlerExit(cont_id: Int, dst: Int),
+  EffDropDefers(cbs: List[v.Value], index: Int, outcome: Result[v.Value, v.WasmFailure], dst: Int)
 }
+
+class WasmCont(tag: Int, handlers: List[v.Value], frames: List[WasmFrame], mut used: Bool)
 
 enum FrameState {
   Running,
@@ -59,7 +65,7 @@ class WasmFrame(
   fn_idx: Int,
   fn_meta: meta.Fn,
   depth: Int,
-  after: Continuation,
+  mut after: Continuation,
   slots: MutMap[Int, v.Value],
   guards: MutList[Guard],
   mut at: diag.Span,
@@ -84,7 +90,9 @@ class Driver(
   mut fuel: Int,
   mut max_depth: Int,
   mut fatal: Option[v.WasmFailure],
-  mut inst: Option[vm.Instance]
+  mut inst: Option[vm.Instance],
+  conts: MutMap[Int, WasmCont],
+  mut next_eff_id: Int
 )
 
 enum FiberStep { StepParked, StepUnlocked }
@@ -701,6 +709,34 @@ fn deliver_result(
               .Ok(_) => return .Ok(false),
               .Err(f) => { res = .Err(f) }
             }
+          },
+          .EffPromptExit(tag, dst) => {
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            let caller = stack[stack.len - 1]
+            ignore(pop_eff_guard_wasm(caller, tag))
+            ignore(caller.slots.insert(dst, val))
+            return .Ok(false)
+          },
+          .EffContExit(tag, dst) => {
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            let caller = stack[stack.len - 1]
+            ignore(pop_eff_guard_wasm(caller, tag))
+            ignore(caller.slots.insert(dst, val))
+            return .Ok(false)
+          },
+          .EffHandlerExit(cont_id, dst) => {
+            if stack.len == 0 { sched.finish(sc, .Ok(val)); return .Ok(true) }
+            let cs = match d.conts.get(cont_id) { .Some(c) => c, .None => return v.invalid("missing cont") }
+            if cs.used {
+              ignore(stack[stack.len - 1].slots.insert(dst, val))
+              return .Ok(false)
+            }
+            cs.used = true
+            let cbs = collect_drop_defers_wasm(cs.frames)
+            return run_drop_defers_wasm(d, sc, stack, top.at, top.depth, cbs, 0, .Ok(val), dst)
+          },
+          .EffDropDefers(cbs, idx, outcome, dst) => {
+            return run_drop_defers_wasm(d, sc, stack, top.at, top.depth, cbs, idx, outcome, dst)
           }
         }
       },
@@ -715,6 +751,9 @@ fn deliver_result(
         }
         // Unwind guards on the top frame first before popping it.
         match top.guards.pop() {
+          .Some(.EffHandler(_, _)) => {
+            return deliver_result(d, sc, stack, .Err(f))
+          },
           .Some(.Handler(pc, slot)) => {
             top.pc = pc
             top.state = .Running
@@ -762,6 +801,38 @@ fn deliver_result(
                   },
                   .WithLock(_, _) => return v.invalid("ScopeExit")
                 }
+              },
+              .EffPromptExit(tag, dst) => {
+                if stack.len > 0 {
+                  ignore(pop_eff_guard_wasm(stack[stack.len - 1], tag))
+                  ignore(dst)
+                }
+                res = .Err(f)
+              },
+              .EffContExit(tag, dst) => {
+                if stack.len > 0 {
+                  ignore(pop_eff_guard_wasm(stack[stack.len - 1], tag))
+                  ignore(dst)
+                }
+                res = .Err(f)
+              },
+              .EffHandlerExit(cont_id, dst) => {
+                let cs = match d.conts.get(cont_id) { .Some(c) => c, .None => return v.invalid("missing cont") }
+                if !cs.used {
+                  cs.used = true
+                  let cbs = collect_drop_defers_wasm(cs.frames)
+                  if cbs.len > 0 && stack.len > 0 {
+                    return run_drop_defers_wasm(d, sc, stack, top.at, top.depth, cbs, 0, .Err(f), dst)
+                  }
+                }
+                res = .Err(f)
+              },
+              .EffDropDefers(cbs, idx, outcome, dst) => {
+                let merged = merge_drop_outcome_wasm(outcome, .Err(f))
+                if stack.len > 0 {
+                  return run_drop_defers_wasm(d, sc, stack, top.at, top.depth, cbs, idx, merged, dst)
+                }
+                res = merged
               },
               _ => { res = .Err(f) }
             }
@@ -846,6 +917,40 @@ fn handle_pending(
       .VClosure(name, caps) => match push_frame(d, stack, at, frame.depth + 1, name, concat_vals(caps, args[1..<args.len]), .Store(dst)) {
         .Ok(_) => .Ok(false),
         .Err(f) => deliver_result(d, sc, stack, .Err(f))
+      },
+      .VCont(cont_id) if args.len == 2 => {
+        let cs = match d.conts.get(cont_id) { .Some(c) => c, .None => return v.invalid("missing cont") }
+        if cs.used {
+          return deliver_result(d, sc, stack, .Err(v.failure(at, "continuation already resumed")))
+        }
+        if cs.frames.len == 0 {
+          return deliver_result(d, sc, stack, .Err(v.failure(at, "empty continuation")))
+        }
+        cs.used = true
+        frame.guards.push(.EffHandler(cs.tag, cs.handlers))
+        cs.frames[0].after = .EffContExit(cs.tag, dst)
+        let mut ci = 0
+        while ci < cs.frames.len {
+          let cf = cs.frames[ci]
+          ignore(d.frames.insert(cf.id, cf))
+          stack.push(cf)
+          ci = ci + 1
+        }
+        let suspended = stack[stack.len - 1]
+        match suspended.state {
+          .Pending(psite, _) => {
+            suspended.state = .Running
+            ignore(suspended.slots.insert(psite.dst, args[1]))
+          },
+          _ => {
+            // Frame pc already points past EffPerform; store resume value into previous site's dst.
+            match suspended.fn_meta.sites[suspended.pc - 1] {
+              .Some(psite) => ignore(suspended.slots.insert(psite.dst, args[1])),
+              .None => unit
+            }
+          }
+        }
+        .Ok(false)
       },
       _ => v.invalid("Call_indirect")
     },
@@ -950,6 +1055,66 @@ fn handle_pending(
         .Err(f) => deliver_result(d, sc, stack, .Err(f))
       },
       _ => v.invalid("Par_reduce")
+    },
+    .EffPrompt(_) => match args[0] {
+      .VClosure(name, caps) => {
+        let tag = d.next_eff_id
+        d.next_eff_id = tag + 1
+        let handlers = args[1..<args.len]
+        frame.guards.push(.EffHandler(tag, handlers))
+        match push_frame(d, stack, at, frame.depth + 1, name, concat_vals(caps, [.VInt(tag)]), .EffPromptExit(tag, dst)) {
+          .Ok(_) => .Ok(false),
+          .Err(f) => deliver_result(d, sc, stack, .Err(f))
+        }
+      },
+      _ => v.invalid("Eff_prompt")
+    },
+    .EffPerform(op_idx) => {
+      let prompt_tag = v.int_arg(args[0])
+      let op_args = args[1..<args.len]
+      let mut p_idx = stack.len
+      let mut found = false
+      while p_idx > 0 && !found {
+        p_idx = p_idx - 1
+        let gs = stack[p_idx].guards
+        let mut gi = gs.len
+        while gi > 0 {
+          gi = gi - 1
+          match gs[gi] {
+            .EffHandler(t, _) if t == prompt_tag => { found = true; break },
+            _ => unit
+          }
+        }
+      }
+      if !found {
+        return deliver_result(d, sc, stack, .Err(v.failure(at, "missing lexical effect handler")))
+      }
+      let prompt_frame = stack[p_idx]
+      let handlers = pop_eff_guard_wasm(prompt_frame, prompt_tag)
+      let orig_dst = match stack[p_idx + 1].after {
+        .EffPromptExit(_, d_slot) => d_slot,
+        .EffContExit(_, d_slot) => d_slot,
+        .Store(d_slot) => d_slot,
+        _ => dst
+      }
+      let captured = List[WasmFrame].build { out =>
+        let mut ci = p_idx + 1
+        while ci < stack.len { out.push(stack[ci]); ci = ci + 1 }
+      }
+      while stack.len > p_idx + 1 { ignore(stack.pop()) }
+      let cont_id = d.next_eff_id
+      d.next_eff_id = cont_id + 1
+      ignore(d.conts.insert(cont_id, WasmCont(prompt_tag, handlers, captured, false)))
+      match handlers[op_idx] {
+        .VClosure(hname, hcaps) =>
+          match push_frame(d, stack, at, prompt_frame.depth + 1, hname,
+                           concat_vals(hcaps, concat_vals(op_args, [.VCont(cont_id)])),
+                           .EffHandlerExit(cont_id, orig_dst)) {
+            .Ok(_) => .Ok(false),
+            .Err(f) => deliver_result(d, sc, stack, .Err(f))
+          },
+        _ => v.invalid("Eff_perform handler")
+      }
     },
     _ => v.invalid("pending op")
   }
@@ -1105,6 +1270,88 @@ fn drive_scheduler(
   }
 }
 
+fn pop_eff_guard_wasm(f: WasmFrame, tag: Int) -> List[v.Value] / Mut {
+  let mut i = f.guards.len
+  while i > 0 {
+    i = i - 1
+    match f.guards[i] {
+      .EffHandler(t, hs) if t == tag => {
+        let kept = List[Guard].build { out =>
+          let mut j = 0
+          while j < f.guards.len {
+            if j != i { out.push(f.guards[j]) }
+            j = j + 1
+          }
+        }
+        while f.guards.len > 0 { ignore(f.guards.pop()) }
+        kept.for_each(g => f.guards.push(g))
+        return hs
+      },
+      _ => unit
+    }
+  }
+  v.invalid("missing lexical effect prompt guard")
+}
+
+fn collect_drop_defers_wasm(frames: List[WasmFrame]) -> List[v.Value] / Mut {
+  List[v.Value].build { out =>
+    let mut fi = frames.len
+    while fi > 0 {
+      fi = fi - 1
+      let gs = frames[fi].guards
+      let mut gi = gs.len
+      while gi > 0 {
+        gi = gi - 1
+        match gs[gi] {
+          .Cleanup(cb) => out.push(cb),
+          _ => unit
+        }
+      }
+    }
+  }
+}
+
+fn merge_drop_outcome_wasm(prev: Result[v.Value, v.WasmFailure],
+                           step_res: Result[v.Value, v.WasmFailure]) -> Result[v.Value, v.WasmFailure] / {} =
+  match (prev, step_res) {
+    (p, .Ok(_)) => p,
+    (.Ok(_), .Err(e)) => .Err(e),
+    (.Err(primary), .Err(secondary)) =>
+      .Err(primary.copy(suppressed = List[(String, diag.Span)].build { out =>
+        primary.suppressed.for_each(p => out.push(p))
+        v.causes(secondary).for_each(p => out.push(p))
+      }))
+  }
+
+fn run_drop_defers_wasm(
+  d: Driver,
+  sc: sched.Scheduler,
+  stack: MutList[WasmFrame],
+  at: diag.Span,
+  depth: Int,
+  cbs: List[v.Value],
+  idx: Int,
+  outcome: Result[v.Value, v.WasmFailure],
+  dst: Int
+) -> Result[Bool, v.WasmFailure] / {IO, Mut} {
+  if idx >= cbs.len {
+    match outcome {
+      .Ok(val) => {
+        if stack.len > 0 { ignore(stack[stack.len - 1].slots.insert(dst, val)) }
+        return .Ok(false)
+      },
+      .Err(f) => return deliver_result(d, sc, stack, .Err(f))
+    }
+  }
+  match cbs[idx] {
+    .VClosure(name, caps) => {
+      push_frame(d, stack, at, depth, name, caps, .EffDropDefers(cbs, idx + 1, outcome, dst))?
+      .Ok(false)
+    },
+    _ => v.invalid("cleanup closure")
+  }
+}
+
 fn load_driver(bytes: Bytes, capture: Bool, max_depth: Int) -> Result[Driver, v.WasmFailure] / {IO, Mut} {
   let empty_schemas: List[(String, String, List[String])] = []
   let empty_consts: List[(String, String)] = []
@@ -1125,7 +1372,9 @@ fn load_driver(bytes: Bytes, capture: Bool, max_depth: Int) -> Result[Driver, v.
     10_000,
     max_depth,
     .None,
-    .None
+    .None,
+    MutMap[Int, WasmCont].new(),
+    1
   )
   let inst = match vm.instantiate(make_imports(d), bytes) {
     .Ok(i) => i, .Err(msg) => return .Err(v.failure(diag.no_span(), msg))
@@ -1171,7 +1420,9 @@ fn load_driver(bytes: Bytes, capture: Bool, max_depth: Int) -> Result[Driver, v.
     10_000,
     max_depth,
     .None,
-    .None
+    .None,
+    MutMap[Int, WasmCont].new(),
+    1
   )
   let real_inst = match vm.instantiate(make_imports(real_d), bytes) {
     .Ok(i) => i, .Err(msg) => return .Err(v.failure(diag.no_span(), msg))

@@ -51,8 +51,9 @@ pub fn fresh_name(p: Program, stem: String) -> String / Mut {
   "$${stem}.${p.prefix}${i}"
 }
 
-pub enum Binding { Value(id: Int, ty: ir.IrTy), Local(key: a.Key) }
-pub record Env(names: Map[String, Binding], slots: Map[String, (Int, ir.IrTy)])
+pub enum Binding { Value(id: Int, ty: ir.IrTy), Local(key: a.Key), EffCap(ops: List[(String, Int, ir.IrTy)]) }
+pub record Env(names: Map[String, Binding], slots: Map[String, (Int, ir.IrTy)],
+               eff_slots: Map[String, List[(String, Int, ir.IrTy)]])
 pub record Loop(head: cfg.Target, exit: cfg.Target, saved: Int)
 pub record Ctx(
   p: Program, b: cfg.Builder, env: Env, name: String, ret: ir.IrTy,
@@ -61,7 +62,13 @@ pub record Ctx(
 
 pub fn bind(env: Env, key: a.Key, value: (Int, ir.IrTy)) -> Env / {} =
   Env(x.put(env.names, key.name, Binding.Value(value.0, value.1)),
-      x.put(env.slots, a.binding_key(key), value))
+      x.put(env.slots, a.binding_key(key), value),
+      env.eff_slots)
+
+pub fn bind_eff(env: Env, key: a.Key, ops: List[(String, Int, ir.IrTy)]) -> Env / {} =
+  Env(x.put(env.names, key.name, Binding.EffCap(ops)),
+      env.slots,
+      x.put(env.eff_slots, a.binding_key(key), ops))
 
 pub fn local(env: Env, key: a.Key) -> Env / {} =
   env.copy(names = x.put(env.names, key.name, Binding.Local(key)))
@@ -74,7 +81,7 @@ pub fn slot(env: Env, key: a.Key) -> Result[(Int, ir.IrTy), cfg.Flow] / {} =
   }
 
 pub fn expr_ty(c: Ctx, e: ast.Expr) -> ir.IrTy / Mut =
-  lt.param(x.get(c.p.notes.types.get(a.expr_key(e))))
+  lt.param_cat(c.p.cat, x.get(c.p.notes.types.get(a.expr_key(e))))
 
 pub fn pat_ty(c: Ctx, p: ast.Pattern) -> ir.IrTy / Mut =
   lt.ty(x.get(c.p.notes.patterns.get(a.span_key(p.pat_at))))
@@ -120,32 +127,62 @@ pub fn capture_keys(p: Program, body: ast.Expr) -> List[a.Key] / Mut {
   order.sort_pairs(out.snapshot()).map(pair => pair.1)
 }
 
-pub fn capture_type(p: Program, key: a.Key) -> ir.IrTy / Mut =
+pub fn capture_types(p: Program, key: a.Key) -> List[(String, ir.IrTy)] / Mut =
   match x.get(p.notes.bindings.get(a.binding_key(key))) {
-    .Immutable(pt) => lt.param(pt),
-    .Mutable(ty) => .TCell(lt.ty(ty)),
-    .Witness(req) => lt.evidence(req)
+    .Immutable(.PScopedView(.SVEffCap(eff_name, eff_args, eff_row))) =>
+      lt.eff_op_sigs(p.cat, eff_name, eff_args, eff_row).map(item => (item.0, item.3)),
+    .Immutable(pt) => [("", lt.param_cat(p.cat, pt))],
+    .Mutable(ty) => [("", .TCell(lt.ty(ty)))],
+    .Witness(req) => [("", lt.evidence(req))]
   }
 
+pub fn capture_type(p: Program, key: a.Key) -> ir.IrTy / Mut = capture_types(p, key)[0].1
+
 pub fn captured_env(p: Program, body: ast.Expr, keys: List[a.Key], params: List[(Int, ir.IrTy)]) -> Env / Mut {
-  let slots = Map[String, (Int, ir.IrTy)].build { out =>
-    let mut i = 0
-    while i < keys.len {
-      ignore(out.insert(a.binding_key(keys[i]), params[i]))
-      i = i + 1
-    }
-  }
-  let mut env = Env(x.empty[Binding](), slots)
-  let direct = captures(p, body)
+  let mut slots = x.empty[(Int, ir.IrTy)]()
+  let mut eff_slots = x.empty[List[(String, Int, ir.IrTy)]]()
+  let mut pi = 0
   let mut i = 0
+  while i < keys.len {
+    let key = keys[i]
+    let id = a.binding_key(key)
+    match x.get(p.notes.bindings.get(id)) {
+      .Immutable(.PScopedView(.SVEffCap(eff_name, eff_args, eff_row))) => {
+        let sigs = lt.eff_op_sigs(p.cat, eff_name, eff_args, eff_row)
+        let ops = List[(String, Int, ir.IrTy)].build { out =>
+          let mut j = 0
+          while j < sigs.len {
+            let pval = params[pi]
+            pi = pi + 1
+            out.push((sigs[j].0, pval.0, pval.1))
+            j = j + 1
+          }
+        }
+        eff_slots = x.put(eff_slots, id, ops)
+      },
+      _ => {
+        slots = x.put(slots, id, params[pi])
+        pi = pi + 1
+      }
+    }
+    i = i + 1
+  }
+  let mut env = Env(x.empty[Binding](), slots, eff_slots)
+  let direct = captures(p, body)
+  i = 0
   while i < direct.len {
     let key = direct[i]
     let id = a.binding_key(key)
     if p.local_names.contains(id) {
       env = local(env, key)
     } else {
-      let v = x.get(slots.get(id))
-      env = env.copy(names = x.put(env.names, key.name, Binding.Value(v.0, v.1)))
+      match eff_slots.get(id) {
+        .Some(ops) => env = env.copy(names = x.put(env.names, key.name, Binding.EffCap(ops))),
+        .None => {
+          let v = x.get(slots.get(id))
+          env = env.copy(names = x.put(env.names, key.name, Binding.Value(v.0, v.1)))
+        }
+      }
     }
     i = i + 1
   }

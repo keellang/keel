@@ -247,6 +247,16 @@ fn param_typ(s: scoped mut Cursor) -> Result[ast.ParamTyp, diag.Diag] / {} {
   }
   let mutable = eat_kw(s, "mut")
   let value = typ(s)?
+  if !mutable && sym(s, "/") {
+    match value {
+      .TNamed(path, args, val_at) => {
+        let (row, spans) = effects(s)?
+        let end_at = if spans.len > 0 { spans[spans.len - 1].1 } else { peek(s, -1).at }
+        return .Ok(.PTScopedEff(path, args, row, spans, through(start, if end_at == val_at { val_at } else { end_at })))
+      },
+      _ => return .Err(error(s, "effect row on scoped type requires a named effect capability"))
+    }
+  }
   .Ok(.PTScoped(mutable, value, through(start, ast.typ_span(value))))
 }
 
@@ -744,6 +754,59 @@ fn if_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
   .Ok(ast.Expr(.EIf(cond, yes, .Some(no)), through(start, no.at)))
 }
 
+fn looks_like_handle(s: scoped mut Cursor) -> Bool / {} {
+  if !kw(s, "handle") { return false }
+  let saved = s.pos
+  ignore(advance(s))
+  let ok = match iface_ref(s) {
+    .Ok(_) => kw(s, "with") && peek(s, 1).kind == lexer.TokKind.Sym("{"),
+    .Err(_) => false
+  }
+  s.pos = saved
+  ok
+}
+
+fn handler_arm(s: scoped mut Cursor) -> Result[ast.HandlerArm, diag.Diag] / {} {
+  let start = peek(s, 0).at
+  let is_ctl = if eat_kw(s, "ctl") { true } else if eat_kw(s, "fn") { false } else {
+    return .Err(error(s, "expected 'fn' or 'ctl' in effect handler arm"))
+  }
+  let (name, name_at) = ident(s)?
+  ignore(expect(s, "(")?)
+  let params = comma(s, ")", false, ident)?
+  ignore(expect(s, ")")?)
+  ignore(expect(s, "=>")?)
+  let body = item_expr(s)?
+  ignore(eat(s, ","))
+  ignore(gap(s))
+  .Ok(ast.HandlerArm(is_ctl, name, name_at, params, body, through(start, body.at)))
+}
+
+fn handle_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
+  let start = advance(s).at
+  let eff = iface_ref(s)?
+  ignore(expect_kw(s, "with")?)
+  ignore(expect(s, "{")?)
+  ignore(gap(s))
+  let arms = collect[ast.HandlerArm](() => {
+    if sym(s, "}") { return .Ok(.None) }
+    .Ok(.Some(handler_arm(s)?))
+  })?
+  ignore(expect(s, "}")?)
+  ignore(expect(s, "{")?)
+  ignore(gap(s))
+  let (cap_name, cap_at): (String, diag.Span) =
+    if peek(s, 1).kind == lexer.TokKind.Sym("=>") {
+      let id = ident(s)?
+      ignore(expect(s, "=>")?)
+      id
+    } else { ("_", peek(s, 0).at) }
+  let body_stmts = statements(s)?
+  let end_at = expect(s, "}")?
+  let body = ast.Expr(.EBlock(body_stmts), through(cap_at, end_at))
+  .Ok(ast.Expr(.EHandle(eff, arms, cap_name, cap_at, body), through(start, end_at)))
+}
+
 fn match_expr(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
   let start = advance(s).at
   let scrut = expr_with(s, false)?
@@ -864,6 +927,7 @@ fn atom(s: scoped mut Cursor) -> Result[ast.Expr, diag.Diag] / {} {
   }
   if kw(s, "if") { return if_expr(s) }
   if kw(s, "match") { return match_expr(s) }
+  if looks_like_handle(s) { return handle_expr(s) }
   if eat(s, "(") {
     if sym(s, ")") { return .Ok(ast.Expr(.ELit(.LUnit), through(start, advance(s).at))) }
     let first = item_expr(s)?
@@ -970,16 +1034,19 @@ fn methods(s: scoped mut Cursor, opened: Bool) -> Result[List[ast.FnDecl], diag.
   })
 }
 
-fn signatures(s: scoped mut Cursor) -> Result[List[ast.FnSig], diag.Diag] / {} {
+fn signatures_with_self(s: scoped mut Cursor, allow_self: Bool) -> Result[List[ast.FnSig], diag.Diag] / {} {
   ignore(expect(s, "{")?)
   collect[ast.FnSig](() => {
     ignore(gap(s))
     if eat(s, "}") { return .Ok(.None) }
     let start = peek(s, 0).at
     let vis = visibility(s)
-    .Ok(.Some(fn_sig(s, start, vis, true)?))
+    .Ok(.Some(fn_sig(s, start, vis, allow_self)?))
   })
 }
+
+fn signatures(s: scoped mut Cursor) -> Result[List[ast.FnSig], diag.Diag] / {} =
+  signatures_with_self(s, true)
 
 fn enum_cases(s: scoped mut Cursor) -> Result[List[ast.EnumCase], diag.Diag] / {} {
   ignore(expect(s, "{")?)
@@ -1022,9 +1089,12 @@ fn decl(s: scoped mut Cursor) -> Result[ast.Decl, diag.Diag] / {} {
     let end_at = reqs[reqs.len - 1].req_at
     return .Ok(.DConstraint(vis, name, at, subject, subject_at, reqs, through(start, end_at)))
   }
-  if !kw(s, "record") && !kw(s, "class") && !kw(s, "enum") &&
-     !kw(s, "interface") && !kw(s, "witness") && !kw(s, "extension") {
+  if !is_opaque && !kw(s, "record") && !kw(s, "class") && !kw(s, "enum") &&
+     !kw(s, "interface") && !kw(s, "effect") && !kw(s, "witness") && !kw(s, "extension") {
     return .Err(error(s, "expected top-level declaration"))
+  }
+  if is_opaque && !kw(s, "record") && !kw(s, "class") && !kw(s, "enum") {
+    return .Err(error(s, "'opaque' modifier is only valid on record, class, or enum declarations"))
   }
   let kind = advance(s).kind
   let (name, at) = ident(s)?
@@ -1033,6 +1103,10 @@ fn decl(s: scoped mut Cursor) -> Result[ast.Decl, diag.Diag] / {} {
     .Id("interface") => {
       let sigs = signatures(s)?
       .Ok(.DInterface(vis, name, at, tparams, sigs, through(start, peek(s, -1).at)))
+    },
+    .Id("effect") => {
+      let ops = signatures_with_self(s, false)?
+      .Ok(.DEffect(vis, name, at, tparams, ops, through(start, peek(s, -1).at)))
     },
     .Id("extension") => {
       ignore(expect_kw(s, "for")?)

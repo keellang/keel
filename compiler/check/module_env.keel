@@ -281,7 +281,7 @@ fn direct_view(root: String, ps: s.PubSig, siblings: List[s.InternalSig]) -> ns.
   views.make_view(true, ps, .None)
 }
 
-enum Kind { Nominal, Iface, Witness, Extension, Constraint, Function, Constant }
+enum Kind { Nominal, Iface, Witness, Extension, Constraint, Function, Constant, Effect }
 record Header(name: String, vis: ast.Vis, kind: Kind, at: diag.Span)
 
 fn header(decl: ast.Decl) -> Header / {} = match decl {
@@ -291,6 +291,7 @@ fn header(decl: ast.Decl) -> Header / {} = match decl {
   .DClass(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
   .DEnum(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
   .DInterface(v, n, _, _, _, at) => Header(n, v, .Iface, at),
+  .DEffect(v, n, _, _, _, at) => Header(n, v, .Effect, at),
   .DWitness(v, n, _, _, _, _, _, _, at) => Header(n, v, .Witness, at),
   .DExtension(v, n, _, _, _, _, at) => Header(n, v, .Extension, at),
   .DConstraint(v, n, _, _, _, _, at) => Header(n, v, .Constraint, at)
@@ -398,6 +399,12 @@ fn context(scope: Scope, decls: List[ast.Decl]) -> resolve.LowerCtx / {} {
       _ => unit
     })
   }
+  let eff_keys = Map[String, String].build { out =>
+    decls.for_each(d => match d {
+      .DEffect(_, name, _, _, _, _) => ignore(out.insert(name, mod_symbol(scope.id, name))),
+      _ => unit
+    })
+  }
   resolve.LowerCtx(sig.empty[t.CapBound](), .None, sig.empty[Unit](),
     .Some((p, at) => resolve_name(scope, p, at, false)),
     .Some((p, at) => resolve_name(scope, p, at, true)),
@@ -405,7 +412,18 @@ fn context(scope: Scope, decls: List[ast.Decl]) -> resolve.LowerCtx / {} {
       .Some(n) => check_arity(key, n, got, at),
       .None => .Ok(unit)
     }),
-    .Some((path, subj, at) => expand(scope, sig.empty[t.ConstraintDecl](), path, subj, at)))
+    .Some((path, subj, at) => expand(scope, sig.empty[t.ConstraintDecl](), path, subj, at)),
+    .Some((path, at) => {
+      if path.len == 1 {
+        match eff_keys.get(path[0]) {
+          .Some(key) => return .Ok(key),
+          .None => unit
+        }
+      }
+      .Err(error("E_SCOPED",
+        "read-only 'scoped' accepts ByteSlice, MutexGuard[S], HashState, or an effect declaration (got ${path.join(".")})",
+        "scoped", at))
+    }))
 }
 
 // The active path detects a back edge. The completed map shares the result
@@ -576,9 +594,46 @@ fn lower_witness(ctx: resolve.LowerCtx, public_only: Bool, h: Header, params: Li
   .Ok(t.WitnessDecl(h.vis, h.name, tps, iface, ty, reqs, args, ms, h.at))
 }
 
+fn lower_effect(ctx: resolve.LowerCtx, public_only: Bool, h: Header, params: List[ast.TypeParam],
+                ops: List[ast.FnSig], checks: scoped mut List[AliasCheck]) -> Result[t.EffectDecl, diag.Diag] / {} {
+  let tps = resolve.lower_tparams(false, params)?
+  let inner = ctx.copy(tparams = resolve.tparam_bound_map(tps))
+  let mut err: Option[diag.Diag] = .None
+  let mut op_map = sig.empty[t.FnSig]()
+  let order = List[String].build { ord =>
+    op_map = Map[String, t.FnSig].build { out =>
+      let mut i = 0
+      while i < ops.len {
+        let m = ops[i]
+        if out.contains(m.sig_name) {
+          err = .Some(error("E_DUPLICATE", "duplicate effect operation '${m.sig_name}'", "op", m.sig_at))
+          break
+        }
+        match m.sig_ret {
+          .None => {
+            err = .Some(error("E_TYPE", "effect operation '${m.sig_name}' requires an explicit return type", "op", m.sig_at))
+            break
+          },
+          .Some(_) => unit
+        }
+        match lower_fn(inner, public_only, false, false, m, checks) {
+          .Ok(fs) => {
+            ignore(out.insert(fs.fs_name, fs))
+            ord.push(fs.fs_name)
+          },
+          .Err(d) => { err = .Some(d); break }
+        }
+        i = i + 1
+      }
+    }
+  }
+  match err { .Some(d) => return .Err(d), .None => unit }
+  .Ok(t.EffectDecl(h.vis, h.name, tps, op_map, order, h.at))
+}
+
 enum Local {
   Nominal(nd: t.NominalDecl), Iface(id: t.IfaceDecl), Witness(wd: t.WitnessDecl), Extension(ed: t.ExtDecl),
-  Function(fs: t.FnSig, body: ast.Expr), Constant(ct: t.ConstDecl)
+  Function(fs: t.FnSig, body: ast.Expr), Constant(ct: t.ConstDecl), Effect(ed: t.EffectDecl)
 }
 record Row(key: String, item: Local)
 
@@ -612,6 +667,7 @@ fn lower_decls(scope: Scope, ctx: resolve.LowerCtx, decls: List[ast.Decl],
       .DEnum(_, is_opaque, _, _, tps, refs, cs, ms, _) =>
         .Nominal(lower_nominal(ctx, public_only, key, h, is_opaque, tps, .Cases(cs), refs, ms, checks)?),
       .DInterface(_, _, _, tps, ms, _) => .Iface(lower_interface(ctx, public_only, h, tps, ms, checks)?),
+      .DEffect(_, _, _, tps, ops, _) => .Effect(lower_effect(ctx, public_only, h, tps, ops, checks)?),
       .DWitness(_, _, _, tps, ir, target, wh, ms, _) =>
         .Witness(lower_witness(ctx, public_only, h, tps, ir, target, wh, ms, checks)?),
       .DExtension(_, _, _, params, target, methods, _) => {
@@ -690,7 +746,7 @@ fn lower_catalog(scope: Scope, file: ast.File, checks: scoped mut List[AliasChec
     [], local, noms, local_keys(scope, .Iface, ["Eq", "Hashable", "Show"]),
     local_keys(scope, .Function, ["trampoline"]), local_keys(scope, .Constant, []),
     local_keys(scope, .Witness, []), local_keys(scope, .Extension, []), local_keys(scope, .Constraint, []),
-    priv, roots))
+    priv, roots, column(cat.cat_effects, rows, x => match x { .Effect(ed) => .Some(ed), _ => .None })))
 }
 
 fn lower(scope: Scope, file: ast.File) -> Result[(t.Catalog, List[AliasCheck]), diag.Diag] / {} {

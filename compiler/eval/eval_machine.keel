@@ -78,7 +78,7 @@ fn tag(x: v.Value) -> String / {} = match x {
   .VVariant(_, t, _) => t, _ => v.invalid("variant tag")
 }
 
-enum Guard { Cleanup(cb: v.Value), Handler(label: Int) }
+enum Guard { Cleanup(cb: v.Value), Handler(label: Int), EffHandler(tag: Int, handlers: List[v.Value]) }
 record Iteration(recv: v.Value, version: Int, items: MutList[v.Value], cb: v.Value,
                  mapped: Option[MutList[v.Value]])
 enum ReduceStep { Right(lo: Int, len: Int), Combine(left: v.Value) }
@@ -86,12 +86,16 @@ record ReduceCtx(items: MutList[v.Value], cb: v.Value, pending: MutList[ReduceSt
 enum Continuation {
   Store, Init(name: String), Discard, Unwind(primary: v.EvalFailure),
   Unlock(guard: v.Value), ScopeExit, NextItem(it: Iteration, index: Int),
-  ReduceResume(ctx: ReduceCtx)
+  ReduceResume(ctx: ReduceCtx),
+  EffPromptExit(tag: Int), EffContExit(tag: Int), EffHandlerExit(cont_id: Int),
+  EffDropDefers(cbs: List[v.Value], index: Int, outcome: Result[v.Value, v.EvalFailure])
 }
+
+class ContState(tag: Int, handlers: List[v.Value], frames: List[Frame], mut used: Bool)
 
 // The PC already points past a suspended instruction. Only its successful
 // continuation binds dst. Failure unwinds this same frame, even after a yield.
-class Frame(code: Code, depth: Int, after: Continuation,
+class Frame(code: Code, depth: Int, mut after: Continuation,
             mut block: ir.Block, mut pc: Int, mut at: diag.Span,
             mut env: MutMap[Int, v.Value], guards: MutList[Guard])
 
@@ -99,6 +103,8 @@ enum Control {
   Step, Accept(result: Result[v.Value, v.EvalFailure]),
   Exit(result: Result[v.Value, v.EvalFailure]),
   Invoke(name: String, args: List[v.Value], at: diag.Span, depth: Int, after: Continuation),
+  ResumeCont(cont_id: Int, arg: v.Value, at: diag.Span, after: Continuation),
+  PerformEff(tag: Int, op_idx: Int, args: List[v.Value], at: diag.Span),
   HostCall(at: diag.Span, op: String, args: List[v.Value]),
   NetCall(at: diag.Span, op: String, args: List[v.Value]),
   Parked
@@ -107,11 +113,12 @@ enum Control {
 record Constants(cache: MutMap[String, v.Value], active: MutSet[String])
 class Machine(image: Image, consts: Constants, trace_log: MutList[String],
               scheduler: sched.Scheduler, max_depth: Int, bounded: Bool,
-              mut fuel: Int, mut fatal: Option[v.EvalFailure])
+              mut fuel: Int, mut fatal: Option[v.EvalFailure],
+              conts: MutMap[Int, ContState], mut next_eff_id: Int)
 
 fn machine(image: Image, consts: Constants, bounded: Bool, depth: Int) -> Machine / Mut =
   Machine(image, consts, MutList[String].new(), sched.new_scheduler(diag.no_span()),
-          depth, bounded, 10000, .None)
+          depth, bounded, 10000, .None, MutMap[Int, ContState].new(), 1)
 
 // Budget exhaustion, a cycle or a bad entry is a diagnostic outside the guest
 // exception system. A recover handler cannot consume it or obtain extra fuel.
@@ -165,6 +172,7 @@ fn value(x: v.Value) -> Control / {} = .Accept(.Ok(x))
 fn invoke(cb: v.Value, xs: List[v.Value], at: diag.Span, depth: Int, after: Continuation) -> Control / {} =
   match cb {
     .VClosure(name, captures) => .Invoke(name, rules.concat(captures, xs), at, depth, after),
+    .VCont(cont_id) if xs.len == 1 => .ResumeCont(cont_id, xs[0], at, after),
     _ => v.invalid("expected closure")
   }
 
@@ -227,8 +235,66 @@ fn unwind(f: Frame, failure: v.EvalFailure) -> Control / Mut = match f.guards.po
     enter(f, label, [.VFailure(failure)])
     .Step
   },
-  .Some(.Cleanup(cb)) => invoke(cb, [], failure.at, f.depth, .Unwind(failure))
+  .Some(.Cleanup(cb)) => invoke(cb, [], failure.at, f.depth, .Unwind(failure)),
+  .Some(.EffHandler(_, _)) => unwind(f, failure)
 }
+
+fn pop_eff_guard(f: Frame, tag: Int) -> List[v.Value] / Mut {
+  let mut i = f.guards.len
+  while i > 0 {
+    i = i - 1
+    match f.guards[i] {
+      .EffHandler(t, hs) if t == tag => {
+        let kept = List[Guard].build { out =>
+          let mut j = 0
+          while j < f.guards.len {
+            if j != i { out.push(f.guards[j]) }
+            j = j + 1
+          }
+        }
+        while f.guards.len > 0 { ignore(f.guards.pop()) }
+        kept.for_each(g => f.guards.push(g))
+        return hs
+      },
+      _ => unit
+    }
+  }
+  v.invalid("missing lexical effect prompt guard")
+}
+
+fn collect_drop_defers(frames: List[Frame]) -> List[v.Value] / Mut {
+  List[v.Value].build { out =>
+    let mut fi = frames.len
+    while fi > 0 {
+      fi = fi - 1
+      let gs = frames[fi].guards
+      let mut gi = gs.len
+      while gi > 0 {
+        gi = gi - 1
+        match gs[gi] {
+          .Cleanup(cb) => out.push(cb),
+          _ => unit
+        }
+      }
+    }
+  }
+}
+
+fn run_drop_defers(f: Frame, cbs: List[v.Value], idx: Int, outcome: Result[v.Value, v.EvalFailure]) -> Control / Mut {
+  if idx >= cbs.len { return .Accept(outcome) }
+  invoke(cbs[idx], [], f.at, f.depth, .EffDropDefers(cbs, idx + 1, outcome))
+}
+
+fn merge_drop_outcome(prev: Result[v.Value, v.EvalFailure],
+                      step_res: Result[v.Value, v.EvalFailure]) -> Result[v.Value, v.EvalFailure] / {} =
+  match (prev, step_res) {
+    (p, .Ok(_)) => p,
+    (.Ok(_), .Err(e)) => .Err(e),
+    (.Err(primary), .Err(secondary)) => {
+      let extra = rules.concat([(secondary.primary, secondary.at)], secondary.suppressed)
+      .Err(primary.copy(suppressed = rules.concat(primary.suppressed, extra)))
+    }
+  }
 
 fn resume(m: Machine, f: Frame, after: Continuation, result: Result[v.Value, v.EvalFailure]) -> Control / Mut =
   match after {
@@ -269,7 +335,23 @@ fn resume(m: Machine, f: Frame, after: Continuation, result: Result[v.Value, v.E
     .ReduceResume(ctx) => match result {
       .Err(e) => .Accept(.Err(e)),
       .Ok(acc) => reduce_deliver(f, ctx, acc)
-    }
+    },
+    .EffPromptExit(tag) => {
+      ignore(pop_eff_guard(f, tag))
+      .Accept(result)
+    },
+    .EffContExit(tag) => {
+      ignore(pop_eff_guard(f, tag))
+      .Accept(result)
+    },
+    .EffHandlerExit(cont_id) => {
+      let cs = need(m.conts.get(cont_id))
+      if cs.used { return .Accept(result) }
+      cs.used = true
+      let cbs = collect_drop_defers(cs.frames)
+      run_drop_defers(f, cbs, 0, result)
+    },
+    .EffDropDefers(cbs, idx, outcome) => run_drop_defers(f, cbs, idx, merge_drop_outcome(outcome, result))
   }
 
 fn const_get(m: Machine, f: Frame, name: String) -> Control / Mut =
@@ -444,6 +526,17 @@ fn instruction(m: Machine, f: Frame, i: ir.Instr, xs: List[v.Value]) -> Control 
     .ParReduce => match xs[0] {
       .VList(items) => reduce_start(f, items, xs[1]),
       _ => v.invalid("ParReduce")
+    },
+    .EffPrompt(_) => {
+      let tag = m.next_eff_id
+      m.next_eff_id = tag + 1
+      let handlers = xs[1..<xs.len]
+      f.guards.push(.EffHandler(tag, handlers))
+      invoke(xs[0], [.VInt(tag)], at, f.depth + 1, .EffPromptExit(tag))
+    },
+    .EffPerform(op_idx) => {
+      let prompt_tag = v.int_arg(xs[0])
+      .PerformEff(prompt_tag, op_idx, xs[1..<xs.len], at)
     }
   }
 }
@@ -506,6 +599,59 @@ fn drive(m: Machine, stack: MutList[Frame], initial: Control) -> Control / Mut {
         let f = need(stack.pop())
         if stack.len == 0 { return next }
         next = resume(m, top(stack), f.after, result)
+      },
+      .ResumeCont(cont_id, arg, at, after) => {
+        let cs = need(m.conts.get(cont_id))
+        if cs.used {
+          next = .Accept(.Err(v.failure(at, "continuation already resumed")))
+        } else {
+          cs.used = true
+          if cs.frames.len == 0 {
+            next = .Accept(.Err(v.failure(at, "empty continuation")))
+          } else {
+            let caller = top(stack)
+            caller.guards.push(.EffHandler(cs.tag, cs.handlers))
+            cs.frames[0].after = .EffContExit(cs.tag)
+            let mut ci = 0
+            while ci < cs.frames.len {
+              stack.push(cs.frames[ci])
+              ci = ci + 1
+            }
+            next = .Accept(.Ok(arg))
+          }
+        }
+      },
+      .PerformEff(prompt_tag, op_idx, op_args, at) => {
+        let mut p_idx = stack.len
+        let mut found = false
+        while p_idx > 0 && !found {
+          p_idx = p_idx - 1
+          let gs = stack[p_idx].guards
+          let mut gi = gs.len
+          while gi > 0 {
+            gi = gi - 1
+            match gs[gi] {
+              .EffHandler(t, _) if t == prompt_tag => { found = true; break },
+              _ => unit
+            }
+          }
+        }
+        if !found {
+          next = .Accept(.Err(v.failure(at, "missing lexical effect handler")))
+        } else {
+          let prompt_frame = stack[p_idx]
+          let handlers = pop_eff_guard(prompt_frame, prompt_tag)
+          let captured = List[Frame].build { out =>
+            let mut ci = p_idx + 1
+            while ci < stack.len { out.push(stack[ci]); ci = ci + 1 }
+          }
+          while stack.len > p_idx + 1 { ignore(stack.pop()) }
+          let cont_id = m.next_eff_id
+          m.next_eff_id = cont_id + 1
+          ignore(m.conts.insert(cont_id, ContState(prompt_tag, handlers, captured, false)))
+          let h_cb = handlers[op_idx]
+          next = invoke(h_cb, rules.append(op_args, .VCont(cont_id)), at, prompt_frame.depth + 1, .EffHandlerExit(cont_id))
+        }
       },
       .HostCall(_, _, _) => return next,
       .NetCall(_, _, _) => return next,

@@ -48,14 +48,80 @@ pub fn param(p: t.ParamTy) -> ir.IrTy / {} = match p {
     .SVAsyncScope => .TScopedView("AsyncScope", []),
     .SVByteSlice => .TScopedView("ByteSlice", []),
     .SVHashState => .TScopedView("HashState", []),
-    .SVMutexGuard(x) => .TScopedView("MutexGuard", [ty(x)])
+    .SVMutexGuard(x) => .TScopedView("MutexGuard", [ty(x)]),
+    .SVEffCap(n, args, _) => .TScopedView(n, args.map(ty))
   },
   .PScopedFn(ps, ret, es) => .TScopedFn(ps.map(param), ty(ret), effects(es))
 }
 
+pub fn eff_op_sigs(cat: t.Catalog, eff_key: String, eff_args: List[t.Ty], eff_row: t.EffRow) -> List[(String, List[ir.IrTy], ir.IrTy, ir.IrTy)] / {} {
+  let ed = match cat.cat_effects.get(eff_key) {
+    .Some(d) => d,
+    .None => panic("unknown effect '${eff_key}' in IR lowering")
+  }
+  let tsub = Map[String, t.Ty].build { out =>
+    let mut i = 0
+    while i < ed.ed_tparams.len {
+      ignore(out.insert(ed.ed_tparams[i].tp_name, eff_args[i]))
+      i = i + 1
+    }
+  }
+  let empty_esub = Map[String, t.EffRow].build { _ => unit }
+  let es = effects(eff_row)
+  List[(String, List[ir.IrTy], ir.IrTy, ir.IrTy)].build { out =>
+    ed.ed_op_order.for_each(op_name => {
+      let op_sig = match ed.ed_ops.get(op_name) { .Some(s) => s, .None => panic("missing effect op") }
+      let ps = List[ir.IrTy].build { p_out =>
+        op_sig.fs_params.for_each(p => match p {
+          .FPVal(_, .PVal(pty), _) => p_out.push(ty(t.subst_ty(tsub, empty_esub, pty))),
+          _ => panic("invalid effect op param")
+        })
+      }
+      let ret = ty(t.subst_ty(tsub, empty_esub, match op_sig.fs_ret { .Some(r) => r, .None => t.Ty.TUnit }))
+      out.push((op_name, ps, ret, .TScopedFn(ps, ret, es)))
+    })
+  }
+}
+
+pub fn param_expanded(cat: t.Catalog, p: t.ParamTy) -> List[ir.IrTy] / {} = match p {
+  .PScopedView(.SVEffCap(name, args, effs)) => eff_op_sigs(cat, name, args, effs).map(item => item.3),
+  .PScopedFn(ps, ret, es) => {
+    let flat = List[ir.IrTy].build { out =>
+      ps.for_each(sub => param_expanded(cat, sub).for_each(x => out.push(x)))
+    }
+    [.TScopedFn(flat, ty(ret), effects(es))]
+  },
+  .PVal(.TFn(send, ps, ret, es)) => {
+    let flat = List[ir.IrTy].build { out =>
+      ps.for_each(sub => param_expanded(cat, sub).for_each(x => out.push(x)))
+    }
+    [.TFn(send, flat, ty(ret), effects(es))]
+  },
+  _ => [param(p)]
+}
+
+pub fn param_cat(cat: t.Catalog, p: t.ParamTy) -> ir.IrTy / {} = param_expanded(cat, p)[0]
+
 pub fn evidence(req: t.Req) -> ir.IrTy / {} = .TEvidence(req.req_iface.ir_name)
 
 // Direct calls supply all value parameters first, then explicit and inferred witnesses.
+pub fn formals_cat(cat: t.Catalog, fs: t.FnSig) -> List[(a.Key, List[(String, ir.IrTy)])] / {} =
+  List[(a.Key, List[(String, ir.IrTy)])].build { out =>
+    fs.fs_params.for_each(p => match p {
+      .FPVal(n, .PScopedView(.SVEffCap(eff_key, eff_args, eff_row)), at) => {
+        let ops = eff_op_sigs(cat, eff_key, eff_args, eff_row).map(item => (item.0, item.3))
+        out.push((a.Key(n, at), ops))
+      },
+      .FPVal(n, pt, at) => out.push((a.Key(n, at), [("", param_cat(cat, pt))])),
+      .FPUsing(_, _, _) => unit
+    })
+    fs.fs_params.for_each(p => match p {
+      .FPUsing(n, r, at) => out.push((a.Key(n, at), [("", evidence(r))])),
+      .FPVal(_, _, _) => unit
+    })
+    fs.fs_where.for_each(w => out.push((a.Key(w.0, w.2), [("", evidence(w.1))])))
+  }
+
 pub fn formals(fs: t.FnSig) -> List[(a.Key, ir.IrTy)] / {} =
   List[(a.Key, ir.IrTy)].build { out =>
     fs.fs_params.for_each(p => match p {

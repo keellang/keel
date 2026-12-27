@@ -100,19 +100,38 @@ fn path(outcome: Result[Unit, cfg.Flow]) -> Result[Unit, cfg.Flow] / {} = match 
   _ => outcome
 }
 
-pub fn lift(p: lc.Program, name: String, eff_params: List[String], keys: List[a.Key],
-            params: List[(a.Key, ir.IrTy)], ret: ir.IrTy, declared: Option[List[String]],
-            effects: List[String], is_scoped: Bool, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
+const EFF_ABORT_SENTINEL: String = "\u{0}__keel_eff_abort__"
+
+pub fn lift_eff(p: lc.Program, name: String, eff_params: List[String], keys: List[a.Key],
+                params: List[(a.Key, List[(String, ir.IrTy)])], ret: ir.IrTy, declared: Option[List[String]],
+                effects: List[String], is_scoped: Bool, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
   let b = cfg.create()
   let all = MutList[ir.IrTy].new()
-  keys.for_each(k => all.push(lc.capture_type(p, k)))
-  params.for_each(pair => all.push(pair.1))
+  keys.for_each(k => lc.capture_types(p, k).for_each(item => all.push(item.1)))
+  params.for_each(pair => pair.1.for_each(item => all.push(item.1)))
   let tys = all.snapshot()
   let entry = cfg.start(b, tys)
   let mut env = lc.captured_env(p, body, keys, entry.params)
+  let mut pi = 0
+  keys.for_each(k => { pi = pi + lc.capture_types(p, k).len })
   let mut i = 0
   while i < params.len {
-    env = lc.bind(env, params[i].0, entry.params[keys.len + i])
+    let (pkey, slots) = params[i]
+    if slots.len == 1 && slots[0].0 == "" {
+      env = lc.bind(env, pkey, entry.params[pi])
+      pi = pi + 1
+    } else {
+      let ops = List[(String, Int, ir.IrTy)].build { out =>
+        let mut j = 0
+        while j < slots.len {
+          let pval = entry.params[pi]
+          pi = pi + 1
+          out.push((slots[j].0, pval.0, pval.1))
+          j = j + 1
+        }
+      }
+      env = lc.bind_eff(env, pkey, ops)
+    }
     i = i + 1
   }
   let c = lc.Ctx(p, b, env, name, ret, tys, [], .None, is_scoped)
@@ -125,21 +144,26 @@ pub fn lift(p: lc.Program, name: String, eff_params: List[String], keys: List[a.
   .Ok(unit)
 }
 
+pub fn lift(p: lc.Program, name: String, eff_params: List[String], keys: List[a.Key],
+            params: List[(a.Key, ir.IrTy)], ret: ir.IrTy, declared: Option[List[String]],
+            effects: List[String], is_scoped: Bool, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut =
+  lift_eff(p, name, eff_params, keys, params.map(pair => (pair.0, [("", pair.1)])), ret, declared, effects, is_scoped, body)
+
 pub fn named(p: lc.Program, name: String, captures: List[a.Key], prefix: List[(a.Key, ir.IrTy)],
              fs: t.FnSig, body: ast.Expr) -> Result[Unit, cfg.Flow] / Mut {
-  let params = x.concat(prefix, lt.formals(fs))
+  let params = x.concat(prefix.map(pair => (pair.0, [("", pair.1)])), lt.formals_cat(p.cat, fs))
   let eff_params = List[String].build { out =>
     fs.fs_tparams.for_each(tp => { if tp.tp_bound == t.CapBound.CapEffect { out.push(tp.tp_name) } })
   }
   let mut is_scoped = false
   let mut i = 0
   while i < params.len {
-    match params[i].1 {
+    params[i].1.for_each(slot => match slot.1 {
       .TScopedMut(_) => is_scoped = true,
       .TScopedView(_, _) => is_scoped = true,
       .TScopedFn(_, _, _) => is_scoped = true,
       _ => unit
-    }
+    })
     i = i + 1
   }
   let declared: Option[List[String]] = match fs.fs_effs {
@@ -147,14 +171,19 @@ pub fn named(p: lc.Program, name: String, captures: List[a.Key], prefix: List[(a
     .None => .None
   }
   let ret = lt.ty(x.get(p.notes.returns.get(a.span_key(fs.fs_at))))
-  lift(p, name, eff_params, captures, params, ret, declared, lc.effects(p, body), is_scoped, body)
+  lift_eff(p, name, eff_params, captures, params, ret, declared, lc.effects(p, body), is_scoped, body)
 }
 
 fn captured(c: lc.Ctx, keys: List[a.Key]) -> Result[List[(Int, ir.IrTy)], cfg.Flow] / Mut {
   let out = MutList[(Int, ir.IrTy)].new()
   let mut i = 0
   while i < keys.len {
-    out.push(lc.slot(c.env, keys[i])?)
+    let key = keys[i]
+    let id = a.binding_key(key)
+    match c.env.eff_slots.get(id) {
+      .Some(ops) => ops.for_each(op => out.push((op.1, op.2))),
+      .None => out.push(lc.slot(c.env, key)?)
+    }
     i = i + 1
   }
   .Ok(out.snapshot())
@@ -387,6 +416,18 @@ fn recovery(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, item: ast.Expr) -> Result[Int
     .Err(err) => return .Err(err)
   }
   let failure = cfg.result(c.b, handler)?
+  if c.p.cat.cat_effects.len > 0 {
+    let prim = lc.emit(c, at, .TString, .FieldGet("primary"), [failure])
+    let sent = lc.emit(c, at, .TString, .Lit(.LString(EFF_ABORT_SENTINEL)), [])
+    let is_abort = lc.emit(c, at, .TBool, .Binary("=="), [prim, sent])
+    let reraise = cfg.target(c.b, [])
+    let catch_blk = cfg.target(c.b, [])
+    cfg.branch(c.b, is_abort, reraise, catch_blk)
+    cfg.enter(c.b, reraise)
+    ignore(lc.emit(c, at, .TNever, .Panic, [prim]))
+    cfg.finish(c.b, .Unreachable)
+    cfg.enter(c.b, catch_blk)
+  }
   cfg.goto_target(c.b, join, [lc.emit(c, at, ty, .Variant("Result", "Err"), [failure])])
   cfg.result(c.b, join)
 }
@@ -513,8 +554,25 @@ fn generic_index(c: lc.Ctx, e: ast.Expr) -> Bool / Mut {
 
 record Call(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, callee: ast.Expr, args: List[ast.Expr], tail: Bool)
 
+fn eff_arg_values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut {
+  let args = MutList[Int].new()
+  let mut i = 0
+  while i < items.len {
+    let item = items[i]
+    match item.node {
+      .EVar(n) => match c.env.names.get(n) {
+        .Some(.EffCap(ops)) => ops.for_each(op => args.push(op.1)),
+        _ => args.push(sub(c, item)?)
+      },
+      _ => args.push(sub(c, item)?)
+    }
+    i = i + 1
+  }
+  .Ok(args.snapshot())
+}
+
 fn operands(site: Call) -> Result[List[Int], cfg.Flow] / Mut {
-  let vs = values(site.c, site.args)?
+  let vs = eff_arg_values(site.c, site.args)?
   let ws = x.fallback(site.c.p.notes.arguments.get(a.expr_key(site.callee)), [])
   if ws.len == 0 { return .Ok(vs) }
   let ids = MutList[Int].new()
@@ -581,6 +639,7 @@ fn variable_call(site: Call, n: String) -> Result[Int, cfg.Flow] / Mut {
       direct(site, x.get(c.p.local_names.get(id)), x.concat(ids, operands(site)?))
     },
     .Some(.Value(_, _)) => indirect(site),
+    .Some(.EffCap(_)) => .Err(.Rejected(x.error("E_SCOPED", "effect capability '${n}' is not directly callable", "call", site.at))),
     .None if c.p.cat.cat_fns.contains(n) => direct(site, n, operands(site)?),
     .None => .Ok(lc.emit(c, site.at, site.ty, .Construct(n), operands(site)?))
   }
@@ -599,6 +658,20 @@ fn field_call(site: Call, recv: ast.Expr, member: String) -> Result[Int, cfg.Flo
   let c = site.c
   match recv.node {
     .EVar(n) => {
+      match c.env.names.get(n) {
+        .Some(.EffCap(ops)) => {
+          let mut oi = 0
+          while oi < ops.len {
+            if ops[oi].0 == member {
+              let args = eff_arg_values(c, site.args)?
+              return .Ok(lc.emit(c, site.at, site.ty, .CallIndirect, x.concat([ops[oi].1], args)))
+            }
+            oi = oi + 1
+          }
+          panic("missing effect op '${member}'")
+        },
+        _ => unit
+      }
       let nominal = c.p.cat.cat_nominals.contains(n) && !c.env.names.contains(n) &&
         !c.p.cat.cat_local_consts.contains(n)
       if n == "Bytes" && unshadowed(c, n) {
@@ -720,6 +793,7 @@ fn variable(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, n: String) -> Result[Int, cfg.F
       let (_, body) = x.get(c.p.notes.locals.get(id))
       function_value(c, e, ty, x.get(c.p.local_names.get(id)), captured(c, lc.capture_keys(c.p, body))?)
     },
+    .Some(.EffCap(_)) => .Err(.Rejected(x.error("E_SCOPED", "effect capability '${n}' cannot be used as a first-class value", "var", e.at))),
     .None => match c.p.notes.refs.get(a.expr_key(e)) {
       .Some(.RefConst(k)) => .Ok(lc.emit(c, e.at, ty, .ConstGet(k), [])),
       .Some(.RefFn(k)) => function_value(c, e, ty, k, []),
@@ -738,6 +812,300 @@ fn field(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, recv: ast.Expr, name: String) -> R
       _ => .Ok(lc.emit(c, e.at, ty, .FieldGet(name), [sub(c, recv)?]))
     }
   }
+}
+
+fn eff_id_closure(c: lc.Ctx, at: diag.Span, ty: ir.IrTy) -> Int / Mut {
+  let b = cfg.create()
+  let entry = cfg.start(b, [ty])
+  let fn_ty = ir.IrTy.TScopedFn([ty], ty, [])
+  wrapper(c, at, fn_ty, b, "eff_id", [ty], .Some([]), entry.params[0].0, [])
+}
+
+fn eff_payload_ty(ps: List[ir.IrTy]) -> ir.IrTy / {} =
+  if ps.len == 0 { ir.IrTy.TUnit } else if ps.len == 1 { ps[0] } else { .TTuple(ps) }
+
+fn eff_arm_closure(c: lc.Ctx, arm: ast.HandlerArm, info: a.EffArmInfo,
+                   is_tail_ctl: Bool, ret_override: Option[ir.IrTy]) -> Result[Int, cfg.Flow] / Mut {
+  let param_tys = info.eai_param_tys.map(lt.ty)
+  let ret_ty = match ret_override { .Some(r) => r, .None => lt.ty(info.eai_ret_ty) }
+  let arm_effs = lc.effects(c.p, arm.ha_body)
+  let name = lc.fresh_name(c.p, "eff_arm")
+  let keys = lc.capture_keys(c.p, arm.ha_body)
+  let b = cfg.create()
+  let all_tys = MutList[ir.IrTy].new()
+  let cap_vals = captured(c, keys)?
+  cap_vals.for_each(v => all_tys.push(v.1))
+  let mut i = 0
+  while i < param_tys.len { all_tys.push(param_tys[i]); i = i + 1 }
+  let mut has_k_param = false
+  let k_fn_ty = ir.IrTy.TScopedFn([lt.ty(info.eai_ret_ty)], ret_ty, [])
+  match ret_override {
+    .Some(_) => {
+      has_k_param = true
+      all_tys.push(k_fn_ty)
+    },
+    .None => unit
+  }
+  let tys = all_tys.snapshot()
+  let entry = cfg.start(b, tys)
+  let mut env = lc.captured_env(c.p, arm.ha_body, keys, entry.params)
+  let base = cap_vals.len
+  i = 0
+  while i < param_tys.len {
+    env = lc.bind(env, a.Key(arm.ha_params[i].0, arm.ha_params[i].1), entry.params[base + i])
+    i = i + 1
+  }
+  if has_k_param {
+    match info.eai_k_name {
+      .Some((k_name, k_at)) => env = lc.bind(env, a.Key(k_name, k_at), entry.params[base + param_tys.len]),
+      .None => unit
+    }
+  }
+  let arm_ctx = lc.Ctx(c.p, b, env, name, ret_ty, tys, [], .None, true)
+  if is_tail_ctl {
+    let k_pair = x.get(info.eai_k_name)
+    let id_cb = eff_id_closure(arm_ctx, arm.ha_at, ret_ty)
+    let next_env = lc.bind(arm_ctx.env, a.Key(k_pair.0, k_pair.1), (id_cb, ir.IrTy.TScopedFn([ret_ty], ret_ty, [])))
+    let tail_ctx = arm_ctx.copy(env = next_env)
+    match expr(tail_ctx, arm.ha_body, true) {
+      .Ok(v) => cfg.finish(b, .Return(v)),
+      .Err(.Stopped) => unit,
+      .Err(err) => return .Err(err)
+    }
+  } else {
+    match expr(arm_ctx, arm.ha_body, true) {
+      .Ok(v) => cfg.finish(b, .Return(v)),
+      .Err(.Stopped) => unit,
+      .Err(err) => return .Err(err)
+    }
+  }
+  c.p.functions.push(ir.Func(name, [], tys, ret_ty, .None, arm_effs, entry.label, b.blocks.snapshot(), false))
+  let closure_ps = if has_k_param { rules.append(param_tys, k_fn_ty) } else { param_tys }
+  let closure_ty = ir.IrTy.TScopedFn(closure_ps, ret_ty, arm_effs)
+  .Ok(lc.emit(c, arm.ha_at, closure_ty, .ClosureMake(name), cap_vals.map(v => v.0)))
+}
+
+fn eff_abort_closure(c: lc.Ctx, arm: ast.HandlerArm, info: a.EffArmInfo,
+                     cell_id: Int, payload_ty: ir.IrTy) -> Int / Mut {
+  let param_tys = info.eai_param_tys.map(lt.ty)
+  let ret_ty = lt.ty(info.eai_ret_ty)
+  let opt_ty = ir.IrTy.TOption(payload_ty)
+  let cell_ty = ir.IrTy.TCell(opt_ty)
+  let b = cfg.create()
+  let tys = x.concat([cell_ty], param_tys)
+  let entry = cfg.start(b, tys)
+  let payload_id: Int = if param_tys.len == 0 {
+    cfg.emit(b, arm.ha_at, .TUnit, .Lit(.LUnit), [])
+  } else if param_tys.len == 1 {
+    entry.params[1].0
+  } else {
+    let ids = List[Int].build { out =>
+      let mut i = 0
+      while i < param_tys.len { out.push(entry.params[1 + i].0); i = i + 1 }
+    }
+    cfg.emit(b, arm.ha_at, payload_ty, .TupleMake, ids)
+  }
+  let some_id = cfg.emit(b, arm.ha_at, opt_ty, .Variant("Option", "Some"), [payload_id])
+  ignore(cfg.emit(b, arm.ha_at, .TUnit, .CellSet, [entry.params[0].0, some_id]))
+  let sent_id = cfg.emit(b, arm.ha_at, .TString, .Lit(.LString(EFF_ABORT_SENTINEL)), [])
+  ignore(cfg.emit(b, arm.ha_at, .TNever, .Panic, [sent_id]))
+  cfg.finish(b, .Unreachable)
+  let name = lc.fresh_name(c.p, "eff_abort")
+  c.p.functions.push(ir.Func(name, [], tys, ret_ty, .None, [], entry.label, b.blocks.snapshot(), false))
+  let fn_ty = ir.IrTy.TScopedFn(param_tys, ret_ty, [])
+  lc.emit(c, arm.ha_at, fn_ty, .ClosureMake(name), [cell_id])
+}
+
+fn eff_perform_closure(c: lc.Ctx, at: diag.Span, op_idx: Int, param_tys: List[ir.IrTy],
+                       ret_ty: ir.IrTy, tag_id: Int) -> Int / Mut {
+  let b = cfg.create()
+  let tys = x.concat([ir.IrTy.TInt], param_tys)
+  let entry = cfg.start(b, tys)
+  let perf_args = entry.params.map(p => p.0)
+  let res = cfg.emit(b, at, ret_ty, .EffPerform(op_idx), perf_args)
+  cfg.finish(b, .Return(res))
+  let name = lc.fresh_name(c.p, "eff_perf")
+  c.p.functions.push(ir.Func(name, [], tys, ret_ty, .None, [], entry.label, b.blocks.snapshot(), false))
+  let fn_ty = ir.IrTy.TScopedFn(param_tys, ret_ty, [])
+  lc.emit(c, at, fn_ty, .ClosureMake(name), [tag_id])
+}
+
+fn handle_expr(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, arms: List[ast.HandlerArm],
+               cap_name: String, cap_at: diag.Span, body: ast.Expr, tail: Bool) -> Result[Int, cfg.Flow] / Mut {
+  let at = e.at
+  let info = x.get(c.p.notes.eff_handles.get(a.expr_key(e)))
+  let op_order = info.ehi_op_order
+  let arm_by_idx = Map[Int, (ast.HandlerArm, a.EffArmInfo)].build { out =>
+    let mut i = 0
+    while i < arms.len {
+      ignore(out.insert(info.ehi_arms[i].eai_op_idx, (arms[i], info.ehi_arms[i])))
+      i = i + 1
+    }
+  }
+  if !info.ehi_is_prompt && !info.ehi_has_abort {
+    // Tier 1: Direct lexical capability passing (zero prompt, zero overhead, CTFE-eligible).
+    let ops = MutList[(String, Int, ir.IrTy)].new()
+    let mut oi = 0
+    while oi < op_order.len {
+      let (arm, ainfo) = x.get(arm_by_idx.get(oi))
+      let is_tail = ainfo.eai_mode == a.HandlerArmMode.ModeTailCtl
+      let cb = eff_arm_closure(c, arm, ainfo, is_tail, .None)?
+      ops.push((op_order[oi], cb, x.get(c.b.def_tys.get(cb))))
+      oi = oi + 1
+    }
+    let body_env = lc.bind_eff(c.env, a.Key(cap_name, cap_at), ops.snapshot())
+    return expr(c.copy(env = body_env), body, tail)
+  }
+  if !info.ehi_is_prompt && info.ehi_has_abort {
+    // Tier 2: Abortive / structured cancellation via per-handler TCell + RecoverEnter.
+    let ops = MutList[(String, Int, ir.IrTy)].new()
+    let abort_cells = MutList[(ast.HandlerArm, a.EffArmInfo, Int, ir.IrTy)].new()
+    let mut oi = 0
+    while oi < op_order.len {
+      let (arm, ainfo) = x.get(arm_by_idx.get(oi))
+      if ainfo.eai_mode == a.HandlerArmMode.ModeAbort {
+        let p_ty = eff_payload_ty(ainfo.eai_param_tys.map(lt.ty))
+        let opt_ty = ir.IrTy.TOption(p_ty)
+        let none_id = lc.emit(c, arm.ha_at, opt_ty, .Variant("Option", "None"), [])
+        let cell_id = lc.emit(c, arm.ha_at, .TCell(opt_ty), .CellNew, [none_id])
+        let cb = eff_abort_closure(c, arm, ainfo, cell_id, p_ty)
+        ops.push((op_order[oi], cb, x.get(c.b.def_tys.get(cb))))
+        abort_cells.push((arm, ainfo, cell_id, p_ty))
+      } else {
+        let is_tail = ainfo.eai_mode == a.HandlerArmMode.ModeTailCtl
+        let cb = eff_arm_closure(c, arm, ainfo, is_tail, .None)?
+        ops.push((op_order[oi], cb, x.get(c.b.def_tys.get(cb))))
+      }
+      oi = oi + 1
+    }
+    let handler = cfg.target(c.b, [.TFailure])
+    let join = cfg.target(c.b, [ty])
+    handler.incoming = true
+    ignore(lc.emit(c, at, .TUnit, .RecoverEnter(handler.label), []))
+    let body_env = lc.bind_eff(c.env, a.Key(cap_name, cap_at), ops.snapshot())
+    let body_ctx = c.copy(env = body_env, guards = rules.append(c.guards, ir.Opcode.RecoverExit), enclosing = .None)
+    match sub(body_ctx, body) {
+      .Ok(v) => {
+        ignore(lc.emit(c, at, .TUnit, .RecoverExit, []))
+        cfg.goto_target(c.b, join, [v])
+      },
+      .Err(.Stopped) => unit,
+      .Err(err) => return .Err(err)
+    }
+    let failure = cfg.result(c.b, handler)?
+    let prim = lc.emit(c, at, .TString, .FieldGet("primary"), [failure])
+    let sent = lc.emit(c, at, .TString, .Lit(.LString(EFF_ABORT_SENTINEL)), [])
+    let is_abort = lc.emit(c, at, .TBool, .Binary("=="), [prim, sent])
+    let check_blk = cfg.target(c.b, [])
+    let reraise_blk = cfg.target(c.b, [])
+    cfg.branch(c.b, is_abort, check_blk, reraise_blk)
+    cfg.enter(c.b, reraise_blk)
+    ignore(lc.emit(c, at, .TNever, .Panic, [prim]))
+    cfg.finish(c.b, .Unreachable)
+    cfg.enter(c.b, check_blk)
+    let aborts = abort_cells.snapshot()
+    let mut ai = 0
+    while ai < aborts.len {
+      let (arm, ainfo, cell_id, p_ty) = aborts[ai]
+      let opt_ty = ir.IrTy.TOption(p_ty)
+      let cur_opt = lc.emit(c, arm.ha_at, opt_ty, .CellGet, [cell_id])
+      let is_some = lc.emit(c, arm.ha_at, .TBool, .TagIs("Some"), [cur_opt])
+      let matched = cfg.target(c.b, [])
+      let next_blk = cfg.target(c.b, [])
+      cfg.branch(c.b, is_some, matched, next_blk)
+      cfg.enter(c.b, matched)
+      let none_reset = lc.emit(c, arm.ha_at, opt_ty, .Variant("Option", "None"), [])
+      ignore(lc.emit(c, arm.ha_at, .TUnit, .CellSet, [cell_id, none_reset]))
+      let payload = lc.emit(c, arm.ha_at, p_ty, .Payload(0), [cur_opt])
+      let mut arm_env = c.env
+      let p_tys = ainfo.eai_param_tys.map(lt.ty)
+      if p_tys.len == 1 {
+        arm_env = lc.bind(arm_env, a.Key(arm.ha_params[0].0, arm.ha_params[0].1), (payload, p_tys[0]))
+      } else if p_tys.len >= 2 {
+        let mut pi = 0
+        while pi < p_tys.len {
+          let elem = lc.emit(c, arm.ha_at, p_tys[pi], .TupleGet(pi), [payload])
+          arm_env = lc.bind(arm_env, a.Key(arm.ha_params[pi].0, arm.ha_params[pi].1), (elem, p_tys[pi]))
+          pi = pi + 1
+        }
+      }
+      join_path(c, join, expr(c.copy(env = arm_env), arm.ha_body, false))?
+      cfg.enter(c.b, next_blk)
+      ai = ai + 1
+    }
+    // No cell matched: this abort belongs to an outer lexical handler.
+    ignore(lc.emit(c, at, .TNever, .Panic, [prim]))
+    cfg.finish(c.b, .Unreachable)
+    return cfg.result(c.b, join)
+  }
+  // Tier 3: One-shot delimited continuations (EffPrompt + EffPerform).
+  let unit_val = lc.unit_value(c, at)
+  let h_ids = MutList[Int].new()
+  let direct_cbs = MutList[(Int, Int, ir.IrTy)].new()
+  let mut oi = 0
+  while oi < op_order.len {
+    let (arm, ainfo) = x.get(arm_by_idx.get(oi))
+    if ainfo.eai_mode == a.HandlerArmMode.ModeControl || ainfo.eai_mode == a.HandlerArmMode.ModeAbort {
+      h_ids.push(eff_arm_closure(c, arm, ainfo, false, .Some(ty))?)
+    } else {
+      let is_tail = ainfo.eai_mode == a.HandlerArmMode.ModeTailCtl
+      let cb = eff_arm_closure(c, arm, ainfo, is_tail, .None)?
+      direct_cbs.push((oi, cb, x.get(c.b.def_tys.get(cb))))
+      h_ids.push(unit_val)
+    }
+    oi = oi + 1
+  }
+  // Lift body_fn(captured_vars..., direct_closures..., prompt_tag: Int) -> ty.
+  let b = cfg.create()
+  let keys = lc.capture_keys(c.p, body)
+  let cap_vals = captured(c, keys)?
+  let dir_list = direct_cbs.snapshot()
+  let body_tys = MutList[ir.IrTy].new()
+  cap_vals.for_each(v => body_tys.push(v.1))
+  dir_list.for_each(d => body_tys.push(d.2))
+  body_tys.push(.TInt)
+  let tys = body_tys.snapshot()
+  let entry = cfg.start(b, tys)
+  let mut body_env = lc.captured_env(c.p, body, keys, entry.params)
+  let tag_id = entry.params[cap_vals.len + dir_list.len].0
+  let body_name = lc.fresh_name(c.p, "eff_body")
+  let body_effs = lc.effects(c.p, body)
+  let tmp_ctx = lc.Ctx(c.p, b, body_env, body_name, ty, tys, [], .None, true)
+  let dir_map = Map[Int, (Int, ir.IrTy)].build { out =>
+    let mut di = 0
+    while di < dir_list.len {
+      let slot = entry.params[cap_vals.len + di]
+      ignore(out.insert(dir_list[di].0, slot))
+      di = di + 1
+    }
+  }
+  let ops = MutList[(String, Int, ir.IrTy)].new()
+  oi = 0
+  while oi < op_order.len {
+    let (_, ainfo) = x.get(arm_by_idx.get(oi))
+    match dir_map.get(oi) {
+      .Some(slot) => ops.push((op_order[oi], slot.0, slot.1)),
+      .None => {
+        let p_tys = ainfo.eai_param_tys.map(lt.ty)
+        let r_ty = lt.ty(ainfo.eai_ret_ty)
+        let pcb = eff_perform_closure(tmp_ctx, at, oi, p_tys, r_ty, tag_id)
+        ops.push((op_order[oi], pcb, x.get(b.def_tys.get(pcb))))
+      }
+    }
+    oi = oi + 1
+  }
+  body_env = lc.bind_eff(body_env, a.Key(cap_name, cap_at), ops.snapshot())
+  let body_ctx = tmp_ctx.copy(env = body_env)
+  match expr(body_ctx, body, true) {
+    .Ok(v) => cfg.finish(b, .Return(v)),
+    .Err(.Stopped) => unit,
+    .Err(err) => return .Err(err)
+  }
+  c.p.functions.push(ir.Func(body_name, [], tys, ty, .None, body_effs, entry.label, b.blocks.snapshot(), false))
+  let body_fn_ty = ir.IrTy.TScopedFn([.TInt], ty, body_effs)
+  let body_cb = lc.emit(c, at, body_fn_ty, .ClosureMake(body_name),
+    x.concat(cap_vals.map(v => v.0), dir_list.map(d => d.1)))
+  .Ok(lc.emit(c, at, ty, .EffPrompt(op_order.len), x.concat([body_cb], h_ids.snapshot())))
 }
 
 fn node(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, tail: Bool) -> Result[Int, cfg.Flow] / Mut {
@@ -810,7 +1178,8 @@ fn node(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, tail: Bool) -> Result[Int, cfg.Flow
     .EIf(cond, yes, no) => conditional(c, at, ty, cond, yes, no, tail),
     .EMatch(scrut, arms) => match_expr(c, ty, scrut, arms, tail),
     .ETry(item) => propagate(c, at, ty, item),
-    .ERecover(item) => recovery(c, at, ty, item)
+    .ERecover(item) => recovery(c, at, ty, item),
+    .EHandle(_, arms, cap, cap_at, body) => handle_expr(c, e, ty, arms, cap, cap_at, body, tail)
   }
 }
 
