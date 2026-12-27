@@ -558,3 +558,60 @@ pub fn test_fip_reuse_incremental_cache_isolation() -> Result[Unit, String] / {I
   bc.remove_tree(dir)
   .Ok(unit)
 }
+
+pub fn test_reuse_rejects_outer_loop_join_origin() -> Result[Unit, String] / {IO, Mut} {
+  // An outer-loop record flowing through an `if/else` FreshJoin inside a loop
+  // must never be reused/cleared because subsequent loop iterations re-pass
+  // that origin slot without re-executing its allocation.
+  let src = [
+    "record Pair(a: Int, b: Int)",
+    "fn foo(n: Int) -> Int / IO {",
+    "  let r = Pair(1, 2)",
+    "  let mut acc = 0",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    let x = if i < 2 { r } else { Pair(3, 4) }",
+    "    let t = x.copy(a = 10 + i)",
+    "    acc = acc + t.a + t.b",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "fn main() -> Int / IO = foo(3)"
+  ].join("\n")
+  let v = ir_opt.optimize(ir_opt.default_config(), ir_source.lower("reuse_outer_origin.keel", src)?)?
+  let (plans, _) = lreuse.analyze_program(iv.program(v))
+  let foo_plan = match plans.get("foo") {
+    .Some(p) => p,
+    .None => return .Err("missing reuse plan for foo")
+  }
+  if foo_plan.sites.len != 0 {
+    return .Err("expected 0 reuse sites in foo for outer-loop FreshJoin origin, got ${foo_plan.sites.len}")
+  }
+
+  let dir = make_temp_dir("outer_origin")?
+  let rt_cache = path.join(dir, "rt_cache")
+  io.create_dir(rt_cache)?
+  let policy = bc.Policy.CacheReadWrite(rt_cache)
+  let rt_dir = lc.default_runtime_dir()?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe = path.join(dir, "reuse_outer${suffix}")
+  defer { bc.remove_tree(dir) }
+  ignore(ibuild.build_single_file_native_with_reuse(
+    policy, false, .None, .Some("-O2"), false, true, .ArchHost, rt_dir, exe, v
+  )?)
+  let (rc, out_b, _) = lc.run_executable_args(exe, [], .None, [])?
+  let out_s = out_b.to_string()?
+  if rc != 0 || !has_sub(out_s, "41") {
+    return .Err("expected rc=0 and output containing 41 with --opt-reuse on outer-loop FreshJoin, got rc=${rc} out=${out_s}")
+  }
+  let (rc_s, out_sb, _) = lc.run_executable_args(
+    exe, [], .None,
+    [("KEEL_GC_STRESS", "1"), ("KEEL_GC_NURSERY_BYTES", "65536")]
+  )?
+  let out_ss = out_sb.to_string()?
+  if rc_s != 0 || !has_sub(out_ss, "41") {
+    return .Err("expected rc=0 and output containing 41 under KEEL_GC_STRESS=1, got rc=${rc_s} out=${out_ss}")
+  }
+  .Ok(unit)
+}

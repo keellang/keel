@@ -1,8 +1,12 @@
+import package std module path
 import package keel_compiler module ir.ir
 import package keel_compiler module ir.ir_opt
 import package keel_compiler module ir.ir_source
 import package keel_compiler module ir.ir_text
 import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module llvm.llvm_compile as lc
+import package keel_compiler module build.build_cache as bc
+import package keel_compiler module build.incremental_build as ibuild
 import package keel_compiler module build.opt_verify as ov_z3
 import package keel_compiler module eval.ir_eval
 import package keel_compiler module eval.eval_value as ev
@@ -206,5 +210,97 @@ pub fn test_aegraph_z3_translation_validation() -> Result[Unit, String] / {IO, M
   let mut sat = false
   neg.for_each(res => match res.fr_status { .Sat(_) => sat = true, _ => unit })
   if !sat { return .Err("Z3 failed to falsify (x ^ y) ^ y -> y") }
+  .Ok(unit)
+}
+
+pub fn test_aegraph_bbc_unbatched_push_byte_parity() -> Result[Unit, String] / {IO, Async, Mut} {
+  // Reproduces `01_scalar_hash::make_buffer`: e-graph deduplicates `literal 8()`
+  // between the second `push_byte` and `i = i + 8`, forcing byte 0 onto the
+  // unbatched inline `push_byte` path inside a `bbc` loop before bytes 1..7 batch.
+  let src = [
+    "fn make_buf(size: Int) -> Bytes / {} {",
+    "  Bytes.build { b =>",
+    "    let mut s = 0x123456789abcdef0",
+    "    let mut i = 0",
+    "    while i < size {",
+    "      s = s.wrapping_add(-7046029254386353131)",
+    "      let z = s ^ (s >>> 31)",
+    "      b.push_byte(z & 255)",
+    "      b.push_byte((z >>> 8) & 255)",
+    "      b.push_byte((z >>> 16) & 255)",
+    "      b.push_byte((z >>> 24) & 255)",
+    "      b.push_byte((z >>> 32) & 255)",
+    "      b.push_byte((z >>> 40) & 255)",
+    "      b.push_byte((z >>> 48) & 255)",
+    "      b.push_byte((z >>> 56) & 255)",
+    "      i = i + 8",
+    "    }",
+    "  }",
+    "}",
+    "fn main() -> Int / {} {",
+    "  let buf = make_buf(64)",
+    "  let mut h = 0",
+    "  let mut i = 0",
+    "  while i < buf.len {",
+    "    h = h.wrapping_mul(31).wrapping_add(buf.byte_at(i))",
+    "    i = i + 1",
+    "  }",
+    "  h & 127",
+    "}"
+  ].join("\n")
+  let unopt = ir_source.lower("eg_bbc.keel", src)?
+  let (base_v, _) = optimized(ir_opt.default_config(), unopt)?
+  let (eg_v, _) = optimized(ir_opt.egraph_config(), unopt)?
+  let ev_base = await run(base_v)
+  let ev_eg = await run(eg_v)
+  if ev_base != ev_eg { return .Err("eval parity mismatch: base=${ev_base} egraph=${ev_eg}") }
+
+  let base_dir = if io.platform().0 == "windows" {
+    match io.get_env("TEMP") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "."
+    }
+  } else {
+    match io.get_env("TMPDIR") {
+      .Ok(.Some(t)) if t != "" => t,
+      _ => "/tmp"
+    }
+  }
+  let dir = path.join(base_dir, "aegraph_bbc_${io.monotonic_ns()}")
+  io.create_dir(dir)?
+  let rt_cache = path.join(dir, "rt_cache")
+  io.create_dir(rt_cache)?
+  defer { bc.remove_tree(dir) }
+  let policy = bc.Policy.CacheReadWrite(rt_cache)
+  let rt_dir = lc.default_runtime_dir()?
+  let suffix = if io.platform().0 == "windows" { ".exe" } else { "" }
+  let exe_base = path.join(dir, "base${suffix}")
+  let exe_eg = path.join(dir, "egraph${suffix}")
+  ignore(ibuild.build_single_file_native_with_reuse(
+    policy, false, .None, .Some("-O2"), false, false, .ArchHost, rt_dir, exe_base, base_v
+  )?)
+  ignore(ibuild.build_single_file_native_with_reuse(
+    policy, false, .None, .Some("-O2"), false, false, .ArchHost, rt_dir, exe_eg, eg_v
+  )?)
+  let ev_raw = match (await ir_eval.eval_program(base_v)).result {
+    .Ok(x) => ev.show_value(x),
+    .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  let (rc_base, out_base_b, _) = lc.run_executable_args(exe_base, [], .None, [])?
+  let (rc_eg, out_eg_b, _) = lc.run_executable_args(exe_eg, [], .None, [])?
+  let out_base = out_base_b.to_string()?
+  let out_eg = out_eg_b.to_string()?
+  let want = "value: ${ev_raw}"
+  let mut matched = false
+  let ob = out_base.bytes()
+  let wb = want.bytes()
+  let mut si = 0
+  while si + wb.len <= ob.len {
+    if ob[si..<(si + wb.len)] == wb { matched = true }
+    si = si + 1
+  }
+  if rc_base != 0 || rc_eg != 0 || out_base != out_eg || !matched {
+    return .Err("native parity mismatch: eval=${ev_raw} base_rc=${rc_base} eg_rc=${rc_eg} base=${out_base} egraph=${out_eg}")
+  }
   .Ok(unit)
 }
