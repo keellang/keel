@@ -239,8 +239,13 @@ The [Stage 4 dogfood report](dogfood_v03.md) records execution evidence for recu
 
 ```ebnf
 file           = gap [ "package" id [ "version" string ] gap ] [ "module" modPath gap ]
-                 { headerImport gap } { [ vis ] decl gap } EOF ;
+                 { headerImport gap } { topItem gap } EOF ;
+topItem        = { attr gap } ( [ vis ] ( decl | macroDecl ) | externDecl | macroCall ) ;
 vis            = "pub" | "internal" ;
+attr           = "#" "[" ( "cfg" "(" cfgPred ")" | "derive" "(" nonempty(id) ")" ) "]" ;
+cfgPred        = ( "all" | "any" ) "(" list(cfgPred) ")" | "not" "(" cfgPred ")"
+               | ( "os" | "arch" | "target" | "feature" ) "=" string
+               | "always" | "never" | "true" | "false" | id ;
 headerImport   = [ "pub" ] "import" "module" modPath [ "as" id ]
                | [ "pub" ] "import" "package" id [ "version" string ] [ "module" modPath ] [ "as" id ]
                | "import" "extension" qualified "." ( "*" | id ) ;
@@ -249,13 +254,20 @@ importDecl     = "import" "module" modPath [ "as" id ]
                | "import" "extension" qualified "." ( "*" | id ) ;
 decl           = fnDecl | constDecl | recordDecl | classDecl | enumDecl
                | ifaceDecl | witnessDecl | extDecl | constraintDecl ;
+externDecl     = [ vis ] "extern" '"C"' externFn
+               | "extern" '"C"' "{" gap { [ vis ] externFn gap } "}" ;
+externFn       = [ "unsafe" ] "fn" id [ typeParams ] "(" list(param) ")" result ;
+macroDecl      = "macro" id "(" macroParams ")" ( [ "=" ] quoteBlock | "{" gap quoteBlock gap "}" ) ;
+macroParams    = [ ".." id [ "," ] | id { "," id } [ "," ".." id ] [ "," ] ] ;
+quoteBlock     = "quote" "{" { "$" [ ".." ] id | token } "}" ;
+macroCall      = qualified "!" "(" list(macroArg) ")" ;
 
 constDecl      = "const" id [ ":" type ] "=" expr ;
 fnDecl         = [ "unsafe" ] "fn" id [ typeParams ] "(" list(param) ")" result body ;
-recordDecl     = "record" id [ typeParams ] "(" list(field) ")" [ conforms methods ] ;
-classDecl      = "class" id [ typeParams ] "(" list(classField) ")" [ conforms ] [ methods ] ;
+recordDecl     = [ "opaque" ] "record" id [ typeParams ] "(" list(field) ")" [ conforms ] [ methods ] ;
+classDecl      = [ "opaque" ] "class" id [ typeParams ] "(" list(classField) ")" [ conforms ] [ methods ] ;
 classField     = [ "mut" ] id ":" type ;
-enumDecl       = "enum" id [ typeParams ] [ conforms ] "{" gap { caseDecl [ "," ] gap } { method gap } "}" ;
+enumDecl       = [ "opaque" ] "enum" id [ typeParams ] [ conforms ] "{" gap { caseDecl [ "," ] gap } { method gap } "}" ;
 caseDecl       = id [ "(" list(field) ")" ] ;
 ifaceDecl      = "interface" id [ typeParams ] "{" gap { [ vis ] [ "unsafe" ] "fn" id sig gap } "}" ;
 witnessDecl    = "witness" id [ typeParams ] ":" ifaceRef "for" type [ whereClause ] methods ;
@@ -293,9 +305,13 @@ suffix         = "(" list(arg) ")" | "[" nonempty(type) "]" | "[" expr "]"
 arg            = expr | "using" ":" id [ "[" nonempty(type) "]" ] ;
 trailingBlk    = "{" gap [ nonempty(id) "=>" ] statements "}" ;
 atom           = int | float | string | interpolatedString | bytes | rune | "true" | "false" | "unit" | "(" ")" | id
-               | "(" expr ")" | "(" expr "," nonempty(expr) ")" | block | "unsafe" block | lambda | "[" list(expr) "]"
+               | "(" expr ")" | "(" expr "," nonempty(expr) ")" | block | "unsafe" block | lambda
+               | "[" list(expr) "]" | listComp | mapComp | macroCall
                | "." id [ "(" list(expr) ")" ] | ifExpr | whileExpr | loopExpr
                | "break" [ expr ] | "continue" | "return" [ expr ] | matchExpr | "recover" block ;
+listComp       = "[" expr compClause { compClause } "]" ;
+mapComp        = "{" gap expr ":" gap expr gap compClause { gap compClause } gap "}" ;
+compClause     = "for" pattern "in" expr { "if" expr } ;
 lambda         = ( id | "(" list(id) ")" ) "=>" expr ;
 matchExpr      = "match" expr "{" gap { pattern [ "if" binary(1) ] "=>" expr [ "," ] gap } "}" ;
 tuplePattern   = "(" pattern "," nonempty(pattern) ")" ;
