@@ -64,14 +64,41 @@ Benchmark names note: `04_graph_bfs` and `08_adt_eval` do not exist in `d:\proje
 - `tests/self_hosted` (default, `-j 2`): `179 passed; 0 failed; 0 filtered out` (`220.4s` warm cache)
 - `tests/self_hosted` (`--opt-reuse`, `-j 2`): `179 passed; 0 failed; 0 filtered out` (`438.0s` cold cache)
 
-## Follow-Up Recommendations (Before Considering Default-On)
+## Follow-Up Fixes Implemented & Measured (This Branch)
 
-1. **`--opt-egraph`**:
-   - Avoid aborting `try_emit_push_byte_batch` on `.Lit(_)` definitions used after `last_end` (literals are rematerializable), so deduplicating constants like `8()` does not break 8-byte `store i64` fusion (`1 + 7` byte stores).
-   - Run `ir_aegraph` only once (or only when pure rewrite candidates exist) instead of up to `max_rounds` + post-inline rounds, and replace `ir_text`-based string keys if compile-time profiling on larger `--opt` builds shows overhead.
-   - Make `ir_opt_mut.dfs` iterative so `--emit-llvm --opt --project compiler` stops overflowing the call stack.
-   - Wire `--opt-egraph` into `cli_main.keel` and `keel test` if it is meant to be user-accessible beyond legacy CLI commands.
-2. **`--opt-reuse`**:
-   - Skip `compute_active_handlers`/`idom`/liveness setup when a function has no `.Copy` and no `.Variant` instructions (avoiding most of the `+4.0%` compile-time tax on functions with zero reuse candidates).
-   - Decouple `opt_fdisp` from `opt_reuse` in `llvm_emit.keel:1370` to match `llvm_reloc.keel:242`.
-   - Broaden coverage (e.g., parameter-unique or interprocedural FIP annotations) if allocation reduction on real workloads like `02_gc_trees_barriers` / `03_json_ast_utf8` / `12_gc_lifecycle` is desired; intraprocedural-only reuse hits 0 sites on all 11 sampled benchmarks.
+1. **`try_emit_push_byte_batch` rematerializable `.Lit(_)` escapes** (`compiler/llvm/llvm_emit_unbox.keel`): allow `.Lit(_)` definitions inside `[start, last_end)` to escape `last_end`, materializing them via `emit_unbox_lit` before the batch branch so both fast and slow paths initialize `%slots` and unboxed registers/allocas.
+   - Restores `; keel.push_byte_batch count=8` (`pbb_count8=1, pbb_count7=0`) in `01_scalar_hash` under `--opt-egraph`, with all 4 configs matching `CHECKSUM=5a608c385b7ae798` (`base=9.463ms`, `egraph=7.426ms`, `reuse=8.956ms`, `both=9.827ms`).
+   - Added `; keel.push_byte_batch count=8` assertion in `tests/self_hosted/src/aegraph_test.keel`.
+2. **Iterative CFG/dominator walks across `compiler/ir/`** — eliminates 512-frame `E_PANIC: stack overflow` during `--emit-llvm --opt --project compiler` and `keel test --opt-egraph --project tests/self_hosted`:
+   - `compiler/ir/ir_opt_mut.keel` (`dfs`, `reach`, `visit_dom_mut`)
+   - `compiler/ir/ir_licm.keel` (`dfs`, `reach`)
+   - `compiler/ir/ir_ranges.keel` (`dfs`)
+   - `compiler/ir/ir_opt.keel` (`dfs`, `reach`, `visit_dom`)
+   - `compiler/ir/ir_aegraph.keel` (`visit`)
+   - `compiler/ir/ir_sroa.keel` (`dfs_reach`, `dfs_post`)
+   - `compiler/ir/ir_inline.keel` (`dfs_post`)
+3. **`llvm_reuse.analyze_func` fast-exit** (`compiler/llvm/llvm_reuse.keel`): pre-scan for `.Copy` / `.Variant` before building CFG/handler/dominator/escape/liveness structures (preserving `st_funcs_analyzed = 1`).
+   - Cut unoptimized `compiler --emit-llvm --opt-reuse` overhead from **`+3.5s` (`+4.0%`, `86.7s -> 90.2s`)** down to **`+0.4s` (`+0.5%`, `78.5s -> 78.9s`)**.
+4. **CLI & `opt_fdisp` wiring consistency**:
+   - `compiler/llvm/llvm_emit.keel`: decoupled `opt_fdisp = m.use_tbaa && !has_dbg` (matching `llvm_reloc.keel:242`).
+   - Wired `--opt-egraph` through `compiler/cli/cli_main.keel` (`cmd_build`, `cmd_run`, `cmd_test`), `compiler/cli/cli_test.keel`, and `compiler/build/incremental_build.keel` (`test_batch_key_with_egraph`, `build_cached_test_graph_with_egraph`; `2459/2500 LOC`).
+
+### Post-Follow-Up Measurements & Verification (`-j 2`)
+
+- `python scripts/lint_guards.py`: `1061 checks, 0 errors, 8 advisory warnings`
+- Fixed point across distinct CWDs (`cwd_a` vs `cwd b`): `stage1.ll == stage2.ll == a463ab657d53f41f` (`471,650 KiB`)
+- `compiler --emit-llvm` (optimized IR, first full completion on `compiler/`):
+  - `--opt`: `125.4s`, `513,156 KiB` (`sha16=9521aeb5c16d5201`)
+  - `--opt --opt-egraph`: `133.9s` (**`+8.5s` / `+6.8%`**), `511,587 KiB` (**`-1,569 KiB` / `-0.31%`**)
+  - `--opt --opt-reuse`: `134.1s` (**`+8.7s` / `+6.9%`**), `513,121 KiB` (`-35 KiB`), **`4` copy + `464` variant** reuse sites (vs `0` copy + `7` variant unoptimized)
+- `keel run --release --opt-egraph --no-cache -j 2 --project 01_scalar_hash`: `rc=0`, `CHECKSUM=5a608c385b7ae798`
+- `tests/differential/export_corpus.py --verify --jobs 2`: `32/32` passed, `0` failed
+- `tests/self_hosted` (`-j 2`):
+  - default: `179 passed; 0 failed; 0 filtered out` (`361.3s`)
+  - `--opt-egraph`: `179 passed; 0 failed; 0 filtered out` (`380.5s`)
+  - `--opt-reuse`: `179 passed; 0 failed; 0 filtered out` (`384.9s`)
+
+### Remaining Notes Before Considering Default-On
+
+- Keep both flags opt-in: all 11 sampled `keel-benchmarks` workloads still show `0` `young_allocs` reduction / `0` FIP reuse sites, though optimized compiler IR itself unlocks `4` copy + `464` variant sites (`--opt-reuse`) and `-1,569 KiB` IR (`--opt-egraph`).
+- Next step if pursuing default-on: benchmark an optimized self-hosted compiler binary built with `--opt-reuse` and/or `--opt-egraph` (end-to-end compile throughput & GC stats), and consider running `ir_aegraph` only once per function to cut its `+6.8%` compile-time tax.
