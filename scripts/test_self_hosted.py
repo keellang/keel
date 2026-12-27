@@ -1359,7 +1359,24 @@ def suite_five_way_parity(keel):
             assert d5_json["status"] == "panic" and "stack overflow" in d5_json["failure"]["primary"], (
                 f"expected maxCallDepth=5 stack overflow even with fastExec: {d5_json}"
             )
-            return 2
+            # Regression: OP_CALL_DIRECT_FAST deopt into runSyncVM must push frames iteratively (no JS RangeError).
+            deep_src = os.path.join(tmp, "wasm_wave3_deep_fast.keel")
+            deep_wasm = os.path.join(tmp, "wasm_wave3_deep_fast.wasm")
+            write_file(
+                deep_src,
+                "fn deep_sum(d: Int) -> Int / {} = if d <= 0 { 0 } else { 1 + deep_sum(d - 1) }\n"
+                "fn main() -> (Int, String) / {} {\n"
+                "  let s = deep_sum(2000)\n"
+                "  let ov = match recover { deep_sum(5000) } { .Err(f) => f.primary, .Ok(_) => \"ok\" }\n"
+                "  (s, ov)\n"
+                "}\n",
+            )
+            run_cmd([keel, "--emit-wasm", deep_wasm, "--file", deep_src])
+            deep_json = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, deep_wasm]).stdout.decode("utf-8"))
+            assert deep_json["status"] == "ok" and deep_json["value"] == '(2000, "stack overflow")', (
+                f"deep fastExec recursion mismatch: {deep_json}"
+            )
+            return 3
 
         def _check_native_wave3_guards():
             nw3_src = os.path.join(tmp, "native_wave3_guard.keel")
@@ -3942,7 +3959,15 @@ def suite_runtime_dir_precedence(keel):
         env = make_env()
         env.pop("KEEL_RUNTIME_DIR", None)
         env.pop("KEEL_JVM_RUNTIME_DIR", None)
-        env["KEEL_HOME"] = os.path.join(tmp, "keel_home")
+        keel_home = os.path.join(tmp, "keel_home")
+        if not IS_WIN:
+            # Exercise symlinked directory prefixes (e.g. macOS /var -> /private/var) in ensure_dir_all.
+            os.makedirs(keel_home, exist_ok=True)
+            keel_home_link = os.path.join(tmp, "keel_home_link")
+            os.symlink(keel_home, keel_home_link)
+            env["KEEL_HOME"] = keel_home_link
+        else:
+            env["KEEL_HOME"] = keel_home
 
         native_out = os.path.join(decoy, "out" + EXE_EXT)
         run_cmd([fake_keel, "--no-cache", "--emit-native", native_out, "--file", src], cwd=decoy, env=env)
@@ -3950,12 +3975,25 @@ def suite_runtime_dir_precedence(keel):
         checks += 1
 
         if has_jvm:
-            jar_out = os.path.join(decoy, "out.jar")
-            run_cmd([fake_keel, "--emit-jvm", jar_out, "--file", src], cwd=decoy, env=env)
-            with zipfile.ZipFile(jar_out) as zf:
-                rt_bytes = zf.read("KeelRt.class")
-            assert rt_bytes[:4] == b"\xca\xfe\xba\xbe", f"decoy KeelRt.class leaked into jar: {rt_bytes[:12]!r}"
-            checks += 1
+            has_prebuilt_jvm = any(os.path.isfile(os.path.join(jvm_src, f)) for f in ("keel-rt.jar", "KeelRt.class"))
+            java_home = env.get("JAVA_HOME", "")
+            jh_bin = os.path.join(java_home, "bin") if java_home else ""
+            java_cand = os.path.join(jh_bin, "java" + EXE_EXT) if jh_bin else ""
+            javac_cand = os.path.join(jh_bin, "javac" + EXE_EXT) if jh_bin else ""
+            java_bin = java_cand if (java_cand and os.path.isfile(java_cand)) else shutil.which("java")
+            javac_bin = javac_cand if (javac_cand and os.path.isfile(javac_cand)) else shutil.which("javac")
+            jdk21_ready = bool(java_bin and javac_bin and _check_java_major(java_bin, javac_bin) >= 21)
+            if has_prebuilt_jvm or jdk21_ready:
+                jar_out = os.path.join(decoy, "out.jar")
+                run_cmd([fake_keel, "--emit-jvm", jar_out, "--file", src], cwd=decoy, env=env)
+                with zipfile.ZipFile(jar_out) as zf:
+                    rt_bytes = zf.read("KeelRt.class")
+                assert rt_bytes[:4] == b"\xca\xfe\xba\xbe", f"decoy KeelRt.class leaked into jar: {rt_bytes[:12]!r}"
+                checks += 1
+            elif os.environ.get("KEEL_REQUIRE_JVM") == "1":
+                raise AssertionError("KEEL_REQUIRE_JVM=1 but JDK >= 21 not found for runtime_dir_precedence")
+            else:
+                print("[SKIP] runtime_dir_precedence: jvm (JDK >= 21 not installed)", flush=True)
     return checks
 
 

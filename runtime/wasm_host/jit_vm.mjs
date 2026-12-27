@@ -1254,6 +1254,40 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
                   }
                 }
               }
+              if (!callee.termsDecoded) decodeFnTerms(rt.stepDecoder, callee);
+              if (callee.terms && !callee.canSuspend) {
+                cur.pc = pc;
+                sp++;
+                if (sp > maxSp) maxSp = sp;
+                depth = nextDepth;
+                rt.vmSp = sp + 1;
+                code = callee.vmCode || rt.ensureVmOps(callee);
+                let nextFrame = vmStack[sp];
+                const needSlots = callee.slotCount;
+                if (!nextFrame) {
+                  nextFrame = { fn: null, slots: makePacked(Math.max(needSlots, 32), undefined), pc: 0, guards: null, retDst: 0 };
+                  vmStack[sp] = nextFrame;
+                } else if (!nextFrame.slots || nextFrame.slots.length < needSlots) {
+                  nextFrame.slots = makePacked(Math.max(needSlots, 32), undefined);
+                }
+                const cslots = nextFrame.slots, cp = callee.params, sargs = site.args, n = site.argc;
+                for (let i = 0; i < n; i++) cslots[cp[i]] = slots[sargs[i]];
+                aux = callee.vmAux;
+                big = callee.vmBig;
+                vcall = callee.vmCall;
+                vschema = callee.vmSchema;
+                sites = callee.vmSites;
+                edges = callee.edges;
+                nextFrame.fn = callee;
+                nextFrame.pc = callee.vmEntry;
+                nextFrame.guards = null;
+                nextFrame.retDst = d;
+                cur = nextFrame;
+                fn = callee;
+                slots = cslots;
+                pc = callee.vmEntry;
+                continue;
+              }
               cur.pc = pc;
               rt.vmSp = sp + 1;
               const sargs = site.args, n = site.argc, cargs = new Array(n);
