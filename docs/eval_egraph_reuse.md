@@ -79,14 +79,14 @@ Benchmark names note: `04_graph_bfs` and `08_adt_eval` do not exist in `d:\proje
    - `compiler/ir/ir_inline.keel` (`dfs_post`)
 3. **`llvm_reuse.analyze_func` fast-exit** (`compiler/llvm/llvm_reuse.keel`): pre-scan for `.Copy` / `.Variant` before building CFG/handler/dominator/escape/liveness structures (preserving `st_funcs_analyzed = 1`).
    - Cut unoptimized `compiler --emit-llvm --opt-reuse` overhead from **`+3.5s` (`+4.0%`, `86.7s -> 90.2s`)** down to **`+0.4s` (`+0.5%`, `78.5s -> 78.9s`)**.
-4. **CLI & `opt_fdisp` wiring consistency**:
-   - `compiler/llvm/llvm_emit.keel`: decoupled `opt_fdisp = m.use_tbaa && !has_dbg` (matching `llvm_reloc.keel:242`).
-   - Wired `--opt-egraph` through `compiler/cli/cli_main.keel` (`cmd_build`, `cmd_run`, `cmd_test`), `compiler/cli/cli_test.keel`, and `compiler/build/incremental_build.keel` (`test_batch_key_with_egraph`, `build_cached_test_graph_with_egraph`; `2459/2500 LOC`).
+4. **CLI & `opt_fdisp` wiring**:
+   - `compiler/llvm/llvm_emit.keel`: keep `opt_fdisp = opt_reuse && !has_dbg` (decoupling broke archived-seed `bootstrap-linux-x64` convergence `stage2.ll != stage3.ll`, which commits `6f0797a`/`f661487` intentionally guard against; documented inline).
+   - Wired `--opt-egraph` into `cli_main.keel` (`cmd_build`, `cmd_run`, `cmd_test`), `cli_test.keel`, and `incremental_build.keel` (`test_batch_key_with_egraph`, `build_cached_test_graph_with_egraph`; `2459/2500 LOC`).
 
 ### Post-Follow-Up Measurements & Verification (`-j 2`)
 
 - `python scripts/lint_guards.py`: `1061 checks, 0 errors, 8 advisory warnings`
-- Fixed point across distinct CWDs (`cwd_a` vs `cwd b`): `stage1.ll == stage2.ll == a463ab657d53f41f` (`471,650 KiB`)
+- Fixed point across distinct CWDs (`cwd_a` vs `cwd b`): `stage1.ll == stage2.ll == a463ab657d53f41f` (`471,650 KiB`, pre-`opt_fdisp` revert; final commit verified by archived-seed `bootstrap-linux-x64` CI)
 - `compiler --emit-llvm` (optimized IR, first full completion on `compiler/`):
   - `--opt`: `125.4s`, `513,156 KiB` (`sha16=9521aeb5c16d5201`)
   - `--opt --opt-egraph`: `133.9s` (**`+8.5s` / `+6.8%`**), `511,587 KiB` (**`-1,569 KiB` / `-0.31%`**)
