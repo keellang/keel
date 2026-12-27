@@ -9,7 +9,9 @@
 
 # Keel v1.4.0
 
-**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std` 1.4.0), and **59 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
+**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std`), pure-Keel ecosystem packages under `packages/`, and **64 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
+
+> **Post-`v1.4.0` progress on `main` (`3f4b244`, PRs `#63`–`#148` — unreleased):** Waves 6.1–10 4-target perf optimizations (Wave 10 `01–17` GM: Windows Native `0.950× C`, Linux Native `0.919× C`, WASM `0.778×–0.866×` Node V8, opt-in `KEEL_GC_POLICY=arena` + `INV-062` Phase 1b `scoped fn` stack arena), Wave 11 modern `std` (`std.{str,fmt,math,rand,time,codec,algo,url}`), Wave 12 ergonomics (`std.{optics,lazy}`, List/Map comprehensions, `#[cfg(...)]` / `--cfg`, `#[derive(Eq, Hashable, Show, Lenses)]`), and Wave 13 pure-Keel `packages/` (`keel_crypto`, `keel_json`, `keel_toml`, `keel_csv`, `keel_regex`). See [CHANGELOG.md](CHANGELOG.md) and [docs/roadmap.md](docs/roadmap.md).
 
 - **Website & Live Playground:** [keellang.github.io](https://keellang.github.io) (powered by [keellang/keel-playground](https://github.com/keellang/keel-playground))
 - **Benchmarks (11 workloads × 3 OSes):** [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks)
@@ -23,7 +25,15 @@
 4. **Abstraction**: Package-internal inference with explicit `pub` contracts, contextual `opaque` nominal types (`[pub|internal] opaque record|class|enum`), generics `[T]`, nominal `interface` + explicit `witness` (`using:`), lexical `import extension`, and lexical `unsafe`.
 5. **Execution & Meta**: Bounded CTFE `const` (`10,000` steps / `64` frames) and a single-lowering Semantic Verified SSA IR (`pub opaque enum Verified`) targeting Native (LLVM), WebAssembly, JVM, and CLR.
 
-Under `/ IO`, `io.*` builtins provide strict UTF-8 / binary file I/O, framed stdio, environment, directory, metadata, shell-free subprocesses, and `defer`-backed advisory file locks. Non-blocking async networking and monotonic timers live under `net.*` (`/ {IO, Async}`, backed by `kqueue` on macOS/BSD, `epoll` on Linux, and native `IOCP` on Windows). Projects opt into the compiler-bundled standard library via `std = { builtin = "std" }` in `keel.toml` (`std.{io,fs,cli,env,process,path,test,net,http}`).
+Under `/ IO`, `io.*` builtins provide strict UTF-8 / binary file I/O, framed stdio, environment, directory, metadata, shell-free subprocesses, and `defer`-backed advisory file locks. Non-blocking async networking and monotonic timers live under `net.*` (`/ {IO, Async}`, backed by `kqueue` on macOS/BSD, `epoll` on Linux, and native `IOCP` on Windows). Projects opt into the compiler-bundled standard library via `std = { builtin = "std" }` in `keel.toml` (`std.{io,fs,cli,env,process,path,test,net,http,simd,str,fmt,math,rand,time,codec,algo,url,optics,lazy}`).
+
+## Bundled In-Tree Pure-Keel Packages (`packages/`, Wave 13)
+
+- `packages/keel_crypto` (`0.1.0`) — constant-time `ct_eq`, SHA-256 (FIPS 180-4), HMAC-SHA256, PBKDF2-HMAC-SHA256, BLAKE2b (RFC 7693)
+- `packages/keel_json` (`0.1.0`) — strict RFC 8259 parser, `Json` DOM + RFC 6901 JSON Pointer, deterministic sorted-key serializer
+- `packages/keel_toml` (`0.1.0`) — TOML 1.0 parser, typed `TomlValue` model, canonical sorted-key serializer
+- `packages/keel_csv` (`0.1.0`) — RFC 4180 CSV/TSV parser & writer with header-keyed records
+- `packages/keel_regex` (`0.1.0`) — pure `/ {}` linear-time `O(N × M)` ReDoS-free Thompson NFA + lockstep PikeVM regex engine
 
 ## Ecosystem Repositories (Single Responsibility)
 
@@ -66,9 +76,9 @@ Prebuilt v1.4.0 archives with `SHA256SUMS.txt` are published on [GitHub Releases
 
 - [docs/spec.md](docs/spec.md) — Keel v1.2 5-Axis Core language specification.
 - [docs/roadmap.md](docs/roadmap.md) — release history, self-hosted compiler layers, and post-1.0 milestones.
-- [docs/invariants.md](docs/invariants.md) — compiler layers, complexity budgets, and guards (`INV-001`–`INV-087`).
+- [docs/invariants.md](docs/invariants.md) — compiler layers, complexity budgets, and guards (`INV-001`–`INV-090`).
 - [docs/adr/0001-native-abi-v2.md](docs/adr/0001-native-abi-v2.md) — Native ABI v2 (inline bump-pointer nursery & unboxed numeric arrays).
-- [proofs/TCB.md](proofs/TCB.md) — verification boundary for all 59 audited theorems (`FV-1`–`FV-4`, `cabi_check`).
+- [proofs/TCB.md](proofs/TCB.md) — verification boundary for all 64 audited theorems (`FV-1`–`FV-4`, `cabi_check`).
 - [compiler/keel.toml](compiler/keel.toml) — self-hosted compiler manifest (`1.4.0`).
 
 ## Build & Test
@@ -102,4 +112,4 @@ keel --list
 opam exec --switch=keel-fv -- make -C proofs verify
 ```
 
-Verifies all **59 audited top-level theorems** (`Admitted = 0`, `coqchk`, `Print Assumptions`, `clightgen` sync, and `FV-4` oracle differential checks) in the `keel-fv` opam switch (Rocq 9.1.1, Iris 4.5.0, CompCert 3.17, VST 3.2beta).
+Verifies all **64 audited top-level theorems** (`Admitted = 0`, `coqchk`, `Print Assumptions`, `clightgen` sync, and `FV-4` oracle differential checks) in the `keel-fv` opam switch (Rocq 9.1.1, Iris 4.5.0, CompCert 3.17, VST 3.2beta).
