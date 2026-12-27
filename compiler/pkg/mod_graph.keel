@@ -9,6 +9,8 @@ import module syntax.attrs
 import module syntax.lexer
 import module syntax.macros
 import module syntax.parser
+import module syntax.script
+import module syntax.script_macros
 import module pkg.manifest
 import module pkg.git_validate as gv
 import module pkg.paths
@@ -117,16 +119,18 @@ pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, 
   .Ok(Targets(has_lib, has_bin, lib_file, entry_file))
 }
 
+fn script_info_of(su: ast.ScriptUnit) -> ScriptInfo / {} =
+  ScriptInfo(su.su_stmts, su.su_entry_bindings.map(b => (b.sb_name, b.sb_at, b.sb_mut)), su.su_omitted_pub_fns)
+
 pub fn single_file_with_cfg(source: String, text: String, root_kind: RootKind,
                             env: attrs.CfgEnv) -> Result[Graph, diag.Diag] / {} {
-  if paths.is_skeg_path(source) {
-    return .Err(diag.Diag("E_PARSE",
-      "Skeg (.skeg) parsing is not yet wired in pkg.mod_graph (awaiting Slice A1 merge): ${source}",
-      [("source", diag.Span(source, 0, if text.byte_len() > 0 { 1 } else { 0 }, 1, 1))]))
-  }
   let (dir, stem) = paths.single(source)
   let pkg = PkgId("<single>", "0.0.0", dir)
   let id = ModId(pkg, [stem])
+  if paths.is_skeg_path(source) {
+    let su = script.parse_script_file(source, text, env, pkg_macro_key(pkg), pkg.pk_name)?
+    return .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, su.su_file, [], "", .Some(script_info_of(su)))], [], []))
+  }
   let file = parser.parse_file_with_cfg(source, text, env)?
   .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [], "", .None)], [], []))
 }
@@ -490,7 +494,8 @@ record ParsedMod(
   pm_is_macro: Bool,
   pm_tokens: List[lexer.Token],
   pm_locals: List[macros.MacroDef],
-  pm_script: Option[ScriptInfo]
+  pm_script: Option[ScriptInfo],
+  pm_script_collected: Option[script_macros.ScriptCollected]
 )
 
 record MacroCtx(
@@ -732,12 +737,18 @@ fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.
                    pkg_key: String, pkg_name: String) -> Result[ParsedMod, diag.Diag] / {} {
   match kind {
     .KindSkeg => {
-      // TODO(skeg-wire): replace with syntax.script.parse_script_bytes(file, raw, env)
-      // when merging Slice A1 (skeg/a1-syntax) with Slice B (skeg/b-pkg).
-      // Do NOT fall back to .keel parsing.
-      return .Err(diag.Diag("E_PARSE",
-        "Skeg (.skeg) parsing is not yet wired in pkg.mod_graph (awaiting Slice A1 merge): ${file}",
-        [("source", diag.Span(file, 0, if raw.len > 0 { 1 } else { 0 }, 1, 1))]))
+      let toks = lexer.lex_script_bytes(file, raw)?
+      let source = match raw.to_string() {
+        .Ok(text) => text,
+        .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
+      }
+      if !script.has_script_macro_syntax(toks) {
+        let su = script.parse_script_tokens(toks, env, pkg_key, pkg_name)?
+        return .Ok(ParsedMod(file, source, su.su_file, su.su_file.f_imports, false, [], [], .Some(script_info_of(su)), .None))
+      }
+      let sc = script_macros.collect_script_macros(toks, env, 0, pkg_key, pkg_name)?
+      let empty_ast = ast.File(.None, .None, [], [])
+      return .Ok(ParsedMod(file, source, empty_ast, sc.sc_header.sh_imports, true, toks, sc.sc_locals, .None, .Some(sc)))
     },
     .KindKeel => ()
   }
@@ -749,7 +760,7 @@ fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.
       .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
     }
     let imps = collect_imports(tree)
-    return .Ok(ParsedMod(file, source, tree, imps, false, [], [], .None))
+    return .Ok(ParsedMod(file, source, tree, imps, false, [], [], .None, .None))
   }
   let (locals, stripped) = macros.collect_module_macros(toks, env, 0, pkg_key, pkg_name)?
   let source = match raw.to_string() {
@@ -758,7 +769,7 @@ fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.
   }
   let imps = scan_imports_from_tokens(stripped)
   let empty_ast = ast.File(.None, .None, [], [])
-  .Ok(ParsedMod(file, source, empty_ast, imps, true, stripped, locals, .None))
+  .Ok(ParsedMod(file, source, empty_ast, imps, true, stripped, locals, .None, .None))
 }
 
 fn pkg_macro_key(pkg: PkgId) -> String / {} = "${pkg.pk_name}@${pkg.pk_version}@${pkg.pk_root}"
@@ -1013,6 +1024,7 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
       let need_env = pm.pm_is_macro || pm.pm_locals.len > 0 || mm_ns.len > 0 || mm_pub_ns.len > 0 || mm_private.len > 0 || dep_digests.len > 0
       let mut macro_digest = ""
       let mut final_ast = pm.pm_ast
+      let mut final_script = pm.pm_script
       if need_env {
         let env_id = mctx.next_env_id
         mctx.next_env_id = env_id + 1
@@ -1022,8 +1034,17 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
         let mod_mm = macros.ModuleMacros(env_id, pkg_macro_key(id.md_pkg), stamped_locals, mm_ns, mm_pub_ns, mm_private, macro_digest)
         push_mod_macros(mctx, index, mod_mm)
         if pm.pm_is_macro {
-          let expanded = macros.expand_with_envs(mctx.envs, env_id, pm.pm_tokens)?
-          final_ast = parser.parse_expanded_tokens_with_cfg(expanded, catalog.cfg_env, true)?
+          match pm.pm_script_collected {
+            .Some(sc) => {
+              let su = script.parse_script_collected_with_envs(sc, mctx.envs, env_id, catalog.cfg_env)?
+              final_ast = su.su_file
+              final_script = .Some(script_info_of(su))
+            },
+            .None => {
+              let expanded = macros.expand_with_envs(mctx.envs, env_id, pm.pm_tokens)?
+              final_ast = parser.parse_expanded_tokens_with_cfg(expanded, catalog.cfg_env, true)?
+            }
+          }
           validate_headers(final_ast, id, alt_pkg_name)?
           let final_imps = collect_imports(final_ast)
           if final_imps.len != edges.len {
@@ -1032,7 +1053,7 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
           }
         }
       }
-      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, final_ast, edges, macro_digest, pm.pm_script)))
+      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, final_ast, edges, macro_digest, final_script)))
       .Ok(unit)
     }
   }
