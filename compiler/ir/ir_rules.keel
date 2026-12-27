@@ -1,8 +1,10 @@
 package keel_compiler version "1.4.0"
 module ir.ir_rules
 
+import module check.types as ct
 import module ir.ir
 import module support.ordered_map
+import module support.symbol
 
 pub fn has[T: Data](xs: List[T], x: T) -> Bool / {} {
   let mut i = 0
@@ -76,7 +78,7 @@ pub fn children(t: ir.IrTy) -> List[ir.IrTy] / {} = match t {
   .TTuple(xs) => xs, .TNominal(_, xs) => xs, .TScopedView(_, xs) => xs,
   .TFn(_, ps, ret, _) => append(ps, ret), .TScopedFn(ps, ret, _) => append(ps, ret),
   .TUnit => [], .TBool => [], .TInt => [], .TFloat => [], .TRune => [],
-  .TString => [], .TBytes => [], .TRange => [], .TFailure => [], .TNever => [],
+  .TString => [], .TBytes => [], .TRange => [], .TFailure => [], .TNever => [], .TAny => [],
   .TU8x16 => [], .TI32x4 => [], .TI64x2 => [], .TF64x2 => [],
   .TVar(_) => [], .TEvidence(_) => []
 }
@@ -215,4 +217,182 @@ pub fn buildable(schemas: List[(String, ir.Schema)], t: ir.IrTy) -> Bool / {} = 
     .Some(.Record(_)) => true, .Some(.Poly(_, .Record(_))) => true, _ => false
   },
   _ => false
+}
+
+fn ir_eff_rank(name: String) -> Int / {} = match name {
+  "IO" => 0, "Async" => 1, "Mut" => 2, _ => 3
+}
+
+fn compare_ir_eff(a: String, b: String) -> Int / {} {
+  let ra = ir_eff_rank(a)
+  let rb = ir_eff_rank(b)
+  if ra != rb { return ra - rb }
+  if ra == 3 { ct.compare_eff_var_name(a, b) } else { 0 }
+}
+
+fn norm_ir_effs(es: List[String]) -> List[String] / {} =
+  List[String].build { out =>
+    let mut i = 0
+    while i < es.len {
+      let e = es[i]
+      let mut pos = out.len
+      while pos > 0 {
+        let prev = match out.get(pos - 1) { .Some(v) => v, .None => panic("eff index") }
+        if compare_ir_eff(e, prev) < 0 { pos = pos - 1 } else { break }
+      }
+      let dup = if pos > 0 {
+        match out.get(pos - 1) { .Some(v) => compare_ir_eff(e, v) == 0, .None => false }
+      } else { false }
+      if !dup {
+        out.push(e)
+        let mut j = out.len - 1
+        while j > pos {
+          let prev = match out.get(j - 1) { .Some(v) => v, .None => panic("eff index") }
+          out.set(j, prev)
+          j = j - 1
+        }
+        out.set(pos, e)
+      }
+      i = i + 1
+    }
+  }
+
+fn show_ir_effs(es: List[String]) -> String / {} {
+  let items = norm_ir_effs(es)
+  if items.len == 0 { return "/ {}" }
+  if items.len == 1 { return "/ ".concat(items[0]) }
+  "/ {".concat(items.join(", ")).concat("}")
+}
+
+fn canonical_ir_app(name: String, args: List[ir.IrTy]) -> String / {} =
+  if args.len == 0 { name } else { "${name}[${args.map(canonical_ir_type_name).join(", ")}]" }
+
+fn canonical_ir_fn(ps: List[ir.IrTy], ret: ir.IrTy, es: List[String]) -> String / {} =
+  "fn(${ps.map(canonical_ir_type_name).join(", ")}) -> ${canonical_ir_type_name(ret)} ${show_ir_effs(es)}"
+
+pub fn canonical_ir_type_name(t: ir.IrTy) -> String / {} = match t {
+  .TUnit => "Unit", .TBool => "Bool", .TInt => "Int", .TFloat => "Float",
+  .TRune => "Rune", .TString => "String", .TBytes => "Bytes", .TRange => "Range",
+  .TFailure => "Failure", .TNever => "Never", .TAny => "Any",
+  .TU8x16 => "U8x16", .TI32x4 => "I32x4", .TI64x2 => "I64x2", .TF64x2 => "F64x2",
+  .TVar(v) => v,
+  .TOption(a) => "Option[${canonical_ir_type_name(a)}]",
+  .TList(a) => "List[${canonical_ir_type_name(a)}]",
+  .TSet(a) => "Set[${canonical_ir_type_name(a)}]",
+  .TMutList(a) => "MutList[${canonical_ir_type_name(a)}]",
+  .TMutSet(a) => "MutSet[${canonical_ir_type_name(a)}]",
+  .TAtomic(a) => "Atomic[${canonical_ir_type_name(a)}]",
+  .TMutex(a) => "Mutex[${canonical_ir_type_name(a)}]",
+  .TChannel(a) => "Channel[${canonical_ir_type_name(a)}]",
+  .TTask(a) => "Task[${canonical_ir_type_name(a)}]",
+  .TResult(a, b) => "Result[${canonical_ir_type_name(a)}, ${canonical_ir_type_name(b)}]",
+  .TMap(a, b) => "Map[${canonical_ir_type_name(a)}, ${canonical_ir_type_name(b)}]",
+  .TMutMap(a, b) => "MutMap[${canonical_ir_type_name(a)}, ${canonical_ir_type_name(b)}]",
+  .TTuple(items) => "(${items.map(canonical_ir_type_name).join(", ")})",
+  .TNominal(n, args) => canonical_ir_app(n, args),
+  .TFn(send, ps, ret, es) => (if send { "Sendable " } else { "" }).concat(canonical_ir_fn(ps, ret, es)),
+  .TScopedMut(a) => "scoped mut ${canonical_ir_type_name(a)}",
+  .TScopedView(n, args) => canonical_ir_app("scoped ${n}", args),
+  .TScopedFn(ps, ret, es) => "scoped ".concat(canonical_ir_fn(ps, ret, es)),
+  .TCell(a) => "cell[${canonical_ir_type_name(a)}]",
+  .TEvidence(n) => "evidence ${n}"
+}
+
+pub fn canonical_ir_type_info(t: ir.IrTy) -> (Int, String) / {} {
+  let name = canonical_ir_type_name(t)
+  (symbol.canonical_type_id(name), name)
+}
+
+pub fn has_ir_tvar(t: ir.IrTy) -> Bool / {} = match t {
+  .TVar(_) => true,
+  _ => {
+    let xs = children(t)
+    let mut i = 0
+    while i < xs.len {
+      if has_ir_tvar(xs[i]) { return true }
+      i = i + 1
+    }
+    false
+  }
+}
+
+pub fn is_type_info_method(name: String) -> Bool / {} =
+  name == "TypeInfo.eq" || name == "TypeInfo.hash" || name == "TypeInfo.show"
+
+fn ty_uses_type_info(t: ir.IrTy) -> Bool / {} = match t {
+  .TAny => true,
+  .TNominal(n, _) if n == "TypeInfo" => true,
+  _ => {
+    let xs = children(t)
+    let mut i = 0
+    while i < xs.len {
+      if ty_uses_type_info(xs[i]) { return true }
+      i = i + 1
+    }
+    false
+  }
+}
+
+fn schema_uses_type_info(s: ir.Schema) -> Bool / {} {
+  let fs = fields(s)
+  let mut i = 0
+  while i < fs.len {
+    if ty_uses_type_info(fs[i].field_ty) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn op_uses_type_info(op: ir.Opcode) -> Bool / {} = match op {
+  .AnyBox(_, _) => true,
+  .AnyTypeInfo => true,
+  .AnyCast(_, _) => true,
+  .Construct(n) => n == "TypeInfo",
+  .Variant(n, _) => n == "TypeInfo",
+  .EvidenceMake(n) => n == "TypeInfo",
+  .CallDirect(n) => is_type_info_method(n),
+  .ClosureMake(n) => is_type_info_method(n),
+  _ => false
+}
+
+fn func_uses_type_info(f: ir.Func) -> Bool / {} {
+  if ty_uses_type_info(f.ret) { return true }
+  let mut i = 0
+  while i < f.params.len {
+    if ty_uses_type_info(f.params[i]) { return true }
+    i = i + 1
+  }
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let b = f.blocks[bi]
+    let mut pi = 0
+    while pi < b.params.len {
+      if ty_uses_type_info(b.params[pi].1) { return true }
+      pi = pi + 1
+    }
+    let mut ii = 0
+    while ii < b.code.len {
+      let ins = b.code[ii]
+      if ty_uses_type_info(ins.ty) || op_uses_type_info(ins.op) { return true }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+pub fn frag_uses_type_info(schemas: List[(String, ir.Schema)], funcs: List[ir.Func]) -> Bool / {} {
+  let mut si = 0
+  while si < schemas.len {
+    let pair = schemas[si]
+    if pair.0 != "TypeInfo" && schema_uses_type_info(pair.1) { return true }
+    si = si + 1
+  }
+  let mut fi = 0
+  while fi < funcs.len {
+    let f = funcs[fi]
+    if !is_type_info_method(f.name) && func_uses_type_info(f) { return true }
+    fi = fi + 1
+  }
+  false
 }
