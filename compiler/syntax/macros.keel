@@ -40,7 +40,9 @@ pub record ModuleMacros(
   mm_digest: String
 )
 
-record ETok(tok: lexer.Token, env_id: Int)
+record ETok(tok: lexer.Token, env_id: Int, emb: List[List[ETok]])
+
+fn mk_etok(tok: lexer.Token, env_id: Int) -> ETok / {} = ETok(tok, env_id, [])
 
 record ExpandState(
   next_hyg: Int,
@@ -206,10 +208,10 @@ fn is_fn_param_paren(tokens: List[lexer.Token], open_paren: Int) -> Bool / {} {
     }
     p = prev_non_nl(tokens, p)
   }
-  if p >= 0 && is_id(tokens[p]) {
-    p = prev_non_nl(tokens, p - 1)
-  } else if p >= 1 && is_id(tokens[p]) && is_sym(tokens[p - 1], "$") {
+  if p >= 1 && is_id(tokens[p]) && is_sym(tokens[p - 1], "$") {
     p = prev_non_nl(tokens, p - 2)
+  } else if p >= 0 && is_id(tokens[p]) {
+    p = prev_non_nl(tokens, p - 1)
   } else {
     return false
   }
@@ -225,6 +227,12 @@ fn is_in_import_stmt(tokens: List[lexer.Token], idx: Int) -> Bool / {} {
   false
 }
 
+fn is_str_or_splice_at(tokens: List[lexer.Token], idx: Int) -> Bool / {} =
+  idx < tokens.len && (
+    is_str_tok(tokens[idx]) ||
+    (is_sym(tokens[idx], "$") && idx + 1 < tokens.len && is_id(tokens[idx + 1]))
+  )
+
 fn preserve_template_word(tmpl: List[lexer.Token], idx: Int, top_delim: String) -> Bool / {} {
   let name = tok_id(tmpl[idx])
   if RESERVED_WORDS.contains(name) { return true }
@@ -236,7 +244,7 @@ fn preserve_template_word(tmpl: List[lexer.Token], idx: Int, top_delim: String) 
       if nxt < tmpl.len && is_sym(tmpl[nxt], ":") { return false }
       true
     },
-    "extern" => nxt < tmpl.len && is_str_tok(tmpl[nxt]),
+    "extern" => is_str_or_splice_at(tmpl, nxt),
     "opaque" =>
       nxt < tmpl.len &&
       (is_kw(tmpl[nxt], "record") || is_kw(tmpl[nxt], "class") || is_kw(tmpl[nxt], "enum")),
@@ -305,7 +313,7 @@ fn preserve_template_word(tmpl: List[lexer.Token], idx: Int, top_delim: String) 
     },
     "module" => prev >= 0 && (is_kw(tmpl[prev], "import") || is_str_tok(tmpl[prev])) && is_in_import_stmt(tmpl, idx),
     "package" => prev >= 0 && is_kw(tmpl[prev], "import"),
-    "version" => nxt < tmpl.len && is_str_tok(tmpl[nxt]) && is_in_import_stmt(tmpl, idx),
+    "version" => is_str_or_splice_at(tmpl, nxt) && is_in_import_stmt(tmpl, idx),
     "as" =>
       is_in_import_stmt(tmpl, idx) && nxt < tmpl.len &&
       ((is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt]))) || is_sym(tmpl[nxt], "$")),
@@ -1159,7 +1167,7 @@ pub fn is_free_ref(at: diag.Span) -> Bool / {} {
   b.len >= fb.len && b[(b.len - fb.len)..<b.len] == fb
 }
 
-pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} {
+pub fn free_ref_env_mod(at: diag.Span) -> Option[String] / {} {
   if !is_free_ref(at) { return .None }
   let b = at.source.bytes()
   let fb = FREE_TAG.bytes()
@@ -1169,10 +1177,7 @@ pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} {
   let mut i = end0 - eb.len
   loop {
     if b[i..<(i + eb.len)] == eb {
-      let raw_sym = match b[(i + eb.len)..<end0].to_string() { .Ok(s) => s, .Err(_) => return .Some("") }
-      let comps = symbol.symbol_components(raw_sym)
-      if comps.len < 4 { return .Some("") }
-      return .Some(symbol.symbol_key(comps[0], comps[1], comps[2..<(comps.len - 1)], local))
+      return match b[(i + eb.len)..<end0].to_string() { .Ok(s) => .Some(s), .Err(_) => .Some("") }
     }
     if i == 0 { break }
     i = i - 1
@@ -1180,8 +1185,37 @@ pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} {
   .Some("")
 }
 
+pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} =
+  match free_ref_env_mod(at) {
+    .None => .None,
+    .Some("") => .Some(""),
+    .Some(raw_sym) => {
+      let comps = symbol.symbol_components(raw_sym)
+      if comps.len < 4 { .Some("") }
+      else { .Some(symbol.symbol_key(comps[0], comps[1], comps[2..<(comps.len - 1)], local)) }
+    }
+  }
+
 fn stamp_dup_span(orig: diag.Span, hyg_id: Int, dup_id: Int) -> diag.Span / {} =
   diag.Span("${orig.source}@macro_arg:${hyg_id}#${dup_id}", orig.start, orig.stop, orig.line, orig.col)
+
+fn stamp_dup_etok(et: ETok, hyg_id: Int, dup_id: Int) -> ETok / {} {
+  let next_emb: List[List[ETok]] = if et.emb.len == 0 {
+    []
+  } else {
+    et.emb.map(xs => xs.map(x => stamp_dup_etok(x, hyg_id, dup_id)))
+  }
+  let next_kind: lexer.TokKind = match et.tok.kind {
+    .Template(parts) => .Template(parts.map(p => match p {
+      .Text(s) => lexer.StringPart.Text(s),
+      .Embedded(inner) => lexer.StringPart.Embedded(
+        inner.map(it => lexer.Token(it.kind, stamp_dup_span(it.at, hyg_id, dup_id)))
+      )
+    })),
+    k => k
+  }
+  ETok(lexer.Token(next_kind, stamp_dup_span(et.tok.at, hyg_id, dup_id)), et.env_id, next_emb)
+}
 
 fn copy_arg_etoks(st: scoped mut ExpandState, arg: List[ETok], hyg_id: Int, dup: Bool,
                   out: scoped mut List[ETok]) -> Unit / {} {
@@ -1193,8 +1227,7 @@ fn copy_arg_etoks(st: scoped mut ExpandState, arg: List[ETok], hyg_id: Int, dup:
   let mut i = 0
   while i < arg.len {
     let et = arg[i]
-    let at = if dup { stamp_dup_span(et.tok.at, hyg_id, dup_id) } else { et.tok.at }
-    out.push(ETok(lexer.Token(et.tok.kind, at), et.env_id))
+    out.push(if dup { stamp_dup_etok(et, hyg_id, dup_id) } else { et })
     i = i + 1
   }
 }
@@ -1227,7 +1260,7 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
       while i < tmpl.len && no_err(err) {
         let t = tmpl[i]
         if is_embedded && is_eof(t) {
-          buf.push(ETok(lexer.Token(.Eof, stamp_template_span(t.at, def, hyg_id, call_at)), def.md_owner_id))
+          buf.push(mk_etok(lexer.Token(.Eof, stamp_template_span(t.at, def, hyg_id, call_at)), def.md_owner_id))
           i = i + 1
           continue
         }
@@ -1285,7 +1318,7 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
               uses.set(pi, prev_uses + 1)
               let mut k = 0
               while k < var_count {
-                if k > 0 { buf.push(ETok(sep_tok, def.md_owner_id)) }
+                if k > 0 { buf.push(mk_etok(sep_tok, def.md_owner_id)) }
                 copy_arg_etoks(st, args[pi + k], hyg_id, dup, buf)
                 k = k + 1
               }
@@ -1299,28 +1332,7 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
             let prev_uses = match uses.get(pi) { .Some(n) => n, .None => 0 }
             let dup = prev_uses > 0
             uses.set(pi, prev_uses + 1)
-            if is_embedded {
-              let raw_arg = args[pi].map(et => et.tok)
-              if has_macro_syntax(raw_arg) {
-                match expand_etoks(st, envs, args[pi], depth + 1, true) {
-                  .Ok(exp_arg) => {
-                    let dup_id = if dup { let id = st.dup_counter; st.dup_counter = id + 1; id } else { 0 }
-                    let mut k = 0
-                    while k < exp_arg.len {
-                      let et = exp_arg[k]
-                      let at = if dup { stamp_dup_span(et.tok.at, hyg_id, dup_id) } else { et.tok.at }
-                      buf.push(ETok(lexer.Token(et.tok.kind, at), et.env_id))
-                      k = k + 1
-                    }
-                  },
-                  .Err(d) => err = .Some(d)
-                }
-              } else {
-                copy_arg_etoks(st, args[pi], hyg_id, dup, buf)
-              }
-            } else {
-              copy_arg_etoks(st, args[pi], hyg_id, dup, buf)
-            }
+            copy_arg_etoks(st, args[pi], hyg_id, dup, buf)
             i = i + 2
             continue
           }
@@ -1350,29 +1362,36 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
         } else { "" }
         let stamped_at = stamp_template_span(t.at, def, hyg_id, call_at)
         let keep_raw = attr_depth > 0 || i <= raw_mac_until
+        let mut emb_parts: List[List[ETok]] = []
         let kind: lexer.TokKind = match t.kind {
           .Id(name) =>
             if keep_raw || preserve_template_word(tmpl, i, cur_top_delim) { t.kind }
             else { .Id(tag_id(name, hyg_id)) },
           .Template(parts) => {
-            let new_parts = List[lexer.StringPart].build { pout =>
-              let mut j = 0
-              while j < parts.len && no_err(err) {
-                match parts[j] {
-                  .Text(s) => pout.push(.Text(s)),
-                  .Embedded(inner) => match subst_etoks(st, envs, def, args, hyg_id, call_at, inner, depth, true, uses) {
-                    .Ok(s_inner) => pout.push(.Embedded(s_inner.map(et => et.tok))),
-                    .Err(d) => err = .Some(d)
+            let mut new_parts: List[lexer.StringPart] = []
+            emb_parts = List[List[ETok]].build { eout =>
+              new_parts = List[lexer.StringPart].build { pout =>
+                let mut j = 0
+                while j < parts.len && no_err(err) {
+                  match parts[j] {
+                    .Text(s) => pout.push(.Text(s)),
+                    .Embedded(inner) => match subst_etoks(st, envs, def, args, hyg_id, call_at, inner, depth, true, uses) {
+                      .Ok(s_inner) => {
+                        eout.push(s_inner)
+                        pout.push(.Embedded(s_inner.map(et => et.tok)))
+                      },
+                      .Err(d) => err = .Some(d)
+                    }
                   }
+                  j = j + 1
                 }
-                j = j + 1
               }
             }
             .Template(new_parts)
           },
           _ => t.kind
         }
-        buf.push(ETok(lexer.Token(kind, stamped_at), def.md_owner_id))
+        buf.push(ETok(lexer.Token(kind, stamped_at), def.md_owner_id, emb_parts))
         i = i + 1
       }
     }
@@ -1522,13 +1541,19 @@ fn expand_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], tokens: Li
       }
       match t.kind {
         .Template(parts) => {
+          let mut emb_idx = 0
           let new_parts = List[lexer.StringPart].build { pout =>
             let mut j = 0
             while j < parts.len && no_err(err) {
               match parts[j] {
                 .Text(s) => pout.push(.Text(s)),
                 .Embedded(inner) => {
-                  let inner_et = inner.map(it => ETok(it, et.env_id))
+                  let inner_et = if emb_idx < et.emb.len {
+                    et.emb[emb_idx]
+                  } else {
+                    inner.map(it => mk_etok(it, et.env_id))
+                  }
+                  emb_idx = emb_idx + 1
                   match expand_etoks(st, envs, inner_et, depth, true) {
                     .Ok(exp_inner) => pout.push(.Embedded(exp_inner.map(x => x.tok))),
                     .Err(d) => err = .Some(d)
@@ -1538,7 +1563,7 @@ fn expand_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], tokens: Li
               j = j + 1
             }
           }
-          buf.push(ETok(lexer.Token(.Template(new_parts), t.at), et.env_id))
+          buf.push(mk_etok(lexer.Token(.Template(new_parts), t.at), et.env_id))
         },
         _ => buf.push(et)
       }
@@ -1554,7 +1579,7 @@ fn expand_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], tokens: Li
 
 pub fn expand_with_envs(envs: List[ModuleMacros], root_env_id: Int,
                         tokens: List[lexer.Token]) -> Result[List[lexer.Token], diag.Diag] / {} {
-  let wrapped = tokens.map(t => ETok(t, root_env_id))
+  let wrapped = tokens.map(t => mk_etok(t, root_env_id))
   let mut result: Result[List[ETok], diag.Diag] = .Ok(wrapped)
   ignore(ExpandState.build(ExpandState(1, 0, 0, 1)) { st =>
     result = expand_etoks(st, envs, wrapped, 0, false)
@@ -1655,7 +1680,10 @@ fn collect_untagged_expr(out: scoped mut Map[String, Unit], e: ast.Expr) -> Unit
     targs.for_each(t => collect_untagged_typ(out, t))
     args.for_each(a => match a {
       .ArgExpr(x) => collect_untagged_expr(out, x),
-      .ArgUsing(n, ts, _) => { record_untagged(out, n); ts.for_each(t => collect_untagged_typ(out, t)) }
+      .ArgUsing(n, ts, _) => {
+        split_dot_path(n).for_each(seg => record_untagged(out, seg))
+        ts.for_each(t => collect_untagged_typ(out, t))
+      }
     })
   },
   .EIndex(a, b) => { collect_untagged_expr(out, a); collect_untagged_expr(out, b) },
@@ -1801,6 +1829,30 @@ fn pop_scope(st: scoped mut HygState, saved_len: Int) -> Unit / {} {
   }
 }
 
+fn split_dot_path(s: String) -> List[String] / {} {
+  let b = s.bytes()
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= b.len {
+      if i == b.len || b[i] == 46 {
+        match b[start..<i].to_string() { .Ok(seg) => out.push(seg), .Err(_) => unit }
+        start = i + 1
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn resolve_using_with_span(st: scoped mut HygState, raw: String, at: diag.Span) -> (String, diag.Span) / {} {
+  let segs = split_dot_path(raw)
+  if segs.len <= 1 { return resolve_var_with_span(st, raw, at) }
+  let next_at = if is_hyg_tagged(segs[0]) {
+    match lookup_scope(st, segs[0]) { .Some(_) => at, .None => mark_free_span(at) }
+  } else { at }
+  (segs.map(strip_hyg).join("."), next_at)
+}
+
 fn resolve_var_with_span(st: scoped mut HygState, raw: String, at: diag.Span) -> (String, diag.Span) / {} {
   match lookup_scope(st, raw) {
     .Some(renamed) => (renamed, at),
@@ -1929,6 +1981,8 @@ fn resolve_expr(st: scoped mut HygState, e: ast.Expr) -> ast.Expr / {} {
     .EVariant(prefix, tag, args) => {
       if prefix.len > 0 && is_hyg_tagged(prefix[0]) {
         match lookup_scope(st, prefix[0]) { .Some(_) => unit, .None => next_at = mark_free_span(next_at) }
+      } else if prefix.len == 0 && is_hyg_tagged(tag) {
+        next_at = mark_free_span(next_at)
       }
       let next_args: Option[List[ast.Expr]] = match args {
         .None => .None,
@@ -1947,7 +2001,7 @@ fn resolve_expr(st: scoped mut HygState, e: ast.Expr) -> ast.Expr / {} {
       let next_args: List[ast.Arg] = args.map(a => match a {
         .ArgExpr(x) => ast.Arg.ArgExpr(resolve_expr(st, x)),
         .ArgUsing(n, ts, at) => {
-          let (rn, uat) = resolve_var_with_span(st, n, at)
+          let (rn, uat) = resolve_using_with_span(st, n, at)
           ast.Arg.ArgUsing(rn, ts.map(t => resolve_typ(st, t)), uat)
         }
       })

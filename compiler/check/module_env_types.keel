@@ -4,6 +4,7 @@ module check.module_env_types
 import module check.module_env_sig as sig
 import module check.namespace as ns
 import module check.resolve
+import module check.sig_codec
 import module check.sig_types as s
 import module check.types as t
 import module pkg.mod_graph as graph
@@ -14,18 +15,68 @@ import module syntax.ast
 fn pub_symbol(ps: s.PubSig, name: String) -> String / {} =
   symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, name)
 
-fn walk(out: scoped mut List[s.PubSig], seen: scoped mut Map[String, Unit], ps: s.PubSig) -> Unit / {} {
+pub fn extract_pub_macro_meta(ps: s.PubSig) -> Option[(String, List[(String, s.PubSig)])] / Mut {
+  let mut i = 0
+  while i < ps.ps_private_names.len {
+    let b = ps.ps_private_names[i].bytes()
+    if b.len >= 9 && b[0..<9] == b"$mac_env:" {
+      match b[9..<b.len].to_string() {
+        .Ok(hex) => return sig_codec.decode_macro_pub_meta(hex),
+        .Err(_) => return .None
+      }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn extract_internal_meta(isig: s.InternalSig) -> (List[String], List[(String, s.InternalSig)]) / Mut {
+  let mut i = 0
+  while i < isig.is_constraints.len {
+    let c = isig.is_constraints[i]
+    if c.sc_key == "$mac_meta" {
+      match sig_codec.decode_internal_meta(c.sc_name) {
+        .Some(pair) => return pair,
+        .None => return ([], [])
+      }
+    }
+    i = i + 1
+  }
+  ([], [])
+}
+
+fn walk(out: scoped mut List[s.PubSig], seen: scoped mut Map[String, Unit], ps: s.PubSig) -> Unit / Mut {
   let id = pub_symbol(ps, "")
   if seen.contains(id) { return unit }
   ignore(seen.insert(id, unit))
   out.push(ps)
   ps.ps_submodules.for_each(sub => walk(out, seen, sub.1))
+  match extract_pub_macro_meta(ps) {
+    .Some((_, mimps)) => mimps.for_each(sub => walk(out, seen, sub.1)),
+    .None => unit
+  }
 }
 
 // Each re-exported node is visited once, including diamonds in the import graph.
-pub fn tree(roots: List[(String, s.PubSig)]) -> List[s.PubSig] / {} =
+pub fn tree(roots: List[(String, s.PubSig)]) -> List[s.PubSig] / Mut =
   List[s.PubSig].build { out =>
     ignore(Map[String, Unit].build { seen => roots.for_each(p => walk(out, seen, p.1)) })
+  }
+
+fn walk_sibling(out: scoped mut List[s.InternalSig], seen: scoped mut Map[String, Unit],
+                root: String, isig: s.InternalSig) -> Unit / Mut {
+  if isig.is_pkg_root != root { return unit }
+  let id = symbol.symbol_key(root, "", isig.is_mod_path, "")
+  if seen.contains(id) { return unit }
+  ignore(seen.insert(id, unit))
+  out.push(isig)
+  let (_, msibs) = extract_internal_meta(isig)
+  msibs.for_each(sub => walk_sibling(out, seen, root, sub.1))
+}
+
+pub fn sibling_tree(root: String, roots: List[(String, s.InternalSig)]) -> List[s.InternalSig] / Mut =
+  List[s.InternalSig].build { out =>
+    ignore(Map[String, Unit].build { seen => roots.for_each(p => walk_sibling(out, seen, root, p.1)) })
   }
 
 fn index[A](xs: List[A], key: scoped fn(A) -> (String, String) / {}) -> Map[String, String] / {} =
@@ -59,13 +110,16 @@ fn view(cache: scoped mut Map[String, ns.ImportedView], same_pkg: Bool,
         ifaces = sig.merge(ifaces, index(i.is_ifaces, d => (d.si_name, d.si_key)))
         wits = sig.merge(wits, index(i.is_witnesses, w => (w.sw_name, w.sw_key)))
         exts = sig.merge(exts, index(i.is_extensions, x => (x.sx_name, x.sx_key)))
-        cons = sig.merge(cons, index(i.is_constraints, c => (c.sc_name, c.sc_key)))
+        let real_cons = List[s.SigConstraint].build { out =>
+          i.is_constraints.for_each(c => { if c.sc_key != "$mac_meta" { out.push(c) } })
+        }
+        cons = sig.merge(cons, index(real_cons, c => (c.sc_name, c.sc_key)))
         fns = sig.merge(fns, index(i.is_fns, f => (f.0, pub_symbol(ps, f.0))))
         consts = sig.merge(consts, index(i.is_consts, c => (c.sk_name, c.sk_key)))
       }
     }
   }
-  let hidden = if same_pkg { sig.empty[Unit]() } else { sig.names(ps.ps_private_names) }
+  let hidden = if same_pkg { sig.empty[Unit]() } else { sig.real_private_names(ps.ps_private_names) }
   let hidden_methods = Map[String, Map[String, Unit]].build { out =>
     if !same_pkg {
       ps.ps_extensions.for_each(x => {
@@ -210,7 +264,9 @@ pub fn imports(base: t.Catalog, pkg: graph.PkgId, all: List[s.PubSig], siblings:
   }
   let cons = Map[String, t.ConstraintDecl].build { out =>
     all.for_each(ps => ps.ps_constraints.for_each(c => ignore(out.insert(c.sc_key, sig.restore_constraint(c)))))
-    siblings.for_each(i => i.is_constraints.for_each(c => ignore(out.insert(c.sc_key, sig.restore_constraint(c)))))
+    siblings.for_each(i => i.is_constraints.for_each(c => {
+      if c.sc_key != "$mac_meta" { ignore(out.insert(c.sc_key, sig.restore_constraint(c))) }
+    }))
   }
   let fns = Map[String, (t.FnSig, ast.Expr)].build { out =>
     all.for_each(ps => ps.ps_fns.for_each(p => {

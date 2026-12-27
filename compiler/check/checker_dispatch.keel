@@ -122,7 +122,7 @@ fn variant_at(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span,
                  ((prefix.len == 0 || prefix[0] == "Result") && (tag == "Ok" || tag == "Err"))) {
     return builtin_variant(ctx, at, tag, expected, target, args)
   }
-  let keys = ns.variant_candidate_keys(ctx.cat, ctx.qual, target, prefix_at, prefix)?
+  let keys = ns.variant_candidate_keys(ctx.cat, ctx.qual, ctx.macro_envs, target, prefix_at, prefix)?
   let matches = List[(String, t.NominalDecl, t.EnumCaseInfo)].build { out =>
     keys.for_each(key => match ctx.cat.cat_nominals.get(key) {
       .Some(nd) => match nd.nd_kind {
@@ -167,10 +167,16 @@ fn variant_at(ctx: x.Ctx, node: ast.Expr, expected: Option[t.Ty], at: diag.Span,
 }
 
 fn local_nominal_at(ctx: x.Ctx, name: String, at: diag.Span) -> Option[String] / {} {
-  match macros.free_ref_symbol(at, name) {
-    .Some(sym) => {
-      if sym != "" && ctx.cat.cat_nominals.contains(sym) { return .Some(sym) }
-      if ctx.qual.contains(name) || ctx.cat.cat_local_consts.contains(name) { return .None }
+  let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, at)
+  match ns.free_target_symbol(ctx.macro_envs, at, name) {
+    .Some((sym, _)) => {
+      if sym != "" {
+        if q.contains(name) || ctx.cat.cat_consts.contains(sym) { return .None }
+        if ctx.cat.cat_nominals.contains(sym) { return .Some(sym) }
+        if name == "Bounce" || name == "TypeInfo" { return .Some(name) }
+        return .None
+      }
+      if q.contains(name) || ctx.cat.cat_local_consts.contains(name) { return .None }
       return ctx.cat.cat_local_nominals.get(name)
     },
     .None => unit
@@ -201,20 +207,23 @@ fn enum_owner_at(ctx: x.Ctx, name: String, at: diag.Span) -> Bool / {} =
     .Some(key) => is_enum(ctx, key), .None => false
   }
 
-fn chain_root_is_free(e: ast.Expr) -> Bool / {} {
+fn chain_root_span(e: ast.Expr) -> Option[diag.Span] / {} {
   let mut cur = e
   loop {
     match cur.node {
-      .EVar(_) => return macros.is_free_ref(cur.at),
+      .EVar(_) => return .Some(cur.at),
       .EField(base, _) => cur = base,
-      _ => return false
+      _ => return .None
     }
   }
 }
 
 fn chain(ctx: x.Ctx, e: ast.Expr) -> Option[ns.QualChainResolution] / {} {
-  let free_root = chain_root_is_free(e)
-  ns.qual_chain_for_expr(k => !free_root && x.env_contains(ctx.env, k), ctx.qual, e)
+  let (free_root, q) = match chain_root_span(e) {
+    .Some(sp) => (macros.is_free_ref(sp), ns.qual_for_at(ctx.qual, ctx.macro_envs, sp)),
+    .None => (false, ctx.qual)
+  }
+  ns.qual_chain_for_expr(k => !free_root && x.env_contains(ctx.env, k), q, e)
 }
 
 fn field_on(ctx: x.Ctx, at: diag.Span, pt: t.ParamTy, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
@@ -255,7 +264,8 @@ pub fn field(ctx: x.Ctx, e: ast.Expr, recv: ast.Expr, name: String,
       let candidate = match view.iv_nominals.get(owner) {
         .Some(key) => is_enum(ctx, key), .None => view.iv_private.contains(owner)
       }
-      if candidate { return enum_field_at(ctx, e, expected, e.at, x.concat(text.split(path, 46), [owner]), rest[0]) }
+      let root_at = x.fallback(chain_root_span(e), e.at)
+      if candidate { return enum_field_at(ctx, e, expected, root_at, x.concat(text.split(path, 46), [owner]), rest[0]) }
     },
     .Some(.QNamespace(path, _)) =>
       return .Err(x.error("E_UNBOUND", "module namespace '${path}' cannot be used as a value", "ident", e.at)),
@@ -304,13 +314,7 @@ fn nominal_method(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String, o
                   init: Map[String, t.Ty], fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut {
   let key = "${owner}.${name}"
   ignore(ctx.notes.methods.insert(a.expr_key(callee), key))
-  x.record_callee(ctx, key)
-  let res = call.named(ctx, site, call.defaults().copy(key = .Some(key), init = init), fs)?
-  match ctx.notes.arguments.get(a.expr_key(callee)) {
-    .Some(evs) => evs.for_each(ev => x.record_evidence_callees(ctx, ev, .None)),
-    .None => unit
-  }
-  .Ok(res)
+  call.named(ctx, site, call.defaults().copy(key = .Some(key), init = init), fs)
 }
 
 // A single bracketed argument can be an index or a type argument. A method
@@ -396,11 +400,18 @@ fn try_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr) -> Resu
           .None => unit
         }
       }
-      match macros.free_ref_symbol(base.at, name) {
-        .Some(sym) if sym != "" => {
-          let fkey: Option[String] = if ctx.cat.cat_fns.contains(sym) { .Some(sym) } else { .None }
+      match ns.free_target_symbol(ctx.macro_envs, base.at, name) {
+        .Some((sym, _)) if sym != "" => {
+          let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, base.at)
+          if q.contains(name) || ctx.cat.cat_consts.contains(sym) { return .Ok(.Ordinary) }
+          let fkey: Option[String] = if ctx.cat.cat_fns.contains(sym) {
+            .Some(sym)
+          } else if name == "trampoline" && ctx.cat.cat_fns.contains("trampoline") {
+            .Some("trampoline")
+          } else { .None }
           let nkey: Option[String] = if ctx.cat.cat_nominals.contains(sym) { .Some(sym) } else { .None }
           if generic_name(ctx, fkey, nkey) { return generic_index(ctx, site, base, idx) }
+          return .Ok(.Ordinary)
         },
         _ => unit
       }
@@ -638,14 +649,8 @@ fn construct(ctx: x.Ctx, site: call.Site, callee: ast.Expr, key: String, label: 
 
 fn named(ctx: x.Ctx, site: call.Site, callee: ast.Expr, key: String) -> Result[t.Ty, diag.Diag] / Mut {
   reference(ctx, callee, .RefFn(key))
-  x.record_callee(ctx, key)
   let fs = x.get(ctx.cat.cat_fns.get(key)).0
-  let res = call.named(ctx, site, call.defaults().copy(key = .Some(key)), fs)?
-  match ctx.notes.arguments.get(a.expr_key(callee)) {
-    .Some(evs) => evs.for_each(ev => x.record_evidence_callees(ctx, ev, .None)),
-    .None => unit
-  }
-  .Ok(res)
+  call.named(ctx, site, call.defaults().copy(key = .Some(key)), fs)
 }
 
 fn callback(ctx: x.Ctx, site: call.Site, callee: ast.Expr, pt: t.ParamTy) -> Result[t.Ty, diag.Diag] / Mut {
@@ -672,7 +677,8 @@ fn qualified(ctx: x.Ctx, site: call.Site, callee: ast.Expr, target: ns.QualChain
         }
       }
       let prefix = x.concat(text.split(path, 46), [owner])
-      variant(ctx, callee, site.expected, site.at, prefix, rest[0], .Some(expr_args(site)?))
+      let root_at = x.fallback(chain_root_span(callee), site.at)
+      variant_at(ctx, callee, site.expected, site.at, root_at, prefix, rest[0], .Some(expr_args(site)?))
     },
     .QMember(path, view, name) => {
       let label = "${path}.${name}"
@@ -815,8 +821,11 @@ fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
     },
     _ => unit
   }
-  let free_root = chain_root_is_free(callee)
-  if ns.is_qual_call_target(k => !free_root && x.env_contains(ctx.env, k), ctx.qual, callee) {
+  let (free_root, call_qual) = match chain_root_span(callee) {
+    .Some(sp) => (macros.is_free_ref(sp), ns.qual_for_at(ctx.qual, ctx.macro_envs, sp)),
+    .None => (false, ctx.qual)
+  }
+  if ns.is_qual_call_target(k => !free_root && x.env_contains(ctx.env, k), call_qual, callee) {
     return qualified(ctx, site, callee, x.get(chain(ctx, callee)))
   }
   match recv.node {
@@ -888,39 +897,42 @@ fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> R
   if (name == "trace" || name == "panic" || name == "ignore" || name == "ref_eq") && x.unshadowed_at(ctx, name, callee.at) {
     return global(ctx, site, name)
   }
-  if !macros.is_free_ref(callee.at) {
-    match x.env_get(ctx.env, name) {
-      .Some(b) => match b.kind {
-        .Local(fs) => {
-          x.note_use(ctx, name, b)
-          x.check_local(ctx, fs, b.at, site.at)?
-          let lkey = x.local_key(ctx, fs)
-          x.record_callee(ctx, lkey)
-          let opt = call.defaults().copy(key = .Some(lkey), local = true,
-                                          init = cap.outer_id_tsub(ctx.bounds, fs.fs_tparams))
-          let res = call.named(ctx, site, opt, fs)?
-          match ctx.notes.arguments.get(a.expr_key(callee)) {
-            .Some(evs) => evs.for_each(ev => x.record_evidence_callees(ctx, ev, .None)),
-            .None => unit
-          }
-          return .Ok(res)
+  match ns.free_target_symbol(ctx.macro_envs, callee.at, name) {
+    .None => {
+      match x.env_get(ctx.env, name) {
+        .Some(b) => match b.kind {
+          .Local(fs) => {
+            x.note_use(ctx, name, b)
+            x.check_local(ctx, fs, b.at, site.at)?
+            let lkey = x.local_key(ctx, fs)
+            let opt = call.defaults().copy(key = .Some(lkey), local = true,
+                                            init = cap.outer_id_tsub(ctx.bounds, fs.fs_tparams))
+            return call.named(ctx, site, opt, fs)
+          },
+          _ => return callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
         },
-        _ => return callback(ctx, site, callee, x.expr(ctx, callee, .None)?)
-      },
-      .None => unit
-    }
-  } else {
-    match macros.free_ref_symbol(callee.at, name) {
-      .Some(sym) if sym != "" => {
+        .None => unit
+      }
+    },
+    .Some((sym, is_priv)) if sym != "" => {
+      let q = ns.qual_for_at(ctx.qual, ctx.macro_envs, callee.at)
+      if !q.contains(name) {
         if ctx.cat.cat_fns.contains(sym) { return named(ctx, site, callee, sym) }
         if ctx.cat.cat_nominals.contains(sym) { return construct(ctx, site, callee, sym, name) }
         if ctx.cat.cat_consts.contains(sym) { return callback(ctx, site, callee, x.constant(ctx, callee, sym)?) }
-        if ns.is_private_in_def_mod(ctx.qual, callee.at, name) {
+        if is_priv {
           return .Err(x.error("E_PRIVATE", "'${name}' is internal", "call", site.at))
         }
-      },
-      _ => unit
-    }
+        if name == "trampoline" && ctx.cat.cat_fns.contains("trampoline") {
+          return named(ctx, site, callee, "trampoline")
+        }
+      }
+      if (name == "any" || name == "tryCast" || name == "type_info" || name == "type_of") && x.unshadowed_at(ctx, name, callee.at) {
+        return any_call(ctx, site, callee, name)
+      }
+      return .Err(unknown(site, name))
+    },
+    .Some(_) => unit
   }
   match ctx.cat.cat_local_fns.get(name) {
     .Some(key) => return named(ctx, site, callee, key), .None => unit

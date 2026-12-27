@@ -669,19 +669,31 @@ pub class CallGraph(
   mut cg_edges: MutList[CallEdge],
   mut cg_wcalls: MutList[WitnessCall],
   mut cg_key_exec: MutList[KeyExec],
-  mut cg_fn_wkeys: MutMap[String, List[(annotations.Key, types.Req)]]
+  mut cg_fn_wkeys: MutMap[String, List[(annotations.Key, types.Req)]],
+  mut cg_erased: MutList[(String, diag.Span)],
+  mut cg_consts: MutList[(String, String, diag.Span)]
 )
 
 pub fn create_call_graph() -> CallGraph / Mut =
   CallGraph(MutList[CallEdge].new(), MutList[WitnessCall].new(), MutList[KeyExec].new(),
-    MutMap[String, List[(annotations.Key, types.Req)]].new())
+    MutMap[String, List[(annotations.Key, types.Req)]].new(),
+    MutList[(String, diag.Span)].new(),
+    MutList[(String, String, diag.Span)].new())
 
 pub fn reset_call_graph(cg: CallGraph) -> Unit / Mut {
   cg.cg_edges = MutList[CallEdge].new()
   cg.cg_wcalls = MutList[WitnessCall].new()
   cg.cg_key_exec = MutList[KeyExec].new()
   cg.cg_fn_wkeys = MutMap[String, List[(annotations.Key, types.Req)]].new()
+  cg.cg_erased = MutList[(String, diag.Span)].new()
+  cg.cg_consts = MutList[(String, String, diag.Span)].new()
 }
+
+pub fn record_erased_fn(cg: CallGraph, key: String, at: diag.Span) -> Unit / Mut =
+  cg.cg_erased.push((key, at))
+
+pub fn record_const_decl(cg: CallGraph, root: String, name: String, at: diag.Span) -> Unit / Mut =
+  cg.cg_consts.push((root, name, at))
 
 pub fn record_fn_wkeys(cg: CallGraph, fn_key: Option[String], fs: types.FnSig) -> Unit / Mut {
   let name = match fn_key { .Some(k) => k, .None => return unit }
@@ -769,7 +781,8 @@ record State(
   keys: MutList[KeyExec], nodes: MutList[Node], by_fn: MutMap[String, MutList[Int]],
   queue: MutList[Int], active: MutSet[Int], facts: MutList[WFact], by_origin: MutMap[Int, MutList[Int]],
   edges: MutList[GraphEdge], edge_ids: MutMap[(Int, Int), MutList[Int]],
-  key_vars: MutMap[String, MutList[(KeyExecMode, String)]]
+  key_vars: MutMap[String, MutList[(KeyExecMode, String)]],
+  reach: MutMap[Int, MutList[Int]], erased: MutSet[String], consts: MutList[(String, String, diag.Span)]
 )
 
 fn new_state() -> State / Mut =
@@ -779,7 +792,8 @@ fn new_state() -> State / Mut =
     MutList[KeyExec].new(), MutList[Node].new(), MutMap[String, MutList[Int]].new(),
     MutList[Int].new(), MutSet[Int].new(), MutList[WFact].new(), MutMap[Int, MutList[Int]].new(),
     MutList[GraphEdge].new(), MutMap[(Int, Int), MutList[Int]].new(),
-    MutMap[String, MutList[(KeyExecMode, String)]].new())
+    MutMap[String, MutList[(KeyExecMode, String)]].new(),
+    MutMap[Int, MutList[Int]].new(), MutSet[String].new(), MutList[(String, String, diag.Span)].new())
 
 fn bucket[K: Data, V](table: MutMap[K, MutList[V]], k: K) -> MutList[V] / Mut =
   match table.get(k) {
@@ -837,7 +851,12 @@ fn intern_fact(s: State, origin: Int, shape: WShape, sub: Map[String, types.Ty])
   id
 }
 
+fn add_reach(s: State, src: Int, dst: Int) -> Unit / Mut {
+  ignore(add_unique(bucket(s.reach, src), dst))
+}
+
 fn add_edge(s: State, src: Int, dst: Int, sub: Map[String, types.Ty], at: diag.Span) -> Bool / Mut {
+  add_reach(s, src, dst)
   if sub.len == 0 { return false }
   let ids = bucket(s.edge_ids, (src, dst))
   let mut i = 0
@@ -1091,6 +1110,11 @@ fn merge_entries(s: State, entries: List[(types.Catalog, CallGraph)]) -> Unit / 
       if !s.witnesses.contains(p.0) || p.1.wd_at != diag.no_span() { ignore(s.witnesses.insert(p.0, p.1)) }
     })
     entry.1.cg_fn_wkeys.entries().for_each(p => ignore(s.fn_wkeys.insert(p.0, p.1)))
+    entry.1.cg_erased.snapshot().for_each(p => ignore(s.erased.insert(p.0)))
+    entry.1.cg_consts.snapshot().for_each(c => {
+      s.consts.push(c)
+      ignore(node_id(s, c.0, []))
+    })
     let mut k = entry.1.cg_key_exec.len
     while k > 0 {
       k = k - 1
@@ -1238,6 +1262,70 @@ fn call_cycles(s: State) -> Result[Unit, diag.Diag] / {} {
   .Ok(unit)
 }
 
+fn check_ctfe_erased(s: State) -> Result[Unit, diag.Diag] / Mut {
+  if s.erased.len == 0 || s.consts.len == 0 { return .Ok(unit) }
+  let mut ci = 0
+  while ci < s.consts.len {
+    let (root_name, ct_name, ct_at) = s.consts[ci]
+    let seen = MutSet[Int].new()
+    let work = MutList[Int].new()
+    values(s.by_fn, root_name).for_each(id => if seen.insert(id) { work.push(id) })
+    let mut head = 0
+    while head < work.len {
+      let cur = work[head]
+      head = head + 1
+      if s.erased.contains(s.nodes[cur].name) {
+        return .Err(diag.make_diag("E_CTFE",
+          "const '${ct_name}' cannot execute dynamic erasure ('Any') in CTFE-reachable code",
+          [("const", ct_at)]))
+      }
+      values(s.reach, cur).for_each(nxt => if seen.insert(nxt) { work.push(nxt) })
+    }
+    ci = ci + 1
+  }
+  .Ok(unit)
+}
+
+pub fn transitive_erased_fns(cat: types.Catalog, cg: CallGraph) -> List[String] / Mut {
+  if cg.cg_erased.len == 0 { return [] }
+  let s = new_state()
+  merge_entries(s, [(cat, cg)])
+  propagate_witnesses(s)
+  propagate_keys(s)
+  let rev = MutMap[Int, MutList[Int]].new()
+  let mut id = 0
+  while id < s.nodes.len {
+    let src = id
+    values(s.reach, src).for_each(dst => ignore(add_unique(bucket(rev, dst), src)))
+    id = id + 1
+  }
+  let seen = MutSet[Int].new()
+  let work = MutList[Int].new()
+  id = 0
+  while id < s.nodes.len {
+    if s.erased.contains(s.nodes[id].name) && seen.insert(id) { work.push(id) }
+    id = id + 1
+  }
+  let mut head = 0
+  while head < work.len {
+    let cur = work[head]
+    head = head + 1
+    values(rev, cur).for_each(prev => if seen.insert(prev) { work.push(prev) })
+  }
+  let found = Map[String, Unit].build { out =>
+    cg.cg_erased.snapshot().for_each(p => ignore(out.insert(p.0, unit)))
+    let mut k = 0
+    while k < work.len {
+      let nid = work[k]
+      if s.nodes[nid].ctx.len == 0 {
+        ignore(out.insert(s.nodes[nid].name, unit))
+      }
+      k = k + 1
+    }
+  }
+  ordered_map.sorted_set_items(found)
+}
+
 pub record CapIface(ci_key: String, ci_tparams: List[types.TParam],
   ci_methods: List[(String, List[types.TParam])], ci_at: diag.Span)
 pub record CapNominal(cn_key: String, cn_tparams: List[types.TParam],
@@ -1344,6 +1432,11 @@ pub fn create_recursion_acc() -> RecursionAcc / Mut {
         if !s.witnesses.contains(p.0) || p.1.wd_at != diag.no_span() { ignore(s.witnesses.insert(p.0, p.1)) }
       })
       cg.cg_fn_wkeys.entries().for_each(p => ignore(s.fn_wkeys.insert(p.0, p.1)))
+      cg.cg_erased.snapshot().for_each(p => ignore(s.erased.insert(p.0)))
+      cg.cg_consts.snapshot().for_each(c => {
+        s.consts.push(c)
+        ignore(node_id(s, c.0, []))
+      })
       let mut k = cg.cg_key_exec.len
       while k > 0 {
         k = k - 1
@@ -1377,6 +1470,7 @@ pub fn create_recursion_acc() -> RecursionAcc / Mut {
       s.fn_wkeys.entries().for_each(p => ignore(node_id(s, p.0, [])))
       propagate_witnesses(s)
       propagate_keys(s)
+      check_ctfe_erased(s)?
       call_cycles(s)
     }
   )
@@ -1397,6 +1491,7 @@ pub fn check_expanding_call_recursion_all(entries: List[(types.Catalog, CallGrap
   merge_entries(s, entries)
   propagate_witnesses(s)
   propagate_keys(s)
+  check_ctfe_erased(s)?
   call_cycles(s)
 }
 

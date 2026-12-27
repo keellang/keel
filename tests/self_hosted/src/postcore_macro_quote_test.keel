@@ -118,6 +118,22 @@ macro def_pair(n1, n2, v) = quote {
   fn $n2() -> Int / {} = ($v) + 1
 }
 
+macro r2_def_self_method(mname, delta) = quote {
+  fn $mname(self) -> Int / {} = self.base + ($delta)
+}
+
+record R2MethodHost(base: Int) {
+  r2_def_self_method!(compute, 5)
+}
+
+macro r2_gen_cfg_interp(x) = quote {
+  #[cfg(never)]
+  fn r2_dead_interp() -> String / {} = "dead=${$x}"
+  fn r2_live_interp() -> Int / {} = 91
+}
+
+r2_gen_cfg_interp!(r2_nonexistent_macro!(1))
+
 macro def_derived_point(name) = quote {
   #[derive(Eq, Hashable, Show, Lenses)]
   record $name(x: Int, y: Int)
@@ -1008,5 +1024,170 @@ pub fn test_astra_macro_regressions_7_to_14() -> Result[Unit, String] / {IO, Mut
       return .Err("expected E_PRIVATE, got ${d.code}: ${d.message}")
     }
   }
+  .Ok(unit)
+}
+
+pub fn test_astra_round2_macro_regressions() -> Result[Unit, String] / {IO, Mut} {
+  // R2-#8: Quoted `fn $name(self)` preserves `self` parameter instead of mangling it
+  check_eq("r2_8_spliced_self_method", R2MethodHost(37).compute(), 42)?
+
+  // R2-#9: Quoted `extern $abi fn ...` preserves declaration-position `extern` before `$abi` substitution
+  let r2_9_src = "macro ext_fn(abi, sym) = quote {\n  extern $abi fn $sym(x: Int) -> Int / IO\n}\next_fn!(\"C\", r2_c_ping)\nfn call_it() -> Int / IO = unsafe { r2_c_ping(7) }\nfn main() -> Int / {} = 0\n"
+  match ir_source.check("r2_9_extern_abi_splice.keel", r2_9_src) {
+    .Ok(_) => unit,
+    .Err(d) => return .Err("R2-#9: extern $abi failed: ${d.code}: ${d.message}")
+  }
+  let r2_9_eff = "macro ext_fn(abi) = quote { extern $abi fn ping() -> Int / IO }\next_fn!(\"C\")\nfn bad() -> Int / {} = unsafe { ping() }\n"
+  match ir_source.check("r2_9_extern_eff.keel", r2_9_eff) {
+    .Ok(_) => return .Err("R2-#9: expected E_EFFECT calling IO extern from pure fn"),
+    .Err(d) => if d.code != "E_EFFECT" {
+      return .Err("R2-#9: expected E_EFFECT, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // R2-#10: Disabled generated declaration containing `"${$x}"` must NOT expand `missing!()` passed as `$x`
+  check_eq("r2_10_disabled_interp_live", r2_live_interp(), 91)?
+  let r2_10_live_src = r#"macro ok_val() = quote { 77 }
+macro gen(x) = quote {
+  #[cfg(never)]
+  fn dead() -> String / {} = "${$x}"
+  #[cfg(always)]
+  fn live() -> String / {} = "v=${$x}"
+}
+gen!(ok_val!())
+fn main() -> String / {} = live()
+"#
+  let r2_10_out = eval_single_via_wasm("r2_10_live_interp.keel", r2_10_live_src)?
+  check_eq("r2_10_enabled_interp_expands", r2_10_out, "\"v=77\"")?
+
+  // R2-#2 & R2-#3: Cross-module macro hygiene (no caller fallback on absent symbol + defining-module qualifier env)
+  let pid = io.pid()
+  let ts = io.monotonic_ns()
+  let base_dir = match io.get_env("TMPDIR") {
+    .Ok(.Some(d)) if d != "" => d,
+    _ => match io.get_env("TEMP") { .Ok(.Some(d)) if d != "" => d, _ => "target" }
+  }
+  if base_dir == "target" { mkdir_ok("target")? }
+  let root = "${base_dir}/mac_r2_${pid}_${ts}"
+  let lib_dir = "${root}/r2_lib"
+  let lib_src = "${lib_dir}/src"
+  let app_dir = "${root}/r2_app"
+  let app_src = "${app_dir}/src"
+  mkdir_ok(root)?
+  defer {
+    ignore(io.remove_file("${app_src}/main.keel"))
+    ignore(io.remove_file("${app_src}/wrong.keel"))
+    ignore(io.remove_file("${app_dir}/keel.toml"))
+    ignore(io.remove_file("${lib_src}/lib.keel"))
+    ignore(io.remove_file("${lib_src}/real_dep.keel"))
+    ignore(io.remove_file("${lib_dir}/keel.toml"))
+    ignore(io.remove_dir(app_src))
+    ignore(io.remove_dir(app_dir))
+    ignore(io.remove_dir(lib_src))
+    ignore(io.remove_dir(lib_dir))
+    ignore(io.remove_dir(root))
+  }
+  mkdir_ok(lib_dir)?
+  mkdir_ok(lib_src)?
+  mkdir_ok(app_dir)?
+  mkdir_ok(app_src)?
+
+  write_ok("${lib_dir}/keel.toml", "[package]\nname = \"r2_lib\"\nversion = \"1.0.0\"\nsrc_dir = \"src\"\n")?
+  write_ok(
+    "${lib_src}/real_dep.keel",
+    "package r2_lib version \"1.0.0\"\nmodule real_dep\npub fn f() -> Int / {} = 42\npub const K: Int = 10\npub record Box(v: Int)\npub enum Tag { Val(n: Int) }\n"
+  )?
+  write_ok(
+    "${lib_src}/lib.keel",
+    "package r2_lib version \"1.0.0\"\nmodule lib\nimport module real_dep as dep\npub macro use_dep() = quote {\n  {\n    let b: dep.Box = dep.Box(3)\n    let t: dep.Tag = dep.Tag.Val(5)\n    match t {\n      .Val(n) => dep.f() + dep.K + b.v + n\n    }\n  }\n}\npub macro use_builtins(x) = quote {\n  match tryCast[Int](any($x)) {\n    .Some(v) => v + Option.Some(1).map_or(0, z => z),\n    .None => 0\n  }\n}\npub macro call_absent_fn() = quote { caller_only_fn() }\npub macro use_absent_type() = quote { { let x: CallerOnlyRec = CallerOnlyRec(1); x.v } }\n"
+  )?
+
+  write_ok(
+    "${app_dir}/keel.toml",
+    "[package]\nname = \"r2_app\"\nversion = \"1.0.0\"\nentry = \"main\"\nsrc_dir = \"src\"\n\n[dependencies]\nr2_lib = { path = \"../r2_lib\" }\n"
+  )?
+  write_ok(
+    "${app_src}/wrong.keel",
+    "package r2_app version \"1.0.0\"\nmodule wrong\npub fn f() -> Int / {} = -999\npub const K: Int = -999\npub record Box(v: Int)\npub enum Tag { Val(n: Int) }\n"
+  )?
+
+  // R2-#3: Caller aliases `wrong` as `dep` (and does NOT import `real_dep`), yet `r2_lib.use_dep!()` resolves `dep` to `r2_lib`'s `real_dep`!
+  write_ok(
+    "${app_src}/main.keel",
+    "package r2_app version \"1.0.0\"\nmodule main\nimport module wrong as dep\nimport package r2_lib\npub fn main() -> Int / {} {\n  let caller_w = dep.f()\n  let mac_v = r2_lib.use_dep!()\n  if caller_w == -999 { mac_v } else { 0 }\n}\n"
+  )?
+  let g3 = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#3 load failed: ${d.code}: ${d.message}")
+  }
+  let cp3 = match checker.check_project(g3, .EvalMode, "main") {
+    .Ok(cp) => cp, .Err(d) => return .Err("R2-#3 check failed: ${d.code}: ${d.message}")
+  }
+  let ver3 = match ir_source.lower_project(cp3) {
+    .Ok(v) => v, .Err(e) => return .Err("R2-#3 lower failed: ${e}")
+  }
+  let wb3 = match wc.compile(ver3) {
+    .Ok(b) => b, .Err(e) => return .Err("R2-#3 wasm failed: ${e}")
+  }
+  match wr.run_bytes_cli(wb3, .None, [], true) {
+    .CliOk(_, _, v_str, _) => check_eq("r2_3_defining_mod_qual", v_str, "60")?,
+    .CliPanic(f, _) => return .Err("R2-#3 wasm panic: ${f.primary}")
+  }
+
+  // R2-#2: Imported macro calling `caller_only_fn()` absent from `r2_lib` MUST fail with E_UNBOUND (not call caller's top-level `caller_only_fn`)
+  write_ok(
+    "${app_src}/main.keel",
+    "package r2_app version \"1.0.0\"\nmodule main\nimport package r2_lib\nfn caller_only_fn() -> Int / {} = 777\npub fn main() -> Int / {} = r2_lib.call_absent_fn!()\n"
+  )?
+  let g2a = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#2 load 2a failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g2a, .EvalMode, "main") {
+    .Ok(_) => return .Err("R2-#2: expected E_UNBOUND when imported macro calls absent helper defined only in caller"),
+    .Err(d) => if d.code != "E_UNBOUND" {
+      return .Err("R2-#2: expected E_UNBOUND, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // R2-#2 (type namespace): Imported macro referencing `CallerOnlyRec` absent from `r2_lib` MUST fail with E_TYPE
+  write_ok(
+    "${app_src}/main.keel",
+    "package r2_app version \"1.0.0\"\nmodule main\nimport package r2_lib\nrecord CallerOnlyRec(v: Int)\npub fn main() -> Int / {} = r2_lib.use_absent_type!()\n"
+  )?
+  let g2b = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#2 load 2b failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g2b, .EvalMode, "main") {
+    .Ok(_) => return .Err("R2-#2: expected E_TYPE when imported macro uses absent type defined only in caller"),
+    .Err(d) => if d.code != "E_TYPE" {
+      return .Err("R2-#2: expected E_TYPE, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // R2-#2 (prelude/built-ins preserved): Imported macro calling `any`, `tryCast` succeeds even when caller defines shadows
+  write_ok(
+    "${lib_src}/lib.keel",
+    "package r2_lib version \"1.0.0\"\nmodule lib\nimport module real_dep as dep\npub macro roundtrip_any(x) = quote {\n  match tryCast[Int](any($x)) {\n    .Some(v) => v,\n    .None => -1\n  }\n}\n"
+  )?
+  write_ok(
+    "${app_src}/main.keel",
+    "package r2_app version \"1.0.0\"\nmodule main\nimport package r2_lib\nfn any(x: Int) -> Int / {} = x - 1000\npub fn main() -> Int / {} {\n  let local_shadow = any(1000)\n  local_shadow + r2_lib.roundtrip_any!(42)\n}\n"
+  )?
+  let g2c = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#2 load 2c failed: ${d.code}: ${d.message}")
+  }
+  let cp2c = match checker.check_project(g2c, .EvalMode, "main") {
+    .Ok(cp) => cp, .Err(d) => return .Err("R2-#2 check 2c failed: ${d.code}: ${d.message}")
+  }
+  let ver2c = match ir_source.lower_project(cp2c) {
+    .Ok(v) => v, .Err(e) => return .Err("R2-#2 lower 2c failed: ${e}")
+  }
+  let wb2c = match wc.compile(ver2c) {
+    .Ok(b) => b, .Err(e) => return .Err("R2-#2 wasm 2c failed: ${e}")
+  }
+  match wr.run_bytes_cli(wb2c, .None, [], true) {
+    .CliOk(_, _, v_str, _) => check_eq("r2_2_prelude_builtins_preserved", v_str, "42")?,
+    .CliPanic(f, _) => return .Err("R2-#2 wasm 2c panic: ${f.primary}")
+  }
+
   .Ok(unit)
 }

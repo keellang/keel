@@ -18,13 +18,39 @@ pub record ModuleSummary(
   ms_call_graph: Option[cap.CallGraph]
 )
 
-const MAGIC: Bytes = b"KSIG2"
+const MAGIC: Bytes = b"KSIG3"
 const DIGEST_LEN: Int = 32
 const MAX_STR: Int = 16_777_216
 const MAX_LIST: Int = 262_144
 const MAX_DEPTH: Int = 128
 
 fn nibble(b: Int) -> Int / {} = if b <= 57 { b - 48 } else { b - 87 }
+fn hex_byte(n: Int) -> Int / {} = if n < 10 { n + 48 } else { n + 87 }
+
+fn hex_encode(data: Bytes) -> String / {} {
+  let raw = Bytes.build { out =>
+    let mut i = 0
+    while i < data.len {
+      let v = data[i]
+      out.push_byte(hex_byte((v >>> 4) & 15))
+      out.push_byte(hex_byte(v & 15))
+      i = i + 1
+    }
+  }
+  match raw.to_string() { .Ok(s) => s, .Err(_) => "" }
+}
+
+fn hex_decode(hex: String) -> Result[Bytes, String] / {} {
+  let b = hex.bytes()
+  if (b.len & 1) != 0 { return .Err("odd hex length") }
+  .Ok(Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      out.push_byte((nibble(b[i]) << 4) | nibble(b[i + 1]))
+      i = i + 2
+    }
+  })
+}
 
 fn digest32(data: Bytes) -> Bytes / {} {
   let hex = blake256.hash_bytes(data).bytes()
@@ -407,7 +433,9 @@ fn put_call_graph(out: scoped mut Bytes, cg: cap.CallGraph) -> Result[Unit, Stri
   put_list(out, wkeys, (o, p) => {
     put_str(o, p.0)?
     put_list(o, p.1, (o2, kp) => { put_key(o2, kp.0)?; put_req(o2, kp.1) })
-  })
+  })?
+  put_list(out, cg.cg_erased.snapshot(), (o, p) => { put_str(o, p.0)?; put_span(o, p.1) })?
+  put_list(out, cg.cg_consts.snapshot(), (o, c) => { put_str(o, c.0)?; put_str(o, c.1)?; put_span(o, c.2) })
 }
 
 pub fn encode(summary_key: String, summary: ModuleSummary) -> Result[Bytes, String] / Mut {
@@ -876,6 +904,14 @@ fn get_call_graph(r: Reader) -> Result[cap.CallGraph, String] / Mut {
     .Ok((k, xs))
   })?
   wkeys.for_each(p => ignore(cg.cg_fn_wkeys.insert(p.0, p.1)))
+  let erased = get_list(r, rd => { let k = get_str(rd)?; .Ok((k, get_span(rd)?)) })?
+  erased.for_each(p => cg.cg_erased.push(p))
+  let consts = get_list(r, rd => {
+    let k = get_str(rd)?
+    let n = get_str(rd)?
+    .Ok((k, n, get_span(rd)?))
+  })?
+  consts.for_each(c => cg.cg_consts.push(c))
   .Ok(cg)
 }
 
@@ -896,4 +932,50 @@ pub fn decode(expected_key: String, raw: Bytes) -> Result[ModuleSummary, String]
   let cg: Option[cap.CallGraph] = if get_bool(r)? { .Some(get_call_graph(r)?) } else { .None }
   if r.pos != r.limit { return .Err("KSIG2 trailing bytes") }
   .Ok(ModuleSummary(ps, isig, has_wit, cap_decls, cg))
+}
+
+pub fn encode_macro_pub_meta(mdef: String, imports: List[(String, s.PubSig)]) -> String / {} {
+  let raw = Bytes.build { out =>
+    ignore(put_str(out, mdef))
+    ignore(put_list(out, imports, (o, sub) => {
+      put_str(o, sub.0)?
+      put_pub_sig(o, sub.1, 0)
+    }))
+  }
+  hex_encode(raw)
+}
+
+pub fn decode_macro_pub_meta(hex: String) -> Option[(String, List[(String, s.PubSig)])] / Mut {
+  let raw = match hex_decode(hex) { .Ok(b) => b, .Err(_) => return .None }
+  let r = Reader(raw, 0, raw.len)
+  let mdef = match get_str(r) { .Ok(v) => v, .Err(_) => return .None }
+  let imps = match get_list(r, rd => {
+    let k = get_str(rd)?
+    .Ok((k, get_pub_sig(rd, 0)?))
+  }) { .Ok(v) => v, .Err(_) => return .None }
+  if r.pos != r.limit { return .None }
+  .Some((mdef, imps))
+}
+
+pub fn encode_internal_meta(erased: List[String], siblings: List[(String, s.InternalSig)]) -> String / {} {
+  let raw = Bytes.build { out =>
+    ignore(put_list(out, erased, put_str))
+    ignore(put_list(out, siblings, (o, sub) => {
+      put_str(o, sub.0)?
+      put_internal_sig(o, sub.1)
+    }))
+  }
+  hex_encode(raw)
+}
+
+pub fn decode_internal_meta(hex: String) -> Option[(List[String], List[(String, s.InternalSig)])] / Mut {
+  let raw = match hex_decode(hex) { .Ok(b) => b, .Err(_) => return .None }
+  let r = Reader(raw, 0, raw.len)
+  let erased = match get_list(r, get_str) { .Ok(v) => v, .Err(_) => return .None }
+  let sibs = match get_list(r, rd => {
+    let k = get_str(rd)?
+    .Ok((k, get_internal_sig(rd)?))
+  }) { .Ok(v) => v, .Err(_) => return .None }
+  if r.pos != r.limit { return .None }
+  .Some((erased, sibs))
 }

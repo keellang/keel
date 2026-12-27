@@ -1,9 +1,13 @@
 import package keel_compiler module support.diag
+import package keel_compiler module check.checker
 import package keel_compiler module ir.ir
 import package keel_compiler module ir.ir_opt
 import package keel_compiler module ir.ir_rules
 import package keel_compiler module ir.ir_source
 import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module pkg.mod_graph as mg
+import package keel_compiler module wasm.wasm_compile as wc
+import package keel_compiler module wasm.wasm_runtime as wr
 
 record RecA(x: Int)
 record RecB(x: Int)
@@ -11,6 +15,14 @@ record Box[T](val: T)
 class Counter(mut n: Int)
 enum Color { Red, Green(code: Int) }
 record DynWrap(label: String, item: Any)
+record Sendable(v: Int)
+record GoodShowWithAny(x: Int) : Show {
+  fn show(self) -> String / {} = "ok_${self.x}"
+  fn dump_any(self) -> Any / {} = any(self.x)
+}
+
+fn render_show_val[T](x: T, using s: Show for T) -> String / {} = "${x}"
+const CONST_GOOD_SHOW: String = render_show_val(GoodShowWithAny(7))
 
 const CONST_INT_TYPE: TypeInfo = type_of[Int]()
 
@@ -497,5 +509,241 @@ pub fn test_postcore_any_ctfe_exclusion() -> Result[Unit, String] / Mut {
   )
   let forged_ctfe = ir.Program([ti_schema], [("C", "c_init")], [sneaky_ir, c_init_ir, main_ir], "main", .EvalMode, .None)
   expect_ir_invalid("forged_ctfe_erased_any", forged_ctfe)?
+  .Ok(unit)
+}
+
+fn r2_write_ok(path: String, text: String) -> Result[Unit, String] / IO =
+  match io.write_file(path, text) {
+    .Ok(_) => .Ok(unit),
+    .Err(msg) => .Err("write_file failed for ${path}: ${msg}")
+  }
+
+fn r2_mkdir_ok(path: String) -> Result[Unit, String] / IO =
+  match io.create_dir(path) {
+    .Ok(_) => .Ok(unit),
+    .Err("exists") => .Ok(unit),
+    .Err(msg) => .Err("create_dir failed for ${path}: ${msg}")
+  }
+
+pub fn test_postcore_any_round2_regressions() -> Result[Unit, String] / {IO, Mut} {
+  // R2-#7: Legal `record Sendable(v: Int)` (and `AsyncScope`, `Self`, `evidence`) lowers, validates, and boxes/casts cleanly
+  let s_boxed = any(Sendable(77))
+  check(tryCast[Sendable](s_boxed) == .Some(Sendable(77)), "Sendable nominal Any roundtrip")?
+  match ir_source.lower(
+    "r2_legal_nominals.keel",
+    "record Sendable(v: Int)\nrecord AsyncScope(v: Int)\nrecord Self(v: Int)\nrecord evidence(v: Int)\nfn main() -> Int / {} {\n  let a = any(Sendable(10))\n  let b = any(evidence(5))\n  match (tryCast[Sendable](a), tryCast[evidence](b)) {\n    (.Some(x), .Some(y)) => x.v + y.v,\n    _ => 0\n  }\n}\n"
+  ) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("R2-#7 legal nominal names failed IR validation: ${e}")
+  }
+
+  // R2-#6: Passing a record as implicit Show evidence must not mark unrelated erased methods reachable in CTFE
+  check(CONST_GOOD_SHOW == "ok_7", "R2-#6 CONST_GOOD_SHOW should be ok_7, got ${CONST_GOOD_SHOW}")?
+  check(tryCast[Int](GoodShowWithAny(7).dump_any()) == .Some(7), "R2-#6 unrelated Any method works at runtime")?
+
+  // R2-#1: Forged TEvidence / TCell inside AnyBox and AnyCast must be rejected by IR verification
+  let sp = diag.no_span()
+  let ti_schema = ("TypeInfo", ir.Schema.Record([
+    ir.Field("id", false, .TInt),
+    ir.Field("name", false, .TString)
+  ]))
+  let bad_ev_tys: List[(String, ir.IrTy)] = [
+    ("tuple_ev_comma", .TTuple([.TEvidence("A, Int"), .TBool])),
+    ("tuple_ev_plain", .TTuple([.TEvidence("A"), .TInt, .TBool])),
+    ("direct_ev", .TEvidence("Show")),
+    ("fn_with_ev", .TFn(false, [.TEvidence("Show")], .TInt, [])),
+    ("fn_with_cell", .TFn(false, [.TCell(.TInt)], .TInt, []))
+  ]
+  let mut ei = 0
+  while ei < bad_ev_tys.len {
+    let (lbl, bty) = bad_ev_tys[ei]
+    let (bid, bname) = ir_rules.canonical_ir_type_info(bty)
+    let f_cast = ir.Func(
+      "main", [], [], .TInt, .Some([]), [], 0,
+      [ir.Block(0, [], [
+        ir.Instr(0, .TInt, .Lit(.LInt(1)), [], sp),
+        ir.Instr(1, .TAny, .AnyBox(ir_rules.canonical_ir_type_info(.TInt).0, "Int"), [0], sp),
+        ir.Instr(2, .TOption(bty), .AnyCast(bid, bname), [1], sp)
+      ], .Return(0))],
+      false
+    )
+    expect_ir_invalid("r2_1_cast_${lbl}", ir.Program([ti_schema], [], [f_cast], "main", .EvalMode, .None))?
+    ei = ei + 1
+  }
+  let (t1_id, t1_name) = ir_rules.canonical_ir_type_info(.TTuple([.TEvidence("A, Int"), .TBool]))
+  let f_box_ev = ir.Func(
+    "helper", [], [.TEvidence("A, Int")], .TAny, .Some([]), [], 0,
+    [ir.Block(0, [(0, .TEvidence("A, Int"))], [
+      ir.Instr(1, .TBool, .Lit(.LBool(true)), [], sp),
+      ir.Instr(2, .TTuple([.TEvidence("A, Int"), .TBool]), .TupleMake, [0, 1], sp),
+      ir.Instr(3, .TAny, .AnyBox(t1_id, t1_name), [2], sp)
+    ], .Return(3))],
+    false
+  )
+  let f_box_main = ir.Func(
+    "main", [], [], .TInt, .Some([]), [], 0,
+    [ir.Block(0, [], [ir.Instr(0, .TInt, .Lit(.LInt(0)), [], sp)], .Return(0))],
+    false
+  )
+  expect_ir_invalid("r2_1_box_tuple_ev", ir.Program([ti_schema], [], [f_box_ev, f_box_main], "main", .EvalMode, .None))?
+
+  // R2-#4: Constant building Set[K] / Map[K, V] or comparing Set[K] == Set[K] executes K.hash / K.eq
+  expect_check_err(
+    "r2_4_set_hash_erased",
+    "E_CTFE",
+    "record BadKey(x: Int) : Eq, Hashable {\n  fn eq(self, other: BadKey) -> Bool / {} = self.x == other.x\n  fn hash(self, h: scoped HashState) -> Unit / {} {\n    h.write_int(type_info(any(self.x)).id)\n  }\n}\nconst S: Set[BadKey] = Set[BadKey].build { s => ignore(s.insert(BadKey(1))) }\nfn main() -> Int / {} = S.len\n"
+  )?
+  expect_check_err(
+    "r2_4_generic_set_hash_erased",
+    "E_CTFE",
+    "record BadKey(x: Int) : Eq, Hashable {\n  fn eq(self, other: BadKey) -> Bool / {} = self.x == other.x\n  fn hash(self, h: scoped HashState) -> Unit / {} {\n    h.write_int(type_info(any(self.x)).id)\n  }\n}\nfn mk_set[T](x: T) -> Set[T] / {} = Set[T].build { s => ignore(s.insert(x)) }\nconst S: Set[BadKey] = mk_set(BadKey(1))\nfn main() -> Int / {} = S.len\n"
+  )?
+  expect_check_err(
+    "r2_4_set_eq_erased",
+    "E_CTFE",
+    "record BadEqKey(x: Int) : Eq, Hashable {\n  fn eq(self, other: BadEqKey) -> Bool / {} = type_info(any(self.x)).id == other.x\n  fn hash(self, h: scoped HashState) -> Unit / {} { h.write_int(self.x) }\n}\nconst A: Set[BadEqKey] = Set[BadEqKey].build { _ => unit }\nconst SAME: Bool = A == A\nfn main() -> Bool / {} = SAME\n"
+  )?
+  // Forged IR for R2-#4: Set[BadKey].build inserting BadKey without explicit CallDirect("BadKey.hash")
+  let bk_schema = ("BadKey", ir.Schema.Record([ir.Field("x", false, .TInt)]))
+  let bk_ty = ir.IrTy.TNominal("BadKey", [])
+  let (int_id, int_name) = ir_rules.canonical_ir_type_info(.TInt)
+  let bk_eq = ir.Func(
+    "BadKey.eq", [], [bk_ty, bk_ty], .TBool, .Some([]), [], 0,
+    [ir.Block(0, [(0, bk_ty), (1, bk_ty)], [ir.Instr(2, .TBool, .Lit(.LBool(true)), [], sp)], .Return(2))],
+    false
+  )
+  let bk_hash = ir.Func(
+    "BadKey.hash", [], [bk_ty, .TScopedView("HashState", [])], .TUnit, .Some([]), [], 0,
+    [ir.Block(0, [(0, bk_ty), (1, .TScopedView("HashState", []))], [
+      ir.Instr(2, .TInt, .FieldGet("x"), [0], sp),
+      ir.Instr(3, .TAny, .AnyBox(int_id, int_name), [2], sp),
+      ir.Instr(4, .TUnit, .Lit(.LUnit), [], sp)
+    ], .Return(4))],
+    false
+  )
+  let s_init = ir.Func(
+    "s_init", [], [], .TSet(bk_ty), .Some([]), [], 0,
+    [ir.Block(0, [], [
+      ir.Instr(0, .TScopedMut(.TSet(bk_ty)), .BuilderNew, [], sp),
+      ir.Instr(1, .TInt, .Lit(.LInt(1)), [], sp),
+      ir.Instr(2, bk_ty, .Construct("BadKey"), [1], sp),
+      ir.Instr(3, .TBool, .BuilderOp("insert"), [0, 2], sp),
+      ir.Instr(4, .TSet(bk_ty), .BuilderFreeze, [0], sp)
+    ], .Return(4))],
+    false
+  )
+  let s_main = ir.Func(
+    "main", [], [], .TInt, .Some([]), [], 0,
+    [ir.Block(0, [], [
+      ir.Instr(0, .TSet(bk_ty), .ConstGet("S"), [], sp),
+      ir.Instr(1, .TInt, .CollectionOp("len"), [0], sp)
+    ], .Return(1))],
+    false
+  )
+  expect_ir_invalid(
+    "r2_4_forged_ir_set_hash_ctfe",
+    ir.Program([ti_schema, bk_schema], [("S", "s_init")], [bk_eq, bk_hash, s_init, s_main], "main", .EvalMode, .None)
+  )?
+
+  // R2-#5 & cross-module R2-#6: Multi-module CTFE erasure reachability
+  let pid = io.pid()
+  let ts = io.monotonic_ns()
+  let base_dir = match io.get_env("TMPDIR") {
+    .Ok(.Some(d)) if d != "" => d,
+    _ => match io.get_env("TEMP") { .Ok(.Some(d)) if d != "" => d, _ => "target" }
+  }
+  if base_dir == "target" { r2_mkdir_ok("target")? }
+  let root = "${base_dir}/any_r2_xmod_${pid}_${ts}"
+  let src_dir = "${root}/src"
+  r2_mkdir_ok(root)?
+  defer {
+    ignore(io.remove_file("${src_dir}/main.keel"))
+    ignore(io.remove_file("${src_dir}/dep.keel"))
+    ignore(io.remove_file("${root}/keel.toml"))
+    ignore(io.remove_dir(src_dir))
+    ignore(io.remove_dir(root))
+  }
+  r2_mkdir_ok(src_dir)?
+  r2_write_ok("${root}/keel.toml", "[package]\nname = \"any_xmod\"\nversion = \"1.0.0\"\nentry = \"main\"\nsrc_dir = \"src\"\n")?
+  r2_write_ok(
+    "${src_dir}/dep.keel",
+    r#"package any_xmod version "1.0.0"
+module dep
+pub fn sneaky() -> Int / {} = match tryCast[Int](any(42)) { .Some(x) => x, .None => 0 }
+pub fn render[T](x: T, using s: Show for T) -> String / {} = "${x}"
+pub fn mk_set[T: Data](x: T, using eq: Eq for T, using h: Hashable for T) -> Set[T] / {} = Set[T].build { s => ignore(s.insert(x)) }
+"#
+  )?
+
+  // 5a: const C: Int = dep.sneaky() must fail E_CTFE during project checking
+  r2_write_ok(
+    "${src_dir}/main.keel",
+    "package any_xmod version \"1.0.0\"\nmodule main\nimport module dep\nconst C: Int = dep.sneaky()\npub fn main() -> Int / {} = C\n"
+  )?
+  let g5a = match mg.load_project(root, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#5 load 5a failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g5a, .EvalMode, "main") {
+    .Ok(_) => return .Err("R2-#5: expected E_CTFE for const C = dep.sneaky()"),
+    .Err(d) => check(d.code == "E_CTFE", "R2-#5 5a expected E_CTFE, got ${d.code}: ${d.message}")?
+  }
+
+  // 5b: const S: String = dep.render(BadShow(1)) must fail E_CTFE during project checking
+  r2_write_ok(
+    "${src_dir}/main.keel",
+    "package any_xmod version \"1.0.0\"\nmodule main\nimport module dep\nrecord BadShow(x: Int) : Show {\n  fn show(self) -> String / {} = type_info(any(self.x)).name\n}\nconst S: String = dep.render(BadShow(1))\npub fn main() -> String / {} = S\n"
+  )?
+  let g5b = match mg.load_project(root, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#5 load 5b failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g5b, .EvalMode, "main") {
+    .Ok(_) => return .Err("R2-#5: expected E_CTFE for const S = dep.render(BadShow(1))"),
+    .Err(d) => check(d.code == "E_CTFE", "R2-#5 5b expected E_CTFE, got ${d.code}: ${d.message}")?
+  }
+
+  // 5b2: const K: Set[BadKey] = dep.mk_set(BadKey(1)) must fail E_CTFE during project checking
+  r2_write_ok(
+    "${src_dir}/main.keel",
+    "package any_xmod version \"1.0.0\"\nmodule main\nimport module dep\nrecord BadKey(x: Int) : Eq, Hashable {\n  fn eq(self, other: BadKey) -> Bool / {} = self.x == other.x\n  fn hash(self, h: scoped HashState) -> Unit / {} { h.write_int(type_info(any(self.x)).id) }\n}\nconst K: Set[BadKey] = dep.mk_set(BadKey(1))\npub fn main() -> Int / {} = K.len\n"
+  )?
+  let g5b2 = match mg.load_project(root, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#5 load 5b2 failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g5b2, .EvalMode, "main") {
+    .Ok(_) => return .Err("R2-#5: expected E_CTFE for const K = dep.mk_set(BadKey(1))"),
+    .Err(d) => check(d.code == "E_CTFE", "R2-#5 5b2 expected E_CTFE, got ${d.code}: ${d.message}")?
+  }
+
+  // 5c & R2-#6 cross-module: const S: String = dep.render(GoodShow(9)) where GoodShow has an unrelated Any method must SUCCEED
+  r2_write_ok(
+    "${src_dir}/main.keel",
+    r#"package any_xmod version "1.0.0"
+module main
+import module dep
+record GoodShow(x: Int) : Show {
+  fn show(self) -> String / {} = "v_${self.x}"
+  fn to_any(self) -> Any / {} = any(self.x)
+}
+const S: String = dep.render(GoodShow(9))
+pub fn main() -> String / {} = S
+"#
+  )?
+  let g5c = match mg.load_project(root, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R2-#6 load 5c failed: ${d.code}: ${d.message}")
+  }
+  let cp5c = match checker.check_project(g5c, .EvalMode, "main") {
+    .Ok(cp) => cp, .Err(d) => return .Err("R2-#6 cross-module check failed: ${d.code}: ${d.message}")
+  }
+  let ver5c = match ir_source.lower_project(cp5c) {
+    .Ok(v) => v, .Err(e) => return .Err("R2-#6 cross-module lower failed: ${e}")
+  }
+  let wb5c = match wc.compile(ver5c) {
+    .Ok(b) => b, .Err(e) => return .Err("R2-#6 cross-module wasm compile failed: ${e}")
+  }
+  match wr.run_bytes_cli(wb5c, .None, [], true) {
+    .CliOk(_, _, v_str, _) => check(v_str == "\"v_9\"", "R2-#6 cross-module expected \"v_9\", got ${v_str}")?,
+    .CliPanic(f, _) => return .Err("R2-#6 cross-module panic: ${f.primary}")
+  }
+
   .Ok(unit)
 }
