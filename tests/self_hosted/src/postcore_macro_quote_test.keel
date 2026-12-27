@@ -2,6 +2,8 @@ package keel_self_hosted_tests version "1.0.0"
 module postcore_macro_quote_test
 
 import package keel_compiler module check.checker
+import package keel_compiler module check.module_env_types as mev_types
+import package keel_compiler module check.sig_codec
 import package keel_compiler module ir.ir_source
 import package keel_compiler module pkg.mod_graph as mg
 import package keel_compiler module syntax.attrs
@@ -1187,6 +1189,262 @@ fn main() -> String / {} = live()
   match wr.run_bytes_cli(wb2c, .None, [], true) {
     .CliOk(_, _, v_str, _) => check_eq("r2_2_prelude_builtins_preserved", v_str, "42")?,
     .CliPanic(f, _) => return .Err("R2-#2 wasm 2c panic: ${f.primary}")
+  }
+
+  .Ok(unit)
+}
+
+fn eval_project_via_wasm(label: String, dir: String) -> Result[(checker.CheckedProject, String), String] / {IO, Mut} {
+  let g = match mg.load_project(dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("${label} load failed: ${d.code}: ${d.message}")
+  }
+  let cp = match checker.check_project(g, .EvalMode, "main") {
+    .Ok(cp) => cp, .Err(d) => return .Err("${label} check failed: ${d.code}: ${d.message}")
+  }
+  let ver = match ir_source.lower_project(cp) {
+    .Ok(v) => v, .Err(e) => return .Err("${label} lower failed: ${e}")
+  }
+  let wb = match wc.compile(ver) {
+    .Ok(b) => b, .Err(e) => return .Err("${label} wasm compile failed: ${e}")
+  }
+  match wr.run_bytes_cli(wb, .None, [], true) {
+    .CliOk(_, _, v_str, _) => .Ok((cp, v_str)),
+    .CliPanic(f, _) => .Err("${label} wasm panic: ${f.primary}")
+  }
+}
+
+pub fn test_astra_round3_macro_regressions() -> Result[Unit, String] / {IO, Mut} {
+  let pid = io.pid()
+  let ts = io.monotonic_ns()
+  let base_dir = match io.get_env("TMPDIR") {
+    .Ok(.Some(d)) if d != "" => d,
+    _ => match io.get_env("TEMP") { .Ok(.Some(d)) if d != "" => d, _ => "target" }
+  }
+  if base_dir == "target" { mkdir_ok("target")? }
+  let root = "${base_dir}/mac_r3_${pid}_${ts}"
+  let lib_dir = "${root}/r3_lib"
+  let lib_src = "${lib_dir}/src"
+  let app_dir = "${root}/r3_app"
+  let app_src = "${app_dir}/src"
+  let app_a = "${app_src}/a"
+  let app_b = "${app_src}/b"
+  mkdir_ok(root)?
+  defer {
+    ignore(io.remove_file("${app_a}/util.keel"))
+    ignore(io.remove_file("${app_b}/util.keel"))
+    ignore(io.remove_file("${app_src}/real_a.keel"))
+    ignore(io.remove_file("${app_src}/real_b.keel"))
+    ignore(io.remove_file("${app_src}/wrong.keel"))
+    ignore(io.remove_file("${app_src}/m0.keel"))
+    ignore(io.remove_file("${app_src}/m1.keel"))
+    ignore(io.remove_file("${app_src}/m2.keel"))
+    ignore(io.remove_file("${app_src}/m3.keel"))
+    ignore(io.remove_file("${app_src}/m4.keel"))
+    ignore(io.remove_file("${app_src}/m5.keel"))
+    ignore(io.remove_file("${app_src}/main.keel"))
+    ignore(io.remove_file("${app_dir}/keel.toml"))
+    ignore(io.remove_file("${lib_src}/real_dep.keel"))
+    ignore(io.remove_file("${lib_src}/lib.keel"))
+    ignore(io.remove_file("${lib_dir}/keel.toml"))
+    ignore(io.remove_dir(app_a))
+    ignore(io.remove_dir(app_b))
+    ignore(io.remove_dir(app_src))
+    ignore(io.remove_dir(app_dir))
+    ignore(io.remove_dir(lib_src))
+    ignore(io.remove_dir(lib_dir))
+    ignore(io.remove_dir(root))
+  }
+  mkdir_ok(lib_dir)?
+  mkdir_ok(lib_src)?
+  mkdir_ok(app_dir)?
+  mkdir_ok(app_src)?
+  mkdir_ok(app_a)?
+  mkdir_ok(app_b)?
+
+  write_ok("${lib_dir}/keel.toml", "[package]\nname = \"r3_lib\"\nversion = \"1.0.0\"\nsrc_dir = \"src\"\n")?
+  write_ok(
+    "${lib_src}/real_dep.keel",
+    "package r3_lib version \"1.0.0\"\nmodule real_dep\npub fn f() -> Int / {} = 21\n"
+  )?
+  write_ok(
+    "${lib_src}/lib.keel",
+    r#"package r3_lib version "1.0.0"
+module lib
+import module real_dep as dep
+
+pub record TagVal(n: Int)
+pub interface Fmt {
+  fn fmt(self) -> String / {}
+}
+pub witness w : Fmt for TagVal {
+  fn fmt(self) -> String / {} = "lib_${self.n}"
+}
+pub fn render_fmt[T](x: T, using f: Fmt for T) -> String / {} = f.fmt(x)
+
+pub macro show_with_lib_w(v) = quote {
+  render_fmt(TagVal($v), using: w)
+}
+pub macro show_with_absent_w(v) = quote {
+  render_fmt(TagVal($v), using: absent_w)
+}
+pub macro twice(x) = quote {
+  ($x) + ($x)
+}
+pub macro double_dep() = quote {
+  twice!(dep.f())
+}
+"#
+  )?
+
+  write_ok(
+    "${app_dir}/keel.toml",
+    "[package]\nname = \"r3_app\"\nversion = \"1.0.0\"\nentry = \"main\"\nsrc_dir = \"src\"\n\n[dependencies]\nr3_lib = { path = \"../r3_lib\" }\n"
+  )?
+  write_ok(
+    "${app_src}/wrong.keel",
+    "package r3_app version \"1.0.0\"\nmodule wrong\npub fn f() -> Int / {} = -999\n"
+  )?
+
+  // R3-#1 & R3-#3:
+  // - R3-#1: `using: w` inside `r3_lib.show_with_lib_w!(7)` must NOT capture caller's lexical `using w`,
+  //   resolving strictly to `r3_lib`'s witness `w` ("lib_7" instead of "caller_7").
+  // - R3-#3: `r3_lib.double_dep!()` expanding `twice!(dep.f())` must preserve `@env:` across `@macro_arg`
+  //   duplication on BOTH copies (21 + 21 == 42, not -999).
+  write_ok(
+    "${app_src}/main.keel",
+    r#"package r3_app version "1.0.0"
+module main
+import module wrong as dep
+import package r3_lib
+
+witness caller_w : r3_lib.Fmt for r3_lib.TagVal {
+  fn fmt(self) -> String / {} = "caller_${self.n}"
+}
+
+fn call_under_lexical(using w: r3_lib.Fmt for r3_lib.TagVal) -> String / {} =
+  r3_lib.show_with_lib_w!(7)
+
+pub fn main() -> String / {} {
+  let _ = dep.f()
+  let s = call_under_lexical(using: caller_w)
+  let d = r3_lib.double_dep!()
+  "${s}:${d}"
+}
+"#
+  )?
+  let (_, v13) = eval_project_via_wasm("r3_1_and_3", app_dir)?
+  check_eq("r3_1_using_and_r3_3_dup_env", v13, "\"lib_7:42\"")?
+
+  // R3-#1 negative: stamped `using: absent_w` must NOT fall back to caller's lexical `using absent_w`
+  write_ok(
+    "${app_src}/main.keel",
+    r#"package r3_app version "1.0.0"
+module main
+import package r3_lib
+
+witness caller_w : r3_lib.Fmt for r3_lib.TagVal {
+  fn fmt(self) -> String / {} = "caller_${self.n}"
+}
+
+fn bad_lexical(using absent_w: r3_lib.Fmt for r3_lib.TagVal) -> String / {} =
+  r3_lib.show_with_absent_w!(7)
+
+pub fn main() -> String / {} = bad_lexical(using: caller_w)
+"#
+  )?
+  let g1_neg = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g, .Err(d) => return .Err("R3-#1 neg load failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g1_neg, .EvalMode, "main") {
+    .Ok(_) => return .Err("R3-#1: expected E_UNBOUND when macro uses absent witness defined as caller lexical using"),
+    .Err(d) => if d.code != "E_UNBOUND" {
+      return .Err("R3-#1: expected E_UNBOUND, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // R3-#2: Headerless `src/a/util.keel` and `src/b/util.keel` must NOT collide on file stem `util`
+  write_ok("${app_src}/real_a.keel", "module real_a\npub fn val() -> Int / {} = 100\n")?
+  write_ok("${app_src}/real_b.keel", "module real_b\npub fn val() -> Int / {} = 200\n")?
+  // Deliberately omit `module a.util` and `module b.util` headers!
+  write_ok(
+    "${app_a}/util.keel",
+    "import module real_a as dep\npub fn local_v() -> Int / {} = 10\npub macro pick() = quote { dep.val() + local_v() }\n"
+  )?
+  write_ok(
+    "${app_b}/util.keel",
+    "import module real_b as dep\npub fn local_v() -> Int / {} = 20\npub macro pick() = quote { dep.val() + local_v() }\n"
+  )?
+  write_ok(
+    "${app_src}/main.keel",
+    "module main\nimport module a.util as ua\nimport module b.util as ub\npub fn main() -> (Int, Int) / {} = (ua.pick!(), ub.pick!())\n"
+  )?
+  let (_, v2) = eval_project_via_wasm("r3_2_headerless_subdirs", app_dir)?
+  check_eq("r3_2_headerless_util_no_collision", v2, "(110, 220)")?
+
+  // R3-#4: Multi-hop macro chain flat deduplication (no nested $mac_env doubling) + corrupt metadata error propagation
+  write_ok("${app_src}/m0.keel", "module m0\npub fn base() -> Int / {} = 1000\n")?
+  write_ok("${app_src}/m1.keel", "module m1\nimport module m0 as d0\npub macro run1() = quote { d0.base() + 1 }\n")?
+  write_ok("${app_src}/m2.keel", "module m2\nimport module m1 as d1\npub macro run2() = quote { d1.run1!() + 2 }\n")?
+  write_ok("${app_src}/m3.keel", "module m3\nimport module m2 as d2\npub macro run3() = quote { d2.run2!() + 3 }\n")?
+  write_ok("${app_src}/m4.keel", "module m4\nimport module m3 as d3\npub macro run4() = quote { d3.run3!() + 4 }\n")?
+  write_ok("${app_src}/m5.keel", "module m5\nimport module m4 as d4\npub macro run5() = quote { d4.run4!() + 5 }\n")?
+  write_ok(
+    "${app_src}/main.keel",
+    "module main\nimport module m5\npub fn main() -> Int / {} = m5.run5!()\n"
+  )?
+  let (cp4, v4) = eval_project_via_wasm("r3_4_chain", app_dir)?
+  check_eq("r3_4_chained_macro_val", v4, "1015")?
+
+  let mut m1_meta_len = 0
+  let mut m5_meta_len = 0
+  let mut ci = 0
+  while ci < cp4.cp_modules.len {
+    let cm = cp4.cp_modules[ci]
+    if cm.cm_id.md_path == ["m1"] {
+      cm.cm_pub_sig.ps_private_names.for_each(n => {
+        if n.byte_len() >= 9 && n.bytes()[0..<9] == b"$mac_env:" { m1_meta_len = n.byte_len() }
+      })
+    }
+    if cm.cm_id.md_path == ["m5"] {
+      cm.cm_pub_sig.ps_private_names.for_each(n => {
+        if n.byte_len() >= 9 && n.bytes()[0..<9] == b"$mac_env:" { m5_meta_len = n.byte_len() }
+      })
+      match mev_types.extract_pub_macro_meta(cm.cm_pub_sig) {
+        .Err(d) => return .Err("R3-#4 extract m5 meta failed: ${d.message}"),
+        .Ok(.None) => return .Err("R3-#4 expected $mac_env on m5"),
+        .Ok(.Some((entries, sigs))) => {
+          check_eq("r3_4_flat_entries_count", entries.len, 5)?
+          check_eq("r3_4_flat_sigs_count", sigs.len, 5)?
+          // Verify zero nested $mac_env inside any flattened PubSig!
+          let mut si = 0
+          while si < sigs.len {
+            let mut pi = 0
+            while pi < sigs[si].ps_private_names.len {
+              let pb = sigs[si].ps_private_names[pi].bytes()
+              if pb.len >= 9 && pb[0..<9] == b"$mac_env:" {
+                return .Err("R3-#4: nested $mac_env was not stripped inside flat sig table")
+              }
+              pi = pi + 1
+            }
+            si = si + 1
+          }
+        }
+      }
+      // Corrupting $mac_env must fail closed with E_IMPORT instead of silently dropping metadata!
+      let corrupt_ps = cm.cm_pub_sig.copy(ps_private_names = ["$mac_env:010203"])
+      match mev_types.extract_pub_macro_meta(corrupt_ps) {
+        .Ok(_) => return .Err("R3-#4: expected E_IMPORT on corrupt $mac_env metadata"),
+        .Err(d) => check_eq("r3_4_corrupt_meta_err_code", d.code, "E_IMPORT")?
+      }
+      match sig_codec.decode_internal_meta("0102") {
+        .Ok(_) => return .Err("R3-#4: expected Err on corrupt $mac_meta hex"),
+        .Err(_) => unit
+      }
+    }
+    ci = ci + 1
+  }
+  if m1_meta_len <= 0 || m5_meta_len <= 0 || m5_meta_len >= m1_meta_len * 8 {
+    return .Err("R3-#4: unexpected $mac_env growth: m1=${m1_meta_len}, m5=${m5_meta_len}")
   }
 
   .Ok(unit)

@@ -22,7 +22,7 @@ import module syntax.macros
 pub record ModuleCatalog(
   mc_catalog: t.Catalog, mc_qual_env: Map[String, ns.ImportedView],
   mc_macro_envs: Map[String, ns.MacroModInfo], mc_imported_erased: List[String],
-  mc_macro_siblings: List[(String, s.InternalSig)],
+  mc_macro_siblings: List[s.InternalSig],
   mc_block_imports: List[(ast.ImportDecl, (String, ns.ImportedView))], mc_pub_sig: s.PubSig
 )
 
@@ -770,53 +770,105 @@ fn validate_aliases(cat: t.Catalog, checks: List[AliasCheck]) -> Result[Unit, di
   .Ok(unit)
 }
 
-fn compute_macro_def_sym(id: graph.ModId, raw_ast: ast.File) -> String / {} =
-  match raw_ast.f_module {
-    .Some(_) => mod_symbol(id, ""),
-    .None => if id.md_path.len <= 1 {
-      mod_symbol(id, "")
-    } else {
-      symbol.symbol_key(id.md_pkg.pk_name, id.md_pkg.pk_version, [id.md_path[id.md_path.len - 1]], "")
-    }
-  }
+fn first_file_source(file: ast.File) -> String / {} {
+  if file.f_imports.len > 0 { return file.f_imports[0].imp_at.source }
+  if file.f_decls.len > 0 { return header(file.f_decls[0]).at.source }
+  ""
+}
 
-fn build_macro_envs(root: String, cur_id: graph.ModId, raw_ast: ast.File,
+fn compute_macro_def_sym(id: graph.ModId, raw_ast: ast.File, mu_file: String) -> String / {} {
+  let src = if mu_file != "" { mu_file } else { first_file_source(raw_ast) }
+  macros.def_mod_symbol_for_source(id.md_pkg.pk_name, id.md_pkg.pk_version, id.md_pkg.pk_root, raw_ast.f_module, src)
+}
+
+fn pub_canon_sym(ps: s.PubSig) -> String / {} =
+  symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, "")
+
+fn collect_flat_macro_pub_meta(id: graph.ModId, mdef: String, sorted_pubs: List[(String, s.PubSig)],
+                               all_imports: List[s.PubSig]) -> Result[(List[sig_codec.MacroEnvEntry], List[s.PubSig]), diag.Diag] / Mut {
+  let mut err: Option[diag.Diag] = .None
+  let entries_map = Map[String, sig_codec.MacroEnvEntry].build { eout =>
+    let mut i = 0
+    while i < all_imports.len {
+      match views.extract_pub_macro_meta(all_imports[i]) {
+        .Err(d) => { err = .Some(d); break },
+        .Ok(.Some((es, _))) => es.for_each(e => ignore(eout.insert(e.mee_mod_sym, e))),
+        .Ok(.None) => unit
+      }
+      i = i + 1
+    }
+    let self_sym = mod_symbol(id, "")
+    let self_aliases = sorted_pubs.map(p => (p.0, pub_canon_sym(p.1)))
+    ignore(eout.insert(self_sym, sig_codec.MacroEnvEntry(self_sym, mdef, self_aliases)))
+  }
+  match err { .Some(d) => return .Err(d), .None => unit }
+  let sigs_map = Map[String, s.PubSig].build { sout =>
+    all_imports.for_each(ps => ignore(sout.insert(pub_canon_sym(ps), sig_codec.strip_pub_sig_macro_env(ps))))
+  }
+  let entries = order.sorted_map_entries(entries_map).map(p => p.1)
+  let sigs = order.sorted_map_entries(sigs_map).map(p => p.1)
+  .Ok((entries, sigs))
+}
+
+fn build_macro_envs(root: String, cur_id: graph.ModId, raw_ast: ast.File, mu_file: String,
                     cur_qual: Map[String, ns.ImportedView],
                     all_pubs: List[s.PubSig], all_siblings: List[s.InternalSig],
-                    public_only: Bool) -> Map[String, ns.MacroModInfo] / Mut =
-  Map[String, ns.MacroModInfo].build { out =>
+                    public_only: Bool) -> Result[Map[String, ns.MacroModInfo], diag.Diag] / Mut {
+  let pubs_by_sym = Map[String, s.PubSig].build { pout =>
+    all_pubs.for_each(ps => ignore(pout.insert(pub_canon_sym(ps), ps)))
+  }
+  let mut err: Option[diag.Diag] = .None
+  let entries_by_sym = Map[String, sig_codec.MacroEnvEntry].build { eout =>
+    let mut i = 0
+    while i < all_pubs.len {
+      match views.extract_pub_macro_meta(all_pubs[i]) {
+        .Err(d) => { err = .Some(d); break },
+        .Ok(.Some((es, _))) => es.for_each(e => ignore(eout.insert(e.mee_mod_sym, e))),
+        .Ok(.None) => unit
+      }
+      i = i + 1
+    }
+  }
+  match err { .Some(d) => return .Err(d), .None => unit }
+  .Ok(Map[String, ns.MacroModInfo].build { out =>
     all_pubs.for_each(ps => {
       let same_pkg = !public_only && ps.ps_pkg_root == root
-      let meta = views.extract_pub_macro_meta(ps)
+      let canon_sym = pub_canon_sym(ps)
+      let entry_opt = entries_by_sym.get(canon_sym)
       let q = Map[String, ns.ImportedView].build { qout =>
-        match meta {
-          .Some((_, mimps)) => mimps.for_each(imp => {
-            let v = if public_only { views.make_view(false, imp.1, .None) } else { direct_view(root, imp.1, all_siblings) }
-            ignore(qout.insert(imp.0, v))
+        match entry_opt {
+          .Some(entry) => entry.mee_aliases.for_each(ap => match pubs_by_sym.get(ap.1) {
+            .Some(target_ps) => {
+              let v = if public_only { views.make_view(false, target_ps, .None) } else { direct_view(root, target_ps, all_siblings) }
+              ignore(qout.insert(ap.0, v))
+            },
+            .None => unit
           }),
           .None => unit
         }
       }
       let priv = if same_pkg { sig.empty[Unit]() } else { sig.real_private_names(ps.ps_private_names) }
       let info = ns.MacroModInfo(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, q, priv)
-      let canon_sym = symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, "")
       ignore(out.insert(canon_sym, info))
-      match meta {
-        .Some((mdef, _)) if mdef != "" && mdef != canon_sym => ignore(out.insert(mdef, info)),
+      match entry_opt {
+        .Some(entry) if entry.mee_def_sym != "" && entry.mee_def_sym != canon_sym =>
+          ignore(out.insert(entry.mee_def_sym, info)),
         _ => unit
       }
     })
     let cur_info = ns.MacroModInfo(cur_id.md_pkg.pk_name, cur_id.md_pkg.pk_version,
                                    cur_id.md_path, cur_qual, sig.empty[Unit]())
     let cur_canon = mod_symbol(cur_id, "")
-    let cur_def = compute_macro_def_sym(cur_id, raw_ast)
+    let cur_def = compute_macro_def_sym(cur_id, raw_ast, mu_file)
     ignore(out.insert(cur_canon, cur_info))
     if cur_def != cur_canon {
       ignore(out.insert(cur_def, cur_info))
     }
-  }
+  })
+}
 
-fn collect_imported_erased(all_pubs: List[s.PubSig], all_siblings: List[s.InternalSig]) -> List[String] / Mut {
+fn collect_imported_erased(all_pubs: List[s.PubSig], all_siblings: List[s.InternalSig]) -> Result[List[String], diag.Diag] / Mut {
+  let mut err: Option[diag.Diag] = .None
   let set = Map[String, Unit].build { out =>
     all_pubs.for_each(ps => ps.ps_private_names.for_each(entry => {
       let b = entry.bytes()
@@ -824,23 +876,27 @@ fn collect_imported_erased(all_pubs: List[s.PubSig], all_siblings: List[s.Intern
         match b[8..<b.len].to_string() { .Ok(k) => ignore(out.insert(k, unit)), .Err(_) => unit }
       }
     }))
-    all_siblings.for_each(isig => {
-      let (erased, _) = views.extract_internal_meta(isig)
-      erased.for_each(k => ignore(out.insert(k, unit)))
-    })
+    let mut i = 0
+    while i < all_siblings.len {
+      match views.extract_internal_meta(all_siblings[i]) {
+        .Ok((erased, _)) => erased.for_each(k => ignore(out.insert(k, unit))),
+        .Err(d) => { err = .Some(d); break }
+      }
+      i = i + 1
+    }
   }
-  order.sorted_set_items(set)
+  match err { .Some(d) => .Err(d), .None => .Ok(order.sorted_set_items(set)) }
 }
 
-fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, file: ast.File,
-              base: t.Catalog, hdrs: Map[String, Header], has_macros: Bool) -> Result[s.PubSig, diag.Diag] / Mut {
+fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, mu_file: String,
+              file: ast.File, base: t.Catalog, hdrs: Map[String, Header], has_macros: Bool) -> Result[s.PubSig, diag.Diag] / Mut {
   let sorted_pubs = order.sorted_map_entries(pubs)
-  let imports = views.tree(sorted_pubs)
+  let imports = views.tree(sorted_pubs)?
   let ext = views.public_metadata(imports)
   let qual = Map[String, ns.ImportedView].build { out =>
     pubs.entries().for_each(p => ignore(out.insert(p.0, views.make_view(false, p.1, .None))))
   }
-  let macro_envs = build_macro_envs(id.md_pkg.pk_root, id, raw_ast, qual, imports, [], true)
+  let macro_envs = build_macro_envs(id.md_pkg.pk_root, id, raw_ast, mu_file, qual, imports, [], true)?
   let imported = views.imports(base, id.md_pkg, imports, [])
   let (cat, checks) = lower(Scope(id, true, hdrs, qual, macro_envs, imported), file)?
   let local = sig.local_sigs(cat, id, .None)
@@ -857,12 +913,18 @@ fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, f
   conformance.validate_catalog_sigs(validation, true, spans)?
   validate_aliases(validation, checks)?
   let (noms, ifaces) = sig.close_transitive_sigs(ext, local)
+  let mac_env_entry: Option[String] = if has_macros {
+    let mdef = compute_macro_def_sym(id, raw_ast, mu_file)
+    let (entries, sigs) = collect_flat_macro_pub_meta(id, mdef, sorted_pubs, imports)?
+    let hex = match sig_codec.encode_macro_pub_meta(entries, sigs) {
+      .Ok(h) => h,
+      .Err(msg) => return .Err(error("E_MACRO", "failed to serialize macro signature environment: ${msg}", "module", diag.no_span()))
+    }
+    .Some("$mac_env:".concat(hex))
+  } else { .None }
   let hidden = List[String].build { out =>
     order.sorted_map_entries(hdrs).for_each(p => { if p.1.vis == ast.Vis.Internal { out.push(p.0) } })
-    if has_macros {
-      let mdef = compute_macro_def_sym(id, raw_ast)
-      out.push("$mac_env:".concat(sig_codec.encode_macro_pub_meta(mdef, sorted_pubs)))
-    }
+    match mac_env_entry { .Some(tag) => out.push(tag), .None => unit }
   }
   .Ok(local.copy(ps_private_names = hidden, ps_trans_nominals = noms,
                  ps_trans_ifaces = ifaces, ps_submodules = reexports(file, pubs)))
@@ -871,51 +933,43 @@ fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, f
 pub fn extract_pub_sig(imported_pubs: Map[String, s.PubSig], mod_id: graph.ModId,
                        lowered: ast.File) -> Result[s.PubSig, diag.Diag] / Mut {
   let hdrs = headers(header_aliases(lowered)?, lowered.f_decls)?
-  public_sig(imported_pubs, mod_id, lowered, lowered, views.prelude()?, hdrs, false)
+  public_sig(imported_pubs, mod_id, lowered, "", lowered, views.prelude()?, hdrs, false)
 }
 
 pub fn build_module_catalog(dep_ids: List[graph.ModId], imported_pubs: List[(String, s.PubSig)],
     imported_internals: List[(String, s.InternalSig)], mod_id: graph.ModId,
     raw_ast: ast.File, lowered: ast.File) -> Result[ModuleCatalog, diag.Diag] / Mut =
-  build_with_prelude_for_unit(views.prelude()?, dep_ids, imported_pubs, imported_internals, mod_id, raw_ast, lowered, true)
+  build_with_prelude_for_unit(views.prelude()?, dep_ids, imported_pubs, imported_internals, mod_id, "", raw_ast, lowered, true)
 
 pub fn build_with_prelude(base: t.Catalog, dep_ids: List[graph.ModId], imported_pubs: List[(String, s.PubSig)],
     imported_internals: List[(String, s.InternalSig)], mod_id: graph.ModId,
     raw_ast: ast.File, lowered: ast.File) -> Result[ModuleCatalog, diag.Diag] / Mut =
-  build_with_prelude_for_unit(base, dep_ids, imported_pubs, imported_internals, mod_id, raw_ast, lowered, true)
+  build_with_prelude_for_unit(base, dep_ids, imported_pubs, imported_internals, mod_id, "", raw_ast, lowered, true)
 
 pub fn build_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId], imported_pubs: List[(String, s.PubSig)],
     imported_internals: List[(String, s.InternalSig)], mod_id: graph.ModId,
-    raw_ast: ast.File, lowered: ast.File, has_macros: Bool) -> Result[ModuleCatalog, diag.Diag] / Mut {
+    mu_file: String, raw_ast: ast.File, lowered: ast.File, has_macros: Bool) -> Result[ModuleCatalog, diag.Diag] / Mut {
   let aliases = header_aliases(lowered)?
   let root = mod_id.md_pkg.pk_root
   let pairs = pair_imports(raw_ast, dep_ids, imported_pubs, root)?
   let pubs = header_pubs(lowered, pairs, imported_pubs)
   let hdrs = headers(aliases, lowered.f_decls)?
-  let ps = public_sig(pubs, mod_id, raw_ast, lowered, base, hdrs, has_macros)?
-  let siblings = views.sibling_tree(root, imported_internals)
-  let all_pubs = views.tree(imported_pubs)
+  let ps = public_sig(pubs, mod_id, raw_ast, mu_file, lowered, base, hdrs, has_macros)?
+  let siblings = views.sibling_tree(root, imported_internals)?
+  let all_pubs = views.tree(imported_pubs)?
   let qual = Map[String, ns.ImportedView].build { out =>
     pubs.entries().for_each(p => ignore(out.insert(p.0, direct_view(root, p.1, siblings))))
   }
-  let macro_envs = build_macro_envs(root, mod_id, raw_ast, qual, all_pubs, siblings, false)
-  let imported_erased = collect_imported_erased(all_pubs, siblings)
-  let macro_siblings: List[(String, s.InternalSig)] = if has_macros {
+  let macro_envs = build_macro_envs(root, mod_id, raw_ast, mu_file, qual, all_pubs, siblings, false)?
+  let imported_erased = collect_imported_erased(all_pubs, siblings)?
+  let macro_siblings: List[s.InternalSig] = if has_macros {
     let map = Map[String, s.InternalSig].build { out =>
-      pubs.entries().for_each(p => {
-        if p.1.ps_pkg_root == root {
-          let mut si = 0
-          while si < siblings.len {
-            if siblings[si].is_mod_path == p.1.ps_mod_path {
-              ignore(out.insert(p.0, siblings[si]))
-              break
-            }
-            si = si + 1
-          }
-        }
+      siblings.for_each(isig => {
+        let k = symbol.symbol_key(root, "", isig.is_mod_path, "")
+        ignore(out.insert(k, sig_codec.strip_internal_sig_macro_meta(isig)))
       })
     }
-    order.sorted_map_entries(map)
+    order.sorted_map_entries(map).map(p => p.1)
   } else { [] }
   let blocks = pairs.map(p => (p.imp, (p.alias, direct_view(root, p.ps, siblings))))
   let imported = views.imports(base, mod_id.md_pkg, all_pubs, siblings)
@@ -934,7 +988,7 @@ pub fn build_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId], 
 
 pub fn attach_erased_and_macro_meta(pub_sig: s.PubSig, raw_internal: s.InternalSig,
     pub_erased: List[String], local_erased: List[String],
-    macro_siblings: List[(String, s.InternalSig)]) -> (s.PubSig, s.InternalSig) / {} {
+    macro_siblings: List[s.InternalSig]) -> Result[(s.PubSig, s.InternalSig), diag.Diag] / {} {
   let next_pub = if pub_erased.len == 0 {
     pub_sig
   } else {
@@ -947,12 +1001,15 @@ pub fn attach_erased_and_macro_meta(pub_sig: s.PubSig, raw_internal: s.InternalS
   let next_internal = if local_erased.len == 0 && macro_siblings.len == 0 {
     raw_internal
   } else {
-    let hex = sig_codec.encode_internal_meta(local_erased, macro_siblings)
+    let hex = match sig_codec.encode_internal_meta(local_erased, macro_siblings) {
+      .Ok(h) => h,
+      .Err(msg) => return .Err(error("E_MACRO", "failed to serialize internal macro metadata: ${msg}", "module", diag.no_span()))
+    }
     let next_cons = List[s.SigConstraint].build { out =>
       raw_internal.is_constraints.for_each(c => out.push(c))
       out.push(s.SigConstraint("$mac_meta", hex, .Internal, "", []))
     }
     raw_internal.copy(is_constraints = next_cons)
   }
-  (next_pub, next_internal)
+  .Ok((next_pub, next_internal))
 }

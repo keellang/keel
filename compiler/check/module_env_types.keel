@@ -15,69 +15,113 @@ import module syntax.ast
 fn pub_symbol(ps: s.PubSig, name: String) -> String / {} =
   symbol.symbol_key(ps.ps_pkg_name, ps.ps_pkg_version, ps.ps_mod_path, name)
 
-pub fn extract_pub_macro_meta(ps: s.PubSig) -> Option[(String, List[(String, s.PubSig)])] / Mut {
+pub fn extract_pub_macro_meta(ps: s.PubSig) -> Result[Option[(List[sig_codec.MacroEnvEntry], List[s.PubSig])], diag.Diag] / Mut {
   let mut i = 0
   while i < ps.ps_private_names.len {
     let b = ps.ps_private_names[i].bytes()
     if b.len >= 9 && b[0..<9] == b"$mac_env:" {
-      match b[9..<b.len].to_string() {
-        .Ok(hex) => return sig_codec.decode_macro_pub_meta(hex),
-        .Err(_) => return .None
+      let hex = match b[9..<b.len].to_string() {
+        .Ok(h) => h,
+        .Err(e) => return .Err(diag.make_diag("E_IMPORT", "invalid UTF-8 in macro metadata for ${ps.ps_mod_path.join(".")}: ${e}", []))
+      }
+      return match sig_codec.decode_macro_pub_meta(hex) {
+        .Ok(pair) => .Ok(.Some(pair)),
+        .Err(e) => .Err(diag.make_diag("E_IMPORT", "corrupt macro metadata for ${ps.ps_mod_path.join(".")}: ${e}", []))
       }
     }
     i = i + 1
   }
-  .None
+  .Ok(.None)
 }
 
-pub fn extract_internal_meta(isig: s.InternalSig) -> (List[String], List[(String, s.InternalSig)]) / Mut {
+pub fn extract_internal_meta(isig: s.InternalSig) -> Result[(List[String], List[s.InternalSig]), diag.Diag] / Mut {
   let mut i = 0
   while i < isig.is_constraints.len {
     let c = isig.is_constraints[i]
     if c.sc_key == "$mac_meta" {
-      match sig_codec.decode_internal_meta(c.sc_name) {
-        .Some(pair) => return pair,
-        .None => return ([], [])
+      return match sig_codec.decode_internal_meta(c.sc_name) {
+        .Ok(pair) => .Ok(pair),
+        .Err(e) => .Err(diag.make_diag("E_IMPORT", "corrupt internal macro metadata for ${isig.is_mod_path.join(".")}: ${e}", []))
       }
     }
     i = i + 1
   }
-  ([], [])
+  .Ok(([], []))
 }
 
-fn walk(out: scoped mut List[s.PubSig], seen: scoped mut Map[String, Unit], ps: s.PubSig) -> Unit / Mut {
+fn walk(out: scoped mut List[s.PubSig], seen: scoped mut Map[String, Unit], ps: s.PubSig) -> Result[Unit, diag.Diag] / Mut {
   let id = pub_symbol(ps, "")
-  if seen.contains(id) { return unit }
+  if seen.contains(id) { return .Ok(unit) }
   ignore(seen.insert(id, unit))
   out.push(ps)
-  ps.ps_submodules.for_each(sub => walk(out, seen, sub.1))
-  match extract_pub_macro_meta(ps) {
-    .Some((_, mimps)) => mimps.for_each(sub => walk(out, seen, sub.1)),
+  let mut i = 0
+  while i < ps.ps_submodules.len {
+    walk(out, seen, ps.ps_submodules[i].1)?
+    i = i + 1
+  }
+  match extract_pub_macro_meta(ps)? {
+    .Some((_, mimps)) => {
+      let mut j = 0
+      while j < mimps.len {
+        walk(out, seen, mimps[j])?
+        j = j + 1
+      }
+    },
     .None => unit
   }
+  .Ok(unit)
 }
 
 // Each re-exported node is visited once, including diamonds in the import graph.
-pub fn tree(roots: List[(String, s.PubSig)]) -> List[s.PubSig] / Mut =
-  List[s.PubSig].build { out =>
-    ignore(Map[String, Unit].build { seen => roots.for_each(p => walk(out, seen, p.1)) })
+pub fn tree(roots: List[(String, s.PubSig)]) -> Result[List[s.PubSig], diag.Diag] / Mut {
+  let mut err: Option[diag.Diag] = .None
+  let list = List[s.PubSig].build { out =>
+    ignore(Map[String, Unit].build { seen =>
+      let mut i = 0
+      while i < roots.len {
+        match walk(out, seen, roots[i].1) {
+          .Ok(_) => unit,
+          .Err(d) => { err = .Some(d); break }
+        }
+        i = i + 1
+      }
+    })
   }
-
-fn walk_sibling(out: scoped mut List[s.InternalSig], seen: scoped mut Map[String, Unit],
-                root: String, isig: s.InternalSig) -> Unit / Mut {
-  if isig.is_pkg_root != root { return unit }
-  let id = symbol.symbol_key(root, "", isig.is_mod_path, "")
-  if seen.contains(id) { return unit }
-  ignore(seen.insert(id, unit))
-  out.push(isig)
-  let (_, msibs) = extract_internal_meta(isig)
-  msibs.for_each(sub => walk_sibling(out, seen, root, sub.1))
+  match err { .Some(d) => .Err(d), .None => .Ok(list) }
 }
 
-pub fn sibling_tree(root: String, roots: List[(String, s.InternalSig)]) -> List[s.InternalSig] / Mut =
-  List[s.InternalSig].build { out =>
-    ignore(Map[String, Unit].build { seen => roots.for_each(p => walk_sibling(out, seen, root, p.1)) })
+fn walk_sibling(out: scoped mut List[s.InternalSig], seen: scoped mut Map[String, Unit],
+                root: String, isig: s.InternalSig) -> Result[Unit, diag.Diag] / Mut {
+  if isig.is_pkg_root != root { return .Ok(unit) }
+  let id = symbol.symbol_key(root, "", isig.is_mod_path, "")
+  if seen.contains(id) { return .Ok(unit) }
+  ignore(seen.insert(id, unit))
+  out.push(isig)
+  let (_, msibs) = extract_internal_meta(isig)?
+  let mut i = 0
+  while i < msibs.len {
+    walk_sibling(out, seen, root, msibs[i])?
+    i = i + 1
   }
+  .Ok(unit)
+}
+
+pub fn sibling_tree(root: String, roots: List[(String, s.InternalSig)]) -> Result[List[s.InternalSig], diag.Diag] / Mut {
+  let mut err: Option[diag.Diag] = .None
+  let list = List[s.InternalSig].build { out =>
+    ignore(Map[String, Unit].build { seen =>
+      let mut i = 0
+      while i < roots.len {
+        match walk_sibling(out, seen, root, roots[i].1) {
+          .Ok(_) => unit,
+          .Err(d) => { err = .Some(d); break }
+        }
+        i = i + 1
+      }
+    })
+  }
+  match err { .Some(d) => .Err(d), .None => .Ok(list) }
+}
 
 fn index[A](xs: List[A], key: scoped fn(A) -> (String, String) / {}) -> Map[String, String] / {} =
   Map[String, String].build { out =>

@@ -914,7 +914,7 @@ pub fn canonical_macros_text(locals: List[MacroDef], dep_digests: List[String]) 
   parts.join("\n")
 }
 
-fn parse_pkg_ver_from_key(pkg_key: String) -> Option[(String, String)] / {} {
+fn parse_pkg_key_parts(pkg_key: String) -> Option[(String, String, String)] / {} {
   let b = pkg_key.bytes()
   if b.len == 0 { return .None }
   let mut at1 = -1
@@ -927,33 +927,96 @@ fn parse_pkg_ver_from_key(pkg_key: String) -> Option[(String, String)] / {} {
     i = i + 1
   }
   if at1 <= 0 || at2 <= at1 + 1 { return .None }
-  match (b[0..<at1].to_string(), b[(at1 + 1)..<at2].to_string()) {
-    (.Ok(pn), .Ok(pv)) => .Some((pn, pv)),
+  match (b[0..<at1].to_string(), b[(at1 + 1)..<at2].to_string(), b[(at2 + 1)..<b.len].to_string()) {
+    (.Ok(pn), .Ok(pv), .Ok(pr)) => .Some((pn, pv, pr)),
     _ => .None
   }
 }
 
-fn stem_segments_from_source(source: String) -> List[String] / {} {
-  let b = source.bytes()
-  let mut end = b.len
-  if end >= 5 && b[(end - 5)..<end] == b".keel" { end = end - 5 }
-  let mut last_sep = -1
-  let mut i = 0
-  while i < end {
-    if b[i] == 47 || b[i] == 92 { last_sep = i }
-    i = i + 1
-  }
-  let start = last_sep + 1
-  if start >= end { return [] }
-  match b[start..<end].to_string() {
-    .Ok(stem) if stem != "" => [stem],
-    _ => []
+fn ascii_lower_byte(c: Int) -> Int / {} = if c >= 65 && c <= 90 { c + 32 } else { c }
+
+fn split_norm_path_segs(raw: String, strip_keel: Bool) -> List[String] / {} {
+  let b = raw.bytes()
+  let end = if strip_keel && b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel" { b.len - 5 } else { b.len }
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= end {
+      let sep = i == end || b[i] == 47 || b[i] == 92
+      if sep {
+        if i > start {
+          match b[start..<i].to_string() {
+            .Ok(seg) if seg != "." => out.push(seg),
+            _ => unit
+          }
+        }
+        start = i + 1
+      }
+      i = i + 1
+    }
   }
 }
 
+fn seg_eq_fold(a: String, b: String, fold_case: Bool) -> Bool / {} {
+  if !fold_case { return a == b }
+  let ab = a.bytes()
+  let bb = b.bytes()
+  if ab.len != bb.len { return false }
+  let mut i = 0
+  while i < ab.len {
+    if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn source_base_path(source: String) -> String / {} {
+  let b = source.bytes()
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 64 {
+      return match b[0..<i].to_string() { .Ok(s) => s, .Err(_) => source }
+    }
+    i = i + 1
+  }
+  source
+}
+
+pub fn def_mod_symbol_for_source(pn: String, pv: String, pk_root: String,
+                                 f_module: Option[List[String]], source: String) -> String / {} {
+  if pn == "" { return "" }
+  match f_module {
+    .Some(parts) if parts.len > 0 => return symbol.symbol_key(pn, pv, parts, ""),
+    _ => unit
+  }
+  let clean_src = source_base_path(source)
+  let src_segs = split_norm_path_segs(clean_src, true)
+  if src_segs.len == 0 { return "" }
+  let root_segs = split_norm_path_segs(pk_root, false)
+  let is_win_path = (pk_root.byte_len() >= 2 && pk_root.bytes()[1] == 58) ||
+                    (clean_src.byte_len() >= 2 && clean_src.bytes()[1] == 58)
+  let mut match_root = root_segs.len > 0 && src_segs.len > root_segs.len
+  if match_root {
+    let mut i = 0
+    while i < root_segs.len {
+      if !seg_eq_fold(root_segs[i], src_segs[i], is_win_path) {
+        match_root = false
+        break
+      }
+      i = i + 1
+    }
+  }
+  let rel = if match_root { src_segs[root_segs.len..<src_segs.len] } else { src_segs }
+  let tagged = List[String].build { out =>
+    out.push(if match_root { "$file" } else { "$rel" })
+    rel.for_each(s => out.push(s))
+  }
+  symbol.symbol_key(pn, pv, tagged, "")
+}
+
 fn extract_def_mod_symbol(tokens: List[lexer.Token], pkg_key: String) -> String / {} {
-  let (pn, pv) = match parse_pkg_ver_from_key(pkg_key) {
-    .Some(pair) => pair,
+  let (pn, pv, pk_root) = match parse_pkg_key_parts(pkg_key) {
+    .Some(triple) => triple,
     .None => return ""
   }
   let mut i = skip_sep(tokens, 0)
@@ -963,20 +1026,19 @@ fn extract_def_mod_symbol(tokens: List[lexer.Token], pkg_key: String) -> String 
     if i + 1 < tokens.len && is_kw(tokens[i], "version") { i = i + 2 }
     i = skip_sep(tokens, i)
   }
-  let mod_path: List[String] = if i < tokens.len && is_kw(tokens[i], "module") {
+  let f_mod: Option[List[String]] = if i < tokens.len && is_kw(tokens[i], "module") {
     i = i + 1
-    List[String].build { out =>
+    let parts = List[String].build { out =>
       while i < tokens.len && is_id(tokens[i]) {
         out.push(tok_id(tokens[i]))
         i = i + 1
         if i < tokens.len && is_sym(tokens[i], ".") { i = i + 1 } else { break }
       }
     }
-  } else if tokens.len > 0 {
-    stem_segments_from_source(tokens[0].at.source)
-  } else { [] }
-  if mod_path.len == 0 { return "" }
-  symbol.symbol_key(pn, pv, mod_path, "")
+    if parts.len > 0 { .Some(parts) } else { .None }
+  } else { .None }
+  let src = if tokens.len > 0 { tokens[0].at.source } else { "" }
+  def_mod_symbol_for_source(pn, pv, pk_root, f_mod, src)
 }
 
 // Pass 1: collect active macro definitions (evaluating #[cfg(...)]) and drop
@@ -1132,7 +1194,7 @@ fn split_macro_args_etoks(tokens: List[ETok], open_idx: Int, close_idx: Int) -> 
   }
 }
 
-fn strip_env_and_free(src: String) -> String / {} {
+fn split_before_env_and_free(src: String) -> (String, String) / {} {
   let b = src.bytes()
   let fb = FREE_TAG.bytes()
   let end0 = if b.len >= fb.len && b[(b.len - fb.len)..<b.len] == fb { b.len - fb.len } else { b.len }
@@ -1146,9 +1208,13 @@ fn strip_env_and_free(src: String) -> String / {} {
       i = i - 1
     }
   }
-  if cut == b.len { return src }
-  match b[0..<cut].to_string() { .Ok(s) => s, .Err(_) => src }
+  if cut == b.len { return (src, "") }
+  let head = match b[0..<cut].to_string() { .Ok(s) => s, .Err(_) => src }
+  let tail = match b[cut..<b.len].to_string() { .Ok(s) => s, .Err(_) => "" }
+  (head, tail)
 }
+
+fn strip_env_and_free(src: String) -> String / {} = split_before_env_and_free(src).0
 
 fn stamp_template_span(orig: diag.Span, def: MacroDef, hyg_id: Int, call_at: diag.Span) -> diag.Span / {} {
   let base_src = strip_env_and_free(call_at.source)
@@ -1177,7 +1243,14 @@ pub fn free_ref_env_mod(at: diag.Span) -> Option[String] / {} {
   let mut i = end0 - eb.len
   loop {
     if b[i..<(i + eb.len)] == eb {
-      return match b[(i + eb.len)..<end0].to_string() { .Ok(s) => .Some(s), .Err(_) => .Some("") }
+      let mab = b"@macro_arg:"
+      let mut end1 = end0
+      let mut k = i + eb.len
+      while k + mab.len <= end0 {
+        if b[k..<(k + mab.len)] == mab { end1 = k; break }
+        k = k + 1
+      }
+      return match b[(i + eb.len)..<end1].to_string() { .Ok(s) => .Some(s), .Err(_) => .Some("") }
     }
     if i == 0 { break }
     i = i - 1
@@ -1196,8 +1269,10 @@ pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} =
     }
   }
 
-fn stamp_dup_span(orig: diag.Span, hyg_id: Int, dup_id: Int) -> diag.Span / {} =
-  diag.Span("${orig.source}@macro_arg:${hyg_id}#${dup_id}", orig.start, orig.stop, orig.line, orig.col)
+fn stamp_dup_span(orig: diag.Span, hyg_id: Int, dup_id: Int) -> diag.Span / {} {
+  let (head, tail) = split_before_env_and_free(orig.source)
+  diag.Span("${head}@macro_arg:${hyg_id}#${dup_id}${tail}", orig.start, orig.stop, orig.line, orig.col)
+}
 
 fn stamp_dup_etok(et: ETok, hyg_id: Int, dup_id: Int) -> ETok / {} {
   let next_emb: List[List[ETok]] = if et.emb.len == 0 {
