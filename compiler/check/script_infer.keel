@@ -218,7 +218,19 @@ fn uf_add_evidence(uf: UFState, uid: Int, ty: t.Ty, ev_span: diag.Span) -> Resul
   let r = uf_find(uf, uid)
   match uf_ev_at(uf, r) {
     .None => { uf.evidence.set(r, .Some((ty, ev_span))); uf.changed.value = true; .Ok(unit) },
-    .Some((prev_ty, prev_sp)) => if t.ty_eq(prev_ty, ty) { .Ok(unit) } else { .Err(conflict_diag(uf.meta[uid], prev_ty, prev_sp, ty, ev_span)) }
+    .Some((prev_ty, prev_sp)) => {
+      if t.ty_eq(prev_ty, ty) { return .Ok(unit) }
+      match t.join_ty(prev_ty, ty) {
+        .Some(joined) if is_concrete_ty(joined) => {
+          if !t.ty_eq(prev_ty, joined) {
+            uf.evidence.set(r, .Some((joined, ev_span)))
+            uf.changed.value = true
+          }
+          .Ok(unit)
+        },
+        _ => .Err(conflict_diag(uf.meta[uid], prev_ty, prev_sp, ty, ev_span))
+      }
+    }
   }
 }
 
@@ -228,7 +240,12 @@ fn uf_union(uf: UFState, u1: Int, u2: Int, span: diag.Span) -> Result[Unit, diag
   if r1 == r2 { return .Ok(unit) }
   let merged: Option[(t.Ty, diag.Span)] = match (uf_ev_at(uf, r1), uf_ev_at(uf, r2)) {
     (.None, .None) => .None, (.Some(p), .None) => .Some(p), (.None, .Some(p)) => .Some(p),
-    (.Some((t1, s1)), .Some((t2, s2))) => if !t.ty_eq(t1, t2) { return .Err(conflict_diag(uf.meta[u1], t1, s1, t2, s2)) } else { .Some((t1, s1)) }
+    (.Some((t1, s1)), .Some((t2, s2))) => if t.ty_eq(t1, t2) { .Some((t1, s1)) } else {
+      match t.join_ty(t1, t2) {
+        .Some(joined) if is_concrete_ty(joined) => .Some((joined, s1)),
+        _ => return .Err(conflict_diag(uf.meta[u1], t1, s1, t2, s2))
+      }
+    }
   }
   if r1 < r2 { uf.parent.set(r2, r1); uf.evidence.set(r1, merged) } else { uf.parent.set(r1, r2); uf.evidence.set(r2, merged) }
   uf.changed.value = true; .Ok(unit)
@@ -237,17 +254,21 @@ fn uf_union(uf: UFState, u1: Int, u2: Int, span: diag.Span) -> Result[Unit, diag
 // ---- Pre-indexed Signatures & Lexical Scope ----
 
 enum SlotSpec { SlotKnown(pt: t.ParamTy), SlotUnknown(uid: Int) }
-record FnEntry(fe_key: String, fe_name: String, fe_tparams: List[t.TParam], fe_slots: List[SlotSpec], fe_ret: Option[t.Ty])
+record FnEntry(fe_key: String, fe_name: String, fe_tparams: List[t.TParam], fe_slots: List[SlotSpec],
+               fe_ret: Option[t.Ty], fe_effs: Option[t.EffRow], fe_sendable: Bool, fe_unsafe: Bool)
 enum EnvBinding { EBKnown(pt: t.ParamTy), EBUnknown(uid: Int), EBLocalFn(fe: FnEntry), EBShadowed }
 record LocalFnBody(lfb_key: String, lfb_tparams: Map[String, t.CapBound], lfb_is_generic: Bool,
-                   lfb_slots: List[(String, SlotSpec)], lfb_usings: List[String], lfb_ret: Option[t.Ty], lfb_body: ast.Expr)
+                   lfb_slots: List[(String, SlotSpec)], lfb_usings: List[String], lfb_ret: Option[t.Ty],
+                   lfb_effs: Option[t.EffRow], lfb_body: ast.Expr)
 
 record ScriptIndex(
   cat: t.Catalog, lower_ctx: resolve.LowerCtx, qual: Map[String, ns.ImportedView],
   local_fns: Map[String, String], local_consts: Map[String, String], local_nominals: Map[String, String],
   fns: Map[String, FnEntry], const_tys: MutMap[String, t.Ty],
+  const_inits: List[(String, Option[t.Ty], ast.Expr)],
   exts: List[(String, Option[String], Map[String, Unit])],
-  fn_bodies: List[LocalFnBody], method_bodies: List[LocalFnBody], inferred_rets: MutMap[String, t.Ty]
+  fn_bodies: List[LocalFnBody], method_bodies: List[LocalFnBody],
+  inferred_rets: MutMap[String, t.Ty], inferred_effs: MutMap[String, t.EffRow]
 )
 
 fn make_lower_ctx(local_nominals: Map[String, String], local_ifaces: Map[String, String],
@@ -277,13 +298,21 @@ fn try_lower_param_ty(lctx: resolve.LowerCtx, pt: ast.ParamTyp) -> Option[t.Para
 fn try_lower_tps_val(tps: List[ast.TypeParam]) -> List[t.TParam] / {} = match resolve.lower_tparams(false, tps) { .Ok(xs) => xs, .Err(_) => [] }
 fn try_lower_tps_fn(tps: List[ast.TypeParam]) -> List[t.TParam] / {} = match resolve.lower_tparams(true, tps) { .Ok(xs) => xs, .Err(_) => [] }
 
+fn try_lower_effs(bounds: Map[String, t.CapBound], s: ast.FnSig) -> Option[t.EffRow] / {} = match s.sig_effects {
+  .None => .None,
+  .Some(es) => match resolve.lower_effs(bounds, s.sig_at, s.sig_effect_spans, false, es) {
+    .Ok(row) => .Some(row), .Err(_) => .None
+  }
+}
+
 fn fn_entry_of_sig(key: String, fs: t.FnSig) -> FnEntry / {} =
   FnEntry(key, fs.fs_name, fs.fs_tparams,
-    List[SlotSpec].build { out => fs.fs_params.for_each(p => match p { .FPVal(_, pt, _) => out.push(.SlotKnown(pt)), .FPUsing(_, _, _) => unit }) }, fs.fs_ret)
+    List[SlotSpec].build { out => fs.fs_params.for_each(p => match p { .FPVal(_, pt, _) => out.push(.SlotKnown(pt)), .FPUsing(_, _, _) => unit }) },
+    fs.fs_ret, fs.fs_effs, true, fs.fs_unsafe)
 
 fn lower_callable(base_lctx: resolve.LowerCtx, outer_tps: Map[String, t.CapBound], self_ty: Option[t.Ty],
                   uid_map: Option[MutMap[(String, Int, Int, Int, Int, Int), Int]], fkey: String,
-                  s: ast.FnSig, body: ast.Expr) -> Option[(FnEntry, LocalFnBody, List[t.FnParam])] / Mut {
+                  sendable: Bool, s: ast.FnSig, body: ast.Expr) -> Option[(FnEntry, LocalFnBody, List[t.FnParam])] / Mut {
   let own = try_lower_tps_fn(s.sig_tparams)
   let bounds = merge_map(outer_tps, resolve.tparam_bound_map(own))
   let mctx = base_lctx.copy(tparams = bounds, self_ty = self_ty)
@@ -310,9 +339,10 @@ fn lower_callable(base_lctx: resolve.LowerCtx, outer_tps: Map[String, t.CapBound
   }
   s.sig_where.for_each(w => usings.push(w.w_name))
   let ret: Option[t.Ty] = match s.sig_ret { .Some(rt) => try_lower_ty(mctx, rt), .None => .None }
+  let effs = try_lower_effs(bounds, s)
   let is_gen = match self_ty { .Some(_) => true, .None => own.len > 0 }
-  .Some((FnEntry(fkey, s.sig_name, own, slots.snapshot(), ret),
-         LocalFnBody(fkey, bounds, is_gen, nslots.snapshot(), usings.snapshot(), ret, body), fparams.snapshot()))
+  .Some((FnEntry(fkey, s.sig_name, own, slots.snapshot(), ret, effs, sendable, s.sig_unsafe),
+         LocalFnBody(fkey, bounds, is_gen, nslots.snapshot(), usings.snapshot(), ret, effs, body), fparams.snapshot()))
 }
 
 fn lower_method_table(base_lctx: resolve.LowerCtx, outer_tps: Map[String, t.CapBound], self_ty: t.Ty,
@@ -320,17 +350,17 @@ fn lower_method_table(base_lctx: resolve.LowerCtx, outer_tps: Map[String, t.CapB
   Map[String, (t.FnSig, ast.Expr)].build { out =>
     methods.for_each(m => {
       let s = m.fn_sig
-      match lower_callable(base_lctx, outer_tps, .Some(self_ty), .None, "", s, m.fn_body) {
+      match lower_callable(base_lctx, outer_tps, .Some(self_ty), .None, "", true, s, m.fn_body) {
         .Some((fe, fb, fparams)) => {
           bodies.push(fb)
-          let fs = t.FnSig(s.sig_vis, s.sig_unsafe, s.sig_name, fe.fe_tparams, s.sig_has_self, fparams, fe.fe_ret, [], [], empty_map[Unit](), .None, s.sig_at)
+          let fs = t.FnSig(s.sig_vis, s.sig_unsafe, s.sig_name, fe.fe_tparams, s.sig_has_self, fparams, fe.fe_ret, [], [], empty_map[Unit](), fe.fe_effs, s.sig_at)
           ignore(out.insert(s.sig_name, (fs, m.fn_body)))
         },
         .None => {
           let us = MutList[String].new()
           s.sig_params.for_each(p => match p { .PVal(n, _, _) => us.push(n), .PUsing(n, _, _) => us.push(n) })
           let self_slots: List[(String, SlotSpec)] = [("self", .SlotKnown(.PVal(self_ty)))]
-          bodies.push(LocalFnBody("", outer_tps, true, self_slots, us.snapshot(), .None, m.fn_body))
+          bodies.push(LocalFnBody("", outer_tps, true, self_slots, us.snapshot(), .None, try_lower_effs(outer_tps, s), m.fn_body))
         }
       }
     })
@@ -407,9 +437,9 @@ fn build_index(mod_id: graph.ModId, file: ast.File, base_cat: t.Catalog,
   let noms_m = MutMap[String, t.NominalDecl].new(); base_cat.cat_nominals.entries().for_each(p => ignore(noms_m.insert(p.0, p.1)))
   let exts_m = MutMap[String, t.ExtDecl].new(); base_cat.cat_extensions.entries().for_each(p => ignore(exts_m.insert(p.0, p.1)))
   let fns_m = MutMap[String, FnEntry].new(); base_cat.cat_fns.entries().for_each(p => ignore(fns_m.insert(p.0, fn_entry_of_sig(p.0, p.1.0))))
-  let const_tys = MutMap[String, t.Ty].new(); let raw_inits = MutList[(String, ast.Expr)].new()
+  let const_tys = MutMap[String, t.Ty].new(); let raw_inits = MutList[(String, Option[t.Ty], ast.Expr)].new()
   base_cat.cat_consts.entries().for_each(p => match p.1.ct_ty {
-    .Some(ty) if is_concrete_ty(ty) => ignore(const_tys.insert(p.0, ty)), _ => raw_inits.push((p.0, p.1.ct_init))
+    .Some(ty) if is_concrete_ty(ty) => ignore(const_tys.insert(p.0, ty)), _ => raw_inits.push((p.0, .None, p.1.ct_init))
   })
   let fn_bodies = MutList[LocalFnBody].new(); let method_bodies = MutList[LocalFnBody].new()
 
@@ -445,22 +475,26 @@ fn build_index(mod_id: graph.ModId, file: ast.File, base_cat: t.Catalog,
     },
     .DFn(f) => {
       let fkey = mod_sym(mod_id, f.fn_sig.sig_name)
-      match lower_callable(lctx, empty_map[t.CapBound](), .None, .Some(uid_map), fkey, f.fn_sig, f.fn_body) {
+      match lower_callable(lctx, empty_map[t.CapBound](), .None, .Some(uid_map), fkey, true, f.fn_sig, f.fn_body) {
         .Some((fe, fb, _)) => { fn_bodies.push(fb); ignore(fns_m.insert(fkey, fe)) }, .None => unit
       }
     },
     .DExtern(s, _, at) => {
       let fkey = mod_sym(mod_id, s.sig_name)
-      match lower_callable(lctx, empty_map[t.CapBound](), .None, .None, fkey, s, ast.Expr(.ELit(.LUnit), at)) {
+      match lower_callable(lctx, empty_map[t.CapBound](), .None, .None, fkey, true, s, ast.Expr(.ELit(.LUnit), at)) {
         .Some((fe, _, _)) => ignore(fns_m.insert(fkey, fe)), .None => unit
       }
     },
     .DConst(_, name, _, typ_opt, init_e, _) => {
       let ck = mod_sym(mod_id, name)
-      match typ_opt {
-        .Some(ct) => match try_lower_ty(lctx, ct) { .Some(ty) if is_concrete_ty(ty) => ignore(const_tys.insert(ck, ty)), _ => raw_inits.push((ck, init_e)) },
-        .None => raw_inits.push((ck, init_e))
+      let ann_ty: Option[t.Ty] = match typ_opt {
+        .Some(ct) => match try_lower_ty(lctx, ct) {
+          .Some(ty) if is_concrete_ty(ty) => { ignore(const_tys.insert(ck, ty)); .Some(ty) },
+          _ => .None
+        },
+        .None => .None
       }
+      raw_inits.push((ck, ann_ty, init_e))
     },
     _ => unit
   })
@@ -475,30 +509,9 @@ fn build_index(mod_id: graph.ModId, file: ast.File, base_cat: t.Catalog,
       _ => unit
     })
   }
-  let idx = ScriptIndex(pre_cat.copy(cat_header_ext_imports = exts), lctx, qual_views, local_fns, local_consts,
-                        local_nominals, fns_m.snapshot(), const_tys, exts, fn_bodies.snapshot(), method_bodies.snapshot(),
-                        MutMap[String, t.Ty].new())
-  let inits = raw_inits.snapshot()
-  if inits.len > 0 {
-    let empty_u: List[UnknownParam] = []
-    let duf = uf_create(empty_u)
-    let cctx = WalkCtx(idx, duf, empty_map[EnvBinding](), qual_views, exts, empty_map[t.CapBound](), .None, .None, .None)
-    let mut pass = 0; let mut prog = true
-    while prog && pass <= inits.len {
-      prog = false; pass = pass + 1; let mut ci = 0
-      while ci < inits.len {
-        let (ck, init_e) = inits[ci]
-        if !const_tys.contains(ck) {
-          match infer_expr(cctx, init_e, .None) {
-            .Ok(iv) => match known_ty_of(duf, iv) { .Some(ty) if is_concrete_ty(ty) => { ignore(const_tys.insert(ck, ty)); prog = true }, _ => unit },
-            .Err(_) => unit
-          }
-        }
-        ci = ci + 1
-      }
-    }
-  }
-  idx
+  ScriptIndex(pre_cat.copy(cat_header_ext_imports = exts), lctx, qual_views, local_fns, local_consts,
+              local_nominals, fns_m.snapshot(), const_tys, raw_inits.snapshot(), exts, fn_bodies.snapshot(),
+              method_bodies.snapshot(), MutMap[String, t.Ty].new(), MutMap[String, t.EffRow].new())
 }
 
 // ---- Structural InferVal & Constraint Propagation ----
@@ -584,6 +597,39 @@ fn equate_vals(uf: UFState, v1: InferVal, sp1: diag.Span, v2: InferVal, sp2: dia
 
 class RetAcc(mut joined: Option[t.Ty], mut has_unknown: Bool)
 class BreakAcc(mut value: Option[InferVal], mut has_unknown: Bool)
+class EffAcc(mut row: t.EffRow, mut has_unknown: Bool)
+
+fn record_eff(ctx: WalkCtx, row: t.EffRow) -> Unit / Mut {
+  if row.items.len == 0 { return unit }
+  match ctx.eff_acc {
+    .Some(acc) => acc.row = t.eff_union(acc.row, row),
+    .None => unit
+  }
+}
+
+fn mark_eff_unknown(ctx: WalkCtx) -> Unit / Mut {
+  match ctx.eff_acc {
+    .Some(acc) => acc.has_unknown = true,
+    .None => unit
+  }
+}
+
+fn record_call_eff_row(ctx: WalkCtx, row: t.EffRow, cb_effs: List[(t.EffRow, Bool)]) -> Unit / Mut {
+  let concrete = t.EffRow(List[t.Eff].build { out =>
+    row.items.for_each(e => match e { .EffVar(_) => unit, _ => out.push(e) })
+  })
+  record_eff(ctx, concrete)
+  if t.eff_row_has_var(row) {
+    if cb_effs.len == 0 { mark_eff_unknown(ctx) }
+    else {
+      let mut i = 0
+      while i < cb_effs.len {
+        if cb_effs[i].1 { mark_eff_unknown(ctx) } else { record_eff(ctx, cb_effs[i].0) }
+        i = i + 1
+      }
+    }
+  }
+}
 
 fn record_return_iv(uf: UFState, acc: RetAcc, iv: InferVal) -> Unit / Mut {
   if is_diverging_iv(iv) { return unit }
@@ -607,7 +653,8 @@ fn record_break_iv(uf: UFState, acc: BreakAcc, iv: InferVal, at: diag.Span) -> R
 record WalkCtx(
   idx: ScriptIndex, uf: UFState, env: Map[String, EnvBinding], qual: Map[String, ns.ImportedView],
   exts: List[(String, Option[String], Map[String, Unit])], tparams: Map[String, t.CapBound],
-  declared_ret: Option[t.Ty], ret_acc: Option[RetAcc], loop_breaks: Option[BreakAcc]
+  declared_ret: Option[t.Ty], ret_acc: Option[RetAcc], loop_breaks: Option[BreakAcc],
+  eff_acc: Option[EffAcc], cur_fn_key: String
 )
 
 fn ctx_lower(ctx: WalkCtx) -> resolve.LowerCtx / {} = ctx.idx.lower_ctx.copy(tparams = ctx.tparams)
@@ -665,13 +712,28 @@ fn is_ext_active(ctx: WalkCtx, bundle: String, meth: String) -> Bool / {} {
 }
 
 fn effective_fn_ret(idx: ScriptIndex, fe: FnEntry) -> Option[t.Ty] / Mut = match fe.fe_ret { .Some(ty) => .Some(ty), .None => idx.inferred_rets.get(fe.fe_key) }
+fn effective_fn_effs(idx: ScriptIndex, fe: FnEntry) -> Option[t.EffRow] / Mut = match fe.fe_effs { .Some(row) => .Some(row), .None => idx.inferred_effs.get(fe.fe_key) }
 
-fn fn_entry_as_val(idx: ScriptIndex, fe: FnEntry) -> InferVal / Mut {
-  if fe.fe_tparams.len > 0 { return .IVNone }
+fn fn_entry_as_val(idx: ScriptIndex, uf: UFState, fe: FnEntry) -> InferVal / Mut {
+  if fe.fe_unsafe || fe.fe_tparams.len > 0 { return .IVNone }
   let ret = match effective_fn_ret(idx, fe) { .Some(ty) if is_concrete_ty(ty) => ty, _ => return .IVNone }
+  let effs = match effective_fn_effs(idx, fe) {
+    .Some(row) if !t.eff_row_has_var(row) => row,
+    _ => return .IVNone
+  }
   let ps = MutList[t.ParamTy].new(); let mut i = 0
-  while i < fe.fe_slots.len { match fe.fe_slots[i] { .SlotKnown(pt) if is_concrete_param_ty(pt) => ps.push(pt), _ => return .IVNone }; i = i + 1 }
-  .IVKnown(.PVal(.TFn(true, ps.snapshot(), ret, t.EffRow([]))))
+  while i < fe.fe_slots.len {
+    match fe.fe_slots[i] {
+      .SlotKnown(pt) if is_concrete_param_ty(pt) => ps.push(pt),
+      .SlotUnknown(uid) => match uf_get_ty(uf, uid) {
+        .Some(ty) if is_concrete_ty(ty) => ps.push(.PVal(ty)),
+        _ => return .IVNone
+      },
+      _ => return .IVNone
+    }
+    i = i + 1
+  }
+  .IVKnown(.PVal(.TFn(fe.fe_sendable, ps.snapshot(), ret, effs)))
 }
 
 fn builtin_container_target(ctx: WalkCtx, recv: ast.Expr, meth: String) -> Option[t.Ty] / Mut {
@@ -847,12 +909,12 @@ fn walk_args_unconstrained(ctx: WalkCtx, args: List[ast.Expr]) -> Result[Unit, d
   let mut i = 0; while i < args.len { ignore(infer_expr(ctx, args[i], .None)?); i = i + 1 }; .Ok(unit)
 }
 
-fn callable_sig_of(pt: t.ParamTy) -> Option[(List[t.ParamTy], t.Ty)] / {} = match pt {
-  .PScopedFn(ps, ret, _) => .Some((ps, ret)), .PVal(.TFn(_, ps, ret, _)) => .Some((ps, ret)), _ => .None
+fn callable_sig_of(pt: t.ParamTy) -> Option[(List[t.ParamTy], t.Ty, t.EffRow)] / {} = match pt {
+  .PScopedFn(ps, ret, effs) => .Some((ps, ret, effs)), .PVal(.TFn(_, ps, ret, effs)) => .Some((ps, ret, effs)), _ => .None
 }
 
 fn infer_lambda_with_sig(ctx: WalkCtx, lam_params: List[(String, diag.Span)], lam_body: ast.Expr,
-                         param_pts: List[t.ParamTy], ret_hint: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
+                         param_pts: List[t.ParamTy], ret_hint: Option[t.Ty]) -> Result[(InferVal, t.EffRow, Bool), diag.Diag] / Mut {
   let mut sub_env = ctx.env; let mut i = 0
   while i < lam_params.len {
     let pn = lam_params[i].0
@@ -864,32 +926,57 @@ fn infer_lambda_with_sig(ctx: WalkCtx, lam_params: List[(String, diag.Span)], la
   }
   let vhint: Option[t.Ty] = match ret_hint { .Some(rt) if is_concrete_ty(rt) => .Some(rt), _ => .None }
   let acc = RetAcc(.None, false)
-  let sub = ctx.copy(env = sub_env, declared_ret = vhint, ret_acc = if is_none(vhint) { .Some(acc) } else { .None }, loop_breaks = .None)
+  let eacc = EffAcc(t.EffRow([]), false)
+  let sub = ctx.copy(env = sub_env, declared_ret = vhint, ret_acc = if is_none(vhint) { .Some(acc) } else { .None },
+                     loop_breaks = .None, eff_acc = .Some(eacc), cur_fn_key = "")
   let tail_iv = infer_expr(sub, lam_body, vhint)?
+  let row = t.normalize_effs(eacc.row.items)
   match vhint {
-    .Some(rt) => .Ok(.IVKnown(.PVal(rt))),
+    .Some(rt) => .Ok((.IVKnown(.PVal(rt)), row, eacc.has_unknown)),
     .None => {
       record_return_iv(ctx.uf, acc, tail_iv)
-      if !acc.has_unknown { match acc.joined { .Some(j) if is_concrete_ty(j) => return .Ok(.IVKnown(.PVal(j))), _ => unit } }
-      .Ok(tail_iv)
+      if !acc.has_unknown { match acc.joined { .Some(j) if is_concrete_ty(j) => return .Ok((.IVKnown(.PVal(j)), row, eacc.has_unknown)), _ => unit } }
+      .Ok((tail_iv, row, eacc.has_unknown))
     }
   }
 }
 
-fn infer_arg_against_param(ctx: WalkCtx, arg_e: ast.Expr, pt: t.ParamTy) -> Result[InferVal, diag.Diag] / Mut = match arg_e.node {
+fn collect_arg_cb_eff(ctx: WalkCtx, pt: t.ParamTy, iv: InferVal, lam_eff: Option[(t.EffRow, Bool)],
+                      cb_effs: MutList[(t.EffRow, Bool)]) -> Unit / Mut {
+  match callable_sig_of(pt) {
+    .None => unit,
+    .Some(_) => match lam_eff {
+      .Some(pair) => cb_effs.push(pair),
+      .None => match known_param_ty_of(ctx.uf, iv) {
+        .Some(apt) => match callable_sig_of(apt) {
+          .Some((_, _, arow)) => cb_effs.push((arow, t.eff_row_has_var(arow))),
+          .None => cb_effs.push((t.EffRow([]), true))
+        },
+        .None => cb_effs.push((t.EffRow([]), true))
+      }
+    }
+  }
+}
+
+fn infer_arg_against_param(ctx: WalkCtx, arg_e: ast.Expr, pt: t.ParamTy) -> Result[(InferVal, Option[(t.EffRow, Bool)]), diag.Diag] / Mut = match arg_e.node {
   .ELambda(lps, lbody) => match callable_sig_of(pt) {
-    .Some((ps, ret)) if lps.len == ps.len => infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret)),
-    _ => infer_expr(ctx, arg_e, .None)
+    .Some((ps, ret, _)) if lps.len == ps.len => {
+      let (iv, row, unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
+      .Ok((iv, .Some((row, unk))))
+    },
+    _ => .Ok((infer_expr(ctx, arg_e, .None)?, .None))
   },
-  _ => match pt { .PVal(ty) if is_concrete_ty(ty) => infer_expr(ctx, arg_e, .Some(ty)), _ => infer_expr(ctx, arg_e, .None) }
+  _ => match pt { .PVal(ty) if is_concrete_ty(ty) => .Ok((infer_expr(ctx, arg_e, .Some(ty))?, .None)), _ => .Ok((infer_expr(ctx, arg_e, .None)?, .None)) }
 }
 
 fn apply_param_list_call(ctx: WalkCtx, tparams: List[t.TParam], init_tsub: Map[String, t.Ty], params: List[t.ParamTy],
-                         ret_opt: Option[t.Ty], type_args: List[ast.Typ], val_args: List[ast.Expr], expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
-  if val_args.len != params.len { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
+                         ret_opt: Option[t.Ty], call_effs: Option[t.EffRow], type_args: List[ast.Typ],
+                         val_args: List[ast.Expr], expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
+  if val_args.len != params.len { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
   let val_tps = List[t.TParam].build { out => tparams.for_each(tp => { if tp.tp_bound != t.CapBound.CapEffect { out.push(tp) } }) }
   let tps_set = Map[String, Unit].build { out => val_tps.for_each(tp => ignore(out.insert(tp.tp_name, unit))) }
   let esub = empty_map[t.EffRow](); let mut tsub = init_tsub
+  let cb_effs = MutList[(t.EffRow, Bool)].new()
   if type_args.len > 0 && type_args.len == val_tps.len {
     let lctx = ctx_lower(ctx); let mut i = 0
     while i < type_args.len { match try_lower_ty(lctx, type_args[i]) { .Some(ty) if is_concrete_ty(ty) => tsub = put_map(tsub, val_tps[i].tp_name, ty), _ => unit }; i = i + 1 }
@@ -899,16 +986,27 @@ fn apply_param_list_call(ctx: WalkCtx, tparams: List[t.TParam], init_tsub: Map[S
     _ => unit
   }
   if tps_set.len == 0 && tsub.len == 0 {
-    let mut i = 0; while i < val_args.len { ignore(infer_arg_against_param(ctx, val_args[i], params[i])?); i = i + 1 }
+    let mut i = 0
+    while i < val_args.len {
+      let (aiv, lam_eff) = infer_arg_against_param(ctx, val_args[i], params[i])?
+      collect_arg_cb_eff(ctx, params[i], aiv, lam_eff, cb_effs)
+      i = i + 1
+    }
+    match call_effs { .Some(row) => record_call_eff_row(ctx, row, cb_effs.snapshot()), .None => mark_eff_unknown(ctx) }
     return match ret_opt { .Some(rt) if is_concrete_ty(rt) => .Ok(.IVKnown(.PVal(rt))), _ => .Ok(.IVNone) }
   }
   let arg_ivs = MutList[InferVal].new(); let mut i = 0
   while i < val_args.len {
     let inst_pt = t.subst_param_ty(tsub, esub, params[i])
     let iv: InferVal = match val_args[i].node {
-      .ELambda(_, _) => if is_concrete_param_ty(inst_pt) { infer_arg_against_param(ctx, val_args[i], inst_pt)? } else { .IVNone },
+      .ELambda(_, _) => if is_concrete_param_ty(inst_pt) {
+        let (res, lam_eff) = infer_arg_against_param(ctx, val_args[i], inst_pt)?
+        collect_arg_cb_eff(ctx, params[i], res, lam_eff, cb_effs)
+        res
+      } else { .IVNone },
       _ => {
-        let res = infer_arg_against_param(ctx, val_args[i], inst_pt)?
+        let (res, lam_eff) = infer_arg_against_param(ctx, val_args[i], inst_pt)?
+        collect_arg_cb_eff(ctx, params[i], res, lam_eff, cb_effs)
         match (params[i], known_ty_of(ctx.uf, res)) {
           (.PVal(pat_ty), .Some(act_ty)) if is_concrete_ty(act_ty) => match t.unify_ty(tps_set, tsub, pat_ty, act_ty) { .Some(ns) => tsub = ns, .None => unit },
           _ => unit
@@ -923,14 +1021,18 @@ fn apply_param_list_call(ctx: WalkCtx, tparams: List[t.TParam], init_tsub: Map[S
     let inst_pt = t.subst_param_ty(tsub, esub, params[i])
     match val_args[i].node {
       .ELambda(lps, lbody) => match callable_sig_of(inst_pt) {
-        .Some((ps, rpat)) if lps.len == ps.len => {
-          let cb_iv = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(rpat))?
+        .Some((ps, rpat, _)) if lps.len == ps.len => {
+          let (cb_iv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(rpat))?
+          cb_effs.push((lam_row, lam_unk))
           match known_ty_of(ctx.uf, cb_iv) {
             .Some(cb_ret) if is_concrete_ty(cb_ret) => match t.unify_ty(tps_set, tsub, rpat, cb_ret) { .Some(ns) => tsub = ns, .None => unit },
             _ => unit
           }
         },
-        _ => if !is_concrete_param_ty(inst_pt) { ignore(infer_expr(ctx, val_args[i], .None)?) }
+        _ => if !is_concrete_param_ty(inst_pt) {
+          ignore(infer_expr(ctx, val_args[i], .None)?)
+          cb_effs.push((t.EffRow([]), true))
+        }
       },
       _ => match inst_pt {
         .PVal(inst_ty) if is_concrete_ty(inst_ty) => apply_expected_ty(ctx.uf, match arg_ivs.get(i) { .Some(v) => v, .None => .IVNone }, inst_ty, val_args[i].at)?,
@@ -939,17 +1041,23 @@ fn apply_param_list_call(ctx: WalkCtx, tparams: List[t.TParam], init_tsub: Map[S
     }
     i = i + 1
   }
+  match call_effs { .Some(row) => record_call_eff_row(ctx, row, cb_effs.snapshot()), .None => mark_eff_unknown(ctx) }
   match ret_opt { .Some(rpat) => { let ir = t.subst_ty(tsub, esub, rpat); if is_concrete_ty(ir) { .Ok(.IVKnown(.PVal(ir))) } else { .Ok(.IVNone) } }, .None => .Ok(.IVNone) }
 }
 
 fn apply_fn_entry_call(ctx: WalkCtx, fe: FnEntry, init_tsub: Map[String, t.Ty], type_args: List[ast.Typ],
                        val_args: List[ast.Expr], expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
-  if val_args.len != fe.fe_slots.len { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
+  if val_args.len != fe.fe_slots.len { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
   let ret_opt = effective_fn_ret(ctx.idx, fe)
+  let raw_eff_opt = effective_fn_effs(ctx.idx, fe)
+  let eff_opt: Option[t.EffRow] = match raw_eff_opt {
+    .Some(r) => .Some(r),
+    .None => if fe.fe_key != "" && fe.fe_key == ctx.cur_fn_key { .Some(t.EffRow([])) } else { .None }
+  }
   if fe.fe_tparams.len > 0 || init_tsub.len > 0 {
     let pts = MutList[t.ParamTy].new(); let mut i = 0
-    while i < fe.fe_slots.len { match fe.fe_slots[i] { .SlotKnown(pt) => pts.push(pt), .SlotUnknown(_) => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) } }; i = i + 1 }
-    return apply_param_list_call(ctx, fe.fe_tparams, init_tsub, pts.snapshot(), ret_opt, type_args, val_args, expected)
+    while i < fe.fe_slots.len { match fe.fe_slots[i] { .SlotKnown(pt) => pts.push(pt), .SlotUnknown(_) => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) } }; i = i + 1 }
+    return apply_param_list_call(ctx, fe.fe_tparams, init_tsub, pts.snapshot(), ret_opt, eff_opt, type_args, val_args, expected)
   }
   let mut i = 0
   while i < val_args.len {
@@ -965,6 +1073,10 @@ fn apply_fn_entry_call(ctx: WalkCtx, fe: FnEntry, init_tsub: Map[String, t.Ty], 
     }
     i = i + 1
   }
+  match eff_opt {
+    .Some(row) if !t.eff_row_has_var(row) => record_eff(ctx, row),
+    _ => mark_eff_unknown(ctx)
+  }
   match ret_opt { .Some(rt) if is_concrete_ty(rt) => .Ok(.IVKnown(.PVal(rt))), _ => .Ok(.IVNone) }
 }
 
@@ -973,7 +1085,7 @@ fn construct_nominal_call(ctx: WalkCtx, nom_key: String, type_args: List[ast.Typ
   let nd = match ctx.idx.cat.cat_nominals.get(nom_key) { .Some(d) => d, .None => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) } }
   let fields: List[t.FieldInfo] = match nd.nd_kind { .NKRecord(fs) => fs, .NKClass(fs) => fs, .NKEnum(_) => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) } }
   let ret = t.Ty.TNominal(nom_key, nd.nd_tparams.map(tp => t.Ty.TVar(tp.tp_name)))
-  apply_param_list_call(ctx, nd.nd_tparams, empty_map[t.Ty](), fields.map(f => t.ParamTy.PVal(f.fi_ty)), .Some(ret), type_args, val_args, expected)
+  apply_param_list_call(ctx, nd.nd_tparams, empty_map[t.Ty](), fields.map(f => t.ParamTy.PVal(f.fi_ty)), .Some(ret), .Some(t.EffRow([])), type_args, val_args, expected)
 }
 
 fn infer_variant_expr(ctx: WalkCtx, prefix_at: diag.Span, prefix: List[String], tag: String,
@@ -1038,7 +1150,7 @@ fn infer_variant_expr(ctx: WalkCtx, prefix_at: diag.Span, prefix: List[String], 
     },
     .Some(xs) => {
       let empty_ta: List[ast.Typ] = []
-      apply_param_list_call(ctx, nd.nd_tparams, empty_map[t.Ty](), eci.eci_fields.map(f => t.ParamTy.PVal(f.fi_ty)), .Some(ret_pat), empty_ta, xs, target)
+      apply_param_list_call(ctx, nd.nd_tparams, empty_map[t.Ty](), eci.eci_fields.map(f => t.ParamTy.PVal(f.fi_ty)), .Some(ret_pat), .Some(t.EffRow([])), empty_ta, xs, target)
     }
   }
 }
@@ -1094,33 +1206,49 @@ fn infer_method_on_known_pt(ctx: WalkCtx, recv_pt: t.ParamTy, meth: String, type
                             val_args: List[ast.Expr], expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
   let no_tps: List[t.TParam] = []
   match resolve.builtin_member(ctx.idx.cat, recv_pt, meth) {
-    .Some(.BMMethod(bm_ps, bm_ret, _, _)) => {
+    .Some(.BMMethod(bm_ps, bm_ret, bm_row, _)) => {
       let tps: List[t.TParam] = if t.has_tvar(bm_ret) { [t.TParam("$R", .CapAny, diag.no_span())] } else { no_tps }
-      return apply_param_list_call(ctx, tps, empty_map[t.Ty](), bm_ps, .Some(bm_ret), type_args, val_args, expected)
+      return apply_param_list_call(ctx, tps, empty_map[t.Ty](), bm_ps, .Some(bm_ret), .Some(bm_row), type_args, val_args, expected)
     },
-    .Some(.BMField(.TFn(_, ps, ret, _), _)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected),
-    .Some(.BMField(_, _)) => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) },
+    .Some(.BMField(.TFn(_, ps, ret, row), _)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
+    .Some(.BMField(_, _)) => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) },
     .None => unit
   }
   match recv_pt {
     .PVal(rty) => {
       match resolve_concrete_method(ctx, rty, meth) { .Some((sub, fe)) => return apply_fn_entry_call(ctx, fe, sub, type_args, val_args, expected), .None => unit }
-      match lookup_nominal_field_ty(ctx, rty, meth) { .Some(.TFn(_, ps, ret, _)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected), _ => unit }
+      match lookup_nominal_field_ty(ctx, rty, meth) { .Some(.TFn(_, ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected), _ => unit }
     },
     _ => unit
   }
-  walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
+  mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
 }
 
 fn infer_builder_cb(ctx: WalkCtx, tty: t.Ty, cb: ast.Expr) -> Result[Unit, diag.Diag] / Mut = match cb.node {
-  .ELambda(lps, lb) if lps.len == 1 => { ignore(infer_lambda_with_sig(ctx, lps, lb, [.PScopedMut(tty)], .Some(.TUnit))?); .Ok(unit) },
-  _ => { ignore(infer_expr(ctx, cb, .None)?); .Ok(unit) }
+  .ELambda(lps, lb) if lps.len == 1 => {
+    let (_, row, unk) = infer_lambda_with_sig(ctx, lps, lb, [.PScopedMut(tty)], .Some(.TUnit))?
+    if unk { mark_eff_unknown(ctx) } else { record_eff(ctx, row) }
+    .Ok(unit)
+  },
+  _ => { mark_eff_unknown(ctx); ignore(infer_expr(ctx, cb, .None)?); .Ok(unit) }
 }
 
-fn infer_nullary_cb(ctx: WalkCtx, cb: ast.Expr) -> Result[Option[t.Ty], diag.Diag] / Mut {
+fn infer_nullary_cb(ctx: WalkCtx, cb: ast.Expr) -> Result[(Option[t.Ty], t.EffRow, Bool), diag.Diag] / Mut {
   let empty_pts: List[t.ParamTy] = []
-  let biv = match cb.node { .ELambda(lps, lb) if lps.len == 0 => infer_lambda_with_sig(ctx, lps, lb, empty_pts, .None)?, _ => infer_expr(ctx, cb, .None)? }
-  match known_ty_of(ctx.uf, biv) { .Some(rt) if is_concrete_ty(rt) => .Ok(.Some(rt)), _ => .Ok(.None) }
+  let (biv, row, unk) = match cb.node {
+    .ELambda(lps, lb) if lps.len == 0 => infer_lambda_with_sig(ctx, lps, lb, empty_pts, .None)?,
+    _ => {
+      let iv = infer_expr(ctx, cb, .None)?
+      match known_param_ty_of(ctx.uf, iv) {
+        .Some(pt) => match callable_sig_of(pt) {
+          .Some((_, rt, r)) => (.IVKnown(.PVal(rt)), r, t.eff_row_has_var(r)),
+          .None => (iv, t.EffRow([]), true)
+        },
+        .None => (iv, t.EffRow([]), true)
+      }
+    }
+  }
+  match known_ty_of(ctx.uf, biv) { .Some(rt) if is_concrete_ty(rt) => .Ok((.Some(rt), row, unk)), _ => .Ok((.None, row, unk)) }
 }
 
 fn split_dots(prefix: String, tail: String) -> List[String] / {} {
@@ -1174,12 +1302,16 @@ fn infer_field_call(ctx: WalkCtx, callee: ast.Expr, recv: ast.Expr, meth: String
           if meth == "from_string" && val_args.len == 1 { ignore(infer_expr(ctx, val_args[0], .Some(.TString))?); return .Ok(.IVKnown(.PVal(.TBytes))) }
         }
         if owner == "io" && meth == "with_file_lock" && val_args.len == 2 {
+          record_eff(ctx, t.EffRow([.EffIo]))
           ignore(infer_expr(ctx, val_args[0], .Some(.TString))?)
-          return match infer_nullary_cb(ctx, val_args[1])? { .Some(rt) => .Ok(.IVKnown(.PVal(.TResult(rt, .TString)))), .None => .Ok(.IVNone) }
+          let (rt_opt, cb_row, cb_unk) = infer_nullary_cb(ctx, val_args[1])?
+          if cb_unk { mark_eff_unknown(ctx) } else { record_eff(ctx, cb_row) }
+          return match rt_opt { .Some(rt) => .Ok(.IVKnown(.PVal(.TResult(rt, .TString)))), .None => .Ok(.IVNone) }
         }
         if owner == "io" || owner == "net" {
           match builtin_net.lookup_ns(owner, meth) {
-            .Some((ptys, ret_ty, _)) => {
+            .Some((ptys, ret_ty, row)) => {
+              record_eff(ctx, row)
               if val_args.len != ptys.len { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
               let mut i = 0; while i < val_args.len { ignore(infer_expr(ctx, val_args[i], .Some(ptys[i]))?); i = i + 1 }
               return .Ok(.IVKnown(.PVal(ret_ty)))
@@ -1188,23 +1320,27 @@ fn infer_field_call(ctx: WalkCtx, callee: ast.Expr, recv: ast.Expr, meth: String
           }
         }
         if owner == "async" && meth == "scope" && val_args.len == 1 {
+          record_eff(ctx, t.EffRow([.EffAsync]))
           return match val_args[0].node {
             .ELambda(lps, lb) if lps.len <= 1 => {
               let empty_pts: List[t.ParamTy] = []
-              infer_lambda_with_sig(ctx, lps, lb, if lps.len == 0 { empty_pts } else { [.PScopedView(.SVAsyncScope)] }, expected)
+              let (siv, srow, sunk) = infer_lambda_with_sig(ctx, lps, lb, if lps.len == 0 { empty_pts } else { [.PScopedView(.SVAsyncScope)] }, expected)?
+              if sunk { mark_eff_unknown(ctx) } else { record_eff(ctx, srow) }
+              .Ok(siv)
             },
-            _ => { ignore(infer_expr(ctx, val_args[0], .None)?); .Ok(.IVNone) }
+            _ => { mark_eff_unknown(ctx); ignore(infer_expr(ctx, val_args[0], .None)?); .Ok(.IVNone) }
           }
         }
         if owner == "async" && meth == "spawn" && val_args.len == 1 {
-          return match infer_nullary_cb(ctx, val_args[0])? { .Some(rt) => .Ok(.IVKnown(.PVal(.TTask(rt)))), .None => .Ok(.IVNone) }
+          record_eff(ctx, t.EffRow([.EffAsync]))
+          return match infer_nullary_cb(ctx, val_args[0])?.0 { .Some(rt) => .Ok(.IVKnown(.PVal(.TTask(rt)))), .None => .Ok(.IVNone) }
         }
         if owner == "par" && (meth == "map" || meth == "reduce") && val_args.len == 2 {
           return match known_ty_of(ctx.uf, infer_expr(ctx, val_args[0], .None)?) {
             .Some(.TList(el)) if is_concrete_ty(el) => if meth == "reduce" {
               ignore(infer_arg_against_param(ctx, val_args[1], .PVal(.TFn(true, [.PVal(el), .PVal(el)], el, t.EffRow([]))))?); .Ok(.IVKnown(.PVal(.TOption(el))))
             } else {
-              let miv = match val_args[1].node { .ELambda(lps, lb) if lps.len == 1 => infer_lambda_with_sig(ctx, lps, lb, [.PVal(el)], .None)?, _ => infer_expr(ctx, val_args[1], .None)? }
+              let miv = match val_args[1].node { .ELambda(lps, lb) if lps.len == 1 => infer_lambda_with_sig(ctx, lps, lb, [.PVal(el)], .None)?.0, _ => infer_expr(ctx, val_args[1], .None)? }
               match known_ty_of(ctx.uf, miv) { .Some(rt) if is_concrete_ty(rt) => .Ok(.IVKnown(.PVal(.TList(rt)))), _ => .Ok(.IVNone) }
             },
             _ => { ignore(infer_expr(ctx, val_args[1], .None)?); .Ok(.IVNone) }
@@ -1222,22 +1358,22 @@ fn infer_field_call(ctx: WalkCtx, callee: ast.Expr, recv: ast.Expr, meth: String
         match view.iv_fns.get(member) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => return apply_fn_entry_call(ctx, fe, empty_map[t.Ty](), type_args, val_args, expected), .None => unit }, .None => unit }
         match view.iv_nominals.get(member) { .Some(nk) => return construct_nominal_call(ctx, nk, type_args, val_args, expected), .None => unit }
         match view.iv_consts.get(member) {
-          .Some(ck) => match ctx.idx.const_tys.get(ck) { .Some(.TFn(_, ps, ret, _)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected), _ => unit },
+          .Some(ck) => match ctx.idx.const_tys.get(ck) { .Some(.TFn(_, ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected), _ => unit },
           .None => unit
         }
-        walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone)
+        mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone)
       },
       .Some(.QPathAfter(pfx, _, owner, rest)) if rest.len == 1 => {
         if rest[0] == "build" && val_args.len == 2 {
           return match known_ty_of(ctx.uf, infer_expr(ctx, val_args[0], .None)?) {
             .Some(tty) if is_concrete_ty(tty) => { infer_builder_cb(ctx, tty, val_args[1])?; .Ok(.IVKnown(.PVal(tty))) },
-            _ => { ignore(infer_expr(ctx, val_args[1], .None)?); .Ok(.IVNone) }
+            _ => { mark_eff_unknown(ctx); ignore(infer_expr(ctx, val_args[1], .None)?); .Ok(.IVNone) }
           }
         }
         let root_at = match chain_root_span(callee) { .Some(sp) => sp, .None => callee.at }
         return infer_variant_expr(ctx, root_at, split_dots(pfx, owner), rest[0], .Some(val_args), expected)
       },
-      _ => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
+      _ => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
     }
   }
   let recv_iv = infer_expr(ctx, recv, .None)?
@@ -1251,7 +1387,7 @@ fn infer_field_call(ctx: WalkCtx, callee: ast.Expr, recv: ast.Expr, meth: String
         },
         _ => unit
       }
-      walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
+      mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
     }
   }
 }
@@ -1267,7 +1403,7 @@ fn infer_direct_call(ctx: WalkCtx, callee: ast.Expr, name: String, type_args: Li
       return .Ok(.IVKnown(.PVal(.TBool)))
     }
     if name == "panic" && val_args.len == 1 { ignore(infer_expr(ctx, val_args[0], .Some(.TString))?); return .Ok(.IVKnown(.PVal(.TNever))) }
-    if name == "trace" && val_args.len == 1 { ignore(infer_expr(ctx, val_args[0], .Some(.TString))?); return .Ok(.IVKnown(.PVal(.TUnit))) }
+    if name == "trace" && val_args.len == 1 { record_eff(ctx, t.EffRow([.EffIo])); ignore(infer_expr(ctx, val_args[0], .Some(.TString))?); return .Ok(.IVKnown(.PVal(.TUnit))) }
   }
   if macros.is_free_ref(callee.at) {
     match macros.free_ref_symbol(callee.at, name) {
@@ -1281,17 +1417,21 @@ fn infer_direct_call(ctx: WalkCtx, callee: ast.Expr, name: String, type_args: Li
     match ctx.env.get(name) {
       .Some(.EBLocalFn(fe)) => return apply_fn_entry_call(ctx, fe, empty_map[t.Ty](), type_args, val_args, expected),
       .Some(.EBKnown(pt)) => match callable_sig_of(pt) {
-        .Some((ps, ret)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected),
-        .None => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
+        .Some((ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
+        .None => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
       },
-      .Some(_) => { walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) },
+      .Some(.EBUnknown(uid)) => match uf_get_ty(ctx.uf, uid) {
+        .Some(.TFn(_, ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
+        _ => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
+      },
+      .Some(_) => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) },
       .None => unit
     }
   }
   match ctx.idx.local_fns.get(name) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => return apply_fn_entry_call(ctx, fe, empty_map[t.Ty](), type_args, val_args, expected), .None => unit }, .None => unit }
   match ctx.idx.local_nominals.get(name) { .Some(nk) => return construct_nominal_call(ctx, nk, type_args, val_args, expected), .None => unit }
   match ctx.idx.local_consts.get(name) {
-    .Some(ck) => match ctx.idx.const_tys.get(ck) { .Some(.TFn(_, ps, ret, _)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected), _ => unit },
+    .Some(ck) => match ctx.idx.const_tys.get(ck) { .Some(.TFn(_, ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected), _ => unit },
     .None => unit
   }
   if is_unshadowed_at(ctx, name, callee.at) {
@@ -1303,7 +1443,7 @@ fn infer_direct_call(ctx: WalkCtx, callee: ast.Expr, name: String, type_args: Li
       return match try_lower_ty(ctx_lower(ctx), type_args[0]) { .Some(ty) if is_concrete_ty(ty) => .Ok(.IVKnown(.PVal(.TOption(ty)))), _ => .Ok(.IVNone) }
     }
   }
-  walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
+  mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone)
 }
 
 fn has_generic_target(ctx: WalkCtx, fn_k: Option[String], nom_k: Option[String]) -> Bool / {} {
@@ -1339,10 +1479,10 @@ fn infer_call(ctx: WalkCtx, callee: ast.Expr, type_args: List[ast.Typ], args: Li
   let no_tps: List[t.TParam] = []
   match known_param_ty_of(ctx.uf, infer_expr(ctx, callee, .None)?) {
     .Some(pt) => match callable_sig_of(pt) {
-      .Some((ps, ret)) => apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), type_args, val_args, expected),
-      .None => { walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone) }
+      .Some((ps, ret, row)) => apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
+      .None => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone) }
     },
-    .None => { walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone) }
+    .None => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; .Ok(.IVNone) }
   }
 }
 
@@ -1386,8 +1526,12 @@ fn run_fn_body(base_ctx: WalkCtx, fb: LocalFnBody) -> Result[Unit, diag.Diag] / 
   })
   fb.lfb_usings.for_each(un => { if un != "_" { env = put_map(env, un, .EBShadowed) } })
   let track_ret = is_none(fb.lfb_ret) && !fb.lfb_is_generic && fb.lfb_key != ""
+  let track_eff = is_none(fb.lfb_effs) && !fb.lfb_is_generic && fb.lfb_key != ""
   let acc = RetAcc(.None, false)
-  let sub = base_ctx.copy(env = env, tparams = fb.lfb_tparams, declared_ret = fb.lfb_ret, ret_acc = if track_ret { .Some(acc) } else { .None }, loop_breaks = .None)
+  let eacc = EffAcc(t.EffRow([]), false)
+  let sub = base_ctx.copy(env = env, tparams = fb.lfb_tparams, declared_ret = fb.lfb_ret,
+                          ret_acc = if track_ret { .Some(acc) } else { .None }, loop_breaks = .None,
+                          eff_acc = if track_eff { .Some(eacc) } else { .None }, cur_fn_key = fb.lfb_key)
   let tail_iv = infer_expr(sub, fb.lfb_body, fb.lfb_ret)?
   if track_ret {
     record_return_iv(base_ctx.uf, acc, tail_iv)
@@ -1400,6 +1544,12 @@ fn run_fn_body(base_ctx: WalkCtx, fb: LocalFnBody) -> Result[Unit, diag.Diag] / 
       }
     }
   }
+  if track_eff && !eacc.has_unknown {
+    let row = t.normalize_effs(eacc.row.items)
+    if base_ctx.idx.inferred_effs.get(fb.lfb_key) != .Some(row) {
+      ignore(base_ctx.idx.inferred_effs.insert(fb.lfb_key, row)); base_ctx.uf.changed.value = true
+    }
+  }
   .Ok(unit)
 }
 
@@ -1409,8 +1559,8 @@ fn infer_block(ctx: WalkCtx, stmts: List[ast.Stmt], expected: Option[t.Ty]) -> R
   while i < stmts.len {
     match stmts[i] {
       .SLocalFn(d) => {
-        let s = d.fn_sig; let lkey = "$local:${s.sig_name}:${s.sig_at.start}"
-        match lower_callable(ctx_lower(ctx), ctx.tparams, .None, .None, lkey, s, d.fn_body) {
+        let s = d.fn_sig; let lkey = "$local:${s.sig_name}:${s.sig_at.source}:${s.sig_at.start}:${s.sig_at.stop}"
+        match lower_callable(ctx_lower(ctx), ctx.tparams, .None, .None, lkey, false, s, d.fn_body) {
           .Some((fe, fb, _)) => { local_defs.push(.Some((fe, fb))); cur_env = put_map(cur_env, s.sig_name, .EBLocalFn(fe)) },
           .None => { local_defs.push(.None); cur_env = put_map(cur_env, s.sig_name, .EBShadowed) }
         }
@@ -1435,7 +1585,7 @@ fn infer_block(ctx: WalkCtx, stmts: List[ast.Stmt], expected: Option[t.Ty]) -> R
           _ => {
             let mut benv = cur_env
             d.fn_sig.sig_params.for_each(p => match p { .PVal(n, _, _) => if n != "_" { benv = put_map(benv, n, .EBShadowed) }, .PUsing(n, _, _) => if n != "_" { benv = put_map(benv, n, .EBShadowed) } })
-            ignore(infer_expr(step_ctx.copy(env = benv, declared_ret = .None, ret_acc = .None, loop_breaks = .None), d.fn_body, .None)?)
+            ignore(infer_expr(step_ctx.copy(env = benv, declared_ret = .None, ret_acc = .None, loop_breaks = .None, eff_acc = .None, cur_fn_key = ""), d.fn_body, .None)?)
           }
         }
         last_iv = .IVKnown(.PVal(.TUnit))
@@ -1463,17 +1613,17 @@ fn infer_var_expr(ctx: WalkCtx, e: ast.Expr, name: String) -> InferVal / Mut {
     match macros.free_ref_symbol(e.at, name) {
       .Some(sym) if sym != "" && !ctx.qual.contains(name) => {
         match ctx.idx.const_tys.get(sym) { .Some(ty) => return .IVKnown(.PVal(ty)), .None => unit }
-        return match ctx.idx.fns.get(sym) { .Some(fe) => fn_entry_as_val(ctx.idx, fe), .None => .IVNone }
+        return match ctx.idx.fns.get(sym) { .Some(fe) => fn_entry_as_val(ctx.idx, ctx.uf, fe), .None => .IVNone }
       },
       _ => unit
     }
   }
   match ctx.env.get(name) {
     .Some(.EBKnown(pt)) => .IVKnown(pt), .Some(.EBUnknown(uid)) => .IVUnknown(uid),
-    .Some(.EBLocalFn(fe)) => fn_entry_as_val(ctx.idx, fe), .Some(.EBShadowed) => .IVNone,
+    .Some(.EBLocalFn(fe)) => fn_entry_as_val(ctx.idx, ctx.uf, fe), .Some(.EBShadowed) => .IVNone,
     .None => {
       match ctx.idx.local_consts.get(name) { .Some(ck) => return match ctx.idx.const_tys.get(ck) { .Some(ty) => .IVKnown(.PVal(ty)), .None => .IVNone }, .None => unit }
-      match ctx.idx.local_fns.get(name) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => fn_entry_as_val(ctx.idx, fe), .None => .IVNone }, .None => .IVNone }
+      match ctx.idx.local_fns.get(name) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => fn_entry_as_val(ctx.idx, ctx.uf, fe), .None => .IVNone }, .None => .IVNone }
     }
   }
 }
@@ -1538,9 +1688,21 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
         match known_param_ty_of(ctx.uf, infer_expr(ctx, recv, .None)?) {
           .Some(pt) => match resolve.builtin_member(ctx.idx.cat, pt, fld) {
             .Some(.BMField(ft, _)) if is_concrete_ty(ft) => fty = .Some(ft),
-            _ => match pt { .PVal(rty) => fty = lookup_nominal_field_ty(ctx, rty, fld), _ => unit }
+            _ => match pt {
+              .PVal(rty) => {
+                match rty {
+                  .TNominal(nkey, _) => match ctx.idx.cat.cat_nominals.get(nkey) {
+                    .Some(nd) => match nd.nd_kind { .NKClass(_) => record_eff(ctx, t.EffRow([.EffMut])), _ => unit },
+                    .None => unit
+                  },
+                  _ => unit
+                }
+                fty = lookup_nominal_field_ty(ctx, rty, fld)
+              },
+              _ => unit
+            }
           },
-          .None => unit
+          .None => mark_eff_unknown(ctx)
         }
         ignore(infer_expr(ctx, rhs, fty)?)
       },
@@ -1578,7 +1740,7 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
       },
       .Some(.QMember(_, view, m)) => {
         match view.iv_consts.get(m) { .Some(ck) => return match ctx.idx.const_tys.get(ck) { .Some(ty) => .Ok(.IVKnown(.PVal(ty))), .None => .Ok(.IVNone) }, .None => unit }
-        return match view.iv_fns.get(m) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => .Ok(fn_entry_as_val(ctx.idx, fe)), .None => .Ok(.IVNone) }, .None => .Ok(.IVNone) }
+        return match view.iv_fns.get(m) { .Some(fk) => match ctx.idx.fns.get(fk) { .Some(fe) => .Ok(fn_entry_as_val(ctx.idx, ctx.uf, fe)), .None => .Ok(.IVNone) }, .None => .Ok(.IVNone) }
       },
       .Some(.QNamespace(_, _)) => return .Ok(.IVNone),
       _ => unit
@@ -1601,6 +1763,7 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
     .Ok(bv)
   },
   .ETrailing(t0, params, body) => {
+    mark_eff_unknown(ctx)
     ignore(infer_expr(ctx, t0, .None)?); let mut senv = ctx.env
     params.for_each(p => { if p.0 != "_" { senv = put_map(senv, p.0, .EBShadowed) } })
     ignore(infer_block(ctx.copy(env = senv), body, .None)?); .Ok(.IVNone)
@@ -1608,11 +1771,12 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
   .ELambda(lps, lbody) => {
     match expected {
       .Some(.TFn(send, ps, ret, effs)) if ps.len == lps.len => {
-        let biv = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
+        let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
         return match known_ty_of(ctx.uf, biv) {
           .Some(rt) if is_concrete_ty(rt) => {
             let mut all_c = true; ps.for_each(p => { if !is_concrete_param_ty(p) { all_c = false } })
-            if all_c { .Ok(.IVKnown(.PVal(.TFn(send, ps, rt, effs)))) } else { .Ok(.IVNone) }
+            let final_effs = if !lam_unk { t.eff_union(effs, lam_row) } else { effs }
+            if all_c { .Ok(.IVKnown(.PVal(.TFn(send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
           },
           _ => .Ok(.IVNone)
         }
@@ -1620,7 +1784,14 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
       _ => unit
     }
     let empty_pts: List[t.ParamTy] = []
-    ignore(infer_lambda_with_sig(ctx, lps, lbody, empty_pts, .None)?); .Ok(.IVNone)
+    let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, empty_pts, .None)?
+    if lps.len == 0 && !lam_unk {
+      match known_ty_of(ctx.uf, biv) {
+        .Some(rt) if is_concrete_ty(rt) => return .Ok(.IVKnown(.PVal(.TFn(false, [], rt, lam_row)))),
+        _ => unit
+      }
+    }
+    .Ok(.IVNone)
   },
   .EBlock(stmts) => infer_block(ctx, stmts, expected),
   .EUnsafe(body) => infer_expr(ctx, body, expected),
@@ -1695,13 +1866,25 @@ pub fn elaborate_script_params(
 
   let idx = build_index(mod_id, lowered_file, base_cat, qual_views, unknowns)
   let uf = uf_create(unknowns)
-  let base_ctx = WalkCtx(idx, uf, empty_map[EnvBinding](), idx.qual, idx.exts, empty_map[t.CapBound](), .None, .None, .None)
+  let base_ctx = WalkCtx(idx, uf, empty_map[EnvBinding](), idx.qual, idx.exts, empty_map[t.CapBound](), .None, .None, .None, .None, "")
   let entry_ctx = base_ctx.copy(env = put_map(empty_map[EnvBinding](), "args", .EBKnown(.PVal(.TList(.TString)))))
-  let max_iters = (unknowns.len * 2) + idx.fn_bodies.len + 8
+  let max_iters = (unknowns.len * 2) + idx.fn_bodies.len + idx.const_inits.len + 8
   let mut iter = 0; uf.changed.value = true
 
   while uf.changed.value && iter < max_iters {
     uf.changed.value = false; iter = iter + 1; let mut i = 0
+    while i < idx.const_inits.len {
+      let (ck, ann_ty, init_e) = idx.const_inits[i]
+      let iv = infer_expr(base_ctx, init_e, ann_ty)?
+      if !idx.const_tys.contains(ck) {
+        match known_ty_of(uf, iv) {
+          .Some(ty) if is_concrete_ty(ty) => { ignore(idx.const_tys.insert(ck, ty)); uf.changed.value = true },
+          _ => unit
+        }
+      }
+      i = i + 1
+    }
+    i = 0
     while i < idx.fn_bodies.len { run_fn_body(base_ctx, idx.fn_bodies[i])?; i = i + 1 }
     i = 0
     while i < idx.method_bodies.len { run_fn_body(base_ctx, idx.method_bodies[i])?; i = i + 1 }
