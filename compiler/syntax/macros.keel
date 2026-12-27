@@ -2,6 +2,7 @@ package keel_compiler version "1.4.0"
 module syntax.macros
 
 import module support.diag
+import module support.symbol
 import module syntax.ast
 import module syntax.attrs
 import module syntax.lexer
@@ -10,7 +11,9 @@ pub const MAX_MACRO_DEPTH: Int = 64
 pub const MAX_MACRO_EXPANSIONS: Int = 4096
 pub const MAX_MACRO_TOKENS: Int = 65536
 
-const HYG_PREFIX: String = "__khm_"
+const HYG_PREFIX: String = "$khm_"
+const FREE_TAG: String = "@free"
+const ENV_MARKER: String = "@env:"
 
 pub record MacroParam(mp_name: String, mp_variadic: Bool, mp_at: diag.Span)
 
@@ -20,6 +23,8 @@ pub record MacroDef(
   md_owner_id: Int,
   md_pkg_key: String,
   md_pkg_name: String,
+  md_def_mod: String,
+  md_cfg_env: attrs.CfgEnv,
   md_at: diag.Span,
   md_params: List[MacroParam],
   md_body: List[lexer.Token]
@@ -46,12 +51,14 @@ record ExpandState(
 
 record HygState(
   next_bind: Int,
-  scope: List[(String, String)]
+  scope: List[(String, String)],
+  used: Map[String, Unit],
+  in_self_method: Bool
 )
 
-// Contextual and reserved words are never hygiene-mangled so the standard
-// LL(2)+Pratt parser recognizes grammar keywords unchanged.
-const UNMANGLED_WORDS: Set[String] = Set[String].build { out =>
+// Strictly reserved keywords from syntax.parser; contextual identifiers are
+// preserved only in grammatical keyword positions so bindings stay hygienic.
+const RESERVED_WORDS: Set[String] = Set[String].build { out =>
   ignore(out.insert("pub"))
   ignore(out.insert("internal"))
   ignore(out.insert("fn"))
@@ -81,32 +88,6 @@ const UNMANGLED_WORDS: Set[String] = Set[String].build { out =>
   ignore(out.insert("true"))
   ignore(out.insert("false"))
   ignore(out.insert("unit"))
-  ignore(out.insert("Sendable"))
-  ignore(out.insert("Data"))
-  ignore(out.insert("Effect"))
-  ignore(out.insert("scoped"))
-  ignore(out.insert("mut"))
-  ignore(out.insert("where"))
-  ignore(out.insert("using"))
-  ignore(out.insert("for"))
-  ignore(out.insert("in"))
-  ignore(out.insert("as"))
-  ignore(out.insert("module"))
-  ignore(out.insert("package"))
-  ignore(out.insert("version"))
-  ignore(out.insert("self"))
-  ignore(out.insert("copy"))
-  ignore(out.insert("opaque"))
-  ignore(out.insert("cfg"))
-  ignore(out.insert("derive"))
-  ignore(out.insert("all"))
-  ignore(out.insert("any"))
-  ignore(out.insert("not"))
-  ignore(out.insert("always"))
-  ignore(out.insert("never"))
-  ignore(out.insert("macro"))
-  ignore(out.insert("quote"))
-  ignore(out.insert("_"))
 }
 
 fn no_err(e: Option[diag.Diag]) -> Bool / {} = match e { .None => true, .Some(_) => false }
@@ -147,10 +128,10 @@ fn is_digit_byte(b: Int) -> Bool / {} = b >= 48 && b <= 57
 fn is_hyg_tagged(name: String) -> Bool / {} {
   let b = name.bytes()
   if b.len < 9 { return false }
-  if b[0] != 95 || b[1] != 95 || b[2] != 107 || b[3] != 104 || b[4] != 109 || b[5] != 95 {
+  if b[0] != 36 || b[1] != 107 || b[2] != 104 || b[3] != 109 || b[4] != 95 {
     return false
   }
-  let mut i = 6
+  let mut i = 5
   if !is_digit_byte(b[i]) { return false }
   while i < b.len && is_digit_byte(b[i]) { i = i + 1 }
   i + 2 < b.len && b[i] == 95 && b[i + 1] == 95
@@ -159,7 +140,7 @@ fn is_hyg_tagged(name: String) -> Bool / {} {
 fn strip_hyg(name: String) -> String / {} {
   if !is_hyg_tagged(name) { return name }
   let b = name.bytes()
-  let mut i = 6
+  let mut i = 5
   while i < b.len && is_digit_byte(b[i]) { i = i + 1 }
   match b[i + 2..<b.len].to_string() {
     .Ok(base) => base,
@@ -169,16 +150,167 @@ fn strip_hyg(name: String) -> String / {} {
 
 fn hyg_parts(name: String) -> (String, String) / {} {
   let b = name.bytes()
-  let mut i = 6
+  let mut i = 5
   while i < b.len && is_digit_byte(b[i]) { i = i + 1 }
-  let mark = match b[6..<i].to_string() { .Ok(s) => s, .Err(_) => "0" }
+  let mark = match b[5..<i].to_string() { .Ok(s) => s, .Err(_) => "0" }
   let base = match b[i + 2..<b.len].to_string() { .Ok(s) => s, .Err(_) => name }
   (mark, base)
 }
 
 fn tag_id(name: String, mark: Int) -> String / {} {
-  if mark <= 0 || UNMANGLED_WORDS.contains(name) || is_hyg_tagged(name) { return name }
+  if mark <= 0 || RESERVED_WORDS.contains(name) || is_hyg_tagged(name) { return name }
   "${HYG_PREFIX}${mark}__${name}"
+}
+
+fn is_str_tok(tok: lexer.Token) -> Bool / {} = match tok.kind {
+  .Str(_) => true,
+  _ => false
+}
+
+fn is_lit_tok(tok: lexer.Token) -> Bool / {} = match tok.kind {
+  .IntLit(_) => true, .FloatLit(_) => true, .Str(_) => true,
+  .BytesLit(_) => true, .RuneLit(_) => true, .Template(_) => true,
+  .Id("true") => true, .Id("false") => true, .Id("unit") => true,
+  _ => false
+}
+
+fn prev_non_nl(tokens: List[lexer.Token], start: Int) -> Int / {} {
+  let mut i = start
+  while i >= 0 && is_nl(tokens[i]) { i = i - 1 }
+  i
+}
+
+fn has_ident_colon_at(tokens: List[lexer.Token], idx: Int) -> Bool / {} {
+  if idx >= tokens.len { return false }
+  if is_id(tokens[idx]) && !RESERVED_WORDS.contains(tok_id(tokens[idx])) {
+    let c = next_non_nl(tokens, idx + 1)
+    return c < tokens.len && is_sym(tokens[c], ":")
+  }
+  if is_sym(tokens[idx], "$") && idx + 1 < tokens.len && is_id(tokens[idx + 1]) {
+    let c = next_non_nl(tokens, idx + 2)
+    return c < tokens.len && is_sym(tokens[c], ":")
+  }
+  false
+}
+
+fn is_fn_param_paren(tokens: List[lexer.Token], open_paren: Int) -> Bool / {} {
+  if open_paren <= 0 { return false }
+  let mut p = prev_non_nl(tokens, open_paren - 1)
+  if p >= 0 && is_sym(tokens[p], "]") {
+    let mut depth = 1
+    p = p - 1
+    while p >= 0 && depth > 0 {
+      if is_sym(tokens[p], "]") { depth = depth + 1 }
+      else if is_sym(tokens[p], "[") { depth = depth - 1 }
+      p = p - 1
+    }
+    p = prev_non_nl(tokens, p)
+  }
+  if p >= 0 && is_id(tokens[p]) {
+    p = prev_non_nl(tokens, p - 1)
+  } else if p >= 1 && is_id(tokens[p]) && is_sym(tokens[p - 1], "$") {
+    p = prev_non_nl(tokens, p - 2)
+  } else {
+    return false
+  }
+  p >= 0 && is_kw(tokens[p], "fn")
+}
+
+fn is_in_import_stmt(tokens: List[lexer.Token], idx: Int) -> Bool / {} {
+  let mut k = idx - 1
+  while k >= 0 && !is_sep(tokens[k]) && !is_sym(tokens[k], "{") && !is_sym(tokens[k], "}") {
+    if is_kw(tokens[k], "import") { return true }
+    k = k - 1
+  }
+  false
+}
+
+fn preserve_template_word(tmpl: List[lexer.Token], idx: Int, top_delim: String) -> Bool / {} {
+  let name = tok_id(tmpl[idx])
+  if RESERVED_WORDS.contains(name) { return true }
+  let prev = prev_non_nl(tmpl, idx - 1)
+  let nxt = next_non_nl(tmpl, idx + 1)
+  match name {
+    "_" => {
+      if prev >= 0 && (is_kw(tmpl[prev], "let") || is_kw(tmpl[prev], "mut")) { return false }
+      if nxt < tmpl.len && is_sym(tmpl[nxt], ":") { return false }
+      true
+    },
+    "extern" => nxt < tmpl.len && is_str_tok(tmpl[nxt]),
+    "opaque" =>
+      nxt < tmpl.len &&
+      (is_kw(tmpl[nxt], "record") || is_kw(tmpl[nxt], "class") || is_kw(tmpl[nxt], "enum")),
+    "Sendable" =>
+      (nxt < tmpl.len && is_kw(tmpl[nxt], "fn")) ||
+      (top_delim == "[" && prev >= 0 && is_sym(tmpl[prev], ":")),
+    "Data" => top_delim == "[" && prev >= 0 && is_sym(tmpl[prev], ":"),
+    "Effect" => top_delim == "[" && prev >= 0 && is_sym(tmpl[prev], ":"),
+    "scoped" => {
+      let prev_bad = prev >= 0 && (is_kw(tmpl[prev], "let") || is_kw(tmpl[prev], "mut") || is_sym(tmpl[prev], "."))
+      let nxt_ok = nxt < tmpl.len &&
+        (is_kw(tmpl[nxt], "fn") || is_kw(tmpl[nxt], "mut") ||
+         (is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt]))) || is_sym(tmpl[nxt], "$"))
+      !prev_bad && nxt_ok
+    },
+    "mut" => {
+      let after_let = prev >= 0 && is_kw(tmpl[prev], "let") && nxt < tmpl.len &&
+        ((is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt]))) || is_sym(tmpl[nxt], "$"))
+      let after_scoped = prev >= 0 && is_kw(tmpl[prev], "scoped")
+      let class_field = top_delim == "(" && prev >= 0 &&
+        (is_sym(tmpl[prev], "(") || is_sym(tmpl[prev], ",")) && has_ident_colon_at(tmpl, nxt)
+      after_let || after_scoped || class_field
+    },
+    "self" =>
+      top_delim == "(" && prev >= 0 && is_sym(tmpl[prev], "(") &&
+      nxt < tmpl.len && (is_sym(tmpl[nxt], ")") || is_sym(tmpl[nxt], ",")) &&
+      is_fn_param_paren(tmpl, prev),
+    "copy" =>
+      prev >= 0 && is_sym(tmpl[prev], ".") && nxt < tmpl.len && is_sym(tmpl[nxt], "("),
+    "where" => has_ident_colon_at(tmpl, nxt),
+    "using" =>
+      top_delim == "(" && prev >= 0 && (is_sym(tmpl[prev], "(") || is_sym(tmpl[prev], ",")) &&
+      nxt < tmpl.len && (is_sym(tmpl[nxt], ":") || has_ident_colon_at(tmpl, nxt)),
+    "for" => {
+      let prev_ok = prev >= 0 && (
+        is_lit_tok(tmpl[prev]) ||
+        is_sym(tmpl[prev], ")") || is_sym(tmpl[prev], "]") || is_sym(tmpl[prev], "}") || is_sym(tmpl[prev], "?") ||
+        (is_id(tmpl[prev]) && !RESERVED_WORDS.contains(tok_id(tmpl[prev])) &&
+         tok_id(tmpl[prev]) != "mut" && tok_id(tmpl[prev]) != "scoped" &&
+         tok_id(tmpl[prev]) != "for" && tok_id(tmpl[prev]) != "in")
+      )
+      let nxt_ok = nxt < tmpl.len && (
+        is_lit_tok(tmpl[nxt]) || is_kw(tmpl[nxt], "fn") ||
+        is_sym(tmpl[nxt], "(") || is_sym(tmpl[nxt], ".") || is_sym(tmpl[nxt], "-") || is_sym(tmpl[nxt], "$") ||
+        (is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt])))
+      )
+      prev_ok && nxt_ok
+    },
+    "in" => {
+      let delim_ok = top_delim == "[" || top_delim == "{"
+      let prev_ok = prev >= 0 && (
+        is_lit_tok(tmpl[prev]) || is_sym(tmpl[prev], ")") ||
+        (is_id(tmpl[prev]) && !RESERVED_WORDS.contains(tok_id(tmpl[prev])) &&
+         tok_id(tmpl[prev]) != "for" && tok_id(tmpl[prev]) != "mut")
+      )
+      let nxt_ok = nxt < tmpl.len && (
+        is_lit_tok(tmpl[nxt]) ||
+        is_kw(tmpl[nxt], "if") || is_kw(tmpl[nxt], "match") ||
+        is_kw(tmpl[nxt], "unsafe") || is_kw(tmpl[nxt], "recover") || is_kw(tmpl[nxt], "loop") ||
+        is_sym(tmpl[nxt], "(") || is_sym(tmpl[nxt], "[") || is_sym(tmpl[nxt], "{") ||
+        is_sym(tmpl[nxt], ".") || is_sym(tmpl[nxt], "-") || is_sym(tmpl[nxt], "!") ||
+        is_sym(tmpl[nxt], "~") || is_sym(tmpl[nxt], "$") ||
+        (is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt])))
+      )
+      delim_ok && prev_ok && nxt_ok
+    },
+    "module" => prev >= 0 && (is_kw(tmpl[prev], "import") || is_str_tok(tmpl[prev])) && is_in_import_stmt(tmpl, idx),
+    "package" => prev >= 0 && is_kw(tmpl[prev], "import"),
+    "version" => nxt < tmpl.len && is_str_tok(tmpl[nxt]) && is_in_import_stmt(tmpl, idx),
+    "as" =>
+      is_in_import_stmt(tmpl, idx) && nxt < tmpl.len &&
+      ((is_id(tmpl[nxt]) && !RESERVED_WORDS.contains(tok_id(tmpl[nxt]))) || is_sym(tmpl[nxt], "$")),
+    _ => false
+  }
 }
 
 pub fn has_macro_syntax(tokens: List[lexer.Token]) -> Bool / {} {
@@ -369,7 +501,7 @@ fn is_macro_header(tokens: List[lexer.Token], idx: Int) -> Bool / {} =
 fn match_macro_call_toks(tokens: List[lexer.Token], idx: Int) -> Option[(List[String], Int)] / {} {
   if idx >= tokens.len || !is_id(tokens[idx]) { return .None }
   let first = tok_id(tokens[idx])
-  if UNMANGLED_WORDS.contains(first) { return .None }
+  if RESERVED_WORDS.contains(first) || first == "_" { return .None }
   let mut j = idx + 1
   while j + 1 < tokens.len && is_sym(tokens[j], ".") && is_id(tokens[j + 1]) {
     j = j + 2
@@ -390,7 +522,7 @@ fn match_macro_call_toks(tokens: List[lexer.Token], idx: Int) -> Option[(List[St
 fn match_macro_call_etoks(tokens: List[ETok], idx: Int) -> Option[(List[String], Int)] / {} {
   if idx >= tokens.len || !is_id(tokens[idx].tok) { return .None }
   let first = tok_id(tokens[idx].tok)
-  if UNMANGLED_WORDS.contains(first) { return .None }
+  if RESERVED_WORDS.contains(first) || first == "_" { return .None }
   let mut j = idx + 1
   while j + 1 < tokens.len && is_sym(tokens[j].tok, ".") && is_id(tokens[j + 1].tok) {
     j = j + 2
@@ -417,6 +549,14 @@ fn is_macro_call_at(tokens: List[lexer.Token], idx: Int) -> Bool / {} =
 fn skip_disabled_decl(tokens: List[lexer.Token], start: Int) -> Result[Int, diag.Diag] / {} {
   let mut i = start
   if i < tokens.len && (is_kw(tokens[i], "pub") || is_kw(tokens[i], "internal")) { i = i + 1 }
+  if i < tokens.len && is_kw(tokens[i], "extern") {
+    i = i + 1
+    if i < tokens.len && is_str_tok(tokens[i]) { i = i + 1 }
+    if i < tokens.len && is_sym(tokens[i], "{") {
+      let bclose = find_matching(tokens, i, "{", "}")?
+      return .Ok(skip_sep(tokens, bclose + 1))
+    }
+  }
   if i < tokens.len && is_kw(tokens[i], "opaque") { i = i + 1 }
   if i < tokens.len && is_kw(tokens[i], "unsafe") { i = i + 1 }
   match match_macro_call_toks(tokens, i) {
@@ -441,21 +581,39 @@ fn skip_disabled_decl(tokens: List[lexer.Token], start: Int) -> Result[Int, diag
     return .Ok(skip_sep(tokens, j))
   }
   let mut depth = 0
+  let mut saw_eq = false
   while i < tokens.len && !is_eof(tokens[i]) {
     let t = tokens[i]
     if is_sym(t, "(") || is_sym(t, "[") {
       depth = depth + 1
     } else if is_sym(t, ")") || is_sym(t, "]") {
       if depth > 0 { depth = depth - 1 }
+    } else if depth == 0 && is_sym(t, "=") {
+      saw_eq = true
+      i = skip_nl_idx(tokens, i + 1)
+      continue
     } else if is_sym(t, "{") {
-      let is_eff_row = i > start && is_sym(tokens[i - 1], "/")
+      let is_eff_row = !saw_eq && i > start && is_sym(tokens[i - 1], "/")
       let bclose = find_matching(tokens, i, "{", "}")?
       i = bclose + 1
-      if depth == 0 && !is_eff_row {
+      if depth == 0 && !is_eff_row && !saw_eq {
         return .Ok(skip_sep(tokens, i))
+      }
+      if depth == 0 && saw_eq {
+        let after_nl = skip_nl_idx(tokens, i)
+        if after_nl > i && after_nl < tokens.len && is_kw(tokens[after_nl], "else") {
+          i = after_nl
+        }
       }
       continue
     } else if depth == 0 && is_sep(t) {
+      if saw_eq && is_nl(t) {
+        let after_nl = skip_nl_idx(tokens, i + 1)
+        if after_nl < tokens.len && is_kw(tokens[after_nl], "else") {
+          i = after_nl
+          continue
+        }
+      }
       return .Ok(skip_sep(tokens, i + 1))
     }
     i = i + 1
@@ -568,7 +726,7 @@ fn parse_macro_params(tokens: List[lexer.Token], open_idx: Int, close_idx: Int) 
       }
       let pname = tok_id(tokens[i])
       let pat = tokens[i].at
-      if UNMANGLED_WORDS.contains(pname) {
+      if RESERVED_WORDS.contains(pname) || pname == "_" {
         err = .Some(macro_err("macro parameter name '${pname}' cannot be a keyword", pat))
         break
       }
@@ -596,10 +754,11 @@ fn parse_macro_params(tokens: List[lexer.Token], open_idx: Int, close_idx: Int) 
 }
 
 fn parse_macro_def(tokens: List[lexer.Token], idx: Int, vis: ast.Vis,
-                   owner_id: Int, pkg_key: String, pkg_name: String) -> Result[(MacroDef, Int), diag.Diag] / {} {
+                   owner_id: Int, pkg_key: String, pkg_name: String,
+                   def_mod: String, cfg_env: attrs.CfgEnv) -> Result[(MacroDef, Int), diag.Diag] / {} {
   let name = tok_id(tokens[idx + 1])
   let name_at = tokens[idx + 1].at
-  if UNMANGLED_WORDS.contains(name) {
+  if RESERVED_WORDS.contains(name) || name == "_" {
     return .Err(macro_err("macro name '${name}' cannot be a keyword", name_at))
   }
   let pclose = find_matching(tokens, idx + 2, "(", ")")?
@@ -628,7 +787,7 @@ fn parse_macro_def(tokens: List[lexer.Token], idx: Int, vis: ast.Vis,
     return .Err(macro_err("macro body must be 'quote { ... }'", at))
   }
   validate_template(body, params)?
-  .Ok((MacroDef(vis, name, owner_id, pkg_key, pkg_name, name_at, params, body), skip_sep(tokens, end_idx)))
+  .Ok((MacroDef(vis, name, owner_id, pkg_key, pkg_name, def_mod, cfg_env, name_at, params, body), skip_sep(tokens, end_idx)))
 }
 
 fn find_macro(defs: List[MacroDef], name: String) -> Option[MacroDef] / {} {
@@ -698,12 +857,27 @@ fn lookup_macro_in_env(env: ModuleMacros, path: List[String], call_at: diag.Span
   .Err(macro_err("unknown macro '${full}!'", call_at))
 }
 
+fn hex_digit(n: Int) -> Int / {} = if n < 10 { 48 + n } else { 87 + n }
+
+fn hex_bytes(b: Bytes) -> String / {} {
+  let raw = Bytes.build { out =>
+    let mut i = 0
+    while i < b.len {
+      let v = b[i]
+      out.push_byte(hex_digit((v >> 4) & 15))
+      out.push_byte(hex_digit(v & 15))
+      i = i + 1
+    }
+  }
+  match raw.to_string() { .Ok(s) => s, .Err(_) => "" }
+}
+
 fn fmt_tok_canon(t: lexer.Token) -> String / {} = match t.kind {
   .Id(s) => "I:${s.byte_len()}:${s}",
   .IntLit(n) => "N:${n}",
-  .FloatLit(f) => "F:${f.to_string()}",
+  .FloatLit(f) => "F:${f.to_bits()}",
   .Str(s) => "S:${s.byte_len()}:${s}",
-  .BytesLit(b) => "B:${b.len}",
+  .BytesLit(b) => "B:${b.len}:${hex_bytes(b)}",
   .RuneLit(cp) => "R:${cp}",
   .Sym(s) => "Y:${s}",
   .Newline => "NL",
@@ -720,7 +894,7 @@ fn fmt_tok_canon(t: lexer.Token) -> String / {} = match t.kind {
 pub fn canonical_macros_text(locals: List[MacroDef], dep_digests: List[String]) -> String / {} {
   if locals.len == 0 && dep_digests.len == 0 { return "" }
   let parts = List[String].build { out =>
-    out.push("mac-canon-v1")
+    out.push("mac-canon-v2")
     locals.for_each(d => {
       let vis = match d.md_vis { .Public => "pub", .Internal => "int" }
       let ps = d.md_params.map(p => if p.mp_variadic { "..${p.mp_name}" } else { p.mp_name }).join(",")
@@ -732,11 +906,77 @@ pub fn canonical_macros_text(locals: List[MacroDef], dep_digests: List[String]) 
   parts.join("\n")
 }
 
+fn parse_pkg_ver_from_key(pkg_key: String) -> Option[(String, String)] / {} {
+  let b = pkg_key.bytes()
+  if b.len == 0 { return .None }
+  let mut at1 = -1
+  let mut at2 = -1
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 64 {
+      if at1 < 0 { at1 = i } else { at2 = i; break }
+    }
+    i = i + 1
+  }
+  if at1 <= 0 || at2 <= at1 + 1 { return .None }
+  match (b[0..<at1].to_string(), b[(at1 + 1)..<at2].to_string()) {
+    (.Ok(pn), .Ok(pv)) => .Some((pn, pv)),
+    _ => .None
+  }
+}
+
+fn stem_segments_from_source(source: String) -> List[String] / {} {
+  let b = source.bytes()
+  let mut end = b.len
+  if end >= 5 && b[(end - 5)..<end] == b".keel" { end = end - 5 }
+  let mut last_sep = -1
+  let mut i = 0
+  while i < end {
+    if b[i] == 47 || b[i] == 92 { last_sep = i }
+    i = i + 1
+  }
+  let start = last_sep + 1
+  if start >= end { return [] }
+  match b[start..<end].to_string() {
+    .Ok(stem) if stem != "" => [stem],
+    _ => []
+  }
+}
+
+fn extract_def_mod_symbol(tokens: List[lexer.Token], pkg_key: String) -> String / {} {
+  let (pn, pv) = match parse_pkg_ver_from_key(pkg_key) {
+    .Some(pair) => pair,
+    .None => return ""
+  }
+  let mut i = skip_sep(tokens, 0)
+  if i < tokens.len && is_kw(tokens[i], "package") {
+    i = i + 1
+    if i < tokens.len && is_id(tokens[i]) { i = i + 1 }
+    if i + 1 < tokens.len && is_kw(tokens[i], "version") { i = i + 2 }
+    i = skip_sep(tokens, i)
+  }
+  let mod_path: List[String] = if i < tokens.len && is_kw(tokens[i], "module") {
+    i = i + 1
+    List[String].build { out =>
+      while i < tokens.len && is_id(tokens[i]) {
+        out.push(tok_id(tokens[i]))
+        i = i + 1
+        if i < tokens.len && is_sym(tokens[i], ".") { i = i + 1 } else { break }
+      }
+    }
+  } else if tokens.len > 0 {
+    stem_segments_from_source(tokens[0].at.source)
+  } else { [] }
+  if mod_path.len == 0 { return "" }
+  symbol.symbol_key(pn, pv, mod_path, "")
+}
+
 // Pass 1: collect active macro definitions (evaluating #[cfg(...)]) and drop
 // them from the token stream. Disabled top-level declarations are skipped
 // untouched so dead macro calls inside them do not trigger errors.
 pub fn collect_module_macros(tokens: List[lexer.Token], env: attrs.CfgEnv,
                              owner_id: Int, pkg_key: String, pkg_name: String) -> Result[(List[MacroDef], List[lexer.Token]), diag.Diag] / {} {
+  let def_mod = extract_def_mod_symbol(tokens, pkg_key)
   let header_end = skip_header(tokens)
   let mut err: Option[diag.Diag] = .None
   let mut defs: List[MacroDef] = []
@@ -777,7 +1017,7 @@ pub fn collect_module_macros(tokens: List[lexer.Token], env: attrs.CfgEnv,
               err = .Some(macro_err("#[derive(...)] is not valid on macro declarations", dat))
               break
             }
-            match parse_macro_def(tokens, after_vis, vis, owner_id, pkg_key, pkg_name) {
+            match parse_macro_def(tokens, after_vis, vis, owner_id, pkg_key, pkg_name, def_mod, env) {
               .Err(d) => { err = .Some(d); break },
               .Ok((def, next)) => {
                 match find_macro(defs, def.md_name) {
@@ -884,8 +1124,61 @@ fn split_macro_args_etoks(tokens: List[ETok], open_idx: Int, close_idx: Int) -> 
   }
 }
 
-fn stamp_template_span(orig: diag.Span, mname: String, hyg_id: Int, call_at: diag.Span) -> diag.Span / {} =
-  diag.Span("${call_at.source}@macro:${mname}#${hyg_id}", orig.start, orig.stop, call_at.line, call_at.col)
+fn strip_env_and_free(src: String) -> String / {} {
+  let b = src.bytes()
+  let fb = FREE_TAG.bytes()
+  let end0 = if b.len >= fb.len && b[(b.len - fb.len)..<b.len] == fb { b.len - fb.len } else { b.len }
+  let eb = ENV_MARKER.bytes()
+  let mut cut = end0
+  if end0 >= eb.len {
+    let mut i = end0 - eb.len
+    loop {
+      if b[i..<(i + eb.len)] == eb { cut = i; break }
+      if i == 0 { break }
+      i = i - 1
+    }
+  }
+  if cut == b.len { return src }
+  match b[0..<cut].to_string() { .Ok(s) => s, .Err(_) => src }
+}
+
+fn stamp_template_span(orig: diag.Span, def: MacroDef, hyg_id: Int, call_at: diag.Span) -> diag.Span / {} {
+  let base_src = strip_env_and_free(call_at.source)
+  let env_sfx = if def.md_def_mod == "" { "" } else { "${ENV_MARKER}${def.md_def_mod}" }
+  diag.Span("${base_src}@macro:${def.md_name}#${hyg_id}${env_sfx}", orig.start, orig.stop, call_at.line, call_at.col)
+}
+
+fn mark_free_span(at: diag.Span) -> diag.Span / {} {
+  if is_free_ref(at) { return at }
+  at.copy(source = "${at.source}${FREE_TAG}")
+}
+
+pub fn is_free_ref(at: diag.Span) -> Bool / {} {
+  let b = at.source.bytes()
+  let fb = FREE_TAG.bytes()
+  b.len >= fb.len && b[(b.len - fb.len)..<b.len] == fb
+}
+
+pub fn free_ref_symbol(at: diag.Span, local: String) -> Option[String] / {} {
+  if !is_free_ref(at) { return .None }
+  let b = at.source.bytes()
+  let fb = FREE_TAG.bytes()
+  let end0 = b.len - fb.len
+  let eb = ENV_MARKER.bytes()
+  if end0 < eb.len { return .Some("") }
+  let mut i = end0 - eb.len
+  loop {
+    if b[i..<(i + eb.len)] == eb {
+      let raw_sym = match b[(i + eb.len)..<end0].to_string() { .Ok(s) => s, .Err(_) => return .Some("") }
+      let comps = symbol.symbol_components(raw_sym)
+      if comps.len < 4 { return .Some("") }
+      return .Some(symbol.symbol_key(comps[0], comps[1], comps[2..<(comps.len - 1)], local))
+    }
+    if i == 0 { break }
+    i = i - 1
+  }
+  .Some("")
+}
 
 fn stamp_dup_span(orig: diag.Span, hyg_id: Int, dup_id: Int) -> diag.Span / {} =
   diag.Span("${orig.source}@macro_arg:${hyg_id}#${dup_id}", orig.start, orig.stop, orig.line, orig.col)
@@ -934,7 +1227,7 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
       while i < tmpl.len && no_err(err) {
         let t = tmpl[i]
         if is_embedded && is_eof(t) {
-          buf.push(ETok(lexer.Token(.Eof, stamp_template_span(t.at, def.md_name, hyg_id, call_at)), def.md_owner_id))
+          buf.push(ETok(lexer.Token(.Eof, stamp_template_span(t.at, def, hyg_id, call_at)), def.md_owner_id))
           i = i + 1
           continue
         }
@@ -945,25 +1238,47 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
             let var_count = if args.len > pi { args.len - pi } else { 0 }
             if var_count == 0 {
               let nxt = next_non_nl(tmpl, i + 3)
-              let prev_comma = if buf.len > 0 {
-                let last_idx = buf.len - 1
-                match buf.get(last_idx) {
+              let mut scan = buf.len
+              while scan > 0 {
+                match buf.get(scan - 1) {
+                  .Some(et) if is_nl(et.tok) => scan = scan - 1,
+                  _ => break
+                }
+              }
+              let prev_comma = if scan > 0 {
+                match buf.get(scan - 1) {
                   .Some(prev) => is_sym(prev.tok, ","),
                   .None => false
                 }
               } else { false }
-              let drop_comma = prev_comma &&
+              let drop_prev = prev_comma &&
                 nxt < tmpl.len && (is_sym(tmpl[nxt], "]") || is_sym(tmpl[nxt], ")") || is_sym(tmpl[nxt], ","))
-              if drop_comma { ignore(buf.pop()) }
+              if drop_prev {
+                while buf.len >= scan { ignore(buf.pop()) }
+                i = i + 3
+                continue
+              }
+              let at_delim_start = if scan == 0 {
+                true
+              } else {
+                match buf.get(scan - 1) {
+                  .Some(prev) => is_sym(prev.tok, "(") || is_sym(prev.tok, "[") || is_sym(prev.tok, "{"),
+                  .None => false
+                }
+              }
+              if at_delim_start && nxt < tmpl.len && is_sym(tmpl[nxt], ",") {
+                i = next_non_nl(tmpl, nxt + 1)
+                continue
+              }
             } else {
               let top_delim = if delims.len > 0 {
                 let top_idx = delims.len - 1
                 match delims.get(top_idx) { .Some(d) => d, .None => "" }
               } else { "" }
               let sep_tok: lexer.Token = if top_delim == "(" || top_delim == "[" {
-                lexer.Token(.Sym(","), stamp_template_span(t.at, def.md_name, hyg_id, call_at))
+                lexer.Token(.Sym(","), stamp_template_span(t.at, def, hyg_id, call_at))
               } else {
-                lexer.Token(.Newline, stamp_template_span(t.at, def.md_name, hyg_id, call_at))
+                lexer.Token(.Newline, stamp_template_span(t.at, def, hyg_id, call_at))
               }
               let prev_uses = match uses.get(pi) { .Some(n) => n, .None => 0 }
               let dup = prev_uses > 0
@@ -1029,10 +1344,16 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
             if attr_depth == 1 { attr_depth = 0 }
           }
         }
-        let stamped_at = stamp_template_span(t.at, def.md_name, hyg_id, call_at)
+        let cur_top_delim = if delims.len > 0 {
+          let top_idx = delims.len - 1
+          match delims.get(top_idx) { .Some(d) => d, .None => "" }
+        } else { "" }
+        let stamped_at = stamp_template_span(t.at, def, hyg_id, call_at)
         let keep_raw = attr_depth > 0 || i <= raw_mac_until
         let kind: lexer.TokKind = match t.kind {
-          .Id(name) => if keep_raw { t.kind } else { .Id(tag_id(name, hyg_id)) },
+          .Id(name) =>
+            if keep_raw || preserve_template_word(tmpl, i, cur_top_delim) { t.kind }
+            else { .Id(tag_id(name, hyg_id)) },
           .Template(parts) => {
             let new_parts = List[lexer.StringPart].build { pout =>
               let mut j = 0
@@ -1068,6 +1389,70 @@ fn subst_etoks(st: scoped mut ExpandState, envs: List[ModuleMacros], def: MacroD
   }
 }
 
+fn has_top_level_attr_etoks(tokens: List[ETok]) -> Bool / {} {
+  let mut depth = 0
+  let mut i = 0
+  while i < tokens.len {
+    let t = tokens[i].tok
+    if depth == 0 && is_sym(t, "#") && i + 1 < tokens.len && is_sym(tokens[i + 1].tok, "[") {
+      return true
+    }
+    if is_sym(t, "(") || is_sym(t, "[") || is_sym(t, "{") {
+      depth = depth + 1
+    } else if is_sym(t, ")") || is_sym(t, "]") || is_sym(t, "}") {
+      if depth > 0 { depth = depth - 1 }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn filter_disabled_etoks(tokens: List[ETok], env: attrs.CfgEnv) -> Result[List[ETok], diag.Diag] / {} {
+  if !has_top_level_attr_etoks(tokens) { return .Ok(tokens) }
+  let raw = tokens.map(et => et.tok)
+  let mut err: Option[diag.Diag] = .None
+  let filtered = List[ETok].build { out =>
+    let mut i = 0
+    while i < raw.len && !is_eof(raw[i]) && no_err(err) {
+      while i < raw.len && is_sep(raw[i]) {
+        out.push(tokens[i])
+        i = i + 1
+      }
+      if i >= raw.len || is_eof(raw[i]) { break }
+      let attr_start = i
+      match scan_leading_attrs(raw, i, env) {
+        .Err(d) => { err = .Some(d); break },
+        .Ok((decl_idx, enabled, _, _)) => {
+          if decl_idx >= raw.len || is_eof(raw[decl_idx]) {
+            if enabled {
+              let mut m = attr_start
+              while m < decl_idx && m < tokens.len { out.push(tokens[m]); m = m + 1 }
+            }
+            break
+          }
+          match skip_disabled_decl(raw, decl_idx) {
+            .Err(d) => { err = .Some(d); break },
+            .Ok(next) => {
+              if enabled {
+                let mut m = attr_start
+                while m < next && m < tokens.len { out.push(tokens[m]); m = m + 1 }
+              }
+              i = next
+            }
+          }
+        }
+      }
+    }
+    if tokens.len > 0 && is_eof(raw[raw.len - 1]) {
+      out.push(tokens[tokens.len - 1])
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(filtered)
+  }
+}
+
 fn expand_invocation(st: scoped mut ExpandState, envs: List[ModuleMacros], caller_env_id: Int,
                      path: List[String], call_at: diag.Span, args: List[List[ETok]],
                      depth: Int) -> Result[List[ETok], diag.Diag] / {} {
@@ -1098,7 +1483,7 @@ fn expand_invocation(st: scoped mut ExpandState, envs: List[ModuleMacros], calle
     while k < def.md_params.len { ubuf.push(0); k = k + 1 }
     result = subst_etoks(st, envs, def, args, hyg_id, call_at, def.md_body, depth, false, ubuf)
   })
-  let sub = result?
+  let sub = filter_disabled_etoks(result?, def.md_cfg_env)?
   expand_etoks(st, envs, sub, depth + 1, false)
 }
 
@@ -1188,6 +1573,190 @@ pub fn expand_tokens(tokens: List[lexer.Token], env: attrs.CfgEnv) -> Result[(Li
 
 // ---- AST Hygiene Resolution Pass ----
 
+fn record_untagged(out: scoped mut Map[String, Unit], s: String) -> Unit / {} {
+  if !is_hyg_tagged(s) && s != "" { ignore(out.insert(s, unit)) }
+}
+
+fn collect_untagged_typ(out: scoped mut Map[String, Unit], t: ast.Typ) -> Unit / {} = match t {
+  .TTuple(xs, _) => xs.for_each(x => collect_untagged_typ(out, x)),
+  .TNamed(path, args, _) => {
+    path.for_each(p => record_untagged(out, p))
+    args.for_each(a => collect_untagged_typ(out, a))
+  },
+  .TFn(_, ps, ret, _, _, _) => {
+    ps.for_each(p => collect_untagged_param_typ(out, p))
+    collect_untagged_typ(out, ret)
+  }
+}
+
+fn collect_untagged_param_typ(out: scoped mut Map[String, Unit], pt: ast.ParamTyp) -> Unit / {} = match pt {
+  .PTValue(t) => collect_untagged_typ(out, t),
+  .PTScoped(_, t, _) => collect_untagged_typ(out, t),
+  .PTScopedFn(ps, ret, _, _, _) => {
+    ps.for_each(p => collect_untagged_param_typ(out, p))
+    collect_untagged_typ(out, ret)
+  }
+}
+
+fn collect_untagged_pat(out: scoped mut Map[String, Unit], pat: ast.Pattern) -> Unit / {} = match pat.pat_node {
+  .PatWild => unit,
+  .PatLit(_) => unit,
+  .PatVar(n) => record_untagged(out, n),
+  .PatTuple(ps) => ps.for_each(p => collect_untagged_pat(out, p)),
+  .PatCtor(pfx, tag, ps) => {
+    pfx.for_each(p => record_untagged(out, p))
+    record_untagged(out, tag)
+    ps.for_each(p => collect_untagged_pat(out, p))
+  }
+}
+
+fn collect_untagged_stmts(out: scoped mut Map[String, Unit], stmts: List[ast.Stmt]) -> Unit / {} =
+  stmts.for_each(s => match s {
+    .SLet(_, pat, typ, init, _) => {
+      collect_untagged_pat(out, pat)
+      match typ { .Some(t) => collect_untagged_typ(out, t), .None => unit }
+      collect_untagged_expr(out, init)
+    },
+    .SLocalFn(f) => {
+      record_untagged(out, f.fn_sig.sig_name)
+      f.fn_sig.sig_params.for_each(p => match p {
+        .PVal(n, pt, _) => { record_untagged(out, n); collect_untagged_param_typ(out, pt) },
+        .PUsing(n, req, _) => { record_untagged(out, n); collect_untagged_typ(out, req.req_subject) }
+      })
+      collect_untagged_expr(out, f.fn_body)
+    },
+    .SImport(_) => unit,
+    .SDefer(b, _) => collect_untagged_expr(out, b),
+    .SUse(n, rhs, _) => { record_untagged(out, n); collect_untagged_expr(out, rhs) },
+    .SExpr(e) => collect_untagged_expr(out, e)
+  })
+
+fn collect_untagged_expr(out: scoped mut Map[String, Unit], e: ast.Expr) -> Unit / {} = match e.node {
+  .ELit(_) => unit,
+  .EContinue => unit,
+  .EVar(n) => record_untagged(out, n),
+  .ETuple(xs) => xs.for_each(x => collect_untagged_expr(out, x)),
+  .ETemplate(xs) => xs.for_each(x => collect_untagged_expr(out, x)),
+  .EShow(x) => collect_untagged_expr(out, x),
+  .ETupleProj(x, _) => collect_untagged_expr(out, x),
+  .EList(xs) => xs.for_each(x => collect_untagged_expr(out, x)),
+  .EVariant(pfx, tag, args) => {
+    pfx.for_each(p => record_untagged(out, p))
+    record_untagged(out, tag)
+    match args { .Some(xs) => xs.for_each(x => collect_untagged_expr(out, x)), .None => unit }
+  },
+  .EUnary(_, x) => collect_untagged_expr(out, x),
+  .EBinary(_, a, b) => { collect_untagged_expr(out, a); collect_untagged_expr(out, b) },
+  .EAwait(x) => collect_untagged_expr(out, x),
+  .ETry(x) => collect_untagged_expr(out, x),
+  .EAssign(a, b) => { collect_untagged_expr(out, a); collect_untagged_expr(out, b) },
+  .ECall(c, targs, args) => {
+    collect_untagged_expr(out, c)
+    targs.for_each(t => collect_untagged_typ(out, t))
+    args.for_each(a => match a {
+      .ArgExpr(x) => collect_untagged_expr(out, x),
+      .ArgUsing(n, ts, _) => { record_untagged(out, n); ts.for_each(t => collect_untagged_typ(out, t)) }
+    })
+  },
+  .EIndex(a, b) => { collect_untagged_expr(out, a); collect_untagged_expr(out, b) },
+  .EField(x, n) => { collect_untagged_expr(out, x); record_untagged(out, n) },
+  .ECopy(b, us) => {
+    collect_untagged_expr(out, b)
+    us.for_each(u => { record_untagged(out, u.0); collect_untagged_expr(out, u.1) })
+  },
+  .ETrailing(t, ps, body) => {
+    collect_untagged_expr(out, t)
+    ps.for_each(p => record_untagged(out, p.0))
+    collect_untagged_stmts(out, body)
+  },
+  .ELambda(ps, body) => {
+    ps.for_each(p => record_untagged(out, p.0))
+    collect_untagged_expr(out, body)
+  },
+  .EBlock(stmts) => collect_untagged_stmts(out, stmts),
+  .EUnsafe(x) => collect_untagged_expr(out, x),
+  .ERecover(x) => collect_untagged_expr(out, x),
+  .EIf(c, y, n) => {
+    collect_untagged_expr(out, c)
+    collect_untagged_expr(out, y)
+    match n { .Some(z) => collect_untagged_expr(out, z), .None => unit }
+  },
+  .EWhile(c, b) => { collect_untagged_expr(out, c); collect_untagged_expr(out, b) },
+  .ELoop(x) => collect_untagged_expr(out, x),
+  .EBreak(x) => match x { .Some(z) => collect_untagged_expr(out, z), .None => unit },
+  .EReturn(x) => match x { .Some(z) => collect_untagged_expr(out, z), .None => unit },
+  .EMatch(scrut, arms) => {
+    collect_untagged_expr(out, scrut)
+    arms.for_each(arm => {
+      collect_untagged_pat(out, arm.arm_pat)
+      match arm.arm_guard { .Some(g) => collect_untagged_expr(out, g), .None => unit }
+      collect_untagged_expr(out, arm.arm_body)
+    })
+  }
+}
+
+fn collect_untagged_fn(out: scoped mut Map[String, Unit], f: ast.FnDecl) -> Unit / {} {
+  record_untagged(out, f.fn_sig.sig_name)
+  f.fn_sig.sig_tparams.for_each(tp => record_untagged(out, tp.tp_name))
+  f.fn_sig.sig_params.for_each(p => match p {
+    .PVal(n, pt, _) => { record_untagged(out, n); collect_untagged_param_typ(out, pt) },
+    .PUsing(n, req, _) => { record_untagged(out, n); collect_untagged_typ(out, req.req_subject) }
+  })
+  match f.fn_sig.sig_ret { .Some(t) => collect_untagged_typ(out, t), .None => unit }
+  collect_untagged_expr(out, f.fn_body)
+}
+
+fn collect_untagged_decl(out: scoped mut Map[String, Unit], d: ast.Decl) -> Unit / {} = match d {
+  .DFn(f) => collect_untagged_fn(out, f),
+  .DExtern(sig, _, _) => record_untagged(out, sig.sig_name),
+  .DConst(_, n, _, typ, init, _) => {
+    record_untagged(out, n)
+    match typ { .Some(t) => collect_untagged_typ(out, t), .None => unit }
+    collect_untagged_expr(out, init)
+  },
+  .DRecord(_, _, n, _, tps, fs, _, ms, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+    fs.for_each(f => { record_untagged(out, f.f_name); collect_untagged_typ(out, f.f_typ) })
+    ms.for_each(m => collect_untagged_fn(out, m))
+  },
+  .DClass(_, _, n, _, tps, fs, _, ms, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+    fs.for_each(f => { record_untagged(out, f.f_name); collect_untagged_typ(out, f.f_typ) })
+    ms.for_each(m => collect_untagged_fn(out, m))
+  },
+  .DEnum(_, _, n, _, tps, _, cases, ms, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+    cases.for_each(c => {
+      record_untagged(out, c.ec_name)
+      c.ec_fields.for_each(f => { record_untagged(out, f.f_name); collect_untagged_typ(out, f.f_typ) })
+    })
+    ms.for_each(m => collect_untagged_fn(out, m))
+  },
+  .DInterface(_, n, _, tps, _, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+  },
+  .DWitness(_, n, _, tps, _, target, _, ms, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+    collect_untagged_typ(out, target)
+    ms.for_each(m => collect_untagged_fn(out, m))
+  },
+  .DExtension(_, n, _, tps, target, ms, _) => {
+    record_untagged(out, n)
+    tps.for_each(tp => record_untagged(out, tp.tp_name))
+    collect_untagged_typ(out, target)
+    ms.for_each(m => collect_untagged_fn(out, m))
+  },
+  .DConstraint(_, n, _, param, _, _, _) => {
+    record_untagged(out, n)
+    record_untagged(out, param)
+  }
+}
+
 fn lookup_scope(st: scoped mut HygState, name: String) -> Option[String] / {} {
   let mut i = st.scope.len
   while i > 0 {
@@ -1197,12 +1766,25 @@ fn lookup_scope(st: scoped mut HygState, name: String) -> Option[String] / {} {
   .None
 }
 
+fn bind_fixed(st: scoped mut HygState, raw: String, target: String) -> Unit / {} {
+  if !is_hyg_tagged(raw) { return unit }
+  st.scope = List[(String, String)].build { out =>
+    let mut i = 0
+    while i < st.scope.len { out.push(st.scope[i]); i = i + 1 }
+    out.push((raw, target))
+  }
+}
+
 fn bind_name(st: scoped mut HygState, raw: String) -> String / {} {
   if !is_hyg_tagged(raw) { return raw }
   let (mark, base) = hyg_parts(raw)
-  let id = st.next_bind
+  let mut id = st.next_bind
+  let mut fresh = "__mac_${mark}_${id}_${base}"
+  while st.used.contains(fresh) {
+    id = id + 1
+    fresh = "__mac_${mark}_${id}_${base}"
+  }
   st.next_bind = id + 1
-  let fresh = "__mac_${mark}_${id}_${base}"
   st.scope = List[(String, String)].build { out =>
     let mut i = 0
     while i < st.scope.len { out.push(st.scope[i]); i = i + 1 }
@@ -1219,11 +1801,21 @@ fn pop_scope(st: scoped mut HygState, saved_len: Int) -> Unit / {} {
   }
 }
 
-fn resolve_var(st: scoped mut HygState, raw: String) -> String / {} {
+fn resolve_var_with_span(st: scoped mut HygState, raw: String, at: diag.Span) -> (String, diag.Span) / {} {
   match lookup_scope(st, raw) {
-    .Some(renamed) => renamed,
-    .None => strip_hyg(raw)
+    .Some(renamed) => (renamed, at),
+    .None => {
+      if !is_hyg_tagged(raw) { return (raw, at) }
+      let clean = strip_hyg(raw)
+      if clean == "self" && st.in_self_method { return (clean, at) }
+      (clean, mark_free_span(at))
+    }
   }
+}
+
+fn resolve_var(st: scoped mut HygState, raw: String) -> String / {} = match lookup_scope(st, raw) {
+  .Some(renamed) => renamed,
+  .None => strip_hyg(raw)
 }
 
 fn strip_list(xs: List[String]) -> List[String] / {} = xs.map(strip_hyg)
@@ -1232,55 +1824,87 @@ fn resolve_effects(effs: Option[List[ast.EffectTag]]) -> Option[List[ast.EffectT
   .None => .None,
   .Some(tags) => {
     let mapped: List[ast.EffectTag] = tags.map(tag => match tag {
-      .EffVar(n) => ast.EffectTag.EffVar(strip_hyg(n)),
+      .EffVar(n) => match strip_hyg(n) {
+        "IO" => ast.EffectTag.EffIo,
+        "Async" => ast.EffectTag.EffAsync,
+        "Mut" => ast.EffectTag.EffMut,
+        clean => ast.EffectTag.EffVar(clean)
+      },
       _ => tag
     })
-    .Some(mapped)
+    .Some(ast.normalize_effects(mapped))
   }
 }
 
 fn resolve_eff_spans(spans: List[(String, diag.Span)]) -> List[(String, diag.Span)] / {} =
-  spans.map(p => (strip_hyg(p.0), p.1))
+  List[(String, diag.Span)].build { out =>
+    spans.for_each(p => {
+      let clean = strip_hyg(p.0)
+      if clean != "IO" && clean != "Async" && clean != "Mut" {
+        out.push((clean, p.1))
+      }
+    })
+  }
 
-fn resolve_param_typ(pt: ast.ParamTyp) -> ast.ParamTyp / {} = match pt {
-  .PTValue(t) => .PTValue(resolve_typ(t)),
-  .PTScoped(m, t, at) => .PTScoped(m, resolve_typ(t), at),
+fn resolve_param_typ(st: scoped mut HygState, pt: ast.ParamTyp) -> ast.ParamTyp / {} = match pt {
+  .PTValue(t) => .PTValue(resolve_typ(st, t)),
+  .PTScoped(m, t, at) => .PTScoped(m, resolve_typ(st, t), at),
   .PTScopedFn(ps, ret, effs, esp, at) =>
-    .PTScopedFn(ps.map(resolve_param_typ), resolve_typ(ret), resolve_effects(effs), resolve_eff_spans(esp), at)
+    .PTScopedFn(ps.map(p => resolve_param_typ(st, p)), resolve_typ(st, ret), resolve_effects(effs), resolve_eff_spans(esp), at)
 }
 
-fn resolve_typ(t: ast.Typ) -> ast.Typ / {} = match t {
-  .TTuple(xs, at) => .TTuple(xs.map(resolve_typ), at),
-  .TNamed(path, args, at) => .TNamed(strip_list(path), args.map(resolve_typ), at),
+fn resolve_typ(st: scoped mut HygState, t: ast.Typ) -> ast.Typ / {} = match t {
+  .TTuple(xs, at) => .TTuple(xs.map(x => resolve_typ(st, x)), at),
+  .TNamed(path, args, at) => {
+    let next_at = if path.len > 0 && is_hyg_tagged(path[0]) {
+      match lookup_scope(st, path[0]) { .Some(_) => at, .None => mark_free_span(at) }
+    } else { at }
+    .TNamed(strip_list(path), args.map(a => resolve_typ(st, a)), next_at)
+  },
   .TFn(s, ps, ret, effs, esp, at) =>
-    .TFn(s, ps.map(resolve_param_typ), resolve_typ(ret), resolve_effects(effs), resolve_eff_spans(esp), at)
+    .TFn(s, ps.map(p => resolve_param_typ(st, p)), resolve_typ(st, ret), resolve_effects(effs), resolve_eff_spans(esp), at)
 }
 
-fn resolve_iface_ref(ir: ast.IfaceRef) -> ast.IfaceRef / {} =
-  ir.copy(ir_path = strip_list(ir.ir_path), ir_args = ir.ir_args.map(resolve_typ))
+fn resolve_iface_ref(st: scoped mut HygState, ir: ast.IfaceRef) -> ast.IfaceRef / {} {
+  let next_at = if ir.ir_path.len > 0 && is_hyg_tagged(ir.ir_path[0]) {
+    match lookup_scope(st, ir.ir_path[0]) { .Some(_) => ir.ir_at, .None => mark_free_span(ir.ir_at) }
+  } else { ir.ir_at }
+  ir.copy(ir_path = strip_list(ir.ir_path), ir_args = ir.ir_args.map(a => resolve_typ(st, a)), ir_at = next_at)
+}
 
-fn resolve_req(req: ast.Requirement) -> ast.Requirement / {} =
-  req.copy(req_iface = resolve_iface_ref(req.req_iface), req_subject = resolve_typ(req.req_subject))
+fn resolve_req(st: scoped mut HygState, req: ast.Requirement) -> ast.Requirement / {} =
+  req.copy(req_iface = resolve_iface_ref(st, req.req_iface), req_subject = resolve_typ(st, req.req_subject))
 
-fn resolve_where(ws: List[ast.WhereItem]) -> List[ast.WhereItem] / {} =
-  ws.map(w => w.copy(w_name = strip_hyg(w.w_name), w_req = resolve_req(w.w_req)))
+fn resolve_where(st: scoped mut HygState, ws: List[ast.WhereItem]) -> List[ast.WhereItem] / {} =
+  ws.map(w => w.copy(w_name = strip_hyg(w.w_name), w_req = resolve_req(st, w.w_req)))
 
-fn resolve_tparams(tps: List[ast.TypeParam]) -> List[ast.TypeParam] / {} =
-  tps.map(tp => tp.copy(tp_name = strip_hyg(tp.tp_name)))
+fn bind_tparams_in_scope(st: scoped mut HygState, tps: List[ast.TypeParam]) -> List[ast.TypeParam] / {} =
+  tps.map(tp => {
+    let clean = strip_hyg(tp.tp_name)
+    bind_fixed(st, tp.tp_name, clean)
+    tp.copy(tp_name = clean)
+  })
 
-fn resolve_fields(fs: List[ast.FieldDecl]) -> List[ast.FieldDecl] / {} =
-  fs.map(f => f.copy(f_name = strip_hyg(f.f_name), f_typ = resolve_typ(f.f_typ)))
+fn resolve_fields(st: scoped mut HygState, fs: List[ast.FieldDecl]) -> List[ast.FieldDecl] / {} =
+  fs.map(f => f.copy(f_name = strip_hyg(f.f_name), f_typ = resolve_typ(st, f.f_typ)))
 
 fn resolve_pat(st: scoped mut HygState, pat: ast.Pattern) -> ast.Pattern / {} {
+  let mut next_at = pat.pat_at
   let node: ast.PatternNode = match pat.pat_node {
     .PatWild => .PatWild,
     .PatVar(name) => .PatVar(bind_name(st, name)),
     .PatTuple(items) => .PatTuple(items.map(p => resolve_pat(st, p))),
     .PatLit(lit) => .PatLit(lit),
-    .PatCtor(prefix, tag, args) =>
+    .PatCtor(prefix, tag, args) => {
+      if prefix.len > 0 && is_hyg_tagged(prefix[0]) {
+        match lookup_scope(st, prefix[0]) { .Some(_) => unit, .None => next_at = mark_free_span(next_at) }
+      } else if prefix.len == 0 && is_hyg_tagged(tag) {
+        match lookup_scope(st, tag) { .Some(_) => unit, .None => next_at = mark_free_span(next_at) }
+      }
       .PatCtor(strip_list(prefix), strip_hyg(tag), args.map(p => resolve_pat(st, p)))
+    }
   }
-  ast.Pattern(node, pat.pat_at)
+  ast.Pattern(node, next_at)
 }
 
 fn resolve_opt_expr(st: scoped mut HygState, e: Option[ast.Expr]) -> Option[ast.Expr] / {} = match e {
@@ -1289,15 +1913,23 @@ fn resolve_opt_expr(st: scoped mut HygState, e: Option[ast.Expr]) -> Option[ast.
 }
 
 fn resolve_expr(st: scoped mut HygState, e: ast.Expr) -> ast.Expr / {} {
+  let mut next_at = e.at
   let node: ast.ExprNode = match e.node {
     .ELit(_) => e.node,
-    .EVar(name) => .EVar(resolve_var(st, name)),
+    .EVar(name) => {
+      let (resolved, vat) = resolve_var_with_span(st, name, e.at)
+      next_at = vat
+      .EVar(resolved)
+    },
     .ETuple(xs) => .ETuple(xs.map(x => resolve_expr(st, x))),
     .ETemplate(xs) => .ETemplate(xs.map(x => resolve_expr(st, x))),
     .EShow(x) => .EShow(resolve_expr(st, x)),
     .ETupleProj(x, i) => .ETupleProj(resolve_expr(st, x), i),
     .EList(xs) => .EList(xs.map(x => resolve_expr(st, x))),
     .EVariant(prefix, tag, args) => {
+      if prefix.len > 0 && is_hyg_tagged(prefix[0]) {
+        match lookup_scope(st, prefix[0]) { .Some(_) => unit, .None => next_at = mark_free_span(next_at) }
+      }
       let next_args: Option[List[ast.Expr]] = match args {
         .None => .None,
         .Some(xs) => .Some(xs.map(x => resolve_expr(st, x)))
@@ -1311,10 +1943,13 @@ fn resolve_expr(st: scoped mut HygState, e: ast.Expr) -> ast.Expr / {} {
     .EAssign(a, b) => .EAssign(resolve_expr(st, a), resolve_expr(st, b)),
     .ECall(callee, targs, args) => {
       let next_callee = resolve_expr(st, callee)
-      let next_targs = targs.map(resolve_typ)
+      let next_targs = targs.map(t => resolve_typ(st, t))
       let next_args: List[ast.Arg] = args.map(a => match a {
         .ArgExpr(x) => ast.Arg.ArgExpr(resolve_expr(st, x)),
-        .ArgUsing(n, ts, at) => ast.Arg.ArgUsing(resolve_var(st, n), ts.map(resolve_typ), at)
+        .ArgUsing(n, ts, at) => {
+          let (rn, uat) = resolve_var_with_span(st, n, at)
+          ast.Arg.ArgUsing(rn, ts.map(t => resolve_typ(st, t)), uat)
+        }
       })
       .ECall(next_callee, next_targs, next_args)
     },
@@ -1367,21 +2002,25 @@ fn resolve_expr(st: scoped mut HygState, e: ast.Expr) -> ast.Expr / {} {
       .EMatch(next_scrut, next_arms)
     }
   }
-  ast.Expr(node, e.at)
+  ast.Expr(node, next_at)
 }
 
-fn resolve_fn_sig_only(sig: ast.FnSig) -> ast.FnSig / {} {
+fn resolve_fn_sig_only(st: scoped mut HygState, sig: ast.FnSig) -> ast.FnSig / {} {
+  let saved = st.scope.len
+  let next_tps = bind_tparams_in_scope(st, sig.sig_tparams)
   let next_params: List[ast.Param] = sig.sig_params.map(p => match p {
-    .PVal(n, pt, at) => ast.Param.PVal(strip_hyg(n), resolve_param_typ(pt), at),
-    .PUsing(n, req, at) => ast.Param.PUsing(strip_hyg(n), resolve_req(req), at)
+    .PVal(n, pt, at) => ast.Param.PVal(strip_hyg(n), resolve_param_typ(st, pt), at),
+    .PUsing(n, req, at) => ast.Param.PUsing(strip_hyg(n), resolve_req(st, req), at)
   })
-  let next_ret: Option[ast.Typ] = match sig.sig_ret { .None => .None, .Some(t) => .Some(resolve_typ(t)) }
+  let next_ret: Option[ast.Typ] = match sig.sig_ret { .None => .None, .Some(t) => .Some(resolve_typ(st, t)) }
+  let next_wh = resolve_where(st, sig.sig_where)
+  pop_scope(st, saved)
   sig.copy(
     sig_name = strip_hyg(sig.sig_name),
-    sig_tparams = resolve_tparams(sig.sig_tparams),
+    sig_tparams = next_tps,
     sig_params = next_params,
     sig_ret = next_ret,
-    sig_where = resolve_where(sig.sig_where),
+    sig_where = next_wh,
     sig_effects = resolve_effects(sig.sig_effects),
     sig_effect_spans = resolve_eff_spans(sig.sig_effect_spans)
   )
@@ -1391,21 +2030,26 @@ fn resolve_fn(st: scoped mut HygState, decl: ast.FnDecl, bind_fn_name: Bool) -> 
   let sig = decl.fn_sig
   let next_name = if bind_fn_name { resolve_var(st, sig.sig_name) } else { strip_hyg(sig.sig_name) }
   let saved = st.scope.len
+  let prev_self = st.in_self_method
+  if sig.sig_has_self { st.in_self_method = true }
+  let next_tps = bind_tparams_in_scope(st, sig.sig_tparams)
   let next_params: List[ast.Param] = sig.sig_params.map(p => match p {
-    .PVal(n, pt, at) => ast.Param.PVal(bind_name(st, n), resolve_param_typ(pt), at),
-    .PUsing(n, req, at) => ast.Param.PUsing(bind_name(st, n), resolve_req(req), at)
+    .PVal(n, pt, at) => ast.Param.PVal(bind_name(st, n), resolve_param_typ(st, pt), at),
+    .PUsing(n, req, at) => ast.Param.PUsing(bind_name(st, n), resolve_req(st, req), at)
   })
-  let next_ret: Option[ast.Typ] = match sig.sig_ret { .None => .None, .Some(t) => .Some(resolve_typ(t)) }
+  let next_ret: Option[ast.Typ] = match sig.sig_ret { .None => .None, .Some(t) => .Some(resolve_typ(st, t)) }
+  let next_wh = sig.sig_where.map(w => w.copy(w_name = bind_name(st, w.w_name), w_req = resolve_req(st, w.w_req)))
   let next_sig = sig.copy(
     sig_name = next_name,
-    sig_tparams = resolve_tparams(sig.sig_tparams),
+    sig_tparams = next_tps,
     sig_params = next_params,
     sig_ret = next_ret,
-    sig_where = resolve_where(sig.sig_where),
+    sig_where = next_wh,
     sig_effects = resolve_effects(sig.sig_effects),
     sig_effect_spans = resolve_eff_spans(sig.sig_effect_spans)
   )
   let next_body = resolve_expr(st, decl.fn_body)
+  st.in_self_method = prev_self
   pop_scope(st, saved)
   decl.copy(fn_sig = next_sig, fn_body = next_body)
 }
@@ -1425,7 +2069,7 @@ fn resolve_stmts(st: scoped mut HygState, stmts: List[ast.Stmt]) -> List[ast.Stm
     while k < stmts.len {
       let s: ast.Stmt = match stmts[k] {
         .SLet(mutable, pat, typ, init, at) => {
-          let next_typ: Option[ast.Typ] = match typ { .None => .None, .Some(t) => .Some(resolve_typ(t)) }
+          let next_typ: Option[ast.Typ] = match typ { .None => .None, .Some(t) => .Some(resolve_typ(st, t)) }
           let next_init = resolve_expr(st, init)
           let next_pat = resolve_pat(st, pat)
           .SLet(mutable, next_pat, next_typ, next_init, at)
@@ -1448,45 +2092,86 @@ fn resolve_stmts(st: scoped mut HygState, stmts: List[ast.Stmt]) -> List[ast.Stm
 
 fn resolve_decl(st: scoped mut HygState, d: ast.Decl) -> ast.Decl / {} = match d {
   .DFn(f) => .DFn(resolve_fn(st, f, false)),
-  .DExtern(sig, abi, at) => .DExtern(resolve_fn_sig_only(sig), abi, at),
+  .DExtern(sig, abi, at) => .DExtern(resolve_fn_sig_only(st, sig), abi, at),
   .DConst(v, n, nat, typ, init, at) => {
-    let ntyp: Option[ast.Typ] = match typ { .None => .None, .Some(t) => .Some(resolve_typ(t)) }
+    let ntyp: Option[ast.Typ] = match typ { .None => .None, .Some(t) => .Some(resolve_typ(st, t)) }
     .DConst(v, strip_hyg(n), nat, ntyp, resolve_expr(st, init), at)
   },
-  .DRecord(v, op, n, nat, tps, fs, cs, ms, at) =>
-    .DRecord(v, op, strip_hyg(n), nat, resolve_tparams(tps), resolve_fields(fs),
-             cs.map(resolve_iface_ref), ms.map(m => resolve_fn(st, m, false)), at),
-  .DClass(v, op, n, nat, tps, fs, cs, ms, at) =>
-    .DClass(v, op, strip_hyg(n), nat, resolve_tparams(tps), resolve_fields(fs),
-            cs.map(resolve_iface_ref), ms.map(m => resolve_fn(st, m, false)), at),
-  .DEnum(v, op, n, nat, tps, cs, cases, ms, at) => {
-    let ncases = cases.map(c => c.copy(ec_name = strip_hyg(c.ec_name), ec_fields = resolve_fields(c.ec_fields)))
-    .DEnum(v, op, strip_hyg(n), nat, resolve_tparams(tps), cs.map(resolve_iface_ref),
-           ncases, ms.map(m => resolve_fn(st, m, false)), at)
+  .DRecord(v, op, n, nat, tps, fs, cs, ms, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let nfs = resolve_fields(st, fs)
+    let ncs = cs.map(c => resolve_iface_ref(st, c))
+    let nms = ms.map(m => resolve_fn(st, m, false))
+    pop_scope(st, saved)
+    .DRecord(v, op, strip_hyg(n), nat, ntps, nfs, ncs, nms, at)
   },
-  .DInterface(v, n, nat, tps, sigs, at) =>
-    .DInterface(v, strip_hyg(n), nat, resolve_tparams(tps), sigs.map(resolve_fn_sig_only), at),
-  .DWitness(v, n, nat, tps, iface, target, wh, ms, at) =>
-    .DWitness(v, strip_hyg(n), nat, resolve_tparams(tps), resolve_iface_ref(iface),
-              resolve_typ(target), resolve_where(wh), ms.map(m => resolve_fn(st, m, false)), at),
-  .DExtension(v, n, nat, tps, target, ms, at) =>
-    .DExtension(v, strip_hyg(n), nat, resolve_tparams(tps), resolve_typ(target),
-                ms.map(m => resolve_fn(st, m, false)), at),
-  .DConstraint(v, n, nat, param, pat, reqs, at) =>
-    .DConstraint(v, strip_hyg(n), nat, strip_hyg(param), pat, reqs.map(resolve_req), at)
+  .DClass(v, op, n, nat, tps, fs, cs, ms, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let nfs = resolve_fields(st, fs)
+    let ncs = cs.map(c => resolve_iface_ref(st, c))
+    let nms = ms.map(m => resolve_fn(st, m, false))
+    pop_scope(st, saved)
+    .DClass(v, op, strip_hyg(n), nat, ntps, nfs, ncs, nms, at)
+  },
+  .DEnum(v, op, n, nat, tps, cs, cases, ms, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let ncs = cs.map(c => resolve_iface_ref(st, c))
+    let ncases = cases.map(c => c.copy(ec_name = strip_hyg(c.ec_name), ec_fields = resolve_fields(st, c.ec_fields)))
+    let nms = ms.map(m => resolve_fn(st, m, false))
+    pop_scope(st, saved)
+    .DEnum(v, op, strip_hyg(n), nat, ntps, ncs, ncases, nms, at)
+  },
+  .DInterface(v, n, nat, tps, sigs, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let nsigs = sigs.map(s => resolve_fn_sig_only(st, s))
+    pop_scope(st, saved)
+    .DInterface(v, strip_hyg(n), nat, ntps, nsigs, at)
+  },
+  .DWitness(v, n, nat, tps, iface, target, wh, ms, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let niface = resolve_iface_ref(st, iface)
+    let ntarget = resolve_typ(st, target)
+    let nwh = wh.map(w => w.copy(w_name = bind_name(st, w.w_name), w_req = resolve_req(st, w.w_req)))
+    let nms = ms.map(m => resolve_fn(st, m, false))
+    pop_scope(st, saved)
+    .DWitness(v, strip_hyg(n), nat, ntps, niface, ntarget, nwh, nms, at)
+  },
+  .DExtension(v, n, nat, tps, target, ms, at) => {
+    let saved = st.scope.len
+    let ntps = bind_tparams_in_scope(st, tps)
+    let ntarget = resolve_typ(st, target)
+    let nms = ms.map(m => resolve_fn(st, m, false))
+    pop_scope(st, saved)
+    .DExtension(v, strip_hyg(n), nat, ntps, ntarget, nms, at)
+  },
+  .DConstraint(v, n, nat, param, pat, reqs, at) => {
+    let saved = st.scope.len
+    let cparam = strip_hyg(param)
+    bind_fixed(st, param, cparam)
+    let nreqs = reqs.map(r => resolve_req(st, r))
+    pop_scope(st, saved)
+    .DConstraint(v, strip_hyg(n), nat, cparam, pat, nreqs, at)
+  }
 }
 
 pub fn resolve_hygiene_decl(d: ast.Decl) -> ast.Decl / {} {
+  let used = Map[String, Unit].build { out => collect_untagged_decl(out, d) }
   let mut result = d
-  ignore(HygState.build(HygState(1, [])) { st =>
+  ignore(HygState.build(HygState(1, [], used, false)) { st =>
     result = resolve_decl(st, d)
   })
   result
 }
 
 pub fn resolve_hygiene(file: ast.File) -> ast.File / {} {
+  let used = Map[String, Unit].build { out => file.f_decls.for_each(d => collect_untagged_decl(out, d)) }
   let mut result = file
-  ignore(HygState.build(HygState(1, [])) { st =>
+  ignore(HygState.build(HygState(1, [], used, false)) { st =>
     let decls = file.f_decls.map(d => resolve_decl(st, d))
     result = file.copy(f_decls = decls)
   })

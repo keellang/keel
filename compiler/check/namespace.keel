@@ -5,6 +5,7 @@ import module support.diag
 import module support.ordered_map
 import module support.symbol
 import module syntax.ast
+import module syntax.macros
 import module check.types
 
 pub record ImportedView(
@@ -169,8 +170,39 @@ pub fn resolve_ext_import(cat: types.Catalog, qual_env: Map[String, ImportedView
   .Ok((key, member, hidden))
 }
 
+fn view_matches_sym(view: ImportedView, sym: String, name: String) -> Bool / {} =
+  symbol.symbol_key(view.iv_pkg_name, view.iv_pkg_version, view.iv_mod_path, name) == sym
+
+fn find_private_in_view(view: ImportedView, sym: String, name: String) -> Bool / {} {
+  if view_matches_sym(view, sym, name) && !view.iv_same_pkg && view.iv_private.contains(name) {
+    return true
+  }
+  let subs = view.iv_submodules.entries()
+  let mut i = 0
+  while i < subs.len {
+    if find_private_in_view(subs[i].1, sym, name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn is_private_in_def_mod(qual_env: Map[String, ImportedView], at: diag.Span, name: String) -> Bool / {} {
+  let sym = match macros.free_ref_symbol(at, name) {
+    .Some(s) if s != "" => s,
+    _ => return false
+  }
+  let roots = qual_env.entries()
+  let mut i = 0
+  while i < roots.len {
+    if find_private_in_view(roots[i].1, sym, name) { return true }
+    i = i + 1
+  }
+  false
+}
+
 // Module qualifiers are resolved before selecting the type or interface namespace.
-fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView], path: List[String],
+fn resolve_named(locals: Map[String, String], has_global: scoped fn(String) -> Bool / {},
+                 qual_env: Map[String, ImportedView], path: List[String],
                  at: diag.Span, kind: String, members: scoped fn(ImportedView) -> Map[String, String] / {}) -> Result[String, diag.Diag] / {} {
   let whole = path.join(".")
   let unknown = diag.Diag("E_TYPE", "unknown qualified ${kind} ${whole}", [(kind, at)])
@@ -179,6 +211,15 @@ fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView
     .Some(pair) => pair
   }
   if prefix.len == 0 {
+    match macros.free_ref_symbol(at, name) {
+      .Some(sym) if sym != "" => {
+        if has_global(sym) { return .Ok(sym) }
+        if is_private_in_def_mod(qual_env, at, name) {
+          return .Err(diag.Diag("E_PRIVATE", "${kind} '${name}' is internal", [(kind, at)]))
+        }
+      },
+      _ => unit
+    }
     return match locals.get(name) {
       .Some(key) => .Ok(key),
       .None => .Err(diag.Diag("E_TYPE", "unknown ${kind} ${name}", [(kind, at)]))
@@ -199,11 +240,11 @@ fn resolve_named(locals: Map[String, String], qual_env: Map[String, ImportedView
 
 pub fn resolve_nominal_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
                                 path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
-  resolve_named(cat.cat_local_nominals, qual_env, path, at, "type", view => view.iv_nominals)
+  resolve_named(cat.cat_local_nominals, k => cat.cat_nominals.contains(k), qual_env, path, at, "type", view => view.iv_nominals)
 
 pub fn resolve_iface_in_scope(cat: types.Catalog, qual_env: Map[String, ImportedView],
                               path: List[String], at: diag.Span) -> Result[String, diag.Diag] / {} =
-  resolve_named(cat.cat_local_ifaces, qual_env, path, at, "interface", view => view.iv_ifaces)
+  resolve_named(cat.cat_local_ifaces, k => cat.cat_ifaces.contains(k), qual_env, path, at, "interface", view => view.iv_ifaces)
 
 pub fn subst_constraint(cd: types.ConstraintDecl, subj: types.Ty) -> List[types.Req] / {} {
   let tsub = Map[String, types.Ty].build { out => ignore(out.insert(cd.cd_param, subj)) }
@@ -217,7 +258,12 @@ pub fn expand_constraint_in_scope(cat: types.Catalog, qual_env: Map[String, Impo
     .None => return .Ok(.None),
     .Some(pair) => pair
   }
-  let key = if prefix.len == 0 { cat.cat_local_constraints.get(name) } else {
+  let key = if prefix.len == 0 {
+    match macros.free_ref_symbol(at, name) {
+      .Some(sym) if sym != "" && cat.cat_constraints.contains(sym) => .Some(sym),
+      _ => cat.cat_local_constraints.get(name)
+    }
+  } else {
     match resolve_view(qual_env, prefix) {
       .None => return .Ok(.None),
       .Some(view) => {
@@ -264,6 +310,15 @@ pub fn resolve_witness_key(cat: types.Catalog, qual_env: Map[String, ImportedVie
     .Some(pair) => pair
   }
   if prefix.len == 0 {
+    match macros.free_ref_symbol(at, name) {
+      .Some(sym) if sym != "" => {
+        if cat.cat_witnesses.contains(sym) { return .Ok(sym) }
+        if is_private_in_def_mod(qual_env, at, name) {
+          return .Err(diag.Diag("E_PRIVATE", "witness '${wname}' is internal", [("witness", at)]))
+        }
+      },
+      _ => unit
+    }
     return match cat.cat_local_witnesses.get(name) {
       .Some(key) => .Ok(key),
       .None => .Err(unknown)
@@ -292,7 +347,13 @@ pub fn pattern_prefix_matches(cat: types.Catalog, qual_env: Map[String, Imported
       .Some(pair) => pair
     }
   }
-  if prefix.len == 0 { return .Ok(cat.cat_local_nominals.get(ename) == .Some(name)) }
+  if prefix.len == 0 {
+    match macros.free_ref_symbol(at, ename) {
+      .Some(sym) if sym != "" && cat.cat_nominals.contains(sym) => return .Ok(sym == name),
+      _ => unit
+    }
+    return .Ok(cat.cat_local_nominals.get(ename) == .Some(name))
+  }
   match resolve_view(qual_env, prefix) {
     .None => .Ok(false),
     .Some(view) => match view.iv_nominals.get(ename) {
@@ -316,6 +377,10 @@ pub fn variant_candidate_keys(cat: types.Catalog, qual_env: Map[String, Imported
     }
   },
   .Some((qual, name)) => if qual.len == 0 {
+    match macros.free_ref_symbol(at, name) {
+      .Some(sym) if sym != "" && cat.cat_nominals.contains(sym) => return .Ok([sym]),
+      _ => unit
+    }
     match cat.cat_local_nominals.get(name) { .None => .Ok([]), .Some(key) => .Ok([key]) }
   } else {
     match resolve_view(qual_env, qual) {

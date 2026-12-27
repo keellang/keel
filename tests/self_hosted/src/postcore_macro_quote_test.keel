@@ -1,11 +1,16 @@
 package keel_self_hosted_tests version "1.0.0"
 module postcore_macro_quote_test
 
+import package keel_compiler module check.checker
+import package keel_compiler module ir.ir_source
 import package keel_compiler module pkg.mod_graph as mg
 import package keel_compiler module syntax.attrs
 import package keel_compiler module syntax.dump
+import package keel_compiler module syntax.lexer
 import package keel_compiler module syntax.macros
 import package keel_compiler module syntax.parser
+import package keel_compiler module wasm.wasm_compile as wc
+import package keel_compiler module wasm.wasm_runtime as wr
 
 class MacCounter(mut count: Int) {
   fn bump(self) -> Int / Mut {
@@ -168,6 +173,62 @@ fn quote(s: String) -> String / {} = "q:${s}"
 fn call_forward(x: Int) -> Int / {} = forward_triple!(x)
 
 macro forward_triple(x) = quote { (($x) * 3) }
+
+// Regression fixtures for #8, #9, #10, #11, #12, #13
+macro hyg_ctx_any(x) = quote { { let any = 7; $x } }
+macro hyg_ctx_words(x) = quote {
+  {
+    let for = 1
+    let in = 2
+    let scoped = 3
+    let copy = 4
+    let opaque = 5
+    let Data = 6
+    let Sendable = 7
+    let Effect = 8
+    let extern = 9
+    ignore(for + in + scoped + copy + opaque + Data + Sendable + Effect + extern)
+    $x
+  }
+}
+macro quote_comp_and_copy(pt, xs) = quote {
+  ([y * 2 for y in $xs].len + ($pt).copy(x = 100).x)
+}
+
+fn def_site_helper() -> Int / {} = 100
+const DEF_SITE_CONST: Int = 23
+record DefSiteRec(v: Int)
+
+macro call_def_site() = quote {
+  def_site_helper() + DEF_SITE_CONST + DefSiteRec(7).v
+}
+macro get_def_site_fn() = quote { def_site_helper }
+macro closure_def_site() = quote { { let cb: fn() -> Int / {} = () => def_site_helper(); cb() } }
+
+#[cfg(never)]
+fn disabled_if_else_one_line() -> Int / {} = if true { 1 } else { 2 }
+
+#[cfg(never)]
+fn disabled_if_else_multiline() -> Int / {} =
+  if true {
+    1
+  }
+  else {
+    2
+  }
+
+macro emit_disabled_with_missing() = quote {
+  #[cfg(never)]
+  fn off_generated() -> Int / {} = totally_missing_macro!(123)
+
+  fn on_generated_val() -> Int / {} = 55
+}
+
+emit_disabled_with_missing!()
+
+macro lead_list(..xs) = quote { [$..xs, 99] }
+macro lead_call(f, ..xs) = quote { $f($..xs, 99) }
+fn id_int(v: Int) -> Int / {} = v
 
 fn check_eq[T](label: String, actual: T, expected: T) -> Result[Unit, String] / {} {
   if actual == expected { .Ok(unit) } else { .Err("mismatch in ${label}") }
@@ -738,5 +799,214 @@ pub macro rec_boom(x) = quote { rec_boom!($x) }
     }
   }
 
+  .Ok(unit)
+}
+
+fn eval_single_via_wasm(name: String, src: String) -> Result[String, String] / {IO, Mut} {
+  let verified = match ir_source.lower(name, src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("lower ${name} failed: ${e}")
+  }
+  let wasm_bytes = match wc.compile(verified) {
+    .Ok(b) => b,
+    .Err(e) => return .Err("wasm compile ${name} failed: ${e}")
+  }
+  match wr.run_bytes_cli(wasm_bytes, .None, [], true) {
+    .CliOk(_, _, v_str, _) => .Ok(v_str),
+    .CliPanic(f, _) => .Err("wasm panic in ${name}: ${f.primary}")
+  }
+}
+
+pub fn test_astra_macro_regressions_7_to_14() -> Result[Unit, String] / {IO, Mut} {
+  // #7: BytesLit (same length b"A" vs b"B") and FloatLit (1.0 vs 2.0) must change macro canonical digest
+  let t_ba = match lexer.lex("ba.keel", "pub macro m() = quote { b\"A\" }\n") {
+    .Ok(ts) => ts, .Err(d) => return .Err(d.message)
+  }
+  let t_bb = match lexer.lex("bb.keel", "pub macro m() = quote { b\"B\" }\n") {
+    .Ok(ts) => ts, .Err(d) => return .Err(d.message)
+  }
+  let (d_ba, _) = match macros.collect_module_macros(t_ba, attrs.default_cfg_env(), 0, "p", "p") {
+    .Ok(r) => r, .Err(d) => return .Err(d.message)
+  }
+  let (d_bb, _) = match macros.collect_module_macros(t_bb, attrs.default_cfg_env(), 0, "p", "p") {
+    .Ok(r) => r, .Err(d) => return .Err(d.message)
+  }
+  let c_ba = macros.canonical_macros_text(d_ba, [])
+  let c_bb = macros.canonical_macros_text(d_bb, [])
+  if c_ba == c_bb {
+    return .Err("Finding #7: canonical_macros_text collided for b\"A\" vs b\"B\": ${c_ba}")
+  }
+  let t_f1 = match lexer.lex("f1.keel", "pub macro m() = quote { 1.0 }\n") {
+    .Ok(ts) => ts, .Err(d) => return .Err(d.message)
+  }
+  let t_f2 = match lexer.lex("f2.keel", "pub macro m() = quote { 2.0 }\n") {
+    .Ok(ts) => ts, .Err(d) => return .Err(d.message)
+  }
+  let (d_f1, _) = match macros.collect_module_macros(t_f1, attrs.default_cfg_env(), 0, "p", "p") {
+    .Ok(r) => r, .Err(d) => return .Err(d.message)
+  }
+  let (d_f2, _) = match macros.collect_module_macros(t_f2, attrs.default_cfg_env(), 0, "p", "p") {
+    .Ok(r) => r, .Err(d) => return .Err(d.message)
+  }
+  let c_f1 = macros.canonical_macros_text(d_f1, [])
+  let c_f2 = macros.canonical_macros_text(d_f2, [])
+  if c_f1 == c_f2 {
+    return .Err("Finding #7: canonical_macros_text collided for 1.0 vs 2.0")
+  }
+
+  // #8: Contextual identifier hygiene (let any = 7 must not capture caller `any = 42`, etc.)
+  let any = 42
+  check_eq("hyg_ctx_any", hyg_ctx_any!(any), 42)?
+  let for = 11
+  let in = 12
+  let scoped = 13
+  let copy = 14
+  let opaque = 15
+  let Data = 16
+  let Sendable = 17
+  let Effect = 18
+  let extern = 19
+  check_eq(
+    "hyg_ctx_words",
+    hyg_ctx_words!(for + in + scoped + copy + opaque + Data + Sendable + Effect + extern),
+    135
+  )?
+  check_eq("quote_comp_and_copy", quote_comp_and_copy!(MacPoint(1, 2), [10, 20, 30]), 103)?
+
+  // #9: Caller __mac_1_1_tmp = 42 in expansion #1 must not be captured by macro's `let tmp = 7`
+  let r9 = eval_single_via_wasm(
+    "hyg_prefix_collision.keel",
+    "macro m(x) = quote { { let tmp = 7; $x } }\nfn main() -> Int / {} {\n  let __mac_1_1_tmp = 42\n  let __mac_1_2_tmp = 100\n  m!(__mac_1_1_tmp) + m!(__mac_1_2_tmp) - 100\n}\n"
+  )?
+  check_eq("hyg_prefix_collision_1", r9, "42")?
+
+  // #10: Free template references resolve against defining module environment, not caller locals
+  let def_site_helper: fn() -> Int / {} = () => -999
+  let DEF_SITE_CONST = -999
+  fn DefSiteRec(v: Int) -> Int / {} = v - 1000
+  ignore(def_site_helper())
+  ignore(DEF_SITE_CONST)
+  ignore(DefSiteRec(0))
+  check_eq("def_site_same_mod", call_def_site!(), 130)?
+  let fn_val = get_def_site_fn!()
+  check_eq("def_site_fn_val", fn_val(), 100)?
+  check_eq("def_site_closure", closure_def_site!(), 100)?
+
+  // #11 & #12: disabled if/else declaration coexisting with macros + macro emitting disabled missing!()
+  check_eq("on_generated_val", on_generated_val(), 55)?
+  let r11_12 = eval_single_via_wasm(
+    "cfg_skip_and_gen.keel",
+    "macro id(x) = quote { $x }\n#[cfg(never)]\nfn off() -> Int / {} = if true { 1 } else { 2 }\nmacro gen() = quote {\n  #[cfg(never)]\n  fn dead() -> Int / {} = missing!()\n  fn live() -> Int / {} = id!(77)\n}\ngen!()\nfn main() -> Int / {} = live()\n"
+  )?
+  check_eq("cfg_skip_and_gen", r11_12, "77")?
+
+  // #13: Leading variadic splice `[$..xs, 99]` and `$f($..xs, 99)` with 0 arguments
+  check_eq("lead_list_0", lead_list!(), [99])?
+  check_eq("lead_list_2", lead_list!(1, 2), [1, 2, 99])?
+  check_eq("lead_call_0", lead_call!(id_int), 99)?
+  check_eq("lead_call_1", lead_call!(add2, 1), 100)?
+
+  // #14: Quoted `extern "C" fn ... / IO` and `extern "C" { ... }` preserve declaration-position `extern` and `/ IO`
+  let ext_src = "macro def_ext() = quote {\n  extern \"C\" fn ping() -> Int / IO\n  extern \"C\" {\n    fn pong(x: Int) -> Int / IO\n  }\n}\ndef_ext!()\nfn call_ext() -> Int / IO = unsafe { ping() + pong(1) }\nfn main() -> Int / {} = 0\n"
+  match ir_source.check("quoted_extern.keel", ext_src) {
+    .Ok(_) => unit,
+    .Err(d) => return .Err("Finding #14: quoted extern check failed: ${d.code}: ${d.message}")
+  }
+  let ext_eff_src = "macro def_ext() = quote { extern \"C\" fn ping() -> Int / IO }\ndef_ext!()\nfn pure_bad() -> Int / {} = unsafe { ping() }\n"
+  match ir_source.check("quoted_extern_eff.keel", ext_eff_src) {
+    .Ok(_) => return .Err("Finding #14: expected E_EFFECT calling quoted IO extern from pure fn"),
+    .Err(d) => if d.code != "E_EFFECT" {
+      return .Err("Finding #14: expected E_EFFECT, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // Cross-module / cross-package tests for #7 (b"A" -> b"B" digest) and #10 (cross-module def-site free ref + E_PRIVATE)
+  let pid = io.pid()
+  let ts = io.monotonic_ns()
+  let base_dir = match io.get_env("TMPDIR") {
+    .Ok(.Some(d)) if d != "" => d,
+    _ => match io.get_env("TEMP") {
+      .Ok(.Some(d)) if d != "" => d,
+      _ => "target"
+    }
+  }
+  if base_dir == "target" { mkdir_ok("target")? }
+  let root = "${base_dir}/mac_astra_${pid}_${ts}"
+  let lib_dir = "${root}/def_lib"
+  let lib_src = "${lib_dir}/src"
+  let app_dir = "${root}/app"
+  let app_src = "${app_dir}/src"
+  mkdir_ok(root)?
+  defer {
+    ignore(io.remove_file("${app_src}/main.keel"))
+    ignore(io.remove_file("${app_dir}/keel.toml"))
+    ignore(io.remove_file("${lib_src}/lib.keel"))
+    ignore(io.remove_file("${lib_dir}/keel.toml"))
+    ignore(io.remove_dir(app_src))
+    ignore(io.remove_dir(app_dir))
+    ignore(io.remove_dir(lib_src))
+    ignore(io.remove_dir(lib_dir))
+    ignore(io.remove_dir(root))
+  }
+  mkdir_ok(lib_dir)?
+  mkdir_ok(lib_src)?
+  mkdir_ok(app_dir)?
+  mkdir_ok(app_src)?
+
+  write_ok("${lib_dir}/keel.toml", "[package]\nname = \"def_lib\"\nversion = \"1.0.0\"\nsrc_dir = \"src\"\n")?
+  write_ok("${app_dir}/keel.toml", "[package]\nname = \"def_app\"\nversion = \"1.0.0\"\nentry = \"main\"\nsrc_dir = \"src\"\n\n[dependencies]\ndef_lib = { path = \"../def_lib\" }\n")?
+
+  write_ok("${lib_src}/lib.keel", "package def_lib version \"1.0.0\"\nmodule lib\npub fn helper() -> Int / {} = 77\npub const LIB_K: Int = 11\npub record LibBox(v: Int)\ninternal fn secret_helper() -> Int / {} = 99\npub macro tag_bytes() = quote { b\"A\" }\npub macro call_lib() = quote { helper() + LIB_K + LibBox(3).v }\npub macro call_secret() = quote { secret_helper() }\n")?
+  write_ok("${app_src}/main.keel", "package def_app version \"1.0.0\"\nmodule main\nimport package def_lib\nfn helper() -> Int / {} = -500\nconst LIB_K: Int = -500\nrecord LibBox(v: Int)\npub fn main() -> Int / {} {\n  let helper: fn() -> Int / {} = () => -999\n  ignore(helper())\n  let bs = def_lib.tag_bytes!()\n  def_lib.call_lib!() + bs.byte_at(0)\n}\n")?
+
+  let g_a = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g,
+    .Err(d) => return .Err("def_app load A failed: ${d.code}: ${d.message}")
+  }
+  let mut dig_a = ""
+  g_a.mg_order.for_each(mu => if mu.mu_id.md_path == ["main"] { dig_a = mu.mu_macro_digest })
+  let cp_a = match checker.check_project(g_a, .EvalMode, "main") {
+    .Ok(cp) => cp,
+    .Err(d) => return .Err("def_app check A failed: ${d.code}: ${d.message}")
+  }
+  let ver_a = match ir_source.lower_project(cp_a) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("def_app lower A failed: ${e}")
+  }
+  let wb_a = match wc.compile(ver_a) {
+    .Ok(b) => b,
+    .Err(e) => return .Err("def_app wasm A failed: ${e}")
+  }
+  let val_a = match wr.run_bytes_cli(wb_a, .None, [], true) {
+    .CliOk(_, _, v_str, _) => v_str,
+    .CliPanic(f, _) => return .Err("def_app run A panic: ${f.primary}")
+  }
+  // 77 + 11 + 3 + 65 ('A') = 156
+  check_eq("xmod_def_site_and_bytes_A", val_a, "156")?
+
+  // Change b"A" -> b"B" in def_lib; mu_macro_digest MUST change and output becomes 157!
+  write_ok("${lib_src}/lib.keel", "package def_lib version \"1.0.0\"\nmodule lib\npub fn helper() -> Int / {} = 77\npub const LIB_K: Int = 11\npub record LibBox(v: Int)\ninternal fn secret_helper() -> Int / {} = 99\npub macro tag_bytes() = quote { b\"B\" }\npub macro call_lib() = quote { helper() + LIB_K + LibBox(3).v }\npub macro call_secret() = quote { secret_helper() }\n")?
+  let g_b = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g,
+    .Err(d) => return .Err("def_app load B failed: ${d.code}: ${d.message}")
+  }
+  let mut dig_b = ""
+  g_b.mg_order.for_each(mu => if mu.mu_id.md_path == ["main"] { dig_b = mu.mu_macro_digest })
+  if dig_a == dig_b {
+    return .Err("Finding #7: mu_macro_digest did not change when b\"A\" changed to b\"B\"")
+  }
+
+  // Cross-package pub macro calling defining package's `internal fn` must fail with E_PRIVATE
+  write_ok("${app_src}/main.keel", "package def_app version \"1.0.0\"\nmodule main\nimport package def_lib\npub fn main() -> Int / {} = def_lib.call_secret!()\n")?
+  let g_priv = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g,
+    .Err(d) => return .Err("def_app load priv failed: ${d.code}: ${d.message}")
+  }
+  match checker.check_project(g_priv, .EvalMode, "main") {
+    .Ok(_) => return .Err("expected E_PRIVATE when cross-package macro references internal fn"),
+    .Err(d) => if d.code != "E_PRIVATE" {
+      return .Err("expected E_PRIVATE, got ${d.code}: ${d.message}")
+    }
+  }
   .Ok(unit)
 }

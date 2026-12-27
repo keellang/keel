@@ -76,6 +76,69 @@ fn check_extern_consistency(p: ir.Program) -> Result[Unit, String] / Mut {
   match err { .Some(msg) => .Err(msg), .None => .Ok(unit) }
 }
 
+fn check_ctfe_no_erased_any(c: v.Env) -> Result[Unit, String] / Mut {
+  let p = c.p
+  if p.consts.len == 0 { return .Ok(unit) }
+  let seen = MutSet[String].new()
+  let work = MutList[String].new()
+  let enqueue: fn(String) -> Unit / Mut = name => {
+    if c.functions.contains(name) && seen.insert(name) { work.push(name) }
+  }
+  p.consts.for_each(pair => enqueue(pair.1))
+  let ev_owners = MutSet[String].new()
+  let ev_list = MutList[String].new()
+  let wit_methods = MutSet[String].new()
+  let wit_list = MutList[String].new()
+  let mut head = 0
+  while head < work.len {
+    let fname = work[head]
+    head = head + 1
+    match c.functions.get(fname) {
+      .None => unit,
+      .Some(f) => {
+        if r.func_uses_erased_any(f) {
+          return .Err("E_CTFE: constant evaluation cannot execute erased Any operation in ${f.name}")
+        }
+        let mut bi = 0
+        while bi < f.blocks.len {
+          let b = f.blocks[bi]
+          let mut ii = 0
+          while ii < b.code.len {
+            match b.code[ii].op {
+              .CallDirect(target) => enqueue(target),
+              .ClosureMake(target) => enqueue(target),
+              .ConstGet(cname) => match c.consts_map.get(cname) {
+                .Some(init_fn) => enqueue(init_fn),
+                .None => unit
+              },
+              .EvidenceMake(owner) => if ev_owners.insert(owner) {
+                ev_list.push(owner)
+                let mut mi = 0
+                while mi < wit_list.len {
+                  enqueue("${owner}.${wit_list[mi]}")
+                  mi = mi + 1
+                }
+              },
+              .CallWitness(method) => if wit_methods.insert(method) {
+                wit_list.push(method)
+                let mut oi = 0
+                while oi < ev_list.len {
+                  enqueue("${ev_list[oi]}.${method}")
+                  oi = oi + 1
+                }
+              },
+              _ => unit
+            }
+            ii = ii + 1
+          }
+          bi = bi + 1
+        }
+      }
+    }
+  }
+  .Ok(unit)
+}
+
 pub fn validate_program(p: ir.Program) -> Result[Verified, String] / Mut {
   r.unique("schema name", p.schemas.map(pair => pair.0))?
   r.unique("constant name", p.consts.map(pair => pair.0))?
@@ -102,6 +165,7 @@ pub fn validate_program(p: ir.Program) -> Result[Verified, String] / Mut {
     i = i + 1
   }
   calls.verify(c)?
+  check_ctfe_no_erased_any(c)?
   check_extern_consistency(p)?
   let canonical = ir_codec.canonicalize_fragment(ir_codec.Fragment(p.schemas, p.consts, p.functions, .None))
   let sorted = p.copy(schemas = canonical.frag_schemas, functions = canonical.frag_functions)

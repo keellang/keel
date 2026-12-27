@@ -3,6 +3,7 @@ module check.checker_ctx
 
 import module support.diag
 import module syntax.ast
+import module syntax.macros
 import module check.annotations as a
 import module check.types as t
 import module check.cap
@@ -182,7 +183,7 @@ pub record Ctx(
   inferred_keys: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]], sig_keys: Map[String, Unit],
   owners: List[(diag.Span, Map[String, Unit])], current: Option[String], graph: cap.CallGraph,
   prefix: String, changed: Cell[Bool], last: Bool, provisional: Bool,
-  pending: Option[Provisional], counter: Cell[Int]
+  pending: Option[Provisional], counter: Cell[Int], in_ctfe: Bool
 )
 
 pub fn isolated(ctx: Ctx) -> Ctx / {} {
@@ -223,6 +224,77 @@ pub fn lower(ctx: Ctx) -> resolve.LowerCtx / {} =
 pub fn unshadowed(ctx: Ctx, name: String) -> Bool / {} =
   !env_contains(ctx.env, name) && !ctx.qual.contains(name) && !ctx.cat.cat_local_consts.contains(name) &&
     !ctx.cat.cat_local_nominals.contains(name) && !ctx.cat.cat_local_fns.contains(name)
+
+pub fn unshadowed_at(ctx: Ctx, name: String, at: diag.Span) -> Bool / {} =
+  match macros.free_ref_symbol(at, name) {
+    .None => unshadowed(ctx, name),
+    .Some("") =>
+      !ctx.qual.contains(name) && !ctx.cat.cat_local_consts.contains(name) &&
+      !ctx.cat.cat_local_nominals.contains(name) && !ctx.cat.cat_local_fns.contains(name),
+    .Some(sym) => {
+      if ctx.cat.cat_fns.contains(sym) || ctx.cat.cat_consts.contains(sym) || ctx.cat.cat_nominals.contains(sym) {
+        return false
+      }
+      if ns.is_private_in_def_mod(ctx.qual, at, name) { return false }
+      let same_mod =
+        ctx.cat.cat_local_fns.get(name) == .Some(sym) ||
+        ctx.cat.cat_local_consts.get(name) == .Some(sym) ||
+        ctx.cat.cat_local_nominals.get(name) == .Some(sym)
+      if same_mod && ctx.qual.contains(name) { return false }
+      true
+    }
+  }
+
+pub fn record_callee(ctx: Ctx, dst: String) -> Unit / Mut {
+  if ctx.discovery { return unit }
+  match ctx.current {
+    .Some(src) => {
+      let prev: List[String] = match ctx.notes.fn_callees.get(src) { .Some(xs) => xs, .None => [] }
+      let mut i = 0
+      while i < prev.len {
+        if prev[i] == dst { return unit }
+        i = i + 1
+      }
+      ignore(ctx.notes.fn_callees.insert(src, concat(prev, [dst])))
+    },
+    .None => unit
+  }
+}
+
+pub fn record_evidence_callees(ctx: Ctx, ev: a.Evidence, method: Option[String]) -> Unit / Mut {
+  if ctx.discovery { return unit }
+  match ev {
+    .Lexical(_) => unit,
+    .Instance(_, owner, _, children) => {
+      match method {
+        .Some(mname) => record_callee(ctx, "${owner}.${mname}"),
+        .None => match ctx.cat.cat_witnesses.get(owner) {
+          .Some(wd) => wd.wd_methods.entries().for_each(p => record_callee(ctx, "${owner}.${p.0}")),
+          .None => match ctx.cat.cat_nominals.get(owner) {
+            .Some(nd) => nd.nd_methods.entries().for_each(p => record_callee(ctx, "${owner}.${p.0}")),
+            .None => unit
+          }
+        }
+      }
+      children.for_each(ch => record_evidence_callees(ctx, ch, .None))
+    }
+  }
+}
+
+pub fn mark_erased_any(ctx: Ctx, at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  if ctx.in_ctfe {
+    return .Err(error("E_CTFE", "dynamic erasure ('Any') is not allowed in const CTFE", "const", at))
+  }
+  if !ctx.discovery {
+    match ctx.current {
+      .Some(src) => if !ctx.notes.erased_fns.contains(src) {
+        ignore(ctx.notes.erased_fns.insert(src, at))
+      },
+      .None => unit
+    }
+  }
+  .Ok(unit)
+}
 
 pub fn result(ctx: Ctx, fs: t.FnSig) -> Result[t.Ty, diag.Diag] / Mut = match fs.fs_ret {
   .Some(ty) => .Ok(ty), .None => { let force = ctx.infer_result; force(fs) }
@@ -387,6 +459,7 @@ pub fn resolve_witness(ctx: Ctx, at: diag.Span, req: t.Req, supplied: Option[(St
 
 pub fn constant(ctx: Ctx, e: ast.Expr, key: String) -> Result[t.ParamTy, diag.Diag] / Mut {
   ignore(ctx.notes.refs.insert(a.expr_key(e), .RefConst(key)))
+  record_callee(ctx, "$const.${key}")
   let decl = get(ctx.cat.cat_consts.get(key))
   let infer_const = ctx.const_type
   match decl.ct_ty { .Some(ty) => .Ok(.PVal(ty)), .None => .Ok(.PVal(infer_const(decl)?)) }
@@ -395,12 +468,15 @@ pub fn constant(ctx: Ctx, e: ast.Expr, key: String) -> Result[t.ParamTy, diag.Di
 pub fn function_value(ctx: Ctx, e: ast.Expr, name: String, key: String, local: Bool, fs: t.FnSig) -> Result[t.ParamTy, diag.Diag] / Mut {
   let id = a.expr_key(e)
   if !local { ignore(ctx.notes.refs.insert(id, .RefFn(key))) }
+  record_callee(ctx, key)
   let pt = c.fn_sig_as_value(!local, name, e.at, result(ctx, fs)?, effects(ctx, fs), fs)?
   let reqs = c.evidence_params(fs)
   let evidence = MutList[a.Evidence].new()
   let mut i = 0
   while i < reqs.len {
-    evidence.push(resolve_witness(ctx, e.at, reqs[i], .None)?)
+    let resolved_ev = resolve_witness(ctx, e.at, reqs[i], .None)?
+    record_evidence_callees(ctx, resolved_ev, .None)
+    evidence.push(resolved_ev)
     i = i + 1
   }
   let ev = evidence.snapshot()
@@ -416,6 +492,49 @@ pub fn function_value(ctx: Ctx, e: ast.Expr, name: String, key: String, local: B
 }
 
 pub fn lookup(ctx: Ctx, e: ast.Expr, name: String) -> Result[t.ParamTy, diag.Diag] / Mut {
+  match macros.free_ref_symbol(e.at, name) {
+    .Some(sym) => {
+      if name == "self" {
+        match env_get(ctx.env, "self") {
+          .Some(sb) if sb.depth == 0 => match sb.kind {
+            .Val(_, false) => unit,
+            _ => {
+              if sym != "" && ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+              if sym != "" && ctx.cat.cat_fns.contains(sym) {
+                return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+              }
+              return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+            }
+          },
+          _ => {
+            if sym != "" && ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+            if sym != "" && ctx.cat.cat_fns.contains(sym) {
+              return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+            }
+            return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+          }
+        }
+      } else {
+        if sym != "" {
+          if ctx.cat.cat_consts.contains(sym) { return constant(ctx, e, sym) }
+          if ctx.cat.cat_fns.contains(sym) {
+            return function_value(ctx, e, name, sym, false, get(ctx.cat.cat_fns.get(sym)).0)
+          }
+          if ns.is_private_in_def_mod(ctx.qual, e.at, name) {
+            return .Err(error("E_PRIVATE", "'${name}' is internal", "ident", e.at))
+          }
+        }
+        match ctx.cat.cat_local_consts.get(name) {
+          .Some(k) => return constant(ctx, e, k), .None => unit
+        }
+        match ctx.cat.cat_local_fns.get(name) {
+          .Some(k) => return function_value(ctx, e, name, k, false, get(ctx.cat.cat_fns.get(k)).0),
+          .None => return .Err(error("E_UNBOUND", "unbound identifier '${name}'", "ident", e.at))
+        }
+      }
+    },
+    .None => unit
+  }
   let b = match env_get(ctx.env, name) {
     .Some(raw) => force(raw)?,
     .None => {

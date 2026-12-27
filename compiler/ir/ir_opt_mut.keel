@@ -792,6 +792,9 @@ fn try_string_peephole(d: Facts, i: ir.Instr) -> Rewrite / {} {
   .Keep
 }
 
+fn alias_if_same_ty(d: Facts, cand: Int, ty: ir.IrTy) -> Rewrite / {} =
+  if r.same_ty(need(d.types.get(cand)), ty) { .Alias(cand) } else { .Keep }
+
 fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
   match i.op {
     .CallIndirect => return try_devirt_closure(d, i),
@@ -807,9 +810,9 @@ fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
   if i.args.len != 1 { return .Keep }
   let src = match d.defs.get(i.args[0]) { .Some(j) => j, .None => return .Keep }
   match (i.op, src.op) {
-    (.TupleGet(k), .TupleMake) => .Alias(src.args[k]),
+    (.TupleGet(k), .TupleMake) => alias_if_same_ty(d, src.args[k], i.ty),
     (.TagIs(t), .Variant(_, v)) => literal(.LBool(t == v)),
-    (.Payload(k), .Variant(_, _)) if k >= 0 && k < src.args.len => .Alias(src.args[k]),
+    (.Payload(k), .Variant(_, _)) if k >= 0 && k < src.args.len => alias_if_same_ty(d, src.args[k], i.ty),
     (.FieldGet(field), _) => {
       let name = match src.ty { .TNominal(n, _) => n, _ => return .Keep }
       if !immutable_record(d.schemas, name) { return .Keep }
@@ -817,11 +820,11 @@ fn try_projection(d: Facts, i: ir.Instr) -> Rewrite / {} {
       let mut k = 0
       match src.op {
         .Construct(n) if n == name => {
-          while k < fs.len { if fs[k].field == field { return .Alias(src.args[k]) }; k = k + 1 }
+          while k < fs.len { if fs[k].field == field { return alias_if_same_ty(d, src.args[k], i.ty) }; k = k + 1 }
           .Keep
         },
         .Copy(keys) => {
-          while k < keys.len { if keys[k] == field { return .Alias(src.args[k + 1]) }; k = k + 1 }
+          while k < keys.len { if keys[k] == field { return alias_if_same_ty(d, src.args[k + 1], i.ty) }; k = k + 1 }
           .Replace(i.op, [src.args[0]])
         },
         _ => .Keep
@@ -939,8 +942,8 @@ fn used(bs: List[ir.Block]) -> MutSet[Int] / Mut {
 
 fn param_simplifiable(t: ir.IrTy) -> Bool / {} = match t { .TCell(_) => false, _ => !r.scoped_ty(t) && !r.evidence(t) }
 
-fn merge_chain(g: Cfg, entry: Int, incoming: MutMap[Int, Int], gone: MutSet[Int],
-    s: Subst, st: MutList[MutStats], b: ir.Block) -> ir.Block / Mut {
+fn merge_chain(g: Cfg, types: MutMap[Int, ir.IrTy], entry: Int, incoming: MutMap[Int, Int],
+    gone: MutSet[Int], s: Subst, st: MutList[MutStats], b: ir.Block) -> ir.Block / Mut {
   let mut cur = b
   while true {
     let e = match cur.term { .Goto(dest) => dest, _ => return cur }
@@ -949,6 +952,12 @@ fn merge_chain(g: Cfg, entry: Int, incoming: MutMap[Int, Int], gone: MutSet[Int]
       need(incoming.get(t)) != 1 { return cur }
     let next = need(g.blocks.get(t))
     let mut j = 0
+    while j < next.params.len {
+      let arg_id = resolve(s, e.args[j])
+      if !r.same_ty(need(types.get(arg_id)), next.params[j].1) { return cur }
+      j = j + 1
+    }
+    j = 0
     while j < next.params.len {
       ignore(s.ids.insert(next.params[j].0, resolve(s, e.args[j])))
       j = j + 1
@@ -963,11 +972,12 @@ fn merge_chain(g: Cfg, entry: Int, incoming: MutMap[Int, Int], gone: MutSet[Int]
 fn simplify_params(f: ir.Func, st: MutList[MutStats]) -> ir.Func / Mut {
   let g = analyze_cfg(f)
   let defs = MutMap[Int, Int].new()
+  let types = MutMap[Int, ir.IrTy].new()
   let incoming = MutMap[Int, List[List[Int]]].new()
   let uses = used(f.blocks)
   f.blocks.for_each(b => {
-    b.params.for_each(p => ignore(defs.insert(p.0, b.label)))
-    b.code.for_each(i => ignore(defs.insert(i.dst, b.label)))
+    b.params.for_each(p => { ignore(defs.insert(p.0, b.label)); ignore(types.insert(p.0, p.1)) })
+    b.code.for_each(i => { ignore(defs.insert(i.dst, b.label)); ignore(types.insert(i.dst, i.ty)) })
     edges(b.term).for_each(e => add_list(incoming, e.label, e.args))
   })
   let s = new_subst()
@@ -996,7 +1006,7 @@ fn simplify_params(f: ir.Func, st: MutList[MutStats]) -> ir.Func / Mut {
             }
             k = k + 1
           }
-          if common >= 0 {
+          if common >= 0 && r.same_ty(need(types.get(common)), pty) {
             let owner = need(defs.get(common))
             if owner != b.label && dominates(g, owner, b.label) {
               keep = false
@@ -1023,6 +1033,11 @@ fn simplify_cfg(f: ir.Func, st: MutList[MutStats]) -> ir.Func / Mut {
   if dropped_blocks > 0 {
     st.set(0, st[0].copy(ms_cfg_simplifications = st[0].ms_cfg_simplifications + dropped_blocks))
   }
+  let types = MutMap[Int, ir.IrTy].new()
+  f.blocks.for_each(b => {
+    b.params.for_each(p => ignore(types.insert(p.0, p.1)))
+    b.code.for_each(i => ignore(types.insert(i.dst, i.ty)))
+  })
   let incoming = MutMap[Int, Int].new()
   g.order.for_each(id => targets(need(g.blocks.get(id))).for_each(t => {
     let old = match incoming.get(t) { .Some(x) => x, .None => 0 }
@@ -1032,7 +1047,7 @@ fn simplify_cfg(f: ir.Func, st: MutList[MutStats]) -> ir.Func / Mut {
   let s = new_subst()
   let bs = MutList[ir.Block].new()
   g.order.for_each(id => if !gone.contains(id) {
-    bs.push(merge_chain(g, f.entry, incoming, gone, s, st, need(g.blocks.get(id))))
+    bs.push(merge_chain(g, types, f.entry, incoming, gone, s, st, need(g.blocks.get(id))))
   })
   simplify_params(f.copy(blocks = apply_subst(s, bs.snapshot())), st)
 }
