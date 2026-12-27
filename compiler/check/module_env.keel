@@ -286,6 +286,7 @@ record Header(name: String, vis: ast.Vis, kind: Kind, at: diag.Span)
 
 fn header(decl: ast.Decl) -> Header / {} = match decl {
   .DFn(f) => Header(f.fn_sig.sig_name, f.fn_sig.sig_vis, .Function, f.fn_at),
+  .DExtern(sig, _, at) => Header(sig.sig_name, sig.sig_vis, .Function, at),
   .DConst(v, n, _, _, _, at) => Header(n, v, .Constant, at),
   .DRecord(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
   .DClass(v, _, n, _, _, _, _, _, at) => Header(n, v, .Nominal, at),
@@ -578,7 +579,7 @@ fn lower_witness(ctx: resolve.LowerCtx, public_only: Bool, h: Header, params: Li
 
 enum Local {
   Nominal(nd: t.NominalDecl), Iface(id: t.IfaceDecl), Witness(wd: t.WitnessDecl), Extension(ed: t.ExtDecl),
-  Function(fs: t.FnSig, body: ast.Expr), Constant(ct: t.ConstDecl)
+  Function(fs: t.FnSig, body: ast.Expr), Extern(fs: t.FnSig, abi: String, at: diag.Span), Constant(ct: t.ConstDecl)
 }
 record Row(key: String, item: Local)
 
@@ -596,6 +597,17 @@ fn lower_decls(scope: Scope, ctx: resolve.LowerCtx, decls: List[ast.Decl],
     let key = mod_symbol(scope.id, h.name)
     let value: Local = match d {
       .DFn(f) => .Function(lower_fn(ctx, public_only, false, false, f.fn_sig, checks)?, f.fn_body),
+      .DExtern(raw_sig, abi, at) => {
+        match raw_sig.sig_effects {
+          .None => return .Err(error("E_FFI_EFFECT",
+            "extern \"C\" function '${raw_sig.sig_name}' requires an explicit effect row containing IO (e.g. '/ IO' or '/ {IO, Mut}')",
+            "extern", at)),
+          .Some(_) => ()
+        }
+        let fs = lower_fn(ctx, public_only, false, true, raw_sig.copy(sig_unsafe = true), checks)?
+        resolve.validate_extern_sig(fs, abi)?
+        .Extern(fs, abi, at)
+      },
       .DConst(vis, name, _, typ, init, at) => {
         let ty: Option[t.Ty] = match typ {
           .Some(raw) => .Some(resolve.lower_ty(ctx, raw)?),
@@ -678,6 +690,13 @@ fn lower_catalog(scope: Scope, file: ast.File, checks: scoped mut List[AliasChec
     cat.cat_nominal_roots.entries().for_each(p => ignore(out.insert(p.0, p.1)))
     noms.entries().for_each(p => ignore(out.insert(p.1, scope.id.md_pkg.pk_root)))
   }
+  let externs = Map[String, String].build { out =>
+    cat.cat_externs.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    rows.for_each(r => match r.item {
+      .Extern(_, abi, _) => ignore(out.insert(r.key, abi)),
+      _ => unit
+    })
+  }
   let priv = if scope.public_only { private_methods(scope.id, file.f_decls) } else { cat.cat_private_methods }
   .Ok(t.Catalog(file,
     column(cat.cat_nominals, rows, x => match x { .Nominal(nd) => .Some(nd), _ => .None }),
@@ -685,12 +704,16 @@ fn lower_catalog(scope: Scope, file: ast.File, checks: scoped mut List[AliasChec
     column(cat.cat_witnesses, rows, x => match x { .Witness(wd) => .Some(wd), _ => .None }),
     column(cat.cat_extensions, rows, x => match x { .Extension(ed) => .Some(ed), _ => .None }),
     cons,
-    column(cat.cat_fns, rows, x => match x { .Function(fs, body) => .Some((fs, body)), _ => .None }),
+    column(cat.cat_fns, rows, x => match x {
+      .Function(fs, body) => .Some((fs, body)),
+      .Extern(fs, _, at) => .Some((fs, ast.Expr(.ELit(.LUnit), at))),
+      _ => .None
+    }),
     column(cat.cat_consts, rows, x => match x { .Constant(ct) => .Some(ct), _ => .None }),
     [], local, noms, local_keys(scope, .Iface, ["Eq", "Hashable", "Show"]),
     local_keys(scope, .Function, ["trampoline"]), local_keys(scope, .Constant, []),
     local_keys(scope, .Witness, []), local_keys(scope, .Extension, []), local_keys(scope, .Constraint, []),
-    priv, roots))
+    priv, roots, externs))
 }
 
 fn lower(scope: Scope, file: ast.File) -> Result[(t.Catalog, List[AliasCheck]), diag.Diag] / {} {

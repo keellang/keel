@@ -7,12 +7,118 @@ import module llvm.llvm_cabi as cabi
 import module llvm.llvm_emit as emit
 import module llvm.llvm_meta as meta
 import module llvm.llvm_abi as abi
+import module support.blake256
 import module support.ordered_map
 
 pub enum TargetOs { OsDarwin, OsLinux, OsWindowsMsvc, OsWindowsGnu }
 pub enum LibKind { LibShared, LibStatic }
 pub enum ArchSpec { ArchHost, ArchArm64, ArchX86_64, ArchUniversal }
 pub record RuntimeObjs(clang: String, runtime_dir: String, obj_files: List[String])
+pub record LinkSpec(ls_libs: List[String], ls_dirs: List[String])
+
+pub fn empty_link_spec() -> LinkSpec / {} = LinkSpec([], [])
+
+fn push_unique(out: scoped mut List[String], seen: scoped mut Set[String], item: String) -> Unit / {} {
+  if seen.insert(item) { out.push(item) }
+}
+
+pub fn merge_link_spec(a: LinkSpec, b: LinkSpec) -> LinkSpec / {} {
+  let libs = List[String].build { out =>
+    ignore(Set[String].build { seen =>
+      a.ls_libs.for_each(x => push_unique(out, seen, x))
+      b.ls_libs.for_each(x => push_unique(out, seen, x))
+    })
+  }
+  let dirs = List[String].build { out =>
+    ignore(Set[String].build { seen =>
+      a.ls_dirs.for_each(x => push_unique(out, seen, x))
+      b.ls_dirs.for_each(x => push_unique(out, seen, x))
+    })
+  }
+  LinkSpec(libs, dirs)
+}
+
+fn valid_link_token(flag: String, s: String) -> Result[Unit, String] / {} {
+  let b = s.bytes()
+  if b.len == 0 { return .Err("${flag} requires a non-empty value") }
+  if b[0] == 45 { return .Err("${flag} value cannot start with '-': ${s}") }
+  let mut i = 0
+  while i < b.len {
+    if b[i] < 32 || b[i] == 127 { return .Err("${flag} value contains a control character") }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn validate_link_spec(s: LinkSpec) -> Result[Unit, String] / {} {
+  let mut i = 0
+  while i < s.ls_dirs.len { valid_link_token("--link-search", s.ls_dirs[i])?; i = i + 1 }
+  let mut j = 0
+  while j < s.ls_libs.len { valid_link_token("--link-lib", s.ls_libs[j])?; j = j + 1 }
+  .Ok(unit)
+}
+
+fn has_ext(s: String, ext: Bytes) -> Bool / {} {
+  let b = s.bytes()
+  b.len >= ext.len && b[b.len - ext.len..<b.len] == ext
+}
+
+fn is_direct_lib_path(s: String) -> Bool / {} =
+  contains(s, b"/") || contains(s, b"\\") ||
+  has_ext(s, b".a") || has_ext(s, b".lib") || has_ext(s, b".o") || has_ext(s, b".obj") ||
+  has_ext(s, b".so") || has_ext(s, b".dylib") || has_ext(s, b".dll")
+
+pub fn link_cli_args(s: LinkSpec) -> Result[List[String], String] / {} {
+  validate_link_spec(s)?
+  .Ok(List[String].build { out =>
+    s.ls_dirs.for_each(d => { out.push("-L"); out.push(file_arg(d)) })
+    s.ls_libs.for_each(l => {
+      if is_direct_lib_path(l) { out.push(file_arg(l)) }
+      else { out.push("-l".concat(l)) }
+    })
+  })
+}
+
+pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO {
+  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
+  validate_link_spec(s)?
+  let mut i = 0
+  let dir_hashes = List[(String, String)].build { out =>
+    while i < s.ls_libs.len {
+      let l = s.ls_libs[i]
+      if is_direct_lib_path(l) {
+        match io.read_file_bytes(l) {
+          .Ok(data) => out.push((l, blake256.hash_bytes(data))),
+          .Err(_) => out.push((l, "missing"))
+        }
+      } else {
+        let mut j = 0
+        let mut found = ""
+        while j < s.ls_dirs.len && found == "" {
+          let d = s.ls_dirs[j]
+          let cands = ["${d}/lib${l}.a", "${d}/${l}.lib", "${d}/lib${l}.so", "${d}/lib${l}.dylib", "${d}/${l}.dll"]
+          let mut k = 0
+          while k < cands.len && found == "" {
+            match io.read_file_bytes(cands[k]) {
+              .Ok(data) => found = "${cands[k]}:${blake256.hash_bytes(data)}",
+              .Err(_) => ()
+            }
+            k = k + 1
+          }
+          j = j + 1
+        }
+        out.push((l, found))
+      }
+      i = i + 1
+    }
+  }
+  .Ok(blake256.hash_bytes(Bytes.build { buf =>
+    buf.push_string("link-v1")
+    buf.push_byte(0)
+    s.ls_dirs.for_each(d => { buf.push_string("L:${d}"); buf.push_byte(0) })
+    dir_hashes.for_each(p => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) })
+  }))
+}
 
 pub fn emit_ll_bytes(path: String, data: Bytes) -> Result[Unit, String] / IO =
   match io.write_file_bytes(path, data) {
@@ -1012,37 +1118,65 @@ fn link(clang: String, args: List[String], action: String) -> Result[Unit, Strin
   .Err("${action} exited with code ${code}: ${detail(stdout, stderr)}")
 }
 
-pub fn link_ll_and_objs(clang: String, ll_path: String, obj_files: List[String], output: String,
-                        opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
-  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], obj_files.map(file_arg),
+pub fn link_ll_and_objs_with_links(clang: String, ll_path: String, obj_files: List[String], output: String,
+                                   opt: String, debug: Bool, extra_flags: List[String],
+                                   links: LinkSpec) -> Result[Unit, String] / IO {
+  let largs = link_cli_args(links)?
+  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], largs, obj_files.map(file_arg),
                    ["-o", file_arg(output)], link_flags()])
   link(clang, args, "clang")
 }
 
-pub fn link_objs(clang: String, obj_files: List[String], output: String,
-                 opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
+pub fn link_ll_and_objs(clang: String, ll_path: String, obj_files: List[String], output: String,
+                        opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO =
+  link_ll_and_objs_with_links(clang, ll_path, obj_files, output, opt, debug, extra_flags, empty_link_spec())
+
+pub fn link_objs_with_links(clang: String, obj_files: List[String], output: String,
+                            opt: String, debug: Bool, extra_flags: List[String],
+                            links: LinkSpec) -> Result[Unit, String] / IO {
+  let largs = link_cli_args(links)?
   let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
-                   obj_files.map(file_arg), ["-o", file_arg(output)], link_flags()])
+                   obj_files.map(file_arg), largs, ["-o", file_arg(output)], link_flags()])
   link(clang, args, "clang")
 }
 
-// Link executable with rt_archive placed after glue_obj and unit_objs and before system libs.
+pub fn link_objs(clang: String, obj_files: List[String], output: String,
+                 opt: String, debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO =
+  link_objs_with_links(clang, obj_files, output, opt, debug, extra_flags, empty_link_spec())
+
+// Link executable with rt_archive placed after glue_obj, unit_objs, and user libs and before system libs.
+pub fn link_exe_with_rt_archive_with_links(clang: String, glue_obj: String, unit_objs: List[String],
+                                           rt_archive: String, output: String, opt: String,
+                                           debug: Bool, extra_flags: List[String],
+                                           links: LinkSpec) -> Result[Unit, String] / IO {
+  let largs = link_cli_args(links)?
+  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags,
+                   [file_arg(glue_obj)], unit_objs.map(file_arg), largs, [file_arg(rt_archive)],
+                   ["-o", file_arg(output)], link_flags()])
+  link(clang, args, "clang")
+}
+
 pub fn link_exe_with_rt_archive(clang: String, glue_obj: String, unit_objs: List[String],
                                 rt_archive: String, output: String, opt: String,
-                                debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO {
-  let objs = join([[glue_obj], unit_objs, [rt_archive]])
-  link_objs(clang, objs, output, opt, debug, extra_flags)
+                                debug: Bool, extra_flags: List[String]) -> Result[Unit, String] / IO =
+  link_exe_with_rt_archive_with_links(clang, glue_obj, unit_objs, rt_archive, output, opt, debug, extra_flags, empty_link_spec())
+
+pub fn link_shared_objs_with_links(target_os: TargetOs, clang: String, obj_files: List[String], output: String,
+                                   opt: String, debug: Bool, extra_flags: List[String],
+                                   install_name_base: Option[String],
+                                   links: LinkSpec) -> Result[Unit, String] / IO {
+  let ld: List[String] = if target_os == TargetOs.OsLinux { linux_ld_flags() } else { [] }
+  let largs = link_cli_args(links)?
+  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags, ld,
+                   obj_files.map(file_arg), largs, ["-o", file_arg(output)],
+                   shared_link_flags(target_os, output, install_name_base)])
+  link(clang, args, "clang shared library link")
 }
 
 pub fn link_shared_objs(target_os: TargetOs, clang: String, obj_files: List[String], output: String,
                         opt: String, debug: Bool, extra_flags: List[String],
-                        install_name_base: Option[String]) -> Result[Unit, String] / IO {
-  let ld: List[String] = if target_os == TargetOs.OsLinux { linux_ld_flags() } else { [] }
-  let args = join([[opt, "-Wno-unused-command-line-argument"], debug_flags(debug), extra_flags, ld,
-                   obj_files.map(file_arg), ["-o", file_arg(output)],
-                   shared_link_flags(target_os, output, install_name_base)])
-  link(clang, args, "clang shared library link")
-}
+                        install_name_base: Option[String]) -> Result[Unit, String] / IO =
+  link_shared_objs_with_links(target_os, clang, obj_files, output, opt, debug, extra_flags, install_name_base, empty_link_spec())
 
 fn compile_runtime(clang: String, runtime_dir: String, files: List[String], stem: String,
                    debug: Bool, extra: List[String]) -> Result[List[String], String] / IO {
@@ -1100,7 +1234,7 @@ pub fn emit_executable_with_objs(bundle: RuntimeObjs, output: String, v: validat
 }
 
 record Build(clang: String, target_os: TargetOs, runtime_dir: String, c_files: List[String],
-             dir: String, ll: String, output: String, debug: Bool)
+             dir: String, ll: String, output: String, debug: Bool, links: LinkSpec)
 
 record Library(kind: LibKind, prefix: String, shim: String)
 
@@ -1128,10 +1262,11 @@ fn compile_slice(b: Build, arch: ArchSpec, tag: String, output: String,
   }
   let rt = compile_runtime(b.clang, b.runtime_dir, b.c_files, stem, b.debug, flags)?
   let objs = join([first, rt])
+  let largs = link_cli_args(b.links)?
   match library {
-    .None => link(b.clang, join([[opt], debug_flags(b.debug), af, objs, ["-o", file_arg(output), "-lm"]]), "clang (${tag})"),
+    .None => link(b.clang, join([[opt], debug_flags(b.debug), af, first, largs, rt, ["-o", file_arg(output)], link_flags()]), "clang (${tag})"),
     .Some(lib) => match lib.kind {
-      .LibShared => link_shared_objs(b.target_os, b.clang, objs, output, opt, b.debug, af, .Some(basename(b.output))),
+      .LibShared => link_shared_objs_with_links(b.target_os, b.clang, objs, output, opt, b.debug, af, .Some(basename(b.output)), b.links),
       .LibStatic => create_static_archive_atomic(b.target_os, output, objs)
     }
   }
@@ -1153,9 +1288,10 @@ fn build_slices(b: Build, arch: ArchSpec, library: Option[Library]) -> Result[Un
   .Ok(unit)
 }
 
-pub fn emit_executable_with_reuse(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
-                                  runtime_dir: String, output: String,
-                                  v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+pub fn emit_executable_with_reuse_links(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
+                                        runtime_dir: String, output: String, links: LinkSpec,
+                                        v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+  let largs = link_cli_args(links)?
   let tool = find_clang(clang)?
   let opt_os: Option[TargetOs] = if arch == ArchSpec.ArchHost {
     .None
@@ -1171,21 +1307,27 @@ pub fn emit_executable_with_reuse(clang: Option[String], debug: Bool, opt_reuse:
   emit_verified_ll_file_with_reuse(ll, v, debug, opt_reuse, .ModeExe)?
   if arch == ArchSpec.ArchUniversal {
     let os = match opt_os { .Some(o) => o, .None => panic("missing TargetOs for universal build") }
-    return build_slices(Build(tool, os, runtime_dir, files, dir, ll, output, debug), arch, .None)
+    return build_slices(Build(tool, os, runtime_dir, files, dir, ll, output, debug, links), arch, .None)
   }
   let args = join([["-std=c11"], ll_flags(opt_flag(debug), debug, arch_clang_flags(arch)),
-                   ["-I", file_arg(runtime_dir), ll], files.map(file_arg), ["-o", file_arg(output)], link_flags()])
+                   ["-I", file_arg(runtime_dir), ll], largs, files.map(file_arg), ["-o", file_arg(output)], link_flags()])
   link(tool, args, "clang")
 }
+
+pub fn emit_executable_with_reuse(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
+                                  runtime_dir: String, output: String,
+                                  v: validator.Verified) -> Result[Unit, String] / {IO, Mut} =
+  emit_executable_with_reuse_links(clang, debug, opt_reuse, arch, runtime_dir, output, empty_link_spec(), v)
 
 pub fn emit_executable(clang: Option[String], debug: Bool, arch: ArchSpec, runtime_dir: String,
                        output: String, v: validator.Verified) -> Result[Unit, String] / {IO, Mut} =
   emit_executable_with_reuse(clang, debug, false, arch, runtime_dir, output, v)
 
-pub fn emit_library_with_reuse(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
-                               kind: LibKind, runtime_dir: String, output: String,
-                               manifest: exports.ExportManifest,
-                               v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+pub fn emit_library_with_reuse_links(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
+                                     kind: LibKind, runtime_dir: String, output: String,
+                                     manifest: exports.ExportManifest, links: LinkSpec,
+                                     v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
+  ignore(link_cli_args(links)?)
   let tool = find_clang(clang)?
   let os = detect_target_os(tool)
   validate_host_arch(os, arch)?
@@ -1199,9 +1341,15 @@ pub fn emit_library_with_reuse(clang: Option[String], debug: Bool, opt_reuse: Bo
   emit_verified_ll_file_with_reuse(ll, v, debug, opt_reuse, .ModeLib(prefix))?
   io.write_file("${dir}/${header}", cabi.emit_header(manifest))?
   io.write_file(shim, cabi.emit_shim_c(header, manifest))?
-  let b = Build(tool, os, runtime_dir, files, dir, ll, output, debug)
+  let b = Build(tool, os, runtime_dir, files, dir, ll, output, debug, links)
   build_slices(b, arch, .Some(Library(kind, prefix, shim)))
 }
+
+pub fn emit_library_with_reuse(clang: Option[String], debug: Bool, opt_reuse: Bool, arch: ArchSpec,
+                               kind: LibKind, runtime_dir: String, output: String,
+                               manifest: exports.ExportManifest,
+                               v: validator.Verified) -> Result[Unit, String] / {IO, Mut} =
+  emit_library_with_reuse_links(clang, debug, opt_reuse, arch, kind, runtime_dir, output, manifest, empty_link_spec(), v)
 
 pub fn emit_library(clang: Option[String], debug: Bool, arch: ArchSpec, kind: LibKind,
                     runtime_dir: String, output: String, manifest: exports.ExportManifest,

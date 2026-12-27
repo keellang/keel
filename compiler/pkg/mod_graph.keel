@@ -19,7 +19,8 @@ pub record ModUnit(mu_id: ModId, mu_file: String, mu_source: String,
                    mu_ast: ast.File, mu_deps: List[ModId])
 pub enum RootKind { RootEntry, RootLib, RootTestUnit, RootTestIntegration }
 pub record Graph(mg_root_pkg: PkgId, mg_root_mod: ModId,
-                 mg_root_kind: RootKind, mg_order: List[ModUnit])
+                 mg_root_kind: RootKind, mg_order: List[ModUnit],
+                 mg_link_libs: List[String], mg_link_dirs: List[String])
 pub record Targets(has_lib: Bool, has_bin: Bool, lib_file: String, entry_file: String)
 
 pub record DagPlan(
@@ -99,7 +100,7 @@ pub fn single_file_with_cfg(source: String, text: String, root_kind: RootKind,
   let pkg = PkgId("<single>", "0.0.0", dir)
   let id = ModId(pkg, [stem])
   let file = parser.parse_file_with_cfg(source, text, env)?
-  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [])]))
+  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [])], [], []))
 }
 
 pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} =
@@ -186,6 +187,7 @@ pub fn collect_imports(file: ast.File) -> List[ast.ImportDecl] / {} =
     file.f_imports.for_each(imp => add_import(out, imp))
     file.f_decls.for_each(decl => match decl {
       .DFn(f) => expression(out, f.fn_body),
+      .DExtern(_, _, _) => (),
       .DConst(_, _, _, _, value, _) => expression(out, value),
       .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
       .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
@@ -728,6 +730,111 @@ fn starts_with_prefix(s: String, prefix: String) -> Bool / {} {
   sb.len >= pb.len && sb[0..<pb.len] == pb
 }
 
+fn has_path_sep(s: String) -> Bool / {} {
+  let b = s.bytes()
+  let mut i = 0
+  while i < b.len { if b[i] == 47 || b[i] == 92 { return true }; i = i + 1 }
+  false
+}
+
+fn ends_with_ext(s: String, ext: Bytes) -> Bool / {} {
+  let b = s.bytes()
+  b.len >= ext.len && b[b.len - ext.len..<b.len] == ext
+}
+
+fn is_lib_filename(s: String) -> Bool / {} =
+  ends_with_ext(s, b".a") || ends_with_ext(s, b".lib") || ends_with_ext(s, b".o") ||
+  ends_with_ext(s, b".obj") || ends_with_ext(s, b".so") || ends_with_ext(s, b".dylib") ||
+  ends_with_ext(s, b".dll")
+
+fn str_lt(a: String, b: String) -> Bool / {} {
+  let ba = a.bytes()
+  let bb = b.bytes()
+  let n = if ba.len < bb.len { ba.len } else { bb.len }
+  let mut i = 0
+  while i < n {
+    if ba[i] != bb[i] { return ba[i] < bb[i] }
+    i = i + 1
+  }
+  ba.len < bb.len
+}
+
+fn order_pkg_keys(root_key: String, entries: List[(String, Package)]) -> List[String] / {} {
+  let rest = List[String].build { out =>
+    entries.for_each(p => if p.0 != root_key { out.push(p.0) })
+  }
+  let sorted = List[String].build { out =>
+    let mut i = 0
+    while i < rest.len {
+      let cur = rest[i]
+      let mut j = 0
+      while j < out.len && str_lt(match out.get(j) { .Some(v) => v, .None => "" }, cur) { j = j + 1 }
+      out.push(cur)
+      let mut k = out.len - 1
+      while k > j {
+        let prev = match out.get(k - 1) { .Some(v) => v, .None => "" }
+        ignore(out.set(k, prev))
+        k = k - 1
+      }
+      ignore(out.set(j, cur))
+      i = i + 1
+    }
+  }
+  List[String].build { out =>
+    out.push(root_key)
+    sorted.for_each(k => out.push(k))
+  }
+}
+
+fn collect_native_links(root: PkgId, packages: Map[String, Package]) -> (List[String], List[String]) / IO {
+  let keys = order_pkg_keys(root.pk_root, packages.entries())
+  let libs = List[String].build { out =>
+    ignore(Set[String].build { seen =>
+      let mut ki = 0
+      while ki < keys.len {
+        match packages.get(keys[ki]) {
+          .Some(pkg) => {
+            let mut li = 0
+            while li < pkg.info.native_libs.len {
+              let raw = pkg.info.native_libs[li]
+              let item = if has_path_sep(raw) {
+                paths.resolve(pkg.root, raw)
+              } else if is_lib_filename(raw) {
+                let cand = paths.resolve(pkg.root, raw)
+                if is_regular_file(cand) { cand } else { raw }
+              } else { raw }
+              if seen.insert(item) { out.push(item) }
+              li = li + 1
+            }
+          },
+          .None => ()
+        }
+        ki = ki + 1
+      }
+    })
+  }
+  let dirs = List[String].build { out =>
+    ignore(Set[String].build { seen =>
+      let mut ki = 0
+      while ki < keys.len {
+        match packages.get(keys[ki]) {
+          .Some(pkg) => {
+            let mut di = 0
+            while di < pkg.info.native_lib_dirs.len {
+              let resolved = paths.resolve(pkg.root, pkg.info.native_lib_dirs[di])
+              if seen.insert(resolved) { out.push(resolved) }
+              di = di + 1
+            }
+          },
+          .None => ()
+        }
+        ki = ki + 1
+      }
+    })
+  }
+  (libs, dirs)
+}
+
 fn load_project_internal(
   project_root: String, root_kind: RootKind, std_dir: Option[String],
   resolved: Option[rg.ResolvedGraph], allow_dev_deps: Bool,
@@ -810,7 +917,8 @@ fn load_project_internal(
     })
   }
   status?
-  .Ok(Graph(root, id, root_kind, modules.entries().map(pair => pair.1)))
+  let (link_libs, link_dirs) = collect_native_links(root, packages)
+  .Ok(Graph(root, id, root_kind, modules.entries().map(pair => pair.1), link_libs, link_dirs))
 }
 
 pub fn load_project(project_root: String, root_kind: RootKind,
@@ -847,7 +955,7 @@ fn synthetic_test_manifest(base_root: String, base: manifest.Manifest) -> (PkgId
   let empty_dev = Map[String, manifest.Dependency].build { _ => () }
   let synth_m = manifest.Manifest(
     synth_name, base.version, base.entry, base.lib,
-    false, false, ".", new_deps, empty_dev
+    false, false, ".", new_deps, empty_dev, [], []
   )
   let pid = PkgId(synth_name, base.version, paths.canonical(tests_root))
   (pid, tests_root, synth_m)

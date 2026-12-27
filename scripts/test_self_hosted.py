@@ -3973,6 +3973,7 @@ _SUITE_LPT_RANK = {
     "clr_backend": 7,
     "jvm_backend_and_d8": 8,
     "runtime_dir_precedence": 9,
+    "extern_ffi": 9,
     "differential_corpus": 10,
     "package_manifest_sync": 11,
 }
@@ -4313,6 +4314,7 @@ def main():
         "differential_corpus",
         "clr_backend",
         "runtime_dir_precedence",
+        "extern_ffi",
         "plugins_and_parallel",
     ]
     if not args.no_bootstrap:
@@ -4352,6 +4354,7 @@ def main():
         "differential_corpus": lambda: suite_differential_corpus(keel, jobs=corpus_jobs),
         "clr_backend": lambda: suite_clr_backend(keel),
         "runtime_dir_precedence": lambda: suite_runtime_dir_precedence(keel),
+        "extern_ffi": lambda: __import__("test_extern_ffi").run_extern_ffi_suite(keel),
         "plugins_and_parallel": lambda: suite_plugins_and_parallel(keel),
         "bootstrap_fixed_point": lambda: suite_bootstrap_fixed_point(keel),
     }

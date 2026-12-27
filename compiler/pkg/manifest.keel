@@ -12,7 +12,8 @@ pub enum Source { Local(path: String), Builtin(name: String), Git(dep: GitDep) }
 pub record Dependency(source: Source, at: diag.Span, dev: Bool)
 pub record Manifest(name: String, version: String, entry: List[String], lib: List[String],
                     has_explicit_entry: Bool, has_explicit_lib: Bool, src_dir: String,
-                    deps: Map[String, Dependency], dev_deps: Map[String, Dependency])
+                    deps: Map[String, Dependency], dev_deps: Map[String, Dependency],
+                    native_libs: List[String], native_lib_dirs: List[String])
 
 record Line(source: String, size: Int, number: Int, offset: Int, raw: Bytes)
 record Field(value: String, at: diag.Span)
@@ -232,14 +233,69 @@ fn dependency(line: Line, start: Int) -> Result[Source, diag.Diag] / {} {
   if local { .Ok(.Local(field.value)) } else { .Ok(.Builtin(field.value)) }
 }
 
+fn parse_string_array(line: Line, start: Int, key: String) -> Result[List[Field], diag.Diag] / {} {
+  let raw = line.raw
+  if start == raw.len || raw[start] != 91 {
+    return .Err(rest(line, start, "native.${key} requires a string array [...]"))
+  }
+  let mut failure: Option[diag.Diag] = .None
+  let items = List[Field].build { out =>
+    let seen = Set[String].build { dup =>
+      let mut i = skip(raw, start + 1)
+      if i < raw.len && raw[i] == 93 {
+        match require_end(line, i + 1) { .Err(d) => failure = .Some(d), .Ok(_) => () }
+      } else {
+        while i < raw.len && raw[i] != 93 {
+          match quoted(line, i) {
+            .Err(d) => { failure = .Some(d); break },
+            .Ok(val) => {
+              if val.value == "" {
+                failure = .Some(invalid(val.at, "empty entry in native.${key}")); break
+              }
+              if val.value.bytes()[0] == 45 {
+                failure = .Some(invalid(val.at, "native.${key} entry cannot start with '-'")); break
+              }
+              if !dup.insert(val.value) {
+                failure = .Some(invalid(val.at, "duplicate entry '${val.value}' in native.${key}")); break
+              }
+              out.push(val)
+              i = skip(raw, val.at.stop - line.offset)
+              if i == raw.len || raw[i] == 93 { break }
+              if raw[i] != 44 {
+                failure = .Some(rest(line, i, "expected ',' or ']' in native.${key}")); break
+              }
+              let next = skip(raw, i + 1)
+              if next < raw.len && raw[next] == 93 {
+                failure = .Some(invalid(span(line, i, i + 1), "trailing comma not allowed in native.${key}")); break
+              }
+              i = next
+            }
+          }
+        }
+        match failure {
+          .Some(_) => (),
+          .None => if i == raw.len {
+            failure = .Some(rest(line, i, "expected closing ]"))
+          } else {
+            match require_end(line, i + 1) { .Err(d) => failure = .Some(d), .Ok(_) => () }
+          }
+        }
+      }
+    }
+    let _ = seen
+  }
+  match failure { .Some(d) => .Err(d), .None => .Ok(items) }
+}
+
 fn parse_line(line: Line, table: String, tables: scoped mut Set[String],
-              fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency]) -> Result[String, diag.Diag] / {} {
+              fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency],
+              native_fields: scoped mut Map[String, List[Field]]) -> Result[String, diag.Diag] / {} {
   let raw = line.raw
   let lead = skip(raw, 0)
   let body = trim(raw, raw.len)
   if body == "" { return .Ok(table) }
   if body.bytes()[0] == 91 {
-    if body != "[package]" && body != "[dependencies]" && body != "[dev-dependencies]" {
+    if body != "[package]" && body != "[dependencies]" && body != "[dev-dependencies]" && body != "[native]" {
       return .Err(rest(line, lead, "unsupported table"))
     }
     let section = text.decode(body.bytes()[1..<body.byte_len() - 1])
@@ -261,6 +317,13 @@ fn parse_line(line: Line, table: String, tables: scoped mut Set[String],
     let value = quoted(line, start)?
     require_end(line, value.at.stop - line.offset)?
     ignore(fields.insert(key, value))
+  } else if table == "native" {
+    if key != "libs" && key != "lib_dirs" {
+      return .Err(invalid(at, "unknown native field: ${key}"))
+    }
+    if native_fields.contains(key) { return .Err(invalid(at, "duplicate key ${key}")) }
+    let vals = parse_string_array(line, start, key)?
+    ignore(native_fields.insert(key, vals))
   } else {
     let dev = table == "dev-dependencies"
     match deps.get(key) {
@@ -275,7 +338,8 @@ fn parse_line(line: Line, table: String, tables: scoped mut Set[String],
 }
 
 fn lines(source: String, raw: Bytes, tables: scoped mut Set[String],
-         fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency]) -> Result[Unit, diag.Diag] / {} {
+         fields: scoped mut Map[String, Field], deps: scoped mut Map[String, Dependency],
+         native_fields: scoped mut Map[String, List[Field]]) -> Result[Unit, diag.Diag] / {} {
   let mut table = ""
   let mut number = 1
   let mut start = 0
@@ -283,7 +347,7 @@ fn lines(source: String, raw: Bytes, tables: scoped mut Set[String],
   while i <= raw.len {
     if i == raw.len || raw[i] == 10 {
       let line = Line(source, raw.len, number, start, uncomment(raw[start..<i]))
-      table = parse_line(line, table, tables, fields, deps)?
+      table = parse_line(line, table, tables, fields, deps, native_fields)?
       number = number + 1
       start = i + 1
     }
@@ -319,9 +383,12 @@ pub fn parse(source: String, contents: String) -> Result[Manifest, diag.Diag] / 
   let raw = contents.bytes()
   let mut status: Result[Unit, diag.Diag] = .Ok(unit)
   let mut values: Map[String, Field] = Map[String, Field].build { out => () }
+  let mut native_values: Map[String, List[Field]] = Map[String, List[Field]].build { out => () }
   let deps = Map[String, Dependency].build { deps =>
     values = Map[String, Field].build { fields =>
-      ignore(Set[String].build { tables => status = lines(source, raw, tables, fields, deps) })
+      native_values = Map[String, List[Field]].build { nf =>
+        ignore(Set[String].build { tables => status = lines(source, raw, tables, fields, deps, nf) })
+      }
     }
   }
   status?
@@ -339,6 +406,9 @@ pub fn parse(source: String, contents: String) -> Result[Manifest, diag.Diag] / 
       false => ()
     })
   }
+  let empty_strs: List[String] = []
+  let native_libs = match native_values.get("libs") { .Some(xs) => xs.map(f => f.value), .None => empty_strs }
+  let native_lib_dirs = match native_values.get("lib_dirs") { .Some(xs) => xs.map(f => f.value), .None => empty_strs }
   .Ok(Manifest(name.value, version.value, entry_path, lib_path, values.contains("entry"),
-               values.contains("lib"), src.value, deps, dev_deps))
+               values.contains("lib"), src.value, deps, dev_deps, native_libs, native_lib_dirs))
 }

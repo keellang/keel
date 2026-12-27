@@ -1847,6 +1847,7 @@ _CI_CLANG_SUITES = frozenset({
     "cli_pkg_opt_interop_host",
     "bootstrap_fixed_point",
     "plugins_and_parallel",
+    "extern_ffi",
 })
 _CI_Z3_SUITES = frozenset({
     "keel_unit_and_pkg_tests",
