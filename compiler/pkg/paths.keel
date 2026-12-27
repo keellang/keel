@@ -58,15 +58,44 @@ fn start_dir(base: String, rel: String, parts: List[String]) -> (String, Int) / 
   (base, 0)
 }
 
+pub enum SourceKind { KindKeel, KindSkeg }
+
+pub fn source_ext(kind: SourceKind) -> String / {} = match kind {
+  .KindKeel => ".keel",
+  .KindSkeg => ".skeg"
+}
+
+pub fn is_keel_path(p: String) -> Bool / {} {
+  let b = p.bytes()
+  b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel"
+}
+
+pub fn is_skeg_path(p: String) -> Bool / {} {
+  let b = p.bytes()
+  b.len >= 5 && b[(b.len - 5)..<b.len] == b".skeg"
+}
+
+pub fn strip_source_ext(p: String) -> Option[(String, SourceKind)] / {} {
+  let b = p.bytes()
+  if b.len < 5 { return .None }
+  let tail = b[(b.len - 5)..<b.len]
+  if tail == b".keel" {
+    return .Some((text.decode(b[0..<(b.len - 5)]), .KindKeel))
+  }
+  if tail == b".skeg" {
+    return .Some((text.decode(b[0..<(b.len - 5)]), .KindSkeg))
+  }
+  .None
+}
+
 // A pure single-file parse has no working directory. Fold components
 // lexically, keeping a relative source relative to the caller.
 pub fn single(source: String) -> (String, String) / {} {
   let file = slashes(source)
-  let name = path.basename(file).bytes()
-  let stop = name.len - 5
-  let stem = if stop > 0 && name[stop..<name.len] == b".keel" {
-    text.decode(name[0..<stop])
-  } else { "<single>" }
+  let stem = match strip_source_ext(path.basename(file)) {
+    .Some((s, _)) if s != "" => s,
+    _ => "<single>"
+  }
   let dir = parent(file)
   let parts = text.split(dir, 47)
   let (base, first) = start_dir(".", dir, parts)
@@ -171,25 +200,38 @@ pub fn builtin_std(cwd: String, std_dir: Option[String]) -> Result[String, diag.
     "builtin std package not found (expected toolchain std/keel.toml or KEEL_STD_DIR)", []))
 }
 
+fn is_source_file(file: String) -> Bool / IO = match io.metadata(file) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(file) {
+    .Ok(target) => match io.metadata(target) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
 // Retain the manifest's src_dir spelling in diagnostics, even for ".".
-pub fn display(root: String, src: String, parts: List[String], win: Bool) -> String / {} {
+pub fn display_with_kind(root: String, src: String, parts: List[String],
+                         kind: SourceKind, win: Bool) -> String / {} {
   let sep = if win { "\\" } else { "/" }
   let prefix = if root.bytes()[root.byte_len() - 1] == 47 {
     root
   } else { root.concat(sep) }
   let last = src.bytes()[src.byte_len() - 1]
   let middle = if last == 47 || (win && last == 92) { src } else { src.concat(sep) }
-  "${prefix}${middle}${parts.join(sep)}.keel"
+  "${prefix}${middle}${parts.join(sep)}${source_ext(kind)}"
 }
+
+pub fn display(root: String, src: String, parts: List[String], win: Bool) -> String / {} =
+  display_with_kind(root, src, parts, .KindKeel, win)
 
 // Case-insensitive filesystems can open a differently cased name. Check
 // both the leaf and its directories against the actual directory entries.
-fn verify_casing(root: String, parts: List[String]) -> Result[Unit, diag.Diag] / IO {
+pub fn verify_casing_ext(root: String, parts: List[String], ext: String) -> Result[Unit, diag.Diag] / IO {
   let mut dir = root
   let mut i = 0
   while i < parts.len {
     let leaf = i + 1 == parts.len
-    let name = if leaf { parts[i].concat(".keel") } else { parts[i] }
+    let name = if leaf { parts[i].concat(ext) } else { parts[i] }
     match io.read_dir(dir) {
       .Ok(entries) => {
         let mut j = 0
@@ -213,14 +255,70 @@ fn verify_casing(root: String, parts: List[String]) -> Result[Unit, diag.Diag] /
   .Ok(unit)
 }
 
-pub fn read_module(src: String, parts: List[String], file: String, win: Bool) -> Result[Bytes, diag.Diag] / IO {
-  if win { verify_casing(src, parts)? }
-  let target = path.join(src, parts.join("/").concat(".keel"))
+fn verify_casing(root: String, parts: List[String]) -> Result[Unit, diag.Diag] / IO =
+  verify_casing_ext(root, parts, ".keel")
+
+pub fn select_module_source(src_dir: String, parts: List[String],
+                            win: Bool) -> Result[(String, SourceKind), diag.Diag] / IO {
+  let rel_stem = parts.join("/")
+  let keel_path = path.join(src_dir, rel_stem.concat(".keel"))
+  let skeg_path = path.join(src_dir, rel_stem.concat(".skeg"))
+  let has_keel = is_source_file(keel_path)
+  let has_skeg = is_source_file(skeg_path)
+  if has_keel && has_skeg {
+    return .Err(diag.Diag("E_DUPLICATE",
+      "ambiguous module identity: both '${keel_path}' and '${skeg_path}' map to the same module", []))
+  }
+  if has_keel {
+    verify_casing_ext(src_dir, parts, ".keel")?
+    return .Ok((keel_path, .KindKeel))
+  }
+  if has_skeg {
+    verify_casing_ext(src_dir, parts, ".skeg")?
+    return .Ok((skeg_path, .KindSkeg))
+  }
+  let _ = win
+  .Err(diag.Diag("E_NO_ENTRY", "missing module ${keel_path}", []))
+}
+
+pub fn check_explicit_source_collision(phys_file: String, win: Bool) -> Result[SourceKind, diag.Diag] / IO {
+  let (stem, kind) = match strip_source_ext(phys_file) {
+    .Some(pair) => pair,
+    .None => return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg source file: ${phys_file}", []))
+  }
+  let sibling_kind: SourceKind = match kind {
+    .KindKeel => .KindSkeg,
+    .KindSkeg => .KindKeel
+  }
+  let sibling_path = stem.concat(source_ext(sibling_kind))
+  if is_source_file(phys_file) && is_source_file(sibling_path) {
+    let keel_path = match kind { .KindKeel => phys_file, .KindSkeg => sibling_path }
+    let skeg_path = match kind { .KindKeel => sibling_path, .KindSkeg => phys_file }
+    return .Err(diag.Diag("E_DUPLICATE",
+      "ambiguous module identity: both '${keel_path}' and '${skeg_path}' map to the same module", []))
+  }
+  let _ = win
+  .Ok(kind)
+}
+
+pub fn read_module_selected(src: String, parts: List[String], file: String,
+                            win: Bool) -> Result[(String, SourceKind, Bytes), diag.Diag] / IO {
+  let (target, kind) = match select_module_source(src, parts, win) {
+    .Ok(pair) => pair,
+    .Err(d) => {
+      if d.code == "E_NO_ENTRY" {
+        return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
+      }
+      return .Err(d)
+    }
+  }
   match io.read_file_bytes(target) {
-    .Ok(source) => {
-      if !win { verify_casing(src, parts)? }
-      .Ok(source)
-    },
+    .Ok(source) => .Ok((target, kind, source)),
     .Err(_) => .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
   }
+}
+
+pub fn read_module(src: String, parts: List[String], file: String, win: Bool) -> Result[Bytes, diag.Diag] / IO {
+  let (_, _, source) = read_module_selected(src, parts, file, win)?
+  .Ok(source)
 }
