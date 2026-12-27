@@ -377,7 +377,7 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
             '  }\n'
             '}\n',
         )
-        proj_exe = os.path.join(tmp, "ffi_proj" + EXE_EXT)
+        proj_exe = os.path.join(tmp, "ffi_proj_bin" + EXE_EXT)
         _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
         p_out1 = _run([proj_exe], env=env).stdout.decode("utf-8").strip()
         assert p_out1 == "proj=42:1", f"project v1 mismatch: {p_out1!r}"
