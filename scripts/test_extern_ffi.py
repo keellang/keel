@@ -151,6 +151,7 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         env = dict(os.environ)
         env["KEEL_JOBS"] = "2"
         env["KEEL_HOME"] = os.path.join(tmp, "keel_home")
+        env["KEEL_STD_DIR"] = os.path.join(REPO, "std")
         cache_dir = os.path.join(tmp, "build_cache")
         os.makedirs(env["KEEL_HOME"], exist_ok=True)
         os.makedirs(cache_dir, exist_ok=True)
