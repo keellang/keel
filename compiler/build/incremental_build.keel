@@ -492,7 +492,7 @@ fn dag_worker_handle_task(
   let (source, tree) = match graph.parse_module_host_cfg(pm.dpm_file, raw_bytes, is_test) {
     .Ok(pair) => pair, .Err(_) => { ignore(io.println("ERR ${idx}")); return () }
   }
-  let mu = graph.ModUnit(pm.dpm_id, pm.dpm_file, source, tree, mu_deps)
+  let mu = graph.ModUnit(pm.dpm_id, pm.dpm_file, source, tree, mu_deps, "")
   let kmi_key = match sf.module_kmi_key_with_digests(stamp, pre_dig, mu, dep => {
     match digest_map.get(mod_id_key(dep)) { .Some(pair) => pair, .None => ("", "") }
   }) {
@@ -812,6 +812,9 @@ fn prescan_and_run_dag_pool(
 ) -> Bool / {IO, Mut} {
   let n = g.mg_order.len
   if workers <= 1 || !cache_writable(policy) || n < 2 || is_wave_worker() { return false }
+  let mut has_ext_macro = false
+  g.mg_order.for_each(mu => if mu.mu_macro_digest != "" { has_ext_macro = true })
+  if has_ext_macro { return false }
   let prescan_sig_map = MutMap[String, (st.PubSig, st.InternalSig)].new()
   let prescan_dig_map = MutMap[String, (String, String)].new()
   let done_ksig = MutMap[Int, String].new()
@@ -1639,6 +1642,7 @@ fn compute_early_bin_key(
     while mi < g.mg_order.len {
       let mu = g.mg_order[mi]
       push_raw(buf, "m:${mod_id_key(mu.mu_id)}:${mu.mu_file.byte_len()}:${mu.mu_file}:${blake.hash_string(mu.mu_source)}\u{0000}".bytes())
+      if mu.mu_macro_digest != "" { push_raw(buf, "mc:${mu.mu_macro_digest}\u{0000}".bytes()) }
       let mut di = 0
       while di < mu.mu_deps.len {
         push_raw(buf, "d:${mod_id_key(mu.mu_deps[di])}\u{0000}".bytes())
@@ -1882,7 +1886,7 @@ pub fn record_early_bin_hit() -> Stats / IO {
   stats
 }
 
-pub fn test_batch_key(policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+pub fn test_batch_key_with_egraph(policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_egraph: Bool, opt_reuse: Bool,
     runtime_dir: String, g: graph.Graph, stamp: String, files: List[String]) -> Result[Option[String], String] / {IO, Mut} {
   if cache_disabled(policy) || debug || verify_cache { return .Ok(.None) }
   let clang_bin = lc.find_clang(.None)?
@@ -1891,10 +1895,15 @@ pub fn test_batch_key(policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_re
   let leaf_fp = clang_fingerprint(clang_bin, "-O0", false, af)?
   let manifest = files.join("\u{0000}")
   let identity = "test-batch-v1:${blake.hash_string(manifest)}"
-  compute_early_bin_key(stamp, "${dep_fp}:${leaf_fp}", "dep:-O1;leaf:-O0", false, false, false, .None, false, false, opt_reuse,
+  let opt_ir = opt_egraph
+  compute_early_bin_key(stamp, "${dep_fp}:${leaf_fp}", "dep:-O1;leaf:-O0", opt_ir, opt_egraph, false, .None, false, false, opt_reuse,
     .ArchHost, runtime_headers_digest(runtime_dir)?, link.prelude_digest()?,
     lc.native.runtime_sources_for_exe(runtime_dir)?, g, .Some(identity), lc.native.empty_link_spec())
 }
+
+pub fn test_batch_key(policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+    runtime_dir: String, g: graph.Graph, stamp: String, files: List[String]) -> Result[Option[String], String] / {IO, Mut} =
+  test_batch_key_with_egraph(policy, verify_cache, debug, false, opt_reuse, runtime_dir, g, stamp, files)
 
 pub fn check_test_graph_cached(
   policy: bc.Policy, jobs_override: Option[Int], g: graph.Graph, stamp: String, overlay: Option[(String, String, String)]
@@ -1904,8 +1913,8 @@ pub fn check_test_graph_cached(
   .Ok(CachedGraph(linked, kh, km, vr, sh, sm, pre_dig, unit_keys, sigs))
 }
 
-pub fn build_cached_test_graph(
-  policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+pub fn build_cached_test_graph_with_egraph(
+  policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_egraph: Bool, opt_reuse: Bool,
   jobs_override: Option[Int], runtime_dir: String, output: String,
   g: graph.Graph, cg: CachedGraph, entry_override: Option[String], stamp: String, batch_key: Option[String]
 ) -> Result[Stats, String] / {IO, Mut} {
@@ -1935,8 +1944,9 @@ pub fn build_cached_test_graph(
       .Some((lopt, lfp, _)) => ("${dep_fp}:${lfp}", "dep:${dep_opt};leaf:${lopt}"),
       .None => (dep_fp, dep_opt)
     }
+    let opt_ir = opt_egraph
     early_bin_key = compute_early_bin_key(
-      stamp, composite_fp, composite_opt, false, false, false, .None, false, debug, opt_reuse,
+      stamp, composite_fp, composite_opt, opt_ir, opt_egraph, false, .None, false, debug, opt_reuse,
       .ArchHost, headers_digest, cg.cg_pre_dig, c_files, g, entry_override, lc.native.empty_link_spec()
     )?
     match early_bin_key {
@@ -1953,13 +1963,23 @@ pub fn build_cached_test_graph(
     }
   }
   let dep_fp_opt: Option[String] = if disabled { .None } else { .Some(dep_fp) }
+  let opt_ir = opt_egraph
   finish_project_build_ex(
-    policy, verify_cache, stamp, clang_bin, dep_opt, false, false, false, .None, false, debug, opt_reuse,
+    policy, verify_cache, stamp, clang_bin, dep_opt, opt_ir, opt_egraph, false, .None, false, debug, opt_reuse,
     .ArchHost, jobs_override, headers_digest, runtime_dir, c_files, dep_fp_opt, leaf_opt_set, output, early_bin_key,
     raw_linked, cg.cg_kmi_hits, cg.cg_kmi_misses, cg.cg_verify_retries, cg.cg_sig_hits, cg.cg_sig_misses,
     cg.cg_pre_dig, cg.cg_unit_keys, lc.native.LinkSpec(g.mg_link_libs, g.mg_link_dirs)
   )
 }
+
+pub fn build_cached_test_graph(
+  policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
+  jobs_override: Option[Int], runtime_dir: String, output: String,
+  g: graph.Graph, cg: CachedGraph, entry_override: Option[String], stamp: String, batch_key: Option[String]
+) -> Result[Stats, String] / {IO, Mut} =
+  build_cached_test_graph_with_egraph(
+    policy, verify_cache, debug, false, opt_reuse, jobs_override, runtime_dir, output, g, cg, entry_override, stamp, batch_key
+  )
 
 pub fn build_test_graph_with_options_jobs(
   policy: bc.Policy, verify_cache: Bool, debug: Bool, opt_reuse: Bool,
@@ -2190,10 +2210,7 @@ pub fn build_checked_library_with_options(
   debug: Bool, opt_reuse: Bool, arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
   runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} =
-  build_checked_library_with_egraph(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, false, verify_opt, opt_hints, opt_hints_strict,
-    debug, opt_reuse, arch, lib_kind, c_prefix, runtime_dir, output, cp
-  )
+  build_checked_library_with_egraph(policy, verify_cache, clang, opt_flag, opt_ir_flag, false, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, arch, lib_kind, c_prefix, runtime_dir, output, cp)
 
 pub fn build_checked_library_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -2201,10 +2218,7 @@ pub fn build_checked_library_with_hints(
   debug: Bool, arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
   runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} =
-  build_checked_library_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
-    debug, false, arch, lib_kind, c_prefix, runtime_dir, output, cp
-  )
+  build_checked_library_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict, debug, false, arch, lib_kind, c_prefix, runtime_dir, output, cp)
 
 pub fn build_checked_library_with_reuse(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -2212,10 +2226,7 @@ pub fn build_checked_library_with_reuse(
   arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
   runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} =
-  build_checked_library_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false,
-    debug, opt_reuse, arch, lib_kind, c_prefix, runtime_dir, output, cp
-  )
+  build_checked_library_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, opt_reuse, arch, lib_kind, c_prefix, runtime_dir, output, cp)
 
 pub fn build_checked_library(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -2223,10 +2234,7 @@ pub fn build_checked_library(
   arch: lc.native.ArchSpec, lib_kind: lc.native.LibKind, c_prefix: String,
   runtime_dir: String, output: String, cp: checker.CheckedProject
 ) -> Result[(exports.ExportManifest, Stats), String] / {IO, Mut} =
-  build_checked_library_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false,
-    debug, false, arch, lib_kind, c_prefix, runtime_dir, output, cp
-  )
+  build_checked_library_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, false, arch, lib_kind, c_prefix, runtime_dir, output, cp)
 
 pub fn run_checked_project_live(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
@@ -2311,50 +2319,35 @@ pub fn run_project_graph_live_with_options_jobs(
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
   debug: Bool, opt_reuse: Bool, jobs_override: Option[Int], args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} =
-  run_project_graph_live_with_egraph(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, false, verify_opt, opt_hints, opt_hints_strict,
-    debug, opt_reuse, jobs_override, args, runtime_dir, g
-  )
+  run_project_graph_live_with_egraph(policy, verify_cache, clang, opt_flag, opt_ir_flag, false, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, jobs_override, args, runtime_dir, g)
 
 pub fn run_project_graph_live_with_options(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
   debug: Bool, opt_reuse: Bool, args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} =
-  run_project_graph_live_with_options_jobs(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
-    debug, opt_reuse, .None, args, runtime_dir, g
-  )
+  run_project_graph_live_with_options_jobs(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict, debug, opt_reuse, .None, args, runtime_dir, g)
 
 pub fn run_project_graph_live_with_hints(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, opt_hints: Option[String], opt_hints_strict: Bool,
   debug: Bool, args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} =
-  run_project_graph_live_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict,
-    debug, false, args, runtime_dir, g
-  )
+  run_project_graph_live_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, opt_hints, opt_hints_strict, debug, false, args, runtime_dir, g)
 
 pub fn run_project_graph_live_with_reuse(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool, opt_reuse: Bool,
   args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} =
-  run_project_graph_live_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false,
-    debug, opt_reuse, args, runtime_dir, g
-  )
+  run_project_graph_live_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, opt_reuse, args, runtime_dir, g)
 
 pub fn run_project_graph_live(
   policy: bc.Policy, verify_cache: Bool, clang: Option[String], opt_flag: Option[String],
   opt_ir_flag: Option[Bool], verify_opt: Bool, debug: Bool,
   args: List[String], runtime_dir: String, g: graph.Graph
 ) -> Result[(Int, Stats), String] / {IO, Mut} =
-  run_project_graph_live_with_options(
-    policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false,
-    debug, false, args, runtime_dir, g
-  )
+  run_project_graph_live_with_options(policy, verify_cache, clang, opt_flag, opt_ir_flag, verify_opt, .None, false, debug, false, args, runtime_dir, g)
 
 fn build_single_file_rt_inputs(
   policy: bc.Policy, verify_cache: Bool, clang_bin: String, opt: String, debug: Bool,

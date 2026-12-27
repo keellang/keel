@@ -755,6 +755,23 @@ class Runtime {
       case "String_op": case "Slice_op": return stringOp(at, imm, a, b, c);
       case "Tuple_make": return tuple(args);
       case "Tuple_get": return a.items[imm];
+      case "Any_box": {
+        const schema = this.schemas.get("TypeInfo");
+        if (!schema) return invalid("Any_box");
+        const vals = new Array(schema.fields.length);
+        vals[schema.indexMap.get("id")] = BigInt(imm[0]);
+        vals[schema.indexMap.get("name")] = imm[1];
+        return tuple([{ k: schema.kind, owner: "TypeInfo", schema, vals }, a]);
+      }
+      case "Any_type_info": return a.items[0];
+      case "Any_cast": {
+        const info = a.items[0];
+        const idVal = info.vals[info.schema.indexMap.get("id")];
+        const nameVal = info.vals[info.schema.indexMap.get("name")];
+        return (idVal === BigInt(imm[0]) && nameVal === imm[1])
+          ? variant("Option", "Some", [a.items[1]])
+          : variant("Option", "None", []);
+      }
       case "Payload": return variantItem(a, imm);
       case "Construct": {
         const schema = this.schemas.get(imm);

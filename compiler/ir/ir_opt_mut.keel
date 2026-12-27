@@ -840,11 +840,35 @@ fn add_list[T](m: MutMap[Int, List[T]], k: Int, v: T) -> Unit / Mut {
 }
 
 fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
-  if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t)); post.push(id) }
+  if !seen.insert(id) { return unit }
+  let stack = MutList[(Int, List[Int], Int)].new()
+  stack.push((id, targets(need(blocks.get(id))), 0))
+  while stack.len > 0 {
+    let top_i = stack.len - 1
+    let (cur, ts, ti) = stack[top_i]
+    if ti < ts.len {
+      stack.set(top_i, (cur, ts, ti + 1))
+      let nxt = ts[ti]
+      if seen.insert(nxt) {
+        stack.push((nxt, targets(need(blocks.get(nxt))), 0))
+      }
+    } else {
+      ignore(stack.pop())
+      post.push(cur)
+    }
+  }
 }
 
 fn reach(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], id: Int) -> Unit / Mut {
-  if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => reach(blocks, seen, t)) }
+  if !seen.insert(id) { return unit }
+  let work = MutList[Int].new()
+  work.push(id)
+  let mut wi = 0
+  while wi < work.len {
+    let cur = work[wi]
+    wi = wi + 1
+    targets(need(blocks.get(cur))).for_each(t => if seen.insert(t) { work.push(t) })
+  }
 }
 
 fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
@@ -1068,7 +1092,7 @@ record MutForward(
   gvn_pure: MutMap[String, Int], fresh: MutList[Int], devirt_closures: MutSet[Int]
 )
 
-fn visit_dom_mut(raw: MutForward, bid: Int, in_field: MutMap[(Int, String), Int]) -> Unit / Mut {
+fn visit_dom_block(raw: MutForward, bid: Int, in_field: MutMap[(Int, String), Int]) -> (MutForward, MutMap[(Int, String), Int], List[String]) / Mut {
   let at_barrier = raw.g.barrier.contains(bid)
   let p = if at_barrier { raw.copy(gvn_pure = MutMap[String, Int].new()) } else { raw }
   let gvn_cell = MutMap[Int, Int].new()
@@ -1195,19 +1219,35 @@ fn visit_dom_mut(raw: MutForward, bid: Int, in_field: MutMap[(Int, String), Int]
   }
   let t = fold_term(p.d, p.s, p.enable_fold, p.enable_alg, p.enable_cfg, p.st, subst_term(p.s, b.term))
   ignore(p.g.blocks.insert(bid, b.copy(code = out.snapshot(), term = t)))
-  match p.g.children.get(bid) {
-    .Some(xs) => xs.for_each(ch => {
+  (p, gvn_field, pure_keys.snapshot())
+}
+
+fn visit_dom_mut(root: MutForward, root_bid: Int, root_field: MutMap[(Int, String), Int]) -> Unit / Mut {
+  // Explicit stack avoids 512-frame overflow on deep dominator trees in compiler self-opt.
+  let stack = MutList[(MutForward, Int, List[String], List[Int], Int, MutMap[(Int, String), Int])].new()
+  let (p0, gf0, pk0) = visit_dom_block(root, root_bid, root_field)
+  let kids0: List[Int] = match p0.g.children.get(root_bid) { .Some(xs) => xs, .None => [] }
+  stack.push((p0, root_bid, pk0, kids0, 0, gf0))
+  while stack.len > 0 {
+    let top_i = stack.len - 1
+    let (p, bid, pure_keys, kids, ki, gvn_field) = stack[top_i]
+    if ki < kids.len {
+      stack.set(top_i, (p, bid, pure_keys, kids, ki + 1, gvn_field))
+      let ch = kids[ki]
       let child_field = if p.enable_gvn && !p.g.barrier.contains(ch) && ch != p.entry {
         match p.g.preds.get(ch) {
           .Some(ps) if ps.len == 1 && ps[0] == bid => clone_field_map(gvn_field),
           _ => MutMap[(Int, String), Int].new()
         }
       } else { MutMap[(Int, String), Int].new() }
-      visit_dom_mut(p, ch, child_field)
-    }),
-    .None => unit
+      let (pc, gfc, pkc) = visit_dom_block(p, ch, child_field)
+      let kidsc: List[Int] = match pc.g.children.get(ch) { .Some(xs) => xs, .None => [] }
+      stack.push((pc, ch, pkc, kidsc, 0, gfc))
+    } else {
+      pure_keys.for_each(k => ignore(p.gvn_pure.remove(k)))
+      ignore(stack.pop())
+    }
   }
-  pure_keys.snapshot().for_each(k => ignore(p.gvn_pure.remove(k)))
 }
 
 fn local_forward(enable_fold: Bool, enable_alg: Bool, enable_proj: Bool,

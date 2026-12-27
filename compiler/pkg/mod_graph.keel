@@ -2,10 +2,12 @@ package keel_compiler version "1.4.0"
 module pkg.mod_graph
 
 import package std module path
+import module support.blake256
 import module support.diag
 import module syntax.ast
 import module syntax.attrs
 import module syntax.lexer
+import module syntax.macros
 import module syntax.parser
 import module pkg.manifest
 import module pkg.git_validate as gv
@@ -16,7 +18,7 @@ import module pkg.text
 pub record PkgId(pk_name: String, pk_version: String, pk_root: String)
 pub record ModId(md_pkg: PkgId, md_path: List[String])
 pub record ModUnit(mu_id: ModId, mu_file: String, mu_source: String,
-                   mu_ast: ast.File, mu_deps: List[ModId])
+                   mu_ast: ast.File, mu_deps: List[ModId], mu_macro_digest: String)
 pub enum RootKind { RootEntry, RootLib, RootTestUnit, RootTestIntegration }
 pub record Graph(mg_root_pkg: PkgId, mg_root_mod: ModId,
                  mg_root_kind: RootKind, mg_order: List[ModUnit],
@@ -100,7 +102,7 @@ pub fn single_file_with_cfg(source: String, text: String, root_kind: RootKind,
   let pkg = PkgId("<single>", "0.0.0", dir)
   let id = ModId(pkg, [stem])
   let file = parser.parse_file_with_cfg(source, text, env)?
-  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [])], [], []))
+  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [], "")], [], []))
 }
 
 pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} =
@@ -449,8 +451,155 @@ record ParsedMod(
   pm_file: String,
   pm_source: String,
   pm_ast: ast.File,
-  pm_imports: List[ast.ImportDecl]
+  pm_imports: List[ast.ImportDecl],
+  pm_is_macro: Bool,
+  pm_tokens: List[lexer.Token],
+  pm_locals: List[macros.MacroDef]
 )
+
+record MacroCtx(
+  next_env_id: Int,
+  envs: List[macros.ModuleMacros],
+  by_key: List[(String, macros.ModuleMacros)]
+)
+
+fn find_mod_macros(mctx: scoped mut MacroCtx, key: String) -> Option[macros.ModuleMacros] / {} {
+  let mut i = 0
+  while i < mctx.by_key.len {
+    if mctx.by_key[i].0 == key { return .Some(mctx.by_key[i].1) }
+    i = i + 1
+  }
+  .None
+}
+
+fn push_mod_macros(mctx: scoped mut MacroCtx, key: String, mm: macros.ModuleMacros) -> Unit / {} {
+  mctx.envs = List[macros.ModuleMacros].build { out =>
+    let mut i = 0
+    while i < mctx.envs.len { out.push(mctx.envs[i]); i = i + 1 }
+    out.push(mm)
+  }
+  mctx.by_key = List[(String, macros.ModuleMacros)].build { out =>
+    let mut i = 0
+    while i < mctx.by_key.len { out.push(mctx.by_key[i]); i = i + 1 }
+    out.push((key, mm))
+  }
+}
+
+fn tok_is_kw(t: lexer.Token, word: String) -> Bool / {} = t.kind == lexer.TokKind.Id(word)
+fn tok_is_sym(t: lexer.Token, op: String) -> Bool / {} = t.kind == lexer.TokKind.Sym(op)
+fn tok_as_id(t: lexer.Token) -> Option[String] / {} = match t.kind { .Id(s) => .Some(s), _ => .None }
+
+fn scan_qual_toks(tokens: List[lexer.Token], start: Int) -> (List[String], Int) / {} {
+  let mut i = start
+  let segs = List[String].build { out =>
+    let first_opt: Option[String] = if i < tokens.len { tok_as_id(tokens[i]) } else { .None }
+    match first_opt {
+      .Some(first) => {
+        out.push(first)
+        i = i + 1
+        while i + 1 < tokens.len && tok_is_sym(tokens[i], ".") {
+          match tok_as_id(tokens[i + 1]) {
+            .Some(seg) => { out.push(seg); i = i + 2 },
+            .None => break
+          }
+        }
+      },
+      .None => unit
+    }
+  }
+  (segs, i)
+}
+
+fn scan_opt_alias_toks(tokens: List[lexer.Token], start: Int) -> (Option[String], Int) / {} {
+  if start + 1 < tokens.len && tok_is_kw(tokens[start], "as") {
+    match tok_as_id(tokens[start + 1]) {
+      .Some(a) => return (.Some(a), start + 2),
+      .None => unit
+    }
+  }
+  (.None, start)
+}
+
+fn scan_imports_from_tokens(tokens: List[lexer.Token]) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out =>
+    let mut i = 0
+    while i < tokens.len {
+      if tok_is_sym(tokens[i], "#") && i + 1 < tokens.len && tok_is_sym(tokens[i + 1], "[") {
+        let mut depth = 0
+        i = i + 1
+        while i < tokens.len {
+          if tok_is_sym(tokens[i], "[") { depth = depth + 1 }
+          else if tok_is_sym(tokens[i], "]") {
+            depth = depth - 1
+            if depth == 0 { i = i + 1; break }
+          }
+          i = i + 1
+        }
+        continue
+      }
+      let is_pub = tok_is_kw(tokens[i], "pub") && i + 1 < tokens.len && tok_is_kw(tokens[i + 1], "import")
+      if is_pub || tok_is_kw(tokens[i], "import") {
+        let start_at = tokens[i].at
+        let j = if is_pub { i + 2 } else { i + 1 }
+        if j < tokens.len && tok_is_kw(tokens[j], "module") {
+          let (path, after_p) = scan_qual_toks(tokens, j + 1)
+          if path.len > 0 {
+            let (alias_opt, next_i) = scan_opt_alias_toks(tokens, after_p)
+            let end_at = if next_i > 0 { tokens[next_i - 1].at } else { start_at }
+            out.push(ast.ImportDecl(is_pub, .ImpModule(path, alias_opt), diag.span_through(start_at, end_at)))
+            i = next_i
+            continue
+          }
+        } else if j < tokens.len && tok_is_kw(tokens[j], "package") {
+          if j + 1 < tokens.len {
+            match tok_as_id(tokens[j + 1]) {
+              .Some(pname) => {
+                let mut k = j + 2
+                let mut ver: Option[String] = .None
+                if k + 1 < tokens.len && tok_is_kw(tokens[k], "version") {
+                  match tokens[k + 1].kind {
+                    .Str(v) => { ver = .Some(v); k = k + 2 },
+                    _ => unit
+                  }
+                }
+                let mut mod_opt: Option[List[String]] = .None
+                if k < tokens.len && tok_is_kw(tokens[k], "module") {
+                  let (mp, after_mp) = scan_qual_toks(tokens, k + 1)
+                  if mp.len > 0 {
+                    mod_opt = .Some(mp)
+                    k = after_mp
+                  }
+                }
+                let (alias_opt, next_i) = scan_opt_alias_toks(tokens, k)
+                let end_at = if next_i > 0 { tokens[next_i - 1].at } else { start_at }
+                out.push(ast.ImportDecl(is_pub, .ImpPackage(pname, ver, mod_opt, alias_opt), diag.span_through(start_at, end_at)))
+                i = next_i
+                continue
+              },
+              .None => unit
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+fn import_ns_alias(imp: ast.ImportDecl) -> String / {} = match imp.imp_kind {
+  .ImpModule(_, .Some(a)) => a,
+  .ImpModule(path, .None) => if path.len > 0 { path[path.len - 1] } else { "" },
+  .ImpPackage(_, _, _, .Some(a)) => a,
+  .ImpPackage(_, _, .Some(path), .None) => if path.len > 0 { path[path.len - 1] } else { "" },
+  .ImpPackage(name, _, .None, .None) => name,
+  .ImpExtension(_, _) => ""
+}
+
+fn prepend_seg(head: String, tail: List[String]) -> List[String] / {} =
+  List[String].build { out =>
+    out.push(head)
+    let mut i = 0
+    while i < tail.len { out.push(tail[i]); i = i + 1 }
+  }
 
 fn req_cache_key(id: ModId, disp_ov: Option[String], disk_ov: Option[String]) -> String / {} {
   let base = "${id.md_pkg.pk_root}/${id.md_path.join(".")}"
@@ -492,32 +641,50 @@ fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String]
   .Ok((file, raw))
 }
 
-fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv) -> Result[ParsedMod, diag.Diag] / {} {
-  let (source, tree) = parse_module_with_cfg(file, raw, env)?
-  let imps = collect_imports(tree)
-  .Ok(ParsedMod(file, source, tree, imps))
+fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv,
+                   pkg_key: String, pkg_name: String) -> Result[ParsedMod, diag.Diag] / {} {
+  let toks = lexer.lex_bytes(file, raw)?
+  if !macros.has_macro_syntax(toks) {
+    let tree = parser.parse_expanded_tokens_with_cfg(toks, env, false)?
+    let source = match raw.to_string() {
+      .Ok(text) => text,
+      .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
+    }
+    let imps = collect_imports(tree)
+    return .Ok(ParsedMod(file, source, tree, imps, false, [], []))
+  }
+  let (locals, stripped) = macros.collect_module_macros(toks, env, 0, pkg_key, pkg_name)?
+  let source = match raw.to_string() {
+    .Ok(text) => text,
+    .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
+  }
+  let imps = scan_imports_from_tokens(stripped)
+  let empty_ast = ast.File(.None, .None, [], [])
+  .Ok(ParsedMod(file, source, empty_ast, imps, true, stripped, locals))
 }
 
-fn parse_padded_slot(slot: Option[(String, Bytes)], env: attrs.CfgEnv) -> Option[Result[ParsedMod, diag.Diag]] / {} =
+fn pkg_macro_key(pkg: PkgId) -> String / {} = "${pkg.pk_name}@${pkg.pk_version}@${pkg.pk_root}"
+
+fn parse_padded_slot(slot: Option[(String, Bytes, String, String)], env: attrs.CfgEnv) -> Option[Result[ParsedMod, diag.Diag]] / {} =
   match slot {
-    .Some((file, raw)) => .Some(parse_raw_entry(file, raw, env)),
+    .Some((file, raw, pk, pn)) => .Some(parse_raw_entry(file, raw, env, pk, pn)),
     .None => .None
   }
 
 // Dispatch pure lexing + parsing + import collection across worker threads via par.map.
 // Native par.map parallelizes immediately at len >= 64; for 2 <= len < 64 with non-trivial
 // byte volume, pad to 64 lanes so a small item-0 module never suppresses multi-core fork.
-fn parse_frontier_batch(items: List[(String, Bytes)], total_bytes: Int,
+fn parse_frontier_batch(items: List[(String, Bytes, String, String)], total_bytes: Int,
                         env: attrs.CfgEnv) -> List[Result[ParsedMod, diag.Diag]] / {} {
   let n = items.len
   if n == 0 { return [] }
   if n == 1 || (n < 64 && total_bytes < 4096) {
-    return items.map(pair => parse_raw_entry(pair.0, pair.1, env))
+    return items.map(item => parse_raw_entry(item.0, item.1, env, item.2, item.3))
   }
   if n >= 64 {
-    return par.map(items, pair => parse_raw_entry(pair.0, pair.1, env))
+    return par.map(items, item => parse_raw_entry(item.0, item.1, env, item.2, item.3))
   }
-  let padded = List[Option[(String, Bytes)]].build { out =>
+  let padded = List[Option[(String, Bytes, String, String)]].build { out =>
     let mut i = 0
     while i < n { out.push(.Some(items[i])); i = i + 1 }
     while i < 64 { out.push(.None); i = i + 1 }
@@ -561,11 +728,14 @@ fn prefetch_modules(catalog: Catalog, root_req: ModReq) -> Map[String, Result[Pa
             i = i + 1
           }
         }
-        let parse_inputs = List[(String, Bytes)].build { out =>
+        let parse_inputs = List[(String, Bytes, String, String)].build { out =>
           let mut i = 0
           while i < read_outcomes.len {
             match read_outcomes[i].2 {
-              .Ok(pair) => out.push(pair),
+              .Ok(pair) => {
+                let p = read_outcomes[i].1.mr_id.md_pkg
+                out.push((pair.0, pair.1, pkg_macro_key(p), p.pk_name))
+              },
               .Err(_) => ()
             }
             i = i + 1
@@ -585,9 +755,14 @@ fn prefetch_modules(catalog: Catalog, root_req: ModReq) -> Map[String, Result[Pa
                 ignore(cache.insert(ckey, pres))
                 match pres {
                   .Err(_) => (),
-                  .Ok(pm) => match validate_headers(pm.pm_ast, req.mr_id, req.mr_alt_pkg) {
-                    .Err(_) => (),
-                    .Ok(_) => {
+                  .Ok(pm) => {
+                    let hdr_ok = if pm.pm_is_macro { true } else {
+                      match validate_headers(pm.pm_ast, req.mr_id, req.mr_alt_pkg) {
+                        .Ok(_) => true,
+                        .Err(_) => false
+                      }
+                    }
+                    if hdr_ok {
                       let pkg = lookup(catalog.packages, req.mr_id.md_pkg)
                       let mut j = 0
                       while j < pm.pm_imports.len {
@@ -624,7 +799,8 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
          id: ModId, display_override: Option[String],
          disk_override: Option[String], alt_pkg_name: Option[String],
          done: scoped mut Map[String, ModUnit],
-         active: scoped mut List[(String, String)]) -> Result[Unit, diag.Diag] / IO {
+         active: scoped mut List[(String, String)],
+         mctx: scoped mut MacroCtx) -> Result[Unit, diag.Diag] / IO {
   let dotted = id.md_path.join(".")
   let key = "${id.md_pkg.pk_root}/${dotted}"
   let name = "${label(id.md_pkg)}::${dotted}"
@@ -653,10 +829,10 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
     .Some(res) => res?,
     .None => {
       let (f, raw) = read_module_raw(catalog, id, display_override, disk_override)?
-      parse_raw_entry(f, raw, catalog.cfg_env)?
+      parse_raw_entry(f, raw, catalog.cfg_env, pkg_macro_key(id.md_pkg), id.md_pkg.pk_name)?
     }
   }
-  validate_headers(pm.pm_ast, id, alt_pkg_name)?
+  if !pm.pm_is_macro { validate_headers(pm.pm_ast, id, alt_pkg_name)? }
   active.push((key, name))
   let imports = pm.pm_imports
   let mut failure: Option[diag.Diag] = .None
@@ -665,7 +841,7 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
     while i < imports.len {
       match imported_id(catalog, pkg, imports[i]) {
         .Err(d) => { failure = .Some(d); break },
-        .Ok(child) => match visit(catalog, parsed_cache, child, .None, .None, .None, done, active) {
+        .Ok(child) => match visit(catalog, parsed_cache, child, .None, .None, .None, done, active, mctx) {
           .Err(d) => { failure = .Some(d); break },
           .Ok(_) => out.push(child)
         }
@@ -677,7 +853,88 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
   match failure {
     .Some(d) => .Err(d),
     .None => {
-      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, pm.pm_ast, edges)))
+      let mut mm_ns: List[(List[String], macros.MacroDef)] = []
+      let mut mm_pub_ns: List[(List[String], macros.MacroDef)] = []
+      let mut mm_private: List[(List[String], String)] = []
+      let mut dep_digests: List[String] = []
+      let mut ii = 0
+      while ii < imports.len {
+        let imp = imports[ii]
+        let child = edges[ii]
+        let ckey_raw = "${child.md_pkg.pk_root}/${child.md_path.join(".")}"
+        let cidx = if catalog.win { paths.lower(ckey_raw) } else { ckey_raw }
+        match find_mod_macros(mctx, cidx) {
+          .None => unit,
+          .Some(child_mm) => {
+            let alias = import_ns_alias(imp)
+            let same_pkg = id.md_pkg == child.md_pkg
+            if child_mm.mm_digest != "" {
+              dep_digests = List[String].build { ds =>
+                let mut di = 0
+                while di < dep_digests.len { ds.push(dep_digests[di]); di = di + 1 }
+                ds.push("${alias}:${child_mm.mm_digest}")
+              }
+            }
+            mm_ns = List[(List[String], macros.MacroDef)].build { out =>
+              let mut k = 0
+              while k < mm_ns.len { out.push(mm_ns[k]); k = k + 1 }
+              child_mm.mm_locals.for_each(def => {
+                if def.md_vis == ast.Vis.Public || same_pkg {
+                  out.push(([alias, def.md_name], def))
+                }
+              })
+              child_mm.mm_pub_ns.for_each(pair => out.push((prepend_seg(alias, pair.0), pair.1)))
+            }
+            if !same_pkg {
+              mm_private = List[(List[String], String)].build { out =>
+                let mut k = 0
+                while k < mm_private.len { out.push(mm_private[k]); k = k + 1 }
+                child_mm.mm_locals.for_each(def => {
+                  if def.md_vis == ast.Vis.Internal {
+                    out.push(([alias, def.md_name], def.md_pkg_name))
+                  }
+                })
+              }
+            }
+            if imp.imp_pub {
+              mm_pub_ns = List[(List[String], macros.MacroDef)].build { out =>
+                let mut k = 0
+                while k < mm_pub_ns.len { out.push(mm_pub_ns[k]); k = k + 1 }
+                child_mm.mm_locals.for_each(def => {
+                  if def.md_vis == ast.Vis.Public {
+                    out.push(([alias, def.md_name], def))
+                  }
+                })
+                child_mm.mm_pub_ns.for_each(pair => out.push((prepend_seg(alias, pair.0), pair.1)))
+              }
+            }
+          }
+        }
+        ii = ii + 1
+      }
+      let need_env = pm.pm_is_macro || pm.pm_locals.len > 0 || mm_ns.len > 0 || mm_pub_ns.len > 0 || mm_private.len > 0 || dep_digests.len > 0
+      let mut macro_digest = ""
+      let mut final_ast = pm.pm_ast
+      if need_env {
+        let env_id = mctx.next_env_id
+        mctx.next_env_id = env_id + 1
+        let stamped_locals = pm.pm_locals.map(d => d.copy(md_owner_id = env_id))
+        let canon = macros.canonical_macros_text(stamped_locals, dep_digests)
+        macro_digest = if canon == "" { "" } else { blake256.hash_string(canon) }
+        let mod_mm = macros.ModuleMacros(env_id, pkg_macro_key(id.md_pkg), stamped_locals, mm_ns, mm_pub_ns, mm_private, macro_digest)
+        push_mod_macros(mctx, index, mod_mm)
+        if pm.pm_is_macro {
+          let expanded = macros.expand_with_envs(mctx.envs, env_id, pm.pm_tokens)?
+          final_ast = parser.parse_expanded_tokens_with_cfg(expanded, catalog.cfg_env, true)?
+          validate_headers(final_ast, id, alt_pkg_name)?
+          let final_imps = collect_imports(final_ast)
+          if final_imps.len != edges.len {
+            let at = if final_imps.len > 0 { final_imps[0].imp_at } else { diag.no_span() }
+            return .Err(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", at)]))
+          }
+        }
+      }
+      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, final_ast, edges, macro_digest)))
       .Ok(unit)
     }
   }
@@ -913,7 +1170,9 @@ fn load_project_internal(
   let parsed_cache = prefetch_modules(catalog, ModReq(id, disp_ov, disk_ov, alt_name))
   let modules = Map[String, ModUnit].build { done =>
     ignore(List[(String, String)].build { active =>
-      status = visit(catalog, parsed_cache, id, disp_ov, disk_ov, alt_name, done, active)
+      ignore(MacroCtx.build(MacroCtx(1, [], [])) { mctx =>
+        status = visit(catalog, parsed_cache, id, disp_ov, disk_ov, alt_name, done, active, mctx)
+      })
     })
   }
   status?
