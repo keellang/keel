@@ -126,6 +126,12 @@ pub fn lower_effs(tparams: Map[String, t.CapBound], at: diag.Span, spans: List[(
   .Ok(t.normalize_effs(items))
 }
 
+pub fn param_key(sig_at: diag.Span, index: Int) -> (String, Int, Int, Int, Int, Int) / {} =
+  (sig_at.source, sig_at.start, sig_at.stop, sig_at.line, sig_at.col, index)
+
+pub fn empty_inferred_params() -> Map[(String, Int, Int, Int, Int, Int), t.ParamTy] / {} =
+  Map[(String, Int, Int, Int, Int, Int), t.ParamTy].build { _ => unit }
+
 // The module checker can supply qualified resolvers. Single-file declarations
 // use their own nominal headers and defer interface checks to catalog validation.
 pub record LowerCtx(
@@ -133,11 +139,13 @@ pub record LowerCtx(
   resolve_nominal: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
   resolve_iface: Option[fn(List[String], diag.Span) -> Result[String, diag.Diag] / {}],
   check_iface_arity: Option[fn(String, Int, diag.Span) -> Result[Unit, diag.Diag] / {}],
-  expand_constraint: Option[fn(List[String], t.Ty, diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {}]
+  expand_constraint: Option[fn(List[String], t.Ty, diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {}],
+  is_script: Bool,
+  inferred_params: Map[(String, Int, Int, Int, Int, Int), t.ParamTy]
 )
 
 pub fn local_ctx(known_nominals: Map[String, Unit]) -> LowerCtx / {} =
-  LowerCtx(empty[t.CapBound](), .None, known_nominals, .None, .None, .None, .None)
+  LowerCtx(empty[t.CapBound](), .None, known_nominals, .None, .None, .None, .None, false, empty_inferred_params())
 
 fn nested_effs(ctx: LowerCtx, at: diag.Span, spans: List[(String, diag.Span)],
                tags: Option[List[ast.EffectTag]]) -> Result[t.EffRow, diag.Diag] / {} = match tags {
@@ -362,13 +370,24 @@ pub fn lower_fn_sig(outer: LowerCtx, is_witness: Bool, require_effs: Bool, s: as
     i = i + 1
   }
   let ctx = outer.copy(tparams = extend(outer.tparams, tparam_bound_map(own)))
+  let is_top_level = match ctx.self_ty { .None => true, .Some(_) => false }
+  let allow_skeg_omission = ctx.is_script && is_top_level && !is_witness && !require_effs && own.len == 0
   let mut params: List[t.FnParam] = []
   let mut aliases: List[(t.Ty, diag.Span)] = []
   i = 0
   while i < s.sig_params.len {
     match s.sig_params[i] {
       .PVal(name, typ, at) => {
-        let pt = lower_param_ty(ctx, typ)?
+        let pt = match typ {
+          .PTInferred(pat) if allow_skeg_omission =>
+            match ctx.inferred_params.get(param_key(s.sig_at, i)) {
+              .Some(resolved_pt) => resolved_pt,
+              .None => return .Err(error("E_TYPE",
+                "could not infer type for parameter '${name}' of '${s.sig_name}'; add an explicit type annotation",
+                "param", pat))
+            },
+          _ => lower_param_ty(ctx, typ)?
+        }
         params = concat(params, [t.FnParam.FPVal(name, pt, at)])
       },
       .PUsing(name, req, at) => {
@@ -385,7 +404,8 @@ pub fn lower_fn_sig(outer: LowerCtx, is_witness: Bool, require_effs: Bool, s: as
     .Some(_) => unit,
     .None => {
       let kind = if is_witness { "witness method" } else if require_effs { "interface method" }
-        else if s.sig_vis == ast.Vis.Public { "public function" } else if own.len > 0 { "generic function" } else { "" }
+        else if s.sig_vis == ast.Vis.Public && !allow_skeg_omission { "public function" }
+        else if own.len > 0 { "generic function" } else { "" }
       if kind != "" {
         return .Err(error("E_TYPE", "${kind} '${s.sig_name}' requires an explicit return type", "signature", s.sig_at))
       }
@@ -394,11 +414,11 @@ pub fn lower_fn_sig(outer: LowerCtx, is_witness: Bool, require_effs: Bool, s: as
   let (wh, wh_aliases) = lower_where(ctx, s.sig_where)?
   let effs: Option[t.EffRow] = match s.sig_effects {
     .Some(es) => {
-      let is_main = s.sig_name == "main" && !is_witness && (match ctx.self_ty { .None => true, .Some(_) => false })
+      let is_main = s.sig_name == "main" && !is_witness && is_top_level
       .Some(lower_effs(ctx.tparams, s.sig_at, s.sig_effect_spans, is_main, es)?)
     },
     .None => {
-      if require_effs || s.sig_vis == ast.Vis.Public {
+      if require_effs || (s.sig_vis == ast.Vis.Public && !allow_skeg_omission) {
         return .Err(error("E_PUB_EFFECT",
           "public or interface declaration '${s.sig_name}' requires an explicit effect row (use '/ {}' for pure)",
           "signature", s.sig_at))
@@ -905,7 +925,7 @@ pub fn build_with_prelude(lowered: ast.File, shared: Option[t.Catalog]) -> Resul
   let cat = t.Catalog(lowered, nominals, ifaces, witnesses, extensions, cds, fns, consts,
                       ext_imports(lowered.f_imports), locals, identity(nominals), identity(ifaces),
                       identity(fns), identity(consts), identity(witnesses), identity(extensions),
-                      identity(cds), empty[Map[String, Unit]](), empty[String](), externs)
+                      identity(cds), empty[Map[String, Unit]](), empty[String](), externs, .None)
   ignore(validate_catalog(cat)?)
   .Ok(cat)
 }
