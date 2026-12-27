@@ -1,0 +1,1329 @@
+package keel_compiler version "1.4.0"
+module check.capture_scoped
+
+// Experimental Research Backlog #6 (`exp/capturing-scoped`).
+// Minimal capture-set & reachability prototype adapted from:
+//   - Capturing Types (Boruch-Gruszecki, Odersky et al., POPL 2024)
+//   - Polymorphic Reachability Types (Wei, Bracevac, Rompf et al., POPL 2024 / OOPSLA 2025)
+//
+// Strictly preserves Keel's 5-Axis Core:
+//   - No named lifetime parameters ('a) or borrow-checker outlives graphs
+//   - No new capability predicates (retains {Data, Sendable})
+//   - Zero changes to Core syntax, IR, ABI, seeds, or proofs
+//   - Conservative extension of the Three Uniform Laws of `scoped`
+
+import module support.diag
+import module support.ordered_map as order
+import module syntax.ast
+import module syntax.desugar
+import module syntax.parser
+import module check.cap
+import module check.conformance as c
+import module check.resolve
+import module check.types as t
+
+// ---- 1. Capture-Set & Reachability Algebra ----
+
+pub enum CapRoot {
+  CRParam(index: Int, name: String, epoch: Int, at: diag.Span),
+  CRLocal(id: Int, name: String, depth: Int, epoch: Int, at: diag.Span),
+  CRUniversal
+}
+
+// Canonically sorted, deduplicated list of capture roots.
+pub record CapSet(roots: List[CapRoot])
+
+pub enum AccessMode { ModeRead, ModeExclusive }
+
+pub enum ReachTy {
+  RVal(ty: t.Ty),
+  RScoped(pt: t.ParamTy, mode: AccessMode, caps: CapSet, fresh: Bool)
+}
+
+pub enum RetSummary {
+  RetValue(ty: t.Ty),
+  RetScoped(pt: t.ParamTy, mode: AccessMode, ret_caps: CapSet, fresh: Bool)
+}
+
+pub record FnSummary(name: String, ret: RetSummary, outer_caps: CapSet, is_local: Bool)
+pub record CaptureReport(fn_summaries: List[FnSummary])
+
+fn root_rank(r: CapRoot) -> Int / {} = match r {
+  .CRParam(_, _, _, _) => 0,
+  .CRLocal(_, _, _, _, _) => 1,
+  .CRUniversal => 2
+}
+
+pub fn cmp_root(a: CapRoot, b: CapRoot) -> Int / {} = match (a, b) {
+  (.CRParam(i, n1, e1, _), .CRParam(j, n2, e2, _)) =>
+    if i < j { -1 } else if i > j { 1 }
+    else if e1 < e2 { -1 } else if e1 > e2 { 1 }
+    else { order.cmp_str(n1, n2) },
+  (.CRLocal(id1, _, d1, e1, _), .CRLocal(id2, _, d2, e2, _)) =>
+    if d1 < d2 { -1 } else if d1 > d2 { 1 }
+    else if id1 < id2 { -1 } else if id1 > id2 { 1 }
+    else if e1 < e2 { -1 } else if e1 > e2 { 1 } else { 0 },
+  (.CRUniversal, .CRUniversal) => 0,
+  _ => root_rank(a) - root_rank(b)
+}
+
+// Logical identity ignores display spans so roots from distinct uses compare equal.
+pub fn root_eq(a: CapRoot, b: CapRoot) -> Bool / {} = match (a, b) {
+  (.CRParam(i, _, _, _), .CRParam(j, _, _, _)) => i == j,
+  (.CRLocal(id1, _, d1, e1, _), .CRLocal(id2, _, d2, e2, _)) =>
+    id1 == id2 && d1 == d2 && e1 == e2,
+  (.CRUniversal, .CRUniversal) => true,
+  _ => false
+}
+
+fn insert_root(out: scoped mut List[CapRoot], r: CapRoot) -> Unit / {} {
+  let mut i = 0
+  while i < out.len {
+    let cur = match out.get(i) { .Some(x) => x, .None => panic("root index") }
+    if root_eq(cur, r) { return unit }
+    if cmp_root(r, cur) < 0 {
+      out.push(r)
+      let mut j = out.len - 1
+      while j > i {
+        let prev = match out.get(j - 1) { .Some(x) => x, .None => panic("root shift") }
+        out.set(j, prev)
+        j = j - 1
+      }
+      out.set(i, r)
+      return unit
+    }
+    i = i + 1
+  }
+  out.push(r)
+}
+
+pub fn empty_cset() -> CapSet / {} = CapSet([])
+
+pub fn singleton_cset(r: CapRoot) -> CapSet / {} = CapSet([r])
+
+pub fn is_empty_cset(cs: CapSet) -> Bool / {} = cs.roots.len == 0
+
+pub fn contains_root(cs: CapSet, r: CapRoot) -> Bool / {} {
+  let mut i = 0
+  while i < cs.roots.len {
+    if root_eq(cs.roots[i], r) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn union_cset(a: CapSet, b: CapSet) -> CapSet / {} =
+  CapSet(List[CapRoot].build { out =>
+    let mut i = 0
+    while i < a.roots.len { insert_root(out, a.roots[i]); i = i + 1 }
+    i = 0
+    while i < b.roots.len { insert_root(out, b.roots[i]); i = i + 1 }
+  })
+
+pub fn intersect_cset(a: CapSet, b: CapSet) -> CapSet / {} =
+  CapSet(List[CapRoot].build { out =>
+    let mut i = 0
+    while i < a.roots.len {
+      if contains_root(b, a.roots[i]) { insert_root(out, a.roots[i]) }
+      i = i + 1
+    }
+  })
+
+pub fn diff_cset(a: CapSet, b: CapSet) -> CapSet / {} =
+  CapSet(List[CapRoot].build { out =>
+    let mut i = 0
+    while i < a.roots.len {
+      if !contains_root(b, a.roots[i]) { insert_root(out, a.roots[i]) }
+      i = i + 1
+    }
+  })
+
+pub fn cset_eq(a: CapSet, b: CapSet) -> Bool / {} {
+  if a.roots.len != b.roots.len { return false }
+  let mut i = 0
+  while i < a.roots.len {
+    if !root_eq(a.roots[i], b.roots[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn has_universal(cs: CapSet) -> Bool / {} = contains_root(cs, .CRUniversal)
+
+// Subcapturing C1 <: C2 (POPL 2024): C1 subset of C2, or universal cap in C2.
+pub fn subcaptures(sub: CapSet, sup: CapSet) -> Bool / {} {
+  if has_universal(sup) { return true }
+  let mut i = 0
+  while i < sub.roots.len {
+    if !contains_root(sup, sub.roots[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn has_local_at_or_deeper(cs: CapSet, min_depth: Int) -> Option[CapRoot] / {} {
+  let mut i = 0
+  while i < cs.roots.len {
+    match cs.roots[i] {
+      .CRLocal(_, _, d, _, _) if d >= min_depth => return .Some(cs.roots[i]),
+      _ => unit
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn has_stale_epoch(cs: CapSet, now_epoch: Int) -> Option[CapRoot] / {} {
+  let mut i = 0
+  while i < cs.roots.len {
+    match cs.roots[i] {
+      .CRLocal(_, _, _, ep, _) if ep != now_epoch => return .Some(cs.roots[i]),
+      .CRParam(_, _, ep, _) if ep != now_epoch => return .Some(cs.roots[i]),
+      _ => unit
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn only_local_roots(cs: CapSet) -> CapSet / {} =
+  CapSet(List[CapRoot].build { out =>
+    let mut i = 0
+    while i < cs.roots.len {
+      match cs.roots[i] {
+        .CRLocal(_, _, _, _, _) => insert_root(out, cs.roots[i]),
+        _ => unit
+      }
+      i = i + 1
+    }
+  })
+
+pub fn param_mode(pt: t.ParamTy) -> AccessMode / {} = match pt {
+  .PScopedMut(_) => .ModeExclusive,
+  .PScopedView(.SVMutexGuard(_)) => .ModeExclusive,
+  .PScopedView(.SVAsyncScope) => .ModeExclusive,
+  .PScopedView(.SVByteSlice) => .ModeRead,
+  .PScopedView(.SVHashState) => .ModeRead,
+  .PScopedFn(_, _, _) => .ModeRead,
+  .PVal(_) => .ModeRead
+}
+
+pub fn join_mode(a: AccessMode, b: AccessMode) -> AccessMode / {} = match (a, b) {
+  (.ModeExclusive, _) => .ModeExclusive,
+  (_, .ModeExclusive) => .ModeExclusive,
+  _ => .ModeRead
+}
+
+// Polymorphic reachability substitution: replace CRParam(i) with arg_caps[i].
+pub fn subst_params(arg_caps: List[CapSet], cs: CapSet) -> CapSet / {} =
+  CapSet(List[CapRoot].build { out =>
+    let mut i = 0
+    while i < cs.roots.len {
+      match cs.roots[i] {
+        .CRParam(idx, _, _, _) if idx >= 0 && idx < arg_caps.len => {
+          let repl = arg_caps[idx]
+          let mut j = 0
+          while j < repl.roots.len { insert_root(out, repl.roots[j]); j = j + 1 }
+        },
+        r => insert_root(out, r)
+      }
+      i = i + 1
+    }
+  })
+
+pub fn show_root(r: CapRoot) -> String / {} = match r {
+  .CRParam(idx, name, _, _) => "param#${idx}:${name}",
+  .CRLocal(_, name, depth, ep, _) => "${name}@d${depth}:e${ep}",
+  .CRUniversal => "cap"
+}
+
+pub fn show_cset(cs: CapSet) -> String / {} {
+  if cs.roots.len == 0 { return "{}" }
+  let parts = cs.roots.map(show_root).join(", ")
+  "{${parts}}"
+}
+
+pub fn show_mode(m: AccessMode) -> String / {} = match m {
+  .ModeRead => "read",
+  .ModeExclusive => "exclusive"
+}
+
+pub fn show_reach(r: ReachTy) -> String / {} = match r {
+  .RVal(ty) => t.show_ty(ty),
+  .RScoped(pt, m, cs, fresh) => {
+    let bang = if fresh { "!" } else { "" }
+    "${t.show_param_ty(pt)}^{${show_mode(m)}${bang}:${show_cset(cs)}}"
+  }
+}
+
+pub fn show_ret_summary(rs: RetSummary) -> String / {} = match rs {
+  .RetValue(ty) => t.show_ty(ty),
+  .RetScoped(pt, m, cs, fresh) => {
+    let bang = if fresh { "!" } else { "" }
+    "${t.show_param_ty(pt)}^{${show_mode(m)}${bang}:${show_cset(cs)}}"
+  }
+}
+
+// ---- 2. Law Checks (Conservative Extension of the 3 Laws) ----
+
+fn make_err(code: String, msg: String, label: String, at: diag.Span) -> diag.Diag / {} =
+  diag.Diag(code, msg, [(label, at)])
+
+pub fn check_return_boundary(scope_depth: Int, allow_scoped_ret: Bool,
+    why_disallowed: String, ret: ReachTy, at: diag.Span) -> Result[RetSummary, diag.Diag] / {} =
+  match ret {
+    .RVal(ty) => .Ok(.RetValue(ty)),
+    .RScoped(pt, mode, caps, fresh) => {
+      if !allow_scoped_ret {
+        return .Err(make_err("E_SCOPED_ESCAPE",
+          "scoped view ${t.show_param_ty(pt)} with capture ${show_cset(caps)} cannot escape ${why_disallowed}",
+          "escape", at))
+      }
+      if has_universal(caps) {
+        return .Err(make_err("E_SCOPED_ESCAPE",
+          "universal capability {cap} cannot escape as a scoped view return",
+          "escape", at))
+      }
+      match has_local_at_or_deeper(caps, scope_depth) {
+        .Some(root) => .Err(make_err("E_SCOPED_ESCAPE",
+          "scoped view ${t.show_param_ty(pt)} captures ${show_root(root)} which does not outlive scope depth ${scope_depth}",
+          "escape", at)),
+        .None => .Ok(.RetScoped(pt, mode, caps, fresh))
+      }
+    }
+  }
+
+pub fn check_non_escape_val(what: String, r: ReachTy, at: diag.Span) -> Result[t.Ty, diag.Diag] / {} =
+  match r {
+    .RVal(ty) => .Ok(ty),
+    .RScoped(pt, _, caps, _) => .Err(make_err("E_SCOPED_ESCAPE",
+      "cannot place scoped view ${t.show_param_ty(pt)} (capture ${show_cset(caps)}) into ${what}",
+      "escape", at))
+  }
+
+// Law 2: Separation check across call arguments. Any exclusive handle must
+// have a capture set disjoint from every other argument in the same call.
+pub fn check_call_exclusivity(arg_reaches: List[ReachTy], at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < arg_reaches.len {
+    match arg_reaches[i] {
+      .RScoped(_, m_i, c_i, _) => {
+        let mut j = i + 1
+        while j < arg_reaches.len {
+          match arg_reaches[j] {
+            .RScoped(_, m_j, c_j, _) => {
+              let needs_sep = m_i == AccessMode.ModeExclusive || m_j == AccessMode.ModeExclusive
+              if needs_sep {
+                let overlap = intersect_cset(c_i, c_j)
+                if !is_empty_cset(overlap) {
+                  return .Err(make_err("E_EXCLUSIVITY",
+                    "exclusive scoped capture conflict on ${show_cset(overlap)} across call arguments",
+                    "conflict", at))
+                }
+              }
+            },
+            .RVal(_) => unit
+          }
+          j = j + 1
+        }
+      },
+      .RVal(_) => unit
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn check_sync_epoch(now_epoch: Int, name: String, caps: CapSet,
+    bound_at: diag.Span, use_at: diag.Span) -> Result[Unit, diag.Diag] / {} =
+  match has_stale_epoch(caps, now_epoch) {
+    .Some(root) => .Err(diag.Diag("E_SCOPED_ASYNC",
+      "scoped view '${name}' (capture ${show_root(root)}) cannot be used after an Async suspension point",
+      [("used here", use_at), ("bound here", bound_at)])),
+    .None => .Ok(unit)
+  }
+
+pub fn join_reach(at: diag.Span, a: ReachTy, b: ReachTy) -> Result[ReachTy, diag.Diag] / {} =
+  match (a, b) {
+    (.RVal(.TNever), other) => .Ok(other),
+    (other, .RVal(.TNever)) => .Ok(other),
+    (.RVal(t1), .RVal(t2)) => match t.join_ty(t1, t2) {
+      .Some(j) => .Ok(.RVal(j)),
+      .None => .Err(make_err("E_TYPE", "incompatible branch types: ${t.show_ty(t1)} vs ${t.show_ty(t2)}", "branch", at))
+    },
+    (.RScoped(p1, m1, c1, f1), .RScoped(p2, m2, c2, f2)) => {
+      if p1 != p2 {
+        return .Err(make_err("E_TYPE",
+          "incompatible scoped branch types: ${t.show_param_ty(p1)} vs ${t.show_param_ty(p2)}", "branch", at))
+      }
+      .Ok(.RScoped(p1, join_mode(m1, m2), union_cset(c1, c2), f1 || f2))
+    },
+    _ => .Err(make_err("E_SCOPED_ESCAPE",
+      "cannot merge first-class value and scoped view across branches (${show_reach(a)} vs ${show_reach(b)})",
+      "branch", at))
+  }
+
+pub fn instantiate_call_ret(ret: RetSummary, arg_reaches: List[ReachTy]) -> ReachTy / {} =
+  match ret {
+    .RetValue(ty) => .RVal(ty),
+    .RetScoped(pt, mode, ret_caps, fresh) => {
+      let arg_caps = arg_reaches.map(r => match r {
+        .RVal(_) => empty_cset(),
+        .RScoped(_, _, cs, _) => cs
+      })
+      let mut inst_mode = mode
+      let mut i = 0
+      while i < ret_caps.roots.len {
+        match ret_caps.roots[i] {
+          .CRParam(idx, _, _, _) if idx >= 0 && idx < arg_reaches.len => match arg_reaches[idx] {
+            .RScoped(_, .ModeExclusive, _, _) => inst_mode = .ModeExclusive,
+            _ => unit
+          },
+          _ => unit
+        }
+        i = i + 1
+      }
+      .RScoped(pt, inst_mode, subst_params(arg_caps, ret_caps), fresh)
+    }
+  }
+
+// ---- 3. Minimal Source-Level Capture-Flow Checker Prototype ----
+
+record VarEntry(name: String, reach: ReachTy, is_mut: Bool, depth: Int, at: diag.Span)
+record FnEntry(name: String, sig: t.FnSig, body: ast.Expr, depth: Int, is_local: Bool,
+               outer_caps: CapSet, summary: RetSummary)
+class Cell[T](mut value: T)
+
+record CapCtx(
+  cat: t.Catalog,
+  env: List[VarEntry],
+  fns: List[FnEntry],
+  depth: Int,
+  epoch: Cell[Int],
+  escape_depths: List[Int],
+  sync: Option[(String, diag.Span)],
+  active_excl: List[CapSet],
+  defer_caps: Cell[CapSet],
+  ret_acc: Cell[Option[ReachTy]],
+  allow_scoped_ret: Bool,
+  why_no_scoped: String,
+  next_id: Cell[Int],
+  use_log: Option[MutList[CapSet]],
+  summaries: MutList[FnSummary],
+  in_const: Bool
+)
+
+fn fresh_local_root(ctx: CapCtx, name: String, depth: Int, at: diag.Span) -> CapRoot / Mut {
+  let id = ctx.next_id.value
+  ctx.next_id.value = id + 1
+  .CRLocal(id, name, depth, ctx.epoch.value, at)
+}
+
+fn prepend[T](item: T, xs: List[T]) -> List[T] / {} = List[T].build { out =>
+  out.push(item)
+  xs.for_each(x => out.push(x))
+}
+
+fn lookup_var(env: List[VarEntry], name: String) -> Option[VarEntry] / {} {
+  let mut i = 0
+  while i < env.len {
+    if env[i].name == name { return .Some(env[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn lookup_fn(fns: List[FnEntry], name: String) -> Option[FnEntry] / {} {
+  let mut i = 0
+  while i < fns.len {
+    if fns[i].name == name { return .Some(fns[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn record_cap_use(ctx: CapCtx, cs: CapSet) -> Unit / Mut {
+  if is_empty_cset(cs) { return unit }
+  match ctx.use_log {
+    .Some(log) => log.push(cs),
+    .None => unit
+  }
+}
+
+fn cap_lower_ctx(cat: t.Catalog, fs_opt: Option[t.FnSig]) -> resolve.LowerCtx / {} {
+  let known = Map[String, Unit].build { out =>
+    cat.cat_nominals.entries().for_each(p => ignore(out.insert(p.0, unit)))
+  }
+  let bounds = match fs_opt {
+    .Some(fs) => resolve.tparam_bound_map(fs.fs_tparams),
+    .None => Map[String, t.CapBound].build { _ => unit }
+  }
+  resolve.local_ctx(known).copy(tparams = bounds)
+}
+
+fn check_escape_depth(ctx: CapCtx, v: VarEntry, use_at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < ctx.escape_depths.len {
+    if v.depth < ctx.escape_depths[i] {
+      match v.reach {
+        .RScoped(pt, _, caps, _) => return .Err(diag.Diag("E_CAPTURE",
+          "escaping callable cannot capture scoped binding '${v.name}' (${t.show_param_ty(pt)}, ${show_cset(caps)})",
+          [("captured here", use_at), ("bound here", v.at)])),
+        .RVal(_) if v.is_mut => return .Err(diag.Diag("E_CAPTURE",
+          "escaping callable cannot capture 'let mut' binding '${v.name}'",
+          [("captured here", use_at), ("bound here", v.at)])),
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_active_excl(ctx: CapCtx, mode: AccessMode, caps: CapSet, name: String, at: diag.Span) -> Result[Unit, diag.Diag] / {} {
+  if mode != AccessMode.ModeExclusive { return .Ok(unit) }
+  let mut i = 0
+  while i < ctx.active_excl.len {
+    let overlap = intersect_cset(caps, ctx.active_excl[i])
+    if !is_empty_cset(overlap) {
+      return .Err(make_err("E_EXCLUSIVITY",
+        "scoped handle '${name}' conflicts with exclusively active root ${show_cset(overlap)}",
+        "conflict", at))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn trigger_suspend(ctx: CapCtx, at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+  match ctx.sync {
+    .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+      "cannot suspend inside synchronous ${why} scope", [("suspend", at), (why, sp)])),
+    .None => unit
+  }
+  if !is_empty_cset(ctx.defer_caps.value) {
+    return .Err(make_err("E_SCOPED_ASYNC",
+      "cannot suspend while defer holds scoped capture ${show_cset(ctx.defer_caps.value)}",
+      "suspend", at))
+  }
+  ctx.epoch.value = ctx.epoch.value + 1
+  .Ok(unit)
+}
+
+fn merge_ret(ctx: CapCtx, at: diag.Span, r: ReachTy) -> Result[Unit, diag.Diag] / Mut {
+  match ctx.ret_acc.value {
+    .None => ctx.ret_acc.value = .Some(r),
+    .Some(prev) => ctx.ret_acc.value = .Some(join_reach(at, prev, r)?)
+  }
+  .Ok(unit)
+}
+
+fn ret_to_reach(ret: RetSummary) -> ReachTy / {} = match ret {
+  .RetValue(ty) => .RVal(ty),
+  .RetScoped(pt, m, cs, f) => .RScoped(pt, m, cs, f)
+}
+
+fn record_fn_summary(ctx: CapCtx, name: String, ret: RetSummary, outer: CapSet, is_local: Bool) -> Unit / Mut {
+  ctx.summaries.push(FnSummary(name, ret, outer, is_local))
+}
+
+fn default_ret_for_sig(fs: t.FnSig) -> RetSummary / {} = match fs.fs_ret {
+  .Some(ty) => .RetValue(ty),
+  .None => .RetValue(.TNever)
+}
+
+fn check_scope_cb(ctx: CapCtx, kind: String, at: diag.Span, cb: ast.Expr,
+    param_pt: t.ParamTy, extra_caps: CapSet, extra_excl: List[CapSet],
+    is_async_scope: Bool) -> Result[ReachTy, diag.Diag] / Mut {
+  let (names, body) = match cb.node {
+    .ELambda(ns, b) => (ns, b),
+    _ => return .Err(make_err("E_TYPE", "${kind} expects a callback lambda", kind, at))
+  }
+  if names.len > 1 {
+    return .Err(make_err("E_ARITY", "${kind} accepts at most 1 callback parameter", kind, at))
+  }
+  let cb_depth = ctx.depth + 1
+  let mut env = ctx.env
+  if names.len == 1 {
+    let root = fresh_local_root(ctx, names[0].0, cb_depth, names[0].1)
+    let caps = union_cset(singleton_cset(root), extra_caps)
+    let entry = VarEntry(names[0].0, .RScoped(param_pt, param_mode(param_pt), caps, true), false, cb_depth, names[0].1)
+    env = prepend(entry, env)
+  }
+  let sync: Option[(String, diag.Span)] = if is_async_scope { .None } else { .Some((kind, at)) }
+  let sub = ctx.copy(
+    env = env, depth = cb_depth, sync = sync,
+    active_excl = extra_excl,
+    ret_acc = Cell[Option[ReachTy]](.None),
+    allow_scoped_ret = true,
+    why_no_scoped = kind,
+    defer_caps = Cell(ctx.defer_caps.value),
+    epoch = Cell(ctx.epoch.value),
+    use_log = .None
+  )
+  let body_r = check_expr(sub, body)?
+  let final_r = match sub.ret_acc.value {
+    .None => body_r,
+    .Some(acc) => join_reach(body.at, acc, body_r)?
+  }
+  // A scope callback may forward an outer handle (depth < cb_depth),
+  // but must reject its own freshly introduced anchor (depth >= cb_depth).
+  let ret_sum = check_return_boundary(cb_depth, true, kind, final_r, body.at)?
+  if is_async_scope && sub.epoch.value != ctx.epoch.value {
+    ctx.epoch.value = sub.epoch.value
+  }
+  .Ok(ret_to_reach(ret_sum))
+}
+
+fn check_call_expr(ctx: CapCtx, at: diag.Span, callee: ast.Expr, args: List[ast.Arg]) -> Result[ReachTy, diag.Diag] / Mut {
+  let arg_exprs = MutList[ast.Expr].new()
+  let mut i = 0
+  while i < args.len {
+    match args[i] {
+      .ArgExpr(e) => arg_exprs.push(e),
+      .ArgUsing(_, _, _) => unit
+    }
+    i = i + 1
+  }
+  let xs = arg_exprs.snapshot()
+  match callee.node {
+    .EField(recv, meth) => {
+      match recv.node {
+        .EVar("Bytes") if meth == "build" && xs.len == 1 => {
+          ignore(check_scope_cb(ctx, "Bytes.build", at, xs[0], .PScopedMut(.TBytes), empty_cset(), ctx.active_excl, false)?)
+          return .Ok(.RVal(.TBytes))
+        },
+        .EVar("async") if meth == "scope" && xs.len == 1 => {
+          return check_scope_cb(ctx, "async.scope", at, xs[0], .PScopedView(.SVAsyncScope), empty_cset(), ctx.active_excl, true)
+        },
+        .EVar("Channel") if meth == "new" => return .Ok(.RVal(.TChannel(.TInt))),
+        .EVar("Mutex") if meth == "new" && xs.len == 1 => {
+          let inner_ty = check_non_escape_val("Mutex.new", check_expr(ctx, xs[0])?, xs[0].at)?
+          return .Ok(.RVal(.TMutex(inner_ty)))
+        },
+        .EVar("Option") if meth == "Some" && xs.len == 1 => {
+          let v = check_non_escape_val("Option.Some", check_expr(ctx, xs[0])?, xs[0].at)?
+          return .Ok(.RVal(.TOption(v)))
+        },
+        .EVar("Result") if meth == "Ok" && xs.len == 1 => {
+          let v = check_non_escape_val("Result.Ok", check_expr(ctx, xs[0])?, xs[0].at)?
+          return .Ok(.RVal(.TResult(v, .TString)))
+        },
+        _ => unit
+      }
+      match recv.node {
+        .EIndex(base, _) if meth == "build" && xs.len == 1 => {
+          match base.node {
+            .EVar("List") => {
+              ignore(check_scope_cb(ctx, "List.build", at, xs[0], .PScopedMut(.TList(.TInt)), empty_cset(), ctx.active_excl, false)?)
+              return .Ok(.RVal(.TList(.TInt)))
+            },
+            _ => unit
+          }
+        },
+        _ => unit
+      }
+      let recv_r = check_expr(ctx, recv)?
+      match (recv_r, meth) {
+        (.RVal(.TBytes), "with_slice") if xs.len == 2 => {
+          ignore(check_non_escape_val("with_slice range", check_expr(ctx, xs[0])?, xs[0].at)?)
+          return check_scope_cb(ctx, "with_slice", at, xs[1], .PScopedView(.SVByteSlice), empty_cset(), ctx.active_excl, false)
+        },
+        (.RScoped(.PScopedMut(.TBytes), _, r_caps, _), "with_slice") if xs.len == 2 => {
+          ignore(check_non_escape_val("with_slice range", check_expr(ctx, xs[0])?, xs[0].at)?)
+          let excl = prepend(r_caps, ctx.active_excl)
+          return check_scope_cb(ctx, "with_slice", at, xs[1], .PScopedView(.SVByteSlice), r_caps, excl, false)
+        },
+        (.RVal(.TMutex(state_ty)), "with_lock") if xs.len == 1 => {
+          return check_scope_cb(ctx, "with_lock", at, xs[0], .PScopedView(.SVMutexGuard(state_ty)), empty_cset(), ctx.active_excl, false)
+        },
+        (.RVal(.TChannel(item_ty)), "recv") if xs.len == 0 => {
+          trigger_suspend(ctx, at)?
+          return .Ok(.RVal(.TOption(item_ty)))
+        },
+        (.RVal(.TChannel(_)), "send") if xs.len == 1 => {
+          ignore(check_non_escape_val("Channel.send", check_expr(ctx, xs[0])?, xs[0].at)?)
+          trigger_suspend(ctx, at)?
+          return .Ok(.RVal(.TUnit))
+        },
+        (.RScoped(pt, _, _, _), _) => {
+          let arg_rs = MutList[ReachTy].new()
+          arg_rs.push(recv_r)
+          let mut j = 0
+          while j < xs.len {
+            let ar = check_expr(ctx, xs[j])?
+            arg_rs.push(ar)
+            j = j + 1
+          }
+          check_call_exclusivity(arg_rs.snapshot(), at)?
+          match resolve.builtin_member(ctx.cat, pt, meth) {
+            .Some(.BMMethod(_, ret_ty, _, _)) => return .Ok(.RVal(ret_ty)),
+            _ => return .Err(make_err("E_FIELD", "unknown method '${meth}' on ${t.show_param_ty(pt)}", "method", at))
+          }
+        },
+        (.RVal(ty), _) => {
+          let mut j = 0
+          while j < xs.len {
+            ignore(check_non_escape_val("argument", check_expr(ctx, xs[j])?, xs[j].at)?)
+            j = j + 1
+          }
+          match resolve.builtin_member(ctx.cat, .PVal(ty), meth) {
+            .Some(.BMMethod(_, ret_ty, effs, _)) => {
+              if t.eff_may_suspend(effs) { trigger_suspend(ctx, at)? }
+              return .Ok(.RVal(ret_ty))
+            },
+            _ => return .Ok(.RVal(.TUnit))
+          }
+        }
+      }
+    },
+    .EVar(name) => {
+      if name == "panic" {
+        if xs.len == 1 { ignore(check_non_escape_val("panic", check_expr(ctx, xs[0])?, xs[0].at)?) }
+        return .Ok(.RVal(.TNever))
+      }
+      if name == "ignore" {
+        if xs.len == 1 { ignore(check_expr(ctx, xs[0])?) }
+        return .Ok(.RVal(.TUnit))
+      }
+      if name == "trace" {
+        if xs.len == 1 { ignore(check_non_escape_val("trace", check_expr(ctx, xs[0])?, xs[0].at)?) }
+        return .Ok(.RVal(.TUnit))
+      }
+      match lookup_fn(ctx.fns, name) {
+        .Some(fe) => {
+          let val_params = c.val_params(fe.sig)
+          if xs.len != val_params.len {
+            return .Err(make_err("E_ARITY", "function '${name}' expects ${val_params.len} arg(s), got ${xs.len}", "call", at))
+          }
+          let arg_rs = MutList[ReachTy].new()
+          let epochs = MutList[(Int, diag.Span)].new()
+          let mut j = 0
+          while j < xs.len {
+            let ep_before = ctx.epoch.value
+            let ar = check_expr(ctx, xs[j])?
+            if ctx.epoch.value != ep_before {
+              let prev = epochs.snapshot()
+              let mut k = 0
+              while k < prev.len {
+                if prev[k].0 != ctx.epoch.value {
+                  return .Err(make_err("E_SCOPED_ASYNC",
+                    "scoped argument cannot survive an Async suspension in a call argument", "arg", prev[k].1))
+                }
+                k = k + 1
+              }
+            }
+            match (val_params[j], ar) {
+              (.PVal(_), .RScoped(_, _, _, _)) =>
+                return .Err(make_err("E_SCOPED_ESCAPE",
+                  "scoped view cannot pass into first-class parameter ${j} of '${name}'", "arg", xs[j].at)),
+              (.PScopedMut(_), .RScoped(.PScopedMut(_), _, _, _)) => unit,
+              (.PScopedView(_), .RScoped(.PScopedView(_), _, _, _)) => unit,
+              (.PScopedFn(_, _, _), .RScoped(.PScopedFn(_, _, _), _, _, _)) => unit,
+              (.PVal(_), .RVal(_)) => unit,
+              (expected_pt, actual_r) =>
+                return .Err(make_err("E_SCOPED",
+                  "expected ${t.show_param_ty(expected_pt)}, got ${show_reach(actual_r)}", "arg", xs[j].at))
+            }
+            match ar {
+              .RScoped(_, _, _, _) => epochs.push((ctx.epoch.value, xs[j].at)),
+              .RVal(_) => unit
+            }
+            arg_rs.push(ar)
+            j = j + 1
+          }
+          let final_args = arg_rs.snapshot()
+          check_call_exclusivity(final_args, at)?
+          match fe.sig.fs_effs {
+            .Some(effs) if t.eff_may_suspend(effs) => trigger_suspend(ctx, at)?,
+            _ => unit
+          }
+          return .Ok(instantiate_call_ret(fe.summary, final_args))
+        },
+        .None => unit
+      }
+      // Scoped callback parameter invocation or constructor call.
+      match lookup_var(ctx.env, name) {
+        .Some(v) => match v.reach {
+          .RScoped(.PScopedFn(_, ret_ty, effs), _, _, _) => {
+            let arg_rs = MutList[ReachTy].new()
+            let mut j = 0
+            while j < xs.len { arg_rs.push(check_expr(ctx, xs[j])?); j = j + 1 }
+            check_call_exclusivity(arg_rs.snapshot(), at)?
+            if t.eff_may_suspend(effs) { trigger_suspend(ctx, at)? }
+            return .Ok(.RVal(ret_ty))
+          },
+          _ => unit
+        },
+        .None => unit
+      }
+      // Nominal record/class constructor rejects scoped fields (Law 1).
+      let mut j = 0
+      while j < xs.len {
+        ignore(check_non_escape_val("constructor '${name}'", check_expr(ctx, xs[j])?, xs[j].at)?)
+        j = j + 1
+      }
+      match ctx.cat.cat_nominals.get(name) {
+        .Some(_) => .Ok(.RVal(.TNominal(name, []))),
+        .None => .Err(make_err("E_UNBOUND", "unknown callable '${name}'", "call", at))
+      }
+    },
+    _ => {
+      let mut j = 0
+      while j < xs.len {
+        ignore(check_non_escape_val("indirect call", check_expr(ctx, xs[j])?, xs[j].at)?)
+        j = j + 1
+      }
+      .Ok(.RVal(.TUnit))
+    }
+  }
+}
+
+fn check_local_fn(ctx: CapCtx, f: ast.FnDecl, fns: List[FnEntry]) -> Result[FnEntry, diag.Diag] / Mut {
+  let fs = resolve.lower_fn_sig(cap_lower_ctx(ctx.cat, .None), false, false, f.fn_sig)?
+  let fn_depth = ctx.depth + 1
+  let is_pub = fs.fs_vis == ast.Vis.Public
+  let is_main = fs.fs_name == "main"
+  let has_explicit_val_ret = match fs.fs_ret { .Some(_) => true, .None => false }
+  let allow_scoped = !is_pub && !is_main && !has_explicit_val_ret
+  let why = if is_pub { "public function '${fs.fs_name}'" }
+    else if is_main { "entry function 'main'" }
+    else { "function '${fs.fs_name}' with non-scoped return type" }
+  let mut cur_sum: RetSummary = default_ret_for_sig(fs)
+  let mut cur_outer = empty_cset()
+  let mut iter = 0
+  let max_iters = fs.fs_params.len + 4
+  loop {
+    let mut env = ctx.env
+    let mut pidx = 0
+    while pidx < fs.fs_params.len {
+      match fs.fs_params[pidx] {
+        .FPVal(pname, pt, psp) => {
+          let r: ReachTy = match pt {
+            .PVal(ty) => .RVal(ty),
+            _ => .RScoped(pt, param_mode(pt), singleton_cset(.CRParam(pidx, pname, ctx.epoch.value, psp)), false)
+          }
+          env = prepend(VarEntry(pname, r, false, fn_depth, psp), env)
+          pidx = pidx + 1
+        },
+        .FPUsing(_, _, _) => pidx = pidx + 1
+      }
+    }
+    let self_entry = FnEntry(fs.fs_name, fs, f.fn_body, fn_depth, true, cur_outer, cur_sum)
+    let log = MutList[CapSet].new()
+    let sub = ctx.copy(
+      env = env,
+      fns = prepend(self_entry, fns),
+      depth = fn_depth,
+      epoch = Cell(ctx.epoch.value),
+      sync = .None,
+      active_excl = [],
+      defer_caps = Cell(empty_cset()),
+      ret_acc = Cell[Option[ReachTy]](.None),
+      allow_scoped_ret = allow_scoped,
+      why_no_scoped = why,
+      use_log = .Some(log)
+    )
+    let body_r = check_expr(sub, f.fn_body)?
+    let merged = match sub.ret_acc.value {
+      .None => body_r,
+      .Some(acc) => join_reach(f.fn_body.at, acc, body_r)?
+    }
+    let checked_sum = check_return_boundary(fn_depth, allow_scoped, why, merged, f.fn_body.at)?
+    let mut outer = empty_cset()
+    let used = log.snapshot()
+    let mut k = 0
+    while k < used.len {
+      let cs = used[k]
+      let mut m = 0
+      while m < cs.roots.len {
+        match cs.roots[m] {
+          .CRLocal(_, _, d, _, _) if d < fn_depth => outer = union_cset(outer, singleton_cset(cs.roots[m])),
+          _ => unit
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    if checked_sum == cur_sum && cset_eq(outer, cur_outer) {
+      let entry = FnEntry(fs.fs_name, fs, f.fn_body, fn_depth, true, outer, checked_sum)
+      record_fn_summary(ctx, fs.fs_name, checked_sum, outer, true)
+      return .Ok(entry)
+    }
+    cur_sum = checked_sum
+    cur_outer = outer
+    iter = iter + 1
+    if iter >= max_iters {
+      return .Err(make_err("E_SCOPED_ESCAPE",
+        "capture-set inference for recursive function '${fs.fs_name}' did not converge within ${max_iters} iterations",
+        "fn", f.fn_at))
+    }
+  }
+}
+
+fn check_stmts(ctx: CapCtx, stmts: List[ast.Stmt]) -> Result[ReachTy, diag.Diag] / Mut {
+  let mut env = ctx.env
+  let mut fns = ctx.fns
+  let mut last_r: ReachTy = .RVal(.TUnit)
+  let mut i = 0
+  while i < stmts.len {
+    let here = ctx.copy(env = env, fns = fns)
+    match stmts[i] {
+      .SLet(is_mut, pat, _, init, at) => {
+        let init_r = check_expr(here, init)?
+        match (is_mut, init_r) {
+          (true, .RScoped(pt, _, caps, _)) =>
+            return .Err(make_err("E_SCOPED_ESCAPE",
+              "cannot store scoped view ${t.show_param_ty(pt)} (${show_cset(caps)}) in 'let mut' binding",
+              "let mut", at)),
+          _ => unit
+        }
+        match pat.pat_node {
+          .PatVar(name) => {
+            env = prepend(VarEntry(name, init_r, is_mut, ctx.depth, pat.pat_at), env)
+          },
+          .PatWild => unit,
+          _ => {
+            ignore(check_non_escape_val("destructuring let pattern", init_r, pat.pat_at)?)
+            let vars = c.collect_pat_vars(pat)
+            vars.for_each(p => {
+              env = prepend(VarEntry(p.0, .RVal(.TInt), is_mut, ctx.depth, p.1), env)
+            })
+          }
+        }
+        last_r = .RVal(.TUnit)
+      },
+      .SLocalFn(f) => {
+        let fe = check_local_fn(here, f, fns)?
+        fns = prepend(fe, fns)
+        last_r = .RVal(.TUnit)
+      },
+      .SDefer(body, at) => {
+        let log = MutList[CapSet].new()
+        let sub = here.copy(
+          sync = .Some(("defer", at)),
+          ret_acc = Cell[Option[ReachTy]](.None),
+          allow_scoped_ret = false,
+          why_no_scoped = "defer",
+          use_log = .Some(log)
+        )
+        ignore(check_expr(sub, body)?)
+        let used = log.snapshot()
+        let mut captured = empty_cset()
+        let mut k = 0
+        while k < used.len { captured = union_cset(captured, used[k]); k = k + 1 }
+        if !is_empty_cset(captured) {
+          ctx.defer_caps.value = union_cset(ctx.defer_caps.value, captured)
+        }
+        last_r = .RVal(.TUnit)
+      },
+      .SImport(_) => last_r = .RVal(.TUnit),
+      .SUse(_, _, at) => return .Err(make_err("E_INTERNAL", "SUse must be desugared", "use", at)),
+      .SExpr(e) => last_r = check_expr(here, e)?
+    }
+    i = i + 1
+  }
+  .Ok(last_r)
+}
+
+fn check_expr(ctx: CapCtx, e: ast.Expr) -> Result[ReachTy, diag.Diag] / Mut {
+  let at = e.at
+  match e.node {
+    .ELit(lit) => .Ok(.RVal(c.check_literal(lit))),
+    .EVar(name) => {
+      match lookup_var(ctx.env, name) {
+        .Some(v) => {
+          check_escape_depth(ctx, v, at)?
+          match v.reach {
+            .RScoped(pt, mode, caps, _) => {
+              check_sync_epoch(ctx.epoch.value, name, caps, v.at, at)?
+              check_active_excl(ctx, mode, caps, name, at)?
+              record_cap_use(ctx, caps)
+              .Ok(.RScoped(pt, mode, caps, false))
+            },
+            .RVal(ty) => .Ok(.RVal(ty))
+          }
+        },
+        .None => match lookup_fn(ctx.fns, name) {
+          .Some(fe) => {
+            if !is_empty_cset(fe.outer_caps) {
+              return .Err(make_err("E_CAPTURE",
+                "local function '${name}' capturing outer scoped roots ${show_cset(fe.outer_caps)} cannot escape as a value",
+                "escape", at))
+            }
+            match fe.summary {
+              .RetScoped(pt, _, caps, _) =>
+                .Err(make_err("E_SCOPED_ESCAPE",
+                  "view-returning function '${name}' (${t.show_param_ty(pt)}, ${show_cset(caps)}) cannot be used as a first-class value",
+                  "escape", at)),
+              .RetValue(ret_ty) => {
+                let ps = c.val_params(fe.sig)
+                let effs = match fe.sig.fs_effs { .Some(r) => r, .None => t.EffRow([]) }
+                .Ok(.RVal(.TFn(false, ps, ret_ty, effs)))
+              }
+            }
+          },
+          .None => match ctx.cat.cat_local_consts.get(name) {
+            .Some(k) => match ctx.cat.cat_consts.get(k) {
+              .Some(cd) => .Ok(.RVal(match cd.ct_ty { .Some(ty) => ty, .None => .TUnit })),
+              .None => .Ok(.RVal(.TUnit))
+            },
+            .None => .Err(make_err("E_UNBOUND", "unbound identifier '${name}'", "ident", at))
+          }
+        }
+      }
+    },
+    .ETuple(xs) => {
+      let tys = MutList[t.Ty].new()
+      let mut i = 0
+      while i < xs.len {
+        tys.push(check_non_escape_val("tuple", check_expr(ctx, xs[i])?, xs[i].at)?)
+        i = i + 1
+      }
+      .Ok(.RVal(.TTuple(tys.snapshot())))
+    },
+    .EList(xs) => {
+      let mut elem: t.Ty = .TNever
+      let mut i = 0
+      while i < xs.len {
+        let et = check_non_escape_val("list literal", check_expr(ctx, xs[i])?, xs[i].at)?
+        elem = match t.join_ty(elem, et) { .Some(j) => j, .None => et }
+        i = i + 1
+      }
+      .Ok(.RVal(.TList(elem)))
+    },
+    .EVariant(_, tag, args_opt) => {
+      match args_opt {
+        .Some(xs) => {
+          let mut i = 0
+          while i < xs.len {
+            ignore(check_non_escape_val("variant .${tag}", check_expr(ctx, xs[i])?, xs[i].at)?)
+            i = i + 1
+          }
+        },
+        .None => unit
+      }
+      if tag == "Some" {
+        match args_opt {
+          .Some(xs) if xs.len == 1 => return .Ok(.RVal(.TOption(.TInt))),
+          _ => unit
+        }
+      }
+      if tag == "Ok" { return .Ok(.RVal(.TResult(.TInt, .TString))) }
+      .Ok(.RVal(.TUnit))
+    },
+    .EUnary(op, item) => {
+      let ty = check_non_escape_val("unary '${op}'", check_expr(ctx, item)?, item.at)?
+      .Ok(.RVal(c.check_unary(at, op, ty)?))
+    },
+    .EBinary(op, lhs, rhs) => {
+      let lt = check_non_escape_val("binary '${op}'", check_expr(ctx, lhs)?, lhs.at)?
+      let rt = check_non_escape_val("binary '${op}'", check_expr(ctx, rhs)?, rhs.at)?
+      let cap_ctx = cap.Context(ctx.cat, Map[String, t.CapBound].build { _ => unit }, Map[String, Unit].build { _ => unit })
+      .Ok(.RVal(c.check_binary(cap_ctx, _ => false, at, op, lt, rt)?))
+    },
+    .EAwait(item) => {
+      match ctx.sync {
+        .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+          "'await' is forbidden inside synchronous ${why} scope", [("await", at), (why, sp)])),
+        .None => unit
+      }
+      check_expr(ctx, item)
+    },
+    .EAssign(lhs, rhs) => {
+      match lhs.node {
+        .EVar(name) => match lookup_var(ctx.env, name) {
+          .Some(v) if v.is_mut => {
+            ignore(check_non_escape_val("mutable assignment to '${name}'", check_expr(ctx, rhs)?, rhs.at)?)
+            .Ok(.RVal(.TUnit))
+          },
+          _ => .Err(make_err("E_MUT", "cannot assign to '${name}'", "assign", lhs.at))
+        },
+        _ => {
+          ignore(check_non_escape_val("assignment", check_expr(ctx, rhs)?, rhs.at)?)
+          .Ok(.RVal(.TUnit))
+        }
+      }
+    },
+    .EField(recv, fld) => {
+      let r = check_expr(ctx, recv)?
+      match r {
+        .RScoped(pt, _, _, _) => match resolve.builtin_member(ctx.cat, pt, fld) {
+          .Some(.BMField(ty, _)) => .Ok(.RVal(ty)),
+          _ => .Err(make_err("E_FIELD", "unknown field '${fld}' on ${t.show_param_ty(pt)}", "field", at))
+        },
+        .RVal(ty) => match resolve.builtin_member(ctx.cat, .PVal(ty), fld) {
+          .Some(.BMField(ft, _)) => .Ok(.RVal(ft)),
+          _ => .Ok(.RVal(.TUnit))
+        }
+      }
+    },
+    .EIndex(base, idx) => {
+      let bt = check_non_escape_val("index base", check_expr(ctx, base)?, base.at)?
+      let it = check_non_escape_val("index", check_expr(ctx, idx)?, idx.at)?
+      .Ok(.RVal(c.check_index_ty(at, bt, it)?))
+    },
+    .ECall(callee, _, args) => check_call_expr(ctx, at, callee, args),
+    .ELambda(names, body) => {
+      // Unannotated lambdas are escaping closures: forbid capturing scoped handles (Law 1).
+      let cb_depth = ctx.depth + 1
+      let mut env = ctx.env
+      let mut i = 0
+      while i < names.len {
+        env = prepend(VarEntry(names[i].0, .RVal(.TInt), false, cb_depth, names[i].1), env)
+        i = i + 1
+      }
+      let sub = ctx.copy(
+        env = env, depth = cb_depth,
+        escape_depths = prepend(cb_depth, ctx.escape_depths),
+        ret_acc = Cell[Option[ReachTy]](.None),
+        allow_scoped_ret = false,
+        why_no_scoped = "escaping closure",
+        epoch = Cell(ctx.epoch.value),
+        defer_caps = Cell(empty_cset())
+      )
+      let body_r = check_expr(sub, body)?
+      ignore(check_non_escape_val("escaping closure return", body_r, body.at)?)
+      .Ok(.RVal(.TFn(false, names.map(_ => t.ParamTy.PVal(.TInt)), .TUnit, t.EffRow([]))))
+    },
+    .EBlock(stmts) => check_stmts(ctx, stmts),
+    .EReturn(payload) => {
+      let r: ReachTy = match payload {
+        .Some(item) => check_expr(ctx, item)?,
+        .None => .RVal(.TUnit)
+      }
+      ignore(check_return_boundary(ctx.depth, ctx.allow_scoped_ret, ctx.why_no_scoped, r, at)?)
+      merge_ret(ctx, at, r)?
+      .Ok(.RVal(.TNever))
+    },
+    .EIf(cond, yes, no_opt) => {
+      ignore(check_non_escape_val("if condition", check_expr(ctx, cond)?, cond.at)?)
+      let start = ctx.epoch.value
+      let left = ctx.copy(epoch = Cell(start))
+      let lr = check_expr(left, yes)?
+      match no_opt {
+        .None => {
+          ctx.epoch.value = left.epoch.value
+          .Ok(.RVal(.TUnit))
+        },
+        .Some(no) => {
+          let right = ctx.copy(epoch = Cell(start))
+          let rr = check_expr(right, no)?
+          ctx.epoch.value = if right.epoch.value > left.epoch.value { right.epoch.value } else { left.epoch.value }
+          join_reach(at, lr, rr)
+        }
+      }
+    },
+    .EMatch(scrut, arms) => {
+      ignore(check_non_escape_val("match scrutinee", check_expr(ctx, scrut)?, scrut.at)?)
+      let start = ctx.epoch.value
+      let mut post = start
+      let mut acc: ReachTy = .RVal(.TNever)
+      let mut i = 0
+      while i < arms.len {
+        let arm = arms[i]
+        let mut aenv = ctx.env
+        c.collect_pat_vars(arm.arm_pat).for_each(p => {
+          aenv = prepend(VarEntry(p.0, .RVal(.TInt), false, ctx.depth, p.1), aenv)
+        })
+        let sub = ctx.copy(env = aenv, epoch = Cell(start))
+        match arm.arm_guard {
+          .Some(g) => ignore(check_non_escape_val("match guard", check_expr(sub, g)?, g.at)?),
+          .None => unit
+        }
+        let br = check_expr(sub, arm.arm_body)?
+        if sub.epoch.value > post { post = sub.epoch.value }
+        acc = join_reach(arm.arm_at, acc, br)?
+        i = i + 1
+      }
+      ctx.epoch.value = post
+      .Ok(acc)
+    },
+    .EWhile(cond, body) => {
+      let before = ctx.epoch.value
+      ignore(check_non_escape_val("while condition", check_expr(ctx, cond)?, cond.at)?)
+      let sub = ctx.copy(epoch = Cell(ctx.epoch.value))
+      ignore(check_expr(sub, body)?)
+      if sub.epoch.value != before {
+        let again = ctx.copy(epoch = Cell(before + 1), use_log = .None)
+        ignore(check_expr(again, cond)?)
+        ignore(check_expr(again, body)?)
+        ctx.epoch.value = if sub.epoch.value > before { sub.epoch.value } else { before + 1 }
+      }
+      .Ok(.RVal(.TUnit))
+    },
+    .ELoop(body) => {
+      let before = ctx.epoch.value
+      let sub = ctx.copy(epoch = Cell(before))
+      ignore(check_expr(sub, body)?)
+      if sub.epoch.value != before {
+        let again = ctx.copy(epoch = Cell(before + 1), use_log = .None)
+        ignore(check_expr(again, body)?)
+        ctx.epoch.value = if sub.epoch.value > before { sub.epoch.value } else { before + 1 }
+      }
+      .Ok(.RVal(.TUnit))
+    },
+    .ECopy(base, upds) => {
+      let bt = check_non_escape_val(".copy base", check_expr(ctx, base)?, base.at)?
+      let mut i = 0
+      while i < upds.len {
+        ignore(check_non_escape_val(".copy field", check_expr(ctx, upds[i].1)?, upds[i].1.at)?)
+        i = i + 1
+      }
+      .Ok(.RVal(bt))
+    },
+    .ETry(item) => check_expr(ctx, item),
+    .EUnsafe(body) => check_expr(ctx, body),
+    .ERecover(body) => {
+      let ty = check_non_escape_val("recover body", check_expr(ctx, body)?, body.at)?
+      .Ok(.RVal(.TResult(ty, .TFailure)))
+    },
+    .EBreak(p) => match p {
+      .Some(x) => { ignore(check_non_escape_val("break", check_expr(ctx, x)?, x.at)?); .Ok(.RVal(.TNever)) },
+      .None => .Ok(.RVal(.TNever))
+    },
+    .EContinue => .Ok(.RVal(.TNever)),
+    .ETupleProj(b, _) => { ignore(check_non_escape_val("tuple proj", check_expr(ctx, b)?, b.at)?); .Ok(.RVal(.TInt)) },
+    .EShow(x) => { ignore(check_non_escape_val("show", check_expr(ctx, x)?, x.at)?); .Ok(.RVal(.TString)) },
+    _ => .Ok(.RVal(.TUnit))
+  }
+}
+
+// Run the experimental capture-set prototype over a desugared AST file.
+// Uses fixed-point iteration across top-level internal/local functions so
+// direct and mutual recursion over bounded views converge deterministically.
+pub fn check_desugared(lowered: ast.File) -> Result[CaptureReport, diag.Diag] / Mut {
+  let cat = resolve.build_catalog(lowered)?
+  let fn_entries = MutList[FnEntry].new()
+  let mut i = 0
+  while i < lowered.f_decls.len {
+    match lowered.f_decls[i] {
+      .DFn(f) => {
+        let fs = resolve.lower_fn_sig(cap_lower_ctx(cat, .None), false, false, f.fn_sig)?
+        fn_entries.push(FnEntry(fs.fs_name, fs, f.fn_body, 0, false, empty_cset(), default_ret_for_sig(fs)))
+      },
+      .DConst(_, cname, _, cty_opt, cinit, cat_sp) => {
+        let ctx = CapCtx(cat, [], [], 0, Cell(0), [], .Some(("const", cat_sp)), [],
+          Cell(empty_cset()), Cell[Option[ReachTy]](.None), false, "const '${cname}'",
+          Cell(0), .None, MutList[FnSummary].new(), true)
+        let r = check_expr(ctx, cinit)?
+        ignore(check_non_escape_val("const '${cname}'", r, cat_sp)?)
+        match cty_opt { .Some(_) => unit, .None => unit }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  let mut fns = fn_entries.snapshot()
+  let summaries = MutList[FnSummary].new()
+  let mut changed = true
+  let mut iter = 0
+  let max_global_iters = fns.len + 6
+  let mut last_err: Option[diag.Diag] = .None
+  while changed {
+    changed = false
+    last_err = .None
+    i = 0
+    while i < fns.len {
+      let fe = fns[i]
+      let fs = fe.sig
+      let is_pub = fs.fs_vis == ast.Vis.Public
+      let is_main = fs.fs_name == "main"
+      let has_explicit_val_ret = match fs.fs_ret { .Some(_) => true, .None => false }
+      let allow_scoped = !is_pub && !is_main && !has_explicit_val_ret
+      let why = if is_pub { "public function '${fs.fs_name}'" }
+        else if is_main { "entry function 'main'" }
+        else { "function '${fs.fs_name}' with non-scoped return type" }
+      let mut env: List[VarEntry] = []
+      let mut pidx = 0
+      while pidx < fs.fs_params.len {
+        match fs.fs_params[pidx] {
+          .FPVal(pname, pt, psp) => {
+            let r: ReachTy = match pt {
+              .PVal(ty) => .RVal(ty),
+              _ => .RScoped(pt, param_mode(pt), singleton_cset(.CRParam(pidx, pname, 0, psp)), false)
+            }
+            env = prepend(VarEntry(pname, r, false, 0, psp), env)
+          },
+          .FPUsing(_, _, _) => unit
+        }
+        pidx = pidx + 1
+      }
+      let ctx = CapCtx(cat, env, fns, 0, Cell(0), [], .None, [],
+        Cell(empty_cset()), Cell[Option[ReachTy]](.None), allow_scoped, why,
+        Cell(0), .None, summaries, false)
+      let step_res: Result[RetSummary, diag.Diag] = match check_expr(ctx, fe.body) {
+        .Err(d) => .Err(d),
+        .Ok(body_r) => match ctx.ret_acc.value {
+          .None => check_return_boundary(0, allow_scoped, why, body_r, fe.body.at),
+          .Some(acc) => match join_reach(fe.body.at, acc, body_r) {
+            .Err(d) => .Err(d),
+            .Ok(merged) => check_return_boundary(0, allow_scoped, why, merged, fe.body.at)
+          }
+        }
+      }
+      match step_res {
+        .Ok(ret_sum) => {
+          if ret_sum != fe.summary {
+            changed = true
+            let updated = MutList[FnEntry].new()
+            let mut u = 0
+            while u < fns.len {
+              updated.push(if u == i { fns[u].copy(summary = ret_sum) } else { fns[u] })
+              u = u + 1
+            }
+            fns = updated.snapshot()
+          }
+        },
+        .Err(d) => {
+          match last_err { .None => last_err = .Some(d), .Some(_) => unit }
+        }
+      }
+      i = i + 1
+    }
+    iter = iter + 1
+    if iter >= max_global_iters && changed {
+      return .Err(make_err("E_SCOPED_ESCAPE",
+        "global capture-set fixed point did not converge within ${max_global_iters} iterations",
+        "module", diag.no_span()))
+    }
+  }
+  match last_err { .Some(d) => return .Err(d), .None => unit }
+  let final_summaries = MutList[FnSummary].new()
+  i = 0
+  while i < fns.len {
+    let fe = fns[i]
+    final_summaries.push(FnSummary(fe.name, fe.summary, fe.outer_caps, false))
+    i = i + 1
+  }
+  let local_sums = summaries.snapshot()
+  i = 0
+  while i < local_sums.len {
+    // Keep only unique latest entry for each local name
+    let s = local_sums[i]
+    let mut dup = false
+    let mut j = i + 1
+    while j < local_sums.len {
+      if local_sums[j].is_local && local_sums[j].name == s.name { dup = true; break }
+      j = j + 1
+    }
+    if !dup { final_summaries.push(s) }
+    i = i + 1
+  }
+  .Ok(CaptureReport(final_summaries.snapshot()))
+}
+
+pub fn check_source(name: String, src: String) -> Result[CaptureReport, diag.Diag] / Mut {
+  let parsed = parser.parse_file(name, src)?
+  let lowered = desugar.desugar_file(parsed)?
+  check_desugared(lowered)
+}
+
+pub fn find_summary(report: CaptureReport, fn_name: String) -> Option[FnSummary] / {} {
+  let mut i = 0
+  while i < report.fn_summaries.len {
+    if report.fn_summaries[i].name == fn_name { return .Some(report.fn_summaries[i]) }
+    i = i + 1
+  }
+  .None
+}

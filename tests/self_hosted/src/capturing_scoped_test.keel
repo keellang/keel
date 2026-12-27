@@ -1,0 +1,226 @@
+import package keel_compiler module support.diag
+import package keel_compiler module check.capture_scoped as cs
+
+fn expect_ok(label: String, src: String) -> Result[cs.CaptureReport, String] / Mut =
+  match cs.check_source("${label}.keel", src) {
+    .Ok(r) => .Ok(r),
+    .Err(d) => .Err("${label}: expected Ok, got ${d.code}: ${d.message}")
+  }
+
+fn expect_err(label: String, want_code: String, src: String) -> Result[Unit, String] / Mut =
+  match cs.check_source("${label}.keel", src) {
+    .Ok(_) => .Err("${label}: expected ${want_code}, got Ok"),
+    .Err(d) =>
+      if d.code == want_code { .Ok(unit) }
+      else { .Err("${label}: expected ${want_code}, got ${d.code}: ${d.message}") }
+  }
+
+fn expect_sum(label: String, report: cs.CaptureReport, name: String, want: String) -> Result[Unit, String] / {} =
+  match cs.find_summary(report, name) {
+    .None => .Err("${label}: missing summary for '${name}'"),
+    .Some(s) => {
+      let got = cs.show_ret_summary(s.ret)
+      if got == want { .Ok(unit) }
+      else { .Err("${label}: summary '${name}' expected '${want}', got '${got}'") }
+    }
+  }
+
+pub fn test_capture_set_algebra() -> Result[Unit, String] / {} {
+  let sp = diag.no_span()
+  let p0 = cs.CapRoot.CRParam(0, "a", 0, sp)
+  let p1 = cs.CapRoot.CRParam(1, "b", 0, sp)
+  let l0 = cs.CapRoot.CRLocal(0, "s", 1, 0, sp)
+  let l1 = cs.CapRoot.CRLocal(1, "t", 2, 1, sp)
+  let u = cs.CapRoot.CRUniversal
+
+  let empty = cs.empty_cset()
+  let s0 = cs.singleton_cset(p0)
+  let s1 = cs.singleton_cset(p1)
+  let s01 = cs.union_cset(s1, s0)
+  let s10 = cs.union_cset(s0, s1)
+  if !cs.cset_eq(s01, s10) { return .Err("union must be canonically sorted and commutative") }
+  if cs.show_cset(s01) != "{param#0:a, param#1:b}" {
+    return .Err("unexpected cset format: ${cs.show_cset(s01)}")
+  }
+  if !cs.cset_eq(cs.intersect_cset(s01, s1), s1) { return .Err("intersect mismatch") }
+  if !cs.cset_eq(cs.diff_cset(s01, s0), s1) { return .Err("diff mismatch") }
+  if !cs.subcaptures(empty, s0) || !cs.subcaptures(s0, s01) || cs.subcaptures(s01, s0) {
+    return .Err("subcaptures subset law failed")
+  }
+  if !cs.subcaptures(s01, cs.singleton_cset(u)) {
+    return .Err("universal cap must dominate any capture set")
+  }
+  // Polymorphic substitution: [param#0 -> {l0}, param#1 -> {l1}]
+  let inst = cs.subst_params([cs.singleton_cset(l0), cs.singleton_cset(l1)], s01)
+  if !cs.cset_eq(inst, cs.union_cset(cs.singleton_cset(l0), cs.singleton_cset(l1))) {
+    return .Err("subst_params mismatch: ${cs.show_cset(inst)}")
+  }
+  match cs.has_local_at_or_deeper(inst, 2) {
+    .Some(.CRLocal(1, _, 2, _, _)) => unit,
+    _ => return .Err("has_local_at_or_deeper failed")
+  }
+  match cs.has_stale_epoch(inst, 1) {
+    .Some(.CRLocal(0, _, 1, 0, _)) => unit,
+    _ => return .Err("has_stale_epoch failed")
+  }
+  // Universal cap rejected at return boundary even when allow_scoped_ret is true
+  match cs.check_return_boundary(1, true, "fn", .RScoped(.PScopedView(.SVByteSlice), .ModeRead, cs.singleton_cset(u), false), sp) {
+    .Err(d) if d.code == "E_SCOPED_ESCAPE" => unit,
+    _ => return .Err("universal cap must be rejected at return boundary")
+  }
+  // Mode join makes read+exclusive -> exclusive conservatively
+  match cs.join_reach(sp,
+    .RScoped(.PScopedView(.SVByteSlice), .ModeRead, s0, false),
+    .RScoped(.PScopedView(.SVByteSlice), .ModeExclusive, s1, false)) {
+    .Ok(.RScoped(_, .ModeExclusive, joined, _)) if cs.cset_eq(joined, s01) => unit,
+    _ => return .Err("join_reach mode/cset mismatch")
+  }
+  .Ok(unit)
+}
+
+pub fn test_safe_bounded_view_returns() -> Result[Unit, String] / Mut {
+  // 1. Identity, multi-source conditional, composition, recursion, MutexGuard forwarding
+  let src = r#"
+    fn id_slice(s: scoped ByteSlice) = s
+    fn wrap_slice(s: scoped ByteSlice) = id_slice(s)
+    fn pick_slice(cond: Bool, a: scoped ByteSlice, b: scoped ByteSlice) =
+      if cond { a } else { b }
+    fn pick_match(tag: Int, a: scoped ByteSlice, b: scoped ByteSlice) =
+      match tag { 0 => a, _ => b }
+    fn skip_slice(s: scoped ByteSlice, n: Int) =
+      if n <= 0 { s } else { skip_slice(s, n - 1) }
+    fn id_mut(b: scoped mut Bytes) = b
+    fn fwd_guard(g: scoped MutexGuard[Int]) = g
+    fn cmp_two(a: scoped ByteSlice, b: scoped ByteSlice) -> Int / {} =
+      a.byte_at(0) + b.byte_at(0)
+    fn read_via_helper(data: Bytes) -> Int / {} {
+      data.with_slice(0..<4) { s =>
+        let v1 = id_slice(s)
+        let v2 = wrap_slice(v1)
+        let v3 = skip_slice(v2, 3)
+        cmp_two(s, v3)
+      }
+    }
+    fn nested_outer_forward(data: Bytes, flag: Bool) -> Int / {} {
+      data.with_slice(0..<4) { outer =>
+        let forwarded = data.with_slice(1..<3) { inner =>
+          pick_slice(flag, outer, outer)
+        }
+        forwarded.byte_at(0)
+      }
+    }
+    fn disjoint_buffers(src_data: Bytes) -> Bytes / {} {
+      Bytes.build { dst =>
+        src_data.with_slice(0..<2) { s =>
+          dst.push_slice(id_slice(s))
+        }
+      }
+    }
+    fn guard_helper(m: Mutex[Int]) -> Int / {} {
+      m.with_lock { g =>
+        fwd_guard(g).get()
+      }
+    }
+    fn builder_slice_read() -> Bytes / {} {
+      Bytes.build { buf =>
+        buf.push_byte(65)
+        let n = buf.with_slice(0..<1) { s => id_slice(s).len }
+        buf.push_byte(n)
+      }
+    }
+    fn local_outer_view(data: Bytes) -> Int / {} {
+      data.with_slice(0..<4) { s =>
+        fn get_outer() = s
+        get_outer().byte_at(0)
+      }
+    }
+    fn diverge_branch(flag: Bool, s: scoped ByteSlice) =
+      if flag { s } else { panic("empty") }
+  "#
+  let report = expect_ok("safe_bounded_views", src)?
+  expect_sum("safe", report, "id_slice", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "wrap_slice", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "pick_slice", "scoped ByteSlice^{read:{param#1:a, param#2:b}}")?
+  expect_sum("safe", report, "pick_match", "scoped ByteSlice^{read:{param#1:a, param#2:b}}")?
+  expect_sum("safe", report, "skip_slice", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "id_mut", "scoped mut Bytes^{exclusive:{param#0:b}}")?
+  expect_sum("safe", report, "fwd_guard", "scoped MutexGuard[Int]^{exclusive:{param#0:g}}")?
+  expect_sum("safe", report, "cmp_two", "Int")?
+  expect_sum("safe", report, "read_via_helper", "Int")?
+  expect_sum("safe", report, "nested_outer_forward", "Int")?
+  expect_sum("safe", report, "disjoint_buffers", "Bytes")?
+  expect_sum("safe", report, "guard_helper", "Int")?
+  expect_sum("safe", report, "builder_slice_read", "Bytes")?
+  expect_sum("safe", report, "diverge_branch", "scoped ByteSlice^{read:{param#1:s}}")?
+  .Ok(unit)
+}
+
+pub fn test_rejects_escapes_and_law_violations() -> Result[Unit, String] / Mut {
+  // Law 1: direct & indirect escape from with_slice / with_lock / build
+  expect_err("direct_slice_escape", "E_SCOPED_ESCAPE",
+    "fn bad(data: Bytes) { data.with_slice(0..<2) { s => s } }")?
+  expect_err("indirect_slice_escape", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(data: Bytes) { data.with_slice(0..<2) { s => id(s) } }")?
+  expect_err("mixed_outer_inner_escape", "E_SCOPED_ESCAPE",
+    "fn pick(c: Bool, a: scoped ByteSlice, b: scoped ByteSlice) = if c { a } else { b }\nfn bad(data: Bytes, c: Bool) { data.with_slice(0..<4) { outer => { let v = data.with_slice(1..<3) { inner => pick(c, outer, inner) }; v.byte_at(0) } } }")?
+  expect_err("outer_forwarded_then_escapes", "E_SCOPED_ESCAPE",
+    "fn pick(c: Bool, a: scoped ByteSlice, b: scoped ByteSlice) = if c { a } else { b }\nfn bad(data: Bytes, c: Bool) { data.with_slice(0..<4) { outer => data.with_slice(1..<3) { inner => pick(c, outer, outer) } } }")?
+  expect_err("guard_escape_indirect", "E_SCOPED_ESCAPE",
+    "fn fwd(g: scoped MutexGuard[Int]) = g\nfn bad(m: Mutex[Int]) { m.with_lock { g => fwd(g) } }")?
+  expect_err("builder_escape_indirect", "E_SCOPED_ESCAPE",
+    "fn idm(b: scoped mut Bytes) = b\nfn bad() { Bytes.build { out => idm(out) } }")?
+  // Law 1: disallowed boundaries (pub fn, main, explicit non-scoped ret, const)
+  expect_err("pub_fn_ret_scoped", "E_TYPE",
+    "pub fn bad(s: scoped ByteSlice) = s")?
+  expect_err("pub_fn_explicit_ret_scoped", "E_SCOPED_ESCAPE",
+    "pub fn bad(s: scoped ByteSlice) -> Int / {} = s")?
+  expect_err("main_ret_scoped", "E_SCOPED_ESCAPE",
+    "fn main(s: scoped ByteSlice) = s")?
+  expect_err("explicit_val_ret_scoped", "E_SCOPED_ESCAPE",
+    "fn bad(s: scoped ByteSlice) -> Int / {} = s")?
+  expect_err("const_scoped_escape", "E_SCOPED_ESCAPE",
+    "const BAD: Int = Bytes.build { out => out }")?
+  // Law 1: storing derived views in aggregates, let mut, or escaping closures
+  expect_err("store_in_tuple", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let v = id(s); (v, 1) }")?
+  expect_err("store_in_list", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let v = id(s); [v] }")?
+  expect_err("store_in_option", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let v = id(s); Option.Some(v) }")?
+  expect_err("store_in_record", "E_SCOPED_ESCAPE",
+    "record Box(x: Int)\nfn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let v = id(s); Box(v) }")?
+  expect_err("store_in_let_mut", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let mut slot = id(s); unit }")?
+  expect_err("capture_derived_in_lambda", "E_CAPTURE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice) { let v = id(s); () => v.len }")?
+  expect_err("escape_local_fn_with_outer_cap", "E_CAPTURE",
+    "fn bad(data: Bytes) { data.with_slice(0..<2) { s => { fn get() = s; let f = get; 0 } } }")?
+  expect_err("escape_view_fn_as_value", "E_SCOPED_ESCAPE",
+    "fn id(s: scoped ByteSlice) = s\nfn bad() { let f = id; 0 }")?
+  expect_err("mix_val_and_scoped_branch", "E_SCOPED_ESCAPE",
+    "fn bad(c: Bool, s: scoped ByteSlice) = if c { s } else { 1 }")?
+  // Law 2: indirect exclusivity conflicts
+  expect_err("indirect_mut_alias", "E_EXCLUSIVITY",
+    "fn idm(b: scoped mut Bytes) = b\nfn pair(a: scoped mut Bytes, b: scoped mut Bytes) -> Int / {} = a.len + b.len\nfn bad(out: scoped mut Bytes) -> Int / {} { let m = idm(out); pair(out, m) }")?
+  // Forward-reference indirect exclusivity conflict (caller declared before helper)
+  expect_err("forward_indirect_mut_alias", "E_EXCLUSIVITY",
+    "fn bad(out: scoped mut Bytes) -> Int / {} { let m = idm(out); pair(out, m) }\nfn idm(b: scoped mut Bytes) = b\nfn pair(a: scoped mut Bytes, b: scoped mut Bytes) -> Int / {} = a.len + b.len")?
+  expect_err("indirect_guard_alias", "E_EXCLUSIVITY",
+    "fn fwd(g: scoped MutexGuard[Int]) = g\nfn two(a: scoped MutexGuard[Int], b: scoped MutexGuard[Int]) -> Int / {} = a.get() + b.get()\nfn bad(g: scoped MutexGuard[Int]) -> Int / {} { let g2 = fwd(g); two(g, g2) }")?
+  expect_err("builder_with_slice_overlap", "E_EXCLUSIVITY",
+    "fn id(s: scoped ByteSlice) = s\nfn bad() -> Bytes / {} { Bytes.build { buf => buf.with_slice(0..<2) { s => buf.push_slice(id(s)) } } }")?
+  // Law 3: indirect async suspension smuggling
+  expect_err("sync_smuggle_after_await", "E_SCOPED_ASYNC",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice, ch: Channel[Int]) -> Int / Async { let v = id(s); ignore(await ch.recv()); v.byte_at(0) }")?
+  expect_err("sync_smuggle_in_with_slice_await", "E_SCOPED_ASYNC",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(data: Bytes, ch: Channel[Int]) -> Int / Async { data.with_slice(0..<2) { s => { let v = id(s); ignore(await ch.recv()); v.byte_at(0) } } }")?
+  expect_err("async_smuggle_in_defer", "E_SCOPED_ASYNC",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice, ch: Channel[Int]) -> Int / Async { let v = id(s); defer { ignore(v.byte_at(0)) }; ignore(await ch.recv()); 0 }")?
+  expect_err("async_smuggle_in_loop", "E_SCOPED_ASYNC",
+    "fn id(s: scoped ByteSlice) = s\nfn bad(s: scoped ByteSlice, ch: Channel[Int]) -> Int / Async { let v = id(s); let mut k = 0; while k < 2 { ignore(v.byte_at(0)); ignore(await ch.recv()); k = k + 1 }; 0 }")?
+  expect_err("async_in_with_slice_cb", "E_SCOPED_ASYNC",
+    "fn bad(data: Bytes, ch: Channel[Int]) -> Int / Async { data.with_slice(0..<2) { s => { ignore(await ch.recv()); s.byte_at(0) } } }")?
+  expect_err("async_in_with_lock_cb", "E_SCOPED_ASYNC",
+    "fn bad(m: Mutex[Int], ch: Channel[Int]) -> Int / Async { m.with_lock { g => { ignore(await ch.recv()); g.get() } } }")?
+  .Ok(unit)
+}
