@@ -1270,6 +1270,7 @@ export function runSyncVM(rt, baseDepth, entryAt, entryFn, entryArgs, entryNargs
                 if (!callee) diagnostic("E_RUNTIME", "unknown function " + va.name, "call", site.at);
                 va._fn = callee;
               }
+              if (callee.mayEffPerform) throw new Panic("missing lexical effect handler", site.at);
               const nextDepth = depth + 1;
               if (nextDepth > maxDepth) throw new Panic("stack overflow", site.at);
               const caps = va.captures, capLen = caps.length, restLen = site.argc - 1, total = capLen + restLen;
@@ -1735,7 +1736,7 @@ export function execSyncOp(rt, frame, site, scratch) {
     }
     case OP_CALL_DIRECT: {
       const callee = site.aux;
-      if (frame.budget || !callee || callee.canSuspend || rt.syncDepth >= 160) return NEED_GEN;
+      if (rt.inEffPrompt || frame.budget || !callee || callee.canSuspend || rt.syncDepth >= 160) return NEED_GEN;
       const args = new Array(n);
       for (let i = 0; i < n; i++) args[i] = slots[i < 8 ? scratch[i] : sargs[i]];
       return rt.callSync(frame.task, frame.budget, frame.depth + 1, at, callee, args, n);

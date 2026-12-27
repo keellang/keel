@@ -68,6 +68,7 @@ export function compileSites(rt) {
 
   for (const fn of rt.functions.values()) {
     let maySuspend = false;
+    let nonEffSuspend = false;
     const directCallees = [];
     const fnClosureTargets = [];
     let maxSlot = -1;
@@ -283,13 +284,25 @@ export function compileSites(rt) {
         case "Async_spawn":
           site.opId = OP_ASYNC_SPAWN;
           maySuspend = true;
+          nonEffSuspend = true;
           break;
         case "Async_scope":
           site.opId = OP_ASYNC_SCOPE;
           maySuspend = true;
+          nonEffSuspend = true;
+          break;
+        case "Eff_prompt":
+          fn.localHasEffPrompt = true;
+          maySuspend = true;
+          nonEffSuspend = true;
+          break;
+        case "Eff_perform":
+          fn.localHasEffPerform = true;
+          maySuspend = true;
           break;
         default:
           maySuspend = true;
+          nonEffSuspend = true;
           break;
       }
     }
@@ -301,7 +314,11 @@ export function compileSites(rt) {
     }
     fn.slotCount = maxSlot + 1;
     fn.localCanSuspend = maySuspend;
+    fn.localOnlyEffPerform = fn.localHasEffPerform && !nonEffSuspend;
     fn.canSuspend = maySuspend;
+    fn.mayEffPrompt = fn.localHasEffPrompt;
+    fn.mayEffPerform = fn.localHasEffPerform;
+    fn.mayEff = fn.localHasEffPrompt || fn.localHasEffPerform;
     fn.directCallees = directCallees;
     fn.closureTargets = fnClosureTargets;
   }
@@ -339,6 +356,9 @@ export function finalizeReachability(rt, rootNames) {
   for (let i = 0; i < reach.length; i++) {
     const fn = reach[i];
     fn.canSuspend = fn.localCanSuspend;
+    fn.mayEffPrompt = fn.localHasEffPrompt;
+    fn.mayEffPerform = fn.localHasEffPerform;
+    fn.mayEff = fn.localHasEffPrompt || fn.localHasEffPerform;
     if (fn.hasUnknownClosure) hasUnknownClosure = true;
     for (let j = 0; j < fn.closureTargets.length; j++) closureTargets.push(fn.closureTargets[j]);
   }
@@ -346,29 +366,61 @@ export function finalizeReachability(rt, rootNames) {
   while (changed) {
     changed = false;
     let anyEqHashSuspends = false;
+    let anyEqHashEffPrompt = false;
     for (let i = 0; i < rt.eqHashCallees.length; i++) {
       const eh = rt.eqHashCallees[i];
-      if (reachSet.has(eh) && eh.canSuspend) { anyEqHashSuspends = true; break; }
+      if (reachSet.has(eh)) {
+        if (eh.canSuspend) anyEqHashSuspends = true;
+        if (eh.mayEffPrompt) anyEqHashEffPrompt = true;
+      }
     }
     let anyClosureSuspends = hasUnknownClosure;
-    if (!anyClosureSuspends) {
-      for (let i = 0; i < closureTargets.length; i++) {
-        if (closureTargets[i].canSuspend) { anyClosureSuspends = true; break; }
-      }
+    let anyClosureEffPrompt = hasUnknownClosure;
+    for (let i = 0; i < closureTargets.length; i++) {
+      const ct = closureTargets[i];
+      if (ct.canSuspend && !(ct.localOnlyEffPerform && !ct.mayEffPrompt)) anyClosureSuspends = true;
+      if (ct.mayEffPrompt) anyClosureEffPrompt = true;
     }
     for (let i = 0; i < reach.length; i++) {
       const fn = reach[i];
-      if (fn.canSuspend) continue;
-      if ((fn.usesEqHash && anyEqHashSuspends) || (fn.usesClosures && anyClosureSuspends)) {
-        fn.canSuspend = true;
-        changed = true;
-        continue;
-      }
-      for (let ci = 0; ci < fn.directCallees.length; ci++) {
-        if (fn.directCallees[ci].canSuspend) {
+      if (!fn.canSuspend) {
+        if ((fn.usesEqHash && anyEqHashSuspends) || (fn.usesClosures && anyClosureSuspends)) {
           fn.canSuspend = true;
           changed = true;
-          break;
+        } else {
+          for (let ci = 0; ci < fn.directCallees.length; ci++) {
+            if (fn.directCallees[ci].canSuspend) {
+              fn.canSuspend = true;
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!fn.mayEffPerform) {
+        for (let ci = 0; ci < fn.directCallees.length; ci++) {
+          if (fn.directCallees[ci].mayEffPerform) {
+            fn.mayEffPerform = true;
+            fn.localOnlyEffPerform = false;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!fn.mayEffPrompt) {
+        if ((fn.usesEqHash && anyEqHashEffPrompt) || (fn.usesClosures && anyClosureEffPrompt)) {
+          fn.mayEffPrompt = true;
+          fn.mayEff = true;
+          changed = true;
+        } else {
+          for (let ci = 0; ci < fn.directCallees.length; ci++) {
+            if (fn.directCallees[ci].mayEffPrompt) {
+              fn.mayEffPrompt = true;
+              fn.mayEff = true;
+              changed = true;
+              break;
+            }
+          }
         }
       }
     }
@@ -1482,7 +1534,7 @@ export function buildSyncVmFn(rt, fn) {
           : (restLen === 2
             ? `if(cln===0&&fe.isFastJ2J){const _fr=E.callFastJ2J(rt,fe,${restList[0]},${restList[1]},nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}else `
             : "");
-        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const fe=cl.fastExec;${directFast}{const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=E.tryCallFast(rt,fe,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}if(cj){if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});_done=true;}}if(!_done){const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}${R(d)}=E.callSyncFallback(rt,sp,nd,st.at,cl,ca,tot);}}`);
+        body.push(`{const st=sites[${q}],va=${R(a0)};let cl=va._fn;if(cl===undefined){cl=rt.functions.get(va.name);if(!cl)E.diagnostic("E_RUNTIME","unknown function "+va.name,"call",st.at);va._fn=cl;}if(cl.mayEffPerform)throw new E.Panic("missing lexical effect handler",st.at);const nd=depth+1;if(nd>rt.maxDepth)throw new E.Panic("stack overflow",st.at);const caps=va.captures,cln=caps.length,tot=cln+${restLen};if(tot!==cl.params.length)E.diagnostic("E_RUNTIME","wrong number of arguments for "+va.name,"call",st.at);let _done=false;if(cl.fastExec&&rt.maxDepth>260&&nd<256){const fe=cl.fastExec;${directFast}{const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}const _fr=E.tryCallFast(rt,fe,ca,nd);if(_fr!==E.FAST_DEOPT_SENTINEL){${R(d)}=_fr;_done=true;}}}if(!_done&&!cl.canSuspend&&nd<128){let cj=cl._jit;if(cj===undefined){if(!cl.vmCode)rt.ensureVmOps(cl);if((cl._jitCalls=(cl._jitCalls||0)+1)>=(cl.hasLoop?1:32))cj=rt.compileSyncVmFn(cl);}if(cj){if(cln===0)${R(d)}=cj(rt,nd,sp+1${restComma});else if(cln===1)${R(d)}=cj(rt,nd,sp+1,caps[0]${restComma});else if(cln===2)${R(d)}=cj(rt,nd,sp+1,caps[0],caps[1]${restComma});else ${R(d)}=cj(rt,nd,sp+1,...caps${restComma});_done=true;}}if(!_done){const ca=new Array(tot);for(let i=0;i<cln;i++)ca[i]=caps[i];${copyCa}${R(d)}=E.callSyncFallback(rt,sp,nd,st.at,cl,ca,tot);}}`);
         break;
       }
       default: body.push(emitSlow(op, q, d, a0, a1)); break;

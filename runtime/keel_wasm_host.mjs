@@ -99,7 +99,6 @@ class Runtime {
     this.liveEnumHandles = [];
     this.cachedBytes = [];
     this.cachedMutLists = [];
-    this.hasEffOps = false;
     this.inEffPrompt = 0;
     this.nextEffTag = 1;
   }
@@ -238,7 +237,7 @@ class Runtime {
       throw new Error("invalid Keel WASM metadata");
     }
     this.defaultEntry = typeof metadata.entry === "string" && metadata.entry.length > 0 ? metadata.entry : "main";
-    let hasIoOp = false, hasAsyncIoOp = false, hasParOp = false, hasFast = false, hasEffOps = false;
+    let hasIoOp = false, hasAsyncIoOp = false, hasParOp = false, hasFast = false;
     for (let fi = 0; fi < metadata.functions.length; fi++) {
       const mfn = metadata.functions[fi];
       if (mfn?.fast != null) hasFast = true;
@@ -248,11 +247,9 @@ class Runtime {
           if (op === "Io_op") hasIoOp = true;
           else if (op === "Async_io_op") hasAsyncIoOp = true;
           else if (op === "Par_map" || op === "Par_reduce") hasParOp = true;
-          else if (op === "Eff_prompt" || op === "Eff_perform") hasEffOps = true;
         }
       }
     }
-    this.hasEffOps = hasEffOps;
     const isNode = typeof process !== "undefined" && !!process.versions?.node;
     if (isNode && (hasIoOp || hasAsyncIoOp)) {
       this.fs = await import("node:fs").catch(() => null);
@@ -332,7 +329,9 @@ class Runtime {
       });
       const fastExec = parseFastMetadata(this, fn, metadata, exports, tableLen);
       const fnObj = {
-        ...fn, fnIndex: i, sites, step, canSuspend: false, localCanSuspend: false, fastExec,
+        ...fn, fnIndex: i, sites, step, canSuspend: false, localCanSuspend: false,
+        localHasEffPrompt: false, localHasEffPerform: false, localOnlyEffPerform: false,
+        mayEffPrompt: false, mayEffPerform: false, mayEff: false, fastExec,
         terms: null, termsDecoded: false,
         vmCode: null, vmAux: null, vmBig: null, vmCall: null, vmSchema: null, vmSites: null, vmEntry: 0, slotCount: 0,
         usesEqHash: false, usesClosures: false, directCallees: [], closureTargets: [], hasUnknownClosure: false,
@@ -440,11 +439,11 @@ class Runtime {
       throw new Panic("stack overflow", at);
     }
     if (nargs !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + fn.name, "call", at);
-    if (!budget && !this.hasEffOps && fn.fastExec && this.maxDepth > 260 && depth < 256) {
+    if (!budget && !this.inEffPrompt && !fn.mayEff && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
     }
-    if (!budget && !this.hasEffOps && !fn.canSuspend) {
+    if (!budget && !this.inEffPrompt && !fn.mayEff && !fn.canSuspend) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null) return this.runSyncVM(depth, at, fn, args, nargs);
     }
@@ -630,17 +629,17 @@ class Runtime {
     const fn = this.functions.get(name);
     if (!fn) diagnostic("E_RUNTIME", "unknown function " + name, "call", at);
     if (args.length !== fn.params.length) diagnostic("E_RUNTIME", "wrong number of arguments for " + name, "call", at);
-    if (!budget && !this.hasEffOps && fn.fastExec && this.maxDepth > 260 && depth < 256) {
+    if (!budget && !this.inEffPrompt && !fn.mayEff && fn.fastExec && this.maxDepth > 260 && depth < 256) {
       const fastRes = this.tryCallFast(fn.fastExec, args, depth);
       if (fastRes !== FAST_DEOPT_SENTINEL) return fastRes;
     }
-    if (!budget && !this.hasEffOps && !fn.canSuspend) {
+    if (!budget && !this.inEffPrompt && !fn.mayEff && !fn.canSuspend) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null || this.syncDepth < 160) {
         return this.callSync(task, budget, depth, at, fn, args, args.length);
       }
     }
-    if (!budget && !this.hasEffOps) {
+    if (!budget && !this.inEffPrompt && !fn.mayEff) {
       if (!fn.termsDecoded) decodeFnTerms(this.stepDecoder, fn);
       if (fn.terms !== null) {
         if (depth < 128 && (typeof process === "undefined" || !process.env || process.env.KEEL_WASM_NO_JIT !== "1")) {

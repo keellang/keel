@@ -707,13 +707,38 @@ fn analyze_cfg(f: ir.Func) -> Cfg / Mut {
 }
 
 fn reach(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], id: Int) -> Unit / Mut {
-  if seen.insert(id) { targets(need(blocks.get(id))).for_each(t => reach(blocks, seen, t)) }
+  let stack = MutList[Int].new()
+  stack.push(id)
+  while stack.len > 0 {
+    match stack.pop() {
+      .None => break,
+      .Some(cur) => {
+        if seen.insert(cur) {
+          let ts = targets(need(blocks.get(cur)))
+          let mut i = ts.len
+          while i > 0 { i = i - 1; stack.push(ts[i]) }
+        }
+      }
+    }
+  }
 }
 
 fn dfs(blocks: MutMap[Int, ir.Block], seen: MutSet[Int], post: MutList[Int], id: Int) -> Unit / Mut {
-  if seen.insert(id) {
-    targets(need(blocks.get(id))).for_each(t => dfs(blocks, seen, post, t))
-    post.push(id)
+  let stack = MutList[(Int, Bool)].new()
+  stack.push((id, true))
+  while stack.len > 0 {
+    match stack.pop() {
+      .None => break,
+      .Some((cur, enter)) => {
+        if !enter { post.push(cur) }
+        else if seen.insert(cur) {
+          stack.push((cur, false))
+          let ts = targets(need(blocks.get(cur)))
+          let mut i = ts.len
+          while i > 0 { i = i - 1; stack.push((ts[i], true)) }
+        }
+      }
+    }
   }
 }
 
@@ -890,18 +915,41 @@ fn emit(p: Forward, out: MutList[ir.Instr], keys: MutList[String], raw: ir.Instr
 
 // Roll back precisely the keys introduced by this block before visiting a sibling.
 // Blocks reachable from a recover handler start with an empty value table.
-fn visit_dom(raw: Forward, id: Int) -> Unit / Mut {
-  let p = if raw.g.barrier.contains(id) { raw.copy(gvn = MutMap[String, Int].new()) } else { raw }
-  let b = need(p.g.blocks.get(id))
-  let keys = MutList[String].new()
-  let out = MutList[ir.Instr].new()
-  b.code.for_each(i => emit(p, out, keys, i))
-  let t = fold_term(p, subst_term(p.s, b.term))
-  ignore(p.g.blocks.insert(id, b.copy(code = out.snapshot(), term = t)))
-  match p.g.children.get(id) {
-    .Some(xs) => xs.for_each(x => visit_dom(p, x)), .None => unit
+enum DomTask {
+  Enter(id: Int, gvn: MutMap[String, Int]),
+  Exit(gvn: MutMap[String, Int], keys: List[String])
+}
+
+fn visit_dom(raw: Forward, start_id: Int) -> Unit / Mut {
+  let stack = MutList[DomTask].new()
+  stack.push(.Enter(start_id, raw.gvn))
+  while stack.len > 0 {
+    match stack.pop() {
+      .None => break,
+      .Some(.Exit(gvn, keys)) => {
+        let mut ki = 0
+        while ki < keys.len { ignore(gvn.remove(keys[ki])); ki = ki + 1 }
+      },
+      .Some(.Enter(id, cur_gvn)) => {
+        let active_gvn = if raw.g.barrier.contains(id) { MutMap[String, Int].new() } else { cur_gvn }
+        let p = raw.copy(gvn = active_gvn)
+        let b = need(p.g.blocks.get(id))
+        let keys = MutList[String].new()
+        let out = MutList[ir.Instr].new()
+        b.code.for_each(i => emit(p, out, keys, i))
+        let t = fold_term(p, subst_term(p.s, b.term))
+        ignore(p.g.blocks.insert(id, b.copy(code = out.snapshot(), term = t)))
+        stack.push(.Exit(active_gvn, keys.snapshot()))
+        match p.g.children.get(id) {
+          .Some(xs) => {
+            let mut xi = xs.len
+            while xi > 0 { xi = xi - 1; stack.push(.Enter(xs[xi], active_gvn)) }
+          },
+          .None => unit
+        }
+      }
+    }
   }
-  keys.snapshot().for_each(k => ignore(p.gvn.remove(k)))
 }
 
 fn forward(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
