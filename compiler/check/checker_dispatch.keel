@@ -343,6 +343,9 @@ fn field_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr,
 fn try_index(ctx: x.Ctx, site: call.Site, base: ast.Expr, idx: ast.Expr) -> Result[IndexResult, diag.Diag] / Mut =
   match base.node {
     .EVar(name) => {
+      if (name == "tryCast" || name == "type_of") && x.unshadowed(ctx, name) {
+        return generic_index(ctx, site, base, idx)
+      }
       match x.env_get(ctx.env, name) {
         .Some(b) => match b.kind {
           .Local(fs) if fs.fs_tparams.len > 0 => return generic_index(ctx, site, base, idx),
@@ -766,6 +769,52 @@ fn field_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr,
   method_call(ctx, site, callee, recv, name)
 }
 
+fn ensure_concrete_any_ty(at: diag.Span, what: String, ty: t.Ty) -> Result[Unit, diag.Diag] / {} =
+  if t.has_tvar(ty) {
+    .Err(x.error("E_TYPE",
+      "${what} requires a concrete type without uninstantiated type parameters, got ${t.show_ty(ty)}",
+      "type", at))
+  } else { .Ok(unit) }
+
+fn any_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
+  if name == "any" {
+    let xs = expr_args(site)?
+    if xs.len != 1 { return .Err(arity(site, "any expects 1 argument")) }
+    let ty = x.value(ctx, xs[0], .None)?
+    ensure_concrete_any_ty(xs[0].at, "any", ty)?
+    return .Ok(.TAny)
+  }
+  if name == "type_info" {
+    let xs = expr_args(site)?
+    if xs.len != 1 { return .Err(arity(site, "type_info expects 1 Any argument")) }
+    ignore(x.value(ctx, xs[0], .Some(.TAny))?)
+    return .Ok(.TNominal("TypeInfo", []))
+  }
+  if site.type_args.len != 1 {
+    return .Err(arity(site, "${name} expects exactly 1 explicit type argument [${name}[T](...)]"))
+  }
+  let target = resolve.lower_ty(x.lower(ctx), site.type_args[0])?
+  x.validate(ctx, ast.typ_span(site.type_args[0]), target)?
+  ensure_concrete_any_ty(ast.typ_span(site.type_args[0]), name, target)?
+  let xs = MutList[ast.Expr].new()
+  let mut i = 0
+  while i < site.args.len {
+    match site.args[i] {
+      .ArgExpr(e) => xs.push(e),
+      .ArgUsing(_, _, sp) => return .Err(x.error("E_ARITY", "unexpected 'using:' argument", "using", sp))
+    }
+    i = i + 1
+  }
+  if name == "type_of" {
+    if xs.len != 0 { return .Err(arity(site, "type_of[T]() takes 0 value arguments")) }
+    reference(ctx, callee, .RefTypeOf(target))
+    return .Ok(.TNominal("TypeInfo", []))
+  }
+  if xs.len != 1 { return .Err(arity(site, "tryCast[T](x) expects 1 Any argument")) }
+  ignore(x.value(ctx, xs[0], .Some(.TAny))?)
+  .Ok(.TOption(target))
+}
+
 fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> Result[t.Ty, diag.Diag] / Mut {
   if (name == "trace" || name == "panic" || name == "ignore" || name == "ref_eq") && x.unshadowed(ctx, name) {
     return global(ctx, site, name)
@@ -787,9 +836,13 @@ fn direct_call(ctx: x.Ctx, site: call.Site, callee: ast.Expr, name: String) -> R
     .Some(key) => return named(ctx, site, callee, key), .None => unit
   }
   match ctx.cat.cat_local_nominals.get(name) {
-    .Some(key) => construct(ctx, site, callee, key, name),
-    .None => .Err(unknown(site, name))
+    .Some(key) => return construct(ctx, site, callee, key, name),
+    .None => unit
   }
+  if (name == "any" || name == "tryCast" || name == "type_info" || name == "type_of") && x.unshadowed(ctx, name) {
+    return any_call(ctx, site, callee, name)
+  }
+  .Err(unknown(site, name))
 }
 
 pub fn check_call(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span, callee: ast.Expr,
