@@ -184,3 +184,37 @@ In a function with `k` scoped parameters and `m` visible outer anchors, the capt
 2. **Backend Interaction**: Existing stack-arena allocation (`INV-062`) assumes a callee's `scoped` handles do not outlive the callee frame. Importantly, returning a *caller-provided* `CRParam(i)` view does **not** require callee arena survival — the backing storage lives in the caller's frame (just passing a `(ptr, len)` fat handle back). Fresh callee-allocated views remain forbidden by `depth >= d_fn`.
 3. **GC-First Nuance**: For immutable `Bytes`/`List` values, GC already guarantees memory safety; capture-bounded views matter most for zero-copy slices/iterators over `scoped mut` buffers and `MutexGuard[S]` projection helpers.
 4. **Recommendation**: Retain `compiler/check/capture_scoped.keel` as an experimental verification oracle and reference design. Promote into Core only if a real workload (e.g., streaming parsers / `std.regex` / HTTP zero-copy slicing) demonstrates clear ergonomic wins over CPS `use <-` sufficient to justify extending `SigFn`, `ir.Func`, and `proofs/fv1/`.
+
+---
+
+## 6. Prototype Enhancements & Microbenchmark Results
+
+Following the initial prototype (`a7e0ba9`), six targeted enhancements were implemented inside `compiler/check/capture_scoped.keel` (`1,664` LOC <= `2,500`, zero Core/IR/ABI/proof churn):
+
+1. **`O(K)` Sorted-Merge `CapSet` Algebra**: enforced strict trichotomy `cmp_root(a, b) == 0 ⇔ root_eq(a, b)` and replaced linear `insert_root` / `contains_root` with two-pointer sorted merge (`union_cset`, `intersect_cset`, `diff_cset`, `has_overlap_cset`, `subcaptures`), binary search `contains_root` (`n > 8`), and balanced pairwise-merge `subst_params`.
+2. **`FnTable` + Callees-Before-Callers Worklist**: replaced linear `lookup_fn`, full-list copying on summary change, and `O(L²)` local summary deduplication with `MutMap[String, Int]` indexing, in-place `MutList[FnEntry]` updates, iterative post-order seeding + syntactic reverse-caller dirty worklist, and `O(L)` `local_sums` deduplication.
+3. **Persistent AVL `VarEnv`**: replaced `List[VarEntry]` with an AVL tree mirroring `checker_ctx.Env` (`O(log V)` lookup/insert, preventing `O(V²)` growth on very large scopes).
+4. **Sub-Slice Projection (`ByteSlice.slice(range)`)**: returns a derived `scoped ByteSlice` preserving the receiver's `AccessMode`, `depth`, and `epoch` (rejecting escape, `buf` overlap, and suspension smuggling identically to root handles).
+5. **Sibling Local `fn` Mutual Recursion**: predeclares block-scoped `.SLocalFn` signatures in `check_stmts` and iterates to a fixed point propagating both `RetSummary` and transitive `outer_caps` (blocking escaping a mutually recursive local `fn` that reaches an outer scoped root).
+6. **Nominal, Witness & Extension Methods**: `check_desugared` registers and checks methods from `record`, `class`, `enum`, `witness`, and `extension` declarations alongside free functions and `const`s (while item #7 — generic view-returning functions — remains Core-promotion-blocked because `ast.FnSig.sig_ret` is `Option[Typ]`).
+
+### Before / After Scaling (`bench_cap`, `--release -j 2`, Windows x64)
+
+| Workload | Size | Before | After | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `flat_mod` | `n=16` | `2,005 µs` | `1,727 µs` | `1.16×` |
+| `flat_mod` | `n=64` | `5,475 µs` | `4,636 µs` | `1.18×` |
+| `flat_mod` | `n=128` | `9,896 µs` | `8,893 µs` | `1.11×` |
+| `rev_chain` (`c0→…→cN`) | `n=8` | `1,653 µs` | `979 µs` | `1.69×` |
+| `rev_chain` | `n=16` | `3,538 µs` | `1,450 µs` | `2.44×` |
+| `rev_chain` | `n=32` | `11,240 µs` | `2,509 µs` | `4.48×` |
+| `rev_chain` | `n=64` | `36,529 µs` | `4,519 µs` | **`8.08×`** |
+| `deep_lets` | `n=16` | `960 µs` | `1,147 µs` | `0.84×` |
+| `deep_lets` | `n=64` | `2,867 µs` | `3,684 µs` | `0.78×` |
+| `deep_lets` | `n=128` | `6,203 µs` | `7,427 µs` | `0.84×` |
+| `cset_ops` (`union`+`intersect`+`diff`) | `k=16` | `143 µs` | `6 µs` | `23.8×` |
+| `cset_ops` | `k=64` | `2,271 µs` | `19 µs` | `119.5×` |
+| `cset_ops` | `k=128` | `7,459 µs` | `40 µs` | `186.5×` |
+| `cset_ops` | `k=256` | `30,823 µs` | `82 µs` | **`375.9×`** |
+
+*Note on `deep_lets`*: AVL path-copying on every `let` adds modest allocation overhead (~16–22% slower than prepending to a flat `List` at `n <= 128`), while guaranteeing `O(log V)` lookup instead of `O(V)` for large lexical scopes.

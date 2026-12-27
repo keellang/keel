@@ -68,6 +68,21 @@ pub fn test_capture_set_algebra() -> Result[Unit, String] / {} {
     .Err(d) if d.code == "E_SCOPED_ESCAPE" => unit,
     _ => return .Err("universal cap must be rejected at return boundary")
   }
+  // Binary-search contains_root on wide sets (> 8 elements)
+  let mut wide = cs.empty_cset()
+  let mut wi = 0
+  while wi < 20 {
+    wide = cs.union_cset(wide, cs.singleton_cset(.CRLocal(wi * 2, "w${wi}", 1, 0, sp)))
+    wi = wi + 1
+  }
+  if !cs.contains_root(wide, .CRLocal(26, "w13", 1, 0, sp)) ||
+     cs.contains_root(wide, .CRLocal(25, "miss", 1, 0, sp)) {
+    return .Err("wide binary-search contains_root failed")
+  }
+  if !cs.has_overlap_cset(wide, cs.singleton_cset(.CRLocal(10, "w5", 1, 0, sp))) ||
+     cs.has_overlap_cset(wide, cs.singleton_cset(.CRLocal(11, "miss", 1, 0, sp))) {
+    return .Err("has_overlap_cset failed")
+  }
   // Mode join makes read+exclusive -> exclusive conservatively
   match cs.join_reach(sp,
     .RScoped(.PScopedView(.SVByteSlice), .ModeRead, s0, false),
@@ -136,6 +151,39 @@ pub fn test_safe_bounded_view_returns() -> Result[Unit, String] / Mut {
     }
     fn diverge_branch(flag: Bool, s: scoped ByteSlice) =
       if flag { s } else { panic("empty") }
+    fn tail_after(s: scoped ByteSlice, n: Int) = s.slice(n..<s.len)
+    fn head_of_either(c: Bool, a: scoped ByteSlice, b: scoped ByteSlice) =
+      (if c { a } else { b }).slice(0..<2)
+    fn local_mutual(data: Bytes) -> Int / {} {
+      data.with_slice(0..<4) { s =>
+        fn ping(x: scoped ByteSlice, n: Int) = if n <= 0 { x } else { pong(x, n - 1) }
+        fn pong(x: scoped ByteSlice, n: Int) = ping(x, n - 1)
+        let r = ping(s, 3)
+        r.slice(0..<2).byte_at(0)
+      }
+    }
+    record SliceReader(tag: Int) {
+      fn trim(self, s: scoped ByteSlice) = s.slice(1..<s.len)
+    }
+    class ReaderBox(mut id: Int) {
+      fn forward(self, s: scoped ByteSlice) = s
+    }
+    enum Mode {
+      Fast,
+      Safe
+      fn pick(self, s: scoped ByteSlice) = s
+    }
+    witness SliceShow : Show for SliceReader {
+      fn show(self) -> String / {} = "SliceReader"
+    }
+    extension SliceExt for SliceReader {
+      fn ext_slice(self, s: scoped ByteSlice) = s.slice(0..<2)
+    }
+    fn use_reader(data: Bytes, r: SliceReader) -> Int / {} {
+      data.with_slice(0..<4) { s =>
+        r.trim(s).byte_at(0)
+      }
+    }
   "#
   let report = expect_ok("safe_bounded_views", src)?
   expect_sum("safe", report, "id_slice", "scoped ByteSlice^{read:{param#0:s}}")?
@@ -152,6 +200,15 @@ pub fn test_safe_bounded_view_returns() -> Result[Unit, String] / Mut {
   expect_sum("safe", report, "guard_helper", "Int")?
   expect_sum("safe", report, "builder_slice_read", "Bytes")?
   expect_sum("safe", report, "diverge_branch", "scoped ByteSlice^{read:{param#1:s}}")?
+  expect_sum("safe", report, "tail_after", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "head_of_either", "scoped ByteSlice^{read:{param#1:a, param#2:b}}")?
+  expect_sum("safe", report, "ping", "scoped ByteSlice^{read:{param#0:x}}")?
+  expect_sum("safe", report, "pong", "scoped ByteSlice^{read:{param#0:x}}")?
+  expect_sum("safe", report, "SliceReader.trim", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "ReaderBox.forward", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "Mode.pick", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "SliceExt.ext_slice", "scoped ByteSlice^{read:{param#0:s}}")?
+  expect_sum("safe", report, "use_reader", "Int")?
   .Ok(unit)
 }
 
@@ -222,5 +279,20 @@ pub fn test_rejects_escapes_and_law_violations() -> Result[Unit, String] / Mut {
     "fn bad(data: Bytes, ch: Channel[Int]) -> Int / Async { data.with_slice(0..<2) { s => { ignore(await ch.recv()); s.byte_at(0) } } }")?
   expect_err("async_in_with_lock_cb", "E_SCOPED_ASYNC",
     "fn bad(m: Mutex[Int], ch: Channel[Int]) -> Int / Async { m.with_lock { g => { ignore(await ch.recv()); g.get() } } }")?
+  // Sub-slice projection (#4) preserves escape, exclusivity, and epoch checks
+  expect_err("subslice_escape", "E_SCOPED_ESCAPE",
+    "fn bad(data: Bytes) { data.with_slice(0..<4) { s => s.slice(1..<3) } }")?
+  expect_err("subslice_overlap", "E_EXCLUSIVITY",
+    "fn bad() -> Bytes / {} { Bytes.build { buf => buf.with_slice(0..<4) { s => buf.push_slice(s.slice(0..<2)) } } }")?
+  expect_err("subslice_async_smuggle", "E_SCOPED_ASYNC",
+    "fn bad(s: scoped ByteSlice, ch: Channel[Int]) -> Int / Async { let sub = s.slice(0..<2); ignore(await ch.recv()); sub.byte_at(0) }")?
+  // Sibling local fn mutual outer-capture propagation (#5)
+  expect_err("local_mutual_outer_cap_escape", "E_CAPTURE",
+    "fn bad(data: Bytes) { data.with_slice(0..<4) { s => { fn a() = b(); fn b() = s; let f = a; 0 } } }")?
+  // Nominal method returning scoped view cannot escape enclosing scope (#6)
+  expect_err("method_ret_escape", "E_SCOPED_ESCAPE",
+    "record R(x: Int) { fn trim(self, s: scoped ByteSlice) = s.slice(1..<s.len) }\nfn bad(data: Bytes, r: R) { data.with_slice(0..<4) { s => r.trim(s) } }")?
+  expect_err("pub_method_ret_scoped", "E_SCOPED_ESCAPE",
+    "record R(x: Int) { pub fn trim(self, s: scoped ByteSlice) -> Int / {} = s.slice(1..<s.len) }")?
   .Ok(unit)
 }
