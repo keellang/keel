@@ -245,6 +245,9 @@ def main() -> int:
         check("9b. shebang + args + --native after -- (native)", r_nat.returncode == 0 and r_nat.stdout.strip().replace("\r\n", "\n") == exp9, f"{r_nat.returncode} {r_nat.stdout!r} {r_nat.stderr!r}")
         check("9c. keel build foo.skeg -o out + run", r_bld.returncode == 0 and r_exe.returncode == 0 and r_exe.stdout.strip().replace("\r\n", "\n") == exp9, f"{r_bld.returncode}:{r_bld.stderr!r} {r_exe.returncode}:{r_exe.stdout!r}")
 
+        r_ll_self = run([str(keel), "--emit-llvm", str(d9 / "echo_args.skeg"), "--file", str(d9 / "echo_args.skeg")], cwd=d9)
+        check("9d2. --emit-llvm x.skeg --file x.skeg rejected (Astra R2 #3)", r_ll_self.returncode != 0, f"{r_ll_self.returncode} {r_ll_self.stderr!r}")
+
         r_self = run([str(keel), "build", "--wasm", "-o", str(d9 / "echo_args.skeg"), str(d9 / "echo_args.skeg")], cwd=d9)
         check("9d. build -o self rejected (Astra #3)", r_self.returncode != 0, f"{r_self.returncode} {r_self.stderr!r}")
 
@@ -355,23 +358,46 @@ def main() -> int:
         r_exp = run([str(keel), "check", "--project", str(d13 / "app_exp")], cwd=d13)
         check("12b. cross-package explicit .skeg succeeds", r_exp.returncode == 0, f"{r_exp.returncode} {r_exp.stderr!r}")
 
-        # 13. std safety checks (Astra #1, #21)
+        # 13. std safety checks (pure predicate — never call remove_dir_all on real host root!) (Astra #1/#21/#24)
         d14 = tmp / "t14_std"
         d14.mkdir()
+        disp_str = str(d14 / "disposable").replace("\\", "/")
         (d14 / "std_safety.skeg").write_text(
             'import package std module io\n'
             'import package std module fs\n'
             'import package std module path\n'
-            'let r1 = fs.remove_dir_all("./")\n'
-            'let r2 = fs.remove_dir_all("sub/..")\n'
-            'let r3 = fs.remove_dir_all("/.")\n'
-            'let r4 = match (r1, r2, r3) { (.Err(_), .Err(_), .Err(_)) => "ok", _ => "bad" }\n'
+            'let p_posix = fs.is_protected_root("./", false) && fs.is_protected_root("sub/..", false) && fs.is_protected_root("/.", false) && !fs.is_protected_root("tmp/ok", false)\n'
+            'let p_win = fs.is_protected_root("\\\\\\\\.\\\\UNC\\\\server\\\\share", true) && fs.is_protected_root("\\\\\\\\?\\\\Unc\\\\server\\\\share", true) && fs.is_protected_root("C:\\\\.", true) && !fs.is_protected_root("C:\\\\tmp\\\\ok", true)\n'
             'let p1 = path.with_ext("C:\\\\a.b\\\\README", "txt")\n'
-            'io.println("${r4}:${p1}")?\n',
+            'let p2 = path.with_ext("a.b\\\\README", "txt")\n'
+            f'let disp = "{disp_str}"\n'
+            'fs.create_dir_all(disp)?\n'
+            'fs.write_text(path.join(disp, "x.txt"), "ok")?\n'
+            'fs.remove_dir_all(disp)?\n'
+            'let gone = !fs.exists(disp)?\n'
+            'io.println("${p_posix}:${p_win}:${gone}:${p1}:${p2}")?\n',
             encoding="utf-8",
         )
         r_std = run([str(keel), str(d14 / "std_safety.skeg")], cwd=d14)
-        check("13. std remove_dir_all guards & path.with_ext (Astra #1/#21)", r_std.returncode == 0 and r_std.stdout.strip() == "ok:C:\\a.b\\README.txt", f"{r_std.returncode} {r_std.stdout!r} {r_std.stderr!r}")
+        check("13. std is_protected_root, disposable rm_rf & path.with_ext (Astra #1/#21/#24)", r_std.returncode == 0 and r_std.stdout.strip() == "true:true:true:C:\\a.b\\README.txt:a.b\\README.txt", f"{r_std.returncode} {r_std.stdout!r} {r_std.stderr!r}")
+
+        # 13b. macro quote [mut for mut in [1]] (Astra R2 #16)
+        d14b = tmp / "t14b_mac_mut"
+        d14b.mkdir()
+        (d14b / "mm.skeg").write_text('macro mk() = quote { [mut for mut in [1]] }\nlet xs = mk!()\n', encoding="utf-8")
+        r_mm = run([str(keel), str(d14b / "mm.skeg")], cwd=d14b)
+        check("13b. macro quote [mut for mut in [1]] works (Astra R2 #16)", r_mm.returncode == 0, f"{r_mm.returncode} {r_mm.stdout!r} {r_mm.stderr!r}")
+
+        # 13c. tail if false { await async.scope { _ => fail() } } else { .Ok(()) } (Astra R2 #13)
+        d14c = tmp / "t14c_scope_tail"
+        d14c.mkdir()
+        (d14c / "st.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'if false { await async.scope { _ => fail() } } else { .Ok(()) }\n',
+            encoding="utf-8",
+        )
+        r_st = run([str(keel), str(d14c / "st.skeg")], cwd=d14c)
+        check("13c. tail if false { await async.scope { _ => fail() } } else { .Ok(()) } (Astra R2 #13)", r_st.returncode == 0, f"{r_st.returncode} {r_st.stdout!r} {r_st.stderr!r}")
 
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
