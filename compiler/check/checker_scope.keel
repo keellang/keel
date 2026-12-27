@@ -95,6 +95,17 @@ pub fn function_body(ctx: x.Ctx, local: Bool, fs: t.FnSig, body: ast.Expr) -> Re
   .Ok(result)
 }
 
+fn is_async_scope_call(ctx: x.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .ECall(callee, _, _) => match callee.node {
+    .EField(recv, name) if name == "scope" => match recv.node {
+      .EVar(owner) => owner == "async" && x.unshadowed_at(ctx, owner, recv.at),
+      _ => false
+    },
+    _ => false
+  },
+  _ => false
+}
+
 fn check_script_tail_expr(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty,
                           wrap: x.Cell[Bool]) -> Result[t.Ty, diag.Diag] / Mut {
   let clean = ctx.copy(script_tail_wrap = .None)
@@ -111,9 +122,67 @@ fn check_script_tail_expr(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty,
       x.note(clean, e, .PVal(ty))
       .Ok(ty)
     },
-    .EVariant(_, _, _) => x.value(clean, e, .Some(entry_ret)),
+    .EAwait(inner) => {
+      match clean.sync {
+        .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+          "'await' is forbidden inside synchronous ${why} scope", [("await", e.at), (why, sp)])),
+        .None => unit
+      }
+      let saw = x.Cell(false)
+      let ty = check_script_tail_expr(clean.copy(saw = .Some(saw)), inner, entry_ret, wrap)?
+      if clean.last && !saw.value {
+        return .Err(x.error("E_REDUNDANT_AWAIT",
+          "'await' applied to an expression with no concrete Async effect", "await", e.at))
+      }
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EIf(cond, yes, no) => {
+      ignore(x.value(clean, cond, .Some(.TBool))?)
+      let start = clean.epoch.value
+      let left = clean.copy(epoch = x.Cell(start))
+      let ty = match no {
+        .None => {
+          let l = x.value(left, yes, .Some(.TUnit))?
+          if l != t.Ty.TNever { clean.epoch.value = left.epoch.value }
+          wrap.value = true
+          t.Ty.TUnit
+        },
+        .Some(other) => {
+          let l = check_script_tail_expr(left, yes, entry_ret, x.Cell(false))?
+          let right = clean.copy(epoch = x.Cell(start))
+          let r = if l == t.Ty.TUnit {
+            x.value(right, other, .Some(.TUnit))?
+          } else if l != t.Ty.TNever {
+            x.value(right, other, .Some(entry_ret))?
+          } else {
+            check_script_tail_expr(right, other, entry_ret, x.Cell(false))?
+          }
+          if l != t.Ty.TNever { clean.epoch.value = left.epoch.value }
+          if r != t.Ty.TNever && right.epoch.value > clean.epoch.value { clean.epoch.value = right.epoch.value }
+          let joined = match t.join_ty(l, r) {
+            .Some(j) => j,
+            .None => return .Err(x.error("E_TYPE",
+              "incompatible if branch types: ${t.show_ty(l)} vs ${t.show_ty(r)}", "if", e.at))
+          }
+          if joined == t.Ty.TUnit { wrap.value = true }
+          joined
+        }
+      }
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EMatch(scrut, arms) => {
+      let ty = check_match_inner(clean, .None, .Some((entry_ret, wrap)), e.at, scrut, arms)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
     _ => {
-      let ty = x.value(clean, e, .None)?
+      let hint: Option[t.Ty] = if is_async_scope_call(clean, e) { .None } else { .Some(entry_ret) }
+      let ty = c.expect_val(e.at, x.expr(clean, e, hint)?)?
       if ty == t.Ty.TUnit {
         wrap.value = true
         return .Ok(.TUnit)
@@ -181,7 +250,8 @@ fn pattern(ctx: x.Ctx, ty: t.Ty, pat: ast.Pattern, mutable: Bool) -> Result[(Map
 }
 
 record Arm(arm: ast.MatchArm, bindings: Map[String, x.Binding], shape: c.Coverage)
-pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+fn check_match_inner(ctx: x.Ctx, expected: Option[t.Ty],
+    tail_mode: Option[(t.Ty, x.Cell[Bool])], at: diag.Span,
     scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut {
   let ty = x.value(ctx, scrut, .None)?
   let checked = MutList[Arm].new()
@@ -226,7 +296,16 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
       }
     }
     let branch = sub.copy(epoch = x.Cell(sub.epoch.value))
-    let bt = x.value(branch, arm.arm_body, expected)?
+    let bt = match tail_mode {
+      .None => x.value(branch, arm.arm_body, expected)?,
+      .Some((entry_ret, _)) => if all == t.Ty.TUnit {
+        x.value(branch, arm.arm_body, .Some(.TUnit))?
+      } else if all != t.Ty.TNever {
+        x.value(branch, arm.arm_body, .Some(entry_ret))?
+      } else {
+        check_script_tail_expr(branch, arm.arm_body, entry_ret, x.Cell(false))?
+      }
+    }
     all = match t.join_ty(all, bt) {
       .Some(j) => j,
       .None => return .Err(x.error("E_TYPE", "incompatible match arm types: ${t.show_ty(all)} vs ${t.show_ty(bt)}", "arm", arm.arm_at))
@@ -238,8 +317,16 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
     i = i + 1
   }
   ctx.epoch.value = post
+  match tail_mode {
+    .Some((_, wrap)) if joined == t.Ty.TUnit => wrap.value = true,
+    _ => unit
+  }
   .Ok(joined)
 }
+
+pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+    scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut =
+  check_match_inner(ctx, expected, .None, at, scrut, arms)
 
 fn module_import(ctx: x.Ctx, imp: ast.ImportDecl) -> x.Ctx / {} {
   let mut i = 0

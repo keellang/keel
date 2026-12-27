@@ -212,24 +212,37 @@ fn expression(out: scoped mut List[ast.ImportDecl], e: ast.Expr) -> Unit / {} =
 fn methods(out: scoped mut List[ast.ImportDecl], fns: List[ast.FnDecl]) -> Unit / {} =
   fns.for_each(f => expression(out, f.fn_body))
 
+fn collect_file_imports(out: scoped mut List[ast.ImportDecl], file: ast.File) -> Unit / {} {
+  file.f_imports.for_each(imp => add_import(out, imp))
+  file.f_decls.for_each(decl => match decl {
+    .DFn(f) => expression(out, f.fn_body),
+    .DExtern(_, _, _) => (),
+    .DConst(_, _, _, _, value, _) => expression(out, value),
+    .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DEnum(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DWitness(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DExtension(_, _, _, _, _, fs, _) => methods(out, fs),
+    .DInterface(_, _, _, _, _, _) => (),
+    .DConstraint(_, _, _, _, _, _, _) => ()
+  })
+}
+
 // Every occurrence contributes a dependency, even repeated imports in
 // distinct blocks. Extension imports introduce no module edge.
 pub fn collect_imports(file: ast.File) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out => collect_file_imports(out, file) }
+
+pub fn collect_script_imports(file: ast.File, stmts: List[ast.Stmt]) -> List[ast.ImportDecl] / {} =
   List[ast.ImportDecl].build { out =>
-    file.f_imports.for_each(imp => add_import(out, imp))
-    file.f_decls.for_each(decl => match decl {
-      .DFn(f) => expression(out, f.fn_body),
-      .DExtern(_, _, _) => (),
-      .DConst(_, _, _, _, value, _) => expression(out, value),
-      .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DEnum(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DWitness(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DExtension(_, _, _, _, _, fs, _) => methods(out, fs),
-      .DInterface(_, _, _, _, _, _) => (),
-      .DConstraint(_, _, _, _, _, _, _) => ()
-    })
+    collect_file_imports(out, file)
+    statements(out, stmts)
   }
+
+pub fn collect_unit_imports(mu: ModUnit) -> List[ast.ImportDecl] / {} = match mu.mu_script {
+  .None => collect_imports(mu.mu_ast),
+  .Some(si) => collect_script_imports(mu.mu_ast, si.si_stmts)
+}
 
 record Package(id: PkgId, root: String, src: String, info: manifest.Manifest,
                children: Map[String, PkgId])
@@ -661,14 +674,35 @@ fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String]
   let pkg = lookup(catalog.packages, id.md_pkg)
   match disk_override {
     .Some(df) => {
-      let kind = paths.check_explicit_source_collision(df, catalog.win)?
+      let (stem, kind) = match paths.strip_source_ext(df) {
+        .Some(pair) => pair,
+        .None => return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg source file: ${df}", []))
+      }
+      let sibling_kind: paths.SourceKind = match kind {
+        .KindKeel => .KindSkeg,
+        .KindSkeg => .KindKeel
+      }
+      let sibling_disk = stem.concat(paths.source_ext(sibling_kind))
+      let phys_df = paths.resolve(pkg.root, df)
+      let phys_sibling = paths.resolve(pkg.root, sibling_disk)
+      let canon_disk = paths.canonical(phys_df)
+      let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
+      let canon_sibling = paths.canonical(phys_sibling)
+      let ov_sibling_key = if catalog.win { paths.lower(canon_sibling) } else { canon_sibling }
+      let ov_self = catalog.overlays.get(ov_key)
+      let has_self = match ov_self { .Some(_) => true, .None => is_regular_file(phys_df) }
+      let has_sibling = match catalog.overlays.get(ov_sibling_key) { .Some(_) => true, .None => is_regular_file(phys_sibling) }
+      if has_self && has_sibling {
+        let keel_path = match kind { .KindKeel => df, .KindSkeg => sibling_disk }
+        let skeg_path = match kind { .KindKeel => sibling_disk, .KindSkeg => df }
+        return .Err(diag.Diag("E_DUPLICATE",
+          "ambiguous module identity: both '${keel_path}' and '${skeg_path}' map to the same module", []))
+      }
       let file = match display_override {
         .Some(f) => f,
         .None => paths.display_with_kind(pkg.root, pkg.info.src_dir, id.md_path, kind, catalog.win)
       }
-      let canon_disk = paths.canonical(paths.resolve(pkg.root, df))
-      let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
-      let raw = match catalog.overlays.get(ov_key) {
+      let raw = match ov_self {
         .Some(text_ov) => text_ov.bytes(),
         .None => match io.read_file_bytes(df) {
           .Ok(b) => b,
@@ -733,6 +767,19 @@ fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String]
   .Ok((file, kind, raw))
 }
 
+fn collect_script_collected_imports(sc: script_macros.ScriptCollected) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out =>
+    sc.sc_header.sh_imports.for_each(imp => add_import(out, imp))
+    sc.sc_items.for_each(it => match it.si_kind {
+      .ItemDecl => scan_imports_from_tokens(it.si_tokens).for_each(imp => add_import(out, imp)),
+      _ => unit
+    })
+    sc.sc_items.for_each(it => match it.si_kind {
+      .ItemStmt => scan_imports_from_tokens(it.si_tokens).for_each(imp => add_import(out, imp)),
+      _ => unit
+    })
+  }
+
 fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.CfgEnv,
                    pkg_key: String, pkg_name: String) -> Result[ParsedMod, diag.Diag] / {} {
   match kind {
@@ -744,11 +791,13 @@ fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.
       }
       if !script.has_script_macro_syntax(toks) {
         let su = script.parse_script_tokens(toks, env, pkg_key, pkg_name)?
-        return .Ok(ParsedMod(file, source, su.su_file, su.su_file.f_imports, false, [], [], .Some(script_info_of(su)), .None))
+        let imps = collect_script_imports(su.su_file, su.su_stmts)
+        return .Ok(ParsedMod(file, source, su.su_file, imps, false, [], [], .Some(script_info_of(su)), .None))
       }
       let sc = script_macros.collect_script_macros(toks, env, 0, pkg_key, pkg_name)?
+      let imps = collect_script_collected_imports(sc)
       let empty_ast = ast.File(.None, .None, [], [])
-      return .Ok(ParsedMod(file, source, empty_ast, sc.sc_header.sh_imports, true, toks, sc.sc_locals, .None, .Some(sc)))
+      return .Ok(ParsedMod(file, source, empty_ast, imps, true, toks, sc.sc_locals, .None, .Some(sc)))
     },
     .KindKeel => ()
   }
@@ -1046,7 +1095,10 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
             }
           }
           validate_headers(final_ast, id, alt_pkg_name)?
-          let final_imps = collect_imports(final_ast)
+          let final_imps = match final_script {
+            .Some(si) => collect_script_imports(final_ast, si.si_stmts),
+            .None => collect_imports(final_ast)
+          }
           if final_imps.len != edges.len {
             let at = if final_imps.len > 0 { final_imps[0].imp_at } else { diag.no_span() }
             return .Err(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", at)]))
