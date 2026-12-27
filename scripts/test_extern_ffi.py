@@ -523,6 +523,8 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         amb_stats = os.path.join(tmp, "amb_stats.json")
         amb_env = dict(env)
         amb_env["KEEL_BUILD_STATS_FILE"] = amb_stats
+        amb_env.setdefault("KEEL_RUNTIME_DIR", os.path.join(REPO, "runtime", "native"))
+        amb_env.setdefault("KEEL_STD_DIR", os.path.join(REPO, "std"))
         if "windows" in triple and "msvc" in triple:
             prev_lib = amb_env.get("LIB", "")
             if prev_lib:
