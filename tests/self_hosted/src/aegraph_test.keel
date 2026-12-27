@@ -242,6 +242,30 @@ fn count_bytes_sub(haystack: Bytes, needle: Bytes) -> Int / {} {
   hits
 }
 
+fn find_bytes_sub(haystack: Bytes, needle: Bytes, from: Int) -> Int / {} {
+  if needle.len == 0 { return from }
+  let mut i = if from < 0 { 0 } else { from }
+  while i + needle.len <= haystack.len {
+    if haystack[i..<(i + needle.len)] == needle { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn enclosing_llvm_fn(ll_b: Bytes, marker_pos: Int) -> Bytes / {} {
+  let def_tok = b"\ndefine "
+  let mut start = 0
+  let mut i = 0
+  while i + def_tok.len <= marker_pos {
+    if ll_b[i..<(i + def_tok.len)] == def_tok { start = i + 1 }
+    i = i + 1
+  }
+  let end_tok = b"\n}\n"
+  let end_pos = find_bytes_sub(ll_b, end_tok, marker_pos)
+  let stop = if end_pos >= 0 { end_pos + end_tok.len } else { ll_b.len }
+  ll_b[start..<stop]
+}
+
 fn native_tmp_base() -> String / IO =
   if io.platform().0 == "windows" {
     match io.get_env("TEMP") {
@@ -388,15 +412,23 @@ pub fn test_aegraph_bbc_mixed_scalar_and_batched_push_byte() -> Result[Unit, Str
   }
   let eg_ll = lemit.emit_program_with_reuse(labi.native64(), eg_v, false)
   let ll_b = eg_ll.bytes()
-  if count_bytes_sub(ll_b, b"%bbc.bf.") == 0 {
-    return .Err("expected BbLoopCache (%bbc.bf.) in make_mixed_buf")
-  }
-  if count_bytes_sub(ll_b, b"; keel.push_byte_batch count=4") == 0 {
+  let batch_global = find_bytes_sub(ll_b, b"; keel.push_byte_batch count=4", 0)
+  if batch_global < 0 {
     return .Err("expected 4-byte push_byte_batch after unbatched push_byte in make_mixed_buf")
   }
-  // One emit_bbc_reload after the unbatched inline push_byte + one in pbb.slow (>= 2 total in make_mixed_buf).
-  if count_bytes_sub(ll_b, b"%bbcr.tp.") < 2 {
-    return .Err("expected unbatched emit_bbc_reload (%bbcr.tp.) before batched pushes in make_mixed_buf")
+  let fn_b = enclosing_llvm_fn(ll_b, batch_global)
+  if count_bytes_sub(fn_b, b"%bbc.bf.") == 0 {
+    return .Err("expected BbLoopCache (%bbc.bf.) inside make_mixed_buf builder body")
+  }
+  let pos_scalar = find_bytes_sub(fn_b, b"; keel.inline_byte_builder_push_byte", 0)
+  let pos_batch = find_bytes_sub(fn_b, b"; keel.push_byte_batch count=4", 0)
+  if pos_scalar < 0 || pos_batch <= pos_scalar {
+    return .Err("expected inline scalar push_byte before push_byte_batch count=4 in target function")
+  }
+  let mid_reloads = count_bytes_sub(fn_b[pos_scalar..<pos_batch], b" = load i64, ptr %bbcr.tp.")
+  let total_reloads = count_bytes_sub(fn_b, b" = load i64, ptr %bbcr.tp.")
+  if mid_reloads != 1 || total_reloads < 3 {
+    return .Err("expected distinct unbatched reload between scalar push_byte and batch (mid=${mid_reloads}, total=${total_reloads})")
   }
 
   let dir = path.join(native_tmp_base(), "aegraph_bbc_mixed_${io.monotonic_ns()}")

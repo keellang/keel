@@ -113,6 +113,8 @@ pub fn static_archive_link_objs(cli_links: LinkSpec, all_links: LinkSpec) -> Res
   })
 }
 
+pub const uncacheable_link_digest: String = "UNCACHEABLE"
+
 fn target_os_tag(os: TargetOs) -> String / {} = match os {
   .OsDarwin => "darwin",
   .OsLinux => "linux",
@@ -130,43 +132,101 @@ fn link_search_candidates(os: TargetOs, d: String, l: String) -> List[String] / 
   ]
 }
 
-pub fn link_spec_digest_for_os(os: TargetOs, s: LinkSpec) -> Result[String, String] / IO {
-  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
-  validate_link_spec(s)?
-  let mut i = 0
-  let dir_hashes = List[(String, String)].build { out =>
-    while i < s.ls_libs.len {
-      let l = s.ls_libs[i]
-      if is_direct_lib_path(l) {
-        match io.read_file_bytes(l) {
-          .Ok(data) => out.push((l, blake256.hash_bytes(data))),
-          .Err(_) => out.push((l, "missing"))
-        }
-      } else {
-        let mut j = 0
-        let mut found = ""
-        while j < s.ls_dirs.len && found == "" {
-          let cands = link_search_candidates(os, s.ls_dirs[j], l)
-          let mut k = 0
-          while k < cands.len && found == "" {
-            match io.read_file_bytes(cands[k]) {
-              .Ok(data) => found = "${cands[k]}:${blake256.hash_bytes(data)}",
-              .Err(_) => ()
-            }
-            k = k + 1
-          }
-          j = j + 1
-        }
-        out.push((l, found))
+fn split_env_dirs(raw: String, sep: Int, empty_is_dot: Bool) -> List[String] / {} {
+  let b = raw.bytes()
+  if b.len == 0 { return [] }
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i <= b.len {
+      if i == b.len || b[i] == sep {
+        let seg = trim(path_text(b[start..<i]))
+        if seg != "" { out.push(seg) }
+        else if empty_is_dot { out.push(".") }
+        start = i + 1
       }
       i = i + 1
     }
   }
+}
+
+fn ambient_link_dirs(os: TargetOs) -> List[String] / IO = match os {
+  .OsWindowsMsvc => split_env_dirs(env("LIB"), 59, false),
+  .OsWindowsGnu => split_env_dirs(env("LIBRARY_PATH"), 59, false),
+  .OsLinux => split_env_dirs(env("LIBRARY_PATH"), 58, true),
+  .OsDarwin => split_env_dirs(env("LIBRARY_PATH"), 58, true)
+}
+
+fn is_external_ref_lib(os: TargetOs, path: String, data: Bytes) -> Bool / {} {
+  if data.len >= 8 && data[0..<8] == b"!<thin>\n" { return true }
+  let low = ascii(path, false)
+  if os == TargetOs.OsLinux && has_ext(low, b".so") && !(data.len >= 4 && data[0..<4] == b"\x7fELF") {
+    return true
+  }
+  if (os == TargetOs.OsLinux || os == TargetOs.OsWindowsGnu) && has_ext(low, b".a") &&
+     !(data.len >= 8 && data[0..<8] == b"!<arch>\n") {
+    return true
+  }
+  false
+}
+
+fn resolve_one_lib_digest(os: TargetOs, search_dirs: List[String], l: String) -> Option[String] / IO {
+  if is_direct_lib_path(l) {
+    return match io.read_file_bytes(l) {
+      .Ok(data) => if is_external_ref_lib(os, l, data) { .None } else { .Some("${l}:${blake256.hash_bytes(data)}") },
+      .Err(_) => .None
+    }
+  }
+  let mut j = 0
+  while j < search_dirs.len {
+    let cands = link_search_candidates(os, search_dirs[j], l)
+    let mut k = 0
+    while k < cands.len {
+      match io.read_file_bytes(cands[k]) {
+        .Ok(data) => {
+          if is_external_ref_lib(os, cands[k], data) { return .None }
+          return .Some("${cands[k]}:${blake256.hash_bytes(data)}")
+        },
+        .Err(_) => ()
+      }
+      k = k + 1
+    }
+    j = j + 1
+  }
+  .None
+}
+
+pub fn link_spec_digest_for_os(os: TargetOs, s: LinkSpec) -> Result[String, String] / IO {
+  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
+  validate_link_spec(s)?
+  let search_dirs: List[String] = if s.ls_libs.len == 0 { [] } else { join([s.ls_dirs, ambient_link_dirs(os)]) }
+  let resolved = List[Option[(String, String)]].build { out =>
+    let mut i = 0
+    while i < s.ls_libs.len {
+      let l = s.ls_libs[i]
+      match resolve_one_lib_digest(os, search_dirs, l) {
+        .Some(h) => out.push(.Some((l, h))),
+        .None => out.push(.None)
+      }
+      i = i + 1
+    }
+  }
+  let mut ri = 0
+  while ri < resolved.len {
+    match resolved[ri] {
+      .None => return .Ok(uncacheable_link_digest),
+      .Some(_) => ()
+    }
+    ri = ri + 1
+  }
   .Ok(blake256.hash_bytes(Bytes.build { buf =>
-    buf.push_string("link-v2:${target_os_tag(os)}")
+    buf.push_string("link-v3:${target_os_tag(os)}")
     buf.push_byte(0)
     s.ls_dirs.for_each(d => { buf.push_string("L:${d}"); buf.push_byte(0) })
-    dir_hashes.for_each(p => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) })
+    resolved.for_each(opt_p => match opt_p {
+      .Some(p) => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) },
+      .None => ()
+    })
   }))
 }
 
