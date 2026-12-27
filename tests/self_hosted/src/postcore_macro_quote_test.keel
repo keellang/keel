@@ -1,6 +1,7 @@
 package keel_self_hosted_tests version "1.0.0"
 module postcore_macro_quote_test
 
+import package keel_compiler module pkg.mod_graph as mg
 import package keel_compiler module syntax.attrs
 import package keel_compiler module syntax.dump
 import package keel_compiler module syntax.macros
@@ -468,13 +469,11 @@ pub fn test_macro_error_diagnostics_and_guards() -> Result[Unit, String] / {} {
     2
   )?
 
-  // Visibility and attribute restrictions on macro definitions.
-  expect_macro_err(
-    "pub macro m(x) = quote { $x }\n",
-    "pub macro",
-    "not supported across modules",
-    1
-  )?
+  // pub macro is now supported (both single-file and cross-module).
+  match parser.parse_file("pub_mac.keel", "pub macro m(x) = quote { ($x) + 1 }\nfn f() -> Int / {} = m!(41)\n") {
+    .Ok(_) => unit,
+    .Err(d) => return .Err("expected pub macro to parse cleanly, got ${d.code}: ${d.message}")
+  }
   expect_macro_err(
     "#[derive(Eq)]\nmacro m(x) = quote { $x }\n",
     "derive on macro",
@@ -507,5 +506,237 @@ pub fn test_macro_error_diagnostics_and_guards() -> Result[Unit, String] / {} {
     "macro body must be 'quote { ... }'",
     1
   )?
+  .Ok(unit)
+}
+
+fn write_ok(path: String, text: String) -> Result[Unit, String] / IO =
+  match io.write_file(path, text) {
+    .Ok(_) => .Ok(unit),
+    .Err(msg) => .Err("write_file failed for ${path}: ${msg}")
+  }
+
+fn mkdir_ok(path: String) -> Result[Unit, String] / IO =
+  match io.create_dir(path) {
+    .Ok(_) => .Ok(unit),
+    .Err("exists") => .Ok(unit),
+    .Err(msg) => .Err("create_dir failed for ${path}: ${msg}")
+  }
+
+pub fn test_macro_cross_module_package_and_reexport() -> Result[Unit, String] / IO {
+  let pid = io.pid()
+  let ts = io.monotonic_ns()
+  let base_dir = match io.get_env("TMPDIR") {
+    .Ok(.Some(d)) if d != "" => d,
+    _ => match io.get_env("TEMP") {
+      .Ok(.Some(d)) if d != "" => d,
+      _ => "target"
+    }
+  }
+  if base_dir == "target" { mkdir_ok("target")? }
+  let root = "${base_dir}/mac_xmod_${pid}_${ts}"
+  let lib_dir = "${root}/mac_lib"
+  let lib_src = "${lib_dir}/src"
+  let app_dir = "${root}/app"
+  let app_src = "${app_dir}/src"
+  mkdir_ok(root)?
+  defer {
+    ignore(io.remove_file("${app_src}/main.keel"))
+    ignore(io.remove_file("${app_src}/other.keel"))
+    ignore(io.remove_file("${app_dir}/keel.toml"))
+    ignore(io.remove_file("${lib_src}/lib.keel"))
+    ignore(io.remove_file("${lib_src}/facade.keel"))
+    ignore(io.remove_file("${lib_src}/defs.keel"))
+    ignore(io.remove_file("${lib_dir}/keel.toml"))
+    ignore(io.remove_dir(app_src))
+    ignore(io.remove_dir(app_dir))
+    ignore(io.remove_dir(lib_src))
+    ignore(io.remove_dir(lib_dir))
+    ignore(io.remove_dir(root))
+  }
+  mkdir_ok(lib_dir)?
+  mkdir_ok(lib_src)?
+  mkdir_ok(app_dir)?
+  mkdir_ok(app_src)?
+
+  write_ok("${lib_dir}/keel.toml", "[package]\nname = \"mac_lib\"\nversion = \"1.0.0\"\nsrc_dir = \"src\"\n")?
+  write_ok("${lib_src}/defs.keel", r#"package mac_lib version "1.0.0"
+module defs
+
+macro helper(x) = quote { (($x) + 1) }
+
+pub macro double_inc(x) = quote { helper!(helper!($x)) }
+
+pub macro swap_add(a, b) = quote {
+  {
+    let tmp = $a
+    let res = tmp + ($b)
+    res
+  }
+}
+
+pub macro def_derived_point(name) = quote {
+  #[derive(Eq, Hashable, Show, Lenses)]
+  record $name(x: Int, y: Int)
+}
+
+pub macro fmt_val(x) = quote { "v=${$x}" }
+
+#[cfg(always)]
+pub macro cfg_add(x) = quote { ($x) + 10 }
+
+#[cfg(never)]
+pub macro cfg_add(x) = quote { ($x) + 999 }
+
+internal macro pkg_secret(x) = quote { ($x) * 7 }
+
+pub macro rec_boom(x) = quote { rec_boom!($x) }
+"#)?
+  write_ok("${lib_src}/facade.keel", r#"package mac_lib version "1.0.0"
+module facade
+
+pub import module defs as d
+"#)?
+  write_ok("${lib_src}/lib.keel", r#"package mac_lib version "1.0.0"
+module lib
+
+pub import module defs
+pub import module facade
+
+pub fn sibling_secret() -> Int / {} = defs.pkg_secret!(6)
+"#)?
+
+  write_ok("${app_dir}/keel.toml", "[package]\nname = \"mac_app\"\nversion = \"1.0.0\"\nentry = \"main\"\nsrc_dir = \"src\"\n\n[dependencies]\nmac_lib = { path = \"../mac_lib\" }\n")?
+  write_ok("${app_src}/other.keel", r#"package mac_app version "1.0.0"
+module other
+
+pub macro cfg_add(x) = quote { ($x) + 50 }
+"#)?
+  write_ok("${app_src}/main.keel", r#"package mac_app version "1.0.0"
+module main
+
+import package mac_lib
+import package mac_lib module defs as md
+
+macro helper(x) = quote { (($x) * 100) }
+
+md.def_derived_point!(AppPt)
+
+#[cfg(never)]
+mac_lib.defs.missing_dead!(1)
+
+pub fn main() -> Int / {} {
+  let tmp = 10
+  let res = 100
+  let s = md.swap_add!(tmp, res)
+  let h = md.double_inc!(helper!(1))
+  let r = mac_lib.facade.d.double_inc!(5)
+  let c = mac_lib.defs.cfg_add!(5)
+  let msg = md.fmt_val!(helper!(2))
+  let pt = AppPt(3, 4).modify_x(n => n + 7)
+  let ok = if msg == "v=200" && pt.show() == "AppPt(x = 10, y = 4)" { 1 } else { 0 }
+  s + h + r + c + mac_lib.sibling_secret() + ok
+}
+"#)?
+
+  // 1. Load & verify cross-module + cross-package + transitive pub import + hygiene.
+  let g1 = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g,
+    .Err(d) => return .Err("load_project failed: ${d.code}: ${d.message}")
+  }
+  let mut main_digest1 = ""
+  let mut main_dump1 = ""
+  g1.mg_order.for_each(mu => {
+    if mu.mu_id.md_path == ["main"] {
+      main_digest1 = mu.mu_macro_digest
+      main_dump1 = dump.dump_file(mu.mu_ast)
+    }
+  })
+  if main_digest1 == "" {
+    return .Err("expected non-empty mu_macro_digest on main importing macros")
+  }
+  if !str_contains(main_dump1, "record AppPt(x: Int, y: Int)") || !str_contains(main_dump1, "modify_x") {
+    return .Err("expected derived AppPt.modify_x in cross-module AST dump")
+  }
+  if !str_contains(main_dump1, "Lit(100)") || !str_contains(main_dump1, "Lit(10)") {
+    return .Err("expected helper Lit(100) and cfg_add Lit(10) in AST dump")
+  }
+
+  // 2. Verify incremental cache digest invalidates when dependency pub macro changes.
+  write_ok("${lib_src}/defs.keel", r#"package mac_lib version "1.0.0"
+module defs
+
+macro helper(x) = quote { (($x) + 1) }
+pub macro double_inc(x) = quote { helper!(helper!($x)) }
+pub macro swap_add(a, b) = quote { { let tmp = $a; let res = tmp + ($b); res } }
+pub macro def_derived_point(name) = quote {
+  #[derive(Eq, Hashable, Show, Lenses)]
+  record $name(x: Int, y: Int)
+}
+pub macro fmt_val(x) = quote { "v=${$x}" }
+#[cfg(always)]
+pub macro cfg_add(x) = quote { ($x) + 20 }
+internal macro pkg_secret(x) = quote { ($x) * 7 }
+pub macro rec_boom(x) = quote { rec_boom!($x) }
+"#)?
+  let g2 = match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(g) => g,
+    .Err(d) => return .Err("reload failed: ${d.code}: ${d.message}")
+  }
+  let mut main_digest2 = ""
+  let mut main_dump2 = ""
+  g2.mg_order.for_each(mu => {
+    if mu.mu_id.md_path == ["main"] {
+      main_digest2 = mu.mu_macro_digest
+      main_dump2 = dump.dump_file(mu.mu_ast)
+    }
+  })
+  if main_digest2 == main_digest1 {
+    return .Err("expected mu_macro_digest to change when dependency pub macro changed")
+  }
+  if !str_contains(main_dump2, "Lit(20)") {
+    return .Err("expected updated cfg_add Lit(20) after macro edit")
+  }
+
+  // 3. Cross-package internal macro must fail with E_PRIVATE.
+  write_ok("${app_src}/main.keel", "package mac_app version \"1.0.0\"\nmodule main\nimport package mac_lib module defs as md\npub fn main() -> Int / {} = md.pkg_secret!(1)\n")?
+  match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(_) => return .Err("expected E_PRIVATE for cross-package internal macro"),
+    .Err(d) => if d.code != "E_PRIVATE" {
+      return .Err("expected E_PRIVATE, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // 4. pub import facade must not leak internal macro.
+  write_ok("${app_src}/main.keel", "package mac_app version \"1.0.0\"\nmodule main\nimport package mac_lib\npub fn main() -> Int / {} = mac_lib.facade.d.pkg_secret!(1)\n")?
+  match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(_) => return .Err("expected error for internal macro via pub import"),
+    .Err(d) => if d.code != "E_MACRO" {
+      return .Err("expected E_MACRO for unleaked internal macro, got ${d.code}: ${d.message}")
+    }
+  }
+
+  // 5. Cross-module infinite recursion hits depth limit with call-site line preserved.
+  write_ok("${app_src}/main.keel", "package mac_app version \"1.0.0\"\nmodule main\nimport package mac_lib module defs as md\npub fn main() -> Int / {} =\n  md.rec_boom!(1)\n")?
+  match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(_) => return .Err("expected E_MACRO for cross-module recursion"),
+    .Err(d) => {
+      if d.code != "E_MACRO" || !str_contains(d.message, "depth limit") {
+        return .Err("expected E_MACRO depth limit, got ${d.code}: ${d.message}")
+      }
+      if d.locations.len == 0 || d.locations[0].1.line != 5 {
+        return .Err("expected call-site line 5 in cross-module recursion diagnostic")
+      }
+    }
+  }
+
+  // 6. Ambiguous macro import with colliding aliases fails cleanly.
+  write_ok("${app_src}/main.keel", "package mac_app version \"1.0.0\"\nmodule main\nimport package mac_lib module defs as x\nimport module other as x\npub fn main() -> Int / {} = x.cfg_add!(1)\n")?
+  match mg.load_project(app_dir, .RootEntry, .None) {
+    .Ok(_) => return .Err("expected E_MACRO for ambiguous macro import"),
+    .Err(d) => if d.code != "E_MACRO" || !str_contains(d.message, "ambiguous macro") {
+      return .Err("expected ambiguous macro E_MACRO, got ${d.code}: ${d.message}")
+    }
+  }
+
   .Ok(unit)
 }
