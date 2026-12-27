@@ -10,7 +10,7 @@ import module syntax.macros
 
 // Only the cursor is mutable. Every token stream, including the contents of
 // an interpolation, is terminated by an EOF token with its own source span.
-record Cursor(tokens: List[lexer.Token], pos: Int, trailing: Bool, lambdas: Bool)
+record Cursor(tokens: List[lexer.Token], pos: Int, trailing: Bool, lambdas: Bool, script_mode: Bool)
 
 fn peek(s: scoped mut Cursor, offset: Int) -> lexer.Token / {} {
   let i = s.pos + offset
@@ -293,13 +293,22 @@ fn type_params(s: scoped mut Cursor) -> Result[List[ast.TypeParam], diag.Diag] /
   .Ok(params)
 }
 
-fn param(s: scoped mut Cursor) -> Result[ast.Param, diag.Diag] / {} {
+fn param_opt(s: scoped mut Cursor, allow_inferred: Bool, has_tparams: Bool) -> Result[ast.Param, diag.Diag] / {} {
   let is_using = eat_kw(s, "using")
   let (name, at) = ident(s)?
-  ignore(expect(s, ":")?)
   if is_using {
+    ignore(expect(s, ":")?)
     let req = requirement(s)?
     return .Ok(.PUsing(name, req, through(at, req.req_at)))
+  }
+  if !eat(s, ":") {
+    if allow_inferred && (sym(s, ",") || sym(s, ")")) {
+      if has_tparams {
+        return .Err(error(s, "generic function parameters require explicit type annotations"))
+      }
+      return .Ok(.PVal(name, .PTInferred(at), at))
+    }
+    return .Err(error(s, "expected ':'"))
   }
   let t = param_typ(s)?
   .Ok(.PVal(name, t, through(at, ast.param_typ_span(t))))
@@ -456,7 +465,7 @@ fn lambda_start(s: scoped mut Cursor) -> Bool / {} {
 // cannot consume tokens in an index expression.
 fn tuple_type_arg(s: scoped mut Cursor, end_pos: Int) -> Bool / {} {
   let start = s.pos + 1
-  let probe = Cursor(s.tokens, start, s.trailing, s.lambdas)
+  let probe = Cursor(s.tokens, start, s.trailing, s.lambdas, s.script_mode)
   let mut matched = false
   ignore(Cursor.build(probe) { p =>
     match typ(p) {
@@ -675,7 +684,7 @@ fn statement(s: scoped mut Cursor) -> Result[ast.Stmt, diag.Diag] / {} {
     let value = item_expr(s)?
     return .Ok(.SLet(mutable, pat, annotation, value, through(start, value.at)))
   }
-  if starts_fn(s) { return .Ok(.SLocalFn(fn_decl(s, start, .Internal, false)?)) }
+  if starts_fn(s) { return .Ok(.SLocalFn(fn_decl(s, start, .Internal, false, false)?)) }
   if kw(s, "import") { return .Ok(.SImport(import_decl(s, false)?)) }
   if eat_kw(s, "defer") {
     let body = block(s)?
@@ -931,15 +940,17 @@ fn visibility(s: scoped mut Cursor) -> ast.Vis / {} {
   .Internal
 }
 
-fn fn_sig(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, allow_self: Bool) -> Result[ast.FnSig, diag.Diag] / {} {
+fn fn_sig(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis,
+          allow_self: Bool, allow_inferred: Bool) -> Result[ast.FnSig, diag.Diag] / {} {
   let is_unsafe = eat_kw(s, "unsafe")
   ignore(expect_kw(s, "fn")?)
   let (name, name_at) = ident(s)?
   let tparams = type_params(s)?
+  let has_tparams = tparams.len > 0
   ignore(expect(s, "(")?)
   let has_self = allow_self && eat_kw(s, "self")
   let params: List[ast.Param] = if !has_self || eat(s, ",") {
-    comma(s, ")", has_self, param)?
+    comma(s, ")", has_self, cur => param_opt(cur, allow_inferred, has_tparams))?
   } else { [] }
   ignore(expect(s, ")")?)
   let ret = opt_type(s, "->")?
@@ -949,8 +960,9 @@ fn fn_sig(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, allow_self: Bool
                 constraints, row, spans, through(start, peek(s, -1).at)))
 }
 
-fn fn_decl(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, allow_self: Bool) -> Result[ast.FnDecl, diag.Diag] / {} {
-  let signature = fn_sig(s, start, vis, allow_self)?
+fn fn_decl(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis,
+           allow_self: Bool, allow_inferred: Bool) -> Result[ast.FnDecl, diag.Diag] / {} {
+  let signature = fn_sig(s, start, vis, allow_self, allow_inferred)?
   let body = if eat(s, "=") { item_expr(s)? } else { block(s)? }
   .Ok(ast.FnDecl(signature, body, through(start, body.at)))
 }
@@ -967,7 +979,7 @@ fn methods(s: scoped mut Cursor, opened: Bool) -> Result[List[ast.FnDecl], diag.
     if eat(s, "}") { return .Ok(.None) }
     let start = peek(s, 0).at
     let vis = visibility(s)
-    .Ok(.Some(fn_decl(s, start, vis, true)?))
+    .Ok(.Some(fn_decl(s, start, vis, true, false)?))
   })
 }
 
@@ -978,7 +990,7 @@ fn signatures(s: scoped mut Cursor) -> Result[List[ast.FnSig], diag.Diag] / {} {
     if eat(s, "}") { return .Ok(.None) }
     let start = peek(s, 0).at
     let vis = visibility(s)
-    .Ok(.Some(fn_sig(s, start, vis, true)?))
+    .Ok(.Some(fn_sig(s, start, vis, true, false)?))
   })
 }
 
@@ -996,7 +1008,7 @@ fn enum_cases(s: scoped mut Cursor) -> Result[List[ast.EnumCase], diag.Diag] / {
 }
 
 fn extern_fn_decl(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis, abi: String) -> Result[ast.Decl, diag.Diag] / {} {
-  let raw_sig = fn_sig(s, start, vis, false)?
+  let raw_sig = fn_sig(s, start, vis, false, false)?
   if sym(s, "=") || sym(s, "{") {
     return .Err(error(s, "extern declaration cannot have a body"))
   }
@@ -1043,7 +1055,10 @@ fn decl_with_vis(s: scoped mut Cursor, start: diag.Span, vis: ast.Vis) -> Result
     }
     true
   } else { false }
-  if !is_opaque && (kw(s, "fn") || kw(s, "unsafe")) { return .Ok(.DFn(fn_decl(s, start, vis, false)?)) }
+  if !is_opaque && (kw(s, "fn") || kw(s, "unsafe")) {
+    let allow_inferred = s.script_mode
+    return .Ok(.DFn(fn_decl(s, start, vis, false, allow_inferred)?))
+  }
   if eat_kw(s, "const") {
     let (name, at) = ident(s)?
     let annotation = opt_type(s, ":")?
@@ -1185,6 +1200,40 @@ fn leading_attrs(s: scoped mut Cursor) -> Result[List[attrs.Attr], diag.Diag] / 
     .Ok(.Some(a))
   })
 
+pub record ScriptHeader(
+  sh_package: Option[ast.PackageHeader],
+  sh_module: Option[List[String]],
+  sh_imports: List[ast.ImportDecl],
+  sh_next: Int
+)
+
+fn parse_decl_item(s: scoped mut Cursor, env: attrs.CfgEnv, used_macros: Bool) -> Result[List[ast.Decl], diag.Diag] / {} {
+  let lead = leading_attrs(s)?
+  if lead.len > 0 && peek(s, 0).kind == lexer.TokKind.Eof {
+    return .Err(error(s, "expected top-level declaration after attribute"))
+  }
+  let parsed_ds = decl_list(s)?
+  // Resolve macro hygiene tags before #[derive(...)] so derived field,
+  // constructor, and lens method names use clean source identifiers.
+  let ds = if used_macros { parsed_ds.map(d => macros.resolve_hygiene_decl(d)) } else { parsed_ds }
+  if lead.len == 0 { return .Ok(ds) }
+  let mut err: Option[diag.Diag] = .None
+  let kept = List[ast.Decl].build { out =>
+    let mut di = 0
+    while di < ds.len {
+      match attrs.apply_derives(ds[di], lead) {
+        .Err(diag_err) => { err = .Some(diag_err); break },
+        .Ok(expanded) => if attrs.eval_attrs_cfg(lead, env) { out.push(expanded) }
+      }
+      di = di + 1
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(kept)
+  }
+}
+
 fn file_body(s: scoped mut Cursor, env: attrs.CfgEnv, used_macros: Bool) -> Result[ast.File, diag.Diag] / {} {
   ignore(gap(s))
   let package_header: Option[ast.PackageHeader] = if kw(s, "package") {
@@ -1212,33 +1261,9 @@ fn file_body(s: scoped mut Cursor, env: attrs.CfgEnv, used_macros: Bool) -> Resu
     loop {
       ignore(gap(s))
       if peek(s, 0).kind == lexer.TokKind.Eof { break }
-      let lead = match leading_attrs(s) {
-        .Ok(xs) => xs,
+      match parse_decl_item(s, env, used_macros) {
+        .Ok(items) => items.for_each(d => out.push(d)),
         .Err(d) => { err = .Some(d); break }
-      }
-      if lead.len > 0 && peek(s, 0).kind == lexer.TokKind.Eof {
-        err = .Some(error(s, "expected top-level declaration after attribute"))
-        break
-      }
-      let parsed_ds = match decl_list(s) {
-        .Ok(items) => items,
-        .Err(diag_err) => { err = .Some(diag_err); break }
-      }
-      // Resolve macro hygiene tags before #[derive(...)] so derived field,
-      // constructor, and lens method names use clean source identifiers.
-      let ds = if used_macros { parsed_ds.map(d => macros.resolve_hygiene_decl(d)) } else { parsed_ds }
-      if lead.len == 0 {
-        ds.for_each(d => out.push(d))
-      } else {
-        let mut di = 0
-        while di < ds.len {
-          match attrs.apply_derives(ds[di], lead) {
-            .Err(diag_err) => { err = .Some(diag_err); break },
-            .Ok(expanded) => if attrs.eval_attrs_cfg(lead, env) { out.push(expanded) }
-          }
-          di = di + 1
-        }
-        match err { .Some(_) => break, .None => unit }
       }
     }
   }
@@ -1249,9 +1274,10 @@ fn file_body(s: scoped mut Cursor, env: attrs.CfgEnv, used_macros: Bool) -> Resu
   .Ok(ast.File(package_header, module_path, imports, decls))
 }
 
-fn parse_stream[T](tokens: List[lexer.Token], parse: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[T, diag.Diag] / {} {
+fn parse_stream_mode[T](tokens: List[lexer.Token], script_mode: Bool,
+                        parse: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[T, diag.Diag] / {} {
   let mut result: Option[Result[T, diag.Diag]] = .None
-  ignore(Cursor.build(Cursor(tokens, 0, true, true)) { s =>
+  ignore(Cursor.build(Cursor(tokens, 0, true, true, script_mode)) { s =>
     result = .Some(parse(s))
   })
   match result {
@@ -1259,6 +1285,97 @@ fn parse_stream[T](tokens: List[lexer.Token], parse: scoped fn(scoped mut Cursor
     .None => panic("cursor builder did not run")
   }
 }
+
+fn parse_stream[T](tokens: List[lexer.Token], parse: scoped fn(scoped mut Cursor) -> Result[T, diag.Diag] / {}) -> Result[T, diag.Diag] / {} =
+  parse_stream_mode(tokens, false, parse)
+
+fn script_header_body(s: scoped mut Cursor) -> Result[ScriptHeader, diag.Diag] / {} {
+  ignore(gap(s))
+  let package_header: Option[ast.PackageHeader] = if kw(s, "package") && valid_id(peek(s, 1).kind) {
+    let start = advance(s).at
+    let (name, _) = ident(s)?
+    let ver = version(s)?
+    let span = through(start, peek(s, -1).at)
+    ignore(gap(s))
+    .Some(ast.PackageHeader(name, ver, span))
+  } else { .None }
+  let module_path: Option[List[String]] = if kw(s, "module") && valid_id(peek(s, 1).kind) {
+    ignore(advance(s))
+    let path = qualified(s)?
+    ignore(gap(s))
+    .Some(path)
+  } else { .None }
+  let imports = collect[ast.ImportDecl](() => {
+    let public = kw(s, "pub") && peek(s, 1).kind == lexer.TokKind.Id("import")
+    if !public && !kw(s, "import") { return .Ok(.None) }
+    let imp = import_decl(s, public)?
+    ignore(gap(s))
+    .Ok(.Some(imp))
+  })?
+  .Ok(ScriptHeader(package_header, module_path, imports, s.pos))
+}
+
+pub fn parse_script_header(tokens: List[lexer.Token]) -> Result[ScriptHeader, diag.Diag] / {} =
+  parse_stream_mode(tokens, true, script_header_body)
+
+pub fn parse_script_decl_tokens(tokens: List[lexer.Token], env: attrs.CfgEnv,
+                                used_macros: Bool) -> Result[List[ast.Decl], diag.Diag] / {} =
+  parse_stream_mode(tokens, true, s => {
+    ignore(gap(s))
+    if peek(s, 0).kind == lexer.TokKind.Eof {
+      return .Err(error(s, "expected top-level declaration"))
+    }
+    let items = parse_decl_item(s, env, used_macros)?
+    ignore(gap(s))
+    if peek(s, 0).kind != lexer.TokKind.Eof {
+      return .Err(error(s, "unexpected trailing token after declaration"))
+    }
+    .Ok(items)
+  })
+
+pub fn parse_script_decls_tokens(tokens: List[lexer.Token], env: attrs.CfgEnv,
+                                 used_macros: Bool) -> Result[List[ast.Decl], diag.Diag] / {} =
+  parse_stream_mode(tokens, true, s => {
+    let mut err: Option[diag.Diag] = .None
+    let decls = List[ast.Decl].build { out =>
+      loop {
+        ignore(gap(s))
+        if peek(s, 0).kind == lexer.TokKind.Eof { break }
+        match parse_decl_item(s, env, used_macros) {
+          .Ok(items) => items.for_each(d => out.push(d)),
+          .Err(d) => { err = .Some(d); break }
+        }
+      }
+    }
+    match err {
+      .Some(d) => .Err(d),
+      .None => .Ok(decls)
+    }
+  })
+
+pub fn parse_script_stmt_tokens(tokens: List[lexer.Token]) -> Result[ast.Stmt, diag.Diag] / {} =
+  parse_stream_mode(tokens, true, s => {
+    ignore(gap(s))
+    if peek(s, 0).kind == lexer.TokKind.Eof {
+      return .Err(error(s, "expected statement"))
+    }
+    let stmt = statement(s)?
+    ignore(gap(s))
+    if peek(s, 0).kind != lexer.TokKind.Eof {
+      return .Err(error(s, "unexpected trailing token after statement"))
+    }
+    .Ok(stmt)
+  })
+
+pub fn parse_script_stmts_tokens(tokens: List[lexer.Token]) -> Result[List[ast.Stmt], diag.Diag] / {} =
+  parse_stream_mode(tokens, true, s => {
+    let stmts = statements(s)?
+    ignore(gap(s))
+    if peek(s, 0).kind != lexer.TokKind.Eof {
+      return .Err(error(s, "unexpected trailing token after statement"))
+    }
+    .Ok(stmts)
+  })
 
 // Parse a token stream whose macros have already been expanded.
 pub fn parse_expanded_tokens_with_cfg(tokens: List[lexer.Token], env: attrs.CfgEnv,
