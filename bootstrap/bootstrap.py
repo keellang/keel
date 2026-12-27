@@ -71,6 +71,8 @@ FIXED_IR_CONSTANTS = (
     rb'c"C:\5CProgram Files\5CLLVM\5Cbin\5Cclang.exe\00"',
     rb'c"/opt/homebrew/opt/dotnet/libexec/dotnet\00"',
     rb'c"/opt/homebrew/bin/dotnet\00"',
+    rb'c"/tmp/keel_clr_cache_v1\00"',
+    rb'c"/.keel\00"',
 )
 HOST_PATH = re.compile(
     rb'(?:/(?:Users|home|mnt|srv|root|opt|var|tmp|Volumes|workspace|builds)/'
