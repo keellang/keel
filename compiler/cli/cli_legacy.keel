@@ -5,6 +5,7 @@ import package std module path
 import module cli.cli_args as a
 import module cli.cli_api_json as api_json
 import module cli.cli_pkg as pkg
+import module cli.cli_skeg as skeg
 import module cli.cli_test as tests
 import module cli.cli_plugin
 import module support.diag
@@ -205,7 +206,8 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   if pkg_act && (f.contains("--no-cache") || f.contains("--build-cache")) {
     return .Err("--no-cache/--build-cache cannot be combined with --lock/--fetch/--update")
   }
-  if input != "--project" && (f.contains("--locked") || f.contains("--offline") || f.contains("--frozen")) {
+  if input != "--project" && !(input == "--file" && paths.is_skeg_path(a.value(f.get("--file"), ""))) &&
+     (f.contains("--locked") || f.contains("--offline") || f.contains("--frozen")) {
     return .Err("--locked/--offline/--frozen require --project PATH")
   }
   if pkg_act && act != "--fetch" && f.contains("--locked") { return .Err("--locked cannot be combined with --lock or --update") }
@@ -228,27 +230,30 @@ fn single(r: Request) -> Result[(String, String), String] / IO {
   .Ok((r.arg, io.read_file(r.arg)?))
 }
 
-fn request_cfg_env(r: Request) -> Result[attrs.CfgEnv, String] / IO {
-  let target_ov: Option[String] = match r.flags.get("--target") {
-    .Some(t) => .Some(t),
-    .None => match r.action {
-      "--emit-wasm" => .Some("wasm32-wasip1"),
-      "--emit-wasm-esm" => .Some("wasm32-wasip1"),
-      "--run-wasm" => .Some("wasm32-wasip1"),
-      "--dump-wat" => .Some("wasm32-wasip1"),
-      "--emit-jvm" => .Some("jvm"),
-      "--run-jvm" => .Some("jvm"),
-      "--emit-clr" => .Some("clr"),
-      "--run-clr" => .Some("clr"),
-      _ => .None
-    }
+fn request_target_override(r: Request) -> Option[String] / {} = match r.flags.get("--target") {
+  .Some(t) => .Some(t),
+  .None => match r.action {
+    "--emit-wasm" => .Some("wasm32-wasip1"),
+    "--emit-wasm-esm" => .Some("wasm32-wasip1"),
+    "--run-wasm" => .Some("wasm32-wasip1"),
+    "--dump-wat" => .Some("wasm32-wasip1"),
+    "--emit-jvm" => .Some("jvm"),
+    "--run-jvm" => .Some("jvm"),
+    "--emit-clr" => .Some("clr"),
+    "--run-clr" => .Some("clr"),
+    _ => .None
   }
-  a.cfg_env(r.flags, target_ov)
 }
+
+fn request_cfg_env(r: Request) -> Result[attrs.CfgEnv, String] / IO =
+  a.cfg_env(r.flags, request_target_override(r))
 
 fn load_graph(r: Request, lib: Bool) -> Result[graph.Graph, String] / {IO, Mut} {
   let kind = if lib { graph.RootKind.RootLib } else { graph.RootKind.RootEntry }
   let env = request_cfg_env(r)?
+  if r.input == "--file" && paths.is_skeg_path(r.arg) {
+    return skeg.load_script_graph(r.arg, r.flags, request_target_override(r))
+  }
   if r.input != "--project" {
     let (p, s) = single(r)?
     return a.report(graph.single_file_with_cfg(p, s, kind, env))
@@ -302,7 +307,7 @@ fn lower_single_with_cfg(r: Request) -> Result[validate.Verified, String] / {IO,
 }
 
 fn lower(r: Request) -> Result[validate.Verified, String] / {IO, Mut} {
-  let raw = if r.input == "--project" || r.action == "--emit-native" {
+  let raw = if r.input == "--project" || r.action == "--emit-native" || (r.input == "--file" && paths.is_skeg_path(r.arg)) {
     source.lower_project(checked(r, false)?)?
   } else {
     lower_single_with_cfg(r)?
@@ -577,21 +582,38 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
   } else if library_action(act) || act == "--emit-header" {
     emit_library(r)?
   } else if act == "--dump-tokens" || act == "--dump-ast" || act == "--dump-desugar" {
-    let (p, s) = root_source(r)?
-    if act == "--dump-tokens" {
-      dump(source.dump(p, .Tokens, s)?)?
+    if act == "--dump-tokens" && r.input == "--file" && paths.is_skeg_path(r.arg) {
+      dump(skeg.dump_script_tokens(r.arg, io.read_file_bytes(r.arg)?)?)?
     } else {
-      let env = request_cfg_env(r)?
-      let parsed = match parser.parse_file_with_cfg(p, s, env) {
-        .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
-      }
-      if act == "--dump-ast" {
-        dump(syntax_dump.dump_file(parsed))?
-      } else {
-        let lowered = match desugar.desugar_file(parsed) {
-          .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+      let (p, s) = root_source(r)?
+      if act == "--dump-tokens" {
+        if paths.is_skeg_path(p) {
+          dump(skeg.dump_script_tokens(p, io.read_file_bytes(p)?)?)?
+        } else {
+          dump(source.dump(p, .Tokens, s)?)?
         }
-        dump(syntax_dump.dump_file(lowered))?
+      } else {
+        let env = request_cfg_env(r)?
+        if paths.is_skeg_path(p) {
+          let su = skeg.parse_script_file(p, s, env)?
+          if act == "--dump-ast" {
+            dump(skeg.dump_script_ast(su))?
+          } else {
+            dump(skeg.dump_script_desugar(su)?)?
+          }
+        } else {
+          let parsed = match parser.parse_file_with_cfg(p, s, env) {
+            .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+          }
+          if act == "--dump-ast" {
+            dump(syntax_dump.dump_file(parsed))?
+          } else {
+            let lowered = match desugar.desugar_file(parsed) {
+              .Ok(f) => f, .Err(d) => return .Err(link.diagnostics([d]))
+            }
+            dump(syntax_dump.dump_file(lowered))?
+          }
+        }
       }
     }
   } else if act == "--dump-api-json" {
@@ -640,7 +662,7 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
     }
   } else if act == "--emit-llvm-units" {
     emit_llvm_units(r)?
-  } else if !cross && r.input == "--project" && (act == "--emit-native" || act == "--run-native") {
+  } else if !cross && (r.input == "--project" || (r.input == "--file" && paths.is_skeg_path(r.arg))) && (act == "--emit-native" || act == "--run-native") {
     let g = load_graph(r, false)?
     let opt_reuse = reuse_enabled(f)
     let j = jobs(f)?
