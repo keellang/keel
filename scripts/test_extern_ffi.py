@@ -390,6 +390,46 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         assert p_out2 == "proj=42:2", f"project cache invalidation failed: {p_out2!r}"
         checks += 1
 
+        # Project --no-cache build places unit objects before user archives (GNU ld left-to-right link order).
+        proj_nc_exe = os.path.join(tmp, "ffi_proj_nocache" + EXE_EXT)
+        _run([keel, "build", "--project", proj, "--no-cache", "-o", proj_nc_exe], env=env)
+        p_out_nc = _run([proj_nc_exe], env=env).stdout.decode("utf-8").strip()
+        assert p_out_nc == "proj=42:2", f"project --no-cache build mismatch: {p_out_nc!r}"
+        checks += 1
+
+        # Target-specific linker selection cache invalidation:
+        # - On Linux/macOS: adding libffihelper.{so,dylib} beside unchanged libffihelper.a
+        #   must invalidate the cache because `-lffihelper` prefers the shared library.
+        # - On Windows MSVC: updating ffihelper.lib beside an unchanged decoy libffihelper.a
+        #   must invalidate the cache because `-lffihelper` selects ffihelper.lib.
+        triple = _run([clang, "-dumpmachine"]).stdout.decode("utf-8", "replace").strip().lower()
+        if not IS_WIN:
+            sh_ext = ".dylib" if sys.platform == "darwin" else ".so"
+            sh_path = os.path.join(p_native, f"libffihelper{sh_ext}")
+            sh_c = os.path.join(tmp, "ffi_helper_sh.c")
+            _write(sh_c, C_HELPER_TEMPLATE.replace("%VERSION%", "3"))
+            sh_flags = ["-dynamiclib", f"-Wl,-install_name,{sh_path}"] if sys.platform == "darwin" else ["-shared"]
+            _run([clang, "-std=c11", "-O2", "-fPIC", *sh_flags, sh_c, "-o", sh_path])
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            ld_env = dict(env)
+            if sys.platform != "darwin":
+                prev_ld = ld_env.get("LD_LIBRARY_PATH", "")
+                ld_env["LD_LIBRARY_PATH"] = f"{p_native}:{prev_ld}" if prev_ld else p_native
+            p_out3 = _run([proj_exe], env=ld_env).stdout.decode("utf-8").strip()
+            os.remove(sh_path)
+            assert p_out3 == "proj=42:3", f"adding shared lib beside unchanged archive did not invalidate cache: {p_out3!r}"
+            checks += 1
+        elif "msvc" in triple:
+            decoy_a = os.path.join(p_native, "libffihelper.a")
+            shutil.copy2(p_a, decoy_a)
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            _build_helper_archive(clang, ar, p_c, p_o, p_a, version=3)
+            _run([keel, "build", "--project", proj, "--build-cache", cache_dir, "-o", proj_exe], env=env)
+            p_out3 = _run([proj_exe], env=env).stdout.decode("utf-8").strip()
+            os.remove(decoy_a)
+            assert p_out3 == "proj=42:3", f"decoy libffihelper.a masked ffihelper.lib update on MSVC: {p_out3!r}"
+            checks += 1
+
         # keel test picks up [native] automatically.
         t_out = _run([keel, "test", "--project", proj, "--build-cache", cache_dir], env=env).stdout.decode("utf-8")
         assert "1 passed; 0 failed" in t_out, f"keel test failed:\n{t_out}"
@@ -400,6 +440,58 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         _run([keel, "--project", proj, "--emit-header", hdr_out, "--c-prefix", "ffip"], env=env)
         hdr_txt = open(hdr_out, "r", encoding="utf-8").read()
         assert "ffip_add_two" in hdr_txt and "ffi_add_i64" not in hdr_txt, f"unexpected header:\n{hdr_txt}"
+        checks += 1
+
+        # --emit-static includes supplied .o/.obj via --link-lib and rejects unsupported link flags.
+        st_src = os.path.join(tmp, "static_ffi.keel")
+        _write(
+            st_src,
+            'extern "C" fn ffi_add_i64(a: Int, b: Int) -> Int / IO\n'
+            'pub fn call_ext_add(a: Int, b: Int) -> Int / IO = unsafe { ffi_add_i64(a, b) }\n',
+        )
+        st_a = os.path.join(tmp, "libstffi" + (".lib" if ("windows" in triple and "msvc" in triple) else ".a"))
+        st_h = os.path.join(tmp, "stffi.h")
+        _expect_fail(
+            keel,
+            ["--file", st_src, "--emit-static", st_a, "--runtime-dir", rt, "--link-lib", "ffihelper"],
+            "--emit-static only supports object files",
+            env=env,
+            label="static_reject_libname",
+        )
+        _expect_fail(
+            keel,
+            ["--file", st_src, "--emit-static", st_a, "--runtime-dir", rt, "--link-search", lib_dir],
+            "--link-search is not supported with --emit-static",
+            env=env,
+            label="static_reject_linksearch",
+        )
+        checks += 2
+
+        _run([
+            keel, "--file", st_src, "--emit-static", st_a, "--emit-header", st_h,
+            "--c-prefix", "stffi", "--runtime-dir", rt, "--link-lib", obj_path,
+        ], env=env)
+        host_c = os.path.join(tmp, "stffi_host.c")
+        _write(
+            host_c,
+            '#include <stdio.h>\n#include "stffi.h"\n'
+            'int main(void) {\n'
+            '  stffi_instance *inst = NULL;\n'
+            '  KeelCabiBytes err = { NULL, 0 };\n'
+            '  if (stffi_create(&inst, &err) != KEEL_CABI_OK) return 1;\n'
+            '  int64_t r = 0;\n'
+            '  int32_t rc = stffi_call_ext_add(inst, 17, 25, &r);\n'
+            '  stffi_destroy(inst);\n'
+            '  if (rc != KEEL_CABI_OK) return 2;\n'
+            '  printf("%lld\\n", (long long)r);\n'
+            '  return r == 42 ? 0 : 3;\n'
+            '}\n',
+        )
+        host_bin = os.path.join(tmp, "stffi_host" + EXE_EXT)
+        sys_libs = ["-lws2_32"] if IS_WIN else ["-lm", "-lpthread"]
+        _run([clang, "-std=c11", "-DSTFFI_STATIC", f"-I{tmp}", host_c, st_a, "-o", host_bin, *sys_libs], env=env)
+        st_out = _run([host_bin], env=env).stdout.decode("utf-8").strip()
+        assert st_out == "42", f"--emit-static with --link-lib helper.o failed: {st_out!r}"
         checks += 1
 
         # Conflicting extern signatures across modules rejected by ir_validate.

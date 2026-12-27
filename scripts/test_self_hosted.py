@@ -3940,7 +3940,10 @@ def suite_runtime_dir_precedence(keel):
         shutil.copy2(keel, fake_keel)
         shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(fake_root, "runtime", "native"))
         jvm_src = os.path.join(REPO, "runtime", "jvm")
-        has_jvm = any(os.path.isfile(os.path.join(jvm_src, f)) for f in ("keel-rt.jar", "KeelRt.class", "KeelRt.java"))
+        has_jar = os.path.isfile(os.path.join(jvm_src, "keel-rt.jar"))
+        has_java = os.path.isfile(os.path.join(jvm_src, "KeelRt.java"))
+        has_class = os.path.isfile(os.path.join(jvm_src, "KeelRt.class"))
+        has_jvm = has_jar or has_java or has_class
         if has_jvm:
             shutil.copytree(jvm_src, os.path.join(fake_root, "runtime", "jvm"))
 
@@ -3974,8 +3977,13 @@ def suite_runtime_dir_precedence(keel):
         assert os.path.isfile(native_out), "expected native exe compiled via executable-relative runtime/native"
         checks += 1
 
-        if has_jvm:
-            has_prebuilt_jvm = any(os.path.isfile(os.path.join(jvm_src, f)) for f in ("keel-rt.jar", "KeelRt.class"))
+        if not has_jvm:
+            if os.environ.get("KEEL_REQUIRE_JVM") == "1":
+                raise AssertionError(f"KEEL_REQUIRE_JVM=1 but JVM runtime artifacts missing in {jvm_src}")
+            print("[SKIP] runtime_dir_precedence: jvm (JVM runtime artifacts not found)", flush=True)
+        else:
+            # Mirror load_runtime_classes precedence: keel-rt.jar -> KeelRt.java (javac --release 21) -> KeelRt.class.
+            has_prebuilt_jvm = has_jar or (not has_java and has_class)
             java_home = env.get("JAVA_HOME", "")
             jh_bin = os.path.join(java_home, "bin") if java_home else ""
             java_cand = os.path.join(jh_bin, "java" + EXE_EXT) if jh_bin else ""

@@ -79,7 +79,58 @@ pub fn link_cli_args(s: LinkSpec) -> Result[List[String], String] / {} {
   })
 }
 
-pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO {
+fn is_obj_lib_path(s: String) -> Bool / {} {
+  let low = ascii(s, false)
+  has_ext(low, b".o") || has_ext(low, b".obj")
+}
+
+pub fn static_archive_link_objs(cli_links: LinkSpec, all_links: LinkSpec) -> Result[List[String], String] / IO {
+  validate_link_spec(cli_links)?
+  validate_link_spec(all_links)?
+  if cli_links.ls_dirs.len > 0 {
+    return .Err("--link-search is not supported with --emit-static; pass object files (.o/.obj) via --link-lib")
+  }
+  let mut ci = 0
+  while ci < cli_links.ls_libs.len {
+    let item = cli_links.ls_libs[ci]
+    if !is_obj_lib_path(item) {
+      return .Err("--emit-static only supports object files (.o/.obj) in --link-lib (got '${item}')")
+    }
+    ci = ci + 1
+  }
+  let mut i = 0
+  while i < all_links.ls_libs.len {
+    let item = all_links.ls_libs[i]
+    if is_obj_lib_path(item) && !is_file(item) {
+      return .Err("object file not found for --emit-static: ${item}")
+    }
+    i = i + 1
+  }
+  .Ok(List[String].build { out =>
+    all_links.ls_libs.for_each(item => {
+      if is_obj_lib_path(item) { out.push(item) }
+    })
+  })
+}
+
+fn target_os_tag(os: TargetOs) -> String / {} = match os {
+  .OsDarwin => "darwin",
+  .OsLinux => "linux",
+  .OsWindowsMsvc => "windows-msvc",
+  .OsWindowsGnu => "windows-gnu"
+}
+
+fn link_search_candidates(os: TargetOs, d: String, l: String) -> List[String] / {} = match os {
+  .OsLinux => ["${d}/lib${l}.so", "${d}/lib${l}.a"],
+  .OsDarwin => ["${d}/lib${l}.dylib", "${d}/lib${l}.tbd", "${d}/lib${l}.a"],
+  .OsWindowsMsvc => ["${d}/${l}.lib"],
+  .OsWindowsGnu => [
+    "${d}/lib${l}.dll.a", "${d}/${l}.dll.a", "${d}/lib${l}.a",
+    "${d}/${l}.lib", "${d}/lib${l}.lib", "${d}/lib${l}.dll", "${d}/${l}.dll"
+  ]
+}
+
+pub fn link_spec_digest_for_os(os: TargetOs, s: LinkSpec) -> Result[String, String] / IO {
   if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
   validate_link_spec(s)?
   let mut i = 0
@@ -95,8 +146,7 @@ pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO {
         let mut j = 0
         let mut found = ""
         while j < s.ls_dirs.len && found == "" {
-          let d = s.ls_dirs[j]
-          let cands = ["${d}/lib${l}.a", "${d}/${l}.lib", "${d}/lib${l}.so", "${d}/lib${l}.dylib", "${d}/${l}.dll"]
+          let cands = link_search_candidates(os, s.ls_dirs[j], l)
           let mut k = 0
           while k < cands.len && found == "" {
             match io.read_file_bytes(cands[k]) {
@@ -113,12 +163,37 @@ pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO {
     }
   }
   .Ok(blake256.hash_bytes(Bytes.build { buf =>
-    buf.push_string("link-v1")
+    buf.push_string("link-v2:${target_os_tag(os)}")
     buf.push_byte(0)
     s.ls_dirs.for_each(d => { buf.push_string("L:${d}"); buf.push_byte(0) })
     dir_hashes.for_each(p => { buf.push_string("l:${p.0}=${p.1}"); buf.push_byte(0) })
   }))
 }
+
+pub fn link_spec_digest_for_clang(clang: Option[String], s: LinkSpec) -> Result[String, String] / IO {
+  if s.ls_libs.len == 0 && s.ls_dirs.len == 0 { return .Ok("") }
+  let os: TargetOs = if !windows() {
+    if io.platform().0 == "macos" { .OsDarwin } else { .OsLinux }
+  } else {
+    let mut need_probe = false
+    let mut i = 0
+    while i < s.ls_libs.len && !need_probe {
+      if !is_direct_lib_path(s.ls_libs[i]) { need_probe = true }
+      i = i + 1
+    }
+    if !need_probe { .OsWindowsMsvc }
+    else {
+      match clang {
+        .Some(c) if c != "" => detect_target_os(c),
+        _ => match find_clang(.None) { .Ok(c) => detect_target_os(c), .Err(_) => .OsWindowsMsvc }
+      }
+    }
+  }
+  link_spec_digest_for_os(os, s)
+}
+
+pub fn link_spec_digest(s: LinkSpec) -> Result[String, String] / IO =
+  link_spec_digest_for_clang(.None, s)
 
 pub fn emit_ll_bytes(path: String, data: Bytes) -> Result[Unit, String] / IO =
   match io.write_file_bytes(path, data) {
@@ -1122,7 +1197,7 @@ pub fn link_ll_and_objs_with_links(clang: String, ll_path: String, obj_files: Li
                                    opt: String, debug: Bool, extra_flags: List[String],
                                    links: LinkSpec) -> Result[Unit, String] / IO {
   let largs = link_cli_args(links)?
-  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], largs, obj_files.map(file_arg),
+  let args = join([ll_flags(opt, debug, extra_flags), [file_arg(ll_path)], obj_files.map(file_arg), largs,
                    ["-o", file_arg(output)], link_flags()])
   link(clang, args, "clang")
 }
@@ -1267,7 +1342,7 @@ fn compile_slice(b: Build, arch: ArchSpec, tag: String, output: String,
     .None => link(b.clang, join([[opt], debug_flags(b.debug), af, first, largs, rt, ["-o", file_arg(output)], link_flags()]), "clang (${tag})"),
     .Some(lib) => match lib.kind {
       .LibShared => link_shared_objs_with_links(b.target_os, b.clang, objs, output, opt, b.debug, af, .Some(basename(b.output)), b.links),
-      .LibStatic => create_static_archive_atomic(b.target_os, output, objs)
+      .LibStatic => create_static_archive_atomic(b.target_os, output, join([objs, static_archive_link_objs(b.links, b.links)?]))
     }
   }
 }
@@ -1327,7 +1402,11 @@ pub fn emit_library_with_reuse_links(clang: Option[String], debug: Bool, opt_reu
                                      kind: LibKind, runtime_dir: String, output: String,
                                      manifest: exports.ExportManifest, links: LinkSpec,
                                      v: validator.Verified) -> Result[Unit, String] / {IO, Mut} {
-  ignore(link_cli_args(links)?)
+  if kind == LibKind.LibStatic {
+    ignore(static_archive_link_objs(links, links)?)
+  } else {
+    ignore(link_cli_args(links)?)
+  }
   let tool = find_clang(clang)?
   let os = detect_target_os(tool)
   validate_host_arch(os, arch)?
