@@ -495,8 +495,10 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
         assert st_out == "42", f"--emit-static with --link-lib helper.o failed: {st_out!r}"
         checks += 1
 
-        # 9. Ambient LIBRARY_PATH / LIB cache invalidation (without explicit lib_dirs / --link-search).
-        amb_dir = os.path.join(tmp, "amb_lib")
+        # 9. Ambient LIBRARY_PATH / LIB cache invalidation (without explicit lib_dirs / --link-search),
+        #    using a relative directory name with verbatim leading/trailing spaces so whitespace trimming would miss.
+        amb_rel = "  amb_lib" if IS_WIN else "amb_lib "
+        amb_dir = os.path.join(tmp, amb_rel)
         os.makedirs(amb_dir, exist_ok=True)
         amb_c = os.path.join(amb_dir, "ffi_amb.c")
         amb_o = os.path.join(amb_dir, "ffi_amb" + OBJ_EXT)
@@ -518,32 +520,40 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
             '  unsafe { io.println("amb=${ffi_version()}") }\n'
             '}\n',
         )
+        amb_stats = os.path.join(tmp, "amb_stats.json")
         amb_env = dict(env)
+        amb_env["KEEL_BUILD_STATS_FILE"] = amb_stats
         if "windows" in triple and "msvc" in triple:
             prev_lib = amb_env.get("LIB", "")
             if prev_lib:
-                amb_env["LIB"] = f"{amb_dir};{prev_lib}"
+                amb_env["LIB"] = f"{amb_rel};{prev_lib}"
             else:
                 probe_c = os.path.join(tmp, "sdk_probe.c")
                 _write(probe_c, "int main(void){return 0;}\n")
                 pr = _run([clang, "-###", probe_c], env=env, check=False)
                 pr_err = pr.stderr.decode("utf-8", "replace")
                 sdk_lps = [m.group(1).replace("\\\\", "\\") for m in re.finditer(r'"-libpath:([^"]+)"', pr_err)]
-                amb_env["LIB"] = ";".join([amb_dir, *sdk_lps])
+                amb_env["LIB"] = ";".join([amb_rel, *sdk_lps])
         else:
             sep = ";" if IS_WIN else ":"
             prev_lp = amb_env.get("LIBRARY_PATH", "")
-            amb_env["LIBRARY_PATH"] = f"{amb_dir}{sep}{prev_lp}" if prev_lp else amb_dir
+            amb_env["LIBRARY_PATH"] = f"{amb_rel}{sep}{prev_lp}" if prev_lp else amb_rel
         amb_exe = os.path.join(tmp, "amb_proj_bin" + EXE_EXT)
-        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], env=amb_env)
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
         amb_out1 = _run([amb_exe], env=amb_env).stdout.decode("utf-8").strip()
         assert amb_out1 == "amb=10", f"ambient v10 mismatch: {amb_out1!r}"
+        # Repeat unchanged build MUST hit binary cache (proving verbatim whitespace segment resolved to amb_a).
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
+        st_warm = json.loads(open(amb_stats, "r", encoding="utf-8").read())
+        assert st_warm["bin_hit"] is True, f"expected bin_hit=True on verbatim whitespace LIBRARY_PATH/LIB, got {st_warm}"
         # Rebuild archive in-place inside unchanged LIBRARY_PATH/LIB directory -> cache MUST invalidate.
         _build_helper_archive(clang, ar, amb_c, amb_o, amb_a, version=20)
-        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], env=amb_env)
+        _run([keel, "build", "--project", amb_proj, "--build-cache", cache_dir, "-o", amb_exe], cwd=tmp, env=amb_env)
+        st_inval = json.loads(open(amb_stats, "r", encoding="utf-8").read())
+        assert st_inval["bin_hit"] is False, f"expected bin_hit=False after archive update, got {st_inval}"
         amb_out2 = _run([amb_exe], env=amb_env).stdout.decode("utf-8").strip()
         assert amb_out2 == "amb=20", f"ambient LIBRARY_PATH/LIB cache invalidation failed: {amb_out2!r}"
-        checks += 2
+        checks += 3
 
         # 10. GNU thin archive (!<thin>\n): rebuilding referenced .o without changing archive bytes MUST NOT serve stale binary.
         thin_dir = os.path.join(tmp, "thin_lib")
@@ -590,6 +600,62 @@ def run_extern_ffi_suite(keel, runtime_dir=None):
                 thin_out2 = _run([thin_exe], env=env).stdout.decode("utf-8").strip()
                 assert thin_out2 == "thin=202", f"thin archive member update served stale binary: {thin_out2!r}"
                 checks += 2
+
+        # 11. Suffix-independent binary magic check:
+        #     - Direct binary object (.o/.obj) hits cache when unchanged and invalidates when recompiled.
+        #     - Direct `/path/to/libffiscript.so.1` GNU ld linker script (`INPUT(...)`, non-.so/.a suffix)
+        #       is detected by non-binary magic and never serves a stale cached binary when target .a updates.
+        obj_proj = os.path.join(tmp, "obj_magic_proj")
+        os.makedirs(os.path.join(obj_proj, "src"), exist_ok=True)
+        _write(
+            os.path.join(obj_proj, "keel.toml"),
+            '[package]\nname = "obj_magic_proj"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n\n'
+            '[dependencies]\nstd = { builtin = "std" }\n',
+        )
+        _write(
+            os.path.join(obj_proj, "src", "main.keel"),
+            'package obj_magic_proj version "0.1.0"\nmodule main\n'
+            'extern "C" fn ffi_version() -> Int / IO\n'
+            'pub fn main(args: List[String]) -> Result[Unit, String] / IO {\n'
+            '  unsafe { io.println("obj=${ffi_version()}") }\n'
+            '}\n',
+        )
+        om_c = os.path.join(tmp, "ffi_om.c")
+        om_o = os.path.join(tmp, "ffi_om" + OBJ_EXT)
+        _write(om_c, C_HELPER_TEMPLATE.replace("%VERSION%", "301"))
+        _run([clang, "-std=c11", "-O2", "-c", om_c, "-o", om_o])
+        om_stats = os.path.join(tmp, "om_stats.json")
+        om_env = dict(env, KEEL_BUILD_STATS_FILE=om_stats)
+        om_exe = os.path.join(tmp, "om_bin" + EXE_EXT)
+        _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", om_o, "-o", om_exe], env=om_env)
+        assert _run([om_exe], env=env).stdout.decode("utf-8").strip() == "obj=301"
+        _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", om_o, "-o", om_exe], env=om_env)
+        assert json.loads(open(om_stats, "r", encoding="utf-8").read())["bin_hit"] is True
+        checks += 2
+
+        lds_dir = os.path.join(tmp, "lds_lib")
+        os.makedirs(lds_dir, exist_ok=True)
+        lds_c = os.path.join(lds_dir, "ffi_lds.c")
+        lds_o = os.path.join(lds_dir, "ffi_lds" + OBJ_EXT)
+        lds_a = os.path.join(lds_dir, _archive_name(clang, "ffilds_impl"))
+        _build_helper_archive(clang, ar, lds_c, lds_o, lds_a, version=301)
+        lds_so1 = os.path.join(lds_dir, "libffiscript.so.1")
+        lds_a_posix = lds_a.replace("\\", "/")
+        _write(lds_so1, f'INPUT("{lds_a_posix}")\n')
+        lds_probe_c = os.path.join(lds_dir, "lds_probe.c")
+        lds_probe_exe = os.path.join(lds_dir, "lds_probe" + EXE_EXT)
+        _write(lds_probe_c, "long long ffi_version(void); int main(void){return (int)ffi_version();}\n")
+        if _run([clang, lds_probe_c, lds_so1, "-o", lds_probe_exe], check=False).returncode == 0:
+            lds_exe = os.path.join(tmp, "lds_bin" + EXE_EXT)
+            _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", lds_so1, "-o", lds_exe], env=om_env)
+            assert _run([lds_exe], env=env).stdout.decode("utf-8").strip() == "obj=301"
+            lds_script_before = open(lds_so1, "rb").read()
+            _build_helper_archive(clang, ar, lds_c, lds_o, lds_a, version=402)
+            assert open(lds_so1, "rb").read() == lds_script_before
+            _run([keel, "build", "--project", obj_proj, "--build-cache", cache_dir, "--link-lib", lds_so1, "-o", lds_exe], env=om_env)
+            assert json.loads(open(om_stats, "r", encoding="utf-8").read())["bin_hit"] is False
+            assert _run([lds_exe], env=env).stdout.decode("utf-8").strip() == "obj=402"
+            checks += 2
 
         # Conflicting extern signatures across modules rejected by ir_validate.
         bad_proj = os.path.join(tmp, "bad_conflict_proj")
