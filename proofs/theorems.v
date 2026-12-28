@@ -4,7 +4,7 @@
 
 From KeelProofs Require Export iris_sanity.
 From KeelProofs.c11_spike Require Export verif_gc_core_spike.
-From KeelProofs.fv1 Require Export soundness.
+From KeelProofs.fv1 Require Export soundness never_exhaustiveness.
 From KeelProofs.fv2 Require Export csl_soundness.
 From KeelProofs.fv3a Require Export gc_soundness.
 From KeelProofs.fv3b Require Export gc_refinement.
@@ -29,6 +29,7 @@ Definition m2_fv1_scoped_laws_soundness := fv1_scoped_laws_soundness.
 Definition m2_fv1_witness_dispatch_soundness := @fv1_witness_dispatch_soundness.
 Definition v08b_fv1_opacity_erasure_soundness := fv1_opacity_erasure_soundness.
 Definition v09a_fv1_zero_axis_caps_and_views_soundness := fv1_zero_axis_caps_and_views_soundness.
+Definition v09b_fv1_never_exhaustiveness_soundness := fv1_never_exhaustiveness_soundness.
 
 (* M3 — FV-3a: Iris 4.5.0 Abstract Generational GC Soundness *)
 Definition m3_fv3a_write_barrier_remset_complete := fv3a_write_barrier_remset_complete.

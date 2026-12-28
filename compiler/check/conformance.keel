@@ -12,10 +12,11 @@ import module check.cap
 import module check.namespace
 import module check.resolve
 import module check.types as t
+import module check.conformance_uninhabited as uninhab
 
 pub enum EntryMode { EvalMode, CliMode }
 pub enum CliRet { CliUnit, CliInt, CliResultUnitString }
-pub enum Coverage { Any, Lit(lit: ast.Literal), Case(tag: String, count: Int, args: List[Coverage]) }
+pub enum Coverage { Empty, Any, Lit(lit: ast.Literal), Case(tag: String, live: List[String], args: List[Coverage]) }
 pub record SuspGuard(sg_shape: Coverage, sg_epoch: Int, sg_covered: List[Coverage])
 pub enum Member {
   Field(typ: t.Ty, is_mut: Bool, is_class: Bool),
@@ -717,28 +718,41 @@ record PatternCtx(cat: t.Catalog, is_unshadowed: fn(String) -> Bool / {},
   prefix_matches: fn(String, String, Bool, List[String], String, diag.Span) -> Result[Bool, diag.Diag] / {},
   notes: ann.Annotations, vars: MutMap[String, (t.Ty, diag.Span)])
 
-fn product(ctx: PatternCtx, at: diag.Span, ty: t.Ty, tag: String, count: Int, tys: List[t.Ty],
+fn product(ctx: PatternCtx, at: diag.Span, ty: t.Ty, tag: String, live: List[String], tys: List[t.Ty],
            ps: List[ast.Pattern]) -> Result[Coverage, diag.Diag] / Mut {
   if tys.len != ps.len { return .Err(err("E_ARITY", "pattern arity mismatch on ${t.show_ty(ty)}", "pattern", at)) }
   let parts = MutList[Coverage].new()
+  let mut empty_child = false
   let mut i = 0
   while i < tys.len {
-    parts.push(walk_pattern(ctx, tys[i], ps[i])?)
+    let sub = walk_pattern(ctx, tys[i], ps[i])?
+    if sub == Coverage.Empty { empty_child = true }
+    parts.push(sub)
     i = i + 1
   }
-  .Ok(.Case(tag, count, parts.snapshot()))
+  if empty_child || !any(live, l => l == tag) { return .Ok(.Empty) }
+  .Ok(.Case(tag, live, parts.snapshot()))
 }
 
-fn ctor_types(ctx: PatternCtx, at: diag.Span, ty: t.Ty, prefix: List[String], tag: String) -> Result[(Int, List[t.Ty]), diag.Diag] / {} {
+fn ctor_types(ctx: PatternCtx, at: diag.Span, ty: t.Ty, prefix: List[String], tag: String) -> Result[(List[String], List[t.Ty]), diag.Diag] / {} {
   let unshadowed = ctx.is_unshadowed
   let matches = ctx.prefix_matches
   let mismatch = err("E_TYPE", "constructor pattern .${tag} does not match ${t.show_ty(ty)}", "pattern", at)
   match ty {
-    .TOption(elem) if prefix.len == 0 || (prefix == ["Option"] && unshadowed("Option")) => match tag {
-      "Some" => .Ok((2, [elem])), "None" => .Ok((2, [])), _ => .Err(mismatch)
+    .TOption(elem) if prefix.len == 0 || (prefix == ["Option"] && unshadowed("Option")) => {
+      let live = if is_uninhabited(ctx.cat, elem) { ["None"] } else { ["None", "Some"] }
+      match tag {
+        "Some" => .Ok((live, [elem])), "None" => .Ok((live, [])), _ => .Err(mismatch)
+      }
     },
-    .TResult(ok, error) if prefix.len == 0 || (prefix == ["Result"] && unshadowed("Result")) => match tag {
-      "Ok" => .Ok((2, [ok])), "Err" => .Ok((2, [error])), _ => .Err(mismatch)
+    .TResult(ok, error) if prefix.len == 0 || (prefix == ["Result"] && unshadowed("Result")) => {
+      let live = List[String].build { out =>
+        if !is_uninhabited(ctx.cat, ok) { out.push("Ok") }
+        if !is_uninhabited(ctx.cat, error) { out.push("Err") }
+      }
+      match tag {
+        "Ok" => .Ok((live, [ok])), "Err" => .Ok((live, [error])), _ => .Err(mismatch)
+      }
     },
     .TNominal(name, args) => {
       let nd = match ctx.cat.cat_nominals.get(name) { .Some(d) => d, .None => panic("missing pattern type") }
@@ -751,14 +765,22 @@ fn ctor_types(ctx: PatternCtx, at: diag.Span, ty: t.Ty, prefix: List[String], ta
         .NKClass(_) => .Err(no_fields),
         .NKRecord(fs) => {
           if !matches(name, nd.nd_name, true, prefix, tag, at)? { return .Err(no_fields) }
-          .Ok((1, fs.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))))
+          let tys = fs.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))
+          let live: List[String] = if any(tys, ft => is_uninhabited(ctx.cat, ft)) { [] } else { [tag] }
+          .Ok((live, tys))
         },
         .NKEnum(cs) => {
           if !matches(name, nd.nd_name, false, prefix, tag, at)? { return .Err(mismatch) }
+          let live = List[String].build { out =>
+            cs.for_each(c => {
+              let has_empty = any(c.eci_fields, f => is_uninhabited(ctx.cat, t.subst_ty(sub, empty[t.EffRow](), f.fi_ty)))
+              if !has_empty { out.push(c.eci_name) }
+            })
+          }
           let mut i = 0
           while i < cs.len {
             if cs[i].eci_name == tag {
-              return .Ok((cs.len, cs[i].eci_fields.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))))
+              return .Ok((live, cs[i].eci_fields.map(f => t.subst_ty(sub, empty[t.EffRow](), f.fi_ty))))
             }
             i = i + 1
           }
@@ -773,31 +795,35 @@ fn ctor_types(ctx: PatternCtx, at: diag.Span, ty: t.Ty, prefix: List[String], ta
 fn walk_pattern(ctx: PatternCtx, ty: t.Ty, p: ast.Pattern) -> Result[Coverage, diag.Diag] / Mut {
   let at = p.pat_at
   ignore(ctx.notes.patterns.insert(ann.span_key(at), ty))
-  match p.pat_node {
-    .PatWild => .Ok(.Any),
+  let shape = match p.pat_node {
+    .PatWild => Coverage.Any,
     .PatVar(name) => {
       if ctx.vars.contains(name) { return .Err(err("E_DUPLICATE", "duplicate pattern binding '${name}'", "pattern", at)) }
       ignore(ctx.vars.insert(name, (ty, at)))
-      .Ok(.Any)
+      Coverage.Any
     },
     .PatLit(l) => {
       let actual = check_literal(l)
       if !t.ty_fits(actual, ty) { return .Err(err("E_TYPE", "expected ${t.show_ty(ty)}, got ${t.show_ty(actual)}", "pattern", at)) }
       match l {
-        .LUnit => .Ok(.Case("unit", 1, [])),
-        .LBool(b) => .Ok(.Case(if b { "true" } else { "false" }, 2, [])),
-        _ => .Ok(.Lit(l))
+        .LUnit => Coverage.Case("unit", ["unit"], []),
+        .LBool(b) => Coverage.Case(if b { "true" } else { "false" }, ["false", "true"], []),
+        _ => Coverage.Lit(l)
       }
     },
     .PatTuple(ps) => match ty {
-      .TTuple(ts) => product(ctx, at, ty, "tuple", 1, ts, ps),
-      _ => .Err(err("E_TYPE", "tuple pattern requires a tuple, got ${t.show_ty(ty)}", "pattern", at))
+      .TTuple(ts) => {
+        let live: List[String] = if is_uninhabited(ctx.cat, ty) { [] } else { ["tuple"] }
+        product(ctx, at, ty, "tuple", live, ts, ps)?
+      },
+      _ => return .Err(err("E_TYPE", "tuple pattern requires a tuple, got ${t.show_ty(ty)}", "pattern", at))
     },
     .PatCtor(prefix, tag, ps) => {
-      let (count, tys) = ctor_types(ctx, at, ty, prefix, tag)?
-      product(ctx, at, ty, tag, count, tys, ps)
+      let (live, tys) = ctor_types(ctx, at, ty, prefix, tag)?
+      product(ctx, at, ty, tag, live, tys, ps)?
     }
   }
+  if is_uninhabited(ctx.cat, ty) { .Ok(.Empty) } else { .Ok(shape) }
 }
 
 pub fn check_pattern(cat: t.Catalog, is_unshadowed: fn(String) -> Bool / {},
@@ -808,10 +834,11 @@ pub fn check_pattern(cat: t.Catalog, is_unshadowed: fn(String) -> Bool / {},
   .Ok((vars.snapshot(), shape))
 }
 
-fn intersect_shape(a: Coverage, b: Coverage) -> Option[Coverage] / {} = match (a, b) {
+pub fn intersect_shape(a: Coverage, b: Coverage) -> Option[Coverage] / {} = match (a, b) {
+  (.Empty, _) => .None, (_, .Empty) => .None,
   (.Any, _) => .Some(b), (_, .Any) => .Some(a),
   (.Lit(x), .Lit(y)) if x == y => .Some(a),
-  (.Case(n, c, xs), .Case(m, d, ys)) if n == m && c == d && xs.len == ys.len => {
+  (.Case(n, live, xs), .Case(m, _, ys)) if n == m && xs.len == ys.len => {
     let mut args: List[Coverage] = []
     let mut i = 0
     while i < xs.len {
@@ -820,7 +847,7 @@ fn intersect_shape(a: Coverage, b: Coverage) -> Option[Coverage] / {} = match (a
       }
       i = i + 1
     }
-    .Some(.Case(n, c, args))
+    .Some(.Case(n, live, args))
   },
   _ => .None
 }
@@ -830,49 +857,221 @@ fn wildcards(n: Int) -> List[Coverage] / {} = List[Coverage].build { out =>
   while i < n { out.push(.Any); i = i + 1 }
 }
 
-fn specialize(rows: List[List[Coverage]], head: Coverage) -> List[List[Coverage]] / {} =
+fn has_empty(xs: List[Coverage]) -> Bool / {} = any(xs, item => item == Coverage.Empty)
+
+fn all_live_present(live: List[String], seen: Map[String, Int]) -> Bool / {} {
+  let mut i = 0
+  while i < live.len {
+    if !seen.contains(live[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn lit_key(lit: ast.Literal) -> String / {} = match lit {
+  .LUnit => "U",
+  .LBool(b) => if b { "B1" } else { "B0" },
+  .LInt(n) => "I:${n}",
+  .LFloat(f) => "F:${f}",
+  .LString(s) => "S:${s.byte_len()}:${s}",
+  .LBytes(bs) => {
+    let parts = List[String].build { out =>
+      let mut i = 0
+      while i < bs.len { out.push(bs[i].to_string()); i = i + 1 }
+    }
+    "Y:${bs.len}:${parts.join(",")}"
+  },
+  .LRune(r) => "R:${r}"
+}
+
+fn cov_key(c: Coverage) -> String / {} = match c {
+  .Empty => "E",
+  .Any => "_",
+  .Lit(lit) => "L(${lit_key(lit)})",
+  .Case(tag, live, args) =>
+    "C(${tag.byte_len()}:${tag};${live.len}:${live.map(l => "${l.byte_len()}:${l}").join(",")};${args.map(a => cov_key(a)).join(",")})"
+}
+
+fn row_key(row: List[Coverage]) -> String / {} =
+  "[${row.map(c => cov_key(c)).join(",")}]"
+
+fn merge_strs(a: List[String], b: List[String]) -> List[String] / {} =
+  List[String].build { out =>
+    let mut i = 0
+    let mut j = 0
+    while i < a.len && j < b.len {
+      if om.cmp_str(a[i], b[j]) <= 0 { out.push(a[i]); i = i + 1 }
+      else { out.push(b[j]); j = j + 1 }
+    }
+    while i < a.len { out.push(a[i]); i = i + 1 }
+    while j < b.len { out.push(b[j]); j = j + 1 }
+  }
+
+fn sort_strs(xs: List[String]) -> List[String] / {} {
+  if xs.len <= 1 { return xs }
+  let mid = xs.len / 2
+  merge_strs(sort_strs(xs[0..<mid]), sort_strs(xs[mid..<xs.len]))
+}
+
+fn specialize_col(rows: List[List[Coverage]], col: Int, head: Coverage) -> List[List[Coverage]] / {} =
   List[List[Coverage]].build { out =>
     let fill: List[Coverage] = match head { .Case(_, _, args) => wildcards(args.len), _ => [] }
     rows.for_each(row => {
-      let rest = row[1..<row.len]
-      match (row[0], head) {
-        (.Any, _) => out.push(concat(fill, rest)),
-        (.Lit(x), .Lit(y)) if x == y => out.push(rest),
-        (.Case(n, _, xs), .Case(m, _, _)) if n == m => out.push(concat(xs, rest)),
+      let before = row[0..<col]
+      let after = row[(col + 1)..<row.len]
+      match (row[col], head) {
+        (.Empty, _) => unit,
+        (.Any, _) => out.push(concat(before, concat(fill, after))),
+        (.Lit(x), .Lit(y)) if x == y => out.push(concat(before, after)),
+        (.Case(n, _, xs), .Case(m, _, _)) if n == m => out.push(concat(before, concat(xs, after))),
         _ => unit
       }
     })
   }
 
-// A wildcard column can only be split when all constructors are present.
-// Otherwise the default rows alone must cover the remainder.
-pub fn covered_by(rows: List[List[Coverage]], target: List[Coverage]) -> Bool / {} {
-  if rows.len == 0 { return false }
-  if target.len == 0 || any(rows, row => !any(row, item => item != Coverage.Any)) { return true }
-  let head = target[0]
-  let rest = target[1..<target.len]
-  match head {
-    .Lit(_) => covered_by(specialize(rows, head), rest),
-    .Case(_, _, args) => covered_by(specialize(rows, head), concat(args, rest)),
-    .Any => {
-      let cases = Map[String, (Int, Int)].build { out =>
-        rows.for_each(row => match row[0] {
-          .Case(tag, count, args) => ignore(out.insert(tag, (count, args.len))),
-          _ => unit
+fn covered_by_memo(rows: List[List[Coverage]], target: List[Coverage],
+                   memo: scoped mut Map[String, Bool]) -> Bool / {} {
+  if has_empty(target) { return true }
+  let active = List[List[Coverage]].build { out =>
+    rows.for_each(row => { if !has_empty(row) { out.push(row) } })
+  }
+  if active.len == 0 { return false }
+  if target.len == 0 || any(active, row => !any(row, item => item != Coverage.Any)) { return true }
+  let mut col = 0
+  while col < target.len {
+    match target[col] {
+      .Empty => return true,
+      .Lit(_) => {
+        let next_t = concat(target[0..<col], target[(col + 1)..<target.len])
+        return covered_by_memo(specialize_col(active, col, target[col]), next_t, memo)
+      },
+      .Case(_, _, args) => {
+        let next_t = concat(target[0..<col], concat(args, target[(col + 1)..<target.len]))
+        return covered_by_memo(specialize_col(active, col, target[col]), next_t, memo)
+      },
+      .Any => unit
+    }
+    col = col + 1
+  }
+  let sole_col = List[Int].build { out =>
+    active.for_each(row => {
+      let mut found = -1
+      let mut count = 0
+      let mut c = 0
+      while c < row.len {
+        if row[c] != Coverage.Any { found = c; count = count + 1 }
+        c = c + 1
+      }
+      out.push(if count == 1 { found } else { -1 })
+    })
+  }
+  let mut best_col = -1
+  let mut best_has_sole = 2
+  let mut best_wild = 1000000000
+  let mut best_branch = 1000000000
+  let mut best_live: List[String] = []
+  let mut best_arities: Map[String, Int] = empty[Int]()
+  let mut best_sole: Map[String, Int] = empty[Int]()
+  col = 0
+  while col < target.len {
+    let mut live_opt: Option[List[String]] = .None
+    let mut wild_count = 0
+    let mut sole_tags: Map[String, Int] = empty[Int]()
+    let arities = Map[String, Int].build { aout =>
+      sole_tags = Map[String, Int].build { sout =>
+        let mut r = 0
+        while r < active.len {
+          match active[r][col] {
+            .Case(tag, live, args) => {
+              match live_opt { .None => live_opt = .Some(live), .Some(_) => unit }
+              ignore(aout.insert(tag, args.len))
+              if sole_col[r] == col && !any(args, a => a != Coverage.Any) {
+                ignore(sout.insert(tag, 1))
+              }
+            },
+            .Any => { wild_count = wild_count + 1 },
+            _ => unit
+          }
+          r = r + 1
+        }
+      }
+    }
+    match live_opt {
+      .None => {
+        let next_t = concat(target[0..<col], target[(col + 1)..<target.len])
+        return covered_by_memo(specialize_col(active, col, .Any), next_t, memo)
+      },
+      .Some(live) => {
+        if live.len == 0 { return true }
+        if !all_live_present(live, arities) {
+          let next_t = concat(target[0..<col], target[(col + 1)..<target.len])
+          return covered_by_memo(specialize_col(active, col, .Any), next_t, memo)
+        }
+        if all_live_present(live, sole_tags) { return true }
+        let has_sole = if sole_tags.entries().len > 0 { 0 } else { 1 }
+        let better = best_col < 0 ||
+          has_sole < best_has_sole ||
+          (has_sole == best_has_sole && (wild_count < best_wild ||
+            (wild_count == best_wild && live.len < best_branch)))
+        if better {
+          best_col = col
+          best_has_sole = has_sole
+          best_wild = wild_count
+          best_branch = live.len
+          best_live = live
+          best_arities = arities
+          best_sole = sole_tags
+        }
+      }
+    }
+    col = col + 1
+  }
+  let mut keys: List[String] = []
+  let dedup_active = List[List[Coverage]].build { dout =>
+    keys = List[String].build { kout =>
+      ignore(Map[String, Bool].build { seen =>
+        active.for_each(row => {
+          let rk = row_key(row)
+          if !seen.contains(rk) {
+            ignore(seen.insert(rk, true))
+            dout.push(row)
+            kout.push(rk)
+          }
         })
-      }
-      let tags = om.sorted_map_entries(cases)
-      if tags.len == 0 || tags.len != tags[0].1.0 { return covered_by(specialize(rows, head), rest) }
-      let mut i = 0
-      while i < tags.len {
-        let (tag, (count, arity)) = tags[i]
-        let args = wildcards(arity)
-        if !covered_by(specialize(rows, .Case(tag, count, args)), concat(args, rest)) { return false }
-        i = i + 1
-      }
-      true
+      })
     }
   }
+  let mkey = "${target.len}|${sort_strs(keys).join(";")}"
+  match memo.get(mkey) {
+    .Some(cached) => return cached,
+    .None => unit
+  }
+  let mut i = 0
+  while i < best_live.len {
+    let tag = best_live[i]
+    if !best_sole.contains(tag) {
+      let arity = match best_arities.get(tag) { .Some(a) => a, .None => 0 }
+      let args = wildcards(arity)
+      let next_t = concat(target[0..<best_col], concat(args, target[(best_col + 1)..<target.len]))
+      if !covered_by_memo(specialize_col(dedup_active, best_col, .Case(tag, best_live, args)), next_t, memo) {
+        ignore(memo.insert(mkey, false))
+        return false
+      }
+    }
+    i = i + 1
+  }
+  ignore(memo.insert(mkey, true))
+  true
+}
+
+// A wildcard column can only be split when every live constructor is present.
+// Otherwise the default rows alone must cover the remainder.
+pub fn covered_by(rows: List[List[Coverage]], target: List[Coverage]) -> Bool / {} {
+  let mut ok = false
+  ignore(Map[String, Bool].build { memo =>
+    ok = covered_by_memo(rows, target, memo)
+  })
+  ok
 }
 
 pub fn covers_all(rows: List[List[Coverage]]) -> Bool / {} =
@@ -897,50 +1096,63 @@ pub fn record_unguarded_arm(shape: Coverage, guards: List[SuspGuard]) -> List[Su
     })
   }
 
-pub fn is_uninhabited(cat: t.Catalog, ty: t.Ty) -> Bool / {} = match ty {
-  .TNever => true,
-  .TTuple(ts) => any(ts, item => is_uninhabited(cat, item)),
-  .TNominal(n, _) => if !t.can_access_representation(cat, n) { false } else {
-    match cat.cat_nominals.get(n) {
-      .Some(nd) => match nd.nd_kind { .NKEnum(cs) => cs.len == 0, _ => false },
-      .None => panic("missing nominal type")
-    }
-  },
-  _ => false
-}
+pub fn is_uninhabited(cat: t.Catalog, ty: t.Ty) -> Bool / {} =
+  uninhab.is_uninhabited(cat, ty)
 
 pub fn check_unary(at: diag.Span, op: String, xt: t.Ty) -> Result[t.Ty, diag.Diag] / {} {
+  if xt == t.Ty.TNever && (op == "-" || op == "!" || op == "~") { return .Ok(.TNever) }
   if (op == "-" && (xt == t.Ty.TInt || xt == t.Ty.TFloat)) || (op == "!" && xt == t.Ty.TBool) ||
      (op == "~" && xt == t.Ty.TInt) { return .Ok(xt) }
   .Err(err("E_TYPE", "invalid unary operator '${op}' for ${t.show_ty(xt)}", "unary", at))
 }
+
+fn is_ordered_ty(ty: t.Ty) -> Bool / {} =
+  ty == t.Ty.TInt || ty == t.Ty.TFloat || ty == t.Ty.TRune || ty == t.Ty.TString
 
 pub fn check_binary(ctx: cap.Context, infer: fn(cap.Need) -> Bool / Mut,
                     at: diag.Span, op: String, a: t.Ty, b: t.Ty) -> Result[t.Ty, diag.Diag] / Mut {
   let ints = a == t.Ty.TInt && b == t.Ty.TInt
   let numeric = a == t.Ty.TInt || a == t.Ty.TFloat
   if op == "+" || op == "-" || op == "*" || op == "/" {
+    if (a == t.Ty.TNever && (b == t.Ty.TNever || b == t.Ty.TInt || b == t.Ty.TFloat)) ||
+       (b == t.Ty.TNever && numeric) { return .Ok(.TNever) }
     if numeric && a == b { return .Ok(a) }
     return .Err(err("E_TYPE",
       "operator '${op}' requires matching Int or Float operands, got ${t.show_ty(a)} and ${t.show_ty(b)}", "binary", at))
   }
   if op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
-    if ints { return .Ok(.TInt) }
+    if (a == t.Ty.TInt || a == t.Ty.TNever) && (b == t.Ty.TInt || b == t.Ty.TNever) {
+      return .Ok(if a == t.Ty.TNever || b == t.Ty.TNever { .TNever } else { .TInt })
+    }
     return .Err(err("E_TYPE", "operator '${op}' requires Int operands", "binary", at))
   }
   if op == ".." || op == "..<" {
-    if ints { return .Ok(.TRange) }
+    if (a == t.Ty.TInt || a == t.Ty.TNever) && (b == t.Ty.TInt || b == t.Ty.TNever) {
+      return .Ok(if a == t.Ty.TNever || b == t.Ty.TNever { .TNever } else { .TRange })
+    }
     return .Err(err("E_TYPE", "range bounds must be Int", "range", at))
   }
   if op == "&&" || op == "||" {
-    if a == t.Ty.TBool && b == t.Ty.TBool { return .Ok(.TBool) }
+    if (a == t.Ty.TBool || a == t.Ty.TNever) && (b == t.Ty.TBool || b == t.Ty.TNever) {
+      return .Ok(if a == t.Ty.TNever { .TNever } else { .TBool })
+    }
     return .Err(err("E_TYPE", "operator '${op}' requires Bool operands", "binary", at))
   }
   if op == "<" || op == "<=" || op == ">" || op == ">=" {
-    if a == b && (numeric || a == t.Ty.TRune || a == t.Ty.TString) { return .Ok(.TBool) }
+    if (a == t.Ty.TNever && (b == t.Ty.TNever || is_ordered_ty(b))) ||
+       (b == t.Ty.TNever && is_ordered_ty(a)) { return .Ok(.TNever) }
+    if a == b && is_ordered_ty(a) { return .Ok(.TBool) }
     return .Err(err("E_TYPE", "cannot order ${t.show_ty(a)} and ${t.show_ty(b)}", "cmp", at))
   }
   if op == "==" || op == "!=" {
+    if a == t.Ty.TNever && b == t.Ty.TNever { return .Ok(.TNever) }
+    if a == t.Ty.TNever || b == t.Ty.TNever {
+      let other = if a == t.Ty.TNever { b } else { a }
+      return match cap.check_bound(ctx, at, .CapData, other, infer) {
+        .Ok(_) => .Ok(.TNever),
+        .Err(_) => .Err(err("E_TYPE", "type ${t.show_ty(other)} does not support structural '==' (use ref_eq for class)", "eq", at))
+      }
+    }
     if a != b { return .Err(err("E_TYPE", "cannot compare ${t.show_ty(a)} and ${t.show_ty(b)}", "eq", at)) }
     return match cap.check_bound(ctx, at, .CapData, a, infer) {
       .Ok(_) => .Ok(.TBool),
@@ -967,8 +1179,11 @@ pub fn check_type_fits(at: diag.Span, actual: t.Ty, expected: t.Ty) -> Result[Un
 }
 
 pub fn finalize_inferred_return(at: diag.Span, normal: t.Ty, paths: t.Ty,
-                                propagation: List[(t.Ty, diag.Span)]) -> Result[t.Ty, diag.Diag] / {} {
+                                propagation: List[(t.Ty, diag.Span)],
+                                dead_returns: List[(t.Ty, diag.Span)],
+                                dead_propagation: List[(t.Ty, diag.Span)]) -> Result[t.Ty, diag.Diag] / {} {
   let mut result = join_return(at, paths, normal)?
+  let prop_only = result == t.Ty.TNever
   let mut i = 0
   while i < propagation.len {
     let (operand, sp) = propagation[i]
@@ -976,7 +1191,46 @@ pub fn finalize_inferred_return(at: diag.Span, normal: t.Ty, paths: t.Ty,
       (.TOption(_), .TNever) => result = .TOption(.TNever),
       (.TResult(_, e), .TNever) => result = .TResult(.TNever, e),
       (.TOption(_), .TOption(_)) => unit,
-      (.TResult(_, e), .TResult(_, target)) => check_type_fits(sp, e, target)?,
+      (.TResult(_, e), .TResult(_, target)) => {
+        if prop_only {
+          match t.join_ty(target, e) {
+            .Some(j) => result = .TResult(.TNever, j),
+            .None => check_type_fits(sp, e, target)?
+          }
+        } else {
+          check_type_fits(sp, e, target)?
+        }
+      },
+      _ => return .Err(err("E_TYPE", "'?' requires a compatible Option/Result return type", "try", sp))
+    }
+    i = i + 1
+  }
+  let mut check_ty = result
+  i = 0
+  while i < dead_returns.len {
+    let (dty, dsp) = dead_returns[i]
+    check_ty = join_return(dsp, check_ty, dty)?
+    i = i + 1
+  }
+  let mut prop_ty = if result != t.Ty.TNever { result } else { check_ty }
+  let dead_only_prop = prop_ty == t.Ty.TNever
+  i = 0
+  while i < dead_propagation.len {
+    let (operand, sp) = dead_propagation[i]
+    match (operand, prop_ty) {
+      (.TOption(_), .TNever) => prop_ty = .TOption(.TNever),
+      (.TResult(_, e), .TNever) => prop_ty = .TResult(.TNever, e),
+      (.TOption(_), .TOption(_)) => unit,
+      (.TResult(_, e), .TResult(_, target)) => {
+        if dead_only_prop {
+          match t.join_ty(target, e) {
+            .Some(j) => prop_ty = .TResult(.TNever, j),
+            .None => check_type_fits(sp, e, target)?
+          }
+        } else {
+          check_type_fits(sp, e, target)?
+        }
+      },
       _ => return .Err(err("E_TYPE", "'?' requires a compatible Option/Result return type", "try", sp))
     }
     i = i + 1
@@ -1002,22 +1256,29 @@ pub fn check_param_fits(at: diag.Span, actual: t.ParamTy, expected: t.ParamTy) -
 pub fn check_index_ty(at: diag.Span, bt: t.Ty, it: t.Ty) -> Result[t.Ty, diag.Diag] / {} = match (bt, it) {
   (.TList(elem), .TInt) => .Ok(elem),
   (.TList(_), .TRange) => .Ok(bt),
+  (.TList(_), .TNever) => .Ok(.TNever),
   (.TMutList(elem), .TInt) => .Ok(elem),
+  (.TMutList(_), .TNever) => .Ok(.TNever),
   (.TBytes, .TInt) => .Ok(.TInt),
   (.TBytes, .TRange) => .Ok(.TBytes),
+  (.TBytes, .TNever) => .Ok(.TNever),
   _ => .Err(err("E_TYPE", "cannot index ${t.show_ty(bt)} with ${t.show_ty(it)}", "index", at))
 }
 
+fn is_ref_ty(cat: t.Catalog, ty: t.Ty) -> Bool / {} = match ty {
+  .TMutList(_) => true, .TMutSet(_) => true, .TMutMap(_, _) => true,
+  .TNominal(n, _) => match cat.cat_nominals.get(n) {
+    .Some(nd) => match nd.nd_kind { .NKClass(_) => true, _ => false },
+    .None => false
+  },
+  _ => false
+}
+
 pub fn check_ref_eq(cat: t.Catalog, at: diag.Span, a: t.Ty, b: t.Ty) -> Result[t.Ty, diag.Diag] / {} {
-  let is_ref = match a {
-    .TMutList(_) => true, .TMutSet(_) => true, .TMutMap(_, _) => true,
-    .TNominal(n, _) => match cat.cat_nominals.get(n) {
-      .Some(nd) => match nd.nd_kind { .NKClass(_) => true, _ => false },
-      .None => false
-    },
-    _ => false
-  }
-  if is_ref && a == b { return .Ok(.TBool) }
+  if a == t.Ty.TNever && b == t.Ty.TNever { return .Ok(.TNever) }
+  if a == t.Ty.TNever && is_ref_ty(cat, b) { return .Ok(.TNever) }
+  if b == t.Ty.TNever && is_ref_ty(cat, a) { return .Ok(.TNever) }
+  if is_ref_ty(cat, a) && a == b { return .Ok(.TBool) }
   .Err(err("E_TYPE", "ref_eq requires two values of the same class or Mut* type", "call", at))
 }
 
