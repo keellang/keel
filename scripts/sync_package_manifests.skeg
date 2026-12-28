@@ -1,0 +1,411 @@
+#!/usr/bin/env keel
+import package std module fs
+import package std module path
+import package std module str
+import package std module io
+
+const REPO: String = "keellang/keel"
+const TARGET_MAC_ARM: String = "aarch64-apple-darwin"
+const TARGET_LINUX_X64: String = "x86_64-unknown-linux-gnu"
+const TARGET_WIN_X64: String = "x86_64-pc-windows-msvc"
+
+fn is_ascii_digit(b: Int) -> Bool / {} = b >= 48 && b <= 57
+
+fn is_hex_digit(b: Int) -> Bool / {} =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+fn is_hex64(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  if raw.len != 64 { return false }
+  for i in 0..<64 {
+    if !is_hex_digit(raw.byte_at(i)) { return false }
+  }
+  true
+}
+
+fn is_all_digits(s: String) -> Bool / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return false }
+  for i in 0..<raw.len {
+    if !is_ascii_digit(raw.byte_at(i)) { return false }
+  }
+  true
+}
+
+fn split_lines_keep(text: String) -> List[String] / {} {
+  let raw = text.bytes()
+  let mut start = 0
+  let mut i = 0
+  List[String].build { out =>
+    while i < raw.len {
+      if raw.byte_at(i) == 10 {
+        let stop = i + 1
+        match str.slice_bytes(text, start, stop) {
+          .Ok(seg) => out.push(seg),
+          .Err(_) => ()
+        }
+        start = stop
+      }
+      i = i + 1
+    }
+    if start < raw.len {
+      match str.slice_bytes(text, start, raw.len) {
+        .Ok(seg) => out.push(seg),
+        .Err(_) => ()
+      }
+    }
+  }
+}
+
+fn split_line_ending(line: String) -> (String, String) / {} {
+  let b = line.bytes()
+  if b.len >= 2 && b.byte_at(b.len - 2) == 13 && b.byte_at(b.len - 1) == 10 {
+    let body = match str.slice_bytes(line, 0, b.len - 2) { .Ok(s) => s, .Err(_) => "" }
+    return (body, "\r\n")
+  }
+  if b.len >= 1 && b.byte_at(b.len - 1) == 10 {
+    let body = match str.slice_bytes(line, 0, b.len - 1) { .Ok(s) => s, .Err(_) => "" }
+    return (body, "\n")
+  }
+  (line, "")
+}
+
+pub fn parse_tag(tag) {
+  let trimmed = str.trim(tag)
+  let ver = match str.strip_prefix(trimmed, "v") {
+    .Some(rest) => rest,
+    .None => trimmed
+  }
+  let parts = str.split(ver, ".")
+  if parts.len != 3 || !is_all_digits(parts[0]) || !is_all_digits(parts[1]) || !is_all_digits(parts[2]) {
+    return .Err("unsupported release tag '${tag}': expected vMAJOR.MINOR.PATCH")
+  }
+  .Ok(ver)
+}
+
+fn is_ascii_ws(b: Int) -> Bool / {} = b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+
+fn split_ws_once(s: String) -> Option[(String, String)] / {} {
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len && !is_ascii_ws(raw.byte_at(i)) { i = i + 1 }
+  if i == 0 || i >= raw.len { return .None }
+  let mut j = i
+  while j < raw.len && is_ascii_ws(raw.byte_at(j)) { j = j + 1 }
+  if j >= raw.len { return .None }
+  match (str.slice_bytes(s, 0, i), str.slice_bytes(s, j, raw.len)) {
+    (.Ok(head), .Ok(tail)) => .Some((head, tail)),
+    _ => .None
+  }
+}
+
+pub fn parse_sums(text) {
+  let raw_lines = str.lines(text)
+  let mut sums: Map[String, String] = Map[String, String].build { _ => () }
+  let mut lineno = 0
+  for raw in raw_lines {
+    lineno = lineno + 1
+    let line = str.trim(raw)
+    if line != "" && !str.starts_with(line, "#") {
+      let (digest_raw, rest_raw) = match split_ws_once(line) {
+        .Some(pair) => pair,
+        .None => return .Err("SHA256SUMS line ${lineno}: malformed: ${raw}")
+      }
+      let name_raw = str.trim(match str.strip_prefix(rest_raw, "*") {
+        .Some(s) => s,
+        .None => rest_raw
+      })
+      let name = match str.rsplit_once(name_raw, "/") {
+        .Some((_, tail)) => tail,
+        .None => name_raw
+      }
+      if !is_hex64(digest_raw) {
+        return .Err("SHA256SUMS line ${lineno}: bad sha256 for '${name}'")
+      }
+      let digest = str.to_ascii_lower(digest_raw)
+      match sums.get(name) {
+        .Some(prev) if prev != digest => return .Err("SHA256SUMS: conflicting digests for '${name}'"),
+        _ => sums = Map[String, String].build { out =>
+          sums.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+          ignore(out.insert(name, digest))
+        }
+      }
+    }
+  }
+  .Ok(sums)
+}
+
+fn asset_name(version: String, target: String) -> String / {} {
+  let ext = if str.contains(target, "windows") { "zip" } else { "tar.gz" }
+  "keel-${version}-${target}.${ext}"
+}
+
+fn need_sum(sums: Map[String, String], version: String, target: String) -> Result[String, String] / {} {
+  let name = asset_name(version, target)
+  match sums.get(name) {
+    .Some(d) => .Ok(d),
+    .None => .Err("SHA256SUMS.txt has no entry for ${name}")
+  }
+}
+
+fn replace_quoted_line(text: String, prefix: String, new_val: String, what: String) -> Result[String, String] / {} {
+  let lines = split_lines_keep(text)
+  let mut count = 0
+  let mut bad = false
+  let updated = List[String].build { out =>
+    for full in lines {
+      let (body, eol) = split_line_ending(full)
+      match str.strip_prefix(body, prefix) {
+        .Some(rest) => match str.split_once(rest, "\"") {
+          .Some((_, after)) => {
+            count = count + 1
+            out.push("${prefix}${new_val}\"${after}${eol}")
+          },
+          .None => {
+            bad = true
+            out.push(full)
+          }
+        },
+        .None => out.push(full)
+      }
+    }
+  }
+  if bad || count != 1 {
+    return .Err("${what}: expected exactly 1 match, found ${count}")
+  }
+  .Ok(str.join(updated, ""))
+}
+
+fn replace_brew_sha(text: String, target: String, digest: String) -> Result[String, String] / {} {
+  let needle = "keel-#{version}-${target}.tar.gz\""
+  let lines = split_lines_keep(text)
+  let mut count = 0
+  let mut i = 0
+  let out_lines = List[String].build { out =>
+    while i < lines.len {
+      let full = lines[i]
+      let (body, _) = split_line_ending(full)
+      if str.contains(body, "url \"") && str.contains(body, needle) && i + 1 < lines.len {
+        out.push(full)
+        i = i + 1
+        let next_full = lines[i]
+        let (next_body, next_eol) = split_line_ending(next_full)
+        let trimmed = str.trim_start(next_body)
+        let lead_len = next_body.byte_len() - trimmed.byte_len()
+        let lead = match str.slice_bytes(next_body, 0, lead_len) { .Ok(s) => s, .Err(_) => "" }
+        match str.strip_prefix(trimmed, "sha256 \"") {
+          .Some(rest) => match str.split_once(rest, "\"") {
+            .Some((old_hex, after)) if is_hex64(old_hex) => {
+              count = count + 1
+              out.push("${lead}sha256 \"${digest}\"${after}${next_eol}")
+            },
+            _ => out.push(next_full)
+          },
+          .None => out.push(next_full)
+        }
+      } else {
+        out.push(full)
+      }
+      i = i + 1
+    }
+  }
+  if count != 1 {
+    return .Err("formula sha256 (${target}): expected exactly 1 match, found ${count}")
+  }
+  .Ok(str.join(out_lines, ""))
+}
+
+pub fn update_formula(text, version, sums) {
+  let mac = need_sum(sums, version, TARGET_MAC_ARM)?
+  let lin = need_sum(sums, version, TARGET_LINUX_X64)?
+  let t1 = replace_quoted_line(text, "  version \"", version, "formula version")?
+  let t2 = replace_brew_sha(t1, TARGET_MAC_ARM, mac)?
+  replace_brew_sha(t2, TARGET_LINUX_X64, lin)
+}
+
+pub fn update_scoop(text, version, sums) {
+  let digest = need_sum(sums, version, TARGET_WIN_X64)?
+  let stem = "keel-${version}-${TARGET_WIN_X64}"
+  let url_prefix = "            \"url\": \"https://github.com/${REPO}/releases/download/"
+  let t1 = replace_quoted_line(text, "    \"version\": \"", version, "scoop version")?
+  let t2 = replace_quoted_line(t1, url_prefix, "v${version}/${stem}.zip", "scoop url")?
+  let t3 = replace_quoted_line(t2, "            \"hash\": \"", digest, "scoop hash")?
+  replace_quoted_line(t3, "            \"extract_dir\": \"", stem, "scoop extract_dir")
+}
+
+fn find_prefixed_value(text: String, prefix: String, what: String) -> Result[String, String] / {} {
+  let lines = str.lines(text)
+  for line in lines {
+    match str.strip_prefix(line, prefix) {
+      .Some(rest) => return .Ok(rest),
+      .None => ()
+    }
+  }
+  .Err("${what}: not found")
+}
+
+fn replace_prefixed_line(text: String, prefix: String, new_val: String, what: String) -> Result[String, String] / {} {
+  let lines = split_lines_keep(text)
+  let mut count = 0
+  let updated = List[String].build { out =>
+    for full in lines {
+      let (body, eol) = split_line_ending(full)
+      if str.starts_with(body, prefix) {
+        count = count + 1
+        out.push("${prefix}${new_val}${eol}")
+      } else {
+        out.push(full)
+      }
+    }
+  }
+  if count != 1 {
+    return .Err("${what}: expected exactly 1 match, found ${count}")
+  }
+  .Ok(str.join(updated, ""))
+}
+
+fn next_pkgrel(old_ver: String, old_rel: String, new_ver: String, old_sha: String, new_sha: String) -> Result[String, String] / {} {
+  if old_ver != new_ver { return .Ok("1") }
+  if old_sha != new_sha {
+    let n = str.parse_int(old_rel)?
+    return .Ok("${n + 1}")
+  }
+  .Ok(old_rel)
+}
+
+pub fn update_aur(pkgbuild, srcinfo, version, sums) {
+  let digest = need_sum(sums, version, TARGET_LINUX_X64)?
+  let old_ver = find_prefixed_value(pkgbuild, "pkgver=", "PKGBUILD pkgver")?
+  let old_rel = find_prefixed_value(pkgbuild, "pkgrel=", "PKGBUILD pkgrel")?
+  let old_sha_raw = find_prefixed_value(pkgbuild, "sha256sums=('", "PKGBUILD sha256sums")?
+  let old_sha = match str.strip_suffix(old_sha_raw, "')") {
+    .Some(h) if is_hex64(h) => h,
+    _ => return .Err("PKGBUILD sha256sums: malformed digest line")
+  }
+  let rel = next_pkgrel(old_ver, old_rel, version, old_sha, digest)?
+  let pb1 = replace_prefixed_line(pkgbuild, "pkgver=", version, "PKGBUILD pkgver")?
+  let pb2 = replace_prefixed_line(pb1, "pkgrel=", rel, "PKGBUILD pkgrel")?
+  let pb3 = replace_prefixed_line(pb2, "sha256sums=('", "${digest}')", "PKGBUILD sha256sums")?
+  let asset = asset_name(version, TARGET_LINUX_X64)
+  let url = "https://github.com/${REPO}/releases/download/v${version}/${asset}"
+  let si1 = replace_prefixed_line(srcinfo, "\tpkgver = ", version, ".SRCINFO pkgver")?
+  let si2 = replace_prefixed_line(si1, "\tpkgrel = ", rel, ".SRCINFO pkgrel")?
+  let si3 = replace_prefixed_line(si2, "\tsource = ", "${asset}::${url}", ".SRCINFO source")?
+  let si4 = replace_prefixed_line(si3, "\tsha256sums = ", digest, ".SRCINFO sha256sums")?
+  .Ok((pb3, si4))
+}
+
+let mut tag_opt: Option[String] = .None
+let mut sums_opt: Option[String] = .None
+let mut homebrew_opt: Option[String] = .None
+let mut scoop_opt: Option[String] = .None
+let mut aur_opt: Option[String] = .None
+let mut dry_run = false
+let mut check_only = false
+
+let mut ai = 0
+while ai < args.len {
+  let arg = args[ai]
+  if arg == "--dry-run" {
+    dry_run = true
+  } else if arg == "--check" {
+    check_only = true
+  } else if arg == "--tag" && ai + 1 < args.len {
+    ai = ai + 1; tag_opt = .Some(args[ai])
+  } else if arg == "--sums" && ai + 1 < args.len {
+    ai = ai + 1; sums_opt = .Some(args[ai])
+  } else if arg == "--homebrew-dir" && ai + 1 < args.len {
+    ai = ai + 1; homebrew_opt = .Some(args[ai])
+  } else if arg == "--scoop-dir" && ai + 1 < args.len {
+    ai = ai + 1; scoop_opt = .Some(args[ai])
+  } else if arg == "--aur-dir" && ai + 1 < args.len {
+    ai = ai + 1; aur_opt = .Some(args[ai])
+  } else {
+    return .Err("unexpected argument: ${arg}")
+  }
+  ai = ai + 1
+}
+
+if dry_run && check_only {
+  return .Err("--dry-run and --check are mutually exclusive")
+}
+let tag = match tag_opt { .Some(v) => v, .None => return .Err("missing required --tag") }
+let sums_path = match sums_opt { .Some(v) => v, .None => return .Err("missing required --sums") }
+let version = parse_tag(tag)?
+let sums = parse_sums(fs.read_text(sums_path)?)?
+
+let mut changes: List[(String, String, String)] = []
+match homebrew_opt {
+  .Some(dir) => {
+    let p = path.join(path.join(dir, "Formula"), "keel.rb")
+    let old = fs.read_text(p)?
+    let updated = update_formula(old, version, sums)?
+    changes = List[(String, String, String)].build { out =>
+      for c in changes { out.push(c) }
+      out.push((p, old, updated))
+    }
+  },
+  .None => ()
+}
+match scoop_opt {
+  .Some(dir) => {
+    let p = path.join(path.join(dir, "bucket"), "keel.json")
+    let old = fs.read_text(p)?
+    let updated = update_scoop(old, version, sums)?
+    changes = List[(String, String, String)].build { out =>
+      for c in changes { out.push(c) }
+      out.push((p, old, updated))
+    }
+  },
+  .None => ()
+}
+match aur_opt {
+  .Some(dir) => {
+    let pb = path.join(dir, "PKGBUILD")
+    let si = path.join(dir, ".SRCINFO")
+    let old_pb = fs.read_text(pb)?
+    let old_si = fs.read_text(si)?
+    let (new_pb, new_si) = update_aur(old_pb, old_si, version, sums)?
+    changes = List[(String, String, String)].build { out =>
+      for c in changes { out.push(c) }
+      out.push((pb, old_pb, new_pb))
+      out.push((si, old_si, new_si))
+    }
+  },
+  .None => ()
+}
+if changes.len == 0 {
+  return .Err("no target selected: pass at least one of --homebrew-dir/--scoop-dir/--aur-dir")
+}
+
+let mut dirty = 0
+for change in changes {
+  let (p, old, updated) = change
+  if old == updated {
+    io.println("unchanged ${p}")?
+  } else {
+    dirty = dirty + 1
+    if dry_run || check_only {
+      io.println("--- a/${path.basename(p)}")?
+      io.println("+++ b/${path.basename(p)}")?
+      let old_l = str.lines(old)
+      let new_l = str.lines(updated)
+      let mut li = 0
+      while li < old_l.len || li < new_l.len {
+        let ol = if li < old_l.len { old_l[li] } else { "" }
+        let nl = if li < new_l.len { new_l[li] } else { "" }
+        if ol != nl {
+          if li < old_l.len { io.println("-${ol}")? }
+          if li < new_l.len { io.println("+${nl}")? }
+        }
+        li = li + 1
+      }
+    } else {
+      fs.write_text(p, updated)?
+      io.println("updated   ${p}")?
+    }
+  }
+}
+if check_only && dirty > 0 {
+  return .Err("${dirty} manifest file(s) out of date")
+}

@@ -112,30 +112,267 @@ fn ensure_dir_step(prefix: String) -> Result[Unit, String] / IO {
   }
 }
 
+fn is_sep_byte(b: Int, is_win: Bool) -> Bool / {} =
+  b == 47 || (is_win && b == 92)
+
+fn is_ascii_alpha(b: Int) -> Bool / {} =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn is_drive_root(raw: Bytes) -> Bool / {} =
+  raw.len >= 2 && is_ascii_alpha(raw.byte_at(0)) && raw.byte_at(1) == 58
+
+fn trim_trailing_seps(path: String, is_win: Bool) -> String / {} {
+  let raw = path.bytes()
+  if raw.len == 0 {
+    return ""
+  }
+  let min_stop = if is_win && raw.len >= 3 && is_drive_root(raw) && is_sep_byte(raw.byte_at(2), true) {
+    3
+  } else if is_sep_byte(raw.byte_at(0), is_win) {
+    1
+  } else {
+    0
+  }
+  let mut stop = raw.len
+  while stop > min_stop && is_sep_byte(raw.byte_at(stop - 1), is_win) {
+    stop = stop - 1
+  }
+  if stop == raw.len {
+    return path
+  }
+  slice_prefix(path, stop)
+}
+
+fn split_path_segs(raw: Bytes, start: Int, stop: Int, is_win: Bool) -> List[String] / {} {
+  List[String].build { out =>
+    let mut i = start
+    while i < stop {
+      while i < stop && is_sep_byte(raw.byte_at(i), is_win) {
+        i = i + 1
+      }
+      if i >= stop {
+        break
+      }
+      let seg_start = i
+      while i < stop && !is_sep_byte(raw.byte_at(i), is_win) {
+        i = i + 1
+      }
+      let seg_bytes = Bytes.build { b =>
+        raw.with_slice(seg_start..<i) { sl => b.push_slice(sl) }
+      }
+      match seg_bytes.to_string() {
+        .Ok(s) => out.push(s),
+        .Err(_) => out.push("?")
+      }
+    }
+  }
+}
+
+fn normalize_segs(segs: List[String], rooted: Bool) -> List[String] / {} {
+  List[String].build { stack =>
+    let mut normal_count = 0
+    let mut i = 0
+    while i < segs.len {
+      let s = segs[i]
+      if s == "." {
+        ()
+      } else if s == ".." {
+        if rooted {
+          if stack.len > 0 {
+            ignore(stack.pop())
+          }
+        } else if normal_count > 0 {
+          ignore(stack.pop())
+          normal_count = normal_count - 1
+        } else {
+          stack.push("..")
+        }
+      } else {
+        stack.push(s)
+        normal_count = normal_count + 1
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn all_parent_segs(segs: List[String]) -> Bool / {} {
+  let mut i = 0
+  while i < segs.len {
+    if segs[i] != ".." {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_ascii_unc(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len != 3 { return false }
+  let c0 = b.byte_at(0)
+  let c1 = b.byte_at(1)
+  let c2 = b.byte_at(2)
+  (c0 == 85 || c0 == 117) && (c1 == 78 || c1 == 110) && (c2 == 67 || c2 == 99)
+}
+
+pub fn is_protected_root(path: String, is_win: Bool) -> Bool / {} {
+  let raw = path.bytes()
+  if raw.len == 0 {
+    return true
+  }
+  let mut stop = raw.len
+  while stop > 0 && is_sep_byte(raw.byte_at(stop - 1), is_win) {
+    stop = stop - 1
+  }
+  if stop == 0 {
+    return true
+  }
+  let is_unc = stop >= 2 && is_sep_byte(raw.byte_at(0), is_win) &&
+    is_sep_byte(raw.byte_at(1), is_win) &&
+    (stop == 2 || !is_sep_byte(raw.byte_at(2), is_win))
+  if is_unc {
+    let segs = split_path_segs(raw, 2, stop, is_win)
+    if segs.len == 0 {
+      return true
+    }
+    let last = segs[segs.len - 1]
+    if last == "." || last == ".." {
+      return true
+    }
+    let is_dev_unc = is_win && segs.len >= 2 && (segs[0] == "?" || segs[0] == ".") &&
+      is_ascii_unc(segs[1])
+    if is_dev_unc {
+      let rest_segs = List[String].build { out =>
+        let mut k = 2
+        while k < segs.len {
+          out.push(segs[k])
+          k = k + 1
+        }
+      }
+      return normalize_segs(rest_segs, true).len < 3
+    }
+    let norm = normalize_segs(segs, true)
+    return norm.len < 3
+  }
+  if is_win && stop >= 2 && is_drive_root(raw) {
+    if stop == 2 {
+      return true
+    }
+    let rooted = is_sep_byte(raw.byte_at(2), true)
+    let segs = split_path_segs(raw, 2, stop, true)
+    if segs.len == 0 {
+      return true
+    }
+    let last = segs[segs.len - 1]
+    if last == "." || last == ".." {
+      return true
+    }
+    let norm = normalize_segs(segs, rooted)
+    return norm.len == 0 || (!rooted && all_parent_segs(norm))
+  }
+  let rooted = is_sep_byte(raw.byte_at(0), is_win)
+  let start = if rooted { 1 } else { 0 }
+  let segs = split_path_segs(raw, start, stop, is_win)
+  if segs.len == 0 {
+    return true
+  }
+  let last = segs[segs.len - 1]
+  if last == "." || last == ".." {
+    return true
+  }
+  let norm = normalize_segs(segs, rooted)
+  norm.len == 0 || (!rooted && all_parent_segs(norm))
+}
+
+fn join_child(dir: String, name: String, is_win: Bool) -> String / {} {
+  let db = dir.bytes()
+  if db.len == 0 {
+    return name
+  }
+  if is_sep_byte(db.byte_at(db.len - 1), is_win) {
+    return dir.concat(name)
+  }
+  dir.concat("/").concat(name)
+}
+
+fn merge_sorted_strings(a: List[String], b: List[String]) -> List[String] / {} {
+  List[String].build { out =>
+    let mut i = 0
+    let mut j = 0
+    while i < a.len && j < b.len {
+      if a[i] <= b[j] {
+        out.push(a[i])
+        i = i + 1
+      } else {
+        out.push(b[j])
+        j = j + 1
+      }
+    }
+    while i < a.len {
+      out.push(a[i])
+      i = i + 1
+    }
+    while j < b.len {
+      out.push(b[j])
+      j = j + 1
+    }
+  }
+}
+
+fn slice_strings(items: List[String], start: Int, stop: Int) -> List[String] / {} {
+  List[String].build { out =>
+    let mut i = start
+    while i < stop {
+      out.push(items[i])
+      i = i + 1
+    }
+  }
+}
+
+fn sort_strings(items: List[String]) -> List[String] / {} {
+  if items.len <= 1 {
+    return items
+  }
+  let mid = items.len / 2
+  let left = sort_strings(slice_strings(items, 0, mid))
+  let right = sort_strings(slice_strings(items, mid, items.len))
+  merge_sorted_strings(left, right)
+}
+
 pub fn create_dir_all(path: String) -> Result[Unit, String] / IO {
+  let is_win = io.platform().0 == "windows"
   let raw = path.bytes()
   if raw.len == 0 {
     return .Err("missing")
   }
   let mut stop = raw.len
-  while stop > 0 && raw.byte_at(stop - 1) == 47 {
+  while stop > 0 && is_sep_byte(raw.byte_at(stop - 1), is_win) {
     stop = stop - 1
   }
   if stop == 0 {
     return .Ok(())
   }
   let mut i = 0
-  if raw.byte_at(0) == 47 {
+  if is_win && stop >= 2 && is_drive_root(raw) {
+    i = 2
+    if i < stop && is_sep_byte(raw.byte_at(i), is_win) {
+      i = i + 1
+    }
+    if i >= stop {
+      return .Ok(())
+    }
+  } else if is_sep_byte(raw.byte_at(0), is_win) {
     i = 1
   }
   while i < stop {
-    while i < stop && raw.byte_at(i) == 47 {
+    while i < stop && is_sep_byte(raw.byte_at(i), is_win) {
       i = i + 1
     }
     if i >= stop {
       break
     }
-    while i < stop && raw.byte_at(i) != 47 {
+    while i < stop && !is_sep_byte(raw.byte_at(i), is_win) {
       i = i + 1
     }
     let prefix = slice_prefix(path, i)
@@ -145,4 +382,288 @@ pub fn create_dir_all(path: String) -> Result[Unit, String] / IO {
     }
   }
   .Ok(())
+}
+
+// Binary-safe copy with same-file and directory checks.
+pub fn copy_file(src: String, dst: String) -> Result[Unit, String] / IO {
+  match io.metadata(src) {
+    .Ok(("dir", _)) => return .Err("source is a directory"),
+    .Ok(_) => (),
+    .Err(e) => return .Err(e)
+  }
+  let src_real = io.realpath(src)?
+  match io.metadata(dst) {
+    .Ok(("dir", _)) => return .Err("destination is a directory"),
+    .Ok(_) => {
+      let dst_real = io.realpath(dst)?
+      if src_real == dst_real {
+        return .Ok(())
+      }
+    },
+    .Err("missing") => (),
+    .Err(e) => return .Err(e)
+  }
+  let data = io.read_file_bytes(src)?
+  io.write_file_bytes(dst, data)
+}
+
+// Non-atomic read-concat-write fallback (no O_APPEND runtime primitive yet).
+pub fn append_bytes(path: String, data: Bytes) -> Result[Unit, String] / IO {
+  let existing = match io.read_file_bytes(path) {
+    .Ok(b) => b,
+    .Err("missing") => Bytes.build { _ => () },
+    .Err(e) => return .Err(e)
+  }
+  let combined = Bytes.build { b =>
+    existing.with_slice(0..<existing.len) { sl => b.push_slice(sl) }
+    data.with_slice(0..<data.len) { sl => b.push_slice(sl) }
+  }
+  io.write_file_bytes(path, combined)
+}
+
+// Non-atomic read-concat-write fallback (no O_APPEND runtime primitive yet).
+pub fn append_text(path: String, text: String) -> Result[Unit, String] / IO =
+  append_bytes(path, text.bytes())
+
+enum WalkChunk {
+  WEmpty,
+  WSingle(value: String),
+  WCat(left: WalkChunk, right: WalkChunk)
+}
+
+fn flatten_walk(chunk: WalkChunk, out: scoped mut List[String]) -> Unit / {} {
+  let mut cur = chunk
+  loop {
+    match cur {
+      .WEmpty => break,
+      .WSingle(v) => {
+        out.push(v)
+        break
+      },
+      .WCat(l, r) => {
+        flatten_walk(l, out)
+        cur = r
+      }
+    }
+  }
+}
+
+fn concat_balanced(chunks: List[WalkChunk], lo: Int, hi: Int) -> WalkChunk / {} {
+  let count = hi - lo
+  if count <= 0 {
+    return .WEmpty
+  }
+  if count == 1 {
+    return chunks[lo]
+  }
+  let mid = lo + count / 2
+  .WCat(concat_balanced(chunks, lo, mid), concat_balanced(chunks, mid, hi))
+}
+
+fn walk_dir(dir: String, is_win: Bool) -> Result[WalkChunk, String] / IO {
+  let entries = sort_strings(io.read_dir(dir)?)
+  let mut err: Option[String] = .None
+  let chunks = List[WalkChunk].build { out =>
+    let mut i = 0
+    while i < entries.len {
+      let name = entries[i]
+      if name != "." && name != ".." {
+        let full = join_child(dir, name, is_win)
+        out.push(.WSingle(full))
+        match io.metadata(full) {
+          .Ok(("dir", _)) => {
+            match walk_dir(full, is_win) {
+              .Ok(.WEmpty) => (),
+              .Ok(sub) => out.push(sub),
+              .Err(e) => {
+                err = .Some(e)
+                break
+              }
+            }
+          },
+          // Never recurse into symlinks to avoid cycles.
+          .Ok(("symlink", _)) => (),
+          .Ok(_) => (),
+          .Err(e) => {
+            err = .Some(e)
+            break
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  match err {
+    .Some(e) => .Err(e),
+    .None => .Ok(concat_balanced(chunks, 0, chunks.len))
+  }
+}
+
+fn trim_trailing_seps_and_dots(path: String, is_win: Bool) -> String / {} {
+  let mut cur = trim_trailing_seps(path, is_win)
+  while true {
+    let raw = cur.bytes()
+    if raw.len >= 2 && raw.byte_at(raw.len - 1) == 46 && is_sep_byte(raw.byte_at(raw.len - 2), is_win) {
+      let stripped = slice_prefix(cur, raw.len - 2)
+      let next = if is_win && stripped.byte_len() == 2 && is_drive_root(stripped.bytes()) {
+        slice_prefix(cur, raw.len - 1)
+      } else {
+        trim_trailing_seps(if stripped == "" { "/" } else { stripped }, is_win)
+      }
+      if next == cur {
+        return cur
+      }
+      cur = next
+    } else {
+      return cur
+    }
+  }
+  cur
+}
+
+// Deterministic sorted recursive listing; never follows directory symlinks.
+pub fn walk(root: String) -> Result[List[String], String] / IO {
+  let is_win = io.platform().0 == "windows"
+  let clean = trim_trailing_seps_and_dots(root, is_win)
+  match io.metadata(clean) {
+    .Ok(("dir", _)) => (),
+    .Ok(_) => return .Err("not a directory"),
+    .Err(e) => return .Err(e)
+  }
+  let tree = walk_dir(clean, is_win)?
+  .Ok(List[String].build { out => flatten_walk(tree, out) })
+}
+
+fn normalize_slashes(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      b.push_byte(if c == 92 { 47 } else { c })
+      i = i + 1
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => s
+  }
+}
+
+fn glob_match_bytes(pat: Bytes, pi: Int, text: Bytes, ti: Int) -> Bool / {} {
+  let mut p = pi
+  let mut t = ti
+  while p < pat.len {
+    let pc = pat.byte_at(p)
+    if pc == 42 {
+      if p + 1 < pat.len && pat.byte_at(p + 1) == 42 {
+        let had_slash = p + 2 < pat.len && pat.byte_at(p + 2) == 47
+        let next_p = if had_slash { p + 3 } else { p + 2 }
+        let mut k = t
+        while k <= text.len {
+          let ok = !had_slash || k == t || text.byte_at(k - 1) == 47
+          if ok && glob_match_bytes(pat, next_p, text, k) {
+            return true
+          }
+          k = k + 1
+        }
+        return false
+      }
+      let mut k = t
+      while k <= text.len {
+        if glob_match_bytes(pat, p + 1, text, k) {
+          return true
+        }
+        if k == text.len || text.byte_at(k) == 47 {
+          return false
+        }
+        k = k + 1
+      }
+      return false
+    }
+    if t >= text.len {
+      return false
+    }
+    let tc = text.byte_at(t)
+    if pc == 63 {
+      if tc == 47 {
+        return false
+      }
+    } else if pc != tc {
+      return false
+    }
+    p = p + 1
+    t = t + 1
+  }
+  t == text.len
+}
+
+// Matches normalized relative paths under root against `*`, `?`, and `**`.
+pub fn glob(root: String, pattern: String) -> Result[List[String], String] / IO {
+  let is_win = io.platform().0 == "windows"
+  let clean_root = trim_trailing_seps_and_dots(root, is_win)
+  let items = walk(clean_root)?
+  let root_norm = if is_win { normalize_slashes(clean_root) } else { clean_root }
+  let rb = root_norm.bytes()
+  let mut rstop = rb.len
+  while rstop > 0 && rb.byte_at(rstop - 1) == 47 {
+    rstop = rstop - 1
+  }
+  let pat_norm = if is_win { normalize_slashes(pattern) } else { pattern }
+  let pat_bytes = pat_norm.bytes()
+  let matched = List[String].build { out =>
+    let mut i = 0
+    while i < items.len {
+      let full = items[i]
+      let full_norm = if is_win { normalize_slashes(full) } else { full }
+      let fb = full_norm.bytes()
+      let rel_start = if rstop < fb.len && fb.byte_at(rstop) == 47 { rstop + 1 } else { rstop }
+      let rel_bytes = Bytes.build { b =>
+        if rel_start < fb.len {
+          fb.with_slice(rel_start..<fb.len) { sl => b.push_slice(sl) }
+        }
+      }
+      if glob_match_bytes(pat_bytes, 0, rel_bytes, 0) {
+        out.push(full)
+      }
+      i = i + 1
+    }
+  }
+  .Ok(matched)
+}
+
+fn remove_tree_inner(path: String, is_win: Bool) -> Result[Unit, String] / IO {
+  match io.metadata(path) {
+    .Err("missing") => .Ok(()),
+    .Err(e) => .Err(e),
+    .Ok(("symlink", _)) => match io.remove_file(path) {
+      .Ok(_) => .Ok(()),
+      .Err(_) if is_win => io.remove_dir(path),
+      .Err(e) => .Err(e)
+    },
+    .Ok(("dir", _)) => {
+      let entries = io.read_dir(path)?
+      let mut i = 0
+      while i < entries.len {
+        let name = entries[i]
+        if name != "." && name != ".." {
+          let child = join_child(path, name, is_win)
+          remove_tree_inner(child, is_win)?
+        }
+        i = i + 1
+      }
+      io.remove_dir(path)
+    },
+    .Ok(_) => io.remove_file(path)
+  }
+}
+
+// Removes a file, symlink, or directory tree without following symlinks.
+pub fn remove_dir_all(path: String) -> Result[Unit, String] / IO {
+  let is_win = io.platform().0 == "windows"
+  let clean = trim_trailing_seps(path, is_win)
+  if is_protected_root(clean, is_win) {
+    return .Err("refusing to remove root or relative anchor path")
+  }
+  remove_tree_inner(clean, is_win)
 }

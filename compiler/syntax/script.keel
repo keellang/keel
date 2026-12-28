@@ -1,0 +1,247 @@
+package keel_compiler version "1.4.0"
+module syntax.script
+
+import module support.diag
+import module syntax.ast
+import module syntax.attrs
+import module syntax.desugar
+import module syntax.lexer
+import module syntax.macros
+import module syntax.parser
+import module syntax.script_macros
+
+pub fn is_script_path(path: String) -> Bool / {} {
+  let b = path.bytes()
+  b.len >= 5 && b[(b.len - 5)..<b.len] == b".skeg"
+}
+
+pub fn has_script_macro_syntax(toks: List[lexer.Token]) -> Bool / {} =
+  macros.has_macro_syntax(toks)
+
+pub fn script_entry_name() -> String / {} = "$script_main"
+
+pub fn synthesize_entry(stmts: List[ast.Stmt], at: diag.Span) -> ast.FnDecl / {} {
+  let str_ty = ast.Typ.TNamed(["String"], [], at)
+  let args_ty = ast.Typ.TNamed(["List"], [str_ty], at)
+  let unit_ty = ast.Typ.TNamed(["Unit"], [], at)
+  let ret_ty = ast.Typ.TNamed(["Result"], [unit_ty, str_ty], at)
+  let args_param = ast.Param.PVal("args", .PTValue(args_ty), at)
+  let sig = ast.FnSig(
+    .Internal,
+    false,
+    script_entry_name(),
+    at,
+    [],
+    false,
+    [args_param],
+    .Some(ret_ty),
+    [],
+    .Some([.EffIo, .EffAsync, .EffMut]),
+    [],
+    at
+  )
+  ast.FnDecl(sig, ast.Expr(.EBlock(stmts), at), at)
+}
+
+fn collect_pat_bindings(out: scoped mut List[ast.ScriptBinding], pat: ast.Pattern, is_mut: Bool) -> Unit / {} =
+  match pat.pat_node {
+    .PatWild => unit,
+    .PatLit(_) => unit,
+    .PatVar(name) => if name != "_" { out.push(ast.ScriptBinding(name, pat.pat_at, is_mut)) },
+    .PatTuple(items) => items.for_each(p => collect_pat_bindings(out, p, is_mut)),
+    .PatCtor(_, _, args) => args.for_each(p => collect_pat_bindings(out, p, is_mut))
+  }
+
+pub fn collect_entry_bindings(stmts: List[ast.Stmt]) -> List[ast.ScriptBinding] / {} =
+  List[ast.ScriptBinding].build { out =>
+    stmts.for_each(stmt => match stmt {
+      .SLet(is_mut, pat, _, _, _) => collect_pat_bindings(out, pat, is_mut),
+      _ => unit
+    })
+  }
+
+fn has_inferred_param(params: List[ast.Param]) -> Bool / {} {
+  let mut i = 0
+  while i < params.len {
+    match params[i] {
+      .PVal(_, .PTInferred(_), _) => return true,
+      _ => unit
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn sig_has_omission(sig: ast.FnSig) -> Bool / {} {
+  if has_inferred_param(sig.sig_params) { return true }
+  match sig.sig_ret { .None => return true, .Some(_) => unit }
+  match sig.sig_effects { .None => true, .Some(_) => false }
+}
+
+pub fn collect_omitted_pub_fns(file: ast.File) -> List[String] / {} =
+  List[String].build { out =>
+    file.f_decls.for_each(d => match d {
+      .DFn(f) => if f.fn_sig.sig_vis == ast.Vis.Public && sig_has_omission(f.fn_sig) {
+        out.push(f.fn_sig.sig_name)
+      },
+      _ => unit
+    })
+  }
+
+pub fn build_script_unit(file: ast.File, stmts: List[ast.Stmt]) -> ast.ScriptUnit / {} =
+  ast.ScriptUnit(file, stmts, collect_entry_bindings(stmts), collect_omitted_pub_fns(file))
+
+pub fn parse_script_tokens(tokens: List[lexer.Token], env: attrs.CfgEnv,
+                           pkg_key: String, pkg_name: String) -> Result[ast.ScriptUnit, diag.Diag] / {} {
+  let (file, stmts) = script_macros.parse_script_with_macros(tokens, env, pkg_key, pkg_name)?
+  .Ok(build_script_unit(file, stmts))
+}
+
+pub fn parse_script_bytes(source: String, raw: Bytes, env: attrs.CfgEnv,
+                          pkg_key: String, pkg_name: String) -> Result[ast.ScriptUnit, diag.Diag] / {} {
+  let toks = lexer.lex_script_bytes(source, raw)?
+  parse_script_tokens(toks, env, pkg_key, pkg_name)
+}
+
+pub fn parse_script_file(source: String, text: String, env: attrs.CfgEnv,
+                         pkg_key: String, pkg_name: String) -> Result[ast.ScriptUnit, diag.Diag] / {} =
+  parse_script_bytes(source, text.bytes(), env, pkg_key, pkg_name)
+
+pub fn parse_script_collected_with_envs(collected: script_macros.ScriptCollected,
+                                        envs: List[macros.ModuleMacros], root_env_id: Int,
+                                        env: attrs.CfgEnv) -> Result[ast.ScriptUnit, diag.Diag] / {} {
+  let (file, stmts) = script_macros.expand_and_parse_script_with_envs(collected, envs, root_env_id, env)?
+  .Ok(build_script_unit(file, stmts))
+}
+
+pub fn desugar_script(su: ast.ScriptUnit) -> Result[ast.ScriptUnit, diag.Diag] / {} {
+  let desugared_file = desugar.desugar_file(su.su_file)?
+  if su.su_stmts.len == 0 {
+    return .Ok(su.copy(su_file = desugared_file))
+  }
+  let wrap_fn = synthesize_entry(su.su_stmts, diag.no_span())
+  let wrap_file = ast.File(.None, .None, [], [.DFn(wrap_fn)])
+  let lowered_wrap = desugar.desugar_file(wrap_file)?
+  let desugared_stmts = match lowered_wrap.f_decls[0] {
+    .DFn(f) => match f.fn_body.node {
+      .EBlock(ss) => ss,
+      _ => panic("desugar_script: expected EBlock")
+    },
+    _ => panic("desugar_script: expected DFn")
+  }
+  .Ok(su.copy(su_file = desugared_file, su_stmts = desugared_stmts))
+}
+
+fn tok_is_kw(t: lexer.Token, word: String) -> Bool / {} = t.kind == lexer.TokKind.Id(word)
+fn tok_is_sym(t: lexer.Token, op: String) -> Bool / {} = t.kind == lexer.TokKind.Sym(op)
+fn tok_as_id(t: lexer.Token) -> Option[String] / {} = match t.kind { .Id(s) => .Some(s), _ => .None }
+
+fn scan_qual_toks(tokens: List[lexer.Token], start: Int) -> (List[String], Int) / {} {
+  let mut i = start
+  let segs = List[String].build { out =>
+    let first_opt: Option[String] = if i < tokens.len { tok_as_id(tokens[i]) } else { .None }
+    match first_opt {
+      .Some(first) => {
+        out.push(first)
+        i = i + 1
+        while i + 1 < tokens.len && tok_is_sym(tokens[i], ".") {
+          match tok_as_id(tokens[i + 1]) {
+            .Some(seg) => { out.push(seg); i = i + 2 },
+            .None => break
+          }
+        }
+      },
+      .None => unit
+    }
+  }
+  (segs, i)
+}
+
+fn scan_opt_alias_toks(tokens: List[lexer.Token], start: Int) -> (Option[String], Int) / {} {
+  if start + 1 < tokens.len && tok_is_kw(tokens[start], "as") {
+    match tok_as_id(tokens[start + 1]) {
+      .Some(a) => return (.Some(a), start + 2),
+      .None => unit
+    }
+  }
+  (.None, start)
+}
+
+fn push_dep_import(out: scoped mut List[ast.ImportDecl], imp: ast.ImportDecl) -> Unit / {} =
+  match imp.imp_kind {
+    .ImpExtension(_, _) => unit,
+    .ImpModule(_, _) => out.push(imp),
+    .ImpPackage(_, _, _, _) => out.push(imp)
+  }
+
+pub fn scan_script_imports_from_tokens(toks: List[lexer.Token]) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out =>
+    let mut start_idx = 0
+    match parser.parse_script_header(toks) {
+      .Ok(hdr) => {
+        hdr.sh_imports.for_each(imp => push_dep_import(out, imp))
+        start_idx = hdr.sh_next
+      },
+      .Err(_) => unit
+    }
+    let mut i = start_idx
+    while i < toks.len {
+      if tok_is_sym(toks[i], "#") && i + 1 < toks.len && tok_is_sym(toks[i + 1], "[") {
+        match macros.find_matching(toks, i + 1, "[", "]") {
+          .Ok(close) => { i = close + 1; continue },
+          .Err(_) => break
+        }
+      }
+      if macros.is_macro_header(toks, i) {
+        match macros.skip_disabled_decl(toks, i) {
+          .Ok(next) if next > i => { i = next; continue },
+          _ => unit
+        }
+      }
+      let is_pub = tok_is_kw(toks[i], "pub") && i + 1 < toks.len && tok_is_kw(toks[i + 1], "import")
+      if is_pub || tok_is_kw(toks[i], "import") {
+        let start_at = toks[i].at
+        let j = if is_pub { i + 2 } else { i + 1 }
+        if j < toks.len && tok_is_kw(toks[j], "module") {
+          let (path, after_p) = scan_qual_toks(toks, j + 1)
+          if path.len > 0 {
+            let (alias_opt, next_i) = scan_opt_alias_toks(toks, after_p)
+            let end_at = if next_i > 0 { toks[next_i - 1].at } else { start_at }
+            out.push(ast.ImportDecl(is_pub, .ImpModule(path, alias_opt), diag.span_through(start_at, end_at)))
+            i = next_i
+            continue
+          }
+        } else if j < toks.len && tok_is_kw(toks[j], "package") {
+          if j + 1 < toks.len {
+            match tok_as_id(toks[j + 1]) {
+              .Some(pname) => {
+                let mut k = j + 2
+                let mut ver: Option[String] = .None
+                if k + 1 < toks.len && tok_is_kw(toks[k], "version") {
+                  match toks[k + 1].kind {
+                    .Str(v) => { ver = .Some(v); k = k + 2 },
+                    _ => unit
+                  }
+                }
+                let mut mod_opt: Option[List[String]] = .None
+                if k < toks.len && tok_is_kw(toks[k], "module") {
+                  let (mp, after_mp) = scan_qual_toks(toks, k + 1)
+                  if mp.len > 0 {
+                    mod_opt = .Some(mp)
+                    k = after_mp
+                  }
+                }
+                let (alias_opt, next_i) = scan_opt_alias_toks(toks, k)
+                let end_at = if next_i > 0 { toks[next_i - 1].at } else { start_at }
+                out.push(ast.ImportDecl(is_pub, .ImpPackage(pname, ver, mod_opt, alias_opt), diag.span_through(start_at, end_at)))
+                i = next_i
+                continue
+              },
+              .None => unit
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }

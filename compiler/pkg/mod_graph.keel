@@ -9,6 +9,8 @@ import module syntax.attrs
 import module syntax.lexer
 import module syntax.macros
 import module syntax.parser
+import module syntax.script
+import module syntax.script_macros
 import module pkg.manifest
 import module pkg.git_validate as gv
 import module pkg.paths
@@ -17,8 +19,19 @@ import module pkg.text
 
 pub record PkgId(pk_name: String, pk_version: String, pk_root: String)
 pub record ModId(md_pkg: PkgId, md_path: List[String])
+pub record ScriptInfo(
+  si_stmts: List[ast.Stmt],
+  si_entry_bindings: List[(String, diag.Span, Bool)],
+  si_omitted_pub_fns: List[String]
+)
 pub record ModUnit(mu_id: ModId, mu_file: String, mu_source: String,
-                   mu_ast: ast.File, mu_deps: List[ModId], mu_macro_digest: String)
+                   mu_ast: ast.File, mu_deps: List[ModId], mu_macro_digest: String,
+                   mu_script: Option[ScriptInfo])
+
+pub fn finish_script_unit(id: ModId, file: String, source: String, ast_file: ast.File,
+                          deps: List[ModId], macro_digest: String,
+                          script: ScriptInfo) -> ModUnit / {} =
+  ModUnit(id, file, source, ast_file, deps, macro_digest, .Some(script))
 pub enum RootKind { RootEntry, RootLib, RootTestUnit, RootTestIntegration }
 pub record Graph(mg_root_pkg: PkgId, mg_root_mod: ModId,
                  mg_root_kind: RootKind, mg_order: List[ModUnit],
@@ -81,12 +94,22 @@ pub fn sanitize_pkg_ident(raw: String) -> String / {} {
   if sb.len > 0 && sb[0] >= 48 && sb[0] <= 57 { "_".concat(s) } else { s }
 }
 
+fn detect_target_file(src: String, parts: List[String], win: Bool) -> Result[(Bool, String), diag.Diag] / IO {
+  let fallback = path.join(src, parts.join("/").concat(".keel"))
+  match paths.select_module_source(src, parts, win) {
+    .Ok((disk_path, _)) => .Ok((true, disk_path)),
+    .Err(d) => {
+      if d.code == "E_NO_ENTRY" { .Ok((false, fallback)) }
+      else { .Err(d) }
+    }
+  }
+}
+
 pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, diag.Diag] / IO {
   let src = paths.resolve(root, info.src_dir)
-  let lib_file = path.join(src, info.lib.join("/").concat(".keel"))
-  let entry_file = path.join(src, info.entry.join("/").concat(".keel"))
-  let has_lib = is_regular_file(lib_file)
-  let has_bin = is_regular_file(entry_file)
+  let win = io.platform().0 == "windows"
+  let (has_lib, lib_file) = detect_target_file(src, info.lib, win)?
+  let (has_bin, entry_file) = detect_target_file(src, info.entry, win)?
   if info.has_explicit_lib && !has_lib {
     return .Err(diag.Diag("E_NO_ENTRY", "explicit lib module is missing: ${lib_file}", []))
   }
@@ -96,13 +119,20 @@ pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, 
   .Ok(Targets(has_lib, has_bin, lib_file, entry_file))
 }
 
+fn script_info_of(su: ast.ScriptUnit) -> ScriptInfo / {} =
+  ScriptInfo(su.su_stmts, su.su_entry_bindings.map(b => (b.sb_name, b.sb_at, b.sb_mut)), su.su_omitted_pub_fns)
+
 pub fn single_file_with_cfg(source: String, text: String, root_kind: RootKind,
                             env: attrs.CfgEnv) -> Result[Graph, diag.Diag] / {} {
   let (dir, stem) = paths.single(source)
   let pkg = PkgId("<single>", "0.0.0", dir)
   let id = ModId(pkg, [stem])
+  if paths.is_skeg_path(source) {
+    let su = script.parse_script_file(source, text, env, pkg_macro_key(pkg), pkg.pk_name)?
+    return .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, su.su_file, [], "", .Some(script_info_of(su)))], [], []))
+  }
   let file = parser.parse_file_with_cfg(source, text, env)?
-  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [], "")], [], []))
+  .Ok(Graph(pkg, id, root_kind, [ModUnit(id, source, text, file, [], "", .None)], [], []))
 }
 
 pub fn single_file(source: String, text: String, root_kind: RootKind) -> Result[Graph, diag.Diag] / {} =
@@ -182,24 +212,37 @@ fn expression(out: scoped mut List[ast.ImportDecl], e: ast.Expr) -> Unit / {} =
 fn methods(out: scoped mut List[ast.ImportDecl], fns: List[ast.FnDecl]) -> Unit / {} =
   fns.for_each(f => expression(out, f.fn_body))
 
+fn collect_file_imports(out: scoped mut List[ast.ImportDecl], file: ast.File) -> Unit / {} {
+  file.f_imports.for_each(imp => add_import(out, imp))
+  file.f_decls.for_each(decl => match decl {
+    .DFn(f) => expression(out, f.fn_body),
+    .DExtern(_, _, _) => (),
+    .DConst(_, _, _, _, value, _) => expression(out, value),
+    .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DEnum(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DWitness(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
+    .DExtension(_, _, _, _, _, fs, _) => methods(out, fs),
+    .DInterface(_, _, _, _, _, _) => (),
+    .DConstraint(_, _, _, _, _, _, _) => ()
+  })
+}
+
 // Every occurrence contributes a dependency, even repeated imports in
 // distinct blocks. Extension imports introduce no module edge.
 pub fn collect_imports(file: ast.File) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out => collect_file_imports(out, file) }
+
+pub fn collect_script_imports(file: ast.File, stmts: List[ast.Stmt]) -> List[ast.ImportDecl] / {} =
   List[ast.ImportDecl].build { out =>
-    file.f_imports.for_each(imp => add_import(out, imp))
-    file.f_decls.for_each(decl => match decl {
-      .DFn(f) => expression(out, f.fn_body),
-      .DExtern(_, _, _) => (),
-      .DConst(_, _, _, _, value, _) => expression(out, value),
-      .DRecord(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DClass(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DEnum(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DWitness(_, _, _, _, _, _, _, fs, _) => methods(out, fs),
-      .DExtension(_, _, _, _, _, fs, _) => methods(out, fs),
-      .DInterface(_, _, _, _, _, _) => (),
-      .DConstraint(_, _, _, _, _, _, _) => ()
-    })
+    collect_file_imports(out, file)
+    statements(out, stmts)
   }
+
+pub fn collect_unit_imports(mu: ModUnit) -> List[ast.ImportDecl] / {} = match mu.mu_script {
+  .None => collect_imports(mu.mu_ast),
+  .Some(si) => collect_script_imports(mu.mu_ast, si.si_stmts)
+}
 
 record Package(id: PkgId, root: String, src: String, info: manifest.Manifest,
                children: Map[String, PkgId])
@@ -237,18 +280,18 @@ fn check_cycle(active: scoped mut List[(String, String)], key: String,
 
 fn dependency_file(cwd: String, root: String, pkg_key: String, std_dir: Option[String],
                    resolved: Option[rg.ResolvedGraph], include_dev: Bool,
-                   orig_key: Option[String], is_integration: Bool,
+                   orig_key: Option[String], use_orig_key: Bool,
                    name: String, dep: manifest.Dependency) -> Result[(String, Option[(String, String)]), diag.Diag] / IO {
   let resolved_target: Option[rg.ResolvedPkg] = match resolved {
     .None => .None,
     .Some(g) => {
       let lookup_root = match orig_key {
-        .Some(ok) if is_integration => ok,
+        .Some(ok) if use_orig_key => ok,
         _ => pkg_key
       }
       match rg.find_by_root(g, paths.canonical, lookup_root) {
         .None => .None,
-        .Some(parent_rp) => rg.find_dep(g, include_dev || is_integration, parent_rp.rp_id, name)
+        .Some(parent_rp) => rg.find_dep(g, include_dev, parent_rp.rp_id, name)
       }
     }
   }
@@ -272,7 +315,7 @@ fn dependency_file(cwd: String, root: String, pkg_key: String, std_dir: Option[S
 // including dependencies which no source file happens to import.
 fn visit_package(cwd: String, file: String, std_dir: Option[String],
                  resolved: Option[rg.ResolvedGraph],
-                 allow_dev_key: Option[String], orig_key: Option[String], is_integration: Bool,
+                 allow_dev_key: Option[String], orig_key: Option[String], synth_root_key: Option[String],
                  override_root: Option[(PkgId, String, manifest.Manifest)],
                  expected_lock: Option[(String, String)], dep_alias: String, dep_at: Option[diag.Span],
                  packages: scoped mut Map[String, Package],
@@ -333,7 +376,10 @@ fn visit_package(cwd: String, file: String, std_dir: Option[String],
     .Some(ak) => ak == key,
     .None => false
   }
-  let is_this_integ = is_integration && match allow_dev_key { .Some(ak) => ak == key, .None => false }
+  let use_orig_key = match synth_root_key {
+    .Some(sk) => sk == key,
+    .None => false
+  }
   let deps = info.deps.entries()
   let mut failure: Option[diag.Diag] = .None
   let children = Map[String, PkgId].build { out =>
@@ -341,10 +387,10 @@ fn visit_package(cwd: String, file: String, std_dir: Option[String],
     while i < deps.len {
       let (alias, dep) = deps[i]
       if !dep.dev || include_dev {
-        match dependency_file(cwd, root, key, std_dir, resolved, include_dev, orig_key, is_this_integ, alias, dep) {
+        match dependency_file(cwd, root, key, std_dir, resolved, include_dev, orig_key, use_orig_key, alias, dep) {
           .Err(d) => { failure = .Some(d); break },
           .Ok((child, lock_exp)) => match visit_package(
-            cwd, child, std_dir, resolved, allow_dev_key, orig_key, is_integration,
+            cwd, child, std_dir, resolved, allow_dev_key, orig_key, synth_root_key,
             .None, lock_exp, alias, .Some(dep.at), packages, identities, active
           ) {
             .Err(d) => { failure = .Some(d); break },
@@ -399,7 +445,13 @@ fn validate_headers(file: ast.File, id: ModId, alt_pkg_name: Option[String]) -> 
 
 fn imported_id(catalog: Catalog, pkg: Package, imp: ast.ImportDecl) -> Result[ModId, diag.Diag] / {} =
   match imp.imp_kind {
-    .ImpModule(parts, _) => .Ok(ModId(pkg.id, parts)),
+    .ImpModule(parts, _) => {
+      if parts.len > 0 && parts[0] == "std" && pkg.children.contains("std") && pkg.id.pk_name != "std" {
+        return .Err(diag.Diag("E_IMPORT",
+          "local module path '${parts.join(".")}' shadows reserved builtin package 'std'", []))
+      }
+      .Ok(ModId(pkg.id, parts))
+    },
     .ImpPackage(name, version, parts, _) => {
       let child = match pkg.children.get(name) {
         .Some(target) => target,
@@ -454,7 +506,9 @@ record ParsedMod(
   pm_imports: List[ast.ImportDecl],
   pm_is_macro: Bool,
   pm_tokens: List[lexer.Token],
-  pm_locals: List[macros.MacroDef]
+  pm_locals: List[macros.MacroDef],
+  pm_script: Option[ScriptInfo],
+  pm_script_collected: Option[script_macros.ScriptCollected]
 )
 
 record MacroCtx(
@@ -616,33 +670,137 @@ fn req_cache_key(id: ModId, disp_ov: Option[String], disk_ov: Option[String]) ->
 }
 
 fn read_module_raw(catalog: Catalog, id: ModId, display_override: Option[String],
-                   disk_override: Option[String]) -> Result[(String, Bytes), diag.Diag] / IO {
+                   disk_override: Option[String]) -> Result[(String, paths.SourceKind, Bytes), diag.Diag] / IO {
   let pkg = lookup(catalog.packages, id.md_pkg)
-  let file = match display_override {
+  match disk_override {
+    .Some(df) => {
+      let (stem, kind) = match paths.strip_source_ext(df) {
+        .Some(pair) => pair,
+        .None => return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg source file: ${df}", []))
+      }
+      let sibling_kind: paths.SourceKind = match kind {
+        .KindKeel => .KindSkeg,
+        .KindSkeg => .KindKeel
+      }
+      let sibling_disk = stem.concat(paths.source_ext(sibling_kind))
+      let phys_df = paths.resolve(pkg.root, df)
+      let phys_sibling = paths.resolve(pkg.root, sibling_disk)
+      let canon_disk = paths.canonical(phys_df)
+      let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
+      let canon_sibling = paths.canonical(phys_sibling)
+      let ov_sibling_key = if catalog.win { paths.lower(canon_sibling) } else { canon_sibling }
+      let ov_self = catalog.overlays.get(ov_key)
+      let has_self = match ov_self { .Some(_) => true, .None => is_regular_file(phys_df) }
+      let has_sibling = match catalog.overlays.get(ov_sibling_key) { .Some(_) => true, .None => is_regular_file(phys_sibling) }
+      if has_self && has_sibling {
+        let keel_path = match kind { .KindKeel => df, .KindSkeg => sibling_disk }
+        let skeg_path = match kind { .KindKeel => sibling_disk, .KindSkeg => df }
+        return .Err(diag.Diag("E_DUPLICATE",
+          "ambiguous module identity: both '${keel_path}' and '${skeg_path}' map to the same module", []))
+      }
+      let file = match display_override {
+        .Some(f) => f,
+        .None => paths.display_with_kind(pkg.root, pkg.info.src_dir, id.md_path, kind, catalog.win)
+      }
+      let raw = match ov_self {
+        .Some(text_ov) => text_ov.bytes(),
+        .None => match io.read_file_bytes(df) {
+          .Ok(b) => b,
+          .Err(_) => return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
+        }
+      }
+      return .Ok((file, kind, raw))
+    },
+    .None => ()
+  }
+  let rel_stem = id.md_path.join("/")
+  let keel_disk = path.join(pkg.src, rel_stem.concat(".keel"))
+  let skeg_disk = path.join(pkg.src, rel_stem.concat(".skeg"))
+  let canon_keel = paths.canonical(paths.resolve(pkg.root, keel_disk))
+  let canon_skeg = paths.canonical(paths.resolve(pkg.root, skeg_disk))
+  let ov_keel_key = if catalog.win { paths.lower(canon_keel) } else { canon_keel }
+  let ov_skeg_key = if catalog.win { paths.lower(canon_skeg) } else { canon_skeg }
+  let ov_keel = catalog.overlays.get(ov_keel_key)
+  let ov_skeg = catalog.overlays.get(ov_skeg_key)
+  match ov_keel {
+    .Some(text_ov) => {
+      match ov_skeg {
+        .Some(_) => return .Err(diag.Diag("E_DUPLICATE",
+          "ambiguous module identity: both '${keel_disk}' and '${skeg_disk}' map to the same module", [])),
+        .None => ()
+      }
+      if is_regular_file(skeg_disk) {
+        return .Err(diag.Diag("E_DUPLICATE",
+          "ambiguous module identity: both '${keel_disk}' and '${skeg_disk}' map to the same module", []))
+      }
+      let file = match display_override {
+        .Some(f) => f,
+        .None => paths.display_with_kind(pkg.root, pkg.info.src_dir, id.md_path, .KindKeel, catalog.win)
+      }
+      return .Ok((file, .KindKeel, text_ov.bytes()))
+    },
+    .None => ()
+  }
+  match ov_skeg {
+    .Some(text_ov) => {
+      if is_regular_file(keel_disk) {
+        return .Err(diag.Diag("E_DUPLICATE",
+          "ambiguous module identity: both '${keel_disk}' and '${skeg_disk}' map to the same module", []))
+      }
+      let file = match display_override {
+        .Some(f) => f,
+        .None => paths.display_with_kind(pkg.root, pkg.info.src_dir, id.md_path, .KindSkeg, catalog.win)
+      }
+      return .Ok((file, .KindSkeg, text_ov.bytes()))
+    },
+    .None => ()
+  }
+  let fallback = match display_override {
     .Some(f) => f,
     .None => paths.display(pkg.root, pkg.info.src_dir, id.md_path, catalog.win)
   }
-  let disk_file = match disk_override {
-    .Some(df) => df,
-    .None => path.join(pkg.src, id.md_path.join("/").concat(".keel"))
+  let (_, kind, raw) = paths.read_module_selected(pkg.src, id.md_path, fallback, catalog.win)?
+  let file = match display_override {
+    .Some(f) => f,
+    .None => paths.display_with_kind(pkg.root, pkg.info.src_dir, id.md_path, kind, catalog.win)
   }
-  let canon_disk = paths.canonical(paths.resolve(pkg.root, disk_file))
-  let ov_key = if catalog.win { paths.lower(canon_disk) } else { canon_disk }
-  let raw = match catalog.overlays.get(ov_key) {
-    .Some(text_ov) => text_ov.bytes(),
-    .None => match disk_override {
-      .Some(df) => match io.read_file_bytes(df) {
-        .Ok(b) => b,
-        .Err(_) => return .Err(diag.Diag("E_NO_ENTRY", "missing module ${file}", []))
-      },
-      .None => paths.read_module(pkg.src, id.md_path, file, catalog.win)?
-    }
-  }
-  .Ok((file, raw))
+  .Ok((file, kind, raw))
 }
 
-fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv,
+fn collect_script_collected_imports(sc: script_macros.ScriptCollected) -> List[ast.ImportDecl] / {} =
+  List[ast.ImportDecl].build { out =>
+    sc.sc_header.sh_imports.for_each(imp => add_import(out, imp))
+    sc.sc_items.for_each(it => match it.si_kind {
+      .ItemDecl => scan_imports_from_tokens(it.si_tokens).for_each(imp => add_import(out, imp)),
+      _ => unit
+    })
+    sc.sc_items.for_each(it => match it.si_kind {
+      .ItemStmt => scan_imports_from_tokens(it.si_tokens).for_each(imp => add_import(out, imp)),
+      _ => unit
+    })
+  }
+
+fn parse_raw_entry(file: String, raw: Bytes, kind: paths.SourceKind, env: attrs.CfgEnv,
                    pkg_key: String, pkg_name: String) -> Result[ParsedMod, diag.Diag] / {} {
+  match kind {
+    .KindSkeg => {
+      let toks = lexer.lex_script_bytes(file, raw)?
+      let source = match raw.to_string() {
+        .Ok(text) => text,
+        .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
+      }
+      if !script.has_script_macro_syntax(toks) {
+        let su = script.parse_script_tokens(toks, env, pkg_key, pkg_name)?
+        let imps = collect_script_imports(su.su_file, su.su_stmts)
+        return .Ok(ParsedMod(file, source, su.su_file, imps, false, [], [], .Some(script_info_of(su)), .None))
+      }
+      let sc = script_macros.collect_script_macros(toks, env, 0, pkg_key, pkg_name)?
+      let imps = collect_script_collected_imports(sc)
+      let empty_ast = ast.File(.None, .None, [], [])
+      return .Ok(ParsedMod(file, source, empty_ast, imps, true, toks, sc.sc_locals, .None, .Some(sc)))
+    },
+    .KindKeel => ()
+  }
   let toks = lexer.lex_bytes(file, raw)?
   if !macros.has_macro_syntax(toks) {
     let tree = parser.parse_expanded_tokens_with_cfg(toks, env, false)?
@@ -651,7 +809,7 @@ fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv,
       .Err(msg) => return .Err(diag.Diag("E_LEX", msg, [("source", diag.Span(file, 0, raw.len, 1, 1))]))
     }
     let imps = collect_imports(tree)
-    return .Ok(ParsedMod(file, source, tree, imps, false, [], []))
+    return .Ok(ParsedMod(file, source, tree, imps, false, [], [], .None, .None))
   }
   let (locals, stripped) = macros.collect_module_macros(toks, env, 0, pkg_key, pkg_name)?
   let source = match raw.to_string() {
@@ -660,34 +818,35 @@ fn parse_raw_entry(file: String, raw: Bytes, env: attrs.CfgEnv,
   }
   let imps = scan_imports_from_tokens(stripped)
   let empty_ast = ast.File(.None, .None, [], [])
-  .Ok(ParsedMod(file, source, empty_ast, imps, true, stripped, locals))
+  .Ok(ParsedMod(file, source, empty_ast, imps, true, stripped, locals, .None, .None))
 }
 
 fn pkg_macro_key(pkg: PkgId) -> String / {} = "${pkg.pk_name}@${pkg.pk_version}@${pkg.pk_root}"
 
-fn parse_padded_slot(slot: Option[(String, Bytes, String, String)], env: attrs.CfgEnv) -> Option[Result[ParsedMod, diag.Diag]] / {} =
+fn parse_padded_slot(slot: Option[(String, Bytes, paths.SourceKind, String, String)], env: attrs.CfgEnv) -> Option[Result[ParsedMod, diag.Diag]] / {} =
   match slot {
-    .Some((file, raw, pk, pn)) => .Some(parse_raw_entry(file, raw, env, pk, pn)),
+    .Some((file, raw, kind, pk, pn)) => .Some(parse_raw_entry(file, raw, kind, env, pk, pn)),
     .None => .None
   }
 
 // Dispatch pure lexing + parsing + import collection across worker threads via par.map.
 // Native par.map parallelizes immediately at len >= 64; for 2 <= len < 64 with non-trivial
 // byte volume, pad to 64 lanes so a small item-0 module never suppresses multi-core fork.
-fn parse_frontier_batch(items: List[(String, Bytes, String, String)], total_bytes: Int,
+fn parse_frontier_batch(items: List[(String, Bytes, paths.SourceKind, String, String)], total_bytes: Int,
                         env: attrs.CfgEnv) -> List[Result[ParsedMod, diag.Diag]] / {} {
   let n = items.len
+  let lanes = 64
   if n == 0 { return [] }
-  if n == 1 || (n < 64 && total_bytes < 4096) {
-    return items.map(item => parse_raw_entry(item.0, item.1, env, item.2, item.3))
+  if n == 1 || (n < lanes && total_bytes < 4096) {
+    return items.map(item => parse_raw_entry(item.0, item.1, item.2, env, item.3, item.4))
   }
-  if n >= 64 {
-    return par.map(items, item => parse_raw_entry(item.0, item.1, env, item.2, item.3))
+  if n >= lanes {
+    return par.map(items, item => parse_raw_entry(item.0, item.1, item.2, env, item.3, item.4))
   }
-  let padded = List[Option[(String, Bytes, String, String)]].build { out =>
+  let padded = List[Option[(String, Bytes, paths.SourceKind, String, String)]].build { out =>
     let mut i = 0
     while i < n { out.push(.Some(items[i])); i = i + 1 }
-    while i < 64 { out.push(.None); i = i + 1 }
+    while i < lanes { out.push(.None); i = i + 1 }
   }
   let mapped = par.map(padded, slot => parse_padded_slot(slot, env))
   List[Result[ParsedMod, diag.Diag]].build { out =>
@@ -714,27 +873,27 @@ fn prefetch_modules(catalog: Catalog, root_req: ModReq) -> Map[String, Result[Pa
       let mut frontier: List[ModReq] = [root_req]
       while frontier.len > 0 {
         let mut total_bytes = 0
-        let read_outcomes = List[(String, ModReq, Result[(String, Bytes), diag.Diag])].build { out =>
+        let read_outcomes = List[(String, ModReq, Result[(String, paths.SourceKind, Bytes), diag.Diag])].build { out =>
           let mut i = 0
           while i < frontier.len {
             let req = frontier[i]
             let ckey = req_cache_key(req.mr_id, req.mr_disp_ov, req.mr_disk_ov)
             let r = read_module_raw(catalog, req.mr_id, req.mr_disp_ov, req.mr_disk_ov)
             match r {
-              .Ok((_, raw)) => total_bytes = total_bytes + raw.len,
+              .Ok((_, _, raw)) => total_bytes = total_bytes + raw.len,
               .Err(_) => ()
             }
             out.push((ckey, req, r))
             i = i + 1
           }
         }
-        let parse_inputs = List[(String, Bytes, String, String)].build { out =>
+        let parse_inputs = List[(String, Bytes, paths.SourceKind, String, String)].build { out =>
           let mut i = 0
           while i < read_outcomes.len {
             match read_outcomes[i].2 {
-              .Ok(pair) => {
+              .Ok(triple) => {
                 let p = read_outcomes[i].1.mr_id.md_pkg
-                out.push((pair.0, pair.1, pkg_macro_key(p), p.pk_name))
+                out.push((triple.0, triple.2, triple.1, pkg_macro_key(p), p.pk_name))
               },
               .Err(_) => ()
             }
@@ -828,8 +987,8 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
   let pm = match parsed_cache.get(ckey) {
     .Some(res) => res?,
     .None => {
-      let (f, raw) = read_module_raw(catalog, id, display_override, disk_override)?
-      parse_raw_entry(f, raw, catalog.cfg_env, pkg_macro_key(id.md_pkg), id.md_pkg.pk_name)?
+      let (f, kind, raw) = read_module_raw(catalog, id, display_override, disk_override)?
+      parse_raw_entry(f, raw, kind, catalog.cfg_env, pkg_macro_key(id.md_pkg), id.md_pkg.pk_name)?
     }
   }
   if !pm.pm_is_macro { validate_headers(pm.pm_ast, id, alt_pkg_name)? }
@@ -915,6 +1074,7 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
       let need_env = pm.pm_is_macro || pm.pm_locals.len > 0 || mm_ns.len > 0 || mm_pub_ns.len > 0 || mm_private.len > 0 || dep_digests.len > 0
       let mut macro_digest = ""
       let mut final_ast = pm.pm_ast
+      let mut final_script = pm.pm_script
       if need_env {
         let env_id = mctx.next_env_id
         mctx.next_env_id = env_id + 1
@@ -924,17 +1084,29 @@ fn visit(catalog: Catalog, parsed_cache: Map[String, Result[ParsedMod, diag.Diag
         let mod_mm = macros.ModuleMacros(env_id, pkg_macro_key(id.md_pkg), stamped_locals, mm_ns, mm_pub_ns, mm_private, macro_digest)
         push_mod_macros(mctx, index, mod_mm)
         if pm.pm_is_macro {
-          let expanded = macros.expand_with_envs(mctx.envs, env_id, pm.pm_tokens)?
-          final_ast = parser.parse_expanded_tokens_with_cfg(expanded, catalog.cfg_env, true)?
+          match pm.pm_script_collected {
+            .Some(sc) => {
+              let su = script.parse_script_collected_with_envs(sc, mctx.envs, env_id, catalog.cfg_env)?
+              final_ast = su.su_file
+              final_script = .Some(script_info_of(su))
+            },
+            .None => {
+              let expanded = macros.expand_with_envs(mctx.envs, env_id, pm.pm_tokens)?
+              final_ast = parser.parse_expanded_tokens_with_cfg(expanded, catalog.cfg_env, true)?
+            }
+          }
           validate_headers(final_ast, id, alt_pkg_name)?
-          let final_imps = collect_imports(final_ast)
+          let final_imps = match final_script {
+            .Some(si) => collect_script_imports(final_ast, si.si_stmts),
+            .None => collect_imports(final_ast)
+          }
           if final_imps.len != edges.len {
             let at = if final_imps.len > 0 { final_imps[0].imp_at } else { diag.no_span() }
             return .Err(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", at)]))
           }
         }
       }
-      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, final_ast, edges, macro_digest)))
+      ignore(done.insert(index, ModUnit(id, pm.pm_file, pm.pm_source, final_ast, edges, macro_digest, final_script)))
       .Ok(unit)
     }
   }
@@ -955,10 +1127,10 @@ fn valid_ident_seg(s: String) -> Bool / {} {
 }
 
 fn split_mod_rel(rel: String) -> Result[List[String], diag.Diag] / {} {
-  let b = rel.bytes()
-  let stripped = if b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel" {
-    text.decode(b[0..<(b.len - 5)])
-  } else { rel }
+  let stripped = match paths.strip_source_ext(rel) {
+    .Some((s, _)) => s,
+    .None => rel
+  }
   let parts = text.split(stripped, 47)
   if parts.len == 0 { return .Err(diag.Diag("E_MODULE_PATH", "invalid module path ${rel}", [])) }
   let mut i = 0
@@ -971,10 +1143,8 @@ fn split_mod_rel(rel: String) -> Result[List[String], diag.Diag] / {} {
   .Ok(parts)
 }
 
-fn ends_with_keel(s: String) -> Bool / {} {
-  let b = s.bytes()
-  b.len >= 5 && b[(b.len - 5)..<b.len] == b".keel"
-}
+fn ends_with_source(s: String) -> Bool / {} =
+  paths.is_keel_path(s) || paths.is_skeg_path(s)
 
 fn ends_with_test_keel(s: String) -> Bool / {} {
   let b = s.bytes()
@@ -1092,10 +1262,11 @@ fn collect_native_links(root: PkgId, packages: Map[String, Package]) -> (List[St
   (libs, dirs)
 }
 
-fn load_project_internal(
+fn load_project_core(
   project_root: String, root_kind: RootKind, std_dir: Option[String],
   resolved: Option[rg.ResolvedGraph], allow_dev_deps: Bool,
-  root_file: Option[String], root_override: Option[(PkgId, String, manifest.Manifest)],
+  root_file: Option[String], entry_override: Option[(List[String], String, String)],
+  root_override: Option[(PkgId, String, manifest.Manifest)],
   orig_pkg_name: Option[String], orig_pkg_root_key: Option[String],
   overlays: Map[String, String], cfg_env_opt: Option[attrs.CfgEnv]
 ) -> Result[Graph, diag.Diag] / IO {
@@ -1107,13 +1278,20 @@ fn load_project_internal(
       .None => .Some(paths.canonical(paths.parent(file)))
     }
   } else { .None }
+  let synth_root_key: Option[String] = match orig_pkg_root_key {
+    .Some(_) => match root_override {
+      .Some((oid, _, _)) => .Some(oid.pk_root),
+      .None => .None
+    },
+    .None => .None
+  }
   let is_integ = match root_kind { .RootTestIntegration => true, _ => false }
   let mut result: Option[Result[PkgId, diag.Diag]] = .None
   let packages = Map[String, Package].build { out =>
     ignore(Map[(String, String), String].build { identities =>
       ignore(List[(String, String)].build { active =>
         result = .Some(visit_package(
-          cwd, file, std_dir, resolved, root_key_for_dev, orig_pkg_root_key, is_integ,
+          cwd, file, std_dir, resolved, root_key_for_dev, orig_pkg_root_key, synth_root_key,
           root_override, .None, "", .None, out, identities, active
         ))
       })
@@ -1125,33 +1303,36 @@ fn load_project_internal(
   }
   let pkg_root_rec = lookup(packages, root)
   let info = pkg_root_rec.info
-  let (parts, disp_ov, disk_ov): (List[String], Option[String], Option[String]) = match root_file {
-    .Some(rf) => {
-      let phys_file = paths.resolve(cwd, rf)
-      let phys_src = pkg_root_rec.src
-      let canon_file = paths.canonical(phys_file)
-      let canon_src = paths.canonical(phys_src)
-      let prefix = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
-      if !starts_with_prefix(canon_file, prefix) {
-        let msg = if is_integ { "file is outside tests directory" } else { "file is outside src_dir" }
-        return .Err(diag.Diag("E_MODULE_PATH", msg, []))
+  let (parts, disp_ov, disk_ov): (List[String], Option[String], Option[String]) = match entry_override {
+    .Some((ep, edisp, edisk)) => (ep, .Some(edisp), .Some(edisk)),
+    .None => match root_file {
+      .Some(rf) => {
+        let phys_file = paths.resolve(cwd, rf)
+        let phys_src = pkg_root_rec.src
+        let canon_file = paths.canonical(phys_file)
+        let canon_src = paths.canonical(phys_src)
+        let prefix = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
+        if !starts_with_prefix(canon_file, prefix) {
+          let msg = if is_integ { "file is outside tests directory" } else { "file is outside src_dir" }
+          return .Err(diag.Diag("E_MODULE_PATH", msg, []))
+        }
+        if !ends_with_source(canon_file) {
+          return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg module", []))
+        }
+        let pfb = phys_file.bytes()
+        let rel = text.decode(pfb[prefix.byte_len()..<pfb.len])
+        let mp = split_mod_rel(rel)?
+        (mp, .Some(rf), .Some(phys_file))
+      },
+      .None => {
+        let mp = match root_kind {
+          .RootEntry => info.entry,
+          .RootLib => info.lib,
+          .RootTestUnit => ["test_root"],
+          .RootTestIntegration => ["test_root"]
+        }
+        (mp, .None, .None)
       }
-      if !ends_with_keel(canon_file) {
-        return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel module", []))
-      }
-      let pfb = phys_file.bytes()
-      let rel = text.decode(pfb[prefix.byte_len()..<pfb.len])
-      let mp = split_mod_rel(rel)?
-      (mp, .Some(rf), .Some(phys_file))
-    },
-    .None => {
-      let mp = match root_kind {
-        .RootEntry => info.entry,
-        .RootLib => info.lib,
-        .RootTestUnit => ["test_root"],
-        .RootTestIntegration => ["test_root"]
-      }
-      (mp, .None, .None)
     }
   }
   let id = ModId(root, parts)
@@ -1166,7 +1347,7 @@ fn load_project_internal(
   }
   let catalog = Catalog(packages, io.platform().0 == "windows", overlays, effective_cfg)
   let mut status: Result[Unit, diag.Diag] = .Ok(unit)
-  let alt_name: Option[String] = if is_integ { orig_pkg_name } else { .None }
+  let alt_name: Option[String] = orig_pkg_name
   let parsed_cache = prefetch_modules(catalog, ModReq(id, disp_ov, disk_ov, alt_name))
   let modules = Map[String, ModUnit].build { done =>
     ignore(List[(String, String)].build { active =>
@@ -1179,6 +1360,19 @@ fn load_project_internal(
   let (link_libs, link_dirs) = collect_native_links(root, packages)
   .Ok(Graph(root, id, root_kind, modules.entries().map(pair => pair.1), link_libs, link_dirs))
 }
+
+fn load_project_internal(
+  project_root: String, root_kind: RootKind, std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph], allow_dev_deps: Bool,
+  root_file: Option[String], root_override: Option[(PkgId, String, manifest.Manifest)],
+  orig_pkg_name: Option[String], orig_pkg_root_key: Option[String],
+  overlays: Map[String, String], cfg_env_opt: Option[attrs.CfgEnv]
+) -> Result[Graph, diag.Diag] / IO =
+  load_project_core(
+    project_root, root_kind, std_dir, resolved, allow_dev_deps,
+    root_file, .None, root_override, orig_pkg_name, orig_pkg_root_key,
+    overlays, cfg_env_opt
+  )
 
 pub fn load_project(project_root: String, root_kind: RootKind,
                     std_dir: Option[String]) -> Result[Graph, diag.Diag] / IO =
@@ -1276,12 +1470,144 @@ pub fn load_closure_for_file_with_overlays(project_root: String, file: String, s
   let canon_tests = paths.canonical(paths.resolve(base_root, "tests"))
   let src_pfx = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
   let tests_pfx = if canon_tests.bytes()[canon_tests.byte_len() - 1] == 47 { canon_tests } else { canon_tests.concat("/") }
-  if starts_with_prefix(canon_file, tests_pfx) && ends_with_keel(canon_file) {
+  if starts_with_prefix(canon_file, tests_pfx) && ends_with_source(canon_file) {
     return load_test_integration_with_overlays(project_root, file, std_dir, resolved, overlays)
   }
   let is_unit = starts_with_prefix(canon_file, src_pfx) && ends_with_test_keel(path.basename(canon_file))
   let kind = if is_unit { RootKind.RootTestUnit } else { RootKind.RootLib }
   load_project_internal(manifest_path, kind, std_dir, resolved, is_unit, .Some(file), .None, .None, .None, overlays, .None)
+}
+
+fn script_entry_seg(phys_file: String) -> Result[String, diag.Diag] / {} {
+  match paths.strip_source_ext(path.basename(phys_file)) {
+    .Some((stem, _)) if stem != "" =>
+      .Ok(if valid_ident_seg(stem) { stem } else { sanitize_pkg_ident(stem) }),
+    _ => .Err(diag.Diag("E_MODULE_PATH", "invalid script file path: ${phys_file}", []))
+  }
+}
+
+fn synthetic_standalone_manifest(script_dir: String, entry_seg: String) -> (PkgId, String, manifest.Manifest) / IO {
+  let no_span = diag.Span("", 0, 0, 1, 1)
+  let deps = Map[String, manifest.Dependency].build { out =>
+    ignore(out.insert("std", manifest.Dependency(.Builtin("std"), no_span, false)))
+  }
+  let empty_dev = Map[String, manifest.Dependency].build { _ => () }
+  let synth_name = "__skeg_standalone_${sanitize_pkg_ident(entry_seg)}"
+  let synth_m = manifest.Manifest(
+    synth_name, "0.0.0", [entry_seg], [entry_seg],
+    true, false, ".", deps, empty_dev, [], []
+  )
+  let pid = PkgId(synth_name, "0.0.0", "${paths.canonical(script_dir)}::$skeg:${entry_seg}")
+  (pid, script_dir, synth_m)
+}
+
+fn synthetic_script_manifest(base_root: String, base: manifest.Manifest,
+                             script_dir: String, entry_seg: String) -> (PkgId, String, manifest.Manifest) / IO {
+  let no_span = diag.Span("", 0, 0, 1, 1)
+  let new_deps = Map[String, manifest.Dependency].build { out =>
+    base.deps.entries().for_each(pair => {
+      let (k, d) = pair
+      if !d.dev {
+        let new_src: manifest.Source = match d.source {
+          .Local(p) => manifest.Source.Local(paths.resolve(base_root, p)),
+          other => other
+        }
+        ignore(out.insert(k, manifest.Dependency(new_src, d.at, false)))
+      }
+    })
+    let self_alias = sanitize_pkg_ident(base.name)
+    if self_alias != "std" && !base.deps.contains(self_alias) {
+      ignore(out.insert(self_alias, manifest.Dependency(.Local(base_root), no_span, false)))
+    }
+  }
+  let synth_name = "${base.name}__skeg"
+  let empty_dev = Map[String, manifest.Dependency].build { _ => () }
+  let synth_m = manifest.Manifest(
+    synth_name, base.version, [entry_seg], [entry_seg],
+    true, false, ".", new_deps, empty_dev, [], []
+  )
+  let pid = PkgId(synth_name, base.version, "${paths.canonical(script_dir)}::$skeg:${entry_seg}")
+  (pid, script_dir, synth_m)
+}
+
+fn load_script_standalone(
+  phys_file: String,
+  script_path: String,
+  std_dir: Option[String],
+  cfg_env_opt: Option[attrs.CfgEnv]
+) -> Result[Graph, diag.Diag] / IO {
+  let win = io.platform().0 == "windows"
+  ignore(paths.check_explicit_source_collision(phys_file, win)?)
+  let script_dir = paths.parent(phys_file)
+  let entry_seg = script_entry_seg(phys_file)?
+  let synth = synthetic_standalone_manifest(script_dir, entry_seg)
+  load_project_core(
+    script_dir, .RootEntry, std_dir, .None, false,
+    .None, .Some(([entry_seg], script_path, phys_file)),
+    .Some(synth), .None, .None,
+    Map[String, String].build { _ => unit }, cfg_env_opt
+  )
+}
+
+pub fn load_script_with_project(
+  manifest_path: String,
+  script_path: String,
+  std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph],
+  cfg_env_opt: Option[attrs.CfgEnv]
+) -> Result[Graph, diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  let phys_file = paths.resolve(cwd, script_path)
+  if !paths.is_skeg_path(phys_file) && !paths.is_keel_path(phys_file) {
+    return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg source file: ${script_path}", []))
+  }
+  let resolved_manifest = paths.manifest_file(paths.resolve(cwd, manifest_path), false)
+  let raw = match io.read_file(resolved_manifest) {
+    .Ok(s) => s,
+    .Err(_) => return .Err(diag.Diag("E_MANIFEST", "missing manifest ${resolved_manifest}", []))
+  }
+  let base_m = manifest.parse(resolved_manifest, raw)?
+  let base_root = paths.parent(resolved_manifest)
+  let win = io.platform().0 == "windows"
+  ignore(paths.check_explicit_source_collision(phys_file, win)?)
+  let canon_file = paths.canonical(phys_file)
+  let canon_src = paths.canonical(paths.resolve(base_root, base_m.src_dir))
+  let src_pfx = if canon_src.bytes()[canon_src.byte_len() - 1] == 47 { canon_src } else { canon_src.concat("/") }
+  if starts_with_prefix(canon_file, src_pfx) {
+    return load_project_internal(
+      resolved_manifest, .RootEntry, std_dir, resolved, false,
+      .Some(script_path), .None, .None, .None,
+      Map[String, String].build { _ => unit }, cfg_env_opt
+    )
+  }
+  let script_dir = paths.parent(phys_file)
+  let entry_seg = script_entry_seg(phys_file)?
+  let synth = synthetic_script_manifest(base_root, base_m, script_dir, entry_seg)
+  load_project_core(
+    resolved_manifest, .RootEntry, std_dir, resolved, false,
+    .None, .Some(([entry_seg], script_path, phys_file)),
+    .Some(synth), .Some(base_m.name), .Some(paths.canonical(base_root)),
+    Map[String, String].build { _ => unit }, cfg_env_opt
+  )
+}
+
+pub fn load_script(
+  script_path: String,
+  std_dir: Option[String],
+  resolved: Option[rg.ResolvedGraph],
+  cfg_env_opt: Option[attrs.CfgEnv]
+) -> Result[Graph, diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  let phys_file = paths.resolve(cwd, script_path)
+  if !paths.is_skeg_path(phys_file) && !paths.is_keel_path(phys_file) {
+    return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg source file: ${script_path}", []))
+  }
+  match discover_workspace(paths.parent(phys_file))? {
+    .Some(manifest_path) =>
+      load_script_with_project(manifest_path, script_path, std_dir, resolved, cfg_env_opt),
+    .None =>
+      load_script_standalone(phys_file, script_path, std_dir, cfg_env_opt)
+  }
 }
 
 fn build_batch_test_overlay(
@@ -1291,8 +1617,10 @@ fn build_batch_test_overlay(
   let win = io.platform().0 == "windows"
   let canon_base = paths.canonical(base_dir)
   let root_disk = paths.canonical(paths.resolve(base_dir, "test_root.keel"))
-  if match io.metadata(root_disk) { .Ok(_) => true, .Err(_) => false } {
-    return .Err(diag.Diag("E_MODULE_PATH", "cannot synthesize batch test root: test_root.keel already exists", []))
+  let root_skeg = paths.canonical(paths.resolve(base_dir, "test_root.skeg"))
+  if match io.metadata(root_disk) { .Ok(_) => true, .Err(_) => false } ||
+     match io.metadata(root_skeg) { .Ok(_) => true, .Err(_) => false } {
+    return .Err(diag.Diag("E_MODULE_PATH", "cannot synthesize batch test root: test_root.keel or test_root.skeg already exists", []))
   }
   let prefix = if canon_base.bytes()[canon_base.byte_len() - 1] == 47 { canon_base } else { canon_base.concat("/") }
   let imports = MutList[String].new()
@@ -1306,8 +1634,8 @@ fn build_batch_test_overlay(
       let msg = if is_integ { "file is outside tests directory" } else { "file is outside src_dir" }
       return .Err(diag.Diag("E_MODULE_PATH", msg, []))
     }
-    if !ends_with_keel(canon_file) {
-      return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel module", []))
+    if !ends_with_source(canon_file) {
+      return .Err(diag.Diag("E_MODULE_PATH", "file is not a Keel or Skeg module", []))
     }
     let pfb = phys_file.bytes()
     let rel = text.decode(pfb[prefix.byte_len()..<pfb.len])

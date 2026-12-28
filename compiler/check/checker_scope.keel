@@ -97,6 +97,216 @@ pub fn function_body(ctx: x.Ctx, local: Bool, fs: t.FnSig, body: ast.Expr) -> Re
   .Ok(result)
 }
 
+fn is_async_scope_call(ctx: x.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .ECall(callee, _, _) => match callee.node {
+    .EField(recv, name) if name == "scope" => match recv.node {
+      .EVar(owner) => owner == "async" && x.unshadowed_at(ctx, owner, recv.at),
+      _ => false
+    },
+    _ => false
+  },
+  _ => false
+}
+
+fn replace_ctor_tail_with_unit(e: ast.Expr) -> Option[ast.Expr] / {} = match e.node {
+  .EVariant(_, tag, _) if tag == "Ok" || tag == "Err" => .Some(ast.Expr(.ELit(.LUnit), e.at)),
+  .EUnsafe(inner) => match replace_ctor_tail_with_unit(inner) {
+    .Some(u) => .Some(ast.Expr(.EUnsafe(u), e.at)),
+    .None => .None
+  },
+  .EBlock(stmts) if stmts.len > 0 => match stmts[stmts.len - 1] {
+    .SExpr(last) => match replace_ctor_tail_with_unit(last) {
+      .Some(u) => {
+        let next = List[ast.Stmt].build { out =>
+          let mut i = 0
+          while i < stmts.len - 1 { out.push(stmts[i]); i = i + 1 }
+          out.push(.SExpr(u))
+        }
+        .Some(ast.Expr(.EBlock(next), e.at))
+      },
+      .None => .None
+    },
+    _ => .None
+  },
+  _ => .None
+}
+
+fn is_result_arm_hint(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty) -> Bool / Mut {
+  if is_await_async_scope(ctx, e) { return false }
+  let iso_saw: Option[x.Cell[Bool]] = match ctx.saw {
+    .None => .None, .Some(_) => .Some(x.Cell(false))
+  }
+  let disc = x.isolated(ctx).copy(discovery = true, last = false, script_tail_wrap = .None,
+    saw = iso_saw, eff = x.Cell(t.EffRow([])), defers = x.Cell[List[diag.Span]]([]))
+  match replace_ctor_tail_with_unit(e) {
+    .Some(probe) => return match x.value(disc, probe, .None) {
+      .Ok(ty) => ty != t.Ty.TNever,
+      .Err(_) => false
+    },
+    .None => unit
+  }
+  match x.value(disc, e, .None) {
+    .Ok(ty) => ty != t.Ty.TNever && t.ty_fits(ty, entry_ret),
+    .Err(_) => false
+  }
+}
+
+fn is_await_async_scope(ctx: x.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .EAwait(inner) => is_async_scope_call(ctx, inner),
+  .EBlock(stmts) if stmts.len > 0 => match stmts[stmts.len - 1] {
+    .SExpr(last) => is_await_async_scope(ctx, last),
+    _ => false
+  },
+  .EUnsafe(inner) => is_await_async_scope(ctx, inner),
+  _ => false
+}
+
+fn check_script_tail_expr(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty,
+                          wrap: x.Cell[Bool]) -> Result[t.Ty, diag.Diag] / Mut {
+  let clean = ctx.copy(script_tail_wrap = .None)
+  match e.node {
+    .EBlock(inner_stmts) => {
+      let ty = block(clean.copy(script_tail_wrap = .Some(wrap)), inner_stmts, .Some(entry_ret), .None)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EUnsafe(inner) => {
+      let ty = check_script_tail_expr(clean.copy(in_unsafe = true), inner, entry_ret, wrap)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EAwait(inner) => {
+      match clean.sync {
+        .Some((why, sp)) => return .Err(diag.Diag("E_SCOPED_ASYNC",
+          "'await' is forbidden inside synchronous ${why} scope", [("await", e.at), (why, sp)])),
+        .None => unit
+      }
+      let saw = x.Cell(false)
+      let ty = check_script_tail_expr(clean.copy(saw = .Some(saw)), inner, entry_ret, wrap)?
+      if clean.last && !saw.value {
+        return .Err(x.error("E_REDUNDANT_AWAIT",
+          "'await' applied to an expression with no concrete Async effect", "await", e.at))
+      }
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EIf(cond, yes, no) => {
+      let c_div = x.value(clean, cond, .Some(.TBool))? == t.Ty.TNever
+      let start = clean.epoch.value
+      let base_left = if c_div { iso_unreachable(clean) } else { clean }
+      let left = base_left.copy(epoch = x.Cell(start))
+      let ty = match no {
+        .None => {
+          let l = x.value(left, yes, .Some(.TUnit))?
+          if !c_div && l != t.Ty.TNever { clean.epoch.value = left.epoch.value }
+          if !c_div { wrap.value = true }
+          if c_div { t.Ty.TNever } else { t.Ty.TUnit }
+        },
+        .Some(other) => {
+          let swap_hint = !c_div && is_await_async_scope(clean, yes) && is_result_arm_hint(clean, other, entry_ret)
+          let l = if c_div {
+            x.value(left, yes, .None)?
+          } else if swap_hint {
+            x.value(left, yes, .Some(entry_ret))?
+          } else {
+            check_script_tail_expr(left, yes, entry_ret, x.Cell(false))?
+          }
+          let base_right = if c_div { iso_unreachable(clean) } else { clean }
+          let right = base_right.copy(epoch = x.Cell(start))
+          let r = if c_div {
+            x.value(right, other, .None)?
+          } else if l == t.Ty.TUnit {
+            x.value(right, other, .Some(.TUnit))?
+          } else if l != t.Ty.TNever {
+            x.value(right, other, .Some(entry_ret))?
+          } else {
+            check_script_tail_expr(right, other, entry_ret, x.Cell(false))?
+          }
+          if !c_div {
+            if l != t.Ty.TNever { clean.epoch.value = left.epoch.value }
+            if r != t.Ty.TNever && right.epoch.value > clean.epoch.value { clean.epoch.value = right.epoch.value }
+          }
+          let joined = match t.join_ty(l, r) {
+            .Some(j) => j,
+            .None => return .Err(x.error("E_TYPE",
+              "incompatible if branch types: ${t.show_ty(l)} vs ${t.show_ty(r)}", "if", e.at))
+          }
+          if !c_div && joined == t.Ty.TUnit { wrap.value = true }
+          if c_div { t.Ty.TNever } else { joined }
+        }
+      }
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    .EMatch(scrut, arms) => {
+      let ty = check_match_inner(clean, .None, .Some((entry_ret, wrap)), e.at, scrut, arms)?
+      if t.has_any(ty) { x.mark_erased_any(clean, e.at)? }
+      x.note(clean, e, .PVal(ty))
+      .Ok(ty)
+    },
+    _ => {
+      let hint: Option[t.Ty] = if is_async_scope_call(clean, e) { .None } else { .Some(entry_ret) }
+      let ty = c.expect_val(e.at, x.expr(clean, e, hint)?)?
+      if ty == t.Ty.TUnit {
+        wrap.value = true
+        return .Ok(.TUnit)
+      }
+      if t.ty_fits(ty, entry_ret) { return .Ok(ty) }
+      .Err(x.error("E_TYPE",
+        "script top-level tail expression must have type Unit or ${t.show_ty(entry_ret)}, got ${t.show_ty(ty)}",
+        "expr", e.at))
+    }
+  }
+}
+
+pub fn script_entry_body(ctx: x.Ctx, fs: t.FnSig, body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let entry_ret = t.Ty.TResult(.TUnit, .TString)
+  let mut env = ctx.env
+  let mut pi = 0
+  while pi < fs.fs_params.len {
+    match fs.fs_params[pi] {
+      .FPVal(n, pt, sp) => env = x.env_put(env, n, x.param(pt, 0, sp, 0)),
+      .FPUsing(n, req, sp) => env = x.env_put(env, n, x.Binding(.Witness(req), 0, sp))
+    }
+    pi = pi + 1
+  }
+  let eff = x.Cell(t.EffRow([]))
+  let wrap = x.Cell(false)
+  let sub = ctx.copy(bounds = x.empty[t.CapBound](), sig_keys = x.empty[Unit](), owners = [],
+    env = env, depth = 0, escape = [], scoped_bounds = [], in_unsafe = false,
+    in_loop = false, breaks = .None, track = .None, recovered = .None, sync = .None,
+    defers = x.Cell[List[diag.Span]]([]), saw = .None, epoch = x.Cell(0),
+    active = [], target = .Declared(entry_ret), eff = eff, in_ctfe = false,
+    script_entry_bindings = x.empty[diag.Span](), script_tail_wrap = .None)
+  if !ctx.discovery { cap.record_fn_wkeys(ctx.graph, ctx.current, fs) }
+  cap.validate_fn_sig(x.caps(sub), fs, n => x.infer(sub, n))?
+  ignore(check_script_tail_expr(sub, body, entry_ret, wrap)?)
+  let bkey = a.expr_key(body)
+  if wrap.value {
+    ignore(ctx.notes.script_unit_wrap.insert(bkey, unit))
+  } else {
+    ignore(ctx.notes.script_unit_wrap.remove(bkey))
+  }
+  let key = a.span_key(fs.fs_at)
+  ignore(ctx.notes.returns.insert(key, entry_ret))
+  let inferred = t.normalize_effs(eff.value.items)
+  ignore(ctx.notes.effects.insert(bkey, inferred))
+  match fs.fs_effs {
+    .Some(row) => {
+      if !t.eff_fits(inferred, row) {
+        return .Err(x.error("E_EFFECT",
+          "function '${fs.fs_name}' has body effects ${t.show_effs(inferred)} exceeding declared ${t.show_effs(row)}", "fn", fs.fs_at))
+      }
+    },
+    .None => unit
+  }
+  .Ok(entry_ret)
+}
+
 fn pattern(ctx: x.Ctx, ty: t.Ty, pat: ast.Pattern, mutable: Bool) -> Result[(Map[String, x.Binding], c.Coverage), diag.Diag] / Mut {
   let (raw, shape) = c.check_pattern(ctx.cat, name => x.unshadowed(ctx, name),
     (name, nd, rec_flag, prefix, tag, at) => ns.pattern_prefix_matches(ctx.cat, ctx.qual, ctx.macro_envs, name, nd, rec_flag, prefix, tag, at),
@@ -124,7 +334,8 @@ pub fn iso_unreachable(ctx: x.Ctx) -> x.Ctx / {} {
 }
 
 record Arm(arm: ast.MatchArm, bindings: Map[String, x.Binding], shape: c.Coverage)
-pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+fn check_match_inner(ctx: x.Ctx, expected: Option[t.Ty],
+    tail_mode: Option[(t.Ty, x.Cell[Bool])], at: diag.Span,
     scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut {
   let ty = x.value(ctx, scrut, .None)?
   let checked = MutList[Arm].new()
@@ -152,6 +363,7 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
   let mut await_div_guard = false
   let arm_entries = MutList[Int].new()
   let arm_div = MutList[Bool].new()
+  let prepared = MutList[(Bool, Bool, x.Ctx)].new()
   let mut all = t.Ty.TNever
   let mut joined = t.Ty.TNever
   i = 0
@@ -221,8 +433,58 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
     else { ignore(ctx.notes.dead_nodes.remove(body_key)) }
     let branch_base = if guard_div && !covered { iso_unreachable(sub) } else { sub }
     let branch = branch_base.copy(epoch = x.Cell(sub.epoch.value))
+    prepared.push((covered, guard_div, branch))
+    i = i + 1
+  }
+  let mut any_res_arm = false
+  match tail_mode {
+    .Some((entry_ret, _)) => {
+      let mut any_scope_arm = false
+      let mut ri = 0
+      while ri < checked.len {
+        let (covered, guard_div, branch) = x.get(prepared.get(ri))
+        if !(covered || guard_div) {
+          let item_r = x.get(checked.get(ri))
+          if is_await_async_scope(branch, item_r.arm.arm_body) { any_scope_arm = true }
+        }
+        ri = ri + 1
+      }
+      if any_scope_arm {
+        ri = 0
+        while ri < checked.len {
+          let (covered, guard_div, branch) = x.get(prepared.get(ri))
+          if !(covered || guard_div) {
+            let item_r = x.get(checked.get(ri))
+            if is_result_arm_hint(branch, item_r.arm.arm_body, entry_ret) { any_res_arm = true }
+          }
+          ri = ri + 1
+        }
+      }
+    },
+    .None => unit
+  }
+  i = 0
+  while i < checked.len {
+    let item = x.get(checked.get(i))
+    let arm = item.arm
+    let (covered, guard_div, branch) = x.get(prepared.get(i))
     let arm_exp: Option[t.Ty] = if (covered || guard_div) && expected == Option.Some(t.Ty.TNever) { .None } else { expected }
-    let bt = x.value(branch, arm.arm_body, arm_exp)?
+    let bt = if covered || guard_div {
+      x.value(branch, arm.arm_body, arm_exp)?
+    } else {
+      match tail_mode {
+        .None => x.value(branch, arm.arm_body, arm_exp)?,
+        .Some((entry_ret, _)) => if joined == t.Ty.TUnit {
+          x.value(branch, arm.arm_body, .Some(.TUnit))?
+        } else if joined != t.Ty.TNever {
+          x.value(branch, arm.arm_body, .Some(entry_ret))?
+        } else if any_res_arm && is_await_async_scope(branch, arm.arm_body) {
+          x.value(branch, arm.arm_body, .Some(entry_ret))?
+        } else {
+          check_script_tail_expr(branch, arm.arm_body, entry_ret, x.Cell(false))?
+        }
+      }
+    }
     all = match t.join_ty(all, bt) {
       .Some(j) => j,
       .None => return .Err(x.error("E_TYPE", "incompatible match arm types: ${t.show_ty(all)} vs ${t.show_ty(bt)}", "arm", arm.arm_at))
@@ -387,8 +649,16 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
     }
   }
   ctx.epoch.value = post
+  match tail_mode {
+    .Some((_, wrap)) if joined == t.Ty.TUnit => wrap.value = true,
+    _ => unit
+  }
   .Ok(joined)
 }
+
+pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
+    scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut =
+  check_match_inner(ctx, expected, .None, at, scrut, arms)
 
 fn module_import(ctx: x.Ctx, imp: ast.ImportDecl) -> x.Ctx / {} {
   let mut i = 0
@@ -522,10 +792,12 @@ enum Step {
 }
 pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
     tail: Option[fn(x.Ctx, ast.Expr) -> Result[Unit, diag.Diag] / Mut]) -> Result[t.Ty, diag.Diag] / Mut {
+  let tail_wrap = ctx.script_tail_wrap
+  let clean_ctx = ctx.copy(script_tail_wrap = .None)
   let locals = MutMap[(String, Int, Int, Int, Int), Pending].new()
-  let outer = ctx.infer_result
-  let base = headers(ctx, stmts)?
-  let mut scope = base.copy(defers = x.Cell(ctx.defers.value),
+  let outer = clean_ctx.infer_result
+  let base = headers(clean_ctx, stmts)?
+  let mut scope = base.copy(defers = x.Cell(clean_ctx.defers.value),
     infer_result = fs => match locals.get(a.span_key(fs.fs_at)) {
       .Some(p) => force(p, fs), .None => outer(fs)
     })
@@ -582,9 +854,13 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
         let sub = if dead { iso_unreachable(here) } else { here }
         match tail {
           .Some(f) if last => { f(sub, e)?; t.Ty.TUnit },
-          _ => {
-            if last && dead { c.expect_val(e.at, x.expr(sub, e, expected)?)? }
-            else { x.value(sub, e, if last { expected } else { .None })? }
+          _ => match tail_wrap {
+            .Some(flag) if last && !dead =>
+              check_script_tail_expr(sub, e, x.fallback(expected, t.Ty.TResult(.TUnit, .TString)), flag)?,
+            _ => {
+              if last && dead { c.expect_val(e.at, x.expr(sub, e, expected)?)? }
+              else { x.value(sub, e, if last { expected } else { .None })? }
+            }
           }
         }
       },
@@ -612,6 +888,10 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
     }
     if !dead { previous = ty }
     i = i + 1
+  }
+  match tail_wrap {
+    .Some(flag) if previous == t.Ty.TUnit => flag.value = true,
+    _ => unit
   }
   .Ok(previous)
 }

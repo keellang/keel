@@ -1,0 +1,179 @@
+package keel_compiler version "1.4.0"
+module syntax.for_loop
+
+import module support.diag
+import module syntax.ast
+
+record State(source: String, line: Int, col: Int, next_id: Int)
+
+fn sp(st: scoped mut State) -> diag.Span / {} {
+  let id = st.next_id
+  st.next_id = id + 1
+  diag.Span(st.source, id, id, st.line, st.col)
+}
+
+fn ex(st: scoped mut State, node: ast.ExprNode) -> ast.Expr / {} =
+  ast.Expr(node, sp(st))
+
+fn var_ex(st: scoped mut State, name: String) -> ast.Expr / {} =
+  ex(st, .EVar(name))
+
+fn int_ex(st: scoped mut State, value: Int) -> ast.Expr / {} =
+  ex(st, .ELit(.LInt(value)))
+
+fn let_stmt(st: scoped mut State, mutable: Bool, name: String, init: ast.Expr) -> ast.Stmt / {} {
+  let pat = ast.Pattern(.PatVar(name), sp(st))
+  .SLet(mutable, pat, .None, init, sp(st))
+}
+
+fn let_pat_stmt(st: scoped mut State, pat: ast.Pattern, init: ast.Expr) -> ast.Stmt / {} =
+  .SLet(false, pat, .None, init, sp(st))
+
+fn assign_stmt(st: scoped mut State, name: String, value: ast.Expr) -> ast.Stmt / {} {
+  let lhs = var_ex(st, name)
+  let assign = ex(st, .EAssign(lhs, value))
+  .SExpr(assign)
+}
+
+fn incr_stmt(st: scoped mut State, name: String) -> ast.Stmt / {} {
+  let cur = var_ex(st, name)
+  let one = int_ex(st, 1)
+  let next = ex(st, .EBinary("+", cur, one))
+  assign_stmt(st, name, next)
+}
+
+fn block(st: scoped mut State, stmts: List[ast.Stmt]) -> ast.Expr / {} =
+  ex(st, .EBlock(stmts))
+
+fn refutable_error(pat: ast.Pattern) -> diag.Diag / {} =
+  diag.Diag("E_PARSE", "for loop pattern must be irrefutable (use '_', a variable, or a tuple pattern)", [("for", pat.pat_at)])
+
+fn body_block(body: ast.Expr) -> ast.Expr / {} = match body.node {
+  .EBlock(_) => body,
+  _ => ast.Expr(.EBlock([.SExpr(body)]), body.at)
+}
+
+fn lower_exclusive(st: scoped mut State, lo: ast.Expr, hi: ast.Expr,
+                   pat: ast.Pattern, body: ast.Expr, tag: String) -> ast.Expr / {} {
+  let i_name = "$for_lo_${tag}"
+  let end_name = "$for_end_${tag}"
+  let idx_name = "$for_idx_${tag}"
+  let cur_name = "$for_cur_${tag}"
+  let lo_bind = let_stmt(st, false, i_name, lo)
+  let end_bind = let_stmt(st, false, end_name, hi)
+  let idx_init = var_ex(st, i_name)
+  let idx_bind = let_stmt(st, true, idx_name, idx_init)
+  let idx_cond = var_ex(st, idx_name)
+  let end_cond = var_ex(st, end_name)
+  let cond = ex(st, .EBinary("<", idx_cond, end_cond))
+  let cur_init = var_ex(st, idx_name)
+  let cur_bind = let_stmt(st, false, cur_name, cur_init)
+  let inc = incr_stmt(st, idx_name)
+  let cur_value = var_ex(st, cur_name)
+  let pat_bind = let_pat_stmt(st, pat, cur_value)
+  let loop_body = block(st, [cur_bind, inc, pat_bind, .SExpr(body_block(body))])
+  let wh = ex(st, .EWhile(cond, loop_body))
+  block(st, [lo_bind, end_bind, idx_bind, .SExpr(wh)])
+}
+
+fn lower_inclusive(st: scoped mut State, lo: ast.Expr, hi: ast.Expr,
+                   pat: ast.Pattern, body: ast.Expr, tag: String) -> ast.Expr / {} {
+  let lo_name = "$for_lo_${tag}"
+  let end_name = "$for_end_${tag}"
+  let idx_name = "$for_idx_${tag}"
+  let go_name = "$for_go_${tag}"
+  let cur_name = "$for_cur_${tag}"
+  let lo_bind = let_stmt(st, false, lo_name, lo)
+  let end_bind = let_stmt(st, false, end_name, hi)
+  let lo_check = var_ex(st, lo_name)
+  let end_check = var_ex(st, end_name)
+  let outer_cond = ex(st, .EBinary("<=", lo_check, end_check))
+  let idx_init = var_ex(st, lo_name)
+  let idx_bind = let_stmt(st, true, idx_name, idx_init)
+  let go_init = ex(st, .ELit(.LBool(true)))
+  let go_bind = let_stmt(st, true, go_name, go_init)
+  let go_cond = var_ex(st, go_name)
+  let idx_cur = var_ex(st, idx_name)
+  let cur_bind = let_stmt(st, false, cur_name, idx_cur)
+  let cur_check = var_ex(st, cur_name)
+  let end_inner = var_ex(st, end_name)
+  let at_end = ex(st, .EBinary("==", cur_check, end_inner))
+  let false_ex = ex(st, .ELit(.LBool(false)))
+  let set_stop = assign_stmt(st, go_name, false_ex)
+  let inc = incr_stmt(st, idx_name)
+  let stop_block = block(st, [set_stop])
+  let inc_block = block(st, [inc])
+  let advance_if = ex(st, .EIf(at_end, stop_block, .Some(inc_block)))
+  let cur_value = var_ex(st, cur_name)
+  let pat_bind = let_pat_stmt(st, pat, cur_value)
+  let loop_body = block(st, [cur_bind, .SExpr(advance_if), pat_bind, .SExpr(body_block(body))])
+  let wh = ex(st, .EWhile(go_cond, loop_body))
+  let inner = block(st, [idx_bind, go_bind, .SExpr(wh)])
+  let outer_if = ex(st, .EIf(outer_cond, inner, .None))
+  block(st, [lo_bind, end_bind, .SExpr(outer_if)])
+}
+
+fn lower_iterable(st: scoped mut State, iter: ast.Expr, pat: ast.Pattern,
+                  body: ast.Expr, tag: String) -> ast.Expr / {} {
+  let src_name = "$for_src_${tag}"
+  let len_name = "$for_len_${tag}"
+  let idx_name = "$for_idx_${tag}"
+  let cur_name = "$for_cur_${tag}"
+  let src_bind = let_stmt(st, false, src_name, iter)
+  let len_src = var_ex(st, src_name)
+  let len_value = ex(st, .EField(len_src, "len"))
+  let len_bind = let_stmt(st, false, len_name, len_value)
+  let zero = int_ex(st, 0)
+  let idx_bind = let_stmt(st, true, idx_name, zero)
+  let idx_cond = var_ex(st, idx_name)
+  let len_cond = var_ex(st, len_name)
+  let cond = ex(st, .EBinary("<", idx_cond, len_cond))
+  let src_cur = var_ex(st, src_name)
+  let idx_cur = var_ex(st, idx_name)
+  let item = ex(st, .EIndex(src_cur, idx_cur))
+  let cur_bind = let_stmt(st, false, cur_name, item)
+  let inc = incr_stmt(st, idx_name)
+  let cur_value = var_ex(st, cur_name)
+  let pat_bind = let_pat_stmt(st, pat, cur_value)
+  let loop_body = block(st, [cur_bind, inc, pat_bind, .SExpr(body_block(body))])
+  let wh = ex(st, .EWhile(cond, loop_body))
+  block(st, [src_bind, len_bind, idx_bind, .SExpr(wh)])
+}
+
+pub fn is_irrefutable_pattern(pat: ast.Pattern) -> Bool / {} = match pat.pat_node {
+  .PatWild => true,
+  .PatVar(_) => true,
+  .PatTuple(items) => {
+    let mut i = 0
+    let mut all = true
+    while i < items.len {
+      if !is_irrefutable_pattern(items[i]) { all = false }
+      i = i + 1
+    }
+    all
+  },
+  .PatLit(_) => false,
+  .PatCtor(_, _, _) => false
+}
+
+pub fn desugar_for(pat: ast.Pattern, iter: ast.Expr, body: ast.Expr,
+                   outer: diag.Span) -> Result[ast.Expr, diag.Diag] / {} {
+  if !is_irrefutable_pattern(pat) { return .Err(refutable_error(pat)) }
+  let init = State("<for:${outer.source}:${outer.start}>", outer.line, outer.col, 0)
+  let tag = "${outer.start}"
+  let mut result: Option[ast.Expr] = .None
+  ignore(State.build(init) { st =>
+    let lowered = match iter.node {
+      .EBinary(op, lo, hi) if op == "..<" =>
+        lower_exclusive(st, lo, hi, pat, body, tag),
+      .EBinary(op, lo, hi) if op == ".." =>
+        lower_inclusive(st, lo, hi, pat, body, tag),
+      _ => lower_iterable(st, iter, pat, body, tag)
+    }
+    result = .Some(lowered)
+  })
+  match result {
+    .Some(e) => .Ok(e),
+    .None => panic("for_loop builder did not run")
+  }
+}

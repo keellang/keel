@@ -8,6 +8,7 @@ import module check.module_env_sig as sig
 import module check.module_env_types as views
 import module check.namespace as ns
 import module check.resolve
+import module check.script_infer
 import module check.sig_codec
 import module check.sig_fingerprint
 import module check.sig_types as s
@@ -18,12 +19,26 @@ import module support.ordered_map as order
 import module support.symbol
 import module syntax.ast
 import module syntax.macros
+import module syntax.script
+
+pub record AliasCheck(bounds: Map[String, t.CapBound], keys: Map[String, Unit], args: List[(t.Ty, diag.Span)])
+
+pub record SkegFinalizeInfo(
+  sf_pub_cat: t.Catalog,
+  sf_imported: t.Catalog,
+  sf_ext: sig.External,
+  sf_spans: Map[String, diag.Span],
+  sf_checks: List[AliasCheck],
+  sf_hidden: List[String],
+  sf_reexports: List[(String, s.PubSig)]
+)
 
 pub record ModuleCatalog(
   mc_catalog: t.Catalog, mc_qual_env: Map[String, ns.ImportedView],
   mc_macro_envs: Map[String, ns.MacroModInfo], mc_imported_erased: List[String],
   mc_macro_siblings: List[s.InternalSig],
-  mc_block_imports: List[(ast.ImportDecl, (String, ns.ImportedView))], mc_pub_sig: s.PubSig
+  mc_block_imports: List[(ast.ImportDecl, (String, ns.ImportedView))], mc_pub_sig: s.PubSig,
+  mc_skeg_finalize: Option[SkegFinalizeInfo]
 )
 
 pub fn mod_symbol(id: graph.ModId, local: String) -> String / {} =
@@ -120,7 +135,7 @@ pub fn import_alias(kind: ast.ImportKind) -> Option[String] / {} = match kind {
 
 pub fn resolve_dep_sigs[T, e: Effect](mu: graph.ModUnit,
     get_dep: fn(graph.ModId) -> T / e) -> Result[List[(graph.ModId, String, T)], diag.Diag] / e {
-  let imports = graph.collect_imports(mu.mu_ast)
+  let imports = graph.collect_unit_imports(mu)
   if imports.len != mu.mu_deps.len && imports.len > 0 {
     return .Err(error("E_IMPORT", "unresolved module or package import (requires a keel.toml workspace)",
                       "import", imports[0].imp_at))
@@ -222,8 +237,11 @@ fn same_order(items: List[Import], pubs: List[(String, s.PubSig)], root: String)
 // Dependency order is defined by the original AST. Desugaring a pipeline
 // may reorder its operands, including block imports with identical aliases.
 fn pair_imports(file: ast.File, deps: List[graph.ModId], pubs: List[(String, s.PubSig)],
-                root: String) -> Result[List[Paired], diag.Diag] / {} {
-  let imports = graph.collect_imports(file)
+                root: String) -> Result[List[Paired], diag.Diag] / {} =
+  pair_imports_list(graph.collect_imports(file), deps, pubs, root)
+
+fn pair_imports_list(imports: List[ast.ImportDecl], deps: List[graph.ModId], pubs: List[(String, s.PubSig)],
+                     root: String) -> Result[List[Paired], diag.Diag] / {} {
   let items = List[Import].build { out =>
     let mut i = 0
     while i < imports.len {
@@ -320,9 +338,12 @@ fn headers(aliases: Map[String, Unit], decls: List[ast.Decl]) -> Result[Map[Stri
   }))
 }
 
+enum LowerMode { ModeKeel, ModeSkegPre, ModeSkegFinal }
+
 record Scope(
   id: graph.ModId, public_only: Bool, headers: Map[String, Header],
-  qual: Map[String, ns.ImportedView], macro_envs: Map[String, ns.MacroModInfo], cat: t.Catalog
+  qual: Map[String, ns.ImportedView], macro_envs: Map[String, ns.MacroModInfo], cat: t.Catalog,
+  mode: LowerMode, inferred_params: Map[(String, Int, Int, Int, Int, Int), t.ParamTy]
 )
 
 fn local_keys(scope: Scope, kind: Kind, builtins: List[String]) -> Map[String, String] / {} =
@@ -385,7 +406,6 @@ fn resolve_name(scope: Scope, path: List[String], at: diag.Span, iface: Bool) ->
 }
 
 record RawConstraint(vis: ast.Vis, name: String, param: String, reqs: List[ast.Requirement], at: diag.Span)
-record AliasCheck(bounds: Map[String, t.CapBound], keys: Map[String, Unit], args: List[(t.Ty, diag.Span)])
 
 fn expand(scope: Scope, cds: Map[String, t.ConstraintDecl], path: List[String],
           subj: t.Ty, at: diag.Span) -> Result[Option[List[t.Req]], diag.Diag] / {} {
@@ -432,7 +452,9 @@ fn context(scope: Scope, decls: List[ast.Decl]) -> resolve.LowerCtx / {} {
       .Some(n) => check_arity(key, n, got, at),
       .None => .Ok(unit)
     }),
-    .Some((path, subj, at) => expand(scope, sig.empty[t.ConstraintDecl](), path, subj, at)))
+    .Some((path, subj, at) => expand(scope, sig.empty[t.ConstraintDecl](), path, subj, at)),
+    scope.mode != LowerMode.ModeKeel,
+    scope.inferred_params)
 }
 
 // The active path detects a back edge. The completed map shares the result
@@ -609,12 +631,30 @@ enum Local {
 }
 record Row(key: String, item: Local)
 
+fn fn_has_inferred_param(f: ast.FnDecl) -> Bool / {} {
+  let mut i = 0
+  while i < f.fn_sig.sig_params.len {
+    match f.fn_sig.sig_params[i] {
+      .PVal(_, .PTInferred(_), _) => return true,
+      _ => unit
+    }
+    i = i + 1
+  }
+  false
+}
+
 fn lower_decls(scope: Scope, ctx: resolve.LowerCtx, decls: List[ast.Decl],
                checks: scoped mut List[AliasCheck]) -> Result[List[Row], diag.Diag] / {} {
   let selected = List[ast.Decl].build { out =>
     decls.for_each(d => {
       let h = header(d)
-      if h.kind != Kind.Constraint && (!scope.public_only || h.vis == ast.Vis.Public) { out.push(d) }
+      let skip_inferred = scope.mode == LowerMode.ModeSkegPre && match d {
+        .DFn(f) => fn_has_inferred_param(f),
+        _ => false
+      }
+      if !skip_inferred && h.kind != Kind.Constraint && (!scope.public_only || h.vis == ast.Vis.Public) {
+        out.push(d)
+      }
     })
   }
   let public_only = scope.public_only
@@ -724,22 +764,32 @@ fn lower_catalog(scope: Scope, file: ast.File, checks: scoped mut List[AliasChec
     })
   }
   let priv = if scope.public_only { private_methods(scope.id, file.f_decls) } else { cat.cat_private_methods }
+  let fns_map = column(cat.cat_fns, rows, x => match x {
+    .Function(fs, body) => .Some((fs, body)),
+    .Extern(fs, _, at) => .Some((fs, ast.Expr(.ELit(.LUnit), at))),
+    _ => .None
+  })
+  let local_fns_map = if scope.mode == LowerMode.ModeSkegPre {
+    Map[String, String].build { out =>
+      local_keys(scope, .Function, ["trampoline"]).entries().for_each(p => {
+        if fns_map.contains(p.1) { ignore(out.insert(p.0, p.1)) }
+      })
+    }
+  } else {
+    local_keys(scope, .Function, ["trampoline"])
+  }
   .Ok(t.Catalog(file,
     column(cat.cat_nominals, rows, x => match x { .Nominal(nd) => .Some(nd), _ => .None }),
     column(cat.cat_ifaces, rows, x => match x { .Iface(id) => .Some(id), _ => .None }),
     column(cat.cat_witnesses, rows, x => match x { .Witness(wd) => .Some(wd), _ => .None }),
     column(cat.cat_extensions, rows, x => match x { .Extension(ed) => .Some(ed), _ => .None }),
     cons,
-    column(cat.cat_fns, rows, x => match x {
-      .Function(fs, body) => .Some((fs, body)),
-      .Extern(fs, _, at) => .Some((fs, ast.Expr(.ELit(.LUnit), at))),
-      _ => .None
-    }),
+    fns_map,
     column(cat.cat_consts, rows, x => match x { .Constant(ct) => .Some(ct), _ => .None }),
     [], local, noms, local_keys(scope, .Iface, ["Eq", "Hashable", "Show"]),
-    local_keys(scope, .Function, ["trampoline"]), local_keys(scope, .Constant, []),
+    local_fns_map, local_keys(scope, .Constant, []),
     local_keys(scope, .Witness, []), local_keys(scope, .Extension, []), local_keys(scope, .Constraint, []),
-    priv, roots, externs))
+    priv, roots, externs, .None))
 }
 
 fn lower(scope: Scope, file: ast.File) -> Result[(t.Catalog, List[AliasCheck]), diag.Diag] / {} {
@@ -888,6 +938,55 @@ fn collect_imported_erased(all_pubs: List[s.PubSig], all_siblings: List[s.Intern
   match err { .Some(d) => .Err(d), .None => .Ok(order.sorted_set_items(set)) }
 }
 
+fn check_cross_pkg_skeg_pub(root: String, ps: s.PubSig, at: diag.Span,
+                            seen: scoped mut Map[String, Unit]) -> Result[Unit, diag.Diag] / {} {
+  let id = pub_canon_sym(ps)
+  if seen.contains(id) { return .Ok(unit) }
+  ignore(seen.insert(id, unit))
+  if ps.ps_pkg_root != root {
+    match views.extract_skeg_omitted_pub(ps) {
+      .Some(names) => {
+        let detail = if names != "" { " (${names})" } else { "" }
+        return .Err(error("E_PUB_EFFECT",
+          "cannot import Skeg module '${ps.ps_pkg_name}::${ps.ps_mod_path.join(".")}' across package boundary because public function(s)${detail} omit explicit parameter types, return type, or effect row; annotate all 'pub fn' signatures explicitly",
+          "import", at))
+      },
+      .None => unit
+    }
+  }
+  let mut i = 0
+  while i < ps.ps_submodules.len {
+    check_cross_pkg_skeg_pub(root, ps.ps_submodules[i].1, at, seen)?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn check_cross_pkg_skeg_imports(root: String, pairs: List[Paired]) -> Result[Unit, diag.Diag] / {} {
+  let mut failure: Option[diag.Diag] = .None
+  ignore(Map[String, Unit].build { seen =>
+    let mut i = 0
+    while i < pairs.len {
+      match check_cross_pkg_skeg_pub(root, pairs[i].ps, pairs[i].imp.imp_at, seen) {
+        .Ok(_) => unit,
+        .Err(d) => { failure = .Some(d); break }
+      }
+      i = i + 1
+    }
+  })
+  match failure { .Some(d) => .Err(d), .None => .Ok(unit) }
+}
+
+fn elaborate_skeg_params(
+  mod_id: graph.ModId,
+  lowered_file: ast.File,
+  desugared_stmts: List[ast.Stmt],
+  pre_cat: t.Catalog,
+  qual: Map[String, ns.ImportedView],
+  entry_at: diag.Span
+) -> Result[Map[(String, Int, Int, Int, Int, Int), t.ParamTy], diag.Diag] / Mut =
+  script_infer.elaborate_script_params(mod_id, lowered_file, desugared_stmts, pre_cat, qual, entry_at)
+
 fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, mu_file: String,
               file: ast.File, base: t.Catalog, hdrs: Map[String, Header], has_macros: Bool) -> Result[s.PubSig, diag.Diag] / Mut {
   let sorted_pubs = order.sorted_map_entries(pubs)
@@ -898,7 +997,7 @@ fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, m
   }
   let macro_envs = build_macro_envs(id.md_pkg.pk_root, id, raw_ast, mu_file, qual, imports, [], true)?
   let imported = views.imports(base, id.md_pkg, imports, [])
-  let (cat, checks) = lower(Scope(id, true, hdrs, qual, macro_envs, imported), file)?
+  let (cat, checks) = lower(Scope(id, true, hdrs, qual, macro_envs, imported, .ModeKeel, resolve.empty_inferred_params()), file)?
   let local = sig.local_sigs(cat, id, .None)
   let spans = Map[String, diag.Span].build { out =>
     hdrs.entries().for_each(p => ignore(out.insert(p.0, p.1.at)))
@@ -930,6 +1029,97 @@ fn public_sig(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, m
                  ps_trans_ifaces = ifaces, ps_submodules = reexports(file, pubs)))
 }
 
+fn prepare_skeg_pub_finalize(pubs: Map[String, s.PubSig], id: graph.ModId, raw_ast: ast.File, mu_file: String,
+    file: ast.File, base: t.Catalog, hdrs: Map[String, Header], has_macros: Bool,
+    inferred_params: Map[(String, Int, Int, Int, Int, Int), t.ParamTy],
+    omitted_pub_fns: List[String]) -> Result[SkegFinalizeInfo, diag.Diag] / Mut {
+  let sorted_pubs = order.sorted_map_entries(pubs)
+  let imports = views.tree(sorted_pubs)?
+  let ext = views.public_metadata(imports)
+  let qual = Map[String, ns.ImportedView].build { out =>
+    pubs.entries().for_each(p => ignore(out.insert(p.0, views.make_view(false, p.1, .None))))
+  }
+  let macro_envs = build_macro_envs(id.md_pkg.pk_root, id, raw_ast, mu_file, qual, imports, [], true)?
+  let imported = views.imports(base, id.md_pkg, imports, [])
+  let (pub_cat, checks) = lower(Scope(id, true, hdrs, qual, macro_envs, imported, .ModeSkegFinal, inferred_params), file)?
+  let spans = Map[String, diag.Span].build { out =>
+    hdrs.entries().for_each(p => ignore(out.insert(p.0, p.1.at)))
+  }
+  let mac_env_entry: Option[String] = if has_macros {
+    let mdef = compute_macro_def_sym(id, raw_ast, mu_file)
+    let (entries, sigs) = collect_flat_macro_pub_meta(id, mdef, sorted_pubs, imports)?
+    let hex = match sig_codec.encode_macro_pub_meta(entries, sigs) {
+      .Ok(h) => h,
+      .Err(msg) => return .Err(error("E_MACRO", "failed to serialize macro signature environment: ${msg}", "module", diag.no_span()))
+    }
+    .Some("$mac_env:".concat(hex))
+  } else { .None }
+  let omitted_tag: Option[String] = if omitted_pub_fns.len > 0 {
+    let sorted = order.sorted_set_items(sig.names(omitted_pub_fns))
+    .Some("$skeg_omitted_pub:".concat(sorted.join(",")))
+  } else { .None }
+  let hidden = List[String].build { out =>
+    order.sorted_map_entries(hdrs).for_each(p => { if p.1.vis == ast.Vis.Internal { out.push(p.0) } })
+    match mac_env_entry { .Some(tag) => out.push(tag), .None => unit }
+    match omitted_tag { .Some(tag) => out.push(tag), .None => unit }
+  }
+  .Ok(SkegFinalizeInfo(pub_cat, imported, ext, spans, checks, hidden, reexports(file, pubs)))
+}
+
+fn check_skeg_pub_visibility(pub_cat: t.Catalog, local: s.PubSig,
+                             spans: Map[String, diag.Span]) -> Result[Unit, diag.Diag] / {} {
+  let mut i = 0
+  while i < local.ps_fns.len {
+    let (name, sf) = local.ps_fns[i]
+    let at = match spans.get(name) { .Some(sp) => sp, .None => diag.no_span() }
+    let (ref_noms, ref_ifaces) = sig.fn_referenced_symbols(sf)
+    let mut j = 0
+    while j < ref_noms.len {
+      let k = ref_noms[j]
+      if k != "Bounce" && k != "TypeInfo" && !pub_cat.cat_nominals.contains(k) {
+        return .Err(leak("type", symbol.display_name(k), at))
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < ref_ifaces.len {
+      let k = ref_ifaces[j]
+      if k != "Eq" && k != "Hashable" && k != "Show" && !pub_cat.cat_ifaces.contains(k) {
+        return .Err(leak("interface", symbol.display_name(k), at))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn finalize_skeg_pub_sig(fin: SkegFinalizeInfo, notes: annotations.Annotations,
+    fn_effects: Map[String, t.EffRow],
+    fn_bounds: MutMap[(String, Int, Int, Int, Int), Map[String, t.CapBound]],
+    fn_key_vars: MutMap[(String, Int, Int, Int, Int), Map[String, Unit]],
+    const_types: Map[String, t.Ty], mod_id: graph.ModId) -> Result[s.PubSig, diag.Diag] / Mut {
+  let info = sig.Inferred(notes.returns.snapshot(), notes.effects.snapshot(), fn_effects,
+                          fn_bounds.snapshot(), fn_key_vars.snapshot(), const_types)
+  let local = sig.local_sigs(fin.sf_pub_cat, mod_id, .Some(info))
+  check_skeg_pub_visibility(fin.sf_pub_cat, local, fin.sf_spans)?
+  let restored = views.imports(fin.sf_imported, mod_id.md_pkg, [local], [])
+  let validation = restored.copy(
+    cat_local_nominals = fin.sf_pub_cat.cat_local_nominals,
+    cat_local_ifaces = fin.sf_pub_cat.cat_local_ifaces,
+    cat_local_witnesses = fin.sf_pub_cat.cat_local_witnesses,
+    cat_local_extensions = fin.sf_pub_cat.cat_local_extensions,
+    cat_local_constraints = fin.sf_pub_cat.cat_local_constraints,
+    cat_local_fns = fin.sf_pub_cat.cat_local_fns,
+    cat_local_consts = fin.sf_pub_cat.cat_local_consts
+  )
+  conformance.validate_catalog_sigs(validation, true, fin.sf_spans)?
+  validate_aliases(validation, fin.sf_checks)?
+  let (noms, ifaces) = sig.close_transitive_sigs(fin.sf_ext, local)
+  .Ok(local.copy(ps_private_names = fin.sf_hidden, ps_trans_nominals = noms,
+                 ps_trans_ifaces = ifaces, ps_submodules = fin.sf_reexports))
+}
+
 pub fn extract_pub_sig(imported_pubs: Map[String, s.PubSig], mod_id: graph.ModId,
                        lowered: ast.File) -> Result[s.PubSig, diag.Diag] / Mut {
   let hdrs = headers(header_aliases(lowered)?, lowered.f_decls)?
@@ -952,6 +1142,7 @@ pub fn build_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId], 
   let aliases = header_aliases(lowered)?
   let root = mod_id.md_pkg.pk_root
   let pairs = pair_imports(raw_ast, dep_ids, imported_pubs, root)?
+  check_cross_pkg_skeg_imports(root, pairs)?
   let pubs = header_pubs(lowered, pairs, imported_pubs)
   let hdrs = headers(aliases, lowered.f_decls)?
   let ps = public_sig(pubs, mod_id, raw_ast, mu_file, lowered, base, hdrs, has_macros)?
@@ -973,7 +1164,7 @@ pub fn build_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId], 
   } else { [] }
   let blocks = pairs.map(p => (p.imp, (p.alias, direct_view(root, p.ps, siblings))))
   let imported = views.imports(base, mod_id.md_pkg, all_pubs, siblings)
-  let (pre, _) = lower(Scope(mod_id, false, hdrs, qual, macro_envs, imported), lowered)?
+  let (pre, _) = lower(Scope(mod_id, false, hdrs, qual, macro_envs, imported, .ModeKeel, resolve.empty_inferred_params()), lowered)?
   let exts = List[ast.ImportDecl].build { out =>
     lowered.f_imports.for_each(imp => match imp.imp_kind { .ImpExtension(_, _) => out.push(imp), _ => unit })
   }
@@ -983,7 +1174,64 @@ pub fn build_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId], 
   })?
   let cat = pre.copy(cat_header_ext_imports = resolved)
   conformance.validate_catalog_sigs(cat, false, sig.empty[diag.Span]())?
-  .Ok(ModuleCatalog(cat, qual, macro_envs, imported_erased, macro_siblings, blocks, ps))
+  .Ok(ModuleCatalog(cat, qual, macro_envs, imported_erased, macro_siblings, blocks, ps, .None))
+}
+
+pub fn build_skeg_with_prelude_for_unit(base: t.Catalog, dep_ids: List[graph.ModId],
+    imported_pubs: List[(String, s.PubSig)], imported_internals: List[(String, s.InternalSig)],
+    mod_id: graph.ModId, mu_file: String, raw_ast: ast.File, lowered: ast.File,
+    raw_stmts: List[ast.Stmt], desugared_stmts: List[ast.Stmt], omitted_pub_fns: List[String],
+    has_macros: Bool) -> Result[ModuleCatalog, diag.Diag] / Mut {
+  let aliases = header_aliases(lowered)?
+  let root = mod_id.md_pkg.pk_root
+  let pairs = pair_imports_list(graph.collect_script_imports(raw_ast, raw_stmts), dep_ids, imported_pubs, root)?
+  check_cross_pkg_skeg_imports(root, pairs)?
+  let pubs = header_pubs(lowered, pairs, imported_pubs)
+  let hdrs = headers(aliases, lowered.f_decls)?
+  let siblings = views.sibling_tree(root, imported_internals)?
+  let all_pubs = views.tree(imported_pubs)?
+  let qual = Map[String, ns.ImportedView].build { out =>
+    pubs.entries().for_each(p => ignore(out.insert(p.0, direct_view(root, p.1, siblings))))
+  }
+  let macro_envs = build_macro_envs(root, mod_id, raw_ast, mu_file, qual, all_pubs, siblings, false)?
+  let imported_erased = collect_imported_erased(all_pubs, siblings)?
+  let macro_siblings: List[s.InternalSig] = if has_macros {
+    let map = Map[String, s.InternalSig].build { out =>
+      siblings.for_each(isig => {
+        let k = symbol.symbol_key(root, "", isig.is_mod_path, "")
+        ignore(out.insert(k, sig_codec.strip_internal_sig_macro_meta(isig)))
+      })
+    }
+    order.sorted_map_entries(map).map(p => p.1)
+  } else { [] }
+  let blocks = pairs.map(p => (p.imp, (p.alias, direct_view(root, p.ps, siblings))))
+  let imported = views.imports(base, mod_id.md_pkg, all_pubs, siblings)
+  let (pre_raw, _) = lower(Scope(mod_id, false, hdrs, qual, macro_envs, imported, .ModeSkegPre, resolve.empty_inferred_params()), lowered)?
+  let exts = List[ast.ImportDecl].build { out =>
+    lowered.f_imports.for_each(imp => match imp.imp_kind { .ImpExtension(_, _) => out.push(imp), _ => unit })
+  }
+  let resolved = traverse(exts, imp => match imp.imp_kind {
+    .ImpExtension(bundle, member) => ns.resolve_ext_import(pre_raw, qual, bundle, member, imp.imp_at),
+    _ => panic("expected an extension import")
+  })?
+  let pre_cat = pre_raw.copy(cat_header_ext_imports = resolved)
+  let src = if mu_file != "" { mu_file } else { first_file_source(raw_ast) }
+  let entry_at = diag.Span(src, 0, 0, 0, 0)
+  let inferred_params = elaborate_skeg_params(mod_id, lowered, desugared_stmts, pre_cat, qual, entry_at)?
+  let fin = prepare_skeg_pub_finalize(pubs, mod_id, raw_ast, mu_file, lowered, base, hdrs, has_macros, inferred_params, omitted_pub_fns)?
+  let final_scope = Scope(mod_id, false, hdrs, qual, macro_envs, imported, .ModeSkegFinal, inferred_params)
+  let (final_pre, _) = lower(final_scope, lowered)?
+  let entry_decl = script.synthesize_entry(desugared_stmts, entry_at)
+  let entry_ctx = context(final_scope, lowered.f_decls)
+  let entry_fs = resolve.lower_fn_sig(entry_ctx, false, false, entry_decl.fn_sig)?
+  let cat = final_pre.copy(
+    cat_header_ext_imports = resolved,
+    cat_script_entry = .Some((entry_fs, entry_decl.fn_body))
+  )
+  conformance.validate_catalog_sigs(cat, false, sig.empty[diag.Span]())?
+  let placeholder_ps = s.PubSig(mod_id.md_pkg.pk_name, mod_id.md_pkg.pk_version, root, mod_id.md_path,
+    [], [], [], [], [], [], [], [], [], [], [])
+  .Ok(ModuleCatalog(cat, qual, macro_envs, imported_erased, macro_siblings, blocks, placeholder_ps, .Some(fin)))
 }
 
 pub fn attach_erased_and_macro_meta(pub_sig: s.PubSig, raw_internal: s.InternalSig,

@@ -1,0 +1,612 @@
+package keel_compiler version "1.4.0"
+module syntax.script_macros
+
+import module support.diag
+import module syntax.ast
+import module syntax.attrs
+import module syntax.lexer
+import module syntax.macros
+import module syntax.parser
+
+pub enum ScriptItemKind {
+  ItemDecl,
+  ItemStmt,
+  ItemBareMacro
+}
+
+pub record ScriptItem(
+  si_kind: ScriptItemKind,
+  si_tokens: List[lexer.Token],
+  si_has_attrs: Bool
+)
+
+pub record ScriptCollected(
+  sc_header: parser.ScriptHeader,
+  sc_locals: List[macros.MacroDef],
+  sc_items: List[ScriptItem],
+  sc_has_macros: Bool
+)
+
+fn is_sym(tok: lexer.Token, op: String) -> Bool / {} = tok.kind == lexer.TokKind.Sym(op)
+fn is_kw(tok: lexer.Token, word: String) -> Bool / {} = tok.kind == lexer.TokKind.Id(word)
+fn is_nl(tok: lexer.Token) -> Bool / {} = tok.kind == lexer.TokKind.Newline
+fn is_eof(tok: lexer.Token) -> Bool / {} = tok.kind == lexer.TokKind.Eof
+fn is_sep(tok: lexer.Token) -> Bool / {} = is_nl(tok) || is_sym(tok, ";")
+
+fn is_str_tok(tok: lexer.Token) -> Bool / {} = match tok.kind {
+  .Str(_) => true,
+  _ => false
+}
+
+fn skip_sep(tokens: List[lexer.Token], start: Int) -> Int / {} {
+  let mut i = start
+  while i < tokens.len && is_sep(tokens[i]) { i = i + 1 }
+  i
+}
+
+fn skip_nl_idx(tokens: List[lexer.Token], start: Int) -> Int / {} {
+  let mut i = start
+  while i < tokens.len && is_nl(tokens[i]) { i = i + 1 }
+  i
+}
+
+fn is_attr_start(tokens: List[lexer.Token], idx: Int) -> Bool / {} =
+  idx + 1 < tokens.len && is_sym(tokens[idx], "#") && is_sym(tokens[idx + 1], "[")
+
+fn is_import_start(tokens: List[lexer.Token], idx: Int) -> Bool / {} =
+  idx < tokens.len && (
+    is_kw(tokens[idx], "import") ||
+    (is_kw(tokens[idx], "pub") && idx + 1 < tokens.len && is_kw(tokens[idx + 1], "import"))
+  )
+
+fn is_decl_start(tokens: List[lexer.Token], idx: Int) -> Bool / {} {
+  if idx >= tokens.len { return false }
+  let t = tokens[idx]
+  if is_kw(t, "pub") || is_kw(t, "internal") || is_kw(t, "fn") || is_kw(t, "const") ||
+     is_kw(t, "record") || is_kw(t, "class") || is_kw(t, "enum") || is_kw(t, "interface") ||
+     is_kw(t, "witness") || is_kw(t, "extension") || is_kw(t, "constraint") {
+    return true
+  }
+  if is_kw(t, "unsafe") && idx + 1 < tokens.len && is_kw(tokens[idx + 1], "fn") {
+    return true
+  }
+  if is_kw(t, "opaque") && idx + 1 < tokens.len &&
+     (is_kw(tokens[idx + 1], "record") || is_kw(tokens[idx + 1], "class") || is_kw(tokens[idx + 1], "enum")) {
+    return true
+  }
+  if is_kw(t, "extern") && idx + 1 < tokens.len &&
+     (is_str_tok(tokens[idx + 1]) || is_kw(tokens[idx + 1], "fn") ||
+      is_kw(tokens[idx + 1], "unsafe") || is_sym(tokens[idx + 1], "{")) {
+    return true
+  }
+  macros.is_macro_header(tokens, idx)
+}
+
+fn is_stmt_forbidden_decl_start(tokens: List[lexer.Token], idx: Int) -> Bool / {} {
+  if idx >= tokens.len { return false }
+  if is_attr_start(tokens, idx) { return true }
+  let t = tokens[idx]
+  if is_kw(t, "pub") || is_kw(t, "internal") || is_kw(t, "const") ||
+     is_kw(t, "record") || is_kw(t, "class") || is_kw(t, "enum") || is_kw(t, "interface") ||
+     is_kw(t, "witness") || is_kw(t, "extension") || is_kw(t, "constraint") {
+    return true
+  }
+  if is_kw(t, "opaque") && idx + 1 < tokens.len &&
+     (is_kw(tokens[idx + 1], "record") || is_kw(tokens[idx + 1], "class") || is_kw(tokens[idx + 1], "enum")) {
+    return true
+  }
+  if is_kw(t, "extern") && idx + 1 < tokens.len &&
+     (is_str_tok(tokens[idx + 1]) || is_kw(tokens[idx + 1], "fn") ||
+      is_kw(tokens[idx + 1], "unsafe") || is_sym(tokens[idx + 1], "{")) {
+    return true
+  }
+  macros.is_macro_header(tokens, idx)
+}
+
+fn find_matching_parse(tokens: List[lexer.Token], open_idx: Int, open_sym: String, close_sym: String) -> Result[Int, diag.Diag] / {} {
+  let mut depth = 0
+  let mut i = open_idx
+  while i < tokens.len {
+    if is_sym(tokens[i], open_sym) {
+      depth = depth + 1
+    } else if is_sym(tokens[i], close_sym) {
+      depth = depth - 1
+      if depth == 0 { return .Ok(i) }
+    }
+    i = i + 1
+  }
+  .Err(diag.make_diag("E_PARSE", "unterminated '${open_sym}'", [("here", tokens[open_idx].at)]))
+}
+
+fn bare_macro_end(tokens: List[lexer.Token], idx: Int) -> Result[Option[Int], diag.Diag] / {} {
+  match macros.match_macro_call_toks(tokens, idx) {
+    .None => .Ok(.None),
+    .Some((_, open_idx)) => {
+      let close = macros.find_matching(tokens, open_idx, "(", ")")?
+      let after = close + 1
+      if after >= tokens.len || is_eof(tokens[after]) || is_sep(tokens[after]) {
+        .Ok(.Some(after))
+      } else {
+        .Ok(.None)
+      }
+    }
+  }
+}
+
+fn scan_stmt_end(tokens: List[lexer.Token], start: Int) -> Result[Int, diag.Diag] / {} {
+  let mut i = start
+  let mut depth = 0
+  while i < tokens.len && !is_eof(tokens[i]) {
+    let t = tokens[i]
+    if is_sym(t, "(") || is_sym(t, "[") {
+      depth = depth + 1
+    } else if is_sym(t, ")") || is_sym(t, "]") {
+      if depth > 0 { depth = depth - 1 }
+    } else if is_sym(t, "{") {
+      let bclose = find_matching_parse(tokens, i, "{", "}")?
+      i = bclose + 1
+      if depth == 0 {
+        let after_nl = skip_nl_idx(tokens, i)
+        if after_nl > i && after_nl < tokens.len && is_kw(tokens[after_nl], "else") {
+          i = after_nl
+        }
+      }
+      continue
+    } else if depth == 0 && is_sep(t) {
+      if is_nl(t) {
+        let after_nl = skip_nl_idx(tokens, i + 1)
+        if after_nl < tokens.len && is_kw(tokens[after_nl], "else") {
+          i = after_nl
+          continue
+        }
+      }
+      return .Ok(i)
+    }
+    i = i + 1
+  }
+  .Ok(i)
+}
+
+fn slice_with_eof(tokens: List[lexer.Token], start: Int, stop: Int) -> List[lexer.Token] / {} {
+  let eof_at = if stop < tokens.len {
+    tokens[stop].at
+  } else if tokens.len > 0 {
+    tokens[tokens.len - 1].at
+  } else {
+    diag.no_span()
+  }
+  List[lexer.Token].build { out =>
+    let mut i = start
+    while i < stop && i < tokens.len {
+      out.push(tokens[i])
+      i = i + 1
+    }
+    out.push(lexer.Token(.Eof, eof_at))
+  }
+}
+
+fn is_id_tok(tok: lexer.Token) -> Bool / {} = match tok.kind {
+  .Id(_) => true,
+  _ => false
+}
+
+fn is_macro_kw_or_hyg(tok: lexer.Token) -> Bool / {} = match tok.kind {
+  .Id(name) => {
+    if name == "macro" { return true }
+    let b = name.bytes()
+    // Match hygiene-tagged "$khm_<digits>__macro" (minimum 13 bytes)
+    if b.len < 13 { return false }
+    if b[0] != 36 || b[1] != 107 || b[2] != 104 || b[3] != 109 || b[4] != 95 { return false }
+    let mut j = 5
+    if b[j] < 48 || b[j] > 57 { return false }
+    while j < b.len && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    j + 7 == b.len && b[j..<(j + 7)] == b"__macro"
+  },
+  _ => false
+}
+
+fn find_top_level_macro_def(tokens: List[lexer.Token]) -> Option[diag.Span] / {} {
+  let mut depth = 0
+  let mut i = 0
+  while i < tokens.len && !is_eof(tokens[i]) {
+    let t = tokens[i]
+    if is_sym(t, "(") || is_sym(t, "[") || is_sym(t, "{") {
+      depth = depth + 1
+    } else if is_sym(t, ")") || is_sym(t, "]") || is_sym(t, "}") {
+      if depth > 0 { depth = depth - 1 }
+    } else if depth == 0 && is_macro_kw_or_hyg(t) &&
+              i + 2 < tokens.len && is_id_tok(tokens[i + 1]) && is_sym(tokens[i + 2], "(") {
+      return .Some(t.at)
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn count_non_macro_imports(tokens: List[lexer.Token]) -> Int / {} {
+  let mut count = 0
+  let mut i = 0
+  while i < tokens.len && !is_eof(tokens[i]) {
+    match macros.match_macro_call_toks(tokens, i) {
+      .Some((_, open_idx)) => match macros.find_matching(tokens, open_idx, "(", ")") {
+        .Ok(close) => { i = close + 1; continue },
+        .Err(_) => unit
+      },
+      .None => unit
+    }
+    if is_kw(tokens[i], "import") { count = count + 1 }
+    i = i + 1
+  }
+  count
+}
+
+fn collect_imports_expr(out: scoped mut List[diag.Span], e: ast.Expr) -> Unit / {} = match e.node {
+  .ELit(_) => unit,
+  .EVar(_) => unit,
+  .EContinue => unit,
+  .ETuple(xs) => xs.for_each(x => collect_imports_expr(out, x)),
+  .ETemplate(xs) => xs.for_each(x => collect_imports_expr(out, x)),
+  .EShow(x) => collect_imports_expr(out, x),
+  .ETupleProj(x, _) => collect_imports_expr(out, x),
+  .EList(xs) => xs.for_each(x => collect_imports_expr(out, x)),
+  .EVariant(_, _, args) => match args {
+    .Some(xs) => xs.for_each(x => collect_imports_expr(out, x)),
+    .None => unit
+  },
+  .EUnary(_, x) => collect_imports_expr(out, x),
+  .EBinary(_, a, b) => { collect_imports_expr(out, a); collect_imports_expr(out, b) },
+  .EAwait(x) => collect_imports_expr(out, x),
+  .ETry(x) => collect_imports_expr(out, x),
+  .EAssign(a, b) => { collect_imports_expr(out, a); collect_imports_expr(out, b) },
+  .ECall(c, _, args) => {
+    collect_imports_expr(out, c)
+    args.for_each(a => match a { .ArgExpr(x) => collect_imports_expr(out, x), .ArgUsing(_, _, _) => unit })
+  },
+  .EIndex(a, b) => { collect_imports_expr(out, a); collect_imports_expr(out, b) },
+  .EField(x, _) => collect_imports_expr(out, x),
+  .ECopy(b, us) => { collect_imports_expr(out, b); us.for_each(u => collect_imports_expr(out, u.1)) },
+  .ETrailing(t, _, body) => { collect_imports_expr(out, t); collect_imports_stmts(out, body) },
+  .ELambda(_, b) => collect_imports_expr(out, b),
+  .EBlock(body) => collect_imports_stmts(out, body),
+  .EUnsafe(x) => collect_imports_expr(out, x),
+  .ERecover(x) => collect_imports_expr(out, x),
+  .EIf(c, y, n) => {
+    collect_imports_expr(out, c)
+    collect_imports_expr(out, y)
+    match n { .Some(z) => collect_imports_expr(out, z), .None => unit }
+  },
+  .EWhile(c, b) => { collect_imports_expr(out, c); collect_imports_expr(out, b) },
+  .ELoop(x) => collect_imports_expr(out, x),
+  .EBreak(x) => match x { .Some(z) => collect_imports_expr(out, z), .None => unit },
+  .EReturn(x) => match x { .Some(z) => collect_imports_expr(out, z), .None => unit },
+  .EMatch(s, arms) => {
+    collect_imports_expr(out, s)
+    arms.for_each(arm => {
+      match arm.arm_guard { .Some(g) => collect_imports_expr(out, g), .None => unit }
+      collect_imports_expr(out, arm.arm_body)
+    })
+  }
+}
+
+fn collect_imports_stmts(out: scoped mut List[diag.Span], stmts: List[ast.Stmt]) -> Unit / {} =
+  stmts.for_each(s => match s {
+    .SImport(imp) => out.push(imp.imp_at),
+    .SLet(_, _, _, init, _) => collect_imports_expr(out, init),
+    .SLocalFn(f) => collect_imports_expr(out, f.fn_body),
+    .SDefer(b, _) => collect_imports_expr(out, b),
+    .SUse(_, rhs, _) => collect_imports_expr(out, rhs),
+    .SExpr(e) => collect_imports_expr(out, e)
+  })
+
+fn collect_imports_decls(out: scoped mut List[diag.Span], decls: List[ast.Decl]) -> Unit / {} =
+  decls.for_each(d => match d {
+    .DFn(f) => collect_imports_expr(out, f.fn_body),
+    .DConst(_, _, _, _, init, _) => collect_imports_expr(out, init),
+    .DRecord(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_imports_expr(out, m.fn_body)),
+    .DClass(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_imports_expr(out, m.fn_body)),
+    .DEnum(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_imports_expr(out, m.fn_body)),
+    .DWitness(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_imports_expr(out, m.fn_body)),
+    .DExtension(_, _, _, _, _, ms, _) => ms.for_each(m => collect_imports_expr(out, m.fn_body)),
+    .DExtern(_, _, _) => unit,
+    .DInterface(_, _, _, _, _, _) => unit,
+    .DConstraint(_, _, _, _, _, _, _) => unit
+  })
+
+fn check_no_generated_imports(spans: List[diag.Span], allowed: Int) -> Result[Unit, diag.Diag] / {} {
+  if spans.len > allowed {
+    let at = spans[spans.len - 1]
+    return .Err(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", at)]))
+  }
+  .Ok(unit)
+}
+
+pub fn collect_script_macros(tokens: List[lexer.Token], env: attrs.CfgEnv,
+                             owner_id: Int, pkg_key: String, pkg_name: String) -> Result[ScriptCollected, diag.Diag] / {} {
+  let header = parser.parse_script_header(tokens)?
+  let def_mod = macros.extract_def_mod_symbol(tokens, pkg_key)
+  let mut err: Option[diag.Diag] = .None
+  let mut defs: List[macros.MacroDef] = []
+  let mut has_macros = false
+  let items = List[ScriptItem].build { out =>
+    let mut i = header.sh_next
+    while i < tokens.len && !is_eof(tokens[i]) {
+      i = skip_sep(tokens, i)
+      if i >= tokens.len || is_eof(tokens[i]) { break }
+      let attr_start = i
+      match macros.scan_leading_attrs(tokens, i, env) {
+        .Err(d) => { err = .Some(d); break },
+        .Ok((decl_idx, enabled, has_derive, derive_at)) => {
+          let has_attrs = decl_idx > attr_start
+          if decl_idx >= tokens.len || is_eof(tokens[decl_idx]) {
+            if has_attrs {
+              let at = if decl_idx < tokens.len { tokens[decl_idx].at } else { tokens[attr_start].at }
+              err = .Some(diag.make_diag("E_PARSE", "expected top-level declaration after attribute", [("here", at)]))
+            }
+            break
+          }
+          if is_kw(tokens[decl_idx], "pub") && decl_idx + 1 < tokens.len && is_kw(tokens[decl_idx + 1], "import") {
+            err = .Some(diag.make_diag("E_PARSE", "import declarations must appear at the top of the file", [("here", tokens[decl_idx].at)]))
+            break
+          }
+          let mut after_vis = decl_idx
+          let mut vis: ast.Vis = .Internal
+          if is_kw(tokens[decl_idx], "pub") {
+            vis = .Public
+            after_vis = decl_idx + 1
+          } else if is_kw(tokens[decl_idx], "internal") {
+            after_vis = decl_idx + 1
+          }
+          if macros.is_macro_header(tokens, after_vis) {
+            if !enabled {
+              match macros.skip_disabled_decl(tokens, decl_idx) {
+                .Ok(next) => { i = next; continue },
+                .Err(d) => { err = .Some(d); break }
+              }
+            }
+            if has_derive {
+              let dat = match derive_at { .Some(s) => s, .None => tokens[after_vis].at }
+              err = .Some(diag.make_diag("E_MACRO", "#[derive(...)] is not valid on macro declarations", [("macro", dat)]))
+              break
+            }
+            match macros.parse_macro_def(tokens, after_vis, vis, owner_id, pkg_key, pkg_name, def_mod, env) {
+              .Err(d) => { err = .Some(d); break },
+              .Ok((def, next)) => match macros.find_macro(defs, def.md_name) {
+                .Some(prev) => {
+                  err = .Some(diag.make_diag("E_MACRO", "duplicate macro definition '${def.md_name}'",
+                    [("macro", def.md_at), ("defined", prev.md_at)]))
+                  break
+                },
+                .None => {
+                  defs = List[macros.MacroDef].build { ds =>
+                    let mut di = 0
+                    while di < defs.len { ds.push(defs[di]); di = di + 1 }
+                    ds.push(def)
+                  }
+                  i = next
+                  continue
+                }
+              }
+            }
+          }
+          if is_decl_start(tokens, decl_idx) {
+            if !enabled {
+              match macros.skip_disabled_decl(tokens, decl_idx) {
+                .Ok(next) => { i = next; continue },
+                .Err(d) => { err = .Some(d); break }
+              }
+            }
+            match macros.skip_disabled_decl(tokens, decl_idx) {
+              .Err(d) => { err = .Some(d); break },
+              .Ok(next) => {
+                let slice = slice_with_eof(tokens, attr_start, next)
+                if macros.has_macro_syntax(slice) { has_macros = true }
+                out.push(ScriptItem(.ItemDecl, slice, has_attrs))
+                i = next
+                continue
+              }
+            }
+          }
+          match bare_macro_end(tokens, decl_idx) {
+            .Err(d) => { err = .Some(d); break },
+            .Ok(.Some(end_idx)) => {
+              if has_attrs {
+                if !enabled {
+                  i = skip_sep(tokens, end_idx)
+                  continue
+                }
+                let slice = slice_with_eof(tokens, attr_start, end_idx)
+                has_macros = true
+                out.push(ScriptItem(.ItemDecl, slice, true))
+                i = skip_sep(tokens, end_idx)
+                continue
+              }
+              let slice = slice_with_eof(tokens, decl_idx, end_idx)
+              has_macros = true
+              out.push(ScriptItem(.ItemBareMacro, slice, false))
+              i = skip_sep(tokens, end_idx)
+              continue
+            },
+            .Ok(.None) => unit
+          }
+          if has_attrs {
+            err = .Some(diag.make_diag("E_PARSE",
+              "attributes (#[cfg], #[derive]) are not allowed on top-level statements",
+              [("here", tokens[attr_start].at)]))
+            break
+          }
+          match scan_stmt_end(tokens, decl_idx) {
+            .Err(d) => { err = .Some(d); break },
+            .Ok(end_idx) => {
+              let slice = slice_with_eof(tokens, decl_idx, end_idx)
+              if macros.has_macro_syntax(slice) { has_macros = true }
+              out.push(ScriptItem(.ItemStmt, slice, false))
+              i = skip_sep(tokens, end_idx)
+            }
+          }
+        }
+      }
+    }
+  }
+  match err {
+    .Some(d) => .Err(d),
+    .None => .Ok(ScriptCollected(header, defs, items, has_macros))
+  }
+}
+
+pub fn expand_and_parse_script_with_envs(collected: ScriptCollected, envs: List[macros.ModuleMacros],
+                                         root_env_id: Int, env: attrs.CfgEnv) -> Result[(ast.File, List[ast.Stmt]), diag.Diag] / {} {
+  let used_macros = collected.sc_has_macros
+  let expanded_items: List[List[lexer.Token]] = if used_macros {
+    macros.expand_items_with_envs(envs, root_env_id, collected.sc_items.map(it => it.si_tokens))?
+  } else {
+    collected.sc_items.map(it => it.si_tokens)
+  }
+  let mut err: Option[diag.Diag] = .None
+  let mut stmts: List[ast.Stmt] = []
+  let decls = List[ast.Decl].build { dout =>
+    stmts = List[ast.Stmt].build { sout =>
+      let mut i = 0
+      while i < collected.sc_items.len {
+        let item = collected.sc_items[i]
+        let toks = expanded_items[i]
+        let first_idx = skip_sep(toks, 0)
+        match item.si_kind {
+          .ItemDecl => {
+            if first_idx < toks.len && !is_eof(toks[first_idx]) && is_import_start(toks, first_idx) {
+              let code = if used_macros { "E_MACRO" } else { "E_PARSE" }
+              let msg = if used_macros { "macros cannot generate import declarations" } else { "import declarations must appear at the top of the file" }
+              let label = if used_macros { "macro" } else { "here" }
+              err = .Some(diag.make_diag(code, msg, [(label, toks[first_idx].at)]))
+              break
+            }
+            if used_macros {
+              match find_top_level_macro_def(toks) {
+                .Some(at) => {
+                  err = .Some(diag.make_diag("E_MACRO", "macros cannot generate macro declarations", [("macro", at)]))
+                  break
+                },
+                .None => unit
+              }
+            }
+            let parsed = if item.si_has_attrs {
+              parser.parse_script_decl_tokens(toks, env, used_macros)
+            } else {
+              parser.parse_script_decls_tokens(toks, env, used_macros)
+            }
+            match parsed {
+              .Err(d) => { err = .Some(d); break },
+              .Ok(ds) => {
+                if used_macros {
+                  let allowed = count_non_macro_imports(item.si_tokens)
+                  let imp_spans = List[diag.Span].build { io => collect_imports_decls(io, ds) }
+                  match check_no_generated_imports(imp_spans, allowed) {
+                    .Err(d) => { err = .Some(d); break },
+                    .Ok(_) => unit
+                  }
+                }
+                ds.for_each(d => dout.push(d))
+              }
+            }
+          },
+          .ItemStmt => {
+            if used_macros && first_idx < toks.len && !is_eof(toks[first_idx]) {
+              let allowed = count_non_macro_imports(item.si_tokens)
+              if is_import_start(toks, first_idx) && allowed == 0 {
+                err = .Some(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", toks[first_idx].at)]))
+                break
+              }
+              match find_top_level_macro_def(toks) {
+                .Some(at) => {
+                  err = .Some(diag.make_diag("E_MACRO", "macros cannot generate macro declarations", [("macro", at)]))
+                  break
+                },
+                .None => unit
+              }
+              if is_stmt_forbidden_decl_start(toks, first_idx) {
+                err = .Some(diag.make_diag("E_MACRO", "statement-position macro cannot expand to top-level declaration", [("macro", toks[first_idx].at)]))
+                break
+              }
+            }
+            let parsed: Result[List[ast.Stmt], diag.Diag] = if used_macros {
+              parser.parse_script_stmts_tokens(toks)
+            } else {
+              match parser.parse_script_stmt_tokens(toks) {
+                .Ok(st) => .Ok([st]),
+                .Err(d) => .Err(d)
+              }
+            }
+            match parsed {
+              .Err(d) => { err = .Some(d); break },
+              .Ok(ss) => {
+                if used_macros {
+                  let allowed = count_non_macro_imports(item.si_tokens)
+                  let imp_spans = List[diag.Span].build { io => collect_imports_stmts(io, ss) }
+                  match check_no_generated_imports(imp_spans, allowed) {
+                    .Err(d) => { err = .Some(d); break },
+                    .Ok(_) => unit
+                  }
+                }
+                ss.for_each(s => sout.push(s))
+              }
+            }
+          },
+          .ItemBareMacro => {
+            if first_idx >= toks.len || is_eof(toks[first_idx]) {
+              i = i + 1
+              continue
+            }
+            if is_import_start(toks, first_idx) {
+              err = .Some(diag.make_diag("E_MACRO", "macros cannot generate import declarations", [("macro", toks[first_idx].at)]))
+              break
+            }
+            match find_top_level_macro_def(toks) {
+              .Some(at) => {
+                err = .Some(diag.make_diag("E_MACRO", "macros cannot generate macro declarations", [("macro", at)]))
+                break
+              },
+              .None => unit
+            }
+            if is_attr_start(toks, first_idx) || is_decl_start(toks, first_idx) {
+              match parser.parse_script_decls_tokens(toks, env, true) {
+                .Err(d) => { err = .Some(d); break },
+                .Ok(ds) => {
+                  let imp_spans = List[diag.Span].build { io => collect_imports_decls(io, ds) }
+                  match check_no_generated_imports(imp_spans, 0) {
+                    .Err(d) => { err = .Some(d); break },
+                    .Ok(_) => ds.for_each(d => dout.push(d))
+                  }
+                }
+              }
+            } else {
+              match parser.parse_script_stmts_tokens(toks) {
+                .Err(d) => { err = .Some(d); break },
+                .Ok(ss) => {
+                  let imp_spans = List[diag.Span].build { io => collect_imports_stmts(io, ss) }
+                  match check_no_generated_imports(imp_spans, 0) {
+                    .Err(d) => { err = .Some(d); break },
+                    .Ok(_) => ss.for_each(s => sout.push(s))
+                  }
+                }
+              }
+            }
+          }
+        }
+        i = i + 1
+      }
+    }
+  }
+  match err {
+    .Some(d) => return .Err(d),
+    .None => unit
+  }
+  let resolved_stmts = if used_macros { macros.resolve_hygiene_stmts(stmts) } else { stmts }
+  let hdr = collected.sc_header
+  .Ok((ast.File(hdr.sh_package, hdr.sh_module, hdr.sh_imports, decls), resolved_stmts))
+}
+
+pub fn parse_script_with_macros(tokens: List[lexer.Token], env: attrs.CfgEnv,
+                                pkg_key: String, pkg_name: String) -> Result[(ast.File, List[ast.Stmt]), diag.Diag] / {} {
+  let collected = collect_script_macros(tokens, env, 0, pkg_key, pkg_name)?
+  let envs = [macros.ModuleMacros(0, pkg_key, collected.sc_locals, [], [], [], "")]
+  expand_and_parse_script_with_envs(collected, envs, 0, env)
+}

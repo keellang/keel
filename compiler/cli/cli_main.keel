@@ -5,9 +5,11 @@ import package std module path
 import module cli.cli_args as a
 import module cli.cli_legacy as legacy
 import module cli.cli_resolved_graph as rg_json
+import module cli.cli_skeg as skeg
 import module cli.cli_test as tests
 import module pkg.mod_graph as graph
 import module pkg.manifest
+import module pkg.paths
 import module pkg.resolved_graph as rg
 import module check.cap
 import module check.checker
@@ -115,9 +117,86 @@ pub fn cmd_check(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
   .Ok(unit)
 }
 
+fn build_script(script_path: String, f: Map[String, String]) -> Result[Unit, String] / {IO, Mut} {
+  let wasm = f.contains("--wasm")
+  if wasm && (f.contains("--link-lib") || f.contains("--link-search")) {
+    return .Err("--link-lib/--link-search are only supported for native targets")
+  }
+  let output = match f.get("-o") {
+    .Some(p) => p,
+    .None => skeg.default_output_path(script_path, wasm)?
+  }
+  skeg.check_output_path(script_path, output)?
+  let target_ov: Option[String] = if wasm { .Some("wasm32-wasip1") } else { .None }
+  let g = skeg.load_script_graph(script_path, f, target_ov)?
+  if wasm {
+    bc.mkdir_p(path.dirname(output))?
+    let cp = skeg.check_script_graph(g)?
+    let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+    io.write_file_bytes(output, wc.compile(v)?)?
+  } else {
+    let links = lc.native.LinkSpec(a.link_values(f, "--link-lib"), a.link_values(f, "--link-search"))
+    let cfg_key = a.cfg_env_key(a.cfg_env(f, target_ov)?)
+    skeg.build_script_native(
+      legacy.policy(f)?, legacy.verify_cache(f), legacy.opt_level(f), legacy.enabled(f),
+      f.contains("--opt-egraph"), f.contains("--verify-opt"), f.get("--opt-hints"),
+      f.contains("--verify-opt-hints-strict"), f.contains("--debug"), legacy.reuse_enabled(f),
+      legacy.arch(f)?, legacy.jobs(f)?, output, links, cfg_key, g
+    )?
+  }
+  io.println("built ${script_path} -> ${output}")
+}
+
+fn run_script(script_path: String, f: Map[String, String], parsed_engine: String,
+              user: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  let engine = skeg.script_engine(f, parsed_engine)
+  if engine == "--eval" {
+    if f.contains("--link-lib") || f.contains("--link-search") {
+      return .Err("--link-lib/--link-search are only supported for native targets")
+    }
+    let g = skeg.load_script_graph(script_path, f, .None)?
+    let cp = skeg.check_script_graph(g)?
+    let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+    return await legacy.evaluate(v, user)
+  }
+  if engine == "--wasm" {
+    if f.contains("--link-lib") || f.contains("--link-search") {
+      return .Err("--link-lib/--link-search are only supported for native targets")
+    }
+    let g = skeg.load_script_graph(script_path, f, .Some("wasm32-wasip1"))?
+    let cp = skeg.check_script_graph(g)?
+    let v = legacy.optimize(f, ir_source.lower_project(cp)?)?
+    return legacy.run_wasm_verified(v, user, true)
+  }
+  let g = skeg.load_script_graph(script_path, f, .None)?
+  let links = lc.native.LinkSpec(a.link_values(f, "--link-lib"), a.link_values(f, "--link-search"))
+  let cfg_key = a.cfg_env_key(a.cfg_env(f, .None)?)
+  skeg.run_script_native(
+    legacy.policy(f)?, legacy.verify_cache(f), legacy.opt_level(f), legacy.enabled(f),
+    f.contains("--opt-egraph"), f.contains("--verify-opt"), f.get("--opt-hints"),
+    f.contains("--verify-opt-hints-strict"), f.contains("--debug"), legacy.reuse_enabled(f),
+    legacy.jobs(f)?, user, links, cfg_key, g
+  )
+}
+
+fn dispatch_direct_skeg(script_path: String, rest: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
+  let (o, user) = skeg.parse_direct_args(rest)?
+  await run_script(script_path, o.flags, o.engine, user)
+}
+
 pub fn cmd_build(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
-  let f = a.parse(args, ["--wasm", "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--verify-cache", "--no-cache",
-    "--frozen"], ["-o", "--project", "--resolved-graph", "--arch", "--build-cache", "--opt-hints", "--jobs", "--cfg", "--link-lib", "--link-search"], 0)?.flags
+  let o = a.parse(args, ["--wasm", "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--verify-cache", "--no-cache",
+    "--frozen"], ["-o", "--project", "--resolved-graph", "--arch", "--build-cache", "--opt-hints", "--jobs", "--cfg", "--link-lib", "--link-search"], 1)?
+  let f = o.flags
+  if o.pos.len == 1 {
+    if paths.is_skeg_path(o.pos[0]) {
+      if f.contains("--project") {
+        return .Err("--project cannot be combined with a .skeg script path (Skeg discovers its enclosing keel.toml automatically)")
+      }
+      return build_script(o.pos[0], f)
+    }
+    return .Err("unexpected argument: ${o.pos[0]}")
+  }
   let links = lc.native.LinkSpec(a.link_values(f, "--link-lib"), a.link_values(f, "--link-search"))
   let arch = legacy.arch(f)?
   let jobs = legacy.jobs(f)?
@@ -139,8 +218,9 @@ pub fn cmd_build(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
       io.write_file_bytes(output, wc.compile(v)?)?
     } else {
       let g = load_project_graph_with(p, f, false)?
-      ignore(build.build_project_graph_with_links(policy, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)), f.contains("--opt-egraph"), f.contains("--verify-opt"),
-        f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, legacy.reuse_enabled(f), arch, jobs, lc.default_runtime_dir()?, output, links, g)?)
+      let cfg_key = a.cfg_env_key(a.cfg_env(f, .None)?)
+      ignore(build.build_project_graph_with_cfg(policy, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)), f.contains("--opt-egraph"), f.contains("--verify-opt"),
+        f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), debug, legacy.reuse_enabled(f), arch, jobs, lc.default_runtime_dir()?, output, links, cfg_key, g)?)
     }
     return io.println("built ${p.info.name} -> ${output}")
   }
@@ -160,9 +240,18 @@ pub fn cmd_build(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
 
 pub fn cmd_run(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
   let (args, user) = a.split(argv)
-  let o = a.parse(args, ["--wasm", "--eval", "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--verify-cache", "--no-cache",
-    "--frozen"], ["--project", "--resolved-graph", "--build-cache", "--opt-hints", "--jobs", "--cfg", "--link-lib", "--link-search"], 0)?
+  let o = a.parse(args, ["--native", "--wasm", "--eval", "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--verify-cache", "--no-cache",
+    "--frozen"], ["--project", "--resolved-graph", "--build-cache", "--opt-hints", "--jobs", "--cfg", "--link-lib", "--link-search"], 1)?
   let f = o.flags
+  if o.pos.len == 1 {
+    if paths.is_skeg_path(o.pos[0]) {
+      if f.contains("--project") {
+        return .Err("--project cannot be combined with a .skeg script path (Skeg discovers its enclosing keel.toml automatically)")
+      }
+      return await run_script(o.pos[0], f, o.engine, user)
+    }
+    return .Err("unexpected argument: ${o.pos[0]}")
+  }
   let links = lc.native.LinkSpec(a.link_values(f, "--link-lib"), a.link_values(f, "--link-search"))
   let jobs = legacy.jobs(f)?
   let p = project(f)?
@@ -186,8 +275,9 @@ pub fn cmd_run(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
     return legacy.run_wasm_verified(v, user, true)
   }
   let g = load_project_graph_with(p, f, false)?
-  .Ok(build.run_project_graph_live_with_links(legacy.policy(f)?, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)), f.contains("--opt-egraph"),
-    f.contains("--verify-opt"), f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), f.contains("--debug"), legacy.reuse_enabled(f), jobs, user, lc.default_runtime_dir()?, links, g)?.0)
+  let cfg_key = a.cfg_env_key(a.cfg_env(f, .None)?)
+  .Ok(build.run_project_graph_live_with_cfg(legacy.policy(f)?, legacy.verify_cache(f), .None, legacy.opt_level(f), .Some(legacy.enabled(f)), f.contains("--opt-egraph"),
+    f.contains("--verify-opt"), f.get("--opt-hints"), f.contains("--verify-opt-hints-strict"), f.contains("--debug"), legacy.reuse_enabled(f), jobs, user, lc.default_runtime_dir()?, links, cfg_key, g)?.0)
 }
 
 pub fn cmd_test(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
@@ -264,6 +354,7 @@ pub fn dispatch(args: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
     "--version" if rest.len == 0 => io.println(version)?,
     "-h" if rest.len == 0 => io.println(legacy.usage)?,
     "--help" if rest.len == 0 => io.println(legacy.usage)?,
+    _ if paths.is_skeg_path(args[0]) => return await dispatch_direct_skeg(args[0], rest),
     _ => return await legacy.run(args)
   }
   .Ok(0)
