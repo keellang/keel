@@ -1,0 +1,150 @@
+package keel_compiler version "1.4.0"
+module cli.cli_resolved_graph
+
+import module cli.runtime_json as json
+import module pkg.mod_graph as graph
+import module pkg.paths
+import module pkg.resolved_graph as rg
+import module support.diag
+
+fn is_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(target) => match io.metadata(target) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn resolve_project(project: Option[String]) -> Result[String, String] / IO {
+  let p = match project {
+    .Some(dir) => dir,
+    .None => match graph.discover_workspace(io.current_dir()?) {
+      .Ok(.Some(dir)) => dir,
+      .Ok(.None) => return .Err("no keel.toml found in the current directory or any parent (run 'tidal init' or pass --project PATH)"),
+      .Err(d) => return .Err(diag.format_diag(d))
+    }
+  }
+  let file = paths.manifest_file(p, false)
+  if !is_file(file) { return .Err("E_MANIFEST: missing manifest ${file}") }
+  match paths.working_dir() {
+    .Ok(cwd) => .Ok(paths.resolve(cwd, paths.parent(file))),
+    .Err(d) => .Err(diag.format_diag(d))
+  }
+}
+
+fn req_str(obj: json.Json, key: String, ctx: String) -> Result[String, String] / {} =
+  match json.obj_str(obj, key) {
+    .Some(v) => .Ok(v),
+    .None => .Err("E_RESOLVED_GRAPH: missing string '${key}' in ${ctx}")
+  }
+
+fn parse_edges(obj: json.Json, key: String, ctx: String) -> Result[List[(String, String)], String] / {} {
+  match json.obj_get(obj, key) {
+    .None => .Ok([]),
+    .Some(.Arr(items)) => {
+      let mut err: Option[String] = .None
+      let out = List[(String, String)].build { buf =>
+        let mut i = 0
+        while i < items.len {
+          match items[i] {
+            .Arr(pair) if pair.len == 2 => match (pair[0], pair[1]) {
+              (.Str(a), .Str(b)) => buf.push((a, b)),
+              _ => { err = .Some("E_RESOLVED_GRAPH: invalid edge pair in ${ctx}.${key}"); break }
+            },
+            _ => { err = .Some("E_RESOLVED_GRAPH: expected [alias, id] pair in ${ctx}.${key}"); break }
+          }
+          i = i + 1
+        }
+      }
+      match err {
+        .Some(e) => .Err(e),
+        .None => .Ok(out)
+      }
+    },
+    .Some(_) => .Err("E_RESOLVED_GRAPH: expected array '${key}' in ${ctx}")
+  }
+}
+
+fn parse_provenance(obj: json.Json, ctx: String) -> Result[rg.PkgProvenance, String] / {} {
+  let prov = match json.obj_get(obj, "provenance") {
+    .Some(v) => v,
+    .None => return .Err("E_RESOLVED_GRAPH: missing 'provenance' in ${ctx}")
+  }
+  let kind = req_str(prov, "kind", "${ctx}.provenance")?
+  match kind {
+    "root" => .Ok(.ProvRoot),
+    "builtin" => .Ok(.ProvBuiltin(req_str(prov, "name", "${ctx}.provenance")?)),
+    "path" => .Ok(.ProvPath(req_str(prov, "path", "${ctx}.provenance")?)),
+    "override" => .Ok(.ProvOverride(req_str(prov, "path", "${ctx}.provenance")?)),
+    "git" => .Ok(.ProvGit(
+      req_str(prov, "url", "${ctx}.provenance")?,
+      req_str(prov, "subdir", "${ctx}.provenance")?,
+      req_str(prov, "commit", "${ctx}.provenance")?,
+      req_str(prov, "content_digest", "${ctx}.provenance")?
+    )),
+    _ => .Err("E_RESOLVED_GRAPH: unknown provenance kind '${kind}' in ${ctx}")
+  }
+}
+
+fn parse_pkg(item: json.Json, idx: Int) -> Result[rg.ResolvedPkg, String] / {} {
+  let ctx = "packages[${idx}]"
+  let id = req_str(item, "id", ctx)?
+  let name = req_str(item, "name", ctx)?
+  let version = req_str(item, "version", ctx)?
+  let root = req_str(item, "root", ctx)?
+  let prov = parse_provenance(item, ctx)?
+  let deps = parse_edges(item, "deps", ctx)?
+  let dev_deps = parse_edges(item, "dev_deps", ctx)?
+  .Ok(rg.ResolvedPkg(id, name, version, root, prov, deps, dev_deps))
+}
+
+pub fn parse_json(raw: String) -> Result[rg.ResolvedGraph, String] / {} {
+  let doc = match json.parse(raw) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("E_RESOLVED_GRAPH: invalid JSON: ${e}")
+  }
+  let schema = req_str(doc, "schema", "root")?
+  if schema != "keel.resolved_graph.v1" {
+    return .Err("E_RESOLVED_GRAPH: unsupported schema '${schema}' (expected keel.resolved_graph.v1)")
+  }
+  let ws_root = req_str(doc, "workspace_root", "root")?
+  let root_id = req_str(doc, "root_id", "root")?
+  let pkg_items = match json.obj_get(doc, "packages") {
+    .Some(.Arr(xs)) => xs,
+    _ => return .Err("E_RESOLVED_GRAPH: missing array 'packages'")
+  }
+  let mut err: Option[String] = .None
+  let pkgs = List[rg.ResolvedPkg].build { out =>
+    let mut i = 0
+    while i < pkg_items.len {
+      match parse_pkg(pkg_items[i], i) {
+        .Ok(p) => out.push(p),
+        .Err(e) => { err = .Some(e); break }
+      }
+      i = i + 1
+    }
+  }
+  match err {
+    .Some(e) => .Err(e),
+    .None => .Ok(rg.ResolvedGraph(ws_root, root_id, pkgs))
+  }
+}
+
+pub fn load_file(file_path: String) -> Result[rg.ResolvedGraph, String] / IO {
+  let raw = match io.read_file(file_path) {
+    .Ok(s) => s,
+    .Err(e) => return .Err("E_RESOLVED_GRAPH: failed to read ${file_path}: ${e}")
+  }
+  parse_json(raw)
+}
+
+pub fn load_optional(flag_opt: Option[String]) -> Result[Option[rg.ResolvedGraph], String] / IO {
+  match flag_opt {
+    .Some(p) => .Ok(.Some(load_file(p)?)),
+    .None => match io.get_env("KEELC_RESOLVED_GRAPH") {
+      .Ok(.Some(p)) if p != "" => .Ok(.Some(load_file(p)?)),
+      _ => .Ok(.None)
+    }
+  }
+}

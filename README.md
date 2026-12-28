@@ -9,7 +9,7 @@
 
 # Keel v1.4.0
 
-**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std`), pure-Keel ecosystem packages under `packages/`, and **64 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
+**Keel** is a GC-first, statically typed, immutable-by-default programming language built around **five strictly orthogonal axes**, backed by a **zero-OCaml self-hosted compiler (`keelc`)** targeting Native (LLVM, ABI v2 + 128-bit SIMD), WebAssembly, and experimental JVM (JDK 21 / Android API 34) / .NET CLR (.NET 10/11 CoreCLR) backends, a bundled standard library (`std`), and **64 machine-checked Rocq/Iris/CompCert/VST formal proofs** (`Admitted = 0`).
 
 > **Post-`v1.4.0` progress on `main` (`3f4b244`, PRs `#63`–`#148` — unreleased):** Waves 6.1–10 4-target perf optimizations (Wave 10 `01–17` GM: Windows Native `0.950× C`, Linux Native `0.919× C`, WASM `0.778×–0.866×` Node V8, opt-in `KEEL_GC_POLICY=arena` + `INV-062` Phase 1b `scoped fn` stack arena), Wave 11 modern `std` (`std.{str,fmt,math,rand,time,codec,algo,url}`), Wave 12 ergonomics (`std.{optics,lazy}`, List/Map comprehensions, `#[cfg(...)]` / `--cfg`, `#[derive(Eq, Hashable, Show, Lenses)]`), and Wave 13 pure-Keel `packages/` (`keel_crypto`, `keel_json`, `keel_toml`, `keel_csv`, `keel_regex`). See [CHANGELOG.md](CHANGELOG.md) and [docs/roadmap.md](docs/roadmap.md).
 
@@ -27,28 +27,26 @@
 
 Under `/ IO`, `io.*` builtins provide strict UTF-8 / binary file I/O, framed stdio, environment, directory, metadata, shell-free subprocesses, and `defer`-backed advisory file locks. Non-blocking async networking and monotonic timers live under `net.*` (`/ {IO, Async}`, backed by `kqueue` on macOS/BSD, `epoll` on Linux, and native `IOCP` on Windows). Projects opt into the compiler-bundled standard library via `std = { builtin = "std" }` in `keel.toml` (`std.{io,fs,cli,env,process,path,test,net,http,simd,str,fmt,math,rand,time,codec,algo,url,optics,lazy}`).
 
-## Bundled In-Tree Pure-Keel Packages (`packages/`, Wave 13)
-
-- `packages/keel_crypto` (`0.1.0`) — constant-time `ct_eq`, SHA-256 (FIPS 180-4), HMAC-SHA256, PBKDF2-HMAC-SHA256, BLAKE2b (RFC 7693)
-- `packages/keel_json` (`0.1.0`) — strict RFC 8259 parser, `Json` DOM + RFC 6901 JSON Pointer, deterministic sorted-key serializer
-- `packages/keel_toml` (`0.1.0`) — TOML 1.0 parser, typed `TomlValue` model, canonical sorted-key serializer
-- `packages/keel_csv` (`0.1.0`) — RFC 4180 CSV/TSV parser & writer with header-keyed records
-- `packages/keel_regex` (`0.1.0`) — pure `/ {}` linear-time `O(N × M)` ReDoS-free Thompson NFA + lockstep PikeVM regex engine
-
 ## Ecosystem Repositories (Single Responsibility)
 
-This repository ships **only** the **Keel Core language, self-hosted compiler (`keel_compiler`), runtime, formal proofs, and bundled `std`**. Official developer tools, libraries, and companion projects live in dedicated repositories:
+This repository ships **only** the **Keel Core language, self-hosted compiler (`keelc` / `keel_compiler`), runtime, formal proofs, and bundled `std`**. The package manager, developer tools, libraries, and companion projects live in dedicated repositories:
 
-- [keellang/keel-fmt](https://github.com/keellang/keel-fmt) — Official source formatter (`keel fmt` / `keel-fmt`)
-- [keellang/keel-lsp](https://github.com/keellang/keel-lsp) — Official Language Server (`keel lsp` / `keel-lsp`)
-- [keellang/keel-lint](https://github.com/keellang/keel-lint) — Official linter (`keel lint` / `keel-lint`)
+- [keellang/tidal](https://github.com/keellang/tidal) — Official Cargo-style package manager, project driver, and plugin runner (`tidal`)
+- [keellang/keel-fmt](https://github.com/keellang/keel-fmt) — Official source formatter (`tidal fmt` / `keel-fmt`)
+- [keellang/keel-lsp](https://github.com/keellang/keel-lsp) — Official Language Server (`tidal lsp` / `keel-lsp`)
+- [keellang/keel-lint](https://github.com/keellang/keel-lint) — Official linter (`tidal lint` / `keel-lint`)
+- [keellang/keel-crypto](https://github.com/keellang/keel-crypto) — Pure-Keel cryptographic primitives (`ct_eq`, SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, BLAKE2b)
+- [keellang/keel-json](https://github.com/keellang/keel-json) — Strict RFC 8259 JSON parser, DOM, JSON Pointer, and deterministic serializer
+- [keellang/keel-toml](https://github.com/keellang/keel-toml) — TOML 1.0 parser, typed `TomlValue`, and canonical serializer
+- [keellang/keel-csv](https://github.com/keellang/keel-csv) — RFC 4180 CSV/TSV parser & writer with header-keyed records
+- [keellang/keel-regex](https://github.com/keellang/keel-regex) — Pure `/ {}` linear-time `O(N × M)` ReDoS-free Thompson NFA + lockstep PikeVM regex engine
 - [keellang/keel-playground](https://github.com/keellang/keel-playground) — Self-hosted `wasm32-wasip1` Browser Playground
 - [keellang/keel-vscode](https://github.com/keellang/keel-vscode) — VS Code / Cursor / Open VSX extension (`keel-lsp`, `keel-fmt`, native debugger)
 - [keellang/keel-web](https://github.com/keellang/keel-web) — Pure-Keel web framework (JSON, router, middleware, `scope`/`resources`, live & test servers)
 - [keellang/keel-contract](https://github.com/keellang/keel-contract) — Pure-Keel interface contract & Z3-backed `opaque` invariant verifier
 - [keellang/keel-ssg](https://github.com/keellang/keel-ssg) — Pure-Keel static page generator powering [keellang.github.io](https://keellang.github.io)
 - [keellang/keel-benchmarks](https://github.com/keellang/keel-benchmarks) — Cross-language 11-benchmark × 3-OS suite (CPU/SIMD, GC, JSON, concurrent, I/O, async)
-- Package managers: [keellang/homebrew-tap](https://github.com/keellang/homebrew-tap) (macOS arm64 & Linux x86_64), [keellang/scoop-bucket](https://github.com/keellang/scoop-bucket) (Windows x64), [keellang/keel-aur](https://github.com/keellang/keel-aur) (Arch Linux AUR)
+- OS package managers: [keellang/homebrew-tap](https://github.com/keellang/homebrew-tap) (macOS arm64 & Linux x86_64), [keellang/scoop-bucket](https://github.com/keellang/scoop-bucket) (Windows x64), [keellang/keel-aur](https://github.com/keellang/keel-aur) (Arch Linux AUR)
 
 ## Install
 
@@ -93,17 +91,17 @@ KEEL_REQUIRE_Z3=1 python3 scripts/test_self_hosted.py --keel target/bootstrap/ke
 ### Package, Parallel Build & Plugin Workflow
 
 ```sh
-keel new my_app && cd my_app
-keel check
-keel test -j 4
-keel build --release -j 4
-keel run -- --arg1
-keel fmt --check
-keel lint --strict-sigs
-keel --list
+tidal new my_app && cd my_app
+tidal check
+tidal test -j 4
+tidal build --release -j 4
+tidal run -- --arg1
+tidal fmt --check
+tidal lint --strict-sigs
+tidal --list
 ```
 
-`keel` provides Cargo-style subcommands: `new`/`init`, `pkg set/info`, `add`/`remove`/`lock`/`fetch`/`update`/`deps`, `override add/remove/list/clear`, `cache gc`, `check`/`build`/`run`/`test` (with `-j N` / `--jobs N` and deterministic DAG-wave parallelism), `install`/`uninstall`/`--list`, and `release-check`. Any unknown subcommand `keel <cmd>` automatically dispatches to `keel-<cmd>` on `${KEEL_HOME:-~/.keel}/bin`, the `keel` executable directory, or `PATH`.
+`tidal` ([keellang/tidal](https://github.com/keellang/tidal)) provides the full Cargo-style workflow (`new`/`init`, `pkg set/info`, `add`/`remove`/`lock`/`fetch`/`update`/`deps`/`metadata`, `override`, `cache gc`, `check`/`build`/`run`/`test`, `install`/`uninstall`/`--list`, `release-check`, and external plugin dispatch) and invokes `keelc` via the `keel.resolved_graph.v1` JSON contract (`--resolved-graph PATH` / `KEELC_RESOLVED_GRAPH`). `keelc` itself can also be invoked directly for single-file and local project compilation (`keelc check`, `keelc build`, `keelc run`, `keelc test`, `--emit-*`, `--dump-*`).
 
 ## Formal Verification
 

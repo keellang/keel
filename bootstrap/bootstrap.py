@@ -652,7 +652,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds-dir", type=Path, default=SEEDS)
     parser.add_argument("--target", choices=["auto", *TRIPLES], default="auto")
-    parser.add_argument("--out", type=Path, default=ROOT / "target/bootstrap" / ("keel" + EXE))
+    parser.add_argument("--out", type=Path, default=ROOT / "target/bootstrap" / ("keelc" + EXE))
     parser.add_argument("--require-no-ocaml", action="store_true")
     parser.add_argument("--archive-commit", help="Expected provenance archive_commit SHA")
     parser.add_argument("--stage1-opt", choices=["-O0", "-O1"], default="-O1",
