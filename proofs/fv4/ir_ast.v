@@ -118,6 +118,7 @@ Inductive ir_opcode : Type :=
 | OpAsyncSpawn
 | OpAsyncAwait
 | OpAsyncScope
+| OpAsyncPool
 | OpParMap
 | OpParReduce
 | OpSimd (op : string).
@@ -426,7 +427,7 @@ Definition is_safepoint_op (op : ir_opcode) : bool :=
   | OpCellNew | OpClosureMake _ | OpCallDirect _ | OpCallIndirect
   | OpEvidenceMake _ | OpCallWitness _ | OpDeferPush | OpDeferRun
   | OpPanic | OpAtomicOp _ | OpMutexOp _ | OpChannelOp _ | OpTaskOp _
-  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpParMap | OpParReduce
+  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpAsyncPool | OpParMap | OpParReduce
   | OpSimd _ => true
   | _ => false
   end.
@@ -462,13 +463,13 @@ Definition intrinsic_op_effects (op : ir_opcode) (arg_tys : list ir_ty) : list s
   | OpTaskOp name, _ =>
       if str_eqb name "join" then ["Async"]
       else if str_eqb name "cancel" then ["Mut"] else []
-  | OpAsyncSpawn, _ | OpAsyncAwait, _ | OpAsyncScope, _ => ["Async"]
+  | OpAsyncSpawn, _ | OpAsyncAwait, _ | OpAsyncScope, _ | OpAsyncPool, _ => ["Async"]
   | _, _ => []
   end.
 
 Definition intrinsic_may_suspend (op : ir_opcode) : bool :=
   match op with
-  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpAsyncIo _ => true
+  | OpAsyncSpawn | OpAsyncAwait | OpAsyncScope | OpAsyncPool | OpAsyncIo _ => true
   | OpChannelOp name => orb (str_eqb name "send") (str_eqb name "recv")
   | OpTaskOp name => str_eqb name "join"
   | _ => false

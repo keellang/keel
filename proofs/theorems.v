@@ -5,7 +5,7 @@
 From KeelProofs Require Export iris_sanity.
 From KeelProofs.c11_spike Require Export verif_gc_core_spike.
 From KeelProofs.fv1 Require Export soundness never_exhaustiveness.
-From KeelProofs.fv2 Require Export csl_soundness.
+From KeelProofs.fv2 Require Export csl_soundness quiescence_soundness.
 From KeelProofs.fv3a Require Export gc_soundness.
 From KeelProofs.fv3b Require Export gc_refinement.
 From KeelProofs.fv4 Require Export ir_validate_soundness backend_guards_soundness.
@@ -56,6 +56,7 @@ Definition m4_fv2_mutex_guard_law3_and_poisoning := fv2_mutex_guard_law3_and_poi
 Definition m4_fv2_channel_sendable_transfer := fv2_channel_sendable_transfer.
 Definition m4_fv2_async_scope_lifo_cancellation := fv2_async_scope_lifo_cancellation.
 Definition m4_fv2_defer_and_recover_cancel_preservation := fv2_defer_and_recover_cancel_preservation.
+Definition gamma_p3_quiescence_conservation := gamma_p3_quiescence_conservation_sound.
 
 (* v0.7 Final Delivery Gate — FV-3b: Deductive C11 GC Core Verification & FV-3a Refinement *)
 Definition fv3b_gc_core_bridge_constants := fv3b_bridge_constants.

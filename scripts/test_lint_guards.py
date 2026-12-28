@@ -465,6 +465,10 @@ class TestLintGuards(unittest.TestCase):
                 "static inline int64_t keel_atomic_load_i64(const int64_t *p) {\n#error x\n}\n"
                 "static inline void keel_atomic_store_i64(int64_t *p, int64_t v) {\n#error x\n}\n"
                 "static inline int keel_atomic_cas_i64(int64_t *p, int64_t *e, int64_t d) {\n#error x\n}\n"
+                "static inline uint64_t keel_atomic_load_u64(const uint64_t *p) {\n#error x\n}\n"
+                "static inline void keel_atomic_store_u64(uint64_t *p, uint64_t v) {\n#error x\n}\n"
+                "static inline uint64_t keel_atomic_fetch_add_u64(uint64_t *p, uint64_t d) {\n#error x\n}\n"
+                "static inline bool keel_atomic_cas_u64(uint64_t *p, uint64_t *e, uint64_t d) {\n#error x\n}\n"
                 "static inline uintptr_t keel_atomic_load_ptr(const uintptr_t *p) {\n#error x\n}\n"
                 "static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) {\n#error x\n}\n"
             ))
@@ -485,6 +489,16 @@ class TestLintGuards(unittest.TestCase):
                 "  size_t i = (1 + 2) % cap;\n"
                 "  (void)i;\n"
                 "}\n"
+                "static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {\n"
+                "  return scope_child_unjoined_failure(rt, f) ? 1 : 0;\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_reactor.c", (
+                "static void win_sleep_hires_ms(uint32_t ms);\n"
+                "void reactor_ok(KeelReactor *r, size_t slots) {\n"
+                "  void *buf = realloc(NULL, slots * 8);\n"
+                "  (void)r; (void)buf;\n"
+                "}\n"
             ))
             _write(r, "runtime/native/keel_par.c", (
                 "static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) {\n"
@@ -498,11 +512,15 @@ class TestLintGuards(unittest.TestCase):
             lg.check_concurrency_runtime_invariants(r, rep_ok)
             self.assertEqual(rep_ok.errors, [])
 
-            # Inject all regression classes (non-atomic fallbacks, missing r.vars, atomic/mutex/channel/par).
+            # Inject all regression classes (non-atomic fallbacks, missing r.vars, atomic/mutex/channel/par/reactor/scope).
             _write(r, "runtime/native/keel_rt_internal.h", (
                 "static inline int64_t keel_atomic_load_i64(const int64_t *p) { return *p; }\n"
                 "static inline void keel_atomic_store_i64(int64_t *p, int64_t v) { *p = v; }\n"
                 "static inline int keel_atomic_cas_i64(int64_t *p, int64_t *e, int64_t d) { (void)p;(void)e;(void)d;return 0; }\n"
+                "static inline uint64_t keel_atomic_load_u64(const uint64_t *p) { return *p; }\n"
+                "static inline void keel_atomic_store_u64(uint64_t *p, uint64_t v) { *p = v; }\n"
+                "static inline uint64_t keel_atomic_fetch_add_u64(uint64_t *p, uint64_t d) { return *p += d; }\n"
+                "static inline bool keel_atomic_cas_u64(uint64_t *p, uint64_t *e, uint64_t d) { (void)p;(void)e;(void)d;return false; }\n"
                 "static inline uintptr_t keel_atomic_load_ptr(const uintptr_t *p) { return *p; }\n"
                 "static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) { *p = v; }\n"
             ))
@@ -522,6 +540,17 @@ class TestLintGuards(unittest.TestCase):
                 "  size_t i = (1 + 2) & (cap - 1);\n"
                 "  (void)i;\n"
                 "}\n"
+                "static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {\n"
+                "  KeelObjTask *t = NULL;\n"
+                "  return (*t).outcome_failure ? 1 : 0;\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_reactor.c", (
+                "void bad_reactor(KeelReactor *r) {\n"
+                "  void *old = r->slots;\n"
+                "  r->slots = realloc(old, 1024);\n"
+                "  (win_sleep_hires_ms)(5);\n"
+                "}\n"
             ))
             _write(r, "runtime/native/keel_par.c", (
                 "static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) {\n"
@@ -535,7 +564,7 @@ class TestLintGuards(unittest.TestCase):
             rep_bad = lg.GuardReport()
             lg.check_concurrency_runtime_invariants(r, rep_bad)
             errs = _rules_with(rep_bad, "LG-020")
-            self.assertEqual(len(errs), 12)
+            self.assertEqual(len(errs), 20)
 
     def test_live_repo_zero_errors(self):
         report = lg.run_all_guards(REPO_ROOT)

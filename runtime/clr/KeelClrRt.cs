@@ -748,6 +748,15 @@ namespace Keel.Clr
                         Val[] callArgs = fi.ParamCount == cb.ClosureCaps().Length ? Val.EmptyVals : new Val[] { scope };
                         return PauseClosure(cb, callArgs, at, f.Depth + 1, Continuation.ScopeExit);
                     }
+                case "async_pool":
+                    {
+                        if (xs[0].I <= 0L) return PauseErr(Failure.Simple(at, "async.pool requires threads >= 1"));
+                        Val scope = _sched.EnterScope(at);
+                        Val cb = xs[1];
+                        FuncInfo fi = _funcs[cb.S];
+                        Val[] callArgs = fi.ParamCount == cb.ClosureCaps().Length ? Val.EmptyVals : new Val[] { scope };
+                        return PauseClosure(cb, callArgs, at, f.Depth + 1, Continuation.ScopeExit);
+                    }
                 case "par_map":
                     return ExecParMap(f, xs[0], xs[1], at);
                 case "par_reduce":

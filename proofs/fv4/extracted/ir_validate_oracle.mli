@@ -177,6 +177,7 @@ module KeelIrAst :
   | OpAsyncSpawn
   | OpAsyncAwait
   | OpAsyncScope
+  | OpAsyncPool
   | OpParMap
   | OpParReduce
   | OpSimd of char list
@@ -633,6 +634,9 @@ val check_async_spawn :
   KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
 
 val check_async_scope :
+  KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
+
+val check_async_pool :
   KeelIrAst.ir_ty list -> (char list, KeelIrAst.ir_ty) sum
 
 val check_par_map :

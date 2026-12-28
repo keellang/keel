@@ -1360,14 +1360,19 @@ int32_t keel_rt_trace(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t msg_slo
         return keel_raise_fatal(rt, "invalid verified IR: Trace", keel_no_span());
     }
     if (!rt->ctfe_budget) {
-        if (rt->trace_count == rt->trace_cap) {
-            size_t new_cap = rt->trace_cap ? rt->trace_cap * 2 : 32;
-            KeelVal *nb = (KeelVal *)realloc(rt->traces, new_cap * sizeof(KeelVal));
-            if (!nb) abort();
-            rt->traces = nb;
-            rt->trace_cap = new_cap;
+        if (rt->exec && (rt->is_worker_shard || rt->exec->mt_active)) {
+            KeelObjString *s = (KeelObjString *)o;
+            keel_exec_record_trace(rt->exec, s->data, s->len);
+        } else {
+            if (rt->trace_count == rt->trace_cap) {
+                size_t new_cap = rt->trace_cap ? rt->trace_cap * 2 : 32;
+                KeelVal *nb = (KeelVal *)realloc(rt->traces, new_cap * sizeof(KeelVal));
+                if (!nb) abort();
+                rt->traces = nb;
+                rt->trace_cap = new_cap;
+            }
+            rt->traces[rt->trace_count++] = mv;
         }
-        rt->traces[rt->trace_count++] = mv;
     }
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;
@@ -1380,31 +1385,33 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
         if (v.tag != KEEL_VAL_INT && v.tag != KEEL_VAL_BOOL) {
             return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic.new", span_id);
         }
-        KeelObjAtomic *a = (KeelObjAtomic *)keel_gc_alloc_old(rt, KEEL_OBJ_ATOMIC, sizeof(KeelObjAtomic));
-        a->val_kind = (uint8_t)v.tag;
-        keel_atomic_store_i64(&a->payload, (v.tag == KEEL_VAL_BOOL) ? (v.payload != 0 ? 1 : 0) : v.payload);
+        int64_t init = (v.tag == KEEL_VAL_BOOL) ? (v.payload != 0 ? 1 : 0) : v.payload;
+        KeelSharedAtomic *sa = keel_shared_atomic_new(rt->exec, (uint8_t)v.tag, init);
+        KeelObjAtomic *a = keel_wrap_shared_atomic(rt, sa);
+        keel_shared_release(&sa->hdr);
         frame->hdr.slots[dst] = keel_val_obj(&a->hdr);
         return KEEL_OK;
     }
     if (argc < 1) return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic_op", span_id);
     KeelObjAtomic *a = (KeelObjAtomic *)keel_val_as_obj(frame->hdr.slots[args[0]]);
-    if (!a || a->hdr.kind != KEEL_OBJ_ATOMIC) {
+    if (!a || a->hdr.kind != KEEL_OBJ_ATOMIC || !a->shared) {
         return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic_op", span_id);
     }
+    KeelSharedAtomic *sa = a->shared;
     switch (op[0]) {
     case 'f':
         if (strcmp(op, "fetch_add") == 0 && argc == 2) {
             KeelVal delta = frame->hdr.slots[args[1]];
-            if (a->val_kind != (uint8_t)KEEL_VAL_INT || delta.tag != KEEL_VAL_INT) {
+            if (sa->val_kind != (uint8_t)KEEL_VAL_INT || delta.tag != KEEL_VAL_INT) {
                 return keel_raise_fatal_span_id(rt, "invalid verified IR: fetch_add", span_id);
             }
-            int64_t old = keel_atomic_load_i64(&a->payload);
+            int64_t old = keel_atomic_load_i64(&sa->payload);
             for (;;) {
                 int64_t sum = 0;
                 if (!keel_int_checked_add(old, delta.payload, &sum)) {
                     return keel_raise_panic(rt, frame, "integer overflow", span_id);
                 }
-                if (keel_atomic_cas_i64(&a->payload, &old, sum)) {
+                if (keel_atomic_cas_i64(&sa->payload, &old, sum)) {
                     break;
                 }
             }
@@ -1415,8 +1422,8 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
     case 'l':
         if (strcmp(op, "load") == 0 && argc == 1) {
             KeelVal out;
-            out.tag = (int64_t)a->val_kind;
-            out.payload = keel_atomic_load_i64(&a->payload);
+            out.tag = (int64_t)sa->val_kind;
+            out.payload = keel_atomic_load_i64(&sa->payload);
             frame->hdr.slots[dst] = out;
             return KEEL_OK;
         }
@@ -1424,11 +1431,11 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
     case 's':
         if (strcmp(op, "store") == 0 && argc == 2) {
             KeelVal v = frame->hdr.slots[args[1]];
-            if (v.tag != (int64_t)a->val_kind) {
+            if (v.tag != (int64_t)sa->val_kind) {
                 return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic.store", span_id);
             }
-            int64_t nv = (a->val_kind == (uint8_t)KEEL_VAL_BOOL) ? (v.payload != 0 ? 1 : 0) : v.payload;
-            keel_atomic_store_i64(&a->payload, nv);
+            int64_t nv = (sa->val_kind == (uint8_t)KEEL_VAL_BOOL) ? (v.payload != 0 ? 1 : 0) : v.payload;
+            keel_atomic_store_i64(&sa->payload, nv);
             frame->hdr.slots[dst] = keel_val_unit();
             return KEEL_OK;
         }
@@ -1437,16 +1444,16 @@ int32_t keel_rt_atomic_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char 
         if (strcmp(op, "compare_exchange") == 0 && argc == 3) {
             KeelVal expected = frame->hdr.slots[args[1]];
             KeelVal next = frame->hdr.slots[args[2]];
-            if (expected.tag != (int64_t)a->val_kind || next.tag != (int64_t)a->val_kind) {
+            if (expected.tag != (int64_t)sa->val_kind || next.tag != (int64_t)sa->val_kind) {
                 return keel_raise_fatal_span_id(rt, "invalid verified IR: Atomic.compare_exchange", span_id);
             }
-            int64_t old_payload = (a->val_kind == (uint8_t)KEEL_VAL_BOOL)
+            int64_t old_payload = (sa->val_kind == (uint8_t)KEEL_VAL_BOOL)
                 ? (expected.payload != 0 ? 1 : 0) : expected.payload;
-            int64_t next_payload = (a->val_kind == (uint8_t)KEEL_VAL_BOOL)
+            int64_t next_payload = (sa->val_kind == (uint8_t)KEEL_VAL_BOOL)
                 ? (next.payload != 0 ? 1 : 0) : next.payload;
-            bool equal = keel_atomic_cas_i64(&a->payload, &old_payload, next_payload);
+            bool equal = keel_atomic_cas_i64(&sa->payload, &old_payload, next_payload);
             KeelVal old;
-            old.tag = (int64_t)a->val_kind;
+            old.tag = (int64_t)sa->val_kind;
             old.payload = old_payload;
             size_t mark = rt->temp_root_count;
             size_t r_old = keel_gc_root_push(rt, old);

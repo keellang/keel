@@ -496,6 +496,17 @@ Definition check_async_scope (args : list ir_ty) : sum string ir_ty :=
   | _ => inl "async.scope expects 1 callback"
   end.
 
+Definition check_async_pool (args : list ir_ty) : sum string ir_ty :=
+  match args with
+  | [TInt; cb] =>
+      match callback_sig cb with
+      | Some ([], ret, _) => inr ret
+      | Some ([TScopedView "AsyncScope" []], ret, _) => inr ret
+      | _ => inl "async.pool callback signature mismatch"
+      end
+  | _ => inl "async.pool expects (Int, callback)"
+  end.
+
 Definition check_par_map (schemas : list (string * ir_schema)) (fns : list ir_func)
     (args : list ir_ty) : sum string ir_ty :=
   match args with

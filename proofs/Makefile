@@ -20,6 +20,7 @@ VFILES := \
 	fv2/csl_cancel.v \
 	fv2/csl_rules.v \
 	fv2/csl_soundness.v \
+	fv2/quiescence_soundness.v \
 	fv3a/gc_model.v \
 	fv3a/gc_invariants.v \
 	fv3a/gc_soundness.v \
@@ -77,7 +78,7 @@ fv4/ir_validate_soundness.vo: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_valid
 cabi_check/cabi_check_specs.vo: cabi_check/keel_cabi_check_clight.vo
 cabi_check/verif_cabi_check.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
 cabi_check/verif_cabi_module.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
-theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv1/never_exhaustiveness.vo fv2/csl_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo fv4/backend_guards_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
+theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv1/never_exhaustiveness.vo fv2/csl_soundness.vo fv2/quiescence_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo fv4/backend_guards_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
 
 check-clight-gc:
 	@set -e; \
@@ -143,6 +144,7 @@ check-coqchk-rec: all
 	  KeelProofs.fv2.csl_cancel \
 	  KeelProofs.fv2.csl_rules \
 	  KeelProofs.fv2.csl_soundness \
+	  KeelProofs.fv2.quiescence_soundness \
 	  KeelProofs.fv3a.gc_model \
 	  KeelProofs.fv3a.gc_invariants \
 	  KeelProofs.fv3a.gc_soundness \

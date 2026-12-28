@@ -571,6 +571,11 @@ class Runtime {
     return child;
   }
 
+  execAsyncPool(task, depth, at, threads, cb) {
+    if (threads <= 0n) throw new Panic("async.pool requires threads >= 1", at);
+    return this.execAsyncScope(task, depth, at, cb);
+  }
+
   execAsyncScope(task, depth, at, cb) {
     const nextDepth = depth + 1;
     return scope(at, task, children => {
@@ -861,6 +866,12 @@ class Runtime {
         return yield* scope(at, f.task, children => {
           const params = this.functions.get(a.name).params;
           return call(a.name, params.length === a.captures.length ? a.captures : a.captures.concat([{ k: "scope", children }]));
+        });
+      case "Async_pool":
+        if (a <= 0n) throw new Panic("async.pool requires threads >= 1", at);
+        return yield* scope(at, f.task, children => {
+          const params = this.functions.get(b.name).params;
+          return call(b.name, params.length === b.captures.length ? b.captures : b.captures.concat([{ k: "scope", children }]));
         });
       case "Par_map": return yield* this.execParMap(f, at, call, a, b);
       case "Par_reduce": return yield* this.execParReduce(f, at, call, a, b);

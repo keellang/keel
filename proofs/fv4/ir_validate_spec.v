@@ -980,6 +980,14 @@ Definition check_instr_effects_and_typing (p : ir_program) (f : ir_func)
                      "INV-019: async.scope callback effect exceeds caller effect row"
       | _ => inr tt
       end)
+  | OpAsyncPool =>
+      bind_res (check_builtin_result (check_async_pool arg_tys) i.(i_ty)) (fun _ =>
+      match arg_tys with
+      | [_; cb] =>
+          check_cond (eff_subb (non_poly_effs f.(fn_eff_params) (callback_effects cb)) f.(fn_effects))
+                     "INV-019: async.pool callback effect exceeds caller effect row"
+      | _ => inr tt
+      end)
   | OpParMap =>
       check_builtin_result (check_par_map p.(p_schemas) p.(p_functions) arg_tys) i.(i_ty)
   | OpParReduce =>

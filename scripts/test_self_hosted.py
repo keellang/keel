@@ -1875,6 +1875,54 @@ def suite_five_way_parity(keel):
                 )
             return 5
 
+        def _check_async_pool():
+            ap_src = os.path.join(tmp, "async_pool_parity.keel")
+            ap_wasm = os.path.join(tmp, "async_pool_parity.wasm")
+            write_file(
+                ap_src,
+                "fn main() -> Int / {Async, Mut, IO} {\n"
+                "  let acc = Atomic[Int].new(0)\n"
+                "  let mtx = Mutex[Int].new(0)\n"
+                "  let ch = Channel[Int].new()\n"
+                "  let outer = await async.pool(4, _ => {\n"
+                "    let t1 = await async.spawn(() => {\n"
+                "      ignore(acc.fetch_add(10))\n"
+                "      mtx.with_lock(g => g.set(g.get() + 10))\n"
+                "      await ch.send(10)\n"
+                "    })\n"
+                "    let inner = await async.pool(2, () => {\n"
+                "      let t2 = await async.spawn(() => {\n"
+                "        await net.sleep_ms(10)\n"
+                "        ignore(acc.fetch_add(20))\n"
+                "        mtx.with_lock(g => g.set(g.get() + 20))\n"
+                "        await ch.send(20)\n"
+                "      })\n"
+                "      ignore(await t2.join())\n"
+                "      20\n"
+                "    })\n"
+                "    ignore(await t1.join())\n"
+                "    inner + 10\n"
+                "  })\n"
+                "  let a = match await ch.recv() { .Some(v) => v, .None => 0 }\n"
+                "  let b = match await ch.recv() { .Some(v) => v, .None => 0 }\n"
+                "  let ran = Atomic[Int].new(0)\n"
+                "  let m0 = match recover { ignore(await async.pool(0, _ => { ignore(ran.fetch_add(1)); 1 })); 1 } { .Err(e) => e.primary, .Ok(_) => \"\" }\n"
+                "  let bad_ok = if m0 == \"async.pool requires threads >= 1\" && ran.load() == 0 { 1 } else { 0 }\n"
+                "  outer + a + b + mtx.with_lock(g => g.get()) + acc.load() + bad_ok\n"
+                "}\n",
+            )
+            ev_o = run_cmd([keel, "--file", ap_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            vm_o = run_cmd([keel, "--run-wasm", "--file", ap_src]).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            nat_o = run_cmd([keel, "--run-native", "--file", ap_src], env=make_env({"KEEL_ASYNC_THREADS": "4"})).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            run_cmd([keel, "--emit-wasm", ap_wasm, "--file", ap_src])
+            v8_o = json.loads(run_cmd([node, "--input-type=module", "-e", node_script, ap_wasm]).stdout.decode("utf-8"))
+            want = "value: 121\ntrace: []"
+            v8_str = f"value: {v8_o['value']}\ntrace: []"
+            assert ev_o == want and vm_o == want and nat_o == want and v8_str == want, (
+                f"async.pool parity mismatch: ev={ev_o!r} vm={vm_o!r} nat={nat_o!r} v8={v8_str!r}"
+            )
+            return 4
+
         tasks = [
             *[lambda r=r, ev=ev, et=et: _check_fixture(r, ev, et) for r, ev, et in fixtures],
             _check_abi_v9,
@@ -1891,6 +1939,7 @@ def suite_five_way_parity(keel):
             _check_par_skew_and_probe,
             _check_loopguard_v2,
             _check_absdiff_diamond,
+            _check_async_pool,
         ]
         checks += sum(parallel_call(tasks))
     return checks

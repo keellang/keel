@@ -1963,6 +1963,7 @@ public final class KeelRt {
     public static int taskOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) { return KeelAsyncOps.taskOp(rt, f, op, args, dst, nextPc, spanId); }
     public static int asyncAwait(KeelRt rt, Frame f, Object val, int dst, int nextPc, int spanId) { return KeelAsyncOps.asyncAwait(rt, f, val, dst, nextPc, spanId); }
     public static int asyncScope(KeelRt rt, Frame f, Object cbObj, int dst, int nextPc, int spanId) { return KeelAsyncOps.asyncScope(rt, f, cbObj, dst, nextPc, spanId); }
+    public static int asyncPool(KeelRt rt, Frame f, Object threadsObj, Object cbObj, int dst, int nextPc, int spanId) { return KeelAsyncOps.asyncPool(rt, f, threadsObj, cbObj, dst, nextPc, spanId); }
     public static int parMap(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) { return KeelAsyncOps.parMap(rt, f, listObj, cbObj, dst, nextPc, spanId); }
     public static int parReduce(KeelRt rt, Frame f, Object listObj, Object cbObj, int dst, int nextPc, int spanId) { return KeelAsyncOps.parReduce(rt, f, listObj, cbObj, dst, nextPc, spanId); }
     public static int ioOp(KeelRt rt, Frame f, String op, Object[] args, int dst, int nextPc, int spanId) { return KeelAsyncOps.ioOp(rt, f, op, args, dst, nextPc, spanId); }
