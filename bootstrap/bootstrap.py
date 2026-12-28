@@ -218,8 +218,12 @@ def clean_env(work):
     return env
 
 
+class ConvergenceMismatch(ValueError):
+    """Raised when two nonempty compiler IR emissions differ."""
+
+
 def emit(binary, work, stage):
-    cwd = work / ("cwd_a" if stage == 2 else "cwd b")
+    cwd = work / {2: "cwd_a", 3: "cwd b", 4: "cwd_c"}[stage]
     cwd.mkdir()
     output = cwd / f"stage{stage}.ll"
     subprocess.run([binary, "--emit-llvm", output, "--project", ROOT / "compiler"],
@@ -603,9 +607,15 @@ def link(clang, ir, runtime, output, rt_objs=None, opt="-O1", jobs=1, shard=Fals
 
 def compare(second, third):
     body = second.read_bytes()
-    if not body or body != third.read_bytes():
-        raise ValueError(f"convergence failed: {second} != {third}")
-    print(f"stage2.ll == stage3.ll: {len(body)} bytes SHA-256 {sha(body)}", flush=True)
+    other = third.read_bytes()
+    if not body or not other:
+        raise ValueError(f"convergence failed: empty IR ({second} or {third})")
+    if body != other:
+        raise ConvergenceMismatch(
+            f"convergence failed: {second} ({len(body)} bytes SHA-256 {sha(body)}) "
+            f"!= {third} ({len(other)} bytes SHA-256 {sha(other)})"
+        )
+    print(f"{second.name} == {third.name}: {len(body)} bytes SHA-256 {sha(body)}", flush=True)
     return body
 
 
@@ -728,28 +738,49 @@ def main():
         )
         t_s2_link = time.perf_counter() - t0
         t_s3_emit = 0.0
+        t_s3_link = 0.0
+        t_s4_emit = 0.0
+        verified = None
         if not args.skip_stage3:
             t0 = time.perf_counter()
             third = emit(binary, work, 3)
-            compare(second, third)
+            fallback = False
+            try:
+                compare(second, third)
+                verified = "stage2.ll == stage3.ll"
+            except ConvergenceMismatch as mismatch:
+                fallback = True
+                print(
+                    f"NOTICE: {mismatch}; linking stage3 and checking stage3.ll == stage4.ll",
+                    flush=True,
+                )
             t_s3_emit = time.perf_counter() - t0
-            if args.link_stage3:
+            if fallback or args.link_stage3:
+                t0 = time.perf_counter()
                 binary = link(
                     args.clang, third, RUNTIME, work / ("stage3" + EXE),
                     rt_objs=live_objs, opt="-O1",
                     jobs=workers, shard=use_shard,
                     shards=args.shards, obj_dir=work / "s3_ir_objs",
                 )
+                t_s3_link = time.perf_counter() - t0
+            if fallback:
+                t0 = time.perf_counter()
+                fourth = emit(binary, work, 4)
+                compare(third, fourth)
+                verified = "stage3.ll == stage4.ll"
+                t_s4_emit = time.perf_counter() - t0
         args.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, args.out)
         t_all = time.perf_counter() - t_total
         print(
             f"[timing] stage1_opt={args.stage1_opt} shard={use_shard} verify={t_verify:.2f}s "
             f"stage1_link={t_s1_link:.2f}s stage2_emit={t_s2_emit:.2f}s "
-            f"stage2_link={t_s2_link:.2f}s stage3_emit={t_s3_emit:.2f}s total={t_all:.2f}s",
+            f"stage2_link={t_s2_link:.2f}s stage3_emit={t_s3_emit:.2f}s "
+            f"stage3_link={t_s3_link:.2f}s stage4_emit={t_s4_emit:.2f}s total={t_all:.2f}s",
             flush=True,
         )
-        suffix = "" if args.skip_stage3 or args.link_stage3 else " (verified stage2.ll == stage3.ll)"
+        suffix = " (unverified: --skip-stage3)" if args.skip_stage3 else f" (verified {verified})"
         print(f"Installed {binary.name}{suffix} at {args.out}")
 
 

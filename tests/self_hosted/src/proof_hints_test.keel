@@ -616,3 +616,157 @@ pub fn test_hints_cli_flags_and_digest_isolation() -> Result[Unit, String] / {IO
   }
   .Ok(unit)
 }
+
+fn sh_single_quote(s: String) -> String / {} {
+  let b = s.bytes()
+  let bs = Bytes.build { out =>
+    out.push_byte(39)
+    let mut i = 0
+    while i < b.len {
+      if b[i] == 39 {
+        out.push_string("'\\''")
+      } else {
+        out.push_byte(b[i])
+      }
+      i = i + 1
+    }
+    out.push_byte(39)
+  }
+  match bs.to_string() {
+    .Ok(q) => q,
+    .Err(e) => panic(e)
+  }
+}
+
+fn write_z3_stub(path: String, batch_reply: String, solo_lines: List[String], solo_exit: Int) -> Result[Unit, String] / IO {
+  let calls_ref = "$".concat("{0%.sh}.calls")
+  let solo_prints = solo_lines.map(ln => "  printf '%s\\n' ${sh_single_quote(ln)}\n").join("")
+  let script = "#!/bin/sh\nif [ \"$2\" = \"-in\" ]; then\n  printf '1\\n' >> \"${calls_ref}\"\n${solo_prints}  exit ${solo_exit}\nelse\n  printf 'keel-0\\n%s\\n' ${sh_single_quote(batch_reply)}\nfi\n"
+  io.write_file(path, script)?
+  let (code, _, err) = io.run("chmod", ["+x", path])?
+  if code != 0 {
+    let err_s = match err.to_string() { .Ok(s) => s, .Err(_) => "" }
+    return .Err("chmod failed for z3 stub ${path}: ${err_s}")
+  }
+  .Ok(unit)
+}
+
+fn count_lines_bytes(bs: Bytes) -> Int / {} {
+  let mut n = 0
+  let mut i = 0
+  while i < bs.len {
+    if bs[i] == 10 { n = n + 1 }
+    i = i + 1
+  }
+  n
+}
+
+pub fn test_hints_exact_unknown_single_standalone_retry() -> Result[Unit, String] / {IO, Mut} {
+  if io.platform().0 == "windows" { return .Ok(unit) }
+  let tmp_root = match io.get_env("TMPDIR") {
+    .Ok(.Some(v)) if v != "" => v,
+    _ => "/tmp"
+  }
+  let dir = "${tmp_root}/keel-z3-stub-${io.pid()}-${io.monotonic_ns()}"
+  io.create_dir(dir)?
+  defer {
+    match io.read_dir(dir) {
+      .Ok(names) => names.for_each(name => ignore(io.remove_file("${dir}/${name}"))),
+      .Err(_) => unit
+    }
+    ignore(io.remove_dir(dir))
+  }
+  let src = """
+    fn guarded_add(x: Int, y: Int) -> Int / {} {
+      if x >= 0 && x <= 100 && y >= 0 && y <= 100 { x + y } else { 0 }
+    }
+    fn main() -> Int / {} = guarded_add(20, 22)
+  """
+  let unopt = ir_source.lower("retry_stub.keel", src)?
+  let (b_add, r_add) = find_instr_op(find_func(unopt, "guarded_add")?, .Binary("+"))?
+  let json = "{\"schema\":\"keel.opt_hints.v1\",\"trusted\":false,\"hints\":[{\"kind\":\"no_overflow\",\"func\":\"guarded_add\",\"block\":${b_add},\"dst\":${r_add},\"trusted\":false}]}"
+
+  // 1. unknown -> unsat: accepted on standalone retry (called exactly once).
+  let s1 = "${dir}/u_unsat.sh"
+  let c1 = "${dir}/u_unsat.calls"
+  write_z3_stub(s1, "unknown", ["unsat"], 0)?
+  let (hinted1, st1) = ov_z3.apply_opt_hints_with_z3(s1, unopt, json, true, 15)?
+  if st1.has_applied != 1 || st1.has_rejected != 0 {
+    return .Err("unknown->unsat: expected applied=1 rejected=0, got ${st1.has_applied}/${st1.has_rejected}")
+  }
+  if !has_instr_op(find_func(hinted1, "guarded_add")?, .IntOp("wrapping_add")) {
+    return .Err("unknown->unsat: expected wrapping_add rewrite")
+  }
+  if count_lines_bytes(io.read_file_bytes(c1)?) != 1 {
+    return .Err("unknown->unsat: expected exactly 1 standalone retry")
+  }
+
+  // 2. unknown -> sat: rejected with counterexample semantics (called once per call).
+  let s2 = "${dir}/u_sat.sh"
+  let c2 = "${dir}/u_sat.calls"
+  write_z3_stub(s2, "unknown", ["sat"], 0)?
+  let (_, st2) = ov_z3.apply_opt_hints_with_z3(s2, unopt, json, false, 15)?
+  if st2.has_applied != 0 || st2.has_rejected != 1 {
+    return .Err("unknown->sat: expected applied=0 rejected=1, got ${st2.has_applied}/${st2.has_rejected}")
+  }
+  match ov_z3.apply_opt_hints_with_z3(s2, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "E_OPT_HINT_REJECTED") && str_contains(e, "SAT counterexample") => unit,
+    _ => return .Err("unknown->sat strict: expected SAT counterexample rejection")
+  }
+  if count_lines_bytes(io.read_file_bytes(c2)?) != 2 {
+    return .Err("unknown->sat: expected 1 standalone retry per call")
+  }
+
+  // 3. unknown -> unknown: persistent unknown remains rejected (called once per call).
+  let s3 = "${dir}/u_unk.sh"
+  let c3 = "${dir}/u_unk.calls"
+  write_z3_stub(s3, "unknown", ["unknown"], 0)?
+  let (_, st3) = ov_z3.apply_opt_hints_with_z3(s3, unopt, json, false, 15)?
+  if st3.has_applied != 0 || st3.has_rejected != 1 {
+    return .Err("unknown->unknown: expected applied=0 rejected=1, got ${st3.has_applied}/${st3.has_rejected}")
+  }
+  match ov_z3.apply_opt_hints_with_z3(s3, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "E_OPT_HINT_REJECTED") && str_contains(e, "unknown") => unit,
+    _ => return .Err("unknown->unknown strict: expected unknown rejection")
+  }
+  if count_lines_bytes(io.read_file_bytes(c3)?) != 2 {
+    return .Err("unknown->unknown: expected 1 standalone retry per call")
+  }
+
+  // 4. sat -> unsat: validated batch SAT must NEVER be discharged by retry.
+  let s4 = "${dir}/sat_unsat.sh"
+  let c4 = "${dir}/sat_unsat.calls"
+  write_z3_stub(s4, "sat", ["unsat"], 0)?
+  let (_, st4) = ov_z3.apply_opt_hints_with_z3(s4, unopt, json, false, 15)?
+  if st4.has_applied != 0 || st4.has_rejected != 1 {
+    return .Err("sat->unsat: expected applied=0 rejected=1, got ${st4.has_applied}/${st4.has_rejected}")
+  }
+  match ov_z3.apply_opt_hints_with_z3(s4, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "E_OPT_HINT_REJECTED") && str_contains(e, "SAT counterexample") => unit,
+    _ => return .Err("sat->unsat strict: validated SAT must remain rejected")
+  }
+  if count_lines_bytes(io.read_file_bytes(c4)?) != 2 {
+    return .Err("sat->unsat: expected 1 standalone call per invocation")
+  }
+
+  // 5. Malformed standalone replies and nonzero exit must fail closed (never accept unsat).
+  let s5 = "${dir}/u_unsat_sat.sh"
+  write_z3_stub(s5, "unknown", ["unsat", "sat"], 0)?
+  match ov_z3.apply_opt_hints_with_z3(s5, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "unexpected output") => unit,
+    _ => return .Err("unknown->unsat+sat must fail closed as unexpected output")
+  }
+  let s6 = "${dir}/u_unsat_err.sh"
+  write_z3_stub(s6, "unknown", ["unsat", "(error \"invalid assertion\")"], 0)?
+  match ov_z3.apply_opt_hints_with_z3(s6, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "unexpected output") => unit,
+    _ => return .Err("unknown->unsat+error must fail closed as unexpected output")
+  }
+  let s7 = "${dir}/u_unsat_exit2.sh"
+  write_z3_stub(s7, "unknown", ["unsat"], 2)?
+  match ov_z3.apply_opt_hints_with_z3(s7, unopt, json, true, 15) {
+    .Err(e) if str_contains(e, "exited 2") => unit,
+    _ => return .Err("unknown->unsat exit 2 must fail closed")
+  }
+  .Ok(unit)
+}
