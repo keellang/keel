@@ -347,3 +347,143 @@ pub fn test_unboxed_ssa_runtime_semantics_and_panics() -> Result[Unit, String] /
   }
   .Ok(unit)
 }
+
+record PolyScalarOps[A, B](check_a: fn(A) -> Bool / {}, check_b: fn(B) -> Bool / {})
+
+fn poly_sync_scalar_check[A: Data, B: Data](ops: PolyScalarOps[A, B], a1: A, a2: A, b: B, depth: Int) -> Bool / {} {
+  let ca = ops.check_a
+  let cb = ops.check_b
+  let ok = ca(a1) && ca(a2) && cb(b) && (a1 == a2) && (depth >= 0)
+  if depth <= 0 {
+    return ok && (a1 == a2) && cb(b)
+  }
+  let mut k = 0
+  while k < 2 { k = k + 1 }
+  ok && (k == 2) && poly_sync_scalar_check[A, B](ops, a1, a2, b, depth - 1)
+}
+
+fn poly_sync_imm_entry(ops: PolyScalarOps[Int, Float], x: Int, y: Float) -> Bool / {} {
+  let mut k = 0
+  while k < 2 { k = k + 1 }
+  (k == 2) && poly_sync_scalar_check[Int, Float](ops, x, x, y, 0)
+}
+
+fn poly_sync_tail_update(x: Int, target: Int, steps: Int) -> Bool / {} {
+  let mut k = 0
+  while k < 2 { k = k + 1 }
+  if steps <= 0 {
+    let ops = PolyScalarOps[Int, Bool](v => v == target, b => b)
+    return (k == 2) && poly_sync_scalar_check[Int, Bool](ops, x, x, true, 0)
+  }
+  poly_sync_tail_update(x + 1, target, steps - 1)
+}
+
+fn slice_from(hay: String, marker: String) -> Option[String] / {} = match find_sub(hay, marker) {
+  .Some(idx) => {
+    let hb = hay.bytes()
+    match hb[idx..<hb.len].to_string() { .Ok(s) => .Some(s), .Err(_) => .None }
+  },
+  .None => .None
+}
+
+fn slice_unbox_body(ll: String, fn_marker: String) -> Option[String] / {} {
+  let after_fn = match slice_from(ll, fn_marker) { .Some(s) => s, .None => return .None }
+  let chunk = slice_before(after_fn, "\n; fn ")
+  match slice_from(chunk, "define internal fastcc i32 @keel_unbox_") {
+    .Some(ub) => .Some(slice_before(ub, "\n}\n")),
+    .None => .None
+  }
+}
+
+fn poly_sync_deep_concrete(depth: Int) -> Int / {} {
+  let mut k = 0
+  while k < 2 { k = k + 1 }
+  if depth <= 0 {
+    let v = k + 40
+    let ops = PolyScalarOps[Int, Rune](x => x == 42, r => r == 'Z')
+    return if poly_sync_scalar_check[Int, Rune](ops, v, v, 'Z', 0) { 1 } else { 0 }
+  }
+  1 + poly_sync_deep_concrete(depth - 1)
+}
+
+pub fn test_unboxed_sync_call_poly_scalars() -> Result[Unit, String] / {} {
+  let int_v = 99
+  let flt_v = 3.5
+  let bool_v = true
+  let rune_v = 'Z'
+  let p_if = PolyScalarOps[Int, Float](x => x == 99, y => y == 3.5)
+  let p_br = PolyScalarOps[Bool, Rune](x => x, y => y == 'Z')
+  let p_fi = PolyScalarOps[Float, Int](x => x == 3.5, y => y == 99)
+  let p_rb = PolyScalarOps[Rune, Bool](x => x == 'Z', y => y)
+  if !poly_sync_scalar_check[Int, Float](p_if, int_v, int_v, flt_v, 0) { return .Err("poly Int/Float fast failed") }
+  if !poly_sync_scalar_check[Bool, Rune](p_br, bool_v, bool_v, rune_v, 0) { return .Err("poly Bool/Rune fast failed") }
+  if !poly_sync_scalar_check[Float, Int](p_fi, flt_v, flt_v, int_v, 40) { return .Err("poly Float/Int slow failed") }
+  if !poly_sync_scalar_check[Rune, Bool](p_rb, rune_v, rune_v, bool_v, 40) { return .Err("poly Rune/Bool slow failed") }
+  if !poly_sync_imm_entry(p_if, 99, 3.5) { return .Err("poly immutable entry failed") }
+  if !poly_sync_tail_update(10, 15, 5) { return .Err("poly tail-updated entry failed") }
+  if poly_sync_deep_concrete(55) != 56 { return .Err("poly deep concrete slow-path failed") }
+  let mut acc = 0
+  let mut i = 0
+  while i < 3 {
+    acc = acc + i
+    i = i + 1
+  }
+  if acc != 3 { return .Err("loop acc mismatch") }
+  if !poly_sync_scalar_check[Int, Bool](PolyScalarOps[Int, Bool](x => x == 42, y => !y), 42, 42, false, 40) {
+    return .Err("poly literal Int/Bool slow failed")
+  }
+  .Ok(unit)
+}
+
+pub fn test_unboxed_sync_call_poly_monolithic_ir() -> Result[Unit, String] / {IO, Async, Mut} {
+  let src = """
+    fn check_box[T: Data](a: T) -> Bool / {} {
+      let mut k = 0
+      while k < 2 { k = k + 1 }
+      (k == 2) && (a == a)
+    }
+    fn call_tail(x: Int, steps: Int) -> Bool / {} {
+      let mut k = 0
+      while k < 2 { k = k + 1 }
+      if steps <= 0 {
+        return (k == 2) && check_box[Int](x)
+      }
+      call_tail(x + 1, steps - 1)
+    }
+    fn call_imm(x: Int) -> Bool / {} {
+      let mut k = 0
+      while k < 2 { k = k + 1 }
+      (k == 2) && check_box[Int](x)
+    }
+    fn main() -> Int / {} = if call_tail(10, 5) && call_imm(15) { 1 } else { 0 }
+    """
+  let unopt = match ir_source.lower("poly_mono.keel", src) {
+    .Ok(v) => v, .Err(e) => return .Err("lower failed: ${e}")
+  }
+  let (ver, _) = match ir_opt.optimize_with_stats(ir_opt.default_config(), unopt) {
+    .Ok(p) => p, .Err(e) => return .Err("opt failed: ${e}")
+  }
+  let ll = lemit.emit_program(labi.native64(), ver)
+  // `check_box[Int](x)` has a single widened argument `x`:
+  // - `call_tail` re-enters `f.entry` via TailSelf, so its `@keel_unbox_` must box `x` (`%usc.at.`) and not copy `%slots[x]` (`%usc.as.`).
+  // - `call_imm` has an immutable entry scalar, so its `@keel_unbox_` must reuse `%slots[x]` (`%usc.as.`) and not re-box (`%usc.at.`).
+  let tail_ub = match slice_unbox_body(ll, "call_tail\n") {
+    .Some(s) => s, .None => return .Err("missing @keel_unbox_ body for call_tail")
+  }
+  let imm_ub = match slice_unbox_body(ll, "call_imm\n") {
+    .Some(s) => s, .None => return .Err("missing @keel_unbox_ body for call_imm")
+  }
+  if !has_sub(tail_ub, "; keel.unbox_sync_call") || !has_sub(tail_ub, "%usc.at.") || has_sub(tail_ub, "%usc.as.") {
+    return .Err("call_tail @keel_unbox_ must box widened tail-updated entry arg via %usc.at. (not %usc.as.)")
+  }
+  if !has_sub(imm_ub, "; keel.unbox_sync_call") || !has_sub(imm_ub, "%usc.as.") || has_sub(imm_ub, "%usc.at.") {
+    return .Err("call_imm @keel_unbox_ must reuse immutable entry slot via %usc.as. (not %usc.at.)")
+  }
+  let ev_res = match (await ir_eval.eval_program(ver)).result {
+    .Ok(v) => ev.show_value(v), .Err(f) => return .Err("eval failed: ${f.primary}")
+  }
+  if ev_res != "1" {
+    return .Err("expected 1, got ${ev_res}")
+  }
+  .Ok(unit)
+}
