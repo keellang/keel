@@ -743,6 +743,45 @@ def main() -> int:
         r_o8 = run([str(keel), str(d14c / "r8_8_local_fn_cap.skeg")], cwd=d14c)
         check("13o-8. EBLocalFn capturing plain fn does not falsely upgrade Sendable (Astra R8 P2)", r_o8.returncode == 0, f"{r_o8.returncode} {r_o8.stdout!r} {r_o8.stderr!r}")
 
+        # 13p. Astra Round 9 regressions
+        (d14c / "r9_1_err_binding.skeg").write_text(
+            'fn start() = wrap("error")\n'
+            'fn log(msg) = { let _: String = msg; () }\n'
+            'fn wrap(x) = {\n'
+            '  let res = .Err(x)\n'
+            '  match res { .Ok(_) => (), .Err(e) => log(e) }\n'
+            '}\n'
+            'start()\n',
+            encoding="utf-8",
+        )
+        r_p1 = run([str(keel), str(d14c / "r9_1_err_binding.skeg")], cwd=d14c)
+        check("13p-1. let res = .Err(x) preserves payload binding before wrap (Astra R9 #1)", r_p1.returncode == 0, f"{r_p1.returncode} {r_p1.stdout!r} {r_p1.stderr!r}")
+
+        (d14c / "r9_2_eff_branch.skeg").write_text(
+            'import package std module io\n'
+            'fn run(f) = f()\n'
+            'fn use_cb(cb) = {\n'
+            '  let fallback: fn() -> Unit / {} = () => ()\n'
+            '  run(if true { cb } else { fallback })\n'
+            '}\n'
+            'use_cb(() => { let _ = io.println("ok"); () })\n',
+            encoding="utf-8",
+        )
+        r_p2 = run([str(keel), str(d14c / "r9_2_eff_branch.skeg")], cwd=d14c)
+        check("13p-2. branch join preserves IO effect row for run param (Astra R9 #2)", r_p2.returncode == 0 and r_p2.stdout.strip() == "ok", f"{r_p2.returncode} {r_p2.stdout!r} {r_p2.stderr!r}")
+
+        (d14c / "r9_3_list_local_fn.skeg").write_text(
+            'fn run(p) = p[0]()\n'
+            'fn main_ok() = {\n'
+            '  fn helper() -> Int / {} = 42\n'
+            '  run([() => helper()])\n'
+            '}\n'
+            'let _ = main_ok()\n',
+            encoding="utf-8",
+        )
+        r_p3 = run([str(keel), str(d14c / "r9_3_list_local_fn.skeg")], cwd=d14c)
+        check("13p-3. [() => helper()] resolves conservatively in Phase 2 (Astra R9 #3)", r_p3.returncode == 0, f"{r_p3.returncode} {r_p3.stdout!r} {r_p3.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()

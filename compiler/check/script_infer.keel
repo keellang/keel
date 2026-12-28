@@ -583,15 +583,11 @@ fn has_unknown_iv(iv: InferVal) -> Bool / {} = match iv {
   _ => false
 }
 
-fn has_pending_iv(uf: UFState, iv: InferVal) -> Bool / Mut = match iv {
-  .IVUnknown(uid) => {
-    let r = uf_find(uf, uid)
-    uf_pend_at(uf, r) || is_none(uf_ev_at(uf, r))
-  },
-  .IVPendingFn(_, _, _) => true, .IVNone => true,
-  .IVOption(.Some(x)) => has_pending_iv(uf, x), .IVList(x) => has_pending_iv(uf, x),
-  .IVTuple(xs) => { let mut i = 0; while i < xs.len { if has_pending_iv(uf, xs[i]) { return true }; i = i + 1 }; false },
-  .IVResult(a, b) => (match a { .Some(x) => has_pending_iv(uf, x), .None => false }) || (match b { .Some(x) => has_pending_iv(uf, x), .None => false }),
+fn has_send_pending_iv(uf: UFState, iv: InferVal) -> Bool / Mut = match iv {
+  .IVUnknown(uid) => uf_pend_at(uf, uf_find(uf, uid)),
+  .IVOption(.Some(x)) => has_send_pending_iv(uf, x), .IVList(x) => has_send_pending_iv(uf, x),
+  .IVTuple(xs) => { let mut i = 0; while i < xs.len { if has_send_pending_iv(uf, xs[i]) { return true }; i = i + 1 }; false },
+  .IVResult(a, b) => (match a { .Some(x) => has_send_pending_iv(uf, x), .None => false }) || (match b { .Some(x) => has_send_pending_iv(uf, x), .None => false }),
   _ => false
 }
 
@@ -651,7 +647,13 @@ fn equate_vals(uf: UFState, v1: InferVal, sp1: diag.Span, v2: InferVal, sp2: dia
       match known_ty_of(uf, v2) {
         .Some(.TFn(false, ps, rt, ef)) if is_concrete_ty(.TFn(false, ps, rt, ef)) => {
           uf_add_evidence_mode(uf, u1, .TFn(false, ps, rt, ef), sp2, true)?
-          return .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+          return match known_ty_of(uf, v1) {
+            .Some(.TFn(_, p1, r1, e1)) if p1 == ps => match t.join_ty(r1, rt) {
+              .Some(jr) if is_concrete_ty(jr) => .Ok(.IVKnown(.PVal(.TFn(false, ps, jr, t.eff_union(e1, ef))))),
+              _ => .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+            },
+            _ => .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+          }
         },
         .Some(t2) if is_concrete_ty(t2) => uf_add_evidence(uf, u1, t2, sp2)?,
         _ => unit
@@ -662,7 +664,13 @@ fn equate_vals(uf: UFState, v1: InferVal, sp1: diag.Span, v2: InferVal, sp2: dia
       match known_ty_of(uf, v1) {
         .Some(.TFn(false, ps, rt, ef)) if is_concrete_ty(.TFn(false, ps, rt, ef)) => {
           uf_add_evidence_mode(uf, u2, .TFn(false, ps, rt, ef), sp1, true)?
-          return .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+          return match known_ty_of(uf, v2) {
+            .Some(.TFn(_, p2, r2, e2)) if p2 == ps => match t.join_ty(rt, r2) {
+              .Some(jr) if is_concrete_ty(jr) => .Ok(.IVKnown(.PVal(.TFn(false, ps, jr, t.eff_union(ef, e2))))),
+              _ => .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+            },
+            _ => .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+          }
         },
         .Some(t1) if is_concrete_ty(t1) => uf_add_evidence(uf, u2, t1, sp1)?,
         _ => unit
@@ -922,13 +930,9 @@ fn constrain_and_bind_pattern(ctx: WalkCtx, env: Map[String, EnvBinding], pat: a
     .PatVar(name) => if name == "_" { .Ok(env) } else {
       match val {
         .IVUnknown(uid) => .Ok(put_map(env, name, .EBUnknown(uid))),
-        _ => if has_pending_iv(ctx.uf, val) {
-          .Ok(put_map(env, name, .EBPending(val)))
-        } else {
-          match known_param_ty_of(ctx.uf, val) {
-            .Some(pt) if is_concrete_param_ty(pt) => .Ok(put_map(env, name, .EBKnown(pt))),
-            _ => .Ok(put_map(env, name, .EBShadowed))
-          }
+        _ => match known_param_ty_of(ctx.uf, val) {
+          .Some(pt) if is_concrete_param_ty(pt) && !has_send_pending_iv(ctx.uf, val) => .Ok(put_map(env, name, .EBKnown(pt))),
+          _ => if has_unknown_iv(val) { .Ok(put_map(env, name, .EBPending(val))) } else { .Ok(put_map(env, name, .EBShadowed)) }
         }
       }
     },
@@ -1978,7 +1982,7 @@ fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], b
 fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Expr,
                      expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
   match expected {
-    .Some(.TFn(_, ps, ret, effs)) if ps.len == lps.len => {
+    .Some(.TFn(send, ps, ret, effs)) if ps.len == lps.len => {
       let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
       return match known_ty_of(ctx.uf, biv) {
         .Some(rt) if is_concrete_ty(rt) => {
@@ -1989,7 +1993,13 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
           let final_send = match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody) {
             .CapOk => true,
             .CapNonSend => false,
-            .CapPending => return if all_c { .Ok(.IVPendingFn(ps, rt, final_effs)) } else { .Ok(.IVNone) }
+            .CapPending => return if !all_c {
+              .Ok(.IVNone)
+            } else if ctx.uf.finalizing.value && !send {
+              .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, final_effs))))
+            } else {
+              .Ok(.IVPendingFn(ps, rt, final_effs))
+            }
           }
           if all_c { .Ok(.IVKnown(.PVal(.TFn(final_send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
         },
@@ -2006,7 +2016,11 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
         let final_send = match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, empty_map[Unit](), lbody) {
           .CapOk => true,
           .CapNonSend => false,
-          .CapPending => return .Ok(.IVPendingFn([], rt, lam_row))
+          .CapPending => return if ctx.uf.finalizing.value {
+            .Ok(.IVKnown(.PVal(.TFn(false, [], rt, lam_row))))
+          } else {
+            .Ok(.IVPendingFn([], rt, lam_row))
+          }
         }
         return .Ok(.IVKnown(.PVal(.TFn(final_send, [], rt, lam_row))))
       },
