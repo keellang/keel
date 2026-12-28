@@ -1628,6 +1628,169 @@ fn infer_var_expr(ctx: WalkCtx, e: ast.Expr, name: String) -> InferVal / Mut {
   }
 }
 
+fn pat_binds_set(pat: ast.Pattern, bound: Map[String, Unit]) -> Map[String, Unit] / {} = match pat.pat_node {
+  .PatVar(n) if n != "_" => put_map(bound, n, unit),
+  .PatTuple(items) => {
+    let mut acc = bound
+    items.for_each(it => acc = pat_binds_set(it, acc))
+    acc
+  },
+  .PatCtor(_, _, args) => {
+    let mut acc = bound
+    args.for_each(it => acc = pat_binds_set(it, acc))
+    acc
+  },
+  _ => bound
+}
+
+fn stmt_list_mut_capture(env: Map[String, EnvBinding], bound: Map[String, Unit], stmts: List[ast.Stmt]) -> Bool / {} {
+  let mut b = bound
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLet(_, pat, _, init, _) => {
+        if expr_has_mut_capture(env, b, init) { return true }
+        b = pat_binds_set(pat, b)
+      },
+      .SLocalFn(d) => {
+        let mut lb = b
+        if d.fn_sig.sig_name != "_" { b = put_map(b, d.fn_sig.sig_name, unit); lb = b }
+        d.fn_sig.sig_params.for_each(p => match p {
+          .PVal(n, _, _) if n != "_" => lb = put_map(lb, n, unit),
+          .PUsing(n, _, _) if n != "_" => lb = put_map(lb, n, unit),
+          _ => unit
+        })
+        if expr_has_mut_capture(env, lb, d.fn_body) { return true }
+      },
+      .SDefer(body, _) => if expr_has_mut_capture(env, b, body) { return true },
+      .SUse(n, rhs, _) => {
+        if expr_has_mut_capture(env, b, rhs) { return true }
+        if n != "_" { b = put_map(b, n, unit) }
+      },
+      .SExpr(e) => if expr_has_mut_capture(env, b, e) { return true },
+      .SImport(_) => unit
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn exprs_have_mut_capture(env: Map[String, EnvBinding], bound: Map[String, Unit], xs: List[ast.Expr]) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len { if expr_has_mut_capture(env, bound, xs[i]) { return true }; i = i + 1 }
+  false
+}
+
+fn expr_has_mut_capture(env: Map[String, EnvBinding], bound: Map[String, Unit], e: ast.Expr) -> Bool / {} = match e.node {
+  .EVar(n) => !bound.contains(n) && match env.get(n) {
+    .Some(.EBKnown(.PVal(.TMutList(_)))) => true,
+    .Some(.EBKnown(.PVal(.TMutMap(_, _)))) => true,
+    .Some(.EBKnown(.PVal(.TMutSet(_)))) => true,
+    .Some(.EBKnown(.PScopedMut(_))) => true,
+    .Some(.EBKnown(.PVal(.TFn(false, _, _, _)))) => true,
+    .Some(.EBUnknown(_)) => true,
+    .Some(.EBShadowed) => true,
+    _ => false
+  },
+  .ELit(_) => false, .EContinue => false,
+  .EShow(x) => expr_has_mut_capture(env, bound, x),
+  .ETupleProj(x, _) => expr_has_mut_capture(env, bound, x),
+  .EUnary(_, x) => expr_has_mut_capture(env, bound, x),
+  .EAwait(x) => expr_has_mut_capture(env, bound, x),
+  .ETry(x) => expr_has_mut_capture(env, bound, x),
+  .EUnsafe(x) => expr_has_mut_capture(env, bound, x),
+  .ERecover(x) => expr_has_mut_capture(env, bound, x),
+  .ELoop(x) => expr_has_mut_capture(env, bound, x),
+  .EField(x, _) => expr_has_mut_capture(env, bound, x),
+  .EBreak(.Some(x)) => expr_has_mut_capture(env, bound, x),
+  .EBreak(.None) => false,
+  .EReturn(.Some(x)) => expr_has_mut_capture(env, bound, x),
+  .EReturn(.None) => false,
+  .EBinary(_, l, r) => expr_has_mut_capture(env, bound, l) || expr_has_mut_capture(env, bound, r),
+  .EAssign(l, r) => expr_has_mut_capture(env, bound, l) || expr_has_mut_capture(env, bound, r),
+  .EIndex(l, r) => expr_has_mut_capture(env, bound, l) || expr_has_mut_capture(env, bound, r),
+  .EWhile(c, b) => expr_has_mut_capture(env, bound, c) || expr_has_mut_capture(env, bound, b),
+  .EIf(c, y, .Some(n)) => expr_has_mut_capture(env, bound, c) || expr_has_mut_capture(env, bound, y) || expr_has_mut_capture(env, bound, n),
+  .EIf(c, y, .None) => expr_has_mut_capture(env, bound, c) || expr_has_mut_capture(env, bound, y),
+  .ETuple(xs) => exprs_have_mut_capture(env, bound, xs),
+  .ETemplate(xs) => exprs_have_mut_capture(env, bound, xs),
+  .EList(xs) => exprs_have_mut_capture(env, bound, xs),
+  .EVariant(_, _, .Some(xs)) => exprs_have_mut_capture(env, bound, xs),
+  .EVariant(_, _, .None) => false,
+  .ECall(c, _, args) => {
+    if expr_has_mut_capture(env, bound, c) { return true }
+    let mut i = 0
+    while i < args.len {
+      match args[i] { .ArgExpr(x) if expr_has_mut_capture(env, bound, x) => return true, _ => unit }
+      i = i + 1
+    }
+    false
+  },
+  .ECopy(b, us) => {
+    if expr_has_mut_capture(env, bound, b) { return true }
+    let mut i = 0
+    while i < us.len { if expr_has_mut_capture(env, bound, us[i].1) { return true }; i = i + 1 }
+    false
+  },
+  .EBlock(stmts) => stmt_list_mut_capture(env, bound, stmts),
+  .ELambda(lps, b) => {
+    let mut lb = bound
+    lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
+    expr_has_mut_capture(env, lb, b)
+  },
+  .ETrailing(t0, lps, stmts) => {
+    if expr_has_mut_capture(env, bound, t0) { return true }
+    let mut lb = bound
+    lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
+    stmt_list_mut_capture(env, lb, stmts)
+  },
+  .EMatch(s, arms) => {
+    if expr_has_mut_capture(env, bound, s) { return true }
+    let mut i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      let ab = pat_binds_set(arm.arm_pat, bound)
+      match arm.arm_guard { .Some(gx) if expr_has_mut_capture(env, ab, gx) => return true, _ => unit }
+      if expr_has_mut_capture(env, ab, arm.arm_body) { return true }
+      i = i + 1
+    }
+    false
+  }
+}
+
+fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Expr,
+                     expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
+  match expected {
+    .Some(.TFn(send, ps, ret, effs)) if ps.len == lps.len => {
+      let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
+      return match known_ty_of(ctx.uf, biv) {
+        .Some(rt) if is_concrete_ty(rt) => {
+          let mut all_c = true; ps.for_each(p => { if !is_concrete_param_ty(p) { all_c = false } })
+          let final_effs = if !lam_unk { t.eff_union(effs, lam_row) } else { effs }
+          let mut lb = empty_map[Unit]()
+          lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
+          let final_send = send && !expr_has_mut_capture(ctx.env, lb, lbody)
+          if all_c { .Ok(.IVKnown(.PVal(.TFn(final_send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
+        },
+        _ => .Ok(.IVNone)
+      }
+    },
+    _ => unit
+  }
+  let empty_pts: List[t.ParamTy] = []
+  let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, empty_pts, .None)?
+  if lps.len == 0 && !lam_unk {
+    match known_ty_of(ctx.uf, biv) {
+      .Some(rt) if is_concrete_ty(rt) => {
+        let final_send = !expr_has_mut_capture(ctx.env, empty_map[Unit](), lbody)
+        return .Ok(.IVKnown(.PVal(.TFn(final_send, [], rt, lam_row))))
+      },
+      _ => unit
+    }
+  }
+  .Ok(.IVNone)
+}
+
 fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut = match e.node {
   .ELit(lit) => .Ok(.IVKnown(.PVal(conf.check_literal(lit)))),
   .EVar(name) => .Ok(infer_var_expr(ctx, e, name)),
@@ -1768,31 +1931,7 @@ fn infer_expr_inner(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result
     params.for_each(p => { if p.0 != "_" { senv = put_map(senv, p.0, .EBShadowed) } })
     ignore(infer_block(ctx.copy(env = senv), body, .None)?); .Ok(.IVNone)
   },
-  .ELambda(lps, lbody) => {
-    match expected {
-      .Some(.TFn(send, ps, ret, effs)) if ps.len == lps.len => {
-        let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
-        return match known_ty_of(ctx.uf, biv) {
-          .Some(rt) if is_concrete_ty(rt) => {
-            let mut all_c = true; ps.for_each(p => { if !is_concrete_param_ty(p) { all_c = false } })
-            let final_effs = if !lam_unk { t.eff_union(effs, lam_row) } else { effs }
-            if all_c { .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
-          },
-          _ => .Ok(.IVNone)
-        }
-      },
-      _ => unit
-    }
-    let empty_pts: List[t.ParamTy] = []
-    let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, empty_pts, .None)?
-    if lps.len == 0 && !lam_unk {
-      match known_ty_of(ctx.uf, biv) {
-        .Some(rt) if is_concrete_ty(rt) => return .Ok(.IVKnown(.PVal(.TFn(false, [], rt, lam_row)))),
-        _ => unit
-      }
-    }
-    .Ok(.IVNone)
-  },
+  .ELambda(lps, lbody) => infer_lambda_expr(ctx, lps, lbody, expected),
   .EBlock(stmts) => infer_block(ctx, stmts, expected),
   .EUnsafe(body) => infer_expr(ctx, body, expected),
   .ERecover(body) => {

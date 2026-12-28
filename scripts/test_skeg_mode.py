@@ -388,7 +388,7 @@ def main() -> int:
         r_mm = run([str(keel), str(d14b / "mm.skeg")], cwd=d14b)
         check("13b. macro quote [mut for mut in [1]] works (Astra R2 #16)", r_mm.returncode == 0, f"{r_mm.returncode} {r_mm.stdout!r} {r_mm.stderr!r}")
 
-        # 13c. tail if false { await async.scope { _ => fail() } } else { .Ok(()) } (Astra R2 #13)
+        # 13c. tail if/match with await async.scope first + .Ok(()) (Astra R2/R3 #13)
         d14c = tmp / "t14c_scope_tail"
         d14c.mkdir()
         (d14c / "st.skeg").write_text(
@@ -398,6 +398,28 @@ def main() -> int:
         )
         r_st = run([str(keel), str(d14c / "st.skeg")], cwd=d14c)
         check("13c. tail if false { await async.scope { _ => fail() } } else { .Ok(()) } (Astra R2 #13)", r_st.returncode == 0, f"{r_st.returncode} {r_st.stdout!r} {r_st.stderr!r}")
+
+        (d14c / "stm.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'match 0 { 1 => await async.scope { _ => fail() }, _ => .Ok(()) }\n',
+            encoding="utf-8",
+        )
+        r_stm = run([str(keel), str(d14c / "stm.skeg")], cwd=d14c)
+        check("13d. tail match with await async.scope first (Astra R3 #13)", r_stm.returncode == 0, f"{r_stm.returncode} {r_stm.stdout!r} {r_stm.stderr!r}")
+
+        # 13e. --emit-header x.skeg --file x.skeg rejected (Astra R3 #3)
+        r_hdr = run([str(keel), "--emit-header", str(d9 / "echo_args.skeg"), "--file", str(d9 / "echo_args.skeg"), "--c-prefix", "demo"], cwd=d9)
+        check("13e. --emit-header x.skeg --file x.skeg rejected (Astra R3 #3)", r_hdr.returncode != 0, f"{r_hdr.returncode} {r_hdr.stderr!r}")
+
+        # 13f. Sendable callback forwarding with capture-free lambda (Astra R3 #12)
+        (d14c / "send_cb.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'let _ = fwd(() => 42)\n',
+            encoding="utf-8",
+        )
+        r_scb = run([str(keel), str(d14c / "send_cb.skeg")], cwd=d14c)
+        check("13f. Sendable callback forwarding w/ capture-free lambda (Astra R3 #12)", r_scb.returncode == 0, f"{r_scb.returncode} {r_scb.stdout!r} {r_scb.stderr!r}")
 
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
