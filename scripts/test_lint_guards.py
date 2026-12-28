@@ -159,7 +159,7 @@ class TestLintGuards(unittest.TestCase):
             r = pathlib.Path(td)
             _write(r, "runtime/native/keel_sched.c", "int x = pthread_create(&t, 0, f, 0);\n")
             _write(r, "runtime/native/keel_par.c", "int x = pthread_create(&t, 0, f, 0);\n")
-            _write(r, "runtime/native/keel_host_os.c", "HANDLE h = CreateThread(0, 0, f, 0, 0, 0);\n")
+            _write(r, "runtime/native/keel_host_win.c", "HANDLE h = CreateThread(0, 0, f, 0, 0, 0);\n")
             _write(r, "runtime/native/keel_reactor.c", "int x = pthread_create(&t, 0, f, 0);\n")
             rep = lg.GuardReport()
             lg.check_runtime_thread_boundary(r, rep)
