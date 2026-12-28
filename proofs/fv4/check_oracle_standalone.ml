@@ -578,4 +578,79 @@ let () =
                b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
                b_term = A.TReturn 0 } ] ]);
 
-  Printf.printf "[keel-fv] standalone FV-4 oracle checks PASSED (%d checks: Z64 + 3 valid + slot_count + 41 malformed cases).\n%!" !passes
+  (* 3ar. Positive: concrete Data constant initializer accepted *)
+  expect_ok "valid_const_data_init"
+    (mk_prog
+       ~consts:[ ("K", "init_k") ]
+       [ mk_fn "init_k" ~ret:(A.TList A.TInt)
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TList A.TInt; i_op = A.OpListMake; i_args = [] } ];
+               b_term = A.TReturn 0 } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3as. Negative: forged const initializer returning TMutList rejected *)
+  expect_err_sub "bad_const_mutlist" "concrete Data"
+    (mk_prog
+       ~consts:[ ("G", "init_g") ]
+       [ mk_fn "init_g" ~ret:(A.TMutList A.TInt)
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TMutList A.TInt; i_op = A.OpCollectionNew; i_args = [] } ];
+               b_term = A.TReturn 0 } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3at. Negative: forged const initializer returning TAtomic rejected *)
+  expect_err_sub "bad_const_atomic" "concrete Data"
+    (mk_prog
+       ~consts:[ ("A", "init_a") ]
+       [ mk_fn "init_a" ~ret:(A.TAtomic A.TInt)
+           [ { A.b_label = 0; b_params = [];
+               b_code =
+                 [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] };
+                   { A.i_dst = 1; i_ty = A.TAtomic A.TInt; i_op = A.OpAtomicOp (cl "new"); i_args = [ 0 ] } ];
+               b_term = A.TReturn 1 } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3au. Negative: forged const initializer returning polymorphic TVar rejected *)
+  expect_err_sub "bad_const_tvar" "concrete Data"
+    (mk_prog
+       ~consts:[ ("T", "init_t") ]
+       [ mk_fn "init_t" ~ret:(A.TVar (cl "A"))
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TNever; i_op = A.OpPanic; i_args = [] } ];
+               b_term = A.TUnreachable } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3av. Negative: forged const initializer with effect parameter rejected *)
+  expect_err_sub "bad_const_eff_param" "INV-019"
+    (mk_prog
+       ~consts:[ ("E", "init_e") ]
+       [ mk_fn "init_e" ~eff_params:[ "e" ] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+  (* 3aw. Negative: forged const initializer with non-empty declared effect row rejected *)
+  expect_err_sub "bad_const_declared_eff" "INV-019"
+    (mk_prog
+       ~consts:[ ("D", "init_d") ]
+       [ mk_fn "init_d" ~declared:(Some [ "IO" ]) ~effects:[] ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ];
+         mk_fn "main" ~ret:A.TInt
+           [ { A.b_label = 0; b_params = [];
+               b_code = [ { A.i_dst = 0; i_ty = A.TInt; i_op = A.OpLiteral (A.LInt (zi 0)); i_args = [] } ];
+               b_term = A.TReturn 0 } ] ]);
+
+  Printf.printf "[keel-fv] standalone FV-4 oracle checks PASSED (%d checks: Z64 + 4 valid + slot_count + 46 malformed cases).\n%!" !passes

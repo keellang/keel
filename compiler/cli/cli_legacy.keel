@@ -4,10 +4,9 @@ module cli.cli_legacy
 import package std module path
 import module cli.cli_args as a
 import module cli.cli_api_json as api_json
-import module cli.cli_pkg as pkg
+import module cli.cli_resolved_graph as rg_json
 import module cli.cli_skeg as skeg
 import module cli.cli_test as tests
-import module cli.cli_plugin
 import module support.diag
 import module syntax.attrs
 import module syntax.desugar
@@ -17,9 +16,6 @@ import module syntax.parser
 import module pkg.mod_graph as graph
 import module pkg.paths
 import module pkg.text
-import module pkg_host.git_transport as git
-import module pkg_host.pkg_manager as pm
-import module pkg_host.pkg_cache as cache
 import module check.checker
 import module ir.ir_source as source
 import module ir.ir_lower
@@ -45,7 +41,7 @@ import module build.incremental_build as build
 import module build.build_cache as bc
 import module build.opt_verify
 
-pub const usage: String = "Usage: keel [--lsp | [--lock|--fetch|--update|--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-jvm PATH|--emit-clr PATH|--emit-llvm PATH|--emit-llvm-units DIR|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-jvm|--run-clr|--run-native] [--release] [--opt|--no-opt] [--opt-egraph] [--verify-opt] [--opt-hints PATH] [--verify-opt-hints-strict] [--verify-cache] [--c-prefix PREFIX] [--link-lib LIB]... [--link-search DIR]... [--arch arm64|x86_64|universal] [-g|--debug] [-j N|--jobs N] [--locked] [--offline] [--frozen] [--no-cache|--build-cache PATH] [--clr-runtime-dir PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
+pub const usage: String = "Usage: keelc [[--dump-tokens|--dump-ast|--dump-desugar|--dump-ir|--dump-ir-json|--dump-api-json|--dump-wat|--dump-llvm|--emit-wasm PATH|--emit-wasm-esm PATH|--emit-jvm PATH|--emit-clr PATH|--emit-llvm PATH|--emit-llvm-units DIR|--emit-native PATH|--emit-shared PATH|--emit-static PATH|--emit-header PATH|--run-wasm|--run-jvm|--run-clr|--run-native] [--release] [--opt|--no-opt] [--opt-egraph] [--verify-opt] [--opt-hints PATH] [--verify-opt-hints-strict] [--verify-cache] [--c-prefix PREFIX] [--link-lib LIB]... [--link-search DIR]... [--arch arm64|x86_64|universal] [-g|--debug] [-j N|--jobs N] [--no-cache|--build-cache PATH] [--resolved-graph PATH] [--clr-runtime-dir PATH] (--file PATH|-e CODE|--project PATH) [-- <args...>]]"
 
 record Request(flags: Map[String, String], input: String, arg: String, action: String,
                output: String, arch: lc.native.ArchSpec, args: List[String])
@@ -101,8 +97,6 @@ fn runtime(f: Map[String, String]) -> Result[String, String] / IO = match f.get(
   .Some(dir) => .Ok(dir), .None => lc.default_runtime_dir()
 }
 
-fn package_action(act: String) -> Bool / {} = act == "--lock" || act == "--update" || act == "--fetch"
-
 fn library_action(act: String) -> Bool / {} = act == "--emit-static" || act == "--emit-shared"
 
 fn alias(p: String, q: String) -> Result[Bool, String] / IO {
@@ -126,12 +120,12 @@ fn ascii_lower(s: String) -> String / {} = text.decode(Bytes.build { out =>
 
 fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   let (args, user) = a.split(argv)
-  let keys = ["--file", "-e", "--project", "--emit-llvm", "--emit-llvm-units", "--emit-native", "--emit-clr", "--emit-static",
+  let keys = ["--file", "-e", "--project", "--resolved-graph", "--emit-llvm", "--emit-llvm-units", "--emit-native", "--emit-clr", "--emit-static",
     "--emit-shared", "--emit-header", "--c-prefix", "--arch", "--runtime-dir", "--clr-runtime-dir", "--target",
     "--build-cache", "--emit-wasm", "--emit-wasm-esm", "--emit-jvm", "--opt-hints", "--jobs", "--cfg", "--link-lib", "--link-search"]
-  let switches = ["--lock", "--fetch", "--update", "--locked", "--offline", "--frozen", "--no-cache", "--verify-cache",
+  let switches = ["--no-cache", "--verify-cache", "--frozen",
     "--release", "--debug", "--opt", "--no-opt", "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--dump-tokens", "--dump-ast", "--dump-desugar",
-    "--dump-ir", "--dump-ir-json", "--dump-api-json", "--dump-llvm", "--run-native", "--run-wasm", "--run-jvm", "--run-clr", "--dump-wat", "--lsp"]
+    "--dump-ir", "--dump-ir-json", "--dump-api-json", "--dump-llvm", "--run-native", "--run-wasm", "--run-jvm", "--run-clr", "--dump-wat"]
   let f = a.parse(args, switches, keys, 0)?.flags
   let mut input = ""
   let mut act = ""
@@ -141,15 +135,14 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
     let (k, v) = entries[i]
     i = i + 1
     match k {
-      "--lsp" => return .Err("--lsp must be passed alone"),
       _ if k == "--file" || k == "-e" || k == "--project" => {
         if input != "" { return .Err("conflicting options") }
         input = k
       },
-      _ if k == "--emit-header" || k == "--build-cache" || k == "--opt-hints" => {
-        if git.trim(v) == "" { return .Err("${k} requires a non-empty path") }
+      _ if k == "--emit-header" || k == "--build-cache" || k == "--opt-hints" || k == "--resolved-graph" => {
+        if a.trim(v) == "" { return .Err("${k} requires a non-empty path") }
       },
-      _ if a.member(["--locked", "--offline", "--frozen", "--no-cache", "--verify-cache", "--release", "--debug", "--opt", "--no-opt",
+      _ if a.member(["--frozen", "--no-cache", "--verify-cache", "--release", "--debug", "--opt", "--no-opt",
       "--opt-egraph", "--opt-reuse", "--verify-opt", "--verify-opt-hints-strict", "--arch", "--c-prefix", "--runtime-dir", "--clr-runtime-dir", "--target", "--jobs", "--cfg", "--link-lib", "--link-search"], k) => unit,
       _ => {
         if act != "" { return .Err("conflicting options") }
@@ -170,9 +163,8 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
   if f.contains("--no-cache") && f.contains("--build-cache") { return .Err("--no-cache cannot be combined with --build-cache") }
   let native = act == "--emit-native"
   let lib = library_action(act)
-  let pkg_act = package_action(act)
   let llvm = act == "--emit-llvm" || act == "--emit-llvm-units" || act == "--dump-llvm"
-  if act == "--emit-llvm-units" && git.trim(a.value(f.get(act), "")) == "" {
+  if act == "--emit-llvm-units" && a.trim(a.value(f.get(act), "")) == "" {
     return .Err("--emit-llvm-units requires a non-empty directory path")
   }
   if f.contains("--debug") && !lib && !native && !llvm && act != "--run-native" {
@@ -199,20 +191,21 @@ fn options(argv: List[String]) -> Result[Request, String] / {IO, Mut} {
     }
   }
   if input == "" { return .Err(usage) }
-  if pkg_act && input != "--project" { return .Err("--lock/--fetch/--update require --project PATH") }
-  if (pkg_act || lib || act == "--emit-header" || act == "--emit-wasm-esm" || act == "--emit-llvm-units" || act == "--dump-api-json" || act == "--dump-ir-json") && user.len > 0 {
+  if (lib || act == "--emit-header" || act == "--emit-wasm-esm" || act == "--emit-llvm-units" || act == "--dump-api-json" || act == "--dump-ir-json") && user.len > 0 {
     return .Err("this mode does not accept application arguments after --")
   }
-  if pkg_act && (f.contains("--no-cache") || f.contains("--build-cache")) {
-    return .Err("--no-cache/--build-cache cannot be combined with --lock/--fetch/--update")
+  let is_skeg_file = input == "--file" && paths.is_skeg_path(a.value(f.get("--file"), ""))
+  if input != "--project" && !is_skeg_file && f.contains("--resolved-graph") {
+    return .Err("--resolved-graph requires --project PATH")
   }
-  if input != "--project" && !(input == "--file" && paths.is_skeg_path(a.value(f.get("--file"), ""))) &&
-     (f.contains("--locked") || f.contains("--offline") || f.contains("--frozen")) {
-    return .Err("--locked/--offline/--frozen require --project PATH")
+  if is_skeg_file && f.contains("--resolved-graph") {
+    let cwd = a.report(paths.working_dir())?
+    let abs_script = paths.resolve(cwd, a.value(f.get("--file"), ""))
+    match a.report(graph.discover_workspace(paths.parent(abs_script)))? {
+      .Some(_) => unit,
+      .None => return .Err("--resolved-graph requires an enclosing keel.toml")
+    }
   }
-  if pkg_act && act != "--fetch" && f.contains("--locked") { return .Err("--locked cannot be combined with --lock or --update") }
-  if pkg_act && f.contains("--frozen") { return .Err("--frozen cannot be combined with --lock, --fetch, or --update") }
-  if act == "--update" && f.contains("--offline") { return .Err("--update cannot be combined with --offline") }
   match f.get("--target") {
     .Some(t) => {
       if t != "native" && t != "wasm32-wasip1" { return .Err("unsupported LLVM target: ${t} (expected native or wasm32-wasip1)") }
@@ -258,8 +251,7 @@ fn load_graph(r: Request, lib: Bool) -> Result[graph.Graph, String] / {IO, Mut} 
     let (p, s) = single(r)?
     return a.report(graph.single_file_with_cfg(p, s, kind, env))
   }
-  let ws = a.report(pm.resolve_workspace_root(r.arg))?
-  let resolved = a.report(pm.load_resolved_graph(a.mode(r.flags), a.allow_local_git(), cache.resolve_cache_root, ws))?
+  let resolved = rg_json.load_optional(r.flags.get("--resolved-graph"))?
   a.report(graph.load_project_with_cfg(r.arg, kind, .None, resolved, env))
 }
 
@@ -602,9 +594,7 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
   let debug = f.contains("--debug")
   let verify = f.contains("--verify-opt")
   let cross = a.value(f.get("--target"), "native") == "wasm32-wasip1"
-  if package_action(act) {
-    pkg.lock_action(a.report(pm.resolve_workspace_root(r.arg))?, f.contains("--offline"), act == "--fetch", act == "--update", [])?
-  } else if library_action(act) || act == "--emit-header" {
+  if library_action(act) || act == "--emit-header" {
     emit_library(r)?
   } else if act == "--dump-tokens" || act == "--dump-ast" || act == "--dump-desugar" {
     if act == "--dump-tokens" && r.input == "--file" && paths.is_skeg_path(r.arg) {
@@ -756,7 +746,6 @@ fn execute(r: Request) -> Result[Int, String] / {IO, Mut, Async} {
 }
 
 pub fn run(argv: List[String]) -> Result[Int, String] / {IO, Mut, Async} {
-  if argv.len == 1 && argv[0] == "--lsp" { return cli_plugin.dispatch("lsp", []) }
   let req = match options(argv) {
     .Ok(r) => r,
     .Err(e) => { io.eprintln(e)?; return .Ok(2) }

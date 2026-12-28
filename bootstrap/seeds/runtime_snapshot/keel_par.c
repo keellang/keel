@@ -1055,6 +1055,33 @@ typedef struct ParMapFastScalarCtx {
     uint32_t fallback_needed;
 } ParMapFastScalarCtx;
 
+static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) {
+    if (t != NULL) {
+        while (t->top_frame != NULL && t->top_frame != sf) {
+            KeelFrame *pushed = t->top_frame;
+            if (pushed->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
+                KeelObjMutex *m = (KeelObjMutex *)keel_val_as_obj(pushed->hdr.slots[0]);
+                if (m != NULL && m->hdr.kind == KEEL_OBJ_MUTEX &&
+                    keel_atomic_load_ptr(&m->owner_rt) == (uintptr_t)wrt) {
+                    keel_mutex_unlock_abandoned(m);
+                    if (wrt != NULL && wrt->held_mutex_count > 0u) {
+                        wrt->held_mutex_count--;
+                    }
+                }
+            }
+            t->top_frame = pushed->parent;
+            keel_frame_free_rt(wrt, pushed);
+        }
+        t->top_frame = NULL;
+    }
+    keel_frame_free_guards(sf);
+    sf->guard_count = 0;
+    sf->resume_dst = -1;
+    sf->unwinding_failure = NULL;
+    sf->arena_mark = 0;
+    sf->arena_epoch = 0;
+}
+
 static void par_map_fast_scalar_worker_fn(void *raw_ctx, uint32_t slot_idx) {
     ParMapFastScalarCtx *ctx = (ParMapFastScalarCtx *)raw_ctx;
     KeelParSlotCache *slot = &g_par_slots[slot_idx];
@@ -1103,12 +1130,7 @@ static void par_map_fast_scalar_worker_fn(void *raw_ctx, uint32_t slot_idx) {
 
             /* Cold path: unwind any frames pushed above stack-allocated wf, then
              * re-evaluate this pure element through the full task/frame driver. */
-            while (t->top_frame != NULL && t->top_frame != &wf) {
-                KeelFrame *pushed = t->top_frame;
-                t->top_frame = pushed->parent;
-                keel_frame_free_rt(wrt, pushed);
-            }
-            t->top_frame = NULL;
+            par_cleanup_stack_frame(wrt, t, &wf);
             t->pending_panic = NULL;
             wrt->has_fatal = false;
             wrt->fatal_failure = NULL;
@@ -1181,14 +1203,7 @@ static void par_map_fast_scalar_worker_fn(void *raw_ctx, uint32_t slot_idx) {
         }
     }
 
-    if (w_task != NULL) {
-        while (w_task->top_frame != NULL && w_task->top_frame != &wf) {
-            KeelFrame *pushed = w_task->top_frame;
-            w_task->top_frame = pushed->parent;
-            keel_frame_free_rt(wrt, pushed);
-        }
-        w_task->top_frame = NULL;
-    }
+    par_cleanup_stack_frame(wrt, w_task, &wf);
     wrt->current_task = NULL;
     par_worker_finish_heap(slot, w_task);
 }
@@ -1304,12 +1319,7 @@ int32_t keel_rt_par_map(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t list_
                 wrt0->current_task = t0;
                 wrt0->sync_stack_base = (uintptr_t)&pf;
                 int32_t pst = desc->step(wrt0, &pf);
-                while (t0->top_frame != NULL && t0->top_frame != &pf) {
-                    KeelFrame *pushed = t0->top_frame;
-                    t0->top_frame = pushed->parent;
-                    keel_frame_free_rt(wrt0, pushed);
-                }
-                t0->top_frame = NULL;
+                par_cleanup_stack_frame(wrt0, t0, &pf);
                 wrt0->current_task = NULL;
                 bool probe_ok = (pst == KEEL_STEP_DONE && !wrt0->has_fatal && !t0->pending_panic &&
                                  keel_rt_nursery_used(wrt0) == 0 && wrt0->old_count <= 1 &&

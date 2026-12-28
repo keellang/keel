@@ -488,10 +488,12 @@ Qed.
 
 Theorem fv4_inv019_inv036_sound (p : ir_program) :
   validate_program p = inr tt ->
-  (* 1. INV-019: Constant initializers are pure zero-arg functions *)
+  (* 1. INV-019: Constant initializers are pure zero-arg functions returning concrete Data *)
   (forall cname init_fn, In (cname, init_fn) p.(p_consts) ->
      exists f, In f p.(p_functions) ∧ f.(fn_name) = init_fn ∧
-               f.(fn_params) = [] ∧ f.(fn_effects) = []) ∧
+               f.(fn_params) = [] ∧ f.(fn_eff_params) = [] ∧
+               f.(fn_effects) = [] ∧ func_is_pure f = true ∧
+               concrete_data_ty p.(p_schemas) f.(fn_ret) = true) ∧
   (* 2. INV-019: Every instruction's effective intrinsic & substituted direct-call effects
         lie inside fn_effects; pure / {} functions execute zero IO/Async/shared-Mut ops
         (the sole Mut exemption being Wave 6.5 local unaliased TMutList push) *)
@@ -542,10 +544,16 @@ Proof.
     unfold check_const_init in Hci.
     destruct (lookup_func init_fn p.(p_functions)) as [f|] eqn:Hlk; [|discriminate].
     apply lookup_func_In in Hlk as [Hfin Hfnm].
-    apply check_cond_inr in Hci. apply andb_true_iff in Hci as [Hp He].
+    apply check_cond_inr in Hci.
+    apply andb_true_iff in Hci as [Hp Hrest1].
+    apply andb_true_iff in Hrest1 as [Hep Hrest2].
+    apply andb_true_iff in Hrest2 as [Hpure Hdata].
     apply Nat.eqb_eq in Hp. apply length_zero_iff_nil in Hp.
-    apply Nat.eqb_eq in He. apply length_zero_iff_nil in He.
-    exists f; auto.
+    apply Nat.eqb_eq in Hep. apply length_zero_iff_nil in Hep.
+    assert (He : f.(fn_effects) = []).
+    { unfold func_is_pure in Hpure. apply andb_true_iff in Hpure as [Heff _].
+      apply Nat.eqb_eq in Heff. apply length_zero_iff_nil in Heff. exact Heff. }
+    exists f; split_conj; try assumption.
   - intros f b idx i Hf Hb Hnth.
     destruct (Hfns_ok f Hf) as (_ & _ & _ & _ & _ & _ & _ & _ & _ & _ & Hblks).
     destruct (Hblks b Hb) as (bi & def_end & stale_end & guards_end & facts_end & locks_end & Hbi & Hcode & _).

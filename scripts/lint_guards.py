@@ -31,7 +31,6 @@ LAYER_RANK: Dict[str, int] = {
     "support": 0,
     "syntax": 1,
     "pkg": 2,
-    "pkg_host": 3,
     "check": 4,
     "ir": 5,
     "eval": 6,
@@ -2117,6 +2116,149 @@ def check_benchmarks(bench_dir: pathlib.Path, report: GuardReport) -> None:
                 report.err("LG-019", f"{gp.name}:{idx}", "first-target checksum fallback forbidden")
 
 
+# ---- Guard 20: LG-020 Native concurrency runtime invariants ----
+
+def check_concurrency_runtime_invariants(repo: pathlib.Path, report: GuardReport) -> None:
+    rt_dir = repo / "runtime" / "native"
+    if not rt_dir.is_dir():
+        return
+    # 1. Atomic[Int|Bool] must allocate in old-gen and access payload only via keel_atomic_*.
+    young_atom_re = re.compile(r"\bkeel_gc_alloc_young\s*\([^;]*\bKEEL_OBJ_ATOMIC\b")
+    atom_ptr_decl_re = re.compile(r"\bKeelObjAtomic\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+    for fpath in sorted(list(rt_dir.glob("*.c")) + list(rt_dir.glob("*.h"))):
+        if fpath.name.startswith("test_"):
+            continue
+        rel = fpath.relative_to(repo).as_posix()
+        code, phys_map = _strip_c_comments(_read_text(fpath), strip_strings=True)
+        code_lines = code.splitlines()
+        report.checks += 1
+        atom_vars: Set[str] = set()
+        for idx, line in enumerate(code_lines, 1):
+            plin = _phys_line(phys_map, idx)
+            if young_atom_re.search(line):
+                report.err(
+                    "LG-020",
+                    f"{rel}:{plin}",
+                    "KEEL_OBJ_ATOMIC must be allocated via keel_gc_alloc_old (not keel_gc_alloc_young)",
+                )
+            for m_decl in atom_ptr_decl_re.finditer(line):
+                atom_vars.add(m_decl.group(1))
+            if fpath.name == "keel_rt_internal.h":
+                continue
+            if re.search(r"\(\s*KeelObjAtomic\s*\*\s*\)[^;\n]*->\s*val\b", line):
+                report.err("LG-020", f"{rel}:{plin}", "KeelObjAtomic must not access removed `.val` field")
+            if re.search(r"\(\s*KeelObjAtomic\s*\*\s*\)[^;\n]*->\s*payload\b", line) and "keel_atomic_" not in line:
+                report.err(
+                    "LG-020",
+                    f"{rel}:{plin}",
+                    "KeelObjAtomic payload must be accessed via SeqCst keel_atomic_* helper",
+                )
+            for var in atom_vars:
+                if re.search(rf"\b{re.escape(var)}\s*->\s*val\b", line):
+                    report.err("LG-020", f"{rel}:{plin}", f"`{var}->val` forbidden on KeelObjAtomic")
+                for m_p in re.finditer(rf"\b{re.escape(var)}\s*->\s*payload\b", line):
+                    prefix = line[:m_p.start()]
+                    if not re.search(r"\bkeel_atomic_(?:load|store|cas)_i64\s*\([^)]*&\s*$", prefix):
+                        report.err(
+                            "LG-020",
+                            f"{rel}:{plin}",
+                            f"`{var}->payload` must only be accessed via keel_atomic_{{load,store,cas}}_i64",
+                        )
+
+    # 1b. Atomic helpers in keel_rt_internal.h must fail with #error (no plain non-atomic fallback).
+    hdr_path = rt_dir / "keel_rt_internal.h"
+    if hdr_path.is_file():
+        rel = hdr_path.relative_to(repo).as_posix()
+        code, phys_map = _strip_c_comments(_read_text(hdr_path), strip_strings=False)
+        code_lines = code.splitlines()
+        report.checks += 1
+        for helper in (
+            "keel_atomic_load_i64",
+            "keel_atomic_store_i64",
+            "keel_atomic_cas_i64",
+            "keel_atomic_load_ptr",
+            "keel_atomic_store_ptr",
+        ):
+            m_h = re.search(rf"\b{helper}\s*\(", code)
+            if not m_h:
+                report.err("LG-020", rel, f"keel_rt_internal.h missing `{helper}` helper")
+                continue
+            h_ln = code.count("\n", 0, m_h.start())
+            _, hs, he = _enclosing_c_func_bounds(code_lines, h_ln)
+            body = "\n".join(code_lines[hs:he])
+            if "#error" not in body:
+                report.err(
+                    "LG-020",
+                    f"{rel}:{_phys_line(phys_map, h_ln + 1)}",
+                    f"`{helper}` must use #error in unsupported compiler branch (no non-atomic fallback)",
+                )
+
+    # 2. Mutex owner identity must use unique owner_rt (never worker_id) and Channel ring must use %.
+    sched_path = rt_dir / "keel_sched.c"
+    if sched_path.is_file():
+        rel = sched_path.relative_to(repo).as_posix()
+        code, phys_map = _strip_c_comments(_read_text(sched_path), strip_strings=True)
+        report.checks += 1
+        for idx, line in enumerate(code.splitlines(), 1):
+            plin = _phys_line(phys_map, idx)
+            if re.search(r"->\s*owner_id\b", line):
+                report.err("LG-020", f"{rel}:{plin}", "KeelObjMutex must use unique `owner_rt`, not `owner_id`")
+            if re.search(r"\bowner_rt\b", line) and re.search(r"\bworker_id\b", line):
+                report.err("LG-020", f"{rel}:{plin}", "Mutex `owner_rt` must not derive from `worker_id`")
+            if re.search(r"&\s*\(\s*(?:buf\s*->\s*)?cap\s*-\s*1\s*\)", line):
+                report.err(
+                    "LG-020",
+                    f"{rel}:{plin}",
+                    "Channel ring-buffer wraparound must use `% cap` (not `& (cap - 1)`)",
+                )
+
+    # 3. par.map stack-frame unwind must go through par_cleanup_stack_frame (unlocks mutex + frees guards).
+    par_path = rt_dir / "keel_par.c"
+    if par_path.is_file():
+        rel = par_path.relative_to(repo).as_posix()
+        code, phys_map = _strip_c_comments(_read_text(par_path), strip_strings=True)
+        code_lines = code.splitlines()
+        report.checks += 1
+        m_fn = re.search(r"\bstatic\s+void\s+par_cleanup_stack_frame\s*\(", code)
+        if not m_fn:
+            report.err("LG-020", rel, "keel_par.c missing `par_cleanup_stack_frame` helper")
+        else:
+            fn_ln = code.count("\n", 0, m_fn.start())
+            _, fn_s, fn_e = _enclosing_c_func_bounds(code_lines, fn_ln)
+            body = "\n".join(code_lines[fn_s:fn_e])
+            if "keel_mutex_unlock_abandoned" not in body or "keel_frame_free_guards" not in body:
+                report.err(
+                    "LG-020",
+                    f"{rel}:{_phys_line(phys_map, fn_ln + 1)}",
+                    "par_cleanup_stack_frame must call keel_mutex_unlock_abandoned and keel_frame_free_guards",
+                )
+        for idx, line in enumerate(code_lines, 1):
+            plin = _phys_line(phys_map, idx)
+            if re.search(r"\bpushed\s*->\s*parent\b", line):
+                fn_name, _, _ = _enclosing_c_func_bounds(code_lines, idx - 1)
+                if fn_name != "par_cleanup_stack_frame":
+                    report.err(
+                        "LG-020",
+                        f"{rel}:{plin}",
+                        f"stack-frame unwind loop in `{fn_name}` bypasses `par_cleanup_stack_frame`",
+                    )
+
+
+    # 4. concrete_data in ir_validate_types.keel must reject syntactic TVars (matches FV-4 ty_has_var).
+    ivt_path = repo / "compiler" / "ir" / "ir_validate_types.keel"
+    if ivt_path.is_file():
+        rel = ivt_path.relative_to(repo).as_posix()
+        ivt_text = _read_text(ivt_path)
+        report.checks += 1
+        m_cd = re.search(r"\bpub\s+fn\s+concrete_data\b[\s\S]{0,200}", ivt_text)
+        if not m_cd or "r.vars(t).len == 0" not in m_cd.group(0):
+            report.err(
+                "LG-020",
+                rel,
+                "concrete_data must check `r.vars(t).len == 0` to match FV-4 concrete_data_ty",
+            )
+
+
 # ---- Orchestrator ----
 
 def run_all_guards(repo_path: str | pathlib.Path, benchmarks_path: Optional[str | pathlib.Path] = None) -> GuardReport:
@@ -2140,6 +2282,7 @@ def run_all_guards(repo_path: str | pathlib.Path, benchmarks_path: Optional[str 
     check_jvm_clr_anti_patterns(repo, report)
     check_ci_and_release_hygiene(repo, report)
     check_python_subprocess_safety(repo, report)
+    check_concurrency_runtime_invariants(repo, report)
     if benchmarks_path is not None:
         check_benchmarks(pathlib.Path(benchmarks_path).resolve(), report)
     return report

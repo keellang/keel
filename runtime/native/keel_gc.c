@@ -904,11 +904,10 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         }
         break;
     }
-    case KEEL_OBJ_ATOMIC: {
-        KeelObjAtomic *o = (KeelObjAtomic *)obj;
-        visit_val(trace, &o->val);
+    case KEEL_OBJ_ATOMIC:
+        SCALAR(((KeelObjAtomic *)obj)->val_kind);
+        SCALAR(keel_atomic_load_i64(&((KeelObjAtomic *)obj)->payload));
         break;
-    }
     case KEEL_OBJ_MUTEX: {
         KeelObjMutex *o = (KeelObjMutex *)obj;
         SCALAR(o->locked);

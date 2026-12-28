@@ -1538,13 +1538,17 @@ Definition check_inv036_witness_graph (p : ir_program) : bool :=
 (* Entrypoint Check (`EvalMode` & `CliMode`) & Top-Level Program Validator    *)
 (* -------------------------------------------------------------------------- *)
 
-Definition check_const_init (fns : list ir_func) (c : string * string) : sum string unit :=
+Definition check_const_init (schemas : list (string * ir_schema)) (fns : list ir_func)
+    (c : string * string) : sum string unit :=
   let '(_, init_fn) := c in
   match lookup_func init_fn fns with
   | Some f =>
-      check_cond (andb (Nat.eqb (length f.(fn_params)) 0)
-                       (Nat.eqb (length f.(fn_effects)) 0))
-                 "INV-019: constant initializer must be pure with zero arguments"
+      check_cond
+        (andb (Nat.eqb (length f.(fn_params)) 0)
+          (andb (Nat.eqb (length f.(fn_eff_params)) 0)
+            (andb (func_is_pure f)
+                  (concrete_data_ty schemas f.(fn_ret)))))
+        "INV-019: constant initializer must be pure with zero arguments and concrete Data result"
   | None => inl "unknown constant initializer function"
   end.
 
@@ -1596,7 +1600,7 @@ Definition validate_program (p : ir_program) : sum string unit :=
   bind_res (check_cond (nodup_str (map fst p.(p_consts))) "duplicate constant name") (fun _ =>
   bind_res (check_cond (nodup_str (map fn_name p.(p_functions))) "duplicate function name") (fun _ =>
   bind_res (check_schemas p.(p_schemas) p.(p_functions)) (fun _ =>
-  bind_res (check_all (check_const_init p.(p_functions)) p.(p_consts)) (fun _ =>
+  bind_res (check_all (check_const_init p.(p_schemas) p.(p_functions)) p.(p_consts)) (fun _ =>
   bind_res (check_entry p) (fun _ =>
   bind_res (check_all (validate_func p) p.(p_functions)) (fun _ =>
   bind_res (check_witness_coherence p) (fun _ =>

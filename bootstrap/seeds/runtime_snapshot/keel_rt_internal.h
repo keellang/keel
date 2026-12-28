@@ -19,6 +19,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32) && !defined(__clang__) && !defined(__GNUC__)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 /* ============================================================================
  * GC Object Header & Flags
  * ============================================================================ */
@@ -133,6 +140,63 @@ static inline size_t keel_flex_alloc_size(size_t min_struct_size, size_t field_o
         abort();
     }
     return sz;
+}
+
+static inline int64_t keel_atomic_load_i64(const int64_t *p) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    return (int64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+#error "keel_atomic_load_i64 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline void keel_atomic_store_i64(int64_t *p, int64_t v) {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    InterlockedExchange64((volatile LONG64 *)p, (LONG64)v);
+#else
+#error "keel_atomic_store_i64 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline bool keel_atomic_cas_i64(int64_t *p, int64_t *expected, int64_t desired) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_compare_exchange_n(p, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    int64_t actual = (int64_t)InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)desired, (LONG64)*expected);
+    bool exchanged = actual == *expected;
+    *expected = actual;
+    return exchanged;
+#else
+#error "keel_atomic_cas_i64 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline uintptr_t keel_atomic_load_ptr(const uintptr_t *p) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32) && UINTPTR_MAX == UINT64_MAX
+    return (uintptr_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#elif defined(_WIN32)
+    return (uintptr_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+#error "keel_atomic_load_ptr requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32) && UINTPTR_MAX == UINT64_MAX
+    InterlockedExchange64((volatile LONG64 *)p, (LONG64)v);
+#elif defined(_WIN32)
+    InterlockedExchange((volatile LONG *)p, (LONG)v);
+#else
+#error "keel_atomic_store_ptr requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
 }
 
 /* ============================================================================
@@ -585,7 +649,8 @@ typedef struct KeelObjEvidence {
 
 typedef struct KeelObjAtomic {
     KeelObjHdr hdr;
-    KeelVal val;
+    uint8_t val_kind; /* Immutable: KEEL_VAL_INT or KEEL_VAL_BOOL */
+    int64_t payload;  /* Accessed exclusively via SeqCst keel_atomic_* helpers */
 } KeelObjAtomic;
 
 typedef struct KeelObjMutex {
@@ -594,7 +659,7 @@ typedef struct KeelObjMutex {
     uint8_t locked;
     uint8_t poisoned;
     uint8_t has_cached_guard; /* val holds a traced [value, guard] pair. */
-    uint32_t owner_id;
+    uintptr_t owner_rt;
     void *os_lock;
 } KeelObjMutex;
 
