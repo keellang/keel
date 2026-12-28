@@ -999,14 +999,14 @@ typedef struct KeelObjAtomic {
 typedef struct KeelObjMutex {
     KeelObjHdr hdr;
     KeelSharedMutex *shared;  /* Always non-NULL, old-gen wrapper */
-    KeelVal val;              /* Working value while locked by this shard (unit otherwise) */
-    uint8_t local_dirty;      /* 1 when Mutex.set ran during current lock acquisition */
-    uint8_t pad[7];
 } KeelObjMutex;
 
 typedef struct KeelObjGuard {
     KeelObjHdr hdr;
-    KeelObjMutex *mutex;      /* Always shard-local KeelObjMutex wrapper */
+    KeelObjMutex *mutex;
+    KeelVal val;              /* Working value for this lock acquisition */
+    uint8_t local_dirty;
+    uint8_t pad[7];
 } KeelObjGuard;
 
 typedef struct KeelObjHashState {
@@ -1729,6 +1729,7 @@ static inline KeelObjHdr *keel_gc_alloc_scoped(KeelRt *rt, KeelObjKind kind, siz
         KeelObjHdr *obj = (KeelObjHdr *)bytes;
         obj->kind = (uint8_t)kind;
         obj->flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+        obj->reserved = rt->worker_id;
         obj->obj_size = sz;
         rt->stack_arena_used += sz;
         if (rt->stack_arena_used > rt->gc_stats.peak_stack_arena_bytes) {
