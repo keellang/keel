@@ -4,6 +4,14 @@
 
 #include "keel_rt_internal.h"
 #include "keel_cabi.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif !defined(__wasi__)
+#include <pthread.h>
+#endif
 
 static int g_checks = 0;
 
@@ -3182,6 +3190,390 @@ static void test_w10_arena_policy_and_scoped_closures(void) {
     keel_rt_destroy(art);
 }
 
+typedef struct AtomicRaceCtx {
+    const KeelModule *mod;
+    KeelObjAtomic *atom;
+    int32_t iters;
+} AtomicRaceCtx;
+
+static int32_t fn_atomic_inc_cb(KeelRt *rt, KeelFrame *f) {
+    f->hdr.slots[1] = keel_val_int(1);
+    int32_t fa_args[2] = { 0, 1 };
+    int32_t st = keel_rt_atomic_op(rt, f, 2, "fetch_add", fa_args, 2, 0);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static void run_atomic_race_worker(const AtomicRaceCtx *ctx) {
+    KeelRt *wrt = keel_rt_create(ctx->mod, 64, false);
+    KeelObjTask *wt = (KeelObjTask *)keel_gc_alloc_old(wrt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
+    keel_sched_task_active_add(wrt, wt);
+    wrt->root_task = wt;
+    wrt->current_task = wt;
+    KeelFrame *f = keel_frame_alloc_rt(wrt, KEEL_FRAME_LLVM, 4, 1, 0);
+    f->hdr.slots[0] = keel_val_obj(&ctx->atom->hdr);
+    f->hdr.slots[1] = keel_val_int(1);
+    int32_t fa_args[2] = { 0, 1 };
+    KeelGuard g;
+    memset(&g, 0, sizeof(g));
+    g.kind = KEEL_GUARD_CLEANUP;
+    g.handler_pc = 0;
+    g.handler_slot = KEEL_CLEANUP_ATOMIC_FETCH_ADD;
+    g.cleanup = keel_val_obj(&ctx->atom->hdr);
+    g.fast_imm = 1;
+    for (int32_t i = 0; i < ctx->iters; i++) {
+        int32_t st = keel_rt_atomic_op(wrt, f, 2, "fetch_add", fa_args, 2, 0);
+        CHECK(st == KEEL_OK && f->hdr.slots[2].tag == KEEL_VAL_INT, "atomic race fetch_add ok");
+        wt->top_frame = f;
+        wt->done = 0;
+        wt->has_failure = 0;
+        wt->pending_panic = NULL;
+        st = keel_run_cleanup_guard(wrt, f, g, 0, -1);
+        if (st == KEEL_STEP_SUSPENDED) {
+            /* Under KEEL_GC_STRESS=1 ticks_needed forces fallback push of fn_atomic_inc_cb. */
+            CHECK(wt->top_frame != f, "atomic cleanup fallback pushed callee");
+            KeelFrame *callee = wt->top_frame;
+            int32_t cst = callee->step_fn(wrt, callee);
+            CHECK(cst == KEEL_STEP_DONE, "atomic cleanup fallback completed");
+            wt->top_frame = f;
+            keel_frame_free_rt(wrt, callee);
+        } else {
+            CHECK(st == KEEL_OK, "atomic race cleanup fetch_add ok");
+        }
+        wt->top_frame = NULL;
+    }
+    keel_sched_task_active_remove(wrt, wt);
+    wrt->current_task = NULL;
+    wrt->root_task = NULL;
+    keel_frame_free_rt(wrt, f);
+    keel_rt_destroy(wrt);
+}
+
+typedef struct MutexShareCtx {
+    const KeelModule *mod;
+    KeelObjMutex *mtx;
+    int32_t iters;
+    int32_t panics;
+} MutexShareCtx;
+
+static int32_t fn_mutex_inc_cb(KeelRt *rt, KeelFrame *f) {
+    int32_t gargs[1] = { 0 };
+    keel_rt_mutex_op(rt, f, 1, "get", gargs, 1, 0, 0);
+    f->hdr.slots[2] = keel_val_int(f->hdr.slots[1].payload + 1);
+    int32_t sargs[2] = { 0, 2 };
+    keel_rt_mutex_op(rt, f, 3, "set", sargs, 2, 0, 0);
+    f->hdr.result = f->hdr.slots[2];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_mutex_share_driver(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        keel_rt_closure_make(rt, f, 1, 1, NULL, 0);
+        {
+            int32_t wargs[2] = { 0, 1 };
+            st = keel_rt_mutex_op(rt, f, 2, "with_lock", wargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* fallthrough */
+    case 1:
+        f->hdr.result = f->hdr.slots[2];
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void run_mutex_share_worker(MutexShareCtx *ctx) {
+    KeelRt *wrt = keel_rt_create(ctx->mod, 64, false);
+    KeelObjTask *t = (KeelObjTask *)keel_gc_alloc_old(wrt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
+    wrt->root_task = t;
+    wrt->current_task = t;
+    for (int32_t i = 0; i < ctx->iters; i++) {
+        KeelFrame *f = keel_frame_alloc_rt(wrt, KEEL_FRAME_LLVM, 4, 1, 0);
+        f->fn_id = 0;
+        f->step_fn = fn_mutex_share_driver;
+        f->hdr.pc = 0;
+        f->hdr.slots[0] = keel_val_obj(&ctx->mtx->hdr);
+        t->top_frame = f;
+        t->done = 0;
+        t->has_failure = 0;
+        t->pending_panic = NULL;
+        keel_sched_task_active_add(wrt, t);
+        keel_sched_drive_task(wrt, t, false, keel_val_unit(), NULL);
+        if (t->has_failure) {
+            ctx->panics++;
+        }
+    }
+    keel_sched_task_active_remove(wrt, t);
+    wrt->current_task = NULL;
+    wrt->root_task = NULL;
+    keel_rt_destroy(wrt);
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI atomic_race_thread_entry(LPVOID arg) {
+    run_atomic_race_worker((const AtomicRaceCtx *)arg);
+    return 0;
+}
+static DWORD WINAPI mutex_share_thread_entry(LPVOID arg) {
+    run_mutex_share_worker((MutexShareCtx *)arg);
+    return 0;
+}
+#elif !defined(__wasi__)
+static void *atomic_race_thread_entry(void *arg) {
+    run_atomic_race_worker((const AtomicRaceCtx *)arg);
+    return NULL;
+}
+static void *mutex_share_thread_entry(void *arg) {
+    run_mutex_share_worker((MutexShareCtx *)arg);
+    return NULL;
+}
+#endif
+
+static KeelObjMutex *g_bail_test_mutex = NULL;
+static int64_t g_bail_probe_ran = 0;
+
+static int32_t fn_bail_lock_body(KeelRt *rt, KeelFrame *f) {
+    (void)rt;
+    f->hdr.result = keel_val_int(f->hdr.slots[0].tag);
+    return KEEL_STEP_SUSPENDED;
+}
+
+static int32_t fn_fast_bail_mutex_cb(KeelRt *rt, KeelFrame *f) {
+    /* Only bail inside the worker-1 fast-scalar probe (disabled under gc_stress);
+     * normal/stress sequential fallback completes cleanly. */
+    if (rt->worker_id == 0 || rt->gc_stress_enabled) {
+        f->hdr.result = keel_val_int(f->hdr.slots[0].payload);
+        return KEEL_STEP_DONE;
+    }
+    int64_t first = 0;
+    if (!keel_atomic_cas_i64(&g_bail_probe_ran, &first, 1)) {
+        f->hdr.result = keel_val_int(f->hdr.slots[0].payload);
+        return KEEL_STEP_DONE;
+    }
+    /* Grow frame guards past KEEL_FRAME_INLINE_GUARDS to verify keel_frame_free_guards. */
+    for (int i = 0; i < 4; i++) {
+        keel_rt_recover_enter(rt, f, 3, 0, 3);
+    }
+    int32_t wargs[2] = { 1, 2 };
+    int32_t st = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 1);
+    CHECK(st == KEEL_STEP_SUSPENDED, "bailout mutex with_lock spliced continuation");
+    return KEEL_STEP_SUSPENDED;
+}
+
+static int32_t fn_fast_bail_probe_cb(KeelRt *rt, KeelFrame *f) {
+    f->hdr.slots[1] = keel_val_obj(&g_bail_test_mutex->hdr);
+    keel_rt_closure_make(rt, f, 2, 1, NULL, 0);
+    return fn_fast_bail_mutex_cb(rt, f);
+}
+
+static int32_t fn_fast_bail_driver(KeelRt *rt, KeelFrame *f) {
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_atomic_store_i64(&g_bail_probe_ran, 0);
+        f->hdr.slots[1] = keel_val_int(9);
+        int32_t mnew[1] = { 1 };
+        keel_rt_mutex_op(rt, f, 4, "new", mnew, 1, 0, 1);
+        g_bail_test_mutex = (KeelObjMutex *)keel_val_as_obj(f->hdr.slots[4]);
+        KeelObjList *l = keel_alloc_list_typed(rt, 64, KEEL_LIST_ELEM_I64);
+        l->len = 64;
+        for (int32_t i = 0; i < 64; i++) ((KeelObjI64Array *)l->arr)->items[i] = i;
+        f->hdr.slots[0] = keel_val_obj(&l->hdr);
+        keel_rt_closure_make(rt, f, 2, 0, NULL, 0);
+        int32_t st = keel_rt_par_map(rt, f, 3, 0, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(keel_atomic_load_i64(&g_bail_probe_ran) == 1 || rt->gc_stress_enabled,
+              "fast-scalar par.map probe exercised bailout");
+        CHECK(keel_atomic_load_ptr(&g_bail_test_mutex->owner_rt) == 0u,
+              "fast-scalar par.map bailout unlocked spliced mutex frame");
+        /* Confirm mutex is actually acquirable again (OS lock released, not just owner_rt cleared). */
+        keel_rt_closure_make(rt, f, 2, 0, NULL, 0);
+        f->hdr.slots[1] = keel_val_int(7);
+        keel_atomic_store_i64(&g_bail_probe_ran, 1);
+        f->hdr.slots[0] = keel_val_int(42);
+        keel_rt_closure_make(rt, f, 5, 0, NULL, 0);
+        int32_t wargs[2] = { 4, 5 };
+        int32_t wst = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 2);
+        (void)wst;
+        CHECK(keel_atomic_load_ptr(&g_bail_test_mutex->owner_rt) == 0u,
+              "re-acquired mutex unlocked cleanly");
+        g_bail_test_mutex = NULL;
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    case 2:
+        g_bail_test_mutex = NULL;
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    return KEEL_STEP_DONE;
+}
+
+static void test_concurrency_bugfixes(void) {
+    static const int32_t p1[1] = { 0 };
+    static const KeelFnDesc atomic_fns[] = {
+        { "inc_cb", fn_atomic_inc_cb, 1, p1, 4, 0 }
+    };
+    static const KeelModule atomic_mod = {
+        KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 1, atomic_fns
+    };
+
+    /* 1. KeelObjAtomic old-gen allocation, overflow safety, CAS, and multi-thread contention */
+    KeelRt *rt = keel_rt_create(&atomic_mod, 64, false);
+    KeelFrame *f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, 8, 1, 0);
+    KeelObjTask *t = (KeelObjTask *)keel_gc_alloc_old(rt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
+    keel_sched_task_active_add(rt, t);
+    rt->root_task = t;
+    rt->current_task = t;
+    f->hdr.slots[0] = keel_val_int(0);
+    int32_t anew[1] = { 0 };
+    CHECK(keel_rt_atomic_op(rt, f, 1, "new", anew, 1, 0) == KEEL_OK, "atomic new int ok");
+    KeelObjAtomic *atom = (KeelObjAtomic *)keel_val_as_obj(f->hdr.slots[1]);
+    CHECK(atom != NULL && (atom->hdr.flags & KEEL_GC_OLD) != 0, "atomic allocated in old-gen");
+    CHECK(atom->val_kind == (uint8_t)KEEL_VAL_INT, "atomic val_kind is INT");
+
+#if !defined(__wasi__)
+    {
+        AtomicRaceCtx actx = { &atomic_mod, atom, 2000 };
+#if defined(_WIN32)
+        HANDLE ths[4];
+        for (int i = 0; i < 4; i++) {
+            ths[i] = CreateThread(NULL, 0, atomic_race_thread_entry, &actx, 0, NULL);
+            CHECK(ths[i] != NULL, "atomic race thread created");
+        }
+        CHECK(WaitForMultipleObjects(4, ths, TRUE, 30000) == WAIT_OBJECT_0, "atomic race threads finished");
+        for (int i = 0; i < 4; i++) CloseHandle(ths[i]);
+#else
+        pthread_t ths[4];
+        for (int i = 0; i < 4; i++) {
+            CHECK(pthread_create(&ths[i], NULL, atomic_race_thread_entry, &actx) == 0, "atomic race thread created");
+        }
+        for (int i = 0; i < 4; i++) pthread_join(ths[i], NULL);
+#endif
+        CHECK(keel_atomic_load_i64(&atom->payload) == 4 * 2000 * 2,
+              "atomic multi-thread fetch_add + defer cleanup exact sum");
+    }
+#endif
+
+    /* Overflow leaves payload unchanged */
+    f->hdr.slots[0] = keel_val_int(INT64_MAX);
+    CHECK(keel_rt_atomic_op(rt, f, 2, "new", anew, 1, 0) == KEEL_OK, "atomic max new ok");
+    KeelObjAtomic *amax = (KeelObjAtomic *)keel_val_as_obj(f->hdr.slots[2]);
+    f->hdr.slots[3] = keel_val_int(1);
+    int32_t of_args[2] = { 2, 3 };
+    CHECK(keel_rt_atomic_op(rt, f, 4, "fetch_add", of_args, 2, 0) == KEEL_STEP_PANICKED,
+          "atomic fetch_add overflow panics");
+    t->pending_panic = NULL;
+    CHECK(keel_atomic_load_i64(&amax->payload) == INT64_MAX,
+          "atomic fetch_add overflow preserves payload");
+
+    /* CAS Ok/Err */
+    f->hdr.slots[3] = keel_val_int(INT64_MAX);
+    f->hdr.slots[4] = keel_val_int(123);
+    int32_t cas_args[3] = { 2, 3, 4 };
+    CHECK(keel_rt_atomic_op(rt, f, 5, "compare_exchange", cas_args, 3, 0) == KEEL_OK, "atomic cas ok");
+    CHECK(keel_rt_tag_eq(f, 5, "Ok") == 1 && keel_atomic_load_i64(&amax->payload) == 123, "atomic cas matched");
+    CHECK(keel_rt_atomic_op(rt, f, 6, "compare_exchange", cas_args, 3, 0) == KEEL_OK, "atomic cas mismatch ok");
+    CHECK(keel_rt_tag_eq(f, 6, "Err") == 1 && keel_atomic_load_i64(&amax->payload) == 123, "atomic cas kept value");
+    keel_rt_payload(rt, f, 7, 6, 0);
+    CHECK(f->hdr.slots[7].tag == KEEL_VAL_INT && f->hdr.slots[7].payload == 123, "atomic cas Err carries actual");
+
+    /* 2. Independent KeelRt instances sharing a KeelObjMutex (owner_rt uniqueness) */
+#if !defined(__wasi__)
+    {
+        static const KeelFnDesc mtx_fns[] = {
+            { "driver", fn_mutex_share_driver, 1, p1, 4, 0 },
+            { "inc_cb", fn_mutex_inc_cb,       1, p1, 4, 0 }
+        };
+        static const KeelModule mtx_mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, mtx_fns
+        };
+        f->hdr.slots[0] = keel_val_int(0);
+        int32_t mnew[1] = { 0 };
+        CHECK(keel_rt_mutex_op(rt, f, 3, "new", mnew, 1, 0, 0) == KEEL_OK, "shared mutex created");
+        KeelObjMutex *mtx = (KeelObjMutex *)keel_val_as_obj(f->hdr.slots[3]);
+        MutexShareCtx mctx1 = { &mtx_mod, mtx, 1000, 0 };
+        MutexShareCtx mctx2 = { &mtx_mod, mtx, 1000, 0 };
+#if defined(_WIN32)
+        HANDLE mt[2];
+        mt[0] = CreateThread(NULL, 0, mutex_share_thread_entry, &mctx1, 0, NULL);
+        mt[1] = CreateThread(NULL, 0, mutex_share_thread_entry, &mctx2, 0, NULL);
+        CHECK(mt[0] != NULL && mt[1] != NULL, "mutex share threads created");
+        CHECK(WaitForMultipleObjects(2, mt, TRUE, 30000) == WAIT_OBJECT_0, "mutex share threads finished");
+        CloseHandle(mt[0]);
+        CloseHandle(mt[1]);
+#else
+        pthread_t mt[2];
+        CHECK(pthread_create(&mt[0], NULL, mutex_share_thread_entry, &mctx1) == 0, "mutex share thread 0");
+        CHECK(pthread_create(&mt[1], NULL, mutex_share_thread_entry, &mctx2) == 0, "mutex share thread 1");
+        pthread_join(mt[0], NULL);
+        pthread_join(mt[1], NULL);
+#endif
+        CHECK(mctx1.panics == 0 && mctx2.panics == 0, "independent KeelRts do not collide on owner_rt");
+        CHECK(mtx->val.tag == KEEL_VAL_INT && mtx->val.payload == 2000, "shared mutex serialized increments");
+    }
+#endif
+
+    /* 3. Non-power-of-two Channel ring buffer wraparound (cap = 3) */
+    {
+        KeelObjChannel *ch = (KeelObjChannel *)keel_gc_alloc_old(rt, KEEL_OBJ_CHANNEL, sizeof(KeelObjChannel));
+        ch->msg_buf = keel_alloc_val_array(rt, 3);
+        keel_gc_write_barrier_obj(rt, &ch->hdr, &ch->msg_buf->hdr);
+        f->hdr.slots[0] = keel_val_obj(&ch->hdr);
+        int32_t sargs[2] = { 0, 1 };
+        int32_t rargs[1] = { 0 };
+        for (int64_t round = 0; round < 5; round++) {
+            f->hdr.slots[1] = keel_val_int(round * 2 + 1);
+            CHECK(keel_rt_channel_op(rt, f, 2, "send", sargs, 2, 0, 0) == KEEL_OK, "ch3 send a");
+            f->hdr.slots[1] = keel_val_int(round * 2 + 2);
+            CHECK(keel_rt_channel_op(rt, f, 2, "send", sargs, 2, 0, 0) == KEEL_OK, "ch3 send b");
+            CHECK(keel_rt_channel_op(rt, f, 3, "recv", rargs, 1, 0, 0) == KEEL_OK, "ch3 recv a");
+            keel_rt_payload(rt, f, 4, 3, 0);
+            CHECK(f->hdr.slots[4].payload == round * 2 + 1, "ch3 wrap fifo a");
+            CHECK(keel_rt_channel_op(rt, f, 3, "recv", rargs, 1, 0, 0) == KEEL_OK, "ch3 recv b");
+            keel_rt_payload(rt, f, 4, 3, 0);
+            CHECK(f->hdr.slots[4].payload == round * 2 + 2, "ch3 wrap fifo b");
+        }
+    }
+
+    keel_frame_free_rt(rt, f);
+    keel_sched_task_active_remove(rt, t);
+    rt->current_task = NULL;
+    rt->root_task = NULL;
+    keel_rt_destroy(rt);
+
+    /* 4. Fast-scalar par.map probe/bailout frees guards and unlocks spliced mutex frames */
+    {
+        static const KeelFnDesc bail_fns[] = {
+            { "bail_cb",   fn_fast_bail_probe_cb, 1, p1, 4, 0 },
+            { "bail_lock", fn_bail_lock_body,     1, p1, 2, 0 },
+            { "main",      fn_fast_bail_driver,   0, NULL, 6, 0 }
+        };
+        static const KeelModule bail_mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 3, bail_fns
+        };
+        KeelRt *brt = keel_rt_create(&bail_mod, 64, false);
+        const char *old_pt = getenv("KEEL_PAR_THREADS");
+        char saved_pt[32] = {0};
+        if (old_pt) snprintf(saved_pt, sizeof(saved_pt), "%s", old_pt);
+        par_test_set_env("KEEL_PAR_THREADS", "4");
+        KeelVal bval = keel_val_unit();
+        KeelObjFailure *bfail = NULL;
+        bool bok = keel_rt_run_entry(brt, "main", &bval, &bfail);
+        if (!bok && bfail && bfail->primary) {
+            fprintf(stderr, "fast_bail_driver unexpected panic: %s\n", bfail->primary->data);
+        }
+        CHECK(bok && bval.tag == KEEL_VAL_INT && bval.payload == 1, "fast-scalar par.map bailout cleanup ok");
+        par_test_set_env("KEEL_PAR_THREADS", saved_pt[0] ? saved_pt : NULL);
+        keel_rt_destroy(brt);
+    }
+}
+
 int main(int argc, char **argv) {
     /* If invoked with --cli-test, exercise keel_rt_main directly with remaining flags */
     if (argc >= 2 && strcmp(argv[1], "--cli-test") == 0) {
@@ -3216,6 +3608,7 @@ int main(int argc, char **argv) {
     test_disentangled_par_multicore();
     test_abi_v2_inline_nursery_and_unboxed_arrays();
     test_w10_arena_policy_and_scoped_closures();
+    test_concurrency_bugfixes();
 
     printf("test_gc_smoke: %d checks passed\n", g_checks);
     return 0;
