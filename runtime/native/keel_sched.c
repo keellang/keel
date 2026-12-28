@@ -1,18 +1,201 @@
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "keel_rt_internal.h"
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif !defined(__wasi__)
+#elif !defined(_WIN32) && !defined(__wasi__)
 #include <pthread.h>
+#include <unistd.h>
 #endif
+
+#define KEEL_ASYNC_WORKER_STACK_SIZE (2u * 1024u * 1024u)
+
+static void ready_push_internal(KeelRt *rt, KeelReadyAction act, bool credit_new);
+static bool mpsc_push_counted(KeelExecState *exec, KeelMpscInbox *inbox, KeelMpscMsg *msg);
+static void task_cancel_with_span(KeelRt *rt, KeelObjTask *task, KeelSpan at);
+
+/* ============================================================================
+ * Portable OS Lock / Condvar Wrappers (Zero Windows/POSIX headers in internal.h)
+ * ============================================================================ */
+
+void *keel_os_lock_alloc(void) {
+#if defined(_WIN32)
+    SRWLOCK *lk = (SRWLOCK *)malloc(sizeof(SRWLOCK));
+    if (!lk) abort();
+    InitializeSRWLock(lk);
+    return lk;
+#elif !defined(__wasi__)
+    pthread_mutex_t *lk = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (!lk) abort();
+    if (pthread_mutex_init(lk, NULL) != 0) abort();
+    return lk;
+#else
+    return NULL;
+#endif
+}
+
+void keel_os_lock_free(void *ptr) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    free(ptr);
+#elif !defined(__wasi__)
+    pthread_mutex_destroy((pthread_mutex_t *)ptr);
+    free(ptr);
+#endif
+}
+
+void keel_os_lock_acquire(void *ptr) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    AcquireSRWLockExclusive((SRWLOCK *)ptr);
+#elif !defined(__wasi__)
+    if (pthread_mutex_lock((pthread_mutex_t *)ptr) != 0) abort();
+#endif
+}
+
+void keel_os_lock_release(void *ptr) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive((SRWLOCK *)ptr);
+#elif !defined(__wasi__)
+    if (pthread_mutex_unlock((pthread_mutex_t *)ptr) != 0) abort();
+#endif
+}
+
+void *keel_os_cv_alloc(void) {
+#if defined(_WIN32)
+    CONDITION_VARIABLE *cv = (CONDITION_VARIABLE *)malloc(sizeof(CONDITION_VARIABLE));
+    if (!cv) abort();
+    InitializeConditionVariable(cv);
+    return cv;
+#elif !defined(__wasi__)
+    pthread_cond_t *cv = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
+    if (!cv) abort();
+    if (pthread_cond_init(cv, NULL) != 0) abort();
+    return cv;
+#else
+    return NULL;
+#endif
+}
+
+void keel_os_cv_free(void *ptr) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    free(ptr);
+#elif !defined(__wasi__)
+    pthread_cond_destroy((pthread_cond_t *)ptr);
+    free(ptr);
+#endif
+}
+
+void keel_os_cv_wait(void *cv, void *lock) {
+    if (!cv || !lock) return;
+#if defined(_WIN32)
+    SleepConditionVariableSRW((CONDITION_VARIABLE *)cv, (SRWLOCK *)lock, INFINITE, 0);
+#elif !defined(__wasi__)
+    if (pthread_cond_wait((pthread_cond_t *)cv, (pthread_mutex_t *)lock) != 0) abort();
+#endif
+}
+
+void keel_os_cv_signal(void *cv) {
+    if (!cv) return;
+#if defined(_WIN32)
+    WakeConditionVariable((CONDITION_VARIABLE *)cv);
+#elif !defined(__wasi__)
+    if (pthread_cond_signal((pthread_cond_t *)cv) != 0) abort();
+#endif
+}
+
+void keel_os_cv_broadcast(void *cv) {
+    if (!cv) return;
+#if defined(_WIN32)
+    WakeAllConditionVariable((CONDITION_VARIABLE *)cv);
+#elif !defined(__wasi__)
+    if (pthread_cond_broadcast((pthread_cond_t *)cv) != 0) abort();
+#endif
+}
+
+static void *os_lock_alloc(void) { return keel_os_lock_alloc(); }
+static void os_lock_free(void *ptr) { keel_os_lock_free(ptr); }
+static void os_lock_acquire(void *ptr) { keel_os_lock_acquire(ptr); }
+static void os_lock_release(void *ptr) { keel_os_lock_release(ptr); }
+
+/* ============================================================================
+ * Per-Shard Wake Bell (Refcounted, Lost-Wakeup-Free)
+ * ============================================================================ */
+
+KeelShardWake *keel_shard_wake_create(void) {
+    KeelShardWake *w = (KeelShardWake *)calloc(1, sizeof(KeelShardWake));
+    if (!w) abort();
+    keel_atomic_store_u32(&w->refs, 1u);
+    w->wake_lock = keel_os_lock_alloc();
+    w->wake_cv = keel_os_cv_alloc();
+    return w;
+}
+
+KeelShardWake *keel_shard_wake_retain(KeelShardWake *w) {
+    if (w) (void)keel_atomic_fetch_add_u32(&w->refs, 1u);
+    return w;
+}
+
+void keel_shard_wake_release(KeelShardWake *w) {
+    if (!w) return;
+    if (keel_atomic_fetch_sub_u32(&w->refs, 1u) != 1u) return;
+    keel_os_cv_free(w->wake_cv);
+    keel_os_lock_free(w->wake_lock);
+    w->wake_cv = NULL;
+    w->wake_lock = NULL;
+    free(w);
+}
+
+void keel_shard_wake_signal(KeelShardWake *w) {
+    if (!w) return;
+    keel_os_lock_acquire(w->wake_lock);
+    w->pending = 1u;
+    keel_os_cv_signal(w->wake_cv);
+    keel_os_lock_release(w->wake_lock);
+}
+
+void keel_shard_wake_wait(KeelShardWake *w) {
+    if (!w) return;
+    keel_os_lock_acquire(w->wake_lock);
+    while (!w->pending && !w->stopped) {
+        keel_os_cv_wait(w->wake_cv, w->wake_lock);
+    }
+    w->pending = 0u;
+    keel_os_lock_release(w->wake_lock);
+}
+
+void keel_shard_wake_stop(KeelShardWake *w) {
+    if (!w) return;
+    keel_os_lock_acquire(w->wake_lock);
+    w->stopped = 1u;
+    w->pending = 1u;
+    keel_os_cv_broadcast(w->wake_cv);
+    keel_os_lock_release(w->wake_lock);
+}
 
 /* ============================================================================
  * Ready Queue & Task Waiter Helpers
  * ============================================================================ */
 
-static void ready_push(KeelRt *rt, KeelReadyAction act) {
+static void ready_push_internal(KeelRt *rt, KeelReadyAction act, bool credit_new) {
+    if (credit_new && rt && rt->exec) {
+        KeelExecState *exec = rt->exec;
+        os_lock_acquire(exec->sched_lock);
+        if (exec->mt_active != 0u) {
+            act.counted_work = 1u;
+            exec->q_pending_work++;
+            exec->q_epoch++;
+            exec->q_candidate_epoch = 0u;
+        }
+        os_lock_release(exec->sched_lock);
+    }
     if (rt->ready_len == rt->ready_cap) {
         size_t new_cap = rt->ready_cap ? rt->ready_cap * 2 : 32;
         KeelReadyAction *nb = (KeelReadyAction *)malloc(new_cap * sizeof(KeelReadyAction));
@@ -30,10 +213,22 @@ static void ready_push(KeelRt *rt, KeelReadyAction act) {
     rt->ready_len++;
 }
 
+static void ready_push(KeelRt *rt, KeelReadyAction act) {
+    ready_push_internal(rt, act, true);
+}
+
 static KeelReadyAction ready_pop(KeelRt *rt) {
     KeelReadyAction act = rt->ready_buf[rt->ready_head];
     rt->ready_head = (rt->ready_head + 1) % rt->ready_cap;
     rt->ready_len--;
+    if (act.counted_work && rt && rt->exec) {
+        KeelExecState *exec = rt->exec;
+        os_lock_acquire(exec->sched_lock);
+        if (exec->q_pending_work > 0u) exec->q_pending_work--;
+        exec->q_epoch++;
+        os_lock_release(exec->sched_lock);
+        act.counted_work = 0u;
+    }
     return act;
 }
 
@@ -67,51 +262,160 @@ static KeelWaitNode *waiter_list_detach_all_locked(KeelWaitNode **head, KeelWait
 }
 
 /* ============================================================================
- * Portable OS Lock Wrapper (Zero Windows/POSIX headers in keel_rt_internal.h)
+ * Shared Scope Helpers (Cross-Shard Child Task Registration)
  * ============================================================================ */
 
-static void *os_lock_alloc(void) {
-#if defined(_WIN32)
-    SRWLOCK *lk = (SRWLOCK *)malloc(sizeof(SRWLOCK));
-    if (!lk) abort();
-    InitializeSRWLock(lk);
-    return lk;
-#elif !defined(__wasi__)
-    pthread_mutex_t *lk = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
-    if (!lk) abort();
-    if (pthread_mutex_init(lk, NULL) != 0) abort();
-    return lk;
+static KeelSharedScope *shared_scope_new(void) {
+    KeelSharedScope *ss = (KeelSharedScope *)calloc(1, sizeof(KeelSharedScope));
+    if (!ss) abort();
+    keel_atomic_store_u32(&ss->refs, 1u);
+    ss->os_lock = os_lock_alloc();
+    return ss;
+}
+
+static KeelSharedScope *shared_scope_retain(KeelSharedScope *ss) {
+    if (ss) (void)keel_atomic_fetch_add_u32(&ss->refs, 1u);
+    return ss;
+}
+
+static void shared_scope_release(KeelSharedScope *ss) {
+    if (!ss) return;
+    if (keel_atomic_fetch_sub_u32(&ss->refs, 1u) != 1u) return;
+    os_lock_acquire(ss->os_lock);
+    KeelSharedTask **tasks = ss->tasks;
+    size_t len = ss->len;
+    ss->tasks = NULL;
+    ss->len = 0u;
+    ss->cap = 0u;
+    os_lock_release(ss->os_lock);
+    for (size_t i = 0; i < len; i++) {
+        if (tasks[i]) keel_shared_release(&tasks[i]->hdr);
+    }
+    free(tasks);
+    os_lock_free(ss->os_lock);
+    ss->os_lock = NULL;
+    free(ss);
+}
+
+static void shared_scope_add_task(KeelSharedScope *ss, KeelSharedTask *st) {
+    if (!ss || !st) return;
+    os_lock_acquire(ss->os_lock);
+    if (ss->len == ss->cap) {
+        size_t nc = ss->cap ? ss->cap * 2u : 8u;
+        KeelSharedTask **nt = (KeelSharedTask **)realloc(ss->tasks, nc * sizeof(KeelSharedTask *));
+        if (!nt) abort();
+        ss->tasks = nt;
+        ss->cap = nc;
+    }
+    ss->tasks[ss->len++] = (KeelSharedTask *)keel_shared_retain(&st->hdr);
+    os_lock_release(ss->os_lock);
+}
+
+static KeelSharedTask **shared_scope_take_all(KeelSharedScope *ss, size_t *out_len) {
+    *out_len = 0u;
+    if (!ss) return NULL;
+    os_lock_acquire(ss->os_lock);
+    KeelSharedTask **tasks = ss->tasks;
+    *out_len = ss->len;
+    ss->tasks = NULL;
+    ss->len = 0u;
+    ss->cap = 0u;
+    os_lock_release(ss->os_lock);
+    return tasks;
+}
+
+void keel_gc_free_scope_aux(KeelObjScope *sc) {
+    if (!sc) return;
+    if (sc->shared) {
+        KeelSharedScope *ss = sc->shared;
+        sc->shared = NULL;
+        shared_scope_release(ss);
+    }
+}
+
+/* ============================================================================
+ * Astra #11 Shared-Handle Memory Accounting & Env Helpers
+ * ============================================================================ */
+
+static uint64_t parse_async_env_u64(const char *name) {
+    const char *env = getenv(name);
+    if (!env || env[0] < '0' || env[0] > '9') return 0u;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return 0u;
+    return (uint64_t)v;
+}
+
+static uint32_t async_detect_hw_threads(void) {
+#if defined(__wasi__)
+    return 1u;
+#elif defined(_WIN32)
+    DWORD active = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    uint32_t n = (active > 0) ? (uint32_t)active : 0u;
+    if (n == 0u) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        n = (si.dwNumberOfProcessors > 0) ? (uint32_t)si.dwNumberOfProcessors : 1u;
+    }
+    if (n > KEEL_ASYNC_MAX_THREADS) n = KEEL_ASYNC_MAX_THREADS;
+    return (n < 1u) ? 1u : n;
 #else
-    return NULL;
+    long sc = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = (sc > 0) ? (uint32_t)sc : 1u;
+    if (n > KEEL_ASYNC_MAX_THREADS) n = KEEL_ASYNC_MAX_THREADS;
+    return (n < 1u) ? 1u : n;
 #endif
 }
 
-static void os_lock_free(void *ptr) {
-    if (!ptr) return;
-#if defined(_WIN32)
-    free(ptr);
-#elif !defined(__wasi__)
-    pthread_mutex_destroy((pthread_mutex_t *)ptr);
-    free(ptr);
+static uint32_t async_configured_threads(void) {
+#if defined(__wasi__)
+    return 1u;
+#else
+    uint64_t ov = parse_async_env_u64("KEEL_ASYNC_THREADS");
+    if (ov >= 1u) {
+        if (ov > KEEL_ASYNC_MAX_THREADS) return KEEL_ASYNC_MAX_THREADS;
+        return (uint32_t)ov;
+    }
+    return async_detect_hw_threads();
 #endif
 }
 
-static void os_lock_acquire(void *ptr) {
-    if (!ptr) return;
-#if defined(_WIN32)
-    AcquireSRWLockExclusive((SRWLOCK *)ptr);
-#elif !defined(__wasi__)
-    if (pthread_mutex_lock((pthread_mutex_t *)ptr) != 0) abort();
-#endif
+static uint64_t shared_hdr_est_bytes(KeelSharedKind kind) {
+    switch (kind) {
+    case KEEL_SHARED_ATOMIC:  return (uint64_t)sizeof(KeelSharedAtomic);
+    case KEEL_SHARED_MUTEX:   return (uint64_t)sizeof(KeelSharedMutex);
+    case KEEL_SHARED_CHANNEL: return (uint64_t)sizeof(KeelSharedChannel);
+    case KEEL_SHARED_TASK:    return (uint64_t)sizeof(KeelSharedTask);
+    }
+    return (uint64_t)sizeof(KeelSharedHdr);
 }
 
-static void os_lock_release(void *ptr) {
-    if (!ptr) return;
-#if defined(_WIN32)
-    ReleaseSRWLockExclusive((SRWLOCK *)ptr);
-#elif !defined(__wasi__)
-    if (pthread_mutex_unlock((pthread_mutex_t *)ptr) != 0) abort();
-#endif
+static bool exec_shared_budget_reserve(KeelExecState *exec, uint64_t add_bytes) {
+    if (!exec || add_bytes == 0u) return true;
+    uint64_t max_b = exec->shared_max_bytes;
+    if (max_b == 0u) {
+        (void)keel_atomic_fetch_add_u64(&exec->shared_est_bytes, add_bytes);
+        return true;
+    }
+    if (add_bytes > max_b) return false;
+    uint64_t cur = keel_atomic_load_u64(&exec->shared_est_bytes);
+    for (;;) {
+        if (cur > max_b - add_bytes) return false;
+        if (keel_atomic_cas_u64(&exec->shared_est_bytes, &cur, cur + add_bytes)) {
+            return true;
+        }
+    }
+}
+
+static void exec_shared_account_add(KeelExecState *exec, uint64_t bytes) {
+    if (exec && bytes > 0u) (void)keel_atomic_fetch_add_u64(&exec->shared_est_bytes, bytes);
+}
+
+static void exec_shared_account_sub(KeelExecState *exec, uint64_t bytes) {
+    if (!exec || bytes == 0u) return;
+    uint64_t prev = keel_atomic_fetch_sub_u64(&exec->shared_est_bytes, bytes);
+    if (prev < bytes) keel_atomic_store_u64(&exec->shared_est_bytes, 0u);
 }
 
 /* ============================================================================
@@ -147,6 +451,8 @@ static void shared_hdr_init(KeelExecState *exec, KeelSharedHdr *sh, KeelSharedKi
     sh->torn_down = 0u;
     sh->detached = 1u;
     if (exec) {
+        (void)keel_atomic_fetch_add_u64(&exec->shared_live_count, 1u);
+        exec_shared_account_add(exec, shared_hdr_est_bytes(kind));
         os_lock_acquire(exec->shared_lock);
         shared_list_append_locked(exec, sh);
         os_lock_release(exec->shared_lock);
@@ -220,7 +526,10 @@ static void shared_destroy_payloads_wl(KeelSharedHdr *sh, SharedReleaseWl *wl) {
         sm->mode = (uint8_t)KEEL_MTX_VAL_SCALAR;
         sm->scalar_val = keel_val_unit();
         os_lock_release(sm->os_lock);
-        if (blob) send_blob_free_wl(blob, wl);
+        if (blob) {
+            exec_shared_account_sub(sh->exec, (uint64_t)keel_send_blob_est_bytes(blob));
+            send_blob_free_wl(blob, wl);
+        }
         break;
     }
     case KEEL_SHARED_CHANNEL: {
@@ -244,6 +553,7 @@ static void shared_destroy_payloads_wl(KeelSharedHdr *sh, SharedReleaseWl *wl) {
             for (size_t i = 0; i < len; i++) {
                 KeelChanMsg *cm = &msgs[(head + i) % cap];
                 if (cm->is_blob && cm->u.blob) {
+                    exec_shared_account_sub(sh->exec, (uint64_t)keel_send_blob_est_bytes(cm->u.blob));
                     send_blob_free_wl(cm->u.blob, wl);
                     cm->u.blob = NULL;
                 }
@@ -276,8 +586,14 @@ static void shared_destroy_payloads_wl(KeelSharedHdr *sh, SharedReleaseWl *wl) {
         st->owner_local_task = NULL;
         waiters = waiter_list_detach_all_locked(&st->waiters_head, &st->waiters_tail);
         os_lock_release(st->os_lock);
-        if (ob) send_blob_free_wl(ob, wl);
-        if (fb) send_blob_free_wl(fb, wl);
+        if (ob) {
+            exec_shared_account_sub(sh->exec, (uint64_t)keel_send_blob_est_bytes(ob));
+            send_blob_free_wl(ob, wl);
+        }
+        if (fb) {
+            exec_shared_account_sub(sh->exec, (uint64_t)keel_send_blob_est_bytes(fb));
+            send_blob_free_wl(fb, wl);
+        }
         while (waiters) {
             KeelWaitNode *n = waiters;
             waiters = n->next;
@@ -294,7 +610,9 @@ static void shared_destroy_payloads_wl(KeelSharedHdr *sh, SharedReleaseWl *wl) {
 }
 
 static void shared_free_mem(KeelSharedHdr *sh) {
-    switch ((KeelSharedKind)sh->kind) {
+    KeelExecState *exec = sh->exec;
+    KeelSharedKind kind = (KeelSharedKind)sh->kind;
+    switch (kind) {
     case KEEL_SHARED_ATOMIC:
         break;
     case KEEL_SHARED_MUTEX:
@@ -316,6 +634,11 @@ static void shared_free_mem(KeelSharedHdr *sh) {
         break;
     }
     }
+    if (exec) {
+        uint64_t prev_cnt = keel_atomic_fetch_sub_u64(&exec->shared_live_count, 1u);
+        if (prev_cnt == 0u) keel_atomic_store_u64(&exec->shared_live_count, 0u);
+        exec_shared_account_sub(exec, shared_hdr_est_bytes(kind));
+    }
     free(sh);
 }
 
@@ -323,6 +646,14 @@ KeelExecState *keel_exec_create(void) {
     KeelExecState *exec = (KeelExecState *)calloc(1, sizeof(KeelExecState));
     if (!exec) abort();
     exec->shared_lock = os_lock_alloc();
+    exec->sched_lock = os_lock_alloc();
+    exec->log_lock = os_lock_alloc();
+    exec->configured_threads = async_configured_threads();
+    exec->shared_max_bytes = parse_async_env_u64("KEEL_ASYNC_SHARED_MAX_BYTES");
+    exec->shard_count = 1u;
+    exec->total_live_shards = 1u;
+    keel_atomic_store_u32(&exec->next_shard_id, 1u);
+    keel_atomic_store_u32(&exec->next_task_id, 1u);
     keel_atomic_store_u32(&exec->rt_refs, 1u);
     keel_atomic_store_u32(&exec->tearing_down, 0u);
     return exec;
@@ -334,11 +665,149 @@ void keel_exec_attach_rt(KeelExecState *exec, KeelRt *rt) {
     rt->exec = exec;
 }
 
+void keel_exec_reset_logs(KeelExecState *exec) {
+    if (!exec || !exec->log_lock) return;
+    os_lock_acquire(exec->log_lock);
+    for (size_t i = 0; i < exec->trace_log_count; i++) free(exec->trace_logs[i].data);
+    exec->trace_log_count = 0u;
+    for (size_t i = 0; i < exec->output_log_count; i++) free(exec->output_logs[i].data);
+    exec->output_log_count = 0u;
+    exec->output_log_bytes = 0u;
+    os_lock_release(exec->log_lock);
+}
+
+void keel_exec_record_trace(KeelExecState *exec, const char *data, size_t len) {
+    if (!exec || !exec->log_lock) return;
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) abort();
+    if (len > 0u) memcpy(copy, data, len);
+    copy[len] = '\0';
+    os_lock_acquire(exec->log_lock);
+    if (exec->trace_log_count == exec->trace_log_cap) {
+        size_t nc = exec->trace_log_cap ? exec->trace_log_cap * 2u : 32u;
+        KeelExecTraceEntry *nt = (KeelExecTraceEntry *)realloc(
+            exec->trace_logs, nc * sizeof(KeelExecTraceEntry));
+        if (!nt) abort();
+        exec->trace_logs = nt;
+        exec->trace_log_cap = nc;
+    }
+    exec->trace_logs[exec->trace_log_count].data = copy;
+    exec->trace_logs[exec->trace_log_count].len = len;
+    exec->trace_log_count++;
+    os_lock_release(exec->log_lock);
+}
+
+bool keel_exec_record_output(KeelExecState *exec, bool is_stderr, bool is_binary,
+                             const char *data, size_t len, bool newline) {
+    if (!exec || !exec->log_lock || len >= SIZE_MAX - 2u) return false;
+    char *copy = (char *)malloc(len + (newline ? 2u : 1u));
+    if (!copy) return false;
+    if (len > 0u) memcpy(copy, data, len);
+    if (newline) copy[len++] = '\n';
+    copy[len] = '\0';
+    os_lock_acquire(exec->log_lock);
+    if (exec->output_log_count == exec->output_log_cap) {
+        size_t nc = exec->output_log_cap ? exec->output_log_cap * 2u : 16u;
+        KeelOutputEvent *no = (KeelOutputEvent *)realloc(
+            exec->output_logs, nc * sizeof(KeelOutputEvent));
+        if (!no) {
+            os_lock_release(exec->log_lock);
+            free(copy);
+            return false;
+        }
+        exec->output_logs = no;
+        exec->output_log_cap = nc;
+    }
+    exec->output_logs[exec->output_log_count++] = (KeelOutputEvent){is_stderr, is_binary, copy, len};
+    exec->output_log_bytes += len;
+    os_lock_release(exec->log_lock);
+    return true;
+}
+
+void keel_exec_flush_logs_to_root(KeelRt *root_rt) {
+    if (!root_rt || !root_rt->exec || !root_rt->exec->log_lock) return;
+    KeelExecState *exec = root_rt->exec;
+    KeelExecTraceEntry *traces = NULL;
+    size_t tcount = 0u;
+    KeelOutputEvent *outs = NULL;
+    size_t ocount = 0u;
+
+    os_lock_acquire(exec->log_lock);
+    if (exec->trace_log_count > 0u) {
+        traces = exec->trace_logs;
+        tcount = exec->trace_log_count;
+        exec->trace_logs = NULL;
+        exec->trace_log_count = 0u;
+        exec->trace_log_cap = 0u;
+    }
+    if (exec->output_log_count > 0u) {
+        outs = exec->output_logs;
+        ocount = exec->output_log_count;
+        exec->output_logs = NULL;
+        exec->output_log_count = 0u;
+        exec->output_log_cap = 0u;
+        exec->output_log_bytes = 0u;
+    }
+    os_lock_release(exec->log_lock);
+
+    for (size_t i = 0; i < tcount; i++) {
+        KeelObjString *s = keel_alloc_string(root_rt, traces[i].data, traces[i].len);
+        free(traces[i].data);
+        if (root_rt->trace_count == root_rt->trace_cap) {
+            size_t nc = root_rt->trace_cap ? root_rt->trace_cap * 2u : 32u;
+            KeelVal *nb = (KeelVal *)realloc(root_rt->traces, nc * sizeof(KeelVal));
+            if (!nb) abort();
+            root_rt->traces = nb;
+            root_rt->trace_cap = nc;
+        }
+        root_rt->traces[root_rt->trace_count++] = keel_val_obj(&s->hdr);
+    }
+    free(traces);
+
+    if (ocount > 0u) {
+        if (!root_rt->output_count) root_rt->output_bytes = 0u;
+        size_t need = root_rt->output_count + ocount;
+        if (need > root_rt->output_cap) {
+            size_t nc = root_rt->output_cap ? root_rt->output_cap : 16u;
+            while (nc < need) nc *= 2u;
+            KeelOutputEvent *no = (KeelOutputEvent *)realloc(
+                root_rt->outputs, nc * sizeof(KeelOutputEvent));
+            if (!no) abort();
+            root_rt->outputs = no;
+            root_rt->output_cap = nc;
+        }
+        for (size_t i = 0; i < ocount; i++) {
+            root_rt->outputs[root_rt->output_count++] = outs[i];
+            root_rt->output_bytes += outs[i].len;
+        }
+    }
+    free(outs);
+}
+
 void keel_exec_detach_rt(KeelExecState *exec) {
     if (!exec) return;
-    if (keel_atomic_fetch_sub_u32(&exec->rt_refs, 1u) != 1u) return;
+    uint32_t prev_refs = keel_atomic_fetch_sub_u32(&exec->rt_refs, 1u);
+    if (prev_refs != 1u) {
+        /* Astra #6: if the last unmanaged external producer just detached, wake root
+         * so single-thread deadlock detection re-evaluates quiescence immediately. */
+        if (prev_refs == 2u && exec->sched_lock) {
+            KeelShardWake *rw = NULL;
+            os_lock_acquire(exec->sched_lock);
+            if (exec->root_rt && exec->root_rt->wake) {
+                rw = keel_shard_wake_retain(exec->root_rt->wake);
+            }
+            os_lock_release(exec->sched_lock);
+            if (rw) {
+                keel_shard_wake_signal(rw);
+                keel_shard_wake_release(rw);
+            }
+        }
+        return;
+    }
 
     keel_atomic_store_u32(&exec->tearing_down, 1u);
+    keel_exec_shutdown_workers(exec);
+    keel_reactor_destroy_exec(exec);
 
     /* Step 1: Detach every remaining KeelShared* from the intrusive list under lock. */
     os_lock_acquire(exec->shared_lock);
@@ -384,7 +853,18 @@ void keel_exec_detach_rt(KeelExecState *exec) {
         cur = next;
     }
 
+    keel_exec_reset_logs(exec);
+    free(exec->fatal_msg);
+    exec->fatal_msg = NULL;
+    free(exec->trace_logs);
+    free(exec->output_logs);
+    free(exec->all_shards);
+    free(exec->shards);
+    os_lock_free(exec->log_lock);
+    os_lock_free(exec->sched_lock);
     os_lock_free(exec->shared_lock);
+    exec->log_lock = NULL;
+    exec->sched_lock = NULL;
     exec->shared_lock = NULL;
     free(exec);
 }
@@ -458,8 +938,7 @@ KeelSharedTask *keel_shared_task_new(KeelExecState *exec, KeelRt *owner_rt, uint
     st->owner_rt = owner_rt;
     st->owner_inbox = (owner_rt && owner_rt->inbox) ? keel_mpsc_retain(owner_rt->inbox) : NULL;
     st->owner_local_task = local_task;
-    st->cancel_gen = owner_rt ? (++owner_rt->next_wait_gen) : 1u;
-    if (st->cancel_gen == 0u) st->cancel_gen = owner_rt ? (++owner_rt->next_wait_gen) : 1u;
+    st->cancel_gen = keel_rt_next_wait_gen(owner_rt);
     st->outcome_scalar = keel_val_unit();
     shared_hdr_init(exec, &st->hdr, KEEL_SHARED_TASK);
     return st;
@@ -500,8 +979,12 @@ KeelObjTask *keel_wrap_shared_task(KeelRt *rt, KeelSharedTask *st) {
 }
 
 /* ============================================================================
- * Gamma Phase 2: Generation-Tagged Per-Shard MPSC Inbox
+ * Gamma Phase 2/3: Generation-Tagged Per-Shard MPSC Inbox
  * ============================================================================ */
+
+static void mpsc_wake_shard_cb(void *ctx) {
+    keel_shard_wake_signal((KeelShardWake *)ctx);
+}
 
 static void mpsc_msg_dispose(KeelMpscMsg *m) {
     if (!m) return;
@@ -517,6 +1000,14 @@ static void mpsc_msg_dispose(KeelMpscMsg *m) {
         keel_shared_release(&m->shared_task->hdr);
         m->shared_task = NULL;
     }
+    if (m->shared_scope) {
+        shared_scope_release(m->shared_scope);
+        m->shared_scope = NULL;
+    }
+    if (m->pool_group) {
+        keel_pool_release(m->pool_group);
+        m->pool_group = NULL;
+    }
     free(m);
 }
 
@@ -528,6 +1019,26 @@ KeelMpscInbox *keel_mpsc_create(void) {
     return in;
 }
 
+void keel_mpsc_set_wake(KeelMpscInbox *inbox, KeelShardWake *wake) {
+    if (!inbox) return;
+    KeelShardWake *old_w = NULL;
+    os_lock_acquire(inbox->os_lock);
+    if (inbox->wake_is_shard_wake && inbox->wake_ctx) {
+        old_w = (KeelShardWake *)inbox->wake_ctx;
+    }
+    if (wake) {
+        inbox->wake_fn = mpsc_wake_shard_cb;
+        inbox->wake_ctx = keel_shard_wake_retain(wake);
+        inbox->wake_is_shard_wake = 1u;
+    } else {
+        inbox->wake_fn = NULL;
+        inbox->wake_ctx = NULL;
+        inbox->wake_is_shard_wake = 0u;
+    }
+    os_lock_release(inbox->os_lock);
+    if (old_w) keel_shard_wake_release(old_w);
+}
+
 KeelMpscInbox *keel_mpsc_retain(KeelMpscInbox *inbox) {
     if (inbox) (void)keel_atomic_fetch_add_u32(&inbox->refs, 1u);
     return inbox;
@@ -537,6 +1048,12 @@ void keel_mpsc_release(KeelMpscInbox *inbox) {
     if (!inbox) return;
     if (keel_atomic_fetch_sub_u32(&inbox->refs, 1u) != 1u) return;
     keel_mpsc_close_and_drain(inbox);
+    if (inbox->wake_is_shard_wake && inbox->wake_ctx) {
+        KeelShardWake *w = (KeelShardWake *)inbox->wake_ctx;
+        inbox->wake_ctx = NULL;
+        inbox->wake_is_shard_wake = 0u;
+        keel_shard_wake_release(w);
+    }
     os_lock_free(inbox->os_lock);
     inbox->os_lock = NULL;
     free(inbox);
@@ -550,6 +1067,7 @@ bool keel_mpsc_push_msg(KeelMpscInbox *inbox, KeelMpscMsg *msg) {
     msg->next = NULL;
     void (*wake_fn)(void *) = NULL;
     void *wake_ctx = NULL;
+    bool is_sw = false;
     os_lock_acquire(inbox->os_lock);
     if (inbox->closed) {
         os_lock_release(inbox->os_lock);
@@ -562,9 +1080,35 @@ bool keel_mpsc_push_msg(KeelMpscInbox *inbox, KeelMpscMsg *msg) {
     (void)keel_atomic_fetch_add_u32(&inbox->approx_len, 1u);
     wake_fn = inbox->wake_fn;
     wake_ctx = inbox->wake_ctx;
+    is_sw = (inbox->wake_is_shard_wake != 0u && wake_ctx != NULL);
+    if (is_sw) (void)keel_shard_wake_retain((KeelShardWake *)wake_ctx);
     os_lock_release(inbox->os_lock);
     if (wake_fn) wake_fn(wake_ctx);
+    if (is_sw) keel_shard_wake_release((KeelShardWake *)wake_ctx);
     return true;
+}
+
+static bool mpsc_push_counted(KeelExecState *exec, KeelMpscInbox *inbox, KeelMpscMsg *msg) {
+    bool credited = false;
+    if (exec) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->mt_active != 0u) {
+            msg->counted_work = 1u;
+            exec->q_pending_work++;
+            exec->q_epoch++;
+            exec->q_candidate_epoch = 0u;
+            credited = true;
+        }
+        os_lock_release(exec->sched_lock);
+    }
+    bool ok = keel_mpsc_push_msg(inbox, msg);
+    if (!ok && credited) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->q_pending_work > 0u) exec->q_pending_work--;
+        exec->q_epoch++;
+        os_lock_release(exec->sched_lock);
+    }
+    return ok;
 }
 
 static KeelMpscMsg *mpsc_take_all(KeelMpscInbox *inbox) {
@@ -712,6 +1256,16 @@ static void send_blob_free_wl(KeelSendBlob *blob, SharedReleaseWl *wl) {
     free(blob->refs);
     free(blob->bytes);
     free(blob);
+}
+
+size_t keel_send_blob_est_bytes(const KeelSendBlob *b) {
+    if (!b) return 0u;
+    return sizeof(KeelSendBlob) +
+           (size_t)b->node_cap * sizeof(KeelSendNode) +
+           (size_t)b->val_cap * sizeof(KeelSendValRef) +
+           (size_t)b->ref_cap * sizeof(uint32_t) +
+           b->byte_cap +
+           (size_t)b->shared_cap * sizeof(KeelSharedHdr *);
 }
 
 void keel_send_blob_free(KeelSendBlob *blob) {
@@ -972,6 +1526,10 @@ static void task_export_outcome_unlocked(KeelRt *rt, KeelObjTask *t, KeelSharedT
         scalar = t->outcome_val;
     }
 
+    uint64_t ob_bytes = ob ? (uint64_t)keel_send_blob_est_bytes(ob) : 0u;
+    uint64_t fb_bytes = fb ? (uint64_t)keel_send_blob_est_bytes(fb) : 0u;
+    if (ob_bytes > 0u) exec_shared_account_add(st->hdr.exec, ob_bytes);
+    if (fb_bytes > 0u) exec_shared_account_add(st->hdr.exec, fb_bytes);
     os_lock_acquire(st->os_lock);
     keel_atomic_store_u32(&st->has_failure, final_fail);
     st->outcome_blob = ob;
@@ -1668,7 +2226,11 @@ KeelRt *keel_shard_rt_create(KeelExecState *exec, KeelRt *boot_rt, char *err_buf
     KeelRt *shard = keel_rt_create(boot_rt->mod, boot_rt->max_call_depth, boot_rt->gc_stats_enabled);
     shard->backtrace_enabled = boot_rt->backtrace_enabled;
     shard->json_backtrace = boot_rt->json_backtrace;
+    shard->capture_output = boot_rt->capture_output;
     shard->embedded_mode = boot_rt->embedded_mode;
+    shard->prof = NULL; /* Worker shards stay unprofiled, matching keel_par.c */
+    shard->worker_id = 0u; /* Distinct from par worker_id */
+    shard->shard_id = keel_atomic_fetch_add_u32(&exec->next_shard_id, 1u);
     /* Rebind shard to the shared KeelExecState (drop its standalone initial exec). */
     KeelExecState *old_exec = shard->exec;
     keel_exec_attach_rt(exec, shard);
@@ -1679,6 +2241,966 @@ KeelRt *keel_shard_rt_create(KeelExecState *exec, KeelRt *boot_rt, char *err_buf
         return NULL;
     }
     return shard;
+}
+
+/* ============================================================================
+ * Gamma Phase 3: Global Quiescence, Shard Roster, Reactor & Worker Threads
+ * ============================================================================ */
+
+static void exec_all_shards_add_locked(KeelExecState *exec, KeelRt *rt) {
+    for (size_t i = 0; i < exec->all_shards_len; i++) {
+        if (exec->all_shards[i] == rt) return;
+    }
+    if (exec->all_shards_len == exec->all_shards_cap) {
+        size_t nc = exec->all_shards_cap ? exec->all_shards_cap * 2u : 16u;
+        KeelRt **na = (KeelRt **)realloc(exec->all_shards, nc * sizeof(KeelRt *));
+        if (!na) abort();
+        exec->all_shards = na;
+        exec->all_shards_cap = nc;
+    }
+    exec->all_shards[exec->all_shards_len++] = rt;
+}
+
+static void exec_all_shards_remove_locked(KeelExecState *exec, KeelRt *rt) {
+    for (size_t i = 0; i < exec->all_shards_len; i++) {
+        if (exec->all_shards[i] == rt) {
+            exec->all_shards[i] = exec->all_shards[--exec->all_shards_len];
+            return;
+        }
+    }
+}
+
+static void sched_push_deadlock_to_root(KeelExecState *exec) {
+    if (!exec || !exec->root_rt || !exec->root_rt->inbox) {
+        if (exec) {
+            os_lock_acquire(exec->sched_lock);
+            if (exec->q_pending_work > 0u) exec->q_pending_work--;
+            exec->q_epoch++;
+            os_lock_release(exec->sched_lock);
+        }
+        return;
+    }
+    KeelMpscMsg *msg = (KeelMpscMsg *)calloc(1, sizeof(KeelMpscMsg));
+    if (!msg) abort();
+    msg->kind = KEEL_MPSC_DEADLOCK;
+    msg->counted_work = 1u; /* credit was already reserved by Phase 2 commit */
+    if (!keel_mpsc_push_msg(exec->root_rt->inbox, msg)) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->q_pending_work > 0u) exec->q_pending_work--;
+        exec->q_epoch++;
+        os_lock_release(exec->sched_lock);
+    }
+}
+
+void keel_sched_q_external_inc(KeelExecState *exec) {
+    if (!exec) return;
+    os_lock_acquire(exec->sched_lock);
+    if (exec->mt_active != 0u) {
+        exec->q_external++;
+        exec->q_epoch++;
+        exec->q_candidate_epoch = 0u;
+    }
+    os_lock_release(exec->sched_lock);
+}
+
+void keel_sched_q_external_dec(KeelExecState *exec, uint64_t n) {
+    if (!exec || n == 0u) return;
+    os_lock_acquire(exec->sched_lock);
+    if (exec->mt_active != 0u) {
+        if (exec->q_external >= n) exec->q_external -= n;
+        else exec->q_external = 0u;
+        exec->q_epoch++;
+        exec->q_candidate_epoch = 0u;
+    }
+    os_lock_release(exec->sched_lock);
+}
+
+void keel_sched_q_reactor_wake_token(KeelExecState *exec, KeelWaitToken *tok, bool had_external_credit) {
+    if (!tok) return;
+    if (!keel_token_try_claim(tok, (uint32_t)KEEL_WAIT_STATE_WOKEN)) {
+        if (had_external_credit && exec) keel_sched_q_external_dec(exec, 1u);
+        keel_token_release(tok);
+        return;
+    }
+    bool mt = false;
+    if (exec) {
+        os_lock_acquire(exec->sched_lock);
+        mt = (exec->mt_active != 0u);
+        if (mt) {
+            if (had_external_credit && exec->q_external > 0u) exec->q_external--;
+            exec->q_pending_work++;
+            exec->q_epoch++;
+            exec->q_candidate_epoch = 0u;
+        }
+        os_lock_release(exec->sched_lock);
+    }
+    if (!mt && exec && tok->owner_rt == exec->root_rt) {
+        keel_atomic_store_u32(&tok->runnable, 1u);
+        KeelReadyAction act;
+        memset(&act, 0, sizeof(act));
+        act.kind = KEEL_ACT_RESUME;
+        act.counted_work = 0u;
+        act.task = tok->task;
+        act.token = tok; /* transfers reactor's ref */
+        act.resume_val = keel_val_unit();
+        ready_push_internal(exec->root_rt, act, false);
+        return;
+    }
+    if (!tok->inbox) {
+        if (mt && exec) {
+            os_lock_acquire(exec->sched_lock);
+            if (exec->q_pending_work > 0u) exec->q_pending_work--;
+            exec->q_epoch++;
+            os_lock_release(exec->sched_lock);
+        }
+        keel_token_release(tok);
+        return;
+    }
+    KeelMpscMsg *msg = (KeelMpscMsg *)calloc(1, sizeof(KeelMpscMsg));
+    if (!msg) abort();
+    msg->kind = KEEL_MPSC_NET_WAKE;
+    msg->counted_work = mt ? 1u : 0u;
+    msg->expected_gen = tok->gen;
+    msg->tok = tok; /* transfers reactor's ref */
+    if (!keel_mpsc_push_msg(tok->inbox, msg) && mt && exec) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->q_pending_work > 0u) exec->q_pending_work--;
+        exec->q_epoch++;
+        os_lock_release(exec->sched_lock);
+    }
+}
+
+void keel_sched_q_reactor_idle_check(KeelExecState *exec) {
+    if (!exec) return;
+    bool commit_dl = false;
+    os_lock_acquire(exec->sched_lock);
+    if (exec->mt_active != 0u && exec->q_root_done == 0u && exec->q_deadlock_committed == 0u &&
+        exec->q_candidate_epoch != 0u && exec->q_candidate_epoch == exec->q_epoch &&
+        exec->reactor_ack_epoch != exec->q_candidate_epoch &&
+        exec->q_active == 0u && exec->q_pending_work == 0u && exec->q_external == 0u) {
+        if (!keel_reactor_has_waiters_exec(exec)) {
+            exec->reactor_ack_epoch = exec->q_candidate_epoch;
+            exec->q_ack_count++;
+            if (exec->q_ack_count >= exec->q_participant_count) {
+                exec->q_deadlock_committed = 1u;
+                exec->q_pending_work++;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+                commit_dl = true;
+            }
+        }
+    }
+    os_lock_release(exec->sched_lock);
+    if (commit_dl) {
+        sched_push_deadlock_to_root(exec);
+    }
+}
+
+static bool shard_idle_quiescence_step(KeelRt *rt, bool is_root) {
+    KeelExecState *exec = rt->exec;
+    KeelShardWake *wakes_stack[64];
+    KeelShardWake **wakes = wakes_stack;
+    size_t wake_count = 0u;
+    bool ring_reactor = false;
+    bool commit_dl = false;
+    bool should_sleep = true;
+
+    os_lock_acquire(exec->sched_lock);
+    if (rt->q_in_active) {
+        if (exec->q_active > 0u) exec->q_active--;
+        rt->q_in_active = 0u;
+        exec->q_epoch++;
+        exec->q_candidate_epoch = 0u;
+    }
+
+    /* Check exit condition before sleeping */
+    if (is_root) {
+        if (!rt->root_task || rt->root_task->done || rt->has_fatal) {
+            os_lock_release(exec->sched_lock);
+            return false;
+        }
+    } else if (rt->owner_pool) {
+        uint32_t pc = keel_atomic_load_u32(&rt->owner_pool->closed);
+        if (pc >= 2u || (pc == 1u && rt->active_tasks_head == NULL &&
+                         rt->ready_len == 0u && keel_atomic_load_u32(&rt->inbox->approx_len) == 0u)) {
+            os_lock_release(exec->sched_lock);
+            return false;
+        }
+    } else if (exec->workers_stop != 0u) {
+        os_lock_release(exec->sched_lock);
+        return false;
+    }
+
+    /* Re-check inbox under sched_lock before considering quiescence/sleep */
+    if ((rt->inbox && keel_atomic_load_u32(&rt->inbox->approx_len) != 0u) || rt->ready_len > 0u) {
+        exec->q_active++;
+        rt->q_in_active = 1u;
+        exec->q_epoch++;
+        exec->q_candidate_epoch = 0u;
+        os_lock_release(exec->sched_lock);
+        return true;
+    }
+
+    /* Two-phase global quiescence check */
+    if (exec->q_root_done == 0u && exec->q_deadlock_committed == 0u &&
+        exec->q_active == 0u && exec->q_pending_work == 0u && exec->q_external == 0u) {
+        if (exec->q_candidate_epoch != exec->q_epoch) {
+            /* Phase 1: open candidate epoch, self-ack, broadcast wake to all other participants */
+            exec->q_candidate_epoch = exec->q_epoch;
+            exec->q_ack_count = 1u;
+            rt->q_ack_epoch = exec->q_candidate_epoch;
+            if (exec->q_ack_count >= exec->q_participant_count) {
+                exec->q_deadlock_committed = 1u;
+                exec->q_pending_work++;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+                commit_dl = true;
+                should_sleep = false;
+            } else {
+                if (exec->all_shards_len > 64u) {
+                    wakes = (KeelShardWake **)malloc(exec->all_shards_len * sizeof(KeelShardWake *));
+                    if (!wakes) abort();
+                }
+                for (size_t i = 0; i < exec->all_shards_len; i++) {
+                    KeelRt *other = exec->all_shards[i];
+                    if (other && other != rt && other->wake) {
+                        wakes[wake_count++] = keel_shard_wake_retain(other->wake);
+                    }
+                }
+                ring_reactor = (exec->reactor_running != 0u && exec->reactor != NULL);
+            }
+        } else if (rt->q_ack_epoch != exec->q_candidate_epoch) {
+            /* Phase 2: ack candidate epoch; commit deadlock when all participants acked */
+            rt->q_ack_epoch = exec->q_candidate_epoch;
+            exec->q_ack_count++;
+            if (exec->q_ack_count >= exec->q_participant_count) {
+                exec->q_deadlock_committed = 1u;
+                exec->q_pending_work++;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+                commit_dl = true;
+                should_sleep = false;
+            }
+        }
+    }
+    os_lock_release(exec->sched_lock);
+
+    for (size_t i = 0; i < wake_count; i++) {
+        keel_shard_wake_signal(wakes[i]);
+        keel_shard_wake_release(wakes[i]);
+    }
+    if (wakes != wakes_stack) free(wakes);
+    if (ring_reactor) keel_reactor_wake(exec->reactor);
+    if (commit_dl) {
+        sched_push_deadlock_to_root(exec);
+        return true;
+    }
+    if (should_sleep) {
+        keel_shard_wake_wait(rt->wake);
+    }
+    return true;
+}
+
+static void shard_run_ready_one(KeelRt *rt) {
+    KeelReadyAction act = ready_pop(rt);
+    if (act.kind == KEEL_ACT_LAUNCH || act.kind == KEEL_ACT_RESUME) {
+        bool run = act.token && keel_atomic_load_u32(&act.token->runnable) != 0u && !act.task->done;
+        if (run) {
+            keel_atomic_store_u32(&act.token->runnable, 0u);
+            if (act.task->active_wait == act.token) {
+                act.task->active_wait = NULL;
+                keel_token_release_on(rt, act.token);
+            }
+        }
+        if (act.token) keel_token_release_on(rt, act.token);
+        if (run) {
+            bool resume = (act.kind == KEEL_ACT_RESUME);
+            keel_sched_drive_task(rt, act.task, resume, act.resume_val, NULL);
+        }
+    } else if (act.kind == KEEL_ACT_INTERRUPT) {
+        if (!act.task->done) {
+            keel_sched_drive_task(rt, act.task, false, keel_val_unit(), act.cancel_err);
+        }
+    }
+}
+
+#if !defined(__wasi__)
+#if defined(_WIN32)
+static DWORD WINAPI shard_worker_thread_entry(LPVOID arg) {
+#else
+static void *shard_worker_thread_entry(void *arg) {
+#endif
+    KeelRt *rt = (KeelRt *)arg;
+    KeelExecState *exec = rt->exec;
+    for (;;) {
+        if (rt->ready_len == 0u && (!rt->inbox || keel_atomic_load_u32(&rt->inbox->approx_len) == 0u)) {
+            if (!shard_idle_quiescence_step(rt, false)) break;
+            continue;
+        }
+        if (!rt->q_in_active) {
+            os_lock_acquire(exec->sched_lock);
+            if (!rt->q_in_active) {
+                exec->q_active++;
+                rt->q_in_active = 1u;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+            }
+            os_lock_release(exec->sched_lock);
+        }
+        if (rt->inbox && keel_atomic_load_u32(&rt->inbox->approx_len) != 0u) {
+            (void)keel_sched_drain_inbox(rt);
+        }
+        if (rt->ready_len > 0u) {
+            shard_run_ready_one(rt);
+        }
+        if (rt->has_fatal) {
+            /* Propagate fatal failure to root shard, stop workers, and wake all peers. */
+            const char *fmsg = (rt->fatal_failure && rt->fatal_failure->primary)
+                                   ? rt->fatal_failure->primary->data
+                                   : "worker shard fatal error";
+            KeelShardWake *wakes_stack[64];
+            KeelShardWake **wakes = wakes_stack;
+            size_t wake_count = 0u;
+            os_lock_acquire(exec->sched_lock);
+            if (exec->fatal_seen == 0u) {
+                exec->fatal_seen = 1u;
+                size_t flen = strlen(fmsg);
+                char *fcopy = (char *)malloc(flen + 1u);
+                if (fcopy) {
+                    memcpy(fcopy, fmsg, flen + 1u);
+                    free(exec->fatal_msg);
+                    exec->fatal_msg = fcopy;
+                }
+            }
+            exec->workers_stop = 1u;
+            exec->q_candidate_epoch = 0u;
+            exec->q_epoch++;
+            if (exec->all_shards_len > 64u) {
+                wakes = (KeelShardWake **)malloc(exec->all_shards_len * sizeof(KeelShardWake *));
+                if (!wakes) abort();
+            }
+            for (size_t i = 0; i < exec->all_shards_len; i++) {
+                KeelRt *other = exec->all_shards[i];
+                if (other && other != rt && other->wake) {
+                    wakes[wake_count++] = keel_shard_wake_retain(other->wake);
+                }
+            }
+            os_lock_release(exec->sched_lock);
+            for (size_t i = 0; i < wake_count; i++) {
+                keel_shard_wake_signal(wakes[i]);
+                keel_shard_wake_release(wakes[i]);
+            }
+            if (wakes != wakes_stack) free(wakes);
+            break;
+        }
+    }
+    /* Retire this worker shard's quiescence participation exactly once on exit (Astra #7). */
+    KeelShardWake *rw_exit = NULL;
+    os_lock_acquire(exec->sched_lock);
+    if (rt->q_in_active) {
+        if (exec->q_active > 0u) exec->q_active--;
+        rt->q_in_active = 0u;
+    }
+    if (rt->q_participating) {
+        rt->q_participating = 0u;
+        if (exec->q_participant_count > 0u) exec->q_participant_count--;
+        exec_all_shards_remove_locked(exec, rt);
+        exec->q_candidate_epoch = 0u;
+        if (exec->root_rt && exec->root_rt->wake) {
+            rw_exit = keel_shard_wake_retain(exec->root_rt->wake);
+        }
+    }
+    exec->q_epoch++;
+    os_lock_release(exec->sched_lock);
+    if (rw_exit) {
+        keel_shard_wake_signal(rw_exit);
+        keel_shard_wake_release(rw_exit);
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI reactor_thread_entry(LPVOID arg) {
+    keel_reactor_thread_main((KeelExecState *)arg);
+    return 0;
+}
+#else
+static void *reactor_thread_entry(void *arg) {
+    keel_reactor_thread_main((KeelExecState *)arg);
+    return NULL;
+}
+#endif
+#endif /* !__wasi__ */
+
+static bool exec_start_reactor_thread_locked(KeelExecState *exec) {
+#if defined(__wasi__)
+    (void)exec;
+    return false;
+#else
+    if (!exec || !exec->reactor || exec->reactor_running != 0u) return exec && exec->reactor_running != 0u;
+    exec->reactor_stop = 0u;
+    exec->reactor_ack_epoch = 0u;
+#if defined(_WIN32)
+    HANDLE *hp = (HANDLE *)malloc(sizeof(HANDLE));
+    if (!hp) abort();
+    *hp = CreateThread(NULL, KEEL_ASYNC_WORKER_STACK_SIZE, reactor_thread_entry, exec, 0, NULL);
+    if (*hp == NULL) {
+        free(hp);
+        return false;
+    }
+    exec->reactor_thread = hp;
+#else
+    pthread_t *tp = (pthread_t *)malloc(sizeof(pthread_t));
+    if (!tp) abort();
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(tp);
+        return false;
+    }
+    if (pthread_attr_setstacksize(&attr, KEEL_ASYNC_WORKER_STACK_SIZE) != 0) {
+        pthread_attr_destroy(&attr);
+        free(tp);
+        return false;
+    }
+    int rc = pthread_create(tp, &attr, reactor_thread_entry, exec);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(tp);
+        return false;
+    }
+    exec->reactor_thread = tp;
+#endif
+    exec->reactor_running = 1u;
+    exec->q_participant_count++;
+    return true;
+#endif
+}
+
+bool keel_exec_ensure_mt(KeelRt *rt, bool need_workers, bool need_reactor) {
+#if defined(__wasi__)
+    (void)rt; (void)need_workers; (void)need_reactor;
+    return false;
+#else
+    if (!rt || !rt->exec) return false;
+    KeelExecState *exec = rt->exec;
+    KeelRt *root = exec->root_rt ? exec->root_rt : rt;
+
+    os_lock_acquire(exec->sched_lock);
+    if (exec->mt_active == 0u) {
+        /* Atomically snapshot existing root ready_buf, inbox, and reactor waiters. */
+        uint64_t pending = 0u;
+        for (size_t i = 0; i < root->ready_len; i++) {
+            size_t idx = (root->ready_head + i) % root->ready_cap;
+            if (!root->ready_buf[idx].counted_work) {
+                root->ready_buf[idx].counted_work = 1u;
+                pending++;
+            }
+        }
+        if (root->inbox) {
+            os_lock_acquire(root->inbox->os_lock);
+            for (KeelMpscMsg *m = root->inbox->head; m != NULL; m = m->next) {
+                if (!m->counted_work) {
+                    m->counted_work = 1u;
+                    pending++;
+                }
+            }
+            os_lock_release(root->inbox->os_lock);
+        }
+        uint64_t ext = (uint64_t)keel_reactor_active_waiters_exec(exec);
+        exec->q_active = (rt->current_task != NULL) ? 1u : 0u;
+        rt->q_in_active = (rt->current_task != NULL) ? 1u : 0u;
+        exec->q_pending_work = pending;
+        exec->q_external = ext;
+        exec->q_epoch = (exec->q_epoch == 0u) ? 1u : (exec->q_epoch + 1u);
+        root->q_ack_epoch = 0u;
+        root->q_participating = 1u;
+        exec->q_candidate_epoch = 0u;
+        exec->q_ack_count = 0u;
+        exec->q_root_done = 0u;
+        exec->q_deadlock_committed = 0u;
+        exec->workers_stop = 0u;
+        exec->fatal_seen = 0u;
+        exec->q_participant_count = 1u;
+        exec_all_shards_add_locked(exec, root);
+        if (!exec->shards) {
+            exec->shards = (KeelRt **)calloc(1, sizeof(KeelRt *));
+            if (!exec->shards) abort();
+            exec->shards[0] = root;
+            exec->shard_count = 1u;
+        }
+        exec->mt_active = 1u;
+    }
+
+    bool spawn_reactor = (need_reactor || exec->reactor != NULL) && (exec->reactor_running == 0u);
+    if (spawn_reactor && !exec->reactor) {
+        exec->reactor = keel_reactor_create(exec);
+    }
+    bool reactor_ok = true;
+    if (spawn_reactor) {
+        reactor_ok = (exec->reactor != NULL) && exec_start_reactor_thread_locked(exec);
+        if (need_reactor && !reactor_ok) {
+            /* If we cannot run the dedicated reactor thread, fail closed so root can fall back. */
+            if (exec->started_workers == 0u && exec->total_live_shards == 1u) {
+                exec->mt_active = 0u;
+                exec->q_participant_count = 0u;
+                root->q_participating = 0u;
+                root->q_in_active = 0u;
+                exec->all_shards_len = 0u;
+            }
+            os_lock_release(exec->sched_lock);
+            return false;
+        }
+    }
+
+    uint32_t want_workers = 0u;
+    if (need_workers && exec->configured_threads > 1u && exec->shard_count == 1u && exec->workers_stop == 0u) {
+        uint32_t target = exec->configured_threads;
+        if (target > KEEL_ASYNC_MAX_THREADS) target = KEEL_ASYNC_MAX_THREADS;
+        if (exec->total_live_shards < KEEL_ASYNC_POOL_MAX_TOTAL_SHARDS) {
+            uint32_t avail = KEEL_ASYNC_POOL_MAX_TOTAL_SHARDS - exec->total_live_shards;
+            want_workers = target - 1u;
+            if (want_workers > avail) want_workers = avail;
+        }
+        if (want_workers > 0u) {
+            exec->total_live_shards += want_workers;
+            /* Reserve shard_count temporarily so concurrent callers don't double-boot */
+            exec->shard_count = 1u + want_workers;
+        }
+    }
+    os_lock_release(exec->sched_lock);
+
+    if (want_workers == 0u) return true;
+
+    KeelRt **new_shards = (KeelRt **)calloc(1u + want_workers, sizeof(KeelRt *));
+    if (!new_shards) abort();
+    new_shards[0] = root;
+#if defined(_WIN32)
+    HANDLE *ths = (HANDLE *)calloc(want_workers, sizeof(HANDLE));
+#else
+    pthread_t *ths = (pthread_t *)calloc(want_workers, sizeof(pthread_t));
+#endif
+    if (!ths) abort();
+
+    uint32_t created = 0u;
+    char ebuf[128];
+    for (uint32_t i = 0; i < want_workers; i++) {
+        ebuf[0] = '\0';
+        KeelRt *s = keel_shard_rt_create(exec, root, ebuf, sizeof(ebuf));
+        if (!s) break;
+        s->is_worker_shard = 1u;
+        new_shards[1u + created] = s;
+        created++;
+    }
+
+    uint32_t started = 0u;
+    os_lock_acquire(exec->sched_lock);
+    for (uint32_t i = 0; i < created; i++) {
+        new_shards[1u + i]->q_participating = 1u;
+        exec_all_shards_add_locked(exec, new_shards[1u + i]);
+    }
+    exec->q_participant_count += created;
+    os_lock_release(exec->sched_lock);
+
+    for (uint32_t i = 0; i < created; i++) {
+#if defined(_WIN32)
+        HANDLE h = CreateThread(NULL, KEEL_ASYNC_WORKER_STACK_SIZE,
+                                shard_worker_thread_entry, new_shards[1u + i], 0, NULL);
+        if (h == NULL) break;
+        ths[started++] = h;
+#else
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) break;
+        if (pthread_attr_setstacksize(&attr, KEEL_ASYNC_WORKER_STACK_SIZE) != 0) {
+            pthread_attr_destroy(&attr);
+            break;
+        }
+        int rc = pthread_create(&ths[started], &attr, shard_worker_thread_entry, new_shards[1u + i]);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) break;
+        started++;
+#endif
+    }
+
+    /* Clean up any created-but-unstarted shards */
+    if (started < created) {
+        os_lock_acquire(exec->sched_lock);
+        for (uint32_t i = started; i < created; i++) {
+            new_shards[1u + i]->q_participating = 0u;
+            exec_all_shards_remove_locked(exec, new_shards[1u + i]);
+        }
+        exec->q_participant_count -= (created - started);
+        os_lock_release(exec->sched_lock);
+        for (uint32_t i = started; i < created; i++) {
+            keel_rt_destroy(new_shards[1u + i]);
+            new_shards[1u + i] = NULL;
+        }
+    }
+
+    os_lock_acquire(exec->sched_lock);
+    free(exec->shards);
+    exec->shards = new_shards;
+    exec->shard_count = 1u + started;
+    exec->started_workers = started;
+    exec->worker_threads = (started > 0u) ? (void *)ths : NULL;
+    exec->total_live_shards -= (want_workers - started);
+    exec->q_candidate_epoch = 0u;
+    os_lock_release(exec->sched_lock);
+
+    if (started == 0u) free(ths);
+    return true;
+#endif
+}
+
+void keel_exec_shutdown_workers(KeelExecState *exec) {
+#if defined(__wasi__)
+    (void)exec;
+#else
+    if (!exec || !exec->sched_lock) return;
+    KeelShardWake *wakes_stack[64];
+    KeelShardWake **wakes = wakes_stack;
+    size_t wake_count = 0u;
+    uint32_t n_workers = 0u;
+    void *wthreads = NULL;
+    KeelRt **old_shards = NULL;
+    uint32_t old_scount = 0u;
+    bool join_reactor = false;
+    void *rthread = NULL;
+    KeelReactor *reactor = NULL;
+
+    os_lock_acquire(exec->sched_lock);
+    exec->q_root_done = 1u;
+    exec->workers_stop = 1u;
+    exec->q_candidate_epoch = 0u;
+    n_workers = exec->started_workers;
+    wthreads = exec->worker_threads;
+    exec->started_workers = 0u;
+    exec->worker_threads = NULL;
+    old_shards = exec->shards;
+    old_scount = exec->shard_count;
+    exec->shards = NULL;
+    exec->shard_count = 1u;
+
+    if (old_shards && old_scount > 1u) {
+        if (old_scount > 64u) {
+            wakes = (KeelShardWake **)malloc(old_scount * sizeof(KeelShardWake *));
+            if (!wakes) abort();
+        }
+        for (uint32_t i = 1u; i < old_scount; i++) {
+            if (old_shards[i]) {
+                exec_all_shards_remove_locked(exec, old_shards[i]);
+                if (old_shards[i]->wake) {
+                    wakes[wake_count++] = keel_shard_wake_retain(old_shards[i]->wake);
+                }
+            }
+        }
+    }
+    os_lock_release(exec->sched_lock);
+
+    for (size_t i = 0; i < wake_count; i++) {
+        keel_shard_wake_stop(wakes[i]);
+        keel_shard_wake_release(wakes[i]);
+    }
+    if (wakes != wakes_stack) free(wakes);
+
+    if (wthreads && n_workers > 0u) {
+#if defined(_WIN32)
+        HANDLE *ths = (HANDLE *)wthreads;
+        for (uint32_t i = 0; i < n_workers; i++) {
+            if (ths[i]) {
+                DWORD wrc = WaitForSingleObject(ths[i], INFINITE);
+                if (wrc != WAIT_OBJECT_0) abort();
+                CloseHandle(ths[i]);
+            }
+        }
+#else
+        pthread_t *ths = (pthread_t *)wthreads;
+        for (uint32_t i = 0; i < n_workers; i++) {
+            if (pthread_join(ths[i], NULL) != 0) abort();
+        }
+#endif
+        free(wthreads);
+    }
+
+    /* Now stop and join the dedicated reactor thread */
+    os_lock_acquire(exec->sched_lock);
+    exec->reactor_stop = 1u;
+    join_reactor = (exec->reactor_running != 0u);
+    rthread = exec->reactor_thread;
+    reactor = exec->reactor;
+    exec->reactor_running = 0u;
+    exec->reactor_thread = NULL;
+    os_lock_release(exec->sched_lock);
+
+    if (reactor) keel_reactor_wake(reactor);
+    if (join_reactor && rthread) {
+#if defined(_WIN32)
+        HANDLE *hp = (HANDLE *)rthread;
+        if (*hp) {
+            DWORD wrc = WaitForSingleObject(*hp, INFINITE);
+            if (wrc != WAIT_OBJECT_0) abort();
+            CloseHandle(*hp);
+        }
+#else
+        pthread_t *tp = (pthread_t *)rthread;
+        if (pthread_join(*tp, NULL) != 0) abort();
+#endif
+        free(rthread);
+    }
+
+    /* Destroy root worker shard runtimes now that all threads have joined */
+    if (old_shards) {
+        for (uint32_t i = 1u; i < old_scount; i++) {
+            if (old_shards[i]) {
+                keel_rt_destroy(old_shards[i]);
+            }
+        }
+        free(old_shards);
+    }
+
+    os_lock_acquire(exec->sched_lock);
+    exec->mt_active = 0u;
+    exec->q_active = 0u;
+    exec->q_pending_work = 0u;
+    exec->q_external = 0u;
+    exec->q_candidate_epoch = 0u;
+    exec->q_ack_count = 0u;
+    exec->q_participant_count = 0u;
+    exec->q_root_done = 0u;
+    exec->q_deadlock_committed = 0u;
+    exec->workers_stop = 0u;
+    exec->reactor_stop = 0u;
+    exec->all_shards_len = 0u;
+    exec->total_live_shards = 1u;
+    if (exec->root_rt) {
+        exec->root_rt->q_in_active = 0u;
+        exec->root_rt->q_participating = 0u;
+    }
+    os_lock_release(exec->sched_lock);
+#endif
+}
+
+/* ============================================================================
+ * Gamma Phase 3: Local Pool Group (async.pool Option B: Shared Executor)
+ * ============================================================================ */
+
+KeelPoolGroup *keel_pool_retain(KeelPoolGroup *pool) {
+    if (pool) (void)keel_atomic_fetch_add_u32(&pool->refs, 1u);
+    return pool;
+}
+
+void keel_pool_shutdown(KeelPoolGroup *pool) {
+#if defined(__wasi__)
+    if (pool) keel_atomic_store_u32(&pool->closed, 2u);
+#else
+    if (!pool || !pool->exec) return;
+    KeelExecState *exec = pool->exec;
+    uint32_t prev_closed = keel_atomic_load_u32(&pool->closed);
+    if (prev_closed == 2u && pool->started_workers == 0u) return;
+    keel_atomic_store_u32(&pool->closed, (exec->workers_stop || (exec->root_rt && exec->root_rt->has_fatal)) ? 2u : 1u);
+
+    uint32_t started = 0u;
+    void *wthreads = NULL;
+    KeelRt **workers = NULL;
+    uint32_t wcount = 0u;
+    KeelShardWake *wakes_stack[64];
+    KeelShardWake **wakes = wakes_stack;
+    size_t wake_count = 0u;
+
+    os_lock_acquire(exec->sched_lock);
+    started = pool->started_workers;
+    wthreads = pool->worker_threads;
+    workers = pool->workers;
+    wcount = pool->worker_count;
+    pool->started_workers = 0u;
+    pool->worker_threads = NULL;
+    pool->workers = NULL;
+    pool->worker_count = 0u;
+    pool->shard_count = 1u;
+    exec->q_candidate_epoch = 0u;
+    if (workers && started > 0u) {
+        if (started > 64u) {
+            wakes = (KeelShardWake **)malloc(started * sizeof(KeelShardWake *));
+            if (!wakes) abort();
+        }
+        for (uint32_t i = 0; i < started; i++) {
+            if (workers[i] && workers[i]->wake) {
+                wakes[wake_count++] = keel_shard_wake_retain(workers[i]->wake);
+            }
+        }
+    }
+    os_lock_release(exec->sched_lock);
+
+    for (size_t i = 0; i < wake_count; i++) {
+        keel_shard_wake_signal(wakes[i]);
+        keel_shard_wake_release(wakes[i]);
+    }
+    if (wakes != wakes_stack) free(wakes);
+
+    if (wthreads && started > 0u) {
+#if defined(_WIN32)
+        HANDLE *ths = (HANDLE *)wthreads;
+        for (uint32_t i = 0; i < started; i++) {
+            if (ths[i]) {
+                DWORD wrc = WaitForSingleObject(ths[i], INFINITE);
+                if (wrc != WAIT_OBJECT_0) abort();
+                CloseHandle(ths[i]);
+            }
+        }
+#else
+        pthread_t *ths = (pthread_t *)wthreads;
+        for (uint32_t i = 0; i < started; i++) {
+            if (pthread_join(ths[i], NULL) != 0) abort();
+        }
+#endif
+        free(wthreads);
+    }
+
+    if (started > 0u) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->total_live_shards >= started) exec->total_live_shards -= started;
+        else exec->total_live_shards = 1u;
+        exec->q_candidate_epoch = 0u;
+        os_lock_release(exec->sched_lock);
+    }
+
+    if (workers) {
+        for (uint32_t i = 0; i < wcount; i++) {
+            if (workers[i]) {
+                workers[i]->owner_pool = NULL;
+                keel_rt_destroy(workers[i]);
+            }
+        }
+        free(workers);
+    }
+    keel_atomic_store_u32(&pool->closed, 2u);
+#endif
+}
+
+void keel_pool_release(KeelPoolGroup *pool) {
+    if (!pool) return;
+    if (keel_atomic_fetch_sub_u32(&pool->refs, 1u) != 1u) return;
+    keel_pool_shutdown(pool);
+    free(pool);
+}
+
+static KeelPoolGroup *pool_group_create(KeelRt *caller_rt, uint32_t requested_threads) {
+    KeelPoolGroup *pool = (KeelPoolGroup *)calloc(1, sizeof(KeelPoolGroup));
+    if (!pool) abort();
+    keel_atomic_store_u32(&pool->refs, 1u);
+    keel_atomic_store_u32(&pool->closed, 0u);
+    pool->exec = caller_rt->exec;
+    pool->owner_rt = caller_rt;
+    pool->shard_count = 1u;
+#if defined(__wasi__)
+    (void)requested_threads;
+    return pool;
+#else
+    if (requested_threads <= 1u || !caller_rt->exec) return pool;
+    if (requested_threads > KEEL_ASYNC_MAX_THREADS) requested_threads = KEEL_ASYNC_MAX_THREADS;
+    KeelExecState *exec = caller_rt->exec;
+    KeelRt *root = exec->root_rt ? exec->root_rt : caller_rt;
+
+    /* Ensure global quiescence is active (without forcing root worker pool if KEEL_ASYNC_THREADS=1) */
+    (void)keel_exec_ensure_mt(caller_rt, false, false);
+
+    uint32_t want = requested_threads - 1u;
+    os_lock_acquire(exec->sched_lock);
+    if (exec->total_live_shards < KEEL_ASYNC_POOL_MAX_TOTAL_SHARDS) {
+        uint32_t avail = KEEL_ASYNC_POOL_MAX_TOTAL_SHARDS - exec->total_live_shards;
+        if (want > avail) want = avail;
+    } else {
+        want = 0u;
+    }
+    if (want > 0u) exec->total_live_shards += want;
+    os_lock_release(exec->sched_lock);
+
+    if (want == 0u) return pool;
+
+    KeelRt **workers = (KeelRt **)calloc(want, sizeof(KeelRt *));
+#if defined(_WIN32)
+    HANDLE *ths = (HANDLE *)calloc(want, sizeof(HANDLE));
+#else
+    pthread_t *ths = (pthread_t *)calloc(want, sizeof(pthread_t));
+#endif
+    if (!workers || !ths) abort();
+
+    uint32_t created = 0u;
+    char ebuf[128];
+    for (uint32_t i = 0; i < want; i++) {
+        ebuf[0] = '\0';
+        KeelRt *s = keel_shard_rt_create(exec, root, ebuf, sizeof(ebuf));
+        if (!s) break;
+        s->is_worker_shard = 1u;
+        s->owner_pool = pool;
+        workers[created++] = s;
+    }
+
+    os_lock_acquire(exec->sched_lock);
+    for (uint32_t i = 0; i < created; i++) {
+        workers[i]->q_participating = 1u;
+        exec_all_shards_add_locked(exec, workers[i]);
+    }
+    exec->q_participant_count += created;
+    os_lock_release(exec->sched_lock);
+
+    uint32_t started = 0u;
+    for (uint32_t i = 0; i < created; i++) {
+#if defined(_WIN32)
+        HANDLE h = CreateThread(NULL, KEEL_ASYNC_WORKER_STACK_SIZE,
+                                shard_worker_thread_entry, workers[i], 0, NULL);
+        if (h == NULL) break;
+        ths[started++] = h;
+#else
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) break;
+        if (pthread_attr_setstacksize(&attr, KEEL_ASYNC_WORKER_STACK_SIZE) != 0) {
+            pthread_attr_destroy(&attr);
+            break;
+        }
+        int rc = pthread_create(&ths[started], &attr, shard_worker_thread_entry, workers[i]);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) break;
+        started++;
+#endif
+    }
+
+    if (started < created) {
+        os_lock_acquire(exec->sched_lock);
+        for (uint32_t i = started; i < created; i++) {
+            workers[i]->q_participating = 0u;
+            exec_all_shards_remove_locked(exec, workers[i]);
+        }
+        exec->q_participant_count -= (created - started);
+        os_lock_release(exec->sched_lock);
+        for (uint32_t i = started; i < created; i++) {
+            workers[i]->owner_pool = NULL;
+            keel_rt_destroy(workers[i]);
+            workers[i] = NULL;
+        }
+    }
+
+    if (started < want) {
+        os_lock_acquire(exec->sched_lock);
+        exec->total_live_shards -= (want - started);
+        os_lock_release(exec->sched_lock);
+    }
+
+    if (started == 0u) {
+        free(workers);
+        free(ths);
+        return pool;
+    }
+    pool->workers = workers;
+    pool->worker_count = started;
+    pool->started_workers = started;
+    pool->worker_threads = (void *)ths;
+    pool->shard_count = 1u + started;
+    return pool;
+#endif
 }
 
 /* ============================================================================
@@ -1745,25 +3267,167 @@ bool keel_sched_token_wake(KeelRt *rt, KeelWaitToken *tok, KeelVal resume_val) {
     return token_wake_local(rt, tok, resume_val);
 }
 
-static void task_cancel_with_span(KeelRt *rt, KeelObjTask *task, KeelSpan at);
+static void task_finish(KeelRt *rt, KeelObjTask *task, bool is_failure, KeelVal val, KeelObjFailure *fail);
+static void task_interrupt(KeelRt *rt, KeelObjTask *task, KeelObjFailure *reason);
 
 size_t keel_sched_drain_inbox(KeelRt *rt) {
     if (!rt || !rt->inbox) return 0u;
     KeelMpscMsg *head = mpsc_take_all(rt->inbox);
     size_t processed = 0u;
+    uint64_t retired_work = 0u;
     while (head) {
         KeelMpscMsg *msg = head;
         head = msg->next;
         msg->next = NULL;
         processed++;
 
+        if (msg->kind == KEEL_MPSC_DEADLOCK) {
+            if (msg->counted_work) retired_work++;
+            if (rt->root_task && !rt->root_task->done && !rt->has_fatal) {
+                size_t dmark = rt->temp_root_count;
+                KeelObjFailure *reason = keel_alloc_failure(
+                    rt, "async deadlock: no runnable tasks", 33, keel_no_span());
+                size_t r_reason = keel_gc_root_push(rt, keel_val_obj(&reason->hdr));
+                keel_capture_backtrace_from(rt, r_reason, rt->root_task->top_frame, keel_no_span());
+                reason = (KeelObjFailure *)keel_val_as_obj(rt->temp_roots[r_reason]);
+                keel_gc_root_pop(rt, dmark);
+                if (rt->root_task->active_wait != NULL) {
+                    task_interrupt(rt, rt->root_task, reason);
+                } else {
+                    task_finish(rt, rt->root_task, true, keel_val_unit(), reason);
+                }
+            }
+            free(msg);
+            continue;
+        }
+
+        if (msg->kind == KEEL_MPSC_TASK_SPAWN) {
+            KeelSharedTask *st = msg->shared_task;
+            KeelSharedScope *ss = msg->shared_scope;
+            KeelPoolGroup *pg = msg->pool_group;
+            KeelSendBlob *cl_blob = msg->payload_blob;
+            KeelSpan sp = msg->cancel_span;
+            uint8_t cw = msg->counted_work;
+            msg->shared_task = NULL;
+            msg->shared_scope = NULL;
+            msg->pool_group = NULL;
+            msg->payload_blob = NULL;
+            free(msg);
+
+            if (!st || !cl_blob) {
+                if (cw) retired_work++;
+                if (cl_blob) keel_send_blob_free(cl_blob);
+                if (st) keel_shared_release(&st->hdr);
+                if (ss) shared_scope_release(ss);
+                if (pg) keel_pool_release(pg);
+                continue;
+            }
+
+            size_t smark = rt->temp_root_count;
+            KeelVal cl_val = keel_send_decode_val(rt, cl_blob);
+            keel_send_blob_free(cl_blob);
+            size_t r_cl = keel_gc_root_push(rt, cl_val);
+
+            KeelObjScope *local_sc = NULL;
+            size_t r_sc = keel_gc_root_push(rt, keel_val_unit());
+            if (ss) {
+                local_sc = (KeelObjScope *)keel_gc_alloc_old(rt, KEEL_OBJ_SCOPE, sizeof(KeelObjScope));
+                local_sc->len = 0u;
+                local_sc->tasks = NULL;
+                local_sc->shared = ss; /* transfers msg's ref */
+                ss = NULL;
+                rt->temp_roots[r_sc] = keel_val_obj(&local_sc->hdr);
+            }
+
+            KeelObjTask *child = (KeelObjTask *)keel_gc_alloc_old(rt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
+            local_sc = (KeelObjScope *)keel_val_as_obj(rt->temp_roots[r_sc]);
+            child->task_id = st->task_id;
+            child->shared = st; /* transfers msg's ref */
+            child->scope = local_sc;
+            child->active_pool = pg; /* transfers msg's ref */
+            if (local_sc) keel_gc_write_barrier_obj(rt, &child->hdr, &local_sc->hdr);
+            keel_sched_task_active_add(rt, child);
+
+            bool pre_cancelled = false;
+            KeelSpan cspan = sp;
+            os_lock_acquire(st->os_lock);
+            if (st->cancel_pending != 0u) {
+                pre_cancelled = true;
+                cspan = st->cancel_pending_span;
+            } else {
+                st->owner_local_task = child;
+            }
+            os_lock_release(st->os_lock);
+
+            if (pre_cancelled) {
+                KeelObjFailure *reason = keel_alloc_failure(rt, "cancelled", 9, cspan);
+                keel_gc_root_pop(rt, smark);
+                task_finish(rt, child, true, keel_val_unit(), reason);
+                if (cw) retired_work++;
+                continue;
+            }
+
+            KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(rt->temp_roots[r_cl]);
+            if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE ||
+                cl->fn_id < 0 || cl->fn_id >= rt->mod->fn_count) {
+                KeelObjFailure *ef = keel_alloc_failure(rt, "invalid spawned closure", 23, sp);
+                keel_gc_root_pop(rt, smark);
+                task_finish(rt, child, true, keel_val_unit(), ef);
+                if (cw) retired_work++;
+                continue;
+            }
+            const KeelFnDesc *desc = &rt->mod->fns[cl->fn_id];
+            if ((int32_t)cl->len != desc->param_count) {
+                KeelObjFailure *ef = keel_alloc_failure(rt, "wrong number of arguments for spawned task", 42, sp);
+                keel_gc_root_pop(rt, smark);
+                task_finish(rt, child, true, keel_val_unit(), ef);
+                if (cw) retired_work++;
+                continue;
+            }
+
+            int32_t sp_id = -1;
+            KeelFrame *entry_f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, 1, sp_id);
+            entry_f->fn_id = cl->fn_id;
+            entry_f->step_fn = desc->step;
+            entry_f->hdr.pc = desc->entry_pc;
+            entry_f->prof_stack_depth = 1;
+            for (size_t i = 0; i < cl->len; i++) {
+                entry_f->hdr.slots[desc->param_slots[i]] = cl->captures[i];
+            }
+            keel_task_push_frame(child, entry_f);
+            keel_gc_root_pop(rt, smark);
+
+            KeelWaitToken *ltok = keel_token_alloc(rt);
+            if (!ltok) abort();
+            ltok->kind = KEEL_WAIT_LAUNCH;
+            keel_atomic_store_u32(&ltok->refs, 2u); /* active_wait + ready_buf */
+            keel_atomic_store_u32(&ltok->state, (uint32_t)KEEL_WAIT_STATE_WAITING);
+            keel_atomic_store_u32(&ltok->runnable, 1u);
+            ltok->task = child;
+            child->active_wait = ltok;
+
+            KeelReadyAction act;
+            memset(&act, 0, sizeof(act));
+            act.kind = KEEL_ACT_LAUNCH;
+            act.counted_work = cw; /* transfer MPSC credit directly to ready_buf */
+            act.task = child;
+            act.token = ltok;
+            ready_push_internal(rt, act, false);
+            continue;
+        }
+
         if (msg->kind == KEEL_MPSC_TASK_CANCEL) {
+            if (msg->counted_work) retired_work++;
             KeelSharedTask *st = msg->shared_task;
             msg->shared_task = NULL;
             if (st && st->owner_rt == rt && st->cancel_gen == msg->expected_gen) {
                 KeelObjTask *target = NULL;
                 os_lock_acquire(st->os_lock);
                 target = st->owner_local_task;
+                if (!target && keel_atomic_load_u32(&st->done) == 0u) {
+                    st->cancel_pending = 1u;
+                    st->cancel_pending_span = msg->cancel_span;
+                }
                 os_lock_release(st->os_lock);
                 if (target && !target->done) {
                     task_cancel_with_span(rt, target, msg->cancel_span);
@@ -1787,6 +3451,7 @@ size_t keel_sched_drain_inbox(KeelRt *rt) {
                      tok->task->active_wait == tok;
         if (!valid) {
             rt->inbox->stale_dropped++;
+            if (msg->counted_work) retired_work++;
             if (msg->is_blob && msg->payload_blob) {
                 keel_send_blob_free(msg->payload_blob);
                 msg->payload_blob = NULL;
@@ -1812,18 +3477,37 @@ size_t keel_sched_drain_inbox(KeelRt *rt) {
             keel_gc_root_pop(rt, mark);
         }
 
-        /* Transfer msg's ref to ready_buf action; release active_wait only in ready_pop. */
+        /* Transfer msg's ref & counted_work credit to ready_buf action. */
         keel_atomic_store_u32(&tok->runnable, 1u);
         KeelReadyAction act;
         memset(&act, 0, sizeof(act));
         act.kind = KEEL_ACT_RESUME;
+        act.counted_work = msg->counted_work;
         act.task = tok->task;
         act.token = tok;
         act.resume_val = resume_val;
-        ready_push(rt, act);
+        ready_push_internal(rt, act, false);
         free(msg);
     }
+
+    if (retired_work > 0u && rt->exec) {
+        KeelExecState *exec = rt->exec;
+        os_lock_acquire(exec->sched_lock);
+        if (exec->q_pending_work >= retired_work) exec->q_pending_work -= retired_work;
+        else exec->q_pending_work = 0u;
+        exec->q_epoch++;
+        os_lock_release(exec->sched_lock);
+    }
     return processed;
+}
+
+static void wake_single_thread_reactor_if_needed(KeelExecState *exec) {
+    if (!exec) return;
+    KeelReactor *r = NULL;
+    os_lock_acquire(exec->sched_lock);
+    if (exec->mt_active == 0u && exec->reactor != NULL) r = exec->reactor;
+    os_lock_release(exec->sched_lock);
+    if (r) keel_reactor_wake(r);
 }
 
 static void wake_channel_waiter_cross(KeelRt *sender_rt, KeelWaitToken *tok, bool is_none,
@@ -1872,7 +3556,9 @@ static void wake_channel_waiter_cross(KeelRt *sender_rt, KeelWaitToken *tok, boo
             msg->scalar_val = scalar_msg;
         }
     }
-    (void)keel_mpsc_push_msg(tok->inbox, msg);
+    KeelExecState *exec = sender_rt ? sender_rt->exec : NULL;
+    (void)mpsc_push_counted(exec, tok->inbox, msg);
+    wake_single_thread_reactor_if_needed(exec);
 }
 
 static void wake_task_waiter_cross(KeelRt *finisher_rt, KeelWaitToken *tok) {
@@ -1896,7 +3582,9 @@ static void wake_task_waiter_cross(KeelRt *finisher_rt, KeelWaitToken *tok) {
     msg->kind = KEEL_MPSC_TASK_DONE;
     msg->expected_gen = tok->gen;
     msg->tok = tok; /* transfers caller's ref */
-    (void)keel_mpsc_push_msg(tok->inbox, msg);
+    KeelExecState *exec = finisher_rt ? finisher_rt->exec : NULL;
+    (void)mpsc_push_counted(exec, tok->inbox, msg);
+    wake_single_thread_reactor_if_needed(exec);
 }
 
 void keel_sched_task_active_add(KeelRt *rt, KeelObjTask *t) {
@@ -1921,9 +3609,10 @@ void keel_sched_task_active_remove(KeelRt *rt, KeelObjTask *t) {
 }
 
 KeelObjScope *keel_sched_alloc_scope(KeelRt *rt) {
-    KeelObjScope *sc = (KeelObjScope *)keel_gc_alloc_young(rt, KEEL_OBJ_SCOPE, sizeof(KeelObjScope));
+    KeelObjScope *sc = (KeelObjScope *)keel_gc_alloc_old(rt, KEEL_OBJ_SCOPE, sizeof(KeelObjScope));
     sc->len = 0;
     sc->tasks = NULL;
+    sc->shared = shared_scope_new();
     return sc;
 }
 
@@ -1951,7 +3640,7 @@ static void scope_add_task_rooted(KeelRt *rt, size_t scope_root, KeelObjTask *ch
 KeelObjTask *keel_sched_task_create_rooted(KeelRt *rt, size_t scope_root) {
     KeelObjTask *t = (KeelObjTask *)keel_gc_alloc_old(rt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
     KeelObjScope *sc = (KeelObjScope *)keel_val_as_obj(rt->temp_roots[scope_root]);
-    t->task_id = rt->next_task_id++;
+    t->task_id = rt->exec ? keel_atomic_fetch_add_u32(&rt->exec->next_task_id, 1u) : (rt->next_task_id++);
     t->shared = keel_shared_task_new(rt->exec, rt, t->task_id, t);
     t->scope = sc;
     if (sc) keel_gc_write_barrier_obj(rt, &t->hdr, &sc->hdr);
@@ -1992,6 +3681,10 @@ static void task_finish(KeelRt *rt, KeelObjTask *task, bool is_failure, KeelVal 
     if (task->prof_depths) {
         keel_prof_free_task_depths(task->prof_depths);
         task->prof_depths = NULL;
+    }
+    if (task->active_pool) {
+        keel_pool_release(task->active_pool);
+        task->active_pool = NULL;
     }
     keel_sched_task_active_remove(rt, task);
 
@@ -2132,19 +3825,36 @@ static void task_cancel_with_span(KeelRt *rt, KeelObjTask *task, KeelSpan at) {
             os_lock_acquire(st->os_lock);
             if (keel_atomic_load_u32(&st->done) == 0u) {
                 target = st->owner_local_task;
+                if (!target) {
+                    st->cancel_pending = 1u;
+                    st->cancel_pending_span = at;
+                }
             }
             os_lock_release(st->os_lock);
             if (target) task_cancel_with_span(rt, target, at);
             return;
         }
-        if (!st->owner_inbox) return;
+        /* Record cancel_pending immediately if target shard hasn't materialized spawn yet. */
+        bool need_mpsc = false;
+        os_lock_acquire(st->os_lock);
+        if (keel_atomic_load_u32(&st->done) == 0u) {
+            if (st->owner_local_task == NULL) {
+                st->cancel_pending = 1u;
+                st->cancel_pending_span = at;
+            } else {
+                need_mpsc = true;
+            }
+        }
+        os_lock_release(st->os_lock);
+        if (!need_mpsc || !st->owner_inbox) return;
         KeelMpscMsg *msg = (KeelMpscMsg *)calloc(1, sizeof(KeelMpscMsg));
         if (!msg) abort();
         msg->kind = KEEL_MPSC_TASK_CANCEL;
         msg->expected_gen = st->cancel_gen;
         msg->shared_task = (KeelSharedTask *)keel_shared_retain(&st->hdr);
         msg->cancel_span = at;
-        (void)keel_mpsc_push_msg(st->owner_inbox, msg);
+        (void)mpsc_push_counted(rt->exec, st->owner_inbox, msg);
+        wake_single_thread_reactor_if_needed(rt->exec);
         return;
     }
     KeelObjFailure *reason = keel_alloc_failure(rt, "cancelled", 9, at);
@@ -2269,6 +3979,8 @@ static void mutex_unlock_rt(KeelRt *rt, KeelObjMutex *m, bool poison) {
     if (!m || !m->shared) return;
     KeelSharedMutex *sm = m->shared;
     KeelSendBlob *old_blob = NULL;
+    KeelSendBlob *new_blob = NULL;
+    uint64_t new_bytes = 0u;
     if (!poison && m->local_dirty) {
         if (m->val.tag != KEEL_VAL_OBJ || m->val.payload == 0) {
             old_blob = sm->blob;
@@ -2277,11 +3989,23 @@ static void mutex_unlock_rt(KeelRt *rt, KeelObjMutex *m, bool poison) {
             sm->scalar_val = m->val;
         } else {
             char ebuf[128];
-            KeelSendBlob *nb = keel_send_encode_val(rt, m->val, true, ebuf, sizeof(ebuf));
-            if (nb) {
-                old_blob = sm->blob;
-                sm->blob = nb;
-                sm->mode = (uint8_t)KEEL_MTX_VAL_BLOB;
+            new_blob = keel_send_encode_val(rt, m->val, true, ebuf, sizeof(ebuf));
+            if (new_blob) {
+                new_bytes = (uint64_t)keel_send_blob_est_bytes(new_blob);
+                uint64_t old_bytes = sm->blob ? (uint64_t)keel_send_blob_est_bytes(sm->blob) : 0u;
+                uint64_t delta = (new_bytes > old_bytes) ? (new_bytes - old_bytes) : 0u;
+                if (delta > 0u && !exec_shared_budget_reserve(sm->hdr.exec, delta)) {
+                    keel_send_blob_free(new_blob);
+                    new_blob = NULL;
+                    poison = true;
+                } else {
+                    if (new_bytes < old_bytes) {
+                        exec_shared_account_sub(sm->hdr.exec, old_bytes - new_bytes);
+                    }
+                    old_blob = sm->blob;
+                    sm->blob = new_blob;
+                    sm->mode = (uint8_t)KEEL_MTX_VAL_BLOB;
+                }
             } else {
                 poison = true;
             }
@@ -2293,7 +4017,12 @@ static void mutex_unlock_rt(KeelRt *rt, KeelObjMutex *m, bool poison) {
     if (poison) sm->poisoned = 1u;
     keel_atomic_store_ptr(&sm->owner_rt, 0u);
     os_lock_release(sm->os_lock);
-    if (old_blob) keel_send_blob_free(old_blob);
+    if (old_blob) {
+        if (!new_blob) {
+            exec_shared_account_sub(sm->hdr.exec, (uint64_t)keel_send_blob_est_bytes(old_blob));
+        }
+        keel_send_blob_free(old_blob);
+    }
     if (rt && rt->held_mutex_count > 0) {
         rt->held_mutex_count--;
     }
@@ -2390,6 +4119,46 @@ static int32_t step_cont_task_join(KeelRt *rt, KeelFrame *f) {
     return KEEL_STEP_DONE;
 }
 
+/* Extract unjoined failure from a finished child task (local or remote proxy). */
+static KeelVal scope_child_unjoined_failure(KeelRt *rt, KeelObjTask *child) {
+    if (!child || !child->shared) return keel_val_unit();
+    KeelSharedTask *st = child->shared;
+    if (keel_atomic_load_u32(&st->joined) != 0u) return keel_val_unit();
+    if (!child->is_remote_proxy) {
+        if (child->has_failure && child->outcome_failure) {
+            return keel_val_obj(&child->outcome_failure->hdr);
+        }
+        return keel_val_unit();
+    }
+    if (keel_atomic_load_u32(&st->has_failure) == 0u) return keel_val_unit();
+    KeelSendBlob *fb = NULL;
+    os_lock_acquire(st->os_lock);
+    fb = st->failure_blob;
+    os_lock_release(st->os_lock);
+    if (fb) return keel_send_decode_val(rt, fb);
+    return keel_val_obj(&keel_alloc_failure(rt, "panic", 5, keel_no_span())->hdr);
+}
+
+static void scope_frame_cleanup_pools(KeelObjTask *owner, KeelFrame *f) {
+    /* Only restore active_pool when this frame actually installed an async.pool (Astra #4). */
+    if (f->cont_pool_owned) {
+        if (owner) {
+            if (owner->active_pool) keel_pool_release(owner->active_pool);
+            owner->active_pool = f->cont_pool_prev;
+            f->cont_pool_prev = NULL;
+        } else if (f->cont_pool_prev) {
+            keel_pool_release(f->cont_pool_prev);
+            f->cont_pool_prev = NULL;
+        }
+        keel_pool_shutdown(f->cont_pool_owned);
+        keel_pool_release(f->cont_pool_owned);
+        f->cont_pool_owned = NULL;
+    } else if (f->cont_pool_prev) {
+        keel_pool_release(f->cont_pool_prev);
+        f->cont_pool_prev = NULL;
+    }
+}
+
 /* Async_scope slots:
  *   [0] = prev_scope
  *   [1] = cur_scope
@@ -2406,8 +4175,27 @@ static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {
             continue;
         }
         if (f->cont_state == 1) {
-            /* Drain batch from cur_scope in LIFO order */
+            /* Pull any cross-shard child tasks registered in sc->shared into sc->tasks */
             KeelObjScope *sc = (KeelObjScope *)keel_val_as_obj(f->hdr.slots[1]);
+            if (sc && sc->shared) {
+                size_t remote_n = 0u;
+                KeelSharedTask **remote_ts = shared_scope_take_all(sc->shared, &remote_n);
+                if (remote_ts && remote_n > 0u) {
+                    size_t smark = rt->temp_root_count;
+                    size_t r_sc = keel_gc_root_push(rt, f->hdr.slots[1]);
+                    for (size_t i = 0; i < remote_n; i++) {
+                        if (remote_ts[i]) {
+                            KeelObjTask *proxy = keel_wrap_shared_task(rt, remote_ts[i]);
+                            keel_shared_release(&remote_ts[i]->hdr);
+                            scope_add_task_rooted(rt, r_sc, proxy);
+                        }
+                    }
+                    keel_gc_root_pop(rt, smark);
+                }
+                free(remote_ts);
+            }
+            sc = (KeelObjScope *)keel_val_as_obj(f->hdr.slots[1]);
+            /* Drain batch from cur_scope in strict global LIFO order (descending scope_reg_seq). */
             if (sc && sc->len > 0) {
                 size_t n = sc->len;
                 KeelObjValArray *batch = keel_alloc_val_array(rt, n);
@@ -2419,23 +4207,35 @@ static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {
                     sc->tasks->items[n - 1 - i] = keel_val_unit();
                 }
                 sc->len = 0;
+                /* Stable insertion sort descending by scope_reg_seq (Astra #3: strict global LIFO). */
+                for (size_t i = 1; i < n; i++) {
+                    KeelVal key = batch->items[i];
+                    KeelObjTask *kt = (KeelObjTask *)keel_val_as_obj(key);
+                    uint64_t kseq = (kt && kt->shared) ? kt->shared->scope_reg_seq : 0u;
+                    size_t j = i;
+                    while (j > 0) {
+                        KeelObjTask *pt = (KeelObjTask *)keel_val_as_obj(batch->items[j - 1]);
+                        uint64_t pseq = (pt && pt->shared) ? pt->shared->scope_reg_seq : 0u;
+                        if (pseq >= kseq) break;
+                        batch->items[j] = batch->items[j - 1];
+                        j--;
+                    }
+                    batch->items[j] = key;
+                }
                 f->hdr.slots[4] = keel_val_obj(&batch->hdr);
                 f->cont_aux0 = 0;         /* batch_idx */
                 f->cont_aux1 = (int32_t)n; /* batch_len */
-
-                /* Cancel every child in this batch in LIFO order */
-                for (size_t i = 0; i < n; i++) {
-                    batch = (KeelObjValArray *)keel_val_as_obj(f->hdr.slots[4]);
-                    KeelObjTask *child = (KeelObjTask *)keel_val_as_obj(batch->items[i]);
-                    task_cancel(rt, child, f->last_span);
-                }
                 f->cont_state = 2;
                 continue;
             }
-            /* Scope completely drained: restore previous scope */
+            /* Scope completely drained: restore previous scope & tear down owned pool */
             KeelObjScope *prev = (KeelObjScope *)keel_val_as_obj(f->hdr.slots[0]);
             owner->scope = prev;
             if (prev) keel_gc_write_barrier_obj(rt, &owner->hdr, &prev->hdr);
+            scope_frame_cleanup_pools(owner, f);
+            if (!rt->is_worker_shard && rt->exec && rt->exec->root_rt == rt) {
+                keel_exec_flush_logs_to_root(rt);
+            }
 
             KeelObjFailure *fail = (KeelObjFailure *)keel_val_as_obj(f->hdr.slots[3]);
             if (fail) {
@@ -2454,6 +4254,13 @@ static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {
             }
             KeelObjValArray *batch = (KeelObjValArray *)keel_val_as_obj(f->hdr.slots[4]);
             KeelObjTask *child = (KeelObjTask *)keel_val_as_obj(batch->items[(size_t)f->cont_aux0]);
+            /* Strict LIFO cancel-then-join per child guarantees deterministic LIFO cleanup
+             * across multi-threaded shards (matches FV-2 csl_cancel LIFO order). */
+            if (keel_atomic_load_u32(&child->shared->done) == 0u) {
+                task_cancel(rt, child, f->last_span);
+                batch = (KeelObjValArray *)keel_val_as_obj(f->hdr.slots[4]);
+                child = (KeelObjTask *)keel_val_as_obj(batch->items[(size_t)f->cont_aux0]);
+            }
             if (keel_atomic_load_u32(&child->shared->done) == 0u) {
                 os_lock_acquire(child->shared->os_lock);
                 if (keel_atomic_load_u32(&child->shared->done) == 0u) {
@@ -2468,11 +4275,12 @@ static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {
                 }
                 os_lock_release(child->shared->os_lock);
             }
-            if (child->has_failure && keel_atomic_load_u32(&child->shared->joined) == 0u && child->outcome_failure) {
+            KeelVal cf_val = scope_child_unjoined_failure(rt, child);
+            if (keel_val_as_obj(cf_val) != NULL) {
                 size_t mark = rt->temp_root_count;
                 bool has_base = (keel_val_as_obj(f->hdr.slots[3]) != NULL);
                 size_t r_base = keel_gc_root_push(rt, f->hdr.slots[3]);
-                size_t r_cf = keel_gc_root_push(rt, keel_val_obj(&child->outcome_failure->hdr));
+                size_t r_cf = keel_gc_root_push(rt, cf_val);
                 KeelObjFailure *merged = keel_failure_from_messages(rt, r_base, has_base, r_cf);
                 f->hdr.slots[3] = merged ? keel_val_obj(&merged->hdr) : keel_val_unit();
                 keel_gc_root_pop(rt, mark);
@@ -2549,6 +4357,7 @@ bool keel_sched_cont_on_panic(KeelRt *rt, KeelObjTask *task, KeelFrame *f, size_
         KeelObjScope *prev = (KeelObjScope *)keel_val_as_obj(f->hdr.slots[0]);
         task->scope = prev;
         if (prev) keel_gc_write_barrier_obj(rt, &task->hdr, &prev->hdr);
+        scope_frame_cleanup_pools(task, f);
         task->top_frame = f->parent;
         keel_prof_detach_frame(rt, f);
         keel_frame_free_rt(rt, f);
@@ -2725,17 +4534,77 @@ void keel_sched_drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
 }
 
 void keel_sched_run_until_done(KeelRt *rt) {
+    KeelExecState *exec = rt ? rt->exec : NULL;
+    if (exec) {
+        os_lock_acquire(exec->sched_lock);
+        if (exec->mt_active != 0u) {
+            exec->q_root_done = 0u;
+            exec->q_deadlock_committed = 0u;
+            if (!rt->q_in_active) {
+                exec->q_active++;
+                rt->q_in_active = 1u;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+            }
+        }
+        os_lock_release(exec->sched_lock);
+    }
+
     uint32_t sched_ticks = 0;
     while (rt->root_task && !rt->root_task->done && !rt->has_fatal) {
+        bool mt = false;
+        if (exec) {
+            os_lock_acquire(exec->sched_lock);
+            mt = (exec->mt_active != 0u);
+            if (mt && !rt->q_in_active &&
+                (rt->ready_len > 0u || (rt->inbox && keel_atomic_load_u32(&rt->inbox->approx_len) != 0u))) {
+                exec->q_active++;
+                rt->q_in_active = 1u;
+                exec->q_epoch++;
+                exec->q_candidate_epoch = 0u;
+            }
+            os_lock_release(exec->sched_lock);
+        }
+
         if (rt->inbox && keel_atomic_load_u32(&rt->inbox->approx_len) != 0u) {
             (void)keel_sched_drain_inbox(rt);
         }
+        if (exec && exec->mt_active != 0u) {
+            bool worker_fatal = false;
+            char *fmsg_copy = NULL;
+            os_lock_acquire(exec->sched_lock);
+            if (exec->fatal_seen != 0u) {
+                worker_fatal = true;
+                if (exec->fatal_msg) {
+                    size_t fl = strlen(exec->fatal_msg);
+                    fmsg_copy = (char *)malloc(fl + 1u);
+                    if (fmsg_copy) memcpy(fmsg_copy, exec->fatal_msg, fl + 1u);
+                }
+            }
+            os_lock_release(exec->sched_lock);
+            if (worker_fatal) {
+                (void)keel_raise_fatal(rt, fmsg_copy ? fmsg_copy : "worker shard fatal error", keel_no_span());
+                free(fmsg_copy);
+                break;
+            }
+        }
         if (rt->ready_len == 0) {
+            if (mt) {
+                if (!shard_idle_quiescence_step(rt, true)) break;
+                continue;
+            }
             if (keel_reactor_has_waiters(rt)) {
                 keel_reactor_poll(rt, -1);
                 continue;
             }
             if (rt->inbox && keel_sched_drain_inbox(rt) > 0u) {
+                continue;
+            }
+            /* Astra #6: when an unmanaged external producer shard shares this exec
+             * (single-thread mode with rt_refs > 1), sleep on wake bell instead of
+             * falsely declaring deadlock. */
+            if (exec && keel_atomic_load_u32(&exec->rt_refs) > 1u && rt->wake) {
+                keel_shard_wake_wait(rt->wake);
                 continue;
             }
             size_t dmark = rt->temp_root_count;
@@ -2752,28 +4621,27 @@ void keel_sched_run_until_done(KeelRt *rt) {
                 task_finish(rt, rt->root_task, true, keel_val_unit(), reason);
                 break;
             }
-        } else if ((++sched_ticks & 63u) == 0u && keel_reactor_has_waiters(rt)) {
+        } else if (!mt && (++sched_ticks & 63u) == 0u && keel_reactor_has_waiters(rt)) {
             keel_reactor_poll(rt, 0);
         }
-        KeelReadyAction act = ready_pop(rt);
-        if (act.kind == KEEL_ACT_LAUNCH || act.kind == KEEL_ACT_RESUME) {
-            bool run = act.token && keel_atomic_load_u32(&act.token->runnable) != 0u && !act.task->done;
-            if (run) {
-                keel_atomic_store_u32(&act.token->runnable, 0u);
-                if (act.task->active_wait == act.token) {
-                    act.task->active_wait = NULL;
-                    keel_token_release_on(rt, act.token);
-                }
+        shard_run_ready_one(rt);
+    }
+
+    if (exec) {
+        os_lock_acquire(exec->sched_lock);
+        bool mt = (exec->mt_active != 0u);
+        if (mt) {
+            if (rt->q_in_active) {
+                if (exec->q_active > 0u) exec->q_active--;
+                rt->q_in_active = 0u;
             }
-            if (act.token) keel_token_release_on(rt, act.token);
-            if (run) {
-                bool resume = act.kind == KEEL_ACT_RESUME;
-                keel_sched_drive_task(rt, act.task, resume, act.resume_val, NULL);
-            }
-        } else if (act.kind == KEEL_ACT_INTERRUPT) {
-            if (!act.task->done) {
-                keel_sched_drive_task(rt, act.task, false, keel_val_unit(), act.cancel_err);
-            }
+            exec->q_root_done = 1u;
+            exec->q_epoch++;
+            exec->q_candidate_epoch = 0u;
+        }
+        os_lock_release(exec->sched_lock);
+        if (mt && rt->has_fatal) {
+            keel_exec_shutdown_workers(exec);
         }
     }
 }
@@ -3129,7 +4997,15 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
                 return keel_raise_fatal_span_id(rt, ebuf[0] ? ebuf : "non-Sendable Mutex value", span_id);
             }
         }
+        uint64_t init_bytes = init_blob ? (uint64_t)keel_send_blob_est_bytes(init_blob) : 0u;
+        uint64_t hdr_bytes = (uint64_t)sizeof(KeelSharedMutex);
+        if (!exec_shared_budget_reserve(rt->exec, hdr_bytes + init_bytes)) {
+            if (init_blob) keel_send_blob_free(init_blob);
+            return keel_raise_panic(rt, frame, "shared memory budget exceeded", span_id);
+        }
+        /* shared_hdr_init also accounts hdr_bytes; subtract pre-reserved hdr_bytes right after. */
         KeelSharedMutex *sm = keel_shared_mutex_new(rt->exec);
+        exec_shared_account_sub(rt->exec, hdr_bytes);
         if (init_blob) {
             sm->mode = (uint8_t)KEEL_MTX_VAL_BLOB;
             sm->blob = init_blob;
@@ -3343,7 +5219,12 @@ static void channel_push_msg_locked(KeelSharedChannel *sc, KeelChanMsg cm) {
 int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *op,
                            const int32_t *args, int32_t argc, int32_t span_id, int32_t next_pc) {
     if (strcmp(op, "new") == 0 && argc == 0) {
+        uint64_t ch_bytes = (uint64_t)sizeof(KeelSharedChannel);
+        if (!exec_shared_budget_reserve(rt->exec, ch_bytes)) {
+            return keel_raise_panic(rt, frame, "shared memory budget exceeded", span_id);
+        }
         KeelSharedChannel *sc = keel_shared_channel_new(rt->exec);
+        exec_shared_account_sub(rt->exec, ch_bytes);
         KeelObjChannel *ch = keel_wrap_shared_channel(rt, sc);
         keel_shared_release(&sc->hdr);
         frame->hdr.slots[dst] = keel_val_obj(&ch->hdr);
@@ -3389,6 +5270,12 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
             keel_token_release(tok);
         }
         if (!woken_tok) {
+            uint64_t bbytes = blob ? (uint64_t)keel_send_blob_est_bytes(blob) : 0u;
+            if (bbytes > 0u && !exec_shared_budget_reserve(sc->hdr.exec, bbytes)) {
+                os_lock_release(sc->os_lock);
+                keel_send_blob_free(blob);
+                return keel_raise_panic(rt, frame, "shared memory budget exceeded", span_id);
+            }
             KeelChanMsg cm;
             memset(&cm, 0, sizeof(cm));
             if (blob) {
@@ -3441,6 +5328,7 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
         if (has_msg) {
             KeelVal payload = cm.u.scalar;
             if (cm.is_blob && cm.u.blob) {
+                exec_shared_account_sub(sc->hdr.exec, (uint64_t)keel_send_blob_est_bytes(cm.u.blob));
                 payload = keel_send_decode_val(rt, cm.u.blob);
                 keel_send_blob_free(cm.u.blob);
             }
@@ -3509,22 +5397,108 @@ int32_t keel_rt_task_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *o
     return keel_raise_fatal_span_id(rt, "invalid verified IR: Task_op", span_id);
 }
 
+static KeelRt *pick_spawn_target_rt(KeelRt *rt, KeelObjTask *owner) {
+#if defined(__wasi__)
+    (void)owner;
+    return rt;
+#else
+    if (!rt || !rt->exec) return rt;
+    KeelPoolGroup *pool = owner ? owner->active_pool : NULL;
+    if (pool && keel_atomic_load_u32(&pool->closed) == 0u) {
+        /* An open async.pool is authoritative even for threads==1 (Astra #5). */
+        if (pool->shard_count <= 1u || !pool->workers) return pool->owner_rt;
+        uint32_t idx = keel_atomic_fetch_add_u32(&pool->next_rr, 1u) % pool->shard_count;
+        if (idx == 0u) return pool->owner_rt;
+        if (idx - 1u < pool->worker_count && pool->workers[idx - 1u]) {
+            return pool->workers[idx - 1u];
+        }
+        return pool->owner_rt;
+    }
+    KeelExecState *exec = rt->exec;
+    if (exec->configured_threads > 1u && !rt->ctfe_budget) {
+        if (exec->shard_count == 1u && !rt->is_worker_shard) {
+            (void)keel_exec_ensure_mt(rt, true, false);
+        }
+        KeelRt *chosen = rt;
+        os_lock_acquire(exec->sched_lock);
+        if (exec->shard_count > 1u && exec->shards && exec->workers_stop == 0u) {
+            uint32_t idx = keel_atomic_fetch_add_u32(&exec->spawn_rr, 1u) % exec->shard_count;
+            if (exec->shards[idx]) chosen = exec->shards[idx];
+        }
+        os_lock_release(exec->sched_lock);
+        return chosen;
+    }
+    return rt;
+#endif
+}
+
 int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb_slot, int32_t span_id) {
     KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
     if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
         return keel_raise_fatal_span_id(rt, "invalid verified IR: Async_spawn", span_id);
     }
-    size_t mark = rt->temp_root_count;
-    KeelObjTask *owner = rt->current_task;
-    size_t r_sc = keel_gc_root_push(rt, owner->scope ? keel_val_obj(&owner->scope->hdr) : keel_val_unit());
-    KeelObjTask *child = keel_sched_task_create_rooted(rt, r_sc);
-    /* Reload closure after potential GC */
-    cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
     const KeelFnDesc *desc = &rt->mod->fns[cl->fn_id];
     if ((int32_t)cl->len != desc->param_count) {
-        keel_gc_root_pop(rt, mark);
         return keel_raise_fatal_fmt2(rt, "wrong number of arguments for ", desc->name, keel_get_span(rt, span_id));
     }
+
+    KeelObjTask *owner = rt->current_task;
+    KeelRt *target_rt = pick_spawn_target_rt(rt, owner);
+
+    if (target_rt != rt && target_rt && target_rt->inbox) {
+        char ebuf[128];
+        ebuf[0] = '\0';
+        KeelSendBlob *cl_blob = keel_send_encode_val(rt, frame->hdr.slots[cb_slot], true, ebuf, sizeof(ebuf));
+        if (!cl_blob) {
+            return keel_raise_fatal_span_id(rt, ebuf[0] ? ebuf : "non-Sendable closure in async.spawn", span_id);
+        }
+        size_t mark = rt->temp_root_count;
+        size_t r_sc = keel_gc_root_push(rt, owner->scope ? keel_val_obj(&owner->scope->hdr) : keel_val_unit());
+        uint32_t tid = rt->exec ? keel_atomic_fetch_add_u32(&rt->exec->next_task_id, 1u)
+                                : keel_atomic_fetch_add_u32(&rt->next_task_id, 1u);
+        KeelSharedTask *st = keel_shared_task_new(rt->exec, target_rt, tid, NULL);
+        keel_atomic_store_u32(&st->exported, 1u);
+
+        KeelObjTask *proxy = keel_wrap_shared_task(rt, st);
+        size_t r_px = keel_gc_root_push(rt, keel_val_obj(&proxy->hdr));
+        KeelObjScope *sc = (KeelObjScope *)keel_val_as_obj(rt->temp_roots[r_sc]);
+        KeelSharedScope *ss_ref = (sc && sc->shared) ? shared_scope_retain(sc->shared) : NULL;
+        if (sc) {
+            if (sc->shared) {
+                st->scope_reg_seq = keel_atomic_fetch_add_u64(&sc->shared->next_seq, 1u) + 1u;
+            }
+            if (rt->is_worker_shard && sc->shared) {
+                shared_scope_add_task(sc->shared, st);
+            } else {
+                scope_add_task_rooted(rt, r_sc, (KeelObjTask *)keel_val_as_obj(rt->temp_roots[r_px]));
+            }
+        }
+
+        KeelMpscMsg *msg = (KeelMpscMsg *)calloc(1, sizeof(KeelMpscMsg));
+        if (!msg) abort();
+        msg->kind = KEEL_MPSC_TASK_SPAWN;
+        msg->is_blob = 1u;
+        msg->payload_blob = cl_blob;
+        msg->shared_task = st; /* transfers initial ref from keel_shared_task_new */
+        msg->shared_scope = ss_ref;
+        msg->pool_group = keel_pool_retain(owner->active_pool);
+        msg->cancel_span = keel_get_span(rt, span_id);
+
+        if (!mpsc_push_counted(rt->exec, target_rt->inbox, msg)) {
+            keel_shared_task_abandon(st);
+        }
+        frame->hdr.slots[dst] = rt->temp_roots[r_px];
+        keel_gc_root_pop(rt, mark);
+        return KEEL_OK;
+    }
+
+    size_t mark = rt->temp_root_count;
+    size_t r_sc = keel_gc_root_push(rt, owner->scope ? keel_val_obj(&owner->scope->hdr) : keel_val_unit());
+    KeelObjTask *child = keel_sched_task_create_rooted(rt, r_sc);
+    child->active_pool = keel_pool_retain(owner->active_pool);
+    /* Reload closure after potential GC */
+    cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
+    desc = &rt->mod->fns[cl->fn_id];
     KeelFrame *entry_f = keel_frame_alloc_rt(rt, KEEL_FRAME_LLVM, desc->slot_count, 1, span_id);
     entry_f->fn_id = cl->fn_id;
     entry_f->step_fn = desc->step;
@@ -3534,8 +5508,17 @@ int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
         entry_f->hdr.slots[desc->param_slots[i]] = cl->captures[i];
     }
     keel_task_push_frame(child, entry_f);
-    if (keel_val_as_obj(rt->temp_roots[r_sc]) != NULL) {
-        scope_add_task_rooted(rt, r_sc, child);
+    KeelObjScope *sc = (KeelObjScope *)keel_val_as_obj(rt->temp_roots[r_sc]);
+    if (sc != NULL) {
+        if (sc->shared) {
+            child->shared->scope_reg_seq = keel_atomic_fetch_add_u64(&sc->shared->next_seq, 1u) + 1u;
+        }
+        if (rt->is_worker_shard && sc->shared) {
+            keel_atomic_store_u32(&child->shared->exported, 1u);
+            shared_scope_add_task(sc->shared, child->shared);
+        } else {
+            scope_add_task_rooted(rt, r_sc, child);
+        }
     }
     keel_sched_task_schedule_launch(rt, child);
     keel_gc_root_pop(rt, mark);
@@ -3553,10 +5536,14 @@ int32_t keel_rt_async_await(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t v
     return KEEL_STEP_SUSPENDED;
 }
 
-int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb_slot,
-                            int32_t span_id, int32_t next_pc) {
+static int32_t async_scope_enter_with_pool(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb_slot,
+                                           int32_t span_id, int32_t next_pc, KeelPoolGroup *owned_pool) {
     KeelObjClosure *cl = (KeelObjClosure *)keel_val_as_obj(frame->hdr.slots[cb_slot]);
     if (!cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
+        if (owned_pool) {
+            keel_pool_shutdown(owned_pool);
+            keel_pool_release(owned_pool);
+        }
         return keel_raise_fatal_span_id(rt, "invalid verified IR: Async_scope", span_id);
     }
     KeelObjTask *owner = rt->current_task;
@@ -3579,6 +5566,11 @@ int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
     sf->hdr.slots[0] = rt->temp_roots[r_prev];
     sf->hdr.slots[1] = rt->temp_roots[r_cur];
     sf->cont_state = 0;
+    if (owned_pool) {
+        sf->cont_pool_prev = owner->active_pool; /* transfers owner's ref */
+        sf->cont_pool_owned = keel_pool_retain(owned_pool);
+        owner->active_pool = owned_pool; /* transfers caller's initial ref */
+    }
     keel_task_push_frame(owner, sf);
 
     const KeelFnDesc *desc = &rt->mod->fns[cl->fn_id];
@@ -3588,8 +5580,29 @@ int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
                                    frame->depth + 1, span_id, 2, -1);
     keel_gc_root_pop(rt, mark);
     if (st == KEEL_STEP_PANICKED) {
-        /* If pushing the body call itself failed (e.g. stack overflow), let drive_task deliver panic to sf */
         return KEEL_STEP_PANICKED;
     }
     return st;
+}
+
+int32_t keel_rt_async_scope(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t cb_slot,
+                            int32_t span_id, int32_t next_pc) {
+    return async_scope_enter_with_pool(rt, frame, dst, cb_slot, span_id, next_pc, NULL);
+}
+
+int32_t keel_sched_async_pool(KeelRt *rt, KeelFrame *frame, int32_t dst,
+                              int32_t threads_slot, int32_t cb_slot,
+                              int32_t span_id, int32_t next_pc) {
+    KeelVal tv = frame->hdr.slots[threads_slot];
+    if (tv.tag != KEEL_VAL_INT) {
+        return keel_raise_fatal_span_id(rt, "invalid verified IR: Async_pool", span_id);
+    }
+    if (tv.payload <= 0) {
+        return keel_raise_panic(rt, frame, "async.pool requires threads >= 1", span_id);
+    }
+    uint32_t req = (tv.payload > (int64_t)KEEL_ASYNC_MAX_THREADS)
+                       ? KEEL_ASYNC_MAX_THREADS
+                       : (uint32_t)tv.payload;
+    KeelPoolGroup *pool = pool_group_create(rt, req);
+    return async_scope_enter_with_pool(rt, frame, dst, cb_slot, span_id, next_pc, pool);
 }

@@ -36,7 +36,7 @@ import {
   OP_CHAN_NEW, OP_CHAN_SEND, OP_CHAN_RECV, OP_CHAN_CLOSE,
   OP_ATOMIC_NEW, OP_ATOMIC_FETCH_ADD, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_CAS,
   OP_MUTEX_NEW, OP_MUTEX_WITH_LOCK,
-  OP_DEFER_RUN, OP_ASYNC_SPAWN, OP_ASYNC_SCOPE,
+  OP_DEFER_RUN, OP_ASYNC_SPAWN, OP_ASYNC_SCOPE, OP_ASYNC_POOL,
   OP_BIN_SHL_K, OP_BIN_SHR_K, OP_BIN_USHR_K,
   CELL_FWD_MODE, TERM_GOTO, TERM_BRANCH, TERM_SWITCH, TERM_RETURN,
 } from "./abi.mjs";
@@ -286,6 +286,10 @@ export function compileSites(rt) {
           break;
         case "Async_scope":
           site.opId = OP_ASYNC_SCOPE;
+          maySuspend = true;
+          break;
+        case "Async_pool":
+          site.opId = OP_ASYNC_POOL;
           maySuspend = true;
           break;
         default:
@@ -1724,6 +1728,7 @@ export function buildAsyncVmFn(rt, fn) {
       case OP_ASYNC_AWAIT: body.push(`yield E.yieldTurn;${R(d)}=${R(a0)};`); break;
       case OP_ASYNC_SPAWN: body.push(`${R(d)}=rt.spawnTask(task,sites[${q}].at,${R(a0)});`); break;
       case OP_ASYNC_SCOPE: body.push(`${R(d)}=yield* rt.execAsyncScope(task,depth,sites[${q}].at,${R(a0)});`); break;
+      case OP_ASYNC_POOL: body.push(`${R(d)}=yield* rt.execAsyncPool(task,depth,sites[${q}].at,${R(a0)},${R(a1)});`); break;
       case OP_RECOVER_ENTER:
         decls.push(`const _rh${q}={k:"recover",pc:${a0},slot:${a1}};`);
         R(a1);
@@ -2080,6 +2085,9 @@ export function* runAsyncVM(rt, task, depth, at, fn, args) {
             continue;
           case OP_ASYNC_SCOPE:
             slots[d] = yield* rt.execAsyncScope(task, depth, sites[p >> 2].at, slots[a0]);
+            continue;
+          case OP_ASYNC_POOL:
+            slots[d] = yield* rt.execAsyncPool(task, depth, sites[p >> 2].at, slots[a0], slots[a1]);
             continue;
           case OP_CHAN_SEND: {
             const va = slots[a0];

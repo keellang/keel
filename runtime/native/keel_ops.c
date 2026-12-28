@@ -1360,14 +1360,19 @@ int32_t keel_rt_trace(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t msg_slo
         return keel_raise_fatal(rt, "invalid verified IR: Trace", keel_no_span());
     }
     if (!rt->ctfe_budget) {
-        if (rt->trace_count == rt->trace_cap) {
-            size_t new_cap = rt->trace_cap ? rt->trace_cap * 2 : 32;
-            KeelVal *nb = (KeelVal *)realloc(rt->traces, new_cap * sizeof(KeelVal));
-            if (!nb) abort();
-            rt->traces = nb;
-            rt->trace_cap = new_cap;
+        if (rt->exec && (rt->is_worker_shard || rt->exec->mt_active)) {
+            KeelObjString *s = (KeelObjString *)o;
+            keel_exec_record_trace(rt->exec, s->data, s->len);
+        } else {
+            if (rt->trace_count == rt->trace_cap) {
+                size_t new_cap = rt->trace_cap ? rt->trace_cap * 2 : 32;
+                KeelVal *nb = (KeelVal *)realloc(rt->traces, new_cap * sizeof(KeelVal));
+                if (!nb) abort();
+                rt->traces = nb;
+                rt->trace_cap = new_cap;
+            }
+            rt->traces[rt->trace_count++] = mv;
         }
-        rt->traces[rt->trace_count++] = mv;
     }
     frame->hdr.slots[dst] = keel_val_unit();
     return KEEL_OK;

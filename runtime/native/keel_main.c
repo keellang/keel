@@ -60,6 +60,7 @@ static bool run_single_fn_with_args(KeelRt *rt, int32_t fn_id, bool wrap_root_sc
     keel_gc_root_pop(rt, mark);
 
     keel_sched_run_until_done(rt);
+    keel_exec_flush_logs_to_root(rt);
 
     if (rt->has_fatal) {
         *out_fail = rt->fatal_failure;
@@ -187,6 +188,7 @@ bool keel_sched_call_fn_vals(KeelRt *rt, int32_t fn_id, size_t arg_root_base, in
     keel_gc_root_pop(rt, mark);
 
     keel_sched_run_until_done(rt);
+    keel_exec_flush_logs_to_root(rt);
 
     if (rt->has_fatal) {
         if (out_fail) *out_fail = rt->fatal_failure;
@@ -205,6 +207,10 @@ bool keel_sched_call_fn_vals(KeelRt *rt, int32_t fn_id, size_t arg_root_base, in
 
 void keel_sched_reset_call_state(KeelRt *rt) {
     if (!rt) return;
+    if (!rt->is_worker_shard && rt->exec && rt->exec->root_rt == rt) {
+        keel_exec_shutdown_workers(rt->exec);
+        keel_exec_reset_logs(rt->exec);
+    }
     if (rt->ready_buf && rt->ready_len > 0) {
         for (size_t i = 0; i < rt->ready_len; i++) {
             size_t idx = (rt->ready_head + i) % rt->ready_cap;
@@ -228,6 +234,16 @@ void keel_sched_reset_call_state(KeelRt *rt) {
             KeelFrame *tf = t->top_frame;
             if (tf->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
                 keel_mutex_unlock_abandoned((KeelObjMutex *)keel_val_as_obj(tf->hdr.slots[0]));
+            } else if (tf->kind == KEEL_FRAME_CONT_ASYNC_SCOPE) {
+                if (tf->cont_pool_owned) {
+                    keel_pool_shutdown(tf->cont_pool_owned);
+                    keel_pool_release(tf->cont_pool_owned);
+                    tf->cont_pool_owned = NULL;
+                }
+                if (tf->cont_pool_prev) {
+                    keel_pool_release(tf->cont_pool_prev);
+                    tf->cont_pool_prev = NULL;
+                }
             }
             t->top_frame = tf->parent;
             keel_frame_free_rt(rt, tf);
@@ -238,6 +254,8 @@ void keel_sched_reset_call_state(KeelRt *rt) {
     rt->active_tasks_head = NULL;
     rt->active_tasks_tail = NULL;
     keel_reactor_reset_call_state(rt);
+    rt->call_gen++;
+    if (rt->call_gen == 0u) rt->call_gen = 1u;
     rt->root_task = NULL;
     rt->current_task = NULL;
     rt->sync_call_depth = 0;

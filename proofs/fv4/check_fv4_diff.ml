@@ -384,6 +384,7 @@ module ValidatorProjection = struct
     | "AsyncSpawn", [] -> A.OpAsyncSpawn
     | "AsyncAwait", [] -> A.OpAsyncAwait
     | "AsyncScope", [] -> A.OpAsyncScope
+    | "AsyncPool", [] -> A.OpAsyncPool
     | "ParMap", [] -> A.OpParMap
     | "ParReduce", [] -> A.OpParReduce
     | "SimdOp", [ s ] -> A.OpSimd (cl (as_str s))

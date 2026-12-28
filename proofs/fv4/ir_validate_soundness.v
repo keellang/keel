@@ -870,7 +870,7 @@ Definition is_escaping_op (op : ir_opcode) : Prop :=
   | OpTupleMake | OpListMake
   | OpBuilderNew | OpBuilderOp _ | OpBuilderFreeze
   | OpMutexOp _ | OpChannelOp _ | OpRefEq
-  | OpParMap | OpParReduce | OpAsyncSpawn | OpAsyncScope => True
+  | OpParMap | OpParReduce | OpAsyncSpawn | OpAsyncScope | OpAsyncPool => True
   | OpCollectionOp name =>
       name <> "push" ∧ name <> "len" ∧ name <> "get"
   | _ => False

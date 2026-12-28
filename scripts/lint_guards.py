@@ -2177,6 +2177,10 @@ def check_concurrency_runtime_invariants(repo: pathlib.Path, report: GuardReport
             "keel_atomic_load_i64",
             "keel_atomic_store_i64",
             "keel_atomic_cas_i64",
+            "keel_atomic_load_u64",
+            "keel_atomic_store_u64",
+            "keel_atomic_fetch_add_u64",
+            "keel_atomic_cas_u64",
             "keel_atomic_load_ptr",
             "keel_atomic_store_ptr",
         ):
@@ -2194,13 +2198,15 @@ def check_concurrency_runtime_invariants(repo: pathlib.Path, report: GuardReport
                     f"`{helper}` must use #error in unsupported compiler branch (no non-atomic fallback)",
                 )
 
-    # 2. Mutex owner identity must use unique owner_rt (never worker_id) and Channel ring must use %.
+    # 2. Mutex owner identity must use unique owner_rt (never worker_id), Channel ring must use %,
+    #    and step_cont_async_scope must read unjoined failures via scope_child_unjoined_failure (proxy-safe).
     sched_path = rt_dir / "keel_sched.c"
     if sched_path.is_file():
         rel = sched_path.relative_to(repo).as_posix()
         code, phys_map = _strip_c_comments(_read_text(sched_path), strip_strings=True)
+        code_lines = code.splitlines()
         report.checks += 1
-        for idx, line in enumerate(code.splitlines(), 1):
+        for idx, line in enumerate(code_lines, 1):
             plin = _phys_line(phys_map, idx)
             if re.search(r"->\s*owner_id\b", line):
                 report.err("LG-020", f"{rel}:{plin}", "KeelObjMutex must use unique `owner_rt`, not `owner_id`")
@@ -2212,6 +2218,57 @@ def check_concurrency_runtime_invariants(repo: pathlib.Path, report: GuardReport
                     f"{rel}:{plin}",
                     "Channel ring-buffer wraparound must use `% cap` (not `& (cap - 1)`)",
                 )
+        m_sc = re.search(r"\bstatic\s+int32_t\s+step_cont_async_scope\s*\(", code)
+        if m_sc:
+            sc_ln = code.count("\n", 0, m_sc.start())
+            _, sc_s, sc_e = _enclosing_c_func_bounds(code_lines, sc_ln)
+            sc_body = "\n".join(code_lines[sc_s:sc_e])
+            if "scope_child_unjoined_failure" not in sc_body:
+                report.err(
+                    "LG-020",
+                    f"{rel}:{_phys_line(phys_map, sc_ln + 1)}",
+                    "step_cont_async_scope must read unjoined failures via `scope_child_unjoined_failure`",
+                )
+            for m_of in re.finditer(r"(?:->|\.)\s*outcome_failure\b", sc_body):
+                off_ln = sc_s + sc_body.count("\n", 0, m_of.start()) + 1
+                report.err(
+                    "LG-020",
+                    f"{rel}:{_phys_line(phys_map, off_ln)}",
+                    "step_cont_async_scope must use proxy-safe `scope_child_unjoined_failure`, not raw `outcome_failure`",
+                )
+
+    # 2b. Dedicated I/O reactor invariants (Gamma Phase 3):
+    #     - No realloc on slot table (must use paged slots to prevent cross-thread UAF).
+    #     - No uninterruptible Sleep()/win_sleep_hires_ms calls (must wait on wakeable reactor bell).
+    reactor_path = rt_dir / "keel_reactor.c"
+    if reactor_path.is_file():
+        rel = reactor_path.relative_to(repo).as_posix()
+        code, phys_map = _strip_c_comments(_read_text(reactor_path), strip_strings=True)
+        report.checks += 1
+        # Check arg 1 of realloc(...) and assignment destination `slots = ... realloc(...)` across newlines.
+        for m_re in re.finditer(
+            r"\brealloc\s*\(\s*[^,;]*\bslots\b|\bslots\s*=\s*(?:\([^;]*\)\s*)?realloc\s*\(",
+            code,
+        ):
+            ln = code.count("\n", 0, m_re.start()) + 1
+            report.err(
+                "LG-020",
+                f"{rel}:{_phys_line(phys_map, ln)}",
+                "keel_reactor.c must use paged slot table (never realloc slots)",
+            )
+        # Catch calls to Sleep(...) / win_sleep_hires_ms(...) across whitespace or parenthesized callables,
+        # without false-positiving on function declarations/definitions (`void Sleep(...)`).
+        for m_sl in re.finditer(r"(?:\(\s*)?\b(?:win_sleep_hires_ms|Sleep)\b(?:\s*\))?\s*\(", code):
+            line_start = code.rfind("\n", 0, m_sl.start()) + 1
+            prefix = code[line_start:m_sl.start()].strip()
+            if re.match(r"^(?:static\s+|extern\s+|inline\s+)*(?:void|int|DWORD|uint\w*|int\w*)\s*\*?$", prefix):
+                continue
+            ln = code.count("\n", 0, m_sl.start()) + 1
+            report.err(
+                "LG-020",
+                f"{rel}:{_phys_line(phys_map, ln)}",
+                "keel_reactor.c must not call uninterruptible Sleep/win_sleep_hires_ms (use wakeable reactor wait)",
+            )
 
     # 3. par.map stack-frame unwind must go through par_cleanup_stack_frame (unlocks mutex + frees guards).
     par_path = rt_dir / "keel_par.c"

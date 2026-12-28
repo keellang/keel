@@ -181,6 +181,13 @@ final class KeelAsyncOps {
         Object[] args = (fi != null && fi.paramSlots.length == cb.caps.length) ? cb.caps : KeelColOps.concatArgs(cb.caps, new KeelRt.KScope(gid));
         return KeelSchedOps.handInvoke(rt, f, dst, nextPc, spanId, cb.fnId, args, f.depth + 1, KeelRt.Cont.CONT_SCOPE_EXIT);
     }
+    public static int asyncPool(KeelRt rt, KeelRt.Frame f, Object threadsObj, Object cbObj, int dst, int nextPc, int spanId) {
+        long threads = ((Long) threadsObj).longValue();
+        if (threads <= 0L) {
+            return KeelSchedOps.handErr(rt, f, dst, nextPc, spanId, KeelRt.failure(spanId, "async.pool requires threads >= 1"));
+        }
+        return asyncScope(rt, f, cbObj, dst, nextPc, spanId);
+    }
     static KeelRt.KFailure runParChunk(KeelRt rt, KeelRt.KList list, KeelRt.KClosure cb, int start, int end, int spanId, int depth, Object[] out) {
         KeelRt.FuncInfo fi = rt.getFunc(cb.fnId);
         int capsLen = cb.caps.length;

@@ -50,6 +50,9 @@ static const char *io_error(int code, bool reading) {
 
 static bool rt_record_output(KeelRt *rt, bool is_stderr, bool is_binary,
                              const char *data, size_t len, bool newline) {
+    if (rt->exec && (rt->is_worker_shard || rt->exec->mt_active)) {
+        return keel_exec_record_output(rt->exec, is_stderr, is_binary, data, len, newline);
+    }
     /* A new invocation reuses the events array with output_count reset. */
     if (!rt->output_count) rt->output_bytes = 0;
     if (len == SIZE_MAX) return false;

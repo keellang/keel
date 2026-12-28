@@ -9,7 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif !defined(__wasi__)
+#elif !defined(_WIN32) && !defined(__wasi__)
 #include <pthread.h>
 #endif
 
@@ -1135,6 +1135,7 @@ static void test_wait_token_teardown(void) {
         };
         static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
         KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 1u; /* single-shard old_head order test */
         KeelVal v; KeelObjFailure *fail = NULL;
         bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
         CHECK(!ok && rt->has_fatal, "teardown 1a hit fatal");
@@ -1180,6 +1181,7 @@ static void test_wait_token_teardown(void) {
         };
         static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 3, fns };
         KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 1u; /* single-shard old_head order test */
         KeelVal v; KeelObjFailure *fail = NULL;
         bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
         CHECK(!ok && rt->has_fatal, "teardown 1b hit fatal");
@@ -1224,6 +1226,7 @@ static void test_wait_token_teardown(void) {
         };
         static const KeelModule mod = { KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns };
         KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 1u; /* single-shard old_head order test (captures Cell) */
         KeelVal v; KeelObjFailure *fail = NULL;
         bool ok = keel_rt_run_entry(rt, "main", &v, &fail);
         CHECK(!ok && rt->has_fatal, "teardown 1c hit fatal");
@@ -4334,6 +4337,1119 @@ static void test_gamma_phase2(void) {
     keel_rt_destroy(boot_rt);
 }
 
+/* ============================================================================
+ * Gamma Phase 3: Multi-Threaded Sharded Executor, Dedicated I/O Reactor,
+ * Two-Phase Global Quiescence, async.pool, and Engineering Concurrency Traps
+ * ============================================================================ */
+
+#if !defined(__wasi__)
+
+/* Trap 1: delayed remote producer (sleep_ms(25) + send) waking parked root (Astra #6) */
+static int32_t fn_p3_delayed_producer(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: ch */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[1] = keel_val_int(25);
+        int32_t sargs[1] = { 1 };
+        st = keel_rt_async_io_op(rt, f, 2, "sleep_ms", sargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        f->hdr.slots[3] = keel_val_int(42);
+        int32_t cargs[2] = { 0, 3 };
+        st = keel_rt_channel_op(rt, f, 2, "send", cargs, 2, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        int32_t clargs[1] = { 0 };
+        st = keel_rt_channel_op(rt, f, 2, "close", clargs, 1, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap1_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        st = keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 1);
+        if (st != KEEL_OK) return st;
+        int32_t caps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 1, 1, caps, 1);
+        keel_rt_async_spawn(rt, f, 2, 1, 0);
+        int32_t rargs[1] = { 0 };
+        st = keel_rt_channel_op(rt, f, 3, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(keel_rt_tag_eq(f, 3, "Some") == 1, "p3 trap1 recv Some(42)");
+        keel_rt_payload(rt, f, 4, 3, 0);
+        CHECK(f->hdr.slots[4].tag == KEEL_VAL_INT && f->hdr.slots[4].payload == 42,
+              "p3 trap1 delayed remote producer woke parked root with 42");
+        int32_t jargs[1] = { 2 };
+        st = keel_rt_task_op(rt, f, 5, "join", jargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        CHECK(keel_rt_tag_eq(f, 5, "Ok") == 1, "p3 trap1 producer join Ok");
+        f->hdr.result = f->hdr.slots[4];
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 2: Multi-shard ping-pong + Atomic + Mutex + interleaved cancel storm */
+static int32_t fn_p3_mutex_inc(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: guard */
+    int32_t gargs[1] = { 0 };
+    keel_rt_mutex_op(rt, f, 1, "get", gargs, 1, 0, 0);
+    f->hdr.slots[2] = keel_val_int(1);
+    keel_rt_binary(rt, f, 3, "+", 1, 2, 0, 1);
+    int32_t sargs[2] = { 0, 3 };
+    keel_rt_mutex_op(rt, f, 4, "set", sargs, 2, 0, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_ping_worker(KeelRt *rt, KeelFrame *f) {
+    /* slots 0: req_ch, 1: resp_ch, 2: atomic, 3: mutex */
+    int32_t st;
+    for (;;) {
+        switch (f->hdr.pc) {
+        case 0: {
+            int32_t rargs[1] = { 0 };
+            st = keel_rt_channel_op(rt, f, 4, "recv", rargs, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+            /* fallthrough */
+        }
+        case 1: {
+            if (keel_rt_tag_eq(f, 4, "None") == 1) {
+                f->hdr.result = keel_val_unit();
+                return KEEL_STEP_DONE;
+            }
+            keel_rt_payload(rt, f, 5, 4, 0);
+            f->hdr.slots[6] = keel_val_int(1);
+            int32_t aargs[2] = { 2, 6 };
+            keel_rt_atomic_op(rt, f, 7, "fetch_add", aargs, 2, 0);
+            keel_rt_closure_make(rt, f, 8, 1, NULL, 0); /* fn_p3_mutex_inc */
+            int32_t margs[2] = { 3, 8 };
+            st = keel_rt_mutex_op(rt, f, 7, "with_lock", margs, 2, 0, 2);
+            if (st != KEEL_OK) return st;
+            /* fallthrough */
+        }
+        case 2: {
+            int32_t sargs[2] = { 1, 5 };
+            st = keel_rt_channel_op(rt, f, 7, "send", sargs, 2, 0, 3);
+            if (st != KEEL_OK) return st;
+            /* fallthrough */
+        }
+        default:
+            f->hdr.pc = 0;
+            continue;
+        }
+    }
+}
+
+static int32_t fn_p3_cancel_victim(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: never_ch */
+    int32_t rargs[1] = { 0 };
+    int32_t st = keel_rt_channel_op(rt, f, 1, "recv", rargs, 1, 0, 1);
+    if (st != KEEL_OK) return st;
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_trap2_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=req, 1=resp, 2=atomic, 3=mutex, 4=never_ch, 5=victim_task,
+     *        6=i, 7=sum, 8=tmp, 9=tmp2, 10=list_of_workers */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 0);
+        keel_rt_channel_op(rt, f, 1, "new", NULL, 0, 0, 0);
+        f->hdr.slots[8] = keel_val_int(0);
+        int32_t aa[1] = { 8 };
+        keel_rt_atomic_op(rt, f, 2, "new", aa, 1, 0);
+        int32_t ma[1] = { 8 };
+        keel_rt_mutex_op(rt, f, 3, "new", ma, 1, 0, 0);
+        keel_rt_channel_op(rt, f, 4, "new", NULL, 0, 0, 0);
+        int32_t vcaps[1] = { 4 };
+        keel_rt_closure_make(rt, f, 8, 3, vcaps, 1); /* fn_p3_cancel_victim */
+        keel_rt_async_spawn(rt, f, 5, 8, 0);
+
+        keel_rt_collection_new(rt, f, 10, 3); /* MutList[Task] */
+        for (int w = 0; w < 6; w++) {
+            int32_t wcaps[4] = { 0, 1, 2, 3 };
+            keel_rt_closure_make(rt, f, 8, 2, wcaps, 4); /* fn_p3_ping_worker */
+            keel_rt_async_spawn(rt, f, 9, 8, 0);
+            int32_t pargs[2] = { 10, 9 };
+            keel_rt_collection_op(rt, f, 8, "push", pargs, 2, 0, 0);
+        }
+        f->hdr.slots[6] = keel_val_int(0);
+        f->hdr.slots[7] = keel_val_int(0);
+        f->hdr.pc = 1;
+        /* fallthrough */
+    }
+    case 1: {
+        while (f->hdr.slots[6].payload < 200) {
+            int64_t idx = f->hdr.slots[6].payload;
+            if (idx == 50) {
+                int32_t cargs[1] = { 5 };
+                keel_rt_task_op(rt, f, 8, "cancel", cargs, 1, 0, 0);
+            }
+            f->hdr.slots[8] = keel_val_int(idx + 1);
+            int32_t sargs[2] = { 0, 8 };
+            f->hdr.slots[6] = keel_val_int(idx + 1);
+            st = keel_rt_channel_op(rt, f, 9, "send", sargs, 2, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        int32_t clargs[1] = { 0 };
+        keel_rt_channel_op(rt, f, 8, "close", clargs, 1, 0, 0);
+        f->hdr.slots[6] = keel_val_int(0);
+        f->hdr.pc = 2;
+        /* fallthrough */
+    }
+    case 2: {
+        while (f->hdr.slots[6].payload < 200) {
+            int32_t rargs[1] = { 1 };
+            st = keel_rt_channel_op(rt, f, 8, "recv", rargs, 1, 0, 3);
+            if (st != KEEL_OK) return st;
+            /* fallthrough to case 3 */
+            CHECK(keel_rt_tag_eq(f, 8, "Some") == 1, "p3 trap2 resp Some");
+            keel_rt_payload(rt, f, 9, 8, 0);
+            f->hdr.slots[7] = keel_val_int(f->hdr.slots[7].payload + f->hdr.slots[9].payload);
+            f->hdr.slots[6] = keel_val_int(f->hdr.slots[6].payload + 1);
+        }
+        f->hdr.pc = 4;
+        goto trap2_join;
+    }
+    case 3: {
+        CHECK(keel_rt_tag_eq(f, 8, "Some") == 1, "p3 trap2 resp Some (resumed)");
+        keel_rt_payload(rt, f, 9, 8, 0);
+        f->hdr.slots[7] = keel_val_int(f->hdr.slots[7].payload + f->hdr.slots[9].payload);
+        f->hdr.slots[6] = keel_val_int(f->hdr.slots[6].payload + 1);
+        f->hdr.pc = 2;
+        return fn_p3_trap2_main(rt, f);
+    }
+    case 4:
+    trap2_join: {
+        int32_t jargs[1] = { 5 };
+        st = keel_rt_task_op(rt, f, 8, "join", jargs, 1, 0, 5);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 5: {
+        CHECK(keel_rt_tag_eq(f, 8, "Err") == 1, "p3 trap2 cancelled victim Err");
+        f->hdr.slots[6] = keel_val_int(0);
+        f->hdr.pc = 6;
+        /* fallthrough */
+    }
+    case 6: {
+        while (f->hdr.slots[6].payload < 6) {
+            keel_rt_index(rt, f, 8, 10, 6, 0);
+            f->hdr.slots[6] = keel_val_int(f->hdr.slots[6].payload + 1);
+            int32_t jargs[1] = { 8 };
+            st = keel_rt_task_op(rt, f, 9, "join", jargs, 1, 0, 6);
+            if (st != KEEL_OK) return st;
+        }
+        int32_t alargs[1] = { 2 };
+        keel_rt_atomic_op(rt, f, 8, "load", alargs, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 200, "p3 trap2 atomic count == 200");
+        CHECK(f->hdr.slots[7].payload == 20100, "p3 trap2 ping-pong sum == 20100");
+        KeelObjMutex *mx = (KeelObjMutex *)keel_val_as_obj(f->hdr.slots[3]);
+        CHECK(mx && mx->shared && mx->shared->mode == (uint8_t)KEEL_MTX_VAL_SCALAR &&
+              mx->shared->scalar_val.tag == KEEL_VAL_INT && mx->shared->scalar_val.payload == 200,
+              "p3 trap2 mutex count == 200");
+        f->hdr.result = f->hdr.slots[7];
+        return KEEL_STEP_DONE;
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 3: True multi-shard global quiescence deadlock */
+static int32_t fn_p3_deadlock_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 0, "new", NULL, 0, 0, 0);
+        keel_rt_channel_op(rt, f, 1, "new", NULL, 0, 0, 0);
+        int32_t c0[1] = { 0 };
+        keel_rt_closure_make(rt, f, 2, 1, c0, 1); /* fn_p3_cancel_victim */
+        keel_rt_async_spawn(rt, f, 3, 2, 0);
+        int32_t c1[1] = { 1 };
+        keel_rt_closure_make(rt, f, 2, 1, c1, 1);
+        keel_rt_async_spawn(rt, f, 4, 2, 0);
+        int32_t rargs[1] = { 0 };
+        st = keel_rt_channel_op(rt, f, 5, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 4: Cancel-before-materialize + remote proxy scope failure + nested KeelSharedScope */
+static int32_t fn_p3_noop_yield(KeelRt *rt, KeelFrame *f) {
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[0] = keel_val_int(7);
+        int32_t st = keel_rt_async_await(rt, f, 1, 0, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = f->hdr.slots[1];
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_grandchild_defer(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic flag */
+    f->hdr.slots[1] = keel_val_int(1);
+    int32_t aa[2] = { 0, 1 };
+    keel_rt_atomic_op(rt, f, 2, "fetch_add", aa, 2, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_grandchild_trace(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic flag, slot 1: started_ch, slot 2: block_ch */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t dcaps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 3, 6, dcaps, 1); /* fn_p3_grandchild_defer */
+        keel_rt_defer_push(rt, f, 4, 3);
+        f->hdr.slots[5] = keel_val_int(1);
+        int32_t sargs[2] = { 1, 5 };
+        st = keel_rt_channel_op(rt, f, 4, "send", sargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 2 };
+        st = keel_rt_channel_op(rt, f, 4, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_grandchild_spawner(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic flag, slot 1: gate_ch, slot 2: started_ch */
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 3, "new", NULL, 0, 0, 0); /* block_ch */
+        int32_t gcaps[3] = { 0, 2, 3 };
+        keel_rt_closure_make(rt, f, 4, 2, gcaps, 3); /* fn_p3_grandchild_trace */
+        keel_rt_async_spawn(rt, f, 5, 4, 0);
+        int32_t sargs[2] = { 1, 0 };
+        int32_t st = keel_rt_channel_op(rt, f, 4, "send", sargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_remote_boom(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: gate_ch */
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t rargs[1] = { 0 };
+        int32_t st = keel_rt_channel_op(rt, f, 1, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        keel_rt_lit_str(rt, f, 2, "remote-boom", 11);
+        return keel_rt_panic(rt, f, 2, 0);
+    }
+}
+
+static int32_t fn_p3_trap4_scope_body(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic flag, slot 1: scope (unused param) */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 2, "new", NULL, 0, 0, 0); /* gate_ch */
+        keel_rt_channel_op(rt, f, 7, "new", NULL, 0, 0, 0); /* started_ch */
+        int32_t scaps[3] = { 0, 2, 7 };
+        keel_rt_closure_make(rt, f, 3, 3, scaps, 3); /* fn_p3_grandchild_spawner */
+        keel_rt_async_spawn(rt, f, 4, 3, 0);
+        int32_t bcaps[1] = { 2 };
+        keel_rt_closure_make(rt, f, 3, 4, bcaps, 1); /* fn_p3_remote_boom */
+        keel_rt_async_spawn(rt, f, 5, 3, 0);
+        /* Wait for spawner AND grandchild to arm its defer before scope exits */
+        int32_t jargs[1] = { 4 };
+        st = keel_rt_task_op(rt, f, 6, "join", jargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 7 };
+        st = keel_rt_channel_op(rt, f, 6, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_int(123);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap4_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=list, 1=i, 2=tmp, 3=tmp2, 4=atomic, 5=scope_res, 6=err */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        /* 4a: 16 cancel-before-materialize tasks */
+        keel_rt_collection_new(rt, f, 0, 3); /* MutList[Task] */
+        for (int i = 0; i < 16; i++) {
+            keel_rt_closure_make(rt, f, 2, 1, NULL, 0); /* fn_p3_noop_yield */
+            keel_rt_async_spawn(rt, f, 3, 2, 0);
+            int32_t cargs[1] = { 3 };
+            keel_rt_task_op(rt, f, 2, "cancel", cargs, 1, 0, 0);
+            int32_t pargs[2] = { 0, 3 };
+            keel_rt_collection_op(rt, f, 2, "push", pargs, 2, 0, 0);
+        }
+        f->hdr.slots[1] = keel_val_int(0);
+        f->hdr.pc = 1;
+        /* fallthrough */
+    }
+    case 1: {
+        while (f->hdr.slots[1].payload < 16) {
+            keel_rt_index(rt, f, 2, 0, 1, 0);
+            f->hdr.slots[1] = keel_val_int(f->hdr.slots[1].payload + 1);
+            int32_t jargs[1] = { 2 };
+            st = keel_rt_task_op(rt, f, 3, "join", jargs, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        /* 4b: remote proxy failure + grandchild KeelSharedScope drain */
+        f->hdr.slots[2] = keel_val_int(0);
+        int32_t aa[1] = { 2 };
+        keel_rt_atomic_op(rt, f, 4, "new", aa, 1, 0);
+        keel_rt_recover_enter(rt, f, 2, 3, 6);
+        int32_t caps[1] = { 4 };
+        keel_rt_closure_make(rt, f, 3, 5, caps, 1); /* fn_p3_trap4_scope_body */
+        st = keel_rt_async_scope(rt, f, 5, 3, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2:
+        CHECK(false, "p3 trap4 scope must propagate remote-boom");
+        return KEEL_STEP_DONE;
+    case 3: {
+        keel_rt_field_get(rt, f, 2, 6, "primary", 0);
+        KeelObjString *prim = (KeelObjString *)keel_val_as_obj(f->hdr.slots[2]);
+        CHECK(prim && strcmp(prim->data, "remote-boom") == 0,
+              "p3 trap4 async.scope propagated remote proxy failure 'remote-boom'");
+        int32_t la[1] = { 4 };
+        keel_rt_atomic_op(rt, f, 3, "load", la, 1, 0);
+        CHECK(f->hdr.slots[3].payload == 1,
+              "p3 trap4 grandchild spawned into shared scope ran and drained");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 5: Reactor paged slot boundary (>270 sockets) + concurrent close-vs-read race + stale handle */
+static int32_t fn_p3_reader_task(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: stream handle, slot 1: atomic done */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[2] = keel_val_int(64);
+        int32_t rargs[2] = { 0, 2 };
+        st = keel_rt_async_io_op(rt, f, 3, "tcp_read", rargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default: {
+        f->hdr.slots[4] = keel_val_int(1);
+        int32_t aa[2] = { 1, 4 };
+        keel_rt_atomic_op(rt, f, 5, "fetch_add", aa, 2, 0);
+        f->hdr.result = f->hdr.slots[3];
+        return KEEL_STEP_DONE;
+    }
+    }
+}
+
+static int32_t fn_p3_closer_task(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: stream handle */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[1] = keel_val_int(15);
+        int32_t sargs[1] = { 1 };
+        st = keel_rt_async_io_op(rt, f, 2, "sleep_ms", sargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default: {
+        int32_t cargs[1] = { 0 };
+        keel_rt_io_op(rt, f, 2, "net_close", cargs, 1, 0);
+        f->hdr.result = f->hdr.slots[2];
+        return KEEL_STEP_DONE;
+    }
+    }
+}
+
+static int32_t fn_p3_trap5_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=list_of_handles, 1=host, 2=port0, 3=tmp, 4=tmp2, 5=listener,
+     *        6=client, 7=server, 8=atomic, 9=t_read, 10=t_close, 11=old_h */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        /* 5a: Open 270 TCP listeners across the 256-slot page boundary */
+        keel_rt_collection_new(rt, f, 0, 10); /* MutList[Int] */
+        keel_rt_lit_str(rt, f, 1, "127.0.0.1", 9);
+        f->hdr.slots[2] = keel_val_int(0);
+        for (int i = 0; i < 270; i++) {
+            int32_t largs[2] = { 1, 2 };
+            st = keel_rt_async_io_op(rt, f, 3, "tcp_listen", largs, 2, 0, 0);
+            CHECK(st == KEEL_OK && keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 tcp_listen page boundary");
+            keel_rt_payload(rt, f, 4, 3, 0);
+            if (i == 0 || i == 269) {
+                int32_t aargs[1] = { 4 };
+                keel_rt_io_op(rt, f, 3, "net_local_addr", aargs, 1, 0);
+                CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 net_local_addr on page 0 & page 1");
+            }
+            int32_t pargs[2] = { 0, 4 };
+            keel_rt_collection_op(rt, f, 3, "push", pargs, 2, 0, 0);
+        }
+        /* Close all 270 listeners */
+        for (int i = 0; i < 270; i++) {
+            f->hdr.slots[3] = keel_val_int(i);
+            keel_rt_index(rt, f, 4, 0, 3, 0);
+            int32_t cargs[1] = { 4 };
+            keel_rt_io_op(rt, f, 3, "net_close", cargs, 1, 0);
+            CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 close paged listener");
+        }
+        /* 5b: Concurrent tcp_read vs net_close across shards + stale handle rejection */
+        int32_t largs[2] = { 1, 2 };
+        keel_rt_async_io_op(rt, f, 3, "tcp_listen", largs, 2, 0, 0);
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 race listener Ok");
+        keel_rt_payload(rt, f, 5, 3, 0); /* listener handle */
+        int32_t laargs[1] = { 5 };
+        keel_rt_io_op(rt, f, 3, "net_local_addr", laargs, 1, 0);
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 race listener addr Ok");
+        keel_rt_payload(rt, f, 4, 3, 0); /* (ip, port) */
+        keel_rt_tuple_get(rt, f, 2, 4, 1); /* port */
+        int32_t cnargs[2] = { 1, 2 };
+        st = keel_rt_async_io_op(rt, f, 3, "tcp_connect", cnargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 tcp_connect Ok");
+        keel_rt_payload(rt, f, 6, 3, 0); /* client handle */
+        int32_t acargs[1] = { 5 };
+        st = keel_rt_async_io_op(rt, f, 3, "tcp_accept", acargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 tcp_accept Ok");
+        keel_rt_payload(rt, f, 4, 3, 0); /* (stream_handle, peer_ip, peer_port) */
+        keel_rt_tuple_get(rt, f, 7, 4, 0); /* server stream handle */
+        f->hdr.slots[11] = f->hdr.slots[7]; /* remember old server handle */
+        f->hdr.slots[3] = keel_val_int(0);
+        int32_t aa[1] = { 3 };
+        keel_rt_atomic_op(rt, f, 8, "new", aa, 1, 0);
+        int32_t rcaps[2] = { 7, 8 };
+        keel_rt_closure_make(rt, f, 3, 1, rcaps, 2); /* fn_p3_reader_task */
+        keel_rt_async_spawn(rt, f, 9, 3, 0);
+        int32_t ccaps[1] = { 7 };
+        keel_rt_closure_make(rt, f, 3, 2, ccaps, 1); /* fn_p3_closer_task */
+        keel_rt_async_spawn(rt, f, 10, 3, 0);
+        int32_t j0[1] = { 9 };
+        st = keel_rt_task_op(rt, f, 3, "join", j0, 1, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 reader task finished without hang");
+        int32_t j1[1] = { 10 };
+        st = keel_rt_task_op(rt, f, 3, "join", j1, 1, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 4: {
+        /* Open a fresh listener (reuses closed slot with bumped generation) and verify old handle rejected */
+        f->hdr.slots[2] = keel_val_int(0);
+        int32_t largs[2] = { 1, 2 };
+        keel_rt_async_io_op(rt, f, 3, "tcp_listen", largs, 2, 0, 0);
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 reused slot listener Ok");
+        keel_rt_payload(rt, f, 4, 3, 0); /* fresh handle */
+        int32_t stale_args[1] = { 11 };
+        keel_rt_io_op(rt, f, 3, "net_close", stale_args, 1, 0);
+        CHECK(keel_rt_tag_eq(f, 3, "Err") == 1, "p3 trap5 stale handle rejected by generation tag");
+        /* Astra L1: zero-length tcp_write on closed/stale handle must return Err, not Ok(0). */
+        keel_rt_lit_bytes(rt, f, 2, (const uint8_t *)"", 0);
+        int32_t zw_args[2] = { 11, 2 };
+        st = keel_rt_async_io_op(rt, f, 3, "tcp_write", zw_args, 2, 0, 0);
+        CHECK(st == KEEL_OK && keel_rt_tag_eq(f, 3, "Err") == 1,
+              "p3 trap5 zero-length tcp_write on closed handle rejected (L1)");
+        int32_t fresh_addr[1] = { 4 };
+        keel_rt_io_op(rt, f, 3, "net_local_addr", fresh_addr, 1, 0);
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap5 fresh listener unaffected by stale close");
+        /* Cleanup remaining handles */
+        int32_t cl0[1] = { 4 };
+        keel_rt_io_op(rt, f, 3, "net_close", cl0, 1, 0);
+        int32_t cl1[1] = { 6 };
+        keel_rt_io_op(rt, f, 3, "net_close", cl1, 1, 0);
+        int32_t cl2[1] = { 5 };
+        keel_rt_io_op(rt, f, 3, "net_close", cl2, 1, 0);
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 6: async.pool Option B (validation, nested pools, outer shared handles, concurrent par.map) */
+static int32_t fn_p3_pool_bad_body(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic, slot 1: scope */
+    f->hdr.slots[2] = keel_val_int(1);
+    int32_t aa[2] = { 0, 2 };
+    keel_rt_atomic_op(rt, f, 3, "fetch_add", aa, 2, 0);
+    f->hdr.result = keel_val_int(999);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_par_double(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: x */
+    (void)rt;
+    f->hdr.slots[1] = keel_val_int(f->hdr.slots[0].payload * 2);
+    f->hdr.result = f->hdr.slots[1];
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_pool_worker_par(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic, slot 1: ch */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[2] = keel_val_int(1);
+        f->hdr.slots[3] = keel_val_int(2);
+        f->hdr.slots[4] = keel_val_int(3);
+        int32_t lslots[3] = { 2, 3, 4 };
+        keel_rt_list_make_typed(rt, f, 5, 8, lslots, 3); /* List[Int] */
+        keel_rt_closure_make(rt, f, 6, 2, NULL, 0); /* fn_p3_par_double */
+        st = keel_rt_par_map(rt, f, 7, 5, 6, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        KeelObjList *out = (KeelObjList *)keel_val_as_obj(f->hdr.slots[7]);
+        int64_t sum = 0;
+        if (out) {
+            for (size_t i = 0; i < out->len; i++) sum += keel_list_get(out, i).payload;
+        }
+        f->hdr.slots[2] = keel_val_int(sum);
+        int32_t aa[2] = { 0, 2 };
+        keel_rt_atomic_op(rt, f, 3, "fetch_add", aa, 2, 0);
+        int32_t sargs[2] = { 1, 2 };
+        st = keel_rt_channel_op(rt, f, 3, "send", sargs, 2, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = f->hdr.slots[2];
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_inner_pool_body(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic, slot 1: ch, slot 2: scope */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        int32_t caps[2] = { 0, 1 };
+        keel_rt_closure_make(rt, f, 3, 3, caps, 2); /* fn_p3_pool_worker_par */
+        keel_rt_async_spawn(rt, f, 4, 3, 0);
+        keel_rt_closure_make(rt, f, 3, 3, caps, 2);
+        keel_rt_async_spawn(rt, f, 5, 3, 0);
+        int32_t j0[1] = { 4 };
+        st = keel_rt_task_op(rt, f, 6, "join", j0, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t j1[1] = { 5 };
+        st = keel_rt_task_op(rt, f, 6, "join", j1, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_int(24);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_plain_inner_scope(KeelRt *rt, KeelFrame *f) {
+    (void)rt;
+    f->hdr.result = keel_val_int(7);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_pool1_child(KeelRt *rt, KeelFrame *f) {
+    /* Verify async.pool(1) child runs on owner shard (shard_id == 0) */
+    f->hdr.result = keel_val_int((int64_t)rt->shard_id);
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_pool1_body(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_closure_make(rt, f, 1, 7, NULL, 0); /* fn_p3_pool1_child */
+        keel_rt_async_spawn(rt, f, 2, 1, 0);
+        int32_t jargs[1] = { 2 };
+        st = keel_rt_task_op(rt, f, 3, "join", jargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        CHECK(keel_rt_tag_eq(f, 3, "Ok") == 1, "p3 trap6 pool(1) child join Ok");
+        keel_rt_payload(rt, f, 4, 3, 0);
+        CHECK(f->hdr.slots[4].payload == 0, "p3 trap6 pool(1) stays on owner shard (Astra #5)");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_outer_pool_body(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: atomic, slot 1: ch, slot 2: scope */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        /* Astra #4: plain async.scope inside async.pool must preserve outer active_pool. */
+        keel_rt_closure_make(rt, f, 8, 6, NULL, 0); /* fn_p3_plain_inner_scope */
+        st = keel_rt_async_scope(rt, f, 9, 8, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        CHECK(f->hdr.slots[9].payload == 7, "p3 trap6 plain inner async.scope returned 7");
+        CHECK(rt->current_task->active_pool != NULL && rt->current_task->active_pool->shard_count >= 2u,
+              "p3 trap6 exiting plain async.scope preserved enclosing async.pool (Astra #4)");
+        int32_t caps[2] = { 0, 1 };
+        keel_rt_closure_make(rt, f, 3, 3, caps, 2); /* fn_p3_pool_worker_par */
+        keel_rt_async_spawn(rt, f, 4, 3, 0);
+        /* Nested async.pool(2, ...) inside async.pool(4, ...) */
+        f->hdr.slots[5] = keel_val_int(2);
+        keel_rt_closure_make(rt, f, 6, 4, caps, 2); /* fn_p3_inner_pool_body */
+        st = keel_sched_async_pool(rt, f, 7, 5, 6, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        CHECK(f->hdr.slots[7].payload == 24, "p3 trap6 nested inner pool returned 24");
+        /* Nested async.pool(1, ...) must stay on owner shard (Astra #5). */
+        f->hdr.slots[5] = keel_val_int(1);
+        keel_rt_closure_make(rt, f, 6, 8, NULL, 0); /* fn_p3_pool1_body */
+        st = keel_sched_async_pool(rt, f, 9, 5, 6, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3: {
+        CHECK(f->hdr.slots[9].payload == 1, "p3 trap6 nested pool(1) returned 1");
+        int32_t j0[1] = { 4 };
+        st = keel_rt_task_op(rt, f, 8, "join", j0, 1, 0, 4);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_int(36);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap6_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=atomic_bad, 1=atomic_sum, 2=ch, 3=threads, 4=cb, 5=res, 6=err */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[5] = keel_val_int(0);
+        int32_t a0[1] = { 5 };
+        keel_rt_atomic_op(rt, f, 0, "new", a0, 1, 0);
+        keel_rt_atomic_op(rt, f, 1, "new", a0, 1, 0);
+        keel_rt_channel_op(rt, f, 2, "new", NULL, 0, 0, 0);
+        /* 6a: threads = 0 panics before body runs */
+        keel_rt_recover_enter(rt, f, 5, 2, 6);
+        f->hdr.slots[3] = keel_val_int(0);
+        int32_t bcaps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 4, 1, bcaps, 1); /* fn_p3_pool_bad_body */
+        st = keel_sched_async_pool(rt, f, 5, 3, 4, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        CHECK(false, "p3 trap6 threads=0 must panic");
+        return KEEL_STEP_DONE;
+    case 2: {
+        keel_rt_field_get(rt, f, 5, 6, "primary", 0);
+        KeelObjString *prim = (KeelObjString *)keel_val_as_obj(f->hdr.slots[5]);
+        CHECK(prim && strcmp(prim->data, "async.pool requires threads >= 1") == 0,
+              "p3 trap6 threads=0 panic message exact");
+        /* 6b: threads = -3 panics before body runs */
+        keel_rt_recover_enter(rt, f, 5, 4, 6);
+        f->hdr.slots[3] = keel_val_int(-3);
+        int32_t bcaps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 4, 1, bcaps, 1);
+        st = keel_sched_async_pool(rt, f, 5, 3, 4, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 3:
+        CHECK(false, "p3 trap6 threads=-3 must panic");
+        return KEEL_STEP_DONE;
+    case 4: {
+        int32_t la[1] = { 0 };
+        keel_rt_atomic_op(rt, f, 5, "load", la, 1, 0);
+        CHECK(f->hdr.slots[5].payload == 0, "p3 trap6 invalid threads did not invoke body");
+        /* 6c: outer async.pool(4) + nested async.pool(2) + concurrent par.map */
+        f->hdr.slots[3] = keel_val_int(4);
+        int32_t ocaps[2] = { 1, 2 };
+        keel_rt_closure_make(rt, f, 4, 5, ocaps, 2); /* fn_p3_outer_pool_body */
+        st = keel_sched_async_pool(rt, f, 5, 3, 4, 0, 5);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default: {
+        CHECK(f->hdr.slots[5].payload == 36, "p3 trap6 outer pool returned 36");
+        int32_t la[1] = { 1 };
+        keel_rt_atomic_op(rt, f, 5, "load", la, 1, 0);
+        CHECK(f->hdr.slots[5].payload == 36, "p3 trap6 3 concurrent par.map tasks summed to 36");
+        f->hdr.result = f->hdr.slots[5];
+        return KEEL_STEP_DONE;
+    }
+    }
+}
+
+/* Trap 7a: Cross-shard trace + capture_output merge */
+static int32_t fn_p3_log_worker(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: msg str */
+    keel_rt_trace(rt, f, 1, 0);
+    int32_t pargs[1] = { 0 };
+    keel_rt_io_op(rt, f, 1, "println", pargs, 1, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_trap7_logs_main(KeelRt *rt, KeelFrame *f) {
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_collection_new(rt, f, 0, 3);
+        const char *msgs[4] = { "shard-log-0", "shard-log-1", "shard-log-2", "shard-log-3" };
+        for (int i = 0; i < 4; i++) {
+            keel_rt_lit_str(rt, f, 1, msgs[i], (int32_t)strlen(msgs[i]));
+            int32_t caps[1] = { 1 };
+            keel_rt_closure_make(rt, f, 2, 1, caps, 1); /* fn_p3_log_worker */
+            keel_rt_async_spawn(rt, f, 3, 2, 0);
+            int32_t pargs[2] = { 0, 3 };
+            keel_rt_collection_op(rt, f, 2, "push", pargs, 2, 0, 0);
+        }
+        f->hdr.slots[4] = keel_val_int(0);
+        f->hdr.pc = 1;
+        /* fallthrough */
+    }
+    case 1: {
+        while (f->hdr.slots[4].payload < 4) {
+            keel_rt_index(rt, f, 2, 0, 4, 0);
+            f->hdr.slots[4] = keel_val_int(f->hdr.slots[4].payload + 1);
+            int32_t jargs[1] = { 2 };
+            st = keel_rt_task_op(rt, f, 3, "join", jargs, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+        }
+        f->hdr.result = keel_val_int(4);
+        return KEEL_STEP_DONE;
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
+/* Trap 7b: Astra #11 shared-handle cycle memory budget fail-closed panic */
+static int32_t fn_p3_mutex_set_peer(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: peer_mutex (captured), slot 1: guard */
+    int32_t sargs[2] = { 1, 0 };
+    keel_rt_mutex_op(rt, f, 2, "set", sargs, 2, 0, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_trap7_budget_main(KeelRt *rt, KeelFrame *f) {
+    /* Repeatedly build Mutex <-> Mutex cycles until shared_max_bytes trips */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0:
+        f->hdr.slots[0] = keel_val_int(0);
+        f->hdr.pc = 1;
+        /* fallthrough */
+    case 1:
+        while (f->hdr.slots[0].payload < 128) {
+            f->hdr.slots[1] = keel_val_int(0);
+            int32_t ma[1] = { 1 };
+            st = keel_rt_mutex_op(rt, f, 2, "new", ma, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+            st = keel_rt_mutex_op(rt, f, 3, "new", ma, 1, 0, 1);
+            if (st != KEEL_OK) return st;
+            int32_t c0[1] = { 3 };
+            keel_rt_closure_make(rt, f, 4, 1, c0, 1); /* fn_p3_mutex_set_peer */
+            int32_t w0[2] = { 2, 4 };
+            st = keel_rt_mutex_op(rt, f, 5, "with_lock", w0, 2, 0, 2);
+            if (st != KEEL_OK) return st;
+            /* fallthrough to case 2 */
+            goto p3_b2;
+        }
+        f->hdr.result = keel_val_int(0);
+        return KEEL_STEP_DONE;
+    case 2:
+    p3_b2: {
+        int32_t c1[1] = { 2 };
+        keel_rt_closure_make(rt, f, 4, 1, c1, 1);
+        int32_t w1[2] = { 3, 4 };
+        f->hdr.slots[0] = keel_val_int(f->hdr.slots[0].payload + 1);
+        st = keel_rt_mutex_op(rt, f, 5, "with_lock", w1, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        f->hdr.pc = 1;
+        return fn_p3_trap7_budget_main(rt, f);
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
+#endif /* !__wasi__ */
+
+static void test_gamma_phase3(void) {
+#if !defined(__wasi__)
+    static const int32_t p0[1] = { 0 };
+    static const int32_t p01[2] = { 0, 1 };
+    static const int32_t p012[3] = { 0, 1, 2 };
+    static const int32_t p0123[4] = { 0, 1, 2, 3 };
+
+    /* Trap 1: Delayed remote producer waking parked root (Astra #6) */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",     fn_p3_trap1_main,       0, NULL, 8, 0 },
+            { "producer", fn_p3_delayed_producer, 1, p0,   6, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 42,
+              "p3 trap1 completed with 42 and zero false deadlock");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 2: Multi-shard ping-pong + Atomic + Mutex + interleaved cancel storm */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",       fn_p3_trap2_main,    0, NULL,  12, 0 },
+            { "mutex_inc",  fn_p3_mutex_inc,     1, p0,    6,  0 },
+            { "worker",     fn_p3_ping_worker,   4, p0123, 10, 0 },
+            { "victim",     fn_p3_cancel_victim, 1, p0,    4,  0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 4, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 20100,
+              "p3 trap2 multi-shard ping-pong storm passed");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 3: True multi-shard global quiescence deadlock */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",   fn_p3_deadlock_main, 0, NULL, 8, 0 },
+            { "victim", fn_p3_cancel_victim, 1, p0,   4, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(!ok && fail != NULL && fail->primary != NULL &&
+              strcmp(fail->primary->data, "async deadlock: no runnable tasks") == 0,
+              "p3 trap3 true multi-shard deadlock detected cleanly via two-phase quiescence");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 4: Cancel-before-materialize + remote proxy scope failure + grandchild shared scope */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",       fn_p3_trap4_main,         0, NULL, 8, 0 },
+            { "noop",       fn_p3_noop_yield,         0, NULL, 4, 0 },
+            { "grandchild", fn_p3_grandchild_trace,   3, p012, 8, 0 },
+            { "spawner",    fn_p3_grandchild_spawner, 3, p012, 8, 0 },
+            { "boom",       fn_p3_remote_boom,        1, p0,   4, 0 },
+            { "scope_body", fn_p3_trap4_scope_body,   2, p01,  9, 0 },
+            { "gc_defer",   fn_p3_grandchild_defer,   1, p0,   4, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 7, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 1,
+              "p3 trap4 cancel-before-materialize + remote scope failure + grandchild passed");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 5: Reactor paged slots (>270) + concurrent close-vs-read + stale handle + reset_call_state */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",   fn_p3_trap5_main,  0, NULL, 12, 0 },
+            { "reader", fn_p3_reader_task, 2, p01,  6,  0 },
+            { "closer", fn_p3_closer_task, 1, p0,   4,  0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 3, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        if (!ok) {
+            fprintf(stderr, "p3 trap5 panic: %s\n", (fail && fail->primary) ? fail->primary->data : "null");
+        }
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 1,
+              "p3 trap5 paged reactor + close-vs-read race + stale generation tag passed");
+        uint64_t prev_gen = rt->call_gen;
+        keel_sched_reset_call_state(rt);
+        CHECK(rt->call_gen == prev_gen + 1u, "p3 trap5 reset_call_state bumps call_gen");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 6: async.pool validation, nested pools, outer shared handles, concurrent par.map */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",        fn_p3_trap6_main,        0, NULL, 8,  0 },
+            { "bad_body",    fn_p3_pool_bad_body,     2, p01,  6,  0 },
+            { "par_double",  fn_p3_par_double,        1, p0,   4,  0 },
+            { "worker_par",  fn_p3_pool_worker_par,   2, p01,  10, 0 },
+            { "inner_pool",  fn_p3_inner_pool_body,   3, p012, 8,  0 },
+            { "outer_pool",  fn_p3_outer_pool_body,   3, p012, 10, 0 },
+            { "plain_scope", fn_p3_plain_inner_scope, 0, NULL, 2,  0 },
+            { "pool1_child", fn_p3_pool1_child,       0, NULL, 2,  0 },
+            { "pool1_body",  fn_p3_pool1_body,        1, p0,   6,  0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 9, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 2u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 36,
+              "p3 trap6 async.pool validation + nesting + concurrent par.map passed");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 7a: Cross-shard trace + capture_output merge */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",       fn_p3_trap7_logs_main, 0, NULL, 6, 0 },
+            { "log_worker", fn_p3_log_worker,      1, p0,   4, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 4u;
+        rt->capture_output = 1;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        keel_exec_flush_logs_to_root(rt);
+        CHECK(ok && fail == NULL && rt->trace_count == 4,
+              "p3 trap7a merged 4 cross-shard trace entries");
+        CHECK(rt->output_count == 4, "p3 trap7a merged 4 cross-shard captured output events");
+        int seen_mask = 0;
+        for (size_t i = 0; i < rt->output_count; i++) {
+            const char *d = rt->outputs[i].data;
+            size_t n = rt->outputs[i].len;
+            if (d && n >= 11u) {
+                if (memcmp(d, "shard-log-0", 11u) == 0) seen_mask |= 1;
+                if (memcmp(d, "shard-log-1", 11u) == 0) seen_mask |= 2;
+                if (memcmp(d, "shard-log-2", 11u) == 0) seen_mask |= 4;
+                if (memcmp(d, "shard-log-3", 11u) == 0) seen_mask |= 8;
+            }
+        }
+        CHECK(seen_mask == 15, "p3 trap7a merged all 4 cross-shard captured stdout lines");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 7b: Astra #11 shared-handle cycle memory budget fail-closed panic + clean teardown */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",     fn_p3_trap7_budget_main, 0, NULL, 8, 0 },
+            { "set_peer", fn_p3_mutex_set_peer,    2, p01,  4, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 2, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 2u;
+        rt->exec->shared_max_bytes = 2048u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(!ok && fail != NULL && fail->primary != NULL &&
+              strstr(fail->primary->data, "memory budget exceeded") != NULL,
+              "p3 trap7b shared-handle cycle budget tripped fail-closed panic");
+        CHECK(keel_atomic_load_u64(&rt->exec->shared_live_count) > 0u &&
+              keel_atomic_load_u64(&rt->exec->shared_est_bytes) > 0u,
+              "p3 trap7b accounting tracked live cycle bytes prior to teardown");
+        keel_rt_destroy(rt);
+    }
+#endif
+}
+
 int main(int argc, char **argv) {
     /* If invoked with --cli-test, exercise keel_rt_main directly with remaining flags */
     if (argc >= 2 && strcmp(argv[1], "--cli-test") == 0) {
@@ -4370,6 +5486,7 @@ int main(int argc, char **argv) {
     test_w10_arena_policy_and_scoped_closures();
     test_concurrency_bugfixes();
     test_gamma_phase2();
+    test_gamma_phase3();
 
     printf("test_gc_smoke: %" PRIu32 " checks passed\n", keel_atomic_load_u32(&g_checks));
     return 0;
