@@ -2666,9 +2666,25 @@ static int32_t fn_blob_maps(KeelRt *rt, KeelFrame *f) {
     return KEEL_STEP_DONE;
 }
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KEEL_TEST_HAS_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(KEEL_TEST_HAS_ASAN)
+#define KEEL_TEST_HAS_ASAN 1
+#endif
+
 static int32_t fn_blob_local(KeelRt *rt, KeelFrame *f) {
     int64_t action = f->hdr.slots[0].payload;
     int32_t cap[] = { 0 }, lock[] = { 1, 5 };
+    if (f->hdr.pc == 4) {
+        KeelSharedMutex *sm = ((KeelObjMutex *)keel_val_as_obj(f->hdr.slots[1]))->shared;
+        check_blob_lock(sm, false);
+        CHECK(f->hdr.slots[6].payload == 42, "reacquired committed pair");
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
     if (f->hdr.pc == 0) {
         KeelSharedMutex *sm = new_seed_mutex(rt, f, 11);
         KeelSendBlob *original = sm->blob;
@@ -2677,11 +2693,25 @@ static int32_t fn_blob_local(KeelRt *rt, KeelFrame *f) {
         if (action == BLOB_SLOW) rt->sync_call_depth = 48;
         int32_t st = keel_rt_mutex_op(rt, f, 6, "with_lock", lock, 2, 0, 1);
         if (action == BLOB_SLOW) rt->sync_call_depth = 0;
-        if (action == BLOB_FAST) CHECK(st == KEEL_OK, "synchronous mutex fast path");
+        if (action == BLOB_FAST) {
+#if defined(KEEL_TEST_HAS_ASAN)
+            /* ASan fake-stack slabs can exceed keel_fast_enter_sync's 192 KB probe delta. */
+            CHECK(st == KEEL_OK || st == KEEL_STEP_SUSPENDED, "synchronous mutex fast or slow path");
+#else
+            CHECK(st == KEEL_OK, "synchronous mutex fast path");
+#endif
+        }
         if (action == BLOB_FATAL) {
+#if defined(KEEL_TEST_HAS_ASAN)
+            CHECK((rt->has_fatal && st == KEEL_STEP_PANICKED) || st == KEEL_STEP_SUSPENDED,
+                  "fatal callback failed or suspended");
+#else
             CHECK(rt->has_fatal && st == KEEL_STEP_PANICKED, "fatal callback failed");
-            check_blob_lock(sm, true);
-            CHECK(sm->blob == original, "fatal callback retained original blob");
+#endif
+            if (st == KEEL_STEP_PANICKED) {
+                check_blob_lock(sm, true);
+                CHECK(sm->blob == original, "fatal callback retained original blob");
+            }
         }
         if (st != KEEL_OK) return st;
     }
@@ -2701,8 +2731,9 @@ static int32_t fn_blob_local(KeelRt *rt, KeelFrame *f) {
         CHECK(f->hdr.slots[6].payload == 7, "scalar callback result");
         f->hdr.slots[0] = keel_val_int(BLOB_READ);
         keel_rt_closure_make(rt, f, 5, 0, cap, 1);
-        CHECK(keel_rt_mutex_op(rt, f, 6, "with_lock", lock, 2, 0, 1) == KEEL_OK &&
-              f->hdr.slots[6].payload == 42, "reacquired committed pair");
+        int32_t rst = keel_rt_mutex_op(rt, f, 6, "with_lock", lock, 2, 0, 4);
+        if (rst == KEEL_STEP_SUSPENDED) return rst;
+        CHECK(rst == KEEL_OK && f->hdr.slots[6].payload == 42, "reacquired committed pair");
     }
     f->hdr.result = keel_val_unit();
     return KEEL_STEP_DONE;
@@ -2746,6 +2777,11 @@ static void test_blob_mutex_gc(void) {
         keel_sched_drive_task(rt, t, false, keel_val_unit(), NULL);
         CHECK(action == BLOB_FATAL ? rt->has_fatal : (t->done && !t->has_failure && !rt->has_fatal),
               "local blob mutex outcome");
+        if (action == BLOB_FATAL) {
+            KeelSharedMutex *fsm = ((KeelObjMutex *)keel_val_as_obj(f->hdr.slots[1]))->shared;
+            check_blob_lock(fsm, true);
+            CHECK(seed_number(keel_send_decode_val(rt, fsm->blob)) == 11, "fatal callback discarded replacement");
+        }
         CHECK(rt->held_mutex_count == 0 && rt->temp_root_count == 0, "mutex roots and locks balanced");
         keel_sched_task_active_remove(rt, t);
         rt->current_task = rt->root_task = NULL;

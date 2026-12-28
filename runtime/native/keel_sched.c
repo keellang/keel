@@ -4374,6 +4374,19 @@ bool keel_sched_cont_on_panic(KeelRt *rt, KeelObjTask *task, KeelFrame *f, size_
  * Task Driver & Cooperative Scheduler Loop
  * ============================================================================ */
 
+static void task_unlock_fatal_mutexes(KeelRt *rt, KeelObjTask *task) {
+    if (!rt || !task) return;
+    for (KeelFrame *uf = task->top_frame; uf != NULL; uf = uf->parent) {
+        if (uf->kind != KEEL_FRAME_CONT_MUTEX_LOCK || uf->hdr.slot_count < 3) continue;
+        KeelObjMutex *m = (KeelObjMutex *)keel_val_as_obj(uf->hdr.slots[0]);
+        KeelObjGuard *g = (KeelObjGuard *)keel_val_as_obj(uf->hdr.slots[2]);
+        if (m && m->hdr.kind == KEEL_OBJ_MUTEX && m->shared &&
+            keel_atomic_load_ptr(&m->shared->owner_rt) == (uintptr_t)rt) {
+            mutex_unlock_rt(rt, m, g, true);
+        }
+    }
+}
+
 void keel_sched_drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
                            KeelVal resume_val, KeelObjFailure *interrupt_err) {
     volatile uint8_t stack_anchor = 0;
@@ -4522,6 +4535,8 @@ void keel_sched_drive_task(KeelRt *rt, KeelObjTask *task, bool has_resume,
         if (esc) {
             task_finish(rt, task, true, keel_val_unit(), esc);
         }
+    } else {
+        task_unlock_fatal_mutexes(rt, task);
     }
 
     rt->current_task = NULL;
