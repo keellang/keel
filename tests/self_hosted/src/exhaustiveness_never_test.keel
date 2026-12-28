@@ -1,0 +1,3300 @@
+import package keel_compiler module support.diag
+import package keel_compiler module ir.ir
+import package keel_compiler module ir.ir_opt
+import package keel_compiler module ir.ir_source
+import package keel_compiler module ir.ir_validate as iv
+import package keel_compiler module eval.ir_eval
+import package keel_compiler module eval.eval_value as ev
+
+fn expect_eval(name: String, src: String, expected: String) -> Result[Unit, String] / {IO, Mut, Async} {
+  let verified = match ir_source.lower(name, src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("${name} lower/validate failed: ${e}")
+  }
+  let res = await ir_eval.eval_program(verified)
+  match res.result {
+    .Ok(v) => {
+      let got = match v { .VString(s) => s, _ => ev.show_value(v) }
+      if got != expected { return .Err("${name} mismatch: expected ${expected}, got ${got}") }
+      .Ok(unit)
+    },
+    .Err(f) => .Err("${name} eval panicked: ${f.primary}")
+  }
+}
+
+fn expect_check_ok(name: String, src: String) -> Result[Unit, String] / Mut {
+  match ir_source.check(name, src) {
+    .Ok(_) => .Ok(unit),
+    .Err(d) => .Err("${name} check failed (${d.code}): ${d.message}")
+  }
+}
+
+fn expect_check_err(name: String, src: String, code: String) -> Result[Unit, String] / Mut {
+  match ir_source.check(name, src) {
+    .Ok(_) => .Err("${name} unexpectedly passed check (expected ${code})"),
+    .Err(d) => {
+      if d.code != code { return .Err("${name} expected ${code}, got ${d.code}: ${d.message}") }
+      .Ok(unit)
+    }
+  }
+}
+
+pub fn test_nested_uninhabited_match_and_let() -> Result[Unit, String] / {IO, Mut, Async} {
+  let ok_src =
+    "enum Void {}\n"
+    .concat("record DeadRec(x: Never)\n")
+    .concat("enum AllDead { D1(n: Never), D2(r: DeadRec) }\n")
+    .concat("enum Choice { Live(v: Int), Dead(n: Never) }\n")
+    .concat("enum Multi { A(v: Int), B(v: Int), C(n: Never) }\n")
+    .concat("enum Incompat { Good(v: Int), Bad(s: String, n: Never) }\n")
+    .concat("record Wrap(c: Choice, flag: Bool)\n")
+    .concat("fn unwrap_res(r: Result[Int, Never]) -> Int / {} = match r { .Ok(v) => v }\n")
+    .concat("fn unwrap_opt(o: Option[Never]) -> Int / {} = match o { .None => 7 }\n")
+    .concat("fn unwrap_choice(c: Choice) -> Int / {} = match c { .Live(v) => v }\n")
+    .concat("fn unwrap_multi(m: Multi) -> Int / {} = match m { .A(v) => v, .B(v) => v + 10 }\n")
+    .concat("fn unwrap_nested(p: (Result[Int, Never], Bool)) -> Int / {} = match p { (.Ok(v), true) => v, (.Ok(v), false) => v + 1 }\n")
+    .concat("fn unwrap_wrap(w: Wrap) -> Int / {} = match w { Wrap(.Live(v), true) => v, Wrap(.Live(v), false) => v + 2 }\n")
+    .concat("fn empty_dead_rec(r: DeadRec) -> Int / {} = match r {}\n")
+    .concat("fn empty_res_never(r: Result[Never, Never]) -> Int / {} = match r {}\n")
+    .concat("fn empty_all_dead(a: AllDead) -> Int / {} = match a {}\n")
+    .concat("fn empty_void(v: Void) -> Int / {} = match v {}\n")
+    .concat("fn let_vacuous(p: (Bool, Never)) -> Unit / {} { let (true, _) = p }\n")
+    .concat("fn let_incompat(p: (Incompat, Int)) -> Int / {} { let (.Good(x), y) = p; x + y }\n")
+    .concat("fn impossible_arm_ok(r: Result[Int, Never]) -> Int / {} = match r { .Err(_) => 99, .Ok(v) => v }\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let r: Result[Int, Never] = .Ok(10)\n")
+    .concat("  let o: Option[Never] = .None\n")
+    .concat("  let a = unwrap_res(r) + unwrap_opt(o) + unwrap_choice(.Live(3))\n")
+    .concat("  let b = unwrap_multi(.B(5)) + unwrap_nested((r, false)) + unwrap_wrap(Wrap(.Live(4), false))\n")
+    .concat("  let c = let_incompat((.Good(2), 6)) + impossible_arm_ok(r)\n")
+    .concat("  a + b + c\n")
+    .concat("}\n")
+  await expect_eval("nested_uninhabited_ok.keel", ok_src, "70")?
+
+  // Impossible arm (.C) must NOT substitute for missing live arm (.B).
+  expect_check_err("multi_missing_live.keel",
+    "enum Multi { A(v: Int), B(v: Int), C(n: Never) }\nfn f(m: Multi) -> Int / {} = match m { .A(v) => v, .C(_) => 0 }\n",
+    "E_EXHAUSTIVE")?
+
+  // Only an impossible arm on an inhabited enum must fail E_EXHAUSTIVE.
+  expect_check_err("only_impossible_arm.keel",
+    "enum Choice { Live(v: Int), Dead(n: Never) }\nfn f(c: Choice) -> Int / {} = match c { .Dead(_) => 0 }\n",
+    "E_EXHAUSTIVE")?
+
+  // Recursive enum cycle is conservatively inhabited (and must terminate).
+  expect_check_err("recursive_cycle_inhabited.keel",
+    "enum Loop { Wrap(inner: Loop) }\nfn f(x: Loop) -> Int / {} = match x {}\n",
+    "E_EXHAUSTIVE")?
+
+  // Generic type parameter is conservatively inhabited — even when named `Never` (no memo key collision with TNever).
+  expect_check_err("generic_tvar_inhabited.keel",
+    "fn f[T](r: Result[Int, T]) -> Int / {} = match r { .Ok(v) => v }\n",
+    "E_EXHAUSTIVE")?
+  expect_check_err("generic_tvar_named_never.keel",
+    "enum E[T] { A(x: (Never, Int)), B(x: (T, Int)) }\nfn f[Never](e: E[Never]) -> Int / {} = match e {}\n",
+    "E_EXHAUSTIVE")?
+
+  // Guarded arm contributes zero unconditional coverage.
+  expect_check_err("guarded_arm_not_exhaustive.keel",
+    "fn f(r: Result[Int, Never]) -> Int / {} = match r { .Ok(v) if v > 0 => v }\n",
+    "E_EXHAUSTIVE")?
+
+  // Impossible arm body type error must still be diagnosed.
+  expect_check_err("impossible_arm_bad_body.keel",
+    "fn f(r: Result[Int, Never]) -> Int / {} = match r { .Ok(v) => v, .Err(_) => \"oops\" }\n",
+    "E_TYPE")?
+
+  // Vacuous let pattern still typechecks literal against field type.
+  expect_check_err("let_vacuous_bad_lit.keel",
+    "fn f(p: (Bool, Never)) -> Unit / {} { let (123, _) = p }\n",
+    "E_TYPE")?
+
+  // Provisional inference widening + impossible-arm inferred-return isolation:
+  // (a) arm provisionally marked covered under Option[Never] clears when T widens to Option[Int];
+  // (b) `return b` (Option[Int]) inside an impossible `.Err(_)` arm must not widen inferred return from Option[Never].
+  let widen_src =
+    "fn choose[T](a: T, k: fn(T) -> Int / {}, b: T) -> Int / {} = k(b)\n"
+    .concat("fn keep_never(r: Result[Int, Never], a: Option[Never], b: Option[Int]) {\n")
+    .concat("  match r { .Err(_) => return b, .Ok(_) => a }\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(7)\n")
+    .concat("  let kept: Option[Never] = keep_never(.Ok(1), n, s)\n")
+    .concat("  let k = match kept { .None => 0 }\n")
+    .concat("  choose(n, x => match x { .Some(_) => 1, _ => 0 }, s) + k\n")
+    .concat("}\n")
+  await expect_eval("provisional_never_widen.keel", widen_src, "1")?
+
+  // Order-independent impossible-arm return validation + impossible-arm `?` propagation check:
+  let bad_dead_ret_1 =
+    "fn f(r: Result[Int, Never]) { match r { .Ok(v) => return v, .Err(_) => return \"bad\" } }\n"
+    .concat("fn main() -> Int / {} = f(.Ok(1))\n")
+  expect_check_err("dead_return_conflict_ok_first.keel", bad_dead_ret_1, "E_TYPE")?
+  let bad_dead_ret_2 =
+    "fn f(r: Result[Int, Never]) { match r { .Err(_) => return \"bad\", .Ok(v) => return v } }\n"
+    .concat("fn main() -> Int / {} = f(.Ok(1))\n")
+  expect_check_err("dead_return_conflict_err_first.keel", bad_dead_ret_2, "E_TYPE")?
+  let bad_dead_prop =
+    "fn f(r: Result[Int, Never], o: Option[Int]) { match r { .Err(_) => o?, .Ok(v) => v } }\n"
+    .concat("fn main() -> Int / {} = f(.Ok(1), .Some(2))\n")
+  expect_check_err("dead_prop_incompatible.keel", bad_dead_prop, "E_TYPE")?
+
+  // Mutual 3-node SCC cycle with deeply-wrapped empty enum grounding + Box[Never] dead variant:
+  // WrapVoid is in the same SCC as CycA/CycB/CycC so cyclic propagation runs inside solve_scc.
+  let scc3_src =
+    "enum Void3 {}\n"
+    .concat("record Box[T](v: T)\n")
+    .concat("enum DeadBoxEnum { Dead(x: Box[Never]) }\n")
+    .concat("fn empty_dead_box(e: DeadBoxEnum) -> Int / {} = match e {}\n")
+    .concat("record Vw1(e: Void3)\n")
+    .concat("record Vw2(e: Vw1)\n")
+    .concat("record Vw3(e: Vw2)\n")
+    .concat("record Vw4(e: Vw3)\n")
+    .concat("record CycA(self: CycA, b: CycB)\n")
+    .concat("record CycB(self: CycB, c: CycC)\n")
+    .concat("record WrapVoid(c: CycC, e: Vw4)\n")
+    .concat("record CycC(self: CycC, a: CycA, w: WrapVoid)\n")
+    .concat("fn empty_scc3(r: Result[CycA, CycB]) -> Int / {} = match r {}\n")
+    .concat("enum RecGen[T] { Step(next: RecGen[(RecGen[Int], RecGen[Int])]), End(value: T) }\n")
+    .concat("fn check_rec_gen(r: RecGen[Int]) -> Int / {} = match r { _ => 1 }\n")
+    .concat("fn main() -> Int / {} = check_rec_gen(.End(7))\n")
+  await expect_eval("mutual_scc3_and_rec_gen.keel", scc3_src, "1")?
+
+  .Ok(unit)
+}
+
+pub fn test_suspending_guard_disjoint_scoped_lowering() -> Result[Unit, String] / {IO, Mut, Async} {
+  // Disjoint .None arm uses a scoped callback after a suspending .Some(_) guard:
+  // checker accepts it AND lowered IR must keep pat_fail / guard_fail separated so ir_validate accepts it.
+  let ok_src =
+    "fn pred(flag: Bool) -> Bool / Async {\n"
+    .concat("  let ch = Channel[Bool].new()\n")
+    .concat("  let t = await async.spawn { await ch.send(flag) }\n")
+    .concat("  let res = match await ch.recv() { .Some(b) => b, .None => false }\n")
+    .concat("  ignore(await t.join())\n")
+    .concat("  res\n")
+    .concat("}\n")
+    .concat("fn run_case(opt: Option[Int], flag: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match opt {\n")
+    .concat("    .Some(v) if await pred(flag) => v,\n")
+    .concat("    .None => cb(42),\n")
+    .concat("    .Some(v) => v + 100\n")
+    .concat("  }\n")
+    .concat("}\n")
+    .concat("fn impossible_guard_isolated(r: Result[Int, Never], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match r {\n")
+    .concat("    .Err(_) if await pred(true) => 0,\n")
+    .concat("    .Ok(v) => cb(v)\n")
+    .concat("  }\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async {\n")
+    .concat("  let a = await run_case(.None, true, x => x * 10)\n")
+    .concat("  let b = await run_case(.Some(5), false, x => x * 10)\n")
+    .concat("  let c = await run_case(.Some(5), true, x => x * 10)\n")
+    .concat("  let d = await impossible_guard_isolated(.Ok(9), x => x * 2)\n")
+    .concat("  a + b + c + d\n")
+    .concat("}\n")
+  // 420 + 105 + 5 + 18 = 548
+  await expect_eval("susp_guard_disjoint_scoped.keel", ok_src, "548")?
+
+  // Negative check: when a suspending wildcard guard overlaps the subsequent arm, scoped use is still rejected.
+  let bad_src =
+    "fn pred() -> Bool / Async {\n"
+    .concat("  let ch = Channel[Bool].new()\n")
+    .concat("  let t = await async.spawn { await ch.send(false) }\n")
+    .concat("  let res = match await ch.recv() { .Some(b) => b, .None => false }\n")
+    .concat("  ignore(await t.join())\n")
+    .concat("  res\n")
+    .concat("}\n")
+    .concat("fn bad(opt: Option[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match opt {\n")
+    .concat("    _ if await pred() => 1,\n")
+    .concat("    .None => cb(1),\n")
+    .concat("    .Some(v) => v\n")
+    .concat("  }\n")
+    .concat("}\n")
+  expect_check_err("susp_guard_overlap_scoped.keel", bad_src, "E_SCOPED_ASYNC")?
+
+  // Pending anonymous scoped callback argument before a suspending-guard match must remain valid at the call site.
+  let pending_scoped_src =
+    "fn pred() -> Bool / Async {\n"
+    .concat("  let ch = Channel[Bool].new()\n")
+    .concat("  let t = await async.spawn { await ch.send(false) }\n")
+    .concat("  let res = match await ch.recv() { .Some(b) => b, .None => false }\n")
+    .concat("  ignore(await t.join())\n")
+    .concat("  res\n")
+    .concat("}\n")
+    .concat("fn apply(cb: scoped fn(Int) -> Int / {}, v: Int) -> Int / {} = cb(v)\n")
+    .concat("fn run_pending(o: Option[Int]) -> Int / Async {\n")
+    .concat("  apply(x => x + 7, match o { .Some(_) if await pred() => return 0, .None => 1, .Some(_) => return 0 })\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await run_pending(.None)\n")
+  await expect_eval("pending_scoped_call_arg.keel", pending_scoped_src, "8")?
+
+  // Negative check: impossible arm inside `await (match ...)` must NOT satisfy the enclosing `await`'s Async requirement.
+  let impossible_await_src =
+    "fn bad_await(r: Result[Int, Never], ch: Channel[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n"
+    .concat("  let x = await (match r { .Err(_) => { ignore(ch.recv()); 2 }, .Ok(v) => v })\n")
+    .concat("  cb(x)\n")
+    .concat("}\n")
+  expect_check_err("impossible_arm_await_isolated.keel", impossible_await_src, "E_REDUNDANT_AWAIT")?
+  .Ok(unit)
+}
+
+pub fn test_switch_tag_unreachable_default_fv4_parity() -> Result[Unit, String] / Mut {
+  let sp = diag.no_span()
+  // Partial SwitchTag on Option[Int] (only "Some", missing "None") with an empty Unreachable fallback
+  // must be rejected to match FV-4 `switch_tags_exhaustive`.
+  let bad_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(1)),
+    ir.Block(2, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [bad_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("partial SwitchTag with unreachable default unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4 (block order): entry SwitchTag exhaustiveness
+  // must fire before a later block's return-type mismatch.
+  let bad_ret_prec_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(0)),
+    ir.Block(2, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [bad_ret_prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("partial SwitchTag block-order precedence case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected SwitchTag block-order precedence error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4 (worklist-independent block order):
+  // entry branches to block 2 (bad return) first and block 1 (partial SwitchTag) second,
+  // while block 1 precedes block 2 in `f.blocks`; block 1's exhaustiveness error must win.
+  let worklist_order_fn = ir.Func("main", [], [ir.IrTy.TBool, ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool), (1, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .Branch(0, ir.Edge(2, []), ir.Edge(1, []))),
+    ir.Block(1, [], [],
+      .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [], [], .Return(1)),
+    ir.Block(3, [], [ir.Instr(2, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(2)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [worklist_order_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("worklist-order SwitchTag precedence case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected worklist-order SwitchTag precedence error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4: malformed case edge on partial SwitchTag must not prevent
+  // fallback stub reachability when fallback appears earlier in `f.blocks`.
+  let mal_case_fb_early_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [], [], .Unreachable),
+    ir.Block(2, [], [], .SwitchTag(0, [("Some", ir.Edge(3, [0]))], ir.Edge(1, []))),
+    ir.Block(3, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(1))
+  ], false)
+  match iv.validate_program(ir.Program([], [], [mal_case_fb_early_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("malformed case edge + early fallback SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected malformed case edge SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4: non-dominating SwitchTag scrutinee must still propagate
+  // successor reachability so an earlier fallback block in `f.blocks` is not reported as unreachable.
+  let bad_scrut_fb_early_fn = ir.Func("main", [], [ir.IrTy.TBool], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool)], [], .Branch(0, ir.Edge(1, []), ir.Edge(3, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp)], .Goto(ir.Edge(2, []))),
+    ir.Block(4, [], [], .Unreachable),
+    ir.Block(2, [], [], .SwitchTag(1, [("Some", ir.Edge(5, []))], ir.Edge(4, []))),
+    ir.Block(3, [], [], .Goto(ir.Edge(2, []))),
+    ir.Block(5, [], [ir.Instr(2, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(2))
+  ], false)
+  match iv.validate_program(ir.Program([], [], [bad_scrut_fb_early_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("non-dominating SwitchTag scrutinee unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: undefined or non-dominating SSA value %1" {
+        return .Err("unexpected non-dominating SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4: malformed fallback edge on partial SwitchTag must not
+  // erase already-propagated refined case facts on a payload block appearing earlier in `f.blocks`.
+  let refined_early_fb_bad_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(1)),
+    ir.Block(2, [], [], .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(3, [0]))),
+    ir.Block(3, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [refined_early_fb_bad_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("refined early payload + malformed fallback SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected refined early payload SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4:
+  // (a) Equal-arity type-mismatched case edge preserves parameter tag refinements via `tags.edge`;
+  // (b) Entry partial SwitchTag fires before a later case block's wrong-arity `Goto`.
+  let refined_param_edge_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [(1, ir.IrTy.TOption(ir.IrTy.TInt)), (2, ir.IrTy.TString)],
+      [ir.Instr(3, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(3)),
+    ir.Block(2, [], [], .SwitchTag(0, [("Some", ir.Edge(1, [0, 0]))], ir.Edge(3, []))),
+    ir.Block(3, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [refined_param_edge_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("refined param type-mismatch SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected refined param SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  let entry_sw_before_goto_arity_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Goto(ir.Edge(3, [1, 1]))),
+    ir.Block(2, [], [], .Unreachable),
+    ir.Block(3, [(2, ir.IrTy.TInt)], [], .Return(2))
+  ], false)
+  match iv.validate_program(ir.Program([], [], [entry_sw_before_goto_arity_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("entry SwitchTag + later Goto arity mismatch unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected entry SwitchTag vs Goto arity error: ${msg}")
+      }
+    }
+  }
+
+  // Round 49 FV-4 parity:
+  // (a) Short-arity case edge `[0]` to `(Option[Int], String)` preserves param-0 `Some` tag refinement;
+  // (b) Malformed `SwitchTag` (`unknown switch tag`) propagates post-instruction defs to successors.
+  let short_arity_refined_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [(1, ir.IrTy.TOption(ir.IrTy.TInt)), (2, ir.IrTy.TString)],
+      [ir.Instr(3, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(3)),
+    ir.Block(2, [], [], .SwitchTag(0, [("Some", ir.Edge(1, [0]))], ir.Edge(3, []))),
+    ir.Block(3, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [short_arity_refined_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("short-arity refined SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected short-arity refined SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  let malformed_sw_post_def_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [], [], .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [], [ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp)],
+      .SwitchTag(0, [("Bogus", ir.Edge(1, []))], ir.Edge(1, []))),
+    ir.Block(3, [], [ir.Instr(2, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(2)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [malformed_sw_post_def_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("malformed SwitchTag post-def unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected malformed SwitchTag post-def error: ${msg}")
+      }
+    }
+  }
+
+  // Round 50 FV-4 parity:
+  // (a) Entry partial SwitchTag fires before a later block's wrong-arity `TailSelf`;
+  // (b) Short edge passing a scoped value into param 0 of a 2-param block preserves scoped provenance.
+  let entry_sw_before_tail_arity_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [], .TailSelf([0, 0])),
+    ir.Block(2, [], [], .Unreachable)
+  ], true)
+  match iv.validate_program(ir.Program([], [], [entry_sw_before_tail_arity_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("entry SwitchTag + wrong-arity TailSelf unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected entry SwitchTag vs TailSelf arity error: ${msg}")
+      }
+    }
+  }
+
+  let short_edge_scoped_prov_fn = ir.Func("main", [],
+    [ir.IrTy.TCell(ir.IrTy.TInt), ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt,
+    .Some(["Async"]), ["Async"], 0, [
+    ir.Block(0, [(0, ir.IrTy.TCell(ir.IrTy.TInt)), (1, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .Goto(ir.Edge(2, []))),
+    ir.Block(1, [(2, ir.IrTy.TCell(ir.IrTy.TInt)), (3, ir.IrTy.TString)], [
+      ir.Instr(4, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp),
+      ir.Instr(5, ir.IrTy.TInt, .AsyncAwait, [4], sp),
+      ir.Instr(6, ir.IrTy.TInt, .CellGet, [2], sp)
+    ], .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [], [], .Goto(ir.Edge(1, [0]))),
+    ir.Block(3, [], [ir.Instr(7, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(7)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [short_edge_scoped_prov_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("short-edge TCell provenance case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: scoped value %2 used after suspension" {
+        return .Err("unexpected short-edge TCell provenance error: ${msg}")
+      }
+    }
+  }
+
+  let non_entry_handle_seed_fn = ir.Func("main", [],
+    [ir.IrTy.TScopedView("ByteSlice", []), ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt,
+    .Some(["Async"]), ["Async"], 0, [
+    ir.Block(0, [(0, ir.IrTy.TScopedView("ByteSlice", [])), (7, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, [0]))),
+    ir.Block(1, [(1, ir.IrTy.TOption(ir.IrTy.TInt))], [
+      ir.Instr(4, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp),
+      ir.Instr(5, ir.IrTy.TInt, .AsyncAwait, [4], sp)
+    ], .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [(2, ir.IrTy.TScopedView("ByteSlice", []))], [], .Goto(ir.Edge(1, [2]))),
+    ir.Block(3, [], [ir.Instr(6, ir.IrTy.TInt, .Payload(0), [7], sp)], .Return(6)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [non_entry_handle_seed_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("non-entry ByteSlice handle seed case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: scoped value %1 used after suspension" {
+        return .Err("unexpected non-entry handle seed error: ${msg}")
+      }
+    }
+  }
+
+  // Round 51 FV-4 parity: error-path flow substitutes callee effects via `inst.signature`
+  // so a pure instantiation of an effect-polymorphic helper does NOT mark a scoped callback stale.
+  let poly_apply_fn = ir.Func("poly_apply", ["e"], [ir.IrTy.TFn(false, [], ir.IrTy.TInt, ["e"])], ir.IrTy.TInt,
+    .Some(["e"]), ["e"], 0, [
+    ir.Block(0, [(0, ir.IrTy.TFn(false, [], ir.IrTy.TInt, ["e"]))],
+      [ir.Instr(1, ir.IrTy.TInt, .CallIndirect, [0], sp)], .Return(1))
+  ], false)
+  let pure_cb_fn = ir.Func("pure_cb", [], [], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [], [ir.Instr(0, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp)], .Return(0))
+  ], false)
+  let err_flow_pure_poly_fn = ir.Func("main", [],
+    [ir.IrTy.TScopedFn([], ir.IrTy.TInt, []), ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt,
+    .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TScopedFn([], ir.IrTy.TInt, [])), (1, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .Goto(ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(5, ir.IrTy.TInt, .CallIndirect, [0], sp)],
+      .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [], [
+      ir.Instr(2, ir.IrTy.TString, .Lit(.LInt(0)), [], sp),
+      ir.Instr(3, ir.IrTy.TFn(false, [], ir.IrTy.TInt, []), .ClosureMake("pure_cb"), [], sp),
+      ir.Instr(4, ir.IrTy.TInt, .CallDirect("poly_apply"), [3], sp)
+    ], .Goto(ir.Edge(1, []))),
+    ir.Block(3, [], [ir.Instr(6, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(6)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [poly_apply_fn, pure_cb_fn, err_flow_pure_poly_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("error-path pure poly call unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected error-path pure poly call error: ${msg}")
+      }
+    }
+  }
+
+  // Round 52 FV-4 parity: malformed 0-arg `DeferPush` must NOT push a cleanup guard in error-path flow.
+  let bad_zero_defer_push_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt,
+    .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [], .Goto(ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(2, ir.IrTy.TUnit, .DeferRun, [], sp)],
+      .SwitchTag(0, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(2, [], [ir.Instr(1, ir.IrTy.TUnit, .DeferPush, [], sp)], .Goto(ir.Edge(1, []))),
+    ir.Block(3, [], [ir.Instr(3, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(3)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [bad_zero_defer_push_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("malformed 0-arg DeferPush case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: unbalanced defer.run" {
+        return .Err("unexpected malformed 0-arg DeferPush error: ${msg}")
+      }
+    }
+  }
+
+  // Round 53 FV-4 parity: mismatched cleanup stacks at join still merge definitions/stale/facts
+  // (keeping previous guard stack), so an earlier-listed SwitchTag reports non-dominating operand.
+  let noop_defer_fn = ir.Func("noop_defer", [], [], ir.IrTy.TUnit, .Some([]), [], 0, [
+    ir.Block(0, [], [ir.Instr(0, ir.IrTy.TUnit, .Lit(.LUnit), [], sp)], .Return(0))
+  ], false)
+  let guard_mismatch_dom_fn = ir.Func("main", [], [ir.IrTy.TBool], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool)], [], .Branch(0, ir.Edge(2, []), ir.Edge(3, []))),
+    ir.Block(1, [], [], .SwitchTag(1, [("Some", ir.Edge(4, []))], ir.Edge(5, []))),
+    ir.Block(2, [], [ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp)],
+      .Goto(ir.Edge(1, []))),
+    ir.Block(3, [], [
+      ir.Instr(2, ir.IrTy.TFn(false, [], ir.IrTy.TUnit, []), .ClosureMake("noop_defer"), [], sp),
+      ir.Instr(3, ir.IrTy.TUnit, .DeferPush, [2], sp)
+    ], .Goto(ir.Edge(1, []))),
+    ir.Block(4, [], [ir.Instr(4, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(4)),
+    ir.Block(5, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [noop_defer_fn, guard_mismatch_dom_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("guard-mismatch non-dominating SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: undefined or non-dominating SSA value %1" {
+        return .Err("unexpected guard-mismatch non-dominating SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Round 54 FV-4 parity: guard-stack merge conflict is deferred until after FV-4 block checks,
+  // so a later-listed partial SwitchTag still fires before the merge conflict.
+  let guard_mismatch_sw_fn = ir.Func("main", [], [ir.IrTy.TBool], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool)],
+      [ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp)],
+      .Branch(0, ir.Edge(2, []), ir.Edge(3, []))),
+    ir.Block(2, [], [], .Goto(ir.Edge(1, []))),
+    ir.Block(3, [], [
+      ir.Instr(2, ir.IrTy.TFn(false, [], ir.IrTy.TUnit, []), .ClosureMake("noop_defer"), [], sp),
+      ir.Instr(3, ir.IrTy.TUnit, .DeferPush, [2], sp)
+    ], .Goto(ir.Edge(1, []))),
+    ir.Block(1, [], [], .SwitchTag(1, [("Some", ir.Edge(4, []))], ir.Edge(5, []))),
+    ir.Block(4, [], [ir.Instr(4, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(4)),
+    ir.Block(5, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [noop_defer_fn, guard_mismatch_sw_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("guard-mismatch partial SwitchTag unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected guard-mismatch partial SwitchTag error: ${msg}")
+      }
+    }
+  }
+
+  // Round 55 FV-4 parity: conflicting guard-stack arrivals follow FV-4 block declaration order `[0,3,2,4,1,5]`,
+  // so block 3's cleanup arrives at block 1 before block 2's empty stack and block 4's Return fires first.
+  let guard_mismatch_order_fn = ir.Func("main", [], [ir.IrTy.TBool], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool)],
+      [ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp)],
+      .Branch(0, ir.Edge(2, []), ir.Edge(3, []))),
+    ir.Block(3, [], [
+      ir.Instr(2, ir.IrTy.TFn(false, [], ir.IrTy.TUnit, []), .ClosureMake("noop_defer"), [], sp),
+      ir.Instr(3, ir.IrTy.TUnit, .DeferPush, [2], sp)
+    ], .Goto(ir.Edge(1, []))),
+    ir.Block(2, [], [], .Goto(ir.Edge(1, []))),
+    ir.Block(4, [], [ir.Instr(4, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(4)),
+    ir.Block(1, [], [], .SwitchTag(1, [("Some", ir.Edge(4, []))], ir.Edge(5, []))),
+    ir.Block(5, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [noop_defer_fn, guard_mismatch_order_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("guard-mismatch declaration-order case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: return crosses active defer/recover" {
+        return .Err("unexpected guard-mismatch declaration-order error: ${msg}")
+      }
+    }
+  }
+
+  // Round 56: 500-block reverse-ordered Goto chain validates cleanly in O(N log N).
+  let rev_blocks = MutList[ir.Block].new()
+  let mut ri = 0
+  while ri < 500 {
+    if ri == 0 {
+      rev_blocks.push(ir.Block(0, [], [ir.Instr(0, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp)], .Return(0)))
+    } else {
+      rev_blocks.push(ir.Block(ri, [], [], .Goto(ir.Edge(ri - 1, []))))
+    }
+    ri = ri + 1
+  }
+  let rev_chain_fn = ir.Func("main", [], [], ir.IrTy.TInt, .Some([]), [], 499, rev_blocks.snapshot(), false)
+  match iv.validate_program(ir.Program([], [], [rev_chain_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => unit,
+    .Err(msg) => return .Err("500-block reverse-ordered Goto chain failed validation: ${msg}")
+  }
+
+  // Diagnostic precedence parity with FV-4: exhaustiveness must fire before case edge type AND arity checking.
+  let prec_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, [0]))], ir.Edge(2, []))),
+    ir.Block(1, [(1, ir.IrTy.TString)], [], .Return(1)),
+    ir.Block(2, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("partial SwitchTag precedence case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected SwitchTag precedence error: ${msg}")
+      }
+    }
+  }
+  let arity_prec_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [(1, ir.IrTy.TString)], [], .Return(1)),
+    ir.Block(2, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [arity_prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("partial SwitchTag arity precedence case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: non-exhaustive switch_tag with unreachable default" {
+        return .Err("unexpected SwitchTag arity precedence error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4: operand dominance must fire BEFORE SwitchTag exhaustiveness.
+  let dom_prec_fn = ir.Func("main", [], [ir.IrTy.TBool], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TBool)], [], .Branch(0, ir.Edge(1, []), ir.Edge(2, []))),
+    ir.Block(1, [], [
+      ir.Instr(1, ir.IrTy.TOption(ir.IrTy.TInt), .Variant("Option", "None"), [], sp),
+      ir.Instr(3, ir.IrTy.TInt, .Lit(.LInt(0)), [], sp)
+    ], .Return(3)),
+    ir.Block(2, [], [], .SwitchTag(1, [("Some", ir.Edge(3, []))], ir.Edge(4, []))),
+    ir.Block(3, [], [ir.Instr(2, ir.IrTy.TInt, .Lit(.LInt(0)), [], sp)], .Return(2)),
+    ir.Block(4, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [dom_prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("non-dominating SwitchTag scrutinee unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: undefined or non-dominating SSA value %1" {
+        return .Err("unexpected SwitchTag dominance precedence error: ${msg}")
+      }
+    }
+  }
+
+  // Diagnostic precedence parity with FV-4: case edge operand validity fires BEFORE arity mismatch.
+  let edge_op_prec_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, [99])), ("None", ir.Edge(2, []))], ir.Edge(3, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp)], .Return(1)),
+    ir.Block(2, [], [ir.Instr(2, ir.IrTy.TInt, .Lit(.LInt(0)), [], sp)], .Return(2)),
+    ir.Block(3, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [edge_op_prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("SwitchTag undefined edge arg unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: undefined or non-dominating SSA value %99" {
+        return .Err("unexpected SwitchTag edge operand precedence error: ${msg}")
+      }
+    }
+  }
+
+  // Optimizer DCE parity: removing a dead instruction in a SwitchTag's Unreachable fallback must preserve exhaustiveness.
+  let dce_sw_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TNever)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TNever))], [],
+      .SwitchTag(0, [("None", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Lit(.LInt(5)), [], sp)], .Return(1)),
+    ir.Block(2, [], [ir.Instr(2, ir.IrTy.TInt, .Lit(.LInt(0)), [], sp)], .Unreachable)
+  ], false)
+  let dce_ver = match iv.validate_program(ir.Program([], [], [dce_sw_fn], "main", .EvalMode, .None)) {
+    .Ok(v) => v,
+    .Err(msg) => return .Err("dce_sw_fn initial validate failed: ${msg}")
+  }
+  match ir_opt.optimize(ir_opt.default_config(), dce_ver) {
+    .Ok(_) => unit,
+    .Err(msg) => return .Err("dce_sw_fn optimize revalidation failed: ${msg}")
+  }
+
+  // Exhaustive SwitchTag on Option[Int] ("Some" + "None") with an empty Unreachable fallback must pass.
+  let good_fn = ir.Func("main", [], [ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt, .Some([]), [], 0, [
+    ir.Block(0, [(0, ir.IrTy.TOption(ir.IrTy.TInt))], [],
+      .SwitchTag(0, [("Some", ir.Edge(1, [])), ("None", ir.Edge(2, []))], ir.Edge(3, []))),
+    ir.Block(1, [], [ir.Instr(1, ir.IrTy.TInt, .Payload(0), [0], sp)], .Return(1)),
+    ir.Block(2, [], [ir.Instr(2, ir.IrTy.TInt, .Lit(.LInt(0)), [], sp)], .Return(2)),
+    ir.Block(3, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [good_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => unit,
+    .Err(msg) => return .Err("exhaustive SwitchTag with unreachable default failed validation: ${msg}")
+  }
+  .Ok(unit)
+}
+
+pub fn test_uninhabited_dag_memo_deep_chain_and_nested_guards() -> Result[Unit, String] / {IO, Mut, Async} {
+  // 1. P1 regression: 30-level shared-subtype DAG (both acyclic and cyclic D0) must stay O(V+E).
+  let dag_lines = MutList[String].new()
+  dag_lines.push("enum D0 { Next(x: D0), Stop }")
+  let mut i = 1
+  while i <= 30 {
+    dag_lines.push("record D${i}(a: D${i - 1}, b: D${i - 1})")
+    i = i + 1
+  }
+  dag_lines.push("fn check_dag(d: D30) -> Int / {} = match d { _ => 1 }")
+  dag_lines.push("fn main() -> Int / {} = 1")
+  let dag_src = dag_lines.snapshot().join("\n").concat("\n")
+  match ir_source.lower("dag_memo_r30.keel", dag_src) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("dag_memo_r30 failed: ${e}")
+  }
+
+  // 1b. P1 regression: generic branching chains (closed SCC `enum L { Next(x: L) }`, open-SCC `enum Root`,
+  //     and mutually-recursive open SCC `L2`) must collapse cleanly and stay O(V+E) without exponential argument shapes.
+  let gen_lines = MutList[String].new()
+  gen_lines.push("enum L { Next(x: L) }")
+  gen_lines.push("record A[T](v: T)")
+  gen_lines.push("record B[T](v: T)")
+  gen_lines.push("record G0[T](x: T)")
+  i = 1
+  while i <= 7 {
+    gen_lines.push("record G${i}[T](a: G${i - 1}[A[(T, L)]], b: G${i - 1}[B[Result[T, L]]])")
+    i = i + 1
+  }
+  gen_lines.push("enum Root { Step(x: G7[Root]), Base }")
+  gen_lines.push("enum L2 { Next(x: L2), Back(r: Root2) }")
+  gen_lines.push("record H0[T](x: T)")
+  i = 1
+  while i <= 7 {
+    gen_lines.push("record H${i}[T](a: H${i - 1}[A[(T, L2)]], b: H${i - 1}[B[Result[T, L2]]])")
+    i = i + 1
+  }
+  gen_lines.push("enum Root2 { Step(x: H7[Root2]), Base }")
+  gen_lines.push("fn check_gen_l(g: G7[L]) -> Int / {} = match g { _ => 1 }")
+  gen_lines.push("fn check_gen_int(g: G7[Int]) -> Int / {} = match g { _ => 1 }")
+  gen_lines.push("fn check_gen_never(g: G7[Never]) -> Int / {} = match g {}")
+  gen_lines.push("fn check_root(r: Root) -> Int / {} = match r { _ => 1 }")
+  gen_lines.push("fn check_root2(r: Root2) -> Int / {} = match r { _ => 1 }")
+  gen_lines.push("fn main() -> Int / {} = 1")
+  let gen_src = gen_lines.snapshot().join("\n").concat("\n")
+  expect_check_ok("gen_branching_g7.keel", gen_src)?
+
+  // 1c. P1 regression: short-circuited Result[Box[D], Int] with cyclic D -> R must never prematurely pop D
+  //     or recycle D's node ID for C (causing Box[C] to hit Box[D]'s empty cache and accept `match r {}`).
+  let scc_recycle_src =
+    "record Box[T](v: T)\n"
+    .concat("record R(a: A, b: B)\n")
+    .concat("record A(v: Result[Box[D], Int])\n")
+    .concat("record D(r: R, n: Never)\n")
+    .concat("record B(v: Box[C])\n")
+    .concat("enum C { Rec(r: R), Base }\n")
+    .concat("fn bad(r: R) -> Int / {} = match r {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("scc_short_circuit_recycle.keel", scc_recycle_src, "E_EXHAUSTIVE")?
+
+  // 1d. P1/P2 regressions: (a) 20-param enum with rotating Never/Int payloads + nullary Stop must pre-scan Stop
+  //     in O(1) without exploring 2^20 states; (b) 300-node self-looping cycle must stay O(V+E) without quadratic stack rescan.
+  let rot_params = MutList[String].new()
+  let rot_never = MutList[String].new()
+  let rot_int = MutList[String].new()
+  let rot_args = MutList[String].new()
+  let rot_never_args = MutList[String].new()
+  i = 0
+  while i < 20 {
+    rot_params.push("T${i}")
+    if i > 0 {
+      rot_never.push("T${i}")
+      rot_int.push("T${i}")
+    }
+    rot_args.push("Int")
+    rot_never_args.push("Never")
+    i = i + 1
+  }
+  rot_never.push("Never")
+  rot_int.push("Int")
+  let rot_lines = MutList[String].new()
+  rot_lines.push("enum VoidR {}")
+  rot_lines.push("record Box[T](v: T)")
+  rot_lines.push("enum Rot[${rot_params.snapshot().join(", ")}] { L(x: Rot[${rot_never.snapshot().join(", ")}]), R(x: Rot[${rot_int.snapshot().join(", ")}]), Stop }")
+  rot_lines.push("enum RotNoStop[${rot_params.snapshot().join(", ")}] { L(x: RotNoStop[${rot_never.snapshot().join(", ")}]), R(x: RotNoStop[${rot_int.snapshot().join(", ")}]), Probe(x: T0, n: Never), ProbeBox(x: T0, n: Box[Never]), ProbeDeep(x: T0, n: Box[Box[Box[Box[Never]]]]), ProbeV(x: T0, e: VoidR), ProbeRes(x: Result[T0, Int], n: Never) }")
+  rot_lines.push("enum RotProbeAll[${rot_params.snapshot().join(", ")}] { L(x: RotProbeAll[${rot_never.snapshot().join(", ")}]), R(x: RotProbeAll[${rot_int.snapshot().join(", ")}]), Probe(x: (${rot_params.snapshot().join(", ")})) }")
+  rot_lines.push("enum MutRotA[${rot_params.snapshot().join(", ")}] { L(x: MutRotB[${rot_never.snapshot().join(", ")}]), Probe(x: (${rot_params.snapshot().join(", ")})) }")
+  rot_lines.push("enum MutRotB[${rot_params.snapshot().join(", ")}] { R(x: MutRotA[${rot_int.snapshot().join(", ")}]), Probe(x: (${rot_params.snapshot().join(", ")})) }")
+  rot_lines.push("enum RotGuarded[${rot_params.snapshot().join(", ")}] { L(next: RotGuarded[${rot_never.snapshot().join(", ")}], x: T0), Rgt(next: RotGuarded[${rot_int.snapshot().join(", ")}], x: T0) }")
+  rot_lines.push("enum NeedArg[T] { Next(x: NeedArg[T], payload: T) }")
+  rot_lines.push("enum RotTup[${rot_params.snapshot().join(", ")}] { L(x: RotTup[${rot_never.snapshot().join(", ")}]), R(x: RotTup[${rot_int.snapshot().join(", ")}]), Stop(p: (Int, Int)) }")
+  rot_lines.push("enum RotBox[${rot_params.snapshot().join(", ")}] { L(x: RotBox[${rot_never.snapshot().join(", ")}]), R(x: RotBox[${rot_int.snapshot().join(", ")}]), Stop(p: Box[Int]) }")
+  let big_variants = MutList[String].new()
+  i = 0
+  while i < 100 {
+    big_variants.push("V${i}(x: Big100)")
+    i = i + 1
+  }
+  rot_lines.push("enum Big100 { ${big_variants.snapshot().join(", ")} }")
+  i = 0
+  while i < 300 {
+    let nxt = if i + 1 < 300 { i + 1 } else { 0 }
+    rot_lines.push("record Cyc${i}(same: Cyc${i}, next: Cyc${nxt})")
+    i = i + 1
+  }
+  rot_lines.push("fn check_rot(r: Rot[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_rot_no_stop(r: RotNoStop[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_rot_probe_all(r: RotProbeAll[${rot_never_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_mut_rot(r: MutRotA[${rot_never_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_rot_guarded_int(r: RotGuarded[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_rot_guarded_never(r: RotGuarded[${rot_never_args.snapshot().join(", ")}]) -> Int / {} = match r {}")
+  rot_lines.push("fn check_rot_guarded_pair_never(p: (RotGuarded[${rot_args.snapshot().join(", ")}], Never)) -> Int / {} = match p {}")
+  rot_lines.push("fn check_rot_guarded_pair_box(p: (RotGuarded[${rot_args.snapshot().join(", ")}], Box[Never])) -> Int / {} = match p {}")
+  rot_lines.push("fn check_need_arg_empty(x: NeedArg[Never]) -> Int / {} = match x {}")
+  rot_lines.push("fn check_rot_tup(r: RotTup[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_rot_box(r: RotBox[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }")
+  rot_lines.push("fn check_big100(b: Big100) -> Int / {} = match b { _ => 1 }")
+  rot_lines.push("fn check_cyc(c: Cyc0) -> Int / {} = match c { _ => 1 }")
+  rot_lines.push("fn main() -> Int / {} = 1")
+  let rot_src = rot_lines.snapshot().join("\n").concat("\n")
+  expect_check_ok("rot20_and_cyc300.keel", rot_src)?
+  let need_arg_bad =
+    "enum NeedArg[T] { Next(x: NeedArg[T], payload: T) }\n"
+    .concat("fn bad(x: NeedArg[Int]) -> Int / {} = match x {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("need_arg_int_inhabited.keel", need_arg_bad, "E_EXHAUSTIVE")?
+
+  // 2. P2 regression: 36-level non-generic AND 60-level generic empty wrapper chains must be recognized
+  //    as uninhabited via iterative solver (stays below Windows 1MB native stack in cap.dfs).
+  let chain_lines = MutList[String].new()
+  chain_lines.push("record W1(x: Never)")
+  i = 2
+  while i <= 36 {
+    chain_lines.push("record W${i}(x: W${i - 1})")
+    i = i + 1
+  }
+  chain_lines.push("record GW0[T](x: T)")
+  i = 1
+  while i <= 60 {
+    chain_lines.push("record GW${i}[T](x: GW${i - 1}[T])")
+    i = i + 1
+  }
+  chain_lines.push("fn empty_w36(w: W36) -> Int / {} = match w {}")
+  chain_lines.push("fn empty_gw60(w: GW60[Never]) -> Int / {} = match w {}")
+  chain_lines.push("fn omit_w36(r: Result[Int, W36]) -> Int / {} = match r { .Ok(v) => v }")
+  chain_lines.push("fn main() -> Int / {} = omit_w36(.Ok(77))")
+  let chain_src = chain_lines.snapshot().join("\n").concat("\n")
+  await expect_eval("deep_acyclic_empty_w36.keel", chain_src, "77")?
+
+  // 3. P1 regression: 20-level nested suspending-guard matches (bodies AND guards, with/without live scoped handle)
+  //    must stay linear in CFG blocks without exponential duplication.
+  let mut nested_no_split = "42"
+  let mut nested_split = "42"
+  let mut nested_guard = "false"
+  let mut nested_guard_scoped = "false"
+  i = 0
+  while i < 20 {
+    nested_no_split = "match opt { .Some(_) if await pred() => 0, _ => ${nested_no_split} }"
+    let none_arm = if i == 19 { "cb(1)" } else { "1" }
+    nested_split = "match opt { .Some(_) if await pred() => 0, .None => ${none_arm}, _ => ${nested_split} }"
+    nested_guard = "match opt { .Some(_) if await pred() => true, .Some(_) if ${nested_guard} => true, .None => false, .Some(_) => false }"
+    let g_none = if i == 19 { "{ ignore(cb(1)); false }" } else { "false" }
+    nested_guard_scoped = "match opt { .Some(_) if await pred() => true, .Some(_) if ${nested_guard_scoped} => true, .None => ${g_none}, .Some(_) => false }"
+    i = i + 1
+  }
+  let nested_src =
+    "fn pred() -> Bool / Async {\n"
+    .concat("  let ch = Channel[Bool].new()\n")
+    .concat("  let t = await async.spawn { await ch.send(false) }\n")
+    .concat("  let res = match await ch.recv() { .Some(b) => b, .None => false }\n")
+    .concat("  ignore(await t.join())\n")
+    .concat("  res\n")
+    .concat("}\n")
+    .concat("fn deep_no_split(opt: Option[Int]) -> Int / Async { ${nested_no_split} }\n")
+    .concat("fn deep_split(opt: Option[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async { ${nested_split} }\n")
+    .concat("fn deep_guard(opt: Option[Int]) -> Bool / Async { ${nested_guard} }\n")
+    .concat("fn deep_guard_scoped(opt: Option[Int], cb: scoped fn(Int) -> Int / {}) -> Bool / Async { ${nested_guard_scoped} }\n")
+    .concat("fn main() -> Int / Async {\n")
+    .concat("  let a = await deep_no_split(.None)\n")
+    .concat("  let b = await deep_split(.None, x => x + 10)\n")
+    .concat("  let c = await deep_split(.Some(5), x => x + 10)\n")
+    .concat("  let d = if await deep_guard(.Some(1)) { 100 } else { 1 }\n")
+    .concat("  let e = if await deep_guard_scoped(.None, x => x + 10) { 100 } else { 2 }\n")
+    .concat("  a + b + c + d + e\n")
+    .concat("}\n")
+  let nested_ver = match ir_source.lower("nested_susp_guards_20.keel", nested_src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("nested_susp_guards_20 lower/validate failed: ${e}")
+  }
+  let mut total_blocks = 0
+  let total_fns = iv.program(nested_ver).functions.len
+  iv.program(nested_ver).functions.for_each(f => {
+    total_blocks = total_blocks + f.blocks.len
+  })
+  if total_blocks > 1500 || total_fns > 30 {
+    return .Err("nested_susp_guards_20 blew up: total_fns=${total_fns}, total_blocks=${total_blocks}")
+  }
+  let nested_res = await ir_eval.eval_program(nested_ver)
+  match nested_res.result {
+    .Ok(v) => {
+      if ev.show_value(v) != "98" { return .Err("nested_susp_guards_20 expected 98, got ${ev.show_value(v)}") }
+    },
+    .Err(f) => return .Err("nested_susp_guards_20 panicked: ${f.primary}")
+  }
+
+  // 4. P1/P2 regressions: partially overlapping tuple guards (closure-nested, inline-nested, diverging-path
+  //    nested guards with temp/pending scoped callbacks, captured TCell callback, and diverging suspending guard
+  //    not poisoning later scoped arms) must stay bounded, pass validation, and evaluate to exact expected values.
+  let mut ov_next = "false"
+  let mut ov_inline = "false"
+  let mut ov_div = "false"
+  let mut ov_div_cb = "false"
+  let mut ov_div_wild_cb = "false"
+  let mut ov_apply_wild = "false"
+  let mut ov_apply_rec = "false"
+  let mut ov_apply_rec_nb = "false"
+  i = 0
+  while i < 6 {
+    ov_next = "match p { (true, _) if await pred() => true, (_, true) if { ignore(await with_scoped { cb2 => ${ov_next} }); false } => true, (false, false) => cb2(), _ => false }"
+    ov_inline = "match p { (true, _) if await pred() => true, (_, true) if ${ov_inline} => true, (false, false) => false, _ => false }"
+    ov_div = "match p { (true, _) if await pred() => return false, (_, true) if ${ov_div} => return false, (false, false) => true, _ => return false }"
+    let div_cb_arm = if i == 5 { "cb2()" } else { "false" }
+    let apply_arm = if i == 5 { "true" } else { "false" }
+    ov_div_cb = "match p { (true, _) if await pred() => return false, (_, true) if ${ov_div_cb} => return false, (false, false) => ${div_cb_arm}, _ => return false }"
+    ov_div_wild_cb = "{ ignore(run_temp_cb { unit }); match p { (true, _) if await pred() => return false, _ if ${ov_div_wild_cb} => return false, (false, false) => ${div_cb_arm}, _ => return false } }"
+    ov_apply_wild = "apply_sc(ret_false, match b { true if await pred() => return false, x if ${ov_apply_wild} => return false, false => ${apply_arm}, _ => return false })"
+    ov_apply_rec = "apply_sc(ret_false, match b { true if await pred() => return false, x if { if x { ignore(recover { ${ov_apply_rec} }); return false }; false } => return false, false => ${apply_arm}, _ => return false })"
+    ov_apply_rec_nb = "apply_sc({ defer { ignore(run_temp_cb { unit }) }; ret_false }, match b { true if await pred() => return false, x if { if x { ignore(recover { ${ov_apply_rec_nb} }); return false }; false } => return false, false => ${apply_arm}, _ => return false })"
+    i = i + 1
+  }
+  let ov_src =
+    "fn pred() -> Bool / Async {\n"
+    .concat("  let ch = Channel[Bool].new()\n")
+    .concat("  let t = await async.spawn { await ch.send(false) }\n")
+    .concat("  let res = match await ch.recv() { .Some(v) => v, .None => false }\n")
+    .concat("  ignore(await t.join())\n")
+    .concat("  res\n")
+    .concat("}\n")
+    .concat("fn run_temp_cb(f: scoped fn() -> Unit / {}) -> Unit / {} = f()\n")
+    .concat("fn ret_false() -> Bool / {} = false\n")
+    .concat("fn apply_sc(f: scoped fn() -> Bool / {}, v: Bool) -> Bool / {} = f() || v\n")
+    .concat("fn run_async_cb(f: scoped fn() -> Int / Async) -> Int / Async = await f()\n")
+    .concat("fn with_scoped(f: fn(scoped fn() -> Bool / {}) -> Bool / Async) -> Bool / Async = await f(() => false)\n")
+    .concat("fn run_ov(p: (Bool, Bool), cb2: scoped fn() -> Bool / {}) -> Bool / Async { ${ov_next} }\n")
+    .concat("fn run_ov_inline(p: (Bool, Bool)) -> Bool / Async { ${ov_inline} }\n")
+    .concat("fn run_ov_div(p: (Bool, Bool)) -> Bool / Async { ${ov_div} }\n")
+    .concat("fn run_ov_div_cb(p: (Bool, Bool), cb2: scoped fn() -> Bool / {}) -> Bool / Async { ${ov_div_cb} }\n")
+    .concat("fn run_ov_div_wild_cb(p: (Bool, Bool), cb2: scoped fn() -> Bool / {}) -> Bool / Async { ${ov_div_wild_cb} }\n")
+    .concat("fn run_ov_apply_wild(b: Bool) -> Bool / Async { ${ov_apply_wild} }\n")
+    .concat("fn run_ov_apply_rec(b: Bool) -> Bool / Async { ${ov_apply_rec} }\n")
+    .concat("fn run_ov_apply_rec_nb(b: Bool) -> Bool / Async { ${ov_apply_rec_nb} }\n")
+    .concat("fn run_tcell_capture(opt: Option[Int]) -> Int / Async {\n")
+    .concat("  let mut x = 42\n")
+    .concat("  await run_async_cb(() => match opt { .Some(_) if await pred() => 0, .None => x, _ => 1 })\n")
+    .concat("}\n")
+    .concat("fn run_div_susp_guard(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match b { true if { ignore(await pred()); return 0 } => 1, _ => cb(2) }\n")
+    .concat("}\n")
+    .concat("fn run_div_panic_guard(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match b { true if { ignore(await pred()); panic(\"boom\") } => 1, _ => cb(3) }\n")
+    .concat("}\n")
+    .concat("fn run_div_covers_dup(b: Bool, ch: Channel[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  let n = match b { true if panic(\"stop\") => 0, true => { ignore(await ch.recv()); 1 }, false => 2 }\n")
+    .concat("  cb(n)\n")
+    .concat("}\n")
+    .concat("fn run_susp_then_div_tail(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  match b { true if await pred() => 1, true if panic(\"stop\") => 2, _ => cb(3) }\n")
+    .concat("}\n")
+    .concat("fn run_alias_remap(b: Bool, a: Option[Never], cb: scoped fn() -> Int / {}) -> Option[Never] / Async {\n")
+    .concat("  let z: Option[Int] = a\n")
+    .concat("  let _ = match b { true if await pred() => return a, false => { ignore(z); cb() }, _ => return a }\n")
+    .concat("  a\n")
+    .concat("}\n")
+    .concat("fn main() -> Bool / Async {\n")
+    .concat("  let a = await run_ov((false, false), () => true)\n")
+    .concat("  let b = await run_ov_inline((true, true))\n")
+    .concat("  let c = await run_ov_div((false, false))\n")
+    .concat("  let d = await run_ov_div_cb((false, false), () => true)\n")
+    .concat("  let e = await run_ov_div_wild_cb((false, false), () => true)\n")
+    .concat("  let f = await run_ov_apply_wild(false)\n")
+    .concat("  let f2 = await run_ov_apply_rec(false)\n")
+    .concat("  let f3 = await run_ov_apply_rec_nb(false)\n")
+    .concat("  let g = await run_tcell_capture(.None)\n")
+    .concat("  let h = await run_div_susp_guard(false, v => v + 10)\n")
+    .concat("  let k = await run_div_panic_guard(false, v => v + 20)\n")
+    .concat("  let m = await run_div_covers_dup(false, Channel[Int].new(), v => v + 30)\n")
+    .concat("  let n = await run_susp_then_div_tail(false, v => v + 40)\n")
+    .concat("  let o = match await run_alias_remap(false, .None, () => 1) { .None => true }\n")
+    .concat("  a && !b && c && d && e && f && f2 && f3 && g == 42 && h == 12 && k == 23 && m == 32 && n == 43 && o\n")
+    .concat("}\n")
+  let ov_ver = match ir_source.lower("nested_overlap_closures_20.keel", ov_src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("nested_overlap_closures_20 lower/validate failed: ${e}")
+  }
+  let ov_fns = iv.program(ov_ver).functions.len
+  let mut ov_blocks = 0
+  iv.program(ov_ver).functions.for_each(f => { ov_blocks = ov_blocks + f.blocks.len })
+  if ov_fns > 160 || ov_blocks > 20000 {
+    return .Err("nested_overlap_closures_20 blew up: ov_fns=${ov_fns}, ov_blocks=${ov_blocks}")
+  }
+  let ov_res = await ir_eval.eval_program(ov_ver)
+  match ov_res.result {
+    .Ok(v) => {
+      if ev.show_value(v) != "true" { return .Err("nested_overlap_closures_20 expected true, got ${ev.show_value(v)}") }
+    },
+    .Err(f) => return .Err("nested_overlap_closures_20 panicked: ${f.primary}")
+  }
+
+  // P2 regression: enclosing `await (match ...)` where diverging guard leaves match post==start
+  // must still advance epoch because lowering emits AsyncAwait on the continuing path.
+  let bad_await_match =
+    "fn bad(b: Bool, ch: Channel[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n"
+    .concat("  let n = await (match b { true if { ignore(ch.recv()); return 0 } => 0, _ => 1 })\n")
+    .concat("  cb(n)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("await_match_div_guard_scoped.keel", bad_await_match, "E_SCOPED_ASYNC")?
+
+  // 5. P1/P2 regressions: (a) 120 distinct guarded arms sharing an identical 120-arm tail must share tail dispatch blocks;
+  //    (b) 5,000 unreachable arms after a diverging guard must not allocate unused body SSA param IDs.
+  let tail_lines = MutList[String].new()
+  tail_lines.push("fn pred() -> Bool / Async { let ch = Channel[Bool].new(); let t = await async.spawn { await ch.send(false) }; let r = match await ch.recv() { .Some(v) => v, .None => false }; ignore(await t.join()); r }")
+  tail_lines.push("fn run_shared(n: Int, cb: scoped fn(Int) -> Int / {}) -> Int / Async {")
+  tail_lines.push("  match n {")
+  i = 0
+  while i < 120 {
+    tail_lines.push("    ${i} if await pred() => ${i},")
+    i = i + 1
+  }
+  i = 0
+  while i < 120 {
+    tail_lines.push("    x if x > ${i + 1000} => x,")
+    i = i + 1
+  }
+  tail_lines.push("    -1 => cb(1),")
+  tail_lines.push("    _ => 0")
+  tail_lines.push("  }")
+  tail_lines.push("}")
+  tail_lines.push("fn main() -> Int / Async = await run_shared(-1, v => v + 1)")
+  let tail_src = tail_lines.snapshot().join("\n").concat("\n")
+  let tail_ver = match ir_source.lower("shared_tail_dispatch_120.keel", tail_src) {
+    .Ok(v) => v,
+    .Err(e) => return .Err("shared_tail_dispatch_120 lower/validate failed: ${e}")
+  }
+  let mut tail_blocks = 0
+  iv.program(tail_ver).functions.for_each(f => { tail_blocks = tail_blocks + f.blocks.len })
+  if tail_blocks > 2500 {
+    return .Err("shared_tail_dispatch_120 duplicated tails quadratically: tail_blocks=${tail_blocks}")
+  }
+
+  let red_lines = MutList[String].new()
+  red_lines.push("fn pred() -> Bool / Async { let ch = Channel[Bool].new(); let t = await async.spawn { await ch.send(false) }; let r = match await ch.recv() { .Some(v) => v, .None => false }; ignore(await t.join()); r }")
+  red_lines.push("fn run_red(opt: Option[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {")
+  red_lines.push("  match opt {")
+  red_lines.push("    .Some(v) if await pred() => v,")
+  red_lines.push("    .None => cb(1),")
+  i = 0
+  while i < 5000 {
+    red_lines.push("    x if panic(\"stop\") => 0,")
+    i = i + 1
+  }
+  red_lines.push("    x => 0")
+  red_lines.push("  }")
+  red_lines.push("}")
+  red_lines.push("fn run_div_int_5000(n: Int) -> Int / {} {")
+  red_lines.push("  match n {")
+  i = 0
+  while i < 5000 {
+    red_lines.push("    ${i} if panic(\"stop\") => 0,")
+    i = i + 1
+  }
+  red_lines.push("    _ => 1")
+  red_lines.push("  }")
+  red_lines.push("}")
+  red_lines.push("fn main() -> Int / Async = await run_red(.None, v => v + run_div_int_5000(-1))")
+  let red_src = red_lines.snapshot().join("\n").concat("\n")
+  match ir_source.lower("diverging_guards_5000.keel", red_src) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("diverging_guards_5000 lower/validate failed: ${e}")
+  }
+
+  // 6. Round 19 regressions:
+  //    (a) 25-column live-constructor tuple + Bool coverage must not blow up exponentially;
+  //    (b) Rot4 (periods 5, 7, 8, 9 -> 2,520 rotations) must be proven empty without a 1,024 cutoff,
+  //        plus RotGuarded[..., Never] monotone collapse, MutG 2-step cycle, and Bad2[Bad2[T]];
+  //    (c) Conflicting dead returns / dead `?` in inferred-return functions must be rejected.
+  let cov25_lines = MutList[String].new()
+  cov25_lines.push("enum E25 { A, B, Dead(n: Never) }")
+  let e25_tys = MutList[String].new()
+  i = 0
+  while i < 25 { e25_tys.push("E25"); i = i + 1 }
+  e25_tys.push("Bool")
+  let e25_tup = "(${e25_tys.snapshot().join(", ")})"
+  cov25_lines.push("fn cov_with_wild_true(x: ${e25_tup}) -> Int / {} {")
+  cov25_lines.push("  match x {")
+  i = 0
+  while i < 25 {
+    let mut pa = MutList[String].new()
+    let mut pb = MutList[String].new()
+    let mut j = 0
+    while j < 25 {
+      pa.push(if j == i { ".A" } else { "_" })
+      pb.push(if j == i { ".B" } else { "_" })
+      j = j + 1
+    }
+    pa.push("true")
+    pb.push("true")
+    cov25_lines.push("    (${pa.snapshot().join(", ")}) => ${i},")
+    cov25_lines.push("    (${pb.snapshot().join(", ")}) => ${i + 25},")
+    i = i + 1
+  }
+  let wild25 = MutList[String].new()
+  i = 0
+  while i < 25 { wild25.push("_"); i = i + 1 }
+  cov25_lines.push("    (${wild25.snapshot().join(", ")}, true) => 99,")
+  cov25_lines.push("    (${wild25.snapshot().join(", ")}, false) => 100")
+  cov25_lines.push("  }")
+  cov25_lines.push("}")
+  cov25_lines.push("fn cov_no_wild_true(x: ${e25_tup}) -> Int / {} {")
+  cov25_lines.push("  match x {")
+  i = 0
+  while i < 25 {
+    let mut pa = MutList[String].new()
+    let mut pb = MutList[String].new()
+    let mut j = 0
+    while j < 25 {
+      pa.push(if j == i { ".A" } else { "_" })
+      pb.push(if j == i { ".B" } else { "_" })
+      j = j + 1
+    }
+    pa.push("true")
+    pb.push("true")
+    cov25_lines.push("    (${pa.snapshot().join(", ")}) => ${i},")
+    cov25_lines.push("    (${pb.snapshot().join(", ")}) => ${i + 25},")
+    i = i + 1
+  }
+  cov25_lines.push("    (${wild25.snapshot().join(", ")}, false) => 100")
+  cov25_lines.push("  }")
+  cov25_lines.push("}")
+  cov25_lines.push("fn main() -> Int / {} = 1")
+  let cov25_src = cov25_lines.snapshot().join("\n").concat("\n")
+  match ir_source.lower("cov25_exp.keel", cov25_src) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("cov25_exp lower/validate failed: ${e}")
+  }
+
+  let r4_params = MutList[String].new()
+  let r4_rot = MutList[String].new()
+  let r4_empty_args = MutList[String].new()
+  let r4_inhab_args = MutList[String].new()
+  let groups = [("A", 5), ("B", 7), ("C", 8), ("D", 9)]
+  let mut gi = 0
+  while gi < groups.len {
+    let (prefix, glen) = groups[gi]
+    let mut k = 0
+    while k < glen {
+      r4_params.push("${prefix}${k}")
+      r4_rot.push("${prefix}${(k + 1) % glen}")
+      r4_empty_args.push(if k + 1 == glen { "Never" } else { "Int" })
+      r4_inhab_args.push(if gi == 0 { "Int" } else if k + 1 == glen { "Never" } else { "Int" })
+      k = k + 1
+    }
+    gi = gi + 1
+  }
+  let r4_decl = "record Rot4[${r4_params.snapshot().join(", ")}](hit: Result[Result[A0, B0], Result[C0, D0]], next: Rot4[${r4_rot.snapshot().join(", ")}])\n"
+  let r4_ok_src = r4_decl
+    .concat("fn dead_rot4(r: Rot4[${r4_empty_args.snapshot().join(", ")}]) -> Int / {} = match r {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("rot4_empty_2520.keel", r4_ok_src)?
+  let r4_bad_src = r4_decl
+    .concat("fn live_rot4(r: Rot4[${r4_inhab_args.snapshot().join(", ")}]) -> Int / {} = match r {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("rot4_inhab.keel", r4_bad_src, "E_EXHAUSTIVE")?
+
+  let rg_tail_args = MutList[String].new()
+  i = 0
+  while i < 19 { rg_tail_args.push("Int"); i = i + 1 }
+  rg_tail_args.push("Never")
+  let rg_extra_src =
+    "enum RotGuarded[${rot_params.snapshot().join(", ")}] { L(next: RotGuarded[${rot_never.snapshot().join(", ")}], x: T0), Rgt(next: RotGuarded[${rot_int.snapshot().join(", ")}], x: T0) }\n"
+    .concat("enum MutGA[${rot_params.snapshot().join(", ")}] { L(next: MutGB[${rot_never.snapshot().join(", ")}], x: T0), R(next: MutGB[${rot_int.snapshot().join(", ")}], x: T0) }\n")
+    .concat("enum MutGB[${rot_params.snapshot().join(", ")}] { L(next: MutGA[${rot_never.snapshot().join(", ")}], x: T0), R(next: MutGA[${rot_int.snapshot().join(", ")}], x: T0) }\n")
+    .concat("fn dead_tail(r: RotGuarded[${rg_tail_args.snapshot().join(", ")}]) -> Int / {} = match r {}\n")
+    .concat("fn live_mutg(r: MutGA[${rot_args.snapshot().join(", ")}]) -> Int / {} = match r { _ => 1 }\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("rot_guarded_tail_and_mutg.keel", rg_extra_src)?
+
+  let dead_ret_conflict =
+    "fn f(r: Result[Never, Never]) { match r { .Ok(_) => return 1, .Err(_) => return \"bad\" } }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_return_conflict.keel", dead_ret_conflict, "E_TYPE")?
+  let dead_prop_conflict =
+    "fn f(r: Result[Never, Never], o: Option[Int], x: Result[Int, String]) {\n"
+    .concat("  match r { .Ok(_) => { let _ = o?; panic(\"a\") }, .Err(_) => { let _ = x?; panic(\"b\") } }\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_prop_conflict.keel", dead_prop_conflict, "E_TYPE")?
+  let dead_ret_consistent =
+    "fn f(r: Result[Never, Never]) { match r { .Ok(_) => return 1, .Err(_) => return 2 } }\n"
+    .concat("fn use_never(r: Result[Never, Never]) -> String / {} = f(r)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  match ir_source.lower("dead_return_consistent.keel", dead_ret_consistent) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("dead_return_consistent failed: ${e}")
+  }
+
+  // 7. Round 20 regressions:
+  //    (a) 25-param branching record R[T0..T24](x: T0, l: R[..., Never], r: R[..., Int]) must prove empty in O(25) via DFS;
+  //    (b) Dead-only `?` error types must be order-independent (`Result[Int, String]` vs `Result[Int, Never]` in both arm orders);
+  //    (c) Impossible arms inside `loop` must reject conflicting `break` payloads while preserving the reachable loop type.
+  let rec25_p = MutList[String].new()
+  let rec25_l = MutList[String].new()
+  let rec25_r = MutList[String].new()
+  let rec25_args = MutList[String].new()
+  i = 0
+  while i < 25 {
+    rec25_p.push("T${i}")
+    if i > 0 { rec25_l.push("T${i}"); rec25_r.push("T${i}") }
+    rec25_args.push("Int")
+    i = i + 1
+  }
+  rec25_l.push("Never")
+  rec25_r.push("Int")
+  let rec25_src =
+    "record R25[${rec25_p.snapshot().join(", ")}](x: T0, l: R25[${rec25_l.snapshot().join(", ")}], r: R25[${rec25_r.snapshot().join(", ")}])\n"
+    .concat("record R25Rev[${rec25_p.snapshot().join(", ")}](x: T0, r: R25Rev[${rec25_r.snapshot().join(", ")}], l: R25Rev[${rec25_l.snapshot().join(", ")}])\n")
+    .concat("fn dead_r25(v: R25[${rec25_args.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn dead_r25_rev(v: R25Rev[${rec25_args.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("rec25_dfs_empty.keel", rec25_src)?
+
+  let dead_prop_order =
+    "fn f1(r: Result[Never, Never], a: Result[Int, String], b: Result[Int, Never]) {\n"
+    .concat("  match r { .Ok(_) => { let _ = a?; panic(\"a\") }, .Err(_) => { let _ = b?; panic(\"b\") } }\n")
+    .concat("}\n")
+    .concat("fn f2(r: Result[Never, Never], a: Result[Int, String], b: Result[Int, Never]) {\n")
+    .concat("  match r { .Err(_) => { let _ = b?; panic(\"b\") }, .Ok(_) => { let _ = a?; panic(\"a\") } }\n")
+    .concat("}\n")
+    .concat("fn use_f1(r: Result[Never, Never], a: Result[Int, String], b: Result[Int, Never]) -> Int / {} = f1(r, a, b)\n")
+    .concat("fn use_f2(r: Result[Never, Never], a: Result[Int, String], b: Result[Int, Never]) -> Int / {} = f2(r, a, b)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("dead_prop_order.keel", dead_prop_order)?
+
+  let dead_break_conflict_1 =
+    "fn bad(r: Result[Int, Never]) -> Int / {} = loop { match r { .Ok(v) => break v, .Err(_) => break \"bad\" } }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_break_conflict_1.keel", dead_break_conflict_1, "E_TYPE")?
+  let dead_break_conflict_2 =
+    "fn bad(r: Result[Int, Never]) -> Int / {} = loop { match r { .Err(_) => break \"bad\", .Ok(v) => break v } }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_break_conflict_2.keel", dead_break_conflict_2, "E_TYPE")?
+  let dead_break_conflict_3 =
+    "fn bad(r: Result[Never, Never]) -> String / {} = loop { match r { .Ok(_) => break 1, .Err(_) => break \"bad\" } }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_break_conflict_3.keel", dead_break_conflict_3, "E_TYPE")?
+  let dead_break_ok =
+    "fn good(r: Result[Never, Never]) -> String / {} = loop { match r { .Ok(_) => break 1, .Err(_) => break 2 } }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  match ir_source.lower("dead_break_ok.keel", dead_break_ok) {
+    .Ok(_) => unit,
+    .Err(e) => return .Err("dead_break_ok failed: ${e}")
+  }
+
+  // 8. Round 21 regressions:
+  //    (a) Provisional callback widening must re-infer U from newly reachable arms (`choose(n, k, s)` -> Int, `choose(n, k, n)` -> Never);
+  //    (b) Record R25K[K, T0..T24] with invariant K = Int and `x: Result[T0, K]` must be proven inhabited in O(25) via abstract invariant propagation.
+  let prov_cb_src =
+    "fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n"
+    .concat("fn pipe[T, U, V](a: T, k1: fn(T) -> U / {}, k2: fn(U) -> V / {}, b: T) -> V / {} = k2(k1(b))\n")
+    .concat("fn run_choose(n: Option[Never], s: Option[Int]) -> Int / {} =\n")
+    .concat("  choose(n, x => match x { .Some(_) => 1, _ => panic(\"none\") }, s)\n")
+    .concat("fn run_choose_never(n: Option[Never]) -> String / {} =\n")
+    .concat("  choose(n, x => match x { .Some(_) => 1, _ => panic(\"none\") }, n)\n")
+    .concat("fn run_pipe(n: Option[Never], s: Option[Int]) -> Int / {} =\n")
+    .concat("  pipe(n, x => match x { .Some(v) => .Some(v + 1), _ => panic(\"a\") }, y => match y { .Some(v) => v, _ => panic(\"b\") }, s)\n")
+    .concat("fn main() -> Int / {} = run_choose(.None, .Some(5)) + run_pipe(.None, .Some(10))\n")
+  await expect_eval("provisional_callback_widen.keel", prov_cb_src, "12")?
+
+  let r25k_p = MutList[String].new()
+  let r25k_l = MutList[String].new()
+  let r25k_r = MutList[String].new()
+  let r25k_inhab = MutList[String].new()
+  let r25k_empty = MutList[String].new()
+  r25k_p.push("K")
+  r25k_l.push("K")
+  r25k_r.push("K")
+  r25k_inhab.push("Int")
+  r25k_empty.push("Never")
+  i = 0
+  while i < 25 {
+    r25k_p.push("T${i}")
+    if i > 0 { r25k_l.push("T${i}"); r25k_r.push("T${i}") }
+    r25k_inhab.push("Int")
+    r25k_empty.push("Int")
+    i = i + 1
+  }
+  r25k_l.push("Never")
+  r25k_r.push("Int")
+  let r25k_decl = "record R25K[${r25k_p.snapshot().join(", ")}](x: Result[T0, K], l: R25K[${r25k_l.snapshot().join(", ")}], r: R25K[${r25k_r.snapshot().join(", ")}])\n"
+  let r25k_inhab_src = r25k_decl
+    .concat("fn bad(v: R25K[${r25k_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25k_invariant_inhab.keel", r25k_inhab_src, "E_EXHAUSTIVE")?
+  let r25k_empty_src = r25k_decl
+    .concat("fn good(v: R25K[${r25k_empty.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("r25k_invariant_empty.keel", r25k_empty_src)?
+
+  // 9. Round 22 regressions:
+  //    (a) 34-callback reverse-order widening chain (T0..T33) must converge without a 32-pass cutoff;
+  //    (b) Correlated swap invariant R[A, B, T0..T24] (and user enum Either[A, B]) must be proven inhabited in O(2) via parameter-projection;
+  //    (c) Dead statements / dead let initializers after divergence must not widen inferred function return types.
+  let c34_tps = MutList[String].new()
+  let c34_params = MutList[String].new()
+  let c34_args = MutList[String].new()
+  i = 0
+  while i < 34 {
+    c34_tps.push("T${i}")
+    c34_params.push("s${i}: T${i}")
+    c34_args.push("n")
+    i = i + 1
+  }
+  i = 32
+  while i >= 0 {
+    c34_params.push("f${i}: fn(T${i}) -> T${i + 1} / {}")
+    c34_args.push("x => x")
+    i = i - 1
+  }
+  c34_params.push("w0: T0")
+  c34_args.push("opt")
+  let c34_src =
+    "fn chain34[${c34_tps.snapshot().join(", ")}](${c34_params.snapshot().join(", ")}) -> T33 / {} = s33\n"
+    .concat("fn run34(n: Option[Never], opt: Option[Int]) -> Option[Int] / {} = chain34(${c34_args.snapshot().join(", ")})\n")
+    .concat("fn main() -> Int / {} = match run34(.None, .Some(1)) { .Some(v) => v, .None => 0 }\n")
+  expect_check_ok("chain34_widen.keel", c34_src)?
+
+  let ab_p = MutList[String].new()
+  let ab_l = MutList[String].new()
+  let ab_r = MutList[String].new()
+  let ab_inhab = MutList[String].new()
+  let ab_empty = MutList[String].new()
+  ab_p.push("A"); ab_p.push("B")
+  ab_l.push("B"); ab_l.push("A")
+  ab_r.push("B"); ab_r.push("A")
+  ab_inhab.push("Int"); ab_inhab.push("Never")
+  ab_empty.push("Never"); ab_empty.push("Never")
+  i = 0
+  while i < 25 {
+    ab_p.push("T${i}")
+    if i > 0 { ab_l.push("T${i}"); ab_r.push("T${i}") }
+    ab_inhab.push("Int")
+    ab_empty.push("Int")
+    i = i + 1
+  }
+  ab_l.push("Never")
+  ab_r.push("Int")
+  let ab_decl =
+    "enum Either2[X, Y] { L(x: X), R(y: Y) }\n"
+    .concat("record R25AB[${ab_p.snapshot().join(", ")}](x: Result[Result[A, B], T0], l: R25AB[${ab_l.snapshot().join(", ")}], r: R25AB[${ab_r.snapshot().join(", ")}])\n")
+    .concat("record R25Either[${ab_p.snapshot().join(", ")}](x: Either2[A, B], l: R25Either[${ab_l.snapshot().join(", ")}], r: R25Either[${ab_r.snapshot().join(", ")}])\n")
+  expect_check_err("r25ab_inhab.keel", ab_decl.concat("fn bad(v: R25AB[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\nfn main() -> Int / {} = 1\n"), "E_EXHAUSTIVE")?
+  expect_check_err("r25either_inhab.keel", ab_decl.concat("fn bad(v: R25Either[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\nfn main() -> Int / {} = 1\n"), "E_EXHAUSTIVE")?
+  expect_check_ok("r25ab_empty.keel", ab_decl.concat("fn good(v: R25AB[${ab_empty.snapshot().join(", ")}]) -> Int / {} = match v {}\nfn main() -> Int / {} = 1\n"))?
+
+  let dead_after_div =
+    "fn f1(r: Result[Int, Never]) { match r { .Ok(_) => panic(\"x\"), .Err(_) => 0 }; return 1 }\n"
+    .concat("fn f2(r: Result[Int, Never]) { match r { .Ok(_) => panic(\"x\"), .Err(_) => 0 }; let _ = { return 1 }; 2 }\n")
+    .concat("fn use_f1(r: Result[Int, Never]) -> String / {} = f1(r)\n")
+    .concat("fn use_f2(r: Result[Int, Never]) -> String / {} = f2(r)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("dead_stmt_after_div.keel", dead_after_div)?
+  let dead_after_div_bad =
+    "fn f(r: Result[Int, Never]) { match r { .Ok(_) => panic(\"x\"), .Err(_) => 0 }; return 1; return \"bad\" }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_stmt_after_div_bad.keel", dead_after_div_bad, "E_TYPE")?
+
+  // 10. Round 23 regressions:
+  //     (a) Recursive callback growth `grow(n, x => .Some(x))` must terminate with E_TYPE;
+  //     (b) Order-independent deferred callbacks `(a: T, read, write)` must retry `read` after `write` widens T;
+  //     (c) 11-param rotating A + 25-param shifting T (`R11_25`) must be proven inhabited in O(11) without a 10-param cutoff;
+  //     (d) Lazy forward `let` discovery after divergence must not pollute the enclosing function's live return accumulator.
+  let grow_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => .Some(x))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_recursive_cb.keel", grow_src, "E_TYPE")?
+
+  let rw_src =
+    "fn rw[T](a: T, read: fn(T) -> Int / {}, write: fn(T) -> T / {}) -> Int / {} = read(write(a))\n"
+    .concat("fn run_rw(n: Option[Never]) -> Int / {} =\n")
+    .concat("  rw(n, x => match x { .Some(v) => v + 1, _ => 0 }, x => .Some(1))\n")
+    .concat("fn main() -> Int / {} = run_rw(.None)\n")
+  await expect_eval("deferred_cb_read_write_order.keel", rw_src, "2")?
+
+  let r11_p = MutList[String].new()
+  let r11_l = MutList[String].new()
+  let r11_r = MutList[String].new()
+  let r11_args = MutList[String].new()
+  i = 0
+  while i < 11 {
+    r11_p.push("A${i}")
+    r11_l.push("A${(i + 1) % 11}")
+    r11_r.push("A${(i + 1) % 11}")
+    r11_args.push(if i == 10 { "Never" } else { "Int" })
+    i = i + 1
+  }
+  i = 0
+  while i < 25 {
+    r11_p.push("T${i}")
+    if i > 0 { r11_l.push("T${i}"); r11_r.push("T${i}") }
+    r11_args.push("Int")
+    i = i + 1
+  }
+  r11_l.push("Never")
+  r11_r.push("Int")
+  let r11_src =
+    "record R11_25[${r11_p.snapshot().join(", ")}](x: Result[Result[A0, A1], T0], l: R11_25[${r11_l.snapshot().join(", ")}], r: R11_25[${r11_r.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: R11_25[${r11_args.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r11_25_inhab.keel", r11_src, "E_EXHAUSTIVE")?
+
+  let lazy_disc_src =
+    "fn f() { panic(\"x\"); ignore(g()); let y = { return 1 }; fn g() { y } }\n"
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("lazy_let_discovery_dead.keel", lazy_disc_src)?
+
+  // 11. Round 24 regressions:
+  //     (a) Rot5 (periods 5, 7, 8, 9, 11 -> 27,720 rotations) must be proven empty without a 16,384 cutoff;
+  //     (b) Finite acyclic widening `f(n, x => x, x => nn)` (`Option[Never]` -> `Option[Option[Never]]`) must succeed;
+  //     (c) Dead `?` propagation must validate against reachable `Result[Int, Never]` even if a dead `return b` follows.
+  let r5_params = MutList[String].new()
+  let r5_rot = MutList[String].new()
+  let r5_args = MutList[String].new()
+  let g5 = [("A", 5), ("B", 7), ("C", 8), ("D", 9), ("E", 11)]
+  let mut g5i = 0
+  while g5i < g5.len {
+    let (pfx, glen) = g5[g5i]
+    let mut k = 0
+    while k < glen {
+      r5_params.push("${pfx}${k}")
+      r5_rot.push("${pfx}${(k + 1) % glen}")
+      r5_args.push(if k + 1 == glen { "Never" } else { "Int" })
+      k = k + 1
+    }
+    g5i = g5i + 1
+  }
+  let r5_src =
+    "record Rot5[${r5_params.snapshot().join(", ")}](hit: Result[Result[Result[A0, B0], Result[C0, D0]], E0], next: Rot5[${r5_rot.snapshot().join(", ")}])\n"
+    .concat("fn dead_rot5(r: Rot5[${r5_args.snapshot().join(", ")}]) -> Int / {} = match r {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("rot5_empty_27720.keel", r5_src)?
+
+  let finite_widen_src =
+    "fn f[T, U](a: T, read: fn(T) -> U / {}, write: fn(T) -> T / {}) -> U / {} = read(write(a))\n"
+    .concat("fn good(n: Option[Never], nn: Option[Option[Never]]) -> Option[Option[Never]] / {} =\n")
+    .concat("  f(n, x => x, x => nn)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("finite_acyclic_widen.keel", finite_widen_src)?
+
+  let dead_ret_prop_src =
+    "fn bad(r: Result[Int, Never], a: Result[Int, Never], b: Result[Int, String]) {\n"
+    .concat("  match r { .Ok(_) => a, .Err(_) => { let _ = b?; return b } }\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("dead_ret_cannot_widen_dead_prop.keel", dead_ret_prop_src, "E_TYPE")?
+
+  // 12. Round 25 regressions:
+  //     (a) Recursive TFn-return growth `grow(n, x => wrap(x()))` must terminate with E_TYPE;
+  //     (b) Right-associated `Result[A, Result[B, T0]]` with correlated (A, B) constants must prove inhabited in O(2);
+  //     (c) Deferred retry must recheck already-succeeded `copy: U -> T` after `write: U -> U` widens U;
+  //     (d) Independent acyclic inputs U, V widening cyclic T twice must succeed without false growth rejection.
+  let grow_fn_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn wrap[A](a: A) -> fn() -> Option[A] / {} = () => .Some(a)\n")
+    .concat("fn bad(n: fn() -> Option[Never] / {}) -> Unit / {} = grow(n, x => wrap(x()))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_tfn_return_cb.keel", grow_fn_src, "E_TYPE")?
+
+  let right_assoc_p = MutList[String].new()
+  let right_assoc_l = MutList[String].new()
+  let right_assoc_r = MutList[String].new()
+  let right_assoc_args = MutList[String].new()
+  right_assoc_p.push("A"); right_assoc_p.push("B")
+  right_assoc_l.push("Never"); right_assoc_l.push("Int")
+  right_assoc_r.push("Int"); right_assoc_r.push("Never")
+  right_assoc_args.push("Int"); right_assoc_args.push("Never")
+  i = 0
+  while i < 25 {
+    right_assoc_p.push("T${i}")
+    if i > 0 { right_assoc_l.push("T${i}"); right_assoc_r.push("T${i}") }
+    right_assoc_args.push("Int")
+    i = i + 1
+  }
+  right_assoc_l.push("Never")
+  right_assoc_r.push("Int")
+  let right_assoc_src =
+    "record R25RA[${right_assoc_p.snapshot().join(", ")}](x: Result[A, Result[B, T0]], l: R25RA[${right_assoc_l.snapshot().join(", ")}], r: R25RA[${right_assoc_r.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: R25RA[${right_assoc_args.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25_right_assoc_inhab.keel", right_assoc_src, "E_EXHAUSTIVE")?
+
+  let rcw_src =
+    "fn rcw[T, U](a: T, b: U, read: fn(T) -> Int / {}, copy: fn(U) -> T / {}, write: fn(U) -> U / {}) -> Int / {} = read(copy(write(b)))\n"
+    .concat("fn run_rcw(n: Option[Never]) -> Int / {} =\n")
+    .concat("  rcw(n, n, x => match x { .Some(v) => v + 1, _ => 0 }, y => y, z => .Some(1))\n")
+    .concat("fn main() -> Int / {} = run_rcw(.None)\n")
+  await expect_eval("deferred_cb_read_copy_write.keel", rcw_src, "2")?
+
+  let indep_widen_src =
+    "fn quad[T, U, V, S](t: T, u: U, v: V, s: S,\n"
+    .concat("                    ku: fn(T, U) -> T / {}, kv: fn(T, V) -> T / {},\n")
+    .concat("                    su: fn(S) -> U / {}, sv: fn(S) -> V / {}) -> T / {} = kv(ku(t, su(s)), sv(s))\n")
+    .concat("fn run_quad(n: Option[Never], nn: Option[Option[Never]], nnn: Option[Option[Option[Never]]]) -> Option[Option[Option[Never]]] / {} =\n")
+    .concat("  quad(n, n, n, n, (_, u) => u, (_, v) => v, _ => nn, _ => nnn)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("indep_acyclic_multi_widen.keel", indep_widen_src)?
+
+  // 13. Round 26 regressions:
+  //     (a) Box[Result[Result[A, B], T0]] wrapping R25AB must descend into nominal args and prove inhabited in O(3);
+  //     (b) Ready callbacks with lower-bound inputs must eagerly infer U for later `[]` (`pick(n, _ => [1], [])`);
+  //     (c) Component-level finite convergence `grow((n,n,n), x => (.Some(n), .Some(x.0), .Some(x.1)))` must succeed,
+  //         while cyclic `grow((n,n,n), x => (.Some(x.2), .Some(x.0), .Some(x.1)))` must fail with E_TYPE;
+  //     (d) Nested writer callback `(x => .Some(1), 0)` must widen T for direct reader callback in unified deferred queue.
+  let box_ab_src =
+    "record BoxW[T](v: T)\n"
+    .concat("record R25BoxAB[${ab_p.snapshot().join(", ")}](x: BoxW[Result[Result[A, B], T0]], l: R25BoxAB[${ab_l.snapshot().join(", ")}], r: R25BoxAB[${ab_r.snapshot().join(", ")}])\n")
+    .concat("fn bad(v: R25BoxAB[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25_box_ab_inhab.keel", box_ab_src, "E_EXHAUSTIVE")?
+
+  let pick_list_src =
+    "fn pick[T, U](a: T, k: fn(T) -> U / {}, b: U) -> U / {} = b\n"
+    .concat("fn run_pick(n: Option[Never]) -> List[Int] / {} = pick(n, _ => [1], [])\n")
+    .concat("fn main() -> Int / {} = run_pick(.None).len\n")
+  await expect_eval("eager_lb_cb_list_hint.keel", pick_list_src, "0")?
+
+  let tup_fin_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} = grow((n, n, n), x => (.Some(n), .Some(x.0), .Some(x.1)))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_tuple_finite.keel", tup_fin_src)?
+
+  let tup_cyc_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow((n, n, n), x => (.Some(x.2), .Some(x.0), .Some(x.1)))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_tuple_cyclic.keel", tup_cyc_src, "E_TYPE")?
+
+  let nested_writer_src =
+    "fn f[T](p: (fn(T) -> T / {}, Int), a: T, read: fn(T) -> Int / {}) -> Int / {} = read(p.0(a))\n"
+    .concat("fn run_nw(n: Option[Never]) -> Int / {} =\n")
+    .concat("  f((x => .Some(1), 0), n, x => match x { .Some(v) => v + 1, _ => 0 })\n")
+    .concat("fn main() -> Int / {} = run_nw(.None)\n")
+  await expect_eval("nested_writer_direct_reader.keel", nested_writer_src, "2")?
+
+  // 14. Round 27 regressions:
+  //     (a) Exponential tuple-doubling growth `grow((n,n), x => (.Some(.Some(.Some(.Some(x.0)))), .Some((x.1,x.1))))` must reject with E_TYPE;
+  //     (b) Finite 4-tuple shrinking-holes convergence `grow((n,n,n,n), x => (.Some(1),.Some(x.0),.Some(x.1),.Some(x.2)))` must succeed;
+  //     (c) Statically inhabited `(B, Result[Int, T0])` inside R25AB must not pollute projection dependencies;
+  //     (d) Dead forward-let discovery inside `recover { ... }` must not advance enclosing epoch via `base.recovered`.
+  let grow_dbl_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow((n, n), x => (.Some(.Some(.Some(.Some(x.0)))), .Some((x.1, x.1))))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_tuple_double_exp.keel", grow_dbl_src, "E_TYPE")?
+
+  let shrink_fin_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} = grow((n, n, n, n), x => (.Some(1), .Some(x.0), .Some(x.1), .Some(x.2)))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_tuple_shrink_finite.keel", shrink_fin_src)?
+
+  let ab_noise_src =
+    "record R25ABNoise[${ab_p.snapshot().join(", ")}](x: Result[Result[(A, Result[Int, T0]), B], T0], l: R25ABNoise[${ab_l.snapshot().join(", ")}], r: R25ABNoise[${ab_r.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: R25ABNoise[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25ab_inhab_noise.keel", ab_noise_src, "E_EXHAUSTIVE")?
+
+  let rec_disc_src =
+    "fn ok(ch: Channel[Int], cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n"
+    .concat("  ignore(recover { panic(\"x\"); ignore(g()); let y = await ch.recv(); fn g() { y } })\n")
+    .concat("  cb(1)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await ok(Channel[Int].new(), v => v + 1)\n")
+  await expect_eval("recover_dead_let_discovery.keel", rec_disc_src, "2")?
+
+  // 15. Round 28 regressions:
+  //     (a) Widened nested callback with polymorphic `/ e` suspension must still undergo non-provisional final recheck (`E_SCOPED_ASYNC`);
+  //     (b) 12-fold recursive tuple self-embedding `grow(n, x => .Some((x, ..., x)))` must reject immediately with E_TYPE;
+  //     (c) Unused nominal parameters in `Pick[X, Y](x: X, y: Option[Y])` must not pollute projection seeds for `R25AB`.
+  let nested_eff_src =
+    "fn run_pair[T, e: Effect](a: T, p: (fn(T, scoped fn() -> Int / {}) -> Int / e, fn(T) -> T / {})) -> Int / e =\n"
+    .concat("  p.0(p.1(a), () => 1)\n")
+    .concat("fn bad[e: Effect](n: Option[Never], susp: fn() -> Unit / e) -> Int / e =\n")
+    .concat("  run_pair(n, ((x, cb) => match x { .Some(_) => { susp(); cb() }, _ => 0 }, _ => .Some(1)))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("nested_cb_widened_scoped_async.keel", nested_eff_src, "E_SCOPED_ASYNC")?
+
+  let grow12_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => .Some((x, x, x, x, x, x, x, x, x, x, x, x)))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_12fold_self_embed.keel", grow12_src, "E_TYPE")?
+
+  let ab_pick_src =
+    "record Pick[X, Y](x: X, y: Option[Y])\n"
+    .concat("record R25Pick[${ab_p.snapshot().join(", ")}](x: Result[Result[Pick[A, T0], Pick[B, T0]], T0], l: R25Pick[${ab_l.snapshot().join(", ")}], r: R25Pick[${ab_r.snapshot().join(", ")}])\n")
+    .concat("fn bad(v: R25Pick[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25_pick_unused_param_inhab.keel", ab_pick_src, "E_EXHAUSTIVE")?
+
+  // 16. Round 29 regressions:
+  //     (a) R25ABZ with `z: R25ABZ[T0, Int, T1..T24, Int]` (backward edge A <- T0) must not blow up projection;
+  //     (b) 11-cycle R11Z with `z` adding backward edge A0 <- T0 must solve via SCC projection without pulling T0..T24;
+  //     (c) Finite cross-component tuple growth `grow((n, n), x => (.Some((n, n)), .Some((x.0, x.0))))` must converge and succeed;
+  //     (d) Earlier lower-bound callback `cmp: (x, y) => x == y` must not be rechecked before deferred strict callback `w: _ => s` widens `U`.
+  let ab_z = MutList[String].new()
+  ab_z.push("T0")
+  ab_z.push("Int")
+  let mut zi = 1
+  while zi < 25 {
+    ab_z.push("T${zi}")
+    zi = zi + 1
+  }
+  ab_z.push("Int")
+  let ab_z_src =
+    "record R25ABZ[${ab_p.snapshot().join(", ")}](x: Result[A, B], l: R25ABZ[${ab_l.snapshot().join(", ")}], r: R25ABZ[${ab_r.snapshot().join(", ")}], z: R25ABZ[${ab_z.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: R25ABZ[${ab_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r25abz_back_edge_proj.keel", ab_z_src, "E_EXHAUSTIVE")?
+
+  let r11_p = MutList[String].new()
+  let r11_l = MutList[String].new()
+  let r11_r = MutList[String].new()
+  let r11_z = MutList[String].new()
+  let r11_inhab = MutList[String].new()
+  let mut ri = 0
+  while ri < 11 {
+    r11_p.push("A${ri}")
+    let nxt = if ri == 10 { 0 } else { ri + 1 }
+    r11_l.push("A${nxt}")
+    r11_r.push("A${nxt}")
+    r11_z.push(if ri == 0 { "T0" } else { "Int" })
+    r11_inhab.push(if ri == 0 { "Never" } else { "Int" })
+    ri = ri + 1
+  }
+  ri = 0
+  while ri < 25 {
+    r11_p.push("T${ri}")
+    r11_l.push(if ri == 0 { "Int" } else { "T${ri - 1}" })
+    r11_r.push(if ri == 0 { "Never" } else { "T${ri - 1}" })
+    r11_z.push(if ri < 24 { "T${ri + 1}" } else { "Int" })
+    r11_inhab.push("Int")
+    ri = ri + 1
+  }
+  let r11_z_src =
+    "record R11Z[${r11_p.snapshot().join(", ")}](x: Result[A0, A1], l: R11Z[${r11_l.snapshot().join(", ")}], r: R11Z[${r11_r.snapshot().join(", ")}], z: R11Z[${r11_z.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: R11Z[${r11_inhab.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("r11z_scc_proj.keel", r11_z_src, "E_EXHAUSTIVE")?
+
+  let tup_cross_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} = grow((n, n), x => (.Some((n, n)), .Some((x.0, x.0))))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_tuple_cross_finite.keel", tup_cross_src)?
+
+  let cmp_defer_src =
+    "fn f[T, U, V](a: T, b: U, cmp: fn(T, U) -> Bool / {}, x: T, w: fn(V) -> U / {}, y: V) -> Bool / {} = cmp(x, w(y))\n"
+    .concat("fn ok(n: Option[Never], s: Option[Int]) -> Bool / {} = f(n, n, (x, y) => x == y, s, _ => s, 0)\n")
+    .concat("fn main() -> Bool / {} = ok(.None, .Some(1))\n")
+  await expect_eval("cb_recheck_after_deferred_strict.keel", cmp_defer_src, "true")?
+
+  // 17. Round 30 regressions:
+  //     (a) 30-param permutation bomb (`Perm30`: rotate + swap first two, 15 Never + 15 Int) must hit solver budget and conservatively report E_EXHAUSTIVE;
+  //     (b) 30-tuple where Comp 0 doubles (`grow((n,...,n), x => (.Some((x.0,x.0)), x.1, ..., x.29))`) and all-30-grow variant must reject fast with E_TYPE;
+  //     (c) Finite newly-reachable constant branch (`grow(n, x => match x { .None => nn, .Some(_) => nnn })`) and dead-stmt unlock must succeed, while unlock-then-diverge rejects with E_TYPE;
+  //     (d) Earlier `cmp: (x, y) => x == y` before `copy: x => x` in recheck loop must retry after `copy` widens `U`.
+  let p30_params = MutList[String].new()
+  let p30_rot = MutList[String].new()
+  let p30_swap = MutList[String].new()
+  let p30_args = MutList[String].new()
+  let mut p30_res = "T0"
+  let mut pi = 0
+  while pi < 30 {
+    p30_params.push("T${pi}")
+    p30_rot.push("T${(pi + 1) % 30}")
+    p30_swap.push(if pi == 0 { "T1" } else if pi == 1 { "T0" } else { "T${pi}" })
+    p30_args.push(if pi < 15 { "Never" } else { "Int" })
+    if pi > 0 { p30_res = "Result[${p30_res}, T${pi}]" }
+    pi = pi + 1
+  }
+  let p30_src =
+    "record Perm30[${p30_params.snapshot().join(", ")}](x: ${p30_res}, rot: Perm30[${p30_rot.snapshot().join(", ")}], swp: Perm30[${p30_swap.snapshot().join(", ")}])\n"
+    .concat("fn bad(v: Perm30[${p30_args.snapshot().join(", ")}]) -> Int / {} = match v {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("perm30_budget_conservative.keel", p30_src, "E_EXHAUSTIVE")?
+
+  let t30_ns = MutList[String].new()
+  let t30_keep = MutList[String].new()
+  let t30_wrap = MutList[String].new()
+  t30_keep.push(".Some((x.0, x.0))")
+  t30_wrap.push(".Some((x.0, x.0))")
+  let mut ti = 0
+  while ti < 30 {
+    t30_ns.push("n")
+    if ti > 0 {
+      t30_keep.push("x.${ti}")
+      t30_wrap.push(".Some(x.${ti})")
+    }
+    ti = ti + 1
+  }
+  let t30_keep_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow((${t30_ns.snapshot().join(", ")}), x => (${t30_keep.snapshot().join(", ")}))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_tuple30_comp0_double.keel", t30_keep_src, "E_TYPE")?
+
+  let t30_wrap_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow((${t30_ns.snapshot().join(", ")}), x => (${t30_wrap.snapshot().join(", ")}))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_tuple30_all_grow_double.keel", t30_wrap_src, "E_TYPE")?
+
+  let unlock_const_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never], nn: Option[Option[Never]], nnn: Option[Option[Option[Never]]]) -> Unit / {} =\n")
+    .concat("  grow(n, x => match x { .None => nn, .Some(_) => nnn })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_match_unlock_const.keel", unlock_const_src)?
+
+  let unlock_div_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never], nn: Option[Option[Never]]) -> Unit / {} =\n")
+    .concat("  grow(n, x => match x { .None => nn, .Some(y) => .Some(.Some(y)) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_match_unlock_then_diverge.keel", unlock_div_src, "E_TYPE")?
+
+  let dead_unlock_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(c: Bool, n0: Never, n: Option[Never], nn: Option[Option[Never]]) -> Unit / {} =\n")
+    .concat("  grow(n0, x => { if c { return n }; let _ = x; nn })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_dead_stmt_unlock_const.keel", dead_unlock_src)?
+
+  let cmp_before_copy_src =
+    "fn f[T, U](a: T, b: U, cmp: fn(T, U) -> Bool / {}, copy: fn(T) -> U / {}, x: T) -> Bool / {} = cmp(x, copy(x))\n"
+    .concat("fn ok(n: Option[Never], s: Option[Int]) -> Bool / {} = f(n, n, (x, y) => x == y, x => x, s)\n")
+    .concat("fn main() -> Bool / {} = ok(.None, .Some(1))\n")
+  await expect_eval("cb_recheck_cmp_before_copy.keel", cmp_before_copy_src, "true")?
+
+  // 18. Round 31 regressions:
+  //     (a) `Bytes.build({ ignore(await ch.recv()); b => unit })` must evaluate suspending prefix before BuilderNew (IR valid + runs cleanly);
+  //     (b) Upstream cyclic `U` widened externally (`f(n, nn, (_, u) => u, x => x, nnn)` and named-param variant) must succeed without false growth E_TYPE;
+  //     (c) `fn f() { let (true, _) = (true, panic("stop")); return 1 }` and uninhabited param `v: (Bool, Never)` must infer `Never` and lower valid IR;
+  //     (d) Large enum with 80 independent type params instantiated with Never must finish fast without cubic projection ordering.
+  let build_prefix_src =
+    "fn ok() -> Int / Async {\n"
+    .concat("  let ch = Channel[Int].new()\n")
+    .concat("  await ch.send(7)\n")
+    .concat("  let bs = Bytes.build({ ignore(await ch.recv()); b => b.push_byte(65) })\n")
+    .concat("  bs.len\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await ok()\n")
+  await expect_eval("builder_susp_prefix.keel", build_prefix_src, "1")?
+
+  let upstream_cyc_src =
+    "fn f[T, U](a: T, b: U, k: fn(T, U) -> T / {}, h: fn(U) -> U / {}, z: U) -> T / {} = k(a, h(z))\n"
+    .concat("fn f2[T, U](a: T, b: U, k: fn(T, U) -> T / {}, h: fn(T, U) -> U / {}, z: U) -> T / {} = k(a, h(a, z))\n")
+    .concat("fn ok(n: Option[Never], nn: Option[Option[Never]], nnn: Option[Option[Option[Never]]]) -> Option[Option[Option[Never]]] / {} {\n")
+    .concat("  let _ = f(n, nn, (_, u) => u, x => x, nnn)\n")
+    .concat("  let _ = f(n, nn, (t, u) => u, x => x, nnn)\n")
+    .concat("  f2(n, nn, (t, u) => u, (t, u) => u, nnn)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("upstream_cyclic_ext_widen.keel", upstream_cyc_src)?
+
+  let let_prod_div_src =
+    "fn f(v: (Bool, Never)) { match v {}; return 1 }\n"
+    .concat("fn g() -> Int / {} { let (true, _) = (true, panic(\"stop\")); 1 }\n")
+    .concat("fn use_f(v: (Bool, Never)) -> String / {} = f(v)\n")
+    .concat("fn main() -> String / {} = match recover { g() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("let_uninhab_prod_diverges.keel", let_prod_div_src, "stop")?
+  expect_check_err("nominal_uninhab_prod_no_implicit_coerce.keel",
+    "fn bad(v: (Bool, Never)) -> String / {} = v\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let e80_p = MutList[String].new()
+  let e80_v = MutList[String].new()
+  let e80_a = MutList[String].new()
+  let mut ei = 0
+  while ei < 80 {
+    e80_p.push("T${ei}")
+    e80_v.push("V${ei}(x: T${ei})")
+    e80_a.push("Never")
+    ei = ei + 1
+  }
+  let e80_src =
+    "enum E80[${e80_p.snapshot().join(", ")}] { ${e80_v.snapshot().join(", ")} }\n"
+    .concat("fn dead(e: E80[${e80_a.snapshot().join(", ")}]) -> Int / {} = match e {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("enum80_all_never_fast.keel", e80_src)?
+
+  // 19. Round 32 regressions:
+  //     (a) Readable `_` lambda parameter (`grow(n, _ => .Some(_))`) must be tracked in cycle detection and reject with E_TYPE;
+  //     (b) `eval_scoped_prefix` must honor `uninhab_stmts` for `.SLet` and `.SExpr` so `apply({ let x = p; o?; () => 1 }); panic("stop")` lowers valid IR;
+  //     (c) Annotated `let x: (Bool, Int) = (true, panic("stop")); return 1` must still detect uninhabited `actual` and infer `Never`;
+  //     (d) Acyclic 4-tuple 6-way expansion converging at 518 nodes must succeed without hitting a cyclic size cap.
+  let under_grow_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, _ => .Some(_))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_underscore_param.keel", under_grow_src, "E_TYPE")?
+
+  let scoped_prefix_uninhab_src =
+    "fn apply(cb: scoped fn() -> Int / {}) -> Int / {} = cb()\n"
+    .concat("fn f(p: (Bool, Never), o: Option[Int]) {\n")
+    .concat("  ignore(apply({ match p {}; ignore(o?); () => 1 }))\n")
+    .concat("  panic(\"stop\")\n")
+    .concat("}\n")
+    .concat("fn use_f(p: (Bool, Never), o: Option[Int]) -> String / {} = f(p, o)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("scoped_prefix_uninhab_let.keel", scoped_prefix_uninhab_src, "1")?
+
+  let let_ann_div_src =
+    "fn f() { let _: (Bool, Int) = panic(\"stop\"); return 1 }\n"
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> String / {} = match recover { use_f() } { .Err(e) => e.primary, .Ok(s) => s }\n")
+  await expect_eval("let_annotated_uninhab_actual.keel", let_ann_div_src, "stop")?
+
+  let tup_dag_518_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} =\n")
+    .concat("  grow((n, n, n, n), x => (.Some(1), .Some((x.0, x.0, x.0, x.0, x.0, x.0)), .Some((x.1, x.1, x.1, x.1, x.1, x.1)), .Some((x.2, x.2, x.2, x.2, x.2, x.2))))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_tuple_dag_518_nodes.keel", tup_dag_518_src)?
+
+  // 20. Round 33 regressions:
+  //     (a) Non-final `break` payload inside `loop` (`grow(n, x => loop { break .Some(x); unit })`) must be tracked in cycle detection and reject with E_TYPE;
+  //     (b) 30-step DAG `let b0 = x; let b1 = b0 && b0; ...; let b30 = b29 && b29; b30` must deduplicate deps (O(N), not O(2^30));
+  //     (c) Simple tuple alias `let y = x` must preserve component provenance across 13-way acyclic 4-tuple expansion (> 4096 nodes);
+  //     (d) `(panic("stop"), return 1)` must check unreachable 2nd tuple element in isolated context and infer `Never`.
+  let loop_break_grow_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => loop { break .Some(x); unit })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_loop_break_cycle.keel", loop_break_grow_src, "E_TYPE")?
+
+  let dag30_lines = MutList[String].new()
+  dag30_lines.push("let b0 = x")
+  let mut di = 1
+  while di <= 30 {
+    dag30_lines.push("let b${di} = b${di - 1} && b${di - 1}")
+    di = di + 1
+  }
+  let dag30_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok() -> Unit / {} = grow(true, x => { ${dag30_lines.snapshot().join("; ")}; b30 })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_bool_dag30_dedup.keel", dag30_src)?
+
+  let d13_0 = List[Int].build { o => let mut k = 0; while k < 13 { o.push(k); k = k + 1 } }.map(_ => "y.0").join(", ")
+  let d13_1 = List[Int].build { o => let mut k = 0; while k < 13 { o.push(k); k = k + 1 } }.map(_ => "y.1").join(", ")
+  let d13_2 = List[Int].build { o => let mut k = 0; while k < 13 { o.push(k); k = k + 1 } }.map(_ => "y.2").join(", ")
+  let tup_alias_13_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} =\n")
+    .concat("  grow((n, n, n, n), x => { let y = x; (.Some(1), .Some((${d13_0})), .Some((${d13_1})), .Some((${d13_2}))) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_tuple_alias_13way_dag.keel", tup_alias_13_src)?
+
+  let tup_dom_ret_src =
+    "fn f() { let _ = (panic(\"stop\"), return 1); panic(\"after\") }\n"
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> String / {} = match recover { use_f() } { .Err(e) => e.primary, .Ok(s) => s }\n")
+  await expect_eval("tuple_dominating_uninhab_isolates_ret.keel", tup_dom_ret_src, "stop")?
+
+  // 21. Round 34 regressions:
+  //     (a) Local `fn` capturing preceding `let y = x` (`grow(n, x => { let y = x; fn read() { y }; .Some(read()) })`) must detect self-cycle and reject with E_TYPE;
+  //     (b) `ETry` implicit return (`grow(r, x => { let _ = .Err(x)? })`) must add propagation deps to callback output graph and reject with E_TYPE;
+  //     (c) Structurally uninhabited match arm `(panic("x"), 0)` after suspending guard must not advance post-match epoch, allowing trailing scoped callback;
+  //     (d) List literal `[1, panic("stop"), 2]` and `[v]` with uninhabited element must return `Never` so `fn f() { let _ = [1, panic("stop"), 2]; return 1 }` infers `Never`.
+  let local_fn_let_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => { let y = x; fn read() { y }; .Some(read()) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_local_fn_preceding_let.keel", local_fn_let_src, "E_TYPE")?
+
+  let try_grow_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(r: Result[Int, Never]) -> Unit / {} = grow(r, x => { let _ = .Err(x)?; r })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_try_err_cycle.keel", try_grow_src, "E_TYPE")?
+
+  let susp_uninhab_arm_src =
+    "fn pred() -> Bool / Async = false\n"
+    .concat("fn run(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  let _ = match b { true if await pred() => return 0, true => panic(\"x\"), false => (0, 0) }\n")
+    .concat("  cb(42)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await run(false, v => v)\n")
+  await expect_eval("susp_guard_uninhab_arm_epoch.keel", susp_uninhab_arm_src, "42")?
+
+  let list_div_src =
+    "fn f() { let _ = [1, panic(\"stop\"), return 1]; panic(\"after\") }\n"
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> String / {} = match recover { use_f() } { .Err(e) => e.primary, .Ok(s) => s }\n")
+  await expect_eval("list_uninhab_elem_diverges.keel", list_div_src, "stop")?
+  expect_check_err("list_with_panic_not_never.keel",
+    "fn bad() -> String / {} = [1, panic(\"stop\")]\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  // 22. Round 35 regressions:
+  //     (a) Local `fn` with explicit non-final `return x; unit` and local `fn` before shadowing `let x = 0` must both detect self-cycle (`E_TYPE`);
+  //     (b) Tuple-inside-Option `grow(.Some((n,n)), x => match x { .Some(v) => .Some((.Some(n), .Some(v.0))), .None => x })` must track nested tuple components and converge;
+  //     (c) `fn f(b: Bool) { match b { true => (panic("x"), 0), false => return 1 } }` must exclude uninhabited arm from `joined` and infer `Int`;
+  //     (d) Contextual `let xs: List[Int] = [panic("x"), 1]` must check later elements against contextual `Int`, not `Never`.
+  let local_fn_ret_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => { fn read() { return x; unit }; .Some(read()) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_local_fn_explicit_ret.keel", local_fn_ret_src, "E_TYPE")?
+
+  let local_fn_shadow_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => { fn read() { x }; let x = 0; .Some(read()) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_local_fn_before_shadow.keel", local_fn_shadow_src, "E_TYPE")?
+
+  let opt_tup_fin_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn ok(n: Option[Never]) -> Unit / {} =\n")
+    .concat("  grow(.Some((n, n)), x => match x { .Some(v) => .Some((.Some(n), .Some(v.0))), .None => x })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("grow_opt_tuple_finite.keel", opt_tup_fin_src)?
+
+  let match_uninhab_join_src =
+    "fn f(b: Bool) { match b { true => panic(\"x\"), false => return 1 } }\n"
+    .concat("fn main() -> Int / {} = f(false)\n")
+  await expect_eval("match_uninhab_arm_excluded_from_join.keel", match_uninhab_join_src, "1")?
+  expect_check_err("match_tuple_never_arm_not_bottom.keel",
+    "fn bad(b: Bool) -> Int / {} = match b { true => (panic(\"x\"), 0), false => 1 }\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let list_ctx_never_src =
+    "fn f() -> Int / {} { let _: List[Int] = [panic(\"stop\"), 1]; 0 }\n"
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"ok\" }\n")
+  await expect_eval("list_contextual_never_first.keel", list_ctx_never_src, "stop")?
+
+  // 23. Round 36 regressions:
+  //     (a) Nested break payload `grow(n, x => loop { break { break .Some(x); unit } })` must detect self-cycle and reject with E_TYPE;
+  //     (b) 18-level nested block let chain `B18` must traverse linearly (single pass) without exponential blowup;
+  //     (c) `[1, panic("stop")][0]` must preserve `List[Int]` structural type so indexing still typechecks;
+  //     (d) `fn f(r: Result[Int, Never]) { ignore(match r { .Ok(_) => panic("x") }); return 1 }` must propagate divergence through `ignore` and infer `Never`.
+  let nested_brk_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => loop { break { break .Some(x); unit } })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_nested_break_cycle.keel", nested_brk_src, "E_TYPE")?
+
+  let mut b_expr = "x"
+  let mut bi = 1
+  while bi <= 18 {
+    b_expr = "{ let y${bi} = ${b_expr}; y${bi} }"
+    bi = bi + 1
+  }
+  let b18_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => .Some(${b_expr}))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_nested_block_b18_linear.keel", b18_src, "E_TYPE")?
+
+  let list_idx_div_src =
+    "fn f() -> Int / {} = [1, panic(\"stop\")][0]\n"
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"ok\" }\n")
+  await expect_eval("list_div_preserves_index_type.keel", list_idx_div_src, "stop")?
+
+  let ignore_div_src =
+    "fn f(r: Result[Int, Never]) { ignore(match r { .Ok(_) => panic(\"x\") }); return 1 }\n"
+    .concat("fn use_f(r: Result[Int, Never]) -> String / {} = f(r)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("ignore_returns_unit_not_never.keel", ignore_div_src, "E_TYPE")?
+
+  // 24. Round 37 regressions:
+  //     (a) Local `fn` result flowing through `let` (`grow(n, x => { fn read() { x }; let y = read(); .Some(y) })`) must reject with E_TYPE;
+  //     (b) `r.copy(x = o?)` on uninhabited `record R(n: Never, x: Int)` must stop lowering before dead `?` (no ICE in `family(TNever)`);
+  //     (c) `fn f() = match .Some(panic("x")) { .None => 1 }` must infer `Never` via scrutinee divergence;
+  //     (d) Diverging guard `[true, panic("x")][0]` after `await pred()` must be treated as `guard_div`, allowing scoped fallback;
+  //     (e) `fn f() { return .Some(panic("x")) }` must exclude divergent return payload and infer `Never`.
+  let fn_to_let_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn bad(n: Option[Never]) -> Unit / {} = grow(n, x => { fn read() { x }; let y = read(); .Some(y) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_local_fn_to_let_cycle.keel", fn_to_let_src, "E_TYPE")?
+
+  let copy_uninhab_src =
+    "record R(n: Never, x: Int)\n"
+    .concat("fn f(r: R) -> R / {} = r.copy(x = panic(\"cp\"))\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("copy_uninhab_base_dead_try.keel", copy_uninhab_src, "1")?
+
+  let scrut_div_match_src =
+    "fn f() -> Int / {} = match .Some(panic(\"x\")) { .None => 1 }\n"
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("match_diverging_scrutinee_never.keel", scrut_div_match_src, "x")?
+
+  let guard_div_list_src =
+    "fn pred() -> Bool / Async = true\n"
+    .concat("fn run(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async =\n")
+    .concat("  match b { true if { ignore(await pred()); panic(\"x\") } => 1, _ => cb(7) }\n")
+    .concat("fn main() -> Int / Async = await run(false, v => v)\n")
+  await expect_eval("guard_div_list_scoped_fallback.keel", guard_div_list_src, "7")?
+
+  let ret_div_payload_src =
+    "fn f() { return panic(\"x\") }\n"
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> String / {} = match recover { use_f() } { .Err(e) => e.primary, .Ok(s) => s }\n")
+  await expect_eval("return_diverging_payload_never.keel", ret_div_payload_src, "x")?
+
+  let try_empty_res_src =
+    "fn f(r: Result[Never, Never]) = r?\n"
+    .concat("fn use_f(r: Result[Never, Never]) -> Result[Never, Never] / {} = f(r)\n")
+    .concat("fn use_never(r: Result[Never, Never]) -> String / {} = match f(r) {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("try_empty_result_never_ir.keel", try_empty_res_src, "1")?
+
+  let void_ctrl_src =
+    "enum Void {}\n"
+    .concat("fn f1(v: Void) { return v }\n")
+    .concat("fn f2(v: Void) = loop { break v }\n")
+    .concat("fn f3(b: Bool, v: Void) = if b { v } else { v }\n")
+    .concat("fn use1(v: Void) -> String / {} = match f1(v) {}\n")
+    .concat("fn use2(v: Void) -> String / {} = match f2(v) {}\n")
+    .concat("fn use3(b: Bool, v: Void) -> String / {} = match f3(b, v) {}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("void_return_break_if_ir.keel", void_ctrl_src, "1")?
+  expect_check_err("void_does_not_coerce_to_string.keel",
+    "enum Void {}\nfn bad(v: Void) -> String / {} = v\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let call_arg_div_src =
+    "fn take(a: Int, b: Int) -> Int / {} = a + b\n"
+    .concat("fn f() { ignore(take(panic(\"x\"), return 1)); panic(\"after\") }\n")
+    .concat("fn use_f() -> String / {} = f()\n")
+    .concat("fn main() -> String / {} = match recover { use_f() } { .Err(e) => e.primary, .Ok(s) => s }\n")
+  await expect_eval("call_later_arg_isolated_after_div.keel", call_arg_div_src, "x")?
+
+  let method_recv_div_src =
+    "fn f() -> Int / {} = match [1, panic(\"x\")].get(0) { .None => 1 }\n"
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("method_recv_list_not_uninhabited.keel", method_recv_div_src, "E_EXHAUSTIVE")?
+
+  let await_div_guard_src =
+    "fn pred() -> Bool / Async = true\n"
+    .concat("fn run(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async =\n")
+    .concat("  match b { true if await { ignore(pred()); panic(\"x\") } => 1, _ => cb(9) }\n")
+    .concat("fn main() -> Int / Async = await run(false, v => v)\n")
+  await expect_eval("await_diverging_guard_scoped_fallback.keel", await_div_guard_src, "9")?
+
+  let lambda_div_fall_src =
+    "fn apply[T](k: fn(Int) -> T / {}) -> T / {} = k(0)\n"
+    .concat("fn main() -> Int / {} = apply(x => { if x == 0 { return 1 }; panic(\"x\") })\n")
+  await expect_eval("lambda_diverging_fallthrough_never.keel", lambda_div_fall_src, "1")?
+  expect_check_err("lambda_ignore_panic_fallthrough_unit_conflict.keel",
+    "fn apply[T](k: fn(Int) -> T / {}) -> T / {} = k(0)\nfn main() -> Int / {} = apply(x => { if x == 0 { return 1 }; ignore(panic(\"x\")) })\n",
+    "E_TYPE")?
+
+  // 26. Round 39 regressions:
+  //     (a) Local `fn` referenced via `return` inside a `let` initializer must resolve `$fn_ref` before propagating to `ret_s`;
+  //     (b) Diverging short-circuit RHS (`b && { ignore(await pred()); [true, panic("x")][0] }`) must not advance `ctx.epoch`;
+  //     (c) Unreachable block tail after uninhabited `let` (`let _ = v; .None`) must still receive bidirectional `expected` hint;
+  //     (d) `EAssign` must propagate RHS and receiver divergence (and isolate RHS when receiver diverges);
+  //     (e) Enum variant payload args and index base must isolate later operands after divergence;
+  //     (f) Scoped/generic callback block prefixes that diverge (`apply({ panic("x"); () => 1 })`) must propagate divergence.
+  let fn_ret_let_cycle_src =
+    "fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n"
+    .concat("fn test_cycle() -> Unit / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  ignore(grow(n, x => { fn read() { x }; let _ = { return .Some(read()) } }))\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_local_fn_return_in_let_cycle.keel", fn_ret_let_cycle_src, "E_TYPE")?
+
+  let short_circuit_div_epoch_src =
+    "fn pred() -> Bool / Async = true\n"
+    .concat("fn run(b: Bool, cb: scoped fn(Int) -> Int / {}) -> Int / Async {\n")
+    .concat("  let _ = b && { ignore(await pred()); panic(\"x\") }\n")
+    .concat("  cb(11)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await run(false, v => v)\n")
+  await expect_eval("short_circuit_div_rhs_epoch.keel", short_circuit_div_epoch_src, "11")?
+
+  let dead_tail_hint_src =
+    "enum Void {}\n"
+    .concat("fn f(v: Void) -> Option[Int] / {} { let _ = v; .None }\n")
+    .concat("fn g(v: Void) -> List[Int] / {} { let _ = v; [] }\n")
+    .concat("fn h() -> Int / {} { return 1; unit }\n")
+    .concat("fn main() -> Int / {} = h()\n")
+  await expect_eval("dead_tail_bidirectional_hint.keel", dead_tail_hint_src, "1")?
+
+  let assign_div_src =
+    "class Box(mut v: Int)\n"
+    .concat("fn f1() -> Int / {} {\n")
+    .concat("  let mut x = 0\n")
+    .concat("  x = panic(\"x1\")\n")
+    .concat("  x\n")
+    .concat("}\n")
+    .concat("fn f2() -> Unit / Mut {\n")
+    .concat("  let b = Box(0)\n")
+    .concat("  b.v = panic(\"x2\")\n")
+    .concat("}\n")
+    .concat("fn main() -> String / Mut =\n")
+    .concat("  match (recover { f1() }, recover { f2() }) {\n")
+    .concat("    (.Err(e1), .Err(e2)) => e1.primary.concat(\":\").concat(e2.primary),\n")
+    .concat("    _ => \"bad\"\n")
+    .concat("  }\n")
+  await expect_eval("assign_rhs_and_recv_divergence.keel", assign_div_src, "x1:x2")?
+
+  let variant_payload_div_src =
+    "enum Pair { P(a: Int, b: Int) }\n"
+    .concat("fn f1() -> Pair / {} = Pair.P(panic(\"vp\"), return .P(0, 0))\n")
+    .concat("fn f2() -> Int / {} = [1][panic(\"ix\")]\n")
+    .concat("fn main() -> String / {} =\n")
+    .concat("  match (recover { f1() }, recover { f2() }) {\n")
+    .concat("    (.Err(e1), .Err(e2)) => e1.primary.concat(\":\").concat(e2.primary),\n")
+    .concat("    _ => \"bad\"\n")
+    .concat("  }\n")
+  await expect_eval("variant_payload_and_index_div_isolation.keel", variant_payload_div_src, "vp:ix")?
+
+  let scoped_cb_prefix_div_src =
+    "fn apply(f: scoped fn() -> Int / {}) -> Int / {} = f()\n"
+    .concat("fn apply2(f: scoped fn() -> Int / {}, y: Int) -> Int / {} = f() + y\n")
+    .concat("fn applyg[T](f: scoped fn() -> T / {}) -> T / {} = f()\n")
+    .concat("fn f1() -> Int / {} = apply({ panic(\"s1\"); () => 1 })\n")
+    .concat("fn f2() -> Int / {} = apply2({ panic(\"s2\"); () => 1 }, 2)\n")
+    .concat("fn f3() -> Int / {} = applyg({ panic(\"s3\"); () => 1 })\n")
+    .concat("fn main() -> String / {} =\n")
+    .concat("  match (recover { f1() }, recover { f2() }, recover { f3() }) {\n")
+    .concat("    (.Err(e1), .Err(e2), .Err(e3)) => e1.primary.concat(\":\").concat(e2.primary).concat(\":\").concat(e3.primary),\n")
+    .concat("    _ => \"bad\"\n")
+    .concat("  }\n")
+  await expect_eval("scoped_cb_prefix_divergence.keel", scoped_cb_prefix_div_src, "s1:s2:s3")?
+
+  // 27. Round 40 regressions:
+  //     (a) `field_index` clears stale provisional `diverged` flag after widening `Option[Never]` -> `Option[Int]`;
+  //     (b) `field_index` propagates structural uninhabitedness of receiver `D` (`r.xs[0]` infers `Never`);
+  //     (c) `enum Void {}; fn f(r: Result[Void, Int]) = r?` infers `Result[Never, Int]` and terminates IR;
+  //     (d) Nested tuple components in `grow(((n, n), n), x => { let y = x.0; ((.Some(n), .Some(y.0)), n) })` are tracked independently.
+  let field_index_widen_src =
+    "record R[A](a: A, xs: List[Int])\n"
+    .concat("fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(3)\n")
+    .concat("  choose(n, x => R(match x { .Some(v) => v, .None => panic(\"x\") }, [7]).xs[0], s)\n")
+    .concat("}\n")
+  await expect_eval("field_index_clears_provisional_div.keel", field_index_widen_src, "7")?
+
+  let field_index_uninhab_recv_src =
+    "record D(n: Never, xs: List[Int])\n"
+    .concat("fn f(r: D) -> Int / {} = r.xs[0]\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("field_index_uninhabited_receiver_never.keel", field_index_uninhab_recv_src, "1")?
+
+  let try_void_ok_src =
+    "enum Void {}\n"
+    .concat("fn f(r: Result[Void, Int]) = match r? {}\n")
+    .concat("fn use_f(r: Result[Void, Int]) -> Result[Never, Int] / {} = f(r)\n")
+    .concat("fn main() -> Int / {} = match use_f(.Err(42)) { .Err(e) => e }\n")
+  await expect_eval("try_void_ok_inferred_return_ir.keel", try_void_ok_src, "42")?
+  expect_check_err("try_void_ok_bare_not_result.keel",
+    "enum Void {}\nfn f(r: Result[Void, Int]) = r?\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let nested_tuple_acyclic_grow_src =
+    "fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let _ = grow(((n, n), n), x => { let y = x.0; ((.Some(n), .Some(y.0)), n) })\n")
+    .concat("  1\n")
+    .concat("}\n")
+  await expect_eval("nested_tuple_acyclic_grow.keel", nested_tuple_acyclic_grow_src, "1")?
+
+  // 28. Round 41 regressions:
+  //     (a) Nested local `fn` preserves outer scope's `$fn_ref` token (`grow(n, x => { fn read() { x }; let y = { fn relay() { read() }; relay() }; .Some(y) })` rejected with `E_TYPE`);
+  //     (b) `Result` payload tuple components tracked independently in `CompTree` (`grow(.Ok((n, n)), x => match x { .Ok(v) => .Ok((.Some(n), .Some(v.0))), .Err(_) => x })` converges);
+  //     (c) Indexed callee shortcut propagates receiver divergence (`d.fs[0]()` infers `Never`);
+  //     (d) Single-type-arg generic method call propagates receiver divergence (`d.id[Int](1)` infers `Never`);
+  //     (e) Block tail normalizes divergence before enforcing `expected` (`fn f() -> Int / {} { ignore(panic("x")) }`).
+  let nested_local_fn_cycle_src =
+    "fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n"
+    .concat("fn test_cycle() -> Unit / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  ignore(grow(n, x => { fn read() { x }; let y = { fn relay() { read() }; relay() }; .Some(y) }))\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_nested_local_fn_cycle.keel", nested_local_fn_cycle_src, "E_TYPE")?
+
+  let result_tuple_acyclic_grow_src =
+    "fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let r: Result[(Option[Never], Option[Never]), String] = .Ok((n, n))\n")
+    .concat("  let _ = grow(r, x => match x { .Ok(v) => .Ok((.Some(n), .Some(v.0))), .Err(_) => x })\n")
+    .concat("  1\n")
+    .concat("}\n")
+  await expect_eval("result_tuple_acyclic_grow.keel", result_tuple_acyclic_grow_src, "1")?
+
+  let indexed_callee_and_generic_meth_div_src =
+    "record D(n: Never, fs: List[fn() -> Int / {}]) {\n"
+    .concat("  fn id[T](self, x: T) -> T / {} = x\n")
+    .concat("}\n")
+    .concat("fn f1(d: D) -> Int / {} = d.fs[0]()\n")
+    .concat("fn f2(d: D) -> Int / {} = d.id[Int](1)\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  await expect_eval("indexed_callee_and_generic_method_div_never.keel", indexed_callee_and_generic_meth_div_src, "1")?
+
+  let block_tail_div_norm_src =
+    "fn f() -> Int / {} { panic(\"blk\") }\n"
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("block_tail_div_normalized.keel", block_tail_div_norm_src, "blk")?
+  expect_check_err("block_tail_ignore_panic_is_unit.keel",
+    "fn f() -> Int / {} { ignore(panic(\"blk\")) }\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let div_branch_join_src =
+    "fn f1(b: Bool) -> Int / {} = match b { true => panic(\"x\"), false => 1 }\n"
+    .concat("fn f2(b: Bool) -> Int / {} = if b { panic(\"x\") } else { 2 }\n")
+    .concat("fn main() -> Int / {} = f1(false) + f2(false)\n")
+  await expect_eval("diverging_branch_join_match_if.keel", div_branch_join_src, "3")?
+  expect_check_err("if_tuple_never_branch_not_bottom.keel",
+    "fn bad(b: Bool) -> Int / {} = if b { (panic(\"x\"), 0) } else { 2 }\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let ret_break_void_try_src =
+    "enum Void {}\n"
+    .concat("fn f(r: Result[Void, Int]) { return (match r? {}) }\n")
+    .concat("fn g(r: Result[Void, Int]) { loop { break (match r? {}) } }\n")
+    .concat("fn use_f(r: Result[Void, Int]) -> Result[Never, Int] / {} = f(r)\n")
+    .concat("fn use_g(r: Result[Void, Int]) -> Result[Never, Int] / {} = g(r)\n")
+    .concat("fn main() -> Int / {} = match (use_f(.Err(10)), use_g(.Err(20))) { (.Err(a), .Err(b)) => a + b }\n")
+  await expect_eval("return_break_void_try_payload.keel", ret_break_void_try_src, "30")?
+
+  let fn_ret_tuple_grow_src =
+    "fn hold[A](a: A) -> fn() -> A / {} = () => a\n"
+    .concat("fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let _ = grow(hold((n, n)), x => hold((.Some(n), .Some(x().0))))\n")
+    .concat("  1\n")
+    .concat("}\n")
+  await expect_eval("fn_ret_tuple_acyclic_grow.keel", fn_ret_tuple_grow_src, "1")?
+
+  let nested_cb_widen_src =
+    "fn run[T](a: T, pair: (fn(T) -> Int / {}, Int), b: T) -> Int / {} = pair.0(b) + pair.1\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(41)\n")
+    .concat("  run(n, (x => match x { .Some(v) => v + 1, _ => 0 }, 0), s)\n")
+    .concat("}\n")
+  await expect_eval("nested_cb_tuple_deferred_widen.keel", nested_cb_widen_src, "42")?
+
+  // 30. Round 43 regressions:
+  //     (a) Component shortcut traverses call args for `return` control-flow deps (`grow((n, f), x => (x.1(return (.Some(x.0), x.1)), x.1))` rejected with `E_TYPE`);
+  //     (b) Expression divergence transition (`dead_nodes` tag 5) unlocks growth retry when `ignore(x)` becomes reachable;
+  //     (c) One-armed `if` and `while` body normalize divergence before checking `Unit`;
+  //     (d) Uninhabited `Err` propagation (`Result[Int, Never]` / `Result[Int, Void]`) is order-independent with `Result[Int, String]` and terminates IR `.Err` branch.
+  let call_arg_ret_cycle_src =
+    "fn grow[T](x: T, f: fn(T) -> T / {}) -> T / {} = f(x)\n"
+    .concat("fn test_cycle() -> Unit / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let f: fn(Int) -> Option[Never] / {} = _ => n\n")
+    .concat("  ignore(grow((n, f), x => (x.1(return (.Some(x.0), x.1)), x.1)))\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_err("grow_call_arg_return_cycle.keel", call_arg_ret_cycle_src, "E_TYPE")?
+
+  let div_unlock_widen_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn fixed(_: Unit) -> Option[Option[Never]] / {} = .Some(.None)\n")
+    .concat("fn ok(c: Bool, n0: Never, n: Option[Never]) -> Unit / {} =\n")
+    .concat("  grow(n0, x => if c { n } else { fixed(ignore(x)) })\n")
+    .concat("fn main() -> Int / {} = 1\n")
+  expect_check_ok("div_unlock_widen.keel", div_unlock_widen_src)?
+
+  let one_arm_if_while_div_src =
+    "fn f1(b: Bool) -> Unit / {} { if b { panic(\"x\") } }\n"
+    .concat("fn f2(b: Bool) -> Unit / {} { while b { panic(\"x\") } }\n")
+    .concat("fn main() -> Int / {} { f1(false); f2(false); 1 }\n")
+  await expect_eval("one_arm_if_while_div_body.keel", one_arm_if_while_div_src, "1")?
+  expect_check_err("one_arm_if_tuple_never_not_unit.keel",
+    "fn bad(b: Bool) -> Unit / {} { if b { (panic(\"x\"), 0) } }\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  let try_uninhab_err_order_src =
+    "fn f1(a: Result[Int, String], b: Result[Int, Never]) { let _ = a?; let _ = b?; panic(\"x\") }\n"
+    .concat("fn f2(a: Result[Int, String], b: Result[Int, Never]) { let _ = b?; let _ = a?; panic(\"x\") }\n")
+    .concat("fn f4(b: Result[Int, Never]) { let _ = b?; panic(\"x\") }\n")
+    .concat("fn use1(a: Result[Int, String], b: Result[Int, Never]) -> Result[Never, String] / {} = f1(a, b)\n")
+    .concat("fn use2(a: Result[Int, String], b: Result[Int, Never]) -> Result[Never, String] / {} = f2(a, b)\n")
+    .concat("fn use4(b: Result[Int, Never]) -> Result[Never, Never] / {} = f4(b)\n")
+    .concat("fn main() -> String / {} =\n")
+    .concat("  match (use1(.Err(\"e1\"), .Ok(1)), use2(.Err(\"e2\"), .Ok(1))) {\n")
+    .concat("    (.Err(s1), .Err(s2)) => s1.concat(\":\").concat(s2),\n")
+    .concat("    _ => \"bad\"\n")
+    .concat("  }\n")
+  await expect_eval("try_uninhab_err_order_independent.keel", try_uninhab_err_order_src, "e1:e2")?
+  expect_check_err("try_void_err_no_implicit_coerce.keel",
+    "enum Void {}\nfn bad(a: Result[Int, String], b: Result[Int, Void]) -> Result[Int, String] / {} { let _ = a?; let _ = b?; .Ok(1) }\nfn main() -> Int / {} = 1\n",
+    "E_TYPE")?
+
+  // 31. Round 44 regressions:
+  //     (a) Rebase component graph when a `Never` leaf expands structurally into a tuple (`grow(n, x => .Some((.Some(n), .Some(pick(x, (n, n)).0))))`);
+  //     (b) `partial_hint` preserves generic nominal shell `Slot[fn(T) -> Int / {}]` when deferring callback inputs;
+  //     (c) `recover { ignore(panic("x")) }` normalizes diverging body success type to `Never` (`Result[Never, Failure]`).
+  let leaf_expand_tuple_grow_src =
+    "fn pick[A](x: Option[A], d: A) -> A / {} = match x { .Some(v) => v, .None => d }\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow(n, x => .Some((.Some(n), .Some(pick(x, (n, n)).0))))\n")
+    .concat("  1\n")
+    .concat("}\n")
+  await expect_eval("leaf_expand_tuple_acyclic_grow.keel", leaf_expand_tuple_grow_src, "1")?
+
+  let nominal_cb_hint_src =
+    "enum Slot[A] { Full(v: A) }\n"
+    .concat("fn run[T](a: T, b: Slot[fn(T) -> Int / {}], z: T) -> Int / {} =\n")
+    .concat("  match b { .Full(f) => f(z) }\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(41)\n")
+    .concat("  run(n, .Full(x => match x { .Some(v) => v + 1, _ => 0 }), s)\n")
+    .concat("}\n")
+  await expect_eval("nominal_generic_cb_hint_deferred.keel", nominal_cb_hint_src, "42")?
+
+  let recover_div_body_src =
+    "fn main() -> String / {} =\n"
+    .concat("  match recover { panic(\"rec\") } { .Err(e) => e.primary }\n")
+  await expect_eval("recover_diverging_body_never_ok.keel", recover_div_body_src, "rec")?
+  expect_check_err("recover_ignore_panic_is_result_unit.keel",
+    "fn main() -> String / {} = match recover { ignore(panic(\"rec\")) } { .Err(e) => e.primary }\n",
+    "E_EXHAUSTIVE")?
+
+  // 32. Round 45 regressions:
+  //     (a) Partial nominal hint does not leak `$_` (`enum Duo[A, B] { Both(a: A, b: B) }; get(.Both(1, "oops"))` rejected cleanly);
+  //     (b) Final callback recheck preserves inferred-return semantics for impossible dead returns (`apply(() => match r { .Ok(x) => x, .Err(_) => { return Option.Some(1) } })`);
+  //     (c) Short-circuit `&&` / `||` accepts `Never` operands (`b && panic("stop")`);
+  //     (d) Annotated `let x: Int = ignore(panic("stop"))` normalizes divergence before checking `Int`.
+  let partial_nominal_hole_src =
+    "enum Duo[A, B] { Both(a: A, b: B) }\n"
+    .concat("fn get[T](p: Duo[Int, T]) -> Int / {} = match p { .Both(a, _) => a }\n")
+    .concat("fn main() -> Int / {} = get(.Both(1, \"oops\"))\n")
+  expect_check_err("partial_nominal_hole_no_leak.keel", partial_nominal_hole_src, "E_TYPE")?
+
+  let cb_recheck_inferred_dead_ret_src =
+    "fn apply[T](k: fn() -> T / {}) -> T / {} = k()\n"
+    .concat("fn run(r: Result[Option[Never], Never]) -> Option[Never] / {} =\n")
+    .concat("  apply(() => match r { .Ok(x) => x, .Err(_) => { return Option.Some(1) } })\n")
+    .concat("fn main() -> Int / {} = match run(.Ok(.None)) { .None => 1 }\n")
+  await expect_eval("cb_recheck_inferred_dead_return.keel", cb_recheck_inferred_dead_ret_src, "1")?
+
+  let short_circuit_never_rhs_src =
+    "fn f(b: Bool) -> Bool / {} = b && panic(\"stop\")\n"
+    .concat("fn g(b: Bool) -> Bool / {} = b || panic(\"stop\")\n")
+    .concat("fn main() -> Int / {} = if !f(false) && g(true) { 1 } else { 0 }\n")
+  await expect_eval("short_circuit_never_rhs.keel", short_circuit_never_rhs_src, "1")?
+
+  let let_ann_div_src =
+    "fn f() -> Int / {} { let x: Int = panic(\"letd\"); x }\n"
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("let_annotated_diverging_init.keel", let_ann_div_src, "letd")?
+  expect_check_err("let_annotated_ignore_panic_is_unit.keel",
+    "fn f() -> Int / {} { let x: Int = ignore(panic(\"letd\")); x }\nfn main() -> Int / {} = 1\n", "E_TYPE")?
+
+  // 33. Round 46 regressions:
+  //     (a) Depth-30 nested `id((eN-1, 0)).0` inside widening callback runs in linear time via `DepCache` memoization;
+  //     (b) `fn f(r: Result[Int, Never]) -> Option[Never] / {} = match r { .Ok(_) => .None, .Err(_) => .None }` preserves concrete `.None` hint on impossible arm;
+  //     (c) `ignore(recover { await ch.send(panic("x")) }); cb()` does not advance recovery epoch when argument diverges before call executes.
+  let mut deep_expr = "x"
+  i = 0
+  while i < 16 {
+    deep_expr = "id((${deep_expr}, 0)).0"
+    i = i + 1
+  }
+  let deep_id_cb_src =
+    "fn id[A](a: A) -> A / {} = a\n"
+    .concat("fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(7)\n")
+    .concat("  match choose(n, x => ${deep_expr}, s) { .Some(v) => v, .None => 0 }\n")
+    .concat("}\n")
+  await expect_eval("deep_nested_id_cb_linear.keel", deep_id_cb_src, "7")?
+
+  let dead_arm_none_hint_src =
+    "fn f(r: Result[Int, Never]) -> Option[Never] / {} = match r { .Ok(_) => .None, .Err(_) => .None }\n"
+    .concat("fn main() -> Int / {} = match f(.Ok(1)) { .None => 1 }\n")
+  await expect_eval("dead_arm_none_option_never_hint.keel", dead_arm_none_hint_src, "1")?
+
+  let recover_div_arg_no_susp_src =
+    "fn run(ch: Channel[Int], cb: scoped fn() -> Int / {}) -> Int / Async {\n"
+    .concat("  ignore(recover { await ch.send(panic(\"x\")) })\n")
+    .concat("  cb()\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async {\n")
+    .concat("  let ch = Channel[Int].new()\n")
+    .concat("  await run(ch, () => 99)\n")
+    .concat("}\n")
+  await expect_eval("recover_diverging_call_arg_no_susp.keel", recover_div_arg_no_susp_src, "99")?
+
+  // 34. Round 47 regressions:
+  //     (a) Generic enum constructor non-lambda payload `.Full(42)` for `Slot[fn(T) -> Int / {}]` is revalidated and rejected with `E_TYPE`;
+  //     (b) Structurally uninhabited final call argument (`ch.send(dead())` on `Channel[Void]`) terminates IR before emitting `ChannelOp("send")`;
+  //     (c) Final callback recheck preserves concrete `Option[Never]` component in `(Option[Never], T)` (`pick(() => (.None, 1))`);
+  //     (d) Diverging method receiver preserves enclosing `saw` for `await` (`await (ch, panic("x")).0.send(1)`);
+  //     (e) `net.sleep_ms(panic("x"))` inside `recover` isolates suspension epoch when argument diverges.
+  let nominal_bad_payload_src =
+    "enum Slot[A] { Full(v: A) }\n"
+    .concat("fn run[T](a: T, b: Slot[fn(T) -> Int / {}], z: T) -> Int / {} =\n")
+    .concat("  match b { .Full(f) => f(z) }\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(41)\n")
+    .concat("  run(n, .Full(42), s)\n")
+    .concat("}\n")
+  expect_check_err("nominal_bad_non_lambda_payload.keel", nominal_bad_payload_src, "E_TYPE")?
+
+  let void_final_arg_channel_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"v\")\n")
+    .concat("fn run(ch: Channel[Void], cb: scoped fn() -> Int / {}) -> Int / Async {\n")
+    .concat("  ignore(recover { await ch.send(match dead() {}) })\n")
+    .concat("  cb()\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async {\n")
+    .concat("  let ch = Channel[Void].new()\n")
+    .concat("  await run(ch, () => 77)\n")
+    .concat("}\n")
+  await expect_eval("void_final_arg_channel_send_no_susp.keel", void_final_arg_channel_src, "77")?
+
+  let pick_partial_never_tuple_src =
+    "fn pick[T](k: fn() -> (Option[Never], T) / {}) -> T / {} = k().1\n"
+    .concat("fn main() -> Int / {} = pick(() => (.None, 1))\n")
+  await expect_eval("pick_tuple_concrete_option_never_hint.keel", pick_partial_never_tuple_src, "1")?
+
+  let await_div_recv_src =
+    "fn run(ch: Channel[Int]) -> Int / Async {\n"
+    .concat("  await (ch, panic(\"rv\")).0.send(1)\n")
+    .concat("  0\n")
+    .concat("}\n")
+    .concat("fn main() -> String / Async {\n")
+    .concat("  let ch = Channel[Int].new()\n")
+    .concat("  match recover { await run(ch) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("}\n")
+  await expect_eval("await_diverging_receiver_preserves_saw.keel", await_div_recv_src, "rv")?
+
+  let net_div_arg_no_susp_src =
+    "fn run(cb: scoped fn() -> Int / {}) -> Int / {IO, Async} {\n"
+    .concat("  ignore(recover { await net.sleep_ms(panic(\"ns\")) })\n")
+    .concat("  cb()\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {IO, Async} = await run(() => 88)\n")
+  await expect_eval("net_builtin_div_arg_no_susp.keel", net_div_arg_no_susp_src, "88")?
+
+  // 35. Round 48 regressions:
+  //     (a) Nested enum payload recheck snapshots `epoch` BEFORE evaluating suspending payload (`cb(); await net.sleep_ms(1); x => a`);
+  //     (b) `async.spawn` with diverging argument inside `recover` isolates suspension epoch (`ignore(recover { await async.spawn(panic("x")) }); cb()`);
+  //     (c) Live `?` inference joins propagated error types order-independently when propagation alone determines the return type.
+  let nominal_payload_epoch_src =
+    "enum Slot[A] { Full(v: A) }\n"
+    .concat("fn run[T](a: T, b: Slot[fn(T) -> Int / {}], z: T) -> Int / {} =\n")
+    .concat("  match b { .Full(f) => f(z) }\n")
+    .concat("fn go(cb: scoped fn() -> Int / {}) -> Int / {IO, Async} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(1)\n")
+    .concat("  run(n, .Full({ let a = cb(); ignore(await net.sleep_ms(1)); x => a }), s)\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {IO, Async} = await go(() => 55)\n")
+  await expect_eval("nominal_payload_recheck_before_epoch.keel", nominal_payload_epoch_src, "55")?
+
+  let spawn_div_arg_no_susp_src =
+    "fn go(cb: scoped fn() -> Int / {}) -> Int / Async {\n"
+    .concat("  ignore(recover { await async.spawn(panic(\"sp\")) })\n")
+    .concat("  cb()\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / Async = await go(() => 66)\n")
+  await expect_eval("async_spawn_div_arg_no_susp.keel", spawn_div_arg_no_susp_src, "66")?
+
+  let live_try_join_order_src =
+    "fn f1(c: Bool, a: Result[Never, Option[Int]], b: Result[Never, Option[Never]]) = if c { a? } else { b? }\n"
+    .concat("fn f2(c: Bool, a: Result[Never, Option[Int]], b: Result[Never, Option[Never]]) = if c { b? } else { a? }\n")
+    .concat("fn use1(c: Bool, a: Result[Never, Option[Int]], b: Result[Never, Option[Never]]) -> Result[Never, Option[Int]] / {} = f1(c, a, b)\n")
+    .concat("fn use2(c: Bool, a: Result[Never, Option[Int]], b: Result[Never, Option[Never]]) -> Result[Never, Option[Int]] / {} = f2(c, a, b)\n")
+    .concat("fn main() -> Int / {} =\n")
+    .concat("  match (use1(true, .Err(.Some(10)), .Err(.None)), use2(false, .Err(.Some(20)), .Err(.None))) {\n")
+    .concat("    (.Err(.Some(x)), .Err(.Some(y))) => x + y,\n")
+    .concat("    _ => 0\n")
+    .concat("  }\n")
+  await expect_eval("live_try_join_err_order_independent.keel", live_try_join_order_src, "30")?
+
+  // 36. Round 49 regressions:
+  //     (a) Trailing call `take(stop { 1 })` does not collide in `uninhab_stmts` between `.ECall` and `.ELambda` sharing a Span;
+  //     (b) `fn main() -> Int / {} = run { dead() }` does not clear callback body's uninhabited marker via shared Span;
+  //     (c) `pick(xs, () => .None)` with `xs: List[Option[Never]]` and covariant `pick2(Option[Never].None, () => .None)` keep `Option` hint in recheck.
+  let trailing_stop_call_src =
+    "fn take(x: Int) -> Int / {} = x\n"
+    .concat("fn stop(f: fn() -> Int / {}) -> Never / {} = panic(\"stopped:\".concat(f().to_string()))\n")
+    .concat("fn main() -> String / {} = match recover { take(stop { 1 }) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("trailing_call_stop_no_span_collision.keel", trailing_stop_call_src, "stopped:1")?
+
+  let trailing_fn_body_dead_cb_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"dead\")\n")
+    .concat("fn run(f: fn() -> Int / {}) -> Int / {} = 42\n")
+    .concat("fn main() -> Int / {} = run { match dead() {} }\n")
+  await expect_eval("trailing_fn_body_uninhab_cb_no_collision.keel", trailing_fn_body_dead_cb_src, "42")?
+  expect_check_err("trailing_fn_body_void_no_coerce.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"dead\")\nfn run(f: fn() -> Int / {}) -> Int / {} = 42\nfn main() -> Int / {} = run { dead() }\n",
+    "E_TYPE")?
+
+  let pick_inv_option_never_src =
+    "fn pick[T](xs: List[T], k: fn() -> T / {}) -> T / {} = k()\n"
+    .concat("fn pick2[T](a: T, k: fn() -> T / {}) -> T / {} = k()\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let xs: List[Option[Never]] = []\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let a: Option[Never] = pick(xs, () => .None)\n")
+    .concat("  let b: Option[Never] = pick2(n, () => .None)\n")
+    .concat("  let c: Option[Int] = pick2(n, () => .Some(10))\n")
+    .concat("  let d: Option[Int] = pick2(n, () => if true { .Some(20) } else { .None })\n")
+    .concat("  let e: (Option[Never], Option[Int]) = pick2((n, n), () => (.None, .Some(61)))\n")
+    .concat("  match (a, b, c, d, e) { (.None, .None, .Some(x), .Some(y), (.None, .Some(z))) => x + y + z, _ => 0 }\n")
+    .concat("}\n")
+  await expect_eval("pick_inv_and_cov_option_never_recheck.keel", pick_inv_option_never_src, "91")?
+
+  let pick_inv_reject_some_src =
+    "fn pick[T](xs: List[T], k: fn() -> T / {}) -> T / {} = k()\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let xs: List[Option[Never]] = []\n")
+    .concat("  ignore(pick(xs, () => .Some(1)))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("pick_inv_option_never_rejects_some.keel", pick_inv_reject_some_src, "E_TYPE")?
+
+  // 37. Round 50 regressions:
+  //     (a) `await die()` where `die() -> Void / Async` normalizes divergence before expected-type check AND suppresses `AsyncAwait`;
+  //     (b) `unsafe { die() }` where `die() -> Void` normalizes divergence before expected-type check.
+  let await_void_return_int_src =
+    "enum Void {}\n"
+    .concat("fn die() -> Void / {IO, Async} {\n")
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  panic(\"ad\")\n")
+    .concat("}\n")
+    .concat("fn f() -> Int / {IO, Async} = match await die() {}\n")
+    .concat("fn main() -> String / {IO, Async} = match recover { await f() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("await_void_div_norm.keel", await_void_return_int_src, "ad")?
+  expect_check_err("await_void_no_implicit_coerce.keel",
+    "enum Void {}\nfn die() -> Void / {IO, Async} { ignore(await net.sleep_ms(1)); panic(\"ad\") }\nfn f() -> Int / {IO, Async} = await die()\nfn main() -> Int / {} = 1\n",
+    "E_TYPE")?
+
+  let await_void_susp_reject_src =
+    "enum Void {}\n"
+    .concat("fn die() -> Void / {IO, Async} {\n")
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  panic(\"ad\")\n")
+    .concat("}\n")
+    .concat("fn run(cb: scoped fn() -> Int / {}) -> Int / {IO, Async} {\n")
+    .concat("  ignore(recover { await die() })\n")
+    .concat("  cb()\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {IO, Async} = await run(() => 7)\n")
+  expect_check_err("await_void_susp_rejects_scoped_cb.keel", await_void_susp_reject_src, "E_SCOPED_ASYNC")?
+
+  let unsafe_void_return_int_src =
+    "enum Void {}\n"
+    .concat("fn die() -> Void / {} = panic(\"ud\")\n")
+    .concat("fn f() -> Int / {} = match unsafe { die() } {}\n")
+    .concat("fn main() -> String / {} = match recover { f() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("unsafe_void_div_norm.keel", unsafe_void_return_int_src, "ud")?
+  expect_check_err("unsafe_void_no_implicit_coerce.keel",
+    "enum Void {}\nfn die() -> Void / {} = panic(\"ud\")\nfn f() -> Int / {} = unsafe { die() }\nfn main() -> Int / {} = 1\n",
+    "E_TYPE")?
+
+  // 38. Round 51 regressions:
+  //     (a) 65-element finite acyclic tuple expansion above the 64-leaf rebase cutoff still converges cleanly;
+  //     (b) `pick2(n, () => .None)` with `n: Option[fn() -> Never / {}]` and `Option[fn() -> Never / IO]` restores callback effect rows.
+  let pad63 = MutList[String].new()
+  let mut p63 = 0
+  while p63 < 63 { pad63.push("n"); p63 = p63 + 1 }
+  let pad63_s = pad63.snapshot().join(", ")
+  let wide65_src =
+    "fn pick[A](a: Option[A], d: A) -> A / {} = match a { .Some(v) => v, .None => d }\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow(n, x => .Some((.Some(n), .Some(pick(x, (n, n, ").concat(pad63_s).concat(")).0), ").concat(pad63_s).concat(")))\n")
+    .concat("  65\n")
+    .concat("}\n")
+  await expect_eval("wide_65_tuple_finite_widening.keel", wide65_src, "65")?
+
+  let pick2_fn_none_src =
+    "fn pick2[T](a: T, k: fn() -> T / {}) -> T / {} = k()\n"
+    .concat("fn main() -> Int / IO {\n")
+    .concat("  let n1: Option[fn() -> Never / {}] = .None\n")
+    .concat("  let n2: Option[fn() -> Never / IO] = .None\n")
+    .concat("  let a: Option[fn() -> Never / {}] = pick2(n1, () => .None)\n")
+    .concat("  let b: Option[fn() -> Never / IO] = pick2(n2, () => .None)\n")
+    .concat("  let c: Option[fn() -> Int / {}] = pick2(n1, () => .Some(() => 7))\n")
+    .concat("  match (a, b, c) { (.None, .None, .Some(f)) => f(), _ => 0 }\n")
+    .concat("}\n")
+  await expect_eval("pick2_option_fn_never_none_effect_row.keel", pick2_fn_none_src, "7")?
+
+  // 39. Round 52 regressions:
+  //     (a) `pick2(n, () => .None)` preserves `Sendable` on `Option[Sendable fn() -> Never / {}]`;
+  //     (b) `pick2(k, () => .Ok)` with `k: fn(Int) -> Result[Int, Never] / {} = .Ok` fills `$_n` in first-class constructor target;
+  //     (c) 2050-element finite acyclic tuple widening (> 4096 nodes) still converges cleanly, while cyclic 65-element rejects with E_TYPE.
+  let pick2_sendable_and_ctor_src =
+    "fn pick2[T](a: T, k: fn() -> T / {}) -> T / {} = k()\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let ns: Option[Sendable fn() -> Never / {}] = .None\n")
+    .concat("  let bs: Option[Sendable fn() -> Never / {}] = pick2(ns, () => .None)\n")
+    .concat("  let k: fn(Int) -> Result[Int, Never] / {} = .Ok\n")
+    .concat("  let k2: fn(Int) -> Result[Int, Never] / {} = pick2(k, () => .Ok)\n")
+    .concat("  match (bs, k2(52)) { (.None, .Ok(v)) => v, _ => 0 }\n")
+    .concat("}\n")
+  await expect_eval("pick2_sendable_none_and_first_class_ctor.keel", pick2_sendable_and_ctor_src, "52")?
+
+  let pad2048 = MutList[String].new()
+  let mut p2048 = 0
+  while p2048 < 2048 { pad2048.push("n"); p2048 = p2048 + 1 }
+  let pad2048_s = pad2048.snapshot().join(", ")
+  let wide2050_src =
+    "fn pick[A](a: Option[A], d: A) -> A / {} = match a { .Some(v) => v, .None => d }\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow(n, x => .Some((.Some(n), .Some(pick(x, (n, n, ").concat(pad2048_s).concat(")).0), ").concat(pad2048_s).concat(")))\n")
+    .concat("  2050\n")
+    .concat("}\n")
+  await expect_eval("wide_2050_tuple_finite_widening.keel", wide2050_src, "2050")?
+
+  let cyc65_src =
+    "fn pick[A](a: Option[A], d: A) -> A / {} = match a { .Some(v) => v, .None => d }\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow(n, x => .Some((.Some(pick(x, (n, n, ").concat(pad63_s).concat(")).0), n, ").concat(pad63_s).concat(")))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("cyclic_65_tuple_rejected.keel", cyc65_src, "E_TYPE")?
+
+  // 40. Round 53 regressions:
+  //     (a) Bare generic callback formal `pick[T](a: T, b: T)` preserves inferred-return dead-return semantics in final recheck;
+  //     (b) Newly unlocked dead-branch finite expansion > 4096 type nodes (`big` doubled 11 times) converges cleanly.
+  let bare_cb_dead_ret_src =
+    "fn pick[T](a: T, b: T) -> T / {} = b\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let a: fn() -> Option[Never] / {} = () => n\n")
+    .concat("  let r: Result[Option[Never], Never] = .Ok(n)\n")
+    .concat("  let f = pick(a, () => match r { .Ok(x) => x, .Err(_) => return .Some(1) })\n")
+    .concat("  match f() { .None => 53 }\n")
+    .concat("}\n")
+  await expect_eval("bare_cb_inferred_dead_ret_recheck.keel", bare_cb_dead_ret_src, "53")?
+
+  let unlocked_big_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn run(b: Bool) -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let nn: Option[Option[Never]] = .Some(n)\n")
+    .concat("  let b1 = (n, n); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let big = (b10, b10)\n")
+    .concat("  grow(n, x => match x { .None => if b { x } else { nn }, .Some(_) => .Some(.Some(big)) })\n")
+    .concat("  54\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = run(true)\n")
+  await expect_eval("unlocked_branch_big_finite_expansion.keel", unlocked_big_src, "54")?
+
+  // 41. Round 54 regressions:
+  //     (a) Acyclic component copy of a 12-doubled concrete tuple `big` (`> 4096` nodes) rebases cleanly and converges;
+  //     (b) Diverging receiver isolates `saw` from unreachable async arguments (`await [1, panic("x")].get(idx())` -> `E_REDUNDANT_AWAIT`).
+  let big_int_copy_src =
+    "fn pick[A](a: Option[A], d: A) -> A / {} = match a { .Some(v) => v, .None => d }\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let b1 = (1, 1); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let b11 = (b10, b10); let big = (b11, b11)\n")
+    .concat("  grow(n, x => .Some((.Some(big), .Some(pick(x, (n, n)).0))))\n")
+    .concat("  55\n")
+    .concat("}\n")
+  await expect_eval("big_int_tuple_acyclic_copy.keel", big_int_copy_src, "55")?
+
+  let div_recv_sync_method_async_arg_src =
+    "fn idx() -> Int / {IO, Async} {\n"
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  0\n")
+    .concat("}\n")
+    .concat("fn bad() -> Int / {IO, Async} = await (panic(\"x\") + idx())\n")
+    .concat("fn main() -> Int / {IO, Async} = await bad()\n")
+  expect_check_err("div_recv_sync_method_async_arg_redundant_await.keel", div_recv_sync_method_async_arg_src, "E_REDUNDANT_AWAIT")?
+
+  // 42. Round 55 regressions:
+  //     (a) 4-layer wrapped finite tuple widening preserves component dependencies past depth 4;
+  //     (b) Nested callback inside `(fn() -> T / {}, Int)` retains inferred-return dead-return semantics during recheck;
+  //     (c) `take([panic("x"), false])` against `List[(Int, T)]` does not promote partial `(Int, $_)` hint and rejects with `E_TYPE`;
+  //     (d) Pending scoped callback `apply(cb, { ignore(await pred()); return 1 })` skips pending check when the later arg diverges.
+  let wrapped4_tuple_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let init = (((((n, n, n), 0), 0), 0), 0)\n")
+    .concat("  grow(init, x => {\n")
+    .concat("    let ((((t, _), _), _), _) = x\n")
+    .concat("    (((((.Some(n), .Some(t.0), .Some(t.1)), 0), 0), 0), 0)\n")
+    .concat("  })\n")
+    .concat("  56\n")
+    .concat("}\n")
+  await expect_eval("wrapped_depth4_tuple_finite_widening.keel", wrapped4_tuple_src, "56")?
+
+  let nested_cb_dead_ret_src =
+    "fn apply[T](p: (fn() -> T / {}, Int)) -> T / {} = p.0()\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let r: Result[Option[Never], Never] = .Ok(n)\n")
+    .concat("  let o = apply((() => match r { .Ok(x) => x, .Err(_) => return .Some(1) }, 0))\n")
+    .concat("  match o { .None => 57 }\n")
+    .concat("}\n")
+  await expect_eval("nested_tuple_cb_inferred_dead_ret.keel", nested_cb_dead_ret_src, "57")?
+
+  let list_partial_hint_never_src =
+    "fn take[T](xs: List[(Int, T)], y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take([panic(\"x\"), false], 1)\n")
+  expect_check_err("list_never_first_partial_hint_rejects_bad_elem.keel", list_partial_hint_never_src, "E_TYPE")?
+
+  let pending_scoped_div_arg_src =
+    "fn pred() -> Bool / {IO, Async} {\n"
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  true\n")
+    .concat("}\n")
+    .concat("fn apply(cb: scoped fn() -> Int / {}, x: Int) -> Int / {} = cb() + x\n")
+    .concat("fn go(cb: scoped fn() -> Int / {}) -> Int / {IO, Async} {\n")
+    .concat("  apply(cb, { ignore(await pred()); return 58 })\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {IO, Async} = await go(() => 1)\n")
+  await expect_eval("pending_scoped_cb_diverging_susp_arg.keel", pending_scoped_div_arg_src, "58")?
+
+  // 43. Round 56 regressions:
+  //     (a) `grow(n, x => .Some((x, 0)))` rejects immediately against the original recursive component (not creating fresh paths);
+  //     (b) 65-element tuple combined with 12-doubled `big` (`grow((n,n,...), x => (.Some(big), .Some(x.0), ...))`) converges cleanly;
+  //     (c) `defer { ignore(cb()) }; await ch.send(dead())` succeeds because lowering stops before sending;
+  //     (d) `take(ignore(panic("x")))` normalizes proven divergence to `Never` before checking `Int` parameter.
+  let grow_pair_rec_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow(n, x => .Some((x, 0)))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("grow_pair_recursive_fast_reject.keel", grow_pair_rec_src, "E_TYPE")?
+
+  let wide65_big_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let b1 = (1, 1); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let b11 = (b10, b10); let big = (b11, b11)\n")
+    .concat("  grow((n, n, ").concat(pad63_s).concat("), x => (.Some(big), .Some(x.0), ").concat(pad63_s).concat("))\n")
+    .concat("  59\n")
+    .concat("}\n")
+  await expect_eval("wide_65_tuple_with_big_converges.keel", wide65_big_src, "59")?
+
+  let defer_scoped_unreach_send_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"ds\")\n")
+    .concat("fn go(ch: Channel[Void], cb: scoped fn() -> Int / {}) -> Int / Async {\n")
+    .concat("  defer { ignore(cb()) }\n")
+    .concat("  await ch.send(match dead() {})\n")
+    .concat("  0\n")
+    .concat("}\n")
+    .concat("fn main() -> String / Async {\n")
+    .concat("  let ch = Channel[Void].new()\n")
+    .concat("  match recover { await go(ch, () => 1) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("}\n")
+  await expect_eval("defer_scoped_cb_unreachable_channel_send.keel", defer_scoped_unreach_send_src, "ds")?
+
+  let take_never_panic_src =
+    "fn take(x: Int) -> Int / {} = x\n"
+    .concat("fn main() -> String / {} = match recover { take(panic(\"tp\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("take_never_panic_arg.keel", take_never_panic_src, "tp")?
+  expect_check_err("take_ignore_panic_is_unit.keel",
+    "fn take(x: Int) -> Int / {} = x\nfn main() -> Int / {} = take(ignore(panic(\"tp\")))\n", "E_TYPE")?
+
+  // 44. Round 57 regressions:
+  //     (a) Tuple containing deferred callback with unchanged `T = Option[Never]` still substitutes fresh tparam on enclosing tuple;
+  //     (b) `take[T](a: Option[T], b: T)` with `take(ignore(panic("x")), 1)` normalizes divergence during recheck too;
+  //     (c) `defer { ignore(cb()) }; take(panic("x"), await pred())` clears `defers` in `iso_unreachable` for unreachable arg 2;
+  //     (d) `make[T](a: T, k: fn() -> List[T] / {})` with `make(n, () => [])` restores `Never` via `fill_never_holes` on empty list.
+  let tuple_deferred_unchanged_t_src =
+    "fn run[T](a: T, b: (fn(T) -> Int / {}, Int), z: T) -> Int / {} = b.0(z) + b.1\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  run(n, (x => 60, 1), n)\n")
+    .concat("}\n")
+  await expect_eval("tuple_deferred_cb_unchanged_tparam_subst.keel", tuple_deferred_unchanged_t_src, "61")?
+
+  let generic_take_never_panic_src =
+    "fn take[T](a: Option[T], b: T) -> Int / {} = 1\n"
+    .concat("fn main() -> String / {} = match recover { take(panic(\"gt\"), 1) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("generic_take_never_panic_recheck.keel", generic_take_never_panic_src, "gt")?
+  expect_check_err("generic_take_ignore_panic_is_unit.keel",
+    "fn take[T](a: Option[T], b: T) -> Int / {} = 1\nfn main() -> Int / {} = take(ignore(panic(\"gt\")), 1)\n", "E_TYPE")?
+
+  let defer_unreach_arg2_await_src =
+    "fn pred() -> Int / {IO, Async} {\n"
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  1\n")
+    .concat("}\n")
+    .concat("fn take(a: Int, b: Int) -> Int / {} = a + b\n")
+    .concat("fn go(cb: scoped fn() -> Int / {}) -> Int / {IO, Async} {\n")
+    .concat("  defer { ignore(cb()) }\n")
+    .concat("  take(panic(\"ua\"), await pred())\n")
+    .concat("}\n")
+    .concat("fn main() -> String / {IO, Async} = match recover { await go(() => 1) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+  await expect_eval("defer_scoped_cb_unreachable_arg2_await.keel", defer_unreach_arg2_await_src, "ua")?
+
+  let make_empty_list_never_hole_src =
+    "fn make[T](a: T, k: fn() -> List[T] / {}) -> List[T] / {} = k()\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  make(n, () => []).len\n")
+    .concat("}\n")
+  await expect_eval("make_empty_list_fill_never_holes.keel", make_empty_list_never_hole_src, "0")?
+
+  // 45. Round 58 regressions:
+  //     (a) `let (n, _) = if b { p } else { p }` and `let (n, _) = match b { true => p, false => p }` preserve compatible raw `(Int, Never)` for destructuring;
+  //     (b) `pick[T](a: T, b: T)` accepts `pick(1, ignore(panic("x")))` by normalizing proven divergence;
+  //     (c) `run(ignore(panic("x")))` for `fn() -> Int / {}` parameter accepts proven divergence;
+  //     (d) `x = { ignore(await pred()); return 1 }` inside async scoped callback skips outer-mut epoch check on unreachable store;
+  //     (e) `grow((n,n,n), x => if x.1 == x.1 { (.Some(big), .Some(x.0), n) } else { x })` stabilizes cleanly without spurious control-only cycle.
+  let destruct_uninhab_branch_src =
+    "fn f_if(b: Bool, p: (Int, Never)) -> Int / {} {\n"
+    .concat("  let (n, _) = if b { p } else { p }\n")
+    .concat("  n\n")
+    .concat("}\n")
+    .concat("fn f_match(b: Bool, p: (Int, Never)) -> Int / {} {\n")
+    .concat("  let (n, _) = match b { true => p, false => p }\n")
+    .concat("  n\n")
+    .concat("}\n")
+    .concat("fn main() -> Int / {} = 62\n")
+  await expect_eval("destruct_uninhab_if_and_match_raw_ty.keel", destruct_uninhab_branch_src, "62")?
+
+  let pick_and_cb_never_panic_src =
+    "fn pick[T](a: T, b: T) -> T / {} = a\n"
+    .concat("fn run(f: fn() -> Int / {}) -> Int / {} = f()\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { pick(1, panic(\"p1\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { run(panic(\"p2\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b)\n")
+    .concat("}\n")
+  await expect_eval("pick_and_cb_never_panic.keel", pick_and_cb_never_panic_src, "p1:p2")?
+  expect_check_err("pick_ignore_panic_is_unit.keel",
+    "fn pick[T](a: T, b: T) -> T / {} = a\nfn main() -> Int / {} = pick(1, ignore(panic(\"p1\")))\n", "E_TYPE")?
+  expect_check_err("cb_ignore_panic_is_unit.keel",
+    "fn run(f: fn() -> Int / {}) -> Int / {} = f()\nfn main() -> Int / {} = run(ignore(panic(\"p2\")))\n", "E_TYPE")?
+
+  let scoped_cb_unreach_assign_src =
+    "fn pred() -> Bool / {IO, Async} {\n"
+    .concat("  ignore(await net.sleep_ms(1))\n")
+    .concat("  true\n")
+    .concat("}\n")
+    .concat("fn invoke(cb: scoped fn() -> Int / {IO, Async}) -> Int / {IO, Async} = await cb()\n")
+    .concat("fn main() -> Int / {IO, Async} {\n")
+    .concat("  let mut x = 0\n")
+    .concat("  await invoke(() => { x = { ignore(await pred()); return 63 }; 0 })\n")
+    .concat("}\n")
+  await expect_eval("scoped_cb_unreachable_outer_mut_assign.keel", scoped_cb_unreach_assign_src, "63")?
+
+  let grow_if_cond_big_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let b1 = (1, 1); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let b11 = (b10, b10); let big = (b11, b11)\n")
+    .concat("  grow((n, n, n), x => if x.1 == x.1 { (.Some(big), .Some(x.0), n) } else { x })\n")
+    .concat("  64\n")
+    .concat("}\n")
+  await expect_eval("grow_if_cond_no_spurious_cycle_big.keel", grow_if_cond_big_src, "64")?
+
+  // 46. Round 59 regressions:
+  //     (a) `par.reduce([1], dead())` and `par.map([1], dead())` terminate before emitting `ParReduce`/`ParMap`;
+  //     (b) `List[Int].build(dead())` and `Bytes.build(dead())` terminate before emitting `BuilderNew`;
+  //     (c) 9-nested `(value, 0)` tuple wrapper allocates fair-share budget only across widenable children;
+  //     (d) `if`, `while`, `match` guard, and `assign` accept proven-divergent `ignore(panic("x"))` and `dead()` without `E_TYPE` or invalid IR.
+  let par_and_builder_never_cb_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"cb\")\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { ignore(par.reduce([1], match dead() {})) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { ignore(par.map([1], match dead() {})) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { ignore(List[Int].build(match dead() {})) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let d = match recover { ignore(Bytes.build(match dead() {})) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b).concat(\":\").concat(c).concat(\":\").concat(d)\n")
+    .concat("}\n")
+  await expect_eval("par_and_builder_never_callback_ir.keel", par_and_builder_never_cb_src, "cb:cb:cb:cb")?
+  expect_check_err("par_reduce_void_cb_no_coerce.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"cb\")\nfn main() -> Int / {} { ignore(par.reduce([1], dead())); 0 }\n", "E_TYPE")?
+  expect_check_err("list_build_void_cb_no_coerce.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"cb\")\nfn main() -> Int / {} { ignore(List[Int].build(dead())); 0 }\n", "E_TYPE")?
+
+  let wrapped9_tuple_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let b1 = (1, 1); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let b11 = (b10, b10); let big = (b11, b11)\n")
+    .concat("  let w0 = (n, n, n)\n")
+    .concat("  let w9 = (((((((((w0, 0), 0), 0), 0), 0), 0), 0), 0), 0)\n")
+    .concat("  grow(w9, x => ((((((((((.Some(big), .Some(x.0.0.0.0.0.0.0.0.0.0), .Some(x.0.0.0.0.0.0.0.0.0.1)), 0), 0), 0), 0), 0), 0), 0), 0), 0))\n")
+    .concat("  65\n")
+    .concat("}\n")
+  await expect_eval("wrapped_depth9_tuple_finite_widening.keel", wrapped9_tuple_src, "65")?
+
+  let div_cond_and_guard_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"dv\")\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { if panic(\"c1\") { 1 } else { 2 } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { while panic(\"c2\") { unit } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { match 1 { _ if panic(\"c3\") => 1, _ => 2 } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let d = match recover { match 1 { _ if match dead() {} => 1, _ => 2 } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let mut x = 0\n")
+    .concat("  let e = match recover { x = panic(\"c4\") } { .Err(err) => err.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b).concat(\":\").concat(c).concat(\":\").concat(d).concat(\":\").concat(e)\n")
+    .concat("}\n")
+  await expect_eval("never_if_while_guard_assign.keel", div_cond_and_guard_src, "c1:c2:c3:dv:c4")?
+  expect_check_err("if_cond_ignore_panic_rejected.keel",
+    "fn main() -> Int / {} = if ignore(panic(\"c1\")) { 1 } else { 2 }\n", "E_TYPE")?
+  expect_check_err("match_guard_void_rejected.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"dv\")\nfn main() -> Int / {} = match 1 { _ if dead() => 1, _ => 2 }\n", "E_TYPE")?
+
+  let round60_src =
+    "enum Void {}\n"
+    .concat("enum E { V(x: Int) }\n")
+    .concat("fn dead() -> Void / {} = panic(\"r60\")\n")
+    .concat("fn pick[T](a: T, b: T) -> T / {} = a\n")
+    .concat("fn mk_e() -> E / {} = .V(panic(\"ve\"))\n")
+    .concat("fn mk_opt() -> Option[Int] / {} = .Some(panic(\"vo\"))\n")
+    .concat("fn mk_res() -> Result[Int, String] / {} = .Ok(match dead() {})\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { pick(match dead() {}, 1) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { [1, panic(\"l1\")] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { [panic(\"l2\"), 1] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let ok_sc = !(false && panic(\"no\")) && !(false && match dead() {}) && (true || panic(\"no\"))\n")
+    .concat("  let d = match recover { panic(\"lg\") && true } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let e1 = match recover { mk_e() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let e2 = match recover { mk_opt() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let e3 = match recover { mk_res() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  if ok_sc { a.concat(\":\").concat(b).concat(\":\").concat(c).concat(\":\").concat(d).concat(\":\").concat(e1).concat(\":\").concat(e2).concat(\":\").concat(e3) } else { \"bad\" }\n")
+    .concat("}\n")
+  await expect_eval("round60_pick_list_logical_variant_never.keel", round60_src, "r60:l1:l2:lg:ve:vo:r60")?
+  expect_check_err("pick_void_int_rejected.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"r60\")\nfn pick[T](a: T, b: T) -> T / {} = a\nfn main() -> Int / {} = pick(dead(), 1)\n", "E_TYPE")?
+  expect_check_err("variant_ignore_panic_rejected.keel",
+    "enum E { V(x: Int) }\nfn main() -> E / {} = .V(ignore(panic(\"ve\")))\n", "E_TYPE")?
+
+  // 48. Round 61 regressions:
+  //     (a) Deferred callback list `[x => 0, 42]` and `[x => 0, bad_fn]` reject incompatible elements;
+  //     (b) Diverging `if`/`match` branches preserve compatible raw product types `(Int, Unit)` for destructuring;
+  //     (c) `r.copy(x = ignore(panic("x")))` fits and terminates cleanly in IR;
+  //     (d) Unary & strict binary ops accept `Never`/divergent operands while rejecting bad nondivergent operands;
+  //     (e) `take([panic("x"), (1, false)], 1)` on `List[(T, T)]` rejects mismatched composite literal.
+  let deferred_list_bad_elem_src =
+    "fn run[T](a: T, fs: List[fn(T) -> Int / {}], z: T) -> Int / {} = fs[0](z)\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(1)\n")
+    .concat("  run(n, [x => 0, 42], s)\n")
+    .concat("}\n")
+  expect_check_err("deferred_cb_list_rejects_non_fn_elem.keel", deferred_list_bad_elem_src, "E_TYPE")?
+
+  let deferred_list_bad_fn_src =
+    "fn run[T](a: T, fs: List[fn(T) -> Int / {}], z: T) -> Int / {} = fs[0](z)\n"
+    .concat("fn bad(s: String) -> Int / {} = 1\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(1)\n")
+    .concat("  run(n, [x => 0, bad], s)\n")
+    .concat("}\n")
+  expect_check_err("deferred_cb_list_rejects_mismatched_fn_elem.keel", deferred_list_bad_fn_src, "E_TYPE")?
+
+  let list_mismatched_tuple_never_src =
+    "fn take[T](xs: List[(T, T)], y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take([panic(\"x\"), (1, false)], 1)\n")
+  expect_check_err("list_never_first_rejects_mismatched_tuple_elem.keel", list_mismatched_tuple_never_src, "E_TYPE")?
+
+  let bad_str_plus_panic_src =
+    "fn main() -> Int / {} = \"a\" + panic(\"x\")\n"
+  expect_check_err("binary_op_still_rejects_bad_nondiv_operand.keel", bad_str_plus_panic_src, "E_TYPE")?
+
+  let round61_ok_src =
+    "enum Void {}\n"
+    .concat("record R(x: Int)\n")
+    .concat("fn dead() -> Void / {} = panic(\"v61\")\n")
+    .concat("fn f_if(b: Bool) -> Int / {} {\n")
+    .concat("  let (x, _) = if b { (1, ignore(panic(\"a\"))) } else { (2, ignore(panic(\"b\"))) }\n")
+    .concat("  x\n")
+    .concat("}\n")
+    .concat("fn f_match(b: Bool) -> Int / {} {\n")
+    .concat("  let (x, _) = match b { true => (1, ignore(panic(\"m1\"))), false => (2, ignore(panic(\"m2\"))) }\n")
+    .concat("  x\n")
+    .concat("}\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { f_if(true) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { f_match(false) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let r = R(1)\n")
+    .concat("  let c = match recover { r.copy(x = panic(\"cp\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let d = match recover { !panic(\"u1\") } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let e = match recover { 1 + panic(\"b1\") } { .Err(err) => err.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let f = match recover { 1 + match dead() {} } { .Err(err) => err.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b).concat(\":\").concat(c).concat(\":\").concat(d).concat(\":\").concat(e).concat(\":\").concat(f)\n")
+    .concat("}\n")
+  await expect_eval("round61_product_copy_unary_binary_never.keel", round61_ok_src, "a:m2:cp:u1:b1:v61")?
+  expect_check_err("binary_plus_void_rejected.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"v61\")\nfn main() -> Int / {} = 1 + dead()\n", "E_TYPE")?
+
+  // 49. Round 63 regressions:
+  //     (a) `fits_partial_hint` checks concrete callback params/effects/sendability (`let p: (fn(Int)->Int/{}, Int) = (bad, panic("x"))` rejected);
+  //     (b) `take((panic("x"), 1, false), 1)` rejects sibling mismatch while `(ignore(panic("x")), 1)` fits `(Int, Int)`;
+  //     (c) Final explicit `return (.Some((big, n)), .Some(x.0), .Some(x.1))` recurses component-wise without false cycle;
+  //     (d) `xs[panic("x")]` and `r.xs[ignore(panic("x"))]` work on indexable receivers and reject non-indexables;
+  //     (e) `ref_eq(xs, panic("x"))` and `ref_eq(panic("x"), xs)` work on ref types and reject non-ref types.
+  let bad_cb_in_div_tuple_src =
+    "fn bad(s: String) -> Int / {} = 1\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let p: (fn(Int) -> Int / {}, Int) = (bad, panic(\"x\"))\n")
+    .concat("  p.1\n")
+    .concat("}\n")
+  expect_check_err("div_tuple_rejects_bad_cb_param_ty.keel", bad_cb_in_div_tuple_src, "E_TYPE")?
+
+  let bad_tuple_sibling_src =
+    "fn take[T](p: (T, T, T), y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take((panic(\"x\"), 1, false), 1)\n")
+  expect_check_err("div_tuple_rejects_sibling_mismatch.keel", bad_tuple_sibling_src, "E_TYPE")?
+
+  let bad_ref_eq_int_panic_src =
+    "fn main() -> Bool / {} = ref_eq(1, panic(\"x\"))\n"
+  expect_check_err("ref_eq_rejects_non_ref_with_panic.keel", bad_ref_eq_int_panic_src, "E_TYPE")?
+
+  let round63_ok_src =
+    "record Box(xs: List[Int])\n"
+    .concat("fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n")
+    .concat("fn main() -> String / Mut {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let b1 = (1, 1); let b2 = (b1, b1); let b3 = (b2, b2); let b4 = (b3, b3)\n")
+    .concat("  let b5 = (b4, b4); let b6 = (b5, b5); let b7 = (b6, b6); let b8 = (b7, b7)\n")
+    .concat("  let b9 = (b8, b8); let b10 = (b9, b9); let b11 = (b10, b10); let big = (b11, b11)\n")
+    .concat("  grow((n, n, n), x => { return (.Some((big, n)), .Some(x.0), .Some(x.1)) })\n")
+    .concat("  let a = match recover { let p: (Int, Int) = (panic(\"t1\"), 1); p.0 } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let xs = MutList[Int].new()\n")
+    .concat("  let b = match recover { xs[panic(\"ix1\")] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let bx = Box([1])\n")
+    .concat("  let c = match recover { bx.xs[panic(\"ix2\")] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let d = match recover { ref_eq(xs, panic(\"rq1\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let e = match recover { ref_eq(panic(\"rq2\"), xs) } { .Err(err) => err.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b).concat(\":\").concat(c).concat(\":\").concat(d).concat(\":\").concat(e)\n")
+    .concat("}\n")
+  await expect_eval("round63_tuple_return_index_refeq_div.keel", round63_ok_src, "t1:ix1:ix2:rq1:rq2")?
+
+  // 50. Round 64 regressions:
+  //     (a) Nested `return` inside tuple component routes through callback's root output tree so `grow((n,n), x => (return (n, .Some(x.1)), n))` rejects unbounded widening;
+  //     (b) `match (.Some(panic("x")), true) { (.Some(_), _) => 1, (.None, _) => 2 }` preserves `Option` constructor type in tuple;
+  //     (c) `fs[(panic("x"), 0).1]()` preserves statically `Int` index result type `fn() -> Int / {}` while propagating divergence;
+  //     (d) `take[T](a: Option[T], b: T)` accepts `take(.Some(dead()), 1)` by normalizing uninhabited payload to `Never`.
+  let nested_ret_unbounded_src =
+    "fn grow[T](a: T, k: fn(T) -> T / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  grow((n, n), x => (return (n, .Some(x.1)), n))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("nested_return_in_tuple_widening_cycle.keel", nested_ret_unbounded_src, "E_TYPE")?
+
+  let round64_ok_src =
+    "enum Void {}\n"
+    .concat("fn dead() -> Void / {} = panic(\"v64\")\n")
+    .concat("fn take[T](a: Option[T], b: T) -> T / {} = b\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let a = match recover { match (.Some(panic(\"m1\")), true) { (.Some(_), _) => 1, (.None, _) => 2 } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let fs: List[fn() -> Int / {}] = [() => 1]\n")
+    .concat("  let b = match recover { fs[(panic(\"i1\"), 0).1]() } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { take(.Some(match dead() {}), 1) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  a.concat(\":\").concat(b).concat(\":\").concat(c)\n")
+    .concat("}\n")
+  await expect_eval("round64_tuple_opt_index_callee_some_never.keel", round64_ok_src, "m1:i1:v64")?
+  expect_check_err("take_some_void_int_rejected.keel",
+    "enum Void {}\nfn dead() -> Void / {} = panic(\"v64\")\nfn take[T](a: Option[T], b: T) -> T / {} = b\nfn main() -> Int / {} = take(.Some(dead()), 1)\n", "E_TYPE")?
+
+  // 51. Round 65 regressions:
+  //     (a) Uninhabited enum with variants preserves nominal type inside tuple literals (`match (d, 0) { (.Dead(_), x) => x }`);
+  //     (b) Widened callback recomputes callback-only invariant output `U` (`choose(n, x => [x], s)`) while rejecting conflicting sibling callbacks;
+  //     (c) Transparent block around divergent tuple preserves sibling constraints (`take({ (panic("x"), 1, false) }, 1)` rejected).
+  let block_wrapped_tuple_sibling_src =
+    "fn take[T](p: (T, T, T), y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take({ (panic(\"x\"), 1, false) }, 1)\n")
+  expect_check_err("block_wrapped_div_tuple_rejects_sibling_mismatch.keel", block_wrapped_tuple_sibling_src, "E_TYPE")?
+
+  let choose2_conflict_src =
+    "fn choose2[T, U](a: T, k1: fn(T) -> U / {}, k2: fn(T) -> U / {}, b: T) -> U / {} = k1(b)\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(1)\n")
+    .concat("  ignore(choose2(n, x => [x], x => [\"bad\"], s))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("widened_cb_out_conflict_rejected.keel", choose2_conflict_src, "E_TYPE")?
+
+  let round65_ok_src =
+    "enum D { Dead(n: Never) }\n"
+    .concat("fn f_d(d: D) -> Int / {} = match (d, 0) { (.Dead(_), x) => x }\n")
+    .concat("fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n")
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(66)\n")
+    .concat("  let xs = choose(n, x => [x], s)\n")
+    .concat("  match xs[0] { .Some(v) => v, .None => 0 }\n")
+    .concat("}\n")
+  await expect_eval("round65_uninhab_enum_tuple_and_cb_out_rebind.keel", round65_ok_src, "66")?
+
+  // 52. Round 66 regressions:
+  //     (a) Cyclic multi-callback conflict `f[X,A,B,C](0, _=>n, _=>n, a=>a, c=>c, b=>b, _=>.Some(1), _=>.Some(true))` terminates with `E_TYPE`;
+  //     (b) Unchanged sibling callback preserves `U` in `f[T,V,U](n, 0, x => n, y => s, s)`;
+  //     (c) `match`/`if`-wrapped divergent tuple preserves sibling type constraints (`take(match true { _ => (panic("x"), 1, false) }, 1)` rejected);
+  //     (d) All-diverging `if`/`match` preserves compatible sum types (`match (if b { .Some(panic("x")) } else { .Some(panic("y")) }) { .Some(_) => 1, .None => 0 }`).
+  let cyclic_cb_conflict_src =
+    "fn f[X, A, B, C](x: X, k1: fn(X) -> A / {}, k2: fn(X) -> C / {}, k3: fn(A) -> B / {}, k4: fn(C) -> A / {}, k5: fn(B) -> C / {}, k6: fn(X) -> A / {}, k7: fn(X) -> C / {}) -> Unit / {} = unit\n"
+    .concat("fn main() -> Int / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  f(0, _ => n, _ => n, a => a, c => c, b => b, _ => .Some(1), _ => .Some(true))\n")
+    .concat("  0\n")
+    .concat("}\n")
+  expect_check_err("cyclic_cb_output_conflict_terminates.keel", cyclic_cb_conflict_src, "E_TYPE")?
+
+  let match_wrapped_tuple_sibling_src =
+    "fn take[T](p: (T, T, T), y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take(match true { _ => (panic(\"x\"), 1, false) }, 1)\n")
+  expect_check_err("match_wrapped_div_tuple_rejects_sibling_mismatch.keel", match_wrapped_tuple_sibling_src, "E_TYPE")?
+
+  let round66_ok_src =
+    "fn f[T, V, U](a: T, v: V, k1: fn(T) -> U / {}, k2: fn(V) -> U / {}, b: T) -> U / {} = k2(v)\n"
+    .concat("fn m_if(b: Bool) -> Int / {} = match (if b { .Some(panic(\"s1\")) } else { .Some(panic(\"s2\")) }) { .Some(_) => 1, .None => 0 }\n")
+    .concat("fn m_m(b: Bool) -> Int / {} = match (match b { true => .Some(panic(\"s3\")), false => .Some(panic(\"s4\")) }) { .Some(_) => 1, .None => 0 }\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(67)\n")
+    .concat("  let v = match f(n, 0, x => n, y => s, s) { .Some(k) => k, .None => 0 }\n")
+    .concat("  let a = match recover { m_if(true) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { m_m(false) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  v.to_string().concat(\":\").concat(a).concat(\":\").concat(b)\n")
+    .concat("}\n")
+  await expect_eval("round66_unchanged_cb_out_and_div_sum_join.keel", round66_ok_src, "67:s1:s4")?
+
+  // 53. Round 67 regressions:
+  //     (a) `choose(n, x => 1, s)` does not false-trigger solver cycle detection when `tsub` is unchanged after recheck;
+  //     (b) `match .Some(.Some(panic("x"))) { .Some(.Some(_)) => 1, _ => 0 }` preserves inner `Option` shape;
+  //     (c) `(if b { [1, panic("x")] } else { [2, panic("y")] })[0]` and match equivalent preserve `List[Int]` receiver;
+  //     (d) `take(if b { (panic("x"), 1, false) } else { (panic("y"), 1, 2) }, 1)` validates each divergent composite branch.
+  let if_div_tuple_sibling_src =
+    "fn take[T](p: (T, T, T), y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take(if true { (panic(\"x\"), 1, false) } else { (panic(\"y\"), 1, 2) }, 1)\n")
+  expect_check_err("if_div_tuple_branches_reject_sibling_mismatch.keel", if_div_tuple_sibling_src, "E_TYPE")?
+
+  let round67_ok_src =
+    "fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n"
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(1)\n")
+    .concat("  let v = choose(n, x => 68, s)\n")
+    .concat("  let a = match recover { match .Some(.Some(panic(\"n1\"))) { .Some(.Some(_)) => 1, _ => 0 } } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { (if true { [1, panic(\"l1\")] } else { [2, panic(\"l2\")] })[0] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { (match false { true => [1, panic(\"l3\")], false => [2, panic(\"l4\")] })[0] } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  v.to_string().concat(\":\").concat(a).concat(\":\").concat(b).concat(\":\").concat(c)\n")
+    .concat("}\n")
+  await expect_eval("round67_cb_unchanged_tsub_nested_some_div_list.keel", round67_ok_src, "68:n1:l1:l4")?
+
+  // 54. Round 68 regressions:
+  //     (a) `take(.Some((1, false, panic("x"))), 1)` on `Option[(T,T,T)]` preserves composite payload shape and rejects `Bool`/`Int`;
+  //     (b) `take((if true { (1, false, panic("x")) } else { (1, 2, panic("y")) }, 1))` recursively validates nested tuple child;
+  //     (c) `sink[T](x: T)` accepts `sink((panic("x"), 1))` without failing bare-tvar composite revalidation;
+  //     (d) Unchanged callback returning only `Never` (`_ => panic("unused")`) does not freeze `U` in `f(n, 0, x => [x], _ => panic("unused"), s)`;
+  //     (e) Type parameter named `Never` (`fn f[Never](s: Option[Never])`) does not collide with bottom `Never` in solver state equality.
+  let some_tuple_conflict_src =
+    "fn take[T](p: Option[(T, T, T)], y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take(.Some((1, false, panic(\"x\"))), 1)\n")
+  expect_check_err("some_div_tuple_rejects_sibling_mismatch.keel", some_tuple_conflict_src, "E_TYPE")?
+
+  let nested_tuple_if_conflict_src =
+    "fn take[T](p: ((T, T, T), T)) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take((if true { (1, false, panic(\"x\")) } else { (1, 2, panic(\"y\")) }, 1))\n")
+  expect_check_err("nested_tuple_if_div_rejects_sibling_mismatch.keel", nested_tuple_if_conflict_src, "E_TYPE")?
+
+  let round68_ok_src =
+    "fn sink[T](x: T) -> Int / {} = 0\n"
+    .concat("fn f[T, V, U](a: T, v: V, k1: fn(T) -> U / {}, k2: fn(V) -> U / {}, b: T) -> U / {} = k1(b)\n")
+    .concat("fn choose[T, U](a: T, k: fn(T) -> U / {}, b: T) -> U / {} = k(b)\n")
+    .concat("fn none_never() -> Option[Never] / {} = .None\n")
+    .concat("fn shadow_never[Never](s: Option[Never]) -> Option[Never] / {} = choose(none_never(), x => x, s)\n")
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(69)\n")
+    .concat("  let a = match recover { sink((panic(\"sk\"), 1)) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let xs = f(n, 0, x => [x], _ => panic(\"unused\"), s)\n")
+    .concat("  let b = match xs[0] { .Some(v) => v, .None => 0 }\n")
+    .concat("  let c = match shadow_never(s) { .Some(v) => v, .None => 0 }\n")
+    .concat("  a.concat(\":\").concat(b.to_string()).concat(\":\").concat(c.to_string())\n")
+    .concat("}\n")
+  await expect_eval("round68_sink_never_cb_and_shadow_never.keel", round68_ok_src, "sk:69:69")?
+
+  // 55. Round 69 regressions:
+  //     (a) Dependent callback rechecks immediately when `T` widens so subsequent arg `c: U` (`f(n, x => [x], s, [s])`) sees `List[Option[Int]]`;
+  //     (b) Qualified constructor `Option.Some((1, false, panic("x")))` rejects sibling mismatch just like `.Some(...)`;
+  //     (c) Built-in `Bytes.from_string(ignore(panic("x")))`, `Atomic[Int].new(ignore(panic("x")))`, `panic(ignore(panic("x")))` accept divergent args;
+  //     (d) FV-4 witness suspension precedence: async `CallWitness` + stale scoped callback + partial `SwitchTag` reports stale operand before exhaustiveness.
+  let qual_some_tuple_conflict_src =
+    "fn take[T](p: Option[(T, T, T)], y: T) -> Int / {} = 0\n"
+    .concat("fn main() -> Int / {} = take(Option.Some((1, false, panic(\"x\"))), 1)\n")
+  expect_check_err("qual_option_some_div_tuple_rejects_sibling_mismatch.keel", qual_some_tuple_conflict_src, "E_TYPE")?
+
+  let round69_ok_src =
+    "fn f[T, U](a: T, k: fn(T) -> U / {}, b: T, c: U) -> U / {} = c\n"
+    .concat("fn main() -> String / {} {\n")
+    .concat("  let n: Option[Never] = .None\n")
+    .concat("  let s: Option[Int] = .Some(70)\n")
+    .concat("  let xs = f(n, x => [x], s, [s])\n")
+    .concat("  let v = match xs[0] { .Some(k) => k, .None => 0 }\n")
+    .concat("  let a = match recover { Bytes.from_string(panic(\"bs\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let b = match recover { Atomic[Int].new(panic(\"at\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  let c = match recover { panic(panic(\"pn\")) } { .Err(e) => e.primary, .Ok(_) => \"bad\" }\n")
+    .concat("  v.to_string().concat(\":\").concat(a).concat(\":\").concat(b).concat(\":\").concat(c)\n")
+    .concat("}\n")
+  await expect_eval("round69_early_cb_recheck_and_builtin_never.keel", round69_ok_src, "70:bs:at:pn")?
+  expect_check_err("bytes_from_string_ignore_panic_rejected.keel",
+    "fn main() -> Bytes / {} = Bytes.from_string(ignore(panic(\"bs\")))\n", "E_TYPE")?
+
+  let sp = diag.no_span()
+  let w_impl_fn = ir.Func("W.step", [], [ir.IrTy.TInt], ir.IrTy.TInt, .Some(["Async"]), ["Async"], 0, [
+    ir.Block(0, [(0, ir.IrTy.TInt)], [
+      ir.Instr(1, ir.IrTy.TInt, .AsyncAwait, [0], sp)
+    ], .Return(1))
+  ], false)
+  let witness_susp_prec_fn = ir.Func("main", [],
+    [ir.IrTy.TScopedFn([], ir.IrTy.TInt, []), ir.IrTy.TOption(ir.IrTy.TInt)], ir.IrTy.TInt,
+    .Some(["Async"]), ["Async"], 0, [
+    ir.Block(0, [(0, ir.IrTy.TScopedFn([], ir.IrTy.TInt, [])), (1, ir.IrTy.TOption(ir.IrTy.TInt))], [
+      ir.Instr(2, ir.IrTy.TEvidence("I"), .EvidenceMake("W"), [], sp),
+      ir.Instr(3, ir.IrTy.TInt, .Lit(.LInt(1)), [], sp),
+      ir.Instr(4, ir.IrTy.TInt, .CallWitness("step"), [2, 3], sp),
+      ir.Instr(5, ir.IrTy.TInt, .CallIndirect, [0], sp)
+    ], .SwitchTag(1, [("Some", ir.Edge(1, []))], ir.Edge(2, []))),
+    ir.Block(1, [], [ir.Instr(6, ir.IrTy.TInt, .Payload(0), [1], sp)], .Return(6)),
+    ir.Block(2, [], [], .Unreachable)
+  ], false)
+  match iv.validate_program(ir.Program([], [], [w_impl_fn, witness_susp_prec_fn], "main", .EvalMode, .None)) {
+    .Ok(_) => return .Err("witness suspension precedence case unexpectedly passed validation"),
+    .Err(msg) => {
+      if msg != "main: scoped value %0 used after suspension" {
+        return .Err("unexpected witness suspension precedence error: ${msg}")
+      }
+    }
+  }
+  .Ok(unit)
+}

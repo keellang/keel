@@ -15,6 +15,7 @@ VFILES := \
 	fv1/logrel.v \
 	fv1/fundamental.v \
 	fv1/soundness.v \
+	fv1/never_exhaustiveness.v \
 	fv2/csl_lang.v \
 	fv2/csl_cancel.v \
 	fv2/csl_rules.v \
@@ -77,7 +78,7 @@ fv4/ir_validate_soundness.vo: fv4/ir_ast.vo fv4/ir_validate_caps.vo fv4/ir_valid
 cabi_check/cabi_check_specs.vo: cabi_check/keel_cabi_check_clight.vo
 cabi_check/verif_cabi_check.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
 cabi_check/verif_cabi_module.vo: cabi_check/keel_cabi_check_clight.vo cabi_check/cabi_check_specs.vo
-theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv2/csl_soundness.vo fv2/quiescence_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo fv4/backend_guards_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
+theorems.vo: iris_sanity.vo c11_spike/verif_gc_core_spike.vo fv1/soundness.vo fv1/never_exhaustiveness.vo fv2/csl_soundness.vo fv2/quiescence_soundness.vo fv3a/gc_soundness.vo fv3b/gc_refinement.vo fv4/ir_validate_soundness.vo fv4/backend_guards_soundness.vo cabi_check/verif_cabi_check.vo cabi_check/verif_cabi_module.vo
 
 check-clight-gc:
 	@set -e; \
@@ -138,6 +139,7 @@ check-coqchk-rec: all
 	  KeelProofs.fv1.logrel \
 	  KeelProofs.fv1.fundamental \
 	  KeelProofs.fv1.soundness \
+	  KeelProofs.fv1.never_exhaustiveness \
 	  KeelProofs.fv2.csl_lang \
 	  KeelProofs.fv2.csl_cancel \
 	  KeelProofs.fv2.csl_rules \

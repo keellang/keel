@@ -12,6 +12,7 @@ import module ir.lower_cfg as cfg
 import module ir.lower_context as lc
 import module ir.lower_types as lt
 import module support.diag
+import module support.ordered_map as order
 import module syntax.ast
 import module syntax.macros
 
@@ -32,6 +33,15 @@ fn guard(c: lc.Ctx, cond: Int, fail: cfg.Target) -> Unit / Mut {
   let yes = cfg.target(c.b, [])
   cfg.branch(c.b, cond, yes, fail)
   cfg.enter(c.b, yes)
+}
+
+fn guard_check(c: lc.Ctx, cond: Int, fail: cfg.Target) -> Result[Unit, cfg.Flow] / Mut {
+  if x.get(c.b.def_tys.get(cond)) == ir.IrTy.TNever {
+    cfg.finish(c.b, .Unreachable)
+    return .Err(.Stopped)
+  }
+  guard(c, cond, fail)
+  .Ok(unit)
 }
 
 enum Projection { Tuple, Fields(items: List[t.FieldInfo]), Payload }
@@ -116,7 +126,20 @@ pub fn lift(p: lc.Program, name: String, eff_params: List[String], keys: List[a.
     env = lc.bind(env, params[i].0, entry.params[keys.len + i])
     i = i + 1
   }
-  let c = lc.Ctx(p, b, env, name, ret, tys, [], .None, is_scoped)
+  let mut init_live = 0
+  let mut ti = 0
+  while ti < tys.len {
+    let is_entry_scoped = match tys[ti] {
+      .TCell(_) => true,
+      t => rules.scoped_ty(t)
+    }
+    if is_entry_scoped {
+      b.scoped_gen = b.scoped_gen + 1
+      init_live = b.scoped_gen
+    }
+    ti = ti + 1
+  }
+  let c = lc.Ctx(p, b, env, name, ret, tys, [], [], .None, is_scoped, init_live, 0)
   match expr(c, body, true) {
     .Ok(v) => cfg.finish(b, .Return(v)),
     .Err(.Stopped) => unit,
@@ -220,18 +243,26 @@ fn variant(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, tag: String, values: List[Int]
 
 fn closure(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, names: List[(String, diag.Span)],
            body: ast.Expr) -> Result[Int, cfg.Flow] / Mut {
-  let (ps, ret, _) = callable(ty)
-  let name = lc.fresh_name(c.p, "closure")
-  let params = List[(a.Key, ir.IrTy)].build { out =>
-    let mut i = 0
-    while i < names.len {
-      out.push((a.Key(names[i].0, names[i].1), ps[i]))
-      i = i + 1
+  let keys = lc.capture_keys(c.p, body)
+  let ckey = a.node_key(at, body.at.start)
+  let name = match c.p.lifted_closures.get(ckey) {
+    .Some(existing) => existing,
+    .None => {
+      let (ps, ret, _) = callable(ty)
+      let fresh = lc.fresh_name(c.p, "closure")
+      ignore(c.p.lifted_closures.insert(ckey, fresh))
+      let params = List[(a.Key, ir.IrTy)].build { out =>
+        let mut i = 0
+        while i < names.len {
+          out.push((a.Key(names[i].0, names[i].1), ps[i]))
+          i = i + 1
+        }
+      }
+      let is_scoped = match ty { .TScopedFn(_, _, _) => true, _ => false }
+      lift(c.p, fresh, [], keys, params, ret, .None, lc.effects(c.p, body), is_scoped, body)?
+      fresh
     }
   }
-  let keys = lc.capture_keys(c.p, body)
-  let is_scoped = match ty { .TScopedFn(_, _, _) => true, _ => false }
-  lift(c.p, name, [], keys, params, ret, .None, lc.effects(c.p, body), is_scoped, body)?
   .Ok(lc.emit(c, at, ty, .ClosureMake(name), captured(c, keys)?.map(v => v.0)))
 }
 
@@ -272,14 +303,176 @@ fn optional(c: lc.Ctx, at: diag.Span, payload: Option[ast.Expr], tail: Bool) -> 
     .None => .Ok(lc.unit_value(c, at))
   }
 
-fn values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut {
-  let args = MutList[Int].new()
-  let mut i = 0
+fn bump_scoped(c: lc.Ctx, id: Int) -> lc.Ctx / Mut {
+  if rules.scoped_ty(x.get(c.b.def_tys.get(id))) {
+    c.b.scoped_gen = c.b.scoped_gen + 1
+    return c.copy(live_scoped = c.b.scoped_gen)
+  }
+  c
+}
+
+fn is_deferrable_scoped_lambda(c: lc.Ctx, e: ast.Expr) -> Bool / Mut {
+  match lc.expr_ty(c, e) {
+    .TScopedFn(_, _, _) => unit,
+    _ => return false
+  }
+  match e.node {
+    .ELambda(_, _) => true,
+    .EUnsafe(body) => is_deferrable_scoped_lambda(c, body),
+    .EBlock(stmts) if stmts.len > 0 => {
+      let mut i = 0
+      while i + 1 < stmts.len {
+        match stmts[i] {
+          .SUse(_, _, _) => return false,
+          _ => unit
+        }
+        i = i + 1
+      }
+      match stmts[stmts.len - 1] {
+        .SExpr(tail_e) => is_deferrable_scoped_lambda(c, tail_e),
+        _ => false
+      }
+    },
+    _ => false
+  }
+}
+
+fn eval_scoped_prefix(c: lc.Ctx, e: ast.Expr) -> Result[(lc.Ctx, ast.Expr), cfg.Flow] / Mut = match e.node {
+  .ELambda(_, _) => .Ok((c, e)),
+  .EUnsafe(body) => eval_scoped_prefix(c, body),
+  .EBlock(stmts) => {
+    let mut env = c.env
+    let mut i = 0
+    while i < stmts.len {
+      match stmts[i] {
+        .SLocalFn(f) => env = lc.local(env, a.Key(f.fn_sig.sig_name, f.fn_at)),
+        _ => unit
+      }
+      i = i + 1
+    }
+    let mut frame = c.copy(env = env)
+    let cleanups = MutList[diag.Span].new()
+    i = 0
+    while i + 1 < stmts.len {
+      match stmts[i] {
+        .SExpr(item) => ignore(sub(frame, item)?),
+        .SLet(mutable, pat, _, init, _) => {
+          let v = sub(frame, init)?
+          let fail = cfg.target(frame.b, [])
+          frame = frame.copy(env = pattern(frame, mutable, .Some(fail), frame.env, v, pat))
+          if fail.incoming {
+            let cont = cfg.target(frame.b, [])
+            cfg.goto_target(frame.b, cont, [])
+            cfg.enter(frame.b, fail)
+            cfg.finish(frame.b, .Unreachable)
+            cfg.enter(frame.b, cont)
+          } else if frame.b.next_label == fail.label + 1 {
+            frame.b.next_label = fail.label
+          }
+        },
+        .SDefer(body, sp) => {
+          let cb = closure(frame, sp, .TScopedFn([], .TUnit, lc.effects(c.p, body)), [], body)?
+          ignore(lc.emit(frame, sp, .TUnit, .DeferPush, [cb]))
+          frame = frame.copy(guards = rules.append(frame.guards, ir.Opcode.DeferRun),
+            guard_tags = rules.append(frame.guard_tags, -1))
+          cleanups.push(sp)
+        },
+        .SLocalFn(_) => unit,
+        .SImport(_) => unit,
+        _ => panic("unexpected statement in deferred scoped lambda prefix")
+      }
+      i = i + 1
+    }
+    let (lam_ctx, lam_expr) = match stmts[stmts.len - 1] {
+      .SExpr(tail_e) => eval_scoped_prefix(frame, tail_e)?,
+      _ => panic("expected tail expression in deferred scoped lambda")
+    }
+    i = cleanups.len
+    while i > 0 {
+      i = i - 1
+      ignore(lc.emit(frame, x.get(cleanups.get(i)), .TUnit, .DeferRun, []))
+    }
+    .Ok((lam_ctx.copy(guards = c.guards, guard_tags = c.guard_tags), lam_expr))
+  },
+  _ => panic("expected deferrable scoped lambda")
+}
+
+fn is_safe_scoped_atom(c: lc.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .ELit(_) => true,
+  .EVar(n) => match c.env.names.get(n) {
+    .Some(.Value(_, .TCell(_))) => false,
+    .Some(.Value(_, _)) => true,
+    _ => false
+  },
+  _ => false
+}
+
+fn is_safe_scoped_suffix_item(c: lc.Ctx, e: ast.Expr) -> Bool / Mut = match e.node {
+  .ELambda(_, _) => true,
+  .EBinary(op, l, r) if (op == "==" || op == "!=") &&
+    is_safe_scoped_atom(c, l) && is_safe_scoped_atom(c, r) =>
+    lc.expr_ty(c, l) == ir.IrTy.TString && lc.expr_ty(c, r) == ir.IrTy.TString,
+  _ => is_safe_scoped_atom(c, e)
+}
+
+fn safe_scoped_suffix(c: lc.Ctx, items: List[ast.Expr], start: Int) -> Bool / Mut {
+  match items[start].node {
+    .ELambda(_, _) => unit,
+    _ => return false
+  }
+  let mut i = start + 1
   while i < items.len {
-    args.push(sub(c, items[i])?)
+    if !is_safe_scoped_suffix_item(c, items[i]) { return false }
     i = i + 1
   }
-  .Ok(args.snapshot())
+  true
+}
+
+fn values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut {
+  let mut has_defer = false
+  let mut k = 0
+  while k < items.len {
+    if is_deferrable_scoped_lambda(c, items[k]) { has_defer = true; break }
+    k = k + 1
+  }
+  if !has_defer || safe_scoped_suffix(c, items, k) {
+    let args = MutList[Int].new()
+    let mut cur = c
+    let mut i = 0
+    while i < items.len {
+      let v = sub(cur, items[i])?
+      args.push(v)
+      cur = bump_scoped(cur, v)
+      i = i + 1
+    }
+    return .Ok(args.snapshot())
+  }
+  let slots = MutList[Int].new()
+  let deferred = MutList[(Int, lc.Ctx, ast.Expr)].new()
+  k = 0
+  while k < items.len { slots.push(-1); k = k + 1 }
+  let mut cur = c
+  let mut i = 0
+  while i < items.len {
+    if is_deferrable_scoped_lambda(cur, items[i]) {
+      let (lam_ctx, lam_expr) = eval_scoped_prefix(cur, items[i])?
+      deferred.push((i, lam_ctx, lam_expr))
+    } else {
+      let v = sub(cur, items[i])?
+      slots.set(i, v)
+      cur = bump_scoped(cur, v)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < deferred.len {
+    let (idx, lam_ctx, lam_expr) = x.get(deferred.get(i))
+    let v = sub(lam_ctx.copy(live_scoped = cur.live_scoped, stale_gen = cur.stale_gen), lam_expr)?
+    slots.set(idx, v)
+    cur = bump_scoped(cur, v)
+    i = i + 1
+  }
+  .Ok(slots.snapshot())
 }
 
 fn join_path(c: lc.Ctx, join: cfg.Target, result: Result[Int, cfg.Flow]) -> Result[Unit, cfg.Flow] / Mut =
@@ -315,16 +508,29 @@ fn conditional(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, cond: ast.Expr, then_arm: 
   cfg.enter(c.b, yes)
   join_path(c, join, expr(c, then_arm, tail))?
   cfg.enter(c.b, no)
-  join_path(c, join, optional(c, at, else_arm, tail))?
+  match else_arm {
+    .Some(ea) => join_path(c, join, expr(c, ea, tail))?,
+    .None => cfg.goto_target(c.b, join, [lc.unit_value(c, at)])
+  }
   cfg.result(c.b, join)
 }
+
+fn pat_vars(p: ast.Pattern) -> List[(String, diag.Span)] / {} =
+  List[(String, diag.Span)].build { out =>
+    let children: List[ast.Pattern] = match p.pat_node {
+      .PatWild => [], .PatLit(_) => [],
+      .PatVar(n) => { out.push((n, p.pat_at)); [] },
+      .PatTuple(ps) => ps, .PatCtor(_, _, ps) => ps
+    }
+    children.for_each(ch => pat_vars(ch).for_each(binding => out.push(binding)))
+  }
 
 fn match_arm(c: lc.Ctx, v: Int, arm: ast.MatchArm, next: cfg.Target, join: cfg.Target,
              tail: Bool) -> Result[Unit, cfg.Flow] / Mut {
   let env = pattern(c, false, .Some(next), c.env, v, arm.arm_pat)
   let frame = c.copy(env = env)
   match arm.arm_guard {
-    .Some(g) => guard(c, sub(frame, g)?, next),
+    .Some(g) => guard_check(c, sub(frame, g)?, next)?,
     .None => unit
   }
   let result = expr(frame, arm.arm_body, tail)?
@@ -332,22 +538,385 @@ fn match_arm(c: lc.Ctx, v: Int, arm: ast.MatchArm, next: cfg.Target, join: cfg.T
   .Ok(unit)
 }
 
-fn match_expr(c: lc.Ctx, ty: ir.IrTy, scrut: ast.Expr, arms: List[ast.MatchArm],
+fn get_entry(c: lc.Ctx, entries: MutMap[Int, cfg.Target], idx: Int) -> cfg.Target / Mut =
+  match entries.get(idx) {
+    .Some(t) => t,
+    .None => {
+      let t = cfg.target(c.b, [])
+      ignore(entries.insert(idx, t))
+      t
+    }
+  }
+
+fn get_body(c: lc.Ctx, bodies: MutMap[Int, cfg.Target], idx: Int,
+            vars: List[(String, diag.Span)]) -> cfg.Target / Mut =
+  match bodies.get(idx) {
+    .Some(t) => t,
+    .None => {
+      let tys = vars.map(p => lt.ty(x.get(c.p.notes.patterns.get(a.span_key(p.1)))))
+      let t = cfg.target(c.b, tys)
+      ignore(bodies.insert(idx, t))
+      t
+    }
+  }
+
+fn match_arm_dispatch(c: lc.Ctx, v: Int, arm: ast.MatchArm, idx: Int, pat_fail: cfg.Target,
+                      guard_fail: cfg.Target, guards: MutMap[Int, cfg.Target],
+                      bodies: MutMap[Int, cfg.Target],
+                      vars: List[(String, diag.Span)]) -> Result[Unit, cfg.Flow] / Mut {
+  let env = pattern(c, false, .Some(pat_fail), c.env, v, arm.arm_pat)
+  let args = MutList[Int].new()
+  let mut i = 0
+  while i < vars.len {
+    args.push(lc.slot(env, a.Key(vars[i].0, vars[i].1))?.0)
+    i = i + 1
+  }
+  if c.p.notes.susp_guards.contains(a.span_key(arm.arm_at)) {
+    let gblk = get_body(c, guards, idx, vars)
+    cfg.goto_target(c.b, gblk, args.snapshot())
+    return .Ok(unit)
+  }
+  let frame = c.copy(env = env)
+  match arm.arm_guard {
+    .Some(g) => guard_check(c, sub(frame, g)?, guard_fail)?,
+    .None => unit
+  }
+  let body = get_body(c, bodies, idx, vars)
+  cfg.goto_target(c.b, body, args.snapshot())
+  .Ok(unit)
+}
+
+fn is_uncovered_suffix(c: lc.Ctx, arms: List[ast.MatchArm], indices: List[Int], pos: Int) -> Bool / {} {
+  let mut idx = indices[pos]
+  let mut k = pos
+  while idx < arms.len {
+    if !c.p.notes.covered_arms.contains(a.span_key(arms[idx].arm_at)) {
+      if k >= indices.len || indices[k] != idx { return false }
+      k = k + 1
+    }
+    idx = idx + 1
+  }
+  k == indices.len
+}
+
+fn tail_key(indices: List[Int], pos: Int, suffix_start: Int) -> String / {} =
+  "${indices[pos..<indices.len].map(i => i.to_string()).join(",")}:${suffix_start}"
+
+fn match_tail_dispatch(c: lc.Ctx, v: Int, arms: List[ast.MatchArm], indices: List[Int],
+                       suffix_start: Int, entries: MutMap[Int, cfg.Target],
+                       guards: MutMap[Int, cfg.Target], bodies: MutMap[Int, cfg.Target],
+                       tail_cache: MutMap[String, cfg.Target],
+                       all_vars: List[List[(String, diag.Span)]]) -> Result[Unit, cfg.Flow] / Mut {
+  let mut k = 0
+  while k < indices.len {
+    let idx = indices[k]
+    if suffix_start >= arms.len && is_uncovered_suffix(c, arms, indices, k) {
+      cfg.goto_target(c.b, get_entry(c, entries, idx), [])
+      return .Ok(unit)
+    }
+    let tkey = tail_key(indices, k, suffix_start)
+    match tail_cache.get(tkey) {
+      .Some(existing) => {
+        cfg.goto_target(c.b, existing, [])
+        return .Ok(unit)
+      },
+      .None => {
+        let blk = cfg.target(c.b, [])
+        ignore(tail_cache.insert(tkey, blk))
+        cfg.goto_target(c.b, blk, [])
+        cfg.enter(c.b, blk)
+      }
+    }
+    let next = cfg.target(c.b, [])
+    path(match_arm_dispatch(c, v, arms[idx], idx, next, next, guards, bodies, all_vars[idx]))?
+    if !next.incoming { return .Ok(unit) }
+    cfg.enter(c.b, next)
+    k = k + 1
+  }
+  if suffix_start < arms.len {
+    cfg.goto_target(c.b, get_entry(c, entries, suffix_start), [])
+  } else {
+    cfg.finish(c.b, .Unreachable)
+  }
+  .Ok(unit)
+}
+
+fn next_uncovered(c: lc.Ctx, arms: List[ast.MatchArm], start: Int) -> Int / {} {
+  let mut nxt = start
+  while nxt < arms.len && c.p.notes.covered_arms.contains(a.span_key(arms[nxt].arm_at)) {
+    nxt = nxt + 1
+  }
+  nxt
+}
+
+fn match_shared_guard(c: lc.Ctx, arm: ast.MatchArm, idx: Int, vars: List[(String, diag.Span)],
+                      gblk: cfg.Target, guard_fail: cfg.Target,
+                      bodies: MutMap[Int, cfg.Target]) -> Result[Unit, cfg.Flow] / Mut {
+  cfg.enter(c.b, gblk)
+  let mut env = c.env
+  let mut i = 0
+  while i < vars.len {
+    env = lc.bind(env, a.Key(vars[i].0, vars[i].1), gblk.params[i])
+    i = i + 1
+  }
+  let frame = c.copy(env = env)
+  match arm.arm_guard {
+    .Some(g) => guard_check(c, sub(frame, g)?, guard_fail)?,
+    .None => unit
+  }
+  let body = get_body(c, bodies, idx, vars)
+  cfg.goto_target(c.b, body, gblk.params.map(p => p.0))
+  .Ok(unit)
+}
+
+fn match_body(c: lc.Ctx, arm: ast.MatchArm, vars: List[(String, diag.Span)],
+              body: cfg.Target, join: cfg.Target, tail: Bool) -> Result[Unit, cfg.Flow] / Mut {
+  cfg.enter(c.b, body)
+  let mut env = c.env
+  let mut i = 0
+  while i < vars.len {
+    env = lc.bind(env, a.Key(vars[i].0, vars[i].1), body.params[i])
+    i = i + 1
+  }
+  let result = expr(c.copy(env = env), arm.arm_body, tail)?
+  cfg.goto_target(c.b, join, [result])
+  .Ok(unit)
+}
+
+fn emit_shared_post_tail(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, v: Int, arms: List[ast.MatchArm],
+                         indices: List[Int], suffix_start: Int,
+                         all_vars: List[List[(String, diag.Span)]], tail: Bool) -> Result[Unit, cfg.Flow] / Mut {
+  let tkey = tail_key(indices, 0, suffix_start)
+  let loop_label = match c.enclosing { .Some(l) => l.head.label, .None => -1 }
+  let gtags = c.guard_tags.map(t => t.to_string()).join(",")
+  let pkey = "${at.source.byte_len()}:${at.source}:${at.start}:${at.stop}:${tkey}:${loop_label}:${gtags}:${if tail { 1 } else { 0 }}"
+  let extra = order.sort_pairs(List[(String, (Int, ir.IrTy))].build { out =>
+    c.env.slots.entries().for_each(p => {
+      let is_entry_cell = match p.1.1 { .TCell(_) => p.1.0 < c.param_tys.len, _ => false }
+      if !rules.scoped_ty(p.1.1) && !is_entry_cell { out.push(p) }
+    })
+  })
+  let arg_ids = List[Int].build { out =>
+    out.push(v)
+    extra.for_each(p => out.push(p.1.0))
+  }
+  match c.b.post_tails.get(pkey) {
+    .Some(existing) => {
+      cfg.goto_target(c.b, existing, arg_ids)
+      return .Ok(unit)
+    },
+    .None => unit
+  }
+  let arg_tys = List[ir.IrTy].build { out =>
+    out.push(x.get(c.b.def_tys.get(v)))
+    extra.for_each(p => out.push(p.1.1))
+  }
+  let blk = cfg.target(c.b, arg_tys)
+  ignore(c.b.post_tails.insert(pkey, blk))
+  cfg.goto_target(c.b, blk, arg_ids)
+  cfg.enter(c.b, blk)
+  let slot_remap = Map[String, (Int, ir.IrTy)].build { out =>
+    let mut k = 0
+    while k < extra.len {
+      ignore(out.insert(extra[k].0, blk.params[k + 1]))
+      k = k + 1
+    }
+  }
+  let shared_slots = Map[String, (Int, ir.IrTy)].build { out =>
+    c.env.slots.entries().for_each(p => {
+      let mapped = match slot_remap.get(p.0) { .Some(v2) => v2, .None => p.1 }
+      ignore(out.insert(p.0, mapped))
+    })
+  }
+  let shared_names = Map[String, lc.Binding].build { out =>
+    c.env.names.entries().for_each(p => {
+      let mapped: lc.Binding = match p.1 {
+        .Value(id, sty) => {
+          let mut nid = id
+          let mut k = 0
+          while k < extra.len {
+            if extra[k].1.0 == id && extra[k].1.1 == sty {
+              nid = blk.params[k + 1].0
+              break
+            }
+            k = k + 1
+          }
+          .Value(nid, sty)
+        },
+        _ => p.1
+      }
+      ignore(out.insert(p.0, mapped))
+    })
+  }
+  let sc = c.copy(env = lc.Env(shared_names, shared_slots), stale_gen = c.live_scoped)
+  let sv = blk.params[0].0
+  let s_entries = MutMap[Int, cfg.Target].new()
+  let s_guards = MutMap[Int, cfg.Target].new()
+  let s_bodies = MutMap[Int, cfg.Target].new()
+  let s_tail_cache = MutMap[String, cfg.Target].new()
+  let s_join = cfg.target(sc.b, [ty])
+  match_tail_dispatch(sc, sv, arms, indices, suffix_start, s_entries, s_guards, s_bodies, s_tail_cache, all_vars)?
+  let first_idx = if indices.len > 0 { indices[0] } else { suffix_start }
+  let mut j = first_idx
+  while j < arms.len {
+    let arm = arms[j]
+    let key = a.span_key(arm.arm_at)
+    match s_entries.get(j) {
+      .Some(eb) if eb.incoming => {
+        cfg.enter(sc.b, eb)
+        let pat_fail = cfg.target(sc.b, [])
+        path(match_arm_dispatch(sc, sv, arm, j, pat_fail, pat_fail, s_guards, s_bodies, all_vars[j]))?
+        if pat_fail.incoming {
+          cfg.enter(sc.b, pat_fail)
+          let nxt = match sc.p.notes.susp_guard_tails.get(key) {
+            .Some((_, _, pat_next, _)) => pat_next,
+            .None => next_uncovered(sc, arms, j + 1)
+          }
+          if nxt < arms.len { cfg.goto_target(sc.b, get_entry(sc, s_entries, nxt), []) }
+          else { cfg.finish(sc.b, .Unreachable) }
+        }
+      },
+      _ => unit
+    }
+    match s_guards.get(j) {
+      .Some(gb) if gb.incoming => {
+        let guard_fail = cfg.target(sc.b, [])
+        path(match_shared_guard(sc, arm, j, all_vars[j], gb, guard_fail, s_bodies))?
+        if guard_fail.incoming {
+          cfg.enter(sc.b, guard_fail)
+          match sc.p.notes.susp_guard_tails.get(key) {
+            .Some((sub_indices, sub_suffix, _, _)) =>
+              match_tail_dispatch(sc, sv, arms, sub_indices, sub_suffix, s_entries, s_guards, s_bodies, s_tail_cache, all_vars)?,
+            .None => {
+              let nxt = next_uncovered(sc, arms, j + 1)
+              if nxt < arms.len { cfg.goto_target(sc.b, get_entry(sc, s_entries, nxt), []) }
+              else { cfg.finish(sc.b, .Unreachable) }
+            }
+          }
+        }
+      },
+      _ => unit
+    }
+    j = j + 1
+  }
+  j = first_idx
+  while j < arms.len {
+    match s_bodies.get(j) {
+      .Some(bb) if bb.incoming =>
+        path(match_body(sc, arms[j], all_vars[j], bb, s_join, tail))?,
+      _ => unit
+    }
+    j = j + 1
+  }
+  if s_join.incoming {
+    cfg.enter(sc.b, s_join)
+    cfg.finish(sc.b, .Unreachable)
+  }
+  .Ok(unit)
+}
+
+fn match_expr(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, scrut: ast.Expr, arms: List[ast.MatchArm],
               tail: Bool) -> Result[Int, cfg.Flow] / Mut {
   let v = sub(c, scrut)?
   let join = cfg.target(c.b, [ty])
+  let mut has_split = false
   let mut i = 0
+  if c.live_scoped > c.stale_gen {
+    while i < arms.len {
+      let key = a.span_key(arms[i].arm_at)
+      if !c.p.notes.covered_arms.contains(key) {
+        match c.p.notes.susp_guard_tails.get(key) {
+          .Some((_, _, _, true)) => { has_split = true; break },
+          _ => unit
+        }
+      }
+      i = i + 1
+    }
+  }
+  if !has_split {
+    i = 0
+    while i < arms.len {
+      let arm = arms[i]
+      if !c.p.notes.covered_arms.contains(a.span_key(arm.arm_at)) {
+        let next = cfg.target(c.b, [])
+        path(match_arm(c, v, arm, next, join, tail))?
+        if !next.incoming { return cfg.result(c.b, join) }
+        cfg.enter(c.b, next)
+      }
+      i = i + 1
+    }
+    cfg.finish(c.b, .Unreachable)
+    return cfg.result(c.b, join)
+  }
+  let all_vars = arms.map(arm => pat_vars(arm.arm_pat))
+  let entries = MutMap[Int, cfg.Target].new()
+  let guards = MutMap[Int, cfg.Target].new()
+  let bodies = MutMap[Int, cfg.Target].new()
+  let tail_cache = MutMap[String, cfg.Target].new()
+  let first = next_uncovered(c, arms, 0)
+  if first < arms.len {
+    cfg.goto_target(c.b, get_entry(c, entries, first), [])
+  } else {
+    cfg.finish(c.b, .Unreachable)
+  }
+  let post_div = c.p.notes.post_div_matches.contains(a.span_key(at)) &&
+    !rules.scoped_ty(x.get(c.b.def_tys.get(v)))
+  i = first
   while i < arms.len {
     let arm = arms[i]
-    if !c.p.notes.covered_arms.contains(a.span_key(arm.arm_at)) {
-      let next = cfg.target(c.b, [])
-      path(match_arm(c, v, arm, next, join, tail))?
-      if !next.incoming { return cfg.result(c.b, join) }
-      cfg.enter(c.b, next)
+    let key = a.span_key(arm.arm_at)
+    match entries.get(i) {
+      .Some(entry_blk) if entry_blk.incoming => {
+        cfg.enter(c.b, entry_blk)
+        let pat_fail = cfg.target(c.b, [])
+        path(match_arm_dispatch(c, v, arm, i, pat_fail, pat_fail, guards, bodies, all_vars[i]))?
+        if pat_fail.incoming {
+          cfg.enter(c.b, pat_fail)
+          let nxt = match c.p.notes.susp_guard_tails.get(key) {
+            .Some((_, _, pat_next, _)) => pat_next,
+            .None => next_uncovered(c, arms, i + 1)
+          }
+          if nxt < arms.len { cfg.goto_target(c.b, get_entry(c, entries, nxt), []) }
+          else { cfg.finish(c.b, .Unreachable) }
+        }
+      },
+      _ => unit
+    }
+    match guards.get(i) {
+      .Some(gblk) if gblk.incoming => {
+        let guard_fail = cfg.target(c.b, [])
+        path(match_shared_guard(c, arm, i, all_vars[i], gblk, guard_fail, bodies))?
+        if guard_fail.incoming {
+          cfg.enter(c.b, guard_fail)
+          match c.p.notes.susp_guard_tails.get(key) {
+            .Some((indices, suffix_start, _, _)) => {
+              if post_div {
+                emit_shared_post_tail(c, at, ty, v, arms, indices, suffix_start, all_vars, tail)?
+              } else {
+                match_tail_dispatch(c.copy(stale_gen = c.live_scoped), v, arms, indices, suffix_start, entries, guards, bodies, tail_cache, all_vars)?
+              }
+            },
+            .None => {
+              let nxt = next_uncovered(c, arms, i + 1)
+              if nxt < arms.len { cfg.goto_target(c.b, get_entry(c, entries, nxt), []) }
+              else { cfg.finish(c.b, .Unreachable) }
+            }
+          }
+        }
+      },
+      _ => unit
     }
     i = i + 1
   }
-  cfg.finish(c.b, .Unreachable)
+  i = 0
+  while i < arms.len {
+    match bodies.get(i) {
+      .Some(body_blk) if body_blk.incoming =>
+        path(match_body(c, arms[i], all_vars[i], body_blk, join, tail))?,
+      _ => unit
+    }
+    i = i + 1
+  }
   cfg.result(c.b, join)
 }
 
@@ -364,7 +933,14 @@ fn propagate(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, item: ast.Expr) -> Result[In
   cfg.enter(c.b, no)
   let args: List[Int] = match tags.2 {
     .None => [],
-    .Some(err) => [lc.emit(c, at, err, .Payload(0), [v])]
+    .Some(err) => {
+      if err == ir.IrTy.TNever {
+        cfg.finish(c.b, .Unreachable)
+        cfg.enter(c.b, yes)
+        return .Ok(lc.emit(c, at, ty, .Payload(0), [v]))
+      }
+      [lc.emit(c, at, err, .Payload(0), [v])]
+    }
   }
   let failed = lc.emit(c, at, c.ret, .Variant(family(c.ret), tags.1), args)
   lc.unwind(c, at, 0)
@@ -378,7 +954,8 @@ fn recovery(c: lc.Ctx, at: diag.Span, ty: ir.IrTy, item: ast.Expr) -> Result[Int
   let join = cfg.target(c.b, [ty])
   handler.incoming = true
   ignore(lc.emit(c, at, .TUnit, .RecoverEnter(handler.label), []))
-  let frame = c.copy(guards = rules.append(c.guards, ir.Opcode.RecoverExit), enclosing = .None)
+  let frame = c.copy(guards = rules.append(c.guards, ir.Opcode.RecoverExit),
+    guard_tags = rules.append(c.guard_tags, handler.label), enclosing = .None)
   match sub(frame, item) {
     .Ok(v) => {
       ignore(lc.emit(c, at, .TUnit, .RecoverExit, []))
@@ -442,14 +1019,25 @@ fn block(c: lc.Ctx, at: diag.Span, stmts: List[ast.Stmt], tail: Bool) -> Result[
       },
       .SLet(mutable, pat, _, init, _) => {
         let v = sub(frame, init)?
-        frame = frame.copy(env = pattern(frame, mutable, .None, frame.env, v, pat))
+        let fail = cfg.target(frame.b, [])
+        frame = frame.copy(env = pattern(frame, mutable, .Some(fail), frame.env, v, pat))
+        if fail.incoming {
+          let cont = cfg.target(frame.b, [])
+          cfg.goto_target(frame.b, cont, [])
+          cfg.enter(frame.b, fail)
+          cfg.finish(frame.b, .Unreachable)
+          cfg.enter(frame.b, cont)
+        } else if frame.b.next_label == fail.label + 1 {
+          frame.b.next_label = fail.label
+        }
       },
       .SLocalFn(_) => unit,
       .SImport(_) => unit,
       .SDefer(body, sp) => {
         let cb = closure(frame, sp, .TScopedFn([], .TUnit, lc.effects(c.p, body)), [], body)?
         ignore(lc.emit(frame, sp, .TUnit, .DeferPush, [cb]))
-        frame = frame.copy(guards = rules.append(frame.guards, ir.Opcode.DeferRun))
+        frame = frame.copy(guards = rules.append(frame.guards, ir.Opcode.DeferRun),
+          guard_tags = rules.append(frame.guard_tags, -1))
         cleanups.push(sp)
       },
       .SUse(_, _, _) => panic("use must be desugared")
@@ -559,7 +1147,8 @@ fn direct(site: Call, name: String, args: List[Int]) -> Result[Int, cfg.Flow] / 
 
 fn indirect(site: Call) -> Result[Int, cfg.Flow] / Mut {
   let f = sub(site.c, site.callee)?
-  .Ok(lc.emit(site.c, site.at, site.ty, .CallIndirect, x.concat([f], operands(site)?)))
+  let cur = bump_scoped(site.c, f)
+  .Ok(lc.emit(cur, site.at, site.ty, .CallIndirect, x.concat([f], operands(site.copy(c = cur))?)))
 }
 
 fn intrinsic(site: Call, op: ir.Opcode) -> Result[Int, cfg.Flow] / Mut =
@@ -568,13 +1157,22 @@ fn intrinsic(site: Call, op: ir.Opcode) -> Result[Int, cfg.Flow] / Mut =
 fn builder(site: Call) -> Result[Int, cfg.Flow] / Mut {
   let args = site.args
   let inits: List[Int] = match args.len {
-    1 => [],
-    2 => [sub(site.c, args[0])?],
-    _ => panic("invalid builder arity")
+    1 => [], 2 => [sub(site.c, args[0])?], _ => panic("invalid builder arity")
   }
-  let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
-  let cb = sub(site.c, args[args.len - 1])?
-  ignore(lc.emit(site.c, site.at, .TUnit, .CallIndirect, [cb, b]))
+  let arg = args[args.len - 1]
+  let (cb, b, cur) = match arg.node {
+    .ELambda(_, _) => {
+      let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
+      let cur = bump_scoped(site.c, b)
+      (sub(site.c, arg)?, b, cur)
+    },
+    _ => {
+      let cb = sub(site.c, arg)?
+      let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
+      (cb, b, bump_scoped(site.c, b))
+    }
+  }
+  ignore(lc.emit(cur, site.at, .TUnit, .CallIndirect, [cb, b]))
   .Ok(lc.emit(site.c, site.at, site.ty, .BuilderFreeze, [b]))
 }
 
@@ -722,21 +1320,24 @@ fn field_call(site: Call, recv: ast.Expr, member: String) -> Result[Int, cfg.Flo
     }
   }
   let v = sub(c, recv)?
+  let cur = bump_scoped(c, v)
+  let next_site = site.copy(c = cur)
   match c.p.notes.methods.get(a.expr_key(site.callee)) {
-    .Some(name) => direct(site, name, x.concat([v], operands(site)?)),
+    .Some(name) => direct(next_site, name, x.concat([v], operands(next_site)?)),
     .None if member == "with_slice" => {
-      let vs = values(c, site.args)?
-      let slice = lc.emit(c, site.at, .TScopedView("ByteSlice", []), .SliceBorrow, [v, vs[0]])
-      .Ok(lc.emit(c, site.at, site.ty, .CallIndirect, [vs[1], slice]))
+      let vs = values(cur, site.args)?
+      let slice = lc.emit(cur, site.at, .TScopedView("ByteSlice", []), .SliceBorrow, [v, vs[0]])
+      .Ok(lc.emit(cur, site.at, site.ty, .CallIndirect, [vs[1], slice]))
     },
     .None => match c.p.notes.types.get(a.expr_key(site.callee)) {
       .Some(.PVal(.TFn(_, _, _, _))) => {
-        let f = lc.emit(c, site.callee.at, lc.expr_ty(c, site.callee), .FieldGet(member), [v])
-        .Ok(lc.emit(c, site.at, site.ty, .CallIndirect, x.concat([f], operands(site)?)))
+        let f = lc.emit(cur, site.callee.at, lc.expr_ty(cur, site.callee), .FieldGet(member), [v])
+        let cur2 = bump_scoped(cur, f)
+        .Ok(lc.emit(cur2, site.at, site.ty, .CallIndirect, x.concat([f], operands(site.copy(c = cur2))?)))
       },
       _ => {
-        let op = lt.builtin(lc.expr_ty(c, recv), member)
-        .Ok(lc.emit(c, site.at, site.ty, op, x.concat([v], operands(site)?)))
+        let op = lt.builtin(lc.expr_ty(cur, recv), member)
+        .Ok(lc.emit(cur, site.at, site.ty, op, x.concat([v], operands(next_site)?)))
       }
     }
   }
@@ -831,7 +1432,11 @@ fn node(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, tail: Bool) -> Result[Int, cfg.Flow
     .EBinary(op, left, right) if op == "&&" || op == "||" => logical(c, op, left, right, tail),
     .EBinary(op, left, right) => .Ok(lc.emit(c, at, ty, .Binary(op), [sub(c, left)?, sub(c, right)?])),
     .EIndex(base, _) if generic_index(c, base) => call(c, e, ty, base, [], tail),
-    .EIndex(base, idx) => .Ok(lc.emit(c, at, ty, .Index, [sub(c, base)?, sub(c, idx)?])),
+    .EIndex(base, idx) => {
+      let b = sub(c, base)?
+      let cur = bump_scoped(c, b)
+      .Ok(lc.emit(cur, at, ty, .Index, [b, sub(cur, idx)?]))
+    },
     .EField(recv, name) => field(c, e, ty, recv, name),
     .ECopy(base, updates) => {
       let v = sub(c, base)?
@@ -881,7 +1486,7 @@ fn node(c: lc.Ctx, e: ast.Expr, ty: ir.IrTy, tail: Bool) -> Result[Int, cfg.Flow
     .ELoop(body) => loop_expr(c, at, ty, .None, body),
     .EWhile(cond, body) => loop_expr(c, at, ty, .Some(cond), body),
     .EIf(cond, yes, no) => conditional(c, at, ty, cond, yes, no, tail),
-    .EMatch(scrut, arms) => match_expr(c, ty, scrut, arms, tail),
+    .EMatch(scrut, arms) => match_expr(c, at, ty, scrut, arms, tail),
     .ETry(item) => propagate(c, at, ty, item),
     .ERecover(item) => recovery(c, at, ty, item)
   }

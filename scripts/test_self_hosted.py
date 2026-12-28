@@ -126,7 +126,6 @@ COMPILER_LAYER_ALLOWLIST = {
     "support": {"support"},
     "syntax": {"support", "syntax"},
     "pkg": {"support", "syntax", "pkg"},
-    "pkg_host": {"support", "pkg", "pkg_host"},
     "check": {"support", "syntax", "pkg", "check"},
     "ir": {"support", "syntax", "check", "ir"},
     "eval": {"support", "ir", "eval"},
@@ -135,7 +134,7 @@ COMPILER_LAYER_ALLOWLIST = {
     "jvm": {"support", "ir", "jvm"},
     "clr": {"support", "ir", "clr"},
     "build": {"support", "pkg", "check", "ir", "llvm", "build"},
-    "cli": {"support", "syntax", "pkg", "pkg_host", "check", "ir", "eval", "wasm", "llvm", "jvm", "clr", "build", "cli"},
+    "cli": {"support", "syntax", "pkg", "check", "ir", "eval", "wasm", "llvm", "jvm", "clr", "build", "cli"},
 }
 
 RETIRED_V02_TOKENS = [
@@ -458,8 +457,7 @@ def suite_lint():
 
     # Pure compiler/pkg boundary check (INV-025 / INV-026)
     pure_pkg_files = [
-        "semver.keel", "manifest.keel", "manifest_edit.keel",
-        "overrides.keel", "lockfile.keel", "resolved_graph.keel", "resolver.keel",
+        "semver.keel", "manifest.keel", "resolved_graph.keel",
     ]
     for pf in pure_pkg_files:
         p = os.path.join(compiler_dir, "pkg", pf)
@@ -474,7 +472,7 @@ def suite_lint():
     cli_main_text = open(os.path.join(compiler_dir, "cli", "cli_main.keel"), "r", encoding="utf-8").read()
     assert "Keel v1.2" in spec_text, "version_spec mismatch"
     assert "Keel v1.4.0" in readme_text, "version_readme mismatch"
-    assert "keel 1.4.0" in cli_main_text, "version_cli mismatch"
+    assert "keelc 1.4.0" in cli_main_text, "version_cli mismatch"
     checks += 3
 
     # Historical Stage 6 bootstrap assembly freshness
@@ -1967,11 +1965,11 @@ def suite_cli_pkg_opt_interop(keel):
     with tempfile.TemporaryDirectory(prefix="keel_sh_cli_") as tmp:
         def _sub_cargo_and_git():
             sub_checks = 0
-            # Cargo-style project workflow: keep commands sharing `app_dir` serialized so
-            # target/debug outputs and keel.lock auto-sync never race on the same workspace.
+            # Direct keelc project workflow: check/build/run/test parity and --resolved-graph contract.
             app_dir = os.path.join(tmp, "demo_app")
             cache_dir = os.path.join(tmp, "bcache")
-            run_cmd([keel, "new", app_dir, "--bin", "--no-std"])
+            write_file(os.path.join(app_dir, "keel.toml"), '[package]\nname = "demo_app"\nversion = "0.1.0"\nentry = "main"\nsrc_dir = "src"\n')
+            write_file(os.path.join(app_dir, "src/main.keel"), 'pub fn main() -> Int / {} = 0\n')
             run_cmd([keel, "check", "--project", app_dir])
             run_cmd([keel, "build", "--build-cache", cache_dir, "--project", app_dir])
             run_cmd([keel, "build", "--wasm", "--project", app_dir])
@@ -1981,7 +1979,7 @@ def suite_cli_pkg_opt_interop(keel):
             assert out_nat == out_wasm == out_eval, f"run parity mismatch: {out_nat!r} / {out_wasm!r} / {out_eval!r}"
             sub_checks += 4
 
-            # Add unit test + run `keel test` and `keel test --wasm`
+            # Add unit test + run `keelc test` and `keelc test --wasm`
             write_file(os.path.join(app_dir, "src/math_test.keel"), 'pub fn test_add() -> Result[Unit, String] / {} = if 2 + 2 == 4 { .Ok(unit) } else { .Err("bad") }\n')
             run_cmd([keel, "test", "--build-cache", cache_dir, "--project", app_dir])
             run_cmd([keel, "test", "--wasm", "--project", app_dir])
@@ -1993,49 +1991,70 @@ def suite_cli_pkg_opt_interop(keel):
             run_cmd([keel, "build", "--wasm", "-g", "--project", app_dir])
             assert os.path.isfile(os.path.join(app_dir, "target", "debug", "demo_app.wasm")), "missing debug wasm artifact"
             lib_only_dir = os.path.join(tmp, "lib_only")
-            run_cmd([keel, "new", lib_only_dir, "--lib", "--no-std"])
+            write_file(os.path.join(lib_only_dir, "keel.toml"), '[package]\nname = "lib_only"\nversion = "0.1.0"\nlib = "lib"\nsrc_dir = "src"\n')
+            write_file(os.path.join(lib_only_dir, "src/lib.keel"), 'module lib\npub fn add(a: Int, b: Int) -> Int / {} = a + b\n')
             lib_wasm_out = run_cmd([keel, "build", "--wasm", "--project", lib_only_dir]).stdout.decode("utf-8")
             assert "checked library lib_only" in lib_wasm_out, f"unexpected lib --wasm build output: {lib_wasm_out}"
             sub_checks += 4
 
-            # Git dependency resolution, keel.lock, --locked/--frozen, overrides & release-check
-            git = shutil.which("git")
-            assert git, "git required for package manager tests"
-            keel_home = os.path.join(tmp, "keel_home")
-            os.makedirs(keel_home, exist_ok=True)
-            git_env = make_env({"KEEL_HOME": keel_home, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
-            git_repo = os.path.join(tmp, "greeter_repo")
-            write_file(os.path.join(git_repo, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
-            write_file(os.path.join(git_repo, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-git"\n')
-            run_cmd([git, "init", "-b", "main"], cwd=git_repo, env=git_env)
-            run_cmd([git, "config", "user.email", "test@keel.local"], cwd=git_repo, env=git_env)
-            run_cmd([git, "config", "user.name", "Keel Test"], cwd=git_repo, env=git_env)
-            run_cmd([git, "add", "."], cwd=git_repo, env=git_env)
-            run_cmd([git, "commit", "-m", "v0.1.0"], cwd=git_repo, env=git_env)
-            run_cmd([git, "tag", "v0.1.0"], cwd=git_repo, env=git_env)
-
-            patch_dir = os.path.join(tmp, "greeter_patch")
-            write_file(os.path.join(patch_dir, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
-            write_file(os.path.join(patch_dir, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-override"\n')
-
-            git_app = os.path.join(tmp, "git_app")
-            write_file(os.path.join(git_app, "keel.toml"), '[package]\nname = "git_app"\nversion = "0.1.0"\n[dependencies]\nstd = { builtin = "std" }\n')
-            write_file(os.path.join(git_app, "src/lib.keel"), 'pub fn greet() -> String / {} = "hi"\n')
-            write_file(os.path.join(git_app, "src/main.keel"), 'import package greeter\npub fn main() -> Result[Unit, String] / IO = io.println(greeter.msg())\n')
-            git_url = file_uri(git_repo)
-            run_cmd([keel, "add", "--git", git_url, "--version", "^0.1.0", "-p", git_app], env=git_env)
-            assert os.path.isfile(os.path.join(git_app, "keel.lock")), "missing keel.lock after git add"
-            run_cmd([keel, "check", "--locked", "-p", git_app], env=git_env)
-            git_out = run_cmd([keel, "run", "--frozen", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
-            assert git_out == "from-git", f"unexpected git dep output: {git_out!r}"
-            run_cmd([keel, "override", "add", "greeter", "--path", patch_dir, "-p", git_app], env=git_env)
-            ov_out = run_cmd([keel, "run", "--build-cache", cache_dir, "-p", git_app], env=git_env).stdout.decode("utf-8").strip()
-            assert ov_out == "from-override", f"unexpected override output: {ov_out!r}"
-            rc_fail = run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env, check=False)
-            assert rc_fail.returncode != 0, "release-check must reject active overrides"
-            run_cmd([keel, "override", "clear", "-p", git_app], env=git_env)
-            run_cmd([keel, "release-check", "--allow-dirty", "--no-test", "-p", git_app], env=git_env)
-            sub_checks += 6
+            # External resolved-graph JSON contract (keel.resolved_graph.v1)
+            dep_dir = os.path.join(tmp, "greeter_dep")
+            write_file(os.path.join(dep_dir, "keel.toml"), '[package]\nname = "greeter"\nversion = "0.1.0"\n')
+            write_file(os.path.join(dep_dir, "src/lib.keel"), 'pub fn msg() -> String / {} = "from-resolved-graph"\n')
+            rg_app = os.path.join(tmp, "rg_app")
+            write_file(
+                os.path.join(rg_app, "keel.toml"),
+                '[package]\nname = "rg_app"\nversion = "0.1.0"\n[dependencies]\nstd = { builtin = "std" }\ngreeter = { git = "https://example.com/greeter.git", tag = "v0.1.0" }\n',
+            )
+            write_file(os.path.join(rg_app, "src/main.keel"), 'import package greeter\npub fn main() -> Result[Unit, String] / IO = io.println(greeter.msg())\n')
+            rg_json_path = os.path.join(tmp, "resolved-graph.json")
+            rg_payload = {
+                "schema": "keel.resolved_graph.v1",
+                "workspace_root": os.path.abspath(rg_app).replace("\\", "/"),
+                "root_id": "root:rg_app",
+                "packages": [
+                    {
+                        "id": "root:rg_app",
+                        "name": "rg_app",
+                        "version": "0.1.0",
+                        "root": os.path.abspath(rg_app).replace("\\", "/"),
+                        "provenance": {"kind": "root"},
+                        "deps": [["std", "builtin:std"], ["greeter", "git:greeter"]],
+                        "dev_deps": [],
+                    },
+                    {
+                        "id": "builtin:std",
+                        "name": "std",
+                        "version": "1.4.0",
+                        "root": os.path.abspath(os.path.join(REPO, "std")).replace("\\", "/"),
+                        "provenance": {"kind": "builtin", "name": "std"},
+                        "deps": [],
+                        "dev_deps": [],
+                    },
+                    {
+                        "id": "git:greeter",
+                        "name": "greeter",
+                        "version": "0.1.0",
+                        "root": os.path.abspath(dep_dir).replace("\\", "/"),
+                        "provenance": {
+                            "kind": "git",
+                            "url": "https://example.com/greeter.git",
+                            "subdir": ".",
+                            "commit": "0123456789abcdef0123456789abcdef01234567",
+                            "content_digest": "0" * 64,
+                        },
+                        "deps": [],
+                        "dev_deps": [],
+                    },
+                ],
+            }
+            write_file(rg_json_path, json.dumps(rg_payload))
+            no_rg = run_cmd([keel, "check", "-p", rg_app], check=False)
+            assert no_rg.returncode != 0 and "E_LOCK_MISSING" in (no_rg.stdout.decode("utf-8", "replace") + no_rg.stderr.decode("utf-8", "replace"))
+            run_cmd([keel, "check", "--resolved-graph", rg_json_path, "-p", rg_app])
+            rg_out = run_cmd([keel, "run", "--resolved-graph", rg_json_path, "--build-cache", cache_dir, "-p", rg_app]).stdout.decode("utf-8").strip()
+            assert rg_out == "from-resolved-graph", f"unexpected resolved-graph output: {rg_out!r}"
+            sub_checks += 3
             return sub_checks
 
         def _sub_wasm_panic():
@@ -2643,6 +2662,7 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
         "}\n"
         "pub fn make_ready(v: Int) -> State / {} = .Ready(v)\n"
         "pub opaque enum SecretVoid {}\n"
+        "pub opaque record SecretDeadRec(n: Never)\n"
         "pub opaque record SecretFn(cb: fn(Int) -> Int / {})\n"
         "pub fn make_secret_fn() -> SecretFn / {} = SecretFn(x => x + 1)\n"
         "internal opaque record InternalSecret(k: Int)\n"
@@ -2765,6 +2785,11 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
         ("record_let_destr", "fn bad(t: vault.Token) -> Int / {} { let (vault.Token(v), _) = (t, 0); v }", "E_OPAQUE"),
         ("nested_ctor_pat", "fn bad(o: Option[vault.Token]) -> Int / {} = match o { .Some(vault.Token(v)) => v, .None => 0 }", "E_OPAQUE"),
         ("empty_opaque_enum", "fn bad(v: vault.SecretVoid) -> Int / {} = match v {}", "E_EXHAUSTIVE"),
+        ("empty_opaque_dead_rec", "fn bad(r: vault.SecretDeadRec) -> Int / {} = match r {}", "E_EXHAUSTIVE"),
+        ("opaque_void_in_result", "fn bad(r: Result[Int, vault.SecretVoid]) -> Int / {} = match r { .Ok(v) => v }", "E_EXHAUSTIVE"),
+        ("opaque_dead_rec_in_result", "fn bad(r: Result[Int, vault.SecretDeadRec]) -> Int / {} = match r { .Ok(v) => v }", "E_EXHAUSTIVE"),
+        ("opaque_void_in_wrapper", "record WrapV(v: vault.SecretVoid)\nfn bad(w: WrapV) -> Int / {} = match w {}", "E_EXHAUSTIVE"),
+        ("opaque_dead_rec_in_opt", "fn bad(o: Option[vault.SecretDeadRec]) -> Int / {} = match o { .None => 0 }", "E_EXHAUSTIVE"),
         ("sibling_internal_opaque", "fn bad() -> vault.InternalSecret / {} = vault.InternalSecret(1)", "E_OPAQUE"),
         ("opaque_callable_field_method", "fn bad(s: vault.SecretFn) -> Int / {} = s.cb(1)", "E_OPAQUE"),
         ("opaque_callable_field_paren", "fn bad(s: vault.SecretFn) -> Int / {} = (s.cb)(1)", "E_OPAQUE"),
@@ -4087,164 +4112,17 @@ def _run_suite_isolated(name, fn):
 
 
 def suite_plugins_and_parallel(keel):
-    """INV-085: Cargo-style plugins (dispatch/stdio/--list/install/uninstall) and deterministic -j / DAG-wave parallel builds."""
+    """INV-085: keelc version identity and deterministic -j / DAG-wave parallel builds (plugin dispatch moved to tidal)."""
     checks = 0
     with tempfile.TemporaryDirectory(prefix="keel_v12_plug_par_") as tmp:
         kh = os.path.join(tmp, "keel_home")
         os.makedirs(kh, exist_ok=True)
-        env = make_env({"KEEL_HOME": kh, "KEEL_TEST_ALLOW_LOCAL_GIT": "1"})
+        env = make_env({"KEEL_HOME": kh})
 
-        # 1. Version & --list
+        # 1. Version check
         vres = run_cmd([keel, "--version"], env=env)
-        assert vres.stdout.decode("utf-8").strip() == "keel 1.4.0", f"unexpected version: {vres.stdout!r}"
-        lres = run_cmd([keel, "--list"], env=env)
-        lout = lres.stdout.decode("utf-8")
-        assert "build\tbuiltin" in lout and "install\tbuiltin" in lout and "uninstall\tbuiltin" in lout
-        checks += 2
-
-        # 2. Missing official tool hint & path traversal rejection
-        mres = run_cmd([keel, "lsp"], env=make_env({"KEEL_HOME": kh, "PATH": ""}), check=False)
-        assert mres.returncode != 0 and "keel-lsp" in mres.stderr.decode("utf-8", "replace")
-        bad = run_cmd([keel, "../evil"], env=env, check=False)
-        assert bad.returncode != 0
-        checks += 2
-
-        # 3. Build & install a local plugin via `keel install --path`, dispatch `keel hello`, verify env/args/stdout/stderr/exit, then uninstall
-        pdir = os.path.join(tmp, "keel_hello")
-        os.makedirs(os.path.join(pdir, "src"), exist_ok=True)
-        write_file(os.path.join(pdir, "keel.toml"), '[package]\nname = "keel_hello"\nversion = "1.0.0"\nentry = "main"\nsrc_dir = "src"\n\n[dependencies]\nstd = { builtin = "std" }\n')
-        write_file(
-            os.path.join(pdir, "src", "main.keel"),
-            'package keel_hello version "1.0.0"\nmodule main\n\n'
-            'pub fn main(args: List[String]) -> Int / IO {\n'
-            '  let ver = match io.get_env("KEEL_VERSION") { .Ok(.Some(v)) => v, _ => "" }\n'
-            '  let sd = match io.get_env("KEEL_STD_DIR") { .Ok(.Some(v)) => v, _ => "" }\n'
-            '  let rd = match io.get_env("KEEL_RUNTIME_DIR") { .Ok(.Some(v)) => v, _ => "" }\n'
-            '  if args.len > 0 && args[0] == "env" {\n'
-            '    ignore(io.println("${sd}|${rd}"))\n'
-            '    return 0\n'
-            '  }\n'
-            '  ignore(io.println("hello:${ver}:${args.join(\",\")}"))\n'
-            '  ignore(io.eprintln("hello-err"))\n'
-            '  if args.len > 0 && args[0] == "exit7" { 7 } else { 0 }\n'
-            '}\n',
-        )
-        run_cmd([keel, "install", "--path", pdir], env=env)
-        il = run_cmd([keel, "install", "--list"], env=env).stdout.decode("utf-8")
-        assert "keel-hello" in il
-        l2 = run_cmd([keel, "--list"], env=env).stdout.decode("utf-8")
-        assert "hello\t" in l2
-        d1 = run_cmd([keel, "hello", "a", "b"], env=env)
-        assert d1.stdout.decode("utf-8").strip() == "hello:1.4.0:a,b"
-        assert "hello-err" in d1.stderr.decode("utf-8")
-        pkg_root = os.path.join(tmp, "pkg")
-        pkg_bin = os.path.join(pkg_root, "bin")
-        os.makedirs(pkg_bin, exist_ok=True)
-        staged_keel = os.path.join(pkg_bin, "keel" + EXE_EXT)
-        shutil.copy2(keel, staged_keel)
-        if not IS_WIN:
-            os.chmod(staged_keel, 0o755)
-        shutil.copytree(os.path.join(REPO, "std"), os.path.join(pkg_root, "std"))
-        shutil.copytree(os.path.join(REPO, "runtime", "native"), os.path.join(pkg_root, "runtime", "native"))
-        env_unset = make_env({"KEEL_HOME": kh})
-        env_unset.pop("KEEL_STD_DIR", None)
-        env_unset.pop("KEEL_RUNTIME_DIR", None)
-        de = run_cmd([staged_keel, "hello", "env"], env=env_unset, cwd=tmp).stdout.decode("utf-8").strip()
-        sd_val, rd_val = de.split("|", 1)
-        assert sd_val and os.path.isfile(os.path.join(sd_val, "keel.toml")), f"missing injected KEEL_STD_DIR: {de!r}"
-        assert rd_val and os.path.isdir(rd_val), f"missing injected KEEL_RUNTIME_DIR: {de!r}"
-        assert os.path.realpath(sd_val) == os.path.realpath(os.path.join(pkg_root, "std")), f"wrong KEEL_STD_DIR: {sd_val!r}"
-        assert os.path.realpath(rd_val) == os.path.realpath(os.path.join(pkg_root, "runtime", "native")), f"wrong KEEL_RUNTIME_DIR: {rd_val!r}"
-        d2 = run_cmd([keel, "hello", "exit7"], env=env, check=False)
-        assert d2.returncode == 7
-        run_cmd([keel, "uninstall", "hello"], env=env)
-        d3 = run_cmd([keel, "hello"], env=env, check=False)
-        assert d3.returncode != 0
-        checks += 7
-
-        # 3b. Interactive bidirectional stdio streaming (regression test for LSP deadlock under capture pipes)
-        edir = os.path.join(tmp, "keel_echo")
-        os.makedirs(os.path.join(edir, "src"), exist_ok=True)
-        write_file(os.path.join(edir, "keel.toml"), '[package]\nname = "keel_echo"\nversion = "1.0.0"\nentry = "main"\nsrc_dir = "src"\n\n[dependencies]\nstd = { builtin = "std" }\n')
-        write_file(
-            os.path.join(edir, "src", "main.keel"),
-            'package keel_echo version "1.0.0"\nmodule main\n\n'
-            'pub fn main() -> Int / IO {\n'
-            '  let mut done = false\n'
-            '  while !done {\n'
-            '    match io.read_stdin_line() {\n'
-            '      .Ok(.Some(line)) => {\n'
-            '        if line == "quit" { done = true }\n'
-            '        else { ignore(io.println("pong:${line}")) }\n'
-            '      },\n'
-            '      _ => { done = true }\n'
-            '    }\n'
-            '  }\n'
-            '  0\n'
-            '}\n',
-        )
-        run_cmd([keel, "install", "--path", edir], env=env)
-        eproc = subprocess.Popen([keel, "echo"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        try:
-            eproc.stdin.write(b"ping1\n")
-            eproc.stdin.flush()
-            r1 = eproc.stdout.readline().decode("utf-8").strip()
-            assert r1 == "pong:ping1", f"interactive stdio failed on ping1: {r1!r}"
-            eproc.stdin.write(b"ping2\n")
-            eproc.stdin.flush()
-            r2 = eproc.stdout.readline().decode("utf-8").strip()
-            assert r2 == "pong:ping2", f"interactive stdio failed on ping2: {r2!r}"
-            eproc.stdin.write(b"quit\n")
-            eproc.stdin.flush()
-            assert eproc.wait(timeout=15) == 0
-        finally:
-            if eproc.poll() is None:
-                eproc.kill()
-                eproc.wait(timeout=5)
-            for st in (eproc.stdin, eproc.stdout, eproc.stderr):
-                if st is not None:
-                    st.close()
-        run_cmd([keel, "uninstall", "echo"], env=env)
+        assert vres.stdout.decode("utf-8").strip() == "keelc 1.4.0", f"unexpected version: {vres.stdout!r}"
         checks += 1
-
-        # 4. Install from local git repo via `keel install --git file://...` and reject `--subdir ..` traversal
-        gdir = os.path.join(tmp, "git_plugin")
-        shutil.copytree(pdir, gdir)
-        run_cmd(["git", "init", "-b", "main"], cwd=gdir)
-        run_cmd(["git", "config", "user.email", "test@keellang.org"], cwd=gdir)
-        run_cmd(["git", "config", "user.name", "Keel Test"], cwd=gdir)
-        run_cmd(["git", "add", "."], cwd=gdir)
-        run_cmd(["git", "commit", "-m", "init"], cwd=gdir)
-        run_cmd(["git", "tag", "v1.0.0"], cwd=gdir)
-        gurl = "file://" + gdir.replace("\\", "/")
-        if os.name == "nt" and not gurl.startswith("file:///"):
-            gurl = "file:///" + gdir.replace("\\", "/")
-        bad_sub = run_cmd([keel, "install", "--git", gurl, "--tag", "v1.0.0", "--subdir", ".."], env=env, check=False)
-        assert bad_sub.returncode != 0, "expected --subdir .. traversal to be rejected"
-        run_cmd([keel, "install", "--git", gurl, "--tag", "v1.0.0", "--bin", "keel-ghello"], env=env)
-        dg = run_cmd([keel, "ghello", "ok"], env=env)
-        assert dg.stdout.decode("utf-8").strip() == "hello:1.4.0:ok"
-        run_cmd([keel, "uninstall", "keel-ghello"], env=env)
-        # Subdir materialization must ignore >16 MiB sibling blobs outside --subdir (e.g. bootstrap/seeds/*.xz).
-        gsub_repo = os.path.join(tmp, "git_plugin_big_sibling")
-        shutil.copytree(pdir, os.path.join(gsub_repo, "sub"))
-        os.makedirs(os.path.join(gsub_repo, "big"), exist_ok=True)
-        with open(os.path.join(gsub_repo, "big", "huge.bin"), "wb") as hf:
-            hf.write(b"\x00" * (17 * 1024 * 1024))
-        run_cmd(["git", "init", "-b", "main"], cwd=gsub_repo)
-        run_cmd(["git", "config", "user.email", "test@keellang.org"], cwd=gsub_repo)
-        run_cmd(["git", "config", "user.name", "Keel Test"], cwd=gsub_repo)
-        run_cmd(["git", "add", "."], cwd=gsub_repo)
-        run_cmd(["git", "commit", "-m", "init with big sibling"], cwd=gsub_repo)
-        run_cmd(["git", "tag", "v1.0.0"], cwd=gsub_repo)
-        gsub_url = "file://" + gsub_repo.replace("\\", "/")
-        if os.name == "nt" and not gsub_url.startswith("file:///"):
-            gsub_url = "file:///" + gsub_repo.replace("\\", "/")
-        run_cmd([keel, "install", "--git", gsub_url, "--tag", "v1.0.0", "--subdir", "sub", "--bin", "keel-gsub"], env=env)
-        ds = run_cmd([keel, "gsub", "ok"], env=env)
-        assert ds.stdout.decode("utf-8").strip() == "hello:1.4.0:ok"
-        run_cmd([keel, "uninstall", "keel-gsub"], env=env)
-        checks += 4
 
         # 5. Deterministic DAG-wave parallel compilation (-j 1 vs -j 4) + parallel keel test -j 2
         dag = os.path.join(tmp, "dag_proj")

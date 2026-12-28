@@ -15,10 +15,48 @@ record Origin(handles: List[Int], scoped_ids: List[Int], cells: List[Int], token
 record Transfer(src: Int, dst: Int, capture: Bool)
 record State(defined: List[Int], stale: List[Int], guards: List[Guard], facts: Map[Int, List[String]],
   locks: List[Int])
-record Graph(c: v.Env, f: ir.Func, blocks: Map[Int, ir.Block], defs: MutMap[Int, ir.IrTy],
-  bits: MutMap[Int, Int], ids: MutList[Int], scoped_bits: MutList[Int],
+record Graph(c: v.Env, f: ir.Func, blocks: Map[Int, ir.Block], block_idx: Map[Int, Int],
+  defs: MutMap[Int, ir.IrTy], bits: MutMap[Int, Int], ids: MutList[Int], scoped_bits: MutList[Int],
   predicates: MutMap[Int, (Int, String)], unlocks: MutMap[Int, Int], origins: MutMap[Int, Origin],
-  transfers: MutList[Transfer], incoming: MutMap[Int, State], work: MutList[Int], queued: MutSet[Int])
+  transfers: MutList[Transfer], incoming: MutMap[Int, State], cur_wave: MutList[Int],
+  next_wave: MutList[Int], wave_pos: MutList[Int], queued: MutSet[Int],
+  switch_exh_blocks: MutSet[Int], merge_errs: MutList[String])
+
+fn heap_push(h: MutList[Int], val: Int) -> Unit / Mut {
+  let mut i = h.len
+  h.push(val)
+  while i > 0 {
+    let p = (i - 1) / 2
+    if h[p] <= h[i] { break }
+    let tmp = h[p]
+    h.set(p, h[i])
+    h.set(i, tmp)
+    i = p
+  }
+}
+
+fn heap_pop(h: MutList[Int]) -> Int / Mut {
+  let top = h[0]
+  let last = h[h.len - 1]
+  ignore(h.pop())
+  if h.len > 0 {
+    h.set(0, last)
+    let mut i = 0
+    while true {
+      let l = i * 2 + 1
+      let r = l + 1
+      let mut best = i
+      if l < h.len && h[l] < h[best] { best = l }
+      if r < h.len && h[r] < h[best] { best = r }
+      if best == i { break }
+      let tmp = h[i]
+      h.set(i, h[best])
+      h.set(best, tmp)
+      i = best
+    }
+  }
+  top
+}
 
 const max_ssa_slot_count: Int = 1048576
 
@@ -62,15 +100,17 @@ fn origin(g: Graph, id: Int) -> Origin / {} = match g.origins.get(id) {
   .None => Origin([], [], [], []), .Some(o) => o
 }
 
-fn bind(g: Graph, edge: ir.Edge) -> Result[Unit, String] / Mut {
-  let dest = block(g, edge.label)?
-  if dest.params.len != edge.args.len { return .Err("block edge arity mismatch") }
-  let mut i = 0
-  while i < edge.args.len {
-    g.transfers.push(Transfer(edge.args[i], dest.params[i].0, false))
-    i = i + 1
+fn bind_soft(g: Graph, edge: ir.Edge) -> Unit / Mut {
+  match g.blocks.get(edge.label) {
+    .Some(dest) => {
+      let mut i = 0
+      while i < dest.params.len && i < edge.args.len {
+        g.transfers.push(Transfer(edge.args[i], dest.params[i].0, false))
+        i = i + 1
+      }
+    },
+    .None => unit
   }
-  .Ok(unit)
 }
 
 // Origins are independent of dominance and tag refinements. Solve this finite
@@ -142,8 +182,15 @@ fn collect(g: Graph) -> Result[Unit, String] / Mut {
         match t {
           .TScopedMut(_) => ignore(g.origins.insert(id, Origin([id], [id], [], []))),
           .TEvidence(_) => ignore(g.origins.insert(id, Origin([], [], [], [.Param(f.name, j)]))),
-          .TCell(_) => ignore(g.origins.insert(id, Origin([], [id], [], []))),
+          .TCell(_) => ignore(g.origins.insert(id, Origin([], [id], [id], []))),
           _ if r.scoped_ty(t) => ignore(g.origins.insert(id, Origin([], [id], [], []))),
+          _ => unit
+        }
+      } else {
+        match t {
+          .TScopedMut(_) => ignore(g.origins.insert(id, Origin([], [id], [], []))),
+          .TScopedView(_, _) => ignore(g.origins.insert(id, Origin([], [id], [], []))),
+          .TCell(_) => ignore(g.origins.insert(id, Origin([], [], [id], []))),
           _ => unit
         }
       }
@@ -168,25 +215,40 @@ fn collect(g: Graph) -> Result[Unit, String] / Mut {
         .CallDirect(_) if r.evidence(i.ty) => ignore(g.origins.insert(id, Origin([], [], [], [.Call((f.name, id))]))),
         _ => { if r.evidence(i.ty) { ignore(g.origins.insert(id, Origin([], [], [], [.Unknown]))) } }
       }
+      match i.ty {
+        .TScopedMut(_) => {
+          let cur = origin(g, id)
+          ignore(g.origins.insert(id, cur.copy(scoped_ids = union(cur.scoped_ids, [id]))))
+        },
+        .TScopedView(_, _) => {
+          let cur = origin(g, id)
+          ignore(g.origins.insert(id, cur.copy(scoped_ids = union(cur.scoped_ids, [id]))))
+        },
+        .TCell(_) => {
+          let cur = origin(g, id)
+          ignore(g.origins.insert(id, cur.copy(cells = union(cur.cells, [id]))))
+        },
+        _ => unit
+      }
       j = j + 1
     }
     match b.term {
-      .Goto(e) => bind(g, e)?,
+      .Goto(e) => bind_soft(g, e),
       .Branch(_, yes, no) => {
-        bind(g, yes)?
-        bind(g, no)?
+        bind_soft(g, yes)
+        bind_soft(g, no)
       },
       .SwitchTag(_, cases, fallback) => {
-        bind(g, fallback)?
+        bind_soft(g, fallback)
         let mut z = 0
         while z < cases.len {
-          bind(g, cases[z].1)?
+          bind_soft(g, cases[z].1)
           z = z + 1
         }
       },
       .TailSelf(xs) => {
         tail = true
-        bind(g, ir.Edge(f.entry, xs))?
+        bind_soft(g, ir.Edge(f.entry, xs))
       },
       .Return(_) => unit, .Unreachable => unit
     }
@@ -308,13 +370,28 @@ fn arrive(g: Graph, label: Int, s: State) -> Result[Unit, String] / Mut {
     .None => State(defined, stale, s.guards, s.facts, filter_defined_ids(g, defined, s.locks)),
     .Some(old) => {
       let merged_locks = filter_defined_ids(g, defined, union(old.locks, s.locks))
-      let next = State(defined, stale, merge_guards(old.guards, s.guards)?, tags.merge(old.facts, s.facts), merged_locks)
+      let mg = match merge_guards(old.guards, s.guards) {
+        .Ok(gs) => gs,
+        .Err(err) => {
+          if g.merge_errs.len == 0 { g.merge_errs.push(err) }
+          old.guards
+        }
+      }
+      let next = State(defined, stale, mg, tags.merge(old.facts, s.facts), merged_locks)
       if old == next { return .Ok(unit) }
       next
     }
   }
   ignore(g.incoming.insert(label, state))
-  if g.queued.insert(label) { g.work.push(label) }
+  if g.queued.insert(label) {
+    match g.block_idx.get(label) {
+      .Some(bi) => {
+        if bi > g.wave_pos[0] { heap_push(g.cur_wave, bi) }
+        else { heap_push(g.next_wave, bi) }
+      },
+      .None => unit
+    }
+  }
   .Ok(unit)
 }
 
@@ -364,9 +441,23 @@ fn operands(g: Graph, cur: Cursor, ids: List[Int]) -> Result[List[ir.IrTy], Stri
 
 fn edge(g: Graph, cur: Cursor, s: State, e: ir.Edge) -> Result[Unit, String] / Mut {
   let b = block(g, e.label)?
-  let ts = operands(g, cur, e.args)?
-  if !r.fits_all(ts, b.params.map(p => p.1)) { return .Err("block edge type mismatch") }
-  arrive(g, e.label, s.copy(facts = tags.edge(s.facts, b.params, e.args)))
+  let edge_s = s.copy(facts = tags.edge(s.facts, b.params, e.args))
+  let ts = match operands(g, cur, e.args) {
+    .Ok(xs) => xs,
+    .Err(err) => {
+      ignore(arrive(g, e.label, edge_s))
+      return .Err(err)
+    }
+  }
+  if b.params.len != e.args.len {
+    ignore(arrive(g, e.label, edge_s))
+    return .Err("block edge arity mismatch")
+  }
+  if !r.fits_all(ts, b.params.map(p => p.1)) {
+    ignore(arrive(g, e.label, edge_s))
+    return .Err("block edge type mismatch")
+  }
+  arrive(g, e.label, edge_s)
 }
 
 fn exclusive(op: ir.Opcode) -> Bool / {} = match op {
@@ -465,21 +556,25 @@ fn except(all: List[String], remove: List[String]) -> List[String] / {} = List[S
   all.for_each(t => { if !r.has(remove, t) { out.push(t) } })
 }
 
-fn terminate(g: Graph, cur: Cursor, s: State, term: ir.Terminator) -> Result[Unit, String] / Mut {
+fn terminate(g: Graph, label: Int, cur: Cursor, s: State, term: ir.Terminator) -> Result[Unit, String] / Mut {
   match term {
     .Goto(e) => edge(g, cur, s, e)?,
     .Branch(id, yes, no) => {
       if !r.fits(operand(g, cur, id)?, .TBool) { return .Err("branch expects Bool") }
       match g.predicates.get(id) {
         .None => {
-          edge(g, cur, s, yes)?
-          edge(g, cur, s, no)?
+          let e1 = edge(g, cur, s, yes)
+          let e2 = edge(g, cur, s, no)
+          e1?
+          e2?
         },
         .Some((value, tag)) => {
           let all = tags.cases(g.c.schemas_map, operand(g, cur, value)?)?
           let no_locks = if tag == "Ok" { remove_id(s.locks, value) } else { s.locks }
-          edge(g, cur, s.copy(facts = tags.restrict(s.facts, value, [tag])), yes)?
-          edge(g, cur, s.copy(facts = tags.restrict(s.facts, value, except(all, [tag])), locks = no_locks), no)?
+          let e1 = edge(g, cur, s.copy(facts = tags.restrict(s.facts, value, [tag])), yes)
+          let e2 = edge(g, cur, s.copy(facts = tags.restrict(s.facts, value, except(all, [tag])), locks = no_locks), no)
+          e1?
+          e2?
         }
       }
     },
@@ -489,12 +584,38 @@ fn terminate(g: Graph, cur: Cursor, s: State, term: ir.Terminator) -> Result[Uni
       r.unique("switch tag", names)?
       let mut j = 0
       while j < cases.len {
-        let (tag, dest) = cases[j]
+        let tag = cases[j].0
         if !r.has(all, tag) { return .Err("unknown switch tag ${tag}") }
-        edge(g, cur, s.copy(facts = tags.restrict(s.facts, id, [tag])), dest)?
         j = j + 1
       }
-      edge(g, cur, s.copy(facts = tags.restrict(s.facts, id, except(all, names))), fallback)?
+      let fb_unreach = match g.blocks.get(fallback.label) {
+        .Some(fb_blk) => fb_blk.code.len == 0 && match fb_blk.term { .Unreachable => true, _ => false },
+        .None => false
+      }
+      let exh_bad = fb_unreach && except(all, names).len != 0
+      if exh_bad { ignore(g.switch_exh_blocks.insert(label)) }
+      else { ignore(g.switch_exh_blocks.remove(label)) }
+      let mut first_err: Option[String] = .None
+      j = 0
+      while j < cases.len {
+        let (tag, dest) = cases[j]
+        match edge(g, cur, s.copy(facts = tags.restrict(s.facts, id, [tag])), dest) {
+          .Ok(_) => unit,
+          .Err(e) => match first_err {
+            .None => first_err = .Some(if exh_bad { "non-exhaustive switch_tag with unreachable default" } else { e }),
+            .Some(_) => unit
+          }
+        }
+        j = j + 1
+      }
+      match edge(g, cur, s.copy(facts = tags.restrict(s.facts, id, except(all, names))), fallback) {
+        .Ok(_) => unit,
+        .Err(e) => match first_err {
+          .None => first_err = .Some(if exh_bad { "non-exhaustive switch_tag with unreachable default" } else { e }),
+          .Some(_) => unit
+        }
+      }
+      match first_err { .Some(e) => return .Err(e), .None => unit }
     },
     .Return(id) => {
       let t = operand(g, cur, id)?
@@ -570,73 +691,242 @@ fn is_local_unaliased_mutlist(f: ir.Func, id: Int) -> Bool / Mut {
   ok && is_new && def_cnt == 1
 }
 
-fn visit(g: Graph, b: ir.Block, s: State) -> Result[Unit, String] / Mut {
-  let cur = cursor(s)
-  let mut guards = s.guards
-  let mut facts = s.facts
-  let mut locks = s.locks
-  let mut j = 0
-  while j < b.code.len {
-    let i = b.code[j]
-    let args = operands(g, cur, i.args)?
-    if aliases(g, i, args) { return .Err("aliased scoped mut handle") }
-    let call = ir_instruction.check(g.c, i, args)?
-    let es = match call {
-      .Some((target, binding)) => {
-        if g.c.recorded.insert((g.f.name, i.dst)) {
-          let sources = i.args.map(id => origin(g, id).tokens)
-          g.c.calls.push(v.Call(g.f.name, target, binding, sources, .Direct))
-        }
-        binding.effects
+fn visit_instr(g: Graph, cur: Cursor, guards0: List[Guard], facts0: Map[Int, List[String]],
+    locks0: List[Int], i: ir.Instr) -> Result[(List[Guard], Map[Int, List[String]], List[Int]), String] / Mut {
+  let mut guards = guards0
+  let mut facts = facts0
+  let mut locks = locks0
+  let args = operands(g, cur, i.args)?
+  if aliases(g, i, args) { return .Err("aliased scoped mut handle") }
+  let call = ir_instruction.check(g.c, i, args)?
+  let es = match call {
+    .Some((target, binding)) => {
+      if g.c.recorded.insert((g.f.name, i.dst)) {
+        let sources = i.args.map(id => origin(g, id).tokens)
+        g.c.calls.push(v.Call(g.f.name, target, binding, sources, .Direct))
+      }
+      binding.effects
+    },
+    .None => inst.empty_effects()
+  }
+  let skip_local_mut = match i.op {
+    .CollectionOp("push") if args.len == 2 => match args[0] {
+      .TMutList(_) => !r.has(g.f.effects, "Mut") && is_local_unaliased_mutlist(g.f, i.args[0]),
+      _ => false
+    },
+    _ => false
+  }
+  if !skip_local_mut { ir_effect.check(g.c.functions, g.f, i, args, es)? }
+  record_site(g, i, args)?
+  match i.op {
+    .Payload(k) => tags.payload(g.c.schemas_map, args[0], facts, i.args[0], k, i.ty)?,
+    _ => unit
+  }
+  let own: Option[List[String]] = match i.op { .Variant(_, tag) => .Some([tag]), _ => .None }
+  facts = tags.assign(facts, i.dst, own)
+  let top = guards.len - 1
+  match i.op {
+    .DeferPush => guards = r.append(guards, Guard.Cleanup(origin(g, i.args[0]).scoped_ids.len > 0)),
+    .DeferRun => {
+      if top < 0 { return .Err("unbalanced defer.run") }
+      match guards[top] {
+        .Cleanup(_) => guards = guards[0..<top],
+        .Handler(_) => return .Err("unbalanced defer.run")
+      }
+    },
+    .RecoverEnter(label) => {
+      let handler = block(g, label)?
+      if handler.params.len != 1 || handler.params[0].1 != ir.IrTy.TFailure {
+        return .Err("recover handler requires one Failure")
+      }
+      arrive(g, label, state(cur, guards, facts, locks))?
+      guards = r.append(guards, Guard.Handler(label))
+    },
+    .RecoverExit => {
+      if top < 0 { return .Err("unbalanced recover.exit") }
+      match guards[top] {
+        .Handler(_) => guards = guards[0..<top],
+        .Cleanup(_) => return .Err("unbalanced recover.exit")
+      }
+    },
+    _ => unit
+  }
+  if suspends(g, i, args, es) { suspend(g, cur, guards, facts, locks)? }
+  match i.op {
+    .IoOp("file_lock") => locks = union(locks, [i.dst]),
+    .DeferPush => match g.unlocks.get(i.args[0]) {
+      .Some(lock_id) => locks = remove_id(locks, lock_id),
+      .None => unit
+    },
+    _ => unit
+  }
+  match g.bits.get(i.dst) {
+    .Some(bit) => {
+      bit_clear_mut(cur.stale, bit)
+      bit_set_mut(cur.defined, bit)
+    },
+    .None => unit
+  }
+  .Ok((guards, facts, locks))
+}
+
+fn push_edge_flow(g: Graph, s: State, e: ir.Edge) -> Unit / Mut {
+  match g.blocks.get(e.label) {
+    .Some(dest) => {
+      let edge_s = s.copy(facts = tags.edge(s.facts, dest.params, e.args))
+      ignore(arrive(g, e.label, edge_s))
+    },
+    .None => unit
+  }
+}
+
+fn propagate_term_flow(g: Graph, s: State, term: ir.Terminator) -> Unit / Mut = match term {
+  .Goto(e) => push_edge_flow(g, s, e),
+  .Branch(id, yes, no) => match g.predicates.get(id) {
+    .Some((value, tag)) => match g.defs.get(value) {
+      .Some(vty) => match tags.cases(g.c.schemas_map, vty) {
+        .Ok(all) => {
+          let no_locks = if tag == "Ok" { remove_id(s.locks, value) } else { s.locks }
+          push_edge_flow(g, s.copy(facts = tags.restrict(s.facts, value, [tag])), yes)
+          push_edge_flow(g, s.copy(facts = tags.restrict(s.facts, value, except(all, [tag])), locks = no_locks), no)
+        },
+        .Err(_) => { push_edge_flow(g, s, yes); push_edge_flow(g, s, no) }
       },
-      .None => inst.empty_effects()
+      .None => { push_edge_flow(g, s, yes); push_edge_flow(g, s, no) }
+    },
+    .None => { push_edge_flow(g, s, yes); push_edge_flow(g, s, no) }
+  },
+  .SwitchTag(id, cases, fb) => {
+    let all_opt: Option[List[String]] = match g.defs.get(id) {
+      .Some(vty) => match tags.cases(g.c.schemas_map, vty) { .Ok(all) => .Some(all), .Err(_) => .None },
+      .None => .None
     }
-    let skip_local_mut = match i.op {
-      .CollectionOp("push") if args.len == 2 => match args[0] {
-        .TMutList(_) => !r.has(g.f.effects, "Mut") && is_local_unaliased_mutlist(g.f, i.args[0]),
-        _ => false
+    match all_opt {
+      .Some(all) => {
+        let names = cases.map(p => p.0)
+        let mut k = 0
+        while k < cases.len {
+          let (tag, dest) = cases[k]
+          push_edge_flow(g, s.copy(facts = tags.restrict(s.facts, id, [tag])), dest)
+          k = k + 1
+        }
+        push_edge_flow(g, s.copy(facts = tags.restrict(s.facts, id, except(all, names))), fb)
       },
+      .None => {
+        let mut k = 0
+        while k < cases.len { push_edge_flow(g, s, cases[k].1); k = k + 1 }
+        push_edge_flow(g, s, fb)
+      }
+    }
+  },
+  _ => unit
+}
+
+fn call_direct_effs_flow(callee: ir.Func, args: List[ir.IrTy]) -> List[String] / {} {
+  let mut binds = inst.empty_effects()
+  let mut i = 0
+  while i < callee.params.len && i < args.len {
+    let is_fn_pair = match (callee.params[i], args[i]) {
+      (.TFn(_, _, _, _), .TFn(_, _, _, _)) => true,
+      (.TFn(_, _, _, _), .TScopedFn(_, _, _)) => true,
+      (.TScopedFn(_, _, _), .TFn(_, _, _, _)) => true,
+      (.TScopedFn(_, _, _), .TScopedFn(_, _, _)) => true,
       _ => false
     }
-    if !skip_local_mut { ir_effect.check(g.c.functions, g.f, i, args, es)? }
-    record_site(g, i, args)?
-    match i.op {
-      .Payload(k) => tags.payload(g.c.schemas_map, args[0], facts, i.args[0], k, i.ty)?,
-      _ => unit
+    if is_fn_pair {
+      let pes = ir_effect.callback_effects(callee.params[i])
+      let aes = ir_effect.callback_effects(args[i])
+      if aes.len > 0 {
+        let mut k = 0
+        while k < pes.len {
+          if r.has(callee.eff_params, pes[k]) {
+            let prev: List[String] = match binds.get(pes[k]) { .Some(xs) => xs, .None => [] }
+            binds = Map[String, List[String]].build { out =>
+              binds.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+              ignore(out.insert(pes[k], r.concat(prev, aes)))
+            }
+          }
+          k = k + 1
+        }
+      }
     }
+    i = i + 1
+  }
+  inst.subst_effs(binds, inst.row(callee))
+}
+
+fn instr_suspends_flow(g: Graph, i: ir.Instr) -> Bool / {} {
+  let args = i.args.map(id => match g.defs.get(id) { .Some(t) => t, .None => ir.IrTy.TUnit })
+  match i.op {
+    .AsyncSpawn => true, .AsyncAwait => true, .AsyncScope => true, .AsyncPool => true, .AsyncIoOp(_) => true,
+    .ChannelOp("send") => true, .ChannelOp("recv") => true, .TaskOp("join") => true,
+    .CallIndirect if args.len > 0 => builtin.may_suspend(ir_effect.callback_effects(args[0])),
+    .DeferPush if args.len > 0 => builtin.may_suspend(ir_effect.callback_effects(args[0])),
+    .CollectionOp(op) if (op == "map" || op == "for_each") && args.len == 2 =>
+      builtin.may_suspend(ir_effect.callback_effects(args[1])),
+    .CallDirect(name) => match g.c.functions.get(name) {
+      .Some(f) => {
+        let effs = match inst.signature(f, args, i.ty) {
+          .Ok(bd) => inst.subst_effs(bd.effects, inst.row(f)),
+          .Err(_) => call_direct_effs_flow(f, args)
+        }
+        builtin.may_suspend(effs)
+      },
+      .None => false
+    },
+    .CallWitness(_) => g.c.suspends.contains((g.f.name, i.dst)),
+    _ => false
+  }
+}
+
+fn finish_block_flow(g: Graph, b: ir.Block, cur: Cursor, guards0: List[Guard],
+    facts0: Map[Int, List[String]], locks0: List[Int], start: Int) -> Unit / Mut {
+  let mut guards = guards0
+  let mut facts = facts0
+  let mut locks = locks0
+  let mut j = start
+  while j < b.code.len {
+    let i = b.code[j]
     let own: Option[List[String]] = match i.op { .Variant(_, tag) => .Some([tag]), _ => .None }
     facts = tags.assign(facts, i.dst, own)
     let top = guards.len - 1
     match i.op {
-      .DeferPush => guards = r.append(guards, Guard.Cleanup(origin(g, i.args[0]).scoped_ids.len > 0)),
-      .DeferRun => {
-        if top < 0 { return .Err("unbalanced defer.run") }
-        match guards[top] {
-          .Cleanup(_) => guards = guards[0..<top],
-          .Handler(_) => return .Err("unbalanced defer.run")
-        }
+      .DeferPush if i.args.len == 1 => {
+        let has_scoped = origin(g, i.args[0]).scoped_ids.len > 0
+        guards = r.append(guards, Guard.Cleanup(has_scoped))
+      },
+      .DeferRun if i.args.len == 0 && top >= 0 => {
+        match guards[top] { .Cleanup(_) => guards = guards[0..<top], .Handler(_) => unit }
       },
       .RecoverEnter(label) => {
-        let handler = block(g, label)?
-        if handler.params.len != 1 || handler.params[0].1 != ir.IrTy.TFailure {
-          return .Err("recover handler requires one Failure")
-        }
-        arrive(g, label, state(cur, guards, facts, locks))?
-        guards = r.append(guards, Guard.Handler(label))
+        if g.blocks.contains(label) { ignore(arrive(g, label, state(cur, guards, facts, locks))) }
+        if i.args.len == 0 { guards = r.append(guards, Guard.Handler(label)) }
       },
-      .RecoverExit => {
-        if top < 0 { return .Err("unbalanced recover.exit") }
-        match guards[top] {
-          .Handler(_) => guards = guards[0..<top],
-          .Cleanup(_) => return .Err("unbalanced recover.exit")
-        }
+      .RecoverExit if i.args.len == 0 && top >= 0 => {
+        match guards[top] { .Handler(_) => guards = guards[0..<top], .Cleanup(_) => unit }
       },
       _ => unit
     }
-    if suspends(g, i, args, es) { suspend(g, cur, guards, facts, locks)? }
+    if instr_suspends_flow(g, i) {
+      let mut w = 0
+      while w < cur.stale.len {
+        cur.stale.set(w, cur.stale[w] | (cur.defined[w] & g.scoped_bits[w]))
+        w = w + 1
+      }
+      let mut h = guards.len
+      while h > 0 {
+        h = h - 1
+        match guards[h] {
+          .Handler(label) => if g.blocks.contains(label) {
+            ignore(arrive(g, label, state(cur, guards[0..<h], facts, locks)))
+          },
+          .Cleanup(_) => unit
+        }
+      }
+    }
     match i.op {
       .IoOp("file_lock") => locks = union(locks, [i.dst]),
-      .DeferPush => match g.unlocks.get(i.args[0]) {
+      .DeferPush if i.args.len == 1 => match g.unlocks.get(i.args[0]) {
         .Some(lock_id) => locks = remove_id(locks, lock_id),
         .None => unit
       },
@@ -651,7 +941,33 @@ fn visit(g: Graph, b: ir.Block, s: State) -> Result[Unit, String] / Mut {
     }
     j = j + 1
   }
-  terminate(g, cur, state(cur, guards, facts, locks), b.term)
+  propagate_term_flow(g, state(cur, guards, facts, locks), b.term)
+}
+
+fn visit(g: Graph, b: ir.Block, s: State) -> Result[Unit, String] / Mut {
+  let cur = cursor(s)
+  let mut guards = s.guards
+  let mut facts = s.facts
+  let mut locks = s.locks
+  let mut j = 0
+  while j < b.code.len {
+    match visit_instr(g, cur, guards, facts, locks, b.code[j]) {
+      .Ok((ng, nf, nl)) => { guards = ng; facts = nf; locks = nl },
+      .Err(e) => {
+        finish_block_flow(g, b, cur, guards, facts, locks, j)
+        return .Err(e)
+      }
+    }
+    j = j + 1
+  }
+  let out_s = state(cur, guards, facts, locks)
+  match terminate(g, b.label, cur, out_s, b.term) {
+    .Ok(_) => .Ok(unit),
+    .Err(e) => {
+      propagate_term_flow(g, out_s, b.term)
+      .Err(e)
+    }
+  }
 }
 
 pub fn verify_function(env: v.Env, f: ir.Func) -> Result[Unit, String] / Mut {
@@ -664,9 +980,16 @@ pub fn verify_function(env: v.Env, f: ir.Func) -> Result[Unit, String] / Mut {
   v.wf(c, f.ret, [], false)?
   if !r.eff_sub(f.effects, inst.row(f)) { return .Err("inferred effects exceed the declared row") }
   let blocks = Map[Int, ir.Block].build { out => f.blocks.for_each(b => ignore(out.insert(b.label, b))) }
-  let g = Graph(c, f, blocks, MutMap[Int, ir.IrTy].new(), MutMap[Int, Int].new(), MutList[Int].new(),
+  let block_idx = Map[Int, Int].build { out =>
+    let mut bi = 0
+    while bi < f.blocks.len { ignore(out.insert(f.blocks[bi].label, bi)); bi = bi + 1 }
+  }
+  let wave_pos = MutList[Int].new()
+  wave_pos.push(-1)
+  let g = Graph(c, f, blocks, block_idx, MutMap[Int, ir.IrTy].new(), MutMap[Int, Int].new(), MutList[Int].new(),
     MutList[Int].new(), MutMap[Int, (Int, String)].new(), MutMap[Int, Int].new(), MutMap[Int, Origin].new(),
-    MutList[Transfer].new(), MutMap[Int, State].new(), MutList[Int].new(), MutSet[Int].new())
+    MutList[Transfer].new(), MutMap[Int, State].new(), MutList[Int].new(), MutList[Int].new(), wave_pos,
+    MutSet[Int].new(), MutSet[Int].new(), MutList[String].new())
   collect(g)?
   let nwords = (g.ids.len + 62) / 63
   let mut w = 0
@@ -691,14 +1014,31 @@ pub fn verify_function(env: v.Env, f: ir.Func) -> Result[Unit, String] / Mut {
     }
   }
   arrive(g, f.entry, State(empty, empty, [], Map[Int, List[String]].build { _ => unit }, []))?
-  let mut k = 0
-  while k < g.work.len {
-    let label = g.work[k]
+  let block_errs = MutMap[Int, String].new()
+  while g.cur_wave.len > 0 || g.next_wave.len > 0 {
+    if g.cur_wave.len == 0 {
+      while g.next_wave.len > 0 { heap_push(g.cur_wave, heap_pop(g.next_wave)) }
+      g.wave_pos.set(0, -1)
+    }
+    let bi = heap_pop(g.cur_wave)
+    g.wave_pos.set(0, bi)
+    let label = f.blocks[bi].label
     ignore(g.queued.remove(label))
     let s = match g.incoming.get(label) { .Some(x) => x, .None => return .Err("missing block state") }
-    visit(g, block(g, label)?, s)?
-    k = k + 1
+    let b = block(g, label)?
+    match visit(g, b, s) {
+      .Ok(_) => ignore(block_errs.remove(label)),
+      .Err(e) => ignore(block_errs.insert(label, e))
+    }
   }
-  if g.incoming.len != blocks.len { return .Err("unreachable block") }
+  let mut bi = 0
+  while bi < f.blocks.len {
+    let bl = f.blocks[bi].label
+    if !g.incoming.contains(bl) { return .Err("unreachable block") }
+    match block_errs.get(bl) { .Some(e) => return .Err(e), .None => unit }
+    if g.switch_exh_blocks.contains(bl) { return .Err("non-exhaustive switch_tag with unreachable default") }
+    bi = bi + 1
+  }
+  if g.merge_errs.len > 0 { return .Err(g.merge_errs[0]) }
   .Ok(unit)
 }

@@ -31,7 +31,6 @@ LAYER_RANK: Dict[str, int] = {
     "support": 0,
     "syntax": 1,
     "pkg": 2,
-    "pkg_host": 3,
     "check": 4,
     "ir": 5,
     "eval": 6,

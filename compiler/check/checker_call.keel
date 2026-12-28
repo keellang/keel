@@ -16,13 +16,15 @@ pub record Site(at: diag.Span, expected: Option[t.Ty], type_args: List[ast.Typ],
 pub record Options(key: Option[String], local: Bool, witness_call: Option[(a.Key, String, t.Req)],
   init: Map[String, t.Ty], extra: List[t.ParamTy], active: List[a.Key],
   recv: Option[(Int, diag.Span)], sync: Option[(String, diag.Span)],
-  repeated: Option[(String, diag.Span)])
+  repeated: Option[(String, diag.Span)], outer_saw: Option[x.Cell[Bool]])
 pub fn defaults() -> Options / {} =
-  Options(.None, false, .None, x.empty[t.Ty](), [], [], .None, .None, .None)
+  Options(.None, false, .None, x.empty[t.Ty](), [], [], .None, .None, .None, .None)
 
 record Argument(ctx: x.Ctx, arg: ast.Expr, outers: List[ast.Expr], active: List[a.Key], epoch: Int, formal: t.ParamTy)
-record CheckedArg(item: Argument, before: t.ParamTy, provisional: Bool)
-record Pass(state: ar.State, checked: MutList[CheckedArg], nested: MutList[x.Nested])
+record CheckedArg(item: Argument, before: t.ParamTy, provisional: Bool, tsub_at_check: Map[String, t.Ty])
+record Pass(state: ar.State, checked: MutList[CheckedArg], nested: MutList[x.Nested],
+  orig_tsub: x.Cell[Map[String, t.Ty]], cb_touched: x.Cell[Map[String, Unit]],
+  ext_tsub: x.Cell[Map[String, t.Ty]])
 
 fn sync_blocks(item: Argument) -> Unit / Mut {
   if item.outers.len == 0 { return unit }
@@ -36,9 +38,47 @@ fn resolve_sub(s: ar.State) -> Unit / Mut {
   s.subst = u.copy(tsub = t.resolve_tsub(u.tparams, x.get(u.lower_bounds), u.tsub))
 }
 
+fn formal_has_cb_input_var(tparams: Map[String, Unit], formal: t.ParamTy) -> Bool / {} =
+  match callback_inputs(formal) {
+    .Some(ins) => {
+      let ivs = List[String].build { o => ins.for_each(p => collect_param_tvar_names(tparams, p, o)) }
+      ivs.len > 0
+    },
+    .None => false
+  }
+
+fn record_tsub_origin(pass: Pass, is_input_cb: Bool, before_tsub: Map[String, t.Ty]) -> Unit / Mut {
+  let mut orig = pass.orig_tsub.value
+  let mut touched = pass.cb_touched.value
+  let mut ext = pass.ext_tsub.value
+  let es = pass.state.subst.tsub.entries()
+  let mut i = 0
+  while i < es.len {
+    let (v, ty) = es[i]
+    if !orig.contains(v) {
+      orig = x.put(orig, v, ty)
+      if is_input_cb { touched = x.put(touched, v, unit) }
+      else { ext = x.put(ext, v, ty) }
+    } else if before_tsub.get(v) != Option.Some(ty) {
+      if is_input_cb {
+        touched = x.put(touched, v, unit)
+      } else {
+        ext = x.put(ext, v, ty)
+        if !touched.contains(v) { orig = x.put(orig, v, ty) }
+      }
+    }
+    i = i + 1
+  }
+  pass.orig_tsub.value = orig
+  pass.cb_touched.value = touched
+  pass.ext_tsub.value = ext
+}
+
 fn check_one(pass: Pass, item: Argument) -> Result[Unit, diag.Diag] / Mut {
   let s = pass.state
   let u = s.subst
+  let before_tsub = u.tsub
+  let saved_nested = pass.nested.len
   let before = t.subst_param_ty(u.tsub, x.get(u.esub), item.formal)
   let unresolved = cc.param_has_var(u.tparams, item.formal)
   let provisional = match item.arg.node { .ELambda(_, _) => unresolved, _ => false }
@@ -49,7 +89,23 @@ fn check_one(pass: Pass, item: Argument) -> Result[Unit, diag.Diag] / Mut {
   ar.check(ctx, item.arg, item.formal, s)?
   sync_blocks(item)
   resolve_sub(s)
-  pass.checked.push(CheckedArg(item, before, provisional))
+  let mut is_input_cb = match item.arg.node {
+    .ELambda(_, _) => formal_has_cb_input_var(u.tparams, item.formal),
+    _ => false
+  }
+  if !is_input_cb {
+    let mut k = saved_nested
+    while k < pass.nested.len {
+      let n = x.get(pass.nested.get(k))
+      if !n.deferred && formal_has_cb_input_var(u.tparams, .PVal(n.typ)) {
+        is_input_cb = true
+        break
+      }
+      k = k + 1
+    }
+  }
+  record_tsub_origin(pass, is_input_cb, before_tsub)
+  pass.checked.push(CheckedArg(item, before, provisional, before_tsub))
   .Ok(unit)
 }
 
@@ -67,50 +123,1960 @@ fn visit_tail(on_lam: fn(Argument) -> Result[Unit, diag.Diag] / Mut, item: Argum
   }
 }
 
+fn callback_inputs(pt: t.ParamTy) -> Option[List[t.ParamTy]] / {} = match pt {
+  .PVal(.TFn(_, ps, _, _)) => .Some(ps),
+  .PScopedFn(ps, _, _) => .Some(ps),
+  _ => .None
+}
+
+fn any_lb_param(lb: Map[String, Unit], ps: List[t.ParamTy]) -> Bool / {} {
+  let mut i = 0
+  while i < ps.len {
+    if cc.param_has_tparam(lb, ps[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn has_lower_bound_input(s: ar.State, expected: t.ParamTy) -> Bool / {} = match s.subst.lower_bounds {
+  .None => false,
+  .Some(lb) => {
+    if lb.len == 0 { return false }
+    match expected {
+      .PVal(.TVar(v)) => lb.contains(v),
+      .PVal(.TFn(_, ps, _, _)) => any_lb_param(lb, ps),
+      .PScopedFn(ps, _, _) => any_lb_param(lb, ps),
+      _ => false
+    }
+  }
+}
+
+fn max_never_depth(ty: t.Ty) -> Int / {} = match ty {
+  .TNever => 0,
+  .TOption(a) => {
+    let d = max_never_depth(a)
+    if d < 0 { -1 } else { d + 1 }
+  },
+  .TResult(a, b) => {
+    let da = max_never_depth(a)
+    let db = max_never_depth(b)
+    let m = if da > db { da } else { db }
+    if m < 0 { -1 } else { m + 1 }
+  },
+  .TTuple(ts) => {
+    let mut m = -1
+    let mut i = 0
+    while i < ts.len {
+      let d = max_never_depth(ts[i])
+      if d > m { m = d }
+      i = i + 1
+    }
+    if m < 0 { -1 } else { m + 1 }
+  },
+  .TFn(_, _, ret, _) => {
+    let d = max_never_depth(ret)
+    if d < 0 { -1 } else { d + 1 }
+  },
+  _ => -1
+}
+
+fn callback_output(pt: t.ParamTy) -> Option[t.Ty] / {} = match pt {
+  .PVal(.TFn(_, _, ret, _)) => .Some(ret),
+  .PScopedFn(_, ret, _) => .Some(ret),
+  _ => .None
+}
+
+fn collect_tvar_names(tparams: Map[String, Unit], ty: t.Ty, out: scoped mut List[String]) -> Unit / {} = match ty {
+  .TVar(v) => { if tparams.contains(v) { out.push(v) } },
+  .TOption(a) => collect_tvar_names(tparams, a, out),
+  .TList(a) => collect_tvar_names(tparams, a, out),
+  .TSet(a) => collect_tvar_names(tparams, a, out),
+  .TMutList(a) => collect_tvar_names(tparams, a, out),
+  .TMutSet(a) => collect_tvar_names(tparams, a, out),
+  .TAtomic(a) => collect_tvar_names(tparams, a, out),
+  .TMutex(a) => collect_tvar_names(tparams, a, out),
+  .TChannel(a) => collect_tvar_names(tparams, a, out),
+  .TTask(a) => collect_tvar_names(tparams, a, out),
+  .TResult(a, b) => { collect_tvar_names(tparams, a, out); collect_tvar_names(tparams, b, out) },
+  .TMap(k, v) => { collect_tvar_names(tparams, k, out); collect_tvar_names(tparams, v, out) },
+  .TMutMap(k, v) => { collect_tvar_names(tparams, k, out); collect_tvar_names(tparams, v, out) },
+  .TTuple(ts) => ts.for_each(t0 => collect_tvar_names(tparams, t0, out)),
+  .TNominal(_, ts) => ts.for_each(t0 => collect_tvar_names(tparams, t0, out)),
+  .TFn(_, ps, ret, _) => {
+    ps.for_each(p => collect_param_tvar_names(tparams, p, out))
+    collect_tvar_names(tparams, ret, out)
+  },
+  _ => unit
+}
+
+fn collect_param_tvar_names(tparams: Map[String, Unit], p: t.ParamTy, out: scoped mut List[String]) -> Unit / {} = match p {
+  .PVal(ty) => collect_tvar_names(tparams, ty, out),
+  .PScopedMut(ty) => collect_tvar_names(tparams, ty, out),
+  .PScopedView(.SVMutexGuard(ty)) => collect_tvar_names(tparams, ty, out),
+  .PScopedFn(ps, ret, _) => {
+    ps.for_each(p0 => collect_param_tvar_names(tparams, p0, out))
+    collect_tvar_names(tparams, ret, out)
+  },
+  _ => unit
+}
+
+fn unwrap_opt_ty(ty: t.Ty) -> t.Ty / {} = match ty {
+  .TOption(inner) => unwrap_opt_ty(inner),
+  _ => ty
+}
+
+enum CompTree { Leaf(key: String), Tup(kids: List[CompTree]), Res(ok: CompTree, err: CompTree), FnRet(ret: CompTree) }
+
+fn build_comp_tree_b(prefix: String, ty: t.Ty, depth: Int, budget: Int) -> (CompTree, Int, Bool) / {} {
+  if !t.can_widen_covariant(ty) { return (.Leaf(prefix), budget, false) }
+  let inner = unwrap_opt_ty(ty)
+  let is_comp = match inner {
+    .TTuple(os) if os.len > 0 => true,
+    .TResult(_, _) => true,
+    .TFn(_, _, _, _) => true,
+    _ => false
+  }
+  if !is_comp { return (.Leaf(prefix), budget, false) }
+  if depth <= 0 || budget <= 0 { return (.Leaf(prefix), budget, true) }
+  match inner {
+    .TTuple(os) if os.len > 0 && os.len - 1 <= budget => {
+      let mut rem = budget - (os.len - 1)
+      let mut ex = false
+      let mut left_w = 0
+      let mut j = 0
+      while j < os.len {
+        if t.can_widen_covariant(os[j]) { left_w = left_w + 1 }
+        j = j + 1
+      }
+      let kids = List[CompTree].build { o =>
+        let mut i = 0
+        while i < os.len {
+          if !t.can_widen_covariant(os[i]) {
+            o.push(.Leaf("${prefix}.${i}"))
+          } else {
+            let share = rem / left_w
+            let (kid, kid_rem, kid_ex) = build_comp_tree_b("${prefix}.${i}", os[i], depth - 1, share)
+            rem = rem - share + kid_rem
+            if kid_ex { ex = true }
+            left_w = left_w - 1
+            o.push(kid)
+          }
+          i = i + 1
+        }
+      }
+      (.Tup(kids), rem, ex)
+    },
+    .TTuple(_) => (.Leaf(prefix), budget, true),
+    .TResult(ok, err) if budget >= 1 => {
+      let rem0 = budget - 1
+      let w_ok = t.can_widen_covariant(ok)
+      let w_err = t.can_widen_covariant(err)
+      let share = if w_ok && w_err { rem0 / 2 } else if w_ok { rem0 } else { 0 }
+      let (o1, r1, ex1) = build_comp_tree_b("${prefix}.ok", ok, depth - 1, share)
+      let (e1, r2, ex2) = build_comp_tree_b("${prefix}.err", err, depth - 1, rem0 - share + r1)
+      (.Res(o1, e1), r2, ex1 || ex2)
+    },
+    .TResult(_, _) => (.Leaf(prefix), budget, true),
+    .TFn(_, _, ret, _) => {
+      let (r1, rem, ex) = build_comp_tree_b("${prefix}.r", ret, depth - 1, budget)
+      (.FnRet(r1), rem, ex)
+    },
+    _ => (.Leaf(prefix), budget, false)
+  }
+}
+
+fn build_comp_tree(prefix: String, ty: t.Ty) -> CompTree / {} = build_comp_tree_b(prefix, ty, 32, 511).0
+
+fn collect_comp_leaves(tr: CompTree, out: scoped mut List[String]) -> Unit / {} = match tr {
+  .Leaf(k) => out.push(k),
+  .Tup(ks) => ks.for_each(k => collect_comp_leaves(k, out)),
+  .Res(o, e) => { collect_comp_leaves(o, out); collect_comp_leaves(e, out) },
+  .FnRet(r) => collect_comp_leaves(r, out)
+}
+
+fn comp_tree_leaves(tr: CompTree) -> List[String] / {} =
+  List[String].build { o => collect_comp_leaves(tr, o) }
+
+fn var_comp_tree(orig_map: Map[String, t.Ty], cur_map: Map[String, t.Ty], v: String) -> CompTree / {} =
+  match match orig_map.get(v) { .Some(ty) => .Some(ty), .None => cur_map.get(v) } {
+    .Some(ty) => build_comp_tree(v, ty),
+    .None => .Leaf(v)
+  }
+
+fn var_comp_keys(orig_map: Map[String, t.Ty], cur_map: Map[String, t.Ty], v: String) -> List[String] / {} =
+  comp_tree_leaves(var_comp_tree(orig_map, cur_map, v))
+
+fn is_irrefutable_ast_pat(pat: ast.Pattern) -> Bool / {} = match pat.pat_node {
+  .PatWild => true,
+  .PatVar(_) => true,
+  .PatTuple(ps) => {
+    let mut i = 0
+    while i < ps.len {
+      if !is_irrefutable_ast_pat(ps[i]) { return false }
+      i = i + 1
+    }
+    true
+  },
+  _ => false
+}
+
+fn remove_key[V](m: Map[String, V], k: String) -> Map[String, V] / {} {
+  if !m.contains(k) { return m }
+  Map[String, V].build { out =>
+    m.entries().for_each(p => { if p.0 != k { ignore(out.insert(p.0, p.1)) } })
+  }
+}
+
+record DepCache(ctx: x.Ctx,
+  ct_memo: MutMap[(String, Int, Int, Int, Int, Int), Option[CompTree]],
+  dep_memo: MutMap[(String, Int, Int, Int, Int, Int), Bool])
+
+fn cache_new(ctx: x.Ctx) -> DepCache / Mut =
+  DepCache(ctx, MutMap[(String, Int, Int, Int, Int, Int), Option[CompTree]].new(),
+    MutMap[(String, Int, Int, Int, Int, Int), Bool].new())
+
+fn has_env_dep(cache: DepCache, e: ast.Expr, env: Map[String, List[String]]) -> Bool / Mut {
+  let k = a.expr_key(e)
+  match cache.dep_memo.get(k) { .Some(v) => return v, .None => unit }
+  let res = match e.node {
+    .ELit(_) => false,
+    .EContinue => false,
+    .EVar(name) => env.contains(name),
+    .ETupleProj(b, _) => has_env_dep(cache, b, env),
+    .EShow(v) => has_env_dep(cache, v, env),
+    .EUnary(_, v) => has_env_dep(cache, v, env),
+    .EAwait(v) => has_env_dep(cache, v, env),
+    .EUnsafe(v) => has_env_dep(cache, v, env),
+    .ERecover(v) => has_env_dep(cache, v, env),
+    .EField(b, _) => has_env_dep(cache, b, env),
+    .ETry(v) => has_env_dep(cache, v, env),
+    .EBinary(_, l, r) => has_env_dep(cache, l, env) || has_env_dep(cache, r, env),
+    .EAssign(l, r) => has_env_dep(cache, l, env) || has_env_dep(cache, r, env),
+    .EIndex(b, i) => has_env_dep(cache, b, env) || has_env_dep(cache, i, env),
+    .EReturn(p) => match p { .Some(v) => has_env_dep(cache, v, env), .None => false },
+    .EBreak(p) => match p { .Some(v) => has_env_dep(cache, v, env), .None => false },
+    .ELoop(body) => has_env_dep(cache, body, env),
+    .EWhile(c0, body) => has_env_dep(cache, c0, env) || has_env_dep(cache, body, env),
+    .EIf(c0, y, n) => has_env_dep(cache, c0, env) || has_env_dep(cache, y, env) ||
+      match n { .Some(no) => has_env_dep(cache, no, env), .None => false },
+    .ETuple(xs) => {
+      let mut hit = false
+      let mut i = 0
+      while !hit && i < xs.len { if has_env_dep(cache, xs[i], env) { hit = true }; i = i + 1 }
+      hit
+    },
+    .ETemplate(xs) => {
+      let mut hit = false
+      let mut i = 0
+      while !hit && i < xs.len { if has_env_dep(cache, xs[i], env) { hit = true }; i = i + 1 }
+      hit
+    },
+    .EList(xs) => {
+      let mut hit = false
+      let mut i = 0
+      while !hit && i < xs.len { if has_env_dep(cache, xs[i], env) { hit = true }; i = i + 1 }
+      hit
+    },
+    .EVariant(_, _, args_opt) => match args_opt {
+      .Some(xs) => {
+        let mut hit = false
+        let mut i = 0
+        while !hit && i < xs.len { if has_env_dep(cache, xs[i], env) { hit = true }; i = i + 1 }
+        hit
+      },
+      .None => false
+    },
+    .ECopy(b, ups) => {
+      let mut hit = has_env_dep(cache, b, env)
+      let mut i = 0
+      while !hit && i < ups.len { if has_env_dep(cache, ups[i].1, env) { hit = true }; i = i + 1 }
+      hit
+    },
+    .ECall(callee, _, args) => {
+      let mut hit = has_env_dep(cache, callee, env)
+      let mut i = 0
+      while !hit && i < args.len {
+        match args[i] { .ArgExpr(ae) => if has_env_dep(cache, ae, env) { hit = true }, _ => unit }
+        i = i + 1
+      }
+      hit
+    },
+    _ => true
+  }
+  ignore(cache.dep_memo.insert(k, res))
+  res
+}
+
+fn parametric_call_comp_tree(cache: DepCache, callee: ast.Expr, args: List[ast.Arg],
+                             env: Map[String, List[String]], ptuples: Map[String, CompTree]) -> Option[CompTree] / Mut {
+  let ctx = cache.ctx
+  let fn_key = match ctx.notes.refs.get(a.expr_key(callee)) {
+    .Some(.RefFn(k)) => k,
+    _ => return .None
+  }
+  let fs = match ctx.cat.cat_fns.get(fn_key) {
+    .Some((s, _)) => s,
+    .None => return .None
+  }
+  let ret_ty = match fs.fs_ret {
+    .Some(rt) => rt,
+    .None => match ctx.notes.returns.get(a.span_key(fs.fs_at)) {
+      .Some(rt) => rt,
+      .None => return .None
+    }
+  }
+  let rv = match unwrap_opt_ty(ret_ty) { .TVar(v) => v, _ => return .None }
+  let mut is_tp = false
+  fs.fs_tparams.for_each(tp => { if tp.tp_name == rv { is_tp = true } })
+  if !is_tp { return .None }
+  let expr_args = List[ast.Expr].build { out =>
+    args.for_each(ag => match ag { .ArgExpr(ae) => out.push(ae), _ => unit })
+  }
+  let rv_set = x.put(x.empty[Unit](), rv, unit)
+  let vps = c.val_params(fs)
+  if vps.len != expr_args.len { return .None }
+  let mut chosen: Option[CompTree] = .None
+  let mut i = 0
+  while i < vps.len {
+    if cc.param_has_tparam(rv_set, vps[i]) {
+      let ok_shape = match vps[i] { .PVal(pty) => unwrap_opt_ty(pty) == t.Ty.TVar(rv), _ => false }
+      if !ok_shape { return .None }
+      match expr_comp_tree(cache, expr_args[i], env, ptuples) {
+        .Some(tr) => match chosen {
+          .None => chosen = .Some(tr),
+          .Some(prev) => if comp_tree_leaves(prev) != comp_tree_leaves(tr) { return .None }
+        },
+        .None => {
+          if has_env_dep(cache, expr_args[i], env) { return .None }
+        }
+      }
+    }
+    i = i + 1
+  }
+  chosen
+}
+
+fn expr_comp_tree(cache: DepCache, e: ast.Expr, env: Map[String, List[String]],
+                  ptuples: Map[String, CompTree]) -> Option[CompTree] / Mut {
+  let k = a.expr_key(e)
+  match cache.ct_memo.get(k) { .Some(cached) => return cached, .None => unit }
+  let res: Option[CompTree] = match e.node {
+    .EVar(name) => ptuples.get(name),
+    .EUnsafe(body) => expr_comp_tree(cache, body, env, ptuples),
+    .EBlock(stmts) if stmts.len == 1 => match stmts[0] {
+      .SExpr(inner) => expr_comp_tree(cache, inner, env, ptuples),
+      _ => .None
+    },
+    .ETupleProj(base, idx) => match expr_comp_tree(cache, base, env, ptuples) {
+      .Some(.Tup(ks)) if idx >= 0 && idx < ks.len => .Some(ks[idx]),
+      _ => .None
+    },
+    .EVariant(_, tag, .Some(xs)) if tag == "Some" && xs.len == 1 => expr_comp_tree(cache, xs[0], env, ptuples),
+    .ECall(callee, _, args) => match expr_comp_tree(cache, callee, env, ptuples) {
+      .Some(.FnRet(r)) => .Some(r),
+      _ => parametric_call_comp_tree(cache, callee, args, env, ptuples)
+    },
+    _ => .None
+  }
+  ignore(cache.ct_memo.insert(k, res))
+  res
+}
+
+fn bind_pat_tree(pat: ast.Pattern, tr: CompTree, env: Map[String, List[String]],
+                 ptuples: Map[String, CompTree]) -> (Map[String, List[String]], Map[String, CompTree]) / {} {
+  match (pat.pat_node, tr) {
+    (.PatVar(vname), _) => (x.put(env, vname, comp_tree_leaves(tr)), x.put(ptuples, vname, tr)),
+    (.PatCtor(_, tag, sub_ps), _) if tag == "Some" && sub_ps.len == 1 =>
+      bind_pat_tree(sub_ps[0], tr, env, ptuples),
+    (.PatCtor(_, tag, sub_ps), .Res(o, _)) if tag == "Ok" && sub_ps.len == 1 =>
+      bind_pat_tree(sub_ps[0], o, env, ptuples),
+    (.PatCtor(_, tag, sub_ps), .Res(_, er)) if tag == "Err" && sub_ps.len == 1 =>
+      bind_pat_tree(sub_ps[0], er, env, ptuples),
+    (.PatTuple(ps), .Tup(ks)) if ps.len == ks.len => {
+      let mut e2 = env
+      let mut p2 = ptuples
+      let mut k = 0
+      while k < ks.len {
+        let (ne, np) = bind_pat_tree(ps[k], ks[k], e2, p2)
+        e2 = ne; p2 = np
+        k = k + 1
+      }
+      (e2, p2)
+    },
+    _ => {
+      let mut e2 = env
+      let ds = comp_tree_leaves(tr)
+      c.collect_pat_vars(pat).for_each(v => { e2 = x.put(e2, v.0, ds) })
+      (e2, ptuples)
+    }
+  }
+}
+
+fn bind_pat_deps(cache: DepCache, pat: ast.Pattern, init: ast.Expr, env: Map[String, List[String]],
+                 ptuples: Map[String, CompTree], init_deps: List[String]) -> (Map[String, List[String]], Map[String, CompTree]) / Mut {
+  let mut e2 = env
+  let mut p2 = ptuples
+  let all_vars = c.collect_pat_vars(pat)
+  all_vars.for_each(v => { p2 = remove_key(p2, v.0) })
+  match expr_comp_tree(cache, init, env, ptuples) {
+    .Some(tr) => return bind_pat_tree(pat, tr, e2, p2),
+    .None => unit
+  }
+  all_vars.for_each(v => { e2 = x.put(e2, v.0, init_deps) })
+  (e2, p2)
+}
+
+record DepSink(cache: DepCache, seen: MutSet[String], out: MutList[String])
+
+fn sink_new(cache: DepCache) -> DepSink / Mut = DepSink(cache, MutSet[String].new(), MutList[String].new())
+
+fn sink_push(s: DepSink, d: String) -> Unit / Mut {
+  if !s.seen.contains(d) {
+    ignore(s.seen.insert(d))
+    s.out.push(d)
+  }
+}
+
+fn sink_add_all(dst: DepSink, xs: List[String]) -> Unit / Mut {
+  xs.for_each(d => sink_push(dst, d))
+}
+
+fn has_local_fn(stmts: List[ast.Stmt]) -> Bool / {} {
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] { .SLocalFn(_) => return true, _ => unit }
+    i = i + 1
+  }
+  false
+}
+
+fn eval_list(e: ast.Expr, env: Map[String, List[String]], ptuples: Map[String, CompTree],
+             ret_s: DepSink, brk_s: DepSink, cap_brk: Bool) -> List[String] / Mut {
+  let vs = sink_new(ret_s.cache)
+  eval_expr(e, env, ptuples, vs, ret_s, brk_s, cap_brk)
+  vs.out.snapshot()
+}
+
+fn eval_block_locals(stmts: List[ast.Stmt], env: Map[String, List[String]], ptuples: Map[String, CompTree],
+                     ret_s: DepSink, brk_s: DepSink, cap_brk: Bool) -> (List[String], MutMap[Int, List[String]]) / Mut {
+  let let_ids = MutMap[Int, List[String]].new()
+  let fn_snaps = MutList[(ast.FnDecl, Map[String, List[String]], Map[String, CompTree])].new()
+  let mut cur_env = env
+  let mut cur_pt = ptuples
+  let mut first_tag = "0"
+  stmts.for_each(st => match st {
+    .SLocalFn(fd) if first_tag == "0" => first_tag = "${fd.fn_at.start}:${fd.fn_sig.sig_name}",
+    _ => unit
+  })
+  let mut ref_tok = "$fn_ref#${first_tag}"
+  let mut salt = 0
+  let mut collides = true
+  while collides {
+    collides = false
+    env.entries().for_each(p => p.1.for_each(d => { if d == ref_tok { collides = true } }))
+    if collides { salt = salt + 1; ref_tok = "$fn_ref#${first_tag}#${salt}" }
+  }
+  stmts.for_each(st => match st {
+    .SLocalFn(fd) => { cur_env = x.put(cur_env, fd.fn_sig.sig_name, [ref_tok]); cur_pt = remove_key(cur_pt, fd.fn_sig.sig_name) },
+    _ => unit
+  })
+  let local_ret = sink_new(ret_s.cache)
+  let local_brk = sink_new(ret_s.cache)
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLet(_, pat, _, init, _) => {
+        let ids = eval_list(init, cur_env, cur_pt, local_ret, local_brk, cap_brk)
+        ignore(let_ids.insert(i, ids))
+        let (ne, np) = bind_pat_deps(ret_s.cache, pat, init, cur_env, cur_pt, ids)
+        cur_env = ne; cur_pt = np
+      },
+      .SLocalFn(fd) => fn_snaps.push((fd, cur_env, cur_pt)),
+      _ => unit
+    }
+    i = i + 1
+  }
+  let fwd_env = cur_env
+  let fwd_pt = cur_pt
+  let fn_s = sink_new(ret_s.cache)
+  let mut j = 0
+  while j < fn_snaps.len {
+    let (fd, snap_e, snap_p) = x.get(fn_snaps.get(j))
+    let mut fe = snap_e
+    let mut fp = snap_p
+    fwd_env.entries().for_each(p => { if !fe.contains(p.0) { fe = x.put(fe, p.0, p.1) } })
+    fwd_pt.entries().for_each(p => { if !snap_e.contains(p.0) && !fp.contains(p.0) { fp = x.put(fp, p.0, p.1) } })
+    fd.fn_sig.sig_params.for_each(pm => match pm {
+      .PVal(pn, _, _) => { fe = remove_key(fe, pn); fp = remove_key(fp, pn) },
+      .PUsing(un, _, _) => { fe = remove_key(fe, un); fp = remove_key(fp, un) }
+    })
+    eval_expr(fd.fn_body, fe, fp, fn_s, fn_s, sink_new(ret_s.cache), false)
+    j = j + 1
+  }
+  let fn_deps = List[String].build { o =>
+    fn_s.out.snapshot().for_each(d => { if d != ref_tok { o.push(d) } })
+  }
+  local_ret.out.snapshot().for_each(d => {
+    if d == ref_tok { sink_add_all(ret_s, fn_deps) } else { sink_push(ret_s, d) }
+  })
+  local_brk.out.snapshot().for_each(d => {
+    if d == ref_tok { sink_add_all(brk_s, fn_deps) } else { sink_push(brk_s, d) }
+  })
+  let resolved_lets = MutMap[Int, List[String]].new()
+  let_ids.entries().for_each(p => {
+    let mut has_ref = false
+    p.1.for_each(d => { if d == ref_tok { has_ref = true } })
+    if !has_ref {
+      ignore(resolved_lets.insert(p.0, p.1))
+    } else {
+      let ns = sink_new(ret_s.cache)
+      p.1.for_each(d => { if d == ref_tok { sink_add_all(ns, fn_deps) } else { sink_push(ns, d) } })
+      ignore(resolved_lets.insert(p.0, ns.out.snapshot()))
+    }
+  })
+  (fn_deps, resolved_lets)
+}
+
+fn eval_comp_ctrl(e: ast.Expr, env: Map[String, List[String]], ptuples: Map[String, CompTree],
+                  ret_s: DepSink, brk_s: DepSink, cap_brk: Bool) -> Unit / Mut = match e.node {
+  .EUnsafe(body) => eval_comp_ctrl(body, env, ptuples, ret_s, brk_s, cap_brk),
+  .EBlock(stmts) if stmts.len == 1 => match stmts[0] {
+    .SExpr(inner) => eval_comp_ctrl(inner, env, ptuples, ret_s, brk_s, cap_brk),
+    _ => unit
+  },
+  .ETupleProj(base, _) => eval_comp_ctrl(base, env, ptuples, ret_s, brk_s, cap_brk),
+  .EVariant(_, _, .Some(xs)) => xs.for_each(it => eval_comp_ctrl(it, env, ptuples, ret_s, brk_s, cap_brk)),
+  .ECall(callee, _, args) => {
+    eval_comp_ctrl(callee, env, ptuples, ret_s, brk_s, cap_brk)
+    args.for_each(ag => match ag {
+      .ArgExpr(ae) => eval_expr(ae, env, ptuples, sink_new(ret_s.cache), ret_s, brk_s, cap_brk),
+      _ => unit
+    })
+  },
+  _ => unit
+}
+
+fn eval_expr(e: ast.Expr, env: Map[String, List[String]], ptuples: Map[String, CompTree],
+             val_s: DepSink, ret_s: DepSink, brk_s: DepSink, cap_brk: Bool) -> Unit / Mut = match e.node {
+  .ELit(_) => unit,
+  .EContinue => unit,
+  .EVar(name) => match env.get(name) {
+    .Some(ds) => sink_add_all(val_s, ds),
+    .None => unit
+  },
+  .ETupleProj(base, _) => match expr_comp_tree(ret_s.cache, e, env, ptuples) {
+    .Some(tr) => {
+      eval_comp_ctrl(e, env, ptuples, ret_s, brk_s, cap_brk)
+      sink_add_all(val_s, comp_tree_leaves(tr))
+    },
+    .None => eval_expr(base, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+  },
+  .ETuple(xs) => xs.for_each(it => eval_expr(it, env, ptuples, val_s, ret_s, brk_s, cap_brk)),
+  .ETemplate(xs) => xs.for_each(it => eval_expr(it, env, ptuples, val_s, ret_s, brk_s, cap_brk)),
+  .EList(xs) => xs.for_each(it => eval_expr(it, env, ptuples, val_s, ret_s, brk_s, cap_brk)),
+  .EShow(v) => eval_expr(v, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .EUnary(_, v) => eval_expr(v, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .EAwait(v) => eval_expr(v, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .EUnsafe(v) => eval_expr(v, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .ERecover(v) => eval_expr(v, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .EField(b, _) => eval_expr(b, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+  .EBinary(_, l, r) => {
+    eval_expr(l, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    eval_expr(r, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+  },
+  .EAssign(l, r) => {
+    eval_expr(l, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    eval_expr(r, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+  },
+  .EIndex(b, i) => {
+    eval_expr(b, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    eval_expr(i, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+  },
+  .EReturn(p) => match p {
+    .Some(v) => {
+      let ds = eval_list(v, env, ptuples, ret_s, brk_s, cap_brk)
+      sink_add_all(ret_s, ds)
+      sink_add_all(val_s, ds)
+    },
+    .None => unit
+  },
+  .ETry(v) => {
+    let ds = eval_list(v, env, ptuples, ret_s, brk_s, cap_brk)
+    sink_add_all(ret_s, ds)
+    sink_add_all(val_s, ds)
+  },
+  .EBreak(p) => match p {
+    .Some(v) => {
+      let ds = eval_list(v, env, ptuples, ret_s, brk_s, cap_brk)
+      if cap_brk { sink_add_all(brk_s, ds) }
+      sink_add_all(val_s, ds)
+    },
+    .None => unit
+  },
+  .ELoop(body) => {
+    let ls = sink_new(ret_s.cache)
+    eval_expr(body, env, ptuples, sink_new(ret_s.cache), ret_s, ls, true)
+    sink_add_all(val_s, ls.out.snapshot())
+  },
+  .EWhile(c0, body) => {
+    eval_expr(c0, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    eval_expr(body, env, ptuples, sink_new(ret_s.cache), ret_s, sink_new(ret_s.cache), true)
+  },
+  .EVariant(_, _, args_opt) => match args_opt {
+    .Some(xs) => xs.for_each(it => eval_expr(it, env, ptuples, val_s, ret_s, brk_s, cap_brk)),
+    .None => unit
+  },
+  .ECopy(b, ups) => {
+    eval_expr(b, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    ups.for_each(u => eval_expr(u.1, env, ptuples, val_s, ret_s, brk_s, cap_brk))
+  },
+  .ECall(callee, _, args) => {
+    eval_expr(callee, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    args.for_each(ag => match ag {
+      .ArgExpr(ae) => eval_expr(ae, env, ptuples, val_s, ret_s, brk_s, cap_brk),
+      _ => unit
+    })
+  },
+  .ETrailing(tgt, pnames, stmts) => {
+    eval_expr(tgt, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    let mut e2 = env
+    let mut p2 = ptuples
+    pnames.for_each(pn => { e2 = remove_key(e2, pn.0); p2 = remove_key(p2, pn.0) })
+    let ls = sink_new(ret_s.cache)
+    eval_expr(ast.Expr(.EBlock(stmts), e.at), e2, p2, ls, ls, sink_new(ret_s.cache), false)
+    sink_add_all(val_s, ls.out.snapshot())
+  },
+  .ELambda(pnames, body) => {
+    let mut e2 = env
+    let mut p2 = ptuples
+    pnames.for_each(pn => { e2 = remove_key(e2, pn.0); p2 = remove_key(p2, pn.0) })
+    let ls = sink_new(ret_s.cache)
+    eval_expr(body, e2, p2, ls, ls, sink_new(ret_s.cache), false)
+    sink_add_all(val_s, ls.out.snapshot())
+  },
+  .EIf(cond, yes, no_opt) => {
+    eval_expr(cond, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    eval_expr(yes, env, ptuples, val_s, ret_s, brk_s, cap_brk)
+    match no_opt { .Some(no) => eval_expr(no, env, ptuples, val_s, ret_s, brk_s, cap_brk), .None => unit }
+  },
+  .EMatch(scrut, arms) => {
+    let sds = eval_list(scrut, env, ptuples, ret_s, brk_s, cap_brk)
+    arms.for_each(arm => {
+      let (ae, ap) = bind_pat_deps(ret_s.cache, arm.arm_pat, scrut, env, ptuples, sds)
+      match arm.arm_guard { .Some(g) => eval_expr(g, ae, ap, val_s, ret_s, brk_s, cap_brk), .None => unit }
+      eval_expr(arm.arm_body, ae, ap, val_s, ret_s, brk_s, cap_brk)
+    })
+  },
+  .EBlock(stmts) => {
+    let mut e2 = env
+    let mut p2 = ptuples
+    let pre_lets: Option[MutMap[Int, List[String]]] = if has_local_fn(stmts) {
+      let (fn_deps, let_ids) = eval_block_locals(stmts, e2, p2, ret_s, brk_s, cap_brk)
+      stmts.for_each(st => match st {
+        .SLocalFn(fd) => { e2 = x.put(e2, fd.fn_sig.sig_name, fn_deps); p2 = remove_key(p2, fd.fn_sig.sig_name) },
+        _ => unit
+      })
+      .Some(let_ids)
+    } else { .None }
+    let mut i = 0
+    while i < stmts.len {
+      let last = i + 1 == stmts.len
+      match stmts[i] {
+        .SLet(_, pat, _, init, _) => {
+          let ids: List[String] = match pre_lets {
+            .Some(lm) => match lm.get(i) { .Some(ds) => ds, .None => [] },
+            .None => eval_list(init, e2, p2, ret_s, brk_s, cap_brk)
+          }
+          let (ne, np) = bind_pat_deps(ret_s.cache, pat, init, e2, p2, ids)
+          e2 = ne; p2 = np
+        },
+        .SExpr(se) => {
+          if last { eval_expr(se, e2, p2, val_s, ret_s, brk_s, cap_brk) }
+          else { eval_expr(se, e2, p2, sink_new(ret_s.cache), ret_s, brk_s, cap_brk) }
+        },
+        _ => unit
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn zip_comp_trees(src_tr: CompTree, dst_tr: CompTree, add_edge: fn(String, String) -> Unit / Mut) -> Bool / Mut =
+  match (src_tr, dst_tr) {
+    (.Leaf(s), .Leaf(d)) => { add_edge(s, d); true },
+    (.Tup(ss), .Tup(ds)) if ss.len == ds.len => {
+      let mut i = 0
+      while i < ss.len {
+        if !zip_comp_trees(ss[i], ds[i], add_edge) { return false }
+        i = i + 1
+      }
+      true
+    },
+    (.Res(s1, s2), .Res(d1, d2)) => zip_comp_trees(s1, d1, add_edge) && zip_comp_trees(s2, d2, add_edge),
+    (.FnRet(sr), .FnRet(dr)) => zip_comp_trees(sr, dr, add_edge),
+    _ => false
+  }
+
+fn parametric_ret_arg_idx(ctx: x.Ctx, callee: ast.Expr, want_fn_ret: Bool) -> Option[Int] / Mut {
+  let fn_key = match ctx.notes.refs.get(a.expr_key(callee)) {
+    .Some(.RefFn(k)) => k,
+    _ => return .None
+  }
+  let fs = match ctx.cat.cat_fns.get(fn_key) {
+    .Some((s, _)) => s,
+    .None => return .None
+  }
+  let ret_ty = match fs.fs_ret {
+    .Some(rt) => rt,
+    .None => match ctx.notes.returns.get(a.span_key(fs.fs_at)) {
+      .Some(rt) => rt,
+      .None => return .None
+    }
+  }
+  let rv = if want_fn_ret {
+    match ret_ty { .TFn(_, _, .TVar(v), _) => v, _ => return .None }
+  } else {
+    match ret_ty { .TVar(v) => v, _ => return .None }
+  }
+  let mut is_tp = false
+  fs.fs_tparams.for_each(tp => { if tp.tp_name == rv { is_tp = true } })
+  if !is_tp { return .None }
+  let rv_set = x.put(x.empty[Unit](), rv, unit)
+  let vps = c.val_params(fs)
+  let mut found = -1
+  let mut i = 0
+  while i < vps.len {
+    if vps[i] == t.ParamTy.PVal(.TVar(rv)) {
+      if found >= 0 { return .None }
+      found = i
+    } else if cc.param_has_tparam(rv_set, vps[i]) {
+      return .None
+    }
+    i = i + 1
+  }
+  if found >= 0 { .Some(found) } else { .None }
+}
+
+fn collect_ret_edges(cache: DepCache, e: ast.Expr, env: Map[String, List[String]], ptuples: Map[String, CompTree],
+                     out_tree: Option[CompTree], out_all: List[String],
+                     root_tree: Option[CompTree], root_all: List[String],
+                     add_edge: fn(String, String) -> Unit / Mut, ret_s: DepSink) -> Unit / Mut {
+  let ctx = cache.ctx
+  match (out_tree, expr_comp_tree(cache, e, env, ptuples)) {
+    (.Some(ot), .Some(it)) => {
+      eval_comp_ctrl(e, env, ptuples, ret_s, sink_new(cache), false)
+      if zip_comp_trees(it, ot, add_edge) { return unit }
+      comp_tree_leaves(it).for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+      return unit
+    },
+    _ => unit
+  }
+  match e.node {
+    .EVariant(_, tag, .Some(xs)) if tag == "Some" && xs.len == 1 && match out_tree { .Some(_) => true, .None => false } =>
+      collect_ret_edges(cache, xs[0], env, ptuples, out_tree, out_all, root_tree, root_all, add_edge, ret_s),
+    .EVariant(_, tag, .Some(xs)) if (tag == "Ok" || tag == "Err") && xs.len == 1 => match out_tree {
+      .Some(.Res(ot, et)) => {
+        let sub_tr = if tag == "Ok" { ot } else { et }
+        collect_ret_edges(cache, xs[0], env, ptuples, .Some(sub_tr), comp_tree_leaves(sub_tr), root_tree, root_all, add_edge, ret_s)
+      },
+      _ => {
+        let ds = eval_list(e, env, ptuples, ret_s, sink_new(cache), false)
+        ds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+      }
+    },
+    .ELambda(pnames, body) => match out_tree {
+      .Some(.FnRet(rt)) => {
+        let mut e2 = env
+        let mut p2 = ptuples
+        pnames.for_each(pn => { e2 = remove_key(e2, pn.0); p2 = remove_key(p2, pn.0) })
+        let inner_ret = sink_new(cache)
+        let rt_leaves = comp_tree_leaves(rt)
+        collect_ret_edges(cache, body, e2, p2, .Some(rt), rt_leaves, .Some(rt), rt_leaves, add_edge, inner_ret)
+        inner_ret.out.snapshot().for_each(src => rt_leaves.for_each(dst => add_edge(src, dst)))
+      },
+      _ => {
+        let ds = eval_list(e, env, ptuples, ret_s, sink_new(cache), false)
+        ds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+      }
+    },
+    .ECall(callee, _, args) => {
+      let expr_args = List[ast.Expr].build { out =>
+        args.for_each(ag => match ag { .ArgExpr(ae) => out.push(ae), _ => unit })
+      }
+      let mapped: Option[(Int, CompTree)] = match out_tree {
+        .Some(.FnRet(rt)) => match parametric_ret_arg_idx(ctx, callee, true) {
+          .Some(k) if k < expr_args.len => .Some((k, rt)),
+          _ => .None
+        },
+        .Some(ot) => match parametric_ret_arg_idx(ctx, callee, false) {
+          .Some(k) if k < expr_args.len => .Some((k, ot)),
+          _ => .None
+        },
+        .None => .None
+      }
+      match mapped {
+        .Some((k, sub_tr)) => {
+          let cds = eval_list(callee, env, ptuples, ret_s, sink_new(cache), false)
+          cds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+          let mut i = 0
+          while i < expr_args.len {
+            if i == k {
+              collect_ret_edges(cache, expr_args[i], env, ptuples, .Some(sub_tr), comp_tree_leaves(sub_tr), root_tree, root_all, add_edge, ret_s)
+            } else {
+              let ods = eval_list(expr_args[i], env, ptuples, ret_s, sink_new(cache), false)
+              ods.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+            }
+            i = i + 1
+          }
+        },
+        .None => {
+          let ds = eval_list(e, env, ptuples, ret_s, sink_new(cache), false)
+          ds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+        }
+      }
+    },
+    .ETuple(xs) => match out_tree {
+      .Some(.Tup(ks)) if xs.len == ks.len => {
+        let mut j = 0
+        while j < ks.len {
+          collect_ret_edges(cache, xs[j], env, ptuples, .Some(ks[j]), comp_tree_leaves(ks[j]), root_tree, root_all, add_edge, ret_s)
+          j = j + 1
+        }
+      },
+      _ => {
+        let ds = eval_list(e, env, ptuples, ret_s, sink_new(cache), false)
+        ds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+      }
+    },
+    .EUnsafe(body) => collect_ret_edges(cache, body, env, ptuples, out_tree, out_all, root_tree, root_all, add_edge, ret_s),
+    .EReturn(.Some(re)) => collect_ret_edges(cache, re, env, ptuples, root_tree, root_all, root_tree, root_all, add_edge, ret_s),
+    .EReturn(.None) => unit,
+    .ELoop(body) => {
+      let ls = sink_new(cache)
+      eval_expr(body, env, ptuples, sink_new(cache), ret_s, ls, true)
+      ls.out.snapshot().for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+    },
+    .EIf(cond, yes, no_opt) => {
+      eval_expr(cond, env, ptuples, sink_new(cache), ret_s, sink_new(cache), false)
+      collect_ret_edges(cache, yes, env, ptuples, out_tree, out_all, root_tree, root_all, add_edge, ret_s)
+      match no_opt { .Some(no) => collect_ret_edges(cache, no, env, ptuples, out_tree, out_all, root_tree, root_all, add_edge, ret_s), .None => unit }
+    },
+    .EMatch(scrut, arms) => {
+      let sds = eval_list(scrut, env, ptuples, ret_s, sink_new(cache), false)
+      arms.for_each(arm => {
+        let (ae, ap) = bind_pat_deps(cache, arm.arm_pat, scrut, env, ptuples, sds)
+        match arm.arm_guard {
+          .Some(g) => eval_expr(g, ae, ap, sink_new(cache), ret_s, sink_new(cache), false),
+          .None => unit
+        }
+        collect_ret_edges(cache, arm.arm_body, ae, ap, out_tree, out_all, root_tree, root_all, add_edge, ret_s)
+      })
+    },
+    .EBlock(stmts) => {
+      let mut e2 = env
+      let mut p2 = ptuples
+      let pre_lets: Option[MutMap[Int, List[String]]] = if has_local_fn(stmts) {
+        let (fn_deps, let_ids) = eval_block_locals(stmts, e2, p2, ret_s, sink_new(cache), false)
+        stmts.for_each(st => match st {
+          .SLocalFn(fd) => { e2 = x.put(e2, fd.fn_sig.sig_name, fn_deps); p2 = remove_key(p2, fd.fn_sig.sig_name) },
+          _ => unit
+        })
+        .Some(let_ids)
+      } else { .None }
+      let mut i = 0
+      while i < stmts.len {
+        let last = i + 1 == stmts.len
+        match stmts[i] {
+          .SLet(_, pat, _, init, _) => {
+            let ids: List[String] = match pre_lets {
+              .Some(lm) => match lm.get(i) { .Some(ds) => ds, .None => [] },
+              .None => eval_list(init, e2, p2, ret_s, sink_new(cache), false)
+            }
+            let (ne, np) = bind_pat_deps(cache, pat, init, e2, p2, ids)
+            e2 = ne; p2 = np
+          },
+          .SExpr(se) => {
+            if last { collect_ret_edges(cache, se, e2, p2, out_tree, out_all, root_tree, root_all, add_edge, ret_s) }
+            else {
+              match se.node {
+                .EReturn(.Some(re)) => collect_ret_edges(cache, re, e2, p2, root_tree, root_all, root_tree, root_all, add_edge, ret_s),
+                _ => eval_expr(se, e2, p2, sink_new(cache), ret_s, sink_new(cache), false)
+              }
+            }
+          },
+          _ => unit
+        }
+        i = i + 1
+      }
+    },
+    _ => {
+      let ds = eval_list(e, env, ptuples, ret_s, sink_new(cache), false)
+      ds.for_each(src => out_all.for_each(dst => add_edge(src, dst)))
+    }
+  }
+}
+
+fn compute_cb_scc_reach(pass: Pass, nested: MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])],
+                        orig_map: Map[String, t.Ty]) -> (Map[String, Int], Map[String, Map[String, Unit]]) / Mut {
+  let tparams = pass.state.subst.tparams
+  let cur_map = pass.state.subst.tsub
+  let edges = MutMap[String, MutList[String]].new()
+  let edge_seen = MutSet[(String, String)].new()
+  fn push_edge(u: String, w: String) -> Unit / Mut {
+    if edge_seen.contains((u, w)) { return unit }
+    ignore(edge_seen.insert((u, w)))
+    let dsts = match edges.get(u) {
+      .Some(ls) => ls,
+      .None => { let ls = MutList[String].new(); ignore(edges.insert(u, ls)); ls }
+    }
+    dsts.push(w)
+  }
+  fn add_cb(ctx: x.Ctx, formal: t.ParamTy, expr: ast.Expr) -> Unit / Mut {
+    match (callback_inputs(formal), callback_output(formal)) {
+      (.Some(ins), .Some(out_ty)) => {
+        match expr.node {
+          .ELambda(pnames, body) => {
+            let mut env = x.empty[List[String]]()
+            let mut ptuples = x.empty[CompTree]()
+            let mut j = 0
+            while j < ins.len && j < pnames.len {
+              let pname = pnames[j].0
+              let pvars = List[String].build { o => collect_param_tvar_names(tparams, ins[j], o) }
+              let pkeys = List[String].build { o =>
+                pvars.for_each(pv => var_comp_keys(orig_map, cur_map, pv).for_each(ck => o.push(ck)))
+              }
+              env = x.put(env, pname, pkeys)
+              match ins[j] {
+                .PVal(.TVar(pv)) if tparams.contains(pv) => {
+                  let tr = var_comp_tree(orig_map, cur_map, pv)
+                  match tr { .Leaf(_) => unit, _ => ptuples = x.put(ptuples, pname, tr) }
+                },
+                _ => unit
+              }
+              j = j + 1
+            }
+            let cache = cache_new(ctx)
+            let ret_s = sink_new(cache)
+            match out_ty {
+              .TVar(ov) if tparams.contains(ov) => {
+                let otr = var_comp_tree(orig_map, cur_map, ov)
+                let all_out = comp_tree_leaves(otr)
+                collect_ret_edges(cache, body, env, ptuples, .Some(otr), all_out, .Some(otr), all_out, push_edge, ret_s)
+                ret_s.out.snapshot().for_each(src => all_out.for_each(dst => push_edge(src, dst)))
+              },
+              _ => {
+                let ovs = List[String].build { o => collect_tvar_names(tparams, out_ty, o) }
+                let all_out = List[String].build { o =>
+                  ovs.for_each(ov => var_comp_keys(orig_map, cur_map, ov).for_each(ck => o.push(ck)))
+                }
+                collect_ret_edges(cache, body, env, ptuples, .None, all_out, .None, all_out, push_edge, ret_s)
+                ret_s.out.snapshot().for_each(src => all_out.for_each(dst => push_edge(src, dst)))
+              }
+            }
+          },
+          _ => {
+            let ivs = List[String].build { o => ins.for_each(p => collect_param_tvar_names(tparams, p, o)) }
+            let ovs = List[String].build { o => collect_tvar_names(tparams, out_ty, o) }
+            ivs.for_each(u => {
+              var_comp_keys(orig_map, cur_map, u).for_each(uk => {
+                ovs.for_each(w => {
+                  var_comp_keys(orig_map, cur_map, w).for_each(wk => push_edge(uk, wk))
+                })
+              })
+            })
+          }
+        }
+      },
+      _ => unit
+    }
+  }
+  let mut i = 0
+  while i < pass.checked.len {
+    let ch = x.get(pass.checked.get(i))
+    match ch.item.arg.node { .ELambda(_, _) if ch.provisional => add_cb(ch.item.ctx, ch.item.formal, ch.item.arg), _ => unit }
+    i = i + 1
+  }
+  i = 0
+  while i < nested.len {
+    let (n, prev_opt, _, _) = x.get(nested.get(i))
+    match prev_opt { .Some(_) => add_cb(n.ctx, .PVal(n.typ), n.expr), .None => unit }
+    i = i + 1
+  }
+  let mut reach = x.empty[Map[String, Unit]]()
+  edges.entries().for_each(pair => {
+    let start = pair.0
+    let vis = MutSet[String].new()
+    let q = MutList[String].new()
+    pair.1.snapshot().for_each(w => {
+      if !vis.contains(w) { ignore(vis.insert(w)); q.push(w) }
+    })
+    let mut h = 0
+    while h < q.len {
+      let cur = x.get(q.get(h))
+      h = h + 1
+      match edges.get(cur) {
+        .Some(nxts) => nxts.snapshot().for_each(w => {
+          if !vis.contains(w) { ignore(vis.insert(w)); q.push(w) }
+        }),
+        .None => unit
+      }
+    }
+    let rmap = Map[String, Unit].build { rm =>
+      q.snapshot().for_each(w => ignore(rm.insert(w, unit)))
+    }
+    reach = x.put(reach, start, rmap)
+  })
+  let comp_scc = Map[String, Int].build { out =>
+    reach.entries().for_each(pair => {
+      let start = pair.0
+      let rmap = pair.1
+      if rmap.contains(start) {
+        let mut sz = 0
+        rmap.entries().for_each(p => {
+          let w = p.0
+          if w == start || reaches(reach, w, start) { sz = sz + 1 }
+        })
+        ignore(out.insert(start, if sz > 0 { sz } else { 1 }))
+      }
+    })
+  }
+  (comp_scc, reach)
+}
+
+fn reaches(reach: Map[String, Map[String, Unit]], a: String, b: String) -> Bool / {} =
+  match reach.get(a) { .Some(m) => m.contains(b), .None => false }
+
+fn same_scc(reach: Map[String, Map[String, Unit]], u: String, v: String) -> Bool / {} =
+  u == v || (reaches(reach, u, v) && reaches(reach, v, u))
+
+fn ty_size(ty: t.Ty) -> Int / {} = match ty {
+  .TOption(a) => 1 + ty_size(a),
+  .TList(a) => 1 + ty_size(a),
+  .TSet(a) => 1 + ty_size(a),
+  .TMutList(a) => 1 + ty_size(a),
+  .TMutSet(a) => 1 + ty_size(a),
+  .TAtomic(a) => 1 + ty_size(a),
+  .TMutex(a) => 1 + ty_size(a),
+  .TChannel(a) => 1 + ty_size(a),
+  .TTask(a) => 1 + ty_size(a),
+  .TResult(a, b) => 1 + ty_size(a) + ty_size(b),
+  .TMap(k, v) => 1 + ty_size(k) + ty_size(v),
+  .TMutMap(k, v) => 1 + ty_size(k) + ty_size(v),
+  .TTuple(ts) => {
+    let mut s = 1
+    let mut i = 0
+    while i < ts.len { s = s + ty_size(ts[i]); i = i + 1 }
+    s
+  },
+  .TNominal(_, ts) => {
+    let mut s = 1
+    let mut i = 0
+    while i < ts.len { s = s + ty_size(ts[i]); i = i + 1 }
+    s
+  },
+  .TFn(_, ps, ret, _) => {
+    let mut s = 1 + ty_size(ret)
+    let mut i = 0
+    while i < ps.len {
+      s = s + match ps[i] {
+        .PVal(t0) => ty_size(t0),
+        .PScopedMut(t0) => ty_size(t0),
+        .PScopedView(.SVMutexGuard(t0)) => ty_size(t0),
+        _ => 1
+      }
+      i = i + 1
+    }
+    s
+  },
+  _ => 1
+}
+
+fn seed_orig_growth(prefix: String, orig_tr: CompTree, orig_ty: t.Ty, cur_ty: t.Ty, grow_counts: MutMap[String, Int]) -> Unit / Mut {
+  if orig_ty == cur_ty { return unit }
+  match (orig_tr, orig_ty, cur_ty) {
+    (_, .TOption(o), .TOption(c)) => seed_orig_growth(prefix, orig_tr, o, c, grow_counts),
+    (.FnRet(r_tr), .TFn(_, _, o, _), .TFn(_, _, c, _)) => seed_orig_growth("${prefix}.r", r_tr, o, c, grow_counts),
+    (.Res(o_tr, e_tr), .TResult(o1, o2), .TResult(c1, c2)) => {
+      seed_orig_growth("${prefix}.ok", o_tr, o1, c1, grow_counts)
+      seed_orig_growth("${prefix}.err", e_tr, o2, c2, grow_counts)
+    },
+    (.Tup(ks), .TTuple(os), .TTuple(cs)) if ks.len == os.len && os.len == cs.len => {
+      let mut i = 0
+      while i < os.len { seed_orig_growth("${prefix}.${i}", ks[i], os[i], cs[i], grow_counts); i = i + 1 }
+    },
+    _ => {
+      let od = max_never_depth(orig_ty)
+      let nd = max_never_depth(cur_ty)
+      if od >= 0 && nd > od { ignore(grow_counts.insert(prefix, 1)) }
+    }
+  }
+}
+
+fn tree_upstream_moved(tr: CompTree, old_opt: Option[t.Ty], cur_opt: Option[t.Ty],
+                       reach: Map[String, Map[String, Unit]], comp_key: String) -> Bool / {} {
+  if old_opt == cur_opt { return false }
+  match tr {
+    .Leaf(uk) => !same_scc(reach, uk, comp_key) && reaches(reach, uk, comp_key),
+    .FnRet(rt_tr) => match (old_opt, cur_opt) {
+      (.Some(ot), .Some(ct)) => match (unwrap_opt_ty(ot), unwrap_opt_ty(ct)) {
+        (.TFn(_, _, r1, _), .TFn(_, _, r2, _)) =>
+          tree_upstream_moved(rt_tr, .Some(r1), .Some(r2), reach, comp_key),
+        _ => {
+          let ls = comp_tree_leaves(tr)
+          let mut k = 0
+          while k < ls.len {
+            if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+            k = k + 1
+          }
+          false
+        }
+      },
+      _ => {
+        let ls = comp_tree_leaves(tr)
+        let mut k = 0
+        while k < ls.len {
+          if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+          k = k + 1
+        }
+        false
+      }
+    },
+    .Res(ot_tr, et_tr) => match (old_opt, cur_opt) {
+      (.Some(ot), .Some(ct)) => match (unwrap_opt_ty(ot), unwrap_opt_ty(ct)) {
+        (.TResult(o1, e1), .TResult(o2, e2)) =>
+          tree_upstream_moved(ot_tr, .Some(o1), .Some(o2), reach, comp_key) ||
+          tree_upstream_moved(et_tr, .Some(e1), .Some(e2), reach, comp_key),
+        _ => {
+          let ls = comp_tree_leaves(tr)
+          let mut k = 0
+          while k < ls.len {
+            if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+            k = k + 1
+          }
+          false
+        }
+      },
+      _ => {
+        let ls = comp_tree_leaves(tr)
+        let mut k = 0
+        while k < ls.len {
+          if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+          k = k + 1
+        }
+        false
+      }
+    },
+    .Tup(ks) => match (old_opt, cur_opt) {
+      (.Some(ot), .Some(ct)) => match (unwrap_opt_ty(ot), unwrap_opt_ty(ct)) {
+        (.TTuple(os), .TTuple(cs)) if os.len == ks.len && cs.len == ks.len => {
+          let mut k = 0
+          while k < ks.len {
+            if tree_upstream_moved(ks[k], .Some(os[k]), .Some(cs[k]), reach, comp_key) { return true }
+            k = k + 1
+          }
+          false
+        },
+        _ => {
+          let ls = comp_tree_leaves(tr)
+          let mut k = 0
+          while k < ls.len {
+            if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+            k = k + 1
+          }
+          false
+        }
+      },
+      _ => {
+        let ls = comp_tree_leaves(tr)
+        let mut k = 0
+        while k < ls.len {
+          if !same_scc(reach, ls[k], comp_key) && reaches(reach, ls[k], comp_key) { return true }
+          k = k + 1
+        }
+        false
+      }
+    }
+  }
+}
+
+fn comp_upstream_moved(cb_inputs: List[String], orig_map: Map[String, t.Ty],
+                       old_cb_sub: Map[String, t.Ty], prev: Map[String, t.Ty],
+                       reach: Map[String, Map[String, Unit]], ext_tsub: Map[String, t.Ty],
+                       comp_key: String) -> Bool / {} {
+  let mut i = 0
+  while i < cb_inputs.len {
+    let u = cb_inputs[i]
+    let old_u = old_cb_sub.get(u)
+    let cur_u = prev.get(u)
+    if old_u != cur_u {
+      match cur_u {
+        .Some(_) if ext_tsub.get(u) == cur_u => return true,
+        _ => unit
+      }
+      let tr = var_comp_tree(orig_map, prev, u)
+      if tree_upstream_moved(tr, old_u, cur_u, reach, comp_key) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn diff_ty_size(a: t.Ty, b: t.Ty) -> Int / {} {
+  if a == b { return 0 }
+  match (a, b) {
+    (.TOption(x), .TOption(y)) => 1 + diff_ty_size(x, y),
+    (.TResult(x1, x2), .TResult(y1, y2)) => 1 + diff_ty_size(x1, y1) + diff_ty_size(x2, y2),
+    (.TTuple(xs), .TTuple(ys)) if xs.len == ys.len => {
+      let mut s = 1
+      let mut i = 0
+      while i < xs.len { s = s + diff_ty_size(xs[i], ys[i]); i = i + 1 }
+      s
+    },
+    (.TFn(_, _, r1, _), .TFn(_, _, r2, _)) => 1 + diff_ty_size(r1, r2),
+    _ => ty_size(b)
+  }
+}
+
+fn add_unsplit_active(active: MutMap[String, MutSet[String]], v: String, path: String) -> Unit / Mut {
+  match active.get(v) {
+    .Some(set) => ignore(set.insert(path)),
+    .None => {
+      let set = MutSet[String].new()
+      ignore(set.insert(path))
+      ignore(active.insert(v, set))
+    }
+  }
+}
+
+fn seed_unsplit_leaves(v: String, prefix: String, base_d: Int, cur_ty: t.Ty,
+                       active: MutMap[String, MutSet[String]], grow_counts: MutMap[String, Int]) -> Unit / Mut {
+  match cur_ty {
+    .TOption(c) => match c {
+      .TTuple(_) => seed_unsplit_leaves(v, prefix, base_d, c, active, grow_counts),
+      .TResult(_, _) => seed_unsplit_leaves(v, prefix, base_d, c, active, grow_counts),
+      .TFn(_, _, _, _) => seed_unsplit_leaves(v, prefix, base_d, c, active, grow_counts),
+      _ => {
+        if max_never_depth(cur_ty) > base_d {
+          add_unsplit_active(active, v, prefix)
+          ignore(grow_counts.insert(prefix, 1))
+        }
+      }
+    },
+    .TTuple(cs) => {
+      let mut i = 0
+      while i < cs.len {
+        seed_unsplit_leaves(v, "${prefix}.${i}", base_d, cs[i], active, grow_counts)
+        i = i + 1
+      }
+    },
+    .TResult(c1, c2) => {
+      seed_unsplit_leaves(v, "${prefix}.ok", base_d, c1, active, grow_counts)
+      seed_unsplit_leaves(v, "${prefix}.err", base_d, c2, active, grow_counts)
+    },
+    .TFn(_, _, c, _) => seed_unsplit_leaves(v, "${prefix}.r", base_d, c, active, grow_counts),
+    _ => {
+      if max_never_depth(cur_ty) > base_d {
+        add_unsplit_active(active, v, prefix)
+        ignore(grow_counts.insert(prefix, 1))
+      }
+    }
+  }
+}
+
+fn walk_unsplit_growth(v: String, prefix: String, shape_ty: t.Ty, old_ty: t.Ty, new_ty: t.Ty,
+                       active: MutMap[String, MutSet[String]], grow_counts: MutMap[String, Int],
+                       grew: MutList[String], oversized: x.Cell[Bool], limit: Int) -> Unit / Mut {
+  if old_ty == new_ty { return unit }
+  match (shape_ty, old_ty, new_ty) {
+    (.TOption(s), .TOption(a), .TOption(b)) =>
+      walk_unsplit_growth(v, prefix, s, a, b, active, grow_counts, grew, oversized, limit),
+    (.TTuple(ss), .TTuple(xs), .TTuple(ys)) if ss.len == xs.len && xs.len == ys.len => {
+      let mut i = 0
+      while i < xs.len {
+        walk_unsplit_growth(v, "${prefix}.${i}", ss[i], xs[i], ys[i], active, grow_counts, grew, oversized, limit)
+        i = i + 1
+      }
+    },
+    (.TResult(s1, s2), .TResult(a1, a2), .TResult(b1, b2)) => {
+      walk_unsplit_growth(v, "${prefix}.ok", s1, a1, b1, active, grow_counts, grew, oversized, limit)
+      walk_unsplit_growth(v, "${prefix}.err", s2, a2, b2, active, grow_counts, grew, oversized, limit)
+    },
+    (.TFn(_, _, sr, _), .TFn(_, _, a, _), .TFn(_, _, b, _)) =>
+      walk_unsplit_growth(v, "${prefix}.r", sr, a, b, active, grow_counts, grew, oversized, limit),
+    _ => {
+      let od = max_never_depth(old_ty)
+      let nd = max_never_depth(new_ty)
+      if nd >= 0 && diff_ty_size(old_ty, new_ty) > limit { oversized.value = true }
+      if nd >= 0 {
+        add_unsplit_active(active, v, prefix)
+        if od >= 0 && nd > od {
+          let cnt = match grow_counts.get(prefix) { .Some(c) => c + 1, .None => 1 }
+          ignore(grow_counts.insert(prefix, cnt))
+          grew.push(prefix)
+        }
+      }
+    }
+  }
+}
+
+fn check_orig_comp_growth(at: diag.Span, v: String, prefix: String, comp_key: String, split_tup: Bool,
+                          orig_tr: CompTree, orig_ty: t.Ty, old_ty: t.Ty, new_ty: t.Ty,
+                          comp_scc: Map[String, Int], unsplit_shapes: Map[String, t.Ty],
+                          unsplit_active: MutMap[String, MutSet[String]],
+                          reach: Map[String, Map[String, Unit]],
+                          orig_map: Map[String, t.Ty], ext_tsub: Map[String, t.Ty],
+                          cb_inputs: List[String], old_cb_sub: Map[String, t.Ty], prev: Map[String, t.Ty],
+                          branch_unlocked: Bool, grow_counts: MutMap[String, Int],
+                          root_old: t.Ty, root_new: t.Ty) -> Result[Unit, diag.Diag] / Mut {
+  if old_ty == new_ty { return .Ok(unit) }
+  match (orig_tr, orig_ty, old_ty, new_ty) {
+    (_, .TOption(o), .TOption(a), .TOption(b)) =>
+      return check_orig_comp_growth(at, v, prefix, comp_key, split_tup, orig_tr, o, a, b,
+        comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+        branch_unlocked, grow_counts, root_old, root_new),
+    (.Tup(ks), .TTuple(os), .TTuple(xs), .TTuple(ys)) if ks.len == os.len && os.len == xs.len && xs.len == ys.len => {
+      let mut i = 0
+      while i < os.len {
+        let next_pfx = "${prefix}.${i}"
+        let next_ck = if split_tup { next_pfx } else { comp_key }
+        check_orig_comp_growth(at, v, next_pfx, next_ck, split_tup, ks[i], os[i], xs[i], ys[i],
+          comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+          branch_unlocked, grow_counts, root_old, root_new)?
+        i = i + 1
+      }
+      return .Ok(unit)
+    },
+    (.FnRet(r_tr), .TFn(_, _, o, _), .TFn(_, _, a, _), .TFn(_, _, b, _)) => {
+      let r_pfx = "${prefix}.r"
+      let r_ck = if split_tup { r_pfx } else { comp_key }
+      return check_orig_comp_growth(at, v, r_pfx, r_ck, split_tup, r_tr, o, a, b,
+        comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+        branch_unlocked, grow_counts, root_old, root_new)
+    },
+    (.Res(o_tr, e_tr), .TResult(o1, o2), .TResult(a1, a2), .TResult(b1, b2)) => {
+      let ok_pfx = "${prefix}.ok"
+      let err_pfx = "${prefix}.err"
+      let ok_ck = if split_tup { ok_pfx } else { comp_key }
+      let err_ck = if split_tup { err_pfx } else { comp_key }
+      check_orig_comp_growth(at, v, ok_pfx, ok_ck, split_tup, o_tr, o1, a1, b1,
+        comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+        branch_unlocked, grow_counts, root_old, root_new)?
+      return check_orig_comp_growth(at, v, err_pfx, err_ck, split_tup, e_tr, o2, a2, b2,
+        comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+        branch_unlocked, grow_counts, root_old, root_new)
+    },
+    _ => unit
+  }
+  let scc_sz = match comp_scc.get(comp_key) {
+    .Some(sz) => sz,
+    .None => return .Ok(unit)
+  }
+  if !branch_unlocked && !comp_upstream_moved(cb_inputs, orig_map, old_cb_sub, prev, reach, ext_tsub, comp_key) {
+    let comp_cap = 16 * ty_size(orig_ty)
+    let limit = if comp_cap > 4096 { comp_cap } else { 4096 }
+    match unsplit_shapes.get(v) {
+      .Some(shape_ty) => {
+        let grew = MutList[String].new()
+        let oversized = x.Cell(false)
+        walk_unsplit_growth(v, prefix, shape_ty, old_ty, new_ty, unsplit_active, grow_counts, grew, oversized, limit)
+        if oversized.value {
+          return .Err(x.error("E_TYPE",
+            "unsatisfiable recursive type constraint on '${v}': ${t.show_ty(root_old)} widens to ${t.show_ty(root_new)}",
+            "arg", at))
+        }
+        let act_n = match unsplit_active.get(v) { .Some(set) => set.len, .None => 0 }
+        let bound = if act_n > scc_sz { act_n } else { scc_sz }
+        let mut gi = 0
+        while gi < grew.len {
+          let p = x.get(grew.get(gi))
+          let cnt = match grow_counts.get(p) { .Some(c) => c, .None => 0 }
+          if cnt > bound {
+            return .Err(x.error("E_TYPE",
+              "unsatisfiable recursive type constraint on '${v}': ${t.show_ty(root_old)} widens to ${t.show_ty(root_new)}",
+              "arg", at))
+          }
+          gi = gi + 1
+        }
+      },
+      .None => {
+        let od = max_never_depth(old_ty)
+        let nd = max_never_depth(new_ty)
+        if nd >= 0 && diff_ty_size(old_ty, new_ty) > limit {
+          return .Err(x.error("E_TYPE",
+            "unsatisfiable recursive type constraint on '${v}': ${t.show_ty(root_old)} widens to ${t.show_ty(root_new)}",
+            "arg", at))
+        }
+        if od >= 0 && nd > od {
+          let cnt = match grow_counts.get(prefix) { .Some(c) => c + 1, .None => 1 }
+          ignore(grow_counts.insert(prefix, cnt))
+          if cnt > scc_sz {
+            return .Err(x.error("E_TYPE",
+              "unsatisfiable recursive type constraint on '${v}': ${t.show_ty(root_old)} widens to ${t.show_ty(root_new)}",
+              "arg", at))
+          }
+        }
+      }
+    }
+  }
+  .Ok(unit)
+}
+
+fn check_recursive_growth(at: diag.Span, orig_map: Map[String, t.Ty], prev: Map[String, t.Ty], next: Map[String, t.Ty],
+                          lb: Option[Map[String, Unit]], comp_scc: Map[String, Int],
+                          unsplit_shapes: Map[String, t.Ty], unsplit_active: MutMap[String, MutSet[String]],
+                          reach: Map[String, Map[String, Unit]],
+                          ext_tsub: Map[String, t.Ty], cb_inputs: List[String], old_cb_sub: Map[String, t.Ty],
+                          branch_unlocked: Bool, grow_counts: MutMap[String, Int]) -> Result[Unit, diag.Diag] / Mut {
+  let bounds = match lb { .Some(m) => m, .None => return .Ok(unit) }
+  let es = prev.entries()
+  let mut i = 0
+  while i < es.len {
+    let (v, old_ty) = es[i]
+    if bounds.contains(v) {
+      match next.get(v) {
+        .Some(new_ty) if new_ty != old_ty => {
+          let orig_ty = match orig_map.get(v) { .Some(o) => o, .None => old_ty }
+          let orig_tr = build_comp_tree(v, orig_ty)
+          check_orig_comp_growth(at, v, v, v, true, orig_tr, orig_ty, old_ty, new_ty,
+            comp_scc, unsplit_shapes, unsplit_active, reach, orig_map, ext_tsub, cb_inputs, old_cb_sub, prev,
+            branch_unlocked, grow_counts, old_ty, new_ty)?
+        },
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn restore_dead_map(dst: MutMap[(String, Int, Int, Int, Int, Int), Unit],
+                    snap: List[((String, Int, Int, Int, Int, Int), Unit)]) -> Unit / Mut {
+  dst.entries().for_each(p => ignore(dst.remove(p.0)))
+  snap.for_each(p => ignore(dst.insert(p.0, unit)))
+}
+
+fn check_branch_unlocked(before_dead: List[((String, Int, Int, Int, Int, Int), Unit)],
+                         after_dead: MutMap[(String, Int, Int, Int, Int, Int), Unit],
+                         unlocked_dead: MutSet[(String, Int, Int, Int, Int, Int)]) -> Bool / Mut {
+  let mut unlocked = false
+  let mut i = 0
+  while i < before_dead.len {
+    let k = before_dead[i].0
+    if !after_dead.contains(k) && !unlocked_dead.contains(k) {
+      ignore(unlocked_dead.insert(k))
+      unlocked = true
+    }
+    i = i + 1
+  }
+  unlocked
+}
+
+fn drain_deferred[A](s: ar.State, names: Map[String, Unit],
+    exp_of: fn(A) -> t.ParamTy / {}, run: fn(A) -> Result[Unit, diag.Diag] / Mut,
+    on_retry: fn() -> Result[Unit, diag.Diag] / Mut,
+    items: List[A]) -> Result[Unit, diag.Diag] / Mut {
+  let mut remaining = items
+  while remaining.len > 0 {
+    let sub = ar.widened(s)
+    let strict = MutList[A].new()
+    let ready = MutList[A].new()
+    let waiting = MutList[A].new()
+    remaining.for_each(item => {
+      let exp = exp_of(item)
+      if cc.lambda_params_unresolved(names, sub, exp) { waiting.push(item) }
+      else if !has_lower_bound_input(s, exp) { strict.push(item) }
+      else { ready.push(item) }
+    })
+    if strict.len > 0 {
+      let batch = strict.snapshot()
+      let mut i = 0
+      while i < batch.len { run(batch[i])?; i = i + 1 }
+      remaining = x.concat(ready.snapshot(), waiting.snapshot())
+    } else if ready.len > 0 {
+      let batch = ready.snapshot()
+      let start_tsub = s.subst.tsub
+      let failed = MutList[A].new()
+      let mut first_err: Option[diag.Diag] = .None
+      let mut i = 0
+      while i < batch.len {
+        let saved = s.subst
+        match run(batch[i]) {
+          .Ok(_) => unit,
+          .Err(d) => {
+            s.subst = saved
+            failed.push(batch[i])
+            match first_err { .None => first_err = .Some(d), .Some(_) => unit }
+          }
+        }
+        i = i + 1
+      }
+      if failed.len > 0 {
+        on_retry()?
+        if s.subst.tsub == start_tsub { return .Err(x.get(first_err)) }
+        remaining = x.concat(failed.snapshot(), waiting.snapshot())
+      } else {
+        remaining = waiting.snapshot()
+      }
+    } else {
+      let start_tsub = s.subst.tsub
+      on_retry()?
+      if s.subst.tsub == start_tsub {
+        let mut i = 0
+        while i < remaining.len { run(remaining[i])?; i = i + 1 }
+        break
+      }
+    }
+  }
+  .Ok(unit)
+}
+
+fn cb_input_tvars(tparams: Map[String, Unit], formal: t.ParamTy) -> List[String] / {} =
+  List[String].build { o =>
+    match callback_inputs(formal) {
+      .Some(ins) => ins.for_each(p => collect_param_tvar_names(tparams, p, o)),
+      .None => unit
+    }
+  }
+
+fn has_widened_cb(pass: Pass, nested: MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])]) -> Bool / Mut {
+  let s = pass.state
+  let mut i = 0
+  while i < pass.checked.len {
+    let ch = x.get(pass.checked.get(i))
+    match ch.item.arg.node {
+      .ELambda(_, _) if ch.provisional => {
+        let now = t.subst_param_ty(s.subst.tsub, x.get(s.subst.esub), ch.item.formal)
+        if callback_inputs(now) != callback_inputs(ch.before) { return true }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < nested.len {
+    let (n, prev_opt, _, _) = x.get(nested.get(i))
+    match prev_opt {
+      .Some(prev_ty) => {
+        let now_ty = t.subst_ty(s.subst.tsub, x.get(s.subst.esub), n.typ)
+        if callback_inputs(.PVal(now_ty)) != callback_inputs(.PVal(prev_ty)) { return true }
+      },
+      .None => unit
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn rebase_expanded_shapes(orig_map: Map[String, t.Ty], cur_tsub: Map[String, t.Ty],
+                          lb: Option[Map[String, Unit]], comp_scc: Map[String, Int],
+                          unsplit_shapes: Map[String, t.Ty],
+                          allow_cyclic: Bool) -> (Map[String, t.Ty], Map[String, t.Ty], Bool) / {} {
+  let bounds = match lb { .Some(m) => m, .None => return (orig_map, unsplit_shapes, false) }
+  let mut next = orig_map
+  let mut next_unsplit = unsplit_shapes
+  let mut expanded = false
+  bounds.entries().for_each(p => {
+    let v = p.0
+    match (next.get(v), cur_tsub.get(v)) {
+      (.Some(orig_ty), .Some(cur_ty)) if cur_ty != orig_ty => {
+        let old_ls = comp_tree_leaves(build_comp_tree(v, orig_ty))
+        let (new_tr, new_rem, new_ex) = build_comp_tree_b(v, cur_ty, 32, 511)
+        let new_n = comp_tree_leaves(new_tr).len
+        let wide_unsplit = new_ex || new_rem == 0
+        let mut has_cyc = false
+        if !allow_cyclic {
+          let mut k = 0
+          while k < old_ls.len {
+            if comp_scc.contains(old_ls[k]) { has_cyc = true; break }
+            k = k + 1
+          }
+        }
+        if !has_cyc {
+          if new_n > old_ls.len {
+            next = x.put(next, v, cur_ty)
+            expanded = true
+          }
+          if wide_unsplit && !next_unsplit.contains(v) { next_unsplit = x.put(next_unsplit, v, cur_ty) }
+        }
+      },
+      _ => unit
+    }
+  })
+  (next, next_unsplit, expanded)
+}
+
+fn var_in_comp_scc(orig_map: Map[String, t.Ty], cur_map: Map[String, t.Ty], comp_scc: Map[String, Int], v: String) -> Bool / {} {
+  let ks = var_comp_keys(orig_map, cur_map, v)
+  let mut i = 0
+  while i < ks.len {
+    if comp_scc.contains(ks[i]) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn unchanged_cb_out_vars(pass: Pass, nested: MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])],
+                         tparams: Map[String, Unit], tsub: Map[String, t.Ty], esub: Map[String, t.EffRow]) -> Map[String, Unit] / Mut {
+  let out = MutMap[String, Unit].new()
+  let mut i = 0
+  while i < pass.checked.len {
+    let ch = x.get(pass.checked.get(i))
+    match ch.item.arg.node {
+      .ELambda(_, body) if ch.provisional && !ch.item.ctx.notes.dead_nodes.contains(a.expr_role_key(body, 6)) => {
+        let now = t.subst_param_ty(tsub, esub, ch.item.formal)
+        if callback_inputs(now) == callback_inputs(ch.before) {
+          match callback_output(ch.item.formal) {
+            .Some(oty) => {
+              let ovs = List[String].build { o => collect_tvar_names(tparams, oty, o) }
+              ovs.for_each(v => ignore(out.insert(v, unit)))
+            },
+            .None => unit
+          }
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < nested.len {
+    let (n, prev_opt, _, _) = x.get(nested.get(i))
+    match (prev_opt, n.expr.node) {
+      (.Some(prev_ty), .ELambda(_, body)) if !n.ctx.notes.dead_nodes.contains(a.expr_role_key(body, 6)) => {
+        let now_ty = t.subst_ty(tsub, esub, n.typ)
+        if callback_inputs(.PVal(now_ty)) == callback_inputs(.PVal(prev_ty)) {
+          match callback_output(.PVal(n.typ)) {
+            .Some(oty) => {
+              let ovs = List[String].build { o => collect_tvar_names(tparams, oty, o) }
+              ovs.for_each(v => ignore(out.insert(v, unit)))
+            },
+            .None => unit
+          }
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  Map[String, Unit].build { m => out.entries().for_each(p => ignore(m.insert(p.0, unit))) }
+}
+
+fn reset_cb_out_vars(s: ar.State, tparams: Map[String, Unit], formal: t.ParamTy,
+                     orig_map: Map[String, t.Ty], comp_scc: Map[String, Int],
+                     ext_tsub: Map[String, t.Ty], fixed_out: Map[String, Unit],
+                     rebound_out: MutSet[String]) -> List[String] / Mut {
+  let out_ty = match callback_output(formal) { .Some(ty) => ty, .None => return [] }
+  let in_set = Map[String, Unit].build { o =>
+    cb_input_tvars(tparams, formal).for_each(v => ignore(o.insert(v, unit)))
+  }
+  let ovs = List[String].build { o => collect_tvar_names(tparams, out_ty, o) }
+  let cleared = MutList[String].new()
+  let mut tsub = s.subst.tsub
+  let mut lb = s.subst.lower_bounds
+  let mut i = 0
+  while i < ovs.len {
+    let ov = ovs[i]
+    if !ext_tsub.contains(ov) && !fixed_out.contains(ov) && !in_set.contains(ov) && !rebound_out.contains(ov) &&
+       !var_in_comp_scc(orig_map, tsub, comp_scc, ov) && tsub.contains(ov) {
+      tsub = remove_key(tsub, ov)
+      lb = match lb { .Some(m) => .Some(remove_key(m, ov)), .None => .None }
+      cleared.push(ov)
+    }
+    i = i + 1
+  }
+  if cleared.len > 0 { s.subst = s.subst.copy(tsub = tsub, lower_bounds = lb) }
+  cleared.snapshot()
+}
+
+fn recheck_widened_callbacks(pass: Pass, nested: MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])],
+                             allow_lb_err: Bool) -> Result[Unit, diag.Diag] / Mut {
+  if !has_widened_cb(pass, nested) { return .Ok(unit) }
+  let s = pass.state
+  let tparams = s.subst.tparams
+  let (init_orig, init_unsplit, _) = rebase_expanded_shapes(pass.orig_tsub.value, s.subst.tsub,
+    s.subst.lower_bounds, x.empty[Int](), x.empty[t.Ty](), true)
+  let mut orig_map = init_orig
+  let mut unsplit_shapes = init_unsplit
+  let unsplit_active = MutMap[String, MutSet[String]].new()
+  let (init_scc, init_reach) = compute_cb_scc_reach(pass, nested, orig_map)
+  let mut comp_scc = init_scc
+  let mut reach = init_reach
+  let mut rebases = 0
+  let ext_tsub = pass.ext_tsub.value
+  let grow_counts = MutMap[String, Int].new()
+  match s.subst.lower_bounds {
+    .Some(bounds) => {
+      bounds.entries().for_each(p => {
+        let v = p.0
+        match (orig_map.get(v), s.subst.tsub.get(v)) {
+          (.Some(orig_ty), .Some(cur_ty)) if cur_ty != orig_ty => {
+            if unsplit_shapes.contains(v) {
+              let bd = max_never_depth(orig_ty)
+              seed_unsplit_leaves(v, v, if bd < 0 { 0 } else { bd }, cur_ty, unsplit_active, grow_counts)
+            } else {
+              seed_orig_growth(v, build_comp_tree(v, orig_ty), orig_ty, cur_ty, grow_counts)
+            }
+          },
+          _ => unit
+        }
+      })
+    },
+    .None => unit
+  }
+  let unlocked_dead = MutSet[(String, Int, Int, Int, Int, Int)].new()
+  let last_cb_tsub = MutMap[Int, Map[String, t.Ty]].new()
+  let last_nested_tsub = MutMap[Int, Map[String, t.Ty]].new()
+  let mut first_lb_err: Option[diag.Diag] = .None
+  let seen_states = MutList[Map[String, t.Ty]].new()
+  seen_states.push(s.subst.tsub)
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut iter_tsub_changed = false
+    first_lb_err = .None
+    let fixed_out = unchanged_cb_out_vars(pass, nested, tparams, s.subst.tsub, x.get(s.subst.esub))
+    let rebound_out = MutSet[String].new()
+    let mut i = 0
+    while i < pass.checked.len {
+      let ch = x.get(pass.checked.get(i))
+      match ch.item.arg.node {
+        .ELambda(_, _) if ch.provisional => {
+          let now = t.subst_param_ty(s.subst.tsub, x.get(s.subst.esub), ch.item.formal)
+          if callback_inputs(now) != callback_inputs(ch.before) {
+            let prev_tsub = s.subst.tsub
+            let saved_subst = s.subst
+            let saved_orig = pass.orig_tsub.value
+            let saved_touched = pass.cb_touched.value
+            let saved_ext = pass.ext_tsub.value
+            let before_dead = ch.item.ctx.notes.dead_nodes.entries()
+            let old_cb_sub = match last_cb_tsub.get(i) { .Some(m) => m, .None => ch.tsub_at_check }
+            let cleared_out = reset_cb_out_vars(s, tparams, ch.item.formal, orig_map, comp_scc, ext_tsub, fixed_out, rebound_out)
+            let base = ch.item.ctx.copy(active = ch.item.active)
+            let ctx = x.provisional(base).copy(epoch = x.Cell(ch.item.epoch))
+            match ar.check(ctx, ch.item.arg, ch.item.formal, s) {
+              .Ok(_) => {
+                cleared_out.for_each(ov => ignore(rebound_out.insert(ov)))
+                sync_blocks(ch.item)
+                resolve_sub(s)
+                ignore(last_cb_tsub.insert(i, prev_tsub))
+                let mut branch_unlocked = check_branch_unlocked(before_dead, ch.item.ctx.notes.dead_nodes, unlocked_dead)
+                if rebases < 2 {
+                  let (next_orig, next_unsplit, exp) = rebase_expanded_shapes(orig_map, s.subst.tsub,
+                    s.subst.lower_bounds, comp_scc, unsplit_shapes, branch_unlocked)
+                  unsplit_shapes = next_unsplit
+                  if exp {
+                    orig_map = next_orig
+                    let (ns, nr) = compute_cb_scc_reach(pass, nested, orig_map)
+                    comp_scc = ns; reach = nr
+                    rebases = rebases + 1
+                    branch_unlocked = true
+                  }
+                }
+                check_recursive_growth(ch.item.arg.at, orig_map, prev_tsub, s.subst.tsub, s.subst.lower_bounds,
+                  comp_scc, unsplit_shapes, unsplit_active, reach, ext_tsub, cb_input_tvars(tparams, ch.item.formal), old_cb_sub,
+                  branch_unlocked, grow_counts)?
+                pass.checked.set(i, CheckedArg(ch.item, now, true, prev_tsub))
+                if s.subst.tsub != prev_tsub { iter_tsub_changed = true }
+                changed = true
+              },
+              .Err(d) => {
+                s.subst = saved_subst
+                pass.orig_tsub.value = saved_orig
+                pass.cb_touched.value = saved_touched
+                pass.ext_tsub.value = saved_ext
+                restore_dead_map(ch.item.ctx.notes.dead_nodes, before_dead)
+                if has_lower_bound_input(s, ch.item.formal) {
+                  match first_lb_err { .None => first_lb_err = .Some(d), .Some(_) => unit }
+                } else {
+                  return .Err(d)
+                }
+              }
+            }
+          }
+        },
+        _ => unit
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < nested.len {
+      let (n, prev_opt, _, n_tsub) = x.get(nested.get(i))
+      match prev_opt {
+        .Some(prev_ty) => {
+          let now_ty = t.subst_ty(s.subst.tsub, x.get(s.subst.esub), n.typ)
+          if callback_inputs(.PVal(now_ty)) != callback_inputs(.PVal(prev_ty)) {
+            let prev_tsub = s.subst.tsub
+            let saved_subst = s.subst
+            let saved_orig = pass.orig_tsub.value
+            let saved_touched = pass.cb_touched.value
+            let saved_ext = pass.ext_tsub.value
+            let before_dead = n.ctx.notes.dead_nodes.entries()
+            let old_cb_sub = match last_nested_tsub.get(i) { .Some(m) => m, .None => n_tsub }
+            let cleared_out = reset_cb_out_vars(s, tparams, .PVal(n.typ), orig_map, comp_scc, ext_tsub, fixed_out, rebound_out)
+            match ar.check(x.provisional(n.ctx), n.expr, .PVal(n.typ), s) {
+              .Ok(_) => {
+                cleared_out.for_each(ov => ignore(rebound_out.insert(ov)))
+                resolve_sub(s)
+                ignore(last_nested_tsub.insert(i, prev_tsub))
+                let mut branch_unlocked = check_branch_unlocked(before_dead, n.ctx.notes.dead_nodes, unlocked_dead)
+                if rebases < 2 {
+                  let (next_orig, next_unsplit, exp) = rebase_expanded_shapes(orig_map, s.subst.tsub,
+                    s.subst.lower_bounds, comp_scc, unsplit_shapes, branch_unlocked)
+                  unsplit_shapes = next_unsplit
+                  if exp {
+                    orig_map = next_orig
+                    let (ns, nr) = compute_cb_scc_reach(pass, nested, orig_map)
+                    comp_scc = ns; reach = nr
+                    rebases = rebases + 1
+                    branch_unlocked = true
+                  }
+                }
+                check_recursive_growth(n.expr.at, orig_map, prev_tsub, s.subst.tsub, s.subst.lower_bounds,
+                  comp_scc, unsplit_shapes, unsplit_active, reach, ext_tsub, cb_input_tvars(tparams, .PVal(n.typ)), old_cb_sub,
+                  branch_unlocked, grow_counts)?
+                nested.set(i, (n, .Some(now_ty), true, prev_tsub))
+                if s.subst.tsub != prev_tsub { iter_tsub_changed = true }
+                changed = true
+              },
+              .Err(d) => {
+                s.subst = saved_subst
+                pass.orig_tsub.value = saved_orig
+                pass.cb_touched.value = saved_touched
+                pass.ext_tsub.value = saved_ext
+                restore_dead_map(n.ctx.notes.dead_nodes, before_dead)
+                if has_lower_bound_input(s, .PVal(n.typ)) {
+                  match first_lb_err { .None => first_lb_err = .Some(d), .Some(_) => unit }
+                } else {
+                  return .Err(d)
+                }
+              }
+            }
+          }
+        },
+        .None => unit
+      }
+      i = i + 1
+    }
+    if changed {
+      if iter_tsub_changed {
+        let mut dup = false
+        let mut si = 0
+        while si < seen_states.len {
+          if x.get(seen_states.get(si)) == s.subst.tsub { dup = true; break }
+          si = si + 1
+        }
+        if dup {
+          return .Err(x.error("E_TYPE", "conflicting recursive callback type constraints", "call",
+            if pass.checked.len > 0 { x.get(pass.checked.get(0)).item.arg.at } else { x.get(nested.get(0)).0.expr.at }))
+        }
+        seen_states.push(s.subst.tsub)
+      } else {
+        changed = false
+      }
+    }
+  }
+  if !allow_lb_err {
+    match first_lb_err { .Some(d) => return .Err(d), .None => unit }
+  }
+  .Ok(unit)
+}
+
+enum DeferredCb {
+  Direct(item: Argument),
+  NestedCb(item: x.Nested)
+}
+
+fn try_check_or_defer(pass: Pass, item: Argument, deferred: MutList[Argument]) -> Result[Unit, diag.Diag] / Mut {
+  let s = pass.state
+  let saved_subst = s.subst
+  let saved_orig = pass.orig_tsub.value
+  let saved_touched = pass.cb_touched.value
+  let saved_ext = pass.ext_tsub.value
+  let saved_checked = pass.checked.len
+  let saved_nested = pass.nested.len
+  match check_one(pass, item) {
+    .Ok(_) => .Ok(unit),
+    .Err(_) => {
+      s.subst = saved_subst
+      pass.orig_tsub.value = saved_orig
+      pass.cb_touched.value = saved_touched
+      pass.ext_tsub.value = saved_ext
+      while pass.checked.len > saved_checked { ignore(pass.checked.pop()) }
+      while pass.nested.len > saved_nested { ignore(pass.nested.pop()) }
+      deferred.push(item)
+      .Ok(unit)
+    }
+  }
+}
+
 fn check_args(ctx: x.Ctx, site: Site, opt: Options, pass: Pass, args: List[ast.Expr],
-    ps: List[t.ParamTy], ret: t.Ty, vals: List[t.TParam], effs: List[t.TParam]) -> Result[List[(x.Nested, Option[t.Ty])], diag.Diag] / Mut {
+    ps: List[t.ParamTy], ret: t.Ty, vals: List[t.TParam], effs: List[t.TParam]) -> Result[(List[(x.Nested, Option[t.Ty], Bool)], Bool), diag.Diag] / Mut {
   let s = pass.state
   let names = s.subst.tparams
   let deferred = MutList[Argument].new()
   let base = x.concat(opt.active, ctx.active)
   let mut pending: List[(Int, diag.Span)] = match opt.recv { .None => [], .Some(p) => [p] }
+  let mut arg_dead = false
   let mut i = 0
   while i < args.len {
     let arg = args[i]
+    let act_ctx = if arg_dead { x.iso_unreachable(ctx) } else { ctx }
     let active = cc.other_active_scoped_mut(base, name => match x.env_get(ctx.env, name) {
       .Some(b) => .Some(b.at), .None => .None
     }, args, ps, i)
-    let item = Argument(ctx, arg, [], active, ctx.epoch.value, ps[i])
+    let item = Argument(act_ctx, arg, [], active, act_ctx.epoch.value, ps[i])
     let has_var = match arg.node { .EBlock(_) => cc.param_has_var(names, ps[i]), _ => false }
     if cc.ends_with_lambda(arg) && cc.lambda_params_unresolved(names, ar.widened(s), ps[i]) {
-      visit_tail(a => { deferred.push(a); .Ok(unit) }, item.copy(ctx = ctx.copy(active = active)))?
+      visit_tail(a => { deferred.push(a); .Ok(unit) }, item.copy(ctx = act_ctx.copy(active = active)))?
+    } else if cc.ends_with_lambda(arg) && has_lower_bound_input(s, ps[i]) {
+      visit_tail(a => try_check_or_defer(pass, a, deferred), item.copy(ctx = act_ctx.copy(active = active)))?
     } else if cc.ends_with_lambda(arg) && has_var {
-      visit_tail(a => check_one(pass, a), item.copy(ctx = ctx.copy(active = active)))?
+      visit_tail(a => check_one(pass, a), item.copy(ctx = act_ctx.copy(active = active)))?
     } else { check_one(pass, item)? }
-    c.check_pending_scoped(site.at, ctx.epoch.value, pending)?
+    if i + 1 < args.len && pass.checked.len > 0 {
+      recheck_widened_callbacks(pass, MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])].new(), true)?
+    }
+    if !arg_dead {
+      let is_div = !cc.ends_with_lambda(arg) &&
+        ctx.notes.types.get(a.expr_key(arg)) == Option.Some(t.ParamTy.PVal(.TNever))
+      if !is_div { c.check_pending_scoped(site.at, ctx.epoch.value, pending)? }
+      if is_div { arg_dead = true }
+    }
     match ps[i] {
       .PVal(_) => unit,
       _ => pending = x.concat([(ctx.epoch.value, arg.at)], pending)
     }
     i = i + 1
   }
+  let before_exp = s.subst.tsub
   s.subst = cc.unify_expected(site.expected, ret, vals, effs, s.subst)
-  cc.drain_calls[Argument](names, () => ar.widened(s), item => item.formal,
-    item => check_one(pass, item), deferred.snapshot())?
+  record_tsub_origin(pass, false, before_exp)
+  let checked = MutList[(x.Nested, Option[t.Ty], Bool, Map[String, t.Ty])].new()
   let nested = pass.nested.snapshot()
-  let late = List[x.Nested].build { out => nested.for_each(n => { if n.deferred { out.push(n) } }) }
-  let checked = MutList[(x.Nested, Option[t.Ty])].new()
-  cc.drain_calls[x.Nested](names, () => ar.widened(s), n => .PVal(n.typ), n => {
-    let before = t.subst_ty(s.subst.tsub, x.get(s.subst.esub), n.typ)
-    ar.check(n.ctx, n.expr, .PVal(n.typ), s)?
-    resolve_sub(s)
-    checked.push((n, .Some(before)))
-    .Ok(unit)
-  }, late)?
-  nested.for_each(n => { if !n.deferred { checked.push((n, .None)) } })
+  let all_deferred = List[DeferredCb].build { out =>
+    deferred.snapshot().for_each(a => out.push(.Direct(a)))
+    nested.for_each(n => { if n.deferred { out.push(.NestedCb(n)) } })
+  }
+  drain_deferred[DeferredCb](s, names, cb => match cb {
+    .Direct(a) => a.formal,
+    .NestedCb(n) => .PVal(n.typ)
+  }, cb => match cb {
+    .Direct(a) => check_one(pass, a),
+    .NestedCb(n) => {
+      let before_tsub = s.subst.tsub
+      let before = t.subst_ty(s.subst.tsub, x.get(s.subst.esub), n.typ)
+      ar.check(n.ctx, n.expr, .PVal(n.typ), s)?
+      resolve_sub(s)
+      record_tsub_origin(pass, formal_has_cb_input_var(names, .PVal(n.typ)), before_tsub)
+      checked.push((n, .Some(before), false, before_tsub))
+      .Ok(unit)
+    }
+  }, () => recheck_widened_callbacks(pass, checked, true), all_deferred)?
+  nested.for_each(n => { if !n.deferred { checked.push((n, .None, true, s.subst.tsub)) } })
+  recheck_widened_callbacks(pass, checked, false)?
   s.subst = s.subst.copy(tsub = t.resolve_tsub(names, x.empty[Unit](), s.subst.tsub))
   s.subst = cc.unify_expected(site.expected, ret, vals, effs, s.subst)
-  .Ok(checked.snapshot())
+  .Ok((checked.snapshot().map(p => (p.0, p.1, p.2)), arg_dead))
 }
 
 fn solve(u: t.Unification, effs: List[t.TParam]) -> (Map[String, t.Ty], Map[String, t.EffRow]) / {} {
@@ -126,14 +2092,63 @@ fn solve(u: t.Unification, effs: List[t.TParam]) -> (Map[String, t.Ty], Map[Stri
   (ts, es)
 }
 
+fn relax_inferred_ret(names: Map[String, Unit], lb_vars: Map[String, Unit], keep_send: Map[String, Unit],
+    formal: t.Ty, final_ty: t.Ty) -> t.Ty / {} = match (formal, final_ty) {
+  (.TVar(v), _) if names.contains(v) && lb_vars.contains(v) =>
+    t.widen_never_to_hole(final_ty, keep_send.contains(v)),
+  (.TTuple(fs), .TTuple(as)) if fs.len == as.len => .TTuple(List[t.Ty].build { out =>
+    let mut i = 0
+    while i < fs.len { out.push(relax_inferred_ret(names, lb_vars, keep_send, fs[i], as[i])); i = i + 1 }
+  }),
+  (.TOption(f), .TOption(a)) => .TOption(relax_inferred_ret(names, lb_vars, keep_send, f, a)),
+  (.TResult(f1, f2), .TResult(a1, a2)) =>
+    .TResult(relax_inferred_ret(names, lb_vars, keep_send, f1, a1), relax_inferred_ret(names, lb_vars, keep_send, f2, a2)),
+  _ => final_ty
+}
+
+fn recheck_ret_hint(names: Map[String, Unit], lb_vars: Map[String, Unit], keep_send: Map[String, Unit],
+    formal: t.ParamTy, final_pt: t.ParamTy) -> (Bool, Option[t.Ty]) / {} =
+  match (formal, callback_output(formal), callback_output(final_pt)) {
+    (.PVal(.TVar(v)), _, .Some(ar)) if names.contains(v) => {
+      let relaxed = if lb_vars.contains(v) { t.widen_never_to_hole(ar, keep_send.contains(v)) } else { ar }
+      (true, if relaxed == t.Ty.TVar("$_") || relaxed == t.Ty.TVar("$_n") { .None } else { .Some(relaxed) })
+    },
+    (_, .Some(fr), .Some(ar)) if cc.ty_has_var(names, fr) => {
+      let relaxed = relax_inferred_ret(names, lb_vars, keep_send, fr, ar)
+      (true, if relaxed == t.Ty.TVar("$_") || relaxed == t.Ty.TVar("$_n") { .None } else { .Some(relaxed) })
+    },
+    _ => (false, .None)
+  }
+
 fn recheck(pass: Pass, ts: Map[String, t.Ty], es: Map[String, t.EffRow],
-    nested: List[(x.Nested, Option[t.Ty])]) -> Result[Unit, diag.Diag] / Mut {
+    nested: List[(x.Nested, Option[t.Ty], Bool)]) -> Result[Unit, diag.Diag] / Mut {
   let names = pass.state.subst.tparams
+  let lb_vars = x.fallback(pass.state.subst.lower_bounds, x.empty[Unit]())
+  let keep_send = x.union(pass.state.send, pass.state.invariant)
   let mut i = 0
   while i < nested.len {
-    let (n, before) = nested[i]
+    let (n, before, prov) = nested[i]
     let final_ty = t.subst_ty(ts, es, n.typ)
-    if before != Option.Some(final_ty) { ignore(x.expr(n.ctx, n.expr, .Some(final_ty))?) }
+    if prov || before != Option.Some(final_ty) {
+      match n.expr.node {
+        .ELambda(_, _) => {
+          let (inf, rh): (Bool, Option[t.Ty]) = if n.inferred_ret {
+            match callback_output(.PVal(final_ty)) {
+              .Some(ar) => {
+                let relaxed = t.widen_never_to_hole(ar, false)
+                (true, if relaxed == t.Ty.TVar("$_") || relaxed == t.Ty.TVar("$_n") { .None } else { .Some(relaxed) })
+              },
+              .None => (false, .None)
+            }
+          } else {
+            recheck_ret_hint(names, lb_vars, keep_send, .PVal(n.typ), .PVal(final_ty))
+          }
+          if inf { ar.check_recheck(n.ctx, n.expr, .PVal(final_ty), true, rh)? }
+          else { ignore(x.value(n.ctx, n.expr, .Some(final_ty))?) }
+        },
+        _ => ignore(x.value(n.ctx, n.expr, .Some(final_ty))?)
+      }
+    }
     i = i + 1
   }
   let ft = Map[String, t.Ty].build { out =>
@@ -151,12 +2166,13 @@ fn recheck(pass: Pass, ts: Map[String, t.Ty], es: Map[String, t.EffRow],
       .ELambda(_, _) => {
         if checked.provisional || final_pt != checked.before {
           let ctx = item.ctx.copy(active = item.active, epoch = x.Cell(item.epoch), pending = .None)
-          ar.check(ctx, item.arg, final_pt, ar.simple([]))?
+          let (inf, rh) = recheck_ret_hint(names, lb_vars, keep_send, item.formal, final_pt)
+          ar.check_recheck(ctx, item.arg, final_pt, inf, rh)?
         }
         sync_blocks(item)
       },
       _ => {
-        if final_pt != checked.before || cc.param_has_eff_var(names, item.formal) {
+        if final_pt != checked.before || cc.param_has_var(names, item.formal) {
           let notes = item.ctx.notes
           cc.subst_expr_notes(notes, ft, fe, item.arg)
           match notes.types.get(a.expr_key(item.arg)) {
@@ -362,8 +2378,8 @@ fn signature(ctx: x.Ctx, site: Site, opt: Options, tps: List[t.TParam], sig_keys
   ps.for_each(p => invariant = x.union(invariant, cc.collect_inv_tparams(names, p)))
   let u = t.Unification(names, true, false, ts, .Some(none), .Some(x.empty[Unit]()), .Some(x.empty[Unit]()), .Some([]))
   let state = ar.State(u, invariant, send)
-  let pass = Pass(state, MutList[CheckedArg].new(), MutList[x.Nested].new())
-  let nested = check_args(ctx, site, opt, pass, args.snapshot(), ps, ret, vals, effs)?
+  let pass = Pass(state, MutList[CheckedArg].new(), MutList[x.Nested].new(), x.Cell(ts), x.Cell(x.empty[Unit]()), x.Cell(x.empty[t.Ty]()))
+  let (nested, any_arg_div) = check_args(ctx, site, opt, pass, args.snapshot(), ps, ret, vals, effs)?
   let (sub, es) = solve(state.subst, effs)
   cap.validate_call_bounds(x.caps(ctx), n => x.infer(ctx, n), ty => cc.contains_tparam(names, ty),
     name => x.fallback(fresh.orig_map.get(name), name), opt.init, sub, at, vals, fresh.sig_key_params)?
@@ -371,7 +2387,14 @@ fn signature(ctx: x.Ctx, site: Site, opt: Options, tps: List[t.TParam], sig_keys
     using_reqs, supplied.snapshot())?
   match ctx.call { .Some(e) => ignore(ctx.notes.arguments.insert(a.expr_key(e), ev)), .None => unit }
   recheck(pass, sub, es, nested)?
-  let eff_ctx = match opt.sync { .Some(_) => ctx.copy(sync = opt.sync), .None => ctx }
+  let base_eff_ctx = if any_arg_div {
+    ctx.copy(epoch = x.Cell(ctx.epoch.value), recovered = .None, defers = x.Cell[List[diag.Span]]([]))
+  } else { ctx }
+  let saw_eff_ctx = match opt.outer_saw {
+    .Some(_) => base_eff_ctx.copy(saw = opt.outer_saw),
+    .None => base_eff_ctx
+  }
+  let eff_ctx = match opt.sync { .Some(_) => saw_eff_ctx.copy(sync = opt.sync), .None => saw_eff_ctx }
   let solved_effs = t.subst_eff_row(es, fresh.effs)
   match opt.repeated {
     .Some((why, sp)) => check_repeated_scoped(ctx, why, sp, solved_effs, args.snapshot())?,
@@ -402,7 +2425,12 @@ pub fn build_target(ctx: x.Ctx, at: diag.Span, ty: t.Ty, has_base: Bool, cb: ast
   c.validate_build_target(ctx.cat, at, has_base, ty)?
   let s = ar.simple(["$E"])
   ar.check(ctx, cb, .PScopedFn([.PScopedMut(ty)], .TUnit, t.EffRow([.EffVar("$E")])), s)?
+  let cb_div = !cc.ends_with_lambda(cb) &&
+    ctx.notes.types.get(a.expr_key(cb)) == Option.Some(t.ParamTy.PVal(.TNever))
   let row = x.fallback(x.get(s.subst.esub).get("$E"), t.EffRow([]))
-  x.add(ctx.copy(sync = .Some(("build", at))), at, row)?
+  let eff_ctx = if cb_div {
+    ctx.copy(epoch = x.Cell(ctx.epoch.value), recovered = .None, defers = x.Cell[List[diag.Span]]([]))
+  } else { ctx.copy(sync = .Some(("build", at))) }
+  x.add(eff_ctx, at, row)?
   .Ok(ty)
 }
