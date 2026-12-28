@@ -106,71 +106,16 @@ fn is_async_scope_call(ctx: x.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
   _ => false
 }
 
-fn is_result_unit_str(ty: t.Ty) -> Bool / {} = ty == t.Ty.TResult(.TUnit, .TString)
-
-fn is_result_arm_hint_in(ctx: x.Ctx, e: ast.Expr, hints: Map[String, Bool]) -> Bool / Mut = match e.node {
-  .EVariant(_, tag, _) => tag == "Ok" || tag == "Err",
-  .EVar(n) => match hints.get(n) {
-    .Some(flag) => flag,
-    .None => match x.env_get(ctx.env, n) {
-      .Some(b) => match b.kind {
-        .Val(ty, _) => is_result_unit_str(ty),
-        .LazyVal(force, _) => match force() {
-          .Ok(ty) => is_result_unit_str(ty),
-          _ => false
-        },
-        _ => false
-      },
-      .None => false
-    }
-  },
-  .EBlock(stmts) if stmts.len > 0 => {
-    let mut s = hints
-    let mut head = ctx
-    let mut i = 0
-    while i < stmts.len {
-      match stmts[i] {
-        .SLocalFn(f) => s = x.put(s, f.fn_sig.sig_name, false),
-        _ => unit
-      }
-      i = i + 1
-    }
-    i = 0
-    while i < stmts.len - 1 {
-      match stmts[i] {
-        .SImport(imp) => head = module_import(head, imp),
-        .SLet(_, pat, ann, init, _) => match pat.pat_node {
-          .PatVar(n) if n != "_" => {
-            let is_res = match ann {
-              .Some(typ) => match resolve.lower_ty(x.lower(head), typ) {
-                .Ok(ty) => is_result_unit_str(ty),
-                .Err(_) => false
-              },
-              .None => is_result_ctor_expr(init) || is_result_arm_hint_in(head, init, s)
-            }
-            s = x.put(s, n, is_res)
-          },
-          _ => {
-            let vars = c.collect_pat_vars(pat)
-            let mut j = 0
-            while j < vars.len { s = x.put(s, vars[j].0, false); j = j + 1 }
-          }
-        },
-        _ => unit
-      }
-      i = i + 1
-    }
-    match stmts[stmts.len - 1] {
-      .SExpr(last) => is_result_arm_hint_in(head, last, s),
-      _ => false
-    }
-  },
-  .EUnsafe(inner) => is_result_arm_hint_in(ctx, inner, hints),
-  _ => false
+fn is_result_arm_hint(ctx: x.Ctx, e: ast.Expr) -> Bool / Mut {
+  if is_result_ctor_expr(e) { return true }
+  if is_await_async_scope(ctx, e) { return false }
+  let disc = x.isolated(ctx).copy(discovery = true, last = false, script_tail_wrap = .None,
+    eff = x.Cell(t.EffRow([])), defers = x.Cell[List[diag.Span]]([]))
+  match x.value(disc, e, .None) {
+    .Ok(ty) => ty == t.Ty.TResult(.TUnit, .TString),
+    .Err(_) => false
+  }
 }
-
-fn is_result_arm_hint(ctx: x.Ctx, e: ast.Expr) -> Bool / Mut =
-  is_result_arm_hint_in(ctx, e, x.empty[Bool]())
 
 fn is_result_ctor_expr(e: ast.Expr) -> Bool / {} = match e.node {
   .EVariant(_, tag, _) => tag == "Ok" || tag == "Err",
@@ -236,7 +181,7 @@ fn check_script_tail_expr(ctx: x.Ctx, e: ast.Expr, entry_ret: t.Ty,
           t.Ty.TUnit
         },
         .Some(other) => {
-          let swap_hint = is_await_async_scope(clean, yes) && (is_result_ctor_expr(other) || is_result_arm_hint(clean, other))
+          let swap_hint = is_await_async_scope(clean, yes) && is_result_arm_hint(clean, other)
           let l = if swap_hint {
             x.value(left, yes, .Some(entry_ret))?
           } else {
@@ -363,12 +308,27 @@ fn check_match_inner(ctx: x.Ctx, expected: Option[t.Ty],
   let mut guards: List[c.SuspGuard] = []
   let mut prior: List[c.Coverage] = []
   let mut any_res_arm = false
-  let mut ri = 0
-  while ri < checked.len {
-    let item_r = x.get(checked.get(ri))
-    let arm_ctx = ctx.copy(env = x.env_extend_map(ctx.env, item_r.bindings))
-    if is_result_ctor_expr(item_r.arm.arm_body) || is_result_arm_hint(arm_ctx, item_r.arm.arm_body) { any_res_arm = true }
-    ri = ri + 1
+  match tail_mode {
+    .Some(_) => {
+      let mut any_scope_arm = false
+      let mut ri = 0
+      while ri < checked.len {
+        let item_r = x.get(checked.get(ri))
+        let arm_ctx = ctx.copy(env = x.env_extend_map(ctx.env, item_r.bindings))
+        if is_await_async_scope(arm_ctx, item_r.arm.arm_body) { any_scope_arm = true }
+        ri = ri + 1
+      }
+      if any_scope_arm {
+        ri = 0
+        while ri < checked.len {
+          let item_r = x.get(checked.get(ri))
+          let arm_ctx = ctx.copy(env = x.env_extend_map(ctx.env, item_r.bindings))
+          if is_result_arm_hint(arm_ctx, item_r.arm.arm_body) { any_res_arm = true }
+          ri = ri + 1
+        }
+      }
+    },
+    .None => unit
   }
   let mut all = t.Ty.TNever
   let mut joined = t.Ty.TNever

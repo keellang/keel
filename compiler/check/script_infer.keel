@@ -210,15 +210,6 @@ fn uf_find(uf: UFState, uid: Int) -> Int / Mut {
 fn uf_get_ty(uf: UFState, uid: Int) -> Option[t.Ty] / Mut =
   match uf_ev_at(uf, uf_find(uf, uid)) { .Some((ty, _)) => .Some(ty), .None => .None }
 
-fn uf_expected_ty(uf: UFState, uid: Int) -> Option[t.Ty] / Mut {
-  let r = uf_find(uf, uid)
-  match uf_ev_at(uf, r) {
-    .Some((.TFn(s, ps, rt, ef), _)) => .Some(.TFn(if uf_pend_at(uf, r) { true } else { s }, ps, rt, ef)),
-    .Some((ty, _)) => .Some(ty),
-    .None => .None
-  }
-}
-
 fn conflict_diag(u: UnknownParam, t1: t.Ty, s1: diag.Span, t2: t.Ty, s2: diag.Span) -> diag.Diag / {} =
   diag.Diag("E_TYPE",
     "conflicting inferred types for parameter '${u.param_name}' of '${u.fn_name}': ${t.show_ty(t1)} (${s1.source}:${s1.line}:${s1.col}) vs ${t.show_ty(t2)} (${s2.source}:${s2.line}:${s2.col})",
@@ -598,6 +589,7 @@ fn is_diverging_iv(iv: InferVal) -> Bool / {} = match iv { .IVKnown(.PVal(.TNeve
 fn apply_expected_ty(uf: UFState, iv: InferVal, expected: t.Ty, at: diag.Span) -> Result[Unit, diag.Diag] / Mut {
   if !is_concrete_ty(expected) { return .Ok(unit) }
   match (iv, expected) {
+    (.IVUnknown(uid), .TFn(false, _, _, _)) => uf_add_evidence_mode(uf, uid, expected, at, true),
     (.IVUnknown(uid), ty) => uf_add_evidence(uf, uid, ty, at),
     (.IVTuple(items), .TTuple(tys)) if items.len == tys.len => {
       let mut i = 0; while i < items.len { apply_expected_ty(uf, items[i], tys[i], at)?; i = i + 1 }; .Ok(unit)
@@ -617,8 +609,35 @@ fn equate_vals(uf: UFState, v1: InferVal, sp1: diag.Span, v2: InferVal, sp2: dia
   if is_diverging_iv(v2) { return .Ok(v1) }
   match (v1, v2) {
     (.IVUnknown(u1), .IVUnknown(u2)) => { uf_union(uf, u1, u2, sp2)?; return .Ok(.IVUnknown(u1)) },
+    (.IVUnknown(u1), .IVPendingFn(ps, rt, ef)) => {
+      uf_add_evidence_mode(uf, u1, .TFn(false, ps, rt, ef), sp2, true)?
+      return .Ok(.IVUnknown(u1))
+    },
+    (.IVPendingFn(ps, rt, ef), .IVUnknown(u2)) => {
+      uf_add_evidence_mode(uf, u2, .TFn(false, ps, rt, ef), sp1, true)?
+      return .Ok(.IVUnknown(u2))
+    },
     (.IVUnknown(u1), _) => { match known_ty_of(uf, v2) { .Some(t2) if is_concrete_ty(t2) => uf_add_evidence(uf, u1, t2, sp2)?, _ => unit }; return .Ok(.IVUnknown(u1)) },
     (_, .IVUnknown(u2)) => { match known_ty_of(uf, v1) { .Some(t1) if is_concrete_ty(t1) => uf_add_evidence(uf, u2, t1, sp1)?, _ => unit }; return .Ok(.IVUnknown(u2)) },
+    (.IVPendingFn(p1, r1, e1), .IVPendingFn(p2, r2, e2)) if p1 == p2 =>
+      return match t.join_ty(r1, r2) {
+        .Some(jr) if is_concrete_ty(jr) => .Ok(.IVPendingFn(p1, jr, t.eff_union(e1, e2))),
+        _ => .Ok(.IVNone)
+      },
+    (.IVPendingFn(p1, r1, e1), .IVKnown(.PVal(.TFn(s2, p2, r2, e2)))) if p1 == p2 =>
+      return match t.join_ty(r1, r2) {
+        .Some(jr) if is_concrete_ty(jr) =>
+          if s2 { .Ok(.IVPendingFn(p1, jr, t.eff_union(e1, e2))) }
+          else { .Ok(.IVKnown(.PVal(.TFn(false, p1, jr, t.eff_union(e1, e2))))) },
+        _ => .Ok(.IVNone)
+      },
+    (.IVKnown(.PVal(.TFn(s1, p1, r1, e1))), .IVPendingFn(p2, r2, e2)) if p1 == p2 =>
+      return match t.join_ty(r1, r2) {
+        .Some(jr) if is_concrete_ty(jr) =>
+          if s1 { .Ok(.IVPendingFn(p1, jr, t.eff_union(e1, e2))) }
+          else { .Ok(.IVKnown(.PVal(.TFn(false, p1, jr, t.eff_union(e1, e2))))) },
+        _ => .Ok(.IVNone)
+      },
     (.IVTuple(xs), .IVTuple(ys)) if xs.len == ys.len => {
       let m = MutList[InferVal].new(); let mut i = 0
       while i < xs.len { m.push(equate_vals(uf, xs[i], sp1, ys[i], sp2)?); i = i + 1 }; return .Ok(.IVTuple(m.snapshot()))
@@ -771,9 +790,12 @@ fn fn_entry_as_val(idx: ScriptIndex, uf: UFState, fe: FnEntry) -> InferVal / Mut
   while i < fe.fe_slots.len {
     match fe.fe_slots[i] {
       .SlotKnown(pt) if is_concrete_param_ty(pt) => ps.push(pt),
-      .SlotUnknown(uid) => match uf_get_ty(uf, uid) {
-        .Some(ty) if is_concrete_ty(ty) => ps.push(.PVal(ty)),
-        _ => return .IVNone
+      .SlotUnknown(uid) => {
+        if uf_pend_at(uf, uf_find(uf, uid)) { return .IVNone }
+        match uf_get_ty(uf, uid) {
+          .Some(ty) if is_concrete_ty(ty) => ps.push(.PVal(ty)),
+          _ => return .IVNone
+        }
       },
       _ => return .IVNone
     }
@@ -1110,7 +1132,7 @@ fn apply_fn_entry_call(ctx: WalkCtx, fe: FnEntry, init_tsub: Map[String, t.Ty], 
     match fe.fe_slots[i] {
       .SlotKnown(pt) => ignore(infer_arg_against_param(ctx, val_args[i], pt)?),
       .SlotUnknown(target_uid) => {
-        let arg_iv = infer_expr(ctx, val_args[i], uf_expected_ty(ctx.uf, target_uid))?
+        let arg_iv = infer_expr(ctx, val_args[i], uf_get_ty(ctx.uf, target_uid))?
         match arg_iv {
           .IVUnknown(arg_uid) => uf_union(ctx.uf, target_uid, arg_uid, val_args[i].at)?,
           .IVPendingFn(ps, rt, ef) => uf_add_evidence_mode(ctx.uf, target_uid, .TFn(false, ps, rt, ef), val_args[i].at, true)?,
@@ -1702,13 +1724,19 @@ fn merge_cap(a: CapState, b: CapState) -> CapState / {} = match (a, b) {
   (.CapOk, .CapOk) => .CapOk
 }
 
+fn uid_mut_capture(cat: t.Catalog, uf: UFState, uid: Int) -> CapState / Mut {
+  let r = uf_find(uf, uid)
+  match uf_ev_at(uf, r) {
+    .Some((.TFn(false, _, _, _), _)) if uf_pend_at(uf, r) => .CapPending,
+    .Some((ty, _)) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
+    .None => .CapPending
+  }
+}
+
 fn iv_mut_capture(cat: t.Catalog, uf: UFState, iv: InferVal) -> CapState / Mut = match iv {
   .IVKnown(.PVal(ty)) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
   .IVKnown(_) => .CapNonSend,
-  .IVUnknown(uid) => match uf_get_ty(uf, uid) {
-    .Some(ty) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
-    .None => .CapPending
-  },
+  .IVUnknown(uid) => uid_mut_capture(cat, uf, uid),
   .IVTuple(xs) => {
     let mut acc = CapState.CapOk; let mut i = 0
     while i < xs.len {
@@ -1726,7 +1754,7 @@ fn iv_mut_capture(cat: t.Catalog, uf: UFState, iv: InferVal) -> CapState / Mut =
     match b { .Some(x) => iv_mut_capture(cat, uf, x), .None => .CapOk }
   ),
   .IVPendingFn(_, _, _) => .CapPending,
-  .IVNone => .CapNonSend
+  .IVNone => .CapPending
 }
 
 fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], stmts: List[ast.Stmt]) -> CapState / Mut {
@@ -1796,10 +1824,7 @@ fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], b
       .Some(.EBKnown(.PScopedMut(_))) => .CapNonSend,
       .Some(.EBKnown(.PScopedView(_))) => .CapNonSend,
       .Some(.EBKnown(.PScopedFn(_, _, _))) => .CapNonSend,
-      .Some(.EBUnknown(uid)) => match uf_get_ty(uf, uid) {
-        .Some(ty) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
-        .None => .CapPending
-      },
+      .Some(.EBUnknown(uid)) => uid_mut_capture(cat, uf, uid),
       .Some(.EBPending(iv)) => iv_mut_capture(cat, uf, iv),
       .Some(.EBShadowed) => .CapNonSend,
       _ => .CapOk
@@ -1895,7 +1920,7 @@ fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], b
 fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Expr,
                      expected: Option[t.Ty]) -> Result[InferVal, diag.Diag] / Mut {
   match expected {
-    .Some(.TFn(send, ps, ret, effs)) if ps.len == lps.len => {
+    .Some(.TFn(_, ps, ret, effs)) if ps.len == lps.len => {
       let (biv, lam_row, lam_unk) = infer_lambda_with_sig(ctx, lps, lbody, ps, .Some(ret))?
       return match known_ty_of(ctx.uf, biv) {
         .Some(rt) if is_concrete_ty(rt) => {
@@ -1903,12 +1928,10 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
           let final_effs = if !lam_unk { t.eff_union(effs, lam_row) } else { effs }
           let mut lb = empty_map[Unit]()
           lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
-          let final_send = if !send { false } else {
-            match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody) {
-              .CapOk => true,
-              .CapNonSend => false,
-              .CapPending => return if all_c { .Ok(.IVPendingFn(ps, rt, final_effs)) } else { .Ok(.IVNone) }
-            }
+          let final_send = match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody) {
+            .CapOk => true,
+            .CapNonSend => false,
+            .CapPending => return if all_c { .Ok(.IVPendingFn(ps, rt, final_effs)) } else { .Ok(.IVNone) }
           }
           if all_c { .Ok(.IVKnown(.PVal(.TFn(final_send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
         },

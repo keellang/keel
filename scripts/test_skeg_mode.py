@@ -563,6 +563,89 @@ def main() -> int:
         r_irsr = run([str(keel), str(d14c / "if_res_shadow_res.skeg")], cwd=d14c)
         check("13m-b. tail if block let Result shadowing outer Unit keeps hint (Astra R6 #13)", r_irsr.returncode == 0, f"{r_irsr.returncode} {r_irsr.stdout!r} {r_irsr.stderr!r}")
 
+        # 13n. Astra Round 7 #12/#13 regressions
+        (d14c / "send_take_go.skeg").write_text(
+            'fn go(cb) -> Int / {} = cb()\n'
+            'fn wrap(x) = go(() => { let _ = x; 42 })\n'
+            'fn take(h) = ()\n'
+            'let _ = wrap(1)\n'
+            'let _ = take(go)\n',
+            encoding="utf-8",
+        )
+        r_n1 = run([str(keel), str(d14c / "send_take_go.skeg")], cwd=d14c)
+        check("13n-1. pending Sendable does not leak via fn_entry_as_val (Astra R7 #1)", r_n1.returncode == 0, f"{r_n1.returncode} {r_n1.stdout!r} {r_n1.stderr!r}")
+
+        (d14c / "send_middle.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn middle(cb) = fwd(() => cb())\n'
+            'fn wrap(x) = middle(() => { let _ = x; 42 })\n'
+            'let _ = wrap(1)\n',
+            encoding="utf-8",
+        )
+        r_n2 = run([str(keel), str(d14c / "send_middle.skeg")], cwd=d14c)
+        check("13n-2. pending root bit checked across middle wrapper (Astra R7 #2)", r_n2.returncode == 0, f"{r_n2.returncode} {r_n2.stdout!r} {r_n2.stderr!r}")
+
+        (d14c / "send_ctx_fn.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn wrap(x) = {\n'
+            '  let p = (x, 0)\n'
+            '  let _: fn() -> Int / {} = p.0\n'
+            '  run_send(p.0)\n'
+            '}\n'
+            'let _ = wrap(() => 42)\n',
+            encoding="utf-8",
+        )
+        r_n3 = run([str(keel), str(d14c / "send_ctx_fn.skeg")], cwd=d14c)
+        check("13n-3. contextual fn annotation does not force non-Sendable (Astra R7 #3)", r_n3.returncode == 0, f"{r_n3.returncode} {r_n3.stdout!r} {r_n3.stderr!r}")
+
+        (d14c / "if_unreach_res.skeg").write_text(
+            'if true { await async.scope { _ => () } } else { let r: Result[Unit, String] = panic("x"); r }\n',
+            encoding="utf-8",
+        )
+        r_n4a = run([str(keel), str(d14c / "if_unreach_res.skeg")], cwd=d14c)
+        check("13n-4a. unreachable Result tail in if does not hint async.scope (Astra R7 #4)", r_n4a.returncode == 0, f"{r_n4a.returncode} {r_n4a.stdout!r} {r_n4a.stderr!r}")
+
+        (d14c / "match_unreach_res.skeg").write_text(
+            'match 0 { 0 => await async.scope { _ => () }, _ => { let r: Result[Unit, String] = panic("x"); r } }\n',
+            encoding="utf-8",
+        )
+        r_n4b = run([str(keel), str(d14c / "match_unreach_res.skeg")], cwd=d14c)
+        check("13n-4b. unreachable Result tail in match does not hint async.scope (Astra R7 #4)", r_n4b.returncode == 0, f"{r_n4b.returncode} {r_n4b.stdout!r} {r_n4b.stderr!r}")
+
+        (d14c / "send_if_pending.skeg").write_text(
+            'fn go(cb) = cb()\n'
+            'fn wrap(x) = x + go(if true { () => { let _ = x; 42 } } else { () => { let _ = x; 42 } })\n'
+            'let _ = wrap\n',
+            encoding="utf-8",
+        )
+        r_n5 = run([str(keel), str(d14c / "send_if_pending.skeg")], cwd=d14c)
+        check("13n-5. if merging two pending lambdas preserves ret/eff (Astra R7 #5)", r_n5.returncode == 0, f"{r_n5.returncode} {r_n5.stdout!r} {r_n5.stderr!r}")
+
+        (d14c / "send_tuple_later.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(x) = {\n'
+            '  let p = (x, later())\n'
+            '  fwd(() => { let _ = p; 42 })\n'
+            '}\n'
+            'fn later() = 0\n'
+            'let _ = wrap(1)\n',
+            encoding="utf-8",
+        )
+        r_n6 = run([str(keel), str(d14c / "send_tuple_later.skeg")], cwd=d14c)
+        check("13n-6. tuple with unresolved later() call preserves pending Sendable (Astra R7 #6)", r_n6.returncode == 0, f"{r_n6.returncode} {r_n6.stdout!r} {r_n6.stderr!r}")
+
+        (d14c / "if_call_res_hint.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'fn ok() -> Result[Unit, String] / {} = .Ok(())\n'
+            'let res = ()\n'
+            'if false { await async.scope { _ => fail() } } else { let res = ok(); res }\n',
+            encoding="utf-8",
+        )
+        r_n7 = run([str(keel), str(d14c / "if_call_res_hint.skeg")], cwd=d14c)
+        check("13n-7. unannotated let res = ok() discovered as Result hint (Astra R7 #7)", r_n7.returncode == 0, f"{r_n7.returncode} {r_n7.stdout!r} {r_n7.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()
