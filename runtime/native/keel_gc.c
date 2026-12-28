@@ -973,15 +973,14 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
     case KEEL_OBJ_ATOMIC:
         SCALAR((int64_t)(uintptr_t)((KeelObjAtomic *)obj)->shared);
         break;
-    case KEEL_OBJ_MUTEX: {
-        KeelObjMutex *o = (KeelObjMutex *)obj;
-        SCALAR((int64_t)(uintptr_t)o->shared);
-        visit_val(trace, &o->val);
+    case KEEL_OBJ_MUTEX:
+        SCALAR((int64_t)(uintptr_t)((KeelObjMutex *)obj)->shared);
         break;
-    }
     case KEEL_OBJ_GUARD: {
         KeelObjGuard *o = (KeelObjGuard *)obj;
         VISIT_OBJ(KeelObjMutex, o->mutex);
+        visit_val(trace, &o->val);
+        SCALAR(o->local_dirty);
         break;
     }
     case KEEL_OBJ_CHANNEL:
@@ -1697,6 +1696,7 @@ KeelObjHdr *keel_gc_alloc_scoped_slow(KeelRt *rt, KeelObjKind kind, size_t size)
     /* OLD: never forwarded by keel_gc_core_forward_slot. REMEMBERED: the core
      * write barrier is a no-op, so no stack address ever enters the remset. */
     obj->flags = KEEL_GC_OLD | KEEL_GC_REMEMBERED;
+    obj->reserved = rt->worker_id;
     obj->obj_size = sz;
     obj->gc_next = NULL;
     rt->stack_arena_used += sz;
