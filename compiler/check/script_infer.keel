@@ -1644,13 +1644,25 @@ fn pat_binds_set(pat: ast.Pattern, bound: Map[String, Unit]) -> Map[String, Unit
   _ => bound
 }
 
-fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], stmts: List[ast.Stmt]) -> Bool / Mut {
+enum CapState { CapOk, CapPending, CapNonSend }
+
+fn merge_cap(a: CapState, b: CapState) -> CapState / {} = match (a, b) {
+  (.CapNonSend, _) => .CapNonSend,
+  (_, .CapNonSend) => .CapNonSend,
+  (.CapPending, _) => .CapPending,
+  (_, .CapPending) => .CapPending,
+  (.CapOk, .CapOk) => .CapOk
+}
+
+fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], stmts: List[ast.Stmt]) -> CapState / Mut {
   let mut b = bound
+  let mut acc = CapState.CapOk
   let mut i = 0
   while i < stmts.len {
     match stmts[i] {
       .SLet(_, pat, _, init, _) => {
-        if expr_has_mut_capture(cat, uf, env, b, init) { return true }
+        acc = merge_cap(acc, expr_mut_capture(cat, uf, env, b, init))
+        match acc { .CapNonSend => return .CapNonSend, _ => unit }
         b = pat_binds_set(pat, b)
       },
       .SLocalFn(d) => {
@@ -1661,103 +1673,139 @@ fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBindin
           .PUsing(n, _, _) if n != "_" => lb = put_map(lb, n, unit),
           _ => unit
         })
-        if expr_has_mut_capture(cat, uf, env, lb, d.fn_body) { return true }
+        acc = merge_cap(acc, expr_mut_capture(cat, uf, env, lb, d.fn_body))
+        match acc { .CapNonSend => return .CapNonSend, _ => unit }
       },
-      .SDefer(body, _) => if expr_has_mut_capture(cat, uf, env, b, body) { return true },
+      .SDefer(body, _) => {
+        acc = merge_cap(acc, expr_mut_capture(cat, uf, env, b, body))
+        match acc { .CapNonSend => return .CapNonSend, _ => unit }
+      },
       .SUse(n, rhs, _) => {
-        if expr_has_mut_capture(cat, uf, env, b, rhs) { return true }
+        acc = merge_cap(acc, expr_mut_capture(cat, uf, env, b, rhs))
+        match acc { .CapNonSend => return .CapNonSend, _ => unit }
         if n != "_" { b = put_map(b, n, unit) }
       },
-      .SExpr(e) => if expr_has_mut_capture(cat, uf, env, b, e) { return true },
+      .SExpr(e) => {
+        acc = merge_cap(acc, expr_mut_capture(cat, uf, env, b, e))
+        match acc { .CapNonSend => return .CapNonSend, _ => unit }
+      },
       .SImport(_) => unit
     }
     i = i + 1
   }
-  false
+  acc
 }
 
-fn exprs_have_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], xs: List[ast.Expr]) -> Bool / Mut {
+fn exprs_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], xs: List[ast.Expr]) -> CapState / Mut {
+  let mut acc = CapState.CapOk
   let mut i = 0
-  while i < xs.len { if expr_has_mut_capture(cat, uf, env, bound, xs[i]) { return true }; i = i + 1 }
-  false
+  while i < xs.len {
+    acc = merge_cap(acc, expr_mut_capture(cat, uf, env, bound, xs[i]))
+    match acc { .CapNonSend => return .CapNonSend, _ => unit }
+    i = i + 1
+  }
+  acc
 }
 
-fn expr_has_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], e: ast.Expr) -> Bool / Mut = match e.node {
-  .EVar(n) => !bound.contains(n) && match env.get(n) {
-    .Some(.EBKnown(.PVal(ty))) => !cap.is_sendable(cat, empty_map[t.CapBound](), ty),
-    .Some(.EBKnown(.PScopedMut(_))) => true,
-    .Some(.EBKnown(.PScopedView(_))) => true,
-    .Some(.EBKnown(.PScopedFn(_, _, _))) => true,
-    .Some(.EBUnknown(uid)) => match uf_get_ty(uf, uid) {
-      .Some(ty) => !cap.is_sendable(cat, empty_map[t.CapBound](), ty),
-      .None => true
-    },
-    .Some(.EBShadowed) => true,
-    _ => false
+fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], e: ast.Expr) -> CapState / Mut = match e.node {
+  .EVar(n) => if bound.contains(n) { .CapOk } else {
+    match env.get(n) {
+      .Some(.EBKnown(.PVal(ty))) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
+      .Some(.EBKnown(.PScopedMut(_))) => .CapNonSend,
+      .Some(.EBKnown(.PScopedView(_))) => .CapNonSend,
+      .Some(.EBKnown(.PScopedFn(_, _, _))) => .CapNonSend,
+      .Some(.EBUnknown(uid)) => match uf_get_ty(uf, uid) {
+        .Some(ty) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
+        .None => .CapPending
+      },
+      .Some(.EBShadowed) => .CapNonSend,
+      _ => .CapOk
+    }
   },
-  .ELit(_) => false, .EContinue => false,
-  .EShow(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .ETupleProj(x, _) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EUnary(_, x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EAwait(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .ETry(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EUnsafe(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .ERecover(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .ELoop(x) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EField(x, _) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EBreak(.Some(x)) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EBreak(.None) => false,
-  .EReturn(.Some(x)) => expr_has_mut_capture(cat, uf, env, bound, x),
-  .EReturn(.None) => false,
-  .EBinary(_, l, r) => expr_has_mut_capture(cat, uf, env, bound, l) || expr_has_mut_capture(cat, uf, env, bound, r),
-  .EAssign(l, r) => expr_has_mut_capture(cat, uf, env, bound, l) || expr_has_mut_capture(cat, uf, env, bound, r),
-  .EIndex(l, r) => expr_has_mut_capture(cat, uf, env, bound, l) || expr_has_mut_capture(cat, uf, env, bound, r),
-  .EWhile(c, b) => expr_has_mut_capture(cat, uf, env, bound, c) || expr_has_mut_capture(cat, uf, env, bound, b),
-  .EIf(c, y, .Some(n)) => expr_has_mut_capture(cat, uf, env, bound, c) || expr_has_mut_capture(cat, uf, env, bound, y) || expr_has_mut_capture(cat, uf, env, bound, n),
-  .EIf(c, y, .None) => expr_has_mut_capture(cat, uf, env, bound, c) || expr_has_mut_capture(cat, uf, env, bound, y),
-  .ETuple(xs) => exprs_have_mut_capture(cat, uf, env, bound, xs),
-  .ETemplate(xs) => exprs_have_mut_capture(cat, uf, env, bound, xs),
-  .EList(xs) => exprs_have_mut_capture(cat, uf, env, bound, xs),
-  .EVariant(_, _, .Some(xs)) => exprs_have_mut_capture(cat, uf, env, bound, xs),
-  .EVariant(_, _, .None) => false,
+  .ELit(_) => .CapOk, .EContinue => .CapOk,
+  .EShow(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .ETupleProj(x, _) => expr_mut_capture(cat, uf, env, bound, x),
+  .EUnary(_, x) => expr_mut_capture(cat, uf, env, bound, x),
+  .EAwait(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .ETry(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .EUnsafe(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .ERecover(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .ELoop(x) => expr_mut_capture(cat, uf, env, bound, x),
+  .EField(x, _) => expr_mut_capture(cat, uf, env, bound, x),
+  .EBreak(.Some(x)) => expr_mut_capture(cat, uf, env, bound, x),
+  .EBreak(.None) => .CapOk,
+  .EReturn(.Some(x)) => expr_mut_capture(cat, uf, env, bound, x),
+  .EReturn(.None) => .CapOk,
+  .EBinary(_, l, r) => merge_cap(expr_mut_capture(cat, uf, env, bound, l), expr_mut_capture(cat, uf, env, bound, r)),
+  .EAssign(l, r) => merge_cap(expr_mut_capture(cat, uf, env, bound, l), expr_mut_capture(cat, uf, env, bound, r)),
+  .EIndex(l, r) => merge_cap(expr_mut_capture(cat, uf, env, bound, l), expr_mut_capture(cat, uf, env, bound, r)),
+  .EWhile(c, b) => merge_cap(expr_mut_capture(cat, uf, env, bound, c), expr_mut_capture(cat, uf, env, bound, b)),
+  .EIf(c, y, .Some(n)) => merge_cap(merge_cap(expr_mut_capture(cat, uf, env, bound, c), expr_mut_capture(cat, uf, env, bound, y)), expr_mut_capture(cat, uf, env, bound, n)),
+  .EIf(c, y, .None) => merge_cap(expr_mut_capture(cat, uf, env, bound, c), expr_mut_capture(cat, uf, env, bound, y)),
+  .ETuple(xs) => exprs_mut_capture(cat, uf, env, bound, xs),
+  .ETemplate(xs) => exprs_mut_capture(cat, uf, env, bound, xs),
+  .EList(xs) => exprs_mut_capture(cat, uf, env, bound, xs),
+  .EVariant(_, _, .Some(xs)) => exprs_mut_capture(cat, uf, env, bound, xs),
+  .EVariant(_, _, .None) => .CapOk,
   .ECall(c, _, args) => {
-    if expr_has_mut_capture(cat, uf, env, bound, c) { return true }
+    let mut acc = expr_mut_capture(cat, uf, env, bound, c)
+    match acc { .CapNonSend => return .CapNonSend, _ => unit }
     let mut i = 0
     while i < args.len {
-      match args[i] { .ArgExpr(x) if expr_has_mut_capture(cat, uf, env, bound, x) => return true, _ => unit }
+      match args[i] {
+        .ArgExpr(x) => {
+          acc = merge_cap(acc, expr_mut_capture(cat, uf, env, bound, x))
+          match acc { .CapNonSend => return .CapNonSend, _ => unit }
+        },
+        _ => unit
+      }
       i = i + 1
     }
-    false
+    acc
   },
   .ECopy(b, us) => {
-    if expr_has_mut_capture(cat, uf, env, bound, b) { return true }
+    let mut acc = expr_mut_capture(cat, uf, env, bound, b)
+    match acc { .CapNonSend => return .CapNonSend, _ => unit }
     let mut i = 0
-    while i < us.len { if expr_has_mut_capture(cat, uf, env, bound, us[i].1) { return true }; i = i + 1 }
-    false
+    while i < us.len {
+      acc = merge_cap(acc, expr_mut_capture(cat, uf, env, bound, us[i].1))
+      match acc { .CapNonSend => return .CapNonSend, _ => unit }
+      i = i + 1
+    }
+    acc
   },
   .EBlock(stmts) => stmt_list_mut_capture(cat, uf, env, bound, stmts),
   .ELambda(lps, b) => {
     let mut lb = bound
     lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
-    expr_has_mut_capture(cat, uf, env, lb, b)
+    expr_mut_capture(cat, uf, env, lb, b)
   },
   .ETrailing(t0, lps, stmts) => {
-    if expr_has_mut_capture(cat, uf, env, bound, t0) { return true }
+    let c0 = expr_mut_capture(cat, uf, env, bound, t0)
+    match c0 { .CapNonSend => return .CapNonSend, _ => unit }
     let mut lb = bound
     lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
-    stmt_list_mut_capture(cat, uf, env, lb, stmts)
+    merge_cap(c0, stmt_list_mut_capture(cat, uf, env, lb, stmts))
   },
   .EMatch(s, arms) => {
-    if expr_has_mut_capture(cat, uf, env, bound, s) { return true }
+    let mut acc = expr_mut_capture(cat, uf, env, bound, s)
+    match acc { .CapNonSend => return .CapNonSend, _ => unit }
     let mut i = 0
     while i < arms.len {
       let arm = arms[i]
       let ab = pat_binds_set(arm.arm_pat, bound)
-      match arm.arm_guard { .Some(gx) if expr_has_mut_capture(cat, uf, env, ab, gx) => return true, _ => unit }
-      if expr_has_mut_capture(cat, uf, env, ab, arm.arm_body) { return true }
+      match arm.arm_guard {
+        .Some(gx) => {
+          acc = merge_cap(acc, expr_mut_capture(cat, uf, env, ab, gx))
+          match acc { .CapNonSend => return .CapNonSend, _ => unit }
+        },
+        _ => unit
+      }
+      acc = merge_cap(acc, expr_mut_capture(cat, uf, env, ab, arm.arm_body))
+      match acc { .CapNonSend => return .CapNonSend, _ => unit }
       i = i + 1
     }
-    false
+    acc
   }
 }
 
@@ -1772,7 +1820,13 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
           let final_effs = if !lam_unk { t.eff_union(effs, lam_row) } else { effs }
           let mut lb = empty_map[Unit]()
           lps.for_each(p => { if p.0 != "_" { lb = put_map(lb, p.0, unit) } })
-          let final_send = send && !expr_has_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody)
+          let final_send = if !send { false } else {
+            match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody) {
+              .CapOk => true,
+              .CapNonSend => false,
+              .CapPending => return .Ok(.IVNone)
+            }
+          }
           if all_c { .Ok(.IVKnown(.PVal(.TFn(final_send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
         },
         _ => .Ok(.IVNone)
@@ -1785,7 +1839,11 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
   if lps.len == 0 && !lam_unk {
     match known_ty_of(ctx.uf, biv) {
       .Some(rt) if is_concrete_ty(rt) => {
-        let final_send = !expr_has_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, empty_map[Unit](), lbody)
+        let final_send = match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, empty_map[Unit](), lbody) {
+          .CapOk => true,
+          .CapNonSend => false,
+          .CapPending => return .Ok(.IVNone)
+        }
         return .Ok(.IVKnown(.PVal(.TFn(final_send, [], rt, lam_row))))
       },
       _ => unit

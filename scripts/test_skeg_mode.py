@@ -444,6 +444,53 @@ def main() -> int:
         r_stmv = run([str(keel), str(d14c / "stm_var.skeg")], cwd=d14c)
         check("13h. tail match with await async.scope + typed Result local (Astra R4 #13)", r_stmv.returncode == 0, f"{r_stmv.returncode} {r_stmv.stdout!r} {r_stmv.stderr!r}")
 
+        # 13i. Sendable capture deferred while captured param is unresolved (Astra R5 #12)
+        (d14c / "send_defer.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(x) = fwd(() => { let _ = x; 42 })\n'
+            'let _ = wrap(1)\n',
+            encoding="utf-8",
+        )
+        r_sd = run([str(keel), str(d14c / "send_defer.skeg")], cwd=d14c)
+        check("13i. Sendable capture deferred until param resolved (Astra R5 #12)", r_sd.returncode == 0, f"{r_sd.returncode} {r_sd.stdout!r} {r_sd.stderr!r}")
+
+        # 13j. Unit local/pattern shadowing outer Result must not force Result on async.scope (Astra R5 #13)
+        (d14c / "stm_shadow_blk.skeg").write_text(
+            'let res: Result[Unit, String] = .Ok(())\n'
+            'match 0 { 1 => await async.scope { _ => () }, _ => { let res = (); res } }\n',
+            encoding="utf-8",
+        )
+        r_ssb = run([str(keel), str(d14c / "stm_shadow_blk.skeg")], cwd=d14c)
+        check("13j-a. tail match block let shadowing outer Result (Astra R5 #13)", r_ssb.returncode == 0, f"{r_ssb.returncode} {r_ssb.stdout!r} {r_ssb.stderr!r}")
+
+        (d14c / "stm_shadow_pat.skeg").write_text(
+            'let res: Result[Unit, String] = .Ok(())\n'
+            'match 0 { 1 => await async.scope { _ => () }, _ => match () { res => res } }\n',
+            encoding="utf-8",
+        )
+        r_ssp = run([str(keel), str(d14c / "stm_shadow_pat.skeg")], cwd=d14c)
+        check("13j-b. tail match pattern binding shadowing outer Result (Astra R5 #13)", r_ssp.returncode == 0, f"{r_ssp.returncode} {r_ssp.stdout!r} {r_ssp.stderr!r}")
+
+        (d14c / "stm_shadow_arm.skeg").write_text(
+            'let res: Result[Unit, String] = .Ok(())\n'
+            'match (0, ()) { (1, _) => await async.scope { _ => () }, (0, res) => res, _ => () }\n',
+            encoding="utf-8",
+        )
+        r_ssa = run([str(keel), str(d14c / "stm_shadow_arm.skeg")], cwd=d14c)
+        check("13j-c. tail match outer Result shadowed directly by arm pattern (Astra R5 #13)", r_ssa.returncode == 0, f"{r_ssa.returncode} {r_ssa.stdout!r} {r_ssa.stderr!r}")
+
+        (d14c / "send_defer_bad.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(x) = fwd(() => { let _ = x; 42 })\n'
+            'let xs: MutList[Int] = MutList[Int].new()\n'
+            'let _ = wrap(xs)\n',
+            encoding="utf-8",
+        )
+        r_sdb = run([str(keel), str(d14c / "send_defer_bad.skeg")], cwd=d14c)
+        check("13i-b. Sendable deferred capture still rejects MutList (Astra R5 #12)", r_sdb.returncode != 0, f"{r_sdb.returncode} {r_sdb.stdout!r} {r_sdb.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()
