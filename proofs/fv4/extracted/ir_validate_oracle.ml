@@ -1619,6 +1619,51 @@ let require_cap schemas fns cap t =
         (Stdlib.Int.succ 0)))) (length schemas))))
     schemas fns cap t
 
+(** val ty_has_var : KeelIrAst.ir_ty -> bool **)
+
+let rec ty_has_var = function
+| KeelIrAst.TVar _ -> true
+| KeelIrAst.TOption x -> ty_has_var x
+| KeelIrAst.TResult (a, b) -> (||) (ty_has_var a) (ty_has_var b)
+| KeelIrAst.TTuple xs -> existsb ty_has_var xs
+| KeelIrAst.TList x -> ty_has_var x
+| KeelIrAst.TSet x -> ty_has_var x
+| KeelIrAst.TMap (a, b) -> (||) (ty_has_var a) (ty_has_var b)
+| KeelIrAst.TMutList x -> ty_has_var x
+| KeelIrAst.TMutSet x -> ty_has_var x
+| KeelIrAst.TMutMap (a, b) -> (||) (ty_has_var a) (ty_has_var b)
+| KeelIrAst.TAtomic x -> ty_has_var x
+| KeelIrAst.TMutex x -> ty_has_var x
+| KeelIrAst.TChannel x -> ty_has_var x
+| KeelIrAst.TTask x -> ty_has_var x
+| KeelIrAst.TNominal (_, xs) -> existsb ty_has_var xs
+| KeelIrAst.TFn (_, ps, r, _) -> (||) (existsb ty_has_var ps) (ty_has_var r)
+| KeelIrAst.TScopedMut x -> ty_has_var x
+| KeelIrAst.TScopedView (_, xs) -> existsb ty_has_var xs
+| KeelIrAst.TScopedFn (ps, r, _) ->
+  (||) (existsb ty_has_var ps) (ty_has_var r)
+| KeelIrAst.TCell x -> ty_has_var x
+| _ -> false
+
+(** val concrete_data_ty :
+    (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_ty -> bool **)
+
+let concrete_data_ty schemas t =
+  (&&) (negb (ty_has_var t))
+    (structural_cap
+      (add (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+        (Stdlib.Int.succ 0))))))))))))))))))))))))))))))))
+        (mul (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ
+          (Stdlib.Int.succ 0)))) (length schemas)))
+      schemas CapData [] t)
+
 (** val eq_keys_ok_aux :
     int -> (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list
     -> KeelIrAst.ir_ty list -> KeelIrAst.ir_ty -> (char list, unit) sum **)
@@ -15404,16 +15449,19 @@ let check_inv036_witness_graph p =
     p.KeelIrAst.p_functions
 
 (** val check_const_init :
-    KeelIrAst.ir_func list -> (char list * char list) -> (char list, unit) sum **)
+    (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
+    (char list * char list) -> (char list, unit) sum **)
 
-let check_const_init fns = function
+let check_const_init schemas fns = function
 | (_, init_fn) ->
   (match lookup_func init_fn fns with
    | Some f ->
      check_cond
        ((&&) ((=) (length f.KeelIrAst.fn_params) 0)
-         ((=) (length f.KeelIrAst.fn_effects) 0))
-       ('I'::('N'::('V'::('-'::('0'::('1'::('9'::(':'::(' '::('c'::('o'::('n'::('s'::('t'::('a'::('n'::('t'::(' '::('i'::('n'::('i'::('t'::('i'::('a'::('l'::('i'::('z'::('e'::('r'::(' '::('m'::('u'::('s'::('t'::(' '::('b'::('e'::(' '::('p'::('u'::('r'::('e'::(' '::('w'::('i'::('t'::('h'::(' '::('z'::('e'::('r'::('o'::(' '::('a'::('r'::('g'::('u'::('m'::('e'::('n'::('t'::('s'::[]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+         ((&&) ((=) (length f.KeelIrAst.fn_eff_params) 0)
+           ((&&) (func_is_pure f)
+             (concrete_data_ty schemas f.KeelIrAst.fn_ret))))
+       ('I'::('N'::('V'::('-'::('0'::('1'::('9'::(':'::(' '::('c'::('o'::('n'::('s'::('t'::('a'::('n'::('t'::(' '::('i'::('n'::('i'::('t'::('i'::('a'::('l'::('i'::('z'::('e'::('r'::(' '::('m'::('u'::('s'::('t'::(' '::('b'::('e'::(' '::('p'::('u'::('r'::('e'::(' '::('w'::('i'::('t'::('h'::(' '::('z'::('e'::('r'::('o'::(' '::('a'::('r'::('g'::('u'::('m'::('e'::('n'::('t'::('s'::(' '::('a'::('n'::('d'::(' '::('c'::('o'::('n'::('c'::('r'::('e'::('t'::('e'::(' '::('D'::('a'::('t'::('a'::(' '::('r'::('e'::('s'::('u'::('l'::('t'::[])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
    | None ->
      Inl
        ('u'::('n'::('k'::('n'::('o'::('w'::('n'::(' '::('c'::('o'::('n'::('s'::('t'::('a'::('n'::('t'::(' '::('i'::('n'::('i'::('t'::('i'::('a'::('l'::('i'::('z'::('e'::('r'::(' '::('f'::('u'::('n'::('c'::('t'::('i'::('o'::('n'::[]))))))))))))))))))))))))))))))))))))))
@@ -15508,7 +15556,8 @@ let validate_program p =
           (check_schemas p.KeelIrAst.p_schemas p.KeelIrAst.p_functions)
           (fun _ ->
           bind_res
-            (check_all (check_const_init p.KeelIrAst.p_functions)
+            (check_all
+              (check_const_init p.KeelIrAst.p_schemas p.KeelIrAst.p_functions)
               p.KeelIrAst.p_consts)
             (fun _ ->
             bind_res (check_entry p) (fun _ ->

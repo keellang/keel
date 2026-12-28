@@ -432,6 +432,24 @@ Definition require_cap (schemas : list (string * ir_schema)) (fns : list ir_func
     (cap : ir_cap) (t : ir_ty) : sum string unit :=
   require_cap_aux (S (32 + 4 * length schemas)) schemas fns cap t.
 
+Fixpoint ty_has_var (t : ir_ty) : bool :=
+  match t with
+  | TVar _ => true
+  | TOption x | TList x | TSet x | TMutList x | TMutSet x
+  | TAtomic x | TMutex x | TChannel x | TTask x | TScopedMut x | TCell x =>
+      ty_has_var x
+  | TResult a b | TMap a b | TMutMap a b => orb (ty_has_var a) (ty_has_var b)
+  | TTuple xs | TNominal _ xs | TScopedView _ xs => existsb ty_has_var xs
+  | TFn _ ps r _ | TScopedFn ps r _ => orb (existsb ty_has_var ps) (ty_has_var r)
+  | TUnit | TBool | TInt | TFloat | TRune | TString | TBytes
+  | TRange | TFailure | TNever | TU8x16 | TI32x4 | TI64x2 | TF64x2
+  | TEvidence _ => false
+  end.
+
+Definition concrete_data_ty (schemas : list (string * ir_schema)) (t : ir_ty) : bool :=
+  andb (negb (ty_has_var t))
+       (structural_cap (32 + 4 * length schemas) schemas CapData [] t).
+
 Fixpoint eq_keys_ok_aux (fuel : nat) (schemas : list (string * ir_schema))
     (fns : list ir_func) (seen : list ir_ty) (t : ir_ty) : sum string unit :=
   match fuel with

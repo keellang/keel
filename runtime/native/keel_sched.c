@@ -350,26 +350,6 @@ static void task_park_task(KeelRt *rt, KeelObjTask *task, KeelObjTask *target) {
  * Cross-Thread Mutex OS Lock & Atomic Helpers
  * ============================================================================ */
 
-static inline uint32_t par_atomic_load_u32(const uint32_t *p) {
-#if defined(__clang__) || defined(__GNUC__)
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
-#elif defined(_WIN32)
-    return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
-#else
-    return *p;
-#endif
-}
-
-static inline void par_atomic_store_u32(uint32_t *p, uint32_t v) {
-#if defined(__clang__) || defined(__GNUC__)
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
-#elif defined(_WIN32)
-    InterlockedExchange((volatile LONG *)p, (LONG)v);
-#else
-    *p = v;
-#endif
-}
-
 static void mutex_init_os_lock(KeelObjMutex *m) {
 #if defined(_WIN32)
     SRWLOCK *lk = (SRWLOCK *)malloc(sizeof(SRWLOCK));
@@ -419,7 +399,7 @@ static void mutex_unlock_rt(KeelRt *rt, KeelObjMutex *m, bool poison) {
     if (!m) return;
     m->locked = 0;
     if (poison) m->poisoned = 1;
-    par_atomic_store_u32(&m->owner_id, 0u);
+    keel_atomic_store_ptr(&m->owner_rt, 0u);
     mutex_os_release(m);
     if (rt && rt->held_mutex_count > 0) {
         rt->held_mutex_count--;
@@ -427,9 +407,9 @@ static void mutex_unlock_rt(KeelRt *rt, KeelObjMutex *m, bool poison) {
 }
 
 void keel_mutex_unlock_abandoned(KeelObjMutex *m) {
-    if (!m || par_atomic_load_u32(&m->owner_id) == 0u) return;
+    if (!m || keel_atomic_load_ptr(&m->owner_rt) == 0u) return;
     m->locked = 0;
-    par_atomic_store_u32(&m->owner_id, 0u);
+    keel_atomic_store_ptr(&m->owner_rt, 0u);
     mutex_os_release(m);
 }
 
@@ -1212,7 +1192,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         m->locked = 0;
         m->poisoned = 0;
         m->has_cached_guard = 0;
-        m->owner_id = 0;
+        m->owner_rt = 0;
         mutex_init_os_lock(m);
         keel_gc_write_barrier(rt, &m->hdr, v);
         frame->hdr.slots[dst] = keel_val_obj(&m->hdr);
@@ -1248,8 +1228,8 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
         if (!m || m->hdr.kind != KEEL_OBJ_MUTEX || !cl || cl->hdr.kind != KEEL_OBJ_CLOSURE) {
             return keel_raise_fatal_span_id(rt, "invalid verified IR: Mutex.with_lock", span_id);
         }
-        uint32_t self_id = (uint32_t)rt->worker_id + 1u;
-        if (par_atomic_load_u32(&m->owner_id) == self_id) {
+        uintptr_t self_rt = (uintptr_t)rt;
+        if (keel_atomic_load_ptr(&m->owner_rt) == self_rt) {
             return keel_raise_panic(rt, frame, "mutex already locked", span_id);
         }
         mutex_os_acquire(m);
@@ -1258,7 +1238,7 @@ int32_t keel_rt_mutex_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char *
             return keel_raise_panic(rt, frame, "mutex poisoned", span_id);
         }
         m->locked = 1;
-        par_atomic_store_u32(&m->owner_id, self_id);
+        keel_atomic_store_ptr(&m->owner_rt, self_rt);
         rt->held_mutex_count++;
 
         size_t guard_mark = rt->stack_arena_used;
@@ -1405,7 +1385,7 @@ static void channel_push_msg(KeelRt *rt, KeelObjChannel *ch, size_t val_root) {
         keel_gc_write_barrier_obj(rt, &ch->hdr, &nb->hdr);
         cap = new_cap;
     }
-    size_t tail = (ch->msg_head + ch->msg_len) & (cap - 1);
+    size_t tail = (ch->msg_head + ch->msg_len) % cap;
     KeelVal val = rt->temp_roots[val_root];
     ch->msg_buf->items[tail] = val;
     keel_gc_write_barrier(rt, &ch->msg_buf->hdr, val);
@@ -1508,7 +1488,7 @@ int32_t keel_rt_channel_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const char
                 keel_gc_write_barrier(rt, &sv->hdr, sv->items[0]);
             }
             buf->items[ch->msg_head] = keel_val_unit();
-            ch->msg_head = (ch->msg_head + 1) & (buf->cap - 1);
+            ch->msg_head = (ch->msg_head + 1) % buf->cap;
             ch->msg_len--;
             frame->hdr.slots[dst] = keel_val_obj(&sv->hdr);
             return KEEL_OK;

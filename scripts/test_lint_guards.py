@@ -458,6 +458,85 @@ class TestLintGuards(unittest.TestCase):
         self.assertEqual(len(lg.BASELINES["subprocess_no_timeout_fingerprints"]), 0)
         self.assertEqual(len(lg.BASELINES["subprocess_no_encoding_fingerprints"]), 0)
 
+    def test_lg020_concurrency_runtime_invariants(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            _write(r, "runtime/native/keel_rt_internal.h", (
+                "static inline int64_t keel_atomic_load_i64(const int64_t *p) {\n#error x\n}\n"
+                "static inline void keel_atomic_store_i64(int64_t *p, int64_t v) {\n#error x\n}\n"
+                "static inline int keel_atomic_cas_i64(int64_t *p, int64_t *e, int64_t d) {\n#error x\n}\n"
+                "static inline uintptr_t keel_atomic_load_ptr(const uintptr_t *p) {\n#error x\n}\n"
+                "static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) {\n#error x\n}\n"
+            ))
+            _write(r, "compiler/ir/ir_validate_types.keel", (
+                "pub fn concrete_data(c: Env, t: ir.IrTy) -> Bool / Mut =\n"
+                "  r.vars(t).len == 0 && structural_mode(c, .DataReq, false, t, [])\n"
+            ))
+            _write(r, "runtime/native/keel_ops.c", (
+                "void ok(KeelRt *rt) {\n"
+                "  KeelObjAtomic *a = (KeelObjAtomic *)keel_gc_alloc_old(rt, KEEL_OBJ_ATOMIC, sizeof(*a));\n"
+                "  int64_t x = keel_atomic_load_i64(&a->payload);\n"
+                "  keel_atomic_store_i64(&a->payload, x);\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_sched.c", (
+                "void s(KeelObjMutex *m, KeelRt *rt, size_t cap) {\n"
+                "  keel_atomic_store_ptr(&m->owner_rt, (uintptr_t)rt);\n"
+                "  size_t i = (1 + 2) % cap;\n"
+                "  (void)i;\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_par.c", (
+                "static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) {\n"
+                "  KeelFrame *pushed = t->top_frame;\n"
+                "  keel_mutex_unlock_abandoned(0);\n"
+                "  t->top_frame = pushed->parent;\n"
+                "  keel_frame_free_guards(sf);\n"
+                "}\n"
+            ))
+            rep_ok = lg.GuardReport()
+            lg.check_concurrency_runtime_invariants(r, rep_ok)
+            self.assertEqual(rep_ok.errors, [])
+
+            # Inject all regression classes (non-atomic fallbacks, missing r.vars, atomic/mutex/channel/par).
+            _write(r, "runtime/native/keel_rt_internal.h", (
+                "static inline int64_t keel_atomic_load_i64(const int64_t *p) { return *p; }\n"
+                "static inline void keel_atomic_store_i64(int64_t *p, int64_t v) { *p = v; }\n"
+                "static inline int keel_atomic_cas_i64(int64_t *p, int64_t *e, int64_t d) { (void)p;(void)e;(void)d;return 0; }\n"
+                "static inline uintptr_t keel_atomic_load_ptr(const uintptr_t *p) { return *p; }\n"
+                "static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) { *p = v; }\n"
+            ))
+            _write(r, "compiler/ir/ir_validate_types.keel", (
+                "pub fn concrete_data(c: Env, t: ir.IrTy) -> Bool / Mut =\n"
+                "  structural_mode(c, .DataReq, false, t, [])\n"
+            ))
+            _write(r, "runtime/native/keel_ops.c", (
+                "void bad(KeelRt *rt) {\n"
+                "  KeelObjAtomic *a = (KeelObjAtomic *)keel_gc_alloc_young(rt, KEEL_OBJ_ATOMIC, sizeof(*a));\n"
+                "  a->payload = 1;\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_sched.c", (
+                "void s(KeelObjMutex *m, KeelRt *rt, size_t cap) {\n"
+                "  m->owner_id = rt->worker_id + 1u;\n"
+                "  size_t i = (1 + 2) & (cap - 1);\n"
+                "  (void)i;\n"
+                "}\n"
+            ))
+            _write(r, "runtime/native/keel_par.c", (
+                "static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) {\n"
+                "  (void)wrt; (void)t; (void)sf;\n"
+                "}\n"
+                "static void other(KeelObjTask *t) {\n"
+                "  KeelFrame *pushed = t->top_frame;\n"
+                "  t->top_frame = pushed->parent;\n"
+                "}\n"
+            ))
+            rep_bad = lg.GuardReport()
+            lg.check_concurrency_runtime_invariants(r, rep_bad)
+            errs = _rules_with(rep_bad, "LG-020")
+            self.assertEqual(len(errs), 12)
+
     def test_live_repo_zero_errors(self):
         report = lg.run_all_guards(REPO_ROOT)
         self.assertGreater(report.checks, 200)

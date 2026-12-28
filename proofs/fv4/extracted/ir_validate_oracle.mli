@@ -442,6 +442,11 @@ val require_cap :
   (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list -> ir_cap
   -> KeelIrAst.ir_ty -> (char list, unit) sum
 
+val ty_has_var : KeelIrAst.ir_ty -> bool
+
+val concrete_data_ty :
+  (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_ty -> bool
+
 val eq_keys_ok_aux :
   int -> (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
   KeelIrAst.ir_ty list -> KeelIrAst.ir_ty -> (char list, unit) sum
@@ -1035,7 +1040,8 @@ val can_reach_fn :
 val check_inv036_witness_graph : KeelIrAst.ir_program -> bool
 
 val check_const_init :
-  KeelIrAst.ir_func list -> (char list * char list) -> (char list, unit) sum
+  (char list * KeelIrAst.ir_schema) list -> KeelIrAst.ir_func list ->
+  (char list * char list) -> (char list, unit) sum
 
 val check_entry : KeelIrAst.ir_program -> (char list, unit) sum
 
