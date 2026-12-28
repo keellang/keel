@@ -3650,15 +3650,37 @@ static int32_t fn_gamma_bad_cell(KeelRt *rt, KeelFrame *f) {
 }
 
 #if !defined(__wasi__)
+typedef struct GammaShardBarrier {
+    void *lock;
+    void *cv;
+    int arrived;
+    int total;
+} GammaShardBarrier;
+
+static void gamma_shard_barrier_wait(GammaShardBarrier *b) {
+    if (!b) return;
+    keel_os_lock_acquire(b->lock);
+    b->arrived++;
+    if (b->arrived >= b->total) {
+        keel_os_cv_broadcast(b->cv);
+    } else {
+        while (b->arrived < b->total) {
+            keel_os_cv_wait(b->cv, b->lock);
+        }
+    }
+    keel_os_lock_release(b->lock);
+}
+
 typedef struct GammaShardCtx {
     KeelExecState *exec;
     KeelRt *boot_rt;
     KeelSendBlob *shared_blob;
+    GammaShardBarrier *barrier;
     int iters;
     int shard_idx;
     int64_t sent_sum;
     uint32_t ok;
-    KeelObjHdr *const_ptr;
+    uintptr_t const_addr;
 } GammaShardCtx;
 
 static void gamma_shard_worker_run(GammaShardCtx *ctx) {
@@ -3667,6 +3689,7 @@ static void gamma_shard_worker_run(GammaShardCtx *ctx) {
     KeelRt *srt = keel_shard_rt_create(ctx->exec, ctx->boot_rt, ebuf, sizeof(ebuf));
     if (!srt) {
         fprintf(stderr, "keel_shard_rt_create failed: %s\n", ebuf);
+        gamma_shard_barrier_wait(ctx->barrier);
         ctx->ok = 0u;
         return;
     }
@@ -3680,7 +3703,9 @@ static void gamma_shard_worker_run(GammaShardCtx *ctx) {
 
     volatile uint8_t stack_anchor = 0;
     srt->sync_stack_base = (uintptr_t)&stack_anchor;
-    ctx->const_ptr = keel_val_as_obj(srt->consts[0]);
+    ctx->const_addr = (uintptr_t)keel_val_as_obj(srt->consts[0]);
+    /* Keep all shards alive together so malloc cannot reuse a freed const heap address. */
+    gamma_shard_barrier_wait(ctx->barrier);
     KeelObjTask *t = (KeelObjTask *)keel_gc_alloc_old(srt, KEEL_OBJ_TASK, sizeof(KeelObjTask));
     t->task_id = srt->next_task_id++;
     t->shared = keel_shared_task_new(srt->exec, srt, t->task_id, t);
@@ -4036,12 +4061,18 @@ static void test_gamma_phase2(void) {
         KeelSendBlob *shared_blob = keel_send_encode_val(boot_rt, keel_val_obj(&pack->hdr), true, ebuf, sizeof(ebuf));
         CHECK(shared_blob != NULL, "gamma shared pack encoded");
 
+        GammaShardBarrier sbarrier;
+        sbarrier.lock = keel_os_lock_alloc();
+        sbarrier.cv = keel_os_cv_alloc();
+        sbarrier.arrived = 0;
+        sbarrier.total = 4;
         GammaShardCtx sctxs[4];
         memset(sctxs, 0, sizeof(sctxs));
         for (int i = 0; i < 4; i++) {
             sctxs[i].exec = boot_rt->exec;
             sctxs[i].boot_rt = boot_rt;
             sctxs[i].shared_blob = shared_blob;
+            sctxs[i].barrier = &sbarrier;
             sctxs[i].iters = 200;
             sctxs[i].shard_idx = i + 1;
         }
@@ -4060,12 +4091,15 @@ static void test_gamma_phase2(void) {
         }
         for (int i = 0; i < 4; i++) pthread_join(sths[i], NULL);
 #endif
+        keel_os_cv_free(sbarrier.cv);
+        keel_os_lock_free(sbarrier.lock);
         int64_t expected_sum = 0;
         for (int i = 0; i < 4; i++) {
             CHECK(sctxs[i].ok == 1u, "gamma shard completed ok");
+            CHECK(sctxs[i].const_addr != 0u, "shard const heap non-null");
             expected_sum += sctxs[i].sent_sum;
             for (int j = i + 1; j < 4; j++) {
-                CHECK(sctxs[i].const_ptr != sctxs[j].const_ptr, "all shards have disjoint const heaps");
+                CHECK(sctxs[i].const_addr != sctxs[j].const_addr, "all shards have disjoint const heaps");
             }
         }
         CHECK(keel_atomic_load_i64(&ga->shared->payload) == 4 * 200, "gamma shared Atomic exact sum");
