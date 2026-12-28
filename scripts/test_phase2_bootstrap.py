@@ -273,5 +273,183 @@ class TestFetchCiStage2(unittest.TestCase):
             self.assertFalse(out_file.exists())
 
 
+class TestBootstrapConvergence(unittest.TestCase):
+    def _run_main(self, ir_by_stage, extra_args=(), fail_link_stage=None, fail_emit_stage=None, link_raises=None):
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out_bin = td_path / "out" / ("keel" + BOOT.EXE)
+            work_dir = td_path / "work"
+            calls = []
+
+            def fake_verify(_seeds, _target, jobs=None, archive_commit=None):
+                return b"; seed\n"
+
+            def fake_compile_rt(_clang, _rt, obj_dir, jobs=None, opt="-O1"):
+                obj_dir.mkdir(parents=True, exist_ok=True)
+                obj = obj_dir / ("rt" + BOOT.OBJ)
+                obj.write_bytes(b"obj")
+                return [obj]
+
+            def fake_link(_clang, ir, _rt, output, **_kw):
+                calls.append(("link", output.name, ir.name))
+                if fail_link_stage and output.name.startswith(fail_link_stage):
+                    raise link_raises or RuntimeError(f"link failed for {output.name}")
+                output.write_bytes(f"BIN:{output.name}:{ir.read_bytes().decode('utf-8', 'replace')}".encode())
+                return output
+
+            def fake_emit(binary, work, stage):
+                cwd_name = {2: "cwd_a", 3: "cwd b", 4: "cwd_c"}[stage]
+                cwd = work / cwd_name
+                cwd.mkdir()
+                out = cwd / f"stage{stage}.ll"
+                calls.append(("emit", stage, binary.name, cwd_name))
+                if fail_emit_stage == stage:
+                    raise RuntimeError(f"emit failed for stage{stage}")
+                data = ir_by_stage[stage]
+                if data is not None:
+                    out.write_bytes(data)
+                if not out.exists() or not out.stat().st_size:
+                    raise ValueError(f"{out} is empty")
+                return out
+
+            argv = ["bootstrap.py", "--out", str(out_bin), "--work-dir", str(work_dir), *extra_args]
+            buf = io.StringIO()
+            err = None
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(BOOT, "verify", side_effect=fake_verify), \
+                 mock.patch.object(BOOT, "check_runtime_snapshot_drift"), \
+                 mock.patch.object(BOOT, "compile_runtime_objs", side_effect=fake_compile_rt), \
+                 mock.patch.object(BOOT, "link", side_effect=fake_link), \
+                 mock.patch.object(BOOT, "emit", side_effect=fake_emit), \
+                 mock.patch("sys.stdout", new=buf):
+                try:
+                    BOOT.main()
+                except Exception as exc:
+                    err = exc
+            installed = out_bin.read_bytes() if out_bin.exists() else None
+            return err, buf.getvalue(), calls, installed
+
+    def test_fast_path_stage2_eq_stage3(self):
+        err, out, calls, installed = self._run_main({2: b"IR_A", 3: b"IR_A"})
+        self.assertIsNone(err)
+        self.assertIn("stage2.ll == stage3.ll", out)
+        self.assertNotIn("NOTICE:", out)
+        self.assertIn("Installed stage2" + BOOT.EXE + " (verified stage2.ll == stage3.ll)", out)
+        self.assertIn("stage3_link=0.00s stage4_emit=0.00s", out)
+        self.assertTrue(installed.startswith(b"BIN:stage2" + BOOT.EXE.encode()))
+        self.assertEqual([c[0] for c in calls], ["link", "emit", "link", "emit"])
+
+    def test_fast_path_with_link_stage3(self):
+        err, out, calls, installed = self._run_main({2: b"IR_A", 3: b"IR_A"}, extra_args=("--link-stage3",))
+        self.assertIsNone(err)
+        self.assertNotIn("NOTICE:", out)
+        self.assertIn("Installed stage3" + BOOT.EXE + " (verified stage2.ll == stage3.ll)", out)
+        self.assertTrue(installed.startswith(b"BIN:stage3" + BOOT.EXE.encode()))
+        self.assertEqual([c[0] for c in calls], ["link", "emit", "link", "emit", "link"])
+
+    def test_skip_stage3_labeled_unverified(self):
+        err, out, calls, installed = self._run_main({2: b"IR_A"}, extra_args=("--skip-stage3",))
+        self.assertIsNone(err)
+        self.assertIn("(unverified: --skip-stage3)", out)
+        self.assertTrue(installed.startswith(b"BIN:stage2" + BOOT.EXE.encode()))
+        self.assertEqual([c[0] for c in calls], ["link", "emit", "link"])
+
+    def test_fallback_stage3_eq_stage4_installs_stage3(self):
+        err, out, calls, installed = self._run_main({2: b"IR_SEED", 3: b"IR_NEW", 4: b"IR_NEW"})
+        self.assertIsNone(err)
+        self.assertIn("NOTICE:", out)
+        self.assertIn("stage2.ll", out)
+        self.assertIn("stage3.ll == stage4.ll", out)
+        self.assertIn("Installed stage3" + BOOT.EXE + " (verified stage3.ll == stage4.ll)", out)
+        self.assertTrue(installed.startswith(b"BIN:stage3" + BOOT.EXE.encode() + b":IR_NEW"))
+        emit_cwds = [c[3] for c in calls if c[0] == "emit"]
+        self.assertEqual(emit_cwds, ["cwd_a", "cwd b", "cwd_c"])
+        self.assertEqual([c[1] for c in calls if c[0] == "link"], ["stage1" + BOOT.EXE, "stage2" + BOOT.EXE, "stage3" + BOOT.EXE])
+
+    def test_persistent_divergence_and_alternating_ir_fail(self):
+        for ir_map in (
+            {2: b"IR_1", 3: b"IR_2", 4: b"IR_3"},
+            {2: b"IR_A", 3: b"IR_B", 4: b"IR_A"},
+        ):
+            err, _out, calls, installed = self._run_main(ir_map)
+            self.assertIsInstance(err, BOOT.ConvergenceMismatch)
+            self.assertIsNone(installed)
+            self.assertEqual(len([c for c in calls if c[0] == "link"]), 3)
+
+    def test_empty_missing_and_stage3_failures_stay_fatal(self):
+        # Empty IR raises ValueError (not ConvergenceMismatch) and must not trigger stage3 fallback.
+        with tempfile.TemporaryDirectory() as td:
+            p2 = Path(td) / "stage2.ll"
+            p3 = Path(td) / "stage3.ll"
+            p2.write_bytes(b"")
+            p3.write_bytes(b"IR")
+            with self.assertRaises(ValueError) as ctx:
+                BOOT.compare(p2, p3)
+            self.assertNotIsInstance(ctx.exception, BOOT.ConvergenceMismatch)
+        err, _out, calls, installed = self._run_main({2: b"IR_A", 3: b""})
+        self.assertIsInstance(err, ValueError)
+        self.assertIsNone(installed)
+        self.assertEqual(len([c for c in calls if c[0] == "link"]), 2)
+        err, _out, calls, installed = self._run_main({2: b"IR_A", 3: None})
+        self.assertIsInstance(err, ValueError)
+        self.assertIsNone(installed)
+        self.assertEqual(len([c for c in calls if c[0] == "link"]), 2)
+        err, _out, _calls, installed = self._run_main({2: b"IR_A", 3: b"IR_B", 4: b"IR_B"}, fail_link_stage="stage3")
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIsNone(installed)
+        err, _out, _calls, installed = self._run_main({2: b"IR_A", 3: b"IR_B", 4: b"IR_B"}, fail_emit_stage=4)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIsNone(installed)
+
+    def test_emit_uses_distinct_cwd_with_space_contrast(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            seen = []
+
+            def fake_run(cmd, cwd=None, env=None, check=None, timeout=None):
+                out_path = Path(cmd[2])
+                out_path.write_bytes(b"; ir\n")
+                seen.append((cwd.name, out_path.name))
+
+            with mock.patch.object(BOOT.subprocess, "run", side_effect=fake_run):
+                for stage in (2, 3, 4):
+                    BOOT.emit(work / "keel", work, stage)
+            self.assertEqual(seen, [("cwd_a", "stage2.ll"), ("cwd b", "stage3.ll"), ("cwd_c", "stage4.ll")])
+
+    def test_generate_seeds_remains_strict(self):
+        import types
+        from unittest import mock
+
+        gen_spec = importlib.util.spec_from_file_location("keel_gen_seeds_test", ROOT / "bootstrap/generate_seeds.py")
+        gen_mod = importlib.util.module_from_spec(gen_spec)
+        with mock.patch.object(sys, "path", [str(ROOT / "bootstrap"), *sys.path]):
+            sys.modules["bootstrap"] = BOOT
+            try:
+                gen_spec.loader.exec_module(gen_mod)
+            finally:
+                sys.modules.pop("bootstrap", None)
+
+        def fake_emit(_compiler, work, stage):
+            p = work / f"stage{stage}.ll"
+            p.write_bytes(b"; seed\n" if stage == 2 else b"; diverged\n")
+            return p
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            fake_keel = work / "keel"
+            fake_keel.write_bytes(b"bin")
+            args = types.SimpleNamespace(stage0_ocaml=None, keel=fake_keel)
+            with mock.patch.object(gen_mod.subprocess, "check_output", return_value="keelc 1.4.0\n"), \
+                 mock.patch.object(gen_mod, "emit", side_effect=fake_emit), \
+                 mock.patch.object(gen_mod, "link", return_value=work / "stage2"):
+                with self.assertRaises(BOOT.ConvergenceMismatch):
+                    gen_mod.normalized_ir(args, work)
+
+
 if __name__ == "__main__":
     unittest.main()
