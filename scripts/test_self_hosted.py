@@ -2594,6 +2594,7 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
         "}\n"
         "pub fn make_ready(v: Int) -> State / {} = .Ready(v)\n"
         "pub opaque enum SecretVoid {}\n"
+        "pub opaque record SecretDeadRec(n: Never)\n"
         "pub opaque record SecretFn(cb: fn(Int) -> Int / {})\n"
         "pub fn make_secret_fn() -> SecretFn / {} = SecretFn(x => x + 1)\n"
         "internal opaque record InternalSecret(k: Int)\n"
@@ -2716,6 +2717,11 @@ def _check_v08b_opaque_and_exports(keel, tmp, z3):
         ("record_let_destr", "fn bad(t: vault.Token) -> Int / {} { let (vault.Token(v), _) = (t, 0); v }", "E_OPAQUE"),
         ("nested_ctor_pat", "fn bad(o: Option[vault.Token]) -> Int / {} = match o { .Some(vault.Token(v)) => v, .None => 0 }", "E_OPAQUE"),
         ("empty_opaque_enum", "fn bad(v: vault.SecretVoid) -> Int / {} = match v {}", "E_EXHAUSTIVE"),
+        ("empty_opaque_dead_rec", "fn bad(r: vault.SecretDeadRec) -> Int / {} = match r {}", "E_EXHAUSTIVE"),
+        ("opaque_void_in_result", "fn bad(r: Result[Int, vault.SecretVoid]) -> Int / {} = match r { .Ok(v) => v }", "E_EXHAUSTIVE"),
+        ("opaque_dead_rec_in_result", "fn bad(r: Result[Int, vault.SecretDeadRec]) -> Int / {} = match r { .Ok(v) => v }", "E_EXHAUSTIVE"),
+        ("opaque_void_in_wrapper", "record WrapV(v: vault.SecretVoid)\nfn bad(w: WrapV) -> Int / {} = match w {}", "E_EXHAUSTIVE"),
+        ("opaque_dead_rec_in_opt", "fn bad(o: Option[vault.SecretDeadRec]) -> Int / {} = match o { .None => 0 }", "E_EXHAUSTIVE"),
         ("sibling_internal_opaque", "fn bad() -> vault.InternalSecret / {} = vault.InternalSecret(1)", "E_OPAQUE"),
         ("opaque_callable_field_method", "fn bad(s: vault.SecretFn) -> Int / {} = s.cb(1)", "E_OPAQUE"),
         ("opaque_callable_field_paren", "fn bad(s: vault.SecretFn) -> Int / {} = (s.cb)(1)", "E_OPAQUE"),

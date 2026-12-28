@@ -140,6 +140,180 @@ fn propagate(w: Work, call: v.Call) -> Result[Bool, String] / Mut {
   .Ok(changed || before != v.requirements(c, call.caller).len)
 }
 
+pub fn seed_witness_suspends(c: v.Env) -> Unit / Mut {
+  let tmp = v.create(c.p)
+  let fn_defs = MutMap[String, Map[Int, ir.IrTy]].new()
+  let fn_toks = MutMap[String, Map[Int, List[v.Token]]].new()
+  let mut fi = 0
+  while fi < c.p.functions.len {
+    let f = c.p.functions[fi]
+    let defs = MutMap[Int, ir.IrTy].new()
+    let toks = MutMap[Int, List[v.Token]].new()
+    let xfers = MutList[(Int, Int)].new()
+    let bmap = MutMap[Int, ir.Block].new()
+    let mut bi = 0
+    while bi < f.blocks.len {
+      ignore(bmap.insert(f.blocks[bi].label, f.blocks[bi]))
+      bi = bi + 1
+    }
+    fn add_edge(e: ir.Edge) -> Unit / Mut {
+      match bmap.get(e.label) {
+        .Some(dest) => {
+          let mut j = 0
+          while j < dest.params.len && j < e.args.len {
+            xfers.push((e.args[j], dest.params[j].0))
+            j = j + 1
+          }
+        },
+        .None => unit
+      }
+    }
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut j = 0
+      while j < b.params.len {
+        let (id, ty) = b.params[j]
+        ignore(defs.insert(id, ty))
+        if b.label == f.entry && r.evidence(ty) { ignore(toks.insert(id, [.Param(f.name, j)])) }
+        j = j + 1
+      }
+      j = 0
+      while j < b.code.len {
+        let ins = b.code[j]
+        ignore(defs.insert(ins.dst, ins.ty))
+        match ins.op {
+          .EvidenceMake(_) => ignore(toks.insert(ins.dst, [.Site((f.name, ins.dst))])),
+          .CallDirect(_) if r.evidence(ins.ty) => ignore(toks.insert(ins.dst, [.Call((f.name, ins.dst))])),
+          _ if r.evidence(ins.ty) => ignore(toks.insert(ins.dst, [.Unknown])),
+          _ => unit
+        }
+        j = j + 1
+      }
+      match b.term {
+        .Goto(e) => add_edge(e),
+        .Branch(_, e1, e2) => { add_edge(e1); add_edge(e2) },
+        .SwitchTag(_, cs, d) => { cs.for_each(p => add_edge(p.1)); add_edge(d) },
+        .TailSelf(xs) => add_edge(ir.Edge(f.entry, xs)),
+        .Return(_) => unit, .Unreachable => unit
+      }
+      bi = bi + 1
+    }
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut xi = 0
+      while xi < xfers.len {
+        let (src, dst) = xfers[xi]
+        match toks.get(src) {
+          .Some(st) => {
+            let prev: List[v.Token] = match toks.get(dst) { .Some(xs) => xs, .None => [] }
+            let next = cfg.union(prev, st)
+            if next != prev { ignore(toks.insert(dst, next)); changed = true }
+          },
+          .None => unit
+        }
+        xi = xi + 1
+      }
+    }
+    let def_m = Map[Int, ir.IrTy].build { m => defs.entries().for_each(p => ignore(m.insert(p.0, p.1))) }
+    let tok_m = Map[Int, List[v.Token]].build { m => toks.entries().for_each(p => ignore(m.insert(p.0, p.1))) }
+    ignore(fn_defs.insert(f.name, def_m))
+    ignore(fn_toks.insert(f.name, tok_m))
+    bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut j = 0
+      while j < b.code.len {
+        let ins = b.code[j]
+        match ins.op {
+          .EvidenceMake(owner) => {
+            let empty: List[v.Token] = []
+            let deps = ins.args.map(id => match def_m.get(id) { .Some(t) => t, .None => ir.IrTy.TUnit })
+            let origs = ins.args.map(id => match tok_m.get(id) { .Some(ts) => ts, .None => empty })
+            ignore(tmp.sites.insert((f.name, ins.dst), v.Evidence(owner, deps, origs)))
+          },
+          .CallDirect(callee) if r.evidence(ins.ty) => {
+            let empty: List[v.Token] = []
+            let srcs = ins.args.map(id => match tok_m.get(id) { .Some(ts) => ts, .None => empty })
+            ignore(tmp.results.insert((f.name, ins.dst), (callee, srcs)))
+          },
+          _ => unit
+        }
+        j = j + 1
+      }
+      match b.term {
+        .Return(rv) => match def_m.get(rv) {
+          .Some(ty) if r.evidence(ty) => {
+            let prev: List[v.Token] = match tmp.returns.get(f.name) { .Some(xs) => xs, .None => [] }
+            let cur: List[v.Token] = match tok_m.get(rv) { .Some(xs) => xs, .None => [] }
+            ignore(tmp.returns.insert(f.name, cfg.union(prev, cur)))
+          },
+          _ => unit
+        },
+        _ => unit
+      }
+      bi = bi + 1
+    }
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < c.p.functions.len {
+    let f = c.p.functions[fi]
+    let def_m = match fn_defs.get(f.name) { .Some(m) => m, .None => Map[Int, ir.IrTy].build { _ => unit } }
+    let tok_m = match fn_toks.get(f.name) { .Some(m) => m, .None => Map[Int, List[v.Token]].build { _ => unit } }
+    let mut bi = 0
+    while bi < f.blocks.len {
+      let b = f.blocks[bi]
+      let mut j = 0
+      while j < b.code.len {
+        let ins = b.code[j]
+        match ins.op {
+          .CallWitness(meth) if ins.args.len >= 1 => {
+            let raw: List[v.Token] = match tok_m.get(ins.args[0]) { .Some(ts) => ts, .None => [] }
+            match graph.expand(tmp, raw, []) {
+              .Ok(resolved) => {
+                let req_args = List[ir.IrTy].build { o =>
+                  let mut ai = 1
+                  while ai < ins.args.len {
+                    o.push(match def_m.get(ins.args[ai]) { .Some(t) => t, .None => ir.IrTy.TUnit })
+                    ai = ai + 1
+                  }
+                }
+                let mut ri = 0
+                while ri < resolved.len {
+                  match resolved[ri] {
+                    .Site(key) => match tmp.sites.get(key) {
+                      .Some(sdef) => match c.functions.get("${sdef.owner}.${meth}") {
+                        .Some(tf) => match inst.signature(tf, r.concat(sdef.deps, req_args), ins.ty) {
+                          .Ok(bd) if builtin.may_suspend(inst.subst_effs(bd.effects, inst.row(tf))) => {
+                            ignore(c.suspends.insert((f.name, ins.dst)))
+                            break
+                          },
+                          _ => unit
+                        },
+                        .None => unit
+                      },
+                      .None => unit
+                    },
+                    _ => unit
+                  }
+                  ri = ri + 1
+                }
+              },
+              .Err(_) => unit
+            }
+          },
+          _ => unit
+        }
+        j = j + 1
+      }
+      bi = bi + 1
+    }
+    fi = fi + 1
+  }
+}
+
 pub fn verify(c: v.Env) -> Result[Unit, String] / Mut {
   let w = Work(c, MutMap[String, List[Pending]].new(), MutList[(String, (String, Int), v.Request)].new())
   let mut i = 0

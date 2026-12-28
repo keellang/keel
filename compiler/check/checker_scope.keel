@@ -7,6 +7,7 @@ import module check.annotations as a
 import module check.types as t
 import module check.cap
 import module check.conformance as c
+import module check.conformance_call as cc
 import module check.checker_ctx as x
 import module check.checker_arg as ar
 import module check.resolve
@@ -70,7 +71,8 @@ pub fn function_body(ctx: x.Ctx, local: Bool, fs: t.FnSig, body: ast.Expr) -> Re
   let normal = x.value(sub, body, fs.fs_ret)?
   let result = match dest {
     .Declared(ty) => ty,
-    .Inferring(paths, prop, _) => c.finalize_inferred_return(body.at, normal, paths.value, prop.value)?,
+    .Inferring(paths, prop, dead_rets, dead_props, _, _) =>
+      c.finalize_inferred_return(body.at, normal, paths.value, prop.value, dead_rets.value, dead_props.value)?,
     .Outside => panic("missing return target")
   }
   let key = a.span_key(fs.fs_at)
@@ -105,6 +107,22 @@ fn pattern(ctx: x.Ctx, ty: t.Ty, pat: ast.Pattern, mutable: Bool) -> Result[(Map
   .Ok((env, shape))
 }
 
+pub fn iso_unreachable(ctx: x.Ctx) -> x.Ctx / {} {
+  let iso_saw: Option[x.Cell[Bool]] = match ctx.saw {
+    .None => .None, .Some(_) => .Some(x.Cell(false))
+  }
+  let iso_target: x.Target = match ctx.target {
+    .Inferring(paths, propagation, dead_rets, dead_props, hint, _) =>
+      .Inferring(paths, propagation, dead_rets, dead_props, hint, true),
+    other => other
+  }
+  let iso_breaks: Option[x.BreakAcc] = match ctx.breaks {
+    .None => .None,
+    .Some(b) => .Some(x.BreakAcc(b.live, b.dead_breaks, true))
+  }
+  x.isolated(ctx).copy(saw = iso_saw, target = iso_target, breaks = iso_breaks, defers = x.Cell[List[diag.Span]]([]))
+}
+
 record Arm(arm: ast.MatchArm, bindings: Map[String, x.Binding], shape: c.Coverage)
 pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
     scrut: ast.Expr, arms: List[ast.MatchArm]) -> Result[t.Ty, diag.Diag] / Mut {
@@ -122,10 +140,18 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
   if !c.is_uninhabited(ctx.cat, ty) && !c.covers_all(rows.snapshot()) {
     return .Err(x.error("E_EXHAUSTIVE", "non-exhaustive match on ${t.show_ty(ty)}", "match", at))
   }
+  let match_key = a.span_key(at)
+  ignore(ctx.notes.post_div_matches.remove(match_key))
   let start = ctx.epoch.value
   let mut post = start
   let mut guards: List[c.SuspGuard] = []
-  let mut prior: List[c.Coverage] = []
+  let prior_all = MutList[c.Coverage].new()
+  let prior_rows = MutList[List[c.Coverage]].new()
+  let guarded_arms = MutList[(Int, Int, Bool, Bool)].new()
+  let mut has_susp = false
+  let mut await_div_guard = false
+  let arm_entries = MutList[Int].new()
+  let arm_div = MutList[Bool].new()
   let mut all = t.Ty.TNever
   let mut joined = t.Ty.TNever
   i = 0
@@ -133,34 +159,232 @@ pub fn check_match(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span,
     let item = x.get(checked.get(i))
     let arm = item.arm
     let shape = item.shape
-    let covered = c.covered_by(prior.map(p => [p]), [shape])
-    if covered { ignore(ctx.notes.covered_arms.insert(a.span_key(arm.arm_at))) }
-    let base = if covered { x.isolated(ctx) } else { ctx }
+    let arm_key = a.span_key(arm.arm_at)
+    let arm_dead = a.node_key(arm.arm_at, 0)
+    let covered = c.covered_by(prior_rows.snapshot(), [shape])
+    if covered {
+      ignore(ctx.notes.covered_arms.insert(arm_key))
+      ignore(ctx.notes.dead_nodes.insert(arm_dead, unit))
+    } else {
+      ignore(ctx.notes.covered_arms.remove(arm_key))
+      ignore(ctx.notes.dead_nodes.remove(arm_dead))
+    }
+    ignore(ctx.notes.susp_guards.remove(arm_key))
+    ignore(ctx.notes.susp_guard_tails.remove(arm_key))
+    let base = if covered { iso_unreachable(ctx) } else { ctx }
     let entry = c.guard_entry_epoch(start, shape, guards)
+    arm_entries.push(entry)
     let sub = base.copy(env = x.env_extend_map(ctx.env, item.bindings), epoch = x.Cell(entry))
+    let mut guard_div = false
     match arm.arm_guard {
       .Some(g) => {
-        ignore(x.value(sub, g, .Some(.TBool))?)
-        if sub.epoch.value != entry && !covered {
-          guards = x.concat([c.SuspGuard(shape, sub.epoch.value, prior)], guards)
+        let saw_before = match ctx.saw { .Some(flag) => flag.value, .None => false }
+        let gt = x.value(sub, g, .Some(.TBool))?
+        if !covered {
+          guard_div = gt == t.Ty.TNever
+          let is_susp = sub.epoch.value != entry
+          if guard_div && is_susp {
+            match ctx.saw {
+              .Some(flag) if flag.value && !saw_before => await_div_guard = true,
+              _ => unit
+            }
+          }
+          let prior_len = prior_all.len
+          if is_susp && !guard_div {
+            guards = x.concat([c.SuspGuard(shape, sub.epoch.value, prior_all.snapshot())], guards)
+            if !ctx.discovery {
+              has_susp = true
+              ignore(ctx.notes.susp_guards.insert(arm_key))
+            }
+          }
+          if guard_div {
+            prior_all.push(shape)
+            prior_rows.push([shape])
+            guards = c.record_unguarded_arm(shape, guards)
+          }
+          if !ctx.discovery {
+            guarded_arms.push((i, prior_len, is_susp && !guard_div, guard_div))
+          }
         }
       },
       .None => {
-        prior = x.concat([shape], prior)
-        guards = c.record_unguarded_arm(shape, guards)
+        if !covered {
+          prior_all.push(shape)
+          prior_rows.push([shape])
+          guards = c.record_unguarded_arm(shape, guards)
+        }
       }
     }
-    let branch = sub.copy(epoch = x.Cell(sub.epoch.value))
-    let bt = x.value(branch, arm.arm_body, expected)?
+    arm_div.push(guard_div)
+    let body_key = a.expr_role_key(arm.arm_body, 1)
+    if guard_div && !covered { ignore(ctx.notes.dead_nodes.insert(body_key, unit)) }
+    else { ignore(ctx.notes.dead_nodes.remove(body_key)) }
+    let branch_base = if guard_div && !covered { iso_unreachable(sub) } else { sub }
+    let branch = branch_base.copy(epoch = x.Cell(sub.epoch.value))
+    let arm_exp: Option[t.Ty] = if (covered || guard_div) && expected == Option.Some(t.Ty.TNever) { .None } else { expected }
+    let bt = x.value(branch, arm.arm_body, arm_exp)?
     all = match t.join_ty(all, bt) {
       .Some(j) => j,
       .None => return .Err(x.error("E_TYPE", "incompatible match arm types: ${t.show_ty(all)} vs ${t.show_ty(bt)}", "arm", arm.arm_at))
     }
-    if !covered {
-      if bt != t.Ty.TNever && branch.epoch.value > post { post = branch.epoch.value }
+    if !covered && !guard_div && bt != t.Ty.TNever {
+      if branch.epoch.value > post { post = branch.epoch.value }
       joined = x.fallback(t.join_ty(joined, bt), joined)
     }
     i = i + 1
+  }
+  if await_div_guard && joined != t.Ty.TNever && post == start {
+    post = start + 1
+  }
+  if has_susp && !ctx.discovery && post == start {
+    ignore(ctx.notes.post_div_matches.insert(match_key))
+  }
+  if has_susp {
+    let all_prior = prior_all.snapshot()
+    let mut last_fresh_arm = -1
+    let mut fi = 0
+    while fi < checked.len {
+      let cand = x.get(checked.get(fi))
+      if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) && x.get(arm_entries.get(fi)) == start {
+        last_fresh_arm = fi
+      }
+      fi = fi + 1
+    }
+    let mut any_split = false
+    let mut si = 0
+    while si < guarded_arms.len {
+      let (arm_idx, prior_len, is_susp, is_div) = x.get(guarded_arms.get(si))
+      if is_susp && !is_div && arm_idx < last_fresh_arm {
+        let src = x.get(checked.get(arm_idx))
+        let gshape = src.shape
+        let mut pat_next = checked.len
+        let mut rj = arm_idx + 1
+        while rj < checked.len {
+          let cand = x.get(checked.get(rj))
+          if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) {
+            if pat_next == checked.len && !c.covered_by([[gshape]], [cand.shape]) {
+              pat_next = rj
+              break
+            }
+          }
+          rj = rj + 1
+        }
+        let in_tail = MutSet[Int].new()
+        let mut tail_prior = all_prior[0..<prior_len]
+        let mut suffix_start = checked.len
+        let tail_indices = List[Int].build { out =>
+          let mut j = arm_idx + 1
+          while j < checked.len {
+            let cand = x.get(checked.get(j))
+            if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) {
+              if j > last_fresh_arm {
+                suffix_start = j
+                break
+              }
+              match c.intersect_shape(gshape, cand.shape) {
+                .Some(common) => {
+                  if !c.covered_by(tail_prior.map(p => [p]), [common]) {
+                    ignore(in_tail.insert(j))
+                    out.push(j)
+                    let uncond = match cand.arm.arm_guard {
+                      .None => true,
+                      .Some(_) => x.get(arm_div.get(j))
+                    }
+                    if uncond {
+                      tail_prior = x.concat([cand.shape], tail_prior)
+                      if c.covered_by(tail_prior.map(p => [p]), [gshape]) { break }
+                    }
+                  }
+                },
+                .None => unit
+              }
+            }
+            j = j + 1
+          }
+        }
+        let mut skipped_fresh_scoped = false
+        rj = arm_idx + 1
+        while rj <= last_fresh_arm {
+          let cand = x.get(checked.get(rj))
+          if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) && !in_tail.contains(rj) &&
+             x.get(arm_entries.get(rj)) == start {
+            skipped_fresh_scoped = true
+            break
+          }
+          rj = rj + 1
+        }
+        if skipped_fresh_scoped {
+          any_split = true
+          ignore(ctx.notes.susp_guard_tails.insert(a.span_key(src.arm.arm_at), (tail_indices, suffix_start, pat_next, true)))
+        }
+      }
+      si = si + 1
+    }
+    if any_split {
+      si = 0
+      while si < guarded_arms.len {
+        let (arm_idx, prior_len, is_susp, is_div) = x.get(guarded_arms.get(si))
+        if !is_susp && x.get(arm_entries.get(arm_idx)) > start {
+          let src = x.get(checked.get(arm_idx))
+          let arm_key = a.span_key(src.arm.arm_at)
+          if is_div || arm_idx >= last_fresh_arm {
+            ignore(ctx.notes.susp_guards.insert(arm_key))
+          } else {
+            let gshape = src.shape
+            let mut pat_next = checked.len
+            let mut rj = arm_idx + 1
+            while rj < checked.len {
+              let cand = x.get(checked.get(rj))
+              if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) {
+                if pat_next == checked.len && !c.covered_by([[gshape]], [cand.shape]) {
+                  pat_next = rj
+                  break
+                }
+              }
+              rj = rj + 1
+            }
+            let mut tail_prior = all_prior[0..<prior_len]
+            let mut reaches_fresh_scoped = false
+            let mut suffix_start = checked.len
+            let tail_indices = List[Int].build { out =>
+              let mut j = arm_idx + 1
+              while j < checked.len {
+                let cand = x.get(checked.get(j))
+                if !ctx.notes.covered_arms.contains(a.span_key(cand.arm.arm_at)) {
+                  if j > last_fresh_arm {
+                    suffix_start = j
+                    break
+                  }
+                  match c.intersect_shape(gshape, cand.shape) {
+                    .Some(common) => {
+                      if !c.covered_by(tail_prior.map(p => [p]), [common]) {
+                        if x.get(arm_entries.get(j)) == start { reaches_fresh_scoped = true; break }
+                        out.push(j)
+                        let uncond = match cand.arm.arm_guard {
+                          .None => true,
+                          .Some(_) => x.get(arm_div.get(j))
+                        }
+                        if uncond {
+                          tail_prior = x.concat([cand.shape], tail_prior)
+                          if c.covered_by(tail_prior.map(p => [p]), [gshape]) { break }
+                        }
+                      }
+                    },
+                    .None => unit
+                  }
+                }
+                j = j + 1
+              }
+            }
+            if !reaches_fresh_scoped {
+              ignore(ctx.notes.susp_guards.insert(arm_key))
+              ignore(ctx.notes.susp_guard_tails.insert(arm_key, (tail_indices, suffix_start, pat_next, false)))
+            }
+          }
+        }
+        si = si + 1
+      }
+    }
   }
   ctx.epoch.value = post
   .Ok(joined)
@@ -213,8 +437,20 @@ class LetScope(ctx: x.Ctx, info: LetInfo, mut resolved: Option[Map[String, x.Bin
 fn check_let(scope: LetScope, dead: Bool, discovery: Bool) -> Result[t.Ty, diag.Diag] / Mut {
   let base = scope.ctx
   let ctx = if discovery {
-    base.copy(discovery = true, track = .None, last = false, eff = x.Cell(t.EffRow([])), epoch = x.Cell(base.epoch.value))
-  } else if dead { x.isolated(base) } else { base }
+    let disc_target: x.Target = match base.target {
+      .Inferring(_, _, _, _, hint, _) => ar.target(hint),
+      other => other
+    }
+    let disc_breaks: Option[x.BreakAcc] = match base.breaks {
+      .None => .None,
+      .Some(_) => .Some(x.BreakAcc(x.Cell[Option[t.Ty]](.None), x.Cell[List[(t.Ty, diag.Span)]]([]), false))
+    }
+    let disc_saw: Option[x.Cell[Bool]] = match base.saw {
+      .None => .None, .Some(_) => .Some(x.Cell(false))
+    }
+    base.copy(discovery = true, track = .None, recovered = .None, last = false, eff = x.Cell(t.EffRow([])),
+      epoch = x.Cell(base.epoch.value), target = disc_target, breaks = disc_breaks, saw = disc_saw)
+  } else if dead { iso_unreachable(base) } else { base }
   let info = scope.info
   let hint: Option[t.Ty] = match info.ann {
     .Some(typ) => {
@@ -225,8 +461,9 @@ fn check_let(scope: LetScope, dead: Bool, discovery: Bool) -> Result[t.Ty, diag.
     .None => .None
   }
   let actual = x.value(ctx, info.init, hint)?
-  let (env, shape) = pattern(ctx, x.fallback(hint, actual), info.pat, info.mutable)?
-  if !c.covers_all([[shape]]) {
+  let init_ty = x.fallback(hint, actual)
+  let (env, shape) = pattern(ctx, init_ty, info.pat, info.mutable)?
+  if !c.is_uninhabited(ctx.cat, init_ty) && !c.covers_all([[shape]]) {
     return .Err(x.error("E_EXHAUSTIVE", "let requires an irrefutable pattern", "pattern", info.pat.pat_at))
   }
   scope.resolved = .Some(env)
@@ -339,13 +576,24 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
     let last = i + 1 == steps.len
     let ty = match x.get(steps.get(i)) {
       .Expr(here, e) => {
-        let sub = if dead { x.isolated(here) } else { here }
+        let sk = a.expr_role_key(e, 2)
+        if dead { ignore(here.notes.dead_nodes.insert(sk, unit)) }
+        else { ignore(here.notes.dead_nodes.remove(sk)) }
+        let sub = if dead { iso_unreachable(here) } else { here }
         match tail {
           .Some(f) if last => { f(sub, e)?; t.Ty.TUnit },
-          _ => x.value(sub, e, if last && !dead { expected } else { .None })?
+          _ => {
+            if last && dead { c.expect_val(e.at, x.expr(sub, e, expected)?)? }
+            else { x.value(sub, e, if last { expected } else { .None })? }
+          }
         }
       },
-      .Let(binding) => check_let(binding, dead, false)?,
+      .Let(binding) => {
+        let sk = a.node_key(binding.info.at, 3)
+        if dead { ignore(binding.ctx.notes.dead_nodes.insert(sk, unit)) }
+        else { ignore(binding.ctx.notes.dead_nodes.remove(sk)) }
+        check_let(binding, dead, false)?
+      },
       .Local(here, fs, body) => {
         if !ctx.discovery {
           ignore(x.result(here, fs)?)
@@ -355,7 +603,10 @@ pub fn block(ctx: x.Ctx, stmts: List[ast.Stmt], expected: Option[t.Ty],
       },
       .Import(status) => { status?; t.Ty.TUnit },
       .Defer(here, body, at) => {
-        cleanup(if dead { x.isolated(here) } else { here }, body, at)?
+        let sk = a.node_key(at, 4)
+        if dead { ignore(here.notes.dead_nodes.insert(sk, unit)) }
+        else { ignore(here.notes.dead_nodes.remove(sk)) }
+        cleanup(if dead { iso_unreachable(here) } else { here }, body, at)?
         t.Ty.TUnit
       }
     }

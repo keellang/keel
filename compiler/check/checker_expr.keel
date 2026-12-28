@@ -16,6 +16,7 @@ import module check.checker_dispatch as dispatch
 import module check.checker_scope as scope
 
 fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
+  let mut is_dead = false
   match lhs.node {
     .EVar(name) => {
       if macros.is_free_ref(lhs.at) {
@@ -40,11 +41,14 @@ fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.T
         }
         i = i + 1
       }
-      ignore(x.value(ctx, rhs, .Some(ty))?)
-      c.check_outer_mut_epoch(ctx.scoped_bounds, ctx.epoch.value, name, b.depth, b.at, lhs.at)?
+      let rty = x.value(ctx, rhs, .Some(ty))?
+      if rty == t.Ty.TNever { is_dead = true }
+      else { c.check_outer_mut_epoch(ctx.scoped_bounds, ctx.epoch.value, name, b.depth, b.at, lhs.at)? }
     },
     .EField(recv, fld) => {
       let pt = x.expr(ctx, recv, .None)?
+      let recv_div = pt == t.ParamTy.PVal(.TNever)
+      let rhs_ctx = if recv_div { scope.iso_unreachable(ctx) } else { ctx }
       let epoch = ctx.epoch.value
       match pt {
         .PScopedMut(inner_ty) => {
@@ -55,8 +59,9 @@ fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.T
           }
           match resolve.builtin_member(ctx.cat, pt, fld) {
             .Some(.BMField(ty, true)) => {
-              ignore(x.value(ctx, rhs, .Some(ty))?)
-              c.check_pending_scoped(at, ctx.epoch.value, [(epoch, recv.at)])?
+              let rty = x.value(rhs_ctx, rhs, .Some(ty))?
+              if recv_div || rty == t.Ty.TNever { is_dead = true }
+              else { c.check_pending_scoped(at, ctx.epoch.value, [(epoch, recv.at)])? }
             },
             _ => return .Err(x.error("E_FIELD", "unknown mutable builder field '${fld}' on ${t.show_param_ty(pt)}", "field", lhs.at))
           }
@@ -64,7 +69,8 @@ fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.T
         .PVal(ty) => match x.member(ctx, ty, fld, lhs.at)? {
           .Some(.Field(ft, true, is_class)) => {
             if is_class { x.add(ctx, at, t.EffRow([.EffMut]))? }
-            ignore(x.value(ctx, rhs, .Some(ft))?)
+            let rty = x.value(rhs_ctx, rhs, .Some(ft))?
+            if recv_div || rty == t.Ty.TNever { is_dead = true }
           },
           .Some(.Field(_, false, _)) => return .Err(x.error("E_MUT", "field '${fld}' on ${t.show_ty(ty)} is immutable", "assign", lhs.at)),
           _ => return .Err(x.error("E_FIELD", "unknown field '${fld}' on ${t.show_ty(ty)}", "field", lhs.at))
@@ -74,7 +80,7 @@ fn assign(ctx: x.Ctx, at: diag.Span, lhs: ast.Expr, rhs: ast.Expr) -> Result[t.T
     },
     _ => return .Err(x.error("E_TYPE", "invalid assignment target", "assign", lhs.at))
   }
-  .Ok(.TUnit)
+  .Ok(if is_dead { t.Ty.TNever } else { t.Ty.TUnit })
 }
 
 fn propagate(ctx: x.Ctx, at: diag.Span, ty: t.Ty) -> Result[t.Ty, diag.Diag] / Mut {
@@ -83,7 +89,10 @@ fn propagate(ctx: x.Ctx, at: diag.Span, ty: t.Ty) -> Result[t.Ty, diag.Diag] / M
     _ => return .Err(x.error("E_TYPE", "'?' requires Option or Result operand, got ${t.show_ty(ty)}", "try", at))
   }
   match (ty, ctx.target) {
-    (_, .Inferring(_, prop, _)) => prop.value = x.concat([(ty, at)], prop.value),
+    (_, .Inferring(_, prop, _, dead_props, _, dead)) => {
+      if dead { dead_props.value = x.concat([(ty, at)], dead_props.value) }
+      else { prop.value = x.concat([(ty, at)], prop.value) }
+    },
     (.TOption(_), .Declared(.TOption(_))) => unit,
     (.TResult(_, err), .Declared(.TResult(_, ret_err))) => c.check_type_fits(at, err, ret_err)?,
     _ => return .Err(x.error("E_TYPE", "'?' requires enclosing function or closure returning compatible Option/Result", "try", at))
@@ -93,24 +102,29 @@ fn propagate(ctx: x.Ctx, at: diag.Span, ty: t.Ty) -> Result[t.Ty, diag.Diag] / M
 
 fn branch(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span, cond: ast.Expr,
     yes: ast.Expr, no: Option[ast.Expr]) -> Result[t.Ty, diag.Diag] / Mut {
-  ignore(x.value(ctx, cond, .Some(.TBool))?)
+  let c_div = x.value(ctx, cond, .Some(.TBool))? == t.Ty.TNever
   let start = ctx.epoch.value
-  let left = ctx.copy(epoch = x.Cell(start))
+  let base_left = if c_div { scope.iso_unreachable(ctx) } else { ctx }
+  let left = base_left.copy(epoch = x.Cell(start))
   let other = match no {
     .None => {
       let ty = x.value(left, yes, .Some(.TUnit))?
-      if ty != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
-      return .Ok(.TUnit)
+      if !c_div && ty != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
+      return .Ok(if c_div { t.Ty.TNever } else { t.Ty.TUnit })
     },
     .Some(e) => e
   }
-  let l = x.value(left, yes, expected)?
-  let right = ctx.copy(epoch = x.Cell(start))
-  let r = x.value(right, other, expected)?
-  if l != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
-  if r != t.Ty.TNever && right.epoch.value > ctx.epoch.value { ctx.epoch.value = right.epoch.value }
+  let br_exp: Option[t.Ty] = if c_div && expected == Option.Some(t.Ty.TNever) { .None } else { expected }
+  let l = x.value(left, yes, br_exp)?
+  let base_right = if c_div { scope.iso_unreachable(ctx) } else { ctx }
+  let right = base_right.copy(epoch = x.Cell(start))
+  let r = x.value(right, other, br_exp)?
+  if !c_div {
+    if l != t.Ty.TNever { ctx.epoch.value = left.epoch.value }
+    if r != t.Ty.TNever && right.epoch.value > ctx.epoch.value { ctx.epoch.value = right.epoch.value }
+  }
   match t.join_ty(l, r) {
-    .Some(ty) => .Ok(ty),
+    .Some(ty) => .Ok(if c_div { t.Ty.TNever } else { ty }),
     .None => .Err(x.error("E_TYPE", "incompatible if branch types: ${t.show_ty(l)} vs ${t.show_ty(r)}", "if", at))
   }
 }
@@ -120,28 +134,45 @@ fn branch(ctx: x.Ctx, expected: Option[t.Ty], at: diag.Span, cond: ast.Expr,
 fn check_loop(ctx: x.Ctx, cond: Option[ast.Expr], body: ast.Expr) -> Result[t.Ty, diag.Diag] / Mut {
   let before = ctx.epoch.value
   let track = x.LoopTrack(before, false, false, false)
-  let breaks = x.Cell[Option[t.Ty]](.None)
+  let breaks = x.BreakAcc(x.Cell[Option[t.Ty]](.None), x.Cell[List[(t.Ty, diag.Span)]]([]), false)
+  let mut cond_div = false
   let is_while = match cond {
-    .Some(test) => { ignore(x.value(ctx, test, .Some(.TBool))?); true }, .None => false
+    .Some(test) => { cond_div = x.value(ctx, test, .Some(.TBool))? == t.Ty.TNever; true },
+    .None => false
   }
   let start = ctx.epoch.value
-  let sub = ctx.copy(in_loop = true, breaks = if is_while { .None } else { .Some(breaks) },
+  let base_sub = if cond_div { scope.iso_unreachable(ctx) } else { ctx }
+  let sub = base_sub.copy(in_loop = true, breaks = if is_while { .None } else { .Some(breaks) },
     track = .Some(track), epoch = x.Cell(start))
   let hint: Option[t.Ty] = if is_while { .Some(.TUnit) } else { .None }
   let bt = x.value(sub, body, hint)?
-  let back = (bt != t.Ty.TNever && sub.epoch.value != before) || track.cont_susp ||
-    ((bt != t.Ty.TNever || track.continues) && start != before)
+  let bt_div = bt == t.Ty.TNever
+  let back = !cond_div && ((!bt_div && sub.epoch.value != before) || track.cont_susp ||
+    ((!bt_div || track.continues) && start != before))
   if back {
     let again = sub.copy(track = .None, epoch = x.Cell(before + 1), eff = x.Cell(t.EffRow([])), last = false,
-      breaks = if is_while { .None } else { .Some(x.Cell[Option[t.Ty]](.None)) })
+      breaks = if is_while { .None } else { .Some(x.BreakAcc(x.Cell[Option[t.Ty]](.None), x.Cell[List[(t.Ty, diag.Span)]]([]), false)) })
     match cond { .Some(test) => ignore(x.value(again, test, .Some(.TBool))?), .None => unit }
     ignore(x.value(again, body, hint)?)
   }
-  let exits = match breaks.value { .Some(_) => true, .None => is_while }
+  let exits = match breaks.live.value { .Some(_) => true, .None => is_while && !cond_div }
   if exits && (back || track.break_susp) {
     ctx.epoch.value = if sub.epoch.value > before { sub.epoch.value } else { before + 1 }
   }
-  if is_while { .Ok(.TUnit) } else { .Ok(x.fallback(breaks.value, .TNever)) }
+  if is_while { return .Ok(if cond_div { t.Ty.TNever } else { t.Ty.TUnit }) }
+  let loop_ty = x.fallback(breaks.live.value, .TNever)
+  let mut check_ty = loop_ty
+  let dbs = breaks.dead_breaks.value
+  let mut i = 0
+  while i < dbs.len {
+    let (dty, dsp) = dbs[i]
+    check_ty = match t.join_ty(check_ty, dty) {
+      .Some(j) => j,
+      .None => return .Err(x.error("E_TYPE", "conflicting break payload types: ${t.show_ty(check_ty)} vs ${t.show_ty(dty)}", "break", dsp))
+    }
+    i = i + 1
+  }
+  .Ok(loop_ty)
 }
 
 fn payload_type(ctx: x.Ctx, payload: Option[ast.Expr], hint: Option[t.Ty]) -> Result[t.Ty, diag.Diag] / Mut =
@@ -150,18 +181,27 @@ fn payload_type(ctx: x.Ctx, payload: Option[ast.Expr], hint: Option[t.Ty]) -> Re
 fn check_break(ctx: x.Ctx, at: diag.Span, payload: Option[ast.Expr]) -> Result[t.Ty, diag.Diag] / Mut {
   if !ctx.in_loop { return .Err(x.error("E_CONTROL", "'break' is only valid inside a loop", "break", at)) }
   let ty = payload_type(ctx, payload, .None)?
-  match ctx.track {
-    .Some(lt) if ctx.epoch.value != lt.entry => lt.break_susp = true, _ => unit
+  let p_div = ty == t.Ty.TNever
+  if !p_div {
+    match ctx.track {
+      .Some(lt) if ctx.epoch.value != lt.entry => lt.break_susp = true, _ => unit
+    }
   }
   match ctx.breaks {
     .None => {
-      if ty != t.Ty.TUnit { return .Err(x.error("E_TYPE", "'break' inside while loop cannot carry a value", "break", at)) }
+      if !p_div && ty != t.Ty.TUnit { return .Err(x.error("E_TYPE", "'break' inside while loop cannot carry a value", "break", at)) }
     },
-    .Some(r) => {
-      let prev = x.fallback(r.value, .TNever)
-      r.value = match t.join_ty(prev, ty) {
-        .Some(j) => .Some(j),
-        .None => return .Err(x.error("E_TYPE", "conflicting break payload types: ${t.show_ty(prev)} vs ${t.show_ty(ty)}", "break", at))
+    .Some(acc) => {
+      if p_div {
+        unit
+      } else if acc.dead {
+        acc.dead_breaks.value = x.concat([(ty, at)], acc.dead_breaks.value)
+      } else {
+        let prev = x.fallback(acc.live.value, .TNever)
+        acc.live.value = match t.join_ty(prev, ty) {
+          .Some(j) => .Some(j),
+          .None => return .Err(x.error("E_TYPE", "conflicting break payload types: ${t.show_ty(prev)} vs ${t.show_ty(ty)}", "break", at))
+        }
       }
     }
   }
@@ -175,22 +215,26 @@ fn inner(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, d
     .EVar(name) => return x.lookup(ctx, e, name),
     .ETuple(xs) => {
       let tys = MutList[t.Ty].new()
+      let mut dead = false
       let mut i = 0
       while i < xs.len {
+        let sub = if dead { scope.iso_unreachable(ctx) } else { ctx }
         let ty = match expected {
           .Some(.TTuple(ts)) if ts.len == xs.len => {
             let hint: Option[t.Ty] = match ts[i] { .TVar(_) => .None, _ => .Some(ts[i]) }
-            c.expect_val(xs[i].at, x.expr(ctx, xs[i], hint)?)?
+            x.value(sub, xs[i], hint)?
           },
-          _ => x.value(ctx, xs[i], .None)?
+          _ => x.value(sub, xs[i], .None)?
         }
+        if ty == t.Ty.TNever { dead = true }
         tys.push(ty)
         i = i + 1
       }
       t.Ty.TTuple(tys.snapshot())
     },
     .EShow(item) => {
-      let req = t.Req(t.IfaceRef("Show", []), x.value(ctx, item, .None)?)
+      let item_ty = x.value(ctx, item, .None)?
+      let req = t.Req(t.IfaceRef("Show", []), item_ty)
       let ev = x.resolve_witness(ctx, item.at, req, .None)?
       ignore(ctx.notes.arguments.insert(a.expr_key(e), [ev]))
       match ctx.current {
@@ -208,28 +252,72 @@ fn inner(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, d
     },
     .EList(xs) => {
       let hint: Option[t.Ty] = match expected {
-        .Some(.TList(ty)) if ty != t.Ty.TVar("$_") => .Some(ty), _ => .None
+        .Some(.TList(ty)) if ty != t.Ty.TVar("$_") && ty != t.Ty.TVar("$_n") => .Some(ty), _ => .None
       }
       if xs.len == 0 {
-        match hint {
+        let filled_hint: Option[t.Ty] = match expected {
+          .Some(.TList(ty)) => .Some(t.fill_never_holes(ty)),
+          _ => .None
+        }
+        match filled_hint {
           .Some(ty) if !cc.has_hint_hole(ty) => t.Ty.TList(ty),
           _ => return .Err(x.error("E_TYPE", "cannot infer element type of empty list literal; add a type annotation", "list", at))
         }
       } else {
+        let before0 = ctx.epoch.value
         let first = x.value(ctx, xs[0], hint)?
+        match (hint, ctx.pending) {
+          (.Some(h), .Some(p)) if cc.ty_has_var(p.tps, h) => match xs[0].node {
+            .ELambda(_, _) => unit,
+            _ => p.nested.push(x.Nested(xs[0], ctx.copy(pending = .None, epoch = x.Cell(before0)), h, false, false))
+          },
+          _ => unit
+        }
+        let mut elem = match (first, hint) {
+          (.TNever, .Some(h)) if !cc.has_hint_hole(h) => h,
+          _ => first
+        }
+        let mut dead = first == t.Ty.TNever
         let mut i = 1
-        while i < xs.len { ignore(x.value(ctx, xs[i], .Some(first))?); i = i + 1 }
-        t.Ty.TList(first)
+        while i < xs.len {
+          let sub = if dead { scope.iso_unreachable(ctx) } else { ctx }
+          let item_hint: Option[t.Ty] = if elem == t.Ty.TNever { hint } else { .Some(elem) }
+          let before_i = sub.epoch.value
+          let it = x.value(sub, xs[i], item_hint)?
+          match (item_hint, sub.pending) {
+            (.Some(h), .Some(p)) if cc.ty_has_var(p.tps, h) => match xs[i].node {
+              .ELambda(_, _) => unit,
+              _ => p.nested.push(x.Nested(xs[i], sub.copy(pending = .None, epoch = x.Cell(before_i)), h, false, false))
+            },
+            _ => unit
+          }
+          if elem == t.Ty.TNever && it != t.Ty.TNever { elem = it }
+          if it == t.Ty.TNever { dead = true }
+          i = i + 1
+        }
+        t.Ty.TList(elem)
       }
     },
     .EVariant(prefix, tag, args) => dispatch.variant(ctx, e, expected, at, prefix, tag, args)?,
     .EUnary(op, item) => c.check_unary(at, op, x.value(ctx, item, .None)?)?,
     .EBinary(op, left, right) => {
       let l = x.value(ctx, left, .None)?
-      let r = x.value(ctx, right, .None)?
+      let l_dead = l == t.Ty.TNever
+      let short_circuit = op == "&&" || op == "||"
+      let rhs_ctx = if l_dead {
+        scope.iso_unreachable(ctx)
+      } else if short_circuit {
+        ctx.copy(epoch = x.Cell(ctx.epoch.value))
+      } else { ctx }
+      let r = x.value(rhs_ctx, right, .None)?
+      if !l_dead && short_circuit && r != t.Ty.TNever {
+        ctx.epoch.value = rhs_ctx.epoch.value
+      }
       match ctx.current {
-        .Some(src) if !ctx.discovery && !ctx.provisional && (op == "==" || op == "!=") =>
-          cap.record_eq_key_exec(ctx.cat, ctx.graph, src, l, at),
+        .Some(src) if !ctx.discovery && !ctx.provisional && (op == "==" || op == "!=") => {
+          let eq_ty = if l == t.Ty.TNever { r } else { l }
+          if eq_ty != t.Ty.TNever { cap.record_eq_key_exec(ctx.cat, ctx.graph, src, eq_ty, at) }
+        },
         _ => unit
       }
       c.check_binary(x.caps(ctx), n => x.infer(ctx, n), at, op, l, r)?
@@ -253,15 +341,18 @@ fn inner(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, d
     .ECopy(base, updates) => {
       let ty = x.value(ctx, base, .None)?
       let checks = c.resolve_copy_fields(ctx.cat, at, ty, updates)?
+      let mut dead = false
       let mut i = 0
       while i < checks.len {
-        ignore(x.value(ctx, checks[i].1, .Some(checks[i].0))?)
+        let sub = if dead { scope.iso_unreachable(ctx) } else { ctx }
+        if x.value(sub, checks[i].1, .Some(checks[i].0))? == t.Ty.TNever { dead = true }
         i = i + 1
       }
       ty
     },
     .EIndex(base, idx) => dispatch.index(ctx, expected, at, base, idx)?,
-    .ECall(callee, type_args, args) => dispatch.check_call(ctx.copy(call = .Some(callee)), expected, at, callee, type_args, args)?,
+    .ECall(callee, type_args, args) =>
+      dispatch.check_call(ctx.copy(call = .Some(callee)), expected, at, callee, type_args, args)?,
     .ELambda(names, body) => ar.lambda(ctx, e, names, body, expected)?,
     .EBlock(stmts) => scope.block(ctx, stmts, expected, .None)?,
     .EUnsafe(body) => x.value(ctx.copy(in_unsafe = true), body, expected)?,
@@ -294,11 +385,23 @@ fn inner(ctx: x.Ctx, e: ast.Expr, expected: Option[t.Ty]) -> Result[t.ParamTy, d
     .EReturn(payload) => {
       match ctx.target {
         .Outside => return .Err(x.error("E_CONTROL", "'return' is not allowed here", "return", at)),
-        .Inferring(paths, _, hint) => {
-          let ty = payload_type(ctx, payload, hint)?
-          paths.value = c.join_return(at, paths.value, ty)?
+        .Inferring(paths, _, dead_rets, _, hint, dead) => {
+          let eff_hint: Option[t.Ty] = if dead {
+            match hint { .Some(h) => .Some(t.widen_never_to_hole(h, false)), .None => .None }
+          } else { hint }
+          let ty = payload_type(ctx, payload, eff_hint)?
+          if ty == t.Ty.TNever {
+            unit
+          } else if dead {
+            dead_rets.value = x.concat([(ty, at)], dead_rets.value)
+          } else {
+            paths.value = c.join_return(at, paths.value, ty)?
+          }
         },
-        .Declared(ret) => c.check_type_fits(at, payload_type(ctx, payload, .Some(ret))?, ret)?
+        .Declared(ret) => {
+          let ty = payload_type(ctx, payload, .Some(ret))?
+          c.check_type_fits(at, ty, ret)?
+        }
       }
       t.Ty.TNever
     },
