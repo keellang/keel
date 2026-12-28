@@ -646,6 +646,103 @@ def main() -> int:
         r_n7 = run([str(keel), str(d14c / "if_call_res_hint.skeg")], cwd=d14c)
         check("13n-7. unannotated let res = ok() discovered as Result hint (Astra R7 #7)", r_n7.returncode == 0, f"{r_n7.returncode} {r_n7.stdout!r} {r_n7.stderr!r}")
 
+        # 13o. Astra Round 8 #1..#7 + EBLocalFn regressions
+        (d14c / "r8_1_publish.skeg").write_text(
+            'fn go(cb) -> Int / {} = cb()\n'
+            'fn wrap(x) = go(() => { let _ = x; 42 })\n'
+            'fn take(h) = ()\n'
+            'let _ = go(() => 42)\n'
+            'let _ = take(go)\n'
+            'let _ = wrap(MutList[Int].new())\n',
+            encoding="utf-8",
+        )
+        r_o1 = run([str(keel), str(d14c / "r8_1_publish.skeg")], cwd=d14c)
+        check("13o-1. defer fn_entry_as_val with fn param until Phase 2 (Astra R8 #1)", r_o1.returncode == 0, f"{r_o1.returncode} {r_o1.stdout!r} {r_o1.stderr!r}")
+
+        (d14c / "r8_2_tuple_cb.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(cb) = {\n'
+            '  let _: fn() -> Int / {} = cb\n'
+            '  let p = (cb, 0)\n'
+            '  fwd(() => p.0())\n'
+            '}\n'
+            'let _ = wrap(() => 42)\n',
+            encoding="utf-8",
+        )
+        r_o2 = run([str(keel), str(d14c / "r8_2_tuple_cb.skeg")], cwd=d14c)
+        check("13o-2. pending cb inside tuple stays EBPending (Astra R8 #2)", r_o2.returncode == 0, f"{r_o2.returncode} {r_o2.stdout!r} {r_o2.stderr!r}")
+
+        (d14c / "r8_3_ctx_take.skeg").write_text(
+            'fn go(cb) -> Int / {} = { let _: fn() -> Int / {} = cb; cb() }\n'
+            'fn take(h) = ()\n'
+            'let _ = take(go)\n',
+            encoding="utf-8",
+        )
+        r_o3 = run([str(keel), str(d14c / "r8_3_ctx_take.skeg")], cwd=d14c)
+        check("13o-3. contextual-only fn finalized for take(go) in Phase 2 (Astra R8 #3)", r_o3.returncode == 0, f"{r_o3.returncode} {r_o3.stdout!r} {r_o3.stderr!r}")
+
+        (d14c / "r8_4_if_unreach.skeg").write_text(
+            'if true { await async.scope { _ => () } } else { panic("x"); .Ok(()) }\n',
+            encoding="utf-8",
+        )
+        r_o4a = run([str(keel), str(d14c / "r8_4_if_unreach.skeg")], cwd=d14c)
+        check("13o-4a. unreachable .Ok(()) in if does not hint async.scope (Astra R8 #4)", r_o4a.returncode == 0, f"{r_o4a.returncode} {r_o4a.stdout!r} {r_o4a.stderr!r}")
+
+        (d14c / "r8_4_match_unreach.skeg").write_text(
+            'match 0 { 0 => await async.scope { _ => () }, _ => { panic("x"); .Ok(()) } }\n',
+            encoding="utf-8",
+        )
+        r_o4b = run([str(keel), str(d14c / "r8_4_match_unreach.skeg")], cwd=d14c)
+        check("13o-4b. unreachable .Ok(()) in match does not hint async.scope (Astra R8 #4)", r_o4b.returncode == 0, f"{r_o4b.returncode} {r_o4b.stdout!r} {r_o4b.stderr!r}")
+
+        (d14c / "r8_5_branch_join.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn go(f) = f\n'
+            'fn wrap(x, cb) = {\n'
+            '  let _ = go(if true { cb } else { () => { let _ = x; 42 } })\n'
+            '  run_send(cb)\n'
+            '}\n'
+            'let _ = wrap(MutList[Int].new(), () => 42)\n',
+            encoding="utf-8",
+        )
+        r_o5 = run([str(keel), str(d14c / "r8_5_branch_join.skeg")], cwd=d14c)
+        check("13o-5. branch join does not weaken cb Sendable (Astra R8 #5)", r_o5.returncode == 0, f"{r_o5.returncode} {r_o5.stdout!r} {r_o5.stderr!r}")
+
+        (d14c / "r8_6_zero_later.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn f() = {\n'
+            '  let p = (0, later())\n'
+            '  fwd(() => { let _ = p; 42 })\n'
+            '}\n'
+            'fn later() = 0\n'
+            'let _ = f()\n',
+            encoding="utf-8",
+        )
+        r_o6 = run([str(keel), str(d14c / "r8_6_zero_later.skeg")], cwd=d14c)
+        check("13o-6. (0, later()) stays EBPending via has_pending_iv (Astra R8 #6)", r_o6.returncode == 0, f"{r_o6.returncode} {r_o6.stdout!r} {r_o6.stderr!r}")
+
+        (d14c / "r8_7_err_hint.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'if false { await async.scope { _ => fail() } } else { let res = .Err("x"); res }\n',
+            encoding="utf-8",
+        )
+        r_o7 = run([str(keel), str(d14c / "r8_7_err_hint.skeg")], cwd=d14c)
+        check("13o-7. let res = .Err(\"x\"); res fits Result[Unit, String] hint (Astra R8 #7)", r_o7.returncode != 0 and r_o7.stderr.strip() == "x", f"{r_o7.returncode} {r_o7.stdout!r} {r_o7.stderr!r}")
+
+        (d14c / "r8_8_local_fn_cap.skeg").write_text(
+            'fn go(cb) = cb()\n'
+            'fn f(plain: fn() -> Int / {}) = {\n'
+            '  fn h() -> Int / {} = plain()\n'
+            '  go(() => h())\n'
+            '}\n'
+            'let _ = f(() => 42)\n',
+            encoding="utf-8",
+        )
+        r_o8 = run([str(keel), str(d14c / "r8_8_local_fn_cap.skeg")], cwd=d14c)
+        check("13o-8. EBLocalFn capturing plain fn does not falsely upgrade Sendable (Astra R8 P2)", r_o8.returncode == 0, f"{r_o8.returncode} {r_o8.stdout!r} {r_o8.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()

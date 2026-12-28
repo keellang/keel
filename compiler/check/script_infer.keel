@@ -187,12 +187,30 @@ pub fn assert_no_pt_inferred(file: ast.File, resolved: Map[(String, Int, Int, In
 
 record UnknownParam(uid: Int, fn_name: String, sig_at: diag.Span, param_idx: Int, param_name: String, at: diag.Span)
 class Flag(mut value: Bool)
-record UFState(meta: List[UnknownParam], parent: MutList[Int], evidence: MutList[Option[(t.Ty, diag.Span)]], send_pending: MutList[Bool], changed: Flag)
+record UFState(meta: List[UnknownParam], parent: MutList[Int], evidence: MutList[Option[(t.Ty, diag.Span)]], send_pending: MutList[Bool], changed: Flag, finalizing: Flag)
 
 fn uf_create(unknowns: List[UnknownParam]) -> UFState / Mut {
   let parent = MutList[Int].new(); let evidence = MutList[Option[(t.Ty, diag.Span)]].new(); let send_pending = MutList[Bool].new(); let mut i = 0
   while i < unknowns.len { parent.push(i); evidence.push(.None); send_pending.push(false); i = i + 1 }
-  UFState(unknowns, parent, evidence, send_pending, Flag(false))
+  UFState(unknowns, parent, evidence, send_pending, Flag(false), Flag(false))
+}
+
+fn list_contains_fn(xs: List[t.Ty]) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len { if ty_contains_fn(xs[i]) { return true }; i = i + 1 }
+  false
+}
+
+fn ty_contains_fn(ty: t.Ty) -> Bool / {} = match ty {
+  .TFn(_, _, _, _) => true,
+  .TOption(a) => ty_contains_fn(a), .TList(a) => ty_contains_fn(a), .TSet(a) => ty_contains_fn(a),
+  .TMutList(a) => ty_contains_fn(a), .TMutSet(a) => ty_contains_fn(a), .TAtomic(a) => ty_contains_fn(a),
+  .TMutex(a) => ty_contains_fn(a), .TChannel(a) => ty_contains_fn(a), .TTask(a) => ty_contains_fn(a),
+  .TResult(a, b) => ty_contains_fn(a) || ty_contains_fn(b),
+  .TMap(a, b) => ty_contains_fn(a) || ty_contains_fn(b),
+  .TMutMap(a, b) => ty_contains_fn(a) || ty_contains_fn(b),
+  .TTuple(xs) => list_contains_fn(xs), .TNominal(_, xs) => list_contains_fn(xs),
+  _ => false
 }
 
 fn uf_parent_at(uf: UFState, idx: Int) -> Int / Mut = match uf.parent.get(idx) { .Some(p) => p, .None => idx }
@@ -559,9 +577,21 @@ enum InferVal {
 }
 
 fn has_unknown_iv(iv: InferVal) -> Bool / {} = match iv {
-  .IVUnknown(_) => true, .IVPendingFn(_, _, _) => true, .IVOption(.Some(x)) => has_unknown_iv(x), .IVList(x) => has_unknown_iv(x),
+  .IVUnknown(_) => true, .IVPendingFn(_, _, _) => true, .IVNone => true, .IVOption(.Some(x)) => has_unknown_iv(x), .IVList(x) => has_unknown_iv(x),
   .IVTuple(xs) => { let mut i = 0; while i < xs.len { if has_unknown_iv(xs[i]) { return true }; i = i + 1 }; false },
   .IVResult(a, b) => (match a { .Some(x) => has_unknown_iv(x), .None => false }) || (match b { .Some(x) => has_unknown_iv(x), .None => false }),
+  _ => false
+}
+
+fn has_pending_iv(uf: UFState, iv: InferVal) -> Bool / Mut = match iv {
+  .IVUnknown(uid) => {
+    let r = uf_find(uf, uid)
+    uf_pend_at(uf, r) || is_none(uf_ev_at(uf, r))
+  },
+  .IVPendingFn(_, _, _) => true, .IVNone => true,
+  .IVOption(.Some(x)) => has_pending_iv(uf, x), .IVList(x) => has_pending_iv(uf, x),
+  .IVTuple(xs) => { let mut i = 0; while i < xs.len { if has_pending_iv(uf, xs[i]) { return true }; i = i + 1 }; false },
+  .IVResult(a, b) => (match a { .Some(x) => has_pending_iv(uf, x), .None => false }) || (match b { .Some(x) => has_pending_iv(uf, x), .None => false }),
   _ => false
 }
 
@@ -611,14 +641,34 @@ fn equate_vals(uf: UFState, v1: InferVal, sp1: diag.Span, v2: InferVal, sp2: dia
     (.IVUnknown(u1), .IVUnknown(u2)) => { uf_union(uf, u1, u2, sp2)?; return .Ok(.IVUnknown(u1)) },
     (.IVUnknown(u1), .IVPendingFn(ps, rt, ef)) => {
       uf_add_evidence_mode(uf, u1, .TFn(false, ps, rt, ef), sp2, true)?
-      return .Ok(.IVUnknown(u1))
+      return .Ok(.IVPendingFn(ps, rt, ef))
     },
     (.IVPendingFn(ps, rt, ef), .IVUnknown(u2)) => {
       uf_add_evidence_mode(uf, u2, .TFn(false, ps, rt, ef), sp1, true)?
+      return .Ok(.IVPendingFn(ps, rt, ef))
+    },
+    (.IVUnknown(u1), _) => {
+      match known_ty_of(uf, v2) {
+        .Some(.TFn(false, ps, rt, ef)) if is_concrete_ty(.TFn(false, ps, rt, ef)) => {
+          uf_add_evidence_mode(uf, u1, .TFn(false, ps, rt, ef), sp2, true)?
+          return .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+        },
+        .Some(t2) if is_concrete_ty(t2) => uf_add_evidence(uf, u1, t2, sp2)?,
+        _ => unit
+      }
+      return .Ok(.IVUnknown(u1))
+    },
+    (_, .IVUnknown(u2)) => {
+      match known_ty_of(uf, v1) {
+        .Some(.TFn(false, ps, rt, ef)) if is_concrete_ty(.TFn(false, ps, rt, ef)) => {
+          uf_add_evidence_mode(uf, u2, .TFn(false, ps, rt, ef), sp1, true)?
+          return .Ok(.IVKnown(.PVal(.TFn(false, ps, rt, ef))))
+        },
+        .Some(t1) if is_concrete_ty(t1) => uf_add_evidence(uf, u2, t1, sp1)?,
+        _ => unit
+      }
       return .Ok(.IVUnknown(u2))
     },
-    (.IVUnknown(u1), _) => { match known_ty_of(uf, v2) { .Some(t2) if is_concrete_ty(t2) => uf_add_evidence(uf, u1, t2, sp2)?, _ => unit }; return .Ok(.IVUnknown(u1)) },
-    (_, .IVUnknown(u2)) => { match known_ty_of(uf, v1) { .Some(t1) if is_concrete_ty(t1) => uf_add_evidence(uf, u2, t1, sp1)?, _ => unit }; return .Ok(.IVUnknown(u2)) },
     (.IVPendingFn(p1, r1, e1), .IVPendingFn(p2, r2, e2)) if p1 == p2 =>
       return match t.join_ty(r1, r2) {
         .Some(jr) if is_concrete_ty(jr) => .Ok(.IVPendingFn(p1, jr, t.eff_union(e1, e2))),
@@ -793,7 +843,10 @@ fn fn_entry_as_val(idx: ScriptIndex, uf: UFState, fe: FnEntry) -> InferVal / Mut
       .SlotUnknown(uid) => {
         if uf_pend_at(uf, uf_find(uf, uid)) { return .IVNone }
         match uf_get_ty(uf, uid) {
-          .Some(ty) if is_concrete_ty(ty) => ps.push(.PVal(ty)),
+          .Some(ty) if is_concrete_ty(ty) => {
+            if !uf.finalizing.value && ty_contains_fn(ty) { return .IVNone }
+            ps.push(.PVal(ty))
+          },
           _ => return .IVNone
         }
       },
@@ -869,9 +922,13 @@ fn constrain_and_bind_pattern(ctx: WalkCtx, env: Map[String, EnvBinding], pat: a
     .PatVar(name) => if name == "_" { .Ok(env) } else {
       match val {
         .IVUnknown(uid) => .Ok(put_map(env, name, .EBUnknown(uid))),
-        _ => match known_param_ty_of(ctx.uf, val) {
-          .Some(pt) if is_concrete_param_ty(pt) => .Ok(put_map(env, name, .EBKnown(pt))),
-          _ => if has_unknown_iv(val) { .Ok(put_map(env, name, .EBPending(val))) } else { .Ok(put_map(env, name, .EBShadowed)) }
+        _ => if has_pending_iv(ctx.uf, val) {
+          .Ok(put_map(env, name, .EBPending(val)))
+        } else {
+          match known_param_ty_of(ctx.uf, val) {
+            .Some(pt) if is_concrete_param_ty(pt) => .Ok(put_map(env, name, .EBKnown(pt))),
+            _ => .Ok(put_map(env, name, .EBShadowed))
+          }
         }
       }
     },
@@ -1826,6 +1883,7 @@ fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], b
       .Some(.EBKnown(.PScopedFn(_, _, _))) => .CapNonSend,
       .Some(.EBUnknown(uid)) => uid_mut_capture(cat, uf, uid),
       .Some(.EBPending(iv)) => iv_mut_capture(cat, uf, iv),
+      .Some(.EBLocalFn(_)) => .CapPending,
       .Some(.EBShadowed) => .CapNonSend,
       _ => .CapOk
     }
@@ -2161,6 +2219,28 @@ fn infer_expr(ctx: WalkCtx, e: ast.Expr, expected: Option[t.Ty]) -> Result[Infer
 
 // ---- Fixed-Point Worklist Driver & Finalization ----
 
+fn run_infer_pass(base_ctx: WalkCtx, entry_ctx: WalkCtx, idx: ScriptIndex, uf: UFState,
+                  desugared_stmts: List[ast.Stmt]) -> Result[Unit, diag.Diag] / Mut {
+  let mut i = 0
+  while i < idx.const_inits.len {
+    let (ck, ann_ty, init_e) = idx.const_inits[i]
+    let iv = infer_expr(base_ctx, init_e, ann_ty)?
+    if !idx.const_tys.contains(ck) {
+      match known_ty_of(uf, iv) {
+        .Some(ty) if is_concrete_ty(ty) => { ignore(idx.const_tys.insert(ck, ty)); uf.changed.value = true },
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < idx.fn_bodies.len { run_fn_body(base_ctx, idx.fn_bodies[i])?; i = i + 1 }
+  i = 0
+  while i < idx.method_bodies.len { run_fn_body(base_ctx, idx.method_bodies[i])?; i = i + 1 }
+  if desugared_stmts.len > 0 { ignore(infer_block(entry_ctx, desugared_stmts, .None)?) }
+  .Ok(unit)
+}
+
 pub fn elaborate_script_params(
   mod_id: graph.ModId, lowered_file: ast.File, desugared_stmts: List[ast.Stmt],
   base_cat: t.Catalog, qual_views: Map[String, ns.ImportedView], entry_at: diag.Span
@@ -2178,23 +2258,22 @@ pub fn elaborate_script_params(
   let mut iter = 0; uf.changed.value = true
 
   while uf.changed.value && iter < max_iters {
-    uf.changed.value = false; iter = iter + 1; let mut i = 0
-    while i < idx.const_inits.len {
-      let (ck, ann_ty, init_e) = idx.const_inits[i]
-      let iv = infer_expr(base_ctx, init_e, ann_ty)?
-      if !idx.const_tys.contains(ck) {
-        match known_ty_of(uf, iv) {
-          .Some(ty) if is_concrete_ty(ty) => { ignore(idx.const_tys.insert(ck, ty)); uf.changed.value = true },
-          _ => unit
-        }
-      }
-      i = i + 1
-    }
-    i = 0
-    while i < idx.fn_bodies.len { run_fn_body(base_ctx, idx.fn_bodies[i])?; i = i + 1 }
-    i = 0
-    while i < idx.method_bodies.len { run_fn_body(base_ctx, idx.method_bodies[i])?; i = i + 1 }
-    if desugared_stmts.len > 0 { ignore(infer_block(entry_ctx, desugared_stmts, .None)?) }
+    uf.changed.value = false; iter = iter + 1
+    run_infer_pass(base_ctx, entry_ctx, idx, uf, desugared_stmts)?
+  }
+
+  let mut fi = 0
+  while fi < unknowns.len {
+    let r = uf_find(uf, unknowns[fi].uid)
+    if uf_pend_at(uf, r) { uf.send_pending.set(r, false) }
+    fi = fi + 1
+  }
+  uf.finalizing.value = true
+  uf.changed.value = true
+  let max_iters2 = iter + unknowns.len + idx.fn_bodies.len + idx.const_inits.len + 4
+  while uf.changed.value && iter < max_iters2 {
+    uf.changed.value = false; iter = iter + 1
+    run_infer_pass(base_ctx, entry_ctx, idx, uf, desugared_stmts)?
   }
 
   let resolved_mut = MutMap[(String, Int, Int, Int, Int, Int), t.ParamTy].new(); let mut i = 0
