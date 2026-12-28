@@ -1,23 +1,4 @@
-#if !defined(_WIN32) && !defined(__APPLE__)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <mswsock.h>
-#include <windows.h>
-#define KEEL_REACTOR_IOCP 1
-#endif
-
-#include "keel_rt_internal.h"
+#include "keel_reactor_internal.h"
 
 #ifdef __wasi__
 
@@ -76,203 +57,20 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
 
 #else /* !__wasi__ */
 
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-#define KEEL_REACTOR_KQUEUE 1
-#include <sys/event.h>
-#elif defined(__linux__)
-#define KEEL_REACTOR_EPOLL 1
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#else
-#define KEEL_REACTOR_POLL 1
-#include <poll.h>
-#endif
-#endif
-
-/* ============================================================================
- * Platform Socket Abstraction & Monotonic Clock
- * ============================================================================ */
-
-#ifdef _WIN32
-typedef SOCKET keel_sock_t;
-#define KEEL_INVALID_SOCK INVALID_SOCKET
-#define keel_sock_close(s) closesocket(s)
-#define keel_sock_errno() WSAGetLastError()
-#else
-typedef int keel_sock_t;
-#define KEEL_INVALID_SOCK (-1)
-#define keel_sock_close(s) close(s)
-#define keel_sock_errno() errno
-#endif
-
-#define KEEL_NET_MAX_READ_BYTES           (4u * 1024u * 1024u)
-#define KEEL_NET_MAX_WRITE_BYTES          (4u * 1024u * 1024u)
-#define KEEL_REACTOR_SLOT_PAGE_SHIFT      8u
-#define KEEL_REACTOR_SLOT_PAGE_SIZE       (1u << KEEL_REACTOR_SLOT_PAGE_SHIFT) /* 256 */
-#define KEEL_REACTOR_MAX_SLOTS            65536u
-#define KEEL_REACTOR_MAX_PAGES            257u /* covers slot indices 1..65536 */
-#define KEEL_REACTOR_MAX_GEN              0x7FFFFFFEu
-#define KEEL_REACTOR_MAX_TIMERS           65536u
-#define KEEL_REACTOR_MAX_WAITERS          65536u
-#define KEEL_REACTOR_MAX_IOCP_OPS         16384u
-#define KEEL_REACTOR_MAX_IOCP_BUF_BYTES   (64u * 1024u * 1024u)
-#define KEEL_NET_EV_READ                  1u
-#define KEEL_NET_EV_WRITE                 2u
-#define KEEL_NET_EV_REGISTERED            4u
-
-#if defined(KEEL_REACTOR_IOCP)
-#define KEEL_IOCP_WAKE_KEY ((ULONG_PTR)UINTPTR_MAX)
-#elif defined(KEEL_REACTOR_EPOLL)
-#define KEEL_EPOLL_WAKE_TAG UINT64_MAX
-#elif defined(KEEL_REACTOR_KQUEUE)
-#define KEEL_KQUEUE_WAKE_IDENT ((uintptr_t)0x4B45454Cu)
-#endif
-
-typedef enum KeelNetSlotKind {
-    KEEL_NET_FREE       = 0,
-    KEEL_NET_LISTENER   = 1,
-    KEEL_NET_STREAM     = 2,
-    KEEL_NET_CONNECTING = 3,
-    KEEL_NET_RETIRED    = 4
-} KeelNetSlotKind;
-
-typedef enum KeelNetOpKind {
-    KEEL_NET_OP_ACCEPT  = 1,
-    KEEL_NET_OP_CONNECT = 2,
-    KEEL_NET_OP_READ    = 3,
-    KEEL_NET_OP_WRITE   = 4,
-    KEEL_NET_OP_SLEEP   = 5
-} KeelNetOpKind;
-
-#if defined(KEEL_REACTOR_IOCP)
-#define KEEL_IOCP_ADDR_STRIDE ((DWORD)(sizeof(struct sockaddr_storage) + 16u))
-#define KEEL_IOCP_INLINE_BUF_BYTES 4096u
-#define KEEL_IOCP_FREELIST_MAX     256u
-
-typedef struct KeelIocpOp {
-    OVERLAPPED ov;                 /* MUST be offset 0 for OVERLAPPED_ENTRY cast */
-    struct KeelIocpOp *all_prev;
-    struct KeelIocpOp *all_next;
-    struct KeelIocpOp *slot_prev;
-    struct KeelIocpOp *slot_next;
-    KeelReactor *reactor;
-    KeelRt *owner_rt;              /* Immutable creator runtime (M1 scoped IOCP reset) */
-    uint64_t owner_call_gen;       /* Immutable creator call_gen */
-    uint32_t slot_idx;
-    uint32_t slot_gen;
-    KeelNetOpKind op_kind;
-    bool in_flight;
-    bool completed;
-    bool orphaned;
-    bool has_peer_addr;
-    bool buf_is_inline;
-    KeelWaitToken *token;
-    WSABUF wsabuf;
-    uint8_t *buf;                  /* inline_buf or C-heap buffer (never GC nursery) */
-    size_t buf_cap;                /* Heap bytes accounted against reactor->inflight_buf_bytes */
-    DWORD flags;                   /* WSARecv flags storage while in_flight */
-    DWORD transferred;
-    DWORD win_err;
-    keel_sock_t accept_sock;
-    struct sockaddr_storage peer_addr;
-    uint8_t inline_buf[KEEL_IOCP_INLINE_BUF_BYTES];
-} KeelIocpOp;
-
-_Static_assert(offsetof(KeelIocpOp, ov) == 0, "KeelIocpOp.ov must be at offset 0");
-#endif
-
-typedef struct KeelNetSlot {
-    keel_sock_t fd;
-    uint32_t gen;
-    uint8_t kind;
-    uint8_t armed_mask;
-    uint8_t pad_slot[2];
-    KeelRt *owner_rt;              /* Creator runtime (for scoped reset of KEEL_NET_CONNECTING) */
-    uint64_t owner_call_gen;       /* Creator call_gen */
-#if defined(KEEL_REACTOR_IOCP)
-    int family;
-    bool iocp_bound;
-    bool skip_iocp_on_success;
-    KeelIocpOp *ops_head;
-    KeelIocpOp *ops_tail;
-#endif
-    KeelWaitNode *read_head;
-    KeelWaitNode *read_tail;
-    KeelWaitNode *write_head;
-    KeelWaitNode *write_tail;
-} KeelNetSlot;
-
-struct KeelReactor {
-    KeelExecState *exec;
-    void *lock;                    /* Level 3 lock (keel_os_lock_*): protects all mutable reactor state */
-#if defined(KEEL_REACTOR_KQUEUE)
-    int backend_fd;
-    uint32_t wake_armed;
-#elif defined(KEEL_REACTOR_EPOLL)
-    int backend_fd;
-    int wake_fd;                   /* eventfd wake bell */
-#elif defined(KEEL_REACTOR_IOCP)
-    bool wsa_started;
-    HANDLE iocp;
-    LARGE_INTEGER counter_freq;
-    LPFN_ACCEPTEX fn_acceptex[2];
-    LPFN_CONNECTEX fn_connectex[2];
-    LPFN_GETACCEPTEXSOCKADDRS fn_getacceptaddrs[2];
-    KeelIocpOp *all_ops_head;
-    KeelIocpOp *all_ops_tail;
-    KeelIocpOp *free_ops_head;
-    size_t free_ops_count;
-    size_t inflight_count;
-    size_t total_ops_count;
-    size_t inflight_buf_bytes;
-#else
-    int wake_pipe[2];
-    uint32_t poll_cursor;          /* Rotating cursor for H4 stack-buffer poll fallback */
-#endif
-    /* Fixed-address paged slot table (never realloc-invalidated; protected by lock). */
-    KeelNetSlot *slot_pages[KEEL_REACTOR_MAX_PAGES];
-    uint32_t page_count;           /* Allocated page count (indices < page_count * 256) */
-    size_t active_slots;
-
-    KeelWaitToken **timers;
-    size_t timer_len;
-    size_t timer_cap;
-    uint64_t next_timer_seq;
-
-    size_t active_waiters;
-};
-
-/* Helper list for waking detached tokens strictly AFTER unlocking r->lock. */
-typedef struct ReactorWakeBatch {
-    KeelWaitToken *inline_buf[32];
-    KeelWaitToken **items;
-    size_t len;
-    size_t cap;
-} ReactorWakeBatch;
-
-static void wake_batch_init(ReactorWakeBatch *b) {
+void keel_rx_wake_batch_init(ReactorWakeBatch *b) {
     b->items = b->inline_buf;
     b->len = 0u;
     b->cap = 32u;
 }
 
-static void wake_batch_fini(ReactorWakeBatch *b) {
+void keel_rx_wake_batch_fini(ReactorWakeBatch *b) {
     if (b->items && b->items != b->inline_buf) free(b->items);
     b->items = NULL;
     b->len = 0u;
     b->cap = 0u;
 }
 
-static void wake_batch_push(ReactorWakeBatch *b, KeelWaitToken *tok) {
+void keel_rx_wake_batch_push(ReactorWakeBatch *b, KeelWaitToken *tok) {
     if (!tok) return;
     if (b->len == b->cap) {
         size_t nc = b->cap * 2u;
@@ -292,14 +90,14 @@ static void wake_batch_push(ReactorWakeBatch *b, KeelWaitToken *tok) {
     b->items[b->len++] = tok;
 }
 
-static void wake_batch_dispatch_unlocked(KeelExecState *exec, ReactorWakeBatch *b) {
+void keel_rx_wake_batch_dispatch_unlocked(KeelExecState *exec, ReactorWakeBatch *b) {
     for (size_t i = 0; i < b->len; i++) {
         keel_sched_q_reactor_wake_token(exec, b->items[i], true);
     }
     b->len = 0u;
 }
 
-static uint64_t monotonic_ms(const KeelReactor *r) {
+uint64_t keel_rx_monotonic_ms(const KeelReactor *r) {
 #ifdef _WIN32
     LARGE_INTEGER now;
     if (r->counter_freq.QuadPart > 0 && QueryPerformanceCounter(&now)) {
@@ -318,13 +116,8 @@ static uint64_t monotonic_ms(const KeelReactor *r) {
 #endif
 }
 
-#if !defined(KEEL_REACTOR_IOCP)
-static bool is_wouldblock_err(int err) {
-    return err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS;
-}
-#endif
 
-static const char *map_sock_error(int err) {
+const char *keel_rx_map_sock_error(int err) {
 #ifdef _WIN32
     switch (err) {
     case WSAEADDRINUSE: return "in use";
@@ -369,32 +162,12 @@ static const char *map_sock_error(int err) {
 #endif
 }
 
-#if !defined(KEEL_REACTOR_IOCP)
-static bool set_fd_nonblock_cloexec(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return false;
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
-    int fdflags = fcntl(fd, F_GETFD, 0);
-    if (fdflags < 0) return false;
-    if (fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) return false;
-    return true;
-}
-
-static bool set_socket_nonblock_cloexec(keel_sock_t fd) {
-    if (!set_fd_nonblock_cloexec(fd)) return false;
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
-#endif
-    return true;
-}
-#endif
 
 /* ============================================================================
  * Reactor Lifecycle, Wake Bell & Paged Handle Table
  * ============================================================================ */
 
-static KeelNetSlot *slot_ptr_locked(KeelReactor *r, uint32_t idx) {
+KeelNetSlot *keel_rx_slot_ptr_locked(KeelReactor *r, uint32_t idx) {
     if (!r || idx == 0u || idx > KEEL_REACTOR_MAX_SLOTS) return NULL;
     uint32_t page = idx >> KEEL_REACTOR_SLOT_PAGE_SHIFT;
     if (page >= r->page_count) return NULL;
@@ -488,8 +261,8 @@ KeelReactor *keel_reactor_create(KeelExecState *exec) {
     r->wake_pipe[0] = -1;
     r->wake_pipe[1] = -1;
     if (pipe(r->wake_pipe) != 0 ||
-        !set_fd_nonblock_cloexec(r->wake_pipe[0]) ||
-        !set_fd_nonblock_cloexec(r->wake_pipe[1])) {
+        !keel_rx_set_fd_nonblock_cloexec(r->wake_pipe[0]) ||
+        !keel_rx_set_fd_nonblock_cloexec(r->wake_pipe[1])) {
         if (r->wake_pipe[0] >= 0) close(r->wake_pipe[0]);
         if (r->wake_pipe[1] >= 0) close(r->wake_pipe[1]);
         keel_os_lock_free(r->lock);
@@ -605,14 +378,14 @@ static void retire_or_advance_gen_locked(KeelNetSlot *s) {
     }
 }
 
-static int64_t alloc_slot_locked(KeelReactor *r, KeelRt *owner_rt, KeelNetSlotKind kind,
+int64_t keel_rx_alloc_slot_locked(KeelReactor *r, KeelRt *owner_rt, KeelNetSlotKind kind,
                                  keel_sock_t fd, uint32_t *out_idx) {
     if (r->active_slots >= KEEL_REACTOR_MAX_SLOTS) return 0;
     uint32_t idx = 0u;
     uint32_t max_idx = r->page_count * KEEL_REACTOR_SLOT_PAGE_SIZE;
     if (max_idx > KEEL_REACTOR_MAX_SLOTS + 1u) max_idx = KEEL_REACTOR_MAX_SLOTS + 1u;
     for (uint32_t i = 1u; i < max_idx; i++) {
-        KeelNetSlot *cand = slot_ptr_locked(r, i);
+        KeelNetSlot *cand = keel_rx_slot_ptr_locked(r, i);
         if (cand && cand->kind == KEEL_NET_FREE) {
             idx = i;
             break;
@@ -624,7 +397,7 @@ static int64_t alloc_slot_locked(KeelReactor *r, KeelRt *owner_rt, KeelNetSlotKi
         if (!alloc_slot_page_locked(r)) return 0;
         idx = (first_new == 0u) ? 1u : first_new;
     }
-    KeelNetSlot *s = slot_ptr_locked(r, idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, idx);
     if (!s) return 0;
     s->fd = fd;
     s->kind = (uint8_t)kind;
@@ -647,14 +420,14 @@ static int64_t alloc_slot_locked(KeelReactor *r, KeelRt *owner_rt, KeelNetSlotKi
     return encode_handle(s->gen, idx);
 }
 
-static KeelNetSlot *lookup_slot_locked(KeelReactor *r, int64_t h, uint32_t *out_idx,
+KeelNetSlot *keel_rx_lookup_slot_locked(KeelReactor *r, int64_t h, uint32_t *out_idx,
                                        const char **err_out) {
     uint32_t idx = 0u, gen = 0u;
     if (!r || !decode_handle(h, &idx, &gen)) {
         if (err_out) *err_out = "invalid handle";
         return NULL;
     }
-    KeelNetSlot *s = slot_ptr_locked(r, idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, idx);
     if (!s) {
         if (err_out) *err_out = "invalid handle";
         return NULL;
@@ -671,217 +444,13 @@ static KeelNetSlot *lookup_slot_locked(KeelReactor *r, int64_t h, uint32_t *out_
     return s;
 }
 
-#if defined(KEEL_REACTOR_IOCP)
-/* ============================================================================
- * Windows IOCP Helpers (Overlapped Socket Ops & Deferred Reclamation)
- * All helpers in this section require r->lock held unless noted.
- * ============================================================================ */
-
-static keel_sock_t iocp_create_socket(int family) {
-    keel_sock_t fd = KEEL_INVALID_SOCK;
-#ifdef WSA_FLAG_NO_HANDLE_INHERIT
-    fd = WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
-                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-#endif
-    if (fd == KEEL_INVALID_SOCK) {
-        fd = WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (fd != KEEL_INVALID_SOCK) {
-            (void)SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
-        }
-    }
-    return fd;
-}
-
-static bool iocp_bind_slot_locked(KeelReactor *r, uint32_t slot_idx) {
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
-    if (!s) return false;
-    if (s->iocp_bound) return true;
-    if (s->fd == KEEL_INVALID_SOCK || r->iocp == NULL) return false;
-    if (CreateIoCompletionPort((HANDLE)s->fd, r->iocp, (ULONG_PTR)slot_idx, 0) == NULL) {
-        return false;
-    }
-    s->iocp_bound = true;
-    s->skip_iocp_on_success =
-        SetFileCompletionNotificationModes(
-            (HANDLE)s->fd,
-            FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
-    return true;
-}
-
-static bool iocp_ensure_accept_fns_locked(KeelReactor *r, keel_sock_t fd, int family) {
-    int fam_idx = (family == AF_INET6) ? 1 : 0;
-    if (!r->fn_acceptex[fam_idx]) {
-        GUID g = WSAID_ACCEPTEX;
-        DWORD bytes = 0;
-        LPFN_ACCEPTEX fn = NULL;
-        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                     &g, (DWORD)sizeof(g), &fn, (DWORD)sizeof(fn),
-                     &bytes, NULL, NULL) != 0 || fn == NULL) {
-            return false;
-        }
-        r->fn_acceptex[fam_idx] = fn;
-    }
-    if (!r->fn_getacceptaddrs[fam_idx]) {
-        GUID g = WSAID_GETACCEPTEXSOCKADDRS;
-        DWORD bytes = 0;
-        LPFN_GETACCEPTEXSOCKADDRS fn = NULL;
-        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                     &g, (DWORD)sizeof(g), &fn, (DWORD)sizeof(fn),
-                     &bytes, NULL, NULL) == 0 && fn != NULL) {
-            r->fn_getacceptaddrs[fam_idx] = fn;
-        }
-    }
-    return true;
-}
-
-static bool iocp_ensure_connect_fn_locked(KeelReactor *r, keel_sock_t fd, int family) {
-    int fam_idx = (family == AF_INET6) ? 1 : 0;
-    if (!r->fn_connectex[fam_idx]) {
-        GUID g = WSAID_CONNECTEX;
-        DWORD bytes = 0;
-        LPFN_CONNECTEX fn = NULL;
-        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                     &g, (DWORD)sizeof(g), &fn, (DWORD)sizeof(fn),
-                     &bytes, NULL, NULL) != 0 || fn == NULL) {
-            return false;
-        }
-        r->fn_connectex[fam_idx] = fn;
-    }
-    return true;
-}
-
-static void iocp_all_append_locked(KeelReactor *r, KeelIocpOp *op) {
-    op->all_prev = r->all_ops_tail;
-    op->all_next = NULL;
-    if (r->all_ops_tail) r->all_ops_tail->all_next = op;
-    else r->all_ops_head = op;
-    r->all_ops_tail = op;
-}
-
-static void iocp_all_unlink_locked(KeelReactor *r, KeelIocpOp *op) {
-    if (op->all_prev) op->all_prev->all_next = op->all_next;
-    else if (r->all_ops_head == op) r->all_ops_head = op->all_next;
-    if (op->all_next) op->all_next->all_prev = op->all_prev;
-    else if (r->all_ops_tail == op) r->all_ops_tail = op->all_prev;
-    op->all_prev = NULL;
-    op->all_next = NULL;
-}
-
-static void iocp_slot_append_locked(KeelNetSlot *s, KeelIocpOp *op) {
-    op->slot_prev = s->ops_tail;
-    op->slot_next = NULL;
-    if (s->ops_tail) s->ops_tail->slot_next = op;
-    else s->ops_head = op;
-    s->ops_tail = op;
-}
-
-static void iocp_slot_unlink_locked(KeelNetSlot *s, KeelIocpOp *op) {
-    if (op->slot_prev) op->slot_prev->slot_next = op->slot_next;
-    else if (s->ops_head == op) s->ops_head = op->slot_next;
-    if (op->slot_next) op->slot_next->slot_prev = op->slot_prev;
-    else if (s->ops_tail == op) s->ops_tail = op->slot_prev;
-    op->slot_prev = NULL;
-    op->slot_next = NULL;
-}
-
-static KeelIocpOp *iocp_op_alloc_locked(KeelReactor *r, KeelRt *owner_rt, uint32_t slot_idx,
-                                        uint32_t slot_gen, KeelNetOpKind kind) {
-    if (!r || r->total_ops_count >= KEEL_REACTOR_MAX_IOCP_OPS) return NULL;
-    KeelIocpOp *op = NULL;
-    if (r->free_ops_head) {
-        op = r->free_ops_head;
-        r->free_ops_head = op->all_next;
-        if (r->free_ops_count > 0) r->free_ops_count--;
-        memset(op, 0, offsetof(KeelIocpOp, inline_buf));
-    } else {
-        op = (KeelIocpOp *)malloc(sizeof(KeelIocpOp));
-        if (!op) return NULL;
-        memset(op, 0, offsetof(KeelIocpOp, inline_buf));
-    }
-    op->reactor = r;
-    op->owner_rt = owner_rt;
-    op->owner_call_gen = owner_rt ? owner_rt->call_gen : 0u;
-    op->slot_idx = slot_idx;
-    op->slot_gen = slot_gen;
-    op->op_kind = kind;
-    op->accept_sock = KEEL_INVALID_SOCK;
-    iocp_all_append_locked(r, op);
-    r->total_ops_count++;
-    return op;
-}
-
-static bool iocp_op_alloc_buf_locked(KeelReactor *r, KeelIocpOp *op, size_t len, bool zero_fill) {
-    if (!r || !op || len == 0) return false;
-    if (len <= KEEL_IOCP_INLINE_BUF_BYTES) {
-        if (zero_fill) memset(op->inline_buf, 0, len);
-        op->buf = op->inline_buf;
-        op->buf_cap = 0;
-        op->buf_is_inline = true;
-        return true;
-    }
-    if (len > KEEL_REACTOR_MAX_IOCP_BUF_BYTES ||
-        r->inflight_buf_bytes > KEEL_REACTOR_MAX_IOCP_BUF_BYTES - len) {
-        return false;
-    }
-    uint8_t *b = zero_fill ? (uint8_t *)calloc(1, len) : (uint8_t *)malloc(len);
-    if (!b) return false;
-    op->buf = b;
-    op->buf_cap = len;
-    op->buf_is_inline = false;
-    r->inflight_buf_bytes += len;
-    return true;
-}
-
-static void iocp_op_free_locked(KeelReactor *r, KeelIocpOp *op) {
-    if (!op) return;
-    if (op->in_flight) {
-        op->orphaned = true;
-        op->token = NULL;
-        return;
-    }
-    if (r) {
-        iocp_all_unlink_locked(r, op);
-        if (r->total_ops_count > 0) r->total_ops_count--;
-        if (!op->buf_is_inline && op->buf_cap > 0) {
-            if (r->inflight_buf_bytes >= op->buf_cap) r->inflight_buf_bytes -= op->buf_cap;
-            else r->inflight_buf_bytes = 0;
-        }
-    }
-    if (op->accept_sock != KEEL_INVALID_SOCK) {
-        keel_sock_close(op->accept_sock);
-        op->accept_sock = KEEL_INVALID_SOCK;
-    }
-    if (!op->buf_is_inline) {
-        free(op->buf);
-    }
-    op->buf = NULL;
-    op->buf_cap = 0;
-    op->buf_is_inline = false;
-    if (r && r->free_ops_count < KEEL_IOCP_FREELIST_MAX) {
-        op->all_next = r->free_ops_head;
-        r->free_ops_head = op;
-        r->free_ops_count++;
-        return;
-    }
-    free(op);
-}
-
-static void iocp_cancel_op_locked(KeelReactor *r, KeelIocpOp *op) {
-    if (!r || !op || !op->in_flight) return;
-    KeelNetSlot *s = slot_ptr_locked(r, op->slot_idx);
-    if (s && s->kind != KEEL_NET_FREE && s->kind != KEEL_NET_RETIRED &&
-        s->gen == op->slot_gen && s->fd != KEEL_INVALID_SOCK) {
-        (void)CancelIoEx((HANDLE)s->fd, &op->ov);
-    }
-}
-#endif
 
 /* ============================================================================
  * OS Interest Arm / Disarm (Requires r->lock)
  * ============================================================================ */
 
-static bool reactor_update_interest_locked(KeelReactor *r, uint32_t slot_idx) {
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
+bool keel_rx_update_interest_locked(KeelReactor *r, uint32_t slot_idx) {
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, slot_idx);
     if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED || s->fd == KEEL_INVALID_SOCK) {
         return false;
     }
@@ -939,7 +508,7 @@ static bool reactor_update_interest_locked(KeelReactor *r, uint32_t slot_idx) {
 }
 
 static void reactor_disarm_for_close_locked(KeelReactor *r, uint32_t slot_idx) {
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, slot_idx);
     if (!s) return;
 #if defined(KEEL_REACTOR_KQUEUE)
     struct kevent changes[2];
@@ -981,7 +550,7 @@ static void reactor_disarm_for_close_locked(KeelReactor *r, uint32_t slot_idx) {
  * Waiter Queue & Timer Min-Heap Management (Requires r->lock)
  * ============================================================================ */
 
-static void net_list_append(KeelWaitNode **head, KeelWaitNode **tail, KeelWaitNode *node) {
+void keel_rx_net_list_append(KeelWaitNode **head, KeelWaitNode **tail, KeelWaitNode *node) {
     node->prev = *tail;
     node->next = NULL;
     if (*tail) (*tail)->next = node;
@@ -1090,7 +659,7 @@ static bool reactor_unlink_waiter_locked(KeelReactor *r, KeelWaitToken *tok, boo
     if (iocp_op) {
         if (iocp_op->token == tok) iocp_op->token = NULL;
         if (cancel_iocp && r && iocp_op->in_flight) {
-            iocp_cancel_op_locked(r, iocp_op);
+            keel_rx_iocp_cancel_op_locked(r, iocp_op);
         }
     }
 #else
@@ -1101,7 +670,7 @@ static bool reactor_unlink_waiter_locked(KeelReactor *r, KeelWaitToken *tok, boo
         timer_heap_remove_locked(r, tok);
     } else if ((tok->kind == KEEL_WAIT_NET_READ || tok->kind == KEEL_WAIT_NET_WRITE) &&
                tok->node != NULL) {
-        KeelNetSlot *s = slot_ptr_locked(r, tok->reactor_slot);
+        KeelNetSlot *s = keel_rx_slot_ptr_locked(r, tok->reactor_slot);
         if (s) {
             if (tok->kind == KEEL_WAIT_NET_READ) {
                 net_list_unlink(&s->read_head, &s->read_tail, tok->node);
@@ -1109,7 +678,7 @@ static bool reactor_unlink_waiter_locked(KeelReactor *r, KeelWaitToken *tok, boo
                 net_list_unlink(&s->write_head, &s->write_tail, tok->node);
             }
 #if !defined(KEEL_REACTOR_EPOLL) && !defined(KEEL_REACTOR_KQUEUE) && !defined(KEEL_REACTOR_IOCP)
-            (void)reactor_update_interest_locked(r, tok->reactor_slot);
+            (void)keel_rx_update_interest_locked(r, tok->reactor_slot);
 #endif
         }
         free(tok->node);
@@ -1140,7 +709,7 @@ static void detach_slot_waiters_locked(KeelReactor *r, KeelNetSlot *s,
         while (s->read_head) {
             KeelWaitToken *tok = s->read_head->token;
             if (reactor_unlink_waiter_locked(r, tok, false)) {
-                wake_batch_push(batch, tok);
+                keel_rx_wake_batch_push(batch, tok);
             } else {
                 /* Defensive break if corrupted node */
                 KeelWaitNode *n = s->read_head;
@@ -1153,7 +722,7 @@ static void detach_slot_waiters_locked(KeelReactor *r, KeelNetSlot *s,
         while (s->write_head) {
             KeelWaitToken *tok = s->write_head->token;
             if (reactor_unlink_waiter_locked(r, tok, false)) {
-                wake_batch_push(batch, tok);
+                keel_rx_wake_batch_push(batch, tok);
             } else {
                 KeelWaitNode *n = s->write_head;
                 net_list_unlink(&s->write_head, &s->write_tail, n);
@@ -1163,8 +732,8 @@ static void detach_slot_waiters_locked(KeelReactor *r, KeelNetSlot *s,
     }
 }
 
-static void close_slot_detach_locked(KeelReactor *r, uint32_t slot_idx, ReactorWakeBatch *batch) {
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
+void keel_rx_close_slot_detach_locked(KeelReactor *r, uint32_t slot_idx, ReactorWakeBatch *batch) {
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, slot_idx);
     if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED) return;
     reactor_disarm_for_close_locked(r, slot_idx);
     if (s->fd != KEEL_INVALID_SOCK) {
@@ -1188,15 +757,15 @@ static void iocp_handle_completion_locked(KeelReactor *r, const OVERLAPPED_ENTRY
     op->completed = true;
     if (r->inflight_count > 0) r->inflight_count--;
 
-    KeelNetSlot *s = slot_ptr_locked(r, op->slot_idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, op->slot_idx);
     if (s && s->gen == op->slot_gen && s->kind != KEEL_NET_FREE && s->kind != KEEL_NET_RETIRED) {
-        iocp_slot_unlink_locked(s, op);
+        keel_rx_iocp_slot_unlink_locked(s, op);
     } else {
         s = NULL;
     }
 
     if (op->orphaned) {
-        iocp_op_free_locked(r, op);
+        keel_rx_iocp_op_free_locked(r, op);
         return;
     }
 
@@ -1254,7 +823,7 @@ static void iocp_handle_completion_locked(KeelReactor *r, const OVERLAPPED_ENTRY
     KeelWaitToken *tok = op->token;
     if (tok && reactor_unlink_waiter_locked(r, tok, false)) {
         if (batch) {
-            wake_batch_push(batch, tok);
+            keel_rx_wake_batch_push(batch, tok);
         } else {
             keel_token_release(tok);
         }
@@ -1285,7 +854,7 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
     KeelReactor *r = rt->exec->reactor;
     uint64_t cg = rt->call_gen;
     ReactorWakeBatch cancelled;
-    wake_batch_init(&cancelled);
+    keel_rx_wake_batch_init(&cancelled);
 
     keel_os_lock_acquire(r->lock);
     /* H2: Partition timers by (rt, cg) in one pass and rebuild min-heap in O(n) so
@@ -1298,7 +867,7 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
             tok->reactor = NULL;
             tok->timer_heap_idx = SIZE_MAX;
             if (r->active_waiters > 0u) r->active_waiters--;
-            wake_batch_push(&cancelled, tok);
+            keel_rx_wake_batch_push(&cancelled, tok);
         } else {
             r->timers[kept] = tok;
             if (tok) tok->timer_heap_idx = kept;
@@ -1314,7 +883,7 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
     uint32_t max_idx = r->page_count * KEEL_REACTOR_SLOT_PAGE_SIZE;
     if (max_idx > KEEL_REACTOR_MAX_SLOTS + 1u) max_idx = KEEL_REACTOR_MAX_SLOTS + 1u;
     for (uint32_t i = 1u; i < max_idx; i++) {
-        KeelNetSlot *s = slot_ptr_locked(r, i);
+        KeelNetSlot *s = keel_rx_slot_ptr_locked(r, i);
         if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED) continue;
         KeelWaitNode *n = s->read_head;
         while (n) {
@@ -1322,7 +891,7 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
             KeelWaitToken *tok = n->token;
             if (tok && tok->owner_rt == rt && tok->call_gen == cg) {
                 if (reactor_unlink_waiter_locked(r, tok, true)) {
-                    wake_batch_push(&cancelled, tok);
+                    keel_rx_wake_batch_push(&cancelled, tok);
                 }
             }
             n = next;
@@ -1333,15 +902,15 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
             KeelWaitToken *tok = n->token;
             if (tok && tok->owner_rt == rt && tok->call_gen == cg) {
                 if (reactor_unlink_waiter_locked(r, tok, true)) {
-                    wake_batch_push(&cancelled, tok);
+                    keel_rx_wake_batch_push(&cancelled, tok);
                 }
             }
             n = next;
         }
         if (s->kind == KEEL_NET_CONNECTING && s->owner_rt == rt && s->owner_call_gen == cg) {
-            close_slot_detach_locked(r, i, &cancelled);
+            keel_rx_close_slot_detach_locked(r, i, &cancelled);
         } else if (s->kind != KEEL_NET_FREE && s->kind != KEEL_NET_RETIRED) {
-            (void)reactor_update_interest_locked(r, i);
+            (void)keel_rx_update_interest_locked(r, i);
         }
     }
 #if defined(KEEL_REACTOR_IOCP)
@@ -1354,9 +923,9 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
             op->token = NULL;
             op->orphaned = true;
             if (op->in_flight) {
-                iocp_cancel_op_locked(r, op);
+                keel_rx_iocp_cancel_op_locked(r, op);
             } else {
-                iocp_op_free_locked(r, op);
+                keel_rx_iocp_op_free_locked(r, op);
             }
         }
         op = next;
@@ -1371,7 +940,7 @@ void keel_reactor_reset_call_state(KeelRt *rt) {
             keel_token_release(cancelled.items[i]);
         }
     }
-    wake_batch_fini(&cancelled);
+    keel_rx_wake_batch_fini(&cancelled);
 }
 
 void keel_reactor_destroy(KeelRt *rt) {
@@ -1402,7 +971,7 @@ void keel_reactor_destroy_exec(KeelExecState *exec) {
     uint32_t max_idx = r->page_count * KEEL_REACTOR_SLOT_PAGE_SIZE;
     if (max_idx > KEEL_REACTOR_MAX_SLOTS + 1u) max_idx = KEEL_REACTOR_MAX_SLOTS + 1u;
     for (uint32_t i = 1u; i < max_idx; i++) {
-        KeelNetSlot *s = slot_ptr_locked(r, i);
+        KeelNetSlot *s = keel_rx_slot_ptr_locked(r, i);
         if (!s) continue;
         while (s->read_head) {
             KeelWaitNode *n = s->read_head;
@@ -1450,9 +1019,9 @@ void keel_reactor_destroy_exec(KeelExecState *exec) {
         op->token = NULL;
         op->orphaned = true;
         if (op->in_flight) {
-            iocp_cancel_op_locked(r, op);
+            keel_rx_iocp_cancel_op_locked(r, op);
         } else {
-            iocp_op_free_locked(r, op);
+            keel_rx_iocp_op_free_locked(r, op);
         }
         op = next;
     }
@@ -1473,7 +1042,7 @@ void keel_reactor_destroy_exec(KeelExecState *exec) {
             DWORD err = GetLastError();
             if (err == WAIT_TIMEOUT) {
                 for (KeelIocpOp *rem = r->all_ops_head; rem; rem = rem->all_next) {
-                    if (rem->in_flight) iocp_cancel_op_locked(r, rem);
+                    if (rem->in_flight) keel_rx_iocp_cancel_op_locked(r, rem);
                 }
                 continue;
             }
@@ -1523,12 +1092,12 @@ bool keel_reactor_has_waiters(const KeelRt *rt) {
 }
 
 static size_t expire_due_timers_locked(KeelReactor *r, ReactorWakeBatch *batch) {
-    uint64_t now = monotonic_ms(r);
+    uint64_t now = keel_rx_monotonic_ms(r);
     size_t fired = 0u;
     while (r->timer_len > 0 && r->timers[0]->timer_deadline_ms <= now) {
         KeelWaitToken *tok = r->timers[0];
         if (reactor_unlink_waiter_locked(r, tok, false)) {
-            wake_batch_push(batch, tok);
+            keel_rx_wake_batch_push(batch, tok);
             fired++;
         } else {
             break;
@@ -1540,7 +1109,7 @@ static size_t expire_due_timers_locked(KeelReactor *r, ReactorWakeBatch *batch) 
 static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_ms, bool dedicated_thread) {
     if (!exec || !r) return;
     ReactorWakeBatch woken;
-    wake_batch_init(&woken);
+    keel_rx_wake_batch_init(&woken);
 
     keel_os_lock_acquire(r->lock);
     size_t pre_fired = expire_due_timers_locked(r, &woken);
@@ -1548,7 +1117,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
     if (timeout_ms == 0 || pre_fired > 0u) {
         eff = 0;
     } else if (r->timer_len > 0) {
-        uint64_t now = monotonic_ms(r);
+        uint64_t now = keel_rx_monotonic_ms(r);
         uint64_t dl = r->timers[0]->timer_deadline_ms;
         uint64_t delta = (dl <= now) ? 0ULL : (dl - now);
         int clamped = (delta > (uint64_t)INT_MAX) ? INT_MAX : (int)delta;
@@ -1571,7 +1140,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
     uint32_t max_idx = r->page_count * KEEL_REACTOR_SLOT_PAGE_SIZE;
     if (max_idx > KEEL_REACTOR_MAX_SLOTS + 1u) max_idx = KEEL_REACTOR_MAX_SLOTS + 1u;
     for (uint32_t i = 1u; i < max_idx; i++) {
-        KeelNetSlot *s = slot_ptr_locked(r, i);
+        KeelNetSlot *s = keel_rx_slot_ptr_locked(r, i);
         if (s && s->kind != KEEL_NET_FREE && s->kind != KEEL_NET_RETIRED &&
             s->fd != KEEL_INVALID_SOCK && (s->read_head != NULL || s->write_head != NULL)) {
             poll_cap++;
@@ -1604,7 +1173,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
     }
     for (uint32_t step = 0u; step < scan_span && k <= poll_cap; step++) {
         uint32_t i = 1u + ((start_off + step) % scan_span);
-        KeelNetSlot *s = slot_ptr_locked(r, i);
+        KeelNetSlot *s = keel_rx_slot_ptr_locked(r, i);
         if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED ||
             s->fd == KEEL_INVALID_SOCK) {
             continue;
@@ -1623,7 +1192,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
     keel_os_lock_release(r->lock);
 
     if (woken.len > 0u) {
-        wake_batch_dispatch_unlocked(exec, &woken);
+        keel_rx_wake_batch_dispatch_unlocked(exec, &woken);
         eff = 0;
     }
 
@@ -1660,7 +1229,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
             uint32_t sidx = (uint32_t)(uintptr_t)events[i].udata;
             uint32_t sgen = 0u;
 #endif
-            KeelNetSlot *s = slot_ptr_locked(r, sidx);
+            KeelNetSlot *s = keel_rx_slot_ptr_locked(r, sidx);
             if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED) continue;
 #if UINTPTR_MAX == UINT64_MAX
             if (s->gen != sgen) continue;
@@ -1686,7 +1255,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
             }
             uint32_t sidx = (uint32_t)(tag & 0xFFFFFFFFULL);
             uint32_t sgen = (uint32_t)(tag >> 32);
-            KeelNetSlot *s = slot_ptr_locked(r, sidx);
+            KeelNetSlot *s = keel_rx_slot_ptr_locked(r, sidx);
             if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED || s->gen != sgen) {
                 continue;
             }
@@ -1729,7 +1298,7 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
         for (size_t i = 1u; i < k; i++) {
             short rev = pfds[i].revents;
             if (rev == 0) continue;
-            KeelNetSlot *s = slot_ptr_locked(r, pidx[i]);
+            KeelNetSlot *s = keel_rx_slot_ptr_locked(r, pidx[i]);
             if (!s || s->kind == KEEL_NET_FREE || s->kind == KEEL_NET_RETIRED || s->gen != pgen[i]) {
                 continue;
             }
@@ -1748,8 +1317,8 @@ static void reactor_poll_once(KeelExecState *exec, KeelReactor *r, int timeout_m
     (void)expire_due_timers_locked(r, &woken);
     keel_os_lock_release(r->lock);
 
-    wake_batch_dispatch_unlocked(exec, &woken);
-    wake_batch_fini(&woken);
+    keel_rx_wake_batch_dispatch_unlocked(exec, &woken);
+    keel_rx_wake_batch_fini(&woken);
 }
 
 void keel_reactor_poll(KeelRt *rt, int timeout_ms) {
@@ -1805,7 +1374,7 @@ static bool parse_sockaddr(const KeelObjString *host_obj, int64_t port, bool all
     return false;
 }
 
-static bool format_sockaddr(const struct sockaddr_storage *ss, char *ip_buf, size_t ip_cap, int64_t *out_port) {
+bool keel_rx_format_sockaddr(const struct sockaddr_storage *ss, char *ip_buf, size_t ip_cap, int64_t *out_port) {
     if (ss->ss_family == AF_INET) {
         const struct sockaddr_in *sin4 = (const struct sockaddr_in *)ss;
         if (!inet_ntop(AF_INET, &sin4->sin_addr, ip_buf, (socklen_t)ip_cap)) return false;
@@ -1821,7 +1390,7 @@ static bool format_sockaddr(const struct sockaddr_storage *ss, char *ip_buf, siz
     return false;
 }
 
-static KeelVal make_result_err(KeelRt *rt, const char *err_tag) {
+KeelVal keel_rx_make_result_err(KeelRt *rt, const char *err_tag) {
     size_t mark = rt->temp_root_count;
     KeelObjString *es = keel_alloc_string(rt, err_tag, strlen(err_tag));
     size_t re = keel_gc_root_push(rt, keel_val_obj(&es->hdr));
@@ -1830,20 +1399,20 @@ static KeelVal make_result_err(KeelRt *rt, const char *err_tag) {
     return keel_val_obj(&v->hdr);
 }
 
-static KeelVal make_result_ok_rooted(KeelRt *rt, size_t val_root) {
+KeelVal keel_rx_make_result_ok_rooted(KeelRt *rt, size_t val_root) {
     KeelObjVariant *v = keel_alloc_variant1(rt, "Result", "Ok", val_root);
     return keel_val_obj(&v->hdr);
 }
 
-static KeelVal make_result_ok_val(KeelRt *rt, KeelVal val) {
+KeelVal keel_rx_make_result_ok_val(KeelRt *rt, KeelVal val) {
     size_t mark = rt->temp_root_count;
     size_t rv = keel_gc_root_push(rt, val);
-    KeelVal res = make_result_ok_rooted(rt, rv);
+    KeelVal res = keel_rx_make_result_ok_rooted(rt, rv);
     keel_gc_root_pop(rt, mark);
     return res;
 }
 
-static KeelObjTuple *alloc_net_tuple_rooted(KeelRt *rt, const size_t *item_roots, size_t n) {
+KeelObjTuple *keel_rx_alloc_net_tuple_rooted(KeelRt *rt, const size_t *item_roots, size_t n) {
     size_t sz = keel_flex_alloc_size(sizeof(KeelObjTuple), offsetof(KeelObjTuple, items),
                                      n, sizeof(KeelVal), 0);
     KeelObjTuple *t = (KeelObjTuple *)keel_gc_alloc_young(rt, KEEL_OBJ_TUPLE, sz);
@@ -1856,11 +1425,11 @@ static KeelObjTuple *alloc_net_tuple_rooted(KeelRt *rt, const size_t *item_roots
     return t;
 }
 
-static KeelVal make_accepted_result(KeelRt *rt, int64_t cid, bool has_peer,
-                                    const struct sockaddr_storage *peer) {
+KeelVal keel_rx_make_accepted_result(KeelRt *rt, int64_t cid, bool has_peer,
+                                     const struct sockaddr_storage *peer) {
     char ip_buf[INET6_ADDRSTRLEN];
     int64_t peer_port = 0;
-    if (!has_peer || !format_sockaddr(peer, ip_buf, sizeof(ip_buf), &peer_port)) {
+    if (!has_peer || !keel_rx_format_sockaddr(peer, ip_buf, sizeof(ip_buf), &peer_port)) {
         ip_buf[0] = '\0';
         peer_port = 0;
     }
@@ -1870,9 +1439,9 @@ static KeelVal make_accepted_result(KeelRt *rt, int64_t cid, bool has_peer,
     size_t r_ip = keel_gc_root_push(rt, keel_val_obj(&ip_s->hdr));
     size_t r_pt = keel_gc_root_push(rt, keel_val_int(peer_port));
     size_t tup_roots[3] = { r_id, r_ip, r_pt };
-    KeelObjTuple *tup = alloc_net_tuple_rooted(rt, tup_roots, 3);
+    KeelObjTuple *tup = keel_rx_alloc_net_tuple_rooted(rt, tup_roots, 3);
     size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
-    KeelVal out = make_result_ok_rooted(rt, r_tup);
+    KeelVal out = keel_rx_make_result_ok_rooted(rt, r_tup);
     keel_gc_root_pop(rt, mark);
     return out;
 }
@@ -1882,10 +1451,10 @@ static KeelVal make_accepted_result(KeelRt *rt, int64_t cid, bool has_peer,
  * ============================================================================ */
 
 #if defined(KEEL_REACTOR_IOCP)
-static bool park_on_iocp_op_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
-                                   bool for_write, KeelIocpOp *op, KeelWaitToken **out_tok) {
+bool keel_rx_park_on_iocp_op_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
+                                    bool for_write, KeelIocpOp *op, KeelWaitToken **out_tok) {
     if (r->active_waiters >= KEEL_REACTOR_MAX_WAITERS) return false;
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, slot_idx);
     if (!s) return false;
     KeelObjTask *task = rt->current_task;
     KeelWaitToken *tok = keel_token_alloc(rt);
@@ -1910,17 +1479,17 @@ static bool park_on_iocp_op_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx
     node->token = tok;
     op->token = tok;
 
-    if (for_write) net_list_append(&s->write_head, &s->write_tail, node);
-    else net_list_append(&s->read_head, &s->read_tail, node);
+    if (for_write) keel_rx_net_list_append(&s->write_head, &s->write_tail, node);
+    else keel_rx_net_list_append(&s->read_head, &s->read_tail, node);
     r->active_waiters++;
     *out_tok = tok;
     return true;
 }
 #else
-static bool park_on_slot_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
-                                bool for_write, KeelWaitToken **out_tok) {
+bool keel_rx_park_on_slot_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
+                                 bool for_write, KeelWaitToken **out_tok) {
     if (r->active_waiters >= KEEL_REACTOR_MAX_WAITERS) return false;
-    KeelNetSlot *s = slot_ptr_locked(r, slot_idx);
+    KeelNetSlot *s = keel_rx_slot_ptr_locked(r, slot_idx);
     if (!s) return false;
     KeelObjTask *task = rt->current_task;
     KeelWaitToken *tok = keel_token_alloc(rt);
@@ -1943,10 +1512,10 @@ static bool park_on_slot_locked(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
     tok->node = node;
     node->token = tok;
 
-    if (for_write) net_list_append(&s->write_head, &s->write_tail, node);
-    else net_list_append(&s->read_head, &s->read_tail, node);
+    if (for_write) keel_rx_net_list_append(&s->write_head, &s->write_tail, node);
+    else keel_rx_net_list_append(&s->read_head, &s->read_tail, node);
     r->active_waiters++;
-    if (!reactor_update_interest_locked(r, slot_idx)) {
+    if (!keel_rx_update_interest_locked(r, slot_idx)) {
         (void)reactor_unlink_waiter_locked(r, tok, false);
         keel_atomic_store_u32(&tok->refs, 1u);
         keel_token_release_on(rt, tok);
@@ -2002,733 +1571,6 @@ static bool park_on_timer(KeelRt *rt, KeelReactor *r, uint64_t deadline_ms) {
     return true;
 }
 
-#if defined(KEEL_REACTOR_IOCP)
-/* ============================================================================
- * Windows IOCP Overlapped Submissions (Locked, Zero GC Under r->lock)
- * ============================================================================ */
-
-static KeelVal iocp_finish_accepted_sock(KeelRt *rt, KeelReactor *r, keel_sock_t cfd,
-                                         bool has_peer, const struct sockaddr_storage *peer) {
-    ReactorWakeBatch wakes;
-    wake_batch_init(&wakes);
-    int64_t cid = 0;
-
-    keel_os_lock_acquire(r->lock);
-    uint32_t csidx = 0u;
-    cid = alloc_slot_locked(r, rt, KEEL_NET_STREAM, cfd, &csidx);
-    if (cid == 0) {
-        keel_os_lock_release(r->lock);
-        wake_batch_fini(&wakes);
-        keel_sock_close(cfd);
-        return make_result_err(rt, "io error");
-    }
-    KeelNetSlot *cs = slot_ptr_locked(r, csidx);
-    cs->family = (has_peer && peer->ss_family == AF_INET6) ? AF_INET6 : AF_INET;
-    if (!iocp_bind_slot_locked(r, csidx)) {
-        close_slot_detach_locked(r, csidx, &wakes);
-        keel_os_lock_release(r->lock);
-        wake_batch_dispatch_unlocked(rt->exec, &wakes);
-        wake_batch_fini(&wakes);
-        return make_result_err(rt, "io error");
-    }
-    keel_os_lock_release(r->lock);
-    wake_batch_fini(&wakes);
-    return make_accepted_result(rt, cid, has_peer, peer);
-}
-
-static bool iocp_submit_accept(KeelRt *rt, KeelReactor *r, int64_t handle_id,
-                               KeelVal *out_done_res, KeelIocpOp **out_op) {
-    const char *err_tag = NULL;
-    keel_sock_t accepted = KEEL_INVALID_SOCK;
-    bool has_peer = false;
-    struct sockaddr_storage peer;
-    memset(&peer, 0, sizeof(peer));
-    KeelWaitToken *parked_tok = NULL;
-
-    /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering op. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, err_tag);
-        return false;
-    }
-    if (s->kind != KEEL_NET_LISTENER) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "invalid handle");
-        return false;
-    }
-    if (!iocp_bind_slot_locked(r, sidx) || !iocp_ensure_accept_fns_locked(r, s->fd, s->family)) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    keel_sock_t cfd = iocp_create_socket(s->family);
-    if (cfd == KEEL_INVALID_SOCK) {
-        int e = keel_sock_errno();
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, map_sock_error(e));
-        return false;
-    }
-    KeelIocpOp *op = iocp_op_alloc_locked(r, rt, sidx, s->gen, KEEL_NET_OP_ACCEPT);
-    if (!op) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        keel_sock_close(cfd);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    op->accept_sock = cfd;
-    if (!iocp_op_alloc_buf_locked(r, op, (size_t)(2u * KEEL_IOCP_ADDR_STRIDE), true)) {
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-
-    int fam_idx = (s->family == AF_INET6) ? 1 : 0;
-    DWORD bytes_xfer = 0;
-    BOOL ok = r->fn_acceptex[fam_idx](
-        s->fd, op->accept_sock, op->buf, 0,
-        KEEL_IOCP_ADDR_STRIDE, KEEL_IOCP_ADDR_STRIDE,
-        &bytes_xfer, &op->ov);
-    if (ok && s->skip_iocp_on_success) {
-        if (setsockopt(op->accept_sock, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                       (const char *)&s->fd, (int)sizeof(s->fd)) != 0) {
-            int e = WSAGetLastError();
-            iocp_op_free_locked(r, op);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-        if (r->fn_getacceptaddrs[fam_idx] && op->buf) {
-            struct sockaddr *loc_sa = NULL;
-            struct sockaddr *rem_sa = NULL;
-            INT loc_len = 0, rem_len = 0;
-            r->fn_getacceptaddrs[fam_idx](
-                op->buf, 0, KEEL_IOCP_ADDR_STRIDE, KEEL_IOCP_ADDR_STRIDE,
-                &loc_sa, &loc_len, &rem_sa, &rem_len);
-            if (rem_sa && rem_len > 0 && (size_t)rem_len <= sizeof(peer)) {
-                memcpy(&peer, rem_sa, (size_t)rem_len);
-                has_peer = true;
-            }
-        }
-        accepted = op->accept_sock;
-        op->accept_sock = KEEL_INVALID_SOCK;
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        if (!has_peer) {
-            socklen_t plen = (socklen_t)sizeof(peer);
-            if (getpeername(accepted, (struct sockaddr *)&peer, &plen) == 0) {
-                has_peer = true;
-            }
-        }
-        *out_done_res = iocp_finish_accepted_sock(rt, r, accepted, has_peer, &peer);
-        return false;
-    }
-    if (!ok) {
-        int e = WSAGetLastError();
-        if (e != WSA_IO_PENDING) {
-            iocp_op_free_locked(r, op);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-    }
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append_locked(s, op);
-    if (!park_on_iocp_op_locked(rt, r, sidx, false, op, &parked_tok)) {
-        op->orphaned = true;
-        iocp_cancel_op_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    keel_os_lock_release(r->lock);
-
-    keel_sched_park_token(rt, rt->current_task, parked_tok);
-    *out_op = op;
-    return true;
-}
-
-static bool iocp_submit_connect(KeelRt *rt, KeelReactor *r,
-                                const struct sockaddr_storage *ss, socklen_t slen, int family,
-                                KeelVal *out_done_res, int64_t *out_hid, KeelIocpOp **out_op) {
-    keel_sock_t fd = iocp_create_socket(family);
-    if (fd == KEEL_INVALID_SOCK) {
-        *out_done_res = make_result_err(rt, map_sock_error(keel_sock_errno()));
-        return false;
-    }
-    struct sockaddr_storage local_ss;
-    socklen_t local_len = 0;
-    memset(&local_ss, 0, sizeof(local_ss));
-    if (family == AF_INET) {
-        struct sockaddr_in *l4 = (struct sockaddr_in *)&local_ss;
-        l4->sin_family = AF_INET;
-        l4->sin_addr.s_addr = htonl(INADDR_ANY);
-        l4->sin_port = 0;
-        local_len = (socklen_t)sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&local_ss;
-        l6->sin6_family = AF_INET6;
-        l6->sin6_port = 0;
-        local_len = (socklen_t)sizeof(struct sockaddr_in6);
-    }
-    if (bind(fd, (struct sockaddr *)&local_ss, (int)local_len) != 0) {
-        int e = keel_sock_errno();
-        keel_sock_close(fd);
-        *out_done_res = make_result_err(rt, map_sock_error(e));
-        return false;
-    }
-
-    ReactorWakeBatch wakes;
-    wake_batch_init(&wakes);
-    KeelWaitToken *parked_tok = NULL;
-
-    /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering op. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    int64_t hid = alloc_slot_locked(r, rt, KEEL_NET_CONNECTING, fd, &sidx);
-    if (hid == 0) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        wake_batch_fini(&wakes);
-        keel_sock_close(fd);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    KeelNetSlot *s = slot_ptr_locked(r, sidx);
-    s->family = family;
-    if (!iocp_bind_slot_locked(r, sidx) || !iocp_ensure_connect_fn_locked(r, fd, family)) {
-        close_slot_detach_locked(r, sidx, &wakes);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        wake_batch_dispatch_unlocked(rt->exec, &wakes);
-        wake_batch_fini(&wakes);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    KeelIocpOp *op = iocp_op_alloc_locked(r, rt, sidx, s->gen, KEEL_NET_OP_CONNECT);
-    if (!op) {
-        close_slot_detach_locked(r, sidx, &wakes);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        wake_batch_dispatch_unlocked(rt->exec, &wakes);
-        wake_batch_fini(&wakes);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-
-    int fam_idx = (family == AF_INET6) ? 1 : 0;
-    DWORD bytes_xfer = 0;
-    BOOL ok = r->fn_connectex[fam_idx](
-        fd, (const struct sockaddr *)ss, (int)slen, NULL, 0, &bytes_xfer, &op->ov);
-    if (ok && s->skip_iocp_on_success) {
-        iocp_op_free_locked(r, op);
-        if (setsockopt(fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) != 0) {
-            int e = WSAGetLastError();
-            close_slot_detach_locked(r, sidx, &wakes);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-        s->kind = (uint8_t)KEEL_NET_STREAM;
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        wake_batch_fini(&wakes);
-        *out_done_res = make_result_ok_val(rt, keel_val_int(hid));
-        return false;
-    }
-    if (!ok) {
-        int e = WSAGetLastError();
-        if (e != WSA_IO_PENDING) {
-            iocp_op_free_locked(r, op);
-            close_slot_detach_locked(r, sidx, &wakes);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-    }
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append_locked(s, op);
-    if (!park_on_iocp_op_locked(rt, r, sidx, true, op, &parked_tok)) {
-        op->orphaned = true;
-        iocp_cancel_op_locked(r, op);
-        close_slot_detach_locked(r, sidx, &wakes);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        wake_batch_dispatch_unlocked(rt->exec, &wakes);
-        wake_batch_fini(&wakes);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    keel_os_lock_release(r->lock);
-    wake_batch_fini(&wakes);
-
-    keel_sched_park_token(rt, rt->current_task, parked_tok);
-    *out_hid = hid;
-    *out_op = op;
-    return true;
-}
-
-static bool iocp_submit_read(KeelRt *rt, KeelReactor *r, int64_t handle_id, int64_t max_bytes,
-                             KeelVal *out_done_res, KeelIocpOp **out_op) {
-    if (max_bytes <= 0) {
-        *out_done_res = make_result_err(rt, "invalid argument");
-        return false;
-    }
-    const char *err_tag = NULL;
-    KeelWaitToken *parked_tok = NULL;
-
-    /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering op. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, err_tag);
-        return false;
-    }
-    if (s->kind != KEEL_NET_STREAM) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "invalid handle");
-        return false;
-    }
-    if (!iocp_bind_slot_locked(r, sidx)) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    size_t cap = ((uint64_t)max_bytes > KEEL_NET_MAX_READ_BYTES)
-                     ? KEEL_NET_MAX_READ_BYTES
-                     : (size_t)max_bytes;
-    KeelIocpOp *op = iocp_op_alloc_locked(r, rt, sidx, s->gen, KEEL_NET_OP_READ);
-    if (!op) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    if (!iocp_op_alloc_buf_locked(r, op, cap, false)) {
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    op->wsabuf.buf = (CHAR *)op->buf;
-    op->wsabuf.len = (ULONG)cap;
-    op->flags = 0;
-
-    DWORD bytes_xfer = 0;
-    int rc = WSARecv(s->fd, &op->wsabuf, 1, &bytes_xfer, &op->flags, &op->ov, NULL);
-    if (rc == 0 && s->skip_iocp_on_success) {
-        /* M4: Transfer heap op->buf ownership directly without a second post-recv malloc. */
-        uint8_t stack_copy[KEEL_IOCP_INLINE_BUF_BYTES];
-        uint8_t *copy_buf = stack_copy;
-        bool free_copy = false;
-        size_t nbytes = (size_t)bytes_xfer;
-        if (!op->buf_is_inline) {
-            copy_buf = op->buf;
-            free_copy = true;
-            if (r->inflight_buf_bytes >= op->buf_cap) r->inflight_buf_bytes -= op->buf_cap;
-            else r->inflight_buf_bytes = 0u;
-            op->buf = NULL;
-            op->buf_cap = 0u;
-            op->buf_is_inline = true;
-        } else if (nbytes > 0u) {
-            memcpy(stack_copy, op->buf, nbytes);
-        }
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-
-        size_t mark = rt->temp_root_count;
-        KeelObjBytes *bs = keel_alloc_bytes_copy(rt, copy_buf, nbytes);
-        if (free_copy) free(copy_buf);
-        size_t r_bs = keel_gc_root_push(rt, keel_val_obj(&bs->hdr));
-        *out_done_res = make_result_ok_rooted(rt, r_bs);
-        keel_gc_root_pop(rt, mark);
-        return false;
-    }
-    if (rc == SOCKET_ERROR) {
-        int e = WSAGetLastError();
-        if (e != WSA_IO_PENDING) {
-            iocp_op_free_locked(r, op);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-    }
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append_locked(s, op);
-    if (!park_on_iocp_op_locked(rt, r, sidx, false, op, &parked_tok)) {
-        op->orphaned = true;
-        iocp_cancel_op_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    keel_os_lock_release(r->lock);
-
-    keel_sched_park_token(rt, rt->current_task, parked_tok);
-    *out_op = op;
-    return true;
-}
-
-static bool iocp_submit_write(KeelRt *rt, KeelReactor *r, int64_t handle_id, KeelVal bytes_val,
-                              KeelVal *out_done_res, KeelIocpOp **out_op) {
-    KeelObjBytes *bs = (KeelObjBytes *)keel_val_as_obj(bytes_val);
-    if (!bs || bs->hdr.kind != KEEL_OBJ_BYTES) {
-        *out_done_res = make_result_err(rt, "invalid argument");
-        return false;
-    }
-    size_t to_send = (bs->len > KEEL_NET_MAX_WRITE_BYTES) ? KEEL_NET_MAX_WRITE_BYTES : bs->len;
-    const uint8_t *src = bs->buf ? (bs->buf->data + bs->start) : (const uint8_t *)"";
-    const char *err_tag = NULL;
-    KeelWaitToken *parked_tok = NULL;
-
-    /* H1 + L1: Validate handle under r->lock before returning Ok(0), and pre-reserve external credit. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, err_tag);
-        return false;
-    }
-    if (s->kind != KEEL_NET_STREAM) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "invalid handle");
-        return false;
-    }
-    if (to_send == 0u) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_ok_val(rt, keel_val_int(0));
-        return false;
-    }
-    if (!iocp_bind_slot_locked(r, sidx)) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    KeelIocpOp *op = iocp_op_alloc_locked(r, rt, sidx, s->gen, KEEL_NET_OP_WRITE);
-    if (!op) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    if (!iocp_op_alloc_buf_locked(r, op, to_send, false)) {
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    memcpy(op->buf, src, to_send);
-    op->wsabuf.buf = (CHAR *)op->buf;
-    op->wsabuf.len = (ULONG)to_send;
-
-    DWORD bytes_xfer = 0;
-    int rc = WSASend(s->fd, &op->wsabuf, 1, &bytes_xfer, 0, &op->ov, NULL);
-    if (rc == 0 && s->skip_iocp_on_success) {
-        iocp_op_free_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_ok_val(rt, keel_val_int((int64_t)bytes_xfer));
-        return false;
-    }
-    if (rc == SOCKET_ERROR) {
-        int e = WSAGetLastError();
-        if (e != WSA_IO_PENDING) {
-            iocp_op_free_locked(r, op);
-            keel_os_lock_release(r->lock);
-            keel_sched_q_external_dec(rt->exec, 1u);
-            *out_done_res = make_result_err(rt, map_sock_error(e));
-            return false;
-        }
-    }
-    op->in_flight = true;
-    r->inflight_count++;
-    iocp_slot_append_locked(s, op);
-    if (!park_on_iocp_op_locked(rt, r, sidx, true, op, &parked_tok)) {
-        op->orphaned = true;
-        iocp_cancel_op_locked(r, op);
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_done_res = make_result_err(rt, "io error");
-        return false;
-    }
-    keel_os_lock_release(r->lock);
-
-    keel_sched_park_token(rt, rt->current_task, parked_tok);
-    *out_op = op;
-    return true;
-}
-#else
-/* ============================================================================
- * POSIX Non-Blocking Operation Attempts (Atomic Try + Park Under r->lock)
- * Returns: 1 = completed (out_res filled), 0 = parked on reactor (external credited)
- * ============================================================================ */
-
-static int try_accept_or_park(KeelRt *rt, KeelReactor *r, int64_t handle_id, KeelVal *out_res) {
-    const char *err_tag = NULL;
-    struct sockaddr_storage peer;
-    socklen_t peer_len = (socklen_t)sizeof(peer);
-    int64_t cid = 0;
-    KeelWaitToken *parked_tok = NULL;
-
-    /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering waiter. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_err(rt, err_tag);
-        return 1;
-    }
-    if (s->kind != KEEL_NET_LISTENER) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_err(rt, "invalid handle");
-        return 1;
-    }
-    keel_sock_t cfd = KEEL_INVALID_SOCK;
-    for (;;) {
-        peer_len = (socklen_t)sizeof(peer);
-        cfd = accept(s->fd, (struct sockaddr *)&peer, &peer_len);
-        if (cfd != KEEL_INVALID_SOCK) break;
-        int e = keel_sock_errno();
-        if (e == EINTR) continue;
-        if (is_wouldblock_err(e)) {
-            bool ok = park_on_slot_locked(rt, r, sidx, false, &parked_tok);
-            keel_os_lock_release(r->lock);
-            if (!ok) {
-                keel_sched_q_external_dec(rt->exec, 1u);
-                *out_res = make_result_err(rt, "io error");
-                return 1;
-            }
-#if defined(KEEL_REACTOR_POLL)
-            keel_reactor_wake(r);
-#endif
-            keel_sched_park_token(rt, rt->current_task, parked_tok);
-            return 0;
-        }
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_err(rt, map_sock_error(e));
-        return 1;
-    }
-    if (!set_socket_nonblock_cloexec(cfd)) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        keel_sock_close(cfd);
-        *out_res = make_result_err(rt, "io error");
-        return 1;
-    }
-    cid = alloc_slot_locked(r, rt, KEEL_NET_STREAM, cfd, NULL);
-    keel_os_lock_release(r->lock);
-    keel_sched_q_external_dec(rt->exec, 1u);
-    if (cid == 0) {
-        keel_sock_close(cfd);
-        *out_res = make_result_err(rt, "io error");
-        return 1;
-    }
-    *out_res = make_accepted_result(rt, cid, true, &peer);
-    return 1;
-}
-
-static int try_read_or_park(KeelRt *rt, KeelReactor *r, int64_t handle_id, int64_t max_bytes,
-                            KeelVal *out_res) {
-    if (max_bytes <= 0) {
-        *out_res = make_result_err(rt, "invalid argument");
-        return 1;
-    }
-    size_t cap = ((uint64_t)max_bytes > KEEL_NET_MAX_READ_BYTES)
-                     ? KEEL_NET_MAX_READ_BYTES
-                     : (size_t)max_bytes;
-    uint8_t stack_buf[4096];
-    uint8_t *buf = stack_buf;
-    if (cap > sizeof(stack_buf)) {
-        buf = (uint8_t *)malloc(cap);
-        if (!buf) {
-            buf = stack_buf;
-            cap = sizeof(stack_buf);
-        }
-    }
-
-    const char *err_tag = NULL;
-    KeelWaitToken *parked_tok = NULL;
-    ssize_t n = -1;
-    int err_no = 0;
-
-    /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering waiter. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        if (buf != stack_buf) free(buf);
-        *out_res = make_result_err(rt, err_tag);
-        return 1;
-    }
-    if (s->kind != KEEL_NET_STREAM) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        if (buf != stack_buf) free(buf);
-        *out_res = make_result_err(rt, "invalid handle");
-        return 1;
-    }
-    do {
-        n = recv(s->fd, buf, cap, 0);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-        err_no = keel_sock_errno();
-        if (is_wouldblock_err(err_no)) {
-            bool ok = park_on_slot_locked(rt, r, sidx, false, &parked_tok);
-            keel_os_lock_release(r->lock);
-            if (buf != stack_buf) free(buf);
-            if (!ok) {
-                keel_sched_q_external_dec(rt->exec, 1u);
-                *out_res = make_result_err(rt, "io error");
-                return 1;
-            }
-#if defined(KEEL_REACTOR_POLL)
-            keel_reactor_wake(r);
-#endif
-            keel_sched_park_token(rt, rt->current_task, parked_tok);
-            return 0;
-        }
-    }
-    keel_os_lock_release(r->lock);
-    keel_sched_q_external_dec(rt->exec, 1u);
-
-    if (n < 0) {
-        if (buf != stack_buf) free(buf);
-        *out_res = make_result_err(rt, map_sock_error(err_no));
-        return 1;
-    }
-    size_t mark = rt->temp_root_count;
-    KeelObjBytes *bs = keel_alloc_bytes_copy(rt, buf, (size_t)n);
-    if (buf != stack_buf) free(buf);
-    size_t r_bs = keel_gc_root_push(rt, keel_val_obj(&bs->hdr));
-    *out_res = make_result_ok_rooted(rt, r_bs);
-    keel_gc_root_pop(rt, mark);
-    return 1;
-}
-
-static int try_write_or_park(KeelRt *rt, KeelReactor *r, int64_t handle_id, KeelVal bytes_val,
-                             KeelVal *out_res) {
-    KeelObjBytes *bs = (KeelObjBytes *)keel_val_as_obj(bytes_val);
-    if (!bs || bs->hdr.kind != KEEL_OBJ_BYTES) {
-        *out_res = make_result_err(rt, "invalid argument");
-        return 1;
-    }
-    /* No GC happens while r->lock is held; shard heap cannot move bs->buf. */
-    const uint8_t *ptr = bs->buf ? (bs->buf->data + bs->start) : (const uint8_t *)"";
-    size_t len = (bs->len > KEEL_NET_MAX_WRITE_BYTES) ? KEEL_NET_MAX_WRITE_BYTES : bs->len;
-    const char *err_tag = NULL;
-    KeelWaitToken *parked_tok = NULL;
-    ssize_t n = -1;
-    int err_no = 0;
-
-    /* H1 + L1: Validate handle under r->lock before Ok(0), and pre-reserve external credit. */
-    keel_sched_q_external_inc(rt->exec);
-    keel_os_lock_acquire(r->lock);
-    uint32_t sidx = 0u;
-    KeelNetSlot *s = lookup_slot_locked(r, handle_id, &sidx, &err_tag);
-    if (!s) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_err(rt, err_tag);
-        return 1;
-    }
-    if (s->kind != KEEL_NET_STREAM) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_err(rt, "invalid handle");
-        return 1;
-    }
-    if (len == 0u) {
-        keel_os_lock_release(r->lock);
-        keel_sched_q_external_dec(rt->exec, 1u);
-        *out_res = make_result_ok_val(rt, keel_val_int(0));
-        return 1;
-    }
-#if defined(MSG_NOSIGNAL)
-    do {
-        n = send(s->fd, ptr, len, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
-#else
-    do {
-        n = send(s->fd, ptr, len, 0);
-    } while (n < 0 && errno == EINTR);
-#endif
-    if (n < 0) {
-        err_no = keel_sock_errno();
-        if (is_wouldblock_err(err_no)) {
-            bool ok = park_on_slot_locked(rt, r, sidx, true, &parked_tok);
-            keel_os_lock_release(r->lock);
-            if (!ok) {
-                keel_sched_q_external_dec(rt->exec, 1u);
-                *out_res = make_result_err(rt, "io error");
-                return 1;
-            }
-#if defined(KEEL_REACTOR_POLL)
-            keel_reactor_wake(r);
-#endif
-            keel_sched_park_token(rt, rt->current_task, parked_tok);
-            return 0;
-        }
-    }
-    keel_os_lock_release(r->lock);
-    keel_sched_q_external_dec(rt->exec, 1u);
-
-    if (n < 0) {
-        *out_res = make_result_err(rt, map_sock_error(err_no));
-        return 1;
-    }
-    *out_res = make_result_ok_val(rt, keel_val_int((int64_t)n));
-    return 1;
-}
-#endif
 
 /* ============================================================================
  * Continuation Stepping & Cancellation Cleanup
@@ -2744,18 +1586,18 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
     }
     KeelReactor *r = ensure_reactor(rt);
     if (!r) {
-        f->hdr.result = make_result_err(rt, "io error");
+        f->hdr.result = keel_rx_make_result_err(rt, "io error");
         return KEEL_STEP_DONE;
     }
     KeelNetOpKind op = (KeelNetOpKind)f->cont_aux0;
     if (op == KEEL_NET_OP_SLEEP) {
         uint64_t dl = (uint64_t)f->cont_i64;
-        if (monotonic_ms(r) >= dl) {
-            f->hdr.result = make_result_ok_val(rt, keel_val_unit());
+        if (keel_rx_monotonic_ms(r) >= dl) {
+            f->hdr.result = keel_rx_make_result_ok_val(rt, keel_val_unit());
             return KEEL_STEP_DONE;
         }
         if (!park_on_timer(rt, r, dl)) {
-            f->hdr.result = make_result_err(rt, "io error");
+            f->hdr.result = keel_rx_make_result_err(rt, "io error");
             return KEEL_STEP_DONE;
         }
         return KEEL_STEP_SUSPENDED;
@@ -2763,52 +1605,52 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
     if (op == KEEL_NET_OP_CONNECT) {
         int64_t hid = f->hdr.slots[0].payload;
         ReactorWakeBatch wakes;
-        wake_batch_init(&wakes);
+        keel_rx_wake_batch_init(&wakes);
 #if defined(KEEL_REACTOR_IOCP)
         KeelIocpOp *iop = (KeelIocpOp *)(uintptr_t)f->cont_i64;
         f->cont_i64 = 0;
         if (!iop) {
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, "io error");
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, "io error");
             return KEEL_STEP_DONE;
         }
         keel_os_lock_acquire(r->lock);
         if (iop->in_flight) {
             iop->orphaned = true;
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, "closed");
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         DWORD win_err = iop->win_err;
-        iocp_op_free_locked(r, iop);
+        keel_rx_iocp_op_free_locked(r, iop);
         const char *err_tag = NULL;
         uint32_t sidx = 0u;
-        KeelNetSlot *s = lookup_slot_locked(r, hid, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, hid, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, err_tag);
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, err_tag);
             return KEEL_STEP_DONE;
         }
         if (s->kind != KEEL_NET_CONNECTING) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, "closed");
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         if (win_err != 0) {
-            close_slot_detach_locked(r, sidx, &wakes);
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
             keel_os_lock_release(r->lock);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, map_sock_error((int)win_err));
+            keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, keel_rx_map_sock_error((int)win_err));
             return KEEL_STEP_DONE;
         }
         s->kind = (uint8_t)KEEL_NET_STREAM;
         keel_os_lock_release(r->lock);
-        wake_batch_fini(&wakes);
-        f->hdr.result = make_result_ok_val(rt, keel_val_int(hid));
+        keel_rx_wake_batch_fini(&wakes);
+        f->hdr.result = keel_rx_make_result_ok_val(rt, keel_val_int(hid));
         return KEEL_STEP_DONE;
 #else
         const char *err_tag = NULL;
@@ -2816,41 +1658,41 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         int so_err = 0;
         int get_err = 0;
         keel_os_lock_acquire(r->lock);
-        KeelNetSlot *s = lookup_slot_locked(r, hid, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, hid, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, err_tag);
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, err_tag);
             return KEEL_STEP_DONE;
         }
         if (s->kind != KEEL_NET_CONNECTING) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, "closed");
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         socklen_t optlen = (socklen_t)sizeof(so_err);
         if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &optlen) != 0) {
             get_err = keel_sock_errno();
-            close_slot_detach_locked(r, sidx, &wakes);
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
             keel_os_lock_release(r->lock);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, map_sock_error(get_err));
+            keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, keel_rx_map_sock_error(get_err));
             return KEEL_STEP_DONE;
         }
         if (so_err != 0) {
-            close_slot_detach_locked(r, sidx, &wakes);
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
             keel_os_lock_release(r->lock);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            f->hdr.result = make_result_err(rt, map_sock_error(so_err));
+            keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+            keel_rx_wake_batch_fini(&wakes);
+            f->hdr.result = keel_rx_make_result_err(rt, keel_rx_map_sock_error(so_err));
             return KEEL_STEP_DONE;
         }
         s->kind = (uint8_t)KEEL_NET_STREAM;
         keel_os_lock_release(r->lock);
-        wake_batch_fini(&wakes);
-        f->hdr.result = make_result_ok_val(rt, keel_val_int(hid));
+        keel_rx_wake_batch_fini(&wakes);
+        f->hdr.result = keel_rx_make_result_ok_val(rt, keel_val_int(hid));
         return KEEL_STEP_DONE;
 #endif
     }
@@ -2859,34 +1701,34 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         KeelIocpOp *iop = (KeelIocpOp *)(uintptr_t)f->cont_i64;
         f->cont_i64 = 0;
         if (!iop) {
-            f->hdr.result = make_result_err(rt, "io error");
+            f->hdr.result = keel_rx_make_result_err(rt, "io error");
             return KEEL_STEP_DONE;
         }
         keel_os_lock_acquire(r->lock);
         if (iop->in_flight) {
             iop->orphaned = true;
             keel_os_lock_release(r->lock);
-            f->hdr.result = make_result_err(rt, "closed");
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         if (iop->win_err != 0 || iop->accept_sock == KEEL_INVALID_SOCK) {
             DWORD win_err = iop->win_err;
-            iocp_op_free_locked(r, iop);
+            keel_rx_iocp_op_free_locked(r, iop);
             keel_os_lock_release(r->lock);
-            f->hdr.result = make_result_err(rt, win_err ? map_sock_error((int)win_err) : "closed");
+            f->hdr.result = keel_rx_make_result_err(rt, win_err ? keel_rx_map_sock_error((int)win_err) : "closed");
             return KEEL_STEP_DONE;
         }
         keel_sock_t cfd = iop->accept_sock;
         iop->accept_sock = KEEL_INVALID_SOCK;
         bool has_peer = iop->has_peer_addr;
         struct sockaddr_storage peer = iop->peer_addr;
-        iocp_op_free_locked(r, iop);
+        keel_rx_iocp_op_free_locked(r, iop);
         keel_os_lock_release(r->lock);
-        f->hdr.result = iocp_finish_accepted_sock(rt, r, cfd, has_peer, &peer);
+        f->hdr.result = keel_rx_iocp_finish_accepted_sock(rt, r, cfd, has_peer, &peer);
         return KEEL_STEP_DONE;
 #else
         KeelVal res = keel_val_unit();
-        if (try_accept_or_park(rt, r, f->hdr.slots[0].payload, &res)) {
+        if (keel_rx_try_accept_or_park(rt, r, f->hdr.slots[0].payload, &res)) {
             f->hdr.result = res;
             return KEEL_STEP_DONE;
         }
@@ -2898,21 +1740,21 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         KeelIocpOp *iop = (KeelIocpOp *)(uintptr_t)f->cont_i64;
         f->cont_i64 = 0;
         if (!iop) {
-            f->hdr.result = make_result_err(rt, "io error");
+            f->hdr.result = keel_rx_make_result_err(rt, "io error");
             return KEEL_STEP_DONE;
         }
         keel_os_lock_acquire(r->lock);
         if (iop->in_flight) {
             iop->orphaned = true;
             keel_os_lock_release(r->lock);
-            f->hdr.result = make_result_err(rt, "closed");
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         if (iop->win_err != 0) {
             DWORD win_err = iop->win_err;
-            iocp_op_free_locked(r, iop);
+            keel_rx_iocp_op_free_locked(r, iop);
             keel_os_lock_release(r->lock);
-            f->hdr.result = make_result_err(rt, map_sock_error((int)win_err));
+            f->hdr.result = keel_rx_make_result_err(rt, keel_rx_map_sock_error((int)win_err));
             return KEEL_STEP_DONE;
         }
         size_t nbytes = (size_t)iop->transferred;
@@ -2921,26 +1763,26 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         if (nbytes > sizeof(stack_copy)) {
             copy_buf = (uint8_t *)malloc(nbytes);
             if (!copy_buf) {
-                iocp_op_free_locked(r, iop);
+                keel_rx_iocp_op_free_locked(r, iop);
                 keel_os_lock_release(r->lock);
-                f->hdr.result = make_result_err(rt, "io error");
+                f->hdr.result = keel_rx_make_result_err(rt, "io error");
                 return KEEL_STEP_DONE;
             }
         }
         if (nbytes > 0 && iop->buf) memcpy(copy_buf, iop->buf, nbytes);
-        iocp_op_free_locked(r, iop);
+        keel_rx_iocp_op_free_locked(r, iop);
         keel_os_lock_release(r->lock);
 
         size_t mark = rt->temp_root_count;
         KeelObjBytes *bs = keel_alloc_bytes_copy(rt, copy_buf, nbytes);
         if (copy_buf != stack_copy) free(copy_buf);
         size_t r_bs = keel_gc_root_push(rt, keel_val_obj(&bs->hdr));
-        f->hdr.result = make_result_ok_rooted(rt, r_bs);
+        f->hdr.result = keel_rx_make_result_ok_rooted(rt, r_bs);
         keel_gc_root_pop(rt, mark);
         return KEEL_STEP_DONE;
 #else
         KeelVal res = keel_val_unit();
-        if (try_read_or_park(rt, r, f->hdr.slots[0].payload, f->hdr.slots[1].payload, &res)) {
+        if (keel_rx_try_read_or_park(rt, r, f->hdr.slots[0].payload, f->hdr.slots[1].payload, &res)) {
             f->hdr.result = res;
             return KEEL_STEP_DONE;
         }
@@ -2952,29 +1794,29 @@ int32_t keel_reactor_step_cont(KeelRt *rt, KeelFrame *f) {
         KeelIocpOp *iop = (KeelIocpOp *)(uintptr_t)f->cont_i64;
         f->cont_i64 = 0;
         if (!iop) {
-            f->hdr.result = make_result_err(rt, "io error");
+            f->hdr.result = keel_rx_make_result_err(rt, "io error");
             return KEEL_STEP_DONE;
         }
         keel_os_lock_acquire(r->lock);
         if (iop->in_flight) {
             iop->orphaned = true;
             keel_os_lock_release(r->lock);
-            f->hdr.result = make_result_err(rt, "closed");
+            f->hdr.result = keel_rx_make_result_err(rt, "closed");
             return KEEL_STEP_DONE;
         }
         DWORD win_err = iop->win_err;
         DWORD xfer = iop->transferred;
-        iocp_op_free_locked(r, iop);
+        keel_rx_iocp_op_free_locked(r, iop);
         keel_os_lock_release(r->lock);
         if (win_err != 0) {
-            f->hdr.result = make_result_err(rt, map_sock_error((int)win_err));
+            f->hdr.result = keel_rx_make_result_err(rt, keel_rx_map_sock_error((int)win_err));
             return KEEL_STEP_DONE;
         }
-        f->hdr.result = make_result_ok_val(rt, keel_val_int((int64_t)xfer));
+        f->hdr.result = keel_rx_make_result_ok_val(rt, keel_val_int((int64_t)xfer));
         return KEEL_STEP_DONE;
 #else
         KeelVal res = keel_val_unit();
-        if (try_write_or_park(rt, r, f->hdr.slots[0].payload, f->hdr.slots[1], &res)) {
+        if (keel_rx_try_write_or_park(rt, r, f->hdr.slots[0].payload, f->hdr.slots[1], &res)) {
             f->hdr.result = res;
             return KEEL_STEP_DONE;
         }
@@ -2989,7 +1831,7 @@ void keel_reactor_cont_on_panic(KeelRt *rt, KeelFrame *f) {
     KeelReactor *r = rt->exec->reactor;
     KeelNetOpKind kind = (KeelNetOpKind)f->cont_aux0;
     ReactorWakeBatch wakes;
-    wake_batch_init(&wakes);
+    keel_rx_wake_batch_init(&wakes);
     KeelWaitToken *unlinked_tok = NULL;
 
     keel_os_lock_acquire(r->lock);
@@ -3005,18 +1847,18 @@ void keel_reactor_cont_on_panic(KeelRt *rt, KeelFrame *f) {
             }
         }
         if (iop->in_flight) {
-            iocp_cancel_op_locked(r, iop);
+            keel_rx_iocp_cancel_op_locked(r, iop);
         } else {
-            iocp_op_free_locked(r, iop);
+            keel_rx_iocp_op_free_locked(r, iop);
         }
     }
 #endif
     if (kind == KEEL_NET_OP_CONNECT) {
         int64_t hid = f->hdr.slots[0].payload;
         uint32_t sidx = 0u;
-        KeelNetSlot *s = lookup_slot_locked(r, hid, &sidx, NULL);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, hid, &sidx, NULL);
         if (s && s->kind == KEEL_NET_CONNECTING) {
-            close_slot_detach_locked(r, sidx, &wakes);
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
         }
     }
     keel_os_lock_release(r->lock);
@@ -3025,8 +1867,8 @@ void keel_reactor_cont_on_panic(KeelRt *rt, KeelFrame *f) {
         keel_sched_q_external_dec(rt->exec, 1u);
         keel_token_release(unlinked_tok);
     }
-    wake_batch_dispatch_unlocked(rt->exec, &wakes);
-    wake_batch_fini(&wakes);
+    keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+    keel_rx_wake_batch_fini(&wakes);
 }
 
 /* ============================================================================
@@ -3049,7 +1891,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
     }
     KeelReactor *r = ensure_reactor(rt);
     if (!r) {
-        frame->hdr.slots[dst] = make_result_err(rt, "io error");
+        frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
         return KEEL_OK;
     }
 
@@ -3063,75 +1905,75 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         int family = AF_INET;
         if (!parse_sockaddr((KeelObjString *)h0, frame->hdr.slots[args[1]].payload, true,
                             &ss, &slen, &family)) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid address");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid address");
             return KEEL_OK;
         }
 #if defined(KEEL_REACTOR_IOCP)
-        keel_sock_t fd = iocp_create_socket(family);
+        keel_sock_t fd = keel_rx_iocp_create_socket(family);
         if (fd == KEEL_INVALID_SOCK) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(keel_sock_errno()));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(keel_sock_errno()));
             return KEEL_OK;
         }
         if (bind(fd, (struct sockaddr *)&ss, (int)slen) != 0 || listen(fd, 128) != 0) {
             int e = keel_sock_errno();
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(e));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(e));
             return KEEL_OK;
         }
         ReactorWakeBatch wakes;
-        wake_batch_init(&wakes);
+        keel_rx_wake_batch_init(&wakes);
         keel_os_lock_acquire(r->lock);
         uint32_t sidx = 0u;
-        int64_t hid = alloc_slot_locked(r, rt, KEEL_NET_LISTENER, fd, &sidx);
+        int64_t hid = keel_rx_alloc_slot_locked(r, rt, KEEL_NET_LISTENER, fd, &sidx);
         if (hid == 0) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
+            keel_rx_wake_batch_fini(&wakes);
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
-        KeelNetSlot *ls = slot_ptr_locked(r, sidx);
+        KeelNetSlot *ls = keel_rx_slot_ptr_locked(r, sidx);
         ls->family = family;
-        if (!iocp_bind_slot_locked(r, sidx)) {
-            close_slot_detach_locked(r, sidx, &wakes);
+        if (!keel_rx_iocp_bind_slot_locked(r, sidx)) {
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
             keel_os_lock_release(r->lock);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+            keel_rx_wake_batch_fini(&wakes);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
         keel_os_lock_release(r->lock);
-        wake_batch_fini(&wakes);
-        frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_int(hid));
+        keel_rx_wake_batch_fini(&wakes);
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_int(hid));
         return KEEL_OK;
 #else
         keel_sock_t fd = socket(family, SOCK_STREAM, 0);
         if (fd == KEEL_INVALID_SOCK) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(keel_sock_errno()));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(keel_sock_errno()));
             return KEEL_OK;
         }
         int one = 1;
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (socklen_t)sizeof(one));
-        if (!set_socket_nonblock_cloexec(fd)) {
+        if (!keel_rx_set_socket_nonblock_cloexec(fd)) {
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
         if (bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, 128) != 0) {
             int e = keel_sock_errno();
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(e));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(e));
             return KEEL_OK;
         }
         keel_os_lock_acquire(r->lock);
-        int64_t hid = alloc_slot_locked(r, rt, KEEL_NET_LISTENER, fd, NULL);
+        int64_t hid = keel_rx_alloc_slot_locked(r, rt, KEEL_NET_LISTENER, fd, NULL);
         keel_os_lock_release(r->lock);
         if (hid == 0) {
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
-        frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_int(hid));
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_int(hid));
         return KEEL_OK;
 #endif
     }
@@ -3144,7 +1986,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         KeelVal res = keel_val_unit();
 #if defined(KEEL_REACTOR_IOCP)
         KeelIocpOp *iop = NULL;
-        if (!iocp_submit_accept(rt, r, hid, &res, &iop)) {
+        if (!keel_rx_iocp_submit_accept(rt, r, hid, &res, &iop)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3157,7 +1999,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         keel_task_push_frame(rt->current_task, cf);
         return KEEL_STEP_SUSPENDED;
 #else
-        if (try_accept_or_park(rt, r, hid, &res)) {
+        if (keel_rx_try_accept_or_park(rt, r, hid, &res)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3181,14 +2023,14 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         int family = AF_INET;
         if (!parse_sockaddr((KeelObjString *)h0, frame->hdr.slots[args[1]].payload, false,
                             &ss, &slen, &family)) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid address");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid address");
             return KEEL_OK;
         }
 #if defined(KEEL_REACTOR_IOCP)
         KeelVal err_res = keel_val_unit();
         int64_t hid = 0;
         KeelIocpOp *iop = NULL;
-        if (!iocp_submit_connect(rt, r, &ss, slen, family, &err_res, &hid, &iop)) {
+        if (!keel_rx_iocp_submit_connect(rt, r, &ss, slen, family, &err_res, &hid, &iop)) {
             frame->hdr.slots[dst] = err_res;
             return KEEL_OK;
         }
@@ -3203,60 +2045,60 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
 #else
         keel_sock_t fd = socket(family, SOCK_STREAM, 0);
         if (fd == KEEL_INVALID_SOCK) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(keel_sock_errno()));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(keel_sock_errno()));
             return KEEL_OK;
         }
-        if (!set_socket_nonblock_cloexec(fd)) {
+        if (!keel_rx_set_socket_nonblock_cloexec(fd)) {
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
         int cr = connect(fd, (struct sockaddr *)&ss, slen);
         if (cr == 0) {
             keel_os_lock_acquire(r->lock);
-            int64_t hid = alloc_slot_locked(r, rt, KEEL_NET_STREAM, fd, NULL);
+            int64_t hid = keel_rx_alloc_slot_locked(r, rt, KEEL_NET_STREAM, fd, NULL);
             keel_os_lock_release(r->lock);
             if (hid == 0) {
                 keel_sock_close(fd);
-                frame->hdr.slots[dst] = make_result_err(rt, "io error");
+                frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
                 return KEEL_OK;
             }
-            frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_int(hid));
+            frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_int(hid));
             return KEEL_OK;
         }
         int e = keel_sock_errno();
-        if (!is_wouldblock_err(e)) {
+        if (!keel_rx_is_wouldblock_err(e)) {
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(e));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(e));
             return KEEL_OK;
         }
         ReactorWakeBatch wakes;
-        wake_batch_init(&wakes);
+        keel_rx_wake_batch_init(&wakes);
         KeelWaitToken *parked_tok = NULL;
         /* H1: Reserve external credit strictly BEFORE acquiring r->lock & registering waiter. */
         keel_sched_q_external_inc(rt->exec);
         keel_os_lock_acquire(r->lock);
         uint32_t sidx = 0u;
-        int64_t hid = alloc_slot_locked(r, rt, KEEL_NET_CONNECTING, fd, &sidx);
+        int64_t hid = keel_rx_alloc_slot_locked(r, rt, KEEL_NET_CONNECTING, fd, &sidx);
         if (hid == 0) {
             keel_os_lock_release(r->lock);
             keel_sched_q_external_dec(rt->exec, 1u);
-            wake_batch_fini(&wakes);
+            keel_rx_wake_batch_fini(&wakes);
             keel_sock_close(fd);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
-        if (!park_on_slot_locked(rt, r, sidx, true, &parked_tok)) {
-            close_slot_detach_locked(r, sidx, &wakes);
+        if (!keel_rx_park_on_slot_locked(rt, r, sidx, true, &parked_tok)) {
+            keel_rx_close_slot_detach_locked(r, sidx, &wakes);
             keel_os_lock_release(r->lock);
             keel_sched_q_external_dec(rt->exec, 1u);
-            wake_batch_dispatch_unlocked(rt->exec, &wakes);
-            wake_batch_fini(&wakes);
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+            keel_rx_wake_batch_fini(&wakes);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
         keel_os_lock_release(r->lock);
-        wake_batch_fini(&wakes);
+        keel_rx_wake_batch_fini(&wakes);
 
 #if defined(KEEL_REACTOR_POLL)
         keel_reactor_wake(r);
@@ -3282,7 +2124,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         KeelVal res = keel_val_unit();
 #if defined(KEEL_REACTOR_IOCP)
         KeelIocpOp *iop = NULL;
-        if (!iocp_submit_read(rt, r, hid, max_b, &res, &iop)) {
+        if (!keel_rx_iocp_submit_read(rt, r, hid, max_b, &res, &iop)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3296,7 +2138,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         keel_task_push_frame(rt->current_task, cf);
         return KEEL_STEP_SUSPENDED;
 #else
-        if (try_read_or_park(rt, r, hid, max_b, &res)) {
+        if (keel_rx_try_read_or_park(rt, r, hid, max_b, &res)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3320,7 +2162,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         KeelVal res = keel_val_unit();
 #if defined(KEEL_REACTOR_IOCP)
         KeelIocpOp *iop = NULL;
-        if (!iocp_submit_write(rt, r, hid, bval, &res, &iop)) {
+        if (!keel_rx_iocp_submit_write(rt, r, hid, bval, &res, &iop)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3333,7 +2175,7 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         keel_task_push_frame(rt->current_task, cf);
         return KEEL_STEP_SUSPENDED;
 #else
-        if (try_write_or_park(rt, r, hid, bval, &res)) {
+        if (keel_rx_try_write_or_park(rt, r, hid, bval, &res)) {
             frame->hdr.slots[dst] = res;
             return KEEL_OK;
         }
@@ -3354,21 +2196,21 @@ int32_t keel_rt_async_io_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const cha
         }
         int64_t ms = frame->hdr.slots[args[0]].payload;
         if (ms < 0) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid argument");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid argument");
             return KEEL_OK;
         }
         if (ms == 0) {
-            KeelVal ok_u = make_result_ok_val(rt, keel_val_unit());
+            KeelVal ok_u = keel_rx_make_result_ok_val(rt, keel_val_unit());
             frame->hdr.pc = next_pc;
             frame->resume_dst = dst;
             keel_sched_park_yield(rt, rt->current_task, ok_u);
             return KEEL_STEP_SUSPENDED;
         }
-        uint64_t now = monotonic_ms(r);
+        uint64_t now = keel_rx_monotonic_ms(r);
         uint64_t u_ms = (uint64_t)ms;
         uint64_t dl = (UINT64_MAX - now < u_ms) ? UINT64_MAX : (now + u_ms);
         if (!park_on_timer(rt, r, dl)) {
-            frame->hdr.slots[dst] = make_result_err(rt, "io error");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "io error");
             return KEEL_OK;
         }
         frame->hdr.pc = next_pc;
@@ -3398,27 +2240,27 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
             return keel_raise_fatal_span_id(rt, "invalid verified IR: net.close", span_id);
         }
         if (!r) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         ReactorWakeBatch wakes;
-        wake_batch_init(&wakes);
+        keel_rx_wake_batch_init(&wakes);
         const char *err_tag = NULL;
         uint32_t sidx = 0u;
         keel_os_lock_acquire(r->lock);
-        KeelNetSlot *s = lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            wake_batch_fini(&wakes);
-            frame->hdr.slots[dst] = make_result_err(rt, err_tag);
+            keel_rx_wake_batch_fini(&wakes);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, err_tag);
             return KEEL_OK;
         }
-        close_slot_detach_locked(r, sidx, &wakes);
+        keel_rx_close_slot_detach_locked(r, sidx, &wakes);
         keel_os_lock_release(r->lock);
 
-        wake_batch_dispatch_unlocked(rt->exec, &wakes);
-        wake_batch_fini(&wakes);
-        frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_unit());
+        keel_rx_wake_batch_dispatch_unlocked(rt->exec, &wakes);
+        keel_rx_wake_batch_fini(&wakes);
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_unit());
         return KEEL_OK;
     }
 
@@ -3428,7 +2270,7 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
             return keel_raise_fatal_span_id(rt, "invalid verified IR: net.shutdown_write", span_id);
         }
         if (!r) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         const char *err_tag = NULL;
@@ -3436,15 +2278,15 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         int sr = 0;
         int err_no = 0;
         keel_os_lock_acquire(r->lock);
-        KeelNetSlot *s = lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, err_tag);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, err_tag);
             return KEEL_OK;
         }
         if (s->kind != KEEL_NET_STREAM) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
 #ifdef _WIN32
@@ -3455,10 +2297,10 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         if (sr != 0) err_no = keel_sock_errno();
         keel_os_lock_release(r->lock);
         if (sr != 0) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(err_no));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(err_no));
             return KEEL_OK;
         }
-        frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_unit());
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_unit());
         return KEEL_OK;
     }
 
@@ -3469,7 +2311,7 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
             return keel_raise_fatal_span_id(rt, "invalid verified IR: net addr", span_id);
         }
         if (!r) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         const char *err_tag = NULL;
@@ -3479,16 +2321,16 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         int gr = 0;
         int err_no = 0;
         keel_os_lock_acquire(r->lock);
-        KeelNetSlot *s = lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, err_tag);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, err_tag);
             return KEEL_OK;
         }
         if (is_peer ? (s->kind != KEEL_NET_STREAM)
                     : (s->kind != KEEL_NET_LISTENER && s->kind != KEEL_NET_STREAM)) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         gr = is_peer ? getpeername(s->fd, (struct sockaddr *)&ss, &slen)
@@ -3497,13 +2339,13 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         keel_os_lock_release(r->lock);
 
         if (gr != 0) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(err_no));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(err_no));
             return KEEL_OK;
         }
         char ip_buf[INET6_ADDRSTRLEN];
         int64_t port = 0;
-        if (!format_sockaddr(&ss, ip_buf, sizeof(ip_buf), &port)) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid address");
+        if (!keel_rx_format_sockaddr(&ss, ip_buf, sizeof(ip_buf), &port)) {
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid address");
             return KEEL_OK;
         }
         size_t mark = rt->temp_root_count;
@@ -3511,9 +2353,9 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         size_t r_ip = keel_gc_root_push(rt, keel_val_obj(&ip_s->hdr));
         size_t r_pt = keel_gc_root_push(rt, keel_val_int(port));
         size_t tup_roots[2] = { r_ip, r_pt };
-        KeelObjTuple *tup = alloc_net_tuple_rooted(rt, tup_roots, 2);
+        KeelObjTuple *tup = keel_rx_alloc_net_tuple_rooted(rt, tup_roots, 2);
         size_t r_tup = keel_gc_root_push(rt, keel_val_obj(&tup->hdr));
-        frame->hdr.slots[dst] = make_result_ok_rooted(rt, r_tup);
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_rooted(rt, r_tup);
         keel_gc_root_pop(rt, mark);
         return KEEL_OK;
     }
@@ -3525,7 +2367,7 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
             return keel_raise_fatal_span_id(rt, "invalid verified IR: net.tcp_set_nodelay", span_id);
         }
         if (!r) {
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         const char *err_tag = NULL;
@@ -3534,15 +2376,15 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         int sr = 0;
         int err_no = 0;
         keel_os_lock_acquire(r->lock);
-        KeelNetSlot *s = lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
+        KeelNetSlot *s = keel_rx_lookup_slot_locked(r, frame->hdr.slots[args[0]].payload, &sidx, &err_tag);
         if (!s) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, err_tag);
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, err_tag);
             return KEEL_OK;
         }
         if (s->kind != KEEL_NET_STREAM) {
             keel_os_lock_release(r->lock);
-            frame->hdr.slots[dst] = make_result_err(rt, "invalid handle");
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, "invalid handle");
             return KEEL_OK;
         }
         sr = setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, (socklen_t)sizeof(on));
@@ -3550,10 +2392,10 @@ int32_t keel_reactor_sync_op(KeelRt *rt, KeelFrame *frame, int32_t dst, const ch
         keel_os_lock_release(r->lock);
 
         if (sr != 0) {
-            frame->hdr.slots[dst] = make_result_err(rt, map_sock_error(err_no));
+            frame->hdr.slots[dst] = keel_rx_make_result_err(rt, keel_rx_map_sock_error(err_no));
             return KEEL_OK;
         }
-        frame->hdr.slots[dst] = make_result_ok_val(rt, keel_val_unit());
+        frame->hdr.slots[dst] = keel_rx_make_result_ok_val(rt, keel_val_unit());
         return KEEL_OK;
     }
 

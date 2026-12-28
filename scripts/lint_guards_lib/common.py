@@ -128,7 +128,7 @@ ISO_STDLIB_HEADERS = frozenset({
 ALLOWED_RUNTIME_THREAD_FILES = frozenset({
     "runtime/native/keel_sched.c",
     "runtime/native/keel_par.c",
-    "runtime/native/keel_host_os.c",
+    "runtime/native/keel_host_win.c",
 })
 
 REQUIRED_GITATTR_PATTERNS = (
