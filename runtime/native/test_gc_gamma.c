@@ -1692,6 +1692,187 @@ static int32_t fn_p3_trap7_budget_main(KeelRt *rt, KeelFrame *f) {
     }
 }
 
+static int32_t fn_p3_trap8_desc_local(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: drained, slot 1: desc_local_shard */
+    f->hdr.slots[2] = keel_val_int((int64_t)rt->shard_id);
+    int32_t sa[2] = { 1, 2 };
+    keel_rt_atomic_op(rt, f, 3, "store", sa, 2, 0);
+    int32_t dcaps[1] = { 0 };
+    keel_rt_closure_make(rt, f, 3, 6, dcaps, 1); /* fn_p3_grandchild_defer */
+    keel_rt_defer_push(rt, f, 4, 3);
+    keel_rt_lit_str(rt, f, 5, "desc-local-boom", 15);
+    return keel_rt_panic(rt, f, 5, 0);
+}
+
+static int32_t fn_p3_trap8_desc_remote(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: drained, slot 1: desc_remote_shard, slot 2: ready_ch, slot 3: block_ch */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[4] = keel_val_int((int64_t)rt->shard_id);
+        int32_t sa[2] = { 1, 4 };
+        keel_rt_atomic_op(rt, f, 5, "store", sa, 2, 0);
+        int32_t dcaps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 5, 6, dcaps, 1); /* fn_p3_grandchild_defer */
+        keel_rt_defer_push(rt, f, 6, 5);
+        f->hdr.slots[7] = keel_val_int(1);
+        int32_t sargs[2] = { 2, 7 };
+        st = keel_rt_channel_op(rt, f, 6, "send", sargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 3 };
+        st = keel_rt_channel_op(rt, f, 6, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap8_hop_root(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=drained, 1=hop2_shard, 2=desc_remote_shard, 3=desc_local_shard,
+     *        4=ready_ch, 5=task_ch, 6=block_ch */
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[7] = keel_val_int((int64_t)rt->shard_id);
+        int32_t sa[2] = { 1, 7 };
+        keel_rt_atomic_op(rt, f, 8, "store", sa, 2, 0);
+        int32_t rcaps[4] = { 0, 2, 4, 6 };
+        keel_rt_closure_make(rt, f, 8, 4, rcaps, 4); /* fn_p3_trap8_desc_remote (rr=3 -> worker 1) */
+        keel_rt_async_spawn(rt, f, 9, 8, 0);
+        int32_t lcaps[2] = { 0, 3 };
+        keel_rt_closure_make(rt, f, 8, 5, lcaps, 2); /* fn_p3_trap8_desc_local (rr=4 -> root 0) */
+        keel_rt_async_spawn(rt, f, 9, 8, 0);
+        int32_t sargs[2] = { 5, 9 };
+        int32_t st = keel_rt_channel_op(rt, f, 8, "send", sargs, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap8_hop_worker(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=drained, 1=hop1_shard, 2=hop2_shard, 3=desc_remote_shard,
+     *        4=desc_local_shard, 5=ready_ch, 6=task_ch, 7=block_ch */
+    f->hdr.slots[8] = keel_val_int((int64_t)rt->shard_id);
+    int32_t sa[2] = { 1, 8 };
+    keel_rt_atomic_op(rt, f, 9, "store", sa, 2, 0);
+    int32_t hcaps[7] = { 0, 2, 3, 4, 5, 6, 7 };
+    keel_rt_closure_make(rt, f, 9, 3, hcaps, 7); /* fn_p3_trap8_hop_root (rr=2 -> root 0) */
+    keel_rt_async_spawn(rt, f, 10, 9, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_trap8_scope_body(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=drained, 1=hop1_shard, 2=hop2_shard, 3=desc_remote_shard,
+     *        4=desc_local_shard, 5=scope (unused) */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        keel_rt_channel_op(rt, f, 6, "new", NULL, 0, 0, 0); /* ready_ch */
+        keel_rt_channel_op(rt, f, 7, "new", NULL, 0, 0, 0); /* task_ch */
+        keel_rt_channel_op(rt, f, 8, "new", NULL, 0, 0, 0); /* block_ch */
+        int32_t wcaps[8] = { 0, 1, 2, 3, 4, 6, 7, 8 };
+        keel_rt_closure_make(rt, f, 9, 2, wcaps, 8); /* fn_p3_trap8_hop_worker (rr=1 -> worker 1) */
+        keel_rt_async_spawn(rt, f, 10, 9, 0);
+        int32_t rargs[1] = { 6 };
+        st = keel_rt_channel_op(rt, f, 11, "recv", rargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t rargs[1] = { 7 };
+        st = keel_rt_channel_op(rt, f, 11, "recv", rargs, 1, 0, 2);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 2: {
+        KeelObjVariant *opt = (KeelObjVariant *)keel_val_as_obj(f->hdr.slots[11]);
+        KeelObjTask *desc_local = (opt && opt->hdr.kind == KEEL_OBJ_VARIANT && opt->len == 1u)
+            ? (KeelObjTask *)keel_val_as_obj(opt->items[0]) : NULL;
+        CHECK(desc_local && desc_local->hdr.kind == KEEL_OBJ_TASK &&
+              desc_local->is_remote_proxy && desc_local->shared,
+              "p3 trap8 desc_local received over channel is a proxy");
+        if (desc_local && desc_local->hdr.kind == KEEL_OBJ_TASK && desc_local->shared &&
+            keel_atomic_load_u32(&desc_local->shared->done) == 0u) {
+            f->hdr.slots[9] = keel_val_unit();
+            return keel_rt_async_await(rt, f, 12, 9, 0, 2);
+        }
+        CHECK(!desc_local || desc_local->hdr.kind != KEEL_OBJ_TASK || !desc_local->shared ||
+              keel_atomic_load_u32(&desc_local->shared->joined) == 0u,
+              "p3 trap8 desc_local remained unjoined before scope drain");
+        int32_t jargs[1] = { 10 };
+        st = keel_rt_task_op(rt, f, 12, "join", jargs, 1, 0, 3);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default:
+        f->hdr.result = keel_val_int(99);
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap8_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=drained, 1=hop1_shard, 2=hop2_shard, 3=desc_remote_shard,
+     *        4=desc_local_shard, 5=tmp, 6=scope_res, 7=err, 8=tmp2 */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[5] = keel_val_int(0);
+        int32_t a0[1] = { 5 };
+        keel_rt_atomic_op(rt, f, 0, "new", a0, 1, 0);
+        f->hdr.slots[5] = keel_val_int(-1);
+        keel_rt_atomic_op(rt, f, 1, "new", a0, 1, 0);
+        keel_rt_atomic_op(rt, f, 2, "new", a0, 1, 0);
+        keel_rt_atomic_op(rt, f, 3, "new", a0, 1, 0);
+        keel_rt_atomic_op(rt, f, 4, "new", a0, 1, 0);
+        keel_rt_recover_enter(rt, f, 5, 2, 7);
+        int32_t caps[5] = { 0, 1, 2, 3, 4 };
+        keel_rt_closure_make(rt, f, 5, 1, caps, 5); /* fn_p3_trap8_scope_body */
+        st = keel_rt_async_scope(rt, f, 6, 5, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1:
+        CHECK(false, "p3 trap8 scope must propagate desc-local-boom");
+        return KEEL_STEP_DONE;
+    case 2: {
+        keel_rt_field_get(rt, f, 5, 7, "primary", 0);
+        KeelObjString *prim = (KeelObjString *)keel_val_as_obj(f->hdr.slots[5]);
+        CHECK(prim && strcmp(prim->data, "desc-local-boom") == 0,
+              "p3 trap8 propagated local descendant panic from imported root wrapper");
+        int32_t la0[1] = { 0 };
+        keel_rt_atomic_op(rt, f, 8, "load", la0, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 2,
+              "p3 trap8 drained both remote and local descendants via shared scope");
+        int32_t la1[1] = { 1 };
+        keel_rt_atomic_op(rt, f, 8, "load", la1, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 1, "p3 trap8 hop1 ran on worker shard 1");
+        int32_t la2[1] = { 2 };
+        keel_rt_atomic_op(rt, f, 8, "load", la2, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 0, "p3 trap8 hop2 ran on root shard 0");
+        int32_t la3[1] = { 3 };
+        keel_rt_atomic_op(rt, f, 8, "load", la3, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 1, "p3 trap8 desc_remote ran on worker shard 1");
+        int32_t la4[1] = { 4 };
+        keel_rt_atomic_op(rt, f, 8, "load", la4, 1, 0);
+        CHECK(f->hdr.slots[8].payload == 0, "p3 trap8 desc_local ran on root shard 0");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
+    default:
+        return KEEL_STEP_DONE;
+    }
+}
+
 #endif /* !__wasi__ */
 
 void test_gamma_phase3(void) {
@@ -1892,6 +2073,38 @@ void test_gamma_phase3(void) {
         CHECK(keel_atomic_load_u64(&rt->exec->shared_live_count) > 0u &&
               keel_atomic_load_u64(&rt->exec->shared_est_bytes) > 0u,
               "p3 trap7b accounting tracked live cycle bytes prior to teardown");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 8: Bug B — root -> worker -> root -> descendant shared-scope drain */
+    {
+        static const int32_t p012345[6] = { 0, 1, 2, 3, 4, 5 };
+        static const int32_t p0123456[7] = { 0, 1, 2, 3, 4, 5, 6 };
+        static const int32_t p01234567[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        static const KeelFnDesc fns[] = {
+            { "main",        fn_p3_trap8_main,        0, NULL,      9,  0 },
+            { "scope_body",  fn_p3_trap8_scope_body,  6, p012345,   13, 0 },
+            { "hop_worker",  fn_p3_trap8_hop_worker,  8, p01234567, 11, 0 },
+            { "hop_root",    fn_p3_trap8_hop_root,    7, p0123456,  10, 0 },
+            { "desc_remote", fn_p3_trap8_desc_remote, 4, p0123,     8,  0 },
+            { "desc_local",  fn_p3_trap8_desc_local,  2, p01,       6,  0 },
+            { "inc_defer",   fn_p3_grandchild_defer,  1, p0,        4,  0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 7, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 2u;
+        keel_atomic_store_u32(&rt->exec->spawn_rr, 1u);
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        if (!ok || fail != NULL) {
+            fprintf(stderr, "p3 trap8 failed: ok=%d primary=%s\n",
+                    (int)ok, (fail && fail->primary) ? fail->primary->data : "null");
+        }
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 1,
+              "p3 trap8 root->worker->root->descendant shared-scope drain passed");
         keel_rt_destroy(rt);
     }
 #endif
