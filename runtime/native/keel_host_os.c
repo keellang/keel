@@ -637,7 +637,7 @@ static const char *prepare_process(KeelHostProcess *p, KeelFrame *frame, const i
 #ifdef __wasi__
 const char *keel_host_run_process(KeelHostProcess *p) {
     (void)p;
-    return "unsupported";
+    return "io error";
 }
 #endif
 
