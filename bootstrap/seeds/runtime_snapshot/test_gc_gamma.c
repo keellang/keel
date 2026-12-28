@@ -1766,6 +1766,11 @@ static int32_t fn_p3_trap8_hop_root(KeelRt *rt, KeelFrame *f) {
         int32_t lcaps[2] = { 0, 3 };
         keel_rt_closure_make(rt, f, 8, 5, lcaps, 2); /* fn_p3_trap8_desc_local (rr=4 -> root 0) */
         keel_rt_async_spawn(rt, f, 9, 8, 0);
+        KeelObjTask *local = (KeelObjTask *)keel_val_as_obj(f->hdr.slots[9]);
+        CHECK(local && local->hdr.kind == KEEL_OBJ_TASK &&
+              !local->is_remote_proxy && local->shared &&
+              keel_atomic_load_u32(&local->shared->exported) == 1u,
+              "p3 trap8 imported local spawn exported before channel send");
         int32_t sargs[2] = { 5, 9 };
         int32_t st = keel_rt_channel_op(rt, f, 8, "send", sargs, 2, 0, 1);
         if (st != KEEL_OK) return st;
@@ -1889,6 +1894,107 @@ static int32_t fn_p3_trap8_main(KeelRt *rt, KeelFrame *f) {
     }
     default:
         return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap8b_spawner(KeelRt *rt, KeelFrame *f) {
+    /* slot 0: count */
+    int32_t caps[1] = { 0 };
+    keel_rt_closure_make(rt, f, 1, 2, caps, 1); /* fn_p3_grandchild_defer (queued in sc->shared) */
+    keel_rt_async_spawn(rt, f, 2, 1, 0);
+    f->hdr.result = keel_val_unit();
+    return KEEL_STEP_DONE;
+}
+
+static int32_t fn_p3_trap8b_scope_body(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=count, 1=before_major, 2=scope (unused), 3=tmp_cl, 4=tmp_task, 5=tmp_val */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        for (int i = 0; i < 7; i++) {
+            keel_atomic_store_u32(&rt->exec->spawn_rr, 0u);
+            int32_t caps[1] = { 0 };
+            keel_rt_closure_make(rt, f, 3, 2, caps, 1); /* fn_p3_grandchild_defer */
+            keel_rt_async_spawn(rt, f, 4, 3, 0);
+        }
+        CHECK(rt->exec && rt->exec->shard_count == 2u,
+              "p3 trap8b expects 2 executor shards");
+        keel_atomic_store_u32(&rt->exec->spawn_rr, 1u);
+        int32_t caps[1] = { 0 };
+        keel_rt_closure_make(rt, f, 3, 3, caps, 1); /* fn_p3_trap8b_spawner (8th entry in sc->tasks) */
+        keel_rt_async_spawn(rt, f, 4, 3, 0);
+        KeelObjTask *remote = (KeelObjTask *)keel_val_as_obj(f->hdr.slots[4]);
+        CHECK(remote && remote->hdr.kind == KEEL_OBJ_TASK && remote->is_remote_proxy && remote->shared,
+              "p3 trap8b spawner dispatched to worker shard");
+        int32_t jargs[1] = { 4 };
+        st = keel_rt_task_op(rt, f, 5, "join", jargs, 1, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    case 1: {
+        int32_t lc[1] = { 0 };
+        keel_rt_atomic_op(rt, f, 5, "load", lc, 1, 0);
+        if (f->hdr.slots[5].payload < 8) {
+            f->hdr.slots[3] = keel_val_unit();
+            return keel_rt_async_await(rt, f, 5, 3, 0, 1);
+        }
+        KeelObjScope *sc = rt->current_task ? rt->current_task->scope : NULL;
+        CHECK(sc && sc->len == 8u && sc->tasks && sc->tasks->cap == 8u,
+              "p3 trap8b owning scope task array is exactly full at cap 8");
+        size_t shared_len = 0u;
+        if (sc && sc->shared) {
+            keel_os_lock_acquire(sc->shared->os_lock);
+            shared_len = sc->shared->len;
+            keel_os_lock_release(sc->shared->os_lock);
+        }
+        CHECK(shared_len == 1u,
+              "p3 trap8b grandchild waiting in shared scope before cap 8->16 grow");
+        /* Prime nursery with a live young object, then set threshold to old_bytes + 1
+         * so keel_wrap_shared_task's old-gen alloc crosses the threshold WITHOUT firing
+         * major GC early, and scope_add_task_rooted's stressed keel_alloc_val_array(16)
+         * fires keel_gc_minor -> keel_gc_major RIGHT while proxy must remain rooted. */
+        rt->gc_stress_enabled = true;
+        KeelObjValArray *primer = keel_alloc_val_array(rt, 1);
+        f->hdr.slots[5] = keel_val_int((int64_t)rt->gc_stats.major_gcs);
+        int32_t sa[2] = { 1, 5 };
+        keel_rt_atomic_op(rt, f, 5, "store", sa, 2, 0);
+        rt->major_threshold = rt->old_bytes + 1u;
+        f->hdr.result = keel_val_obj(&primer->hdr);
+        return KEEL_STEP_DONE;
+    }
+    default:
+        f->hdr.result = keel_val_unit();
+        return KEEL_STEP_DONE;
+    }
+}
+
+static int32_t fn_p3_trap8b_main(KeelRt *rt, KeelFrame *f) {
+    /* slots: 0=count, 1=before_major, 2=tmp, 3=scope_res */
+    int32_t st;
+    switch (f->hdr.pc) {
+    case 0: {
+        f->hdr.slots[2] = keel_val_int(0);
+        int32_t a0[1] = { 2 };
+        keel_rt_atomic_op(rt, f, 0, "new", a0, 1, 0);
+        keel_rt_atomic_op(rt, f, 1, "new", a0, 1, 0);
+        int32_t caps[2] = { 0, 1 };
+        keel_rt_closure_make(rt, f, 2, 1, caps, 2); /* fn_p3_trap8b_scope_body */
+        st = keel_rt_async_scope(rt, f, 3, 2, 0, 1);
+        if (st != KEEL_OK) return st;
+        /* fallthrough */
+    }
+    default: {
+        int32_t lc[1] = { 0 };
+        keel_rt_atomic_op(rt, f, 2, "load", lc, 1, 0);
+        CHECK(f->hdr.slots[2].payload == 8,
+              "p3 trap8b all 7 local + 1 imported remote grandchild ran and drained");
+        int32_t lb[1] = { 1 };
+        keel_rt_atomic_op(rt, f, 2, "load", lb, 1, 0);
+        CHECK(rt->gc_stats.major_gcs > (uint64_t)f->hdr.slots[2].payload,
+              "p3 trap8b triggered major GC during imported-proxy array growth");
+        f->hdr.result = keel_val_int(1);
+        return KEEL_STEP_DONE;
+    }
     }
 }
 
@@ -2124,6 +2230,27 @@ void test_gamma_phase3(void) {
         }
         CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 1,
               "p3 trap8 root->worker->root->descendant shared-scope drain passed");
+        keel_rt_destroy(rt);
+    }
+
+    /* Trap 8b: Bug A — force major GC during imported-proxy scope array growth (cap 8 -> 16) */
+    {
+        static const KeelFnDesc fns[] = {
+            { "main",       fn_p3_trap8b_main,       0, NULL, 4, 0 },
+            { "scope_body", fn_p3_trap8b_scope_body, 3, p012, 6, 0 },
+            { "inc_task",   fn_p3_grandchild_defer,  1, p0,   4, 0 },
+            { "spawner",    fn_p3_trap8b_spawner,    1, p0,   4, 0 },
+        };
+        static const KeelModule mod = {
+            KEEL_NATIVE_ABI_VERSION, 2, k_sched_spans, 0, NULL, 0, NULL, 4, fns
+        };
+        KeelRt *rt = keel_rt_create(&mod, 512, false);
+        rt->exec->configured_threads = 2u;
+        KeelVal out = keel_val_unit();
+        KeelObjFailure *fail = NULL;
+        bool ok = keel_rt_run_entry(rt, "main", &out, &fail);
+        CHECK(ok && fail == NULL && out.tag == KEEL_VAL_INT && out.payload == 1,
+              "p3 trap8b imported proxy survived major GC during scope array growth");
         keel_rt_destroy(rt);
     }
 #endif
