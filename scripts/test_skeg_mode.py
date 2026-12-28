@@ -421,6 +421,29 @@ def main() -> int:
         r_scb = run([str(keel), str(d14c / "send_cb.skeg")], cwd=d14c)
         check("13f. Sendable callback forwarding w/ capture-free lambda (Astra R3 #12)", r_scb.returncode == 0, f"{r_scb.returncode} {r_scb.stdout!r} {r_scb.stderr!r}")
 
+        # 13g. Sendable rejected when tuple captures MutList (Astra R4 #12)
+        (d14c / "tuple_cap.skeg").write_text(
+            'fn go(cb) = cb()\n'
+            'let xs: MutList[Int] = MutList[Int].new()\n'
+            'let p: (MutList[Int], Int) = (xs, 7)\n'
+            'fn named() -> Int / {} = 1\n'
+            'let _ = go(named)\n'
+            'let _ = go(() => p.1)\n',
+            encoding="utf-8",
+        )
+        r_tc = run([str(keel), str(d14c / "tuple_cap.skeg")], cwd=d14c)
+        check("13g. tuple capturing MutList is non-Sendable (Astra R4 #12)", r_tc.returncode == 0, f"{r_tc.returncode} {r_tc.stdout!r} {r_tc.stderr!r}")
+
+        # 13h. match with await async.scope first and typed Result local (Astra R4 #13)
+        (d14c / "stm_var.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'let res: Result[Unit, String] = .Ok(())\n'
+            'match 0 { 1 => await async.scope { _ => fail() }, _ => res }\n',
+            encoding="utf-8",
+        )
+        r_stmv = run([str(keel), str(d14c / "stm_var.skeg")], cwd=d14c)
+        check("13h. tail match with await async.scope + typed Result local (Astra R4 #13)", r_stmv.returncode == 0, f"{r_stmv.returncode} {r_stmv.stdout!r} {r_stmv.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()
