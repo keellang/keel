@@ -145,7 +145,7 @@ def ir_expectations(binary, path, self_hosted):
 
 
 def export(binary, work):
-    kmi = golden(bytes.fromhex((FIXTURES / "golden_kmi_v1.hex").read_text()))
+    kmi = golden(bytes.fromhex((FIXTURES / "golden_kmi_v1.hex").read_text(encoding="utf-8")))
     kmi["fixtures"] = {}
     positive, negative = [], []
     programs = {name: (FIXTURES / (name + ".keel")).read_text(encoding="utf-8")
@@ -199,7 +199,7 @@ def _verify_kmi(binary, work, self_hosted, kmi):
             path.write_bytes((kmi["hex"] + "\n").encode())
             encoded = output(binary, "--kmi-roundtrip", path)
         else:
-            encoded = (FIXTURES / "golden_kmi_v1.hex").read_text()
+            encoded = (FIXTURES / "golden_kmi_v1.hex").read_text(encoding="utf-8")
         if golden(bytes.fromhex(encoded)) != {k: v for k, v in kmi.items() if k != "fixtures"}:
             return {"kmi": "KMI bytes or BLAKE2b-256 mismatch"}
     except ValueError as error:
