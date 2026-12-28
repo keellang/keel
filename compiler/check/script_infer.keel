@@ -187,16 +187,17 @@ pub fn assert_no_pt_inferred(file: ast.File, resolved: Map[(String, Int, Int, In
 
 record UnknownParam(uid: Int, fn_name: String, sig_at: diag.Span, param_idx: Int, param_name: String, at: diag.Span)
 class Flag(mut value: Bool)
-record UFState(meta: List[UnknownParam], parent: MutList[Int], evidence: MutList[Option[(t.Ty, diag.Span)]], changed: Flag)
+record UFState(meta: List[UnknownParam], parent: MutList[Int], evidence: MutList[Option[(t.Ty, diag.Span)]], send_pending: MutList[Bool], changed: Flag)
 
 fn uf_create(unknowns: List[UnknownParam]) -> UFState / Mut {
-  let parent = MutList[Int].new(); let evidence = MutList[Option[(t.Ty, diag.Span)]].new(); let mut i = 0
-  while i < unknowns.len { parent.push(i); evidence.push(.None); i = i + 1 }
-  UFState(unknowns, parent, evidence, Flag(false))
+  let parent = MutList[Int].new(); let evidence = MutList[Option[(t.Ty, diag.Span)]].new(); let send_pending = MutList[Bool].new(); let mut i = 0
+  while i < unknowns.len { parent.push(i); evidence.push(.None); send_pending.push(false); i = i + 1 }
+  UFState(unknowns, parent, evidence, send_pending, Flag(false))
 }
 
 fn uf_parent_at(uf: UFState, idx: Int) -> Int / Mut = match uf.parent.get(idx) { .Some(p) => p, .None => idx }
 fn uf_ev_at(uf: UFState, idx: Int) -> Option[(t.Ty, diag.Span)] / Mut = match uf.evidence.get(idx) { .Some(e) => e, .None => .None }
+fn uf_pend_at(uf: UFState, idx: Int) -> Bool / Mut = match uf.send_pending.get(idx) { .Some(p) => p, .None => false }
 
 fn uf_find(uf: UFState, uid: Int) -> Int / Mut {
   let mut root = uid
@@ -209,22 +210,57 @@ fn uf_find(uf: UFState, uid: Int) -> Int / Mut {
 fn uf_get_ty(uf: UFState, uid: Int) -> Option[t.Ty] / Mut =
   match uf_ev_at(uf, uf_find(uf, uid)) { .Some((ty, _)) => .Some(ty), .None => .None }
 
+fn uf_expected_ty(uf: UFState, uid: Int) -> Option[t.Ty] / Mut {
+  let r = uf_find(uf, uid)
+  match uf_ev_at(uf, r) {
+    .Some((.TFn(s, ps, rt, ef), _)) => .Some(.TFn(if uf_pend_at(uf, r) { true } else { s }, ps, rt, ef)),
+    .Some((ty, _)) => .Some(ty),
+    .None => .None
+  }
+}
+
 fn conflict_diag(u: UnknownParam, t1: t.Ty, s1: diag.Span, t2: t.Ty, s2: diag.Span) -> diag.Diag / {} =
   diag.Diag("E_TYPE",
     "conflicting inferred types for parameter '${u.param_name}' of '${u.fn_name}': ${t.show_ty(t1)} (${s1.source}:${s1.line}:${s1.col}) vs ${t.show_ty(t2)} (${s2.source}:${s2.line}:${s2.col})",
     [("parameter '${u.param_name}'", u.at), ("inferred ${t.show_ty(t1)}", s1), ("inferred ${t.show_ty(t2)}", s2)])
 
-fn uf_add_evidence(uf: UFState, uid: Int, ty: t.Ty, ev_span: diag.Span) -> Result[Unit, diag.Diag] / Mut {
+fn merge_fn_send_pending(u: UnknownParam, prev_ty: t.Ty, prev_sp: diag.Span, prev_pend: Bool,
+                         ty: t.Ty, ev_span: diag.Span, pend_send: Bool) -> Result[Option[(t.Ty, Bool)], diag.Diag] / {} =
+  match (prev_ty, ty) {
+    (.TFn(s1, p1, r1, e1), .TFn(s2, p2, r2, e2)) if prev_pend || pend_send => {
+      if p1 != p2 { return .Err(conflict_diag(u, prev_ty, prev_sp, ty, ev_span)) }
+      let jr = match t.join_ty(r1, r2) { .Some(j) if is_concrete_ty(j) => j, _ => return .Err(conflict_diag(u, prev_ty, prev_sp, ty, ev_span)) }
+      let je = t.eff_union(e1, e2)
+      let (ns, np) = if prev_pend && pend_send { (false, true) } else if prev_pend { (s2, false) } else { (s1, false) }
+      .Ok(.Some((.TFn(ns, p1, jr, je), np)))
+    },
+    _ => .Ok(.None)
+  }
+
+fn uf_add_evidence_mode(uf: UFState, uid: Int, ty: t.Ty, ev_span: diag.Span, pend_send: Bool) -> Result[Unit, diag.Diag] / Mut {
   if !is_concrete_ty(ty) { return .Ok(unit) }
   let r = uf_find(uf, uid)
+  let prev_pend = uf_pend_at(uf, r)
   match uf_ev_at(uf, r) {
-    .None => { uf.evidence.set(r, .Some((ty, ev_span))); uf.changed.value = true; .Ok(unit) },
+    .None => { uf.evidence.set(r, .Some((ty, ev_span))); uf.send_pending.set(r, pend_send); uf.changed.value = true; .Ok(unit) },
     .Some((prev_ty, prev_sp)) => {
+      match merge_fn_send_pending(uf.meta[uid], prev_ty, prev_sp, prev_pend, ty, ev_span, pend_send)? {
+        .Some((next_ty, next_pend)) => {
+          if !t.ty_eq(prev_ty, next_ty) || prev_pend != next_pend {
+            uf.evidence.set(r, .Some((next_ty, ev_span)))
+            uf.send_pending.set(r, next_pend)
+            uf.changed.value = true
+          }
+          return .Ok(unit)
+        },
+        .None => unit
+      }
       if t.ty_eq(prev_ty, ty) { return .Ok(unit) }
       match t.join_ty(prev_ty, ty) {
         .Some(joined) if is_concrete_ty(joined) => {
-          if !t.ty_eq(prev_ty, joined) {
+          if !t.ty_eq(prev_ty, joined) || prev_pend {
             uf.evidence.set(r, .Some((joined, ev_span)))
+            uf.send_pending.set(r, false)
             uf.changed.value = true
           }
           .Ok(unit)
@@ -235,20 +271,28 @@ fn uf_add_evidence(uf: UFState, uid: Int, ty: t.Ty, ev_span: diag.Span) -> Resul
   }
 }
 
+fn uf_add_evidence(uf: UFState, uid: Int, ty: t.Ty, ev_span: diag.Span) -> Result[Unit, diag.Diag] / Mut =
+  uf_add_evidence_mode(uf, uid, ty, ev_span, false)
+
 fn uf_union(uf: UFState, u1: Int, u2: Int, span: diag.Span) -> Result[Unit, diag.Diag] / Mut {
   ignore(span)
   let r1 = uf_find(uf, u1); let r2 = uf_find(uf, u2)
   if r1 == r2 { return .Ok(unit) }
-  let merged: Option[(t.Ty, diag.Span)] = match (uf_ev_at(uf, r1), uf_ev_at(uf, r2)) {
-    (.None, .None) => .None, (.Some(p), .None) => .Some(p), (.None, .Some(p)) => .Some(p),
-    (.Some((t1, s1)), .Some((t2, s2))) => if t.ty_eq(t1, t2) { .Some((t1, s1)) } else {
-      match t.join_ty(t1, t2) {
-        .Some(joined) if is_concrete_ty(joined) => .Some((joined, s1)),
-        _ => return .Err(conflict_diag(uf.meta[u1], t1, s1, t2, s2))
+  let p1 = uf_pend_at(uf, r1); let p2 = uf_pend_at(uf, r2)
+  let (merged, merged_pend): (Option[(t.Ty, diag.Span)], Bool) = match (uf_ev_at(uf, r1), uf_ev_at(uf, r2)) {
+    (.None, .None) => (.None, false), (.Some(p), .None) => (.Some(p), p1), (.None, .Some(p)) => (.Some(p), p2),
+    (.Some((t1, s1)), .Some((t2, s2))) => match merge_fn_send_pending(uf.meta[u1], t1, s1, p1, t2, s2, p2)? {
+      .Some((jt, jp)) => (.Some((jt, s1)), jp),
+      .None => if t.ty_eq(t1, t2) { (.Some((t1, s1)), false) } else {
+        match t.join_ty(t1, t2) {
+          .Some(joined) if is_concrete_ty(joined) => (.Some((joined, s1)), false),
+          _ => return .Err(conflict_diag(uf.meta[u1], t1, s1, t2, s2))
+        }
       }
     }
   }
-  if r1 < r2 { uf.parent.set(r2, r1); uf.evidence.set(r1, merged) } else { uf.parent.set(r1, r2); uf.evidence.set(r2, merged) }
+  if r1 < r2 { uf.parent.set(r2, r1); uf.evidence.set(r1, merged); uf.send_pending.set(r1, merged_pend) }
+  else { uf.parent.set(r1, r2); uf.evidence.set(r2, merged); uf.send_pending.set(r2, merged_pend) }
   uf.changed.value = true; .Ok(unit)
 }
 
@@ -257,7 +301,7 @@ fn uf_union(uf: UFState, u1: Int, u2: Int, span: diag.Span) -> Result[Unit, diag
 enum SlotSpec { SlotKnown(pt: t.ParamTy), SlotUnknown(uid: Int) }
 record FnEntry(fe_key: String, fe_name: String, fe_tparams: List[t.TParam], fe_slots: List[SlotSpec],
                fe_ret: Option[t.Ty], fe_effs: Option[t.EffRow], fe_sendable: Bool, fe_unsafe: Bool)
-enum EnvBinding { EBKnown(pt: t.ParamTy), EBUnknown(uid: Int), EBLocalFn(fe: FnEntry), EBShadowed }
+enum EnvBinding { EBKnown(pt: t.ParamTy), EBUnknown(uid: Int), EBPending(iv: InferVal), EBLocalFn(fe: FnEntry), EBShadowed }
 record LocalFnBody(lfb_key: String, lfb_tparams: Map[String, t.CapBound], lfb_is_generic: Bool,
                    lfb_slots: List[(String, SlotSpec)], lfb_usings: List[String], lfb_ret: Option[t.Ty],
                    lfb_effs: Option[t.EffRow], lfb_body: ast.Expr)
@@ -519,11 +563,12 @@ fn build_index(mod_id: graph.ModId, file: ast.File, base_cat: t.Catalog,
 
 enum InferVal {
   IVKnown(pt: t.ParamTy), IVUnknown(uid: Int), IVTuple(items: List[InferVal]),
-  IVOption(inner: Option[InferVal]), IVResult(ok: Option[InferVal], err: Option[InferVal]), IVList(elem: InferVal), IVNone
+  IVOption(inner: Option[InferVal]), IVResult(ok: Option[InferVal], err: Option[InferVal]), IVList(elem: InferVal),
+  IVPendingFn(params: List[t.ParamTy], ret: t.Ty, effs: t.EffRow), IVNone
 }
 
 fn has_unknown_iv(iv: InferVal) -> Bool / {} = match iv {
-  .IVUnknown(_) => true, .IVOption(.Some(x)) => has_unknown_iv(x), .IVList(x) => has_unknown_iv(x),
+  .IVUnknown(_) => true, .IVPendingFn(_, _, _) => true, .IVOption(.Some(x)) => has_unknown_iv(x), .IVList(x) => has_unknown_iv(x),
   .IVTuple(xs) => { let mut i = 0; while i < xs.len { if has_unknown_iv(xs[i]) { return true }; i = i + 1 }; false },
   .IVResult(a, b) => (match a { .Some(x) => has_unknown_iv(x), .None => false }) || (match b { .Some(x) => has_unknown_iv(x), .None => false }),
   _ => false
@@ -804,7 +849,7 @@ fn constrain_and_bind_pattern(ctx: WalkCtx, env: Map[String, EnvBinding], pat: a
         .IVUnknown(uid) => .Ok(put_map(env, name, .EBUnknown(uid))),
         _ => match known_param_ty_of(ctx.uf, val) {
           .Some(pt) if is_concrete_param_ty(pt) => .Ok(put_map(env, name, .EBKnown(pt))),
-          _ => .Ok(put_map(env, name, .EBShadowed))
+          _ => if has_unknown_iv(val) { .Ok(put_map(env, name, .EBPending(val))) } else { .Ok(put_map(env, name, .EBShadowed)) }
         }
       }
     },
@@ -1065,9 +1110,10 @@ fn apply_fn_entry_call(ctx: WalkCtx, fe: FnEntry, init_tsub: Map[String, t.Ty], 
     match fe.fe_slots[i] {
       .SlotKnown(pt) => ignore(infer_arg_against_param(ctx, val_args[i], pt)?),
       .SlotUnknown(target_uid) => {
-        let arg_iv = infer_expr(ctx, val_args[i], uf_get_ty(ctx.uf, target_uid))?
+        let arg_iv = infer_expr(ctx, val_args[i], uf_expected_ty(ctx.uf, target_uid))?
         match arg_iv {
           .IVUnknown(arg_uid) => uf_union(ctx.uf, target_uid, arg_uid, val_args[i].at)?,
+          .IVPendingFn(ps, rt, ef) => uf_add_evidence_mode(ctx.uf, target_uid, .TFn(false, ps, rt, ef), val_args[i].at, true)?,
           _ => match known_ty_of(ctx.uf, arg_iv) { .Some(arg_ty) if is_concrete_ty(arg_ty) => uf_add_evidence(ctx.uf, target_uid, arg_ty, val_args[i].at)?, _ => unit }
         }
       }
@@ -1425,6 +1471,8 @@ fn infer_direct_call(ctx: WalkCtx, callee: ast.Expr, name: String, type_args: Li
         .Some(.TFn(_, ps, ret, row)) => return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
         _ => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) }
       },
+      .Some(.EBPending(.IVPendingFn(ps, ret, row))) =>
+        return apply_param_list_call(ctx, no_tps, empty_map[t.Ty](), ps, .Some(ret), .Some(row), type_args, val_args, expected),
       .Some(_) => { mark_eff_unknown(ctx); walk_args_unconstrained(ctx, val_args)?; return .Ok(.IVNone) },
       .None => unit
     }
@@ -1620,7 +1668,7 @@ fn infer_var_expr(ctx: WalkCtx, e: ast.Expr, name: String) -> InferVal / Mut {
     }
   }
   match ctx.env.get(name) {
-    .Some(.EBKnown(pt)) => .IVKnown(pt), .Some(.EBUnknown(uid)) => .IVUnknown(uid),
+    .Some(.EBKnown(pt)) => .IVKnown(pt), .Some(.EBUnknown(uid)) => .IVUnknown(uid), .Some(.EBPending(iv)) => iv,
     .Some(.EBLocalFn(fe)) => fn_entry_as_val(ctx.idx, ctx.uf, fe), .Some(.EBShadowed) => .IVNone,
     .None => {
       match ctx.idx.local_consts.get(name) { .Some(ck) => return match ctx.idx.const_tys.get(ck) { .Some(ty) => .IVKnown(.PVal(ty)), .None => .IVNone }, .None => unit }
@@ -1654,8 +1702,43 @@ fn merge_cap(a: CapState, b: CapState) -> CapState / {} = match (a, b) {
   (.CapOk, .CapOk) => .CapOk
 }
 
+fn iv_mut_capture(cat: t.Catalog, uf: UFState, iv: InferVal) -> CapState / Mut = match iv {
+  .IVKnown(.PVal(ty)) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
+  .IVKnown(_) => .CapNonSend,
+  .IVUnknown(uid) => match uf_get_ty(uf, uid) {
+    .Some(ty) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
+    .None => .CapPending
+  },
+  .IVTuple(xs) => {
+    let mut acc = CapState.CapOk; let mut i = 0
+    while i < xs.len {
+      acc = merge_cap(acc, iv_mut_capture(cat, uf, xs[i]))
+      match acc { .CapNonSend => return .CapNonSend, _ => unit }
+      i = i + 1
+    }
+    acc
+  },
+  .IVList(x) => iv_mut_capture(cat, uf, x),
+  .IVOption(.Some(x)) => iv_mut_capture(cat, uf, x),
+  .IVOption(.None) => .CapOk,
+  .IVResult(a, b) => merge_cap(
+    match a { .Some(x) => iv_mut_capture(cat, uf, x), .None => .CapOk },
+    match b { .Some(x) => iv_mut_capture(cat, uf, x), .None => .CapOk }
+  ),
+  .IVPendingFn(_, _, _) => .CapPending,
+  .IVNone => .CapNonSend
+}
+
 fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], bound: Map[String, Unit], stmts: List[ast.Stmt]) -> CapState / Mut {
   let mut b = bound
+  let mut j = 0
+  while j < stmts.len {
+    match stmts[j] {
+      .SLocalFn(d) if d.fn_sig.sig_name != "_" => b = put_map(b, d.fn_sig.sig_name, unit),
+      _ => unit
+    }
+    j = j + 1
+  }
   let mut acc = CapState.CapOk
   let mut i = 0
   while i < stmts.len {
@@ -1667,7 +1750,6 @@ fn stmt_list_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBindin
       },
       .SLocalFn(d) => {
         let mut lb = b
-        if d.fn_sig.sig_name != "_" { b = put_map(b, d.fn_sig.sig_name, unit); lb = b }
         d.fn_sig.sig_params.for_each(p => match p {
           .PVal(n, _, _) if n != "_" => lb = put_map(lb, n, unit),
           .PUsing(n, _, _) if n != "_" => lb = put_map(lb, n, unit),
@@ -1718,6 +1800,7 @@ fn expr_mut_capture(cat: t.Catalog, uf: UFState, env: Map[String, EnvBinding], b
         .Some(ty) => if !cap.is_sendable(cat, empty_map[t.CapBound](), ty) { .CapNonSend } else { .CapOk },
         .None => .CapPending
       },
+      .Some(.EBPending(iv)) => iv_mut_capture(cat, uf, iv),
       .Some(.EBShadowed) => .CapNonSend,
       _ => .CapOk
     }
@@ -1824,7 +1907,7 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
             match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, lb, lbody) {
               .CapOk => true,
               .CapNonSend => false,
-              .CapPending => return .Ok(.IVNone)
+              .CapPending => return if all_c { .Ok(.IVPendingFn(ps, rt, final_effs)) } else { .Ok(.IVNone) }
             }
           }
           if all_c { .Ok(.IVKnown(.PVal(.TFn(final_send, ps, rt, final_effs)))) } else { .Ok(.IVNone) }
@@ -1842,7 +1925,7 @@ fn infer_lambda_expr(ctx: WalkCtx, lps: List[(String, diag.Span)], lbody: ast.Ex
         let final_send = match expr_mut_capture(ctx.idx.cat, ctx.uf, ctx.env, empty_map[Unit](), lbody) {
           .CapOk => true,
           .CapNonSend => false,
-          .CapPending => return .Ok(.IVNone)
+          .CapPending => return .Ok(.IVPendingFn([], rt, lam_row))
         }
         return .Ok(.IVKnown(.PVal(.TFn(final_send, [], rt, lam_row))))
       },

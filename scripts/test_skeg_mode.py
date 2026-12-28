@@ -491,6 +491,78 @@ def main() -> int:
         r_sdb = run([str(keel), str(d14c / "send_defer_bad.skeg")], cwd=d14c)
         check("13i-b. Sendable deferred capture still rejects MutList (Astra R5 #12)", r_sdb.returncode != 0, f"{r_sdb.returncode} {r_sdb.stdout!r} {r_sdb.stderr!r}")
 
+        # 13k. Sendable-only deferral does not stall return-type inference (Astra R6 #12a)
+        (d14c / "send_fp_nostall.skeg").write_text(
+            'fn go(cb) = cb()\n'
+            'fn wrap(x) = x + go(() => { let _ = x; 42 })\n'
+            'let _ = wrap\n',
+            encoding="utf-8",
+        )
+        r_sfn = run([str(keel), str(d14c / "send_fp_nostall.skeg")], cwd=d14c)
+        check("13k-a. pending Sendable preserves callback ret/eff (Astra R6 #12a)", r_sfn.returncode == 0, f"{r_sfn.returncode} {r_sfn.stdout!r} {r_sfn.stderr!r}")
+
+        # 13k-b. Pending state preserved through structural tuple binding (Astra R6 #12b)
+        (d14c / "send_tuple_pending.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(x) = {\n'
+            '  let p = (x, 0)\n'
+            '  fwd(() => { let _ = p; 42 })\n'
+            '}\n'
+            'let _ = wrap(1)\n',
+            encoding="utf-8",
+        )
+        r_stp = run([str(keel), str(d14c / "send_tuple_pending.skeg")], cwd=d14c)
+        check("13k-b. pending Sendable preserved via tuple binding (Astra R6 #12b)", r_stp.returncode == 0, f"{r_stp.returncode} {r_stp.stdout!r} {r_stp.stderr!r}")
+
+        (d14c / "send_tuple_bad.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'fn wrap(x) = {\n'
+            '  let p = (x, 0)\n'
+            '  fwd(() => { let _ = p; 42 })\n'
+            '}\n'
+            'let xs: MutList[Int] = MutList[Int].new()\n'
+            'let _ = wrap(xs)\n',
+            encoding="utf-8",
+        )
+        r_stpb = run([str(keel), str(d14c / "send_tuple_bad.skeg")], cwd=d14c)
+        check("13k-c. pending tuple binding still rejects MutList (Astra R6 #12b)", r_stpb.returncode != 0, f"{r_stpb.returncode} {r_stpb.stdout!r} {r_stpb.stderr!r}")
+
+        # 13l. Forward local-fn shadowing does not falsely capture outer MutList (Astra R6 P3)
+        (d14c / "send_fwd_local.skeg").write_text(
+            'fn run_send(cb: Sendable fn() -> Int / {}) -> Int / {} = cb()\n'
+            'fn fwd(cb) = run_send(cb)\n'
+            'let h: MutList[Int] = MutList[Int].new()\n'
+            'let _ = fwd(() => {\n'
+            '  let v = h()\n'
+            '  fn h() -> Int / {} = 42\n'
+            '  v\n'
+            '})\n',
+            encoding="utf-8",
+        )
+        r_sfl = run([str(keel), str(d14c / "send_fwd_local.skeg")], cwd=d14c)
+        check("13l. forward local-fn shadowing outer MutList stays Sendable (Astra R6 P3)", r_sfl.returncode == 0, f"{r_sfl.returncode} {r_sfl.stdout!r} {r_sfl.stderr!r}")
+
+        # 13m. Block let shadowing outer Result with another Result keeps hint (Astra R6 #13)
+        (d14c / "stm_res_shadow_res.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'let res: Result[Unit, String] = .Ok(())\n'
+            'match 0 { 1 => await async.scope { _ => fail() }, _ => { let res: Result[Unit, String] = .Ok(()); res } }\n',
+            encoding="utf-8",
+        )
+        r_rsr = run([str(keel), str(d14c / "stm_res_shadow_res.skeg")], cwd=d14c)
+        check("13m-a. tail match block let Result shadowing outer Result keeps hint (Astra R6 #13)", r_rsr.returncode == 0, f"{r_rsr.returncode} {r_rsr.stdout!r} {r_rsr.stderr!r}")
+
+        (d14c / "if_res_shadow_res.skeg").write_text(
+            'fn fail[T]() -> Result[T, String] / {} = .Err("x")\n'
+            'let res = ()\n'
+            'if false { await async.scope { _ => fail() } } else { let res: Result[Unit, String] = .Ok(()); res }\n',
+            encoding="utf-8",
+        )
+        r_irsr = run([str(keel), str(d14c / "if_res_shadow_res.skeg")], cwd=d14c)
+        check("13m-b. tail if block let Result shadowing outer Unit keeps hint (Astra R6 #13)", r_irsr.returncode == 0, f"{r_irsr.returncode} {r_irsr.stdout!r} {r_irsr.stderr!r}")
+
         # 14. Statement-level import in .skeg (Fix-B follow-up)
         d15 = tmp / "t15_stmt_imp"
         d15.mkdir()
