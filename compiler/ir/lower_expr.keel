@@ -366,6 +366,8 @@ fn eval_scoped_prefix(c: lc.Ctx, e: ast.Expr) -> Result[(lc.Ctx, ast.Expr), cfg.
             cfg.enter(frame.b, fail)
             cfg.finish(frame.b, .Unreachable)
             cfg.enter(frame.b, cont)
+          } else if frame.b.next_label == fail.label + 1 {
+            frame.b.next_label = fail.label
           }
         },
         .SDefer(body, sp) => {
@@ -395,6 +397,37 @@ fn eval_scoped_prefix(c: lc.Ctx, e: ast.Expr) -> Result[(lc.Ctx, ast.Expr), cfg.
   _ => panic("expected deferrable scoped lambda")
 }
 
+fn is_safe_scoped_atom(c: lc.Ctx, e: ast.Expr) -> Bool / {} = match e.node {
+  .ELit(_) => true,
+  .EVar(n) => match c.env.names.get(n) {
+    .Some(.Value(_, .TCell(_))) => false,
+    .Some(.Value(_, _)) => true,
+    _ => false
+  },
+  _ => false
+}
+
+fn is_safe_scoped_suffix_item(c: lc.Ctx, e: ast.Expr) -> Bool / Mut = match e.node {
+  .ELambda(_, _) => true,
+  .EBinary(op, l, r) if (op == "==" || op == "!=") &&
+    is_safe_scoped_atom(c, l) && is_safe_scoped_atom(c, r) =>
+    lc.expr_ty(c, l) == ir.IrTy.TString && lc.expr_ty(c, r) == ir.IrTy.TString,
+  _ => is_safe_scoped_atom(c, e)
+}
+
+fn safe_scoped_suffix(c: lc.Ctx, items: List[ast.Expr], start: Int) -> Bool / Mut {
+  match items[start].node {
+    .ELambda(_, _) => unit,
+    _ => return false
+  }
+  let mut i = start + 1
+  while i < items.len {
+    if !is_safe_scoped_suffix_item(c, items[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
 fn values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut {
   let mut has_defer = false
   let mut k = 0
@@ -402,7 +435,7 @@ fn values(c: lc.Ctx, items: List[ast.Expr]) -> Result[List[Int], cfg.Flow] / Mut
     if is_deferrable_scoped_lambda(c, items[k]) { has_defer = true; break }
     k = k + 1
   }
-  if !has_defer {
+  if !has_defer || safe_scoped_suffix(c, items, k) {
     let args = MutList[Int].new()
     let mut cur = c
     let mut i = 0
@@ -994,6 +1027,8 @@ fn block(c: lc.Ctx, at: diag.Span, stmts: List[ast.Stmt], tail: Bool) -> Result[
           cfg.enter(frame.b, fail)
           cfg.finish(frame.b, .Unreachable)
           cfg.enter(frame.b, cont)
+        } else if frame.b.next_label == fail.label + 1 {
+          frame.b.next_label = fail.label
         }
       },
       .SLocalFn(_) => unit,
@@ -1124,9 +1159,19 @@ fn builder(site: Call) -> Result[Int, cfg.Flow] / Mut {
   let inits: List[Int] = match args.len {
     1 => [], 2 => [sub(site.c, args[0])?], _ => panic("invalid builder arity")
   }
-  let cb = sub(site.c, args[args.len - 1])?
-  let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
-  let cur = bump_scoped(site.c, b)
+  let arg = args[args.len - 1]
+  let (cb, b, cur) = match arg.node {
+    .ELambda(_, _) => {
+      let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
+      let cur = bump_scoped(site.c, b)
+      (sub(site.c, arg)?, b, cur)
+    },
+    _ => {
+      let cb = sub(site.c, arg)?
+      let b = lc.emit(site.c, site.at, .TScopedMut(site.ty), .BuilderNew, inits)
+      (cb, b, bump_scoped(site.c, b))
+    }
+  }
   ignore(lc.emit(cur, site.at, .TUnit, .CallIndirect, [cb, b]))
   .Ok(lc.emit(site.c, site.at, site.ty, .BuilderFreeze, [b]))
 }
