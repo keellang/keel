@@ -3392,21 +3392,15 @@ static int32_t fn_fast_bail_driver(KeelRt *rt, KeelFrame *f) {
         CHECK(keel_atomic_load_ptr(&g_bail_test_mutex->owner_rt) == 0u,
               "fast-scalar par.map bailout unlocked spliced mutex frame");
         /* Confirm mutex is actually acquirable again (OS lock released, not just owner_rt cleared). */
-        keel_rt_closure_make(rt, f, 2, 0, NULL, 0);
-        f->hdr.slots[1] = keel_val_int(7);
-        keel_atomic_store_i64(&g_bail_probe_ran, 1);
-        f->hdr.slots[0] = keel_val_int(42);
         keel_rt_closure_make(rt, f, 5, 0, NULL, 0);
         int32_t wargs[2] = { 4, 5 };
         int32_t wst = keel_rt_mutex_op(rt, f, 3, "with_lock", wargs, 2, 0, 2);
-        (void)wst;
-        CHECK(keel_atomic_load_ptr(&g_bail_test_mutex->owner_rt) == 0u,
-              "re-acquired mutex unlocked cleanly");
-        g_bail_test_mutex = NULL;
-        f->hdr.result = keel_val_int(1);
-        return KEEL_STEP_DONE;
+        if (wst != KEEL_OK) return wst;
+        /* fallthrough */
     }
     case 2:
+        CHECK(keel_atomic_load_ptr(&g_bail_test_mutex->owner_rt) == 0u,
+              "re-acquired mutex unlocked cleanly");
         g_bail_test_mutex = NULL;
         f->hdr.result = keel_val_int(1);
         return KEEL_STEP_DONE;
