@@ -1,0 +1,423 @@
+package keel_compiler version "1.4.0"
+module build.runtime_cache
+
+import package std module path
+import module support.blake256 as blake
+import module support.ordered_map
+import module pkg.text
+import module llvm.llvm_compile as lc
+import module llvm.llvm_reloc as reloc
+import module build.build_cache as bc
+
+pub fn push_raw(buf: scoped mut Bytes, data: Bytes) -> Unit / {} =
+  data.with_slice(0..<data.len) { v => buf.push_slice(v) }
+
+pub fn cache_disabled(policy: bc.Policy) -> Bool / {} = match policy {
+  .CacheDisabled => true,
+  _ => false
+}
+
+pub fn cache_writable(policy: bc.Policy) -> Bool / {} = match policy {
+  .CacheReadWrite(_) => true,
+  _ => false
+}
+
+pub fn arch_tag(arch: lc.native.ArchSpec) -> String / {} = match arch {
+  .ArchHost => "host",
+  .ArchArm64 => "arm64",
+  .ArchX86_64 => "x86_64",
+  .ArchUniversal => "universal"
+}
+
+const COMPILER_ENV_VARS: List[String] = [
+  "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CPATH", "C_INCLUDE_PATH",
+  "LIBRARY_PATH", "LIB", "INCLUDE", "CC", "CFLAGS", "LDFLAGS"
+]
+
+pub fn clang_fingerprint(clang: String, opt: String, debug: Bool, extra_flags: List[String]) -> Result[String, String] / {IO, Mut} {
+  let devnull = if io.platform().0 == "windows" { "NUL" } else { "/dev/null" }
+  let args = List[String].build { out =>
+    out.push("-###"); out.push("-std=c11"); out.push(opt)
+    if debug { out.push("-g") }
+    extra_flags.for_each(f => out.push(f))
+    out.push("-x"); out.push("c"); out.push("-c"); out.push(devnull); out.push("-o"); out.push(devnull)
+  }
+  let (code, out_b, err_b) = lc.run_captured(clang, args)?
+  let out_s = text.decode(out_b)
+  let err_s = text.decode(err_b)
+  if code != 0 {
+    return .Err("clang probe failed (exit ${code}): ${bc.trim_str("${err_s}\n${out_s}")}")
+  }
+  let bin_size = match io.metadata(clang) {
+    .Ok(("file", sz)) => "${sz}",
+    .Ok(("symlink", _)) => match io.realpath(clang) {
+      .Ok(real) => match io.metadata(real) { .Ok(("file", sz)) => "${sz}", _ => "unknown" },
+      .Err(_) => "unknown"
+    },
+    _ => "missing"
+  }
+  let norm_out = if debug { bc.trim_str(out_s) } else { bc.strip_cwd_flags(bc.trim_str(out_s)) }
+  let norm_err = if debug { bc.trim_str(err_s) } else { bc.strip_cwd_flags(bc.trim_str(err_s)) }
+  let cwd = if debug { match io.current_dir() { .Ok(d) => d, .Err(_) => "" } } else { "" }
+  .Ok(bc.clang_fp_digest(clang, bin_size, opt, debug, lc.linux_ld_tag(), extra_flags, cwd, norm_out, norm_err, COMPILER_ENV_VARS))
+}
+
+fn collect_headers(rel_prefix: String, dir: String, out: MutList[(String, String)]) -> Result[Unit, String] / {IO, Mut} {
+  let raw_entries = match io.read_dir(dir) {
+    .Ok(es) => es,
+    .Err(e) => return .Err("failed reading runtime headers: ${e}")
+  }
+  let entries = ordered_map.sort_strings(raw_entries)
+  let mut i = 0
+  while i < entries.len {
+    let name = entries[i]
+    let full = path.join(dir, name)
+    let rel = if rel_prefix == "" { name } else { "${rel_prefix}/${name}" }
+    if bc.path_is_dir(full) {
+      collect_headers(rel, full, out)?
+    } else if bc.ends_with(name, ".h") {
+      out.push((rel, full))
+    }
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+pub fn runtime_headers_digest(runtime_dir: String) -> Result[String, String] / {IO, Mut} {
+  if !bc.path_is_dir(runtime_dir) {
+    return .Err("runtime directory not found: ${runtime_dir}")
+  }
+  let headers = MutList[(String, String)].new()
+  collect_headers("", runtime_dir, headers)?
+  let parts = MutList[String].new()
+  parts.push("keel-rt-headers-v2\u{0000}")
+  let mut i = 0
+  while i < headers.len {
+    let (rel, full) = headers[i]
+    let content = match io.read_file_bytes(full) {
+      .Ok(b) => b,
+      .Err(e) => return .Err("failed reading runtime headers: ${e}")
+    }
+    parts.push("${rel.byte_len()}:${rel}:${blake.hash_bytes(content)}\u{0000}")
+    i = i + 1
+  }
+  let raw = Bytes.build { buf =>
+    let mut k = 0
+    while k < parts.len {
+      push_raw(buf, parts[k].bytes())
+      k = k + 1
+    }
+  }
+  .Ok(blake.hash_bytes(raw))
+}
+
+fn write_emitted_units(units: MutList[reloc.UnitText], paths: MutList[String],
+                       ll_sizes: MutMap[String, Int], jobs: Int) -> Result[Unit, String] / {IO, Mut} {
+  if units.len == 0 { return .Ok(unit) }
+  let texts = reloc.emit_lazy_batch(units.snapshot(), jobs)
+  let mut i = 0
+  while i < texts.len {
+    ignore(ll_sizes.insert(paths[i], texts[i].byte_len()))
+    io.write_file(paths[i], texts[i])?
+    i = i + 1
+  }
+  while units.len > 0 { ignore(units.pop()); ignore(paths.pop()) }
+  .Ok(unit)
+}
+
+fn hash_units_ir_batch(units: List[reloc.LazyUnit], jobs: Int) -> List[String] / {} {
+  if jobs <= 1 || units.len < 4 {
+    return units.map(u => reloc.hash_unit_ir(u.lu_funcs))
+  }
+  let width = if units.len < jobs { units.len } else { jobs }
+  let lanes = List[Int].build { out =>
+    let mut i = 0
+    while i < 64 { out.push(i); i = i + 1 }
+  }
+  let chunks = par.map(lanes, i => {
+    if i >= width { List[String].build { _ => unit } } else {
+      let lo = i * units.len / width
+      let hi = (i + 1) * units.len / width
+      units[lo..<hi].map(u => reloc.hash_unit_ir(u.lu_funcs))
+    }
+  })
+  List[String].build { out => chunks.for_each(ch => ch.for_each(s => out.push(s))) }
+}
+
+pub fn read_c_entries(c_files: List[String]) -> Result[List[(String, Bytes)], String] / {IO, Mut} {
+  let out = MutList[(String, Bytes)].new()
+  let mut ci = 0
+  while ci < c_files.len {
+    out.push((c_files[ci], match io.read_file_bytes(c_files[ci]) { .Ok(b) => b, .Err(e) => return .Err("cannot read runtime source ${c_files[ci]}: ${e}") }))
+    ci = ci + 1
+  }
+  .Ok(out.snapshot())
+}
+
+pub record RtArchivePending(
+  rap_key: String,
+  rap_policy: bc.Policy,
+  rap_headers_digest: String,
+  rap_c_entries: List[(String, Bytes)],
+  rap_obj_paths: List[String]
+)
+
+pub fn publish_rt_archive(
+  clang_bin: String, runtime_dir: String, pend: RtArchivePending, temps: MutList[String]
+) -> Result[String, String] / {IO, Mut} {
+  let staged_arc = bc.create_staging_path(pend.rap_policy, "keel-rtlib", bc.rt_archive_ext())?
+  temps.push(staged_arc)
+  ignore(io.remove_file(staged_arc))
+  lc.native.archive_rt_objects_atomic(clang_bin, pend.rap_obj_paths, staged_arc)?
+  if !cache_writable(pend.rap_policy) { return .Ok(staged_arc) }
+  let headers_ok = match runtime_headers_digest(runtime_dir) {
+    .Ok(h2) => h2 == pend.rap_headers_digest,
+    .Err(_) => false
+  }
+  if !headers_ok { return .Ok(staged_arc) }
+  let mut c_ok = true
+  let mut i = 0
+  while i < pend.rap_c_entries.len && c_ok {
+    let (cf, cb) = pend.rap_c_entries[i]
+    match io.read_file_bytes(cf) {
+      .Ok(c2) if c2 == cb => (),
+      _ => { c_ok = false }
+    }
+    i = i + 1
+  }
+  if !c_ok { return .Ok(staged_arc) }
+  match bc.put_rt_archive(pend.rap_policy, pend.rap_key, staged_arc) {
+    .Some(persisted) => .Ok(persisted),
+    .None => .Ok(staged_arc)
+  }
+}
+
+fn collect_rt_objs_for_batch(
+  policy: bc.Policy, verify_cache: Bool, clang_bin: String, opt: String, debug: Bool,
+  extra_flags: List[String], clang_fp: String, headers_digest: String, runtime_dir: String,
+  c_files: List[String], use_rt_archive: Bool, arch: lc.native.ArchSpec,
+  raw_batch: MutList[(String, Int, String, List[String])],
+  rt_objs: MutList[String], rt_obj_keys: MutList[String],
+  rt_pending: MutList[(Int, String, String, Bytes, String)],
+  temps: MutList[String]
+) -> Result[(Int, Int, Int, Bool, Option[RtArchivePending]), String] / {IO, Mut} {
+  let disabled = cache_disabled(policy)
+  let writable = cache_writable(policy)
+  let mut rt_hits = 0
+  let mut rt_misses = 0
+  let mut rt_ci = 0
+  if use_rt_archive {
+    match lc.native.find_archiver_for_clang(clang_bin) {
+      .Ok((ar_path, is_msvc)) => {
+        let rt_policy = bc.effective_rt_policy(policy)
+        if !cache_disabled(rt_policy) {
+          let rt_fp = if clang_fp != "" { clang_fp } else { clang_fingerprint(clang_bin, opt, debug, extra_flags)? }
+          let rt_hdr = if headers_digest != "" { headers_digest } else { runtime_headers_digest(runtime_dir)? }
+          let c_entries = read_c_entries(c_files)?
+          let rtlib_key = bc.compute_rt_archive_key(rt_fp, opt, debug, arch_tag(arch), bc.archiver_tool_id(ar_path, is_msvc), rt_hdr, c_entries)
+          rt_obj_keys.push(rtlib_key)
+          match bc.get_verified_rt_archive(rt_policy, rtlib_key, verify_cache) {
+            .Some(cached_arc) => {
+              rt_objs.push(cached_arc)
+              return .Ok((1, 0, 0, true, .None))
+            },
+            .None => {
+              let staged_objs = MutList[String].new()
+              let mut ci = 0
+              while ci < c_entries.len {
+                let (c_file, c_bytes) = c_entries[ci]
+                let obj_path = bc.create_staging_path(rt_policy, "keel-rt", bc.obj_ext())?
+                temps.push(obj_path)
+                rt_ci = rt_ci + 1
+                raw_batch.push(("", c_bytes.len, "clang failed compiling ${c_file}", lc.c_compile_args(runtime_dir, c_file, obj_path, opt, debug, extra_flags)))
+                staged_objs.push(obj_path)
+                ci = ci + 1
+              }
+              let pend = RtArchivePending(rtlib_key, rt_policy, rt_hdr, c_entries, staged_objs.snapshot())
+              return .Ok((0, 1, rt_ci, true, .Some(pend)))
+            }
+          }
+        }
+      },
+      .Err(_) => ()
+    }
+  }
+  let mut i = 0
+  while i < c_files.len {
+    let c_file = c_files[i]
+    if disabled {
+      rt_misses = rt_misses + 1
+      let obj_path = bc.create_staging_path(policy, "keel-rt", bc.obj_ext())?
+      temps.push(obj_path)
+      rt_ci = rt_ci + 1
+      let sz = match io.metadata(c_file) { .Ok((_, s)) => s, _ => 0 }
+      raw_batch.push(("", sz, "clang failed compiling ${c_file}", lc.c_compile_args(runtime_dir, c_file, obj_path, opt, debug, extra_flags)))
+      rt_obj_keys.push("")
+      rt_objs.push(obj_path)
+    } else {
+      let base = path.basename(c_file)
+      let c_bytes = io.read_file_bytes(c_file)?
+      let rt_key = if debug {
+        let canon_c = match io.realpath(c_file) { .Ok(r) => r, .Err(_) => c_file }
+        let hdr = "keel-rt-v2-dbg\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${headers_digest}\u{0000}${canon_c}\u{0000}".bytes()
+        blake.hash_bytes(Bytes.build { b => push_raw(b, hdr); push_raw(b, c_bytes) })
+      } else {
+        let hdr = "keel-rt-v1\u{0000}${clang_fp}\u{0000}${opt}\u{0000}${headers_digest}\u{0000}${base}\u{0000}".bytes()
+        blake.hash_bytes(Bytes.build { b => push_raw(b, hdr); push_raw(b, c_bytes) })
+      }
+      rt_obj_keys.push(rt_key)
+      match bc.get_verified_obj(policy, .Runtime, rt_key, verify_cache) {
+        .Some(cached_path) => { rt_hits = rt_hits + 1; rt_objs.push(cached_path) },
+        .None => {
+          rt_misses = rt_misses + 1
+          let obj_path = bc.create_staging_path(policy, "keel-rt", bc.obj_ext())?
+          temps.push(obj_path)
+          rt_ci = rt_ci + 1
+          raw_batch.push(("", c_bytes.len, "clang failed compiling ${c_file}", lc.c_compile_args(runtime_dir, c_file, obj_path, opt, debug, extra_flags)))
+          if writable { rt_pending.push((i, rt_key, c_file, c_bytes, obj_path)) }
+          rt_objs.push(obj_path)
+        }
+      }
+    }
+    i = i + 1
+  }
+  .Ok((rt_hits, rt_misses, rt_ci, false, .None))
+}
+
+fn persist_rt_pending(
+  policy: bc.Policy, runtime_dir: String, headers_digest: String,
+  rt_pending: MutList[(Int, String, String, Bytes, String)], rt_objs: MutList[String]
+) -> Unit / {IO, Mut} {
+  if rt_pending.len == 0 { return () }
+  let headers_ok = match runtime_headers_digest(runtime_dir) { .Ok(h2) => h2 == headers_digest, .Err(_) => false }
+  if !headers_ok { return () }
+  let mut pi = 0
+  while pi < rt_pending.len {
+    let (idx, rt_key, c_file, c_bytes, obj_path) = rt_pending[pi]
+    let c_ok = match io.read_file_bytes(c_file) { .Ok(c2) => c2 == c_bytes, .Err(_) => false }
+    if c_ok {
+      match bc.put_obj(policy, .Runtime, rt_key, obj_path) { .Some(persisted) => rt_objs.set(idx, persisted), .None => () }
+    }
+    pi = pi + 1
+  }
+}
+
+pub fn build_cached_objs(
+  policy: bc.Policy, verify_cache: Bool, stamp: String, clang_bin: String, opt: String, opt_ir: Bool,
+  opt_egraph: Bool, hints_digest: String, debug: Bool, mode_tag: String, pre_dig: String,
+  unit_keys: Map[String, (String, String)], extra_flags: List[String], clang_fp: String,
+  headers_digest: String, runtime_dir: String, c_files: List[String], use_rt_archive: Bool,
+  arch: lc.native.ArchSpec, leaf_opt_set: Option[(String, String, Set[String])],
+  plan: reloc.LazySplitPlan, jobs_override: Option[Int], temps: MutList[String]
+) -> Result[(List[String], List[String], List[String], List[String], Int, Int, Bool, Int, Int, Int, Bool), String] / {IO, Mut} {
+  let disabled = cache_disabled(policy)
+  let writable = cache_writable(policy)
+  let emit_jobs = lc.resolve_jobs(jobs_override)
+  let to_emit = MutList[reloc.UnitText].new()
+  let emit_paths = MutList[String].new()
+  let ll_sizes = MutMap[String, Int].new()
+  let opt_ir_s = if opt_ir { "1" } else { "0" }
+  let egraph_s = if opt_egraph { "1" } else { "0" }
+  let dbg_s = if debug { "1" } else { "0" }
+  let need_ir_hash = !disabled && (opt_ir || hints_digest != "")
+  let unit_ir_hashes: List[String] = if need_ir_hash { hash_units_ir_batch(plan.lsp_units, emit_jobs) } else { [] }
+  let mut obj_hits = 0
+  let mut obj_misses = 0
+  let mut prelude_hit = false
+  let mut clang_invocations = 0
+  let unit_objs = MutList[String].new()
+  let unit_obj_keys = MutList[String].new()
+  let unit_pending = MutList[(Int, String, String)].new()
+  let raw_batch = MutList[(String, Int, String, List[String])].new()
+  let mut i = 0
+  while i < plan.lsp_units.len {
+    let u = plan.lsp_units[i]
+    let (unit_opt, unit_fp) = match (u.lu_owner, leaf_opt_set) {
+      (.OwnerModule(id), .Some((lopt, lfp, lset))) if lset.contains(id) => (lopt, lfp),
+      _ => (opt, clang_fp)
+    }
+    let unit_emit_plan = plan.copy(lsp_tbaa = unit_opt != "-O0" && !debug)
+    let mut cached_ll: Option[String] = .None
+    let obj_key = if disabled { "" } else {
+      let source_key = match u.lu_owner {
+        .OwnerPrelude => if pre_dig != "" { "prelude:${pre_dig}" } else { "" },
+        .OwnerModule(id) => match unit_keys.get(id) {
+          .Some((k, file)) => if debug { "mod:${k}:${file.byte_len()}:${file}" } else { "mod:${k}" },
+          .None => ""
+        }
+      }
+      if source_key != "" {
+        let hints_part = if hints_digest == "" { "" } else { "\u{0000}hints:${hints_digest}" }
+        let ir_part = if need_ir_hash { "\u{0000}ir:${unit_ir_hashes[i]}" } else { "" }
+        blake.hash_string("keel-obj-v16\u{0000}${stamp}\u{0000}${unit_fp}\u{0000}${unit_opt}\u{0000}${opt_ir_s}\u{0000}${egraph_s}\u{0000}${dbg_s}\u{0000}${mode_tag}\u{0000}${source_key}\u{0000}${u.lu_reloc_sym}\u{0000}${u.lu_fn_count}\u{0000}${u.lu_span_count}\u{0000}${u.lu_ctfe_sig}${hints_part}${ir_part}")
+      } else {
+        let ll = reloc.emit_lazy_unit(unit_emit_plan, u)
+        cached_ll = .Some(ll)
+        blake.hash_string("keel-obj-v1\u{0000}${stamp}\u{0000}${unit_fp}\u{0000}${unit_opt}\u{0000}${ll}")
+      }
+    }
+    unit_obj_keys.push(obj_key)
+    let cached_opt: Option[String] = if disabled { .None } else { bc.get_verified_obj(policy, .Objects, obj_key, verify_cache) }
+    match cached_opt {
+      .Some(cached_path) => {
+        match u.lu_owner { .OwnerPrelude => { prelude_hit = true }, .OwnerModule(_) => { obj_hits = obj_hits + 1 } }
+        unit_objs.push(cached_path)
+      },
+      .None => {
+        match u.lu_owner { .OwnerPrelude => { prelude_hit = false }, .OwnerModule(_) => { obj_misses = obj_misses + 1 } }
+        let ll_path = bc.create_staging_path(policy, "keel-unit", ".ll")?
+        let obj_path = bc.create_staging_path(policy, "keel-unit", bc.obj_ext())?
+        temps.push(ll_path); temps.push(obj_path)
+        match cached_ll {
+          .Some(s) => { ignore(ll_sizes.insert(ll_path, s.byte_len())); io.write_file(ll_path, s)? },
+          .None => {
+            to_emit.push(reloc.prepare_lazy_unit(unit_emit_plan, u))
+            emit_paths.push(ll_path)
+            if to_emit.len >= emit_jobs { write_emitted_units(to_emit, emit_paths, ll_sizes, emit_jobs)? }
+          }
+        }
+        clang_invocations = clang_invocations + 1
+        raw_batch.push((ll_path, 0, "clang failed compiling ${ll_path}", lc.ll_compile_args(ll_path, obj_path, unit_opt, debug, extra_flags)))
+        unit_pending.push((i, obj_key, obj_path))
+        unit_objs.push(obj_path)
+      }
+    }
+    i = i + 1
+  }
+  write_emitted_units(to_emit, emit_paths, ll_sizes, emit_jobs)?
+  let rt_objs = MutList[String].new()
+  let rt_obj_keys = MutList[String].new()
+  let rt_pending = MutList[(Int, String, String, Bytes, String)].new()
+  let (rt_hits, rt_misses, rt_ci, used_rt_archive, rt_arc_pending) = collect_rt_objs_for_batch(
+    policy, verify_cache, clang_bin, opt, debug, extra_flags, clang_fp, headers_digest,
+    runtime_dir, c_files, use_rt_archive, arch, raw_batch, rt_objs, rt_obj_keys, rt_pending, temps
+  )?
+  clang_invocations = clang_invocations + rt_ci
+  if raw_batch.len > 0 {
+    let sized = List[(Int, Int, String, List[String])].build { out =>
+      let mut bi = 0
+      while bi < raw_batch.len {
+        let (path_key, fallback_sz, label, args) = raw_batch[bi]
+        let sz = if path_key != "" { match ll_sizes.get(path_key) { .Some(n) => n, .None => fallback_sz } } else { fallback_sz }
+        out.push((sz, bi, label, args))
+        bi = bi + 1
+      }
+    }
+    lc.compile_batch_rsp(clang_bin, bc.sort_batch_jobs_lpt(sized).map(e => (e.2, e.3)), emit_jobs)?
+  }
+  if !disabled && writable {
+    let mut ui = 0
+    while ui < unit_pending.len {
+      let (idx, obj_key, obj_path) = unit_pending[ui]
+      match bc.put_obj(policy, .Objects, obj_key, obj_path) { .Some(persisted) => unit_objs.set(idx, persisted), .None => () }
+      ui = ui + 1
+    }
+  }
+  match rt_arc_pending {
+    .Some(pend) => rt_objs.push(publish_rt_archive(clang_bin, runtime_dir, pend, temps)?),
+    .None => ()
+  }
+  persist_rt_pending(policy, runtime_dir, headers_digest, rt_pending, rt_objs)
+  .Ok((unit_objs.snapshot(), rt_objs.snapshot(), unit_obj_keys.snapshot(), rt_obj_keys.snapshot(),
+       obj_hits, obj_misses, prelude_hit, rt_hits, rt_misses, clang_invocations, used_rt_archive))
+}
