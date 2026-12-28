@@ -687,14 +687,34 @@ fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan, mi: miter.MapIterPla
       let pc = match e.resume_pcs.get((bi, ii)) {
         .Some(p) => p, .None => panic("missing resume_pc for unbox sync CallDirect")
       }
-      let svals = List[String].build { out =>
+      // When a caller passes an unboxed scalar slot into a polymorphic/widened
+      // parameter (e.g. `Int` -> `'A`), `uci.param_tys[i]` is non-scalar, so box
+      // using the caller slot's actual scalar type on both fast and slow paths.
+      let simd_boxed = MutSet[Int].new()
+      let svals = List[(Option[ir.IrTy], String)].build { out =>
         let mut i = 0
         while i < a.len {
           let pty = uci.param_tys[i]
-          if unbox.is_fast_scalar(pty) {
-            out.push(unbox_read(e, regs, a[i], pty))
+          let box_ty: Option[ir.IrTy] = if unbox.is_fast_scalar(pty) {
+            .Some(pty)
+          } else if pty == ir.IrTy.TUnit {
+            .None
           } else {
-            out.push("")
+            match e.slot_types.get(a[i]) {
+              .Some(sty) if unbox.is_fast_scalar(sty) => .Some(sty),
+              _ => .None
+            }
+          }
+          match box_ty {
+            .Some(ty) if simd.is_simd_ty(ty) => {
+              if !simd_boxed.contains(a[i]) {
+                ignore(simd_boxed.insert(a[i]))
+                box_scalar_to_slot(e, a[i], ty, unbox_read(e, regs, a[i], ty))
+              }
+              out.push((.None, ""))
+            },
+            .Some(ty) => out.push((.Some(ty), unbox_read(e, regs, a[i], ty))),
+            .None => out.push((.None, ""))
           }
           i = i + 1
         }
@@ -708,13 +728,16 @@ fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan, mi: miter.MapIterPla
         while i < a.len {
           let pslot = uci.param_slots[i]
           let pty = uci.param_tys[i]
-          if unbox.is_fast_scalar(pty) {
-            let bits = payload_bits_of_unboxed(e, svals[i], pty)
-            e.body.push("  %usc.at.${k}.${i} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(pty)}, 0\n  %usc.av.${k}.${i} = insertvalue %KeelVal %usc.at.${k}.${i}, i64 ${bits}, 1\n  %usc.ad.${k}.${i} = getelementptr inbounds %KeelVal, ptr %usc.cs.${k}, i64 ${pslot}\n  store %KeelVal %usc.av.${k}.${i}, ptr %usc.ad.${k}.${i}, align 8\n")
-          } else if pty == ir.IrTy.TUnit || unbox.slot_is_in(e.slot_types, a[i], ir.IrTy.TNever) {
-            unit
-          } else {
-            e.body.push("  %usc.as.${k}.${i} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${a[i]}\n  %usc.av.${k}.${i} = load %KeelVal, ptr %usc.as.${k}.${i}, align 8\n  %usc.ad.${k}.${i} = getelementptr inbounds %KeelVal, ptr %usc.cs.${k}, i64 ${pslot}\n  store %KeelVal %usc.av.${k}.${i}, ptr %usc.ad.${k}.${i}, align 8\n")
+          match svals[i] {
+            (.Some(ty), val) => {
+              let bits = payload_bits_of_unboxed(e, val, ty)
+              e.body.push("  %usc.at.${k}.${i} = insertvalue %KeelVal poison, i64 ${unbox.scalar_tag(ty)}, 0\n  %usc.av.${k}.${i} = insertvalue %KeelVal %usc.at.${k}.${i}, i64 ${bits}, 1\n  %usc.ad.${k}.${i} = getelementptr inbounds %KeelVal, ptr %usc.cs.${k}, i64 ${pslot}\n  store %KeelVal %usc.av.${k}.${i}, ptr %usc.ad.${k}.${i}, align 8\n")
+            },
+            (.None, _) => if pty == ir.IrTy.TUnit || unbox.slot_is_in(e.slot_types, a[i], ir.IrTy.TNever) {
+              unit
+            } else {
+              e.body.push("  %usc.as.${k}.${i} = getelementptr inbounds %KeelVal, ptr %slots, i64 ${a[i]}\n  %usc.av.${k}.${i} = load %KeelVal, ptr %usc.as.${k}.${i}, align 8\n  %usc.ad.${k}.${i} = getelementptr inbounds %KeelVal, ptr %usc.cs.${k}, i64 ${pslot}\n  store %KeelVal %usc.av.${k}.${i}, ptr %usc.ad.${k}.${i}, align 8\n")
+            }
           }
           i = i + 1
         }
@@ -744,10 +767,12 @@ fn emit_unbox_instr(e: UnboxEmitter, plan: unbox.UnboxPlan, mi: miter.MapIterPla
       let seen_a = MutSet[Int].new()
       let mut si = 0
       while si < a.len {
-        let pty = uci.param_tys[si]
-        if unbox.is_fast_scalar(pty) && !seen_a.contains(a[si]) {
-          ignore(seen_a.insert(a[si]))
-          box_scalar_to_slot(e, a[si], pty, svals[si])
+        match svals[si] {
+          (.Some(ty), val) if !seen_a.contains(a[si]) => {
+            ignore(seen_a.insert(a[si]))
+            box_scalar_to_slot(e, a[si], ty, val)
+          },
+          _ => unit
         }
         si = si + 1
       }
