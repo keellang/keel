@@ -9,6 +9,7 @@ import module ir.ir_opt_mut as opt_mut
 import module ir.ir_ranges as ranges
 import module ir.ir_rules as r
 import module ir.ir_sroa
+import module ir.ir_tags
 import module ir.ir_text
 import module ir.ir_validate
 import module support.float_fmt
@@ -1270,12 +1271,62 @@ fn optimize_func(c: Config, st: MutList[Stats], schemas: List[(String, ir.Schema
   cur.copy(self_tail = false)
 }
 
+fn has_switch_tag(bs: List[ir.Block]) -> Bool / {} {
+  let mut i = 0
+  while i < bs.len {
+    match bs[i].term { .SwitchTag(_, _, _) => return true, _ => unit }
+    i = i + 1
+  }
+  false
+}
+
+fn seal_switch_tags(bs: List[ir.Block], smap: Map[String, ir.Schema]) -> List[ir.Block] / {} {
+  if !has_switch_tag(bs) { return bs }
+  let bmap = Map[Int, ir.Block].build { out => bs.for_each(b => ignore(out.insert(b.label, b))) }
+  let tys = Map[Int, ir.IrTy].build { out =>
+    bs.for_each(b => {
+      b.params.for_each(p => ignore(out.insert(p.0, p.1)))
+      b.code.for_each(i => ignore(out.insert(i.dst, i.ty)))
+    })
+  }
+  bs.map(b => match b.term {
+    .SwitchTag(id, cases, fb) => {
+      let fb_unreach = match bmap.get(fb.label) {
+        .Some(fbb) => fbb.code.len == 0 && match fbb.term { .Unreachable => true, _ => false },
+        .None => false
+      }
+      if !fb_unreach { b } else {
+        match tys.get(id) {
+          .Some(sty) => match ir_tags.cases(smap, sty) {
+            .Ok(all) => {
+              let have = Set[String].build { out => cases.for_each(c => ignore(out.insert(c.0))) }
+              let filled = List[(String, ir.Edge)].build { out =>
+                cases.for_each(c => out.push(c))
+                all.for_each(tag => if !have.contains(tag) { out.push((tag, fb)) })
+              }
+              b.copy(term = .SwitchTag(id, filled, fb))
+            },
+            .Err(_) => b
+          },
+          .None => b
+        }
+      }
+    },
+    _ => b
+  })
+}
+
 pub fn cleanup_func(schemas: List[(String, ir.Schema)], f: ir.Func) -> ir.Func / Mut {
   let st = MutList[Stats].new()
   st.push(empty_stats())
   let mut cur = simplify_cfg(f, st)
   cur = dce(cur, schemas, st)
-  cur = cur.copy(blocks = compact_slots_if_sparse(cur.blocks))
+  let compacted = compact_slots_if_sparse(cur.blocks)
+  let sealed = if has_switch_tag(compacted) {
+    let smap = Map[String, ir.Schema].build { out => schemas.for_each(p => ignore(out.insert(p.0, p.1))) }
+    seal_switch_tags(compacted, smap)
+  } else { compacted }
+  cur = cur.copy(blocks = sealed)
   let mut j = 0
   while j < cur.blocks.len {
     match cur.blocks[j].term { .TailSelf(_) => return cur.copy(self_tail = true), _ => unit }
@@ -1318,7 +1369,19 @@ pub fn optimize_with_stats(c: Config, verified: ir_validate.Verified) -> Result[
     } else { sroa_p }
   } else { stage1 }
   let (at_prog, _) = if c.enabled { licm.run_auto_transient(final_prog) } else { (final_prog, 0) }
-  let result = ir_validate.validate_program(at_prog)?
+  let sealed_prog = if c.enabled {
+    let mut any_sw = false
+    let mut fi = 0
+    while fi < at_prog.functions.len {
+      if has_switch_tag(at_prog.functions[fi].blocks) { any_sw = true; break }
+      fi = fi + 1
+    }
+    if any_sw {
+      let smap = Map[String, ir.Schema].build { out => at_prog.schemas.for_each(p => ignore(out.insert(p.0, p.1))) }
+      at_prog.copy(functions = at_prog.functions.map(f => f.copy(blocks = seal_switch_tags(f.blocks, smap))))
+    } else { at_prog }
+  } else { at_prog }
+  let result = ir_validate.validate_program(sealed_prog)?
   .Ok((result, st[0]))
 }
 
