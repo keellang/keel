@@ -1156,6 +1156,20 @@ static int32_t fn_p3_trap4_scope_body(KeelRt *rt, KeelFrame *f) {
         if (st != KEEL_OK) return st;
         /* fallthrough */
     }
+    case 2: {
+        KeelObjTask *boom = (KeelObjTask *)keel_val_as_obj(f->hdr.slots[5]);
+        CHECK(boom && boom->hdr.kind == KEEL_OBJ_TASK && boom->is_remote_proxy && boom->shared,
+              "p3 trap4b boom task is a remote proxy");
+        if (boom && boom->hdr.kind == KEEL_OBJ_TASK && boom->shared &&
+            keel_atomic_load_u32(&boom->shared->done) == 0u) {
+            f->hdr.slots[8] = keel_val_unit();
+            return keel_rt_async_await(rt, f, 6, 8, 0, 2);
+        }
+        CHECK(!boom || boom->hdr.kind != KEEL_OBJ_TASK || !boom->shared ||
+              keel_atomic_load_u32(&boom->shared->joined) == 0u,
+              "p3 trap4b boom task remained unjoined before scope drain");
+        /* fallthrough */
+    }
     default:
         f->hdr.result = keel_val_int(123);
         return KEEL_STEP_DONE;
@@ -1190,6 +1204,11 @@ static int32_t fn_p3_trap4_main(KeelRt *rt, KeelFrame *f) {
             if (st != KEEL_OK) return st;
         }
         /* 4b: remote proxy failure + grandchild KeelSharedScope drain */
+        CHECK(rt->exec && rt->exec->shard_count == 4u,
+              "p3 trap4b expects 4 executor shards");
+        if (rt->exec && rt->exec->shard_count == 4u) {
+            keel_atomic_store_u32(&rt->exec->spawn_rr, 1u);
+        }
         f->hdr.slots[2] = keel_val_int(0);
         int32_t aa[1] = { 2 };
         keel_rt_atomic_op(rt, f, 4, "new", aa, 1, 0);
