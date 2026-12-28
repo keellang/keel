@@ -1437,9 +1437,9 @@ static bool park_on_iocp_op(KeelRt *rt, KeelReactor *r, uint32_t slot_idx,
         return false;
     }
     tok->kind = for_write ? KEEL_WAIT_NET_WRITE : KEEL_WAIT_NET_READ;
-    tok->refs = 1;
-    tok->waiting = true;
-    tok->runnable = true;
+    keel_atomic_store_u32(&tok->refs, 1u);
+    keel_atomic_store_u32(&tok->state, (uint32_t)KEEL_WAIT_STATE_WAITING);
+    keel_atomic_store_u32(&tok->runnable, 1u);
     tok->linked = true;
     tok->task = task;
     tok->reactor = r;
@@ -1469,9 +1469,9 @@ static bool park_on_slot(KeelRt *rt, KeelReactor *r, uint32_t slot_idx, bool for
         return false;
     }
     tok->kind = for_write ? KEEL_WAIT_NET_WRITE : KEEL_WAIT_NET_READ;
-    tok->refs = 1;
-    tok->waiting = true;
-    tok->runnable = true;
+    keel_atomic_store_u32(&tok->refs, 1u);
+    keel_atomic_store_u32(&tok->state, (uint32_t)KEEL_WAIT_STATE_WAITING);
+    keel_atomic_store_u32(&tok->runnable, 1u);
     tok->linked = true;
     tok->task = task;
     tok->reactor = r;
@@ -1502,9 +1502,9 @@ static bool park_on_timer(KeelRt *rt, KeelReactor *r, uint64_t deadline_ms) {
     KeelWaitToken *tok = keel_token_alloc(rt);
     if (!tok) return false;
     tok->kind = KEEL_WAIT_TIMER;
-    tok->refs = 1;
-    tok->waiting = true;
-    tok->runnable = true;
+    keel_atomic_store_u32(&tok->refs, 1u);
+    keel_atomic_store_u32(&tok->state, (uint32_t)KEEL_WAIT_STATE_WAITING);
+    keel_atomic_store_u32(&tok->runnable, 1u);
     tok->linked = true;
     tok->task = task;
     tok->reactor = r;

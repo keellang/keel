@@ -565,14 +565,16 @@ int32_t keel_run_cleanup_guard(KeelRt *rt, KeelFrame *frame, KeelGuard g,
         if (!rt->prof && !rt->ticks_needed && !rt->has_fatal &&
             g.cleanup.tag == KEEL_VAL_OBJ && g.cleanup.payload != 0) {
             KeelObjAtomic *a = (KeelObjAtomic *)(uintptr_t)g.cleanup.payload;
-            if (a->hdr.kind == KEEL_OBJ_ATOMIC && a->val_kind == (uint8_t)KEEL_VAL_INT) {
-                int64_t old = keel_atomic_load_i64(&a->payload);
+            if (a->hdr.kind == KEEL_OBJ_ATOMIC && a->shared &&
+                a->shared->val_kind == (uint8_t)KEEL_VAL_INT) {
+                KeelSharedAtomic *sa = a->shared;
+                int64_t old = keel_atomic_load_i64(&sa->payload);
                 for (;;) {
                     int64_t sum = 0;
                     if (!keel_int_checked_add(old, g.fast_imm, &sum)) {
                         break;
                     }
-                    if (keel_atomic_cas_i64(&a->payload, &old, sum)) {
+                    if (keel_atomic_cas_i64(&sa->payload, &old, sum)) {
                         return KEEL_OK;
                     }
                 }

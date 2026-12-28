@@ -123,6 +123,15 @@ KeelRt *keel_rt_create(const KeelModule *mod, int32_t max_call_depth, bool gc_st
         rt->const_states = (uint8_t *)calloc((size_t)mod->const_count, sizeof(uint8_t));
         if (!rt->consts || !rt->const_states) abort();
     }
+    rt->next_wait_gen = 1u;
+    rt->inbox = keel_mpsc_create();
+    KeelExecState *exec = keel_exec_create();
+    if (rt->gc_policy_arena && rt->arena_max_bytes > 0) {
+        exec->arena_max_bytes = rt->arena_max_bytes;
+        exec->arena_total_bytes = rt->arena_total_bytes;
+    }
+    keel_exec_attach_rt(exec, rt);
+    keel_exec_detach_rt(exec); /* Transfer ownership strictly to rt */
     return rt;
 }
 
@@ -138,23 +147,11 @@ void keel_gc_free_task_aux(KeelObjTask *task) {
         f = parent;
     }
     task->top_frame = NULL;
-    KeelWaitNode *n = task->waiters_head;
-    while (n) {
-        KeelWaitNode *next = n->next;
-        if (n->token) {
-            n->token->node = NULL;
-            n->token->target_task = NULL;
-        }
-        free(n);
-        n = next;
-    }
-    task->waiters_head = NULL;
-    task->waiters_tail = NULL;
     if (task->active_wait) {
         KeelWaitToken *tok = task->active_wait;
         task->active_wait = NULL;
-        tok->waiting = false;
-        tok->runnable = false;
+        (void)keel_token_try_claim(tok, (uint32_t)KEEL_WAIT_STATE_CANCELLED);
+        keel_atomic_store_u32(&tok->runnable, 0u);
         keel_token_unlink_waiter(tok);
         keel_token_release(tok);
     }
@@ -162,22 +159,32 @@ void keel_gc_free_task_aux(KeelObjTask *task) {
         keel_prof_free_task_depths(task->prof_depths);
         task->prof_depths = NULL;
     }
+    if (task->shared) {
+        KeelSharedTask *st = task->shared;
+        task->shared = NULL;
+        if (!task->is_remote_proxy) {
+            keel_shared_task_abandon(st);
+        }
+        keel_shared_release(&st->hdr);
+    }
 }
 
 void keel_gc_free_channel_aux(KeelObjChannel *ch) {
     if (!ch) return;
-    KeelWaitNode *n = ch->readers_head;
-    while (n) {
-        KeelWaitNode *next = n->next;
-        if (n->token) {
-            n->token->node = NULL;
-            n->token->channel = NULL;
-        }
-        free(n);
-        n = next;
+    if (ch->shared) {
+        KeelSharedChannel *sc = ch->shared;
+        ch->shared = NULL;
+        keel_shared_release(&sc->hdr);
     }
-    ch->readers_head = NULL;
-    ch->readers_tail = NULL;
+}
+
+void keel_gc_free_atomic_aux(KeelObjAtomic *a) {
+    if (!a) return;
+    if (a->shared) {
+        KeelSharedAtomic *sa = a->shared;
+        a->shared = NULL;
+        keel_shared_release(&sa->hdr);
+    }
 }
 
 static size_t old_large_bucket(size_t sz) {
@@ -304,6 +311,8 @@ static void free_old_obj_aux(KeelObjHdr *obj) {
         keel_gc_free_channel_aux((KeelObjChannel *)obj);
     } else if (obj->kind == KEEL_OBJ_MUTEX) {
         keel_gc_free_mutex_aux((KeelObjMutex *)obj);
+    } else if (obj->kind == KEEL_OBJ_ATOMIC) {
+        keel_gc_free_atomic_aux((KeelObjAtomic *)obj);
     }
 }
 
@@ -379,10 +388,33 @@ bool keel_gc_arena_grow(KeelRt *rt, size_t min_bytes) {
         (next_cap > rt->arena_max_bytes || rt->arena_total_bytes > rt->arena_max_bytes - next_cap)) {
         return false;
     }
+    bool reserved_exec = false;
+    if (rt->exec && rt->exec->arena_max_bytes > 0) {
+        size_t cur = keel_atomic_load_size(&rt->exec->arena_total_bytes);
+        for (;;) {
+            if (next_cap > rt->exec->arena_max_bytes || cur > rt->exec->arena_max_bytes - next_cap) {
+                return false;
+            }
+            if (keel_atomic_cas_size(&rt->exec->arena_total_bytes, &cur, cur + next_cap)) {
+                reserved_exec = true;
+                break;
+            }
+        }
+    }
     KeelArenaChunk *node = (KeelArenaChunk *)malloc(sizeof(KeelArenaChunk));
-    if (!node) return false;
+    if (!node) {
+        if (reserved_exec) {
+            size_t cur = keel_atomic_load_size(&rt->exec->arena_total_bytes);
+            while (cur >= next_cap && !keel_atomic_cas_size(&rt->exec->arena_total_bytes, &cur, cur - next_cap)) {}
+        }
+        return false;
+    }
     uint8_t *next_base = (uint8_t *)malloc(next_cap);
     if (!next_base) {
+        if (reserved_exec) {
+            size_t cur = keel_atomic_load_size(&rt->exec->arena_total_bytes);
+            while (cur >= next_cap && !keel_atomic_cas_size(&rt->exec->arena_total_bytes, &cur, cur - next_cap)) {}
+        }
         free(node);
         return false;
     }
@@ -405,9 +437,14 @@ bool keel_gc_arena_grow(KeelRt *rt, size_t min_bytes) {
 
 void keel_rt_destroy(KeelRt *rt) {
     if (!rt) return;
+    rt->tearing_down = 1u;
     if (rt->prof) {
         keel_prof_destroy(rt->prof);
         rt->prof = NULL;
+    }
+    /* Close & drain cross-shard MPSC inbox before releasing local tokens/tasks */
+    if (rt->inbox) {
+        keel_mpsc_close_and_drain(rt->inbox);
     }
     /* Free any pending ready-queue tokens that haven't been consumed */
     if (rt->ready_buf) {
@@ -440,6 +477,10 @@ void keel_rt_destroy(KeelRt *rt) {
     rt->old_slabs = NULL;
     old_large_pool_drain(rt);
 
+    if (rt->inbox) {
+        keel_mpsc_release(rt->inbox);
+        rt->inbox = NULL;
+    }
     keel_frame_pool_destroy(rt);
     keel_wait_pool_destroy(rt);
     keel_reactor_destroy(rt);
@@ -464,6 +505,9 @@ void keel_rt_destroy(KeelRt *rt) {
     free(rt->consts);
     free(rt->const_states);
     free(rt->fn_table);
+    KeelExecState *exec = rt->exec;
+    rt->exec = NULL;
+    if (exec) keel_exec_detach_rt(exec);
     free(rt);
 }
 
@@ -704,11 +748,12 @@ static void visit_frame_chain(GcTrace *trace, KeelFrame *top) {
 
 static void visit_task_fields(GcTrace *trace, KeelObjTask *t) {
     SCALAR(t->task_id);
+    SCALAR((int64_t)(uintptr_t)t->shared);
     SCALAR(t->done);
     SCALAR(t->has_failure);
-    SCALAR(t->joined);
     SCALAR(t->launched);
     SCALAR(t->in_active_list);
+    SCALAR(t->is_remote_proxy);
     VISIT_OBJ(KeelObjScope, t->scope);
     visit_val(trace, &t->outcome_val);
     VISIT_OBJ(KeelObjFailure, t->outcome_failure);
@@ -718,13 +763,6 @@ static void visit_task_fields(GcTrace *trace, KeelObjTask *t) {
     visit_frame_chain(trace, t->top_frame);
     if (t->active_wait) {
         VISIT_OBJ(KeelObjTask, t->active_wait->task);
-        VISIT_OBJ(KeelObjChannel, t->active_wait->channel);
-        VISIT_OBJ(KeelObjTask, t->active_wait->target_task);
-    }
-    for (KeelWaitNode *n = t->waiters_head; n != NULL; n = n->next) {
-        if (n->token) {
-            VISIT_OBJ(KeelObjTask, n->token->task);
-        }
     }
 }
 
@@ -905,13 +943,11 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         break;
     }
     case KEEL_OBJ_ATOMIC:
-        SCALAR(((KeelObjAtomic *)obj)->val_kind);
-        SCALAR(keel_atomic_load_i64(&((KeelObjAtomic *)obj)->payload));
+        SCALAR((int64_t)(uintptr_t)((KeelObjAtomic *)obj)->shared);
         break;
     case KEEL_OBJ_MUTEX: {
         KeelObjMutex *o = (KeelObjMutex *)obj;
-        SCALAR(o->locked);
-        SCALAR(o->poisoned);
+        SCALAR((int64_t)(uintptr_t)o->shared);
         visit_val(trace, &o->val);
         break;
     }
@@ -920,19 +956,9 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         VISIT_OBJ(KeelObjMutex, o->mutex);
         break;
     }
-    case KEEL_OBJ_CHANNEL: {
-        KeelObjChannel *o = (KeelObjChannel *)obj;
-        SCALAR(o->closed);
-        SCALAR(o->msg_head);
-        SCALAR(o->msg_len);
-        VISIT_OBJ(KeelObjValArray, o->msg_buf);
-        for (KeelWaitNode *n = o->readers_head; n != NULL; n = n->next) {
-            if (n->token) {
-                VISIT_OBJ(KeelObjTask, n->token->task);
-            }
-        }
+    case KEEL_OBJ_CHANNEL:
+        SCALAR((int64_t)(uintptr_t)((KeelObjChannel *)obj)->shared);
         break;
-    }
     case KEEL_OBJ_SCOPE: {
         KeelObjScope *o = (KeelObjScope *)obj;
         SCALAR(o->len);
@@ -982,8 +1008,6 @@ static void visit_roots(KeelRt *rt, GcTrace *trace, bool trace_active_task_field
             VISIT_OBJ(KeelObjFailure, act->cancel_err);
             if (act->token) {
                 VISIT_OBJ(KeelObjTask, act->token->task);
-                VISIT_OBJ(KeelObjChannel, act->token->channel);
-                VISIT_OBJ(KeelObjTask, act->token->target_task);
             }
         }
     }

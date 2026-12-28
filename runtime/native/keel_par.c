@@ -479,6 +479,9 @@ static void par_slot_prepare(KeelParSlotCache *slot, uint32_t slot_idx,
     wrt->bt_parent_frame = caller_frame;
     wrt->fast_ii_i_tbl = parent_rt->fast_ii_i_tbl;
     wrt->fast_ii_i_owned = false;
+    wrt->exec = parent_rt->exec;
+    wrt->inbox = NULL;
+    wrt->tearing_down = 0;
     keel_rt_sync_nursery_limit(wrt);
     slot->result_count = 0;
 }
@@ -508,10 +511,16 @@ static KeelObjTask *par_worker_ensure_task(KeelRt *wrt, KeelObjTask **cached_tas
         *cached_task = t;
     }
     KeelObjTask *t = *cached_task;
+    if (!t->shared) {
+        t->shared = keel_shared_task_new(wrt->exec, wrt, t->task_id, t);
+    }
     t->done = 0;
     t->has_failure = 0;
-    t->joined = 0;
     t->launched = 1;
+    t->is_remote_proxy = 0;
+    keel_atomic_store_u32(&t->shared->done, 0u);
+    keel_atomic_store_u32(&t->shared->has_failure, 0u);
+    keel_atomic_store_u32(&t->shared->joined, 0u);
     t->scope = NULL;
     t->outcome_val = keel_val_unit();
     t->outcome_failure = NULL;
@@ -1062,7 +1071,8 @@ static void par_cleanup_stack_frame(KeelRt *wrt, KeelObjTask *t, KeelFrame *sf) 
             if (pushed->kind == KEEL_FRAME_CONT_MUTEX_LOCK) {
                 KeelObjMutex *m = (KeelObjMutex *)keel_val_as_obj(pushed->hdr.slots[0]);
                 if (m != NULL && m->hdr.kind == KEEL_OBJ_MUTEX &&
-                    keel_atomic_load_ptr(&m->owner_rt) == (uintptr_t)wrt) {
+                    m->shared != NULL &&
+                    keel_atomic_load_ptr(&m->shared->owner_rt) == (uintptr_t)wrt) {
                     keel_mutex_unlock_abandoned(m);
                     if (wrt != NULL && wrt->held_mutex_count > 0u) {
                         wrt->held_mutex_count--;

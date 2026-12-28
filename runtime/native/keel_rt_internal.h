@@ -199,6 +199,89 @@ static inline void keel_atomic_store_ptr(uintptr_t *p, uintptr_t v) {
 #endif
 }
 
+static inline uint32_t keel_atomic_load_u32(const uint32_t *p) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+#error "keel_atomic_load_u32 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline void keel_atomic_store_u32(uint32_t *p, uint32_t v) {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    InterlockedExchange((volatile LONG *)p, (LONG)v);
+#else
+#error "keel_atomic_store_u32 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline bool keel_atomic_cas_u32(uint32_t *p, uint32_t *expected, uint32_t desired) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_compare_exchange_n(p, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    uint32_t actual = (uint32_t)InterlockedCompareExchange((volatile LONG *)p, (LONG)desired, (LONG)*expected);
+    bool exchanged = actual == *expected;
+    *expected = actual;
+    return exchanged;
+#else
+#error "keel_atomic_cas_u32 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline uint32_t keel_atomic_fetch_add_u32(uint32_t *p, uint32_t d) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d);
+#else
+#error "keel_atomic_fetch_add_u32 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline uint32_t keel_atomic_fetch_sub_u32(uint32_t *p, uint32_t d) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_fetch_sub(p, d, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)(0u - d));
+#else
+#error "keel_atomic_fetch_sub_u32 requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline bool keel_atomic_cas_size(size_t *p, size_t *expected, size_t desired) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_compare_exchange_n(p, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32) && UINTPTR_MAX == UINT64_MAX
+    size_t actual = (size_t)InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)desired, (LONG64)*expected);
+    bool exchanged = actual == *expected;
+    *expected = actual;
+    return exchanged;
+#elif defined(_WIN32)
+    size_t actual = (size_t)InterlockedCompareExchange((volatile LONG *)p, (LONG)desired, (LONG)*expected);
+    bool exchanged = actual == *expected;
+    *expected = actual;
+    return exchanged;
+#else
+#error "keel_atomic_cas_size requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
+static inline size_t keel_atomic_load_size(const size_t *p) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+#elif defined(_WIN32) && UINTPTR_MAX == UINT64_MAX
+    return (size_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#elif defined(_WIN32)
+    return (size_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+#error "keel_atomic_load_size requires GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#endif
+}
+
 /* ============================================================================
  * Value Constructors & Predicates
  * ============================================================================ */
@@ -647,25 +730,136 @@ typedef struct KeelObjEvidence {
     KeelVal deps[];
 } KeelObjEvidence;
 
+/* Forward declarations for Gamma shared handles, MPSC inbox, scheduler waiters, tasks & profiler */
+typedef struct KeelExecState KeelExecState;
+typedef struct KeelSharedHdr KeelSharedHdr;
+typedef struct KeelSharedAtomic KeelSharedAtomic;
+typedef struct KeelSharedMutex KeelSharedMutex;
+typedef struct KeelSharedChannel KeelSharedChannel;
+typedef struct KeelSharedTask KeelSharedTask;
+typedef struct KeelSendBlob KeelSendBlob;
+typedef struct KeelMpscMsg KeelMpscMsg;
+typedef struct KeelMpscInbox KeelMpscInbox;
+typedef struct KeelObjChannel KeelObjChannel;
+typedef struct KeelObjTask KeelObjTask;
+typedef struct KeelWaitToken KeelWaitToken;
+typedef struct KeelWaitNode KeelWaitNode;
+typedef struct KeelProfiler KeelProfiler;
+typedef struct KeelProfDepthMap KeelProfDepthMap;
+typedef struct KeelReactor KeelReactor;
+
+typedef enum KeelSharedKind {
+    KEEL_SHARED_ATOMIC  = 1,
+    KEEL_SHARED_MUTEX   = 2,
+    KEEL_SHARED_CHANNEL = 3,
+    KEEL_SHARED_TASK    = 4
+} KeelSharedKind;
+
+struct KeelSharedHdr {
+    uint32_t kind;            /* KeelSharedKind (immutable) */
+    uint32_t refs;            /* Atomic refcount (SeqCst) */
+    KeelExecState *exec;      /* Owning executor (immutable) */
+    KeelSharedHdr *all_prev;  /* Intrusive teardown list (guarded by exec->shared_lock) */
+    KeelSharedHdr *all_next;
+    uint8_t torn_down;        /* 1 once force-broken during executor teardown */
+    uint8_t detached;         /* 1 once unlinked from exec->shared_head */
+    uint8_t pad[6];
+};
+
+struct KeelExecState {
+    void *shared_lock;        /* Protects shared_head/shared_tail & teardown handoff */
+    KeelSharedHdr *shared_head;
+    KeelSharedHdr *shared_tail;
+    uint32_t rt_refs;         /* Atomic count of attached KeelRts + optional owner ref */
+    uint32_t tearing_down;    /* Atomic 0/1 */
+    size_t arena_total_bytes; /* Atomic shared reservation for KEEL_GC_POLICY=arena */
+    size_t arena_max_bytes;   /* Shared arena cap across shards (0 = unlimited) */
+};
+
+struct KeelSharedAtomic {
+    KeelSharedHdr hdr;
+    uint8_t val_kind;         /* Immutable: KEEL_VAL_INT or KEEL_VAL_BOOL */
+    uint8_t pad[7];
+    int64_t payload;          /* Accessed exclusively via SeqCst keel_atomic_* helpers */
+};
+
+typedef enum KeelMtxValMode {
+    KEEL_MTX_VAL_SCALAR = 0,
+    KEEL_MTX_VAL_BLOB   = 1
+} KeelMtxValMode;
+
+struct KeelSharedMutex {
+    KeelSharedHdr hdr;
+    void *os_lock;
+    uintptr_t owner_rt;       /* Atomic: (uintptr_t)KeelRt* holding lock, or 0 */
+    uint8_t locked;           /* Protected by os_lock */
+    uint8_t poisoned;         /* Protected by os_lock */
+    uint8_t mode;             /* KeelMtxValMode (protected by os_lock) */
+    uint8_t pad[5];
+    KeelVal scalar_val;       /* Authoritative when mode == KEEL_MTX_VAL_SCALAR */
+    KeelSendBlob *blob;       /* Authoritative when mode == KEEL_MTX_VAL_BLOB */
+};
+
+typedef struct KeelChanMsg {
+    uint8_t is_blob;          /* 0 = scalar KeelVal, 1 = KeelSendBlob* */
+    uint8_t pad[7];
+    union {
+        KeelVal scalar;
+        KeelSendBlob *blob;
+    } u;
+} KeelChanMsg;
+
+struct KeelSharedChannel {
+    KeelSharedHdr hdr;
+    void *os_lock;
+    uint8_t closed;           /* Protected by os_lock */
+    uint8_t pad[7];
+    size_t msg_head;
+    size_t msg_len;
+    size_t msg_cap;
+    KeelChanMsg *msgs;        /* Ring buffer; wraparound strictly via % msg_cap */
+    KeelWaitNode *readers_head;
+    KeelWaitNode *readers_tail;
+};
+
+struct KeelSharedTask {
+    KeelSharedHdr hdr;
+    void *os_lock;
+    uint32_t task_id;
+    uint32_t done;            /* Atomic 0/1 */
+    uint32_t has_failure;     /* Atomic 0/1 (published before done = 1) */
+    uint32_t joined;          /* Atomic 0/1 */
+    uint32_t exported;        /* Atomic 0/1: set when encoded across shards */
+    uint32_t outcome_encoded; /* Protected by os_lock: 0=idle, 1=encoding, 2=done */
+    uint8_t outcome_is_blob;  /* Protected by os_lock */
+    uint8_t pad[7];
+    KeelRt *owner_rt;         /* Shard executing this task (immutable) */
+    KeelMpscInbox *owner_inbox; /* Owner shard inbox for cross-shard cancel */
+    KeelObjTask *owner_local_task; /* Protected by os_lock; cleared on finish/destroy */
+    uint64_t cancel_gen;      /* Monotonic generation matching owner_local_task */
+    KeelVal outcome_scalar;   /* Protected by os_lock */
+    KeelSendBlob *outcome_blob; /* Protected by os_lock */
+    KeelSendBlob *failure_blob; /* Protected by os_lock */
+    KeelWaitNode *waiters_head; /* Protected by os_lock */
+    KeelWaitNode *waiters_tail; /* Protected by os_lock */
+};
+
 typedef struct KeelObjAtomic {
     KeelObjHdr hdr;
-    uint8_t val_kind; /* Immutable: KEEL_VAL_INT or KEEL_VAL_BOOL */
-    int64_t payload;  /* Accessed exclusively via SeqCst keel_atomic_* helpers */
+    KeelSharedAtomic *shared; /* Always non-NULL, old-gen wrapper */
 } KeelObjAtomic;
 
 typedef struct KeelObjMutex {
     KeelObjHdr hdr;
-    KeelVal val;
-    uint8_t locked;
-    uint8_t poisoned;
-    uint8_t has_cached_guard; /* val holds a traced [value, guard] pair. */
-    uintptr_t owner_rt;
-    void *os_lock;
+    KeelSharedMutex *shared;  /* Always non-NULL, old-gen wrapper */
+    KeelVal val;              /* Working value while locked by this shard (unit otherwise) */
+    uint8_t local_dirty;      /* 1 when Mutex.set ran during current lock acquisition */
+    uint8_t pad[7];
 } KeelObjMutex;
 
 typedef struct KeelObjGuard {
     KeelObjHdr hdr;
-    KeelObjMutex *mutex;
+    KeelObjMutex *mutex;      /* Always shard-local KeelObjMutex wrapper */
 } KeelObjGuard;
 
 typedef struct KeelObjHashState {
@@ -679,14 +873,42 @@ typedef struct KeelObjScope {
     KeelObjValArray *tasks;
 } KeelObjScope;
 
-/* Forward declarations for scheduler waiters, tasks & profiler */
-typedef struct KeelObjChannel KeelObjChannel;
-typedef struct KeelObjTask KeelObjTask;
-typedef struct KeelWaitToken KeelWaitToken;
-typedef struct KeelWaitNode KeelWaitNode;
-typedef struct KeelProfiler KeelProfiler;
-typedef struct KeelProfDepthMap KeelProfDepthMap;
-typedef struct KeelReactor KeelReactor;
+typedef enum KeelMpscMsgKind {
+    KEEL_MPSC_CHAN_MSG    = 1,
+    KEEL_MPSC_CHAN_CLOSE  = 2,
+    KEEL_MPSC_TASK_DONE   = 3,
+    KEEL_MPSC_TASK_CANCEL = 4
+} KeelMpscMsgKind;
+
+struct KeelMpscMsg {
+    KeelMpscMsgKind kind;
+    uint8_t is_blob;          /* 0 = scalar, 1 = payload_blob */
+    uint8_t is_none;          /* 1 = Option.None (channel close) */
+    uint8_t pad[2];
+    uint64_t expected_gen;    /* Token or task cancel_gen (anti-ABA / stale wake) */
+    KeelWaitToken *tok;       /* Retained ref for CHAN_MSG/CLOSE/TASK_DONE */
+    KeelSharedTask *shared_task; /* Retained ref for TASK_CANCEL */
+    KeelVal scalar_val;       /* When is_blob == 0 && !is_none */
+    KeelSendBlob *payload_blob; /* When is_blob == 1 */
+    KeelSpan cancel_span;     /* For TASK_CANCEL */
+    KeelMpscMsg *next;
+};
+
+struct KeelMpscInbox {
+    uint32_t refs;            /* Atomic refcount (SeqCst): KeelRt + tokens + shared tasks */
+    void *os_lock;
+    KeelMpscMsg *head;
+    KeelMpscMsg *tail;
+    uint32_t approx_len;      /* Atomic hint */
+    uint32_t closed;          /* Protected by os_lock */
+    uint64_t stale_dropped;   /* Diagnostic counter (owner thread) */
+    void (*wake_fn)(void *ctx); /* Optional wakeup hook (Phase 3 reactor) */
+    void *wake_ctx;
+};
+
+KeelMpscInbox *keel_mpsc_retain(KeelMpscInbox *inbox);
+void keel_mpsc_release(KeelMpscInbox *inbox);
+void keel_shared_task_abandon(KeelSharedTask *st);
 
 typedef enum KeelWaitKind {
     KEEL_WAIT_NONE      = 0,
@@ -699,6 +921,13 @@ typedef enum KeelWaitKind {
     KEEL_WAIT_TIMER     = 7
 } KeelWaitKind;
 
+typedef enum KeelWaitState {
+    KEEL_WAIT_STATE_INIT      = 0,
+    KEEL_WAIT_STATE_WAITING   = 1,
+    KEEL_WAIT_STATE_WOKEN     = 2,
+    KEEL_WAIT_STATE_CANCELLED = 3
+} KeelWaitState;
+
 struct KeelWaitNode {
     KeelWaitToken *token;
     struct KeelWaitNode *prev;
@@ -708,13 +937,14 @@ struct KeelWaitNode {
 
 struct KeelWaitToken {
     KeelWaitKind kind;
-    int refs;
-    bool waiting;
-    bool runnable;
-    bool linked;
-    KeelObjTask *task;
-    KeelObjChannel *channel;  /* when kind == KEEL_WAIT_CHANNEL */
-    KeelObjTask *target_task; /* when kind == KEEL_WAIT_TASK */
+    uint32_t refs;            /* Atomic refcount (SeqCst) */
+    uint32_t state;           /* Atomic KeelWaitState: WAITING -> WOKEN | CANCELLED */
+    uint32_t runnable;        /* Atomic 0/1 */
+    bool linked;              /* Reactor-local linked flag (Phase 3 will lock) */
+    uint64_t gen;             /* Monotonic generation (anti-ABA / stale wake) */
+    KeelObjTask *task;        /* Owner shard local task (deref only on owner_rt) */
+    KeelSharedChannel *shared_channel; /* Retained when kind == KEEL_WAIT_CHANNEL */
+    KeelSharedTask *shared_target_task; /* Retained when kind == KEEL_WAIT_TASK */
     KeelReactor *reactor;     /* when kind == KEEL_WAIT_NET_* or KEEL_WAIT_TIMER */
     uint32_t reactor_slot;
     uint64_t timer_deadline_ms;
@@ -722,37 +952,42 @@ struct KeelWaitToken {
     size_t timer_heap_idx;
     KeelWaitNode *node;       /* intrusive node in channel/task/reactor waiter list */
     void *reactor_op;         /* backend-owned async op (Windows IOCP OVERLAPPED op) */
-    KeelRt *owner_rt;         /* single-thread pool owner (NULL if non-pooled) */
+    KeelRt *owner_rt;         /* owner shard KeelRt (pool reuse only on owner_rt) */
+    KeelMpscInbox *inbox;     /* owner shard MPSC inbox (non-NULL on shard-backed rt) */
     struct KeelWaitToken *pool_next;
 };
 
 static inline void keel_token_retain(KeelWaitToken *tok) {
-    if (tok) tok->refs++;
+    if (tok) (void)keel_atomic_fetch_add_u32(&tok->refs, 1u);
 }
 
+static inline bool keel_token_try_claim(KeelWaitToken *tok, uint32_t new_state) {
+    if (!tok) return false;
+    uint32_t expected = (uint32_t)KEEL_WAIT_STATE_WAITING;
+    return keel_atomic_cas_u32(&tok->state, &expected, new_state);
+}
+
+static inline void keel_token_release_on(KeelRt *caller_rt, KeelWaitToken *tok);
 static inline void keel_token_release(KeelWaitToken *tok);
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt);
 static inline KeelWaitNode *keel_wait_node_alloc(KeelRt *rt);
+static inline void keel_wait_node_free_on(KeelRt *caller_rt, KeelWaitNode *n);
 static inline void keel_wait_node_free(KeelWaitNode *n);
 void keel_wait_pool_destroy(KeelRt *rt);
 
 struct KeelObjChannel {
     KeelObjHdr hdr;
-    uint8_t closed;
-    size_t msg_head;
-    size_t msg_len;
-    KeelObjValArray *msg_buf;
-    KeelWaitNode *readers_head;
-    KeelWaitNode *readers_tail;
+    KeelSharedChannel *shared; /* Always non-NULL, old-gen wrapper */
 };
 
 struct KeelObjTask {
     KeelObjHdr hdr;
+    KeelSharedTask *shared;    /* Always non-NULL, old-gen wrapper */
     uint8_t done;
     uint8_t has_failure;
-    uint8_t joined;
     uint8_t launched;
     uint8_t in_active_list;
+    uint8_t is_remote_proxy;
     uint32_t task_id;
     KeelObjScope *scope;
     KeelVal outcome_val;
@@ -762,8 +997,6 @@ struct KeelObjTask {
     KeelObjFailure *pending_panic;
     KeelFrame *top_frame;
     KeelWaitToken *active_wait;
-    KeelWaitNode *waiters_head;
-    KeelWaitNode *waiters_tail;
     struct KeelObjTask *active_prev;
     struct KeelObjTask *active_next;
     KeelProfDepthMap *prof_depths;
@@ -1073,33 +1306,72 @@ struct KeelRt {
     size_t arena_chunk_count;
     size_t arena_total_bytes;
     size_t arena_max_bytes;
+
+    /* Gamma Phase 2: executor shared-handle registry & per-shard MPSC inbox */
+    KeelExecState *exec;
+    KeelMpscInbox *inbox;
+    uint64_t next_wait_gen;
+    uint8_t tearing_down;
 };
 
+void keel_shared_release(KeelSharedHdr *sh);
+
 static inline KeelWaitToken *keel_token_alloc(KeelRt *rt) {
+    KeelWaitToken *tok = NULL;
     if (rt && rt->wait_token_pool) {
-        KeelWaitToken *tok = rt->wait_token_pool;
+        tok = rt->wait_token_pool;
         rt->wait_token_pool = tok->pool_next;
         rt->wait_token_pool_count--;
         memset(tok, 0, sizeof(*tok));
-        tok->owner_rt = rt;
-        return tok;
+    } else {
+        tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
     }
-    KeelWaitToken *tok = (KeelWaitToken *)calloc(1, sizeof(KeelWaitToken));
-    if (tok) tok->owner_rt = rt;
+    if (tok) {
+        tok->owner_rt = rt;
+        tok->inbox = (rt && rt->inbox) ? keel_mpsc_retain(rt->inbox) : NULL;
+        keel_atomic_store_u32(&tok->state, (uint32_t)KEEL_WAIT_STATE_INIT);
+        if (rt) {
+            uint64_t g = ++rt->next_wait_gen;
+            if (g == 0u) g = ++rt->next_wait_gen;
+            tok->gen = g;
+        } else {
+            tok->gen = 1u;
+        }
+    }
     return tok;
 }
 
-static inline void keel_token_release(KeelWaitToken *tok) {
-    if (tok && --tok->refs == 0) {
-        KeelRt *rt = tok->owner_rt;
-        if (rt && rt->wait_token_pool_count < 1024u) {
-            tok->pool_next = rt->wait_token_pool;
-            rt->wait_token_pool = tok;
-            rt->wait_token_pool_count++;
+static inline void keel_token_release_on(KeelRt *caller_rt, KeelWaitToken *tok) {
+    if (!tok) return;
+    if (keel_atomic_fetch_sub_u32(&tok->refs, 1u) == 1u) {
+        if (tok->shared_channel) {
+            KeelSharedChannel *ch = tok->shared_channel;
+            tok->shared_channel = NULL;
+            keel_shared_release(&ch->hdr);
+        }
+        if (tok->shared_target_task) {
+            KeelSharedTask *st = tok->shared_target_task;
+            tok->shared_target_task = NULL;
+            keel_shared_release(&st->hdr);
+        }
+        if (tok->inbox) {
+            KeelMpscInbox *in = tok->inbox;
+            tok->inbox = NULL;
+            keel_mpsc_release(in);
+        }
+        if (caller_rt && caller_rt == tok->owner_rt && !caller_rt->tearing_down &&
+            caller_rt->wait_token_pool_count < 1024u) {
+            tok->pool_next = caller_rt->wait_token_pool;
+            caller_rt->wait_token_pool = tok;
+            caller_rt->wait_token_pool_count++;
             return;
         }
         free(tok);
     }
+}
+
+static inline void keel_token_release(KeelWaitToken *tok) {
+    keel_token_release_on(NULL, tok);
 }
 
 static inline KeelWaitNode *keel_wait_node_alloc(KeelRt *rt) {
@@ -1118,18 +1390,22 @@ static inline KeelWaitNode *keel_wait_node_alloc(KeelRt *rt) {
     return n;
 }
 
-static inline void keel_wait_node_free(KeelWaitNode *n) {
+static inline void keel_wait_node_free_on(KeelRt *caller_rt, KeelWaitNode *n) {
     if (!n) return;
-    KeelRt *rt = n->owner_rt;
-    if (rt && rt->wait_node_pool_count < 1024u) {
+    if (caller_rt && caller_rt == n->owner_rt && !caller_rt->tearing_down &&
+        caller_rt->wait_node_pool_count < 1024u) {
         n->token = NULL;
         n->prev = NULL;
-        n->next = rt->wait_node_pool;
-        rt->wait_node_pool = n;
-        rt->wait_node_pool_count++;
+        n->next = caller_rt->wait_node_pool;
+        caller_rt->wait_node_pool = n;
+        caller_rt->wait_node_pool_count++;
         return;
     }
     free(n);
+}
+
+static inline void keel_wait_node_free(KeelWaitNode *n) {
+    keel_wait_node_free_on(NULL, n);
 }
 
 typedef struct KeelOldSlabChunk {
@@ -1203,6 +1479,7 @@ void keel_gc_write_barrier_obj(KeelRt *rt, KeelObjHdr *owner, KeelObjHdr *child)
 void keel_gc_free_task_aux(KeelObjTask *task);
 void keel_gc_free_channel_aux(KeelObjChannel *ch);
 void keel_gc_free_mutex_aux(KeelObjMutex *m);
+void keel_gc_free_atomic_aux(KeelObjAtomic *a);
 void keel_mutex_unlock_abandoned(KeelObjMutex *m);
 
 static inline size_t keel_gc_root_push(KeelRt *rt, KeelVal v) {
@@ -1529,7 +1806,33 @@ int32_t keel_cont_step_table_op(KeelRt *rt, KeelFrame *f);
 int32_t keel_cont_step_list_iter(KeelRt *rt, KeelFrame *f);
 int32_t keel_cont_step_par_reduce(KeelRt *rt, KeelFrame *f);
 
-/* keel_sched.c — Cooperative task scheduler & task helpers */
+/* keel_sched.c — Cooperative task scheduler, Gamma Phase 2 shared handles, codec & MPSC inbox */
+KeelExecState *keel_exec_create(void);
+void keel_exec_attach_rt(KeelExecState *exec, KeelRt *rt);
+void keel_exec_detach_rt(KeelExecState *exec);
+KeelSharedHdr *keel_shared_retain(KeelSharedHdr *sh);
+KeelSharedAtomic *keel_shared_atomic_new(KeelExecState *exec, uint8_t val_kind, int64_t payload);
+KeelSharedMutex *keel_shared_mutex_new(KeelExecState *exec);
+KeelSharedChannel *keel_shared_channel_new(KeelExecState *exec);
+KeelSharedTask *keel_shared_task_new(KeelExecState *exec, KeelRt *owner_rt, uint32_t task_id,
+                                     KeelObjTask *local_task);
+KeelObjAtomic *keel_wrap_shared_atomic(KeelRt *rt, KeelSharedAtomic *sa);
+KeelObjMutex *keel_wrap_shared_mutex(KeelRt *rt, KeelSharedMutex *sm);
+KeelObjChannel *keel_wrap_shared_channel(KeelRt *rt, KeelSharedChannel *sc);
+KeelObjTask *keel_wrap_shared_task(KeelRt *rt, KeelSharedTask *st);
+
+KeelMpscInbox *keel_mpsc_create(void);
+void keel_mpsc_close_and_drain(KeelMpscInbox *inbox);
+bool keel_mpsc_push_msg(KeelMpscInbox *inbox, KeelMpscMsg *msg);
+size_t keel_sched_drain_inbox(KeelRt *rt);
+
+KeelSendBlob *keel_send_encode_val(KeelRt *rt, KeelVal v, bool allow_sendable,
+                                   char *err_buf, size_t err_cap);
+KeelVal keel_send_decode_val(KeelRt *rt, const KeelSendBlob *blob);
+void keel_send_blob_free(KeelSendBlob *blob);
+bool keel_sched_clone_consts_from(KeelRt *dst_rt, KeelRt *src_rt, char *err_buf, size_t err_cap);
+KeelRt *keel_shard_rt_create(KeelExecState *exec, KeelRt *boot_rt, char *err_buf, size_t err_cap);
+
 void keel_token_unlink_waiter(KeelWaitToken *tok);
 void keel_sched_task_active_add(KeelRt *rt, KeelObjTask *t);
 void keel_sched_task_active_remove(KeelRt *rt, KeelObjTask *t);
