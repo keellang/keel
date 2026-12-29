@@ -1028,6 +1028,7 @@ typedef struct KeelObjScope {
     size_t len;
     KeelObjValArray *tasks;
     KeelSharedScope *shared;  /* Out-of-GC shared scope for cross-shard child registration */
+    uint8_t is_imported;      /* 1 for materialized remote wrapper; always register via shared */
 } KeelObjScope;
 
 typedef enum KeelMpscMsgKind {

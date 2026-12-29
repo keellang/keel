@@ -1272,6 +1272,7 @@ size_t keel_sched_drain_inbox(KeelRt *rt) {
                 local_sc->len = 0u;
                 local_sc->tasks = NULL;
                 local_sc->shared = ss; /* transfers msg's ref */
+                local_sc->is_imported = 1u;
                 ss = NULL;
                 rt->temp_roots[r_sc] = keel_val_obj(&local_sc->hdr);
             }
@@ -1550,6 +1551,7 @@ KeelObjScope *keel_sched_alloc_scope(KeelRt *rt) {
     sc->len = 0;
     sc->tasks = NULL;
     sc->shared = keel_shared_scope_new();
+    sc->is_imported = 0u;
     return sc;
 }
 
@@ -2114,8 +2116,10 @@ static int32_t step_cont_async_scope(KeelRt *rt, KeelFrame *f) {
                     for (size_t i = 0; i < remote_n; i++) {
                         if (remote_ts[i]) {
                             KeelObjTask *proxy = keel_wrap_shared_task(rt, remote_ts[i]);
+                            size_t r_px = keel_gc_root_push(rt, keel_val_obj(&proxy->hdr));
                             keel_shared_release(&remote_ts[i]->hdr);
-                            scope_add_task_rooted(rt, r_sc, proxy);
+                            scope_add_task_rooted(rt, r_sc, (KeelObjTask *)keel_val_as_obj(rt->temp_roots[r_px]));
+                            keel_gc_root_pop(rt, r_px);
                         }
                     }
                     keel_gc_root_pop(rt, smark);
@@ -3434,7 +3438,7 @@ int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
             if (sc->shared) {
                 st->scope_reg_seq = keel_atomic_fetch_add_u64(&sc->shared->next_seq, 1u) + 1u;
             }
-            if (rt->is_worker_shard && sc->shared) {
+            if ((sc->is_imported || rt->is_worker_shard) && sc->shared) {
                 keel_shared_scope_add_task(sc->shared, st);
             } else {
                 scope_add_task_rooted(rt, r_sc, (KeelObjTask *)keel_val_as_obj(rt->temp_roots[r_px]));
@@ -3480,7 +3484,7 @@ int32_t keel_rt_async_spawn(KeelRt *rt, KeelFrame *frame, int32_t dst, int32_t c
         if (sc->shared) {
             child->shared->scope_reg_seq = keel_atomic_fetch_add_u64(&sc->shared->next_seq, 1u) + 1u;
         }
-        if (rt->is_worker_shard && sc->shared) {
+        if ((sc->is_imported || rt->is_worker_shard) && sc->shared) {
             keel_atomic_store_u32(&child->shared->exported, 1u);
             keel_shared_scope_add_task(sc->shared, child->shared);
         } else {

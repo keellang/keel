@@ -990,6 +990,7 @@ static void visit_obj_children(GcTrace *trace, KeelObjHdr *obj) {
         KeelObjScope *o = (KeelObjScope *)obj;
         SCALAR(o->len);
         VISIT_OBJ(KeelObjValArray, o->tasks);
+        SCALAR(o->is_imported);
         break;
     }
     case KEEL_OBJ_TASK: {
