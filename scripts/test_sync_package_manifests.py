@@ -154,19 +154,19 @@ class ExactUpdateTests(SyncTestBase):
     def test_same_version_new_digest_bumps_pkgrel(self):
         self.write_sums(sums_text("1.0.0"))
         self.assertEqual(self.run_main(tag="v1.0.0")[0], 0)
-        self.assertIn("pkgrel=2", (self.aur / "PKGBUILD").read_text())
-        self.assertIn("pkgrel = 2", (self.aur / ".SRCINFO").read_text())
+        self.assertIn("pkgrel=2", (self.aur / "PKGBUILD").read_text(encoding="utf-8"))
+        self.assertIn("pkgrel = 2", (self.aur / ".SRCINFO").read_text(encoding="utf-8"))
         # Same digests again: no further bump.
         self.assertEqual(self.run_main(tag="v1.0.0")[0], 0)
-        self.assertIn("pkgrel=2", (self.aur / "PKGBUILD").read_text())
+        self.assertIn("pkgrel=2", (self.aur / "PKGBUILD").read_text(encoding="utf-8"))
 
     def test_new_version_resets_pkgrel(self):
-        (self.aur / "PKGBUILD").write_text((self.aur / "PKGBUILD").read_text().replace("pkgrel=1", "pkgrel=4"), newline="")
-        (self.aur / ".SRCINFO").write_text((self.aur / ".SRCINFO").read_text().replace("pkgrel = 1", "pkgrel = 4"), newline="")
+        (self.aur / "PKGBUILD").write_text((self.aur / "PKGBUILD").read_text(encoding="utf-8").replace("pkgrel=1", "pkgrel=4"), encoding="utf-8", newline="")
+        (self.aur / ".SRCINFO").write_text((self.aur / ".SRCINFO").read_text(encoding="utf-8").replace("pkgrel = 1", "pkgrel = 4"), encoding="utf-8", newline="")
         self.write_sums(sums_text("1.1.0"))
         self.assertEqual(self.run_main(tag="v1.1.0")[0], 0)
-        self.assertIn("pkgrel=1", (self.aur / "PKGBUILD").read_text())
-        self.assertIn("pkgrel = 1", (self.aur / ".SRCINFO").read_text())
+        self.assertIn("pkgrel=1", (self.aur / "PKGBUILD").read_text(encoding="utf-8"))
+        self.assertIn("pkgrel = 1", (self.aur / ".SRCINFO").read_text(encoding="utf-8"))
 
     def test_unchanged_when_current(self):
         self.write_sums(sums_text("1.0.0", OLD_MAC, OLD_LINUX, OLD_WIN))
@@ -183,7 +183,7 @@ class ExactUpdateTests(SyncTestBase):
         for p in (self.brew / "Formula" / "keel.rb", self.scoop / "bucket" / "keel.json", self.aur / "PKGBUILD", self.aur / ".SRCINFO"):
             data = p.read_bytes()
             self.assertEqual(data.count(b"\n"), data.count(b"\r\n"), p.name)
-        self.assertIn(NEW_LINUX, (self.aur / ".SRCINFO").read_text())
+        self.assertIn(NEW_LINUX, (self.aur / ".SRCINFO").read_text(encoding="utf-8"))
 
 
 class ModeTests(SyncTestBase):
@@ -212,8 +212,8 @@ class ModeTests(SyncTestBase):
         with contextlib.redirect_stdout(out):
             code = sync.main(["--tag", "v1.0.1", "--sums", str(self.sums), "--scoop-dir", str(self.scoop)])
         self.assertEqual(code, 0)
-        self.assertIn("1.0.1", (self.scoop / "bucket" / "keel.json").read_text())
-        self.assertIn('version "1.0.0"', (self.brew / "Formula" / "keel.rb").read_text())
+        self.assertIn("1.0.1", (self.scoop / "bucket" / "keel.json").read_text(encoding="utf-8"))
+        self.assertIn('version "1.0.0"', (self.brew / "Formula" / "keel.rb").read_text(encoding="utf-8"))
 
 
 class FailureTests(SyncTestBase):
@@ -248,7 +248,7 @@ class FailureTests(SyncTestBase):
     def test_manifest_shape_drift(self):
         self.write_sums(sums_text("1.0.1"))
         p = self.brew / "Formula" / "keel.rb"
-        p.write_text(p.read_text().replace('version "1.0.0"', "# no version"), newline="")
+        p.write_text(p.read_text(encoding="utf-8").replace('version "1.0.0"', "# no version"), encoding="utf-8", newline="")
         code, _, err = self.run_main()
         self.assertEqual(code, 2)
         self.assertIn("formula version", err)
